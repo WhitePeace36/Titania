@@ -15280,6 +15280,5151 @@ static P7_NOINLINE void probe_pass8_fs_reg(void)
     }
 }
 
+/* ============================================================================
+ * Pass 9 — Families #4–#7:
+ *   1. Win32 GUI, Message Ordering, Hooks, DPI, Clipboard, GDI & DirectWrite
+ *   2. COM Apartments, Marshaling, IStorage/IStream, ActCtx, Loader & x64 SEH
+ *   3. Loopback TCP, Local HTTP/1.1 (WinHTTP), BCrypt/DPAPI/Schannel Crypto
+ *   4. NLS/Locale, Clocks, WARP D3D11/WIC/D3DCompile & MF/XAudio2 Media
+ * ============================================================================ */
+
+/* ---------- Section 9.1: GUI / Message Ordering / Hooks / DPI / GDI / DWrite ---------- */
+
+#define P9_MSG_LOG_MAX 64
+static UINT   g_p9_msg_log[P9_MSG_LOG_MAX];
+static int    g_p9_msg_cnt = 0;
+static int    g_p9_fail_nccreate = 0;
+static int    g_p9_fail_create = 0;
+static int    g_p9_cbt_create_cnt = 0;
+static int    g_p9_cbt_destroy_cnt = 0;
+static int    g_p9_cbt_block_create = 0;
+static int    g_p9_cwp_hit = 0;
+static WPARAM g_p9_cwp_wp = 0;
+static LPARAM g_p9_cwp_lp = 0;
+static HWND   g_p9_main_hwnd = NULL;
+
+static void p9_msg_reset(void) { g_p9_msg_cnt = 0; }
+static void p9_msg_push(UINT m)
+{
+    if (g_p9_msg_cnt < P9_MSG_LOG_MAX) g_p9_msg_log[g_p9_msg_cnt++] = m;
+}
+static int p9_msg_find(UINT m, int start)
+{
+    for (int i = start; i < g_p9_msg_cnt; i++) {
+        if (g_p9_msg_log[i] == m) return i;
+    }
+    return -1;
+}
+
+static LRESULT CALLBACK p9_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg) {
+    case WM_GETMINMAXINFO:
+    case WM_NCCREATE:
+    case WM_NCCALCSIZE:
+    case WM_CREATE:
+    case WM_SHOWWINDOW:
+    case WM_WINDOWPOSCHANGING:
+    case WM_WINDOWPOSCHANGED:
+    case WM_DESTROY:
+    case WM_NCDESTROY:
+        p9_msg_push(msg);
+        break;
+    default:
+        break;
+    }
+    if (msg == WM_NCCREATE && g_p9_fail_nccreate) return FALSE;
+    if (msg == WM_CREATE && g_p9_fail_create) return -1;
+    if (msg == WM_APP + 12) return 0x777;
+    if (msg == WM_APP + 20) return (LRESULT)(wp + lp);
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static LRESULT CALLBACK p9_cbt_hook(int code, WPARAM wp, LPARAM lp)
+{
+    if (code == HCBT_CREATEWND) {
+        g_p9_cbt_create_cnt++;
+        if (g_p9_cbt_block_create) return 1;
+    } else if (code == HCBT_DESTROYWND) {
+        g_p9_cbt_destroy_cnt++;
+    }
+    return CallNextHookEx(NULL, code, wp, lp);
+}
+
+static LRESULT CALLBACK p9_cwp_hook(int code, WPARAM wp, LPARAM lp)
+{
+    if (code >= 0 && lp) {
+        const CWPSTRUCT *c = (const CWPSTRUCT *)lp;
+        if (c->message == WM_APP + 20) {
+            g_p9_cwp_hit++;
+            g_p9_cwp_wp = c->wParam;
+            g_p9_cwp_lp = c->lParam;
+        }
+    }
+    return CallNextHookEx(NULL, code, wp, lp);
+}
+
+typedef struct {
+    HANDLE ready_ev;
+    HANDLE stall_done_ev;
+    HWND   hwnd;
+    HWND   main_hwnd;
+    DWORD  tid;
+    volatile LONG notify_seen;
+    volatile LONG post_seen;
+} p9_msg_thread_ctx_t;
+
+static LRESULT CALLBACK p9_worker_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    p9_msg_thread_ctx_t *ctx = (p9_msg_thread_ctx_t *)(uintptr_t)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if (msg == WM_APP + 10) return (LRESULT)(wp + lp);
+    if (msg == WM_APP + 11) {
+        if (ctx && ctx->main_hwnd) {
+            DWORD_PTR r = 0;
+            if (SendMessageTimeoutW(ctx->main_hwnd, WM_APP + 12, 0, 0, SMTO_NORMAL, 500, &r))
+                return (LRESULT)(r + 1);
+        }
+        return 0;
+    }
+    if (msg == WM_APP + 13) {
+        Sleep(120);
+        if (ctx && ctx->stall_done_ev) SetEvent(ctx->stall_done_ev);
+        return 0x55;
+    }
+    if (msg == WM_APP + 14) {
+        if (ctx) InterlockedIncrement(&ctx->notify_seen);
+        return 0;
+    }
+    if (msg == WM_APP + 15) {
+        if (ctx) InterlockedIncrement(&ctx->post_seen);
+        return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+static DWORD WINAPI p9_msg_worker_thread(LPVOID param)
+{
+    p9_msg_thread_ctx_t *ctx = (p9_msg_thread_ctx_t *)param;
+    ctx->tid = GetCurrentThreadId();
+    WNDCLASSW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.lpfnWndProc = p9_worker_wndproc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.lpszClassName = L"P9MsgWorkerCls";
+    RegisterClassW(&wc);
+    HWND hw = CreateWindowExW(0, L"P9MsgWorkerCls", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, wc.hInstance, NULL);
+    if (hw) SetWindowLongPtrW(hw, GWLP_USERDATA, (LONG_PTR)(uintptr_t)ctx);
+    ctx->hwnd = hw;
+    MSG m;
+    PeekMessageW(&m, NULL, 0, 0, PM_NOREMOVE);
+    SetEvent(ctx->ready_ev);
+    while (GetMessageW(&m, NULL, 0, 0) > 0) {
+        TranslateMessage(&m);
+        DispatchMessageW(&m);
+    }
+    if (hw) DestroyWindow(hw);
+    UnregisterClassW(L"P9MsgWorkerCls", wc.hInstance);
+    return 0;
+}
+
+static void probe_pass9_gui_gdi(void)
+{
+    HINSTANCE hInst = GetModuleHandleW(NULL);
+    WNDCLASSW wc;
+    memset(&wc, 0, sizeof(wc));
+    wc.lpfnWndProc = p9_wndproc;
+    wc.hInstance = hInst;
+    wc.lpszClassName = L"P9GuiSeqCls";
+    ATOM clsAtom = RegisterClassW(&wc);
+
+    /* --- p9.gui.seq.*: Window lifecycle & message ordering --- */
+    HWND hMain = NULL;
+    PROBE_BEGIN("p9.gui.seq.create_overlapped");
+        p9_msg_reset();
+        g_p9_fail_nccreate = 0; g_p9_fail_create = 0;
+        hMain = CreateWindowExW(0, L"P9GuiSeqCls", L"P9", WS_OVERLAPPEDWINDOW,
+                                50, 50, 200, 150, NULL, NULL, hInst, NULL);
+        _ret = (hMain != NULL) ? 1 : 0;
+        int i_mmi = p9_msg_find(WM_GETMINMAXINFO, 0);
+        int i_ncc = p9_msg_find(WM_NCCREATE, 0);
+        int i_ncs = p9_msg_find(WM_NCCALCSIZE, 0);
+        int i_cre = p9_msg_find(WM_CREATE, 0);
+        snprintf(_extra, sizeof(_extra), "ord=%d",
+                 (i_mmi >= 0 && i_ncc > i_mmi && i_ncs > i_ncc && i_cre > i_ncs) ? 1 : 0);
+    PROBE_END();
+    g_p9_main_hwnd = hMain;
+
+    PROBE_BEGIN("p9.gui.seq.create_fail_nccreate");
+        p9_msg_reset();
+        g_p9_fail_nccreate = 1; g_p9_fail_create = 0;
+        HWND h = CreateWindowExW(0, L"P9GuiSeqCls", L"P9", WS_OVERLAPPEDWINDOW,
+                                 0, 0, 100, 100, NULL, NULL, hInst, NULL);
+        g_p9_fail_nccreate = 0;
+        _ret = (h != NULL) ? 1 : 0;
+        snprintf(_extra, sizeof(_extra), "ncc=%d cre=%d ncd=%d",
+                 p9_msg_find(WM_NCCREATE, 0) >= 0 ? 1 : 0,
+                 p9_msg_find(WM_CREATE, 0) >= 0 ? 1 : 0,
+                 p9_msg_find(WM_NCDESTROY, 0) >= 0 ? 1 : 0);
+        if (h) DestroyWindow(h);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.gui.seq.create_fail_create");
+        p9_msg_reset();
+        g_p9_fail_nccreate = 0; g_p9_fail_create = 1;
+        HWND h = CreateWindowExW(0, L"P9GuiSeqCls", L"P9", WS_OVERLAPPEDWINDOW,
+                                 0, 0, 100, 100, NULL, NULL, hInst, NULL);
+        g_p9_fail_create = 0;
+        _ret = (h != NULL) ? 1 : 0;
+        snprintf(_extra, sizeof(_extra), "cre=%d des=%d ncd=%d",
+                 p9_msg_find(WM_CREATE, 0) >= 0 ? 1 : 0,
+                 p9_msg_find(WM_DESTROY, 0) >= 0 ? 1 : 0,
+                 p9_msg_find(WM_NCDESTROY, 0) >= 0 ? 1 : 0);
+        if (h) DestroyWindow(h);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.gui.seq.create_child_no_mmi");
+        p9_msg_reset();
+        HWND hc = hMain ? CreateWindowExW(0, L"P9GuiSeqCls", L"C", WS_CHILD,
+                                          0, 0, 50, 50, hMain, NULL, hInst, NULL) : NULL;
+        _ret = (hc != NULL) ? 1 : 0;
+        int i_mmi = p9_msg_find(WM_GETMINMAXINFO, 0);
+        int i_ncc = p9_msg_find(WM_NCCREATE, 0);
+        int i_ncs = p9_msg_find(WM_NCCALCSIZE, 0);
+        int i_cre = p9_msg_find(WM_CREATE, 0);
+        snprintf(_extra, sizeof(_extra), "mmi=%d ord=%d",
+                 i_mmi >= 0 ? 1 : 0,
+                 (i_ncc >= 0 && i_ncs > i_ncc && i_cre > i_ncs) ? 1 : 0);
+        if (hc) DestroyWindow(hc);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.gui.seq.destroy_order");
+        HWND ht = CreateWindowExW(0, L"P9GuiSeqCls", L"T", WS_OVERLAPPEDWINDOW,
+                                  0, 0, 100, 100, NULL, NULL, hInst, NULL);
+        p9_msg_reset();
+        _ret = ht ? (uint64_t)DestroyWindow(ht) : 0;
+        int i_des = p9_msg_find(WM_DESTROY, 0);
+        int i_ncd = p9_msg_find(WM_NCDESTROY, 0);
+        snprintf(_extra, sizeof(_extra), "ord=%d", (i_des >= 0 && i_ncd > i_des) ? 1 : 0);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.gui.seq.destroy_parent_child_order");
+        HWND hp = CreateWindowExW(0, L"P9GuiSeqCls", L"P", WS_OVERLAPPEDWINDOW,
+                                  0, 0, 100, 100, NULL, NULL, hInst, NULL);
+        HWND hc = hp ? CreateWindowExW(0, L"P9GuiSeqCls", L"C", WS_CHILD,
+                                       0, 0, 40, 40, hp, NULL, hInst, NULL) : NULL;
+        p9_msg_reset();
+        _ret = (hp && hc) ? (uint64_t)DestroyWindow(hp) : 0;
+        int d1 = p9_msg_find(WM_DESTROY, 0);
+        int d2 = (d1 >= 0) ? p9_msg_find(WM_DESTROY, d1 + 1) : -1;
+        int n1 = (d2 >= 0) ? p9_msg_find(WM_NCDESTROY, d2 + 1) : -1;
+        int n2 = (n1 >= 0) ? p9_msg_find(WM_NCDESTROY, n1 + 1) : -1;
+        snprintf(_extra, sizeof(_extra), "ddnn=%d", (d1 >= 0 && d2 > d1 && n1 > d2 && n2 > n1) ? 1 : 0);
+    PROBE_END();
+
+    if (hMain) {
+        PROBE_BEGIN("p9.gui.seq.showwindow_show");
+            p9_msg_reset();
+            _ret = (uint64_t)ShowWindow(hMain, SW_SHOWNOACTIVATE);
+            snprintf(_extra, sizeof(_extra), "vis=%d sw=%d wpc=%d",
+                     IsWindowVisible(hMain) ? 1 : 0,
+                     p9_msg_find(WM_SHOWWINDOW, 0) >= 0 ? 1 : 0,
+                     p9_msg_find(WM_WINDOWPOSCHANGED, 0) >= 0 ? 1 : 0);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.seq.showwindow_already_shown");
+            _ret = (uint64_t)ShowWindow(hMain, SW_SHOWNOACTIVATE);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.seq.showwindow_hide");
+            p9_msg_reset();
+            _ret = (uint64_t)ShowWindow(hMain, SW_HIDE);
+            snprintf(_extra, sizeof(_extra), "vis=%d sw=%d",
+                     IsWindowVisible(hMain) ? 1 : 0,
+                     p9_msg_find(WM_SHOWWINDOW, 0) >= 0 ? 1 : 0);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.seq.showwindow_already_hidden");
+            _ret = (uint64_t)ShowWindow(hMain, SW_HIDE);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.seq.setwindowpos_size");
+            p9_msg_reset();
+            _ret = (uint64_t)SetWindowPos(hMain, NULL, 60, 70, 240, 180, SWP_NOZORDER | SWP_NOACTIVATE);
+            RECT r; memset(&r, 0, sizeof(r));
+            GetWindowRect(hMain, &r);
+            int i_ing = p9_msg_find(WM_WINDOWPOSCHANGING, 0);
+            int i_ed = p9_msg_find(WM_WINDOWPOSCHANGED, 0);
+            snprintf(_extra, sizeof(_extra), "w=%ld h=%ld ord=%d",
+                     (long)(r.right - r.left), (long)(r.bottom - r.top),
+                     (i_ing >= 0 && i_ed > i_ing) ? 1 : 0);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.seq.setwindowpos_nosendchanging");
+            p9_msg_reset();
+            _ret = (uint64_t)SetWindowPos(hMain, NULL, 65, 75, 250, 190,
+                                          SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSENDCHANGING);
+            snprintf(_extra, sizeof(_extra), "ing=%d ed=%d",
+                     p9_msg_find(WM_WINDOWPOSCHANGING, 0) >= 0 ? 1 : 0,
+                     p9_msg_find(WM_WINDOWPOSCHANGED, 0) >= 0 ? 1 : 0);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.seq.setwindowpos_show_hide_flags");
+            BOOL b1 = SetWindowPos(hMain, NULL, 0, 0, 0, 0,
+                                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            int v1 = IsWindowVisible(hMain) ? 1 : 0;
+            BOOL b2 = SetWindowPos(hMain, NULL, 0, 0, 0, 0,
+                                   SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_HIDEWINDOW);
+            int v2 = IsWindowVisible(hMain) ? 1 : 0;
+            _ret = (b1 && b2) ? 1 : 0;
+            snprintf(_extra, sizeof(_extra), "v1=%d v2=%d", v1, v2);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.seq.client_screen_roundtrip");
+            POINT pt = { 13, 27 };
+            BOOL b1 = ClientToScreen(hMain, &pt);
+            BOOL b2 = ScreenToClient(hMain, &pt);
+            _ret = (b1 && b2) ? 1 : 0;
+            snprintf(_extra, sizeof(_extra), "x=%ld y=%ld", (long)pt.x, (long)pt.y);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.seq.winlongptr_userdata");
+            SetWindowLongPtrW(hMain, GWLP_USERDATA, (LONG_PTR)0x123456);
+            LONG_PTR prev = SetWindowLongPtrW(hMain, GWLP_USERDATA, (LONG_PTR)0x654321);
+            LONG_PTR cur  = GetWindowLongPtrW(hMain, GWLP_USERDATA);
+            _ret = (prev == 0x123456 && cur == 0x654321) ? 1 : 0;
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.seq.winlongptr_bad_index");
+            _ret = (uint64_t)GetWindowLongPtrW(hMain, 99);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.seq.prop_roundtrip");
+            BOOL b1 = SetPropW(hMain, L"P9PropKey", (HANDLE)(uintptr_t)0xCAFE);
+            HANDLE g1 = GetPropW(hMain, L"P9PropKey");
+            HANDLE rm = RemovePropW(hMain, L"P9PropKey");
+            HANDLE g2 = GetPropW(hMain, L"P9PropKey");
+            _ret = (b1 && g1 == (HANDLE)(uintptr_t)0xCAFE && rm == (HANDLE)(uintptr_t)0xCAFE && g2 == NULL) ? 1 : 0;
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.seq.prop_missing");
+            _ret = (GetPropW(hMain, L"P9NoSuchProp") != NULL) ? 1 : 0;
+        PROBE_END();
+    }
+
+    /* --- p9.gui.msg.*: PeekMessage priority order, timers, quit, cross-thread SendMessage --- */
+    if (hMain) {
+        PROBE_BEGIN("p9.gui.msg.peek_priority_post_paint_timer");
+            MSG dm;
+            for (int i = 0; i < 64 && PeekMessageW(&dm, NULL, 0, 0, PM_REMOVE); i++)
+                if (dm.message == WM_PAINT && dm.hwnd) ValidateRect(dm.hwnd, NULL);
+            ShowWindow(hMain, SW_SHOWNOACTIVATE);
+            for (int i = 0; i < 64 && PeekMessageW(&dm, NULL, 0, 0, PM_REMOVE); i++)
+                if (dm.message == WM_PAINT && dm.hwnd) ValidateRect(dm.hwnd, NULL);
+            InvalidateRect(hMain, NULL, FALSE);
+            UINT_PTR tid = SetTimer(hMain, 77, 1, NULL);
+            Sleep(25);
+            PostMessageW(hMain, WM_APP + 1, 11, 22);
+            UINT seq[3] = {0, 0, 0};
+            int n = 0;
+            for (int i = 0; i < 64 && n < 3 && PeekMessageW(&dm, hMain, 0, 0, PM_REMOVE); i++) {
+                if (dm.message == WM_APP + 1 || dm.message == WM_PAINT || dm.message == WM_TIMER) {
+                    seq[n++] = dm.message;
+                    if (dm.message == WM_PAINT) ValidateRect(hMain, NULL);
+                    if (dm.message == WM_TIMER && tid) { KillTimer(hMain, 77); tid = 0; }
+                }
+            }
+            if (tid) KillTimer(hMain, 77);
+            ShowWindow(hMain, SW_HIDE);
+            _ret = (uint64_t)n;
+            snprintf(_extra, sizeof(_extra), "s=0x%x,0x%x,0x%x", seq[0], seq[1], seq[2]);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.msg.peek_noremove_and_filter");
+            MSG dm;
+            for (int i = 0; i < 64 && PeekMessageW(&dm, NULL, 0, 0, PM_REMOVE); i++)
+                if (dm.message == WM_PAINT && dm.hwnd) ValidateRect(dm.hwnd, NULL);
+            PostMessageW(hMain, WM_APP + 2, 100, 200);
+            PostMessageW(hMain, WM_APP + 5, 300, 400);
+            MSG m1, m2, m3;
+            BOOL b1 = PeekMessageW(&m1, hMain, WM_APP + 5, WM_APP + 5, PM_NOREMOVE);
+            BOOL b2 = PeekMessageW(&m2, hMain, WM_APP + 5, WM_APP + 5, PM_REMOVE);
+            BOOL b3 = PeekMessageW(&m3, hMain, WM_APP + 2, WM_APP + 2, PM_REMOVE);
+            _ret = (b1 && b2 && b3 && m1.wParam == 300 && m2.wParam == 300 && m3.wParam == 100) ? 1 : 0;
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.msg.post_thread_msg");
+            MSG dm;
+            for (int i = 0; i < 64 && PeekMessageW(&dm, NULL, 0, 0, PM_REMOVE); i++)
+                if (dm.message == WM_PAINT && dm.hwnd) ValidateRect(dm.hwnd, NULL);
+            BOOL ok = PostThreadMessageW(GetCurrentThreadId(), WM_APP + 3, 0xAB, 0xCD);
+            MSG m; memset(&m, 0, sizeof(m));
+            BOOL got = PeekMessageW(&m, NULL, WM_APP + 3, WM_APP + 3, PM_REMOVE);
+            _ret = (ok && got && m.hwnd == NULL && m.wParam == 0xAB && m.lParam == 0xCD) ? 1 : 0;
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.msg.post_quit_getmessage");
+            MSG dm;
+            for (int i = 0; i < 64 && PeekMessageW(&dm, NULL, 0, 0, PM_REMOVE); i++)
+                if (dm.message == WM_PAINT && dm.hwnd) ValidateRect(dm.hwnd, NULL);
+            PostQuitMessage(42);
+            MSG m; memset(&m, 0, sizeof(m));
+            BOOL gr = GetMessageW(&m, NULL, 0, 0);
+            _ret = (uint64_t)(uint32_t)gr;
+            snprintf(_extra, sizeof(_extra), "msg=0x%x wp=%lu", m.message, (unsigned long)m.wParam);
+        PROBE_END();
+
+        /* Cross-thread SendMessage / SendMessageTimeout / Re-entrancy */
+        p9_msg_thread_ctx_t mt;
+        memset(&mt, 0, sizeof(mt));
+        mt.ready_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        mt.stall_done_ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        mt.main_hwnd = hMain;
+        HANDLE hThr = CreateThread(NULL, 0, p9_msg_worker_thread, &mt, 0, NULL);
+        if (hThr) {
+            WaitForSingleObject(mt.ready_ev, 3000);
+            if (mt.hwnd) {
+                PROBE_BEGIN("p9.gui.msg.xthread_sendmessage");
+                    _ret = (uint64_t)SendMessageW(mt.hwnd, WM_APP + 10, 0x123, 0x456);
+                PROBE_END();
+
+                PROBE_BEGIN("p9.gui.msg.xthread_sendmsg_timeout_ok");
+                    DWORD_PTR res = 0;
+                    _ret = (uint64_t)SendMessageTimeoutW(mt.hwnd, WM_APP + 10, 10, 20, SMTO_NORMAL, 2000, &res);
+                    snprintf(_extra, sizeof(_extra), "res=%lu", (unsigned long)res);
+                PROBE_END();
+
+                PROBE_BEGIN("p9.gui.msg.xthread_reentrant_sendmsg");
+                    DWORD_PTR res = 0;
+                    BOOL ok = SendMessageTimeoutW(mt.hwnd, WM_APP + 11, 0, 0, SMTO_NORMAL, 1000, &res);
+                    _ret = ok ? (uint64_t)res : 0;
+                PROBE_END();
+
+                PROBE_BEGIN("p9.gui.msg.xthread_sendmsg_timeout_expire");
+                    DWORD_PTR res = 0x999;
+                    _ret = (uint64_t)SendMessageTimeoutW(mt.hwnd, WM_APP + 13, 0, 0, SMTO_ABORTIFHUNG, 20, &res);
+                PROBE_END();
+                WaitForSingleObject(mt.stall_done_ev, 2000);
+
+                PROBE_BEGIN("p9.gui.msg.xthread_sendnotify");
+                    BOOL ok = SendNotifyMessageW(mt.hwnd, WM_APP + 14, 0, 0);
+                    SendMessageW(mt.hwnd, WM_APP + 10, 0, 0); /* sync barrier */
+                    _ret = (ok && mt.notify_seen == 1) ? 1 : 0;
+                PROBE_END();
+
+                PROBE_BEGIN("p9.gui.msg.xthread_postmessage");
+                    BOOL ok = PostMessageW(mt.hwnd, WM_APP + 15, 0, 0);
+                    SendMessageW(mt.hwnd, WM_APP + 10, 0, 0); /* wait until queue processes posted? give tiny yield */
+                    for (int i = 0; i < 20 && mt.post_seen == 0; i++) Sleep(5);
+                    _ret = (ok && mt.post_seen == 1) ? 1 : 0;
+                PROBE_END();
+
+                PostThreadMessageW(mt.tid, WM_QUIT, 0, 0);
+            }
+            WaitForSingleObject(hThr, 3000);
+            CloseHandle(hThr);
+        }
+        if (mt.ready_ev) CloseHandle(mt.ready_ev);
+        if (mt.stall_done_ev) CloseHandle(mt.stall_done_ev);
+    }
+
+    /* Invalid HWND error codes */
+    PROBE_BEGIN("p9.gui.msg.sendmsg_bogus_hwnd");
+        _ret = (uint64_t)SendMessageW((HWND)g_bogus_h, WM_APP + 1, 0, 0);
+    PROBE_END();
+    PROBE_BEGIN("p9.gui.msg.sendmsg_timeout_bogus_hwnd");
+        DWORD_PTR res = 0;
+        _ret = (uint64_t)SendMessageTimeoutW((HWND)g_bogus_h, WM_APP + 1, 0, 0, SMTO_NORMAL, 50, &res);
+    PROBE_END();
+    PROBE_BEGIN("p9.gui.msg.postmsg_bogus_hwnd");
+        _ret = (uint64_t)PostMessageW((HWND)g_bogus_h, WM_APP + 1, 0, 0);
+    PROBE_END();
+    PROBE_BEGIN("p9.gui.msg.destroy_bogus_hwnd");
+        _ret = (uint64_t)DestroyWindow((HWND)g_bogus_h);
+    PROBE_END();
+    PROBE_BEGIN("p9.gui.msg.iswindow_bogus");
+        _ret = (uint64_t)IsWindow((HWND)g_bogus_h);
+    PROBE_END();
+
+    /* --- p9.gui.hook.*: SetWindowsHookExW --- */
+    PROBE_BEGIN("p9.gui.hook.cbt_create_destroy");
+        g_p9_cbt_create_cnt = 0; g_p9_cbt_destroy_cnt = 0; g_p9_cbt_block_create = 0;
+        HHOOK hk = SetWindowsHookExW(WH_CBT, p9_cbt_hook, NULL, GetCurrentThreadId());
+        HWND ht = hk ? CreateWindowExW(0, L"P9GuiSeqCls", L"H", WS_OVERLAPPEDWINDOW,
+                                       0, 0, 80, 80, NULL, NULL, hInst, NULL) : NULL;
+        if (ht) DestroyWindow(ht);
+        BOOL uh = hk ? UnhookWindowsHookEx(hk) : FALSE;
+        _ret = (hk && ht && uh) ? 1 : 0;
+        snprintf(_extra, sizeof(_extra), "cre=%d des=%d", g_p9_cbt_create_cnt, g_p9_cbt_destroy_cnt);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.gui.hook.cbt_block_create");
+        g_p9_cbt_create_cnt = 0; g_p9_cbt_block_create = 1;
+        HHOOK hk = SetWindowsHookExW(WH_CBT, p9_cbt_hook, NULL, GetCurrentThreadId());
+        HWND ht = hk ? CreateWindowExW(0, L"P9GuiSeqCls", L"B", WS_OVERLAPPEDWINDOW,
+                                       0, 0, 80, 80, NULL, NULL, hInst, NULL) : NULL;
+        g_p9_cbt_block_create = 0;
+        if (ht) DestroyWindow(ht);
+        if (hk) UnhookWindowsHookEx(hk);
+        _ret = (ht != NULL) ? 1 : 0;
+        snprintf(_extra, sizeof(_extra), "cre=%d", g_p9_cbt_create_cnt);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.gui.hook.callwndproc");
+        g_p9_cwp_hit = 0; g_p9_cwp_wp = 0; g_p9_cwp_lp = 0;
+        HHOOK hk = SetWindowsHookExW(WH_CALLWNDPROC, p9_cwp_hook, NULL, GetCurrentThreadId());
+        LRESULT sr = (hk && hMain) ? SendMessageW(hMain, WM_APP + 20, 7, 8) : -1;
+        if (hk) UnhookWindowsHookEx(hk);
+        _ret = (hk && sr == 15 && g_p9_cwp_hit >= 1 && g_p9_cwp_wp == 7 && g_p9_cwp_lp == 8) ? 1 : 0;
+    PROBE_END();
+
+    PROBE_BEGIN("p9.gui.hook.unhook_double");
+        HHOOK hk = SetWindowsHookExW(WH_CBT, p9_cbt_hook, NULL, GetCurrentThreadId());
+        if (hk) UnhookWindowsHookEx(hk);
+        _ret = hk ? (uint64_t)UnhookWindowsHookEx(hk) : 99;
+    PROBE_END();
+
+    PROBE_BEGIN("p9.gui.hook.bad_id");
+        _ret = (SetWindowsHookExW(99, p9_cbt_hook, NULL, GetCurrentThreadId()) != NULL) ? 1 : 0;
+    PROBE_END();
+
+    PROBE_BEGIN("p9.gui.hook.null_proc");
+        _ret = (SetWindowsHookExW(WH_CBT, NULL, NULL, GetCurrentThreadId()) != NULL) ? 1 : 0;
+    PROBE_END();
+
+    PROBE_BEGIN("p9.gui.hook.global_null_hmod");
+        _ret = (SetWindowsHookExW(WH_CBT, p9_cbt_hook, NULL, 0) != NULL) ? 1 : 0;
+    PROBE_END();
+
+    /* --- p9.gui.dpi.* / cursor / capture / clipboard --- */
+    {
+        typedef BOOL (WINAPI *fn_AdjustWindowRectExForDpi)(LPRECT, DWORD, BOOL, DWORD, UINT);
+        typedef UINT (WINAPI *fn_GetDpiForWindow)(HWND);
+        fn_AdjustWindowRectExForDpi pAdjDpi = (fn_AdjustWindowRectExForDpi)gpa("user32.dll", "AdjustWindowRectExForDpi");
+        fn_GetDpiForWindow pGetDpiW = (fn_GetDpiForWindow)gpa("user32.dll", "GetDpiForWindow");
+
+        if (pAdjDpi) {
+            PROBE_BEGIN("p9.gui.dpi.adjust_96");
+                RECT r = { 0, 0, 200, 100 };
+                _ret = (uint64_t)pAdjDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, 96);
+                snprintf(_extra, sizeof(_extra), "w=%ld h=%ld", (long)(r.right - r.left), (long)(r.bottom - r.top));
+            PROBE_END();
+
+            PROBE_BEGIN("p9.gui.dpi.adjust_144");
+                RECT r = { 0, 0, 200, 100 };
+                _ret = (uint64_t)pAdjDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, 144);
+                snprintf(_extra, sizeof(_extra), "w=%ld h=%ld", (long)(r.right - r.left), (long)(r.bottom - r.top));
+            PROBE_END();
+
+            PROBE_BEGIN("p9.gui.dpi.adjust_192");
+                RECT r = { 0, 0, 200, 100 };
+                _ret = (uint64_t)pAdjDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, 192);
+                snprintf(_extra, sizeof(_extra), "w=%ld h=%ld", (long)(r.right - r.left), (long)(r.bottom - r.top));
+            PROBE_END();
+
+            PROBE_BEGIN("p9.gui.dpi.adjust_menu_144");
+                RECT r0 = { 0, 0, 200, 100 }, r1 = { 0, 0, 200, 100 };
+                BOOL b0 = pAdjDpi(&r0, WS_OVERLAPPEDWINDOW, FALSE, 0, 144);
+                BOOL b1 = pAdjDpi(&r1, WS_OVERLAPPEDWINDOW, TRUE, 0, 144);
+                _ret = (b0 && b1) ? 1 : 0;
+                snprintf(_extra, sizeof(_extra), "dh=%ld", (long)((r1.bottom - r1.top) - (r0.bottom - r0.top)));
+            PROBE_END();
+
+            PROBE_BEGIN("p9.gui.dpi.adjust_popup_unchanged");
+                RECT r = { 10, 20, 210, 120 };
+                _ret = (uint64_t)pAdjDpi(&r, WS_POPUP, FALSE, 0, 192);
+                snprintf(_extra, sizeof(_extra), "same=%d",
+                         (r.left == 10 && r.top == 20 && r.right == 210 && r.bottom == 120) ? 1 : 0);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.gui.dpi.adjust_dpi0");
+                RECT r = { 0, 0, 200, 100 };
+                _ret = (uint64_t)pAdjDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, 0);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.gui.dpi.adjust_null_rect");
+                _ret = (uint64_t)pAdjDpi(NULL, WS_OVERLAPPEDWINDOW, FALSE, 0, 96);
+            PROBE_END();
+        }
+
+        if (pGetDpiW) {
+            PROBE_BEGIN("p9.gui.dpi.getdpiforwindow_valid");
+                UINT d = hMain ? pGetDpiW(hMain) : 0;
+                _ret = (d >= 96) ? 1 : 0;
+            PROBE_END();
+            PROBE_BEGIN("p9.gui.dpi.getdpiforwindow_bogus");
+                _ret = (uint64_t)pGetDpiW((HWND)g_bogus_h);
+            PROBE_END();
+        }
+    }
+
+    PROBE_BEGIN("p9.gui.cursor.showcursor_counter");
+        int c0 = ShowCursor(TRUE);
+        int c1 = ShowCursor(TRUE);
+        int c2 = ShowCursor(FALSE);
+        int c3 = ShowCursor(FALSE);
+        /* restore back to initial counter (c0 - 1) */
+        _ret = (c1 - c0 == 1 && c2 - c0 == 0 && c3 - c0 == -1) ? 1 : 0;
+    PROBE_END();
+
+    PROBE_BEGIN("p9.gui.capture.release_none");
+        _ret = (uint64_t)ReleaseCapture();
+    PROBE_END();
+
+    PROBE_BEGIN("p9.gui.capture.set_bogus");
+        _ret = (SetCapture((HWND)g_bogus_h) != NULL) ? 1 : 0;
+    PROBE_END();
+
+    /* Clipboard */
+    PROBE_BEGIN("p9.gui.clip.roundtrip_unicode");
+        BOOL op = OpenClipboard(hMain);
+        BOOL em = op ? EmptyClipboard() : FALSE;
+        HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, 16);
+        if (hg) {
+            WCHAR *p = (WCHAR *)GlobalLock(hg);
+            if (p) { wcscpy(p, L"P9Clip"); GlobalUnlock(hg); }
+        }
+        HANDLE sd = (op && hg) ? SetClipboardData(CF_UNICODETEXT, hg) : NULL;
+        if (!sd && hg) GlobalFree(hg);
+        BOOL avail = IsClipboardFormatAvailable(CF_UNICODETEXT);
+        HANDLE gd = op ? GetClipboardData(CF_UNICODETEXT) : NULL;
+        int eq = 0;
+        if (gd) {
+            const WCHAR *s = (const WCHAR *)GlobalLock(gd);
+            if (s) { eq = (wcscmp(s, L"P9Clip") == 0) ? 1 : 0; GlobalUnlock(gd); }
+        }
+        int cnt = CountClipboardFormats();
+        if (op) { EmptyClipboard(); CloseClipboard(); }
+        _ret = (op && em && sd && avail && eq) ? 1 : 0;
+        snprintf(_extra, sizeof(_extra), "cnt_ge1=%d", cnt >= 1 ? 1 : 0);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.gui.clip.open_bogus_hwnd");
+        _ret = (uint64_t)OpenClipboard((HWND)g_bogus_h);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.gui.clip.set_without_open");
+        _ret = (SetClipboardData(CF_UNICODETEXT, NULL) != NULL) ? 1 : 0;
+    PROBE_END();
+
+    PROBE_BEGIN("p9.gui.clip.register_format");
+        UINT f1 = RegisterClipboardFormatW(L"P9OracleCustomFmt");
+        UINT f2 = RegisterClipboardFormatW(L"P9OracleCustomFmt");
+        WCHAR nm[64]; nm[0] = 0;
+        int nl = f1 ? GetClipboardFormatNameW(f1, nm, 64) : 0;
+        _ret = (f1 >= 0xC000 && f1 == f2 && nl == 17 && wcscmp(nm, L"P9OracleCustomFmt") == 0) ? 1 : 0;
+    PROBE_END();
+
+    PROBE_BEGIN("p9.gui.clip.register_empty");
+        _ret = (uint64_t)RegisterClipboardFormatW(L"");
+    PROBE_END();
+
+    /* --- p9.gdi.*: CreateDIBSection, CombineRgn/SelectClipRgn, SaveDC/RestoreDC --- */
+    {
+        HDC hdc = CreateCompatibleDC(NULL);
+        PROBE_BEGIN("p9.gdi.dib.topdown_vs_bottomup");
+            BITMAPINFO bi;
+            memset(&bi, 0, sizeof(bi));
+            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth = 16;
+            bi.bmiHeader.biHeight = -16; /* top-down */
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            void *bitsTD = NULL, *bitsBU = NULL;
+            HBITMAP hTD = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &bitsTD, NULL, 0);
+            bi.bmiHeader.biHeight = 16;  /* bottom-up */
+            HBITMAP hBU = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &bitsBU, NULL, 0);
+            COLORREF td0 = 0, td15 = 0, bu0 = 0, bu15 = 0;
+            if (hTD && bitsTD && hBU && bitsBU && hdc) {
+                memset(bitsTD, 0, 16 * 16 * 4);
+                memset(bitsBU, 0, 16 * 16 * 4);
+                /* BGRA 0x00112233 => R=0x11, G=0x22, B=0x33 => COLORREF 0x00332211 */
+                ((uint32_t *)bitsTD)[0] = 0x00112233u;
+                ((uint32_t *)bitsBU)[0] = 0x00112233u;
+                HGDIOBJ old = SelectObject(hdc, hTD);
+                td0 = GetPixel(hdc, 0, 0);
+                td15 = GetPixel(hdc, 0, 15);
+                SelectObject(hdc, hBU);
+                bu0 = GetPixel(hdc, 0, 0);
+                bu15 = GetPixel(hdc, 0, 15);
+                SelectObject(hdc, old);
+            }
+            _ret = (hTD && hBU) ? 1 : 0;
+            snprintf(_extra, sizeof(_extra), "td=0x%lx,0x%lx bu=0x%lx,0x%lx",
+                     (unsigned long)td0, (unsigned long)td15, (unsigned long)bu0, (unsigned long)bu15);
+            if (hTD) DeleteObject(hTD);
+            if (hBU) DeleteObject(hBU);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gdi.dib.getobject_and_bitblt");
+            BITMAPINFO bi;
+            memset(&bi, 0, sizeof(bi));
+            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth = 8; bi.bmiHeader.biHeight = -8;
+            bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            void *b1 = NULL, *b2 = NULL;
+            HBITMAP h1 = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &b1, NULL, 0);
+            HBITMAP h2 = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &b2, NULL, 0);
+            HDC dc2 = CreateCompatibleDC(NULL);
+            DIBSECTION ds; memset(&ds, 0, sizeof(ds));
+            int go = h1 ? GetObjectW(h1, sizeof(ds), &ds) : 0;
+            int blt_eq = 0;
+            if (h1 && h2 && b1 && b2 && hdc && dc2) {
+                ((uint32_t *)b1)[3 * 8 + 5] = 0x00AABBCCu;
+                HGDIOBJ o1 = SelectObject(hdc, h1);
+                HGDIOBJ o2 = SelectObject(dc2, h2);
+                BitBlt(dc2, 0, 0, 8, 8, hdc, 0, 0, SRCCOPY);
+                GdiFlush();
+                blt_eq = ((((uint32_t *)b2)[3 * 8 + 5] & 0x00FFFFFFu) == 0x00AABBCCu) ? 1 : 0;
+                SelectObject(hdc, o1);
+                SelectObject(dc2, o2);
+            }
+            _ret = (go == (int)sizeof(DIBSECTION) && ds.dsBm.bmWidth == 8 && ds.dsBm.bmHeight == 8 && blt_eq) ? 1 : 0;
+            if (dc2) DeleteDC(dc2);
+            if (h1) DeleteObject(h1);
+            if (h2) DeleteObject(h2);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gdi.dib.zero_width");
+            BITMAPINFO bi; memset(&bi, 0, sizeof(bi));
+            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth = 0; bi.bmiHeader.biHeight = 16;
+            bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+            void *bits = NULL;
+            HBITMAP hb = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+            _ret = (hb != NULL) ? 1 : 0;
+            if (hb) DeleteObject(hb);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gdi.dib.null_bmi");
+            void *bits = NULL;
+            _ret = (CreateDIBSection(hdc, NULL, DIB_RGB_COLORS, &bits, NULL, 0) != NULL) ? 1 : 0;
+        PROBE_END();
+
+        /* Regions & Clipping */
+        {
+            HRGN rA = CreateRectRgn(0, 0, 20, 20);
+            HRGN rB = CreateRectRgn(10, 10, 30, 30);
+            HRGN rC = CreateRectRgn(50, 50, 60, 60);
+            HRGN rOut = CreateRectRgn(0, 0, 0, 0);
+
+            PROBE_BEGIN("p9.gdi.rgn.combine_and_overlap");
+                _ret = (uint64_t)(uint32_t)CombineRgn(rOut, rA, rB, RGN_AND);
+                RECT box; memset(&box, 0, sizeof(box));
+                GetRgnBox(rOut, &box);
+                snprintf(_extra, sizeof(_extra), "%ld,%ld,%ld,%ld",
+                         (long)box.left, (long)box.top, (long)box.right, (long)box.bottom);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.gdi.rgn.combine_and_disjoint");
+                _ret = (uint64_t)(uint32_t)CombineRgn(rOut, rA, rC, RGN_AND);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.gdi.rgn.combine_or_complex");
+                _ret = (uint64_t)(uint32_t)CombineRgn(rOut, rA, rB, RGN_OR);
+                snprintf(_extra, sizeof(_extra), "in1=%d in2=%d out=%d",
+                         PtInRegion(rOut, 5, 5) ? 1 : 0,
+                         PtInRegion(rOut, 25, 25) ? 1 : 0,
+                         PtInRegion(rOut, 25, 5) ? 1 : 0);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.gdi.rgn.combine_xor");
+                _ret = (uint64_t)(uint32_t)CombineRgn(rOut, rA, rB, RGN_XOR);
+                snprintf(_extra, sizeof(_extra), "mid=%d corner=%d",
+                         PtInRegion(rOut, 15, 15) ? 1 : 0,
+                         PtInRegion(rOut, 5, 5) ? 1 : 0);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.gdi.rgn.combine_diff");
+                _ret = (uint64_t)(uint32_t)CombineRgn(rOut, rA, rB, RGN_DIFF);
+                snprintf(_extra, sizeof(_extra), "mid=%d corner=%d",
+                         PtInRegion(rOut, 15, 15) ? 1 : 0,
+                         PtInRegion(rOut, 5, 5) ? 1 : 0);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.gdi.rgn.combine_copy_equal_offset");
+                int c = CombineRgn(rOut, rA, NULL, RGN_COPY);
+                BOOL eq1 = EqualRgn(rOut, rA);
+                int off = OffsetRgn(rOut, 5, 5);
+                BOOL eq2 = EqualRgn(rOut, rA);
+                _ret = (c == SIMPLEREGION && eq1 && off == SIMPLEREGION && !eq2) ? 1 : 0;
+            PROBE_END();
+
+            PROBE_BEGIN("p9.gdi.rgn.select_clip_and_intersect");
+                BITMAPINFO bi; memset(&bi, 0, sizeof(bi));
+                bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+                bi.bmiHeader.biWidth = 64; bi.bmiHeader.biHeight = -64;
+                bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32;
+                void *bits = NULL;
+                HBITMAP hb = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+                HGDIOBJ old = hb ? SelectObject(hdc, hb) : NULL;
+                int s1 = SelectClipRgn(hdc, rA);
+                int s2 = IntersectClipRect(hdc, 5, 5, 25, 25);
+                RECT cb; memset(&cb, 0, sizeof(cb));
+                int gb = GetClipBox(hdc, &cb);
+                SelectClipRgn(hdc, NULL);
+                if (old) SelectObject(hdc, old);
+                if (hb) DeleteObject(hb);
+                _ret = (s1 == SIMPLEREGION && s2 == SIMPLEREGION && gb == SIMPLEREGION) ? 1 : 0;
+                snprintf(_extra, sizeof(_extra), "%ld,%ld,%ld,%ld",
+                         (long)cb.left, (long)cb.top, (long)cb.right, (long)cb.bottom);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.gdi.rgn.combine_bad_mode");
+                _ret = (uint64_t)(uint32_t)CombineRgn(rOut, rA, rB, 99);
+            PROBE_END();
+
+            if (rA) DeleteObject(rA);
+            if (rB) DeleteObject(rB);
+            if (rC) DeleteObject(rC);
+            if (rOut) DeleteObject(rOut);
+        }
+
+        /* SaveDC / RestoreDC stack */
+        PROBE_BEGIN("p9.gdi.dc.save_restore_stack");
+            SetTextColor(hdc, RGB(1, 2, 3));
+            SetBkMode(hdc, OPAQUE);
+            int s1 = SaveDC(hdc);
+            SetTextColor(hdc, RGB(10, 20, 30));
+            SetBkMode(hdc, TRANSPARENT);
+            int s2 = SaveDC(hdc);
+            SetTextColor(hdc, RGB(99, 88, 77));
+            BOOL r1 = RestoreDC(hdc, -1);
+            COLORREF c1 = GetTextColor(hdc);
+            int m1 = GetBkMode(hdc);
+            BOOL r2 = RestoreDC(hdc, s1);
+            COLORREF c0 = GetTextColor(hdc);
+            int m0 = GetBkMode(hdc);
+            _ret = (s1 == 1 && s2 == 2 && r1 && r2 &&
+                    c1 == RGB(10, 20, 30) && m1 == TRANSPARENT &&
+                    c0 == RGB(1, 2, 3) && m0 == OPAQUE) ? 1 : 0;
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gdi.dc.restore_bad_level");
+            _ret = (uint64_t)RestoreDC(hdc, 99);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gdi.dc.restore_null_dc");
+            _ret = (uint64_t)RestoreDC(NULL, -1);
+        PROBE_END();
+
+        if (hdc) DeleteDC(hdc);
+    }
+
+    if (hMain) { DestroyWindow(hMain); g_p9_main_hwnd = NULL; }
+    if (clsAtom) UnregisterClassW(L"P9GuiSeqCls", hInst);
+
+    /* --- p9.dwrite.*: DirectWrite SystemFontCollection + TextFormat + TextLayout --- */
+    {
+        typedef HRESULT (WINAPI *fn_DWriteCreateFactory)(UINT, const GUID *, void **);
+        typedef ULONG   (WINAPI *fn_Release)(void *);
+        typedef HRESULT (WINAPI *fn_GetSysFonts)(void *, void **, BOOL);
+        typedef UINT32  (WINAPI *fn_GetFamCount)(void *);
+        typedef HRESULT (WINAPI *fn_FindFam)(void *, const WCHAR *, UINT32 *, BOOL *);
+        typedef HRESULT (WINAPI *fn_CreateFmt)(void *, const WCHAR *, void *, UINT, UINT, UINT, FLOAT, const WCHAR *, void **);
+        typedef HRESULT (WINAPI *fn_SetU32)(void *, UINT32);
+        typedef UINT32  (WINAPI *fn_GetU32)(void *);
+        typedef FLOAT   (WINAPI *fn_GetFlt)(void *);
+        typedef HRESULT (WINAPI *fn_SetFlt)(void *, FLOAT);
+        typedef HRESULT (WINAPI *fn_CreateLay)(void *, const WCHAR *, UINT32, void *, FLOAT, FLOAT, void **);
+        typedef struct {
+            FLOAT left, top, width, widthWithTrailing, height, layoutWidth, layoutHeight;
+            UINT32 maxBidiDepth, lineCount;
+        } P9_DWRITE_METRICS;
+        typedef HRESULT (WINAPI *fn_GetMetrics)(void *, P9_DWRITE_METRICS *);
+
+        static const GUID iid_dwfac = { 0xb859ee5a, 0xd838, 0x4b5b, { 0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48 } };
+        fn_DWriteCreateFactory pDWC = (fn_DWriteCreateFactory)gpa("dwrite.dll", "DWriteCreateFactory");
+        void *fac = NULL;
+        if (pDWC) {
+            PROBE_BEGIN("p9.dwrite.create_factory");
+                _ret = (uint32_t)pDWC(0 /* SHARED */, &iid_dwfac, &fac);
+            PROBE_END();
+
+            if (fac) {
+                void **fvt = *(void ***)fac;
+                void *coll = NULL;
+                PROBE_BEGIN("p9.dwrite.sys_font_collection");
+                    _ret = (uint32_t)((fn_GetSysFonts)fvt[3])(fac, &coll, FALSE);
+                    UINT32 cnt = 0;
+                    if (coll) {
+                        void **cvt = *(void ***)coll;
+                        cnt = ((fn_GetFamCount)cvt[3])(coll);
+                    }
+                    snprintf(_extra, sizeof(_extra), "cnt_gt0=%d", cnt > 0 ? 1 : 0);
+                PROBE_END();
+
+                if (coll) {
+                    void **cvt = *(void ***)coll;
+                    PROBE_BEGIN("p9.dwrite.find_family_segoe");
+                        UINT32 idx = 0; BOOL ex = FALSE;
+                        _ret = (uint32_t)((fn_FindFam)cvt[5])(coll, L"Segoe UI", &idx, &ex);
+                        snprintf(_extra, sizeof(_extra), "ex=%d", ex ? 1 : 0);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p9.dwrite.find_family_missing");
+                        UINT32 idx = 999; BOOL ex = TRUE;
+                        _ret = (uint32_t)((fn_FindFam)cvt[5])(coll, L"__NoSuchFontP9__", &idx, &ex);
+                        snprintf(_extra, sizeof(_extra), "ex=%d", ex ? 1 : 0);
+                    PROBE_END();
+
+                    ((fn_Release)cvt[2])(coll);
+                }
+
+                void *fmt = NULL;
+                PROBE_BEGIN("p9.dwrite.create_text_format_ok");
+                    _ret = (uint32_t)((fn_CreateFmt)fvt[15])(fac, L"Arial", NULL, 400, 0, 5, 16.0f, L"en-US", &fmt);
+                PROBE_END();
+
+                PROBE_BEGIN("p9.dwrite.create_text_format_bad_weight");
+                    void *bf = NULL;
+                    _ret = (uint32_t)((fn_CreateFmt)fvt[15])(fac, L"Arial", NULL, 0, 0, 5, 16.0f, L"en-US", &bf);
+                    if (bf) ((fn_Release)(*(void ***)bf)[2])(bf);
+                PROBE_END();
+
+                if (fmt) {
+                    void **tvt = *(void ***)fmt;
+                    PROBE_BEGIN("p9.dwrite.text_format_props");
+                        FLOAT sz = ((fn_GetFlt)tvt[25])(fmt);
+                        UINT32 wt = ((fn_GetU32)tvt[22])(fmt);
+                        UINT32 flen = ((fn_GetU32)tvt[20])(fmt);
+                        HRESULT sa = ((fn_SetU32)tvt[3])(fmt, 2 /* CENTER */);
+                        UINT32 ga = ((fn_GetU32)tvt[11])(fmt);
+                        HRESULT sw = ((fn_SetU32)tvt[5])(fmt, 1 /* NO_WRAP */);
+                        UINT32 gw = ((fn_GetU32)tvt[13])(fmt);
+                        _ret = (sa == 0 && sw == 0 && sz == 16.0f && wt == 400 && flen == 5 && ga == 2 && gw == 1) ? 1 : 0;
+                    PROBE_END();
+
+                    void *lay = NULL;
+                    PROBE_BEGIN("p9.dwrite.create_text_layout_ok");
+                        _ret = (uint32_t)((fn_CreateLay)fvt[18])(fac, L"Hello\nWorld", 11, fmt, 200.0f, 100.0f, &lay);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p9.dwrite.create_text_layout_null_fmt");
+                        void *bl = NULL;
+                        _ret = (uint32_t)((fn_CreateLay)fvt[18])(fac, L"Hi", 2, NULL, 100.0f, 100.0f, &bl);
+                        if (bl) ((fn_Release)(*(void ***)bl)[2])(bl);
+                    PROBE_END();
+
+                    if (lay) {
+                        void **lvt = *(void ***)lay;
+                        PROBE_BEGIN("p9.dwrite.text_layout_metrics");
+                            P9_DWRITE_METRICS m; memset(&m, 0, sizeof(m));
+                            _ret = (uint32_t)((fn_GetMetrics)lvt[60])(lay, &m);
+                            snprintf(_extra, sizeof(_extra), "lines=%lu wgt0=%d hgt0=%d lw200=%d",
+                                     (unsigned long)m.lineCount, m.width > 0.0f ? 1 : 0,
+                                     m.height > 0.0f ? 1 : 0, m.layoutWidth == 200.0f ? 1 : 0);
+                        PROBE_END();
+
+                        PROBE_BEGIN("p9.dwrite.text_layout_set_maxwidth");
+                            HRESULT hr = ((fn_SetFlt)lvt[28])(lay, 50.0f);
+                            FLOAT mw = ((fn_GetFlt)lvt[42])(lay);
+                            _ret = (uint32_t)hr;
+                            snprintf(_extra, sizeof(_extra), "mw50=%d", mw == 50.0f ? 1 : 0);
+                        PROBE_END();
+
+                        ((fn_Release)lvt[2])(lay);
+                    }
+                    ((fn_Release)tvt[2])(fmt);
+                }
+                ((fn_Release)fvt[2])(fac);
+            }
+        }
+    }
+}
+
+/* ---------- Section 9.2: COM Apartments, Marshaling, Storage, ActCtx, Loader & SEH ---------- */
+
+typedef struct {
+    DWORD coinit_first;
+    DWORD coinit_second;
+    HRESULT hr1, hr2, hr3, hr_apt;
+    int apt_type, apt_qual;
+} p9_apt_res_t;
+
+static DWORD WINAPI p9_apt_thread(LPVOID param)
+{
+    typedef HRESULT (WINAPI *fn_CoInitEx)(void *, DWORD);
+    typedef void    (WINAPI *fn_CoUninit)(void);
+    typedef HRESULT (WINAPI *fn_CoGetApt)(int *, int *);
+    fn_CoInitEx pCI = (fn_CoInitEx)gpa("ole32.dll", "CoInitializeEx");
+    fn_CoUninit pCU = (fn_CoUninit)gpa("ole32.dll", "CoUninitialize");
+    fn_CoGetApt pGA = (fn_CoGetApt)gpa("ole32.dll", "CoGetApartmentType");
+    p9_apt_res_t *r = (p9_apt_res_t *)param;
+    r->hr1 = pCI ? pCI(NULL, r->coinit_first) : (HRESULT)0x80004001u;
+    r->hr2 = pCI ? pCI(NULL, r->coinit_first) : (HRESULT)0x80004001u;
+    r->hr3 = pCI ? pCI(NULL, r->coinit_second) : (HRESULT)0x80004001u;
+    r->apt_type = -1; r->apt_qual = -1;
+    r->hr_apt = pGA ? pGA(&r->apt_type, &r->apt_qual) : (HRESULT)0x80004001u;
+    if (pCU) {
+        if (r->hr2 >= 0) pCU();
+        if (r->hr1 >= 0) pCU();
+    }
+    return 0;
+}
+
+typedef struct {
+    void  *git;
+    DWORD  cookie;
+    void  *marshal_stm;
+    HRESULT hr_git;
+    HRESULT hr_unmarshal;
+    int    git_eq;
+    int    unm_eq;
+} p9_com_xthr_t;
+
+static DWORD WINAPI p9_com_marshal_worker(LPVOID param)
+{
+    typedef HRESULT (WINAPI *fn_CoInitEx)(void *, DWORD);
+    typedef void    (WINAPI *fn_CoUninit)(void);
+    typedef HRESULT (WINAPI *fn_GetIfaceRel)(void *, const GUID *, void **);
+    typedef HRESULT (WINAPI *fn_GitGet)(void *, DWORD, const GUID *, void **);
+    typedef HRESULT (WINAPI *fn_StmRead)(void *, void *, ULONG, ULONG *);
+    typedef HRESULT (WINAPI *fn_StmSeek)(void *, LARGE_INTEGER, DWORD, ULARGE_INTEGER *);
+    typedef ULONG   (WINAPI *fn_Release)(void *);
+    static const GUID iid_istm = { 0x0000000c, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+    p9_com_xthr_t *ctx = (p9_com_xthr_t *)param;
+    fn_CoInitEx pCI = (fn_CoInitEx)gpa("ole32.dll", "CoInitializeEx");
+    fn_CoUninit pCU = (fn_CoUninit)gpa("ole32.dll", "CoUninitialize");
+    fn_GetIfaceRel pGIR = (fn_GetIfaceRel)gpa("ole32.dll", "CoGetInterfaceAndReleaseStream");
+    if (pCI) pCI(NULL, 0 /* COINIT_MULTITHREADED */);
+
+    if (ctx->git && ctx->cookie) {
+        void **gvt = *(void ***)ctx->git;
+        void *stm = NULL;
+        ctx->hr_git = ((fn_GitGet)gvt[5])(ctx->git, ctx->cookie, &iid_istm, &stm);
+        if (ctx->hr_git == 0 && stm) {
+            void **svt = *(void ***)stm;
+            LARGE_INTEGER z = {0};
+            ((fn_StmSeek)svt[5])(stm, z, 0, NULL);
+            char buf[16]; memset(buf, 0, sizeof(buf)); ULONG rd = 0;
+            if (((fn_StmRead)svt[3])(stm, buf, 8, &rd) == 0 && rd == 8 && memcmp(buf, "P9Stream", 8) == 0)
+                ctx->git_eq = 1;
+            ((fn_Release)svt[2])(stm);
+        }
+    }
+    if (ctx->marshal_stm && pGIR) {
+        void *stm = NULL;
+        ctx->hr_unmarshal = pGIR(ctx->marshal_stm, &iid_istm, &stm);
+        if (ctx->hr_unmarshal == 0 && stm) {
+            void **svt = *(void ***)stm;
+            LARGE_INTEGER z = {0};
+            ((fn_StmSeek)svt[5])(stm, z, 0, NULL);
+            char buf[16]; memset(buf, 0, sizeof(buf)); ULONG rd = 0;
+            if (((fn_StmRead)svt[3])(stm, buf, 8, &rd) == 0 && rd == 8 && memcmp(buf, "P9Stream", 8) == 0)
+                ctx->unm_eq = 1;
+            ((fn_Release)svt[2])(stm);
+        }
+    }
+    if (pCU) pCU();
+    return 0;
+}
+
+#ifdef _WIN64
+typedef struct {
+    DWORD BeginAddress;
+    DWORD EndAddress;
+    DWORD UnwindData;
+} P9_RUNTIME_FUNCTION;
+
+static P9_RUNTIME_FUNCTION g_p9_cb_rf;
+static volatile LONG g_p9_cb_hits = 0;
+
+static P9_RUNTIME_FUNCTION *p9_rf_callback(DWORD64 ControlPc, PVOID Context)
+{
+    (void)ControlPc;
+    (void)Context;
+    InterlockedIncrement(&g_p9_cb_hits);
+    return &g_p9_cb_rf;
+}
+
+static volatile DWORD g_p9_xmm_exc_code = 0;
+static volatile void *g_p9_xmm_fault_ip = NULL;
+static volatile int   g_p9_xmm_modify_mode = 0;
+
+static LONG CALLBACK p9_xmm_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+        g_p9_xmm_fault_ip != NULL &&
+        ep->ContextRecord->Rip == (DWORD64)(uintptr_t)g_p9_xmm_fault_ip) {
+        g_p9_xmm_exc_code = ep->ExceptionRecord->ExceptionCode;
+        /* Skip the 2-byte faulting `mov eax, [rax]` (8B 00) */
+        ep->ContextRecord->Rip += 2;
+        if (g_p9_xmm_modify_mode) {
+            /* Write known pattern into XMM6 in ContextRecord to verify NtContinue restoration */
+            ep->ContextRecord->Xmm6.Low  = 0xDEADBEEFCAFEBABEULL;
+            ep->ContextRecord->Xmm6.High = 0x1122334455667788ULL;
+        }
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
+/* Stack overflow + _resetstkoflw worker (dual-arch x64 & x86) */
+typedef struct {
+    volatile DWORD first_exc;
+    volatile int   reset_ok;
+    volatile DWORD second_exc;
+} p9_stkoflw_res_t;
+
+static volatile int g_p9_sink = 0;
+static void p9_burn_stack(int depth)
+{
+    volatile char buf[4096];
+    buf[0] = (char)depth;
+    g_p9_sink += buf[0];
+    if (depth < 100000) p9_burn_stack(depth + 1);
+}
+
+#ifndef _MSC_VER
+static volatile DWORD g_p9_stk_tid = 0;
+static jmp_buf g_p9_stk_jmp;
+static volatile DWORD g_p9_stk_code = 0;
+
+static LONG CALLBACK p9_stk_veh(EXCEPTION_POINTERS *ep)
+{
+    if (GetCurrentThreadId() == g_p9_stk_tid &&
+        ep->ExceptionRecord->ExceptionCode == EXCEPTION_STACK_OVERFLOW) {
+        g_p9_stk_code = ep->ExceptionRecord->ExceptionCode;
+        longjmp(g_p9_stk_jmp, 1);
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
+static DWORD WINAPI p9_stkoflw_worker(LPVOID param)
+{
+    typedef int (__cdecl *fn_resetstkoflw)(void);
+    fn_resetstkoflw pReset = (fn_resetstkoflw)gpa("ucrtbase.dll", "_resetstkoflw");
+    if (!pReset) pReset = (fn_resetstkoflw)gpa("msvcrt.dll", "_resetstkoflw");
+    p9_stkoflw_res_t *r = (p9_stkoflw_res_t *)param;
+#ifdef _MSC_VER
+    __try {
+        p9_burn_stack(0);
+    } __except (GetExceptionCode() == EXCEPTION_STACK_OVERFLOW ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        r->first_exc = GetExceptionCode();
+    }
+    if (r->first_exc == EXCEPTION_STACK_OVERFLOW && pReset) {
+        r->reset_ok = pReset() ? 1 : 0;
+        if (r->reset_ok) {
+            __try {
+                p9_burn_stack(0);
+            } __except (GetExceptionCode() == EXCEPTION_STACK_OVERFLOW ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+                r->second_exc = GetExceptionCode();
+            }
+            if (r->second_exc == EXCEPTION_STACK_OVERFLOW) pReset();
+        }
+    }
+#else
+    g_p9_stk_tid = GetCurrentThreadId();
+    g_p9_stk_code = 0;
+    PVOID vh = AddVectoredExceptionHandler(1, p9_stk_veh);
+    if (setjmp(g_p9_stk_jmp) == 0) {
+        p9_burn_stack(0);
+    } else {
+        r->first_exc = g_p9_stk_code;
+    }
+    if (r->first_exc == EXCEPTION_STACK_OVERFLOW && pReset) {
+        r->reset_ok = pReset() ? 1 : 0;
+        if (r->reset_ok) {
+            g_p9_stk_code = 0;
+            if (setjmp(g_p9_stk_jmp) == 0) {
+                p9_burn_stack(0);
+            } else {
+                r->second_exc = g_p9_stk_code;
+            }
+            if (r->second_exc == EXCEPTION_STACK_OVERFLOW) pReset();
+        }
+    }
+    if (vh) RemoveVectoredExceptionHandler(vh);
+    g_p9_stk_tid = 0;
+#endif
+    return 0;
+}
+
+static void probe_pass9_com_seh(void)
+{
+    typedef HRESULT (WINAPI *fn_CoInitEx)(void *, DWORD);
+    typedef void    (WINAPI *fn_CoUninit)(void);
+    typedef HRESULT (WINAPI *fn_CoCreateInstance)(const GUID *, void *, DWORD, const GUID *, void **);
+    typedef HRESULT (WINAPI *fn_CreateStreamOnHGlobal)(HGLOBAL, BOOL, void **);
+    typedef HRESULT (WINAPI *fn_CoMarshalIT)(const GUID *, void *, void **);
+    typedef HRESULT (WINAPI *fn_CoCreateFTM)(void *, void **);
+    typedef HRESULT (WINAPI *fn_StgCreateDocfile)(const WCHAR *, DWORD, DWORD, void **);
+    typedef HRESULT (WINAPI *fn_StgOpenStorage)(const WCHAR *, void *, DWORD, void *, DWORD, void **);
+    typedef HRESULT (WINAPI *fn_StgIsStorageFile)(const WCHAR *);
+    typedef HRESULT (WINAPI *fn_QI)(void *, const GUID *, void **);
+    typedef ULONG   (WINAPI *fn_Release)(void *);
+    typedef HRESULT (WINAPI *fn_StmRead)(void *, void *, ULONG, ULONG *);
+    typedef HRESULT (WINAPI *fn_StmWrite)(void *, const void *, ULONG, ULONG *);
+    typedef HRESULT (WINAPI *fn_StmSeek)(void *, LARGE_INTEGER, DWORD, ULARGE_INTEGER *);
+    typedef HRESULT (WINAPI *fn_GitReg)(void *, void *, const GUID *, DWORD *);
+    typedef HRESULT (WINAPI *fn_GitRev)(void *, DWORD);
+    typedef HRESULT (WINAPI *fn_GitGet)(void *, DWORD, const GUID *, void **);
+    typedef HRESULT (WINAPI *fn_StgCreateStm)(void *, const WCHAR *, DWORD, DWORD, DWORD, void **);
+    typedef HRESULT (WINAPI *fn_StgOpenStm)(void *, const WCHAR *, void *, DWORD, DWORD, void **);
+    typedef HRESULT (WINAPI *fn_StgCreateStg)(void *, const WCHAR *, DWORD, DWORD, DWORD, void **);
+    typedef HRESULT (WINAPI *fn_StgOpenStg)(void *, const WCHAR *, void *, DWORD, void *, DWORD, void **);
+    typedef HRESULT (WINAPI *fn_StgCommit)(void *, DWORD);
+    typedef HRESULT (WINAPI *fn_StgDestroy)(void *, const WCHAR *);
+    typedef HRESULT (WINAPI *fn_StgRename)(void *, const WCHAR *, const WCHAR *);
+    typedef HRESULT (WINAPI *fn_StgStat)(void *, void *, DWORD);
+
+    fn_CoInitEx pCI = (fn_CoInitEx)gpa("ole32.dll", "CoInitializeEx");
+    fn_CoUninit pCU = (fn_CoUninit)gpa("ole32.dll", "CoUninitialize");
+    fn_CoCreateInstance pCCI = (fn_CoCreateInstance)gpa("ole32.dll", "CoCreateInstance");
+    fn_CreateStreamOnHGlobal pCSH = (fn_CreateStreamOnHGlobal)gpa("ole32.dll", "CreateStreamOnHGlobal");
+    fn_CoMarshalIT pCMIT = (fn_CoMarshalIT)gpa("ole32.dll", "CoMarshalInterThreadInterfaceInStream");
+    fn_CoCreateFTM pFTM = (fn_CoCreateFTM)gpa("ole32.dll", "CoCreateFreeThreadedMarshaler");
+    fn_StgCreateDocfile pStgCreate = (fn_StgCreateDocfile)gpa("ole32.dll", "StgCreateDocfile");
+    fn_StgOpenStorage pStgOpen = (fn_StgOpenStorage)gpa("ole32.dll", "StgOpenStorage");
+    fn_StgIsStorageFile pStgIs = (fn_StgIsStorageFile)gpa("ole32.dll", "StgIsStorageFile");
+
+    static const GUID clsid_git = { 0x00000323, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+    static const GUID iid_git   = { 0x00000146, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+    static const GUID iid_istm  = { 0x0000000c, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+    static const GUID iid_imarsh= { 0x00000003, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+
+    /* --- p9.com.apt.*: STA vs MTA, GIT, Marshaling, FTM --- */
+    if (pCI && pCU) {
+        p9_apt_res_t sta = { 2 /* STA */, 0 /* MTA */, 0, 0, 0, 0, -1, -1 };
+        HANDLE t1 = CreateThread(NULL, 0, p9_apt_thread, &sta, 0, NULL);
+        if (t1) { WaitForSingleObject(t1, 3000); CloseHandle(t1); }
+        PROBE_BEGIN("p9.com.apt.sta_init1"); _ret = (uint32_t)sta.hr1; PROBE_END();
+        PROBE_BEGIN("p9.com.apt.sta_init2_sfalse"); _ret = (uint32_t)sta.hr2; PROBE_END();
+        PROBE_BEGIN("p9.com.apt.sta_to_mta_changed_mode"); _ret = (uint32_t)sta.hr3; PROBE_END();
+        PROBE_BEGIN("p9.com.apt.sta_get_type");
+            _ret = (uint32_t)sta.hr_apt;
+            snprintf(_extra, sizeof(_extra), "t=%d q=%d", sta.apt_type, sta.apt_qual);
+        PROBE_END();
+
+        p9_apt_res_t mta = { 0 /* MTA */, 2 /* STA */, 0, 0, 0, 0, -1, -1 };
+        HANDLE t2 = CreateThread(NULL, 0, p9_apt_thread, &mta, 0, NULL);
+        if (t2) { WaitForSingleObject(t2, 3000); CloseHandle(t2); }
+        PROBE_BEGIN("p9.com.apt.mta_init1"); _ret = (uint32_t)mta.hr1; PROBE_END();
+        PROBE_BEGIN("p9.com.apt.mta_init2_sfalse"); _ret = (uint32_t)mta.hr2; PROBE_END();
+        PROBE_BEGIN("p9.com.apt.mta_to_sta_changed_mode"); _ret = (uint32_t)mta.hr3; PROBE_END();
+        PROBE_BEGIN("p9.com.apt.mta_get_type");
+            _ret = (uint32_t)mta.hr_apt;
+            snprintf(_extra, sizeof(_extra), "t=%d q=%d", mta.apt_type, mta.apt_qual);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.com.apt.reserved_nonnull");
+            _ret = (uint32_t)pCI((void *)(uintptr_t)1, 0);
+        PROBE_END();
+
+        /* Initialize COM on current thread (if not already) for GIT/Marshaling/FTM */
+        HRESULT ci_hr = pCI(NULL, 0);
+        int did_ci = (ci_hr >= 0);
+
+        void *pStm = NULL;
+        if (pCSH && pCSH(NULL, TRUE, &pStm) == 0 && pStm) {
+            void **svt = *(void ***)pStm;
+            ULONG wr = 0;
+            ((fn_StmWrite)svt[4])(pStm, "P9Stream", 8, &wr);
+        }
+
+        void *pGit = NULL;
+        if (pCCI) {
+            PROBE_BEGIN("p9.com.git.cocreate");
+                _ret = (uint32_t)pCCI(&clsid_git, NULL, 1 /* CLSCTX_INPROC_SERVER */, &iid_git, &pGit);
+            PROBE_END();
+        }
+        if (pGit && pStm) {
+            void **gvt = *(void ***)pGit;
+            DWORD cookie = 0;
+            PROBE_BEGIN("p9.com.git.register");
+                _ret = (uint32_t)((fn_GitReg)gvt[3])(pGit, pStm, &iid_istm, &cookie);
+                snprintf(_extra, sizeof(_extra), "nz=%d", cookie != 0 ? 1 : 0);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.com.git.get_same_thread");
+                void *s2 = NULL;
+                _ret = (uint32_t)((fn_GitGet)gvt[5])(pGit, cookie, &iid_istm, &s2);
+                if (s2) ((fn_Release)(*(void ***)s2)[2])(s2);
+            PROBE_END();
+
+            /* Cross-thread GIT get + CoMarshalInterThreadInterfaceInStream roundtrip */
+            void *pMStm = NULL;
+            if (pCMIT) {
+                PROBE_BEGIN("p9.com.marshal.interthread_create");
+                    _ret = (uint32_t)pCMIT(&iid_istm, pStm, &pMStm);
+                PROBE_END();
+                PROBE_BEGIN("p9.com.marshal.interthread_null_punk");
+                    void *tmp = NULL;
+                    _ret = (uint32_t)pCMIT(&iid_istm, NULL, &tmp);
+                PROBE_END();
+            }
+
+            p9_com_xthr_t xt;
+            memset(&xt, 0, sizeof(xt));
+            xt.git = pGit; xt.cookie = cookie; xt.marshal_stm = pMStm;
+            xt.hr_git = (HRESULT)0x80004005u; xt.hr_unmarshal = (HRESULT)0x80004005u;
+            HANDLE tx = CreateThread(NULL, 0, p9_com_marshal_worker, &xt, 0, NULL);
+            if (tx) { WaitForSingleObject(tx, 3000); CloseHandle(tx); }
+
+            PROBE_BEGIN("p9.com.git.get_xthread");
+                _ret = (uint32_t)xt.hr_git;
+                snprintf(_extra, sizeof(_extra), "eq=%d", xt.git_eq);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.com.marshal.unmarshal_xthread");
+                _ret = (uint32_t)xt.hr_unmarshal;
+                snprintf(_extra, sizeof(_extra), "eq=%d", xt.unm_eq);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.com.git.get_bad_cookie");
+                void *s2 = NULL;
+                _ret = (uint32_t)((fn_GitGet)gvt[5])(pGit, 0xdeadbeefu, &iid_istm, &s2);
+                if (s2) ((fn_Release)(*(void ***)s2)[2])(s2);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.com.git.revoke");
+                _ret = (uint32_t)((fn_GitRev)gvt[4])(pGit, cookie);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.com.git.revoke_double");
+                _ret = (uint32_t)((fn_GitRev)gvt[4])(pGit, cookie);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.com.git.get_after_revoke");
+                void *s2 = NULL;
+                _ret = (uint32_t)((fn_GitGet)gvt[5])(pGit, cookie, &iid_istm, &s2);
+                if (s2) ((fn_Release)(*(void ***)s2)[2])(s2);
+            PROBE_END();
+
+            ((fn_Release)gvt[2])(pGit);
+        }
+        if (pStm) ((fn_Release)(*(void ***)pStm)[2])(pStm);
+
+        if (pFTM) {
+            PROBE_BEGIN("p9.com.ftm.create_null_outer");
+                void *ftm = NULL;
+                _ret = (uint32_t)pFTM(NULL, &ftm);
+                int has_im = 0;
+                if (ftm) {
+                    void **fvt = *(void ***)ftm;
+                    void *im = NULL;
+                    if (((fn_QI)fvt[0])(ftm, &iid_imarsh, &im) == 0 && im) {
+                        has_im = 1;
+                        ((fn_Release)(*(void ***)im)[2])(im);
+                    }
+                    ((fn_Release)fvt[2])(ftm);
+                }
+                snprintf(_extra, sizeof(_extra), "im=%d", has_im);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.com.ftm.null_out");
+                _ret = (uint32_t)pFTM(NULL, NULL);
+            PROBE_END();
+        }
+
+        /* --- p9.com.stg.*: StgCreateDocfile / IStorage / IStream --- */
+        if (pStgCreate && pStgOpen && pStgIs) {
+            WCHAR stg_path[MAX_PATH];
+            swprintf(stg_path, MAX_PATH, L"%ls\\tt_p9_stg_%lu.stg", g_tmp_dir, (unsigned long)GetCurrentProcessId());
+            DeleteFileW(stg_path);
+
+            void *pStg = NULL;
+            const DWORD rw_excl = 0x00001012u; /* STGM_CREATE|STGM_READWRITE|STGM_SHARE_EXCLUSIVE */
+            PROBE_BEGIN("p9.com.stg.create_docfile");
+                _ret = (uint32_t)pStgCreate(stg_path, rw_excl, 0, &pStg);
+            PROBE_END();
+
+            if (pStg) {
+                void **vt = *(void ***)pStg;
+                void *s1 = NULL;
+                PROBE_BEGIN("p9.com.stg.create_stream");
+                    _ret = (uint32_t)((fn_StgCreateStm)vt[3])(pStg, L"Data1", rw_excl, 0, 0, &s1);
+                PROBE_END();
+
+                if (s1) {
+                    void **svt = *(void ***)s1;
+                    PROBE_BEGIN("p9.com.stg.stream_write_read");
+                        ULONG wr = 0, rd = 0;
+                        HRESULT hw = ((fn_StmWrite)svt[4])(s1, "HelloStorageP9!!", 16, &wr);
+                        LARGE_INTEGER z = {0};
+                        HRESULT hs = ((fn_StmSeek)svt[5])(s1, z, 0, NULL);
+                        char rb[20]; memset(rb, 0, sizeof(rb));
+                        HRESULT hr = ((fn_StmRead)svt[3])(s1, rb, 16, &rd);
+                        _ret = (hw == 0 && hs == 0 && hr == 0) ? 0 : 1;
+                        snprintf(_extra, sizeof(_extra), "wr=%lu rd=%lu eq=%d",
+                                 (unsigned long)wr, (unsigned long)rd,
+                                 memcmp(rb, "HelloStorageP9!!", 16) == 0 ? 1 : 0);
+                    PROBE_END();
+                    ((fn_Release)svt[2])(s1);
+                }
+
+                PROBE_BEGIN("p9.com.stg.create_stream_dup_failifthere");
+                    void *sd = NULL;
+                    _ret = (uint32_t)((fn_StgCreateStm)vt[3])(pStg, L"Data1", 0x00000012u /* STGM_READWRITE|STGM_SHARE_EXCLUSIVE */, 0, 0, &sd);
+                    if (sd) ((fn_Release)(*(void ***)sd)[2])(sd);
+                PROBE_END();
+
+                PROBE_BEGIN("p9.com.stg.open_stream_missing");
+                    void *sm = NULL;
+                    _ret = (uint32_t)((fn_StgOpenStm)vt[4])(pStg, L"NoSuchStm", NULL, 0x00000010u /* STGM_READ|STGM_SHARE_EXCLUSIVE */, 0, &sm);
+                    if (sm) ((fn_Release)(*(void ***)sm)[2])(sm);
+                PROBE_END();
+
+                void *pSub = NULL;
+                PROBE_BEGIN("p9.com.stg.create_substorage");
+                    _ret = (uint32_t)((fn_StgCreateStg)vt[5])(pStg, L"Sub1", rw_excl, 0, 0, &pSub);
+                PROBE_END();
+
+                if (pSub) {
+                    void **subvt = *(void ***)pSub;
+                    void *sIn = NULL;
+                    if (((fn_StgCreateStm)subvt[3])(pSub, L"Inner", rw_excl, 0, 0, &sIn) == 0 && sIn) {
+                        ULONG wr = 0;
+                        ((fn_StmWrite)(*(void ***)sIn)[4])(sIn, "Nested09", 8, &wr);
+                        ((fn_Release)(*(void ***)sIn)[2])(sIn);
+                    }
+                    ((fn_StgCommit)subvt[9])(pSub, 0);
+                    ((fn_Release)subvt[2])(pSub);
+                }
+
+                PROBE_BEGIN("p9.com.stg.rename_element");
+                    _ret = (uint32_t)((fn_StgRename)vt[13])(pStg, L"Data1", L"DataRenamed");
+                PROBE_END();
+
+                PROBE_BEGIN("p9.com.stg.destroy_element");
+                    _ret = (uint32_t)((fn_StgDestroy)vt[12])(pStg, L"DataRenamed");
+                PROBE_END();
+
+                PROBE_BEGIN("p9.com.stg.destroy_missing");
+                    _ret = (uint32_t)((fn_StgDestroy)vt[12])(pStg, L"DataRenamed");
+                PROBE_END();
+
+                PROBE_BEGIN("p9.com.stg.stat_type");
+                    unsigned char statbuf[128]; memset(statbuf, 0, sizeof(statbuf));
+                    _ret = (uint32_t)((fn_StgStat)vt[17])(pStg, statbuf, 1 /* STATFLAG_NONAME */);
+                    DWORD ty = *(DWORD *)(statbuf + sizeof(void *));
+                    snprintf(_extra, sizeof(_extra), "ty=%lu", (unsigned long)ty);
+                PROBE_END();
+
+                ((fn_StgCommit)vt[9])(pStg, 0);
+                ((fn_Release)vt[2])(pStg);
+            }
+
+            PROBE_BEGIN("p9.com.stg.is_storage_file_yes");
+                _ret = (uint32_t)pStgIs(stg_path);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.com.stg.is_storage_file_no");
+                _ret = (uint32_t)pStgIs(g_tmp_file);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.com.stg.reopen_read_nested");
+                void *pR = NULL;
+                HRESULT hr = pStgOpen(stg_path, NULL, 0x00000010u /* STGM_READ|STGM_SHARE_EXCLUSIVE */, NULL, 0, &pR);
+                int eq = 0;
+                if (hr == 0 && pR) {
+                    void **rvt = *(void ***)pR;
+                    void *pSub = NULL;
+                    if (((fn_StgOpenStg)rvt[6])(pR, L"Sub1", NULL, 0x00000010u, NULL, 0, &pSub) == 0 && pSub) {
+                        void **sv = *(void ***)pSub;
+                        void *si = NULL;
+                        if (((fn_StgOpenStm)sv[4])(pSub, L"Inner", NULL, 0x00000010u, 0, &si) == 0 && si) {
+                            char b[16]; memset(b, 0, sizeof(b)); ULONG rd = 0;
+                            if (((fn_StmRead)(*(void ***)si)[3])(si, b, 8, &rd) == 0 && rd == 8 && memcmp(b, "Nested09", 8) == 0)
+                                eq = 1;
+                            ((fn_Release)(*(void ***)si)[2])(si);
+                        }
+                        ((fn_Release)sv[2])(pSub);
+                    }
+                    ((fn_Release)rvt[2])(pR);
+                }
+                _ret = (uint32_t)hr;
+                snprintf(_extra, sizeof(_extra), "eq=%d", eq);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.com.stg.open_missing_file");
+                void *pR = NULL;
+                _ret = (uint32_t)pStgOpen(L"C:\\__no_such_stg_p9__.stg", NULL, 0x00000010u, NULL, 0, &pR);
+            PROBE_END();
+
+            DeleteFileW(stg_path);
+        }
+
+        if (did_ci) pCU();
+    }
+
+    /* --- p9.ldr.*: ActCtx, AddDllDirectory, LoadLibraryExW datafile, LdrLockLoaderLock --- */
+    {
+        WCHAR man_ok[MAX_PATH], man_bad[MAX_PATH];
+        swprintf(man_ok, MAX_PATH, L"%ls\\tt_p9_ok_%lu.manifest", g_tmp_dir, (unsigned long)GetCurrentProcessId());
+        swprintf(man_bad, MAX_PATH, L"%ls\\tt_p9_bad_%lu.manifest", g_tmp_dir, (unsigned long)GetCurrentProcessId());
+        {
+            const char *xml = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\r\n"
+                              "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\">"
+                              "<assemblyIdentity type=\"win32\" name=\"P9Oracle.Test\" version=\"1.0.0.0\"/>"
+                              "</assembly>\r\n";
+            HANDLE hf = CreateFileW(man_ok, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hf != INVALID_HANDLE_VALUE) { DWORD w = 0; WriteFile(hf, xml, (DWORD)strlen(xml), &w, NULL); CloseHandle(hf); }
+            hf = CreateFileW(man_bad, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hf != INVALID_HANDLE_VALUE) { DWORD w = 0; WriteFile(hf, "<broken xml", 11, &w, NULL); CloseHandle(hf); }
+        }
+
+        PROBE_BEGIN("p9.ldr.actctx.cbsize_zero");
+            ACTCTXW ac; memset(&ac, 0, sizeof(ac));
+            HANDLE h = CreateActCtxW(&ac);
+            _ret = (h != INVALID_HANDLE_VALUE) ? 1 : 0;
+            if (h != INVALID_HANDLE_VALUE) ReleaseActCtx(h);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.ldr.actctx.missing_file");
+            ACTCTXW ac; memset(&ac, 0, sizeof(ac));
+            ac.cbSize = sizeof(ac);
+            ac.lpSource = L"C:\\__no_such_manifest_p9__.manifest";
+            HANDLE h = CreateActCtxW(&ac);
+            _ret = (h != INVALID_HANDLE_VALUE) ? 1 : 0;
+            if (h != INVALID_HANDLE_VALUE) ReleaseActCtx(h);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.ldr.actctx.bad_xml");
+            ACTCTXW ac; memset(&ac, 0, sizeof(ac));
+            ac.cbSize = sizeof(ac);
+            ac.lpSource = man_bad;
+            HANDLE h = CreateActCtxW(&ac);
+            _ret = (h != INVALID_HANDLE_VALUE) ? 1 : 0;
+            if (h != INVALID_HANDLE_VALUE) ReleaseActCtx(h);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.ldr.actctx.valid_activate_deactivate");
+            ACTCTXW ac; memset(&ac, 0, sizeof(ac));
+            ac.cbSize = sizeof(ac);
+            ac.lpSource = man_ok;
+            HANDLE h = CreateActCtxW(&ac);
+            ULONG_PTR ck = 0;
+            BOOL a1 = (h != INVALID_HANDLE_VALUE) ? ActivateActCtx(h, &ck) : FALSE;
+            HANDLE cur = NULL;
+            BOOL g1 = a1 ? GetCurrentActCtx(&cur) : FALSE;
+            int eq = (g1 && cur == h) ? 1 : 0;
+            if (cur) ReleaseActCtx(cur);
+            BOOL d1 = a1 ? DeactivateActCtx(0, ck) : FALSE;
+            if (h != INVALID_HANDLE_VALUE) ReleaseActCtx(h);
+            _ret = (h != INVALID_HANDLE_VALUE && a1 && d1) ? 1 : 0;
+            snprintf(_extra, sizeof(_extra), "eq=%d", eq);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.ldr.actctx.deactivate_bad_cookie");
+            _ret = (uint64_t)DeactivateActCtx(0, (ULONG_PTR)0xdeadbeefULL);
+        PROBE_END();
+
+        DeleteFileW(man_ok);
+        DeleteFileW(man_bad);
+
+        /* AddDllDirectory / RemoveDllDirectory / SetDefaultDllDirectories */
+        typedef PVOID (WINAPI *fn_AddDllDir)(PCWSTR);
+        typedef BOOL  (WINAPI *fn_RemDllDir)(PVOID);
+        typedef BOOL  (WINAPI *fn_SetDefDllDir)(DWORD);
+        fn_AddDllDir pAddDD = (fn_AddDllDir)gpa("kernel32.dll", "AddDllDirectory");
+        fn_RemDllDir pRemDD = (fn_RemDllDir)gpa("kernel32.dll", "RemoveDllDirectory");
+        fn_SetDefDllDir pSetDDD = (fn_SetDefDllDir)gpa("kernel32.dll", "SetDefaultDllDirectories");
+        if (pAddDD && pRemDD) {
+            PVOID ck = NULL;
+            PROBE_BEGIN("p9.ldr.dlldir.add_valid");
+                ck = pAddDD(g_tmp_dir);
+                _ret = (ck != NULL) ? 1 : 0;
+            PROBE_END();
+            PROBE_BEGIN("p9.ldr.dlldir.remove_valid");
+                _ret = ck ? (uint64_t)pRemDD(ck) : 99;
+            PROBE_END();
+            PROBE_BEGIN("p9.ldr.dlldir.remove_double");
+                _ret = ck ? (uint64_t)pRemDD(ck) : 99;
+            PROBE_END();
+            PROBE_BEGIN("p9.ldr.dlldir.add_relative");
+                PVOID b = pAddDD(L"relative\\dir");
+                _ret = (b != NULL) ? 1 : 0;
+                if (b) pRemDD(b);
+            PROBE_END();
+            PROBE_BEGIN("p9.ldr.dlldir.add_null");
+                _ret = (pAddDD(NULL) != NULL) ? 1 : 0;
+            PROBE_END();
+        }
+        if (pSetDDD) {
+            PROBE_BEGIN("p9.ldr.dlldir.set_default_bad_flags");
+                _ret = (uint64_t)pSetDDD(0x80000000u);
+            PROBE_END();
+        }
+
+        /* LoadLibraryExW datafile & image resource */
+        PROBE_BEGIN("p9.ldr.loadex.as_datafile");
+            HMODULE hm = LoadLibraryExW(L"kernel32.dll", NULL, LOAD_LIBRARY_AS_DATAFILE);
+            int lowbit = hm ? (((uintptr_t)hm & 3u) != 0 ? 1 : 0) : 0;
+            FARPROC fp = hm ? GetProcAddress(hm, "GetCurrentProcessId") : NULL;
+            BOOL fr = hm ? FreeLibrary(hm) : FALSE;
+            _ret = (hm != NULL && fr) ? 1 : 0;
+            snprintf(_extra, sizeof(_extra), "low=%d fp=%d", lowbit, fp != NULL ? 1 : 0);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.ldr.loadex.as_image_resource");
+            HMODULE hm = LoadLibraryExW(L"kernel32.dll", NULL, LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+            int lowbit = hm ? (((uintptr_t)hm & 3u) != 0 ? 1 : 0) : 0;
+            BOOL fr = hm ? FreeLibrary(hm) : FALSE;
+            _ret = (hm != NULL && fr) ? 1 : 0;
+            snprintf(_extra, sizeof(_extra), "low=%d", lowbit);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.ldr.loadex.search_dll_load_dir_relpath");
+            HMODULE hm = LoadLibraryExW(L"kernel32.dll", NULL, 0x00000100u /* LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR */);
+            _ret = (hm != NULL) ? 1 : 0;
+            if (hm) FreeLibrary(hm);
+        PROBE_END();
+
+        /* LdrLockLoaderLock / LdrUnlockLoaderLock */
+        typedef NTSTATUS (NTAPI *fn_LdrLock)(ULONG, PULONG, PVOID *);
+        typedef NTSTATUS (NTAPI *fn_LdrUnlock)(ULONG, PVOID);
+        fn_LdrLock pLdrLock = (fn_LdrLock)gpa("ntdll.dll", "LdrLockLoaderLock");
+        fn_LdrUnlock pLdrUnlock = (fn_LdrUnlock)gpa("ntdll.dll", "LdrUnlockLoaderLock");
+        if (pLdrLock && pLdrUnlock) {
+            PROBE_BEGIN("p9.ldr.lock.nested_roundtrip");
+                ULONG d1 = 0, d2 = 0; PVOID c1 = NULL, c2 = NULL;
+                NTSTATUS s1 = pLdrLock(0, &d1, &c1);
+                NTSTATUS s2 = pLdrLock(2 /* TRY_ONLY */, &d2, &c2);
+                NTSTATUS u2 = (s2 == 0) ? pLdrUnlock(0, c2) : s2;
+                NTSTATUS u1 = (s1 == 0) ? pLdrUnlock(0, c1) : s1;
+                _ret = (uint32_t)(s1 | s2 | u2 | u1);
+                snprintf(_extra, sizeof(_extra), "d1=%lu d2=%lu", (unsigned long)d1, (unsigned long)d2);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.ldr.lock.bad_flags");
+                ULONG d = 0; PVOID c = NULL;
+                _ret = (uint32_t)pLdrLock(0xFF, &d, &c);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.ldr.lock.null_cookie");
+                ULONG d = 0;
+                _ret = (uint32_t)pLdrLock(0, &d, NULL);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.ldr.lock.try_null_disp");
+                PVOID c = NULL;
+                _ret = (uint32_t)pLdrLock(2, NULL, &c);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.ldr.unlock.bad_flags");
+                _ret = (uint32_t)pLdrUnlock(0xFF, NULL);
+            PROBE_END();
+        }
+    }
+
+    /* --- p9.seh.*: Dynamic Unwind Tables (x64), XMM/SEH/NtContinue, Stack Overflow --- */
+#ifdef _WIN64
+    {
+        typedef BOOLEAN (NTAPI *fn_RtlAddFT)(P9_RUNTIME_FUNCTION *, DWORD, DWORD64);
+        typedef BOOLEAN (NTAPI *fn_RtlDelFT)(P9_RUNTIME_FUNCTION *);
+        typedef BOOLEAN (NTAPI *fn_RtlInstFTCB)(DWORD64, DWORD64, DWORD, P9_RUNTIME_FUNCTION *(*)(DWORD64, PVOID), PVOID, PCWSTR);
+        typedef P9_RUNTIME_FUNCTION *(NTAPI *fn_RtlLookupFE)(DWORD64, PDWORD64, PVOID);
+        typedef PVOID (NTAPI *fn_RtlVirtUnwind)(DWORD, DWORD64, DWORD64, P9_RUNTIME_FUNCTION *, PCONTEXT, PVOID *, PDWORD64, PVOID);
+        typedef NTSTATUS (NTAPI *fn_NtContinue)(PCONTEXT, BOOLEAN);
+
+        fn_RtlAddFT pAddFT = (fn_RtlAddFT)gpa("ntdll.dll", "RtlAddFunctionTable");
+        fn_RtlDelFT pDelFT = (fn_RtlDelFT)gpa("ntdll.dll", "RtlDeleteFunctionTable");
+        fn_RtlInstFTCB pInstCB = (fn_RtlInstFTCB)gpa("ntdll.dll", "RtlInstallFunctionTableCallback");
+        fn_RtlLookupFE pLookupFE = (fn_RtlLookupFE)gpa("ntdll.dll", "RtlLookupFunctionEntry");
+        fn_RtlVirtUnwind pVirtUnw = (fn_RtlVirtUnwind)gpa("ntdll.dll", "RtlVirtualUnwind");
+        fn_NtContinue pNtCont = (fn_NtContinue)gpa("ntdll.dll", "NtContinue");
+
+        unsigned char *mem = (unsigned char *)VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (mem && pAddFT && pDelFT && pLookupFE) {
+            /* Stub at offset 0: 48 83 EC 28 (sub rsp, 0x28); 48 83 C4 28 (add rsp, 0x28); C3 (ret) */
+            static const unsigned char stub[9] = { 0x48, 0x83, 0xEC, 0x28, 0x48, 0x83, 0xC4, 0x28, 0xC3 };
+            memcpy(mem, stub, sizeof(stub));
+            /* UNWIND_INFO at offset 0x40: Version=1, Flags=0, Prolog=4, CountOfCodes=1, FrameReg=0,
+             * UNWIND_CODE: CodeOffset=4, UnwindOp=2 (UWOP_ALLOC_SMALL), OpInfo=4 => (4+1)*8 = 0x28 */
+            mem[0x40] = 0x01; mem[0x41] = 0x04; mem[0x42] = 0x01; mem[0x43] = 0x00;
+            mem[0x44] = 0x04; mem[0x45] = 0x42; mem[0x46] = 0x00; mem[0x47] = 0x00;
+
+            P9_RUNTIME_FUNCTION rf = { 0, 9, 0x40 };
+            DWORD64 base = (DWORD64)(uintptr_t)mem;
+
+            PROBE_BEGIN("p9.seh.x64.add_ft");
+                _ret = (uint64_t)pAddFT(&rf, 1, base);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.seh.x64.lookup_inside");
+                DWORD64 ib = 0;
+                P9_RUNTIME_FUNCTION *f = pLookupFE(base + 4, &ib, NULL);
+                _ret = (f != NULL && ib == base && f->BeginAddress == 0 && f->EndAddress == 9 && f->UnwindData == 0x40) ? 1 : 0;
+            PROBE_END();
+
+            PROBE_BEGIN("p9.seh.x64.lookup_outside");
+                DWORD64 ib = 0;
+                P9_RUNTIME_FUNCTION *f = pLookupFE(base + 0x200, &ib, NULL);
+                _ret = (f != NULL) ? 1 : 0;
+            PROBE_END();
+
+            if (pVirtUnw) {
+                PROBE_BEGIN("p9.seh.x64.virtual_unwind_alloc_small");
+                    CONTEXT ctx; memset(&ctx, 0, sizeof(ctx));
+                    DWORD64 fake_stack[16]; memset(fake_stack, 0, sizeof(fake_stack));
+                    fake_stack[5] = 0x1122334455667788ULL; /* return address at rsp + 0x28 */
+                    ctx.Rsp = (DWORD64)(uintptr_t)&fake_stack[0];
+                    ctx.Rip = base + 4;
+                    PVOID hdata = NULL; DWORD64 estab = 0;
+                    pVirtUnw(0, base, base + 4, &rf, &ctx, &hdata, &estab, NULL);
+                    _ret = (ctx.Rip == 0x1122334455667788ULL &&
+                            ctx.Rsp == (DWORD64)(uintptr_t)&fake_stack[6] &&
+                            estab == (DWORD64)(uintptr_t)&fake_stack[6]) ? 1 : 0;
+                PROBE_END();
+            }
+
+            PROBE_BEGIN("p9.seh.x64.del_ft");
+                _ret = (uint64_t)pDelFT(&rf);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.seh.x64.del_ft_double");
+                _ret = (uint64_t)pDelFT(&rf);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.seh.x64.lookup_after_del");
+                DWORD64 ib = 0;
+                _ret = (pLookupFE(base + 4, &ib, NULL) != NULL) ? 1 : 0;
+            PROBE_END();
+
+            if (pInstCB) {
+                g_p9_cb_rf.BeginAddress = 0x100;
+                g_p9_cb_rf.EndAddress = 0x120;
+                g_p9_cb_rf.UnwindData = 0x40;
+                g_p9_cb_hits = 0;
+                DWORD64 cb_id = (base + 0x100) | 3ULL;
+                PROBE_BEGIN("p9.seh.x64.install_ft_callback");
+                    BOOLEAN inst = pInstCB(cb_id, base, 0x400, p9_rf_callback, NULL, NULL);
+                    DWORD64 ib = 0;
+                    P9_RUNTIME_FUNCTION *f = inst ? pLookupFE(base + 0x108, &ib, NULL) : NULL;
+                    BOOLEAN del = inst ? pDelFT((P9_RUNTIME_FUNCTION *)(uintptr_t)cb_id) : FALSE;
+                    DWORD64 ib2 = 0;
+                    P9_RUNTIME_FUNCTION *f2 = pLookupFE(base + 0x108, &ib2, NULL);
+                    _ret = (inst && f != NULL && ib == base && f->BeginAddress == 0x100 && del && f2 == NULL && g_p9_cb_hits >= 1) ? 1 : 0;
+                PROBE_END();
+            }
+
+            /* XMM6/XMM7 preservation & ContextRecord modification across SEH/VEH -> NtContinue */
+            /* Machine code stub: void fn(uint64_t *in32, uint64_t *out32)
+             *   sub rsp, 0x28
+             *   movdqu [rsp], xmm6          ; save callee-saved xmm6
+             *   movdqu [rsp+0x10], xmm7     ; save callee-saved xmm7
+             *   movdqu xmm6, [rcx]          ; load xmm6 from in32[0..1]
+             *   movdqu xmm7, [rcx+0x10]     ; load xmm7 from in32[2..3]
+             *   xor eax, eax                ; rax = 0
+             *   mov eax, [rax]              ; FAULT! (2 bytes: 8B 00) -> VEH skips 2 bytes
+             *   movdqu [rdx], xmm6          ; store xmm6 to out32[0..1]
+             *   movdqu [rdx+0x10], xmm7     ; store xmm7 to out32[2..3]
+             *   movdqu xmm6, [rsp]          ; restore xmm6
+             *   movdqu xmm7, [rsp+0x10]     ; restore xmm7
+             *   add rsp, 0x28
+             *   ret
+             */
+            static const unsigned char xmm_stub[] = {
+                0x48, 0x83, 0xEC, 0x28,
+                0xF3, 0x0F, 0x7F, 0x34, 0x24,
+                0xF3, 0x0F, 0x7F, 0x7C, 0x24, 0x10,
+                0xF3, 0x0F, 0x6F, 0x31,
+                0xF3, 0x0F, 0x6F, 0x79, 0x10,
+                0x31, 0xC0,
+                0x8B, 0x00, /* offset 26 */
+                0xF3, 0x0F, 0x7F, 0x32,
+                0xF3, 0x0F, 0x7F, 0x7A, 0x10,
+                0xF3, 0x0F, 0x6F, 0x34, 0x24,
+                0xF3, 0x0F, 0x6F, 0x7C, 0x24, 0x10,
+                0x48, 0x83, 0xC4, 0x28,
+                0xC3
+            };
+            memcpy(mem + 0x200, xmm_stub, sizeof(xmm_stub));
+            FlushInstructionCache(GetCurrentProcess(), mem + 0x200, sizeof(xmm_stub));
+            typedef void (*fn_xmm_stub)(const uint64_t *, uint64_t *);
+            fn_xmm_stub pXmmFn = (fn_xmm_stub)(void *)(mem + 0x200);
+            g_p9_xmm_fault_ip = (void *)(mem + 0x200 + 26);
+            PVOID xvh = AddVectoredExceptionHandler(1, p9_xmm_veh);
+
+            PROBE_BEGIN("p9.seh.x64.xmm_preserve_across_exc");
+                uint64_t in4[4] = { 0x0123456789ABCDEFULL, 0xFEDCBA9876543210ULL,
+                                    0xA5A5A5A55A5A5A5AULL, 0x0F0F0F0FF0F0F0F0ULL };
+                uint64_t out4[4] = {0, 0, 0, 0};
+                g_p9_xmm_exc_code = 0; g_p9_xmm_modify_mode = 0;
+                pXmmFn(in4, out4);
+                _ret = (g_p9_xmm_exc_code == EXCEPTION_ACCESS_VIOLATION &&
+                        memcmp(in4, out4, sizeof(in4)) == 0) ? 1 : 0;
+            PROBE_END();
+
+            PROBE_BEGIN("p9.seh.x64.xmm_modify_via_context");
+                uint64_t in4[4] = { 0x0123456789ABCDEFULL, 0xFEDCBA9876543210ULL,
+                                    0xA5A5A5A55A5A5A5AULL, 0x0F0F0F0FF0F0F0F0ULL };
+                uint64_t out4[4] = {0, 0, 0, 0};
+                g_p9_xmm_exc_code = 0; g_p9_xmm_modify_mode = 1;
+                pXmmFn(in4, out4);
+                _ret = (g_p9_xmm_exc_code == EXCEPTION_ACCESS_VIOLATION &&
+                        out4[0] == 0xDEADBEEFCAFEBABEULL && out4[1] == 0x1122334455667788ULL &&
+                        out4[2] == in4[2] && out4[3] == in4[3]) ? 1 : 0;
+            PROBE_END();
+
+            if (xvh) RemoveVectoredExceptionHandler(xvh);
+            g_p9_xmm_fault_ip = NULL;
+
+            if (pNtCont) {
+                PROBE_BEGIN("p9.seh.x64.ntcontinue_null");
+                    _ret = (uint32_t)pNtCont(NULL, FALSE);
+                PROBE_END();
+            }
+        }
+        if (mem) VirtualFree(mem, 0, MEM_RELEASE);
+    }
+#endif
+
+    /* Stack overflow + _resetstkoflw (both x64 & x86 on dedicated 64KB stack thread) */
+    {
+        p9_stkoflw_res_t sr;
+        memset(&sr, 0, sizeof(sr));
+        HANDLE ts = CreateThread(NULL, 65536, p9_stkoflw_worker, &sr, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        if (ts) { WaitForSingleObject(ts, 5000); CloseHandle(ts); }
+        PROBE_BEGIN("p9.seh.stkoflw.first_catch");
+            _ret = (uint32_t)sr.first_exc;
+        PROBE_END();
+        PROBE_BEGIN("p9.seh.stkoflw.resetstkoflw");
+            _ret = (uint64_t)sr.reset_ok;
+        PROBE_END();
+        PROBE_BEGIN("p9.seh.stkoflw.second_catch_after_reset");
+            _ret = (uint32_t)sr.second_exc;
+        PROBE_END();
+    }
+
+    PROBE_BEGIN("p9.seh.capture_stack_backtrace");
+        typedef USHORT (WINAPI *fn_CSBT)(ULONG, ULONG, PVOID *, PULONG);
+        fn_CSBT pCSBT = (fn_CSBT)gpa("ntdll.dll", "RtlCaptureStackBackTrace");
+        PVOID frames[8]; ULONG hash = 0;
+        USHORT cnt = pCSBT ? pCSBT(0, 8, frames, &hash) : 0;
+        _ret = (cnt >= 1 && frames[0] != NULL) ? 1 : 0;
+    PROBE_END();
+
+    PROBE_BEGIN("p9.seh.vch_add_remove");
+        typedef PVOID (WINAPI *fn_AddVCH)(ULONG, PVECTORED_EXCEPTION_HANDLER);
+        typedef ULONG (WINAPI *fn_RemVCH)(PVOID);
+        fn_AddVCH pAV = (fn_AddVCH)gpa("kernel32.dll", "AddVectoredContinueHandler");
+        fn_RemVCH pRV = (fn_RemVCH)gpa("kernel32.dll", "RemoveVectoredContinueHandler");
+        PVOID h = (pAV && pRV) ? pAV(1, (PVECTORED_EXCEPTION_HANDLER)(void *)(uintptr_t)p9_wndproc) : NULL;
+        ULONG r1 = h ? pRV(h) : 0;
+        ULONG r2 = h ? pRV(h) : 99;
+        _ret = (h != NULL && r1 != 0 && r2 == 0) ? 1 : 0;
+    PROBE_END();
+}
+
+/* ---------- Section 9.3: Loopback TCP, Local HTTP/1.1 (WinHTTP) & Crypto/DPAPI/Schannel ---------- */
+
+typedef uintptr_t P9_SOCKET;
+#define P9_INVALID_SOCKET ((P9_SOCKET)(~(uintptr_t)0))
+
+typedef struct { ULONG len; char *buf; } P9_WSABUF;
+typedef struct { P9_SOCKET fd; SHORT events; SHORT revents; } P9_WSAPOLLFD;
+typedef struct { short sin_family; unsigned short sin_port; uint32_t sin_addr; char sin_zero[8]; } P9_SOCKADDR_IN;
+typedef struct { short sin6_family; unsigned short sin6_port; uint32_t sin6_flowinfo; unsigned char sin6_addr[16]; uint32_t sin6_scope_id; } P9_SOCKADDR_IN6;
+
+typedef struct {
+    P9_SOCKET listen_sock;
+    volatile LONG stop_flag;
+} p9_http_srv_t;
+
+static DWORD WINAPI p9_http_server_thread(LPVOID param)
+{
+    typedef P9_SOCKET (WINAPI *fn_accept)(P9_SOCKET, void *, int *);
+    typedef int (WINAPI *fn_recv)(P9_SOCKET, char *, int, int);
+    typedef int (WINAPI *fn_send)(P9_SOCKET, const char *, int, int);
+    typedef int (WINAPI *fn_setsockopt)(P9_SOCKET, int, int, const char *, int);
+    typedef int (WINAPI *fn_closesocket)(P9_SOCKET);
+
+    fn_accept pAccept = (fn_accept)gpa("ws2_32.dll", "accept");
+    fn_recv pRecv = (fn_recv)gpa("ws2_32.dll", "recv");
+    fn_send pSend = (fn_send)gpa("ws2_32.dll", "send");
+    fn_setsockopt pSSO = (fn_setsockopt)gpa("ws2_32.dll", "setsockopt");
+    fn_closesocket pClose = (fn_closesocket)gpa("ws2_32.dll", "closesocket");
+    typedef int (WINAPI *fn_WSAPoll)(P9_WSAPOLLFD *, ULONG, INT);
+    fn_WSAPoll pPoll = (fn_WSAPoll)gpa("ws2_32.dll", "WSAPoll");
+    p9_http_srv_t *srv = (p9_http_srv_t *)param;
+    if (!pAccept || !pRecv || !pSend || !pClose) return 0;
+
+    for (int iter = 0; iter < 60 && !srv->stop_flag; iter++) {
+        if (pPoll) {
+            P9_WSAPOLLFD pf = { srv->listen_sock, 0x0300 /* POLLIN */, 0 };
+            int pr = pPoll(&pf, 1, 100);
+            if (pr == 0) continue;
+            if (pr < 0) break;
+        }
+        if (srv->stop_flag) break;
+        P9_SOCKET c = pAccept(srv->listen_sock, NULL, NULL);
+        if (c == P9_INVALID_SOCKET) break;
+        if (pSSO) {
+            DWORD tmo = 1000;
+            pSSO(c, 0xFFFF, 0x1006 /* SO_RCVTIMEO */, (const char *)&tmo, sizeof(tmo));
+        }
+        char req[2048];
+        int total = 0;
+        memset(req, 0, sizeof(req));
+        while (total < (int)sizeof(req) - 1) {
+            int n = pRecv(c, req + total, (int)sizeof(req) - 1 - total, 0);
+            if (n <= 0) break;
+            total += n;
+            req[total] = 0;
+            char *hdr_end = strstr(req, "\r\n\r\n");
+            if (hdr_end) {
+                int need_body = 0;
+                char *cl = strstr(req, "Content-Length:");
+                if (!cl) cl = strstr(req, "content-length:");
+                if (cl && cl < hdr_end) need_body = atoi(cl + 15);
+                int have_body = total - (int)((hdr_end + 4) - req);
+                if (have_body >= need_body) break;
+            }
+        }
+        char resp[512];
+        if (strncmp(req, "GET /ok ", 8) == 0) {
+            snprintf(resp, sizeof(resp),
+                     "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nX-Oracle-Test: Pass9Value\r\nContent-Length: 11\r\nConnection: close\r\n\r\nHelloPass09");
+        } else if (strncmp(req, "GET /redir ", 11) == 0) {
+            snprintf(resp, sizeof(resp),
+                     "HTTP/1.1 302 Found\r\nLocation: /ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        } else if (strncmp(req, "GET /404 ", 9) == 0) {
+            snprintf(resp, sizeof(resp),
+                     "HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nNope");
+        } else if (strncmp(req, "POST /echo ", 11) == 0) {
+            const char *body = strstr(req, "\r\n\r\n");
+            body = body ? (body + 4) : "";
+            int blen = (int)strlen(body);
+            snprintf(resp, sizeof(resp),
+                     "HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", blen, body);
+        } else {
+            snprintf(resp, sizeof(resp),
+                     "HTTP/1.1 400 Bad Request\r\nContent-Length: 3\r\nConnection: close\r\n\r\nBad");
+        }
+        int rlen = (int)strlen(resp);
+        int sent = 0;
+        while (sent < rlen) {
+            int n = pSend(c, resp + sent, rlen - sent, 0);
+            if (n <= 0) break;
+            sent += n;
+        }
+        pClose(c);
+    }
+    return 0;
+}
+
+static void probe_pass9_net_crypto(void)
+{
+    /* --- p9.net.tcp.*: Loopback TCP, WSASend/WSARecv, ConnectEx/AcceptEx, WSAPoll, IPv6 --- */
+    typedef int       (WINAPI *fn_WSAStartup)(WORD, void *);
+    typedef int       (WINAPI *fn_WSACleanup)(void);
+    typedef int       (WINAPI *fn_WSAGetLastError)(void);
+    typedef P9_SOCKET (WINAPI *fn_WSASocketW)(int, int, int, void *, DWORD, DWORD);
+    typedef int       (WINAPI *fn_bind)(P9_SOCKET, const void *, int);
+    typedef int       (WINAPI *fn_listen)(P9_SOCKET, int);
+    typedef P9_SOCKET (WINAPI *fn_accept)(P9_SOCKET, void *, int *);
+    typedef int       (WINAPI *fn_connect)(P9_SOCKET, const void *, int);
+    typedef int       (WINAPI *fn_getsockname)(P9_SOCKET, void *, int *);
+    typedef int       (WINAPI *fn_getpeername)(P9_SOCKET, void *, int *);
+    typedef int       (WINAPI *fn_setsockopt)(P9_SOCKET, int, int, const char *, int);
+    typedef int       (WINAPI *fn_getsockopt)(P9_SOCKET, int, int, char *, int *);
+    typedef int       (WINAPI *fn_ioctlsocket)(P9_SOCKET, long, unsigned long *);
+    typedef int       (WINAPI *fn_send)(P9_SOCKET, const char *, int, int);
+    typedef int       (WINAPI *fn_recv)(P9_SOCKET, char *, int, int);
+    typedef int       (WINAPI *fn_WSASend)(P9_SOCKET, P9_WSABUF *, DWORD, DWORD *, DWORD, OVERLAPPED *, void *);
+    typedef int       (WINAPI *fn_WSARecv)(P9_SOCKET, P9_WSABUF *, DWORD, DWORD *, DWORD *, OVERLAPPED *, void *);
+    typedef int       (WINAPI *fn_WSAPoll)(P9_WSAPOLLFD *, ULONG, INT);
+    typedef int       (WINAPI *fn_WSAIoctl)(P9_SOCKET, DWORD, void *, DWORD, void *, DWORD, DWORD *, OVERLAPPED *, void *);
+    typedef BOOL      (WINAPI *fn_WSAGetOvl)(P9_SOCKET, OVERLAPPED *, DWORD *, BOOL, DWORD *);
+    typedef int       (WINAPI *fn_shutdown)(P9_SOCKET, int);
+    typedef int       (WINAPI *fn_closesocket)(P9_SOCKET);
+    typedef unsigned short (WINAPI *fn_htons)(unsigned short);
+    typedef uint32_t  (WINAPI *fn_htonl)(uint32_t);
+    typedef BOOL      (WINAPI *fn_AcceptEx)(P9_SOCKET, P9_SOCKET, void *, DWORD, DWORD, DWORD, DWORD *, OVERLAPPED *);
+    typedef BOOL      (WINAPI *fn_ConnectEx)(P9_SOCKET, const void *, int, void *, DWORD, DWORD *, OVERLAPPED *);
+
+    fn_WSAStartup pWSAStart = (fn_WSAStartup)gpa("ws2_32.dll", "WSAStartup");
+    fn_WSACleanup pWSAClean = (fn_WSACleanup)gpa("ws2_32.dll", "WSACleanup");
+    fn_WSAGetLastError pWSAGLE = (fn_WSAGetLastError)gpa("ws2_32.dll", "WSAGetLastError");
+    fn_WSASocketW pWSASock = (fn_WSASocketW)gpa("ws2_32.dll", "WSASocketW");
+    fn_bind pBind = (fn_bind)gpa("ws2_32.dll", "bind");
+    fn_listen pListen = (fn_listen)gpa("ws2_32.dll", "listen");
+    fn_accept pAccept = (fn_accept)gpa("ws2_32.dll", "accept");
+    fn_connect pConnect = (fn_connect)gpa("ws2_32.dll", "connect");
+    fn_getsockname pGSN = (fn_getsockname)gpa("ws2_32.dll", "getsockname");
+    fn_getpeername pGPN = (fn_getpeername)gpa("ws2_32.dll", "getpeername");
+    fn_setsockopt pSSO = (fn_setsockopt)gpa("ws2_32.dll", "setsockopt");
+    fn_getsockopt pGSO = (fn_getsockopt)gpa("ws2_32.dll", "getsockopt");
+    fn_ioctlsocket pIoctl = (fn_ioctlsocket)gpa("ws2_32.dll", "ioctlsocket");
+    fn_send pSend = (fn_send)gpa("ws2_32.dll", "send");
+    fn_recv pRecv = (fn_recv)gpa("ws2_32.dll", "recv");
+    fn_WSASend pWSASend = (fn_WSASend)gpa("ws2_32.dll", "WSASend");
+    fn_WSARecv pWSARecv = (fn_WSARecv)gpa("ws2_32.dll", "WSARecv");
+    fn_WSAPoll pWSAPoll = (fn_WSAPoll)gpa("ws2_32.dll", "WSAPoll");
+    fn_WSAIoctl pWSAIoctl = (fn_WSAIoctl)gpa("ws2_32.dll", "WSAIoctl");
+    fn_WSAGetOvl pWSAGetOvl = (fn_WSAGetOvl)gpa("ws2_32.dll", "WSAGetOverlappedResult");
+    fn_shutdown pShutdown = (fn_shutdown)gpa("ws2_32.dll", "shutdown");
+    fn_closesocket pClose = (fn_closesocket)gpa("ws2_32.dll", "closesocket");
+    fn_htons pHtons = (fn_htons)gpa("ws2_32.dll", "htons");
+    fn_htonl pHtonl = (fn_htonl)gpa("ws2_32.dll", "htonl");
+
+    unsigned char wsadata[512];
+    int wsa_ok = (pWSAStart && pWSAStart(0x0202, wsadata) == 0);
+
+    if (wsa_ok && pWSASock && pBind && pListen && pAccept && pConnect && pGSN && pClose && pHtons && pHtonl) {
+        P9_SOCKET ls = pWSASock(2 /* AF_INET */, 1 /* SOCK_STREAM */, 6 /* IPPROTO_TCP */, NULL, 0, 1 /* WSA_FLAG_OVERLAPPED */);
+        P9_SOCKADDR_IN addr; memset(&addr, 0, sizeof(addr));
+        addr.sin_family = 2;
+        addr.sin_addr = pHtonl(0x7F000001u); /* 127.0.0.1 */
+        addr.sin_port = 0;
+
+        int bind_rc = (ls != P9_INVALID_SOCKET) ? pBind(ls, &addr, sizeof(addr)) : -1;
+        int alen = (int)sizeof(addr);
+        if (bind_rc == 0) pGSN(ls, &addr, &alen);
+        int lis_rc = (bind_rc == 0) ? pListen(ls, 4) : -1;
+
+        PROBE_BEGIN("p9.net.tcp.bind_ephemeral_listen");
+            _ret = (bind_rc == 0 && lis_rc == 0 && addr.sin_port != 0) ? 1 : 0;
+        PROBE_END();
+
+        if (lis_rc == 0) {
+            /* Non-blocking connect + WSAPoll + WSASend/WSARecv scatter-gather */
+            P9_SOCKET cli = pWSASock(2, 1, 6, NULL, 0, 1);
+            unsigned long nb = 1;
+            if (cli != P9_INVALID_SOCKET && pIoctl) pIoctl(cli, (long)0x8004667Eu /* FIONBIO */, &nb);
+
+            PROBE_BEGIN("p9.net.tcp.nonblock_connect_wouldblock");
+                int rc = (cli != P9_INVALID_SOCKET) ? pConnect(cli, &addr, sizeof(addr)) : -2;
+                int err = (rc < 0 && pWSAGLE) ? pWSAGLE() : 0;
+                _ret = (uint32_t)rc;
+                snprintf(_extra, sizeof(_extra), "wsa=%d", err);
+            PROBE_END();
+
+            if (pWSAPoll && cli != P9_INVALID_SOCKET) {
+                PROBE_BEGIN("p9.net.tcp.wsapoll_connect_ready");
+                    P9_WSAPOLLFD pfd[2];
+                    pfd[0].fd = ls;  pfd[0].events = 0x0300 /* POLLIN */;  pfd[0].revents = 0;
+                    pfd[1].fd = cli; pfd[1].events = 0x0010 /* POLLOUT */; pfd[1].revents = 0;
+                    int pr = pWSAPoll(pfd, 2, 2000);
+                    _ret = (pr >= 1) ? 1 : 0;
+                    snprintf(_extra, sizeof(_extra), "out=%d", (pfd[1].revents & 0x0010) ? 1 : 0);
+                PROBE_END();
+            }
+
+            P9_SOCKET srv = pAccept(ls, NULL, NULL);
+            if (srv != P9_INVALID_SOCKET && cli != P9_INVALID_SOCKET) {
+                /* Make client blocking again for scatter-gather, test nonblock recv first */
+                PROBE_BEGIN("p9.net.tcp.nonblock_recv_wouldblock");
+                    char b[8];
+                    int rc = pRecv(cli, b, sizeof(b), 0);
+                    int err = (rc < 0 && pWSAGLE) ? pWSAGLE() : 0;
+                    _ret = (uint32_t)rc;
+                    snprintf(_extra, sizeof(_extra), "wsa=%d", err);
+                PROBE_END();
+
+                unsigned long blk = 0;
+                if (pIoctl) pIoctl(cli, (long)0x8004667Eu, &blk);
+
+                if (pWSASend && pWSARecv) {
+                    PROBE_BEGIN("p9.net.tcp.wsasend_wsarecv_scatter_gather");
+                        char s1[] = "Hello,";
+                        char s2[] = "World!";
+                        P9_WSABUF sb[2] = { { 6, s1 }, { 6, s2 } };
+                        DWORD sent = 0;
+                        int sr = pWSASend(cli, sb, 2, &sent, 0, NULL, NULL);
+                        char r1[5]; char r2[9];
+                        memset(r1, 0, sizeof(r1)); memset(r2, 0, sizeof(r2));
+                        P9_WSABUF rb[2] = { { 4, r1 }, { 8, r2 } };
+                        DWORD got = 0, flags = 0;
+                        int rr = pWSARecv(srv, rb, 2, &got, &flags, NULL, NULL);
+                        _ret = (sr == 0 && rr == 0 && sent == 12 && got == 12) ? 1 : 0;
+                        snprintf(_extra, sizeof(_extra), "eq=%d",
+                                 (memcmp(r1, "Hell", 4) == 0 && memcmp(r2, "o,World!", 8) == 0) ? 1 : 0);
+                    PROBE_END();
+                }
+
+                if (pSSO) {
+                    PROBE_BEGIN("p9.net.tcp.so_rcvtimeo_timedout");
+                        DWORD tmo = 40;
+                        int sso = pSSO(srv, 0xFFFF, 0x1006 /* SO_RCVTIMEO */, (const char *)&tmo, sizeof(tmo));
+                        char b[8];
+                        int rc = pRecv(srv, b, sizeof(b), 0);
+                        int err = (rc < 0 && pWSAGLE) ? pWSAGLE() : 0;
+                        _ret = (sso == 0 && rc == -1) ? 1 : 0;
+                        snprintf(_extra, sizeof(_extra), "wsa=%d", err);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p9.net.tcp.tcp_nodelay_toggle");
+                        int v = 1, gv = 0, gl = (int)sizeof(gv);
+                        int r1 = pSSO(cli, 6 /* IPPROTO_TCP */, 1 /* TCP_NODELAY */, (const char *)&v, sizeof(v));
+                        int r2 = pGSO ? pGSO(cli, 6, 1, (char *)&gv, &gl) : -1;
+                        _ret = (r1 == 0 && r2 == 0 && gv != 0) ? 1 : 0;
+                    PROBE_END();
+                }
+
+                if (pGSO) {
+                    PROBE_BEGIN("p9.net.tcp.getsockopt_type_and_error");
+                        int ty = 0, er = 99, l1 = sizeof(ty), l2 = sizeof(er);
+                        int r1 = pGSO(cli, 0xFFFF, 0x1008 /* SO_TYPE */, (char *)&ty, &l1);
+                        int r2 = pGSO(cli, 0xFFFF, 0x1007 /* SO_ERROR */, (char *)&er, &l2);
+                        _ret = (r1 == 0 && r2 == 0 && ty == 1 && er == 0) ? 1 : 0;
+                    PROBE_END();
+                }
+
+                if (pShutdown) {
+                    PROBE_BEGIN("p9.net.tcp.shutdown_sd_send_eof");
+                        int sh = pShutdown(cli, 1 /* SD_SEND */);
+                        char b[8];
+                        DWORD tmo = 1000;
+                        if (pSSO) pSSO(srv, 0xFFFF, 0x1006, (const char *)&tmo, sizeof(tmo));
+                        int rc = pRecv(srv, b, sizeof(b), 0);
+                        int poll_hup = 0;
+                        if (pWSAPoll) {
+                            P9_WSAPOLLFD pf = { srv, 0x0300 /* POLLIN */, 0 };
+                            if (pWSAPoll(&pf, 1, 50) >= 0) poll_hup = (pf.revents & 0x0002 /* POLLHUP */) ? 1 : 0;
+                        }
+                        _ret = (sh == 0 && rc == 0) ? 1 : 0;
+                        snprintf(_extra, sizeof(_extra), "hup=%d", poll_hup);
+                    PROBE_END();
+                }
+
+                pClose(srv);
+            }
+            if (cli != P9_INVALID_SOCKET) pClose(cli);
+
+            /* ConnectEx + AcceptEx + SO_UPDATE_*_CONTEXT */
+            if (pWSAIoctl && pWSAGetOvl && pSSO && pGPN) {
+                static const GUID guid_accex = { 0xb5367df1, 0xcbac, 0x11cf, { 0x95, 0xca, 0x00, 0x80, 0x5f, 0x48, 0xa1, 0x92 } };
+                static const GUID guid_conex = { 0x25a207b9, 0xddf3, 0x4660, { 0x8e, 0xe9, 0x76, 0xe5, 0x8c, 0x74, 0x06, 0x3e } };
+                fn_AcceptEx pAccEx = NULL;
+                fn_ConnectEx pConEx = NULL;
+                DWORD cb = 0;
+                pWSAIoctl(ls, 0xC8000006u, (void *)&guid_accex, sizeof(guid_accex), &pAccEx, sizeof(pAccEx), &cb, NULL, NULL);
+                pWSAIoctl(ls, 0xC8000006u, (void *)&guid_conex, sizeof(guid_conex), &pConEx, sizeof(pConEx), &cb, NULL, NULL);
+
+                PROBE_BEGIN("p9.net.tcp.ext_fn_ptrs");
+                    _ret = (pAccEx != NULL && pConEx != NULL) ? 1 : 0;
+                PROBE_END();
+
+                if (pAccEx && pConEx) {
+                    /* ConnectEx on unbound socket -> WSAEINVAL */
+                    PROBE_BEGIN("p9.net.tcp.connectex_unbound_einval");
+                        P9_SOCKET u = pWSASock(2, 1, 6, NULL, 0, 1);
+                        OVERLAPPED ov; memset(&ov, 0, sizeof(ov));
+                        BOOL ok = (u != P9_INVALID_SOCKET) ? pConEx(u, &addr, sizeof(addr), NULL, 0, NULL, &ov) : TRUE;
+                        int err = (!ok && pWSAGLE) ? pWSAGLE() : 0;
+                        if (u != P9_INVALID_SOCKET) pClose(u);
+                        _ret = ok ? 1 : 0;
+                        snprintf(_extra, sizeof(_extra), "wsa=%d", err);
+                    PROBE_END();
+
+                    /* Full AcceptEx + ConnectEx + SO_UPDATE_*_CONTEXT roundtrip */
+                    PROBE_BEGIN("p9.net.tcp.acceptex_connectex_roundtrip");
+                        P9_SOCKET as = pWSASock(2, 1, 6, NULL, 0, 1);
+                        P9_SOCKET cs = pWSASock(2, 1, 6, NULL, 0, 1);
+                        P9_SOCKADDR_IN bnd; memset(&bnd, 0, sizeof(bnd));
+                        bnd.sin_family = 2; bnd.sin_addr = pHtonl(0x7F000001u); bnd.sin_port = 0;
+                        int brc = (cs != P9_INVALID_SOCKET) ? pBind(cs, &bnd, sizeof(bnd)) : -1;
+                        HANDLE evA = CreateEventW(NULL, TRUE, FALSE, NULL);
+                        HANDLE evC = CreateEventW(NULL, TRUE, FALSE, NULL);
+                        OVERLAPPED ovA, ovC;
+                        memset(&ovA, 0, sizeof(ovA)); ovA.hEvent = evA;
+                        memset(&ovC, 0, sizeof(ovC)); ovC.hEvent = evC;
+                        char accbuf[128]; memset(accbuf, 0, sizeof(accbuf));
+                        DWORD accBytes = 0, conBytes = 0, flg = 0;
+                        BOOL aok = (as != P9_INVALID_SOCKET) ? pAccEx(ls, as, accbuf, 0, 32, 32, &accBytes, &ovA) : FALSE;
+                        int aerr = (!aok && pWSAGLE) ? pWSAGLE() : 0;
+                        BOOL cok = (brc == 0) ? pConEx(cs, &addr, sizeof(addr), NULL, 0, &conBytes, &ovC) : FALSE;
+                        int cerr = (!cok && pWSAGLE) ? pWSAGLE() : 0;
+                        if (!cok && cerr == 997 /* WSA_IO_PENDING */) {
+                            WaitForSingleObject(evC, 2000);
+                            cok = pWSAGetOvl(cs, &ovC, &conBytes, TRUE, &flg);
+                        }
+                        if (!aok && aerr == 997) {
+                            WaitForSingleObject(evA, 2000);
+                            aok = pWSAGetOvl(as, &ovA, &accBytes, TRUE, &flg);
+                        }
+                        int u1 = cok ? pSSO(cs, 0xFFFF, 0x7010 /* SO_UPDATE_CONNECT_CONTEXT */, NULL, 0) : -1;
+                        int u2 = aok ? pSSO(as, 0xFFFF, 0x700B /* SO_UPDATE_ACCEPT_CONTEXT */, (const char *)&ls, sizeof(ls)) : -1;
+                        P9_SOCKADDR_IN peer; int plen = sizeof(peer); memset(&peer, 0, sizeof(peer));
+                        int gp = (u1 == 0 && u2 == 0) ? pGPN(as, &peer, &plen) : -1;
+                        int io_eq = 0;
+                        if (gp == 0 && pSend && pRecv) {
+                            char rbuf[8]; memset(rbuf, 0, sizeof(rbuf));
+                            if (pSend(cs, "EXOK", 4, 0) == 4 && pRecv(as, rbuf, 4, 0) == 4 && memcmp(rbuf, "EXOK", 4) == 0)
+                                io_eq = 1;
+                        }
+                        if (evA) CloseHandle(evA);
+                        if (evC) CloseHandle(evC);
+                        if (as != P9_INVALID_SOCKET) pClose(as);
+                        if (cs != P9_INVALID_SOCKET) pClose(cs);
+                        _ret = (aok && cok && u1 == 0 && u2 == 0 && gp == 0 && io_eq) ? 1 : 0;
+                    PROBE_END();
+                }
+            }
+        }
+        if (ls != P9_INVALID_SOCKET) pClose(ls);
+
+        /* IPv6 IPV6_V6ONLY + socket error probes */
+        PROBE_BEGIN("p9.net.tcp.ipv6_v6only_default_and_toggle");
+            P9_SOCKET s6 = pWSASock(23 /* AF_INET6 */, 1, 6, NULL, 0, 1);
+            int dval = -1, dlen = sizeof(dval), nval = 0, aval = -1, alen2 = sizeof(aval);
+            int r1 = (s6 != P9_INVALID_SOCKET && pGSO) ? pGSO(s6, 41 /* IPPROTO_IPV6 */, 27 /* IPV6_V6ONLY */, (char *)&dval, &dlen) : -1;
+            int r2 = (r1 == 0 && pSSO) ? pSSO(s6, 41, 27, (const char *)&nval, sizeof(nval)) : -1;
+            int r3 = (r2 == 0 && pGSO) ? pGSO(s6, 41, 27, (char *)&aval, &alen2) : -1;
+            if (s6 != P9_INVALID_SOCKET) pClose(s6);
+            _ret = (r1 == 0 && r2 == 0 && r3 == 0) ? 1 : 0;
+            snprintf(_extra, sizeof(_extra), "def=%d after=%d", dval != 0 ? 1 : 0, aval != 0 ? 1 : 0);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.net.tcp.shutdown_unconnected");
+            P9_SOCKET s = pWSASock(2, 1, 6, NULL, 0, 0);
+            int rc = (s != P9_INVALID_SOCKET && pShutdown) ? pShutdown(s, 1) : 0;
+            int err = (rc < 0 && pWSAGLE) ? pWSAGLE() : 0;
+            if (s != P9_INVALID_SOCKET) pClose(s);
+            _ret = (uint32_t)rc;
+            snprintf(_extra, sizeof(_extra), "wsa=%d", err);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.net.tcp.recv_invalid_sock");
+            char b[4];
+            int rc = pRecv(P9_INVALID_SOCKET, b, sizeof(b), 0);
+            int err = (rc < 0 && pWSAGLE) ? pWSAGLE() : 0;
+            _ret = (uint32_t)rc;
+            snprintf(_extra, sizeof(_extra), "wsa=%d", err);
+        PROBE_END();
+
+        if (pWSAPoll) {
+            PROBE_BEGIN("p9.net.tcp.wsapoll_zero_nfds");
+                P9_WSAPOLLFD pf = { 0, 0, 0 };
+                int rc = pWSAPoll(&pf, 0, 0);
+                int err = (rc < 0 && pWSAGLE) ? pWSAGLE() : 0;
+                _ret = (uint32_t)rc;
+                snprintf(_extra, sizeof(_extra), "wsa=%d", err);
+            PROBE_END();
+        }
+
+        /* --- p9.http.*: Localhost HTTP/1.1 loopback server + WinHTTP --- */
+        {
+            typedef void *(WINAPI *fn_WHOpen)(LPCWSTR, DWORD, LPCWSTR, LPCWSTR, DWORD);
+            typedef void *(WINAPI *fn_WHConnect)(void *, LPCWSTR, WORD, DWORD);
+            typedef void *(WINAPI *fn_WHOpenReq)(void *, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR, LPCWSTR *, DWORD);
+            typedef BOOL  (WINAPI *fn_WHSendReq)(void *, LPCWSTR, DWORD, void *, DWORD, DWORD, DWORD_PTR);
+            typedef BOOL  (WINAPI *fn_WHRecvResp)(void *, void *);
+            typedef BOOL  (WINAPI *fn_WHQueryHdrs)(void *, DWORD, LPCWSTR, void *, DWORD *, DWORD *);
+            typedef BOOL  (WINAPI *fn_WHQueryAvail)(void *, DWORD *);
+            typedef BOOL  (WINAPI *fn_WHReadData)(void *, void *, DWORD, DWORD *);
+            typedef BOOL  (WINAPI *fn_WHSetOpt)(void *, DWORD, void *, DWORD);
+            typedef BOOL  (WINAPI *fn_WHClose)(void *);
+
+            fn_WHOpen pWHOpen = (fn_WHOpen)gpa("winhttp.dll", "WinHttpOpen");
+            fn_WHConnect pWHConn = (fn_WHConnect)gpa("winhttp.dll", "WinHttpConnect");
+            fn_WHOpenReq pWHReq = (fn_WHOpenReq)gpa("winhttp.dll", "WinHttpOpenRequest");
+            fn_WHSendReq pWHSend = (fn_WHSendReq)gpa("winhttp.dll", "WinHttpSendRequest");
+            fn_WHRecvResp pWHRecv = (fn_WHRecvResp)gpa("winhttp.dll", "WinHttpReceiveResponse");
+            fn_WHQueryHdrs pWHQH = (fn_WHQueryHdrs)gpa("winhttp.dll", "WinHttpQueryHeaders");
+            fn_WHQueryAvail pWHQA = (fn_WHQueryAvail)gpa("winhttp.dll", "WinHttpQueryDataAvailable");
+            fn_WHReadData pWHRead = (fn_WHReadData)gpa("winhttp.dll", "WinHttpReadData");
+            fn_WHSetOpt pWHSetOpt = (fn_WHSetOpt)gpa("winhttp.dll", "WinHttpSetOption");
+            fn_WHClose pWHClose = (fn_WHClose)gpa("winhttp.dll", "WinHttpCloseHandle");
+
+            if (pWHOpen && pWHConn && pWHReq && pWHSend && pWHRecv && pWHQH && pWHRead && pWHClose) {
+                P9_SOCKET hls = pWSASock(2, 1, 6, NULL, 0, 0);
+                P9_SOCKADDR_IN ha; memset(&ha, 0, sizeof(ha));
+                ha.sin_family = 2; ha.sin_addr = pHtonl(0x7F000001u); ha.sin_port = 0;
+                int hlen = sizeof(ha);
+                if (hls != P9_INVALID_SOCKET && pBind(hls, &ha, sizeof(ha)) == 0 &&
+                    pGSN(hls, &ha, &hlen) == 0 && pListen(hls, 8) == 0) {
+                    WORD hport = pHtons(ha.sin_port);
+                    p9_http_srv_t hsrv = { hls, 0 };
+                    HANDLE hThr = CreateThread(NULL, 0, p9_http_server_thread, &hsrv, 0, NULL);
+                    void *hSess = pWHOpen(L"P9Oracle/1.0", 1 /* NO_PROXY */, NULL, NULL, 0);
+                    void *hCon  = hSess ? pWHConn(hSess, L"127.0.0.1", hport, 0) : NULL;
+
+                    if (hCon) {
+                        /* GET /ok: status 200, content-length 11, custom header, body */
+                        void *req = pWHReq(hCon, L"GET", L"/ok", NULL, NULL, NULL, 0);
+                        BOOL sr = req ? pWHSend(req, NULL, 0, NULL, 0, 0, 0) : FALSE;
+                        BOOL rr = sr ? pWHRecv(req, NULL) : FALSE;
+
+                        PROBE_BEGIN("p9.http.get_ok_status_and_clen");
+                            DWORD st = 0, stsz = sizeof(st), cl = 0, clsz = sizeof(cl);
+                            BOOL q1 = rr ? pWHQH(req, 19u | 0x20000000u, NULL, &st, &stsz, NULL) : FALSE;
+                            BOOL q2 = rr ? pWHQH(req, 5u | 0x20000000u, NULL, &cl, &clsz, NULL) : FALSE;
+                            _ret = (sr && rr && q1 && q2) ? 1 : 0;
+                            snprintf(_extra, sizeof(_extra), "st=%lu cl=%lu", (unsigned long)st, (unsigned long)cl);
+                        PROBE_END();
+
+                        PROBE_BEGIN("p9.http.get_ok_custom_header");
+                            WCHAR hv[64]; DWORD hsz = sizeof(hv); hv[0] = 0;
+                            _ret = rr ? (uint64_t)pWHQH(req, 65535u, L"X-Oracle-Test", hv, &hsz, NULL) : 0;
+                            snprintf(_extra, sizeof(_extra), "eq=%d", wcscmp(hv, L"Pass9Value") == 0 ? 1 : 0);
+                        PROBE_END();
+
+                        PROBE_BEGIN("p9.http.get_ok_missing_header");
+                            WCHAR hv[64]; DWORD hsz = sizeof(hv);
+                            _ret = rr ? (uint64_t)pWHQH(req, 65535u, L"X-No-Such-Hdr", hv, &hsz, NULL) : 99;
+                        PROBE_END();
+
+                        PROBE_BEGIN("p9.http.get_ok_read_body");
+                            char body[32]; memset(body, 0, sizeof(body));
+                            DWORD tot = 0, rd = 0, avail = 0;
+                            if (rr && pWHQA) pWHQA(req, &avail);
+                            while (rr && tot < sizeof(body) - 1) {
+                                rd = 0;
+                                if (!pWHRead(req, body + tot, (DWORD)(sizeof(body) - 1 - tot), &rd) || rd == 0) break;
+                                tot += rd;
+                            }
+                            _ret = (tot == 11 && memcmp(body, "HelloPass09", 11) == 0) ? 1 : 0;
+                        PROBE_END();
+                        if (req) pWHClose(req);
+
+                        /* GET /redir (auto-redirect -> 200 HelloPass09) */
+                        PROBE_BEGIN("p9.http.get_redirect_auto");
+                            void *r2 = pWHReq(hCon, L"GET", L"/redir", NULL, NULL, NULL, 0);
+                            BOOL ok = r2 && pWHSend(r2, NULL, 0, NULL, 0, 0, 0) && pWHRecv(r2, NULL);
+                            DWORD st = 0, ssz = sizeof(st);
+                            if (ok) pWHQH(r2, 19u | 0x20000000u, NULL, &st, &ssz, NULL);
+                            char b[32]; memset(b, 0, sizeof(b)); DWORD tot = 0, rd = 0;
+                            while (ok && tot < sizeof(b) - 1 && pWHRead(r2, b + tot, (DWORD)(sizeof(b) - 1 - tot), &rd) && rd > 0) tot += rd;
+                            if (r2) pWHClose(r2);
+                            _ret = (ok && st == 200 && tot == 11 && memcmp(b, "HelloPass09", 11) == 0) ? 1 : 0;
+                        PROBE_END();
+
+                        /* GET /redir with REDIRECT_POLICY_NEVER -> 302 + Location: /ok */
+                        if (pWHSetOpt) {
+                            PROBE_BEGIN("p9.http.get_redirect_never");
+                                void *r3 = pWHReq(hCon, L"GET", L"/redir", NULL, NULL, NULL, 0);
+                                DWORD pol = 0; /* WINHTTP_OPTION_REDIRECT_POLICY_NEVER */
+                                if (r3) pWHSetOpt(r3, 88 /* REDIRECT_POLICY */, &pol, sizeof(pol));
+                                BOOL ok = r3 && pWHSend(r3, NULL, 0, NULL, 0, 0, 0) && pWHRecv(r3, NULL);
+                                DWORD st = 0, ssz = sizeof(st);
+                                WCHAR loc[64]; DWORD lsz = sizeof(loc); loc[0] = 0;
+                                if (ok) {
+                                    pWHQH(r3, 19u | 0x20000000u, NULL, &st, &ssz, NULL);
+                                    pWHQH(r3, 33u /* LOCATION */, NULL, loc, &lsz, NULL);
+                                }
+                                if (r3) pWHClose(r3);
+                                _ret = (ok && st == 302) ? 1 : 0;
+                                snprintf(_extra, sizeof(_extra), "loc=%d", wcscmp(loc, L"/ok") == 0 ? 1 : 0);
+                            PROBE_END();
+                        }
+
+                        /* GET /404 */
+                        PROBE_BEGIN("p9.http.get_404");
+                            void *r4 = pWHReq(hCon, L"GET", L"/404", NULL, NULL, NULL, 0);
+                            BOOL ok = r4 && pWHSend(r4, NULL, 0, NULL, 0, 0, 0) && pWHRecv(r4, NULL);
+                            DWORD st = 0, ssz = sizeof(st);
+                            if (ok) pWHQH(r4, 19u | 0x20000000u, NULL, &st, &ssz, NULL);
+                            char b[16]; memset(b, 0, sizeof(b)); DWORD rd = 0;
+                            if (ok) pWHRead(r4, b, sizeof(b) - 1, &rd);
+                            if (r4) pWHClose(r4);
+                            _ret = (ok && st == 404 && rd == 4 && memcmp(b, "Nope", 4) == 0) ? 1 : 0;
+                        PROBE_END();
+
+                        /* POST /echo */
+                        PROBE_BEGIN("p9.http.post_echo");
+                            void *r5 = pWHReq(hCon, L"POST", L"/echo", NULL, NULL, NULL, 0);
+                            char payload[] = "PingBody";
+                            BOOL ok = r5 && pWHSend(r5, NULL, 0, payload, 8, 8, 0) && pWHRecv(r5, NULL);
+                            DWORD st = 0, ssz = sizeof(st);
+                            if (ok) pWHQH(r5, 19u | 0x20000000u, NULL, &st, &ssz, NULL);
+                            char b[16]; memset(b, 0, sizeof(b)); DWORD tot = 0, rd = 0;
+                            while (ok && tot < sizeof(b) - 1 && pWHRead(r5, b + tot, (DWORD)(sizeof(b) - 1 - tot), &rd) && rd > 0) tot += rd;
+                            if (r5) pWHClose(r5);
+                            _ret = (ok && st == 200 && tot == 8 && memcmp(b, "PingBody", 8) == 0) ? 1 : 0;
+                        PROBE_END();
+                    }
+                    if (hCon) pWHClose(hCon);
+                    if (hSess) pWHClose(hSess);
+                    hsrv.stop_flag = 1;
+                    pClose(hls);
+                    if (hThr) { WaitForSingleObject(hThr, 3000); CloseHandle(hThr); }
+                } else if (hls != P9_INVALID_SOCKET) {
+                    pClose(hls);
+                }
+            }
+        }
+    }
+    if (wsa_ok && pWSAClean) pWSAClean();
+
+    /* --- p9.crypto.*: BCrypt AES-GCM, HMAC-SHA256, ECDSA P-256, ECDH P-256, DPAPI, Schannel --- */
+    {
+        typedef NTSTATUS (WINAPI *fn_BOpenAlg)(void **, LPCWSTR, LPCWSTR, ULONG);
+        typedef NTSTATUS (WINAPI *fn_BCloseAlg)(void *, ULONG);
+        typedef NTSTATUS (WINAPI *fn_BSetProp)(void *, LPCWSTR, PUCHAR, ULONG, ULONG);
+        typedef NTSTATUS (WINAPI *fn_BGenSym)(void *, void **, PUCHAR, ULONG, PUCHAR, ULONG, ULONG);
+        typedef NTSTATUS (WINAPI *fn_BDestKey)(void *);
+        typedef NTSTATUS (WINAPI *fn_BEnc)(void *, PUCHAR, ULONG, void *, PUCHAR, ULONG, PUCHAR, ULONG, ULONG *, ULONG);
+        typedef NTSTATUS (WINAPI *fn_BDec)(void *, PUCHAR, ULONG, void *, PUCHAR, ULONG, PUCHAR, ULONG, ULONG *, ULONG);
+        typedef NTSTATUS (WINAPI *fn_BCreHash)(void *, void **, PUCHAR, ULONG, PUCHAR, ULONG, ULONG);
+        typedef NTSTATUS (WINAPI *fn_BHashData)(void *, PUCHAR, ULONG, ULONG);
+        typedef NTSTATUS (WINAPI *fn_BFinHash)(void *, PUCHAR, ULONG, ULONG);
+        typedef NTSTATUS (WINAPI *fn_BDestHash)(void *);
+        typedef NTSTATUS (WINAPI *fn_BGenKP)(void *, void **, ULONG, ULONG);
+        typedef NTSTATUS (WINAPI *fn_BFinKP)(void *, ULONG);
+        typedef NTSTATUS (WINAPI *fn_BSign)(void *, void *, PUCHAR, ULONG, PUCHAR, ULONG, ULONG *, ULONG);
+        typedef NTSTATUS (WINAPI *fn_BVerify)(void *, void *, PUCHAR, ULONG, PUCHAR, ULONG, ULONG);
+        typedef NTSTATUS (WINAPI *fn_BExport)(void *, void *, LPCWSTR, PUCHAR, ULONG, ULONG *, ULONG);
+        typedef NTSTATUS (WINAPI *fn_BImportKP)(void *, void *, LPCWSTR, void **, PUCHAR, ULONG, ULONG);
+        typedef NTSTATUS (WINAPI *fn_BSecret)(void *, void *, void **, ULONG);
+        typedef NTSTATUS (WINAPI *fn_BDerive)(void *, LPCWSTR, void *, PUCHAR, ULONG, ULONG *, ULONG);
+        typedef NTSTATUS (WINAPI *fn_BDestSec)(void *);
+
+        typedef struct {
+            ULONG cbSize, dwInfoVersion;
+            PUCHAR pbNonce; ULONG cbNonce;
+            PUCHAR pbAuthData; ULONG cbAuthData;
+            PUCHAR pbTag; ULONG cbTag;
+            PUCHAR pbMacContext; ULONG cbMacContext;
+            ULONG cbAAD;
+            ULONGLONG cbData;
+            ULONG dwFlags;
+        } P9_AUTH_INFO;
+
+        fn_BOpenAlg pBO = (fn_BOpenAlg)gpa("bcrypt.dll", "BCryptOpenAlgorithmProvider");
+        fn_BCloseAlg pBC = (fn_BCloseAlg)gpa("bcrypt.dll", "BCryptCloseAlgorithmProvider");
+        fn_BSetProp pBSP = (fn_BSetProp)gpa("bcrypt.dll", "BCryptSetProperty");
+        fn_BGenSym pBGS = (fn_BGenSym)gpa("bcrypt.dll", "BCryptGenerateSymmetricKey");
+        fn_BDestKey pBDK = (fn_BDestKey)gpa("bcrypt.dll", "BCryptDestroyKey");
+        fn_BEnc pBEnc = (fn_BEnc)gpa("bcrypt.dll", "BCryptEncrypt");
+        fn_BDec pBDec = (fn_BDec)gpa("bcrypt.dll", "BCryptDecrypt");
+        fn_BCreHash pBCH = (fn_BCreHash)gpa("bcrypt.dll", "BCryptCreateHash");
+        fn_BHashData pBHD = (fn_BHashData)gpa("bcrypt.dll", "BCryptHashData");
+        fn_BFinHash pBFH = (fn_BFinHash)gpa("bcrypt.dll", "BCryptFinishHash");
+        fn_BDestHash pBDH = (fn_BDestHash)gpa("bcrypt.dll", "BCryptDestroyHash");
+        fn_BGenKP pBGKP = (fn_BGenKP)gpa("bcrypt.dll", "BCryptGenerateKeyPair");
+        fn_BFinKP pBFKP = (fn_BFinKP)gpa("bcrypt.dll", "BCryptFinalizeKeyPair");
+        fn_BSign pBSign = (fn_BSign)gpa("bcrypt.dll", "BCryptSignHash");
+        fn_BVerify pBVer = (fn_BVerify)gpa("bcrypt.dll", "BCryptVerifySignature");
+        fn_BExport pBExp = (fn_BExport)gpa("bcrypt.dll", "BCryptExportKey");
+        fn_BImportKP pBImp = (fn_BImportKP)gpa("bcrypt.dll", "BCryptImportKeyPair");
+        fn_BSecret pBSec = (fn_BSecret)gpa("bcrypt.dll", "BCryptSecretAgreement");
+        fn_BDerive pBDer = (fn_BDerive)gpa("bcrypt.dll", "BCryptDeriveKey");
+        fn_BDestSec pBDS = (fn_BDestSec)gpa("bcrypt.dll", "BCryptDestroySecret");
+
+        /* AES-128-GCM */
+        if (pBO && pBC && pBSP && pBGS && pBDK && pBEnc && pBDec) {
+            void *hAlg = NULL, *hKey = NULL;
+            if (pBO(&hAlg, L"AES", NULL, 0) == 0 && hAlg) {
+                WCHAR gcm[] = L"ChainingModeGCM";
+                pBSP(hAlg, L"ChainingMode", (PUCHAR)gcm, (ULONG)sizeof(gcm), 0);
+                unsigned char key16[16] = { 0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0a,0x0b,0x0c,0x0d,0x0e,0x0f };
+                unsigned char nonce12[12] = { 0xa0,0xa1,0xa2,0xa3,0xa4,0xa5,0xa6,0xa7,0xa8,0xa9,0xaa,0xab };
+                unsigned char aad8[8] = { 'A','A','D','_','P','9','!','!' };
+                unsigned char pt[17] = "0123456789ABCDEF";
+                unsigned char ct[16], tag[16], dec[16];
+                memset(ct, 0, sizeof(ct)); memset(tag, 0, sizeof(tag)); memset(dec, 0, sizeof(dec));
+                pBGS(hAlg, &hKey, NULL, 0, key16, 16, 0);
+
+                if (hKey) {
+                    PROBE_BEGIN("p9.crypto.aes_gcm.encrypt");
+                        P9_AUTH_INFO ai; memset(&ai, 0, sizeof(ai));
+                        ai.cbSize = sizeof(ai); ai.dwInfoVersion = 1;
+                        ai.pbNonce = nonce12; ai.cbNonce = 12;
+                        ai.pbAuthData = aad8; ai.cbAuthData = 8;
+                        ai.pbTag = tag; ai.cbTag = 16;
+                        ULONG outl = 0;
+                        _ret = (uint32_t)pBEnc(hKey, pt, 16, &ai, NULL, 0, ct, 16, &outl, 0);
+                        snprintf(_extra, sizeof(_extra), "ol=%lu ct=%02x%02x tg=%02x%02x",
+                                 (unsigned long)outl, ct[0], ct[1], tag[0], tag[1]);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p9.crypto.aes_gcm.decrypt_ok");
+                        P9_AUTH_INFO ai; memset(&ai, 0, sizeof(ai));
+                        ai.cbSize = sizeof(ai); ai.dwInfoVersion = 1;
+                        ai.pbNonce = nonce12; ai.cbNonce = 12;
+                        ai.pbAuthData = aad8; ai.cbAuthData = 8;
+                        ai.pbTag = tag; ai.cbTag = 16;
+                        ULONG outl = 0;
+                        _ret = (uint32_t)pBDec(hKey, ct, 16, &ai, NULL, 0, dec, 16, &outl, 0);
+                        snprintf(_extra, sizeof(_extra), "eq=%d", (outl == 16 && memcmp(dec, pt, 16) == 0) ? 1 : 0);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p9.crypto.aes_gcm.decrypt_tampered_tag");
+                        unsigned char badtag[16]; memcpy(badtag, tag, 16); badtag[0] ^= 1;
+                        P9_AUTH_INFO ai; memset(&ai, 0, sizeof(ai));
+                        ai.cbSize = sizeof(ai); ai.dwInfoVersion = 1;
+                        ai.pbNonce = nonce12; ai.cbNonce = 12;
+                        ai.pbAuthData = aad8; ai.cbAuthData = 8;
+                        ai.pbTag = badtag; ai.cbTag = 16;
+                        ULONG outl = 0;
+                        _ret = (uint32_t)pBDec(hKey, ct, 16, &ai, NULL, 0, dec, 16, &outl, 0);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p9.crypto.aes_gcm.decrypt_tampered_aad");
+                        unsigned char badaad[8]; memcpy(badaad, aad8, 8); badaad[0] ^= 1;
+                        P9_AUTH_INFO ai; memset(&ai, 0, sizeof(ai));
+                        ai.cbSize = sizeof(ai); ai.dwInfoVersion = 1;
+                        ai.pbNonce = nonce12; ai.cbNonce = 12;
+                        ai.pbAuthData = badaad; ai.cbAuthData = 8;
+                        ai.pbTag = tag; ai.cbTag = 16;
+                        ULONG outl = 0;
+                        _ret = (uint32_t)pBDec(hKey, ct, 16, &ai, NULL, 0, dec, 16, &outl, 0);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p9.crypto.aes_gcm.encrypt_bad_nonce0");
+                        unsigned char t2[16], c2[16];
+                        P9_AUTH_INFO ai; memset(&ai, 0, sizeof(ai));
+                        ai.cbSize = sizeof(ai); ai.dwInfoVersion = 1;
+                        ai.pbNonce = nonce12; ai.cbNonce = 0;
+                        ai.pbTag = t2; ai.cbTag = 16;
+                        ULONG outl = 0;
+                        _ret = (uint32_t)pBEnc(hKey, pt, 16, &ai, NULL, 0, c2, 16, &outl, 0);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p9.crypto.aes_gcm.chained_matches_oneshot");
+                        unsigned char pt32[33] = "0123456789ABCDEF0123456789abcdef";
+                        unsigned char ref_ct[32], ref_tag[16];
+                        memset(ref_ct, 0, sizeof(ref_ct)); memset(ref_tag, 0, sizeof(ref_tag));
+                        P9_AUTH_INFO rai; memset(&rai, 0, sizeof(rai));
+                        rai.cbSize = sizeof(rai); rai.dwInfoVersion = 1;
+                        rai.pbNonce = nonce12; rai.cbNonce = 12;
+                        rai.pbAuthData = aad8; rai.cbAuthData = 8;
+                        rai.pbTag = ref_tag; rai.cbTag = 16;
+                        ULONG ro = 0;
+                        pBEnc(hKey, pt32, 32, &rai, NULL, 0, ref_ct, 32, &ro, 0);
+
+                        unsigned char macctx[16], ctag[16], cct[32], iv[16];
+                        memset(macctx, 0, sizeof(macctx)); memset(ctag, 0, sizeof(ctag));
+                        memset(cct, 0, sizeof(cct)); memset(iv, 0, sizeof(iv));
+                        P9_AUTH_INFO ai; memset(&ai, 0, sizeof(ai));
+                        ai.cbSize = sizeof(ai); ai.dwInfoVersion = 1;
+                        ai.pbNonce = nonce12; ai.cbNonce = 12;
+                        ai.pbAuthData = aad8; ai.cbAuthData = 8;
+                        ai.pbTag = ctag; ai.cbTag = 16;
+                        ai.pbMacContext = macctx; ai.cbMacContext = 16;
+                        ai.dwFlags = 1 /* BCRYPT_AUTH_MODE_CHAIN_CALLS_FLAG */;
+                        ULONG o1 = 0, o2 = 0;
+                        NTSTATUS s1 = pBEnc(hKey, pt32, 16, &ai, iv, 16, cct, 16, &o1, 0);
+                        ai.pbAuthData = NULL; ai.cbAuthData = 0;
+                        ai.dwFlags &= ~1u; /* keep IN_PROGRESS_FLAG (2), clear CHAIN_CALLS_FLAG (1) */
+                        NTSTATUS s2 = (s1 == 0) ? pBEnc(hKey, pt32 + 16, 16, &ai, iv, 16, cct + 16, 16, &o2, 0) : s1;
+                        _ret = (uint32_t)(s1 | s2);
+                        snprintf(_extra, sizeof(_extra), "ct_eq=%d tg_eq=%d",
+                                 memcmp(cct, ref_ct, 32) == 0 ? 1 : 0, memcmp(ctag, ref_tag, 16) == 0 ? 1 : 0);
+                    PROBE_END();
+
+                    pBDK(hKey);
+                }
+                pBC(hAlg, 0);
+            }
+        }
+
+        /* HMAC-SHA256 + reusable flag */
+        if (pBO && pBC && pBCH && pBHD && pBFH && pBDH) {
+            void *hAlg = NULL;
+            if (pBO(&hAlg, L"SHA256", NULL, 0x00000008u /* HMAC */) == 0 && hAlg) {
+                PROBE_BEGIN("p9.crypto.hmac_sha256.oneshot");
+                    void *hh = NULL;
+                    unsigned char k[] = "secret-key";
+                    unsigned char msg[] = "hello-p9";
+                    unsigned char d[32]; memset(d, 0, sizeof(d));
+                    NTSTATUS st = pBCH(hAlg, &hh, NULL, 0, k, 10, 0);
+                    if (st == 0 && hh) {
+                        st = pBHD(hh, msg, 8, 0);
+                        if (st == 0) st = pBFH(hh, d, 32, 0);
+                        pBDH(hh);
+                    }
+                    _ret = (uint32_t)st;
+                    snprintf(_extra, sizeof(_extra), "h=%02x%02x%02x%02x", d[0], d[1], d[2], d[3]);
+                PROBE_END();
+
+                PROBE_BEGIN("p9.crypto.hmac_sha256.reusable");
+                    void *hh = NULL;
+                    unsigned char k[] = "secret-key";
+                    unsigned char msg[] = "hello-p9";
+                    unsigned char d1[32], d2[32]; memset(d1, 0, 32); memset(d2, 0, 32);
+                    NTSTATUS st = pBCH(hAlg, &hh, NULL, 0, k, 10, 0x20 /* BCRYPT_HASH_REUSABLE_FLAG */);
+                    if (st == 0 && hh) {
+                        st = pBHD(hh, msg, 8, 0);
+                        if (st == 0) st = pBFH(hh, d1, 32, 0);
+                        if (st == 0) st = pBHD(hh, msg, 8, 0);
+                        if (st == 0) st = pBFH(hh, d2, 32, 0);
+                        pBDH(hh);
+                    }
+                    _ret = (uint32_t)st;
+                    snprintf(_extra, sizeof(_extra), "eq=%d", memcmp(d1, d2, 32) == 0 ? 1 : 0);
+                PROBE_END();
+
+                pBC(hAlg, 0);
+            }
+        }
+
+        /* ECDSA P-256 sign/verify/export/import */
+        if (pBO && pBC && pBGKP && pBFKP && pBSign && pBVer && pBExp && pBImp && pBDK) {
+            void *hAlg = NULL, *hKey = NULL;
+            if (pBO(&hAlg, L"ECDSA_P256", NULL, 0) == 0 && hAlg) {
+                NTSTATUS g1 = pBGKP(hAlg, &hKey, 256, 0);
+                NTSTATUS f1 = (g1 == 0 && hKey) ? pBFKP(hKey, 0) : g1;
+                unsigned char digest[32];
+                for (int i = 0; i < 32; i++) digest[i] = (unsigned char)(i * 7 + 3);
+                unsigned char sig[128]; ULONG siglen = 0; memset(sig, 0, sizeof(sig));
+
+                PROBE_BEGIN("p9.crypto.ecdsa_p256.sign");
+                    _ret = (f1 == 0) ? (uint32_t)pBSign(hKey, NULL, digest, 32, sig, sizeof(sig), &siglen, 0) : (uint32_t)f1;
+                    snprintf(_extra, sizeof(_extra), "len=%lu", (unsigned long)siglen);
+                PROBE_END();
+
+                if (f1 == 0 && siglen > 0) {
+                    PROBE_BEGIN("p9.crypto.ecdsa_p256.verify_ok");
+                        _ret = (uint32_t)pBVer(hKey, NULL, digest, 32, sig, siglen, 0);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p9.crypto.ecdsa_p256.verify_bad_sig");
+                        unsigned char bsig[128]; memcpy(bsig, sig, siglen); bsig[0] ^= 1;
+                        _ret = (uint32_t)pBVer(hKey, NULL, digest, 32, bsig, siglen, 0);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p9.crypto.ecdsa_p256.verify_bad_hash");
+                        unsigned char bdig[32]; memcpy(bdig, digest, 32); bdig[0] ^= 1;
+                        _ret = (uint32_t)pBVer(hKey, NULL, bdig, 32, sig, siglen, 0);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p9.crypto.ecdsa_p256.export_import_verify");
+                        unsigned char pub[128]; ULONG publen = 0;
+                        NTSTATUS se = pBExp(hKey, NULL, L"ECCPUBLICBLOB", pub, sizeof(pub), &publen, 0);
+                        void *hPub = NULL;
+                        NTSTATUS si = (se == 0) ? pBImp(hAlg, NULL, L"ECCPUBLICBLOB", &hPub, pub, publen, 0) : se;
+                        NTSTATUS sv = (si == 0 && hPub) ? pBVer(hPub, NULL, digest, 32, sig, siglen, 0) : si;
+                        DWORD magic = (publen >= 8) ? *(DWORD *)pub : 0;
+                        DWORD cbk = (publen >= 8) ? *(DWORD *)(pub + 4) : 0;
+                        if (hPub) pBDK(hPub);
+                        _ret = (uint32_t)sv;
+                        snprintf(_extra, sizeof(_extra), "mag=0x%lx cb=%lu", (unsigned long)magic, (unsigned long)cbk);
+                    PROBE_END();
+                }
+                if (hKey) pBDK(hKey);
+                pBC(hAlg, 0);
+            }
+        }
+
+        /* ECDH P-256 secret agreement + key derivation */
+        if (pBO && pBC && pBGKP && pBFKP && pBExp && pBImp && pBSec && pBDer && pBDS && pBDK) {
+            void *hAlg = NULL;
+            if (pBO(&hAlg, L"ECDH_P256", NULL, 0) == 0 && hAlg) {
+                PROBE_BEGIN("p9.crypto.ecdh_p256.agreement_derive_match");
+                    void *kA = NULL, *kB = NULL, *pA = NULL, *pB = NULL, *sA = NULL, *sB = NULL;
+                    unsigned char blobA[128], blobB[128], dA[32], dB[32];
+                    ULONG lenA = 0, lenB = 0, outA = 0, outB = 0;
+                    NTSTATUS st = pBGKP(hAlg, &kA, 256, 0);
+                    if (st == 0) st = pBFKP(kA, 0);
+                    if (st == 0) st = pBGKP(hAlg, &kB, 256, 0);
+                    if (st == 0) st = pBFKP(kB, 0);
+                    if (st == 0) st = pBExp(kA, NULL, L"ECCPUBLICBLOB", blobA, sizeof(blobA), &lenA, 0);
+                    if (st == 0) st = pBExp(kB, NULL, L"ECCPUBLICBLOB", blobB, sizeof(blobB), &lenB, 0);
+                    if (st == 0) st = pBImp(hAlg, NULL, L"ECCPUBLICBLOB", &pA, blobA, lenA, 0);
+                    if (st == 0) st = pBImp(hAlg, NULL, L"ECCPUBLICBLOB", &pB, blobB, lenB, 0);
+                    if (st == 0) st = pBSec(kA, pB, &sA, 0);
+                    if (st == 0) st = pBSec(kB, pA, &sB, 0);
+                    typedef struct { ULONG cbBuffer; ULONG BufferType; void *pvBuffer; } P9_BBUF;
+                    typedef struct { ULONG ulVersion; ULONG cBuffers; P9_BBUF *pBuffers; } P9_BBDESC;
+                    WCHAR sha256_w[] = L"SHA256";
+                    P9_BBUF pb = { (ULONG)sizeof(sha256_w), 0 /* KDF_HASH_ALGORITHM */, sha256_w };
+                    P9_BBDESC bd = { 0, 1, &pb };
+                    memset(dA, 0, 32); memset(dB, 0, 32);
+                    if (st == 0) st = pBDer(sA, L"HASH", &bd, dA, 32, &outA, 0);
+                    if (st == 0) st = pBDer(sB, L"HASH", &bd, dB, 32, &outB, 0);
+                    _ret = (uint32_t)st;
+                    snprintf(_extra, sizeof(_extra), "eq=%d len=%lu", (outA == 32 && outB == 32 && memcmp(dA, dB, 32) == 0) ? 1 : 0, (unsigned long)outA);
+                    if (sA) pBDS(sA);
+                    if (sB) pBDS(sB);
+                    if (pA) pBDK(pA);
+                    if (pB) pBDK(pB);
+                    if (kA) pBDK(kA);
+                    if (kB) pBDK(kB);
+                PROBE_END();
+                pBC(hAlg, 0);
+            }
+        }
+
+        /* DPAPI: CryptProtectData / CryptUnprotectData / CryptProtectMemory */
+        {
+            typedef struct { DWORD cbData; BYTE *pbData; } P9_BLOB;
+            typedef BOOL (WINAPI *fn_CryptProtData)(P9_BLOB *, LPCWSTR, P9_BLOB *, void *, void *, DWORD, P9_BLOB *);
+            typedef BOOL (WINAPI *fn_CryptUnprotData)(P9_BLOB *, LPWSTR *, P9_BLOB *, void *, void *, DWORD, P9_BLOB *);
+            typedef BOOL (WINAPI *fn_CryptProtMem)(void *, DWORD, DWORD);
+            typedef BOOL (WINAPI *fn_CryptUnprotMem)(void *, DWORD, DWORD);
+
+            fn_CryptProtData pCPD = (fn_CryptProtData)gpa("crypt32.dll", "CryptProtectData");
+            fn_CryptUnprotData pCUD = (fn_CryptUnprotData)gpa("crypt32.dll", "CryptUnprotectData");
+            fn_CryptProtMem pCPM = (fn_CryptProtMem)gpa("crypt32.dll", "CryptProtectMemory");
+            fn_CryptUnprotMem pCUM = (fn_CryptUnprotMem)gpa("crypt32.dll", "CryptUnprotectMemory");
+
+            if (pCPD && pCUD) {
+                PROBE_BEGIN("p9.crypto.dpapi.protect_unprotect_roundtrip");
+                    BYTE sec[] = "DPAPI_Secret_P9";
+                    BYTE ent[] = "EntP9";
+                    P9_BLOB inb = { 15, sec }, entb = { 5, ent }, outb = { 0, NULL }, decb = { 0, NULL };
+                    BOOL p1 = pCPD(&inb, L"P9Desc", &entb, NULL, NULL, 1 /* UI_FORBIDDEN */, &outb);
+                    LPWSTR desc = NULL;
+                    BOOL u1 = p1 ? pCUD(&outb, &desc, &entb, NULL, NULL, 1, &decb) : FALSE;
+                    int eq = (u1 && decb.cbData == 15 && memcmp(decb.pbData, sec, 15) == 0 && desc && wcscmp(desc, L"P9Desc") == 0) ? 1 : 0;
+                    if (outb.pbData) LocalFree(outb.pbData);
+                    if (decb.pbData) LocalFree(decb.pbData);
+                    if (desc) LocalFree(desc);
+                    _ret = (p1 && u1) ? 1 : 0;
+                    snprintf(_extra, sizeof(_extra), "eq=%d", eq);
+                PROBE_END();
+
+                PROBE_BEGIN("p9.crypto.dpapi.wrong_entropy_fail");
+                    BYTE sec[] = "DPAPI_Secret_P9";
+                    BYTE e1[] = "GoodE", e2[] = "BadE!";
+                    P9_BLOB inb = { 15, sec }, eb1 = { 5, e1 }, eb2 = { 5, e2 }, outb = { 0, NULL }, decb = { 0, NULL };
+                    BOOL p1 = pCPD(&inb, NULL, &eb1, NULL, NULL, 1, &outb);
+                    BOOL u1 = p1 ? pCUD(&outb, NULL, &eb2, NULL, NULL, 1, &decb) : TRUE;
+                    if (outb.pbData) LocalFree(outb.pbData);
+                    if (decb.pbData) LocalFree(decb.pbData);
+                    _ret = u1 ? 1 : 0;
+                PROBE_END();
+
+                PROBE_BEGIN("p9.crypto.dpapi.null_input");
+                    P9_BLOB outb = { 0, NULL };
+                    _ret = (uint64_t)pCPD(NULL, NULL, NULL, NULL, NULL, 1, &outb);
+                PROBE_END();
+            }
+
+            if (pCPM && pCUM) {
+                PROBE_BEGIN("p9.crypto.dpapi.protect_memory_roundtrip");
+                    BYTE blk[16]; memcpy(blk, "0123456789ABCDEF", 16);
+                    BOOL p1 = pCPM(blk, 16, 0);
+                    int changed = (memcmp(blk, "0123456789ABCDEF", 16) != 0) ? 1 : 0;
+                    BOOL u1 = p1 ? pCUM(blk, 16, 0) : FALSE;
+                    int eq = (u1 && memcmp(blk, "0123456789ABCDEF", 16) == 0) ? 1 : 0;
+                    _ret = (p1 && u1) ? 1 : 0;
+                    snprintf(_extra, sizeof(_extra), "chg=%d eq=%d", changed, eq);
+                PROBE_END();
+
+                PROBE_BEGIN("p9.crypto.dpapi.protect_memory_unaligned");
+                    BYTE blk[16]; memset(blk, 0x41, 16);
+                    _ret = (uint64_t)pCPM(blk, 10, 0);
+                PROBE_END();
+            }
+        }
+
+        /* Schannel / SSPI */
+        {
+            typedef struct { ULONG_PTR dwLower, dwUpper; } P9_SECHANDLE;
+            typedef struct { ULONG fCap; USHORT wVer; USHORT wRpc; ULONG cbMaxToken; WCHAR *Name; WCHAR *Comment; } P9_SECPKGINFO;
+            typedef struct { DWORD dwVersion; DWORD cCreds; void *paCred; void *hRootStore; DWORD cMappers; void *aphMappers; DWORD cSupAlgs; void *pAlgs; DWORD grbitProto; DWORD minS, maxS, life, flags, fmt; } P9_SCHANNEL_CRED;
+            typedef struct { ULONG cbBuffer; ULONG BufferType; void *pvBuffer; } P9_SECBUF;
+            typedef struct { ULONG ulVersion; ULONG cBuffers; P9_SECBUF *pBuffers; } P9_SECBUFD;
+            typedef LONG (WINAPI *fn_QSPInfoW)(WCHAR *, P9_SECPKGINFO **);
+            typedef LONG (WINAPI *fn_FreeCB)(void *);
+            typedef LONG (WINAPI *fn_AcqCredW)(WCHAR *, WCHAR *, ULONG, void *, void *, void *, void *, P9_SECHANDLE *, LARGE_INTEGER *);
+            typedef LONG (WINAPI *fn_FreeCred)(P9_SECHANDLE *);
+            typedef LONG (WINAPI *fn_InitSecCtxW)(P9_SECHANDLE *, P9_SECHANDLE *, WCHAR *, ULONG, ULONG, ULONG, P9_SECBUFD *, ULONG, P9_SECHANDLE *, P9_SECBUFD *, ULONG *, LARGE_INTEGER *);
+            typedef LONG (WINAPI *fn_DelSecCtx)(P9_SECHANDLE *);
+
+            fn_QSPInfoW pQSP = (fn_QSPInfoW)gpa("secur32.dll", "QuerySecurityPackageInfoW");
+            fn_FreeCB pFCB = (fn_FreeCB)gpa("secur32.dll", "FreeContextBuffer");
+            fn_AcqCredW pACW = (fn_AcqCredW)gpa("secur32.dll", "AcquireCredentialsHandleW");
+            fn_FreeCred pFC = (fn_FreeCred)gpa("secur32.dll", "FreeCredentialsHandle");
+            fn_InitSecCtxW pISC = (fn_InitSecCtxW)gpa("secur32.dll", "InitializeSecurityContextW");
+            fn_DelSecCtx pDSC = (fn_DelSecCtx)gpa("secur32.dll", "DeleteSecurityContext");
+
+            if (pQSP && pFCB) {
+                static const struct { const char *id; const WCHAR *pkg; } pkgs[] = {
+                    { "p9.crypto.sspi.qpkg_schannel",  L"Schannel" },
+                    { "p9.crypto.sspi.qpkg_negotiate", L"Negotiate" },
+                    { "p9.crypto.sspi.qpkg_ntlm",      L"NTLM" },
+                    { "p9.crypto.sspi.qpkg_kerberos",  L"Kerberos" },
+                };
+                for (size_t i = 0; i < sizeof(pkgs) / sizeof(pkgs[0]); i++) {
+                    PROBE_BEGIN(pkgs[i].id);
+                        P9_SECPKGINFO *pi = NULL;
+                        _ret = (uint32_t)pQSP((WCHAR *)pkgs[i].pkg, &pi);
+                        int ok = (pi != NULL && pi->cbMaxToken > 0) ? 1 : 0;
+                        if (pi) pFCB(pi);
+                        snprintf(_extra, sizeof(_extra), "tok=%d", ok);
+                    PROBE_END();
+                }
+            }
+
+            if (pACW && pFC) {
+                PROBE_BEGIN("p9.crypto.sspi.schannel_acq_outbound");
+                    P9_SCHANNEL_CRED sc; memset(&sc, 0, sizeof(sc));
+                    sc.dwVersion = 4; /* SCHANNEL_CRED_VERSION */
+                    P9_SECHANDLE ch = { 0, 0 }; LARGE_INTEGER exp = {0};
+                    WCHAR unisp[] = L"Microsoft Unified Security Protocol Provider";
+                    LONG st = pACW(NULL, unisp, 2 /* SECPKG_CRED_OUTBOUND */, NULL, &sc, NULL, NULL, &ch, &exp);
+                    if (st == 0) pFC(&ch);
+                    _ret = (uint32_t)st;
+                PROBE_END();
+
+                if (pISC && pDSC) {
+                    PROBE_BEGIN("p9.crypto.sspi.ntlm_type1_token");
+                        P9_SECHANDLE ch = { 0, 0 }, ctx = { 0, 0 }; LARGE_INTEGER exp = {0};
+                        WCHAR ntlm[] = L"NTLM";
+                        LONG st = pACW(NULL, ntlm, 2, NULL, NULL, NULL, NULL, &ch, &exp);
+                        int sig_ok = 0;
+                        if (st == 0) {
+                            unsigned char tok[1024]; memset(tok, 0, sizeof(tok));
+                            P9_SECBUF sb = { sizeof(tok), 2 /* SECBUFFER_TOKEN */, tok };
+                            P9_SECBUFD sbd = { 0, 1, &sb };
+                            ULONG attr = 0;
+                            st = pISC(&ch, NULL, NULL, 0x10 /* CONFIDENTIALITY */, 0, 0x10 /* NATIVE_DREP */, NULL, 0, &ctx, &sbd, &attr, &exp);
+                            if (st >= 0 && sb.cbBuffer >= 8 && memcmp(tok, "NTLMSSP\0", 8) == 0) sig_ok = 1;
+                            if (st >= 0) pDSC(&ctx);
+                            pFC(&ch);
+                        }
+                        _ret = (uint32_t)st;
+                        snprintf(_extra, sizeof(_extra), "ntlmssp=%d", sig_ok);
+                    PROBE_END();
+                }
+            }
+        }
+    }
+}
+
+/* ---------- Section 9.4: NLS/Locale, Clocks, WARP D3D11/WIC/D3DCompile & Media ---------- */
+
+static void probe_pass9_nls_warp_media(void)
+{
+    /* --- p9.nls.*: UTF-8, surrogates, CompareStringEx, LCMapStringEx, GetLocaleInfoEx, IDN --- */
+    PROBE_BEGIN("p9.nls.utf8.mbtowc_emoji_surrogate");
+        const char u8[] = "\xF0\x9F\x98\x80"; /* U+1F600 */
+        WCHAR w[8]; memset(w, 0, sizeof(w));
+        int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, u8, 4, w, 8);
+        _ret = (uint64_t)(uint32_t)n;
+        snprintf(_extra, sizeof(_extra), "w=0x%x,0x%x", (unsigned)w[0], (unsigned)w[1]);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.nls.utf8.mbtowc_invalid_lone_cont");
+        const char bad[] = "\x80";
+        WCHAR w[4];
+        _ret = (uint64_t)(uint32_t)MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bad, 1, w, 4);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.nls.utf8.mbtowc_invalid_overlong");
+        const char bad[] = "\xC0\xAF";
+        WCHAR w[4];
+        _ret = (uint64_t)(uint32_t)MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bad, 2, w, 4);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.nls.utf8.mbtowc_invalid_truncated3");
+        const char bad[] = "\xE2\x82";
+        WCHAR w[4];
+        _ret = (uint64_t)(uint32_t)MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bad, 2, w, 4);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.nls.utf8.mbtowc_invalid_surrogate");
+        const char bad[] = "\xED\xA0\x80";
+        WCHAR w[4];
+        _ret = (uint64_t)(uint32_t)MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bad, 3, w, 4);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.nls.utf8.mbtowc_invalid_outofrange");
+        const char bad[] = "\xF4\x90\x80\x80";
+        WCHAR w[4];
+        _ret = (uint64_t)(uint32_t)MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bad, 4, w, 4);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.nls.utf8.mbtowc_replace_fffd");
+        const char bad[] = "\x80";
+        WCHAR w[4]; memset(w, 0, sizeof(w));
+        int n = MultiByteToWideChar(CP_UTF8, 0, bad, 1, w, 4);
+        _ret = (uint64_t)(uint32_t)n;
+        snprintf(_extra, sizeof(_extra), "w=0x%x", (unsigned)w[0]);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.nls.utf8.mbtowc_bad_flags");
+        WCHAR w[4];
+        _ret = (uint64_t)(uint32_t)MultiByteToWideChar(CP_UTF8, MB_PRECOMPOSED, "a", 1, w, 4);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.nls.utf8.wctomb_surrogate_ok");
+        const WCHAR w[2] = { 0xD83Du, 0xDE00u };
+        unsigned char out[8]; memset(out, 0, sizeof(out));
+        int n = WideCharToMultiByte(CP_UTF8, 0x80 /* WC_ERR_INVALID_CHARS */, w, 2, (char *)out, 8, NULL, NULL);
+        _ret = (uint64_t)(uint32_t)n;
+        snprintf(_extra, sizeof(_extra), "%02x%02x%02x%02x", out[0], out[1], out[2], out[3]);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.nls.utf8.wctomb_lone_high_err");
+        const WCHAR w[1] = { 0xD800u };
+        char out[8];
+        _ret = (uint64_t)(uint32_t)WideCharToMultiByte(CP_UTF8, 0x80, w, 1, out, 8, NULL, NULL);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.nls.utf8.wctomb_lone_low_err");
+        const WCHAR w[1] = { 0xDC00u };
+        char out[8];
+        _ret = (uint64_t)(uint32_t)WideCharToMultiByte(CP_UTF8, 0x80, w, 1, out, 8, NULL, NULL);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.nls.utf8.wctomb_lone_high_replace");
+        const WCHAR w[1] = { 0xD800u };
+        unsigned char out[8]; memset(out, 0, sizeof(out));
+        int n = WideCharToMultiByte(CP_UTF8, 0, w, 1, (char *)out, 8, NULL, NULL);
+        _ret = (uint64_t)(uint32_t)n;
+        snprintf(_extra, sizeof(_extra), "%02x%02x%02x", out[0], out[1], out[2]);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.nls.utf8.wctomb_useddefchar_err");
+        BOOL used = FALSE; char out[8];
+        _ret = (uint64_t)(uint32_t)WideCharToMultiByte(CP_UTF8, 0, L"a", 1, out, 8, NULL, &used);
+    PROBE_END();
+
+    /* CompareStringEx / LCMapStringEx / GetLocaleInfoEx */
+    {
+        typedef int (WINAPI *fn_CompareStringEx)(LPCWSTR, DWORD, LPCWSTR, int, LPCWSTR, int, void *, void *, LPARAM);
+        typedef int (WINAPI *fn_LCMapStringEx)(LPCWSTR, DWORD, LPCWSTR, int, LPWSTR, int, void *, void *, LPARAM);
+        typedef int (WINAPI *fn_GetLocaleInfoEx)(LPCWSTR, LCTYPE, LPWSTR, int);
+        fn_CompareStringEx pCSE = (fn_CompareStringEx)gpa("kernel32.dll", "CompareStringEx");
+        fn_LCMapStringEx pLCME = (fn_LCMapStringEx)gpa("kernel32.dll", "LCMapStringEx");
+        fn_GetLocaleInfoEx pGLIE = (fn_GetLocaleInfoEx)gpa("kernel32.dll", "GetLocaleInfoEx");
+
+        if (pCSE) {
+            PROBE_BEGIN("p9.nls.cmp.ignorecase_equal");
+                _ret = (uint64_t)(uint32_t)pCSE(L"en-US", NORM_IGNORECASE, L"Hello", -1, L"hello", -1, NULL, NULL, 0);
+            PROBE_END();
+            PROBE_BEGIN("p9.nls.cmp.case_lower_before_upper");
+                _ret = (uint64_t)(uint32_t)pCSE(L"en-US", 0, L"a", -1, L"A", -1, NULL, NULL, 0);
+            PROBE_END();
+            PROBE_BEGIN("p9.nls.cmp.digits_as_numbers");
+                int r1 = pCSE(L"en-US", 0x00000008u /* SORT_DIGITSASNUMBERS */, L"item2", -1, L"item10", -1, NULL, NULL, 0);
+                int r2 = pCSE(L"en-US", 0, L"item2", -1, L"item10", -1, NULL, NULL, 0);
+                _ret = (uint64_t)(uint32_t)r1;
+                snprintf(_extra, sizeof(_extra), "plain=%d", r2);
+            PROBE_END();
+            PROBE_BEGIN("p9.nls.cmp.bad_locale");
+                _ret = (uint64_t)(uint32_t)pCSE(L"zz-INVALID-999", 0, L"a", 1, L"a", 1, NULL, NULL, 0);
+            PROBE_END();
+        }
+        if (pLCME) {
+            PROBE_BEGIN("p9.nls.lcmap.uppercase");
+                WCHAR out[32]; memset(out, 0, sizeof(out));
+                int n = pLCME(L"en-US", LCMAP_UPPERCASE, L"Hello World", -1, out, 32, NULL, NULL, 0);
+                _ret = (uint64_t)(uint32_t)n;
+                snprintf(_extra, sizeof(_extra), "eq=%d", wcscmp(out, L"HELLO WORLD") == 0 ? 1 : 0);
+            PROBE_END();
+            PROBE_BEGIN("p9.nls.lcmap.lowercase");
+                WCHAR out[32]; memset(out, 0, sizeof(out));
+                int n = pLCME(L"en-US", LCMAP_LOWERCASE, L"HELLO", -1, out, 32, NULL, NULL, 0);
+                _ret = (uint64_t)(uint32_t)n;
+                snprintf(_extra, sizeof(_extra), "eq=%d", wcscmp(out, L"hello") == 0 ? 1 : 0);
+            PROBE_END();
+            PROBE_BEGIN("p9.nls.lcmap.sortkey_order");
+                unsigned char k1[64], k2[64];
+                int n1 = pLCME(L"en-US", LCMAP_SORTKEY, L"abc", -1, (LPWSTR)k1, sizeof(k1), NULL, NULL, 0);
+                int n2 = pLCME(L"en-US", LCMAP_SORTKEY, L"abd", -1, (LPWSTR)k2, sizeof(k2), NULL, NULL, 0);
+                int mn = (n1 < n2) ? n1 : n2;
+                int cmp = (n1 > 0 && n2 > 0) ? memcmp(k1, k2, (size_t)mn) : 0;
+                _ret = (n1 > 0 && n2 > 0 && cmp < 0) ? 1 : 0;
+            PROBE_END();
+        }
+        if (pGLIE) {
+            PROBE_BEGIN("p9.nls.locinfo.en_us_iso");
+                WCHAR lang[16], ctry[16], dec[8]; DWORD acp = 0;
+                int r1 = pGLIE(L"en-US", LOCALE_SISO639LANGNAME, lang, 16);
+                int r2 = pGLIE(L"en-US", LOCALE_SISO3166CTRYNAME, ctry, 16);
+                int r3 = pGLIE(L"en-US", LOCALE_SDECIMAL, dec, 8);
+                int r4 = pGLIE(L"en-US", LOCALE_IDEFAULTANSICODEPAGE | LOCALE_RETURN_NUMBER, (LPWSTR)&acp, sizeof(acp) / sizeof(WCHAR));
+                _ret = (r1 > 0 && r2 > 0 && r3 > 0 && r4 > 0 &&
+                        wcscmp(lang, L"en") == 0 && wcscmp(ctry, L"US") == 0 &&
+                        wcscmp(dec, L".") == 0 && acp == 1252) ? 1 : 0;
+            PROBE_END();
+            PROBE_BEGIN("p9.nls.locinfo.bad_locale");
+                WCHAR b[16];
+                _ret = (uint64_t)(uint32_t)pGLIE(L"zz-INVALID-999", LOCALE_SISO639LANGNAME, b, 16);
+            PROBE_END();
+        }
+    }
+
+    /* IdnToAscii / IdnToUnicode */
+    {
+        typedef int (WINAPI *fn_Idn)(DWORD, LPCWSTR, int, LPWSTR, int);
+        fn_Idn pI2A = (fn_Idn)gpa("normaliz.dll", "IdnToAscii");
+        fn_Idn pI2U = (fn_Idn)gpa("normaliz.dll", "IdnToUnicode");
+        if (pI2A && pI2U) {
+            PROBE_BEGIN("p9.nls.idn.to_ascii");
+                WCHAR src[] = { L'm', 0x00FC, L'n', L'c', L'h', L'e', L'n', L'.', L'd', L'e', 0 };
+                WCHAR out[64]; memset(out, 0, sizeof(out));
+                int n = pI2A(0, src, -1, out, 64);
+                _ret = (uint64_t)(uint32_t)n;
+                snprintf(_extra, sizeof(_extra), "eq=%d", wcscmp(out, L"xn--mnchen-3ya.de") == 0 ? 1 : 0);
+            PROBE_END();
+            PROBE_BEGIN("p9.nls.idn.to_unicode");
+                WCHAR expected[] = { L'm', 0x00FC, L'n', L'c', L'h', L'e', L'n', L'.', L'd', L'e', 0 };
+                WCHAR out[64]; memset(out, 0, sizeof(out));
+                int n = pI2U(0, L"xn--mnchen-3ya.de", -1, out, 64);
+                _ret = (uint64_t)(uint32_t)n;
+                snprintf(_extra, sizeof(_extra), "eq=%d", wcscmp(out, expected) == 0 ? 1 : 0);
+            PROBE_END();
+            PROBE_BEGIN("p9.nls.idn.empty_err");
+                WCHAR out[16];
+                _ret = (uint64_t)(uint32_t)pI2A(0, L"", 0, out, 16);
+            PROBE_END();
+        }
+    }
+
+    /* --- p9.clk.*: QPC, Timer Resolution, Timezone, SystemTime/FileTime --- */
+    PROBE_BEGIN("p9.clk.qpc_freq_and_monotonic");
+        LARGE_INTEGER freq = {0}, q1 = {0}, q2 = {0};
+        BOOL b0 = QueryPerformanceFrequency(&freq);
+        BOOL b1 = QueryPerformanceCounter(&q1);
+        BOOL b2 = QueryPerformanceCounter(&q2);
+        _ret = (b0 && b1 && b2 && freq.QuadPart > 0 && q2.QuadPart >= q1.QuadPart) ? 1 : 0;
+    PROBE_END();
+
+    {
+        typedef NTSTATUS (NTAPI *fn_NtQTR)(PULONG, PULONG, PULONG);
+        fn_NtQTR pQTR = (fn_NtQTR)gpa("ntdll.dll", "NtQueryTimerResolution");
+        if (pQTR) {
+            PROBE_BEGIN("p9.clk.nt_query_timer_resolution");
+                ULONG mn = 0, mx = 0, cur = 0;
+                _ret = (uint32_t)pQTR(&mn, &mx, &cur);
+                snprintf(_extra, sizeof(_extra), "ok=%d", (mx > 0 && mn >= mx && cur >= mx && cur <= mn) ? 1 : 0);
+            PROBE_END();
+        }
+    }
+
+    PROBE_BEGIN("p9.clk.tz_specific_roundtrip");
+        TIME_ZONE_INFORMATION tzi; memset(&tzi, 0, sizeof(tzi));
+        tzi.Bias = -120; /* UTC+2, no DST */
+        SYSTEMTIME utc = { 2025, 6, 0, 15, 10, 30, 0, 0 };
+        SYSTEMTIME loc = {0}, back = {0};
+        BOOL b1 = SystemTimeToTzSpecificLocalTime(&tzi, &utc, &loc);
+        BOOL b2 = TzSpecificLocalTimeToSystemTime(&tzi, &loc, &back);
+        _ret = (b1 && b2 && loc.wHour == 12 && loc.wMinute == 30 && back.wHour == 10 && back.wMinute == 30) ? 1 : 0;
+    PROBE_END();
+
+    PROBE_BEGIN("p9.clk.get_dynamic_tz");
+        typedef DWORD (WINAPI *fn_GDTZI)(void *);
+        fn_GDTZI pGDTZI = (fn_GDTZI)gpa("kernel32.dll", "GetDynamicTimeZoneInformation");
+        unsigned char dtzi[512]; memset(dtzi, 0, sizeof(dtzi));
+        DWORD r = pGDTZI ? pGDTZI(dtzi) : 0xFFFFFFFFu;
+        _ret = (r == 0 || r == 1 || r == 2) ? 1 : 0;
+    PROBE_END();
+
+    PROBE_BEGIN("p9.clk.systime_to_filetime_epoch");
+        SYSTEMTIME st = { 1970, 1, 0, 1, 0, 0, 0, 0 };
+        FILETIME ft = {0, 0};
+        BOOL ok = SystemTimeToFileTime(&st, &ft);
+        ULARGE_INTEGER u; u.LowPart = ft.dwLowDateTime; u.HighPart = ft.dwHighDateTime;
+        _ret = ok ? 1 : 0;
+        snprintf(_extra, sizeof(_extra), "eq=%d", u.QuadPart == 116444736000000000ULL ? 1 : 0);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.clk.systime_leap_2024_02_29");
+        SYSTEMTIME st = { 2024, 2, 0, 29, 12, 0, 0, 0 }, out = {0};
+        FILETIME ft = {0, 0};
+        BOOL b1 = SystemTimeToFileTime(&st, &ft);
+        BOOL b2 = b1 ? FileTimeToSystemTime(&ft, &out) : FALSE;
+        _ret = (b1 && b2 && out.wYear == 2024 && out.wMonth == 2 && out.wDay == 29 && out.wDayOfWeek == 4) ? 1 : 0;
+    PROBE_END();
+
+    PROBE_BEGIN("p9.clk.systime_bad_month13");
+        SYSTEMTIME st = { 2025, 13, 0, 1, 0, 0, 0, 0 }; FILETIME ft;
+        _ret = (uint64_t)SystemTimeToFileTime(&st, &ft);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.clk.systime_bad_nonleap_feb29");
+        SYSTEMTIME st = { 2025, 2, 0, 29, 0, 0, 0, 0 }; FILETIME ft;
+        _ret = (uint64_t)SystemTimeToFileTime(&st, &ft);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.clk.systime_bad_year1600");
+        SYSTEMTIME st = { 1600, 12, 0, 31, 0, 0, 0, 0 }; FILETIME ft;
+        _ret = (uint64_t)SystemTimeToFileTime(&st, &ft);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.clk.systime_bad_hour24");
+        SYSTEMTIME st = { 2025, 1, 0, 1, 24, 0, 0, 0 }; FILETIME ft;
+        _ret = (uint64_t)SystemTimeToFileTime(&st, &ft);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.clk.filetime_overflow_msb");
+        FILETIME ft = { 0, 0x80000000u }; SYSTEMTIME st;
+        _ret = (uint64_t)FileTimeToSystemTime(&ft, &st);
+    PROBE_END();
+
+    /* --- p9.warp.*: D3D11 WARP + D3DCompile/D3DReflect + WIC PNG/BMP roundtrip --- */
+    {
+        typedef HRESULT (WINAPI *fn_D3D11CreateDev)(void *, UINT, HMODULE, UINT, const UINT *, UINT, UINT, void **, UINT *, void **);
+        typedef ULONG   (WINAPI *fn_Release)(void *);
+        typedef HRESULT (WINAPI *fn_CreateBuf)(void *, const void *, const void *, void **);
+        typedef HRESULT (WINAPI *fn_CreateTex2D)(void *, const void *, const void *, void **);
+        typedef HRESULT (WINAPI *fn_CheckFmt)(void *, UINT, UINT *);
+        typedef HRESULT (WINAPI *fn_CreateVS)(void *, const void *, SIZE_T, void *, void **);
+        typedef HRESULT (WINAPI *fn_CreatePS)(void *, const void *, SIZE_T, void *, void **);
+        typedef HRESULT (WINAPI *fn_Map)(void *, void *, UINT, UINT, UINT, void *);
+        typedef void    (WINAPI *fn_Unmap)(void *, void *, UINT);
+        typedef void    (WINAPI *fn_CopyRes)(void *, void *, void *);
+        typedef HRESULT (WINAPI *fn_D3DCompile)(const void *, SIZE_T, const char *, const void *, void *, const char *, const char *, UINT, UINT, void **, void **);
+        typedef HRESULT (WINAPI *fn_D3DReflect)(const void *, SIZE_T, const GUID *, void **);
+        typedef void   *(WINAPI *fn_BlobPtr)(void *);
+        typedef SIZE_T  (WINAPI *fn_BlobSize)(void *);
+        typedef HRESULT (WINAPI *fn_ReflGetDesc)(void *, void *);
+
+        fn_D3D11CreateDev pD3D11 = (fn_D3D11CreateDev)gpa("d3d11.dll", "D3D11CreateDevice");
+        fn_D3DCompile pComp = (fn_D3DCompile)gpa("d3dcompiler_47.dll", "D3DCompile");
+        fn_D3DReflect pRefl = (fn_D3DReflect)gpa("d3dcompiler_47.dll", "D3DReflect");
+
+        void *vsBlob = NULL, *psBlob = NULL;
+        if (pComp) {
+            const char *vsSrc = "float4 main(float4 p : POSITION) : SV_POSITION { return p; }\n";
+            const char *psSrc = "float4 main() : SV_TARGET { return float4(1,0,0,1); }\n";
+            const char *badSrc = "float4 main() { ??? }\n";
+
+            PROBE_BEGIN("p9.warp.d3dcompile.vs_5_0");
+                void *eb = NULL;
+                _ret = (uint32_t)pComp(vsSrc, strlen(vsSrc), "vs.hlsl", NULL, NULL, "main", "vs_5_0", 0, 0, &vsBlob, &eb);
+                SIZE_T sz = vsBlob ? ((fn_BlobSize)(*(void ***)vsBlob)[4])(vsBlob) : 0;
+                if (eb) ((fn_Release)(*(void ***)eb)[2])(eb);
+                snprintf(_extra, sizeof(_extra), "gt0=%d", sz > 0 ? 1 : 0);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.warp.d3dcompile.ps_5_0");
+                void *eb = NULL;
+                _ret = (uint32_t)pComp(psSrc, strlen(psSrc), "ps.hlsl", NULL, NULL, "main", "ps_5_0", 0, 0, &psBlob, &eb);
+                SIZE_T sz = psBlob ? ((fn_BlobSize)(*(void ***)psBlob)[4])(psBlob) : 0;
+                if (eb) ((fn_Release)(*(void ***)eb)[2])(eb);
+                snprintf(_extra, sizeof(_extra), "gt0=%d", sz > 0 ? 1 : 0);
+            PROBE_END();
+
+            PROBE_BEGIN("p9.warp.d3dcompile.syntax_error");
+                void *cb = NULL, *eb = NULL;
+                _ret = (uint32_t)pComp(badSrc, strlen(badSrc), "bad.hlsl", NULL, NULL, "main", "ps_5_0", 0, 0, &cb, &eb);
+                SIZE_T esz = eb ? ((fn_BlobSize)(*(void ***)eb)[4])(eb) : 0;
+                if (cb) ((fn_Release)(*(void ***)cb)[2])(cb);
+                if (eb) ((fn_Release)(*(void ***)eb)[2])(eb);
+                snprintf(_extra, sizeof(_extra), "err_gt0=%d", esz > 0 ? 1 : 0);
+            PROBE_END();
+
+            if (pRefl && vsBlob) {
+                static const GUID iid_refl = { 0x8d536ca1, 0x0cca, 0x4956, { 0xa8, 0x37, 0x78, 0x69, 0x63, 0x75, 0x55, 0x84 } };
+                PROBE_BEGIN("p9.warp.d3dreflect.vs_desc");
+                    void *bc = ((fn_BlobPtr)(*(void ***)vsBlob)[3])(vsBlob);
+                    SIZE_T bsz = ((fn_BlobSize)(*(void ***)vsBlob)[4])(vsBlob);
+                    void *refl = NULL;
+                    HRESULT hr = pRefl(bc, bsz, &iid_refl, &refl);
+                    struct {
+                        UINT Version; const char *Creator; UINT Flags;
+                        UINT ConstantBuffers, BoundResources, InputParameters, OutputParameters;
+                        UINT rest[32];
+                    } desc;
+                    memset(&desc, 0, sizeof(desc));
+                    HRESULT hd = (hr == 0 && refl) ? ((fn_ReflGetDesc)(*(void ***)refl)[3])(refl, &desc) : hr;
+                    if (refl) ((fn_Release)(*(void ***)refl)[2])(refl);
+                    _ret = (uint32_t)hd;
+                    snprintf(_extra, sizeof(_extra), "in=%u out=%u cb=%u ty=%u",
+                             desc.InputParameters, desc.OutputParameters, desc.ConstantBuffers, desc.Version >> 16);
+                PROBE_END();
+
+                PROBE_BEGIN("p9.warp.d3dreflect.garbage");
+                    const char g[] = "NOT_DXBC_BYTES!!";
+                    void *refl = NULL;
+                    _ret = (uint32_t)pRefl(g, 16, &iid_refl, &refl);
+                    if (refl) ((fn_Release)(*(void ***)refl)[2])(refl);
+                PROBE_END();
+            }
+        }
+
+        if (pD3D11) {
+            void *dev = NULL, *ctx = NULL; UINT fl = 0;
+            PROBE_BEGIN("p9.warp.d3d11.create_warp_device");
+                _ret = (uint32_t)pD3D11(NULL, 5 /* WARP */, NULL, 0, NULL, 0, 7 /* SDK_VER */, &dev, &fl, &ctx);
+                snprintf(_extra, sizeof(_extra), "fl_ok=%d", fl >= 0x9100 ? 1 : 0);
+            PROBE_END();
+
+            if (dev && ctx) {
+                void **dvt = *(void ***)dev;
+                void **cvt = *(void ***)ctx;
+                typedef struct { UINT ByteWidth, Usage, BindFlags, CPUAccessFlags, MiscFlags, StructureByteStride; } P9_BUFDESC;
+                typedef struct { UINT Width, Height, MipLevels, ArraySize, Format, SC, SQ, Usage, BindFlags, CPUAccess, Misc; } P9_TEX2D;
+                typedef struct { void *pData; UINT RowPitch; UINT DepthPitch; } P9_MAPPED;
+
+                void *dynBuf = NULL, *stgBuf = NULL;
+                PROBE_BEGIN("p9.warp.d3d11.buf_valid_dynamic");
+                    P9_BUFDESC bd = { 64, 2 /* DYNAMIC */, 1 /* VB */, 0x10000 /* WRITE */, 0, 0 };
+                    _ret = (uint32_t)((fn_CreateBuf)dvt[3])(dev, &bd, NULL, &dynBuf);
+                PROBE_END();
+
+                PROBE_BEGIN("p9.warp.d3d11.buf_valid_staging");
+                    P9_BUFDESC bd = { 64, 3 /* STAGING */, 0, 0x30000 /* RW */, 0, 0 };
+                    _ret = (uint32_t)((fn_CreateBuf)dvt[3])(dev, &bd, NULL, &stgBuf);
+                PROBE_END();
+
+                PROBE_BEGIN("p9.warp.d3d11.buf_zero_width");
+                    P9_BUFDESC bd = { 0, 0, 1, 0, 0, 0 }; void *b = NULL;
+                    _ret = (uint32_t)((fn_CreateBuf)dvt[3])(dev, &bd, NULL, &b);
+                    if (b) ((fn_Release)(*(void ***)b)[2])(b);
+                PROBE_END();
+
+                PROBE_BEGIN("p9.warp.d3d11.buf_default_cpu_access");
+                    P9_BUFDESC bd = { 64, 0 /* DEFAULT */, 1, 0x10000 /* WRITE */, 0, 0 }; void *b = NULL;
+                    _ret = (uint32_t)((fn_CreateBuf)dvt[3])(dev, &bd, NULL, &b);
+                    if (b) ((fn_Release)(*(void ***)b)[2])(b);
+                PROBE_END();
+
+                PROBE_BEGIN("p9.warp.d3d11.buf_dynamic_no_cpu");
+                    P9_BUFDESC bd = { 64, 2 /* DYNAMIC */, 1, 0, 0, 0 }; void *b = NULL;
+                    _ret = (uint32_t)((fn_CreateBuf)dvt[3])(dev, &bd, NULL, &b);
+                    if (b) ((fn_Release)(*(void ***)b)[2])(b);
+                PROBE_END();
+
+                PROBE_BEGIN("p9.warp.d3d11.buf_staging_with_bind");
+                    P9_BUFDESC bd = { 64, 3 /* STAGING */, 1 /* VB */, 0x20000, 0, 0 }; void *b = NULL;
+                    _ret = (uint32_t)((fn_CreateBuf)dvt[3])(dev, &bd, NULL, &b);
+                    if (b) ((fn_Release)(*(void ***)b)[2])(b);
+                PROBE_END();
+
+                PROBE_BEGIN("p9.warp.d3d11.buf_cbuf_unaligned20");
+                    P9_BUFDESC bd = { 20, 0, 4 /* CBUF */, 0, 0, 0 }; void *b = NULL;
+                    _ret = (uint32_t)((fn_CreateBuf)dvt[3])(dev, &bd, NULL, &b);
+                    if (b) ((fn_Release)(*(void ***)b)[2])(b);
+                PROBE_END();
+
+                PROBE_BEGIN("p9.warp.d3d11.buf_cbuf_aligned32");
+                    P9_BUFDESC bd = { 32, 0, 4 /* CBUF */, 0, 0, 0 }; void *b = NULL;
+                    _ret = (uint32_t)((fn_CreateBuf)dvt[3])(dev, &bd, NULL, &b);
+                    if (b) ((fn_Release)(*(void ***)b)[2])(b);
+                PROBE_END();
+
+                if (dynBuf && stgBuf) {
+                    PROBE_BEGIN("p9.warp.d3d11.map_write_copy_readback");
+                        P9_MAPPED m1 = {0}, m2 = {0};
+                        HRESULT h1 = ((fn_Map)cvt[14])(ctx, dynBuf, 0, 4 /* WRITE_DISCARD */, 0, &m1);
+                        if (h1 == 0 && m1.pData) {
+                            uint32_t *p = (uint32_t *)m1.pData;
+                            for (uint32_t i = 0; i < 16; i++) p[i] = 0xA0000000u | i;
+                            ((fn_Unmap)cvt[15])(ctx, dynBuf, 0);
+                        }
+                        ((fn_CopyRes)cvt[47])(ctx, stgBuf, dynBuf);
+                        HRESULT h2 = ((fn_Map)cvt[14])(ctx, stgBuf, 0, 1 /* READ */, 0, &m2);
+                        int eq = 0;
+                        if (h2 == 0 && m2.pData) {
+                            const uint32_t *q = (const uint32_t *)m2.pData;
+                            eq = 1;
+                            for (uint32_t i = 0; i < 16; i++) if (q[i] != (0xA0000000u | i)) eq = 0;
+                            ((fn_Unmap)cvt[15])(ctx, stgBuf, 0);
+                        }
+                        _ret = (uint32_t)(h1 | h2);
+                        snprintf(_extra, sizeof(_extra), "eq=%d", eq);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p9.warp.d3d11.map_read_on_dynamic_err");
+                        P9_MAPPED m = {0};
+                        _ret = (uint32_t)((fn_Map)cvt[14])(ctx, dynBuf, 0, 1 /* READ */, 0, &m);
+                    PROBE_END();
+                }
+                if (dynBuf) ((fn_Release)(*(void ***)dynBuf)[2])(dynBuf);
+                if (stgBuf) ((fn_Release)(*(void ***)stgBuf)[2])(stgBuf);
+
+                PROBE_BEGIN("p9.warp.d3d11.tex2d_valid");
+                    P9_TEX2D td = { 16, 16, 1, 1, 28 /* R8G8B8A8_UNORM */, 1, 0, 0, 8 /* SRV */, 0, 0 };
+                    void *t = NULL;
+                    _ret = (uint32_t)((fn_CreateTex2D)dvt[5])(dev, &td, NULL, &t);
+                    if (t) ((fn_Release)(*(void ***)t)[2])(t);
+                PROBE_END();
+
+                PROBE_BEGIN("p9.warp.d3d11.tex2d_zero_width");
+                    P9_TEX2D td = { 0, 16, 1, 1, 28, 1, 0, 0, 8, 0, 0 }; void *t = NULL;
+                    _ret = (uint32_t)((fn_CreateTex2D)dvt[5])(dev, &td, NULL, &t);
+                    if (t) ((fn_Release)(*(void ***)t)[2])(t);
+                PROBE_END();
+
+                PROBE_BEGIN("p9.warp.d3d11.tex2d_unknown_fmt");
+                    P9_TEX2D td = { 16, 16, 1, 1, 0, 1, 0, 0, 8, 0, 0 }; void *t = NULL;
+                    _ret = (uint32_t)((fn_CreateTex2D)dvt[5])(dev, &td, NULL, &t);
+                    if (t) ((fn_Release)(*(void ***)t)[2])(t);
+                PROBE_END();
+
+                PROBE_BEGIN("p9.warp.d3d11.check_format_rgba8");
+                    UINT sup = 0;
+                    _ret = (uint32_t)((fn_CheckFmt)dvt[29])(dev, 28 /* R8G8B8A8_UNORM */, &sup);
+                    /* BIT 0x20=TEXTURE2D, 0x200=SHADER_SAMPLE, 0x4000=RENDER_TARGET */
+                    snprintf(_extra, sizeof(_extra), "bits=%d", ((sup & 0x4220u) == 0x4220u) ? 1 : 0);
+                PROBE_END();
+
+                PROBE_BEGIN("p9.warp.d3d11.check_format_unknown");
+                    UINT sup = 0xdead;
+                    _ret = (uint32_t)((fn_CheckFmt)dvt[29])(dev, 0, &sup);
+                PROBE_END();
+
+                if (vsBlob) {
+                    PROBE_BEGIN("p9.warp.d3d11.create_vs_valid");
+                        void *vs = NULL;
+                        _ret = (uint32_t)((fn_CreateVS)dvt[12])(dev,
+                            ((fn_BlobPtr)(*(void ***)vsBlob)[3])(vsBlob),
+                            ((fn_BlobSize)(*(void ***)vsBlob)[4])(vsBlob), NULL, &vs);
+                        if (vs) ((fn_Release)(*(void ***)vs)[2])(vs);
+                    PROBE_END();
+                }
+                if (psBlob) {
+                    PROBE_BEGIN("p9.warp.d3d11.create_ps_valid");
+                        void *ps = NULL;
+                        _ret = (uint32_t)((fn_CreatePS)dvt[15])(dev,
+                            ((fn_BlobPtr)(*(void ***)psBlob)[3])(psBlob),
+                            ((fn_BlobSize)(*(void ***)psBlob)[4])(psBlob), NULL, &ps);
+                        if (ps) ((fn_Release)(*(void ***)ps)[2])(ps);
+                    PROBE_END();
+                }
+                PROBE_BEGIN("p9.warp.d3d11.create_ps_garbage");
+                    const char g[] = "BAD_SHADER_CODE!"; void *ps = NULL;
+                    _ret = (uint32_t)((fn_CreatePS)dvt[15])(dev, g, 16, NULL, &ps);
+                    if (ps) ((fn_Release)(*(void ***)ps)[2])(ps);
+                PROBE_END();
+
+                ((fn_Release)cvt[2])(ctx);
+                ((fn_Release)dvt[2])(dev);
+            }
+        }
+        if (vsBlob) ((fn_Release)(*(void ***)vsBlob)[2])(vsBlob);
+        if (psBlob) ((fn_Release)(*(void ***)psBlob)[2])(psBlob);
+
+        /* WIC in-memory PNG & BMP encode + decode roundtrip */
+        {
+            typedef HRESULT (WINAPI *fn_CoInitEx)(void *, DWORD);
+            typedef void    (WINAPI *fn_CoUninit)(void);
+            typedef HRESULT (WINAPI *fn_CoCreateInstance)(const GUID *, void *, DWORD, const GUID *, void **);
+            typedef HRESULT (WINAPI *fn_CreateStreamOnHGlobal)(HGLOBAL, BOOL, void **);
+            typedef HRESULT (WINAPI *fn_StmSeek)(void *, LARGE_INTEGER, DWORD, ULARGE_INTEGER *);
+            typedef HRESULT (WINAPI *fn_StmWrite)(void *, const void *, ULONG, ULONG *);
+            typedef HRESULT (WINAPI *fn_WicCreEnc)(void *, const GUID *, const GUID *, void **);
+            typedef HRESULT (WINAPI *fn_WicEncInit)(void *, void *, UINT);
+            typedef HRESULT (WINAPI *fn_WicEncNewFrame)(void *, void **, void **);
+            typedef HRESULT (WINAPI *fn_WicFrameInit)(void *, void *);
+            typedef HRESULT (WINAPI *fn_WicSetSize)(void *, UINT, UINT);
+            typedef HRESULT (WINAPI *fn_WicSetPF)(void *, GUID *);
+            typedef HRESULT (WINAPI *fn_WicWritePix)(void *, UINT, UINT, UINT, BYTE *);
+            typedef HRESULT (WINAPI *fn_WicCommit)(void *);
+            typedef HRESULT (WINAPI *fn_WicCreDecStm)(void *, void *, const GUID *, UINT, void **);
+            typedef HRESULT (WINAPI *fn_WicDecCnt)(void *, UINT *);
+            typedef HRESULT (WINAPI *fn_WicDecGetFr)(void *, UINT, void **);
+            typedef HRESULT (WINAPI *fn_WicGetSize)(void *, UINT *, UINT *);
+            typedef HRESULT (WINAPI *fn_WicCopyPix)(void *, void *, UINT, UINT, BYTE *);
+
+            static const GUID clsid_wic = { 0xcacaf262, 0x9370, 0x4615, { 0xa1, 0x3b, 0x9f, 0x55, 0x39, 0xda, 0x4c, 0x0a } };
+            static const GUID iid_wic   = { 0xec5ec8a9, 0xc395, 0x4314, { 0x9c, 0x77, 0x54, 0xd7, 0xa9, 0x35, 0xff, 0x70 } };
+            static const GUID fmt_png   = { 0x1b7cfaf4, 0x713f, 0x473c, { 0xbb, 0xcd, 0x61, 0x37, 0x42, 0x5f, 0xae, 0xaf } };
+            static const GUID fmt_bmp   = { 0x0af1d87e, 0xfcfe, 0x4188, { 0xbd, 0xeb, 0xa7, 0x90, 0x64, 0x71, 0xcb, 0xe3 } };
+            static const GUID pf_bgra32 = { 0x6fddc324, 0x4e03, 0x4bfe, { 0xb1, 0x85, 0x3d, 0x77, 0x76, 0x8d, 0xc9, 0x0f } };
+
+            fn_CoInitEx pCI = (fn_CoInitEx)gpa("ole32.dll", "CoInitializeEx");
+            fn_CoUninit pCU = (fn_CoUninit)gpa("ole32.dll", "CoUninitialize");
+            fn_CoCreateInstance pCCI = (fn_CoCreateInstance)gpa("ole32.dll", "CoCreateInstance");
+            fn_CreateStreamOnHGlobal pCSH = (fn_CreateStreamOnHGlobal)gpa("ole32.dll", "CreateStreamOnHGlobal");
+            if (pCI && pCU && pCCI && pCSH) {
+                int did_ci = (pCI(NULL, 0) >= 0);
+                void *wfac = NULL;
+                if (pCCI(&clsid_wic, NULL, 1, &iid_wic, &wfac) == 0 && wfac) {
+                    void **wvt = *(void ***)wfac;
+                    const struct { const char *id; const GUID *fmt; } codecs[2] = {
+                        { "p9.warp.wic.png_roundtrip", &fmt_png },
+                        { "p9.warp.wic.bmp_roundtrip", &fmt_bmp },
+                    };
+                    BYTE srcpix[4 * 4 * 4];
+                    for (int i = 0; i < 64; i += 4) {
+                        srcpix[i + 0] = (BYTE)(i * 3);
+                        srcpix[i + 1] = (BYTE)(i * 5 + 1);
+                        srcpix[i + 2] = (BYTE)(i * 7 + 2);
+                        srcpix[i + 3] = 0xFF;
+                    }
+                    for (int ci = 0; ci < 2; ci++) {
+                        PROBE_BEGIN(codecs[ci].id);
+                            void *stm = NULL, *enc = NULL, *fe = NULL, *dec = NULL, *fd = NULL;
+                            HRESULT hr = pCSH(NULL, TRUE, &stm);
+                            if (hr == 0) hr = ((fn_WicCreEnc)wvt[8])(wfac, codecs[ci].fmt, NULL, &enc);
+                            if (hr == 0) hr = ((fn_WicEncInit)(*(void ***)enc)[3])(enc, stm, 2 /* NoCache */);
+                            if (hr == 0) hr = ((fn_WicEncNewFrame)(*(void ***)enc)[10])(enc, &fe, NULL);
+                            if (hr == 0) hr = ((fn_WicFrameInit)(*(void ***)fe)[3])(fe, NULL);
+                            if (hr == 0) hr = ((fn_WicSetSize)(*(void ***)fe)[4])(fe, 4, 4);
+                            GUID pf = pf_bgra32;
+                            if (hr == 0) hr = ((fn_WicSetPF)(*(void ***)fe)[6])(fe, &pf);
+                            if (hr == 0) hr = ((fn_WicWritePix)(*(void ***)fe)[10])(fe, 4, 16, 64, srcpix);
+                            if (hr == 0) hr = ((fn_WicCommit)(*(void ***)fe)[12])(fe);
+                            if (hr == 0) hr = ((fn_WicCommit)(*(void ***)enc)[11])(enc);
+                            LARGE_INTEGER z = {0};
+                            if (hr == 0) hr = ((fn_StmSeek)(*(void ***)stm)[5])(stm, z, 0, NULL);
+                            if (hr == 0) hr = ((fn_WicCreDecStm)wvt[4])(wfac, stm, NULL, 1 /* CacheOnLoad */, &dec);
+                            UINT fcnt = 0, dw = 0, dh = 0;
+                            if (hr == 0) hr = ((fn_WicDecCnt)(*(void ***)dec)[12])(dec, &fcnt);
+                            if (hr == 0) hr = ((fn_WicDecGetFr)(*(void ***)dec)[13])(dec, 0, &fd);
+                            if (hr == 0) hr = ((fn_WicGetSize)(*(void ***)fd)[3])(fd, &dw, &dh);
+                            BYTE outpix[64]; memset(outpix, 0, sizeof(outpix));
+                            if (hr == 0) hr = ((fn_WicCopyPix)(*(void ***)fd)[7])(fd, NULL, 16, 64, outpix);
+                            /* Compare RGB (BMP 32bpp may preserve or zero alpha) */
+                            int eq = (hr == 0 && fcnt == 1 && dw == 4 && dh == 4);
+                            for (int k = 0; eq && k < 64; k += 4) {
+                                if (outpix[k] != srcpix[k] || outpix[k+1] != srcpix[k+1] || outpix[k+2] != srcpix[k+2]) eq = 0;
+                            }
+                            _ret = (uint32_t)hr;
+                            snprintf(_extra, sizeof(_extra), "eq=%d", eq);
+                            if (fd)  ((fn_Release)(*(void ***)fd)[2])(fd);
+                            if (dec) ((fn_Release)(*(void ***)dec)[2])(dec);
+                            if (fe)  ((fn_Release)(*(void ***)fe)[2])(fe);
+                            if (enc) ((fn_Release)(*(void ***)enc)[2])(enc);
+                            if (stm) ((fn_Release)(*(void ***)stm)[2])(stm);
+                        PROBE_END();
+                    }
+
+                    PROBE_BEGIN("p9.warp.wic.decode_garbage");
+                        void *stm = NULL, *dec = NULL;
+                        HRESULT hr = pCSH(NULL, TRUE, &stm);
+                        if (hr == 0) {
+                            ULONG wr = 0;
+                            ((fn_StmWrite)(*(void ***)stm)[4])(stm, "NOT_AN_IMAGE_123", 16, &wr);
+                            LARGE_INTEGER z = {0};
+                            ((fn_StmSeek)(*(void ***)stm)[5])(stm, z, 0, NULL);
+                            hr = ((fn_WicCreDecStm)wvt[4])(wfac, stm, NULL, 0, &dec);
+                        }
+                        if (dec) ((fn_Release)(*(void ***)dec)[2])(dec);
+                        if (stm) ((fn_Release)(*(void ***)stm)[2])(stm);
+                        _ret = (uint32_t)hr;
+                    PROBE_END();
+
+                    ((fn_Release)wvt[2])(wfac);
+                }
+                if (did_ci) pCU();
+            }
+        }
+    }
+
+    /* --- p9.media.*: Media Foundation + XAudio2 --- */
+    {
+        typedef HRESULT (WINAPI *fn_MFStartup)(ULONG, DWORD);
+        typedef HRESULT (WINAPI *fn_MFShutdown)(void);
+        typedef HRESULT (WINAPI *fn_MFCreateMemBuf)(DWORD, void **);
+        typedef HRESULT (WINAPI *fn_MFCreateSample)(void **);
+        typedef HRESULT (WINAPI *fn_MFCreateMT)(void **);
+        typedef HRESULT (WINAPI *fn_MFCreateTopo)(void **);
+        typedef HRESULT (WINAPI *fn_MFCreateTopoNode)(UINT, void **);
+        typedef ULONG   (WINAPI *fn_Release)(void *);
+        typedef HRESULT (WINAPI *fn_BufLock)(void *, BYTE **, DWORD *, DWORD *);
+        typedef HRESULT (WINAPI *fn_BufUnlock)(void *);
+        typedef HRESULT (WINAPI *fn_BufGetDW)(void *, DWORD *);
+        typedef HRESULT (WINAPI *fn_BufSetDW)(void *, DWORD);
+        typedef HRESULT (WINAPI *fn_SmpSetI64)(void *, LONGLONG);
+        typedef HRESULT (WINAPI *fn_SmpGetI64)(void *, LONGLONG *);
+        typedef HRESULT (WINAPI *fn_SmpAddBuf)(void *, void *);
+        typedef HRESULT (WINAPI *fn_SmpGetBuf)(void *, DWORD, void **);
+        typedef HRESULT (WINAPI *fn_AttrSetGUID)(void *, const GUID *, const GUID *);
+        typedef HRESULT (WINAPI *fn_AttrGetGUID)(void *, const GUID *, GUID *);
+        typedef HRESULT (WINAPI *fn_AttrSetU64)(void *, const GUID *, UINT64);
+        typedef HRESULT (WINAPI *fn_AttrGetU64)(void *, const GUID *, UINT64 *);
+        typedef HRESULT (WINAPI *fn_AttrCopyAll)(void *, void *);
+        typedef HRESULT (WINAPI *fn_AttrCount)(void *, UINT32 *);
+        typedef HRESULT (WINAPI *fn_TopoAdd)(void *, void *);
+        typedef HRESULT (WINAPI *fn_TopoCnt)(void *, WORD *);
+        typedef HRESULT (WINAPI *fn_TopoClear)(void *);
+        typedef HRESULT (WINAPI *fn_NodeConn)(void *, DWORD, void *, DWORD);
+        typedef HRESULT (WINAPI *fn_NodeGetOut)(void *, DWORD, void **, DWORD *);
+        typedef HRESULT (WINAPI *fn_NodeDisc)(void *, DWORD);
+
+        fn_MFStartup pMFS = (fn_MFStartup)gpa("mfplat.dll", "MFStartup");
+        fn_MFShutdown pMFShut = (fn_MFShutdown)gpa("mfplat.dll", "MFShutdown");
+        fn_MFCreateMemBuf pMFCB = (fn_MFCreateMemBuf)gpa("mfplat.dll", "MFCreateMemoryBuffer");
+        fn_MFCreateSample pMFCS = (fn_MFCreateSample)gpa("mfplat.dll", "MFCreateSample");
+        fn_MFCreateMT pMFMT = (fn_MFCreateMT)gpa("mfplat.dll", "MFCreateMediaType");
+        fn_MFCreateTopo pMFT = (fn_MFCreateTopo)gpa("mf.dll", "MFCreateTopology");
+        fn_MFCreateTopoNode pMFTN = (fn_MFCreateTopoNode)gpa("mf.dll", "MFCreateTopologyNode");
+
+        if (pMFS && pMFShut && pMFS(0x00020070u, 0) == 0) {
+            void *pBuf = NULL;
+            if (pMFCB) {
+                PROBE_BEGIN("p9.media.mf.membuf_lock_write_read");
+                    HRESULT hr = pMFCB(256, &pBuf);
+                    DWORD mx = 0, cur0 = 99, cur1 = 0; int eq = 0;
+                    if (hr == 0 && pBuf) {
+                        void **bvt = *(void ***)pBuf;
+                        ((fn_BufGetDW)bvt[7])(pBuf, &mx);
+                        ((fn_BufGetDW)bvt[5])(pBuf, &cur0);
+                        BYTE *ptr = NULL; DWORD lmx = 0, lcur = 0;
+                        if (((fn_BufLock)bvt[3])(pBuf, &ptr, &lmx, &lcur) == 0 && ptr) {
+                            memcpy(ptr, "MFBufferPass09!!", 16);
+                            ((fn_BufUnlock)bvt[4])(pBuf);
+                        }
+                        ((fn_BufSetDW)bvt[6])(pBuf, 16);
+                        ((fn_BufGetDW)bvt[5])(pBuf, &cur1);
+                        if (((fn_BufLock)bvt[3])(pBuf, &ptr, &lmx, &lcur) == 0 && ptr) {
+                            eq = (memcmp(ptr, "MFBufferPass09!!", 16) == 0) ? 1 : 0;
+                            ((fn_BufUnlock)bvt[4])(pBuf);
+                        }
+                    }
+                    _ret = (uint32_t)hr;
+                    snprintf(_extra, sizeof(_extra), "mx=%lu c0=%lu c1=%lu eq=%d",
+                             (unsigned long)mx, (unsigned long)cur0, (unsigned long)cur1, eq);
+                PROBE_END();
+
+                if (pBuf) {
+                    PROBE_BEGIN("p9.media.mf.membuf_setlen_exceed");
+                        void **bvt = *(void ***)pBuf;
+                        _ret = (uint32_t)((fn_BufSetDW)bvt[6])(pBuf, 300);
+                    PROBE_END();
+                }
+            }
+
+            if (pMFCS && pBuf) {
+                void *pSmp = NULL;
+                PROBE_BEGIN("p9.media.mf.sample_buffer_and_time");
+                    HRESULT hr = pMFCS(&pSmp);
+                    DWORD bc0 = 99, bc1 = 0, tlen = 0; LONGLONG st = 0, sd = 0;
+                    if (hr == 0 && pSmp) {
+                        void **svt = *(void ***)pSmp;
+                        /* IMFSample: [35]=GetSampleTime [36]=SetSampleTime [37]=GetSampleDuration [38]=SetSampleDuration [39]=GetBufferCount [40]=GetBufferByIndex [42]=AddBuffer [45]=GetTotalLength */
+                        ((fn_BufGetDW)svt[39])(pSmp, &bc0);
+                        hr = ((fn_SmpAddBuf)svt[42])(pSmp, pBuf);
+                        ((fn_BufGetDW)svt[39])(pSmp, &bc1);
+                        ((fn_BufGetDW)svt[45])(pSmp, &tlen);
+                        ((fn_SmpSetI64)svt[36])(pSmp, 123456);
+                        ((fn_SmpGetI64)svt[35])(pSmp, &st);
+                        ((fn_SmpSetI64)svt[38])(pSmp, 40000);
+                        ((fn_SmpGetI64)svt[37])(pSmp, &sd);
+                    }
+                    _ret = (uint32_t)hr;
+                    snprintf(_extra, sizeof(_extra), "bc=%lu->%lu tl=%lu t=%d",
+                             (unsigned long)bc0, (unsigned long)bc1, (unsigned long)tlen,
+                             (st == 123456 && sd == 40000) ? 1 : 0);
+                PROBE_END();
+
+                if (pSmp) {
+                    PROBE_BEGIN("p9.media.mf.sample_getbuf_oob");
+                        void **svt = *(void ***)pSmp;
+                        void *ob = NULL;
+                        _ret = (uint32_t)((fn_SmpGetBuf)svt[40])(pSmp, 5, &ob);
+                        if (ob) ((fn_Release)(*(void ***)ob)[2])(ob);
+                    PROBE_END();
+                    ((fn_Release)(*(void ***)pSmp)[2])(pSmp);
+                }
+            }
+            if (pBuf) ((fn_Release)(*(void ***)pBuf)[2])(pBuf);
+
+            if (pMFMT) {
+                static const GUID mf_major = { 0x48eba18e, 0xf8c9, 0x4687, { 0xbf, 0x11, 0x0a, 0x74, 0xc9, 0xf9, 0x6a, 0x8f } };
+                static const GUID mf_audio = { 0x73647561, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+                static const GUID mf_fsz   = { 0x1652c33d, 0xd6b2, 0x4012, { 0xb8, 0x34, 0x72, 0x03, 0x08, 0x49, 0xa3, 0x7d } };
+                PROBE_BEGIN("p9.media.mf.mediatype_attrs_copy");
+                    void *mt1 = NULL, *mt2 = NULL;
+                    HRESULT hr = pMFMT(&mt1);
+                    if (hr == 0) hr = pMFMT(&mt2);
+                    int ok = 0; UINT32 cnt = 0;
+                    if (hr == 0 && mt1 && mt2) {
+                        void **mvt = *(void ***)mt1;
+                        void **mvt2 = *(void ***)mt2;
+                        ((fn_AttrSetGUID)mvt[24])(mt1, &mf_major, &mf_audio);
+                        UINT64 fsz = ((UINT64)1920 << 32) | 1080u;
+                        ((fn_AttrSetU64)mvt[22])(mt1, &mf_fsz, fsz);
+                        hr = ((fn_AttrCopyAll)mvt[32])(mt1, mt2);
+                        GUID g = {0}; UINT64 f2 = 0;
+                        ((fn_AttrGetGUID)mvt2[10])(mt2, &mf_major, &g);
+                        ((fn_AttrGetU64)mvt2[8])(mt2, &mf_fsz, &f2);
+                        ((fn_AttrCount)mvt2[30])(mt2, &cnt);
+                        ok = (memcmp(&g, &mf_audio, sizeof(GUID)) == 0 && f2 == fsz && cnt == 2) ? 1 : 0;
+                    }
+                    if (mt1) ((fn_Release)(*(void ***)mt1)[2])(mt1);
+                    if (mt2) ((fn_Release)(*(void ***)mt2)[2])(mt2);
+                    _ret = (uint32_t)hr;
+                    snprintf(_extra, sizeof(_extra), "ok=%d", ok);
+                PROBE_END();
+            }
+
+            if (pMFT && pMFTN) {
+                PROBE_BEGIN("p9.media.mf.topology_nodes_connect");
+                    void *topo = NULL, *nSrc = NULL, *nOut = NULL;
+                    HRESULT hr = pMFT(&topo);
+                    if (hr == 0) hr = pMFTN(1 /* SOURCESTREAM */, &nSrc);
+                    if (hr == 0) hr = pMFTN(0 /* OUTPUT */, &nOut);
+                    WORD c0 = 99, c1 = 0, c2 = 99; int conn_eq = 0;
+                    if (hr == 0 && topo && nSrc && nOut) {
+                        void **tvt = *(void ***)topo;
+                        void **svt = *(void ***)nSrc;
+                        ((fn_TopoCnt)tvt[36])(topo, &c0);
+                        ((fn_TopoAdd)tvt[34])(topo, nSrc);
+                        ((fn_TopoAdd)tvt[34])(topo, nOut);
+                        ((fn_TopoCnt)tvt[36])(topo, &c1);
+                        hr = ((fn_NodeConn)svt[40])(nSrc, 0, nOut, 0);
+                        void *got = NULL; DWORD inIdx = 99;
+                        if (hr == 0 && ((fn_NodeGetOut)svt[43])(nSrc, 0, &got, &inIdx) == 0) {
+                            conn_eq = (got == nOut && inIdx == 0) ? 1 : 0;
+                            if (got) ((fn_Release)(*(void ***)got)[2])(got);
+                        }
+                        ((fn_NodeDisc)svt[41])(nSrc, 0);
+                        ((fn_TopoClear)tvt[38])(topo);
+                        ((fn_TopoCnt)tvt[36])(topo, &c2);
+                    }
+                    if (nSrc) ((fn_Release)(*(void ***)nSrc)[2])(nSrc);
+                    if (nOut) ((fn_Release)(*(void ***)nOut)[2])(nOut);
+                    if (topo) ((fn_Release)(*(void ***)topo)[2])(topo);
+                    _ret = (uint32_t)hr;
+                    snprintf(_extra, sizeof(_extra), "c=%u,%u,%u eq=%d", (unsigned)c0, (unsigned)c1, (unsigned)c2, conn_eq);
+                PROBE_END();
+
+                PROBE_BEGIN("p9.media.mf.topology_node_bad_type");
+                    void *nb = NULL;
+                    _ret = (uint32_t)pMFTN(99, &nb);
+                    if (nb) ((fn_Release)(*(void ***)nb)[2])(nb);
+                PROBE_END();
+            }
+
+            pMFShut();
+        }
+
+        /* XAudio2 2.9 */
+        {
+            typedef HRESULT (WINAPI *fn_XA2Create)(void **, UINT32, UINT32);
+            typedef HRESULT (WINAPI *fn_CreateMaster)(void *, void **, UINT32, UINT32, UINT32, LPCWSTR, const void *, UINT32);
+            typedef HRESULT (WINAPI *fn_CreateSource)(void *, void **, const void *, UINT32, float, void *, const void *, const void *);
+            typedef void    (WINAPI *fn_DestroyVoice)(void *);
+            typedef struct { WORD wFormatTag, nChannels; DWORD nSamplesPerSec, nAvgBytesPerSec; WORD nBlockAlign, wBitsPerSample, cbSize; } P9_WFX;
+
+            fn_XA2Create pXA = (fn_XA2Create)gpa("xaudio2_9.dll", "XAudio2Create");
+            if (pXA) {
+                void *xa = NULL;
+                PROBE_BEGIN("p9.media.xaudio2.create");
+                    _ret = (uint32_t)pXA(&xa, 0, 1);
+                PROBE_END();
+
+                if (xa) {
+                    void **xvt = *(void ***)xa;
+                    void *master = NULL;
+                    PROBE_BEGIN("p9.media.xaudio2.create_mastering_voice");
+                        _ret = (uint32_t)((fn_CreateMaster)xvt[7])(xa, &master, 2, 48000, 0, NULL, NULL, 6);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p9.media.xaudio2.create_source_bad_fmt");
+                        P9_WFX bad; memset(&bad, 0, sizeof(bad));
+                        bad.wFormatTag = 1; bad.nChannels = 0; bad.nSamplesPerSec = 0;
+                        void *sv = NULL;
+                        _ret = (uint32_t)((fn_CreateSource)xvt[5])(xa, &sv, &bad, 0, 2.0f, NULL, NULL, NULL);
+                        if (sv) ((fn_DestroyVoice)(*(void ***)sv)[18])(sv);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p9.media.xaudio2.create_source_valid_pcm");
+                        P9_WFX wfx; memset(&wfx, 0, sizeof(wfx));
+                        wfx.wFormatTag = 1; wfx.nChannels = 2; wfx.nSamplesPerSec = 48000;
+                        wfx.wBitsPerSample = 16; wfx.nBlockAlign = 4; wfx.nAvgBytesPerSec = 192000;
+                        void *sv = NULL;
+                        _ret = (uint32_t)((fn_CreateSource)xvt[5])(xa, &sv, &wfx, 0, 2.0f, NULL, NULL, NULL);
+                        if (sv) ((fn_DestroyVoice)(*(void ***)sv)[18])(sv);
+                    PROBE_END();
+
+                    if (master) ((fn_DestroyVoice)(*(void ***)master)[18])(master);
+                    ((fn_Release)xvt[2])(xa);
+                }
+            }
+        }
+    }
+}
+
+/* ---------- Section 9.5: Deep Matrices across Families #4–#7 ---------- */
+
+static BOOL CALLBACK p9_enum_child_cb(HWND hwnd, LPARAM lp)
+{
+    (void)hwnd;
+    int *cnt = (int *)(uintptr_t)lp;
+    if (cnt) (*cnt)++;
+    return TRUE;
+}
+
+static volatile LONG g_p9_smc_hits = 0;
+static volatile ULONG_PTR g_p9_smc_data = 0;
+static volatile LRESULT g_p9_smc_res = 0;
+static void CALLBACK p9_sendmsg_cb(HWND hwnd, UINT msg, ULONG_PTR data, LRESULT res)
+{
+    (void)hwnd; (void)msg;
+    g_p9_smc_data = data;
+    g_p9_smc_res = res;
+    InterlockedIncrement(&g_p9_smc_hits);
+}
+
+static void probe_pass9_deep_matrices(void)
+{
+    /* === 9.5A: Deep Win32 GUI, Menu, GDI & DirectWrite === */
+    HINSTANCE hInst = GetModuleHandleW(NULL);
+    WNDCLASSEXW wcx; memset(&wcx, 0, sizeof(wcx));
+    wcx.cbSize = sizeof(wcx);
+    wcx.lpfnWndProc = p9_wndproc;
+    wcx.hInstance = hInst;
+    wcx.lpszClassName = L"P9DeepCls";
+    ATOM aDeep = RegisterClassExW(&wcx);
+
+    PROBE_BEGIN("p9.gui.cls.dup_register");
+        _ret = (uint64_t)RegisterClassExW(&wcx);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.gui.cls.getclassinfoex_ok");
+        WNDCLASSEXW q; memset(&q, 0, sizeof(q)); q.cbSize = sizeof(q);
+        _ret = (uint64_t)GetClassInfoExW(hInst, L"P9DeepCls", &q);
+        snprintf(_extra, sizeof(_extra), "same=%d", q.lpfnWndProc == p9_wndproc ? 1 : 0);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.gui.cls.unregister_unknown");
+        _ret = (uint64_t)UnregisterClassW(L"P9NoSuchCls__", hInst);
+    PROBE_END();
+
+    HWND hp = CreateWindowExW(0, L"P9DeepCls", L"InitTitle", WS_OVERLAPPEDWINDOW, 10, 10, 200, 150, NULL, NULL, hInst, NULL);
+    HWND hc1 = hp ? CreateWindowExW(0, L"P9DeepCls", L"C1", WS_CHILD, 5, 5, 40, 40, hp, NULL, hInst, NULL) : NULL;
+    HWND hc2 = hp ? CreateWindowExW(0, L"P9DeepCls", L"C2", WS_CHILD, 50, 5, 40, 40, hp, NULL, hInst, NULL) : NULL;
+
+    if (hp && hc1 && hc2) {
+        PROBE_BEGIN("p9.gui.cls.unregister_while_in_use");
+            _ret = (uint64_t)UnregisterClassW(L"P9DeepCls", hInst);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.cls.getclassname");
+            WCHAR cn[32]; cn[0] = 0;
+            int n = GetClassNameW(hp, cn, 32);
+            _ret = (uint64_t)(uint32_t)n;
+            snprintf(_extra, sizeof(_extra), "eq=%d", wcscmp(cn, L"P9DeepCls") == 0 ? 1 : 0);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.cls.window_text_roundtrip");
+            BOOL s = SetWindowTextW(hp, L"NewTitle9");
+            int len = GetWindowTextLengthW(hp);
+            WCHAR buf[32]; buf[0] = 0;
+            int g = GetWindowTextW(hp, buf, 32);
+            _ret = (s && len == 9 && g == 9 && wcscmp(buf, L"NewTitle9") == 0) ? 1 : 0;
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.cls.enable_window_toggle");
+            BOOL prev1 = EnableWindow(hp, FALSE); /* was enabled -> returns 0 */
+            BOOL en1 = IsWindowEnabled(hp);
+            BOOL prev2 = EnableWindow(hp, TRUE);  /* was disabled -> returns non-zero */
+            BOOL en2 = IsWindowEnabled(hp);
+            _ret = (prev1 == 0 && en1 == 0 && prev2 != 0 && en2 != 0) ? 1 : 0;
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.cls.hierarchy_and_enumchild");
+            HWND gp = GetParent(hc1);
+            BOOL ic = IsChild(hp, hc1);
+            HWND ga = GetAncestor(hc1, GA_ROOT);
+            int ccnt = 0;
+            BOOL ec = EnumChildWindows(hp, p9_enum_child_cb, (LPARAM)(uintptr_t)&ccnt);
+            _ret = (gp == hp && ic && ga == hp && ec) ? 1 : 0;
+            snprintf(_extra, sizeof(_extra), "n=%d", ccnt);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.cls.map_window_points");
+            POINT pt = { 10, 20 };
+            int m = MapWindowPoints(hc1, hp, &pt, 1);
+            _ret = (m != 0 && pt.x == 15 && pt.y == 25) ? 1 : 0;
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.cls.getwintid_valid_and_bogus");
+            DWORD pid = 0;
+            DWORD tid = GetWindowThreadProcessId(hp, &pid);
+            DWORD btid = GetWindowThreadProcessId((HWND)g_bogus_h, NULL);
+            _ret = (tid == GetCurrentThreadId() && pid == GetCurrentProcessId() && btid == 0) ? 1 : 0;
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.msg2.register_window_message");
+            UINT m1 = RegisterWindowMessageW(L"P9_CUSTOM_WMSG");
+            UINT m2 = RegisterWindowMessageW(L"P9_CUSTOM_WMSG");
+            UINT m0 = RegisterWindowMessageW(L"");
+            _ret = (m1 >= 0xC000 && m1 == m2 && m0 == 0) ? 1 : 0;
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.msg2.insendmessage_outside");
+            _ret = (uint64_t)(InSendMessage() | InSendMessageEx(NULL));
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.msg2.sendmessage_callback_same_thread");
+            g_p9_smc_hits = 0; g_p9_smc_data = 0; g_p9_smc_res = 0;
+            BOOL ok = SendMessageCallbackW(hp, WM_APP + 20, 12, 30, p9_sendmsg_cb, 0x999);
+            _ret = (ok && g_p9_smc_hits == 1 && g_p9_smc_data == 0x999 && g_p9_smc_res == 42) ? 1 : 0;
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.msg2.killtimer_nonexistent");
+            _ret = (uint64_t)KillTimer(hp, 98765);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.msg2.settimer_bogus_hwnd");
+            _ret = (uint64_t)SetTimer((HWND)g_bogus_h, 1, 100, NULL);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gui.msg2.msgwait_timeout0");
+            HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+            MSG dm;
+            for (int i = 0; i < 64 && PeekMessageW(&dm, NULL, 0, 0, PM_REMOVE); i++)
+                if (dm.message == WM_PAINT && dm.hwnd) ValidateRect(dm.hwnd, NULL);
+            _ret = (uint64_t)MsgWaitForMultipleObjectsEx(1, &ev, 0, QS_POSTMESSAGE, 0);
+            if (ev) CloseHandle(ev);
+        PROBE_END();
+    }
+    if (hp) DestroyWindow(hp);
+    if (aDeep) UnregisterClassW(L"P9DeepCls", hInst);
+
+    /* Menus (purely in-memory) */
+    PROBE_BEGIN("p9.gui.menu.lifecycle");
+        HMENU hm = CreateMenu();
+        HMENU hsub = CreatePopupMenu();
+        BOOL a1 = AppendMenuW(hsub, MF_STRING, 101, L"ItemA");
+        BOOL a2 = AppendMenuW(hsub, MF_STRING | MF_CHECKED, 102, L"ItemB");
+        BOOL a3 = AppendMenuW(hm, MF_POPUP, (UINT_PTR)hsub, L"File");
+        int c1 = GetMenuItemCount(hm);
+        int c2 = GetMenuItemCount(hsub);
+        WCHAR s[32]; s[0] = 0;
+        int sl = GetMenuStringW(hsub, 101, s, 32, MF_BYCOMMAND);
+        DWORD prevChk = CheckMenuItem(hsub, 102, MF_BYCOMMAND | MF_UNCHECKED);
+        BOOL prevEn = EnableMenuItem(hsub, 101, MF_BYCOMMAND | MF_GRAYED);
+        BOOL del = DeleteMenu(hsub, 101, MF_BYCOMMAND);
+        int c3 = GetMenuItemCount(hsub);
+        BOOL des = DestroyMenu(hm);
+        _ret = (hm && hsub && a1 && a2 && a3 && c1 == 1 && c2 == 2 && sl == 5 &&
+                wcscmp(s, L"ItemA") == 0 && prevChk == MF_CHECKED && prevEn == MF_ENABLED &&
+                del && c3 == 1 && des) ? 1 : 0;
+    PROBE_END();
+
+    PROBE_BEGIN("p9.gui.menu.getcount_bogus");
+        _ret = (uint64_t)(uint32_t)GetMenuItemCount((HMENU)g_bogus_h);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.gui.menu.destroy_bogus");
+        _ret = (uint64_t)DestroyMenu((HMENU)g_bogus_h);
+    PROBE_END();
+
+    /* Deep GDI: stock objects, GetObjectType, mapping modes, world transforms, fonts */
+    {
+        HDC hdc = CreateCompatibleDC(NULL);
+        HBRUSH hb = CreateSolidBrush(RGB(11, 22, 33));
+        HPEN hpen = CreatePen(PS_DASH, 2, RGB(44, 55, 66));
+        HRGN hrgn = CreateRectRgn(20, 30, 10, 5); /* inverted coords -> normalized to (10,5)-(20,30) */
+        LOGFONTW lf; memset(&lf, 0, sizeof(lf));
+        lf.lfHeight = -16; lf.lfWeight = FW_NORMAL; wcscpy(lf.lfFaceName, L"Arial");
+        HFONT hf = CreateFontIndirectW(&lf);
+
+        PROBE_BEGIN("p9.gdi.deep.brush_pen_getobject");
+            LOGBRUSH lb; memset(&lb, 0, sizeof(lb));
+            LOGPEN lp; memset(&lp, 0, sizeof(lp));
+            int r1 = GetObjectW(hb, sizeof(lb), &lb);
+            int r2 = GetObjectW(hpen, sizeof(lp), &lp);
+            _ret = (r1 == (int)sizeof(lb) && lb.lbColor == RGB(11, 22, 33) && lb.lbStyle == BS_SOLID &&
+                    r2 == (int)sizeof(lp) && lp.lopnStyle == PS_DASH && lp.lopnWidth.x == 2 && lp.lopnColor == RGB(44, 55, 66)) ? 1 : 0;
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gdi.deep.getobjecttype_matrix");
+            DWORD t1 = GetObjectType(hdc);
+            DWORD t2 = GetObjectType(hb);
+            DWORD t3 = GetObjectType(hpen);
+            DWORD t4 = GetObjectType(hrgn);
+            DWORD t5 = GetObjectType(hf);
+            DWORD t6 = GetObjectType(g_bogus_h);
+            _ret = (t1 == OBJ_MEMDC && t2 == OBJ_BRUSH && t3 == OBJ_PEN &&
+                    t4 == OBJ_REGION && t5 == OBJ_FONT && t6 == 0) ? 1 : 0;
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gdi.deep.stock_objects");
+            HGDIOBJ s1 = GetStockObject(WHITE_BRUSH);
+            HGDIOBJ s2 = GetStockObject(BLACK_PEN);
+            HGDIOBJ s3 = GetStockObject(DEFAULT_GUI_FONT);
+            HGDIOBJ sb = GetStockObject(99);
+            BOOL del = DeleteObject(s1); /* Windows returns TRUE (no-op) for stock objects */
+            _ret = (s1 && s2 && s3 && !sb && del) ? 1 : 0;
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gdi.deep.rgn_inverted_normalize_rectin");
+            RECT bx; memset(&bx, 0, sizeof(bx));
+            int ty = GetRgnBox(hrgn, &bx);
+            RECT probe1 = { 12, 10, 15, 15 };
+            RECT probe2 = { 0, 0, 5, 5 };
+            BOOL in1 = RectInRegion(hrgn, &probe1);
+            BOOL in2 = RectInRegion(hrgn, &probe2);
+            _ret = (ty == SIMPLEREGION && bx.left == 10 && bx.top == 5 && bx.right == 20 && bx.bottom == 30 && in1 && !in2) ? 1 : 0;
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gdi.deep.mapmode_lptodp");
+            int prev = SetMapMode(hdc, MM_ANISOTROPIC);
+            SetWindowExtEx(hdc, 100, 100, NULL);
+            SetViewportExtEx(hdc, 200, 300, NULL);
+            SetViewportOrgEx(hdc, 10, 20, NULL);
+            POINT pt = { 50, 50 };
+            BOOL b1 = LPtoDP(hdc, &pt, 1); /* expect (110, 170) */
+            POINT p2 = pt;
+            BOOL b2 = DPtoLP(hdc, &p2, 1); /* expect (50, 50) */
+            SetMapMode(hdc, MM_TEXT);
+            SetViewportOrgEx(hdc, 0, 0, NULL);
+            _ret = (prev == MM_TEXT && b1 && b2 && pt.x == 110 && pt.y == 170 && p2.x == 50 && p2.y == 50) ? 1 : 0;
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gdi.deep.mapmode_bad");
+            _ret = (uint64_t)(uint32_t)SetMapMode(hdc, 99);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gdi.deep.world_transform_gm_compat_fail");
+            XFORM xf = { 2.0f, 0.0f, 0.0f, 2.0f, 5.0f, 6.0f };
+            SetGraphicsMode(hdc, GM_COMPATIBLE);
+            _ret = (uint64_t)SetWorldTransform(hdc, &xf);
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gdi.deep.world_transform_gm_advanced");
+            XFORM xf = { 2.0f, 0.0f, 0.0f, 2.0f, 5.0f, 6.0f }, out;
+            memset(&out, 0, sizeof(out));
+            SetGraphicsMode(hdc, GM_ADVANCED);
+            BOOL s1 = SetWorldTransform(hdc, &xf);
+            BOOL g1 = GetWorldTransform(hdc, &out);
+            BOOL m1 = ModifyWorldTransform(hdc, NULL, MWT_IDENTITY);
+            SetGraphicsMode(hdc, GM_COMPATIBLE);
+            _ret = (s1 && g1 && m1 && out.eM11 == 2.0f && out.eDx == 5.0f && out.eDy == 6.0f) ? 1 : 0;
+        PROBE_END();
+
+        PROBE_BEGIN("p9.gdi.deep.font_text_metrics_extent");
+            HGDIOBJ of = SelectObject(hdc, hf);
+            TEXTMETRICW tm; memset(&tm, 0, sizeof(tm));
+            BOOL bm = GetTextMetricsW(hdc, &tm);
+            SIZE sz = {0, 0};
+            BOOL be = GetTextExtentPoint32W(hdc, L"Hello", 5, &sz);
+            if (of) SelectObject(hdc, of);
+            _ret = (bm && be && tm.tmHeight > 0 && sz.cx > 0 && sz.cy > 0) ? 1 : 0;
+        PROBE_END();
+
+        if (hf) DeleteObject(hf);
+        if (hrgn) DeleteObject(hrgn);
+        if (hpen) DeleteObject(hpen);
+        if (hb) DeleteObject(hb);
+        if (hdc) DeleteDC(hdc);
+    }
+
+    /* Deep DirectWrite Layout props & hit-testing */
+    {
+        typedef HRESULT (WINAPI *fn_DWC)(UINT, const GUID *, void **);
+        typedef ULONG   (WINAPI *fn_Rel)(void *);
+        typedef HRESULT (WINAPI *fn_CreFmt)(void *, const WCHAR *, void *, UINT, UINT, UINT, FLOAT, const WCHAR *, void **);
+        typedef HRESULT (WINAPI *fn_CreLay)(void *, const WCHAR *, UINT32, void *, FLOAT, FLOAT, void **);
+        typedef HRESULT (WINAPI *fn_SetU32)(void *, UINT32);
+        typedef UINT32  (WINAPI *fn_GetU32)(void *);
+        typedef HRESULT (WINAPI *fn_SetLS)(void *, UINT32, FLOAT, FLOAT);
+        typedef HRESULT (WINAPI *fn_GetLS)(void *, UINT32 *, FLOAT *, FLOAT *);
+        typedef HRESULT (WINAPI *fn_SetBoolRange)(void *, BOOL, UINT64); /* DWRITE_TEXT_RANGE = {UINT32 start, UINT32 len} */
+        typedef HRESULT (WINAPI *fn_GetBoolPos)(void *, UINT32, BOOL *, void *);
+        typedef HRESULT (WINAPI *fn_DetMinW)(void *, FLOAT *);
+        typedef HRESULT (WINAPI *fn_GetLineM)(void *, void *, UINT32, UINT32 *);
+        typedef HRESULT (WINAPI *fn_HitPt)(void *, FLOAT, FLOAT, BOOL *, BOOL *, void *);
+        static const GUID iid_dw = { 0xb859ee5a, 0xd838, 0x4b5b, { 0xa2, 0xe8, 0x1a, 0xdc, 0x7d, 0x93, 0xdb, 0x48 } };
+        fn_DWC pDWC = (fn_DWC)gpa("dwrite.dll", "DWriteCreateFactory");
+        void *fac = NULL;
+        if (pDWC && pDWC(0, &iid_dw, &fac) == 0 && fac) {
+            void **fvt = *(void ***)fac;
+            void *fmt = NULL, *lay = NULL;
+            if (((fn_CreFmt)fvt[15])(fac, L"Arial", NULL, 400, 0, 5, 16.0f, L"en-US", &fmt) == 0 && fmt) {
+                void **tvt = *(void ***)fmt;
+                PROBE_BEGIN("p9.dwrite.deep.format_para_dir_spacing");
+                    HRESULT h1 = ((fn_SetU32)tvt[4])(fmt, 2); /* ParagraphAlignment=CENTER */
+                    UINT32 g1 = ((fn_GetU32)tvt[12])(fmt);
+                    HRESULT h2 = ((fn_SetLS)tvt[10])(fmt, 1 /* UNIFORM */, 24.0f, 18.0f);
+                    UINT32 lm = 0; FLOAT ls = 0, bl = 0;
+                    HRESULT h3 = ((fn_GetLS)tvt[18])(fmt, &lm, &ls, &bl);
+                    _ret = (h1 == 0 && h2 == 0 && h3 == 0 && g1 == 2 && lm == 1 && ls == 24.0f && bl == 18.0f) ? 1 : 0;
+                PROBE_END();
+
+                if (((fn_CreLay)fvt[18])(fac, L"Alpha\nBeta", 10, fmt, 300.0f, 100.0f, &lay) == 0 && lay) {
+                    void **lvt = *(void ***)lay;
+                    PROBE_BEGIN("p9.dwrite.deep.layout_underline_strike");
+                        UINT64 range = ((UINT64)5 << 32) | 0u; /* start=0, len=5 */
+                        HRESULT h1 = ((fn_SetBoolRange)lvt[36])(lay, TRUE, range);
+                        HRESULT h2 = ((fn_SetBoolRange)lvt[37])(lay, TRUE, range);
+                        BOOL u0 = FALSE, u6 = TRUE, s0 = FALSE;
+                        HRESULT h3 = ((fn_GetBoolPos)lvt[51])(lay, 2, &u0, NULL);
+                        HRESULT h4 = ((fn_GetBoolPos)lvt[51])(lay, 7, &u6, NULL);
+                        HRESULT h5 = ((fn_GetBoolPos)lvt[52])(lay, 2, &s0, NULL);
+                        _ret = (h1 == 0 && h2 == 0 && h3 == 0 && h4 == 0 && h5 == 0 && u0 && !u6 && s0) ? 1 : 0;
+                    PROBE_END();
+
+                    PROBE_BEGIN("p9.dwrite.deep.layout_line_metrics");
+                        unsigned char lm_buf[4 * 40]; UINT32 actual = 0;
+                        HRESULT h1 = ((fn_GetLineM)lvt[59])(lay, NULL, 0, &actual);
+                        HRESULT h2 = ((fn_GetLineM)lvt[59])(lay, lm_buf, 4, &actual);
+                        _ret = (uint32_t)h1;
+                        snprintf(_extra, sizeof(_extra), "h2=0x%lx cnt=%lu", (unsigned long)(uint32_t)h2, (unsigned long)actual);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p9.dwrite.deep.layout_minwidth_hittest");
+                        FLOAT mw = 0.0f;
+                        HRESULT h1 = ((fn_DetMinW)lvt[63])(lay, &mw);
+                        BOOL tr = FALSE, inside = FALSE;
+                        unsigned char htm[64]; memset(htm, 0, sizeof(htm));
+                        HRESULT h2 = ((fn_HitPt)lvt[64])(lay, 2.0f, 2.0f, &tr, &inside, htm);
+                        _ret = (h1 == 0 && h2 == 0 && mw > 0.0f) ? 1 : 0;
+                    PROBE_END();
+
+                    ((fn_Rel)lvt[2])(lay);
+                }
+                ((fn_Rel)tvt[2])(fmt);
+            }
+            ((fn_Rel)fvt[2])(fac);
+        }
+    }
+
+    /* === 9.5B: Deep COM, IStorage Enum/Copy, Loader & SEH === */
+    {
+        typedef HRESULT (WINAPI *fn_CLSIDFromStr)(LPCWSTR, GUID *);
+        typedef int     (WINAPI *fn_StrFromGUID2)(const GUID *, LPWSTR, int);
+        typedef HRESULT (WINAPI *fn_CoCreateGuid)(GUID *);
+        typedef void   *(WINAPI *fn_CoTaskAlloc)(SIZE_T);
+        typedef void   *(WINAPI *fn_CoTaskRealloc)(void *, SIZE_T);
+        typedef void    (WINAPI *fn_CoTaskFree)(void *);
+        typedef HRESULT (WINAPI *fn_CoGetMalloc)(DWORD, void **);
+        typedef HRESULT (WINAPI *fn_CreateStmHG)(HGLOBAL, BOOL, void **);
+        typedef HRESULT (WINAPI *fn_GetHGFromStm)(void *, HGLOBAL *);
+        typedef HRESULT (WINAPI *fn_CreateBindCtx)(DWORD, void **);
+        typedef DWORD   (WINAPI *fn_CoGetCurProc)(void);
+        typedef ULONG   (WINAPI *fn_Rel)(void *);
+        typedef HRESULT (WINAPI *fn_StmRead)(void *, void *, ULONG, ULONG *);
+        typedef HRESULT (WINAPI *fn_StmWrite)(void *, const void *, ULONG, ULONG *);
+        typedef HRESULT (WINAPI *fn_StmSeek)(void *, LARGE_INTEGER, DWORD, ULARGE_INTEGER *);
+        typedef HRESULT (WINAPI *fn_StmSetSize)(void *, ULARGE_INTEGER);
+        typedef HRESULT (WINAPI *fn_StmCopyTo)(void *, void *, ULARGE_INTEGER, ULARGE_INTEGER *, ULARGE_INTEGER *);
+        typedef HRESULT (WINAPI *fn_StmClone)(void *, void **);
+        typedef HRESULT (WINAPI *fn_StgCreateDoc)(const WCHAR *, DWORD, DWORD, void **);
+        typedef HRESULT (WINAPI *fn_StgCreateStm)(void *, const WCHAR *, DWORD, DWORD, DWORD, void **);
+        typedef HRESULT (WINAPI *fn_StgEnum)(void *, DWORD, void *, DWORD, void **);
+        typedef HRESULT (WINAPI *fn_EnumNext)(void *, ULONG, void *, ULONG *);
+        typedef HRESULT (WINAPI *fn_EnumReset)(void *);
+
+        fn_CLSIDFromStr pC2S = (fn_CLSIDFromStr)gpa("ole32.dll", "CLSIDFromString");
+        fn_StrFromGUID2 pG2S = (fn_StrFromGUID2)gpa("ole32.dll", "StringFromGUID2");
+        fn_CoCreateGuid pCCG = (fn_CoCreateGuid)gpa("ole32.dll", "CoCreateGuid");
+        fn_CoTaskAlloc pCTA = (fn_CoTaskAlloc)gpa("ole32.dll", "CoTaskMemAlloc");
+        fn_CoTaskRealloc pCTR = (fn_CoTaskRealloc)gpa("ole32.dll", "CoTaskMemRealloc");
+        fn_CoTaskFree pCTF = (fn_CoTaskFree)gpa("ole32.dll", "CoTaskMemFree");
+        fn_CoGetMalloc pCGM = (fn_CoGetMalloc)gpa("ole32.dll", "CoGetMalloc");
+        fn_CreateStmHG pCSH = (fn_CreateStmHG)gpa("ole32.dll", "CreateStreamOnHGlobal");
+        fn_GetHGFromStm pGHS = (fn_GetHGFromStm)gpa("ole32.dll", "GetHGlobalFromStream");
+        fn_CreateBindCtx pCBC = (fn_CreateBindCtx)gpa("ole32.dll", "CreateBindCtx");
+        fn_CoGetCurProc pCGCP = (fn_CoGetCurProc)gpa("ole32.dll", "CoGetCurrentProcess");
+        fn_StgCreateDoc pSCD = (fn_StgCreateDoc)gpa("ole32.dll", "StgCreateDocfile");
+
+        if (pC2S && pG2S) {
+            PROBE_BEGIN("p9.com.deep.guid_string_roundtrip");
+                GUID g = {0}; WCHAR buf[64]; buf[0] = 0;
+                HRESULT hr = pC2S(L"{00000323-0000-0000-C000-000000000046}", &g);
+                int n = (hr == 0) ? pG2S(&g, buf, 64) : 0;
+                _ret = (hr == 0 && n == 39 && _wcsicmp(buf, L"{00000323-0000-0000-C000-000000000046}") == 0) ? 1 : 0;
+            PROBE_END();
+
+            PROBE_BEGIN("p9.com.deep.clsid_from_bad_string");
+                GUID g = {0};
+                _ret = (uint32_t)pC2S(L"not-a-guid-p9", &g);
+            PROBE_END();
+        }
+        if (pCCG) {
+            PROBE_BEGIN("p9.com.deep.cocreateguid_unique");
+                GUID g1 = {0}, g2 = {0};
+                HRESULT h1 = pCCG(&g1), h2 = pCCG(&g2);
+                _ret = (h1 == 0 && h2 == 0 && memcmp(&g1, &g2, sizeof(GUID)) != 0) ? 1 : 0;
+            PROBE_END();
+        }
+        if (pCTA && pCTR && pCTF) {
+            PROBE_BEGIN("p9.com.deep.cotaskmem_roundtrip");
+                char *p = (char *)pCTA(16);
+                int ok = 0;
+                if (p) {
+                    memcpy(p, "0123456789ABCDEF", 16);
+                    char *p2 = (char *)pCTR(p, 64);
+                    if (p2) { ok = (memcmp(p2, "0123456789ABCDEF", 16) == 0) ? 1 : 0; pCTF(p2); }
+                    else pCTF(p);
+                }
+                _ret = (uint64_t)ok;
+            PROBE_END();
+        }
+        if (pCGM) {
+            PROBE_BEGIN("p9.com.deep.cogetmalloc_ok_and_bad_ctx");
+                void *m1 = NULL, *m2 = NULL;
+                HRESULT h1 = pCGM(1, &m1);
+                HRESULT h2 = pCGM(2, &m2);
+                if (m1) ((fn_Rel)(*(void ***)m1)[2])(m1);
+                if (m2) ((fn_Rel)(*(void ***)m2)[2])(m2);
+                _ret = (uint32_t)h1;
+                snprintf(_extra, sizeof(_extra), "bad=0x%lx", (unsigned long)(uint32_t)h2);
+            PROBE_END();
+        }
+        if (pCSH && pGHS) {
+            PROBE_BEGIN("p9.com.deep.stream_seek_setsize_copy_clone");
+                void *s1 = NULL, *s2 = NULL, *sc = NULL;
+                HRESULT hr = pCSH(NULL, TRUE, &s1);
+                int ok = 0; HRESULT hneg = 0;
+                if (hr == 0 && s1) {
+                    void **v1 = *(void ***)s1;
+                    ULONG wr = 0, rd = 0;
+                    ((fn_StmWrite)v1[4])(s1, "ABCDEFGH", 8, &wr);
+                    LARGE_INTEGER neg; neg.QuadPart = -100;
+                    hneg = ((fn_StmSeek)v1[5])(s1, neg, 0 /* SET */, NULL);
+                    LARGE_INTEGER z = {0}; ULARGE_INTEGER pos = {0};
+                    ((fn_StmSeek)v1[5])(s1, z, 2 /* END */, &pos);
+                    ULARGE_INTEGER ns; ns.QuadPart = 12;
+                    ((fn_StmSetSize)v1[6])(s1, ns);
+                    ((fn_StmSeek)v1[5])(s1, z, 0, NULL);
+                    HGLOBAL hg = NULL;
+                    HRESULT hh = pGHS(s1, &hg);
+                    if (pCSH(NULL, TRUE, &s2) == 0 && s2) {
+                        ULARGE_INTEGER cb; cb.QuadPart = 8; ULARGE_INTEGER cr = {0}, cw = {0};
+                        ((fn_StmCopyTo)v1[7])(s1, s2, cb, &cr, &cw);
+                        ((fn_StmSeek)(*(void ***)s2)[5])(s2, z, 0, NULL);
+                        char buf[16]; memset(buf, 0, sizeof(buf));
+                        ((fn_StmRead)(*(void ***)s2)[3])(s2, buf, 8, &rd);
+                        HRESULT hc = ((fn_StmClone)v1[13])(s1, &sc);
+                        ok = (pos.QuadPart == 8 && hh == 0 && hg != NULL && cr.QuadPart == 8 && cw.QuadPart == 8 &&
+                              rd == 8 && memcmp(buf, "ABCDEFGH", 8) == 0 && hc == 0 && sc != NULL) ? 1 : 0;
+                    }
+                }
+                if (sc) ((fn_Rel)(*(void ***)sc)[2])(sc);
+                if (s2) ((fn_Rel)(*(void ***)s2)[2])(s2);
+                if (s1) ((fn_Rel)(*(void ***)s1)[2])(s1);
+                _ret = (uint64_t)ok;
+                snprintf(_extra, sizeof(_extra), "neg=0x%lx", (unsigned long)(uint32_t)hneg);
+            PROBE_END();
+        }
+        if (pCBC) {
+            PROBE_BEGIN("p9.com.deep.createbindctx");
+                void *bc = NULL;
+                HRESULT h1 = pCBC(0, &bc);
+                HRESULT h2 = pCBC(1, &bc); /* reserved != 0 -> E_INVALIDARG */
+                if (bc) ((fn_Rel)(*(void ***)bc)[2])(bc);
+                _ret = (uint32_t)h1;
+                snprintf(_extra, sizeof(_extra), "bad=0x%lx", (unsigned long)(uint32_t)h2);
+            PROBE_END();
+        }
+        if (pCGCP) {
+            PROBE_BEGIN("p9.com.deep.cogetcurrentprocess");
+                _ret = (pCGCP() != 0) ? 1 : 0;
+            PROBE_END();
+        }
+        if (pSCD) {
+            PROBE_BEGIN("p9.com.stg2.temp_docfile_and_enum");
+                void *stg = NULL;
+                HRESULT hr = pSCD(NULL, 0x04001012u /* DELETEONRELEASE|CREATE|RW|EXCL */, 0, &stg);
+                int cnt = 0; HRESULT hreset = 0;
+                if (hr == 0 && stg) {
+                    void **vt = *(void ***)stg;
+                    void *a = NULL, *b = NULL, *en = NULL;
+                    if (((fn_StgCreateStm)vt[3])(stg, L"S1", 0x1012u, 0, 0, &a) == 0 && a) ((fn_Rel)(*(void ***)a)[2])(a);
+                    if (((fn_StgCreateStm)vt[3])(stg, L"S2", 0x1012u, 0, 0, &b) == 0 && b) ((fn_Rel)(*(void ***)b)[2])(b);
+                    if (((fn_StgEnum)vt[11])(stg, 0, NULL, 0, &en) == 0 && en) {
+                        void **evt = *(void ***)en;
+                        unsigned char st[128]; ULONG got = 0;
+                        while (((fn_EnumNext)evt[3])(en, 1, st, &got) == 0 && got == 1) {
+                            WCHAR *nm = *(WCHAR **)st;
+                            if (nm && pCTF) pCTF(nm);
+                            cnt++;
+                        }
+                        hreset = ((fn_EnumReset)evt[5])(en);
+                        ((fn_Rel)evt[2])(en);
+                    }
+                    ((fn_Rel)vt[2])(stg);
+                }
+                _ret = (uint32_t)hr;
+                snprintf(_extra, sizeof(_extra), "cnt=%d rst=0x%lx", cnt, (unsigned long)(uint32_t)hreset);
+            PROBE_END();
+        }
+    }
+
+    /* Deep Loader & SEH */
+    PROBE_BEGIN("p9.ldr.deep.getmodex_from_addr");
+        HMODULE hm = NULL;
+        BOOL ok = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                     (LPCWSTR)(void *)(uintptr_t)probe_pass9_deep_matrices, &hm);
+        _ret = (ok && hm == GetModuleHandleW(NULL)) ? 1 : 0;
+    PROBE_END();
+
+    PROBE_BEGIN("p9.ldr.deep.getmodex_bad_flags");
+        HMODULE hm = NULL;
+        _ret = (uint64_t)GetModuleHandleExW(0x80000000u, L"kernel32.dll", &hm);
+    PROBE_END();
+
+    PROBE_BEGIN("p9.ldr.deep.getmodfname_truncate");
+        WCHAR tiny[4];
+        DWORD n = GetModuleFileNameW(NULL, tiny, 4);
+        _ret = (uint64_t)n;
+    PROBE_END();
+
+    PROBE_BEGIN("p9.ldr.deep.set_get_dlldir");
+        BOOL s1 = SetDllDirectoryW(g_tmp_dir);
+        WCHAR buf[MAX_PATH]; buf[0] = 0;
+        DWORD n = GetDllDirectoryW(MAX_PATH, buf);
+        BOOL s2 = SetDllDirectoryW(NULL);
+        _ret = (s1 && n > 0 && _wcsicmp(buf, g_tmp_dir) == 0 && s2) ? 1 : 0;
+    PROBE_END();
+
+    PROBE_BEGIN("p9.ldr.deep.searchpath_kernel32");
+        WCHAR p[MAX_PATH]; LPWSTR fp = NULL;
+        DWORD n = SearchPathW(NULL, L"kernel32.dll", NULL, MAX_PATH, p, &fp);
+        _ret = (n > 0 && fp != NULL) ? 1 : 0;
+    PROBE_END();
+
+    PROBE_BEGIN("p9.ldr.deep.searchpath_missing");
+        WCHAR p[MAX_PATH];
+        _ret = (uint64_t)SearchPathW(NULL, L"__no_such_dll_p9__.dll", NULL, MAX_PATH, p, NULL);
+    PROBE_END();
+
+    {
+        typedef PVOID (NTAPI *fn_RtlPcToFH)(PVOID, PVOID *);
+        fn_RtlPcToFH pPc2FH = (fn_RtlPcToFH)gpa("ntdll.dll", "RtlPcToFileHeader");
+        if (pPc2FH) {
+            PROBE_BEGIN("p9.seh.deep.pctofileheader_exe");
+                PVOID base = NULL;
+                PVOID r = pPc2FH((PVOID)(uintptr_t)probe_pass9_deep_matrices, &base);
+                HMODULE self = GetModuleHandleW(NULL);
+                _ret = (r == (PVOID)self && base == (PVOID)self) ? 1 : 0;
+            PROBE_END();
+            PROBE_BEGIN("p9.seh.deep.pctofileheader_k32");
+                PVOID base = NULL;
+                PVOID fn = gpa("kernel32.dll", "GetCurrentProcessId");
+                PVOID r = pPc2FH(fn, &base);
+                HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+                _ret = (r == (PVOID)k32 && base == (PVOID)k32) ? 1 : 0;
+            PROBE_END();
+            PROBE_BEGIN("p9.seh.deep.pctofileheader_invalid");
+                PVOID base = (PVOID)(uintptr_t)0x1234;
+                PVOID r = pPc2FH((PVOID)(uintptr_t)0x1000, &base);
+                _ret = (r == NULL && base == NULL) ? 1 : 0;
+            PROBE_END();
+        }
+    }
+
+    PROBE_BEGIN("p9.seh.deep.unhandled_exc_filter_swap");
+        LPTOP_LEVEL_EXCEPTION_FILTER orig = SetUnhandledExceptionFilter(NULL);
+        LPTOP_LEVEL_EXCEPTION_FILTER prev = SetUnhandledExceptionFilter(orig);
+        _ret = (prev == NULL) ? 1 : 0;
+    PROBE_END();
+
+#ifdef _WIN64
+    {
+        typedef void *(NTAPI *fn_RtlLookupFE)(DWORD64, PDWORD64, PVOID);
+        fn_RtlLookupFE pLFE = (fn_RtlLookupFE)gpa("ntdll.dll", "RtlLookupFunctionEntry");
+        if (pLFE) {
+            PROBE_BEGIN("p9.seh.deep.x64_lookup_own_fn");
+                DWORD64 ib = 0;
+                void *rf = pLFE((DWORD64)(uintptr_t)probe_pass9_deep_matrices, &ib, NULL);
+                _ret = (rf != NULL && ib == (DWORD64)(uintptr_t)GetModuleHandleW(NULL)) ? 1 : 0;
+            PROBE_END();
+        }
+    }
+#endif
+
+    /* === 9.5C: Deep Net, WinHTTP & Crypto === */
+    {
+        typedef int       (WINAPI *fn_WSAStartup)(WORD, void *);
+        typedef int       (WINAPI *fn_WSACleanup)(void);
+        typedef int       (WINAPI *fn_WSAGetLastError)(void);
+        typedef int       (WINAPI *fn_inet_pton)(int, const char *, void *);
+        typedef const char *(WINAPI *fn_inet_ntop)(int, const void *, char *, size_t);
+        typedef P9_SOCKET (WINAPI *fn_WSASocketW)(int, int, int, void *, DWORD, DWORD);
+        typedef int       (WINAPI *fn_bind)(P9_SOCKET, const void *, int);
+        typedef int       (WINAPI *fn_getsockname)(P9_SOCKET, void *, int *);
+        typedef int       (WINAPI *fn_sendto)(P9_SOCKET, const char *, int, int, const void *, int);
+        typedef int       (WINAPI *fn_recvfrom)(P9_SOCKET, char *, int, int, void *, int *);
+        typedef int       (WINAPI *fn_closesocket)(P9_SOCKET);
+        typedef HANDLE    (WINAPI *fn_WSACreEv)(void);
+        typedef BOOL      (WINAPI *fn_WSAClsEv)(HANDLE);
+        typedef int       (WINAPI *fn_WSAEvSel)(P9_SOCKET, HANDLE, long);
+        typedef int       (WINAPI *fn_WSAEnumNE)(P9_SOCKET, HANDLE, void *);
+        typedef uint32_t  (WINAPI *fn_htonl)(uint32_t);
+        typedef unsigned short (WINAPI *fn_htons)(unsigned short);
+        typedef uint32_t  (WINAPI *fn_ntohl)(uint32_t);
+        typedef unsigned short (WINAPI *fn_ntohs)(unsigned short);
+
+        fn_WSAStartup pWS = (fn_WSAStartup)gpa("ws2_32.dll", "WSAStartup");
+        fn_WSACleanup pWC = (fn_WSACleanup)gpa("ws2_32.dll", "WSACleanup");
+        fn_WSAGetLastError pWG = (fn_WSAGetLastError)gpa("ws2_32.dll", "WSAGetLastError");
+        fn_inet_pton pPton = (fn_inet_pton)gpa("ws2_32.dll", "inet_pton");
+        fn_inet_ntop pNtop = (fn_inet_ntop)gpa("ws2_32.dll", "inet_ntop");
+        fn_WSASocketW pSock = (fn_WSASocketW)gpa("ws2_32.dll", "WSASocketW");
+        fn_bind pBind = (fn_bind)gpa("ws2_32.dll", "bind");
+        fn_getsockname pGSN = (fn_getsockname)gpa("ws2_32.dll", "getsockname");
+        fn_sendto pSendTo = (fn_sendto)gpa("ws2_32.dll", "sendto");
+        fn_recvfrom pRecvFrom = (fn_recvfrom)gpa("ws2_32.dll", "recvfrom");
+        fn_closesocket pClose = (fn_closesocket)gpa("ws2_32.dll", "closesocket");
+        fn_WSACreEv pCEv = (fn_WSACreEv)gpa("ws2_32.dll", "WSACreateEvent");
+        fn_WSAClsEv pXEv = (fn_WSAClsEv)gpa("ws2_32.dll", "WSACloseEvent");
+        fn_WSAEvSel pESel = (fn_WSAEvSel)gpa("ws2_32.dll", "WSAEventSelect");
+        fn_WSAEnumNE pENE = (fn_WSAEnumNE)gpa("ws2_32.dll", "WSAEnumNetworkEvents");
+        fn_htonl pHtonl = (fn_htonl)gpa("ws2_32.dll", "htonl");
+        fn_htons pHtons = (fn_htons)gpa("ws2_32.dll", "htons");
+        fn_ntohl pNtohl = (fn_ntohl)gpa("ws2_32.dll", "ntohl");
+        fn_ntohs pNtohs = (fn_ntohs)gpa("ws2_32.dll", "ntohs");
+
+        unsigned char wd[512];
+        if (pWS && pWS(0x0202, wd) == 0) {
+            if (pPton && pNtop) {
+                PROBE_BEGIN("p9.net.deep.inet_pton_ntop_v4");
+                    unsigned char a[4]; char s[32]; s[0] = 0;
+                    int r1 = pPton(2, "127.0.0.1", a);
+                    const char *p = (r1 == 1) ? pNtop(2, a, s, sizeof(s)) : NULL;
+                    int rbad = pPton(2, "999.1.1.1", a);
+                    _ret = (r1 == 1 && p != NULL && strcmp(s, "127.0.0.1") == 0 && rbad == 0) ? 1 : 0;
+                PROBE_END();
+
+                PROBE_BEGIN("p9.net.deep.inet_pton_ntop_v6");
+                    unsigned char a[16]; char s[64]; s[0] = 0;
+                    int r1 = pPton(23, "2001:db8::1", a);
+                    const char *p = (r1 == 1) ? pNtop(23, a, s, sizeof(s)) : NULL;
+                    int rbad = pPton(99, "127.0.0.1", a);
+                    int err = (rbad < 0 && pWG) ? pWG() : 0;
+                    _ret = (r1 == 1 && p != NULL && strcmp(s, "2001:db8::1") == 0 && rbad == -1) ? 1 : 0;
+                    snprintf(_extra, sizeof(_extra), "wsa=%d", err);
+                PROBE_END();
+            }
+
+            if (pHtons && pNtohs && pHtonl && pNtohl) {
+                PROBE_BEGIN("p9.net.deep.byteorder");
+                    _ret = (pHtons(0x1234) == 0x3412 && pNtohs(0x3412) == 0x1234 &&
+                            pHtonl(0x12345678u) == 0x78563412u && pNtohl(0x78563412u) == 0x12345678u) ? 1 : 0;
+                PROBE_END();
+            }
+
+            if (pSock && pBind && pGSN && pSendTo && pRecvFrom && pClose && pHtonl) {
+                PROBE_BEGIN("p9.net.deep.udp_loopback_and_eventselect");
+                    P9_SOCKET s1 = pSock(2, 2 /* SOCK_DGRAM */, 17 /* IPPROTO_UDP */, NULL, 0, 0);
+                    P9_SOCKET s2 = pSock(2, 2, 17, NULL, 0, 0);
+                    P9_SOCKADDR_IN a1; memset(&a1, 0, sizeof(a1));
+                    a1.sin_family = 2; a1.sin_addr = pHtonl(0x7F000001u); a1.sin_port = 0;
+                    int al = sizeof(a1);
+                    int brc = (s1 != P9_INVALID_SOCKET) ? pBind(s1, &a1, sizeof(a1)) : -1;
+                    if (brc == 0) pGSN(s1, &a1, &al);
+                    HANDLE ev = (pCEv && pESel && pENE) ? pCEv() : NULL;
+                    if (ev && brc == 0) pESel(s1, ev, 1 /* FD_READ */);
+                    int sn = (brc == 0 && s2 != P9_INVALID_SOCKET) ? pSendTo(s2, "UDP_P9", 6, 0, &a1, sizeof(a1)) : -1;
+                    DWORD wr = ev ? WaitForSingleObject(ev, 1000) : WAIT_OBJECT_0;
+                    long evbits = 0;
+                    if (ev && pENE) {
+                        struct { long lNetworkEvents; int iErrorCode[10]; } ne;
+                        memset(&ne, 0, sizeof(ne));
+                        if (pENE(s1, ev, &ne) == 0) evbits = ne.lNetworkEvents;
+                    }
+                    char rb[16]; memset(rb, 0, sizeof(rb));
+                    P9_SOCKADDR_IN from; int fl = sizeof(from);
+                    int rn = (sn == 6) ? pRecvFrom(s1, rb, sizeof(rb), 0, &from, &fl) : -1;
+                    if (ev && pXEv) pXEv(ev);
+                    if (s1 != P9_INVALID_SOCKET) pClose(s1);
+                    if (s2 != P9_INVALID_SOCKET) pClose(s2);
+                    _ret = (sn == 6 && rn == 6 && memcmp(rb, "UDP_P9", 6) == 0 && wr == WAIT_OBJECT_0 && (evbits & 1)) ? 1 : 0;
+                PROBE_END();
+            }
+            if (pWC) pWC();
+        }
+
+        /* Deep WinHTTP URL/Time helpers */
+        {
+            typedef struct {
+                DWORD dwStructSize;
+                LPWSTR lpszScheme; DWORD dwSchemeLength; int nScheme;
+                LPWSTR lpszHostName; DWORD dwHostNameLength; WORD nPort;
+                LPWSTR lpszUserName; DWORD dwUserNameLength;
+                LPWSTR lpszPassword; DWORD dwPasswordLength;
+                LPWSTR lpszUrlPath; DWORD dwUrlPathLength;
+                LPWSTR lpszExtraInfo; DWORD dwExtraInfoLength;
+            } P9_URLC;
+            typedef BOOL (WINAPI *fn_CrackUrl)(LPCWSTR, DWORD, DWORD, P9_URLC *);
+            typedef BOOL (WINAPI *fn_CreateUrl)(P9_URLC *, DWORD, LPWSTR, DWORD *);
+            typedef BOOL (WINAPI *fn_TimeFromST)(const SYSTEMTIME *, LPWSTR);
+            typedef BOOL (WINAPI *fn_TimeToST)(LPCWSTR, SYSTEMTIME *);
+            typedef BOOL (WINAPI *fn_CheckPlat)(void);
+
+            fn_CrackUrl pCU = (fn_CrackUrl)gpa("winhttp.dll", "WinHttpCrackUrl");
+            fn_CreateUrl pRU = (fn_CreateUrl)gpa("winhttp.dll", "WinHttpCreateUrl");
+            fn_TimeFromST pTF = (fn_TimeFromST)gpa("winhttp.dll", "WinHttpTimeFromSystemTime");
+            fn_TimeToST pTT = (fn_TimeToST)gpa("winhttp.dll", "WinHttpTimeToSystemTime");
+            fn_CheckPlat pCP = (fn_CheckPlat)gpa("winhttp.dll", "WinHttpCheckPlatform");
+
+            if (pCU && pRU) {
+                PROBE_BEGIN("p9.http.deep.crack_and_create_url");
+                    P9_URLC uc; memset(&uc, 0, sizeof(uc)); uc.dwStructSize = sizeof(uc);
+                    WCHAR host[64], path[64], q[64];
+                    uc.lpszHostName = host; uc.dwHostNameLength = 64;
+                    uc.lpszUrlPath = path; uc.dwUrlPathLength = 64;
+                    uc.lpszExtraInfo = q; uc.dwExtraInfoLength = 64;
+                    BOOL b1 = pCU(L"https://example.com:8443/api/v1?x=1", 0, 0, &uc);
+                    WCHAR rebuilt[256]; DWORD rlen = 256;
+                    BOOL b2 = b1 ? pRU(&uc, 0, rebuilt, &rlen) : FALSE;
+                    _ret = (b1 && b2 && uc.nScheme == 2 && uc.nPort == 8443 &&
+                            wcscmp(host, L"example.com") == 0 && wcscmp(path, L"/api/v1") == 0 &&
+                            wcscmp(q, L"?x=1") == 0 && wcscmp(rebuilt, L"https://example.com:8443/api/v1?x=1") == 0) ? 1 : 0;
+                PROBE_END();
+
+                PROBE_BEGIN("p9.http.deep.crack_bad_scheme");
+                    P9_URLC uc; memset(&uc, 0, sizeof(uc)); uc.dwStructSize = sizeof(uc);
+                    _ret = (uint64_t)pCU(L"ftp://example.com/a", 0, 0, &uc);
+                PROBE_END();
+
+                PROBE_BEGIN("p9.http.deep.crack_invalid_url");
+                    P9_URLC uc; memset(&uc, 0, sizeof(uc)); uc.dwStructSize = sizeof(uc);
+                    _ret = (uint64_t)pCU(L"not a url", 0, 0, &uc);
+                PROBE_END();
+            }
+            if (pTF && pTT) {
+                PROBE_BEGIN("p9.http.deep.http_time_roundtrip");
+                    SYSTEMTIME st = { 2025, 6, 0, 15, 10, 20, 30, 0 }, out = {0};
+                    WCHAR buf[64]; buf[0] = 0;
+                    BOOL b1 = pTF(&st, buf);
+                    BOOL b2 = b1 ? pTT(buf, &out) : FALSE;
+                    _ret = (b1 && b2 && out.wYear == 2025 && out.wMonth == 6 && out.wDay == 15 &&
+                            out.wHour == 10 && out.wMinute == 20 && out.wSecond == 30) ? 1 : 0;
+                PROBE_END();
+            }
+            if (pCP) {
+                PROBE_BEGIN("p9.http.deep.check_platform");
+                    _ret = (uint64_t)pCP();
+                PROBE_END();
+            }
+        }
+
+        /* Deep Crypto: AES-CBC padding, SHA1/SHA512/MD5 NIST vectors, PBKDF2, Base64/Hex */
+        {
+            typedef NTSTATUS (WINAPI *fn_BO)(void **, LPCWSTR, LPCWSTR, ULONG);
+            typedef NTSTATUS (WINAPI *fn_BC)(void *, ULONG);
+            typedef NTSTATUS (WINAPI *fn_BSP)(void *, LPCWSTR, PUCHAR, ULONG, ULONG);
+            typedef NTSTATUS (WINAPI *fn_BGP)(void *, LPCWSTR, PUCHAR, ULONG, ULONG *, ULONG);
+            typedef NTSTATUS (WINAPI *fn_BGS)(void *, void **, PUCHAR, ULONG, PUCHAR, ULONG, ULONG);
+            typedef NTSTATUS (WINAPI *fn_BDK)(void *);
+            typedef NTSTATUS (WINAPI *fn_BEnc)(void *, PUCHAR, ULONG, void *, PUCHAR, ULONG, PUCHAR, ULONG, ULONG *, ULONG);
+            typedef NTSTATUS (WINAPI *fn_BCH)(void *, void **, PUCHAR, ULONG, PUCHAR, ULONG, ULONG);
+            typedef NTSTATUS (WINAPI *fn_BHD)(void *, PUCHAR, ULONG, ULONG);
+            typedef NTSTATUS (WINAPI *fn_BFH)(void *, PUCHAR, ULONG, ULONG);
+            typedef NTSTATUS (WINAPI *fn_BDH)(void *);
+            typedef NTSTATUS (WINAPI *fn_PBKDF2)(void *, PUCHAR, ULONG, PUCHAR, ULONG, ULONGLONG, PUCHAR, ULONG, ULONG);
+            typedef NTSTATUS (WINAPI *fn_BRng)(void *, PUCHAR, ULONG, ULONG);
+
+            fn_BO pBO = (fn_BO)gpa("bcrypt.dll", "BCryptOpenAlgorithmProvider");
+            fn_BC pBC = (fn_BC)gpa("bcrypt.dll", "BCryptCloseAlgorithmProvider");
+            fn_BSP pBSP = (fn_BSP)gpa("bcrypt.dll", "BCryptSetProperty");
+            fn_BGP pBGP = (fn_BGP)gpa("bcrypt.dll", "BCryptGetProperty");
+            fn_BGS pBGS = (fn_BGS)gpa("bcrypt.dll", "BCryptGenerateSymmetricKey");
+            fn_BDK pBDK = (fn_BDK)gpa("bcrypt.dll", "BCryptDestroyKey");
+            fn_BEnc pBEnc = (fn_BEnc)gpa("bcrypt.dll", "BCryptEncrypt");
+            fn_BEnc pBDec = (fn_BEnc)gpa("bcrypt.dll", "BCryptDecrypt");
+            fn_BCH pBCH = (fn_BCH)gpa("bcrypt.dll", "BCryptCreateHash");
+            fn_BHD pBHD = (fn_BHD)gpa("bcrypt.dll", "BCryptHashData");
+            fn_BFH pBFH = (fn_BFH)gpa("bcrypt.dll", "BCryptFinishHash");
+            fn_BDH pBDH = (fn_BDH)gpa("bcrypt.dll", "BCryptDestroyHash");
+            fn_PBKDF2 pPBK = (fn_PBKDF2)gpa("bcrypt.dll", "BCryptDeriveKeyPBKDF2");
+            fn_BRng pRng = (fn_BRng)gpa("bcrypt.dll", "BCryptGenRandom");
+
+            if (pBO && pBC && pBSP && pBGS && pBDK && pBEnc && pBDec) {
+                void *ha = NULL, *hk = NULL;
+                if (pBO(&ha, L"AES", NULL, 0) == 0 && ha) {
+                    WCHAR cbc[] = L"ChainingModeCBC";
+                    pBSP(ha, L"ChainingMode", (PUCHAR)cbc, (ULONG)sizeof(cbc), 0);
+                    unsigned char k16[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+                    pBGS(ha, &hk, NULL, 0, k16, 16, 0);
+                    if (hk) {
+                        PROBE_BEGIN("p9.crypto.deep.aes_cbc_pkcs7_roundtrip");
+                            unsigned char iv1[16] = {0}, iv2[16] = {0};
+                            unsigned char pt[] = "HelloCBC20"; /* 10 bytes -> pads to 16 */
+                            unsigned char ct[32], dec[32]; ULONG ol1 = 0, ol2 = 0;
+                            NTSTATUS s1 = pBEnc(hk, pt, 10, NULL, iv1, 16, ct, sizeof(ct), &ol1, 1 /* BCRYPT_BLOCK_PADDING */);
+                            NTSTATUS s2 = (s1 == 0) ? pBDec(hk, ct, ol1, NULL, iv2, 16, dec, sizeof(dec), &ol2, 1) : s1;
+                            _ret = (uint32_t)(s1 | s2);
+                            snprintf(_extra, sizeof(_extra), "ol=%lu,%lu eq=%d",
+                                     (unsigned long)ol1, (unsigned long)ol2, (ol2 == 10 && memcmp(dec, pt, 10) == 0) ? 1 : 0);
+                        PROBE_END();
+
+                        PROBE_BEGIN("p9.crypto.deep.aes_cbc_bad_padding");
+                            unsigned char iv1[16] = {0}, iv2[16] = {0}, pt[] = "HelloCBC20", ct[32], dec[32];
+                            ULONG ol1 = 0, ol2 = 0;
+                            pBEnc(hk, pt, 10, NULL, iv1, 16, ct, sizeof(ct), &ol1, 1);
+                            ct[15] ^= 0xFF; /* corrupt padding */
+                            _ret = (uint32_t)pBDec(hk, ct, ol1, NULL, iv2, 16, dec, sizeof(dec), &ol2, 1);
+                        PROBE_END();
+                        pBDK(hk);
+                    }
+                    if (pBGP) {
+                        PROBE_BEGIN("p9.crypto.deep.aes_props");
+                            DWORD bl = 0, cb = 0;
+                            NTSTATUS s1 = pBGP(ha, L"BlockLength", (PUCHAR)&bl, sizeof(bl), &cb, 0);
+                            NTSTATUS s2 = pBGP(ha, L"NoSuchPropP9", (PUCHAR)&bl, sizeof(bl), &cb, 0);
+                            _ret = (uint32_t)s1;
+                            snprintf(_extra, sizeof(_extra), "bl=%lu bad=0x%lx", (unsigned long)bl, (unsigned long)(uint32_t)s2);
+                        PROBE_END();
+                    }
+                    pBC(ha, 0);
+                }
+            }
+
+            if (pBO && pBC && pBCH && pBHD && pBFH && pBDH) {
+                static const struct { const char *id; const WCHAR *alg; ULONG dlen; } htests[] = {
+                    { "p9.crypto.deep.hash_md5_abc",    L"MD5",    16 },
+                    { "p9.crypto.deep.hash_sha1_abc",   L"SHA1",   20 },
+                    { "p9.crypto.deep.hash_sha384_abc", L"SHA384", 48 },
+                    { "p9.crypto.deep.hash_sha512_abc", L"SHA512", 64 },
+                };
+                for (size_t i = 0; i < sizeof(htests) / sizeof(htests[0]); i++) {
+                    PROBE_BEGIN(htests[i].id);
+                        void *ha = NULL, *hh = NULL;
+                        unsigned char d[64]; memset(d, 0, sizeof(d));
+                        unsigned char msg[] = "abc";
+                        NTSTATUS st = pBO(&ha, htests[i].alg, NULL, 0);
+                        if (st == 0) st = pBCH(ha, &hh, NULL, 0, NULL, 0, 0);
+                        if (st == 0) st = pBHD(hh, msg, 3, 0);
+                        if (st == 0) st = pBFH(hh, d, htests[i].dlen, 0);
+                        if (hh) pBDH(hh);
+                        if (ha) pBC(ha, 0);
+                        _ret = (uint32_t)st;
+                        snprintf(_extra, sizeof(_extra), "%02x%02x%02x%02x", d[0], d[1], d[2], d[3]);
+                    PROBE_END();
+                }
+            }
+
+            if (pBO && pBC && pPBK) {
+                PROBE_BEGIN("p9.crypto.deep.pbkdf2_sha256");
+                    void *ha = NULL;
+                    unsigned char pw[] = "password", salt[] = "salt", dk[32];
+                    memset(dk, 0, sizeof(dk));
+                    NTSTATUS st = pBO(&ha, L"SHA256", NULL, 8 /* HMAC */);
+                    if (st == 0) st = pPBK(ha, pw, 8, salt, 4, 100, dk, 32, 0);
+                    if (ha) pBC(ha, 0);
+                    _ret = (uint32_t)st;
+                    snprintf(_extra, sizeof(_extra), "%02x%02x%02x%02x", dk[0], dk[1], dk[2], dk[3]);
+                PROBE_END();
+            }
+
+            if (pRng) {
+                PROBE_BEGIN("p9.crypto.deep.genrandom_sys_preferred");
+                    unsigned char r[16]; memset(r, 0, sizeof(r));
+                    _ret = (uint32_t)pRng(NULL, r, 16, 2 /* BCRYPT_USE_SYSTEM_PREFERRED_RNG */);
+                PROBE_END();
+            }
+
+            /* CryptBinaryToStringW / CryptStringToBinaryW */
+            {
+                typedef BOOL (WINAPI *fn_Bin2Str)(const BYTE *, DWORD, DWORD, LPWSTR, DWORD *);
+                typedef BOOL (WINAPI *fn_Str2Bin)(LPCWSTR, DWORD, DWORD, BYTE *, DWORD *, DWORD *, DWORD *);
+                fn_Bin2Str pB2S = (fn_Bin2Str)gpa("crypt32.dll", "CryptBinaryToStringW");
+                fn_Str2Bin pS2B = (fn_Str2Bin)gpa("crypt32.dll", "CryptStringToBinaryW");
+                if (pB2S && pS2B) {
+                    PROBE_BEGIN("p9.crypto.deep.base64_roundtrip");
+                        const BYTE raw[] = "HelloBase64!";
+                        WCHAR b64[64]; DWORD bl = 64;
+                        BOOL ok1 = pB2S(raw, 12, 0x40000001u /* BASE64|NOCRLF */, b64, &bl);
+                        BYTE dec[32]; DWORD dl = 32;
+                        BOOL ok2 = ok1 ? pS2B(b64, 0, 1 /* BASE64 */, dec, &dl, NULL, NULL) : FALSE;
+                        _ret = (ok1 && ok2 && wcscmp(b64, L"SGVsbG9CYXNlNjQh") == 0 && dl == 12 && memcmp(dec, raw, 12) == 0) ? 1 : 0;
+                    PROBE_END();
+
+                    PROBE_BEGIN("p9.crypto.deep.base64_invalid");
+                        BYTE dec[16]; DWORD dl = 16;
+                        _ret = (uint64_t)pS2B(L"!!!NOTBASE64!!!", 0, 1, dec, &dl, NULL, NULL);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p9.crypto.deep.hex_roundtrip");
+                        const BYTE raw[4] = { 0xDE, 0xAD, 0xBE, 0xEF };
+                        WCHAR hex[32]; DWORD hl = 32;
+                        BOOL ok1 = pB2S(raw, 4, 0x4000000cu /* HEXRAW|NOCRLF */, hex, &hl);
+                        BYTE dec[8]; DWORD dl = 8;
+                        BOOL ok2 = ok1 ? pS2B(hex, 0, 0x0cu /* HEXRAW */, dec, &dl, NULL, NULL) : FALSE;
+                        _ret = (ok1 && ok2 && dl == 4 && memcmp(dec, raw, 4) == 0) ? 1 : 0;
+                    PROBE_END();
+                }
+            }
+        }
+    }
+
+    /* === 9.5D: Deep NLS, Clocks, WARP D3D11/D2D1 & MF === */
+    PROBE_BEGIN("p9.nls.deep.codepage_checks");
+        CPINFOEXW ci; memset(&ci, 0, sizeof(ci));
+        BOOL v1 = IsValidCodePage(CP_UTF8);
+        BOOL v2 = IsValidCodePage(1252);
+        BOOL v3 = IsValidCodePage(99999);
+        BOOL c1 = GetCPInfoExW(CP_UTF8, 0, &ci);
+        _ret = (v1 && v2 && !v3 && c1 && ci.MaxCharSize == 4) ? 1 : 0;
+    PROBE_END();
+
+    {
+        typedef BOOL (WINAPI *fn_IsValidLoc)(LPCWSTR);
+        typedef LCID (WINAPI *fn_LocToLCID)(LPCWSTR, DWORD);
+        typedef int  (WINAPI *fn_LCIDToLoc)(LCID, LPWSTR, int, DWORD);
+        typedef int  (WINAPI *fn_NormStr)(int, LPCWSTR, int, LPWSTR, int);
+        typedef BOOL (WINAPI *fn_IsNormStr)(int, LPCWSTR, int);
+        typedef int  (WINAPI *fn_CmpOrd)(LPCWSTR, int, LPCWSTR, int, BOOL);
+        typedef int  (WINAPI *fn_GetNumFmtEx)(LPCWSTR, DWORD, LPCWSTR, const void *, LPWSTR, int);
+
+        fn_IsValidLoc pIVL = (fn_IsValidLoc)gpa("kernel32.dll", "IsValidLocaleName");
+        fn_LocToLCID pL2I = (fn_LocToLCID)gpa("kernel32.dll", "LocaleNameToLCID");
+        fn_LCIDToLoc pI2L = (fn_LCIDToLoc)gpa("kernel32.dll", "LCIDToLocaleName");
+        fn_NormStr pNS = (fn_NormStr)gpa("normaliz.dll", "NormalizeString");
+        fn_IsNormStr pINS = (fn_IsNormStr)gpa("normaliz.dll", "IsNormalizedString");
+        fn_CmpOrd pCO = (fn_CmpOrd)gpa("kernel32.dll", "CompareStringOrdinal");
+        fn_GetNumFmtEx pGNF = (fn_GetNumFmtEx)gpa("kernel32.dll", "GetNumberFormatEx");
+
+        if (pIVL && pL2I && pI2L) {
+            PROBE_BEGIN("p9.nls.deep.locale_lcid_roundtrip");
+                BOOL ok1 = pIVL(L"en-US");
+                BOOL ok2 = pIVL(L"zz-BAD-99");
+                LCID id = pL2I(L"en-US", 0);
+                WCHAR nm[32]; nm[0] = 0;
+                int n = pI2L(0x0409, nm, 32, 0);
+                _ret = (ok1 && !ok2 && id == 0x0409 && n > 0 && wcscmp(nm, L"en-US") == 0) ? 1 : 0;
+            PROBE_END();
+        }
+
+        PROBE_BEGIN("p9.nls.deep.getstringtypew_ctype1");
+            WORD ct[5] = {0};
+            BOOL ok = GetStringTypeW(CT_CTYPE1, L"Aa1 !", 5, ct);
+            _ret = (ok && (ct[0] & C1_UPPER) && (ct[1] & C1_LOWER) && (ct[2] & C1_DIGIT) &&
+                    (ct[3] & C1_SPACE) && (ct[4] & C1_PUNCT)) ? 1 : 0;
+        PROBE_END();
+
+        if (pNS && pINS) {
+            PROBE_BEGIN("p9.nls.deep.unicode_nfc_nfd");
+                const WCHAR decomp[2] = { L'e', 0x0301u };
+                const WCHAR comp[1] = { 0x00E9u };
+                WCHAR outC[8], outD[8]; memset(outC, 0, sizeof(outC)); memset(outD, 0, sizeof(outD));
+                int nc = pNS(1 /* NormalizationC */, decomp, 2, outC, 8);
+                int nd = pNS(2 /* NormalizationD */, comp, 1, outD, 8);
+                BOOL ic = pINS(1, comp, 1);
+                BOOL id = pINS(1, decomp, 2);
+                _ret = (nc == 1 && outC[0] == 0x00E9u && nd == 2 && outD[0] == L'e' && outD[1] == 0x0301u && ic && !id) ? 1 : 0;
+            PROBE_END();
+        }
+
+        if (pCO) {
+            PROBE_BEGIN("p9.nls.deep.compare_ordinal");
+                int r1 = pCO(L"Abc", 3, L"abc", 3, FALSE);
+                int r2 = pCO(L"Abc", 3, L"abc", 3, TRUE);
+                _ret = (r1 == 1 /* LESS */ && r2 == 2 /* EQUAL */) ? 1 : 0;
+            PROBE_END();
+        }
+
+        if (pGNF) {
+            PROBE_BEGIN("p9.nls.deep.getnumberformatex_en_us");
+                WCHAR out[32]; out[0] = 0;
+                int n = pGNF(L"en-US", 0, L"1234567.89", NULL, out, 32);
+                _ret = (n > 0 && wcscmp(out, L"1,234,567.89") == 0) ? 1 : 0;
+            PROBE_END();
+        }
+    }
+
+    /* Deep Clocks */
+    PROBE_BEGIN("p9.clk.deep.compare_filetime");
+        FILETIME f1 = { 100, 1 }, f2 = { 200, 1 };
+        int c1 = CompareFileTime(&f1, &f2);
+        int c2 = CompareFileTime(&f1, &f1);
+        int c3 = CompareFileTime(&f2, &f1);
+        _ret = (c1 == -1 && c2 == 0 && c3 == 1) ? 1 : 0;
+    PROBE_END();
+
+    PROBE_BEGIN("p9.clk.deep.gettickcount64_monotonic");
+        typedef ULONGLONG (WINAPI *fn_GTC64)(void);
+        fn_GTC64 pG64 = (fn_GTC64)gpa("kernel32.dll", "GetTickCount64");
+        ULONGLONG t1 = pG64 ? pG64() : 0;
+        ULONGLONG t2 = pG64 ? pG64() : 0;
+        _ret = (pG64 && t2 >= t1) ? 1 : 0;
+    PROBE_END();
+
+    PROBE_BEGIN("p9.clk.deep.precise_filetime_post_epoch");
+        typedef void (WINAPI *fn_GSTPFT)(LPFILETIME);
+        fn_GSTPFT pPrec = (fn_GSTPFT)gpa("kernel32.dll", "GetSystemTimePreciseAsFileTime");
+        FILETIME ft = {0, 0};
+        if (pPrec) pPrec(&ft);
+        ULARGE_INTEGER u; u.LowPart = ft.dwLowDateTime; u.HighPart = ft.dwHighDateTime;
+        _ret = (pPrec && u.QuadPart > 116444736000000000ULL) ? 1 : 0;
+    PROBE_END();
+
+    {
+        typedef struct { SHORT Year, Month, Day, Hour, Minute, Second, Milliseconds, Weekday; } P9_TFIELDS;
+        typedef void    (NTAPI *fn_T2TF)(PLARGE_INTEGER, P9_TFIELDS *);
+        typedef BOOLEAN (NTAPI *fn_TF2T)(P9_TFIELDS *, PLARGE_INTEGER);
+        fn_T2TF pT2TF = (fn_T2TF)gpa("ntdll.dll", "RtlTimeToTimeFields");
+        fn_TF2T pTF2T = (fn_TF2T)gpa("ntdll.dll", "RtlTimeFieldsToTime");
+        if (pT2TF && pTF2T) {
+            PROBE_BEGIN("p9.clk.deep.rtl_timefields_roundtrip");
+                P9_TFIELDS in = { 2025, 12, 31, 23, 59, 58, 123, 0 }, out = {0};
+                LARGE_INTEGER li = {0};
+                BOOLEAN b1 = pTF2T(&in, &li);
+                if (b1) pT2TF(&li, &out);
+                P9_TFIELDS bad = { 2025, 13, 1, 0, 0, 0, 0, 0 };
+                LARGE_INTEGER li2 = {0};
+                BOOLEAN b2 = pTF2T(&bad, &li2);
+                _ret = (b1 && !b2 && out.Year == 2025 && out.Month == 12 && out.Day == 31 &&
+                        out.Hour == 23 && out.Milliseconds == 123 && out.Weekday == 3) ? 1 : 0;
+            PROBE_END();
+        }
+    }
+
+    /* Deep WARP D3D11 states & D2D1 factory */
+    {
+        typedef HRESULT (WINAPI *fn_D3D11)(void *, UINT, HMODULE, UINT, const UINT *, UINT, UINT, void **, UINT *, void **);
+        typedef ULONG   (WINAPI *fn_Rel)(void *);
+        typedef HRESULT (WINAPI *fn_CreState)(void *, const void *, void **);
+        typedef HRESULT (WINAPI *fn_CreDefCtx)(void *, UINT, void **);
+        typedef HRESULT (WINAPI *fn_GetRem)(void *);
+        typedef UINT    (WINAPI *fn_GetU)(void *);
+
+        fn_D3D11 pD3D = (fn_D3D11)gpa("d3d11.dll", "D3D11CreateDevice");
+        if (pD3D) {
+            void *dev = NULL, *ctx = NULL; UINT fl = 0;
+            if (pD3D(NULL, 5 /* WARP */, NULL, 0, NULL, 0, 7, &dev, &fl, &ctx) == 0 && dev && ctx) {
+                void **dvt = *(void ***)dev;
+                PROBE_BEGIN("p9.warp.deep.d3d11_sampler_valid_and_bad");
+                    struct { UINT Filter, U, V, W; FLOAT MipBias; UINT MaxAniso, Cmp; FLOAT Border[4]; FLOAT MinL, MaxL; } sd;
+                    memset(&sd, 0, sizeof(sd));
+                    sd.Filter = 0x15; /* MIN_MAG_MIP_LINEAR */
+                    sd.U = sd.V = sd.W = 3; /* CLAMP */
+                    sd.MaxAniso = 1; sd.Cmp = 1; sd.MaxL = 1000.0f;
+                    void *ss = NULL, *sb = NULL;
+                    HRESULT h1 = ((fn_CreState)dvt[23])(dev, &sd, &ss);
+                    sd.U = 99; /* bad address mode */
+                    HRESULT h2 = ((fn_CreState)dvt[23])(dev, &sd, &sb);
+                    if (ss) ((fn_Rel)(*(void ***)ss)[2])(ss);
+                    if (sb) ((fn_Rel)(*(void ***)sb)[2])(sb);
+                    _ret = (uint32_t)h1;
+                    snprintf(_extra, sizeof(_extra), "bad=0x%lx", (unsigned long)(uint32_t)h2);
+                PROBE_END();
+
+                PROBE_BEGIN("p9.warp.deep.d3d11_rasterizer_valid_and_bad");
+                    struct { UINT Fill, Cull; BOOL CCW; INT DB; FLOAT DBC, SSDB; BOOL DC, SC, MS, AAL; } rd;
+                    memset(&rd, 0, sizeof(rd));
+                    rd.Fill = 3 /* SOLID */; rd.Cull = 3 /* BACK */; rd.DC = TRUE;
+                    void *rs = NULL, *rb = NULL;
+                    HRESULT h1 = ((fn_CreState)dvt[22])(dev, &rd, &rs);
+                    rd.Cull = 99;
+                    HRESULT h2 = ((fn_CreState)dvt[22])(dev, &rd, &rb);
+                    if (rs) ((fn_Rel)(*(void ***)rs)[2])(rs);
+                    if (rb) ((fn_Rel)(*(void ***)rb)[2])(rb);
+                    _ret = (uint32_t)h1;
+                    snprintf(_extra, sizeof(_extra), "bad=0x%lx", (unsigned long)(uint32_t)h2);
+                PROBE_END();
+
+                PROBE_BEGIN("p9.warp.deep.d3d11_query_and_deferred_ctx");
+                    struct { UINT Query, Misc; } qd = { 0 /* EVENT */, 0 };
+                    void *q = NULL, *dc = NULL;
+                    HRESULT h1 = ((fn_CreState)dvt[24])(dev, &qd, &q);
+                    HRESULT h2 = ((fn_CreDefCtx)dvt[27])(dev, 0, &dc);
+                    HRESULT hrem = ((fn_GetRem)dvt[39])(dev);
+                    UINT gfl = ((fn_GetU)dvt[37])(dev);
+                    if (q) ((fn_Rel)(*(void ***)q)[2])(q);
+                    if (dc) ((fn_Rel)(*(void ***)dc)[2])(dc);
+                    _ret = (h1 == 0 && h2 == 0 && hrem == 0 && gfl == fl) ? 1 : 0;
+                PROBE_END();
+
+                ((fn_Rel)(*(void ***)ctx)[2])(ctx);
+                ((fn_Rel)dvt[2])(dev);
+            }
+        }
+
+        /* D2D1CreateFactory + CreateRectangleGeometry */
+        {
+            typedef HRESULT (WINAPI *fn_D2D1Cre)(UINT, const GUID *, const void *, void **);
+            typedef HRESULT (WINAPI *fn_CreRectGeo)(void *, const float *, void **);
+            static const GUID iid_d2d1 = { 0x06152247, 0x6f50, 0x465a, { 0x92, 0x45, 0x11, 0x8b, 0xfd, 0x3b, 0x60, 0x07 } };
+            fn_D2D1Cre pD2D = (fn_D2D1Cre)gpa("d2d1.dll", "D2D1CreateFactory");
+            if (pD2D) {
+                void *fac = NULL;
+                PROBE_BEGIN("p9.warp.deep.d2d1_factory_and_rect_geo");
+                    HRESULT h1 = pD2D(0 /* SINGLE_THREADED */, &iid_d2d1, NULL, &fac);
+                    void *geo = NULL;
+                    const float rc[4] = { 0.0f, 0.0f, 100.0f, 50.0f };
+                    /* ID2D1Factory::CreateRectangleGeometry is vtbl[5] */
+                    HRESULT h2 = (h1 == 0 && fac) ? ((fn_CreRectGeo)(*(void ***)fac)[5])(fac, rc, &geo) : h1;
+                    if (geo) ((fn_Rel)(*(void ***)geo)[2])(geo);
+                    if (fac) ((fn_Rel)(*(void ***)fac)[2])(fac);
+                    _ret = (uint32_t)(h1 | h2);
+                PROBE_END();
+            }
+        }
+    }
+
+    /* Deep MF Attributes & Aligned Buffer & Collection */
+    {
+        typedef HRESULT (WINAPI *fn_MFS)(ULONG, DWORD);
+        typedef HRESULT (WINAPI *fn_MFShut)(void);
+        typedef HRESULT (WINAPI *fn_MFCreAttr)(void **, UINT32);
+        typedef HRESULT (WINAPI *fn_MFCreAlBuf)(DWORD, DWORD, void **);
+        typedef HRESULT (WINAPI *fn_MFCreCol)(void **);
+        typedef ULONG   (WINAPI *fn_Rel)(void *);
+        typedef HRESULT (WINAPI *fn_SetU32)(void *, const GUID *, UINT32);
+        typedef HRESULT (WINAPI *fn_GetU32)(void *, const GUID *, UINT32 *);
+        typedef HRESULT (WINAPI *fn_SetStr)(void *, const GUID *, LPCWSTR);
+        typedef HRESULT (WINAPI *fn_GetStr)(void *, const GUID *, LPWSTR, UINT32, UINT32 *);
+        typedef HRESULT (WINAPI *fn_DelAll)(void *);
+        typedef HRESULT (WINAPI *fn_Cnt)(void *, UINT32 *);
+        typedef HRESULT (WINAPI *fn_Lock)(void *, BYTE **, DWORD *, DWORD *);
+        typedef HRESULT (WINAPI *fn_Unlock)(void *);
+        typedef HRESULT (WINAPI *fn_ColCnt)(void *, DWORD *);
+        typedef HRESULT (WINAPI *fn_ColAdd)(void *, void *);
+        typedef HRESULT (WINAPI *fn_ColRem)(void *, DWORD, void **);
+
+        fn_MFS pMFS = (fn_MFS)gpa("mfplat.dll", "MFStartup");
+        fn_MFShut pMFShut = (fn_MFShut)gpa("mfplat.dll", "MFShutdown");
+        fn_MFCreAttr pCA = (fn_MFCreAttr)gpa("mfplat.dll", "MFCreateAttributes");
+        fn_MFCreAlBuf pCAB = (fn_MFCreAlBuf)gpa("mfplat.dll", "MFCreateAlignedMemoryBuffer");
+        fn_MFCreCol pCC = (fn_MFCreCol)gpa("mfplat.dll", "MFCreateCollection");
+
+        if (pMFS && pMFShut && pMFS(0x00020070u, 0) == 0) {
+            if (pCA) {
+                static const GUID k1 = { 0x11111111, 0x2222, 0x3333, { 0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb } };
+                static const GUID k2 = { 0x22222222, 0x2222, 0x3333, { 0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb } };
+                PROBE_BEGIN("p9.media.deep.mf_attributes_crud");
+                    void *a = NULL;
+                    HRESULT hr = pCA(&a, 4);
+                    int ok = 0;
+                    if (hr == 0 && a) {
+                        void **vt = *(void ***)a;
+                        ((fn_SetU32)vt[21])(a, &k1, 0x12345678u);
+                        ((fn_SetStr)vt[25])(a, &k2, L"AttrVal9");
+                        UINT32 v = 0, c1 = 0, c2 = 99, sl = 0; WCHAR s[32]; s[0] = 0;
+                        ((fn_GetU32)vt[7])(a, &k1, &v);
+                        ((fn_GetStr)vt[12])(a, &k2, s, 32, &sl);
+                        ((fn_Cnt)vt[30])(a, &c1);
+                        ((fn_DelAll)vt[20])(a);
+                        ((fn_Cnt)vt[30])(a, &c2);
+                        ok = (v == 0x12345678u && wcscmp(s, L"AttrVal9") == 0 && c1 == 2 && c2 == 0) ? 1 : 0;
+                        ((fn_Rel)vt[2])(a);
+                    }
+                    _ret = (uint32_t)hr;
+                    snprintf(_extra, sizeof(_extra), "ok=%d", ok);
+                PROBE_END();
+            }
+            if (pCAB) {
+                PROBE_BEGIN("p9.media.deep.mf_aligned_buffer_16");
+                    void *b = NULL;
+                    HRESULT hr = pCAB(128, 15 /* MF_16_BYTE_ALIGNMENT */, &b);
+                    int aligned = 0;
+                    if (hr == 0 && b) {
+                        void **vt = *(void ***)b;
+                        BYTE *p = NULL; DWORD mx = 0, cur = 0;
+                        if (((fn_Lock)vt[3])(b, &p, &mx, &cur) == 0 && p) {
+                            aligned = (((uintptr_t)p & 15u) == 0) ? 1 : 0;
+                            ((fn_Unlock)vt[4])(b);
+                        }
+                        ((fn_Rel)vt[2])(b);
+                    }
+                    _ret = (uint32_t)hr;
+                    snprintf(_extra, sizeof(_extra), "al=%d", aligned);
+                PROBE_END();
+            }
+            if (pCC && pCA) {
+                PROBE_BEGIN("p9.media.deep.mf_collection_add_remove");
+                    void *col = NULL, *item = NULL;
+                    HRESULT hr = pCC(&col);
+                    if (hr == 0) hr = pCA(&item, 1);
+                    DWORD c1 = 0, c2 = 99;
+                    if (hr == 0 && col && item) {
+                        void **cvt = *(void ***)col;
+                        ((fn_ColAdd)cvt[5])(col, item);
+                        ((fn_ColCnt)cvt[3])(col, &c1);
+                        void *rm = NULL;
+                        ((fn_ColRem)cvt[6])(col, 0, &rm);
+                        if (rm) ((fn_Rel)(*(void ***)rm)[2])(rm);
+                        ((fn_ColCnt)cvt[3])(col, &c2);
+                    }
+                    if (item) ((fn_Rel)(*(void ***)item)[2])(item);
+                    if (col) ((fn_Rel)(*(void ***)col)[2])(col);
+                    _ret = (uint32_t)hr;
+                    snprintf(_extra, sizeof(_extra), "c=%lu->%lu", (unsigned long)c1, (unsigned long)c2);
+                PROBE_END();
+            }
+            pMFShut();
+        }
+    }
+}
+
+/* ---------- Section 9.6: Compact Table-Driven Matrices (DPI, GDI, NLS, CNG, WARP, Net) ---------- */
+
+static void probe_pass9_tables(void)
+{
+    /* 1. AdjustWindowRectExForDpi matrix (6 styles x 4 DPIs = 24 probes) */
+    {
+        typedef BOOL (WINAPI *fn_AdjDpi)(LPRECT, DWORD, BOOL, DWORD, UINT);
+        fn_AdjDpi pAdj = (fn_AdjDpi)gpa("user32.dll", "AdjustWindowRectExForDpi");
+        if (pAdj) {
+            static const struct { const char *tag; DWORD st; DWORD ex; } styles[] = {
+                { "ovl",   WS_OVERLAPPEDWINDOW, 0 },
+                { "pop",   WS_POPUP, 0 },
+                { "popb",  WS_POPUP | WS_BORDER, 0 },
+                { "cap",   WS_CAPTION | WS_SYSMENU, 0 },
+                { "thick", WS_THICKFRAME, 0 },
+                { "tool",  WS_OVERLAPPEDWINDOW, WS_EX_TOOLWINDOW },
+            };
+            static const UINT dpis[4] = { 96, 120, 144, 192 };
+            for (size_t i = 0; i < sizeof(styles) / sizeof(styles[0]); i++) {
+                for (size_t j = 0; j < 4; j++) {
+                    char id[64];
+                    snprintf(id, sizeof(id), "p9.gui.dpi.mat.%s_%u", styles[i].tag, dpis[j]);
+                    PROBE_BEGIN(id);
+                        RECT r = { 0, 0, 200, 100 };
+                        _ret = (uint64_t)pAdj(&r, styles[i].st, FALSE, styles[i].ex, dpis[j]);
+                        snprintf(_extra, sizeof(_extra), "w=%ld h=%ld",
+                                 (long)(r.right - r.left), (long)(r.bottom - r.top));
+                    PROBE_END();
+                }
+            }
+        }
+    }
+
+    /* 2. GDI GetStockObject(0..19) object-type matrix (20 probes) */
+    for (int idx = 0; idx < 20; idx++) {
+        char id[64];
+        snprintf(id, sizeof(id), "p9.gdi.stock.idx_%02d", idx);
+        PROBE_BEGIN(id);
+            HGDIOBJ o = GetStockObject(idx);
+            DWORD ty = o ? GetObjectType(o) : 0;
+            _ret = (o != NULL) ? 1 : 0;
+            snprintf(_extra, sizeof(_extra), "ty=%lu", (unsigned long)ty);
+        PROBE_END();
+    }
+
+    /* 3. NLS GetLocaleInfoEx(en-US) + LocaleNameToLCID matrix (24 probes) */
+    {
+        typedef int  (WINAPI *fn_GLIE)(LPCWSTR, LCTYPE, LPWSTR, int);
+        typedef LCID (WINAPI *fn_L2I)(LPCWSTR, DWORD);
+        fn_GLIE pGLIE = (fn_GLIE)gpa("kernel32.dll", "GetLocaleInfoEx");
+        fn_L2I  pL2I  = (fn_L2I)gpa("kernel32.dll", "LocaleNameToLCID");
+        if (pGLIE) {
+            static const struct { const char *tag; LCTYPE lc; const WCHAR *expect; } items[] = {
+                { "slang",     LOCALE_SISO639LANGNAME,  L"en" },
+                { "sctry",     LOCALE_SISO3166CTRYNAME, L"US" },
+                { "sdec",      LOCALE_SDECIMAL,         L"." },
+                { "sthou",     LOCALE_STHOUSAND,        L"," },
+                { "slist",     LOCALE_SLIST,            L"," },
+                { "scur",      LOCALE_SCURRENCY,        L"$" },
+                { "sintlcur",  LOCALE_SINTLSYMBOL,      L"USD" },
+                { "spos",      LOCALE_SPOSITIVESIGN,    L"" },
+                { "sneg",      LOCALE_SNEGATIVESIGN,    L"-" },
+                { "s1159",     LOCALE_S1159,            L"AM" },
+                { "s2359",     LOCALE_S2359,            L"PM" },
+                { "sdate",     LOCALE_SDATE,            L"/" },
+            };
+            for (size_t i = 0; i < sizeof(items) / sizeof(items[0]); i++) {
+                char id[64];
+                snprintf(id, sizeof(id), "p9.nls.loc.en_us_%s", items[i].tag);
+                PROBE_BEGIN(id);
+                    WCHAR b[32]; b[0] = 0;
+                    int n = pGLIE(L"en-US", items[i].lc, b, 32);
+                    _ret = (n > 0) ? 1 : 0;
+                    snprintf(_extra, sizeof(_extra), "eq=%d", wcscmp(b, items[i].expect) == 0 ? 1 : 0);
+                PROBE_END();
+            }
+        }
+        if (pL2I) {
+            static const struct { const char *tag; const WCHAR *loc; } locs[] = {
+                { "inv",   L"" },
+                { "en_us", L"en-US" },
+                { "en_gb", L"en-GB" },
+                { "de_de", L"de-DE" },
+                { "fr_fr", L"fr-FR" },
+                { "ja_jp", L"ja-JP" },
+                { "zh_cn", L"zh-CN" },
+                { "ko_kr", L"ko-KR" },
+                { "es_es", L"es-ES" },
+                { "pt_br", L"pt-BR" },
+                { "ru_ru", L"ru-RU" },
+                { "ar_sa", L"ar-SA" },
+            };
+            for (size_t i = 0; i < sizeof(locs) / sizeof(locs[0]); i++) {
+                char id[64];
+                snprintf(id, sizeof(id), "p9.nls.loc.lcid_%s", locs[i].tag);
+                PROBE_BEGIN(id);
+                    _ret = (uint64_t)pL2I(locs[i].loc, 0);
+                PROBE_END();
+            }
+        }
+    }
+
+    /* 4. NLS Codepage matrix (18 probes) */
+    {
+        static const UINT cps[18] = {
+            65001, 1250, 1251, 1252, 1253, 1254, 1255, 1256, 1257, 1258,
+            437, 850, 932, 936, 949, 950, 20127, 28591
+        };
+        for (size_t i = 0; i < 18; i++) {
+            char id[64];
+            snprintf(id, sizeof(id), "p9.nls.cp.info_%u", cps[i]);
+            PROBE_BEGIN(id);
+                CPINFOEXW ci; memset(&ci, 0, sizeof(ci));
+                BOOL v = IsValidCodePage(cps[i]);
+                BOOL c = GetCPInfoExW(cps[i], 0, &ci);
+                _ret = (v && c) ? 1 : 0;
+                snprintf(_extra, sizeof(_extra), "max=%u", ci.MaxCharSize);
+            PROBE_END();
+        }
+    }
+
+    /* 5. BCrypt CNG Algorithm & Property matrix (24 probes) */
+    {
+        typedef NTSTATUS (WINAPI *fn_BO)(void **, LPCWSTR, LPCWSTR, ULONG);
+        typedef NTSTATUS (WINAPI *fn_BC)(void *, ULONG);
+        typedef NTSTATUS (WINAPI *fn_BGP)(void *, LPCWSTR, PUCHAR, ULONG, ULONG *, ULONG);
+        fn_BO pBO = (fn_BO)gpa("bcrypt.dll", "BCryptOpenAlgorithmProvider");
+        fn_BC pBC = (fn_BC)gpa("bcrypt.dll", "BCryptCloseAlgorithmProvider");
+        fn_BGP pBGP = (fn_BGP)gpa("bcrypt.dll", "BCryptGetProperty");
+        if (pBO && pBC && pBGP) {
+            static const struct { const char *tag; const WCHAR *alg; const WCHAR *prop; } algs[] = {
+                { "aes_blk",    L"AES",        L"BlockLength" },
+                { "3des_blk",   L"3DES",       L"BlockLength" },
+                { "md5_len",    L"MD5",        L"HashDigestLength" },
+                { "sha1_len",   L"SHA1",       L"HashDigestLength" },
+                { "sha256_len", L"SHA256",     L"HashDigestLength" },
+                { "sha384_len", L"SHA384",     L"HashDigestLength" },
+                { "sha512_len", L"SHA512",     L"HashDigestLength" },
+                { "rsa_open",   L"RSA",        L"ObjectLength" },
+                { "ecdsa256",   L"ECDSA_P256", L"ObjectLength" },
+                { "ecdsa384",   L"ECDSA_P384", L"ObjectLength" },
+                { "ecdh256",    L"ECDH_P256",  L"ObjectLength" },
+                { "ecdh384",    L"ECDH_P384",  L"ObjectLength" },
+                { "rng_open",   L"RNG",        L"ObjectLength" },
+                { "pbkdf2",     L"PBKDF2",     L"ObjectLength" },
+            };
+            for (size_t i = 0; i < sizeof(algs) / sizeof(algs[0]); i++) {
+                char id[64];
+                snprintf(id, sizeof(id), "p9.crypto.alg.%s", algs[i].tag);
+                PROBE_BEGIN(id);
+                    void *ha = NULL; DWORD val = 0, cb = 0;
+                    NTSTATUS s1 = pBO(&ha, algs[i].alg, NULL, 0);
+                    NTSTATUS s2 = (s1 == 0 && ha) ? pBGP(ha, algs[i].prop, (PUCHAR)&val, sizeof(val), &cb, 0) : s1;
+                    if (ha) pBC(ha, 0);
+                    _ret = (uint32_t)s1;
+                    if (wcscmp(algs[i].prop, L"ObjectLength") == 0)
+                        snprintf(_extra, sizeof(_extra), "p=0x%lx", (unsigned long)(uint32_t)s2);
+                    else
+                        snprintf(_extra, sizeof(_extra), "v=%lu", (unsigned long)val);
+                PROBE_END();
+            }
+            /* Negative CNG probes (6) */
+            static const struct { const char *tag; const WCHAR *alg; ULONG flags; } negs[] = {
+                { "unknown_alg",    L"NO_SUCH_ALG_P9", 0 },
+                { "empty_alg",      L"",               0 },
+                { "null_alg",       NULL,              0 },
+                { "bad_flags",      L"SHA256",         0x80000000u },
+                { "hmac_on_aes",    L"AES",            8 },
+                { "bad_provider",   L"SHA256",         0 },
+            };
+            for (size_t i = 0; i < sizeof(negs) / sizeof(negs[0]); i++) {
+                char id[64];
+                snprintf(id, sizeof(id), "p9.crypto.alg.neg_%s", negs[i].tag);
+                PROBE_BEGIN(id);
+                    void *ha = NULL;
+                    LPCWSTR prov = (i == 5) ? L"NoSuchProviderP9" : NULL;
+                    _ret = (uint32_t)pBO(&ha, negs[i].alg, prov, negs[i].flags);
+                    if (ha) pBC(ha, 0);
+                PROBE_END();
+            }
+        }
+    }
+
+    /* 6. WARP D3D11 CheckFormatSupport matrix (24 core DXGI formats) */
+    {
+        typedef HRESULT (WINAPI *fn_D3D11)(void *, UINT, HMODULE, UINT, const UINT *, UINT, UINT, void **, UINT *, void **);
+        typedef HRESULT (WINAPI *fn_CheckFmt)(void *, UINT, UINT *);
+        typedef ULONG   (WINAPI *fn_Rel)(void *);
+        fn_D3D11 pD3D = (fn_D3D11)gpa("d3d11.dll", "D3D11CreateDevice");
+        if (pD3D) {
+            void *dev = NULL, *ctx = NULL; UINT fl = 0;
+            if (pD3D(NULL, 5 /* WARP */, NULL, 0, NULL, 0, 7, &dev, &fl, &ctx) == 0 && dev && ctx) {
+                void **dvt = *(void ***)dev;
+                static const struct { const char *tag; UINT fmt; UINT req_bits; } fmts[24] = {
+                    { "r32g32b32a32_f", 2,  0x04220u }, /* TEX2D|SAMPLE|RT */
+                    { "r16g16b16a16_f", 10, 0x04220u },
+                    { "r32g32_f",       16, 0x04220u },
+                    { "r10g10b10a2_un", 24, 0x04220u },
+                    { "r11g11b10_f",    26, 0x04220u },
+                    { "r8g8b8a8_un",    28, 0x04220u },
+                    { "r8g8b8a8_srgb",  29, 0x04220u },
+                    { "r16g16_un",      35, 0x04220u },
+                    { "d32_f",          40, 0x10020u }, /* TEX2D|DS */
+                    { "r32_f",          41, 0x04220u },
+                    { "d24_un_s8",      45, 0x10020u },
+                    { "r8g8_un",        49, 0x04220u },
+                    { "r16_f",          54, 0x04220u },
+                    { "d16_un",         55, 0x10020u },
+                    { "r8_un",          61, 0x04220u },
+                    { "a8_un",          65, 0x04220u },
+                    { "bc1_un",         71, 0x00220u }, /* TEX2D|SAMPLE */
+                    { "bc2_un",         74, 0x00220u },
+                    { "bc3_un",         77, 0x00220u },
+                    { "bc4_un",         80, 0x00220u },
+                    { "bc5_un",         83, 0x00220u },
+                    { "b8g8r8a8_un",    87, 0x04220u },
+                    { "bc6h_uf16",      95, 0x00220u },
+                    { "bc7_un",         98, 0x00220u },
+                };
+                for (size_t i = 0; i < 24; i++) {
+                    char id[64];
+                    snprintf(id, sizeof(id), "p9.warp.fmt.%s", fmts[i].tag);
+                    PROBE_BEGIN(id);
+                        UINT sup = 0;
+                        _ret = (uint32_t)((fn_CheckFmt)dvt[29])(dev, fmts[i].fmt, &sup);
+                        snprintf(_extra, sizeof(_extra), "req=%d", ((sup & fmts[i].req_bits) == fmts[i].req_bits) ? 1 : 0);
+                    PROBE_END();
+                }
+                ((fn_Rel)(*(void ***)ctx)[2])(ctx);
+                ((fn_Rel)dvt[2])(dev);
+            }
+        }
+    }
+
+    /* 7. Winsock setsockopt / getsockopt matrix (16 probes) */
+    {
+        typedef int (WINAPI *fn_WS)(WORD, void *);
+        typedef int (WINAPI *fn_WC)(void);
+        typedef int (WINAPI *fn_WG)(void);
+        typedef P9_SOCKET (WINAPI *fn_Sock)(int, int, int, void *, DWORD, DWORD);
+        typedef int (WINAPI *fn_SSO)(P9_SOCKET, int, int, const char *, int);
+        typedef int (WINAPI *fn_GSO)(P9_SOCKET, int, int, char *, int *);
+        typedef int (WINAPI *fn_Cls)(P9_SOCKET);
+
+        fn_WS pWS = (fn_WS)gpa("ws2_32.dll", "WSAStartup");
+        fn_WC pWC = (fn_WC)gpa("ws2_32.dll", "WSACleanup");
+        fn_WG pWG = (fn_WG)gpa("ws2_32.dll", "WSAGetLastError");
+        fn_Sock pSock = (fn_Sock)gpa("ws2_32.dll", "WSASocketW");
+        fn_SSO pSSO = (fn_SSO)gpa("ws2_32.dll", "setsockopt");
+        fn_GSO pGSO = (fn_GSO)gpa("ws2_32.dll", "getsockopt");
+        fn_Cls pCls = (fn_Cls)gpa("ws2_32.dll", "closesocket");
+        unsigned char wd[512];
+        if (pWS && pWS(0x0202, wd) == 0 && pSock && pSSO && pGSO && pCls) {
+            P9_SOCKET stcp = pSock(2, 1, 6, NULL, 0, 0);
+            P9_SOCKET sudp = pSock(2, 2, 17, NULL, 0, 0);
+            if (stcp != P9_INVALID_SOCKET && sudp != P9_INVALID_SOCKET) {
+                static const struct { const char *tag; int is_udp; int lvl; int opt; int val; } opts[] = {
+                    { "tcp_reuseaddr",  0, 0xFFFF, 0x0004, 1 },
+                    { "tcp_keepalive",  0, 0xFFFF, 0x0008, 1 },
+                    { "tcp_sndbuf",     0, 0xFFFF, 0x1001, 32768 },
+                    { "tcp_rcvbuf",     0, 0xFFFF, 0x1002, 32768 },
+                    { "tcp_sndtimeo",   0, 0xFFFF, 0x1005, 500 },
+                    { "tcp_rcvtimeo",   0, 0xFFFF, 0x1006, 500 },
+                    { "tcp_nodelay",    0, 6,      1,      1 },
+                    { "tcp_ip_ttl",     0, 0,      4,      64 },
+                    { "udp_broadcast",  1, 0xFFFF, 0x0020, 1 },
+                    { "tcp_broadcast",  0, 0xFFFF, 0x0020, 1 }, /* invalid on TCP -> WSAENOPROTOOPT */
+                    { "bad_level",      0, 9999,   1,      1 },
+                    { "bad_opt",        0, 0xFFFF, 0x7FFF, 1 },
+                };
+                for (size_t i = 0; i < sizeof(opts) / sizeof(opts[0]); i++) {
+                    char id[64];
+                    snprintf(id, sizeof(id), "p9.net.opt.%s", opts[i].tag);
+                    PROBE_BEGIN(id);
+                        P9_SOCKET s = opts[i].is_udp ? sudp : stcp;
+                        int v = opts[i].val;
+                        int rc = pSSO(s, opts[i].lvl, opts[i].opt, (const char *)&v, sizeof(v));
+                        int err = (rc < 0 && pWG) ? pWG() : 0;
+                        _ret = (uint32_t)rc;
+                        snprintf(_extra, sizeof(_extra), "wsa=%d", err);
+                    PROBE_END();
+                }
+
+                PROBE_BEGIN("p9.net.opt.tcp_linger");
+                    struct { unsigned short onoff, linger; } lg = { 1, 5 }, out = { 0, 0 };
+                    int ol = sizeof(out);
+                    int r1 = pSSO(stcp, 0xFFFF, 0x0080 /* SO_LINGER */, (const char *)&lg, sizeof(lg));
+                    int r2 = pGSO(stcp, 0xFFFF, 0x0080, (char *)&out, &ol);
+                    _ret = (r1 == 0 && r2 == 0 && out.onoff != 0 && out.linger == 5) ? 1 : 0;
+                PROBE_END();
+
+                PROBE_BEGIN("p9.net.opt.small_optlen");
+                    int v = 1;
+                    int rc = pSSO(stcp, 0xFFFF, 0x0004, (const char *)&v, 1);
+                    int err = (rc < 0 && pWG) ? pWG() : 0;
+                    _ret = (uint32_t)rc;
+                    snprintf(_extra, sizeof(_extra), "wsa=%d", err);
+                PROBE_END();
+
+                PROBE_BEGIN("p9.net.opt.null_optval");
+                    int rc = pSSO(stcp, 0xFFFF, 0x0004, NULL, 4);
+                    int err = (rc < 0 && pWG) ? pWG() : 0;
+                    _ret = (uint32_t)rc;
+                    snprintf(_extra, sizeof(_extra), "wsa=%d", err);
+                PROBE_END();
+
+                PROBE_BEGIN("p9.net.opt.getsockopt_acceptconn");
+                    int v = 99, vl = sizeof(v);
+                    int rc = pGSO(stcp, 0xFFFF, 0x0002 /* SO_ACCEPTCONN */, (char *)&v, &vl);
+                    _ret = (rc == 0 && v == 0) ? 1 : 0;
+                PROBE_END();
+            }
+            if (stcp != P9_INVALID_SOCKET) pCls(stcp);
+            if (sudp != P9_INVALID_SOCKET) pCls(sudp);
+            if (pWC) pWC();
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     int child_rc = p7_run_child_mode(argc, argv);
@@ -15340,6 +20485,12 @@ int main(int argc, char **argv)
     probe_pass8_surface();
     probe_pass8_proc_sync_sec();
     probe_pass8_fs_reg();
+    probe_pass9_gui_gdi();
+    probe_pass9_com_seh();
+    probe_pass9_net_crypto();
+    probe_pass9_nls_warp_media();
+    probe_pass9_deep_matrices();
+    probe_pass9_tables();
 
     DeleteFileW(g_tmp_file);
     return 0;
