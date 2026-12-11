@@ -342,7 +342,7 @@ struct lv_col { std::u16string text; int fmt = 0, cx = 0, sub = 0, image = -1; }
 struct listview : tt::ctl_base {
     HWND hwnd, header = nullptr;
     DWORD ex = 0;
-    bool unicode_notify = true, focused = false, redraw = true, in_scroll = false, dragging = false, scroll_dirty = false;
+    bool unicode_notify = true, focused = false, redraw = true, in_scroll = false, dragging = false, scroll_dirty = false, ending_edit = false;
     std::vector<lv_item> items;
     int od_count = 0;                  /* LVS_OWNERDATA: the item count */
     std::vector<UINT> od_state;        /* LVS_OWNERDATA: states (selection, focus, check) */
@@ -376,10 +376,10 @@ void dispinfo(listview *v, int i, int sub, UINT mask, std::u16string *text, int 
     di.item.mask = mask; di.item.iItem = i; di.item.iSubItem = sub;
     di.item.lParam = !owner_data(v) && valid(v, i) ? v->items[(size_t)i].lparam : 0;
     di.item.stateMask = v->cbmask;
-    WCHAR wbuf[1024]; char abuf[1024];
+    WCHAR wbuf[260]; char abuf[260];
     wbuf[0] = 0; abuf[0] = 0;
     di.item.pszText = v->unicode_notify ? (void *)wbuf : (void *)abuf;
-    di.item.cchTextMax = 1024;
+    di.item.cchTextMax = 260;
     lv_notify(v, &di.hdr, v->unicode_notify ? LVN_GETDISPINFOW : LVN_GETDISPINFOA);
     if ((mask & LVIF_TEXT) && text) *text = di.item.pszText && di.item.pszText != LPSTR_TEXTCALLBACK_ ? text_in(di.item.pszText, !v->unicode_notify) : u"";
     if ((mask & LVIF_IMAGE) && image) *image = di.item.iImage;
@@ -539,7 +539,35 @@ RECT sub_rect(listview *v, int i, int sub, int code)
 int hittest(listview *v, POINT pt, UINT *flags, int *sub)
 {
     RECT c; client_rect(v->hwnd, &c);
-    *flags = 0; if (sub) *sub = 0;
+    *flags = 0;
+    if (sub && view(v) == LV_REPORT) {
+        int col = -1;
+        for (size_t k = 0; k < v->cols.size(); k++) {
+            int l = col_left(v, (int)k) - v->xoff;
+            if (pt.x >= l && pt.x < l + v->cols[k].cx) { col = (int)k; break; }
+        }
+        if (col < 0) { *sub = -1; *flags = LVHT_NOWHERE; return -1; }
+        int hh = header_height(v), rh = row_height(v), n = count(v);
+        int dy = pt.y - hh;
+        int row = v->top + (dy >= 0 ? dy / rh : -((-dy + rh - 1) / rh));
+        *sub = col;
+        if (row >= 0 && row < n) {
+            if (col == 0) {
+                RECT b = bounds(v, row), st = { part(v, row, 1).left - state_w(v), b.top, part(v, row, 1).left, b.bottom };
+                RECT ic = part(v, row, 1);
+                if (state_w(v) && pt_in(st, pt)) *flags = LVHT_ONITEMSTATEICON;
+                else if (pt_in(ic, pt)) *flags = LVHT_ONITEMICON;
+                else *flags = LVHT_ONITEMLABEL;
+            } else {
+                *flags = LVHT_ONITEMLABEL;
+            }
+            return row;
+        }
+        if (row <= -2) { *flags = LVHT_ONITEMLABEL; return row; }
+        *flags = LVHT_NOWHERE;
+        return -1;
+    }
+    if (sub) *sub = 0;
     if (pt.y < c.top + header_height(v)) *flags |= LVHT_ABOVE;
     if (pt.y >= c.bottom) *flags |= LVHT_BELOW;
     if (pt.x < c.left) *flags |= LVHT_TOLEFT;
@@ -556,9 +584,7 @@ int hittest(listview *v, POINT pt, UINT *flags, int *sub)
         else if (pt_in(ic, pt)) *flags = LVHT_ONITEMICON;
         else if (pt_in(lb, pt)) *flags = LVHT_ONITEMLABEL;
         else if (view(v) == LV_REPORT && (v->ex & LVS_EX_FULLROWSELECT)) *flags = LVHT_ONITEMLABEL;
-        else if (view(v) == LV_REPORT) *flags = LVHT_ONITEMLABEL;   /* subitems count as the label */
         else continue;
-        if (sub && view(v) == LV_REPORT) for (size_t k = 0; k < v->cols.size(); k++) { RECT s = sub_rect(v, i, (int)k, 0); if (k && pt.x >= s.left && pt.x < s.right) *sub = (int)k; }
         return i;
     }
     *flags = LVHT_NOWHERE;
@@ -970,12 +996,29 @@ int find_item(listview *v, int start, const LVFINDINFOW_ *fi, bool ansi)
     return -1;
 }
 
+void ensure_header(listview *v)
+{
+    if (v->header || v->dead) return;
+    UI("user32", CreateWindowExW, HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *));
+    DWORD hs = 0x40000000 /* WS_CHILD */ | 0x2 /* HDS_BUTTONS */;
+    v->header = CreateWindowExW_(0, (const WCHAR *)u"SysHeader32", nullptr, hs, 0, 0, 0, 0, v->hwnd, nullptr, nullptr, nullptr);
+    if (!v->header || v->dead) return;
+    if (v->font) send(v->header, 0x0030, (WPARAM)v->font, 0);
+    for (size_t k = 0; k < v->cols.size() && !v->dead; k++) {
+        const lv_col &c = v->cols[k];
+        HDITEMW_ hi = {}; hi.mask = HDI_WIDTH | HDI_TEXT | HDI_FORMAT; hi.cxy = c.cx; hi.pszText = (void *)c.text.c_str(); hi.fmt = HDF_STRING | (c.fmt & 3);
+        send(v->header, 0x120A /* HDM_INSERTITEMW */, (WPARAM)k, (LPARAM)&hi);
+    }
+    if (!v->dead) layout_header(v);
+}
+
 /* ------------------------------------------------------------------ columns */
 
 int insert_column(listview *v, int at, const LVCOLUMNW_ *lc, bool ansi)
 {
     if (!lc || at < 0) return -1;
     if (at > (int)v->cols.size()) at = (int)v->cols.size();
+    bool had_header = v->header != nullptr;
     lv_col c;
     if (lc->mask & LVCF_FMT) c.fmt = lc->fmt;
     if (lc->mask & LVCF_WIDTH) c.cx = lc->cx < 0 ? 0 : lc->cx;
@@ -985,7 +1028,10 @@ int insert_column(listview *v, int at, const LVCOLUMNW_ *lc, bool ansi)
     if (at == 0) c.fmt &= ~3;   /* the first column is always left-aligned */
     v->cols.insert(v->cols.begin() + at, c);
     if (at > 0) for (lv_item &it : v->items) if (it.subs.size() >= (size_t)at) it.subs.insert(it.subs.begin() + (at - 1), lv_sub());
-    if (v->header) {
+    if (!had_header) {
+        ensure_header(v);
+        if (v->dead) return at;
+    } else if (v->header) {
         HDITEMW_ hi = {}; hi.mask = HDI_WIDTH | HDI_TEXT | HDI_FORMAT; hi.cxy = c.cx; hi.pszText = (void *)c.text.c_str(); hi.fmt = HDF_STRING | (c.fmt & 3);
         if (lc->mask & LVCF_ORDER) { hi.mask |= HDI_ORDER; hi.iOrder = lc->iOrder; }
         send(v->header, 0x120A /* HDM_INSERTITEMW */, (WPARAM)at, (LPARAM)&hi);
@@ -1241,14 +1287,17 @@ void click(listview *v, POINT pt, bool right)
  * and a non-zero answer keeps it */
 void end_edit(listview *v, bool cancel)
 {
-    if (!v->edit) return;
+    if (!v->edit || v->ending_edit) return;
+    v->ending_edit = true;
     HWND e = v->edit; int i = v->edit_item;
-    v->edit = nullptr; v->edit_item = -1;
     bool had_focus = get_focus() == e;
-    std::u16string t = label_edit_finish(e);
-    if (v->dead) return;
-    if (had_focus || !get_focus()) set_focus(v->hwnd);
-    if (v->dead) return;
+    std::u16string t;
+    {
+        UI("user32", GetWindowTextLengthW, int (WINAPI *)(HWND));
+        UI("user32", GetWindowTextW, int (WINAPI *)(HWND, WCHAR *, int));
+        int n = GetWindowTextLengthW_(e);
+        if (n > 0) { std::vector<WCHAR> b((size_t)n + 1); GetWindowTextW_(e, b.data(), n + 1); t.assign((const char16_t *)b.data(), (size_t)n); }
+    }
     NMLVDISPINFOW_ di = {};
     di.item.mask = LVIF_PARAM | LVIF_STATE | LVIF_TEXT; di.item.iItem = i; di.item.stateMask = ~0u;
     if (valid(v, i)) { di.item.state = state_of(v, i); if (!owner_data(v)) di.item.lParam = v->items[(size_t)i].lparam; }
@@ -1258,7 +1307,12 @@ void end_edit(listview *v, bool cancel)
         else { text_out(t, abuf.data(), (int)abuf.size(), true); di.item.pszText = abuf.data(); di.item.cchTextMax = (int)abuf.size(); }
     }
     LRESULT r = lv_notify(v, &di.hdr, v->unicode_notify ? LVN_ENDLABELEDITW : LVN_ENDLABELEDITA);
-    if (!v->dead && !cancel && r && valid(v, i) && !owner_data(v) && !v->items[(size_t)i].cb) { v->items[(size_t)i].text = t; v->cached_list_cx = -1; redraw(v); }
+    v->edit = nullptr; v->edit_item = -1; v->ending_edit = false;
+    label_edit_finish(e);
+    if (v->dead) return;
+    if (had_focus || !get_focus()) set_focus(v->hwnd);
+    if (v->dead) return;
+    if (!cancel && r && valid(v, i) && !owner_data(v) && !v->items[(size_t)i].cb) { v->items[(size_t)i].text = t; v->cached_list_cx = -1; redraw(v); }
 }
 HWND edit_label(listview *v, int i)
 {
@@ -1359,7 +1413,7 @@ int set_view(listview *v, int nv)
     SetWindowLongPtrW_(v->hwnd, -16, (LONG_PTR)((s & ~(DWORD)LVS_TYPEMASK) | (DWORD)nv));
     return 1;
 }
-void style_changed(listview *v) { v->top = 0; v->xoff = v->yoff = 0; layout_header(v); update_scroll(v); redraw(v); }
+void style_changed(listview *v) { v->top = 0; v->xoff = v->yoff = 0; if (view(v) == LV_REPORT) { ensure_header(v); if (v->dead) return; } layout_header(v); update_scroll(v); redraw(v); }
 
 /* the sort callbacks are application code (CALLBACK) */
 typedef int (WINAPI *compare_t)(LPARAM, LPARAM, LPARAM);
@@ -1400,13 +1454,16 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0001: {   /* WM_CREATE */
         v->unicode_notify = parent_unicode(h);
-        UI("user32", CreateWindowExW, HWND (WINAPI *)(DWORD, const WCHAR *, const WCHAR *, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, void *));
-        DWORD hs = 0x40000000 /* WS_CHILD */ | 0x2 /* HDS_BUTTONS */ | ((lv_style(v) & LVS_NOSORTHEADER) ? 0 : 0);
-        v->header = CreateWindowExW_(0, (const WCHAR *)u"SysHeader32", nullptr, hs, 0, 0, 0, 0, h, nullptr, nullptr, nullptr);
-        if (v->dead) return -1;
-        layout_header(v);
+        if (view(v) == LV_REPORT && (lv_style(v) & 0x10000000 /* WS_VISIBLE */)) {
+            ensure_header(v);
+            if (v->dead) return -1;
+        }
         update_scroll(v);
         return 0;
+    }
+    case 0x0018: {   /* WM_SHOWWINDOW */
+        if (wp && view(v) == LV_REPORT) ensure_header(v);
+        return defproc(h, m, wp, lp);
     }
     case 0x0082: { tt::ctl_detach<listview>(h); delete_all(v, true); return defproc(h, m, wp, lp); }
     case 0x000F: { if (wp) { paint(v, (HDC)wp); return 0; } painter p(h); if (p.dc) paint(v, p.dc); return 0; }
@@ -1417,7 +1474,12 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0031: return (LRESULT)v->font;
     case 0x000B: v->redraw = wp != 0; if (wp) { if (v->scroll_dirty) { v->scroll_dirty = false; update_scroll(v); } invalidate(h); } return 0;      /* WM_SETREDRAW */
     case 0x0087: return 0x1 | 0x80;                                         /* WM_GETDLGCODE: DLGC_WANTARROWS | DLGC_WANTCHARS */
-    case 0x0055: return 2;                                                  /* WM_NOTIFYFORMAT: the header talks Unicode to us */
+    case 0x0055:                                                            /* WM_NOTIFYFORMAT */
+        if (lp == 4 /* NF_REQUERY */) {
+            v->unicode_notify = parent_unicode(h);
+            if (v->header) send(v->header, 0x0055, (WPARAM)h, 4);
+        }
+        return v->unicode_notify ? 2 : 1;
     case 0x0007: { v->focused = true; redraw(v); NMHDR_ nm = {}; lv_notify(v, &nm, NM_SETFOCUS); return 0; }
     case 0x0008: { v->focused = false; redraw(v); NMHDR_ nm = {}; lv_notify(v, &nm, NM_KILLFOCUS); return 0; }
     case 0x0100: key(v, wp); return 0;
@@ -1504,12 +1566,15 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (code == -322 || code == -302) {   /* HDN_ITEMCLICK -> LVN_COLUMNCLICK */
             NMLISTVIEW_ nm = {}; nm.iItem = -1; nm.iSubItem = nh->iItem;
             lv_notify(v, &nm.hdr, LVN_COLUMNCLICK);
-        } else if ((code == -321 || code == -301) && nh->pitem && (nh->pitem->mask & HDI_WIDTH) && nh->iItem >= 0 && nh->iItem < (int)v->cols.size()) {
+            return 0;
+        }
+        LRESULT pr = send(parent_of(h), 0x004E, wp, lp);
+        if (v->dead) return pr;
+        if ((code == -321 || code == -301) && nh->pitem && (nh->pitem->mask & HDI_WIDTH) && nh->iItem >= 0 && nh->iItem < (int)v->cols.size()) {
             v->cols[(size_t)nh->iItem].cx = nh->pitem->cxy;   /* HDN_ITEMCHANGED: a column was resized */
             update_scroll(v); redraw(v);
         } else if (code == -325 || code == -305) set_column_width(v, nh->iItem, -1);   /* HDN_DIVIDERDBLCLICK */
-        else return send(parent_of(h), 0x004E, wp, lp);   /* the rest is the application's */
-        return 0;
+        return pr;
     }
     /* ---- LVM_* ---- */
     case 0x1000: return (LRESULT)real(v->bk, COLOR_WINDOW);                                   /* LVM_GETBKCOLOR */
@@ -1550,8 +1615,8 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         LVHITTESTINFO_ *hi = (LVHITTESTINFO_ *)lp;
         if (!hi) return -1;
         int sub = 0;
-        hi->iItem = hittest(v, hi->pt, &hi->flags, &sub);
-        if (m == 0x1039) hi->iSubItem = hi->iItem >= 0 ? sub : 0;
+        hi->iItem = hittest(v, hi->pt, &hi->flags, m == 0x1039 ? &sub : nullptr);
+        if (m == 0x1039) hi->iSubItem = sub;
         return hi->iItem;
     }
     case 0x1013: if (!valid(v, (int)wp)) return FALSE; ensure_visible(v, (int)wp, lp != 0); return TRUE;   /* LVM_ENSUREVISIBLE */

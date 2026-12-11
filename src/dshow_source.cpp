@@ -47,6 +47,12 @@ public:
     HRESULT check_type(const AM_MEDIA_TYPE *mt) override;
     HRESULT get_type(int i, AM_MEDIA_TYPE *mt) override;
     HRESULT on_connect(IPin_ *) override { return S_OK; }   /* pull model: no allocator here */
+    HRESULT WINAPI Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt) override
+    {
+        if (mt && !(mt->majortype == GUID_NULL_) && mt->subtype == GUID_NULL_ && !(mt->formattype == GUID_NULL_))
+            return try_connect(receiver, mt);
+        return OutputPin::Connect(receiver, mt);
+    }
     HRESULT query_extra(const GUID &iid, void **out) override
     {
         if (iid == IID_IAsyncReader) { AddRef(); *out = &reader_; return S_OK; }
@@ -66,7 +72,57 @@ public:
 };
 class AsyncReaderFilter final : public BaseFilter {
 public:
-    AsyncPin *out_;
+    class AsyncEnumPins final : public tt::Com<AsyncEnumPins, IEnumPins_> {
+    public:
+        AsyncReaderFilter *f_;
+        std::vector<IPin_ *> snap_;
+        size_t pos_ = 0;
+        AsyncEnumPins(AsyncReaderFilter *f, std::vector<IPin_ *> snap, size_t pos)
+            : f_(f), snap_(std::move(snap)), pos_(pos) { f_->AddRef(); }
+        ~AsyncEnumPins() { f_->Release(); }
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+        {
+            if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+            const GUID *piid = tt_refiid_ptr(iid);
+            if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_INVALIDARG; }
+            if (*piid == IID_IUnknown || *piid == IID_IEnumPins) { AddRef(); *out = this; return S_OK; }
+            *out = nullptr;
+            return E_NOINTERFACE;
+        }
+        HRESULT WINAPI Next(ULONG n, IPin_ **out, ULONG *got) override
+        {
+            if (!out) return E_POINTER;
+            if (n > 1 && !got) return E_INVALIDARG;
+            ULONG k = 0;
+            while (k < n && pos_ < snap_.size()) {
+                out[k] = snap_[pos_++];
+                out[k]->AddRef();
+                k++;
+            }
+            if (got) *got = k;
+            return k == n ? S_OK : S_FALSE;
+        }
+        HRESULT WINAPI Skip(ULONG n) override
+        {
+            if ((size_t)n > snap_.size() - pos_) { pos_ = snap_.size(); return S_FALSE; }
+            pos_ += n;
+            return S_OK;
+        }
+        HRESULT WINAPI Reset() override
+        {
+            tt::ScopedLock l(f_->lock_);
+            snap_.assign(f_->pins_.begin(), f_->pins_.end());
+            pos_ = 0;
+            return S_OK;
+        }
+        HRESULT WINAPI Clone(IEnumPins_ **out) override
+        {
+            if (!out) return E_POINTER;
+            *out = new (std::nothrow) AsyncEnumPins(f_, snap_, pos_);
+            return *out ? S_OK : E_OUTOFMEMORY;
+        }
+    };
+    AsyncPin *out_ = nullptr;
     FileSource fs_{ this };
     HANDLE file_ = nullptr;
     WCHAR *path_ = nullptr;
@@ -75,13 +131,33 @@ public:
     pthread_cond_t io_cond_ = PTHREAD_COND_INITIALIZER;
     std::deque<std::pair<IMediaSample_ *, DWORD_PTR>> done_;
     bool flushing_ = false;
-    AsyncReaderFilter() : BaseFilter(CLSID_AsyncReader), out_(new AsyncPin(this)) { pins_.push_back(out_); }
+    AsyncReaderFilter() : BaseFilter(CLSID_AsyncReader) {}
     ~AsyncReaderFilter()
     {
         for (auto &d : done_) d.first->Release();
         if (file_) w32.CloseHandle(file_);
         if (path_) tt_heap_free(path_);
         mt_free(&type_);
+    }
+    HRESULT WINAPI EnumPins(IEnumPins_ **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        std::vector<IPin_ *> snap;
+        {
+            tt::ScopedLock l(lock_);
+            snap.assign(pins_.begin(), pins_.end());
+        }
+        *out = new (std::nothrow) AsyncEnumPins(this, std::move(snap), 0);
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
+    LONGLONG file_size()
+    {
+        tt::ScopedLock l(io_lock_);
+        if (!file_) return 0;
+        LONGLONG n = 0;
+        w32.GetFileSizeEx(file_, &n);
+        return n;
     }
     HRESULT query_extra(const GUID &iid, void **out) override
     {
@@ -114,6 +190,10 @@ public:
         }
         file_ = h;
         path_ = co_wcsdup(file);
+        if (!out_) {
+            out_ = new (std::nothrow) AsyncPin(this);
+            if (out_) pins_.push_back(out_);
+        }
         memset(&type_, 0, sizeof type_);
         if (mt) mt_copy(&type_, mt);
         else {
@@ -194,6 +274,7 @@ HRESULT AsyncReader::Request(IMediaSample_ *s, DWORD_PTR user)
         tt::ScopedLock l(f->io_lock_);
         if (f->flushing_) return VFW_E_WRONG_STATE;
     }
+    if (pos >= f->file_size()) return (HRESULT)0x80070026 /* HRESULT_FROM_WIN32(ERROR_HANDLE_EOF) */;
     BYTE *p;
     s->GetPointer(&p);
     hr = f->read(pos, len, p, &got);
@@ -221,8 +302,7 @@ HRESULT AsyncReader::WaitForNext(DWORD timeout, IMediaSample_ **s, DWORD_PTR *us
     if (!f->done_.empty()) {
         *s = f->done_.front().first; *user = f->done_.front().second;
         f->done_.pop_front();
-        hr = (*s)->GetActualDataLength() < (*s)->GetSize() ? S_FALSE : S_OK;
-        if (f->flushing_) hr = VFW_E_WRONG_STATE;
+        hr = f->flushing_ ? VFW_E_WRONG_STATE : S_OK;
     } else hr = f->flushing_ ? VFW_E_WRONG_STATE : VFW_E_TIMEOUT;
     pthread_mutex_unlock(&f->io_lock_);
     return hr;
@@ -233,9 +313,14 @@ HRESULT AsyncReader::SyncReadAligned(IMediaSample_ *s)
     LONGLONG pos; LONG len, got = 0;
     HRESULT hr = sample_range(s, &pos, &len);
     if (hr < 0) return hr;
+    AsyncReaderFilter *f = (AsyncReaderFilter *)pin_->filter_;
+    if (pos >= f->file_size()) {
+        s->SetActualDataLength(0);
+        return S_OK;
+    }
     BYTE *p;
     s->GetPointer(&p);
-    hr = ((AsyncReaderFilter *)pin_->filter_)->read(pos, len, p, &got);
+    hr = f->read(pos, len, p, &got);
     if (hr >= 0) s->SetActualDataLength(got);
     return hr;
 }

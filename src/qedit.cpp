@@ -42,6 +42,17 @@ struct GrabCbBox {
     }
 };
 
+static bool grab_mt_match(const AM_MEDIA_TYPE &want, const AM_MEDIA_TYPE *mt)
+{
+    if (!mt) return false;
+    if (want.majortype == GUID_NULL_) return true;
+    if (!(want.majortype == mt->majortype)) return false;
+    if (want.subtype == GUID_NULL_) return true;
+    if (!(want.subtype == mt->subtype)) return false;
+    if (want.formattype == GUID_NULL_) return true;
+    return want.formattype == mt->formattype;
+}
+
 class Grabber;
 class GrabIn final : public InputPin {
 public:
@@ -57,6 +68,7 @@ public:
     GrabOut(BaseFilter *f, BasePin *in) : OutputPin(f, DSW("Output"), DSW("Out")), seeking_(this, in), position_(this, &seeking_) {}
     HRESULT check_type(const AM_MEDIA_TYPE *mt) override;
     HRESULT get_type(int i, AM_MEDIA_TYPE *mt) override;
+    HRESULT on_connect(IPin_ *peer) override;
     void buffer_props(ALLOCATOR_PROPERTIES *p) override;
     HRESULT WINAPI Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt) override;
     HRESULT WINAPI EnumMediaTypes(IEnumMediaTypes_ **out) override;
@@ -117,10 +129,11 @@ public:
     }
     HRESULT receive(InputPin *, IMediaSample_ *s) override
     {
+        bool out_conn = false;
         {
             tt::ScopedLock l(lock_);
-            if (state_ == State_Stopped) return VFW_E_WRONG_STATE;
-            if (flushing_) return S_FALSE;
+            out_conn = out_->connected();
+            if (state_ == State_Stopped && out_conn) return VFW_E_WRONG_STATE;
             if (done_) return S_FALSE;
         }
         BYTE *p = nullptr;
@@ -146,23 +159,8 @@ public:
         }
         HRESULT hr = S_OK;
         if (out_->connected()) {
-            IMediaSample_ *o = nullptr;
-            hr = out_->get_buffer(&o);
-            if (hr >= 0 && o) {
-                BYTE *q = nullptr;
-                o->GetPointer(&q);
-                LONG k = n < o->GetSize() ? n : o->GetSize();
-                if (q && p && k > 0) memcpy(q, p, (size_t)k);
-                o->SetActualDataLength(k > 0 ? k : 0);
-                if (s->GetTime(&st, &en) >= 0) o->SetTime(&st, &en);
-                LONGLONG ms, me;
-                if (s->GetMediaTime(&ms, &me) >= 0) o->SetMediaTime(&ms, &me);
-                o->SetSyncPoint(s->IsSyncPoint() == S_OK);
-                o->SetDiscontinuity(s->IsDiscontinuity() == S_OK);
-                o->SetPreroll(s->IsPreroll() == S_OK);
-                hr = out_->deliver(o);
-                o->Release();
-            } else if (hr == VFW_E_NOT_COMMITTED) hr = VFW_E_WRONG_STATE;
+            /* CTransInPlaceFilter: pass the upstream sample directly downstream without re-allocating. */
+            hr = out_->deliver(s);
         }
         if (one_shot_) {
             {
@@ -195,7 +193,7 @@ public:
 HRESULT GrabIn::check_type(const AM_MEDIA_TYPE *mt)
 {
     Grabber *g = (Grabber *)filter_;
-    if (!mt_match(&g->want_, mt)) return S_FALSE;
+    if (!grab_mt_match(g->want_, mt)) return S_FALSE;
     IPin_ *out_peer = nullptr;
     if (g->out_->ConnectedTo(&out_peer) >= 0 && out_peer) {
         HRESULT hr = out_peer->QueryAccept(mt);
@@ -219,7 +217,7 @@ HRESULT WINAPI GrabIn::EnumMediaTypes(IEnumMediaTypes_ **out)
 HRESULT GrabOut::check_type(const AM_MEDIA_TYPE *mt)
 {
     Grabber *g = (Grabber *)filter_;
-    if (!mt_match(&g->want_, mt)) return S_FALSE;
+    if (!grab_mt_match(g->want_, mt)) return S_FALSE;
     IPin_ *in_peer = nullptr;
     if (g->in_->ConnectedTo(&in_peer) >= 0 && in_peer) {
         HRESULT hr = in_peer->QueryAccept(mt);
@@ -239,11 +237,60 @@ HRESULT WINAPI GrabOut::EnumMediaTypes(IEnumMediaTypes_ **out)
     in_peer->Release();
     return hr;
 }
+HRESULT GrabOut::on_connect(IPin_ *peer)
+{
+    Grabber *g = (Grabber *)filter_;
+    if (g->in_->alloc_) {
+        if (peer->QueryInterface(IID_IMemInputPin, (void **)&input_) < 0) { input_ = nullptr; return E_NOINTERFACE; }
+        if (input_->NotifyAllocator(g->in_->alloc_, FALSE) >= 0) {
+            alloc_ = g->in_->alloc_;
+            alloc_->AddRef();
+            return S_OK;
+        }
+        input_->Release();
+        input_ = nullptr;
+    }
+    return OutputPin::on_connect(peer);
+}
 HRESULT WINAPI GrabOut::Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
 {
-    HRESULT hr = OutputPin::Connect(receiver, mt);
-    if (hr < 0) return hr;
+    if (!receiver) return E_POINTER;
     Grabber *g = (Grabber *)filter_;
+    HRESULT hr = VFW_E_NO_ACCEPTABLE_TYPES;
+    IEnumMediaTypes_ *e = nullptr;
+    IEnumMediaTypes_ *se = nullptr;
+    {
+        tt::ScopedLock l(filter_->lock_);
+        if (peer_) return VFW_E_ALREADY_CONNECTED;
+        if (filter_->state_ != State_Stopped) return VFW_E_NOT_STOPPED;
+        PIN_DIRECTION d;
+        if (receiver->QueryDirection(&d) >= 0 && d != PINDIR_INPUT) return VFW_E_INVALID_DIRECTION;
+        if (mt && !(mt->majortype == GUID_NULL_) && !(mt->subtype == GUID_NULL_) && !(mt->formattype == GUID_NULL_)) {
+            hr = try_connect(receiver, mt);
+        } else {
+            if (receiver->EnumMediaTypes(&e) >= 0 && e) {
+                AM_MEDIA_TYPE *t = nullptr;
+                ULONG got = 0;
+                while (e->Next(1, &t, &got) == S_OK && got == 1) {
+                    HRESULT tr = mt_match(mt, t) && check_type(t) == S_OK ? try_connect(receiver, t) : VFW_E_TYPE_NOT_ACCEPTED;
+                    mt_delete(t);
+                    if (tr >= 0) { hr = tr; break; }
+                }
+            }
+            if (hr < 0 && EnumMediaTypes(&se) >= 0 && se) {
+                AM_MEDIA_TYPE *t = nullptr;
+                ULONG got = 0;
+                while (se->Next(1, &t, &got) == S_OK && got == 1) {
+                    HRESULT tr = mt_match(mt, t) && check_type(t) == S_OK ? try_connect(receiver, t) : VFW_E_TYPE_NOT_ACCEPTED;
+                    mt_delete(t);
+                    if (tr >= 0) { hr = tr; break; }
+                }
+            }
+        }
+    }
+    if (e) e->Release();
+    if (se) se->Release();
+    if (hr < 0) return hr;
     IPin_ *in_peer = nullptr;
     if (g->in_->ConnectedTo(&in_peer) >= 0 && in_peer) {
         AM_MEDIA_TYPE out_mt = {}, in_mt = {};
@@ -286,7 +333,7 @@ void GrabOut::buffer_props(ALLOCATOR_PROPERTIES *p)
         if (up.cbBuffer > p->cbBuffer) p->cbBuffer = up.cbBuffer;
         if (up.cBuffers > p->cBuffers) p->cBuffers = up.cBuffers;
     }
-    if (p->cbBuffer < 65536) p->cbBuffer = 65536;
+    if (p->cbBuffer < 1) p->cbBuffer = 65536;
 }
 
 HRESULT GrabberImpl::QueryInterface(const GUID &iid, void **out) { return g->QueryInterface(iid, out); }

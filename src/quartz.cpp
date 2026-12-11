@@ -30,6 +30,7 @@ namespace ds {
 TT_GUID(IID_IObjectWithSite_, 0xfc4801a3, 0x2ba9, 0x11cf, 0xa2, 0x29, 0x00, 0xaa, 0x00, 0x3d, 0x73, 0x52);
 TT_GUID(IID_IGraphVersion_,   0x56a868ab, 0x0ad4, 0x11ce, 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
 TT_GUID(IID_IVideoFrameStep_, 0xe46a9787, 0x2b71, 0x444d, 0xa4, 0xb5, 0x1f, 0xab, 0x7b, 0x70, 0x8d, 0x6a);
+TT_GUID(IID_IGraphConfig_,    0x03a1eb8e, 0x32bf, 0x4245, 0x85, 0x02, 0x11, 0x4d, 0x08, 0xa9, 0xcb, 0x88);
 TT_GUID(CLSID_FilterMapper2_, 0xcda42200, 0xbd88, 0x11d0, 0xbd, 0x4e, 0x00, 0xa0, 0xc9, 0x11, 0xce, 0x86);
 TT_GUID(IID_IFilterMapper_,   0x56a868a3, 0x0ad4, 0x11ce, 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70);
 TT_GUID(IID_IFilterMapper2_,  0xb79bb0b0, 0x33c1, 0x11d1, 0xab, 0xe1, 0x00, 0xa0, 0xc9, 0x05, 0xf3, 0x75);
@@ -47,6 +48,38 @@ struct IVideoFrameStep_ : tt::IUnknown {
     virtual HRESULT WINAPI Step(DWORD dwFrames, tt::IUnknown *pStepObject) = 0;
     virtual HRESULT WINAPI CanStep(LONG bMultiple, tt::IUnknown *pStepObject) = 0;
     virtual HRESULT WINAPI CancelStep() = 0;
+};
+struct IGraphConfig_ : tt::IUnknown {
+    virtual HRESULT WINAPI Reconnect(IPin_ *, IPin_ *, const AM_MEDIA_TYPE *, IBaseFilter_ *, HANDLE, DWORD) = 0;
+    virtual HRESULT WINAPI Reconfigure(void *, void *, DWORD, HANDLE) = 0;
+    virtual HRESULT WINAPI AddFilterToCache(IBaseFilter_ *) = 0;
+    virtual HRESULT WINAPI EnumCacheFilter(void **) = 0;
+    virtual HRESULT WINAPI RemoveFilterFromCache(IBaseFilter_ *) = 0;
+    virtual HRESULT WINAPI GetStartTime(REFERENCE_TIME *) = 0;
+    virtual HRESULT WINAPI PushThroughData(IPin_ *, void *, HANDLE) = 0;
+    virtual HRESULT WINAPI SetFilterFlags(IBaseFilter_ *, DWORD) = 0;
+    virtual HRESULT WINAPI GetFilterFlags(IBaseFilter_ *, DWORD *) = 0;
+    virtual HRESULT WINAPI RemoveFilterEx(IBaseFilter_ *, DWORD) = 0;
+};
+struct IMoniker_q : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *) = 0;
+    virtual HRESULT WINAPI IsDirty() = 0;
+    virtual HRESULT WINAPI Load(void *) = 0;
+    virtual HRESULT WINAPI Save(void *, BOOL) = 0;
+    virtual HRESULT WINAPI GetSizeMax(uint64_t *) = 0;
+    virtual HRESULT WINAPI BindToObject(void *, IMoniker_q *, const GUID &, void **) = 0;
+};
+struct IEnumMoniker_q : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG celt, IMoniker_q **rgelt, ULONG *fetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG celt) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumMoniker_q **ppenum) = 0;
+};
+struct IFilterMapper2_q : tt::IUnknown {
+    virtual HRESULT WINAPI CreateCategory(const GUID &, DWORD, const WCHAR *) = 0;
+    virtual HRESULT WINAPI UnregisterFilter(const GUID *, const WCHAR *, const GUID &) = 0;
+    virtual HRESULT WINAPI RegisterFilter(const GUID &, const WCHAR *, void **, const GUID *, const WCHAR *, const void *) = 0;
+    virtual HRESULT WINAPI EnumMatchingFilters(IEnumMoniker_q **, DWORD, BOOL, DWORD, BOOL, DWORD, const GUID *, const void *, const GUID *, BOOL, BOOL, DWORD, const GUID *, const void *, const GUID *) = 0;
 };
 
 namespace {
@@ -179,6 +212,22 @@ public:
     HRESULT WINAPI Step(DWORD dwFrames, tt::IUnknown *pStepObject) override;
     HRESULT WINAPI CanStep(LONG bMultiple, tt::IUnknown *pStepObject) override;
     HRESULT WINAPI CancelStep() override;
+};
+class GraphConfigImpl final : public IGraphConfig_ {
+public:
+    Graph *g; tt::IUnknown *u;
+    GraphConfigImpl(Graph *g_, tt::IUnknown *u_) : g(g_), u(u_) {}
+    DS_GRAPH_UNKNOWN
+    HRESULT WINAPI Reconnect(IPin_ *, IPin_ *, const AM_MEDIA_TYPE *, IBaseFilter_ *, HANDLE, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI Reconfigure(void *, void *, DWORD, HANDLE) override { return E_NOTIMPL; }
+    HRESULT WINAPI AddFilterToCache(IBaseFilter_ *) override { return E_NOTIMPL; }
+    HRESULT WINAPI EnumCacheFilter(void **) override { return E_NOTIMPL; }
+    HRESULT WINAPI RemoveFilterFromCache(IBaseFilter_ *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetStartTime(REFERENCE_TIME *) override { return E_NOTIMPL; }
+    HRESULT WINAPI PushThroughData(IPin_ *, void *, HANDLE) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetFilterFlags(IBaseFilter_ *, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetFilterFlags(IBaseFilter_ *, DWORD *) override { return E_NOTIMPL; }
+    HRESULT WINAPI RemoveFilterEx(IBaseFilter_ *, DWORD) override { return E_NOTIMPL; }
 };
 
 /* forwarders to the first filter with the interface */
@@ -337,6 +386,7 @@ public:
     GraphObjectWithSite ows_{ this, this };
     GraphVersionImpl gv_{ this, this };
     GraphVideoFrameStep vfs_{ this, this };
+    GraphConfigImpl gc_{ this, this };
     ComBoxQ *site_ = nullptr;
     tt::IUnknown *mapper_unk_ = nullptr;
     LONG version_ = 0;
@@ -425,6 +475,7 @@ public:
         else if (iid == IID_IObjectWithSite_) p = static_cast<IObjectWithSite_ *>(&ows_);
         else if (iid == IID_IGraphVersion_) p = static_cast<IGraphVersion_ *>(&gv_);
         else if (iid == IID_IVideoFrameStep_) p = static_cast<IVideoFrameStep_ *>(&vfs_);
+        else if (iid == IID_IGraphConfig_) p = static_cast<IGraphConfig_ *>(&gc_);
         if (!p) { *out = nullptr; return E_NOINTERFACE; }
         AddRef();
         *out = p;
@@ -655,46 +706,182 @@ public:
         std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
         for (auto *o : outs) {
             if (is_connected(o)) continue;
-            WCHAR *id = nullptr;
-            o->QueryId(&id);
-            if (id && id[0] == '~') { tt_heap_free(id); continue; }   /* "~" pins are not rendered (Windows) */
-            if (id) tt_heap_free(id);
+            PIN_INFO pi = {};
+            if (o->QueryPinInfo(&pi) >= 0) {
+                if (pi.pFilter) pi.pFilter->Release();
+                if (pi.achName[0] == '~') continue;   /* "~" pin name (not ID) is not rendered (Windows) */
+            }
             render_pin(o, r, depth);
         }
         release_all(outs);
     }
-    bool pin_major(IPin_ *p, GUID *major)
+    bool pin_major(IPin_ *p, GUID *major, GUID *sub = nullptr)
     {
         AM_MEDIA_TYPE mt = {};
-        if (is_connected(p) && p->ConnectionMediaType(&mt) >= 0) { *major = mt.majortype; mt_free(&mt); return true; }
+        if (is_connected(p) && p->ConnectionMediaType(&mt) >= 0) {
+            *major = mt.majortype;
+            if (sub) *sub = mt.subtype;
+            mt_free(&mt);
+            return true;
+        }
         IEnumMediaTypes_ *e = nullptr;
         bool ok = false;
         if (p->EnumMediaTypes(&e) >= 0 && e) {
             AM_MEDIA_TYPE *t; ULONG got;
-            if (e->Next(1, &t, &got) == S_OK && got == 1) { *major = t->majortype; mt_delete(t); ok = true; }
+            if (e->Next(1, &t, &got) == S_OK && got == 1) {
+                *major = t->majortype;
+                if (sub) *sub = t->subtype;
+                mt_delete(t);
+                ok = true;
+            }
             e->Release();
         }
         return ok;
     }
-    /* renders the output pin `out`: filters already in the graph first, then new ones */
+    bool try_mapper_render(IPin_ *out, const GUID &major, const GUID &sub, RenderResult *r, int depth)
+    {
+        if (depth >= 4) return false;
+        tt::IUnknown *mu = ensure_mapper();
+        if (!mu) return false;
+        IFilterMapper2_q *fm = nullptr;
+        if (mu->QueryInterface(IID_IFilterMapper2_, (void **)&fm) < 0 || !fm) return false;
+        GUID types[2] = { major, sub };
+        IEnumMoniker_q *em = nullptr;
+        HRESULT hr = fm->EnumMatchingFilters(&em, 0, FALSE, 0x00200001u /* MERIT_DO_NOT_USE + 1 */,
+                                             TRUE, 1, types, nullptr, nullptr, FALSE, FALSE, 0, nullptr, nullptr, nullptr);
+        fm->Release();
+        if (hr < 0 || !em) return false;
+        bool rendered = false;
+        IMoniker_q *mk = nullptr;
+        ULONG got = 0;
+        for (int tried = 0; !rendered && tried < 32 && em->Next(1, &mk, &got) == S_OK && got == 1 && mk; ++tried) {
+            IBaseFilter_ *f = nullptr;
+            if (mk->BindToObject(nullptr, nullptr, IID_IBaseFilter, (void **)&f) >= 0 && f) {
+                if (AddFilter(f, nullptr) >= 0) {
+                    if (connect_to_filter(out, f, nullptr) >= 0) {
+                        std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
+                        bool has_out = false;
+                        for (auto *o : outs) {
+                            if (is_connected(o)) continue;
+                            PIN_INFO pi = {};
+                            if (o->QueryPinInfo(&pi) >= 0) {
+                                if (pi.pFilter) pi.pFilter->Release();
+                                if (pi.achName[0] == '~') continue;
+                            }
+                            has_out = true;
+                            break;
+                        }
+                        release_all(outs);
+                        if (!has_out) {
+                            r->ok++;
+                            rendered = true;
+                        } else {
+                            RenderResult subr;
+                            render_outputs(f, &subr, depth + 1);
+                            if (subr.ok) {
+                                r->ok += subr.ok; r->failed += subr.failed;
+                                r->failed_audio += subr.failed_audio; r->failed_video += subr.failed_video;
+                                rendered = true;
+                            } else {
+                                disconnect_all(f);
+                                RemoveFilter(f);
+                            }
+                        }
+                    } else {
+                        RemoveFilter(f);
+                    }
+                }
+                f->Release();
+            }
+            mk->Release();
+        }
+        em->Release();
+        return rendered;
+    }
+    bool try_mapper_connect(IPin_ *out, IPin_ *in, const GUID &major, const GUID &sub)
+    {
+        tt::IUnknown *mu = ensure_mapper();
+        if (!mu) return false;
+        IFilterMapper2_q *fm = nullptr;
+        if (mu->QueryInterface(IID_IFilterMapper2_, (void **)&fm) < 0 || !fm) return false;
+        GUID types[2] = { major, sub };
+        IEnumMoniker_q *em = nullptr;
+        HRESULT hr = fm->EnumMatchingFilters(&em, 0, FALSE, 0x00200001u,
+                                             TRUE, 1, types, nullptr, nullptr, FALSE, TRUE, 0, nullptr, nullptr, nullptr);
+        fm->Release();
+        if (hr < 0 || !em) return false;
+        bool linked = false;
+        IMoniker_q *mk = nullptr;
+        ULONG got = 0;
+        for (int tried = 0; !linked && tried < 32 && em->Next(1, &mk, &got) == S_OK && got == 1 && mk; ++tried) {
+            IBaseFilter_ *f = nullptr;
+            if (mk->BindToObject(nullptr, nullptr, IID_IBaseFilter, (void **)&f) >= 0 && f) {
+                if (AddFilter(f, nullptr) >= 0) {
+                    if (connect_to_filter(out, f, nullptr) >= 0) {
+                        std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
+                        for (auto *o : outs) {
+                            if (!is_connected(o) && o->Connect(in, nullptr) >= 0) {
+                                __atomic_add_fetch(&version_, 1, __ATOMIC_RELEASE);
+                                linked = true;
+                                break;
+                            }
+                        }
+                        release_all(outs);
+                    }
+                    if (!linked) {
+                        disconnect_all(f);
+                        RemoveFilter(f);
+                    }
+                }
+                f->Release();
+            }
+            mk->Release();
+        }
+        em->Release();
+        return linked;
+    }
+    /* renders the output pin `out`: filters already in the graph (LIFO) first, then mapper/new ones */
     void render_pin(IPin_ *out, RenderResult *r, int depth)
     {
-        GUID major = {};
-        pin_major(out, &major);
+        GUID major = {}, sub = {};
+        pin_major(out, &major, &sub);
         bool video = major == MEDIATYPE_Video, audio = major == MEDIATYPE_Audio;
         if (depth > 8) { r->failed++; return; }
         IBaseFilter_ *self = pin_filter(out);
-        /* filters in the graph (an application's renderer or grabber) */
+        /* filters in the graph (LIFO: most recently added first) */
         std::vector<IBaseFilter_ *> existing;
-        for (auto &e : filters_) if (e.f != self) existing.push_back(e.f);
+        existing.reserve(filters_.size());
+        for (size_t idx = filters_.size(); idx-- > 0; )
+            if (filters_[idx].f != self) existing.push_back(filters_[idx].f);
         for (auto *f : existing) {
             if (!find(f)) continue;
             if (connect_to_filter(out, f, nullptr) < 0) continue;
-            RenderResult sub;
-            render_outputs(f, &sub, depth + 1);
-            r->ok++;
-            return;
+            std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
+            bool has_renderable_out = false;
+            for (auto *o : outs) {
+                if (is_connected(o)) continue;
+                PIN_INFO pi = {};
+                if (o->QueryPinInfo(&pi) >= 0) {
+                    if (pi.pFilter) pi.pFilter->Release();
+                    if (pi.achName[0] == '~') continue;
+                }
+                has_renderable_out = true;
+                break;
+            }
+            release_all(outs);
+            if (!has_renderable_out) { r->ok++; return; }
+            RenderResult subr;
+            render_outputs(f, &subr, depth + 1);
+            if (subr.ok) {
+                r->ok += subr.ok; r->failed += subr.failed;
+                r->failed_audio += subr.failed_audio; r->failed_video += subr.failed_video;
+                return;
+            }
+            IPin_ *peer = nullptr;
+            if (out->ConnectedTo(&peer) >= 0 && peer) { peer->Disconnect(); peer->Release(); }
+            out->Disconnect();
         }
+        if (try_mapper_render(out, major, sub, r, depth)) return;
         /* Titania's filters for the type */
         struct Cand { HRESULT (*create)(const GUID &, void **); const WCHAR *name; };
         std::vector<Cand> cands;
@@ -778,6 +965,11 @@ public:
                     release_all(ins);
                 }
                 if (linked) break;
+                {
+                    GUID major = {}, sub = {};
+                    pin_major(out, &major, &sub);
+                    if (try_mapper_connect(out, in, major, sub)) { res = S_OK; break; }
+                }
                 /* through the splitter/decoder */
                 if (add_new(create_ffmpeg_splitter, DSW("Splitter"), &f) < 0) { res = VFW_E_CANNOT_CONNECT; break; }
                 if (connect_to_filter(out, f, nullptr) >= 0) {
@@ -1020,6 +1212,7 @@ public:
             FILTER_STATE fs;
             HRESULT hr = e.f->GetState(ms == 0xFFFFFFFF ? 0xFFFFFFFF : (DWORD)(left > 0 ? left : 0), &fs);
             if (hr == VFW_S_STATE_INTERMEDIATE) ret = hr;
+            else if (hr == (HRESULT)0x00040268 /* VFW_S_CANT_CUE */ && ret == S_OK) ret = hr;
             else if (hr < 0) return hr;
         }
         return ret;
