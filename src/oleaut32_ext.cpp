@@ -2855,6 +2855,17 @@ struct CtlFunc {
     DWORD helpctx = 0, helpstrctx = 0;
     std::vector<CtlParam> params;
 };
+static bool ctl_ieq_wstr(const std::basic_string<WCHAR> &a, const WCHAR *b)
+{
+    if (!b) return false;
+    size_t i = 0;
+    for (; i < a.size() && b[i]; ++i) {
+        WCHAR ca = (a[i] >= 'A' && a[i] <= 'Z') ? (WCHAR)(a[i] + 32) : a[i];
+        WCHAR cb = (b[i] >= 'A' && b[i] <= 'Z') ? (WCHAR)(b[i] + 32) : b[i];
+        if (ca != cb) return false;
+    }
+    return i == a.size() && !b[i];
+}
 static bool ctl_build_td(const CtlTypeDesc &src, TYPEDESC *dst, int depth = 0)
 {
     memset(dst, 0, sizeof(*dst));
@@ -3208,19 +3219,10 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         if ((funcs[index].invkind == 4 || funcs[index].invkind == 8) && max_names > 1) max_names--;
         if (cNames > max_names) return (HRESULT)0x8002802B;
         if (rgszNames[0]) {
-            auto ieq_w = [](const std::basic_string<WCHAR> &a, const WCHAR *b) -> bool {
-                size_t i = 0;
-                for (; i < a.size() && b[i]; ++i) {
-                    WCHAR ca = (a[i] >= 'A' && a[i] <= 'Z') ? (WCHAR)(a[i] + 32) : a[i];
-                    WCHAR cb = (b[i] >= 'A' && b[i] <= 'Z') ? (WCHAR)(b[i] + 32) : b[i];
-                    if (ca != cb) return false;
-                }
-                return i == a.size() && !b[i];
-            };
             int my_inv = funcs[index].invkind;
             for (size_t j = 0; j < funcs.size(); ++j) {
                 if (j == index || funcs[j].name.empty()) continue;
-                if (ieq_w(funcs[j].name, rgszNames[0])) {
+                if (ctl_ieq_wstr(funcs[j].name, rgszNames[0])) {
                     if (funcs[j].invkind == my_inv || funcs[j].invkind == 1 || my_inv == 1)
                         return (HRESULT)0x8002802C /* TYPE_E_AMBIGUOUSNAME */;
                 }
@@ -4342,17 +4344,6 @@ HRESULT WINAPI CreateTypeLibView::GetDocumentation(INT index, BSTR *pName, BSTR 
     if (pHelp) *pHelp = hc;
     if (pHelpFile && !hf.empty()) *pHelpFile = tt_SysAllocString(hf.c_str());
     return S_OK;
-}
-static bool ctl_ieq_wstr(const std::basic_string<WCHAR> &a, const WCHAR *b)
-{
-    if (!b) return false;
-    size_t i = 0;
-    for (; i < a.size() && b[i]; ++i) {
-        WCHAR ca = (a[i] >= 'A' && a[i] <= 'Z') ? (WCHAR)(a[i] + 32) : a[i];
-        WCHAR cb = (b[i] >= 'A' && b[i] <= 'Z') ? (WCHAR)(b[i] + 32) : b[i];
-        if (ca != cb) return false;
-    }
-    return i == a.size() && !b[i];
 }
 HRESULT WINAPI CreateTypeLibView::IsName(WCHAR *szNameBuf, ULONG, BOOL *pfName)
 {

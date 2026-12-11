@@ -878,8 +878,6 @@ static WINAPI LONG tt_DnsCancelQuery(DNS_QUERY_CANCEL_ *cancel)
 namespace {
 enum : DWORD { DNS_ERROR_BAD_PACKET_ = 9502, ERROR_MORE_DATA_ = 234 };
 struct DNS_HEADER_ { WORD Xid; BYTE Flags1, Flags2; WORD QuestionCount, AnswerCount, NameServerCount, AdditionalCount; };
-/* a record's charset; DnsCharSetUnknown (0), what a zeroed app-built record has, counts as Unicode as on Windows */
-int cs_of(const DNS_RECORD_ *r) { int c = (int)(r->Flags >> 3 & 3); return c ? c : CS_UNICODE; }
 /* two dnsapi strings of charsets ca/cb, exactly (TXT) or as DNS names (case and trailing dots ignored) */
 bool str_eq(const void *a, const void *b, int ca, int cb, bool name)
 {
@@ -920,9 +918,8 @@ bool record_eq(const DNS_RECORD_ *a, const DNS_RECORD_ *b)
     }
 }
 /* the records of a message whose header counts are in host order (DNS_BYTE_FLIP_HEADER_COUNTS done), every
- * section, each record marked with its section. Not checked on Windows: Wine skips the authority section and
- * returns DNS_ERROR_BAD_PACKET for a message without answers; here all sections count (the record Flags carry a
- * section for each) and no records gives DNS_INFO_NO_RECORDS, as DnsQuery does */
+ * section, each record marked with its section. Empty messages and empty responses (QR=1, Flags1 & 0x80)
+ * return DNS_ERROR_BAD_PACKET; question-only queries (QR=0) return 0 with *out == nullptr (Windows parity). */
 DWORD extract(const BYTE *msg, size_t len, int cs, DNS_RECORD_ **out)
 {
     if (!msg || !out || len < sizeof(DNS_HEADER_)) return ERROR_INVALID_PARAMETER;
@@ -938,7 +935,7 @@ DWORD extract(const BYTE *msg, size_t len, int cs, DNS_RECORD_ **out)
         if (n < 0 || (size_t)n > len - p || len - p - (size_t)n < 4) return DNS_ERROR_BAD_PACKET_;
         p += (size_t)n + 4;
     }
-    if (!h.AnswerCount && !h.NameServerCount && !h.AdditionalCount) return 0;
+    if (!h.AnswerCount && !h.NameServerCount && !h.AdditionalCount) return (h.Flags1 & 0x80) ? (DWORD)DNS_ERROR_BAD_PACKET_ : 0u;
     DNS_RECORD_ *head = nullptr, **tail = &head;
     unsigned counts[3] = { h.AnswerCount, h.NameServerCount, h.AdditionalCount };
     for (DWORD section = 1; section <= 3; section++)
@@ -1055,8 +1052,7 @@ static WINAPI BOOL tt_DnsRecordSetCompare(DNS_RECORD_ *s1, DNS_RECORD_ *s2, DNS_
             if (found) continue;
             same = false;
             if (!tail) continue;
-            int cs = cs_of(r);
-            if (DNS_RECORD_ *c = copy_record(r, cs, cs)) { *tail = c; tail = &c->pNext; }
+            if (DNS_RECORD_ *c = copy_record(r, CS_UNICODE, CS_UNICODE)) { *tail = c; tail = &c->pNext; }
         }
     };
     diff(s1, s2, d1);

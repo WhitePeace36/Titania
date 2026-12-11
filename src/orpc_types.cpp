@@ -1016,7 +1016,7 @@ const Type *tlb_type(Tlb &t, int32_t td, bool byptr, int depth, bool is_param)
         return newtype(a);
     }
     case VT_CARRAY: {
-        if (td < 0 || ref < 0 || t.ad_off <= 0 || (uint64_t)ref + 8 > (uint64_t)t.ad_len) return nullptr;
+        if (td < 0 || ref < 0 || t.ad_off <= 0 || t.ad_len <= 0 || (uint64_t)ref + 8 > (uint64_t)t.ad_len) return nullptr;
         size_t a = (size_t)t.ad_off + (size_t)ref;
         if (!t.ok(a, 8)) return nullptr;
         uint16_t dims = t.u16(a + 4);

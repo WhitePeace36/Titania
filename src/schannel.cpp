@@ -1765,7 +1765,8 @@ static WINAPI void tt_SspiZeroAuthIdentity(void *auth_id)
         size_t wipe_end = (alloc_sz != (size_t)-1 && h.cbStructureLength > alloc_sz) ? alloc_sz : (size_t)h.cbStructureLength;
         if (wipe_end < sizeof(SspiAuthIdEx2) || !tt_mem_writable(auth_id, wipe_end)) return;
         if (h.PackedCredentialsOffset >= h.cbHeaderLength && h.PackedCredentialsLength > 0 &&
-            (size_t)h.PackedCredentialsOffset + h.PackedCredentialsLength <= wipe_end) {
+            h.PackedCredentialsOffset <= wipe_end &&
+            h.PackedCredentialsLength <= wipe_end - h.PackedCredentialsOffset) {
             explicit_bzero((uint8_t *)auth_id + h.PackedCredentialsOffset, h.PackedCredentialsLength);
         }
         SspiAuthIdEx2 *mut = (SspiAuthIdEx2 *)auth_id;

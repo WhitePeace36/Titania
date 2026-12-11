@@ -4573,7 +4573,6 @@ static WINAPI DWORD tt_DavGetUNCFromHTTPPath(LPCWSTR http_path, LPWSTR buf, LPDW
         for (size_t k = 0; k + 1 < path.size(); k++) {
             if (path[k] == '/' && path[k + 1] == '/') return ERR_BAD_NET_NAME_;
         }
-        if (!path.empty() && path.back() == '/') path.pop_back();
         for (char16_t &c : path) if (c == '/') c = '\\';
     }
 
