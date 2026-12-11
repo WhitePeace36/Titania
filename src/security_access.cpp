@@ -932,7 +932,7 @@ static BOOL create_process_w(const WCHAR *app, WCHAR *cmd, void *pa, void *ta, B
     return cp(app, cmd, pa, ta, inh, flags, env, dir, si, pi);
 }
 /* the child starts with tok (NULL: the caller's token, as CreateProcessW): a primary token, opened with
- * TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY; the child gets a copy */
+ * TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY; the child gets a copy */
 static BOOL create_process_token(HANDLE tok, const WCHAR *app, WCHAR *cmd, void *pa, void *ta, BOOL inh, DWORD flags, void *env, const WCHAR *dir, void *si, void *pi)
 {
     if (!tok) return create_process_w(app, cmd, pa, ta, inh, flags, env, dir, si, pi);

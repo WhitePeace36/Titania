@@ -664,6 +664,7 @@ static WINAPI void *tt_RtlFindExportedRoutineByName(HMODULE m, const char *name)
         memcpy(&rva_names, exp + 32, 4);
         memcpy(&rva_ords,  exp + 36, 4);
         if (num_names && num_funcs && rva_funcs && rva_names && rva_ords &&
+            num_names <= SIZE_MAX / 4 && num_funcs <= SIZE_MAX / 4 &&
             tt_mem_readable(base + rva_names, (size_t)num_names * 4) &&
             tt_mem_readable(base + rva_ords,  (size_t)num_names * 2) &&
             tt_mem_readable(base + rva_funcs, (size_t)num_funcs * 4)) {

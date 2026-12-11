@@ -869,7 +869,6 @@ static WINAPI HANDLE tt_OpenServiceA(HANDLE scm, const char *name, DWORD access)
 }
 static std::string multi_sz(const WCHAR *p) { std::string r; while (p && *p) { r += w8(p) + ";"; p += tt_wcslen(p) + 1; } return r; }
 static std::string multi_sz_a(const char *p) { std::string r; while (p && *p) { r += a8(p) + ";"; p += strlen(p) + 1; } return r; }
-static std::vector<std::string> installed(void);
 static HANDLE create_service(HANDLE scm, config c, DWORD access)
 {
     if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
@@ -1995,14 +1994,21 @@ void cancel_svc_watches_locked(svc_handle *sh)
     }
 }
 
+extern "C" volatile int tt_process_exiting; /* process_thread.cpp */
+
 void *svc_watch_thread(void *)
 {
     for (;;) {
+        if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) return nullptr;
         usleep(10000);
+        if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) return nullptr;
         std::vector<std::pair<tt_object *, std::pair<void (WINAPI *)(ULONG_PTR), ULONG_PTR>>> fire;
         {
             tt::ScopedLock lk(g_svc_lock);
-            if (g_svc_watches.empty()) { g_svc_watcher_running = false; return nullptr; }
+            if (__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) || g_svc_watches.empty()) {
+                g_svc_watcher_running = false;
+                return nullptr;
+            }
             for (size_t i = 0; i < g_svc_watches.size();) {
                 SvcWatch &w = g_svc_watches[i];
                 if (!w.th_obj || !w.th_obj->u.thread.t || w.th_obj->u.thread.t->finished) {
@@ -2013,11 +2019,17 @@ void *svc_watch_thread(void *)
                 view v;
                 svc_handle tmp{ w.name, w.builtin, 0 };
                 if (!view_of(tmp, v)) {
-                    i++;
+                    tt_object_release(w.th_obj);
+                    g_svc_watches.erase(g_svc_watches.begin() + (long)i);
                     continue;
                 }
                 DWORD bit = svc_state_bit(v.st.state);
                 if (v.st.state != w.last_state && (w.mask & bit)) {
+                    if (!tt_mem_writable(w.notify, sizeof(*w.notify))) {
+                        tt_object_release(w.th_obj);
+                        g_svc_watches.erase(g_svc_watches.begin() + (long)i);
+                        continue;
+                    }
                     w.sh->last_notify_state = v.st.state;
                     w.notify->dwNotificationStatus = 0;
                     fill_status(v.st, w.notify->ServiceStatus);
@@ -2033,7 +2045,8 @@ void *svc_watch_thread(void *)
             }
         }
         for (auto &f : fire) {
-            if (f.first->u.thread.t && !f.first->u.thread.t->finished)
+            if (!__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE) &&
+                f.first->u.thread.t && !f.first->u.thread.t->finished)
                 tt_queue_apc(f.first->u.thread.t, f.second.first, f.second.second);
             tt_object_release(f.first);
         }
@@ -2077,15 +2090,17 @@ static WINAPI DWORD tt_NotifyServiceStatusChangeW(HANDLE h, DWORD mask, SERVICE_
             notify->pszServiceNames = nullptr;
             fire_now = true;
         } else {
-            g_svc_watches.push_back({ sh, sh->name, sh->builtin, mask, sh->last_notify_state, notify, th.release() });
             if (!g_svc_watcher_running) {
                 pthread_t tid;
                 pthread_attr_t attr;
                 pthread_attr_init(&attr);
                 pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-                if (pthread_create(&tid, &attr, svc_watch_thread, nullptr) == 0) g_svc_watcher_running = true;
+                int rc = pthread_create(&tid, &attr, svc_watch_thread, nullptr);
                 pthread_attr_destroy(&attr);
+                if (rc != 0) return 8 /* ERROR_NOT_ENOUGH_MEMORY */;
+                g_svc_watcher_running = true;
             }
+            g_svc_watches.push_back({ sh, sh->name, sh->builtin, mask, sh->last_notify_state, notify, th.release() });
         }
     }
     if (fire_now)

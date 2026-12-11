@@ -650,13 +650,10 @@ static NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, void *fn, ULONG
         if (res->type != TT_OBJ_CUSTOM || res->u.custom.kind != 'R' ||
             !res->u.custom.data || *(const ULONG *)res->u.custom.data != 0 /* MemoryReserveObjectTypeUserApc */)
             return ST_OBJECT_TYPE_MISMATCH;
-        if (__atomic_exchange_n(&res->nt_busy, 1u, __ATOMIC_ACQ_REL) != 0)
-            return (NTSTATUS)0xC00000F0u /* STATUS_INVALID_PARAMETER_2 */;
     }
-    if (!fn) {
-        if (res) __atomic_store_n(&res->nt_busy, 0u, __ATOMIC_RELEASE);
-        return ST_INVALID_PARAMETER;
-    }
+    if (!fn) return ST_INVALID_PARAMETER;
+    if (res && __atomic_exchange_n(&res->nt_busy, 1u, __ATOMIC_ACQ_REL) != 0)
+        return (NTSTATUS)0xC00000F0u /* STATUS_INVALID_PARAMETER_2 */;
     apc3 *a = (apc3 *)malloc(sizeof *a);
     if (!a) {
         if (res) __atomic_store_n(&res->nt_busy, 0u, __ATOMIC_RELEASE);
@@ -672,6 +669,7 @@ static NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, void *fn, ULONG
         free(a);
         return last_status();
     }
+    /* shortcut: pending apc3 reserve refs are not drained if the target thread exits without running APCs */
     res.release(); /* ownership transferred to apc3_thunk */
     return ST_SUCCESS;
 }
@@ -714,14 +712,15 @@ static WINAPI NTSTATUS tt_NtTerminateProcess(HANDLE h, LONG code)
 {
     /* First NULL handle: terminate all other threads and remember exit code; second NULL handle: exit self with that code */
     if (!h) {
-        static int null_term_seen;
-        static UINT null_term_code;
-        if (__atomic_exchange_n(&null_term_seen, 1, __ATOMIC_ACQ_REL) != 0) {
-            UINT c = __atomic_load_n(&null_term_code, __ATOMIC_ACQUIRE);
-            API(ep, "kernel32", ExitProcess, void (WINAPI *ExitProcess_t)(UINT));
-            ep(c);
+        static uint64_t null_term_state; /* bit 32 = seen, low 32 bits = exit code */
+        uint64_t expected = 0;
+        uint64_t desired = (1ULL << 32) | (uint32_t)code;
+        if (!__atomic_compare_exchange_n(&null_term_state, &expected, desired, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            UINT c = (UINT)(expected & 0xFFFFFFFFu);
+            API(tp, "kernel32", TerminateProcess, BOOL (WINAPI *TerminateProcess_t)(HANDLE, UINT));
+            tp((HANDLE)(LONG_PTR)-1, c);
+            return ST_SUCCESS;
         }
-        __atomic_store_n(&null_term_code, (UINT)code, __ATOMIC_RELEASE);
         extern void tt_terminate_other_threads(UINT code);
         tt_terminate_other_threads((UINT)code);
         return ST_SUCCESS;

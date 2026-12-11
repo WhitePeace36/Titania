@@ -1666,7 +1666,11 @@ Key *skeleton_key(const tt_skel_entry &e, bool create)
 {
     std::string p = tt_skeleton_expand(e.path);
     Key *root = !strncmp(p.c_str(), "HKCU\\", 5) ? reg.current_user : &reg.machine;
-    return walk(root, utf16(p.c_str() + 5).c_str(), create);
+    std::string sub = p.substr(5);
+    if (root == &reg.machine && !strncasecmp(sub.c_str(), "System\\CurrentControlSet", 24) &&
+        (sub.size() == 24 || sub[24] == '\\'))
+        sub.replace(0, 24, "System\\ControlSet001");
+    return walk(root, utf16(sub.c_str()).c_str(), create);
 }
 /* a REG_BINARY entry's bytes: the list's, or the user's binary SID for "{SIDBIN}" */
 std::string skeleton_binary(const tt_skel_entry &e)
@@ -1704,7 +1708,12 @@ void seed_defaults()
     Key *cs001 = walk(m, u"System\\ControlSet001", true);
     Key *ccs = walk(m, u"System\\CurrentControlSet", true);
     if (!ccs->children.empty()) {
-        merge_missing(cs001, ccs);
+        if (ccs->link) {
+            for (auto &c : ccs->children)
+                if (!c.second->vol) merge_missing(child(cs001, c.second->name, true), c.second);
+        } else {
+            merge_missing(cs001, ccs);
+        }
         for (auto &c : ccs->children) { record(OP_DELKEY, c.second); free_tree(c.second); }
         ccs->children.clear();
     }
@@ -2955,7 +2964,7 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
             u16 lp = lower(path);
             if (lp == u"software\\microsoft\\windows nt\\currentversion\\perflib\\009" ||
                 lp == u"software\\wow6432node\\microsoft\\windows nt\\currentversion\\perflib\\009") {
-                *out = (HANDLE)(ULONG_PTR)0x80000050u /* HKEY_PERFORMANCE_TEXT */;
+                *out = (HANDLE)(LONG_PTR)(LONG)0x80000050u /* HKEY_PERFORMANCE_TEXT */;
                 return ERROR_SUCCESS;
             }
         }
