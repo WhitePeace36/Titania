@@ -12314,8 +12314,11 @@ public:
             }
             ULONG w = 0;
             HRESULT hr = stream_->ptr->Write(buf, cb, &w);
-            if (written) *written = w;
-            return hr;
+            if (hr < 0) { if (written) *written = w; return hr; }
+            if (!pace_audio_) {
+                if (written) *written = w;
+                return hr;
+            }
         }
         if (pace_audio_ && cb > 0 && in_bps_ > 0) {
             uint64_t ms = ((uint64_t)cb * 1000ull) / (uint64_t)in_bps_;
@@ -12651,6 +12654,7 @@ class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
     ULONGLONG interest_ = 0;
     ULONGLONG queued_interest_ = 0;
     VARIANT_BOOL allow_fmt_chg_ = VARIANT_TRUE;
+    bool out_is_audio_ = true;
     ComBox<ISpObjectToken_> voice_tok_;
     ComBox<ISpObjectToken_> out_tok_;
     ComBox<ISpStreamFormat_> out_stream_;
@@ -12663,7 +12667,9 @@ class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
         LONG rate = 0;
         USHORT vol = 100;
         ULONG stream_num = 1;
+        bool pace = true;
         ComBox<ISpObjectToken_> tok;
+        ComBox<ISpTTSEngine_> eng;
         ComBox<ISpStreamFormat_> stm;
         std::shared_ptr<int> cancel;
     };
@@ -12725,9 +12731,15 @@ class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
     {
         static constexpr DWORD SPF_NLP_MASK_ = 1u << 6;
         HRESULT hr = S_OK;
-        if (job->tok && job->tok->ptr) {
-            ISpTTSEngine_ *eng = nullptr;
-            if (job->tok->ptr->CreateInstance(nullptr, 0x17u, IID_ISpTTSEngine_, (void **)&eng) >= 0 && eng) {
+        ComBox<ISpTTSEngine_> eng_box = job->eng;
+        if ((!eng_box || !eng_box->ptr) && job->tok && job->tok->ptr) {
+            ISpTTSEngine_ *raw = nullptr;
+            if (job->tok->ptr->CreateInstance(nullptr, 0x17u, IID_ISpTTSEngine_, (void **)&raw) >= 0 && raw)
+                eng_box = adopt_com(raw);
+        }
+        if (eng_box && eng_box->ptr) {
+            ISpTTSEngine_ *eng = eng_box->ptr;
+            {
                 WAVEFORMATEX_ wfx = default_pcm_wfx();
                 GUID fmt = SPDFID_WaveFormatEx_;
                 using fn_cotaskfree = void (WINAPI *)(void *);
@@ -12765,7 +12777,7 @@ class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
                                 wfx.nSamplesPerSec <= 384000u && out_wfx.nSamplesPerSec <= 384000u &&
                                 (uint64_t)out_wfx.nSamplesPerSec <= (uint64_t)wfx.nSamplesPerSec * 64ull &&
                                 (uint64_t)wfx.nSamplesPerSec <= (uint64_t)out_wfx.nSamplesPerSec * 64ull;
-                bool pace = !(job->stm && job->stm->ptr);
+                bool pace = job->pace;
                 auto *site = new (std::nothrow) SpTTSEngineSiteObj(
                     job->rate, job->vol, job->stm, job->cancel,
                     wfx.nSamplesPerSec, out_wfx.nSamplesPerSec, wfx.nAvgBytesPerSec,
@@ -12779,7 +12791,6 @@ class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
                 } else {
                     hr = E_OUTOFMEMORY;
                 }
-                eng->Release();
             }
         }
         return hr;
@@ -13203,6 +13214,7 @@ public:
         ComBox<ISpObjectToken_> ntok, otok;
         ComBox<ISpStreamFormat_> nstm, ostm;
         HRESULT ok_hr = S_OK;
+        bool is_audio = true;
         if (unk) {
             ISpObjectToken_ *t = nullptr;
             ISpAudio_ *aud = nullptr;
@@ -13214,6 +13226,7 @@ public:
                 ntok = adopt_com(t);
             } else if (unk->QueryInterface(IID_ISpStreamFormat_, (void **)&s) >= 0 && s) {
                 nstm = adopt_com(s);
+                is_audio = false;
             } else {
                 return E_INVALIDARG;
             }
@@ -13221,6 +13234,7 @@ public:
         pthread_mutex_lock(&mu_);
         otok = std::move(out_tok_); ostm = std::move(out_stream_);
         out_tok_ = std::move(ntok); out_stream_ = std::move(nstm);
+        out_is_audio_ = is_audio;
         allow_fmt_chg_ = allow_fmt_changes ? VARIANT_TRUE : VARIANT_FALSE;
         pthread_mutex_unlock(&mu_);
         return ok_hr;
@@ -13311,12 +13325,18 @@ public:
         ISpObjectToken_ *tok = nullptr;
         GetVoice(&tok);
         job->tok = adopt_com(tok);
+        if (job->tok && job->tok->ptr) {
+            ISpTTSEngine_ *eng = nullptr;
+            if (job->tok->ptr->CreateInstance(nullptr, 0x17u, IID_ISpTTSEngine_, (void **)&eng) >= 0 && eng)
+                job->eng = adopt_com(eng);
+        }
         job->cancel = std::make_shared<int>(0);
 
         lock_until_idle((dwFlags & SPF_PURGEBEFORESPEAK_) != 0);
         job->rate = rate_;
         job->vol = volume_;
         job->stm = out_stream_;
+        job->pace = out_is_audio_;
         ULONG n = (last_queued_ = 1);
         job->stream_num = n;
         speaking_ = true;
