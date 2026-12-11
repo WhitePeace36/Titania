@@ -1273,6 +1273,7 @@ static UINT spi_wheel_lines = 3;                                       /* SPI_GE
 static UINT spi_wheel_chars = 3;                                       /* SPI_GET/SETWHEELSCROLLCHARS */
 static BOOL spi_drag_full = TRUE;                                      /* SPI_GET/SETDRAGFULLWINDOWS */
 static BOOL spi_menu_drop = FALSE;                                     /* SPI_GET/SETMENUDROPALIGNMENT */
+static BOOL spi_client_anim = TRUE;                                    /* SPI_GET/SETCLIENTAREAANIMATION */
 static BOOL spi_font_smooth = TRUE;                                    /* SPI_GET/SETFONTSMOOTHING */
 static UINT spi_font_smooth_type = 2;                                  /* FE_FONTSMOOTHINGCLEARTYPE */
 static UINT spi_font_smooth_contrast = 1200;
@@ -1519,7 +1520,12 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         if (f & 1) spi_reg_set_sz((const WCHAR *)u"Software\\Microsoft\\Windows NT\\CurrentVersion\\Windows", (const WCHAR *)u"MenuDropAlignment", b ? "1" : "0");
         maybe_broadcast();
         return TRUE;
-    case 0x1042: case 0x104E: *(BOOL *)p = FALSE; return TRUE;
+    case 0x1042: /* SPI_GETCLIENTAREAANIMATION */ return spi_get_u32(spi_client_anim, false);
+    case 0x1043: /* SPI_SETCLIENTAREAANIMATION */
+        pthread_mutex_lock(&access_lock); spi_client_anim = p ? TRUE : FALSE; pthread_mutex_unlock(&access_lock);
+        maybe_broadcast();
+        return TRUE;
+    case 0x104E: *(BOOL *)p = FALSE; return TRUE;
     default:
         /* Other SPI_SET* actions still broadcast WM_SETTINGCHANGE when SPIF_SENDCHANGE is requested */
         if ((f & 2) && (a == 0x06 || a == 0x0F || a == 0x11 || a == 0x13 || a == 0x14 || a == 0x15 || a == 0x18 ||

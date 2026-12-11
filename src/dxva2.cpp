@@ -242,10 +242,11 @@ inline void fill_sw_vp_caps(DXVA2_VideoProcessorCaps_ *c)
 {
     memset(c, 0, sizeof(*c));
     c->DeviceCaps = 0x4; /* DXVA2_VPDev_SoftwareDevice */
-    c->InputPool = 0;    /* D3DPOOL_DEFAULT */
-    c->DeinterlaceTechnology = 0x1; /* DXVA2_DeinterlaceTech_BOBLineReplicate */
-    c->ProcAmpControlCaps = 0x1 | 0x2 | 0x4 | 0x8; /* Brightness|Contrast|Hue|Saturation */
-    c->VideoProcessorOperations = 0x1 | 0x2 | 0x4 | 0x8 | 0x10; /* YUV2RGB|StretchX|StretchY|AlphaBlend|SubStreams */
+    c->InputPool = 2;    /* D3DPOOL_SYSTEMMEM */
+    c->DeinterlaceTechnology = 0; /* DXVA2_DeinterlaceTech_Unknown */
+    c->ProcAmpControlCaps = 0;
+    /* YUV2RGB|StretchX|StretchY|SubRects|SubStreams|SubStreamsExtended|YUV2RGBExtended|PlanarAlpha */
+    c->VideoProcessorOperations = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020 | 0x0040 | 0x0080 | 0x1000;
 }
 
 inline bool fill_procamp_range(UINT cap, DXVA2_ValueRange_ *r)
@@ -453,6 +454,7 @@ public:
     HRESULT WINAPI GetCreationParameters(GUID *pDeviceGuid, DXVA2_VideoDesc_ *pVideoDesc,
                                          UINT *pRenderTargetFormat, UINT *pMaxNumSubStreams) override
     {
+        if (!pDeviceGuid && !pVideoDesc && !pRenderTargetFormat && !pMaxNumSubStreams) return E_INVALIDARG;
         if (pDeviceGuid && !tt_mem_writable(pDeviceGuid, sizeof(*pDeviceGuid))) return E_POINTER;
         if (pVideoDesc && !tt_mem_writable(pVideoDesc, sizeof(*pVideoDesc))) return E_POINTER;
         if (pRenderTargetFormat && !tt_mem_writable(pRenderTargetFormat, sizeof(*pRenderTargetFormat))) return E_POINTER;
@@ -521,8 +523,9 @@ HRESULT create_surfaces(void *dev, UINT w, UINT h, UINT n, UINT fmt, UINT pool, 
     if (shared && n) return E_INVALIDARG;   /* one shared handle names one surface */
     memset(out, 0, (n + 1) * sizeof(*out));
     for (UINT i = 0; i <= n; i++) {
-        HRESULT hr = type == DXVA2_VideoProcessorRenderTarget ? d3d9_create_render_target(dev, w, h, fmt, &out[i], shared)
-                                                             : d3d9_create_offscreen(dev, w, h, fmt, pool, &out[i], shared);
+        HRESULT hr = d3d9_create_offscreen(dev, w, h, fmt, pool, &out[i], shared);
+        if (hr < 0 && type == DXVA2_VideoProcessorRenderTarget)
+            hr = d3d9_create_render_target(dev, w, h, fmt, &out[i], shared);
         if (hr < 0) {
             for (UINT j = 0; j < i; j++) { tt_d3d::unk(out[j])->Release(); out[j] = nullptr; }
             out[i] = nullptr;
@@ -551,6 +554,7 @@ class DecoderService final : public tt::Com<DecoderService, IDirectXVideoDecoder
 public:
     explicit DecoderService(tt::IUnknown *d) : dev_(d) { d->AddRef(); }
     ~DecoderService() { dev_->Release(); }
+    void grab() { tt::Com<DecoderService, IDirectXVideoDecoderService_>::AddRef(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     { return qi(iid, out, { &IID_IDirectXVideoAccelerationService, &IID_IDirectXVideoDecoderService }); }
     HRESULT WINAPI CreateSurface(UINT w, UINT h, UINT n, UINT fmt, UINT pool, DWORD, DWORD type, void **s, HANDLE *sh) override
@@ -606,6 +610,7 @@ public:
     DWORD surface_type_ = DXVA2_VideoProcessorRenderTarget;
     explicit ProcessorService(tt::IUnknown *d) : dev_(d) { d->AddRef(); }
     ~ProcessorService() { dev_->Release(); }
+    void grab() { tt::Com<ProcessorService, IDirectXVideoProcessorService_>::AddRef(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -618,8 +623,50 @@ public:
     HRESULT WINAPI CreateSurface(UINT w, UINT h, UINT n, UINT fmt, UINT pool, DWORD, DWORD type, void **s, HANDLE *sh) override
     { return create_surfaces(dev_, w, h, n, fmt, pool, type, s, sh); }
     HRESULT WINAPI RegisterVideoProcessorSoftwareDevice(void *) override { return E_NOTIMPL_; }
-    HRESULT WINAPI GetVideoProcessorDeviceGuids(const void *, UINT *count, GUID **guids) override { return no_guids(count, guids); }
-    HRESULT WINAPI GetVideoProcessorRenderTargets(const GUID &, const void *, UINT *count, UINT **formats) override { return no_formats(count, formats); }
+    static bool sw_vp_input_ok(UINT fmt)
+    {
+        return fmt == 21u /* A8R8G8B8 */ || fmt == 22u /* X8R8G8B8 */ ||
+               fmt == 0x32595559u /* YUY2 */ || fmt == 0x56555941u /* AYUV */ ||
+               fmt == 0x3231564eu /* NV12 */ || fmt == 0x32315659u /* YV12 */;
+    }
+    HRESULT WINAPI GetVideoProcessorDeviceGuids(const void *desc, UINT *count, GUID **guids) override
+    {
+        if (!count || !guids || !tt_mem_writable(count, sizeof(*count)) || !tt_mem_writable(guids, sizeof(*guids)))
+            return E_POINTER;
+        *count = 0;
+        *guids = nullptr;
+        if (!desc || !tt_mem_readable(desc, sizeof(tt_dxva2::DXVA2_VideoDesc_))) return E_INVALIDARG;
+        tt_dxva2::DXVA2_VideoDesc_ vd = {};
+        memcpy(&vd, desc, sizeof(vd));
+        if (!sw_vp_input_ok(vd.Format)) return S_OK;
+        GUID *out = (GUID *)tt_heap_alloc(sizeof(GUID), false);
+        if (!out) return E_OUTOFMEMORY;
+        *out = DXVA2_VideoProcSoftwareDevice_;
+        *count = 1;
+        *guids = out;
+        return S_OK;
+    }
+    HRESULT WINAPI GetVideoProcessorRenderTargets(const GUID &g, const void *desc, UINT *count, UINT **formats) override
+    {
+        if (!count || !formats || !tt_mem_writable(count, sizeof(*count)) || !tt_mem_writable(formats, sizeof(*formats)))
+            return E_POINTER;
+        *count = 0;
+        *formats = nullptr;
+        const GUID *pg = tt_refiid_ptr(g);
+        if (!pg || !tt_mem_readable(pg, sizeof(GUID)) || !desc || !tt_mem_readable(desc, sizeof(tt_dxva2::DXVA2_VideoDesc_)))
+            return E_INVALIDARG;
+        if (!(*pg == DXVA2_VideoProcSoftwareDevice_)) return E_INVALIDARG;
+        tt_dxva2::DXVA2_VideoDesc_ vd = {};
+        memcpy(&vd, desc, sizeof(vd));
+        if (!sw_vp_input_ok(vd.Format)) return E_FAIL;
+        UINT *out = (UINT *)tt_heap_alloc(2 * sizeof(UINT), false);
+        if (!out) return E_OUTOFMEMORY;
+        out[0] = 22u; /* D3DFMT_X8R8G8B8 */
+        out[1] = 21u; /* D3DFMT_A8R8G8B8 */
+        *count = 2;
+        *formats = out;
+        return S_OK;
+    }
     HRESULT WINAPI GetVideoProcessorSubStreamFormats(const GUID &, const void *, UINT, UINT *count, UINT **formats) override { return no_formats(count, formats); }
     HRESULT WINAPI GetVideoProcessorCaps(const GUID &g, const void *desc, UINT rt, void *caps) override
     {
@@ -659,7 +706,7 @@ public:
     {
         if (!proc || !tt_mem_writable(proc, sizeof(*proc))) return E_POINTER;
         *proc = nullptr;
-        if (!tt_mem_readable(&g, sizeof(GUID)) || !desc || !rt || substreams > 16) return E_INVALIDARG;
+        if (!tt_mem_readable(&g, sizeof(GUID)) || !desc || !rt || substreams > 15) return E_INVALIDARG;
         if (!tt_mem_readable(desc, sizeof(tt_dxva2::DXVA2_VideoDesc_))) return E_POINTER;
         tt_dxva2::DXVA2_VideoDesc_ vd = {};
         memcpy(&vd, desc, sizeof(vd));
@@ -718,9 +765,29 @@ struct IDirect3DDeviceManager9_ : tt::IUnknown {
 namespace {
 class DeviceManager9 final : public tt::Com<DeviceManager9, IDirect3DDeviceManager9_> {
     VideoDeviceHandles h_{true};   /* locked per handle, not per thread */
+    pthread_mutex_t svc_lock_ = PTHREAD_MUTEX_INITIALIZER;
+    uint64_t svc_gen_ = 0;
+    tt::IUnknown *svc_dev_ = nullptr;
+    ProcessorService *proc_svc_ = nullptr;
+    DecoderService *dec_svc_ = nullptr;
+    void clear_services()
+    {
+        ProcessorService *ps = nullptr;
+        DecoderService *ds = nullptr;
+        {
+            tt::ScopedLock l(svc_lock_);
+            ++svc_gen_;
+            svc_dev_ = nullptr;
+            ps = proc_svc_; proc_svc_ = nullptr;
+            ds = dec_svc_; dec_svc_ = nullptr;
+        }
+        if (ps) ps->Release();
+        if (ds) ds->Release();
+    }
 public:
     const UINT token;
     explicit DeviceManager9(UINT t) : token(t) {}
+    ~DeviceManager9() { clear_services(); pthread_mutex_destroy(&svc_lock_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDirect3DDeviceManager9 }); }
     HRESULT WINAPI ResetDevice(tt::IUnknown *device, UINT t) override
     {
@@ -728,6 +795,7 @@ public:
         void *d = nullptr;
         if (device->QueryInterface(IID_IDirect3DDevice9_, &d) < 0 || !d) return E_INVALIDARG;
         h_.reset((tt::IUnknown *)d);
+        clear_services();
         return S_OK;
     }
     HRESULT WINAPI OpenDeviceHandle(HANDLE *h) override { return h_.open(h); }
@@ -759,14 +827,75 @@ public:
     }
     HRESULT WINAPI GetVideoService(HANDLE h, const GUID &iid, void **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
-        tt::IUnknown *d;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        tt::IUnknown *d = nullptr;
         HRESULT hr = h_.device(h, &d);
         if (hr < 0) return hr;
-        hr = create_service(d, iid, out);
+        if (*piid == IID_IDirectXVideoDecoderService) {
+            DecoderService *ds = nullptr, *fresh = nullptr, *old_ds = nullptr;
+            ProcessorService *old_ps = nullptr;
+            uint64_t gen = 0;
+            {
+                tt::ScopedLock l(svc_lock_);
+                gen = svc_gen_;
+                if (svc_dev_ == d && dec_svc_) { ds = dec_svc_; ds->grab(); }
+            }
+            if (!ds) {
+                fresh = new (std::nothrow) DecoderService(d);
+                if (!fresh) { d->Release(); return E_OUTOFMEMORY; }
+                tt::ScopedLock l(svc_lock_);
+                if (svc_gen_ != gen) {
+                    ds = fresh; fresh = nullptr;
+                } else {
+                    if (svc_dev_ != d) { old_ds = dec_svc_; dec_svc_ = nullptr; old_ps = proc_svc_; proc_svc_ = nullptr; svc_dev_ = d; }
+                    if (!dec_svc_) { dec_svc_ = fresh; fresh = nullptr; }
+                    ds = dec_svc_;
+                    ds->grab();
+                }
+            }
+            if (old_ds) old_ds->Release();
+            if (old_ps) old_ps->Release();
+            if (fresh) fresh->Release();
+            d->Release();
+            *out = static_cast<IDirectXVideoDecoderService_ *>(ds);
+            return S_OK;
+        }
+        if (*piid == IID_IDirectXVideoProcessorService || *piid == IID_IDirectXVideoAccelerationService ||
+            *piid == IID_IDirectXVideoMemoryConfiguration) {
+            ProcessorService *ps = nullptr, *fresh = nullptr, *old_ps = nullptr;
+            DecoderService *old_ds = nullptr;
+            uint64_t gen = 0;
+            {
+                tt::ScopedLock l(svc_lock_);
+                gen = svc_gen_;
+                if (svc_dev_ == d && proc_svc_) { ps = proc_svc_; ps->grab(); }
+            }
+            if (!ps) {
+                fresh = new (std::nothrow) ProcessorService(d);
+                if (!fresh) { d->Release(); return E_OUTOFMEMORY; }
+                tt::ScopedLock l(svc_lock_);
+                if (svc_gen_ != gen) {
+                    ps = fresh; fresh = nullptr;
+                } else {
+                    if (svc_dev_ != d) { old_ds = dec_svc_; dec_svc_ = nullptr; old_ps = proc_svc_; proc_svc_ = nullptr; svc_dev_ = d; }
+                    if (!proc_svc_) { proc_svc_ = fresh; fresh = nullptr; }
+                    ps = proc_svc_;
+                    ps->grab();
+                }
+            }
+            if (old_ds) old_ds->Release();
+            if (old_ps) old_ps->Release();
+            if (fresh) fresh->Release();
+            d->Release();
+            hr = ps->QueryInterface(*piid, out);
+            ps->Release();
+            return hr;
+        }
         d->Release();
-        return hr;
+        return E_NOINTERFACE;
     }
 };
 UINT next_token;

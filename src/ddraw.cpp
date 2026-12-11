@@ -215,6 +215,22 @@ struct IDD7 : IDDBase {
     virtual HRESULT WINAPI EvaluateMode(DWORD flags, DWORD *timeout) = 0;
 };
 
+struct ID3D1 : tt::IUnknown {   /* IDirect3D */
+    virtual HRESULT WINAPI Initialize(A) = 0;
+    virtual HRESULT WINAPI EnumDevices(A, A) = 0;
+    virtual HRESULT WINAPI CreateLight(A, A) = 0;
+    virtual HRESULT WINAPI CreateMaterial(A, A) = 0;
+    virtual HRESULT WINAPI CreateViewport(A, A) = 0;
+    virtual HRESULT WINAPI FindDevice(A, A) = 0;
+};
+struct ID3D2 : tt::IUnknown {   /* IDirect3D2 */
+    virtual HRESULT WINAPI EnumDevices(A, A) = 0;
+    virtual HRESULT WINAPI CreateLight(A, A) = 0;
+    virtual HRESULT WINAPI CreateMaterial(A, A) = 0;
+    virtual HRESULT WINAPI CreateViewport(A, A) = 0;
+    virtual HRESULT WINAPI FindDevice(A, A) = 0;
+    virtual HRESULT WINAPI CreateDevice(A, A, void **out) = 0;
+};
 struct ID3D3 : tt::IUnknown {   /* IDirect3D3 */
     virtual HRESULT WINAPI EnumDevices(A, A) = 0;
     virtual HRESULT WINAPI CreateLight(A, A) = 0;
@@ -371,6 +387,8 @@ TT_GUID(IID_IDirectDrawClipper, 0x6C14DB85, 0xA733, 0x11CE, 0xA5, 0x21, 0x00, 0x
 TT_GUID(CLSID_DirectDraw, 0xD7B70EE0, 0x4340, 0x11CF, 0xB0, 0x63, 0x00, 0x20, 0xAF, 0xC2, 0xCD, 0x35);
 TT_GUID(CLSID_DirectDraw7, 0x3C305196, 0x50DB, 0x11D3, 0x9C, 0xFE, 0x00, 0xC0, 0x4F, 0xD9, 0x30, 0xC5);
 TT_GUID(CLSID_DirectDrawClipper, 0x593817A0, 0x7DB3, 0x11CF, 0xA2, 0xDE, 0x00, 0xAA, 0x00, 0xb9, 0x33, 0x56);
+TT_GUID(IID_IDirect3D,  0x3bba0080, 0x2421, 0x11cf, 0xa3, 0x1a, 0x00, 0xaa, 0x00, 0xb9, 0x33, 0x56);
+TT_GUID(IID_IDirect3D2, 0x6aae1ec1, 0x662a, 0x11d0, 0x88, 0x9d, 0x00, 0xaa, 0x00, 0xbb, 0xb7, 0x6a);
 TT_GUID(IID_IDirect3D7, 0xf5049e77, 0x4861, 0x11d2, 0xa4, 0x07, 0x00, 0xa0, 0xc9, 0x06, 0x29, 0xa8);
 TT_GUID(IID_IDirect3D3, 0xbb223240, 0xe72b, 0x11d0, 0xa9, 0xb4, 0x00, 0xaa, 0x00, 0xc0, 0x99, 0x3e);
 TT_GUID(IID_IDirect3DDevice7, 0xf5049e79, 0x4861, 0x11d2, 0xa4, 0x07, 0x00, 0xa0, 0xc9, 0x06, 0x29, 0xa8);
@@ -856,6 +874,32 @@ public:
     HRESULT WINAPI EvaluateMode(DWORD, DWORD *) override { return DDERR_UNSUPPORTED; }
 };
 
+class D3D1Iface final : public ID3D1 {
+public:
+    DirectDraw *d = nullptr;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI Initialize(A) override { return DDERR_ALREADYINITIALIZED; }
+    HRESULT WINAPI EnumDevices(A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI CreateLight(A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI CreateMaterial(A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI CreateViewport(A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI FindDevice(A, A) override { return DDERR_UNSUPPORTED; }
+};
+class D3D2Iface final : public ID3D2 {
+public:
+    DirectDraw *d = nullptr;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI EnumDevices(A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI CreateLight(A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI CreateMaterial(A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI CreateViewport(A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI FindDevice(A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI CreateDevice(A, A, void **out) override { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return DDERR_UNSUPPORTED; }
+};
 /* both share the DirectDraw object's reference count (as Windows' IDirect3D7 shares IDirectDraw7's) */
 class D3D3Iface final : public ID3D3 {
 public:
@@ -889,6 +933,8 @@ public:
 struct DirectDraw {
     DD1Iface i1;
     DD7Iface i2, i3, i4, i7;        /* i3: IDirectDraw3 (IDirectDraw2 + GetSurfaceFromDC), ddrawex's objects only */
+    D3D1Iface d3d1;
+    D3D2Iface d3d2;
     D3D3Iface d3d3;
     D3D7Iface d3d7;
     LONG refs = 1;                  /* total application references across all interfaces */
@@ -2470,6 +2516,26 @@ public:
     }
 };
 
+HRESULT D3D1Iface::QueryInterface(const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid) { *out = nullptr; return E_POINTER; }
+    if (*piid == IID_IDirect3D || *piid == IID_IUnknown) { AddRef(); *out = static_cast<ID3D1 *>(this); return S_OK; }
+    return d->i1.QueryInterface(*piid, out);
+}
+ULONG D3D1Iface::AddRef() { return d->i1.AddRef(); }
+ULONG D3D1Iface::Release() { return d->i1.Release(); }
+HRESULT D3D2Iface::QueryInterface(const GUID &iid, void **out)
+{
+    if (!out) return E_POINTER;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid) { *out = nullptr; return E_POINTER; }
+    if (*piid == IID_IDirect3D2 || *piid == IID_IUnknown) { AddRef(); *out = static_cast<ID3D2 *>(this); return S_OK; }
+    return d->i2.QueryInterface(*piid, out);
+}
+ULONG D3D2Iface::AddRef() { return d->i2.AddRef(); }
+ULONG D3D2Iface::Release() { return d->i2.Release(); }
 HRESULT D3D3Iface::QueryInterface(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
@@ -2692,6 +2758,8 @@ template <class B> HRESULT DDImpl<B>::QueryInterface(const GUID &iid, void **out
     else if (iid == IID_IDirectDraw4) v = 4;
     else if (iid == IID_IDirectDraw7) v = 7;
     if (!v) {
+        if (iid == IID_IDirect3D) { d->d3d1.AddRef(); *out = static_cast<ID3D1 *>(&d->d3d1); return S_OK; }
+        if (iid == IID_IDirect3D2) { d->d3d2.AddRef(); *out = static_cast<ID3D2 *>(&d->d3d2); return S_OK; }
         /* Direct3D 3-7 is d7vk's, which sits on top of this DirectDraw: the shells it needs, only for it */
         if ((iid == IID_IDirect3D3 || iid == IID_IDirect3D7) && from_wrapper(__builtin_return_address(0))) {
             if (iid == IID_IDirect3D3) { d->d3d3.AddRef(); *out = static_cast<ID3D3 *>(&d->d3d3); }
@@ -3145,6 +3213,7 @@ DirectDraw *dd_new(int init_ver = 1)
     d->i3.d = d; d->i3.ver = 3;
     d->i4.d = d; d->i4.ver = 4;
     d->i7.d = d; d->i7.ver = 7;
+    d->d3d1.d = d; d->d3d2.d = d;
     d->d3d3.d = d; d->d3d7.d = d;
     *dd_ref_ptr(d, init_ver) = 1;
     Guard g;

@@ -419,6 +419,13 @@ void Effect::GetInput(UINT32 i, ID2D1Image **img)
 TT_GUID(IID_ID2D1EffectImpl_,      0xa248fd3f, 0x3e6c, 0x4e63, 0x9f, 0x03, 0x7f, 0x68, 0xec, 0xc9, 0x1d, 0xb9);
 TT_GUID(IID_ID2D1EffectContext_,   0x3d9f916b, 0x27dc, 0x4ad7, 0xb4, 0xf1, 0x64, 0x94, 0x53, 0x40, 0xf5, 0x63);
 TT_GUID(IID_ID2D1TransformGraph_,  0x13d29038, 0xc3e6, 0x4034, 0x90, 0x81, 0x13, 0xb5, 0x3a, 0x41, 0x79, 0x92);
+TT_GUID(IID_ID2D1TransformNode_,   0xb2efe1e7, 0x729f, 0x4102, 0x94, 0x9f, 0x50, 0x5f, 0xa2, 0x1b, 0xf6, 0x66);
+TT_GUID(IID_ID2D1ConcreteTransform_, 0x1a799d8a, 0x69f7, 0x4e4c, 0x9f, 0xed, 0x43, 0x7c, 0xcc, 0x66, 0x84, 0xcc);
+TT_GUID(IID_ID2D1BlendTransform_,  0x63ac0b32, 0xba44, 0x450f, 0x88, 0x06, 0x7f, 0x4c, 0xa1, 0xff, 0x2f, 0x1b);
+TT_GUID(IID_ID2D1BorderTransform_, 0x4998735c, 0x3a19, 0x473c, 0x97, 0x81, 0x65, 0x68, 0x47, 0xe3, 0xa3, 0x47);
+TT_GUID(IID_ID2D1OffsetTransform_, 0x3fe6adea, 0x7643, 0x4f53, 0xbd, 0x14, 0xa0, 0xce, 0x63, 0xf2, 0x40, 0x42);
+TT_GUID(IID_ID2D1BoundsAdjustmentTransform_, 0x90f732e2, 0x5092, 0x4606, 0xa8, 0x19, 0x86, 0x51, 0x97, 0x0b, 0xac, 0xcd);
+TT_GUID(IID_ID2D1VertexBuffer_,    0x9b8b1336, 0x00a5, 0x4668, 0x92, 0xb7, 0xce, 0xd5, 0xd8, 0xbf, 0x9b, 0x7b);
 
 typedef HRESULT (WINAPI *effect_factory_fn)(tt::IUnknown **effect_impl);
 typedef HRESULT (WINAPI *prop_set_fn)(tt::IUnknown *effect, const BYTE *data, UINT32 size);
@@ -429,6 +436,46 @@ struct PropertyBinding_ {
     prop_get_fn getFunction;
 };
 struct D2D1_POINT_2L_ { int32_t x, y; };
+struct D2D1_RECT_L_ { int32_t left, top, right, bottom; };
+struct D2D1_BLEND_DESC_ {
+    UINT32 src, dst, op, src_a, dst_a, op_a;
+    float factor[4];
+};
+struct ID2D1TransformNode_ : tt::IUnknown {
+    virtual UINT32 WINAPI GetInputCount() = 0;
+};
+struct ID2D1ConcreteTransform_ : ID2D1TransformNode_ {
+    virtual HRESULT WINAPI SetOutputBuffer(UINT32 precision, UINT32 depth) = 0;
+    virtual void WINAPI SetCached(BOOL cached) = 0;
+};
+struct ID2D1BlendTransform_ : ID2D1ConcreteTransform_ {
+    virtual void WINAPI SetDescription(const D2D1_BLEND_DESC_ *desc) = 0;
+    virtual void WINAPI GetDescription(D2D1_BLEND_DESC_ *desc) = 0;
+};
+struct ID2D1BorderTransform_ : ID2D1ConcreteTransform_ {
+    virtual void WINAPI SetExtendModeX(UINT32 mode) = 0;
+    virtual void WINAPI SetExtendModeY(UINT32 mode) = 0;
+    virtual UINT32 WINAPI GetExtendModeX() = 0;
+    virtual UINT32 WINAPI GetExtendModeY() = 0;
+};
+struct ID2D1OffsetTransform_ : ID2D1TransformNode_ {
+    virtual void WINAPI SetOffset(D2D1_POINT_2L_ offset) = 0;
+    virtual D2D1_POINT_2L_ *WINAPI GetOffset(D2D1_POINT_2L_ *ret) = 0;
+};
+struct ID2D1BoundsAdjustmentTransform_ : ID2D1TransformNode_ {
+    virtual void WINAPI SetOutputBounds(const D2D1_RECT_L_ *bounds) = 0;
+    virtual void WINAPI GetOutputBounds(D2D1_RECT_L_ *bounds) = 0;
+};
+struct D2D1_VERTEX_BUFFER_PROPS_ {
+    UINT32 inputCount;
+    UINT32 usage;
+    const BYTE *data;
+    UINT32 byteWidth;
+};
+struct ID2D1VertexBuffer_ : tt::IUnknown {
+    virtual HRESULT WINAPI Map(BYTE **data, UINT32 size) = 0;
+    virtual HRESULT WINAPI Unmap() = 0;
+};
 struct ID2D1TransformGraph_ : tt::IUnknown {
     virtual UINT32 WINAPI GetInputCount() = 0;
     virtual HRESULT WINAPI SetSingleTransformNode(tt::IUnknown *node) = 0;
@@ -721,27 +768,220 @@ static bool dxbc_is_stage(const BYTE *buf, UINT32 size, UINT16 expected_type)
     return false;
 }
 
+class BlendTransformImpl final : public tt::Com<BlendTransformImpl, ID2D1BlendTransform_> {
+public:
+    UINT32 num_inputs_;
+    D2D1_BLEND_DESC_ desc_;
+    UINT32 precision_ = 0, depth_ = 0;
+    BOOL cached_ = FALSE;
+    BlendTransformImpl(UINT32 n, const D2D1_BLEND_DESC_ &d) : num_inputs_(n), desc_(d) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_ID2D1BlendTransform_, &IID_ID2D1ConcreteTransform_, &IID_ID2D1TransformNode_ });
+    }
+    UINT32 WINAPI GetInputCount() override { return num_inputs_; }
+    HRESULT WINAPI SetOutputBuffer(UINT32 p, UINT32 d) override
+    {
+        if (p > 5u || d > 2u) return E_INVALIDARG;
+        precision_ = p; depth_ = d; return S_OK;
+    }
+    void WINAPI SetCached(BOOL c) override { cached_ = c ? TRUE : FALSE; }
+    void WINAPI SetDescription(const D2D1_BLEND_DESC_ *d) override
+    {
+        if (d && tt_mem_readable(d, sizeof(*d))) desc_ = *d;
+    }
+    void WINAPI GetDescription(D2D1_BLEND_DESC_ *d) override
+    {
+        if (d && tt_mem_writable(d, sizeof(*d))) *d = desc_;
+    }
+};
+
+class BorderTransformImpl final : public tt::Com<BorderTransformImpl, ID2D1BorderTransform_> {
+public:
+    UINT32 mx_, my_, precision_ = 0, depth_ = 0;
+    BOOL cached_ = FALSE;
+    BorderTransformImpl(UINT32 mx, UINT32 my) : mx_(mx), my_(my) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_ID2D1BorderTransform_, &IID_ID2D1ConcreteTransform_, &IID_ID2D1TransformNode_ });
+    }
+    UINT32 WINAPI GetInputCount() override { return 1; }
+    HRESULT WINAPI SetOutputBuffer(UINT32 p, UINT32 d) override
+    {
+        if (p > 5u || d > 2u) return E_INVALIDARG;
+        precision_ = p; depth_ = d; return S_OK;
+    }
+    void WINAPI SetCached(BOOL c) override { cached_ = c ? TRUE : FALSE; }
+    void WINAPI SetExtendModeX(UINT32 m) override { if (m <= 2u) mx_ = m; }
+    void WINAPI SetExtendModeY(UINT32 m) override { if (m <= 2u) my_ = m; }
+    UINT32 WINAPI GetExtendModeX() override { return mx_; }
+    UINT32 WINAPI GetExtendModeY() override { return my_; }
+};
+
+class OffsetTransformImpl final : public tt::Com<OffsetTransformImpl, ID2D1OffsetTransform_> {
+public:
+    D2D1_POINT_2L_ offset_;
+    explicit OffsetTransformImpl(D2D1_POINT_2L_ o) : offset_(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_ID2D1OffsetTransform_, &IID_ID2D1TransformNode_ });
+    }
+    UINT32 WINAPI GetInputCount() override { return 1; }
+    void WINAPI SetOffset(D2D1_POINT_2L_ o) override { offset_ = o; }
+    D2D1_POINT_2L_ *WINAPI GetOffset(D2D1_POINT_2L_ *ret) override
+    {
+        if (ret && tt_mem_writable(ret, sizeof(*ret))) *ret = offset_;
+        return ret;
+    }
+};
+
+class BoundsAdjustmentTransformImpl final : public tt::Com<BoundsAdjustmentTransformImpl, ID2D1BoundsAdjustmentTransform_> {
+public:
+    D2D1_RECT_L_ bounds_;
+    explicit BoundsAdjustmentTransformImpl(const D2D1_RECT_L_ &r) : bounds_(r) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_ID2D1BoundsAdjustmentTransform_, &IID_ID2D1TransformNode_ });
+    }
+    UINT32 WINAPI GetInputCount() override { return 1; }
+    void WINAPI SetOutputBounds(const D2D1_RECT_L_ *r) override
+    {
+        if (r && tt_mem_readable(r, sizeof(*r))) bounds_ = *r;
+    }
+    void WINAPI GetOutputBounds(D2D1_RECT_L_ *r) override
+    {
+        if (r && tt_mem_writable(r, sizeof(*r))) *r = bounds_;
+    }
+};
+
 class TransformGraphImpl final : public tt::Com<TransformGraphImpl, ID2D1TransformGraph_> {
 public:
     UINT32 input_count_;
+    std::vector<ID2D1TransformNode_ *> nodes_;
+    ID2D1TransformNode_ *output_ = nullptr;
+    bool single_ = false;
     explicit TransformGraphImpl(UINT32 n) : input_count_(n) {}
+    ~TransformGraphImpl() { clear_nodes(); }
+    void clear_nodes()
+    {
+        for (auto *n : nodes_) n->Release();
+        nodes_.clear();
+        output_ = nullptr;
+        single_ = false;
+    }
+    bool has_node(tt::IUnknown *u, ID2D1TransformNode_ **out_tn = nullptr)
+    {
+        if (!u) return false;
+        ID2D1TransformNode_ *tn = nullptr;
+        if (u->QueryInterface(IID_ID2D1TransformNode_, (void **)&tn) < 0 || !tn) return false;
+        bool found = false;
+        for (auto *n : nodes_) if (n == tn) { found = true; break; }
+        if (found && out_tn) *out_tn = tn;
+        else tn->Release();
+        return found;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1TransformGraph_ }); }
     UINT32 WINAPI GetInputCount() override { return input_count_; }
-    HRESULT WINAPI SetSingleTransformNode(tt::IUnknown *) override { return S_OK; }
-    HRESULT WINAPI AddNode(tt::IUnknown *) override { return S_OK; }
-    HRESULT WINAPI RemoveNode(tt::IUnknown *) override { return S_OK; }
-    HRESULT WINAPI SetOutputNode(tt::IUnknown *) override { return S_OK; }
-    HRESULT WINAPI ConnectNode(tt::IUnknown *, tt::IUnknown *, UINT32) override { return S_OK; }
-    HRESULT WINAPI ConnectToEffectInput(UINT32, tt::IUnknown *, UINT32) override { return S_OK; }
-    void WINAPI Clear() override {}
-    HRESULT WINAPI SetPassthroughGraph(UINT32) override { return S_OK; }
+    HRESULT WINAPI SetSingleTransformNode(tt::IUnknown *u) override
+    {
+        if (!u) return E_INVALIDARG;
+        ID2D1TransformNode_ *tn = nullptr;
+        if (u->QueryInterface(IID_ID2D1TransformNode_, (void **)&tn) < 0 || !tn) return E_INVALIDARG;
+        if (tn->GetInputCount() != input_count_) { tn->Release(); return E_INVALIDARG; }
+        clear_nodes();
+        nodes_.push_back(tn);
+        output_ = tn;
+        single_ = true;
+        return S_OK;
+    }
+    HRESULT WINAPI AddNode(tt::IUnknown *u) override
+    {
+        if (!u || single_) return E_INVALIDARG;
+        ID2D1TransformNode_ *tn = nullptr;
+        if (u->QueryInterface(IID_ID2D1TransformNode_, (void **)&tn) < 0 || !tn) return E_INVALIDARG;
+        for (auto *n : nodes_) if (n == tn) { tn->Release(); return E_INVALIDARG; }
+        nodes_.push_back(tn);
+        return S_OK;
+    }
+    HRESULT WINAPI RemoveNode(tt::IUnknown *u) override
+    {
+        if (!u) return E_INVALIDARG;
+        ID2D1TransformNode_ *tn = nullptr;
+        if (u->QueryInterface(IID_ID2D1TransformNode_, (void **)&tn) < 0 || !tn) return (HRESULT)0x80070490u; /* ERROR_NOT_FOUND */
+        for (size_t i = 0; i < nodes_.size(); i++) {
+            if (nodes_[i] == tn) {
+                if (output_ == tn) output_ = nullptr;
+                nodes_[i]->Release();
+                nodes_.erase(nodes_.begin() + (long)i);
+                tn->Release();
+                return S_OK;
+            }
+        }
+        tn->Release();
+        return (HRESULT)0x80070490u;
+    }
+    HRESULT WINAPI SetOutputNode(tt::IUnknown *u) override
+    {
+        ID2D1TransformNode_ *tn = nullptr;
+        if (!has_node(u, &tn)) return (HRESULT)0x80070490u;
+        output_ = tn;
+        tn->Release();
+        return S_OK;
+    }
+    HRESULT WINAPI ConnectNode(tt::IUnknown *from, tt::IUnknown *to, UINT32 idx) override
+    {
+        ID2D1TransformNode_ *fn = nullptr, *tn = nullptr;
+        if (!has_node(from, &fn)) return (HRESULT)0x80070490u;
+        if (!has_node(to, &tn)) { fn->Release(); return (HRESULT)0x80070490u; }
+        UINT32 cnt = tn->GetInputCount();
+        fn->Release();
+        tn->Release();
+        return idx < cnt ? S_OK : E_INVALIDARG;
+    }
+    HRESULT WINAPI ConnectToEffectInput(UINT32 eff_idx, tt::IUnknown *u, UINT32 node_idx) override
+    {
+        ID2D1TransformNode_ *tn = nullptr;
+        if (!has_node(u, &tn)) return (HRESULT)0x80070490u;
+        UINT32 cnt = tn->GetInputCount();
+        tn->Release();
+        if (eff_idx >= input_count_ || node_idx >= cnt) return E_INVALIDARG;
+        return S_OK;
+    }
+    void WINAPI Clear() override { clear_nodes(); }
+    HRESULT WINAPI SetPassthroughGraph(UINT32 idx) override
+    {
+        if (idx >= input_count_) return E_INVALIDARG;
+        clear_nodes();
+        return S_OK;
+    }
+};
+
+class VertexBufferImpl final : public tt::Com<VertexBufferImpl, ID2D1VertexBuffer_> {
+public:
+    std::vector<BYTE> data_;
+    explicit VertexBufferImpl(std::vector<BYTE> d) : data_(std::move(d)) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1VertexBuffer_ }); }
+    HRESULT WINAPI Map(BYTE **out, UINT32 size) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        if (size > data_.size()) return E_INVALIDARG;
+        *out = data_.data();
+        return S_OK;
+    }
+    HRESULT WINAPI Unmap() override { return S_OK; }
 };
 
 class EffectContextImpl final : public tt::Com<EffectContextImpl, ID2D1EffectContext_> {
 public:
     Device *dev_;
+    std::vector<std::pair<GUID, VertexBufferImpl *>> vbufs_;
     explicit EffectContextImpl(Device *d) : dev_(d) { dev_->AddRef(); }
-    ~EffectContextImpl() { dev_->Release(); }
+    ~EffectContextImpl()
+    {
+        for (auto &kv : vbufs_) kv.second->Release();
+        vbufs_.clear();
+        dev_->Release();
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID2D1EffectContext_ }); }
     void WINAPI GetDpi(float *dx, float *dy) override { if (dx) *dx = 96.0f; if (dy) *dy = 96.0f; }
     HRESULT WINAPI CreateEffect(const GUID &clsid, tt::IUnknown **effect) override { return effect_create(dev_, clsid, effect); }
@@ -754,10 +994,48 @@ public:
         return best ? S_OK : (HRESULT)0x88990026; /* D2DERR_INSUFFICIENT_DEVICE_CAPABILITIES */
     }
     HRESULT WINAPI CreateTransformNodeFromEffect(tt::IUnknown *, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateBlendTransform(UINT32, const void *, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateBorderTransform(UINT32, UINT32, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateOffsetTransform(D2D1_POINT_2L_, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateBoundsAdjustmentTransform(const void *, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateBlendTransform(UINT32 num_inputs, const void *desc, tt::IUnknown **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        *out = nullptr;
+        if (!num_inputs || !desc || !tt_mem_readable(desc, sizeof(D2D1_BLEND_DESC_))) return E_INVALIDARG;
+        D2D1_BLEND_DESC_ bd{};
+        memcpy(&bd, desc, sizeof(bd));
+        auto *t = new (std::nothrow) BlendTransformImpl(num_inputs, bd);
+        if (!t) return E_OUTOFMEMORY;
+        *out = t;
+        return S_OK;
+    }
+    HRESULT WINAPI CreateBorderTransform(UINT32 mx, UINT32 my, tt::IUnknown **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        *out = nullptr;
+        auto *t = new (std::nothrow) BorderTransformImpl(mx, my);
+        if (!t) return E_OUTOFMEMORY;
+        *out = t;
+        return S_OK;
+    }
+    HRESULT WINAPI CreateOffsetTransform(D2D1_POINT_2L_ offset, tt::IUnknown **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        *out = nullptr;
+        auto *t = new (std::nothrow) OffsetTransformImpl(offset);
+        if (!t) return E_OUTOFMEMORY;
+        *out = t;
+        return S_OK;
+    }
+    HRESULT WINAPI CreateBoundsAdjustmentTransform(const void *rc, tt::IUnknown **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        *out = nullptr;
+        if (!rc || !tt_mem_readable(rc, sizeof(D2D1_RECT_L_))) return E_INVALIDARG;
+        D2D1_RECT_L_ r{};
+        memcpy(&r, rc, sizeof(r));
+        auto *t = new (std::nothrow) BoundsAdjustmentTransformImpl(r);
+        if (!t) return E_OUTOFMEMORY;
+        *out = t;
+        return S_OK;
+    }
     HRESULT load_shader_common(const GUID &id, const BYTE *buf, UINT32 size, UINT16 stage)
     {
         const GUID *pid = tt_refiid_ptr(id);
@@ -782,8 +1060,69 @@ public:
     }
     HRESULT WINAPI CreateResourceTexture(const GUID *, const void *, const BYTE *, const UINT32 *, UINT32, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI FindResourceTexture(const GUID *, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI CreateVertexBuffer(const void *, const GUID *, const void *, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI FindVertexBuffer(const GUID *, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CreateVertexBuffer(const void *props_raw, const GUID *resource_id, const void *custom_props, tt::IUnknown **out) override
+    {
+        (void)custom_props;
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        *out = nullptr;
+        if (!props_raw || !tt_mem_readable(props_raw, sizeof(D2D1_VERTEX_BUFFER_PROPS_))) return E_INVALIDARG;
+        D2D1_VERTEX_BUFFER_PROPS_ props{};
+        memcpy(&props, props_raw, sizeof(props));
+        if (!props.byteWidth || props.byteWidth > 0x4000000u) return E_INVALIDARG;
+        GUID id{};
+        bool has_id = false;
+        if (resource_id) {
+            if (!tt_mem_readable(resource_id, sizeof(GUID))) return E_INVALIDARG;
+            id = *resource_id;
+            has_id = true;
+            FLock l(dev_->factory);
+            for (auto &kv : vbufs_) {
+                if (kv.first == id) {
+                    kv.second->AddRef();
+                    *out = kv.second;
+                    return S_OK;
+                }
+            }
+        }
+        std::vector<BYTE> buf(props.byteWidth, 0);
+        if (props.data) {
+            if (!tt_mem_readable(props.data, props.byteWidth)) return E_INVALIDARG;
+            memcpy(buf.data(), props.data, props.byteWidth);
+        }
+        auto *vb = new (std::nothrow) VertexBufferImpl(std::move(buf));
+        if (!vb) return E_OUTOFMEMORY;
+        if (has_id) {
+            FLock l(dev_->factory);
+            for (auto &kv : vbufs_) {
+                if (kv.first == id) {
+                    vb->Release();
+                    kv.second->AddRef();
+                    *out = kv.second;
+                    return S_OK;
+                }
+            }
+            vb->AddRef();
+            vbufs_.push_back({ id, vb });
+        }
+        *out = vb;
+        return S_OK;
+    }
+    HRESULT WINAPI FindVertexBuffer(const GUID *resource_id, tt::IUnknown **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        *out = nullptr;
+        if (!resource_id || !tt_mem_readable(resource_id, sizeof(GUID))) return E_INVALIDARG;
+        GUID id = *resource_id;
+        FLock l(dev_->factory);
+        for (auto &kv : vbufs_) {
+            if (kv.first == id) {
+                kv.second->AddRef();
+                *out = kv.second;
+                return S_OK;
+            }
+        }
+        return (HRESULT)0x80070490u; /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */
+    }
     HRESULT WINAPI CreateColorContext(UINT32, const BYTE *, UINT32, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI CreateColorContextFromFilename(const WCHAR *, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI CreateColorContextFromWicColorContext(tt::IUnknown *, tt::IUnknown **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
