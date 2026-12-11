@@ -1349,7 +1349,12 @@ static WINAPI BOOL tt_SetEndOfFile(HANDLE h)
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     if (fd < 0) return FALSE;
-    if ((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    DWORD acc = tt_handle_access(h);
+    if (acc && !(acc & 2 /* FILE_WRITE_DATA */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (!acc) {
+        int fl = fcntl(fd, F_GETFL);
+        if (fl >= 0 && (fl & O_ACCMODE) == O_RDONLY) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    }
     off_t pos = lseek(fd, 0, SEEK_CUR);
     if (pos < 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
     struct stat st;

@@ -15,6 +15,7 @@ static __thread DWORD load_init_status;
 DWORD tt_loader_init_status(void) { return load_init_status; }
 static WINAPI HMODULE u8_LoadLibrary(LPCSTR name, char *dir = nullptr, DWORD flags = 0)
 {
+    if (name && !*name) { free(dir); tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     DWORD err = 0;
     load_init_status = 0;
     const char *prev_dir = load_dir;
@@ -1187,7 +1188,7 @@ static WINAPI DWORD tt_GetModuleFileNameA(HMODULE h, LPSTR buf, DWORD size)
     if (!n) return 0;
     char *s = tt_w2acp(w, -1);
     size_t l = strlen(s);
-    if (!size) { free(s); return 0; }
+    if (!size) { free(s); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     if (!buf) { free(s); tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (l >= size) { memcpy(buf, s, size - 1); buf[size - 1] = 0; free(s); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return size; }
     memcpy(buf, s, l + 1); free(s);

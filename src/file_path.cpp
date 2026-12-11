@@ -1219,6 +1219,7 @@ static tt_object *find_open(const char *wpat)
 static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
 {
     if (!fd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (!pat || !*pat) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
     tt::AU u8pat(pat, tt_file_cp());
     char name[NAME_MAX + 1]; struct stat st;
     bool dev;
