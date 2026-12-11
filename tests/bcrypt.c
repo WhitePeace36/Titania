@@ -1054,7 +1054,11 @@ static void test_properties(void)
     /* opening providers */
     BCRYPT_ALG_HANDLE alg;
     CHECK(BCryptOpenAlgorithmProvider(&alg, BCRYPT_AES_ALGORITHM, L"Some Other Provider", 0) == STATUS_NOT_FOUND);
-    CHECK(BCryptOpenAlgorithmProvider(&alg, BCRYPT_AES_ALGORITHM, NULL, BCRYPT_ALG_HANDLE_HMAC_FLAG) == STATUS_NOT_SUPPORTED);
+    CHECK(BCryptOpenAlgorithmProvider(&alg, BCRYPT_AES_ALGORITHM, NULL, BCRYPT_ALG_HANDLE_HMAC_FLAG) == 0);   /* Windows 26100 takes it */
+    BCRYPT_HASH_HANDLE nohash = NULL;
+    CHECK(BCryptCreateHash(alg, &nohash, NULL, 0, NULL, 0, 0) != 0 && !nohash);
+    CHECK(BCryptCloseAlgorithmProvider(alg, 0) == 0);
+    CHECK(BCryptOpenAlgorithmProvider(&alg, L"", NULL, 0) == STATUS_INVALID_PARAMETER);
     CHECK(BCryptOpenAlgorithmProvider(NULL, BCRYPT_SHA1_ALGORITHM, NULL, 0) == STATUS_INVALID_PARAMETER);
     CHECK(BCryptOpenAlgorithmProvider(&alg, NULL, NULL, 0) == STATUS_INVALID_PARAMETER);
     CHECK(BCryptOpenAlgorithmProvider(&alg, L"NOPE", NULL, 0) == STATUS_NOT_FOUND);

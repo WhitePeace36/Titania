@@ -1649,6 +1649,19 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
     memcpy(c->source, source, (n + 1) * 2);
     if (from_module) c->manifest = module_manifest(mod, resname ? resname : (LPCWSTR)(uintptr_t)1, &c->manifest_len);
     else c->manifest = file_manifest(source, resname, &c->manifest_len);
+    if (c->manifest) {   /* malformed: no context. As it is (UTF-16 too), else without the NUL or blank padding resource tools leave */
+        xmlDocPtr d = parse_xml(c->manifest, c->manifest_len);
+        size_t a = 0, e = c->manifest_len;
+        while (!d && a < e && c->manifest[a] && strchr(" \t\r\n", c->manifest[a])) a++;
+        while (!d && e > a && (!c->manifest[e - 1] || strchr(" \t\r\n", c->manifest[e - 1]))) e--;
+        if (!d) d = parse_xml(c->manifest + a, e - a);
+        if (!d) {
+            free(c->manifest); free(c->source); free(c);
+            tt_set_last_error(14001 /* ERROR_SXS_CANT_GEN_ACTCTX */);
+            return INVALID_HANDLE_VALUE;
+        }
+        xmlFreeDoc(d);
+    }
     /* Resolve eagerly while dependent manifest files still exist on disk (Windows parses at CreateActCtx time). */
     pthread_mutex_lock(&sxs_lock);
     ctx_sxs(c);

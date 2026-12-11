@@ -53,7 +53,7 @@ static HMODULE load_datafile(LPCSTR name, DWORD flags)
     if (bare) {
         tt::ScopedLock l(tt_loader_lock);   /* refcount changes are made under the loader lock */
         tt_module *loaded = tt::find_module_by_name_locked(name);
-        if (loaded && !loaded->builtin) { loaded->refcount++; tt_module_sync_loadcount(loaded); return loaded->base; }   /* already mapped as an image */
+        if (loaded && (!loaded->builtin || nt_headers(loaded->base)->OptionalHeader.DataDirectory[2].Size /* a builtin without resources: the file's */)) { loaded->refcount++; tt_module_sync_loadcount(loaded); return loaded->base; }   /* already mapped as an image */
     }
     char *path = tt_win_to_unix(name);
     if (bare && (!path || access(path, R_OK) != 0)) {
@@ -139,7 +139,9 @@ static WINAPI HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags) { (vo
      * "C:\..." and UNC names (review 135 R2). ALTERED with a relative path is the standard search. */
     bool qualified = name && ((isalpha((unsigned char)name[0]) && name[1] == ':' && (name[2] == '\\' || name[2] == '/')) ||
                               name[0] == '\\' || name[0] == '/');
-    if (((flags & 8) && (flags & 0x1f00)) || ((flags & 0x100) && !qualified)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    auto is_loaded = [&] { tt::ScopedLock l(tt_loader_lock); return tt::find_module_by_name_locked(name) != nullptr; };
+    if (((flags & 8) && (flags & 0x1f00)) ||
+        ((flags & 0x100) && !qualified && !(name && !strpbrk(name, "\\/:") && is_loaded()) /* (Windows looks at the loaded modules first) */)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     char *dir = nullptr;
     if (qualified && (flags & 0x108)) {
         dir = tt_win_to_unix(name);

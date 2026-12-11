@@ -565,6 +565,7 @@ static WINAPI ATOM tt_RegisterClassA(const WNDCLASSW *w)
 }
 static WINAPI BOOL tt_UnregisterClassW(const void *n, HINSTANCE i) { return unregister_class(n, i, true); }
 static WINAPI BOOL tt_UnregisterClassA(const void *n, HINSTANCE i) { return unregister_class(n, i, false); }
+/* GetClassInfo*: the class's atom as the BOOL, as Windows */
 static WINAPI BOOL tt_GetClassInfoExW(HINSTANCE i, const void *n, WNDCLASSEXW *wc)
 {
     if (!wc || !tt_mem_writable(wc, sizeof *wc)) { tt_set_last_error(wc ? 998 : ERROR_INVALID_PARAMETER); return FALSE; }
@@ -576,18 +577,19 @@ static WINAPI BOOL tt_GetClassInfoExW(HINSTANCE i, const void *n, WNDCLASSEXW *w
     out.hInstance = (c->system || c->global) ? i : c->inst;
     out.hIcon = c->icon; out.hCursor = c->cursor; out.hbrBackground = c->background; out.lpszMenuName = c->menu_w; out.lpszClassName = (LPCWSTR)n; out.hIconSm = c->icon_sm;
     memcpy(wc, &out, sizeof out);
-    return TRUE;
+    return c->atom;
 }
 static WINAPI BOOL tt_GetClassInfoW(HINSTANCE i, const void *n, void *wcp)
 {
     struct wcw { UINT style; WNDPROC proc; int cls_extra, wnd_extra; HINSTANCE inst; HICON icon; HCURSOR cursor; HBRUSH bg; LPCWSTR menu, name; };
     if (!wcp || !tt_mem_writable(wcp, sizeof(wcw))) { tt_set_last_error(wcp ? 998 : ERROR_INVALID_PARAMETER); return FALSE; }
     WNDCLASSEXW ex = {};
-    if (!tt_GetClassInfoExW(i, n, &ex)) return FALSE;
+    BOOL atom = tt_GetClassInfoExW(i, n, &ex);
+    if (!atom) return FALSE;
     /* WNDCLASSW: WNDCLASSEXW without cbSize and hIconSm (the padding differs: copy by field) */
     wcw w = { ex.style, ex.lpfnWndProc, ex.cbClsExtra, ex.cbWndExtra, ex.hInstance, ex.hIcon, ex.hCursor, ex.hbrBackground, (LPCWSTR)ex.lpszMenuName, (LPCWSTR)ex.lpszClassName };
     memcpy(wcp, &w, sizeof w);
-    return TRUE;
+    return atom;
 }
 static WINAPI BOOL tt_GetClassInfoExA(HINSTANCE i, const void *n, WNDCLASSEXW *wc)
 {
@@ -603,7 +605,7 @@ static WINAPI BOOL tt_GetClassInfoExA(HINSTANCE i, const void *n, WNDCLASSEXW *w
     out.cbClsExtra = c->cls_extra; out.hIcon = c->icon; out.hbrBackground = c->background; out.hIconSm = c->icon_sm;
     out.lpszMenuName = (LPCWSTR)c->menu_a; out.lpszClassName = (LPCWSTR)n;
     memcpy(wc, &out, sizeof out);
-    return TRUE;
+    return c->atom;
 }
 static WINAPI BOOL tt_GetClassInfoA(HINSTANCE i, const void *n, void *wcp)
 {
@@ -615,7 +617,7 @@ static WINAPI BOOL tt_GetClassInfoA(HINSTANCE i, const void *n, void *wcp)
     HINSTANCE out_inst = (c->system || c->global) ? i : c->inst;
     wca w = { c->style, class_proc_for(c, false), c->cls_extra, c->wnd_extra, out_inst, c->icon, c->cursor, c->background, c->menu_a, (LPCSTR)n };
     memcpy(wcp, &w, sizeof w);
-    return TRUE;
+    return c->atom;
 }
 /* another process's window: its owner says (bug: 0 without an error for any window not of this process) */
 static int foreign_class_name(HWND h, void *buf, int n, bool ansi)
@@ -788,8 +790,12 @@ void tt_user32::frame_insets(DWORD style, DWORD exstyle, RECT *ins, bool child)
         if (exstyle & 0x20000 /* WS_EX_STATICEDGE */) b += 1;
         if ((style & WS_CAPTION) == WS_CAPTION) cap = (exstyle & 0x80 /* WS_EX_TOOLWINDOW */) ? 17 : 23;
     } else {
-        if ((style & WS_CAPTION) == WS_CAPTION) cap = 23;
-        if (style & WS_THICKFRAME) b = 8; else if (style & (WS_BORDER | WS_DLGFRAME)) b = 3;
+        bool captioned = (style & WS_CAPTION) == WS_CAPTION;
+        if (captioned) cap = 23;
+        /* a captioned window that cannot be sized has the sizing border's padding too, unless the program is marked
+         * for a Windows before Vista (what it was laid out for) */
+        if ((style & WS_THICKFRAME) || (captioned && *(const ULONG *)(tt_peb + PEB_OSMajorVersion + 0x14 /* ImageSubsystemMajorVersion */) >= 6)) b = 7; else if (style & WS_DLGFRAME) b = 2;
+        if (style & (WS_BORDER | WS_DLGFRAME)) b++;
     }
     ins->left = b; ins->right = b; ins->top = b + cap; ins->bottom = b;
 }

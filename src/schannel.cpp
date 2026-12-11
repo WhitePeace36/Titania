@@ -14,6 +14,7 @@
  * ALPN and NTLM/Kerberos/Negotiate are not implemented.
  */
 #include "titania.h"
+#include "fingerprint.h"
 unsigned tt_tls_trust_generation(void);                                              /* src/crypt32.cpp */
 bool tt_tls_has_disallowed(void);                                                    /* src/crypt32.cpp */
 bool tt_tls_is_disallowed_der(const unsigned char *der, size_t len);                 /* src/crypt32.cpp */
@@ -83,8 +84,8 @@ struct ConnectionInfo { DWORD dwProtocol; DWORD aiCipher, dwCipherStrength, aiHa
 #define SP_PROT_TLS1_3_CLIENT 0x00002000
 
 namespace {
-constexpr ULONG_PTR CRED_MAGIC = 0x53434352, CTX_MAGIC = 0x53435458;
-struct sch_cred { SSL_CTX *ssl_ctx; unsigned raw_gen = 0, eff_gen = 0; bool manual, no_reconnect; int min_ver, max_ver; };
+constexpr ULONG_PTR CRED_MAGIC = 0x53434352, CTX_MAGIC = 0x53435458, NTLM_CTX_MAGIC = 0x4E544C4D;
+struct sch_cred { SSL_CTX *ssl_ctx; unsigned raw_gen = 0, eff_gen = 0; bool manual, no_reconnect; int min_ver, max_ver; bool ntlm = false; };
 struct sch_ctx {
     sch_cred *cred; SSL *ssl; BIO *rb, *wb;
     unsigned trust_gen = 0;
@@ -372,6 +373,7 @@ bool is_schannel(const std::string &n)
            !strcasecmp(n.c_str(), "Default TLS SSP") || !strcasecmp(n.c_str(), "Microsoft TLS 1.0");
 }
 bool is_kerberos(const std::string &n) { return !strcasecmp(n.c_str(), "Kerberos"); }
+bool is_ntlm(const std::string &n) { return !strcasecmp(n.c_str(), "NTLM"); }
 bool is_negotiate(const std::string &n) { return !strcasecmp(n.c_str(), "Negotiate"); }
 std::string u8(const WCHAR *w) { if (!w) return ""; tt::U8 s(w); return s.c_str() ? s.c_str() : ""; }
 /* bytes of complete TLS records at the start of p; *need: bytes still missing for the next one */
@@ -475,11 +477,12 @@ bool configure_ssl_peer(SSL *ssl, const std::string &target, bool manual)
 
 SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHandle *out, int64_t *expiry)
 {
-    if (is_kerberos(package)) {
+    if (is_kerberos(package) || is_ntlm(package)) {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return SEC_E_INVALID_PARAMETER;
         if (!(use & 2 /* SECPKG_CRED_OUTBOUND */)) return SEC_E_NO_CREDENTIALS;
         sch_cred *c = new (std::nothrow) sch_cred{};
         if (!c) return SEC_E_INSUFFICIENT_MEMORY;
+        c->ntlm = is_ntlm(package);
         out->dwLower = (ULONG_PTR)c; out->dwUpper = CRED_MAGIC;
         if (expiry && tt_mem_writable(expiry, sizeof(*expiry))) *expiry = 0x7FFFFFFFFFFFFFFFll;
         return SEC_E_OK;
@@ -524,6 +527,29 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
     return SEC_E_OK;
 }
 
+/* NTLM's first token, NEGOTIATE_MESSAGE ([MS-NLMP] 2.2.1.1).
+ * shortcut: the server's challenge is not answered (Titania has no account to sign on with), add AUTHENTICATE_MESSAGE when a program needs NTLM sign-on. */
+SECURITY_STATUS ntlm_negotiate(ULONG req, SecHandle *newctx, SecBufferDesc *out, ULONG *attr)
+{
+    struct { char sig[8]; ULONG type, flags, domain[2], workstation[2]; uint8_t version[8]; } m =
+        { { 'N', 'T', 'L', 'M', 'S', 'S', 'P', 0 }, 1, 0xE2088207, {}, {}, { TT_WIN_MAJOR, TT_WIN_MINOR, TT_WIN_BUILD & 0xFF, TT_WIN_BUILD >> 8, 0, 0, 0, 15 /* NTLMSSP_REVISION_W2K3 */ } };
+    static_assert(sizeof m == 40);
+    if (req & (0x10000 /* INTEGRITY */ | 4 /* REPLAY_DETECT */ | 8 /* SEQUENCE_DETECT */ | 0x10 /* CONFIDENTIALITY */)) m.flags |= 0x90;   /* SIGN, LM_KEY */
+    if (req & 0x10) m.flags |= 0x20;   /* SEAL */
+    SecBuffer *t = find(out, SECBUFFER_TOKEN);
+    if (!t || !newctx || !tt_mem_writable(newctx, sizeof *newctx)) return SEC_E_INVALID_TOKEN;
+    if (req & ISC_REQ_ALLOCATE_MEMORY) t->pvBuffer = out_alloc(sizeof m);
+    else if (t->cbBuffer < sizeof m) return SEC_E_INSUFFICIENT_MEMORY;
+    if (!t->pvBuffer) return req & ISC_REQ_ALLOCATE_MEMORY ? SEC_E_INSUFFICIENT_MEMORY : SEC_E_INVALID_TOKEN;
+    if (!tt_mem_writable(t->pvBuffer, sizeof m)) return SEC_E_INVALID_TOKEN;
+    memcpy(t->pvBuffer, &m, sizeof m);
+    t->cbBuffer = sizeof m;
+    newctx->dwLower = 1; newctx->dwUpper = NTLM_CTX_MAGIC;
+    if (attr) *attr = req & (4 | 8 | 0x10 | ISC_REQ_ALLOCATE_MEMORY | 0x800 /* CONNECTION */ | 0x10000);
+    return SEC_I_CONTINUE_NEEDED;
+}
+bool is_ntlm_ctx(SecHandle *h) { return h && tt_mem_readable(h, sizeof(SecHandle)) && h->dwUpper == NTLM_CTX_MAGIC; }
+
 /* handshake (and shutdown) tokens */
 SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &target, ULONG req, SecBufferDesc *in, SecHandle *newctx, SecBufferDesc *out, ULONG *attr)
 {
@@ -531,6 +557,7 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
     if (!c) {
         sch_cred *cr = get_cred(cred);
         if (!cr) return SEC_E_INVALID_HANDLE;
+        if (cr->ntlm) return is_ntlm_ctx(ctx) ? SEC_E_NO_CREDENTIALS : ntlm_negotiate(req, newctx, out, attr);
         if (!cr->ssl_ctx) return SEC_E_UNSUPPORTED_FUNCTION;
         c = new sch_ctx;
         c->cred = cr; c->target = target;
@@ -876,6 +903,7 @@ static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoW(const WCHAR *name, Se
 {
     if (!info) return SEC_E_INVALID_PARAMETER;
     std::string n = u8(name);
+    if (is_ntlm(n)) { *info = single_pkg_info<SecPkgInfoW, WCHAR>(0x00082B37u, 10, 2888, "NTLM", "NTLM Security Package"); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
     if (is_kerberos(n)) { *info = single_pkg_info<SecPkgInfoW, WCHAR>(0x00073BBFu, 16, 48000, "Kerberos", "Microsoft Kerberos V1.0"); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
     if (is_negotiate(n)) { *info = single_pkg_info<SecPkgInfoW, WCHAR>(0x00083BB3u, 9, 48256, "Negotiate", "Microsoft Package Negotiator"); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
     if (!is_schannel(n)) return SEC_E_SECPKG_NOT_FOUND;
@@ -886,6 +914,7 @@ static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoA(const char *name, Sec
 {
     if (!info) return SEC_E_INVALID_PARAMETER;
     if (!name) return SEC_E_SECPKG_NOT_FOUND;
+    if (is_ntlm(name)) { *info = single_pkg_info<SecPkgInfoA, char>(0x00082B37u, 10, 2888, "NTLM", "NTLM Security Package"); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
     if (is_kerberos(name)) { *info = single_pkg_info<SecPkgInfoA, char>(0x00073BBFu, 16, 48000, "Kerberos", "Microsoft Kerberos V1.0"); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
     if (is_negotiate(name)) { *info = single_pkg_info<SecPkgInfoA, char>(0x00083BB3u, 9, 48256, "Negotiate", "Microsoft Package Negotiator"); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
     if (!is_schannel(name)) return SEC_E_SECPKG_NOT_FOUND;
@@ -911,10 +940,23 @@ static WINAPI SECURITY_STATUS tt_FreeCredentialsHandle(SecHandle *h)
     delete c;
     return SEC_E_OK;
 }
-static WINAPI SECURITY_STATUS tt_QueryCredentialsAttributesW(SecHandle *h, ULONG attr, void *buf)
+static SECURITY_STATUS query_cred(SecHandle *h, ULONG attr, void *buf, bool wide)
 {
     sch_cred *c = get_cred(h);
     if (!c) return SEC_E_INVALID_HANDLE;
+    if (attr == 1 /* SECPKG_CRED_ATTR_NAMES */ && c->ntlm) {   /* the signed-on user, DOMAIN\name: SecPkgCredentials_Names { sUserName } */
+        if (!buf || !tt_mem_writable(buf, sizeof(void *))) return SEC_E_INVALID_PARAMETER;
+        typedef BOOLEAN (WINAPI *ex_t)(int, void *, ULONG *);
+        ex_t ex = (ex_t)tt_builtin_lookup("secur32", wide ? "GetUserNameExW" : "GetUserNameExA");
+        size_t ch = wide ? sizeof(WCHAR) : 1;
+        ULONG n = 0;
+        if (!ex || ex(2 /* NameSamCompatible */, nullptr, &n) || !n) return SEC_E_INTERNAL_ERROR;
+        void *s = out_alloc((size_t)n * ch);
+        if (!s) return SEC_E_INSUFFICIENT_MEMORY;
+        if (!ex(2, s, &n)) { ctx_buf_free(s); return SEC_E_INTERNAL_ERROR; }
+        memcpy(buf, &s, sizeof s);
+        return SEC_E_OK;
+    }
     if (attr == 0x58 /* SECPKG_ATTR_SUPPORTED_PROTOCOLS */ && c->ssl_ctx) {
         if (!buf) return SEC_E_INVALID_PARAMETER;
         DWORD p = 0;
@@ -927,6 +969,8 @@ static WINAPI SECURITY_STATUS tt_QueryCredentialsAttributesW(SecHandle *h, ULONG
     }
     return SEC_E_UNSUPPORTED_FUNCTION;
 }
+static WINAPI SECURITY_STATUS tt_QueryCredentialsAttributesW(SecHandle *h, ULONG attr, void *buf) { return query_cred(h, attr, buf, true); }
+static WINAPI SECURITY_STATUS tt_QueryCredentialsAttributesA(SecHandle *h, ULONG attr, void *buf) { return query_cred(h, attr, buf, false); }
 static SECURITY_STATUS traced_initialize(SecHandle *cred, SecHandle *ctx, const std::string &target, ULONG req, SecBufferDesc *in, SecHandle *nctx, SecBufferDesc *out, ULONG *attr)
 {
     SecBuffer *tin = find(in, SECBUFFER_TOKEN);
@@ -949,6 +993,7 @@ static WINAPI SECURITY_STATUS tt_AcceptSecurityContext(SecHandle *cred, SecHandl
 { (void)cred; (void)ctx; (void)in; (void)req; (void)rep; (void)nctx; (void)out; (void)attr; (void)expiry; TT_FIXME("AcceptSecurityContext: TLS servers not implemented\n"); return SEC_E_UNSUPPORTED_FUNCTION; }
 static WINAPI SECURITY_STATUS tt_DeleteSecurityContext(SecHandle *h)
 {
+    if (is_ntlm_ctx(h) && tt_mem_writable(h, sizeof(SecHandle))) { h->dwLower = h->dwUpper = 0; return SEC_E_OK; }
     sch_ctx *c = get_ctx(h);
     if (!c) return SEC_E_INVALID_HANDLE;
     if (!tt_mem_writable(h, sizeof(SecHandle))) return SEC_E_INVALID_HANDLE;
@@ -2079,7 +2124,7 @@ static SecurityFunctionTable table_w = { 1,
     (void *)tt_AddCredentialsW, nullptr, (void *)tt_QuerySecurityContextToken, (void *)tt_EncryptMessage, (void *)tt_DecryptMessage, (void *)tt_SetContextAttributesW,
     (void *)tt_SetCredentialsAttributes, (void *)tt_ChangeAccountPassword };
 static SecurityFunctionTable table_a = { 1,
-    (void *)tt_EnumerateSecurityPackagesA, (void *)tt_QueryCredentialsAttributesW, (void *)tt_AcquireCredentialsHandleA, (void *)tt_FreeCredentialsHandle, nullptr,
+    (void *)tt_EnumerateSecurityPackagesA, (void *)tt_QueryCredentialsAttributesA, (void *)tt_AcquireCredentialsHandleA, (void *)tt_FreeCredentialsHandle, nullptr,
     (void *)tt_InitializeSecurityContextA, (void *)tt_AcceptSecurityContext, (void *)tt_CompleteAuthToken, (void *)tt_DeleteSecurityContext, (void *)tt_ApplyControlToken,
     (void *)tt_QueryContextAttributesA, (void *)tt_ImpersonateSecurityContext, (void *)tt_RevertSecurityContext, (void *)tt_MakeSignature, (void *)tt_VerifySignature,
     (void *)tt_FreeContextBuffer, (void *)tt_QuerySecurityPackageInfoA, (void *)tt_EncryptMessage, (void *)tt_DecryptMessage, (void *)tt_ExportSecurityContext, (void *)tt_ImportSecurityContextA,
@@ -2092,7 +2137,7 @@ TT_EXPORTS("kernel32", schannel,
     TT_X(InitSecurityInterfaceW), TT_X(InitSecurityInterfaceA), TT_X(QuerySecurityPackageInfoW), TT_X(QuerySecurityPackageInfoA),
     TT_X(EnumerateSecurityPackagesW), TT_X(EnumerateSecurityPackagesA), TT_X(FreeContextBuffer),
     TT_X(AcquireCredentialsHandleW), TT_X(AcquireCredentialsHandleA), TT_X(FreeCredentialsHandle), TT_X(QueryCredentialsAttributesW),
-    { "QueryCredentialsAttributesA", (void *)tt_QueryCredentialsAttributesW },
+    TT_X(QueryCredentialsAttributesA),
     TT_X(AddCredentialsW), TT_X(AddCredentialsA),
     TT_X(AddSecurityPackageW), TT_X(AddSecurityPackageA), TT_X(DeleteSecurityPackageW), TT_X(DeleteSecurityPackageA),
     TT_X(InitializeSecurityContextW), TT_X(InitializeSecurityContextA), TT_X(AcceptSecurityContext), TT_X(DeleteSecurityContext),

@@ -981,7 +981,7 @@ static WINAPI UINT tt_GetDpiForWindow(HWND h)
     if (!w) {
         tt_xwin_info xi;
         if (foreign(h, &xi)) return 96;
-        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0;
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
     }
     if ((w->dpi_ctx & 0xf) != 2) return ctx_dpi(w->dpi_ctx);
     return monitor_dpi(window_monitor(w));

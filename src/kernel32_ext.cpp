@@ -290,6 +290,7 @@ static WINAPI DWORD tt_SearchPathW(const WCHAR *path, const WCHAR *file, const W
     bool has_ext = false;
     for (size_t i = fl; i-- > 0 && file[i] != '\\' && file[i] != '/';) if (file[i] == '.') { has_ext = true; break; }
     WCHAR cand[2048];
+    DWORD err = tt_get_last_error();
     auto try_one = [&](const WCHAR *dir, size_t dl) -> DWORD {
         size_t o = 0;
         if (dl) { if (dl > 1500) return 0; memcpy(cand, dir, dl * 2); o = dl; if (cand[o - 1] != '\\' && cand[o - 1] != '/') cand[o++] = '\\'; }
@@ -299,6 +300,7 @@ static WINAPI DWORD tt_SearchPathW(const WCHAR *path, const WCHAR *file, const W
         cand[o] = 0;
         DWORD a = gfa ? gfa(cand) : (DWORD)-1;
         if (a == (DWORD)-1 || (a & 0x10 /* directory */)) return 0;
+        tt_set_last_error(err);   /* (not that of a directory searched before) */
         return gfpn ? gfpn(cand, len, buf, part) : 0;
     };
     bool qualified = false;
@@ -354,14 +356,19 @@ static WINAPI BOOL tt_NeedCurrentDirectoryForExePathA(const char *name)
 
 extern void *tt_dll_dir_add(const char *unix_dir);
 extern bool tt_dll_dir_remove(void *cookie);
-static WINAPI void *tt_AddDllDirectory(const WCHAR *dir)
+static void *add_dll_dir(const WCHAR *dir)
 {
-    if (!dir) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     char *u = w2unix(dir);
     void *c = tt_dll_dir_add(u);
     free(u);
     if (!c) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
     return c;
+}
+static WINAPI void *tt_AddDllDirectory(const WCHAR *dir)
+{
+    auto sep = [](WCHAR c) { return c == '\\' || c == '/'; };
+    if (!dir || !(sep(dir[0]) || (dir[0] && dir[1] == ':' && sep(dir[2])))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* absolute only */
+    return add_dll_dir(dir);
 }
 static WINAPI BOOL tt_RemoveDllDirectory(void *cookie) { return tt_dll_dir_remove(cookie) ? TRUE : set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }
 /* LOAD_LIBRARY_SEARCH_APPLICATION_DIR | USER_DIRS | SYSTEM32 | DEFAULT_DIRS, at least one (bug: any
@@ -383,7 +390,7 @@ static WINAPI BOOL tt_SetDllDirectoryW(const WCHAR *dir)
     if (dir && *dir) {
         size_t n = tt_wcslen(dir); if (n >= 1024) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
         memcpy(set_dll_dir, dir, (n + 1) * 2);
-        set_dll_dir_cookie = tt_AddDllDirectory(dir);
+        set_dll_dir_cookie = add_dll_dir(dir);
     }
     return TRUE;
 }

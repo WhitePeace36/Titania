@@ -126,7 +126,8 @@ static WINAPI NTSTATUS tt_RtlIsNormalizedString(ULONG form, const WCHAR *src, in
 /* IDN_ALLOW_UNASSIGNED 1, IDN_USE_STD3_ASCII_RULES 2, IDN_EMAIL_ADDRESS 4, IDN_RAW_PUNYCODE 8 */
 static int idn(bool to_ascii, DWORD flags, const WCHAR *src, int srclen, WCHAR *dst, int dstlen)
 {
-    if (!src || srclen == 0 || srclen < -1 || dstlen < 0 || (dstlen && !dst)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    if (!src || srclen < -1 || dstlen < 0 || (dstlen && !dst)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    if (!srclen) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
     int n = str_len(src, srclen), term = srclen < 0 ? 1 : 0, out = 0;
     std::vector<WCHAR> buf;
     if (ascii(src, n)) {
@@ -170,7 +171,8 @@ static WINAPI int tt_IdnToUnicode(DWORD f, const WCHAR *s, int n, WCHAR *d, int 
 static WINAPI int tt_IdnToNameprepUnicode(DWORD f, const WCHAR *s, int n, WCHAR *d, int dn)
 {
     (void)f;
-    if (!s || n == 0 || n < -1 || dn < 0 || (dn && !d)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    if (!s || n < -1 || dn < 0 || (dn && !d)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    if (!n) { tt_set_last_error(ERROR_INVALID_NAME_); return 0; }
     int len = n < 0 ? (int)tt_wcslen(s) + 1 : n;
     std::vector<WCHAR> tmp((size_t)std::max(len * 2, 64));
     DWORD err;

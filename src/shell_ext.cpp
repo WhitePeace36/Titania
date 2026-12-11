@@ -1543,7 +1543,7 @@ struct TaskMalloc final : IMalloc_ {
 TaskMalloc task_malloc;
 }
 static WINAPI HRESULT tt_SHGetMalloc(void **out) { if (!out) return E_INVALIDARG_; *out = &task_malloc; return 0; }
-static WINAPI HRESULT tt_CoGetMalloc(DWORD ctx, void **out) { (void)ctx; return tt_SHGetMalloc(out); }
+static WINAPI HRESULT tt_CoGetMalloc(DWORD ctx, void **out) { if (ctx != 1 /* MEMCTX_TASK */ && out) *out = nullptr; return ctx == 1 ? tt_SHGetMalloc(out) : E_INVALIDARG_; }
 
 /* ------------------------------------------------------------------ ole32 */
 

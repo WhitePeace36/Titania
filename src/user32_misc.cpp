@@ -52,12 +52,13 @@ static WINAPI BOOL tt_MessageBeep(UINT uType)
  * RegisterClipboardFormat, separate from the global atom table */
 static WINAPI UINT tt_RegisterWindowMessageW(LPCWSTR n)
 {
-    if (!n || ((uintptr_t)n >= 0x10000 && !*n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if ((uintptr_t)n >= 0x10000 && !*n) return 0;   /* Windows sets no error for "" */
     return tt_user_atom_add(n);
 }
 static WINAPI UINT tt_RegisterWindowMessageA(LPCSTR n)
 {
-    if (!n || ((uintptr_t)n >= 0x10000 && !*n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if ((uintptr_t)n < 0x10000) return tt_user_atom_add((LPCWSTR)n);
     WCHAR *w = tt_acp2w(n, -1); UINT r = tt_RegisterWindowMessageW(w); free(w); return r;
 }
@@ -558,6 +559,14 @@ static WINAPI BOOL tt_SetPropW(HWND h, LPCWSTR n, HANDLE d)
     (*pp)->data = d;
     return TRUE;
 }
+/* a property that is not there: Windows looks its name up as a global atom first, the error is that lookup's */
+static void prop_missing(LPCWSTR n)
+{
+    static auto find = (ATOM (WINAPI *)(LPCWSTR))tt_builtin_lookup("kernel32", "GlobalFindAtomW");
+    if (prop_is_atom(n)) return;
+    DWORD e = tt_get_last_error();
+    tt_set_last_error(find && find(n) ? e : 2 /* ERROR_FILE_NOT_FOUND */);
+}
 static WINAPI HANDLE tt_GetPropW(HWND h, LPCWSTR n)
 {
     tt_window *w = tt_window_get(h);
@@ -566,6 +575,7 @@ static WINAPI HANDLE tt_GetPropW(HWND h, LPCWSTR n)
     prop_name_touch(n);
     tt::ScopedLock l(prop_lock);
     tt_prop *p = *prop_find(w, n);
+    if (!p) prop_missing(n);
     return p ? p->data : NULL;
 }
 static WINAPI HANDLE tt_RemovePropW(HWND h, LPCWSTR n)
@@ -576,7 +586,7 @@ static WINAPI HANDLE tt_RemovePropW(HWND h, LPCWSTR n)
     prop_name_touch(n);
     tt::ScopedLock l(prop_lock);
     tt_prop **pp = prop_find(w, n), *p = *pp;
-    if (!p) return NULL;
+    if (!p) { prop_missing(n); return NULL; }
     HANDLE d = p->data;
     *pp = p->next; free(p->name); free(p);
     return d;

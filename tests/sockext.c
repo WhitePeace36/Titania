@@ -639,7 +639,7 @@ static void socket_options(void)
     SOCKET s = socket(AF_INET, SOCK_STREAM, 0), u = socket(AF_INET, SOCK_DGRAM, 0);
     int v = 1, len = sizeof v;
     CHECK(setsockopt(s, SOL_SOCKET, 0x7777, (char *)&v, sizeof v) == SOCKET_ERROR && WSAGetLastError() == WSAENOPROTOOPT);
-    CHECK(setsockopt(s, 1234, 1, (char *)&v, sizeof v) == SOCKET_ERROR && WSAGetLastError() == WSAENOPROTOOPT);
+    CHECK(setsockopt(s, 1234, 1, (char *)&v, sizeof v) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);   /* an unknown level (Windows 26100 oracle, Wine sock.c) */
     CHECK(getsockopt(s, IPPROTO_TCP, 0x55, (char *)&v, &len) == SOCKET_ERROR && WSAGetLastError() == WSAENOPROTOOPT);
     CHECK(setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, NULL, 4) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
     /* SO_EXCLUSIVEADDRUSE and SO_REUSEADDR exclude each other */

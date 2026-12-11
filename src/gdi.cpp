@@ -850,6 +850,11 @@ static WINAPI HGDIOBJ tt_CreateDIBSection(HDC hdc, const BIH *bi, UINT usage, vo
     if (bits) *bits = nullptr;
     dib_info d;
     if (!bi) return nullptr;
+    if ((uintptr_t)bi >= 0x10000) {   /* no width: NULL and the error unchanged, as Windows */
+        struct { DWORD size; LONG w; } hdr;
+        memcpy(&hdr, bi, sizeof hdr);
+        if (hdr.size >= 40 && !hdr.w) return nullptr;
+    }
     if (usage > 1 || (usage == 1 && !gdi_get_dc(hdc)) || !dib_parse(bi, usage, gdi_get_dc(hdc), false, &d)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (!d.core) {
         BIH hdr;

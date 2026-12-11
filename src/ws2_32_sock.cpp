@@ -120,7 +120,7 @@ WINAPI int tt_ws2::tt_closesocket(SOCKET h)
     if (!obj) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
     if (tt_debug >= 2) TT_TRACE("closesocket(%p fd %d)\n", (void *)h, fd);
     if (!tt_handle_close_if((HANDLE)h, obj.get())) { set_wsa(WSAENOTSOCK); return SOCKET_ERROR; }
-    return 0;
+    return wsa_ok(0);
 }
 static WINAPI int tt_shutdown(SOCKET h, int how)
 {
@@ -585,6 +585,12 @@ static bool sockopt_invalid_for_type(int type, int level, int opt)
     return false;
 }
 
+/* what an option map_option does not know is: an unknown level is another error than an unknown option */
+static int no_option(int level)
+{
+    set_wsa(level == 0xFFFF || level == 0 || level == IPPROTO_TCP || level == IPPROTO_UDP || level == 41 ? WSAENOPROTOOPT : WSAEINVAL);
+    return SOCKET_ERROR;
+}
 static int sso(int fd, int hl, int ho, const void *v, socklen_t n) { return setsockopt(fd, hl, ho, v, n) ? fail() : 0; }
 static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int len)
 {
@@ -601,8 +607,9 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
     int hl, ho, kind;
     if (!map_option(level, opt, &hl, &ho, &kind)) {
         TT_TRACE("setsockopt: unknown level %d option %#x\n", level, opt);
-        set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR;
+        return no_option(level);
     }
+    if (level == 0xFFFF && opt == 0x0020 /* SO_BROADCAST */ && r.s->type == SOCK_STREAM) { set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR; }
     if (sockopt_invalid_for_type(r.s->type, level, opt)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (level == 0xFFFF && opt == 0x7010) return 0;   /* SO_UPDATE_CONNECT_CONTEXT */
     bool sol_bool = (level == 0xFFFF && (opt == 0x0001 || opt == 0x0004 || opt == ~0x0004 ||
@@ -741,7 +748,7 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
     }
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     int hl, ho, kind;
-    if (!map_option(level, opt, &hl, &ho, &kind)) { set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR; }
+    if (!map_option(level, opt, &hl, &ho, &kind)) return no_option(level);
     if (level == 41 && (opt == 12 || opt == 13)) { set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR; }
     if (sockopt_invalid_for_type(r.s->type, level, opt)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (((level == 0 && opt == 73) || (level == 41 && opt == 72)) && r.s->state != ST_CONNECTED) {
@@ -815,7 +822,7 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
             return put_bool(v != 0);
         if ((hl == SOL_SOCKET && (ho == SO_KEEPALIVE || ho == SO_DONTROUTE)) ||
             (hl == IPPROTO_TCP && ho == TCP_NODELAY) ||
-            (hl == IPPROTO_IPV6 && ho == IPV6_V6ONLY)) {
+            (hl == IPPROTO_IPV6 && ho == IPV6_V6ONLY && r.s->type != SOCK_STREAM /* (a TCP socket's is a DWORD) */)) {
             if (*len < 1) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
             *val = v ? 1 : 0; *len = 1;
             return 0;

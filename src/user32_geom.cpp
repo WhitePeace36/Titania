@@ -224,16 +224,18 @@ static WINAPI BOOL tt_AdjustWindowRectEx(RECT *r, DWORD style, BOOL menu, DWORD 
     return TRUE;
 }
 static WINAPI BOOL tt_AdjustWindowRect(RECT *r, DWORD style, BOOL menu) { return tt_AdjustWindowRectEx(r, style, menu, 0); }
-/* the frame at another DPI: borders scale, the caption and menu bar keep their 1-pixel line */
+/* the frame at another DPI: of the borders only the sizing one scales (SM_CXBORDER 1 + SM_CXPADDEDBORDER 4, each
+ * rounded by itself), the caption and menu bar keep their 1-pixel line */
 static WINAPI BOOL tt_AdjustWindowRectExForDpi(RECT *r, DWORD style, BOOL menu, DWORD ex, UINT dpi)
 {
     if (!r || !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(r ? ERROR_NOACCESS_ : ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!dpi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     RECT ins; frame_insets(style, ex, &ins);
-    int cap = ins.top - ins.bottom, d = (int)dpi;
-    int b = MulDiv_(ins.left, d, 96), bb = MulDiv_(ins.bottom, d, 96);
-    int top = bb + (cap > 0 ? MulDiv_(cap - 1, d, 96) + 1 : 0);
-    if (ex & 0x200 /* WS_EX_CLIENTEDGE */) { int e = MulDiv_(2, d, 96); b += e; bb += e; top += e; }
-    r->left -= b; r->top -= top + (menu ? MulDiv_(19, d, 96) + 1 : 0); r->right += b; r->bottom += bb;
+    int cap = ins.top - ins.bottom, d = (int)dpi, b = ins.left;
+    if (b >= 7) b += MulDiv_(1, d, 96) + MulDiv_(4, d, 96) - 5;   /* (a fixed frame is 4 at most) */
+    int top = b + (cap > 0 ? MulDiv_(cap - 1, d, 96) + 1 : 0);
+    if (ex & 0x200 /* WS_EX_CLIENTEDGE */) { int e = MulDiv_(2, d, 96); b += e; top += e; }
+    r->left -= b; r->top -= top + (menu ? MulDiv_(19, d, 96) + 1 : 0); r->right += b; r->bottom += b;
     return TRUE;
 }
 
@@ -253,7 +255,7 @@ WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx,
                          (uint32_t)x | ((uint64_t)(uint32_t)y << 32), (uint32_t)cx | ((uint64_t)(uint32_t)cy << 32));
     RECT old = w->rect;
     WINDOWPOS wp = { h, after, x, y, cx, cy, flags };
-    call_wndproc(w, WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
+    if (!(flags & 0x0400 /* SWP_NOSENDCHANGING */)) call_wndproc(w, WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
     x = wp.x; y = wp.y; cx = wp.cx; cy = wp.cy; flags = wp.flags;
     if (!(flags & SWP_NOZORDER)) set_zorder(w, wp.hwndInsertAfter);
     if (w->overlay && w->visible && (!(flags & SWP_NOMOVE) || !(flags & SWP_NOSIZE))
@@ -277,7 +279,7 @@ WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx,
     bool frame_changed = (flags & SWP_FRAMECHANGED) != 0 || w->frame_dirty || custom_changed;
     w->frame_dirty = false;
     bool changed = memcmp(&old, &w->rect, sizeof old) != 0 || frame_changed || memcmp(&old_client, &w->client, sizeof old_client) != 0;
-    bool show_size = false;
+    bool show_size = false, was_visible = w->visible;
     if (flags & SWP_SHOWWINDOW) show_window(h, (flags & SWP_NOACTIVATE) ? 8 /* SW_SHOWNA */ : SW_SHOWNORMAL, true, &show_size);
     else if (flags & SWP_HIDEWINDOW) show_window(h, SW_HIDE, true, nullptr);
     if (w->destroyed) return TRUE;
@@ -288,7 +290,7 @@ WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx,
         if (!tt_window_get(h) || w->destroyed) return TRUE;
     }
     bool moved = old.left != w->rect.left || old.top != w->rect.top;
-    if (changed || child_activate) {
+    if (changed || child_activate || w->visible != was_visible) {
         if (changed) {
             if (w->visible) sync_backend(w);
             else if (w->wl && custom_changed) tt_wl_set_decorated(w->wl, tt_window_wants_ssd(w));
@@ -525,6 +527,7 @@ static WINAPI HWND tt_SetCapture(HWND h)
     if (tt_menu_in_mode()) return NULL;
     if (!h) return release_own_capture();
     tt_window *w = tt_window_get(h);
+    if (!w && !tt_xwin_owner(h, NULL)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
     if (!w || !own_input_queue(w)) return NULL;
     HWND r = set_capture(h);
     embed_capture_note(r);

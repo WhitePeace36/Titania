@@ -315,7 +315,9 @@ static void test_mta_usage(void)
 static void test_bind_ctx(void)
 {
     IBindCtx *b = (IBindCtx *)1;
-    CHECK_HR(CreateBindCtx(1, &b), E_INVALIDARG);
+    CHECK_HR(CreateBindCtx(1, &b), S_OK);   /* Windows 26100 takes any reserved value */
+    if (b && b != (IBindCtx *)1) IBindCtx_Release(b);
+    CHECK_HR(CreateBindCtx(0xdeadbeef, &b), E_INVALIDARG);
     CHECK_HR(CreateBindCtx(0, NULL), E_INVALIDARG);
     CHECK_HR(CreateBindCtx(0, &b), S_OK);
     if (!b || b == (IBindCtx *)1) return;

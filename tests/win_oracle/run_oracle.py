@@ -72,6 +72,7 @@ NON_GLE_PREFIXES = (
     "p7.sys.wmi.", "p7.sys.wvt.",
     "p7.dup.inherit.true_mask", "p7.dup.inherit.false_mask",
     "p8.surf.kf.", "p8.proc.cmdline.",
+    "p9.com.", "p9.dwrite.", "p9.warp.", "p9.media.xaudio2.", "p9.crypto.sspi.", "p9.crypto.alg.",
 )
 
 
@@ -108,6 +109,8 @@ def run_arch(arch, titania_bin, verbose=False, ret_only=False):
             [
                 COMPILERS[arch], "-O2", "-Wall", "-Wextra", "-Werror",
                 "-Wno-unused-parameter", "-static", "-o", exe, SRC,
+                # the golden's program is MSVC's: subsystem 6.0 (MinGW's default is 4.0/5.2, for which Windows reports other window frames)
+                "-Wl,--major-subsystem-version=6,--minor-subsystem-version=0",
                 "-luser32", "-lgdi32", "-ladvapi32",
             ],
             check=True,

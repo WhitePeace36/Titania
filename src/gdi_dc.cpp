@@ -267,10 +267,10 @@ static WINAPI BOOL tt_RestoreDC(HDC h, int level)
 {
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return FALSE;
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     int n = (int)dc->saved.size();
     int target = level < 0 ? n + level : level - 1;   /* index of the state to restore */
-    if (target < 0 || target >= n) return FALSE;
+    if (target < 0 || target >= n) { if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* (WOW64 leaves the error alone) */
     if (dc->mf) tt_mf_int(dc, MF_RESTOREDC, level);
     gdi_dcstate s = dc->saved[target];
     for (int i = n - 1; i > target; i--) state_release(dc->saved[i]);

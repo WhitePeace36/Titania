@@ -597,7 +597,7 @@ void tt_com_imm_leave(void)
 }
 static WINAPI LONG tt_CoInitializeEx(void *r, DWORD m)
 {
-    (void)r;
+    if (r) return E_INVALIDARG;
     int want = (m & 2 /* COINIT_APARTMENTTHREADED */) ? APT_STA : APT_MTA;
     tell_spies([&](IInitializeSpy *s) { s->PreInitialize(m, (DWORD)com_init); });
     if ((imm_apt & IMM_CREATED) && want == APT_MTA && com_init == 1 && com_apt != APT_MTA) { tt_com_imm_leave(); imm_apt = IMM_BROKEN; }
@@ -921,9 +921,9 @@ static WINAPI LONG tt_CoWaitForMultipleObjects(DWORD flags, DWORD ms, ULONG n, c
 }
 TT_EXPORTS("ole32", ole32_apartment, TT_X(CoGetApartmentType), TT_X(CoGetContextToken), TT_X(CoGetObjectContext),
     TT_X(CoWaitForMultipleHandles), TT_X(CoWaitForMultipleObjects))
-static WINAPI LONG tt_OleInitialize(void *r)
+static WINAPI LONG tt_OleInitialize(void *)
 {
-    LONG hr = tt_CoInitializeEx(r, 2);
+    LONG hr = tt_CoInitializeEx(nullptr, 2);   /* (the reserved pointer is not passed on: it was an IMalloc once) */
     if (hr < 0) return hr;
     OleTls *o = ole_tls(true);
     return o && o->ole_inits++ ? hr : S_OK;   /* the first one, also where CoInitialize came before */

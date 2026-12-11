@@ -475,7 +475,7 @@ static NTSTATUS_ open_alg(void **out, const WCHAR *id, const WCHAR *impl, ULONG 
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return ST_INVALID_PARAMETER;
     void *z = nullptr; memcpy(out, &z, sizeof z);
-    if (!id) return ST_INVALID_PARAMETER;
+    if (!id || !*id) return ST_INVALID_PARAMETER;
     /* the primitive provider is the only one: "Microsoft Primitive Provider" (or NULL) */
     if (impl && *impl && !wieq(impl, "Microsoft Primitive Provider")) return ST_NOT_FOUND;
     if (flags & ~(0x1u | 0x8u | 0x20u | 0x40u)) return ST_INVALID_PARAMETER;
@@ -486,7 +486,7 @@ static NTSTATUS_ open_alg(void **out, const WCHAR *id, const WCHAR *impl, ULONG 
     const alg_desc *d = alg_find(n);
     if (!d) { std::string u = n; for (auto &c : u) c = (char)toupper((unsigned char)c); d = alg_find(u); }
     if (!d) return ST_NOT_FOUND;
-    if ((flags & 0x8) && d->cls != CLS_HASH) return ST_NOT_SUPPORTED;   /* HMAC flag on a non-hash */
+    if ((flags & 0x8) && d->cls != CLS_HASH && strcmp(d->name, "AES")) return ST_NOT_SUPPORTED;   /* HMAC flag on a non-hash (Windows takes it for AES, where it means nothing) */
     if ((flags & 0x20) && d->cls != CLS_HASH) return ST_NOT_SUPPORTED;  /* BCRYPT_HASH_REUSABLE_FLAG on a non-hash */
     if ((flags & 0x8) && (d->hash == H_AES_CMAC || d->hash == H_AES_GMAC)) return ST_NOT_SUPPORTED;
     cng_alg *a = alg_new(d, flags);

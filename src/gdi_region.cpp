@@ -184,7 +184,7 @@ static WINAPI int tt_CombineRgn(HGDIOBJ hd, HGDIOBJ ha, HGDIOBJ hb, int mode)
     }
     case 4: pixman_region32_subtract(&d->r, &a->r, &b->r); break;    /* RGN_DIFF */
     case 5: if (d != a) pixman_region32_copy(&d->r, &a->r); break;   /* RGN_COPY */
-    default: return 0;
+    default: if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;   /* (WOW64 leaves the error alone) */
     }
     return region_type(&d->r);
 }
@@ -375,7 +375,8 @@ static int clip_rect_op(HDC h, int l, int t, int r, int b, bool exclude)
     }
     if (exclude) pixman_region32_subtract(&dc->s.clip->r, &dc->s.clip->r, &tmp.r);
     else pixman_region32_intersect(&dc->s.clip->r, &dc->s.clip->r, &tmp.r);
-    return clip_type(dc);
+    int type = clip_type(dc);
+    return type == 2 ? 3 : type;   /* Windows reports one rectangle as complex here */
 }
 static WINAPI int tt_IntersectClipRect(HDC h, int l, int t, int r, int b) { return clip_rect_op(h, l, t, r, b, false); }
 static WINAPI int tt_ExcludeClipRect(HDC h, int l, int t, int r, int b) { return clip_rect_op(h, l, t, r, b, true); }

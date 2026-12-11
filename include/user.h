@@ -77,6 +77,7 @@ typedef struct tt_window {
     HICON icon_big, icon_small, icon_small2;   /* WM_SETICON; icon_small2: the small icon made from the big one */
     bool owns_windows;         /* wlhints: a window it owns was mapped (EnableWindow updates their modal state) */
     bool destroying;           /* in DestroyWindow (owner cycles: the owned windows go once) */
+    bool destroy_sent;         /* had its WM_DESTROY (a child: along with its parent's) */
     bool hidden_by_owner;      /* hidden by ShowOwnedPopups(FALSE): ShowOwnedPopups(TRUE) shows it again */
     uint32_t dpi_ctx;          /* DPI awareness context it was created with (a child: its parent's) */
     int dpi_hosting;           /* the creating thread's DPI_HOSTING_BEHAVIOR */

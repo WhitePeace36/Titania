@@ -312,7 +312,7 @@ static void test_user(void)
     CHECK(GlobalGetAtomNameA((ATOM)m, buf, sizeof buf) == 0 || strcmp(buf, name));
     CHECK(RegisterClipboardFormatA("#1234") == 1234);
     SetLastError(0xdeadbeef);
-    CHECK(RegisterWindowMessageA("") == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(RegisterWindowMessageA("") == 0 && GetLastError() == 0xdeadbeef);   /* Windows 26100 */
     SetLastError(0xdeadbeef);
     CHECK(GetClipboardFormatNameA(0xC000 + 0x3FFF, buf, sizeof buf) == 0);
     CHECK(GetClipboardFormatNameA(CF_TEXT, buf, sizeof buf) == 0);

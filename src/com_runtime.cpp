@@ -1219,7 +1219,7 @@ static WINAPI HRESULT tt_CreateBindCtx(DWORD reserved, IBindCtx **out)
 {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
-    if (reserved) return E_INVALIDARG;
+    if (reserved & ~1u) return E_INVALIDARG;   /* Windows 26100 takes 1 (oracle), not 0xdeadbeef (Wine's moniker tests) */
     *out = new (std::nothrow) BindCtx();
     return *out ? S_OK : E_OUTOFMEMORY;
 }

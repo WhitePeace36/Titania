@@ -364,6 +364,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         return NULL;
     }
     update_client(w, true);
+    if (!tt_is_child(w) && !w->message_only) tt_set_last_error(0);   /* as Windows (oracle): a top-level window past WM_NCCREATE clears the error, also when WM_CREATE fails */
     if (call_wndproc_from(w, WM_CREATE, 0, (LPARAM)&cs, unicode, MAP_CALL) == -1) { destroy_window(w, DESTROY_CREATE_FAILED); return NULL; }
     w->in_create = false;
     if (!(tt_is_child_style(style)) && w->owner && (!wcscmp_ci(cls->name, (const WCHAR *)u"#32768") || !wcscmp_ci(cls->name, (const WCHAR *)u"tooltips_class32"))) {
@@ -629,17 +630,30 @@ void tt_user32::overlay_uncover(tt_window *ov)
     for (HWND h : todo) tt_window_redraw_frame(h);
 }
 tt_window *tt_user32::pointer_window;   /* the top-level window the Wayland pointer is on */
-/* Destroys h's children and owned windows. The walk runs without the lock while each destroy runs program
+/* WM_DESTROY for a window, then for the children below it: they all still exist then (a program reads its controls in
+ * WM_DESTROY), and destroy_children takes them apart afterwards. */
+static void send_destroy(tt_window *w)
+{
+    if (w->destroy_sent) return;
+    w->destroy_sent = true;
+    HWND h = w->hwnd;
+    tt_clip_owner_destroying(h);   /* the clipboard owner renders its delayed formats (WM_RENDERALLFORMATS) */
+    call_wndproc(w, WM_DESTROY, 0, 0);
+    std::vector<HWND> kids;        /* (the walk does not survive program code) */
+    FOR_WINDOWS(c) if (!c->destroyed && c->parent == h && (!c->thread || c->thread == w->thread)) kids.push_back(c->hwnd);
+    for (HWND k : kids) if (tt_window *c = tt_window_get(k); c && c->parent == h) send_destroy(c);
+}
+/* Destroys h's children (unless owned_only) and owned windows. The walk runs without the lock while each destroy runs program
  * code, and a window may be created meanwhile (another thread, a WM_DESTROY handler) behind a node the walk
  * stands on: walk again until a pass destroys nothing (review F7). A child whose destruction a CBT hook vetoes
  * counts as nothing, so the passes end. */
-static void destroy_children(HWND h)
+static void destroy_children(HWND h, bool owned_only)
 {
     tt_thread *me = tt_ensure_thread();
     std::vector<HWND> cross_queued;
     for (bool again = true; again; ) {
         again = false;
-        FOR_WINDOWS(c) if (!c->destroyed && !c->destroying && (c->parent == h || c->owner == h)) {
+        FOR_WINDOWS(c) if (!c->destroyed && !c->destroying && (c->owner == h || (!owned_only && c->parent == h))) {
             if (c->thread && c->thread != me) {
                 bool seen = false;
                 for (HWND q : cross_queued) if (q == c->hwnd) { seen = true; break; }
@@ -667,26 +681,27 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     const bool messages = how != DESTROY_THREAD_END;
     if (w->destroying && messages) return TRUE;   /* reached again through an owner cycle (A owns B owns A): recursed forever */
     w->destroying = true;
+    if (how == DESTROY_CALL && !w->destroy_sent /* else it goes with its parent */ && hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_DESTROYWND_, (WPARAM)h, 0)) { w->destroying = false; return FALSE; }
     overlay_uncover(w);
     {   /* children of other processes go with it: their threads destroy them (queued, as Windows' server does) */
         std::vector<HWND> xs; xchildren_of(h, xs);
         for (HWND x : xs) { xcall(x, XC_DESTROY, 0, 0, 0, 0, NULL, true); xchild_note(h, x, false); }
     }
-    if (messages) destroy_children(h);   /* children and owned windows first */
+    if (messages) destroy_children(h, true);   /* owned windows first */
     else FOR_WINDOWS(c) if (!c->destroyed && c->thread != w->thread && (c->parent == h || c->owner == h)) destroy_on_thread(c->thread, c->hwnd);
-    if (how == DESTROY_CALL && hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_DESTROYWND_, (WPARAM)h, 0)) { w->destroying = false; return FALSE; }
     w->in_create = false;
     if (how == DESTROY_CALL) {   /* (a creation that failed was never announced) */
         if (w->visible) window_event(EVENT_OBJECT_HIDE_, w);
         window_event(EVENT_OBJECT_DESTROY_, w);
     }
     if (messages && how != DESTROY_NCCREATE_FAILED) {
-        if (w->visible) call_wndproc(w, WM_SHOWWINDOW, FALSE, 0);
-        tt_clip_owner_destroying(h);   /* the clipboard owner renders its delayed formats (WM_RENDERALLFORMATS) */
-        call_wndproc(w, WM_DESTROY, 0, 0);
-        destroy_children(h);   /* created by its WM_DESTROY handler: Windows destroys them with it (they survived it) */
+        if (w->visible && !w->destroy_sent) call_wndproc(w, WM_SHOWWINDOW, FALSE, 0);
+        send_destroy(w);
     }
-    if (messages) call_wndproc(w, WM_NCDESTROY, 0, 0);
+    if (messages) {
+        destroy_children(h, false);   /* also what its WM_DESTROY handler created: Windows destroys it too (it survived it) */
+        call_wndproc(w, WM_NCDESTROY, 0, 0);
+    }
     bool uncover = w->visible && (tt_is_child(w));
     /* Set before the focus, active and pointer window are looked at below (focus_event, pointer_motion). The first one
      * takes the window apart: a thread that ends and one that destroys the parent may both get here. */
@@ -769,17 +784,31 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     if (!w) {   /* another process's window: its thread shows it (bug: FALSE without an error) */
         LRESULT r = 0;
         if (!tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-        return xcall(h, XC_SHOWWINDOW, (uint64_t)cmd, 0, 0, 0, &r, false) && r;
+        return xcall(h, XC_SHOWWINDOW, (uint64_t)cmd, 0, 0, 0, &r, false) ? (BOOL)r : FALSE;
     }
     if (tt_debug > 1) TT_TRACE("ShowWindow(%p, %d) style %#x ex %#x %ldx%ld\n", h, cmd, w->style, w->exstyle, (long)(w->rect.right - w->rect.left), (long)(w->rect.bottom - w->rect.top));
     if (hooked(WH_CBT_) && (cmd == SW_SHOWMINIMIZED || cmd == SW_SHOWMAXIMIZED || cmd == SW_MINIMIZE || cmd == 7 /* SW_SHOWMINNOACTIVE */ || cmd == 11 /* SW_FORCEMINIMIZE */
         || ((w->minimized || w->maximized) && (cmd == SW_RESTORE || cmd == SW_SHOWNORMAL || cmd == 10 /* SW_SHOWDEFAULT */ || cmd == 4 /* SW_SHOWNOACTIVATE */)))
-        && (call_hooks(WH_CBT_, HCBT_MINMAX_, (WPARAM)h, cmd) || w->destroyed)) return w->visible;
+        && (call_hooks(WH_CBT_, HCBT_MINMAX_, (WPARAM)h, cmd) || w->destroyed)) return w->visible ? 0x18 : FALSE;
     bool was = w->visible, was_min = w->minimized, was_max = w->maximized;
     bool show = cmd != SW_HIDE;
+    auto send = [&](UINT msg, WPARAM wp, LPARAM lp) {
+        if (!w->thread || w->thread == tt_ensure_thread()) call_wndproc(w, msg, wp, lp);
+        else send_message(h, msg, wp, lp);
+    };
+    /* WM_WINDOWPOSCHANGING and WM_WINDOWPOSCHANGED around the change (SetWindowPos sends its own); the flags as the program left them */
+    auto send_pos = [&](UINT msg, UINT more) {
+        UINT quiet = tt_is_child(w) || cmd == 4 /* SW_SHOWNOACTIVATE */ || cmd == 7 /* SW_SHOWMINNOACTIVE */ ? SWP_NOACTIVATE | SWP_NOZORDER : cmd == 8 /* SW_SHOWNA */ ? SWP_NOACTIVATE : 0;
+        WINDOWPOS p = { h, NULL, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top,
+                        SWP_NOSIZE | SWP_NOMOVE | (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW) | quiet | more };
+        send(msg, 0, (LPARAM)&p);
+        return p.flags;
+    };
     if (show != was) {
-        if (!w->thread || w->thread == tt_ensure_thread()) call_wndproc(w, WM_SHOWWINDOW, show, 0);
-        else send_message(w->hwnd, WM_SHOWWINDOW, show, 0);
+        send(WM_SHOWWINDOW, show, 0);
+        if (w->destroyed) return was ? 0x18 : FALSE;
+        if (!from_swp && !(send_pos(WM_WINDOWPOSCHANGING, 0) & (SWP_SHOWWINDOW | SWP_HIDEWINDOW))) return was ? 0x18 : FALSE;   /* refused */
+        if (w->destroyed) return was ? 0x18 : FALSE;
     }
     if (!show && was) overlay_uncover(w);
     w->visible = show;
@@ -870,8 +899,9 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     if (show != was) {
         if (struct tt_wl_window *aww = gl_ancestor_wl(w)) tt_wl_sync_gl_children(aww);
         embed_sync(w); tt_xembed_relayout();
+        if (!from_swp && !w->destroyed) send_pos(WM_WINDOWPOSCHANGED, 0x1800 /* SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE */);
     }
-    return was;
+    return was ? 0x18 : FALSE;   /* Windows' value for a window that was visible */
 }
 WINAPI BOOL tt_user32::tt_ShowWindow(HWND h, int cmd) { return show_window(h, cmd, false, nullptr); }
 static WINAPI BOOL tt_ShowWindowAsync(HWND h, int cmd)
@@ -1005,6 +1035,7 @@ WINAPI HWND tt_user32::tt_SetParent(HWND h, HWND p)
     struct tt_wl_window *old_ww = gl_ancestor_wl(w);
     HWND o = w->parent;
     w->parent = p == tt_GetDesktopWindow() ? NULL : p;
+    if (o != w->parent) w->destroy_sent = false;   /* (its old parent's WM_DESTROY reached it: its own destruction is later) */
     if (pw) w->dpi_ctx = pw->dpi_ctx;
     if (o != w->parent) {   /* the other processes involved learn of it */
         if (o && !tt_window_get(o) && tt_xwin_owner(o, NULL)) xcall(o, XC_CHILD_REMOVE, (uint64_t)(uintptr_t)h, 0, 0, 0, NULL, false);

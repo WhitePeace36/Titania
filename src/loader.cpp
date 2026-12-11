@@ -5553,6 +5553,9 @@ tt_module *tt_load_exe(const char *unix_path)
     }
     tt_main_module = m;
     *(void **)(tt_peb + PEB_ImageBaseAddress) = m->base;
+    const auto &oh = nt_headers(m->base)->OptionalHeader;
+    const ULONG subsystem[3] = { oh.Subsystem, oh.MajorSubsystemVersion, oh.MinorSubsystemVersion };
+    memcpy(tt_peb + PEB_OSMajorVersion + 0x10, subsystem, sizeof subsystem);   /* ImageSubsystem, its major and minor version */
     { extern void tt_spawn_publish_peb(void); tt_spawn_publish_peb(); }   /* the parent may read our PEB now (spawn.cpp) */
     module_link(m);
     /* kernel32, kernelbase & ntdll are always "loaded", as on Windows */

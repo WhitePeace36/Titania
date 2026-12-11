@@ -428,8 +428,19 @@ static void test_metrics_for_dpi(void)
     CHECK(AdjustWindowRectEx(&r1, WS_OVERLAPPEDWINDOW, TRUE, 0) && AdjustWindowRectExForDpi(&r2, WS_OVERLAPPEDWINDOW, TRUE, 0, 96));
     CHECK(EqualRect(&r1, &r2));
     CHECK(AdjustWindowRectExForDpi(&r3, WS_OVERLAPPEDWINDOW, TRUE, 0, 192));
-    CHECK(r3.left == 2 * r1.left && r3.right - 100 == 2 * (r1.right - 100) && r3.bottom - 100 == 2 * (r1.bottom - 100));
-    CHECK(r3.top < r1.top && -r3.top == -2 * r1.top - 2);   /* caption and menu: one line each stays one pixel */
+    CHECK(r3.left == -13 && r3.right == 113 && r3.bottom == 113);   /* Windows 26100: only the sizing border scales, not the padding */
+    CHECK(r3.top == -(13 + 45 + 39));   /* caption and menu: one line each stays one pixel */
+    SetLastError(0xdeadbeef);
+    CHECK(!AdjustWindowRectExForDpi(&r3, WS_OVERLAPPEDWINDOW, TRUE, 0, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    for (UINT dpi = 96; dpi <= 192; dpi += 24) {   /* a one-pixel border does not scale */
+        RECT b = { 0, 0, 200, 100 };
+        CHECK(AdjustWindowRectExForDpi(&b, WS_POPUP | WS_BORDER, FALSE, 0, dpi) && b.right - b.left == 202 && b.bottom - b.top == 102);
+    }
+    static const struct { UINT dpi; LONG w; } thick[] = { { 96, 214 }, { 120, 216 }, { 144, 220 }, { 192, 224 } };
+    for (int i = 0; i < 4; i++) {
+        RECT b = { 0, 0, 200, 100 };
+        CHECK(AdjustWindowRectExForDpi(&b, WS_THICKFRAME, FALSE, 0, thick[i].dpi) && b.right - b.left == thick[i].w);
+    }
     RECT r4 = { 0, 0, 100, 100 };
     CHECK(AdjustWindowRectExForDpi(&r4, WS_CHILD, FALSE, 0, 192) && r4.left == 0 && r4.top == 0 && r4.right == 100);   /* no frame */
     r4 = (RECT){ 0, 0, 100, 100 };

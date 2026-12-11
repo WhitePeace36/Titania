@@ -1351,8 +1351,8 @@ static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
     bool rendering = tid_is_rendering(tid);
     auto can_set = [&]() -> bool {
         if (clip_open_tid == tid || rendering) return true;
-        if (clip_open_tid != 0 && clip_owner && clip_owner == clip_open_wnd) return true;
-        if (!clip_owner) return false;
+        if (!clip_open_tid || !clip_owner) return false;   /* (Windows: ERROR_CLIPBOARD_NOT_OPEN, also for the owner) */
+        if (clip_owner == clip_open_wnd) return true;
         tt_window *ow = tt_window_get(clip_owner);
         return ow && ow->thread == tt_ensure_thread();
     };
