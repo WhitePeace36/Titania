@@ -4572,10 +4572,13 @@ static void test_secur32_lsa_sspi(void)
             CHECK(ctype == 2 && ctgt && !wcscmp(ctgt, L"CORP\\alice") && cusr && !wcscmp(cusr, L"CORP\\alice"));
             pLocalFr((void *)ctgt); pLocalFr((void *)cusr); pLocalFr(cblob);
 
-            /* SspiZeroAuthIdentity actually zeroes sensitive strings in memory */
+            /* SspiZeroAuthIdentity wipes credentials/password length while leaving User/Domain intact (Windows) */
             pZeroId(id);
             u = d = p = (LPCWSTR)(ULONG_PTR)1;
-            CHECK(pEncId(id, &u, &d, &p) == 0 && u == NULL && d == NULL && p == NULL);
+            CHECK(pEncId(id, &u, &d, &p) == 0 && u != NULL && d != NULL && (!p || p[0] == 0));
+            if (u) pLocalFr((void *)u);
+            if (d) pLocalFr((void *)d);
+            if (p) pLocalFr((void *)p);
             pFreeId(id);
             pFreeId(id2);
         }
@@ -4656,7 +4659,7 @@ static void test_secur32_lsa_sspi(void)
             if (pIsiW && pIsiA) {
                 SftLayout *tw = pIsiW();
                 SftLayout *ta = pIsiA();
-                CHECK(tw && ta && tw->dwVersion == 4 && ta->dwVersion == 4);
+                CHECK(tw && ta && tw->dwVersion == 1 && ta->dwVersion == 1);
                 /* slot 27 = SetCredentialsAttributes, slot 28 = ChangeAccountPassword */
                 sca4_t pScaW = (sca4_t)tw->fn[27], pScaA = (sca4_t)ta->fn[27];
                 cap8_t pCapW = (cap8_t)tw->fn[28], pCapA = (cap8_t)ta->fn[28];

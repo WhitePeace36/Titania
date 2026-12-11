@@ -759,6 +759,8 @@ static void test_sip(const WCHAR *tmp_dir, const WCHAR *self_exe)
     CHECK(CryptSIPAddProvider((SIP_ADD_NEWPROVIDER *)&prov), "L3: CryptSIPAddProvider V1 struct size");
     /* Full struct with self-referential GetCaps -> M4 uncached lookup + recursion guard must not stack-overflow */
     prov.cbStruct = sizeof prov;
+    prov.pwszIsFunctionName = (WCHAR *)L"CryptSIPVerifyIndirectData";
+    prov.pwszIsFunctionNameFmt2 = (WCHAR *)L"CryptSIPVerifyIndirectData";
     prov.pwszGetCapFuncName = (WCHAR *)L"CryptSIPGetCaps";
     CHECK(CryptSIPAddProvider((SIP_ADD_NEWPROVIDER *)&prov), "M4: CryptSIPAddProvider with GetCaps");
     SIP_SUBJECTINFO si_cap;

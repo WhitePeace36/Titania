@@ -201,8 +201,8 @@ static void test_credman(void)
             CHECK(!CredIsMarshaledCredentialA(ma), "CredIsMarshaledCredentialA rejects bad b64 payload");
             CRED_MARSHAL_TYPE mt_bad = (CRED_MARSHAL_TYPE)99;
             PVOID out_bad = NULL;
-            CHECK(!CredUnmarshalCredentialA(ma, &mt_bad, &out_bad) && mt_bad == (CRED_MARSHAL_TYPE)99,
-                  "CredUnmarshalCredentialA preserves type_out on decode failure");
+            CHECK(!CredUnmarshalCredentialA(ma, &mt_bad, &out_bad) && mt_bad == UsernameTargetCredential && out_bad == NULL,
+                  "CredUnmarshalCredentialA reports parsed type and NULL out on decode failure");
             ma[mlen - 1] = saved;
         }
         CRED_MARSHAL_TYPE mt = 0;

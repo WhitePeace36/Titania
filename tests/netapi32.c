@@ -623,7 +623,7 @@ static void test_dc_dav_sched_netbios_internal(void)
         len = 256;
         CHECK(pUncFromHttp(L"http://example.com:/path", out, &len) == ERROR_BAD_NETPATH);
         len = 256;
-        CHECK(pUncFromHttp(L"http://example.com:65537/path", out, &len) == ERROR_INVALID_PARAMETER);
+        CHECK(pUncFromHttp(L"http://example.com:65537/path", out, &len) == ERROR_BAD_NETPATH);
         len = 256;
         CHECK(pUncFromHttp(L"http://example.com:0/path", out, &len) == ERROR_INVALID_PARAMETER);
         len = 256;

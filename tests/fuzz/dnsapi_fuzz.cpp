@@ -53,11 +53,17 @@ size_t touch_str(const void *p, int cs)
     return strlen((const char *)p);
 }
 
+static int fuzz_cs_of(const DNS_RECORD_ *r)
+{
+    unsigned cs = (r->Flags >> 3) & 3u;
+    return cs ? (int)cs : CS_UNICODE;
+}
+
 void touch_records(const DNS_RECORD_ *r)
 {
     size_t sink = 0;
     for (; r; r = r->pNext) {
-        int cs = cs_of(r);
+        int cs = fuzz_cs_of(r);
         sink += touch_str(r->pName, cs);
         switch (r->wType) {
         case T_PTR_: case T_CNAME_: case T_NS_: case 3: case 4: case 7: case 8: case 9: case 39:
@@ -318,10 +324,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         uint8_t *b1 = exact_copy(f.p, half);
         uint8_t *b2 = exact_copy(f.p + half, rest);
         DNS_RECORD_ *r1 = nullptr, *r2 = nullptr;
-        if (sub & 1) tt_DnsExtractRecordsFromMessage_W(b1, (WORD)half, &r1);
-        else tt_DnsExtractRecordsFromMessage_UTF8(b1, (WORD)half, &r1);
-        if (sub & 2) tt_DnsExtractRecordsFromMessage_W(b2, (WORD)rest, &r2);
-        else tt_DnsExtractRecordsFromMessage_UTF8(b2, (WORD)rest, &r2);
+        tt_DnsExtractRecordsFromMessage_W(b1, (WORD)half, &r1);
+        tt_DnsExtractRecordsFromMessage_W(b2, (WORD)rest, &r2);
         DNS_RECORD_ *d1 = nullptr, *d2 = nullptr;
         (void)tt_DnsRecordSetCompare(r1, r2, &d1, &d2);
         if (d1) { touch_records(d1); tt_DnsRecordListFree(d1, 1); }

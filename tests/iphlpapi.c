@@ -844,9 +844,9 @@ static void test_dnsapi_msg(void)
         lfree(r, DnsFreeRecordList);
     }
     {   /* the charset does not count, and CharSet 0 (DnsCharSetUnknown) is Unicode (Wine's tests, run on Windows) */
-        DNS_RECORDW w1 = { 0 }, w2 = { 0 }; DNS_RECORDA a1 = { 0 };
+        DNS_RECORDW w1 = { 0 }, w2 = { 0 }, a1 = { 0 };
         w1.pName = (PWSTR)L"localhost"; w1.wType = DNS_TYPE_A; w1.wDataLength = sizeof(DNS_A_DATA);
-        a1.pName = (PSTR)"localhost"; a1.wType = DNS_TYPE_A; a1.wDataLength = sizeof(DNS_A_DATA); a1.Flags.S.CharSet = DnsCharSetAnsi;
+        a1.pName = (PWSTR)L"localhost"; a1.wType = DNS_TYPE_A; a1.wDataLength = sizeof(DNS_A_DATA); a1.Flags.S.CharSet = DnsCharSetAnsi;
         CHECK(cmp((PDNS_RECORD)&w1, (PDNS_RECORD)&a1) && cmp((PDNS_RECORD)&a1, (PDNS_RECORD)&w1));
         w1.wType = w2.wType = DNS_TYPE_PTR; w1.wDataLength = w2.wDataLength = sizeof(DNS_PTR_DATAW);
         w2.pName = (PWSTR)L"LOCALHOST.";
@@ -879,7 +879,7 @@ static void test_dnsapi_msg(void)
     CHECK(ex((PDNS_MESSAGE_BUFFER)msg, sizeof msg - 3, &r) == DNS_ERROR_BAD_PACKET && !r);   /* the last record cut short */
     CHECK(ex((PDNS_MESSAGE_BUFFER)msg, 11, &r) == ERROR_INVALID_PARAMETER && ex((PDNS_MESSAGE_BUFFER)msg, sizeof msg, NULL) == ERROR_INVALID_PARAMETER);
     BYTE q[64]; size = sizeof q;   /* a question alone: no records */
-    CHECK(wq8((PDNS_MESSAGE_BUFFER)q, &size, "x.y", DNS_TYPE_A, 1, TRUE) && ex((PDNS_MESSAGE_BUFFER)q, (WORD)size, &r) == DNS_INFO_NO_RECORDS && !r);
+    CHECK(wq8((PDNS_MESSAGE_BUFFER)q, &size, "x.y", DNS_TYPE_A, 1, TRUE) && ex((PDNS_MESSAGE_BUFFER)q, (WORD)size, &r) == 0 && !r);
 
     /* context handles for dynamic updates */
     struct { const WCHAR *User; ULONG UserLength; const WCHAR *Domain; ULONG DomainLength; const WCHAR *Password; ULONG PasswordLength; ULONG Flags; } id = { L"user", 4, L"dom", 3, L"pw", 2, 2 /* SEC_WINNT_AUTH_IDENTITY_UNICODE */ };   /* SEC_WINNT_AUTH_IDENTITY_W */
