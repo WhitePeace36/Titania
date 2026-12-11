@@ -176,6 +176,8 @@ static void test_dpa(HMODULE hcc)
     IStream_Release(stm);
 }
 
+static void test_static_32bpp_premult(void);
+
 static void test_dll_get_version_and_actctx(HMODULE hcc)
 {
     typedef HRESULT (WINAPI *f_dgv)(DLLVERSIONINFO *);
@@ -271,6 +273,7 @@ static void test_dll_get_version_and_actctx(HMODULE hcc)
             DestroyWindow(he);
         }
 
+        test_static_32bpp_premult();
         DeactivateActCtx(0, cookie);
         ReleaseActCtx(hCtx);
     }
@@ -858,7 +861,6 @@ int main(void)
         test_mru(hcc);
     }
     test_edit_gethandle();
-    test_static_32bpp_premult();
     test_tab_ownerdraw_extra();
     test_monthcal();
     test_propsheet_bad_class();
