@@ -106,7 +106,7 @@ EVP_PKEY *from_private_blob(const BYTE *d, size_t n, DWORD *err)
     DWORD magic, bits, exp; memcpy(&magic, d + 8, 4); memcpy(&bits, d + 12, 4); memcpy(&exp, d + 16, 4);
     if (magic != 0x32415352) { *err = NTE_BAD_DATA_; return nullptr; }
     size_t ml = (bits + 7) / 8, hl = (ml + 1) / 2;
-    if (!bits || 20 + 2 * ml + 5 * hl > n) { *err = NTE_BAD_DATA_; return nullptr; }
+    if (!bits || 20 + ml + 5 * hl > n) { *err = NTE_BAD_DATA_; return nullptr; }
     std::vector<BYTE> N = rev(d + 20, ml), P = rev(d + 20 + ml, hl), Q = rev(d + 20 + ml + hl, hl);
     BYTE E[4] = { (BYTE)(exp >> 24), (BYTE)(exp >> 16), (BYTE)(exp >> 8), (BYTE)exp };
     EVP_PKEY *k = rsa_from(E, 4, N.data(), (ULONG)ml, P.data(), (ULONG)hl, Q.data(), (ULONG)hl);
@@ -615,7 +615,7 @@ static WINAPI BOOL tt_CryptImportKey(ULONG_PTR h, const BYTE *data, DWORD len, U
         if (!ok) return fail(NTE_BAD_DATA_);
         if (algid == CALG_AES_) algid = key.size() == 16 ? CALG_AES_128_ : key.size() == 24 ? CALG_AES_192_ : CALG_AES_256_;
         if (!sym_alg(algid)) { OPENSSL_cleanse(key.data(), key.size()); return fail(NTE_BAD_ALGID); }
-        *out = (ULONG_PTR)sym_new(algid, key.data(), (unsigned)key.size(), flags | CRYPT_NO_SALT_, nullptr, p.get());
+        *out = (ULONG_PTR)sym_new(algid, key.data(), (unsigned)key.size(), flags, nullptr, p.get());
         OPENSSL_cleanse(key.data(), key.size());
         return TRUE;
     }
@@ -733,10 +733,17 @@ static BOOL sign_hash(ULONG_PTR hh, DWORD spec, DWORD flags, BYTE *sig, DWORD *l
     if (!capi_start(h.get()) || !h->h.finish()) { EVP_PKEY_free(k); return fail(NTE_BAD_HASH); }
     EVP_PKEY_CTX *c = EVP_PKEY_CTX_new(k, NULL);
     size_t sl = ml;
+    const unsigned char *dig_p = h->h.value; size_t dig_n = h->h.vlen;
+    unsigned char md2_di[34];
+    if (h->h.is_md2 && !(flags & 1)) {
+        static constexpr unsigned char pfx[18] = { 0x30,0x20,0x30,0x0c,0x06,0x08,0x2a,0x86,0x48,0x86,0xf7,0x0d,0x02,0x02,0x05,0x00,0x04,0x10 };
+        memcpy(md2_di, pfx, 18); memcpy(md2_di + 18, h->h.value, 16);
+        dig_p = md2_di; dig_n = sizeof md2_di;
+    }
     bool ok = c && EVP_PKEY_sign_init(c) > 0 && EVP_PKEY_CTX_set_rsa_padding(c, RSA_PKCS1_PADDING) > 0;
-    if (ok && !(flags & 1) && h->algid != 0x8008 /* CALG_SSL3_SHAMD5 */) ok = EVP_PKEY_CTX_set_signature_md(c, h->h.type) > 0;
+    if (ok && !(flags & 1) && !h->h.is_md2 && h->algid != 0x8008 /* CALG_SSL3_SHAMD5 */) ok = EVP_PKEY_CTX_set_signature_md(c, h->h.type) > 0;
     std::vector<BYTE> out(ml);
-    ok = ok && EVP_PKEY_sign(c, out.data(), &sl, h->h.value, h->h.vlen) > 0;
+    ok = ok && EVP_PKEY_sign(c, out.data(), &sl, dig_p, dig_n) > 0;
     EVP_PKEY_CTX_free(c); EVP_PKEY_free(k);
     if (!ok) return fail(NTE_BAD_HASH);
     std::vector<BYTE> r = rev(out.data(), sl);
@@ -758,9 +765,16 @@ static BOOL verify_sig(ULONG_PTR hh, const BYTE *sig, DWORD n, ULONG_PTR kk, DWO
     if (!capi_start(h.get()) || !h->h.finish()) return fail(NTE_BAD_HASH);
     std::vector<BYTE> s = rev(sig, n);
     EVP_PKEY_CTX *c = EVP_PKEY_CTX_new(k->pk, NULL);
+    const unsigned char *dig_p = h->h.value; size_t dig_n = h->h.vlen;
+    unsigned char md2_di[34];
+    if (h->h.is_md2 && !(flags & 1)) {
+        static constexpr unsigned char pfx[18] = { 0x30,0x20,0x30,0x0c,0x06,0x08,0x2a,0x86,0x48,0x86,0xf7,0x0d,0x02,0x02,0x05,0x00,0x04,0x10 };
+        memcpy(md2_di, pfx, 18); memcpy(md2_di + 18, h->h.value, 16);
+        dig_p = md2_di; dig_n = sizeof md2_di;
+    }
     bool ok = c && EVP_PKEY_verify_init(c) > 0 && EVP_PKEY_CTX_set_rsa_padding(c, RSA_PKCS1_PADDING) > 0;
-    if (ok && !(flags & 1) && h->algid != 0x8008) ok = EVP_PKEY_CTX_set_signature_md(c, h->h.type) > 0;
-    ok = ok && EVP_PKEY_verify(c, s.data(), s.size(), h->h.value, h->h.vlen) == 1;
+    if (ok && !(flags & 1) && !h->h.is_md2 && h->algid != 0x8008) ok = EVP_PKEY_CTX_set_signature_md(c, h->h.type) > 0;
+    ok = ok && EVP_PKEY_verify(c, s.data(), s.size(), dig_p, dig_n) == 1;
     EVP_PKEY_CTX_free(c);
     return ok ? TRUE : fail(NTE_BAD_SIGNATURE__);
 }

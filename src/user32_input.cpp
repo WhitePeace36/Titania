@@ -385,10 +385,10 @@ static WCHAR tu_dead;
 WINAPI int tt_user32::tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT flags, HANDLE l)
 {
     if (!st || !buf || n <= 0) return 0;
-    if (scan & 0x8000) return 0;   /* a key release */
+    if (scan & 0x8000) { buf[0] = 0; return 0; }   /* a key release */
     WCHAR c[2], out[3]; bool dead = false;
     int k = tt_kbd_vk_chars(l ? l : tt_user_thread_hkl(), vk, st, c, &dead), m = 0;
-    if (k <= 0) return 0;
+    if (k <= 0) { buf[0] = 0; return 0; }
     bool keep = flags & 4;
     if (dead && !tu_dead) {
         buf[0] = c[0];

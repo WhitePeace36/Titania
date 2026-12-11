@@ -103,11 +103,66 @@ const EVP_MD *md_by_algid(DWORD a, std::string *name)
     }
 }
 
+/* RFC 1319 MD2 (OpenSSL 3 omits MD2 from the default provider; rsaenh derives keys with CALG_MD2) */
+struct md2_state {
+    unsigned char x[48] = {}, c[16] = {}, buf[16] = {};
+    unsigned len = 0;
+    static void compress(unsigned char x[48], unsigned char c[16], const unsigned char blk[16], bool upd_c)
+    {
+        static constexpr unsigned char S[256] = {
+            41,46,67,201,162,216,124,1,61,54,84,161,236,240,6,19,98,167,5,243,192,199,115,140,152,147,43,217,188,76,130,202,
+            30,155,87,60,253,212,224,22,103,66,111,24,138,23,229,18,190,78,196,214,218,158,222,73,160,251,245,142,187,47,238,122,
+            169,104,121,145,21,178,7,63,148,194,16,137,11,34,95,33,128,127,93,154,90,144,50,39,53,62,204,231,191,247,151,3,
+            255,25,48,179,72,165,181,209,215,94,146,42,172,86,170,198,79,184,56,210,150,164,125,182,118,252,107,226,156,116,4,241,
+            69,157,112,89,100,113,135,32,134,91,207,101,230,45,168,2,27,96,37,173,174,176,185,246,28,70,97,105,52,64,126,15,
+            85,71,163,35,221,81,175,58,195,92,249,206,186,197,234,38,44,83,13,110,133,40,132,9,211,223,205,244,65,129,77,82,
+            106,220,55,200,108,193,171,250,36,225,123,8,12,189,177,74,120,136,149,139,227,99,232,109,233,203,213,254,59,0,29,57,
+            242,239,183,14,102,88,208,228,166,119,114,248,235,117,75,10,49,68,80,180,143,237,31,26,219,153,141,51,159,17,131,20
+        };
+        unsigned char L = c[15];
+        for (unsigned j = 0; j < 16; j++) {
+            x[16 + j] = blk[j];
+            x[32 + j] = x[16 + j] ^ x[j];
+            if (upd_c) { c[j] ^= S[blk[j] ^ L]; L = c[j]; }
+        }
+        unsigned char t = 0;
+        for (unsigned j = 0; j < 18; j++) {
+            for (unsigned k = 0; k < 48; k++) { x[k] ^= S[t]; t = x[k]; }
+            t = (unsigned char)(t + j);
+        }
+    }
+    void reset() { memset(x, 0, sizeof x); memset(c, 0, sizeof c); len = 0; }
+    void update(const void *data, size_t n)
+    {
+        const unsigned char *p = (const unsigned char *)data;
+        while (n) {
+            unsigned take = (unsigned)std::min<size_t>(n, 16u - len);
+            memcpy(buf + len, p, take);
+            len += take; p += take; n -= take;
+            if (len == 16) { compress(x, c, buf, true); len = 0; }
+        }
+    }
+    void finish(unsigned char out[16])
+    {
+        unsigned char pad = (unsigned char)(16u - len);
+        memset(buf + len, pad, pad);
+        compress(x, c, buf, true);
+        compress(x, c, c, false);
+        memcpy(out, x, 16);
+    }
+    static void oneshot(const void *data, size_t n, unsigned char out[16])
+    {
+        md2_state st; st.update(data, n); st.finish(out);
+    }
+};
+
 /* a hash or HMAC in progress */
 struct hasher {
     EVP_MD_CTX *md = nullptr; EVP_MAC_CTX *mac = nullptr; const EVP_MD *type = nullptr;
+    bool is_md2 = false; md2_state md2;
     bool done = false; unsigned char value[EVP_MAX_MD_SIZE]; unsigned vlen = 0;
     ~hasher() { if (md) EVP_MD_CTX_free(md); if (mac) EVP_MAC_CTX_free(mac); }
+    bool init_md2() { is_md2 = true; md2.reset(); return true; }
     bool init(const EVP_MD *t, const void *key, size_t klen, bool hmac)
     {
         type = t;
@@ -119,19 +174,25 @@ struct hasher {
         static const unsigned char empty = 0;
         return mac && EVP_MAC_init(mac, klen ? (const unsigned char *)key : &empty, klen, p);
     }
-    bool update(const void *d, size_t n) { if (done) return false; return md ? EVP_DigestUpdate(md, d, n) : EVP_MAC_update(mac, (const unsigned char *)d, n); }
+    bool update(const void *d, size_t n)
+    {
+        if (done) return false;
+        if (is_md2) { md2.update(d, n); return true; }
+        return md ? EVP_DigestUpdate(md, d, n) : EVP_MAC_update(mac, (const unsigned char *)d, n);
+    }
     bool finish()
     {
         if (done) return true;
+        if (is_md2) { md2.finish(value); vlen = 16; done = true; return true; }
         if (md) { if (!EVP_DigestFinal_ex(md, value, &vlen)) return false; }
         else { size_t l = 0; if (!EVP_MAC_final(mac, value, &l, sizeof value)) return false; vlen = (unsigned)l; }
         done = true;
         return true;
     }
-    unsigned size() const { return (unsigned)EVP_MD_get_size(type); }
+    unsigned size() const { return is_md2 ? 16u : (unsigned)EVP_MD_get_size(type); }
     hasher *clone() const
     {
-        hasher *h = new hasher(); h->type = type; h->done = done; memcpy(h->value, value, sizeof value); h->vlen = vlen;
+        hasher *h = new hasher(); h->type = type; h->is_md2 = is_md2; h->md2 = md2; h->done = done; memcpy(h->value, value, sizeof value); h->vlen = vlen;
         if (md) { h->md = EVP_MD_CTX_new(); EVP_MD_CTX_copy_ex(h->md, md); }
         if (mac) h->mac = EVP_MAC_CTX_dup(mac);
         return h;
@@ -307,6 +368,8 @@ bool capi_start(capi_hash *h)
         const EVP_MD *md = md_by_algid(h->hmac_algid ? h->hmac_algid : 0x8004, NULL);
         if (!md || !h->has_hmac_key) return false;
         h->started = h->h.init(md, h->hmac_key.data(), h->hmac_key.size(), true);
+    } else if (h->algid == 0x8001) {   /* CALG_MD2 */
+        h->started = h->h.init_md2();
     } else h->started = h->h.init(md_by_algid(h->algid, NULL), NULL, 0, false);
     return h->started;
 }
@@ -689,7 +752,7 @@ static WINAPI BOOL tt_CryptCreateHash(ULONG_PTR prov, DWORD algid, ULONG_PTR key
     if (!out || !tt_mem_writable(out, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
     ULONG_PTR z = 0; memcpy(out, &z, sizeof z);
     if (flags) return fail(NTE_BAD_FLAGS);
-    if (algid != 0x8009 && !md_by_algid(algid, NULL)) return fail(NTE_BAD_ALGID);
+    if (algid != 0x8009 && algid != 0x8001 && !md_by_algid(algid, NULL)) return fail(NTE_BAD_ALGID);
     if (algid != 0x8009 && key) return fail(NTE_BAD_KEY);
     auto k = algid == 0x8009 ? as_ckey(key) : capi_ref<capi_key>();
     if (algid == 0x8009 && !k) return fail(key ? (HRESULT)ERROR_INVALID_PARAMETER : NTE_BAD_KEY);
@@ -795,7 +858,7 @@ static WINAPI BOOL tt_CryptDuplicateHash(ULONG_PTR hh, DWORD *res, DWORD flags, 
     if (!n) return fail(ERROR_NOT_ENOUGH_MEMORY);
     n->algid = h->algid; n->hmac_key = h->hmac_key; n->has_hmac_key = h->has_hmac_key; n->prov = h->prov; n->prov_id = h->prov_id; if (n->prov) n->prov->refs.fetch_add(1, std::memory_order_relaxed); n->hmac_algid = h->hmac_algid; n->started = h->started;
     hasher *c = h->h.clone();
-    std::swap(n->h.md, c->md); std::swap(n->h.mac, c->mac); n->h.type = c->type; n->h.done = c->done; memcpy(n->h.value, c->value, sizeof c->value); n->h.vlen = c->vlen;
+    std::swap(n->h.md, c->md); std::swap(n->h.mac, c->mac); n->h.type = c->type; n->h.is_md2 = c->is_md2; n->h.md2 = c->md2; n->h.done = c->done; memcpy(n->h.value, c->value, sizeof c->value); n->h.vlen = c->vlen;
     delete c;
     capi_reg(n);
     *out = (ULONG_PTR)n;
@@ -970,8 +1033,8 @@ static WINAPI BOOL tt_CryptDeriveKey(ULONG_PTR p, DWORD a, ULONG_PTR hh, DWORD f
             unsigned char p1[64], p2[64];
             for (unsigned i = 0; i < 64; i++) { unsigned char v = i < hl ? h->h.value[i] : 0; p1[i] = v ^ 0x36; p2[i] = v ^ 0x5C; }
             unsigned l1 = 0, l2 = 0;
-            EVP_Digest(p1, 64, buf, &l1, h->h.type, NULL);
-            EVP_Digest(p2, 64, buf + l1, &l2, h->h.type, NULL);
+            if (h->h.is_md2) { md2_state::oneshot(p1, 64, buf); md2_state::oneshot(p2, 64, buf + 16); }
+            else { EVP_Digest(p1, 64, buf, &l1, h->h.type, NULL); EVP_Digest(p2, 64, buf + l1, &l2, h->h.type, NULL); }
         }
         *k = (ULONG_PTR)sym_new(a, buf, n, f, !pad && hl >= 16 ? buf + n : nullptr, pv.get());   /* CRYPT_CREATE_SALT: the rest of the hash */
         OPENSSL_cleanse(buf, sizeof buf);
@@ -1110,7 +1173,23 @@ static WINAPI BOOL tt_CryptSetKeyParam(ULONG_PTR kk, DWORD param, const BYTE *d,
         k->mode = m; sym_reset(k.get()); return TRUE;
     }
     case 3: { DWORD m; memcpy(&m, d, 4); return m == 1 ? TRUE : fail(NTE_BAD_DATA_); }   /* KP_PADDING: PKCS5 only */
-    case 2: if (k->salt.empty()) return fail(NTE_BAD_TYPE); memcpy(k->salt.data(), d, k->salt.size()); sym_reset(k.get()); return TRUE;   /* KP_SALT */
+    case 2:   /* KP_SALT */
+        if (!k->salt.empty()) {
+            if (!tt_mem_readable(d, k->salt.size())) return fail(ERROR_INVALID_PARAMETER);
+            memcpy(k->salt.data(), d, k->salt.size());
+            sym_reset(k.get());
+        }
+        return TRUE;
+    case 10: {   /* KP_SALT_EX */
+        struct CRYPT_DATA_BLOB_ { DWORD cbData; const BYTE *pbData; };
+        if (!tt_mem_readable(d, sizeof(CRYPT_DATA_BLOB_))) return fail(ERROR_INVALID_PARAMETER);
+        CRYPT_DATA_BLOB_ blob = {}; memcpy(&blob, d, sizeof(blob));
+        if (blob.cbData > 24u) return fail(NTE_BAD_DATA_);
+        if (blob.cbData && (!blob.pbData || !tt_mem_readable(blob.pbData, blob.cbData))) return fail(ERROR_INVALID_PARAMETER);
+        k->salt.assign(blob.pbData, blob.pbData + blob.cbData);
+        sym_reset(k.get());
+        return TRUE;
+    }
     default: return fail(NTE_BAD_TYPE);
     }
 }

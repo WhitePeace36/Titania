@@ -231,6 +231,7 @@ struct re {
     bool want_vscroll = false, want_hscroll = false;
     std::vector<snapshot> undo, redo;
     int undo_limit = 100;
+    bool undo_disabled = false, undo_suspended = false;
     bool typing = false;
     int text_mode = TM_RICHTEXT | TM_MULTILEVELUNDO | TM_MULTICODEPAGE;
     void *wordbreak = nullptr;
@@ -1017,12 +1018,14 @@ void set_sel(re *e, int a, int c, bool scroll = true)
 }
 void push_undo(re *e, bool typing, std::vector<re_ole_item> *dead_out = nullptr)
 {
+    if (e->undo_suspended) return;
     if (typing && e->typing && !e->undo.empty()) return;
     e->typing = typing;
     std::vector<re_ole_item> local_dead;
     auto &dead = dead_out ? *dead_out : local_dead;
-    if (!e->undo_limit) {
+    if (e->undo_disabled || !e->undo_limit) {
         re_ole_detach_snaps(e->undo, dead);
+        re_ole_detach_snaps(e->redo, dead);
         if (!dead_out) re_ole_release_items(local_dead);
         return;
     }
@@ -1729,6 +1732,7 @@ void paste(re *e, UINT format)
 
 bool do_undo(re *e, bool redo)
 {
+    if (e->undo_disabled || e->undo_suspended) return false;
     auto &from = redo ? e->redo : e->undo;
     auto &to = redo ? e->undo : e->redo;
     if (from.empty()) return false;
@@ -1892,6 +1896,7 @@ bool link_at(re *e, POINT pt, CHARRANGE_ *r)
     int lo = c, hi = c + 1;
     while (lo > 0 && (e->d.char_cf(lo - 1).effects & CFE_LINK) && e->d.char_cf(lo - 1).url == cf.url && e->d.text[(size_t)lo - 1] != u'\r') lo--;
     while (hi < n && (e->d.char_cf(hi).effects & CFE_LINK) && e->d.char_cf(hi).url == cf.url && e->d.text[(size_t)hi] != u'\r') hi++;
+    if (hi == n && (e->d.char_cf(n).effects & CFE_LINK) && e->d.char_cf(n).url == cf.url) hi++;
     r->cpMin = lo; r->cpMax = hi;
     return true;
 }
@@ -2118,7 +2123,7 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
     case 0x0201: case 0x0203: case 0x0202: case 0x0200: case 0x0204: case 0x0205: case 0x0206: case 0x020A: {
         if (msg_filter(e, &m, &wp, &lp)) return 0;
         POINT pt = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
-        if (m != 0x020A && link_notify(e, m, wp, lp, pt)) return 0;
+        if (m != 0x020A && !(m == 0x0200 && e->dragging) && link_notify(e, m, wp, lp, pt)) return 0;
         switch (m) {
         case 0x0201: mouse_down(e, pt, false); return 0;
         case 0x0203: mouse_down(e, pt, true); return 0;
@@ -2146,7 +2151,7 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         if (link_at(e, pt, &r)) {
             if (e->event_mask & ENM_LINK) {
                 ENLINK_ el = {};
-                el.msg = m; el.wParam = wp; el.lParam = lp; el.chrg = r;
+                el.msg = m; el.wParam = 0; el.lParam = UI_MAKELONG((int16_t)pt.x, (int16_t)pt.y); el.chrg = r;
                 if (send_notify(e, &el.hdr, EN_LINK)) return TRUE;
             }
             if (UI_LOWORD(lp) != 1 /* HTCLIENT */) return defproc(h, m, wp, lp);
@@ -2197,7 +2202,9 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
     case EM_STOPGROUPTYPING_: e->typing = false; return 0;
     case EM_SETUNDOLIMIT_: {
         e->undo_limit = (int)std::min<WPARAM>(wp, 0x7FFFFFFF);
-        re_ole_trim_undo(e);
+        if (e->undo_limit > 0) e->undo_disabled = false;
+        if (!e->undo_limit) { re_ole_clear_undo(e); e->typing = false; }
+        else re_ole_trim_undo(e);
         return e->undo_limit;
     }
     case EM_GETUNDONAME_: case EM_GETREDONAME_: return 0;   /* UID_UNKNOWN */
@@ -2441,15 +2448,14 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
     case EM_FINDTEXT_: case EM_FINDTEXTW_: case EM_FINDTEXTEX_: case EM_FINDTEXTEXW_: {
         FINDTEXTEX_ *ft = (FINDTEXTEX_ *)lp;
         if (!ft || !ft->text) return -1;
-        bool w = m == EM_FINDTEXTW_ || m == EM_FINDTEXTEXW_ || (unicode_window(h) && false);
+        bool w = m == EM_FINDTEXTW_ || m == EM_FINDTEXTEXW_ || unicode_window(h);
         std::u16string pat = w ? std::u16string((const char16_t *)ft->text) : cp_decode(0, (const char *)ft->text, strlen((const char *)ft->text));
         bool ex = m == EM_FINDTEXTEX_ || m == EM_FINDTEXTEXW_;
         int n = len(e);
         bool down = (wp & 1 /* FR_DOWN */) != 0, whole = (wp & 2) != 0, mcase = (wp & 4) != 0;
         int from = ft->chrg.cpMin, to = ft->chrg.cpMax;
         if (ex) { ft->found.cpMin = -1; ft->found.cpMax = -1; }
-        if (pat.empty()) return -1;
-        if (from < 0) from = 0;
+        if (pat.empty() || from < 0) return -1;
         if (from > n) from = n;
         if (to < 0 || to > n) to = n;
         if (e->version == 1) down = true;
@@ -2467,9 +2473,9 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         int found = -1;
         if (down) { for (int p = from; p + (int)pat.size() <= to; p++) if (match_at(p)) { found = p; break; } }
         else {
-            /* upwards: cpMin is the start, cpMax the lower bound */
-            int lowb = ft->chrg.cpMax < 0 ? 0 : std::min(ft->chrg.cpMax, n), hib = std::min(std::max(ft->chrg.cpMin, 0), n);
-            if (lowb > hib) std::swap(lowb, hib);
+            /* upwards: cpMin is the start; cpMax is the lower bound when in [0, cpMin], otherwise 0 */
+            int hib = std::min(from, n);
+            int lowb = (ft->chrg.cpMax >= 0 && ft->chrg.cpMax <= hib) ? ft->chrg.cpMax : 0;
             for (int p = hib - (int)pat.size(); p >= lowb; p--) if (match_at(p)) { found = p; break; }
         }
         if (found >= 0 && ex) { ft->found.cpMin = found; ft->found.cpMax = found + (int)pat.size(); }
@@ -3341,7 +3347,13 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
     case EM_CANUNDO_: res = !e->undo.empty(); break;
     case EM_CANREDO_: res = !e->redo.empty(); break;
     case EM_EMPTYUNDOBUFFER_: re_ole_clear_undo(e); e->typing = false; break;
-    case EM_SETUNDOLIMIT_: e->undo_limit = std::max(0, (int)wp); re_ole_trim_undo(e); res = e->undo_limit; break;
+    case EM_SETUNDOLIMIT_:
+        e->undo_limit = std::max(0, (int)wp);
+        if (e->undo_limit > 0) e->undo_disabled = false;
+        if (!e->undo_limit) { re_ole_clear_undo(e); e->typing = false; }
+        else re_ole_trim_undo(e);
+        res = e->undo_limit;
+        break;
     case EM_GETEVENTMASK_: res = (LRESULT)e->event_mask; break;
     case EM_SETEVENTMASK_: { DWORD old = e->event_mask; e->event_mask = (DWORD)lp; res = (LRESULT)old; break; }
     case EM_SETBKGNDCOLOR_: { COLORREF old = bk_color(e); e->sys_bk = wp != 0; if (!wp) e->bk = (COLORREF)lp; res = (LRESULT)old; break; }
@@ -4352,8 +4364,35 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
     HRESULT WINAPI Undo(LONG cnt, LONG *prop) override
     {
         if (!ed) return E_CO_RELEASED;
-        if (cnt == -9999995 /* tomSuspend */) { ed->undo_limit = 0; if (prop) *prop = 0; return S_OK; }
-        if (cnt == -9999994 /* tomResume */) { if (!ed->undo_limit) ed->undo_limit = 100; if (prop) *prop = 0; return S_OK; }
+        if (cnt == 0 /* tomFalse */) {
+            ed->undo_disabled = true;
+            ed->undo_suspended = false;
+            re_ole_clear_undo(ed);
+            ed->typing = false;
+            if (prop) *prop = 0;
+            return S_OK;
+        }
+        if (cnt == -1 /* tomTrue */) {
+            if (ed->undo_disabled) {
+                ed->undo_disabled = false;
+                if (!ed->undo_limit) ed->undo_limit = 100;
+            }
+            if (prop) *prop = 0;
+            return S_FALSE;
+        }
+        if (cnt == -9999995 /* tomSuspend */) {
+            if (!ed->undo_disabled) ed->undo_suspended = true;
+            if (prop) *prop = 0;
+            return S_FALSE;
+        }
+        if (cnt == -9999994 /* tomResume */) {
+            ed->undo_suspended = false;
+            ed->undo_disabled = false;
+            if (!ed->undo_limit) ed->undo_limit = 100;
+            if (prop) *prop = 0;
+            return S_FALSE;
+        }
+        if (cnt < 0) { if (prop) *prop = 0; return E_INVALIDARG; }
         LONG done = 0;
         for (LONG i = 0; i < cnt && do_undo(ed, false); i++) done++;
         if (prop) *prop = done;
@@ -4362,6 +4401,7 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
     HRESULT WINAPI Redo(LONG cnt, LONG *prop) override
     {
         if (!ed) return E_CO_RELEASED;
+        if (cnt < 0) { if (prop) *prop = 0; return E_INVALIDARG; }
         LONG done = 0;
         for (LONG i = 0; i < cnt && do_undo(ed, true); i++) done++;
         if (prop) *prop = done;

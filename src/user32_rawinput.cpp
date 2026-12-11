@@ -647,7 +647,8 @@ static void inject_key(const KEYBDINPUT_ &k)
         for (int i = 0; i < 256 && evdev < 0; i++) { uint8_t s; bool x; if (tt_kbd_scan((uint32_t)i, &s, &x) && s == sc && x == e && tt_kbd_vk(hkl, (uint32_t)i)) evdev = i; }
     } else {
         WORD vk = k.wVk;
-        if (vk == 0x10) vk = 0xA0;                           /* generic modifiers: the left key, or the right one when extended */
+        if (vk == 0x10) vk = ext ? 0xA1 : 0xA0;              /* generic modifiers: the left key, or the right one when extended */
+        else if (vk == 0xA0 && ext) vk = 0xA1;
         else if (vk == 0x11) vk = ext ? 0xA3 : 0xA2;
         else if (vk == 0x12) vk = ext ? 0xA5 : 0xA4;
         if (vk && vk < 256) evdev = tt_kbd_evdev(hkl, vk, ext);

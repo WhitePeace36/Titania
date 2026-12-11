@@ -84,23 +84,15 @@ struct imc {
     DWORD tid = 0;
     uint32_t lock_count = 0;
     bool open = true, composing = false;
-    bool has_font = false, has_status_pos = false;
+    bool has_status_pos = false;
     std::u16string comp, result;
     int cursor = 0, target_begin = -1, target_end = -1, delta = 0;
     DWORD conversion = 1 /* IME_CMODE_NATIVE */, sentence = 8 /* IME_SMODE_PHRASEPREDICT */;
     COMPOSITIONFORM_ cf = {};
     CANDIDATEFORM_ cand[4] = {};
-    LOGFONTW_ font = {};
     POINT status_pos = {};
     UINT last_vk = 0;
     INPUTCONTEXT_ ic = {};
-};
-struct imcc_block {
-    uint32_t magic = 0x43434D49u; /* "IMCC" */
-    uint32_t lock_count = 0;
-    bool destroyed = false;
-    DWORD size = 0;
-    void *data = nullptr;
 };
 struct reg_word {
     DWORD hkl;
@@ -116,8 +108,6 @@ pthread_mutex_t imm_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 imc default_imc;
 std::unordered_set<imc *> live_imcs;     /* created IMCs not yet destroyed */
 std::unordered_set<imc *> locked_imcs;   /* IMCs with active ImmLockIMC refs (may outlive ImmDestroyContext) */
-std::unordered_set<imcc_block *> live_imccs;
-std::unordered_set<imcc_block *> locked_imccs;
 std::unordered_map<HWND, imc *> assoc;   /* windows with another context; nullptr: no IME */
 std::vector<DWORD> disabled_threads;     /* ImmDisableIME */
 bool disabled_process;
@@ -642,21 +632,29 @@ struct CANDIDATELIST_HDR_ {
 };
 static_assert(sizeof(CANDIDATELIST_HDR_) == 24, "CANDIDATELIST header ABI size");
 
+static WINAPI void *tt_ImmLockIMCC(HANDLE hIMCC);
+static WINAPI BOOL tt_ImmUnlockIMCC(HANDLE hIMCC);
+static WINAPI DWORD tt_ImmGetIMCCSize(HANDLE hIMCC);
+
 static constexpr DWORD kMaxCandImcc = 16u << 20;
 static bool snapshot_cand_info(void *himc, std::vector<uint8_t> *out)
 {
     out->clear();
     imc_ref c = ctx_of(himc);
     if (!c) return false;
-    tt::ScopedLock l(imm_lock);
-    if (!c->ic.hCandInfo) ensure_imc_imccs_locked(c.get());
-    HANDLE h = c->ic.hCandInfo;
+    HANDLE h = nullptr;
+    {
+        tt::ScopedLock l(imm_lock);
+        if (!c->ic.hCandInfo) ensure_imc_imccs_locked(c.get());
+        h = c->ic.hCandInfo;
+    }
     if (!h) return false;
-    imcc_block *b = (imcc_block *)h;
-    if ((!live_imccs.count(b) && !locked_imccs.count(b)) || !b->data || b->size < sizeof(CANDIDATEINFO_IMM_))
-        return false;
-    if (b->size > kMaxCandImcc) return false;
-    out->assign((const uint8_t *)b->data, (const uint8_t *)b->data + b->size);
+    DWORD sz = tt_ImmGetIMCCSize(h);
+    if (sz < sizeof(CANDIDATEINFO_IMM_) || sz > kMaxCandImcc) return false;
+    void *p = tt_ImmLockIMCC(h);
+    if (!p) return false;
+    out->assign((const uint8_t *)p, (const uint8_t *)p + sz);
+    tt_ImmUnlockIMCC(h);
     return true;
 }
 
@@ -1127,21 +1125,15 @@ static WINAPI LRESULT tt_ImmEscapeA(void *hkl, void *himc, UINT uEscape, void *l
     return tt_ImmEscapeW(hkl, himc, uEscape, lpData);
 }
 
+static constexpr DWORD INIT_LOGFONT_ = 0x00000008u;
+
 static WINAPI BOOL tt_ImmGetCompositionFontW(void *himc, LOGFONTW_ *lplf)
 {
     imc_ref c = ctx_of(himc);
     if (!c || !lplf || !tt_mem_writable(lplf, sizeof(LOGFONTW_))) return FALSE;
     tt::ScopedLock l(imm_lock);
-    if (!c->has_font) {
-        memset(lplf, 0, sizeof(LOGFONTW_));
-        lplf->lfHeight = -12;
-        lplf->lfWeight = 400;
-        lplf->lfCharSet = 1;
-        static const WCHAR face[] = { 'S','e','g','o','e',' ','U','I',0 };
-        memcpy(lplf->lfFaceName, face, sizeof face);
-        return TRUE;
-    }
-    *lplf = c->font;
+    if (!(c->ic.fdwInit & INIT_LOGFONT_)) return FALSE;
+    *lplf = c->ic.lfFont.W;
     return TRUE;
 }
 static WINAPI BOOL tt_ImmGetCompositionFontA(void *himc, LOGFONTA_ *lplf)
@@ -1158,8 +1150,8 @@ static WINAPI BOOL tt_ImmSetCompositionFontW(void *himc, const LOGFONTW_ *lplf)
     if (!c || !lplf || !tt_mem_readable(lplf, sizeof(LOGFONTW_))) return FALSE;
     {
         tt::ScopedLock l(imm_lock);
-        c->font = *lplf;
-        c->has_font = true;
+        c->ic.lfFont.W = *lplf;
+        c->ic.fdwInit |= INIT_LOGFONT_;
     }
     HWND h = owner_of(c.get());
     if (h) send(h, WM_IME_NOTIFY, 0x000A /* IMN_SETCOMPOSITIONFONT */, 0);
@@ -1427,101 +1419,54 @@ static WINAPI BOOL tt_ImmLoadIME(void *hkl) { return tt_ImmIsIME(hkl); }
 
 static WINAPI HANDLE tt_ImmCreateIMCC(DWORD dwSize)
 {
-    imcc_block *b = new (std::nothrow) imcc_block();
-    if (!b) return nullptr;
-    DWORD alloc = dwSize ? dwSize : 1u;
-    b->data = calloc(1, alloc);
-    if (!b->data) { delete b; return nullptr; }
-    b->size = dwSize;
-    tt::ScopedLock l(imm_lock);
-    live_imccs.insert(b);
-    return (HANDLE)b;
+    auto galloc = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc");
+    if (!galloc) return nullptr;
+    return galloc(0x0042u /* GHND = GMEM_MOVEABLE | GMEM_ZEROINIT */, dwSize < 4u ? 4u : dwSize);
 }
 
 static WINAPI HANDLE tt_ImmDestroyIMCC(HANDLE hIMCC)
 {
     if (!hIMCC) return nullptr;
-    imcc_block *b = (imcc_block *)hIMCC;
-    bool del_now = false;
-    {
-        tt::ScopedLock l(imm_lock);
-        if (!live_imccs.erase(b)) return hIMCC;
-        b->destroyed = true;
-        if (b->lock_count == 0) del_now = true;
-    }
-    if (del_now) {
-        free(b->data);
-        tt::kill_magic(b->magic);
-        delete b;
-    }
-    return nullptr; /* NULL indicates success per Windows/Wine */
+    auto gfree = api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree");
+    return gfree ? gfree(hIMCC) : nullptr;
 }
 
 static WINAPI void *tt_ImmLockIMCC(HANDLE hIMCC)
 {
     if (!hIMCC) return nullptr;
-    imcc_block *b = (imcc_block *)hIMCC;
-    tt::ScopedLock l(imm_lock);
-    if (!live_imccs.count(b)) return nullptr;
-    b->lock_count++;
-    locked_imccs.insert(b);
-    return b->data;
+    auto glock = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock");
+    return glock ? glock(hIMCC) : nullptr;
 }
 
 static WINAPI BOOL tt_ImmUnlockIMCC(HANDLE hIMCC)
 {
     if (!hIMCC) return FALSE;
-    imcc_block *b = (imcc_block *)hIMCC;
-    bool del_now = false;
-    BOOL still_locked = FALSE;
-    {
-        tt::ScopedLock l(imm_lock);
-        if ((!live_imccs.count(b) && !locked_imccs.count(b)) || b->lock_count == 0) return FALSE;
-        b->lock_count--;
-        if (b->lock_count == 0) {
-            locked_imccs.erase(b);
-            if (b->destroyed) del_now = true;
-        } else {
-            still_locked = TRUE;
-        }
-    }
-    if (del_now) {
-        free(b->data);
-        tt::kill_magic(b->magic);
-        delete b;
-    }
-    return still_locked;
+    auto gunlock = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock");
+    return gunlock ? gunlock(hIMCC) : FALSE;
 }
 
 static WINAPI DWORD tt_ImmGetIMCCLockCount(HANDLE hIMCC)
 {
     if (!hIMCC) return 0;
-    imcc_block *b = (imcc_block *)hIMCC;
-    tt::ScopedLock l(imm_lock);
-    return (live_imccs.count(b) || locked_imccs.count(b)) ? b->lock_count : 0;
+    auto gflags = api<UINT (WINAPI *)(HANDLE)>("kernel32", "GlobalFlags");
+    if (!gflags) return 0;
+    UINT f = gflags(hIMCC);
+    return (f == 0x8000u /* GMEM_INVALID_HANDLE */) ? 0 : (DWORD)(f & 0xFFu /* GMEM_LOCKCOUNT */);
 }
 
 static WINAPI DWORD tt_ImmGetIMCCSize(HANDLE hIMCC)
 {
     if (!hIMCC) return 0;
-    imcc_block *b = (imcc_block *)hIMCC;
-    tt::ScopedLock l(imm_lock);
-    return (live_imccs.count(b) || locked_imccs.count(b)) ? b->size : 0;
+    auto gsize = api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize");
+    return gsize ? (DWORD)gsize(hIMCC) : 0;
 }
 
 static WINAPI HANDLE tt_ImmReSizeIMCC(HANDLE hIMCC, DWORD dwSize)
 {
     if (!hIMCC) return nullptr;
-    imcc_block *b = (imcc_block *)hIMCC;
-    tt::ScopedLock l(imm_lock);
-    if (!live_imccs.count(b)) return nullptr;
-    DWORD alloc = dwSize ? dwSize : 1u;
-    void *nd = realloc(b->data, alloc);
-    if (!nd) return nullptr;
-    if (dwSize > b->size) memset((char *)nd + b->size, 0, dwSize - b->size);
-    b->data = nd;
-    b->size = dwSize;
-    return hIMCC;
+    auto grealloc = api<HANDLE (WINAPI *)(HANDLE, SIZE_T, UINT)>("kernel32", "GlobalReAlloc");
+    if (!grealloc) return nullptr;
+    return grealloc(hIMCC, dwSize < 4u ? 4u : dwSize, 0x0042u /* GHND */);
 }
 
 namespace {
@@ -1574,7 +1519,6 @@ static WINAPI INPUTCONTEXT_ *tt_ImmLockIMC(void *himc)
     p->ic.ptStatusWndPos = p->status_pos;
     p->ic.fdwConversion = p->conversion;
     p->ic.fdwSentence = p->sentence;
-    p->ic.lfFont.W = p->font;
     p->ic.cfCompForm = p->cf;
     memcpy(p->ic.cfCandForm, p->cand, sizeof p->cand);
     return &p->ic;
