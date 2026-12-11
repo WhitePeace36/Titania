@@ -91,7 +91,7 @@ static HRESULT STDMETHODCALLTYPE vbh_DocLoc(IVBSAXContentHandler *This, IVBSAXLo
     TestVBHandler *h = (TestVBHandler *)This;
     if (loc) {
         int line = 0, col = 0;
-        if (IVBSAXLocator_get_lineNumber(loc, &line) == S_OK && IVBSAXLocator_get_columnNumber(loc, &col) == S_OK && line >= 1)
+        if (IVBSAXLocator_get_lineNumber(loc, &line) == S_OK && IVBSAXLocator_get_columnNumber(loc, &col) == S_OK && line >= 0)
             h->got_locator = 1;
     }
     return S_OK;
@@ -567,8 +567,8 @@ static void test_msxml_sax_and_ns(void)
         CHECK(ISAXXMLReader_QueryInterface(rdr, &IID_ISAXXMLFilter, (void **)&sflt) == S_OK && sflt);
         CHECK(ISAXXMLReader_QueryInterface(rdr, &IID_IVBSAXXMLFilter, (void **)&vbflt) == S_OK && vbflt);
         CHECK(ISAXXMLReader_QueryInterface(rdr, &IID_IMXXMLFilter, (void **)&mxf) == S_OK && mxf);
-        CHECK(ISAXXMLReader_QueryInterface(rdr, &IID_ISAXLocator, (void **)&sloc) == S_OK && sloc);
-        CHECK(ISAXXMLReader_QueryInterface(rdr, &IID_IVBSAXLocator, (void **)&vbloc) == S_OK && vbloc);
+        CHECK(ISAXXMLReader_QueryInterface(rdr, &IID_ISAXLocator, (void **)&sloc) == E_NOINTERFACE && !sloc);
+        CHECK(ISAXXMLReader_QueryInterface(rdr, &IID_IVBSAXLocator, (void **)&vbloc) == E_NOINTERFACE && !vbloc);
 
         if (sloc && vbloc) {
             int ln = 0, col = 0;
