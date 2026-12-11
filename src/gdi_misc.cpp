@@ -61,12 +61,18 @@ static WINAPI int tt_EnumObjects(HDC h, int type, int (WINAPI *proc)(void *, LPA
 }
 extern "C" bool tt_gdi_rle_decode(const dib_info *d, const void *bits, uint8_t **out_buf);
 extern "C" bool tt_gdi_rle_decode_mask(const dib_info *d, const void *bits, uint8_t **out_buf, uint8_t **out_mask);
+void tt_mf_setdibits(gdi_dc *dc, int x, int y, DWORD w, DWORD h, int sx, int sy, UINT start, UINT lines, const void *bits, const void *bih, UINT usage);
 /* DIB coordinates: bottom-up DIBs count y from the bottom */
 static WINAPI int tt_StretchDIBits(HDC hd, int x, int y, int w, int h, int sx, int sy, int sw, int sh, const void *bits, const BIH *bi, UINT usage, DWORD rop)
 {
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hd);
-    if (dc && dc->mf && bi) { tt_mf_dib(dc, x, y, w, h, sx, sy, sw, sh, bits, bi, usage, rop); return sh == INT_MIN ? INT_MAX : abs(sh); }
+    if (dc && dc->mf && bi) {
+        dib_info dm;
+        if (!dib_parse(bi, usage, dc, true, &dm)) return 0;
+        tt_mf_dib(dc, x, y, w, h, sx, sy, sw, sh, bits, bi, usage, rop);
+        return sh == INT_MIN ? INT_MAX : abs(sh);
+    }
     dib_info d;
     if (!dc || !bits || !dib_parse(bi, usage, dc, true, &d)) return 0;
     uint8_t *rle_buf = nullptr;
@@ -80,7 +86,7 @@ static WINAPI int tt_StretchDIBits(HDC hd, int x, int y, int w, int h, int sx, i
     blit(dc, x, y, w, h, &si, sx, top_y, sw, sh, rop, dc->s.stretch);
     view.top = nullptr;
     free(rle_buf);
-    return sh;
+    return rop == 0x00CC0020u ? (d.h == INT_MIN ? INT_MAX : abs(d.h)) : d.h;
 }
 static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, int sx, int sy, UINT start, UINT lines, const void *bits, const BIH *bi, UINT usage)
 {
@@ -90,6 +96,10 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (!bits || !dib_parse(bi, usage, dc, true, &d)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (!lines) return 0;
+    if (dc->mf) {
+        tt_mf_setdibits(dc, x, y, w, h, sx, sy, start, lines, bits, bi, usage);
+        return (int)std::min<DWORD>(lines, h);
+    }
     bool is_rle = d.compression == 1 || d.compression == 2;
     if (is_rle) {
         if (w > 0x7FFFFFFF || h > 0x7FFFFFFF) return d.h;
@@ -147,7 +157,7 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
 static WINAPI COLORREF tt_GetPixel(HDC h, int x, int y)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !dc->surface) return 0xFFFFFFFF;
+    if (!dc || !dc->surface || dc->print) return 0xFFFFFFFF;
     double dx, dy; gdi_lp_to_dp(dc, x, y, &dx, &dy);
     int px = (int)rnd(dx), py = (int)rnd(dy);
     if (px < dc->vis.left || py < dc->vis.top || px >= dc->vis.right || py >= dc->vis.bottom) return 0xFFFFFFFF;
@@ -245,12 +255,11 @@ static WINAPI UINT tt_SetBoundsRect(HDC h, const RECT *r, UINT flags)
     UINT old = (dc->track_bounds ? 4u /* DCB_ENABLE */ : 8u /* DCB_DISABLE */) |
                (bounds_set(dc->bounds) ? 3u /* DCB_SET */ : 1u /* DCB_RESET */);
     if (flags & 1u /* DCB_RESET */) dc->bounds = {};
-    if ((flags & 2u /* DCB_ACCUMULATE */) && r && bounds_set(*r)) {
+    if ((flags & 2u /* DCB_ACCUMULATE */) && r) {
         double x0, y0, x1, y1;
         gdi_lp_to_dp(dc, r->left, r->top, &x0, &y0);
         gdi_lp_to_dp(dc, r->right, r->bottom, &x1, &y1);
-        RECT d = { (LONG)rnd(std::min(x0, x1)), (LONG)rnd(std::min(y0, y1)),
-                   (LONG)rnd(std::max(x0, x1)), (LONG)rnd(std::max(y0, y1)) };
+        RECT d = { (LONG)rnd(x0), (LONG)rnd(y0), (LONG)rnd(x1), (LONG)rnd(y1) };
         if (bounds_set(d)) {
             if (!bounds_set(dc->bounds)) dc->bounds = d;
             else {
@@ -279,23 +288,11 @@ static WINAPI UINT tt_GetBoundsRect(HDC h, RECT *r, UINT flags)
         ret = 1u /* DCB_RESET */;
     } else {
         RECT d = dc->bounds;
-        if (dc->kind == 0 && dc->surface) {
-            d.left = std::max(d.left, dc->vis.left);
-            d.top = std::max(d.top, dc->vis.top);
-            d.right = std::min(d.right, dc->vis.right);
-            d.bottom = std::min(d.bottom, dc->vis.bottom);
-        }
-        if (!bounds_set(d)) {
-            *r = { 0, 0, 0, 0 };
-            ret = 1u /* DCB_RESET */;
-        } else {
-            double x0, y0, x1, y1;
-            gdi_dp_to_lp(dc, d.left, d.top, &x0, &y0);
-            gdi_dp_to_lp(dc, d.right, d.bottom, &x1, &y1);
-            *r = { (LONG)rnd(std::min(x0, x1)), (LONG)rnd(std::min(y0, y1)),
-                   (LONG)rnd(std::max(x0, x1)), (LONG)rnd(std::max(y0, y1)) };
-            ret = 3u /* DCB_SET */;
-        }
+        double x0, y0, x1, y1;
+        gdi_dp_to_lp(dc, d.left, d.top, &x0, &y0);
+        gdi_dp_to_lp(dc, d.right, d.bottom, &x1, &y1);
+        *r = { (LONG)rnd(x0), (LONG)rnd(y0), (LONG)rnd(x1), (LONG)rnd(y1) };
+        ret = 3u /* DCB_SET */;
     }
     if (flags & 1u /* DCB_RESET */) dc->bounds = {};
     return ret;
@@ -572,8 +569,14 @@ static WINAPI BOOL tt_GetDeviceGammaRamp(HDC dc, WORD *r)
 static WINAPI BOOL tt_SetDeviceGammaRamp(HDC dc, const WORD *r)
 {
     if (!r || !gamma_dc_ok(dc)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    for (int i = 0; i < 3 * 256; i++)
-        if ((r[i] >> 8) != (i & 255)) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    /* Reject degenerate all-dark / all-bright ramps as Windows does, while allowing standard,
+     * wrapped, and stair-stepped ramps (Wine gdi32:dc test_gamma). */
+    for (int c = 0; c < 3; c++) {
+        uint64_t sum = 0;
+        for (int i = 0; i < 256; i++) sum += r[c * 256 + i];
+        uint64_t avg = sum / 256;
+        if (avg < 0x4000u || avg > 0xC000u) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    }
     return TRUE;
 }
 /* a printer DC spooling as EMF: true only if the DC is a valid printing metafile DC */

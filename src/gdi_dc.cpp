@@ -293,8 +293,6 @@ static WINAPI BOOL tt_RestoreDC(HDC h, int level)
 static inline void mf_hook_text(gdi_dc *dc, COLORREF c) { if (dc->mf) tt_mf_color(dc, MF_TEXTCOLOR, c); }
 static inline void mf_hook_bk(gdi_dc *dc, COLORREF c) { if (dc->mf) tt_mf_color(dc, MF_BKCOLOR, c); }
 template <class T> static inline void mf_hook_none(gdi_dc *, T) {}
-#define mf_hook_dc_brush mf_hook_none
-#define mf_hook_dc_pen mf_hook_none
 #define mf_hook_charextra mf_hook_none
 #define mf_hook_layout mf_hook_none
 #define DC_GETSET(name, field, type, def)                                                                          \
@@ -302,8 +300,20 @@ template <class T> static inline void mf_hook_none(gdi_dc *, T) {}
     static WINAPI type tt_Set##name(HDC h, type v) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return (type)def; mf_hook_##field(dc, v); type o = (type)dc->s.field; dc->s.field = v; return o; }
 DC_GETSET(TextColor, text, COLORREF, 0xFFFFFFFF)
 DC_GETSET(BkColor, bk, COLORREF, 0xFFFFFFFF)
-DC_GETSET(DCBrushColor, dc_brush, COLORREF, 0xFFFFFFFF)
-DC_GETSET(DCPenColor, dc_pen, COLORREF, 0xFFFFFFFF)
+static WINAPI COLORREF tt_GetDCBrushColor(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? (COLORREF)dc->s.dc_brush : 0xFFFFFFFFu; }
+static WINAPI COLORREF tt_SetDCBrushColor(HDC h, COLORREF v)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || dc->type == G_METADC) return 0xFFFFFFFFu;
+    COLORREF o = dc->s.dc_brush; dc->s.dc_brush = v; return o;
+}
+static WINAPI COLORREF tt_GetDCPenColor(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? (COLORREF)dc->s.dc_pen : 0xFFFFFFFFu; }
+static WINAPI COLORREF tt_SetDCPenColor(HDC h, COLORREF v)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc || dc->type == G_METADC) return 0xFFFFFFFFu;
+    COLORREF o = dc->s.dc_pen; dc->s.dc_pen = v; return o;
+}
 static WINAPI int tt_GetTextCharacterExtra(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? dc->s.charextra : (int)0x80000000; }
 static WINAPI int tt_SetTextCharacterExtra(HDC h, int v)
 {
@@ -917,6 +927,7 @@ static WINAPI HGDIOBJ tt_SelectObject(HDC h, HGDIOBJ obj)
         if (dc->kind != 0) return nullptr;
         if (b->in_dc && b->in_dc != dc) return nullptr;   /* a bitmap is in one DC at a time */
         if (b->window_surface) return nullptr;
+        if (!b->dib && b->bpp != 1 && b->bpp != caps(dc, 12 /* BITSPIXEL */)) return nullptr;
         HGDIOBJ old = dc->s.bitmap;
         if (b != dc->surface) attach_bitmap(dc, b);
         return old;

@@ -90,7 +90,12 @@ struct gdi_font : gdi_obj {
 struct gdi_xform { double m11 = 1, m12 = 0, m21 = 0, m22 = 1, dx = 0, dy = 0; };
 
 /* path: device-space points with PT_* types (PT_CLOSEFIGURE 1, PT_LINETO 2, PT_BEZIERTO 4, PT_MOVETO 6) */
-struct gdi_path { std::vector<double> x, y; std::vector<BYTE> type; bool open = false, closed = false, widened = false; };
+struct gdi_path {
+    std::vector<double> x, y; std::vector<BYTE> type;
+    bool open = false, closed = false, widened = false;
+    bool new_fig = true, use_fig_start = false;
+    double fx = 0, fy = 0;
+};
 
 struct gdi_dcstate {
     HGDIOBJ pen, brush, font, bitmap, palette;

@@ -265,28 +265,125 @@ void tt_mf_patblt(gdi_dc *dc, int x, int y, int w, int h, DWORD rop)
     grow(dc, x, y); grow(dc, x + w - 1, y + h - 1);
 }
 /* a DIB drawn into the rectangle: META_STRETCHDIB / EMR_STRETCHDIBITS */
+static void mf_dib_sizes(const void *bih, UINT usage, size_t *out_bmi, size_t *out_nbits, size_t *out_stride, int *out_comp)
+{
+    uint32_t sz = get32((const uint8_t *)bih);
+    int w = 0, h = 0, bpp = 0, comp = 0; uint32_t img_sz = 0, clr_used = 0;
+    bool core = (sz == 12);
+    if (core) {
+        w = get16((const uint8_t *)bih + 4); h = get16((const uint8_t *)bih + 6); bpp = get16((const uint8_t *)bih + 10);
+    } else if (sz >= sizeof(BIH_)) {
+        const BIH_ *bi = (const BIH_ *)bih;
+        w = bi->biWidth; h = bi->biHeight; bpp = bi->biBitCount; comp = (int)bi->biCompression;
+        img_sz = bi->biSizeImage; clr_used = bi->biClrUsed;
+    }
+    size_t table = core ? 12u : std::max<size_t>(sz, comp == 3 ? 52u : 40u);
+    uint32_t max_clr = (bpp > 0 && bpp <= 8) ? (1u << bpp) : 0u;
+    uint32_t colors = (bpp > 0 && bpp <= 8) ? (clr_used && clr_used <= max_clr ? clr_used : max_clr) : 0u;
+    size_t entry = usage == 2 ? 0u : (usage == 1 ? 2u : (core ? 3u : 4u));
+    *out_bmi = table + (size_t)colors * entry;
+    *out_stride = (((size_t)(w > 0 ? w : 0) * (size_t)(bpp > 0 ? bpp : 0) + 31u) / 32u) * 4u;
+    size_t ah = (size_t)(h < 0 ? -(int64_t)h : (int64_t)h);
+    *out_nbits = (comp == 1 || comp == 2) ? (size_t)img_sz : (*out_stride * ah);
+    if (out_comp) *out_comp = comp;
+}
 void tt_mf_dib(gdi_dc *dc, int x, int y, int w, int h, int sx, int sy, int sw, int sh, const void *bits, const void *bih, UINT usage, DWORD rop)
 {
     gdi_mf *m = dc->mf; size_t s;
-    const BIH_ *bi = (const BIH_ *)bih;
-    int colors = bi->biBitCount <= 8 ? (bi->biClrUsed ? (int)bi->biClrUsed : 1 << bi->biBitCount) : bi->biCompression == 3 ? 3 : 0;
-    size_t bmi = bi->biSize + (size_t)colors * (usage == 1 ? 2 : 4);
-    size_t stride = ((size_t)bi->biWidth * bi->biBitCount + 31) / 32 * 4, nbits = stride * (size_t)labs(bi->biHeight);
-    if (bi->biCompression == 1 || bi->biCompression == 2) nbits = bi->biSizeImage;     /* RLE: the compressed size */
+    size_t bmi = 0, nbits = 0, stride = 0;
+    mf_dib_sizes(bih, usage, &bmi, &nbits, &stride, nullptr);
     if (m->emf) {
+        size_t bmi_pad = (bmi + 3u) & ~3u;
         begin(m, 81, 0, &s);
         for (int v : { x, y, x + w - 1, y + h - 1, x, y, sx, sy, sw, sh }) put32(m->d, (uint32_t)v);
-        put32(m->d, 80); put32(m->d, (uint32_t)bmi); put32(m->d, (uint32_t)(80 + bmi)); put32(m->d, (uint32_t)nbits);
+        put32(m->d, 80); put32(m->d, (uint32_t)bmi); put32(m->d, (uint32_t)(80 + bmi_pad)); put32(m->d, (uint32_t)nbits);
         put32(m->d, usage); put32(m->d, rop); put32(m->d, (uint32_t)w); put32(m->d, (uint32_t)h);
+        const uint8_t *q = (const uint8_t *)bih; m->d.insert(m->d.end(), q, q + bmi);
+        while (m->d.size() % 4) m->d.push_back(0);
     } else {
         begin(m, 0, 0x0F43, &s);
         put32(m->d, rop); put16(m->d, usage); put16(m->d, sh); put16(m->d, sw); put16(m->d, sy); put16(m->d, sx);
         put16(m->d, h); put16(m->d, w); put16(m->d, y); put16(m->d, x);
+        const uint8_t *q = (const uint8_t *)bih; m->d.insert(m->d.end(), q, q + bmi);
     }
-    const uint8_t *q = (const uint8_t *)bih; m->d.insert(m->d.end(), q, q + bmi);
-    q = (const uint8_t *)bits; if (q) m->d.insert(m->d.end(), q, q + nbits); else m->d.insert(m->d.end(), nbits, 0);
+    const uint8_t *q = (const uint8_t *)bits; if (q) m->d.insert(m->d.end(), q, q + nbits); else m->d.insert(m->d.end(), nbits, 0);
     end(m, s);
     grow(dc, x, y); grow(dc, x + w - 1, y + h - 1);
+}
+void tt_mf_setdibits(gdi_dc *dc, int x, int y, DWORD w, DWORD h, int sx, int sy, UINT start, UINT lines, const void *bits, const void *bih, UINT usage)
+{
+    gdi_mf *m = dc->mf; size_t s;
+    size_t bmi = 0, nbits = 0, stride = 0;
+    int comp = 0;
+    mf_dib_sizes(bih, usage, &bmi, &nbits, &stride, &comp);
+    if (comp != 1 && comp != 2 && stride && lines) nbits = std::min(nbits, stride * (size_t)lines);
+    if (m->emf) {
+        size_t bmi_pad = (bmi + 3u) & ~3u;
+        begin(m, 80, 0, &s);
+        for (int v : { x, y, x + (int)w - 1, y + (int)h - 1, x, y, sx, sy, (int)w, (int)h }) put32(m->d, (uint32_t)v);
+        put32(m->d, 76); put32(m->d, (uint32_t)bmi); put32(m->d, (uint32_t)(76 + bmi_pad)); put32(m->d, (uint32_t)nbits);
+        put32(m->d, usage); put32(m->d, start); put32(m->d, lines);
+        const uint8_t *q = (const uint8_t *)bih; m->d.insert(m->d.end(), q, q + bmi);
+        while (m->d.size() % 4) m->d.push_back(0);
+    } else {
+        begin(m, 0, 0x0D33, &s);
+        put16(m->d, usage); put16(m->d, lines); put16(m->d, start); put16(m->d, sy); put16(m->d, sx);
+        put16(m->d, (int)h); put16(m->d, (int)w); put16(m->d, y); put16(m->d, x);
+        const uint8_t *q = (const uint8_t *)bih; m->d.insert(m->d.end(), q, q + bmi);
+    }
+    const uint8_t *q = (const uint8_t *)bits; if (q) m->d.insert(m->d.end(), q, q + nbits); else m->d.insert(m->d.end(), nbits, 0);
+    end(m, s);
+    grow(dc, x, y); grow(dc, x + (int)w - 1, y + (int)h - 1);
+}
+void tt_mf_text(gdi_dc *dc, int x, int y, UINT opts, const RECT *rc, const WCHAR *str, int n, const int *dx)
+{
+    gdi_mf *m = dc->mf; size_t s;
+    if (!str || n <= 0) n = 0;
+    bool pdy = (opts & 0x2000 /* ETO_PDY */) != 0;
+    if (m->emf) {
+        size_t str_bytes = (size_t)n * 2u, str_pad = (str_bytes + 3u) & ~3u;
+        uint32_t off_str = n ? 76u : 0u;
+        uint32_t off_dx = (dx && n) ? (uint32_t)(76u + str_pad) : 0u;
+        begin(m, 84 /* EMR_EXTTEXTOUTW */, 0, &s);
+        RECT b = (rc && (opts & 6)) ? *rc : RECT{ 0, 0, -1, -1 };
+        for (LONG v : { b.left, b.top, b.right, b.bottom }) put32(m->d, (uint32_t)v);
+        put32(m->d, (uint32_t)dc->s.graphics);
+        float ex = dc->s.graphics == 1 ? (float)m->dev_mm.cx * 100.0f / (float)std::max<LONG>(1, m->dev_px.cx) : 1.0f;
+        float ey = dc->s.graphics == 1 ? (float)m->dev_mm.cy * 100.0f / (float)std::max<LONG>(1, m->dev_px.cy) : 1.0f;
+        const uint8_t *p = (const uint8_t *)&ex; m->d.insert(m->d.end(), p, p + 4);
+        p = (const uint8_t *)&ey; m->d.insert(m->d.end(), p, p + 4);
+        put32(m->d, (uint32_t)x); put32(m->d, (uint32_t)y); put32(m->d, (uint32_t)n);
+        put32(m->d, off_str); put32(m->d, opts);
+        RECT r = rc ? *rc : RECT{ 0, 0, -1, -1 };
+        for (LONG v : { r.left, r.top, r.right, r.bottom }) put32(m->d, (uint32_t)v);
+        put32(m->d, off_dx);
+        if (n) {
+            const uint8_t *q = (const uint8_t *)str; m->d.insert(m->d.end(), q, q + str_bytes);
+            while (m->d.size() % 4) m->d.push_back(0);
+            if (dx) { size_t cnt = pdy ? (size_t)n * 2u : (size_t)n; for (size_t i = 0; i < cnt; i++) put32(m->d, (uint32_t)dx[i]); }
+        }
+        end(m, s);
+    } else {
+        std::string a;
+        if (n) {
+            int need = tt_utf16_to_acp(str, n, nullptr, 0);
+            if (need > 0) { a.resize((size_t)need); tt_utf16_to_acp(str, n, a.data(), need); }
+        }
+        UINT wopts = rc ? opts : (opts & ~6u);
+        begin(m, 0, 0x0A32 /* META_EXTTEXTOUT */, &s);
+        put16(m->d, y); put16(m->d, x); put16(m->d, (int)a.size()); put16(m->d, (int)wopts);
+        if (rc && (wopts & 6)) { put16(m->d, rc->left); put16(m->d, rc->top); put16(m->d, rc->right); put16(m->d, rc->bottom); }
+        if (!a.empty()) {
+            m->d.insert(m->d.end(), (const uint8_t *)a.data(), (const uint8_t *)a.data() + a.size());
+            if (a.size() & 1) m->d.push_back(0);
+        }
+        if (dx && !a.empty()) for (size_t i = 0; i < a.size(); i++) {
+            size_t idx = i < (size_t)n ? i : (size_t)n - 1;
+            put16(m->d, dx[pdy ? idx * 2 : idx]);
+        }
+        end(m, s);
+    }
+    grow(dc, x, y);
 }
 /* a blit from a source DC: its pixels as a 32 bpp DIB */
 void tt_mf_blt(gdi_dc *dc, int x, int y, int w, int h, HDC src, int sx, int sy, int sw, int sh, DWORD rop)

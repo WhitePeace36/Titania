@@ -947,9 +947,10 @@ HANDLE synthesize(UINT want)
     HANDLE out = nullptr;
     if (want == CF_LOCALE) {
         if (!find(CF_UNICODETEXT) && !find(CF_TEXT) && !find(CF_OEMTEXT)) return nullptr;
-        DWORD lcid = k32<DWORD (WINAPI *)(void)>("GetUserDefaultLCID")();
+        HANDLE kl = u32<HANDLE (WINAPI *)(DWORD)>("GetKeyboardLayout")(0);
+        DWORD lcid = (DWORD)((uintptr_t)kl & 0xFFFFu);
         if (!lcid) lcid = 0x0409u;
-        out = global_from(&lcid, sizeof lcid);
+        out = global_from_fixed(&lcid, sizeof lcid);
     } else if (is_text(want)) {
         UINT order[3] = { CF_UNICODETEXT, CF_TEXT, CF_OEMTEXT };
         auto w2m = k32<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("WideCharToMultiByte");
@@ -969,7 +970,7 @@ HANDLE synthesize(UINT want)
                 std::vector<char> abuf((size_t)alen, 0);
                 w2m(text_cp(want), 0, wbuf.data(), wlen, abuf.data(), alen, nullptr, nullptr);
                 abuf[(size_t)alen - 1] = 0;
-                out = global_from(abuf.data(), abuf.size());
+                out = global_from_fixed(abuf.data(), abuf.size());
             } else {
                 if (b.empty()) continue;
                 b[b.size() - 1] = 0;
@@ -979,14 +980,14 @@ HANDLE synthesize(UINT want)
                 m2w(text_cp(from), 0, b.data(), (int)b.size(), wbuf.data(), wlen);
                 wbuf[(size_t)wlen - 1] = 0;
                 if (want == CF_UNICODETEXT) {
-                    out = global_from(wbuf.data(), wbuf.size() * 2);
+                    out = global_from_fixed(wbuf.data(), wbuf.size() * 2);
                 } else {
                     int alen = w2m(text_cp(want), 0, wbuf.data(), wlen, nullptr, 0, nullptr, nullptr);
                     if (alen <= 0) continue;
                     std::vector<char> abuf((size_t)alen, 0);
                     w2m(text_cp(want), 0, wbuf.data(), wlen, abuf.data(), alen, nullptr, nullptr);
                     abuf[(size_t)alen - 1] = 0;
-                    out = global_from(abuf.data(), abuf.size());
+                    out = global_from_fixed(abuf.data(), abuf.size());
                 }
             }
             break;
@@ -998,7 +999,7 @@ HANDLE synthesize(UINT want)
         else if (find(CF_BITMAP) && want != CF_BITMAP) dib = dib_of_bitmap(get(CF_BITMAP));
         if (dib.empty()) return nullptr;
         if (want == CF_BITMAP) out = bitmap_of_dib(dib);
-        else if (want == CF_DIB) out = global_from(dib.data(), dib.size());
+        else if (want == CF_DIB) out = global_from_fixed(dib.data(), dib.size());
         else {   /* CF_DIBV5: the same pixels behind a BITMAPV5HEADER */
             int w, h; std::vector<uint32_t> px;
             if (!dib_pixels(dib, &w, &h, px)) return nullptr;
@@ -1009,7 +1010,7 @@ HANDLE synthesize(UINT want)
             std::string d((const char *)v5, 124);
             d.resize(124 + (size_t)w * h * 4);
             for (int y = 0; y < h; y++) memcpy(&d[124 + (size_t)(h - 1 - y) * w * 4], &px[(size_t)y * w], (size_t)w * 4);
-            out = global_from(d.data(), d.size());
+            out = global_from_fixed(d.data(), d.size());
         }
     } else return nullptr;
     if (out) {
@@ -1037,7 +1038,7 @@ std::vector<UINT> format_list()
     std::vector<UINT> f;
     for (clip_entry &e : clip) if (!e.synthesized) f.push_back(e.fmt);
     if (!clip_synth_ready) return f;
-    for (UINT s : { (UINT)CF_LOCALE, (UINT)CF_UNICODETEXT, (UINT)CF_TEXT, (UINT)CF_OEMTEXT, (UINT)CF_DIB, (UINT)CF_BITMAP, (UINT)CF_DIBV5 }) {
+    for (UINT s : { (UINT)CF_LOCALE, (UINT)CF_TEXT, (UINT)CF_OEMTEXT, (UINT)CF_UNICODETEXT, (UINT)CF_BITMAP, (UINT)CF_DIB, (UINT)CF_DIBV5 }) {
         bool have = false; for (UINT x : f) if (x == s) have = true;
         if (have) continue;
         if (available(s)) f.push_back(s);
@@ -1208,17 +1209,31 @@ void tt_user_on_clip_lost(void) { tt_user_on_clip_offer(std::vector<std::string>
  * on the clipboard; the clipboard has no owner after it */
 void tt_clip_owner_destroying(HWND h)
 {
-    bool delayed = false;
+    if (!h) return;
+    bool delayed = false, is_owner = false;
     {
         tt::ScopedLock l(clip_lock);
-        if (!h || h != clip_owner) return;
-        for (clip_entry &e : clip) if (!e.data && e.mime.empty() && !e.synthesized) delayed = true;
-        if (delayed) clip_render_all_tid = cur_tid();
+        if (clip_viewer == h) clip_viewer = nullptr;
+        for (size_t k = 0; k < clip_listeners.size();) {
+            if (clip_listeners[k] == h) clip_listeners.erase(clip_listeners.begin() + (long)k);
+            else k++;
+        }
+        if (clip_open_wnd == h) { clip_open_wnd = nullptr; clip_open_tid = 0; }
+        if (h == clip_owner) {
+            is_owner = true;
+            for (clip_entry &e : clip) if (!e.data && e.mime.empty() && !e.synthesized) delayed = true;
+            if (delayed) clip_render_all_tid = cur_tid();
+        }
     }
+    if (!is_owner) return;
     if (delayed) u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW")(h, 0x0306 /* WM_RENDERALLFORMATS */, 0, 0);
     tt::ScopedLock l(clip_lock);
     clip_render_all_tid = 0;
     if (clip_owner != h) return;   /* emptied or taken meanwhile */
+    for (size_t k = 0; k < clip.size();) {
+        if (!clip[k].data && clip[k].mime.empty() && !clip[k].synthesized) clip.erase(clip.begin() + (long)k);
+        else k++;
+    }
     for (export_item &x : exports) {   /* what was rendered is served from the snapshot now */
         if (!x.delayed) continue;
         UINT as, f = format_of_mime(x.mime);
@@ -1244,13 +1259,23 @@ void tt_user_on_clip_send(const char *mime, int fd)
     close(fd);
 }
 
+static bool is_valid_wnd(HWND h)
+{
+    return h && (tt_window_get(h) || u32<BOOL (WINAPI *)(HWND)>("IsWindow")(h));
+}
 static WINAPI BOOL tt_OpenClipboard(HWND h)
 {
+    if (h && !is_valid_wnd(h)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
     DWORD me = k32<DWORD (WINAPI *)(void)>("GetCurrentThreadId")();
     tt::ScopedLock l(clip_lock);
-    if (clip_open_tid && clip_open_tid != me) { tt_set_last_error(5 /* ERROR_ACCESS_DENIED */); return FALSE; }
+    auto busy = [&]() -> bool {
+        if (!clip_open_tid) return false;
+        if (h != clip_open_wnd) return true;
+        return !h && clip_open_tid != me;
+    };
+    if (busy()) { tt_set_last_error(5 /* ERROR_ACCESS_DENIED */); return FALSE; }
     apply_foreign();
-    if (clip_open_tid && clip_open_tid != me) { tt_set_last_error(5 /* ERROR_ACCESS_DENIED */); return FALSE; }
+    if (busy()) { tt_set_last_error(5 /* ERROR_ACCESS_DENIED */); return FALSE; }
     clip_open_tid = me; clip_open_wnd = h;
     return TRUE;
 }
@@ -1305,18 +1330,18 @@ static WINAPI BOOL tt_EmptyClipboard(void)
         if (!clip_open_tid || clip_open_tid != me) { tt_set_last_error(1418); return FALSE; }
         apply_foreign();
         if (!clip_open_tid || clip_open_tid != me) { tt_set_last_error(1418); return FALSE; }
-        old = clip_owner != clip_open_wnd ? clip_owner : nullptr;
+        old = clip_owner;
+        for (clip_entry &e : clip) free_entry(e);
+        clip.clear();
+        clip_seq++; clip_changed = true; clip_synth_ready = false;
     }
     /* without the lock: an owner on another thread may be waiting for it in a clipboard call (deadlock).
-     * Windows sends WM_DESTROYCLIPBOARD with SendMessage (ISMEX_SEND), not SendNotifyMessage. */
+     * Windows sends WM_DESTROYCLIPBOARD with SendMessage (ISMEX_SEND) before switching clip_owner. */
     if (old && tt_window_get(old)) u32<LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM)>("SendMessageW")(old, 0x0307 /* WM_DESTROYCLIPBOARD */, 0, 0);
-    tt::ScopedLock l(clip_lock);
-    if (!clip_open_tid || clip_open_tid != me) { tt_set_last_error(1418); return FALSE; }
-    apply_foreign();
-    if (!clip_open_tid || clip_open_tid != me) { tt_set_last_error(1418); return FALSE; }
-    for (clip_entry &e : clip) free_entry(e);
-    clip.clear();
-    clip_owner = clip_open_wnd; clip_seq++; clip_changed = true; clip_synth_ready = false;
+    {
+        tt::ScopedLock l(clip_lock);
+        if (clip_open_tid == me) clip_owner = clip_open_wnd;
+    }
     return TRUE;
 }
 static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
@@ -1324,15 +1349,17 @@ static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
     tt::ScopedLock l(clip_lock);
     DWORD tid = cur_tid();
     bool rendering = tid_is_rendering(tid);
-    auto is_owner_tid = [&]() -> bool {
+    auto can_set = [&]() -> bool {
+        if (clip_open_tid == tid || rendering) return true;
+        if (clip_open_tid != 0 && clip_owner && clip_owner == clip_open_wnd) return true;
         if (!clip_owner) return false;
         tt_window *ow = tt_window_get(clip_owner);
         return ow && ow->thread == tt_ensure_thread();
     };
-    if (clip_open_tid != tid && !rendering && !is_owner_tid()) { tt_set_last_error(1418); return nullptr; }
-    if (!fmt) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return nullptr; }
+    if (!can_set()) { tt_set_last_error(1418); return nullptr; }
+    if (!fmt) { tt_set_last_error(1418 /* ERROR_CLIPBOARD_NOT_OPEN */); return nullptr; }
     apply_foreign();
-    if (clip_open_tid != tid && !rendering && !is_owner_tid()) { tt_set_last_error(1418); return nullptr; }
+    if (!can_set()) { tt_set_last_error(1418); return nullptr; }
     /* Windows forces NUL termination on the final char/WCHAR of stored text handles */
     if (h && is_text(fmt)) {
         SIZE_T sz = k32<SIZE_T (WINAPI *)(HANDLE)>("GlobalSize")(h);
@@ -1366,7 +1393,7 @@ static WINAPI HANDLE tt_GetClipboardData(UINT fmt)
     apply_foreign();
     if (!clip_open_tid || clip_open_tid != me) { tt_set_last_error(1418); return nullptr; }
     HANDLE h = get(fmt);
-    if (!h) tt_set_last_error(0);
+    if (!h) tt_set_last_error(1168 /* ERROR_NOT_FOUND */);
     return h;
 }
 static WINAPI BOOL tt_IsClipboardFormatAvailable(UINT fmt) { tt::ScopedLock l(clip_lock); apply_foreign(); return available(fmt); }
@@ -1438,9 +1465,9 @@ static WINAPI HWND tt_GetClipboardOwner(void) { tt::ScopedLock l(clip_lock); app
 static WINAPI HWND tt_GetOpenClipboardWindow(void) { tt::ScopedLock l(clip_lock); return clip_open_wnd; }
 static WINAPI BOOL tt_AddClipboardFormatListener(HWND h)
 {
-    if (!tt_window_get(h)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
+    if (!is_valid_wnd(h)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
     tt::ScopedLock l(clip_lock);
-    for (HWND x : clip_listeners) if (x == h) return TRUE;
+    for (HWND x : clip_listeners) if (x == h) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return FALSE; }
     clip_listeners.push_back(h);
     return TRUE;
 }
@@ -1454,7 +1481,7 @@ static WINAPI BOOL tt_RemoveClipboardFormatListener(HWND h)
 /* the clipboard viewer chain (pre-Vista API): the first viewer gets WM_DRAWCLIPBOARD and passes it on */
 static WINAPI HWND tt_SetClipboardViewer(HWND h)
 {
-    if (!tt_window_get(h)) { tt_set_last_error(1400); return nullptr; }
+    if (!is_valid_wnd(h)) { tt_set_last_error(1400); return nullptr; }
     HWND prev;
     { tt::ScopedLock l(clip_lock); prev = clip_viewer; clip_viewer = h; }
     draw_clipboard(h);
@@ -1463,6 +1490,7 @@ static WINAPI HWND tt_SetClipboardViewer(HWND h)
 static WINAPI HWND tt_GetClipboardViewer(void) { tt::ScopedLock l(clip_lock); return clip_viewer; }
 static WINAPI BOOL tt_ChangeClipboardChain(HWND remove, HWND next)
 {
+    if (!is_valid_wnd(remove) || (next && !is_valid_wnd(next))) { tt_set_last_error(1400); return FALSE; }
     HWND first;
     {
         tt::ScopedLock l(clip_lock);

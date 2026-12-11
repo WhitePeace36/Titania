@@ -323,6 +323,15 @@ HWND first_child_control(HWND dlg)
     for (HWND c : v) if (visible(c) && enabled(c)) return c;
     return v.empty() ? nullptr : v[0];
 }
+HWND get_parent(HWND h) { FN("user32", HWND (WINAPI *)(HWND, UINT), GetAncestor); return GetAncestor_(h, 1 /* GA_PARENT */); }
+/* When ctl lies beneath an ancestor without WS_EX_CONTROLPARENT, collect from its enclosing container */
+HWND fallback_container(HWND dlg, HWND ctl)
+{
+    if (!is_child(dlg, ctl)) return nullptr;
+    HWND p = get_parent(ctl);
+    while (p && p != dlg && (exstyle_of(p) & WS_EX_CONTROLPARENT)) p = get_parent(p);
+    return (p && p != dlg) ? p : nullptr;
+}
 HWND next_tab(HWND dlg, HWND ctl, bool prev)
 {
     if (ctl == dlg) ctl = nullptr;
@@ -332,6 +341,15 @@ HWND next_tab(HWND dlg, HWND ctl, bool prev)
     if (v.empty()) return nullptr;
     int n = (int)v.size(), start = -1;
     for (int i = 0; i < n; i++) if (v[i] == ctl) { start = i; break; }
+    if (ctl && start < 0) {
+        if (HWND p = fallback_container(dlg, ctl)) {
+            v.clear();
+            collect(p, v);
+            n = (int)v.size();
+            for (int i = 0; i < n; i++) if (v[i] == ctl) { start = i; break; }
+        }
+        if (!n) return nullptr;
+    }
     for (int k = 1; k <= n; k++) {
         int i = start < 0 ? (k - 1) : ((start + (prev ? -k : k)) % n + n) % n;
         if (tabbable(v[i])) return v[i];
@@ -347,16 +365,36 @@ HWND next_group(HWND dlg, HWND ctl, bool prev)
     int n = (int)v.size(), at = -1;
     if (!n) return nullptr;
     for (int i = 0; i < n; i++) if (v[i] == ctl) { at = i; break; }
+    if (ctl && at < 0) {
+        if (HWND p = fallback_container(dlg, ctl)) {
+            v.clear();
+            collect(p, v);
+            n = (int)v.size();
+            for (int i = 0; i < n; i++) if (v[i] == ctl) { at = i; break; }
+        }
+        if (!n) return nullptr;
+    }
     if (at < 0) {
         for (int i = 0; i < n; i++) if (visible(v[i]) && enabled(v[i])) return v[i];
         return nullptr;
     }
-    int first = at, last = at;
-    while (first > 0 && !(style_of(v[first]) & WS_GROUP_)) first--;
-    while (last + 1 < n && !(style_of(v[last + 1]) & WS_GROUP_)) last++;
-    int size = last - first + 1;
+    /* Circular group boundaries so a group at the end wraps through the dialog start until the next WS_GROUP */
+    int first = at;
+    while (!(style_of(v[first]) & WS_GROUP_)) {
+        int pi = (first - 1 + n) % n;
+        if (pi == at) break;
+        first = pi;
+    }
+    int last = at;
+    for (;;) {
+        int ni = (last + 1) % n;
+        if (ni == first || (style_of(v[ni]) & WS_GROUP_)) break;
+        last = ni;
+    }
+    int size = (last - first + n) % n + 1;
+    int pos = (at - first + n) % n;
     for (int k = 1; k < size; k++) {
-        int i = first + (((at - first) + (prev ? -k : k)) % size + size) % size;
+        int i = (first + (pos + (prev ? -k : k) + size) % size) % n;
         if (visible(v[i]) && enabled(v[i])) return v[i];
     }
     return ctl;
@@ -621,8 +659,8 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
             for (int k = 0; k < 4; k++) if (!s[k] || (s[k] | 0x20) != (WCHAR)e[k]) return false;
             return s[4] == 0;
         };
-        /* Windows 4.0+ dialog templates convert WS_BORDER to WS_EX_CLIENTEDGE on Edit controls */
-        if ((it.cls_ord == 0x81 || (it.cls && is_edit_cls(it.cls))) && (istyle & 0x00800000u /* WS_BORDER */)) {
+        /* Windows 4.0+ dialog templates convert WS_BORDER to WS_EX_CLIENTEDGE on Edit controls and WS_POPUP items */
+        if (((it.cls_ord == 0x81 || (it.cls && is_edit_cls(it.cls))) || (it.style & WS_POPUP_)) && (istyle & 0x00800000u /* WS_BORDER */)) {
             istyle &= ~0x00800000u;
             iex |= 0x00000200u /* WS_EX_CLIENTEDGE */;
         }
@@ -639,6 +677,7 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
         if (!d->defid && (dlgcode(c, nullptr) & DLGC_DEFPUSHBUTTON)) d->defid = it.id;
         if (d->dead || !is_window(h)) return bail();
     }
+    if (!d->defid) d->defid = IDOK;
 
     /* WM_INITDIALOG: wParam is the control that would get the focus; TRUE asks the system to focus it */
     HWND first = next_tab(h, nullptr, false);
@@ -863,9 +902,10 @@ static WINAPI BOOL tt_IsDialogMessageW(HWND dlg, MSG *m)
             send(dlg, WM_COMMAND_, MAKELONG_(IDCANCEL, 0), (LPARAM)dlg_item(dlg, IDCANCEL));
             return TRUE;
         case 0x0D: case 0x2B: {                                                       /* VK_RETURN, VK_EXECUTE */
-            if (code & (DLGC_DEFPUSHBUTTON | DLGC_UNDEFPUSHBUTTON)) {                 /* a focused push button is the one pressed */
-                tt_window *w = tt_window_get(focus);
-                if (w && enabled(focus)) send(dlg, WM_COMMAND_, MAKELONG_(LOWORD_(w->id), 0 /* BN_CLICKED */), (LPARAM)focus);
+            HWND gf = get_focus();
+            if (gf && is_child(dlg, gf) && (dlgcode(gf, nullptr) & DLGC_DEFPUSHBUTTON)) {
+                tt_window *w = tt_window_get(gf);
+                if (w && enabled(gf)) send(dlg, WM_COMMAND_, MAKELONG_(LOWORD_(w->id), 0 /* BN_CLICKED */), (LPARAM)gf);
                 return TRUE;
             }
             DWORD def = (DWORD)send(dlg, DM_GETDEFID, 0, 0);

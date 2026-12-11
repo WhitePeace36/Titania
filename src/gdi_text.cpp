@@ -538,8 +538,9 @@ gdi_face *realize(const LOGFONTW_ &lf, double sy, double sx)
     int em = emd >= 65535.5 || !(emd == emd) ? 1 : std::max(1, (int)lround(emd));
     bool mono = lf.lfQuality == 3;   /* NONANTIALIASED_QUALITY */
     gdi_face *f = get_face(file, em, 1, mono);
-    if (f && lf.lfWidth > 0 && lf.lfWidth * sx <= 65535 && f->main.avg_width > 0) {   /* a width beyond that is ignored, like a height */
-        gdi_face *w = get_face(file, em, lf.lfWidth * sx / f->main.avg_width, mono);
+    double aw = lf.lfWidth < 0 ? -(double)lf.lfWidth : (double)lf.lfWidth;
+    if (f && aw > 0 && aw * sx <= 65535 && f->main.avg_width > 0) {   /* a width beyond that is ignored, like a height */
+        gdi_face *w = get_face(file, em, aw * sx / f->main.avg_width, mono);
         release_face(f);
         f = w;
     }
@@ -1296,9 +1297,10 @@ static WINAPI UINT tt_GetOutlineTextMetricsW(HDC h, UINT n, OTM_ *out)
     }
     UINT need = (UINT)(sizeof(OTM_) + (family.size() + 1 + face_name.size() + 1 + style.size() + 1 + unique_id.size() + 1) * 2);
     if (!out) return need;
-    if (n < sizeof(OTM_)) return 0;
+    if (!n) return 0;
     OTM_ o = {};
-    o.otmSize = need;
+    UINT ret = std::min<UINT>(n, need);
+    o.otmSize = ret;
     fill_metrics(dc, font, f, &o.otmTextMetrics);
     TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(m.face, FT_SFNT_OS2);
     TT_Postscript *post = (TT_Postscript *)FT_Get_Sfnt_Table(m.face, FT_SFNT_POST);
@@ -1323,11 +1325,16 @@ static WINAPI UINT tt_GetOutlineTextMetricsW(HDC h, UINT n, OTM_ *out)
     /* the strings follow the structure; the pointers are offsets from its start */
     size_t off = sizeof(OTM_);
     std::vector<uint8_t> tail;
-    auto put = [&](const std::u16string &str) { size_t at = off + tail.size(); const uint8_t *p = (const uint8_t *)str.c_str(); tail.insert(tail.end(), p, p + (str.size() + 1) * 2); return (char *)(uintptr_t)at; };
+    auto put = [&](const std::u16string &str) -> char * {
+        size_t at = off + tail.size(), bytes = (str.size() + 1) * 2;
+        const uint8_t *p = (const uint8_t *)str.c_str();
+        tail.insert(tail.end(), p, p + bytes);
+        return (at + bytes <= n) ? (char *)(uintptr_t)at : nullptr;
+    };
     o.otmpFamilyName = put(family); o.otmpFaceName = put(face_name); o.otmpStyleName = put(style); o.otmpFullName = put(unique_id);
     memcpy(out, &o, std::min<size_t>(n, sizeof o));
     if (n > sizeof o) memcpy((uint8_t *)out + sizeof o, tail.data(), std::min<size_t>(n - sizeof o, tail.size()));
-    return std::min<UINT>(n, need);
+    return ret;
 }
 
 /* GetGlyphOutline: metrics, bitmaps (1 bpp and 2/4/8-bit gray) and outlines (TTPOLYGONHEADER) */
@@ -1476,11 +1483,13 @@ void blend_glyph(gdi_view &v, pixman_region32_t &clip, const glyph &gl, int x, i
     touched.right = std::max<LONG>(touched.right, gx + gl.w); touched.bottom = std::max<LONG>(touched.bottom, gy + gl.h);
 }
 }
+void tt_mf_text(gdi_dc *dc, int x, int y, UINT opts, const RECT *rc, const WCHAR *str, int n, const int *dx);
 static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR *s, int n, const int *dx)
 {
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f)) return FALSE;
     if (n < 0) return FALSE;
+    if (dc->mf) { tt_mf_text(dc, x, y, opts, rc, s, n, dx); return TRUE; }
     bool gi = opts & 0x10 /* ETO_GLYPH_INDEX */, pdy = opts & 0x2000 /* ETO_PDY */;
     UINT align = dc->s.textalign;
     if (align & 1 /* TA_UPDATECP */) { x = (int)lround(dc->s.cur_x); y = (int)lround(dc->s.cur_y); }
@@ -1693,18 +1702,17 @@ bool find_enum_fullname(const std::string &l, bool allow_family_match, std::stri
     return false;
 }
 UINT muldiv_round(long a, long b, long c) { return c ? (UINT)((a * b + c / 2) / c) : 0; }
-/* FF_* from the PANOSE classification (fixed pitch: FF_MODERN) */
+/* FF_* from the PANOSE classification (matches Windows GetTextMetrics/EnumFontFamiliesEx) */
 BYTE family_bits(FT_Face face)
 {
-    if (fixed_pitch(face)) return 0x30;   /* FF_MODERN */
     TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(face, FT_SFNT_OS2);
-    if (!os2) return 0x20;
-    switch (os2->panose[0]) {
-    case 3: return 0x40;   /* PAN_FAMILY_SCRIPT: FF_SCRIPT */
-    case 4: case 5: return 0x50;   /* decorative, pictorial: FF_DECORATIVE */
-    case 2: return os2->panose[1] >= 11 && os2->panose[1] <= 13 ? 0x20 /* sans serif: FF_SWISS */ : os2->panose[1] >= 2 ? 0x10 /* FF_ROMAN */ : 0x20;
-    }
-    return 0x20;
+    if (!os2) return fixed_pitch(face) ? 0x30 : 0x00;
+    if (os2->panose[0] == 3) return 0x40;   /* PAN_FAMILY_SCRIPT: FF_SCRIPT */
+    if (os2->panose[0] == 4) return 0x50;   /* PAN_FAMILY_DECORATIVE: FF_DECORATIVE */
+    if (fixed_pitch(face) || os2->panose[3] == 9 /* PAN_PROP_MONOSPACED */) return 0x30;   /* FF_MODERN */
+    if (os2->panose[1] >= 2 && os2->panose[1] <= 10) return 0x10;    /* FF_ROMAN */
+    if (os2->panose[1] >= 11 && os2->panose[1] <= 15) return 0x20;   /* FF_SWISS */
+    return 0x00;   /* FF_DONTCARE */
 }
 /* the code page ranges (fsCsb[0]): from the OS/2 table, else Latin 1 or symbol by the cmap */
 DWORD codepage_bits(FT_Face face)
@@ -1757,7 +1765,13 @@ bool enum_data(enum_face &e, const std::string &family)
     lf.lfPitchAndFamily = (BYTE)((tm.tmPitchAndFamily & 0xF1) + 1);
     tt_utf8_to_utf16(family.c_str(), -1, lf.lfFaceName, 32); lf.lfFaceName[31] = 0;
     tt_utf8_to_utf16(e.full.c_str(), -1, e.elf.elfFullName, 64); e.elf.elfFullName[63] = 0;
-    tt_utf8_to_utf16(e.style.c_str(), -1, e.elf.elfStyle, 32); e.elf.elfStyle[31] = 0;
+    std::u16string sfnt_style;
+    if (sfnt_name_u16(face, 2 /* TT_NAME_ID_FONT_SUBFAMILY */, &sfnt_style) && !sfnt_style.empty()) {
+        size_t n = std::min<size_t>(sfnt_style.size(), 31);
+        memcpy(e.elf.elfStyle, sfnt_style.data(), n * 2); e.elf.elfStyle[n] = 0;
+    } else {
+        tt_utf8_to_utf16(e.style.c_str(), -1, e.elf.elfStyle, 32); e.elf.elfStyle[31] = 0;
+    }
     release_file(file);
     return e.ok = true;
 }
@@ -1876,9 +1890,9 @@ static int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARAM l, bo
                 if (enum_data(e, fam.name)) push_charsets(out, e, charset, ex, nullptr);
             }
         }
-        /* the core fonts of Windows always exist there: a requested one is reported under its own name with
-         * the face CreateFont realizes for it */
-        if (!filter.empty() && !matched && is_core_font(filter)) {
+        /* metric-compatible Windows core fonts (Arial, Courier New, Times New Roman, Tahoma, etc.):
+         * report under their own name when requested directly; do not fabricate unmapped CJK/symbol families */
+        if (!filter.empty() && !matched && metric_family(filter) != nullptr) {
             tt::U8 name(want->lfFaceName);
             auto it = core_faces.find(filter);
             if (it == core_faces.end()) {
@@ -2352,9 +2366,10 @@ static WINAPI UINT tt_GetOutlineTextMetricsA(HDC h, UINT n, void *out)
     UINT need = (UINT)sizeof(OTMA_);
     for (auto &s : names) need += (UINT)std::max<size_t>(s.size(), 1);
     if (!out) return need;
-    if (n < sizeof(OTMA_)) return 0;
+    if (!n) return 0;
     OTMA_ a = {};
-    a.otmSize = need;
+    UINT ret = std::min<UINT>(n, need);
+    a.otmSize = ret;
     memcpy(&a.otmTextMetrics, &w->otmTextMetrics, 44);
     uint8_t tma[56];
     if (tt_GetTextMetricsA(h, tma)) memcpy(&a.otmTextMetrics, tma, sizeof tma);
@@ -2362,12 +2377,14 @@ static WINAPI UINT tt_GetOutlineTextMetricsA(HDC h, UINT n, void *out)
     std::string tail;
     char **ptrs[4] = { &a.otmpFamilyName, &a.otmpFaceName, &a.otmpStyleName, &a.otmpFullName };
     for (int i = 0; i < 4; i++) {
-        *ptrs[i] = (char *)(uintptr_t)(sizeof(OTMA_) + tail.size());
+        size_t at = sizeof(OTMA_) + tail.size();
+        size_t bytes = names[i].empty() ? 1u : names[i].size();
+        *ptrs[i] = (at + bytes <= n) ? (char *)(uintptr_t)at : nullptr;
         if (names[i].empty()) tail.push_back('\0'); else tail += names[i];
     }
-    memcpy(out, &a, sizeof a);
+    memcpy(out, &a, std::min<size_t>(n, sizeof a));
     if (n > sizeof a) memcpy((uint8_t *)out + sizeof a, tail.data(), std::min<size_t>(n - sizeof a, tail.size()));
-    return std::min<UINT>(n, need);
+    return ret;
 }
 static WINAPI DWORD tt_GetCharacterPlacementA(HDC h, LPCSTR s, int n, int max, GCP_RESULTSA_ *r, DWORD flags)
 {

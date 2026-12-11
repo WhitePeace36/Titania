@@ -681,25 +681,15 @@ typedef struct { LONG bmType, bmWidth, bmHeight, bmWidthBytes; WORD bmPlanes, bm
 static WINAPI HGDIOBJ tt_CreateBitmap(int w, int h, UINT planes, UINT bpp, const void *bits)
 {
     ensure_stock();
-    if (w < 0 || h < 0 || planes != 1 || !row_bits((int)bpp ? (int)bpp : 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (w < 0 || h < 0 || planes != 1 || bpp > 32) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (!w || !h) return stock[21];
-    int b = bpp == 1 ? 1 : 32;   /* device-dependent colour bitmaps are 32 bpp, like the display */
+    int b = bpp <= 1 ? 1 : bpp <= 4 ? 4 : bpp <= 8 ? 8 : bpp <= 16 ? 16 : bpp <= 24 ? 24 : 32;
     gdi_bitmap *bm = new_bitmap(w, h, b);
     if (!bm) return nullptr;
-    if (bits) {
-        long src_stride = (long)(((long long)w * bpp + 15) / 16) * 2;   /* DDB rows are WORD aligned */
-        if ((int)bpp == b) for (int y = 0; y < h; y++) memcpy(bm->top + (long)y * bm->pitch, (const uint8_t *)bits + (long)y * src_stride, (size_t)(src_stride < bm->stride ? src_stride : (long)bm->stride));
-        else {   /* 16/24 bpp (or bpp == 0) source: convert row-by-row (O(w) zeroed memory, no w*h overflow or OOM abort) */
-            uint32_t *row = (size_t)w <= SIZE_MAX / sizeof(uint32_t) ? (uint32_t *)calloc((size_t)w, sizeof(uint32_t)) : nullptr;
-            if (!row) { delete bm; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
-            gdi_bitmap tmp; tmp.w = w; tmp.h = h; tmp.bpp = (int)bpp; tmp.top = (uint8_t *)bits; tmp.pitch = src_stride;
-            for (int y = 0; y < h; y++) {
-                bitmap_to32(&tmp, 0, y, w, 1, row, w);
-                bitmap_from32(bm, 0, y, w, 1, row, w);
-            }
-            free(row);
-            tmp.top = nullptr;
-        }
+    if (bits && bpp) {
+        int src_bpp = (int)bpp;
+        long src_stride = (long)(((long long)w * src_bpp + 15) / 16) * 2;   /* DDB rows are WORD aligned */
+        if (src_bpp == b) for (int y = 0; y < h; y++) memcpy(bm->top + (long)y * bm->pitch, (const uint8_t *)bits + (long)y * src_stride, (size_t)(src_stride < bm->stride ? src_stride : (long)bm->stride));
     }
     return gdi_add(bm);
 }
@@ -1098,13 +1088,31 @@ static WINAPI int tt_SetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, const vo
     if (d.bitfields && (!d.masks[0] || !d.masks[1] || !d.masks[2])) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (!b) return 0;
     if (usage == 2 && b->bpp != 1) return 0;
-    uint8_t *rle_buf = nullptr;
     if (d.compression == 1 || d.compression == 2) {
-        if (!tt_gdi_rle_decode(&d, bits, &rle_buf)) return 0;
-        bits = rle_buf;
+        if (!n) return 0;
+        uint8_t *rle_buf = nullptr, *rle_mask = nullptr;
+        if (!tt_gdi_rle_decode_mask(&d, bits, &rle_buf, &rle_mask)) return 0;
+        long long H = d.h < 0 ? -(long long)d.h : d.h;
+        int cw = std::min(d.w, b->w);
+        std::vector<uint32_t> row((size_t)std::max(cw, 1));
+        for (long long py = 0; py < H; py++) {
+            long long y = H - 1 - py;
+            if (y < 0 || y >= b->h) continue;
+            bitmap_to32(b, 0, (int)y, cw, 1, row.data(), cw);
+            const uint8_t *mrow = rle_mask + (size_t)py * (size_t)d.w;
+            const uint8_t *srow = rle_buf + (size_t)py * (size_t)d.stride;
+            for (int px = 0; px < cw; px++) {
+                if (!mrow[px]) continue;
+                uint8_t idx = d.compression == 1 ? srow[px] : (uint8_t)((px & 1) ? (srow[px >> 1] & 0x0F) : (srow[px >> 1] >> 4));
+                row[px] = d.pal[idx] & 0xFFFFFFu;
+            }
+            bitmap_from32(b, 0, (int)y, cw, 1, row.data(), cw);
+        }
+        free(rle_buf); free(rle_mask);
+        return (int)H;
     }
     long long H = d.h < 0 ? -(long long)d.h : d.h, lines = n, off;
-    if (d.h > 0) { lines = std::min<long long>(lines, H - start); if (lines <= 0) { free(rle_buf); return 0; } off = 0; }
+    if (d.h > 0) { lines = std::min<long long>(lines, H - start); if (lines <= 0) return 0; off = 0; }
     else off = H - lines - start;
     gdi_bitmap view; dib_to_view(d, bits, &view);
     view.pitch = d.stride;   /* the buffer holds 'lines' rows; walk them in memory order */
@@ -1119,12 +1127,11 @@ static WINAPI int tt_SetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, const vo
     for (long long j = jlo; j < jhi; j++) {
         long long y = d.h > 0 ? H - 1 - (start + j) : j + off;
         if (y < 0 || y >= b->h) continue;
-        view.top = (uint8_t *)bits + (rle_buf ? (start + j) : j) * (long long)d.stride;
+        view.top = (uint8_t *)bits + j * (long long)d.stride;
         bitmap_to32(&view, 0, 0, cw, 1, row.data(), cw);
         bitmap_from32(b, 0, (int)y, cw, 1, row.data(), cw);
     }
     view.top = nullptr;
-    free(rle_buf);
     return (int)lines;
 }
 extern "C" void tt_gdi_brush_resolve_pal(gdi_dc *dc, gdi_brush *b)
@@ -1230,7 +1237,7 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
     case G_BITMAP: {
         gdi_bitmap *b = static_cast<gdi_bitmap *>(o);
         BITMAP_ bm = { 0, b->w, b->h, b->dib ? b->stride : (LONG)((((long long)b->w * b->bpp + 15) / 16) * 2), 1, (WORD)b->bpp, b->dib ? b->mem : nullptr };
-        if (!out) return b->dib ? (int)sizeof(DIBSECTION_) : (int)sizeof(BITMAP_);
+        if (!out) return (int)sizeof(BITMAP_);
         if (b->dib && n >= (int)sizeof(DIBSECTION_)) {
             DIBSECTION_ ds = {};
             ds.dsBm = bm;
