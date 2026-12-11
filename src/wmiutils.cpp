@@ -164,10 +164,9 @@ static bool parse_key_list(const std::u16string &text, std::vector<path_key> &ou
         size_t ns = i;
         while (i < n && text[i] != u'=' && text[i] != u' ' && text[i] != u'\t' && text[i] != u',') i++;
         std::u16string kname = text.substr(ns, i - ns);
-        ws();
         if (kname.empty() || i >= n || text[i] != u'=') return false;
-        i++; ws();
-        if (i >= n) return false;
+        i++;
+        if (i >= n || text[i] == u' ' || text[i] == u'\t') return false;
         path_key k; k.name = std::move(kname);
         if (text[i] == u'"' || text[i] == u'\'') {
             char16_t q = text[i++];
@@ -452,14 +451,16 @@ public:
     {
         if (!resp || req != 0) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
-        ULONGLONG f = WBEMPATH_INFO_CIM_COMPLIANT | WBEMPATH_INFO_V2_COMPLIANT;
+        ULONGLONG f = 0;
         if (has_server_) {
             f |= WBEMPATH_INFO_PATH_HAD_SERVER;
             if (server_.empty() || server_ == u".") f |= WBEMPATH_INFO_ANON_LOCAL_MACHINE;
             else f |= WBEMPATH_INFO_HAS_MACHINE_NAME;
+        } else {
+            f |= WBEMPATH_INFO_ANON_LOCAL_MACHINE;
         }
-        if (!scopes_.empty()) f |= WBEMPATH_INFO_HAS_SUBSCOPES;
         if (!cls_.empty()) {
+            f |= WBEMPATH_INFO_HAS_SUBSCOPES | WBEMPATH_INFO_V2_COMPLIANT | WBEMPATH_INFO_CIM_COMPLIANT;
             if (singleton_) {
                 f |= WBEMPATH_INFO_IS_INST_REF | WBEMPATH_INFO_IS_SINGLETON | WBEMPATH_INFO_CONTAINS_SINGLETON;
             } else if (!keys_.empty()) {
@@ -468,8 +469,10 @@ public:
             } else {
                 f |= WBEMPATH_INFO_IS_CLASS_REF;
             }
-        } else if (has_server_ || !namespaces_.empty()) {
+        } else {
             f |= WBEMPATH_INFO_SERVER_NAMESPACE_ONLY;
+            if (has_server_ || !namespaces_.empty())
+                f |= WBEMPATH_INFO_V1_COMPLIANT | WBEMPATH_INFO_V2_COMPLIANT | WBEMPATH_INFO_CIM_COMPLIANT;
         }
         pthread_mutex_unlock(&lock_);
         *resp = f;
@@ -629,7 +632,7 @@ public:
 
     HRESULT WINAPI SetClassName(LPCWSTR name) override
     {
-        if (!name || !*name) return WBEM_E_INVALID_PARAMETER;
+        if (!name) return WBEM_E_INVALID_PARAMETER;
         pthread_mutex_lock(&lock_);
         cls_ = (const char16_t *)name;
         pthread_mutex_unlock(&lock_);

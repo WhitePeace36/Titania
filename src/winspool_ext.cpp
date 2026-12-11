@@ -2595,16 +2595,26 @@ static WINAPI BOOL tt_BuildOtherNamesFromMachineName(WCHAR ***pNames, DWORD *pnN
     if (!GetComputerNameW_ || !GetComputerNameW_(comp, &cn)) {
         *pNames = nullptr; *pnNames = 0; return FALSE;
     }
-    /* Single contiguous block so callers release with one DllFreeSplMem(*pNames) (M6). */
-    size_t str_bytes = ((size_t)cn + 1) * sizeof(WCHAR);
-    BYTE *block = (BYTE *)tt_heap_alloc(sizeof(WCHAR *) + str_bytes, true);
+    /* Single contiguous block so callers release with one DllFreeSplMem(*pNames).
+     * Windows returns [0]=L"", [1]=<computername>, [2]=L"127.0.0.1" (spoolss.c:168). */
+    static const char16_t kLoopback[] = u"127.0.0.1";
+    size_t s0_bytes = sizeof(WCHAR);
+    size_t s1_bytes = ((size_t)cn + 1) * sizeof(WCHAR);
+    size_t s2_bytes = sizeof(kLoopback);
+    BYTE *block = (BYTE *)tt_heap_alloc(3 * sizeof(WCHAR *) + s0_bytes + s1_bytes + s2_bytes, true);
     if (!block) { tt_set_last_error(ERR_NOT_ENOUGH_MEM_); return FALSE; }
     WCHAR **arr = (WCHAR **)block;
-    WCHAR *str = (WCHAR *)(block + sizeof(WCHAR *));
-    memcpy(str, comp, str_bytes);
-    arr[0] = str;
+    WCHAR *str0 = (WCHAR *)(block + 3 * sizeof(WCHAR *));
+    WCHAR *str1 = (WCHAR *)((BYTE *)str0 + s0_bytes);
+    WCHAR *str2 = (WCHAR *)((BYTE *)str1 + s1_bytes);
+    str0[0] = 0;
+    memcpy(str1, comp, s1_bytes);
+    memcpy(str2, kLoopback, s2_bytes);
+    arr[0] = str0;
+    arr[1] = str1;
+    arr[2] = str2;
     *pNames = arr;
-    *pnNames = 1;
+    *pnNames = 3;
     return TRUE;
 }
 static WINAPI HANDLE tt_RevertToPrinterSelf(void)
@@ -2631,27 +2641,10 @@ static WINAPI BOOL tt_SplIsUpgrade(void) { return FALSE; }
 static WINAPI BOOL tt_SpoolerHasInitialized(void) { tt_SpoolerInit(); return TRUE; }
 static WINAPI BOOL tt_WaitForSpoolerInitialization(void) { tt_SpoolerInit(); return TRUE; }
 
-/* Internal dispatch callbacks for SplInitializeWinSpoolDrv (9 XP-compatible slots) */
-static WINAPI BOOL spl_dev_query_print_w(HANDLE h, void *dm, DWORD *res, WCHAR *buf, DWORD cb)
-{
-    (void)h; (void)dm; (void)buf; (void)cb;
-    if (res) *res = 0;
-    return TRUE;
-}
-static WINAPI BOOL spl_printer_event(LPWSTR name, int ev, DWORD flags, LPARAM lp)
-{
-    (void)name; (void)ev; (void)flags; (void)lp;
-    return TRUE;
-}
 static WINAPI HMODULE spl_load_driver(LPCWSTR file)
 {
     UI("kernel32", LoadLibraryW, HMODULE (WINAPI *)(const WCHAR *));
     return (file && LoadLibraryW_) ? LoadLibraryW_(file) : nullptr;
-}
-static WINAPI HMODULE spl_refcnt_load_driver(LPCWSTR file, DWORD flags, DWORD ver, BOOL b)
-{
-    (void)flags; (void)ver; (void)b;
-    return spl_load_driver(file);
 }
 static WINAPI BOOL spl_refcnt_unload_driver(HMODULE hm, BOOL b)
 {
@@ -2659,7 +2652,6 @@ static WINAPI BOOL spl_refcnt_unload_driver(HMODULE hm, BOOL b)
     UI("kernel32", FreeLibrary, BOOL (WINAPI *)(HMODULE));
     return (hm && FreeLibrary_) ? FreeLibrary_(hm) : TRUE;
 }
-static WINAPI BOOL spl_force_unload_driver(LPCWSTR file) { (void)file; return TRUE; }
 
 static WINAPI BOOL tt_SplInitializeWinSpoolDrv(void **table)
 {
@@ -2667,16 +2659,25 @@ static WINAPI BOOL tt_SplInitializeWinSpoolDrv(void **table)
     if (!table || !tt_probe_write_range(table, 9 * sizeof(void *), &st)) {
         tt_set_last_error(ERR_INVALID_PARAM_); return FALSE;
     }
-    table[0] = tt_builtin_lookup("winspool.drv", "OpenPrinterW");
-    table[1] = tt_builtin_lookup("winspool.drv", "ClosePrinter");
-    table[2] = (void *)spl_dev_query_print_w;
-    table[3] = (void *)spl_printer_event;
-    table[4] = tt_builtin_lookup("winspool.drv", "DocumentPropertiesW");
-    table[5] = (void *)spl_load_driver;
-    table[6] = (void *)spl_refcnt_load_driver;
-    table[7] = (void *)spl_refcnt_unload_driver;
-    table[8] = (void *)spl_force_unload_driver;
-    for (int i = 0; i < 9; i++) if (!table[i]) return FALSE;
+    UI("kernel32", LoadLibraryW, HMODULE (WINAPI *)(const WCHAR *));
+    UI("kernel32", GetProcAddress, void *(WINAPI *)(HMODULE, const char *));
+    HMODULE hm = LoadLibraryW_ ? LoadLibraryW_((const WCHAR *)u"winspool.drv") : nullptr;
+    if (!hm || !GetProcAddress_) return FALSE;
+    static const char *const kNames[9] = {
+        "OpenPrinterW",
+        "ClosePrinter",
+        "SpoolerDevQueryPrintW",
+        "SpoolerPrinterEvent",
+        "DocumentPropertiesW",
+        (const char *)(uintptr_t)212,
+        (const char *)(uintptr_t)213,
+        (const char *)(uintptr_t)214,
+        (const char *)(uintptr_t)215,
+    };
+    for (int i = 0; i < 9; i++) {
+        table[i] = GetProcAddress_(hm, kNames[i]);
+        if (!table[i]) return FALSE;
+    }
     return TRUE;
 }
 

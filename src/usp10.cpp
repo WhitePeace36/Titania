@@ -368,7 +368,8 @@ HRESULT itemize(const WCHAR *s, int n, int max, const SCRIPT_CONTROL_ *ctl, cons
         else { int u; sc[i] = (BYTE)char_script(s, i, n, &u); used = u - 1; }
         if ((s[i] == 0x964 || s[i] == 0x965) && last_indic != SC_UNDEF) sc[i] = (BYTE)last_indic;
         else if (sc_indic(sc[i])) last_indic = sc_indic_base(sc[i]);
-        if ((s[i] >= 0x200B && s[i] <= 0x200F) || (s[i] >= 0x202A && s[i] <= 0x202E) || (s[i] >= 0x2066 && s[i] <= 0x2069)) force = true;
+        if ((s[i] >= 0x180B && s[i] <= 0x180E) || (s[i] >= 0x200B && s[i] <= 0x200F) ||
+            (s[i] >= 0x202A && s[i] <= 0x202E) || (s[i] >= 0x2066 && s[i] <= 0x2069)) force = true;
         /* combining marks join the preceding text */
         if (sc[i] == SC_DIACRITICAL && i > 0) {
             if (tags) sc[i] = sc[i - 1];
@@ -771,11 +772,13 @@ typedef BOOL (WINAPI *GetTextMetricsW_t)(HDC, TEXTMETRICW_ *);
 typedef DWORD (WINAPI *GetFontData_t)(HDC, DWORD, DWORD, void *, DWORD);
 typedef DWORD (WINAPI *GetGlyphIndicesW_t)(HDC, const WCHAR *, int, WORD *, DWORD);
 typedef BOOL (WINAPI *GetCharABCWidthsI_t)(HDC, UINT, UINT, const WORD *, ABC_ *);
+typedef BOOL (WINAPI *GetCharWidthI_t)(HDC, UINT, UINT, const WORD *, int *);
 typedef BOOL (WINAPI *GetCharABCWidthsW_t)(HDC, UINT, UINT, ABC_ *);
 typedef BOOL (WINAPI *ExtTextOutW_t)(HDC, int, int, UINT, const RECT *, const WCHAR *, UINT, const int *);
 struct gdi_api {
     GetCurrentObject_t GetCurrentObject; GetObjectW_t GetObjectW; GetTextMetricsW_t GetTextMetricsW; GetFontData_t GetFontData;
-    GetGlyphIndicesW_t GetGlyphIndicesW; GetCharABCWidthsI_t GetCharABCWidthsI; GetCharABCWidthsW_t GetCharABCWidthsW; ExtTextOutW_t ExtTextOutW;
+    GetGlyphIndicesW_t GetGlyphIndicesW; GetCharABCWidthsI_t GetCharABCWidthsI; GetCharWidthI_t GetCharWidthI;
+    GetCharABCWidthsW_t GetCharABCWidthsW; ExtTextOutW_t ExtTextOutW;
 };
 gdi_api gdi;
 pthread_once_t gdi_once = PTHREAD_ONCE_INIT;
@@ -787,6 +790,7 @@ void gdi_load()
     gdi.GetFontData = (GetFontData_t)tt_builtin_lookup("gdi32", "GetFontData");
     gdi.GetGlyphIndicesW = (GetGlyphIndicesW_t)tt_builtin_lookup("gdi32", "GetGlyphIndicesW");
     gdi.GetCharABCWidthsI = (GetCharABCWidthsI_t)tt_builtin_lookup("gdi32", "GetCharABCWidthsI");
+    gdi.GetCharWidthI = (GetCharWidthI_t)tt_builtin_lookup("gdi32", "GetCharWidthI");
     gdi.GetCharABCWidthsW = (GetCharABCWidthsW_t)tt_builtin_lookup("gdi32", "GetCharABCWidthsW");
     gdi.ExtTextOutW = (ExtTextOutW_t)tt_builtin_lookup("gdi32", "ExtTextOutW");
 }
@@ -966,7 +970,13 @@ HRESULT glyph_abcs(HDC hdc, usp_cache *c, const WORD *g, int n, ABC_ *out)
     if (!hdc) return E_PENDING_;
     std::sort(miss.begin(), miss.end()); miss.erase(std::unique(miss.begin(), miss.end()), miss.end());
     std::vector<ABC_> got(miss.size());
-    if (!gdi.GetCharABCWidthsI || !gdi.GetCharABCWidthsI(hdc, 0, (UINT)miss.size(), miss.data(), got.data())) return E_FAIL_;
+    if (c->tm.tmPitchAndFamily & 4 /* TMPF_TRUETYPE */) {
+        if (!gdi.GetCharABCWidthsI || !gdi.GetCharABCWidthsI(hdc, 0, (UINT)miss.size(), miss.data(), got.data())) return E_FAIL_;
+    } else {
+        std::vector<int> widths(miss.size());
+        if (!gdi.GetCharWidthI || !gdi.GetCharWidthI(hdc, 0, (UINT)miss.size(), miss.data(), widths.data())) return E_FAIL_;
+        for (size_t i = 0; i < miss.size(); i++) got[i] = { 0, widths[i] > 0 ? (UINT)widths[i] : 0u, 0 };
+    }
     if (c->abc.size() > 65536) c->abc.clear();
     for (size_t i = 0; i < miss.size(); i++) c->abc[miss[i]] = { got[i], c->life };
     for (int i = 0; i < n; i++) out[i] = c->abc[g[i]].abc;

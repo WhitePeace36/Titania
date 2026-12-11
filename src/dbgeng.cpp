@@ -120,6 +120,7 @@ struct DebugClientObj {
     DWORD attach_flags = 0;
     bool attached = false;
     bool self_target = false;
+    bool event_waited = false;
     bool target_64bit = (sizeof(void *) == 8);
     ULONG exec_status = 7; /* DEBUG_STATUS_NO_DEBUGGEE */
 
@@ -193,6 +194,7 @@ static void close_target_locked(DebugClientObj *o)
     o->attach_flags = 0;
     o->attached = false;
     o->self_target = false;
+    o->event_waited = false;
     o->exec_status = 7; /* DEBUG_STATUS_NO_DEBUGGEE */
     o->modules.clear();
 }
@@ -313,7 +315,8 @@ static HRESULT copy_ansi_out(const std::string &s, char *buf, ULONG buf_sz, ULON
         if (!tt_mem_writable(needed, sizeof *needed)) return E_INVALIDARG;
         *needed = need;
     }
-    if (!buf || !buf_sz) return buf ? E_INVALIDARG : S_OK;
+    if (!buf) return (buf_sz && buf_sz < need) ? S_FALSE : S_OK;
+    if (!buf_sz) return E_INVALIDARG;
     if (!tt_mem_writable(buf, buf_sz)) return E_INVALIDARG;
     if (buf_sz < need) {
         if (buf_sz > 1) memcpy(buf, s.c_str(), buf_sz - 1);
@@ -335,7 +338,8 @@ static HRESULT copy_wide_out(const std::string &s, WCHAR *buf, ULONG buf_chars, 
         if (!tt_mem_writable(needed, sizeof *needed)) { free(w); return E_INVALIDARG; }
         *needed = need;
     }
-    if (!buf || !buf_chars) { free(w); return buf ? E_INVALIDARG : S_OK; }
+    if (!buf) { free(w); return (buf_chars && buf_chars < need) ? S_FALSE : S_OK; }
+    if (!buf_chars) { free(w); return E_INVALIDARG; }
     if (buf_chars > ((~(size_t)0) / 2) || !tt_mem_writable(buf, (size_t)buf_chars * 2)) { free(w); return E_INVALIDARG; }
     if (buf_chars < need) {
         if (buf_chars > 1) memcpy(buf, w, ((size_t)buf_chars - 1) * 2);
@@ -916,6 +920,7 @@ static WINAPI HRESULT sym_GetModuleParameters(void *s, ULONG count, uint64_t *ba
     DebugClientObj *o = from_symbols(s);
     tt::ScopedLock l(o->lock);
     if (!o->attached) return E_UNEXPECTED_;
+    bool oob = false;
     for (ULONG i = 0; i < count; i++) {
         const ModuleInfo *m = nullptr;
         if (bases) {
@@ -923,6 +928,7 @@ static WINAPI HRESULT sym_GetModuleParameters(void *s, ULONG count, uint64_t *ba
         } else {
             uint64_t idx64 = (uint64_t)start + (uint64_t)i;
             if (idx64 < o->modules.size()) m = &o->modules[(size_t)idx64];
+            else oob = true;
         }
         DEBUG_MODULE_PARAMETERS_ p{};
         if (m) {
@@ -940,7 +946,7 @@ static WINAPI HRESULT sym_GetModuleParameters(void *s, ULONG count, uint64_t *ba
         }
         params[i] = p;
     }
-    return S_OK;
+    return oob ? E_INVALIDARG : S_OK;
 }
 
 static WINAPI HRESULT sym_GetModuleNameString(void *s, ULONG which, ULONG index, uint64_t base, char *buf, ULONG buf_sz, ULONG *needed)
@@ -1149,7 +1155,7 @@ static WINAPI HRESULT ctl_IsPointer64Bit(void *s)
 {
     DebugClientObj *o = from_control(s);
     tt::ScopedLock l(o->lock);
-    if (!o->attached) return E_UNEXPECTED_;
+    if (!o->attached || (!o->self_target && !o->event_waited)) return E_UNEXPECTED_;
     return o->target_64bit ? S_OK : S_FALSE;
 }
 static WINAPI HRESULT ctl_GetExecutionStatus(void *s, ULONG *status)
@@ -1177,6 +1183,7 @@ static WINAPI HRESULT ctl_GetEngineOptions(void *s, ULONG *opts)
 }
 static WINAPI HRESULT ctl_AddEngineOptions(void *s, ULONG opts)
 {
+    if (opts & ~0x001FFFFFu) return E_INVALIDARG;
     DebugClientObj *o = from_control(s);
     tt::ScopedLock l(o->lock);
     o->engine_options |= opts;
@@ -1191,6 +1198,7 @@ static WINAPI HRESULT ctl_RemoveEngineOptions(void *s, ULONG opts)
 }
 static WINAPI HRESULT ctl_SetEngineOptions(void *s, ULONG opts)
 {
+    if (opts & ~0x001FFFFFu) return E_INVALIDARG;
     DebugClientObj *o = from_control(s);
     tt::ScopedLock l(o->lock);
     o->engine_options = opts;
@@ -1202,6 +1210,7 @@ static WINAPI HRESULT ctl_WaitForEvent(void *s, ULONG flags, ULONG timeout)
     DebugClientObj *o = from_control(s);
     tt::ScopedLock l(o->lock);
     if (!o->attached) return E_UNEXPECTED_;
+    o->event_waited = true;
     refresh_modules_locked(o);
     return S_OK;
 }

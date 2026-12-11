@@ -973,20 +973,21 @@ static WINAPI BOOL tt_QueryServiceStatus(HANDLE h, DWORD *st)
 {
     svc_handle s; view v;
     if (!service_of(h, s) || !view_of(s, v)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!st || !tt_mem_writable(st, 28)) { tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return FALSE; }
     if (!service_has(s, 4 /* SERVICE_QUERY_STATUS */)) return FALSE;
-    if (!st) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     fill_status(v.st, st);
     return TRUE;
 }
 static WINAPI BOOL tt_QueryServiceStatusEx(HANDLE h, int level, BYTE *buf, DWORD size, DWORD *need)
 {
+    if (level != 0 /* SC_STATUS_PROCESS_INFO */) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
+    if (!need || !tt_mem_writable(need, sizeof *need)) { tt_set_last_error(487 /* ERROR_INVALID_ADDRESS (bug: a NULL size pointer was taken) */); return FALSE; }
+    *need = 36;
+    if (!buf || size < 36) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    if (!tt_mem_writable(buf, 36)) { tt_set_last_error(487 /* ERROR_INVALID_ADDRESS */); return FALSE; }
     svc_handle s; view v;
     if (!service_of(h, s) || !view_of(s, v)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!service_has(s, 4 /* SERVICE_QUERY_STATUS */)) return FALSE;
-    if (level != 0 /* SC_STATUS_PROCESS_INFO */) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
-    if (!need) { tt_set_last_error(487 /* ERROR_INVALID_ADDRESS (bug: a NULL size pointer was taken) */); return FALSE; }
-    *need = 36;
-    if (!buf || size < 36) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
     DWORD *st = (DWORD *)buf;
     fill_status(v.st, st);
     st[7] = v.st.state == SVC_STOPPED ? 0 : v.st.pid; st[8] = 0;   /* dwProcessId, dwServiceFlags */
@@ -1483,8 +1484,21 @@ template <class C> static BOOL name_lookup(HANDLE scm, const C *raw_in, C *out, 
         return FALSE;
     }
     std::vector<C> o;   /* UTF-16, or the ANSI code page for the A call (bug: UTF-8 bytes widened one by one) */
-    if (sizeof(C) == 1) { std::string a = ua(r); o.assign(a.begin(), a.end()); }
-    else { tt::U16 w(r.c_str()); o.assign(w.c_str(), w.c_str() + tt_wcslen(w.c_str())); }
+    if constexpr (sizeof(C) == 1) {
+        std::string a = ua(r);
+        o.assign(a.begin(), a.end());
+        if (display) {
+            /* Windows GetServiceDisplayNameA reports needed size in UTF-16 bytes (2 * wlen) on
+             * insufficient buffer and leaves *len unchanged on success (advapi32:service). */
+            tt::U16 w(r.c_str());
+            DWORD wbytes = (DWORD)(tt_wcslen(w.c_str()) * 2);
+            if (!out || *len < o.size() + 1) { *len = wbytes; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+            memcpy(out, o.data(), o.size()); out[o.size()] = 0;
+            return TRUE;
+        }
+    } else {
+        tt::U16 w(r.c_str()); o.assign(w.c_str(), w.c_str() + tt_wcslen(w.c_str()));
+    }
     if (!out || *len < o.size() + 1) { *len = (DWORD)o.size(); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
     memcpy(out, o.data(), o.size() * sizeof(C)); out[o.size()] = 0;
     *len = (DWORD)o.size();

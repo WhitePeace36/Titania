@@ -31,6 +31,7 @@ namespace {
 
 enum : DWORD {
     NSI_ERR_SUCCESS          = 0,
+    NSI_ERR_FILE_NOT_FOUND   = 2,
     NSI_ERR_NOT_ENOUGH_MEM   = 8,
     NSI_ERR_OUTOFMEMORY      = 14,
     NSI_ERR_NOT_SUPPORTED    = 50,
@@ -661,7 +662,10 @@ void fill_ip_cmpt(int fam, NSI_IP_CMPT_RW *rw, NSI_IP_CMPT_DYN *dyn)
         std::vector<ifc> list = tt_net::interfaces();
         dyn->num_ifs = (UINT)list.size();
         for (const ifc &i : list) dyn->num_addrs += (UINT)(v6 ? i.v6.size() : i.v4.size());
-        dyn->num_routes = (UINT)tt_net::list_routes(fam).size();
+        UINT nroutes = 0;
+        for (const route_row &rr : tt_net::list_routes(fam))
+            for (const ifc &i : list) if (i.index == rr.oif) { nroutes++; break; }
+        dyn->num_routes = nroutes;
     }
 }
 
@@ -1058,7 +1062,7 @@ DWORD do_get_all(uint32_t mod, UINT table, const table_spec &sp,
         if (table == NSI_NDIS_IFINFO_TABLE) {
             ULONG64 luid = 0; memcpy(&luid, key, sizeof luid);
             const ifc *i = nullptr;
-            if (!tt_net::find_if(list, luid, 0, &i)) return NSI_ERR_NOT_FOUND;
+            if (!tt_net::find_if(list, luid, 0, &i)) return NSI_ERR_FILE_NOT_FOUND;
             NSI_NDIS_IFINFO_RW r; NSI_NDIS_IFINFO_DYN d; NSI_NDIS_IFINFO_STAT s;
             fill_ndis_ifinfo(*i, nullptr, rw_sz ? &r : nullptr, dyn_sz ? &d : nullptr, stat_sz ? &s : nullptr);
             if (rw_sz)   memcpy(rw_p, &r, rw_sz);
@@ -1069,7 +1073,7 @@ DWORD do_get_all(uint32_t mod, UINT table, const table_spec &sp,
         if (table == NSI_NDIS_INDEX_LUID_TABLE) {
             UINT idx = 0; memcpy(&idx, key, sizeof idx);
             const ifc *i = nullptr;
-            if (!idx || !tt_net::find_if(list, 0, idx, &i)) return NSI_ERR_NOT_FOUND;
+            if (!idx || !tt_net::find_if(list, 0, idx, &i)) return NSI_ERR_FILE_NOT_FOUND;
             if (stat_sz) { ULONG64 l = tt_net::luid_of(*i); memcpy(stat_p, &l, sizeof l); }
             return NSI_ERR_SUCCESS;
         }
@@ -1229,7 +1233,7 @@ DWORD do_get_param(uint32_t mod, UINT table, const table_spec &sp,
     if (param_type == NSI_PARAM_RW) {
         if (err == NSI_ERR_SUCCESS) {
             apply_active_rw_override(mod, table, key, key_sz, tmp.data(), full_sz, false);
-        } else if (err == NSI_ERR_NOT_FOUND &&
+        } else if ((err == NSI_ERR_NOT_FOUND || err == NSI_ERR_FILE_NOT_FOUND) &&
                    apply_active_rw_override(mod, table, key, key_sz, tmp.data(), full_sz, false) == RW_OV_APPLIED) {
             err = NSI_ERR_SUCCESS;
         }
@@ -1630,7 +1634,7 @@ static WINAPI DWORD tt_NsiGetAllParametersEx(NSI_GET_ALL_EX *params)
         if (apply_active_rw_override(mod, (UINT)params->table, params->key, params->key_size,
                                      params->rw_data, params->rw_size, true) == RW_OV_BAD_BUF)
             return NSI_ERR_INVALID_PARAM;
-    } else if (err == NSI_ERR_NOT_FOUND && params->rw_data && params->rw_size &&
+    } else if ((err == NSI_ERR_NOT_FOUND || err == NSI_ERR_FILE_NOT_FOUND) && params->rw_data && params->rw_size &&
                !params->dynamic_size && !params->static_size) {
         rw_override_res r = apply_active_rw_override(mod, (UINT)params->table, params->key, params->key_size,
                                                      params->rw_data, params->rw_size, true);
@@ -1671,7 +1675,7 @@ static WINAPI DWORD tt_NsiGetParameterEx(NSI_GET_PARAM_EX *params)
 
 static WINAPI DWORD tt_NsiGetParameter(
     DWORD unk, const NPI_MODULEID_ *module, DWORD table,
-    const void *key, DWORD key_size, ULONG_PTR param_type,
+    const void *key, DWORD key_size, DWORD param_type,
     void *data, DWORD data_size, DWORD data_offset)
 {
     if (!module) return NSI_ERR_INVALID_PARAM;
@@ -1694,6 +1698,8 @@ static WINAPI DWORD tt_NsiRequestChangeNotificationEx(NSI_REQ_NOTIF_EX *params)
     uint32_t mod = identify_module(params->module);
     table_spec sp;
     if (!mod || params->table > 0xFFFFFFFFu || !lookup_spec(mod, (UINT)params->table, &sp))
+        return NSI_ERR_INVALID_PARAM;
+    if (mod == tt_net::NSI_MOD_NDIS && params->table == NSI_NDIS_INDEX_LUID_TABLE)
         return NSI_ERR_INVALID_PARAM;
     return tt_net::nsi_request_change(mod, (uint32_t)params->table, params->ovr, params->handle);
 }
@@ -2066,7 +2072,7 @@ static WINAPI DWORD tt_NsiSetParameterEx(NSI_SET_PARAM_EX *params)
 
 static WINAPI DWORD tt_NsiSetParameter(
     DWORD store, DWORD action, const NPI_MODULEID_ *module, DWORD table,
-    const void *key, DWORD key_size, ULONG_PTR param_type,
+    const void *key, DWORD key_size, DWORD param_type,
     const void *data, DWORD data_size, DWORD data_offset)
 {
     NSI_SET_PARAM_EX p = {};
@@ -2185,7 +2191,7 @@ static bool winnsi_handle_ok(HANDLE h) { return !h || h == (HANDLE)WINNSI_LOCAL_
 static WINAPI DWORD tt_NsiRpcGetParameterEx(HANDLE h, NSI_GET_PARAM_EX *p)
 { return winnsi_handle_ok(h) ? tt_NsiGetParameterEx(p) : 6; }
 static WINAPI DWORD tt_NsiRpcGetParameter(HANDLE h, DWORD store, const NPI_MODULEID_ *m, DWORD t,
-    const void *k, DWORD ks, ULONG_PTR pt, void *d, DWORD ds, DWORD off)
+    const void *k, DWORD ks, DWORD pt, void *d, DWORD ds, DWORD off)
 { return winnsi_handle_ok(h) ? tt_NsiGetParameter(store, m, t, k, ks, pt, d, ds, off) : 6; }
 static WINAPI DWORD tt_NsiRpcGetAllParametersEx(HANDLE h, NSI_GET_ALL_EX *p)
 { return winnsi_handle_ok(h) ? tt_NsiGetAllParametersEx(p) : 6; }
@@ -2198,7 +2204,7 @@ static WINAPI DWORD tt_NsiRpcEnumerateObjectsAllParameters(HANDLE h, DWORD store
 static WINAPI DWORD tt_NsiRpcSetParameterEx(HANDLE h, NSI_SET_PARAM_EX *p)
 { return winnsi_handle_ok(h) ? tt_NsiSetParameterEx(p) : 6; }
 static WINAPI DWORD tt_NsiRpcSetParameter(HANDLE h, DWORD store, DWORD act, const NPI_MODULEID_ *m, DWORD t,
-    const void *k, DWORD ks, ULONG_PTR pt, const void *d, DWORD ds, DWORD off)
+    const void *k, DWORD ks, DWORD pt, const void *d, DWORD ds, DWORD off)
 { return winnsi_handle_ok(h) ? tt_NsiSetParameter(store, act, m, t, k, ks, pt, d, ds, off) : 6; }
 static WINAPI DWORD tt_NsiRpcSetAllParametersEx(HANDLE h, NSI_SET_ALL_EX *p)
 { return winnsi_handle_ok(h) ? tt_NsiSetAllParametersEx(p) : 6; }

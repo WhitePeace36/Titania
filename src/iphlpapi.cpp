@@ -1907,7 +1907,10 @@ static WINAPI DWORD tt_GetIpStatisticsEx(IPSTATS_ *st, ULONG family)
         st->OutNoRoutes = (DWORD)s["Ip.OutNoRoutes"]; st->ReasmTimeout = (DWORD)s["Ip.ReasmTimeout"]; st->ReasmReqds = (DWORD)s["Ip.ReasmReqds"];
         st->ReasmOks = (DWORD)s["Ip.ReasmOKs"]; st->ReasmFails = (DWORD)s["Ip.ReasmFails"]; st->FragOks = (DWORD)s["Ip.FragOKs"];
         st->FragFails = (DWORD)s["Ip.FragFails"]; st->FragCreates = (DWORD)s["Ip.FragCreates"];
-        st->NumRoutes = (DWORD)ipv4_routes().size();
+        DWORD nroutes = 0;
+        for (const route_row &rr : list_routes(AF_INET))
+            for (const ifc &i : list) if (i.index == rr.oif) { nroutes++; break; }
+        st->NumRoutes = nroutes;
     } else {
         st->Forwarding = proc_sys_uint("/proc/sys/net/ipv6/conf/%s/forwarding", "all", 0) ? 1 : 2;
         st->DefaultTTL = proc_sys_uint("/proc/sys/net/ipv6/conf/%s/hop_limit", "default", 64);

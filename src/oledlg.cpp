@@ -4,8 +4,11 @@
  * and clean Windows-parity parameter validation on both x86_64 and i386.
  */
 #include "titania.h"
+#include "com.h"
 #include <stdarg.h>
 #include <string.h>
+#include <string>
+#include <vector>
 
 namespace {
 
@@ -40,8 +43,6 @@ static WINAPI BOOL tt_OleUIAddVerbMenuW(void *lpOleObj, LPCWSTR lpszShortType, H
                                         UINT uPos, UINT uIDVerbMin, UINT uIDVerbMax,
                                         BOOL bAddConvert, UINT idConvert, HANDLE *lphMenu)
 {
-    (void)lpOleObj; (void)lpszShortType; (void)uPos; (void)uIDVerbMin; (void)uIDVerbMax;
-    (void)bAddConvert; (void)idConvert;
     if (lphMenu) {
         if (!tt_mem_writable(lphMenu, sizeof *lphMenu)) {
             tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -49,16 +50,137 @@ static WINAPI BOOL tt_OleUIAddVerbMenuW(void *lpOleObj, LPCWSTR lpszShortType, H
         }
         *lphMenu = NULL;
     }
-    if (!hMenu || !lpOleObj) return FALSE;
-    return FALSE;
+    if (!hMenu || !lphMenu) return FALSE;
+
+    typedef BOOL (WINAPI *del_menu_t)(HANDLE, UINT, UINT);
+    typedef BOOL (WINAPI *ins_menu_t)(HANDLE, UINT, UINT, UINT_PTR, LPCWSTR);
+    typedef HANDLE (WINAPI *create_popup_t)(void);
+    typedef BOOL (WINAPI *append_menu_t)(HANDLE, UINT, UINT_PTR, LPCWSTR);
+    typedef BOOL (WINAPI *destroy_menu_t)(HANDLE);
+    typedef void (WINAPI *co_free_t)(void *);
+    static void *s_del, *s_ins, *s_pop, *s_app, *s_dst, *s_free;
+    auto pDeleteMenu = (del_menu_t)tt_cached_builtin(&s_del, "user32", "DeleteMenu");
+    auto pInsertMenuW = (ins_menu_t)tt_cached_builtin(&s_ins, "user32", "InsertMenuW");
+    auto pCreatePopupMenu = (create_popup_t)tt_cached_builtin(&s_pop, "user32", "CreatePopupMenu");
+    auto pAppendMenuW = (append_menu_t)tt_cached_builtin(&s_app, "user32", "AppendMenuW");
+    auto pDestroyMenu = (destroy_menu_t)tt_cached_builtin(&s_dst, "user32", "DestroyMenu");
+    auto pCoTaskMemFree = (co_free_t)tt_cached_builtin(&s_free, "ole32", "CoTaskMemFree");
+    if (!pDeleteMenu || !pInsertMenuW) return FALSE;
+
+    pDeleteMenu(hMenu, uPos, 0x0400 /* MF_BYPOSITION */);
+
+    constexpr UINT MF_BYPOS_ = 0x0400, MF_STR_ = 0x0000, MF_GRAY_ = 0x0001, MF_POP_ = 0x0010, MF_SEP_ = 0x0800;
+    auto insert_disabled = [&](const std::u16string &label) -> BOOL {
+        pInsertMenuW(hMenu, uPos, MF_BYPOS_ | MF_STR_ | MF_GRAY_, (UINT_PTR)uIDVerbMin, (LPCWSTR)label.c_str());
+        return FALSE;
+    };
+
+    if (!lpOleObj || !tt_mem_readable(lpOleObj, sizeof(void *))) return insert_disabled(u"Object");
+    void **ovt = *(void ***)lpOleObj;
+    if (!ovt || !tt_mem_readable(ovt, 17 * sizeof(void *))) return insert_disabled(u"Object");
+
+    WCHAR *alloc_type = nullptr;
+    std::u16string short_type;
+    if (lpszShortType) {
+        size_t n = 0;
+        if (tt_safe_strnlen(lpszShortType, 2, 256, &n)) short_type.assign((const char16_t *)lpszShortType, n);
+    } else if (ovt[16]) {
+        typedef HRESULT (WINAPI *get_ut_t)(void *, DWORD, WCHAR **);
+        if (((get_ut_t)ovt[16])(lpOleObj, 2 /* USERCLASSTYPE_SHORT */, &alloc_type) == S_OK && alloc_type) {
+            size_t n = 0;
+            if (tt_safe_strnlen(alloc_type, 2, 256, &n)) short_type.assign((const char16_t *)alloc_type, n);
+        }
+    }
+    auto free_ut = [&]() { if (alloc_type && pCoTaskMemFree) pCoTaskMemFree(alloc_type); alloc_type = nullptr; };
+
+    void *enum_v = nullptr;
+    typedef HRESULT (WINAPI *enum_v_t)(void *, void **);
+    HRESULT hr = ovt[12] ? ((enum_v_t)ovt[12])(lpOleObj, &enum_v) : E_FAIL;
+    if (hr < 0 || !enum_v || !tt_mem_readable(enum_v, sizeof(void *))) {
+        std::u16string lbl = short_type.empty() ? std::u16string(u"Object") : (short_type + u" Object");
+        free_ut();
+        return insert_disabled(lbl);
+    }
+    void **evt = *(void ***)enum_v;
+    struct OLEVERB_ { LONG lVerb; WCHAR *lpszVerbName; DWORD fuFlags; DWORD grfAttribs; };
+    struct VerbEntry { LONG id; std::u16string name; DWORD flags; };
+    std::vector<VerbEntry> verbs;
+    if (evt && tt_mem_readable(evt, 4 * sizeof(void *))) {
+        if (evt[3]) {
+            typedef HRESULT (WINAPI *next_t)(void *, ULONG, OLEVERB_ *, ULONG *);
+            auto pNext = (next_t)evt[3];
+            for (int guard = 0; guard < 256; guard++) {
+                OLEVERB_ v{};
+                ULONG fetched = 0;
+                HRESULT nhr = pNext(enum_v, 1, &v, &fetched);
+                if (nhr != S_OK || fetched == 0) break;
+                if (v.lVerb >= 0 && (v.grfAttribs & 2u /* OLEVERBATTRIB_ONCONTAINERMENU */) && v.lpszVerbName) {
+                    size_t n = 0;
+                    if (tt_safe_strnlen(v.lpszVerbName, 2, 256, &n) && n > 0) {
+                        verbs.push_back({ v.lVerb, std::u16string((const char16_t *)v.lpszVerbName, n), v.fuFlags });
+                    }
+                }
+                if (v.lpszVerbName && pCoTaskMemFree) pCoTaskMemFree(v.lpszVerbName);
+            }
+        }
+        if (evt[2]) { typedef ULONG (WINAPI *rel_t)(void *); ((rel_t)evt[2])(enum_v); }
+    }
+
+    if (verbs.empty() && !bAddConvert) {
+        std::u16string lbl = short_type.empty() ? std::u16string(u"Object") : (short_type + u" Object");
+        free_ut();
+        return insert_disabled(lbl);
+    }
+    if (verbs.size() == 1 && !bAddConvert) {
+        std::u16string lbl = verbs[0].name;
+        if (!short_type.empty()) { lbl += u" "; lbl += short_type; }
+        lbl += u" Object";
+        UINT cmd = uIDVerbMin + (UINT)verbs[0].id;
+        if (uIDVerbMax && cmd > uIDVerbMax) cmd = uIDVerbMax;
+        pInsertMenuW(hMenu, uPos, MF_BYPOS_ | MF_STR_ | (verbs[0].flags & ~MF_POP_), (UINT_PTR)cmd, (LPCWSTR)lbl.c_str());
+        free_ut();
+        return TRUE;
+    }
+    HANDLE sub = pCreatePopupMenu ? pCreatePopupMenu() : NULL;
+    if (!sub || !pAppendMenuW) {
+        if (sub && pDestroyMenu) pDestroyMenu(sub);
+        free_ut();
+        return FALSE;
+    }
+    for (const auto &v : verbs) {
+        UINT cmd = uIDVerbMin + (UINT)v.id;
+        if (uIDVerbMax && cmd > uIDVerbMax) cmd = uIDVerbMax;
+        pAppendMenuW(sub, MF_STR_ | (v.flags & ~MF_POP_), (UINT_PTR)cmd, (LPCWSTR)v.name.c_str());
+    }
+    if (bAddConvert) {
+        if (!verbs.empty()) pAppendMenuW(sub, MF_SEP_, 0, NULL);
+        pAppendMenuW(sub, MF_STR_, (UINT_PTR)idConvert, (LPCWSTR)u"Convert...");
+    }
+    std::u16string lbl = short_type.empty() ? std::u16string(u"Object") : (short_type + u" Object");
+    pInsertMenuW(hMenu, uPos, MF_BYPOS_ | MF_POP_ | MF_STR_, (UINT_PTR)sub, (LPCWSTR)lbl.c_str());
+    *lphMenu = sub;
+    free_ut();
+    return TRUE;
 }
 
 static WINAPI BOOL tt_OleUIAddVerbMenuA(void *lpOleObj, LPCSTR lpszShortType, HANDLE hMenu,
                                         UINT uPos, UINT uIDVerbMin, UINT uIDVerbMax,
                                         BOOL bAddConvert, UINT idConvert, HANDLE *lphMenu)
 {
-    (void)lpszShortType;
-    return tt_OleUIAddVerbMenuW(lpOleObj, NULL, hMenu, uPos, uIDVerbMin, uIDVerbMax, bAddConvert, idConvert, lphMenu);
+    std::vector<WCHAR> wtype;
+    LPCWSTR wptr = NULL;
+    if (lpszShortType) {
+        size_t n = 0;
+        if (tt_safe_strnlen(lpszShortType, 1, 256, &n)) {
+            int wn = n ? tt_acp_to_utf16(lpszShortType, (int)n, NULL, 0) : 0;
+            if (wn >= 0) {
+                wtype.resize((size_t)wn + 1, 0);
+                if (wn > 0) tt_acp_to_utf16(lpszShortType, (int)n, wtype.data(), wn);
+                wptr = wtype.data();
+            }
+        }
+    }
+    return tt_OleUIAddVerbMenuW(lpOleObj, wptr, hMenu, uPos, uIDVerbMin, uIDVerbMax, bAddConvert, idConvert, lphMenu);
 }
 
 static WINAPI BOOL tt_OleUICanConvertOrActivateAs(const void *rClsid, BOOL fIsLinkedObject, WORD wFormat)

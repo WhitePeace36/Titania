@@ -722,7 +722,12 @@ struct EnumVariant final : tt::Com<EnumVariant, IEnumVARIANT_> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IEnumVARIANT_ }); }
     HRESULT WINAPI Next(ULONG n, VARIANT *v, ULONG *got) override
     {
-        if (!v) return E_POINTER;
+        if (at >= items.size()) { if (got) *got = 0; return n == 0 ? S_OK : S_FALSE; }
+        if (!v) {
+            ULONG adv = n < (ULONG)(items.size() - at) ? n : (ULONG)(items.size() - at);
+            at += adv;
+            return E_POINTER;
+        }
         ULONG k = 0;
         while (k < n && at < items.size()) { tt_VariantInit(&v[k]); v[k].vt = VT_DISPATCH; v[k].pdispVal = items[at++]; v[k].pdispVal->AddRef(); k++; }
         if (got) *got = k;
@@ -853,7 +858,7 @@ struct TaskSettings final : Part<TaskSettings, ITaskSettings_> {
     HRESULT WINAPI put_ExecutionTimeLimit(BSTR v) override { return ps("ExecutionTimeLimit", v); }
     HRESULT WINAPI get_Enabled(VARIANT_BOOL *v) override { return gb("Enabled", true, v); }
     HRESULT WINAPI put_Enabled(VARIANT_BOOL v) override { return pb("Enabled", v); }
-    HRESULT WINAPI get_DeleteExpiredTaskAfter(BSTR *v) override { HRESULT hr = gs("DeleteExpiredTaskAfter", v); if (!hr && !*v) *v = bstr(""); return hr; }
+    HRESULT WINAPI get_DeleteExpiredTaskAfter(BSTR *v) override { return gs("DeleteExpiredTaskAfter", v); }
     HRESULT WINAPI put_DeleteExpiredTaskAfter(BSTR v) override { return ps("DeleteExpiredTaskAfter", v); }
     HRESULT WINAPI get_Priority(INT *v) override { return gi("Priority", 7, v); }
     HRESULT WINAPI put_Priority(INT v) override { if (v < 0 || v > 10) return E_INVALIDARG; return pi("Priority", v); }
@@ -1791,8 +1796,7 @@ struct TaskFolder final : Disp<TaskFolder, ITaskFolder_> {
     HRESULT WINAPI DeleteTask(BSTR name, LONG flags) override
     {
         (void)flags;
-        if (!name) return E_INVALIDARG;
-        return delete_task(path(), u8(name));
+        return delete_task(path(), name ? u8(name) : "");
     }
     HRESULT register_tree(BSTR name, Node *task, LONG flags, const VARIANT &user, LONG logon, const VARIANT &sddl, IRegisteredTask_ **out);
     HRESULT WINAPI RegisterTask(BSTR name, BSTR xml, LONG flags, VARIANT user, VARIANT password, int logon, VARIANT sddl, IRegisteredTask_ **out) override
@@ -2143,7 +2147,11 @@ HRESULT ts::delete_task(const std::string &base, const std::string &name)
     if (p.empty()) return E_ACCESSDENIED_;
     bool dir; std::string h = host_path(p, &dir);
     if (h.empty()) return ERR_FILE_NOT_FOUND;
-    if (dir) return E_ACCESSDENIED_;
+    if (dir) {
+        std::vector<std::string> d, f;
+        list_dir(h, &d, &f);
+        return (!d.empty() || !f.empty()) ? ERR_DIR_NOT_EMPTY : E_ACCESSDENIED_;
+    }
     if (HRESULT hr = may_change(join_path(p))) return hr;
     if (unlink(h.c_str())) return TS_HR_WIN32(5);
     drop_state(join_path(p));

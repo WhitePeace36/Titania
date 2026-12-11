@@ -1647,6 +1647,7 @@ static WINAPI PDH_STATUS tt_PdhOpenQueryA(const char *src, DWORD_PTR user, void 
 static PDH_STATUS add_counter_impl(void *hq, const std::string &path_str, DWORD_PTR user, void **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return PDH_INVALID_ARGUMENT_;
+    *out = nullptr;
     tt::ScopedLock l(pdh_lock);
     query *q = as_query_locked(hq);
     if (!q) return PDH_INVALID_HANDLE_;
@@ -1668,6 +1669,19 @@ static PDH_STATUS add_counter_impl(void *hq, const std::string &path_str, DWORD_
     c->user_data = user;
     c->is_wildcard_inst = c->path.has_instance &&
         (c->path.instance.find('*') != std::string::npos || c->path.instance.find('?') != std::string::npos);
+    if (!c->is_wildcard_inst) {
+        inst_sample is;
+        if (c->path.has_instance) {
+            is.name = c->path.instance;
+            if (c->path.instance_index > 0) {
+                is.name += "#";
+                is.name += std::to_string(c->path.instance_index);
+            }
+        }
+        is.cur.CStatus = PDH_CSTATUS_VALID_DATA_;
+        is.cur.MultiCount = 1;
+        c->instances.push_back(std::move(is));
+    }
     q->counters.push_back(c);
     live_counters.insert(c);
     *out = c;
@@ -2207,7 +2221,7 @@ static WINAPI PDH_STATUS tt_PdhGetFormattedCounterValue(void *hc, DWORD fmt, DWO
     counter *c = as_counter_locked(hc);
     if (!c) return PDH_INVALID_HANDLE_;
     if (type) *type = c->desc->perf_type;
-    if (c->instances.empty() || c->instances[0].samples == 0) {
+    if (c->instances.empty()) {
         v->CStatus = (DWORD)PDH_CSTATUS_INVALID_DATA_;
         v->largeValue = 0;
         return PDH_INVALID_DATA_;
@@ -2225,7 +2239,7 @@ static WINAPI PDH_STATUS tt_PdhGetRawCounterValue(void *hc, DWORD *type, PDH_RAW
     counter *c = as_counter_locked(hc);
     if (!c) return PDH_INVALID_HANDLE_;
     if (type) *type = c->desc->perf_type;
-    if (c->instances.empty() || c->instances[0].samples == 0) {
+    if (c->instances.empty()) {
         memset(v, 0, sizeof(*v));
         v->CStatus = (DWORD)PDH_CSTATUS_INVALID_DATA_;
         return PDH_INVALID_DATA_;
@@ -2312,7 +2326,7 @@ template <class C>
 static PDH_STATUS get_formatted_array_impl(void *hc, DWORD fmt, DWORD *buf_sz, DWORD *item_cnt,
                                            PDH_FMT_COUNTERVALUE_ITEM_T<C> *items)
 {
-    if (!buf_sz || !item_cnt || !valid_fmt_type(fmt) ||
+    if (!hc || !buf_sz || !item_cnt || !valid_fmt_type(fmt) ||
         !tt_mem_writable(buf_sz, sizeof(DWORD)) || !tt_mem_writable(item_cnt, sizeof(DWORD)))
         return PDH_INVALID_ARGUMENT_;
     tt::ScopedLock l(pdh_lock);
@@ -2359,12 +2373,8 @@ static PDH_STATUS get_formatted_array_impl(void *hc, DWORD fmt, DWORD *buf_sz, D
             str_dst += (w.size() + 1) * sizeof(WCHAR);
         }
         const PDH_RAW_COUNTER_ *r2 = (is.samples >= 2) ? &is.prev : nullptr;
-        if (is.samples > 0 &&
-            compute_formatted_from_raw(c->desc, c->scale_factor, fmt, &is.cur, r2, &items[i].FmtValue) == PDH_CSTATUS_VALID_DATA_) {
+        if (compute_formatted_from_raw(c->desc, c->scale_factor, fmt, &is.cur, r2, &items[i].FmtValue) == PDH_CSTATUS_VALID_DATA_) {
             any_valid = true;
-        } else if (is.samples == 0) {
-            items[i].FmtValue.CStatus = (DWORD)PDH_CSTATUS_INVALID_DATA_;
-            items[i].FmtValue.largeValue = 0;
         }
     }
     *buf_sz = (DWORD)need;
@@ -2527,10 +2537,10 @@ static WINAPI PDH_STATUS tt_PdhGetCounterTimeBase(void *hc, LONGLONG *pTimeBase)
 
 static WINAPI PDH_STATUS tt_PdhSetCounterScaleFactor(void *hc, LONG lFactor)
 {
-    if (lFactor < PDH_MIN_SCALE_ || lFactor > PDH_MAX_SCALE_) return PDH_INVALID_ARGUMENT_;
     tt::ScopedLock l(pdh_lock);
     counter *c = as_counter_locked(hc);
     if (!c) return PDH_INVALID_HANDLE_;
+    if (lFactor < PDH_MIN_SCALE_ || lFactor > PDH_MAX_SCALE_) return PDH_INVALID_ARGUMENT_;
     c->scale_factor = lFactor;
     return PDH_CSTATUS_VALID_DATA_;
 }
