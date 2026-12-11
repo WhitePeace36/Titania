@@ -1548,6 +1548,34 @@ static void linger_nonblocking_close(void)
     else close_with_rst(c);
     closesocket(s);
 }
+/* H1: a blocking socket still lingers in its own closesocket (Windows: until the data is sent or the
+ * timeout), on its thread only: another socket works meanwhile, and the peer gets all data and the FIN */
+typedef struct { SOCKET s; int ret; } close_ctx;
+static DWORD WINAPI close_thread(void *a) { close_ctx *c = (close_ctx *)a; c->ret = closesocket(c->s); return 0; }
+static void linger_blocking_close(void)
+{
+    SOCKET c, s; tcp_pair(&c, &s);
+    long queued = fill_send(c);
+    CHECK(queued > 0);
+    set_blocking(c, TRUE);
+    struct linger lg = { 1, 1 };
+    CHECK(setsockopt(c, SOL_SOCKET, SO_LINGER, (char *)&lg, sizeof lg) == 0);
+    SOCKET bc, bs; tcp_pair(&bc, &bs);
+    close_ctx cc = { c, -2 };
+    HANDLE t = CreateThread(NULL, 0, close_thread, &cc, 0, NULL);
+    CHECK(WaitForSingleObject(t, 200) == WAIT_TIMEOUT);   /* lingering: the peer reads nothing yet */
+    DWORD t0 = GetTickCount();
+    char x = 0;
+    CHECK(send(bc, "x", 1, 0) == 1);
+    WSAPOLLFD p = { bs, POLLRDNORM, 0 };
+    CHECK(WSAPoll(&p, 1, 2000) == 1 && recv(bs, &x, 1, 0) == 1 && x == 'x');
+    CHECK(GetTickCount() - t0 < 500);
+    CHECK(drain_to_eof(s, 10000) == queued);
+    CHECK(WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
+    CHECK(cc.ret == 0);
+    CloseHandle(t);
+    closesocket(bc); closesocket(bs); closesocket(s);
+}
 /* H1: TransmitFile(TF_REUSE_SOCKET) finishes on the reactor thread; closing the old fd there with a
  * lingering connection still holding data stalled every overlapped socket of the process for the
  * linger time. Another socket's WSARecv completes at once meanwhile. */
@@ -1725,6 +1753,28 @@ static void socket_notifications(void)
     CHECK(GetTickCount() - t0 < 2000);
     CHECK(w2.ret == 0 && w2.got == 1 && w2.e[0].lpCompletionKey == 0x71 && (UINT32)w2.e[0].dwNumberOfBytesTransferred == SOCK_NOTIFY_EVENT_REMOVE);
     CloseHandle(t);
+    /* a one-shot on an unconnected socket (its host fd is always OUT|HUP, nothing Windows reports) stays
+     * quiet without spinning the reactor (bug: re-arming it each pass burnt a core), and fires once connected */
+    SOCKET f = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    FILETIME ft, k0, u0, k1, u1;
+    CHECK(GetProcessTimes(GetCurrentProcess(), &ft, &ft, &k0, &u0));
+    CHECK(psn_reg(port, f, (void *)0x81, SOCK_NOTIFY_REGISTER_EVENT_OUT | SOCK_NOTIFY_REGISTER_EVENT_HANGUP, SOCK_NOTIFY_OP_ENABLE, SOCK_NOTIFY_TRIGGER_ONESHOT | SOCK_NOTIFY_TRIGGER_LEVEL) == 0);
+    CHECK(psn_next(port, (void *)0x81, 300) == 0);
+    CHECK(GetProcessTimes(GetCurrentProcess(), &ft, &ft, &k1, &u1));
+    ULONGLONG cpu = (((ULONGLONG)k1.dwHighDateTime << 32 | k1.dwLowDateTime) - ((ULONGLONG)k0.dwHighDateTime << 32 | k0.dwLowDateTime)) +
+                    (((ULONGLONG)u1.dwHighDateTime << 32 | u1.dwLowDateTime) - ((ULONGLONG)u0.dwHighDateTime << 32 | u0.dwLowDateTime));
+    CHECK(cpu < 1000000);   /* under 100 ms of the 300 (a spin takes all of it) */
+    SOCKET l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in a = { 0 }; a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    int alen = sizeof a;
+    CHECK(!bind(l, (struct sockaddr *)&a, sizeof a) && !getsockname(l, (struct sockaddr *)&a, &alen) && !listen(l, 1));
+    CHECK(connect(f, (struct sockaddr *)&a, sizeof a) == 0);
+    CHECK(psn_next(port, (void *)0x81, 2000) & SOCK_NOTIFY_EVENT_OUT);
+    CHECK(psn_next(port, (void *)0x81, 200) == 0);
+    closesocket(l);
+    CHECK(psn_reg(port, f, NULL, 0, SOCK_NOTIFY_OP_REMOVE, 0) == 0);
+    CHECK(psn_next(port, (void *)0x81, 2000) == SOCK_NOTIFY_EVENT_REMOVE);
+    closesocket(f);
     /* misuse */
     OVERLAPPED_ENTRY e[2]; UINT32 got = 99;
     CHECK(pPSN(NULL, 0, NULL, 0, 1, e, &got) == ERROR_INVALID_HANDLE);
@@ -1749,6 +1799,7 @@ static void tcp_maxrt_default(void)
 static void freezes(void)
 {
     linger_nonblocking_close();
+    linger_blocking_close();
     linger_reuse_no_stall();
     half_closed_fd_write();
     close_cancel_race();

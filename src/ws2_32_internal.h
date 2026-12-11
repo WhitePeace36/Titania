@@ -147,7 +147,6 @@ struct alignas(64) tt_sock {
                                                 * calls CancelSynchronousIo ends (WSA_OPERATION_ABORTED); socket() makes overlapped ones */
     bool provider = false;                     /* made by Winsock (not adopted from a host fd): the last WSACleanup closes it */
     bool udp_connreset = true;                 /* SIO_UDP_CONNRESET */
-    bool maxrt_set = false;                    /* TCP_MAXRT/TCP_MAXRTMS set: getsockopt reports the host's TCP_USER_TIMEOUT, else none (tcp_defaults) */
     DWORD rcv_ms = 0, snd_ms = 0;
     uint64_t serial = 0;                       /* never the same for two sockets (qwave: a reused SOCKET value is another socket) */
 

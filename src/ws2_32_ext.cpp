@@ -875,14 +875,15 @@ constexpr uint32_t SN_IN = 0x01, SN_OUT = 0x02, SN_HANGUP = 0x04, SN_ERR = 0x40,
 
 /* Registrations are packets the reactor posts to the port (nt_fd: one epoll entry per registered socket),
  * so the wait is the port's: PostQueuedCompletionStatus wakes it and closing a socket posts its
- * SOCK_NOTIFY_EVENT_REMOVE (bug: a raw poll(-1) on pinned fds woke for neither). One-shot ones disarm
- * after a notification; persistent ones are edge-triggered.
+ * SOCK_NOTIFY_EVENT_REMOVE (bug: a raw poll(-1) on pinned fds woke for neither). All are edge-triggered;
+ * a one-shot leaves nt_fd once it notifies (no EPOLLONESHOT re-MOD: the kernel re-reports on every MOD,
+ * so an unconnected socket's constant OUT|HUP spun the reactor).
  * shortcut: persistent level registrations run edge-triggered too (level would re-post for as long as
  * the state holds); re-post after each dequeue if a program needs level semantics. */
 static uint32_t notify_events(const sock_notify *n)
 {
     return (n->filter & SN_IN ? (uint32_t)EPOLLIN : 0u) | (n->filter & SN_OUT ? (uint32_t)EPOLLOUT : 0u) |
-           (n->filter & SN_HANGUP ? (uint32_t)EPOLLRDHUP : 0u) | (n->trigger & SN_ONESHOT ? (uint32_t)EPOLLONESHOT : (uint32_t)EPOLLET);
+           (n->filter & SN_HANGUP ? (uint32_t)EPOLLRDHUP : 0u) | (uint32_t)EPOLLET;
 }
 /* s->m held: put the enabled registration on fd in nt_fd; 0 or the host error */
 int tt_ws2::notify_arm_locked(tt_sock *s, int fd)
@@ -933,10 +934,10 @@ void tt_ws2::notify_drain()
             if (ev) {
                 port = n->port; key = n->key;
                 __atomic_add_fetch(&port->refs, 1, __ATOMIC_ACQ_REL);
-                if (n->trigger & SN_ONESHOT) n->enabled = false;   /* (EPOLLONESHOT disarmed it) */
-            } else if (n->trigger & SN_ONESHOT) {
-                epoll_event a = {}; a.data.ptr = s; a.events = notify_events(n) | EPOLLET;
-                epoll_ctl(nt_fd, EPOLL_CTL_MOD, s->o->u.file.fd, &a);   /* nothing to report yet: wait for the next change, without spinning */
+                if (n->trigger & SN_ONESHOT) {
+                    n->enabled = false;
+                    epoll_event a = {}; epoll_ctl(nt_fd, EPOLL_CTL_DEL, s->o->u.file.fd, &a);
+                }
             }
         }
         pthread_mutex_unlock(&s->m);

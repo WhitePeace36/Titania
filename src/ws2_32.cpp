@@ -662,14 +662,14 @@ void tt_ws2::retire_fd_locked(tt_sock *s, int fd)
     __atomic_store_n(&s->nretired, (int)s->retired.size(), __ATOMIC_SEQ_CST);
     if (!__atomic_load_n(&s->inflight, __ATOMIC_SEQ_CST)) close_retired_locked(s);   /* the last sref dropped meanwhile */
 }
-/* a new TCP socket gives up about when Windows does: connect after 31 s (4 SYN retries; Windows ~21 s,
- * Linux 127 s) and unacknowledged data after 30 s (Windows' 5 retransmissions; Linux ~15 min), so a game
- * notices a dead server instead of hanging on its loading screen. TCP_MAXRT replaces the second. */
+/* a new TCP socket's connect gives up closer to Windows (~21 s) than Linux's default 6 SYN retries: 4 retries
+ * (the wall time also depends on the host's tcp_syn_linear_timeouts), so a game notices a dead server instead
+ * of hanging on its loading screen. No default TCP_USER_TIMEOUT: on Linux it also aborts a live peer's zero
+ * window and overrides the keepalive probe count, where Windows keeps such connections. */
 void tt_ws2::tcp_defaults(int fd)
 {
-    int syn = 4, ms = 30000;
+    int syn = 4;
     setsockopt(fd, IPPROTO_TCP, TCP_SYNCNT, &syn, sizeof syn);
-    setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &ms, sizeof ms);
 }
 /* TF_REUSE_SOCKET (s->m held): the socket starts over unconnected, for AcceptEx or ConnectEx */
 bool tt_ws2::reuse_locked(tt_sock *s)
@@ -678,7 +678,6 @@ bool tt_ws2::reuse_locked(tt_sock *s)
     if (nfd < 0) return false;
     if (s->family == AF_INET6) { int on = 1; setsockopt(nfd, IPPROTO_IPV6, IPV6_V6ONLY, &on, sizeof on); }
     if (s->type == SOCK_STREAM && s->proto == IPPROTO_TCP) tcp_defaults(nfd);
-    s->maxrt_set = false;
     int old = s->o->u.file.fd;
     if (s->in_epoll) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, old, &e); s->in_epoll = false; s->armed = 0; defer_release(s->o); }
     __atomic_store_n(&s->o->u.file.fd, nfd, __ATOMIC_SEQ_CST);
@@ -1107,7 +1106,13 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         s->accepted_ops.push_back(op);
         as->rq.push_back(op);
         __atomic_store_n(&as->rq_len, (uint32_t)as->rq.size(), __ATOMIC_RELEASE);
-        update_interest(as);
+        if (int err = update_interest(as)) {   /* nothing would wake the receive: complete with the error */
+            as->rq.pop_back(); s->accepted_ops.pop_back(); op->tracked = false;
+            __atomic_store_n(&as->rq_len, (uint32_t)as->rq.size(), __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&as->m);
+            *st = errno_status(err);
+            return 1;
+        }
         pthread_mutex_unlock(&as->m);
         return 2;
     }
@@ -2122,9 +2127,16 @@ int tt_ws2::connect_result_locked(tt_sock *s)
     else { s->state = ST_CONNECTED; s->connected_at = time(nullptr); }
     return err;
 }
+/* s->m held, s connects or listens: notify_drain drops an unconnected stream socket's readiness, so an
+ * edge that raced this change is lost; re-arming the edge-triggered registration reports it again */
+static void notify_leave_fresh_locked(tt_sock *s)
+{
+    if (s->state == ST_FRESH && s->notify && s->notify->enabled) notify_arm_locked(s, s->o->u.file.fd);
+}
 void tt_ws2::set_state(tt_sock *s, int state)
 {
     pthread_mutex_lock(&s->m);
+    if (state != ST_FRESH) notify_leave_fresh_locked(s);
     s->state = state;
     s->afd_mute = 0;
     if (state == ST_CONNECTED) s->connected_at = time(nullptr);
@@ -2136,6 +2148,7 @@ void tt_ws2::set_connected(tt_sock *s)
 {
     std::vector<afd_poll *> afd_done;
     pthread_mutex_lock(&s->m);
+    notify_leave_fresh_locked(s);
     s->state = ST_CONNECTED; s->connected_at = time(nullptr);
     s->afd_mute = 0;
     post_connected(s);

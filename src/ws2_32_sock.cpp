@@ -699,9 +699,7 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
            (bug: v * 1000 overflowed for v > 2147483 s and Linux failed with EINVAL). */
         uint64_t ms = v == -1 || (opt == 14 && v == 0xFFFF) ? 0 : (uint64_t)(DWORD)v * (opt == 5 ? 1000 : 1);
         int hms = ms > INT_MAX ? INT_MAX : (int)ms;
-        if (sso(s, IPPROTO_TCP, TCP_USER_TIMEOUT, &hms, sizeof hms)) return SOCKET_ERROR;
-        r.s->maxrt_set = true;
-        return 0;
+        return sso(s, IPPROTO_TCP, TCP_USER_TIMEOUT, &hms, sizeof hms);
     }
     case 8: set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR;
     }
@@ -879,7 +877,7 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
     }
     if (level == IPPROTO_TCP) switch (opt) {
     case 3: case 17: if (host_int(IPPROTO_TCP, ho, &v)) return SOCKET_ERROR; return put_dword_zlen((DWORD)v);
-    case 5: case 14: if (host_int(IPPROTO_TCP, TCP_USER_TIMEOUT, &v)) return SOCKET_ERROR; if (!r.s->maxrt_set) v = 0; return put_dword(opt == 5 ? (v ? (DWORD)(v / 1000) : 0xFFFFFFFF) : (v ? (DWORD)v : 0xFFFF));
+    case 5: case 14: if (host_int(IPPROTO_TCP, TCP_USER_TIMEOUT, &v)) return SOCKET_ERROR; return put_dword(opt == 5 ? (v ? (DWORD)(v / 1000) : 0xFFFFFFFF) : (v ? (DWORD)v : 0xFFFF));
     case 8: { int m = 0; if (ioctl(s, SIOCATMARK, &m)) return fail(); return put_dword(m ? 1 : 0); }
     }
     if (level == IPPROTO_UDP) {
