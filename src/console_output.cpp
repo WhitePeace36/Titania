@@ -56,6 +56,7 @@ struct Buffer {
     DWORD colors[16];
     int fd = -1;        /* the terminal it is drawn on while active */
     bool primary = false;
+    int refs = 1;       /* handle references under console lock */
     void resize(int nw, int nh)
     {
         std::vector<Cell> n((size_t)nw * nh, Cell{ ' ', attr });
@@ -278,7 +279,12 @@ void destroy(void *p)
 {
     tt::ScopedLock l(lock);
     Buffer *b = (Buffer *)p;
-    if (active == b && primary_buf) { active = primary_buf; show_primary(primary_buf); }
+    if (--b->refs > 0) return;
+    if (b->primary) return;
+    if (active == b) {
+        active = primary_buf;
+        if (primary_buf) show_primary(primary_buf);
+    }
     delete b;
 }
 
@@ -761,6 +767,27 @@ static WINAPI DWORD tt_GetConsoleTitleW(WCHAR *b, DWORD n) { tt::ScopedLock l(lo
 static WINAPI DWORD tt_GetConsoleTitleA(char *b, DWORD n) { tt::ScopedLock l(lock); init_title(); return get_title(title, b, n, false); }
 static WINAPI DWORD tt_GetConsoleOriginalTitleW(WCHAR *b, DWORD n) { tt::ScopedLock l(lock); init_title(); return get_title(original_title, b, n, true); }
 static WINAPI DWORD tt_GetConsoleOriginalTitleA(char *b, DWORD n) { tt::ScopedLock l(lock); init_title(); return get_title(original_title, b, n, false); }
+
+/* CONOUT$: return a handle to the active console screen buffer when one exists (even if stdout is a pipe) */
+HANDLE tt_console_open_conout(void)
+{
+    tt::ScopedLock l(lock);
+    if (active) {
+        active->refs++;
+        tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+        o->u.custom.data = active;
+        o->u.custom.destroy = destroy;
+        o->u.custom.kind = CSB_KIND;
+        HANDLE h = tt_handle_alloc(o);
+        if (!h) {
+            tt_object_release(o);
+            tt_set_last_error(ERROR_TOO_MANY_OPEN_FILES);
+            return INVALID_HANDLE_VALUE;
+        }
+        return h;
+    }
+    return tt_std_handle(1);
+}
 
 /* the output mode lives in the buffer (processed output and wrapping change how text lands) */
 bool tt_console_buffer_mode(HANDLE h, DWORD *get_mode, const DWORD *set_mode)

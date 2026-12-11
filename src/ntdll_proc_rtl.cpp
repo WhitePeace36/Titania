@@ -1947,3 +1947,10 @@ TT_EXPORTS("ntdll", ntdll_proc_rtl,
     TT_X(RtlpWow64CtxFromAmd64), TT_X(RtlpWow64GetContextOnAmd64), TT_X(RtlpWow64SetContextOnAmd64),
     TT_X(ExpInterlockedPopEntrySListEnd), TT_X(ExpInterlockedPopEntrySListFault),
     TT_X(ExpInterlockedPopEntrySListResume), TT_X(__misaligned_access))
+
+static CDECL int *ntdll_errno(void)
+{
+    extern int *tt_tls_ntdll_errno_ptr(void);
+    return tt_tls_ntdll_errno_ptr();
+}
+TT_EXPORTS("ntdll", ntdll_proc_rtl_errno, { "_errno", (void *)ntdll_errno })

@@ -158,8 +158,10 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     if (int kind = tt_path_device(wpath, dev + 4)) {
         const char *d = dev + 4;
         if (kind == TT_PATH_DEVICE_NODIR) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
-        if (!strcasecmp(d, "CONOUT$") || (!strcasecmp(d, "CON") && (acc & (GENERIC_WRITE | 2 /* FILE_WRITE_DATA */ | FILE_APPEND_DATA)) && !(acc & (GENERIC_READ | 1 /* FILE_READ_DATA */))))
-            return tt_std_handle(1);
+        if (!strcasecmp(d, "CONOUT$") || (!strcasecmp(d, "CON") && (acc & (GENERIC_WRITE | 2 /* FILE_WRITE_DATA */ | FILE_APPEND_DATA)) && !(acc & (GENERIC_READ | 1 /* FILE_READ_DATA */)))) {
+            extern HANDLE tt_console_open_conout(void);
+            return tt_console_open_conout();
+        }
         if (!strcasecmp(d, "CONIN$") || !strcasecmp(d, "CON")) return tt_std_handle(0);
         if (!strcasecmp(d, "NUL")) wpath = "\\\\.\\NUL";
         else if (strncasecmp(d, "COM", 3)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return INVALID_HANDLE_VALUE; }   /* AUX, PRN, LPTn: no such port */

@@ -4338,6 +4338,18 @@ static void tls_peb_bit(DWORD i, bool set)
     if (i >= TLS_MINIMUM_AVAILABLE) i -= TLS_MINIMUM_AVAILABLE;
     if (set) bits[i / 32] |= 1u << (i % 32); else bits[i / 32] &= ~(1u << (i % 32));
 }
+/* ntdll!_errno lives in TLS slot 16 on Windows; reserved eagerly when PEB is initialized */
+void tt_tls_init_peb(void)
+{
+    pthread_mutex_lock(&tls_lock);
+    tls_used[16] = 1;
+    tls_peb_bit(16, true);
+    pthread_mutex_unlock(&tls_lock);
+}
+int *tt_tls_ntdll_errno_ptr(void)
+{
+    return (int *)&((void **)(tt_teb() + TEB_TlsSlots))[16];
+}
 static WINAPI DWORD tt_TlsAlloc(void)
 {
     pthread_mutex_lock(&tls_lock);
@@ -4363,7 +4375,7 @@ static WINAPI DWORD tt_TlsAlloc(void)
 static WINAPI BOOL tt_TlsFree(DWORD i)
 {
     pthread_mutex_lock(&tls_lock);
-    bool ok = i < sizeof tls_used && tls_used[i];
+    bool ok = i < sizeof tls_used && i != 16 && tls_used[i];
     if (ok) { tls_used[i] = 0; tls_peb_bit(i, false); }
     pthread_mutex_unlock(&tls_lock);
     if (!ok) tt_set_last_error(ERROR_INVALID_PARAMETER);

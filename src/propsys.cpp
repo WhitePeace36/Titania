@@ -54,6 +54,12 @@ struct INamedPropertyStore_ : tt::IUnknown {
     virtual HRESULT WINAPI GetNameAt(DWORD iProp, WCHAR **pbstrName) = 0;
 };
 
+struct IPersistSerializedPropStorage_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetFlags(DWORD flags) = 0;
+    virtual HRESULT WINAPI SetPropertyStorage(const void *psps, DWORD cb) = 0;
+    virtual HRESULT WINAPI GetPropertyStorage(void **ppsps, DWORD *pcb) = 0;
+};
+
 struct IClassFactory_ps : tt::IUnknown {
     virtual HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID *riid, void **out) = 0;
     virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
@@ -643,9 +649,21 @@ const SysProp *find_sys_prop_by_name(const WCHAR *name)
 pthread_mutex_t schema_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<std::u16string> registered_schemas;
 
-/* ---- In-memory property store (IPropertyStore + IPropertyStoreCache + INamedPropertyStore) */
+/* ---- In-memory property store (IPropertyStore + IPropertyStoreCache + INamedPropertyStore + IPersistSerializedPropStorage) */
+
+const GUID IID_IPersistSerializedPropStorage_ = { 0xE318AD57, 0x0AA0, 0x450F, { 0xAC, 0xA5, 0x6F, 0xAB, 0x71, 0x03, 0xD9, 0x17 } };
 
 class MemoryPropertyStore;
+struct SerializedStoreTearOff final : IPersistSerializedPropStorage_ {
+    MemoryPropertyStore *owner;
+    explicit SerializedStoreTearOff(MemoryPropertyStore *o) : owner(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI SetFlags(DWORD flags) override;
+    HRESULT WINAPI SetPropertyStorage(const void *psps, DWORD cb) override;
+    HRESULT WINAPI GetPropertyStorage(void **ppsps, DWORD *pcb) override;
+};
 struct NamedStoreTearOff final : INamedPropertyStore_ {
     MemoryPropertyStore *owner;
     explicit NamedStoreTearOff(MemoryPropertyStore *o) : owner(o) {}
@@ -672,6 +690,8 @@ class MemoryPropertyStore final : public IPropertyStoreCache_ {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<Entry> items_;
     std::vector<NamedEntry> named_;
+    DWORD persist_flags_ = 0;
+    SerializedStoreTearOff serialized_iface_{ this };
     NamedStoreTearOff named_iface_{ this };
 
     ~MemoryPropertyStore()
@@ -698,7 +718,12 @@ public:
     {
         if (!out) return E_POINTER_;
         GUID g = read_guid(&iid);
-        if (g == IID_IUnknown || g == IID_IPropertyStore_ || g == IID_IPropertyStoreCache_) {
+        if (g == IID_IUnknown || g == IID_IPersistSerializedPropStorage_) {
+            *out = static_cast<IPersistSerializedPropStorage_ *>(&serialized_iface_);
+            AddRef();
+            return S_OK;
+        }
+        if (g == IID_IPropertyStore_ || g == IID_IPropertyStoreCache_) {
             *out = static_cast<IPropertyStoreCache_ *>(this);
             AddRef();
             return S_OK;
@@ -949,7 +974,52 @@ public:
         pthread_mutex_unlock(&lock_);
         return hr;
     }
+    HRESULT set_persist_flags(DWORD flags)
+    {
+        if (flags & ~3u) return E_INVALIDARG_;
+        pthread_mutex_lock(&lock_);
+        persist_flags_ = flags;
+        pthread_mutex_unlock(&lock_);
+        return S_OK;
+    }
+
+    HRESULT set_property_storage(const void *psps, DWORD cb)
+    {
+        if (!psps && cb > 0) return E_POINTER_;
+        if (cb == 0) {
+            std::vector<Entry> old_items;
+            std::vector<NamedEntry> old_named;
+            pthread_mutex_lock(&lock_);
+            old_items.swap(items_);
+            old_named.swap(named_);
+            pthread_mutex_unlock(&lock_);
+            for (auto &e : old_items) pv_clear(&e.val);
+            for (auto &n : old_named) pv_clear(&n.val);
+            return S_OK;
+        }
+        if (!tt_mem_readable(psps, cb)) return E_POINTER_;
+        return E_INVALIDARG_;
+    }
+
+    HRESULT get_property_storage(void **ppsps, DWORD *pcb)
+    {
+        if (!ppsps || !pcb) return E_POINTER_;
+        if (!tt_mem_writable(ppsps, sizeof(*ppsps)) || !tt_mem_writable(pcb, sizeof(*pcb))) return E_POINTER_;
+        *ppsps = nullptr;
+        *pcb = 0;
+        pthread_mutex_lock(&lock_);
+        bool empty = items_.empty() && named_.empty();
+        pthread_mutex_unlock(&lock_);
+        return empty ? S_OK : (HRESULT)0x80004001 /* E_NOTIMPL */;
+    }
 };
+
+HRESULT WINAPI SerializedStoreTearOff::QueryInterface(const GUID &iid, void **out) { return owner->QueryInterface(iid, out); }
+ULONG WINAPI SerializedStoreTearOff::AddRef() { return owner->AddRef(); }
+ULONG WINAPI SerializedStoreTearOff::Release() { return owner->Release(); }
+HRESULT WINAPI SerializedStoreTearOff::SetFlags(DWORD flags) { return owner->set_persist_flags(flags); }
+HRESULT WINAPI SerializedStoreTearOff::SetPropertyStorage(const void *psps, DWORD cb) { return owner->set_property_storage(psps, cb); }
+HRESULT WINAPI SerializedStoreTearOff::GetPropertyStorage(void **ppsps, DWORD *pcb) { return owner->get_property_storage(ppsps, pcb); }
 
 HRESULT WINAPI NamedStoreTearOff::QueryInterface(const GUID &iid, void **out) { return owner->QueryInterface(iid, out); }
 ULONG WINAPI NamedStoreTearOff::AddRef() { return owner->AddRef(); }
@@ -1269,10 +1339,9 @@ static WINAPI HRESULT tt_InitPropVariantFromStringVector(const WCHAR *const *str
     write_pv(ppropvar, pv);
     if (count > 0 && !strs) return E_INVALIDARG_;
     if (count > (SIZE_MAX / sizeof(WCHAR *))) return E_OUTOFMEMORY_;
-    WCHAR **elems = nullptr;
+    WCHAR **elems = (WCHAR **)co_alloc((size_t)count * sizeof(WCHAR *));
+    if (!elems) return E_OUTOFMEMORY_;
     if (count > 0) {
-        elems = (WCHAR **)co_alloc((size_t)count * sizeof(WCHAR *));
-        if (!elems) return E_OUTOFMEMORY_;
         memset(elems, 0, (size_t)count * sizeof(WCHAR *));
         for (ULONG i = 0; i < count; i++) {
             const WCHAR *s = strs[i] ? strs[i] : (const WCHAR *)u"";
@@ -1668,8 +1737,9 @@ static WINAPI HRESULT tt_PropVariantToGUID(const PROPVARIANT *ppropvar, GUID *gu
 
 static WINAPI HRESULT tt_PropVariantToString(const PROPVARIANT *ppropvar, WCHAR *psz, UINT cch)
 {
-    if (!psz || !cch) return E_INVALIDARG_;
-    psz[0] = 0;
+    if (!psz) return E_INVALIDARG_;
+    if (tt_mem_writable(psz, sizeof(WCHAR))) psz[0] = 0;
+    if (!cch) return E_INVALIDARG_;
     if (!ppropvar) return E_INVALIDARG_;
     PV v = read_pv(ppropvar);
     if (v.vt == VT_EMPTY || v.vt == VT_NULL) return S_OK;
@@ -2112,9 +2182,11 @@ static WINAPI HRESULT tt_PropVariantToVariant(const PROPVARIANT *pPropVar, void 
         memcpy(pVar, &out, sizeof out);
         return S_OK;
     }
-    case VT_CLSID:
+    case VT_CLSID: {
         if (!v.puuid) return E_INVALIDARG_;
-        return tt_InitVariantFromGUIDAsString(v.puuid, pVar);
+        HRESULT hr = tt_InitVariantFromGUIDAsString(v.puuid, pVar);
+        return hr == S_OK ? (HRESULT)39 : hr;
+    }
     case VT_FILETIME_: {
         FILETIME_ps ft = {};
         memcpy(&ft, &v.uhVal, sizeof ft);
@@ -2231,6 +2303,11 @@ static WINAPI HRESULT tt_VariantToPropVariant(const void *pVar, PROPVARIANT *pPr
     VAR src = read_var(pVar);
     VAR ind = {};
     bool owns_ind = false;
+    if (src.vt == 0xFFFF /* VT_ILLEGAL */) {
+        PV empty = {};
+        write_pv(pPropVar, empty);
+        return (HRESULT)0x80028CA0; /* TYPE_E_TYPEMISMATCH */
+    }
     if (src.vt & VT_BYREF) {
         HRESULT hr = var_copy_ind(&ind, pVar);
         if (hr < 0) { PV empty = {}; write_pv(pPropVar, empty); return hr; }
@@ -2583,8 +2660,9 @@ static WINAPI HRESULT tt_VariantToGUID(const void *pvar, GUID *pguid)
 
 static WINAPI HRESULT tt_VariantToString(const void *pvar, WCHAR *pszBuf, UINT cchBuf)
 {
-    if (!pszBuf || !cchBuf) return E_INVALIDARG_;
-    pszBuf[0] = 0;
+    if (!pszBuf) return E_INVALIDARG_;
+    if (tt_mem_writable(pszBuf, sizeof(WCHAR))) pszBuf[0] = 0;
+    if (!cchBuf) return E_INVALIDARG_;
     if (!pvar) return E_INVALIDARG_;
     PROPVARIANT pv = {};
     HRESULT hr = tt_VariantToPropVariant(pvar, &pv);
@@ -3198,7 +3276,8 @@ static WINAPI HRESULT tt_PSCreatePropertyStoreFromObject(tt::IUnknown *punk, DWO
 {
     if (!ppv) return E_POINTER_;
     *ppv = nullptr;
-    if (!punk || !riid) return E_INVALIDARG_;
+    if (!punk) return E_POINTER_;
+    if (!riid) return E_INVALIDARG_;
     GUID target = read_guid(riid);
 
     /* If punk already implements IPropertyStore (or caller directly asks for IPropertyStoreCache /
@@ -3258,7 +3337,17 @@ static WINAPI HRESULT tt_PSGetPropertyDescriptionListFromString(const WCHAR *psz
 
 static WINAPI HRESULT tt_PSRegisterPropertySchema(const WCHAR *pszPath) { return register_schema_impl(pszPath); }
 static WINAPI HRESULT tt_PSUnregisterPropertySchema(const WCHAR *pszPath) { return unregister_schema_impl(pszPath); }
-static WINAPI HRESULT tt_PSRefreshPropertySchema() { return S_OK; }
+static WINAPI HRESULT tt_PSRefreshPropertySchema()
+{
+    typedef HRESULT (WINAPI *cgat_t)(int *, int *);
+    static cgat_t fn = lookup_api<cgat_t>("ole32", "CoGetApartmentType");
+    if (fn) {
+        int apt = 0, qual = 0;
+        if (fn(&apt, &qual) == (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */)
+            return (HRESULT)0x800401F0;
+    }
+    return S_OK;
+}
 
 /* ==================================================================
  * Extended propsys.dll helpers (Topic 468): Clear*, Init*Vector/Array,

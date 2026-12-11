@@ -710,7 +710,7 @@ static void test_propsys_topic408(void)
     IPropertyStore *mem = NULL, *from_obj = NULL;
     CHECK(PSCreateMemoryPropertyStore(&IID_IPropertyStore, (void **)&mem) == S_OK && mem);
     CHECK(pCreateFromObj((IUnknown *)mem, STGM_READWRITE, &IID_IPropertyStore, NULL) == E_POINTER);
-    CHECK(pCreateFromObj(NULL, STGM_READWRITE, &IID_IPropertyStore, (void **)&from_obj) == E_INVALIDARG);
+    CHECK(pCreateFromObj(NULL, STGM_READWRITE, &IID_IPropertyStore, (void **)&from_obj) == E_POINTER);
     CHECK(pCreateFromObj((IUnknown *)mem, STGM_READWRITE, &IID_IPropertyStore, (void **)&from_obj) == S_OK && from_obj == mem);
     IPropertyStore_Release(from_obj);
     IPropertyStore_Release(mem);
@@ -856,7 +856,10 @@ static void test_propsys_topic408(void)
     CHECK(pRegSchema(L"C:\\test.propdesc") == S_OK);
     CHECK(pUnregSchema(NULL) == E_INVALIDARG);
     CHECK(pUnregSchema(L"C:\\test.propdesc") == S_OK);
+    CHECK(pRefreshSchema() == CO_E_NOTINITIALIZED);
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     CHECK(pRefreshSchema() == S_OK);
+    CoUninitialize();
 }
 
 /* ---- Topic 408: oleacc.dll tests */

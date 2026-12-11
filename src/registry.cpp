@@ -1997,7 +1997,10 @@ void seed_defaults()
     }
     walk(m, u"Software\\Classes\\CLSID", true);
     walk(m, u"Software\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\009", true);
+    walk(m, u"Software\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\CurrentLanguage", true);
+    walk(m, u"Software\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug", true);
     walk(m, u"Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\009", true);
+    walk(m, u"Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\CurrentLanguage", true);
     walk(cs001, u"Control\\Session Manager\\Environment", true);
     walk(cs001, u"Hardware Profiles\\Current\\Software", true);   /* HKEY_CURRENT_CONFIG */
     /* FIPS mode off, as BCryptGetFipsAlgorithmMode reports (Vista+ location) */
@@ -2958,14 +2961,22 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
     if (!r) r = grant(k, created, &g);
     if (r) { *out = nullptr; return r; }
     if (disp) *disp = created ? 1 /* REG_CREATED_NEW_KEY */ : 2 /* REG_OPENED_EXISTING_KEY */;
-    if (!create && !(opt & REG_OPTION_OPEN_LINK) && k->hive == 0 && k->name == u"009") {
-        int hive = 0; u16 path;
-        if (key_path(k, &hive, &path) && hive == 0) {
-            u16 lp = lower(path);
-            if (lp == u"software\\microsoft\\windows nt\\currentversion\\perflib\\009" ||
-                lp == u"software\\wow6432node\\microsoft\\windows nt\\currentversion\\perflib\\009") {
-                *out = (HANDLE)(LONG_PTR)(LONG)0x80000050u /* HKEY_PERFORMANCE_TEXT */;
-                return ERROR_SUCCESS;
+    if (!create && !(opt & REG_OPTION_OPEN_LINK) && k->hive == 0) {
+        u16 ln = lower(k->name);
+        if (ln == u"009" || ln == u"currentlanguage") {
+            int hive = 0; u16 path;
+            if (key_path(k, &hive, &path) && hive == 0) {
+                u16 lp = lower(path);
+                if (lp == u"software\\microsoft\\windows nt\\currentversion\\perflib\\009" ||
+                    lp == u"software\\wow6432node\\microsoft\\windows nt\\currentversion\\perflib\\009") {
+                    *out = (HANDLE)(LONG_PTR)(LONG)0x80000050u /* HKEY_PERFORMANCE_TEXT */;
+                    return ERROR_SUCCESS;
+                }
+                if (lp == u"software\\microsoft\\windows nt\\currentversion\\perflib\\currentlanguage" ||
+                    lp == u"software\\wow6432node\\microsoft\\windows nt\\currentversion\\perflib\\currentlanguage") {
+                    *out = (HANDLE)(LONG_PTR)(LONG)0x80000060u /* HKEY_PERFORMANCE_NLSTEXT */;
+                    return ERROR_SUCCESS;
+                }
             }
         }
     }
@@ -3196,7 +3207,8 @@ LONG query_performance(const char16_t *name, DWORD *type, BYTE *data, DWORD *len
 LONG query_value(HANDLE h, const char16_t *name, DWORD *type, BYTE *data, DWORD *len, bool ansi)
 {
     if (is_performance(h)) {
-        if ((ULONG_PTR)predefined(h) == 0x80000050u) {
+        ULONG_PTR ph = (ULONG_PTR)predefined(h);
+        if (ph == 0x80000050u || ph == 0x80000060u) {
             tt::ScopedLock l(reg.lock);
             Key *k = nullptr; bool cr_unused = false;
             if (find_key(&reg.machine, u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\009", 0, false, 0, &k, &cr_unused, false) == ERROR_SUCCESS && k) {

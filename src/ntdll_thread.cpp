@@ -677,17 +677,15 @@ static WINAPI NTSTATUS tt_NtQueueApcThread(HANDLE h, void *fn, ULONG_PTR a1, ULO
 {
     return queue_apc_with_reserve(h, nullptr, fn, a1, a2, a3);
 }
-/* reserve: a UserApc reserve object or, in Ex on Windows 11, QUEUE_USER_APC_FLAGS (special APCs are
- * not available: they would interrupt the thread anywhere) */
+/* reserve: a UserApc reserve object or, in Ex on Windows 10 1809+, QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC (1) */
 static WINAPI NTSTATUS tt_NtQueueApcThreadEx(HANDLE h, HANDLE reserve, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
 {
-    if ((ULONG_PTR)reserve == 1) return ST_NOT_SUPPORTED;
+    if ((ULONG_PTR)reserve == 1) return queue_apc_with_reserve(h, nullptr, fn, a1, a2, a3);
     return queue_apc_with_reserve(h, reserve, fn, a1, a2, a3);
 }
 static WINAPI NTSTATUS tt_NtQueueApcThreadEx2(HANDLE h, HANDLE reserve, ULONG flags, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
 {
-    if (flags & 1) return ST_NOT_SUPPORTED;
-    if (flags) return ST_INVALID_PARAMETER;
+    if (flags & ~1u) return ST_INVALID_PARAMETER;
     return queue_apc_with_reserve(h, reserve, fn, a1, a2, a3);
 }
 /* delivers the calling thread's queued APCs and consumes its user-mode alert flag */

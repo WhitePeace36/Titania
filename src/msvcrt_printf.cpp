@@ -137,7 +137,7 @@ template <class C> const C *parse_spec(const C *p, spec &s, uint64_t o, bool &ok
     for (;;) {
         C c = *p;
         if (c == 'h') { if (s.h && !(o & O_MSVCRT_DLL)) s.hh = true; s.h = true; p++; }
-        else if (c == 'l') { if (s.l) { s.ll = true; s.isize = 8; } s.l = true; p++; }
+        else if (c == 'l') { if (s.l) { s.ll = true; s.isize = 8; s.l = false; } else { s.l = true; } p++; }
         else if (c == 'L') { p++; }                                     /* long double is double */
         else if (c == 'w') { s.w = true; p++; }
         else if (c == 'j') { s.isize = 8; p++; }

@@ -311,6 +311,7 @@ static void peb_init(void)
     bm[1] = { TLS_EXPANSION_SLOTS, (ULONG *)(tt_peb + PEB_TlsExpansionBitmapBits) };
     *(void **)(tt_peb + PEB_TlsBitmap) = &bm[0];
     *(void **)(tt_peb + PEB_TlsExpansionBitmap) = &bm[1];
+    { extern void tt_tls_init_peb(void); tt_tls_init_peb(); }
     tt_loader_publish_lock();
     tt_apiset_map_init();
     *(void **)(tt_peb + PEB_GdiSharedHandleTable) = tt_gdi_shared_table_init();

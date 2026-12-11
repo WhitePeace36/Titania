@@ -891,10 +891,10 @@ static void test_nt_threads(void)
     CHECK(pNtTestAlert() == 0 && apc_ran == 1 && apc_args[0] == 1 && apc_args[1] == 2 && apc_args[2] == 3);
     CHECK(pNtQueueApcThreadEx(GetCurrentThread(), NULL, apc3, 4, 5, 6) == 0 && SleepEx(0, TRUE) == WAIT_IO_COMPLETION && apc_args[2] == 6);
     CHECK(pNtQueueApcThread(GetCurrentThread(), NULL, 0, 0, 0) == (NTSTATUS_)0xC000000D);
-    CHECK(pNtQueueApcThreadEx(GetCurrentThread(), (HANDLE)1, apc3, 0, 0, 0) == (NTSTATUS_)0xC00000BB);   /* special APCs */
+    CHECK(pNtQueueApcThreadEx(GetCurrentThread(), (HANDLE)1, apc3, 10, 11, 12) == 0 && SleepEx(0, TRUE) == WAIT_IO_COMPLETION && apc_args[2] == 12);   /* special APCs */
     CHECK(pQueueUserAPC2(apc1, GetCurrentThread(), 9, 0) && SleepEx(0, TRUE) == WAIT_IO_COMPLETION && apc_args[0] == 9);
     CHECK(!pQueueUserAPC2(apc1, GetCurrentThread(), 9, 1) && GetLastError() == ERROR_NOT_SUPPORTED);
-    CHECK(pNtTestAlert() == 0 && apc_ran == 3);                                           /* nothing queued: nothing runs */
+    CHECK(pNtTestAlert() == 0 && apc_ran == 4);                                           /* nothing queued: nothing runs */
 
     /* identity helpers */
     CHECK(pRtlIsCurrentProcess(self) && !pRtlIsCurrentProcess((HANDLE)0xdead0));
