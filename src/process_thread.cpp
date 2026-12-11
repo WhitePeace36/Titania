@@ -253,6 +253,7 @@ static WINAPI BOOL tt_GetThreadGroupAffinity(HANDLE h, GROUP_AFFINITY_ *ga)
     tt::Ref href; tt_thread *t = thread_of(h, href);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!ga) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(ga, sizeof *ga)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     memset(ga, 0, sizeof *ga);
     ga->Mask = tt_thread_get_affinity(t);
     return TRUE;
@@ -261,7 +262,7 @@ static WINAPI BOOL tt_SetThreadGroupAffinity(HANDLE h, const GROUP_AFFINITY_ *ga
 {
     tt::Ref href; tt_thread *t = thread_of(h, href);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!ga) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!ga || !tt_mem_readable(ga, sizeof *ga) || (prev && !tt_mem_writable(prev, sizeof *prev))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (ga->Group || ga->Reserved[0] || ga->Reserved[1] || ga->Reserved[2] || (ga->Mask & ~system_mask())) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;

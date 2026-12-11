@@ -279,6 +279,22 @@ static void test_security(void)
 
 /* ================================================================== 3. Compression */
 
+/* an [MS-XCA] XPRESS_HUFF bit writer: every symbol 9 bits long (code = symbol), bits MSB first in 16-bit LE words */
+static void huff_bits(BYTE *s, size_t *bit, unsigned v, int n)
+{
+    for (int b = n - 1; b >= 0; b--, (*bit)++)
+        if ((v >> b) & 1) { unsigned in = 15 - (unsigned)(*bit % 16); s[*bit / 16 * 2 + in / 8] |= (BYTE)(1u << (in % 8)); }
+}
+/* a block: the table (all lengths 9), then the stream; ends after the words the decoder has read (one ahead) */
+static BYTE *huff_block(BYTE *p, const unsigned *sym, const int *nb, int n)
+{
+    memset(p, 0x99, 256);
+    BYTE *s = p + 256;
+    size_t bit = 0;
+    for (int i = 0; i < n; i++) huff_bits(s, &bit, sym[i], nb[i]);
+    return s + 2 * (1 + (bit + 15) / 16);
+}
+
 static void test_compression(void)
 {
     NTSTATUS (WINAPI *pGetWS)(USHORT, PULONG, PULONG) = (void *)GET_PROC(g_ntdll, RtlGetCompressionWorkSpaceSize);
@@ -331,6 +347,32 @@ static void test_compression(void)
     CHECK(pDecomp(4, out, sizeof(out), comp, clen, &dlen) == (NTSTATUS)0xC00000E8, "HUFF without workspace");
     CHECK(pDecompEx(4, out, sizeof(out), comp, clen, &dlen, NULL) == (NTSTATUS)0xC00000E8, "HUFF Ex NULL workspace");
     CHECK(pDecompEx(4, out, sizeof(out), comp, 100, &dlen, ws2) == (NTSTATUS)0xC0000242, "HUFF truncated");
+    /* matches across 64 KiB blocks ([MS-XCA] 2.2.4): into the previous block, and past a block's end */
+    {
+        enum { N = 65536 };
+        unsigned *sym = malloc(sizeof(unsigned) * (N + 3)); int *nb = malloc(sizeof(int) * (N + 3));
+        BYTE *in = calloc(1, 2 * 80000), *res = malloc(N + 64), *exp = malloc(N + 64);
+        for (int i = 0; i < N + 3; i++) nb[i] = 9;
+        for (int i = 0; i < N; i++) sym[i] = exp[i] = (BYTE)(i ^ (i >> 8) ^ (i >> 13));
+        /* 1: block 1 = 65536 literals; block 2 = a match 10 long, 40000 back (into block 1), then EOF */
+        BYTE *e = huff_block(in, sym, nb, N);
+        unsigned s2[] = { 256 + (15 << 4) + 7, 40000 - 32768, 256 }; int n2[] = { 9, 15, 9 };
+        e = huff_block(e, s2, n2, 3);
+        for (int i = N; i < N + 10; i++) exp[i] = exp[i - 40000];
+        dlen = 0;
+        CHECK(pDecompEx(4, res, N + 64, in, (ULONG)(e - in), &dlen, ws2) == 0 && dlen == N + 10 && !memcmp(res, exp, N + 10), "HUFF match into the previous block");
+        /* 2: block 1 = 65530 literals + a match 10 long, 1 back (ends 4 past the block); block 2 = 'Z', EOF */
+        memset(in, 0, 2 * 80000);
+        sym[N - 6] = 256 + 7;
+        e = huff_block(in, sym, nb, N - 5);
+        unsigned s3[] = { 'Z', 256 }; int n3[] = { 9, 9 };
+        e = huff_block(e, s3, n3, 2);
+        for (int i = N - 6; i < N + 4; i++) exp[i] = exp[N - 7];
+        exp[N + 4] = 'Z';
+        dlen = 0;
+        CHECK(pDecompEx(4, res, N + 64, in, (ULONG)(e - in), &dlen, ws2) == 0 && dlen == N + 5 && !memcmp(res, exp, N + 5), "HUFF match past the block end");
+        free(sym); free(nb); free(in); free(res); free(exp);
+    }
     free(ws2);
 
     /* LZNT1 of all zeros: STATUS_BUFFER_ALL_ZEROS (NTFS keeps the range sparse) */

@@ -1639,7 +1639,7 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         uint8_t *b = (uint8_t *)buf;
         LONGLONG sz = st.st_size;
         memset(b, 0, 16); memcpy(b, &sz, 8);
-        if (lznt1) { b[8] = 2; b[10] = 12; b[11] = 12; b[12] = 16; }   /* format, chunk/cluster/compression unit shifts */
+        if (lznt1) { b[8] = 2; b[10] = 16; b[11] = 12; b[12] = 12; }   /* format; compression unit, chunk, cluster shifts (NTFS, 4 KiB clusters) */
     } else if (cls == 13) {                /* FileRemoteProtocolInfo: a local file has none */
         ok = FALSE; tt_set_last_error(ERROR_INVALID_PARAMETER);
     } else if (cls == 17) {                /* FileAlignmentInfo: byte alignment */

@@ -1894,7 +1894,7 @@ bool xhuff_decompress_raw(const uint8_t *in, size_t in_size, size_t max_out, std
         size_t chunk_start = out.size();
         bool saw_eof = false;
         while (true) {
-            if (out.size() - chunk_start == XHUFF_CHUNK_SIZE) {
+            if (out.size() - chunk_start >= XHUFF_CHUNK_SIZE) {   /* a match may run past it: the next starts there */
                 /* [MS-XCA] 2.2.4: 64 KiB chunk complete; start next chunk if >= 260B follow,
                  * finish immediately if at EOF, or consume final EOF symbol 256 if <= 2B remain. */
                 if (pos == in_size || in_size - pos >= 260) {
@@ -1943,9 +1943,9 @@ bool xhuff_decompress_raw(const uint8_t *in, size_t in_size, size_t max_out, std
                 size_t dist = ((size_t)1u << dbits) + (size_t)dextra;
                 if (max_out < 3 || len_m3 > max_out - 3) { *err = COMP_ERR_BAD_BUFFER; return false; }
                 size_t len = len_m3 + 3;
-                if (dist == 0 || dist > out.size() - chunk_start) { *err = COMP_ERR_BAD_BUFFER; return false; }
+                /* [MS-XCA] 2.2.4: the window is the whole output so far (earlier chunks too), a match may cross the chunk end */
+                if (dist == 0 || dist > out.size() || out.size() - chunk_start >= XHUFF_CHUNK_SIZE) { *err = COMP_ERR_BAD_BUFFER; return false; }
                 if (len > max_out - out.size()) { *err = COMP_ERR_NOT_ENOUGH_MEMORY; return false; }
-                if (len > XHUFF_CHUNK_SIZE - (out.size() - chunk_start)) { *err = COMP_ERR_BAD_BUFFER; return false; }
                 size_t old_sz = out.size();
                 out.resize(old_sz + len);
                 uint8_t *base = out.data();
@@ -1955,7 +1955,7 @@ bool xhuff_decompress_raw(const uint8_t *in, size_t in_size, size_t max_out, std
         }
         if (!saw_eof) { *err = COMP_ERR_BAD_BUFFER; return false; }
         /* Non-final chunk must be a full 64 KiB chunk */
-        if (pos < in_size && out.size() - chunk_start != XHUFF_CHUNK_SIZE) {
+        if (pos < in_size && out.size() - chunk_start < XHUFF_CHUNK_SIZE) {
             *err = COMP_ERR_BAD_BUFFER;
             return false;
         }

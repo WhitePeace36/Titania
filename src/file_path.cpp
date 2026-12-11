@@ -777,9 +777,10 @@ static UINT unix_drive_type(const char *u)
  * trailing backslash ("C:\Windows\": its volume's type, Windows opens it). DRIVE_NO_ROOT_DIR (1) for a drive letter
  * without a drive and for anything else ("C:\Windows", files, missing directories, relative paths, "C", "") as on
  * Windows; NULL is the current directory's drive.
- * C: (the prefix, Windows' system drive) and Z: (the host's /) are always DRIVE_FIXED: no Windows has a
- * removable or network system drive, and installers refuse one (bug: a prefix on NFS or a USB stick made
- * C: DRIVE_REMOTE/DRIVE_REMOVABLE). The other drives (dosdevices links) get their volume's type. */
+ * C: (the prefix, Windows' system drive) is DRIVE_FIXED throughout: no Windows has a removable or network system
+ * drive, and installers refuse one (bug: a prefix on NFS or a USB stick made C: DRIVE_REMOTE/DRIVE_REMOVABLE).
+ * Z:'s root (the host's /) is DRIVE_FIXED too, but a directory below it is its own volume's ("Z:\mnt\usb\":
+ * DRIVE_REMOVABLE), as Windows answers per mounted volume. The other drives (dosdevices links) get their volume's type. */
 static WINAPI UINT tt_GetDriveTypeW(LPCWSTR r)
 {
     WCHAR cur[MAX_PATH * 4];

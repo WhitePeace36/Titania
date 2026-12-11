@@ -2156,6 +2156,7 @@ static int test_drive_types(void)
     DCHECK(GetDriveTypeA("\\") == DRIVE_FIXED);                 /* the current drive's root */
     /* a directory with a trailing backslash is its volume's (Windows 10.0.26100); without one it is no root */
     DCHECK(GetDriveTypeA("C:\\windows\\") == DRIVE_FIXED);
+    DCHECK(GetDriveTypeA("Z:\\tmp\\") == DRIVE_FIXED);       /* Z: below the root: /tmp's volume (tmpfs: fixed) */
     DCHECK(GetDriveTypeW(L"C:\\windows\\system32\\") == DRIVE_FIXED);
     DCHECK(GetDriveTypeA("C:\\windows") == DRIVE_NO_ROOT_DIR);
     DCHECK(GetDriveTypeA(".") == DRIVE_NO_ROOT_DIR);

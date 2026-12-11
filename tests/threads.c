@@ -304,6 +304,12 @@ static int test_priority_affinity(void)
         PCHECK(!SetThreadGroupAffinity(bad, &ga, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
         SetLastError(0);
         PCHECK(!SetThreadGroupAffinity(me, NULL, NULL) && GetLastError() == ERROR_NOACCESS);
+        SetLastError(0);
+        PCHECK(!SetThreadGroupAffinity(me, (GROUP_AFFINITY *)0x1234, NULL) && GetLastError() == ERROR_NOACCESS);
+        SetLastError(0);
+        PCHECK(!SetThreadGroupAffinity(me, &ga, (GROUP_AFFINITY *)0x1234) && GetLastError() == ERROR_NOACCESS);
+        SetLastError(0);
+        PCHECK(!GetThreadGroupAffinity(me, (GROUP_AFFINITY *)0x1234) && GetLastError() == ERROR_NOACCESS);
         ga2 = ga; ga2.Group = 99; SetLastError(0);
         PCHECK(!SetThreadGroupAffinity(me, &ga2, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
         ga2 = ga; ga2.Reserved[1] = 1; SetLastError(0);

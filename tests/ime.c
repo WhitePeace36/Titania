@@ -103,6 +103,7 @@ int main(void)
     SetLastError(0xdeadbeef);
     CHECK(!ImmDestroyContext(mine) && GetLastError() == ERROR_INVALID_HANDLE);   /* gone */
     CHECK(ImmIsIME(GetKeyboardLayout(0)) && !ImmIsIME(NULL));   /* the text services' IME serves any layout */
+    CHECK(ImmGetDescriptionW(GetKeyboardLayout(0), NULL, 0) == 0);   /* ...but a plain layout is no IME of its own */
 
     /* open and conversion status */
     SetLastError(0xdeadbeef);

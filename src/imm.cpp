@@ -449,14 +449,21 @@ static WINAPI BOOL tt_ImmDisableTextFrameService(DWORD tid)
 /* ImmIsIME: an IME keyboard layout (high word 0xE000..0xEFFF, e.g. 0xE0010411) or a registered IME HKL; any other
  * layout is the text services framework's IME's (Windows 8+: TRUE) unless ImmDisableTextFrameService turned that off
  * for the thread or the process. NULL: FALSE. */
+static bool real_ime(void *hkl)   /* an IME layout itself, not TSF's: what the other Imm* functions act on */
+{
+    if (!hkl) return false;
+    DWORD kl = (DWORD)(uintptr_t)hkl;
+    if (((kl >> 16) & 0xF000u) == 0xE000u) return true;
+    tt::ScopedLock l(imm_lock);
+    return registered_ime_hkls.count(kl) != 0;
+}
 static WINAPI BOOL tt_ImmIsIME(void *hkl)
 {
     if (!hkl) return FALSE;
-    DWORD kl = (DWORD)(uintptr_t)hkl;
-    if (((kl >> 16) & 0xF000u) == 0xE000u) return TRUE;
+    if (real_ime(hkl)) return TRUE;
     DWORD tid = current_tid();
     tt::ScopedLock l(imm_lock);
-    return registered_ime_hkls.count(kl) || !(tsf_disabled_process || tsf_disabled_threads.count(tid)) ? TRUE : FALSE;
+    return !(tsf_disabled_process || tsf_disabled_threads.count(tid)) ? TRUE : FALSE;
 }
 /* GetOpen/ConversionStatus and AssociateContext: ERROR_SUCCESS when they succeed (Windows) */
 static WINAPI BOOL tt_ImmGetOpenStatus(void *himc)
@@ -1074,7 +1081,7 @@ static WINAPI DWORD tt_ImmGetProperty(void *hkl, DWORD index)
         }
     }
     if (index == (DWORD)-4 /* IGP_GETIMEVERSION */) return 0x00040000u;
-    if (!tt_ImmIsIME(hkl)) return 0;
+    if (!real_ime(hkl)) return 0;
     switch (index) {
     case 4 /* IGP_PROPERTY */: return 0x00010000 /* IME_PROP_UNICODE */ | 0x00020000 /* IME_PROP_COMPLETE_ON_UNSELECT */;
     case 0x14 /* IGP_SETCOMPSTR */: return 1 /* SCS_CAP_COMPSTR */;
@@ -1093,7 +1100,7 @@ std::u16string ime_description_for(void *hkl)
         auto it = installed_imes.find(kl);
         if (it != installed_imes.end() && !it->second.desc.empty()) return it->second.desc;
     }
-    if (!tt_ImmIsIME(hkl)) return u"";
+    if (!real_ime(hkl)) return u"";
     WORD lang = (WORD)(kl & 0xFFFFu);
     switch (lang & 0x3FFu) {
     case 0x11: return u"Microsoft IME (Japanese)";
@@ -1181,7 +1188,7 @@ static WINAPI BOOL tt_ImmConfigureIMEW(void *hkl, HWND hwnd, DWORD dwMode, void 
 {
     (void)dwMode; (void)lpData;
     if (!hkl || (hwnd && !tt_window_get(hwnd))) return FALSE;
-    return tt_ImmIsIME(hkl);
+    return real_ime(hkl) ? TRUE : FALSE;
 }
 static WINAPI BOOL tt_ImmConfigureIMEA(void *hkl, HWND hwnd, DWORD dwMode, void *lpData)
 {
@@ -1460,7 +1467,7 @@ static WINAPI LRESULT tt_ImmEscapeW(void *hkl, void *himc, UINT uEscape, void *l
     LRESULT dr = call_ime_escape(hkl, himc, uEscape, lpData, true);
     if (dr != -1) return dr;
     (void)himc;
-    if (!tt_ImmIsIME(hkl)) return 0;
+    if (!real_ime(hkl)) return 0;
     switch (uEscape) {
     case 0x1000 /* IME_ESC_QUERY_SUPPORT */: {
         if (!lpData || !tt_mem_readable(lpData, sizeof(UINT))) return FALSE;
@@ -1479,7 +1486,7 @@ static WINAPI LRESULT tt_ImmEscapeA(void *hkl, void *himc, UINT uEscape, void *l
 {
     LRESULT dr = call_ime_escape(hkl, himc, uEscape, lpData, false);
     if (dr != -1) return dr;
-    if (!tt_ImmIsIME(hkl)) return 0;
+    if (!real_ime(hkl)) return 0;
     if (uEscape == 0x1006 /* IME_ESC_IME_NAME */) {
         if (!lpData) return FALSE;
         return tt_ImmGetDescriptionA(hkl, (LPSTR)lpData, 64) > 0 ? TRUE : FALSE;
@@ -1811,7 +1818,7 @@ static WINAPI BOOL tt_ImmLoadIME(void *hkl)
         ime_mod_guard g;
         return g.acquire(hkl, true) ? TRUE : FALSE;
     }
-    return tt_ImmIsIME(hkl);
+    return real_ime(hkl) ? TRUE : FALSE;
 }
 
 static WINAPI HANDLE tt_ImmCreateIMCC(DWORD dwSize)
@@ -2246,7 +2253,7 @@ static WINAPI void tt_ImmUnlockClientImc(void *pClientImc)
 }
 static WINAPI void *tt_ImmLockImeDpi(void *hkl)
 {
-    if (!hkl || !tt_ImmIsIME(hkl)) return nullptr;
+    if (!hkl || !real_ime(hkl)) return nullptr;
     tt::ScopedLock l(imm_lock);
     auto it = g_ime_dpis.find(hkl);
     if (it != g_ime_dpis.end()) {

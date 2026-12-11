@@ -3964,6 +3964,13 @@ static void test_file_info_816(void)
     CHECK(!DeviceIoControl(f, FSCTL_QUERY_ALLOCATED_RANGES, q, sizeof q, r, sizeof r, &n, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
     q[0] = 0x100000;
     CHECK(DeviceIoControl(f, FSCTL_QUERY_ALLOCATED_RANGES, q, sizeof q, r, sizeof r, &n, NULL) && n == 0);   /* past the end */
+    /* bad buffers: ERROR_NOACCESS, no crash */
+    SetLastError(0xdeadbeef);
+    CHECK(!DeviceIoControl(f, FSCTL_QUERY_ALLOCATED_RANGES, (void *)0x1234, sizeof q, r, sizeof r, &n, NULL) && GetLastError() == ERROR_NOACCESS);
+    SetLastError(0xdeadbeef);
+    CHECK(!DeviceIoControl(f, FSCTL_QUERY_ALLOCATED_RANGES, q, sizeof q, (void *)0x1234, sizeof r, &n, NULL) && GetLastError() == ERROR_NOACCESS);
+    SetLastError(0xdeadbeef);
+    CHECK(!DeviceIoControl(f, FSCTL_SET_SPARSE, (void *)0x1234, 1, NULL, 0, &n, NULL) && GetLastError() == ERROR_NOACCESS);
     n = 0xAA; SetLastError(0xdeadbeef);
     BYTE sq[12] = { 0 };
     CHECK(!DeviceIoControl(f, IOCTL_STORAGE_QUERY_PROPERTY, sq, sizeof sq, info, sizeof info, &n, NULL) && GetLastError() == ERROR_INVALID_PARAMETER && n == 0xAA);

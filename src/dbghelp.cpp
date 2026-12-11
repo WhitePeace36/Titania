@@ -435,7 +435,7 @@ static bool image_file_layout(const std::basic_string<WCHAR> &search, const WCHA
     DWORD off = 0;
     if (ok && got >= 0x40) memcpy(&off, &hdr[0x3C], 4);
     /* the NT signature, the file header and the optional header up to SizeOfImage */
-    if (!off || (size_t)off + 24 + 64 > got || memcmp(&hdr[off], "PE\0\0", 4)) { tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */); return false; }
+    if (!ok || got < 0x40 || memcmp(&hdr[0], "MZ", 2) || !off || off > got || got - off < 24 + 64 || memcmp(&hdr[off], "PE\0\0", 4)) { tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */); return false; }
     const uint8_t *o = &hdr[off + 24];
     WORD magic; DWORD b32; memcpy(&magic, o, 2); memcpy(&b32, o + 28, 4);
     if (magic != 0x10b && magic != 0x20b) { tt_set_last_error(193); return false; }
@@ -4859,7 +4859,8 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
     memcpy(w.buf.data() + dir_rva, dirs.data(), dirs.size() * sizeof(MD_DIR));
     typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
     DWORD written = 0;
-    if (!api<wf_t>("kernel32", "WriteFile")(file, w.buf.data(), (DWORD)w.buf.size(), &written, nullptr) || written != w.buf.size()) return FALSE;
+    if (!api<wf_t>("kernel32", "WriteFile")(file, w.buf.data(), (DWORD)w.buf.size(), &written, nullptr)) return fail(tt_get_last_error());
+    if (written != w.buf.size()) return fail(29 /* ERROR_WRITE_FAULT */);
     return TRUE;
 }
 static WINAPI BOOL tt_MiniDumpReadDumpStream(void *base, ULONG type, MD_DIR **dir, void **stream, ULONG *size)

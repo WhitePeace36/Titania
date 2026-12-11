@@ -1658,6 +1658,7 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
         if (c == 0x9C040) {
             if (f->u.file.access && (f->u.file.access & 3) != 3) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
             if (!i || in < 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            if (!tt_mem_readable(i, 2)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
             USHORT fmt; memcpy(&fmt, i, 2);
             if (fmt > 2 /* COMPRESSION_FORMAT_LZNT1 */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
             if (have && !in_prefix_drive(f->u.file.fd)) have = false;
@@ -1665,6 +1666,7 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
             return done(0);
         }
         if (!o || on < 2) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!tt_mem_writable(o, 2)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         USHORT fmt = have && (fl & FS_COMPR_FL) ? 2 : 0;
         memcpy(o, &fmt, 2);
         return done(2);
@@ -1672,6 +1674,7 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
     bool plain = f->type == TT_OBJ_FILE && !f->u.file.pipe && f->u.file.fd >= 0;
     if (plain && c == 0x900C4) {   /* FSCTL_SET_SPARSE: FILE_SET_SPARSE_BUFFER (BOOLEAN SetSparse) or none (TRUE) */
         if (f->u.file.access && !(f->u.file.access & (0x2 /* FILE_WRITE_DATA */ | 0x100 /* FILE_WRITE_ATTRIBUTES */))) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        if (i && in && !tt_mem_readable(i, 1)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         bool set = !i || !in || *(const BYTE *)i;
         DWORD a = fd_dosattrib(f->u.file.fd), na = set ? a | 0x200 : a & ~0x200u;
         char v[16];
@@ -1682,9 +1685,11 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
     if (plain && c == 0x940CF) {   /* FSCTL_QUERY_ALLOCATED_RANGES: FILE_ALLOCATED_RANGE_BUFFER in, an array of them out */
         LONGLONG q[2];
         if (!i || in < sizeof q) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!tt_mem_readable(i, sizeof q)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         memcpy(q, i, sizeof q);
         if (q[0] < 0 || q[1] < 0 || q[0] > INT64_MAX - q[1]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (!o || on < sizeof q) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (!tt_mem_writable(o, on)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         DWORD n = 0;
         bool all = allocated_ranges(f->u.file.fd, q[0], q[1], (BYTE *)o, on / 16, &n);
         if (all) return done(n * 16);
