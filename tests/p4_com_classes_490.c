@@ -1208,18 +1208,18 @@ static void test_r2_regressions(void)
         dst->lpVtbl->Release(dst);
     }
 
-    /* M2: DataConvert truncation copies cbDstMaxLength bytes & CanConvert matches DataConvert */
+    /* M2: DataConvert truncation NUL-terminates within cbDstMaxLength & CanConvert matches DataConvert */
     T_IDataConvert *dc = NULL;
     CHECK(CoCreateInstance(&CLSID_OLEDB_CONVERSIONLIB_, NULL, CLSCTX_INPROC_SERVER, &IID_IDataConvert_, (void **)&dc) == S_OK);
     if (dc) {
         CHECK(dc->lpVtbl->CanConvert(dc, 129, 129) == S_OK);
-        CHECK(dc->lpVtbl->CanConvert(dc, 3, 130) == S_FALSE);
+        CHECK(dc->lpVtbl->CanConvert(dc, 3, 130) == S_OK);
         char sbuf[10] = "ABCDEFGHI";
         char dbuf[4] = { 0x55, 0x55, 0x55, 0x55 };
         SIZE_T dlen = 0;
         DWORD dstat = 0;
         HRESULT hr = dc->lpVtbl->DataConvert(dc, 129, 129, 9, &dlen, sbuf, dbuf, 4, 0, &dstat, 0, 0, 0);
-        CHECK(hr == (HRESULT)0x00040EDA && dlen == 4 && dstat == 4 && memcmp(dbuf, "ABCD", 4) == 0);
+        CHECK(hr == S_OK && dlen == 9 && dstat == 4 && memcmp(dbuf, "ABC\0", 4) == 0);
         dc->lpVtbl->Release(dc);
     }
 
