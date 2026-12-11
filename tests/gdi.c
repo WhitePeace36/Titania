@@ -250,7 +250,9 @@ static void test_metafiles(void)
     CHECK(wn > 18 && GetWinMetaFileBits(emf, wn, wb, MM_ANISOTROPIC, dc) == wn && ((WORD *)wb)[2] == 0x300);
     HMETAFILE back = SetMetaFileBitsEx(wn, wb);
     PatBlt(dc, 0, 0, 64, 64, WHITENESS);
+    SaveDC(dc); SetMapMode(dc, MM_ANISOTROPIC); SetViewportExtEx(dc, 64, 64, NULL);
     CHECK(back && PlayMetaFile(dc, back) && mf_px(32, 32) == 0x0000FF);
+    RestoreDC(dc, -1);
     DeleteMetaFile(back); free(wb);
     DeleteEnhMetaFile(conv); DeleteEnhMetaFile(e2); DeleteEnhMetaFile(e3); DeleteEnhMetaFile(e4);
     CHECK(DeleteEnhMetaFile(emf) && !DeleteEnhMetaFile(emf));
