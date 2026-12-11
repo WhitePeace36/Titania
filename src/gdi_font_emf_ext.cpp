@@ -2845,6 +2845,7 @@ static WINAPI DWORD tt_gdiPlaySpoolStream(LPCSTR pPrinter, LPCSTR pOutput, LPCST
 namespace {
 template <class F> inline F gdi_fn(void **slot, const char *dll, const char *name)
 { return (F)tt_cached_builtin(slot, dll, name); }
+pthread_mutex_t g_lpk_ec_lock = PTHREAD_MUTEX_INITIALIZER;
 void *g_lpk_edit_control_table[16] = {};
 DWORD g_lpk_edit_control_size = sizeof(g_lpk_edit_control_table);
 DWORD g_lpk_init_flags = 0;
@@ -2929,6 +2930,12 @@ static WINAPI DWORD tt_LpkUseGDIWidthCache(HDC hdc, const WCHAR *str, int count,
 }
 
 static WINAPI void *tt_LpkGetEditControl(void) { return g_lpk_edit_control_table; }
+static WINAPI int tt_LpkpEditControlSize(void *ped, const WCHAR *str, int cch)
+{
+    (void)ped;
+    if (!str || cch <= 0) return 0;
+    return cch;
+}
 static WINAPI BOOL tt_LpkpInitializeEditControl(void *pTable, DWORD cbSize)
 {
     if (!pTable || cbSize < sizeof(void *) || !tt_mem_readable(pTable, cbSize)) {
@@ -2936,6 +2943,7 @@ static WINAPI BOOL tt_LpkpInitializeEditControl(void *pTable, DWORD cbSize)
         return FALSE;
     }
     size_t n = cbSize < sizeof(g_lpk_edit_control_table) ? cbSize : sizeof(g_lpk_edit_control_table);
+    tt::ScopedLock l(g_lpk_ec_lock);
     memcpy(g_lpk_edit_control_table, pTable, n);
     g_lpk_edit_control_size = (DWORD)n;
     return TRUE;
@@ -3055,7 +3063,7 @@ TT_EXPORTS("gdi32", gdi32_font_emf_ext,
     TT_X(LpkpInitializeEditControl),
     TT_X(ftsWordBreak),
     { "LpkEditControl", (void *)g_lpk_edit_control_table },
-    { "LpkpEditControlSize", (void *)&g_lpk_edit_control_size },
+    TT_X(LpkpEditControlSize),
     TT_X(cGetTTFFromFOT),
     TT_X(bInitSystemAndFontsDirectoriesW),
     TT_X(GdiWaitForTextReady))

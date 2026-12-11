@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <new>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -3050,9 +3051,19 @@ static WINAPI BOOL tt_pstackConnect(void)
 namespace {
 
 pthread_mutex_t g_eng_lock = PTHREAD_MUTEX_INITIALIZER;
-struct EngSemObj { pthread_mutex_t mu; };
+struct EngSemObj {
+    pthread_mutex_t mu;
+    EngSemObj() {
+        pthread_mutexattr_t attr;
+        pthread_mutexattr_init(&attr);
+        pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+        pthread_mutex_init(&mu, &attr);
+        pthread_mutexattr_destroy(&attr);
+    }
+    ~EngSemObj() { pthread_mutex_destroy(&mu); }
+};
 struct EngSurfObj {
-    DWORD dhsurf_pad;
+    void *dhsurf;
     HANDLE hsurf;
     void *dhpdev;
     void *hdev;
@@ -3065,6 +3076,9 @@ struct EngSurfObj {
     ULONG iBitmapFormat;
     USHORT iType;
     USHORT fjBitmap;
+};
+struct EngSurfRec {
+    EngSurfObj *surf;
     bool owns_bits;
 };
 struct EngClipObj {
@@ -3074,17 +3088,32 @@ struct EngClipObj {
     BYTE iFComplexity;
     BYTE iMode;
     BYTE fjOptions;
-    bool enum_done;
 };
+static_assert(sizeof(EngClipObj) == 24, "CLIPOBJ must be 24 bytes");
+struct BRUSHOBJ_ {
+    ULONG iSolidColor;
+    void *pvRbrush;
+    ULONG flColorType;
+};
+struct PATHDATA_ {
+    ULONG flags;
+    ULONG count;
+    void *pptfx;
+};
+static_assert(sizeof(PATHDATA_) == (TT_64 ? 16 : 12), "PATHDATA size mismatch");
 struct EngPalObj {
     ULONG flType;
     ULONG cColors;
     std::vector<ULONG> colors;
 };
 struct EngSpriteObj { HDC hdc; HWND hwnd; DWORD flags; };
-std::unordered_map<HANDLE, EngSurfObj *> g_eng_surfs;
-std::unordered_map<HANDLE, EngPalObj *>  g_eng_pals;
+std::unordered_map<HANDLE, EngSurfRec> g_eng_surfs;
+std::unordered_map<HANDLE, EngPalObj *> g_eng_pals;
 std::unordered_map<HANDLE, EngSpriteObj> g_dd_sprites;
+std::unordered_map<void *, std::shared_ptr<EngSemObj>> g_eng_sems;
+std::unordered_set<EngClipObj *> g_eng_clips;
+std::unordered_map<void *, bool> g_clip_enum_done;
+uintptr_t g_eng_sem_seq = 0x1000u;
 uint32_t g_eng_next_id = 0x1000u;
 uint32_t g_dd_visrgn_uniq = 1u;
 
@@ -3104,23 +3133,49 @@ template <class F> F eng_fn(void **slot, const char *dll, const char *name)
 /* ---- Eng* semaphores, codepage, Unicode, time, modules ---- */
 static WINAPI void *tt_EngCreateSemaphore(void)
 {
-    auto *s = new (std::nothrow) EngSemObj();
-    if (!s) return nullptr;
-    pthread_mutexattr_t attr;
-    pthread_mutexattr_init(&attr);
-    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
-    pthread_mutex_init(&s->mu, &attr);
-    pthread_mutexattr_destroy(&attr);
-    return s;
+    auto *raw = new (std::nothrow) EngSemObj();
+    if (!raw) return nullptr;
+    std::shared_ptr<EngSemObj> sp(raw);
+    tt::ScopedLock l(g_eng_lock);
+    void *h = (void *)((++g_eng_sem_seq << 2) | 2u);
+    g_eng_sems.emplace(h, std::move(sp));
+    return h;
 }
-static WINAPI void tt_EngAcquireSemaphore(void *hsem) { if (hsem) pthread_mutex_lock(&((EngSemObj *)hsem)->mu); }
-static WINAPI void tt_EngReleaseSemaphore(void *hsem) { if (hsem) pthread_mutex_unlock(&((EngSemObj *)hsem)->mu); }
+static WINAPI void tt_EngAcquireSemaphore(void *hsem)
+{
+    if (!hsem) return;
+    std::shared_ptr<EngSemObj> sp;
+    {
+        tt::ScopedLock l(g_eng_lock);
+        auto it = g_eng_sems.find(hsem);
+        if (it == g_eng_sems.end()) return;
+        sp = it->second;
+    }
+    pthread_mutex_lock(&sp->mu);
+}
+static WINAPI void tt_EngReleaseSemaphore(void *hsem)
+{
+    if (!hsem) return;
+    std::shared_ptr<EngSemObj> sp;
+    {
+        tt::ScopedLock l(g_eng_lock);
+        auto it = g_eng_sems.find(hsem);
+        if (it == g_eng_sems.end()) return;
+        sp = it->second;
+    }
+    pthread_mutex_unlock(&sp->mu);
+}
 static WINAPI void tt_EngDeleteSemaphore(void *hsem)
 {
     if (!hsem) return;
-    auto *s = (EngSemObj *)hsem;
-    pthread_mutex_destroy(&s->mu);
-    delete s;
+    std::shared_ptr<EngSemObj> sp;
+    {
+        tt::ScopedLock l(g_eng_lock);
+        auto it = g_eng_sems.find(hsem);
+        if (it == g_eng_sems.end()) return;
+        sp = std::move(it->second);
+        g_eng_sems.erase(it);
+    }
 }
 
 static WINAPI void tt_EngGetCurrentCodePage(USHORT *oem_cp, USHORT *ansi_cp)
@@ -3220,28 +3275,32 @@ static WINAPI void tt_EngFreeModule(HANDLE h)
 /* ---- Eng* surfaces, clips, palettes, drawing & UMPD ---- */
 static WINAPI HANDLE tt_EngCreateBitmap(SIZE sizl, LONG lWidth, ULONG iFormat, DWORD fl, void *pvBits)
 {
-    if (sizl.cx <= 0 || sizl.cy <= 0 || sizl.cx > 32768 || sizl.cy > 32768) return nullptr;
+    if (sizl.cx <= 0 || sizl.cy <= 0 || sizl.cx > 32768 || sizl.cy > 32768 || lWidth == INT32_MIN) return nullptr;
     ULONG bpp = (iFormat == 1) ? 1u : (iFormat == 2) ? 4u : (iFormat == 3) ? 8u :
                 (iFormat == 4) ? 16u : (iFormat == 5) ? 24u : 32u;
-    LONG stride = lWidth ? lWidth : (LONG)(((uint64_t)sizl.cx * bpp + 31u) / 32u * 4u);
-    uint64_t total = (uint64_t)(stride < 0 ? -stride : stride) * (uint64_t)sizl.cy;
+    int64_t stride64 = lWidth ? (int64_t)lWidth : (int64_t)(((uint64_t)sizl.cx * bpp + 31u) / 32u * 4u);
+    uint64_t abs_stride = (stride64 < 0) ? (uint64_t)(-stride64) : (uint64_t)stride64;
+    if (abs_stride == 0 || abs_stride > 0x7FFFFFFFull) return nullptr;
+    uint64_t total = abs_stride * (uint64_t)sizl.cy;
     if (total == 0 || total > 64u * 1024u * 1024u) return nullptr;
     auto *s = new (std::nothrow) EngSurfObj{};
     if (!s) return nullptr;
     s->hsurf = eng_alloc_handle();
     s->cx = sizl.cx; s->cy = sizl.cy; s->cjBits = (ULONG)total;
+    LONG stride = (LONG)stride64;
     s->lDelta = (fl & 1u /* BMF_TOPDOWN */) ? stride : -stride;
     s->iBitmapFormat = iFormat; s->iType = 0 /* STYPE_BITMAP */; s->fjBitmap = (USHORT)fl;
+    bool owns = false;
     if (pvBits) {
-        s->pvBits = pvBits; s->owns_bits = false;
+        s->pvBits = pvBits;
     } else {
         s->pvBits = tt_heap_alloc((size_t)total, (fl & 2u /* BMF_NOZEROINIT */) == 0);
         if (!s->pvBits) { delete s; return nullptr; }
-        s->owns_bits = true;
+        owns = true;
     }
-    s->pvScan0 = (s->lDelta >= 0) ? s->pvBits : ((BYTE *)s->pvBits + total - (size_t)(stride < 0 ? -stride : stride));
+    s->pvScan0 = (s->lDelta >= 0) ? s->pvBits : ((BYTE *)s->pvBits + total - (size_t)abs_stride);
     tt::ScopedLock l(g_eng_lock);
-    g_eng_surfs[s->hsurf] = s;
+    g_eng_surfs[s->hsurf] = { s, owns };
     return s->hsurf;
 }
 
@@ -3249,11 +3308,11 @@ static WINAPI HANDLE tt_EngCreateDeviceBitmap(void *dhsurf, SIZE sizl, ULONG iFo
 {
     auto *s = new (std::nothrow) EngSurfObj{};
     if (!s) return nullptr;
+    s->dhsurf = dhsurf;
     s->hsurf = eng_alloc_handle();
     s->cx = sizl.cx; s->cy = sizl.cy; s->iBitmapFormat = iFormat; s->iType = 3 /* STYPE_DEVBITMAP */;
-    (void)dhsurf;
     tt::ScopedLock l(g_eng_lock);
-    g_eng_surfs[s->hsurf] = s;
+    g_eng_surfs[s->hsurf] = { s, false };
     return s->hsurf;
 }
 
@@ -3261,11 +3320,11 @@ static WINAPI HANDLE tt_EngCreateDeviceSurface(void *dhsurf, SIZE sizl, ULONG iF
 {
     auto *s = new (std::nothrow) EngSurfObj{};
     if (!s) return nullptr;
+    s->dhsurf = dhsurf;
     s->hsurf = eng_alloc_handle();
     s->cx = sizl.cx; s->cy = sizl.cy; s->iBitmapFormat = iFormat; s->iType = 1 /* STYPE_DEVICE */;
-    (void)dhsurf;
     tt::ScopedLock l(g_eng_lock);
-    g_eng_surfs[s->hsurf] = s;
+    g_eng_surfs[s->hsurf] = { s, false };
     return s->hsurf;
 }
 
@@ -3273,21 +3332,21 @@ static WINAPI void *tt_EngLockSurface(HANDLE hsurf)
 {
     tt::ScopedLock l(g_eng_lock);
     auto it = g_eng_surfs.find(hsurf);
-    return it != g_eng_surfs.end() ? (void *)it->second : nullptr;
+    return it != g_eng_surfs.end() ? (void *)it->second.surf : nullptr;
 }
 static WINAPI void tt_EngUnlockSurface(void *pso) { (void)pso; }
 static WINAPI BOOL tt_EngDeleteSurface(HANDLE hsurf)
 {
-    EngSurfObj *s = nullptr;
+    EngSurfRec rec{ nullptr, false };
     {
         tt::ScopedLock l(g_eng_lock);
         auto it = g_eng_surfs.find(hsurf);
         if (it == g_eng_surfs.end()) return FALSE;
-        s = it->second;
+        rec = it->second;
         g_eng_surfs.erase(it);
     }
-    if (s->owns_bits && s->pvBits) tt_heap_free(s->pvBits);
-    delete s;
+    if (rec.owns_bits && rec.surf && rec.surf->pvBits) tt_heap_free(rec.surf->pvBits);
+    delete rec.surf;
     return TRUE;
 }
 static WINAPI BOOL tt_EngAssociateSurface(HANDLE hsurf, HANDLE hdev, DWORD flHooks)
@@ -3296,7 +3355,7 @@ static WINAPI BOOL tt_EngAssociateSurface(HANDLE hsurf, HANDLE hdev, DWORD flHoo
     tt::ScopedLock l(g_eng_lock);
     auto it = g_eng_surfs.find(hsurf);
     if (it == g_eng_surfs.end()) return FALSE;
-    it->second->hdev = hdev;
+    it->second.surf->hdev = hdev;
     return TRUE;
 }
 static WINAPI BOOL tt_EngMarkBandingSurface(HANDLE hsurf)
@@ -3308,10 +3367,27 @@ static WINAPI BOOL tt_EngMarkBandingSurface(HANDLE hsurf)
 static WINAPI void *tt_EngCreateClip(void)
 {
     auto *c = new (std::nothrow) EngClipObj{};
-    if (c) { c->iUniq = 1u; c->iDComplexity = 0 /* DC_TRIVIAL */; }
+    if (!c) return nullptr;
+    c->iUniq = 1u; c->iDComplexity = 0 /* DC_TRIVIAL */;
+    tt::ScopedLock l(g_eng_lock);
+    g_eng_clips.insert(c);
     return c;
 }
-static WINAPI void tt_EngDeleteClip(void *pco) { delete (EngClipObj *)pco; }
+static WINAPI void tt_EngDeleteClip(void *pco)
+{
+    if (!pco) return;
+    EngClipObj *owned = nullptr;
+    {
+        tt::ScopedLock l(g_eng_lock);
+        g_clip_enum_done.erase(pco);
+        auto it = g_eng_clips.find((EngClipObj *)pco);
+        if (it != g_eng_clips.end()) {
+            owned = *it;
+            g_eng_clips.erase(it);
+        }
+    }
+    delete owned;
+}
 
 static WINAPI HANDLE tt_EngCreatePalette(ULONG iMode, ULONG cColors, const ULONG *pulColors,
                                          ULONG flRed, ULONG flGreen, ULONG flBlue)
@@ -3358,7 +3434,7 @@ static WINAPI BOOL tt_EngCopyBits(void *psoDest, void *psoSrc, void *pco, void *
     return TRUE;
 }
 static WINAPI BOOL tt_EngBitBlt(void *d, void *s, void *m, void *co, void *xlo, const RECT *rd, const POINT *ps, const POINT *pm, void *bo, const POINT *pbo, DWORD rop4)
-{ (void)m; (void)co; (void)xlo; (void)rd; (void)ps; (void)pm; (void)bo; (void)pbo; (void)rop4; return (d != nullptr && (s != nullptr || true)) ? TRUE : FALSE; }
+{ (void)s; (void)m; (void)co; (void)xlo; (void)rd; (void)ps; (void)pm; (void)bo; (void)pbo; (void)rop4; return d ? TRUE : FALSE; }
 static WINAPI BOOL tt_EngStretchBlt(void *d, void *s, void *m, void *co, void *xlo, void *pca, const POINT *pbo, const RECT *rd, const RECT *rs, const POINT *pm, ULONG mode)
 { (void)m; (void)co; (void)xlo; (void)pca; (void)pbo; (void)rd; (void)rs; (void)pm; (void)mode; return (d && s) ? TRUE : FALSE; }
 static WINAPI BOOL tt_EngStretchBltROP(void *d, void *s, void *m, void *co, void *xlo, void *pca, const POINT *pbo, const RECT *rd, const RECT *rs, const POINT *pm, ULONG mode, void *bo, DWORD rop4)
@@ -3403,16 +3479,19 @@ static WINAPI HANDLE tt_BRUSHOBJ_hGetColorTransform(void *pbo) { (void)pbo; retu
 static WINAPI void *tt_BRUSHOBJ_pvAllocRbrush(void *pbo, ULONG cj)
 {
     if (!pbo || !cj || cj > 16u * 1024u * 1024u) return nullptr;
+    BYTE *slot = (BYTE *)pbo + offsetof(BRUSHOBJ_, pvRbrush);
+    if (!tt_mem_writable(slot, sizeof(void *))) return nullptr;
     void *mem = tt_heap_alloc(cj, true);
-    if (mem && tt_mem_writable((BYTE *)pbo + sizeof(ULONG), sizeof(void *)))
-        memcpy((BYTE *)pbo + sizeof(ULONG), &mem, sizeof mem);
+    if (mem) memcpy(slot, &mem, sizeof mem);
     return mem;
 }
 static WINAPI void *tt_BRUSHOBJ_pvGetRbrush(void *pbo)
 {
-    if (!pbo || !tt_mem_readable((BYTE *)pbo + sizeof(ULONG), sizeof(void *))) return nullptr;
+    if (!pbo) return nullptr;
+    const BYTE *slot = (const BYTE *)pbo + offsetof(BRUSHOBJ_, pvRbrush);
+    if (!tt_mem_readable(slot, sizeof(void *))) return nullptr;
     void *mem = nullptr;
-    memcpy(&mem, (BYTE *)pbo + sizeof(ULONG), sizeof mem);
+    memcpy(&mem, slot, sizeof mem);
     return mem;
 }
 static WINAPI ULONG tt_BRUSHOBJ_ulGetBrushColor(void *pbo)
@@ -3426,7 +3505,11 @@ static WINAPI ULONG tt_BRUSHOBJ_ulGetBrushColor(void *pbo)
 static WINAPI ULONG tt_CLIPOBJ_cEnumStart(void *pco, BOOL bAll, ULONG iType, ULONG iDir, ULONG cLimit)
 {
     (void)bAll; (void)iType; (void)iDir; (void)cLimit;
-    if (pco && tt_mem_writable(pco, sizeof(EngClipObj))) ((EngClipObj *)pco)->enum_done = false;
+    if (pco && tt_mem_readable(pco, sizeof(EngClipObj))) {
+        tt::ScopedLock l(g_eng_lock);
+        if (g_clip_enum_done.size() < 4096 || g_clip_enum_done.count(pco))
+            g_clip_enum_done[pco] = false;
+    }
     return 1u;
 }
 static WINAPI BOOL tt_CLIPOBJ_bEnum(void *pco, ULONG cj, ULONG *pul)
@@ -3434,11 +3517,21 @@ static WINAPI BOOL tt_CLIPOBJ_bEnum(void *pco, ULONG cj, ULONG *pul)
     if (!pul || cj < sizeof(ULONG) || !tt_mem_writable(pul, cj)) return FALSE;
     *pul = 0;
     if (!pco || !tt_mem_readable(pco, sizeof(EngClipObj))) return FALSE;
-    auto *c = (EngClipObj *)pco;
-    if (!c->enum_done && cj >= sizeof(ULONG) + sizeof(RECT)) {
+    EngClipObj c{};
+    memcpy(&c, pco, sizeof c);
+    bool already_done = false;
+    {
+        tt::ScopedLock l(g_eng_lock);
+        auto it = g_clip_enum_done.find(pco);
+        if (it != g_clip_enum_done.end() && it->second) already_done = true;
+        else if (cj >= sizeof(ULONG) + sizeof(RECT)) {
+            if (g_clip_enum_done.size() < 4096 || it != g_clip_enum_done.end())
+                g_clip_enum_done[pco] = true;
+        }
+    }
+    if (!already_done && cj >= sizeof(ULONG) + sizeof(RECT)) {
         *pul = 1u;
-        memcpy((BYTE *)pul + sizeof(ULONG), &c->rclBounds, sizeof(RECT));
-        c->enum_done = true;
+        memcpy((BYTE *)pul + sizeof(ULONG), &c.rclBounds, sizeof(RECT));
     }
     return FALSE;
 }
@@ -3481,7 +3574,7 @@ static WINAPI LONG tt_HT_Get8BPPMaskPalette(void *pPaletteEntry, BOOL use8bpp, B
 
 static WINAPI void tt_PATHOBJ_vEnumStart(void *ppo) { (void)ppo; }
 static WINAPI BOOL tt_PATHOBJ_bEnum(void *ppo, void *ppd)
-{ (void)ppo; if (ppd && tt_mem_writable(ppd, 16)) memset(ppd, 0, 16); return FALSE; }
+{ (void)ppo; if (ppd && tt_mem_writable(ppd, sizeof(PATHDATA_))) memset(ppd, 0, sizeof(PATHDATA_)); return FALSE; }
 static WINAPI void tt_PATHOBJ_vEnumStartClipLines(void *ppo, void *pco, void *pso, void *pla)
 { (void)ppo; (void)pco; (void)pso; (void)pla; }
 static WINAPI BOOL tt_PATHOBJ_bEnumClipLines(void *ppo, ULONG cb, void *pcl)
@@ -3540,15 +3633,17 @@ static WINAPI ULONG tt_XLATEOBJ_iXlate(void *pxlo, ULONG iColor) { (void)pxlo; r
 static WINAPI ULONG *tt_XLATEOBJ_piVector(void *pxlo) { (void)pxlo; return nullptr; }
 
 /* ---- DirectDraw fullscreen sprites + visibility uniqueness + 57 DdEntry0..56 KM thunks ---- */
-static WINAPI HANDLE tt_DdCreateFullscreenSprite(HDC hdc, COLORREF crKey, HANDLE *phSprite)
+static WINAPI HANDLE tt_DdCreateFullscreenSprite(HDC hdc, COLORREF crKey, HANDLE *phSprite, HDC *phdcSprite)
 {
     if (phSprite && tt_mem_writable(phSprite, sizeof(HANDLE))) *phSprite = nullptr;
+    if (phdcSprite && tt_mem_writable(phdcSprite, sizeof(HDC))) *phdcSprite = nullptr;
     if (!hdc) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     (void)crKey;
     HANDLE h = eng_alloc_handle();
     tt::ScopedLock l(g_eng_lock);
     g_dd_sprites[h] = { hdc, nullptr, 0 };
     if (phSprite && tt_mem_writable(phSprite, sizeof(HANDLE))) *phSprite = h;
+    if (phdcSprite && tt_mem_writable(phdcSprite, sizeof(HDC))) *phdcSprite = hdc;
     return h;
 }
 static WINAPI BOOL tt_DdDestroyFullscreenSprite(HDC hdc, HANDLE hSprite)

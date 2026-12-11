@@ -891,15 +891,18 @@ static WINAPI HDC tt_bCreateDCW(const WCHAR *pwszDriver, const WCHAR *pwszDevice
 static WINAPI BOOL tt_InternalDeleteDC(HDC hdc, DWORD flags)
 {
     (void)flags;
+    if (hdc) {
+        tt::ScopedLock l(gdi_ext_lock);
+        g_dc_pldc.erase(hdc);
+    }
     typedef BOOL (WINAPI *ddc_t)(HDC);
     static void *s_ddc;
     auto fn = g_fn<ddc_t>(&s_ddc, "gdi32", "DeleteDC");
     return fn ? fn(hdc) : FALSE;
 }
 
-static WINAPI BOOL tt_InternalDeleteObject(HGDIOBJ obj, DWORD flags)
+static WINAPI BOOL tt_InternalDeleteObject(HGDIOBJ obj)
 {
-    (void)flags;
     typedef BOOL (WINAPI *do_t)(HGDIOBJ);
     static void *s_do;
     auto fn = g_fn<do_t>(&s_do, "gdi32", "DeleteObject");
