@@ -1428,3 +1428,483 @@ p6.media.avrt.SetMmThreadW.unknown_task	OK	0x0	0x60e
 p6.media.avrt.SetMmThreadW.null_task	EXC	0xc0000005	-	
 p6.media.avrt.SetMmThreadW.null_idx	EXC	0xc0000005	-	
 p6.media.avrt.RevertMmThread.null	OK	0x0	0x6	
+p7.dup.spawn_child	OK	0x1	UNCHANGED	
+p7.dup.to_child.thread_real	OK	0x1	UNCHANGED	nz=1
+p7.dup.from_child.thread_real	OK	0x1	UNCHANGED	q=0x0 cl=1
+p7.dup.to_child.thread_pseudo	OK	0x1	UNCHANGED	nz=1
+p7.dup.from_child.thread_pseudo	OK	0x1	UNCHANGED	q=0x0 cl=1
+p7.dup.close_remote.thread_pseudo	OK	0x1	0x6	second=0 g2=0x6
+p7.dup.to_child.proc_real	OK	0x1	UNCHANGED	nz=1
+p7.dup.from_child.proc_real	OK	0x1	UNCHANGED	q=0x0 cl=1
+p7.dup.to_child.proc_pseudo	OK	0x1	UNCHANGED	nz=1
+p7.dup.from_child.proc_pseudo	OK	0x1	UNCHANGED	q=0x0 cl=1
+p7.dup.close_remote.proc_pseudo	OK	0x1	0x6	second=0 g2=0x6
+p7.dup.to_child.event	OK	0x1	UNCHANGED	nz=1
+p7.dup.from_child.event	OK	0x1	UNCHANGED	q=0x0 cl=1
+p7.dup.close_remote.event	OK	0x1	0x6	second=0 g2=0x6
+p7.dup.to_child.mutex	OK	0x1	UNCHANGED	nz=1
+p7.dup.from_child.mutex	OK	0x1	UNCHANGED	q=0x0 cl=1
+p7.dup.to_child.semaphore	OK	0x1	UNCHANGED	nz=1
+p7.dup.from_child.semaphore	OK	0x1	UNCHANGED	q=0x0 cl=1
+p7.dup.to_child.timer	OK	0x1	UNCHANGED	nz=1
+p7.dup.from_child.timer	OK	0x1	UNCHANGED	q=0x0 cl=1
+p7.dup.to_child.file	OK	0x1	UNCHANGED	nz=1
+p7.dup.from_child.file	OK	0x1	UNCHANGED	q=0x0 cl=1
+p7.dup.close_remote.file	OK	0x1	0x6	second=0 g2=0x6
+p7.dup.to_child.namedpipe	OK	0x1	UNCHANGED	nz=1
+p7.dup.from_child.namedpipe	OK	0x1	UNCHANGED	q=0x0 cl=1
+p7.dup.to_child.section	OK	0x1	UNCHANGED	nz=1
+p7.dup.from_child.section	OK	0x1	UNCHANGED	q=0x0 cl=1
+p7.dup.close_remote.section	OK	0x1	0x6	second=0 g2=0x6
+p7.dup.to_child.job	OK	0x1	UNCHANGED	nz=1
+p7.dup.from_child.job	OK	0x1	UNCHANGED	q=0x0 cl=1
+p7.dup.to_child.iocp	OK	0x1	UNCHANGED	nz=1
+p7.dup.from_child.iocp	OK	0x1	UNCHANGED	q=0x0 cl=1
+p7.dup.to_child.token	OK	0x1	UNCHANGED	nz=1
+p7.dup.from_child.token	OK	0x1	UNCHANGED	q=0x0 cl=1
+p7.dup.close_remote.token	OK	0x1	0x6	second=0 g2=0x6
+p7.dup.to_child.regkey	OK	0x1	UNCHANGED	nz=1
+p7.dup.from_child.regkey	OK	0x1	UNCHANGED	q=0x0 cl=1
+p7.dup.close_remote.regkey	OK	0x1	0x6	second=0 g2=0x6
+p7.dup.child_thread_roundtrip	OK	0x1	UNCHANGED	
+p7.dup.predef_hkcu	OK	0x0	0x6	
+p7.dup.nt.null_dst_proc_same_access	OK	0xc000000d	UNCHANGED	
+p7.dup.nt.close_source_null_dst	OK	0x0	0x0	close2=0xc0000008
+p7.dup.nt.bogus_src_proc	OK	0xc0000008	UNCHANGED	
+p7.dup.nt.bogus_dst_proc	OK	0xc0000008	UNCHANGED	
+p7.dup.nt.bogus_src_handle	OK	0xc0000008	UNCHANGED	
+p7.dup.nt.null_target_handle_valid_dst	OK	0x0	UNCHANGED	
+p7.dup.nt.self_pseudo_thread	OK	0x0	UNCHANGED	real=1
+p7.dup.inherit.true_mask	OK	0xff	0x0	
+p7.dup.inherit.type.event	OK	0x1	UNCHANGED	
+p7.dup.inherit.type.mutex	OK	0x1	UNCHANGED	
+p7.dup.inherit.type.semaphore	OK	0x1	UNCHANGED	
+p7.dup.inherit.type.timer	OK	0x1	UNCHANGED	
+p7.dup.inherit.type.file	OK	0x1	UNCHANGED	
+p7.dup.inherit.type.pipe_rd	OK	0x1	UNCHANGED	
+p7.dup.inherit.type.section	OK	0x1	UNCHANGED	
+p7.dup.inherit.type.job	OK	0x1	UNCHANGED	
+p7.dup.inherit.type.non_inh_event	OK	0x0	UNCHANGED	
+p7.dup.inherit.false_mask	OK	0x0	0x0	
+p7.ntinfo.qit.c0.bogus_h_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c0.valid_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c0.valid_badptr	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c0.valid_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c1.bogus_h_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c1.valid_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c1.valid_badptr	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c1.valid_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c9.bogus_h_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c9.valid_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c9.valid_badptr	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c9.valid_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c12.bogus_h_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c12.valid_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c12.valid_badptr	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c12.valid_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c17.bogus_h_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c17.valid_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c17.valid_badptr	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c17.valid_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c20.bogus_h_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c20.valid_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c20.valid_badptr	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c20.valid_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c23.bogus_h_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c23.valid_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c23.valid_badptr	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c23.valid_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c65535.bogus_h_wlen	OK	0xc0000003	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c65535.valid_null0	OK	0xc0000003	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c65535.valid_badptr	OK	0xc0000003	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c65535.valid_wlen	OK	0xc0000003	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.sit.c0.bogus_h_wlen	OK	0xc0000003	UNCHANGED	
+p7.ntinfo.sit.c0.bogus_h_null0	OK	0xc0000003	UNCHANGED	
+p7.ntinfo.sit.c0.valid_wlen	OK	0xc0000003	UNCHANGED	
+p7.ntinfo.sit.c0.valid_badptr	OK	0xc0000003	UNCHANGED	
+p7.ntinfo.sit.c17.bogus_h_wlen	OK	0xc0000004	UNCHANGED	
+p7.ntinfo.sit.c17.bogus_h_null0	OK	0xc0000008	UNCHANGED	
+p7.ntinfo.sit.c17.valid_wlen	OK	0xc0000004	UNCHANGED	
+p7.ntinfo.sit.c17.valid_badptr	OK	0xc0000004	UNCHANGED	
+p7.ntinfo.sit.c65535.bogus_h_wlen	OK	0xc0000003	UNCHANGED	
+p7.ntinfo.sit.c65535.bogus_h_null0	OK	0xc0000003	UNCHANGED	
+p7.ntinfo.sit.c65535.valid_wlen	OK	0xc0000003	UNCHANGED	
+p7.ntinfo.sit.c65535.valid_badptr	OK	0xc0000003	UNCHANGED	
+p7.ntinfo.sit.c17.valid_null0	OK	0x0	UNCHANGED	
+p7.ntinfo.sit.c17.valid_len4	OK	0xc0000004	UNCHANGED	
+p7.ntinfo.qip.c0.bogus_h_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c0.valid_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c0.valid_badptr	OK	0xc0000005	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c0.valid_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c7.bogus_h_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c7.valid_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c7.valid_badptr	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c7.valid_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c26.bogus_h_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c26.valid_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c26.valid_badptr	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c26.valid_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c27.bogus_h_wlen	OK	0xc0000008	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c27.valid_null0	OK	0xc0000004	UNCHANGED	rl=GT0
+p7.ntinfo.qip.c27.valid_badptr	OK	0xc0000004	UNCHANGED	rl=GT0
+p7.ntinfo.qip.c27.valid_wlen	OK	0xc0000004	UNCHANGED	rl=GT0
+p7.ntinfo.qip.c29.bogus_h_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c29.valid_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c29.valid_badptr	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c29.valid_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c30.bogus_h_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c30.valid_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c30.valid_badptr	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c30.valid_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c31.bogus_h_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c31.valid_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c31.valid_badptr	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c31.valid_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c36.bogus_h_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c36.valid_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c36.valid_badptr	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c36.valid_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c65535.bogus_h_wlen	OK	0xc0000003	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c65535.valid_null0	OK	0xc0000003	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c65535.valid_badptr	OK	0xc0000003	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c65535.valid_wlen	OK	0xc0000003	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.sip.c0.bogus_h_wlen	OK	0xc0000003	UNCHANGED	
+p7.ntinfo.sip.c0.valid_wlen	OK	0xc0000003	UNCHANGED	
+p7.ntinfo.sip.c0.valid_badptr	OK	0xc0000003	UNCHANGED	
+p7.ntinfo.sip.c29.bogus_h_wlen	OK	0xc0000004	UNCHANGED	
+p7.ntinfo.sip.c29.valid_wlen	OK	0xc0000004	UNCHANGED	
+p7.ntinfo.sip.c29.valid_badptr	OK	0xc0000005	UNCHANGED	
+p7.ntinfo.sip.c65535.bogus_h_wlen	OK	0xc0000003	UNCHANGED	
+p7.ntinfo.sip.c65535.valid_wlen	OK	0xc0000003	UNCHANGED	
+p7.ntinfo.sip.c65535.valid_badptr	OK	0xc0000003	UNCHANGED	
+p7.ntinfo.qobj.c0.bogus_h_wlen	OK	0xc0000008	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qobj.c0.valid_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qobj.c0.valid_badptr	OK	0xc0000005	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qobj.c0.valid_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qobj.c1.bogus_h_wlen	OK	0xc0000008	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qobj.c1.valid_null0	OK	0xc0000004	UNCHANGED	rl=GT0
+p7.ntinfo.qobj.c1.valid_badptr	OK	0xc0000005	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qobj.c1.valid_wlen	OK	0xc0000004	UNCHANGED	rl=GT0
+p7.ntinfo.qobj.c2.bogus_h_wlen	OK	0xc0000008	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qobj.c2.valid_null0	OK	0xc0000004	UNCHANGED	rl=GT0
+p7.ntinfo.qobj.c2.valid_badptr	OK	0xc0000005	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qobj.c2.valid_wlen	OK	0xc0000004	UNCHANGED	rl=GT0
+p7.ntinfo.qobj.c65535.bogus_h_wlen	OK	0xc0000008	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qobj.c65535.valid_null0	OK	0xc0000003	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qobj.c65535.valid_badptr	OK	0xc0000005	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qobj.c65535.valid_wlen	OK	0xc0000003	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qif.c4.bogus_h_wlen	OK	0xc0000004	UNCHANGED	ios=UNCH
+p7.ntinfo.qif.c4.valid_null0	OK	0xc0000004	UNCHANGED	ios=UNCH
+p7.ntinfo.qif.c4.valid_badptr	OK	0x80000002	UNCHANGED	ios=UNCH
+p7.ntinfo.qif.c4.valid_wlen	OK	0xc0000004	UNCHANGED	ios=UNCH
+p7.ntinfo.qif.c5.bogus_h_wlen	OK	0xc0000004	UNCHANGED	ios=UNCH
+p7.ntinfo.qif.c5.valid_null0	OK	0xc0000004	UNCHANGED	ios=UNCH
+p7.ntinfo.qif.c5.valid_badptr	OK	0x80000002	UNCHANGED	ios=UNCH
+p7.ntinfo.qif.c5.valid_wlen	OK	0xc0000004	UNCHANGED	ios=UNCH
+p7.ntinfo.qif.c9.bogus_h_wlen	OK	0xc0000004	UNCHANGED	ios=UNCH
+p7.ntinfo.qif.c9.valid_null0	OK	0xc0000004	UNCHANGED	ios=UNCH
+p7.ntinfo.qif.c9.valid_badptr	OK	0xc0000005	UNCHANGED	ios=UNCH
+p7.ntinfo.qif.c9.valid_wlen	OK	0xc0000004	UNCHANGED	ios=UNCH
+p7.ntinfo.qif.c14.bogus_h_wlen	OK	0xc0000004	UNCHANGED	ios=UNCH
+p7.ntinfo.qif.c14.valid_null0	OK	0xc0000004	UNCHANGED	ios=UNCH
+p7.ntinfo.qif.c14.valid_badptr	OK	0x80000002	UNCHANGED	ios=UNCH
+p7.ntinfo.qif.c14.valid_wlen	OK	0xc0000004	UNCHANGED	ios=UNCH
+p7.ntinfo.qif.c65535.bogus_h_wlen	OK	0xc0000003	UNCHANGED	ios=UNCH
+p7.ntinfo.qif.c65535.valid_null0	OK	0xc0000003	UNCHANGED	ios=UNCH
+p7.ntinfo.qif.c65535.valid_badptr	OK	0xc0000003	UNCHANGED	ios=UNCH
+p7.ntinfo.qif.c65535.valid_wlen	OK	0xc0000003	UNCHANGED	ios=UNCH
+p7.ntinfo.qif.c5.null_iosb	OK	0xc0000005	UNCHANGED	
+p7.ntinfo.qtok.c1.bogus_h_wlen	OK	0xc0000008	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qtok.c1.valid_null0	OK	0xc0000023	UNCHANGED	rl=GT0
+p7.ntinfo.qtok.c1.valid_badptr	OK	0xc0000005	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qtok.c1.valid_wlen	OK	0xc0000023	UNCHANGED	rl=GT0
+p7.ntinfo.qtok.c8.bogus_h_wlen	OK	0xc0000008	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qtok.c8.valid_null0	OK	0xc0000023	UNCHANGED	rl=0x4
+p7.ntinfo.qtok.c8.valid_badptr	OK	0xc0000005	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qtok.c8.valid_wlen	OK	0xc0000023	UNCHANGED	rl=0x4
+p7.ntinfo.qtok.c18.bogus_h_wlen	OK	0xc0000008	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qtok.c18.valid_null0	OK	0xc0000023	UNCHANGED	rl=0x4
+p7.ntinfo.qtok.c18.valid_badptr	OK	0xc0000005	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qtok.c18.valid_wlen	OK	0xc0000023	UNCHANGED	rl=0x4
+p7.ntinfo.qtok.c20.bogus_h_wlen	OK	0xc0000004	UNCHANGED	rl=0x4
+p7.ntinfo.qtok.c20.valid_null0	OK	0xc0000004	UNCHANGED	rl=0x4
+p7.ntinfo.qtok.c20.valid_badptr	OK	0xc0000005	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qtok.c20.valid_wlen	OK	0xc0000004	UNCHANGED	rl=0x4
+p7.ntinfo.qtok.c65535.bogus_h_wlen	OK	0xc0000003	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qtok.c65535.valid_null0	OK	0xc0000003	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qtok.c65535.valid_badptr	OK	0xc0000005	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qtok.c65535.valid_wlen	OK	0xc0000003	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qsi.c0.null0	OK	0xc0000004	UNCHANGED	rl=0x40
+p7.ntinfo.qsi.c0.wlen3	OK	0xc0000004	UNCHANGED	rl=0x40
+p7.ntinfo.qsi.c0.badptr64	OK	0xc0000005	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qsi.c2.null0	OK	0xc0000004	UNCHANGED	rl=0x178
+p7.ntinfo.qsi.c2.wlen3	OK	0xc0000004	UNCHANGED	rl=0x178
+p7.ntinfo.qsi.c2.badptr64	OK	0xc0000005	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qsi.c5.null0	OK	0xc0000004	UNCHANGED	rl=GT0
+p7.ntinfo.qsi.c5.wlen3	OK	0xc0000004	UNCHANGED	rl=GT0
+p7.ntinfo.qsi.c5.badptr64	OK	0xc0000005	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qsi.c11.null0	OK	0xc0000004	UNCHANGED	rl=GT0
+p7.ntinfo.qsi.c11.wlen3	OK	0xc0000004	UNCHANGED	rl=GT0
+p7.ntinfo.qsi.c11.badptr64	OK	0xc0000005	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qsi.c35.null0	OK	0xc0000004	UNCHANGED	rl=0x2
+p7.ntinfo.qsi.c35.wlen3	OK	0x0	UNCHANGED	rl=0x2
+p7.ntinfo.qsi.c35.badptr64	OK	0xc0000005	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qsi.c64.null0	OK	0xc0000004	UNCHANGED	rl=GT0
+p7.ntinfo.qsi.c64.wlen3	OK	0xc0000004	UNCHANGED	rl=GT0
+p7.ntinfo.qsi.c64.badptr64	OK	0xc0000005	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qsi.c103.null0	OK	0xc0000004	UNCHANGED	rl=0x8
+p7.ntinfo.qsi.c103.wlen3	OK	0xc0000004	UNCHANGED	rl=0x8
+p7.ntinfo.qsi.c103.badptr64	OK	0xc0000005	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qsi.c140.null0	OK	0xc0000023	UNCHANGED	rl=GT0
+p7.ntinfo.qsi.c140.wlen3	OK	0xc0000023	UNCHANGED	rl=GT0
+p7.ntinfo.qsi.c140.badptr64	OK	0xc0000005	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qsi.c159.null0	OK	0xc00000f0	UNCHANGED	rl=0
+p7.ntinfo.qsi.c159.wlen3	OK	0xc00000f0	UNCHANGED	rl=0
+p7.ntinfo.qsi.c159.badptr64	OK	0xc0000005	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qsi.c65535.null0	OK	0xc0000003	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qsi.c65535.wlen3	OK	0xc0000003	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qsi.c65535.badptr64	OK	0xc0000005	UNCHANGED	rl=UNCHANGED
+p7.ctx.get.sentinel.debug_regs	OK	0x1	UNCHANGED	c=1 i=1 s=1 d=0 f=1
+p7.ctx.get.sentinel.control	OK	0x1	UNCHANGED	c=0 i=1 s=1 d=1 f=1
+p7.ctx.get.sentinel.integer	OK	0x1	UNCHANGED	c=1 i=0 s=1 d=1 f=1
+p7.ctx.get.sentinel.floating_point	OK	0x1	UNCHANGED	c=1 i=1 s=1 d=1 f=0
+p7.ctx.get.sentinel.segments	OK	0x1	UNCHANGED	c=1 i=1 s=0 d=1 f=1
+p7.ctx.set_get.integer_roundtrip	OK	0x1	UNCHANGED	match=1
+p7.ctx.set_get.dr0_roundtrip	OK	0x1	UNCHANGED	dr0=1 l0=1
+p7.ctx.get.bogus_handle	OK	0x0	0x6	
+p7.ctx.get.null_ctx	OK	0x0	0x3e6	
+p7.ctx.set.bogus_handle	OK	0x0	0x6	
+p7.ctx.set.null_ctx	OK	0x0	0x3e6	
+p7.ctx.get.current_thread	OK	0x1	UNCHANGED	
+p7.ctx.ntcreatethreadex.susp_null_arg	OK	0x0	UNCHANGED	nz=1
+p7.ctx.ntcreatethreadex.null_arg_init_ctx	OK	0x1	UNCHANGED	start=1 arg0=1
+p7.ctx.ntcreatethreadex.resume_exit_null	OK	0x0	UNCHANGED	p1=1 p2=0 w=0
+p7.ctx.ntcreatethreadex.susp_nonnull_arg	OK	0x0	UNCHANGED	
+p7.ctx.ntcreatethreadex.nonnull_init_and_hijack	OK	0x4242	UNCHANGED	init=1 set=1
+p7.ctx.ntcreatethreadex.null_out	OK	0xc0000005	UNCHANGED	
+p7.ctx.ntcreatethreadex.bogus_proc	OK	0xc0000008	UNCHANGED	
+p7.ctx.ntcreatethreadex.bad_flags	OK	0xc00000f5	UNCHANGED	
+p7.exc.page_guard.read_oneshot	OK	0x80000001	UNCHANGED	cnt=1 rw=0 addr=1 v=1 prot=0x4 bt=1 vch=1
+p7.exc.page_guard.write_oneshot	OK	0x80000001	UNCHANGED	cnt=1 rw=1 addr=1 v=1
+p7.exc.noaccess.priv.read	OK	0xc0000005	UNCHANGED	cnt=1 rw=0 addr=1 b=0xc3
+p7.exc.noaccess.priv.write	OK	0xc0000005	UNCHANGED	cnt=1 rw=1 addr=1
+p7.exc.noaccess.priv.exec	OK	0xc0000005	UNCHANGED	cnt=1 rw=8 addr=1
+p7.exc.noaccess.mapped.read	OK	0xc0000005	UNCHANGED	cnt=1 rw=0 addr=1 b=0xc3
+p7.exc.noaccess.mapped.write	OK	0xc0000005	UNCHANGED	cnt=1 rw=1 addr=1
+p7.exc.noaccess.mapped.exec	OK	0xc0000005	UNCHANGED	cnt=1 rw=8 addr=1
+p7.exc.tf_single_step	OK	0x80000004	UNCHANGED	cnt=1 bs=0
+p7.exc.hwbp.dr0_write	OK	0x80000004	UNCHANGED	cnt=1 b0=1 val=1
+p7.exc.hwbp.dr0_exec	OK	0x80000004	UNCHANGED	cnt=1 b0=1 ran=1
+p7.exc.raise_and_veh_continue	OK	0xe0000042	UNCHANGED	cnt=1 a0=0x1234 a1ok=1
+p7.exc.veh.order_first_vs_last	OK	0xd5	UNCHANGED	
+p7.exc.uef.swap_restore	OK	0x1	UNCHANGED	
+p7.exc.instr_cb.wrong_len	OK	0x80000002	UNCHANGED	
+p7.exc.instr_cb.bogus_proc	OK	0xc0000008	UNCHANGED	
+p7.exc.instr_cb.clear_null	OK	0x0	UNCHANGED	
+p7.exc.instr_cb.install_and_fire	OK	0x0	UNCHANGED	fired=1 clr=0x0
+p7.io.ov.pending_to_complete	OK	0x1	0x0	ip=0x103 gi=0x3e4 id=0x0 ih=12 nd=12
+p7.io.cancelioex.pending	OK	0x1	0x3e3	int=0xc0000120 gor=0 g=0x3e3
+p7.io.cancelioex.none_pending	OK	0x0	0x490	
+p7.io.cancelioex.bogus_handle	OK	0x0	0x6	
+p7.io.cancelio.bogus_handle	OK	0x0	0x6	
+p7.io.iocp.sync_read_posts_default	OK	0x1	0x0	r=1 b=8 k=0x4242 ov=1
+p7.io.skip_on_success.set_valid	OK	0x1	UNCHANGED	
+p7.io.skip_on_success.sync_skips_iocp	OK	0x1	0x102	r=1 q=0 gq=0x102 nr=8
+p7.io.skip_on_success.async_still_posts_iocp	OK	0x1	0x0	r=0 gr=0x3e5 b=8 k=0x4242
+p7.io.skip_on_success.bogus_handle	OK	0x0	0x6	
+p7.io.skip_on_success.bad_flags	OK	0x0	0x57	
+p7.io.skip_on_success.sync_file	OK	0x0	0x57	
+p7.io.iocp.post_and_get	OK	0x1	UNCHANGED	b=77 k=0x9999 ov=0x1230
+p7.io.iocp.gqcsex.empty_timeout0	OK	0x0	0x102	rem=0
+p7.io.iocp.gqcsex.zero_count	OK	0x0	0x57	
+p7.io.iocp.gqcsex.batch2	OK	0x1	UNCHANGED	rem=2 b0=11
+p7.io.apc.sleepex_non_alertable_vs_alertable	OK	0x1	UNCHANGED	no=0/0 yes=0xc0/2 seq=0x12 emp=0
+p7.io.apc.queue_bogus_thread	OK	0x0	0x6	
+p7.io.apc.queue_exited_thread	OK	0x0	0x1f	
+p7.io.apc.nttestalert_delivers_apc	OK	0x0	UNCHANGED	cnt=1 seq=0x5
+p7.io.apc.ntalertthread_then_testalert	OK	0x101	UNCHANGED	a=0x0 st2=0x0
+p7.io.apc.ntalertthread_then_waitex	OK	0x102	0x0	
+p7.io.apc.ntalertthread_bogus	OK	0xc0000008	UNCHANGED	
+p7.vm.priv.reserve_vq	OK	0x1	UNCHANGED	st=0x2000 ty=0x20000 p=0x0 ap=0x1
+p7.vm.priv.commit_ro_vq	OK	0x1	UNCHANGED	st=0x1000 ty=0x20000 p=0x2 ap=0x1
+p7.vm.ntunmap.mem_private	OK	0xc0000019	UNCHANGED	
+p7.vm.unmapview.mem_private	OK	0x0	0x1e7	
+p7.vm.cow.pagefile_before_write	OK	0x1	UNCHANGED	ty=0x40000 p=0x8 ap=0x8
+p7.vm.cow.pagefile_after_write	OK	0x1	UNCHANGED	ty=0x40000 p=0x4 ap=0x8 iso=1
+p7.vm.ntunmap.unaligned_interior	OK	0x0	UNCHANGED	
+p7.vm.cow.file_before_write	OK	0x0	UNCHANGED	
+p7.vm.cow.file_after_write	OK	0x0	UNCHANGED	
+p7.vm.ntunmap.null	OK	0xc0000019	UNCHANGED	
+p7.vm.ntunmap.unmapped_addr	OK	0xc0000019	UNCHANGED	
+p7.vm.ntunmap.bogus_proc	OK	0xc0000008	UNCHANGED	
+p7.vm.unmapview.null	OK	0x0	0x1e7	
+p7.vm.export_img.ntdll_NtClose	OK	0x1	0x0	i1=1 e1=1 m1=1 i2=1 e2=1 m2=1
+p7.vm.export_img.ntdll_RtlAllocateHeap	OK	0x1	0x0	i1=1 e1=1 m1=1 i2=1 e2=1 m2=1
+p7.vm.export_img.k32_CreateFileW	OK	0x1	0x0	i1=1 e1=1 m1=1 i2=1 e2=1 m2=1
+p7.vm.export_img.k32_VirtualAlloc	OK	0x1	0x0	i1=1 e1=1 m1=1 i2=1 e2=1 m2=1
+p7.vm.export_img.kbase_GetLastError	OK	0x1	0x0	i1=1 e1=1 m1=1 i2=1 e2=1 m2=1
+p7.vm.export_img.u32_GetMessageW	OK	0x1	0x0	i1=1 e1=1 m1=1 i2=1 e2=1 m2=1
+p7.vm.export_img.adv_RegOpenKeyExW	OK	0x1	0x0	i1=1 e1=1 m1=1 i2=1 e2=1 m2=1
+p7.vm.export_img.ntdll_base_hdr	OK	0x1	UNCHANGED	p=0x2 ap=0x80
+p7.sys.wmi.connect_cimv2	OK	0x0	0x36b7	
+p7.sys.wmi.Win32_SystemDriver	OK	0x0	0x0	rows=1 run=1 exist=1
+p7.sys.wmi.Win32_Service	OK	0x0	0x0	rows=1 run=1 exist=1
+p7.sys.wmi.Win32_Process.self_pe	OK	0x0	0x0	found=1 path=1 mz=1
+p7.sys.qsi5.self_pid_present	OK	0x0	UNCHANGED	found=1
+p7.sys.wvt.ntdll	OK	0x0	0x0	
+p7.sys.wvt.kernel32	OK	0x0	0x0	
+p7.sys.wvt.missing	OK	0x80092003	0x80092003	
+p7.sys.wvt.unsigned	OK	0x800b0003	0x800b0003	
+p7.sys.cqo.ntdll	OK	0x1	0x0	c=10 f=1
+p7.sys.cqo.kernel32	OK	0x1	0x0	c=10 f=1
+p7.sys.cqo.missing	OK	0x0	0x80070002	c=0 f=0
+p7.sys.cqo.unsigned	OK	0x0	0x80004005	c=0 f=0
+p7.ns.opendir.BaseNamedObjects	OK	0x0	UNCHANGED	
+p7.ns.querydir.BaseNamedObjects.single	OK	0x0	UNCHANGED	rl_gt0=1
+p7.ns.querydir.BaseNamedObjects.small	OK	0xc0000023	UNCHANGED	
+p7.ns.opendir.DosDevices	OK	0x0	UNCHANGED	
+p7.ns.querydir.DosDevices.single	OK	0x0	UNCHANGED	rl_gt0=1
+p7.ns.querydir.DosDevices.small	OK	0xc0000023	UNCHANGED	
+p7.ns.opendir.missing	OK	0xc0000034	UNCHANGED	
+p7.ns.querydir.bogus_handle	OK	0xc0000008	UNCHANGED	
+p7.ns.opensym.C_drive	OK	0x0	UNCHANGED	
+p7.ns.querysym.C_drive.valid	OK	0x0	UNCHANGED	dev=1 rl_gt0=1
+p7.ns.querysym.C_drive.small	OK	0xc0000023	UNCHANGED	rl_gt0=1
+p7.ns.opensym.missing	OK	0xc0000034	UNCHANGED	
+p7.ns.querydosdev.C_valid	OK	0x1	UNCHANGED	dev=1
+p7.ns.querydosdev.C_small	OK	0x0	0x7a	
+p7.ns.querydosdev.missing	OK	0x0	0x2	
+p7.ns.finalpath.dos	OK	0x1	0x0	pfx=1
+p7.ns.finalpath.nt	OK	0x1	UNCHANGED	pfx=1
+p7.ns.finalpath.guid	OK	0x1	0x0	pfx=1
+p7.ns.finalpath.none	OK	0x1	UNCHANGED	pfx=1
+p7.ns.finalpath.small_buf	OK	0x1	0x8	
+p7.ns.finalpath.bogus_handle	OK	0x0	0x6	
+p7.ldr.find_entry.ntdll	OK	0x0	UNCHANGED	nz=1
+p7.ldr.find_entry.invalid_addr	OK	0xc0000135	UNCHANGED	
+p7.ldr.notif.load_unload_dll	OK	0x0	UNCHANGED	ld=1 ul=1 unreg=0x0
+p7.ldr.notif.bad_flags	OK	0xc000000d	UNCHANGED	
+p7.ldr.notif.null_cookie	OK	0xc000000d	UNCHANGED	
+p7.ldr.notif.unreg_null	OK	0xc0000135	UNCHANGED	
+p7.ldr.getmodex.from_addr_self	OK	0x1	UNCHANGED	eq=1
+p7.ldr.getmodex.from_addr_invalid	OK	0x0	0x7e	
+p7.ldr.pctofilehdr.self	OK	0x1	UNCHANGED	
+p7.ldr.pctofilehdr.invalid	OK	0x1	UNCHANGED	
+p7.ldr.fls.thread_exit_destructor_order	OK	0x1	UNCHANGED	ec=2 eseq=0x12 fc=1 fseq=0x3
+p7.ldr.tls.get_valid_sets_gle0	OK	0x1	0x0	
+p7.ldr.tls.get_invalid_index	OK	0x0	0x57	
+p7.net.pipe.peek_empty	OK	0x1	UNCHANGED	rd=0 av=0 lf=0
+p7.net.pipe.peek_msg_partial	OK	0x1	UNCHANGED	rd=4 av=10 lf=6 av2=10
+p7.net.pipe.client_pid	OK	0x1	UNCHANGED	eq=1
+p7.net.pipe.server_pid	OK	0x1	UNCHANGED	eq=1
+p7.net.pipe.client_pid_bogus	OK	0x0	0x6	
+p7.net.pipe.peek_broken	OK	0x0	0x6d	
+p7.net.pipe.peek_bogus	OK	0x0	0x6	
+p7.net.wsaioctl.ext.ConnectEx	OK	0x0	0x0	nz=1 cb=8
+p7.net.wsaioctl.ext.AcceptEx	OK	0x0	0x0	nz=1 cb=8
+p7.net.wsaioctl.ext.WSARecvMsg	OK	0x0	0x0	nz=1 cb=8
+p7.net.wsaioctl.ext.GetAccAddrs	OK	0x0	0x0	nz=1 cb=8
+p7.net.wsaioctl.ext.bogus_guid	OK	0xffffffff	0x2726	wsa=10022
+p7.net.wsaioctl.ext.small_outbuf	OK	0xffffffff	0x271e	wsa=10014
+p7.net.wsa.eventselect_accept_read_close	OK	0x1	0x0	w1=0 acc=1 err=0 w2=0 rd=1
+p7.net.wsa.eventselect_invalid_sock	OK	0xffffffff	0x2736	wsa=10038
+p7.net.wsa.enumnetev_invalid_sock	OK	0xffffffff	0x2736	wsa=10038
+p7.net.wsa.enumnetev_null_out	OK	0xffffffff	0x2726	wsa=10022
+p7.ntinfo.qit.c0.bogus_h_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c1.bogus_h_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c9.bogus_h_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c12.bogus_h_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c17.bogus_h_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c20.bogus_h_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c23.bogus_h_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c65535.bogus_h_null0	OK	0xc0000003	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qit.c0.valid_basic	OK	0x0	UNCHANGED	rl=0x30
+p7.ntinfo.qit.c17.valid_hide_query	OK	0x0	UNCHANGED	v=0 rl=1
+p7.ntinfo.qip.c0.bogus_h_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c7.bogus_h_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c26.bogus_h_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c27.bogus_h_null0	OK	0xc0000008	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c29.bogus_h_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c30.bogus_h_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c31.bogus_h_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c36.bogus_h_null0	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c65535.bogus_h_null0	OK	0xc0000003	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qip.c7.valid_debugport	OK	0x0	UNCHANGED	dp0=1 rl=8
+p7.ntinfo.qip.c26.valid_wow64	OK	0x0	UNCHANGED	nz=0 rl=8
+p7.ntinfo.qip.c29.valid_breakonterm	OK	0x0	UNCHANGED	v=0 rl=4
+p7.ntinfo.qip.c30.valid_debugobj	OK	0xc0000353	UNCHANGED	
+p7.ntinfo.qip.c31.valid_debugflags	OK	0x0	UNCHANGED	v=1 rl=4
+p7.ntinfo.qip.c36.valid_cookie	OK	0x0	UNCHANGED	nz=1 rl=4
+p7.ntinfo.qsi.c0.valid_basic	OK	0x0	UNCHANGED	rl=0x40
+p7.ntinfo.qsi.c2.valid_perf	OK	0x0	UNCHANGED	rl_gt0=1
+p7.ntinfo.qsi.c35.valid_kdbg	OK	0x0	UNCHANGED	rl=2
+p7.ntinfo.qsi.c103.valid_ci	OK	0x0	UNCHANGED	rl=8
+p7.ntinfo.qsi.c5.small64	OK	0xc0000004	UNCHANGED	rl=GT0
+p7.ntinfo.qsi.c11.small64	OK	0xc0000004	UNCHANGED	rl=GT0
+p7.ntinfo.qsi.c64.small64	OK	0xc0000004	UNCHANGED	rl=GT0
+p7.ntinfo.qsi.c0.null_retlen	OK	0x0	UNCHANGED	
+p7.ntinfo.qsi.c65535.null_retlen	OK	0xc0000003	UNCHANGED	
+p7.ntinfo.sif.c14.bogus_h_wlen	OK	0xc0000004	UNCHANGED	
+p7.ntinfo.sif.c14.valid_wlen	OK	0xc0000004	UNCHANGED	
+p7.ntinfo.sif.c14.valid_badptr	OK	0x80000002	UNCHANGED	
+p7.ntinfo.sif.c14.null_iosb	OK	0xc0000005	UNCHANGED	
+p7.ntinfo.sif.c65535.valid	OK	0xc0000003	UNCHANGED	
+p7.ntinfo.sif.c65535.bogus_h	OK	0xc0000003	UNCHANGED	
+p7.ntinfo.qvif.c1.bogus_h_wlen	OK	0xc0000004	UNCHANGED	
+p7.ntinfo.qvif.c1.valid_wlen	OK	0xc0000004	UNCHANGED	
+p7.ntinfo.qvif.c1.valid_badptr	OK	0x80000002	UNCHANGED	
+p7.ntinfo.qvif.c5.bogus_h_wlen	OK	0xc0000004	UNCHANGED	
+p7.ntinfo.qvif.c5.valid_wlen	OK	0xc0000004	UNCHANGED	
+p7.ntinfo.qvif.c5.valid_badptr	OK	0xc0000005	UNCHANGED	
+p7.ntinfo.qvif.c65535.bogus_h_wlen	OK	0xc0000003	UNCHANGED	
+p7.ntinfo.qvif.c65535.valid_wlen	OK	0xc0000003	UNCHANGED	
+p7.ntinfo.qvif.c65535.valid_badptr	OK	0xc0000003	UNCHANGED	
+p7.ntinfo.qsec.c0.bogus_h_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qsec.c0.valid_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qsec.c0.valid_badptr	OK	0xc0000005	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qsec.c1.bogus_h_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qsec.c1.valid_wlen	OK	0xc0000004	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qsec.c1.valid_badptr	OK	0xc0000005	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qsec.c65535.bogus_h_wlen	OK	0xc0000003	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qsec.c65535.valid_wlen	OK	0xc0000003	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qsec.c65535.valid_badptr	OK	0xc0000005	UNCHANGED	rl=UNCHANGED
+p7.ntinfo.qsec.c0.valid_ok	OK	0x0	UNCHANGED	rl=0x18
+p7.vm.vprotect.reserved_uncommitted	OK	0x0	0x1e7	
+p7.vm.vprotect.invalid_prot0	OK	0x0	0x57	
+p7.vm.vprotect.invalid_prot_bits	OK	0x0	0x57	
+p7.vm.vprotect.null_oldprot	OK	0x0	0x3e6	
+p7.vm.ntqvm.c2.ntdll_mapped_name	OK	0x0	UNCHANGED	rl_gt0=1
+p7.vm.ntqvm.c2.mem_private	OK	0xc0000141	UNCHANGED	
+p7.vm.ntqvm.c2.small_buf	OK	0xc0000004	UNCHANGED	rl_gt0=1
+p7.vm.ntqvm.c0.bogus_proc	OK	0xc0000008	UNCHANGED	
+p7.vm.ntqvm.c65535.bad_cls	OK	0xc0000003	UNCHANGED	
+p7.vm.ntalloc.zero_size	OK	0xc000000d	UNCHANGED	
+p7.vm.ntalloc.bad_type	OK	0xc000000d	UNCHANGED	
+p7.vm.ntfree.release_nonzero_size	OK	0x0	UNCHANGED	
+p7.vm.ntfree.bogus_type	OK	0xc00000f2	UNCHANGED	
+p7.dup.handle_info.set_get_inherit	OK	0x1	UNCHANGED	f0=0x0 f1=0x1
+p7.dup.handle_info.bogus_handle	OK	0x0	0x6	
+p7.dup.compare_handles.same_dup	OK	0x1	UNCHANGED	
+p7.dup.compare_handles.diff_objs	OK	0x0	0x678	
+p7.dup.compare_handles.bogus	OK	0x0	0x6	
+p7.io.ntwait1.bogus_handle	OK	0xc0000008	UNCHANGED	
+p7.io.ntwait1.alertable_apc	OK	0xc0	UNCHANGED	cnt=1 seq=0x7
+p7.io.ntwaitn.zero_count	OK	0xc00000ef	UNCHANGED	
+p7.io.ntwaitn.too_many_65	OK	0xc00000ef	UNCHANGED	
+p7.io.ntwaitn.null_handles	OK	0xc0000005	UNCHANGED	
+p7.io.readfileex.completion_routine	OK	0x1	0x0	sw=0xc0 err=38 b=0
+p7.ctx.ntsuspend.bogus	OK	0xc0000008	UNCHANGED	
+p7.ctx.ntresume.bogus	OK	0xc0000008	UNCHANGED	
+p7.ctx.ntsuspend_resume.double_count	OK	0x1	UNCHANGED	p=1,2,1,0
+p7.ns.opensec.knowndlls_ntdll	OK	0x0	UNCHANGED	
+p7.ns.opensec.knowndlls_k32	OK	0x0	UNCHANGED	
+p7.ns.opensec.missing_sec	OK	0xc0000034	UNCHANGED	
+p7.net.pipe.get_info_srv	OK	0x1	UNCHANGED	fl=0x5 mi=2
+p7.net.pipe.get_info_cli	OK	0x1	UNCHANGED	fl=0x4
+p7.net.pipe.set_get_state	OK	0x1	UNCHANGED	st=0x3 ci=1
+p7.net.pipe.set_state_bogus	OK	0x0	0x6	
+p7.net.wsaioctl.ext.DisconnectEx	OK	0x0	0x0	nz=1 cb=8
+p7.net.wsaioctl.ext.TransmitFile	OK	0x0	0x0	nz=1 cb=8
+p7.net.wsaioctl.ext.WSASendMsg	OK	0x0	0x0	nz=1 cb=8
+p7.net.wsa.gso_type_and_acceptconn_pre	OK	0x1	0x0	ty=1 ac=0
+p7.net.wsa.gso_acceptconn_listening	OK	0x0	0x0	ac=1
