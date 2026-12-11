@@ -6468,8 +6468,32 @@ public:
     }
     HRESULT WINAPI Render(DWORD dwFlags) override
     {
-        (void)dwFlags;
-        return S_OK;
+        STREAM_TYPE_ st;
+        std::vector<std::shared_ptr<IAMMediaStream_>> snap;
+        pthread_mutex_lock(&lock_);
+        st = type_;
+        snap = streams_;
+        pthread_mutex_unlock(&lock_);
+        if (st == STREAMTYPE_WRITE_) {
+            if (dwFlags & 1u /* AMMSF_RENDERALLSTREAMS */) return E_INVALIDARG;
+            if (snap.empty()) return S_OK;
+            return (HRESULT)0x80040217u /* VFW_E_CANNOT_CONNECT */;
+        }
+        if (st == STREAMTYPE_TRANSFORM_) {
+            return snap.empty() ? S_OK : (HRESULT)0x80040208u /* VFW_E_INVALID_DIRECTION */;
+        }
+        if (snap.empty()) return S_OK;
+        for (auto &s : snap) {
+            IPin_ *pin = nullptr;
+            if (s->QueryInterface(IID_IPin, (void **)&pin) >= 0 && pin) {
+                IPin_ *peer = nullptr;
+                HRESULT chr = pin->ConnectedTo(&peer);
+                if (peer) peer->Release();
+                pin->Release();
+                if (chr >= 0) return S_OK;
+            }
+        }
+        return (HRESULT)0x80040217u /* VFW_E_CANNOT_CONNECT */;
     }
 };
 

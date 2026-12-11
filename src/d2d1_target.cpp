@@ -1545,12 +1545,15 @@ template <class I> struct DCFront : RTFront<I> {
         void *tex = nullptr;
         if (FAILED(d3d::qi(surface, IID_ID3D11Texture2D_, &tex)) || !tex) return E_INVALIDARG;
         void *d = d3d::device_of(tex);
-        float dx = r->dpix, dy = r->dpiy;
+        float dx = 96.0f, dy = 96.0f;
         HRESULT hr;
         if (d != r->dev->dev) hr = D2DERR_WRONG_RESOURCE_DOMAIN;
         else if (props && props->pixelFormat.alphaMode == D2D1_ALPHA_MODE_UNKNOWN) hr = D2DERR_UNSUPPORTED_PIXEL_FORMAT;
-        else if (props && !dpi_pair(props->dpiX, props->dpiY, &dx, &dy, r->dpix)) hr = E_INVALIDARG;
-        else hr = bitmap_wrap(r->dev, tex, props ? props->pixelFormat : D2D1_PIXEL_FORMAT{ 0, 0 }, dx, dy, (Bitmap **)out);
+        else if (props && (!std::isfinite(props->dpiX) || !std::isfinite(props->dpiY))) hr = E_INVALIDARG;
+        else {
+            if (props) { dx = props->dpiX; dy = props->dpiY; }
+            hr = bitmap_wrap(r->dev, tex, props ? props->pixelFormat : D2D1_PIXEL_FORMAT{ 0, 0 }, dx, dy, (Bitmap **)out);
+        }
         if (SUCCEEDED(hr) && props && (props->bitmapOptions & D2D1_BITMAP_OPTIONS_TARGET) && !((Bitmap *)*out)->rtv) {
             ((Bitmap *)*out)->Release(); *out = nullptr; hr = E_INVALIDARG;
         }

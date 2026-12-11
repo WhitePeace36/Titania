@@ -426,6 +426,8 @@ public:
         } else if (fmt == GUID_MetadataFormatChunkbKGD) {
             PROPVARIANT empty; memset(&empty, 0, sizeof empty);
             add_w("BackgroundColor", empty);
+        } else if (fmt == GUID_MetadataFormatGifComment) {
+            add_w("TextEntry", wic_pv_str("", 0));
         }
     }
     HRESULT load_stream(IStream_ *s, const GUID *pv, DWORD opts)
@@ -560,6 +562,36 @@ public:
                     }
                     parsed->Release();
                 }
+            }
+        } else if (fmt == GUID_MetadataFormatGifComment) {
+            size_t pos = 0;
+            if (n >= 2 && p[0] == 0x21 && p[1] == 0xFE) pos = 2;
+            std::string text;
+            while (pos < n) {
+                BYTE blen = p[pos++];
+                if (!blen) break;
+                size_t take = std::min<size_t>(blen, n - pos);
+                text.append((const char *)p + pos, take);
+                pos += take;
+            }
+            add_w("TextEntry", wic_pv_str(text.c_str(), text.size()));
+        } else if (fmt == GUID_MetadataFormatAPE) {
+            size_t pos = 0;
+            if (n >= 2 && p[0] == 0x21 && p[1] == 0xFF) pos = 2;
+            if (pos < n && p[pos] == 11 && pos + 1 + 11 <= n) {
+                pos++;
+                add_w("Application", wic_pv_blob(VT_UI1 | VT_VECTOR, p + pos, 11));
+                pos += 11;
+                std::vector<BYTE> data;
+                while (pos < n) {
+                    BYTE blen = p[pos++];
+                    if (!blen) break;
+                    size_t take = std::min<size_t>(blen, n - pos);
+                    data.push_back((BYTE)take);
+                    data.insert(data.end(), p + pos, p + pos + take);
+                    pos += take;
+                }
+                if (!data.empty()) add_w("Data", wic_pv_blob(VT_UI1 | VT_VECTOR, data.data(), data.size()));
             }
         } else if (fmt == GUID_MetadataFormatUnknown) {
             if (n) {

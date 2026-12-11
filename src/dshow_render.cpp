@@ -117,6 +117,23 @@ struct IVMRSurfaceAllocatorNotify9_ : tt::IUnknown {
     virtual HRESULT WINAPI AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, IDirect3DSurface9_ **s) = 0;
     virtual HRESULT WINAPI NotifyEvent(LONG code, LONG_PTR p1, LONG_PTR p2) = 0;
 };
+/* VMR-7 (strmif.h) */
+static const GUID IID_IVMRSurfaceAllocatorNotify_ = { 0xaada05a8, 0x5a4e, 0x4729, { 0xaf, 0x0b, 0xce, 0xa2, 0x7a, 0xed, 0x51, 0xe2 } };
+struct IVMRSurfaceAllocatorNotify7_;
+struct IVMRSurfaceAllocator7_ : tt::IUnknown {
+    virtual HRESULT WINAPI AllocateSurface(DWORD_PTR id, void *info, DWORD *n, void **s) = 0;
+    virtual HRESULT WINAPI FreeSurface(DWORD_PTR id) = 0;
+    virtual HRESULT WINAPI PrepareSurface(DWORD_PTR id, void *s, DWORD flags) = 0;
+    virtual HRESULT WINAPI AdviseNotify(IVMRSurfaceAllocatorNotify7_ *n) = 0;
+};
+struct IVMRSurfaceAllocatorNotify7_ : tt::IUnknown {
+    virtual HRESULT WINAPI AdviseSurfaceAllocator(DWORD_PTR id, IVMRSurfaceAllocator7_ *a) = 0;
+    virtual HRESULT WINAPI SetDDrawDevice(tt::IUnknown *d, HMONITOR m) = 0;
+    virtual HRESULT WINAPI ChangeDDrawDevice(tt::IUnknown *d, HMONITOR m) = 0;
+    virtual HRESULT WINAPI RestoreDDrawSurfaces() = 0;
+    virtual HRESULT WINAPI NotifyEvent(LONG code, LONG_PTR p1, LONG_PTR p2) = 0;
+    virtual HRESULT WINAPI SetBorderColor(DWORD c) = 0;
+};
 struct IVMRFilterConfig9_ : tt::IUnknown {
     virtual HRESULT WINAPI SetImageCompositor(tt::IUnknown *c) = 0;
     virtual HRESULT WINAPI SetNumberOfStreams(DWORD n) = 0;
@@ -370,6 +387,20 @@ public:
     HRESULT WINAPI AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, IDirect3DSurface9_ **s) override;
     HRESULT WINAPI NotifyEvent(LONG code, LONG_PTR p1, LONG_PTR p2) override;
 };
+class AllocNotify7 final : public IVMRSurfaceAllocatorNotify7_ {
+public:
+    VideoRenderer *r;
+    explicit AllocNotify7(VideoRenderer *v) : r(v) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI AdviseSurfaceAllocator(DWORD_PTR id, IVMRSurfaceAllocator7_ *a) override;
+    HRESULT WINAPI SetDDrawDevice(tt::IUnknown *d, HMONITOR m) override;
+    HRESULT WINAPI ChangeDDrawDevice(tt::IUnknown *d, HMONITOR m) override;
+    HRESULT WINAPI RestoreDDrawSurfaces() override;
+    HRESULT WINAPI NotifyEvent(LONG code, LONG_PTR p1, LONG_PTR p2) override;
+    HRESULT WINAPI SetBorderColor(DWORD c) override;
+};
 class EvrService final : public IMFGetService_ {
 public:
     VideoRenderer *r;
@@ -492,6 +523,7 @@ public:
     FilterConfig cfg_{ this };
     WindowlessControl wl_{ this };
     AllocNotify an_{ this };
+    AllocNotify7 an7_{ this };
     EvrService evs_{ this };
     EvrDisplay evd_{ this };
     EvrConfig evc_{ this };
@@ -527,6 +559,9 @@ public:
     IVMRImagePresenter9_ *presenter_ = nullptr;
     DWORD_PTR alloc_id_ = 0;
     IDirect3DDevice9_ *dev_ = nullptr;
+    IVMRSurfaceAllocator7_ *alloc7_ = nullptr;
+    tt::IUnknown *ddraw7_ = nullptr;
+    DWORD_PTR alloc7_id_ = 0;
     DWORD surfaces_ = 0, next_surface_ = 0;
     IDirect3DSurface9_ *staging_ = nullptr;
     bool presenting_ = false;
@@ -560,6 +595,8 @@ public:
         if (presenter_) presenter_->Release();
         if (alloc9_) alloc9_->Release();
         if (dev_) dev_->Release();
+        if (alloc7_) alloc7_->Release();
+        if (ddraw7_) ddraw7_->Release();
     }
     bool windowed() const { return kind_ != KIND_EVR && mode_ == VMRMode_Windowed; }
     HRESULT query_extra(const GUID &iid, void **out) override
@@ -571,6 +608,7 @@ public:
         else if (((iid == IID_IVMRWindowlessControl9 && kind_ == KIND_VMR9) || (iid == IID_IVMRWindowlessControl && kind_ == KIND_VMR7)) && mode_ == VMRMode_Windowless)
             p = static_cast<IVMRWindowlessControl_ *>(&wl_);
         else if (iid == IID_IVMRSurfaceAllocatorNotify9 && kind_ == KIND_VMR9 && mode_ == VMRMode_Renderless) p = static_cast<IVMRSurfaceAllocatorNotify9_ *>(&an_);
+        else if (iid == IID_IVMRSurfaceAllocatorNotify_ && kind_ == KIND_VMR7 && mode_ == VMRMode_Renderless) p = static_cast<IVMRSurfaceAllocatorNotify7_ *>(&an7_);
         else if (iid == IID_IVMRMixerControl9_ && kind_ == KIND_VMR9 && streams_ > 0) p = static_cast<IVMRMixerControl9_ *>(&mix_);
         else if (iid == IID_IMFGetService && kind_ == KIND_EVR) p = static_cast<IMFGetService_ *>(&evs_);
         else if (iid == IID_IEVRFilterConfig && kind_ == KIND_EVR) p = static_cast<IEVRFilterConfig_ *>(&evc_);
@@ -979,6 +1017,7 @@ DS_R_UNKNOWN(BasicVideoImpl)
 DS_R_UNKNOWN(FilterConfig)
 DS_R_UNKNOWN(WindowlessControl)
 DS_R_UNKNOWN(AllocNotify)
+DS_R_UNKNOWN(AllocNotify7)
 DS_R_UNKNOWN(EvrService)
 DS_R_UNKNOWN(EvrDisplay)
 DS_R_UNKNOWN(EvrConfig)
@@ -1401,7 +1440,7 @@ HRESULT FilterConfig::GetRenderingPrefs(DWORD *p) { if (!p) return E_POINTER; tt
 HRESULT FilterConfig::SetRenderingMode(DWORD m)
 {
     if (m != VMRMode_Windowed && m != VMRMode_Windowless && m != VMRMode_Renderless) return E_INVALIDARG;
-    if (m == VMRMode_Renderless && r->kind_ != KIND_VMR9) return E_NOTIMPL;   /* VMR-7's DirectDraw allocator-presenters */
+    if (m == VMRMode_Renderless && r->kind_ != KIND_VMR9 && r->kind_ != KIND_VMR7) return E_NOTIMPL;
     tt::ScopedLock l(r->lock_);
     if (r->connected_()) return VFW_E_WRONG_STATE;
     r->mode_ = m;
@@ -1472,6 +1511,7 @@ HRESULT WindowlessControl::SetVideoClippingWindow(HWND hwnd)
     if (!w32.IsWindow(hwnd)) return E_INVALIDARG;
     tt::ScopedLock l(r->lock_);
     r->clip_ = hwnd;
+    if (r->kind_ == KIND_VMR9 && r->mode_ == VMRMode_Windowless && !r->streams_) r->streams_ = 4;
     return S_OK;
 }
 HRESULT WindowlessControl::RepaintVideo(HWND hwnd, HDC hdc)
@@ -1606,6 +1646,47 @@ HRESULT AllocNotify::AllocateSurfaceHelper(VMR9AllocationInfo *info, DWORD *n, I
     return res;
 }
 HRESULT AllocNotify::NotifyEvent(LONG code, LONG_PTR p1, LONG_PTR p2) { r->notify(code, p1, p2); return S_OK; }
+
+/* ---- IVMRSurfaceAllocatorNotify (VMR-7) ---- */
+HRESULT AllocNotify7::AdviseSurfaceAllocator(DWORD_PTR id, IVMRSurfaceAllocator7_ *a)
+{
+    if (a) a->AddRef();
+    IVMRSurfaceAllocator7_ *old_alloc = nullptr;
+    bool wrong_state = false;
+    {
+        tt::ScopedLock l(r->lock_);
+        tt::ScopedLock p(r->present_lock_);
+        if (r->connected_()) {
+            wrong_state = true;
+            old_alloc = a;
+        } else {
+            old_alloc = r->alloc7_;
+            r->alloc7_ = a;
+            r->alloc7_id_ = id;
+        }
+    }
+    if (old_alloc) old_alloc->Release();
+    if (wrong_state) return VFW_E_WRONG_STATE;
+    if (a) a->AdviseNotify(this);
+    return S_OK;
+}
+HRESULT AllocNotify7::SetDDrawDevice(tt::IUnknown *d, HMONITOR)
+{
+    if (!d) return E_POINTER;
+    d->AddRef();
+    tt::IUnknown *old_dd = nullptr;
+    {
+        tt::ScopedLock p(r->present_lock_);
+        old_dd = r->ddraw7_;
+        r->ddraw7_ = d;
+    }
+    if (old_dd) old_dd->Release();
+    return S_OK;
+}
+HRESULT AllocNotify7::ChangeDDrawDevice(tt::IUnknown *d, HMONITOR m) { return SetDDrawDevice(d, m); }
+HRESULT AllocNotify7::RestoreDDrawSurfaces() { return S_OK; }
+HRESULT AllocNotify7::NotifyEvent(LONG code, LONG_PTR p1, LONG_PTR p2) { r->notify(code, p1, p2); return S_OK; }
+HRESULT AllocNotify7::SetBorderColor(DWORD c) { tt::ScopedLock l(r->frame_lock_); r->border_ = c; return S_OK; }
 
 /* ---- the EVR's display control ---- */
 HRESULT EvrService::GetService(const GUID &service, const GUID &iid, void **out)

@@ -367,7 +367,17 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                 if (f->sample_aspect_ratio.num)
                     geometry_->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, (ULONGLONG)f->sample_aspect_ratio.num << 32 | (UINT)f->sample_aspect_ratio.den);
                 if (!out_matches) {
-                    if (out_) { out_->Release(); out_ = nullptr; }
+                    if (out_) {
+                        TtAvOut o; IMFMediaType_ *full = nullptr;
+                        if (tt_av_output_type(out_, geometry_, &o, &full) >= 0 && full) {
+                            out_->Release();
+                            out_ = full;
+                            conv_.set_format(o);
+                        } else {
+                            out_->Release();
+                            out_ = nullptr;
+                        }
+                    }
                     return MF_E_TRANSFORM_STREAM_CHANGE;
                 }
             }
@@ -751,7 +761,11 @@ public:
             if (info_->video) {
                 IMFSample_ *s;
                 HRESULT hr = next(&s);
-                if (hr == MF_E_TRANSFORM_STREAM_CHANGE) { bufs[0].dwStatus = MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE; return hr; }
+                if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
+                    bufs[0].dwStatus = MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE;
+                    if (dst) *status = 1 /* MFT_PROCESS_OUTPUT_STATUS_NEW_STREAMS */;
+                    return hr;
+                }
                 if (hr < 0) return hr;
                 if (discontinuity_) { s->SetUINT32(MFSampleExtension_Discontinuity, 1); discontinuity_ = false; }
                 if (!dst) { bufs[0].pSample = s; return S_OK; }   /* the transform provides the sample */

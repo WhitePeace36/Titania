@@ -758,9 +758,11 @@ HRESULT WINAPI Services::GetService(const GUID &service, const GUID &iid, void *
 typedef HRESULT (*sink_factory)(IMFAttributes_ *attrs, IMFMediaSink_ **out);
 class SinkActivate final : public Attributes<SinkActivate, IMFActivate_> {
     sink_factory create_;
+    bool is_grabber_ = false;
+    bool shut_down_ = false;
     IMFMediaSink_ *sink_ = nullptr;
 public:
-    explicit SinkActivate(sink_factory f) : create_(f) {}
+    explicit SinkActivate(sink_factory f, bool is_grabber = false) : create_(f), is_grabber_(is_grabber) {}
     ~SinkActivate() { if (sink_) sink_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAttributes, &IID_IMFActivate }); }
     HRESULT WINAPI ActivateObject(const GUID &iid, void **out) override
@@ -768,6 +770,7 @@ public:
         if (!out) return E_POINTER;
         *out = nullptr;
         tt::ScopedLock l(lock_);
+        if (is_grabber_ && shut_down_) return MF_E_SHUTDOWN;
         if (!sink_) { HRESULT hr = create_(this, &sink_); if (hr < 0) { sink_ = nullptr; return hr; } }
         return sink_->QueryInterface(iid, out);
     }
@@ -776,13 +779,18 @@ public:
         IMFMediaSink_ *s = nullptr;
         {
             tt::ScopedLock l(lock_);
+            if (is_grabber_) shut_down_ = true;
             s = sink_; sink_ = nullptr;
         }
-        if (s) { s->Shutdown(); s->Release(); }
+        if (s) {
+            if (!is_grabber_) s->Shutdown();
+            s->Release();
+        }
         return S_OK;
     }
     HRESULT WINAPI DetachObject() override
     {
+        if (!is_grabber_) return E_NOTIMPL;
         IMFMediaSink_ *s = nullptr;
         {
             tt::ScopedLock l(lock_);
@@ -913,7 +921,7 @@ static WINAPI HRESULT tt_MFCreateSampleGrabberSinkActivate(IMFMediaType_ *type, 
 {
     if (!type || !cb || !out) return E_POINTER;
     *out = nullptr;
-    SinkActivate *a = new (std::nothrow) SinkActivate(create_grabber);
+    SinkActivate *a = new (std::nothrow) SinkActivate(create_grabber, true);
     if (!a) return E_OUTOFMEMORY;
     IMFMediaType_ *copy = nullptr;
     HRESULT hr = tt_mf_create_media_type(&copy);

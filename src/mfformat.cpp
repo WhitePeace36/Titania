@@ -2675,6 +2675,53 @@ public:
         UINT token = 0;
         IDirect3DDeviceManager9_evr *raw = nullptr;
         if (create_dm(&token, (void **)&raw) < 0 || !raw) return nullptr;
+        /* Initialize default D3D9 device on the desktop window (matching Windows EVR default presenter) */
+        typedef HMODULE (WINAPI *ll_t)(const char *);
+        typedef void *(WINAPI *gpa_t)(HMODULE, const char *);
+        typedef HWND (WINAPI *gdw_t)(void);
+        static void *ll_slot, *gpa_slot, *gdw_slot;
+        auto pLoadLib = (ll_t)tt_cached_builtin(&ll_slot, "kernel32", "LoadLibraryA");
+        auto pGetProc = (gpa_t)tt_cached_builtin(&gpa_slot, "kernel32", "GetProcAddress");
+        auto pGetDesk = (gdw_t)tt_cached_builtin(&gdw_slot, "user32", "GetDesktopWindow");
+        HMODULE d3d9_mod = pLoadLib ? pLoadLib("d3d9.dll") : nullptr;
+        typedef tt::IUnknown *(WINAPI *d3d9_create_t)(UINT);
+        auto pD3D9 = (d3d9_mod && pGetProc) ? (d3d9_create_t)pGetProc(d3d9_mod, "Direct3DCreate9") : nullptr;
+        if (pD3D9) {
+            tt::IUnknown *d3d9 = pD3D9(32 /* D3D_SDK_VERSION */);
+            if (d3d9) {
+                struct D3D9_PP_ {
+                    UINT BackBufferWidth, BackBufferHeight, BackBufferFormat, BackBufferCount;
+                    DWORD MultiSampleType, MultiSampleQuality, SwapEffect;
+                    HWND hDeviceWindow;
+                    BOOL Windowed, EnableAutoDepthStencil;
+                    DWORD AutoDepthStencilFormat, Flags;
+                    UINT FullScreen_RefreshRateInHz, PresentationInterval;
+                } pp{};
+                HWND desk = pGetDesk ? pGetDesk() : nullptr;
+                pp.BackBufferWidth = 1;
+                pp.BackBufferHeight = 1;
+                pp.BackBufferCount = 1;
+                pp.SwapEffect = 3 /* D3DSWAPEFFECT_COPY */;
+                pp.hDeviceWindow = desk;
+                pp.Windowed = TRUE;
+                pp.Flags = 0x10u /* D3DPRESENTFLAG_VIDEO */;
+                pp.PresentationInterval = 0x80000000u /* D3DPRESENT_INTERVAL_IMMEDIATE */;
+                void **vt = *(void ***)d3d9;
+                typedef HRESULT (WINAPI *cdev_t)(void *, UINT, DWORD, HWND, DWORD, D3D9_PP_ *, tt::IUnknown **);
+                auto pCreateDev = (cdev_t)vt[16];
+                tt::IUnknown *dev9 = nullptr;
+                HRESULT dhr = pCreateDev(d3d9, 0, 1 /* D3DDEVTYPE_HAL */, desk,
+                                         0x40u | 0x04u /* D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED */,
+                                         &pp, &dev9);
+                if (dhr < 0 || !dev9)
+                    dhr = pCreateDev(d3d9, 0, 1, desk, 0x20u | 0x04u /* SOFTWARE | MULTITHREADED */, &pp, &dev9);
+                if (dhr >= 0 && dev9) {
+                    raw->ResetDevice(dev9, token);
+                    dev9->Release();
+                }
+                d3d9->Release();
+            }
+        }
         EvrComBox<IDirect3DDeviceManager9_evr> *box = new (std::nothrow) EvrComBox<IDirect3DDeviceManager9_evr>(raw);
         if (!box) { raw->Release(); return nullptr; }
         EvrComBox<IDirect3DDeviceManager9_evr> *ret = nullptr;

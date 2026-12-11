@@ -112,8 +112,140 @@ public:
         }
         return *flags == 15 ? S_OK : S_FALSE;
     }
-    HRESULT WINAPI GetRepresentation(GUID, void **out) override { if (out) *out = nullptr; return MF_E_UNSUPPORTED_REPRESENTATION; }
-    HRESULT WINAPI FreeRepresentation(GUID, void *) override { return MF_E_UNSUPPORTED_REPRESENTATION; }
+    HRESULT WINAPI GetRepresentation(GUID rep, void **out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        static const GUID AM_MEDIA_TYPE_REP = { 0xe2e42ad2, 0x132c, 0x491e, { 0xa2, 0x68, 0x3c, 0x7c, 0x2d, 0xca, 0x18, 0x1f } };
+        static const GUID FMT_VideoInfo     = { 0x05589f80, 0xc356, 0x11ce, { 0xbf, 0x01, 0x00, 0xaa, 0x00, 0x55, 0x59, 0x5a } };
+        static const GUID FMT_WaveFormatEx  = { 0x05589f81, 0xc356, 0x11ce, { 0xbf, 0x01, 0x00, 0xaa, 0x00, 0x55, 0x59, 0x5a } };
+        static const GUID FMT_VideoInfo2    = { 0xf72a76a0, 0xeb0a, 0x11d0, { 0xac, 0xe4, 0x00, 0x00, 0xc0, 0xcc, 0x16, 0xba } };
+        bool is_am = guid_eq(rep, AM_MEDIA_TYPE_REP);
+        bool is_vi = guid_eq(rep, FMT_VideoInfo);
+        bool is_vi2 = guid_eq(rep, FMT_VideoInfo2);
+        if (!is_am && !is_vi && !is_vi2) return MF_E_UNSUPPORTED_REPRESENTATION;
+        GUID major = {}, sub = {};
+        if (GetGUID(MF_MT_MAJOR_TYPE, &major) < 0) return MF_E_ATTRIBUTENOTFOUND;
+        if (GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_ATTRIBUTENOTFOUND;
+        bool is_audio = guid_eq(major, MFMediaType_Audio);
+        bool is_video = guid_eq(major, MFMediaType_Video);
+        if ((is_vi || is_vi2) && !is_video) return E_INVALIDARG;
+        if (!is_audio && !is_video) return MF_E_UNSUPPORTED_REPRESENTATION;
+        typedef void *(WINAPI *alloc_t)(SIZE_T);
+        typedef void (WINAPI *free_t)(void *);
+        static alloc_t co_alloc = (alloc_t)tt_builtin_lookup("ole32", "CoTaskMemAlloc");
+        static free_t co_free = (free_t)tt_builtin_lookup("ole32", "CoTaskMemFree");
+        if (!co_alloc || !co_free) return E_FAIL;
+        struct AM_MEDIA_TYPE_rep {
+            GUID majortype, subtype;
+            BOOL bFixedSizeSamples, bTemporalCompression;
+            ULONG lSampleSize;
+            GUID formattype;
+            tt::IUnknown *pUnk;
+            ULONG cbFormat;
+            BYTE *pbFormat;
+        };
+        AM_MEDIA_TYPE_rep *am = (AM_MEDIA_TYPE_rep *)co_alloc(sizeof(*am));
+        if (!am) return E_OUTOFMEMORY;
+        memset(am, 0, sizeof(*am));
+        am->majortype = major;
+        am->subtype = sub;
+        UINT32 u = 0;
+        if (GetUINT32(MF_MT_FIXED_SIZE_SAMPLES, &u) >= 0) am->bFixedSizeSamples = u ? TRUE : FALSE;
+        else am->bFixedSizeSamples = TRUE;
+        if (GetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, &u) >= 0) am->bTemporalCompression = u ? FALSE : TRUE;
+        if (GetUINT32(MF_MT_SAMPLE_SIZE, &u) >= 0) am->lSampleSize = u;
+        if (is_audio) {
+            am->formattype = FMT_WaveFormatEx;
+            struct WFX_rep { WORD wFormatTag, nChannels; DWORD nSamplesPerSec, nAvgBytesPerSec; WORD nBlockAlign, wBitsPerSample, cbSize; };
+            WFX_rep *wfx = (WFX_rep *)co_alloc(sizeof(*wfx));
+            if (!wfx) { co_free(am); return E_OUTOFMEMORY; }
+            memset(wfx, 0, sizeof(*wfx));
+            wfx->wFormatTag = (WORD)sub.d1;
+            if (GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &u) >= 0) wfx->nChannels = (WORD)u;
+            if (GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &u) >= 0) wfx->nSamplesPerSec = u;
+            if (GetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &u) >= 0) wfx->nAvgBytesPerSec = u;
+            if (GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &u) >= 0) wfx->nBlockAlign = (WORD)u;
+            if (GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &u) >= 0) wfx->wBitsPerSample = (WORD)u;
+            am->cbFormat = sizeof(*wfx);
+            am->pbFormat = (BYTE *)wfx;
+        } else {
+            /* DirectShow AM_MEDIA_TYPE uses MEDIASUBTYPE_RGB* for uncompressed RGB */
+            static const GUID DS_RGB32  = { 0xe436eb7e, 0x524f, 0x11ce, { 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
+            static const GUID DS_ARGB32 = { 0x773c9ac0, 0x3274, 0x11d0, { 0xb7, 0x24, 0x00, 0xaa, 0x00, 0x6c, 0x1a, 0x01 } };
+            static const GUID DS_RGB24  = { 0xe436eb7d, 0x524f, 0x11ce, { 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
+            static const GUID DS_RGB565 = { 0xe436eb7b, 0x524f, 0x11ce, { 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
+            static const GUID DS_RGB555 = { 0xe436eb7c, 0x524f, 0x11ce, { 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
+            static const GUID DS_RGB8   = { 0xe436eb7a, 0x524f, 0x11ce, { 0x9f, 0x53, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } };
+            static const GUID MF_RGB565 = { 23, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+            static const GUID MF_RGB555 = { 24, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+            static const GUID MF_RGB8   = { 41, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+            if (guid_eq(sub, MFVideoFormat_RGB32)) am->subtype = DS_RGB32;
+            else if (guid_eq(sub, MFVideoFormat_ARGB32)) am->subtype = DS_ARGB32;
+            else if (guid_eq(sub, MFVideoFormat_RGB24)) am->subtype = DS_RGB24;
+            else if (guid_eq(sub, MF_RGB565)) am->subtype = DS_RGB565;
+            else if (guid_eq(sub, MF_RGB555)) am->subtype = DS_RGB555;
+            else if (guid_eq(sub, MF_RGB8)) am->subtype = DS_RGB8;
+            struct VIH_rep { RECT rcSource, rcTarget; DWORD dwBitRate, dwBitErrorRate; LONGLONG AvgTimePerFrame; BITMAPINFOHEADER_ bmiHeader; };
+            struct VIH2_rep { RECT rcSource, rcTarget; DWORD dwBitRate, dwBitErrorRate; LONGLONG AvgTimePerFrame; DWORD dwInterlaceFlags, dwCopyProtectFlags, dwPictAspectRatioX, dwPictAspectRatioY, dwControlFlags, dwReserved2; BITMAPINFOHEADER_ bmiHeader; };
+            am->formattype = is_vi2 ? FMT_VideoInfo2 : FMT_VideoInfo;
+            ULONG cb = is_vi2 ? (ULONG)sizeof(VIH2_rep) : (ULONG)sizeof(VIH_rep);
+            BYTE *buf = (BYTE *)co_alloc(cb);
+            if (!buf) { co_free(am); return E_OUTOFMEMORY; }
+            memset(buf, 0, cb);
+            ULONGLONG fs = 0, fr = 0;
+            LONG w = 0, h = 0;
+            if (GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0) { w = (LONG)(fs >> 32); h = (LONG)(UINT32)fs; }
+            LONGLONG atpf = 0;
+            if (GetUINT64(MF_MT_FRAME_RATE, &fr) >= 0 && (fr >> 32) > 0 && (UINT32)fr > 0)
+                atpf = (LONGLONG)((10000000ULL * (UINT32)fr) / (fr >> 32));
+            DWORD br = 0, ber = 0;
+            GetUINT32(MF_MT_AVG_BITRATE, &br);
+            GetUINT32(MF_MT_AVG_BIT_ERROR_RATE, &ber);
+            BITMAPINFOHEADER_ *bih = is_vi2 ? &((VIH2_rep *)buf)->bmiHeader : &((VIH_rep *)buf)->bmiHeader;
+            if (is_vi2) {
+                VIH2_rep *v = (VIH2_rep *)buf;
+                v->rcSource = { 0, 0, w, h }; v->rcTarget = { 0, 0, w, h };
+                v->dwBitRate = br; v->dwBitErrorRate = ber; v->AvgTimePerFrame = atpf;
+            } else {
+                VIH_rep *v = (VIH_rep *)buf;
+                v->rcSource = { 0, 0, w, h }; v->rcTarget = { 0, 0, w, h };
+                v->dwBitRate = br; v->dwBitErrorRate = ber; v->AvgTimePerFrame = atpf;
+            }
+            bih->biSize = sizeof(BITMAPINFOHEADER_);
+            bih->biWidth = w; bih->biHeight = h; bih->biPlanes = 1;
+            bih->biBitCount = (guid_eq(sub, MFVideoFormat_RGB32) || guid_eq(sub, MFVideoFormat_ARGB32)) ? 32 :
+                              guid_eq(sub, MFVideoFormat_RGB24) ? 24 :
+                              (guid_eq(sub, MF_RGB565) || guid_eq(sub, MF_RGB555)) ? 16 :
+                              guid_eq(sub, MF_RGB8) ? 8 : 0;
+            bih->biSizeImage = am->lSampleSize;
+            am->cbFormat = cb;
+            am->pbFormat = buf;
+        }
+        *out = am;
+        return S_OK;
+    }
+    HRESULT WINAPI FreeRepresentation(GUID, void *rep) override
+    {
+        if (!rep) return S_OK;
+        typedef void (WINAPI *free_t)(void *);
+        static free_t co_free = (free_t)tt_builtin_lookup("ole32", "CoTaskMemFree");
+        if (co_free) {
+            struct AM_MEDIA_TYPE_rep {
+                GUID majortype, subtype;
+                BOOL bFixedSizeSamples, bTemporalCompression;
+                ULONG lSampleSize;
+                GUID formattype;
+                tt::IUnknown *pUnk;
+                ULONG cbFormat;
+                BYTE *pbFormat;
+            };
+            AM_MEDIA_TYPE_rep *am = (AM_MEDIA_TYPE_rep *)rep;
+            if (am->pbFormat) co_free(am->pbFormat);
+            co_free(am);
+        }
+        return S_OK;
+    }
 };
 
 /* ================================================================== buffers and samples */
@@ -504,12 +636,18 @@ class EventQueue final : public tt::Com<EventQueue, IMFMediaEventQueue_> {
     IMFAsyncResult_ *waiting_ = nullptr;   /* a BeginGetEvent that has no event yet */
     IMFAsyncCallback_ *waiting_cb_ = nullptr;
     tt::IUnknown *waiting_state_ = nullptr;
+    IMFAsyncResult_ *in_flight_ = nullptr; /* dispatched to RTWQ, awaiting EndGetEvent */
+    IMFAsyncCallback_ *in_flight_cb_ = nullptr;
+    tt::IUnknown *in_flight_state_ = nullptr;
     bool shutdown_ = false;
     /* hand the first event to the pending BeginGetEvent (lock held); returns the result to invoke */
     IMFAsyncResult_ *complete_locked(IMFMediaEvent_ **overflow_drop = nullptr)
     {
         if (!waiting_ || events_.empty()) return nullptr;
         IMFAsyncResult_ *r = waiting_;
+        in_flight_ = r;
+        in_flight_cb_ = waiting_cb_;
+        in_flight_state_ = waiting_state_;
         waiting_ = nullptr;
         waiting_cb_ = nullptr;
         waiting_state_ = nullptr;
@@ -543,7 +681,7 @@ public:
         *ev = nullptr;
         tt::ScopedLock l(m_);
         if (shutdown_) return MF_E_SHUTDOWN;
-        if (waiting_) return MF_E_MULTIPLE_BEGIN;
+        if (waiting_ || in_flight_) return MF_E_MULTIPLE_SUBSCRIBERS_;
         while (events_.empty()) {
             if (flags & 1 /* MF_EVENT_FLAG_NO_WAIT */) return MF_E_NO_EVENTS_AVAILABLE;
             pthread_cond_wait(&c_, &m_);
@@ -561,8 +699,10 @@ public:
         {
             tt::ScopedLock l(m_);
             if (shutdown_) return MF_E_SHUTDOWN;
-            if (waiting_) {
-                if (waiting_cb_ == cb) return waiting_state_ == state ? MF_S_MULTIPLE_BEGIN_ : MF_E_MULTIPLE_BEGIN;
+            if (waiting_ || in_flight_) {
+                IMFAsyncCallback_ *cur_cb = waiting_ ? waiting_cb_ : in_flight_cb_;
+                tt::IUnknown *cur_st = waiting_ ? waiting_state_ : in_flight_state_;
+                if (cur_cb == cb) return cur_st == state ? MF_S_MULTIPLE_BEGIN_ : MF_E_MULTIPLE_BEGIN;
                 return MF_E_MULTIPLE_SUBSCRIBERS_;
             }
             HRESULT hr = tt_rtwq_create_async_result(nullptr, cb, state, &waiting_);
@@ -588,6 +728,11 @@ public:
                 if (it->first == result) {
                     *ev = it->second;
                     completed_.erase(it);
+                    if (in_flight_ == result) {
+                        in_flight_ = nullptr;
+                        in_flight_cb_ = nullptr;
+                        in_flight_state_ = nullptr;
+                    }
                     return S_OK;
                 }
             }
@@ -648,6 +793,7 @@ public:
             completed_.clear();
             r = waiting_; waiting_ = nullptr;
             waiting_cb_ = nullptr; waiting_state_ = nullptr;
+            in_flight_ = nullptr; in_flight_cb_ = nullptr; in_flight_state_ = nullptr;
             pthread_cond_broadcast(&c_);
         }
         for (auto *e : drop) e->Release();

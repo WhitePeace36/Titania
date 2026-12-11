@@ -5013,7 +5013,7 @@ public:
             std::lock_guard<std::mutex> l(mtx_);
             if (audiopaths_in_use_) return DMUS_E_AUDIOPATHS_IN_USE_;
         }
-        if (dwBlockNum > 0x0FFFFFFFu) return E_INVALIDARG;
+        if (dwBlockNum >= 0x0FFFFFFEu) return E_INVALIDARG;
         for (DWORD i = 0; i < 16; i++) {
             HRESULT hr = AssignPChannel(dwBlockNum * 16 + i, pPort, dwGroup, i);
             if (hr < 0) return hr;
@@ -5029,6 +5029,17 @@ public:
         {
             std::lock_guard<std::mutex> l(mtx_);
             if (audiopaths_in_use_) return DMUS_E_AUDIOPATHS_IN_USE_;
+            if (next && dwPChannel < 0xFFFFFFF0u) {
+                DWORD base = dwPChannel & ~15u;
+                bool block_init = false;
+                for (DWORD i = 0; i < 16; i++) {
+                    if (pchannels_.find(base + i) != pchannels_.end()) { block_init = true; break; }
+                }
+                if (!block_init) {
+                    for (DWORD i = 0; i < 16; i++)
+                        pchannels_[base + i] = { next, 0, i };
+                }
+            }
             auto it = pchannels_.find(dwPChannel);
             if (it != pchannels_.end()) old = std::move(it->second.port);
             if (next) pchannels_[dwPChannel] = { std::move(next), dwGroup, dwMChannel };
@@ -5041,6 +5052,7 @@ public:
         if (ppPort && !probe_out_ptr((void **)ppPort)) return E_POINTER;
         if (pdwGroup && !tt_mem_writable(pdwGroup, sizeof(DWORD))) return E_POINTER;
         if (pdwMChannel && !tt_mem_writable(pdwMChannel, sizeof(DWORD))) return E_POINTER;
+        if (dwPChannel >= 0xFFFFFFF0u) return E_INVALIDARG;
         ComRef<IDirectMusicPort_> p;
         DWORD grp = 0, mc = 0;
         {
