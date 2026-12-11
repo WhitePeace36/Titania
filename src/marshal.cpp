@@ -15,7 +15,9 @@
 #include "istream.h"
 #include "oleauto.h"
 #include "orpc.h"
+#include "ndr.h"
 #include "com_server.h"
+#include <memory>
 #include <new>
 #include <pthread.h>
 #include <string>
@@ -1025,6 +1027,9 @@ struct IPSFactoryBuffer_m : tt::IUnknown {
     virtual HRESULT WINAPI CreateProxy(tt::IUnknown *outer, const GUID &iid, void **proxy, void **ppv) = 0;
     virtual HRESULT WINAPI CreateStub(const GUID &iid, tt::IUnknown *server, void **stub) = 0;
 };
+struct IPersist_m : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *clsid) = 0;
+};
 } // namespace tt_marshal_ps
 
 namespace {
@@ -1033,6 +1038,8 @@ TT_GUID(CLSID_PSFactoryBuffer_, 0x00000320, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x
 TT_GUID(IID_IPSFactoryBuffer_m, 0xD5F569D0, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
 TT_GUID(IID_IRpcStubBuffer_m,   0xD5F56AFC, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
 TT_GUID(IID_IRpcProxyBuffer_m,  0xD5F56A34, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
+TT_GUID(IID_IRpcChannelBuffer_m,0xD5F56B60, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
+TT_GUID(IID_IPersist_m,         0x0000010C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_ISequentialStream_m, 0x0C733A30, 0x2A1C, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
 
 class Ole32ProxyBuffer;
@@ -1043,6 +1050,11 @@ struct Ole32ProxyIface {
 WINAPI HRESULT proxy_iface_qi(Ole32ProxyIface *This, const GUID &iid, void **out);
 WINAPI ULONG proxy_iface_addref(Ole32ProxyIface *This);
 WINAPI ULONG proxy_iface_release(Ole32ProxyIface *This);
+WINAPI HRESULT proxy_persist_get_class_id(Ole32ProxyIface *This, GUID *clsid);
+static void *const persist_proxy_vtbl[4] = {
+    (void *)proxy_iface_qi, (void *)proxy_iface_addref, (void *)proxy_iface_release,
+    (void *)proxy_persist_get_class_id,
+};
 #if TT_64
 WINAPI HRESULT proxy_iface_stub(Ole32ProxyIface *This);
 /* 3 IUnknown slots + 32 safe fallback slots so calls on standard interface proxies never jump past the vtable */
@@ -1103,7 +1115,7 @@ void *const *ole32_std_iid_vtbl(const GUID &g)
     case 0x00000109: return STD_VTBL(1, 0, 1, 2, 1); /* IPersistStream */
     case 0x0000010A: return STD_VTBL(1, 0, 1, 1, 2, 1, 0); /* IPersistStorage */
     case 0x0000010B: return STD_VTBL(1, 0, 2, 2, 1, 1); /* IPersistFile */
-    case 0x0000010C: return STD_VTBL(1); /* IPersist */
+    case 0x0000010C: return persist_proxy_vtbl; /* IPersist */
     case 0x0000010D: return STD_VTBL(10, 6, 4, 1, 3, 3); /* IViewObject */
     case 0x0000010E: return STD_VTBL(2, 2, 1, 2, 3, 2, 4, 1, 1); /* IDataObject */
     case 0x0000010F: return STD_VTBL(2, 2, 1, 0, 0); /* IAdviseSink */
@@ -1127,13 +1139,26 @@ void *const *ole32_std_iid_vtbl(const GUID &g)
 
 bool is_ole32_std_iid(const GUID &g) { return ole32_std_iid_vtbl(g) != nullptr; }
 
+static std::shared_ptr<tt::IUnknown> wrap_com_owned(tt::IUnknown *u)
+{
+    return std::shared_ptr<tt::IUnknown>(u, [](tt::IUnknown *p) { if (p) p->Release(); });
+}
+
 class Ole32StubBuffer final : public IRpcStubBuffer_m {
     LONG refs_ = 1;
     GUID iid_;
-    tt::IUnknown *server_ = nullptr;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::shared_ptr<tt::IUnknown> server_;
+    std::shared_ptr<tt::IUnknown> snap_server()
+    {
+        pthread_mutex_lock(&mu_);
+        std::shared_ptr<tt::IUnknown> s = server_;
+        pthread_mutex_unlock(&mu_);
+        return s;
+    }
 public:
-    Ole32StubBuffer(const GUID &iid, tt::IUnknown *srv) : iid_(iid), server_(srv) {}
-    ~Ole32StubBuffer() { Disconnect(); }
+    Ole32StubBuffer(const GUID &iid, tt::IUnknown *srv) : iid_(iid), server_(wrap_com_owned(srv)) {}
+    ~Ole32StubBuffer() { Disconnect(); pthread_mutex_destroy(&mu_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
@@ -1150,26 +1175,65 @@ public:
         if (!srv) return E_INVALIDARG;
         tt::IUnknown *obj = nullptr;
         HRESULT hr = srv->QueryInterface(iid_, (void **)&obj);
-        tt::IUnknown *old = __atomic_exchange_n(&server_, hr >= 0 ? obj : nullptr, __ATOMIC_ACQ_REL);
-        if (old) old->Release();
+        std::shared_ptr<tt::IUnknown> next = (hr >= 0) ? wrap_com_owned(obj) : std::shared_ptr<tt::IUnknown>();
+        std::shared_ptr<tt::IUnknown> old;
+        pthread_mutex_lock(&mu_);
+        old = std::move(server_);
+        server_ = std::move(next);
+        pthread_mutex_unlock(&mu_);
+        old.reset();
         return hr;
     }
     void WINAPI Disconnect() override
     {
-        tt::IUnknown *old = __atomic_exchange_n(&server_, (tt::IUnknown *)nullptr, __ATOMIC_ACQ_REL);
-        if (old) old->Release();
+        std::shared_ptr<tt::IUnknown> old;
+        pthread_mutex_lock(&mu_);
+        old = std::move(server_);
+        pthread_mutex_unlock(&mu_);
+        old.reset();
     }
-    HRESULT WINAPI Invoke(void *, tt::IUnknown *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Invoke(void *pmsg, tt::IUnknown *pchan) override
+    {
+        auto *msg = (RPCOLEMESSAGE_ *)pmsg;
+        if (!msg || !pchan) return E_INVALIDARG;
+        if (iid_ == IID_IPersist_m && msg->ProcNum == 3) {
+            std::shared_ptr<tt::IUnknown> srv = snap_server();
+            if (!srv) return (HRESULT)0x8000FFFF;
+            GUID clsid = {};
+            HRESULT mhr = static_cast<IPersist_m *>(srv.get())->GetClassID(&clsid);
+            srv.reset();
+            IRpcChannelBuffer_ *ch = nullptr;
+            HRESULT hr = pchan->QueryInterface(IID_IRpcChannelBuffer_m, (void **)&ch);
+            if (hr < 0 || !ch) return hr < 0 ? hr : E_NOINTERFACE;
+            msg->BufferLength = sizeof(GUID) + sizeof(HRESULT);
+            hr = ch->GetBuffer(msg, iid_);
+            if (hr >= 0 && msg->Buffer) {
+                memcpy(msg->Buffer, &clsid, sizeof(GUID));
+                memcpy((BYTE *)msg->Buffer + sizeof(GUID), &mhr, sizeof(HRESULT));
+            }
+            ch->Release();
+            return hr;
+        }
+        return E_NOTIMPL;
+    }
     IRpcStubBuffer_m *WINAPI IsIIDSupported(const GUID &iid) override
     {
         if (iid == iid_) { AddRef(); return this; }
         return nullptr;
     }
-    ULONG WINAPI CountRefs() override { return __atomic_load_n(&server_, __ATOMIC_ACQUIRE) ? 1u : 0u; }
+    ULONG WINAPI CountRefs() override
+    {
+        pthread_mutex_lock(&mu_);
+        ULONG n = server_ ? 1u : 0u;
+        pthread_mutex_unlock(&mu_);
+        return n;
+    }
     HRESULT WINAPI DebugServerQueryInterface(void **ppv) override
     {
         if (!ppv) return E_POINTER;
-        *ppv = __atomic_load_n(&server_, __ATOMIC_ACQUIRE);
+        pthread_mutex_lock(&mu_);
+        *ppv = server_.get();
+        pthread_mutex_unlock(&mu_);
         return *ppv ? S_OK : (HRESULT)0x8000FFFF;
     }
     void WINAPI DebugServerRelease(void *) override {}
@@ -1179,7 +1243,8 @@ class Ole32ProxyBuffer final : public IRpcProxyBuffer_m {
     LONG refs_ = 1;
     GUID iid_;
     tt::IUnknown *outer_;
-    tt::IUnknown *channel_ = nullptr;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::shared_ptr<tt::IUnknown> channel_;
 public:
     Ole32ProxyIface iface;
     Ole32ProxyBuffer(tt::IUnknown *outer, const GUID &iid, void *const *vtbl) : iid_(iid), outer_(outer ? outer : this)
@@ -1187,9 +1252,23 @@ public:
         iface.lpVtbl = vtbl;
         iface.owner = this;
     }
-    ~Ole32ProxyBuffer() { Disconnect(); }
+    ~Ole32ProxyBuffer() { Disconnect(); pthread_mutex_destroy(&mu_); }
     tt::IUnknown *ctrl() const { return outer_; }
-    bool connected() const { return __atomic_load_n(&channel_, __ATOMIC_ACQUIRE) != nullptr; }
+    const GUID &iid() const { return iid_; }
+    std::shared_ptr<tt::IUnknown> snap_channel()
+    {
+        pthread_mutex_lock(&mu_);
+        std::shared_ptr<tt::IUnknown> c = channel_;
+        pthread_mutex_unlock(&mu_);
+        return c;
+    }
+    bool connected()
+    {
+        pthread_mutex_lock(&mu_);
+        bool ok = channel_ != nullptr;
+        pthread_mutex_unlock(&mu_);
+        return ok;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
@@ -1206,19 +1285,60 @@ public:
     {
         if (!chan) return E_INVALIDARG;
         chan->AddRef();
-        tt::IUnknown *old = __atomic_exchange_n(&channel_, chan, __ATOMIC_ACQ_REL);
-        if (old) old->Release();
+        std::shared_ptr<tt::IUnknown> next = wrap_com_owned(chan);
+        std::shared_ptr<tt::IUnknown> old;
+        pthread_mutex_lock(&mu_);
+        old = std::move(channel_);
+        channel_ = std::move(next);
+        pthread_mutex_unlock(&mu_);
+        old.reset();
         return S_OK;
     }
     void WINAPI Disconnect() override
     {
-        tt::IUnknown *old = __atomic_exchange_n(&channel_, (tt::IUnknown *)nullptr, __ATOMIC_ACQ_REL);
-        if (old) old->Release();
+        std::shared_ptr<tt::IUnknown> old;
+        pthread_mutex_lock(&mu_);
+        old = std::move(channel_);
+        pthread_mutex_unlock(&mu_);
+        old.reset();
     }
 };
 WINAPI HRESULT proxy_iface_qi(Ole32ProxyIface *This, const GUID &iid, void **out) { return This->owner->ctrl()->QueryInterface(iid, out); }
 WINAPI ULONG proxy_iface_addref(Ole32ProxyIface *This) { return This->owner->ctrl()->AddRef(); }
 WINAPI ULONG proxy_iface_release(Ole32ProxyIface *This) { return This->owner->ctrl()->Release(); }
+WINAPI HRESULT proxy_persist_get_class_id(Ole32ProxyIface *This, GUID *clsid)
+{
+    if (!clsid || !tt_mem_writable(clsid, sizeof(GUID))) return E_POINTER;
+    if (!This || !This->owner) return (HRESULT)0x8000FFFF;
+    std::shared_ptr<tt::IUnknown> raw = This->owner->snap_channel();
+    if (!raw) return (HRESULT)0x80010108 /* RPC_E_DISCONNECTED */;
+    IRpcChannelBuffer_ *ch = nullptr;
+    HRESULT hr = raw->QueryInterface(IID_IRpcChannelBuffer_m, (void **)&ch);
+    raw.reset();
+    if (hr < 0 || !ch) return hr < 0 ? hr : E_NOINTERFACE;
+    RPCOLEMESSAGE_ msg = {};
+    msg.ProcNum = 3;
+    msg.BufferLength = 0;
+    msg.DataRepresentation = 0x10;
+    hr = ch->GetBuffer(&msg, This->owner->iid());
+    if (hr >= 0) {
+        ULONG status = 0;
+        hr = ch->SendReceive(&msg, &status);
+        if (hr >= 0) {
+            if (msg.Buffer && msg.BufferLength >= sizeof(GUID) + sizeof(HRESULT)) {
+                memcpy(clsid, msg.Buffer, sizeof(GUID));
+                HRESULT mhr = S_OK;
+                memcpy(&mhr, (const BYTE *)msg.Buffer + sizeof(GUID), sizeof(HRESULT));
+                hr = mhr;
+            } else {
+                hr = (HRESULT)0x800706F7 /* HRESULT_FROM_WIN32(RPC_X_BAD_STUB_DATA) */;
+            }
+        }
+        ch->FreeBuffer(&msg);
+    }
+    ch->Release();
+    return hr;
+}
 #if TT_64
 WINAPI HRESULT proxy_iface_stub(Ole32ProxyIface *This)
 {

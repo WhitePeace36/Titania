@@ -13,6 +13,7 @@
  */
 #include "ndr_engine.h"
 #include "orpc.h"
+#include <algorithm>
 #include <new>
 #include <pthread.h>
 #include <string.h>
@@ -151,6 +152,8 @@ DWORD eng_unmarshal_err(MIDL_STUB_MESSAGE_ *m, unsigned char **ppmem, const uint
     e.must_alloc = must_alloc != 0;
     std::vector<LogEntry> log;
     e.log = &log;
+    std::vector<Check> checks;
+    e.checks = &checks;
     if (is_ptr_val) {
         e.pointer((uint8_t *)ppmem, fmt, true);
     } else if (is_iface_val) {
@@ -167,6 +170,15 @@ DWORD eng_unmarshal_err(MIDL_STUB_MESSAGE_ *m, unsigned char **ppmem, const uint
             }
         }
         if (!e.err && *ppmem) e.walk(*ppmem, fmt);
+    }
+    if (!e.err) {
+        if (!m->StackTop) {
+            checks.erase(std::remove_if(checks.begin(), checks.end(), [](const Check &c) {
+                uint8_t k = c.d[0] & 0xF0;
+                return k == 0x20 || k == 0x80;
+            }), checks.end());
+        }
+        e.finish_checks();
     }
     if (e.err) e.rollback();
     return e.err;
@@ -219,11 +231,13 @@ static DWORD skip_value(MIDL_STUB_MESSAGE_ *m, const uint8_t *fmt, size_t sz)
     auto alloc = m->pfnAllocate; auto release = m->pfnFree;
     m->pfnAllocate = nullptr; m->pfnFree = nullptr;
     std::vector<LogEntry> log;
+    std::vector<Check> checks;
     Eng e(m, M_UNMARSHAL);
     FullPtr fp;   /* a full pointer's repeated id has no data behind it */
     e.full = &fp;
     e.trial = e.must_alloc = true;
     e.log = &log;
+    e.checks = &checks;
     e.walk((uint8_t *)scratch, fmt);
     DWORD err = e.err;
     e.rollback();

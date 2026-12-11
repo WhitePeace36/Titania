@@ -172,6 +172,8 @@ TT_GUID(IID_ICaptureGraphBuilder_,    0xbf87b6e0, 0x8c27, 0x11d0, 0xb3, 0xf0, 0x
 TT_GUID(IID_ICaptureGraphBuilder2_,   0x93e5a4e0, 0x2d50, 0x11d2, 0xab, 0xfa, 0x00, 0xa0, 0xc9, 0xc6, 0xe3, 0x8d);
 TT_GUID(IID_IConfigAviMux_,           0x5acd6aa0, 0xf482, 0x11ce, 0x8b, 0x67, 0x00, 0xaa, 0x00, 0xa3, 0xf1, 0xa6);
 TT_GUID(IID_IDMOWrapperFilter_,       0x52d6f586, 0x9f0f, 0x4824, 0x8f, 0xc8, 0xe3, 0x2c, 0xa0, 0x49, 0x30, 0xc2);
+TT_GUID(IID_IDvdControl_,             0xa70efe61, 0xe2a3, 0x11d0, 0xa9, 0xbe, 0x00, 0xaa, 0x00, 0x61, 0xbe, 0x93);
+TT_GUID(IID_IDvdInfo_,                0xa70efe60, 0xe2a3, 0x11d0, 0xa9, 0xbe, 0x00, 0xaa, 0x00, 0x61, 0xbe, 0x93);
 TT_GUID(IID_IDvdControl2_,            0x33bc7430, 0xeec0, 0x11d2, 0x82, 0x01, 0x00, 0xa0, 0xc9, 0xd7, 0x48, 0x42);
 TT_GUID(IID_IDvdInfo2_,               0x34151510, 0xeec0, 0x11d2, 0x82, 0x01, 0x00, 0xa0, 0xc9, 0xd7, 0x48, 0x42);
 TT_GUID(IID_IDvdGraphBuilder_,        0xfcc152b6, 0xf372, 0x11d0, 0x8e, 0x00, 0x00, 0xc0, 0x4f, 0xd7, 0xc0, 0x8b);
@@ -709,6 +711,68 @@ struct AM_DVD_RENDERSTATUS_ {
     BOOL bDvdVolInvalid, bDvdVolUnknown, bNoLine21In, bNoLine21Out;
     int iNumStreams, iNumStreamsFailed;
     DWORD dwFailedStreamsFlag;
+};
+struct IDvdControl_ : tt::IUnknown {
+    virtual HRESULT WINAPI TitlePlay(ULONG) = 0;
+    virtual HRESULT WINAPI ChapterPlay(ULONG, ULONG) = 0;
+    virtual HRESULT WINAPI TimePlay(ULONG, ULONG) = 0;
+    virtual HRESULT WINAPI StopForResume() = 0;
+    virtual HRESULT WINAPI GoUp() = 0;
+    virtual HRESULT WINAPI TimeSearch(ULONG) = 0;
+    virtual HRESULT WINAPI ChapterSearch(ULONG) = 0;
+    virtual HRESULT WINAPI PrevPGSearch() = 0;
+    virtual HRESULT WINAPI TopPGSearch() = 0;
+    virtual HRESULT WINAPI NextPGSearch() = 0;
+    virtual HRESULT WINAPI ForwardScan(double) = 0;
+    virtual HRESULT WINAPI BackwardScan(double) = 0;
+    virtual HRESULT WINAPI MenuCall(DWORD) = 0;
+    virtual HRESULT WINAPI Resume() = 0;
+    virtual HRESULT WINAPI UpperButtonSelect() = 0;
+    virtual HRESULT WINAPI LowerButtonSelect() = 0;
+    virtual HRESULT WINAPI LeftButtonSelect() = 0;
+    virtual HRESULT WINAPI RightButtonSelect() = 0;
+    virtual HRESULT WINAPI ButtonActivate() = 0;
+    virtual HRESULT WINAPI ButtonSelectActivate(ULONG) = 0;
+    virtual HRESULT WINAPI StillOff() = 0;
+    virtual HRESULT WINAPI PauseOn() = 0;
+    virtual HRESULT WINAPI PauseOff() = 0;
+    virtual HRESULT WINAPI MenuLanguageSelect(LCID) = 0;
+    virtual HRESULT WINAPI AudioStreamChange(ULONG) = 0;
+    virtual HRESULT WINAPI SubpictureStreamChange(ULONG, BOOL) = 0;
+    virtual HRESULT WINAPI AngleChange(ULONG) = 0;
+    virtual HRESULT WINAPI ParentalLevelSelect(ULONG) = 0;
+    virtual HRESULT WINAPI ParentalCountrySelect(WORD) = 0;
+    virtual HRESULT WINAPI KaraokeAudioPresentationModeChange(ULONG) = 0;
+    virtual HRESULT WINAPI VideoModePreference(ULONG) = 0;
+    virtual HRESULT WINAPI SetRoot(const WCHAR *) = 0;
+    virtual HRESULT WINAPI MouseActivate(POINT) = 0;
+    virtual HRESULT WINAPI MouseSelect(POINT) = 0;
+    virtual HRESULT WINAPI ChapterPlayAutoStop(ULONG, ULONG, ULONG) = 0;
+};
+struct IDvdInfo_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetCurrentDomain(DWORD *) = 0;
+    virtual HRESULT WINAPI GetCurrentLocation(void *) = 0;
+    virtual HRESULT WINAPI GetTotalTitleTime(ULONG *) = 0;
+    virtual HRESULT WINAPI GetCurrentButton(ULONG *, ULONG *) = 0;
+    virtual HRESULT WINAPI GetCurrentAngle(ULONG *, ULONG *) = 0;
+    virtual HRESULT WINAPI GetCurrentAudio(ULONG *, ULONG *) = 0;
+    virtual HRESULT WINAPI GetCurrentSubpicture(ULONG *, ULONG *, BOOL *) = 0;
+    virtual HRESULT WINAPI GetCurrentUOPS(ULONG *) = 0;
+    virtual HRESULT WINAPI GetAllSPRMs(void *) = 0;
+    virtual HRESULT WINAPI GetAllGPRMs(void *) = 0;
+    virtual HRESULT WINAPI GetAudioLanguage(ULONG, LCID *) = 0;
+    virtual HRESULT WINAPI GetSubpictureLanguage(ULONG, LCID *) = 0;
+    virtual HRESULT WINAPI GetTitleAttributes(ULONG, void *) = 0;
+    virtual HRESULT WINAPI GetVMGAttributes(void *) = 0;
+    virtual HRESULT WINAPI GetCurrentVideoAttributes(void *) = 0;
+    virtual HRESULT WINAPI GetCurrentAudioAttributes(void *) = 0;
+    virtual HRESULT WINAPI GetCurrentSubpictureAttributes(void *) = 0;
+    virtual HRESULT WINAPI GetCurrentVolumeInfo(ULONG *, ULONG *, DWORD *, ULONG *) = 0;
+    virtual HRESULT WINAPI GetDVDTextInfo(BYTE *, ULONG, ULONG *) = 0;
+    virtual HRESULT WINAPI GetPlayerParentalLevel(ULONG *, ULONG *) = 0;
+    virtual HRESULT WINAPI GetNumberOfChapters(ULONG, ULONG *) = 0;
+    virtual HRESULT WINAPI GetTitleParentalLevels(ULONG, ULONG *) = 0;
+    virtual HRESULT WINAPI GetRoot(char *, ULONG, ULONG *) = 0;
 };
 struct IDvdControl2_ : tt::IUnknown {
     virtual HRESULT WINAPI PlayTitle(ULONG title, DWORD flags, tt::IUnknown **cmd) = 0;
@@ -3037,7 +3101,7 @@ public:
                         memcpy(&vih, mt->pbFormat, sizeof(vih));
                         void *hic = fn_open(0x63646976u /* 'vidc' */, fcc, 1 /* ICMODE_COMPRESS */);
                         if (!hic) return S_FALSE;
-                        LONG_PTR res = fn_send(hic, 0x4008u /* ICM_COMPRESS_QUERY */, (uintptr_t)&vih.bmiHeader, 0);
+                        LONG_PTR res = fn_send(hic, 0x4006u /* ICM_COMPRESS_QUERY */, (uintptr_t)&vih.bmiHeader, 0);
                         fn_close(hic);
                         if (res != 0) return S_FALSE;
                     }
@@ -9094,10 +9158,44 @@ std::shared_ptr<IWMResizerProps_> DmoWrapperResizerPropsTearOff::snap()
 }
 
 class DmoInPin final : public ds::InputPin {
+    class DmoMemInput final : public IMemInputPin_ {
+        DmoInPin *pin_;
+    public:
+        explicit DmoMemInput(DmoInPin *p) : pin_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return pin_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return pin_->AddRef(); }
+        ULONG WINAPI Release() override { return pin_->Release(); }
+        HRESULT WINAPI GetAllocator(IMemAllocator_ **a) override { return pin_->mem_.GetAllocator(a); }
+        HRESULT WINAPI NotifyAllocator(IMemAllocator_ *a, BOOL ro) override { return pin_->mem_.NotifyAllocator(a, ro); }
+        HRESULT WINAPI GetAllocatorRequirements(ALLOCATOR_PROPERTIES *p) override { return pin_->mem_.GetAllocatorRequirements(p); }
+        HRESULT WINAPI Receive(IMediaSample_ *s) override
+        {
+            if (!s) return E_POINTER;
+            return pin_->wrapper_->receive(pin_, s);
+        }
+        HRESULT WINAPI ReceiveMultiple(IMediaSample_ **s, LONG n, LONG *done) override
+        {
+            if (!s || !done) return E_POINTER;
+            HRESULT hr = S_OK;
+            *done = 0;
+            for (LONG i = 0; i < n && hr == S_OK; ++i) {
+                hr = Receive(s[i]);
+                if (hr == S_OK) (*done)++;
+            }
+            return hr;
+        }
+        HRESULT WINAPI ReceiveCanBlock() override { return pin_->mem_.ReceiveCanBlock(); }
+    };
+    DmoMemInput dmo_mem_{ this };
 public:
     DmoWrapperFilter *wrapper_;
     DWORD stream_idx_;
     DmoInPin(DmoWrapperFilter *f, const WCHAR *name, DWORD idx) : ds::InputPin(f, name), wrapper_(f), stream_idx_(idx) {}
+    HRESULT query_extra(const GUID &iid, void **out) override
+    {
+        if (iid == IID_IMemInputPin) { AddRef(); *out = static_cast<IMemInputPin_ *>(&dmo_mem_); return S_OK; }
+        return ds::InputPin::query_extra(iid, out);
+    }
     HRESULT check_type(const AM_MEDIA_TYPE *mt) override
     {
         if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
@@ -9700,7 +9798,8 @@ public:
                 REFERENCE_TIME t0 = 0, t1 = 400000;
                 s->SetTime(&t0, &t1);
                 s->SetSyncPoint(TRUE);
-                t.input->Receive(s);
+                LONG processed = 0;
+                t.input->ReceiveMultiple(&s, 1, &processed);
                 s->Release();
             }
         }
@@ -10081,10 +10180,105 @@ public:
     HRESULT WINAPI IsSubpictureStreamEnabled(ULONG, BOOL *en) override { if (!en || !tt_mem_writable(en, sizeof(*en))) return E_POINTER; *en = FALSE; return S_OK; }
 };
 
+class DvdControlTearOff final : public IDvdControl_ {
+public:
+    DVDNavigatorFilter *owner_;
+    explicit DvdControlTearOff(DVDNavigatorFilter *o) : owner_(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI TitlePlay(ULONG) override { return VFW_E_DVD_INVALIDDOMAIN_; }
+    HRESULT WINAPI ChapterPlay(ULONG, ULONG) override { return VFW_E_DVD_INVALIDDOMAIN_; }
+    HRESULT WINAPI TimePlay(ULONG, ULONG) override { return VFW_E_DVD_INVALIDDOMAIN_; }
+    HRESULT WINAPI StopForResume() override { return S_OK; }
+    HRESULT WINAPI GoUp() override { return VFW_E_DVD_INVALIDDOMAIN_; }
+    HRESULT WINAPI TimeSearch(ULONG) override { return VFW_E_DVD_INVALIDDOMAIN_; }
+    HRESULT WINAPI ChapterSearch(ULONG) override { return VFW_E_DVD_INVALIDDOMAIN_; }
+    HRESULT WINAPI PrevPGSearch() override { return VFW_E_DVD_INVALIDDOMAIN_; }
+    HRESULT WINAPI TopPGSearch() override { return VFW_E_DVD_INVALIDDOMAIN_; }
+    HRESULT WINAPI NextPGSearch() override { return VFW_E_DVD_INVALIDDOMAIN_; }
+    HRESULT WINAPI ForwardScan(double) override { return VFW_E_DVD_INVALIDDOMAIN_; }
+    HRESULT WINAPI BackwardScan(double) override { return VFW_E_DVD_INVALIDDOMAIN_; }
+    HRESULT WINAPI MenuCall(DWORD) override { return VFW_E_DVD_INVALIDDOMAIN_; }
+    HRESULT WINAPI Resume() override { return VFW_E_DVD_INVALIDDOMAIN_; }
+    HRESULT WINAPI UpperButtonSelect() override { return VFW_E_DVD_NO_BUTTON_; }
+    HRESULT WINAPI LowerButtonSelect() override { return VFW_E_DVD_NO_BUTTON_; }
+    HRESULT WINAPI LeftButtonSelect() override { return VFW_E_DVD_NO_BUTTON_; }
+    HRESULT WINAPI RightButtonSelect() override { return VFW_E_DVD_NO_BUTTON_; }
+    HRESULT WINAPI ButtonActivate() override { return VFW_E_DVD_NO_BUTTON_; }
+    HRESULT WINAPI ButtonSelectActivate(ULONG) override { return VFW_E_DVD_NO_BUTTON_; }
+    HRESULT WINAPI StillOff() override { return S_OK; }
+    HRESULT WINAPI PauseOn() override { return S_OK; }
+    HRESULT WINAPI PauseOff() override { return S_OK; }
+    HRESULT WINAPI MenuLanguageSelect(LCID) override { return S_OK; }
+    HRESULT WINAPI AudioStreamChange(ULONG) override { return VFW_E_DVD_INVALIDDOMAIN_; }
+    HRESULT WINAPI SubpictureStreamChange(ULONG, BOOL) override { return VFW_E_DVD_INVALIDDOMAIN_; }
+    HRESULT WINAPI AngleChange(ULONG) override { return VFW_E_DVD_INVALIDDOMAIN_; }
+    HRESULT WINAPI ParentalLevelSelect(ULONG) override { return S_OK; }
+    HRESULT WINAPI ParentalCountrySelect(WORD) override { return S_OK; }
+    HRESULT WINAPI KaraokeAudioPresentationModeChange(ULONG) override { return S_OK; }
+    HRESULT WINAPI VideoModePreference(ULONG) override { return S_OK; }
+    HRESULT WINAPI SetRoot(const WCHAR *) override { return S_OK; }
+    HRESULT WINAPI MouseActivate(POINT) override { return VFW_E_DVD_NO_BUTTON_; }
+    HRESULT WINAPI MouseSelect(POINT) override { return VFW_E_DVD_NO_BUTTON_; }
+    HRESULT WINAPI ChapterPlayAutoStop(ULONG, ULONG, ULONG) override { return VFW_E_DVD_INVALIDDOMAIN_; }
+};
+
+class DvdInfoTearOff final : public IDvdInfo_ {
+public:
+    DVDNavigatorFilter *owner_;
+    explicit DvdInfoTearOff(DVDNavigatorFilter *o) : owner_(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetCurrentDomain(DWORD *d) override { if (!d || !tt_mem_writable(d, sizeof(*d))) return E_POINTER; *d = 1; return S_OK; }
+    HRESULT WINAPI GetCurrentLocation(void *p) override { if (!p || !tt_mem_writable(p, 16)) return E_POINTER; memset(p, 0, 16); return S_OK; }
+    HRESULT WINAPI GetTotalTitleTime(ULONG *t) override { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; *t = 0; return VFW_E_DVD_INVALIDDOMAIN_; }
+    HRESULT WINAPI GetCurrentButton(ULONG *a, ULONG *b) override { if (!a || !b || !tt_mem_writable(a, sizeof(*a)) || !tt_mem_writable(b, sizeof(*b))) return E_POINTER; *a = 0; *b = 0; return S_OK; }
+    HRESULT WINAPI GetCurrentAngle(ULONG *a, ULONG *b) override { if (!a || !b || !tt_mem_writable(a, sizeof(*a)) || !tt_mem_writable(b, sizeof(*b))) return E_POINTER; *a = 1; *b = 1; return S_OK; }
+    HRESULT WINAPI GetCurrentAudio(ULONG *a, ULONG *b) override { if (!a || !b || !tt_mem_writable(a, sizeof(*a)) || !tt_mem_writable(b, sizeof(*b))) return E_POINTER; *a = 0; *b = 0; return S_OK; }
+    HRESULT WINAPI GetCurrentSubpicture(ULONG *a, ULONG *b, BOOL *c) override { if (!a || !b || !c || !tt_mem_writable(a, sizeof(*a)) || !tt_mem_writable(b, sizeof(*b)) || !tt_mem_writable(c, sizeof(*c))) return E_POINTER; *a = 0; *b = 0; *c = FALSE; return S_OK; }
+    HRESULT WINAPI GetCurrentUOPS(ULONG *u) override { if (!u || !tt_mem_writable(u, sizeof(*u))) return E_POINTER; *u = 0; return S_OK; }
+    HRESULT WINAPI GetAllSPRMs(void *p) override { if (!p || !tt_mem_writable(p, 48)) return E_POINTER; memset(p, 0, 48); return S_OK; }
+    HRESULT WINAPI GetAllGPRMs(void *p) override { if (!p || !tt_mem_writable(p, 32)) return E_POINTER; memset(p, 0, 32); return S_OK; }
+    HRESULT WINAPI GetAudioLanguage(ULONG, LCID *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; *l = 0x0409; return S_OK; }
+    HRESULT WINAPI GetSubpictureLanguage(ULONG, LCID *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; *l = 0x0409; return S_OK; }
+    HRESULT WINAPI GetTitleAttributes(ULONG, void *) override { return VFW_E_DVD_INVALIDDOMAIN_; }
+    HRESULT WINAPI GetVMGAttributes(void *) override { return VFW_E_DVD_INVALIDDOMAIN_; }
+    HRESULT WINAPI GetCurrentVideoAttributes(void *) override { return VFW_E_DVD_INVALIDDOMAIN_; }
+    HRESULT WINAPI GetCurrentAudioAttributes(void *) override { return VFW_E_DVD_INVALIDDOMAIN_; }
+    HRESULT WINAPI GetCurrentSubpictureAttributes(void *) override { return VFW_E_DVD_INVALIDDOMAIN_; }
+    HRESULT WINAPI GetCurrentVolumeInfo(ULONG *a, ULONG *b, DWORD *c, ULONG *d) override { if (!a || !b || !c || !d || !tt_mem_writable(a, sizeof(*a)) || !tt_mem_writable(b, sizeof(*b)) || !tt_mem_writable(c, sizeof(*c)) || !tt_mem_writable(d, sizeof(*d))) return E_POINTER; *a = 0; *b = 0; *c = 1; *d = 0; return VFW_E_DVD_INVALIDDOMAIN_; }
+    HRESULT WINAPI GetDVDTextInfo(BYTE *, ULONG, ULONG *r) override { if (!r || !tt_mem_writable(r, sizeof(*r))) return E_POINTER; *r = 0; return VFW_E_DVD_INVALIDDOMAIN_; }
+    HRESULT WINAPI GetPlayerParentalLevel(ULONG *l, ULONG *c) override { if (!l || !c || !tt_mem_writable(l, sizeof(*l)) || !tt_mem_writable(c, sizeof(*c))) return E_POINTER; *l = 8; *c = 0x5553; return S_OK; }
+    HRESULT WINAPI GetNumberOfChapters(ULONG, ULONG *c) override { if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER; *c = 0; return S_OK; }
+    HRESULT WINAPI GetTitleParentalLevels(ULONG, ULONG *l) override { if (!l || !tt_mem_writable(l, sizeof(*l))) return E_POINTER; *l = 0; return S_OK; }
+    HRESULT WINAPI GetRoot(char *p, ULONG sz, ULONG *r) override { if (!r || !tt_mem_writable(r, sizeof(*r))) return E_POINTER; if (p && sz && tt_mem_writable(p, 1)) p[0] = 0; *r = 0; return S_OK; }
+};
+
+class DvdPagesTearOff final : public ISpecifyPropertyPages_ {
+public:
+    DVDNavigatorFilter *owner_;
+    explicit DvdPagesTearOff(DVDNavigatorFilter *o) : owner_(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetPages(void *pPages) override
+    {
+        struct CAUUID_ { ULONG cElems; GUID *pElems; };
+        if (!pPages || !tt_mem_writable(pPages, sizeof(CAUUID_))) return E_POINTER;
+        memset(pPages, 0, sizeof(CAUUID_));
+        return S_OK;
+    }
+};
+
 class DVDNavigatorFilter final : public SafeBaseFilter {
 public:
+    DvdControlTearOff ctrl1_{ this };
+    DvdInfoTearOff info1_{ this };
     DvdControl2TearOff ctrl_{ this };
     DvdInfo2TearOff info_{ this };
+    DvdPagesTearOff pages_{ this };
     std::u16string dvd_dir_;
     ULONG parental_level_ = 8;
     BYTE country_[2] = { 'U', 'S' };
@@ -10098,12 +10292,25 @@ public:
 
     HRESULT query_extra(const GUID &iid, void **out) override
     {
-        if (iid == IID_IDvdControl2_) { AddRef(); *out = static_cast<IDvdControl2_ *>(&ctrl_); return S_OK; }
-        if (iid == IID_IDvdInfo2_)    { AddRef(); *out = static_cast<IDvdInfo2_ *>(&info_); return S_OK; }
+        if (iid == IID_IDvdControl_)          { AddRef(); *out = static_cast<IDvdControl_ *>(&ctrl1_); return S_OK; }
+        if (iid == IID_IDvdInfo_)             { AddRef(); *out = static_cast<IDvdInfo_ *>(&info1_); return S_OK; }
+        if (iid == IID_IDvdControl2_)         { AddRef(); *out = static_cast<IDvdControl2_ *>(&ctrl_); return S_OK; }
+        if (iid == IID_IDvdInfo2_)            { AddRef(); *out = static_cast<IDvdInfo2_ *>(&info_); return S_OK; }
+        if (iid == IID_ISpecifyPropertyPages_){ AddRef(); *out = static_cast<ISpecifyPropertyPages_ *>(&pages_); return S_OK; }
         *out = nullptr;
         return E_NOINTERFACE;
     }
 };
+
+HRESULT WINAPI DvdControlTearOff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
+ULONG WINAPI DvdControlTearOff::AddRef() { return owner_->AddRef(); }
+ULONG WINAPI DvdControlTearOff::Release() { return owner_->Release(); }
+HRESULT WINAPI DvdInfoTearOff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
+ULONG WINAPI DvdInfoTearOff::AddRef() { return owner_->AddRef(); }
+ULONG WINAPI DvdInfoTearOff::Release() { return owner_->Release(); }
+HRESULT WINAPI DvdPagesTearOff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
+ULONG WINAPI DvdPagesTearOff::AddRef() { return owner_->AddRef(); }
+ULONG WINAPI DvdPagesTearOff::Release() { return owner_->Release(); }
 
 HRESULT WINAPI DvdControl2TearOff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
 ULONG WINAPI DvdControl2TearOff::AddRef() { return owner_->AddRef(); }

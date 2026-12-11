@@ -8549,25 +8549,75 @@ struct IMFTransform_ : IUnknown {
     virtual HRESULT WINAPI ProcessOutput(DWORD flags, DWORD count, MFT_OUTPUT_DATA_BUFFER_ *samples, DWORD *status) = 0;
 };
 
+TT_GUID(IID_IPropertyStore_, 0x886D8EEB, 0x8CF2, 0x4446, 0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99);
+struct PROPERTYKEY_ {
+    GUID fmtid;
+    DWORD pid;
+};
+static_assert(sizeof(PROPERTYKEY_) == 20, "PROPERTYKEY layout");
+struct PROPVARIANT_ {
+    WORD vt;
+    WORD wReserved1;
+    WORD wReserved2;
+    WORD wReserved3;
+    union {
+        int64_t i64;
+        uint64_t u64;
+        double d;
+        void *p;
+        BYTE raw[TT_64 ? 16 : 8];
+    };
+};
+static_assert(sizeof(PROPVARIANT_) == (TT_64 ? 24 : 16), "PROPVARIANT layout");
+struct IPropertyStore_ : IUnknown {
+    virtual HRESULT WINAPI GetCount(DWORD *cProps) = 0;
+    virtual HRESULT WINAPI GetAt(DWORD iProp, PROPERTYKEY_ *pkey) = 0;
+    virtual HRESULT WINAPI GetValue(const PROPERTYKEY_ *key, PROPVARIANT_ *pv) = 0;
+    virtual HRESULT WINAPI SetValue(const PROPERTYKEY_ *key, const PROPVARIANT_ *pv) = 0;
+    virtual HRESULT WINAPI Commit() = 0;
+};
+
 class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
     DWORD num_in_;
     DWORD num_out_;
+    bool has_prop_store_;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     struct StoredType {
         bool set = false;
         DMO_MEDIA_TYPE_ mt{};
         std::vector<uint8_t> fmt;
     };
+    struct StoredProp {
+        PROPERTYKEY_ key{};
+        PROPVARIANT_ val{};
+    };
     std::vector<StoredType> in_types_;
     std::vector<StoredType> out_types_;
     std::vector<int64_t> latencies_;
     std::vector<ComBox<IUnknown>> mft_in_types_;
     std::vector<ComBox<IUnknown>> mft_out_types_;
+    std::vector<StoredProp> props_;
     std::vector<uint8_t> queued_;
     REFERENCE_TIME queued_ts_ = 0;
     REFERENCE_TIME queued_len_ = 0;
     DWORD queued_flags_ = 0;
     bool has_queued_ = false;
+
+    static void clear_pv(PROPVARIANT_ *pv)
+    {
+        using fn_t = HRESULT (WINAPI *)(PROPVARIANT_ *);
+        auto fn = lookup_fn<fn_t>("ole32", "PropVariantClear");
+        if (fn) { fn(pv); return; }
+        memset(pv, 0, sizeof(*pv));
+    }
+    static HRESULT copy_pv(PROPVARIANT_ *dst, const PROPVARIANT_ *src)
+    {
+        using fn_t = HRESULT (WINAPI *)(PROPVARIANT_ *, const PROPVARIANT_ *);
+        auto fn = lookup_fn<fn_t>("ole32", "PropVariantCopy");
+        if (fn) return fn(dst, src);
+        *dst = *src;
+        return S_OK;
+    }
 
     static HRESULT copy_mt_out(const StoredType &st, DMO_MEDIA_TYPE_ *pmt)
     {
@@ -8720,20 +8770,107 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
             if (!sample || !probe_com_ptr(sample)) return E_POINTER;
             return S_OK;
         }
-        HRESULT WINAPI ProcessOutput(DWORD, DWORD, MFT_OUTPUT_DATA_BUFFER_ *, DWORD *status) override
+        HRESULT WINAPI ProcessOutput(DWORD, DWORD count, MFT_OUTPUT_DATA_BUFFER_ *samples, DWORD *status) override
         {
             if (status && !tt_mem_writable(status, sizeof(DWORD))) return E_POINTER;
             if (status) *status = 0;
+            if (count == 0) return E_INVALIDARG;
+            if (p_->has_prop_store_) {
+                if (samples && !tt_mem_readable(samples, sizeof(MFT_OUTPUT_DATA_BUFFER_))) return E_POINTER;
+                pthread_mutex_lock(&p_->mu_);
+                bool out_set = !p_->mft_out_types_.empty() && p_->mft_out_types_[0] && p_->mft_out_types_[0]->ptr;
+                pthread_mutex_unlock(&p_->mu_);
+                if (!out_set) return (HRESULT)0xC00D6D60; /* MF_E_TRANSFORM_TYPE_NOT_SET */
+                return (HRESULT)0x80070490; /* E_PROP_ID_UNSUPPORTED: no capture input device */
+            }
             return MF_E_TRANSFORM_NEED_MORE_INPUT_;
         }
     };
 
+    class PropStoreTearOff final : public IPropertyStore_ {
+        GenericDmoMftObj *p_;
+    public:
+        explicit PropStoreTearOff(GenericDmoMftObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI GetCount(DWORD *cProps) override
+        {
+            if (!cProps || !tt_mem_writable(cProps, sizeof(DWORD))) return E_POINTER;
+            pthread_mutex_lock(&p_->mu_);
+            *cProps = (DWORD)p_->props_.size();
+            pthread_mutex_unlock(&p_->mu_);
+            return S_OK;
+        }
+        HRESULT WINAPI GetAt(DWORD iProp, PROPERTYKEY_ *pkey) override
+        {
+            if (!pkey || !tt_mem_writable(pkey, sizeof(PROPERTYKEY_))) return E_POINTER;
+            pthread_mutex_lock(&p_->mu_);
+            if (iProp >= p_->props_.size()) { pthread_mutex_unlock(&p_->mu_); return E_INVALIDARG; }
+            *pkey = p_->props_[iProp].key;
+            pthread_mutex_unlock(&p_->mu_);
+            return S_OK;
+        }
+        HRESULT WINAPI GetValue(const PROPERTYKEY_ *key, PROPVARIANT_ *pv) override
+        {
+            if (!key || !tt_mem_readable(key, sizeof(PROPERTYKEY_)) || !pv || !tt_mem_writable(pv, sizeof(PROPVARIANT_)))
+                return E_POINTER;
+            memset(pv, 0, sizeof(*pv));
+            pthread_mutex_lock(&p_->mu_);
+            for (const auto &e : p_->props_) {
+                if (e.key.pid == key->pid && e.key.fmtid == key->fmtid) {
+                    HRESULT hr = copy_pv(pv, &e.val);
+                    pthread_mutex_unlock(&p_->mu_);
+                    return hr;
+                }
+            }
+            pthread_mutex_unlock(&p_->mu_);
+            return S_OK;
+        }
+        HRESULT WINAPI SetValue(const PROPERTYKEY_ *key, const PROPVARIANT_ *pv) override
+        {
+            if (!key || !tt_mem_readable(key, sizeof(PROPERTYKEY_)) || !pv || !tt_mem_readable(pv, sizeof(PROPVARIANT_)))
+                return E_POINTER;
+            PROPVARIANT_ copy{};
+            HRESULT hr = copy_pv(&copy, pv);
+            if (hr < 0) return hr;
+            PROPVARIANT_ old{};
+            bool had_old = false;
+            pthread_mutex_lock(&p_->mu_);
+            for (auto &e : p_->props_) {
+                if (e.key.pid == key->pid && e.key.fmtid == key->fmtid) {
+                    old = e.val;
+                    e.val = copy;
+                    had_old = true;
+                    break;
+                }
+            }
+            if (!had_old) {
+                if (p_->props_.size() >= 1024) {
+                    pthread_mutex_unlock(&p_->mu_);
+                    clear_pv(&copy);
+                    return E_OUTOFMEMORY;
+                }
+                p_->props_.push_back({ *key, copy });
+            }
+            pthread_mutex_unlock(&p_->mu_);
+            if (had_old) clear_pv(&old);
+            return S_OK;
+        }
+        HRESULT WINAPI Commit() override { return S_OK; }
+    };
+
     MftTearOff mft_{ this };
+    PropStoreTearOff ps_{ this };
 public:
-    GenericDmoMftObj(DWORD nin, DWORD nout)
-        : num_in_(nin), num_out_(nout), in_types_(nin), out_types_(nout), latencies_(nin, 0),
+    GenericDmoMftObj(DWORD nin, DWORD nout, bool has_prop_store = false)
+        : num_in_(nin), num_out_(nout), has_prop_store_(has_prop_store), in_types_(nin), out_types_(nout), latencies_(nin, 0),
           mft_in_types_(nin), mft_out_types_(nout) {}
-    ~GenericDmoMftObj() { pthread_mutex_destroy(&mu_); }
+    ~GenericDmoMftObj()
+    {
+        for (auto &e : props_) clear_pv(&e.val);
+        pthread_mutex_destroy(&mu_);
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -8745,6 +8882,9 @@ public:
         }
         if (*riid == IID_IMFTransform_) {
             AddRef(); *out = static_cast<IMFTransform_ *>(&mft_); return S_OK;
+        }
+        if (has_prop_store_ && *riid == IID_IPropertyStore_) {
+            AddRef(); *out = static_cast<IPropertyStore_ *>(&ps_); return S_OK;
         }
         return E_NOINTERFACE;
     }
@@ -11734,6 +11874,10 @@ public:
     {
         if (pcbRead && !tt_mem_writable(pcbRead, sizeof(ULONG))) return STG_E_INVALIDPOINTER_;
         if (cb > 0 && (!pv || !tt_mem_writable(pv, cb))) return STG_E_INVALIDPOINTER_;
+        pthread_mutex_lock(&mu_);
+        ComBox<IStream_> bs = base_stream_;
+        pthread_mutex_unlock(&mu_);
+        if (bs && bs->ptr) return bs->ptr->Read(pv, cb, pcbRead);
         ULONG got = 0;
         pthread_mutex_lock(&mu_);
         if (pos_ < data_.size()) {
@@ -11751,6 +11895,10 @@ public:
         if (pcbWritten && !tt_mem_writable(pcbWritten, sizeof(ULONG))) return STG_E_INVALIDPOINTER_;
         if (cb > 0 && (!pv || !tt_mem_readable(pv, cb))) return STG_E_INVALIDPOINTER_;
         pthread_mutex_lock(&mu_);
+        ComBox<IStream_> bs = base_stream_;
+        pthread_mutex_unlock(&mu_);
+        if (bs && bs->ptr) return bs->ptr->Write(pv, cb, pcbWritten);
+        pthread_mutex_lock(&mu_);
         size_t end_pos = 0;
         if (!tt::checked_add(pos_, (size_t)cb, &end_pos) || end_pos > kMaxStreamBytes) {
             pthread_mutex_unlock(&mu_);
@@ -11766,6 +11914,10 @@ public:
     HRESULT WINAPI Seek(LONGLONG move, DWORD origin, ULONGLONG *new_pos) override
     {
         if (new_pos && !tt_mem_writable(new_pos, sizeof(ULONGLONG))) return STG_E_INVALIDPOINTER_;
+        pthread_mutex_lock(&mu_);
+        ComBox<IStream_> bs = base_stream_;
+        pthread_mutex_unlock(&mu_);
+        if (bs && bs->ptr) return bs->ptr->Seek(move, origin, new_pos);
         pthread_mutex_lock(&mu_);
         int64_t base = 0;
         if (origin == 0) base = 0;
@@ -11784,6 +11936,10 @@ public:
     }
     HRESULT WINAPI SetSize(ULONGLONG sz) override
     {
+        pthread_mutex_lock(&mu_);
+        ComBox<IStream_> bs = base_stream_;
+        pthread_mutex_unlock(&mu_);
+        if (bs && bs->ptr) return bs->ptr->SetSize(sz);
         if (sz > kMaxStreamBytes) return E_OUTOFMEMORY;
         pthread_mutex_lock(&mu_); data_.resize((size_t)sz, 0); pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -11796,13 +11952,24 @@ public:
         if (w) *w = 0;
         return E_NOTIMPL;
     }
-    HRESULT WINAPI Commit(DWORD) override { return S_OK; }
+    HRESULT WINAPI Commit(DWORD fl) override
+    {
+        pthread_mutex_lock(&mu_);
+        ComBox<IStream_> bs = base_stream_;
+        pthread_mutex_unlock(&mu_);
+        if (bs && bs->ptr) return bs->ptr->Commit(fl);
+        return S_OK;
+    }
     HRESULT WINAPI Revert() override { return E_NOTIMPL; }
     HRESULT WINAPI LockRegion(ULONGLONG, ULONGLONG, DWORD) override { return STG_E_INVALIDFUNCTION_; }
     HRESULT WINAPI UnlockRegion(ULONGLONG, ULONGLONG, DWORD) override { return STG_E_INVALIDFUNCTION_; }
-    HRESULT WINAPI Stat(STATSTG_ *st, DWORD) override
+    HRESULT WINAPI Stat(STATSTG_ *st, DWORD fl) override
     {
         if (!st || !tt_mem_writable(st, sizeof(STATSTG_))) return STG_E_INVALIDPOINTER_;
+        pthread_mutex_lock(&mu_);
+        ComBox<IStream_> bs = base_stream_;
+        pthread_mutex_unlock(&mu_);
+        if (bs && bs->ptr) return bs->ptr->Stat(st, fl);
         memset(st, 0, sizeof(*st));
         st->type = 2; /* STGTY_STREAM */
         pthread_mutex_lock(&mu_); st->cbSize = data_.size(); pthread_mutex_unlock(&mu_);
@@ -12451,7 +12618,7 @@ static void sp_apply_prosody_pitch(const std::u16string &val, SPVSTATE_ *st)
         double num = strtod(v.c_str(), &end);
         if (!end || end == v.c_str() || !isfinite(num)) return;
         double mult = 1.0 + num / 100.0;
-        if (mult <= 0.01) { st->PitchAdj.MiddleAdj = -10; return; }
+        if (num <= -99.0 || mult <= 0.01) { st->PitchAdj.MiddleAdj = -10; return; }
         double adj = (double)st->PitchAdj.MiddleAdj + 24.0 * log2(mult);
         st->PitchAdj.MiddleAdj = (LONG)lround(std::clamp(adj, -1000000.0, 1000000.0));
     }
@@ -14010,7 +14177,7 @@ static HRESULT create_dhtmlsafe(const GUID &i, void **o) { return create_com_obj
 /* msvdsp (2) & mfwmaaec (1) */
 static HRESULT create_color_ctrl_dmo(const GUID &i, void **o) { return create_com_obj<GenericDmoMftObj>(i, o, 1u, 1u); }
 static HRESULT create_fps_conv_dmo(const GUID &i, void **o) { return create_com_obj<GenericDmoMftObj>(i, o, 1u, 1u); }
-static HRESULT create_wma_aec_dmo(const GUID &i, void **o) { return create_com_obj<GenericDmoMftObj>(i, o, 2u, 1u); }
+static HRESULT create_wma_aec_dmo(const GUID &i, void **o) { return create_com_obj<GenericDmoMftObj>(i, o, 2u, 1u, true); }
 
 /* msttsengine (1), objsel (1), rtscom (1), msident (1), dsuiext (1), mmcndmgr (1) */
 static HRESULT create_tts_engine(const GUID &i, void **o) { return create_com_obj<TTSEngineComObj>(i, o); }
