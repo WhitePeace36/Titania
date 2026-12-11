@@ -2620,11 +2620,11 @@ static WINAPI DWORD tt_WinHttpConnectionSetProxyInfo(const WCHAR *conn, DWORD ty
     ConnProxyStore st;
     st.type = type; st.flags = info->flags; st.sw = info->sw;
     if (info->friendly_name && !safe_wstr_u8(info->friendly_name, st.friendly, 1024)) return ERROR_INVALID_PARAMETER;
-    if (info->sw == 2u) {
+    if (info->sw == 1u) {
         if (info->script.script && !safe_wstr_u8(info->script.script, st.script, 4096)) return ERROR_INVALID_PARAMETER;
         if (info->script.user && !safe_wstr_u8(info->script.user, st.user, 1024)) return ERROR_INVALID_PARAMETER;
         if (info->script.pass && !safe_wstr_u8(info->script.pass, st.pass, 1024)) return ERROR_INVALID_PARAMETER;
-    } else if (info->sw == 1u) {
+    } else if (info->sw == 0u) {
         st.port = info->config.port;
         if (info->config.server && !safe_wstr_u8(info->config.server, st.server, 4096)) return ERROR_INVALID_PARAMETER;
         if (info->config.user && !safe_wstr_u8(info->config.user, st.user, 1024)) return ERROR_INVALID_PARAMETER;
@@ -2657,11 +2657,11 @@ static WINAPI DWORD tt_WinHttpConnectionGetProxyInfo(const WCHAR *conn, DWORD ty
     if (!found) return ERROR_FILE_NOT_FOUND;
     info->version = 1; info->flags = snap.flags; info->sw = snap.sw;
     if (!snap.friendly.empty()) info->friendly_name = wdup(snap.friendly);
-    if (snap.sw == 2u) {
+    if (snap.sw == 1u) {
         if (!snap.script.empty()) info->script.script = wdup(snap.script);
         if (!snap.user.empty()) info->script.user = wdup(snap.user);
         if (!snap.pass.empty()) info->script.pass = wdup(snap.pass);
-    } else if (snap.sw == 1u) {
+    } else if (snap.sw == 0u) {
         info->config.port = snap.port;
         if (!snap.server.empty()) info->config.server = wdup(snap.server);
         if (!snap.user.empty()) info->config.user = wdup(snap.user);
@@ -2685,9 +2685,9 @@ static WINAPI void tt_WinHttpConnectionFreeProxyInfo(WinHttpConnProxyInfo_ *info
 {
     if (!info || !tt_mem_writable(info, sizeof *info)) return;
     wh_local_free(info->friendly_name);
-    if (info->sw == 2u) {
+    if (info->sw == 1u) {
         wh_local_free(info->script.script); wh_local_free(info->script.user); wh_local_free(info->script.pass);
-    } else if (info->sw == 1u) {
+    } else if (info->sw == 0u) {
         wh_local_free(info->config.server); wh_local_free(info->config.user); wh_local_free(info->config.pass);
         wh_local_free(info->config.excep); wh_local_free(info->config.extra);
     }
