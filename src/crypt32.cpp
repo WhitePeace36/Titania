@@ -1202,15 +1202,21 @@ static BOOL add_context(ctype t, void *h, const void *pub, DWORD disp, const voi
             return fail(E_INVALIDARG_);
         }
         if (out) {
+            DWORD err = 0;
+            cdata *d = data_from_der(t, c->d->der.data(), (DWORD)c->d->der.size(), &err);
+            if (!d) return fail(err ? err : E_ASN1_CORRUPT);
             cprops *p = new cprops();
             copy_missing_props(p, c->p);
-            __atomic_add_fetch(&c->d->refs, 1, __ATOMIC_ACQ_REL);
-            *out = &ctx_new(c->d, p, nullptr)->pub;
+            *out = &ctx_new(d, p, nullptr)->pub;
         }
         return TRUE;
     }
+    DWORD err = 0;
+    cdata *d = link ? c->d : data_from_der(t, c->d->der.data(), (DWORD)c->d->der.size(), &err);
+    if (!d) return fail(err ? err : E_ASN1_CORRUPT);
     context *res = nullptr;
-    BOOL r = store_add(s, c->d, link ? nullptr : c->p, link ? ctx_target(c) : nullptr, disp, out ? &res : nullptr);
+    BOOL r = store_add(s, d, link ? nullptr : c->p, link ? ctx_target(c) : nullptr, disp, out ? &res : nullptr);
+    if (!link) data_release(d);
     if (!r) {
         if (tt_debug) TT_TRACE("CertAddContextToStore(type=%d store=%p link=%d disp=%u) failed: err=%#x\n", (int)t, h, (int)link, (unsigned)disp, (unsigned)tt_get_last_error());
     } else if (out) {

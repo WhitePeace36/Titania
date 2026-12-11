@@ -2198,18 +2198,27 @@ const oid_info_row oid_table[] = {
     { "1.2.840.113549.2.5", "md5", 1, 0x8003, { 0, 0 } }, { "1.3.14.3.2.26", "sha1", 1, 0x8004, { 0, 0 } },
     { "2.16.840.1.101.3.4.2.1", "sha256", 1, 0x800c, { 0, 0 } }, { "2.16.840.1.101.3.4.2.2", "sha384", 1, 0x800d, { 0, 0 } },
     { "2.16.840.1.101.3.4.2.3", "sha512", 1, 0x800e, { 0, 0 } }, { "1.2.840.113549.2.2", "md2", 1, 0x8001, { 0, 0 } },
-    { "1.2.840.113549.2.4", "md4", 1, 0x8002, { 0, 0 } },
+    { "1.2.840.113549.2.4", "md4", 1, 0x8002, { 0, 0 } }, { "1.3.14.3.2.18", "sha", 1, 0x8004, { 0, 0 } },
     { "1.2.840.113549.3.4", "rc4", 2, 0x6801, { 0, 0 } }, { "1.2.840.113549.3.2", "rc2", 2, 0x6602, { 0, 0 } }, { "1.3.14.3.2.7", "des", 2, 0x6601, { 0, 0 } },
     { "1.2.840.113549.3.7", "3des", 2, 0x6603, { 0, 0 } }, { "2.16.840.1.101.3.4.1.2", "aes128", 2, 0x660e, { 0, 0 } },
     { "2.16.840.1.101.3.4.1.22", "aes192", 2, 0x660f, { 0, 0 } }, { "2.16.840.1.101.3.4.1.42", "aes256", 2, 0x6610, { 0, 0 } },
+    { "1.2.840.113549.1.9.16.3.6", "CMS3DESwrap", 2, 0x6603, { 0, 0 } }, { "1.2.840.113549.1.9.16.3.7", "CMSRC2wrap", 2, 0x6602, { 0, 0 } },
     { "1.2.840.113549.1.1.1", "RSA", 3, 0xa400, { 0, 0 } }, { "1.2.840.10040.4.1", "DSA", 3, 0x2200, { 0, 0 } },
-    { "1.2.840.10045.2.1", "ECC", 3, 0xffffffff, { 0, 0 } }, { "1.2.840.113549.1.1.10", "RSASSA-PSS", 3, 0xa400, { 0, 0 } },
-    { "1.2.840.113549.1.1.4", "md5RSA", 4, 0x8003, { 0xa400, 0 } }, { "1.2.840.113549.1.1.5", "sha1RSA", 4, 0x8004, { 0xa400, 0 } },
-    { "1.2.840.113549.1.1.11", "sha256RSA", 4, 0x800c, { 0xa400, 0 } }, { "1.2.840.113549.1.1.12", "sha384RSA", 4, 0x800d, { 0xa400, 0 } },
-    { "1.2.840.113549.1.1.13", "sha512RSA", 4, 0x800e, { 0xa400, 0 } }, { "1.2.840.113549.1.1.2", "md2RSA", 4, 0x8001, { 0xa400, 0 } },
-    { "1.2.840.10045.4.1", "sha1ECDSA", 4, 0x8004, { 0xffffffff, 0 } }, { "1.2.840.10045.4.3.2", "sha256ECDSA", 4, 0x800c, { 0xffffffff, 0 } },
-    { "1.2.840.10045.4.3.3", "sha384ECDSA", 4, 0x800d, { 0xffffffff, 0 } }, { "1.2.840.10045.4.3.4", "sha512ECDSA", 4, 0x800e, { 0xffffffff, 0 } },
-    { "1.3.14.3.2.29", "sha1RSA", 4, 0x8004, { 0xa400, 0 } }, { "1.2.840.10040.4.3", "sha1DSA", 4, 0x8004, { 0x2200, 0 } },
+    { "1.2.840.10046.2.1", "DH", 3, 0xaa01, { 0, 0 } }, { "1.2.840.113549.1.3.1", "DH", 3, 0xaa01, { 0, 0 } },
+    { "1.2.840.113549.1.9.16.3.5", "ESDH", 3, 0xaa02, { 0, 0 } }, { "1.3.14.3.2.12", "DSA", 3, 0x2200, { 0, 0 } },
+    { "1.3.14.3.2.22", "RSA_KEYX", 3, 0xa400, { 0, 0 } }, { "2.16.840.1.101.2.1.1.20", "mosaicKMandUpdSig", 3, 0x2200, { 0, 0 } },
+    { "1.2.840.10045.2.1", "ECC", 3, 0xfffffffe, { 0, 0 } }, { "1.2.840.113549.1.1.10", "RSASSA-PSS", 3, 0xa400, { 0, 0 } },
+    { "1.2.840.113549.1.1.4", "md5RSA", 4, 0x8003, { 0x2400, 0 } }, { "1.2.840.113549.1.1.5", "sha1RSA", 4, 0x8004, { 0x2400, 0 } },
+    { "1.2.840.113549.1.1.11", "sha256RSA", 4, 0x800c, { 0x2400, 0 } }, { "1.2.840.113549.1.1.12", "sha384RSA", 4, 0x800d, { 0x2400, 0 } },
+    { "1.2.840.113549.1.1.13", "sha512RSA", 4, 0x800e, { 0x2400, 0 } }, { "1.2.840.113549.1.1.2", "md2RSA", 4, 0x8001, { 0x2400, 0 } },
+    { "1.2.840.113549.1.1.3", "md4RSA", 4, 0x8002, { 0x2400, 0 } }, { "1.3.14.3.2.2", "md4RSA", 4, 0x8002, { 0x2400, 0 } },
+    { "1.3.14.3.2.3", "md5RSA", 4, 0x8003, { 0x2400, 0 } }, { "1.3.14.3.2.4", "md4RSA", 4, 0x8002, { 0x2400, 0 } },
+    { "1.3.14.3.2.13", "shaDSA", 4, 0x8004, { 0x2200, 0 } }, { "1.3.14.3.2.15", "shaRSA", 4, 0x8004, { 0x2400, 0 } },
+    { "1.3.14.3.2.27", "dsaSHA1", 4, 0x8004, { 0x2200, 0 } }, { "1.3.14.7.2.3.1", "md2RSA", 4, 0x8001, { 0x2400, 0 } },
+    { "2.16.840.1.101.2.1.1.19", "mosaicUpdatedSig", 4, 0x8004, { 0x2200, 0 } },
+    { "1.2.840.10045.4.1", "sha1ECDSA", 4, 0xffffffff, { 0xfffffffe, 1 } }, { "1.2.840.10045.4.3.2", "sha256ECDSA", 4, 0xffffffff, { 0xfffffffe, 1 } },
+    { "1.2.840.10045.4.3.3", "sha384ECDSA", 4, 0xffffffff, { 0xfffffffe, 1 } }, { "1.2.840.10045.4.3.4", "sha512ECDSA", 4, 0xffffffff, { 0xfffffffe, 1 } },
+    { "1.3.14.3.2.29", "sha1RSA", 4, 0x8004, { 0x2400, 0 } }, { "1.2.840.10040.4.3", "sha1DSA", 4, 0x8004, { 0x2200, 0 } },
     { "2.5.4.3", "CN", 5, 0, { 0, 0 } }, { "2.5.4.7", "L", 5, 0, { 0, 0 } }, { "2.5.4.10", "O", 5, 0, { 0, 0 } }, { "2.5.4.11", "OU", 5, 0, { 0, 0 } },
     { "1.2.840.113549.1.9.1", "E", 5, 0, { 0, 0 } }, { "2.5.4.6", "C", 5, 0, { 0, 0 } }, { "2.5.4.8", "S", 5, 0, { 0, 0 } }, { "2.5.4.9", "STREET", 5, 0, { 0, 0 } },
     { "2.5.4.12", "T", 5, 0, { 0, 0 } }, { "2.5.4.42", "G", 5, 0, { 0, 0 } }, { "2.5.4.43", "I", 5, 0, { 0, 0 } }, { "2.5.4.4", "SN", 5, 0, { 0, 0 } },
@@ -2249,6 +2258,10 @@ const char *rdn_short_name(const char *oid) { for (auto &r : oid_table) if (r.gr
 const EVP_MD *md_of_oid(const char *oid)
 {
     if (!oid) return nullptr;
+    if (!strcmp(oid, "1.2.840.10045.4.1")) return EVP_sha1();
+    if (!strcmp(oid, "1.2.840.10045.4.3.2")) return EVP_sha256();
+    if (!strcmp(oid, "1.2.840.10045.4.3.3")) return EVP_sha384();
+    if (!strcmp(oid, "1.2.840.10045.4.3.4")) return EVP_sha512();
     for (auto &r : oid_table) if ((r.group == 1 || r.group == 4) && !strcmp(r.oid, oid)) return md_of_algid(r.algid);
     return nullptr;
 }
@@ -2281,7 +2294,7 @@ const char *cng_of(DWORD algid)
     switch (algid) {
     case 0x8003: return "MD5"; case 0x8004: return "SHA1"; case 0x800c: return "SHA256"; case 0x800d: return "SHA384"; case 0x800e: return "SHA512";
     case 0x8001: return "MD2"; case 0x8002: return "MD4"; case 0x6801: return "RC4"; case 0x6602: return "RC2"; case 0x6601: return "DES";
-    case 0x6603: return "3DES"; case 0x660e: case 0x660f: case 0x6610: return "AES"; case 0xa400: return "RSA"; case 0x2200: return "DSA";
+    case 0x6603: return "3DES"; case 0x660e: case 0x660f: case 0x6610: return "AES"; case 0xa400: case 0x2400: return "RSA"; case 0x2200: return "DSA";
     default: return nullptr;
     }
 }
@@ -2304,13 +2317,22 @@ void oid_init()
         e->info.Algid = r.algid;
         const char *cng = nullptr, *cng2 = nullptr;
         if (r.group == 4) {
-            cng = cng_of(r.algid);
-            cng2 = r.extra[0] == 0xffffffff ? "ECDSA_P256" : cng_of(r.extra[0]);
-            e->extra[0] = r.extra[0]; e->extra[1] = 0;
+            if (r.algid == 0xffffffff) {
+                if (!strcmp(r.oid, "1.2.840.10045.4.1")) cng = "SHA1";
+                else if (!strcmp(r.oid, "1.2.840.10045.4.3.2")) cng = "SHA256";
+                else if (!strcmp(r.oid, "1.2.840.10045.4.3.3")) cng = "SHA384";
+                else if (!strcmp(r.oid, "1.2.840.10045.4.3.4")) cng = "SHA512";
+                cng2 = "CryptOIDInfoECCParameters";
+            } else {
+                cng = cng_of(r.algid);
+                cng2 = cng_of(r.extra[0]);
+            }
+            e->extra[0] = r.extra[0]; e->extra[1] = r.extra[1];
             e->info.ExtraInfo.cbData = 8;
             e->info.ExtraInfo.pbData = (BYTE *)e->extra;
         } else if (r.group <= 3) {
-            cng = r.algid == 0xffffffff ? "ECC" : cng_of(r.algid);
+            if (r.algid == 0xfffffffe) { cng = "CryptOIDInfoECCParameters"; cng2 = ""; }
+            else cng = cng_of(r.algid);
         }
         if (cng) { e->cng = u2w(cng); e->info.pwszCNGAlgid = e->cng.data(); }
         if (cng2) { e->cng2 = u2w(cng2); e->info.pwszCNGExtraAlgid = e->cng2.data(); }
@@ -2881,7 +2903,10 @@ void *lookup_oid_func(oid_set *s, DWORD enc, const char *oid)
     tt::ScopedLock l(oid_lock);
     uintptr_t id = (uintptr_t)oid;
     for (auto &f : s->funcs) {
-        if (f.enc && (f.enc & 0xFFFF) != (enc & 0xFFFF) && (f.enc & 0xFFFF0000) != (enc & 0xFFFF0000)) continue;
+        if (f.enc != enc) {
+            if (!f.enc || !enc) continue;
+            if ((f.enc & 0xFFFF) != (enc & 0xFFFF) && (f.enc & 0xFFFF0000) != (enc & 0xFFFF0000)) continue;
+        }
         if (id >> 16 ? (!f.id && f.oid == oid) : f.id == id) return f.fn;
     }
     return nullptr;
@@ -2983,7 +3008,7 @@ static WINAPI void *tt_CryptInitOIDFunctionSet(const char *name, DWORD flags)
 {
     (void)flags;
     size_t nlen = 0;
-    if (!name || !tt_safe_strnlen(name, 1, 512, &nlen) || nlen == 0 || nlen >= 512) return (void *)(intptr_t)fail(E_INVALIDARG_);
+    if (!name || !tt_safe_strnlen(name, 1, 512, &nlen) || nlen >= 512) return (void *)(intptr_t)fail(E_INVALIDARG_);
     return find_set(name, true);
 }
 static WINAPI BOOL tt_CryptInstallOIDFunctionAddress(HMODULE mod, DWORD enc, const char *name, DWORD n, const OID_FUNC_ENTRY_ *entries, DWORD flags)
@@ -3013,9 +3038,10 @@ static WINAPI BOOL tt_CryptGetOIDFunctionAddress(void *set, DWORD enc, const cha
     if (fn && tt_mem_writable(fn, sizeof(void *))) *fn = nullptr;
     if (hfunc && tt_mem_writable(hfunc, sizeof(void *))) *hfunc = nullptr;
     oid_set *s = as_oidset(set);
-    if (!s || !oid || !fn || !tt_mem_writable(fn, sizeof(void *)) ||
+    if (!s || !fn || !tt_mem_writable(fn, sizeof(void *)) ||
         !hfunc || !tt_mem_writable(hfunc, sizeof(void *)))
         return fail(E_INVALIDARG_);
+    if (!oid) return fail(ERROR_FILE_NOT_FOUND);
     if (((uintptr_t)oid >> 16)) {
         size_t olen = 0;
         if (!tt_safe_strnlen(oid, 1, 512, &olen) || olen >= 512) return fail(E_INVALIDARG_);

@@ -840,7 +840,7 @@ Iface *from_proxy_dll(const GUID &iid, const GUID &psclsid)
 namespace {
 struct Tlb {
     std::vector<uint8_t> d;
-    int32_t ntypes = 0, ti_off = 0, guid_off = 0, td_off = 0, td_len = 0, imp_off = 0, impfile_off = 0;
+    int32_t ntypes = 0, ti_off = 0, guid_off = 0, td_off = 0, td_len = 0, ad_off = 0, ad_len = 0, imp_off = 0, impfile_off = 0;
     int syskind = 1;
     std::unordered_map<int32_t, const Type *> memo;
     bool ok(size_t off, size_t n) const { return off <= d.size() && n <= d.size() - off; }
@@ -862,6 +862,8 @@ bool tlb_parse(Tlb &t)
     t.guid_off = t.i32(seg + 5 * 16);   /* pGuidTab */
     t.td_off = t.i32(seg + 9 * 16);     /* pTypdescTab */
     t.td_len = t.i32(seg + 9 * 16 + 4);
+    t.ad_off = t.i32(seg + 10 * 16);    /* pArrayDescriptions */
+    t.ad_len = t.i32(seg + 10 * 16 + 4);
     return t.ok(t.ti_off, (size_t)t.ntypes * 0x64);
 }
 int tlb_find(const Tlb &t, const GUID &g)
@@ -873,7 +875,7 @@ int tlb_find(const Tlb &t, const GUID &g)
     return -1;
 }
 bool tlb_iface(Tlb &t, int idx, Iface *f, int depth);
-const Type *tlb_type(Tlb &t, int32_t td, bool byptr, int depth);
+const Type *tlb_type(Tlb &t, int32_t td, bool byptr, int depth, bool is_param = false);
 bool tlb_load(const WCHAR *spec, Tlb &t);
 bool reg_sz(const char *key, const WCHAR *value, WCHAR *out, DWORD bytes);
 void guid_str(const GUID &g, char *b);
@@ -912,7 +914,7 @@ int tlb_import_kind(const Tlb &t, int32_t href) { return (int)((uint32_t)t.i32((
 
 /* a user-defined type (hreftype): interface, record, enum or alias; byptr: it is the target of a VT_PTR
  * (an interface is only ever passed by pointer) */
-const Type *tlb_href(Tlb &t, int32_t href, bool byptr, int depth)
+const Type *tlb_href(Tlb &t, int32_t href, bool byptr, int depth, bool is_param = false)
 {
     if (depth > TLB_DEPTH) return nullptr;
     if (href & 1) {   /* imported */
@@ -929,7 +931,7 @@ const Type *tlb_href(Tlb &t, int32_t href, bool byptr, int depth)
          * interface pointer, and the proxy called through an integer: resolve it in its own library */
         Tlb lib; int idx = -1;
         if (!tlb_import(t, href, lib, &idx)) return nullptr;
-        return tlb_href(lib, idx * 0x64, byptr, depth + 1);
+        return tlb_href(lib, idx * 0x64, byptr, depth + 1, is_param);
     }
     int idx = href / 0x64;
     if (href % 0x64 || idx < 0 || idx >= t.ntypes) return nullptr;
@@ -943,7 +945,7 @@ const Type *tlb_href(Tlb &t, int32_t href, bool byptr, int depth)
         return iface(g);
     }
     case 0: return &T_I4;                                              /* TKIND_ENUM */
-    case 6: return tlb_type(t, t.i32(ti + 0x54), byptr, depth + 1);    /* TKIND_ALIAS: datatype1 */
+    case 6: return tlb_type(t, t.i32(ti + 0x54), byptr, depth + 1, is_param);    /* TKIND_ALIAS: datatype1 */
     case 1: {                                                          /* TKIND_RECORD: its fields */
         auto it = t.memo.find(href | 0x40000000);
         if (it != t.memo.end()) return it->second == &T_BUSY ? nullptr : it->second;   /* a cycle: not marshallable */
@@ -980,7 +982,7 @@ const Type *tlb_href(Tlb &t, int32_t href, bool byptr, int depth)
 /* the element type of a typedesc that VT_PTR / VT_SAFEARRAY point at */
 int32_t tlb_inner(int32_t ref) { return ref < 0 ? (int32_t)(0x80000000u | (uint32_t)(ref & 0xFFFF)) : ref; }
 uint16_t tlb_vt(const Tlb &t, int32_t td) { return td < 0 ? (uint16_t)(td & VT_TYPEMASK) : (uint16_t)(t.u16((size_t)t.td_off + td) & VT_TYPEMASK); }
-const Type *tlb_type(Tlb &t, int32_t td, bool byptr, int depth)
+const Type *tlb_type(Tlb &t, int32_t td, bool byptr, int depth, bool is_param)
 {
     if (depth > TLB_DEPTH) return nullptr;
     uint16_t vt;
@@ -1013,11 +1015,45 @@ const Type *tlb_type(Tlb &t, int32_t td, bool byptr, int depth)
         Type a = T_SA; a.vt = ev;
         return newtype(a);
     }
-    case VT_USERDEFINED: return td < 0 ? nullptr : tlb_href(t, ref, byptr, depth + 1);
+    case VT_CARRAY: {
+        if (td < 0 || ref < 0 || t.ad_off <= 0 || (uint64_t)ref + 8 > (uint64_t)t.ad_len) return nullptr;
+        size_t a = (size_t)t.ad_off + (size_t)ref;
+        if (!t.ok(a, 8)) return nullptr;
+        uint16_t dims = t.u16(a + 4);
+        if (!dims || dims > 64 || (uint64_t)ref + 8 + (uint64_t)dims * 8 > (uint64_t)t.ad_len || !t.ok(a + 8, (size_t)dims * 8))
+            return nullptr;
+        uint64_t total = 1;
+        for (uint16_t k = 0; k < dims; k++) {
+            uint32_t ce = (uint32_t)t.i32(a + 8 + (size_t)k * 8);
+            if (!ce || total > 65536u / ce) return nullptr;
+            total *= ce;
+        }
+        const Type *el = tlb_type(t, t.i32(a), false, depth + 1, false);
+        if (!el || !el->mem || total > (1u << 20) / el->mem) return nullptr;
+        bool plain = (el->kind >= K_I1 && el->kind <= K_R8) || el->kind == K_FLAT;
+        const Type *arr = nullptr;
+        if (plain) {
+            Type ft = mk(K_FLAT, (uint32_t)(total * el->mem));
+            ft.align = el->align;
+            arr = newtype(ft);
+        } else {
+            Type st{};
+            st.kind = K_STRUCT;
+            st.mem = (uint32_t)(total * el->mem);
+            st.align = el->align;
+            st.count = (uint32_t)total;
+            Field *ff = new Field[total];
+            for (uint64_t k = 0; k < total; k++) ff[k] = { el, (uint32_t)(k * el->mem) };
+            st.fields = ff;
+            arr = newtype(st);
+        }
+        return is_param ? ptr_to(arr) : arr;
+    }
+    case VT_USERDEFINED: return td < 0 ? nullptr : tlb_href(t, ref, byptr, depth + 1, is_param);
     case VT_PTR: {
         if (td < 0) return nullptr;
         int32_t inner = tlb_inner(ref);
-        const Type *sub = tlb_type(t, inner, true, depth + 1);
+        const Type *sub = tlb_type(t, inner, true, depth + 1, false);
         if (!sub) return nullptr;
         /* IFoo* (VT_PTR to a user-defined interface) is the interface pointer itself */
         if (inner >= 0 && tlb_vt(t, inner) == VT_USERDEFINED && sub->kind == K_IFACE) return sub;
@@ -1109,7 +1145,7 @@ bool tlb_iface(Tlb &t, int idx, Iface *f, int depth)
             }
             for (int a = 0; a < nargs && good; a++) {
                 int32_t pflags = t.i32(pi + a * 12 + 8);
-                const Type *pt = tlb_type(t, t.i32(pi + a * 12), false, 0);
+                const Type *pt = tlb_type(t, t.i32(pi + a * 12), false, 0, true);
                 if (!pt) { good = false; break; }
                 bool out = pflags & 0x2, in = (pflags & 0x1) || !out;
                 if (out && pt->kind == K_PTR && pt->unique) pt = ptr_to(pt->sub);   /* a top-level [out] pointer is a reference pointer */

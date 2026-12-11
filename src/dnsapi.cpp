@@ -266,7 +266,8 @@ DNS_RECORD_ *wire_record(int cs, const wire &w, const std::string &name, WORD ty
         int used = get_name(rdw, rdoff, dn);
         if (used < 0 || (unsigned)used > len) return nullptr;
         std::vector<std::string> s{ dn };
-        DNS_RECORD_ *r = new_record(cs, name, type, ttl, sizeof r->Data.PTR, s);
+        builder sb{ cs, s };
+        DNS_RECORD_ *r = new_record(cs, name, type, ttl, sizeof r->Data.PTR + sb.str_bytes(dn), s);
         if (r) fill(r, cs, s, { &r->Data.PTR.pNameHost });
         return r;
     }
@@ -275,7 +276,8 @@ DNS_RECORD_ *wire_record(int cs, const wire &w, const std::string &name, WORD ty
         int used = get_name(rdw, rdoff + 2, dn);
         if (used < 0 || (unsigned)used > len - 2) return nullptr;
         std::vector<std::string> s{ dn };
-        DNS_RECORD_ *r = new_record(cs, name, type, ttl, sizeof r->Data.MX, s);
+        builder sb{ cs, s };
+        DNS_RECORD_ *r = new_record(cs, name, type, ttl, sizeof r->Data.MX + sb.str_bytes(dn), s);
         if (r) { r->Data.MX.wPreference = get16(rd); fill(r, cs, s, { &r->Data.MX.pNameExchange }); }
         return r;
     }
@@ -284,7 +286,8 @@ DNS_RECORD_ *wire_record(int cs, const wire &w, const std::string &name, WORD ty
         int used = get_name(rdw, rdoff + 6, dn);
         if (used < 0 || (unsigned)used > len - 6) return nullptr;
         std::vector<std::string> s{ dn };
-        DNS_RECORD_ *r = new_record(cs, name, type, ttl, sizeof r->Data.SRV, s);
+        builder sb{ cs, s };
+        DNS_RECORD_ *r = new_record(cs, name, type, ttl, sizeof r->Data.SRV + sb.str_bytes(dn), s);
         if (r) { r->Data.SRV.wPriority = get16(rd); r->Data.SRV.wWeight = get16(rd + 2); r->Data.SRV.wPort = get16(rd + 4); fill(r, cs, s, { &r->Data.SRV.pNameTarget }); }
         return r;
     }
@@ -400,6 +403,10 @@ DWORD query(const char *name, WORD type, DWORD opts, int cs, DNS_RECORD_ **out)
     *out = nullptr;
     size_t n = strlen(name);
     if (!n || n > 255) return DNS_ERROR_INVALID_NAME_;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (c <= 0x20 || c == 0x7F) return 9560 /* DNS_ERROR_INVALID_NAME_CHAR */;
+    }
     std::string nm(name);
     if (nm.size() > 1 && nm.back() == '.') nm.pop_back();
     /* answered by the resolver itself: address literals, localhost (Windows: 127.0.0.1 and ::1) */
@@ -408,8 +415,11 @@ DWORD query(const char *name, WORD type, DWORD opts, int cs, DNS_RECORD_ **out)
     bool local = !strcasecmp(nm.c_str(), "localhost");
     if (lit4 || lit6 || local) {
         if ((type == T_A_ && (lit4 || local)) || (type == T_AAAA_ && (lit6 || local))) {
-            DNS_RECORD_ *r = new_record(cs, nm, type, 0, type == T_A_ ? 4 : 16, {});
+            DWORD ttl = (lit4 || lit6) ? 604800u : 0u;
+            DWORD sec = (lit4 || lit6) ? 0u : 1u;
+            DNS_RECORD_ *r = new_record(cs, nm, type, ttl, type == T_A_ ? 4 : 16, {}, sec);
             if (!r) return ERROR_NOT_ENOUGH_MEMORY;
+            if (lit4 || lit6) r->Flags |= 0x2000u; /* Reserved = 0x20 */
             r->dwReserved = 0;
             if (type == T_A_) { if (local) a4.s_addr = htonl(INADDR_LOOPBACK); memcpy(&r->Data.A, &a4, 4); }
             else { if (local) a6 = in6addr_loopback; memcpy(r->Data.AAAA, &a6, 16); }
@@ -882,7 +892,7 @@ bool str_eq(const void *a, const void *b, int ca, int cb, bool name)
 bool record_eq(const DNS_RECORD_ *a, const DNS_RECORD_ *b)
 {
     if (a->wType != b->wType || (a->Flags & 7) != (b->Flags & 7)) return false;
-    int ca = cs_of(a), cb = cs_of(b);
+    int ca = CS_UNICODE, cb = CS_UNICODE;
     auto seq = [ca, cb](const void *x, const void *y) { return str_eq(x, y, ca, cb, true); };
     if (!seq(a->pName, b->pName)) return false;
     switch (a->wType) {
@@ -919,6 +929,7 @@ DWORD extract(const BYTE *msg, size_t len, int cs, DNS_RECORD_ **out)
     if (!tt_mem_readable(msg, len) || !tt_mem_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
     *out = nullptr;
     DNS_HEADER_ h; memcpy(&h, msg, sizeof h);
+    if (!h.QuestionCount && !h.AnswerCount && !h.NameServerCount && !h.AdditionalCount) return DNS_ERROR_BAD_PACKET_;
     wire w{ msg, len };
     size_t p = sizeof h;
     std::string name;
@@ -927,6 +938,7 @@ DWORD extract(const BYTE *msg, size_t len, int cs, DNS_RECORD_ **out)
         if (n < 0 || (size_t)n > len - p || len - p - (size_t)n < 4) return DNS_ERROR_BAD_PACKET_;
         p += (size_t)n + 4;
     }
+    if (!h.AnswerCount && !h.NameServerCount && !h.AdditionalCount) return 0;
     DNS_RECORD_ *head = nullptr, **tail = &head;
     unsigned counts[3] = { h.AnswerCount, h.NameServerCount, h.AdditionalCount };
     for (DWORD section = 1; section <= 3; section++)
@@ -945,7 +957,6 @@ DWORD extract(const BYTE *msg, size_t len, int cs, DNS_RECORD_ **out)
             r->Flags = (r->Flags & ~3u) | section;
             *tail = r; tail = &r->pNext;
         }
-    if (!head) return DNS_INFO_NO_RECORDS_;
     *out = head;
     return 0;
 }

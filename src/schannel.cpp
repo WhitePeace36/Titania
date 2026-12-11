@@ -852,7 +852,6 @@ template <class P, class C> static P *pkg_info(int count)
 static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoW(const WCHAR *name, SecPkgInfoW **info)
 {
     if (!info) return SEC_E_INVALID_PARAMETER;
-    *info = nullptr;
     if (!is_schannel(u8(name))) return SEC_E_SECPKG_NOT_FOUND;
     *info = pkg_info<SecPkgInfoW, WCHAR>(1);
     return SEC_E_OK;
@@ -860,7 +859,6 @@ static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoW(const WCHAR *name, Se
 static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoA(const char *name, SecPkgInfoA **info)
 {
     if (!info) return SEC_E_INVALID_PARAMETER;
-    *info = nullptr;
     if (!name || !is_schannel(name)) return SEC_E_SECPKG_NOT_FOUND;
     *info = pkg_info<SecPkgInfoA, char>(1);
     return SEC_E_OK;
@@ -1766,30 +1764,23 @@ static WINAPI void tt_SspiZeroAuthIdentity(void *auth_id)
         size_t alloc_sz = tt_heap_size(auth_id);
         size_t wipe_end = (alloc_sz != (size_t)-1 && h.cbStructureLength > alloc_sz) ? alloc_sz : (size_t)h.cbStructureLength;
         if (wipe_end < sizeof(SspiAuthIdEx2) || !tt_mem_writable(auth_id, wipe_end)) return;
-        if (wipe_end > h.cbHeaderLength)
-            explicit_bzero((uint8_t *)auth_id + h.cbHeaderLength, wipe_end - h.cbHeaderLength);
+        if (h.PackedCredentialsOffset >= h.cbHeaderLength && h.PackedCredentialsLength > 0 &&
+            (size_t)h.PackedCredentialsOffset + h.PackedCredentialsLength <= wipe_end) {
+            explicit_bzero((uint8_t *)auth_id + h.PackedCredentialsOffset, h.PackedCredentialsLength);
+        }
         SspiAuthIdEx2 *mut = (SspiAuthIdEx2 *)auth_id;
-        mut->UserOffset = 0; mut->UserLength = 0;
-        mut->DomainOffset = 0; mut->DomainLength = 0;
-        mut->PackedCredentialsOffset = 0; mut->PackedCredentialsLength = 0;
-        mut->PackageListOffset = 0; mut->PackageListLength = 0;
-        mut->Flags |= SSPI_ID_NULL_USER | SSPI_ID_NULL_DOMAIN;
+        mut->PackedCredentialsLength = 0;
         return;
     }
     if (ver == SSPI_ID_VER_1) {
         if (!tt_mem_writable(auth_id, sizeof(SspiAuthIdEx1))) return;
         SspiAuthIdEx1 *h = (SspiAuthIdEx1 *)auth_id;
         size_t unit = (h->Flags & SSPI_ID_UNICODE) ? sizeof(WCHAR) : 1u;
-        auto wipe = [unit](void *&ptr, ULONG &len) {
-            if (ptr && len > 0 && len <= 32768) {
-                size_t sz = (size_t)len * unit;
-                if (tt_mem_writable(ptr, sz)) explicit_bzero(ptr, sz);
-            }
-            ptr = nullptr; len = 0;
-        };
-        wipe(h->User, h->UserLength);
-        wipe(h->Domain, h->DomainLength);
-        wipe(h->Password, h->PasswordLength);
+        if (h->Password && h->PasswordLength > 0 && h->PasswordLength <= 32768) {
+            size_t sz = (size_t)h->PasswordLength * unit;
+            if (tt_mem_writable(h->Password, sz)) explicit_bzero(h->Password, sz);
+        }
+        h->PasswordLength = 0;
         return;
     }
     if (tt_mem_readable(auth_id, sizeof(SspiAuthIdLegacy))) {
@@ -2050,18 +2041,18 @@ struct SecurityFunctionTable {
          *AddCredentials, *Reserved8, *QuerySecurityContextToken, *EncryptMessage, *DecryptMessage, *SetContextAttributes,
          *SetCredentialsAttributes, *ChangeAccountPassword;
 };
-static SecurityFunctionTable table_w = { 4,
+static SecurityFunctionTable table_w = { 1,
     (void *)tt_EnumerateSecurityPackagesW, (void *)tt_QueryCredentialsAttributesW, (void *)tt_AcquireCredentialsHandleW, (void *)tt_FreeCredentialsHandle, nullptr,
     (void *)tt_InitializeSecurityContextW, (void *)tt_AcceptSecurityContext, (void *)tt_CompleteAuthToken, (void *)tt_DeleteSecurityContext, (void *)tt_ApplyControlToken,
     (void *)tt_QueryContextAttributesW, (void *)tt_ImpersonateSecurityContext, (void *)tt_RevertSecurityContext, (void *)tt_MakeSignature, (void *)tt_VerifySignature,
-    (void *)tt_FreeContextBuffer, (void *)tt_QuerySecurityPackageInfoW, nullptr, nullptr, (void *)tt_ExportSecurityContext, (void *)tt_ImportSecurityContextW,
+    (void *)tt_FreeContextBuffer, (void *)tt_QuerySecurityPackageInfoW, (void *)tt_EncryptMessage, (void *)tt_DecryptMessage, (void *)tt_ExportSecurityContext, (void *)tt_ImportSecurityContextW,
     (void *)tt_AddCredentialsW, nullptr, (void *)tt_QuerySecurityContextToken, (void *)tt_EncryptMessage, (void *)tt_DecryptMessage, (void *)tt_SetContextAttributesW,
     (void *)tt_SetCredentialsAttributes, (void *)tt_ChangeAccountPassword };
-static SecurityFunctionTable table_a = { 4,
+static SecurityFunctionTable table_a = { 1,
     (void *)tt_EnumerateSecurityPackagesA, (void *)tt_QueryCredentialsAttributesW, (void *)tt_AcquireCredentialsHandleA, (void *)tt_FreeCredentialsHandle, nullptr,
     (void *)tt_InitializeSecurityContextA, (void *)tt_AcceptSecurityContext, (void *)tt_CompleteAuthToken, (void *)tt_DeleteSecurityContext, (void *)tt_ApplyControlToken,
     (void *)tt_QueryContextAttributesA, (void *)tt_ImpersonateSecurityContext, (void *)tt_RevertSecurityContext, (void *)tt_MakeSignature, (void *)tt_VerifySignature,
-    (void *)tt_FreeContextBuffer, (void *)tt_QuerySecurityPackageInfoA, nullptr, nullptr, (void *)tt_ExportSecurityContext, (void *)tt_ImportSecurityContextA,
+    (void *)tt_FreeContextBuffer, (void *)tt_QuerySecurityPackageInfoA, (void *)tt_EncryptMessage, (void *)tt_DecryptMessage, (void *)tt_ExportSecurityContext, (void *)tt_ImportSecurityContextA,
     (void *)tt_AddCredentialsA, nullptr, (void *)tt_QuerySecurityContextToken, (void *)tt_EncryptMessage, (void *)tt_DecryptMessage, (void *)tt_SetContextAttributesA,
     (void *)tt_SetCredentialsAttributes, (void *)tt_ChangeAccountPassword };
 static WINAPI SecurityFunctionTable *tt_InitSecurityInterfaceW(void) { return &table_w; }

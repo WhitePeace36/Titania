@@ -606,13 +606,20 @@ static WINAPI BOOL tt_CryptHashToBeSigned(ULONG_PTR prov, DWORD enc, const BYTE 
 static WINAPI BOOL tt_CryptImportPublicKeyInfoEx(ULONG_PTR prov, DWORD enc, const SPKI *spki, DWORD algid, DWORD flags, void *aux, ULONG_PTR *key)
 {
     (void)flags; (void)aux;
-    if (!prov || !spki || !key) return fail(E_INVALIDARG_);
+    if (!spki || !key) return fail(E_INVALIDARG_);
     if ((enc & 0xFFFF) != 1) return fail(ERROR_FILE_NOT_FOUND);
-    if (!spki->Algorithm.pszObjId || (strcmp(spki->Algorithm.pszObjId, "1.2.840.113549.1.1.1") && strcmp(spki->Algorithm.pszObjId, "1.2.840.113549.1.1.10")))
-        return fail(ERROR_FILE_NOT_FOUND);
+    if (!spki->Algorithm.pszObjId) return fail(ERROR_FILE_NOT_FOUND);
     DWORD err, size = 0;
     BYTE *blob = (BYTE *)decode_alloc(x509_type(19), spki->PublicKey.pbData, spki->PublicKey.cbData, &err, &size);
     if (!blob) return fail(err);
+    if (strcmp(spki->Algorithm.pszObjId, "1.2.840.113549.1.1.1") && strcmp(spki->Algorithm.pszObjId, "1.2.840.113549.1.1.10")) {
+        tt_heap_free(blob);
+        return fail(ERROR_FILE_NOT_FOUND);
+    }
+    if (!prov) {
+        tt_heap_free(blob);
+        return fail(E_INVALIDARG_);
+    }
     if (algid) memcpy(blob + 4, &algid, 4);
     typedef BOOL (WINAPI *import_t)(ULONG_PTR, const BYTE *, DWORD, ULONG_PTR, DWORD, ULONG_PTR *);
     BOOL r = api<import_t>("advapi32", "CryptImportKey")(prov, blob, size, 0, 0, key);
@@ -862,6 +869,26 @@ static WINAPI const CRL_CONTEXT *tt_CertFindCRLInStore(void *s, DWORD enc, DWORD
         case 1: {   /* CRL_FIND_ISSUED_BY */
             const CERT_CONTEXT *iss = (const CERT_CONTEXT *)para;
             m = !iss || name_eq(ci->Issuer, iss->pCertInfo->Subject);
+            if (m && iss && (fflags & 1 /* AKI */)) {
+                const EXT *aki = nullptr;
+                for (DWORD i = 0; i < ci->cExtension; i++)
+                    if (ci->rgExtension[i].pszObjId && !strcmp(ci->rgExtension[i].pszObjId, "2.5.29.35")) { aki = &ci->rgExtension[i]; break; }
+                if (aki) {
+                    DWORD e;
+                    AKI2 *a = decode_ext<AKI2>(aki, 31, &e);
+                    if (!a) m = false;
+                    else {
+                        if (a->KeyId.cbData) {
+                            BYTE buf[64]; DWORD l = sizeof buf;
+                            typedef BOOL (WINAPI *gp_t)(const CERT_CONTEXT *, DWORD, void *, DWORD *);
+                            m = api<gp_t>("crypt32", "CertGetCertificateContextProperty")(iss, 20, buf, &l) && l == a->KeyId.cbData && !memcmp(buf, a->KeyId.pbData, l);
+                        } else if (a->AuthorityCertSerialNumber.cbData) {
+                            m = int_eq(a->AuthorityCertSerialNumber, iss->pCertInfo->SerialNumber);
+                        }
+                        tt_heap_free(a);
+                    }
+                }
+            }
             if (m && iss && (fflags & 2 /* SIGNATURE */)) { DWORD e; m = verify_signed_blob(c->pbCrlEncoded, c->cbCrlEncoded, &iss->pCertInfo->SubjectPublicKeyInfo, &e); }
             if (m && (fflags & 4 /* DELTA */)) m = crl_is_delta(ci);
             if (m && (fflags & 8 /* BASE */)) m = !crl_is_delta(ci);
@@ -869,7 +896,9 @@ static WINAPI const CRL_CONTEXT *tt_CertFindCRLInStore(void *s, DWORD enc, DWORD
         }
         case 2: { const CRL_CONTEXT *o = (const CRL_CONTEXT *)para; m = o && o->cbCrlEncoded == c->cbCrlEncoded && !memcmp(o->pbCrlEncoded, c->pbCrlEncoded, c->cbCrlEncoded); break; }
         case 3: { const CRL_FIND_ISSUED_FOR_PARA_ *p = (const CRL_FIND_ISSUED_FOR_PARA_ *)para;
-                  m = p && p->pIssuerCert && name_eq(ci->Issuer, p->pIssuerCert->pCertInfo->Subject); break; }
+                  m = p && p->pSubjectCert && p->pIssuerCert &&
+                      name_eq(ci->Issuer, p->pIssuerCert->pCertInfo->Subject) &&
+                      name_eq(ci->Issuer, p->pSubjectCert->pCertInfo->Issuer); break; }
         }
         if (m) return c;
     }
@@ -900,7 +929,8 @@ static WINAPI BOOL tt_CertFindCertificateInCRL(const CERT_CONTEXT *cert, const C
 static WINAPI BOOL tt_CertIsValidCRLForCertificate(const CERT_CONTEXT *cert, const CRL_CONTEXT *crl, DWORD flags, void *res)
 {
     (void)flags; (void)res;
-    if (!cert || !crl) return fail(E_INVALIDARG_);
+    if (!crl) return fail(E_INVALIDARG_);
+    if (!cert) return TRUE;
     const CRL_INFO *ci = crl->pCrlInfo;
     const EXT *idp = nullptr;
     for (DWORD i = 0; i < ci->cExtension; i++) if (!strcmp(ci->rgExtension[i].pszObjId, "2.5.29.28")) idp = &ci->rgExtension[i];
@@ -930,7 +960,7 @@ static WINAPI BOOL tt_CertIsValidCRLForCertificate(const CERT_CONTEXT *cert, con
                     }
             ok = any;
             tt_heap_free(d);
-        }
+        } else ok = false;
     }
     tt_heap_free(ip);
     if (!ok) return fail(E_NO_MATCH);
@@ -939,6 +969,7 @@ static WINAPI BOOL tt_CertIsValidCRLForCertificate(const CERT_CONTEXT *cert, con
 static WINAPI BOOL tt_CertVerifyCRLRevocation(DWORD enc, const CERT_INFO *subject, DWORD n, CRL_INFO **crls)
 {
     (void)enc;
+    if (!n) return TRUE;
     if (!subject) return fail(E_INVALIDARG_);
     for (DWORD i = 0; i < n; i++)
         for (DWORD k = 0; crls[i] && k < crls[i]->cCRLEntry; k++)

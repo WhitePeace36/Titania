@@ -317,11 +317,11 @@ bool write_sip_reg_entry(const GUID_ &g, const char *func_subkey, const WCHAR *d
     return r1 == 0 && r2 == 0;
 }
 
-void delete_sip_reg_entry(const GUID_ &g, const char *func_subkey)
+bool delete_sip_reg_entry(const GUID_ &g, const char *func_subkey)
 {
     std::vector<WCHAR> path = u2w(std::string(SIP_REG_PREFIX) + func_subkey + "\\" + guid_to_braced_upper(g));
     auto rdel = (reg_delete_t)tt_builtin_lookup("advapi32", "RegDeleteKeyW");
-    rdel((HANDLE)(ULONG_PTR)0x80000002, path.data());
+    return rdel && rdel((HANDLE)(ULONG_PTR)0x80000002, path.data()) == 0;
 }
 
 bool try_custom_is_my_file_type(const char *subkey, bool by_name, HANDLE hFile, const WCHAR *fileName, GUID_ *pgSubject)
@@ -422,8 +422,12 @@ static WINAPI BOOL tt_CryptSIPRemoveProvider(GUID_ *pgProv)
         "PutSignedDataMsg", "GetSignedDataMsg", "RemoveSignedDataMsg",
         "CreateIndirectData", "VerifyIndirectData", "IsMyFileType", "IsMyFileType2", "GetCaps"
     };
-    for (const char *k : keys) delete_sip_reg_entry(*pgProv, k);
+    bool all_ok = true;
+    for (const char *k : keys) {
+        if (!delete_sip_reg_entry(*pgProv, k)) all_ok = false;
+    }
     sip_cache_invalidate(*pgProv);
+    if (!all_ok) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); return FALSE; }
     return TRUE;
 }
 
@@ -449,8 +453,12 @@ static bool retrieve_subject_guid_impl(const WCHAR *fileName, HANDLE hFileIn, GU
         return false;
     }
 
+    if (!for_catalog && data.size() < 4) {
+        tt_set_last_error(data.empty() ? 1006 /* ERROR_FILE_INVALID */ : ERROR_INVALID_PARAMETER);
+        return false;
+    }
     if (is_pe_file(data)) { *pgSubject = GUID_SIP_PE; return true; }
-    if (is_cab_file(data)) { *pgSubject = GUID_SIP_CAB; return true; }
+    if (is_cab_file(data) || (data.size() >= 4 && !memcmp(data.data(), "MSCF", 4))) { *pgSubject = GUID_SIP_CAB; return true; }
     if (!for_catalog && is_catalog_bytes(data)) { *pgSubject = GUID_SIP_CAT; return true; }
     if (is_cfb_file(data)) { *pgSubject = GUID_SIP_MSI; return true; }
 

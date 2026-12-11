@@ -1228,7 +1228,7 @@ LONG tt_authenticode_check_file(const char *unix_path, const unsigned char *cons
 /* CryptQueryObject: a file or blob holding a signed PE, a PKCS#7 message or a certificate */
 static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD eft, DWORD f, DWORD *et, DWORD *ct, DWORD *ft, void **s, void **m, const void **c)
 {
-    (void)eft; (void)f;
+    (void)f;
     if (s) *s = NULL;
     if (m) *m = NULL;
     if (c) *c = NULL;
@@ -1250,41 +1250,96 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
         tt_set_last_error(E_INVALIDARG_);
         return FALSE;
     }
-    auto out_msg = [&](void *msg, DWORD type) {
+    bool allow_bin = (eft & 2u /* CERT_QUERY_FORMAT_FLAG_BINARY */) != 0;
+    bool allow_b64 = (eft & 4u /* CERT_QUERY_FORMAT_FLAG_BASE64_ENCODED */) != 0;
+    auto out_msg = [&](void *msg, DWORD type, DWORD fmt) {
         if (et) *et = 0x10001;   /* X509_ASN_ENCODING | PKCS_7_ASN_ENCODING */
         if (ct) *ct = type;
-        if (ft) *ft = 1;         /* CERT_QUERY_FORMAT_BINARY */
+        if (ft) *ft = fmt;
         if (s) *s = msg_cert_store(msg);
         if (m) *m = msg; else msg_close(msg);
         return TRUE;
     };
+    auto decode_b64_a = [&](std::vector<unsigned char> &out) -> bool {
+        if (data.empty()) return false;
+        /* Reject UTF-16LE buffers (embedded NULs before trailing NUL) for ASCII Base64 */
+        size_t slen = data.size();
+        while (slen > 0 && data[slen - 1] == 0) slen--;
+        if (!slen) return false;
+        for (size_t i = 0; i < slen; i++) if (data[i] == 0) return false;
+        DWORD need = 0;
+        if (!tt_CryptStringToBinaryA((const char *)data.data(), (DWORD)slen, 6 /* CRYPT_STRING_BASE64_ANY */, nullptr, &need, nullptr, nullptr) || !need)
+            return false;
+        out.resize(need);
+        if (!tt_CryptStringToBinaryA((const char *)data.data(), (DWORD)slen, 6, out.data(), &need, nullptr, nullptr)) { out.clear(); return false; }
+        out.resize(need);
+        return !out.empty();
+    };
+    auto decode_b64_w = [&](std::vector<unsigned char> &out) -> bool {
+        if (data.size() < 4 || (data.size() & 1u)) return false;
+        size_t wlen = data.size() / 2;
+        std::vector<WCHAR> wbuf(wlen);
+        memcpy(wbuf.data(), data.data(), wlen * sizeof(WCHAR));
+        while (wlen > 0 && wbuf[wlen - 1] == 0) wlen--;
+        if (!wlen) return false;
+        DWORD need = 0;
+        if (!tt_CryptStringToBinaryW(wbuf.data(), (DWORD)wlen, 6 /* CRYPT_STRING_BASE64_ANY */, nullptr, &need, nullptr, nullptr) || !need)
+            return false;
+        out.resize(need);
+        if (!tt_CryptStringToBinaryW(wbuf.data(), (DWORD)wlen, 6, out.data(), &need, nullptr, nullptr)) { out.clear(); return false; }
+        out.resize(need);
+        return !out.empty();
+    };
     std::vector<unsigned char> sig;
-    if ((ect & (1u << 10)) && file_signature(data, &sig)) {   /* CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED: a PE file or an installer package */
-        DWORD e;
-        if (void *msg = msg_decode(sig.data(), sig.size(), true, &e)) return out_msg(msg, 10);
-    }
-    if (ect & (1u << 8)) { DWORD e; if (void *msg = msg_decode(data.data(), data.size(), true, &e)) return out_msg(msg, 8); }   /* PKCS7_SIGNED */
-    if (ect & (1u << 1)) {   /* CERT_QUERY_CONTENT_FLAG_CERT: DER or PEM */
-        std::vector<unsigned char> der = data;
-        if (data.size() > 10 && !memcmp(data.data(), "-----BEGIN", 10)) {
-            BIO *b = BIO_new_mem_buf(data.data(), (int)data.size());
-            X509 *x = PEM_read_bio_X509(b, NULL, NULL, NULL);
-            BIO_free(b);
-            der.clear();
-            if (x) { unsigned char *d = NULL; int dl = i2d_X509(x, &d); if (dl > 0) der.assign(d, d + dl); OPENSSL_free(d); X509_free(x); }
+    if (allow_bin && (ect & (1u << 10)) && file_signature(data, &sig)) {   /* CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED */
+        bool temp_ok = true;
+        if (t == 2 /* CERT_QUERY_OBJECT_BLOB */) {
+            typedef DWORD (WINAPI *gtp_t)(DWORD, WCHAR *);
+            typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
+            auto gtp = (gtp_t)tt_builtin_lookup("kernel32", "GetTempPathW");
+            auto gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW");
+            WCHAR tp[512] = {};
+            DWORD n = gtp ? gtp(512, tp) : 0;
+            DWORD attr = (gfa && n > 0 && n < 512) ? gfa(tp) : 0xFFFFFFFFu;
+            if (attr == 0xFFFFFFFFu || !(attr & 0x10u)) temp_ok = false;
         }
-        if (const CERT_CONTEXT *x = der.empty() ? nullptr : cert_create(der.data(), der.size())) {
-            if (et) *et = 1;
-            if (ct) *ct = 1;    /* CERT_QUERY_CONTENT_CERT */
-            if (ft) *ft = 1;
-            void *st = store_new_memory();
-            const CERT_CONTEXT *in = nullptr;
-            typedef BOOL (WINAPI *add_t)(void *, const CERT_CONTEXT *, DWORD, const CERT_CONTEXT **);
-            ((add_t)tt_builtin_lookup("crypt32", "CertAddCertificateContextToStore"))(st, x, 4, &in);
-            cert_free(x);
-            if (s) *s = st; else store_close(st);
-            if (c) *c = in; else cert_free(in);
-            return TRUE;
+        if (temp_ok) {
+            DWORD e;
+            if (void *msg = msg_decode(sig.data(), sig.size(), true, &e)) return out_msg(msg, 10, 1);
+        }
+    }
+    if (allow_bin && (ect & (1u << 8))) {
+        DWORD e;
+        if (void *msg = msg_decode(data.data(), data.size(), true, &e)) return out_msg(msg, 8, 1);
+    }
+    if (allow_b64 && (ect & (1u << 8))) {
+        std::vector<unsigned char> dec;
+        if (decode_b64_a(dec) || decode_b64_w(dec)) {
+            DWORD e;
+            if (void *msg = msg_decode(dec.data(), dec.size(), true, &e)) return out_msg(msg, 8, 2);
+        }
+    }
+    if (ect & (1u << 1)) {   /* CERT_QUERY_CONTENT_FLAG_CERT: DER or ASCII Base64/PEM */
+        auto try_cert = [&](const std::vector<unsigned char> &der, DWORD fmt) -> BOOL {
+            if (const CERT_CONTEXT *x = der.empty() ? nullptr : cert_create(der.data(), der.size())) {
+                if (et) *et = 1;
+                if (ct) *ct = 1;    /* CERT_QUERY_CONTENT_CERT */
+                if (ft) *ft = fmt;
+                void *st = store_new_memory();
+                const CERT_CONTEXT *in = nullptr;
+                typedef BOOL (WINAPI *add_t)(void *, const CERT_CONTEXT *, DWORD, const CERT_CONTEXT **);
+                ((add_t)tt_builtin_lookup("crypt32", "CertAddCertificateContextToStore"))(st, x, 4, &in);
+                cert_free(x);
+                if (s) *s = st; else store_close(st);
+                if (c) *c = in; else cert_free(in);
+                return TRUE;
+            }
+            return FALSE;
+        };
+        if (allow_bin && try_cert(data, 1)) return TRUE;
+        if (allow_b64) {
+            std::vector<unsigned char> dec;
+            if (decode_b64_a(dec) && try_cert(dec, 2)) return TRUE;
         }
     }
     if (tt_debug) {

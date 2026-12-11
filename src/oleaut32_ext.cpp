@@ -213,8 +213,14 @@ static WINAPI HRESULT tt_VarWeekdayName(int iWeekday, int fAbbrev, int iFirstDay
     *pbstrOut = nullptr;
     if (iWeekday < 1 || iWeekday > 7 || iFirstDay < 0 || iFirstDay > 7) return E_INVALIDARG;
     /* LOCALE_SDAYNAME1..7 are Mon..Sun (0x2A..0x30), abbrev 0x31..0x37.
-     * In Automation: 1=Sunday, 2=Monday, ..., 7=Saturday; iFirstDay==0 means locale default (Sunday=1). */
-    int first = (iFirstDay == 0) ? 1 : iFirstDay;
+     * In Automation: 1=Sunday, 2=Monday, ..., 7=Saturday; iFirstDay==0 uses LOCALE_IFIRSTDAYOFWEEK. */
+    DWORD no_ov = (dwFlags & 0x0004) ? 0x80000000u : 0u;
+    int first = iFirstDay;
+    if (first == 0) {
+        std::u16string fd = get_locale_str(0x0400, 0x100Cu | no_ov, u"6");
+        int loc_fd = (!fd.empty() && fd[0] >= u'0' && fd[0] <= u'6') ? (int)(fd[0] - u'0') : 6;
+        first = (loc_fd == 6) ? 1 : (loc_fd + 2);
+    }
     int sun_idx = ((first - 1) + (iWeekday - 1)) % 7; /* 0=Sun, 1=Mon, ..., 6=Sat */
     int loc_idx = (sun_idx == 0) ? 6 : (sun_idx - 1); /* 0=Mon .. 6=Sun */
     static const char16_t *const full[7] = {
@@ -223,7 +229,6 @@ static WINAPI HRESULT tt_VarWeekdayName(int iWeekday, int fAbbrev, int iFirstDay
     static const char16_t *const abbr[7] = {
         u"Mon", u"Tue", u"Wed", u"Thu", u"Fri", u"Sat", u"Sun"
     };
-    DWORD no_ov = (dwFlags & 0x0004) ? 0x80000000u : 0u;
     DWORD lctype = (fAbbrev ? 0x31u : 0x2Au) + (DWORD)loc_idx;
     std::u16string s = get_locale_str(0x0400, lctype | no_ov, fAbbrev ? abbr[loc_idx] : full[loc_idx]);
     *pbstrOut = u16_to_bstr(s);
@@ -455,6 +460,16 @@ HRESULT format_date_pattern(DATE dt, const WCHAR *fmt, LCID lcid, BSTR *out)
             p += 3; continue;
         }
         WCHAR c = (WCHAR)tt_downcase16_hot(*p);
+        if (c == 'c') {
+            p++;
+            auto vbdate = ext_api<HRESULT (WINAPI *)(DATE, LCID, ULONG, BSTR *)>("oleaut32", "VarBstrFromDate");
+            BSTR ds = nullptr;
+            if (vbdate && vbdate(dt, lcid, 0, &ds) == S_OK && ds) {
+                res.append((const char16_t *)ds);
+                tt_SysFreeString(ds);
+            }
+            continue;
+        }
         if (c == 'y' || c == 'm' || c == 'd' || c == 'h' || c == 'n' || c == 's') {
             int cnt = 0;
             while (*p && (WCHAR)tt_downcase16_hot(*p) == c) { cnt++; p++; }
@@ -700,6 +715,7 @@ static WINAPI HRESULT tt_VarFormatDateTime(VARIANT *pvarIn, int iNamedFormat, UL
     if (!pvarIn || !pbstrOut) return E_INVALIDARG;
     *pbstrOut = nullptr;
     if (iNamedFormat < 0 || iNamedFormat > 4) return E_INVALIDARG;
+    if (pvarIn->vt == VT_NULL) { *pbstrOut = nullptr; return S_OK; }
     VARIANT dv; tt_VariantInit(&dv);
     HRESULT hr = tt_VariantChangeTypeEx(&dv, pvarIn, 0x0400, 0, VT_DATE);
     if (hr < 0) return hr;
@@ -798,7 +814,7 @@ static WINAPI HRESULT tt_VarFormatFromTokens(VARIANT *pvarIn, WCHAR *pstrFormat,
         }
         WCHAR c = (WCHAR)tt_downcase16_hot(*q++);
         if (c == '0' || c == '#') has_num_spec = true;
-        else if (c == 'y' || c == 'm' || c == 'd' || c == 'h' || c == 'n' || c == 's') has_date_spec = true;
+        else if (c == 'y' || c == 'm' || c == 'd' || c == 'h' || c == 'n' || c == 's' || c == 'c') has_date_spec = true;
         else if (c == '@' || c == '&' || c == '<' || c == '>') has_str_spec = true;
     }
 
@@ -3017,8 +3033,8 @@ struct CreateTypeLibView final : ITypeLib2 {
     HRESULT WINAPI GetLibAttr(TLIBATTR **out) override;
     HRESULT WINAPI GetTypeComp(ITypeComp **out) override { if (out) *out = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI GetDocumentation(INT index, BSTR *pName, BSTR *pDoc, DWORD *pHelp, BSTR *pHelpFile) override;
-    HRESULT WINAPI IsName(WCHAR *, ULONG, BOOL *pf) override { if (pf) *pf = FALSE; return S_OK; }
-    HRESULT WINAPI FindName(WCHAR *, ULONG, ITypeInfo **, MEMBERID *, USHORT *pc) override { if (pc) *pc = 0; return S_OK; }
+    HRESULT WINAPI IsName(WCHAR *szNameBuf, ULONG lHashVal, BOOL *pfName) override;
+    HRESULT WINAPI FindName(WCHAR *szNameBuf, ULONG lHashVal, ITypeInfo **ppTInfo, MEMBERID *rgMemId, USHORT *pcFound) override;
     void WINAPI ReleaseTLibAttr(TLIBATTR *p) override { if (p) tt_heap_free(p); }
     HRESULT WINAPI GetCustData(const GUID &g, VARIANT *v) override;
     HRESULT WINAPI GetLibStatistics(ULONG *pcUniqueNames, ULONG *pcchUniqueNames) override
@@ -3191,7 +3207,26 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         size_t max_names = 1 + funcs[index].params.size();
         if ((funcs[index].invkind == 4 || funcs[index].invkind == 8) && max_names > 1) max_names--;
         if (cNames > max_names) return (HRESULT)0x8002802B;
-        if (rgszNames[0]) funcs[index].name = rgszNames[0];
+        if (rgszNames[0]) {
+            auto ieq_w = [](const std::basic_string<WCHAR> &a, const WCHAR *b) -> bool {
+                size_t i = 0;
+                for (; i < a.size() && b[i]; ++i) {
+                    WCHAR ca = (a[i] >= 'A' && a[i] <= 'Z') ? (WCHAR)(a[i] + 32) : a[i];
+                    WCHAR cb = (b[i] >= 'A' && b[i] <= 'Z') ? (WCHAR)(b[i] + 32) : b[i];
+                    if (ca != cb) return false;
+                }
+                return i == a.size() && !b[i];
+            };
+            int my_inv = funcs[index].invkind;
+            for (size_t j = 0; j < funcs.size(); ++j) {
+                if (j == index || funcs[j].name.empty()) continue;
+                if (ieq_w(funcs[j].name, rgszNames[0])) {
+                    if (funcs[j].invkind == my_inv || funcs[j].invkind == 1 || my_inv == 1)
+                        return (HRESULT)0x8002802C /* TYPE_E_AMBIGUOUSNAME */;
+                }
+            }
+            funcs[index].name = rgszNames[0];
+        }
         for (UINT i = 1; i < cNames && (i - 1) < funcs[index].params.size(); i++) {
             if (rgszNames[i]) funcs[index].params[i - 1].name = rgszNames[i];
         }
@@ -4306,6 +4341,97 @@ HRESULT WINAPI CreateTypeLibView::GetDocumentation(INT index, BSTR *pName, BSTR 
     if (pDoc && !dc.empty()) *pDoc = tt_SysAllocString(dc.c_str());
     if (pHelp) *pHelp = hc;
     if (pHelpFile && !hf.empty()) *pHelpFile = tt_SysAllocString(hf.c_str());
+    return S_OK;
+}
+static bool ctl_ieq_wstr(const std::basic_string<WCHAR> &a, const WCHAR *b)
+{
+    if (!b) return false;
+    size_t i = 0;
+    for (; i < a.size() && b[i]; ++i) {
+        WCHAR ca = (a[i] >= 'A' && a[i] <= 'Z') ? (WCHAR)(a[i] + 32) : a[i];
+        WCHAR cb = (b[i] >= 'A' && b[i] <= 'Z') ? (WCHAR)(b[i] + 32) : b[i];
+        if (ca != cb) return false;
+    }
+    return i == a.size() && !b[i];
+}
+HRESULT WINAPI CreateTypeLibView::IsName(WCHAR *szNameBuf, ULONG, BOOL *pfName)
+{
+    if (!pfName || !tt_mem_writable(pfName, sizeof(BOOL))) return E_INVALIDARG;
+    *pfName = FALSE;
+    if (!szNameBuf) return E_INVALIDARG;
+    std::basic_string<WCHAR> matched;
+    bool found = false;
+    {
+        tt::ScopedLock l(parent->lock);
+        if (ctl_ieq_wstr(parent->name, szNameBuf)) { matched = parent->name; found = true; }
+        for (size_t i = 0; !found && i < parent->types.size(); ++i) {
+            CreateTypeInfo2Impl *t = parent->types[i];
+            tt::ScopedLock tl(t->lock);
+            if (ctl_ieq_wstr(t->name, szNameBuf)) { matched = t->name; found = true; break; }
+            for (const auto &f : t->funcs) {
+                if (ctl_ieq_wstr(f.name, szNameBuf)) { matched = f.name; found = true; break; }
+            }
+            for (const auto &v : t->vars) {
+                if (!found && ctl_ieq_wstr(v.name, szNameBuf)) { matched = v.name; found = true; break; }
+            }
+        }
+    }
+    if (found) {
+        if (tt_mem_writable(szNameBuf, (matched.size() + 1) * sizeof(WCHAR)))
+            memcpy(szNameBuf, matched.c_str(), (matched.size() + 1) * sizeof(WCHAR));
+        *pfName = TRUE;
+    }
+    return S_OK;
+}
+HRESULT WINAPI CreateTypeLibView::FindName(WCHAR *szNameBuf, ULONG, ITypeInfo **ppTInfo, MEMBERID *rgMemId, USHORT *pcFound)
+{
+    if (!szNameBuf || !ppTInfo || !rgMemId || !pcFound || !tt_mem_writable(pcFound, sizeof(USHORT)))
+        return E_INVALIDARG;
+    USHORT cap = *pcFound;
+    *pcFound = 0;
+    if (cap == 0) return S_OK;
+    if (!tt_mem_writable(ppTInfo, (size_t)cap * sizeof(ITypeInfo *)) ||
+        !tt_mem_writable(rgMemId, (size_t)cap * sizeof(MEMBERID)))
+        return E_INVALIDARG;
+    std::vector<std::pair<CreateTypeInfo2Impl *, MEMBERID>> hits;
+    {
+        tt::ScopedLock l(parent->lock);
+        for (CreateTypeInfo2Impl *t : parent->types) {
+            if (hits.size() >= cap) break;
+            tt::ScopedLock tl(t->lock);
+            bool added = false;
+            if (ctl_ieq_wstr(t->name, szNameBuf)) {
+                if (t->try_addref()) { hits.push_back({ t, (MEMBERID)-1 }); added = true; }
+            }
+            if (!added) {
+                for (const auto &f : t->funcs) {
+                    if (ctl_ieq_wstr(f.name, szNameBuf)) {
+                        if (t->try_addref()) { hits.push_back({ t, f.memid }); added = true; }
+                        break;
+                    }
+                }
+            }
+            if (!added) {
+                for (const auto &v : t->vars) {
+                    if (ctl_ieq_wstr(v.name, szNameBuf)) {
+                        if (t->try_addref()) { hits.push_back({ t, v.memid }); added = true; }
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    USHORT got = 0;
+    for (auto &h : hits) {
+        ITypeInfo *ti = nullptr;
+        if (h.first->QueryInterface(IID_ITypeInfo_ext, (void **)&ti) >= 0 && ti) {
+            ppTInfo[got] = ti;
+            rgMemId[got] = h.second;
+            got++;
+        }
+        h.first->Release();
+    }
+    *pcFound = got;
     return S_OK;
 }
 HRESULT WINAPI CreateTypeLibView::GetCustData(const GUID &g, VARIANT *v)
