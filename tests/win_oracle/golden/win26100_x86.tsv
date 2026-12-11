@@ -2409,7 +2409,7 @@ p8.reg.ntqk.name_len8	OK	0x80000005	UNCHANGED	gt8=1
 p8.reg.ntqk.name_full	OK	0x0	UNCHANGED	gt16=1
 p8.reg.ntqk.bad_class	OK	0xc000000d	UNCHANGED	
 p8.reg.ntqk.bogus_handle	OK	0xc0000008	UNCHANGED	
-p8.reg.ntek.basic_len0	OK	0xc0000017	UNCHANGED	rl=0
+p8.reg.ntek.basic_len0	OK	0xc0000023	UNCHANGED	rl=24
 p8.reg.ntek.basic_len16	OK	0x80000005	UNCHANGED	rl=24
 p8.reg.ntek.basic_full	OK	0x0	UNCHANGED	rl=24
 p8.reg.ntek.node_full	OK	0x0	UNCHANGED	rl=32
@@ -2436,3 +2436,503 @@ p8.reg.enumk.idx1_259	OK	0x103	UNCHANGED
 p8.reg.enumv.idx0_ok	OK	0x0	UNCHANGED	cch=4 ty=4 dv=0x42 eq=1
 p8.reg.enumv.idx0_small_data_234	OK	0xea	UNCHANGED	cb=4
 p8.reg.enumv.idx1_259	OK	0x103	UNCHANGED	
+p9.gui.seq.create_overlapped	OK	0x1	0x0	ord=1
+p9.gui.seq.create_fail_nccreate	OK	0x0	UNCHANGED	ncc=1 cre=0 ncd=1
+p9.gui.seq.create_fail_create	OK	0x0	0x0	cre=1 des=1 ncd=1
+p9.gui.seq.create_child_no_mmi	OK	0x1	UNCHANGED	mmi=0 ord=1
+p9.gui.seq.destroy_order	OK	0x1	0x0	ord=1
+p9.gui.seq.destroy_parent_child_order	OK	0x1	0x0	ddnn=1
+p9.gui.seq.showwindow_show	OK	0x0	UNCHANGED	vis=1 sw=1 wpc=1
+p9.gui.seq.showwindow_already_shown	OK	0x18	UNCHANGED	
+p9.gui.seq.showwindow_hide	OK	0x18	UNCHANGED	vis=0 sw=1
+p9.gui.seq.showwindow_already_hidden	OK	0x0	UNCHANGED	
+p9.gui.seq.setwindowpos_size	OK	0x1	UNCHANGED	w=240 h=180 ord=1
+p9.gui.seq.setwindowpos_nosendchanging	OK	0x1	UNCHANGED	ing=0 ed=1
+p9.gui.seq.setwindowpos_show_hide_flags	OK	0x1	UNCHANGED	v1=1 v2=0
+p9.gui.seq.client_screen_roundtrip	OK	0x1	UNCHANGED	x=13 y=27
+p9.gui.seq.winlongptr_userdata	OK	0x1	UNCHANGED	
+p9.gui.seq.winlongptr_bad_index	OK	0x0	0x585	
+p9.gui.seq.prop_roundtrip	OK	0x1	0x2	
+p9.gui.seq.prop_missing	OK	0x0	0x2	
+p9.gui.msg.peek_priority_post_paint_timer	OK	0x3	0x0	s=0x8001,0xf,0x113
+p9.gui.msg.peek_noremove_and_filter	OK	0x1	UNCHANGED	
+p9.gui.msg.post_thread_msg	OK	0x1	UNCHANGED	
+p9.gui.msg.post_quit_getmessage	OK	0x0	UNCHANGED	msg=0x12 wp=42
+p9.gui.msg.xthread_sendmessage	OK	0x579	UNCHANGED	
+p9.gui.msg.xthread_sendmsg_timeout_ok	OK	0x1	UNCHANGED	res=30
+p9.gui.msg.xthread_reentrant_sendmsg	OK	0x778	UNCHANGED	
+p9.gui.msg.xthread_sendmsg_timeout_expire	OK	0x0	0x5b4	
+p9.gui.msg.xthread_sendnotify	OK	0x1	UNCHANGED	
+p9.gui.msg.xthread_postmessage	OK	0x1	UNCHANGED	
+p9.gui.msg.sendmsg_bogus_hwnd	OK	0x0	0x578	
+p9.gui.msg.sendmsg_timeout_bogus_hwnd	OK	0x0	0x578	
+p9.gui.msg.postmsg_bogus_hwnd	OK	0x0	0x578	
+p9.gui.msg.destroy_bogus_hwnd	OK	0x0	0x578	
+p9.gui.msg.iswindow_bogus	OK	0x0	UNCHANGED	
+p9.gui.hook.cbt_create_destroy	OK	0x1	0x0	cre=1 des=1
+p9.gui.hook.cbt_block_create	OK	0x0	UNCHANGED	cre=1
+p9.gui.hook.callwndproc	OK	0x1	UNCHANGED	
+p9.gui.hook.unhook_double	OK	0x0	0x57c	
+p9.gui.hook.bad_id	OK	0x0	0x592	
+p9.gui.hook.null_proc	OK	0x0	0x593	
+p9.gui.hook.global_null_hmod	OK	0x0	0x594	
+p9.gui.dpi.adjust_96	OK	0x1	UNCHANGED	w=216 h=139
+p9.gui.dpi.adjust_144	OK	0x1	UNCHANGED	w=222 h=156
+p9.gui.dpi.adjust_192	OK	0x1	UNCHANGED	w=226 h=171
+p9.gui.dpi.adjust_menu_144	OK	0x1	UNCHANGED	dh=30
+p9.gui.dpi.adjust_popup_unchanged	OK	0x1	UNCHANGED	same=1
+p9.gui.dpi.adjust_dpi0	OK	0x0	0x57	
+p9.gui.dpi.adjust_null_rect	EXC	0xc0000005	-	
+p9.gui.dpi.getdpiforwindow_valid	OK	0x1	UNCHANGED	
+p9.gui.dpi.getdpiforwindow_bogus	OK	0x0	0x57	
+p9.gui.cursor.showcursor_counter	OK	0x1	UNCHANGED	
+p9.gui.capture.release_none	OK	0x1	UNCHANGED	
+p9.gui.capture.set_bogus	OK	0x0	0x578	
+p9.gui.clip.roundtrip_unicode	OK	0x1	0x0	cnt_ge1=1
+p9.gui.clip.open_bogus_hwnd	OK	0x0	0x578	
+p9.gui.clip.set_without_open	OK	0x0	0x58a	
+p9.gui.clip.register_format	OK	0x1	UNCHANGED	
+p9.gui.clip.register_empty	OK	0x0	UNCHANGED	
+p9.gdi.dib.topdown_vs_bottomup	OK	0x1	UNCHANGED	td=0x332211,0x0 bu=0x0,0x332211
+p9.gdi.dib.getobject_and_bitblt	OK	0x1	UNCHANGED	
+p9.gdi.dib.zero_width	OK	0x0	UNCHANGED	
+p9.gdi.dib.null_bmi	OK	0x0	UNCHANGED	
+p9.gdi.rgn.combine_and_overlap	OK	0x2	UNCHANGED	10,10,20,20
+p9.gdi.rgn.combine_and_disjoint	OK	0x1	UNCHANGED	
+p9.gdi.rgn.combine_or_complex	OK	0x3	UNCHANGED	in1=1 in2=1 out=0
+p9.gdi.rgn.combine_xor	OK	0x3	UNCHANGED	mid=0 corner=1
+p9.gdi.rgn.combine_diff	OK	0x3	UNCHANGED	mid=0 corner=1
+p9.gdi.rgn.combine_copy_equal_offset	OK	0x1	UNCHANGED	
+p9.gdi.rgn.select_clip_and_intersect	OK	0x0	UNCHANGED	5,5,20,20
+p9.gdi.rgn.combine_bad_mode	OK	0x0	UNCHANGED	
+p9.gdi.dc.save_restore_stack	OK	0x1	UNCHANGED	
+p9.gdi.dc.restore_bad_level	OK	0x0	UNCHANGED	
+p9.gdi.dc.restore_null_dc	OK	0x0	0x6	
+p9.dwrite.create_factory	OK	0x0	UNCHANGED	
+p9.dwrite.sys_font_collection	OK	0x0	UNCHANGED	cnt_gt0=1
+p9.dwrite.find_family_segoe	OK	0x0	UNCHANGED	ex=1
+p9.dwrite.find_family_missing	OK	0x0	UNCHANGED	ex=0
+p9.dwrite.create_text_format_ok	OK	0x0	UNCHANGED	
+p9.dwrite.create_text_format_bad_weight	OK	0x80070057	UNCHANGED	
+p9.dwrite.text_format_props	OK	0x1	UNCHANGED	
+p9.dwrite.create_text_layout_ok	OK	0x0	UNCHANGED	
+p9.dwrite.create_text_layout_null_fmt	OK	0x80070057	UNCHANGED	
+p9.dwrite.text_layout_metrics	OK	0x0	0x0	lines=2 wgt0=1 hgt0=1 lw200=1
+p9.dwrite.text_layout_set_maxwidth	OK	0x0	UNCHANGED	mw50=1
+p9.com.apt.sta_init1	OK	0x0	UNCHANGED	
+p9.com.apt.sta_init2_sfalse	OK	0x1	UNCHANGED	
+p9.com.apt.sta_to_mta_changed_mode	OK	0x80010106	UNCHANGED	
+p9.com.apt.sta_get_type	OK	0x0	UNCHANGED	t=0 q=0
+p9.com.apt.mta_init1	OK	0x0	UNCHANGED	
+p9.com.apt.mta_init2_sfalse	OK	0x1	UNCHANGED	
+p9.com.apt.mta_to_sta_changed_mode	OK	0x80010106	UNCHANGED	
+p9.com.apt.mta_get_type	OK	0x0	UNCHANGED	t=1 q=0
+p9.com.apt.reserved_nonnull	OK	0x80070057	UNCHANGED	
+p9.com.git.cocreate	OK	0x0	0x36b7	
+p9.com.git.register	OK	0x0	UNCHANGED	nz=1
+p9.com.git.get_same_thread	OK	0x0	UNCHANGED	
+p9.com.marshal.interthread_create	OK	0x0	0x0	
+p9.com.marshal.interthread_null_punk	OK	0x80070057	UNCHANGED	
+p9.com.git.get_xthread	OK	0x0	UNCHANGED	eq=1
+p9.com.marshal.unmarshal_xthread	OK	0x0	UNCHANGED	eq=1
+p9.com.git.get_bad_cookie	OK	0x80070057	UNCHANGED	
+p9.com.git.revoke	OK	0x0	UNCHANGED	
+p9.com.git.revoke_double	OK	0x80070057	UNCHANGED	
+p9.com.git.get_after_revoke	OK	0x80070057	UNCHANGED	
+p9.com.ftm.create_null_outer	OK	0x0	UNCHANGED	im=1
+p9.com.ftm.null_out	OK	0x80070057	UNCHANGED	
+p9.com.stg.create_docfile	OK	0x0	0x0	
+p9.com.stg.create_stream	OK	0x0	UNCHANGED	
+p9.com.stg.stream_write_read	OK	0x0	UNCHANGED	wr=16 rd=16 eq=1
+p9.com.stg.create_stream_dup_failifthere	OK	0x80030050	UNCHANGED	
+p9.com.stg.open_stream_missing	OK	0x80030002	UNCHANGED	
+p9.com.stg.create_substorage	OK	0x0	UNCHANGED	
+p9.com.stg.rename_element	OK	0x0	UNCHANGED	
+p9.com.stg.destroy_element	OK	0x0	UNCHANGED	
+p9.com.stg.destroy_missing	OK	0x80030002	UNCHANGED	
+p9.com.stg.stat_type	OK	0x0	UNCHANGED	ty=1
+p9.com.stg.is_storage_file_yes	OK	0x0	0x0	
+p9.com.stg.is_storage_file_no	OK	0x1	0x26	
+p9.com.stg.reopen_read_nested	OK	0x0	0x0	eq=1
+p9.com.stg.open_missing_file	OK	0x80030002	0x2	
+p9.ldr.actctx.cbsize_zero	OK	0x0	0x57	
+p9.ldr.actctx.missing_file	OK	0x0	0x2	
+p9.ldr.actctx.bad_xml	OK	0x0	0x36b1	
+p9.ldr.actctx.valid_activate_deactivate	OK	0x1	UNCHANGED	eq=1
+p9.ldr.actctx.activate_null_cookie	OK	0x0	0x57	
+p9.ldr.dlldir.add_valid	OK	0x1	UNCHANGED	
+p9.ldr.dlldir.remove_valid	OK	0x1	UNCHANGED	
+p9.ldr.dlldir.add_empty	OK	0x0	0x57	
+p9.ldr.dlldir.add_relative	OK	0x0	0x57	
+p9.ldr.dlldir.set_default_bad_flags	OK	0x0	0x57	
+p9.ldr.loadex.as_datafile	OK	0x1	UNCHANGED	low=0 fp=1
+p9.ldr.loadex.as_image_resource	OK	0x1	UNCHANGED	low=0
+p9.ldr.loadex.search_dll_load_dir_relpath	OK	0x1	UNCHANGED	
+p9.ldr.lock.nested_roundtrip	OK	0x0	UNCHANGED	d1=1 d2=1
+p9.ldr.lock.bad_flags	OK	0xc00000ef	UNCHANGED	
+p9.ldr.lock.null_cookie	OK	0xc00000f1	UNCHANGED	
+p9.ldr.lock.try_null_disp	OK	0xc00000f0	UNCHANGED	
+p9.ldr.unlock.bad_flags	OK	0xc00000ef	UNCHANGED	
+p9.seh.stkoflw.first_catch	OK	0xc00000fd	UNCHANGED	
+p9.seh.stkoflw.resetstkoflw	OK	0x1	UNCHANGED	
+p9.seh.stkoflw.second_catch_after_reset	OK	0xc00000fd	UNCHANGED	
+p9.seh.capture_stack_backtrace	OK	0x1	UNCHANGED	
+p9.seh.vch_add_remove	OK	0x1	UNCHANGED	
+p9.net.tcp.bind_ephemeral_listen	OK	0x1	UNCHANGED	
+p9.net.tcp.nonblock_connect_wouldblock	OK	0xffffffff	0x2733	wsa=10035
+p9.net.tcp.wsapoll_connect_ready	OK	0x1	0x0	out=1
+p9.net.tcp.nonblock_recv_wouldblock	OK	0xffffffff	0x2733	wsa=10035
+p9.net.tcp.wsasend_wsarecv_scatter_gather	OK	0x1	0x0	eq=1
+p9.net.tcp.so_rcvtimeo_timedout	OK	0x1	0x274c	wsa=10060
+p9.net.tcp.tcp_nodelay_toggle	OK	0x1	0x0	
+p9.net.tcp.getsockopt_type_and_error	OK	0x1	0x0	
+p9.net.tcp.shutdown_sd_send_eof	OK	0x1	0x0	hup=1
+p9.net.tcp.ext_fn_ptrs	OK	0x1	UNCHANGED	
+p9.net.tcp.connectex_unbound_einval	OK	0x0	0x0	wsa=10022
+p9.net.tcp.acceptex_connectex_roundtrip	OK	0x1	0x0	
+p9.net.tcp.ipv6_v6only_default_and_toggle	OK	0x1	0x0	def=1 after=0
+p9.net.tcp.shutdown_unconnected	OK	0xffffffff	0x0	wsa=10057
+p9.net.tcp.recv_invalid_sock	OK	0xffffffff	0x2736	wsa=10038
+p9.net.tcp.wsapoll_zero_nfds	OK	0xffffffff	0x2726	wsa=10022
+p9.http.get_ok_status_and_clen	OK	0x1	UNCHANGED	st=200 cl=11
+p9.http.get_ok_custom_header	OK	0x1	UNCHANGED	eq=1
+p9.http.get_ok_missing_header	OK	0x0	UNCHANGED	gle=0x2f76
+p9.http.get_ok_read_body	OK	0x1	UNCHANGED	
+p9.http.get_redirect_auto	OK	0x1	UNCHANGED	
+p9.http.get_redirect_never	OK	0x1	UNCHANGED	loc=1
+p9.http.get_404	OK	0x1	UNCHANGED	
+p9.http.post_echo	OK	0x1	UNCHANGED	
+p9.crypto.aes_gcm.encrypt	OK	0x0	UNCHANGED	ol=16 ct=9ab7 tg=57c3
+p9.crypto.aes_gcm.decrypt_ok	OK	0x0	UNCHANGED	eq=1
+p9.crypto.aes_gcm.decrypt_tampered_tag	OK	0xc000a002	UNCHANGED	
+p9.crypto.aes_gcm.decrypt_tampered_aad	OK	0xc000a002	UNCHANGED	
+p9.crypto.aes_gcm.encrypt_bad_nonce0	OK	0xc000000d	UNCHANGED	
+p9.crypto.aes_gcm.chained_matches_oneshot	OK	0x0	UNCHANGED	ct_eq=1 tg_eq=1
+p9.crypto.hmac_sha256.oneshot	OK	0x0	UNCHANGED	h=3a97b03a
+p9.crypto.hmac_sha256.reusable	OK	0x0	UNCHANGED	eq=1
+p9.crypto.ecdsa_p256.sign	OK	0x0	UNCHANGED	len=64
+p9.crypto.ecdsa_p256.verify_ok	OK	0x0	UNCHANGED	
+p9.crypto.ecdsa_p256.verify_bad_sig	OK	0xc000a000	UNCHANGED	
+p9.crypto.ecdsa_p256.verify_bad_hash	OK	0xc000a000	UNCHANGED	
+p9.crypto.ecdsa_p256.export_import_verify	OK	0x0	UNCHANGED	mag=0x31534345 cb=32
+p9.crypto.ecdh_p256.agreement_derive_match	OK	0x0	UNCHANGED	eq=1 len=32
+p9.crypto.dpapi.protect_unprotect_roundtrip	OK	0x1	0x0	eq=1
+p9.crypto.dpapi.wrong_entropy_fail	OK	0x0	0xd	
+p9.crypto.dpapi.null_input	OK	0x0	0x57	
+p9.crypto.dpapi.protect_memory_roundtrip	OK	0x1	UNCHANGED	chg=1 eq=1
+p9.crypto.dpapi.protect_memory_unaligned	OK	0x0	0x57	
+p9.crypto.sspi.qpkg_schannel	OK	0x0	0x0	tok=1
+p9.crypto.sspi.qpkg_negotiate	OK	0x0	UNCHANGED	tok=1
+p9.crypto.sspi.qpkg_ntlm	OK	0x0	0x0	tok=1
+p9.crypto.sspi.qpkg_kerberos	OK	0x0	0x0	tok=1
+p9.crypto.sspi.schannel_acq_outbound	OK	0x0	0x0	
+p9.crypto.sspi.ntlm_type1_token	OK	0x90312	0x0	ntlmssp=1
+p9.nls.utf8.mbtowc_emoji_surrogate	OK	0x2	UNCHANGED	w=0xd83d,0xde00
+p9.nls.utf8.mbtowc_invalid_lone_cont	OK	0x0	0x459	
+p9.nls.utf8.mbtowc_invalid_overlong	OK	0x0	0x459	
+p9.nls.utf8.mbtowc_invalid_truncated3	OK	0x0	0x459	
+p9.nls.utf8.mbtowc_invalid_surrogate	OK	0x0	0x459	
+p9.nls.utf8.mbtowc_invalid_outofrange	OK	0x0	0x459	
+p9.nls.utf8.mbtowc_replace_fffd	OK	0x1	UNCHANGED	w=0xfffd
+p9.nls.utf8.mbtowc_bad_flags	OK	0x1	UNCHANGED	
+p9.nls.utf8.wctomb_surrogate_ok	OK	0x4	UNCHANGED	f09f9880
+p9.nls.utf8.wctomb_lone_high_err	OK	0x0	0x459	
+p9.nls.utf8.wctomb_lone_low_err	OK	0x0	0x459	
+p9.nls.utf8.wctomb_lone_high_replace	OK	0x3	UNCHANGED	efbfbd
+p9.nls.utf8.wctomb_useddefchar_err	OK	0x1	UNCHANGED	
+p9.nls.cmp.ignorecase_equal	OK	0x2	UNCHANGED	
+p9.nls.cmp.case_lower_before_upper	OK	0x1	UNCHANGED	
+p9.nls.cmp.digits_as_numbers	OK	0x1	UNCHANGED	plain=3
+p9.nls.cmp.bad_locale	OK	0x0	0x57	
+p9.nls.lcmap.uppercase	OK	0xc	UNCHANGED	eq=1
+p9.nls.lcmap.lowercase	OK	0x6	UNCHANGED	eq=1
+p9.nls.lcmap.sortkey_order	OK	0x1	UNCHANGED	
+p9.nls.locinfo.en_us_iso	OK	0x1	UNCHANGED	
+p9.nls.locinfo.bad_locale	OK	0x0	0x57	
+p9.nls.idn.to_ascii	OK	0x12	UNCHANGED	eq=1
+p9.nls.idn.to_unicode	OK	0xb	UNCHANGED	eq=1
+p9.nls.idn.empty_err	OK	0x0	0x7b	
+p9.clk.qpc_freq_and_monotonic	OK	0x1	UNCHANGED	
+p9.clk.nt_query_timer_resolution	OK	0x0	UNCHANGED	ok=1
+p9.clk.tz_specific_roundtrip	OK	0x1	0x0	
+p9.clk.get_dynamic_tz	OK	0x1	UNCHANGED	
+p9.clk.systime_to_filetime_epoch	OK	0x1	UNCHANGED	eq=1
+p9.clk.systime_leap_2024_02_29	OK	0x1	UNCHANGED	
+p9.clk.systime_bad_month13	OK	0x0	0x57	
+p9.clk.systime_bad_nonleap_feb29	OK	0x0	0x57	
+p9.clk.systime_bad_year1600	OK	0x0	0x57	
+p9.clk.systime_bad_hour24	OK	0x0	0x57	
+p9.clk.filetime_overflow_msb	OK	0x0	0x57	
+p9.warp.d3dcompile.vs_5_0	OK	0x0	0x0	gt0=1
+p9.warp.d3dcompile.ps_5_0	OK	0x0	0x0	gt0=1
+p9.warp.d3dcompile.syntax_error	OK	0x80004005	0x0	err_gt0=1
+p9.warp.d3dreflect.vs_desc	OK	0x0	UNCHANGED	in=1 out=1 cb=0 ty=1
+p9.warp.d3dreflect.garbage	OK	0x8876086c	UNCHANGED	
+p9.warp.d3d11.create_warp_device	OK	0x0	0x0	fl_ok=1
+p9.warp.d3d11.buf_valid_dynamic	OK	0x0	UNCHANGED	
+p9.warp.d3d11.buf_valid_staging	OK	0x0	UNCHANGED	
+p9.warp.d3d11.buf_zero_width	OK	0x80070057	UNCHANGED	
+p9.warp.d3d11.buf_default_cpu_access	OK	0x80070057	UNCHANGED	
+p9.warp.d3d11.buf_dynamic_no_cpu	OK	0x80070057	UNCHANGED	
+p9.warp.d3d11.buf_staging_with_bind	OK	0x80070057	UNCHANGED	
+p9.warp.d3d11.buf_cbuf_unaligned20	OK	0x80070057	UNCHANGED	
+p9.warp.d3d11.buf_cbuf_aligned32	OK	0x0	UNCHANGED	
+p9.warp.d3d11.map_write_copy_readback	OK	0x0	0x0	eq=1
+p9.warp.d3d11.map_read_on_dynamic_err	OK	0x80070057	UNCHANGED	
+p9.warp.d3d11.tex2d_valid	OK	0x0	UNCHANGED	
+p9.warp.d3d11.tex2d_zero_width	OK	0x80070057	UNCHANGED	
+p9.warp.d3d11.tex2d_unknown_fmt	OK	0x80070057	UNCHANGED	
+p9.warp.d3d11.check_format_rgba8	OK	0x0	UNCHANGED	bits=1
+p9.warp.d3d11.check_format_unknown	OK	0x0	UNCHANGED	
+p9.warp.d3d11.create_vs_valid	OK	0x0	UNCHANGED	
+p9.warp.d3d11.create_ps_valid	OK	0x0	UNCHANGED	
+p9.warp.d3d11.create_ps_garbage	OK	0x80070057	UNCHANGED	
+p9.warp.wic.png_roundtrip	OK	0x0	0x0	eq=1
+p9.warp.wic.bmp_roundtrip	OK	0x0	0x0	eq=1
+p9.warp.wic.decode_garbage	OK	0x88982f50	0x0	
+p9.media.mf.membuf_lock_write_read	OK	0x0	UNCHANGED	mx=256 c0=0 c1=16 eq=1
+p9.media.mf.membuf_setlen_exceed	OK	0x80070057	UNCHANGED	
+p9.media.mf.sample_buffer_and_time	OK	0x0	UNCHANGED	bc=0->1 tl=16 t=1
+p9.media.mf.sample_getbuf_oob	OK	0x80070057	UNCHANGED	
+p9.media.mf.mediatype_attrs_copy	OK	0x0	UNCHANGED	ok=1
+p9.media.mf.topology_nodes_connect	OK	0x0	UNCHANGED	c=0,2,0 eq=1
+p9.media.mf.topology_node_bad_type	OK	0x80070057	UNCHANGED	
+p9.media.xaudio2.create	OK	0x0	0x0	
+p9.media.xaudio2.create_mastering_voice	OK	0x80070490	0x36b7	
+p9.media.xaudio2.create_source_bad_fmt	OK	0x88960001	UNCHANGED	
+p9.media.xaudio2.create_source_valid_pcm	OK	0x88960001	UNCHANGED	
+p9.gui.cls.dup_register	OK	0x0	0x582	
+p9.gui.cls.getclassinfoex_ok	OK	0x1	UNCHANGED	same=1 atom_eq=1
+p9.gui.cls.unregister_unknown	OK	0x0	0x583	
+p9.gui.cls.unregister_while_in_use	OK	0x0	0x584	
+p9.gui.cls.getclassname	OK	0x9	UNCHANGED	eq=1
+p9.gui.cls.window_text_roundtrip	OK	0x1	UNCHANGED	
+p9.gui.cls.enable_window_toggle	OK	0x1	UNCHANGED	
+p9.gui.cls.hierarchy_and_enumchild	OK	0x1	UNCHANGED	n=2
+p9.gui.cls.map_window_points	OK	0x1	UNCHANGED	
+p9.gui.cls.getwintid_valid_and_bogus	OK	0x1	0x578	
+p9.gui.msg2.register_window_message	OK	0x1	UNCHANGED	
+p9.gui.msg2.insendmessage_outside	OK	0x0	UNCHANGED	
+p9.gui.msg2.sendmessage_callback_same_thread	OK	0x1	UNCHANGED	
+p9.gui.msg2.killtimer_nonexistent	OK	0x0	UNCHANGED	
+p9.gui.msg2.settimer_bogus_hwnd	OK	0x0	0x578	
+p9.gui.msg2.msgwait_timeout0	OK	0x102	0x0	
+p9.gui.menu.lifecycle	OK	0x1	UNCHANGED	
+p9.gui.menu.getcount_bogus	OK	0xffffffff	0x579	
+p9.gui.menu.destroy_bogus	OK	0x0	0x579	
+p9.gdi.deep.brush_pen_getobject	OK	0x1	UNCHANGED	
+p9.gdi.deep.getobjecttype_matrix	OK	0x1	UNCHANGED	
+p9.gdi.deep.stock_objects	OK	0x1	UNCHANGED	
+p9.gdi.deep.rgn_inverted_normalize_rectin	OK	0x1	UNCHANGED	
+p9.gdi.deep.mapmode_lptodp	OK	0x1	UNCHANGED	
+p9.gdi.deep.mapmode_bad	OK	0x0	UNCHANGED	
+p9.gdi.deep.world_transform_gm_compat_fail	OK	0x0	UNCHANGED	
+p9.gdi.deep.world_transform_gm_advanced	OK	0x1	UNCHANGED	
+p9.gdi.deep.font_text_metrics_extent	OK	0x1	0x0	
+p9.dwrite.deep.format_para_dir_spacing	OK	0x1	UNCHANGED	
+p9.dwrite.deep.layout_underline_strike	OK	0x1	UNCHANGED	
+p9.dwrite.deep.layout_line_metrics	OK	0x8007007a	UNCHANGED	h2=0x0 cnt=2
+p9.dwrite.deep.layout_minwidth_hittest	OK	0x1	UNCHANGED	
+p9.com.deep.guid_string_roundtrip	OK	0x1	UNCHANGED	
+p9.com.deep.clsid_from_bad_string	OK	0x800401f3	UNCHANGED	
+p9.com.deep.cocreateguid_unique	OK	0x1	UNCHANGED	
+p9.com.deep.cotaskmem_roundtrip	OK	0x1	UNCHANGED	
+p9.com.deep.cogetmalloc_ok_and_bad_ctx	OK	0x0	UNCHANGED	bad=0x80070057
+p9.com.deep.stream_seek_setsize_copy_clone	OK	0x1	0x0	neg=0x80030019
+p9.com.deep.createbindctx	OK	0x0	UNCHANGED	bad=0x0
+p9.com.deep.cogetcurrentprocess	OK	0x1	UNCHANGED	
+p9.com.stg2.temp_docfile_and_enum	OK	0x0	0x0	cnt=2 rst=0x0
+p9.ldr.deep.getmodex_from_addr	OK	0x1	UNCHANGED	
+p9.ldr.deep.getmodex_bad_flags	OK	0x0	0x57	
+p9.ldr.deep.getmodfname_truncate	OK	0x4	0x7a	
+p9.ldr.deep.set_get_dlldir	OK	0x1	0x0	
+p9.ldr.deep.searchpath_kernel32	OK	0x1	UNCHANGED	
+p9.ldr.deep.searchpath_missing	OK	0x0	0x2	
+p9.seh.deep.pctofileheader_exe	OK	0x1	UNCHANGED	
+p9.seh.deep.pctofileheader_k32	OK	0x1	UNCHANGED	
+p9.seh.deep.pctofileheader_invalid	OK	0x1	UNCHANGED	
+p9.seh.deep.unhandled_exc_filter_swap	OK	0x1	UNCHANGED	
+p9.net.deep.inet_pton_ntop_v4	OK	0x1	UNCHANGED	
+p9.net.deep.inet_pton_ntop_v6	OK	0x1	0x273f	wsa=10047
+p9.net.deep.byteorder	OK	0x1	UNCHANGED	
+p9.net.deep.udp_loopback_and_eventselect	OK	0x1	0x0	
+p9.http.deep.crack_and_create_url	OK	0x1	0x0	
+p9.http.deep.crack_bad_scheme	OK	0x1	0x0	
+p9.http.deep.crack_invalid_url	OK	0x0	0x2ee6	
+p9.http.deep.http_time_roundtrip	OK	0x1	0x0	
+p9.http.deep.check_platform	OK	0x1	UNCHANGED	
+p9.crypto.deep.aes_cbc_pkcs7_roundtrip	OK	0x0	UNCHANGED	ol=16,10 eq=1
+p9.crypto.deep.aes_cbc_bad_padding	OK	0xc000003e	UNCHANGED	
+p9.crypto.deep.aes_props	OK	0x0	UNCHANGED	bl=16 bad=0xc00000bb
+p9.crypto.deep.hash_md5_abc	OK	0x0	UNCHANGED	90015098
+p9.crypto.deep.hash_sha1_abc	OK	0x0	UNCHANGED	a9993e36
+p9.crypto.deep.hash_sha384_abc	OK	0x0	UNCHANGED	cb00753f
+p9.crypto.deep.hash_sha512_abc	OK	0x0	UNCHANGED	ddaf35a1
+p9.crypto.deep.pbkdf2_sha256	OK	0x0	UNCHANGED	07e69971
+p9.crypto.deep.genrandom_sys_preferred	OK	0x0	UNCHANGED	
+p9.crypto.deep.base64_roundtrip	OK	0x1	UNCHANGED	
+p9.crypto.deep.base64_invalid	OK	0x0	0xd	
+p9.crypto.deep.hex_roundtrip	OK	0x1	UNCHANGED	
+p9.nls.deep.codepage_checks	OK	0x1	UNCHANGED	
+p9.nls.deep.locale_lcid_roundtrip	OK	0x1	UNCHANGED	
+p9.nls.deep.getstringtypew_ctype1	OK	0x1	UNCHANGED	
+p9.nls.deep.unicode_nfc_nfd	OK	0x1	0x0	
+p9.nls.deep.compare_ordinal	OK	0x1	UNCHANGED	
+p9.nls.deep.getnumberformatex_en_us	OK	0x1	UNCHANGED	
+p9.clk.deep.compare_filetime	OK	0x1	UNCHANGED	
+p9.clk.deep.gettickcount64_monotonic	OK	0x1	UNCHANGED	
+p9.clk.deep.precise_filetime_post_epoch	OK	0x1	UNCHANGED	
+p9.clk.deep.rtl_timefields_roundtrip	OK	0x1	UNCHANGED	
+p9.warp.deep.d3d11_sampler_valid_and_bad	OK	0x0	UNCHANGED	bad=0x80070057
+p9.warp.deep.d3d11_rasterizer_valid_and_bad	OK	0x0	UNCHANGED	bad=0x80070057
+p9.warp.deep.d3d11_query_and_deferred_ctx	OK	0x1	UNCHANGED	
+p9.warp.deep.d2d1_factory_and_rect_geo	OK	0x0	0x2	
+p9.media.deep.mf_attributes_crud	OK	0x0	UNCHANGED	ok=1
+p9.media.deep.mf_aligned_buffer_16	OK	0x0	UNCHANGED	al=1
+p9.media.deep.mf_collection_add_remove	OK	0x0	UNCHANGED	c=1->0
+p9.gui.dpi.mat.ovl_96	OK	0x1	UNCHANGED	w=216 h=139
+p9.gui.dpi.mat.ovl_120	OK	0x1	UNCHANGED	w=218 h=147
+p9.gui.dpi.mat.ovl_144	OK	0x1	UNCHANGED	w=222 h=156
+p9.gui.dpi.mat.ovl_192	OK	0x1	UNCHANGED	w=226 h=171
+p9.gui.dpi.mat.pop_96	OK	0x1	UNCHANGED	w=200 h=100
+p9.gui.dpi.mat.pop_120	OK	0x1	UNCHANGED	w=200 h=100
+p9.gui.dpi.mat.pop_144	OK	0x1	UNCHANGED	w=200 h=100
+p9.gui.dpi.mat.pop_192	OK	0x1	UNCHANGED	w=200 h=100
+p9.gui.dpi.mat.popb_96	OK	0x1	UNCHANGED	w=202 h=102
+p9.gui.dpi.mat.popb_120	OK	0x1	UNCHANGED	w=202 h=102
+p9.gui.dpi.mat.popb_144	OK	0x1	UNCHANGED	w=202 h=102
+p9.gui.dpi.mat.popb_192	OK	0x1	UNCHANGED	w=202 h=102
+p9.gui.dpi.mat.cap_96	OK	0x1	UNCHANGED	w=216 h=139
+p9.gui.dpi.mat.cap_120	OK	0x1	UNCHANGED	w=218 h=147
+p9.gui.dpi.mat.cap_144	OK	0x1	UNCHANGED	w=222 h=156
+p9.gui.dpi.mat.cap_192	OK	0x1	UNCHANGED	w=226 h=171
+p9.gui.dpi.mat.thick_96	OK	0x1	UNCHANGED	w=214 h=114
+p9.gui.dpi.mat.thick_120	OK	0x1	UNCHANGED	w=216 h=116
+p9.gui.dpi.mat.thick_144	OK	0x1	UNCHANGED	w=220 h=120
+p9.gui.dpi.mat.thick_192	OK	0x1	UNCHANGED	w=224 h=124
+p9.gui.dpi.mat.tool_96	OK	0x1	UNCHANGED	w=216 h=139
+p9.gui.dpi.mat.tool_120	OK	0x1	UNCHANGED	w=218 h=147
+p9.gui.dpi.mat.tool_144	OK	0x1	UNCHANGED	w=222 h=156
+p9.gui.dpi.mat.tool_192	OK	0x1	UNCHANGED	w=226 h=171
+p9.gdi.stock.idx_00	OK	0x1	UNCHANGED	ty=2
+p9.gdi.stock.idx_01	OK	0x1	UNCHANGED	ty=2
+p9.gdi.stock.idx_02	OK	0x1	UNCHANGED	ty=2
+p9.gdi.stock.idx_03	OK	0x1	UNCHANGED	ty=2
+p9.gdi.stock.idx_04	OK	0x1	UNCHANGED	ty=2
+p9.gdi.stock.idx_05	OK	0x1	UNCHANGED	ty=2
+p9.gdi.stock.idx_06	OK	0x1	UNCHANGED	ty=1
+p9.gdi.stock.idx_07	OK	0x1	UNCHANGED	ty=1
+p9.gdi.stock.idx_08	OK	0x1	UNCHANGED	ty=1
+p9.gdi.stock.idx_09	OK	0x0	UNCHANGED	ty=0
+p9.gdi.stock.idx_10	OK	0x1	UNCHANGED	ty=6
+p9.gdi.stock.idx_11	OK	0x1	UNCHANGED	ty=6
+p9.gdi.stock.idx_12	OK	0x1	UNCHANGED	ty=6
+p9.gdi.stock.idx_13	OK	0x1	UNCHANGED	ty=6
+p9.gdi.stock.idx_14	OK	0x1	UNCHANGED	ty=6
+p9.gdi.stock.idx_15	OK	0x1	UNCHANGED	ty=5
+p9.gdi.stock.idx_16	OK	0x1	UNCHANGED	ty=6
+p9.gdi.stock.idx_17	OK	0x1	UNCHANGED	ty=6
+p9.gdi.stock.idx_18	OK	0x1	UNCHANGED	ty=2
+p9.gdi.stock.idx_19	OK	0x1	UNCHANGED	ty=1
+p9.nls.loc.en_us_slang	OK	0x1	UNCHANGED	eq=1
+p9.nls.loc.en_us_sctry	OK	0x1	UNCHANGED	eq=1
+p9.nls.loc.en_us_sdec	OK	0x1	UNCHANGED	eq=1
+p9.nls.loc.en_us_sthou	OK	0x1	UNCHANGED	eq=1
+p9.nls.loc.en_us_slist	OK	0x1	UNCHANGED	eq=1
+p9.nls.loc.en_us_scur	OK	0x1	UNCHANGED	eq=1
+p9.nls.loc.en_us_sintlcur	OK	0x1	UNCHANGED	eq=1
+p9.nls.loc.en_us_spos	OK	0x1	UNCHANGED	eq=1
+p9.nls.loc.en_us_sneg	OK	0x1	UNCHANGED	eq=1
+p9.nls.loc.en_us_s1159	OK	0x1	UNCHANGED	eq=1
+p9.nls.loc.en_us_s2359	OK	0x1	UNCHANGED	eq=1
+p9.nls.loc.en_us_sdate	OK	0x1	UNCHANGED	eq=1
+p9.nls.loc.lcid_inv	OK	0x7f	UNCHANGED	
+p9.nls.loc.lcid_en_us	OK	0x409	UNCHANGED	
+p9.nls.loc.lcid_en_gb	OK	0x809	UNCHANGED	
+p9.nls.loc.lcid_de_de	OK	0x407	UNCHANGED	
+p9.nls.loc.lcid_fr_fr	OK	0x40c	UNCHANGED	
+p9.nls.loc.lcid_ja_jp	OK	0x411	UNCHANGED	
+p9.nls.loc.lcid_zh_cn	OK	0x804	UNCHANGED	
+p9.nls.loc.lcid_ko_kr	OK	0x412	UNCHANGED	
+p9.nls.loc.lcid_es_es	OK	0xc0a	UNCHANGED	
+p9.nls.loc.lcid_pt_br	OK	0x416	UNCHANGED	
+p9.nls.loc.lcid_ru_ru	OK	0x419	UNCHANGED	
+p9.nls.loc.lcid_ar_sa	OK	0x401	UNCHANGED	
+p9.nls.cp.info_65001	OK	0x1	UNCHANGED	max=4
+p9.nls.cp.info_1250	OK	0x1	UNCHANGED	max=1
+p9.nls.cp.info_1251	OK	0x1	UNCHANGED	max=1
+p9.nls.cp.info_1252	OK	0x1	UNCHANGED	max=1
+p9.nls.cp.info_1253	OK	0x1	UNCHANGED	max=1
+p9.nls.cp.info_1254	OK	0x1	UNCHANGED	max=1
+p9.nls.cp.info_1255	OK	0x1	UNCHANGED	max=1
+p9.nls.cp.info_1256	OK	0x1	UNCHANGED	max=1
+p9.nls.cp.info_1257	OK	0x1	UNCHANGED	max=1
+p9.nls.cp.info_1258	OK	0x1	UNCHANGED	max=1
+p9.nls.cp.info_437	OK	0x1	UNCHANGED	max=1
+p9.nls.cp.info_850	OK	0x1	UNCHANGED	max=1
+p9.nls.cp.info_932	OK	0x1	UNCHANGED	max=2
+p9.nls.cp.info_936	OK	0x1	UNCHANGED	max=2
+p9.nls.cp.info_949	OK	0x1	UNCHANGED	max=2
+p9.nls.cp.info_950	OK	0x1	UNCHANGED	max=2
+p9.nls.cp.info_20127	OK	0x1	UNCHANGED	max=1
+p9.nls.cp.info_28591	OK	0x1	UNCHANGED	max=1
+p9.crypto.alg.aes_blk	OK	0x0	UNCHANGED	v=16
+p9.crypto.alg.3des_blk	OK	0x0	UNCHANGED	v=8
+p9.crypto.alg.md5_len	OK	0x0	UNCHANGED	v=16
+p9.crypto.alg.sha1_len	OK	0x0	UNCHANGED	v=20
+p9.crypto.alg.sha256_len	OK	0x0	UNCHANGED	v=32
+p9.crypto.alg.sha384_len	OK	0x0	UNCHANGED	v=48
+p9.crypto.alg.sha512_len	OK	0x0	UNCHANGED	v=64
+p9.crypto.alg.rsa_open	OK	0x0	UNCHANGED	p=0xc00000bb
+p9.crypto.alg.ecdsa256	OK	0x0	UNCHANGED	p=0xc00000bb
+p9.crypto.alg.ecdsa384	OK	0x0	UNCHANGED	p=0xc00000bb
+p9.crypto.alg.ecdh256	OK	0x0	UNCHANGED	p=0xc00000bb
+p9.crypto.alg.ecdh384	OK	0x0	UNCHANGED	p=0xc00000bb
+p9.crypto.alg.rng_open	OK	0x0	UNCHANGED	p=0xc00000bb
+p9.crypto.alg.pbkdf2	OK	0x0	UNCHANGED	p=0x0
+p9.crypto.alg.neg_unknown_alg	OK	0xc0000225	UNCHANGED	
+p9.crypto.alg.neg_empty_alg	OK	0xc000000d	UNCHANGED	
+p9.crypto.alg.neg_null_alg	OK	0xc000000d	UNCHANGED	
+p9.crypto.alg.neg_bad_flags	OK	0xc000000d	UNCHANGED	
+p9.crypto.alg.neg_hmac_on_aes	OK	0x0	UNCHANGED	
+p9.crypto.alg.neg_bad_provider	OK	0xc0000225	UNCHANGED	
+p9.warp.fmt.r32g32b32a32_f	OK	0x0	UNCHANGED	req=1
+p9.warp.fmt.r16g16b16a16_f	OK	0x0	UNCHANGED	req=1
+p9.warp.fmt.r32g32_f	OK	0x0	UNCHANGED	req=1
+p9.warp.fmt.r10g10b10a2_un	OK	0x0	UNCHANGED	req=1
+p9.warp.fmt.r11g11b10_f	OK	0x0	UNCHANGED	req=1
+p9.warp.fmt.r8g8b8a8_un	OK	0x0	UNCHANGED	req=1
+p9.warp.fmt.r8g8b8a8_srgb	OK	0x0	UNCHANGED	req=1
+p9.warp.fmt.r16g16_un	OK	0x0	UNCHANGED	req=1
+p9.warp.fmt.d32_f	OK	0x0	UNCHANGED	req=1
+p9.warp.fmt.r32_f	OK	0x0	UNCHANGED	req=1
+p9.warp.fmt.d24_un_s8	OK	0x0	UNCHANGED	req=1
+p9.warp.fmt.r8g8_un	OK	0x0	UNCHANGED	req=1
+p9.warp.fmt.r16_f	OK	0x0	UNCHANGED	req=1
+p9.warp.fmt.d16_un	OK	0x0	UNCHANGED	req=1
+p9.warp.fmt.r8_un	OK	0x0	UNCHANGED	req=1
+p9.warp.fmt.a8_un	OK	0x0	UNCHANGED	req=1
+p9.warp.fmt.bc1_un	OK	0x0	UNCHANGED	req=1
+p9.warp.fmt.bc2_un	OK	0x0	UNCHANGED	req=1
+p9.warp.fmt.bc3_un	OK	0x0	UNCHANGED	req=1
+p9.warp.fmt.bc4_un	OK	0x0	UNCHANGED	req=1
+p9.warp.fmt.bc5_un	OK	0x0	UNCHANGED	req=1
+p9.warp.fmt.b8g8r8a8_un	OK	0x0	UNCHANGED	req=1
+p9.warp.fmt.bc6h_uf16	OK	0x0	UNCHANGED	req=1
+p9.warp.fmt.bc7_un	OK	0x0	UNCHANGED	req=1
+p9.net.opt.tcp_reuseaddr	OK	0x0	0x0	wsa=0
+p9.net.opt.tcp_keepalive	OK	0x0	0x0	wsa=0
+p9.net.opt.tcp_sndbuf	OK	0x0	0x0	wsa=0
+p9.net.opt.tcp_rcvbuf	OK	0x0	0x0	wsa=0
+p9.net.opt.tcp_sndtimeo	OK	0x0	0x0	wsa=0
+p9.net.opt.tcp_rcvtimeo	OK	0x0	0x0	wsa=0
+p9.net.opt.tcp_nodelay	OK	0x0	0x0	wsa=0
+p9.net.opt.tcp_ip_ttl	OK	0x0	0x0	wsa=0
+p9.net.opt.udp_broadcast	OK	0x0	0x0	wsa=0
+p9.net.opt.tcp_broadcast	OK	0xffffffff	0x273a	wsa=10042
+p9.net.opt.bad_level	OK	0xffffffff	0x2726	wsa=10022
+p9.net.opt.bad_opt	OK	0xffffffff	0x273a	wsa=10042
+p9.net.opt.tcp_linger	OK	0x1	0x0	
+p9.net.opt.small_optlen	OK	0x0	0x0	wsa=0
+p9.net.opt.null_optval	OK	0xffffffff	0x271e	wsa=10014
+p9.net.opt.getsockopt_acceptconn	OK	0x1	0x0	
