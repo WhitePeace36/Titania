@@ -4303,11 +4303,13 @@ class ThreadPoolFactory final : public tt::IActivationFactory {
         }
         HRESULT WINAPI RunWithPriorityAsync(IWorkItemHandler_ *handler, int32_t priority, IAsyncAction_ **op) override
         {
+            if (!probe_out_ptr((void **)op)) return E_POINTER;
             if (priority < -1 || priority > 1) return E_INVALIDARG;
             return RunAsync(handler, op);
         }
         HRESULT WINAPI RunWithPriorityAndOptionsAsync(IWorkItemHandler_ *handler, int32_t priority, int32_t, IAsyncAction_ **op) override
         {
+            if (!probe_out_ptr((void **)op)) return E_POINTER;
             if (priority < -1 || priority > 1) return E_INVALIDARG;
             return RunAsync(handler, op);
         }

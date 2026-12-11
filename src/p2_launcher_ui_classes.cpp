@@ -8912,6 +8912,15 @@ public:
         const VARIANT *v = unwrap_var(&index);
         if (!v || v->vt == 0 /* VT_EMPTY */) return E_NOTIMPL;
         if (!dir_still_exists()) return S_FALSE;
+        if (v->vt == 10 /* VT_ERROR */) {
+            Folder2_p2 *f2 = nullptr;
+            if (parent_ && parent_->QueryInterface(IID_Folder2_p2, (void **)&f2) == S_OK && f2) {
+                HRESULT hr = f2->get_Self(ppid);
+                f2->Release();
+                return hr;
+            }
+            return S_FALSE;
+        }
         LONG idx = -1;
         if (var_to_long(v, &idx)) {
             if (idx < 0 || (size_t)idx >= entries_.size()) return S_FALSE;
@@ -9175,7 +9184,15 @@ public:
             }
             auto sgfp = (HRESULT (WINAPI *)(HWND, int, HANDLE, DWORD, WCHAR *))tt_builtin_lookup("shell32", "SHGetFolderPathW");
             WCHAR buf[1024] = {};
-            if (sgfp && sgfp(nullptr, (int)csidl, nullptr, 0, buf) == S_OK && buf[0]) {
+            int qid = (int)csidl;
+            if (sgfp && sgfp(nullptr, qid, nullptr, 0, buf) != S_OK) {
+                if (qid == 0x1D /* CSIDL_ALTSTARTUP */) qid = 0x07 /* CSIDL_STARTUP */;
+                else if (qid == 0x1E /* CSIDL_COMMON_ALTSTARTUP */) qid = 0x18 /* CSIDL_COMMON_STARTUP */;
+                else if (qid == 0x1F /* CSIDL_COMMON_FAVORITES */) qid = 0x06 /* CSIDL_FAVORITES */;
+                buf[0] = 0;
+                if (qid != (int)csidl) sgfp(nullptr, qid, nullptr, 0, buf);
+            }
+            if (buf[0]) {
                 std::u16string path((const char16_t *)buf);
                 *p = new (std::nothrow) ShellFolderDispImpl(path, title_from_path(path));
                 return *p ? S_OK : E_OUTOFMEMORY;

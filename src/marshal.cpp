@@ -13,6 +13,7 @@
  */
 #include "sxs_com.h"
 #include "istream.h"
+#include "oleauto.h"
 #include "orpc.h"
 #include "com_server.h"
 #include <new>
@@ -26,6 +27,9 @@ TT_GUID(IID_IMarshal2_m,      0x000001CF, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00
 TT_GUID(IID_IClassFactory_m,  0x00000001, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IClientSecurity_m,0x0000013D, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IMultiQI_m,       0x00000020, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IDBProperties_m,  0x0C733A8A, 0x2A1C, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
+TT_GUID(IID_IDispatch_m,      0x00020400, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IDispatchEx_m,    0xA6EF9860, 0xC720, 0x11D0, 0x93, 0x37, 0x00, 0xA0, 0xC9, 0x0D, 0xCA, 0xA9);
 TT_GUID(CLSID_StdMarshal_,    0x00000017, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_InProcFreeMarshaler_, 0x0000033A, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 
@@ -53,6 +57,165 @@ struct MULTI_QI_m { const GUID *pIID; tt::IUnknown *pItf; HRESULT hr; };
 struct IMultiQI_m : tt::IUnknown {
     virtual HRESULT WINAPI QueryMultipleInterfaces(ULONG cMQIs, MULTI_QI_m *pMQIs) = 0;
 };
+struct IDBProperties_m : tt::IUnknown {
+    virtual HRESULT WINAPI GetProperties(ULONG cPropertyIDSets, const void *rgPropertyIDSets,
+                                         ULONG *pcPropertySets, void **prgPropertySets) = 0;
+    virtual HRESULT WINAPI GetPropertyInfo(ULONG cPropertyIDSets, const void *rgPropertyIDSets,
+                                           ULONG *pcPropertyInfoSets, void **prgPropertyInfoSets,
+                                           WCHAR **ppDescBuffer) = 0;
+    virtual HRESULT WINAPI SetProperties(ULONG cPropertySets, void *rgPropertySets) = 0;
+};
+struct IDispatchEx_m : IDispatch {
+    virtual HRESULT WINAPI GetDispID(BSTR bstrName, DWORD grfdex, DISPID *pid) = 0;
+    virtual HRESULT WINAPI InvokeEx(DISPID id, LCID lcid, WORD wFlags, DISPPARAMS *pdp,
+                                    VARIANT *pvarRes, EXCEPINFO *pei, tt::IUnknown *pspCaller) = 0;
+    virtual HRESULT WINAPI DeleteMemberByName(BSTR bstrName, DWORD grfdex) = 0;
+    virtual HRESULT WINAPI DeleteMemberByDispID(DISPID id) = 0;
+    virtual HRESULT WINAPI GetMemberProperties(DISPID id, DWORD grfdexFetch, DWORD *pgrfdex) = 0;
+    virtual HRESULT WINAPI GetMemberName(DISPID id, BSTR *pbstrName) = 0;
+    virtual HRESULT WINAPI GetNextDispID(DWORD grfdex, DISPID id, DISPID *pid) = 0;
+    virtual HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **ppunk) = 0;
+};
+
+namespace tt_marshal_ps {
+
+class DBPropertiesProxy final : public IDBProperties_m {
+    LONG refs_ = 1;
+    IDBProperties_m *target_;
+public:
+    explicit DBPropertiesProxy(IDBProperties_m *owned) : target_(owned) {}
+    ~DBPropertiesProxy() { if (target_) target_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
+        if (*p == IID_IUnknown || *p == IID_IDBProperties_m) {
+            AddRef();
+            *out = static_cast<IDBProperties_m *>(this);
+            return S_OK;
+        }
+        return target_->QueryInterface(*p, out);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    HRESULT WINAPI GetProperties(ULONG cPropertyIDSets, const void *rgPropertyIDSets,
+                                 ULONG *pcPropertySets, void **prgPropertySets) override
+    {
+        if (!pcPropertySets || !tt_mem_writable(pcPropertySets, sizeof(ULONG)) ||
+            !prgPropertySets || !tt_mem_writable(prgPropertySets, sizeof(void *)))
+            return E_POINTER;
+        *pcPropertySets = 0;
+        *prgPropertySets = nullptr;
+        return target_->GetProperties(cPropertyIDSets, rgPropertyIDSets, pcPropertySets, prgPropertySets);
+    }
+    HRESULT WINAPI GetPropertyInfo(ULONG cPropertyIDSets, const void *rgPropertyIDSets,
+                                   ULONG *pcPropertyInfoSets, void **prgPropertyInfoSets,
+                                   WCHAR **ppDescBuffer) override
+    {
+        if (pcPropertyInfoSets && tt_mem_writable(pcPropertyInfoSets, sizeof(ULONG))) *pcPropertyInfoSets = 0;
+        if (prgPropertyInfoSets && tt_mem_writable(prgPropertyInfoSets, sizeof(void *))) *prgPropertyInfoSets = nullptr;
+        if (ppDescBuffer && tt_mem_writable(ppDescBuffer, sizeof(WCHAR *))) *ppDescBuffer = nullptr;
+        return target_->GetPropertyInfo(cPropertyIDSets, rgPropertyIDSets, pcPropertyInfoSets, prgPropertyInfoSets, ppDescBuffer);
+    }
+    HRESULT WINAPI SetProperties(ULONG cPropertySets, void *rgPropertySets) override
+    {
+        return target_->SetProperties(cPropertySets, rgPropertySets);
+    }
+};
+
+class DispatchExProxy final : public IDispatchEx_m {
+    LONG refs_ = 1;
+    IDispatchEx_m *target_;
+public:
+    explicit DispatchExProxy(IDispatchEx_m *owned) : target_(owned) {}
+    ~DispatchExProxy() { if (target_) target_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
+        if (*p == IID_IUnknown || *p == IID_IDispatch_m || *p == IID_IDispatchEx_m) {
+            AddRef();
+            *out = static_cast<IDispatchEx_m *>(this);
+            return S_OK;
+        }
+        return target_->QueryInterface(*p, out);
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!r) delete this;
+        return (ULONG)r;
+    }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { return target_->GetTypeInfoCount(n); }
+    HRESULT WINAPI GetTypeInfo(UINT i, LCID lcid, ITypeInfo **ti) override { return target_->GetTypeInfo(i, lcid, ti); }
+    HRESULT WINAPI GetIDsOfNames(const GUID &iid, WCHAR **names, UINT n, LCID lcid, DISPID *ids) override
+    {
+        return target_->GetIDsOfNames(iid, names, n, lcid, ids);
+    }
+    HRESULT WINAPI Invoke(DISPID id, const GUID &iid, LCID lcid, WORD flags, DISPPARAMS *p,
+                          VARIANT *res, EXCEPINFO *ei, UINT *argerr) override
+    {
+        return target_->Invoke(id, iid, lcid, flags, p, res, ei, argerr);
+    }
+    HRESULT WINAPI GetDispID(BSTR bstrName, DWORD grfdex, DISPID *pid) override
+    {
+        return target_->GetDispID(bstrName, grfdex, pid);
+    }
+    HRESULT WINAPI InvokeEx(DISPID id, LCID lcid, WORD wFlags, DISPPARAMS *pdp,
+                            VARIANT *pvarRes, EXCEPINFO *pei, tt::IUnknown *pspCaller) override
+    {
+        if (pdp && !tt_mem_readable(pdp, sizeof(DISPPARAMS))) return E_POINTER;
+        if (pvarRes && !tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
+        if (pei && !tt_mem_writable(pei, sizeof(EXCEPINFO))) return E_POINTER;
+
+        DISPPARAMS local_dp = {};
+        std::vector<VARIANT> args_copy;
+        std::vector<VARTYPE> orig_vts;
+        if (pdp) {
+            local_dp = *pdp;
+            if (local_dp.cArgs > 0) {
+                if (local_dp.cArgs > 0x10000u || !local_dp.rgvarg ||
+                    !tt_mem_readable(local_dp.rgvarg, (size_t)local_dp.cArgs * sizeof(VARIANT)))
+                    return E_INVALIDARG;
+                args_copy.assign(local_dp.rgvarg, local_dp.rgvarg + local_dp.cArgs);
+                orig_vts.resize(local_dp.cArgs);
+                for (UINT i = 0; i < local_dp.cArgs; i++) orig_vts[i] = args_copy[i].vt;
+                local_dp.rgvarg = args_copy.data();
+            }
+        }
+        HRESULT hr = target_->InvokeEx(id, lcid, (WORD)(wFlags & 0x0Fu),
+                                       pdp ? &local_dp : nullptr, pvarRes, pei, pspCaller);
+        if (pdp && !orig_vts.empty()) {
+            for (size_t i = 0; i < orig_vts.size(); i++) {
+                if (args_copy[i].vt != orig_vts[i])
+                    return (HRESULT)0x80020010; /* DISP_E_BADCALLEE */
+            }
+        }
+        if (hr == (HRESULT)0x80020009 /* DISP_E_EXCEPTION */ && pei && pei->pfnDeferredFillIn) {
+            pei->pfnDeferredFillIn(pei);
+            pei->pfnDeferredFillIn = nullptr;
+        }
+        return hr;
+    }
+    HRESULT WINAPI DeleteMemberByName(BSTR bstrName, DWORD grfdex) override { return target_->DeleteMemberByName(bstrName, grfdex); }
+    HRESULT WINAPI DeleteMemberByDispID(DISPID id) override { return target_->DeleteMemberByDispID(id); }
+    HRESULT WINAPI GetMemberProperties(DISPID id, DWORD grfdexFetch, DWORD *pgrfdex) override { return target_->GetMemberProperties(id, grfdexFetch, pgrfdex); }
+    HRESULT WINAPI GetMemberName(DISPID id, BSTR *pbstrName) override { return target_->GetMemberName(id, pbstrName); }
+    HRESULT WINAPI GetNextDispID(DWORD grfdex, DISPID id, DISPID *pid) override { return target_->GetNextDispID(grfdex, id, pid); }
+    HRESULT WINAPI GetNameSpaceParent(tt::IUnknown **ppunk) override { return target_->GetNameSpaceParent(ppunk); }
+};
+
+}   // namespace tt_marshal_ps
 
 namespace {
 constexpr DWORD MSHCTX_INPROC = 3, MSHCTX_CROSSCTX = 4;
@@ -583,6 +746,24 @@ HRESULT wrap_cross_apt_proxy(tt::IUnknown *itf, long src_apt, const GUID &iid, v
             hr = pm->qi(iid, out);
             pm->release();
             return hr;
+        }
+        if (iid == IID_IDBProperties_m) {
+            IDBProperties_m *got = nullptr;
+            HRESULT hr = itf->QueryInterface(iid, (void **)&got);
+            if (hr < 0 || !got) return hr < 0 ? hr : E_NOINTERFACE;
+            auto *px = new (std::nothrow) tt_marshal_ps::DBPropertiesProxy(got);
+            if (!px) { got->Release(); return E_OUTOFMEMORY; }
+            *out = static_cast<IDBProperties_m *>(px);
+            return S_OK;
+        }
+        if (iid == IID_IDispatchEx_m) {
+            IDispatchEx_m *got = nullptr;
+            HRESULT hr = itf->QueryInterface(iid, (void **)&got);
+            if (hr < 0 || !got) return hr < 0 ? hr : E_NOINTERFACE;
+            auto *px = new (std::nothrow) tt_marshal_ps::DispatchExProxy(got);
+            if (!px) { got->Release(); return E_OUTOFMEMORY; }
+            *out = static_cast<IDispatchEx_m *>(px);
+            return S_OK;
         }
         if (is_typelib_ps(iid)) {
             HRESULT phr = tt_orpc_wrap_inproc(itf, src_apt, iid, out);

@@ -6657,7 +6657,7 @@ class DataConvertObj final : public tt::Com<DataConvertObj, IDataConvert_> {
             std::string s;
             for (char16_t c : w) {
                 if (c == 0) break;
-                if (c > 0x7Fu) { if (pdbsDstStatus) *pdbsDstStatus = 8; return (HRESULT)0x80020005; }
+                if (c > 0x7Fu) { if (pdbsDstStatus) *pdbsDstStatus = 2; return (HRESULT)0x80020005; }
                 s.push_back((char)c);
             }
             size_t i = 0;
@@ -6676,7 +6676,7 @@ class DataConvertObj final : public tt::Com<DataConvertObj, IDataConvert_> {
             }
             while (i < s.size() && (s[i] == ' ' || s[i] == '\t')) i++;
             if (i != s.size() || digits.empty()) {
-                if (pdbsDstStatus) *pdbsDstStatus = 8;
+                if (pdbsDstStatus) *pdbsDstStatus = 2;
                 return (HRESULT)0x80020005;
             }
             int need_zeros = (int)bScale - (frac_digits < 0 ? 0 : frac_digits);
@@ -7034,15 +7034,7 @@ public:
                     if (!pDst || !tt_mem_writable(pDst, sizeof(VARIANT))) return E_INVALIDARG;
                     VARIANT nv; tt_VariantInit(&nv); nv.vt = VT_NULL;
                     memcpy(pDst, &nv, sizeof(VARIANT));
-                    if (pcbDstLength) *pcbDstLength = 0;
-                    if (pdbsDstStatus) *pdbsDstStatus = 3;
-                    return S_OK;
-                }
-                if (wDstType == 8 /* DBTYPE_BSTR */) {
-                    if (pDst && tt_mem_writable(pDst, sizeof(BSTR))) {
-                        BSTR null_b = nullptr; memcpy(pDst, &null_b, sizeof(BSTR));
-                    }
-                    if (pcbDstLength) *pcbDstLength = 0;
+                    if (pcbDstLength) *pcbDstLength = sizeof(VARIANT);
                     if (pdbsDstStatus) *pdbsDstStatus = 3;
                     return S_OK;
                 }
@@ -7208,7 +7200,7 @@ public:
         }
         /* DBTYPE_GUID output */
         if (wDstType == 72 /* DBTYPE_GUID */) {
-            if (!pDst || !tt_mem_writable(pDst, sizeof(GUID))) return E_INVALIDARG;
+            if (pDst ? !tt_mem_writable(pDst, sizeof(GUID)) : (cbDstMaxLength != 0)) return E_INVALIDARG;
             GUID g{};
             if (wSrcType == 0) {
                 /* GUID_NULL */
@@ -7221,13 +7213,13 @@ public:
                 if (hr < 0) return hr;
                 if (!parse_guid_u16(w, &g)) {
                     if (pcbDstLength) *pcbDstLength = sizeof(GUID);
-                    if (pdbsDstStatus) *pdbsDstStatus = 8; /* DBSTATUS_E_CANTCONVERTVALUE */
+                    if (pdbsDstStatus) *pdbsDstStatus = 2; /* DBSTATUS_E_CANTCONVERTVALUE */
                     return (HRESULT)0x800401F3; /* CO_E_CLASSSTRING */
                 }
             } else {
                 return (HRESULT)0x80040E1D;
             }
-            memcpy(pDst, &g, sizeof(GUID));
+            if (pDst) memcpy(pDst, &g, sizeof(GUID));
             if (pcbDstLength) *pcbDstLength = sizeof(GUID);
             if (pdbsDstStatus) *pdbsDstStatus = 0;
             return S_OK;
@@ -7235,7 +7227,7 @@ public:
         /* DBTYPE_DBDATE / DBTYPE_DBTIMESTAMP / DBTYPE_DATE output */
         if (wDstType == 133 || wDstType == 135 || wDstType == 7) {
             DBLENGTH_ dsz = fixed_size(wDstType);
-            if (!pDst || !tt_mem_writable(pDst, dsz)) return E_INVALIDARG;
+            if (pDst ? !tt_mem_writable(pDst, dsz) : (cbDstMaxLength != 0)) return E_INVALIDARG;
             DbTs_ ts{};
             double ole_d = 0.0;
             bool have_ts = false, have_date = false;
@@ -7263,7 +7255,7 @@ public:
                 if (hr < 0) return hr;
                 if (!parse_iso_ts(w, &ts, wDstType == 135)) {
                     if (pcbDstLength) *pcbDstLength = dsz;
-                    if (pdbsDstStatus) *pdbsDstStatus = 8; /* DBSTATUS_E_CANTCONVERTVALUE */
+                    if (pdbsDstStatus) *pdbsDstStatus = 2; /* DBSTATUS_E_CANTCONVERTVALUE */
                     return (HRESULT)0x80020005; /* DISP_E_TYPEMISMATCH */
                 }
                 have_ts = true;
@@ -7272,20 +7264,20 @@ public:
             }
             if (wDstType == 7) {
                 double outd = have_date ? ole_d : civil_to_ole_date(ts.year, ts.month, ts.day, ts.hour, ts.minute, ts.second, ts.fraction);
-                memcpy(pDst, &outd, sizeof(outd));
+                if (pDst) memcpy(pDst, &outd, sizeof(outd));
             } else if (wDstType == 133) {
                 if (!have_ts) {
                     if (!ole_date_valid(ole_d)) { if (pdbsDstStatus) *pdbsDstStatus = 6; return (HRESULT)0x80040E57; }
                     ole_date_to_ts(ole_d, &ts);
                 }
                 DbDate_ d = { ts.year, ts.month, ts.day };
-                memcpy(pDst, &d, sizeof(d));
+                if (pDst) memcpy(pDst, &d, sizeof(d));
             } else {
                 if (!have_ts) {
                     if (!ole_date_valid(ole_d)) { if (pdbsDstStatus) *pdbsDstStatus = 6; return (HRESULT)0x80040E57; }
                     ole_date_to_ts(ole_d, &ts);
                 }
-                memcpy(pDst, &ts, sizeof(ts));
+                if (pDst) memcpy(pDst, &ts, sizeof(ts));
             }
             if (pcbDstLength) *pcbDstLength = dsz;
             if (pdbsDstStatus) *pdbsDstStatus = 0;
@@ -7333,9 +7325,9 @@ public:
             }
             DBLENGTH_ fsz = is_ptr_type(wSrcType) ? 0 : fixed_size(wSrcType);
             if (fsz) {
-                if (!pSrc || !tt_mem_readable(pSrc, fsz) || !pDst || !tt_mem_writable(pDst, fsz))
-                    return E_INVALIDARG;
-                memmove(pDst, pSrc, fsz);
+                if (!pSrc || !tt_mem_readable(pSrc, fsz)) return E_INVALIDARG;
+                if (pDst ? !tt_mem_writable(pDst, fsz) : (cbDstMaxLength != 0)) return E_INVALIDARG;
+                if (pDst) memmove(pDst, pSrc, fsz);
                 if (pcbDstLength) *pcbDstLength = fsz;
                 if (pdbsDstStatus) *pdbsDstStatus = 0;
                 return S_OK;
@@ -7346,57 +7338,62 @@ public:
             wDstType == 17 || wDstType == 18 || wDstType == 19 || wDstType == 21 ||
             wDstType == 4 || wDstType == 5 || wDstType == 6 || wDstType == 11) {
             DBLENGTH_ dsz = fixed_size(wDstType);
-            if (!pDst || !tt_mem_writable(pDst, dsz)) return E_INVALIDARG;
+            if (pDst ? !tt_mem_writable(pDst, dsz) : (cbDstMaxLength != 0)) return E_INVALIDARG;
+            uint8_t scratch_dst[16]{};
+            void *dst_buf = pDst ? pDst : scratch_dst;
             NumVal nv;
             HRESULT hr = read_src_num(wSrcType, cbSrcLength, pSrc, dwFlags, &nv);
             if (hr < 0) {
-                if (hr == (HRESULT)0x80020005 && pdbsDstStatus) *pdbsDstStatus = 8;
+                if (hr == (HRESULT)0x80020005 && pdbsDstStatus) *pdbsDstStatus = 2; /* DBSTATUS_E_CANTCONVERTVALUE */
                 else if (hr == (HRESULT)0x80040E57 && pdbsDstStatus) *pdbsDstStatus = 6;
                 return hr;
             }
             auto fail_overflow = [&]() -> HRESULT {
                 if (pdbsDstStatus) *pdbsDstStatus = 6; /* DBSTATUS_E_DATAOVERFLOW */
-                if (wSrcType == 17 && wDstType == 16) return (HRESULT)0x80040E21;
+                if ((wSrcType == 17 && wDstType == 16) ||
+                    (wSrcType == 18 && wDstType == 2)  ||
+                    (wSrcType == 19 && wDstType == 3))
+                    return (HRESULT)0x80040E21; /* DB_E_ERRORSOCCURRED; pcbDstLength untouched */
                 if (pcbDstLength) *pcbDstLength = dsz;
                 if (wSrcType == 20 || wSrcType == 21) return (HRESULT)0x80040E21;
                 return (HRESULT)0x80040E57; /* DB_E_DATAOVERFLOW */
             };
             auto fail_sign = [&]() -> HRESULT {
-                if (pdbsDstStatus) *pdbsDstStatus = 9; /* DBSTATUS_E_SIGNMISMATCH */
+                if (pdbsDstStatus) *pdbsDstStatus = 5; /* DBSTATUS_E_SIGNMISMATCH */
                 return (HRESULT)0x80040E21; /* DB_E_ERRORSOCCURRED */
             };
             if (wDstType == 16 || wDstType == 2 || wDstType == 3 || wDstType == 20) {
                 int64_t v = 0; bool ov = false;
                 if (!num_to_i64(nv, &v, &ov)) return fail_overflow();
-                if (wDstType == 16) { if (v < INT8_MIN || v > INT8_MAX) return fail_overflow(); int8_t o = (int8_t)v; memcpy(pDst, &o, 1); }
-                else if (wDstType == 2) { if (v < INT16_MIN || v > INT16_MAX) return fail_overflow(); int16_t o = (int16_t)v; memcpy(pDst, &o, 2); }
-                else if (wDstType == 3) { if (v < INT32_MIN || v > INT32_MAX) return fail_overflow(); int32_t o = (int32_t)v; memcpy(pDst, &o, 4); }
-                else { memcpy(pDst, &v, 8); }
+                if (wDstType == 16) { if (v < INT8_MIN || v > INT8_MAX) return fail_overflow(); int8_t o = (int8_t)v; memcpy(dst_buf, &o, 1); }
+                else if (wDstType == 2) { if (v < INT16_MIN || v > INT16_MAX) return fail_overflow(); int16_t o = (int16_t)v; memcpy(dst_buf, &o, 2); }
+                else if (wDstType == 3) { if (v < INT32_MIN || v > INT32_MAX) return fail_overflow(); int32_t o = (int32_t)v; memcpy(dst_buf, &o, 4); }
+                else { memcpy(dst_buf, &v, 8); }
             } else if (wDstType == 17 || wDstType == 18 || wDstType == 19 || wDstType == 21) {
                 uint64_t v = 0; bool neg = false, ov = false;
                 if (!num_to_u64(nv, &v, &neg, &ov)) return neg ? fail_sign() : fail_overflow();
-                if (wDstType == 17) { if (v > UINT8_MAX) return fail_overflow(); uint8_t o = (uint8_t)v; memcpy(pDst, &o, 1); }
-                else if (wDstType == 18) { if (v > UINT16_MAX) return fail_overflow(); uint16_t o = (uint16_t)v; memcpy(pDst, &o, 2); }
-                else if (wDstType == 19) { if (v > UINT32_MAX) return fail_overflow(); uint32_t o = (uint32_t)v; memcpy(pDst, &o, 4); }
-                else { memcpy(pDst, &v, 8); }
+                if (wDstType == 17) { if (v > UINT8_MAX) return fail_overflow(); uint8_t o = (uint8_t)v; memcpy(dst_buf, &o, 1); }
+                else if (wDstType == 18) { if (v > UINT16_MAX) return fail_overflow(); uint16_t o = (uint16_t)v; memcpy(dst_buf, &o, 2); }
+                else if (wDstType == 19) { if (v > UINT32_MAX) return fail_overflow(); uint32_t o = (uint32_t)v; memcpy(dst_buf, &o, 4); }
+                else { memcpy(dst_buf, &v, 8); }
             } else if (wDstType == 4) {
                 double dv = nv.is_signed_int ? (double)nv.si : (nv.is_unsigned_int ? (double)nv.ui : nv.d);
                 float o = (float)dv;
                 if (!std::isfinite(o) && std::isfinite(dv)) return fail_overflow();
-                memcpy(pDst, &o, 4);
+                memcpy(dst_buf, &o, 4);
             } else if (wDstType == 5) {
                 double dv = nv.is_signed_int ? (double)nv.si : (nv.is_unsigned_int ? (double)nv.ui : nv.d);
-                memcpy(pDst, &dv, 8);
+                memcpy(dst_buf, &dv, 8);
             } else if (wDstType == 6) {
                 double dv = nv.is_signed_int ? (double)nv.si : (nv.is_unsigned_int ? (double)nv.ui : nv.d);
                 double sc = nearbyint(dv * 10000.0);
                 if (!std::isfinite(sc) || sc < -9223372036854775808.0 || sc >= 9223372036854775808.0) return fail_overflow();
                 int64_t o = (int64_t)sc;
-                memcpy(pDst, &o, 8);
+                memcpy(dst_buf, &o, 8);
             } else { /* DBTYPE_BOOL */
                 bool nz = nv.is_signed_int ? (nv.si != 0) : (nv.is_unsigned_int ? (nv.ui != 0) : (nv.d != 0.0));
                 int16_t o = nz ? (int16_t)-1 : (int16_t)0;
-                memcpy(pDst, &o, 2);
+                memcpy(dst_buf, &o, 2);
             }
             if (pcbDstLength) *pcbDstLength = dsz;
             if (pdbsDstStatus) *pdbsDstStatus = 0;
@@ -8106,11 +8103,11 @@ class SourcesRowsetObj final : public tt::Com<SourcesRowsetObj, IRowset_> {
                 const char16_t *name; ULONG_PTR ord; DWORD flags; ULONG_PTR size; WORD type; BYTE prec; BYTE scale;
             } kCols[6] = {
                 { nullptr,                0, 0x00000011u /* FIXED|BOOKMARK */, 4,   19  /* UI4 */,  10,  255 },
-                { u"SOURCES_NAME",        1, 0x00000028u /* MAYBENULL|WU */,   128, 130 /* WSTR */, 255, 255 },
-                { u"SOURCES_PARSENAME",   2, 0x00000028u,                      128, 130 /* WSTR */, 255, 255 },
-                { u"SOURCES_DESCRIPTION", 3, 0x00000028u,                      128, 130 /* WSTR */, 255, 255 },
-                { u"SOURCES_TYPE",        4, 0x00000038u /* FIXED|MN|WU */,    2,   18  /* UI2 */,  5,   255 },
-                { u"SOURCES_ISPARENT",    5, 0x00000038u,                      2,   11  /* BOOL */, 255, 255 },
+                { u"SOURCES_NAME",        1, 0x00000048u /* MAYBENULL|WU */,   128, 130 /* WSTR */, 255, 255 },
+                { u"SOURCES_PARSENAME",   2, 0x00000048u,                      128, 130 /* WSTR */, 255, 255 },
+                { u"SOURCES_DESCRIPTION", 3, 0x00000048u,                      128, 130 /* WSTR */, 255, 255 },
+                { u"SOURCES_TYPE",        4, 0x00000058u /* FIXED|MN|WU */,    2,   18  /* UI2 */,  5,   255 },
+                { u"SOURCES_ISPARENT",    5, 0x00000058u,                      2,   11  /* BOOL */, 255, 255 },
             };
             size_t total_chars = 0;
             for (int i = 0; i < 6; i++)
@@ -12228,9 +12225,22 @@ class SpTTSEngineSiteObj final : public tt::Com<SpTTSEngineSiteObj, ISpTTSEngine
     LONG rate_ = 0;
     USHORT volume_ = 100;
     ComBox<ISpStreamFormat_> stream_;
+    std::shared_ptr<int> cancel_;
+    DWORD in_rate_ = 22050;
+    DWORD out_rate_ = 22050;
+    DWORD in_bps_ = 44100;
+    bool resample_pcm16_ = false;
+    bool pace_audio_ = false;
+    double src_pos_ = 0.0;
+    int64_t total_in_samples_ = 0;
+    int16_t last_sample_ = 0;
 public:
-    SpTTSEngineSiteObj(LONG rate, USHORT vol, ComBox<ISpStreamFormat_> stm)
-        : rate_(rate), volume_(vol), stream_(std::move(stm)) {}
+    SpTTSEngineSiteObj(LONG rate, USHORT vol, ComBox<ISpStreamFormat_> stm,
+                       std::shared_ptr<int> cancel, DWORD in_rate, DWORD out_rate,
+                       DWORD in_bps, bool resample_pcm16, bool pace_audio)
+        : rate_(rate), volume_(vol), stream_(std::move(stm)), cancel_(std::move(cancel)),
+          in_rate_(in_rate ? in_rate : 22050), out_rate_(out_rate ? out_rate : 22050),
+          in_bps_(in_bps ? in_bps : 44100), resample_pcm16_(resample_pcm16), pace_audio_(pace_audio) {}
     ~SpTTSEngineSiteObj() { pthread_mutex_destroy(&mu_); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -12252,6 +12262,8 @@ public:
     }
     DWORD WINAPI GetActions() override
     {
+        if (cancel_ && __atomic_load_n(cancel_.get(), __ATOMIC_ACQUIRE))
+            return 2u; /* SPVES_ABORT */
         pthread_mutex_lock(&mu_);
         DWORD a = actions_;
         pthread_mutex_unlock(&mu_);
@@ -12261,11 +12273,58 @@ public:
     {
         if (written && !tt_mem_writable(written, sizeof(ULONG))) return E_POINTER;
         if (cb > 0 && (!buf || !tt_mem_readable(buf, cb))) return E_INVALIDARG;
+        if (cancel_ && __atomic_load_n(cancel_.get(), __ATOMIC_ACQUIRE)) {
+            if (written) *written = 0;
+            return S_OK;
+        }
         if (stream_ && stream_->ptr) {
+            if (resample_pcm16_ && cb >= 2) {
+                const int16_t *in = (const int16_t *)buf;
+                int64_t n_in = (int64_t)(cb / 2);
+                double step = (double)in_rate_ / (double)out_rate_;
+                std::vector<int16_t> out_pcm;
+                out_pcm.reserve((size_t)((double)n_in / step) + 4);
+                int64_t base = total_in_samples_;
+                int64_t end_idx = base + n_in;
+                while (src_pos_ + 1.0 <= (double)end_idx) {
+                    int64_t idx = (int64_t)floor(src_pos_);
+                    double frac = src_pos_ - (double)idx;
+                    int16_t s0 = (idx < base) ? last_sample_ : in[idx - base];
+                    int64_t idx1 = idx + 1;
+                    int16_t s1 = (idx1 < end_idx) ? ((idx1 < base) ? last_sample_ : in[idx1 - base]) : s0;
+                    double v = (double)s0 + ((double)s1 - (double)s0) * frac;
+                    int iv = (int)lround(v);
+                    if (iv < -32768) iv = -32768;
+                    if (iv > 32767) iv = 32767;
+                    out_pcm.push_back((int16_t)iv);
+                    src_pos_ += step;
+                }
+                last_sample_ = in[n_in - 1];
+                total_in_samples_ = end_idx;
+                if (!out_pcm.empty()) {
+                    ULONG w = 0;
+                    HRESULT hr = stream_->ptr->Write(out_pcm.data(), (ULONG)(out_pcm.size() * sizeof(int16_t)), &w);
+                    if (hr < 0) { if (written) *written = 0; return hr; }
+                }
+                if (written) *written = cb;
+                return S_OK;
+            }
             ULONG w = 0;
             HRESULT hr = stream_->ptr->Write(buf, cb, &w);
             if (written) *written = w;
             return hr;
+        }
+        if (pace_audio_ && cb > 0 && in_bps_ > 0) {
+            uint64_t ms = ((uint64_t)cb * 1000ull) / (uint64_t)in_bps_;
+            if (ms > 10000ull) ms = 10000ull;
+            uint64_t slept = 0;
+            while (slept < ms) {
+                if (cancel_ && __atomic_load_n(cancel_.get(), __ATOMIC_ACQUIRE)) break;
+                uint64_t step_ms = (ms - slept > 10ull) ? 10ull : (ms - slept);
+                struct timespec ts{ (time_t)(step_ms / 1000ull), (long)((step_ms % 1000ull) * 1000000ull) };
+                nanosleep(&ts, nullptr);
+                slept += step_ms;
+            }
         }
         if (written) *written = cb;
         return S_OK;
@@ -12336,7 +12395,7 @@ static void sp_apply_prosody_rate(const std::u16string &val, SPVSTATE_ *st)
     double mult = pct ? (1.0 + num / 100.0) : num;
     if (!pct && num < 0.0) return; /* negative absolute rates ignored */
     if (mult <= 0.01) { st->RateAdj = -10; return; }
-    st->RateAdj = (LONG)lround(std::clamp(10.0 * log(mult) / log(3.0), -10.0, 10.0));
+    st->RateAdj = (LONG)lround(std::clamp(10.0 * log(mult) / log(3.0), -1000000.0, 1000000.0));
 }
 
 static void sp_apply_prosody_volume(const std::u16string &val, SPVSTATE_ *st)
@@ -12385,7 +12444,7 @@ static void sp_apply_prosody_pitch(const std::u16string &val, SPVSTATE_ *st)
         double mult = 1.0 + num / 100.0;
         if (mult <= 0.01) { st->PitchAdj.MiddleAdj = -10; return; }
         double adj = (double)st->PitchAdj.MiddleAdj + 24.0 * log2(mult);
-        st->PitchAdj.MiddleAdj = (LONG)lround(std::clamp(adj, -10.0, 10.0));
+        st->PitchAdj.MiddleAdj = (LONG)lround(std::clamp(adj, -1000000.0, 1000000.0));
     }
 }
 
@@ -12570,18 +12629,171 @@ static HRESULT sp_parse_ssml_or_text(const std::u16string &src, DWORD dwFlags, S
 
 class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv_ = PTHREAD_COND_INITIALIZER;
     LONG rate_ = 0;
     USHORT volume_ = 100;
     DWORD priority_ = 0;
     DWORD alert_boundary_ = 0;
     ULONG sync_timeout_ = 10000;
-    ULONG stream_num_ = 0;
+    ULONG cur_stream_ = 0;
+    ULONG last_queued_ = 0;
+    DWORD running_state_ = 1; /* SPRS_DONE */
+    HRESULT last_hr_ = S_OK;
+    bool speaking_ = false;
+    bool worker_valid_ = false;
+    bool joining_ = false;
+    pthread_t worker_{};
+    std::shared_ptr<int> cur_cancel_;
+    void *mta_cookie_ = nullptr;
+    bool mta_inited_ = false;
     ULONGLONG interest_ = 0;
     ULONGLONG queued_interest_ = 0;
     VARIANT_BOOL allow_fmt_chg_ = VARIANT_TRUE;
     ComBox<ISpObjectToken_> voice_tok_;
     ComBox<ISpObjectToken_> out_tok_;
     ComBox<ISpStreamFormat_> out_stream_;
+
+    struct SpeakJob {
+        SpVoiceObj *self = nullptr;
+        std::u16string text;
+        SpParsedFrags parsed;
+        DWORD dwFlags = 0;
+        LONG rate = 0;
+        USHORT vol = 100;
+        ULONG stream_num = 1;
+        ComBox<ISpObjectToken_> tok;
+        ComBox<ISpStreamFormat_> stm;
+        std::shared_ptr<int> cancel;
+    };
+
+    void ensure_mta()
+    {
+        pthread_mutex_lock(&mu_);
+        bool need = !mta_inited_;
+        if (need) mta_inited_ = true;
+        pthread_mutex_unlock(&mu_);
+        if (!need) return;
+        using fn_inc = HRESULT (WINAPI *)(void **);
+        auto inc = lookup_fn<fn_inc>("ole32", "CoIncrementMTAUsage");
+        if (inc) {
+            void *cookie = nullptr;
+            if (inc(&cookie) >= 0) {
+                pthread_mutex_lock(&mu_);
+                mta_cookie_ = cookie;
+                pthread_mutex_unlock(&mu_);
+            }
+        }
+    }
+
+    void wait_and_join_worker(bool abort_first)
+    {
+        pthread_mutex_lock(&mu_);
+        if (abort_first && cur_cancel_)
+            __atomic_store_n(cur_cancel_.get(), 1, __ATOMIC_RELEASE);
+        while (joining_)
+            pthread_cond_wait(&cv_, &mu_);
+        if (!worker_valid_) {
+            pthread_mutex_unlock(&mu_);
+            return;
+        }
+        pthread_t t = worker_;
+        worker_valid_ = false;
+        joining_ = true;
+        pthread_mutex_unlock(&mu_);
+        pthread_join(t, nullptr);
+        pthread_mutex_lock(&mu_);
+        joining_ = false;
+        pthread_cond_broadcast(&cv_);
+        pthread_mutex_unlock(&mu_);
+    }
+
+    static HRESULT execute_speak_job(SpeakJob *job)
+    {
+        static constexpr DWORD SPF_NLP_MASK_ = 1u << 6;
+        HRESULT hr = S_OK;
+        if (job->tok && job->tok->ptr) {
+            ISpTTSEngine_ *eng = nullptr;
+            if (job->tok->ptr->CreateInstance(nullptr, 0x17u, IID_ISpTTSEngine_, (void **)&eng) >= 0 && eng) {
+                WAVEFORMATEX_ wfx = default_pcm_wfx();
+                GUID fmt = SPDFID_WaveFormatEx_;
+                using fn_cotaskfree = void (WINAPI *)(void *);
+                auto co_free = lookup_fn<fn_cotaskfree>("ole32", "CoTaskMemFree");
+
+                WAVEFORMATEX_ out_wfx = wfx;
+                bool have_out_wfx = false;
+                if (job->stm && job->stm->ptr) {
+                    GUID ofmt{};
+                    WAVEFORMATEX_ *ow = nullptr;
+                    if (job->stm->ptr->GetFormat(&ofmt, &ow) >= 0 && ow) {
+                        if (tt_mem_readable(ow, sizeof(WAVEFORMATEX_))) {
+                            out_wfx = *ow;
+                            have_out_wfx = true;
+                        }
+                        if (co_free) co_free(ow); else tt_heap_free(ow);
+                    }
+                }
+                GUID eng_fmt = fmt;
+                WAVEFORMATEX_ *ew = nullptr;
+                const WAVEFORMATEX_ *target_wfx = have_out_wfx ? &out_wfx : &wfx;
+                if (eng->GetOutputFormat(&fmt, target_wfx, &eng_fmt, &ew) >= 0 && ew) {
+                    if (tt_mem_readable(ew, sizeof(WAVEFORMATEX_))) {
+                        wfx = *ew;
+                        fmt = eng_fmt;
+                    }
+                    if (co_free) co_free(ew); else tt_heap_free(ew);
+                }
+                bool resample = have_out_wfx &&
+                                wfx.wFormatTag == 1 && out_wfx.wFormatTag == 1 &&
+                                wfx.nChannels == 1 && out_wfx.nChannels == 1 &&
+                                wfx.wBitsPerSample == 16 && out_wfx.wBitsPerSample == 16 &&
+                                wfx.nSamplesPerSec != out_wfx.nSamplesPerSec &&
+                                wfx.nSamplesPerSec > 0 && out_wfx.nSamplesPerSec > 0;
+                bool pace = !(job->stm && job->stm->ptr);
+                auto *site = new (std::nothrow) SpTTSEngineSiteObj(
+                    job->rate, job->vol, job->stm, job->cancel,
+                    wfx.nSamplesPerSec, out_wfx.nSamplesPerSec, wfx.nAvgBytesPerSec,
+                    resample, pace);
+                if (site) {
+                    if (!job->parsed.frags.empty()) {
+                        hr = eng->Speak(job->dwFlags & SPF_NLP_MASK_, fmt, &wfx, &job->parsed.frags[0],
+                                        static_cast<ISpTTSEngineSite_ *>(site));
+                    }
+                    site->Release();
+                } else {
+                    hr = E_OUTOFMEMORY;
+                }
+                eng->Release();
+            }
+        }
+        return hr;
+    }
+
+    static void *async_worker_proc(void *arg)
+    {
+        auto *job = static_cast<SpeakJob *>(arg);
+        SpVoiceObj *self = job->self;
+        using fn_coinit = HRESULT (WINAPI *)(void *, DWORD);
+        using fn_couninit = void (WINAPI *)(void);
+        auto co_init = lookup_fn<fn_coinit>("ole32", "CoInitializeEx");
+        auto co_uninit = lookup_fn<fn_couninit>("ole32", "CoUninitialize");
+        bool did_co = (co_init && co_init(nullptr, 0 /* COINIT_MULTITHREADED */) >= 0);
+
+        HRESULT hr = execute_speak_job(job);
+        ULONG sn = job->stream_num;
+        delete job; /* release ComBox refs off-lock */
+
+        pthread_mutex_lock(&self->mu_);
+        self->cur_stream_ = sn;
+        self->last_hr_ = hr;
+        self->running_state_ = 1; /* SPRS_DONE */
+        self->speaking_ = false;
+        self->cur_cancel_.reset();
+        pthread_cond_broadcast(&self->cv_);
+        pthread_mutex_unlock(&self->mu_);
+
+        if (did_co && co_uninit) co_uninit();
+        return nullptr;
+    }
 
     class SpeechVoiceTearOff final : public ISpeechVoice_ {
         SpVoiceObj *p_;
@@ -12906,7 +13118,18 @@ class SpVoiceObj final : public tt::Com<SpVoiceObj, ISpVoice_> {
     SpeechVoiceTearOff disp_{ this };
     ConnPtContainerTearOff cpc_{ this };
 public:
-    ~SpVoiceObj() { pthread_mutex_destroy(&mu_); }
+    ~SpVoiceObj()
+    {
+        wait_and_join_worker(true);
+        if (mta_cookie_) {
+            using fn_dec = HRESULT (WINAPI *)(void *);
+            auto dec = lookup_fn<fn_dec>("ole32", "CoDecrementMTAUsage");
+            if (dec) dec(mta_cookie_);
+            mta_cookie_ = nullptr;
+        }
+        pthread_cond_destroy(&cv_);
+        pthread_mutex_destroy(&mu_);
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -12950,22 +13173,34 @@ public:
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }
-    HRESULT WINAPI SetOutput(IUnknown *unk, BOOL) override
+    HRESULT WINAPI SetOutput(IUnknown *unk, BOOL allow_fmt_changes) override
     {
+        ensure_mta();
         if (unk && !probe_com_ptr(unk)) return E_INVALIDARG;
         ComBox<ISpObjectToken_> ntok, otok;
         ComBox<ISpStreamFormat_> nstm, ostm;
+        HRESULT ok_hr = S_OK;
         if (unk) {
             ISpObjectToken_ *t = nullptr;
+            ISpAudio_ *aud = nullptr;
             ISpStreamFormat_ *s = nullptr;
-            if (unk->QueryInterface(IID_ISpObjectToken_, (void **)&t) >= 0 && t) ntok = adopt_com(t);
-            else if (unk->QueryInterface(IID_ISpStreamFormat_, (void **)&s) >= 0 && s) nstm = adopt_com(s);
+            if (unk->QueryInterface(IID_ISpAudio_, (void **)&aud) >= 0 && aud) {
+                nstm = adopt_com(static_cast<ISpStreamFormat_ *>(aud));
+                if (allow_fmt_changes) ok_hr = S_FALSE;
+            } else if (unk->QueryInterface(IID_ISpObjectToken_, (void **)&t) >= 0 && t) {
+                ntok = adopt_com(t);
+            } else if (unk->QueryInterface(IID_ISpStreamFormat_, (void **)&s) >= 0 && s) {
+                nstm = adopt_com(s);
+            } else {
+                return E_INVALIDARG;
+            }
         }
         pthread_mutex_lock(&mu_);
         otok = std::move(out_tok_); ostm = std::move(out_stream_);
         out_tok_ = std::move(ntok); out_stream_ = std::move(nstm);
+        allow_fmt_chg_ = allow_fmt_changes ? VARIANT_TRUE : VARIANT_FALSE;
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return ok_hr;
     }
     HRESULT WINAPI GetOutputObjectToken(ISpObjectToken_ **tok) override
     {
@@ -12987,6 +13222,7 @@ public:
     HRESULT WINAPI Resume() override { return S_OK; }
     HRESULT WINAPI SetVoice(ISpObjectToken_ *tok) override
     {
+        ensure_mta();
         if (tok && !probe_com_ptr(tok)) return E_INVALIDARG;
         if (tok) tok->AddRef();
         ComBox<ISpObjectToken_> nb = adopt_com(tok), old;
@@ -13030,47 +13266,71 @@ public:
         std::u16string s;
         if (!safe_read_wstr(pwcs, &s, true)) return E_INVALIDARG;
         if (num && !tt_mem_writable(num, sizeof(ULONG))) return E_POINTER;
+        static constexpr DWORD SPF_ASYNC_            = 1u << 0;
         static constexpr DWORD SPF_PURGEBEFORESPEAK_ = 1u << 1;
-        static constexpr DWORD SPF_NLP_MASK_         = 1u << 6;
+        ensure_mta();
         if (!pwcs) {
             if (dwFlags & SPF_PURGEBEFORESPEAK_) {
-                pthread_mutex_lock(&mu_); ULONG n = ++stream_num_; pthread_mutex_unlock(&mu_);
-                if (num) *num = n;
+                wait_and_join_worker(true);
                 return S_OK;
             }
             return E_INVALIDARG;
         }
-        SpParsedFrags parsed;
-        HRESULT hr = sp_parse_ssml_or_text(s, dwFlags, &parsed);
-        if (hr < 0) return hr;
+        auto *job = new (std::nothrow) SpeakJob();
+        if (!job) return E_OUTOFMEMORY;
+        job->self = this;
+        job->text = std::move(s);
+        job->dwFlags = dwFlags;
+        HRESULT hr = sp_parse_ssml_or_text(job->text, dwFlags, &job->parsed);
+        if (hr < 0) { delete job; return hr; }
+
+        wait_and_join_worker((dwFlags & SPF_PURGEBEFORESPEAK_) != 0);
+
         ISpObjectToken_ *tok = nullptr;
         GetVoice(&tok);
-        LONG rate = 0; USHORT vol = 100; ComBox<ISpStreamFormat_> stm;
+        job->tok = adopt_com(tok);
+        job->cancel = std::make_shared<int>(0);
+
         pthread_mutex_lock(&mu_);
-        rate = rate_;
-        vol = volume_;
-        stm = out_stream_;
-        ULONG n = ++stream_num_;
-        pthread_mutex_unlock(&mu_);
-        if (tok) {
-            ISpTTSEngine_ *eng = nullptr;
-            if (tok->CreateInstance(nullptr, 0x17u, IID_ISpTTSEngine_, (void **)&eng) >= 0 && eng) {
-                WAVEFORMATEX_ wfx = default_pcm_wfx();
-                GUID fmt = SPDFID_WaveFormatEx_;
-                auto *site = new (std::nothrow) SpTTSEngineSiteObj(rate, vol, stm);
-                if (site) {
-                    if (!parsed.frags.empty()) {
-                        hr = eng->Speak(dwFlags & SPF_NLP_MASK_, fmt, &wfx, &parsed.frags[0],
-                                        static_cast<ISpTTSEngineSite_ *>(site));
-                    }
-                    site->Release();
-                } else {
-                    hr = E_OUTOFMEMORY;
-                }
-                eng->Release();
+        job->rate = rate_;
+        job->vol = volume_;
+        job->stm = out_stream_;
+        ULONG n = speaking_ ? ++last_queued_ : (last_queued_ = 1);
+        job->stream_num = n;
+        speaking_ = true;
+        running_state_ = 2; /* SPRS_IS_SPEAKING */
+        cur_cancel_ = job->cancel;
+        if (dwFlags & SPF_ASYNC_) {
+            pthread_t t{};
+            int rc = pthread_create(&t, nullptr, async_worker_proc, job);
+            if (rc == 0) {
+                worker_ = t;
+                worker_valid_ = true;
+                pthread_mutex_unlock(&mu_);
+                if (num) *num = n;
+                return S_OK;
             }
-            tok->Release();
+            speaking_ = false;
+            running_state_ = 1;
+            cur_cancel_.reset();
+            pthread_mutex_unlock(&mu_);
+            delete job;
+            return E_OUTOFMEMORY;
         }
+        pthread_mutex_unlock(&mu_);
+
+        hr = execute_speak_job(job);
+        delete job;
+
+        pthread_mutex_lock(&mu_);
+        cur_stream_ = n;
+        last_hr_ = hr;
+        running_state_ = 1; /* SPRS_DONE */
+        speaking_ = false;
+        cur_cancel_.reset();
+        pthread_cond_broadcast(&cv_);
+        pthread_mutex_unlock(&mu_);
+
         if (hr < 0) return hr;
         if (num) *num = n;
         return S_OK;
@@ -13079,7 +13339,7 @@ public:
     {
         if (s && !probe_com_ptr(s)) return E_INVALIDARG;
         if (num && !tt_mem_writable(num, sizeof(ULONG))) return E_POINTER;
-        pthread_mutex_lock(&mu_); ULONG n = ++stream_num_; pthread_mutex_unlock(&mu_);
+        pthread_mutex_lock(&mu_); ULONG n = ++last_queued_; cur_stream_ = n; pthread_mutex_unlock(&mu_);
         if (num) *num = n;
         return S_OK;
     }
@@ -13091,9 +13351,10 @@ public:
         if (st) {
             memset(st, 0, sizeof(*st));
             pthread_mutex_lock(&mu_);
-            st->ulCurrentStream = stream_num_;
-            st->ulLastStreamQueued = stream_num_;
-            st->dwRunningState = 1; /* SPRS_DONE */
+            st->ulCurrentStream = cur_stream_;
+            st->ulLastStreamQueued = last_queued_;
+            st->dwRunningState = running_state_;
+            st->hrLastResult = last_hr_;
             pthread_mutex_unlock(&mu_);
         }
         return S_OK;
@@ -13109,11 +13370,31 @@ public:
     HRESULT WINAPI GetPriority(DWORD *p) override { if (!p || !tt_mem_writable(p, sizeof(DWORD))) return E_POINTER; pthread_mutex_lock(&mu_); *p = priority_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI SetAlertBoundary(DWORD b) override { pthread_mutex_lock(&mu_); alert_boundary_ = b; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI GetAlertBoundary(DWORD *b) override { if (!b || !tt_mem_writable(b, sizeof(DWORD))) return E_POINTER; pthread_mutex_lock(&mu_); *b = alert_boundary_; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI SetRate(LONG r) override { pthread_mutex_lock(&mu_); rate_ = std::max<LONG>(-10, std::min<LONG>(10, r)); pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI SetRate(LONG r) override { pthread_mutex_lock(&mu_); rate_ = r; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI GetRate(LONG *r) override { if (!r || !tt_mem_writable(r, sizeof(LONG))) return E_POINTER; pthread_mutex_lock(&mu_); *r = rate_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI SetVolume(USHORT v) override { if (v > 100) return E_INVALIDARG; pthread_mutex_lock(&mu_); volume_ = v; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI GetVolume(USHORT *v) override { if (!v || !tt_mem_writable(v, sizeof(USHORT))) return E_POINTER; pthread_mutex_lock(&mu_); *v = volume_; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI WaitUntilDone(ULONG) override { return S_OK; }
+    HRESULT WINAPI WaitUntilDone(ULONG msTimeout) override
+    {
+        pthread_mutex_lock(&mu_);
+        if (msTimeout == 0xFFFFFFFFu) {
+            while (speaking_) pthread_cond_wait(&cv_, &mu_);
+        } else if (speaking_) {
+            struct timespec ts{};
+            clock_gettime(CLOCK_REALTIME, &ts);
+            uint64_t add_ns = (uint64_t)msTimeout * 1000000ull;
+            uint64_t tot_ns = (uint64_t)ts.tv_nsec + add_ns;
+            ts.tv_sec += (time_t)(tot_ns / 1000000000ull);
+            ts.tv_nsec = (long)(tot_ns % 1000000000ull);
+            while (speaking_) {
+                int rc = pthread_cond_timedwait(&cv_, &mu_, &ts);
+                if (rc == ETIMEDOUT) break;
+            }
+        }
+        bool still = speaking_;
+        pthread_mutex_unlock(&mu_);
+        return still ? S_FALSE : S_OK;
+    }
     HRESULT WINAPI SetSyncSpeakTimeout(ULONG t) override { pthread_mutex_lock(&mu_); sync_timeout_ = t; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI GetSyncSpeakTimeout(ULONG *t) override { if (!t || !tt_mem_writable(t, sizeof(ULONG))) return E_POINTER; pthread_mutex_lock(&mu_); *t = sync_timeout_; pthread_mutex_unlock(&mu_); return S_OK; }
     HANDLE  WINAPI SpeakCompleteEvent() override { return nullptr; }
