@@ -6025,7 +6025,7 @@ enum JsBuiltinId {
     JSB_ARR_SLICE, JSB_ARR_SPLICE, JSB_ARR_CONCAT, JSB_ARR_REVERSE, JSB_ARR_SORT, JSB_ARR_INDEXOF, JSB_ARR_LASTINDEXOF,
     JSB_STR_CHARAT, JSB_STR_CHARCODEAT, JSB_STR_INDEXOF, JSB_STR_LASTINDEXOF, JSB_STR_SUBSTRING, JSB_STR_SUBSTR,
     JSB_STR_SLICE, JSB_STR_SPLIT, JSB_STR_TOLOWER, JSB_STR_TOUPPER, JSB_STR_TRIM, JSB_STR_CONCAT,
-    JSB_STR_TOSTRING, JSB_STR_VALUEOF, JSB_STR_FROMCHARCODE, JSB_STR_REPLACE,
+    JSB_STR_TOSTRING, JSB_STR_VALUEOF, JSB_STR_FROMCHARCODE, JSB_STR_REPLACE, JSB_STR_LOCALECOMPARE,
     JSB_NUM_TOSTRING, JSB_NUM_VALUEOF, JSB_NUM_TOFIXED,
     JSB_BOOL_TOSTRING, JSB_BOOL_VALUEOF,
     JSB_ERR_TOSTRING,
@@ -6584,7 +6584,19 @@ public:
                 }
                 ScriptFlow flow;
                 ScriptCallerGuard caller_guard(true, pspCaller);
+                bool prev_resume = false;
+                if (state_) {
+                    pthread_mutex_lock(&state_->mu);
+                    prev_resume = state_->on_error_resume_next;
+                    state_->on_error_resume_next = false;
+                    pthread_mutex_unlock(&state_->mu);
+                }
                 hr = script_eval_block_flow(frame, state_, body, is_expr, pvarRes, &flow, 0);
+                if (state_) {
+                    pthread_mutex_lock(&state_->mu);
+                    state_->on_error_resume_next = prev_resume;
+                    pthread_mutex_unlock(&state_->mu);
+                }
                 if (SUCCEEDED(hr)) {
                     if (flow.kind == ScriptFlow::RETURN) {
                         if (pvarRes) { tt_VariantClear(pvarRes); tt_VariantCopy(pvarRes, &flow.val); }
@@ -8565,7 +8577,8 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
     case JSB_STR_CONCAT:
     case JSB_STR_TOSTRING:
     case JSB_STR_VALUEOF:
-    case JSB_STR_REPLACE: {
+    case JSB_STR_REPLACE:
+    case JSB_STR_LOCALECOMPARE: {
         if (!out) return S_OK;
         std::u16string s = this_val ? script_to_string(*this_val, false) : u"";
         if (bid == JSB_STR_TOSTRING || bid == JSB_STR_VALUEOF) { out->vt = VT_BSTR; out->bstrVal = alloc_bstr(s); return S_OK; }
@@ -8672,6 +8685,12 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             size_t f = s.find(pat);
             if (f != std::u16string::npos) s.replace(f, pat.size(), rep);
             out->vt = VT_BSTR; out->bstrVal = alloc_bstr(s); return S_OK;
+        }
+        if (bid == JSB_STR_LOCALECOMPARE) {
+            std::u16string b = args.empty() ? u"undefined" : arg_str(0);
+            out->vt = VT_I4;
+            out->lVal = (s < b) ? -1 : (s > b) ? 1 : 0;
+            return S_OK;
         }
         return S_OK;
     }
@@ -10123,9 +10142,16 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
         size_t pos = std::u16string::npos;
         for (size_t i = 0; i < t.size(); i++) {
             if (script_scan_step(t, i, par, brk, brc, q, true)) continue;
-            if (t[i] == '&' && i > 0) {
-                /* Skip &H... / &O... / &0..7 literals when preceded by operator or start */
-                if (!script_is_unary_ctx(t, i, true)) pos = i;
+            if (t[i] == '&' && i > 0 && i + 1 < t.size()) {
+                /* Skip &H... / &O... prefix AND trailing & Long type suffix (e.g. &h86664004&) */
+                size_t nxt = i + 1;
+                while (nxt < t.size() && (t[nxt] == ' ' || t[nxt] == '\t')) nxt++;
+                if (nxt < t.size() && !script_is_unary_ctx(t, i, true)) {
+                    char16_t nc = t[nxt];
+                    if (nc == '"' || nc == '(' || nc == '+' || nc == '-' || nc == '&' ||
+                        script_is_ident_start(nc) || (nc >= '0' && nc <= '9'))
+                        pos = i;
+                }
             }
         }
         if (pos != std::u16string::npos) {
@@ -12891,6 +12917,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         add_fn(str_proto, u"trim", JSB_STR_TRIM, fn_proto);
         add_fn(str_proto, u"concat", JSB_STR_CONCAT, fn_proto);
         add_fn(str_proto, u"replace", JSB_STR_REPLACE, fn_proto);
+        add_fn(str_proto, u"localeCompare", JSB_STR_LOCALECOMPARE, fn_proto);
         add_fn(str_proto, u"toString", JSB_STR_TOSTRING, fn_proto);
         add_fn(str_proto, u"valueOf", JSB_STR_VALUEOF, fn_proto);
 
@@ -13092,8 +13119,18 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         HRESULT hr = S_OK;
         if (gd) {
             ScriptCallerGuard caller_guard(false, nullptr);
+            bool prev_resume = false;
+            pthread_mutex_lock(&rt_->mu);
+            prev_resume = rt_->on_error_resume_next;
+            rt_->on_error_resume_next = false;
+            rt_->err_number = 0; rt_->err_source.clear(); rt_->err_desc.clear();
+            rt_->err_help.clear(); rt_->err_help_ctx = 0;
+            pthread_mutex_unlock(&rt_->mu);
             hr = script_eval_block(gd->ptr, rt_, c, (flags & 0x20u /* SCRIPTTEXT_ISEXPRESSION */) != 0,
                                    pvarResult, 0);
+            pthread_mutex_lock(&rt_->mu);
+            rt_->on_error_resume_next = prev_resume;
+            pthread_mutex_unlock(&rt_->mu);
         }
         if (site_ref) site_ref->ptr->OnLeaveScript();
         Release();
