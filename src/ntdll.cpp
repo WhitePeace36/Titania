@@ -263,9 +263,12 @@ bool wild_match(const std::u16string &mask, const std::string &name)
     int last_dot = -1;
     for (size_t i = 0; i < n; i++) if (wn[i] == u'.') last_dot = (int)i;
     /* O(N*M) iterative DP for Windows FsRtlIsNameInExpression DOS wildcards (*, ?, <, >, ") */
+    size_t last_non_gt = mask.size();
+    while (last_non_gt > 0 && mask[last_non_gt - 1] == u'>') last_non_gt--;
     std::vector<uint8_t> cur(n + 1, 0), nxt(n + 1, 0);
     cur[0] = 1;
-    for (char16_t mc : mask) {
+    for (size_t j = 0; j < mask.size(); j++) {
+        char16_t mc = mask[j];
         std::fill(nxt.begin(), nxt.end(), 0);
         if (mc == u'*') {
             bool seen = false;
@@ -278,7 +281,7 @@ bool wild_match(const std::u16string &mask, const std::string &name)
             for (size_t i = 0; i <= n; i++) {
                 if (cur[i]) seen = true;
                 if (seen) nxt[i] = 1;
-                if (i < n && wn[i] == u'.' && (int)i == last_dot && i + 1 < n) seen = false;
+                if (last_dot >= 0 && i == (size_t)(last_dot + 1)) seen = cur[i] != 0;
             }
         } else if (mc == u'?') {
             for (size_t i = 0; i < n; i++) if (cur[i]) nxt[i + 1] = 1;
@@ -287,8 +290,11 @@ bool wild_match(const std::u16string &mask, const std::string &name)
                 if (!cur[i]) continue;
                 if (i == n) nxt[n] = 1;
                 else if (wn[i] == u'.') {
-                    nxt[i] = 1;
-                    if ((int)i < last_dot) nxt[i + 1] = 1;
+                    if (j >= last_non_gt) {
+                        if (i + 1 == n) nxt[n] = 1;
+                    } else {
+                        nxt[i] = 1;
+                    }
                 } else {
                     nxt[i + 1] = 1;
                 }
