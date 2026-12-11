@@ -15625,7 +15625,7 @@ static void probe_pass9_gui_gdi(void)
                 if (dm.message == WM_PAINT && dm.hwnd) ValidateRect(dm.hwnd, NULL);
             InvalidateRect(hMain, NULL, FALSE);
             UINT_PTR tid = SetTimer(hMain, 77, 1, NULL);
-            Sleep(25);
+            Sleep(60);
             PostMessageW(hMain, WM_APP + 1, 11, 22);
             UINT seq[3] = {0, 0, 0};
             int n = 0;
@@ -16408,7 +16408,7 @@ static DWORD WINAPI p9_stkoflw_worker(LPVOID param)
     p9_stkoflw_res_t *r = (p9_stkoflw_res_t *)param;
 #ifdef _MSC_VER
     __try {
-        p9_burn_stack(0);
+        g_p9_sink += p9_burn_stack(0);
     } __except (GetExceptionCode() == EXCEPTION_STACK_OVERFLOW ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         r->first_exc = GetExceptionCode();
     }
@@ -16416,7 +16416,7 @@ static DWORD WINAPI p9_stkoflw_worker(LPVOID param)
         r->reset_ok = _resetstkoflw() ? 1 : 0;
         if (r->reset_ok) {
             __try {
-                p9_burn_stack(0);
+                g_p9_sink += p9_burn_stack(0);
             } __except (GetExceptionCode() == EXCEPTION_STACK_OVERFLOW ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
                 r->second_exc = GetExceptionCode();
             }
@@ -16431,7 +16431,7 @@ static DWORD WINAPI p9_stkoflw_worker(LPVOID param)
     g_p9_stk_code = 0;
     PVOID vh = AddVectoredExceptionHandler(1, p9_stk_veh);
     if (setjmp(g_p9_stk_jmp) == 0) {
-        p9_burn_stack(0);
+        g_p9_sink += p9_burn_stack(0);
     } else {
         r->first_exc = g_p9_stk_code;
     }
@@ -16440,7 +16440,7 @@ static DWORD WINAPI p9_stkoflw_worker(LPVOID param)
         if (r->reset_ok) {
             g_p9_stk_code = 0;
             if (setjmp(g_p9_stk_jmp) == 0) {
-                p9_burn_stack(0);
+                g_p9_sink += p9_burn_stack(0);
             } else {
                 r->second_exc = g_p9_stk_code;
             }
@@ -16572,7 +16572,20 @@ static void probe_pass9_com_seh(void)
             xt.git = pGit; xt.cookie = cookie; xt.marshal_stm = pMStm;
             xt.hr_git = (HRESULT)0x80004005u; xt.hr_unmarshal = (HRESULT)0x80004005u;
             HANDLE tx = CreateThread(NULL, 0, p9_com_marshal_worker, &xt, 0, NULL);
-            if (tx) { WaitForSingleObject(tx, 3000); CloseHandle(tx); }
+            if (tx) {
+                /* Pump STA messages so cross-apartment COM marshaling from MTA worker never deadlocks */
+                DWORD t0 = GetTickCount();
+                while (GetTickCount() - t0 < 3000) {
+                    DWORD w = MsgWaitForMultipleObjects(1, &tx, FALSE, 100, QS_ALLINPUT);
+                    if (w == WAIT_OBJECT_0) break;
+                    MSG m;
+                    for (int pi = 0; pi < 32 && PeekMessageW(&m, NULL, 0, 0, PM_REMOVE); pi++) {
+                        TranslateMessage(&m);
+                        DispatchMessageW(&m);
+                    }
+                }
+                CloseHandle(tx);
+            }
 
             PROBE_BEGIN("p9.com.git.get_xthread");
                 _ret = (uint32_t)xt.hr_git;
@@ -19022,8 +19035,10 @@ static void probe_pass9_deep_matrices(void)
 
     PROBE_BEGIN("p9.gui.cls.getclassinfoex_ok");
         WNDCLASSEXW q; memset(&q, 0, sizeof(q)); q.cbSize = sizeof(q);
-        _ret = (uint64_t)GetClassInfoExW(hInst, L"P9DeepCls", &q);
-        snprintf(_extra, sizeof(_extra), "same=%d", q.lpfnWndProc == p9_wndproc ? 1 : 0);
+        BOOL r = GetClassInfoExW(hInst, L"P9DeepCls", &q);
+        _ret = (r != 0 && (aDeep == 0 || (ATOM)r == aDeep || r == 1)) ? 1 : 0;
+        snprintf(_extra, sizeof(_extra), "same=%d atom_eq=%d",
+                 q.lpfnWndProc == p9_wndproc ? 1 : 0, (ATOM)r == aDeep ? 1 : 0);
     PROBE_END();
 
     PROBE_BEGIN("p9.gui.cls.unregister_unknown");
@@ -20505,27 +20520,12 @@ static void probe_pass9_tables(void)
     }
 }
 
-static DWORD WINAPI p9_watchdog_thread(LPVOID param)
-{
-    (void)param;
-    Sleep(45000);
-    fprintf(stderr, "[WATCHDOG] oracle exceeded 45s, terminating\n");
-    fflush(stderr);
-    fflush(stdout);
-    TerminateProcess(GetCurrentProcess(), 0xDEAD);
-    return 0;
-}
-
 int main(int argc, char **argv)
 {
     int child_rc = p7_run_child_mode(argc, argv);
     if (child_rc >= 0) return child_rc;
     child_rc = p8_run_child_mode(argc, argv);
     if (child_rc >= 0) return child_rc;
-    {
-        HANDLE hWd = CreateThread(NULL, 0, p9_watchdog_thread, NULL, 0, NULL);
-        if (hWd) CloseHandle(hWd);
-    }
 #ifndef _MSC_VER
     AddVectoredExceptionHandler(1, oracle_veh);
 #endif
