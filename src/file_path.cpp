@@ -410,6 +410,7 @@ static void full_path(const char *in, char *out, size_t n);
 static WINAPI BOOL u8_SetCurrentDirectory(LPCSTR p)
 {
     if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    char root[4] = {};
     if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && p[2] == '\0') {
         int drv = (p[0] >= 'a' ? p[0] - 'a' : p[0] - 'A');
         if (!drive_present(drv)) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
@@ -420,11 +421,12 @@ static WINAPI BOOL u8_SetCurrentDirectory(LPCSTR p)
         }
         char ev[4] = { '=', (char)('A' + drv), ':', 0 };
         if (char *ed = tt_env_get(ev)) {
-            BOOL ok = *ed ? u8_SetCurrentDirectory(ed) : FALSE;
+            bool bare_drive = ((ed[0] >= 'A' && ed[0] <= 'Z') || (ed[0] >= 'a' && ed[0] <= 'z')) && ed[1] == ':' && !ed[2];
+            BOOL ok = (*ed && !bare_drive) ? u8_SetCurrentDirectory(ed) : FALSE;
             free(ed);
             if (ok) return TRUE;
         }
-        char root[4] = { (char)('A' + drv), ':', '\\', 0 };
+        root[0] = (char)('A' + drv); root[1] = ':'; root[2] = '\\'; root[3] = 0;
         p = root;
     }
     char full[PATH_MAX * 2] = "";

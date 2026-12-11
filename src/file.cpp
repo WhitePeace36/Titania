@@ -144,7 +144,12 @@ DWORD tt_file_link_stat(tt_object *o, struct stat *st)
     return 0x400 | (dir ? 0x10 : 0);
 }
 
+static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc);
 HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags)
+{
+    return create_file_impl(wpath, acc, share, disp, flags, true);
+}
+static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc)
 {
     /* a DOS device name ("NUL", "C:\\dir\\nul", "CON", "COM1:", "CONIN$"; Windows 11 rules, rtl_path.cpp), the same
      * name GetFullPathName gives. (Bug: only bare "NUL" was known, so CreateFile("C:\\dir\\nul"), "CON" or "nul:"
@@ -186,7 +191,7 @@ HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD dis
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
     }
-    if (disp < 1 || disp > 5 || (disp == TRUNCATE_EXISTING && !(acc & GENERIC_WRITE))) {
+    if (disp < 1 || disp > 5 || (strict_trunc && disp == TRUNCATE_EXISTING && !(acc & GENERIC_WRITE))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
@@ -293,12 +298,12 @@ HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD dis
 
 /* CreateFile with SECURITY_ATTRIBUTES: the inherit flag, and a new file keeps the descriptor (an
  * existing one ignores it, as on Windows); an invalid descriptor fails before anything is made */
-static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f)
+static HANDLE create_file_sa(const char *n, DWORD a, DWORD s, const void *sa, DWORD d, DWORD f, bool strict_trunc = true)
 {
     if (sa && *(void *const *)((const BYTE *)sa + sizeof(void *))) {
         if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
     }
-    HANDLE h = create_file(n, a, s, d, f);
+    HANDLE h = create_file_impl(n, a, s, d, f, strict_trunc);
     if (h == INVALID_HANDLE_VALUE || !sa) return h;
     DWORD e = tt_get_last_error();
     if (tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
@@ -412,7 +417,7 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
     return h;
 }
 static WINAPI HANDLE tt_CreateFileA(LPCSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t) { (void)t; return create_file_sa(tt::AU(n, tt_file_cp()), a, s, sa, d, f); }
-static WINAPI HANDLE tt_CreateFileW(LPCWSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t) { (void)t; char *p = tt_w2u(n, -1); HANDLE h = create_file_sa(p, a, s, sa, d, f); free(p); return h; }
+static WINAPI HANDLE tt_CreateFileW(LPCWSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t) { (void)t; bool strict_trunc = !tt_code_is_titania(__builtin_return_address(0)); char *p = tt_w2u(n, -1); HANDLE h = create_file_sa(p, a, s, sa, d, f, strict_trunc); free(p); return h; }
 typedef struct { DWORD dwSize, dwFileAttributes, dwFileFlags, dwSecurityQosFlags; void *lpSecurityAttributes; HANDLE hTemplateFile; } CREATEFILE2_EXTENDED_PARAMETERS;
 static WINAPI HANDLE tt_CreateFile2(LPCWSTR n, DWORD a, DWORD s, DWORD d, CREATEFILE2_EXTENDED_PARAMETERS *ep)
 { char *p = tt_w2u(n, -1); HANDLE h = create_file_sa(p, a, s, ep ? ep->lpSecurityAttributes : NULL, d, ep ? ep->dwFileFlags : 0); free(p); return h; }
@@ -1400,7 +1405,7 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
     BOOL ok = TRUE;
     if (o && o->u.file.pipe && buf && tt_pipe_file_info(o.get(), cls, buf, size, &ok)) return ok;
     if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (cls == 8 || cls == 10 || cls == 11 || cls == 17) { /* FileFull/IdBothDirectory(Restart)Info */
+    if (cls == 10 || cls == 11 || cls == 14 || cls == 15) { /* FileFull/IdBothDirectory(Restart)Info */
         DWORD min_dir = (cls == 10 || cls == 11) ? 104u : 68u;
         if (size < min_dir) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
         if (!buf || !tt_mem_writable(buf, size)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
@@ -1410,7 +1415,7 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         if (!qdf) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
         struct { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; } io = {};
         int nt_cls = (cls == 10 || cls == 11) ? 37 : 2;
-        BOOLEAN restart = (cls == 11 || cls == 17) ? TRUE : FALSE;
+        BOOLEAN restart = (cls == 11 || cls == 15) ? TRUE : FALSE;
         NTSTATUS st = qdf(h, NULL, NULL, NULL, &io, buf, size, nt_cls, FALSE, NULL, restart);
         if (st) { tt_set_last_error(nt_error(st)); return FALSE; }
         return TRUE;

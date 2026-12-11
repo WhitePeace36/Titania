@@ -1895,14 +1895,6 @@ static void __attribute__((noinline, cold)) heap_user_info_erase(const void *p)
     pthread_mutex_unlock(&g_heap_meta_lock);
 }
 
-static void heap_user_info_set(HANDLE heap, const void *p, void *val, ULONG flags)
-{
-    pthread_mutex_lock(&g_heap_meta_lock);
-    g_heap_user_info[p] = { heap, val, flags };
-    __atomic_store_n(&g_heap_user_info_count, (uint32_t)g_heap_user_info.size(), __ATOMIC_RELEASE);
-    pthread_mutex_unlock(&g_heap_meta_lock);
-}
-
 static bool heap_user_info_get_val(const void *p, void **out_val, ULONG *out_flags)
 {
     if (__atomic_load_n(&g_heap_user_info_count, __ATOMIC_RELAXED) == 0) return false;
@@ -2055,6 +2047,8 @@ static WINAPI NTSTATUS tt_RtlSetHeapInformation(HANDLE h, ULONG cls, void *info,
     return 0;
 }
 
+static void *mem_lookup_moveable_handle(const void *ptr);
+
 static WINAPI BOOLEAN tt_RtlGetUserInfoHeap(HANDLE h, ULONG f, void *ptr, void **user_val, ULONG *user_flags)
 {
     NTSTATUS pst = 0;
@@ -2064,10 +2058,14 @@ static WINAPI BOOLEAN tt_RtlGetUserInfoHeap(HANDLE h, ULONG f, void *ptr, void *
         return FALSE;
     }
     heap_user_info_ info = {};
+    bool found = false;
     pthread_mutex_lock(&g_heap_meta_lock);
     auto it = g_heap_user_info.find(ptr);
-    if (it != g_heap_user_info.end()) info = it->second;
+    if (it != g_heap_user_info.end()) { info = it->second; found = true; }
     pthread_mutex_unlock(&g_heap_meta_lock);
+    if (!found && (!h || h == (HANDLE)process_heap())) {
+        if (void *mh = mem_lookup_moveable_handle(ptr)) { info.val = mh; info.flags = 0x200u; }
+    }
     if (user_val && !tt_probe_write_val(user_val, info.val, &pst)) return FALSE;
     if (user_flags && !tt_probe_write_val(user_flags, info.flags, &pst)) return FALSE;
     return TRUE;
@@ -2076,10 +2074,10 @@ static WINAPI BOOLEAN tt_RtlGetUserInfoHeap(HANDLE h, ULONG f, void *ptr, void *
 static WINAPI BOOLEAN tt_RtlSetUserValueHeap(HANDLE h, ULONG f, void *ptr, void *user_val)
 {
     if (!ptr || !tt_HeapValidate(h, f, ptr)) return FALSE;
+    void *mh = (!h || h == (HANDLE)process_heap()) ? mem_lookup_moveable_handle(ptr) : NULL;
     pthread_mutex_lock(&g_heap_meta_lock);
-    heap_user_info_ &ent = g_heap_user_info[ptr];
-    ent.heap = h;
-    ent.val = user_val;
+    auto ins = g_heap_user_info.emplace(ptr, heap_user_info_{ h, user_val, mh ? 0x200u : 0u });
+    if (!ins.second) { ins.first->second.heap = h; ins.first->second.val = user_val; }
     __atomic_store_n(&g_heap_user_info_count, (uint32_t)g_heap_user_info.size(), __ATOMIC_RELEASE);
     pthread_mutex_unlock(&g_heap_meta_lock);
     return TRUE;
@@ -2092,8 +2090,10 @@ static WINAPI BOOLEAN tt_RtlSetUserFlagsHeap(HANDLE h, ULONG f, void *ptr, ULONG
         return FALSE;
     }
     if (!ptr || !tt_HeapValidate(h, f, ptr)) return FALSE;
+    void *mh = (!h || h == (HANDLE)process_heap()) ? mem_lookup_moveable_handle(ptr) : NULL;
     pthread_mutex_lock(&g_heap_meta_lock);
-    heap_user_info_ &ent = g_heap_user_info[ptr];
+    auto ins = g_heap_user_info.emplace(ptr, heap_user_info_{ h, mh, mh ? 0x200u : 0u });
+    heap_user_info_ &ent = ins.first->second;
     ent.heap = h;
     ent.flags = (ent.flags & ~clear_flags) | set_flags;
     __atomic_store_n(&g_heap_user_info_count, (uint32_t)g_heap_user_info.size(), __ATOMIC_RELEASE);
@@ -2129,7 +2129,7 @@ struct mem_entry {
 static_assert(sizeof(mem_entry) == 2 * sizeof(void *), "handles rely on the entry layout");
 #define MEM_HANDLES ((size_t)0x10000)   /* as many as Windows has: the next LocalAlloc fails */
 static mem_entry *mem_entries, *mem_fresh, *mem_free_head, *mem_free_tail;   /* guarded by mem_handle_lock */
-alignas(16) static mem_entry mem_free_sentinel;
+alignas(32) static mem_entry mem_free_sentinels[2];   /* &mem_free_sentinels[1] has non-zero low 16 bits and bit 0 clear */
 static pthread_mutex_t mem_handle_lock = PTHREAD_MUTEX_INITIALIZER;
 static inline void mem_handles_enter(void) { tt_nosuspend_enter(); pthread_mutex_lock(&mem_handle_lock); }
 static inline void mem_handles_leave(void) { pthread_mutex_unlock(&mem_handle_lock); tt_nosuspend_leave(); }
@@ -2190,19 +2190,21 @@ static mem_entry *mem_hash_find(const void *p)
     return NULL;
 }
 static inline void *mem_handle_of(mem_entry *m) { return &m->ptr; }
+static void *mem_lookup_moveable_handle(const void *ptr)
+{
+    mem_handles_enter();
+    mem_entry *m = mem_hash_find(ptr);
+    void *h = (m && (m->flags & MEM_USED)) ? mem_handle_of(m) : NULL;
+    mem_handles_leave();
+    return h;
+}
 /* the block of an entry changes (NULL: none): every write of ptr goes through here */
 static inline void mem_set_ptr(mem_entry *m, void *p)
 {
     if (m->ptr == p) return;
-    if (m->ptr) {
-        mem_hash_remove(m);
-        heap_user_info_erase(m->ptr);
-    }
+    if (m->ptr) mem_hash_remove(m);
     m->ptr = p;
-    if (p) {
-        mem_hash_insert(m);
-        heap_user_info_set((HANDLE)process_heap(), p, mem_handle_of(m), 0x200u);
-    }
+    if (p) mem_hash_insert(m);
 }
 static mem_entry *mem_entry_new(void)
 {
@@ -2214,8 +2216,8 @@ static mem_entry *mem_entry_new(void)
     }
     mem_entry *m;
     if (mem_fresh < mem_entries + MEM_HANDLES) m = mem_fresh++;
-    else if ((m = mem_free_head) && m != &mem_free_sentinel) {
-        mem_free_head = (m->next_free == &mem_free_sentinel) ? NULL : m->next_free;
+    else if ((m = mem_free_head) && m != &mem_free_sentinels[1]) {
+        mem_free_head = (m->next_free == &mem_free_sentinels[1]) ? NULL : m->next_free;
         if (!mem_free_head) mem_free_tail = NULL;
     } else return NULL;
     m->next_free = NULL;
@@ -2225,7 +2227,7 @@ static mem_entry *mem_entry_new(void)
 static void mem_entry_release(mem_entry *m)
 {
     mem_set_ptr(m, NULL);
-    m->next_free = &mem_free_sentinel;   /* non-null 16B-aligned link: clears MEM_USED and satisfies GlobalFree entry->flags != 0 */
+    m->next_free = &mem_free_sentinels[1];   /* non-null aligned link: clears MEM_USED and guarantees non-zero low 16 bits */
     if (mem_free_tail) mem_free_tail->next_free = m; else mem_free_head = m;
     mem_free_tail = m;
 }

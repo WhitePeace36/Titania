@@ -903,10 +903,16 @@ static bool cow_fault_locked(void *addr)
     if (n->r.type != 0x40000 /* MEM_MAPPED */ && n->r.type != MEM_IMAGE) return false;
     uint8_t *page = (uint8_t *)((uintptr_t)addr & ~(uintptr_t)0xFFF);
     DWORD np = (n->r.prot & ~0xFFu) | (acc == 0x80 ? 0x40u : 0x04u);
-    uint8_t saved[4096];
-    memcpy(saved, page, sizeof saved);
-    if (mmap(page, 4096, win_to_prot(np), MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != page) return false;
-    memcpy(page, saved, sizeof saved);
+    bool already_private = (n->r.type == MEM_IMAGE) ||
+                           ((n->r.alloc_prot & 0xFF) == 0x08 || (n->r.alloc_prot & 0xFF) == 0x80);
+    if (already_private) {
+        if (mprotect(page, 4096, win_to_prot(np)) != 0) return false;
+    } else {
+        uint8_t saved[4096];
+        memcpy(saved, page, sizeof saved);
+        if (mmap(page, 4096, win_to_prot(np), MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != page) return false;
+        memcpy(page, saved, sizeof saved);
+    }
     region_set(page, 4096, np, 0, 64 /* COW_DIRTY */);
     return true;
 }
@@ -1835,13 +1841,39 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
             mem_lock_leave(); *err = ERROR_INVALID_PARAMETER; return NULL;
         }
         int k = n->r.type == 0x40000 /* MEM_MAPPED */ && !(type & MEM_RESET) ? rview_find(a) : -1;
-        bool cow_ro = n->r.type == 0x40000 && !(n->r.flags & 64);
         if (type & MEM_RESET) { madvise(a, size, MADV_DONTNEED); res = a; }
-        else if (mprotect(a, size, win_to_prot_cow(prot, cow_ro)) == 0) {
-            res = a;
-            if (k >= 0) rview_commit(k, a, size);
-            region_set(a, size, prot, MEM_COMMIT);   /* the range may span regions split earlier */
-            region_ensure_slack_locked();   /* refill the nodes a guard fault may need (as VirtualProtect) */
+        else {
+            struct slice_t { uint8_t *s; size_t sz; DWORD sp; DWORD old_p; bool old_cow_ro; };
+            std::vector<slice_t> slices;
+            uint8_t *end = a + size;
+            for (region_node *rn = n; rn && rn->r.base < end; rn = region_next(rn)) {
+                uint8_t *s = rn->r.base > a ? rn->r.base : a;
+                uint8_t *e = rn->r.base + rn->r.size < end ? rn->r.base + rn->r.size : end;
+                if (e <= s) continue;
+                bool dirty = (rn->r.flags & 64) != 0;
+                DWORD sp = prot;
+                if (rn->r.type == 0x40000 && dirty) {
+                    if ((sp & 0xFF) == 0x08) sp = (sp & ~0xFFu) | 0x04u;
+                    else if ((sp & 0xFF) == 0x80) sp = (sp & ~0xFFu) | 0x40u;
+                }
+                bool cow_ro = rn->r.type == 0x40000 && !dirty;
+                if (mprotect(s, (size_t)(e - s), win_to_prot_cow(sp, cow_ro)) != 0) {
+                    int err_save = errno;
+                    for (const auto &sl : slices)
+                        mprotect(sl.s, sl.sz, win_to_prot_cow(sl.old_p, sl.old_cow_ro));
+                    errno = err_save;
+                    slices.clear();
+                    res = NULL;
+                    break;
+                }
+                slices.push_back({ s, (size_t)(e - s), sp, rn->r.prot, cow_ro });
+                res = a;
+            }
+            if (res) {
+                if (k >= 0) rview_commit(k, a, size);
+                for (const auto &sl : slices) region_set(sl.s, sl.sz, sl.sp, MEM_COMMIT);
+                region_ensure_slack_locked();   /* refill the nodes a guard fault may need (as VirtualProtect) */
+            }
         }
     } else res = alloc_new_locked(addr ? (void *)((uintptr_t)addr & ~0xFFFFul) : NULL, size, type, prot, 0, 0, 0x10000);
     mem_lock_leave();
@@ -2409,32 +2441,61 @@ NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
         mem_lock_leave();
         return (NTSTATUS)0xC0000045;   /* STATUS_INVALID_PAGE_PROTECTION: no WRITECOPY on MEM_PRIVATE */
     }
-    DWORD eff_prot = prot;
-    if (n->r.type == MEM_IMAGE && !(n->r.flags & 64)) {
-        if ((eff_prot & 0xFF) == 0x04) eff_prot = (eff_prot & ~0xFFu) | 0x08u;
-        else if ((eff_prot & 0xFF) == 0x40) eff_prot = (eff_prot & ~0xFFu) | 0x80u;
-    }
-    if ((n->r.type == 0x40000 /* MEM_MAPPED */ || n->r.type == MEM_IMAGE) && mapped_prot_exceeds(n->r.alloc_prot, eff_prot)) {
+    if (n->r.type == 0x40000 /* MEM_MAPPED */ && mapped_prot_exceeds(n->r.alloc_prot, prot)) {
         mem_lock_leave();
         return (NTSTATUS)0xC000004E;   /* STATUS_SECTION_PROTECTION: exceeds view's maximum protection */
     }
-    if ((n->r.type == 0x40000 || n->r.type == MEM_IMAGE) && (n->r.flags & 64)) {
-        if ((eff_prot & 0xFF) == 0x08) eff_prot = (eff_prot & ~0xFFu) | 0x04u;
-        else if ((eff_prot & 0xFF) == 0x80) eff_prot = (eff_prot & ~0xFFu) | 0x40u;
-    }
     if (old) *old = n->r.prot;
     if (tt_debug && n->r.prot != 0x04 && n->r.prot != 0x08)
-        TT_TRACE("VirtualProtect(%p, %#zx, %#x): old %#x from region %p+%#zx state %#x type %#x\n", addr, size, eff_prot, n->r.prot, n->r.base, n->r.size, n->r.state, n->r.type);
-    /* under the lock: the table and the pages change together (a guard fault on another thread reads both) */
-    bool cow_ro = (n->r.type == 0x40000 || n->r.type == MEM_IMAGE) && !(n->r.flags & 64);
-    if (mprotect(a, len, win_to_prot_cow(eff_prot, cow_ro)) != 0) {
-        int e = errno;
-        mem_lock_leave();
-        if (e == EACCES) return (NTSTATUS)0xC000004E;
-        if (e == ENOMEM) return (NTSTATUS)0xC0000017;
-        return (NTSTATUS)0xC000000D;
+        TT_TRACE("VirtualProtect(%p, %#zx, %#x): old %#x from region %p+%#zx state %#x type %#x\n", addr, size, prot, n->r.prot, n->r.base, n->r.size, n->r.state, n->r.type);
+    /* under the lock: apply per sub-region so spanning COW-dirty + clean pages uses each slice's own flags */
+    auto slice_prot = [&](region_node *rn, bool *cow_ro_out) -> DWORD {
+        bool dirty = (rn->r.flags & 64) != 0;
+        DWORD sp = prot;
+        if (rn->r.type == MEM_IMAGE && !dirty) {
+            if ((sp & 0xFF) == 0x04) sp = (sp & ~0xFFu) | 0x08u;
+            else if ((sp & 0xFF) == 0x40) sp = (sp & ~0xFFu) | 0x80u;
+        } else if ((rn->r.type == 0x40000 || rn->r.type == MEM_IMAGE) && dirty) {
+            if ((sp & 0xFF) == 0x08) sp = (sp & ~0xFFu) | 0x04u;
+            else if ((sp & 0xFF) == 0x80) sp = (sp & ~0xFFu) | 0x40u;
+        }
+        *cow_ro_out = (rn->r.type == 0x40000 || rn->r.type == MEM_IMAGE) && !dirty;
+        return sp;
+    };
+    if (n->r.base + n->r.size >= a + len) {
+        bool cow_ro = false;
+        DWORD sp = slice_prot(n, &cow_ro);
+        if (mprotect(a, len, win_to_prot_cow(sp, cow_ro)) != 0) {
+            int e = errno;
+            mem_lock_leave();
+            if (e == EACCES) return (NTSTATUS)0xC000004E;
+            if (e == ENOMEM) return (NTSTATUS)0xC0000017;
+            return (NTSTATUS)0xC000000D;
+        }
+        region_set(a, len, sp, 0);
+    } else {
+        struct slice_t { uint8_t *s; size_t sz; DWORD sp; DWORD old_p; bool old_cow_ro; };
+        std::vector<slice_t> slices;
+        uint8_t *end = a + len;
+        for (region_node *rn = n; rn && rn->r.base < end; rn = region_next(rn)) {
+            uint8_t *s = rn->r.base > a ? rn->r.base : a;
+            uint8_t *e = rn->r.base + rn->r.size < end ? rn->r.base + rn->r.size : end;
+            if (e <= s) continue;
+            bool cow_ro = false;
+            DWORD sp = slice_prot(rn, &cow_ro);
+            if (mprotect(s, (size_t)(e - s), win_to_prot_cow(sp, cow_ro)) != 0) {
+                int err_save = errno;
+                for (const auto &sl : slices)
+                    mprotect(sl.s, sl.sz, win_to_prot_cow(sl.old_p, sl.old_cow_ro));
+                mem_lock_leave();
+                if (err_save == EACCES) return (NTSTATUS)0xC000004E;
+                if (err_save == ENOMEM) return (NTSTATUS)0xC0000017;
+                return (NTSTATUS)0xC000000D;
+            }
+            slices.push_back({ s, (size_t)(e - s), sp, rn->r.prot, cow_ro });
+        }
+        for (const auto &sl : slices) region_set(sl.s, sl.sz, sl.sp, 0);
     }
-    region_set(a, len, eff_prot, 0);
     region_ensure_slack_locked();
     mem_lock_leave();
     return 0;
