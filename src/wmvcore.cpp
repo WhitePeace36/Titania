@@ -772,14 +772,17 @@ public:
         MediaType old = s->output;
         s->output = t;
         derive(*s);
-        s->gen++;   /* samples read in the old type are not delivered (AsyncState::deliver) */
-        s->clear_peek();
-        if (s->compressed) return S_OK;   /* takes effect when the stream is read uncompressed again */
+        if (s->compressed) {
+            s->gen++;   /* takes effect when the stream is read uncompressed again */
+            return S_OK;
+        }
         if (apply(*s) < 0) {
             HRESULT err = s->type_hr;
             s->output = old; derive(*s); apply(*s);
             return err == NS_E_VIDEO_CODEC_NOT_INSTALLED ? NS_E_INVALID_OUTPUT_FORMAT : err;
         }
+        s->gen++;   /* samples read in the old type are not delivered (AsyncState::deliver) */
+        s->clear_peek();
         return S_OK;
     }
     DWORD format_count(const WmStream &s) const { return s.video ? (DWORD)(sizeof video_formats / sizeof video_formats[0]) : 2; }
@@ -846,10 +849,11 @@ public:
     /* ---- reading ---- */
     HRESULT fill_peek(WmStream &x)
     {
-        if (x.peek_smp && x.peek_gen != x.gen) x.clear_peek();
+        if (x.peek_smp && (x.peek_gen != x.gen || (x.compressed && x.selection == WMT_CLEANPOINT_ONLY && !x.peek_key)))
+            x.clear_peek();
         if (x.peek_smp) return S_OK;
         if (x.eos) return NS_E_NO_MORE_SAMPLES;
-        if (x.type_hr < 0) { x.eos = true; return x.type_hr; }
+        if (x.type_hr < 0) return x.type_hr;
         for (;;) {
             DWORD actual, fl = 0; LONGLONG ts = 0;
             IMFSample_ *smp = nullptr;
@@ -883,7 +887,7 @@ public:
             if (hr < 0) return hr;
         } else {
             for (auto &x : streams)
-                if (x.selection != WMT_OFF && !x.eos) (void)fill_peek(x);
+                if (x.selection != WMT_OFF && !x.eos && x.type_hr >= 0) (void)fill_peek(x);
             for (auto &x : streams) {
                 if (x.selection == WMT_OFF || !x.peek_smp) continue;
                 if (!s || x.peek_ts < s->peek_ts || (x.peek_ts == s->peek_ts && x.number < s->number))

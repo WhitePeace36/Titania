@@ -550,7 +550,8 @@ static void fix_dxbc_sig_masks(ID3DBlob_ *blob)
             bool tex_all = (opc >= 0x45 && opc <= 0x4a) /* SAMPLE* */ || opc == 0x2d /* LD */ || opc == 0x2e /* LD_MS */ ||
                            opc == 0x6c /* LOD */ || opc == 0x6d /* GATHER4 */ || (opc >= 0x7e && opc <= 0x80) /* GATHER4_* */;
             uint8_t fixed_src_lanes = tex_all ? 0xf : (opc == 0x0f /* DP2 */) ? 0x3 : (opc == 0x10 /* DP3 */) ? 0x7 : (opc == 0x11 /* DP4 */) ? 0xf : 0;
-            if (opc == 0x30 /* LOOP */ || opc == 0x16 /* ENDLOOP */) {
+            if (opc == 0x30 /* LOOP */ || opc == 0x16 /* ENDLOOP */ ||
+                opc == 0x04 /* CALL */ || opc == 0x05 /* CALLC */ || opc == 0x70 /* FCALL */) {
                 saw_loop = true;
                 memset(temp_written, 0xf, sizeof(temp_written));
             }

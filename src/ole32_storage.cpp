@@ -578,7 +578,7 @@ public:
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         if (*piid == IID_IPropertySetStorage) return propset_create(this, out);
-        if (*piid == tt_stg_dwl::IID_IDirectWriterLock_ && (mode & STGM_DIRECT_SWMR) && can_write(mode)) {
+        if (*piid == tt_stg_dwl::IID_IDirectWriterLock_ && root && (mode & STGM_DIRECT_SWMR) && can_write(mode)) {
             AddRef();
             *out = static_cast<tt_stg_dwl::IDirectWriterLock_ *>(&dw_lock_);
             return S_OK;
