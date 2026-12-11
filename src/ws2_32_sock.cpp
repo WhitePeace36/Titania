@@ -488,6 +488,7 @@ static bool map_option(int level, int opt, int *hl, int *ho, int *kind)
         case 18: *ho = IP_UNBLOCK_SOURCE; *kind = K_SPECIAL; return true;
         case 19: *ho = IP_PKTINFO; return true;
         case 21: *ho = IP_RECVTTL; return true;                         /* IP_RECVTTL / IP_HOPLIMIT */
+        case 28: case 32: case 76: *kind = K_EMU; return true;          /* IP_IFLIST, IP_RTHDR, IP_USER_MTU */
         case 31: *ho = IP_UNICAST_IF; return true;                      /* an interface index in network order on both */
         case 40: case 50: *ho = IP_RECVTOS; *kind = K_SPECIAL; return true;   /* IP_RECVTOS, IP_RECVECN */
         case 71: *ho = IP_MTU_DISCOVER; *kind = K_SPECIAL; return true;
@@ -498,6 +499,8 @@ static bool map_option(int level, int opt, int *hl, int *ho, int *kind)
     if (level == 41) {   /* IPPROTO_IPV6 */
         *hl = IPPROTO_IPV6;
         switch (opt) {
+        case 1: case 28: case 32: case 76: *kind = K_EMU; return true;  /* IPV6_HOPOPTS, IPV6_IFLIST, IPV6_RTHDR, IPV6_USER_MTU */
+        case 2: *kind = K_EMU; return true;                             /* IPV6_HDRINCL (RAW only) */
         case 4: *ho = IPV6_UNICAST_HOPS; return true;
         case 9: *ho = IPV6_MULTICAST_IF; return true;
         case 10: *ho = IPV6_MULTICAST_HOPS; return true;
@@ -561,6 +564,19 @@ void tt_ws2::protocol_info(WSAPROTOCOL_INFOW_ *p, int family, int type, int prot
 
 /* ------------------------------------------------------------------ setsockopt / getsockopt */
 
+static bool sockopt_invalid_for_type(int type, int level, int opt)
+{
+    if (level != 0 && level != 41) return false;
+    if (opt == 2) return type != SOCK_RAW; /* IP_HDRINCL / IPV6_HDRINCL */
+    if (type == SOCK_STREAM) {
+        switch (opt) {
+        case 9: case 10: case 11: case 19: case 21: case 40: case 50:
+            return true; /* multicast & datagram pktinfo/recv* options invalid on TCP */
+        }
+    }
+    return false;
+}
+
 static int sso(int fd, int hl, int ho, const void *v, socklen_t n) { return setsockopt(fd, hl, ho, v, n) ? fail() : 0; }
 static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int len)
 {
@@ -579,19 +595,23 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
         TT_TRACE("setsockopt: unknown level %d option %#x\n", level, opt);
         set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR;
     }
+    if (sockopt_invalid_for_type(r.s->type, level, opt)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (level == 0xFFFF && opt == 0x7010) return 0;   /* SO_UPDATE_CONNECT_CONTEXT */
     bool sol_bool = (level == 0xFFFF && (opt == 0x0001 || opt == 0x0004 || opt == ~0x0004 ||
                                          opt == 0x0020 || opt == ~0x0080 || opt == 0x0100));
     bool byte_bool = ((level == 0xFFFF && (opt == 0x0008 || opt == 0x0010)) ||
                       (level == IPPROTO_TCP && opt == 1 /* TCP_NODELAY */) ||
                       (level == 41 /* IPPROTO_IPV6 */ && opt == 27 /* IPV6_V6ONLY */));
-    bool dword_only = (level == 0xFFFF && (opt == 0x1001 /* SO_SNDBUF */ || opt == 0x1002 /* SO_RCVBUF */ ||
-                                           opt == 0x1005 /* SO_SNDTIMEO */ || opt == 0x1006 /* SO_RCVTIMEO */));
+    bool dword_only = ((level == 0xFFFF && (opt == 0x1001 /* SO_SNDBUF */ || opt == 0x1002 /* SO_RCVBUF */ ||
+                                            opt == 0x1005 /* SO_SNDTIMEO */ || opt == 0x1006 /* SO_RCVTIMEO */)) ||
+                       (level == IPPROTO_TCP && (opt == 3 || opt == 16 || opt == 17)));
     if (!val) return fault();
     int v = 0;
     if (len <= 0) {
         if (sol_bool || (kind == K_RAW && len == 0)) {
             v = 0;
+        } else if (len < 0 && level == 0xFFFF && !byte_bool && (dword_only || opt == 0x0080 /* SO_LINGER */)) {
+            return 0; /* Windows ignores negative optlen on SOL_SOCKET 4-byte options (sock.c:1596) */
         } else {
             if (len < 0) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
             return fault();
@@ -713,11 +733,17 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     int hl, ho, kind;
     if (!map_option(level, opt, &hl, &ho, &kind)) { set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR; }
+    if (level == 41 && (opt == 12 || opt == 13)) { set_wsa(WSAENOPROTOOPT); return SOCKET_ERROR; }
+    if (sockopt_invalid_for_type(r.s->type, level, opt)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (((level == 0 && opt == 73) || (level == 41 && opt == 72)) && r.s->state != ST_CONNECTED) {
+        set_wsa(WSAENOTCONN); return SOCKET_ERROR;
+    }
     if (!val || !len || !user_writable(len, sizeof *len) || *len < 0 || !user_writable(val, (size_t)*len)) return fault();
     int s = r.fd;
     auto put_dword = [&](DWORD v) { if (*len < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; } *(DWORD *)val = v; *len = 4; return 0; };
     auto put_bool = [&](bool bv) {
         if (*len >= 4) { DWORD d = bv ? 1u : 0u; memcpy(val, &d, 4); *len = 4; return 0; }
+        if (*len >= 2) { USHORT u = bv ? 1u : 0u; memcpy(val, &u, 2); *len = 2; return 0; }
         if (*len >= 1) { *val = bv ? 1 : 0; *len = 1; return 0; }
         set_wsa(WSAEFAULT); return SOCKET_ERROR;
     };
@@ -768,7 +794,8 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
         } else if (host_int(hl, ho, &v)) return SOCKET_ERROR;
         if (ho == SO_TYPE && hl == SOL_SOCKET) v = r.s->type;
         if (hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF) && !emu_find(r.s, level, opt, &v)) v = 65536;   /* as set, else Windows' default for both (the host's sizes differ per protocol and say nothing a program can use) */
-        if (hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF || ho == SO_ERROR || ho == SO_TYPE))
+        if ((hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF || ho == SO_ERROR || ho == SO_TYPE)) ||
+            (hl == IPPROTO_TCP && ho == TCP_KEEPCNT))
             return put_dword((DWORD)v);
         if (hl == SOL_SOCKET && (ho == SO_BROADCAST || ho == SO_OOBINLINE))
             return put_bool(v != 0);

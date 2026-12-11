@@ -489,16 +489,16 @@ static WINAPI BOOL tt_QueryVirtualMemoryInformation(HANDLE process, const void *
 
 static WINAPI HRESULT tt_ConvertAuxiliaryCounterToPerformanceCounter(ULONGLONG aux, ULONGLONG *perf, ULONGLONG *err)
 {
-    if (!perf || !probe_write(perf, sizeof(*perf))) return (HRESULT)0x80070057; /* E_INVALIDARG */
-    if (err && !probe_write(err, sizeof(*err))) return (HRESULT)0x80070057;
+    if (!perf || !probe_write(perf, sizeof(*perf))) return (HRESULT)0x80004003; /* E_POINTER */
+    if (err && !probe_write(err, sizeof(*err))) return (HRESULT)0x80004003; /* E_POINTER */
     (void)aux;
     return (HRESULT)0x80004001; /* E_NOTIMPL: matches NtConvertBetweenAuxiliaryCounterAndPerformanceCounter */
 }
 
 static WINAPI HRESULT tt_ConvertPerformanceCounterToAuxiliaryCounter(ULONGLONG perf, ULONGLONG *aux, ULONGLONG *err)
 {
-    if (!aux || !probe_write(aux, sizeof(*aux))) return (HRESULT)0x80070057;
-    if (err && !probe_write(err, sizeof(*err))) return (HRESULT)0x80070057;
+    if (!aux || !probe_write(aux, sizeof(*aux))) return (HRESULT)0x80004003; /* E_POINTER */
+    if (err && !probe_write(err, sizeof(*err))) return (HRESULT)0x80004003; /* E_POINTER */
     (void)perf;
     return (HRESULT)0x80004001; /* E_NOTIMPL: matches NtConvertBetweenAuxiliaryCounterAndPerformanceCounter */
 }

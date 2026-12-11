@@ -1002,7 +1002,8 @@ static NTSTATUS resolve_open_target(const OA *oa, bool want_symlink, OA &oa_copy
     return walk_namespace(DIR_ROOT, raw.substr(1), ci, want_symlink, out_dir, out_target, 0, out_link_id);
 }
 
-static NTSTATUS resolve_create_parent(const OA *oa, OA &oa_copy, int *parent_dir_out, std::u16string &leaf_out, bool &named_out)
+static NTSTATUS resolve_create_parent(const OA *oa, OA &oa_copy, int *parent_dir_out, std::u16string &leaf_out, bool &named_out,
+                                      ACCESS_MASK create_access)
 {
     named_out = false;
     leaf_out.clear();
@@ -1012,6 +1013,7 @@ static NTSTATUS resolve_create_parent(const OA *oa, OA &oa_copy, int *parent_dir
     bool has_name = false;
     if (NTSTATUS st = probe_oa_open(oa, oa_copy, raw, has_name)) return st;
     int start_dir = DIR_ROOT;
+    ACCESS_MASK root_rights = 0;
     if (oa_copy.RootDirectory) {
         if (!has_name) return ST_OBJECT_NAME_INVALID;
         if (raw.empty()) return ST_SUCCESS;
@@ -1019,6 +1021,7 @@ static NTSTATUS resolve_create_parent(const OA *oa, OA &oa_copy, int *parent_dir
         tt::Ref r = tt::handle(oa_copy.RootDirectory, 0);
         if (!r) return ST_INVALID_HANDLE;
         if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != DIR_KIND) return ST_OBJECT_TYPE_MISMATCH;
+        root_rights = tt_handle_access(oa_copy.RootDirectory);
         start_dir = dir_of(r.get());
     }
     if (!has_name || raw.empty()) return ST_SUCCESS;
@@ -1040,6 +1043,7 @@ static NTSTATUS resolve_create_parent(const OA *oa, OA &oa_copy, int *parent_dir
         if (NTSTATUS st = walk_namespace(start_dir, prefix, ci, false, &pdir, nullptr, 0)) return st;
         leaf_out = rel.substr(last_slash + 1);
     } else {
+        if (oa_copy.RootDirectory && create_access && !(root_rights & create_access)) return ST_ACCESS_DENIED;
         leaf_out = rel;
     }
     *parent_dir_out = pdir;
@@ -1056,7 +1060,7 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
     int parent_dir = DIR_ROOT;
     std::u16string leaf;
     bool named = false;
-    if (NTSTATUS st = resolve_create_parent(oa, oa_copy, &parent_dir, leaf, named)) return st;
+    if (NTSTATUS st = resolve_create_parent(oa, oa_copy, &parent_dir, leaf, named, 0x0004u /* DIRECTORY_CREATE_SUBDIRECTORY */)) return st;
     bool ci = (oa_copy.Attributes & OBJ_CASE_INSENSITIVE) != 0;
     bool open_if = (oa_copy.Attributes & OBJ_OPENIF) != 0;
     bool perm = (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) != 0;
@@ -1142,7 +1146,7 @@ static WINAPI NTSTATUS tt_NtCreateSymbolicLinkObject(HANDLE *out, ACCESS_MASK ac
     int parent_dir = DIR_ROOT;
     std::u16string leaf;
     bool named = false;
-    if (NTSTATUS st = resolve_create_parent(oa, oa_copy, &parent_dir, leaf, named)) return st;
+    if (NTSTATUS st = resolve_create_parent(oa, oa_copy, &parent_dir, leaf, named, 0x0008u /* DIRECTORY_CREATE_OBJECT */)) return st;
     bool ci = (oa_copy.Attributes & OBJ_CASE_INSENSITIVE) != 0;
     bool open_if = (oa_copy.Attributes & OBJ_OPENIF) != 0;
     bool perm = (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) != 0;

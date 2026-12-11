@@ -1839,10 +1839,7 @@ public:
             for (;;) {
                 int c = next_char_locked();
                 if (c < 0 || c == '\n') break;
-                if (c == '\r') {
-                    if (peek_char_locked() == '\n') next_char_locked();
-                    break;
-                }
+                if (c == '\r' && peek_char_locked() == '\n') { next_char_locked(); break; }
                 out.push_back((char16_t)c);
             }
             pthread_mutex_unlock(&mu_);
@@ -1853,10 +1850,7 @@ public:
             for (;;) {
                 int c = next_char_locked();
                 if (c < 0 || c == '\n') break;
-                if (c == '\r') {
-                    if (peek_char_locked() == '\n') next_char_locked();
-                    break;
-                }
+                if (c == '\r' && peek_char_locked() == '\n') { next_char_locked(); break; }
                 out.push_back((char)c);
             }
             pthread_mutex_unlock(&mu_);
@@ -1939,10 +1933,7 @@ public:
         for (;;) {
             int c = next_char_locked();
             if (c < 0 || c == '\n') break;
-            if (c == '\r') {
-                if (peek_char_locked() == '\n') next_char_locked();
-                break;
-            }
+            if (c == '\r' && peek_char_locked() == '\n') { next_char_locked(); break; }
         }
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -3137,7 +3128,11 @@ public:
         if (!safe_read_wstr(DriveSpec, &d, false) || d.empty()) return E_INVALIDARG;
         char16_t ch = d[0];
         if (ch >= 'a' && ch <= 'z') ch = (char16_t)(ch - 32);
-        if (ch < 'A' || ch > 'Z') return CTL_E_PATHNOTFOUND_;
+        bool valid_spec = (ch >= 'A' && ch <= 'Z') &&
+                          (d.size() == 1 ||
+                           (d.size() == 2 && d[1] == ':') ||
+                           (d.size() == 3 && d[1] == ':' && (d[2] == '\\' || d[2] == '/')));
+        if (!valid_spec) return E_INVALIDARG;
         auto gld = lookup_fn<DWORD (WINAPI *)()>("kernel32", "GetLogicalDrives");
         if (!gld || !(gld() & (1u << (ch - 'A')))) return CTL_E_PATHNOTFOUND_;
         std::u16string root;

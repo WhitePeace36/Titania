@@ -1949,7 +1949,12 @@ VARTYPE promote_arith_vt(VARTYPE a, VARTYPE b)
     if (a == VT_R8 || b == VT_R8 || a == VT_BSTR || b == VT_BSTR) return VT_R8;
     if (a == VT_DATE || b == VT_DATE) return VT_DATE;
     if (a == VT_CY || b == VT_CY) return VT_CY;
-    if (a == VT_R4 || b == VT_R4) return VT_R4;
+    if (a == VT_R4 || b == VT_R4) {
+        VARTYPE o = (a == VT_R4) ? b : a;
+        if (o == VT_I4 || o == VT_UI4 || o == VT_INT || o == VT_UINT || o == VT_I8 || o == VT_UI8)
+            return VT_R8;
+        return VT_R4;
+    }
     if (a == VT_I8 || b == VT_I8 || a == VT_UI8 || b == VT_UI8) return VT_I8;
     if (a == VT_I4 || b == VT_I4 || a == VT_UI4 || b == VT_UI4 || a == VT_INT || b == VT_INT || a == VT_UINT || b == VT_UINT)
         return VT_I4;
@@ -1984,6 +1989,21 @@ static WINAPI HRESULT tt_VarCat(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
     if (hr < 0) { tt_VariantClear(&l); return hr; }
 
     VARIANT res; tt_VariantInit(&res);
+    auto cat_ok = [](VARTYPE v) {
+        return v == VT_EMPTY || v == VT_NULL || v == VT_I2 || v == VT_I4 || v == VT_R4 || v == VT_R8 ||
+               v == VT_CY || v == VT_DATE || v == VT_BSTR || v == VT_BOOL || v == VT_DECIMAL ||
+               v == VT_I1 || v == VT_UI1 || v == VT_UI2 || v == VT_UI4 || v == VT_I8 || v == VT_UI8 ||
+               v == VT_INT || v == VT_UINT;
+    };
+    if (!cat_ok(l.vt) || !cat_ok(r.vt)) {
+        HRESULT err = DISP_E_BADVARTYPE;
+        if (r.vt == VT_ERROR && l.vt < 24 /* VT_VOID */) err = DISP_E_TYPEMISMATCH;
+        else if (l.vt == VT_ERROR && (r.vt == VT_DATE || r.vt == VT_ERROR || r.vt == VT_DECIMAL)) err = DISP_E_TYPEMISMATCH;
+        else if (r.vt == VT_DATE || r.vt == VT_ERROR || r.vt == VT_DECIMAL) err = DISP_E_BADVARTYPE;
+        else if (l.vt == VT_ERROR || r.vt == VT_ERROR || l.vt == VT_VARIANT || (r.vt == VT_VARIANT && cat_ok(l.vt))) err = DISP_E_TYPEMISMATCH;
+        tt_VariantClear(&l); tt_VariantClear(&r);
+        return err;
+    }
     if (l.vt == VT_NULL && r.vt == VT_NULL) {
         res.vt = VT_NULL;
         tt_VariantClear(&l); tt_VariantClear(&r);
@@ -2046,6 +2066,10 @@ static WINAPI HRESULT tt_VarAdd(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
     if (hr < 0) { tt_VariantClear(&l); return hr; }
 
     VARIANT res; tt_VariantInit(&res);
+    if (l.vt == VT_ERROR || r.vt == VT_ERROR) {
+        tt_VariantClear(&l); tt_VariantClear(&r);
+        return DISP_E_TYPEMISMATCH;
+    }
     if (l.vt == VT_NULL || r.vt == VT_NULL) {
         res.vt = VT_NULL;
         tt_VariantClear(&l); tt_VariantClear(&r);
@@ -2166,6 +2190,10 @@ static WINAPI HRESULT tt_VarSub(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
     if (hr < 0) { tt_VariantClear(&l); return hr; }
 
     VARIANT res; tt_VariantInit(&res);
+    if (l.vt == VT_ERROR || r.vt == VT_ERROR) {
+        tt_VariantClear(&l); tt_VariantClear(&r);
+        return DISP_E_TYPEMISMATCH;
+    }
     if (l.vt == VT_NULL || r.vt == VT_NULL) {
         res.vt = VT_NULL;
         tt_VariantClear(&l); tt_VariantClear(&r);
@@ -2263,6 +2291,10 @@ static WINAPI HRESULT tt_VarMul(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
     if (hr < 0) { tt_VariantClear(&l); return hr; }
 
     VARIANT res; tt_VariantInit(&res);
+    if (l.vt == VT_ERROR || r.vt == VT_ERROR) {
+        tt_VariantClear(&l); tt_VariantClear(&r);
+        return DISP_E_TYPEMISMATCH;
+    }
     if (l.vt == VT_NULL || r.vt == VT_NULL) {
         res.vt = VT_NULL;
         tt_VariantClear(&l); tt_VariantClear(&r);
@@ -2354,6 +2386,10 @@ static WINAPI HRESULT tt_VarDiv(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
     if (hr < 0) { tt_VariantClear(&l); return hr; }
 
     VARIANT res; tt_VariantInit(&res);
+    if (l.vt == VT_ERROR || r.vt == VT_ERROR) {
+        tt_VariantClear(&l); tt_VariantClear(&r);
+        return DISP_E_TYPEMISMATCH;
+    }
     if (l.vt == VT_NULL || r.vt == VT_NULL) {
         res.vt = VT_NULL;
         tt_VariantClear(&l); tt_VariantClear(&r);
@@ -2380,7 +2416,7 @@ static WINAPI HRESULT tt_VarDiv(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
             } else {
                 double q = dl / dr;
                 if (!isfinite(q)) hr = DISP_E_OVERFLOW;
-                else if (l.vt == VT_R4 && r.vt == VT_R4 && fabs(q) <= 3.4028234663852886e+38) {
+                else if (promote_arith_vt(l.vt, r.vt) == VT_R4 && fabs(q) <= 3.4028234663852886e+38) {
                     res.vt = VT_R4; res.fltVal = (float)q;
                 } else {
                     res.vt = VT_R8; res.dblVal = q;
@@ -2398,10 +2434,10 @@ static WINAPI HRESULT tt_VarDiv(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
  * is not one of VB's small types (the unsigned ones too: their bits count, 0xFFFFFFFF is -1). */
 static VARTYPE int_op_vt(VARTYPE l, VARTYPE r)
 {
-    auto small = [](VARTYPE v) { return v == VT_I2 || v == VT_UI1 || v == VT_BOOL || v == VT_EMPTY || v == VT_NULL; };
+    auto small = [](VARTYPE v) { return v == VT_I2 || v == VT_UI1 || v == VT_BOOL || v == VT_EMPTY || v == VT_NULL || v == VT_BSTR; };
     auto is = [&](VARTYPE a, VARTYPE b) { return (l == a && r == b) || (l == b && r == a); };
     if (l == VT_I8 || r == VT_I8) return VT_I8;
-    if (is(VT_BOOL, VT_BOOL) || is(VT_BOOL, VT_NULL)) return VT_BOOL;
+    if (is(VT_BOOL, VT_BOOL) || is(VT_BOOL, VT_NULL) || is(VT_BSTR, VT_BSTR) || is(VT_BSTR, VT_BOOL)) return VT_BOOL;
     if (is(VT_UI1, VT_UI1) || is(VT_UI1, VT_NULL)) return VT_UI1;
     return small(l) && small(r) ? VT_I2 : VT_I4;
 }
@@ -2409,6 +2445,11 @@ static VARTYPE int_op_vt(VARTYPE l, VARTYPE r)
 static HRESULT int_op_value(const VARIANT *v, VARTYPE type, int64_t *out)
 {
     HRESULT hr = var_to_i8(v, out);
+    if (hr < 0 && v->vt == VT_BSTR) {
+        VARIANT tmp; tt_VariantInit(&tmp);
+        hr = tt_VariantChangeTypeEx(&tmp, v, 0x409, 0, VT_BOOL);
+        if (hr >= 0) *out = tmp.boolVal;
+    }
     if (hr < 0 || type == VT_I8) return hr;
     if (v->vt == VT_UI4 || v->vt == VT_UINT) *out = (int32_t)*out;
     return *out < INT32_MIN || *out > INT32_MAX ? DISP_E_OVERFLOW : S_OK;
@@ -2439,6 +2480,10 @@ static WINAPI HRESULT tt_VarIdiv(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT 
     if (hr < 0) { tt_VariantClear(&l); return hr; }
 
     VARIANT res; tt_VariantInit(&res);
+    if (l.vt == VT_ERROR || r.vt == VT_ERROR) {
+        tt_VariantClear(&l); tt_VariantClear(&r);
+        return DISP_E_TYPEMISMATCH;
+    }
     if (l.vt == VT_NULL || r.vt == VT_NULL) {
         res.vt = VT_NULL;
         tt_VariantClear(&l); tt_VariantClear(&r);
@@ -2475,6 +2520,10 @@ static WINAPI HRESULT tt_VarMod(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
     if (hr < 0) { tt_VariantClear(&l); return hr; }
 
     VARIANT res; tt_VariantInit(&res);
+    if (l.vt == VT_ERROR || r.vt == VT_ERROR) {
+        tt_VariantClear(&l); tt_VariantClear(&r);
+        return DISP_E_TYPEMISMATCH;
+    }
     if (l.vt == VT_NULL || r.vt == VT_NULL) {
         res.vt = VT_NULL;
         tt_VariantClear(&l); tt_VariantClear(&r);
@@ -2518,6 +2567,10 @@ static WINAPI HRESULT tt_VarPow(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
     if (hr < 0) { tt_VariantClear(&l); return hr; }
 
     VARIANT res; tt_VariantInit(&res);
+    if (l.vt == VT_ERROR || r.vt == VT_ERROR) {
+        tt_VariantClear(&l); tt_VariantClear(&r);
+        return DISP_E_TYPEMISMATCH;
+    }
     if (l.vt == VT_NULL || r.vt == VT_NULL) {
         res.vt = VT_NULL;
         tt_VariantClear(&l); tt_VariantClear(&r);
@@ -2551,29 +2604,20 @@ static WINAPI HRESULT tt_VarNeg(VARIANT *pvarIn, VARIANT *pvarResult)
     case VT_NULL: res.vt = VT_NULL; break;
     case VT_EMPTY: res.vt = VT_I2; res.iVal = 0; break;
     case VT_BOOL: res.vt = VT_I2; res.iVal = (SHORT)(-s.boolVal); break;
-    case VT_I1:
-        if (s.cVal == -128) { res.vt = VT_I2; res.iVal = 128; }
-        else { res.vt = VT_I1; res.cVal = (char)(-s.cVal); }
-        break;
+    case VT_I1: case VT_UI2: case VT_UI4: case VT_UI8: case VT_INT: case VT_UINT:
+        hr = DISP_E_BADVARTYPE; break;
     case VT_UI1: res.vt = VT_I2; res.iVal = (SHORT)(-(int)s.bVal); break;
     case VT_I2:
         if (s.iVal == INT16_MIN) { res.vt = VT_I4; res.lVal = 32768; }
         else { res.vt = VT_I2; res.iVal = (SHORT)(-s.iVal); }
         break;
-    case VT_UI2: res.vt = VT_I4; res.lVal = -(LONG)s.uiVal; break;
-    case VT_I4: case VT_INT:
+    case VT_I4:
         if (s.lVal == INT32_MIN) { res.vt = VT_R8; res.dblVal = 2147483648.0; }
         else { res.vt = VT_I4; res.lVal = -s.lVal; }
         break;
-    case VT_UI4: case VT_UINT:
-        res.vt = VT_R8; res.dblVal = -(double)s.ulVal; break;
     case VT_I8:
         if (s.llVal == INT64_MIN) { res.vt = VT_R8; res.dblVal = 9223372036854775808.0; }
         else { res.vt = VT_I8; res.llVal = -s.llVal; }
-        break;
-    case VT_UI8:
-        if (s.ullVal <= (ULONGLONG)INT64_MAX + 1u) { res.vt = VT_I8; res.llVal = (LONGLONG)(0ull - s.ullVal); }
-        else { res.vt = VT_R8; res.dblVal = -(double)s.ullVal; }
         break;
     case VT_R4: res.vt = VT_R4; res.fltVal = -s.fltVal; break;
     case VT_R8: case VT_DATE: res.vt = VT_R8; res.dblVal = -s.dblVal; break;
@@ -2652,9 +2696,10 @@ static WINAPI HRESULT tt_VarFix(VARIANT *pvarIn, VARIANT *pvarResult)
     case VT_NULL: res.vt = VT_NULL; break;
     case VT_EMPTY: res.vt = VT_I2; res.iVal = 0; break;
     case VT_BOOL: res.vt = VT_I2; res.iVal = s.boolVal; break;
-    case VT_I1: case VT_UI1: case VT_I2: case VT_UI2: case VT_I4: case VT_UI4:
-    case VT_INT: case VT_UINT: case VT_I8: case VT_UI8:
+    case VT_UI1: case VT_I2: case VT_I4: case VT_I8:
         res = s; break;
+    case VT_I1: case VT_UI2: case VT_UI4: case VT_UI8: case VT_INT: case VT_UINT:
+        hr = DISP_E_BADVARTYPE; break;
     case VT_R4: res.vt = VT_R4; res.fltVal = truncf(s.fltVal); break;
     case VT_R8: res.vt = VT_R8; res.dblVal = trunc(s.dblVal); break;
     case VT_DATE: res.vt = VT_DATE; res.date = trunc(s.date); break;
@@ -2686,9 +2731,10 @@ static WINAPI HRESULT tt_VarInt(VARIANT *pvarIn, VARIANT *pvarResult)
     case VT_NULL: res.vt = VT_NULL; break;
     case VT_EMPTY: res.vt = VT_I2; res.iVal = 0; break;
     case VT_BOOL: res.vt = VT_I2; res.iVal = s.boolVal; break;
-    case VT_I1: case VT_UI1: case VT_I2: case VT_UI2: case VT_I4: case VT_UI4:
-    case VT_INT: case VT_UINT: case VT_I8: case VT_UI8:
+    case VT_UI1: case VT_I2: case VT_I4: case VT_I8:
         res = s; break;
+    case VT_I1: case VT_UI2: case VT_UI4: case VT_UI8: case VT_INT: case VT_UINT:
+        hr = DISP_E_BADVARTYPE; break;
     case VT_R4: res.vt = VT_R4; res.fltVal = floorf(s.fltVal); break;
     case VT_R8: res.vt = VT_R8; res.dblVal = floor(s.dblVal); break;
     case VT_DATE: res.vt = VT_DATE; res.date = floor(s.date); break;
@@ -2944,7 +2990,15 @@ static WINAPI HRESULT tt_VarCmp(VARIANT *pvarLeft, VARIANT *pvarRight, LCID lcid
         else if (swap && res == VARCMP_LT) res = VARCMP_GT;
     } else if (l.vt == VT_DECIMAL || r.vt == VT_DECIMAL) {
         DECIMAL_ dl, dr;
-        if (var_to_dec(&l, &dl) == S_OK && var_to_dec(&r, &dr) == S_OK) res = tt_VarDecCmp(&dl, &dr);
+        HRESULT hl = var_to_dec(&l, &dl);
+        HRESULT hr2 = (hl == S_OK) ? var_to_dec(&r, &dr) : S_OK;
+        if (hl == S_OK && hr2 == S_OK) {
+            res = tt_VarDecCmp(&dl, &dr);
+        } else if (hl == DISP_E_OVERFLOW || hr2 == DISP_E_OVERFLOW) {
+            double fl = 0.0, fr = 0.0;
+            if (var_to_r8(&l, &fl, lcid) == S_OK && var_to_r8(&r, &fr, lcid) == S_OK)
+                res = fl < fr ? VARCMP_LT : (fl > fr ? VARCMP_GT : VARCMP_EQ);
+        }
     } else if (l.vt == VT_CY && r.vt == VT_CY) {
         res = tt_VarCyCmp(l.cyVal, r.cyVal);
     } else if (l.vt == VT_UI8 && r.vt == VT_UI8) {
@@ -2969,8 +3023,16 @@ static WINAPI HRESULT tt_VarCmp(VARIANT *pvarLeft, VARIANT *pvarRight, LCID lcid
         }
     } else if (vt_is_numeric_like(l.vt) && vt_is_numeric_like(r.vt)) {
         double dl = 0.0, dr = 0.0;
-        if (var_to_r8(&l, &dl, lcid) == S_OK && var_to_r8(&r, &dr, lcid) == S_OK)
-            res = dl < dr ? VARCMP_LT : (dl > dr ? VARCMP_GT : VARCMP_EQ);
+        if (var_to_r8(&l, &dl, lcid) == S_OK && var_to_r8(&r, &dr, lcid) == S_OK) {
+            bool r4_pair = (l.vt == VT_R4 && (r.vt == VT_R8 || r.vt == VT_DATE)) ||
+                           (r.vt == VT_R4 && (l.vt == VT_R8 || l.vt == VT_DATE));
+            if (r4_pair && fabs(dl) <= 3.4028234663852886e+38 && fabs(dr) <= 3.4028234663852886e+38) {
+                float fl = (float)dl, fr = (float)dr;
+                res = fl < fr ? VARCMP_LT : (fl > fr ? VARCMP_GT : VARCMP_EQ);
+            } else {
+                res = dl < dr ? VARCMP_LT : (dl > dr ? VARCMP_GT : VARCMP_EQ);
+            }
+        }
     }
 
     return res;

@@ -890,6 +890,29 @@ std::u16string percent_encode_str(const std::u16string &in, bool spaces_only, bo
     return out;
 }
 
+std::u16string decode_unreserved_str(const std::u16string &in)
+{
+    std::u16string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); i++) {
+        if (in[i] == '%' && i + 2 < in.size()) {
+            int h1 = hex_val(in[i + 1]), h2 = hex_val(in[i + 2]);
+            if (h1 >= 0 && h2 >= 0) {
+                char16_t ch = (char16_t)((h1 << 4) | h2);
+                bool unres = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
+                             (ch >= '0' && ch <= '9') || ch == '-' || ch == '.' || ch == '_' || ch == '~';
+                if (unres) {
+                    out.push_back(ch);
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        out.push_back(in[i]);
+    }
+    return out;
+}
+
 std::u16string percent_decode_str(const std::u16string &in, bool decode_extra)
 {
     std::u16string out;
@@ -1108,25 +1131,6 @@ bool compute_extension(const std::u16string &path, std::u16string &ext)
     return true;
 }
 
-DWORD compute_zone(DWORD scheme, const std::u16string &host)
-{
-    if (scheme == URL_SCHEME_FILE_) {
-        std::u16string h = u16_lower_ascii(host);
-        if (h.empty() || h == u"localhost" || h == u"127.0.0.1" || h == u"[::1]")
-            return URLZONE_LOCAL_MACHINE_;
-        return h.find('.') == std::u16string::npos ? URLZONE_INTRANET_ : URLZONE_INTERNET_;
-    }
-    if (scheme == URL_SCHEME_RES_ || scheme == URL_SCHEME_MK_)
-        return URLZONE_LOCAL_MACHINE_;
-    if (!host.empty()) {
-        std::u16string h = u16_lower_ascii(host);
-        if (h == u"localhost" || h == u"127.0.0.1" || h == u"[::1]" || h.find('.') == std::u16string::npos)
-            return URLZONE_INTRANET_;
-        return URLZONE_INTERNET_;
-    }
-    return URLZONE_INTERNET_;
-}
-
 /* Normalize file:// (host, path) into a Windows DOS/UNC path */
 std::u16string file_uri_to_dos_path(const std::u16string &host, const std::u16string &path)
 {
@@ -1301,6 +1305,7 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u)
         norm_flags |= Uri_CREATE_NO_IE_SETTINGS_;
     u.flags = norm_flags;
     bool canon = (dwFlags & Uri_CREATE_NO_CANONICALIZE_) == 0;
+    bool decode_extra = (dwFlags & Uri_CREATE_NO_DECODE_EXTRA_INFO_) == 0;
     bool encode_forbidden = canon && (dwFlags & Uri_CREATE_NO_ENCODE_FORBIDDEN_CHARACTERS_) == 0;
 
     /* Trim leading/trailing ASCII whitespace and strip embedded HT/CR/LF unless disabled */
@@ -1395,7 +1400,6 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u)
         std::u16string abs = u"file://" + host + url_path + frag;
         u.set_str(Uri_PROPERTY_ABSOLUTE_URI_, abs);
         u.set_str(Uri_PROPERTY_DISPLAY_URI_, abs);
-        u.set_dw(Uri_PROPERTY_ZONE_, compute_zone(URL_SCHEME_FILE_, host));
         return S_OK;
     }
 
@@ -1452,7 +1456,6 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u)
         std::u16string abs = u"file://" + url_path;
         u.set_str(Uri_PROPERTY_ABSOLUTE_URI_, abs);
         u.set_str(Uri_PROPERTY_DISPLAY_URI_, abs);
-        u.set_dw(Uri_PROPERTY_ZONE_, URLZONE_LOCAL_MACHINE_);
         return S_OK;
     } else {
         return E_INVALIDARG_;
@@ -1465,6 +1468,7 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u)
     if (hash != std::u16string::npos) {
         if (!(dwFlags & Uri_CREATE_NOFRAG_)) {
             fragment = rest.substr(hash);
+            if (canon && decode_extra) fragment = decode_unreserved_str(fragment);
             if (encode_forbidden) fragment = percent_encode_str(fragment, true, true);
             u.set_str(Uri_PROPERTY_FRAGMENT_, fragment);
         }
@@ -1514,9 +1518,15 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u)
                 if (cpos != std::u16string::npos) {
                     user = userinfo.substr(0, cpos);
                     pass = userinfo.substr(cpos + 1);
+                    if (canon) {
+                        user = decode_unreserved_str(user);
+                        pass = decode_unreserved_str(pass);
+                        userinfo = user + u":" + pass;
+                    }
                     has_user = true;
                     has_pass = true;
                 } else {
+                    if (canon) userinfo = decode_unreserved_str(userinfo);
                     user = userinfo;
                     has_user = true;
                 }
@@ -1589,7 +1599,10 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u)
                 } else {
                     host = hostport;
                 }
-                if (canon) host = u16_lower_ascii(host);
+                if (canon) host = u16_lower_ascii(decode_unreserved_str(host));
+                if (scheme_id == URL_SCHEME_FILE_ && u16_lower_ascii(host) == u"localhost") {
+                    host.clear();
+                }
                 has_host = !host.empty();
             }
         }
@@ -1598,6 +1611,7 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u)
         size_t qpos = pq.find('?');
         if (qpos != std::u16string::npos) {
             query = pq.substr(qpos);
+            if (canon && decode_extra) query = decode_unreserved_str(query);
             if (encode_forbidden) query = percent_encode_str(query, true, true);
             path = pq.substr(0, qpos);
         } else {
@@ -1606,6 +1620,7 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u)
 
         /* Normalize path */
         if (canon) {
+            path = decode_unreserved_str(path);
             for (char16_t &c : path) if (c == '\\') c = '/';
         }
         if (file_drive_after_slashes && !path.empty() && path[0] != '/') {
@@ -1698,7 +1713,6 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u)
             disp += path + query + fragment;
             u.set_str(Uri_PROPERTY_ABSOLUTE_URI_, abs);
             u.set_str(Uri_PROPERTY_DISPLAY_URI_, disp);
-            u.set_dw(Uri_PROPERTY_ZONE_, compute_zone(scheme_id, host));
         } else {
             std::u16string disp;
             if (u.has_slashes) disp += u"//" + disp_auth;
@@ -1728,7 +1742,6 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u)
             std::u16string abs = scheme_name + u":" + path + query + fragment;
             u.set_str(Uri_PROPERTY_ABSOLUTE_URI_, abs);
             u.set_str(Uri_PROPERTY_DISPLAY_URI_, abs);
-            u.set_dw(Uri_PROPERTY_ZONE_, compute_zone(scheme_id, u""));
         } else {
             u.set_str(Uri_PROPERTY_DISPLAY_URI_, path + query + fragment);
         }
@@ -2005,6 +2018,11 @@ public:
         DWORD zero = 0;
         memcpy(pdwProperty, &zero, sizeof zero);
         if (uriProp < Uri_PROPERTY_HOST_TYPE_ || uriProp > Uri_PROPERTY_ZONE_ || dwFlags != 0) return E_INVALIDARG_;
+        if (uriProp == Uri_PROPERTY_ZONE_) {
+            DWORD inv = (DWORD)-1;
+            memcpy(pdwProperty, &inv, sizeof inv);
+            return E_NOTIMPL;
+        }
         if (!u_.has(uriProp)) return S_FALSE;
         DWORD val = u_.dw[uriProp - 15];
         memcpy(pdwProperty, &val, sizeof val);
@@ -2286,7 +2304,10 @@ public:
                 out.push_back('@');
             }
             if (hh) out += h;
-            if (hp && hh) {
+            DWORD def_port = 0;
+            bool has_def_port = hs && default_port_for_scheme(sid, &def_port);
+            bool omit_def_port = has_def_port && port == def_port && (dwCreateFlags & Uri_CREATE_NO_CANONICALIZE_) == 0;
+            if (hp && hh && !omit_def_port) {
                 out.push_back(':');
                 out += ascii_to_u16(std::to_string(port).c_str());
             }
@@ -2299,11 +2320,11 @@ public:
             out += pa;
         }
         if (hq) {
-            if (!q.empty() && q[0] != '?') out.push_back('?');
+            if (q.empty() || q[0] != '?') out.push_back('?');
             out += q;
         }
         if (hf) {
-            if (!f.empty() && f[0] != '#') out.push_back('#');
+            if (f.empty() || f[0] != '#') out.push_back('#');
             out += f;
         }
 
@@ -2402,7 +2423,7 @@ public:
     {
         std::u16string v;
         if (pwzNewValue && !read_guest_wstr(pwzNewValue, v)) return E_INVALIDARG_;
-        if (pwzNewValue && !v.empty() && v[0] != '#') v.insert(v.begin(), '#');
+        if (pwzNewValue && (v.empty() || v[0] != '#')) v.insert(v.begin(), '#');
         pthread_mutex_lock(&lock_);
         has_frag_ = (pwzNewValue != nullptr);
         frag_ = std::move(v);
@@ -2457,7 +2478,7 @@ public:
     {
         std::u16string v;
         if (pwzNewValue && !read_guest_wstr(pwzNewValue, v)) return E_INVALIDARG_;
-        if (pwzNewValue && !v.empty() && v[0] != '?') v.insert(v.begin(), '?');
+        if (pwzNewValue && (v.empty() || v[0] != '?')) v.insert(v.begin(), '?');
         pthread_mutex_lock(&lock_);
         has_query_ = (pwzNewValue != nullptr);
         query_ = std::move(v);
@@ -5178,7 +5199,17 @@ HRESULT combine_uris_impl(IUri_ *base, IUri_ *rel, DWORD dwCombineFlags, IUri_ *
             out.push_back('@');
         }
         if (t_has_host) out += t_host;
-        if (t_has_port && t_has_host && (!has_def_port || t_port != def_port)) {
+        bool keep_explicit_port = false;
+        if (t_has_port && t_has_host && has_def_port && t_port == def_port && (dwCombineFlags & URL_DONT_SIMPLIFY_)) {
+            std::u16string src_auth;
+            if (iuri_get_str(r_has_host ? rel : base, Uri_PROPERTY_AUTHORITY_, src_auth)) {
+                std::u16string suffix = u":" + ascii_to_u16(std::to_string(t_port).c_str());
+                if (src_auth.size() >= suffix.size() &&
+                    src_auth.compare(src_auth.size() - suffix.size(), suffix.size(), suffix) == 0)
+                    keep_explicit_port = true;
+            }
+        }
+        if (t_has_port && t_has_host && (!has_def_port || t_port != def_port || keep_explicit_port)) {
             out.push_back(':');
             out += ascii_to_u16(std::to_string(t_port).c_str());
         }
