@@ -13,6 +13,8 @@
 #include <new>
 #include <wctype.h>
 
+static IWICMetadataReader_ *wic_parse_ifd_ex(const BYTE *tiff, size_t n, size_t off, bool le, const GUID &fmt, IStream_ *src_stream, DWORD opts);
+
 /* ===================================================================== PROPVARIANT helpers */
 static void *co_alloc(size_t n) { return tt_heap_alloc(n ? n : 1, false); }
 
@@ -595,7 +597,7 @@ public:
                 const BYTE *base = full.empty() ? p : full.data();
                 size_t blen = full.empty() ? n : full.size();
                 size_t ioff = full.empty() ? 0 : (size_t)orig_off;
-                if (IWICMetadataReader_ *parsed = wic_parse_ifd(base, blen, ioff, le, fmt)) {
+                if (IWICMetadataReader_ *parsed = ::wic_parse_ifd_ex(base, blen, ioff, le, fmt, s, opts)) {
                     UINT cnt = 0;
                     if (SUCCEEDED(parsed->GetCount(&cnt))) {
                         for (UINT k = 0; k < cnt; k++) {
@@ -693,8 +695,17 @@ public:
         if (!id) return E_INVALIDARG;
         for (auto &i : items) {
             if (schema && schema->vt != VT_EMPTY && i.schema.vt != VT_EMPTY && !wic_pv_equal(*schema, i.schema)) continue;
-            if (!wic_pv_equal(*id, i.id)) continue;
-            return val ? wic_pv_copy(val, &i.value) : S_OK;
+            if (wic_pv_equal(*id, i.id))
+                return val ? wic_pv_copy(val, &i.value) : S_OK;
+            if (id->vt == VT_CLSID && id->puuid && i.value.vt == VT_UNKNOWN && i.value.punkVal) {
+                IWICMetadataReader_ *sub = nullptr;
+                if (SUCCEEDED(static_cast<tt::IUnknown *>(i.value.punkVal)->QueryInterface(IID_IWICMetadataReader, (void **)&sub)) && sub) {
+                    GUID sub_fmt = {};
+                    bool match = SUCCEEDED(sub->GetMetadataFormat(&sub_fmt)) && (sub_fmt == *id->puuid);
+                    sub->Release();
+                    if (match) return val ? wic_pv_copy(val, &i.value) : S_OK;
+                }
+            }
         }
         return WINCODEC_ERR_PROPERTYNOTFOUND;
     }
@@ -1349,7 +1360,7 @@ struct ifd_budget {
     size_t items_left;
 };
 
-static IWICMetadataReader_ *parse_ifd(const BYTE *t, size_t n, size_t off, bool le, const GUID &fmt, int depth, ifd_budget &budget)
+static IWICMetadataReader_ *parse_ifd(const BYTE *t, size_t n, size_t off, bool le, const GUID &fmt, int depth, ifd_budget &budget, IStream_ *src_stream = nullptr, DWORD opts = 0)
 {
     std::vector<wic_item> items;
     if (depth < 4 && off <= n && n - off >= 2) {
@@ -1369,7 +1380,22 @@ static IWICMetadataReader_ *parse_ifd(const BYTE *t, size_t n, size_t off, bool 
             if ((tag == 34665 || tag == 34853 || tag == 40965) && (type == 4 || type == 13)) {
                 const GUID &sub = tag == 34665 ? GUID_MetadataFormatExif : tag == 34853 ? GUID_MetadataFormatGps : GUID_MetadataFormatInterop;
                 budget.items_left--;
-                it.value = wic_pv_unknown(parse_ifd(t, n, g32(d, le), le, sub, depth + 1, budget));
+                uint32_t sub_off = g32(d, le);
+                IWICMetadataReader_ *sub_r = parse_ifd(t, n, sub_off, le, sub, depth + 1, budget, src_stream, opts);
+                if (sub_r && src_stream) {
+                    IWICStream_ *sub_stm = nullptr;
+                    if (SUCCEEDED(wic_create_stream(&sub_stm)) && sub_stm) {
+                        if (SUCCEEDED(sub_stm->InitializeFromIStream(src_stream))) {
+                            auto *mr = static_cast<MetaReader *>(sub_r);
+                            mr->stream = sub_stm;
+                            mr->load_pos = sub_off;
+                            mr->persist_opts = opts;
+                            sub_stm = nullptr;
+                        }
+                        if (sub_stm) sub_stm->Release();
+                    }
+                }
+                it.value = wic_pv_unknown(sub_r);
                 items.push_back(it);
                 continue;
             }
@@ -1439,12 +1465,17 @@ static IWICMetadataReader_ *parse_ifd(const BYTE *t, size_t n, size_t off, bool 
     return wic_meta_reader(fmt, std::move(items));
 }
 
-IWICMetadataReader_ *wic_parse_ifd(const BYTE *tiff, size_t n, size_t off, bool le, const GUID &fmt)
+static IWICMetadataReader_ *wic_parse_ifd_ex(const BYTE *tiff, size_t n, size_t off, bool le, const GUID &fmt, IStream_ *src_stream, DWORD opts)
 {
     constexpr size_t MAX_META_BYTES = 32u << 20;
     size_t byte_cap = n < (MAX_META_BYTES - 65536) / 4 ? n * 4 + 65536 : MAX_META_BYTES;
     ifd_budget budget{ byte_cap, 8192 };
-    return parse_ifd(tiff, n, off, le, fmt, 0, budget);
+    return parse_ifd(tiff, n, off, le, fmt, 0, budget, src_stream, opts);
+}
+
+IWICMetadataReader_ *wic_parse_ifd(const BYTE *tiff, size_t n, size_t off, bool le, const GUID &fmt)
+{
+    return wic_parse_ifd_ex(tiff, n, off, le, fmt, nullptr, 0);
 }
 
 /* ===================================================================== metadata handlers & component info */
@@ -1874,7 +1905,31 @@ HRESULT wic_create_metadata_writer_from_reader(IWICMetadataReader_ *r, const GUI
     IWICMetadataWriter_ *w = nullptr;
     hr = wic_create_metadata_writer(&fmt, vendor, 0, &w);
     if (FAILED(hr)) return hr;
-    if (fmt != GUID_MetadataFormatUnknown) static_cast<MetaReader *>(w)->fmt = fmt;
+    auto *mr = static_cast<MetaReader *>(w);
+    if (fmt != GUID_MetadataFormatUnknown) mr->fmt = fmt;
+    IWICStreamProvider_ *sp = nullptr;
+    if (SUCCEEDED(r->QueryInterface(IID_IWICStreamProvider, (void **)&sp)) && sp) {
+        DWORD popts = 0;
+        if (SUCCEEDED(sp->GetPersistOptions(&popts))) mr->persist_opts = popts;
+        GUID pv = {};
+        if (SUCCEEDED(sp->GetPreferredVendorGUID(&pv))) mr->vendor = pv;
+        IStream_ *src_stm = nullptr;
+        if (SUCCEEDED(sp->GetStream(&src_stm)) && src_stm) {
+            uint64_t pos = 0;
+            (void)src_stm->Seek(0, 1 /* STREAM_SEEK_CUR */, &pos);
+            IWICStream_ *cloned = nullptr;
+            if (SUCCEEDED(wic_create_stream(&cloned)) && cloned) {
+                if (SUCCEEDED(cloned->InitializeFromIStream(src_stm))) {
+                    mr->stream = cloned;
+                    mr->load_pos = pos;
+                    cloned = nullptr;
+                }
+                if (cloned) cloned->Release();
+            }
+            src_stm->Release();
+        }
+        sp->Release();
+    }
     UINT cnt = 0;
     if (SUCCEEDED(r->GetCount(&cnt))) {
         for (UINT i = 0; i < cnt; i++) {

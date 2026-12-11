@@ -2597,6 +2597,31 @@ public:
     }
 };
 
+static bool is_element_prop(int pid)
+{
+    return pid == PROP_LabeledBy || pid == 30068 /* GridItemContainingGrid */ ||
+           pid == 30082 /* TableItemContainingGrid */ || pid == 30117 /* AnnotationTarget */;
+}
+static bool is_element_array_prop(int pid)
+{
+    switch (pid) {
+    case 30059: /* SelectionSelection */
+    case 30080: /* TableRowHeaders */
+    case 30081: /* TableColumnHeaders */
+    case 30083: /* TableItemRowHeaderItems */
+    case 30084: /* TableItemColumnHeaderItems */
+    case 30104: /* ControllerFor */
+    case 30105: /* DescribedBy */
+    case 30106: /* FlowsTo */
+    case 30139: /* DragGrabbedItems */
+    case 30148: /* FlowsFrom */
+    case 30156: /* AnnotationObjects */
+        return true;
+    default:
+        return false;
+    }
+}
+
 class ComElement final : public tt::Com<ComElement, IUIAutomationElement2_> {
     void *hnode_ = nullptr;
     bool is_v8_ = false;
@@ -2743,11 +2768,54 @@ public:
         *updated = make_com_element_from_node(hnode_, is_v8_);
         return *updated ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI GetCurrentPropertyValue(int pid, VARIANT *v) override { return tt_UiaGetPropertyValue(hnode_, pid, v); }
+    HRESULT WINAPI GetCurrentPropertyValue(int pid, VARIANT *v) override { return GetCurrentPropertyValueEx(pid, FALSE, v); }
     HRESULT WINAPI GetCurrentPropertyValueEx(int pid, BOOL ignoreDef, VARIANT *v) override
     {
+        if (!v || !tt_mem_writable(v, sizeof *v)) return E_POINTER;
+        tt_VariantInit(v);
+        if (pid < 30000) return E_INVALIDARG;
         HRESULT hr = tt_UiaGetPropertyValue(hnode_, pid, v);
-        if (hr == S_OK && ignoreDef && v->vt == VT_EMPTY) {
+        if (hr != S_OK) return hr;
+        constexpr VARTYPE ptr_vt = TT_64 ? VT_I8 : VT_I4;
+        if (is_element_prop(pid) && v->vt == ptr_vt) {
+            void *ch_hn = TT_64 ? (void *)(intptr_t)v->llVal : (void *)(intptr_t)v->lVal;
+            IUIAutomationElement_ *el = ch_hn ? make_com_element_from_node(ch_hn, is_v8_) : nullptr;
+            if (ch_hn) tt_UiaNodeRelease(ch_hn);
+            if (!el) { tt_VariantInit(v); return ch_hn ? E_OUTOFMEMORY : S_OK; }
+            v->vt = VT_UNKNOWN;
+            v->punkVal = static_cast<tt::IUnknown *>(el);
+            return S_OK;
+        }
+        if (is_element_array_prop(pid) && v->vt == (VARTYPE)(VT_ARRAY | ptr_vt) && v->parray) {
+            LONG lb = 0, ub = -1;
+            std::vector<IUIAutomationElement_ *> elems;
+            if (sa_get_lbound(v->parray, 1, &lb) == S_OK && sa_get_ubound(v->parray, 1, &ub) == S_OK && ub >= lb) {
+                size_t count = (size_t)((int64_t)ub - (int64_t)lb + 1);
+                if (count > 4096) count = 4096;
+                for (size_t i = 0; i < count; ++i) {
+                    LONG idx = lb + (LONG)i;
+                    void *ch_hn = nullptr;
+                    if (TT_64) {
+                        LONGLONG raw = 0;
+                        if (sa_get_elem(v->parray, &idx, &raw) == S_OK) ch_hn = (void *)(intptr_t)raw;
+                    } else {
+                        LONG raw = 0;
+                        if (sa_get_elem(v->parray, &idx, &raw) == S_OK) ch_hn = (void *)(intptr_t)raw;
+                    }
+                    if (ch_hn) {
+                        if (IUIAutomationElement_ *el = make_com_element_from_node(ch_hn, is_v8_)) elems.push_back(el);
+                        tt_UiaNodeRelease(ch_hn);
+                    }
+                }
+            }
+            tt_VariantClear(v);
+            auto *arr = new (std::nothrow) ComElementArray(std::move(elems));
+            if (!arr) { for (auto *e : elems) if (e) e->Release(); return E_OUTOFMEMORY; }
+            v->vt = VT_UNKNOWN;
+            v->punkVal = static_cast<tt::IUnknown *>(arr);
+            return S_OK;
+        }
+        if (ignoreDef && v->vt == VT_EMPTY) {
             v->vt = VT_UNKNOWN;
             v->punkVal = static_cast<tt::IUnknown *>(&g_uia_not_supported);
         }
@@ -2860,7 +2928,7 @@ public:
         if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
         *r = nullptr;
         VARIANT v = {};
-        if (tt_UiaGetPropertyValue(hnode_, 30018 /* UIA_LabeledByPropertyId */, &v) == S_OK &&
+        if (GetCurrentPropertyValue(PROP_LabeledBy, &v) == S_OK &&
             v.vt == VT_UNKNOWN && v.punkVal) {
             v.punkVal->QueryInterface(IID_IUIAutomationElement_, (void **)r);
         }
@@ -2870,24 +2938,21 @@ public:
     HRESULT WINAPI get_CurrentAriaRole(BSTR *r) override { return get_bstr_prop(PROP_AriaRole, r); }
     HRESULT WINAPI get_CurrentAriaProperties(BSTR *r) override { return get_bstr_prop(PROP_AriaProperties, r); }
     HRESULT WINAPI get_CurrentIsDataValidForForm(BOOL *r) override { return get_bool_prop(PROP_IsDataValidForForm, r, TRUE); }
-    HRESULT WINAPI get_CurrentControllerFor(IUIAutomationElementArray_ **r) override
+    HRESULT get_elem_array_prop(int pid, IUIAutomationElementArray_ **r)
     {
         if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
-        *r = new (std::nothrow) ComElementArray({});
+        *r = nullptr;
+        VARIANT v = {};
+        if (GetCurrentPropertyValue(pid, &v) == S_OK && v.vt == VT_UNKNOWN && v.punkVal) {
+            v.punkVal->QueryInterface(IID_IUIAutomationElementArray_, (void **)r);
+        }
+        tt_VariantClear(&v);
+        if (!*r) *r = new (std::nothrow) ComElementArray({});
         return *r ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI get_CurrentDescribedBy(IUIAutomationElementArray_ **r) override
-    {
-        if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
-        *r = new (std::nothrow) ComElementArray({});
-        return *r ? S_OK : E_OUTOFMEMORY;
-    }
-    HRESULT WINAPI get_CurrentFlowsTo(IUIAutomationElementArray_ **r) override
-    {
-        if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
-        *r = new (std::nothrow) ComElementArray({});
-        return *r ? S_OK : E_OUTOFMEMORY;
-    }
+    HRESULT WINAPI get_CurrentControllerFor(IUIAutomationElementArray_ **r) override { return get_elem_array_prop(30104, r); }
+    HRESULT WINAPI get_CurrentDescribedBy(IUIAutomationElementArray_ **r) override { return get_elem_array_prop(30105, r); }
+    HRESULT WINAPI get_CurrentFlowsTo(IUIAutomationElementArray_ **r) override { return get_elem_array_prop(30106, r); }
     HRESULT WINAPI get_CurrentProviderDescription(BSTR *r) override { return get_bstr_prop(PROP_ProviderDescription, r); }
     /* Cached getters delegate to Current */
     HRESULT WINAPI get_CachedProcessId(int *r) override { return get_CurrentProcessId(r); }
@@ -4157,6 +4222,62 @@ static WINAPI HRESULT tt_UiaGetPropertyValue(void *huianode, int prop_id, VARIAN
             sa = make_int_safearray(ids, 3);
         }
         if (sa) { res.vt = (VARTYPE)(VT_ARRAY | VT_I4); res.parray = sa; }
+    }
+    if (hr == S_OK && is_element_prop(prop_id) && res.vt == VT_UNKNOWN && res.punkVal) {
+        IRawElementProviderSimple_ *sub_prov = nullptr;
+        if (res.punkVal->QueryInterface(IID_IRawElementProviderSimple_, (void **)&sub_prov) == S_OK && sub_prov) {
+            void *child_hn = nullptr;
+            HRESULT nhr = tt_UiaNodeFromProvider(sub_prov, &child_hn);
+            sub_prov->Release();
+            tt_VariantClear(&res);
+            if (nhr == S_OK && child_hn) {
+                if (TT_64) { res.vt = VT_I8; res.llVal = (LONGLONG)(intptr_t)child_hn; }
+                else { res.vt = VT_I4; res.lVal = (LONG)(intptr_t)child_hn; }
+            }
+        }
+    } else if (hr == S_OK && is_element_array_prop(prop_id) && res.vt == (VT_ARRAY | VT_UNKNOWN) && res.parray) {
+        LONG lb = 0, ub = -1;
+        std::vector<void *> hns;
+        if (sa_get_lbound(res.parray, 1, &lb) == S_OK && sa_get_ubound(res.parray, 1, &ub) == S_OK && ub >= lb) {
+            size_t count = (size_t)((int64_t)ub - (int64_t)lb + 1);
+            if (count > 4096) count = 4096;
+            hns.reserve(count);
+            for (size_t i = 0; i < count; ++i) {
+                LONG idx = lb + (LONG)i;
+                tt::IUnknown *u = nullptr;
+                if (sa_get_elem(res.parray, &idx, &u) == S_OK && u) {
+                    IRawElementProviderSimple_ *sub_prov = nullptr;
+                    if (u->QueryInterface(IID_IRawElementProviderSimple_, (void **)&sub_prov) == S_OK && sub_prov) {
+                        void *child_hn = nullptr;
+                        if (tt_UiaNodeFromProvider(sub_prov, &child_hn) == S_OK && child_hn) hns.push_back(child_hn);
+                        sub_prov->Release();
+                    }
+                    u->Release();
+                }
+            }
+        }
+        tt_VariantClear(&res);
+        constexpr VARTYPE ptr_vt = TT_64 ? VT_I8 : VT_I4;
+        SAFEARRAY *nsa = sa_create_vec(ptr_vt, 0, (ULONG)hns.size());
+        if (nsa) {
+            bool ok = true;
+            for (size_t i = 0; i < hns.size(); ++i) {
+                LONG idx = (LONG)i;
+                if (TT_64) { LONGLONG v = (LONGLONG)(intptr_t)hns[i]; if (sa_put_elem(nsa, &idx, &v) < 0) { ok = false; break; } }
+                else { LONG v = (LONG)(intptr_t)hns[i]; if (sa_put_elem(nsa, &idx, &v) < 0) { ok = false; break; } }
+            }
+            if (ok) {
+                res.vt = (VARTYPE)(VT_ARRAY | ptr_vt);
+                res.parray = nsa;
+            } else {
+                sa_destroy(nsa);
+                for (void *hn : hns) tt_UiaNodeRelease(hn);
+                hr = E_OUTOFMEMORY;
+            }
+        } else {
+            for (void *hn : hns) tt_UiaNodeRelease(hn);
+            hr = E_OUTOFMEMORY;
+        }
     }
     if (prov) prov->Release();
     if (hr == S_OK) memcpy(out_val, &res, sizeof res);

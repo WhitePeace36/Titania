@@ -438,19 +438,40 @@ int32_t &refs_of(Export *e, DWORD pid)
     e->refs.push_back({ pid, 0 });
     return e->refs.back().second;
 }
+bool av_filter(const EXCEPTION_RECORD *rec, void *) { return rec && rec->ExceptionCode == 0xC0000005u; }
+void release_thunk(void *arg) { static_cast<tt::IUnknown *>(arg)->Release(); }
+void disconnect_thunk(void *arg)
+{
+    auto *s = static_cast<tt::IUnknown *>(arg);
+    ((void (WINAPI *)(tt::IUnknown *))(*(void ***)s)[4])(s); /* IRpcStubBuffer/IRpcProxyBuffer::Disconnect */
+}
+/* Windows XP+ catches STATUS_ACCESS_VIOLATION from broken object destructors during stub teardown (marshal.c:2007, moniker.c) */
+void safe_release(tt::IUnknown *u)
+{
+    if (!u) return;
+    DWORD code = 0;
+    tt_seh_guard(release_thunk, u, av_filter, nullptr, &code);
+}
+void safe_disconnect(tt::IUnknown *s)
+{
+    if (!s) return;
+    DWORD code = 0;
+    tt_seh_guard(disconnect_thunk, s, av_filter, nullptr, &code);
+}
+
 struct Drop { Export *e; };
 void drop_export_now(void *arg)
 {
     Export *e = (Export *)arg;
     for (ExportItf *x : e->itfs) {
         if (x->stub) {
-            ((void (WINAPI *)(tt::IUnknown *))(*(void ***)x->stub)[4])(x->stub); /* IRpcStubBuffer::Disconnect */
-            x->stub->Release();
+            safe_disconnect(x->stub);
+            safe_release(x->stub);
         }
-        x->itf->Release();
+        safe_release(x->itf);
         delete x;
     }
-    e->identity->Release();
+    safe_release(e->identity);
     delete e;
 }
 /* the last reference went: forget the object and release it in its apartment; exp_lock held, dropped */
@@ -775,7 +796,7 @@ ULONG mgr_release(ProxyMgr *m)
         rpc(m->pid, w, M_RELEASE_SYNC, m->oid, IID_IUnknown, (DWORD)getpid(), 1, &rh, &rr, nullptr);
     }
     for (ProxyItf *p : m->itfs) {
-        if (p->ndr_buf) { ((void (WINAPI *)(tt::IUnknown *))(*(void ***)p->ndr_buf)[4])(p->ndr_buf); p->ndr_buf->Release(); }   /* Disconnect */
+        if (p->ndr_buf) { safe_disconnect(p->ndr_buf); safe_release(p->ndr_buf); }   /* Disconnect */
         delete p;
     }
     pthread_mutex_destroy(&m->lock);
@@ -1313,12 +1334,12 @@ void exec_ndr(CallJob &j)
         if (existing) {
             existing->AddRef();
             unpin_export(j.e, self);
-            ((void (WINAPI *)(tt::IUnknown *))(*(void ***)s)[4])(s); /* IRpcStubBuffer::Disconnect */
-            s->Release();
-            s->Release();
+            safe_disconnect(s);
+            safe_release(s);
+            safe_release(s);
             stub = existing;
         } else {
-            if (release_extra) { s->Release(); disconnect_stub = true; }
+            if (release_extra) { safe_release(s); disconnect_stub = true; }
             stub = s;
         }
     }
@@ -1326,8 +1347,8 @@ void exec_ndr(CallJob &j)
     size_t n = (size_t)(r.e - r.p);
     void *req = ndr_buffer(n);
     if (!req) {
-        if (disconnect_stub) ((void (WINAPI *)(tt::IUnknown *))(*(void ***)stub)[4])(stub);
-        stub->Release();
+        if (disconnect_stub) safe_disconnect(stub);
+        safe_release(stub);
         j.st = E_OUTOFMEMORY;
         return;
     }
@@ -1352,8 +1373,8 @@ void exec_ndr(CallJob &j)
     HRESULT hr = nia.hr;
     tt_com_call_client = outer;
     tt_com_call_impersonating = outer_imp;
-    if (disconnect_stub) ((void (WINAPI *)(tt::IUnknown *))(*(void ***)stub)[4])(stub);
-    stub->Release();
+    if (disconnect_stub) safe_disconnect(stub);
+    safe_release(stub);
     w.peer = j.client;
     if (hr >= 0) {
         w.v<int32_t>(0); w.v<int32_t>(0);
@@ -1927,10 +1948,10 @@ void orpc::apartment_ended(long apt)
             e->identity = nullptr;
         }
         for (tt::IUnknown *s : drop_stubs) {
-            ((void (WINAPI *)(tt::IUnknown *))(*(void ***)s)[4])(s); /* IRpcStubBuffer::Disconnect */
-            s->Release();
+            safe_disconnect(s);
+            safe_release(s);
         }
-        for (tt::IUnknown *u : drop) u->Release();
+        for (tt::IUnknown *u : drop) safe_release(u);
     }
     pthread_mutex_lock(&exp_lock);
     std::vector<Export *> unheld;

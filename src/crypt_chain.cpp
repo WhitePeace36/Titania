@@ -528,6 +528,45 @@ bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_
         if (!auto_failed) auto_failed = new std::vector<std::string>();
         auto_failed->push_back(hex);
     }
+    /* AIA caIssuers (1.3.6.1.5.5.7.48.2): fetch missing intermediate CA certificates when online */
+    if (!added && network) {
+        if (AIA *aia = decode_ext<AIA>(find_ext(top->pCertInfo, "1.3.6.1.5.5.7.1.1"), 32)) {
+            typedef const CERT_CONTEXT *(WINAPI *ccc_t)(DWORD, const BYTE *, DWORD);
+            typedef BOOL (WINAPI *add_t)(void *, DWORD, const BYTE *, DWORD, DWORD, const CERT_CONTEXT **);
+            auto pCCC = api<ccc_t>("crypt32", "CertCreateCertificateContext");
+            auto pAdd = api<add_t>("crypt32", "CertAddEncodedCertificateToStore");
+            for (DWORD i = 0; i < aia->cAccDescr && tries < 3 && mono_ms() < deadline; i++) {
+                const ACCESS_DESC &ad = aia->rgAccDescr[i];
+                if (!ad.pszAccessMethod || strcmp(ad.pszAccessMethod, "1.3.6.1.5.5.7.48.2")) continue;
+                if (ad.AccessLocation.dwAltNameChoice != 6 /* CERT_ALT_NAME_URL */ || !ad.AccessLocation.pwsz) continue;
+                std::string url = w2u(ad.AccessLocation.pwsz);
+                if (strncasecmp(url.c_str(), "http://", 7) && strncasecmp(url.c_str(), "https://", 8)) continue;
+                {
+                    tt::ScopedLock l(auto_lock);
+                    if (auto_offline_until && mono_ms() < auto_offline_until) break;
+                    if (auto_failed && std::find(auto_failed->begin(), auto_failed->end(), url) != auto_failed->end()) continue;
+                }
+                ++tries;
+                std::vector<BYTE> der;
+                fetch_result fr = fetch_root_file(url, deadline, der);
+                if (fr == FETCH_OK && !der.empty() && pCCC && pAdd) {
+                    if (const CERT_CONTEXT *cand = pCCC(1 /* X509_ASN_ENCODING */, der.data(), (DWORD)der.size())) {
+                        if (issuer_match(top, cand)) {
+                            pAdd(auto_store(), 1, der.data(), (DWORD)der.size(), 3 /* CERT_STORE_ADD_REPLACE_EXISTING */, nullptr);
+                            added = true;
+                        }
+                        cert_free(cand);
+                        if (added) break;
+                    }
+                }
+                tt::ScopedLock l(auto_lock);
+                if (fr == FETCH_UNREACHABLE) { auto_offline_until = mono_ms() + 5 * 60 * 1000; break; }
+                if (!auto_failed) auto_failed = new std::vector<std::string>();
+                auto_failed->push_back(url);
+            }
+            tt_heap_free(aia);
+        }
+    }
     return added;
 }
 /* Microsoft's disallowed list. The CTL names CERT_SIGNATURE_HASH_PROP_ID as its identifier, but its
@@ -643,7 +682,7 @@ chain_holder *build_chain(engine *e, const CERT_CONTEXT *leaf, uint64_t when, vo
     if (authroot) stores.push_back(auto_store());
     DWORD timeout = para && para->cbSize > offsetof(CHAIN_PARA, dwUrlRetrievalTimeout) && para->dwUrlRetrievalTimeout ? para->dwUrlRetrievalTimeout : e->timeout;
     uint64_t deadline = mono_ms() + timeout;   /* all URL retrieval of this chain together */
-    bool retried = false;
+    int retries = 0;
     /* signature checks are most of a chain's cost (4096-bit roots): each subject/issuer pair once,
      * keyed by the certificates' encodings (not thumbprints: a SHA-1 collision must not pass) */
     struct sig_memo { std::vector<BYTE> s, i; bool ok; };
@@ -707,9 +746,9 @@ again:
                     if (!store_has_cert(auto_roots, top)) auto_install(top->pbCertEncoded, top->cbCertEncoded, top_entry);
                     auto_trusted = true;
                 }
-            } else if (!ss && !retried && auto_retrieve_issuer(top, path, when, flags, !((flags | e->flags) & 0x4 /* CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL (chain or engine) */), deadline)) {
+            } else if (!ss && retries < 4 && auto_retrieve_issuer(top, path, when, flags, !((flags | e->flags) & 0x4 /* CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL (chain or engine) */), deadline)) {
                 for (auto *c : path) cert_free(c);
-                retried = true;
+                retries++;
                 goto again;
             }
         }
@@ -873,6 +912,20 @@ static WINAPI BOOL tt_CertCreateCertificateChainEngine(ENGINE_CONFIG *cfg, void 
         *out = nullptr;
         return fail(E_INVALIDARG_);
     }
+    if (cfg->hRestrictedRoot && store_is(cfg->hRestrictedRoot)) {
+        void *sys_root = system_store_open_loc("Root", cfg->dwFlags & 8);
+        typedef const CERT_CONTEXT *(WINAPI *enum_t)(void *, const CERT_CONTEXT *);
+        auto en = api<enum_t>("crypt32", "CertEnumCertificatesInStore");
+        bool missing = false;
+        if (sys_root && en) {
+            const CERT_CONTEXT *c = nullptr;
+            while ((c = en(cfg->hRestrictedRoot, c))) {
+                if (!store_has_cert(sys_root, c)) { cert_free(c); missing = true; break; }
+            }
+        }
+        if (sys_root) store_close(sys_root);
+        if (missing) { *out = nullptr; return fail(ERROR_FILE_NOT_FOUND); }
+    }
     *out = make_engine(cfg->dwFlags & 8 /* CERT_CHAIN_USE_LOCAL_MACHINE_STORE */, cfg);
     if (tt_debug >= 2) TT_TRACE("CertCreateCertificateChainEngine: ok eng=%p cbSize=%u flags=%#x\n",
                                 *out, (unsigned)cfg->cbSize, (unsigned)cfg->dwFlags);
@@ -888,6 +941,13 @@ static WINAPI BOOL tt_CertGetCertificateChain(void *eng, const CERT_CONTEXT *lea
         if (tt_debug) TT_TRACE("CertGetCertificateChain: invalid arg (leaf=%p out=%p para=%p res=%p)\n",
                                (const void *)leaf, (void *)out, (const void *)para, res);
         return fail(E_INVALIDARG_);
+    }
+    if (!leaf->pCertInfo || !leaf->pbCertEncoded || !leaf->cbCertEncoded) return fail(ERROR_INVALID_DATA);
+    {
+        DWORD derr = 0;
+        void *sc = decode_alloc(x509_type(1 /* X509_CERT */), leaf->pbCertEncoded, leaf->cbCertEncoded, &derr);
+        if (!sc) return fail(ERROR_INVALID_DATA);
+        tt_heap_free(sc);
     }
     /* cbSize is not validated on Windows: a zeroed CHAIN_PARA (cbSize 0) asks for no usage (bug: it was
      * E_INVALIDARG, and the VC++ 2010 setup engine, which passes one, refused its own signed cabinet);
@@ -1079,7 +1139,6 @@ bool read_ssl_extra(const POLICY_PARA *para, SSL_EXTRA *out)
 }
 static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const CHAIN *c, const POLICY_PARA *para, POLICY_STATUS *st)
 {
-    if (!c || !st) return fail(E_INVALIDARG_);
     uintptr_t id = (uintptr_t)policy;
     if (id >> 16) {
         static const struct { const char *oid; uintptr_t id; } named[] = { { "1.3.6.1.4.1.311.10.3.1", 0 } };
@@ -1094,6 +1153,7 @@ static WINAPI BOOL tt_CertVerifyCertificateChainPolicy(const char *policy, const
         return fail(ERROR_FILE_NOT_FOUND);
     }
     if (id < 1 || id > 9) { TT_TRACE("CertVerifyCertificateChainPolicy: unknown policy %lu\n", (unsigned long)id); return fail(ERROR_FILE_NOT_FOUND); }
+    if (!c || !st) return fail(E_INVALIDARG_);
     DWORD flags = para ? para->dwFlags : 0;
     switch (id) {
     case 1: /* BASE */ base_policy(c, flags, st); break;

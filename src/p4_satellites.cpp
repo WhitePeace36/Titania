@@ -393,6 +393,7 @@ TT_GUID(IID_IMimeAllocator_,       0xc5588351, 0x7f86, 0x11d0, 0x82, 0x52, 0x00,
 TT_GUID(IID_IMimeSecurity_,        0xc5588353, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
 TT_GUID(IID_IMimeInternational_,   0xc5588349, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
 TT_GUID(IID_IMultiLanguage_,       0x275c23e1, 0x3747, 0x11d0, 0x9f, 0xea, 0x00, 0xaa, 0x00, 0x3f, 0x86, 0x46);
+TT_GUID(IID_IMLangConvertCharset_, 0xd66d6f98, 0xcdaa, 0x11d0, 0xb8, 0x22, 0x00, 0xc0, 0x4f, 0xc9, 0xb3, 0x1f);
 TT_GUID(CLSID_CMultiLanguage_,     0x275c23e2, 0x3747, 0x11d0, 0x9f, 0xea, 0x00, 0xaa, 0x00, 0x3f, 0x86, 0x46);
 TT_GUID(IID_IMimePropertySchema_,  0xfd853cec, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
 TT_GUID(IID_ISMTPTransport_,       0x83303520, 0x4182, 0x11d1, 0xaa, 0x67, 0x00, 0x60, 0xb0, 0xec, 0x02, 0x7b);
@@ -642,6 +643,8 @@ static const CharsetEntry *find_charset_by_handle(HANDLE h)
 static const CharsetEntry *find_charset_by_name(const char *name)
 {
     if (!name) return nullptr;
+    if (!strcasecmp(name, "ascii")) name = "us-ascii";
+    else if (!strcasecmp(name, "iso8859-1")) name = "iso-8859-1";
     for (const auto &c : kCharsets) if (!strcasecmp(c.name, name)) return &c;
     return nullptr;
 }
@@ -992,6 +995,181 @@ struct IMultiLanguage_sat : tt::IUnknown {
                                                 DWORD dwProperty, void **ppMLangConvertCharset) = 0;
 };
 
+struct IMLangConvertCharset_sat : tt::IUnknown {
+    virtual HRESULT WINAPI Initialize(UINT uiSrcCodePage, UINT uiDstCodePage, DWORD dwProperty) = 0;
+    virtual HRESULT WINAPI GetSourceCodePage(UINT *puiSrcCodePage) = 0;
+    virtual HRESULT WINAPI GetDestinationCodePage(UINT *puiDstCodePage) = 0;
+    virtual HRESULT WINAPI GetProperty(DWORD *pdwProperty) = 0;
+    virtual HRESULT WINAPI DoConversion(BYTE *pSrcStr, UINT *pcSrcSize, BYTE *pDstStr, UINT *pcDstSize) = 0;
+    virtual HRESULT WINAPI DoConversionToUnicode(char *pSrcStr, UINT *pcSrcSize, WCHAR *pDstStr, UINT *pcDstSize) = 0;
+    virtual HRESULT WINAPI DoConversionFromUnicode(WCHAR *pSrcStr, UINT *pcSrcSize, char *pDstStr, UINT *pcDstSize) = 0;
+};
+
+struct MLangConvertCharsetImpl final : IMLangConvertCharset_sat {
+    std::atomic<ULONG> ref_{1};
+    UINT src_cp_ = 0;
+    UINT dst_cp_ = 0;
+    DWORD prop_ = 0;
+
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+        HRESULT err = E_POINTER;
+        const GUID *piid = sat_probe_qi(riid, ppv, &err);
+        if (!piid) return err;
+        if (*piid == IID_IUnknown || *piid == IID_IMLangConvertCharset_) {
+            AddRef(); *ppv = static_cast<IMLangConvertCharset_sat *>(this); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    HRESULT WINAPI Initialize(UINT src, UINT dst, DWORD prop) override {
+        src_cp_ = src; dst_cp_ = dst; prop_ = prop;
+        if (src != 1200u && dst != 1200u && src != dst) return S_FALSE;
+        return S_OK;
+    }
+    HRESULT WINAPI GetSourceCodePage(UINT *p) override {
+        if (!p) return E_INVALIDARG;
+        if (!tt_mem_writable(p, sizeof(UINT))) return E_POINTER;
+        *p = src_cp_; return S_OK;
+    }
+    HRESULT WINAPI GetDestinationCodePage(UINT *p) override {
+        if (!p) return E_INVALIDARG;
+        if (!tt_mem_writable(p, sizeof(UINT))) return E_POINTER;
+        *p = dst_cp_; return S_OK;
+    }
+    HRESULT WINAPI GetProperty(DWORD *p) override {
+        if (!p) return E_INVALIDARG;
+        if (!tt_mem_writable(p, sizeof(DWORD))) return E_POINTER;
+        *p = prop_; return S_OK;
+    }
+    HRESULT WINAPI DoConversionToUnicode(char *src, UINT *pcSrc, WCHAR *dst, UINT *pcDst) override {
+        if (!src || !pcDst || !tt_mem_writable(pcDst, sizeof(UINT))) return E_FAIL;
+        if (pcSrc && !tt_mem_writable(pcSrc, sizeof(UINT))) return E_FAIL;
+        UINT slen = pcSrc ? *pcSrc : (UINT)-1;
+        if (slen == (UINT)-1) {
+            size_t measured = 0;
+            if (!tt_safe_strnlen(src, 1, 1u << 20, &measured)) return E_FAIL;
+            slen = (UINT)measured;
+        } else if (slen > (1u << 28) || (slen && !tt_mem_readable(src, slen))) {
+            return E_FAIL;
+        }
+        UINT dcap = *pcDst;
+        if (dcap > (1u << 28) || (dcap && (!dst || !tt_mem_writable(dst, (size_t)dcap * sizeof(WCHAR))))) return E_FAIL;
+        if (slen == 0) {
+            if (pcSrc) *pcSrc = 0;
+            *pcDst = 0;
+            return S_OK;
+        }
+        if (src_cp_ == 1200u) {
+            UINT chars = slen / 2u;
+            if (!dst || dcap == 0) {
+                if (pcSrc) *pcSrc = chars * 2u;
+                *pcDst = chars;
+                return S_OK;
+            }
+            UINT take = chars < dcap ? chars : dcap;
+            memcpy(dst, src, (size_t)take * sizeof(WCHAR));
+            if (pcSrc) *pcSrc = take * 2u;
+            *pcDst = take;
+            return S_OK;
+        }
+        using mbtwc_t = int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int);
+        auto mbtwc = (mbtwc_t)tt_builtin_lookup("kernel32", "MultiByteToWideChar");
+        if (!mbtwc) return E_FAIL;
+        int need = mbtwc(src_cp_, 0, src, (int)slen, nullptr, 0);
+        if (need <= 0) return E_FAIL;
+        if (!dst || dcap == 0) {
+            if (pcSrc) *pcSrc = slen;
+            *pcDst = (UINT)need;
+            return S_OK;
+        }
+        int got = mbtwc(src_cp_, 0, src, (int)slen, dst, (int)dcap);
+        if (got <= 0) return E_FAIL;
+        if (pcSrc) *pcSrc = slen;
+        *pcDst = (UINT)got;
+        return S_OK;
+    }
+    HRESULT WINAPI DoConversionFromUnicode(WCHAR *src, UINT *pcSrc, char *dst, UINT *pcDst) override {
+        if (!src || !pcDst || !tt_mem_writable(pcDst, sizeof(UINT))) return E_FAIL;
+        if (pcSrc && !tt_mem_writable(pcSrc, sizeof(UINT))) return E_FAIL;
+        UINT slen = pcSrc ? *pcSrc : (UINT)-1;
+        if (slen == (UINT)-1) {
+            size_t measured = 0;
+            if (!tt_safe_wcsnlen(src, 1u << 20, &measured)) return E_FAIL;
+            slen = (UINT)measured;
+        } else if (slen > (1u << 28) || (slen && !tt_mem_readable(src, (size_t)slen * sizeof(WCHAR)))) {
+            return E_FAIL;
+        }
+        UINT dcap = *pcDst;
+        if (dcap > (1u << 28) || (dcap && (!dst || !tt_mem_writable(dst, dcap)))) return E_FAIL;
+        if (slen == 0) {
+            if (pcSrc) *pcSrc = 0;
+            *pcDst = 0;
+            return S_OK;
+        }
+        if (dst_cp_ == 1200u) {
+            UINT bytes = slen * 2u;
+            if (!dst || dcap == 0) {
+                if (pcSrc) *pcSrc = slen;
+                *pcDst = bytes;
+                return S_OK;
+            }
+            UINT take = (dcap / 2u) < slen ? (dcap / 2u) : slen;
+            memcpy(dst, src, (size_t)take * sizeof(WCHAR));
+            if (pcSrc) *pcSrc = take;
+            *pcDst = take * 2u;
+            return S_OK;
+        }
+        using wctmb_t = int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *);
+        auto wctmb = (wctmb_t)tt_builtin_lookup("kernel32", "WideCharToMultiByte");
+        if (!wctmb) return E_FAIL;
+        int need = wctmb(dst_cp_, 0, src, (int)slen, nullptr, 0, nullptr, nullptr);
+        if (need <= 0) return E_FAIL;
+        if (!dst || dcap == 0) {
+            if (pcSrc) *pcSrc = slen;
+            *pcDst = (UINT)need;
+            return S_OK;
+        }
+        int got = wctmb(dst_cp_, 0, src, (int)slen, dst, (int)dcap, nullptr, nullptr);
+        if (got <= 0) return E_FAIL;
+        if (pcSrc) *pcSrc = slen;
+        *pcDst = (UINT)got;
+        return S_OK;
+    }
+    HRESULT WINAPI DoConversion(BYTE *src, UINT *pcSrc, BYTE *dst, UINT *pcDst) override {
+        if (!src || !pcDst || !tt_mem_writable(pcDst, sizeof(UINT))) return E_FAIL;
+        if (pcSrc && !tt_mem_writable(pcSrc, sizeof(UINT))) return E_FAIL;
+        if (dst_cp_ == 1200u) {
+            UINT wc = *pcDst / 2u;
+            HRESULT hr = DoConversionToUnicode((char *)src, pcSrc, (WCHAR *)dst, &wc);
+            if (SUCCEEDED(hr)) *pcDst = wc * 2u;
+            return hr;
+        }
+        if (src_cp_ == 1200u) {
+            UINT sc = pcSrc && *pcSrc != (UINT)-1 ? (*pcSrc / 2u) : (UINT)-1;
+            HRESULT hr = DoConversionFromUnicode((WCHAR *)src, &sc, (char *)dst, pcDst);
+            if (SUCCEEDED(hr) && pcSrc) *pcSrc = sc * 2u;
+            return hr;
+        }
+        UINT slen = pcSrc ? *pcSrc : (UINT)-1;
+        UINT wlen = 0;
+        HRESULT hr = DoConversionToUnicode((char *)src, &slen, nullptr, &wlen);
+        if (FAILED(hr)) return hr;
+        if (wlen > (16u << 20)) return E_OUTOFMEMORY;
+        WCHAR *tmp = wlen ? (WCHAR *)malloc((size_t)wlen * sizeof(WCHAR)) : nullptr;
+        if (wlen && !tmp) return E_OUTOFMEMORY;
+        UINT slen2 = slen, wlen2 = wlen;
+        if (wlen) {
+            hr = DoConversionToUnicode((char *)src, &slen2, tmp, &wlen2);
+            if (FAILED(hr)) { free(tmp); return hr; }
+        }
+        hr = DoConversionFromUnicode(tmp ? tmp : (WCHAR *)u"", &wlen2, (char *)dst, pcDst);
+        free(tmp);
+        if (SUCCEEDED(hr) && pcSrc) *pcSrc = slen2;
+        return hr;
+    }
+};
+
 struct MultiLanguageImpl final : IMultiLanguage_sat {
     std::atomic<ULONG> ref_{1};
     static void copy_ascii_w(WCHAR *dst, size_t cap, const char *src) {
@@ -1011,7 +1189,8 @@ struct MultiLanguageImpl final : IMultiLanguage_sat {
     ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
     HRESULT WINAPI GetNumberOfCodePageInfo(UINT *pc) override {
-        if (!pc || !tt_mem_writable(pc, sizeof(UINT))) return E_POINTER;
+        if (!pc) return E_INVALIDARG;
+        if (!tt_mem_writable(pc, sizeof(UINT))) return E_POINTER;
         *pc = (UINT)(sizeof(kCharsets) / sizeof(kCharsets[0]));
         return S_OK;
     }
@@ -1052,7 +1231,8 @@ struct MultiLanguageImpl final : IMultiLanguage_sat {
         memset(info, 0, sizeof(*info));
         info->uiCodePage = c->cpiWin;
         info->uiInternetEncoding = c->cpiInet;
-        copy_ascii_w(info->wszCharset, 50, c->name);
+        for (char &ch : nm) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+        copy_ascii_w(info->wszCharset, 50, nm.c_str());
         return S_OK;
     }
     HRESULT WINAPI IsConvertible(DWORD, DWORD) override { return S_OK; }
@@ -1070,9 +1250,16 @@ struct MultiLanguageImpl final : IMultiLanguage_sat {
         return E_NOTIMPL;
     }
     HRESULT WINAPI GetRfc1766Info(LCID, void *) override { return E_NOTIMPL; }
-    HRESULT WINAPI CreateConvertCharset(UINT, UINT, DWORD, void **p) override {
-        if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
-        return E_NOTIMPL;
+    HRESULT WINAPI CreateConvertCharset(UINT src, UINT dst, DWORD prop, void **p) override {
+        if (!p) return E_INVALIDARG;
+        if (!tt_mem_writable(p, sizeof(void *))) return E_POINTER;
+        *p = nullptr;
+        auto *conv = new (std::nothrow) MLangConvertCharsetImpl();
+        if (!conv) return E_OUTOFMEMORY;
+        HRESULT hr = conv->Initialize(src, dst, prop);
+        if (FAILED(hr)) { conv->Release(); return hr; }
+        *p = static_cast<IMLangConvertCharset_sat *>(conv);
+        return hr;
     }
 };
 

@@ -3584,6 +3584,38 @@ TT_GUID(IID_IProgressDialog_,        0xebbc7c04, 0x315e, 0x11d2, 0xb6, 0x2f, 0x0
 TT_GUID(IID_IRunnableTask_,          0x85788d00, 0x6807, 0x11d0, 0xb8, 0x10, 0x00, 0xc0, 0x4f, 0xd7, 0x06, 0xec);
 TT_GUID(IID_INameSpaceTreeControl_,  0x028212a3, 0xb627, 0x47e9, 0x88, 0x56, 0xc1, 0x42, 0x65, 0x55, 0x4e, 0x4f);
 TT_GUID(IID_INameSpaceTreeControl2_, 0x7cc7aed8, 0x290e, 0x49bc, 0x89, 0x45, 0xc1, 0x40, 0x1c, 0xc9, 0x30, 0x6c);
+TT_GUID(IID_INameSpaceTreeControlEvents_, 0x93d77985, 0xb3d8, 0x4484, 0x83, 0x18, 0x67, 0x2c, 0xdd, 0xa0, 0x02, 0xce);
+TT_GUID(IID_INameSpaceTreeControlCustomDraw_, 0x2d3ba758, 0x33ee, 0x42d5, 0xbb, 0x7b, 0x5f, 0x34, 0x31, 0xd8, 0x6c, 0x78);
+TT_GUID(BHID_EnumItems_nstc_, 0x94f60519, 0x2850, 0x4924, 0xaa, 0x5a, 0xd1, 0x5e, 0x84, 0x86, 0x80, 0x39);
+TT_GUID(IID_IEnumShellItems_nstc_, 0x70629033, 0xe363, 0x4a28, 0xa5, 0x67, 0x0d, 0xb7, 0x80, 0x06, 0xe6, 0xd7);
+
+struct IEnumShellItems_nstc_ : tt::IUnknown {
+    virtual HRESULT WINAPI Next(ULONG celt, IShellItem_ **rgelt, ULONG *pceltFetched) = 0;
+    virtual HRESULT WINAPI Skip(ULONG celt) = 0;
+    virtual HRESULT WINAPI Reset() = 0;
+    virtual HRESULT WINAPI Clone(IEnumShellItems_nstc_ **ppenum) = 0;
+};
+
+struct INameSpaceTreeControlEvents_ : tt::IUnknown {
+    virtual HRESULT WINAPI OnItemClick(IShellItem_ *psi, DWORD hitTest, DWORD clickType) = 0;
+    virtual HRESULT WINAPI OnPropertyItemCommit(IShellItem_ *psi) = 0;
+    virtual HRESULT WINAPI OnItemStateChanging(IShellItem_ *psi, DWORD mask, DWORD state) = 0;
+    virtual HRESULT WINAPI OnItemStateChanged(IShellItem_ *psi, DWORD mask, DWORD state) = 0;
+    virtual HRESULT WINAPI OnSelectionChanged(IShellItemArray_ *psiaSelection) = 0;
+    virtual HRESULT WINAPI OnKeyboardInput(UINT uMsg, WPARAM wp, LPARAM lp) = 0;
+    virtual HRESULT WINAPI OnBeforeExpand(IShellItem_ *psi) = 0;
+    virtual HRESULT WINAPI OnAfterExpand(IShellItem_ *psi) = 0;
+    virtual HRESULT WINAPI OnBeginLabelEdit(IShellItem_ *psi) = 0;
+    virtual HRESULT WINAPI OnEndLabelEdit(IShellItem_ *psi) = 0;
+    virtual HRESULT WINAPI OnGetToolTip(IShellItem_ *psi, WCHAR *pszTip, int cchTip) = 0;
+    virtual HRESULT WINAPI OnBeforeItemDelete(IShellItem_ *psi) = 0;
+    virtual HRESULT WINAPI OnItemAdded(IShellItem_ *psi, BOOL fIsRoot) = 0;
+    virtual HRESULT WINAPI OnItemDeleted(IShellItem_ *psi, BOOL fIsRoot) = 0;
+    virtual HRESULT WINAPI OnBeforeContextMenu(IShellItem_ *psi, const GUID &riid, void **ppv) = 0;
+    virtual HRESULT WINAPI OnAfterContextMenu(IShellItem_ *psi, tt::IUnknown *pcmIn, const GUID &riid, void **ppv) = 0;
+    virtual HRESULT WINAPI OnBeforeStateImageChange(IShellItem_ *psi) = 0;
+    virtual HRESULT WINAPI OnGetDefaultIconIndex(IShellItem_ *psi, int *piDef, int *piOpen) = 0;
+};
 
 struct IObjMgr_ : tt::IUnknown {
     virtual HRESULT WINAPI Append(tt::IUnknown *punk) = 0;
@@ -4258,10 +4290,18 @@ class NameSpaceTreeControlImpl final : public INameSpaceTreeControl2_ {
     DWORD style_ = 0;
     DWORD style2_ = 0;
     std::u16string theme_;
-    DWORD next_cookie_ = 1;
-    std::map<DWORD, tt::IUnknown *> sinks_;
+    ComBox *events_box_ = nullptr;
     std::vector<TreeNode> nodes_;
     std::unordered_map<uintptr_t, int32_t> item_custom_;
+
+    ComBox *acquire_events()
+    {
+        pthread_mutex_lock(&mu_);
+        ComBox *b = events_box_;
+        if (b) b->pin();
+        pthread_mutex_unlock(&mu_);
+        return b;
+    }
 
     static void co_free(void *p)
     {
@@ -4352,40 +4392,60 @@ private:
     void populate_children(ComBox *parent_box, IShellItem_ *parent_item)
     {
         if (!parent_box || !parent_item) return;
-        std::u16string path = item_display_name(parent_item, 0x80058000 /* SIGDN_FILESYSPATH */);
-        if (path.empty()) return;
-        std::u16string pat = path;
-        if (pat.back() != u'\\' && pat.back() != u'/') pat.push_back(u'\\');
-        pat.push_back(u'*');
-
-        struct WFD_ {
-            DWORD attrs; DWORD ftc[2], fta[2], ftw[2]; DWORD szh, szl, r0, r1;
-            WCHAR name[260]; WCHAR alt[14];
-        } fd = {};
-        typedef HANDLE (WINAPI *fff_t)(const WCHAR *, void *);
-        typedef BOOL (WINAPI *fnf_t)(HANDLE, void *);
-        typedef BOOL (WINAPI *fc_t)(HANDLE);
-        typedef HRESULT (WINAPI *scipn_t)(const WCHAR *, void *, const GUID *, void **);
-        auto fff = (fff_t)tt_builtin_lookup("kernel32", "FindFirstFileW");
-        auto fnf = (fnf_t)tt_builtin_lookup("kernel32", "FindNextFileW");
-        auto fc = (fc_t)tt_builtin_lookup("kernel32", "FindClose");
-        auto scipn = (scipn_t)tt_builtin_lookup("shell32", "SHCreateItemFromParsingName");
-        if (!fff || !fnf || !fc || !scipn) return;
-
-        HANDLE h = fff((const WCHAR *)pat.c_str(), &fd);
-        if (h == (HANDLE)(uintptr_t)-1) return;
         std::vector<std::pair<std::u16string, ComBox *>> kids;
-        do {
-            const char16_t *n = (const char16_t *)fd.name;
-            if ((n[0] == u'.' && n[1] == 0) || (n[0] == u'.' && n[1] == u'.' && n[2] == 0)) continue;
-            std::u16string full = path;
-            if (full.back() != u'\\' && full.back() != u'/') full.push_back(u'\\');
-            full += n;
+        IEnumShellItems_nstc_ *es = nullptr;
+        if (parent_item->BindToHandler(nullptr, BHID_EnumItems_nstc_, IID_IEnumShellItems_nstc_, (void **)&es) == S_OK && es) {
             IShellItem_ *child = nullptr;
-            if (scipn((const WCHAR *)full.c_str(), nullptr, &IID_IShellItem_p2, (void **)&child) == S_OK && child)
-                kids.push_back({ n, new ComBox(child) });
-        } while (fnf(h, &fd));
-        fc(h);
+            ULONG got = 0;
+            while (kids.size() < 256 && es->Next(1, &child, &got) == S_OK && got == 1 && child) {
+                std::u16string nm = item_display_name(child, 0 /* SIGDN_NORMALDISPLAY */);
+                ComBox *cb = new (std::nothrow) ComBox(child);
+                if (cb) kids.push_back({ std::move(nm), cb });
+                else child->Release();
+                child = nullptr;
+            }
+            es->Release();
+        }
+        if (kids.empty()) {
+            std::u16string path = item_display_name(parent_item, 0x80058000 /* SIGDN_FILESYSPATH */);
+            if (!path.empty()) {
+                std::u16string pat = path;
+                if (pat.back() != u'\\' && pat.back() != u'/') pat.push_back(u'\\');
+                pat.push_back(u'*');
+                struct WFD_ {
+                    DWORD attrs; DWORD ftc[2], fta[2], ftw[2]; DWORD szh, szl, r0, r1;
+                    WCHAR name[260]; WCHAR alt[14];
+                } fd = {};
+                typedef HANDLE (WINAPI *fff_t)(const WCHAR *, void *);
+                typedef BOOL (WINAPI *fnf_t)(HANDLE, void *);
+                typedef BOOL (WINAPI *fc_t)(HANDLE);
+                typedef HRESULT (WINAPI *scipn_t)(const WCHAR *, void *, const GUID *, void **);
+                auto fff = (fff_t)tt_builtin_lookup("kernel32", "FindFirstFileW");
+                auto fnf = (fnf_t)tt_builtin_lookup("kernel32", "FindNextFileW");
+                auto fc = (fc_t)tt_builtin_lookup("kernel32", "FindClose");
+                auto scipn = (scipn_t)tt_builtin_lookup("shell32", "SHCreateItemFromParsingName");
+                if (fff && fnf && fc && scipn) {
+                    HANDLE h = fff((const WCHAR *)pat.c_str(), &fd);
+                    if (h != (HANDLE)(uintptr_t)-1) {
+                        do {
+                            const char16_t *n = (const char16_t *)fd.name;
+                            if ((n[0] == u'.' && n[1] == 0) || (n[0] == u'.' && n[1] == u'.' && n[2] == 0)) continue;
+                            std::u16string full = path;
+                            if (full.back() != u'\\' && full.back() != u'/') full.push_back(u'\\');
+                            full += n;
+                            IShellItem_ *child = nullptr;
+                            if (scipn((const WCHAR *)full.c_str(), nullptr, &IID_IShellItem_p2, (void **)&child) == S_OK && child) {
+                                ComBox *cb = new (std::nothrow) ComBox(child);
+                                if (cb) kids.push_back({ n, cb });
+                                else child->Release();
+                            }
+                        } while (kids.size() < 256 && fnf(h, &fd));
+                        fc(h);
+                    }
+                }
+            }
+        }
+        if (kids.empty()) return;
 
         /* Re-resolve parent_box under mu_ to avoid TOCTOU stale parent_idx or self-cycle. */
         HANDLE parent_hti = nullptr;
@@ -4412,6 +4472,8 @@ private:
         pthread_mutex_unlock(&mu_);
 
         for (auto *b : drop) if (b) b->unpin();
+        ComBox *evb = acquire_events();
+        auto *ev = evb ? static_cast<INameSpaceTreeControlEvents_ *>(evb->ptr) : nullptr;
         for (auto &k : tv_pending) {
             HANDLE chti = tv_insert(parent_hti, k.first);
             if (chti) {
@@ -4421,8 +4483,10 @@ private:
                 }
                 pthread_mutex_unlock(&mu_);
             }
+            if (ev && k.second->ptr) ev->OnItemAdded(static_cast<IShellItem_ *>(k.second->ptr), FALSE);
             k.second->unpin();
         }
+        if (evb) evb->unpin();
         if (tv && parent_hti) {
             if (auto sm = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW"))
                 sm(tv, 0x1102 /* TVM_EXPAND */, 2 /* TVE_EXPAND */, (LPARAM)parent_hti);
@@ -4467,7 +4531,7 @@ private:
         destroy_host_hwnd(hwnd_host_);
         hwnd_host_ = nullptr;
         hwnd_tv_ = nullptr;
-        for (auto &kv : sinks_) if (kv.second) kv.second->Release();
+        if (events_box_) events_box_->unpin();
         for (auto &n : nodes_) if (n.box) n.box->unpin();
         pthread_mutex_destroy(&mu_);
     }
@@ -4548,24 +4612,37 @@ public:
         if (!probe_write(pdwCookie)) return E_POINTER;
         *pdwCookie = 0;
         if (!punk) return E_POINTER;
-        punk->AddRef();
         pthread_mutex_lock(&mu_);
-        DWORD c = next_cookie_++;
-        sinks_[c] = punk;
+        bool already = (events_box_ != nullptr);
         pthread_mutex_unlock(&mu_);
-        *pdwCookie = c;
+        if (already) return E_FAIL;
+        INameSpaceTreeControlEvents_ *ev = nullptr;
+        tt::IUnknown *cd = nullptr;
+        (void)punk->QueryInterface(IID_INameSpaceTreeControlEvents_, (void **)&ev);
+        (void)punk->QueryInterface(IID_INameSpaceTreeControlCustomDraw_, (void **)&cd);
+        if (cd) cd->Release();
+        if (!ev) return E_FAIL;
+        ComBox *box = new (std::nothrow) ComBox(ev);
+        if (!box) { ev->Release(); return E_OUTOFMEMORY; }
+        pthread_mutex_lock(&mu_);
+        if (events_box_) {
+            pthread_mutex_unlock(&mu_);
+            box->unpin();
+            return E_FAIL;
+        }
+        events_box_ = box;
+        pthread_mutex_unlock(&mu_);
+        *pdwCookie = 1;
         return S_OK;
     }
-    HRESULT WINAPI TreeUnadvise(DWORD dwCookie) override
+    HRESULT WINAPI TreeUnadvise(DWORD) override
     {
-        tt::IUnknown *old = nullptr;
+        ComBox *old = nullptr;
         pthread_mutex_lock(&mu_);
-        auto it = sinks_.find(dwCookie);
-        if (it == sinks_.end()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
-        old = it->second;
-        sinks_.erase(it);
+        old = events_box_;
+        events_box_ = nullptr;
         pthread_mutex_unlock(&mu_);
-        if (old) old->Release();
+        if (old) old->unpin();
         return S_OK;
     }
     HRESULT WINAPI AppendRoot(IShellItem_ *psiRoot, DWORD, DWORD grfRootStyle, tt::IUnknown *) override
@@ -4588,10 +4665,16 @@ public:
         n.state = expand ? 0x0002u : 0u;
         nodes_.push_back(n);
         pthread_mutex_unlock(&mu_);
+        ComBox *evb = acquire_events();
+        auto *ev = evb ? static_cast<INameSpaceTreeControlEvents_ *>(evb->ptr) : nullptr;
+        if (ev) ev->OnItemAdded(psiRoot, TRUE);
         if (expand) {
+            if (ev) ev->OnBeforeExpand(psiRoot);
             populate_children(cb, psiRoot);
+            if (ev) ev->OnAfterExpand(psiRoot);
             cb->unpin();
         }
+        if (evb) evb->unpin();
         return S_OK;
     }
     HRESULT WINAPI InsertRoot(int32_t iIndex, IShellItem_ *psiRoot, DWORD grfEnumFlags, DWORD grfRootStyle, tt::IUnknown *pif) override
@@ -4643,7 +4726,13 @@ public:
             if (auto sm = (LRESULT (WINAPI *)(HWND, UINT, WPARAM, LPARAM))tt_builtin_lookup("user32", "SendMessageW"))
                 sm(tv, 0x1101 /* TVM_DELETEITEM */, 0, (LPARAM)del_hti);
         }
-        for (auto *r : drop) if (r) r->unpin();
+        ComBox *evb = acquire_events();
+        auto *ev = evb ? static_cast<INameSpaceTreeControlEvents_ *>(evb->ptr) : nullptr;
+        for (size_t i = drop.size(); i-- > 0;) {
+            if (ev && drop[i] && drop[i]->ptr) ev->OnItemDeleted(static_cast<IShellItem_ *>(drop[i]->ptr), i == 0 ? TRUE : FALSE);
+            if (drop[i]) drop[i]->unpin();
+        }
+        if (evb) evb->unpin();
         return drop.empty() ? HRESULT_ERROR_NOT_FOUND_ : S_OK;
     }
     HRESULT WINAPI RemoveAllRoots() override
@@ -4653,7 +4742,13 @@ public:
         drop.swap(nodes_);
         pthread_mutex_unlock(&mu_);
         tv_clear();
-        for (auto &n : drop) if (n.box) n.box->unpin();
+        ComBox *evb = acquire_events();
+        auto *ev = evb ? static_cast<INameSpaceTreeControlEvents_ *>(evb->ptr) : nullptr;
+        for (auto &n : drop) {
+            if (ev && n.box && n.box->ptr) ev->OnItemDeleted(static_cast<IShellItem_ *>(n.box->ptr), n.parent == -1 ? TRUE : FALSE);
+            if (n.box) n.box->unpin();
+        }
+        if (evb) evb->unpin();
         return S_OK;
     }
     HRESULT WINAPI GetRootItems(IShellItemArray_ **ppsiaRootItems) override
@@ -4683,27 +4778,51 @@ public:
         if (!psi) return E_POINTER;
         int idx = find_node_index(psi);
         if (idx < 0) return E_INVALIDARG;
+        DWORD eff_mask = mask & 0x000Fu; /* SELECTED(1) | EXPANDED(2) | BOLD(4) | DISABLED(8) */
+        DWORD eff_flags = flags & 0x000Fu;
+        if ((mask & 0x0010u /* NSTCIS_SELECTEDNOEXPAND */) && (flags & 0x0010u)) {
+            eff_mask |= 0x0001u;
+            eff_flags |= 0x0001u;
+        }
         ComBox *expand_box = nullptr;
+        bool did_expand = false, sel_changed = false;
         pthread_mutex_lock(&mu_);
         if (idx >= (int)nodes_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
-        nodes_[idx].state = (nodes_[idx].state & ~mask) | (flags & mask);
-        if (mask & 0x0002u /* NSTCIS_EXPANDED */) {
-            if (flags & 0x0002u) {
-                nodes_[idx].expanded = true;
-                if (!nodes_[idx].populated) {
-                    nodes_[idx].populated = true;
-                    expand_box = nodes_[idx].box;
-                    if (expand_box) expand_box->pin();
-                }
-            } else {
-                nodes_[idx].expanded = false;
+        DWORD old_state = nodes_[idx].state;
+        DWORD new_state = (old_state & ~eff_mask) | (eff_flags & eff_mask);
+        if (new_state & 0x0008u /* NSTCIS_DISABLED */) new_state &= ~0x0001u;
+        nodes_[idx].state = new_state;
+        sel_changed = ((old_state & 0x0001u) != (new_state & 0x0001u));
+        if ((new_state & 0x0002u) && !(old_state & 0x0002u)) {
+            nodes_[idx].expanded = true;
+            did_expand = true;
+            if (!nodes_[idx].populated) {
+                nodes_[idx].populated = true;
+                expand_box = nodes_[idx].box;
+                if (expand_box) expand_box->pin();
             }
+        } else if (!(new_state & 0x0002u) && (old_state & 0x0002u)) {
+            nodes_[idx].expanded = false;
         }
         pthread_mutex_unlock(&mu_);
-        if (expand_box) {
-            populate_children(expand_box, psi);
+        ComBox *evb = acquire_events();
+        auto *ev = evb ? static_cast<INameSpaceTreeControlEvents_ *>(evb->ptr) : nullptr;
+        if (did_expand) {
+            if (ev) ev->OnBeforeExpand(psi);
+            if (expand_box) {
+                populate_children(expand_box, psi);
+                expand_box->unpin();
+            }
+            if (ev) ev->OnAfterExpand(psi);
+        } else if (expand_box) {
             expand_box->unpin();
         }
+        if (sel_changed && ev) {
+            IShellItemArray_ *arr = nullptr;
+            if (GetSelectedItems(&arr) != S_OK || !arr) arr = new (std::nothrow) NstcItemArrayImpl({});
+            if (arr) { ev->OnSelectionChanged(arr); arr->Release(); }
+        }
+        if (evb) evb->unpin();
         return S_OK;
     }
     HRESULT WINAPI GetItemState(IShellItem_ *psi, DWORD mask, DWORD *pFlags) override
@@ -4774,6 +4893,7 @@ public:
     {
         if (!probe_out_ptr((void **)ppsiNext)) return E_POINTER;
         int idx = psi ? find_node_index(psi) : -1;
+        if (psi && idx < 0) return E_INVALIDARG;
         ComBox *found = nullptr;
         pthread_mutex_lock(&mu_);
         if (idx >= 0 && idx < (int)nodes_.size()) {

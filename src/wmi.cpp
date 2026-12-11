@@ -87,6 +87,7 @@ static void add_b(object &o, const char *n, bool v) { o.props.push_back({ n, CIM
 static void add_null(object &o, const char *n, int cim = CIM_STRING) { o.props.push_back({ n, cim, "", 0, true, 0.0, {}, 0, false, {}, {}, {} }); }
 static void add_u8_arr(object &o, const char *n, std::vector<uint8_t> v) { o.props.push_back({ n, CIM_UINT8 | CIM_FLAG_ARRAY, "", 0, false, 0.0, {}, 0, false, std::move(v), {}, {} }); }
 static void add_u16_arr(object &o, const char *n, std::vector<int32_t> v) { o.props.push_back({ n, CIM_UINT16 | CIM_FLAG_ARRAY, "", 0, false, 0.0, {}, 0, false, {}, std::move(v), {} }); }
+static void add_i32_arr(object &o, const char *n, std::vector<int32_t> v, int cim = CIM_SINT32 | CIM_FLAG_ARRAY) { o.props.push_back({ n, cim, "", 0, false, 0.0, {}, 0, false, {}, std::move(v), {} }); }
 static void add_s_arr(object &o, const char *n, std::vector<std::string> v) { o.props.push_back({ n, CIM_STRING | CIM_FLAG_ARRAY, "", 0, false, 0.0, {}, 0, false, {}, {}, std::move(v) }); }
 static void add_u16_str(object &o, const char *n, const char *ascii)
 {
@@ -135,7 +136,8 @@ static bool build_method_sigs(const std::string &cls, const std::string &method,
         out_obj = object{};
         out_obj.cls = "__PARAMETERS";
         out_obj.genus = WBEM_GENUS_CLASS;
-        if (ieq(method, "GetStringValue") || ieq(method, "GetExpandedStringValue") ||
+        if (ieq(method, "CreateKey") || ieq(method, "DeleteKey") ||
+            ieq(method, "GetStringValue") || ieq(method, "GetExpandedStringValue") ||
             ieq(method, "GetDWORDValue") || ieq(method, "GetQWORDValue") ||
             ieq(method, "GetBinaryValue") || ieq(method, "GetMultiStringValue") ||
             ieq(method, "EnumKey") || ieq(method, "EnumValues")) {
@@ -144,7 +146,8 @@ static bool build_method_sigs(const std::string &cls, const std::string &method,
             in_obj.genus = WBEM_GENUS_CLASS;
             add_null(in_obj, "hDefKey", CIM_UINT32); add_id_qual(in_obj.props.back(), 0);
             add_null(in_obj, "sSubKeyName", CIM_STRING); add_id_qual(in_obj.props.back(), 1);
-            if (!ieq(method, "EnumKey") && !ieq(method, "EnumValues")) {
+            if (!ieq(method, "CreateKey") && !ieq(method, "DeleteKey") &&
+                !ieq(method, "EnumKey") && !ieq(method, "EnumValues")) {
                 add_null(in_obj, "sValueName", CIM_STRING); add_id_qual(in_obj.props.back(), 2);
             }
             has_in = true;
@@ -152,6 +155,18 @@ static bool build_method_sigs(const std::string &cls, const std::string &method,
                 add_null(out_obj, "sValue", CIM_STRING);
             else if (ieq(method, "GetDWORDValue"))
                 add_null(out_obj, "uValue", CIM_UINT32);
+            else if (ieq(method, "GetQWORDValue"))
+                add_null(out_obj, "uValue", CIM_UINT64);
+            else if (ieq(method, "GetBinaryValue"))
+                add_null(out_obj, "uValue", CIM_UINT8 | CIM_FLAG_ARRAY);
+            else if (ieq(method, "GetMultiStringValue"))
+                add_null(out_obj, "sValue", CIM_STRING | CIM_FLAG_ARRAY);
+            else if (ieq(method, "EnumKey"))
+                add_null(out_obj, "sNames", CIM_STRING | CIM_FLAG_ARRAY);
+            else if (ieq(method, "EnumValues")) {
+                add_null(out_obj, "sNames", CIM_STRING | CIM_FLAG_ARRAY);
+                add_null(out_obj, "Types", CIM_SINT32 | CIM_FLAG_ARRAY);
+            }
             add_null(out_obj, "ReturnValue", CIM_UINT32);
             has_out = true;
             return true;
@@ -1834,7 +1849,7 @@ static void fill_variant(const prop &p, VARIANT *v)
         v->vt = VT_NULL;
         return;
     }
-    if (p.cim == (CIM_UINT16 | CIM_FLAG_ARRAY) || p.cim == (CIM_UINT32 | CIM_FLAG_ARRAY)) {
+    if (p.cim == (CIM_UINT16 | CIM_FLAG_ARRAY) || p.cim == (CIM_UINT32 | CIM_FLAG_ARRAY) || p.cim == (CIM_SINT32 | CIM_FLAG_ARRAY)) {
         typedef SAFEARRAY *(WINAPI *sacv_t)(USHORT, LONG, ULONG);
         typedef HRESULT (WINAPI *sape_t)(SAFEARRAY *, LONG *, void *);
         static void *c_slot = nullptr, *p_slot = nullptr;
@@ -2542,7 +2557,7 @@ public:
                 s += "{";
                 for (size_t i = 0; i < p.bytes.size(); i++) { if (i) s += ", "; s += std::to_string((unsigned)p.bytes[i]); }
                 s += "}";
-            } else if (p.cim == (CIM_UINT16 | CIM_FLAG_ARRAY) || p.cim == (CIM_UINT32 | CIM_FLAG_ARRAY)) {
+            } else if (p.cim == (CIM_UINT16 | CIM_FLAG_ARRAY) || p.cim == (CIM_UINT32 | CIM_FLAG_ARRAY) || p.cim == (CIM_SINT32 | CIM_FLAG_ARRAY)) {
                 s += "{";
                 for (size_t i = 0; i < p.i32s.size(); i++) { if (i) s += ", "; s += std::to_string(p.i32s[i]); }
                 s += "}";
@@ -3940,6 +3955,188 @@ public:
                             pCsh(sh);
                         }
                         pCsh(scm);
+                    }
+                }
+                add_i(out, "ReturnValue", rc, CIM_UINT32);
+                *out_co = new (std::nothrow) ClassObject(std::move(out));
+                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            }
+            return WBEM_E_METHOD_NOT_IMPLEMENTED;
+        }
+        if (ieq(cls, "StdRegProv")) {
+            target->Release();
+            uint32_t hdef = 0x80000002u; /* HKEY_LOCAL_MACHINE */
+            std::u16string subkey, valname;
+            if (in_params) {
+                VARIANT v;
+                tt_VariantInit(&v);
+                if (SUCCEEDED(in_params->Get((const WCHAR *)u"hDefKey", 0, &v, nullptr, nullptr))) {
+                    if (v.vt == VT_I4 || v.vt == VT_UI4) hdef = (uint32_t)v.ulVal;
+                }
+                tt_VariantClear(&v);
+                tt_VariantInit(&v);
+                if (SUCCEEDED(in_params->Get((const WCHAR *)u"sSubKeyName", 0, &v, nullptr, nullptr)) && v.vt == VT_BSTR && v.bstrVal)
+                    subkey.assign((const char16_t *)v.bstrVal);
+                tt_VariantClear(&v);
+                tt_VariantInit(&v);
+                if (SUCCEEDED(in_params->Get((const WCHAR *)u"sValueName", 0, &v, nullptr, nullptr)) && v.vt == VT_BSTR && v.bstrVal)
+                    valname.assign((const char16_t *)v.bstrVal);
+                tt_VariantClear(&v);
+            }
+            HANDLE root = (HANDLE)(intptr_t)(int32_t)hdef;
+            using rck_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
+            using rdk_t = LONG (WINAPI *)(HANDLE, const WCHAR *);
+            using rok_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+            using rek_t = LONG (WINAPI *)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, WCHAR *, DWORD *, void *);
+            using rev_t = LONG (WINAPI *)(HANDLE, DWORD, WCHAR *, DWORD *, DWORD *, DWORD *, BYTE *, DWORD *);
+            using rqv_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+            using rcls_t = LONG (WINAPI *)(HANDLE);
+            auto pRck = (rck_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
+            auto pRdk = (rdk_t)tt_builtin_lookup("advapi32", "RegDeleteKeyW");
+            auto pRok = (rok_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+            auto pRek = (rek_t)tt_builtin_lookup("advapi32", "RegEnumKeyExW");
+            auto pRev = (rev_t)tt_builtin_lookup("advapi32", "RegEnumValueW");
+            auto pRqv = (rqv_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+            auto pRcls = (rcls_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+            if (ieq(m, "CreateKey")) {
+                HANDLE hk = nullptr;
+                LONG rc = pRck ? pRck(root, (const WCHAR *)subkey.c_str(), 0, nullptr, 0, 0x20019u /* KEY_READ */ | 0x20006u /* KEY_WRITE */, nullptr, &hk, nullptr) : 1;
+                if (rc == 0 && hk && pRcls) pRcls(hk);
+                add_i(out, "ReturnValue", rc, CIM_UINT32);
+                *out_co = new (std::nothrow) ClassObject(std::move(out));
+                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            }
+            if (ieq(m, "DeleteKey")) {
+                LONG rc = pRdk ? pRdk(root, (const WCHAR *)subkey.c_str()) : 1;
+                add_i(out, "ReturnValue", rc, CIM_UINT32);
+                *out_co = new (std::nothrow) ClassObject(std::move(out));
+                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            }
+            if (ieq(m, "EnumKey")) {
+                HANDLE hk = nullptr;
+                LONG rc = pRok ? pRok(root, (const WCHAR *)subkey.c_str(), 0, 0x20019u /* KEY_READ */, &hk) : 1;
+                std::vector<std::string> names;
+                if (rc == 0 && hk && pRek) {
+                    for (DWORD idx = 0; idx < 4096; idx++) {
+                        WCHAR nbuf[260] = {};
+                        DWORD nlen = 260;
+                        LONG er = pRek(hk, idx, nbuf, &nlen, nullptr, nullptr, nullptr, nullptr);
+                        if (er != 0) break;
+                        names.push_back(u8(nbuf));
+                    }
+                    if (pRcls) pRcls(hk);
+                }
+                add_i(out, "ReturnValue", rc, CIM_UINT32);
+                if (rc == 0 && !names.empty()) add_s_arr(out, "sNames", std::move(names));
+                else add_null(out, "sNames", CIM_STRING | CIM_FLAG_ARRAY);
+                *out_co = new (std::nothrow) ClassObject(std::move(out));
+                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            }
+            if (ieq(m, "EnumValues")) {
+                HANDLE hk = nullptr;
+                LONG rc = pRok ? pRok(root, (const WCHAR *)subkey.c_str(), 0, 0x20019u /* KEY_READ */, &hk) : 1;
+                std::vector<std::string> names;
+                std::vector<int32_t> types;
+                if (rc == 0 && hk && pRev) {
+                    for (DWORD idx = 0; idx < 4096; idx++) {
+                        WCHAR nbuf[512] = {};
+                        DWORD nlen = 512, vtype = 0;
+                        LONG er = pRev(hk, idx, nbuf, &nlen, nullptr, &vtype, nullptr, nullptr);
+                        if (er != 0) break;
+                        names.push_back(u8(nbuf));
+                        types.push_back((int32_t)vtype);
+                    }
+                    if (pRcls) pRcls(hk);
+                }
+                add_i(out, "ReturnValue", rc, CIM_UINT32);
+                if (rc == 0 && !names.empty()) {
+                    add_s_arr(out, "sNames", std::move(names));
+                    add_i32_arr(out, "Types", std::move(types), CIM_SINT32 | CIM_FLAG_ARRAY);
+                } else {
+                    add_null(out, "sNames", CIM_STRING | CIM_FLAG_ARRAY);
+                    add_null(out, "Types", CIM_SINT32 | CIM_FLAG_ARRAY);
+                }
+                *out_co = new (std::nothrow) ClassObject(std::move(out));
+                return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
+            }
+            if (ieq(m, "GetStringValue") || ieq(m, "GetExpandedStringValue") ||
+                ieq(m, "GetDWORDValue") || ieq(m, "GetQWORDValue") ||
+                ieq(m, "GetBinaryValue") || ieq(m, "GetMultiStringValue")) {
+                HANDLE hk = nullptr;
+                LONG rc = pRok ? pRok(root, (const WCHAR *)subkey.c_str(), 0, 0x20019u /* KEY_READ */, &hk) : 1;
+                DWORD vtype = 0, cb = 0;
+                std::vector<BYTE> data;
+                if (rc == 0 && hk && pRqv) {
+                    rc = pRqv(hk, (const WCHAR *)valname.c_str(), nullptr, &vtype, nullptr, &cb);
+                    if (rc == 0 && cb <= (1u << 20)) {
+                        data.resize(cb + 4, 0);
+                        DWORD cb2 = cb;
+                        rc = pRqv(hk, (const WCHAR *)valname.c_str(), nullptr, &vtype, data.data(), &cb2);
+                        if (rc == 0) cb = cb2;
+                    } else if (rc == 0) {
+                        rc = 8 /* ERROR_NOT_ENOUGH_MEMORY */;
+                    }
+                    if (pRcls) pRcls(hk);
+                }
+                if (ieq(m, "GetStringValue") || ieq(m, "GetExpandedStringValue")) {
+                    if (rc == 0 && (vtype == 1 /* REG_SZ */ || vtype == 2 /* REG_EXPAND_SZ */)) {
+                        const WCHAR *ws = (const WCHAR *)data.data();
+                        std::string sval;
+                        if (ieq(m, "GetExpandedStringValue") && vtype == 2) {
+                            using ees_t = DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD);
+                            auto pEes = (ees_t)tt_builtin_lookup("kernel32", "ExpandEnvironmentStringsW");
+                            DWORD need = pEes ? pEes(ws, nullptr, 0) : 0;
+                            if (need > 0 && need <= 32768) {
+                                std::vector<WCHAR> ebuf(need + 1, 0);
+                                if (pEes(ws, ebuf.data(), need)) sval = u8(ebuf.data());
+                            }
+                        }
+                        if (sval.empty()) sval = u8(ws);
+                        add_s(out, "sValue", sval, CIM_STRING);
+                    } else {
+                        if (rc == 0) rc = 13 /* ERROR_INVALID_DATA */;
+                        add_null(out, "sValue", CIM_STRING);
+                    }
+                } else if (ieq(m, "GetDWORDValue")) {
+                    if (rc == 0 && vtype == 4 /* REG_DWORD */ && cb >= 4) {
+                        DWORD dv = 0; memcpy(&dv, data.data(), 4);
+                        add_i(out, "uValue", (long long)dv, CIM_UINT32);
+                    } else {
+                        if (rc == 0) rc = 13;
+                        add_null(out, "uValue", CIM_UINT32);
+                    }
+                } else if (ieq(m, "GetQWORDValue")) {
+                    if (rc == 0 && vtype == 11 /* REG_QWORD */ && cb >= 8) {
+                        uint64_t qv = 0; memcpy(&qv, data.data(), 8);
+                        add_u64(out, "uValue", qv);
+                    } else {
+                        if (rc == 0) rc = 13;
+                        add_null(out, "uValue", CIM_UINT64);
+                    }
+                } else if (ieq(m, "GetBinaryValue")) {
+                    if (rc == 0 && vtype == 3 /* REG_BINARY */) {
+                        data.resize(cb);
+                        add_u8_arr(out, "uValue", std::move(data));
+                    } else {
+                        if (rc == 0) rc = 13;
+                        add_null(out, "uValue", CIM_UINT8 | CIM_FLAG_ARRAY);
+                    }
+                } else { /* GetMultiStringValue */
+                    if (rc == 0 && vtype == 7 /* REG_MULTI_SZ */) {
+                        std::vector<std::string> mv;
+                        const WCHAR *wp = (const WCHAR *)data.data();
+                        size_t wc = cb / sizeof(WCHAR), pos = 0;
+                        while (pos < wc && wp[pos]) {
+                            size_t start = pos;
+                            while (pos < wc && wp[pos]) pos++;
+                            std::u16string seg(wp + start, wp + pos);
+                            mv.push_back(u8((const WCHAR *)seg.c_str()));
+                            if (pos < wc) pos++;
+                        }
+                        add_s_arr(out, "sValue", std::move(mv));
+                    } else {
+                        if (rc == 0) rc = 13;
+                        add_null(out, "sValue", CIM_STRING | CIM_FLAG_ARRAY);
                     }
                 }
                 add_i(out, "ReturnValue", rc, CIM_UINT32);
