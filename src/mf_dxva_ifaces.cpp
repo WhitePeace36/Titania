@@ -2423,23 +2423,6 @@ HRESULT qi_bytestream_ext(ByteStreamExtState *st, const GUID &iid, void **out)
 
 /* ================================================================== 6. Sink, Metadata, AudioPolicy, VideoProc, Quality, Clock, AllocNotify */
 
-class MediaSinkPreroll final : public AggCom<MediaSinkPreroll, IMFMediaSinkPreroll_> {
-    pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
-    LONGLONG start_time_ = 0;
-public:
-    explicit MediaSinkPreroll(tt::IUnknown *owner = nullptr) : AggCom(owner) {}
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
-    {
-        return agg_qi(iid, out, { &IID_IMFMediaSinkPreroll });
-    }
-    HRESULT WINAPI NotifyPreroll(LONGLONG start_time) override
-    {
-        tt::ScopedLock l(lock_);
-        start_time_ = start_time;
-        return S_OK;
-    }
-};
-
 class StreamingSinkConfig final : public AggCom<StreamingSinkConfig, IMFStreamingSinkConfig_> {
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
     bool is_byte_offset_ = false;
@@ -2995,21 +2978,19 @@ HRESULT qi_source_ext(SourceExtState *st, const GUID &iid, void **out)
 }
 
 struct SinkExtState {
-    MediaSinkPreroll preroll;
     StreamingSinkConfig streaming;
     RealTimeClient rt;
     QualityAdvise quality;
     AudioPolicy audio_policy;
     ClockConsumer clock;
     explicit SinkExtState(tt::IUnknown *owner)
-        : preroll(owner), streaming(owner), rt(owner), quality(owner), audio_policy(owner), clock(owner) {}
+        : streaming(owner), rt(owner), quality(owner), audio_policy(owner), clock(owner) {}
 };
 SinkExtState *new_sink_ext_state(tt::IUnknown *owner) { return new SinkExtState(owner); }
 void delete_sink_ext_state(SinkExtState *st) { delete st; }
 HRESULT qi_sink_ext(SinkExtState *st, const GUID &iid, void **out)
 {
     if (!st) return E_NOINTERFACE;
-    if (iid == IID_IMFMediaSinkPreroll) return st->preroll.QueryInterface(iid, out);
     if (iid == IID_IMFStreamingSinkConfig) return st->streaming.QueryInterface(iid, out);
     if (iid == IID_IMFRealTimeClient || iid == IID_IMFRealTimeClientEx) return st->rt.QueryInterface(iid, out);
     if (iid == IID_IMFQualityAdvise || iid == IID_IMFQualityAdvise2 || iid == IID_IMFQualityAdviseLimits)

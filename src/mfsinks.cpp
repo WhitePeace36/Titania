@@ -765,7 +765,9 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
             if (sink->state_ == Sink::PREROLLING) {
                 if (sample_has_dur) {
                     sink->preroll_has_dur_ = true;
-                    sink->preroll_dur_ += sample_dur;
+                    sink->preroll_dur_ = (sample_dur >= 2000000LL - sink->preroll_dur_)
+                                             ? 2000000LL
+                                             : sink->preroll_dur_ + sample_dur;
                 }
                 sink->preroll_samples_++;
                 if (!sink->preroll_has_dur_) {
@@ -860,6 +862,17 @@ HRESULT WINAPI ClockSink::QueryInterface(const GUID &iid, void **out)
 }
 ULONG WINAPI ClockSink::AddRef() { return sink->AddRef(); }
 ULONG WINAPI ClockSink::Release() { return sink->Release(); }
+template <typename Fn>
+static void forward_ts_clock(const ComRef<IMFPresentationTimeSource_> &ts, Fn &&fn)
+{
+    if (!ts) return;
+    IMFClockStateSink_ *cs = nullptr;
+    if (ts.get()->QueryInterface(IID_IMFClockStateSink, (void **)&cs) >= 0 && cs) {
+        fn(cs);
+        cs->Release();
+    }
+}
+
 HRESULT WINAPI ClockSink::OnClockStart(LONGLONG system, LONGLONG offset)
 {
     ComRef<IMFTimer_> t;
@@ -905,13 +918,7 @@ HRESULT WINAPI ClockSink::OnClockStart(LONGLONG system, LONGLONG offset)
     t.reset();
     if (!dropped.empty()) sink->drop_items(dropped, E_ABORT_, false);
     sink->schedule_timer();
-    if (ts) {
-        IMFClockStateSink_ *cs = nullptr;
-        if (ts.get()->QueryInterface(IID_IMFClockStateSink, (void **)&cs) >= 0 && cs) {
-            cs->OnClockStart(system, offset);
-            cs->Release();
-        }
-    }
+    forward_ts_clock(ts, [&](IMFClockStateSink_ *cs) { cs->OnClockStart(system, offset); });
     sink->r_->clock_start(system, offset);
     return S_OK;
 }
@@ -943,13 +950,7 @@ HRESULT WINAPI ClockSink::OnClockStop(LONGLONG system)
     t.reset();
     sink->drop_items(dropped, E_ABORT_);
     sink->stream_.event(MEStreamSinkStopped);
-    if (ts) {
-        IMFClockStateSink_ *cs = nullptr;
-        if (ts.get()->QueryInterface(IID_IMFClockStateSink, (void **)&cs) >= 0 && cs) {
-            cs->OnClockStop(system);
-            cs->Release();
-        }
-    }
+    forward_ts_clock(ts, [&](IMFClockStateSink_ *cs) { cs->OnClockStop(system); });
     sink->r_->clock_stop();
     return S_OK;
 }
@@ -963,13 +964,7 @@ HRESULT WINAPI ClockSink::OnClockPause(LONGLONG system)
         sink->state_ = Sink::PAUSED;
         sink->stream_.event(MEStreamSinkPaused);
     }
-    if (ts) {
-        IMFClockStateSink_ *cs = nullptr;
-        if (ts.get()->QueryInterface(IID_IMFClockStateSink, (void **)&cs) >= 0 && cs) {
-            cs->OnClockPause(system);
-            cs->Release();
-        }
-    }
+    forward_ts_clock(ts, [&](IMFClockStateSink_ *cs) { cs->OnClockPause(system); });
     sink->r_->clock_pause();
     return S_OK;
 }
@@ -986,25 +981,22 @@ HRESULT WINAPI ClockSink::OnClockRestart(LONGLONG system)
         sink->wake();
     }
     sink->schedule_timer();
-    if (ts) {
-        IMFClockStateSink_ *cs = nullptr;
-        if (ts.get()->QueryInterface(IID_IMFClockStateSink, (void **)&cs) >= 0 && cs) {
-            cs->OnClockRestart(system);
-            cs->Release();
-        }
-    }
+    forward_ts_clock(ts, [&](IMFClockStateSink_ *cs) { cs->OnClockRestart(system); });
     sink->r_->clock_restart();
     return S_OK;
 }
-HRESULT WINAPI ClockSink::OnClockSetRate(LONGLONG, float rate)
+HRESULT WINAPI ClockSink::OnClockSetRate(LONGLONG system, float rate)
 {
+    ComRef<IMFPresentationTimeSource_> ts;
     {
         tt::ScopedLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
+        ts = sink->time_source_;
         PROPVARIANT pv; memset(&pv, 0, sizeof pv);
         pv.vt = VT_R4; pv.fltVal = rate;
         sink->stream_.event(MEStreamSinkRateChanged, S_OK, &pv);
     }
+    forward_ts_clock(ts, [&](IMFClockStateSink_ *cs) { cs->OnClockSetRate(system, rate); });
     sink->r_->clock_rate(rate);
     return S_OK;
 }
