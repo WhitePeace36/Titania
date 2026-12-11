@@ -9,6 +9,11 @@
  * remain 100% interoperable with regular malloc/free/_msize/_expand.
  */
 #include "msvcrt_internal.h"
+#include "module_lookup.h"
+#ifdef __x86_64__
+#include "cxx_throw.h"
+extern void tt_rt_throw(int what, const char *msg);   /* src/msvcrt_cxx.cpp */
+#endif
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -877,8 +882,8 @@ static CDECL void *tt__CrtSetReportFile(int report_type, void *report_file)
     return old;
 }
 
-static CDECL int tt__CrtDbgReport(int report_type, const char *filename, int linenumber,
-                                  const char *module_name, const char *format, ...)
+static CDECL int tt__CrtDbgReportV(int report_type, const char *filename, int linenumber,
+                                   const char *module_name, const char *format, void *ap)
 {
     if (report_type < 0 || report_type >= DBG_REPORT_ERRCNT) {
         tt_crt_invalid_parameter();
@@ -888,14 +893,11 @@ static CDECL int tt__CrtDbgReport(int report_type, const char *filename, int lin
     char body[2048];
     body[0] = 0;
     if (format) {
-        tt_va_list ap;
-        tt_va_start(ap, format);
         auto vsnp = msvcrt_fn<int (CDECL *)(char *, size_t, const char *, void *)>("_vsnprintf");
         if (vsnp) {
-            int n = vsnp(body, sizeof(body) - 1, format, (void *)ap);
+            int n = vsnp(body, sizeof(body) - 1, format, ap);
             body[(n >= 0 && (size_t)n < sizeof(body)) ? (size_t)n : (sizeof(body) - 1)] = 0;
         }
-        tt_va_end(ap);
     }
     char full[2560];
     bool has_mod = module_name && *module_name;
@@ -914,6 +916,16 @@ static CDECL int tt__CrtDbgReport(int report_type, const char *filename, int lin
     }
     dbg_report_output(report_type, full);
     return 0;
+}
+
+static CDECL int tt__CrtDbgReport(int report_type, const char *filename, int linenumber,
+                                  const char *module_name, const char *format, ...)
+{
+    tt_va_list ap;
+    tt_va_start(ap, format);
+    int r = tt__CrtDbgReportV(report_type, filename, linenumber, module_name, format, (void *)ap);
+    tt_va_end(ap);
+    return r;
 }
 
 static CDECL void tt__CrtDbgBreak(void)
@@ -1238,17 +1250,6 @@ static CDECL int tt_msvcr71_swprintf(WCHAR *buf, size_t count, const WCHAR *fmt,
 }
 
 /* ---- Additional debug CRT (_Crt* / *_dbg) & __ExceptionPtr* / C++ RTTI exports on msvcrt ---- */
-static CDECL int tt__CrtDbgReportV(int report_type, const char *filename, int linenumber,
-                                   const char *module_name, const char *format, void *ap)
-{
-    if (report_type < 0 || report_type >= DBG_REPORT_ERRCNT) {
-        tt_crt_invalid_parameter();
-        errno = EINVAL;
-        return -1;
-    }
-    (void)filename; (void)linenumber; (void)module_name; (void)format; (void)ap;
-    return 0;
-}
 static CDECL int tt__CrtDbgReportWV(int report_type, const WCHAR *filename, int linenumber,
                                     const WCHAR *module_name, const WCHAR *format, void *ap)
 {
@@ -1257,8 +1258,21 @@ static CDECL int tt__CrtDbgReportWV(int report_type, const WCHAR *filename, int 
         errno = EINVAL;
         return -1;
     }
-    (void)filename; (void)linenumber; (void)module_name; (void)format; (void)ap;
-    return 0;
+    WCHAR wbody[1024];
+    wbody[0] = 0;
+    if (format) {
+        auto vsnwp = msvcrt_fn<int (CDECL *)(WCHAR *, size_t, const WCHAR *, void *)>("_vsnwprintf");
+        if (vsnwp) {
+            int n = vsnwp(wbody, 1023, format, ap);
+            wbody[(n >= 0 && n < 1024) ? n : 1023] = 0;
+        }
+    }
+    char *ufile = filename ? tt_w2u(filename, -1) : nullptr;
+    char *umod  = module_name ? tt_w2u(module_name, -1) : nullptr;
+    char *ubody = tt_w2u(wbody, -1);
+    int r = tt__CrtDbgReport(report_type, ufile, linenumber, umod, "%s", ubody ? ubody : "");
+    free(ufile); free(umod); free(ubody);
+    return r;
 }
 static CDECL int tt__CrtDbgReportW(int report_type, const WCHAR *filename, int linenumber,
                                    const WCHAR *module_name, const WCHAR *format, ...)
@@ -1279,9 +1293,15 @@ static CDECL int tt__CrtReportBlockType(const void *p)
 }
 static CDECL int tt__CrtSetReportHook2(int mode, void *pfn)
 {
-    if (mode != 0 && mode != 1 && mode != 2) { tt_crt_invalid_parameter(); errno = EINVAL; return -1; }
-    if (mode == 1 && pfn) tt__CrtSetReportHook((int (CDECL *)(int, char *, int *))pfn);
-    else if (mode == 2) tt__CrtSetReportHook(nullptr);
+    /* _CRT_RPTHOOK_INSTALL == 0, _CRT_RPTHOOK_REMOVE == 1 */
+    if ((mode != 0 && mode != 1) || !pfn) { tt_crt_invalid_parameter(); errno = EINVAL; return -1; }
+    auto h = (crt_report_hook_t)pfn;
+    if (mode == 0) {
+        tt__CrtSetReportHook(h);
+        return 1;
+    }
+    if (__atomic_load_n(&dbg_report_hook, __ATOMIC_ACQUIRE) == h)
+        tt__CrtSetReportHook(nullptr);
     return 0;
 }
 
@@ -1316,6 +1336,7 @@ struct ExcPtrObj {
     ULONG_PTR params[4] = {};
     void *obj_copy = nullptr;
     size_t obj_size = 0;
+    void *dtor_addr = nullptr;
 };
 struct ExcPtrSlot {
     ExcPtrObj *ptr;
@@ -1326,7 +1347,12 @@ static void ep_release(ExcPtrObj *o)
 {
     if (!o) return;
     if (__atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0) {
-        if (o->obj_copy) tt_heap_free(o->obj_copy);
+        if (o->obj_copy) {
+#ifdef __x86_64__
+            if (o->dtor_addr) ((void (WINAPI *)(void *))o->dtor_addr)(o->obj_copy);
+#endif
+            tt_heap_free(o->obj_copy);
+        }
         delete o;
     }
 }
@@ -1399,9 +1425,62 @@ static CDECL void tt___ExceptionPtrCopyException(void *dst, const void *obj, con
     if (o) {
         o->code = 0xE06D7363u;
         o->flags = 1u;
+#ifdef __x86_64__
+        ULONG_PTR mod_base = ti ? tt::with_module_by_addr(ti, [](tt_module *m) -> ULONG_PTR {
+            return m ? (ULONG_PTR)m->base : 0;
+        }) : 0;
+        o->nparams = 4u;
+        o->params[3] = mod_base;
+#else
         o->nparams = 3u;
+#endif
+        struct ep_ti_t { DWORD attr, dtor, fwd, cta; };
+        struct ep_cta_t { DWORD count; DWORD info[1]; };
+        struct ep_ct_t { DWORD prop, ptype; int mdisp, pdisp, vdisp, size; DWORD copy; };
+        if (obj && ti && tt_mem_readable(ti, sizeof(ep_ti_t))) {
+            ep_ti_t tinfo{};
+            memcpy(&tinfo, ti, sizeof tinfo);
+            auto resolve = [&](DWORD v) -> const void * {
+                if (!v) return nullptr;
+#ifdef __x86_64__
+                return mod_base ? (const void *)(mod_base + (uintptr_t)v) : nullptr;
+#else
+                return (const void *)(uintptr_t)v;
+#endif
+            };
+            const void *cta_p = resolve(tinfo.cta);
+            if (cta_p && tt_mem_readable(cta_p, sizeof(ep_cta_t))) {
+                ep_cta_t cta{};
+                memcpy(&cta, cta_p, sizeof cta);
+                if (cta.count > 0) {
+                    const void *ct_p = resolve(cta.info[0]);
+                    if (ct_p && tt_mem_readable(ct_p, sizeof(ep_ct_t))) {
+                        ep_ct_t ct{};
+                        memcpy(&ct, ct_p, sizeof ct);
+                        if (ct.size > 0 && ct.size <= 65536 && tt_mem_readable(obj, (size_t)ct.size)) {
+                            o->obj_copy = tt_heap_alloc((size_t)ct.size, true);
+                            if (o->obj_copy) {
+                                o->obj_size = (size_t)ct.size;
+                                o->dtor_addr = (void *)resolve(tinfo.dtor);
+#ifdef __x86_64__
+                                const void *copy_p = (!(ct.prop & 1u)) ? resolve(ct.copy) : nullptr;
+                                if (copy_p) {
+                                    if (ct.prop & 4u) ((void (WINAPI *)(void *, const void *, int))copy_p)(o->obj_copy, obj, 1);
+                                    else ((void (WINAPI *)(void *, const void *))copy_p)(o->obj_copy, obj);
+                                } else {
+                                    memcpy(o->obj_copy, obj, o->obj_size);
+                                }
+#else
+                                memcpy(o->obj_copy, obj, o->obj_size);
+#endif
+                            }
+                        }
+                    }
+                }
+            }
+        }
         o->params[0] = 0x19930520u;
-        o->params[1] = (ULONG_PTR)obj;
+        o->params[1] = (ULONG_PTR)(o->obj_copy ? o->obj_copy : obj);
         o->params[2] = (ULONG_PTR)ti;
     }
     ExcPtrSlot ns{ o, o };
@@ -1413,7 +1492,16 @@ static CDECL void __attribute__((noreturn)) tt___ExceptionPtrRethrow(const void 
     ExcPtrSlot s{};
     if (p && tt_mem_readable(p, sizeof s)) memcpy(&s, p, sizeof s);
     auto re = (void (WINAPI *)(DWORD, DWORD, DWORD, const ULONG_PTR *))tt_builtin_lookup("kernel32", "RaiseException");
-    if (re && s.ptr) re(s.ptr->code, s.ptr->flags, s.ptr->nparams, s.ptr->params);
+    if (re && s.ptr) {
+        ULONG_PTR params[4];
+        memcpy(params, s.ptr->params, sizeof params);
+        alignas(16) uint8_t rethrow_buf[4096];
+        if (s.ptr->obj_copy && s.ptr->obj_size > 0 && s.ptr->obj_size <= sizeof rethrow_buf) {
+            memcpy(rethrow_buf, s.ptr->obj_copy, s.ptr->obj_size);
+            params[1] = (ULONG_PTR)rethrow_buf;
+        }
+        re(s.ptr->code, s.ptr->flags, s.ptr->nparams, params);
+    }
     if (re) re(0xE06D7363u, 1u, 0, nullptr);
     tt_exit_process(3);
 }
@@ -1431,23 +1519,36 @@ static CDECL void *tt_bad_cast_ctor_alias(void *self, const char *const *msg)
     auto fn = msvcrt_fn<void *(CDECL *)(void *, const char *const *)>("??0bad_cast@@QEAA@AEBQEBD@Z");
     return fn ? fn(self, msg) : self;
 }
-static CDECL void tt_bad_cast_doraise(const void *self)
+extern "C" CDECL void tt_bad_cast_doraise_impl(const void *self)
 {
-    auto th = msvcrt_fn<void (WINAPI *)(void *, void *)>("_CxxThrowException");
-    if (th) th((void *)self, nullptr);
+    const char *msg = "bad cast";
+    if (self && tt_mem_readable(self, sizeof(void *) * 2)) {
+        const char *m = nullptr;
+        memcpy(&m, (const uint8_t *)self + sizeof(void *), sizeof m);
+        if (m) msg = m;
+    }
+    tt_rt_throw(1 /* RT_CAST */, msg);
 }
-static CDECL void tt_bad_typeid_doraise(const void *self)
+extern "C" CDECL void tt_bad_typeid_doraise_impl(const void *self)
 {
-    auto th = msvcrt_fn<void (WINAPI *)(void *, void *)>("_CxxThrowException");
-    if (th) th((void *)self, nullptr);
+    const char *msg = "bad typeid";
+    if (self && tt_mem_readable(self, sizeof(void *) * 2)) {
+        const char *m = nullptr;
+        memcpy(&m, (const uint8_t *)self + sizeof(void *), sizeof m);
+        if (m) msg = m;
+    }
+    tt_rt_throw(0 /* RT_TYPEID */, msg);
 }
+CXX_GUARDED(tt_bad_cast_doraise, tt_bad_cast_doraise_impl)
+CXX_GUARDED(tt_bad_typeid_doraise, tt_bad_typeid_doraise_impl)
 static CDECL int tt_is_exception_typeof(const void *ti, const void *ep)
 {
-    (void)ti; (void)ep;
-    return 0;
+    auto fn = msvcrt_fn<int (CDECL *)(const void *, const void *)>("_is_exception_typeof");
+    return fn ? fn(ti, ep) : 0;
 }
 static CDECL const char *tt_type_info_name_x64(const void *self, void *node)
 {
+    if (!self || !tt_mem_readable(self, sizeof(void *) * 2)) return "";
     auto fn = msvcrt_fn<const char *(CDECL *)(const void *, void *)>("__std_type_info_name");
     if (fn) return fn((const uint8_t *)self + sizeof(void *), node);
     auto fn2 = msvcrt_fn<const char *(CDECL *)(const void *)>("?name@type_info@@QEBAPEBDXZ");

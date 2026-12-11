@@ -442,8 +442,14 @@ static CDECL short tt__d_int(double *px, short xexp)
     double x = *px;
     short c = dink_classify(x);
     if (c != DINK_FINITE) return c;
-    double scale = ldexp(1.0, (int)xexp);
-    double t = trunc(x / scale) * scale;
+    int e = 0;
+    frexp(x, &e);
+    if (e <= (int)xexp) {
+        *px = copysign(0.0, x);
+        return DINK_FINITE;
+    }
+    if (e - 53 >= (int)xexp) return DINK_ZERO;
+    double t = ldexp(trunc(ldexp(x, -(int)xexp)), (int)xexp);
     bool dropped = (t != x);
     *px = t;
     return dropped ? DINK_FINITE : DINK_ZERO;
@@ -452,7 +458,27 @@ static CDECL short tt__d_int(double *px, short xexp)
 static CDECL short tt__dexp(double *px, double y, short eoff)
 {
     if (!px || !tt_mem_writable(px, sizeof(double))) return DINK_NAN;
-    double r = y * ldexp(exp(*px), (int)eoff);
+    double x = *px;
+    if (isnan(x) || isnan(y)) { *px = NAN; return DINK_NAN; }
+    if (y == 0.0 && isfinite(x)) { *px = copysign(0.0, y); return DINK_ZERO; }
+    if (isinf(x)) {
+        double r = x > 0.0 ? y * INFINITY : y * 0.0;
+        *px = r;
+        return dink_classify(r);
+    }
+    double r;
+    if (x > 10000.0) {
+        r = ldexp(y, 4096);
+    } else if (x < -10000.0) {
+        r = ldexp(y, -4096);
+    } else {
+        constexpr double LN2 = 0.693147180559945309417232121458176568;
+        long long k = llround(x / LN2);
+        double rem = x - (double)k * LN2;
+        long long te = k + (long long)eoff;
+        int ec = te > 4096 ? 4096 : te < -4096 ? -4096 : (int)te;
+        r = ldexp(y * exp(rem), ec);
+    }
     *px = r;
     return dink_classify(r);
 }
@@ -473,20 +499,22 @@ static CDECL short tt__dnorm(uint16_t *ps)
     if (!frac) return 0;
     short shift = 0;
     while (!(frac & (1ull << 52))) { frac <<= 1; shift--; }
-    u = sign | ((uint64_t)1u << 52) | (frac & ((1ull << 52) - 1ull));
+    u = sign | (frac & ((1ull << 52) - 1ull));
     memcpy(ps, &u, 8);
     return shift;
 }
 
 static CDECL double tt__dpoly(double x, const double *tab, int n)
 {
-    if (!tab || n < 0 || !tt_mem_readable(tab, (size_t)(n + 1) * sizeof(double))) return 0.0;
+    if (!tab || n < 0 || (size_t)n > (SIZE_MAX / sizeof(double)) - 1u ||
+        !tt_mem_readable(tab, ((size_t)n + 1u) * sizeof(double)))
+        return 0.0;
     double y = tab[0];
     for (int i = 1; i <= n; i++) y = y * x + tab[i];
     return y;
 }
 
-static CDECL short tt__dscale(double *px, long lexp)
+static CDECL short tt__dscale(double *px, LONG lexp)
 {
     if (!px || !tt_mem_writable(px, sizeof(double))) return DINK_NAN;
     double x = *px;
@@ -527,8 +555,14 @@ static CDECL short tt__fd_int(float *px, short xexp)
     float x = *px;
     short c = dink_classifyf(x);
     if (c != DINK_FINITE) return c;
-    float scale = ldexpf(1.0f, (int)xexp);
-    float t = truncf(x / scale) * scale;
+    int e = 0;
+    frexpf(x, &e);
+    if (e <= (int)xexp) {
+        *px = copysignf(0.0f, x);
+        return DINK_FINITE;
+    }
+    if (e - 24 >= (int)xexp) return DINK_ZERO;
+    float t = ldexpf(truncf(ldexpf(x, -(int)xexp)), (int)xexp);
     bool dropped = (t != x);
     *px = t;
     return dropped ? DINK_FINITE : DINK_ZERO;
@@ -537,7 +571,27 @@ static CDECL short tt__fd_int(float *px, short xexp)
 static CDECL short tt__fdexp(float *px, float y, short eoff)
 {
     if (!px || !tt_mem_writable(px, sizeof(float))) return DINK_NAN;
-    float r = y * ldexpf(expf(*px), (int)eoff);
+    float x = *px;
+    if (isnan(x) || isnan(y)) { *px = NAN; return DINK_NAN; }
+    if (y == 0.0f && isfinite(x)) { *px = copysignf(0.0f, y); return DINK_ZERO; }
+    if (isinf(x)) {
+        float r = x > 0.0f ? y * INFINITY : y * 0.0f;
+        *px = r;
+        return dink_classifyf(r);
+    }
+    float r;
+    if (x > 1000.0f) {
+        r = ldexpf(y, 512);
+    } else if (x < -1000.0f) {
+        r = ldexpf(y, -512);
+    } else {
+        constexpr double LN2 = 0.693147180559945309417232121458176568;
+        long long k = llround((double)x / LN2);
+        double rem = (double)x - (double)k * LN2;
+        long long te = k + (long long)eoff;
+        int ec = te > 512 ? 512 : te < -512 ? -512 : (int)te;
+        r = (float)ldexp((double)y * exp(rem), ec);
+    }
     *px = r;
     return dink_classifyf(r);
 }
@@ -558,20 +612,22 @@ static CDECL short tt__fdnorm(uint16_t *ps)
     if (!frac) return 0;
     short shift = 0;
     while (!(frac & (1u << 23))) { frac <<= 1; shift--; }
-    u = sign | (1u << 23) | (frac & ((1u << 23) - 1u));
+    u = sign | (frac & ((1u << 23) - 1u));
     memcpy(ps, &u, 4);
     return shift;
 }
 
 static CDECL float tt__fdpoly(float x, const float *tab, int n)
 {
-    if (!tab || n < 0 || !tt_mem_readable(tab, (size_t)(n + 1) * sizeof(float))) return 0.0f;
+    if (!tab || n < 0 || (size_t)n > (SIZE_MAX / sizeof(float)) - 1u ||
+        !tt_mem_readable(tab, ((size_t)n + 1u) * sizeof(float)))
+        return 0.0f;
     float y = tab[0];
     for (int i = 1; i <= n; i++) y = y * x + tab[i];
     return y;
 }
 
-static CDECL short tt__fdscale(float *px, long lexp)
+static CDECL short tt__fdscale(float *px, LONG lexp)
 {
     if (!px || !tt_mem_writable(px, sizeof(float))) return DINK_NAN;
     float x = *px;

@@ -1195,14 +1195,30 @@ static CDECL int tt__ismbcblank_l(unsigned int c, void *) { return tt__ismbcblan
 static CDECL int tt__iswcsym_l(WCHAR c, void *)  { return (c == '_' || (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ? 1 : 0; }
 static CDECL int tt__iswcsymf_l(WCHAR c, void *) { return (c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ? 1 : 0; }
 
+static unsigned mbcs_cp_for(void *loc)
+{
+    if (loc) return crt_ctype_cp(loc);
+    auto fn = (int (CDECL *)(void))tt_builtin_lookup("msvcrt", "_getmbcp");
+    return fn ? (unsigned)fn() : 0u;
+}
+
 static CDECL size_t tt__mbstrnlen_l(const char *s, size_t max_bytes, void *loc)
 {
     if (!s || max_bytes > 0x7FFFFFFFu) { tt_crt_invalid_parameter(); errno = EINVAL; return (size_t)-1; }
-    (void)loc;
+    unsigned cp = crt_ctype_cp(loc);
     size_t i = 0, chars = 0;
     while (i < max_bytes && s[i]) {
         unsigned char c = (unsigned char)s[i];
-        size_t adv = (c < 0x80u) ? 1u : ((c & 0xE0u) == 0xC0u) ? 2u : ((c & 0xF0u) == 0xE0u) ? 3u : ((c & 0xF8u) == 0xF0u) ? 4u : 1u;
+        size_t adv = 1u;
+        if (cp == 65001u) {
+            adv = (c < 0x80u) ? 1u : ((c & 0xE0u) == 0xC0u) ? 2u : ((c & 0xF0u) == 0xE0u) ? 3u : ((c & 0xF8u) == 0xF0u) ? 4u : 1u;
+            for (size_t k = 1; k < adv; k++) {
+                if (i + k >= max_bytes || !s[i + k]) { adv = k; break; }
+            }
+        } else if (tt_crt_cp_lead(cp, c)) {
+            if (i + 1u < max_bytes && s[i + 1u]) adv = 2u;
+            else break;
+        }
         if (i + adv > max_bytes) break;
         i += adv;
         chars++;
@@ -1211,7 +1227,7 @@ static CDECL size_t tt__mbstrnlen_l(const char *s, size_t max_bytes, void *loc)
 }
 static CDECL size_t tt__mbstrnlen(const char *s, size_t max_bytes) { return tt__mbstrnlen_l(s, max_bytes, nullptr); }
 
-static CDECL int tt__mbsncat_s_l(unsigned char *dst, size_t sz, const unsigned char *src, size_t count, void *)
+static CDECL int tt__mbsncat_s_l(unsigned char *dst, size_t sz, const unsigned char *src, size_t count, void *loc)
 {
     if (!dst || !sz) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
     if (!src && count) { dst[0] = 0; tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
@@ -1221,11 +1237,18 @@ static CDECL int tt__mbsncat_s_l(unsigned char *dst, size_t sz, const unsigned c
     if (!src || !count) return 0;
     bool trunc = (count == (size_t)-1);
     size_t max_c = trunc ? (size_t)-1 : count;
+    unsigned cp = mbcs_cp_for(loc);
     size_t si = 0, copied_chars = 0;
     while (copied_chars < max_c && src[si]) {
         unsigned char c = src[si];
-        size_t adv = (c < 0x80u) ? 1u : ((c & 0xE0u) == 0xC0u) ? 2u : ((c & 0xF0u) == 0xE0u) ? 3u : ((c & 0xF8u) == 0xF0u) ? 4u : 1u;
-        for (size_t k = 1; k < adv; k++) if (!src[si + k]) { adv = k; break; }
+        size_t adv = 1u;
+        if (tt_crt_cp_lead(cp, c)) {
+            if (!src[si + 1]) {
+                if (!trunc) { dst[0] = 0; errno = 42 /* EILSEQ */; return 42; }
+                break;
+            }
+            adv = 2u;
+        }
         if (dlen + adv >= sz) {
             if (trunc) { dst[dlen] = 0; return 80 /* STRUNCATE */; }
             dst[0] = 0;

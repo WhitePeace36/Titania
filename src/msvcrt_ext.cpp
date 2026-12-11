@@ -558,11 +558,12 @@ static CDECL int tt__cgetws_s(WCHAR *buf, size_t size, size_t *read_out)
         return EINVAL;
     }
     *read_out = 0;
-    auto pGch = (int (CDECL *)(void))tt_builtin_lookup("msvcrt", "_getwche");
+    auto pGch = (unsigned short (CDECL *)(void))tt_builtin_lookup("msvcrt", "_getwche");
     size_t n = 0;
     while (n + 1 < size) {
-        int ch = pGch ? pGch() : -1;
-        if (ch < 0 || ch == '\r' || ch == '\n') break;
+        if (!pGch) break;
+        unsigned short ch = pGch();
+        if (ch == 0xFFFFu /* WEOF */ || ch == '\r' || ch == '\n') break;
         buf[n++] = (WCHAR)ch;
     }
     buf[n] = 0;
@@ -570,10 +571,13 @@ static CDECL int tt__cgetws_s(WCHAR *buf, size_t size, size_t *read_out)
     return 0;
 }
 
+/* Match m_cons() in src/msvcrt_printf.cpp: O_LEGACY_WIDE | O_LEGACY_MSVCRT | O_MSVCRT_DLL */
+static constexpr uint64_t MSVCRT_CONS_OPT_ = 0x4ull | 0x8ull | (1ull << 40);
+
 static CDECL int tt__vcprintf_s_l(const char *fmt, void *loc, void *ap)
 {
     auto fn = (int (CDECL *)(uint64_t, const char *, void *, void *))tt_builtin_lookup("ucrtbase", "__conio_common_vcprintf_s");
-    return fn ? fn(0, fmt, loc, ap) : -1;
+    return fn ? fn(MSVCRT_CONS_OPT_, fmt, loc, ap) : -1;
 }
 static CDECL int tt__vcprintf_s(const char *fmt, void *ap) { return tt__vcprintf_s_l(fmt, nullptr, ap); }
 static CDECL int tt__cprintf_s_l(const char *fmt, void *loc, ...)
@@ -593,7 +597,7 @@ static CDECL int tt__cprintf_s(const char *fmt, ...)
 static CDECL int tt__vcprintf_p_l(const char *fmt, void *loc, void *ap)
 {
     auto fn = (int (CDECL *)(uint64_t, const char *, void *, void *))tt_builtin_lookup("ucrtbase", "__conio_common_vcprintf_p");
-    return fn ? fn(0, fmt, loc, ap) : -1;
+    return fn ? fn(MSVCRT_CONS_OPT_, fmt, loc, ap) : -1;
 }
 static CDECL int tt__cprintf_p_l(const char *fmt, void *loc, ...)
 {
@@ -606,7 +610,7 @@ static CDECL int tt__cprintf_p_l(const char *fmt, void *loc, ...)
 static CDECL int tt__vcwprintf_s_l(const WCHAR *fmt, void *loc, void *ap)
 {
     auto fn = (int (CDECL *)(uint64_t, const WCHAR *, void *, void *))tt_builtin_lookup("ucrtbase", "__conio_common_vcwprintf_s");
-    return fn ? fn(0, fmt, loc, ap) : -1;
+    return fn ? fn(MSVCRT_CONS_OPT_, fmt, loc, ap) : -1;
 }
 static CDECL int tt__vcwprintf_s(const WCHAR *fmt, void *ap) { return tt__vcwprintf_s_l(fmt, nullptr, ap); }
 static CDECL int tt__cwprintf_s_l(const WCHAR *fmt, void *loc, ...)
@@ -626,7 +630,7 @@ static CDECL int tt__cwprintf_s(const WCHAR *fmt, ...)
 static CDECL int tt__vcwprintf_p_l(const WCHAR *fmt, void *loc, void *ap)
 {
     auto fn = (int (CDECL *)(uint64_t, const WCHAR *, void *, void *))tt_builtin_lookup("ucrtbase", "__conio_common_vcwprintf_p");
-    return fn ? fn(0, fmt, loc, ap) : -1;
+    return fn ? fn(MSVCRT_CONS_OPT_, fmt, loc, ap) : -1;
 }
 static CDECL int tt__cwprintf_p_l(const WCHAR *fmt, void *loc, ...)
 {
@@ -634,28 +638,6 @@ static CDECL int tt__cwprintf_p_l(const WCHAR *fmt, void *loc, ...)
     int r = tt__vcwprintf_p_l(fmt, loc, (void *)ap);
     tt_va_end(ap);
     return r;
-}
-
-static CDECL int tt___conio_common_vcscanf(uint64_t opt, const char *fmt, void *loc, void *ap)
-{
-    if (!fmt) { tt_crt_invalid_parameter(); errno = EINVAL; return -1; }
-    char line[1024] = {};
-    size_t got = 0;
-    tt__cgets_s(line, sizeof line, &got);
-    auto fn = (int (CDECL *)(uint64_t, const char *, size_t, const char *, void *, void *))
-        tt_builtin_lookup("ucrtbase", "__stdio_common_vsscanf");
-    return fn ? fn(opt, line, got, fmt, loc, ap) : -1;
-}
-
-static CDECL int tt___conio_common_vcwscanf(uint64_t opt, const WCHAR *fmt, void *loc, void *ap)
-{
-    if (!fmt) { tt_crt_invalid_parameter(); errno = EINVAL; return -1; }
-    WCHAR line[1024] = {};
-    size_t got = 0;
-    tt__cgetws_s(line, 1024, &got);
-    auto fn = (int (CDECL *)(uint64_t, const WCHAR *, size_t, const WCHAR *, void *, void *))
-        tt_builtin_lookup("ucrtbase", "__stdio_common_vswscanf");
-    return fn ? fn(opt, line, got, fmt, loc, ap) : -1;
 }
 
 static CDECL int tt__woutput_s(void *stream, const WCHAR *fmt, void *ap)
@@ -678,9 +660,6 @@ static CDECL WCHAR *tt_cgetws_fwd(WCHAR *s)
 }
 
 TT_EXPORTS("ucrtbase", ucrt_conio_ext,
-    TT_X(__conio_common_vcscanf), TT_X(__conio_common_vcwscanf),
-    { "_o___conio_common_vcscanf", (void *)tt___conio_common_vcscanf },
-    { "_o___conio_common_vcwscanf", (void *)tt___conio_common_vcwscanf },
     { "_o__cgets_s", (void *)tt__cgets_s },
     { "_o__cgetws", (void *)tt_cgetws_fwd },
     { "_o__cgetws_s", (void *)tt__cgetws_s })

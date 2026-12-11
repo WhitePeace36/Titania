@@ -341,6 +341,25 @@ static CDECL int tt__cwscanf_l(const WCHAR *fmt, void *loc, ...) { (void)loc; tt
 static CDECL int tt__cwscanf_s(const WCHAR *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = scan_wcon(fmt, (const void *)ap, SCANF_SECURECRT | SCANF_MSVCRT); tt_va_end(ap); return r; }
 static CDECL int tt__cwscanf_s_l(const WCHAR *fmt, void *loc, ...) { (void)loc; tt_va_list ap; tt_va_start(ap, loc); int r = scan_wcon(fmt, (const void *)ap, SCANF_SECURECRT | SCANF_MSVCRT); tt_va_end(ap); return r; }
 
+static CDECL int tt___conio_common_vcscanf(uint64_t opt, const char *fmt, void *loc, const void *va)
+{
+    (void)loc;
+    return scan_con(fmt, va, opt);
+}
+static CDECL int tt___conio_common_vcwscanf(uint64_t opt, const WCHAR *fmt, void *loc, const void *va)
+{
+    (void)loc;
+    if (!fmt) { errno = EINVAL; return EOF_; }
+    wcon_src in{};
+    args_cursor ap{ (const uint8_t *)va };
+    return scan(in, fmt, ap, true, opt);
+}
+
+TT_EXPORTS("ucrtbase", ucrt_con_scanf,
+    TT_X(__conio_common_vcscanf), TT_X(__conio_common_vcwscanf),
+    { "_o___conio_common_vcscanf", (void *)tt___conio_common_vcscanf },
+    { "_o___conio_common_vcwscanf", (void *)tt___conio_common_vcwscanf })
+
 TT_EXPORTS("msvcrt", msvcrt_scanf,
     TT_X(__stdio_common_vsscanf), TT_X(__stdio_common_vswscanf), TT_X(__stdio_common_vfscanf), TT_X(__stdio_common_vfwscanf),
     TT_X(sscanf), TT_X(sscanf_s), TT_X(swscanf), TT_X(swscanf_s), TT_X(_sscanf_l), TT_X(_swscanf_l), TT_X(_sscanf_s_l), TT_X(_swscanf_s_l),

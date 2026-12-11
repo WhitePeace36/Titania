@@ -767,12 +767,16 @@ static CDECL int tt__strset_s(char *dst, size_t sz, int val)
 static CDECL void tt__freea(void *p)
 {
     if (!p) return;
-    /* _malloca prepends a 16-byte marker: 0xDDDD = stack (do not free), 0xCCCC = heap (free base) */
+    /* _malloca prepends a marker header (16 bytes on x64, 8 bytes on i386):
+     * _ALLOCA_S_STACK_MARKER (0xCCCC) = stack (do not free),
+     * _ALLOCA_S_HEAP_MARKER  (0xDDDD) = heap  (free base pointer). */
+    constexpr size_t MARKER_SZ = sizeof(void *) == 8 ? 16u : 8u;
+    const uint8_t *base = (const uint8_t *)p - MARKER_SZ;
     uint32_t marker = 0;
-    if (tt_mem_readable((const uint8_t *)p - 16, sizeof marker))
-        memcpy(&marker, (const uint8_t *)p - 16, sizeof marker);
-    if (marker == 0xDDDDu) return;
-    if (marker == 0xCCCCu) { tt_heap_free((uint8_t *)p - 16); return; }
+    if (tt_mem_readable(base, sizeof marker))
+        memcpy(&marker, base, sizeof marker);
+    if (marker == 0xCCCCu) return;
+    if (marker == 0xDDDDu) { tt_heap_free((void *)base); return; }
 }
 static CDECL void tt__freea_s(void *p) { tt__freea(p); }
 
@@ -780,6 +784,19 @@ static CDECL void tt__freefls(void *p)
 {
     if (p) tt_heap_free(p);
 }
+
+/* UCRT image-base / GS / app-type / environment helpers */
+namespace {
+thread_local uintptr_t tls_eh_image_base = 0;
+thread_local uintptr_t tls_eh_throw_image_base = 0;
+char *ucrt_init_narrow_env_null = nullptr;
+char **ucrt_init_narrow_env = &ucrt_init_narrow_env_null;
+} // namespace
+
+static CDECL uintptr_t tt__GetImageBase(void) { return tls_eh_image_base; }
+static CDECL void tt__SetImageBase(uintptr_t base) { tls_eh_image_base = base; }
+static CDECL uintptr_t tt__GetThrowImageBase(void) { return tls_eh_throw_image_base; }
+static CDECL void tt__SetThrowImageBase(uintptr_t base) { tls_eh_throw_image_base = base; }
 
 /* MSVC C++ EH runtime helpers (__TypeMatch / __BuildCatchObjectHelper / __BuildCatchObject) */
 struct msvc_eh_td { void *vf; void *spare; char name[1]; };
@@ -792,6 +809,15 @@ static CDECL int tt___TypeMatch(const msvc_eh_ht *ht, const msvc_eh_ct *ct, cons
     if (!ht || !ct) return 0;
     if (!ht->ptype) return 1;   /* catch(...) */
 #ifdef __x86_64__
+    uintptr_t h_base = tt__GetImageBase();
+    uintptr_t c_base = tt__GetThrowImageBase();
+    if (h_base && c_base) {
+        const auto *h_td = (const msvc_eh_td *)(h_base + (uintptr_t)ht->ptype);
+        const auto *c_td = (const msvc_eh_td *)(c_base + (uintptr_t)ct->ptype);
+        if (h_td == c_td) return 1;
+        if (!tt_mem_readable(h_td, sizeof(msvc_eh_td)) || !tt_mem_readable(c_td, sizeof(msvc_eh_td))) return 0;
+        return strcmp(h_td->name, c_td->name) == 0 ? 1 : 0;
+    }
     return ht->ptype == ct->ptype ? 1 : 0;
 #else
     const auto *h_td = (const msvc_eh_td *)(uintptr_t)ht->ptype;
@@ -812,24 +838,9 @@ static CDECL void tt___BuildCatchObject(void *exc_rec, void *rn, const msvc_eh_h
     (void)tt___BuildCatchObjectHelper(exc_rec, rn, ht, ct);
 }
 
-/* UCRT image-base / GS / app-type / environment helpers */
-namespace {
-thread_local uintptr_t tls_eh_image_base = 0;
-thread_local uintptr_t tls_eh_throw_image_base = 0;
-char *ucrt_init_narrow_env_null = nullptr;
-char **ucrt_init_narrow_env = &ucrt_init_narrow_env_null;
-} // namespace
-
-static CDECL uintptr_t tt__GetImageBase(void) { return tls_eh_image_base; }
-static CDECL void tt__SetImageBase(uintptr_t base) { tls_eh_image_base = base; }
-static CDECL uintptr_t tt__GetThrowImageBase(void) { return tls_eh_throw_image_base; }
-static CDECL void tt__SetThrowImageBase(uintptr_t base) { tls_eh_throw_image_base = base; }
-
 static CDECL void __attribute__((noreturn)) tt___report_gsfailure(uintptr_t cookie)
 {
     (void)cookie;
-    auto ff = (void (CDECL *)(unsigned))tt_builtin_lookup("ntdll", "RtlFailFast");
-    if (ff) ff(2u /* FAST_FAIL_STACK_COOKIE_CHECK_FAILURE */);
     tt_exit_process((int)0xC0000409u);
 }
 

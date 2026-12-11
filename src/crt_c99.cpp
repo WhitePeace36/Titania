@@ -477,29 +477,39 @@ static CDECL fc_ret_t tt_cpowf(ms_fcomplex a, ms_fcomplex b) { auto c = std::pow
 
 /* C11 <uchar.h>: UTF-16 / UTF-32 <-> UTF-8 (Titania CRT narrow encoding is UTF-8) */
 struct crt_mbstate_ { uint32_t w; uint16_t b, s; };
+static constexpr int CRT_EILSEQ_ = 42;   /* Windows EILSEQ (Linux EILSEQ is 84) */
+
+static size_t utf8_encode_cp(char *s, uint32_t cp)
+{
+    size_t len = (cp < 0x80u) ? 1u : (cp < 0x800u) ? 2u : (cp < 0x10000u) ? 3u : 4u;
+    if (!tt_mem_writable(s, len)) { *crt_errno() = EINVAL; return (size_t)-1; }
+    if (len == 1u) { s[0] = (char)cp; }
+    else if (len == 2u) { s[0] = (char)(0xC0u | (cp >> 6)); s[1] = (char)(0x80u | (cp & 0x3Fu)); }
+    else if (len == 3u) { s[0] = (char)(0xE0u | (cp >> 12)); s[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu)); s[2] = (char)(0x80u | (cp & 0x3Fu)); }
+    else {
+        s[0] = (char)(0xF0u | (cp >> 18)); s[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+        s[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu)); s[3] = (char)(0x80u | (cp & 0x3Fu));
+    }
+    return len;
+}
+
 static CDECL size_t tt_c16rtomb(char *s, uint16_t c16, void *ps)
 {
     static thread_local crt_mbstate_ def_st{};
     auto *st = ps ? (crt_mbstate_ *)ps : &def_st;
     if (!s) { memset(st, 0, sizeof *st); return 1; }
-    if (!tt_mem_writable(s, 1)) { *crt_errno() = EINVAL; return (size_t)-1; }
     uint32_t cp = c16;
     if (st->s) {
-        if (c16 < 0xDC00u || c16 > 0xDFFFu) { memset(st, 0, sizeof *st); *crt_errno() = EILSEQ; return (size_t)-1; }
+        if (c16 < 0xDC00u || c16 > 0xDFFFu) { memset(st, 0, sizeof *st); *crt_errno() = CRT_EILSEQ_; return (size_t)-1; }
         cp = 0x10000u + (((uint32_t)(st->w - 0xD800u)) << 10) + (uint32_t)(c16 - 0xDC00u);
         st->s = 0; st->w = 0;
     } else if (c16 >= 0xD800u && c16 <= 0xDBFFu) {
         st->w = c16; st->s = 1;
         return 0;
     } else if (c16 >= 0xDC00u && c16 <= 0xDFFFu) {
-        *crt_errno() = EILSEQ; return (size_t)-1;
+        *crt_errno() = CRT_EILSEQ_; return (size_t)-1;
     }
-    if (cp < 0x80u) { s[0] = (char)cp; return 1; }
-    if (cp < 0x800u) { s[0] = (char)(0xC0u | (cp >> 6)); s[1] = (char)(0x80u | (cp & 0x3Fu)); return 2; }
-    if (cp < 0x10000u) { s[0] = (char)(0xE0u | (cp >> 12)); s[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu)); s[2] = (char)(0x80u | (cp & 0x3Fu)); return 3; }
-    s[0] = (char)(0xF0u | (cp >> 18)); s[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
-    s[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu)); s[3] = (char)(0x80u | (cp & 0x3Fu));
-    return 4;
+    return utf8_encode_cp(s, cp);
 }
 
 static CDECL size_t tt_c32rtomb(char *s, uint32_t c32, void *ps)
@@ -507,14 +517,8 @@ static CDECL size_t tt_c32rtomb(char *s, uint32_t c32, void *ps)
     static thread_local crt_mbstate_ def_st{};
     auto *st = ps ? (crt_mbstate_ *)ps : &def_st;
     if (!s) { memset(st, 0, sizeof *st); return 1; }
-    if (!tt_mem_writable(s, 1)) { *crt_errno() = EINVAL; return (size_t)-1; }
-    if (c32 > 0x10FFFFu || (c32 >= 0xD800u && c32 <= 0xDFFFu)) { *crt_errno() = EILSEQ; return (size_t)-1; }
-    if (c32 < 0x80u) { s[0] = (char)c32; return 1; }
-    if (c32 < 0x800u) { s[0] = (char)(0xC0u | (c32 >> 6)); s[1] = (char)(0x80u | (c32 & 0x3Fu)); return 2; }
-    if (c32 < 0x10000u) { s[0] = (char)(0xE0u | (c32 >> 12)); s[1] = (char)(0x80u | ((c32 >> 6) & 0x3Fu)); s[2] = (char)(0x80u | (c32 & 0x3Fu)); return 3; }
-    s[0] = (char)(0xF0u | (c32 >> 18)); s[1] = (char)(0x80u | ((c32 >> 12) & 0x3Fu));
-    s[2] = (char)(0x80u | ((c32 >> 6) & 0x3Fu)); s[3] = (char)(0x80u | (c32 & 0x3Fu));
-    return 4;
+    if (c32 > 0x10FFFFu || (c32 >= 0xD800u && c32 <= 0xDFFFu)) { *crt_errno() = CRT_EILSEQ_; return (size_t)-1; }
+    return utf8_encode_cp(s, c32);
 }
 
 static CDECL size_t tt_mbrtoc32(uint32_t *pc32, const char *s, size_t n, void *ps)
@@ -526,26 +530,28 @@ static CDECL size_t tt_mbrtoc32(uint32_t *pc32, const char *s, size_t n, void *p
     const unsigned char *p = (const unsigned char *)s;
     size_t consumed = 0;
     uint32_t cp = st->w;
+    unsigned seq_len = st->b;
     unsigned need = st->s;
     if (need == 0) {
         unsigned char b0 = p[0];
         if (b0 < 0x80u) { if (pc32) *pc32 = b0; return b0 ? 1u : 0u; }
-        if ((b0 & 0xE0u) == 0xC0u) { cp = b0 & 0x1Fu; need = 1; }
-        else if ((b0 & 0xF0u) == 0xE0u) { cp = b0 & 0x0Fu; need = 2; }
-        else if ((b0 & 0xF8u) == 0xF0u) { cp = b0 & 0x07u; need = 3; }
-        else { *crt_errno() = EILSEQ; return (size_t)-1; }
+        if ((b0 & 0xE0u) == 0xC0u) { cp = b0 & 0x1Fu; need = 1; seq_len = 2; }
+        else if ((b0 & 0xF0u) == 0xE0u) { cp = b0 & 0x0Fu; need = 2; seq_len = 3; }
+        else if ((b0 & 0xF8u) == 0xF0u) { cp = b0 & 0x07u; need = 3; seq_len = 4; }
+        else { *crt_errno() = CRT_EILSEQ_; return (size_t)-1; }
         consumed = 1;
     }
     while (need > 0 && consumed < n) {
         unsigned char bx = p[consumed];
-        if ((bx & 0xC0u) != 0x80u) { memset(st, 0, sizeof *st); *crt_errno() = EILSEQ; return (size_t)-1; }
+        if ((bx & 0xC0u) != 0x80u) { memset(st, 0, sizeof *st); *crt_errno() = CRT_EILSEQ_; return (size_t)-1; }
         cp = (cp << 6) | (bx & 0x3Fu);
         consumed++;
         need--;
     }
-    if (need > 0) { st->w = cp; st->s = (uint16_t)need; return (size_t)-2; }
+    if (need > 0) { st->w = cp; st->b = (uint16_t)seq_len; st->s = (uint16_t)need; return (size_t)-2; }
     memset(st, 0, sizeof *st);
-    if (cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) { *crt_errno() = EILSEQ; return (size_t)-1; }
+    uint32_t min_cp = (seq_len == 2u) ? 0x80u : (seq_len == 3u) ? 0x800u : (seq_len == 4u) ? 0x10000u : 0u;
+    if (cp < min_cp || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) { *crt_errno() = CRT_EILSEQ_; return (size_t)-1; }
     if (pc32) *pc32 = cp;
     return cp ? consumed : 0u;
 }
@@ -554,7 +560,8 @@ static CDECL size_t tt_mbrtoc16(uint16_t *pc16, const char *s, size_t n, void *p
 {
     static thread_local crt_mbstate_ def_st{};
     auto *st = ps ? (crt_mbstate_ *)ps : &def_st;
-    if (st->b == 2u) {
+    if (!s) { pc16 = nullptr; s = ""; n = 1; }
+    if (st->b == 0x8002u) {
         if (pc16) *pc16 = (uint16_t)st->w;
         memset(st, 0, sizeof *st);
         return (size_t)-3;
@@ -569,7 +576,7 @@ static CDECL size_t tt_mbrtoc16(uint16_t *pc16, const char *s, size_t n, void *p
     cp -= 0x10000u;
     if (pc16) *pc16 = (uint16_t)(0xD800u + (cp >> 10));
     st->w = 0xDC00u + (cp & 0x3FFu);
-    st->b = 2u;
+    st->b = 0x8002u;
     return r;
 }
 
