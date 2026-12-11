@@ -1072,7 +1072,10 @@ static void collect(const std::string &cls, std::vector<object> &out)
             BOOL ok = pEsex(scm, 0 /* SC_ENUM_PROCESS_INFO */, 0x30u /* SERVICE_WIN32 */, 3u /* SERVICE_STATE_ALL */,
                             buf.data(), (DWORD)buf.size(), &need, &count, &resume, nullptr);
             if (!ok && tt_get_last_error() == 234u /* ERROR_MORE_DATA */ && need > 0 && need <= 4u * 1024u * 1024u) {
-                buf.resize((size_t)need + 4096u);
+                /* EnumServicesStatusExW reports only the remaining uncopied bytes in `need`. */
+                size_t total_need = buf.size() + (size_t)need + 4096u;
+                if (total_need > 4u * 1024u * 1024u) total_need = 4u * 1024u * 1024u;
+                buf.resize(total_need);
                 resume = 0; count = 0;
                 ok = pEsex(scm, 0, 0x30u, 3u, buf.data(), (DWORD)buf.size(), &need, &count, &resume, nullptr);
             }

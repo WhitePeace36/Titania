@@ -1861,6 +1861,11 @@ static WINAPI HRESULT tt_IsProcessInWDAGContainer(void *reserved, BOOL *pfWDAG)
     return S_OK;
 }
 
+/* Declared at non-anonymous namespace scope so GCC IPA cannot devirtualize calls on guest COM objects. */
+struct IComPoolTask_ : tt::IUnknown {
+    virtual HRESULT WINAPI Run() = 0;
+};
+
 namespace {
 thread_local bool tls_tp_reuse_allowed = true;
 thread_local bool tls_tp_no_wait = false;
@@ -1868,8 +1873,7 @@ thread_local DWORD tls_tp_start_tick = 0;
 std::atomic<uint32_t> g_tp_unique_ctx{1};
 
 struct SHTaskPoolWork {
-    void (WINAPI *cb)(void *);
-    void *ctx;
+    IComPoolTask_ *task;
     DWORD delay_ms;
     DWORD options;
 };
@@ -1889,7 +1893,10 @@ static DWORD WINAPI sh_tp_worker_entry(void *p)
         auto pCoInit = SHL_API("ole32", CoInitializeEx, HRESULT, void *, DWORD);
         if (pCoInit && pCoInit(nullptr, (w->options & 0x02u) ? 2u : 0u) >= 0) com_inited = true;
     }
-    if (w->cb) w->cb(w->ctx);
+    if (w->task) {
+        w->task->Run();
+        w->task->Release();
+    }
     if (com_inited) {
         if (auto pCoUn = SHL_API("ole32", CoUninitialize, void)) pCoUn();
     }
@@ -1913,16 +1920,31 @@ static WINAPI uint32_t tt_SHTaskPoolGetUniqueContext(void)
     return v ? v : g_tp_unique_ctx.fetch_add(1u, std::memory_order_relaxed);
 }
 static WINAPI HRESULT tt_SHTaskPoolQueueTask(DWORD priority, DWORD options, DWORD thread_id, DWORD delay_ms,
-                                             void (WINAPI *cb)(void *), void *ctx)
+                                             IComPoolTask_ *pTask, void **ppCancel)
 {
     (void)priority; (void)thread_id;
-    if (!cb) return E_INVALIDARG;
-    auto *w = new (std::nothrow) SHTaskPoolWork{ cb, ctx, delay_ms, options };
-    if (!w) return E_OUTOFMEMORY;
+    if (ppCancel) {
+        if (!tt_mem_writable(ppCancel, sizeof(void *))) return E_POINTER;
+        *ppCancel = nullptr;
+    }
+    if (!pTask || !tt_mem_readable(pTask, sizeof(void *))) return E_INVALIDARG;
+    void *vtbl = nullptr;
+    memcpy(&vtbl, pTask, sizeof vtbl);
+    if (!vtbl || !tt_mem_readable(vtbl, 4u * sizeof(void *))) return E_INVALIDARG;
+    void *slots[4] = {};
+    memcpy(slots, vtbl, sizeof slots);
+    if (!slots[1] || !slots[2] || !slots[3]) return E_INVALIDARG;
+    pTask->AddRef();
+    auto *w = new (std::nothrow) SHTaskPoolWork{ pTask, delay_ms, options };
+    if (!w) {
+        pTask->Release();
+        return E_OUTOFMEMORY;
+    }
     auto pCt = K32(CreateThread, HANDLE, void *, size_t, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
     HANDLE h = pCt ? pCt(nullptr, 0, sh_tp_worker_entry, w, 0, nullptr) : nullptr;
     if (!h) {
         delete w;
+        pTask->Release();
         return E_OUTOFMEMORY;
     }
     if (auto pCh = K32(CloseHandle, BOOL, HANDLE)) pCh(h);
@@ -1932,22 +1954,10 @@ static WINAPI HRESULT tt_SHTaskPoolQueueTask(DWORD priority, DWORD options, DWOR
 static WINAPI LONG tt_SHRegGetValueFromHKCUHKLM_shcore(const WCHAR *pwszKey, const WCHAR *pwszValue, DWORD srrfFlags,
                                                        DWORD *pdwType, void *pvData, DWORD *pcbData)
 {
-    if (!pwszKey) return ERROR_INVALID_PARAMETER;
-    static void *s_get;
-    typedef LONG (WINAPI *fn_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
-    auto pGet = (fn_t)tt_cached_builtin(&s_get, "shlwapi", "SHRegGetValueW");
-    if (!pGet) return ERROR_FILE_NOT_FOUND;
-    DWORD orig_cb = 0;
-    if (pcbData) {
-        if (!tt_mem_writable(pcbData, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
-        orig_cb = *pcbData;
-    }
-    LONG rc = pGet((HANDLE)(ULONG_PTR)0x80000001u, pwszKey, pwszValue, srrfFlags, pdwType, pvData, pcbData);
-    if (rc == ERROR_FILE_NOT_FOUND || rc == ERROR_PATH_NOT_FOUND) {
-        if (pcbData) *pcbData = orig_cb;
-        rc = pGet((HANDLE)(ULONG_PTR)0x80000002u, pwszKey, pwszValue, srrfFlags, pdwType, pvData, pcbData);
-    }
-    return rc;
+    static void *s_fn;
+    typedef LONG (WINAPI *fn_t)(const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
+    auto fn = (fn_t)tt_cached_builtin(&s_fn, "shlwapi", "SHRegGetValueFromHKCUHKLM");
+    return fn ? fn(pwszKey, pwszValue, srrfFlags, pdwType, pvData, pcbData) : ERROR_FILE_NOT_FOUND;
 }
 
 static WINAPI HRESULT tt_DllCanUnloadNow_shcore(void) { return S_FALSE; }

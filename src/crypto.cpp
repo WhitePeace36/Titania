@@ -2090,6 +2090,7 @@ struct cng_multihash {
 };
 struct MultiHashTable {
     std::mutex mu;
+    std::atomic<uintptr_t> seq{0x1000u};
     std::unordered_map<void *, std::shared_ptr<cng_multihash>> map;
 };
 static MultiHashTable &mh_table()
@@ -2123,9 +2124,11 @@ static WINAPI NTSTATUS_ tt_BCryptCreateMultiHash(void *alg, void **out, ULONG nH
         if (st != ST_OK) return st;   /* ~cng_multihash destroys all already-created children */
         mh->hashes.push_back(child);
     }
-    void *handle = (void *)raw;
+    /* Mint an opaque, non-4-byte-aligned monotonic handle (low bits == 2) so obj_get/obj_destroy
+     * reject stale handles without dereferencing and freed handles never alias new allocations. */
+    auto &t = mh_table();
+    void *handle = (void *)((t.seq.fetch_add(1u, std::memory_order_relaxed) << 2) | 2u);
     {
-        auto &t = mh_table();
         std::lock_guard<std::mutex> lk(t.mu);
         t.map.emplace(handle, std::move(mh));
     }
@@ -2172,17 +2175,19 @@ static WINAPI NTSTATUS_ tt_BCryptProcessMultiOperations(void *hHash, ULONG opTyp
 
 static WINAPI NTSTATUS_ tt_BCryptDestroyHash_wrap(void *h)
 {
-    std::shared_ptr<cng_multihash> mh;
-    {
-        auto &t = mh_table();
-        std::lock_guard<std::mutex> lk(t.mu);
-        auto it = t.map.find(h);
-        if (it != t.map.end()) {
-            mh = std::move(it->second);
-            t.map.erase(it);
+    if (((uintptr_t)h & 3u) == 2u) {
+        std::shared_ptr<cng_multihash> mh;
+        {
+            auto &t = mh_table();
+            std::lock_guard<std::mutex> lk(t.mu);
+            auto it = t.map.find(h);
+            if (it != t.map.end()) {
+                mh = std::move(it->second);
+                t.map.erase(it);
+            }
         }
+        return mh ? ST_OK : ST_INVALID_HANDLE;
     }
-    if (mh) return ST_OK;
     return tt_BCryptDestroyHash(h);
 }
 

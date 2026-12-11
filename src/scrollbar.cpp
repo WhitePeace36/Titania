@@ -781,9 +781,9 @@ static WINAPI BOOL tt_FlatSB_SetScrollProp(HWND h, UINT p, INT_PTR v, BOOL r)
     if (r) { redraw(h, SB_HORZ); redraw(h, SB_VERT); }
     return TRUE;
 }
-static WINAPI BOOL tt_FlatSB_GetScrollProp(HWND h, UINT p, int *v)
+static WINAPI BOOL tt_FlatSB_GetScrollPropPtr(HWND h, UINT p, INT_PTR *v)
 {
-    if (!v || !tt_window_get(h)) return FALSE;
+    if (!v || !tt_mem_writable(v, sizeof(*v)) || !tt_window_get(h)) return FALSE;
     flat_sb f;
     {
         std::lock_guard<std::mutex> l(sb_lock);
@@ -792,20 +792,28 @@ static WINAPI BOOL tt_FlatSB_GetScrollProp(HWND h, UINT p, int *v)
         f = it->second;
     }
     switch (p) {
-    case WSB_PROP_CYVSCROLL: *v = f.cyvscroll; return TRUE;
-    case WSB_PROP_CXHSCROLL: *v = f.cxhscroll; return TRUE;
-    case WSB_PROP_CYHSCROLL: *v = f.cyhscroll; return TRUE;
-    case WSB_PROP_CXVSCROLL: *v = f.cxvscroll; return TRUE;
-    case WSB_PROP_CXHTHUMB:  *v = f.cxhthumb;  return TRUE;
-    case WSB_PROP_CYVTHUMB:  *v = f.cyvthumb;  return TRUE;
-    case WSB_PROP_VBKGCOLOR: *v = f.vbkgcolor; return TRUE;
-    case WSB_PROP_HBKGCOLOR: *v = f.hbkgcolor; return TRUE;
-    case WSB_PROP_VSTYLE:    *v = f.vstyle;    return TRUE;
-    case WSB_PROP_HSTYLE:    *v = f.hstyle;    return TRUE;
-    case WSB_PROP_WINSTYLE:  *v = f.winstyle;  return TRUE;
-    case WSB_PROP_PALETTE:   *v = (int)f.palette; return TRUE;
+    case WSB_PROP_CYVSCROLL: *v = (INT_PTR)f.cyvscroll; return TRUE;
+    case WSB_PROP_CXHSCROLL: *v = (INT_PTR)f.cxhscroll; return TRUE;
+    case WSB_PROP_CYHSCROLL: *v = (INT_PTR)f.cyhscroll; return TRUE;
+    case WSB_PROP_CXVSCROLL: *v = (INT_PTR)f.cxvscroll; return TRUE;
+    case WSB_PROP_CXHTHUMB:  *v = (INT_PTR)f.cxhthumb;  return TRUE;
+    case WSB_PROP_CYVTHUMB:  *v = (INT_PTR)f.cyvthumb;  return TRUE;
+    case WSB_PROP_VBKGCOLOR: *v = (INT_PTR)f.vbkgcolor; return TRUE;
+    case WSB_PROP_HBKGCOLOR: *v = (INT_PTR)f.hbkgcolor; return TRUE;
+    case WSB_PROP_VSTYLE:    *v = (INT_PTR)f.vstyle;    return TRUE;
+    case WSB_PROP_HSTYLE:    *v = (INT_PTR)f.hstyle;    return TRUE;
+    case WSB_PROP_WINSTYLE:  *v = (INT_PTR)f.winstyle;  return TRUE;
+    case WSB_PROP_PALETTE:   *v = (INT_PTR)f.palette;   return TRUE;
     default: return FALSE;
     }
+}
+static WINAPI BOOL tt_FlatSB_GetScrollProp(HWND h, UINT p, int *v)
+{
+    if (!v || !tt_mem_writable(v, sizeof(*v))) return FALSE;
+    INT_PTR val = 0;
+    if (!tt_FlatSB_GetScrollPropPtr(h, p, &val)) return FALSE;
+    *v = (int)val;
+    return TRUE;
 }
 
 TT_EXPORTS("user32", scrollbar,
@@ -814,4 +822,4 @@ TT_EXPORTS("user32", scrollbar,
 TT_EXPORTS("comctl32", flatsb,
     TT_X(InitializeFlatSB), TT_X(UninitializeFlatSB), TT_X(FlatSB_SetScrollInfo), TT_X(FlatSB_GetScrollInfo), TT_X(FlatSB_SetScrollPos),
     TT_X(FlatSB_GetScrollPos), TT_X(FlatSB_SetScrollRange), TT_X(FlatSB_GetScrollRange), TT_X(FlatSB_ShowScrollBar),
-    TT_X(FlatSB_EnableScrollBar), TT_X(FlatSB_SetScrollProp), TT_X(FlatSB_GetScrollProp))
+    TT_X(FlatSB_EnableScrollBar), TT_X(FlatSB_SetScrollProp), TT_X(FlatSB_GetScrollProp), TT_X(FlatSB_GetScrollPropPtr))

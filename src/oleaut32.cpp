@@ -10,6 +10,7 @@
  */
 #include "oaidl.h"
 #include "nls.h"
+#include <atomic>
 #include <math.h>
 #include <new>
 #include <unordered_map>
@@ -546,6 +547,7 @@ struct SaRefState {
     std::unordered_map<SAFEARRAY *, SaRefEntry> descs;
     std::unordered_map<void *, SaRefEntry> datas;
 };
+static std::atomic<uint32_t> g_sa_pin_count{0};
 static SaRefState &sa_ref_state()
 {
     static SaRefState *s = new SaRefState();
@@ -590,7 +592,7 @@ static WINAPI HRESULT tt_SafeArrayDestroyDescriptor(SAFEARRAY *psa)
 {
     if (!psa) return S_OK;
     if (psa->cLocks) return DISP_E_ARRAYISLOCKED;
-    {
+    if (g_sa_pin_count.load(std::memory_order_acquire) != 0) {
         auto &st = sa_ref_state();
         tt::ScopedLock l(st.lock);
         auto it = st.descs.find(psa);
@@ -624,7 +626,7 @@ static WINAPI HRESULT tt_SafeArrayDestroyData(SAFEARRAY *psa)
     if (!(psa->fFeatures & (FADF_STATIC | FADF_EMBEDDED | FADF_AUTO))) {
         void *data = psa->pvData;
         bool defer_free = false;
-        if (data) {
+        if (data && g_sa_pin_count.load(std::memory_order_acquire) != 0) {
             auto &st = sa_ref_state();
             tt::ScopedLock l(st.lock);
             auto it = st.datas.find(data);
@@ -657,18 +659,22 @@ static WINAPI HRESULT tt_SafeArrayAddRef(SAFEARRAY *psa, void **ppDataToRelease)
         st.datas[data].extra_refs++;
         *ppDataToRelease = data;
     }
+    g_sa_pin_count.fetch_add(data ? 2u : 1u, std::memory_order_release);
     return S_OK;
 }
 static WINAPI void tt_SafeArrayReleaseDescriptor(SAFEARRAY *psa)
 {
-    if (!psa) return;
+    if (!psa || g_sa_pin_count.load(std::memory_order_acquire) == 0) return;
     bool do_free = false;
     {
         auto &st = sa_ref_state();
         tt::ScopedLock l(st.lock);
         auto it = st.descs.find(psa);
         if (it == st.descs.end()) return;
-        if (it->second.extra_refs > 0) it->second.extra_refs--;
+        if (it->second.extra_refs > 0) {
+            it->second.extra_refs--;
+            g_sa_pin_count.fetch_sub(1u, std::memory_order_release);
+        }
         if (it->second.extra_refs == 0) {
             do_free = it->second.owner_freed;
             st.descs.erase(it);
@@ -681,14 +687,17 @@ static WINAPI void tt_SafeArrayReleaseDescriptor(SAFEARRAY *psa)
 }
 static WINAPI void tt_SafeArrayReleaseData(void *pData)
 {
-    if (!pData) return;
+    if (!pData || g_sa_pin_count.load(std::memory_order_acquire) == 0) return;
     bool do_free = false;
     {
         auto &st = sa_ref_state();
         tt::ScopedLock l(st.lock);
         auto it = st.datas.find(pData);
         if (it == st.datas.end()) return;
-        if (it->second.extra_refs > 0) it->second.extra_refs--;
+        if (it->second.extra_refs > 0) {
+            it->second.extra_refs--;
+            g_sa_pin_count.fetch_sub(1u, std::memory_order_release);
+        }
         if (it->second.extra_refs == 0) {
             do_free = it->second.owner_freed;
             st.datas.erase(it);
@@ -945,8 +954,35 @@ static WINAPI HRESULT tt_SafeArrayRedim(SAFEARRAY *psa, SAFEARRAYBOUND *nb)
         sa_clear_elements(psa);
         psa->rgsabound[0] = keep; psa->pvData = data;
     }
-    void *d = tt_heap_realloc(psa->pvData, bytes ? bytes : 1, true);
-    if (!d) return E_OUTOFMEMORY;
+    size_t old_bytes = 0;
+    sa_bytes(psa, old, &old_bytes);
+    void *old_data = psa->pvData;
+    bool pinned = false;
+    if (old_data && g_sa_pin_count.load(std::memory_order_acquire) != 0) {
+        auto &st = sa_ref_state();
+        tt::ScopedLock l(st.lock);
+        auto it = st.datas.find(old_data);
+        if (it != st.datas.end() && it->second.extra_refs > 0) pinned = true;
+    }
+    void *d = nullptr;
+    if (pinned) {
+        d = tt_heap_alloc(bytes ? bytes : 1, true);
+        if (!d) return E_OUTOFMEMORY;
+        size_t copy_n = old_bytes < bytes ? old_bytes : bytes;
+        if (copy_n && old_data) memcpy(d, old_data, copy_n);
+        bool free_old = false;
+        {
+            auto &st = sa_ref_state();
+            tt::ScopedLock l(st.lock);
+            auto it = st.datas.find(old_data);
+            if (it != st.datas.end() && it->second.extra_refs > 0) it->second.owner_freed = true;
+            else free_old = true;
+        }
+        if (free_old) tt_heap_free(old_data);
+    } else {
+        d = tt_heap_realloc(old_data, bytes ? bytes : 1, true);
+        if (!d) return E_OUTOFMEMORY;
+    }
     psa->pvData = d;
     psa->rgsabound[0] = *nb;
     return S_OK;

@@ -2674,18 +2674,18 @@ static WINAPI DWORD tt_UninstallApplication(WCHAR *product_code, DWORD status)
 
 /* ---- Windows 10/11/26100 LSA & RemoteReg completion (17 exports) ---- */
 
-static WINAPI LONG tt_LsaQueryForestTrustInformation2(HANDLE pol, LSA_US_ *td_name, ULONG version, void **ft_info_out)
+static WINAPI LONG tt_LsaQueryForestTrustInformation2(HANDLE pol, LSA_US_ *td_name, ULONG highest_record_type, void **ft_info_out)
 {
     if (ft_info_out && tt_mem_writable(ft_info_out, sizeof(void *))) *ft_info_out = nullptr;
-    if (version > 1u) return ST_INVALID_PARAMETER_;
+    if (highest_record_type > 4u /* ForestTrustScannerInfo */) return ST_INVALID_PARAMETER_;
     return tt_LsaQueryForestTrustInformation(pol, td_name, ft_info_out);
 }
 
-static WINAPI LONG tt_LsaSetForestTrustInformation2(HANDLE pol, LSA_US_ *td_name, ULONG version, void *ft_info_in,
+static WINAPI LONG tt_LsaSetForestTrustInformation2(HANDLE pol, LSA_US_ *td_name, ULONG highest_record_type, void *ft_info_in,
                                                     BOOLEAN check_only, void **collision_out)
 {
     if (collision_out && tt_mem_writable(collision_out, sizeof(void *))) *collision_out = nullptr;
-    if (version > 1u) return ST_INVALID_PARAMETER_;
+    if (highest_record_type > 4u /* ForestTrustScannerInfo */) return ST_INVALID_PARAMETER_;
     return tt_LsaSetForestTrustInformation(pol, td_name, ft_info_in, check_only, collision_out);
 }
 

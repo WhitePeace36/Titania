@@ -138,6 +138,10 @@ NTSTATUS_ alg_property(cng_alg *a, const WCHAR *prop, BYTE *out, ULONG cb, ULONG
     switch (d->cls) {
     case CLS_HASH:
         if (is(prop, "HashDigestLength")) return put_dword(d->hash_len, out, cb, res);
+        if (is(prop, "MultiObjectLength")) {
+            ULONG mo[2] = { 64u, d->object_len ? d->object_len : 256u };
+            return put_bytes(mo, sizeof mo, out, cb, res);
+        }
         if (is(prop, "HashBlockLength")) return put_dword(d->hash_block, out, cb, res);
         if (is(prop, "HashOIDList")) return put_oid_list(d->name, out, cb, res);
         if (is(prop, "IsKeyedHash")) return put_dword(a->hmac || d->hash == H_AES_CMAC || d->hash == H_AES_GMAC, out, cb, res);
