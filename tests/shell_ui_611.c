@@ -609,7 +609,7 @@ static void test_shlview_and_newmenu(void)
             CHECK(IShellExtInit_Initialize(init, NULL, NULL, NULL) == E_INVALIDARG, "NewMenu Init(NULL)");
             CHECK(IShellExtInit_Initialize(init, pidl, NULL, NULL) == S_OK, "NewMenu Init(tmp)");
             CHECK(IContextMenu3_QueryContextMenu(menu, hm, 0, 1, 1, CMF_EXPLORE) == 0, "NewMenu QueryContextMenu tight range");
-            CHECK(IContextMenu3_QueryContextMenu(menu, hm, 0, 1, 1000, CMF_EXPLORE) == MAKE_HRESULT(SEVERITY_SUCCESS, 0, 2), "NewMenu QueryContextMenu");
+            CHECK(IContextMenu3_QueryContextMenu(menu, hm, 0, 1, 1000, CMF_EXPLORE) == MAKE_HRESULT(SEVERITY_SUCCESS, 0, 0x40), "NewMenu QueryContextMenu");
             CHECK(GetMenuItemCount(hm) == 1, "NewMenu count=1");
             ILFree(pidl);
         }
