@@ -46,6 +46,14 @@ static std::string full_name()
 static std::string computer_name() { return tt_fp::computer_name(); }   /* GetComputerName's (src/fingerprint.cpp) */
 static int64_t session_now_filetime()
 {
+    struct FT_ { DWORD lo, hi; };
+    static void *s_gst = nullptr;
+    auto gst = (void (WINAPI *)(FT_ *))tt_cached_builtin(&s_gst, "kernel32", "GetSystemTimeAsFileTime");
+    if (gst) {
+        FT_ ft = {};
+        gst(&ft);
+        return (int64_t)(((uint64_t)ft.hi << 32) | ft.lo);
+    }
     struct timespec ts = {};
     clock_gettime(CLOCK_REALTIME, &ts);
     return (int64_t)ts.tv_sec * 10000000LL + (int64_t)(ts.tv_nsec / 100) + 116444736000000000LL;
@@ -143,7 +151,7 @@ static bool computer_object_name_ex(int fmt, std::string *out, DWORD *err)
         *out = computer_name();
         return true;
     case 1: case 6: case 7: case 8: case 9: case 10: case 12: case 13: case 14:
-        *err = 1332 /* ERROR_NONE_MAPPED */;
+        *err = 1351 /* ERROR_CANT_ACCESS_DOMAIN_INFO */;
         return false;
     default:
         *err = ERROR_INVALID_PARAMETER;
@@ -1327,6 +1335,7 @@ BOOL enum_processes_impl(HANDLE srv, DWORD session_filter, void **out, DWORD *co
     }
     *out = blk;
     *count = (DWORD)procs.size();
+    tt_set_last_error(0);
     return TRUE;
 }
 } // namespace
@@ -1465,7 +1474,7 @@ static WINAPI BOOL tt_WTSQuerySessionInformationW(HANDLE srv, DWORD session, int
 {
     if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!out || !bytes || !tt_mem_writable(out, sizeof *out) || !tt_mem_writable(bytes, sizeof *bytes)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */);
         return FALSE;
     }
     if (!wts_is_valid_session(session)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return FALSE; }
@@ -1523,7 +1532,7 @@ static WINAPI BOOL tt_WTSQuerySessionInformationA(HANDLE srv, DWORD session, int
 {
     if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!out || !bytes || !tt_mem_writable(out, sizeof *out) || !tt_mem_writable(bytes, sizeof *bytes)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */);
         return FALSE;
     }
     if (!wts_is_valid_session(session)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return FALSE; }

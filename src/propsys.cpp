@@ -1537,12 +1537,14 @@ static WINAPI INT tt_PropVariantCompareEx(const PROPVARIANT *p1, const PROPVARIA
         if (v2.vt == VT_LPWSTR || v2.vt == VT_BSTR) {
             NumVal parsed;
             if (parse_wstr_num(v2.pwszVal, n1.kind, &parsed)) return cmp_num(n1, parsed);
+            return (int)v1.vt - (int)v2.vt;
         } else if (v2.vt == VT_LPSTR && v2.pszVal) {
             WCHAR *w = tt_u2w(v2.pszVal, -1);
             NumVal parsed;
             bool ok = w && parse_wstr_num(w, n1.kind, &parsed);
             free(w);
             if (ok) return cmp_num(n1, parsed);
+            return (int)v1.vt - (int)v2.vt;
         }
         return -1;
     }
@@ -2307,6 +2309,11 @@ static WINAPI HRESULT tt_VariantToPropVariant(const void *pVar, PROPVARIANT *pPr
         PV empty = {};
         write_pv(pPropVar, empty);
         return (HRESULT)0x80028CA0; /* TYPE_E_TYPEMISMATCH */
+    }
+    if ((src.vt & ~(USHORT)(VT_TYPEMASK | VT_ARRAY | VT_BYREF)) != 0 || (src.vt & VT_TYPEMASK) > 38) {
+        PV empty = {};
+        write_pv(pPropVar, empty);
+        return (HRESULT)0x80020008; /* DISP_E_BADVARTYPE */
     }
     if (src.vt & VT_BYREF) {
         HRESULT hr = var_copy_ind(&ind, pVar);

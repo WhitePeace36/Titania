@@ -1207,7 +1207,7 @@ static WINAPI LONG tt_SoftpubLoadMessage(PROV_DATA *pd)
     const WINTRUST_DATA_ *wd = (const WINTRUST_DATA_ *)pd->pWintrustData;
     if (!tt_mem_readable(wd, offsetof(WINTRUST_DATA_, pChoice) + sizeof(void *)))
         return set_err(ERROR_INVALID_PARAMETER);
-    if (wd->dwUnionChoice == 3 /* WTD_CHOICE_CERT */) return 0; /* S_OK */
+    if (wd->dwUnionChoice == 5 /* WTD_CHOICE_CERT */) return 0; /* S_OK */
     if (wd->dwUnionChoice != 1 /* WTD_CHOICE_FILE */) return set_err(ERROR_INVALID_PARAMETER);
     const WINTRUST_FILE_INFO_ *fi = (const WINTRUST_FILE_INFO_ *)wd->pChoice;
     if (!fi || !tt_mem_readable(fi, offsetof(WINTRUST_FILE_INFO_, pgKnownSubject)))

@@ -1826,9 +1826,11 @@ struct SxsCacheImpl final : tt::Com<SxsCacheImpl, IAssemblyCache_> {
         SxsNameImpl parsed;
         HRESULT hr = sxs_parse_display_name(parsed, aw);
         if (failed_hr(hr)) return hr;
+        if (parsed.version_.empty() || parsed.type_.empty() || parsed.arch_.empty())
+            return (HRESULT)0x800736B7u /* HRESULT_FROM_WIN32(ERROR_SXS_MISSING_ASSEMBLY_IDENTITY_ATTRIBUTE) */;
 
         u16str dir = sxs_find_installed_manifest_dir(parsed);
-        if (dir.empty()) return (HRESULT)0x80070002u /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */;
+        if (dir.empty()) return (HRESULT)0x80070490u /* HRESULT_FROM_WIN32(ERROR_NOT_FOUND) */;
 
         if (info) {
             info->dwAssemblyFlags = 1 /* ASSEMBLYINFO_FLAG_INSTALLED */;

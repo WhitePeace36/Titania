@@ -879,6 +879,7 @@ static WINAPI LRESULT mrle_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp
         }
         if (biIn->biCompression != BI_RLE8_ && biIn->biCompression != BI_RLE4_) return ICERR_BADFORMAT_;
         if (!biOut) return (LRESULT)sizeof(BITMAPINFOHEADER_);
+        if (!tt_mem_writable(biOut, sizeof(BITMAPINFOHEADER_))) return ICERR_BADPARAM_;
         size_t stride = 0;
         if (!dib_stride((int32_t)iw, 24, &stride)) return ICERR_BADFORMAT_;
         uint64_t img_sz = (uint64_t)stride * (uint64_t)ih;
@@ -1048,6 +1049,7 @@ static WINAPI LRESULT dib_driver_proc(DWORD_PTR, HANDLE, UINT msg, LPARAM lp1, L
         if (biIn->biCompression != BI_RGB_ && biIn->biCompression != BI_BITFIELDS_) return ICERR_BADFORMAT_;
         if (!dib_bitfields_ok(biIn)) return ICERR_BADFORMAT_;
         if (!biOut) return (LRESULT)sizeof(BITMAPINFOHEADER_);
+        if (!tt_mem_writable(biOut, sizeof(BITMAPINFOHEADER_))) return ICERR_BADPARAM_;
         WORD out_bpp = (biIn->biBitCount == 32) ? 32 : 24;
         size_t stride = 0;
         if (!dib_stride((int32_t)iw, out_bpp, &stride)) return ICERR_BADFORMAT_;
@@ -1198,6 +1200,7 @@ static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1
         if ((iw & 1u) != 0) return ICERR_BADFORMAT_;
         if (fourcc_lower(biIn->biCompression) != FCC_YUY2 && (ih & 1u) != 0) return ICERR_BADFORMAT_;
         if (!biOut) return (LRESULT)sizeof(BITMAPINFOHEADER_);
+        if (!tt_mem_writable(biOut, sizeof(BITMAPINFOHEADER_))) return ICERR_BADPARAM_;
         size_t stride = 0;
         if (!dib_stride((int32_t)iw, 24, &stride)) return ICERR_BADFORMAT_;
         uint64_t img_sz = (uint64_t)stride * (uint64_t)ih;
@@ -1286,6 +1289,110 @@ static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1
             }
         }
         icd->lpbiOutput->biSizeImage = (DWORD)dst_bytes;
+        return ICERR_OK_;
+    }
+    case ICM_COMPRESS_QUERY_: {
+        DWORD fcc = st ? st->fcc : FCC_I420;
+        if (fcc != FCC_IYUV && fcc != FCC_I420) return ICERR_BADFORMAT_;
+        auto *biIn = (const BITMAPINFOHEADER_ *)lp1;
+        auto *biOut = (const BITMAPINFOHEADER_ *)lp2;
+        uint32_t iw = 0, ih = 0;
+        if (!dib_dims(biIn, &iw, &ih) || biIn->biCompression != BI_RGB_ || biIn->biBitCount != 24)
+            return ICERR_BADFORMAT_;
+        if ((iw & 1u) != 0 || (ih & 1u) != 0) return ICERR_BADFORMAT_;
+        if (!biOut) return ICERR_OK_;
+        uint32_t ow = 0, oh = 0;
+        if (!dib_dims(biOut, &ow, &oh)) return ICERR_BADFORMAT_;
+        DWORD ol = fourcc_lower(biOut->biCompression);
+        if (ow != iw || oh != ih || (ol != FCC_IYUV && ol != FCC_I420)) return ICERR_BADFORMAT_;
+        return ICERR_OK_;
+    }
+    case ICM_COMPRESS_GET_SIZE_: {
+        if (yuv_driver_proc(id, nullptr, ICM_COMPRESS_QUERY_, lp1, 0) != ICERR_OK_) return 0;
+        auto *biIn = (const BITMAPINFOHEADER_ *)lp1;
+        uint32_t iw = 0, ih = 0;
+        if (!dib_dims(biIn, &iw, &ih)) return 0;
+        uint64_t sz = (uint64_t)iw * (uint64_t)ih * 3ull;
+        return (sz > 0 && sz <= MAX_DIB_BYTES) ? (LRESULT)sz : 0;
+    }
+    case ICM_COMPRESS_GET_FORMAT_: {
+        if (yuv_driver_proc(id, nullptr, ICM_COMPRESS_QUERY_, lp1, 0) != ICERR_OK_) return ICERR_BADFORMAT_;
+        auto *biIn = (const BITMAPINFOHEADER_ *)lp1;
+        auto *biOut = (BITMAPINFOHEADER_ *)lp2;
+        if (!biOut) return (LRESULT)sizeof(BITMAPINFOHEADER_);
+        if (!tt_mem_writable(biOut, sizeof(BITMAPINFOHEADER_))) return ICERR_BADPARAM_;
+        uint32_t iw = 0, ih = 0;
+        if (!dib_dims(biIn, &iw, &ih)) return ICERR_BADFORMAT_;
+        uint64_t sz = (uint64_t)iw * (uint64_t)ih * 3ull;
+        if (sz == 0 || sz > MAX_DIB_BYTES) return ICERR_BADFORMAT_;
+        memset(biOut, 0, sizeof(BITMAPINFOHEADER_));
+        biOut->biSize = sizeof(BITMAPINFOHEADER_);
+        biOut->biWidth = (LONG)iw;
+        biOut->biHeight = (LONG)ih;
+        biOut->biPlanes = 1;
+        biOut->biBitCount = 24;
+        biOut->biCompression = mk_fourcc('I', 'Y', 'U', 'V');
+        biOut->biSizeImage = (DWORD)sz;
+        return ICERR_OK_;
+    }
+    case ICM_COMPRESS_BEGIN_:
+        return yuv_driver_proc(id, nullptr, ICM_COMPRESS_QUERY_, lp1, lp2);
+    case ICM_COMPRESS_END_:
+        return ICERR_OK_;
+    case ICM_COMPRESS_: {
+        auto *icc = (const ICCOMPRESS_ *)lp1;
+        if (!icc || !tt_mem_readable(icc, sizeof(*icc)) || !icc->lpbiInput || !icc->lpInput || !icc->lpbiOutput || !icc->lpOutput)
+            return ICERR_BADPARAM_;
+        if (!tt_mem_readable(icc->lpbiInput, sizeof(BITMAPINFOHEADER_)) || !tt_mem_writable(icc->lpbiOutput, sizeof(BITMAPINFOHEADER_)))
+            return ICERR_BADPARAM_;
+        if (icc->lpdwFlags && !tt_mem_writable(icc->lpdwFlags, sizeof(DWORD))) return ICERR_BADPARAM_;
+        if (yuv_driver_proc(id, nullptr, ICM_COMPRESS_QUERY_, (LPARAM)icc->lpbiInput, (LPARAM)icc->lpbiOutput) != ICERR_OK_)
+            return ICERR_BADFORMAT_;
+        uint32_t w = 0, h = 0;
+        bool in_td = false;
+        if (!dib_dims(icc->lpbiInput, &w, &h, &in_td)) return ICERR_BADFORMAT_;
+        size_t src_stride = 0, src_bytes = 0;
+        if (!dib_image_bytes(icc->lpbiInput, &src_bytes, &src_stride)) return ICERR_BADFORMAT_;
+        uint64_t out_bytes = ((uint64_t)w * (uint64_t)h * 3ull) / 2ull;
+        if (out_bytes == 0 || out_bytes > MAX_DIB_BYTES) return ICERR_BADFORMAT_;
+        if (!tt_mem_readable(icc->lpInput, src_bytes) || !tt_mem_writable(icc->lpOutput, (size_t)out_bytes))
+            return ICERR_BADPARAM_;
+        const uint8_t *src = (const uint8_t *)icc->lpInput;
+        uint8_t *dst = (uint8_t *)icc->lpOutput;
+        uint8_t *yplane = dst;
+        uint8_t *uplane = dst + (size_t)w * h;
+        uint8_t *vplane = uplane + (size_t)(w / 2u) * (h / 2u);
+        uint32_t cw = w / 2u;
+        for (uint32_t y = 0; y < h; y++) {
+            uint32_t sy = in_td ? y : (h - 1u - y);
+            const uint8_t *srow = src + (size_t)sy * src_stride;
+            uint8_t *yrow = yplane + (size_t)y * w;
+            for (uint32_t x = 0; x < w; x++) {
+                int b = srow[(size_t)x * 3u + 0];
+                int g = srow[(size_t)x * 3u + 1];
+                int r = srow[(size_t)x * 3u + 2];
+                yrow[x] = clamp_u8(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16);
+            }
+        }
+        for (uint32_t by = 0; by < h / 2u; by++) {
+            uint32_t y0 = by * 2u, y1 = y0 + 1u;
+            uint32_t sy0 = in_td ? y0 : (h - 1u - y0);
+            uint32_t sy1 = in_td ? y1 : (h - 1u - y1);
+            const uint8_t *r0 = src + (size_t)sy0 * src_stride;
+            const uint8_t *r1 = src + (size_t)sy1 * src_stride;
+            uint8_t *urow = uplane + (size_t)by * cw;
+            uint8_t *vrow = vplane + (size_t)by * cw;
+            for (uint32_t bx = 0; bx < cw; bx++) {
+                size_t x0 = (size_t)(bx * 2u) * 3u, x1 = x0 + 3u;
+                int b = (r0[x0 + 0] + r0[x1 + 0] + r1[x0 + 0] + r1[x1 + 0] + 2) >> 2;
+                int g = (r0[x0 + 1] + r0[x1 + 1] + r1[x0 + 1] + r1[x1 + 1] + 2) >> 2;
+                int r = (r0[x0 + 2] + r0[x1 + 2] + r1[x0 + 2] + r1[x1 + 2] + 2) >> 2;
+                urow[bx] = clamp_u8(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128);
+                vrow[bx] = clamp_u8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+            }
+        }
+        if (icc->lpdwFlags) *icc->lpdwFlags = AVIIF_KEYFRAME_;
+        icc->lpbiOutput->biSizeImage = (DWORD)out_bytes;
         return ICERR_OK_;
     }
     default:
@@ -1447,6 +1554,7 @@ static WINAPI LRESULT ffmpeg_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM 
         if (!dib_dims(biIn, &iw, &ih)) return ICERR_BADFORMAT_;
         if (fourcc_lower(biIn->biCompression) != st->desc->fcc) return ICERR_BADFORMAT_;
         if (!biOut) return (LRESULT)sizeof(BITMAPINFOHEADER_);
+        if (!tt_mem_writable(biOut, sizeof(BITMAPINFOHEADER_))) return ICERR_BADPARAM_;
         size_t stride = 0;
         if (!dib_stride((int32_t)iw, 24, &stride)) return ICERR_BADFORMAT_;
         uint64_t img_sz = (uint64_t)stride * (uint64_t)ih;

@@ -18,6 +18,7 @@
 #include "nls.h"
 #include <string>
 #include <vector>
+#include <map>
 #include <deque>
 #include <algorithm>
 #include <sys/stat.h>
@@ -3156,18 +3157,79 @@ static WINAPI BOOL tt_GetProfileType(DWORD *flags) { if (!flags) return set_erro
 /* the current environment as a block (CREATE_UNICODE_ENVIRONMENT), freed by DestroyEnvironmentBlock */
 static WINAPI BOOL tt_CreateEnvironmentBlock(void **env, HANDLE token, BOOL inherit)
 {
-    (void)token; (void)inherit;
-    if (!env) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    (void)token;
+    if (!env || !tt_mem_writable(env, sizeof(*env))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     typedef WCHAR *(WINAPI *ges_t)(void);
     typedef BOOL (WINAPI *fes_t)(WCHAR *);
     static void *ges_slot_; ges_t const ges = (ges_t)tt_cached_builtin(&ges_slot_, "kernel32", "GetEnvironmentStringsW");
     static void *fes_slot_; fes_t const fes = (fes_t)tt_cached_builtin(&fes_slot_, "kernel32", "FreeEnvironmentStringsW");
-    WCHAR *s = ges(), *p = s;
-    while (*p) p += tt_wcslen(p) + 1;
-    size_t n = (size_t)(p - s + 1) * 2;
-    void *b = tt_heap_alloc(n, false);
-    memcpy(b, s, n);
-    fes(s);
+    if (!ges || !fes) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+
+    auto upper_u16 = [](const std::u16string &s) {
+        std::u16string r = s;
+        for (char16_t &c : r) if (c >= u'a' && c <= u'z') c = (char16_t)(c - 32);
+        return r;
+    };
+    static const char16_t *const kDefaultVars[] = {
+        u"ALLUSERSPROFILE", u"APPDATA", u"CommonProgramFiles", u"CommonProgramFiles(x86)",
+        u"CommonProgramW6432", u"COMPUTERNAME", u"ComSpec", u"HOMEDRIVE", u"HOMEPATH",
+        u"LOCALAPPDATA", u"NUMBER_OF_PROCESSORS", u"OS", u"Path", u"PATHEXT",
+        u"PROCESSOR_ARCHITECTURE", u"PROCESSOR_IDENTIFIER", u"PROCESSOR_LEVEL",
+        u"PROCESSOR_REVISION", u"ProgramData", u"ProgramFiles", u"ProgramFiles(x86)",
+        u"ProgramW6432", u"PUBLIC", u"SystemDrive", u"SystemRoot", u"TEMP", u"TMP",
+        u"USERDOMAIN", u"USERNAME", u"USERPROFILE", u"windir",
+    };
+    std::map<std::u16string, std::pair<std::u16string, std::u16string>> vars;
+    WCHAR *s = ges();
+    if (s) {
+        for (WCHAR *p = s; *p; p += tt_wcslen(p) + 1) {
+            size_t len = tt_wcslen(p);
+            const WCHAR *eq = nullptr;
+            for (size_t i = 1; i < len; i++) if (p[i] == '=') { eq = p + i; break; }
+            if (!eq) continue;
+            std::u16string k((const char16_t *)p, (size_t)(eq - p));
+            std::u16string uk = upper_u16(k);
+            if (!inherit) {
+                bool keep = false;
+                for (const char16_t *d : kDefaultVars) {
+                    if (uk == upper_u16(d)) { keep = true; break; }
+                }
+                if (!keep) continue;
+            }
+            vars[uk] = { k, std::u16string((const char16_t *)(eq + 1), len - (size_t)(eq - p) - 1) };
+        }
+        fes(s);
+    }
+    /* Windows CreateEnvironmentBlock always derives ProgramData from ALLUSERSPROFILE rather than
+     * inheriting a caller-overridden ProgramData value (userenv.c:172,203). */
+    auto it_au = vars.find(u"ALLUSERSPROFILE");
+    std::u16string all_users = (it_au != vars.end() && !it_au->second.second.empty())
+                                   ? it_au->second.second : std::u16string(u"C:\\ProgramData");
+    vars[u"PROGRAMDATA"] = { u"ProgramData", all_users };
+
+    size_t total_chars = 1;
+    for (const auto &kv : vars) {
+        size_t add = 0;
+        if (!tt::checked_add(kv.second.first.size(), kv.second.second.size(), &add) ||
+            !tt::checked_add(add, (size_t)2, &add) ||
+            !tt::checked_add(total_chars, add, &total_chars))
+            return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+    }
+    size_t total_bytes = 0;
+    if (!tt::checked_mul(total_chars, sizeof(WCHAR), &total_bytes))
+        return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+    WCHAR *b = (WCHAR *)tt_heap_alloc(total_bytes, false);
+    if (!b) return set_error_ret(ERROR_NOT_ENOUGH_MEMORY, FALSE);
+    WCHAR *dst = b;
+    for (const auto &kv : vars) {
+        const auto &k = kv.second.first;
+        const auto &v = kv.second.second;
+        memcpy(dst, k.data(), k.size() * sizeof(WCHAR)); dst += k.size();
+        *dst++ = '=';
+        memcpy(dst, v.data(), v.size() * sizeof(WCHAR)); dst += v.size();
+        *dst++ = 0;
+    }
+    *dst = 0;
     *env = b;
     return TRUE;
 }
@@ -3215,10 +3277,9 @@ static WINAPI BOOL tt_LeaveCriticalPolicySection(HANDLE h)
     static void *ch_slot_; ch_t const ch = (ch_t)tt_cached_builtin(&ch_slot_, "kernel32", "CloseHandle");
     return h ? ch(h) : set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
 }
-static WINAPI BOOL tt_GetUserProfileDirectoryW(HANDLE token, WCHAR *buf, DWORD *size)
+static BOOL userenv_get_user_profile_dir_w(WCHAR *buf, DWORD *size)
 {
-    (void)token;
-    if (!size) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!size || !tt_mem_writable(size, sizeof(*size))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     WCHAR tmp[MAX_PATH];
     typedef DWORD (WINAPI *gev_t)(const WCHAR *, WCHAR *, DWORD);
     static void *gev_slot_; gev_t const gev = (gev_t)tt_cached_builtin(&gev_slot_, "kernel32", "GetEnvironmentVariableW");
@@ -3226,8 +3287,14 @@ static WINAPI BOOL tt_GetUserProfileDirectoryW(HANDLE token, WCHAR *buf, DWORD *
     DWORD n = gev(up, tmp, MAX_PATH);
     if (!n || n >= MAX_PATH) return set_error_ret(ERROR_FILE_NOT_FOUND, FALSE);
     if (!buf || *size < n + 1) { *size = n + 1; return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
+    if (!tt_mem_writable(buf, (n + 1) * sizeof(WCHAR))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     memcpy(buf, tmp, (n + 1) * 2); *size = n + 1;
     return TRUE;
+}
+static WINAPI BOOL tt_GetUserProfileDirectoryW(HANDLE token, WCHAR *buf, DWORD *size)
+{
+    if (!token) return set_error_ret(6 /* ERROR_INVALID_HANDLE */, FALSE);
+    return userenv_get_user_profile_dir_w(buf, size);
 }
 /* S-1-15-2-h1..h7: the first 28 bytes of SHA-256 over the lower-case name (Windows' derivation);
  * the caller frees the SID with FreeSid */
@@ -3284,7 +3351,7 @@ static std::u16string userenv_env_or(const WCHAR *var, const char16_t *fallback)
 
 static WINAPI BOOL tt_GetUserProfileDirectoryA(HANDLE token, char *buf, DWORD *size)
 {
-    if (!size || !tt_mem_writable(size, sizeof(*size))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!buf || !size || !tt_mem_writable(size, sizeof(*size))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     WCHAR tmp[MAX_PATH] = {};
     DWORD wlen = MAX_PATH;
     if (!tt_GetUserProfileDirectoryW(token, tmp, &wlen)) return FALSE;
@@ -3335,8 +3402,9 @@ static WINAPI BOOL tt_GetProfilesDirectoryW(WCHAR *buf, DWORD *size)
 
 static WINAPI BOOL tt_GetProfilesDirectoryA(char *buf, DWORD *size)
 {
+    if (!buf || !size || !tt_mem_writable(size, sizeof(*size))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     std::u16string d = userenv_profiles_root();
-    return userenv_copy_adir((const WCHAR *)d.c_str(), buf, size) ? TRUE : FALSE;
+    return userenv_copy_adir((const WCHAR *)d.c_str(), buf, size) ? (BOOL)*size : FALSE;
 }
 
 struct USERENV_PROFILEINFOW_ {
@@ -3640,7 +3708,7 @@ static WINAPI LONG tt_CreateProfile(const WCHAR *pszUserSid, const WCHAR *pszUse
         !tt::checked_mul((size_t)cchProfilePath, sizeof(WCHAR), &bytes) || !tt_mem_writable(pszProfilePath, bytes))
         return (LONG)0x80070057u;
     DWORD cch = cchProfilePath;
-    if (!tt_GetUserProfileDirectoryW(nullptr, pszProfilePath, &cch))
+    if (!userenv_get_user_profile_dir_w(pszProfilePath, &cch))
         return (LONG)(0x80070000u | (tt_get_last_error() & 0xFFFFu));
     return 0;
 }

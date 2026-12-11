@@ -524,7 +524,8 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
     *obj = nullptr;
     size_t colon = 0;
     while (path[colon] && path[colon] != ':') colon++;
-    if (!path[colon] || !colon || colon > 64) return E_ADS_BAD_PATHNAME;
+    if (!path[colon]) return (HRESULT)0x800401E4 /* MK_E_SYNTAX */;
+    if (!colon || colon > 64) return E_ADS_BAD_PATHNAME;
     WCHAR key[128];
     copy_trunc(key, 128, (const WCHAR *)u"Software\\Microsoft\\ADs\\Providers\\");
     size_t kl = tt_wcslen(key);
@@ -533,14 +534,21 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
     auto open = api<LONG (WINAPI *)(void *, const WCHAR *, DWORD, DWORD, void **)>("advapi32", "RegOpenKeyExW");
     auto query = api<LONG (WINAPI *)(void *, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *)>("advapi32", "RegQueryValueExW");
     auto close = api<LONG (WINAPI *)(void *)>("advapi32", "RegCloseKey");
-    void *k;
-    if (open((void *)(LONG_PTR)(LONG)0x80000002 /* HKEY_LOCAL_MACHINE */, key, 0, 0x20019 /* KEY_READ */, &k)) return E_ADS_BAD_PATHNAME;
     WCHAR progid[128];
-    DWORD type = 0, sz = sizeof progid - sizeof(WCHAR);
-    LONG r = query(k, nullptr, nullptr, &type, (BYTE *)progid, &sz);
-    close(k);
-    if (r || type != 1 /* REG_SZ */) return E_ADS_BAD_PATHNAME;
-    progid[sz / sizeof(WCHAR)] = 0;
+    void *k = nullptr;
+    if (open((void *)(LONG_PTR)(LONG)0x80000002 /* HKEY_LOCAL_MACHINE */, key, 0, 0x20019 /* KEY_READ */, &k) == 0) {
+        DWORD type = 0, sz = sizeof progid - sizeof(WCHAR);
+        LONG r = query(k, nullptr, nullptr, &type, (BYTE *)progid, &sz);
+        close(k);
+        if (r || type != 1 /* REG_SZ */) return E_ADS_BAD_PATHNAME;
+        progid[sz / sizeof(WCHAR)] = 0;
+    } else if (colon == 4 &&
+               (path[0] == 'L' || path[0] == 'l') && (path[1] == 'D' || path[1] == 'd') &&
+               (path[2] == 'A' || path[2] == 'a') && (path[3] == 'P' || path[3] == 'p')) {
+        copy_trunc(progid, 128, (const WCHAR *)u"LDAPNamespace");
+    } else {
+        return E_ADS_BAD_PATHNAME;
+    }
     GUID clsid;
     /* a provider whose ProgID is not registered: E_FAIL, as Wine (Windows documents no value for it; review 135 F10/R3) */
     if (api<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromProgID")(progid, &clsid) != S_OK) return E_FAIL;

@@ -3023,6 +3023,9 @@ static WINAPI BOOL tt_SQLWriteDSNToIniW(LPCWSTR lpszDSN, LPCWSTR lpszDriver)
             reg_query_sz_w(hk, u"Driver", drv_file);
             reg_close(hk);
         }
+        if (drv_file.empty() && u16_ieq(drv, u"SQL Server")) {
+            drv_file = u"C:\\Windows\\System32\\SQLSRV32.dll";
+        }
     }
 
     UWORD mode = inst_get_config_mode();
@@ -3698,6 +3701,55 @@ static WINAPI BOOL tt_SQLConfigDataSourceW(HWND hwndParent, WORD fRequest, LPCWS
             if (!res) inst_push_error(ODBC_ERROR_REQUEST_FAILED_, u"Request failed");
             return res;
         }
+    }
+
+    if (u16_ieq(drv, u"SQL Server")) {
+        std::u16string dsn;
+        std::vector<std::pair<std::u16string, std::u16string>> kvs;
+        for (const auto &a : attrs) {
+            size_t eq = a.find(u'=');
+            if (eq == std::u16string::npos || eq == 0) continue;
+            std::u16string k = a.substr(0, eq), v = a.substr(eq + 1);
+            if (u16_ieq(k, u"DSN")) dsn = v;
+            else kvs.push_back({ std::move(k), std::move(v) });
+        }
+        if (!valid_dsn_u16(dsn)) {
+            inst_push_error(ODBC_ERROR_INVALID_DSN_, u"Invalid DSN");
+            return FALSE;
+        }
+        HKEY root = (req_mode == ODBC_SYSTEM_DSN_) ? HKEY_LOCAL_MACHINE_ : HKEY_CURRENT_USER_;
+        if (mapped == ODBC_REMOVE_DSN_) {
+            std::u16string key_path = u"SOFTWARE\\ODBC\\ODBC.INI\\" + dsn;
+            HKEY chk = nullptr;
+            if (reg_open_w(root, key_path.c_str(), KEY_READ_, &chk) != ERROR_SUCCESS || !chk) {
+                inst_push_error(ODBC_ERROR_INVALID_DSN_, u"Invalid DSN");
+                return FALSE;
+            }
+            reg_close(chk);
+            HKEY h_ini = nullptr;
+            if (reg_open_w(root, u"SOFTWARE\\ODBC\\ODBC.INI", KEY_ALL_ACCESS_, &h_ini) == ERROR_SUCCESS && h_ini) {
+                reg_delete_tree_w(h_ini, dsn.c_str());
+                HKEY h_ds = nullptr;
+                if (reg_open_w(h_ini, u"ODBC Data Sources", KEY_ALL_ACCESS_, &h_ds) == ERROR_SUCCESS && h_ds) {
+                    reg_delete_value_w(h_ds, dsn.c_str());
+                    reg_close(h_ds);
+                }
+                reg_close(h_ini);
+            }
+            return TRUE;
+        }
+        inst_set_config_mode(req_mode);
+        BOOL ok = tt_SQLWriteDSNToIniW(reinterpret_cast<LPCWSTR>(dsn.c_str()), lpszDriver);
+        inst_set_config_mode(prev_mode);
+        if (ok && !kvs.empty()) {
+            std::u16string key_path = u"SOFTWARE\\ODBC\\ODBC.INI\\" + dsn;
+            HKEY hk_dsn = nullptr;
+            if (reg_open_w(root, key_path.c_str(), KEY_ALL_ACCESS_, &hk_dsn) == ERROR_SUCCESS && hk_dsn) {
+                for (const auto &kv : kvs) reg_set_sz_w(hk_dsn, kv.first.c_str(), kv.second);
+                reg_close(hk_dsn);
+            }
+        }
+        return ok;
     }
 
     inst_push_error(ODBC_ERROR_COMPONENT_NOT_FOUND_, u"Component not found");

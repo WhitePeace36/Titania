@@ -792,7 +792,6 @@ static WINAPI BOOL tt_CryptSIPCreateIndirectData(SIP_SUBJECTINFO_ *pSubjectInfo,
     memset(pIndirectData, 0, need);
     packer pk{ (BYTE *)pIndirectData, *pcbIndirectData };
     build(pk);
-    *pcbIndirectData = need;
     return TRUE;
 }
 
