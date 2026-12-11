@@ -539,10 +539,11 @@ static WINAPI BOOL tt_GetClassInfoExW(HINSTANCE i, const void *n, WNDCLASSEXW *w
 {
     if (!wc || !tt_mem_writable(wc, sizeof *wc)) { tt_set_last_error(wc ? 998 : ERROR_INVALID_PARAMETER); return FALSE; }
     tt_class copy;
-    const tt_class *c = find_or_system_class(class_key(n, true, i), !i, &copy) ? &copy : nullptr;
+    const tt_class *c = find_or_system_class(class_key(n, true, i), false, &copy) ? &copy : nullptr;
     if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; }
     WNDCLASSEXW out; memcpy(&out, wc, sizeof out);
-    out.style = c->style; out.lpfnWndProc = class_proc_for(c, true); out.cbClsExtra = c->cls_extra; out.cbWndExtra = c->wnd_extra; out.hInstance = c->inst;
+    out.style = c->style; out.lpfnWndProc = class_proc_for(c, true); out.cbClsExtra = c->cls_extra; out.cbWndExtra = c->wnd_extra;
+    out.hInstance = (c->system || c->global) ? i : c->inst;
     out.hIcon = c->icon; out.hCursor = c->cursor; out.hbrBackground = c->background; out.lpszMenuName = c->menu_w; out.lpszClassName = (LPCWSTR)n; out.hIconSm = c->icon_sm;
     memcpy(wc, &out, sizeof out);
     return TRUE;
@@ -562,11 +563,13 @@ static WINAPI BOOL tt_GetClassInfoExA(HINSTANCE i, const void *n, WNDCLASSEXW *w
 {
     if (!wc || !tt_mem_writable(wc, sizeof *wc)) { tt_set_last_error(wc ? 998 : ERROR_INVALID_PARAMETER); return FALSE; }
     tt_class copy;
-    const tt_class *c = find_or_system_class(class_key(n, false, i), !i, &copy) ? &copy : nullptr;
+    const tt_class *c = find_or_system_class(class_key(n, false, i), false, &copy) ? &copy : nullptr;
     if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; }
     WNDCLASSEXW out; memcpy(&out, wc, sizeof out);
     /* every field, as the W function (bug: cbClsExtra, icons, background, both names were left as the caller had them) */
-    out.lpfnWndProc = class_proc_for(c, false); out.style = c->style; out.hInstance = c->inst; out.cbWndExtra = c->wnd_extra; out.hCursor = c->cursor;
+    out.lpfnWndProc = class_proc_for(c, false); out.style = c->style;
+    out.hInstance = (c->system || c->global) ? i : c->inst;
+    out.cbWndExtra = c->wnd_extra; out.hCursor = c->cursor;
     out.cbClsExtra = c->cls_extra; out.hIcon = c->icon; out.hbrBackground = c->background; out.hIconSm = c->icon_sm;
     out.lpszMenuName = (LPCWSTR)c->menu_a; out.lpszClassName = (LPCWSTR)n;
     memcpy(wc, &out, sizeof out);
@@ -577,9 +580,10 @@ static WINAPI BOOL tt_GetClassInfoA(HINSTANCE i, const void *n, void *wcp)
     struct wca { UINT style; WNDPROC proc; int cls_extra, wnd_extra; HINSTANCE inst; HICON icon; HCURSOR cursor; HBRUSH bg; LPCSTR menu, name; };
     if (!wcp || !tt_mem_writable(wcp, sizeof(wca))) { tt_set_last_error(wcp ? 998 : ERROR_INVALID_PARAMETER); return FALSE; }
     tt_class copy;
-    const tt_class *c = find_or_system_class(class_key(n, false, i), !i, &copy) ? &copy : nullptr;
+    const tt_class *c = find_or_system_class(class_key(n, false, i), false, &copy) ? &copy : nullptr;
     if (!c) { tt_set_last_error(ERROR_CLASS_DOES_NOT_EXIST); return FALSE; }
-    wca w = { c->style, class_proc_for(c, false), c->cls_extra, c->wnd_extra, c->inst, c->icon, c->cursor, c->background, c->menu_a, (LPCSTR)n };
+    HINSTANCE out_inst = (c->system || c->global) ? i : c->inst;
+    wca w = { c->style, class_proc_for(c, false), c->cls_extra, c->wnd_extra, out_inst, c->icon, c->cursor, c->background, c->menu_a, (LPCSTR)n };
     memcpy(wcp, &w, sizeof w);
     return TRUE;
 }

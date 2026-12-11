@@ -577,7 +577,9 @@ struct edit : ctl_base {
     HANDLE font = nullptr;
     HANDLE hloc = nullptr;              /* EM_GETHANDLE / EM_SETHANDLE backing LMEM_MOVEABLE buffer (owned until WM_NCDESTROY) */
     bool hloc_unicode = false;          /* true for Unicode windows or comctl32 v6 Edit controls */
-    int lmargin = 1, rmargin = 1, scroll_x = 0, top_line = 0;
+    int lmargin = 0, rmargin = 0, scroll_x = 0, top_line = 0;
+    RECT fmt_rect = {};
+    bool has_fmt_rect = false;
 };
 
 bool edit_comctl_v6_active()
@@ -1232,20 +1234,48 @@ LRESULT WINAPI edit_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         invalidate(h);
         return 0;
     case 0x00D2: return (style_of(h) & ES_PASSWORD) ? e->password : 0;                        /* EM_GETPASSWORDCHAR */
-    case 0x00D3:                                                                             /* EM_SETMARGINS */
-        if (wp & 1) e->lmargin = wp == 0xFFFF ? 1 : LOWORD_(lp);
-        if (wp & 2) e->rmargin = wp == 0xFFFF ? 1 : HIWORD_(lp);
+    case 0x00B2: {                                                                           /* EM_GETRECT */
+        if (lp && tt_mem_writable((void *)lp, sizeof(RECT))) {
+            RECT r = {};
+            if (e->has_fmt_rect) r = e->fmt_rect; else client(h, &r);
+            memcpy((void *)lp, &r, sizeof(RECT));
+        }
+        return 0;
+    }
+    case 0x00B3: case 0x00B4: {                                                              /* EM_SETRECT / EM_SETRECTNP */
+        if (!multiline(h)) return 0;
+        if (lp && tt_mem_readable((const void *)lp, sizeof(RECT))) {
+            memcpy(&e->fmt_rect, (const void *)lp, sizeof(RECT));
+            e->has_fmt_rect = true;
+        } else {
+            client(h, &e->fmt_rect);
+            e->has_fmt_rect = false;
+        }
+        if (m == 0x00B3) invalidate(h);
+        return 0;
+    }
+    case 0x00D3: {                                                                           /* EM_SETMARGINS */
+        auto font_margin = [&]() -> int {
+            if (!e->font) return 0;
+            measure mm(h, e);
+            int w = mm.g.width(u"x", 1);
+            return w > 2 ? (w / 2) : 1;
+        };
+        if (wp & 1) e->lmargin = (LOWORD_(lp) == 0xFFFF) ? font_margin() : LOWORD_(lp);
+        if (wp & 2) e->rmargin = (HIWORD_(lp) == 0xFFFF) ? font_margin() : HIWORD_(lp);
         invalidate(h);
         return 0;
+    }
     case 0x00D4: return MAKELONG_(e->lmargin, e->rmargin);                                   /* EM_GETMARGINS */
     case 0x00D6: {                                                                           /* EM_POSFROMCHAR */
         int pos = (int)wp;
-        if (pos < 0 || pos > (int)e->text.size()) return -1;
+        if (pos < 0 || pos >= (int)e->text.size()) return -1;
         measure mm(h, e);
-        if (!multiline(h)) return MAKELONG_(text_origin(h, e, mm.g) + x_of(mm.g, e, h, 0, pos), 0);
+        int y0 = e->has_fmt_rect ? e->fmt_rect.top : ((style_of(h) & 0x00800000u /* WS_BORDER */) ? 1 : 0);
+        if (!multiline(h)) return MAKELONG_(text_origin(h, e, mm.g) + x_of(mm.g, e, h, 0, pos), y0);
         auto ls = line_starts(e->text);
         int l = line_of(ls, pos);
-        return MAKELONG_(1 + e->lmargin + x_of(mm.g, e, h, ls[l], pos), (l - e->top_line) * mm.g.line_height());
+        return MAKELONG_(1 + e->lmargin + x_of(mm.g, e, h, ls[l], pos), y0 + (l - e->top_line) * mm.g.line_height());
     }
     case 0x00D7: {                                                                           /* EM_CHARFROMPOS */
         measure mm(h, e);

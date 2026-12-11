@@ -82,8 +82,25 @@ static WINAPI BOOL tt_GetMonitorInfoA(HMONITOR h, MONITORINFOEXA *mi)
 typedef BOOL (WINAPI *monenum_fn)(HMONITOR, HDC, RECT *, LPARAM);
 static WINAPI BOOL tt_EnumDisplayMonitors(HDC dc, const RECT *clip, monenum_fn fn, LPARAM lp)
 {
-    (void)dc; (void)clip;
-    for (int i = 0; i < tt_wl_monitor_count(); i++) { RECT r = monitor_rect(i); if (!fn(HMONITOR_OF(i), NULL, &r, lp)) return FALSE; }
+    (void)dc;
+    if (!fn) return FALSE;
+    RECT cr = {};
+    if (clip) {
+        if (!tt_mem_readable(clip, sizeof cr)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        memcpy(&cr, clip, sizeof cr);
+        if (cr.left >= cr.right || cr.top >= cr.bottom) return TRUE;
+    }
+    for (int i = 0; i < tt_wl_monitor_count(); i++) {
+        RECT r = monitor_rect(i);
+        if (clip) {
+            if (r.left < cr.left) r.left = cr.left;
+            if (r.top < cr.top) r.top = cr.top;
+            if (r.right > cr.right) r.right = cr.right;
+            if (r.bottom > cr.bottom) r.bottom = cr.bottom;
+            if (r.left >= r.right || r.top >= r.bottom) continue;
+        }
+        if (!fn(HMONITOR_OF(i), NULL, &r, lp)) return FALSE;
+    }
     return TRUE;
 }
 
@@ -138,7 +155,7 @@ static void fill_devmode(DEVMODEW *dm, int mon, int w, int h, int bpp = 32)
     memset(dm, 0, sizeof *dm);
     dm->dmSpecVersion = dm->dmDriverVersion = 0x401 /* DM_SPECVERSION */;
     dm->dmSize = sizeof *dm;
-    dm->dmFields = DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION;
+    dm->dmFields = DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY | DM_POSITION | 0x00000080u /* DM_DISPLAYORIENTATION */ | 0x00200000u /* DM_DISPLAYFLAGS */;
     dm->dmBitsPerPel = (DWORD)bpp; dm->dmPelsWidth = (DWORD)w; dm->dmPelsHeight = (DWORD)h;
     dm->dmDisplayFrequency = (DWORD)((m->refresh_mhz + 500) / 1000);
     if (!dm->dmDisplayFrequency) dm->dmDisplayFrequency = 60;
@@ -1249,6 +1266,46 @@ static DWORD access_mousekeys[6] = { 0x3E, 80, 3000, 0, 0, 0 };        /* dwFlag
 static DWORD access_timeout[2] = { 2 /* ATF_ONOFFFEEDBACK */, 300000 };
 static DWORD access_highcontrast = 0x7E;                               /* HCF_AVAILABLE | hot key flags, not on */
 static BOOL access_beep = TRUE;                                        /* SPI_GETBEEP / SPI_SETBEEP */
+static int spi_mouse[3] = { 6, 10, 1 };                                /* SPI_GETMOUSE / SPI_SETMOUSE */
+static UINT spi_kbd_speed = 31;                                        /* SPI_GET/SETKEYBOARDSPEED */
+static UINT spi_kbd_delay = 1;                                         /* SPI_GET/SETKEYBOARDDELAY */
+static UINT spi_wheel_lines = 3;                                       /* SPI_GET/SETWHEELSCROLLLINES */
+static UINT spi_wheel_chars = 3;                                       /* SPI_GET/SETWHEELSCROLLCHARS */
+static BOOL spi_drag_full = TRUE;                                      /* SPI_GET/SETDRAGFULLWINDOWS */
+static BOOL spi_menu_drop = FALSE;                                     /* SPI_GET/SETMENUDROPALIGNMENT */
+static BOOL spi_font_smooth = TRUE;                                    /* SPI_GET/SETFONTSMOOTHING */
+static UINT spi_font_smooth_type = 2;                                  /* FE_FONTSMOOTHINGCLEARTYPE */
+static UINT spi_font_smooth_contrast = 1200;
+static UINT spi_font_smooth_orient = 1;
+static UINT spi_hover_time = 400, spi_menu_delay = 400;
+static UINT spi_hover_w = 4, spi_hover_h = 4;
+
+static void spi_reg_set_sz(const WCHAR *subkey, const WCHAR *valname, const char *val)
+{
+    typedef LONG (WINAPI *rck_t)(HANDLE, LPCWSTR, DWORD, LPWSTR, DWORD, DWORD, void *, HANDLE *, DWORD *);
+    typedef LONG (WINAPI *rsv_t)(HANDLE, LPCWSTR, DWORD, DWORD, const BYTE *, DWORD);
+    typedef LONG (WINAPI *rckc_t)(HANDLE);
+    auto rck = (rck_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
+    auto rsv = (rsv_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
+    auto rclose = (rckc_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    if (!rck || !rsv || !rclose) return;
+    HANDLE hk = nullptr;
+    if (rck((HANDLE)(ULONG_PTR)0x80000001u /* HKEY_CURRENT_USER */, subkey, 0, nullptr, 0, 0x20006u /* KEY_WRITE */, nullptr, &hk, nullptr) == 0 && hk) {
+        WCHAR wval[64];
+        size_t i = 0;
+        for (; val[i] && i < 63; i++) wval[i] = (WCHAR)(unsigned char)val[i];
+        wval[i] = 0;
+        rsv(hk, valname, 0, 1 /* REG_SZ */, (const BYTE *)wval, (DWORD)((i + 1) * sizeof(WCHAR)));
+        rclose(hk);
+    }
+}
+
+static void spi_broadcast_change(UINT action)
+{
+    typedef BOOL (WINAPI *snm_t)(HWND, UINT, WPARAM, LPARAM);
+    auto snm = (snm_t)tt_builtin_lookup("user32", "SendNotifyMessageW");
+    if (snm) snm((HWND)(INT_PTR)-1 /* HWND_BROADCAST */, 0x001A /* WM_SETTINGCHANGE */, action, 0);
+}
 BOOL tt_user_get_beep(void)
 {
     pthread_mutex_lock(&access_lock);
@@ -1293,9 +1350,11 @@ static void fill_iconmetrics_w(BYTE *o)   /* { cbSize, iHorzSpacing, iVertSpacin
 }
 static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
 {
-    (void)f;
     UINT sz;
     if (!spi_check_size(a, b, p, ansi, &sz)) return FALSE;
+    auto maybe_broadcast = [&]() {
+        if (f & 2 /* SPIF_SENDCHANGE */) spi_broadcast_change(a);
+    };
     switch (a) {
     case 0x01: /* SPI_GETBEEP */
         if (!p || !tt_mem_writable(p, sizeof(BOOL))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1303,14 +1362,68 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         return TRUE;
     case 0x02: /* SPI_SETBEEP */
         pthread_mutex_lock(&access_lock); access_beep = b ? TRUE : FALSE; pthread_mutex_unlock(&access_lock);
+        if (f & 1 /* SPIF_UPDATEINIFILE */)
+            spi_reg_set_sz((const WCHAR *)u"Control Panel\\Sound", (const WCHAR *)u"Beep", b ? "Yes" : "No");
+        maybe_broadcast();
+        return TRUE;
+    case 0x03: /* SPI_GETMOUSE */
+        if (!p || !tt_mem_writable(p, sizeof(spi_mouse))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        pthread_mutex_lock(&access_lock); memcpy(p, spi_mouse, sizeof(spi_mouse)); pthread_mutex_unlock(&access_lock);
+        return TRUE;
+    case 0x04: /* SPI_SETMOUSE */
+        if (!p || !tt_mem_readable(p, sizeof(spi_mouse))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        {
+            int mv[3]; memcpy(mv, p, sizeof mv);
+            pthread_mutex_lock(&access_lock); memcpy(spi_mouse, mv, sizeof mv); pthread_mutex_unlock(&access_lock);
+            if (f & 1) {
+                char buf[32];
+                snprintf(buf, sizeof buf, "%d", mv[0]); spi_reg_set_sz((const WCHAR *)u"Control Panel\\Mouse", (const WCHAR *)u"MouseThreshold1", buf);
+                snprintf(buf, sizeof buf, "%d", mv[1]); spi_reg_set_sz((const WCHAR *)u"Control Panel\\Mouse", (const WCHAR *)u"MouseThreshold2", buf);
+                snprintf(buf, sizeof buf, "%d", mv[2]); spi_reg_set_sz((const WCHAR *)u"Control Panel\\Mouse", (const WCHAR *)u"MouseSpeed", buf);
+            }
+        }
+        maybe_broadcast();
         return TRUE;
     case 0x30: /* SPI_GETWORKAREA */ *(RECT *)p = monitor_rect(0); return TRUE;
-    case 0x0A: /* SPI_GETKEYBOARDSPEED */ *(UINT *)p = 31; return TRUE;
-    case 0x16: /* SPI_GETKEYBOARDDELAY */ *(UINT *)p = 1; return TRUE;
-    case 0x68: /* SPI_GETWHEELSCROLLLINES */ *(UINT *)p = 3; return TRUE;
-    case 0x6C: *(UINT *)p = 3; return TRUE;
-    case 0x32: case 0x33: case 0x34: case 0x35: case 0x36: case 0x37: case 0x3A: case 0x3B: case 0x3C: case 0x3D:
+    case 0x0A: /* SPI_GETKEYBOARDSPEED */
+        pthread_mutex_lock(&access_lock); *(UINT *)p = spi_kbd_speed; pthread_mutex_unlock(&access_lock);
+        return TRUE;
+    case 0x0B: /* SPI_SETKEYBOARDSPEED */
+        pthread_mutex_lock(&access_lock); spi_kbd_speed = b > 31 ? 31 : b; pthread_mutex_unlock(&access_lock);
+        if (f & 1) { char buf[32]; snprintf(buf, sizeof buf, "%u", b > 31 ? 31u : b); spi_reg_set_sz((const WCHAR *)u"Control Panel\\Keyboard", (const WCHAR *)u"KeyboardSpeed", buf); }
+        maybe_broadcast();
+        return TRUE;
+    case 0x16: /* SPI_GETKEYBOARDDELAY */
+        pthread_mutex_lock(&access_lock); *(UINT *)p = spi_kbd_delay; pthread_mutex_unlock(&access_lock);
+        return TRUE;
+    case 0x17: /* SPI_SETKEYBOARDDELAY */
+        pthread_mutex_lock(&access_lock); spi_kbd_delay = b > 3 ? 3 : b; pthread_mutex_unlock(&access_lock);
+        if (f & 1) { char buf[32]; snprintf(buf, sizeof buf, "%u", b > 3 ? 3u : b); spi_reg_set_sz((const WCHAR *)u"Control Panel\\Keyboard", (const WCHAR *)u"KeyboardDelay", buf); }
+        maybe_broadcast();
+        return TRUE;
+    case 0x68: /* SPI_GETWHEELSCROLLLINES */
+        pthread_mutex_lock(&access_lock); *(UINT *)p = spi_wheel_lines; pthread_mutex_unlock(&access_lock);
+        return TRUE;
+    case 0x69: /* SPI_SETWHEELSCROLLLINES */
+        pthread_mutex_lock(&access_lock); spi_wheel_lines = b; pthread_mutex_unlock(&access_lock);
+        if (f & 1) { char buf[32]; snprintf(buf, sizeof buf, "%u", b); spi_reg_set_sz((const WCHAR *)u"Control Panel\\Desktop", (const WCHAR *)u"WheelScrollLines", buf); }
+        maybe_broadcast();
+        return TRUE;
+    case 0x6C: /* SPI_GETWHEELSCROLLCHARS */
+        pthread_mutex_lock(&access_lock); *(UINT *)p = spi_wheel_chars; pthread_mutex_unlock(&access_lock);
+        return TRUE;
+    case 0x6D: /* SPI_SETWHEELSCROLLCHARS */
+        pthread_mutex_lock(&access_lock); spi_wheel_chars = b; pthread_mutex_unlock(&access_lock);
+        if (f & 1) { char buf[32]; snprintf(buf, sizeof buf, "%u", b); spi_reg_set_sz((const WCHAR *)u"Control Panel\\Desktop", (const WCHAR *)u"WheelScrollChars", buf); }
+        maybe_broadcast();
+        return TRUE;
+    case 0x32: case 0x34: case 0x36: case 0x3A: case 0x3C:
         return access_struct(a, p);
+    case 0x33: case 0x35: case 0x37: case 0x3B: case 0x3D: {
+        BOOL ok = access_struct(a, p);
+        if (ok) maybe_broadcast();
+        return ok;
+    }
     case 0x29: { /* SPI_GETNONCLIENTMETRICS (W; the A form converts in SystemParametersInfoA) */
         BYTE w[504]; fill_ncm_w(w);
         memcpy((BYTE *)p + 4, w + 4, sz - 4);
@@ -1328,20 +1441,99 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         *(void **)((BYTE *)p + 8) = NULL;   /* bug: written at offset sizeof(void *), over dwFlags on i386 */
         return TRUE;
     }
-    case 0x43: /* SPI_SETHIGHCONTRAST */ pthread_mutex_lock(&access_lock); access_highcontrast = ((DWORD *)p)[1]; pthread_mutex_unlock(&access_lock); return TRUE;
+    case 0x43: /* SPI_SETHIGHCONTRAST */
+        pthread_mutex_lock(&access_lock); access_highcontrast = ((DWORD *)p)[1]; pthread_mutex_unlock(&access_lock);
+        maybe_broadcast();
+        return TRUE;
     case 0x3E: /* SPI_GETSERIALKEYS: not available */ memset((BYTE *)p + 4, 0, sz - 4); return TRUE;
     case 0x40: /* SPI_GETSOUNDSENTRY: available, off */ memset((BYTE *)p + 4, 0, sz - 4); ((DWORD *)p)[1] = 2 /* SSF_AVAILABLE */; return TRUE;
     case 0x74: /* SPI_GETAUDIODESCRIPTION { cbSize, Enabled, Locale } */ ((DWORD *)p)[1] = 0; ((DWORD *)p)[2] = 0; return TRUE;
-    case 0x4A: /* SPI_GETFONTSMOOTHING */ if (p) *(BOOL *)p = TRUE; return TRUE;
-    case 0x200A: /* SPI_GETFONTSMOOTHINGTYPE */ if (p) *(UINT *)p = 2 /* FE_FONTSMOOTHINGCLEARTYPE */; return TRUE;
-    case 0x200C: /* SPI_GETFONTSMOOTHINGCONTRAST */ if (p) *(UINT *)p = 1200; return TRUE;
-    case 0x200E: /* SPI_GETFONTSMOOTHINGORIENTATION */ if (p) *(UINT *)p = 1 /* RGB */; return TRUE;
-    case 0x66: /* SPI_GETMOUSEHOVERTIME */ case 0x6A: /* SPI_GETMENUSHOWDELAY */ if (p) *(UINT *)p = 400; return TRUE;
-    case 0x62: /* SPI_GETMOUSEHOVERWIDTH */ case 0x64: /* SPI_GETMOUSEHOVERHEIGHT */ if (p) *(UINT *)p = 4; return TRUE;
-    case 0x26: /* SPI_GETDRAGFULLWINDOWS */ if (p) *(BOOL *)p = TRUE; return TRUE;
-    case 0x1B: /* SPI_GETMENUDROPALIGNMENT */ if (p) *(BOOL *)p = FALSE; return TRUE;
+    case 0x4A: /* SPI_GETFONTSMOOTHING */
+        if (p) { pthread_mutex_lock(&access_lock); *(BOOL *)p = spi_font_smooth; pthread_mutex_unlock(&access_lock); }
+        return TRUE;
+    case 0x4B: /* SPI_SETFONTSMOOTHING */
+        pthread_mutex_lock(&access_lock); spi_font_smooth = b ? TRUE : FALSE; pthread_mutex_unlock(&access_lock);
+        if (f & 1) spi_reg_set_sz((const WCHAR *)u"Control Panel\\Desktop", (const WCHAR *)u"FontSmoothing", b ? "2" : "0");
+        maybe_broadcast();
+        return TRUE;
+    case 0x200A: /* SPI_GETFONTSMOOTHINGTYPE */
+        if (p) { pthread_mutex_lock(&access_lock); *(UINT *)p = spi_font_smooth_type; pthread_mutex_unlock(&access_lock); }
+        return TRUE;
+    case 0x200B: /* SPI_SETFONTSMOOTHINGTYPE */
+        pthread_mutex_lock(&access_lock); spi_font_smooth_type = (UINT)(uintptr_t)p; pthread_mutex_unlock(&access_lock);
+        maybe_broadcast();
+        return TRUE;
+    case 0x200C: /* SPI_GETFONTSMOOTHINGCONTRAST */
+        if (p) { pthread_mutex_lock(&access_lock); *(UINT *)p = spi_font_smooth_contrast; pthread_mutex_unlock(&access_lock); }
+        return TRUE;
+    case 0x200D: /* SPI_SETFONTSMOOTHINGCONTRAST */
+        pthread_mutex_lock(&access_lock); spi_font_smooth_contrast = (UINT)(uintptr_t)p; pthread_mutex_unlock(&access_lock);
+        maybe_broadcast();
+        return TRUE;
+    case 0x200E: /* SPI_GETFONTSMOOTHINGORIENTATION */
+        if (p) { pthread_mutex_lock(&access_lock); *(UINT *)p = spi_font_smooth_orient; pthread_mutex_unlock(&access_lock); }
+        return TRUE;
+    case 0x200F: /* SPI_SETFONTSMOOTHINGORIENTATION */
+        pthread_mutex_lock(&access_lock); spi_font_smooth_orient = (UINT)(uintptr_t)p; pthread_mutex_unlock(&access_lock);
+        maybe_broadcast();
+        return TRUE;
+    case 0x66: /* SPI_GETMOUSEHOVERTIME */
+        if (p) { pthread_mutex_lock(&access_lock); *(UINT *)p = spi_hover_time; pthread_mutex_unlock(&access_lock); }
+        return TRUE;
+    case 0x67: /* SPI_SETMOUSEHOVERTIME */
+        pthread_mutex_lock(&access_lock); spi_hover_time = b; pthread_mutex_unlock(&access_lock);
+        if (f & 1) { char buf[32]; snprintf(buf, sizeof buf, "%u", b); spi_reg_set_sz((const WCHAR *)u"Control Panel\\Mouse", (const WCHAR *)u"MouseHoverTime", buf); }
+        maybe_broadcast();
+        return TRUE;
+    case 0x6A: /* SPI_GETMENUSHOWDELAY */
+        if (p) { pthread_mutex_lock(&access_lock); *(UINT *)p = spi_menu_delay; pthread_mutex_unlock(&access_lock); }
+        return TRUE;
+    case 0x6B: /* SPI_SETMENUSHOWDELAY */
+        pthread_mutex_lock(&access_lock); spi_menu_delay = b; pthread_mutex_unlock(&access_lock);
+        if (f & 1) { char buf[32]; snprintf(buf, sizeof buf, "%u", b); spi_reg_set_sz((const WCHAR *)u"Control Panel\\Desktop", (const WCHAR *)u"MenuShowDelay", buf); }
+        maybe_broadcast();
+        return TRUE;
+    case 0x62: /* SPI_GETMOUSEHOVERWIDTH */
+        if (p) { pthread_mutex_lock(&access_lock); *(UINT *)p = spi_hover_w; pthread_mutex_unlock(&access_lock); }
+        return TRUE;
+    case 0x63: /* SPI_SETMOUSEHOVERWIDTH */
+        pthread_mutex_lock(&access_lock); spi_hover_w = b; pthread_mutex_unlock(&access_lock);
+        if (f & 1) { char buf[32]; snprintf(buf, sizeof buf, "%u", b); spi_reg_set_sz((const WCHAR *)u"Control Panel\\Mouse", (const WCHAR *)u"MouseHoverWidth", buf); }
+        maybe_broadcast();
+        return TRUE;
+    case 0x64: /* SPI_GETMOUSEHOVERHEIGHT */
+        if (p) { pthread_mutex_lock(&access_lock); *(UINT *)p = spi_hover_h; pthread_mutex_unlock(&access_lock); }
+        return TRUE;
+    case 0x65: /* SPI_SETMOUSEHOVERHEIGHT */
+        pthread_mutex_lock(&access_lock); spi_hover_h = b; pthread_mutex_unlock(&access_lock);
+        if (f & 1) { char buf[32]; snprintf(buf, sizeof buf, "%u", b); spi_reg_set_sz((const WCHAR *)u"Control Panel\\Mouse", (const WCHAR *)u"MouseHoverHeight", buf); }
+        maybe_broadcast();
+        return TRUE;
+    case 0x25: /* SPI_SETDRAGFULLWINDOWS */
+        pthread_mutex_lock(&access_lock); spi_drag_full = b ? TRUE : FALSE; pthread_mutex_unlock(&access_lock);
+        if (f & 1) spi_reg_set_sz((const WCHAR *)u"Control Panel\\Desktop", (const WCHAR *)u"DragFullWindows", b ? "1" : "0");
+        maybe_broadcast();
+        return TRUE;
+    case 0x26: /* SPI_GETDRAGFULLWINDOWS */
+        if (p) { pthread_mutex_lock(&access_lock); *(BOOL *)p = spi_drag_full; pthread_mutex_unlock(&access_lock); }
+        return TRUE;
+    case 0x1B: /* SPI_GETMENUDROPALIGNMENT */
+        if (p) { pthread_mutex_lock(&access_lock); *(BOOL *)p = spi_menu_drop; pthread_mutex_unlock(&access_lock); }
+        return TRUE;
+    case 0x1C: /* SPI_SETMENUDROPALIGNMENT */
+        pthread_mutex_lock(&access_lock); spi_menu_drop = b ? TRUE : FALSE; pthread_mutex_unlock(&access_lock);
+        if (f & 1) spi_reg_set_sz((const WCHAR *)u"Control Panel\\Windows", (const WCHAR *)u"MenuDropAlignment", b ? "1" : "0");
+        maybe_broadcast();
+        return TRUE;
     case 0x1042: case 0x104E: *(BOOL *)p = FALSE; return TRUE;
-    default: return TRUE;   /* the remaining SETs (NONCLIENTMETRICS, ICONMETRICS, ... after their size check) */
+    default:
+        /* Other SPI_SET* actions still broadcast WM_SETTINGCHANGE when SPIF_SENDCHANGE is requested */
+        if ((f & 2) && (a == 0x06 || a == 0x0F || a == 0x11 || a == 0x13 || a == 0x14 || a == 0x15 || a == 0x18 ||
+                        a == 0x1A || a == 0x1D || a == 0x1E || a == 0x20 || a == 0x22 || a == 0x2A || a == 0x2C ||
+                        a == 0x2E || a == 0x2F || a == 0x45 || a == 0x49 || a == 0x51 || a == 0x56 || a == 0x58 ||
+                        a == 0x5C || a == 0x5E || a == 0x60 || a == 0x71 || (a >= 0x1001 && (a & 1)) || (a >= 0x2001 && (a & 1))))
+            maybe_broadcast();
+        return TRUE;   /* the remaining SETs (NONCLIENTMETRICS, ICONMETRICS, ... after their size check) */
     }
 }
 static WINAPI BOOL tt_SystemParametersInfoW(UINT a, UINT b, void *p, UINT f) { return spi_common(a, b, p, f, false); }

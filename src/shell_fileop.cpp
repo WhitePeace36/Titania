@@ -33,22 +33,18 @@ static WINAPI LPWSTR tt_CharPrevW(LPCWSTR start, LPCWSTR cur)
 
 /* ------------------------------------------------------------------ dialog items */
 
-namespace { struct find_ctx { int id; HWND found; }; }
-static WINAPI BOOL find_child(HWND h, LPARAM p)
-{
-    find_ctx *c = (find_ctx *)p;
-    tt_window *w = tt_window_get(h);
-    if (w && (int)w->id == c->id) { c->found = h; return FALSE; }
-    return TRUE;
-}
 static WINAPI HWND tt_GetDlgItem(HWND dlg, int id)
 {
-    typedef BOOL (WINAPI *enum_t)(HWND, BOOL (WINAPI *)(HWND, LPARAM), LPARAM);
-    find_ctx c = { id, NULL };
     if (!tt_window_get(dlg)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
-    api<enum_t>("user32", "EnumChildWindows")(dlg, find_child, (LPARAM)&c);
-    if (!c.found) tt_set_last_error(1421 /* ERROR_CONTROL_ID_NOT_FOUND */);
-    return c.found;
+    typedef HWND (WINAPI *gw_t)(HWND, UINT);
+    auto gw = api<gw_t>("user32", "GetWindow");
+    /* Windows GetDlgItem searches ONLY direct children of dlg (never grandchildren, even WS_EX_CONTROLPARENT) */
+    for (HWND h = gw(dlg, 5 /* GW_CHILD */); h; h = gw(h, 2 /* GW_HWNDNEXT */)) {
+        tt_window *w = tt_window_get(h);
+        if (w && (int)w->id == id) return h;
+    }
+    tt_set_last_error(1421 /* ERROR_CONTROL_ID_NOT_FOUND */);
+    return NULL;
 }
 typedef LRESULT (WINAPI *send_t)(HWND, UINT, WPARAM, LPARAM);
 static WINAPI LRESULT tt_SendDlgItemMessageW(HWND dlg, int id, UINT m, WPARAM w, LPARAM l)
