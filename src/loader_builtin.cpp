@@ -1088,6 +1088,21 @@ int tt_check_exports(void)
                 printf("duplicate export %s: %s!%s and %s!%s\n", name.c_str(), a, name.c_str(), b, name.c_str());
                 dups++;
             }
+    for (auto &[name, v] : by_name) {
+        if (name.empty() || name[0] != '#') continue;
+        for (auto &[dll, ord_fn] : v) {
+            const char *mapped = tt_loader::ordinal_name(dll, name.c_str());
+            if (!mapped) continue;
+            auto it = by_name.find(mapped);
+            if (it == by_name.end()) continue;
+            for (auto &[ndll, named_fn] : it->second) {
+                if (!strcmp(ndll, dll) && named_fn != ord_fn) {
+                    printf("shadowed ordinal %s!%s (%s): ordinal export shadows named export\n", dll, name.c_str(), mapped);
+                    dups++;
+                }
+            }
+        }
+    }
     if (!dups) printf("no duplicate exports\n");
     return dups ? 1 : 0;
 }

@@ -1275,16 +1275,41 @@ void verdict_remember(const unsigned char key[32])
     verdict_entry v; memcpy(v.key, key, 32); v.gen = g; v.at = now;
     verdicts->push_back(v);
 }
-/* WinVerifyTrust on one file (a PE image, a Windows Installer package or a cabinet): 0 or a TRUST_E_* code */
-LONG verify_pe(const std::vector<unsigned char> &f, const std::string &name, bool root_store = true, DWORD chain_flags = 0,
-               std::vector<unsigned char> *verified_signer_der = nullptr, bool hash_only = false)
+/* Extract nested Authenticode signatures (szOID_NESTED_SIGNATURE = 1.3.6.1.4.1.311.2.4.1) from a primary PKCS#7 */
+void extract_nested_sigs(const std::vector<unsigned char> &primary_sig, std::vector<std::vector<unsigned char>> &out)
 {
-    std::vector<unsigned char> sig;
-    if (!file_signature(f, &sig)) {
-        if (!hash_only && !is_pe_file(f) && !is_cfb(f) && !is_cab_file(f))
-            return (LONG)0x800B0003;   /* TRUST_E_SUBJECT_FORM_UNKNOWN */
-        return (LONG)0x800B0100;       /* TRUST_E_NOSIGNATURE */
+    out.clear();
+    if (primary_sig.empty()) return;
+    p7msg *m = msg_from_der(primary_sig.data(), primary_sig.size());
+    if (!m) return;
+    if (m->p7 && PKCS7_type_is_signed(m->p7)) {
+        STACK_OF(PKCS7_SIGNER_INFO) *sis = PKCS7_get_signer_info(m->p7);
+        if (sis && sk_PKCS7_SIGNER_INFO_num(sis) >= 1) {
+            PKCS7_SIGNER_INFO *si = sk_PKCS7_SIGNER_INFO_value(sis, 0);
+            for (int i = 0; si && si->unauth_attr && i < sk_X509_ATTRIBUTE_num(si->unauth_attr); i++) {
+                X509_ATTRIBUTE *a = sk_X509_ATTRIBUTE_value(si->unauth_attr, i);
+                char o[64];
+                OBJ_obj2txt(o, sizeof o, X509_ATTRIBUTE_get0_object(a), 1);
+                if (strcmp(o, "1.3.6.1.4.1.311.2.4.1")) continue;
+                int nval = X509_ATTRIBUTE_count(a);
+                for (int j = 0; j < nval && out.size() < 64; j++) {
+                    const ASN1_TYPE *v = X509_ATTRIBUTE_get0_type(a, j);
+                    if (!v || v->type != V_ASN1_SEQUENCE) continue;
+                    const unsigned char *p = ASN1_STRING_get0_data(v->value.sequence);
+                    long n = asn1_len(v->value.sequence);
+                    if (p && n > 0) out.emplace_back(p, p + n);
+                }
+            }
+        }
     }
+    PKCS7_free(m->p7);
+    delete m;
+}
+/* WinVerifyTrust on one file with a specific PKCS#7 signature blob */
+LONG verify_pe_sig(const std::vector<unsigned char> &f, const std::vector<unsigned char> &sig, const std::string &name,
+                   bool root_store = true, DWORD chain_flags = 0,
+                   std::vector<unsigned char> *verified_signer_der = nullptr, bool hash_only = false)
+{
     p7msg *m = msg_from_der(sig.data(), sig.size());
     if (!m) return hash_only ? (LONG)0x800B0100 : (LONG)0x80096010;
     std::vector<unsigned char> content, want, have;
@@ -1333,6 +1358,18 @@ LONG verify_pe(const std::vector<unsigned char> &f, const std::string &name, boo
     if (r) TT_TRACE("WinVerifyTrust(%s): %#x\n", name.c_str(), (unsigned)(DWORD)r);
     PKCS7_free(m->p7); delete m;
     return r;
+}
+/* WinVerifyTrust on one file (a PE image, a Windows Installer package or a cabinet): 0 or a TRUST_E_* code */
+LONG verify_pe(const std::vector<unsigned char> &f, const std::string &name, bool root_store = true, DWORD chain_flags = 0,
+               std::vector<unsigned char> *verified_signer_der = nullptr, bool hash_only = false)
+{
+    std::vector<unsigned char> sig;
+    if (!file_signature(f, &sig)) {
+        if (!hash_only && !is_pe_file(f) && !is_cfb(f) && !is_cab_file(f))
+            return (LONG)0x800B0003;   /* TRUST_E_SUBJECT_FORM_UNKNOWN */
+        return (LONG)0x800B0100;       /* TRUST_E_NOSIGNATURE */
+    }
+    return verify_pe_sig(f, sig, name, root_store, chain_flags, verified_signer_der, hash_only);
 }
 } // namespace
 
@@ -1575,6 +1612,30 @@ constexpr DWORD WVT_MAGIC = 0x54535657;
  * grow them via realloc without heap corruption.
  * pd MUST stay at offset 0 followed immediately by pSigState/pSigSettings (Win8+ CRYPT_PROVIDER_DATA tail)
  * because Windows callers cast hWVTStateData directly to CRYPT_PROVIDER_DATA *. */
+struct WINTRUST_SIGNATURE_SETTINGS_ {
+    DWORD cbStruct;
+    DWORD dwIndex;
+    DWORD dwFlags;
+    DWORD cSecondarySigs;
+    DWORD dwVerifiedSigIndex;
+    void *pCryptoPolicy;
+};
+static_assert(sizeof(WINTRUST_SIGNATURE_SETTINGS_) == (TT_64 ? 32 : 24), "WINTRUST_SIGNATURE_SETTINGS ABI");
+struct CRYPT_PROVIDER_SIGSTATE_ {
+    DWORD cbStruct;
+    void **rhSecondarySigs;
+    void *hPrimarySig;
+    BOOL fFirstAttemptMade;
+    BOOL fNoMoreSigs;
+    DWORD cSecondarySigs;
+    DWORD dwCurrentIndex;
+    BOOL fSupportMultiSig;
+    DWORD dwCryptoPolicySupport;
+    DWORD iAttemptCount;
+    BOOL fCheckedSealing;
+    void *pSealingSignature;
+};
+static_assert(sizeof(CRYPT_PROVIDER_SIGSTATE_) == (TT_64 ? 64 : 48), "CRYPT_PROVIDER_SIGSTATE ABI");
 struct wvt_state {
     PROV_DATA pd{};
     void *pSigState = nullptr;
@@ -1582,6 +1643,9 @@ struct wvt_state {
     DWORD magic = WVT_MAGIC;
     DWORD steps[38] = {};
     void *msg = nullptr;
+    void *primary_msg = nullptr;
+    std::vector<void *> secondary_msgs;
+    CRYPT_PROVIDER_SIGSTATE_ sig_state{};
     const void *chain = nullptr;
     std::vector<BYTE> signer_info;
     GUID_ action{};
@@ -1634,6 +1698,8 @@ void wvt_free(wvt_state *s)
     }
     free(s->pd.pasProvPrivData);
     if (s->chain) ((void (WINAPI *)(const void *))tt_builtin_lookup("crypt32", "CertFreeCertificateChain"))(s->chain);
+    if (s->primary_msg && s->primary_msg != s->msg) msg_close(s->primary_msg);
+    for (void *sm : s->secondary_msgs) if (sm && sm != s->msg) msg_close(sm);
     if (s->msg) msg_close(s->msg);
     tt::kill_magic(s->magic);
     delete s;
@@ -1642,7 +1708,10 @@ void wvt_free(wvt_state *s)
  * When OpenSSL already verified the signer, pass its DER so pasCertChain is built from the
  * exact verified signer rather than re-selecting a signer through a second parser. */
 wvt_state *wvt_make_from_sig(HWND hwnd, const std::vector<unsigned char> &sig, void *data, const GUID *action, DWORD subj_choice,
-                             const std::vector<unsigned char> *verified_signer_der = nullptr)
+                             const std::vector<unsigned char> *verified_signer_der = nullptr,
+                             const std::vector<unsigned char> *primary_sig = nullptr,
+                             const std::vector<std::vector<unsigned char>> *secondary_sigs = nullptr,
+                             DWORD verified_idx = 0, DWORD attempt_count = 1)
 {
     wvt_state *s = new wvt_state();
     memset(&s->pd, 0, sizeof s->pd);
@@ -1732,6 +1801,38 @@ wvt_state *wvt_make_from_sig(HWND hwnd, const std::vector<unsigned char> &sig, v
                 s->pd.pasSigners = sgnr;
             }
         }
+    }
+    if (s->pSigSettings && primary_sig && !primary_sig->empty()) {
+        s->sig_state.cbStruct = sizeof(CRYPT_PROVIDER_SIGSTATE_);
+        s->sig_state.fSupportMultiSig = TRUE;
+        s->sig_state.dwCryptoPolicySupport = 0x7u; /* WSS_OBJTRUST_SUPPORT | WSS_SIGTRUST_SUPPORT | WSS_CERTTRUST_SUPPORT */
+        s->sig_state.fFirstAttemptMade = TRUE;
+        s->sig_state.dwCurrentIndex = verified_idx;
+        s->sig_state.iAttemptCount = attempt_count;
+        if (verified_idx == 0 && s->msg) {
+            s->primary_msg = s->msg;
+        } else {
+            DWORD perr = 0;
+            s->primary_msg = msg_decode(primary_sig->data(), primary_sig->size(), true, &perr);
+        }
+        s->sig_state.hPrimarySig = s->primary_msg;
+        if (secondary_sigs && !secondary_sigs->empty()) {
+            s->secondary_msgs.reserve(secondary_sigs->size());
+            for (size_t i = 0; i < secondary_sigs->size(); i++) {
+                void *sm = nullptr;
+                if (verified_idx == (DWORD)(i + 1) && s->msg) {
+                    sm = s->msg;
+                } else {
+                    DWORD serr = 0;
+                    sm = msg_decode((*secondary_sigs)[i].data(), (*secondary_sigs)[i].size(), true, &serr);
+                }
+                if (sm) s->secondary_msgs.push_back(sm);
+            }
+        }
+        s->sig_state.cSecondarySigs = (DWORD)s->secondary_msgs.size();
+        s->sig_state.rhSecondarySigs = s->secondary_msgs.empty() ? nullptr : s->secondary_msgs.data();
+        s->sig_state.fNoMoreSigs = (verified_idx >= s->sig_state.cSecondarySigs) ? TRUE : FALSE;
+        s->pSigState = &s->sig_state;
     }
     tt::ScopedLock lk(wvt_lock);
     if (!wvt_states) wvt_states = new std::vector<wvt_state *>();
@@ -1879,10 +1980,61 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
     DWORD cf = ((d->dwProvFlags & 0x1000) ? 0x4u : 0u) |
                (d->fdwRevocationChecks == 1 /* WTD_REVOKE_WHOLECHAIN */ ? 0x40000000u : 0u);
     bool hash_only = (d->dwProvFlags & 0x200u /* WTD_HASH_ONLY_FLAG */) != 0;
+    std::string subj_name = fi->pcwszFilePath ? wstr8(fi->pcwszFilePath) : std::string("(handle)");
     std::vector<unsigned char> verified_signer_der;
-    LONG r = verify_pe(f, fi->pcwszFilePath ? wstr8(fi->pcwszFilePath) : std::string("(handle)"), true, cf,
-                       d->dwStateAction == 1 ? &verified_signer_der : nullptr, hash_only);
-    return finish(r, f, false, &verified_signer_der);
+    WINTRUST_SIGNATURE_SETTINGS_ *ss = nullptr;
+    if (d->cbStruct >= sizeof(WINTRUST_DATA_) && tt_mem_readable(d, sizeof(WINTRUST_DATA_)) && d->pSignatureSettings &&
+        tt_mem_readable(d->pSignatureSettings, offsetof(WINTRUST_SIGNATURE_SETTINGS_, pCryptoPolicy))) {
+        auto *cand = (WINTRUST_SIGNATURE_SETTINGS_ *)d->pSignatureSettings;
+        if (cand->cbStruct >= offsetof(WINTRUST_SIGNATURE_SETTINGS_, pCryptoPolicy)) ss = cand;
+    }
+    if (!ss) {
+        LONG r = verify_pe(f, subj_name, true, cf, d->dwStateAction == 1 ? &verified_signer_der : nullptr, hash_only);
+        return finish(r, f, false, &verified_signer_der);
+    }
+    std::vector<unsigned char> primary_sig;
+    std::vector<std::vector<unsigned char>> secondary_sigs;
+    if (!file_signature(f, &primary_sig)) {
+        if ((ss->dwFlags & 2u /* WSS_GET_SECONDARY_SIG_COUNT */) && tt_mem_writable(&ss->cSecondarySigs, sizeof(DWORD)))
+            ss->cSecondarySigs = 0;
+        LONG r = (!hash_only && !is_pe_file(f) && !is_cfb(f) && !is_cab_file(f)) ? (LONG)0x800B0003 : (LONG)0x800B0100;
+        return finish(r, f, false, nullptr);
+    }
+    extract_nested_sigs(primary_sig, secondary_sigs);
+    if ((ss->dwFlags & 2u /* WSS_GET_SECONDARY_SIG_COUNT */) && tt_mem_writable(&ss->cSecondarySigs, sizeof(DWORD)))
+        ss->cSecondarySigs = (DWORD)secondary_sigs.size();
+    LONG r = (LONG)0x800B0100;
+    DWORD verified_idx = 0, attempt_count = 0;
+    const std::vector<unsigned char> *chosen_sig = &primary_sig;
+    if (ss->dwFlags & 1u /* WSS_VERIFY_SPECIFIC */) {
+        DWORD idx = ss->dwIndex;
+        if (idx <= (DWORD)secondary_sigs.size()) {
+            chosen_sig = (idx == 0) ? &primary_sig : &secondary_sigs[idx - 1];
+            r = verify_pe_sig(f, *chosen_sig, subj_name, true, cf, d->dwStateAction == 1 ? &verified_signer_der : nullptr, hash_only);
+            verified_idx = idx;
+            attempt_count = 1;
+            if (tt_mem_writable(&ss->dwVerifiedSigIndex, sizeof(DWORD))) ss->dwVerifiedSigIndex = idx;
+        }
+    } else {
+        DWORD total = 1u + (DWORD)secondary_sigs.size();
+        for (DWORD idx = 0; idx < total; idx++) {
+            const std::vector<unsigned char> &cand_sig = (idx == 0) ? primary_sig : secondary_sigs[idx - 1];
+            verified_signer_der.clear();
+            r = verify_pe_sig(f, cand_sig, subj_name, true, cf, d->dwStateAction == 1 ? &verified_signer_der : nullptr, hash_only);
+            chosen_sig = &cand_sig;
+            verified_idx = idx;
+            attempt_count = idx + 1;
+            if (r == 0) break;
+        }
+        if (tt_mem_writable(&ss->dwVerifiedSigIndex, sizeof(DWORD))) ss->dwVerifiedSigIndex = verified_idx;
+    }
+    if (d->dwStateAction == 1 /* WTD_STATEACTION_VERIFY */ && tt_mem_writable(&d->hWVTStateData, sizeof(d->hWVTStateData))) {
+        wvt_state *s = wvt_make_from_sig(hwnd, *chosen_sig, d, action, 1, &verified_signer_der, &primary_sig, &secondary_sigs, verified_idx, attempt_count);
+        s->pd.dwFinalError = (DWORD)r;
+        d->hWVTStateData = s;
+    }
+    tt_set_last_error((DWORD)r);
+    return r;
 }
 static WINAPI LONG tt_WinVerifyTrustEx(HWND h, const GUID *action, void *data) { return tt_WinVerifyTrust(h, action, data); }
 static WINAPI void *tt_WTHelperProvDataFromStateData(HANDLE h) { wvt_state *s = as_wvt(h); return s ? &s->pd : nullptr; }

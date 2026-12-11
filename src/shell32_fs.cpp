@@ -40,6 +40,7 @@ TT_GUID(CLSID_ClassMoniker_s32,        0x0000031a, 0x0000, 0x0000, 0xc0, 0x00, 0
 TT_GUID(IID_IPersist_fs,               0x0000010c, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IPersistStream_fs,         0x00000109, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IMoniker_fs,               0x0000000f, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IClassActivator_fs,        0x00000140, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 
 #if defined(__i386__)
 #pragma pack(push, 1)   /* shellapi.h: pshpack1 on 32-bit */
@@ -79,6 +80,10 @@ struct STATPROPSETSTG_s32 {
 static_assert(sizeof(STATPROPSETSTG_s32) == 64);
 
 /* ------------------------------------------------------------------ COM interfaces (outside anon namespace) */
+
+struct IClassActivator_fs : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassObject(const GUID &rclsid, DWORD dwClassContext, DWORD locale, const GUID &riid, void **ppv) = 0;
+};
 
 struct IPropertyStorage_s32 : tt::IUnknown {
     virtual HRESULT WINAPI ReadMultiple(ULONG cpspec, const PROPSPEC_s32 *rgpspec, PROPVARIANT *rgpropvar) = 0;
@@ -222,10 +227,20 @@ public:
         *pcb = sizeof(GUID) + 4;
         return S_OK;
     }
-    HRESULT WINAPI BindToObject(void *, IMoniker_fs *, const GUID &riid, void **ppv) override
+    HRESULT WINAPI BindToObject(void *pbc, IMoniker_fs *pmkToLeft, const GUID &riid, void **ppv) override
     {
         if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
         *ppv = nullptr;
+        if (pmkToLeft) {
+            if (!tt_mem_readable(pmkToLeft, sizeof(void *))) return E_INVALIDARG;
+            IClassActivator_fs *act = nullptr;
+            HRESULT hr = pmkToLeft->BindToObject(pbc, nullptr, IID_IClassActivator_fs, (void **)&act);
+            if (hr < 0) return hr;
+            if (!act) return E_FAIL;
+            hr = act->GetClassObject(clsid_, 23 /* CLSCTX_ALL */, 0, riid, ppv);
+            act->Release();
+            return hr;
+        }
         auto fn = TT_BUILTIN_FN("ole32", CoGetClassObject, HRESULT, const GUID *, DWORD, void *, const GUID *, void **);
         return fn ? fn(&clsid_, 23 /* CLSCTX_ALL */, nullptr, &riid, ppv) : E_FAIL;
     }

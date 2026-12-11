@@ -409,6 +409,7 @@ HRESULT WINAPI Frame::GetMetadataQueryReader(IWICMetadataQueryReader_ **r)
 HRESULT WINAPI Frame::GetColorContexts(UINT count, IWICColorContext_ **ctx, UINT *actual)
 {
     if (!actual) return E_INVALIDARG;
+    if (*dec->codec->container == GUID_ContainerFormatBmp) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
     std::vector<BYTE> icc;
     bool has = dec->be->icc_profile(index, icc);
     *actual = has ? 1 : 0;
@@ -834,7 +835,6 @@ public:
             uint32_t cnt = used ? std::min<uint32_t>(used, 256) : 1u << bpp;
             size_t po = o + hsize + ((comp == 3 && hsize == 40) ? 12 : 0);
             for (uint32_t i = 0; i < cnt && po + palent * (i + 1) <= n; i++) { const BYTE *c = p + po + palent * i; pal.push_back(0xff000000u | (WICColor)c[2] << 16 | (WICColor)c[1] << 8 | c[0]); }
-            while (pal.size() < (1u << bpp)) pal.push_back(0xff000000u);
             if (dib) bits = o + hsize + (size_t)cnt * palent;
         } else if (dib) bits = o + hsize + ((comp == 3 && hsize == 40) ? 12 : 0);
         hdr = o;
@@ -855,10 +855,9 @@ public:
             if (bpp == 16 && masks[0] == 0x7c00 && masks[1] == 0x3e0 && masks[2] == 0x1f && !masks[3]) f.fmt = &GUID_WICPixelFormat16bppBGR555;
             else if (bpp == 16 && masks[0] == 0xf800 && masks[1] == 0x7e0 && masks[2] == 0x1f && !masks[3]) f.fmt = &GUID_WICPixelFormat16bppBGR565;
             else if (bpp == 32 && masks[0] == 0xff0000 && masks[1] == 0xff00 && masks[2] == 0xff) f.fmt = masks[3] == 0xff000000u ? &GUID_WICPixelFormat32bppBGRA : &GUID_WICPixelFormat32bppBGR;
-            else { mode = BITFIELDS_GENERIC; f.fmt = masks[3] ? &GUID_WICPixelFormat32bppBGRA : &GUID_WICPixelFormat32bppBGR; }
+            else { mode = BITFIELDS_GENERIC; f.fmt = &GUID_WICPixelFormat32bppBGR; }
         } else return WINCODEC_ERR_UNSUPPORTEDOPERATION;   /* JPEG/PNG-in-BMP */
-        if (bpp <= 8 && mode == RAW) { f.pal = pal; f.has_pal = true; }
-        else if (bpp <= 8) f.pal = pal;
+        if (bpp <= 8) { f.pal = pal; f.has_pal = !pal.empty(); }
         uint64_t sstride64 = (((uint64_t)f.w * bpp + 31u) / 32u) * 4u;
         if (sstride64 > UINT32_MAX) return WINCODEC_ERR_BADHEADER;
         frames.push_back(f);
@@ -887,7 +886,7 @@ public:
                     uint64_t so = (uint64_t)bits + (uint64_t)y * sstride + (uint64_t)x * (bpp / 8);
                     uint32_t v = so <= n && (uint64_t)(bpp / 8) <= n - so ? (bpp == 16 ? le16(p + (size_t)so) : le32(p + (size_t)so)) : 0;
                     d[4 * x] = mask_val(v, masks[2]); d[4 * x + 1] = mask_val(v, masks[1]); d[4 * x + 2] = mask_val(v, masks[0]);
-                    d[4 * x + 3] = masks[3] ? mask_val(v, masks[3]) : 255;
+                    d[4 * x + 3] = 0;
                 }
             }
             return S_OK;
@@ -896,7 +895,7 @@ public:
         for (UINT y = 0; y < f.h; y++) memset(row(y), 0, (size_t)f.w * 4);
         UINT x = 0, y = 0; size_t o = bits;
         auto put = [&](unsigned idx) {
-            if (x < f.w && y < f.h) { WICColor c = idx < f.pal.size() ? f.pal[idx] : 0xff000000u; uint32_t v = c | 0xff000000u; memcpy(row(y) + 4 * x, &v, 4); }
+            if (x < f.w && y < f.h) { WICColor c = idx < f.pal.size() ? f.pal[idx] : 0u; uint32_t v = c & 0x00ffffffu; memcpy(row(y) + 4 * x, &v, 4); }
             x++;
         };
         while (o + 2 <= n && y < f.h) {
@@ -1584,22 +1583,22 @@ static const EncKind png_kind = { png_props, 2, true, png_negotiate, png_write }
 static const wic_bag_prop bmp_props[] = { { "EnableV5Header32bppBGRA", VT_BOOL, 0 } };
 static const GUID *bmp_negotiate(const GUID &g, IPropertyBag2_ *bag)
 {
+    (void)bag;
     static const GUID *const direct[] = { &GUID_WICPixelFormat1bppIndexed, &GUID_WICPixelFormat4bppIndexed, &GUID_WICPixelFormat8bppIndexed,
-        &GUID_WICPixelFormat16bppBGR555, &GUID_WICPixelFormat16bppBGR565, &GUID_WICPixelFormat24bppBGR, &GUID_WICPixelFormat32bppBGR };
+        &GUID_WICPixelFormat16bppBGR555, &GUID_WICPixelFormat16bppBGR565, &GUID_WICPixelFormat24bppBGR, &GUID_WICPixelFormat32bppBGR,
+        &GUID_WICPixelFormat32bppBGRA, &GUID_WICPixelFormat32bppPBGRA };
     for (const GUID *d : direct) if (*d == g) return d;
-    if (g == GUID_WICPixelFormat32bppBGRA || g == GUID_WICPixelFormat32bppPBGRA)
-        return bag_num(bag, "EnableV5Header32bppBGRA", 0) ? (g == GUID_WICPixelFormat32bppBGRA ? &GUID_WICPixelFormat32bppBGRA : &GUID_WICPixelFormat32bppPBGRA)
-                                                         : &GUID_WICPixelFormat32bppBGR;
     if (g == GUID_WICPixelFormat2bppIndexed) return &GUID_WICPixelFormat4bppIndexed;
     const wic_pf *pf = wic_pf_find(g);
-        return pf && (pf->flags & PF_ALPHA) ? &GUID_WICPixelFormat32bppBGR : &GUID_WICPixelFormat24bppBGR;
+    return pf && (pf->flags & PF_ALPHA) ? &GUID_WICPixelFormat32bppBGR : &GUID_WICPixelFormat24bppBGR;
 }
 static void put16(std::vector<BYTE> &v, uint16_t x) { v.push_back((BYTE)x); v.push_back((BYTE)(x >> 8)); }
 static void put32(std::vector<BYTE> &v, uint32_t x) { for (int i = 0; i < 4; i++) v.push_back((BYTE)(x >> (8 * i))); }
 static HRESULT bmp_write(std::vector<BYTE> &out, EncFrame &f)
 {
     UINT bpp = f.pf->bpp;
-    bool v5 = *f.pf->guid == GUID_WICPixelFormat32bppBGRA || *f.pf->guid == GUID_WICPixelFormat32bppPBGRA;
+    bool v5 = (*f.pf->guid == GUID_WICPixelFormat32bppBGRA || *f.pf->guid == GUID_WICPixelFormat32bppPBGRA) &&
+              bag_num(f.bag, "EnableV5Header32bppBGRA", 0) != 0;
     bool bf = *f.pf->guid == GUID_WICPixelFormat16bppBGR565;
     UINT ncol = (f.pf->flags & PF_INDEXED) ? std::min<UINT>((UINT)f.pal.size(), 1u << bpp) : 0;
     UINT hsize = v5 ? 124 : 40, extra = bf ? 12 : 0;

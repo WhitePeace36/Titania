@@ -84,6 +84,25 @@ struct IOleObject_wb : tt::IUnknown {
     virtual HRESULT WINAPI GetMiscStatus(DWORD dwAspect, DWORD *pdwStatus) = 0;
     virtual HRESULT WINAPI SetColorScheme(void *pLogpal) = 0;
 };
+struct IShellFolder_sd : tt::IUnknown {
+    virtual HRESULT WINAPI ParseDisplayName(HWND, void *, LPWSTR, ULONG *, void **, ULONG *) = 0;
+    virtual HRESULT WINAPI EnumObjects(HWND, DWORD, void **) = 0;
+    virtual HRESULT WINAPI BindToObject(const void *, void *, const GUID &, void **) = 0;
+    virtual HRESULT WINAPI BindToStorage(const void *, void *, const GUID &, void **) = 0;
+    virtual HRESULT WINAPI CompareIDs(LPARAM, const void *, const void *) = 0;
+    virtual HRESULT WINAPI CreateViewObject(HWND, const GUID &, void **) = 0;
+    virtual HRESULT WINAPI GetAttributesOf(UINT, const void *const *, ULONG *) = 0;
+    virtual HRESULT WINAPI GetUIObjectOf(HWND, UINT, const void *const *, const GUID &, UINT *, void **) = 0;
+    virtual HRESULT WINAPI GetDisplayNameOf(const void *, DWORD, void *) = 0;
+    virtual HRESULT WINAPI SetNameOf(HWND, const void *, LPCWSTR, DWORD, void **) = 0;
+};
+struct IPersistFolder3_sd : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *pClassID) = 0;
+    virtual HRESULT WINAPI Initialize(const void *pidl) = 0;
+    virtual HRESULT WINAPI GetCurFolder(void **ppidl) = 0;
+    virtual HRESULT WINAPI InitializeEx(void *pbc, const void *pidlRoot, const void *ppfti) = 0;
+    virtual HRESULT WINAPI GetFolderTargetInfo(void *ppfti) = 0;
+};
 } /* namespace tt_shdocvw_com */
 
 namespace {
@@ -95,6 +114,11 @@ TT_GUID(CLSID_InternetExplorer_,  0x0002df01, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 
 TT_GUID(CLSID_InternetShortcut_,  0xfbf23b40, 0xe3f0, 0x101b, 0x84, 0x88, 0x00, 0xaa, 0x00, 0x3e, 0x56, 0xf8);
 TT_GUID(CLSID_CUrlHistory_,       0x3c374a40, 0xbae4, 0x11cf, 0xbf, 0x7d, 0x00, 0xaa, 0x00, 0x69, 0x46, 0xee);
 TT_GUID(CLSID_TaskbarList_,       0x56fdf344, 0xfd6d, 0x11d0, 0x95, 0x8a, 0x00, 0x60, 0x97, 0xc9, 0xa0, 0x90);
+TT_GUID(CLSID_FolderShortcut_,    0x0afaced1, 0xe828, 0x11d1, 0x91, 0x87, 0xb5, 0x32, 0xf1, 0xe9, 0x57, 0x5d);
+TT_GUID(IID_IShellFolder_sd_,     0x000214e6, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IPersistFolder_sd_,   0x000214ea, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_IPersistFolder2_sd_,  0x1ac3d9f0, 0x175c, 0x11d1, 0x95, 0xbe, 0x00, 0x60, 0x97, 0x97, 0xea, 0x4f);
+TT_GUID(IID_IPersistFolder3_sd_,  0xcef04fdf, 0xfe72, 0x11d2, 0x87, 0xa5, 0x00, 0xc0, 0x4f, 0x68, 0x37, 0xcf);
 
 TT_GUID(IID_IPersist_,                    0x0000010c, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IPersistFile_,                0x0000010b, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
@@ -638,6 +662,176 @@ static WINAPI HRESULT tt_shdocvw_DllCanUnloadNow(void)
     return busy ? S_FALSE : S_OK;
 }
 
+/* FolderShortcut / Shell Instance Object (CLSID_FolderShortcut) */
+static size_t pidl_byte_len(const void *pidl)
+{
+    if (!pidl) return 0;
+    const BYTE *p = (const BYTE *)pidl;
+    size_t off = 0;
+    for (int guard = 0; guard < 256 && off + 2 <= 65536; guard++) {
+        if (!tt_mem_readable(p + off, 2)) return 0;
+        WORD cb = 0;
+        memcpy(&cb, p + off, 2);
+        off += 2;
+        if (cb == 0) return off;
+        if (cb < 2 || off + (size_t)(cb - 2) > 65536 || !tt_mem_readable(p + off, cb - 2)) return 0;
+        off += (size_t)(cb - 2);
+    }
+    return 0;
+}
+
+class FolderShortcutObj final : public tt::Com<FolderShortcutObj, tt_shdocvw_com::IShellFolder_sd> {
+    struct PersistFolderTearOff final : tt_shdocvw_com::IPersistFolder3_sd {
+        FolderShortcutObj *o_;
+        explicit PersistFolderTearOff(FolderShortcutObj *o) : o_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return o_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return o_->AddRef(); }
+        ULONG WINAPI Release() override { return o_->Release(); }
+        HRESULT WINAPI GetClassID(GUID *c) override
+        {
+            if (!c || !tt_mem_writable(c, sizeof(GUID))) return E_POINTER;
+            *c = CLSID_FolderShortcut_;
+            return S_OK;
+        }
+        HRESULT WINAPI Initialize(const void *pidl) override
+        {
+            std::vector<BYTE> copy;
+            if (pidl) {
+                size_t len = pidl_byte_len(pidl);
+                if (!len) return E_INVALIDARG;
+                copy.assign((const BYTE *)pidl, (const BYTE *)pidl + len);
+            }
+            tt::ScopedLock lk(o_->mu_);
+            o_->pidl_ = std::move(copy);
+            return S_OK;
+        }
+        HRESULT WINAPI GetCurFolder(void **ppidl) override
+        {
+            if (!ppidl || !tt_mem_writable(ppidl, sizeof(void *))) return E_POINTER;
+            *ppidl = nullptr;
+            std::vector<BYTE> copy;
+            {
+                tt::ScopedLock lk(o_->mu_);
+                copy = o_->pidl_;
+            }
+            if (copy.empty()) return S_FALSE;
+            typedef void *(WINAPI *cta_t)(size_t);
+            static void *cta_s;
+            auto cta = shdoc_fn<cta_t>(&cta_s, "ole32", "CoTaskMemAlloc");
+            if (!cta) return E_OUTOFMEMORY;
+            void *buf = cta(copy.size());
+            if (!buf) return E_OUTOFMEMORY;
+            memcpy(buf, copy.data(), copy.size());
+            *ppidl = buf;
+            return S_OK;
+        }
+        HRESULT WINAPI InitializeEx(void *, const void *pidlRoot, const void *) override { return Initialize(pidlRoot); }
+        HRESULT WINAPI GetFolderTargetInfo(void *ppfti) override
+        {
+            if (!ppfti || !tt_mem_writable(ppfti, sizeof(void *))) return E_POINTER;
+            return E_NOTIMPL;
+        }
+    };
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<BYTE> pidl_;
+    PersistFolderTearOff pf_{ this };
+public:
+    FolderShortcutObj() { __atomic_add_fetch(&g_shdocvw_objs, 1, __ATOMIC_ACQ_REL); }
+    ~FolderShortcutObj()
+    {
+        pthread_mutex_destroy(&mu_);
+        __atomic_sub_fetch(&g_shdocvw_objs, 1, __ATOMIC_ACQ_REL);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+        GUID g{};
+        memcpy(&g, riid, sizeof(GUID));
+        if (g == IID_IUnknown || g == IID_IShellFolder_sd_) {
+            AddRef();
+            *out = static_cast<tt_shdocvw_com::IShellFolder_sd *>(this);
+            return S_OK;
+        }
+        if (g == IID_IPersist_ || g == IID_IPersistFolder_sd_ ||
+            g == IID_IPersistFolder2_sd_ || g == IID_IPersistFolder3_sd_) {
+            AddRef();
+            *out = static_cast<tt_shdocvw_com::IPersistFolder3_sd *>(&pf_);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI ParseDisplayName(HWND, void *, LPWSTR, ULONG *, void **pp, ULONG *) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI EnumObjects(HWND, DWORD, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI BindToObject(const void *, void *, const GUID &, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI BindToStorage(const void *, void *, const GUID &, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI CompareIDs(LPARAM, const void *, const void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI CreateViewObject(HWND, const GUID &, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetAttributesOf(UINT, const void *const *, ULONG *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetUIObjectOf(HWND, UINT, const void *const *, const GUID &, UINT *, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
+    HRESULT WINAPI GetDisplayNameOf(const void *, DWORD, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI SetNameOf(HWND, const void *, LPCWSTR, DWORD, void **pp) override { if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr; return E_NOTIMPL; }
+};
+
+class FolderShortcutFactory final : public tt::Com<FolderShortcutFactory, IClassFactory_shdoc> {
+public:
+    FolderShortcutFactory() { __atomic_add_fetch(&g_shdocvw_objs, 1, __ATOMIC_ACQ_REL); }
+    ~FolderShortcutFactory() { __atomic_sub_fetch(&g_shdocvw_objs, 1, __ATOMIC_ACQ_REL); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IClassFactory }); }
+    HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        if (outer) return (HRESULT)0x80040110 /* CLASS_E_NOAGGREGATION */;
+        auto *obj = new (std::nothrow) FolderShortcutObj();
+        if (!obj) return E_OUTOFMEMORY;
+        HRESULT hr = obj->QueryInterface(iid, out);
+        obj->Release();
+        return hr;
+    }
+    HRESULT WINAPI LockServer(BOOL lock) override
+    {
+        if (lock) __atomic_add_fetch(&g_shdocvw_locks, 1, __ATOMIC_ACQ_REL);
+        else __atomic_sub_fetch(&g_shdocvw_locks, 1, __ATOMIC_ACQ_REL);
+        return S_OK;
+    }
+};
+
+static bool is_folder_shortcut_clsid(const GUID &g)
+{
+    if (g == CLSID_FolderShortcut_) return true;
+    char kbuf[96];
+    snprintf(kbuf, sizeof(kbuf), "CLSID\\{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}\\Instance",
+             (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
+             g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
+    WCHAR wk[96];
+    size_t i = 0;
+    for (; kbuf[i] && i + 1 < 96; i++) wk[i] = (WCHAR)(unsigned char)kbuf[i];
+    wk[i] = 0;
+    typedef LONG (WINAPI *rok_t)(HANDLE, LPCWSTR, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *rqv_t)(HANDLE, LPCWSTR, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *rcl_t)(HANDLE);
+    static void *rok_s, *rqv_s, *rcl_s;
+    auto rok = shdoc_fn<rok_t>(&rok_s, "advapi32", "RegOpenKeyExW");
+    auto rqv = shdoc_fn<rqv_t>(&rqv_s, "advapi32", "RegQueryValueExW");
+    auto rcl = shdoc_fn<rcl_t>(&rcl_s, "advapi32", "RegCloseKey");
+    if (!rok || !rqv || !rcl) return false;
+    HANDLE hk = nullptr;
+    if (rok((HANDLE)(uintptr_t)0x80000000u /* HKEY_CLASSES_ROOT */, wk, 0, 0x20019u /* KEY_READ */, &hk) != 0 || !hk)
+        return false;
+    static const WCHAR kClsid[] = { 'C','L','S','I','D', 0 };
+    WCHAR val[64] = {};
+    DWORD type = 0, cb = sizeof(val) - sizeof(WCHAR);
+    LONG rc = rqv(hk, kClsid, nullptr, &type, (BYTE *)val, &cb);
+    rcl(hk);
+    if (rc != 0 || (type != 1 /* REG_SZ */ && type != 2 /* REG_EXPAND_SZ */)) return false;
+    char aval[64] = {};
+    for (size_t k = 0; k + 1 < sizeof(aval) && val[k]; k++) aval[k] = (char)(val[k] < 128 ? val[k] : '?');
+    return strcasecmp(aval, "{0AFACED1-E828-11D1-9187-B532F1E9575D}") == 0;
+}
+
 static WINAPI HRESULT tt_shdocvw_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
 {
     if (!rclsid || !riid || !ppv ||
@@ -649,6 +843,14 @@ static WINAPI HRESULT tt_shdocvw_DllGetClassObject(const GUID *rclsid, const GUI
 
     if (*rclsid == CLSID_InternetShortcut_) {
         ShortcutClassFactory *cf = new (std::nothrow) ShortcutClassFactory();
+        if (!cf) return E_OUTOFMEMORY;
+        HRESULT hr = cf->QueryInterface(*riid, ppv);
+        cf->Release();
+        return hr;
+    }
+
+    if (is_folder_shortcut_clsid(*rclsid)) {
+        FolderShortcutFactory *cf = new (std::nothrow) FolderShortcutFactory();
         if (!cf) return E_OUTOFMEMORY;
         HRESULT hr = cf->QueryInterface(*riid, ppv);
         cf->Release();

@@ -6254,20 +6254,23 @@ public:
 class DDStreamSampleImpl final : public tt::Com<DDStreamSampleImpl, IDirectDrawStreamSample_> {
 public:
     IMediaStream_ *stream_;
+    IAMMultiMediaStream_ *mm_;
     tt::IUnknown *surf_;
     RECT rect_{ 0, 0, 0, 0 };
     STREAM_TIME_ start_ = 0, end_ = 0;
     DDMediaSampleTearOff ddms_{ this };
 
-    DDStreamSampleImpl(IMediaStream_ *s, tt::IUnknown *surf, const RECT *r) : stream_(s), surf_(surf)
+    DDStreamSampleImpl(IMediaStream_ *s, IAMMultiMediaStream_ *mm, tt::IUnknown *surf, const RECT *r) : stream_(s), mm_(mm), surf_(surf)
     {
         if (stream_) stream_->AddRef();
+        if (mm_) mm_->AddRef();
         if (surf_) surf_->AddRef();
         if (r) rect_ = *r;
     }
     ~DDStreamSampleImpl()
     {
         if (surf_) surf_->Release();
+        if (mm_) mm_->Release();
         if (stream_) stream_->Release();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -6381,6 +6384,8 @@ public:
     IFilterGraph_ *parent_fg_ = nullptr;
     std::shared_ptr<tt::IUnknown> ddraw_;
     std::shared_ptr<tt::IUnknown> palette_;
+    DDSD2_VMR fmt_{};
+    bool has_fmt_ = false;
     FILTER_STATE state_ = State_Stopped;
     STREAM_TIME_ frame_time_ = 333333; /* ~30 fps */
     AMDDStreamAMS ams_{ this };
@@ -6479,8 +6484,16 @@ public:
     {
         if (!pDesc || !tt_mem_readable(pDesc, 4)) return E_POINTER;
         if (pPal && !probe_com_ptr(pPal)) return E_POINTER;
+        DWORD dsz = 0;
+        memcpy(&dsz, pDesc, sizeof(DWORD));
+        constexpr DWORD kMinDdsd = (TT_64 ? 120u : 108u);
+        if (dsz < kMinDdsd || !tt_mem_readable(pDesc, kMinDdsd)) return E_INVALIDARG;
+        DDSD2_VMR next_fmt{};
+        memcpy(&next_fmt, pDesc, dsz < sizeof(next_fmt) ? dsz : sizeof(next_fmt));
         std::shared_ptr<tt::IUnknown> np = make_com_shared(pPal), old;
         pthread_mutex_lock(&lock_);
+        fmt_ = next_fmt;
+        has_fmt_ = true;
         old.swap(palette_);
         palette_.swap(np);
         pthread_mutex_unlock(&lock_);
@@ -6512,6 +6525,7 @@ public:
     {
         if (!ppSample || !tt_mem_writable(ppSample, sizeof(*ppSample))) return E_POINTER;
         *ppSample = nullptr;
+        if (!pSurface && pRect) return E_INVALIDARG;
         if (pSurface && !probe_com_ptr(pSurface)) return E_POINTER;
         RECT rc{ 0, 0, 0, 0 };
         bool has_rc = false;
@@ -6521,10 +6535,16 @@ public:
             has_rc = true;
         }
         tt::IUnknown *created_surf = nullptr;
+        IAMMultiMediaStream_ *mm = nullptr;
         if (!pSurface) {
             std::shared_ptr<tt::IUnknown> dd;
+            DDSD2_VMR cur_fmt{};
+            bool cur_has_fmt = false;
             pthread_mutex_lock(&lock_);
             dd = ddraw_;
+            cur_fmt = fmt_;
+            cur_has_fmt = has_fmt_;
+            mm = parent_mm_;
             pthread_mutex_unlock(&lock_);
             if (!dd) {
                 typedef HRESULT (WINAPI *ddc_t)(const GUID *, tt::IUnknown **, tt::IUnknown *);
@@ -6537,18 +6557,25 @@ public:
                     pthread_mutex_unlock(&lock_);
                 }
             }
+            DWORD w = (cur_has_fmt && (cur_fmt.dwFlags & 0x4u /* DDSD_WIDTH */) && cur_fmt.dwWidth) ? cur_fmt.dwWidth : 100u;
+            DWORD h = (cur_has_fmt && (cur_fmt.dwFlags & 0x2u /* DDSD_HEIGHT */) && cur_fmt.dwHeight) ? cur_fmt.dwHeight : 100u;
             if (dd) {
                 DDSD2_VMR desc{};
                 desc.dwSize = (TT_64 ? 120 : 108); /* sizeof(DDSURFACEDESC) */
                 desc.dwFlags = 0x1u /* DDSD_CAPS */ | 0x2u /* DDSD_HEIGHT */ | 0x4u /* DDSD_WIDTH */ | 0x1000u /* DDSD_PIXELFORMAT */;
-                desc.dwWidth = 100;
-                desc.dwHeight = 100;
-                desc.pf.dwSize = sizeof(DDPF_VMR);
-                desc.pf.dwFlags = 0x40u /* DDPF_RGB */;
-                desc.pf.dwRGBBitCount = 32;
-                desc.pf.dwRBitMask = 0x00FF0000u;
-                desc.pf.dwGBitMask = 0x0000FF00u;
-                desc.pf.dwBBitMask = 0x000000FFu;
+                desc.dwWidth = w;
+                desc.dwHeight = h;
+                if (cur_has_fmt && (cur_fmt.dwFlags & 0x1000u /* DDSD_PIXELFORMAT */) && cur_fmt.pf.dwFlags) {
+                    desc.pf = cur_fmt.pf;
+                    desc.pf.dwSize = sizeof(DDPF_VMR);
+                } else {
+                    desc.pf.dwSize = sizeof(DDPF_VMR);
+                    desc.pf.dwFlags = 0x40u /* DDPF_RGB */;
+                    desc.pf.dwRGBBitCount = 32;
+                    desc.pf.dwRBitMask = 0x00FF0000u;
+                    desc.pf.dwGBitMask = 0x0000FF00u;
+                    desc.pf.dwBBitMask = 0x000000FFu;
+                }
                 desc.caps.dwCaps = 0x40u /* DDSCAPS_OFFSCREENPLAIN */ | 0x800u /* DDSCAPS_SYSTEMMEMORY */;
                 auto *dd1 = reinterpret_cast<IDD7_VMR *>(dd.get());
                 void *raw_surf = nullptr;
@@ -6556,17 +6583,37 @@ public:
                     created_surf = (tt::IUnknown *)raw_surf;
             }
             pSurface = created_surf;
-            if (!has_rc) { rc = { 0, 0, 100, 100 }; has_rc = true; }
-        } else if (!has_rc) {
-            /* Query surface dimensions for default rect via IDirectDrawSurface::GetSurfaceDesc (vtable slot 22). */
+            if (!has_rc) { rc = { 0, 0, (LONG)w, (LONG)h }; has_rc = true; }
+        } else {
+            /* Query surface description for pixel format validation, default rect, and stream format inference. */
             DDSD2_VMR desc{};
             desc.dwSize = (TT_64 ? 120 : 108);
-            if (reinterpret_cast<IDDSurf_AMS *>(pSurface)->GetSurfaceDesc(&desc) >= 0 && desc.dwWidth > 0 && desc.dwHeight > 0) {
-                rc = { 0, 0, (LONG)desc.dwWidth, (LONG)desc.dwHeight };
-                has_rc = true;
+            if (reinterpret_cast<IDDSurf_AMS *>(pSurface)->GetSurfaceDesc(&desc) >= 0) {
+                if ((desc.pf.dwFlags & 0x10u /* DDPF_PALETTEINDEXED4 */) || desc.pf.dwRGBBitCount == 4)
+                    return (HRESULT)0x8876024Eu; /* DDERR_INVALIDSURFACETYPE */
+                if (!has_rc && desc.dwWidth > 0 && desc.dwHeight > 0) {
+                    rc = { 0, 0, (LONG)desc.dwWidth, (LONG)desc.dwHeight };
+                    has_rc = true;
+                }
+                DDSD2_VMR inferred{};
+                inferred.dwSize = (TT_64 ? 120 : 108);
+                inferred.dwFlags = 0x1u | 0x2u | 0x4u | 0x1000u;
+                inferred.dwWidth = (has_rc && rc.right > rc.left) ? (DWORD)(rc.right - rc.left) : desc.dwWidth;
+                inferred.dwHeight = (has_rc && rc.bottom > rc.top) ? (DWORD)(rc.bottom - rc.top) : desc.dwHeight;
+                inferred.pf = desc.pf;
+                inferred.pf.dwSize = sizeof(DDPF_VMR);
+                pthread_mutex_lock(&lock_);
+                fmt_ = inferred;
+                has_fmt_ = true;
+                mm = parent_mm_;
+                pthread_mutex_unlock(&lock_);
+            } else {
+                pthread_mutex_lock(&lock_);
+                mm = parent_mm_;
+                pthread_mutex_unlock(&lock_);
             }
         }
-        auto *s = new (std::nothrow) DDStreamSampleImpl(this, pSurface, has_rc ? &rc : nullptr);
+        auto *s = new (std::nothrow) DDStreamSampleImpl(this, mm, pSurface, has_rc ? &rc : nullptr);
         if (created_surf) created_surf->Release();
         if (!s) return E_OUTOFMEMORY;
         *ppSample = s;
