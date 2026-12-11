@@ -195,6 +195,7 @@ TT_GUID(CLSID_CUri,                     0xDF2FCE13, 0x25EC, 0x45BB, 0x9D,0x4C, 0
 /* urlmon (8) */
 TT_GUID(CLSID_CdlProtocol,              0x3DD53D40, 0x7B8B, 0x11D0, 0xB0,0x13, 0x00,0xAA,0x00,0x59,0xCE,0x02);
 TT_GUID(CLSID_DeCompMimeFilter,         0x8F6B0360, 0xB80D, 0x11D0, 0xA9,0xB3, 0x00,0x60,0x97,0x94,0x23,0x11);
+TT_GUID(CLSID_FileProtocol,             0x79EAC9E7, 0xBAF9, 0x11CE, 0x8C,0x82, 0x00,0xAA,0x00,0x4B,0xA9,0x0B);
 TT_GUID(CLSID_FtpProtocol,              0x79EAC9E3, 0xBAF9, 0x11CE, 0x8C,0x82, 0x00,0xAA,0x00,0x4B,0xA9,0x0B);
 TT_GUID(CLSID_GopherProtocol,           0x79EAC9E4, 0xBAF9, 0x11CE, 0x8C,0x82, 0x00,0xAA,0x00,0x4B,0xA9,0x0B);
 TT_GUID(CLSID_HttpProtocol,             0x79EAC9E2, 0xBAF9, 0x11CE, 0x8C,0x82, 0x00,0xAA,0x00,0x4B,0xA9,0x0B);
@@ -3640,7 +3641,7 @@ public:
 /* ================================================================== 5. ProtocolObj (urlmon + mshtml protocols) */
 
 enum class ProtoKind : uint32_t {
-    Http, Https, Ftp, Gopher, Mk, Cdl, DeCompFilter,
+    Http, Https, Ftp, Gopher, Mk, File, Cdl, DeCompFilter,
     About, Js, Mailto, Res, Sysimage
 };
 
@@ -3652,6 +3653,7 @@ static const char16_t *proto_scheme_name(ProtoKind k)
     case ProtoKind::Ftp:          return u"ftp";
     case ProtoKind::Gopher:       return u"gopher";
     case ProtoKind::Mk:           return u"mk";
+    case ProtoKind::File:         return u"file";
     case ProtoKind::Cdl:          return u"cdl";
     case ProtoKind::DeCompFilter: return u"";
     case ProtoKind::About:        return u"about";
@@ -3663,8 +3665,7 @@ static const char16_t *proto_scheme_name(ProtoKind k)
     return u"";
 }
 
-class ProtocolObj final : public IInternetProtocolEx_m {
-    LONG refs_ = 1;
+class ProtocolObj final : public tt::AggCom<ProtocolObj, IInternetProtocolEx_m> {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     ProtoKind kind_;
     LONG priority_ = 0;
@@ -3910,12 +3911,12 @@ public:
         pthread_mutex_destroy(&mu_);
     }
 
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    HRESULT inner_qi(const GUID &riid, void **ppv)
     {
         HRESULT err = E_NOINTERFACE;
         GUID giid{};
         if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
-        if (giid == IID_IUnknown || giid == IID_IInternetProtocolRoot_m ||
+        if ((!outer() && giid == IID_IUnknown) || giid == IID_IInternetProtocolRoot_m ||
             giid == IID_IInternetProtocol_m || giid == IID_IInternetProtocolEx_m) {
             AddRef(); *ppv = static_cast<IInternetProtocolEx_m *>(this); return S_OK;
         }
@@ -3937,13 +3938,6 @@ public:
             if (hr == S_OK) return S_OK;
         }
         return E_NOINTERFACE;
-    }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override
-    {
-        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (r == 0) delete this;
-        return (ULONG)r;
     }
 
     HRESULT WINAPI Start(const WCHAR *szUrl, IInternetProtocolSink_m *pOIProtSink,
@@ -4730,6 +4724,57 @@ static HRESULT create_html_doc(const GUID &iid, void **out)
     return hr;
 }
 
+struct IClassFactory_m : tt::IUnknown {
+    virtual HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI LockServer(BOOL lock) = 0;
+};
+
+class ProtoClassFactory final : public tt::Com<ProtoClassFactory, IClassFactory_m> {
+    ProtoKind kind_;
+public:
+    explicit ProtoClassFactory(ProtoKind k) : kind_(k) {}
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        HRESULT err = E_NOINTERFACE;
+        GUID giid{};
+        if (!probe_qi(tt_refiid_ptr(riid), ppv, &giid, &err)) return err;
+        if (giid == IID_IUnknown || giid == IID_IClassFactory) {
+            AddRef(); *ppv = static_cast<IClassFactory_m *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        GUID giid = *piid;
+        if (outer && !(giid == IID_IUnknown)) return (HRESULT)0x80040110u /* CLASS_E_NOAGGREGATION */;
+        auto *obj = new (std::nothrow) ProtocolObj(kind_);
+        if (!obj) return E_OUTOFMEMORY;
+        if (outer) {
+            obj->set_outer(outer);
+            *out = obj->inner_unknown();
+            return S_OK;
+        }
+        HRESULT hr = obj->QueryInterface(giid, out);
+        obj->Release();
+        return hr;
+    }
+    HRESULT WINAPI LockServer(BOOL) override { return S_OK; }
+};
+
+template <ProtoKind K>
+static HRESULT create_proto_cf(const GUID &iid, void **out)
+{
+    auto *cf = new (std::nothrow) ProtoClassFactory(K);
+    if (!cf) { if (out && tt_mem_writable(out, sizeof(void *))) *out = nullptr; return E_OUTOFMEMORY; }
+    HRESULT hr = cf->QueryInterface(iid, out);
+    cf->Release();
+    return hr;
+}
+
 template <ProtoKind K>
 static HRESULT create_proto(const GUID &iid, void **out)
 {
@@ -4873,11 +4918,21 @@ TT_COM_CLASS(iertutil_CUri,                   tt_p2_mshtml::CLSID_CUri,         
 /* 3-10. urlmon (8) */
 TT_COM_CLASS(urlmon_CdlProtocol,              tt_p2_mshtml::CLSID_CdlProtocol,              tt_p2_mshtml::create_proto<tt_p2_mshtml::ProtoKind::Cdl>)
 TT_COM_CLASS(urlmon_DeCompMimeFilter,         tt_p2_mshtml::CLSID_DeCompMimeFilter,         tt_p2_mshtml::create_proto<tt_p2_mshtml::ProtoKind::DeCompFilter>)
+TT_COM_CLASS(urlmon_FileProtocol,             tt_p2_mshtml::CLSID_FileProtocol,             tt_p2_mshtml::create_proto<tt_p2_mshtml::ProtoKind::File>)
 TT_COM_CLASS(urlmon_FtpProtocol,              tt_p2_mshtml::CLSID_FtpProtocol,              tt_p2_mshtml::create_proto<tt_p2_mshtml::ProtoKind::Ftp>)
 TT_COM_CLASS(urlmon_GopherProtocol,           tt_p2_mshtml::CLSID_GopherProtocol,           tt_p2_mshtml::create_proto<tt_p2_mshtml::ProtoKind::Gopher>)
 TT_COM_CLASS(urlmon_HttpProtocol,             tt_p2_mshtml::CLSID_HttpProtocol,             tt_p2_mshtml::create_proto<tt_p2_mshtml::ProtoKind::Http>)
 TT_COM_CLASS(urlmon_HttpsProtocol,            tt_p2_mshtml::CLSID_HttpsProtocol,            tt_p2_mshtml::create_proto<tt_p2_mshtml::ProtoKind::Https>)
 TT_COM_CLASS(urlmon_MkProtocol,               tt_p2_mshtml::CLSID_MkProtocol,               tt_p2_mshtml::create_proto<tt_p2_mshtml::ProtoKind::Mk>)
+extern void tt_com_register_class_object(const GUID *clsid, tt_com_factory get_obj);
+__attribute__((constructor)) static void reg_urlmon_proto_factories(void)
+{
+    tt_com_register_class_object(&tt_p2_mshtml::CLSID_FileProtocol,  tt_p2_mshtml::create_proto_cf<tt_p2_mshtml::ProtoKind::File>);
+    tt_com_register_class_object(&tt_p2_mshtml::CLSID_FtpProtocol,   tt_p2_mshtml::create_proto_cf<tt_p2_mshtml::ProtoKind::Ftp>);
+    tt_com_register_class_object(&tt_p2_mshtml::CLSID_HttpProtocol,  tt_p2_mshtml::create_proto_cf<tt_p2_mshtml::ProtoKind::Http>);
+    tt_com_register_class_object(&tt_p2_mshtml::CLSID_HttpsProtocol, tt_p2_mshtml::create_proto_cf<tt_p2_mshtml::ProtoKind::Https>);
+    tt_com_register_class_object(&tt_p2_mshtml::CLSID_MkProtocol,    tt_p2_mshtml::create_proto_cf<tt_p2_mshtml::ProtoKind::Mk>);
+}
 TT_COM_CLASS(urlmon_PersistentZoneIdentifier, tt_p2_mshtml::CLSID_PersistentZoneIdentifier, tt_p2_mshtml::create_simple<tt_p2_mshtml::PersistentZoneIdentifierObj>)
 
 /* 11-45. mshtml (35) */

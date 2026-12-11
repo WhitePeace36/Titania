@@ -327,11 +327,6 @@ struct IInternetProtocol_um : IInternetProtocolRoot_um {
     virtual HRESULT WINAPI UnlockRequest() = 0;
 };
 
-struct IInternetProtocolEx_um : IInternetProtocol_um {
-    virtual HRESULT WINAPI StartEx(void *pUri, IInternetProtocolSink_um *pOIProtSink,
-                                   IInternetBindInfo_um *pOIBindInfo, DWORD grfPI, ULONG_PTR dwReserved) = 0;
-};
-
 struct IInternetPriority_um : tt::IUnknown {
     virtual HRESULT WINAPI SetPriority(LONG nPriority) = 0;
     virtual HRESULT WINAPI GetPriority(LONG *pnPriority) = 0;
@@ -470,9 +465,7 @@ TT_GUID(IID_IPersist_, 0x0000010C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00,
 TT_GUID(IID_IPersistStream_, 0x00000109, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IMarshal_um, 0x00000003, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_HttpProtocol_um, 0x79EAC9E2, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
-TT_GUID(CLSID_FtpProtocol_um, 0x79EAC9E3, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(CLSID_HttpsProtocol_um, 0x79EAC9E5, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
-TT_GUID(CLSID_MkProtocol_um, 0x79EAC9E6, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(CLSID_FileProtocol_um, 0x79EAC9E7, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(IID_IMoniker_, 0x0000000F, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_ISequentialStream_, 0x0C733A30, 0x2A1C, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
@@ -494,7 +487,6 @@ TT_GUID(IID_IHttpNegotiate2_um, 0x4F9F9FCB, 0xE0F4, 0x48EB, 0xB7, 0xAB, 0xFA, 0x
 TT_GUID(IID_IInternetBindInfo_um, 0x79EAC9E1, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(IID_IInternetProtocolRoot_um, 0x79EAC9E3, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(IID_IInternetProtocol_um, 0x79EAC9E4, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
-TT_GUID(IID_IInternetProtocolEx_um, 0xC7A98E66, 0x1010, 0x492C, 0xA1, 0xC8, 0xC8, 0x09, 0xE1, 0xF7, 0x59, 0x05);
 TT_GUID(IID_IInternetProtocolSink_um, 0x79EAC9E5, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(IID_IInternetPriority_um, 0x79EAC9EB, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(IID_IClassFactory_um, 0x00000001, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
@@ -9157,77 +9149,7 @@ static WINAPI HRESULT tt_CORPolicyProvider(void *prov_data)
     if (!prov_data || !tt_mem_readable(prov_data, sizeof(DWORD))) return E_INVALIDARG_;
     return S_OK;
 }
-namespace tt_urlmon_proto {
-class StdProtocolObj final : public tt::AggCom<StdProtocolObj, IInternetProtocolEx_um> {
-public:
-    HRESULT inner_qi(const GUID &iid, void **out)
-    {
-        return qi(iid, out, { &IID_IInternetProtocolRoot_um, &IID_IInternetProtocol_um, &IID_IInternetProtocolEx_um });
-    }
-    HRESULT WINAPI Start(const WCHAR *, IInternetProtocolSink_um *, IInternetBindInfo_um *, DWORD, ULONG_PTR) override { return E_NOTIMPL; }
-    HRESULT WINAPI Continue(PROTOCOLDATA_um *) override { return E_NOTIMPL; }
-    HRESULT WINAPI Abort(HRESULT, DWORD) override { return E_NOTIMPL; }
-    HRESULT WINAPI Terminate(DWORD) override { return S_OK; }
-    HRESULT WINAPI Suspend() override { return E_NOTIMPL; }
-    HRESULT WINAPI Resume() override { return E_NOTIMPL; }
-    HRESULT WINAPI Read(void *, ULONG, ULONG *pcbRead) override { if (pcbRead) *pcbRead = 0; return S_FALSE; }
-    HRESULT WINAPI Seek(int64_t, DWORD, uint64_t *) override { return E_FAIL; }
-    HRESULT WINAPI LockRequest(DWORD) override { return S_OK; }
-    HRESULT WINAPI UnlockRequest() override { return S_OK; }
-    HRESULT WINAPI StartEx(void *, IInternetProtocolSink_um *, IInternetBindInfo_um *, DWORD, ULONG_PTR) override { return E_NOTIMPL; }
-};
-
-class StdProtocolFactory final : public tt::Com<StdProtocolFactory, IClassFactory_um> {
-public:
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
-    {
-        return qi(iid, out, { &IID_IClassFactory_um });
-    }
-    HRESULT WINAPI CreateInstance(tt::IUnknown *outer, const GUID &iid, void **out) override
-    {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        *out = nullptr;
-        if (outer && !(iid == IID_IUnknown)) return (HRESULT)0x80040110u /* CLASS_E_NOAGGREGATION */;
-        auto *p = new (std::nothrow) StdProtocolObj();
-        if (!p) return E_OUTOFMEMORY;
-        if (outer) {
-            p->set_outer(outer);
-            *out = p->inner_unknown();
-            return S_OK;
-        }
-        HRESULT hr = p->QueryInterface(iid, out);
-        p->Release();
-        return hr;
-    }
-    HRESULT WINAPI LockServer(BOOL) override { return S_OK; }
-};
-
-static HRESULT make_std_protocol_cf(const GUID &iid, void **out)
-{
-    auto *cf = new (std::nothrow) StdProtocolFactory();
-    if (!cf) return E_OUTOFMEMORY;
-    HRESULT hr = cf->QueryInterface(iid, out);
-    cf->Release();
-    return hr;
-}
-
-static bool is_std_protocol_clsid(const GUID &c)
-{
-    return c == CLSID_HttpProtocol_um || c == CLSID_FtpProtocol_um || c == CLSID_HttpsProtocol_um ||
-           c == CLSID_MkProtocol_um || c == CLSID_FileProtocol_um;
-}
-} // namespace tt_urlmon_proto
-
-extern void tt_com_register_class_object(const GUID *clsid, tt_com_factory get_obj);
-__attribute__((constructor)) static void reg_urlmon_protocol_factories(void)
-{
-    tt_com_register_class_object(&CLSID_HttpProtocol_um, tt_urlmon_proto::make_std_protocol_cf);
-    tt_com_register_class_object(&CLSID_FtpProtocol_um, tt_urlmon_proto::make_std_protocol_cf);
-    tt_com_register_class_object(&CLSID_HttpsProtocol_um, tt_urlmon_proto::make_std_protocol_cf);
-    tt_com_register_class_object(&CLSID_MkProtocol_um, tt_urlmon_proto::make_std_protocol_cf);
-    tt_com_register_class_object(&CLSID_FileProtocol_um, tt_urlmon_proto::make_std_protocol_cf);
-}
-
+extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
 static WINAPI HRESULT tt_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
@@ -9235,8 +9157,8 @@ static WINAPI HRESULT tt_DllGetClassObject(const GUID *clsid, const GUID *iid, v
     *out = nullptr;
     if (!clsid || !iid || !tt_mem_readable(clsid, sizeof *clsid) || !tt_mem_readable(iid, sizeof *iid))
         return E_INVALIDARG_;
-    if (tt_urlmon_proto::is_std_protocol_clsid(*clsid)) return tt_urlmon_proto::make_std_protocol_cf(*iid, out);
-    return (HRESULT)0x80040111u /* CLASS_E_CLASSNOTAVAILABLE */;
+    HRESULT hr = tt_com_builtin_class_object(*clsid, *iid, out);
+    return hr == (HRESULT)0x80040154u /* REGDB_E_CLASSNOTREG */ ? (HRESULT)0x80040111u /* CLASS_E_CLASSNOTAVAILABLE */ : hr;
 }
 static WINAPI HRESULT tt_DllRegisterServer(void) { return S_OK; }
 static WINAPI HRESULT tt_DllRegisterServerEx(void) { return S_OK; }

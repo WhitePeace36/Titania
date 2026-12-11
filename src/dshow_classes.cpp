@@ -6482,13 +6482,17 @@ public:
             ALLOCATOR_PROPERTIES bp{}, act{};
             pthread_mutex_lock(&owner_->lock_);
             bp = props_;
-            committed_ = true;
             pthread_mutex_unlock(&owner_->lock_);
             if (bp.cBuffers < 8) bp.cBuffers = 8;
             if (bp.cbBuffer < 10000) bp.cbBuffer = 10000;
             a->SetProperties(&bp, &act);
             hr = a->Commit();
             a->Release();
+            if (hr >= 0) {
+                pthread_mutex_lock(&owner_->lock_);
+                committed_ = true;
+                pthread_mutex_unlock(&owner_->lock_);
+            }
             return hr;
         }
         HRESULT WINAPI Decommit() override
