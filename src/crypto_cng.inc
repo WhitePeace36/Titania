@@ -478,7 +478,8 @@ static NTSTATUS_ open_alg(void **out, const WCHAR *id, const WCHAR *impl, ULONG 
     if (!id) return ST_INVALID_PARAMETER;
     /* the primitive provider is the only one: "Microsoft Primitive Provider" (or NULL) */
     if (impl && *impl && !wieq(impl, "Microsoft Primitive Provider")) return ST_NOT_FOUND;
-    /* other flags (BCRYPT_PROV_DISPATCH, BCRYPT_MULTI_FLAG, ...) are accepted and have no effect here */
+    if (flags & ~(0x1u | 0x8u | 0x20u | 0x40u)) return ST_INVALID_PARAMETER;
+    /* other supported flags (BCRYPT_PROV_DISPATCH, BCRYPT_MULTI_FLAG) have no effect here */
     std::string n = wstr8(id);
     /* names are matched exactly as Windows does (case-insensitive is not documented, but apps rely on
      * the canonical spelling; the old code upper-cased) */

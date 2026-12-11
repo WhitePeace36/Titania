@@ -229,7 +229,7 @@ static void test_handles(void)
     NCRYPT_PROV_HANDLE prov = open_prov(), p2 = 0;
     NCRYPT_KEY_HANDLE key = 0;
     BYTE hash[32] = { 2 }, sig[64]; DWORD n;
-    CHECKST(NCryptOpenStorageProvider(NULL, NULL, 0), RPC_NULL_REF);
+    CHECKST(NCryptOpenStorageProvider(NULL, NULL, 0), NTE_INVALID_PARAMETER);
     CHECKST(NCryptOpenStorageProvider(&p2, MS_PLATFORM_CRYPTO_PROVIDER, 0), NTE_DEVICE_NOT_FOUND);
     CHECK(!p2);
     CHECKST(NCryptOpenStorageProvider(&p2, L"microsoft software key storage provider", 0), 0);   /* case-insensitive */

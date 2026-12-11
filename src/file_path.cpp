@@ -149,6 +149,7 @@ static int device_attrs(const char *wpath)
 }
 static WINAPI DWORD u8_GetFileAttributes(LPCSTR p)
 {
+    if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_FILE_ATTRIBUTES; }
     if (int k = device_attrs(p)) return k == TT_PATH_DEVICE ? FILE_ATTRIBUTE_ARCHIVE : INVALID_FILE_ATTRIBUTES;
     char *u = tt_win_to_unix(p);
     struct stat st; DWORD rp;
@@ -157,7 +158,11 @@ static WINAPI DWORD u8_GetFileAttributes(LPCSTR p)
     free(u);
     return a;
 }
-static WINAPI DWORD tt_GetFileAttributesW(LPCWSTR p) { char *a = tt_w2u(p, -1); DWORD r = u8_GetFileAttributes(a); free(a); return r; }
+static WINAPI DWORD tt_GetFileAttributesW(LPCWSTR p)
+{
+    if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_FILE_ATTRIBUTES; }
+    char *a = tt_w2u(p, -1); DWORD r = u8_GetFileAttributes(a); free(a); return r;
+}
 /* READONLY: the write bits of files (directories keep it as an attribute, as Windows only shows it);
  * HIDDEN, SYSTEM, ARCHIVE, ...: user.DOSATTRIB. FILE_ATTRIBUTE_NORMAL clears everything. */
 static WINAPI BOOL u8_SetFileAttributes(LPCSTR p, DWORD a)
@@ -433,7 +438,7 @@ static WINAPI BOOL u8_SetCurrentDirectory(LPCSTR p)
     if (!TT_64) full_path(p, full, sizeof full);
     char *u = tt_win_to_unix(TT_64 || !full[0] ? p : full);
     BOOL r = u && chdir(u) == 0;
-    if (!r) tt_set_last_error(!u ? ERROR_PATH_NOT_FOUND : errno == ENOENT ? tt_path_error(u, errno) : tt_errno_to_win(errno));
+    if (!r) tt_set_last_error(!u ? ERROR_PATH_NOT_FOUND : errno == ENOTDIR ? 267 /* ERROR_DIRECTORY */ : errno == ENOENT ? tt_path_error(u, errno) : tt_errno_to_win(errno));
     free(u);
     if (r && !TT_64 && full[0] && full[1] == ':') {
         size_t l = strlen(full);
@@ -1229,6 +1234,7 @@ static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
 static WINAPI HANDLE tt_FindFirstFileW(LPCWSTR pat, WIN32_FIND_DATAW *fd)
 {
     if (!fd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (!pat || !*pat) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
     tt::U8 u8pat(pat);
     char name[NAME_MAX + 1]; struct stat st;
     bool dev;

@@ -2448,7 +2448,8 @@ static WINAPI ULONG tt_NtUserGetAtomName(WORD atom, UNICODE_STRING *name)
     UNICODE_STRING u{};
     if (!name || !w32_read_val(name, &u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (u.MaximumLength < sizeof(WCHAR)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    if (!atom || atom == 0xC000u) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (!atom) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (atom == 0xC000u) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     WCHAR tmp[256];
     size_t n = 0;
     bool found = false;

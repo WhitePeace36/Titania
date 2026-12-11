@@ -102,7 +102,7 @@ void tt_user32::OffsetRect_(RECT *r, int dx, int dy) { r->left += dx; r->right +
 static WINAPI BOOL tt_GetWindowRect(HWND h, RECT *r)
 {
     if (!r || !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(r ? ERROR_NOACCESS_ : ERROR_INVALID_PARAMETER); return FALSE; }
-    if (h == tt_GetDesktopWindow() || !h) { *r = monitor_rect(0); return TRUE; }
+    if (h == tt_GetDesktopWindow()) { *r = monitor_rect(0); return TRUE; }
     tt_window *w = tt_window_get(h); tt_xwin_info xi;
     if (!w) { if (foreign(h, &xi)) { *r = xi.window; return TRUE; } tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     *r = w->rect;
@@ -113,7 +113,7 @@ static WINAPI BOOL tt_GetWindowRect(HWND h, RECT *r)
 static WINAPI BOOL tt_GetClientRect(HWND h, RECT *r)
 {
     if (!r || !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(r ? ERROR_NOACCESS_ : ERROR_INVALID_PARAMETER); return FALSE; }
-    if (h == tt_GetDesktopWindow() || !h) { RECT m = monitor_rect(0); *r = (RECT){ 0, 0, m.right - m.left, m.bottom - m.top }; return TRUE; }
+    if (h == tt_GetDesktopWindow()) { RECT m = monitor_rect(0); *r = (RECT){ 0, 0, m.right - m.left, m.bottom - m.top }; return TRUE; }
     tt_window *w = tt_window_get(h); tt_xwin_info xi;
     if (!w) {
         if (foreign(h, &xi)) { *r = (RECT){ 0, 0, xi.client.right - xi.client.left, xi.client.bottom - xi.client.top }; return TRUE; }

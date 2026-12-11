@@ -130,6 +130,7 @@ static bool free_datafile(HMODULE h)
 }
 static WINAPI HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags) { (void)f;
     TT_TRACE("LoadLibraryEx(%s, %#x)\n", name ? name : "(null)", flags);
+    if (name && !*name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     if (name && (flags & 0x62 /* AS_DATAFILE(_EXCLUSIVE), AS_IMAGE_RESOURCE */)) return load_datafile(name, flags);
     /* the search (see load_flags). As Windows (Wine's kernel32 module tests, which pass there): ALTERED with a
      * LOAD_LIBRARY_SEARCH_* flag, and DLL_LOAD_DIR with a relative name ("x.dll", "foo\x.dll", "C:x.dll"), are
@@ -1108,7 +1109,7 @@ static WINAPI DWORD tt_GetModuleFileNameW(HMODULE h, LPWSTR buf, DWORD size)
     if (!path) { tt_set_last_error(ERROR_MOD_NOT_FOUND); return 0; }
     size_t n = tt_wcslen(path);
     DWORD r = (DWORD)n;
-    if (!size) r = 0;
+    if (!size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); r = 0; }
     else if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); r = 0; }
     else if (n >= size) { memcpy(buf, path, (size - 1) * 2); buf[size - 1] = 0; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); r = size; }
     else memcpy(buf, path, (n + 1) * 2);

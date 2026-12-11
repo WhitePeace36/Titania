@@ -888,7 +888,12 @@ static WINAPI BOOL tt_ShowWindowAsync(HWND h, int cmd)
 /* another process's window (xwindow.cpp): what its owner says about it */
 bool tt_user32::foreign(HWND h, tt_xwin_info *i) { return !tt_window_get(h) && tt_xwin_query(h, i); }
 static WINAPI BOOL tt_IsWindow(HWND h) { return tt_window_get(h) != NULL || tt_xwin_owner(h, NULL) != 0; }
-static WINAPI BOOL tt_IsWindowVisible(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.visible; return shown_on_screen(w); }
+static WINAPI BOOL tt_IsWindowVisible(HWND h)
+{
+    tt_window *w = tt_window_get(h); tt_xwin_info xi;
+    if (!w) { if (foreign(h, &xi)) return xi.visible; tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
+    return shown_on_screen(w);
+}
 static WINAPI BOOL tt_IsWindowEnabled(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.enabled; return w->enabled; }
 /* EnableWindow: a window being disabled gets WM_CANCELMODE, and WM_ENABLE follows when the state
  * changes (controls repaint in their disabled look on it: check boxes kept their enabled glyph) */
@@ -945,7 +950,7 @@ static WINAPI HWND tt_GetParent(HWND h)
     DWORD style; HWND parent, owner;
     if (w) { style = w->style; parent = w->parent; owner = w->owner; }
     else if (foreign(h, &xi)) { style = xi.style; parent = (HWND)(uintptr_t)xi.parent; owner = (HWND)(uintptr_t)xi.owner; }
-    else return NULL;
+    else { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return NULL; }
     /* Windows: a popup's owner, a child's parent (the desktop for a top-level window styled WS_CHILD),
      * nothing for an overlapped window, owned or not (bug: the owner of any owned window; a window of
      * another process still went by "parent, else owner", review F5) */

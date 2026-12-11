@@ -447,8 +447,7 @@ bool ncrypt_store_pkey(const WCHAR *provider, const WCHAR *name, EVP_PKEY *pk, b
 
 static WINAPI LONG tt_NCryptOpenStorageProvider(ULONG_PTR *out, const WCHAR *name, DWORD flags)
 {
-    if (!out) return RPC_NULL_REF;
-    if (!tt_mem_writable(out, sizeof(ULONG_PTR))) return NTE_INVALID_PARAMETER__;
+    if (!out || !tt_mem_writable(out, sizeof(ULONG_PTR))) return NTE_INVALID_PARAMETER__;
     ULONG_PTR z = 0; memcpy(out, &z, sizeof z);
     if (flags & ~NCRYPT_SILENT) return NTE_BAD_FLAGS__;
     std::string n = KSP;
@@ -462,8 +461,11 @@ static WINAPI LONG tt_NCryptOpenStorageProvider(ULONG_PTR *out, const WCHAR *nam
         }
     }
     if (strcasecmp(n.c_str(), KSP)) {
-        if (tt_debug) TT_TRACE("NCryptOpenStorageProvider(%s): no such device\n", n.c_str());
-        return NTE_DEVICE_NOT_FOUND__;   /* Microsoft Platform Crypto Provider (TPM), smart cards */
+        if (tt_debug) TT_TRACE("NCryptOpenStorageProvider(%s): not found\n", n.c_str());
+        if (!strcasecmp(n.c_str(), "Microsoft Platform Crypto Provider") ||
+            !strcasecmp(n.c_str(), "Microsoft Smart Card Key Storage Provider"))
+            return NTE_DEVICE_NOT_FOUND__;
+        return (LONG)0xC0000225 /* STATUS_NOT_FOUND */;
     }
     ULONG_PTR pv = (ULONG_PTR)nc_prov_new();
     memcpy(out, &pv, sizeof pv);

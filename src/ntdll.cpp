@@ -139,6 +139,7 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa, std::u16string &out)
     }
     /* NT object namespace resolution: \??\, \DosDevices\, \GLOBAL??\ (including the \GLOBAL??\GLOBALROOT -> \
      * symlink), \SystemRoot -> C:\windows, and \Device\HarddiskVolumeN -> <drive>:\... */
+    if (!n.empty() && n[0] != u'\\') return (NTSTATUS_)0xC000003B /* STATUS_OBJECT_PATH_SYNTAX_BAD */;
     bool had_nt_prefix = false, resolved = false;
     for (int depth = 0; depth < 8; depth++) {
         bool stripped_dos = false;
@@ -564,6 +565,10 @@ static bool nt_probe_sd(const void *sd, NTSTATUS *st)
 }
 static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTES_ *oa, IOSB *io, LONGLONG *alloc, ULONG attrs, ULONG share, ULONG disp, ULONG opts, void *ea, ULONG ealen, bool is_open, bool probe_out = true)
 {
+    struct GleGuard {
+        DWORD saved = tt_get_last_error();
+        ~GleGuard() { tt_set_last_error(saved); }
+    } gle_guard;
     NTSTATUS pst = 0;
     if (probe_out) {
         if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return (NTSTATUS_)pst;

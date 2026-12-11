@@ -539,12 +539,14 @@ static WINAPI ATOM tt_RegisterClassExW(const WNDCLASSEXW *wc)
 {
     if (!wc || !tt_mem_readable(wc, sizeof *wc)) { tt_set_last_error(wc ? 998 : ERROR_INVALID_PARAMETER); return 0; }
     WNDCLASSEXW local; memcpy(&local, wc, sizeof local);
+    if (local.cbSize != sizeof(WNDCLASSEXW)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     return register_class(&local, true);
 }
 static WINAPI ATOM tt_RegisterClassExA(const WNDCLASSEXW *wc)
 {
     if (!wc || !tt_mem_readable(wc, sizeof *wc)) { tt_set_last_error(wc ? 998 : ERROR_INVALID_PARAMETER); return 0; }
     WNDCLASSEXW local; memcpy(&local, wc, sizeof local);
+    if (local.cbSize != sizeof(WNDCLASSEXW)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     return register_class(&local, false);
 }
 static WINAPI ATOM tt_RegisterClassW(const WNDCLASSW *w)

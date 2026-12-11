@@ -455,7 +455,7 @@ static void fix_isotropic(gdi_dc *dc)
     if (fabs(xr) < fabs(yr)) s.vp_ext.cy = (LONG)rnd(s.wnd_ext.cy * fabs(xr) * (yr < 0 ? -1 : 1));
     else s.vp_ext.cx = (LONG)rnd(s.wnd_ext.cx * fabs(yr) * (xr < 0 ? -1 : 1));
 }
-static WINAPI int tt_GetMapMode(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? dc->s.mapmode : 0; }
+static WINAPI int tt_GetMapMode(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; } return dc->s.mapmode; }
 static WINAPI int tt_SetMapMode(HDC h, int m)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);

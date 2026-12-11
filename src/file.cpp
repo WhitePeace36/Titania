@@ -482,11 +482,31 @@ HANDLE tt_file_open_unix_id(const char *up, dev_t dev, ino_t ino, DWORD acc, DWO
     if (sa && tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
     return h;
 }
-static WINAPI HANDLE tt_CreateFileA(LPCSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t) { (void)t; return create_file_sa(tt::AU(n, tt_file_cp()), a, s, sa, d, f); }
-static WINAPI HANDLE tt_CreateFileW(LPCWSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t) { (void)t; bool strict_trunc = !tt_code_is_titania(__builtin_return_address(0)); char *p = tt_w2u(n, -1); HANDLE h = create_file_sa(p, a, s, sa, d, f, strict_trunc); free(p); return h; }
+static WINAPI HANDLE tt_CreateFileA(LPCSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t)
+{
+    (void)t;
+    if (!n || !*n) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    return create_file_sa(tt::AU(n, tt_file_cp()), a, s, sa, d, f);
+}
+static WINAPI HANDLE tt_CreateFileW(LPCWSTR n, DWORD a, DWORD s, void *sa, DWORD d, DWORD f, HANDLE t)
+{
+    (void)t;
+    if (!n || !*n) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    bool strict_trunc = !tt_code_is_titania(__builtin_return_address(0));
+    char *p = tt_w2u(n, -1);
+    HANDLE h = create_file_sa(p, a, s, sa, d, f, strict_trunc);
+    free(p);
+    return h;
+}
 typedef struct { DWORD dwSize, dwFileAttributes, dwFileFlags, dwSecurityQosFlags; void *lpSecurityAttributes; HANDLE hTemplateFile; } CREATEFILE2_EXTENDED_PARAMETERS;
 static WINAPI HANDLE tt_CreateFile2(LPCWSTR n, DWORD a, DWORD s, DWORD d, CREATEFILE2_EXTENDED_PARAMETERS *ep)
-{ char *p = tt_w2u(n, -1); HANDLE h = create_file_sa(p, a, s, ep ? ep->lpSecurityAttributes : NULL, d, ep ? ep->dwFileFlags : 0); free(p); return h; }
+{
+    if (!n || !*n) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    char *p = tt_w2u(n, -1);
+    HANDLE h = create_file_sa(p, a, s, ep ? ep->lpSecurityAttributes : NULL, d, ep ? ep->dwFileFlags : 0);
+    free(p);
+    return h;
+}
 
 
 /* file object for a handle; sets ERROR_INVALID_HANDLE when there is none */
@@ -1329,6 +1349,7 @@ static WINAPI BOOL tt_SetEndOfFile(HANDLE h)
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     if (fd < 0) return FALSE;
+    if ((fcntl(fd, F_GETFL) & O_ACCMODE) == O_RDONLY) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     off_t pos = lseek(fd, 0, SEEK_CUR);
     if (pos < 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
     struct stat st;
