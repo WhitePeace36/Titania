@@ -65,7 +65,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     /* core */
     { "kernel32", "kernel32" }, { "kernelbase", "kernel32" }, { "ntdll", "kernel32" }, { "advapi32", "kernel32" }, { "sechost", "kernel32" },
     { "synchronization", "kernel32" }, { "powrprof", "powrprof" }, { "version", "version" }, { "psapi", "psapi" },
-    { "userenv", "userenv" }, { "pdh", "pdh" }, { "loadperf", "loadperf" }, { "wmi", "wmi" }, { "tdh", "tdh" }, { "fltlib", "fltlib" }, { "cfgmgr32", "cfgmgr32" }, { "netapi32", "netapi32" },
+    { "userenv", "userenv" }, { "profapi", "profapi" }, { "pdh", "pdh" }, { "loadperf", "loadperf" }, { "wmi", "wmi" }, { "tdh", "tdh" }, { "fltlib", "fltlib" }, { "cfgmgr32", "cfgmgr32" }, { "netapi32", "netapi32" },
     { "winsta", "winsta" }, { "vssapi", "vssapi" }, { "tbs", "tbs" }, { "virtdisk", "virtdisk" }, { "cldapi", "cldapi" }, { "vdmdbg", "vdmdbg" }, { "srclient", "srclient" }, { "wofutil", "wofutil" },
     { "atl", "atl" }, { "atlthunk", "atlthunk" },
     { "dsrole", "kernel32" }, { "netutils", "netutils" }, { "wkscli", "wkscli" }, { "srvcli", "srvcli" }, { "logoncli", "logoncli" }, { "samcli", "samcli" },
@@ -81,7 +81,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     /* C runtime */
     { "msvcrt", "msvcrt" }, { "crtdll", "msvcrt" }, { "msvcirt", "msvcirt" },
     /* windowing, shell, COM */
-    { "user32", "user32" }, { "gdi32", "gdi32" }, { "win32u", "win32u" }, { "imm32", "imm32" }, { "msctf", "msctf" }, { "dwmapi", "dwmapi" }, { "uxtheme", "uxtheme" },
+    { "user32", "user32" }, { "gdi32", "gdi32" }, { "gdi32full", "gdi32" }, { "win32u", "win32u" }, { "imm32", "imm32" }, { "msctf", "msctf" }, { "dwmapi", "dwmapi" }, { "uxtheme", "uxtheme" },
     { "shcore", "user32" }, { "shell32", "user32" }, { "shfolder", "user32" }, { "windows.storage", "windows.storage" }, { "combase", "user32" }, { "shlwapi", "user32" }, { "ole32", "user32" }, { "oleaut32", "user32" },
     { "olecli32", "olecli32" }, { "coml2", "coml2" }, { "olesvr32", "olesvr32" }, { "wintypes", "wintypes" }, { "olepro32", "olepro32" },
     { "iprop", "iprop" }, { "xolehlp", "xolehlp" }, { "actxprxy", "actxprxy" }, { "mtxdm", "mtxdm" }, { "rometadata", "rometadata" },

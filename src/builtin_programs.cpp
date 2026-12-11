@@ -94,13 +94,13 @@ bool is_kernel_stub_file(const char *file)
  * the stub DLLs: their images. Not the DirectX redistributable's xinput1_1-1_3 (an installer looks for them), not
  * winevulkan or the "winspool" alias. */
 const char *const image_dlls[] = {
-    "ntdll", "kernel32", "kernelbase", "advapi32", "sechost", "powrprof", "version", "psapi", "userenv", "pdh", "loadperf", "cfgmgr32", "netapi32", "dsrole", "netutils", "wkscli", "srvcli", "logoncli", "samcli",
+    "ntdll", "kernel32", "kernelbase", "advapi32", "sechost", "powrprof", "version", "psapi", "userenv", "profapi", "pdh", "loadperf", "cfgmgr32", "netapi32", "dsrole", "netutils", "wkscli", "srvcli", "logoncli", "samcli",
     "winsta", "vssapi", "tbs", "virtdisk", "cldapi", "vdmdbg", "srclient", "wofutil", "atl", "atlthunk",
     "mpr", "dnsapi", "wldap32", "wtsapi32", "ntmarta", "bcrypt", "bcryptprimitives", "ncrypt", "crypt32", "cryptsp", "cryptbase", "secur32", "credui", "cryptui", "cryptnet", "softpub", "cryptdlg", "cryptxml", "msasn1", "mssign32", "mssip32",
     "dhcpcsvc", "dhcpcsvc6", "dxva2", "esent", "wevtapi", "wmi", "tdh", "fltlib", "sspicli", "security", "schannel", "ktmw32", "mscms", "wintrust", "winscard",
     "authz", "ntdsapi", "davclnt", "scardsvr", "scarddlg", "dhcpsapi", "kerberos", "msv1_0",
     "slc", "sppc", "amsi", "wldp", "apphelp", "rsaenh", "rsabase", "dssenh",
-    "msvcrt", "crtdll", "msvcirt", "msvcrt40", "msvcrt20", "ucrtbase", "user32", "gdi32", "gdiplus", "win32u", "imm32", "msctf", "dwmapi", "uxtheme", "shcore", "shell32", "shfolder", "windows.storage", "combase", "shlwapi", "ole32",
+    "msvcrt", "crtdll", "msvcirt", "msvcrt40", "msvcrt20", "ucrtbase", "user32", "gdi32", "gdi32full", "gdiplus", "win32u", "imm32", "msctf", "dwmapi", "uxtheme", "shcore", "shell32", "shfolder", "windows.storage", "combase", "shlwapi", "ole32",
     "oleaut32", "olecli32", "coml2", "olesvr32", "wintypes", "olepro32", "iprop", "xolehlp", "actxprxy", "mtxdm", "rometadata",
     "comctl32", "comdlg32", "oledlg", "msimg32", "usp10", "propsys", "mfplat", "mfreadwrite", "wmvcore", "wmasf", "mf", "evr",
     "mfmediaengine", "mfplay", "mfsrcsnk", "mfasfsrcsnk", "mfmp4srcsnk", "mfh264enc", "msmpeg2vdec", "mp3dmod", "rtworkq", "winspool.drv", "spoolss", "localspl", "winprint", "localui", "printui", "prntvpt", "t2embed", "fontsub", "fntcache", "wing32", "dciman32", "compstui", "magnification", "icmui", "dwrite", "d2d1", "dcomp", "windowscodecs", "windowscodecsext", "shdocvw", "uiautomationcore", "ninput", "oleacc", "coremessaging", "twinapi.appcore", "setupapi", "updspapi",
