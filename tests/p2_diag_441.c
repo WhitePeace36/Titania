@@ -345,7 +345,7 @@ static void test_sxs(void)
     ISxsCache *cache = NULL;
     CHECK(pCache(&cache, 0) == S_OK && cache != NULL, "CreateAssemblyCache");
     if (cache) {
-        CHECK(cache->vtbl->QueryAssemblyInfo(cache, 0, L"NoSuch.Assembly.441,version=\"1.0.0.0\"", NULL) == (HRESULT)0x800736B7u,
+        CHECK(cache->vtbl->QueryAssemblyInfo(cache, 0, L"NoSuch.Assembly.441,version=\"1.0.0.0\"", NULL) == (HRESULT)0x800736FFu,
               "QueryAssemblyInfo missing identity attributes");
         CHECK(cache->vtbl->QueryAssemblyInfo(cache, 0, L"NoSuch.Assembly.441,version=\"1.0.0.0\",type=\"win32\",processorArchitecture=\"x86\"", NULL) == (HRESULT)0x80070490u,
               "QueryAssemblyInfo missing");

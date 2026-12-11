@@ -631,7 +631,7 @@ static void test_atl_and_thunk(void)
     /* Test AtlModuleInit / AddTermFunc / CreateWndData / RegisterWndClassInfoW / CreateTargetDC / Term */
     BYTE mod_buf[256];
     memset(mod_buf, 0, sizeof(mod_buf));
-    *(UINT *)mod_buf = sizeof(mod_buf);
+    *(UINT *)mod_buf = (UINT)(sizeof(void *) == 8 ? 248 : 132);
     typedef HRESULT (WINAPI *pModInit)(void *, void *, HINSTANCE);
     typedef HRESULT (WINAPI *pModTerm)(void *);
     typedef HRESULT (WINAPI *pAddTerm)(void *, void (WINAPI *)(DWORD_PTR), DWORD_PTR);

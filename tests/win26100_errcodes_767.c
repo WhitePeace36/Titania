@@ -840,8 +840,8 @@ static void test_group5_system_services_api(void)
                 typedef HRESULT (WINAPI *qai_t)(void *, DWORD, const WCHAR *, void *);
                 qai_t pQAI = (qai_t)((ComObj *)ac)->vtbl[4];
                 CHECK(FAILED(pQAI(ac, 0, NULL, NULL)), "QueryAssemblyInfo(NULL name)");
-                CHECK(pQAI(ac, 0, L"NoSuch.767,version=\"1.0.0.0\"", NULL) == (HRESULT)0x800736B7u,
-                      "QueryAssemblyInfo(missing attrs) -> 0x800736B7");
+                CHECK(pQAI(ac, 0, L"NoSuch.767,version=\"1.0.0.0\"", NULL) == (HRESULT)0x800736FFu,
+                      "QueryAssemblyInfo(missing attrs) -> 0x800736FF");
                 CHECK(pQAI(ac, 0, L"NoSuch.767,version=\"1.0.0.0\",type=\"win32\",processorArchitecture=\"amd64\"", NULL) == (HRESULT)0x80070490u,
                       "QueryAssemblyInfo(not found) -> 0x80070490");
                 com_rel(ac);

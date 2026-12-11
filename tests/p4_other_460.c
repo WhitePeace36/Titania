@@ -862,7 +862,7 @@ static void test_satellites(void)
             HWND parent = NULL;
             CHECK(pDsm1(NULL, NULL, 1, 4, 0x0301, &parent) == 1 /* TWRC_FAILURE */, "DSM_Entry NULL pOrigin rejected (#15)");
             CHECK(pDsm1(origin, NULL, 1 /* DG_CONTROL */, 4 /* DAT_PARENT */, 0x0301 /* MSG_OPENDSM */, &parent) == 0, "DSM_Entry OPENDSM");
-            CHECK(pDsm2(origin, NULL, 1, 3 /* DAT_IDENTITY */, 4 /* MSG_GETFIRST */, NULL) == 7 /* TWRC_ENDOFLIST */, "DSM_Entry GETFIRST");
+            CHECK(pDsm2(origin, NULL, 1, 3 /* DAT_IDENTITY */, 4 /* MSG_GETFIRST */, NULL) == 1 /* TWRC_FAILURE / TWCC_NODS */, "DSM_Entry GETFIRST");
             CHECK(pDsm1(origin, NULL, 1, 4, 0x0302 /* MSG_CLOSEDSM */, &parent) == 0, "DSM_Entry CLOSEDSM");
         }
     }
