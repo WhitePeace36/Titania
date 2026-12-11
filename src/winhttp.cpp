@@ -2397,26 +2397,48 @@ static WINAPI BOOL tt_WinHttpTimeToSystemTime(const WCHAR *s, tt_systemtime *st)
 namespace {
 struct WinHttpExtHeader_ { const void *name; const void *value; };
 struct WinHttpConnProxyInfo_ {
-    DWORD version, flags, access_type;
+    DWORD version;
+    WCHAR *friendly_name;
+    DWORD flags;
+    DWORD sw; /* 1=CONFIG, 2=SCRIPT, 3=WPAD */
+    union {
+        struct {
+            WCHAR *server;
+            WCHAR *user;
+            WCHAR *pass;
+            WCHAR *excep;
+            WCHAR *extra;
+            WORD port;
+        } config;
+        struct {
+            WCHAR *script;
+            WCHAR *user;
+            WCHAR *pass;
+        } script;
+    };
+};
+struct WinHttpConnName_ { WCHAR wszName[65]; };
+struct WinHttpConnNameList_ { DWORD count; WinHttpConnName_ *names; };
+struct WinHttpConnProxyElement_ { DWORD type; WinHttpConnProxyInfo_ info; };
+struct WinHttpConnProxyList_ { DWORD count; WinHttpConnProxyElement_ *proxies; };
+struct alignas(8) WinHttpProxySettingsEx_ {
+    alignas(8) uint64_t generation_id;
+    alignas(8) uint64_t flags;
+    WCHAR *pac_url;
     WCHAR *proxy;
-    WCHAR *bypass;
-    WCHAR *autoconfig_url;
+    WCHAR *secure_proxy;
+    DWORD bypass_count;
+    WCHAR **bypasses;
+    DWORD if_index;
+    WCHAR *conn_name;
 };
-struct WinHttpConnNameList_ { DWORD count; WCHAR **names; };
-struct WinHttpConnProxyList_ { DWORD count; WinHttpConnProxyInfo_ *proxies; };
-struct WinHttpProxySettingsEx_ {
-    DWORD struct_size, flags, cur_version, auto_disc_flags, reload_delay_mins, detected_ip_count;
-    DWORD *detected_ips;
-    DWORD network_keys_count;
-    void *network_keys;
-    WCHAR *conn_name, *proxy, *bypass, *pac_url, *pac_url2, *lkg_pac_url;
-    uint64_t last_detect_ft;
-};
+static_assert(sizeof(WinHttpProxySettingsEx_) == (TT_64 ? 72 : 48), "WINHTTP_PROXY_SETTINGS_EX size");
 struct WinHttpQueryConnGroupResult_ { DWORD count; void *groups; };
 
 struct ConnProxyStore {
-    DWORD flags = 1u /* PROXY_TYPE_DIRECT */, access_type = 1u;
-    std::string proxy, bypass, pac_url;
+    DWORD type = 0, flags = 0, sw = 1;
+    WORD port = 0;
+    std::string friendly, server, user, pass, excep, extra, script;
 };
 struct ConnPolicyStore {
     std::vector<std::string> entries;
@@ -2501,17 +2523,19 @@ static WINAPI DWORD tt_WinHttpQueryHeadersEx(void *req, DWORD level, uint64_t fl
     const WCHAR *wname = nullptr;
     std::u16string name_u16;
     if (hdr_name) {
-        if (!tt_mem_readable(hdr_name, sizeof(WinHttpExtHeader_))) return ERROR_INVALID_PARAMETER;
-        const WinHttpExtHeader_ *hn = (const WinHttpExtHeader_ *)hdr_name;
-        if (hn->name) {
-            if (flags & 1u) {
+        if (!tt_mem_readable(hdr_name, sizeof(void *))) return ERROR_INVALID_PARAMETER;
+        const void *p = nullptr;
+        memcpy(&p, hdr_name, sizeof p);
+        if (p) {
+            bool wire_ansi = (level & 0x01000000u /* WINHTTP_QUERY_FLAG_WIRE_ENCODING */) != 0;
+            if (!wire_ansi) {
                 size_t nl = 0;
-                if (!tt_safe_cwcsnlen((const WCHAR *)hn->name, 4096, &nl)) return ERROR_INVALID_PARAMETER;
-                name_u16.assign((const char16_t *)hn->name, nl);
+                if (!tt_safe_cwcsnlen((const WCHAR *)p, 4096, &nl)) return ERROR_INVALID_PARAMETER;
+                name_u16.assign((const char16_t *)p, nl);
             } else {
                 size_t nl = 0;
-                if (!tt_safe_cstrnlen((const char *)hn->name, 4096, &nl)) return ERROR_INVALID_PARAMETER;
-                std::string s((const char *)hn->name, nl);
+                if (!tt_safe_cstrnlen((const char *)p, 4096, &nl)) return ERROR_INVALID_PARAMETER;
+                std::string s((const char *)p, nl);
                 tt::U16 w(s.c_str());
                 name_u16.assign((const char16_t *)w.c_str());
             }
@@ -2555,7 +2579,10 @@ static WINAPI DWORD tt_WinHttpProtocolSend(void *s, uint64_t flags, void *buf, D
     if (!h) return err;
     ws_use use(h.get());
     if (!use.ok || !use.w || !use.w->conn) return 6 /* ERROR_INVALID_HANDLE */;
-    return tt_ws_send_all(use.w->conn, buf, len) ? 0 : ERROR_WINHTTP(30);
+    pthread_mutex_lock(&use.w->send_mu);
+    bool ok = tt_ws_send_all(use.w->conn, buf, len);
+    pthread_mutex_unlock(&use.w->send_mu);
+    return ok ? 0 : ERROR_WINHTTP(30);
 }
 static WINAPI DWORD tt_WinHttpProtocolReceive(void *s, uint64_t flags, void *buf, DWORD len, DWORD *got)
 {
@@ -2585,16 +2612,26 @@ static WINAPI DWORD tt_WinHttpGetTunnelSocket(void *req, uintptr_t *out_sock, BY
 }
 
 /* Connection-scoped proxy & policy management */
-static WINAPI DWORD tt_WinHttpConnectionSetProxyInfo(const WCHAR *conn, const WinHttpConnProxyInfo_ *info)
+static WINAPI DWORD tt_WinHttpConnectionSetProxyInfo(const WCHAR *conn, DWORD type, const WinHttpConnProxyInfo_ *info)
 {
     if (!info || !tt_mem_readable(info, sizeof *info)) return ERROR_INVALID_PARAMETER;
     std::string key;
     if (!safe_wstr_u8(conn, key, 260)) return ERROR_INVALID_PARAMETER;
     ConnProxyStore st;
-    st.flags = info->flags; st.access_type = info->access_type;
-    if (info->proxy && !safe_wstr_u8(info->proxy, st.proxy, 4096)) return ERROR_INVALID_PARAMETER;
-    if (info->bypass && !safe_wstr_u8(info->bypass, st.bypass, 4096)) return ERROR_INVALID_PARAMETER;
-    if (info->autoconfig_url && !safe_wstr_u8(info->autoconfig_url, st.pac_url, 4096)) return ERROR_INVALID_PARAMETER;
+    st.type = type; st.flags = info->flags; st.sw = info->sw;
+    if (info->friendly_name && !safe_wstr_u8(info->friendly_name, st.friendly, 1024)) return ERROR_INVALID_PARAMETER;
+    if (info->sw == 2u) {
+        if (info->script.script && !safe_wstr_u8(info->script.script, st.script, 4096)) return ERROR_INVALID_PARAMETER;
+        if (info->script.user && !safe_wstr_u8(info->script.user, st.user, 1024)) return ERROR_INVALID_PARAMETER;
+        if (info->script.pass && !safe_wstr_u8(info->script.pass, st.pass, 1024)) return ERROR_INVALID_PARAMETER;
+    } else {
+        st.port = info->config.port;
+        if (info->config.server && !safe_wstr_u8(info->config.server, st.server, 4096)) return ERROR_INVALID_PARAMETER;
+        if (info->config.user && !safe_wstr_u8(info->config.user, st.user, 1024)) return ERROR_INVALID_PARAMETER;
+        if (info->config.pass && !safe_wstr_u8(info->config.pass, st.pass, 1024)) return ERROR_INVALID_PARAMETER;
+        if (info->config.excep && !safe_wstr_u8(info->config.excep, st.excep, 4096)) return ERROR_INVALID_PARAMETER;
+        if (info->config.extra && !safe_wstr_u8(info->config.extra, st.extra, 4096)) return ERROR_INVALID_PARAMETER;
+    }
     pthread_mutex_lock(&g_wh_ext_mu);
     if (!g_conn_proxies) g_conn_proxies = new (std::nothrow) std::unordered_map<std::string, ConnProxyStore>;
     if (!g_conn_proxies) { pthread_mutex_unlock(&g_wh_ext_mu); return ERROR_NOT_ENOUGH_MEMORY; }
@@ -2602,8 +2639,9 @@ static WINAPI DWORD tt_WinHttpConnectionSetProxyInfo(const WCHAR *conn, const Wi
     pthread_mutex_unlock(&g_wh_ext_mu);
     return 0;
 }
-static WINAPI DWORD tt_WinHttpConnectionGetProxyInfo(const WCHAR *conn, WinHttpConnProxyInfo_ *info)
+static WINAPI DWORD tt_WinHttpConnectionGetProxyInfo(const WCHAR *conn, DWORD type, WinHttpConnProxyInfo_ *info)
 {
+    (void)type;
     if (!info || !tt_mem_writable(info, sizeof *info)) return ERROR_INVALID_PARAMETER;
     std::string key;
     if (!safe_wstr_u8(conn, key, 260)) return ERROR_INVALID_PARAMETER;
@@ -2617,14 +2655,25 @@ static WINAPI DWORD tt_WinHttpConnectionGetProxyInfo(const WCHAR *conn, WinHttpC
     pthread_mutex_unlock(&g_wh_ext_mu);
     memset(info, 0, sizeof *info);
     if (!found) return ERROR_FILE_NOT_FOUND;
-    info->version = 1; info->flags = snap.flags; info->access_type = snap.access_type;
-    if (!snap.proxy.empty()) info->proxy = wdup(snap.proxy);
-    if (!snap.bypass.empty()) info->bypass = wdup(snap.bypass);
-    if (!snap.pac_url.empty()) info->autoconfig_url = wdup(snap.pac_url);
+    info->version = 1; info->flags = snap.flags; info->sw = snap.sw;
+    if (!snap.friendly.empty()) info->friendly_name = wdup(snap.friendly);
+    if (snap.sw == 2u) {
+        if (!snap.script.empty()) info->script.script = wdup(snap.script);
+        if (!snap.user.empty()) info->script.user = wdup(snap.user);
+        if (!snap.pass.empty()) info->script.pass = wdup(snap.pass);
+    } else {
+        info->config.port = snap.port;
+        if (!snap.server.empty()) info->config.server = wdup(snap.server);
+        if (!snap.user.empty()) info->config.user = wdup(snap.user);
+        if (!snap.pass.empty()) info->config.pass = wdup(snap.pass);
+        if (!snap.excep.empty()) info->config.excep = wdup(snap.excep);
+        if (!snap.extra.empty()) info->config.extra = wdup(snap.extra);
+    }
     return 0;
 }
-static WINAPI DWORD tt_WinHttpConnectionDeleteProxyInfo(const WCHAR *conn)
+static WINAPI DWORD tt_WinHttpConnectionDeleteProxyInfo(const WCHAR *conn, DWORD type)
 {
+    (void)type;
     std::string key;
     if (!safe_wstr_u8(conn, key, 260)) return ERROR_INVALID_PARAMETER;
     pthread_mutex_lock(&g_wh_ext_mu);
@@ -2635,9 +2684,13 @@ static WINAPI DWORD tt_WinHttpConnectionDeleteProxyInfo(const WCHAR *conn)
 static WINAPI void tt_WinHttpConnectionFreeProxyInfo(WinHttpConnProxyInfo_ *info)
 {
     if (!info || !tt_mem_writable(info, sizeof *info)) return;
-    wh_local_free(info->proxy);
-    wh_local_free(info->bypass);
-    wh_local_free(info->autoconfig_url);
+    wh_local_free(info->friendly_name);
+    if (info->sw == 2u) {
+        wh_local_free(info->script.script); wh_local_free(info->script.user); wh_local_free(info->script.pass);
+    } else if (info->sw == 1u) {
+        wh_local_free(info->config.server); wh_local_free(info->config.user); wh_local_free(info->config.pass);
+        wh_local_free(info->config.excep); wh_local_free(info->config.extra);
+    }
     memset(info, 0, sizeof *info);
 }
 static WINAPI DWORD tt_WinHttpConnectionGetNameList(WinHttpConnNameList_ *list)
@@ -2649,9 +2702,14 @@ static WINAPI DWORD tt_WinHttpConnectionGetNameList(WinHttpConnNameList_ *list)
     pthread_mutex_unlock(&g_wh_ext_mu);
     list->count = 0; list->names = nullptr;
     if (keys.empty()) return 0;
-    WCHAR **arr = (WCHAR **)tt_local_alloc(keys.size() * sizeof(WCHAR *), true);
+    auto *arr = (WinHttpConnName_ *)tt_local_alloc(keys.size() * sizeof(WinHttpConnName_), true);
     if (!arr) return ERROR_NOT_ENOUGH_MEMORY;
-    for (size_t i = 0; i < keys.size(); i++) arr[i] = wdup(keys[i]);
+    for (size_t i = 0; i < keys.size(); i++) {
+        tt::U16 w(keys[i].c_str());
+        size_t n = std::min<size_t>(tt_wcslen(w.c_str()), 64);
+        memcpy(arr[i].wszName, w.c_str(), n * sizeof(WCHAR));
+        arr[i].wszName[n] = 0;
+    }
     list->count = (DWORD)keys.size();
     list->names = arr;
     return 0;
@@ -2659,12 +2717,7 @@ static WINAPI DWORD tt_WinHttpConnectionGetNameList(WinHttpConnNameList_ *list)
 static WINAPI void tt_WinHttpConnectionFreeNameList(WinHttpConnNameList_ *list)
 {
     if (!list || !tt_mem_writable(list, sizeof *list)) return;
-    if (list->names) {
-        size_t bytes = 0;
-        if (list->count && !__builtin_mul_overflow((size_t)list->count, sizeof(WCHAR *), &bytes) && tt_mem_readable(list->names, bytes))
-            for (DWORD i = 0; i < list->count; i++) wh_local_free(list->names[i]);
-        wh_local_free(list->names);
-    }
+    wh_local_free(list->names);
     list->count = 0; list->names = nullptr;
 }
 static WINAPI DWORD tt_WinHttpConnectionGetProxyList(const WCHAR *conn, WinHttpConnProxyList_ *list)
@@ -2672,11 +2725,11 @@ static WINAPI DWORD tt_WinHttpConnectionGetProxyList(const WCHAR *conn, WinHttpC
     if (!list || !tt_mem_writable(list, sizeof *list)) return ERROR_INVALID_PARAMETER;
     list->count = 0; list->proxies = nullptr;
     WinHttpConnProxyInfo_ single = {};
-    DWORD err = tt_WinHttpConnectionGetProxyInfo(conn, &single);
+    DWORD err = tt_WinHttpConnectionGetProxyInfo(conn, 0, &single);
     if (err) return err == ERROR_FILE_NOT_FOUND ? 0 : err;
-    auto *arr = (WinHttpConnProxyInfo_ *)tt_local_alloc(sizeof(WinHttpConnProxyInfo_), true);
+    auto *arr = (WinHttpConnProxyElement_ *)tt_local_alloc(sizeof(WinHttpConnProxyElement_), true);
     if (!arr) { tt_WinHttpConnectionFreeProxyInfo(&single); return ERROR_NOT_ENOUGH_MEMORY; }
-    *arr = single;
+    arr->type = 0; arr->info = single;
     list->count = 1; list->proxies = arr;
     return 0;
 }
@@ -2685,8 +2738,8 @@ static WINAPI void tt_WinHttpConnectionFreeProxyList(WinHttpConnProxyList_ *list
     if (!list || !tt_mem_writable(list, sizeof *list)) return;
     if (list->proxies) {
         size_t bytes = 0;
-        if (list->count && !__builtin_mul_overflow((size_t)list->count, sizeof(WinHttpConnProxyInfo_), &bytes) && tt_mem_writable(list->proxies, bytes))
-            for (DWORD i = 0; i < list->count; i++) tt_WinHttpConnectionFreeProxyInfo(&list->proxies[i]);
+        if (list->count && !__builtin_mul_overflow((size_t)list->count, sizeof(WinHttpConnProxyElement_), &bytes) && tt_mem_writable(list->proxies, bytes))
+            for (DWORD i = 0; i < list->count; i++) tt_WinHttpConnectionFreeProxyInfo(&list->proxies[i].info);
         wh_local_free(list->proxies);
     }
     list->count = 0; list->proxies = nullptr;
@@ -2703,16 +2756,17 @@ static WINAPI DWORD tt_WinHttpConnectionSetPolicyEntries(const WCHAR *conn, DWOR
     pthread_mutex_unlock(&g_wh_ext_mu);
     return 0;
 }
-static WINAPI DWORD tt_WinHttpConnectionDeletePolicyEntries(const WCHAR *conn)
+static WINAPI DWORD tt_WinHttpConnectionDeletePolicyEntries(DWORD tag, const WCHAR *conn)
 {
+    (void)tag;
     std::string key;
-    if (!safe_wstr_u8(conn, key, 260)) return ERROR_INVALID_PARAMETER;
+    if (conn && !safe_wstr_u8(conn, key, 260)) return ERROR_INVALID_PARAMETER;
     pthread_mutex_lock(&g_wh_ext_mu);
     if (g_conn_policies) g_conn_policies->erase(key);
     pthread_mutex_unlock(&g_wh_ext_mu);
     return 0;
 }
-static WINAPI DWORD tt_WinHttpConnectionUpdateIfIndexTable(void) { return 0; }
+static WINAPI DWORD tt_WinHttpConnectionUpdateIfIndexTable(void *a, void *b) { (void)a; (void)b; return 0; }
 
 /* Extended proxy settings, change notifications, resolvers, and service entry points */
 static WINAPI DWORD tt_WinHttpGetProxySettingsEx(void *resolver, DWORD type, const void *param, DWORD_PTR ctx)
@@ -2732,30 +2786,26 @@ static WINAPI DWORD tt_WinHttpGetProxySettingsResultEx(void *resolver, WinHttpPr
     PROXY_SETTINGS base = {};
     if (w->parent) tt_WinHttpReadProxySettings(w->parent->self, nullptr, FALSE, FALSE, nullptr, nullptr, &base);
     memset(out, 0, sizeof *out);
-    out->struct_size = sizeof *out;
+    out->generation_id = base.dwCurrentSettingsVersion ? base.dwCurrentSettingsVersion : 1u;
     out->flags = base.dwFlags ? base.dwFlags : 1u;
-    out->cur_version = base.dwCurrentSettingsVersion ? base.dwCurrentSettingsVersion : 1u;
-    out->auto_disc_flags = base.dwAutoDiscoveryFlags;
-    out->reload_delay_mins = base.dwAutoconfigReloadDelayMins;
-    out->conn_name = base.pwszConnectionName;
-    out->proxy = base.pwszProxy;
-    out->bypass = base.pwszProxyBypass;
-    out->pac_url = base.pwszAutoconfigUrl;
-    out->pac_url2 = base.pwszAutoconfigSecondaryUrl;
-    out->lkg_pac_url = base.pwszLastKnownGoodAutoConfigUrl;
-    out->detected_ip_count = base.dwDetectedInterfaceIpCount;
-    out->detected_ips = base.pdwDetectedInterfaceIp;
-    out->network_keys_count = base.cNetworkKeys;
-    out->network_keys = base.pNetworkKeys;
+    out->pac_url = base.pwszAutoconfigUrl; base.pwszAutoconfigUrl = nullptr;
+    out->proxy = base.pwszProxy; base.pwszProxy = nullptr;
+    out->conn_name = base.pwszConnectionName; base.pwszConnectionName = nullptr;
+    tt_WinHttpFreeProxySettings(&base);
     return 0;
 }
 static WINAPI DWORD tt_WinHttpFreeProxySettingsEx(DWORD type, WinHttpProxySettingsEx_ *out)
 {
     (void)type;
     if (!out || !tt_mem_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
-    wh_local_free(out->conn_name); wh_local_free(out->proxy); wh_local_free(out->bypass);
-    wh_local_free(out->pac_url); wh_local_free(out->pac_url2); wh_local_free(out->lkg_pac_url);
-    wh_local_free(out->detected_ips); wh_local_free(out->network_keys);
+    wh_local_free(out->pac_url); wh_local_free(out->proxy); wh_local_free(out->secure_proxy);
+    wh_local_free(out->conn_name);
+    if (out->bypasses) {
+        size_t bytes = 0;
+        if (out->bypass_count && !__builtin_mul_overflow((size_t)out->bypass_count, sizeof(WCHAR *), &bytes) && tt_mem_readable(out->bypasses, bytes))
+            for (DWORD i = 0; i < out->bypass_count; i++) wh_local_free(out->bypasses[i]);
+        wh_local_free(out->bypasses);
+    }
     memset(out, 0, sizeof *out);
     return 0;
 }
@@ -2807,9 +2857,9 @@ static WINAPI DWORD tt_WinHttpSetProxySettingsPerUser(BOOL per_user)
 }
 static WINAPI DWORD tt_WinHttpCreateProxyManager(const void *iid, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return (DWORD)0x80004003u; /* E_POINTER */
     *out = nullptr;
-    if (!iid || !tt_mem_readable(iid, 16)) return ERROR_INVALID_PARAMETER;
+    if (!iid || !tt_mem_readable(iid, 16)) return (DWORD)0x80070057u; /* E_INVALIDARG */
     return (DWORD)0x80004002u; /* E_NOINTERFACE */
 }
 static WINAPI DWORD tt_WinHttpCreateProxyList(const void *iid, void **out) { return tt_WinHttpCreateProxyManager(iid, out); }
@@ -2828,13 +2878,16 @@ static WINAPI DWORD tt_WinHttpCreateUiCompatibleProxyString(const PROXY_SETTINGS
     *out = wdup(p);
     return *out ? 0 : ERROR_NOT_ENOUGH_MEMORY;
 }
-static WINAPI DWORD tt_WinHttpGetProxyForUrlHvsi(void *session, const WCHAR *url, AUTOPROXY_OPTIONS *opts, void *info)
+static WINAPI DWORD tt_WinHttpGetProxyForUrlHvsi(void *session, const WCHAR *url, AUTOPROXY_OPTIONS *opts, void *info,
+                                                 DWORD a5, DWORD a6, DWORD a7, DWORD a8, DWORD a9)
 {
+    (void)a5; (void)a6; (void)a7; (void)a8; (void)a9;
     return tt_WinHttpGetProxyForUrl(session, url, opts, (PROXY_INFO *)info) ? 0 : tt_get_last_error();
 }
 static WINAPI DWORD tt_WinHttpReadProxySettingsHvsi(void *session, const WCHAR *conn, BOOL use_def, BOOL set_ad,
-                                                    DWORD *ver, BOOL *def_ret, PROXY_SETTINGS *settings)
+                                                    DWORD *ver, BOOL *def_ret, PROXY_SETTINGS *settings, DWORD a8)
 {
+    (void)a8;
     return tt_WinHttpReadProxySettings(session, conn, use_def, set_ad, ver, def_ret, settings);
 }
 static WINAPI DWORD tt_WinHttpSaveProxyCredentials(DWORD target_type, const WCHAR *target, const WCHAR *user, const WCHAR *pass)
@@ -2864,9 +2917,9 @@ static WINAPI DWORD tt_WinHttpQueryConnectionGroup(void *req, const void *guid, 
     return 0;
 }
 static WINAPI void tt_WinHttpFreeQueryConnectionGroupResult(WinHttpQueryConnGroupResult_ *res) { wh_local_free(res); }
-static WINAPI DWORD tt_WinHttpProbeConnectivity(void *session, DWORD flags, const WCHAR *url, DWORD *result)
+static WINAPI DWORD tt_WinHttpProbeConnectivity(void *session, DWORD flags, const WCHAR *url, DWORD *result, void *a5, void *a6)
 {
-    (void)flags;
+    (void)flags; (void)a5; (void)a6;
     if (session && !get(session, K_SESSION)) return tt_get_last_error();
     if (url) { std::string u; if (!safe_wstr_u8(url, u, 4096)) return ERROR_INVALID_PARAMETER; }
     if (result) { if (!tt_mem_writable(result, sizeof *result)) return ERROR_INVALID_PARAMETER; *result = 1; }
@@ -2875,8 +2928,9 @@ static WINAPI DWORD tt_WinHttpProbeConnectivity(void *session, DWORD flags, cons
 static WINAPI DWORD tt_WinHttpSetSecureLegacyServersAppCompat(DWORD flags) { (void)flags; return 0; }
 static WINAPI void tt_SvchostPushServiceGlobals(void *g) { __atomic_store_n(&g_wh_svchost_globals, g, __ATOMIC_RELEASE); }
 static WINAPI void tt_WinHttpAutoProxySvcMain(DWORD argc, WCHAR **argv) { (void)argc; (void)argv; }
-static WINAPI DWORD tt_WinHttpPacJsWorkerMain(void *param) { (void)param; return 0; }
-static WINAPI DWORD tt_Private1(void) { return 0; }
+static WINAPI DWORD tt_WinHttpPacJsWorkerMain(void *p1, void *p2) { (void)p1; (void)p2; return 0; }
+static WINAPI DWORD tt_Private1(void *a1, void *a2, void *a3, void *a4, void *a5)
+{ (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; return 0; }
 
 TT_EXPORTS("winhttp", winhttp,
     TT_X(WinHttpGetIEProxyConfigForCurrentUser), TT_X(WinHttpGetDefaultProxyConfiguration), TT_X(WinHttpSetDefaultProxyConfiguration),

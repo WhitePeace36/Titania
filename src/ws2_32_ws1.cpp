@@ -1753,8 +1753,9 @@ static WINAPI int tt_WSCUnInstallNameSpaceEx2(WS_GUID *id, DWORD flags)
     if (flags) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     return tt_WSCUnInstallNameSpace(id);
 }
-static WINAPI int tt_WSCInstallProviderEx(WS_GUID *id, const WCHAR *path, void *info, DWORD n, int *err, DWORD flags)
+static WINAPI int tt_WSCInstallProviderEx(WS_GUID *id, const WCHAR *path, void *info, DWORD n, int *err, DWORD flags, void *reserved)
 {
+    (void)reserved;
     if (flags) { if (err && user_writable(err, sizeof *err)) *err = WSAEINVAL; return SOCKET_ERROR; }
     return tt_WSCInstallProvider(id, path, info, n, err);
 }
@@ -1789,9 +1790,10 @@ static WINAPI int tt_WSCInstallNameSpace32(WCHAR *ident, WCHAR *path, DWORD ns, 
 { return tt_WSCInstallNameSpace(ident, path, ns, ver, id); }
 static WINAPI int tt_WSCInstallNameSpaceEx32(WCHAR *ident, WCHAR *path, DWORD ns, DWORD ver, WS_GUID *id, WS_BLOB *blob)
 { return tt_WSCInstallNameSpaceEx(ident, path, ns, ver, id, blob); }
-static WINAPI int tt_WSCInstallProviderAndChains64_32(WS_GUID *id, const WCHAR *path, const WCHAR *path32, DWORD chain_len, void *info, DWORD n, DWORD *cat_id, int *err)
+static WINAPI int tt_WSCInstallProviderAndChains64_32(WS_GUID *id, const WCHAR *path, const WCHAR *path32, const WCHAR *lsp_name,
+                                                      DWORD service_flags, void *info, DWORD n, DWORD *cat_id, int *err)
 {
-    (void)path32; (void)chain_len;
+    (void)path32; (void)lsp_name; (void)service_flags;
     if (cat_id && user_writable(cat_id, sizeof *cat_id)) *cat_id = 0;
     return tt_WSCInstallProvider(id, path, info, n, err);
 }
@@ -1823,8 +1825,9 @@ static WINAPI WCHAR *tt_GetSocketErrorMessageW(DWORD err)
     for (size_t i = 0; i <= n; i++) out[i] = (WCHAR)(unsigned char)buf[i];
     return out;
 }
-static WINAPI DWORD tt_MigrateWinsockConfigurationEx(DWORD *ctx, DWORD r1, DWORD r2, DWORD r3)
+static WINAPI DWORD tt_MigrateWinsockConfigurationEx(DWORD *ctx, DWORD r1, DWORD r2, DWORD r3, DWORD r4)
 {
+    (void)r4;
     if (!ctx && r3 != 0) return ERROR_INVALID_PARAMETER;
     return tt_MigrateWinsockConfiguration(ctx, r1, r2);
 }
@@ -1854,23 +1857,23 @@ int wsh_str_to_addr(WCHAR *str, DWORD af, void *pi, void *sa, int *salen)
     static void *slot;
     auto fn = (fn_t)tt_cached_builtin(&slot, "ws2_32", "WSAStringToAddressW");
     if (!fn) return WSAEOPNOTSUPP;
-    int use_af = af ? (int)af : (V6 ? AF_INET6 : AF_INET);
+    int use_af = af ? (int)af : (V6 ? WS_AF_INET6 : AF_INET);
     return fn(str, use_af, pi, sa, salen) == 0 ? 0 : (wsa_error ? wsa_error : WSAEINVAL);
 }
 template <bool V6>
 int wsh_enum_protocols(const int *protos, void *key, void *buf, DWORD *len)
 {
     (void)key;
-    if (!len || !user_writable(len, sizeof *len)) return WSAEFAULT;
+    if (!len || !user_writable(len, sizeof *len)) { set_wsa(WSAEFAULT); return -1; }
     WSAPROTOCOL_INFOW_ all[4]; DWORD al = sizeof all;
     int n_all = fill_protocols(protos, all, &al);
     if (n_all < 0) return 0;
-    int want_af = V6 ? AF_INET6 : AF_INET;
+    int want_af = V6 ? WS_AF_INET6 : AF_INET;
     std::vector<WSAPROTOCOL_INFOW_> kept;
     for (int i = 0; i < n_all; i++) if (all[i].iAddressFamily == want_af) kept.push_back(all[i]);
     DWORD ssize = 256 * 2;
     DWORD need = (DWORD)kept.size() * (DWORD)(sizeof(WS_PROTOCOL_INFO) + ssize);
-    if (!buf || *len < need || !user_writable(buf, need)) { *len = need; return -1; }
+    if (!buf || *len < need || !user_writable(buf, need)) { *len = need; set_wsa(buf ? WSAENOBUFS : WSAEFAULT); return -1; }
     WS_PROTOCOL_INFO *pi = (WS_PROTOCOL_INFO *)buf;
     char *str = (char *)(pi + kept.size());
     for (size_t i = 0; i < kept.size(); i++, str += ssize) {
@@ -1893,7 +1896,7 @@ int wsh_get_wildcard(void *ctx, void *sa, int *len)
     if (!len || !user_writable(len, sizeof *len)) return WSAEFAULT;
     if (!sa || *len < need || !user_writable(sa, (size_t)need)) { *len = need; return WSAENOBUFS; }
     memset(sa, 0, (size_t)need);
-    uint16_t fam = V6 ? AF_INET6 : AF_INET;
+    uint16_t fam = V6 ? (uint16_t)WS_AF_INET6 : (uint16_t)AF_INET;
     memcpy(sa, &fam, 2);
     *len = need;
     return 0;
@@ -1923,7 +1926,7 @@ int wsh_get_sockaddr_type(const void *sa, DWORD len, WshSockaddrInfo *info)
         info->EndpointInfo = port == 0 ? 1 : port < 1024 ? 2 : 0;
     } else {
         struct sockaddr_in6 s6; memcpy(&s6, sa, sizeof s6);
-        if (s6.sin6_family != AF_INET6) return WSAEAFNOSUPPORT;
+        if (s6.sin6_family != WS_AF_INET6) return WSAEAFNOSUPPORT;
         bool all0 = true, lo = true;
         for (int i = 0; i < 16; i++) { if (s6.sin6_addr.s6_addr[i]) all0 = false; if (s6.sin6_addr.s6_addr[i] != (i == 15 ? 1 : 0)) lo = false; }
         info->AddressInfo = all0 ? 1 : lo ? 3 : 0;
@@ -1935,7 +1938,7 @@ int wsh_get_sockaddr_type(const void *sa, DWORD len, WshSockaddrInfo *info)
 template <bool V6>
 DWORD wsh_get_mapping(WshMapping *buf, DWORD len)
 {
-    constexpr DWORD af = V6 ? AF_INET6 : AF_INET;
+    constexpr DWORD af = V6 ? WS_AF_INET6 : AF_INET;
     static const WshMappingTriple rows[4] = {
         { af, SOCK_STREAM, IPPROTO_TCP }, { af, SOCK_STREAM, 0 },
         { af, SOCK_DGRAM, IPPROTO_UDP }, { af, SOCK_DGRAM, 0 }
@@ -1955,7 +1958,7 @@ int wsh_get_wsa_protocol_info(const WCHAR *name, WSAPROTOCOL_INFOW_ **out, DWORD
     struct Holder {
         WSAPROTOCOL_INFOW_ info[2];
         Holder() {
-            int af = V6 ? AF_INET6 : AF_INET;
+            int af = V6 ? WS_AF_INET6 : AF_INET;
             protocol_info(&info[0], af, SOCK_STREAM, IPPROTO_TCP);
             protocol_info(&info[1], af, SOCK_DGRAM, IPPROTO_UDP);
         }
@@ -1973,7 +1976,7 @@ int wsh_open_socket2(int *af, int *type, int *proto, DWORD group, DWORD flags, W
     if (!user_writable(af, sizeof *af) || !user_writable(type, sizeof *type) || !user_writable(proto, sizeof *proto) ||
         !user_writable(dev, sizeof *dev) || !user_writable(ctx, sizeof *ctx) || !user_writable(events, sizeof *events))
         return WSAEFAULT;
-    int want_af = V6 ? AF_INET6 : AF_INET;
+    int want_af = V6 ? WS_AF_INET6 : AF_INET;
     if (*af != want_af) return WSAEAFNOSUPPORT;
     if (*type != SOCK_STREAM && *type != SOCK_DGRAM && *type != SOCK_RAW) return WSAESOCKTNOSUPPORT;
     if (*proto == 0) *proto = (*type == SOCK_DGRAM) ? IPPROTO_UDP : IPPROTO_TCP;

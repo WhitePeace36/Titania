@@ -867,18 +867,24 @@ static WINAPI DWORD tt_ProcessSocketNotifications(HANDLE iocp, uint32_t reg_cnt,
         SockNotifyReg_ &r = regs[i];
         r.registration_result = 0;
         if (r.operation == 0 /* SOCK_NOTIFY_OP_NONE */) continue;
+        if (r.operation == 0x04u /* SOCK_NOTIFY_OP_REMOVE */) {
+            pthread_mutex_lock(&g_snot_mu);
+            if (g_snot_list) {
+                for (size_t k = 0; k < g_snot_list->size(); ) {
+                    if ((*g_snot_list)[k].iocp == iocp && (*g_snot_list)[k].sock == r.socket)
+                        g_snot_list->erase(g_snot_list->begin() + (long)k);
+                    else k++;
+                }
+            }
+            pthread_mutex_unlock(&g_snot_mu);
+            continue;
+        }
         sref sr;
         if (!sr.get(r.socket)) { r.registration_result = WSAENOTSOCK; continue; }
         pthread_mutex_lock(&g_snot_mu);
         if (!g_snot_list) g_snot_list = new (std::nothrow) std::vector<SockNotifyEntry>;
         if (!g_snot_list) { pthread_mutex_unlock(&g_snot_mu); r.registration_result = ERROR_NOT_ENOUGH_MEMORY; continue; }
-        if (r.operation == 0x04u /* SOCK_NOTIFY_OP_REMOVE */) {
-            for (size_t k = 0; k < g_snot_list->size(); ) {
-                if ((*g_snot_list)[k].iocp == iocp && (*g_snot_list)[k].sock == r.socket)
-                    g_snot_list->erase(g_snot_list->begin() + (long)k);
-                else k++;
-            }
-        } else if (r.operation == 0x02u /* SOCK_NOTIFY_OP_DISABLE */) {
+        if (r.operation == 0x02u /* SOCK_NOTIFY_OP_DISABLE */) {
             for (auto &e : *g_snot_list) {
                 if (e.iocp == iocp && e.sock == r.socket) { e.enabled = false; break; }
             }
@@ -905,24 +911,25 @@ static WINAPI DWORD tt_ProcessSocketNotifications(HANDLE iocp, uint32_t reg_cnt,
     pthread_mutex_unlock(&g_snot_mu);
     std::vector<struct pollfd> pfds;
     std::vector<size_t> map_idx;
-    std::vector<tt::Ref> held_objs;
-    for (size_t i = 0; i < snap.size(); i++) {
-        sref sr;
-        if (!sr.get(snap[i].sock) || sr.o->u.file.fd < 0) continue;
-        short ev = 0;
-        if (snap[i].filter & 0x01u) ev |= POLLIN;
-        if (snap[i].filter & 0x02u) ev |= POLLOUT;
-        if (snap[i].filter & 0x04u) ev |= POLLHUP | POLLRDHUP;
-        if (snap[i].filter & 0x08u) ev |= POLLERR;
-        pfds.push_back({ sr.o->u.file.fd, ev, 0 });
-        held_objs.push_back(std::move(sr.o));
-        map_idx.push_back(i);
+    std::unique_ptr<sref[]> pinned(snap.empty() ? nullptr : new (std::nothrow) sref[snap.size()]);
+    if (pinned) {
+        for (size_t i = 0; i < snap.size(); i++) {
+            pinned[i].mark = (uintptr_t)pinned.get();
+            if (!pinned[i].get(snap[i].sock) || pinned[i].o->u.file.fd < 0) continue;
+            short ev = 0;
+            if (snap[i].filter & 0x01u) ev |= POLLIN;
+            if (snap[i].filter & 0x02u) ev |= POLLOUT;
+            if (snap[i].filter & 0x04u) ev |= POLLHUP | POLLRDHUP;
+            if (snap[i].filter & 0x08u) ev |= POLLERR;
+            pfds.push_back({ pinned[i].o->u.file.fd, ev, 0 });
+            map_idx.push_back(i);
+        }
     }
     if (!pfds.empty()) {
         int wait_ms = timeout_ms == 0xFFFFFFFFu ? -1 : (int)std::min<uint32_t>(timeout_ms, 0x7FFFFFFFu);
         int pr;
         do pr = poll(pfds.data(), pfds.size(), wait_ms); while (pr < 0 && errno == EINTR);
-        held_objs.clear();
+        pinned.reset();
         uint32_t out_n = 0;
         for (size_t i = 0; i < pfds.size() && out_n < comp_cnt; i++) {
             if (!pfds[i].revents) continue;
@@ -981,7 +988,8 @@ struct WahHelperObj {
 };
 pthread_mutex_t g_wah_mu = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_set<void *> *g_wah_tables;
-std::unordered_set<void *> *g_wah_helpers;
+std::unordered_map<uintptr_t, uint32_t> *g_wah_helpers;
+uintptr_t g_wah_next_id = 0x41002u;
 std::atomic<int> g_wah_nonifs_refs{ 0 };
 std::atomic<uint64_t> g_wah_notify_epoch{ 1 };
 
@@ -1010,42 +1018,41 @@ bool wah_helper_valid(HANDLE h, uint32_t kind)
 {
     if (!h) return false;
     pthread_mutex_lock(&g_wah_mu);
-    bool ok = g_wah_helpers && g_wah_helpers->count(h);
+    bool ok = false;
+    if (g_wah_helpers) {
+        auto it = g_wah_helpers->find((uintptr_t)h);
+        if (it != g_wah_helpers->end() && (!kind || it->second == kind)) ok = true;
+    }
     pthread_mutex_unlock(&g_wah_mu);
-    if (!ok) return false;
-    auto *obj = (WahHelperObj *)h;
-    return obj->magic == WAH_HELPER_MAGIC && (!kind || obj->kind == kind);
+    return ok;
 }
 DWORD wah_open_helper(HANDLE *out, uint32_t kind)
 {
     if (!out || !user_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
-    auto *obj = new (std::nothrow) WahHelperObj{ WAH_HELPER_MAGIC, kind };
-    if (!obj) return ERROR_NOT_ENOUGH_MEMORY;
     pthread_mutex_lock(&g_wah_mu);
-    if (!g_wah_helpers) g_wah_helpers = new (std::nothrow) std::unordered_set<void *>;
-    if (!g_wah_helpers) { pthread_mutex_unlock(&g_wah_mu); delete obj; return ERROR_NOT_ENOUGH_MEMORY; }
-    g_wah_helpers->insert(obj);
+    if (!g_wah_helpers) g_wah_helpers = new (std::nothrow) std::unordered_map<uintptr_t, uint32_t>;
+    if (!g_wah_helpers) { pthread_mutex_unlock(&g_wah_mu); return ERROR_NOT_ENOUGH_MEMORY; }
+    uintptr_t id = g_wah_next_id;
+    g_wah_next_id += 4u;
+    (*g_wah_helpers)[id] = kind;
     pthread_mutex_unlock(&g_wah_mu);
-    *out = (HANDLE)obj;
+    *out = (HANDLE)id;
     return 0;
 }
 DWORD wah_close_helper(HANDLE h, uint32_t kind)
 {
     if (!h) return ERROR_INVALID_PARAMETER;
-    WahHelperObj *obj = nullptr;
+    bool ok = false;
     pthread_mutex_lock(&g_wah_mu);
-    if (g_wah_helpers && g_wah_helpers->count(h)) {
-        auto *cand = (WahHelperObj *)h;
-        if (cand->magic == WAH_HELPER_MAGIC && (!kind || cand->kind == kind)) {
-            g_wah_helpers->erase(h);
-            obj = cand;
+    if (g_wah_helpers) {
+        auto it = g_wah_helpers->find((uintptr_t)h);
+        if (it != g_wah_helpers->end() && (!kind || it->second == kind)) {
+            g_wah_helpers->erase(it);
+            ok = true;
         }
     }
     pthread_mutex_unlock(&g_wah_mu);
-    if (!obj) return ERROR_INVALID_PARAMETER;
-    tt::kill_magic(obj->magic);
-    delete obj;
-    return 0;
+    return ok ? 0 : ERROR_INVALID_PARAMETER;
 }
 } // namespace
 
@@ -1186,11 +1193,19 @@ static WINAPI DWORD tt_WahCloseSocketHandle(HANDLE helper, SOCKET s)
 }
 static WINAPI DWORD tt_WahCompleteRequest(HANDLE helper, SOCKET s, WSAOV *ov, DWORD status, DWORD bytes)
 {
-    (void)s;
     if (!wah_helper_valid(helper, 2) || !ov || !user_writable(ov, sizeof *ov)) return ERROR_INVALID_PARAMETER;
-    ov->InternalHigh = bytes;
-    __atomic_store_n(&ov->Internal, (ULONG_PTR)status, __ATOMIC_RELEASE);
-    if (ov->hEvent) tt_WSASetEvent((HANDLE)((uintptr_t)ov->hEvent & ~(uintptr_t)1));
+    tt::Ref o = tt::handle((HANDLE)s, TT_OBJ_FILE);
+    if (!o) return ERROR_INVALID_HANDLE;
+    DWORD st = 0;
+    switch (status) {
+    case 0: st = 0; break;
+    case WSA_OPERATION_ABORTED: st = S_CANCELLED; break;
+    case WSAECONNRESET: st = 0xC000020Du; break;
+    case WSAECONNABORTED: st = 0xC0000241u; break;
+    case WSAEMSGSIZE: st = S_BUFFER_OVERFLOW; break;
+    default: st = 0xC0000001u; break;
+    }
+    tt_overlapped_complete(o.get(), ov, st, bytes, false);
     return 0;
 }
 static WINAPI DWORD tt_WahOpenNotificationHandleHelper(HANDLE *out) { return wah_open_helper(out, 3); }
