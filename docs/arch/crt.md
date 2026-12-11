@@ -162,7 +162,7 @@ on any `VersionNT > 502`, so also on the Windows 10 Titania reports. MSXML 6.0 i
 
 ## .NET Framework
 
-**.NET Framework** (`dotnet48`, `src/mscoree.cpp`). On the Windows Titania reports (10.0.19045) the
+**.NET Framework** (`dotnet48`, `src/mscoree.cpp`). On the Windows Titania reports (10.0.26100, Windows 11 24H2) the
 framework is part of the OS: the offline installer's chainer (`ParameterInfo.xml`) answers "already
 installed" for Windows 10 above build 17763, and its Windows 8-10 packages are servicing-stack `.cab`s.
 The entry therefore uses the installer only to unpack (`/x:C:\windows\temp\redist-dotnet48 /q`,

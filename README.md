@@ -9,7 +9,7 @@ running as ordinary Windows DLLs on a zero-copy `VK_KHR_win32_surface` → Wayla
 > gamepads work and are covered by tests, and so do 32-bit programs, overlapped sockets,
 > cross-process kernel objects and the MSVC runtime (Microsoft's redistributable, installed
 > with a progress window before the program starts). It is not a drop-in Wine replacement yet. See
-> [docs/arch/status.md](docs/arch/status.md).
+> [docs/arch/status.md](docs/arch/status.md) and [docs/ROADMAP.md](docs/ROADMAP.md).
 
 Written in a C++20 subset (no exceptions/RTTI across the Windows ABI). Why C++ and not C is
 explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
@@ -38,7 +38,7 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | AMD driver libraries: AGS 4.0-6.3 (`amd_ags_x64`/`x86`, replaces the game's copy), ADL (`atiadlxx`), `amdxc64` for VKD3D-Proton (Anti-Lag, FSR 4 upgrade with `FSR4_UPGRADE=1`); real GPU data from Vulkan and amdgpu | ✅ |
 | **DirectStorage** (Microsoft's dstorage.dll 1.2/1.4 beside the game; GDeflate on the GPU via VKD3D-Proton, or the CPU) | ✅ |
 | **Games: Godot 4.7.2** (official Windows build; Vulkan and D3D12 renderers). Faster than Wine 11 when CPU-bound, see [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | ✅ |
-| Registry: persistent text hives, full `Reg*` A/W API, seeded Windows 10 / CPU / DirectX keys | ✅ |
+| Registry: persistent text hives, full `Reg*` A/W API, seeded Windows 11 24H2 (`10.0.26100`) / CPU / DirectX keys | ✅ |
 | Winsock: TCP/UDP, IPv4/IPv6, `select`/`WSAPoll`, `getaddrinfo`; `WSAEventSelect`, `WSAAsyncSelect` and the `WSAAsyncGetXByY` resolvers, wsock32 (own ordinals, Winsock 1.1), overlapped sockets on events/IOCP/APCs, `AcceptEx`/`ConnectEx`/`DisconnectEx` (epoll reactor) | ✅ |
 | IP Helper: adapters, interface tables, LUIDs, change notifications (netlink); Network List Manager (netprofm) and NLA, one connected-adapter rule (carrier) across all of them | ✅ |
 | Audio: MMDevAPI/WASAPI (`IAudioClient3`, event/timer driven, clock, volume, capture, loopback, endpoint volume, sessions, hotplug) on PipeWire; waveOut/waveIn, PlaySound; builtin XAudio2 2.8/2.9 (with xWMA), X3DAudio and the HRTF XAPO (hrtfapo); DirectSound | ✅ |
@@ -51,7 +51,7 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | I/O completion ports, overlapped file/pipe/socket I/O with cancel, named pipes (also across processes) | ✅ |
 | Directory change notifications: `ReadDirectoryChangesW` (sync, overlapped, IOCP, completion routines, subtrees), `FindFirstChangeNotification` on inotify | ✅ |
 | ntdll system calls (`Nt*` file, directory, registry, process, thread, memory classes); `SuspendThread`, `Get/SetThreadContext` | ✅ |
-| Direct system calls from game code and DRM (`syscall` with Windows numbers, ntdll stub bytes, WOW64 `fs:[0xC0]`; Linux 5.11+) | ✅ |
+| Direct system calls from game code and DRM (`syscall` with Windows numbers, x64 and WOW64 i386 `ntdll` stub prologues, WOW64 `fs:[0xC0]`; Linux 5.11+) | ✅ |
 | Instrumentation callback (`ProcessInstrumentationCallback`, x86-64): after system calls, exception and APC dispatch, thread start | ✅ |
 | Security: tokens, SIDs, ACLs/aclapi, `AccessCheck`; CNG, CryptoAPI, crypt32 (system CA store), DPAPI | ✅ |
 | shlwapi `Path*`/`Str*`/`SH*`, rpcrt4 UUIDs, NDR engine (stubless proxies/stubs) and RPC over ncalrpc/ncacn_np, window stations/desktops | ✅ |
@@ -156,10 +156,11 @@ Microsoft any more; install them from your distribution (Arch: `ttf-ms-fonts` fr
 nothing else: prefixes (`~/.local/share/titania`) and the image cache (up to 4 GiB in
 `~/.cache/titania/images`) are per-user data and stay; uninstall prints how to remove the cache.
 
-A prefix looks like a fresh Windows 10 22H2 x64 install (the folders, `drivers\etc` files and registry entries
-programs look for, listed in `gen/skeleton.txt`); a Titania update adds what is new to existing prefixes at their
-next start without touching what is there. `titania --check-prefix [prefix]` lists what a prefix lacks (useful in
-bug reports).
+A prefix looks like a fresh Windows 11 24H2 (`10.0.26100.3775`, `BuildBranch = ge_release`) x64 install (with
+`CurrentVersion\ProductName = "Windows 10 Pro"`, matching real Windows 11 24H2; folders, `drivers\etc` files and
+registry entries are listed in `gen/skeleton.txt`). A Titania update adds new entries and migrates legacy `19045`
+identity values at the next start without overwriting custom user keys. `titania --check-prefix [prefix]` lists what
+a prefix lacks (useful in bug reports).
 
 ### Steam, umu-launcher, Lutris
 
@@ -311,6 +312,23 @@ it runs when `/dev/uinput` is writable, e.g. after `sudo setfacl -m u:$USER:rw /
 `build/titania build/tests/xinput.exe live 15` lists real pads, prints their input and pulses
 both rumble motors.
 
+Beyond the native suite, compatibility is tracked continuously against three automated checks (see
+[docs/ROADMAP.md](docs/ROADMAP.md) for the full compliance roadmap):
+
+- **Windows `10.0.26100` ground-truth oracle** (`tests/win_oracle/`, captured live on Windows Server 2025 /
+  Windows 11 24H2 via `.github/workflows/win-probe.yml`): **1,429** deterministic dual-arch (x64 & i386) probes
+  covering `ntdll` syscall prologues (19/19 match on both arches), `KUSER_SHARED_DATA`/`PEB`/`TEB` ABI, ordinals,
+  Win32/NT, COM/WinRT, UCRT, UI, Crypto, Net, Media, WMI, MSI and DirectX (DXVK + VKD3D-Proton). Current score
+  (`670c6fac`): **x64 contract `1,362/1,429` (95.3%; Titania `1,321/1,376` = 96.0%)**, **x86 contract `1,350/1,429`
+  (94.5%; Titania `1,309/1,376` = 95.1%)**.
+- **Wine conformance suite** ([docs/CONFORMANCE.md](docs/CONFORMANCE.md), strict Windows mode with `todo_wine` off,
+  headless + `--unshare-net`): full 878-unit x64 rerun (`post797`) reached **`437` OK**, `309` partial fail, `17`
+  crash (10 Titania-side; 5 more eliminated in Wave 807), `11` timeout (9 Titania-side), `77` noload (legacy DX SDK
+  & versioned MSVC/ATL redists only — `0` missing core OS DLLs), with `221,726,430` passed and `54,571` failed
+  assertions; on the 247-unit non-GUI core subset, Titania scores **122/247 OK** vs native Wine 11.23 **100/247 OK**.
+- **Static guardrails** (`python3 -I tools/audit_guardrails.py --strict`): automated ABI, pointer-probe, lock-order
+  and COM-safety audit currently at **0 new violations** (`9` tracked baseline allowlist items).
+
 Mode emulation: the app runs at 800×600, and the compositor scales it to the 1280×720 output
 with letterboxing:
 
@@ -347,8 +365,8 @@ src/kuser.cpp     KUSER_SHARED_DATA at 0x7FFE0000
 src/hbroker.cpp   cross-process DuplicateHandle (SCM_RIGHTS broker)
 src/misc.cpp      shell32, ole32 (COM class registry), winmm, D3DKMT, ...
 include/          titania.h (core types, tt:: helpers), user.h, com.h (COM base classes)
-tests/            Windows test programs (mingw), fake_pad.py, tone_check.py, run_tests.sh
-docs/             arch/ (architecture per subsystem), language choice, benchmarks, compatibility notes
+tests/            Windows test programs (mingw), win_oracle/ (1,429 Win11 24H2 probes), conformance/, run_tests.sh
+docs/             ROADMAP.md, arch/ (architecture per subsystem), CONFORMANCE.md, BENCHMARKS.md, compatibility notes
 ```
 
 ## License

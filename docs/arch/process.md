@@ -201,10 +201,12 @@ numbers from ntdll's stubs, run copies of them or jump to the `syscall` inside o
   address gives the numbers), with Windows' bytes up to `syscall; ret`;
   `KUSER_SHARED_DATA.SystemCall` is 1, so the `jne` leads to `jmp [0x7FFE1000 + 8n]` (a table page next to
   KUSER_SHARED_DATA) into the builtin. Absolute, so a copy runs the same way.
-- **Numbers**: `src/syscall_table.inc`, Windows 10 2004-22H2 (Titania reports 19045), with argument counts.
+- **Numbers**: `src/syscall_table.inc`, Windows 10/11 `ntdll` SSNs (Titania reports Windows 11 24H2 build `26100`;
+  both x64 `mov r10, rcx; mov eax, <SSN>` and WOW64 i386 `mov eax, <SSN>` stub prologues match 19/19 `win_oracle`
+  probes on `10.0.26100`), with argument counts.
 - **win32u.dll** (`src/win32u_table.inc`): Wine's `win32u.spec` subset of Windows 10/11's win32u exports and argument
-  counts, numbered `0x1000 + index` in C-locale name order (unlike ntdll's Windows 10 19045 numbers; win32k numbers
-  shift between Windows builds and programs normally read them from the stubs; hard-coded 19045 win32k numbers are a
+  counts, numbered `0x1000 + index` in C-locale name order (unlike ntdll's Windows SSNs; win32k numbers
+  shift between Windows builds and programs normally read them from the stubs; hard-coded win32k numbers are a
   known limit). Initialised lazily on the first load or system32 image read of `win32u` (`tt_win32u_init`: zero startup
   cost for processes that never touch it), with stubs as ntdll's (x86-64: in its image, export directory, system32 file;
   table slots at `0x7FFE1000 + 8 * number`). Calls served directly by user32/gdi32 builtins (`w32_forward`) plus

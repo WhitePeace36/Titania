@@ -44,6 +44,20 @@ gen/wtest/run.py compare OLD/results-x86_64.tsv DIR/results-x86_64.tsv       # r
   headless Weston, lavapipe) with a timeout; results are `results-<arch>.tsv`, `summary-<arch>.md` and one
   output file per unit. Results stay out of the repository.
 
+## Current Conformance & Oracle Snapshot (2026-12-11, `670c6fac`)
+
+- **OS identity**: Windows 11 24H2 (`10.0.26100.3775`, `BuildBranch = ge_release`, `winbrand.dll` Windows 11,
+  legacy `19045` prefix migration; `CurrentVersion\ProductName` stays `"Windows 10 Pro"` as on real Win11 24H2).
+- **Wine conformance (full 878-unit x64 `post797`, strict Windows mode, headless + `--unshare-net`)**:
+  **`437` OK**, `309` partial fail, `17` crash (10 Titania-side; 5 more fixed in Wave 807: `kernel32:actctx`,
+  `kernel32:debugger`, `crypt32:chain`, `ole32:moniker`, `oleaut32:typelib`), `11` timeout (9 Titania-side),
+  `77` noload (legacy DX SDK & versioned MSVC/ATL redists only — `0` missing core OS DLLs) | `221,726,430` passed,
+  `54,571` failed. On the 247-unit non-GUI core subset, Titania passes **122/247 OK** vs native Wine 11.23 **100/247 OK**.
+- **Windows `10.0.26100` ground-truth oracle (`tests/win_oracle/`, 1,429 dual-arch probes)**:
+  x64 contract **1,362/1,429 (95.3%; Titania 1,321/1,376 = 96.0%)**; x86 contract **1,350/1,429 (94.5%; Titania
+  1,309/1,376 = 95.1%)**; 19/19 `ntdll` syscall stub prologues match on both x64 and i386.
+- **Compliance roadmap**: see [ROADMAP.md](ROADMAP.md).
+
 ## State (2026-11-29, Wine 11.23, Proton Wine a47c73f5)
 
 | | start (11-28) | round 1 | round 2 |

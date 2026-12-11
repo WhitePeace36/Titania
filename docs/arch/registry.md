@@ -29,7 +29,7 @@ handles (`0xFFFFFFFF80000002`, as 64-bit code passes them) are normalised.
 
 Defaults (`seed_defaults`, every start; written only where missing): the identity values, Windows NT\CurrentVersion,
 the shell folders, file associations and the rest in code, then the Windows skeleton's keys and values
-(`seed_skeleton`): `gen/skeleton.txt` lists what a fresh Windows 10 22H2 x64 has that programs read (folders and
+(`seed_skeleton`): `gen/skeleton.txt` lists what a fresh Windows 11 24H2 (`10.0.26100`) x64 has that programs read (folders and
 files too, created by `src/skeleton.cpp` from `prefix_init`), applied once per version of the list (stamp
 `HKLM\SECURITY\Runtime` `Skeleton`, the files' `.titania-skeleton`), so existing prefixes get new entries at
 their first start. An entry marked `@seed` is made by other code, `@<topic>`/`@redist`/`@gap` by pending work, a
@@ -81,7 +81,8 @@ there. Windows Installer keeps its own data (`Installer\UserData`, products, fea
 view from both architectures, writes a 32-bit package's Uninstall key and every component's Registry
 rows in the component's view (`msidbComponentAttributes64bit`), and searches `RegLocator` in the view
 `msidbLocatorType64bit` names; avrt reads the MMCSS tasks in the 64-bit view, as the service does. The hive is
-seeded with what games and launchers probe: Windows 10 22H2 `CurrentVersion` (build 19045),
+seeded with what games and launchers probe: Windows 11 24H2 `CurrentVersion` (build 26100, `BuildBranch = ge_release`,
+with automatic migration from legacy `19045` prefixes; `ProductName` remains `"Windows 10 Pro"` as on real Win11 24H2),
 `HARDWARE\DESCRIPTION\System\CentralProcessor` from `/proc/cpuinfo` (volatile, rebuilt
 every start), `DirectX\Version`, `Cryptography\MachineGuid`, and Control Panel defaults.
 The complete `Reg*` A/W API is exported, including `RegGetValue` type filtering and

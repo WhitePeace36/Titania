@@ -62,6 +62,9 @@ comment of a `src/` file says what it holds). Testing detail: `docs/arch/testing
   proof first: think the cause through, fix it, then test that the wrong behaviour is gone; if it is, the fix
   is good (no before-run without the fix). The test stays as the bug's regression test.
   New test programs go into `TESTS` (Makefile) and `tests/run_tests.sh`.
+- Static guardrails & Windows oracle: run `python3 -I tools/audit_guardrails.py --strict` (0 new violations; 9
+  tracked baseline allowlist items) before landing, and use `python3 tests/win_oracle/run_oracle.py --arch both`
+  (1,429 dual-arch Windows `10.0.26100` ground-truth probes) when checking Win32/NT/COM/DirectX contract parity.
 - Review real code changes before landing; push directly once ready (no mandatory batch verify) and note anything unverified.
 
 ## Rules
