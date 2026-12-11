@@ -936,7 +936,9 @@ static BOOL create_process_w(const WCHAR *app, WCHAR *cmd, void *pa, void *ta, B
 static BOOL create_process_token(HANDLE tok, const WCHAR *app, WCHAR *cmd, void *pa, void *ta, BOOL inh, DWORD flags, void *env, const WCHAR *dir, void *si, void *pi)
 {
     if (!tok) return create_process_w(app, cmd, pa, ta, inh, flags, env, dir, si, pi);
-    TokRef t(tok, 0x8 | 0x2 | 0x1 /* TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY */);
+    LONG_PTR tv = (LONG_PTR)tok;
+    if (tv == -4 || tv == -5 || tv == -6) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    TokRef t(tok, 0x8 | 0x1 /* TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY */);
     if (t.fail()) return FALSE;
     if (token_type_imp(t.t)) { tt_set_last_error(ERROR_BAD_TOKEN_TYPE_); return FALSE; }
     if (tt_debug) {   /* (tests/webview2_sandbox.sh: the browser started its renderers this way) */

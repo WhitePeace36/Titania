@@ -907,10 +907,28 @@ static WINAPI BOOL tt_CheckTokenMembershipEx(HANDLE t, const void *sid, DWORD fl
 
 /* ------------------------------------------------------------------ privileges */
 
+static bool is_local_system_name_u8(const char *s)
+{
+    if (!s || !*s) return true;
+    const char *p = s;
+    if (p[0] == '\\' && p[1] == '\\') p += 2;
+    if (!*p || !strcmp(p, ".") || !strcasecmp(p, "localhost")) return true;
+    std::string comp = tt_fp::computer_name();
+    return !strcasecmp(p, comp.c_str());
+}
+static bool is_local_system_name_w(const WCHAR *sys)
+{
+    if (!sys || !*sys) return true;
+    char *s = tt_w2u(sys, -1);
+    bool ok = !s || is_local_system_name_u8(s);
+    free(s);
+    return ok;
+}
 static WINAPI BOOL tt_LookupPrivilegeValueW(const WCHAR *sys, const WCHAR *name, DWORD *luid)
 {
-    (void)sys;
-    if (!name || !luid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!is_local_system_name_w(sys)) { tt_set_last_error(1722 /* RPC_S_SERVER_UNAVAILABLE */); return FALSE; }
+    if (!luid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!name || !*name) { tt_set_last_error(1313 /* ERROR_NO_SUCH_PRIVILEGE */); return FALSE; }
     char *n = tt_w2u(name, -1);
     for (DWORD i = 2; i < sizeof priv_names / sizeof priv_names[0]; i++)
         if (!strcasecmp(n, priv_names[i])) { free(n); luid[0] = i; luid[1] = 0; return TRUE; }
@@ -925,7 +943,7 @@ static WINAPI BOOL tt_LookupPrivilegeValueA(const char *sys, const char *name, D
 }
 static WINAPI BOOL tt_LookupPrivilegeNameW(const WCHAR *sys, const DWORD *luid, WCHAR *name, DWORD *len)
 {
-    (void)sys;
+    if (!is_local_system_name_w(sys)) { tt_set_last_error(1722 /* RPC_S_SERVER_UNAVAILABLE */); return FALSE; }
     if (!luid || !len || luid[1] || luid[0] < 2 || luid[0] >= sizeof priv_names / sizeof priv_names[0]) { tt_set_last_error(1313); return FALSE; }
     const char *n = priv_names[luid[0]]; DWORD l = (DWORD)strlen(n);
     if (*len < l + 1 || !name) { *len = l + 1; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
@@ -935,13 +953,22 @@ static WINAPI BOOL tt_LookupPrivilegeNameW(const WCHAR *sys, const DWORD *luid, 
 }
 static WINAPI BOOL tt_LookupPrivilegeNameA(const char *sys, const DWORD *luid, char *name, DWORD *len)
 {
-    (void)sys;
+    if (!is_local_system_name_u8(sys)) { tt_set_last_error(1722 /* RPC_S_SERVER_UNAVAILABLE */); return FALSE; }
     if (!luid || !len || luid[1] || luid[0] < 2 || luid[0] >= sizeof priv_names / sizeof priv_names[0]) { tt_set_last_error(1313); return FALSE; }
     const char *n = priv_names[luid[0]]; DWORD l = (DWORD)strlen(n);
     if (*len < l + 1 || !name) { *len = l + 1; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     memcpy(name, n, l + 1);
     *len = l;
     return TRUE;
+}
+/* current thread's impersonation level (0=Anonymous, 1=Identification, 2=Impersonation, 3=Delegation), or -1 if not impersonating */
+int tt_thread_impersonation_level(void)
+{
+    token *t = thread_token(tt_current());
+    if (!t) return -1;
+    int lv = (int)(t->kind & 0xFFu);
+    token_unref(t);
+    return lv;
 }
 /* is a privilege (by LUID) held and enabled in the effective token (the thread's, else the process's) */
 bool tt_privilege_enabled(DWORD luid)

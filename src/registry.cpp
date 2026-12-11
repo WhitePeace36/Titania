@@ -76,6 +76,7 @@ using u16 = std::u16string;
 #define HKEY_CURRENT_CONFIG ((HANDLE)(ULONG_PTR)0x80000005)
 
 bool tt_privilege_enabled(DWORD luid);   /* security.cpp */
+int tt_thread_impersonation_level(void); /* security.cpp */
 __thread int tt_reg_depth;
 __thread int tt_reg_sys;
 __thread bool tt_reg_app;
@@ -1293,16 +1294,16 @@ void seed_nls(Key *m, Key *tk)
     tt_system_code_pages(&acp, &oem);
     std::string src = env_source({ "TITANIA_LOCALE", "LC_ALL", "LC_TIME", "LANG", "TITANIA_UI_LANGUAGE", "LC_MESSAGES" });
     src += '|' + std::to_string(acp) + '|' + std::to_string(oem);
-    Key *cp = walk(m, u"System\\CurrentControlSet\\Control\\Nls\\CodePage", true);
+    Key *cp = walk(m, u"System\\ControlSet001\\Control\\Nls\\CodePage", true);
     if (source_current(tk, u"LocaleSourceNls", src) && has(cp, u"ACP")) return;
     char b[16];
     put_sz(cp, u"ACP", std::to_string(acp)); put_sz(cp, u"OEMCP", std::to_string(oem)); put_sz(cp, u"MACCP", std::to_string(mac_cp(acp)));
     DWORD lcid = tt_nls_lcid(tt_nls_user()), ui_lcid = tt_nls_lcid(tt_nls_ui());
-    Key *lang = walk(m, u"System\\CurrentControlSet\\Control\\Nls\\Language", true);
+    Key *lang = walk(m, u"System\\ControlSet001\\Control\\Nls\\Language", true);
     snprintf(b, sizeof b, "%04X", (unsigned)(lcid & 0xFFFF)); put_sz(lang, u"Default", std::string(b));
     snprintf(b, sizeof b, "%04X", (unsigned)(ui_lcid & 0xFFFF)); put_sz(lang, u"InstallLanguage", std::string(b));
     snprintf(b, sizeof b, "%08X", (unsigned)lcid);
-    put_sz(walk(m, u"System\\CurrentControlSet\\Control\\Nls\\Locale", true), u"", std::string(b));
+    put_sz(walk(m, u"System\\ControlSet001\\Control\\Nls\\Locale", true), u"", std::string(b));
     set_sz(tk, u"LocaleSourceNls", src);
 }
 /* HKCU\Control Panel\International: the user (format) locale's formats under the names Windows keeps them (GetLocaleInfo
@@ -1376,7 +1377,7 @@ void seed_zone(Key *m, Key *tk)
     src += '|'; src += zone;
     src += '|' + std::to_string((unsigned long long)st.st_ino) + '|' + std::to_string((long long)st.st_mtime) + '|' + std::to_string(tm.tm_year + 1900)
          + '|' + std::to_string((unsigned long long)hash);
-    Key *tzk = walk(m, u"System\\CurrentControlSet\\Control\\TimeZoneInformation", true);
+    Key *tzk = walk(m, u"System\\ControlSet001\\Control\\TimeZoneInformation", true);
     if (source_current(tk, u"LocaleSourceZone", src) && has(tzk, u"TimeZoneKeyName")) return;
     uint8_t tzi[44], years[TT_TZ_LAST - TT_TZ_FIRST + 1][44]; WCHAR key[128] = {}, sn[32] = {}, dn[32] = {};
     bool windows_id = tt_tz_host_registry(tzi, years, key, sn, dn);
@@ -1612,13 +1613,13 @@ void seed_identity(Key *m, Key *tk)
         if (!has(nt, u"DigitalProductId4")) { auto b = digital_product_id4(pid, date); set_binary(nt, u"DigitalProductId4", b.data(), b.size()); }
         now = date;   /* the 32-bit view gets the same time */
     }
-    for (const char16_t *path : { u"System\\CurrentControlSet\\Control\\ComputerName\\ComputerName",
-                                  u"System\\CurrentControlSet\\Control\\ComputerName\\ActiveComputerName" }) {
+    for (const char16_t *path : { u"System\\ControlSet001\\Control\\ComputerName\\ComputerName",
+                                  u"System\\ControlSet001\\Control\\ComputerName\\ActiveComputerName" }) {
         Key *cn = walk(m, path, true);
         if (!has(cn, u"ComputerName")) set_sz(cn, u"ComputerName", tt_fp::host_computer_name());
     }
     /* the DNS host name (GetComputerNameEx DNS forms, gethostname, GetNetworkParams; was the live host name) */
-    Key *tcp = walk(m, u"System\\CurrentControlSet\\Services\\Tcpip\\Parameters", true);
+    Key *tcp = walk(m, u"System\\ControlSet001\\Services\\Tcpip\\Parameters", true);
     if (!has(tcp, u"Hostname")) set_sz(tcp, u"Hostname", tt_fp::host_dns_name());
     if (!has(tcp, u"NV Hostname")) { std::string h; get_sz(tcp, u"Hostname", &h); set_sz(tcp, u"NV Hostname", h); }
     if (!has(tcp, u"Domain")) set_sz(tcp, u"Domain", "");
@@ -1694,10 +1695,24 @@ void seed_skeleton(Key *tk)
     }
     set_sz(tk, u"Skeleton", stamp);
 }
+void set_link(Key *k);
 /* persistent defaults: only written when missing so users/games can change them */
 void seed_defaults()
 {
     Key *m = &reg.machine;
+    /* CurrentControlSet is a REG_LINK symlink to ControlSet001 (Windows); migrate any pre-existing children */
+    Key *cs001 = walk(m, u"System\\ControlSet001", true);
+    Key *ccs = walk(m, u"System\\CurrentControlSet", true);
+    if (!ccs->children.empty()) {
+        merge_missing(cs001, ccs);
+        for (auto &c : ccs->children) { record(OP_DELKEY, c.second); free_tree(c.second); }
+        ccs->children.clear();
+    }
+    if (!ccs->link) set_link(ccs);
+    if (!has(ccs, u"SymbolicLinkValue")) {
+        static const char16_t ccs_target[] = u"\\REGISTRY\\Machine\\System\\ControlSet001";
+        put_value(ccs, u"SymbolicLinkValue", REG_LINK, ccs_target, sizeof(ccs_target) - sizeof(char16_t));
+    }
     /* an existing prefix (seeded before) that has no 32-bit registry view yet: see migrate_wow64 */
     /* Titania's own data: HKLM\SECURITY\Runtime, which programs cannot open (find_key). A prefix from before kept it in
      * HKLM\Software\Titania, where any program could read it: moved (bug: a program saw a "Titania" key) */
@@ -1971,15 +1986,18 @@ void seed_defaults()
                 if (!has(lib, u"Version")) set_sz(lib, u"Version", "1.0");
             }
     }
-    walk(m, u"System\\CurrentControlSet\\Control\\Session Manager\\Environment", true);
-    walk(m, u"System\\CurrentControlSet\\Hardware Profiles\\Current", true);   /* HKEY_CURRENT_CONFIG */
+    walk(m, u"Software\\Classes\\CLSID", true);
+    walk(m, u"Software\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\009", true);
+    walk(m, u"Software\\Wow6432Node\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\009", true);
+    walk(cs001, u"Control\\Session Manager\\Environment", true);
+    walk(cs001, u"Hardware Profiles\\Current\\Software", true);   /* HKEY_CURRENT_CONFIG */
     /* FIPS mode off, as BCryptGetFipsAlgorithmMode reports (Vista+ location) */
-    Key *fips = walk(m, u"System\\CurrentControlSet\\Control\\Lsa\\FipsAlgorithmPolicy", true);
+    Key *fips = walk(cs001, u"Control\\Lsa\\FipsAlgorithmPolicy", true);
     if (!has(fips, u"Enabled")) set_dword(fips, u"Enabled", 0);
     /* present on every Windows; Chromium's DNS config watcher refuses to start without them */
-    walk(m, u"System\\CurrentControlSet\\Services\\Tcpip\\Parameters", true);
-    walk(m, u"System\\CurrentControlSet\\Services\\Tcpip6\\Parameters", true);
-    walk(m, u"System\\CurrentControlSet\\Services\\Dnscache\\Parameters", true);
+    walk(cs001, u"Services\\Tcpip\\Parameters", true);
+    walk(cs001, u"Services\\Tcpip6\\Parameters", true);
+    walk(cs001, u"Services\\Dnscache\\Parameters", true);
     Key *desk = walk(reg.current_user, u"Control Panel\\Desktop", true);
     if (!has(desk, u"LogPixels")) set_dword(desk, u"LogPixels", 96);
     walk(reg.current_user, u"Software\\Classes", true);   /* HKCR's user half: Windows always has it */
@@ -2060,7 +2078,7 @@ Key *root_key(HANDLE h)
     if (h == HKEY_LOCAL_MACHINE) return &reg.machine;
     if (h == HKEY_CURRENT_USER) return reg.current_user;
     if (h == HKEY_USERS) return &reg.users;
-    if (h == HKEY_CURRENT_CONFIG) return walk(&reg.machine, u"System\\CurrentControlSet\\Hardware Profiles\\Current", true);
+    if (h == HKEY_CURRENT_CONFIG) return walk(&reg.machine, u"System\\ControlSet001\\Hardware Profiles\\Current", true);
     return nullptr;
 }
 
@@ -2867,6 +2885,17 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
     if (!p) { *out = nullptr; return no_key(); }
     int view = open_view(sam, pview);
     DWORD want = sam & ~(DWORD)(KEY_WOW64_32KEY | KEY_WOW64_64KEY);
+    if (tt_reg_depth > 0 && tt_reg_app) {
+        int imp = tt_thread_impersonation_level();
+        if (imp >= 0 && imp < 2 /* SecurityImpersonation */) {
+            *out = nullptr;
+            return imp == 0 ? 1347 /* ERROR_CANT_OPEN_ANONYMOUS */ : 1346 /* ERROR_BAD_IMPERSONATION_LEVEL */;
+        }
+        if ((want & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !tt_privilege_enabled(8 /* SeSecurityPrivilege */)) {
+            *out = nullptr;
+            return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
+        }
+    }
     /* the rights a handle to k gets: what the descriptor grants (a key just made: what was asked for, its creator's);
      * re-evaluate app_checks() here because find_key() may have just committed init_sd or caught up a cross-process SD */
     auto grant = [&](Key *k, bool made, DWORD *g) -> LONG {
@@ -2920,6 +2949,17 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
     if (!r) r = grant(k, created, &g);
     if (r) { *out = nullptr; return r; }
     if (disp) *disp = created ? 1 /* REG_CREATED_NEW_KEY */ : 2 /* REG_OPENED_EXISTING_KEY */;
+    if (!create && !(opt & REG_OPTION_OPEN_LINK) && k->hive == 0 && k->name == u"009") {
+        int hive = 0; u16 path;
+        if (key_path(k, &hive, &path) && hive == 0) {
+            u16 lp = lower(path);
+            if (lp == u"software\\microsoft\\windows nt\\currentversion\\perflib\\009" ||
+                lp == u"software\\wow6432node\\microsoft\\windows nt\\currentversion\\perflib\\009") {
+                *out = (HANDLE)(ULONG_PTR)0x80000050u /* HKEY_PERFORMANCE_TEXT */;
+                return ERROR_SUCCESS;
+            }
+        }
+    }
     *out = new_handle(k, view, g);
     return ERROR_SUCCESS;
 }
@@ -3259,6 +3299,7 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
         if (n < unit || v[n - 1] || (unit == 2 && v[n - 2])) v.insert(v.end(), unit, 0);
     }
     bool was_expand = t == REG_EXPAND_SZ;
+    DWORD raw_need = (DWORD)v.size();
     if (t == REG_EXPAND_SZ && !(flags & 0x10000000)) {
         /* expand %VAR% (RRF_NOEXPAND not set); RegGetValueA too (bug: it returned the raw string) */
         if (!ansi) {
@@ -3278,11 +3319,15 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
     if (type) *type = t;
     if (!len) return bad;
     DWORD need = (DWORD)v.size();
-    if (ansi && !data && was_expand) need++;   /* RegGetValueA asks for one byte more than it writes (Windows) */
-    if (data && *len < need) { *len = need; return done(bad ? bad : ERROR_MORE_DATA); }
+    DWORD ret_need = need;
+    if (ansi && was_expand) {
+        if (!data) ret_need = need + 1;   /* RegGetValueA asks for one byte more than it writes (Windows) */
+        else if (!(flags & 0x10000000) && raw_need > ret_need) ret_need = raw_need;
+    }
+    if (data && *len < ret_need) { *len = ret_need; return done(bad ? bad : ERROR_MORE_DATA); }
     if (data && !mem_out(data, need)) return ERROR_NOACCESS;
     if (data && need) memcpy(data, v.data(), need);
-    *len = need;
+    *len = ret_need;
     return bad ? done(bad) : ERROR_SUCCESS;
 }
 
@@ -3628,6 +3673,17 @@ LONG unload_key(HANDLE h, const char16_t *sub)
     size_t i = 0;
     while (i < mounts.size() && mounts[i].root != k) i++;
     if (i == mounts.size()) return k == reg.current_user || k == &reg.machine || k == &reg.users ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER;
+    /* refuse to unload while any live handle references k or its subtree */
+    int cap = std::max(64, tt_handle_enum(nullptr, 0, false) + 64);
+    std::vector<HANDLE> open_hs((size_t)cap);
+    int nh = tt_handle_enum(open_hs.data(), cap, false);
+    for (int hi = 0; hi < nh; hi++) {
+        tt::Ref o = tt::handle(open_hs[hi], TT_OBJ_KEY);
+        if (!o) continue;
+        auto in_sub = [&](Key *x) { for (; x; x = x->parent) if (x == k) return true; return false; };
+        if (in_sub((Key *)o->u.key.node) || (o->u.key.cr && in_sub((Key *)o->u.key.mnode)))
+            return ERROR_ACCESS_DENIED;
+    }
     if (!save_tree(k, mounts[i].file, true)) tt_log("registry: cannot write %s\n", mounts[i].file.c_str());
     mounts.erase(mounts.begin() + (long)i);
     if (k->parent) {
@@ -4172,7 +4228,7 @@ bool tt_fp::sync_disk_table(const std::vector<std::string> &keys, const std::vec
     Txn t(0);   /* SECURITY and SYSTEM: both in HKLM's hive, one update */
     Key *rt = walk(&reg.machine, PRIVATE_KEY, true);
     Key *k = rt ? child(rt, u"Disks", true, nullptr, true) : nullptr;
-    Key *svc = walk(&reg.machine, u"SYSTEM\\CurrentControlSet\\Services\\disk", true);
+    Key *svc = walk(&reg.machine, u"SYSTEM\\ControlSet001\\Services\\disk", true);
     Key *vis = svc ? child(svc, u"Enum", true, nullptr, true) : nullptr;
     if (!k || k->deleted || !vis || vis->deleted) return false;
     read(k, es);
@@ -4385,10 +4441,35 @@ static WINAPI LONG tt_RegDisablePredefinedCache(void) { TT_REG_CALL; return ERRO
 
 static WINAPI LONG tt_RegQueryValueExW(HANDLE k, LPCWSTR n, DWORD *res, DWORD *t, BYTE *d, DWORD *l) { Str sn(n); TT_REG_CALL_ARGS(sn.ok); (void)res; return query_value(k, sn.s, t, d, l, false); }
 static WINAPI LONG tt_RegQueryValueExA(HANDLE k, LPCSTR n, DWORD *res, DWORD *t, BYTE *d, DWORD *l) { TT_REG_CALL_ARGS(str_ok(n)); (void)res; u16 s = from_a(n); return query_value(k, n ? s.c_str() : nullptr, t, d, l, true); }
+static LONG query_default_value(HANDLE k, const char16_t *sub, void *d, LONG *l, bool ansi)
+{
+    DWORD n = l ? (DWORD)*l : 0;
+    LONG r = get_value(k, sub, nullptr, 0x2, nullptr, d, l ? &n : nullptr, ansi);
+    if (r == ERROR_FILE_NOT_FOUND) {
+        /* RegQueryValue returns empty string "" when the key exists but has no default value (Windows) */
+        HANDLE opened = nullptr;
+        LONG check = (sub && *sub) ? open_key(k, sub, false, &opened, nullptr, false, KEY_QUERY) : ERROR_SUCCESS;
+        if (opened) tt_handle_close(opened);
+        if (!check && (!sub || !*sub)) {
+            tt::ScopedLock lk(reg.lock);
+            if (!key_of(k)) check = no_key();
+        }
+        if (!check) {
+            DWORD unit = ansi ? 1 : 2;
+            if (d && l && n < unit) { *l = (LONG)unit; return ERROR_MORE_DATA; }
+            if (d && !mem_out(d, unit)) return ERROR_NOACCESS;
+            if (d) memset(d, 0, unit);
+            if (l) *l = (LONG)unit;
+            return ERROR_SUCCESS;
+        }
+    }
+    if (l) *l = (LONG)n;
+    return r;
+}
 static WINAPI LONG tt_RegQueryValueW(HANDLE k, LPCWSTR sub, LPWSTR d, LONG *l)
-{ Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(l)); DWORD n = l ? (DWORD)*l : 0; LONG r = get_value(k, ssub.s, nullptr, 0x2, nullptr, d, l ? &n : nullptr, false); if (l) *l = (LONG)n; return r; }
+{ Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(l)); return query_default_value(k, ssub.s, d, l, false); }
 static WINAPI LONG tt_RegQueryValueA(HANDLE k, LPCSTR sub, LPSTR d, LONG *l)
-{ TT_REG_CALL_ARGS(str_ok(sub) && out_ok(l)); u16 s = from_a(sub); DWORD n = l ? (DWORD)*l : 0; LONG r = get_value(k, s.c_str(), nullptr, 0x2, nullptr, d, l ? &n : nullptr, true); if (l) *l = (LONG)n; return r; }
+{ TT_REG_CALL_ARGS(str_ok(sub) && out_ok(l)); u16 s = from_a(sub); return query_default_value(k, s.c_str(), d, l, true); }
 static WINAPI LONG tt_RegGetValueW(HANDLE k, LPCWSTR sub, LPCWSTR v, DWORD f, DWORD *t, void *d, DWORD *l) { Str ssub(sub); Str sv(v); TT_REG_CALL_ARGS(ssub.ok && sv.ok && out_ok(t) && out_ok(l)); return get_value(k, ssub.s, sv.s, f, t, d, l, false); }
 static WINAPI LONG tt_RegGetValueA(HANDLE k, LPCSTR sub, LPCSTR v, DWORD f, DWORD *t, void *d, DWORD *l)
 { TT_REG_CALL_ARGS(str_ok(sub) && str_ok(v) && out_ok(t) && out_ok(l)); u16 s = from_a(sub), n = from_a(v); return get_value(k, sub ? s.c_str() : nullptr, v ? n.c_str() : nullptr, f, t, d, l, true); }

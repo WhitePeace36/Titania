@@ -111,11 +111,15 @@ NTSTATUS capture_oa(const OA *oa, tt_oa &out, bool create)
 }
 
 /* the three-argument APC of NtQueueApcThread on kernel32's one-argument queue */
-struct apc3 { void (WINAPI *fn)(ULONG_PTR, ULONG_PTR, ULONG_PTR); ULONG_PTR a1, a2, a3; };
+struct apc3 { void (WINAPI *fn)(ULONG_PTR, ULONG_PTR, ULONG_PTR); ULONG_PTR a1, a2, a3; tt_object *reserve; };
 void WINAPI apc3_thunk(ULONG_PTR p)
 {
     apc3 a = *(apc3 *)p;
     free((void *)p);
+    if (a.reserve) {
+        __atomic_store_n(&a.reserve->nt_busy, 0u, __ATOMIC_RELEASE);
+        tt_object_release(a.reserve);
+    }
     a.fn(a.a1, a.a2, a.a3);
 }
 NTSTATUS create_thread(HANDLE *out, HANDLE process, void *start, void *arg, bool suspended, bool hide_dbg,
@@ -633,55 +637,60 @@ NTSTATUS tt_nt_set_context_thread_internal(HANDLE ht, const CONTEXT *ctx)
 {
     return nt_set_context_thread_impl(ht, ctx, false);
 }
-static WINAPI NTSTATUS tt_NtQueueApcThread(HANDLE h, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
+static NTSTATUS queue_apc_with_reserve(HANDLE h, HANDLE reserve, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
 {
     tt::Ref r;
     if (NTSTATUS st = thread_ref(h, r)) return st;
     if (!tt_process_access_ok(h, 0x10 /* THREAD_SET_CONTEXT */)) return ST_ACCESS_DENIED;
-    if (!fn) return ST_INVALID_PARAMETER;
+    tt::Ref res;
+    if (reserve) {
+        if (tt_is_pseudo_handle(reserve)) return ST_OBJECT_TYPE_MISMATCH;
+        res = tt::handle(reserve, 0);
+        if (!res) return ST_INVALID_HANDLE;
+        if (res->type != TT_OBJ_CUSTOM || res->u.custom.kind != 'R' ||
+            !res->u.custom.data || *(const ULONG *)res->u.custom.data != 0 /* MemoryReserveObjectTypeUserApc */)
+            return ST_OBJECT_TYPE_MISMATCH;
+        if (__atomic_exchange_n(&res->nt_busy, 1u, __ATOMIC_ACQ_REL) != 0)
+            return (NTSTATUS)0xC00000F0u /* STATUS_INVALID_PARAMETER_2 */;
+    }
+    if (!fn) {
+        if (res) __atomic_store_n(&res->nt_busy, 0u, __ATOMIC_RELEASE);
+        return ST_INVALID_PARAMETER;
+    }
     apc3 *a = (apc3 *)malloc(sizeof *a);
-    if (!a) return ST_NO_MEMORY;
-    a->fn = (void (WINAPI *)(ULONG_PTR, ULONG_PTR, ULONG_PTR))fn; a->a1 = a1; a->a2 = a2; a->a3 = a3;
+    if (!a) {
+        if (res) __atomic_store_n(&res->nt_busy, 0u, __ATOMIC_RELEASE);
+        return ST_NO_MEMORY;
+    }
+    a->fn = (void (WINAPI *)(ULONG_PTR, ULONG_PTR, ULONG_PTR))fn;
+    a->a1 = a1; a->a2 = a2; a->a3 = a3;
+    a->reserve = res.get();
     API(qa, "kernel32", QueueUserAPC, DWORD (WINAPI *QueueUserAPC_t)(void *, HANDLE, ULONG_PTR));
     KeepLastError keep;
-    if (!qa((void *)apc3_thunk, h, (ULONG_PTR)a)) { free(a); return last_status(); }
+    if (!qa((void *)apc3_thunk, h, (ULONG_PTR)a)) {
+        if (res) __atomic_store_n(&res->nt_busy, 0u, __ATOMIC_RELEASE);
+        free(a);
+        return last_status();
+    }
+    res.release(); /* ownership transferred to apc3_thunk */
     return ST_SUCCESS;
 }
-static NTSTATUS apc_reserve_validate(HANDLE reserve)
+static WINAPI NTSTATUS tt_NtQueueApcThread(HANDLE h, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
 {
-    if (!reserve) return ST_SUCCESS;
-    if (tt_is_pseudo_handle(reserve)) return ST_OBJECT_TYPE_MISMATCH;
-    tt::Ref res = tt::handle(reserve, 0);
-    if (!res) return ST_INVALID_HANDLE;
-    if (res->type != TT_OBJ_CUSTOM || res->u.custom.kind != 'R' ||
-        !res->u.custom.data || *(const ULONG *)res->u.custom.data != 0 /* MemoryReserveObjectTypeUserApc */)
-        return ST_OBJECT_TYPE_MISMATCH;
-    return ST_SUCCESS;
+    return queue_apc_with_reserve(h, nullptr, fn, a1, a2, a3);
 }
 /* reserve: a UserApc reserve object or, in Ex on Windows 11, QUEUE_USER_APC_FLAGS (special APCs are
  * not available: they would interrupt the thread anywhere) */
 static WINAPI NTSTATUS tt_NtQueueApcThreadEx(HANDLE h, HANDLE reserve, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
 {
     if ((ULONG_PTR)reserve == 1) return ST_NOT_SUPPORTED;
-    {
-        tt::Ref r;
-        if (NTSTATUS st = thread_ref(h, r)) return st;
-        if (!tt_process_access_ok(h, 0x10 /* THREAD_SET_CONTEXT */)) return ST_ACCESS_DENIED;
-    }
-    if (NTSTATUS st = apc_reserve_validate(reserve)) return st;
-    return tt_NtQueueApcThread(h, fn, a1, a2, a3);
+    return queue_apc_with_reserve(h, reserve, fn, a1, a2, a3);
 }
 static WINAPI NTSTATUS tt_NtQueueApcThreadEx2(HANDLE h, HANDLE reserve, ULONG flags, void *fn, ULONG_PTR a1, ULONG_PTR a2, ULONG_PTR a3)
 {
     if (flags & 1) return ST_NOT_SUPPORTED;
     if (flags) return ST_INVALID_PARAMETER;
-    {
-        tt::Ref r;
-        if (NTSTATUS st = thread_ref(h, r)) return st;
-        if (!tt_process_access_ok(h, 0x10 /* THREAD_SET_CONTEXT */)) return ST_ACCESS_DENIED;
-    }
-    if (NTSTATUS st = apc_reserve_validate(reserve)) return st;
-    return tt_NtQueueApcThread(h, fn, a1, a2, a3);
+    return queue_apc_with_reserve(h, reserve, fn, a1, a2, a3);
 }
 /* delivers the calling thread's queued APCs and consumes its user-mode alert flag */
 static WINAPI NTSTATUS tt_NtTestAlert(void)
@@ -703,8 +712,20 @@ static WINAPI BOOL tt_QueueUserAPC2(void *fn, HANDLE thread, ULONG_PTR data, int
 
 static WINAPI NTSTATUS tt_NtTerminateProcess(HANDLE h, LONG code)
 {
-    /* a NULL handle: every other thread of this process ends, the caller goes on (bug: STATUS_NOT_SUPPORTED) */
-    if (!h) { extern void tt_terminate_other_threads(UINT code); tt_terminate_other_threads((UINT)code); return ST_SUCCESS; }
+    /* First NULL handle: terminate all other threads and remember exit code; second NULL handle: exit self with that code */
+    if (!h) {
+        static int null_term_seen;
+        static UINT null_term_code;
+        if (__atomic_exchange_n(&null_term_seen, 1, __ATOMIC_ACQ_REL) != 0) {
+            UINT c = __atomic_load_n(&null_term_code, __ATOMIC_ACQUIRE);
+            API(ep, "kernel32", ExitProcess, void (WINAPI *ExitProcess_t)(UINT));
+            ep(c);
+        }
+        __atomic_store_n(&null_term_code, (UINT)code, __ATOMIC_RELEASE);
+        extern void tt_terminate_other_threads(UINT code);
+        tt_terminate_other_threads((UINT)code);
+        return ST_SUCCESS;
+    }
     tt::Ref pr; bool self = false;
     if (NTSTATUS st = process_ref(h, pr, &self)) return st;
     API(tp, "kernel32", TerminateProcess, BOOL (WINAPI *TerminateProcess_t)(HANDLE, UINT));

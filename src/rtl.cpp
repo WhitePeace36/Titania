@@ -640,15 +640,54 @@ static WINAPI NTSTATUS tt_LdrGetProcedureAddressForCaller(HMODULE m, const ANSI_
 {
     return ldr_get_proc_impl(m, name, ord, out, flags, caller ? caller : __builtin_return_address(0));
 }
-/* a module's export by name, without load side effects or LastError clobber (NULL if absent) */
+static WINAPI void *tt_RtlImageDirectoryEntryToData(HMODULE base, BOOLEAN image, USHORT dir, ULONG *size);
+/* a module's export by name, without load side effects or LastError clobber (NULL if absent or forwarded) */
 static WINAPI void *tt_RtlFindExportedRoutineByName(HMODULE m, const char *name)
 {
-    if (!m || !name) return nullptr;
+    size_t nlen = 0;
+    if (!m || !name || !tt_safe_cstrnlen(name, 4096, &nlen)) return nullptr;
     extern bool tt_is_wine_name(const char *n);
     extern bool tt_wine_name_allowed(const void *caller);
     if (tt_is_wine_name(name) && !tt_wine_name_allowed(__builtin_return_address(0))) {
         if (tt::with_module_by_addr(m, [](tt_module *tm) { return tm && tm->builtin; }))
             return nullptr;
+    }
+    /* Reject forwarded exports: RtlFindExportedRoutineByName inspects the module's own EAT only. */
+    ULONG exp_size = 0;
+    const BYTE *base = (const BYTE *)m;
+    const BYTE *exp = (const BYTE *)tt_RtlImageDirectoryEntryToData(m, TRUE, 0, &exp_size);
+    if (exp && exp_size >= 40 && tt_mem_readable(exp, 40)) {
+        DWORD num_funcs, num_names, rva_funcs, rva_names, rva_ords;
+        memcpy(&num_funcs, exp + 20, 4);
+        memcpy(&num_names, exp + 24, 4);
+        memcpy(&rva_funcs, exp + 28, 4);
+        memcpy(&rva_names, exp + 32, 4);
+        memcpy(&rva_ords,  exp + 36, 4);
+        if (num_names && num_funcs && rva_funcs && rva_names && rva_ords &&
+            tt_mem_readable(base + rva_names, (size_t)num_names * 4) &&
+            tt_mem_readable(base + rva_ords,  (size_t)num_names * 2) &&
+            tt_mem_readable(base + rva_funcs, (size_t)num_funcs * 4)) {
+            const DWORD *names = (const DWORD *)(base + rva_names);
+            const WORD  *ords  = (const WORD  *)(base + rva_ords);
+            const DWORD *funcs = (const DWORD *)(base + rva_funcs);
+            uintptr_t exp_rva = (uintptr_t)(exp - base);
+            DWORD lo = 0, hi = num_names;
+            while (lo < hi) {
+                DWORD mid = lo + (hi - lo) / 2;
+                const char *en = (const char *)(base + names[mid]);
+                size_t elen = 0;
+                if (!tt_safe_cstrnlen(en, 4096, &elen)) break;
+                int cmp = strcmp(name, en);
+                if (cmp == 0) {
+                    WORD ord = ords[mid];
+                    if (ord >= num_funcs) return nullptr;
+                    DWORD fn_rva = funcs[ord];
+                    if (fn_rva >= exp_rva && fn_rva < exp_rva + exp_size) return nullptr;
+                    break;
+                }
+                if (cmp < 0) hi = mid; else lo = mid + 1;
+            }
+        }
     }
     DWORD saved = tt_get_last_error();
     void *fn = k32<void *(WINAPI *)(HMODULE, const char *)>("GetProcAddress")(m, name);
