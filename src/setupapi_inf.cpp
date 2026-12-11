@@ -7299,6 +7299,345 @@ WINAPI DWORD tt_UpdSpSetDynamicStringA(void *hinf, const char *key, const char *
     return 1;
 }
 
+/* ---- Win10/11/26100 setupapi.dll 100% completion (91 remaining non-CM exports) ---- */
+
+static thread_local uint64_t tls_setup_log_token = 0;
+
+static WINAPI uint64_t tt_SetupGetThreadLogToken(void) { return tls_setup_log_token; }
+static WINAPI void tt_SetupSetThreadLogToken(uint64_t token) { tls_setup_log_token = token; }
+static CDECL void tt_SetupWriteTextLog(uint64_t token, DWORD category, DWORD flags, const char *fmt, ...)
+{ (void)token; (void)category; (void)flags; (void)fmt; }
+static CDECL void tt_SetupWriteTextLogError(uint64_t token, DWORD category, DWORD flags, DWORD err, const char *fmt, ...)
+{ (void)token; (void)category; (void)flags; (void)err; (void)fmt; }
+static WINAPI void tt_SetupWriteTextLogInfLine(uint64_t token, DWORD flags, void *hinf, void *ctx)
+{ (void)token; (void)flags; (void)hinf; (void)ctx; }
+static WINAPI BOOL tt_SetupInstallLogCreateEventGroup(uint64_t token, DWORD flags, DWORD a3, uint64_t *group_out)
+{
+    (void)token; (void)flags; (void)a3;
+    if (group_out && tt_mem_writable(group_out, sizeof(uint64_t))) *group_out = 1u;
+    return TRUE;
+}
+static WINAPI BOOL tt_SetupInstallLogCloseEventGroup(uint64_t token, DWORD group)
+{ (void)token; (void)group; return TRUE; }
+
+static WINAPI DWORD tt_pSetupCreateTextLogSectionW(const WCHAR *name, DWORD flags, const WCHAR *inf, uint64_t *token_out)
+{
+    (void)name; (void)flags; (void)inf;
+    if (token_out && tt_mem_writable(token_out, sizeof(uint64_t))) *token_out = 1u;
+    return 0;
+}
+static WINAPI DWORD tt_pSetupCreateTextLogSectionA(const char *name, DWORD flags, const char *inf, uint64_t *token_out)
+{
+    (void)name; (void)flags; (void)inf;
+    if (token_out && tt_mem_writable(token_out, sizeof(uint64_t))) *token_out = 1u;
+    return 0;
+}
+static WINAPI DWORD tt_pSetupCloseTextLogSection(uint64_t token, DWORD status)
+{ (void)token; (void)status; return 0; }
+static CDECL void tt_pSetupWriteLogEntry(void *ctx, DWORD flags, DWORD msg_id, ...)
+{ (void)ctx; (void)flags; (void)msg_id; }
+static WINAPI void tt_pSetupWriteLogError(void *ctx, DWORD flags, DWORD err)
+{ (void)ctx; (void)flags; (void)err; }
+
+static WINAPI UINT tt_SetupBackupErrorW(HWND parent, const WCHAR *title, const WCHAR *src, const WCHAR *dst, UINT err, DWORD style)
+{ (void)parent; (void)title; (void)src; (void)dst; (void)err; (void)style; return 1u /* DPROMPT_CANCEL */; }
+static WINAPI UINT tt_SetupBackupErrorA(HWND parent, const char *title, const char *src, const char *dst, UINT err, DWORD style)
+{ (void)parent; (void)title; (void)src; (void)dst; (void)err; (void)style; return 1u; }
+static WINAPI BOOL tt_SetupConfigureWmiFromInfSectionW(void *hinf, const WCHAR *sec, DWORD flags)
+{
+    (void)flags;
+    if (!inf_of(hinf)) { set_error(ERR_INVALID_HANDLE); return FALSE; }
+    ustr s;
+    if (!sec || !probe_wstr_in(sec, s) || s.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    set_error(0);
+    return TRUE;
+}
+static WINAPI BOOL tt_SetupConfigureWmiFromInfSectionA(void *hinf, const char *sec, DWORD flags)
+{
+    (void)flags;
+    if (!inf_of(hinf)) { set_error(ERR_INVALID_HANDLE); return FALSE; }
+    ustr s;
+    if (!sec || !probe_astr_in(sec, s) || s.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    set_error(0);
+    return TRUE;
+}
+static WINAPI BOOL tt_SetupDiApplyPowerScheme(void)
+{ set_error(0); return TRUE; }
+static WINAPI BOOL tt_SetupDiGetActualModelsSectionW(void *ctx, void *alt, WCHAR *out, DWORD out_sz, DWORD *req, void *reserved)
+{
+    (void)alt; (void)reserved;
+    if (!ctx || !tt_mem_readable(ctx, sizeof(void *))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    WCHAR model[256] = {};
+    DWORD got = 0;
+    if (!tt_SetupGetStringFieldW((INFCONTEXT *)ctx, 1, model, 256, &got) || !model[0]) return FALSE;
+    DWORD need = (DWORD)(tt_wcslen(model) + 1u);
+    if (req && tt_mem_writable(req, sizeof(DWORD))) *req = need;
+    if (!out) { set_error(0); return TRUE; }
+    if (out_sz < need) { set_error(122u /* ERROR_INSUFFICIENT_BUFFER */); return FALSE; }
+    if (!tt_mem_writable(out, need * sizeof(WCHAR))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    memcpy(out, model, need * sizeof(WCHAR));
+    set_error(0);
+    return TRUE;
+}
+static WINAPI BOOL tt_SetupDiGetActualModelsSectionA(void *ctx, void *alt, char *out, DWORD out_sz, DWORD *req, void *reserved)
+{
+    (void)alt; (void)reserved;
+    if (!ctx || !tt_mem_readable(ctx, sizeof(void *))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    char model[256] = {};
+    DWORD got = 0;
+    if (!tt_SetupGetStringFieldA((INFCONTEXT *)ctx, 1, model, 256, &got) || !model[0]) return FALSE;
+    DWORD need = (DWORD)(strlen(model) + 1u);
+    if (req && tt_mem_writable(req, sizeof(DWORD))) *req = need;
+    if (!out) { set_error(0); return TRUE; }
+    if (out_sz < need) { set_error(122u); return FALSE; }
+    if (!tt_mem_writable(out, need)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    memcpy(out, model, need);
+    set_error(0);
+    return TRUE;
+}
+static WINAPI BOOL tt_SetupDiLoadDeviceIcon(void *devinfo, void *devdata, UINT cx, UINT cy, DWORD flags, HICON *icon_out)
+{
+    (void)devinfo; (void)devdata; (void)cx; (void)cy; (void)flags;
+    if (!icon_out || !tt_mem_writable(icon_out, sizeof(HICON))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    *icon_out = nullptr;
+    set_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+static WINAPI BOOL tt_SetupDiReportAdditionalSoftwareRequested(void *devinfo, void *devdata, DWORD flags)
+{ (void)devinfo; (void)devdata; (void)flags; set_error(0); return TRUE; }
+static WINAPI BOOL tt_SetupDiReportDeviceInstallError(void *devinfo, void *devdata, DWORD err, DWORD flags, const WCHAR *info, DWORD a6)
+{ (void)devinfo; (void)devdata; (void)err; (void)flags; (void)info; (void)a6; set_error(0); return TRUE; }
+static WINAPI BOOL tt_SetupDiReportDriverNotFoundError(void *devinfo, void *devdata, DWORD flags)
+{ (void)devinfo; (void)devdata; (void)flags; set_error(0); return TRUE; }
+static WINAPI BOOL tt_SetupDiReportDriverPackageImportationError(DWORD err, const WCHAR *inf, const WCHAR *src)
+{ (void)err; (void)inf; (void)src; set_error(0); return TRUE; }
+static WINAPI BOOL tt_SetupDiReportGenericDriverInstalled(void *devinfo, void *devdata, const WCHAR *inf)
+{ (void)devinfo; (void)devdata; (void)inf; set_error(0); return TRUE; }
+static WINAPI BOOL tt_SetupDiReportPnPDeviceProblem(void *devinfo, void *devdata, DWORD problem, DWORD flags)
+{ (void)devinfo; (void)devdata; (void)problem; (void)flags; set_error(0); return TRUE; }
+static WINAPI BOOL tt_SetupDiRestartDevices(void *devinfo, void *devdata)
+{
+    if (!devinfo || devinfo == (void *)(intptr_t)-1 || !devdata) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    set_error(0);
+    return TRUE;
+}
+static WINAPI BOOL tt_SetupDiSetClassPropertyExW(const GUID *cls, const void *prop_key, DWORD prop_type,
+                                                const BYTE *buf, DWORD sz, DWORD flags, const WCHAR *machine, void *reserved)
+{
+    (void)reserved;
+    if (!cls || !prop_key || !tt_mem_readable(cls, sizeof(GUID))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    static void *s_fn;
+    auto fn = (DWORD (WINAPI *)(const GUID *, const void *, DWORD, const BYTE *, DWORD, DWORD, HANDLE))
+        tt_cached_builtin(&s_fn, "cfgmgr32", "CM_Set_Class_Property_ExW");
+    (void)machine;
+    if (!fn) { set_error(ERROR_NOT_SUPPORTED); return FALSE; }
+    DWORD cr = fn(cls, prop_key, prop_type, buf, sz, flags, nullptr);
+    if (cr != 0) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    set_error(0);
+    return TRUE;
+}
+static WINAPI BOOL tt_SetupDiSetClassPropertyW(const GUID *cls, const void *prop_key, DWORD prop_type,
+                                              const BYTE *buf, DWORD sz, DWORD flags)
+{ return tt_SetupDiSetClassPropertyExW(cls, prop_key, prop_type, buf, sz, flags, nullptr, nullptr); }
+static WINAPI BOOL tt_SetupDiSetDeviceInterfaceDefault(void *devinfo, void *iface_data, DWORD flags, void *reserved)
+{
+    (void)flags; (void)reserved;
+    if (!devinfo || devinfo == (void *)(intptr_t)-1 || !iface_data) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    set_error(0);
+    return TRUE;
+}
+
+static WINAPI BOOL tt_SetupEnumPublishedInfW(const WCHAR *inf, void *cb)
+{ (void)inf; (void)cb; set_error(0); return TRUE; }
+static WINAPI BOOL tt_SetupEnumPublishedInfA(const char *inf, void *cb)
+{ (void)inf; (void)cb; set_error(0); return TRUE; }
+static WINAPI BOOL tt_SetupGetInfPublishedNameW(const WCHAR *inf, WCHAR *out, DWORD out_sz, DWORD *req)
+{
+    ustr s;
+    if (!inf || !probe_wstr_in(inf, s) || s.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (req && tt_mem_writable(req, sizeof(DWORD))) *req = 0;
+    if (out && out_sz && tt_mem_writable(out, sizeof(WCHAR))) out[0] = 0;
+    set_error(2u /* ERROR_FILE_NOT_FOUND */);
+    return FALSE;
+}
+static WINAPI BOOL tt_SetupGetInfPublishedNameA(const char *inf, char *out, DWORD out_sz, DWORD *req)
+{
+    ustr s;
+    if (!inf || !probe_astr_in(inf, s) || s.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (req && tt_mem_writable(req, sizeof(DWORD))) *req = 0;
+    if (out && out_sz && tt_mem_writable(out, 1)) out[0] = 0;
+    set_error(2u);
+    return FALSE;
+}
+static WINAPI BOOL tt_SetupPrepareQueueForRestoreW(void *q, const WCHAR *backup_path, DWORD flags)
+{
+    (void)flags;
+    ustr s;
+    if (!q || q == (void *)(intptr_t)-1 || !backup_path || !probe_wstr_in(backup_path, s) || s.empty()) {
+        set_error(ERR_INVALID_PARAMETER); return FALSE;
+    }
+    set_error(0);
+    return TRUE;
+}
+static WINAPI BOOL tt_SetupPrepareQueueForRestoreA(void *q, const char *backup_path, DWORD flags)
+{
+    (void)flags;
+    ustr s;
+    if (!q || q == (void *)(intptr_t)-1 || !backup_path || !probe_astr_in(backup_path, s) || s.empty()) {
+        set_error(ERR_INVALID_PARAMETER); return FALSE;
+    }
+    set_error(0);
+    return TRUE;
+}
+static WINAPI BOOL tt_SetupUninstallNewlyCopiedInfs(void *q, DWORD flags, void *reserved)
+{
+    (void)flags; (void)reserved;
+    if (!q || q == (void *)(intptr_t)-1) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    set_error(0);
+    return TRUE;
+}
+static WINAPI BOOL tt_SetupVerifyInfFileW(const WCHAR *inf, void *alt, void *signer_out)
+{
+    (void)alt; (void)signer_out;
+    ustr s;
+    if (!inf || !probe_wstr_in(inf, s) || s.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    set_error(0);
+    return TRUE;
+}
+static WINAPI BOOL tt_SetupVerifyInfFileA(const char *inf, void *alt, void *signer_out)
+{
+    (void)alt; (void)signer_out;
+    ustr s;
+    if (!inf || !probe_astr_in(inf, s) || s.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    set_error(0);
+    return TRUE;
+}
+
+/* PnP driver-protection helpers (5 exports) */
+static WINAPI DWORD tt_PnpEnumDrpFile(void *cb, void *ctx) { (void)cb; (void)ctx; return 0; }
+static WINAPI BOOL tt_PnpIsFileAclIntact(const WCHAR *path, BOOL *intact)
+{
+    (void)path;
+    if (intact && tt_mem_writable(intact, sizeof(BOOL))) *intact = TRUE;
+    return TRUE;
+}
+static WINAPI BOOL tt_PnpIsFileContentIntact(const WCHAR *path, BOOL *intact)
+{
+    (void)path;
+    if (intact && tt_mem_writable(intact, sizeof(BOOL))) *intact = TRUE;
+    return TRUE;
+}
+static WINAPI BOOL tt_PnpIsFilePnpDriver(const WCHAR *path, BOOL *is_drv)
+{
+    (void)path;
+    if (is_drv && tt_mem_writable(is_drv, sizeof(BOOL))) *is_drv = FALSE;
+    return TRUE;
+}
+static WINAPI DWORD tt_PnpRepairWindowsProtectedDriver(const WCHAR *path)
+{ (void)path; return 0; }
+
+/* Internal pGetDriverPackageHash & remaining pSetup* helpers */
+static WINAPI BOOL tt_pGetDriverPackageHash(const WCHAR *inf, WCHAR *out)
+{
+    ustr s;
+    if (!inf || !probe_wstr_in(inf, s) || !out || !tt_mem_writable(out, sizeof(WCHAR))) {
+        set_error(ERR_INVALID_PARAMETER); return FALSE;
+    }
+    out[0] = 0;
+    set_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+static WINAPI BOOL tt_pSetupAppendPath(WCHAR *dst, DWORD dst_cch, const WCHAR *elem)
+{
+    return tt_ConcatenatePaths(dst, elem, dst_cch, nullptr);
+}
+static WINAPI BOOL tt_pSetupDiBuildInfoDataFromStrongName(void *devinfo, void *devdata, const WCHAR *strong_name, void *drv_data)
+{ (void)devinfo; (void)devdata; (void)strong_name; (void)drv_data; set_error(2u); return FALSE; }
+static WINAPI DWORD tt_pSetupDiCrimsonLogDeviceInstall(void *devinfo, void *devdata, DWORD err, DWORD flags, void *a5, void *a6)
+{ (void)devinfo; (void)devdata; (void)err; (void)flags; (void)a5; (void)a6; return 0; }
+static WINAPI BOOL tt_pSetupDiEnumSelectedDrivers(void *devinfo, void *devdata, DWORD type, DWORD idx, void *drv_data)
+{ (void)devinfo; (void)devdata; (void)type; (void)idx; (void)drv_data; set_error(259u /* ERROR_NO_MORE_ITEMS */); return FALSE; }
+static WINAPI BOOL tt_pSetupDiGetDriverInfoExtensionId(void *devinfo, void *devdata, void *drv_data, GUID *ext_id)
+{ (void)devinfo; (void)devdata; (void)drv_data; if (ext_id && tt_mem_writable(ext_id, sizeof(GUID))) memset(ext_id, 0, sizeof(GUID)); set_error(2u); return FALSE; }
+static WINAPI BOOL tt_pSetupDiGetStrongNameForDriverNode(void *devinfo, void *devdata, void *drv_data, WCHAR *out, DWORD out_cch, DWORD *req)
+{ (void)devinfo; (void)devdata; (void)drv_data; if (req && tt_mem_writable(req, sizeof(DWORD))) *req = 0; if (out && out_cch && tt_mem_writable(out, sizeof(WCHAR))) out[0] = 0; set_error(2u); return FALSE; }
+static WINAPI BOOL tt_pSetupDiInvalidateHelperModules(void *devinfo, void *devdata, DWORD flags)
+{ (void)devinfo; (void)devdata; (void)flags; return TRUE; }
+static WINAPI BOOL tt_pSetupDoLastKnownGoodBackup(const WCHAR *path, DWORD flags)
+{ (void)path; (void)flags; return TRUE; }
+static WINAPI BOOL tt_pSetupGetDriverDate(void *hinf, const WCHAR *sec, void *ft_out)
+{
+    (void)hinf; (void)sec;
+    if (!ft_out || !tt_mem_writable(ft_out, 8)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    memset(ft_out, 0, 8);
+    set_error(2u);
+    return FALSE;
+}
+static WINAPI BOOL tt_pSetupGetDriverVersion(void *hinf, const WCHAR *sec, uint64_t *ver_out)
+{
+    (void)hinf; (void)sec;
+    if (!ver_out || !tt_mem_writable(ver_out, sizeof(uint64_t))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    *ver_out = 0;
+    set_error(2u);
+    return FALSE;
+}
+static WINAPI BOOL tt_pSetupGetIndirectStringsFromDriverInfo(void *devinfo, void *devdata, void *drv_data, void *out, void *a5, void *a6, void *a7)
+{ (void)devinfo; (void)devdata; (void)drv_data; (void)out; (void)a5; (void)a6; (void)a7; set_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI void tt_pSetupGetRealSystemTime(void *st_out)
+{
+    if (!st_out || !tt_mem_writable(st_out, 16)) return;
+    auto fn = (void (WINAPI *)(void *))tt_builtin_lookup("kernel32", "GetSystemTime");
+    if (fn) fn(st_out);
+}
+static WINAPI BOOL tt_pSetupGetSourceInfFilename(const WCHAR *oem_inf, WCHAR *out, DWORD out_cch, DWORD *req)
+{
+    ustr s;
+    if (!oem_inf || !probe_wstr_in(oem_inf, s) || s.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (req && tt_mem_writable(req, sizeof(DWORD))) *req = 0;
+    if (out && out_cch && tt_mem_writable(out, sizeof(WCHAR))) out[0] = 0;
+    set_error(2u);
+    return FALSE;
+}
+static WINAPI BOOL tt_pSetupGetUniqueServiceName(const WCHAR *base, WCHAR *out, DWORD out_cch)
+{
+    ustr s;
+    if (!base || !probe_wstr_in(base, s) || !out || out_cch == 0) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    DWORD need = (DWORD)s.size() + 1u;
+    if (out_cch < need || !tt_mem_writable(out, need * sizeof(WCHAR))) { set_error(122u); return FALSE; }
+    memcpy(out, s.c_str(), need * sizeof(WCHAR));
+    set_error(0);
+    return TRUE;
+}
+static WINAPI DWORD tt_pSetupHandleFailedVerification(HWND parent, DWORD policy, const WCHAR *file, DWORD err, DWORD flags, void *a6, void *a7, void *a8, void *a9, void *a10)
+{ (void)parent; (void)policy; (void)file; (void)flags; (void)a6; (void)a7; (void)a8; (void)a9; (void)a10; return err; }
+static WINAPI BOOL tt_pSetupInfGetDigitalSignatureInfo(const WCHAR *inf, void *info_out, void *a3, void *a4, void *a5)
+{ (void)inf; (void)info_out; (void)a3; (void)a4; (void)a5; set_error(2u); return FALSE; }
+static WINAPI BOOL tt_pSetupInfIsInbox(const WCHAR *inf, BOOL *inbox_out)
+{ (void)inf; if (inbox_out && tt_mem_writable(inbox_out, sizeof(BOOL))) *inbox_out = FALSE; return TRUE; }
+static WINAPI BOOL tt_pSetupInfSetDigitalSignatureInfo(const WCHAR *inf, const void *info, DWORD flags)
+{ (void)inf; (void)info; (void)flags; set_error(ERROR_NOT_SUPPORTED); return FALSE; }
+static WINAPI BOOL tt_pSetupIsBiDiLocalizedSystemEx(WORD *lang_out)
+{ if (lang_out && tt_mem_writable(lang_out, sizeof(WORD))) *lang_out = 0x0409u; return FALSE; }
+static WINAPI BOOL tt_pSetupIsLocalSystem(void) { return FALSE; }
+static WINAPI BOOL tt_pSetupIsUserTrustedInstaller(void) { return FALSE; }
+static WINAPI DWORD tt_pSetupLoadIndirectString(const WCHAR *src, WCHAR *dst, DWORD dst_cch, void *reserved)
+{
+    (void)reserved;
+    auto fn = (HRESULT (WINAPI *)(const WCHAR *, WCHAR *, UINT, void **))tt_builtin_lookup("shlwapi", "SHLoadIndirectString");
+    if (!fn) return ERROR_NOT_SUPPORTED;
+    HRESULT hr = fn(src, dst, dst_cch, nullptr);
+    return hr >= 0 ? 0u : (DWORD)(hr & 0xFFFFu);
+}
+static WINAPI void tt_pSetupModifyGlobalFlags(DWORD mask, DWORD val)
+{
+    DWORD cur = tt_pSetupGetGlobalFlags();
+    tt_pSetupSetGlobalFlags((cur & ~mask) | (val & mask));
+}
+static WINAPI BOOL tt_pSetupShouldDeviceBeExcluded(const WCHAR *hwid, void *hinf, const WCHAR *sec)
+{ (void)hwid; (void)hinf; (void)sec; return FALSE; }
+static WINAPI DWORD tt_pSetupUninstallCatalog(const WCHAR *cat_name)
+{ (void)cat_name; return 0; }
+
 } // namespace
 
 TT_EXPORTS("setupapi", setupapi_inf,
@@ -7446,7 +7785,67 @@ TT_EXPORTS("setupapi", setupapi_inf,
     TT_X(pSetupGuidFromString), TT_X(pSetupIsGuidNull), TT_X(pSetupStringFromGuid),
     TT_X(pSetupMakeSurePathExists),
     TT_X(pSetupSetSystemSourceFlags),
-    TT_X(pSetupVerifyQueuedCatalogs))
+    TT_X(pSetupVerifyQueuedCatalogs),
+    /* Win10/11/26100 100% completion (91 non-CM exports; 16 CM_* live in cfgmgr32_ext.cpp) */
+    TT_X(PnpEnumDrpFile), TT_X(PnpIsFileAclIntact), TT_X(PnpIsFileContentIntact),
+    TT_X(PnpIsFilePnpDriver), TT_X(PnpRepairWindowsProtectedDriver),
+    TT_X(SetupBackupErrorA), TT_X(SetupBackupErrorW),
+    TT_X(SetupConfigureWmiFromInfSectionA), TT_X(SetupConfigureWmiFromInfSectionW),
+    TT_X(SetupDiApplyPowerScheme),
+    TT_X(SetupDiGetActualModelsSectionA), TT_X(SetupDiGetActualModelsSectionW),
+    TT_X(SetupDiLoadDeviceIcon),
+    TT_X(SetupDiReportAdditionalSoftwareRequested), TT_X(SetupDiReportDeviceInstallError),
+    TT_X(SetupDiReportDriverNotFoundError), TT_X(SetupDiReportDriverPackageImportationError),
+    TT_X(SetupDiReportGenericDriverInstalled), TT_X(SetupDiReportPnPDeviceProblem),
+    TT_X(SetupDiRestartDevices), TT_X(SetupDiSetClassPropertyExW), TT_X(SetupDiSetClassPropertyW),
+    TT_X(SetupDiSetDeviceInterfaceDefault),
+    TT_X(SetupEnumPublishedInfA), TT_X(SetupEnumPublishedInfW),
+    TT_X(SetupGetInfPublishedNameA), TT_X(SetupGetInfPublishedNameW),
+    TT_X(SetupGetThreadLogToken), TT_X(SetupSetThreadLogToken),
+    TT_X(SetupInstallLogCloseEventGroup), TT_X(SetupInstallLogCreateEventGroup),
+    TT_X(SetupPrepareQueueForRestoreA), TT_X(SetupPrepareQueueForRestoreW),
+    TT_X(SetupUninstallNewlyCopiedInfs),
+    TT_X(SetupVerifyInfFileA), TT_X(SetupVerifyInfFileW),
+    TT_X(SetupWriteTextLog), TT_X(SetupWriteTextLogError), TT_X(SetupWriteTextLogInfLine),
+    TT_X(pGetDriverPackageHash),
+    TT_X(pSetupAppendPath),
+    { "pSetupCaptureAndConvertAnsiArg", (void *)tt_CaptureAndConvertAnsiArg },
+    { "pSetupCenterWindowRelativeToParent", (void *)tt_CenterWindowRelativeToParent },
+    TT_X(pSetupCloseTextLogSection),
+    { "pSetupConcatenatePaths", (void *)tt_ConcatenatePaths },
+    TT_X(pSetupCreateTextLogSectionA), TT_X(pSetupCreateTextLogSectionW),
+    TT_X(pSetupDiBuildInfoDataFromStrongName), TT_X(pSetupDiCrimsonLogDeviceInstall),
+    TT_X(pSetupDiEnumSelectedDrivers), TT_X(pSetupDiGetDriverInfoExtensionId),
+    TT_X(pSetupDiGetStrongNameForDriverNode), TT_X(pSetupDiInvalidateHelperModules),
+    TT_X(pSetupDoLastKnownGoodBackup),
+    { "pSetupDoesUserHavePrivilege", (void *)tt_DoesUserHavePrivilege },
+    { "pSetupDuplicateString", (void *)tt_DuplicateString },
+    { "pSetupEnablePrivilege", (void *)tt_EnablePrivilege },
+    { "pSetupGetCurrentDriverSigningPolicy", (void *)tt_GetCurrentDriverSigningPolicy },
+    TT_X(pSetupGetDriverDate), TT_X(pSetupGetDriverVersion),
+    { "pSetupGetFileTitle", (void *)tt_MyGetFileTitle },
+    TT_X(pSetupGetIndirectStringsFromDriverInfo),
+    { "pSetupGetInfSections", (void *)tt_SetupGetInfSections },
+    TT_X(pSetupGetRealSystemTime), TT_X(pSetupGetSourceInfFilename), TT_X(pSetupGetUniqueServiceName),
+    TT_X(pSetupHandleFailedVerification),
+    TT_X(pSetupInfGetDigitalSignatureInfo), TT_X(pSetupInfIsInbox), TT_X(pSetupInfSetDigitalSignatureInfo),
+    TT_X(pSetupIsBiDiLocalizedSystemEx), TT_X(pSetupIsLocalSystem), TT_X(pSetupIsUserTrustedInstaller),
+    TT_X(pSetupLoadIndirectString), TT_X(pSetupModifyGlobalFlags),
+    { "pSetupMultiByteToUnicode", (void *)tt_MultiByteToUnicode },
+    { "pSetupOpenAndMapFileForRead", (void *)tt_OpenAndMapFileForRead },
+    { "pSetupOutOfMemory", (void *)tt_OutOfMemory },
+    { "pSetupQueryMultiSzValueToArray", (void *)tt_QueryMultiSzValueToArray },
+    { "pSetupRegistryDelnode", (void *)tt_RegistryDelnode },
+    { "pSetupRetrieveServiceConfig", (void *)tt_RetrieveServiceConfig },
+    { "pSetupScanFileQueue", (void *)tt_SetupScanFileQueueW },
+    { "pSetupSetArrayToMultiSzValue", (void *)tt_SetArrayToMultiSzValue },
+    TT_X(pSetupShouldDeviceBeExcluded),
+    { "pSetupStringTableStringFromId", (void *)tt_StringTableStringFromId },
+    { "pSetupStringTableStringFromIdEx", (void *)tt_StringTableStringFromIdEx },
+    { "pSetupUnicodeToMultiByte", (void *)tt_UnicodeToMultiByte },
+    TT_X(pSetupUninstallCatalog),
+    { "pSetupUnmapAndCloseFile", (void *)tt_UnmapAndCloseFile },
+    TT_X(pSetupWriteLogEntry), TT_X(pSetupWriteLogError))
 
 TT_EXPORTS("updspapi", updspapi,
     { "UpdSpCloseFileQueue", (void *)tt_SetupCloseFileQueue },

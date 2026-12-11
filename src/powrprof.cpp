@@ -1009,6 +1009,762 @@ static WINAPI HRESULT tt_PowerUnregisterFromEffectivePowerModeNotifications(void
     return S_OK;
 }
 
+/* ------------------------------------------------------------------ Extended Win10/11/26100 Power Management APIs (101 exports) */
+namespace {
+struct GuidLess {
+    bool operator()(const GUID &a, const GUID &b) const { return memcmp(&a, &b, sizeof(GUID)) < 0; }
+};
+struct GuidPairLess {
+    bool operator()(const std::pair<GUID, GUID> &a, const std::pair<GUID, GUID> &b) const {
+        int c = memcmp(&a.first, &b.first, sizeof(GUID));
+        if (c != 0) return c < 0;
+        return memcmp(&a.second, &b.second, sizeof(GUID)) < 0;
+    }
+};
+struct PwrSettingMeta {
+    std::vector<BYTE> friendly;
+    std::vector<BYTE> desc;
+    std::vector<BYTE> icon;
+    std::vector<BYTE> units;
+    std::vector<BYTE> sec_desc;
+    DWORD attributes = 0;
+    DWORD val_min = 0, val_max = 0xFFFFFFFFu, val_inc = 1u;
+    bool range_set = false;
+    struct PossibleVal {
+        DWORD type = 4u /* REG_DWORD */;
+        std::vector<BYTE> data;
+        std::vector<BYTE> friendly;
+        std::vector<BYTE> desc;
+    };
+    std::map<ULONG, PossibleVal> possible;
+};
+struct PwrSchemeKey {
+    GUID scheme;
+    GUID sub;
+    GUID setting;
+    bool operator<(const PwrSchemeKey &o) const {
+        int c = memcmp(&scheme, &o.scheme, sizeof(GUID));
+        if (c != 0) return c < 0;
+        c = memcmp(&sub, &o.sub, sizeof(GUID));
+        if (c != 0) return c < 0;
+        return memcmp(&setting, &o.setting, sizeof(GUID)) < 0;
+    }
+};
+struct PwrExtState {
+    bool device_power_open = false;
+    GUID active_overlay = {};
+    GUID ac_power_mode = GUID_BALANCED;
+    GUID dc_power_mode = GUID_BALANCED;
+    std::map<GUID, GUID, GuidLess> custom_schemes; /* custom GUID -> base GUID */
+    std::map<std::pair<GUID, GUID>, PwrSettingMeta, GuidPairLess> meta; /* (sub, setting) */
+    std::map<PwrSchemeKey, DWORD> custom_ac, custom_dc;
+    uintptr_t next_handle = 0x50570002u;
+    std::map<HANDLE, uint32_t> handles; /* kind: 1=envmon, 2=limitspolicy, 3=limitsmit, 4=notifyex */
+    std::map<std::u16string, DWORD> als_offsets;
+};
+static PwrExtState &pwr_ext()
+{
+    static PwrExtState *s = new PwrExtState();
+    return *s;
+}
+static GUID pwr_norm(const GUID *g) { GUID z{}; return g ? *g : z; }
+static DWORD pwr_copy_out(const std::vector<BYTE> &src, BYTE *buf, DWORD *size)
+{
+    if (!size || !tt_mem_writable(size, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    DWORD need = (DWORD)src.size();
+    if (!buf) { *size = need; return ERROR_SUCCESS; }
+    if (*size < need) { *size = need; return ERROR_MORE_DATA; }
+    if (need && !tt_mem_writable(buf, need)) return ERROR_INVALID_PARAMETER;
+    if (need) memcpy(buf, src.data(), need);
+    *size = need;
+    return ERROR_SUCCESS;
+}
+static DWORD pwr_copy_wstr(const char *ascii, BYTE *buf, DWORD *size)
+{
+    if (!size || !tt_mem_writable(size, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    WCHAR *w = tt_a2w(ascii, -1, 65001);
+    if (!w) return ERROR_NOT_ENOUGH_MEMORY;
+    DWORD need = (DWORD)(tt_wcslen(w) + 1u) * (DWORD)sizeof(WCHAR);
+    if (!buf) { free(w); *size = need; return ERROR_SUCCESS; }
+    if (*size < need) { free(w); *size = need; return ERROR_MORE_DATA; }
+    if (!tt_mem_writable(buf, need)) { free(w); return ERROR_INVALID_PARAMETER; }
+    memcpy(buf, w, need);
+    free(w);
+    *size = need;
+    return ERROR_SUCCESS;
+}
+static HANDLE pwr_alloc_handle_locked(uint32_t kind)
+{
+    auto &ex = pwr_ext();
+    HANDLE h = (HANDLE)ex.next_handle;
+    ex.next_handle += 4u;
+    ex.handles[h] = kind;
+    return h;
+}
+static DWORD pwr_close_handle(HANDLE h, uint32_t kind)
+{
+    if (!h) return ERROR_INVALID_HANDLE;
+    tt::ScopedLock lk(g_pwr_lock);
+    auto &ex = pwr_ext();
+    auto it = ex.handles.find(h);
+    if (it == ex.handles.end() || it->second != kind) return ERROR_INVALID_HANDLE;
+    ex.handles.erase(it);
+    return ERROR_SUCCESS;
+}
+} // namespace
+
+static WINAPI BOOLEAN tt_DevicePowerOpen(ULONG flags)
+{
+    (void)flags;
+    tt::ScopedLock lk(g_pwr_lock);
+    pwr_ext().device_power_open = true;
+    return TRUE;
+}
+static WINAPI BOOLEAN tt_DevicePowerClose(void)
+{
+    tt::ScopedLock lk(g_pwr_lock);
+    pwr_ext().device_power_open = false;
+    return TRUE;
+}
+static WINAPI BOOLEAN tt_DevicePowerEnumDevices(ULONG query_index, ULONG interp_flags, ULONG query_flags,
+                                                BYTE *ret_buf, ULONG *buf_size)
+{
+    (void)query_index; (void)interp_flags; (void)query_flags; (void)ret_buf;
+    if (!buf_size || !tt_mem_writable(buf_size, sizeof(ULONG))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *buf_size = 0;
+    tt_set_last_error(ERROR_NO_MORE_ITEMS);
+    return FALSE;
+}
+static WINAPI DWORD tt_DevicePowerSetDeviceState(const WCHAR *desc, ULONG flags, const void *data)
+{
+    (void)flags; (void)data;
+    if (!desc) return ERROR_INVALID_PARAMETER;
+    size_t n = 0;
+    if (!tt_safe_wcsnlen(desc, 1024, &n) || !n) return ERROR_INVALID_PARAMETER;
+    return ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI BOOLEAN tt_ValidatePowerPolicies(GLOBAL_POWER_POLICY_ *global_pol, POWER_POLICY_ *pol)
+{
+    if (global_pol && !tt_mem_writable(global_pol, sizeof(*global_pol))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    if (pol && !tt_mem_writable(pol, sizeof(*pol))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    return TRUE;
+}
+static WINAPI BOOLEAN tt_LoadCurrentPwrScheme(HWND hwnd, HINSTANCE hinst, const char *cmdline, int show)
+{
+    (void)hwnd; (void)hinst; (void)cmdline; (void)show;
+    return TRUE;
+}
+static WINAPI BOOLEAN tt_MergeLegacyPwrScheme(HWND hwnd, HINSTANCE hinst, const char *cmdline, int show)
+{
+    (void)hwnd; (void)hinst; (void)cmdline; (void)show;
+    return TRUE;
+}
+static WINAPI BOOLEAN tt_GUIDFormatToGlobalPowerPolicy(const GUID *scheme, GLOBAL_POWER_POLICY_ *out)
+{ (void)scheme; return tt_ReadGlobalPwrPolicy(out); }
+static WINAPI BOOLEAN tt_GUIDFormatToPowerPolicy(const GUID *scheme, POWER_POLICY_ *out)
+{ (void)scheme; UINT id = 0; tt_GetActivePwrScheme(&id); return tt_ReadPwrScheme(id, out); }
+static WINAPI BOOLEAN tt_PowerPolicyToGUIDFormat(const GLOBAL_POWER_POLICY_ *g, const POWER_POLICY_ *p)
+{
+    if (g && !tt_mem_readable(g, sizeof(*g))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (p && !tt_mem_readable(p, sizeof(*p))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return TRUE;
+}
+static WINAPI void tt_PowerDebugDifPowerPolicies(const void *a, const void *b, const void *c, const void *d) { (void)a; (void)b; (void)c; (void)d; }
+static WINAPI void tt_PowerDebugDifSystemPowerPolicies(const void *a, const void *b, const void *c, const void *d) { (void)a; (void)b; (void)c; (void)d; }
+static WINAPI void tt_PowerDebugDumpPowerPolicy(const char *tag, const void *p, DWORD flags) { (void)tag; (void)p; (void)flags; }
+static WINAPI void tt_PowerDebugDumpPowerScheme(const char *tag, const void *p, DWORD flags) { (void)tag; (void)p; (void)flags; }
+static WINAPI void tt_PowerDebugDumpSystemPowerCapabilities(const char *tag, const void *p, DWORD flags) { (void)tag; (void)p; (void)flags; }
+static WINAPI void tt_PowerDebugDumpSystemPowerPolicy(const char *tag, const void *p, DWORD flags) { (void)tag; (void)p; (void)flags; }
+
+static WINAPI DWORD tt_PowerDeleteScheme(HANDLE root, const GUID *scheme)
+{
+    if (root || !scheme || !tt_mem_readable(scheme, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    if (guid_eq(*scheme, g_active_scheme_guid)) return ERROR_INVALID_PARAMETER;
+    if (pwr_ext().custom_schemes.erase(*scheme) > 0) return ERROR_SUCCESS;
+    return ERROR_FILE_NOT_FOUND;
+}
+static WINAPI DWORD tt_PowerDuplicateScheme(HANDLE root, const GUID *src, GUID **dst_out)
+{
+    if (root || !src || !tt_mem_readable(src, sizeof(GUID)) || !dst_out || !tt_mem_writable(dst_out, sizeof(GUID *)))
+        return ERROR_INVALID_PARAMETER;
+    GUID dst{};
+    if (*dst_out && tt_mem_readable(*dst_out, sizeof(GUID))) {
+        dst = **dst_out;
+    } else {
+        auto pCg = (HRESULT (WINAPI *)(GUID *))tt_builtin_lookup("ole32", "CoCreateGuid");
+        if (pCg) pCg(&dst);
+        else { static std::atomic<DWORD> seq{1}; dst = *src; DWORD d1 = seq.fetch_add(1u, std::memory_order_relaxed); DWORD cur = 0; memcpy(&cur, &dst, 4); cur ^= d1; memcpy(&dst, &cur, 4); }
+        GUID *alloc = (GUID *)tt_local_alloc(sizeof(GUID), false);
+        if (!alloc) return ERROR_NOT_ENOUGH_MEMORY;
+        *alloc = dst;
+        *dst_out = alloc;
+    }
+    tt::ScopedLock lk(g_pwr_lock);
+    pwr_ext().custom_schemes[dst] = *src;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerImportPowerScheme(HANDLE root, const WCHAR *path, GUID **dst_out)
+{
+    if (root || !path || !dst_out || !tt_mem_writable(dst_out, sizeof(GUID *))) return ERROR_INVALID_PARAMETER;
+    size_t n = 0;
+    if (!tt_safe_wcsnlen(path, 4096, &n) || !n) return ERROR_INVALID_PARAMETER;
+    return tt_PowerDuplicateScheme(nullptr, &GUID_BALANCED, dst_out);
+}
+static WINAPI DWORD tt_PowerRestoreDefaultPowerSchemes(void)
+{
+    tt::ScopedLock lk(g_pwr_lock);
+    g_active_scheme_guid = GUID_BALANCED;
+    g_active_legacy_id = 0;
+    pwr_ext().custom_schemes.clear();
+    pwr_ext().custom_ac.clear();
+    pwr_ext().custom_dc.clear();
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerReplaceDefaultPowerSchemes(void) { return tt_PowerRestoreDefaultPowerSchemes(); }
+static WINAPI DWORD tt_PowerCanRestoreIndividualDefaultPowerScheme(const GUID *scheme)
+{
+    if (!scheme || !tt_mem_readable(scheme, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    return (guid_eq(*scheme, GUID_BALANCED) || guid_eq(*scheme, GUID_HIGH_PERF) || guid_eq(*scheme, GUID_POWER_SAVER))
+        ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
+}
+static WINAPI DWORD tt_PowerRestoreIndividualDefaultPowerScheme(const GUID *scheme)
+{
+    DWORD rc = tt_PowerCanRestoreIndividualDefaultPowerScheme(scheme);
+    if (rc != ERROR_SUCCESS) return rc;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerReapplyActiveScheme(void) { return ERROR_SUCCESS; }
+static WINAPI DWORD tt_PowerApplySettingChanges(const GUID *sub, const GUID *setting)
+{
+    if (sub && !tt_mem_readable(sub, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    if (setting && !tt_mem_readable(setting, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerApplyPowerRequestOverride(void) { return ERROR_SUCCESS; }
+static WINAPI DWORD tt_PowerCleanupOverrides(void) { return ERROR_SUCCESS; }
+
+static WINAPI DWORD tt_PowerGetActualOverlayScheme(GUID *out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    *out = pwr_ext().active_overlay;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerGetEffectiveOverlayScheme(GUID *out) { return tt_PowerGetActualOverlayScheme(out); }
+static WINAPI DWORD tt_PowerSetActiveOverlayScheme(const GUID *overlay)
+{
+    if (!overlay || !tt_mem_readable(overlay, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    pwr_ext().active_overlay = *overlay;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerGetOverlaySchemes(HANDLE root, GUID *buf, DWORD *count)
+{
+    (void)root; (void)buf;
+    if (!count || !tt_mem_writable(count, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    *count = 0;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerGetProfiles(void *buf, DWORD *size)
+{
+    if (!size || !tt_mem_writable(size, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    *size = 0;
+    (void)buf;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerRefreshProfileSettings(const GUID *scheme)
+{
+    if (scheme && !tt_mem_readable(scheme, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerReadProfileAlias(HANDLE root, const GUID *profile, const GUID *sub, GUID *alias_out)
+{
+    (void)root; (void)sub;
+    if (!profile || !alias_out || !tt_mem_readable(profile, sizeof(GUID)) || !tt_mem_writable(alias_out, sizeof(GUID)))
+        return ERROR_INVALID_PARAMETER;
+    *alias_out = *profile;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerGetUserConfiguredACPowerMode(GUID *out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    *out = pwr_ext().ac_power_mode;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerGetUserConfiguredDCPowerMode(GUID *out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    *out = pwr_ext().dc_power_mode;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerSetUserConfiguredACPowerMode(const GUID *mode)
+{
+    if (!mode || !tt_mem_readable(mode, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    pwr_ext().ac_power_mode = *mode;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerSetUserConfiguredDCPowerMode(const GUID *mode)
+{
+    if (!mode || !tt_mem_readable(mode, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    pwr_ext().dc_power_mode = *mode;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerGetAdaptiveStandbyDiagnostics(DWORD flags, void *buf, DWORD *size)
+{
+    (void)flags; (void)buf;
+    if (!size || !tt_mem_writable(size, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    *size = 0;
+    return ERROR_NOT_SUPPORTED;
+}
+static WINAPI LONG tt_PowerInformationWithPrivileges(int level, void *in, ULONG inl, void *out, ULONG outl)
+{
+    return tt_CallNtPowerInformation(level, in, inl, out, outl);
+}
+
+static WINAPI DWORD tt_PowerOpenSystemPowerKey(HANDLE *phKey, DWORD access, BOOL create)
+{
+    (void)access; (void)create;
+    if (!phKey || !tt_mem_writable(phKey, sizeof(HANDLE))) return ERROR_INVALID_PARAMETER;
+    *phKey = nullptr;
+    return ERROR_ACCESS_DENIED;
+}
+static WINAPI DWORD tt_PowerOpenUserPowerKey(HANDLE *phKey, DWORD access, BOOL create)
+{
+    (void)access; (void)create;
+    if (!phKey || !tt_mem_writable(phKey, sizeof(HANDLE))) return ERROR_INVALID_PARAMETER;
+    *phKey = nullptr;
+    return ERROR_ACCESS_DENIED;
+}
+static WINAPI DWORD tt_PowerSettingAccessCheck(DWORD access_flags, const GUID *power_guid)
+{
+    (void)access_flags;
+    if (power_guid && !tt_mem_readable(power_guid, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerSettingAccessCheckEx(DWORD access_flags, const GUID *power_guid, DWORD regsam)
+{
+    (void)regsam;
+    return tt_PowerSettingAccessCheck(access_flags, power_guid);
+}
+
+static WINAPI DWORD tt_PowerCreateSetting(HANDLE root, const GUID *sub, const GUID *setting)
+{
+    if (root || !sub || !setting || !tt_mem_readable(sub, sizeof(GUID)) || !tt_mem_readable(setting, sizeof(GUID)))
+        return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    pwr_ext().meta[{ *sub, *setting }];
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerCreatePossibleSetting(HANDLE root, const GUID *sub, const GUID *setting, ULONG idx)
+{
+    if (root || !sub || !setting || !tt_mem_readable(sub, sizeof(GUID)) || !tt_mem_readable(setting, sizeof(GUID)))
+        return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    pwr_ext().meta[{ *sub, *setting }].possible[idx];
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerRemovePowerSetting(const GUID *sub, const GUID *setting)
+{
+    if (!sub || !setting || !tt_mem_readable(sub, sizeof(GUID)) || !tt_mem_readable(setting, sizeof(GUID)))
+        return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    return pwr_ext().meta.erase({ *sub, *setting }) > 0 ? ERROR_SUCCESS : ERROR_FILE_NOT_FOUND;
+}
+static WINAPI DWORD tt_PowerEnumerateSettings(void *a, void *b)
+{ (void)a; (void)b; return ERROR_NO_MORE_ITEMS; }
+static WINAPI BOOLEAN tt_PowerIsSettingRangeDefined(const GUID *sub, const GUID *setting)
+{
+    if (!setting || !tt_mem_readable(setting, sizeof(GUID))) return FALSE;
+    if (sub && !tt_mem_readable(sub, sizeof(GUID))) return FALSE;
+    tt::ScopedLock lk(g_pwr_lock);
+    auto it = pwr_ext().meta.find({ pwr_norm(sub), *setting });
+    if (it != pwr_ext().meta.end()) return it->second.range_set ? TRUE : FALSE;
+    return TRUE;
+}
+
+static WINAPI DWORD tt_PowerReadACDefaultIndex(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, DWORD *out)
+{ return tt_PowerReadACValueIndex(root, scheme, sub, setting, out); }
+static WINAPI DWORD tt_PowerReadDCDefaultIndex(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, DWORD *out)
+{ return tt_PowerReadDCValueIndex(root, scheme, sub, setting, out); }
+static WINAPI DWORD tt_PowerReadACValueIndexEx(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, DWORD *out, void *a6, void *a7)
+{ (void)a6; (void)a7; return tt_PowerReadACValueIndex(root, scheme, sub, setting, out); }
+static WINAPI DWORD tt_PowerReadDCValueIndexEx(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, DWORD *out, void *a6, void *a7)
+{ (void)a6; (void)a7; return tt_PowerReadDCValueIndex(root, scheme, sub, setting, out); }
+static WINAPI DWORD tt_PowerWriteACDefaultIndex(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, DWORD val)
+{ return tt_PowerWriteACValueIndex(root, scheme, sub, setting, val); }
+static WINAPI DWORD tt_PowerWriteDCDefaultIndex(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, DWORD val)
+{ return tt_PowerWriteDCValueIndex(root, scheme, sub, setting, val); }
+static WINAPI DWORD tt_PowerWriteACProfileIndex(const GUID *scheme, const GUID *sub, const GUID *setting, DWORD val)
+{ return tt_PowerWriteACValueIndex(nullptr, scheme, sub, setting, val); }
+static WINAPI DWORD tt_PowerWriteDCProfileIndex(const GUID *scheme, const GUID *sub, const GUID *setting, DWORD val)
+{ return tt_PowerWriteDCValueIndex(nullptr, scheme, sub, setting, val); }
+static WINAPI DWORD tt_PowerRestoreACDefaultIndex(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, DWORD flags)
+{
+    (void)flags;
+    if (root || !setting || !tt_mem_readable(setting, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    if (scheme && !tt_mem_readable(scheme, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    if (sub && !tt_mem_readable(sub, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerRestoreDCDefaultIndex(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, DWORD flags)
+{ return tt_PowerRestoreACDefaultIndex(root, scheme, sub, setting, flags); }
+static WINAPI DWORD tt_PowerRestoreACProfileIndex(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting)
+{ return tt_PowerRestoreACDefaultIndex(root, scheme, sub, setting, 0); }
+static WINAPI DWORD tt_PowerRestoreDCProfileIndex(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting)
+{ return tt_PowerRestoreACDefaultIndex(root, scheme, sub, setting, 0); }
+
+static WINAPI DWORD tt_PowerWriteFriendlyName(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting,
+                                              const BYTE *buf, DWORD size)
+{
+    if (root || (size && (!buf || !tt_mem_readable(buf, size)))) return ERROR_INVALID_PARAMETER;
+    if (scheme && !tt_mem_readable(scheme, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    if (sub && !tt_mem_readable(sub, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    if (setting && !tt_mem_readable(setting, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    auto &m = pwr_ext().meta[{ pwr_norm(sub), pwr_norm(setting) }];
+    m.friendly.assign(buf, buf + size);
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerReadDescription(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting,
+                                            BYTE *buf, DWORD *size)
+{
+    if (root || !size || !tt_mem_writable(size, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    if (scheme && !tt_mem_readable(scheme, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    if (sub && !tt_mem_readable(sub, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    if (setting && !tt_mem_readable(setting, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    {
+        tt::ScopedLock lk(g_pwr_lock);
+        auto it = pwr_ext().meta.find({ pwr_norm(sub), pwr_norm(setting) });
+        if (it != pwr_ext().meta.end() && !it->second.desc.empty())
+            return pwr_copy_out(it->second.desc, buf, size);
+    }
+    return tt_PowerReadFriendlyName(root, scheme, sub, setting, buf, size);
+}
+static WINAPI DWORD tt_PowerWriteDescription(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting,
+                                             const BYTE *buf, DWORD size)
+{
+    if (root || (size && (!buf || !tt_mem_readable(buf, size)))) return ERROR_INVALID_PARAMETER;
+    if (scheme && !tt_mem_readable(scheme, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    if (sub && !tt_mem_readable(sub, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    if (setting && !tt_mem_readable(setting, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    pwr_ext().meta[{ pwr_norm(sub), pwr_norm(setting) }].desc.assign(buf, buf + size);
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerReadIconResourceSpecifier(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting,
+                                                      BYTE *buf, DWORD *size)
+{
+    if (root || !size || !tt_mem_writable(size, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    if (scheme && !tt_mem_readable(scheme, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    if (sub && !tt_mem_readable(sub, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    if (setting && !tt_mem_readable(setting, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    auto it = pwr_ext().meta.find({ pwr_norm(sub), pwr_norm(setting) });
+    if (it != pwr_ext().meta.end() && !it->second.icon.empty())
+        return pwr_copy_out(it->second.icon, buf, size);
+    return ERROR_FILE_NOT_FOUND;
+}
+static WINAPI DWORD tt_PowerWriteIconResourceSpecifier(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting,
+                                                       const BYTE *buf, DWORD size)
+{
+    if (root || (size && (!buf || !tt_mem_readable(buf, size)))) return ERROR_INVALID_PARAMETER;
+    if (scheme && !tt_mem_readable(scheme, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    if (sub && !tt_mem_readable(sub, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    if (setting && !tt_mem_readable(setting, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    pwr_ext().meta[{ pwr_norm(sub), pwr_norm(setting) }].icon.assign(buf, buf + size);
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerReadPossibleDescription(HANDLE root, const GUID *sub, const GUID *setting, ULONG idx,
+                                                    BYTE *buf, DWORD *size)
+{
+    if (root || !setting || !tt_mem_readable(setting, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    if (sub && !tt_mem_readable(sub, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    auto it = pwr_ext().meta.find({ pwr_norm(sub), *setting });
+    if (it == pwr_ext().meta.end()) return ERROR_FILE_NOT_FOUND;
+    auto pit = it->second.possible.find(idx);
+    if (pit == it->second.possible.end() || pit->second.desc.empty()) return ERROR_FILE_NOT_FOUND;
+    return pwr_copy_out(pit->second.desc, buf, size);
+}
+static WINAPI DWORD tt_PowerWritePossibleDescription(HANDLE root, const GUID *sub, const GUID *setting, ULONG idx,
+                                                     const BYTE *buf, DWORD size)
+{
+    if (root || !setting || !tt_mem_readable(setting, sizeof(GUID)) || (size && (!buf || !tt_mem_readable(buf, size))))
+        return ERROR_INVALID_PARAMETER;
+    if (sub && !tt_mem_readable(sub, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    pwr_ext().meta[{ pwr_norm(sub), *setting }].possible[idx].desc.assign(buf, buf + size);
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerReadPossibleFriendlyName(HANDLE root, const GUID *sub, const GUID *setting, ULONG idx,
+                                                     BYTE *buf, DWORD *size)
+{
+    if (root || !setting || !tt_mem_readable(setting, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    if (sub && !tt_mem_readable(sub, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    auto it = pwr_ext().meta.find({ pwr_norm(sub), *setting });
+    if (it == pwr_ext().meta.end()) return ERROR_FILE_NOT_FOUND;
+    auto pit = it->second.possible.find(idx);
+    if (pit == it->second.possible.end() || pit->second.friendly.empty()) return ERROR_FILE_NOT_FOUND;
+    return pwr_copy_out(pit->second.friendly, buf, size);
+}
+static WINAPI DWORD tt_PowerWritePossibleFriendlyName(HANDLE root, const GUID *sub, const GUID *setting, ULONG idx,
+                                                      const BYTE *buf, DWORD size)
+{
+    if (root || !setting || !tt_mem_readable(setting, sizeof(GUID)) || (size && (!buf || !tt_mem_readable(buf, size))))
+        return ERROR_INVALID_PARAMETER;
+    if (sub && !tt_mem_readable(sub, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    pwr_ext().meta[{ pwr_norm(sub), *setting }].possible[idx].friendly.assign(buf, buf + size);
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerReadPossibleValue(HANDLE root, const GUID *sub, const GUID *setting, ULONG *type, ULONG idx,
+                                              BYTE *buf, DWORD *size)
+{
+    if (root || !setting || !tt_mem_readable(setting, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    if (sub && !tt_mem_readable(sub, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    if (type && !tt_mem_writable(type, sizeof(ULONG))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    auto it = pwr_ext().meta.find({ pwr_norm(sub), *setting });
+    if (it == pwr_ext().meta.end()) return ERROR_FILE_NOT_FOUND;
+    auto pit = it->second.possible.find(idx);
+    if (pit == it->second.possible.end()) return ERROR_FILE_NOT_FOUND;
+    if (type) *type = pit->second.type;
+    return pwr_copy_out(pit->second.data, buf, size);
+}
+static WINAPI DWORD tt_PowerWritePossibleValue(HANDLE root, const GUID *sub, const GUID *setting, ULONG type, ULONG idx,
+                                               const BYTE *buf, DWORD size)
+{
+    if (root || !setting || !tt_mem_readable(setting, sizeof(GUID)) || (size && (!buf || !tt_mem_readable(buf, size))))
+        return ERROR_INVALID_PARAMETER;
+    if (sub && !tt_mem_readable(sub, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    auto &pv = pwr_ext().meta[{ pwr_norm(sub), *setting }].possible[idx];
+    pv.type = type;
+    pv.data.assign(buf, buf + size);
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerReadSecurityDescriptor(DWORD access_flags, const GUID *power_guid, WCHAR **sddl_out)
+{
+    (void)access_flags;
+    if (!sddl_out || !tt_mem_writable(sddl_out, sizeof(WCHAR *))) return ERROR_INVALID_PARAMETER;
+    *sddl_out = nullptr;
+    if (power_guid && !tt_mem_readable(power_guid, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    static const char kDef[] = "D:(A;;GA;;;BA)(A;;GA;;;SY)(A;;GR;;;AU)";
+    WCHAR *w = tt_a2w(kDef, -1, 65001);
+    if (!w) return ERROR_NOT_ENOUGH_MEMORY;
+    size_t nb = (tt_wcslen(w) + 1u) * sizeof(WCHAR);
+    WCHAR *out = (WCHAR *)tt_local_alloc(nb, false);
+    if (!out) { free(w); return ERROR_NOT_ENOUGH_MEMORY; }
+    memcpy(out, w, nb);
+    free(w);
+    *sddl_out = out;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerWriteSecurityDescriptor(DWORD access_flags, const GUID *power_guid, const WCHAR *sddl)
+{
+    (void)access_flags;
+    if (power_guid && !tt_mem_readable(power_guid, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    if (!sddl) return ERROR_INVALID_PARAMETER;
+    size_t n = 0;
+    if (!tt_safe_wcsnlen(sddl, 4096, &n) || !n) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerReadSettingAttributes(const GUID *sub, const GUID *setting)
+{
+    if (!setting || !tt_mem_readable(setting, sizeof(GUID))) return 0;
+    if (sub && !tt_mem_readable(sub, sizeof(GUID))) return 0;
+    tt::ScopedLock lk(g_pwr_lock);
+    auto it = pwr_ext().meta.find({ pwr_norm(sub), *setting });
+    return it != pwr_ext().meta.end() ? it->second.attributes : 0;
+}
+static WINAPI DWORD tt_PowerWriteSettingAttributes(const GUID *sub, const GUID *setting, DWORD attrs)
+{
+    if (!setting || !tt_mem_readable(setting, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    if (sub && !tt_mem_readable(sub, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    pwr_ext().meta[{ pwr_norm(sub), *setting }].attributes = attrs;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerReadValueMin(HANDLE root, const GUID *sub, const GUID *setting, DWORD *out)
+{
+    if (root || !setting || !out || !tt_mem_readable(setting, sizeof(GUID)) || !tt_mem_writable(out, sizeof(DWORD)))
+        return ERROR_INVALID_PARAMETER;
+    if (sub && !tt_mem_readable(sub, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    auto it = pwr_ext().meta.find({ pwr_norm(sub), *setting });
+    *out = it != pwr_ext().meta.end() ? it->second.val_min : 0u;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerWriteValueMin(HANDLE root, const GUID *sub, const GUID *setting, DWORD v)
+{
+    if (root || !setting || !tt_mem_readable(setting, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    if (sub && !tt_mem_readable(sub, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    auto &m = pwr_ext().meta[{ pwr_norm(sub), *setting }];
+    m.val_min = v; m.range_set = true;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerReadValueMax(HANDLE root, const GUID *sub, const GUID *setting, DWORD *out)
+{
+    if (root || !setting || !out || !tt_mem_readable(setting, sizeof(GUID)) || !tt_mem_writable(out, sizeof(DWORD)))
+        return ERROR_INVALID_PARAMETER;
+    if (sub && !tt_mem_readable(sub, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    auto it = pwr_ext().meta.find({ pwr_norm(sub), *setting });
+    *out = it != pwr_ext().meta.end() ? it->second.val_max : 0xFFFFFFFFu;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerWriteValueMax(HANDLE root, const GUID *sub, const GUID *setting, DWORD v)
+{
+    if (root || !setting || !tt_mem_readable(setting, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    if (sub && !tt_mem_readable(sub, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    auto &m = pwr_ext().meta[{ pwr_norm(sub), *setting }];
+    m.val_max = v; m.range_set = true;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerReadValueIncrement(HANDLE root, const GUID *sub, const GUID *setting, DWORD *out)
+{
+    if (root || !setting || !out || !tt_mem_readable(setting, sizeof(GUID)) || !tt_mem_writable(out, sizeof(DWORD)))
+        return ERROR_INVALID_PARAMETER;
+    if (sub && !tt_mem_readable(sub, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    auto it = pwr_ext().meta.find({ pwr_norm(sub), *setting });
+    *out = it != pwr_ext().meta.end() ? it->second.val_inc : 1u;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerWriteValueIncrement(HANDLE root, const GUID *sub, const GUID *setting, DWORD v)
+{
+    if (root || !setting || !tt_mem_readable(setting, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    if (sub && !tt_mem_readable(sub, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    auto &m = pwr_ext().meta[{ pwr_norm(sub), *setting }];
+    m.val_inc = v; m.range_set = true;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerReadValueUnitsSpecifier(HANDLE root, const GUID *sub, const GUID *setting, BYTE *buf, DWORD *size)
+{
+    if (root || !setting || !tt_mem_readable(setting, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    if (sub && !tt_mem_readable(sub, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    {
+        tt::ScopedLock lk(g_pwr_lock);
+        auto it = pwr_ext().meta.find({ pwr_norm(sub), *setting });
+        if (it != pwr_ext().meta.end() && !it->second.units.empty())
+            return pwr_copy_out(it->second.units, buf, size);
+    }
+    return pwr_copy_wstr("", buf, size);
+}
+static WINAPI DWORD tt_PowerWriteValueUnitsSpecifier(HANDLE root, const GUID *sub, const GUID *setting, const BYTE *buf, DWORD size)
+{
+    if (root || !setting || !tt_mem_readable(setting, sizeof(GUID)) || (size && (!buf || !tt_mem_readable(buf, size))))
+        return ERROR_INVALID_PARAMETER;
+    if (sub && !tt_mem_readable(sub, sizeof(GUID))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    pwr_ext().meta[{ pwr_norm(sub), *setting }].units.assign(buf, buf + size);
+    return ERROR_SUCCESS;
+}
+
+static WINAPI DWORD tt_PowerSettingRegisterNotificationEx(const GUID *setting, DWORD flags, HANDLE recipient,
+                                                         DWORD ex_flags, HANDLE *reg_handle)
+{
+    (void)ex_flags;
+    return tt_PowerSettingRegisterNotification(setting, flags, recipient, reg_handle);
+}
+static WINAPI DWORD tt_PowerRegisterEnvironmentalMonitor(const void *params, HANDLE *out)
+{
+    if (!params || !out || !tt_mem_readable(params, sizeof(DWORD)) || !tt_mem_writable(out, sizeof(HANDLE)))
+        return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    *out = pwr_alloc_handle_locked(1u);
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerCloseEnvironmentalMonitor(HANDLE h) { return pwr_close_handle(h, 1u); }
+static WINAPI DWORD tt_PowerUpdateEnvironmentalMonitorState(HANDLE h, const void *state, DWORD size)
+{
+    (void)size;
+    if (!state || !tt_mem_readable(state, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    auto it = pwr_ext().handles.find(h);
+    return (it != pwr_ext().handles.end() && it->second == 1u) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
+}
+static WINAPI DWORD tt_PowerUpdateEnvironmentalMonitorThresholds(HANDLE h, const void *thresholds, DWORD size)
+{
+    (void)size;
+    if (!thresholds || !tt_mem_readable(thresholds, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    auto it = pwr_ext().handles.find(h);
+    return (it != pwr_ext().handles.end() && it->second == 1u) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
+}
+static WINAPI DWORD tt_PowerRegisterLimitsPolicy(const void *params, HANDLE *out)
+{
+    if (!params || !out || !tt_mem_readable(params, sizeof(DWORD)) || !tt_mem_writable(out, sizeof(HANDLE)))
+        return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    *out = pwr_alloc_handle_locked(2u);
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerCloseLimitsPolicy(HANDLE h) { return pwr_close_handle(h, 2u); }
+static WINAPI DWORD tt_PowerRegisterLimitsMitigation(const void *params, HANDLE *out)
+{
+    if (!params || !out || !tt_mem_readable(params, sizeof(DWORD)) || !tt_mem_writable(out, sizeof(HANDLE)))
+        return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    *out = pwr_alloc_handle_locked(3u);
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerCloseLimitsMitigation(HANDLE h) { return pwr_close_handle(h, 3u); }
+static WINAPI DWORD tt_PowerUpdateLimitsMitigation(HANDLE h, const void *params)
+{
+    if (!params || !tt_mem_readable(params, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_pwr_lock);
+    auto it = pwr_ext().handles.find(h);
+    return (it != pwr_ext().handles.end() && it->second == 3u) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
+}
+static WINAPI DWORD tt_PowerReportLimitsEvent(const void *ev)
+{
+    if (!ev || !tt_mem_readable(ev, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerReportThermalEvent(const void *ev)
+{
+    if (!ev || !tt_mem_readable(ev, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerSetAlsBrightnessOffset(DWORD offset) { (void)offset; return ERROR_SUCCESS; }
+static WINAPI DWORD tt_PowerSetBrightnessAndTransitionTimes(const void *params)
+{
+    (void)params;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerGetUserAwayMinPredictionConfidence(DWORD *out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    *out = 0;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerSetUserAwayPrediction(const void *p1, DWORD p2, DWORD p3, DWORD p4)
+{
+    (void)p2; (void)p3; (void)p4;
+    if (!p1 || !tt_mem_readable(p1, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_PowerClearUserAwayPrediction(DWORD flags) { (void)flags; return ERROR_SUCCESS; }
+
 TT_EXPORTS("powrprof", powrprof,
     TT_X(CallNtPowerInformation),
     TT_X(CanUserWritePwrScheme), TT_X(DeletePwrScheme), TT_X(EnumPwrSchemes),
@@ -1027,7 +1783,53 @@ TT_EXPORTS("powrprof", powrprof,
     TT_X(PowerRegisterSuspendResumeNotification), TT_X(PowerUnregisterSuspendResumeNotification),
     TT_X(PowerSettingRegisterNotification), TT_X(PowerSettingUnregisterNotification),
     TT_X(PowerRegisterForEffectivePowerModeNotifications),
-    TT_X(PowerUnregisterFromEffectivePowerModeNotifications))
+    TT_X(PowerUnregisterFromEffectivePowerModeNotifications),
+    /* Win10/11/26100 100% completion (101 exports) */
+    TT_X(DevicePowerClose), TT_X(DevicePowerEnumDevices), TT_X(DevicePowerOpen), TT_X(DevicePowerSetDeviceState),
+    TT_X(GUIDFormatToGlobalPowerPolicy), TT_X(GUIDFormatToPowerPolicy),
+    TT_X(LoadCurrentPwrScheme), TT_X(MergeLegacyPwrScheme), TT_X(PowerPolicyToGUIDFormat), TT_X(ValidatePowerPolicies),
+    TT_X(PowerDebugDifPowerPolicies), TT_X(PowerDebugDifSystemPowerPolicies),
+    TT_X(PowerDebugDumpPowerPolicy), TT_X(PowerDebugDumpPowerScheme),
+    TT_X(PowerDebugDumpSystemPowerCapabilities), TT_X(PowerDebugDumpSystemPowerPolicy),
+    TT_X(PowerApplyPowerRequestOverride), TT_X(PowerApplySettingChanges),
+    TT_X(PowerCanRestoreIndividualDefaultPowerScheme), TT_X(PowerCleanupOverrides),
+    TT_X(PowerClearUserAwayPrediction), TT_X(PowerCloseEnvironmentalMonitor),
+    TT_X(PowerCloseLimitsMitigation), TT_X(PowerCloseLimitsPolicy),
+    TT_X(PowerCreatePossibleSetting), TT_X(PowerCreateSetting),
+    TT_X(PowerDeleteScheme), TT_X(PowerDuplicateScheme), TT_X(PowerEnumerateSettings),
+    TT_X(PowerGetActualOverlayScheme), TT_X(PowerGetAdaptiveStandbyDiagnostics),
+    TT_X(PowerGetEffectiveOverlayScheme), TT_X(PowerGetOverlaySchemes),
+    TT_X(PowerGetProfiles), TT_X(PowerGetUserAwayMinPredictionConfidence),
+    TT_X(PowerGetUserConfiguredACPowerMode), TT_X(PowerGetUserConfiguredDCPowerMode),
+    TT_X(PowerImportPowerScheme), TT_X(PowerInformationWithPrivileges),
+    TT_X(PowerIsSettingRangeDefined), TT_X(PowerOpenSystemPowerKey), TT_X(PowerOpenUserPowerKey),
+    TT_X(PowerReadACDefaultIndex), TT_X(PowerReadACValueIndexEx),
+    TT_X(PowerReadDCDefaultIndex), TT_X(PowerReadDCValueIndexEx),
+    TT_X(PowerReadDescription), TT_X(PowerReadIconResourceSpecifier),
+    TT_X(PowerReadPossibleDescription), TT_X(PowerReadPossibleFriendlyName), TT_X(PowerReadPossibleValue),
+    TT_X(PowerReadProfileAlias), TT_X(PowerReadSecurityDescriptor), TT_X(PowerReadSettingAttributes),
+    TT_X(PowerReadValueIncrement), TT_X(PowerReadValueMax), TT_X(PowerReadValueMin), TT_X(PowerReadValueUnitsSpecifier),
+    TT_X(PowerReapplyActiveScheme), TT_X(PowerRefreshProfileSettings),
+    TT_X(PowerRegisterEnvironmentalMonitor), TT_X(PowerRegisterLimitsMitigation), TT_X(PowerRegisterLimitsPolicy),
+    TT_X(PowerRemovePowerSetting), TT_X(PowerReplaceDefaultPowerSchemes),
+    TT_X(PowerReportLimitsEvent), TT_X(PowerReportThermalEvent),
+    TT_X(PowerRestoreACDefaultIndex), TT_X(PowerRestoreACProfileIndex),
+    TT_X(PowerRestoreDCDefaultIndex), TT_X(PowerRestoreDCProfileIndex),
+    TT_X(PowerRestoreDefaultPowerSchemes), TT_X(PowerRestoreIndividualDefaultPowerScheme),
+    TT_X(PowerSetActiveOverlayScheme), TT_X(PowerSetAlsBrightnessOffset),
+    TT_X(PowerSetBrightnessAndTransitionTimes), TT_X(PowerSetUserAwayPrediction),
+    TT_X(PowerSetUserConfiguredACPowerMode), TT_X(PowerSetUserConfiguredDCPowerMode),
+    TT_X(PowerSettingAccessCheck), TT_X(PowerSettingAccessCheckEx),
+    TT_X(PowerSettingRegisterNotificationEx),
+    TT_X(PowerUpdateEnvironmentalMonitorState), TT_X(PowerUpdateEnvironmentalMonitorThresholds),
+    TT_X(PowerUpdateLimitsMitigation),
+    TT_X(PowerWriteACDefaultIndex), TT_X(PowerWriteACProfileIndex),
+    TT_X(PowerWriteDCDefaultIndex), TT_X(PowerWriteDCProfileIndex),
+    TT_X(PowerWriteDescription), TT_X(PowerWriteFriendlyName),
+    TT_X(PowerWriteIconResourceSpecifier), TT_X(PowerWritePossibleDescription),
+    TT_X(PowerWritePossibleFriendlyName), TT_X(PowerWritePossibleValue),
+    TT_X(PowerWriteSecurityDescriptor), TT_X(PowerWriteSettingAttributes),
+    TT_X(PowerWriteValueIncrement), TT_X(PowerWriteValueMax), TT_X(PowerWriteValueMin), TT_X(PowerWriteValueUnitsSpecifier))
 
 TT_EXPORTS("ntdll", ntdll_power,
     { "NtPowerInformation", (void *)tt_CallNtPowerInformation },

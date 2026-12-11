@@ -2220,6 +2220,463 @@ static WINAPI NTSTATUS_ tt_BCryptDecapsulate(void *hKey, BYTE *pbCipherText, ULO
     return ST_NOT_SUPPORTED;
 }
 
+/* ---- Windows 24H2 NCrypt ML-KEM & TLS 1.3 / Session Ticket SSL Provider APIs (20 exports) ---- */
+static WINAPI LONG tt_NCryptEncapsulate(ULONG_PTR hKey, BYTE *pbSecretKey, DWORD cbSecretKey, DWORD *pcbSecretKey,
+                                        BYTE *pbCipherText, DWORD cbCipherText, DWORD *pcbCipherText, DWORD dwFlags)
+{
+    if (pcbSecretKey && tt_mem_writable(pcbSecretKey, sizeof(DWORD))) *pcbSecretKey = 0;
+    if (pcbCipherText && tt_mem_writable(pcbCipherText, sizeof(DWORD))) *pcbCipherText = 0;
+    nc_ref<nc_key> k(as_nckey(hKey));
+    if (!k) return NTE_INVALID_HANDLE__;
+    if (dwFlags != 0 || !pcbSecretKey || !tt_mem_writable(pcbSecretKey, sizeof(DWORD)) ||
+        !pcbCipherText || !tt_mem_writable(pcbCipherText, sizeof(DWORD)))
+        return NTE_INVALID_PARAMETER__;
+    if (cbSecretKey && (!pbSecretKey || !tt_mem_writable(pbSecretKey, cbSecretKey))) return NTE_INVALID_PARAMETER__;
+    if (cbCipherText && (!pbCipherText || !tt_mem_writable(pbCipherText, cbCipherText))) return NTE_INVALID_PARAMETER__;
+    return NTE_NOT_SUPPORTED__;
+}
+
+static WINAPI LONG tt_NCryptDecapsulate(ULONG_PTR hKey, BYTE *pbCipherText, DWORD cbCipherText,
+                                        BYTE *pbSecretKey, DWORD cbSecretKey, DWORD *pcbSecretKey, DWORD dwFlags)
+{
+    if (pcbSecretKey && tt_mem_writable(pcbSecretKey, sizeof(DWORD))) *pcbSecretKey = 0;
+    nc_ref<nc_key> k(as_nckey(hKey));
+    if (!k) return NTE_INVALID_HANDLE__;
+    if (dwFlags != 0 || !pcbSecretKey || !tt_mem_writable(pcbSecretKey, sizeof(DWORD))) return NTE_INVALID_PARAMETER__;
+    if (cbCipherText && (!pbCipherText || !tt_mem_readable(pbCipherText, cbCipherText))) return NTE_INVALID_PARAMETER__;
+    if (cbSecretKey && (!pbSecretKey || !tt_mem_writable(pbSecretKey, cbSecretKey))) return NTE_INVALID_PARAMETER__;
+    return NTE_NOT_SUPPORTED__;
+}
+
+namespace {
+static const EVP_MD *ssl13_md(const WCHAR *alg)
+{
+    std::string s;
+    if (alg && cng_read_wstr(alg, s)) {
+        std::string u = cng_upper(s);
+        if (u.find("384") != std::string::npos) return EVP_sha384();
+        if (u.find("512") != std::string::npos) return EVP_sha512();
+    }
+    return EVP_sha256();
+}
+
+static bool ssl13_hkdf_extract(const EVP_MD *md, const BYTE *salt, size_t salt_len,
+                               const BYTE *ikm, size_t ikm_len, std::vector<BYTE> &prk)
+{
+    unsigned int hlen = (unsigned int)EVP_MD_size(md);
+    std::vector<BYTE> zsalt(hlen, 0);
+    if (!salt || !salt_len) { salt = zsalt.data(); salt_len = hlen; }
+    std::vector<BYTE> zikm(hlen, 0);
+    if (!ikm || !ikm_len) { ikm = zikm.data(); ikm_len = hlen; }
+    prk.resize(hlen);
+    unsigned int outl = hlen;
+    return HMAC(md, salt, (int)salt_len, ikm, ikm_len, prk.data(), &outl) != nullptr;
+}
+
+static bool ssl13_hkdf_expand_label(const EVP_MD *md, const std::vector<BYTE> &secret,
+                                    const BYTE *label, size_t label_len,
+                                    const BYTE *ctx, size_t ctx_len, size_t out_len,
+                                    std::vector<BYTE> &out)
+{
+    if (label_len > 240u || ctx_len > 255u || out_len > 1024u) return false;
+    static const char pfx[] = "tls13 ";
+    std::vector<BYTE> info;
+    info.reserve(2u + 1u + 6u + label_len + 1u + ctx_len + 1u);
+    info.push_back((BYTE)(out_len >> 8));
+    info.push_back((BYTE)(out_len & 0xFFu));
+    info.push_back((BYTE)(6u + label_len));
+    info.insert(info.end(), (const BYTE *)pfx, (const BYTE *)pfx + 6u);
+    if (label_len) info.insert(info.end(), label, label + label_len);
+    info.push_back((BYTE)ctx_len);
+    if (ctx_len) info.insert(info.end(), ctx, ctx + ctx_len);
+    out.clear();
+    out.reserve(out_len);
+    std::vector<BYTE> prev;
+    BYTE ctr = 1u;
+    while (out.size() < out_len) {
+        std::vector<BYTE> msg;
+        msg.reserve(prev.size() + info.size() + 1u);
+        msg.insert(msg.end(), prev.begin(), prev.end());
+        msg.insert(msg.end(), info.begin(), info.end());
+        msg.push_back(ctr++);
+        prev.resize((size_t)EVP_MD_size(md));
+        unsigned int ml = (unsigned int)prev.size();
+        if (!HMAC(md, secret.data(), (int)secret.size(), msg.data(), msg.size(), prev.data(), &ml)) return false;
+        size_t take = (out_len - out.size() < ml) ? (out_len - out.size()) : ml;
+        out.insert(out.end(), prev.begin(), prev.begin() + take);
+    }
+    return true;
+}
+
+static LONG ssl13_make_key(std::vector<BYTE> &&secret, ULONG_PTR *phOut)
+{
+    auto *k = new (std::nothrow) ssl_key();
+    if (!k) return NTE_NO_MEMORY__;
+    k->secret = std::move(secret);
+    ssl_register(k);
+    *phOut = (ULONG_PTR)k;
+    return 0;
+}
+} // namespace
+
+static WINAPI LONG tt_SslEnumCipherSuitesEx(ULONG_PTR hProv, ULONG_PTR hPrivateKey, void **ppCipherSuite,
+                                            void **ppEnumState, DWORD dwFlags)
+{
+    return tt_SslEnumCipherSuites(hProv, hPrivateKey, (NCRYPT_SSL_CIPHER_SUITE_ **)ppCipherSuite, ppEnumState, dwFlags);
+}
+
+static WINAPI LONG tt_SslEnumGroups(ULONG_PTR hProv, DWORD *pdwGroupCount, void **ppGroupList, DWORD dwFlags)
+{
+    (void)dwFlags;
+    ssl_prov *p = ssl_get<ssl_prov>(hProv, SSL_PROV_MAGIC);
+    if (!p) return NTE_INVALID_HANDLE__;
+    ssl_put(p);
+    if (!pdwGroupCount || !ppGroupList || !tt_mem_writable(pdwGroupCount, sizeof(DWORD)) ||
+        !tt_mem_writable(ppGroupList, sizeof(void *)))
+        return NTE_INVALID_PARAMETER__;
+    *pdwGroupCount = 0;
+    *ppGroupList = nullptr;
+    struct SslGroup_ { WCHAR name[64]; DWORD id; DWORD bits; DWORD type; };
+    static const struct { const char *name; DWORD id; DWORD bits; } kGroups[] = {
+        { "X25519", 29u, 256u }, { "nistP256", 23u, 256u }, { "nistP384", 24u, 384u }, { "nistP521", 25u, 521u }
+    };
+    auto *arr = (SslGroup_ *)tt_local_alloc(sizeof(SslGroup_) * 4u, true);
+    if (!arr) return NTE_NO_MEMORY__;
+    for (size_t i = 0; i < 4u; i++) {
+        ssl_copy_wstr64(arr[i].name, kGroups[i].name);
+        arr[i].id = kGroups[i].id;
+        arr[i].bits = kGroups[i].bits;
+        arr[i].type = 1u;
+    }
+    *pdwGroupCount = 4u;
+    *ppGroupList = arr;
+    return 0;
+}
+
+static WINAPI LONG tt_SslDuplicateTranscriptHash(ULONG_PTR hProv, ULONG_PTR hHash, ULONG_PTR *phNewHash, DWORD dwFlags)
+{
+    (void)dwFlags;
+    ssl_prov *p = ssl_get<ssl_prov>(hProv, SSL_PROV_MAGIC);
+    if (!p) return NTE_INVALID_HANDLE__;
+    ssl_put(p);
+    if (!phNewHash || !tt_mem_writable(phNewHash, sizeof(ULONG_PTR))) return NTE_INVALID_PARAMETER__;
+    *phNewHash = 0;
+    ssl_hash *src = ssl_get<ssl_hash>(hHash, SSL_HASH_MAGIC);
+    if (!src) return NTE_INVALID_HANDLE__;
+    auto *dst = new (std::nothrow) ssl_hash();
+    if (!dst) { ssl_put(src); return NTE_NO_MEMORY__; }
+    dst->protocol = src->protocol;
+    dst->suite = src->suite;
+    if (src->ctx) {
+        dst->ctx = EVP_MD_CTX_new();
+        if (!dst->ctx || EVP_MD_CTX_copy_ex(dst->ctx, src->ctx) != 1) {
+            delete dst; ssl_put(src); return NTE_NO_MEMORY__;
+        }
+    }
+    if (src->md5_ctx) {
+        dst->md5_ctx = EVP_MD_CTX_new();
+        if (!dst->md5_ctx || EVP_MD_CTX_copy_ex(dst->md5_ctx, src->md5_ctx) != 1) {
+            delete dst; ssl_put(src); return NTE_NO_MEMORY__;
+        }
+    }
+    ssl_put(src);
+    ssl_register(dst);
+    *phNewHash = (ULONG_PTR)dst;
+    return 0;
+}
+
+static WINAPI LONG tt_SslCombineKeys(ULONG_PTR hProv, ULONG_PTR hKey1, ULONG_PTR hKey2, ULONG_PTR *phOutKey, DWORD dwFlags)
+{
+    (void)dwFlags;
+    ssl_prov *p = ssl_get<ssl_prov>(hProv, SSL_PROV_MAGIC);
+    if (!p) return NTE_INVALID_HANDLE__;
+    ssl_put(p);
+    if (!phOutKey || !tt_mem_writable(phOutKey, sizeof(ULONG_PTR))) return NTE_INVALID_PARAMETER__;
+    *phOutKey = 0;
+    ssl_key *k1 = ssl_get<ssl_key>(hKey1, SSL_KEY_MAGIC);
+    if (!k1) return NTE_INVALID_HANDLE__;
+    ssl_key *k2 = ssl_get<ssl_key>(hKey2, SSL_KEY_MAGIC);
+    if (!k2) { ssl_put(k1); return NTE_INVALID_HANDLE__; }
+    std::vector<BYTE> combined;
+    combined.reserve(k1->secret.size() + k2->secret.size());
+    combined.insert(combined.end(), k1->secret.begin(), k1->secret.end());
+    combined.insert(combined.end(), k2->secret.begin(), k2->secret.end());
+    ssl_put(k2);
+    ssl_put(k1);
+    std::vector<BYTE> out(32);
+    unsigned int ol = 32;
+    EVP_Digest(combined.data(), combined.size(), out.data(), &ol, EVP_sha256(), nullptr);
+    return ssl13_make_key(std::move(out), phOutKey);
+}
+
+static WINAPI LONG tt_SslExtractEarlyKey(ULONG_PTR hProv, ULONG_PTR hPsk, const WCHAR *pszHashAlg,
+                                         ULONG_PTR hSalt, const BYTE *pbExtra, ULONG_PTR *phEarlyKey, DWORD dwFlags)
+{
+    (void)hSalt; (void)pbExtra; (void)dwFlags;
+    ssl_prov *p = ssl_get<ssl_prov>(hProv, SSL_PROV_MAGIC);
+    if (!p) return NTE_INVALID_HANDLE__;
+    ssl_put(p);
+    if (!phEarlyKey || !tt_mem_writable(phEarlyKey, sizeof(ULONG_PTR))) return NTE_INVALID_PARAMETER__;
+    *phEarlyKey = 0;
+    std::vector<BYTE> ikm;
+    if (hPsk) {
+        ssl_key *k = ssl_get<ssl_key>(hPsk, SSL_KEY_MAGIC);
+        if (!k) return NTE_INVALID_HANDLE__;
+        ikm = k->secret;
+        ssl_put(k);
+    }
+    std::vector<BYTE> prk;
+    if (!ssl13_hkdf_extract(ssl13_md(pszHashAlg), nullptr, 0, ikm.data(), ikm.size(), prk)) return NTE_NO_MEMORY__;
+    return ssl13_make_key(std::move(prk), phEarlyKey);
+}
+
+static WINAPI LONG tt_SslExtractHandshakeKey(ULONG_PTR hProv, ULONG_PTR hEarlyKey, ULONG_PTR hSharedSecret,
+                                             const WCHAR *pszHashAlg, const BYTE *pbExtra, ULONG_PTR *phHandshakeKey, DWORD dwFlags)
+{
+    (void)pbExtra; (void)dwFlags;
+    ssl_prov *p = ssl_get<ssl_prov>(hProv, SSL_PROV_MAGIC);
+    if (!p) return NTE_INVALID_HANDLE__;
+    ssl_put(p);
+    if (!phHandshakeKey || !tt_mem_writable(phHandshakeKey, sizeof(ULONG_PTR))) return NTE_INVALID_PARAMETER__;
+    *phHandshakeKey = 0;
+    ssl_key *ek = hEarlyKey ? ssl_get<ssl_key>(hEarlyKey, SSL_KEY_MAGIC) : nullptr;
+    if (hEarlyKey && !ek) return NTE_INVALID_HANDLE__;
+    ssl_key *ss = hSharedSecret ? ssl_get<ssl_key>(hSharedSecret, SSL_KEY_MAGIC) : nullptr;
+    if (hSharedSecret && !ss) { if (ek) ssl_put(ek); return NTE_INVALID_HANDLE__; }
+    const EVP_MD *md = ssl13_md(pszHashAlg);
+    std::vector<BYTE> salt, prk;
+    if (ek) {
+        BYTE empty_hash[64] = {};
+        unsigned int hl = (unsigned int)EVP_MD_size(md);
+        EVP_Digest("", 0, empty_hash, &hl, md, nullptr);
+        ssl13_hkdf_expand_label(md, ek->secret, (const BYTE *)"derived", 7u, empty_hash, hl, hl, salt);
+        ssl_put(ek);
+    }
+    std::vector<BYTE> ikm;
+    if (ss) { ikm = ss->secret; ssl_put(ss); }
+    if (!ssl13_hkdf_extract(md, salt.data(), salt.size(), ikm.data(), ikm.size(), prk)) return NTE_NO_MEMORY__;
+    return ssl13_make_key(std::move(prk), phHandshakeKey);
+}
+
+static WINAPI LONG tt_SslExtractMasterKey(ULONG_PTR hProv, ULONG_PTR hHandshakeKey, const WCHAR *pszHashAlg,
+                                          ULONG_PTR *phMasterKey, DWORD dwFlags)
+{
+    return tt_SslExtractHandshakeKey(hProv, hHandshakeKey, 0, pszHashAlg, nullptr, phMasterKey, dwFlags);
+}
+
+static LONG ssl13_expand_key_impl(ULONG_PTR hProv, ULONG_PTR hBaseKey, const WCHAR *pszHashAlg,
+                                  ULONG_PTR hTranscriptHash, const BYTE *pbLabel, DWORD cbLabel,
+                                  ULONG_PTR *phTrafficKey)
+{
+    ssl_prov *p = ssl_get<ssl_prov>(hProv, SSL_PROV_MAGIC);
+    if (!p) return NTE_INVALID_HANDLE__;
+    ssl_put(p);
+    if (!phTrafficKey || !tt_mem_writable(phTrafficKey, sizeof(ULONG_PTR))) return NTE_INVALID_PARAMETER__;
+    *phTrafficKey = 0;
+    if (cbLabel && (!pbLabel || !tt_mem_readable(pbLabel, cbLabel))) return NTE_INVALID_PARAMETER__;
+    ssl_key *bk = ssl_get<ssl_key>(hBaseKey, SSL_KEY_MAGIC);
+    if (!bk) return NTE_INVALID_HANDLE__;
+    const EVP_MD *md = ssl13_md(pszHashAlg);
+    BYTE ctx_hash[64] = {};
+    unsigned int ctx_len = 0;
+    if (hTranscriptHash) {
+        ssl_hash *th = ssl_get<ssl_hash>(hTranscriptHash, SSL_HASH_MAGIC);
+        if (!th) { ssl_put(bk); return NTE_INVALID_HANDLE__; }
+        ssl_digest_dup(th, ctx_hash, &ctx_len);
+        ssl_put(th);
+    }
+    std::vector<BYTE> out;
+    bool ok = ssl13_hkdf_expand_label(md, bk->secret, pbLabel, cbLabel, ctx_hash, ctx_len, (size_t)EVP_MD_size(md), out);
+    ssl_put(bk);
+    return ok ? ssl13_make_key(std::move(out), phTrafficKey) : NTE_INVALID_PARAMETER__;
+}
+
+static WINAPI LONG tt_SslExpandTrafficKeys(ULONG_PTR hProv, ULONG_PTR hBaseKey, const WCHAR *pszHashAlg,
+                                           ULONG_PTR hTranscriptHash, ULONG_PTR *phClientKey, ULONG_PTR *phServerKey,
+                                           DWORD dwFlags)
+{
+    (void)dwFlags;
+    if (phServerKey && tt_mem_writable(phServerKey, sizeof(ULONG_PTR))) *phServerKey = 0;
+    static const BYTE c_lbl[] = "c hs traffic", s_lbl[] = "s hs traffic";
+    LONG rc = ssl13_expand_key_impl(hProv, hBaseKey, pszHashAlg, hTranscriptHash, c_lbl, sizeof(c_lbl) - 1u, phClientKey);
+    if (rc == 0 && phServerKey)
+        rc = ssl13_expand_key_impl(hProv, hBaseKey, pszHashAlg, hTranscriptHash, s_lbl, sizeof(s_lbl) - 1u, phServerKey);
+    return rc;
+}
+
+static WINAPI LONG tt_SslExpandNextGenTrafficKey(ULONG_PTR hProv, ULONG_PTR hTrafficKey, const WCHAR *pszHashAlg,
+                                                ULONG_PTR *phNextKey, DWORD dwFlags)
+{
+    (void)dwFlags;
+    static const BYTE lbl[] = "traffic upd";
+    return ssl13_expand_key_impl(hProv, hTrafficKey, pszHashAlg, 0, lbl, sizeof(lbl) - 1u, phNextKey);
+}
+
+static WINAPI LONG tt_SslExpandWriteKey(ULONG_PTR hProv, ULONG_PTR hTrafficKey, const WCHAR *pszHashAlg,
+                                        ULONG_PTR *phWriteKey, DWORD dwFlags)
+{
+    (void)dwFlags;
+    static const BYTE lbl[] = "key";
+    return ssl13_expand_key_impl(hProv, hTrafficKey, pszHashAlg, 0, lbl, sizeof(lbl) - 1u, phWriteKey);
+}
+
+static WINAPI LONG tt_SslExpandBinderKey(ULONG_PTR hProv, ULONG_PTR hEarlyKey, const WCHAR *pszHashAlg,
+                                         ULONG_PTR *phBinderKey, DWORD dwFlags)
+{
+    (void)dwFlags;
+    static const BYTE lbl[] = "res binder";
+    return ssl13_expand_key_impl(hProv, hEarlyKey, pszHashAlg, 0, lbl, sizeof(lbl) - 1u, phBinderKey);
+}
+
+static WINAPI LONG tt_SslExpandExporterMasterKey(ULONG_PTR hProv, ULONG_PTR hMasterKey, const WCHAR *pszHashAlg,
+                                                 ULONG_PTR hTranscriptHash, ULONG_PTR *phExporterKey, DWORD dwFlags)
+{
+    (void)dwFlags;
+    static const BYTE lbl[] = "exp master";
+    return ssl13_expand_key_impl(hProv, hMasterKey, pszHashAlg, hTranscriptHash, lbl, sizeof(lbl) - 1u, phExporterKey);
+}
+
+static WINAPI LONG tt_SslExpandResumptionMasterKey(ULONG_PTR hProv, ULONG_PTR hMasterKey, const WCHAR *pszHashAlg,
+                                                   ULONG_PTR hTranscriptHash, ULONG_PTR *phResumptionKey, DWORD dwFlags)
+{
+    (void)dwFlags;
+    static const BYTE lbl[] = "res master";
+    return ssl13_expand_key_impl(hProv, hMasterKey, pszHashAlg, hTranscriptHash, lbl, sizeof(lbl) - 1u, phResumptionKey);
+}
+
+static WINAPI LONG tt_SslExpandPreSharedKey(ULONG_PTR hProv, ULONG_PTR hResumptionKey, const WCHAR *pszHashAlg,
+                                            const BYTE *pbNonce, DWORD cbNonce, ULONG_PTR *phPsk, DWORD dwFlags)
+{
+    (void)dwFlags;
+    ssl_prov *p = ssl_get<ssl_prov>(hProv, SSL_PROV_MAGIC);
+    if (!p) return NTE_INVALID_HANDLE__;
+    ssl_put(p);
+    if (!phPsk || !tt_mem_writable(phPsk, sizeof(ULONG_PTR))) return NTE_INVALID_PARAMETER__;
+    *phPsk = 0;
+    if (cbNonce && (!pbNonce || !tt_mem_readable(pbNonce, cbNonce))) return NTE_INVALID_PARAMETER__;
+    ssl_key *rk = ssl_get<ssl_key>(hResumptionKey, SSL_KEY_MAGIC);
+    if (!rk) return NTE_INVALID_HANDLE__;
+    const EVP_MD *md = ssl13_md(pszHashAlg);
+    static const BYTE lbl[] = "resumption";
+    std::vector<BYTE> out;
+    bool ok = ssl13_hkdf_expand_label(md, rk->secret, lbl, sizeof(lbl) - 1u, pbNonce, cbNonce, (size_t)EVP_MD_size(md), out);
+    ssl_put(rk);
+    return ok ? ssl13_make_key(std::move(out), phPsk) : NTE_INVALID_PARAMETER__;
+}
+
+static WINAPI LONG tt_SslDeriveSessionTicketKey(ULONG_PTR hProv, ULONG_PTR *phKey, const BYTE *pbSeed, DWORD cbSeed, DWORD dwFlags)
+{
+    (void)dwFlags;
+    ssl_prov *p = ssl_get<ssl_prov>(hProv, SSL_PROV_MAGIC);
+    if (!p) return NTE_INVALID_HANDLE__;
+    ssl_put(p);
+    if (!phKey || !tt_mem_writable(phKey, sizeof(ULONG_PTR))) return NTE_INVALID_PARAMETER__;
+    *phKey = 0;
+    if (cbSeed && (!pbSeed || !tt_mem_readable(pbSeed, cbSeed))) return NTE_INVALID_PARAMETER__;
+    std::vector<BYTE> key(32);
+    if (cbSeed) {
+        unsigned int ol = 32;
+        EVP_Digest(pbSeed, cbSeed, key.data(), &ol, EVP_sha256(), nullptr);
+    } else {
+        if (RAND_bytes(key.data(), 32) != 1) return NTE_NO_MEMORY__;
+    }
+    return ssl13_make_key(std::move(key), phKey);
+}
+
+static WINAPI LONG tt_SslGetSessionTicketProtectionHeaderSize(ULONG_PTR hProv, ULONG_PTR hKey, DWORD *pcbHeader, DWORD dwFlags)
+{
+    (void)dwFlags;
+    ssl_prov *p = ssl_get<ssl_prov>(hProv, SSL_PROV_MAGIC);
+    if (!p) return NTE_INVALID_HANDLE__;
+    ssl_put(p);
+    ssl_key *k = ssl_get<ssl_key>(hKey, SSL_KEY_MAGIC);
+    if (!k) return NTE_INVALID_HANDLE__;
+    ssl_put(k);
+    if (!pcbHeader || !tt_mem_writable(pcbHeader, sizeof(DWORD))) return NTE_INVALID_PARAMETER__;
+    *pcbHeader = 28u; /* 12-byte GCM IV + 16-byte GCM tag */
+    return 0;
+}
+
+static WINAPI LONG tt_SslProtectSessionTicket(ULONG_PTR hProv, ULONG_PTR hKey, const BYTE *pbPlain, DWORD cbPlain,
+                                             BYTE *pbProtected, DWORD cbProtected, DWORD *pcbResult, DWORD dwFlags)
+{
+    (void)dwFlags;
+    if (pcbResult && tt_mem_writable(pcbResult, sizeof(DWORD))) *pcbResult = 0;
+    ssl_prov *p = ssl_get<ssl_prov>(hProv, SSL_PROV_MAGIC);
+    if (!p) return NTE_INVALID_HANDLE__;
+    ssl_put(p);
+    ssl_key *k = ssl_get<ssl_key>(hKey, SSL_KEY_MAGIC);
+    if (!k) return NTE_INVALID_HANDLE__;
+    if (!pcbResult || !tt_mem_writable(pcbResult, sizeof(DWORD)) ||
+        (cbPlain && (!pbPlain || !tt_mem_readable(pbPlain, cbPlain)))) {
+        ssl_put(k); return NTE_INVALID_PARAMETER__;
+    }
+    if (cbPlain > 0x00FFFFFFu) { ssl_put(k); return NTE_INVALID_PARAMETER__; }
+    DWORD need = cbPlain + 28u;
+    *pcbResult = need;
+    if (!pbProtected) { ssl_put(k); return 0; }
+    if (cbProtected < need || !tt_mem_writable(pbProtected, need)) { ssl_put(k); return NTE_BUFFER_TOO_SMALL__; }
+    BYTE key32[32] = {};
+    if (k->secret.size() >= 32u) memcpy(key32, k->secret.data(), 32u);
+    else if (!k->secret.empty()) memcpy(key32, k->secret.data(), k->secret.size());
+    ssl_put(k);
+    BYTE iv[12] = {};
+    if (RAND_bytes(iv, sizeof iv) != 1) return NTE_NO_MEMORY__;
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) return NTE_NO_MEMORY__;
+    int out1 = 0, out2 = 0;
+    bool ok = EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1 &&
+              EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr) == 1 &&
+              EVP_EncryptInit_ex(ctx, nullptr, nullptr, key32, iv) == 1 &&
+              (cbPlain == 0 || EVP_EncryptUpdate(ctx, pbProtected + 12u, &out1, pbPlain, (int)cbPlain) == 1) &&
+              EVP_EncryptFinal_ex(ctx, pbProtected + 12u + out1, &out2) == 1 &&
+              EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, pbProtected + 12u + out1 + out2) == 1;
+    EVP_CIPHER_CTX_free(ctx);
+    if (!ok) return NTE_BAD_DATA___;
+    memcpy(pbProtected, iv, 12u);
+    *pcbResult = 12u + (DWORD)(out1 + out2) + 16u;
+    return 0;
+}
+
+static WINAPI LONG tt_SslUnprotectSessionTicket(ULONG_PTR hProv, ULONG_PTR hKey, const BYTE *pbProtected, DWORD cbProtected,
+                                               BYTE *pbPlain, DWORD cbPlain, DWORD *pcbResult, DWORD dwFlags)
+{
+    (void)dwFlags;
+    if (pcbResult && tt_mem_writable(pcbResult, sizeof(DWORD))) *pcbResult = 0;
+    ssl_prov *p = ssl_get<ssl_prov>(hProv, SSL_PROV_MAGIC);
+    if (!p) return NTE_INVALID_HANDLE__;
+    ssl_put(p);
+    ssl_key *k = ssl_get<ssl_key>(hKey, SSL_KEY_MAGIC);
+    if (!k) return NTE_INVALID_HANDLE__;
+    if (!pcbResult || !tt_mem_writable(pcbResult, sizeof(DWORD)) ||
+        !pbProtected || cbProtected < 28u || !tt_mem_readable(pbProtected, cbProtected)) {
+        ssl_put(k); return NTE_INVALID_PARAMETER__;
+    }
+    DWORD pt_len = cbProtected - 28u;
+    *pcbResult = pt_len;
+    if (!pbPlain) { ssl_put(k); return 0; }
+    if (cbPlain < pt_len || (pt_len && !tt_mem_writable(pbPlain, pt_len))) { ssl_put(k); return NTE_BUFFER_TOO_SMALL__; }
+    BYTE key32[32] = {};
+    if (k->secret.size() >= 32u) memcpy(key32, k->secret.data(), 32u);
+    else if (!k->secret.empty()) memcpy(key32, k->secret.data(), k->secret.size());
+    ssl_put(k);
+    EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
+    if (!ctx) return NTE_NO_MEMORY__;
+    int out1 = 0, out2 = 0;
+    BYTE tag[16];
+    memcpy(tag, pbProtected + 12u + pt_len, 16u);
+    bool ok = EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr) == 1 &&
+              EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr) == 1 &&
+              EVP_DecryptInit_ex(ctx, nullptr, nullptr, key32, pbProtected) == 1 &&
+              (pt_len == 0 || EVP_DecryptUpdate(ctx, pbPlain, &out1, pbProtected + 12u, (int)pt_len) == 1) &&
+              EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16, tag) == 1 &&
+              EVP_DecryptFinal_ex(ctx, pbPlain + out1, &out2) == 1;
+    EVP_CIPHER_CTX_free(ctx);
+    if (!ok) return NTE_BAD_DATA___;
+    *pcbResult = (DWORD)(out1 + out2);
+    return 0;
+}
+
 TT_EXPORTS("bcrypt", bcrypt_cng,
     TT_X(BCryptOpenAlgorithmProvider), TT_X(BCryptCloseAlgorithmProvider), TT_X(BCryptGetProperty), TT_X(BCryptSetProperty),
     TT_X(BCryptCreateHash), TT_X(BCryptCreateMultiHash), TT_X(BCryptHashData), TT_X(BCryptFinishHash),
@@ -2268,7 +2725,35 @@ TT_EXPORTS("ncrypt", ncrypt,
     TT_X(SslGeneratePreMasterKey), TT_X(SslGenerateMasterKey), TT_X(SslImportMasterKey), TT_X(SslGenerateSessionKeys),
     TT_X(SslExportKey), TT_X(SslImportKey), TT_X(SslEncryptPacket), TT_X(SslDecryptPacket),
     TT_X(SslSignHash), TT_X(SslVerifySignature), TT_X(SslExportKeyingMaterial), TT_X(SslComputeEapKeyBlock),
-    TT_X(SslChangeNotify))
+    TT_X(SslChangeNotify),
+    /* Windows 24H2 NCrypt ML-KEM & TLS 1.3 / Session Ticket SSL Provider APIs */
+    TT_X(NCryptEncapsulate), TT_X(NCryptDecapsulate),
+    TT_X(SslCombineKeys), TT_X(SslDeriveSessionTicketKey), TT_X(SslDuplicateTranscriptHash),
+    TT_X(SslEnumCipherSuitesEx), TT_X(SslEnumGroups),
+    TT_X(SslExpandBinderKey), TT_X(SslExpandExporterMasterKey), TT_X(SslExpandNextGenTrafficKey),
+    TT_X(SslExpandPreSharedKey), TT_X(SslExpandResumptionMasterKey), TT_X(SslExpandTrafficKeys),
+    TT_X(SslExpandWriteKey), TT_X(SslExtractEarlyKey), TT_X(SslExtractHandshakeKey), TT_X(SslExtractMasterKey),
+    TT_X(SslGetSessionTicketProtectionHeaderSize), TT_X(SslProtectSessionTicket), TT_X(SslUnprotectSessionTicket),
+    /* BCRYPT.* forwarders exported by ncrypt.dll on Windows 10.0.26100 (60 exports) */
+    TT_X(BCryptOpenAlgorithmProvider), TT_X(BCryptCloseAlgorithmProvider), TT_X(BCryptGetProperty), TT_X(BCryptSetProperty),
+    TT_X(BCryptCreateHash), TT_X(BCryptCreateMultiHash), TT_X(BCryptHashData), TT_X(BCryptFinishHash),
+    TT_X(BCryptProcessMultiOperations), { "BCryptDestroyHash", (void *)tt_BCryptDestroyHash_wrap }, TT_X(BCryptDuplicateHash),
+    TT_X(BCryptEncapsulate), TT_X(BCryptDecapsulate),
+    TT_X(BCryptHash), TT_X(BCryptGenerateSymmetricKey), TT_X(BCryptDestroyKey), TT_X(BCryptEncrypt), TT_X(BCryptDecrypt),
+    TT_X(BCryptDeriveKeyPBKDF2), TT_X(BCryptGetFipsAlgorithmMode), TT_X(BCryptGenerateKeyPair), TT_X(BCryptFinalizeKeyPair),
+    TT_X(BCryptImportKeyPair), TT_X(BCryptExportKey), TT_X(BCryptImportKey), TT_X(BCryptSecretAgreement), TT_X(BCryptDestroySecret),
+    TT_X(BCryptDeriveKey), TT_X(BCryptSignHash), TT_X(BCryptVerifySignature), TT_X(BCryptGenRandom),
+    TT_X(BCryptDuplicateKey), TT_X(BCryptKeyDerivation), TT_X(BCryptDeriveKeyCapi), TT_X(BCryptEnumAlgorithms), TT_X(BCryptFreeBuffer),
+    TT_X(BCryptAddContextFunction), TT_X(BCryptRemoveContextFunction), TT_X(BCryptAddContextFunctionProvider),
+    TT_X(BCryptRemoveContextFunctionProvider), TT_X(BCryptEnumContextFunctions),
+    TT_X(BCryptRegisterProvider), TT_X(BCryptUnregisterProvider),
+    TT_X(BCryptEnumProviders), TT_X(BCryptEnumRegisteredProviders), TT_X(BCryptQueryProviderRegistration),
+    TT_X(BCryptCreateContext), TT_X(BCryptDeleteContext), TT_X(BCryptEnumContexts),
+    TT_X(BCryptConfigureContext), TT_X(BCryptQueryContextConfiguration),
+    TT_X(BCryptConfigureContextFunction), TT_X(BCryptQueryContextFunctionConfiguration),
+    TT_X(BCryptEnumContextFunctionProviders), TT_X(BCryptSetContextFunctionProperty), TT_X(BCryptQueryContextFunctionProperty),
+    TT_X(BCryptResolveProviders), TT_X(BCryptRegisterConfigChangeNotify), TT_X(BCryptUnregisterConfigChangeNotify),
+    TT_X(BCryptSetAuditingInterface))
 TT_EXPORTS("advapi32", capi,
     TT_X(CryptAcquireContextW), TT_X(CryptAcquireContextA), TT_X(CryptReleaseContext), TT_X(CryptContextAddRef),
     TT_X(CryptGenRandom), TT_X(CryptGetProvParam), TT_X(CryptEnumProvidersW), TT_X(CryptEnumProvidersA),

@@ -3321,6 +3321,405 @@ static CDECL DWORD tt_RxRemoteApi(DWORD api_num, LPCWSTR unc_server, LPCSTR parm
     return ERROR_NOT_SUPPORTED;
 }
 
+/* ---- Win10/11/26100 netapi32.dll 100% completion (85 exports) ---- */
+
+/* WebDAV client (Dav*) */
+static WINAPI DWORD tt_DavAddConnection(HANDLE *conn_out, LPCWSTR remote_name, LPCWSTR user_name,
+                                        LPCWSTR password, BYTE *client_cert, DWORD cert_size)
+{
+    if (conn_out && tt_mem_writable(conn_out, sizeof(HANDLE))) *conn_out = nullptr;
+    if (!conn_out || !tt_mem_writable(conn_out, sizeof(HANDLE)) || !remote_name) return ERROR_INVALID_PARAMETER;
+    std::u16string tmp;
+    if (!read_guest_wstr(remote_name, tmp, 1024) || tmp.empty()) return ERROR_INVALID_PARAMETER;
+    if (user_name && !read_guest_wstr(user_name, tmp, 256)) return ERROR_NOACCESS;
+    if (password && !read_guest_wstr(password, tmp, 256)) return ERROR_NOACCESS;
+    if (cert_size && (!client_cert || !tt_mem_readable(client_cert, cert_size))) return ERROR_NOACCESS;
+    return ERROR_NOT_SUPPORTED;
+}
+static WINAPI DWORD tt_DavDeleteConnection(HANDLE conn) { return conn ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER; }
+static WINAPI DWORD tt_DavFlushFile(HANDLE hFile) { return hFile ? ERROR_SUCCESS : ERROR_INVALID_HANDLE; }
+static WINAPI DWORD tt_DavGetExtendedError(HANDLE hFile, DWORD *ext_err, LPWSTR err_str, DWORD *cch_size)
+{
+    (void)hFile;
+    if (!ext_err || !cch_size || !tt_mem_writable(ext_err, sizeof(DWORD)) || !tt_mem_writable(cch_size, sizeof(DWORD)))
+        return ERROR_INVALID_PARAMETER;
+    *ext_err = 0;
+    if (err_str && *cch_size > 0 && tt_mem_writable(err_str, sizeof(WCHAR))) err_str[0] = 0;
+    *cch_size = 0;
+    return ERROR_SUCCESS;
+}
+
+/* DS A/W wrappers delegating to existing implementations */
+static bool read_guest_astr(const char *s, std::string &out, size_t max_len)
+{
+    if (!s) { out.clear(); return true; }
+    size_t n = 0;
+    if (!tt_safe_strnlen(s, 1, max_len, &n)) return false;
+    out.assign(s, n);
+    return true;
+}
+static WINAPI DWORD tt_DsAddressToSiteNamesA(const char *comp, DWORD cnt, void *addrs, char ***sites)
+{
+    if (!sites) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(sites, sizeof(char **))) return ERROR_NOACCESS;
+    *sites = nullptr;
+    std::string cs;
+    if (comp && !read_guest_astr(comp, cs, 256)) return ERROR_NOACCESS;
+    if (cnt == 0 || !addrs) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_readable(addrs, sizeof(void *))) return ERROR_NOACCESS;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+static WINAPI DWORD tt_DsAddressToSiteNamesExA(const char *comp, DWORD cnt, void *addrs, char ***sites, char ***subnets)
+{
+    if (!sites || !subnets) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(sites, sizeof(char **)) || !tt_mem_writable(subnets, sizeof(char **))) return ERROR_NOACCESS;
+    *sites = nullptr; *subnets = nullptr;
+    std::string cs;
+    if (comp && !read_guest_astr(comp, cs, 256)) return ERROR_NOACCESS;
+    if (cnt == 0 || !addrs) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_readable(addrs, sizeof(void *))) return ERROR_NOACCESS;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+static WINAPI DWORD tt_DsDeregisterDnsHostRecordsA(char *srv, char *dom, NET_GUID_ *dg, NET_GUID_ *dsag, char *host)
+{
+    std::string tmp;
+    if ((srv && !read_guest_astr(srv, tmp, 256)) || (dom && !read_guest_astr(dom, tmp, 256)) ||
+        (host && !read_guest_astr(host, tmp, 256))) return ERROR_NOACCESS;
+    if (dg && !tt_mem_readable(dg, sizeof(NET_GUID_))) return ERROR_NOACCESS;
+    if (dsag && !tt_mem_readable(dsag, sizeof(NET_GUID_))) return ERROR_NOACCESS;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+static WINAPI DWORD tt_DsGetDcNameWithAccountW(LPCWSTR comp, LPCWSTR acct, ULONG uac, LPCWSTR dom,
+                                               NET_GUID_ *dg, LPCWSTR site, ULONG flags, void **dc_info)
+{
+    (void)acct; (void)uac;
+    if (dc_info && tt_mem_writable(dc_info, sizeof(void *))) *dc_info = nullptr;
+    if (!dc_info || !tt_mem_writable(dc_info, sizeof(void *))) return ERROR_INVALID_PARAMETER;
+    auto fn = (DWORD (WINAPI *)(LPCWSTR, LPCWSTR, NET_GUID_ *, LPCWSTR, ULONG, void **))
+        tt_builtin_lookup("netapi32", "DsGetDcNameW");
+    return fn ? fn(comp, dom, dg, site, flags, dc_info) : ERR_NO_SUCH_DOMAIN_;
+}
+static WINAPI DWORD tt_DsGetDcNameWithAccountA(const char *comp, const char *acct, ULONG uac, const char *dom,
+                                               NET_GUID_ *dg, const char *site, ULONG flags, void **dc_info)
+{
+    (void)acct; (void)uac;
+    if (dc_info && tt_mem_writable(dc_info, sizeof(void *))) *dc_info = nullptr;
+    if (!dc_info || !tt_mem_writable(dc_info, sizeof(void *))) return ERROR_INVALID_PARAMETER;
+    auto fn = (DWORD (WINAPI *)(const char *, const char *, NET_GUID_ *, const char *, ULONG, void **))
+        tt_builtin_lookup("netapi32", "DsGetDcNameA");
+    return fn ? fn(comp, dom, dg, site, flags, dc_info) : ERR_NO_SUCH_DOMAIN_;
+}
+static WINAPI DWORD tt_DsGetDcNextA(HANDLE ctx, PULONG cnt, void **addrs, char **host)
+{
+    if (cnt && !tt_mem_writable(cnt, sizeof(ULONG))) return ERROR_NOACCESS;
+    if (addrs && !tt_mem_writable(addrs, sizeof(void *))) return ERROR_NOACCESS;
+    if (host && !tt_mem_writable(host, sizeof(char *))) return ERROR_NOACCESS;
+    if (cnt) *cnt = 0;
+    if (addrs) *addrs = nullptr;
+    if (host) *host = nullptr;
+    return ctx ? ERROR_NO_MORE_ITEMS : ERROR_INVALID_HANDLE;
+}
+static WINAPI DWORD tt_DsGetDcSiteCoverageA(const char *srv, PULONG cnt, char ***sites)
+{
+    if (!cnt || !sites) return ERROR_INVALID_PARAMETER;
+    if (!tt_mem_writable(cnt, sizeof(ULONG)) || !tt_mem_writable(sites, sizeof(char **))) return ERROR_NOACCESS;
+    *cnt = 0; *sites = nullptr;
+    std::string tmp;
+    if (srv && !read_guest_astr(srv, tmp, 256)) return ERROR_NOACCESS;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+static WINAPI DWORD tt_DsValidateSubnetNameA(const char *subnet)
+{
+    if (!subnet) return 1212u /* ERROR_INVALID_DOMAINNAME */;
+    std::string s;
+    if (!read_guest_astr(subnet, s, 256)) return ERROR_NOACCESS;
+    WCHAR *w = tt_a2w(s.c_str(), -1, 65001);
+    if (!w) return ERROR_NOT_ENOUGH_MEMORY;
+    DWORD r = tt_DsValidateSubnetName(w);
+    free(w);
+    return r;
+}
+
+/* Internal Netlogon / Domain RPC APIs (I_Ds* / I_Net*) */
+static WINAPI DWORD tt_I_DsUpdateReadOnlyServerDnsRecords(LPCWSTR srv, LPCWSTR dom, DWORD flags, void *a4, void *a5, void *a6, void **out)
+{
+    (void)srv; (void)dom; (void)flags; (void)a4; (void)a5; (void)a6;
+    if (out && tt_mem_writable(out, sizeof(void *))) *out = nullptr;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+static WINAPI LONG tt_I_NetChainSetClientAttributes(LPCWSTR srv, LPCWSTR comp, void *auth, void *rauth, DWORD level, void *in, void *a7, void *a8, void *out)
+{ (void)srv; (void)comp; (void)auth; (void)rauth; (void)level; (void)in; (void)a7; (void)a8; (void)out; return (LONG)0xC00000BBu; }
+static WINAPI LONG tt_I_NetChainSetClientAttributes2(LPCWSTR srv, LPCWSTR comp, void *auth, void *rauth, DWORD level, void *in, void *a7, void *a8, void *out)
+{ (void)srv; (void)comp; (void)auth; (void)rauth; (void)level; (void)in; (void)a7; (void)a8; (void)out; return (LONG)0xC00000BBu; }
+static WINAPI LONG tt_I_NetGetForestTrustInformation(LPCWSTR srv, LPCWSTR comp, void *auth, void *rauth, DWORD flags, void **fti)
+{
+    (void)srv; (void)comp; (void)auth; (void)rauth; (void)flags;
+    if (fti && tt_mem_writable(fti, sizeof(void *))) *fti = nullptr;
+    return (LONG)0xC00000BBu;
+}
+static WINAPI LONG tt_I_NetLogonGetDomainInfo(LPCWSTR srv, LPCWSTR comp, void *auth, void *rauth, DWORD level, void *in, void **out)
+{
+    (void)srv; (void)comp; (void)auth; (void)rauth; (void)level; (void)in;
+    if (out && tt_mem_writable(out, sizeof(void *))) *out = nullptr;
+    return (LONG)0xC00000BBu;
+}
+static WINAPI LONG tt_I_NetLogonSamLogonEx(LPCWSTR srv, LPCWSTR comp, DWORD level, void *info, DWORD vlevel, void **vinfo, BYTE *auth, DWORD *flags, void *a9, void *a10)
+{
+    (void)srv; (void)comp; (void)level; (void)info; (void)vlevel; (void)flags; (void)a9; (void)a10;
+    if (vinfo && tt_mem_writable(vinfo, sizeof(void *))) *vinfo = nullptr;
+    if (auth && tt_mem_writable(auth, 1)) *auth = 0;
+    return (LONG)0xC00000BBu;
+}
+static WINAPI LONG tt_I_NetLogonSamLogonWithFlags(LPCWSTR srv, LPCWSTR comp, void *auth, void *rauth, DWORD level, void *info, DWORD vlevel, void **vinfo, BYTE *authoritative, DWORD *flags)
+{
+    (void)srv; (void)comp; (void)auth; (void)rauth; (void)level; (void)info; (void)vlevel; (void)flags;
+    if (vinfo && tt_mem_writable(vinfo, sizeof(void *))) *vinfo = nullptr;
+    if (authoritative && tt_mem_writable(authoritative, 1)) *authoritative = 0;
+    return (LONG)0xC00000BBu;
+}
+static WINAPI LONG tt_I_NetLogonSendToSam(LPCWSTR srv, LPCWSTR comp, void *auth, void *rauth, BYTE *opaque, ULONG cb)
+{ (void)srv; (void)comp; (void)auth; (void)rauth; (void)opaque; (void)cb; return (LONG)0xC00000BBu; }
+static WINAPI LONG tt_I_NetServerAuthenticate3(LPCWSTR srv, LPCWSTR acct, DWORD type, LPCWSTR comp, void *client_cred, void *ret_cred, DWORD *neg_flags, DWORD *rid)
+{
+    (void)srv; (void)acct; (void)type; (void)comp; (void)client_cred; (void)ret_cred; (void)neg_flags;
+    if (rid && tt_mem_writable(rid, sizeof(DWORD))) *rid = 0;
+    return (LONG)0xC00000BBu;
+}
+static WINAPI LONG tt_I_NetServerAuthenticateKerberos(LPCWSTR srv, LPCWSTR acct, DWORD type, LPCWSTR comp, DWORD *neg_flags, DWORD *rid)
+{
+    (void)srv; (void)acct; (void)type; (void)comp; (void)neg_flags;
+    if (rid && tt_mem_writable(rid, sizeof(DWORD))) *rid = 0;
+    return (LONG)0xC00000BBu;
+}
+static WINAPI LONG tt_I_NetServerGetTrustInfo(LPCWSTR srv, LPCWSTR acct, DWORD type, LPCWSTR comp, void *auth, void *rauth, void *new_owf, void *old_owf, void **trust_info)
+{
+    (void)srv; (void)acct; (void)type; (void)comp; (void)auth; (void)rauth; (void)new_owf; (void)old_owf;
+    if (trust_info && tt_mem_writable(trust_info, sizeof(void *))) *trust_info = nullptr;
+    return (LONG)0xC00000BBu;
+}
+static WINAPI LONG tt_I_NetServerPasswordGet(LPCWSTR srv, LPCWSTR acct, DWORD type, LPCWSTR comp, void *auth, void *rauth, void *owf)
+{ (void)srv; (void)acct; (void)type; (void)comp; (void)auth; (void)rauth; (void)owf; return (LONG)0xC00000BBu; }
+static WINAPI LONG tt_I_NetServerPasswordSet2(LPCWSTR srv, LPCWSTR acct, DWORD type, LPCWSTR comp, void *auth, void *rauth, void *clear_pw)
+{ (void)srv; (void)acct; (void)type; (void)comp; (void)auth; (void)rauth; (void)clear_pw; return (LONG)0xC00000BBu; }
+static WINAPI LONG tt_I_NetServerTrustPasswordsGet(LPCWSTR srv, LPCWSTR acct, DWORD type, LPCWSTR comp, void *auth, void *rauth, void *new_owf, void *old_owf)
+{ (void)srv; (void)acct; (void)type; (void)comp; (void)auth; (void)rauth; (void)new_owf; (void)old_owf; return (LONG)0xC00000BBu; }
+static WINAPI LONG tt_I_NetlogonComputeClientDigest(LPCWSTR dom, BYTE *msg, ULONG cb, BYTE *new_dig, BYTE *old_dig, void *a6)
+{ (void)dom; (void)msg; (void)cb; (void)new_dig; (void)old_dig; (void)a6; return (LONG)0xC00000BBu; }
+static WINAPI LONG tt_I_NetlogonComputeServerDigest(LPCWSTR dom, DWORD rid, BYTE *msg, ULONG cb, BYTE *new_dig, BYTE *old_dig)
+{ (void)dom; (void)rid; (void)msg; (void)cb; (void)new_dig; (void)old_dig; return (LONG)0xC00000BBu; }
+
+/* Legacy LanMan NetAccess* (6 exports) */
+static WINAPI DWORD tt_NetAccessAdd(LPCWSTR srv, DWORD level, BYTE *buf, DWORD *parm_err)
+{ (void)srv; (void)level; (void)buf; if (parm_err && tt_mem_writable(parm_err, sizeof(DWORD))) *parm_err = 0; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_NetAccessDel(LPCWSTR srv, LPCWSTR res) { (void)srv; (void)res; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_NetAccessEnum(LPCWSTR srv, LPCWSTR base, DWORD rec, DWORD level, BYTE **bufptr, DWORD prefmaxlen, DWORD *read_out, DWORD *total_out, DWORD *resume)
+{
+    (void)srv; (void)base; (void)rec; (void)level; (void)prefmaxlen; (void)resume;
+    if (bufptr && tt_mem_writable(bufptr, sizeof(BYTE *))) *bufptr = nullptr;
+    if (read_out && tt_mem_writable(read_out, sizeof(DWORD))) *read_out = 0;
+    if (total_out && tt_mem_writable(total_out, sizeof(DWORD))) *total_out = 0;
+    return ERROR_NOT_SUPPORTED;
+}
+static WINAPI DWORD tt_NetAccessGetInfo(LPCWSTR srv, LPCWSTR res, DWORD level, BYTE **bufptr)
+{ (void)srv; (void)res; (void)level; if (bufptr && tt_mem_writable(bufptr, sizeof(BYTE *))) *bufptr = nullptr; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_NetAccessGetUserPerms(LPCWSTR srv, LPCWSTR ug, LPCWSTR res, DWORD *perms)
+{ (void)srv; (void)ug; (void)res; if (perms && tt_mem_writable(perms, sizeof(DWORD))) *perms = 0; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_NetAccessSetInfo(LPCWSTR srv, LPCWSTR res, DWORD level, BYTE *buf, DWORD *parm_err)
+{ (void)srv; (void)res; (void)level; (void)buf; if (parm_err && tt_mem_writable(parm_err, sizeof(DWORD))) *parm_err = 0; return ERROR_NOT_SUPPORTED; }
+
+/* Service accounts, Netlogon bits, Offline Domain Join (12 exports) */
+static WINAPI LONG tt_NetAddServiceAccount(LPWSTR srv, LPWSTR acct, LPWSTR reserved, DWORD flags)
+{ (void)srv; (void)acct; (void)reserved; (void)flags; return (LONG)0xC00000BBu; }
+static WINAPI LONG tt_NetRemoveServiceAccount(LPWSTR srv, LPWSTR acct, DWORD flags)
+{ (void)srv; (void)acct; (void)flags; return (LONG)0xC00000BBu; }
+static WINAPI LONG tt_NetEnumerateServiceAccounts(LPWSTR srv, DWORD flags, DWORD *count, LPWSTR **accts)
+{
+    (void)srv; (void)flags;
+    if (!count || !accts || !tt_mem_writable(count, sizeof(DWORD)) || !tt_mem_writable(accts, sizeof(LPWSTR *)))
+        return (LONG)0xC000000Du;
+    *count = 0; *accts = nullptr;
+    return 0;
+}
+static WINAPI LONG tt_NetIsServiceAccount(LPWSTR srv, LPWSTR acct, BOOL *is_svc)
+{
+    (void)srv; (void)acct;
+    if (!is_svc || !tt_mem_writable(is_svc, sizeof(BOOL))) return (LONG)0xC000000Du;
+    *is_svc = FALSE;
+    return 0;
+}
+static WINAPI LONG tt_NetIsServiceAccount2(LPWSTR srv, LPWSTR acct, BOOL *is_svc, DWORD *flags)
+{
+    if (flags && tt_mem_writable(flags, sizeof(DWORD))) *flags = 0;
+    return tt_NetIsServiceAccount(srv, acct, is_svc);
+}
+static WINAPI LONG tt_NetQueryServiceAccount(LPWSTR srv, LPWSTR acct, DWORD level, BYTE **buf)
+{
+    (void)srv; (void)acct; (void)level;
+    if (buf && tt_mem_writable(buf, sizeof(BYTE *))) *buf = nullptr;
+    return (LONG)0xC0000225u /* STATUS_NOT_FOUND */;
+}
+static WINAPI DWORD tt_NetLogonGetTimeServiceParentDomain(LPWSTR srv, LPWSTR *dom_out, BOOLEAN *pdc_same)
+{
+    (void)srv;
+    if (dom_out && tt_mem_writable(dom_out, sizeof(LPWSTR))) *dom_out = nullptr;
+    if (pdc_same && tt_mem_writable(pdc_same, sizeof(BOOLEAN))) *pdc_same = FALSE;
+    return ERR_NO_SUCH_DOMAIN_;
+}
+static WINAPI DWORD tt_NetLogonSetServiceBits(LPWSTR srv, DWORD bits_of_interest, DWORD bits)
+{ (void)srv; (void)bits_of_interest; (void)bits; return NERR_Success_; }
+static WINAPI DWORD tt_NetCreateProvisioningPackage(const void *params, BYTE **bin_out, DWORD *bin_sz, LPWSTR *txt_out)
+{
+    (void)params;
+    if (bin_out && tt_mem_writable(bin_out, sizeof(BYTE *))) *bin_out = nullptr;
+    if (bin_sz && tt_mem_writable(bin_sz, sizeof(DWORD))) *bin_sz = 0;
+    if (txt_out && tt_mem_writable(txt_out, sizeof(LPWSTR))) *txt_out = nullptr;
+    return ERROR_NOT_SUPPORTED;
+}
+static WINAPI DWORD tt_NetProvisionComputerAccount(LPCWSTR dom, LPCWSTR mach, LPCWSTR ou, LPCWSTR dc, DWORD opts,
+                                                   BYTE **bin_out, DWORD *bin_sz, LPWSTR *txt_out)
+{
+    (void)dom; (void)mach; (void)ou; (void)dc; (void)opts;
+    if (bin_out && tt_mem_writable(bin_out, sizeof(BYTE *))) *bin_out = nullptr;
+    if (bin_sz && tt_mem_writable(bin_sz, sizeof(DWORD))) *bin_sz = 0;
+    if (txt_out && tt_mem_writable(txt_out, sizeof(LPWSTR))) *txt_out = nullptr;
+    return ERROR_NOT_SUPPORTED;
+}
+static WINAPI DWORD tt_NetRequestOfflineDomainJoin(BYTE *bin, DWORD bin_sz, DWORD opts, LPCWSTR win_path)
+{ (void)bin; (void)bin_sz; (void)opts; (void)win_path; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_NetRequestProvisioningPackageInstall(BYTE *bin, DWORD bin_sz, DWORD opts, LPCWSTR win_path, void *reserved)
+{ (void)bin; (void)bin_sz; (void)opts; (void)win_path; (void)reserved; return ERROR_NOT_SUPPORTED; }
+
+/* DFS client/root APIs (20 exports) */
+static WINAPI DWORD tt_NetDfsAddFtRoot(LPWSTR srv, LPWSTR share, LPWSTR ftd, LPWSTR cmt, DWORD fl)
+{ (void)srv; (void)share; (void)ftd; (void)cmt; (void)fl; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_NetDfsAddRootTarget(LPWSTR p1, LPWSTR p2, ULONG maj, LPWSTR cmt, ULONG fl)
+{ (void)p1; (void)p2; (void)maj; (void)cmt; (void)fl; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_NetDfsAddStdRoot(LPWSTR srv, LPWSTR share, LPWSTR cmt, DWORD fl)
+{ (void)srv; (void)share; (void)cmt; (void)fl; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_NetDfsAddStdRootForced(LPWSTR srv, LPWSTR share, LPWSTR cmt, LPWSTR store)
+{ (void)srv; (void)share; (void)cmt; (void)store; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_NetDfsGetClientInfo(LPWSTR ep, LPWSTR srv, LPWSTR sh, DWORD lvl, BYTE **buf)
+{ (void)ep; (void)srv; (void)sh; (void)lvl; if (buf && tt_mem_writable(buf, sizeof(BYTE *))) *buf = nullptr; return 1168u /* ERROR_NOT_FOUND */; }
+static WINAPI DWORD tt_NetDfsGetDcAddress(LPWSTR srv, LPWSTR *ip, BOOLEAN *is_root, ULONG *timeout)
+{
+    (void)srv;
+    if (ip && tt_mem_writable(ip, sizeof(LPWSTR))) *ip = nullptr;
+    if (is_root && tt_mem_writable(is_root, 1)) *is_root = FALSE;
+    if (timeout && tt_mem_writable(timeout, sizeof(ULONG))) *timeout = 0;
+    return ERROR_NOT_SUPPORTED;
+}
+static WINAPI DWORD tt_NetDfsGetFtContainerSecurity(LPWSTR dom, DWORD si, void **sd, DWORD *cb)
+{ (void)dom; (void)si; if (sd && tt_mem_writable(sd, sizeof(void *))) *sd = nullptr; if (cb && tt_mem_writable(cb, sizeof(DWORD))) *cb = 0; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_NetDfsGetSecurity(LPWSTR ep, DWORD si, void **sd, DWORD *cb)
+{ (void)ep; (void)si; if (sd && tt_mem_writable(sd, sizeof(void *))) *sd = nullptr; if (cb && tt_mem_writable(cb, sizeof(DWORD))) *cb = 0; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_NetDfsGetStdContainerSecurity(LPWSTR m, DWORD si, void **sd, DWORD *cb)
+{ (void)m; (void)si; if (sd && tt_mem_writable(sd, sizeof(void *))) *sd = nullptr; if (cb && tt_mem_writable(cb, sizeof(DWORD))) *cb = 0; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_NetDfsGetSupportedNamespaceVersion(DWORD origin, LPWSTR name, void **ver_out)
+{ (void)origin; (void)name; if (ver_out && tt_mem_writable(ver_out, sizeof(void *))) *ver_out = nullptr; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_NetDfsManagerInitialize(LPWSTR srv, DWORD fl) { (void)srv; (void)fl; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_NetDfsManagerSendSiteInfo(LPWSTR srv, LPWSTR ep, void *info) { (void)srv; (void)ep; (void)info; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_NetDfsRemoveFtRoot(LPWSTR srv, LPWSTR sh, LPWSTR ftd, DWORD fl) { (void)srv; (void)sh; (void)ftd; (void)fl; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_NetDfsRemoveFtRootForced(LPWSTR dom, LPWSTR srv, LPWSTR sh, LPWSTR ftd, DWORD fl) { (void)dom; (void)srv; (void)sh; (void)ftd; (void)fl; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_NetDfsRemoveRootTarget(LPWSTR p1, LPWSTR p2, ULONG fl) { (void)p1; (void)p2; (void)fl; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_NetDfsRemoveStdRoot(LPWSTR srv, LPWSTR sh, DWORD fl) { (void)srv; (void)sh; (void)fl; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_NetDfsSetClientInfo(LPWSTR ep, LPWSTR srv, LPWSTR sh, DWORD lvl, BYTE *buf) { (void)ep; (void)srv; (void)sh; (void)lvl; (void)buf; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_NetDfsSetFtContainerSecurity(LPWSTR dom, DWORD si, void *sd) { (void)dom; (void)si; (void)sd; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_NetDfsSetSecurity(LPWSTR ep, DWORD si, void *sd) { (void)ep; (void)si; (void)sd; return ERROR_NOT_SUPPORTED; }
+static WINAPI DWORD tt_NetDfsSetStdContainerSecurity(LPWSTR m, DWORD si, void *sd) { (void)m; (void)si; (void)sd; return ERROR_NOT_SUPPORTED; }
+
+/* Server aliases, NetShareDelEx, DomainNameChangeNotification, Netp*Ftinfo* (12 exports) */
+static pthread_mutex_t g_srv_alias_lock = PTHREAD_MUTEX_INITIALIZER;
+struct SrvAliasRec { std::u16string name; std::u16string target; bool def_target = false; };
+static std::vector<SrvAliasRec> g_srv_aliases;
+
+static WINAPI DWORD tt_NetServerAliasAdd(LPCWSTR srv, DWORD level, BYTE *buf)
+{
+    DWORD err = 0;
+    if (!is_local_server(srv, &err)) return err;
+    if (level != 0 || !buf || !tt_mem_readable(buf, sizeof(void *) * 2 + sizeof(BOOL))) return ERROR_INVALID_PARAMETER;
+    struct SrvAlias0_ { LPWSTR alias; LPWSTR target; BOOL def; } a{};
+    memcpy(&a, buf, sizeof a);
+    std::u16string na, nt;
+    if (!a.alias || !read_guest_wstr(a.alias, na, 256) || na.empty()) return ERROR_INVALID_PARAMETER;
+    if (a.target && !read_guest_wstr(a.target, nt, 256)) return ERROR_NOACCESS;
+    tt::ScopedLock lk(g_srv_alias_lock);
+    g_srv_aliases.push_back({ na, nt, a.def != 0 });
+    return NERR_Success_;
+}
+static WINAPI DWORD tt_NetServerAliasDel(LPCWSTR srv, DWORD level, BYTE *buf)
+{
+    DWORD err = 0;
+    if (!is_local_server(srv, &err)) return err;
+    if (level != 0 || !buf || !tt_mem_readable(buf, sizeof(void *))) return ERROR_INVALID_PARAMETER;
+    LPWSTR alias = nullptr;
+    memcpy(&alias, buf, sizeof alias);
+    std::u16string na;
+    if (!alias || !read_guest_wstr(alias, na, 256) || na.empty()) return ERROR_INVALID_PARAMETER;
+    tt::ScopedLock lk(g_srv_alias_lock);
+    for (auto it = g_srv_aliases.begin(); it != g_srv_aliases.end(); ++it) {
+        if (it->name == na) { g_srv_aliases.erase(it); return NERR_Success_; }
+    }
+    return 1168u /* ERROR_NOT_FOUND */;
+}
+static WINAPI DWORD tt_NetServerAliasEnum(LPCWSTR srv, DWORD level, BYTE **bufptr, DWORD prefmaxlen,
+                                          DWORD *read_out, DWORD *total_out, DWORD *resume)
+{
+    (void)prefmaxlen; (void)resume;
+    if (!bufptr || !read_out || !total_out || !tt_mem_writable(bufptr, sizeof(BYTE *)) ||
+        !tt_mem_writable(read_out, sizeof(DWORD)) || !tt_mem_writable(total_out, sizeof(DWORD)))
+        return ERROR_INVALID_PARAMETER;
+    *bufptr = nullptr; *read_out = 0; *total_out = 0;
+    DWORD err = 0;
+    if (!is_local_server(srv, &err)) return err;
+    if (level != 0) return 124u /* ERROR_INVALID_LEVEL */;
+    return NERR_Success_;
+}
+static WINAPI DWORD tt_NetShareDelEx(LPWSTR srv, DWORD level, BYTE *buf)
+{
+    if (!buf || (level != 0 && level != 2 && level != 502 && level != 503)) return 124u /* ERROR_INVALID_LEVEL */;
+    if (!tt_mem_readable(buf, sizeof(LPWSTR))) return ERROR_NOACCESS;
+    LPWSTR share_name = nullptr;
+    memcpy(&share_name, buf, sizeof share_name);
+    auto fn = (DWORD (WINAPI *)(LPWSTR, LPWSTR, DWORD))tt_builtin_lookup("netapi32", "NetShareDel");
+    return fn ? fn(srv, share_name, 0) : ERROR_NOT_SUPPORTED;
+}
+
+static WINAPI DWORD tt_NetRegisterDomainNameChangeNotification(HANDLE *ev_out)
+{
+    if (!ev_out || !tt_mem_writable(ev_out, sizeof(HANDLE))) return ERROR_INVALID_PARAMETER;
+    *ev_out = nullptr;
+    auto pCe = (HANDLE (WINAPI *)(void *, BOOL, BOOL, const WCHAR *))tt_builtin_lookup("kernel32", "CreateEventW");
+    if (!pCe) return ERROR_NOT_ENOUGH_MEMORY;
+    HANDLE h = pCe(nullptr, TRUE, FALSE, nullptr);
+    if (!h) return tt_get_last_error();
+    *ev_out = h;
+    return NERR_Success_;
+}
+static WINAPI DWORD tt_NetUnregisterDomainNameChangeNotification(HANDLE ev)
+{
+    if (!ev) return ERROR_INVALID_PARAMETER;
+    auto pCh = (BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle");
+    return (pCh && pCh(ev)) ? (DWORD)NERR_Success_ : (DWORD)ERROR_INVALID_HANDLE;
+}
+
+/* Netp*Ftinfo* forest trust info helpers (6 exports) */
+static WINAPI void *tt_NetpAllocFtinfoEntry(void *ctx, ULONG type, const void *data, ULONG a4, ULONG a5)
+{
+    (void)ctx; (void)type; (void)data; (void)a4; (void)a5;
+    return nullptr;
+}
+static WINAPI BOOLEAN tt_NetpAddTlnFtinfoEntry(void *ctx, const void *name)
+{ (void)ctx; (void)name; return FALSE; }
+static WINAPI void tt_NetpCleanFtinfoContext(void *ctx) { (void)ctx; }
+static WINAPI void *tt_NetpCopyFtinfoContext(const void *ctx) { (void)ctx; return nullptr; }
+static WINAPI void *tt_NetpInitFtinfoContext(void *ctx) { (void)ctx; return nullptr; }
+static WINAPI DWORD tt_NetpMergeFtinfo(const void *local_dom, void *old_fti, void *new_fti, void **merged_fti)
+{
+    (void)local_dom; (void)old_fti; (void)new_fti;
+    if (merged_fti && tt_mem_writable(merged_fti, sizeof(void *))) *merged_fti = nullptr;
+    return ERROR_NOT_SUPPORTED;
+}
+
 } // anonymous namespace
 
 /* ============================================================================
@@ -3567,5 +3966,39 @@ TT_EXPORTS("netapi32", netapi32_ext_api,
     TT_X(RxNetAccessSetInfo),
     TT_X(RxNetServerEnum),
     TT_X(RxNetUserPasswordSet),
-    TT_X(RxRemoteApi)
+    TT_X(RxRemoteApi),
+    /* Win10/11/26100 100% completion (85 exports) */
+    TT_X(DavAddConnection), TT_X(DavDeleteConnection), TT_X(DavFlushFile), TT_X(DavGetExtendedError),
+    TT_X(DsAddressToSiteNamesA), { "DsAddressToSiteNamesW", (void *)tt_DsAddressToSiteNames },
+    TT_X(DsAddressToSiteNamesExA), { "DsAddressToSiteNamesExW", (void *)tt_DsAddressToSiteNamesEx },
+    TT_X(DsDeregisterDnsHostRecordsA), { "DsDeregisterDnsHostRecordsW", (void *)tt_DsDeregisterDnsHostRecords },
+    { "DsGetDcCloseW", (void *)tt_DsGetDcClose },
+    TT_X(DsGetDcNameWithAccountA), TT_X(DsGetDcNameWithAccountW),
+    TT_X(DsGetDcNextA), { "DsGetDcNextW", (void *)tt_DsGetDcNext },
+    TT_X(DsGetDcSiteCoverageA), { "DsGetDcSiteCoverageW", (void *)tt_DsGetDcSiteCoverage },
+    TT_X(DsValidateSubnetNameA), { "DsValidateSubnetNameW", (void *)tt_DsValidateSubnetName },
+    TT_X(I_DsUpdateReadOnlyServerDnsRecords),
+    TT_X(I_NetChainSetClientAttributes), TT_X(I_NetChainSetClientAttributes2),
+    TT_X(I_NetGetForestTrustInformation), TT_X(I_NetLogonGetDomainInfo),
+    TT_X(I_NetLogonSamLogonEx), TT_X(I_NetLogonSamLogonWithFlags), TT_X(I_NetLogonSendToSam),
+    TT_X(I_NetServerAuthenticate3), TT_X(I_NetServerAuthenticateKerberos),
+    TT_X(I_NetServerGetTrustInfo), TT_X(I_NetServerPasswordGet), TT_X(I_NetServerPasswordSet2),
+    TT_X(I_NetServerTrustPasswordsGet), TT_X(I_NetlogonComputeClientDigest), TT_X(I_NetlogonComputeServerDigest),
+    TT_X(NetAccessAdd), TT_X(NetAccessDel), TT_X(NetAccessEnum),
+    TT_X(NetAccessGetInfo), TT_X(NetAccessGetUserPerms), TT_X(NetAccessSetInfo),
+    TT_X(NetAddServiceAccount), TT_X(NetRemoveServiceAccount), TT_X(NetEnumerateServiceAccounts),
+    TT_X(NetIsServiceAccount), TT_X(NetIsServiceAccount2), TT_X(NetQueryServiceAccount),
+    TT_X(NetLogonGetTimeServiceParentDomain), TT_X(NetLogonSetServiceBits),
+    TT_X(NetCreateProvisioningPackage), TT_X(NetProvisionComputerAccount),
+    TT_X(NetRequestOfflineDomainJoin), TT_X(NetRequestProvisioningPackageInstall),
+    TT_X(NetDfsAddFtRoot), TT_X(NetDfsAddRootTarget), TT_X(NetDfsAddStdRoot), TT_X(NetDfsAddStdRootForced),
+    TT_X(NetDfsGetClientInfo), TT_X(NetDfsGetDcAddress), TT_X(NetDfsGetFtContainerSecurity),
+    TT_X(NetDfsGetSecurity), TT_X(NetDfsGetStdContainerSecurity), TT_X(NetDfsGetSupportedNamespaceVersion),
+    TT_X(NetDfsManagerInitialize), TT_X(NetDfsManagerSendSiteInfo),
+    TT_X(NetDfsRemoveFtRoot), TT_X(NetDfsRemoveFtRootForced), TT_X(NetDfsRemoveRootTarget), TT_X(NetDfsRemoveStdRoot),
+    TT_X(NetDfsSetClientInfo), TT_X(NetDfsSetFtContainerSecurity), TT_X(NetDfsSetSecurity), TT_X(NetDfsSetStdContainerSecurity),
+    TT_X(NetServerAliasAdd), TT_X(NetServerAliasDel), TT_X(NetServerAliasEnum), TT_X(NetShareDelEx),
+    TT_X(NetRegisterDomainNameChangeNotification), TT_X(NetUnregisterDomainNameChangeNotification),
+    TT_X(NetpAddTlnFtinfoEntry), TT_X(NetpAllocFtinfoEntry), TT_X(NetpCleanFtinfoContext),
+    TT_X(NetpCopyFtinfoContext), TT_X(NetpInitFtinfoContext), TT_X(NetpMergeFtinfo)
 )

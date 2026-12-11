@@ -3605,6 +3605,7 @@ struct SwDeviceEntry {
     std::u16string enumerator;
     std::u16string instance_id;
     DWORD          lifetime = 0; /* SWDeviceLifetimeHandle */
+    DWORD          attributes = 0;
 };
 
 static std::mutex g_sw_lock;
@@ -3781,6 +3782,73 @@ static WINAPI void tt_SwMemFree(void *pMem)
     }
 }
 
+static WINAPI HRESULT tt_SwDeviceGetAttributes(HANDLE hSwDevice, DWORD *pAttributes)
+{
+    if (!pAttributes || !tt_mem_writable(pAttributes, sizeof(*pAttributes))) return E_INVALIDARG;
+    std::lock_guard<std::mutex> l(g_sw_lock);
+    auto it = g_sw_devices.find(hSwDevice);
+    if (it == g_sw_devices.end()) return E_HANDLE;
+    *pAttributes = it->second.attributes;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SwDeviceSetAttributes(HANDLE hSwDevice, DWORD attributes)
+{
+    std::lock_guard<std::mutex> l(g_sw_lock);
+    auto it = g_sw_devices.find(hSwDevice);
+    if (it == g_sw_devices.end()) return E_HANDLE;
+    it->second.attributes = attributes;
+    return S_OK;
+}
+
+static WINAPI DWORD tt_CMP_Get_Device_ID_List(const WCHAR *pszFilter, WCHAR *Buffer, ULONG BufferLen, ULONG ulFlags)
+{
+    static void *s_fn;
+    auto fn = (DWORD (WINAPI *)(const WCHAR *, WCHAR *, ULONG, ULONG))tt_cached_builtin(&s_fn, "cfgmgr32", "CM_Get_Device_ID_ListW");
+    return fn ? fn(pszFilter, Buffer, BufferLen, ulFlags) : CR_FAILURE;
+}
+
+static WINAPI DWORD tt_CMP_Get_Device_ID_List_Size(ULONG *pulLen, const WCHAR *pszFilter, ULONG ulFlags)
+{
+    static void *s_fn;
+    auto fn = (DWORD (WINAPI *)(ULONG *, const WCHAR *, ULONG))tt_cached_builtin(&s_fn, "cfgmgr32", "CM_Get_Device_ID_List_SizeW");
+    return fn ? fn(pulLen, pszFilter, ulFlags) : CR_FAILURE;
+}
+
+static WINAPI DWORD tt_CM_Export_Pnp_StateW(const WCHAR *pszFilePath, ULONG ulFlags)
+{
+    (void)ulFlags;
+    std::u16string path;
+    if (!pszFilePath || !probe_read_wstr(pszFilePath, 4096, path) || path.empty()) return CR_INVALID_POINTER;
+    return CR_CALL_NOT_IMPLEMENTED_;
+}
+
+static WINAPI DWORD tt_CM_Install_DriverW(const WCHAR *pszInfPath, const WCHAR *pszTargetDir, ULONG ulFlags,
+                                          void *pCallback, void *pContext, BOOL *pbRebootRequired, ULONG reserved)
+{
+    (void)pszTargetDir; (void)ulFlags; (void)pCallback; (void)pContext; (void)reserved;
+    if (pbRebootRequired) {
+        if (!tt_mem_writable(pbRebootRequired, sizeof(BOOL))) return CR_INVALID_POINTER;
+        *pbRebootRequired = FALSE;
+    }
+    std::u16string path;
+    if (!pszInfPath || !probe_read_wstr(pszInfPath, 4096, path) || path.empty()) return CR_INVALID_POINTER;
+    return CR_ACCESS_DENIED;
+}
+
+static WINAPI DWORD tt_CM_Uninstall_DriverW(const WCHAR *pszInfPath, ULONG ulFlags, void *pCallback, void *pContext,
+                                            BOOL *pbRebootRequired, ULONG r1, ULONG r2)
+{
+    (void)ulFlags; (void)pCallback; (void)pContext; (void)r1; (void)r2;
+    if (pbRebootRequired) {
+        if (!tt_mem_writable(pbRebootRequired, sizeof(BOOL))) return CR_INVALID_POINTER;
+        *pbRebootRequired = FALSE;
+    }
+    std::u16string path;
+    if (!pszInfPath || !probe_read_wstr(pszInfPath, 4096, path) || path.empty()) return CR_INVALID_POINTER;
+    return CR_ACCESS_DENIED;
+}
+
 } // namespace
 
 #define CM_EXT_EXPORTS \
@@ -3852,9 +3920,33 @@ TT_EXPORTS("setupapi", setupapi_cm_legacy,
     TT_X(CM_Remove_Unmarked_Children),
     TT_X(CM_Remove_Unmarked_Children_Ex),
     TT_X(CM_Reset_Children_Marks),
-    TT_X(CM_Reset_Children_Marks_Ex))
+    TT_X(CM_Reset_Children_Marks_Ex),
+    /* cfgmgr32 forwarders also exported by setupapi.dll on Windows 10.0.26100 */
+    TT_X(CMP_GetBlockedDriverInfo),
+    TT_X(CMP_GetServerSideDeviceInstallFlags),
+    TT_X(CMP_WaitServicesAvailable),
+    TT_X(CM_Add_Driver_PackageW),
+    TT_X(CM_Apply_PowerScheme),
+    TT_X(CM_Delete_Driver_PackageW),
+    TT_X(CM_Delete_PowerScheme),
+    TT_X(CM_Duplicate_PowerScheme),
+    TT_X(CM_Import_PowerScheme),
+    TT_X(CM_Install_DevNodeW),
+    TT_X(CM_Install_DevNode_ExW),
+    TT_X(CM_Request_Eject_PC_Ex),
+    TT_X(CM_RestoreAll_DefaultPowerSchemes),
+    TT_X(CM_Restore_DefaultPowerScheme),
+    TT_X(CM_Set_ActiveScheme),
+    TT_X(CM_Write_UserPowerKey))
 
 TT_EXPORTS("cfgmgr32", cfgmgr32_devquery_ext,
+    TT_X(CMP_Get_Device_ID_List),
+    TT_X(CMP_Get_Device_ID_List_Size),
+    TT_X(CM_Export_Pnp_StateW),
+    TT_X(CM_Install_DriverW),
+    TT_X(CM_Uninstall_DriverW),
+    TT_X(SwDeviceGetAttributes),
+    TT_X(SwDeviceSetAttributes),
     TT_X(CMP_GetBlockedDriverInfo),
     TT_X(CMP_GetServerSideDeviceInstallFlags),
     TT_X(CMP_RegisterServiceNotification),

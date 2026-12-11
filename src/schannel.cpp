@@ -2178,7 +2178,124 @@ static WINAPI NTSTATUS tt_SpUserModeInitialize(ULONG lsa_version, ULONG *package
     return SCH_ST_OK_;
 }
 
+static WINAPI SECURITY_STATUS tt_SslDeserializeCertificateStore(HANDLE *phCertStore, BYTE *pbSerialized, DWORD cbSerialized)
+{
+    if (!phCertStore || !tt_mem_writable(phCertStore, sizeof(HANDLE))) return SEC_E_INVALID_TOKEN;
+    *phCertStore = nullptr;
+    if (!pbSerialized || cbSerialized == 0 || !tt_mem_readable(pbSerialized, cbSerialized))
+        return SEC_E_INVALID_TOKEN;
+    struct BLOB_ { DWORD cb; BYTE *pb; } blob{ cbSerialized, pbSerialized };
+    static void *s_cos;
+    typedef HANDLE (WINAPI *cos_t)(const char *, DWORD, ULONG_PTR, DWORD, const void *);
+    auto pCos = (cos_t)tt_cached_builtin(&s_cos, "crypt32", "CertOpenStore");
+    if (!pCos) return SEC_E_UNSUPPORTED_FUNCTION;
+    HANDLE h = pCos((const char *)(uintptr_t)6 /* CERT_STORE_PROV_SERIALIZED */, 0x10001u, 0, 0, &blob);
+    if (!h) return SEC_E_INVALID_TOKEN;
+    *phCertStore = h;
+    return SEC_E_OK;
+}
+
+static WINAPI void tt_SslFreeCustomBuffer(void *pvBuffer)
+{
+    if (pvBuffer) ctx_buf_free(pvBuffer);
+}
+
+static WINAPI SECURITY_STATUS tt_SslGetExtensions(const BYTE *pbInput, DWORD cbInput, void *pOutput, DWORD *pcbOutput, DWORD dwFlags)
+{
+    (void)pOutput; (void)dwFlags;
+    if (pcbOutput && tt_mem_writable(pcbOutput, sizeof(DWORD))) *pcbOutput = 0;
+    if (!pbInput || !pcbOutput || !tt_mem_writable(pcbOutput, sizeof(DWORD))) return SEC_E_INVALID_TOKEN;
+    if (cbInput < 5u) return SEC_E_INCOMPLETE_MESSAGE;
+    if (!tt_mem_readable(pbInput, cbInput)) return SEC_E_INVALID_TOKEN;
+    return SEC_E_OK;
+}
+
+static WINAPI SECURITY_STATUS tt_SslGetServerIdentity(const BYTE *ClientHello, DWORD ClientHelloSize,
+                                                      BYTE **ServerIdentity, DWORD *ServerIdentitySize, DWORD Flags)
+{
+    (void)Flags;
+    if (ServerIdentity && tt_mem_writable(ServerIdentity, sizeof(BYTE *))) *ServerIdentity = nullptr;
+    if (ServerIdentitySize && tt_mem_writable(ServerIdentitySize, sizeof(DWORD))) *ServerIdentitySize = 0;
+    if (!ClientHello || !ServerIdentity || !ServerIdentitySize ||
+        !tt_mem_writable(ServerIdentity, sizeof(BYTE *)) || !tt_mem_writable(ServerIdentitySize, sizeof(DWORD)))
+        return SEC_E_INVALID_TOKEN;
+    if (ClientHelloSize < 44u) return SEC_E_INCOMPLETE_MESSAGE;
+    if (!tt_mem_readable(ClientHello, ClientHelloSize)) return SEC_E_INVALID_TOKEN;
+    /* Parse TLS Handshake Record (0x16) -> ClientHello (0x01) -> SNI extension (0x0000) */
+    size_t pos = 0;
+    if (ClientHello[0] == 0x16u) {
+        size_t rec_len = ((size_t)ClientHello[3] << 8) | ClientHello[4];
+        if (ClientHelloSize < 5u + rec_len) return SEC_E_INCOMPLETE_MESSAGE;
+        pos = 5u;
+    }
+    if (pos + 4u > ClientHelloSize || ClientHello[pos] != 0x01u) return SEC_E_INVALID_TOKEN;
+    size_t hs_len = ((size_t)ClientHello[pos + 1] << 16) | ((size_t)ClientHello[pos + 2] << 8) | ClientHello[pos + 3];
+    size_t end = pos + 4u + hs_len;
+    if (end > ClientHelloSize) return SEC_E_INCOMPLETE_MESSAGE;
+    pos += 4u + 2u + 32u; /* handshake header + legacy_version + random */
+    if (pos >= end) return SEC_E_INVALID_TOKEN;
+    pos += 1u + ClientHello[pos]; /* session_id */
+    if (pos + 2u > end) return SEC_E_INVALID_TOKEN;
+    pos += 2u + (((size_t)ClientHello[pos] << 8) | ClientHello[pos + 1]); /* cipher_suites */
+    if (pos >= end) return SEC_E_INVALID_TOKEN;
+    pos += 1u + ClientHello[pos]; /* compression_methods */
+    if (pos + 2u > end) return SEC_E_INVALID_TOKEN;
+    size_t ext_len = ((size_t)ClientHello[pos] << 8) | ClientHello[pos + 1];
+    pos += 2u;
+    size_t ext_end = pos + ext_len;
+    if (ext_end > end) return SEC_E_INVALID_TOKEN;
+    while (pos + 4u <= ext_end) {
+        uint16_t etype = (uint16_t)((ClientHello[pos] << 8) | ClientHello[pos + 1]);
+        uint16_t elen  = (uint16_t)((ClientHello[pos + 2] << 8) | ClientHello[pos + 3]);
+        pos += 4u;
+        if (pos + elen > ext_end) break;
+        if (etype == 0x0000u && elen >= 5u) {
+            uint16_t list_len = (uint16_t)((ClientHello[pos] << 8) | ClientHello[pos + 1]);
+            size_t sp = pos + 2u;
+            size_t sp_end = sp + list_len;
+            if (sp_end <= pos + elen && sp + 3u <= sp_end && ClientHello[sp] == 0x00u) {
+                uint16_t nlen = (uint16_t)((ClientHello[sp + 1] << 8) | ClientHello[sp + 2]);
+                if (sp + 3u + nlen <= sp_end) {
+                    BYTE *out = (BYTE *)tt_schannel_ctx_buf_alloc((size_t)nlen + 1u);
+                    if (!out) return SEC_E_INSUFFICIENT_MEMORY;
+                    memcpy(out, ClientHello + sp + 3u, nlen);
+                    out[nlen] = 0;
+                    *ServerIdentity = out;
+                    *ServerIdentitySize = nlen;
+                    return SEC_E_OK;
+                }
+            }
+        }
+        pos += elen;
+    }
+    return SEC_E_TARGET_UNKNOWN;
+}
+
 TT_EXPORTS("schannel", schannel_lsa,
     TT_X(SpLsaModeInitialize),
-    TT_X(SpUserModeInitialize)
+    TT_X(SpUserModeInitialize),
+    /* SSPICLI forwarders + Schannel SSL helpers (30 exports -> 100% Win26100) */
+    TT_X(AcceptSecurityContext),
+    TT_X(AcquireCredentialsHandleA), TT_X(AcquireCredentialsHandleW),
+    TT_X(ApplyControlToken),
+    TT_X(CompleteAuthToken),
+    TT_X(DeleteSecurityContext),
+    TT_X(EnumerateSecurityPackagesA), TT_X(EnumerateSecurityPackagesW),
+    TT_X(FreeContextBuffer),
+    TT_X(FreeCredentialsHandle),
+    TT_X(ImpersonateSecurityContext),
+    TT_X(InitSecurityInterfaceA), TT_X(InitSecurityInterfaceW),
+    TT_X(InitializeSecurityContextA), TT_X(InitializeSecurityContextW),
+    TT_X(MakeSignature),
+    TT_X(QueryContextAttributesA), TT_X(QueryContextAttributesW),
+    TT_X(QuerySecurityPackageInfoA), TT_X(QuerySecurityPackageInfoW),
+    TT_X(RevertSecurityContext),
+    TT_X(SealMessage),
+    TT_X(SslDeserializeCertificateStore),
+    TT_X(SslEmptyCacheA), TT_X(SslEmptyCacheW),
+    TT_X(SslFreeCustomBuffer),
+    TT_X(SslGetExtensions),
+    TT_X(SslGetServerIdentity),
+    TT_X(UnsealMessage),
+    TT_X(VerifySignature)
 )
