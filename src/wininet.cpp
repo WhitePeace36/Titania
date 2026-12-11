@@ -7032,6 +7032,8 @@ static WINAPI const char *tt__GetFileExtensionFromUrl(const char *url, DWORD url
 }
 
 static WINAPI BOOL tt_wininet_ord_stub(void) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+static WINAPI BOOL tt_wininet_ord_stub2(ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+static WINAPI BOOL tt_wininet_ord_stub4(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
 
 TT_EXPORTS("wininet", wininet,
     TT_X(FtpGetFileEx), TT_X(FtpPutFileEx), TT_X(GetUrlCacheHeaderData), TT_X(SetUrlCacheHeaderData), TT_X(InternetWriteFileExA),
@@ -7141,6 +7143,12 @@ TT_EXPORTS("wininet", wininet,
     TT_X(UrlCacheGetGlobalLimit), TT_X(UrlCacheReadEntryStream), TT_X(UrlCacheReloadSettings), TT_X(UrlCacheRetrieveEntryFile),
     TT_X(UrlCacheRetrieveEntryStream), TT_X(UrlCacheServer), TT_X(UrlCacheSetGlobalLimit), TT_X(UrlCacheUpdateEntryExtraData),
     TT_X(_GetFileExtensionFromUrl),
+    { "#101", (void *)tt_wininet_ord_stub }, { "#102", (void *)tt_wininet_ord_stub4 }, { "#103", (void *)tt_wininet_ord_stub },
+    { "#104", (void *)tt_wininet_ord_stub }, { "#105", (void *)tt_wininet_ord_stub }, { "#108", (void *)tt_wininet_ord_stub },
+    { "#109", (void *)tt_wininet_ord_stub }, { "#110", (void *)tt_wininet_ord_stub }, { "#111", (void *)tt_wininet_ord_stub },
+    { "#112", (void *)tt_wininet_ord_stub }, { "#116", (void *)tt_wininet_ord_stub }, { "#117", (void *)tt_wininet_ord_stub2 },
+    { "#118", (void *)tt_wininet_ord_stub }, { "#120", (void *)tt_wininet_ord_stub }, { "#121", (void *)tt_wininet_ord_stub },
+    { "#122", (void *)tt_wininet_ord_stub }, { "#123", (void *)tt_wininet_ord_stub },
     { "#346", (void *)tt_wininet_ord_stub },
     { "#401", (void *)tt_wininet_ord_stub }, { "#402", (void *)tt_wininet_ord_stub }, { "#403", (void *)tt_wininet_ord_stub },
     { "#410", (void *)tt_wininet_ord_stub }, { "#411", (void *)tt_wininet_ord_stub }, { "#413", (void *)tt_wininet_ord_stub },

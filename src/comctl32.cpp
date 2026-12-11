@@ -4438,6 +4438,12 @@ static WINAPI BOOL tt_RegisterClassNameW(LPCWSTR lpClassName)
 }
 
 static WINAPI BOOL tt_comctl32_ord_stub(void) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+static WINAPI BOOL tt_comctl32_ord_stub1(ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+static WINAPI BOOL tt_comctl32_ord_stub2(ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+static WINAPI BOOL tt_comctl32_ord_stub4(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+static WINAPI BOOL tt_comctl32_ord_stub5(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+static WINAPI BOOL tt_comctl32_ord_stub6(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+static WINAPI BOOL tt_comctl32_ord_stub8(ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR, ULONG_PTR) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
 
 TT_EXPORTS("comctl32", comctl32,
     TT_X(InitCommonControls), { "#17", (void *)tt_InitCommonControls }, TT_X(InitCommonControlsEx), TT_X(InitMUILanguage), TT_X(GetMUILanguage),
@@ -4477,4 +4483,12 @@ TT_EXPORTS("comctl32", comctl32,
     TT_X(RegisterClassNameW),
     TT_X(_TrackMouseEvent), TT_X(LoadIconWithScaleDown), TT_X(LoadIconMetric), { "#380", (void *)tt_LoadIconMetric }, { "#381", (void *)tt_LoadIconWithScaleDown },
     TT_X(TaskDialogIndirect), TT_X(TaskDialog), { "#344", (void *)tt_TaskDialog }, { "#345", (void *)tt_TaskDialogIndirect },
+    { "#163", (void *)tt_comctl32_ord_stub }, { "#164", (void *)tt_comctl32_ord_stub },
+    { "#341", (void *)tt_comctl32_ord_stub4 }, { "#342", (void *)tt_comctl32_ord_stub5 },
+    { "#382", (void *)tt_comctl32_ord_stub1 }, { "#383", (void *)tt_comctl32_ord_stub },
+    { "#384", (void *)tt_comctl32_ord_stub2 }, { "#389", (void *)tt_comctl32_ord_stub },
+    { "#414", (void *)tt_comctl32_ord_stub2 }, { "#415", (void *)tt_comctl32_ord_stub5 },
+    { "#416", (void *)tt_comctl32_ord_stub6 }, { "#417", (void *)tt_comctl32_ord_stub8 },
+    { "#418", (void *)tt_comctl32_ord_stub4 }, { "#419", (void *)tt_comctl32_ord_stub4 },
+    { "#420", (void *)tt_comctl32_ord_stub4 }, { "#421", (void *)tt_comctl32_ord_stub5 },
     { "#422", (void *)tt_comctl32_ord_stub })
