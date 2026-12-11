@@ -2919,7 +2919,8 @@ static WINAPI BOOL tt_SQLSetConfigMode(UWORD wConfigMode)
 
 static WINAPI SQLRETURN tt_SQLInstallerErrorW(WORD iError, DWORD *pfErrorCode, LPWSTR lpszErrorMsg, WORD cbErrorMsgMax, WORD *pcbErrorMsg)
 {
-    if (iError == 0 || iError > 8) return SQL_ERROR_;
+    if (iError == 0) return SQL_ERROR_;
+    if (iError > 8) return SQL_NO_DATA_;
     InstError rec{};
     bool found = false;
     {
@@ -2952,7 +2953,8 @@ static WINAPI SQLRETURN tt_SQLInstallerErrorW(WORD iError, DWORD *pfErrorCode, L
 
 static WINAPI SQLRETURN tt_SQLInstallerError(WORD iError, DWORD *pfErrorCode, LPSTR lpszErrorMsg, WORD cbErrorMsgMax, WORD *pcbErrorMsg)
 {
-    if (iError == 0 || iError > 8) return SQL_ERROR_;
+    if (iError == 0) return SQL_ERROR_;
+    if (iError > 8) return SQL_NO_DATA_;
     InstError rec{};
     bool found = false;
     {
@@ -3286,6 +3288,7 @@ static int sql_get_private_profile_string_impl(
 static WINAPI int tt_SQLGetPrivateProfileStringW(LPCWSTR lpszSection, LPCWSTR lpszEntry, LPCWSTR lpszDefault, LPWSTR lpszRetBuffer, int cbRetBuffer, LPCWSTR lpszFilename)
 {
     inst_clear_errors();
+    if (!lpszSection) return 0;
     if (cbRetBuffer <= 0 || !lpszRetBuffer || !probe_write(lpszRetBuffer, static_cast<size_t>(cbRetBuffer) * sizeof(WCHAR))) return 0;
     lpszRetBuffer[0] = 0;
 
@@ -3724,28 +3727,66 @@ static WINAPI BOOL tt_SQLConfigDataSource(HWND hwndParent, WORD fRequest, LPCSTR
 
 static WINAPI BOOL tt_SQLConfigDriverW(HWND hwndParent, WORD fRequest, LPCWSTR lpszDriver, LPCWSTR lpszArgs, LPWSTR lpszMsg, WORD cbMsgMax, WORD *pcbMsgOut)
 {
-    (void)hwndParent; (void)fRequest; (void)lpszArgs; (void)lpszMsg; (void)cbMsgMax; (void)pcbMsgOut;
+    (void)hwndParent; (void)lpszMsg; (void)cbMsgMax;
     inst_clear_errors();
+    if (pcbMsgOut && probe_write(pcbMsgOut, sizeof(WORD))) *pcbMsgOut = 0;
     std::u16string drv;
     if (!lpszDriver || !read_guest_wstr(lpszDriver, SQL_NTS_, drv) || drv.empty()) {
         inst_push_error(ODBC_ERROR_COMPONENT_NOT_FOUND_, u"Component not found");
         return FALSE;
     }
-    inst_push_error(ODBC_ERROR_COMPONENT_NOT_FOUND_, u"Component not found");
+    HKEY hk = nullptr;
+    std::u16string drv_key = u"SOFTWARE\\ODBC\\ODBCINST.INI\\" + drv;
+    if (reg_open_w(HKEY_LOCAL_MACHINE_, drv_key.c_str(), KEY_ALL_ACCESS_, &hk) != ERROR_SUCCESS || !hk) {
+        inst_push_error(ODBC_ERROR_COMPONENT_NOT_FOUND_, u"Component not found");
+        return FALSE;
+    }
+    if (fRequest == 4 /* ODBC_CONFIG_DRIVER */) {
+        std::u16string args;
+        if (!lpszArgs || !read_guest_wstr(lpszArgs, SQL_NTS_, args) || args.empty()) {
+            reg_close(hk);
+            inst_push_error(ODBC_ERROR_INVALID_KEYWORD_VALUE_, u"Invalid keyword-value pairs");
+            return FALSE;
+        }
+        size_t eq = args.find(u'=');
+        if (eq == std::u16string::npos || eq == 0) {
+            reg_close(hk);
+            inst_push_error(ODBC_ERROR_INVALID_KEYWORD_VALUE_, u"Invalid keyword-value pairs");
+            return FALSE;
+        }
+        std::u16string key = args.substr(0, eq);
+        std::u16string val = args.substr(eq + 1);
+        reg_set_sz_w(hk, key.c_str(), val);
+        reg_close(hk);
+        return TRUE;
+    }
+    reg_close(hk);
+    inst_push_error(ODBC_ERROR_INVALID_REQUEST_TYPE_, u"Invalid request type");
     return FALSE;
 }
 
 static WINAPI BOOL tt_SQLConfigDriver(HWND hwndParent, WORD fRequest, LPCSTR lpszDriver, LPCSTR lpszArgs, LPSTR lpszMsg, WORD cbMsgMax, WORD *pcbMsgOut)
 {
-    (void)hwndParent; (void)fRequest; (void)lpszArgs; (void)lpszMsg; (void)cbMsgMax; (void)pcbMsgOut;
+    (void)lpszMsg; (void)cbMsgMax;
     inst_clear_errors();
-    std::string drv;
+    if (pcbMsgOut && probe_write(pcbMsgOut, sizeof(WORD))) *pcbMsgOut = 0;
+    std::string drv, args;
     if (!lpszDriver || !read_guest_astr(lpszDriver, SQL_NTS_, drv) || drv.empty()) {
         inst_push_error(ODBC_ERROR_COMPONENT_NOT_FOUND_, u"Component not found");
         return FALSE;
     }
-    inst_push_error(ODBC_ERROR_COMPONENT_NOT_FOUND_, u"Component not found");
-    return FALSE;
+    bool has_args = false;
+    if (lpszArgs) {
+        if (!read_guest_astr(lpszArgs, SQL_NTS_, args)) {
+            inst_push_error(ODBC_ERROR_INVALID_KEYWORD_VALUE_, u"Invalid keyword-value pairs");
+            return FALSE;
+        }
+        has_args = true;
+    }
+    std::u16string wdrv = a_to_u16(drv);
+    std::u16string wargs = a_to_u16(args);
+    return tt_SQLConfigDriverW(hwndParent, fRequest, reinterpret_cast<LPCWSTR>(wdrv.c_str()),
+        has_args ? reinterpret_cast<LPCWSTR>(wargs.c_str()) : nullptr, nullptr, 0, pcbMsgOut);
 }
 
 static WINAPI BOOL tt_SQLCreateDataSourceW(HWND hwnd, LPCWSTR lpszDS)

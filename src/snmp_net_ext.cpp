@@ -1182,7 +1182,7 @@ static WINAPI char *tt_SnmpUtilIdsToA(const UINT *ids, UINT idLength)
         g_tls_oid_str = "<null oid>";
         return &g_tls_oid_str[0];
     }
-    if (idLength > 1024) idLength = 1024;
+    if (idLength > 257) idLength = 257;
     size_t bytes = 0;
     if (!tt::checked_mul((size_t)idLength, sizeof(UINT), &bytes) || !tt_mem_readable(ids, bytes)) {
         g_tls_oid_str = "<null oid>";
@@ -1191,7 +1191,7 @@ static WINAPI char *tt_SnmpUtilIdsToA(const UINT *ids, UINT idLength)
     char num[24];
     for (UINT i = 0; i < idLength; i++) {
         if (i) g_tls_oid_str.push_back('.');
-        snprintf(num, sizeof(num), "%u", ids[i]);
+        snprintf(num, sizeof(num), "%d", (INT)ids[i]);
         g_tls_oid_str += num;
     }
     return &g_tls_oid_str[0];
@@ -1210,8 +1210,10 @@ static WINAPI INT tt_SnmpUtilOctetsNCmp(const AsnOctetString_ *p1, const AsnOcte
     if (c > 0) {
         if (!p1->stream || !p2->stream || !tt_mem_readable(p1->stream, c) || !tt_mem_readable(p2->stream, c))
             return 0;
-        int r = memcmp(p1->stream, p2->stream, c);
-        if (r != 0) return r < 0 ? -1 : 1;
+        for (UINT i = 0; i < c; i++) {
+            if (p1->stream[i] != p2->stream[i])
+                return (INT)p1->stream[i] - (INT)p2->stream[i];
+        }
     }
     if (c == nChars) return 0;
     if (p1->length < p2->length) return -1;
@@ -1227,7 +1229,16 @@ static WINAPI INT tt_SnmpUtilOctetsCmp(const AsnOctetString_ *p1, const AsnOctet
 
 static WINAPI INT tt_SnmpUtilOctetsCpy(AsnOctetString_ *pDst, const AsnOctetString_ *pSrc)
 {
-    if (!pDst || !pSrc || !tt_mem_writable(pDst, sizeof(*pDst)) || !tt_mem_readable(pSrc, sizeof(*pSrc))) {
+    if (!pDst || !tt_mem_writable(pDst, sizeof(*pDst))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (!pSrc) {
+        AsnOctetString_ empty{};
+        *pDst = empty;
+        return 1;
+    }
+    if (!tt_mem_readable(pSrc, sizeof(*pSrc))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }

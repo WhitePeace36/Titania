@@ -757,6 +757,22 @@ static size_t encode_rle8(const uint8_t *src, uint32_t w, uint32_t h, size_t src
             uint8_t val = row[x];
             uint32_t run = 1;
             while (x + run < w && run < 255u && row[x + run] == val) run++;
+            if (run == 1) {
+                uint32_t abs_n = 1;
+                while (x + abs_n < w && abs_n < 255u) {
+                    if (x + abs_n + 1 < w && row[x + abs_n] == row[x + abs_n + 1]) break;
+                    abs_n++;
+                }
+                if (abs_n >= 3) {
+                    dst[out++] = 0;
+                    dst[out++] = (uint8_t)abs_n;
+                    memcpy(dst + out, row + x, abs_n);
+                    out += abs_n;
+                    if (abs_n & 1u) dst[out++] = 0;
+                    x += abs_n;
+                    continue;
+                }
+            }
             dst[out++] = (uint8_t)run;
             dst[out++] = val;
             x += run;
@@ -795,7 +811,7 @@ static WINAPI LRESULT mrle_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp
         if (!info || cb < sizeof(ICINFO_)) return 0;
         info->dwSize = sizeof(ICINFO_);
         info->fccType = ICTYPE_VIDEO_;
-        info->fccHandler = FCC_MRLE;
+        info->fccHandler = mk_fourcc('M', 'R', 'L', 'E');
         info->dwFlags = VIDCF_QUALITY_ | VIDCF_CRUNCH_ | VIDCF_TEMPORAL_;
         info->dwVersion = 0x00010000u;
         info->dwVersionICM = ICVERSION_;
@@ -808,11 +824,8 @@ static WINAPI LRESULT mrle_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp
         if (lp1) *(DWORD *)lp1 = 8500;
         return ICERR_OK_;
     case ICM_GETQUALITY_:
-        if (lp1) *(DWORD *)lp1 = st ? st->quality : 8500;
-        return ICERR_OK_;
     case ICM_SETQUALITY_:
-        if (st && lp1) st->quality = *(DWORD *)lp1;
-        return ICERR_OK_;
+        return ICERR_UNSUPPORTED_;
     case ICM_GETDEFAULTKEYFRAMERATE_:
         if (lp1) *(DWORD *)lp1 = 15;
         return ICERR_OK_;
@@ -821,7 +834,16 @@ static WINAPI LRESULT mrle_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp
         auto *biOut = (const BITMAPINFOHEADER_ *)lp2;
         uint32_t iw = 0, ih = 0;
         bool in_td = false;
-        if (!dib_dims(biIn, &iw, &ih, &in_td) || in_td) return ICERR_BADFORMAT_;
+        if (!dib_dims(biIn, &iw, &ih, &in_td)) return ICERR_BADFORMAT_;
+        if (biIn->biCompression == BI_RGB_) {
+            if (!biOut) return ICERR_OK_;
+            uint32_t ow = 0, oh = 0;
+            if (!dib_dims(biOut, &ow, &oh)) return ICERR_BADFORMAT_;
+            if (ow != iw || oh != ih || biOut->biCompression != BI_RGB_ || biOut->biBitCount != biIn->biBitCount)
+                return ICERR_BADFORMAT_;
+            return ICERR_OK_;
+        }
+        if (in_td) return ICERR_BADFORMAT_;
         bool in_ok = (biIn->biCompression == BI_RLE8_ && biIn->biBitCount == 8) ||
                      (biIn->biCompression == BI_RLE4_ && biIn->biBitCount == 4);
         if (!in_ok) return ICERR_BADFORMAT_;
@@ -866,6 +888,15 @@ static WINAPI LRESULT mrle_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp
             return ICERR_BADPARAM_;
         if (mrle_driver_proc(id, nullptr, ICM_DECOMPRESS_QUERY_, (LPARAM)icd->lpbiInput, (LPARAM)icd->lpbiOutput) != ICERR_OK_)
             return ICERR_BADFORMAT_;
+        if (icd->lpbiInput->biCompression == BI_RGB_) {
+            size_t src_bytes = 0, dst_bytes = 0;
+            if (!dib_image_bytes(icd->lpbiInput, &src_bytes) || !dib_image_bytes(icd->lpbiOutput, &dst_bytes))
+                return ICERR_BADFORMAT_;
+            size_t n = std::min(src_bytes, dst_bytes);
+            if (n) memcpy(icd->lpOutput, icd->lpInput, n);
+            icd->lpbiOutput->biSizeImage = (DWORD)dst_bytes;
+            return ICERR_OK_;
+        }
         uint32_t iw = 0, ih = 0;
         if (!dib_dims(icd->lpbiInput, &iw, &ih)) return ICERR_BADFORMAT_;
         DWORD src_len = icd->lpbiInput->biSizeImage;
@@ -937,7 +968,7 @@ static WINAPI LRESULT mrle_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp
         bool in_td = icc->lpbiInput->biHeight < 0;
         size_t written = encode_rle8((const uint8_t *)icc->lpInput, iw, ih, in_stride, in_td, (uint8_t *)icc->lpOutput);
         icc->lpbiOutput->biSizeImage = (DWORD)written;
-        if (icc->lpdwFlags) *icc->lpdwFlags = AVIIF_KEYFRAME_;
+        if (icc->lpdwFlags) *icc->lpdwFlags = AVIIF_KEYFRAME_ | 0x00000002u /* AVIIF_TWOCC */;
         if (icc->lpckid) *icc->lpckid = mk_fourcc('0', '0', 'd', 'c');
         return ICERR_OK_;
     }
@@ -1052,7 +1083,7 @@ static WINAPI LRESULT dib_driver_proc(DWORD_PTR, HANDLE, UINT msg, LPARAM lp1, L
         size_t dst_bytes = 0;
         if (dib_image_bytes(icc->lpbiOutput, &dst_bytes))
             icc->lpbiOutput->biSizeImage = (DWORD)dst_bytes;
-        if (icc->lpdwFlags) *icc->lpdwFlags = AVIIF_KEYFRAME_;
+        if (icc->lpdwFlags) *icc->lpdwFlags = AVIIF_KEYFRAME_ | 0x00000002u /* AVIIF_TWOCC */;
         if (icc->lpckid) *icc->lpckid = mk_fourcc('0', '0', 'd', 'b');
         return ICERR_OK_;
     }
@@ -1109,13 +1140,14 @@ static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1
         DWORD cb = (DWORD)lp2;
         if (!info || cb < sizeof(ICINFO_)) return 0;
         DWORD fcc = st ? st->fcc : FCC_I420;
+        DWORD out_fcc = (fcc == FCC_IYUV || fcc == FCC_I420) ? mk_fourcc('I', 'Y', 'U', 'V') : fcc;
         info->dwSize = sizeof(ICINFO_);
         info->fccType = ICTYPE_VIDEO_;
-        info->fccHandler = fcc;
+        info->fccHandler = out_fcc;
         info->dwFlags = 0;
-        info->dwVersion = 0x00010000u;
+        info->dwVersion = (fcc == FCC_IYUV || fcc == FCC_I420) ? 0u : 0x00010000u;
         info->dwVersionICM = ICVERSION_;
-        char name[5] = { (char)(fcc & 0xFF), (char)((fcc >> 8) & 0xFF), (char)((fcc >> 16) & 0xFF), (char)((fcc >> 24) & 0xFF), 0 };
+        char name[5] = { (char)(out_fcc & 0xFF), (char)((out_fcc >> 8) & 0xFF), (char)((out_fcc >> 16) & 0xFF), (char)((out_fcc >> 24) & 0xFF), 0 };
         copy_wstr_n(info->szName, 16, name);
         copy_wstr_n(info->szDescription, 128, "Microsoft YUV Video Decoder");
         copy_wstr_n(info->szDriver, 128, "msvfw32.dll");
@@ -1132,9 +1164,15 @@ static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1
         if (l != FCC_YUY2 && (ih & 1u) != 0) return ICERR_BADFORMAT_;
         if (!biOut) return ICERR_OK_;
         uint32_t ow = 0, oh = 0;
-        if (!dib_dims(biOut, &ow, &oh)) return ICERR_BADFORMAT_;
+        bool out_td = false;
+        if (!dib_dims(biOut, &ow, &oh, &out_td)) return ICERR_BADFORMAT_;
         if (ow != iw || oh != ih || biOut->biCompression != BI_RGB_) return ICERR_BADFORMAT_;
-        if (biOut->biBitCount != 24 && biOut->biBitCount != 32) return ICERR_BADFORMAT_;
+        if (l == FCC_IYUV || l == FCC_I420) {
+            if (out_td) return ICERR_BADFORMAT_;
+            if (biOut->biBitCount != 8 && biOut->biBitCount != 16 && biOut->biBitCount != 24) return ICERR_BADFORMAT_;
+        } else {
+            if (biOut->biBitCount != 24 && biOut->biBitCount != 32) return ICERR_BADFORMAT_;
+        }
         return ICERR_OK_;
     }
     case ICM_DECOMPRESS_GET_FORMAT_: {
@@ -1169,6 +1207,8 @@ static WINAPI LRESULT yuv_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp1
         if (!icd || !icd->lpbiInput || !icd->lpInput || !icd->lpbiOutput || !icd->lpOutput)
             return ICERR_BADPARAM_;
         if (yuv_driver_proc(id, nullptr, ICM_DECOMPRESS_QUERY_, (LPARAM)icd->lpbiInput, (LPARAM)icd->lpbiOutput) != ICERR_OK_)
+            return ICERR_BADFORMAT_;
+        if (icd->lpbiOutput->biBitCount != 24 && icd->lpbiOutput->biBitCount != 32)
             return ICERR_BADFORMAT_;
         uint32_t w = 0, h = 0;
         if (!dib_dims(icd->lpbiInput, &w, &h)) return ICERR_BADFORMAT_;
@@ -2334,8 +2374,8 @@ static WINAPI HANDLE tt_ICLocate(DWORD fccType, DWORD fccHandler, BITMAPINFOHEAD
                 else cand = ocomp;
             }
         } else {
-            if (comp == BI_RLE8_ || comp == BI_RLE4_) cand = FCC_MRLE;
-            else if (comp == BI_RGB_ || comp == BI_BITFIELDS_) cand = FCC_DIB;
+            if (comp == BI_RLE8_ || comp == BI_RLE4_ || comp == BI_RGB_) cand = FCC_MRLE;
+            else if (comp == BI_BITFIELDS_) cand = FCC_DIB;
             else cand = comp;
         }
         if (cand && fourcc_lower(cand) != fourcc_lower(fccHandler)) {

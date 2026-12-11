@@ -1657,7 +1657,7 @@ LONG iterate_sec_fields(void *hinf, const ustr &sec, const ustr &key, Fn &&fn)
     return HR_S_OK;
 }
 
-LONG adv_install_init(const ustr &inf_in, const ustr *sec_in, const ustr *wdir_in, DWORD flags, AdvInstallInfo &info)
+LONG adv_install_init(const ustr &inf_in, const ustr *sec_in, const ustr *wdir_in, DWORD flags, AdvInstallInfo &info, bool search_wdir = true)
 {
     size_t sl = inf_in.find_last_of(u"\\/");
     info.inf_filename = (sl == ustr::npos) ? inf_in : inf_in.substr(sl + 1);
@@ -1665,6 +1665,8 @@ LONG adv_install_init(const ustr &inf_in, const ustr *sec_in, const ustr *wdir_i
 
     if (sl != ustr::npos) {
         info.working_dir = inf_in.substr(0, sl);
+    } else if (!search_wdir) {
+        info.working_dir = join_path(win_dir(), u"INF");
     } else if (wdir_in && !wdir_in->empty()) {
         info.working_dir = *wdir_in;
     } else {
@@ -1954,7 +1956,7 @@ WINAPI LONG tt_RunSetupCommandW(HANDLE hwnd, const WCHAR *cmd_name, const WCHAR 
     if (!(flags & RSC_FLAG_INF)) return launch_exe_w(cmd, &wdir, ph_exe);
 
     AdvInstallInfo info;
-    LONG hr = adv_install_init(cmd, inf_sec ? &sec : nullptr, &wdir, flags, info);
+    LONG hr = adv_install_init(cmd, inf_sec ? &sec : nullptr, &wdir, flags, info, false);
     if (hr == HR_S_OK) hr = adv_install_run(info);
     adv_install_cleanup(info);
     return hr;

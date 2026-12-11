@@ -1319,6 +1319,12 @@ HRESULT AviFileImpl::parse_strl_locked(uint64_t start, uint64_t end)
     /* Validate basic format consistency for video/audio */
     if (sd.info.fccType == STREAMTYPE_VIDEO) {
         if (sd.format.size() < sizeof(BITMAPINFOHEADER_)) return AVIERR_BADFORMAT_;
+        if (sd.info.rcFrame.left == 0 && sd.info.rcFrame.top == 0 &&
+            sd.info.rcFrame.right == 0 && sd.info.rcFrame.bottom == 0 &&
+            file_info_.dwWidth > 0 && file_info_.dwHeight > 0) {
+            sd.info.rcFrame.right  = (LONG)file_info_.dwWidth;
+            sd.info.rcFrame.bottom = (LONG)file_info_.dwHeight;
+        }
     } else if (sd.info.fccType == STREAMTYPE_AUDIO) {
         if (sd.format.size() < 16) return AVIERR_BADFORMAT_; /* PCWAVEFORMAT / WAVEFORMATEX */
         WORD block_align = rd_le16(sd.format.data() + 12);
@@ -1595,17 +1601,21 @@ HRESULT AviFileImpl::parse_avi_locked()
         if (hr != AVIERR_OK_) return hr;
     }
 
-    /* Reconcile stream lengths with actual indexed chunks */
+    /* Reconcile stream lengths and suggested buffer sizes with actual indexed chunks */
     for (auto &s : streams_) {
-        if (s.info.dwSampleSize > 0) {
-            uint64_t samples = s.total_bytes / (uint64_t)s.info.dwSampleSize;
-            s.info.dwLength = samples > UINT32_MAX ? UINT32_MAX : (DWORD)samples;
-        } else {
-            s.info.dwLength = (DWORD)s.chunks.size();
+        if (!s.chunks.empty()) {
+            if (s.info.dwSampleSize > 0) {
+                uint64_t samples = s.total_bytes / (uint64_t)s.info.dwSampleSize;
+                s.info.dwLength = samples > UINT32_MAX ? UINT32_MAX : (DWORD)samples;
+            } else {
+                s.info.dwLength = (DWORD)s.chunks.size();
+            }
         }
+        DWORD max_chunk = 0;
         for (const auto &c : s.chunks) {
-            if (c.size > s.info.dwSuggestedBufferSize) s.info.dwSuggestedBufferSize = c.size;
+            if (c.size > max_chunk) max_chunk = c.size;
         }
+        s.info.dwSuggestedBufferSize = max_chunk;
     }
     return AVIERR_OK_;
 }
@@ -2734,8 +2744,8 @@ HRESULT WINAPI AviStreamImpl::SetInfo(AVISTREAMINFOW_ *lpInfo, LONG cbInfo)
     s.info.dwFlags   = lpInfo->dwFlags;
     s.info.wPriority = lpInfo->wPriority;
     s.info.wLanguage = lpInfo->wLanguage;
-    if (lpInfo->dwScale > 0) s.info.dwScale = lpInfo->dwScale;
-    if (lpInfo->dwRate > 0)  s.info.dwRate  = lpInfo->dwRate;
+    s.info.dwScale   = lpInfo->dwScale;
+    s.info.dwRate    = lpInfo->dwRate;
     s.info.dwStart   = lpInfo->dwStart;
     s.info.dwQuality = lpInfo->dwQuality;
     s.info.rcFrame   = lpInfo->rcFrame;
@@ -3577,8 +3587,8 @@ public:
         info_.dwFlags   = lpInfo->dwFlags;
         info_.wPriority = lpInfo->wPriority;
         info_.wLanguage = lpInfo->wLanguage;
-        if (lpInfo->dwScale > 0) info_.dwScale = lpInfo->dwScale;
-        if (lpInfo->dwRate > 0)  info_.dwRate  = lpInfo->dwRate;
+        info_.dwScale   = lpInfo->dwScale;
+        info_.dwRate    = lpInfo->dwRate;
         info_.dwStart   = lpInfo->dwStart;
         info_.dwQuality = lpInfo->dwQuality;
         info_.rcFrame   = lpInfo->rcFrame;
@@ -5613,8 +5623,8 @@ static HRESULT WINAPI tt_EditStreamPaste(IAVIStream_ *pavi, LONG *plPos, LONG *p
 static HRESULT WINAPI tt_EditStreamSetInfoW(IAVIStream_ *pavi, AVISTREAMINFOW_ *lpInfo, LONG cbInfo)
 {
     if (!avi_vtable_ok(pavi)) return AVIERR_BADHANDLE_;
-    if (!lpInfo) return AVIERR_BADPARAM_;
     if (cbInfo < (LONG)sizeof(AVISTREAMINFOW_)) return AVIERR_BADSIZE_;
+    if (!lpInfo) return AVIERR_BADPARAM_;
     IAVIEditStream_ *ed = nullptr;
     if (pavi->QueryInterface(IID_IAVIEditStream_, (void **)&ed) == S_OK && ed) {
         HRESULT hr = ed->SetInfo(lpInfo, cbInfo);
@@ -5627,8 +5637,8 @@ static HRESULT WINAPI tt_EditStreamSetInfoW(IAVIStream_ *pavi, AVISTREAMINFOW_ *
 static HRESULT WINAPI tt_EditStreamSetInfoA(IAVIStream_ *pavi, AVISTREAMINFOA_ *lpInfo, LONG cbInfo)
 {
     if (!avi_vtable_ok(pavi)) return AVIERR_BADHANDLE_;
-    if (!lpInfo) return AVIERR_BADPARAM_;
     if (cbInfo < (LONG)sizeof(AVISTREAMINFOA_)) return AVIERR_BADSIZE_;
+    if (!lpInfo) return AVIERR_BADPARAM_;
     AVISTREAMINFOW_ w{};
     stream_info_a_to_w(*lpInfo, w);
     return tt_EditStreamSetInfoW(pavi, &w, sizeof w);

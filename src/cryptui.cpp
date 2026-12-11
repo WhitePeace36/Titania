@@ -41,6 +41,10 @@ constexpr DWORD CRYPTUI_WIZ_IMPORT_CERT_      = 2u;
 constexpr DWORD CRYPTUI_WIZ_IMPORT_CTL_       = 3u;
 constexpr DWORD CRYPTUI_WIZ_IMPORT_CRL_       = 4u;
 constexpr DWORD CRYPTUI_WIZ_IMPORT_STORE_     = 5u;
+constexpr DWORD CRYPTUI_WIZ_IMPORT_ALLOW_CERT_= 0x00020000u;
+constexpr DWORD CRYPTUI_WIZ_IMPORT_ALLOW_CRL_ = 0x00040000u;
+constexpr DWORD CRYPTUI_WIZ_IMPORT_ALLOW_CTL_ = 0x00080000u;
+constexpr DWORD CRYPTUI_WIZ_IMPORT_ALLOW_MASK_= CRYPTUI_WIZ_IMPORT_ALLOW_CERT_ | CRYPTUI_WIZ_IMPORT_ALLOW_CRL_ | CRYPTUI_WIZ_IMPORT_ALLOW_CTL_;
 constexpr DWORD CRYPTUI_WIZ_IMPORT_TO_LM_     = 0x00100000u;
 
 constexpr DWORD CRYPTUI_WIZ_EXPORT_CERT_      = 1u;
@@ -738,6 +742,81 @@ static WINAPI BOOL tt_CryptUIDlgViewSignerInfoA(CRYPTUI_VIEWSIGNERINFO_STRUCTA_ 
     return FALSE;
 }
 
+static const WCHAR *choose_default_cert_store(const cr::CERT_CONTEXT *cc)
+{
+    static const WCHAR my_w[] = { 'M', 'Y', 0 };
+    static const WCHAR ca_w[] = { 'C', 'A', 0 };
+    static const WCHAR ab_w[] = { 'A', 'd', 'd', 'r', 'e', 's', 's', 'B', 'o', 'o', 'k', 0 };
+    if (!cc || !cc->pCertInfo || !tt_mem_readable(cc->pCertInfo, sizeof(cr::CERT_INFO))) return my_w;
+
+    using get_prop_t = BOOL (WINAPI *)(const cr::CERT_CONTEXT *, DWORD, void *, DWORD *);
+    if (auto pGetProp = c32_fn<get_prop_t>("CertGetCertificateContextProperty")) {
+        DWORD cb = 0;
+        if (pGetProp(cc, 2 /* CERT_KEY_PROV_INFO_PROP_ID */, nullptr, &cb) ||
+            pGetProp(cc, 5 /* CERT_KEY_CONTEXT_PROP_ID */, nullptr, &cb))
+            return my_w;
+    }
+
+    const cr::CERT_INFO *ci = cc->pCertInfo;
+    using cmp_name_t = BOOL (WINAPI *)(DWORD, cr::BLOB *, cr::BLOB *);
+    if (auto pCmp = c32_fn<cmp_name_t>("CertCompareCertificateName")) {
+        cr::BLOB iss = ci->Issuer, sub = ci->Subject;
+        if (pCmp(X509_ASN_ENCODING_, &iss, &sub)) return ca_w;
+    }
+
+    using find_ext_t = cr::EXT *(WINAPI *)(const char *, DWORD, cr::EXT *);
+    using decode_t   = BOOL (WINAPI *)(DWORD, const char *, const BYTE *, DWORD, DWORD, void *, DWORD *);
+    auto pFindExt = c32_fn<find_ext_t>("CertFindExtension");
+    auto pDecode  = c32_fn<decode_t>("CryptDecodeObject");
+    if (pFindExt && pDecode && ci->cExtension && ci->rgExtension) {
+        cr::EXT *ext = pFindExt("2.5.29.19", ci->cExtension, ci->rgExtension);
+        if (ext && ext->Value.pbData && ext->Value.cbData) {
+            struct { BOOL fCA; BOOL fPathLenConstraint; DWORD dwPathLenConstraint; } bc2{};
+            DWORD cb = sizeof(bc2);
+            if (pDecode(X509_ASN_ENCODING_, (const char *)(uintptr_t)15 /* X509_BASIC_CONSTRAINTS2 */,
+                        ext->Value.pbData, ext->Value.cbData, 0, &bc2, &cb) && bc2.fCA)
+                return ca_w;
+        }
+    }
+    return ab_w;
+}
+
+static bool store_matches_allow_flags(void *src_store, DWORD allow)
+{
+    using enum_cert_t = const cr::CERT_CONTEXT *(WINAPI *)(void *, const cr::CERT_CONTEXT *);
+    using enum_crl_t  = const cr::CRL_CONTEXT *(WINAPI *)(void *, const cr::CRL_CONTEXT *);
+    using enum_ctl_t  = const cr::CTL_CONTEXT *(WINAPI *)(void *, const cr::CTL_CONTEXT *);
+    using free_cert_t = BOOL (WINAPI *)(const cr::CERT_CONTEXT *);
+    using free_crl_t  = BOOL (WINAPI *)(const cr::CRL_CONTEXT *);
+    using free_ctl_t  = BOOL (WINAPI *)(const cr::CTL_CONTEXT *);
+
+    if (!(allow & CRYPTUI_WIZ_IMPORT_ALLOW_CERT_)) {
+        if (auto p = c32_fn<enum_cert_t>("CertEnumCertificatesInStore")) {
+            if (const cr::CERT_CONTEXT *c = p(src_store, nullptr)) {
+                if (auto f = c32_fn<free_cert_t>("CertFreeCertificateContext")) f(c);
+                return false;
+            }
+        }
+    }
+    if (!(allow & CRYPTUI_WIZ_IMPORT_ALLOW_CRL_)) {
+        if (auto p = c32_fn<enum_crl_t>("CertEnumCRLsInStore")) {
+            if (const cr::CRL_CONTEXT *c = p(src_store, nullptr)) {
+                if (auto f = c32_fn<free_crl_t>("CertFreeCRLContext")) f(c);
+                return false;
+            }
+        }
+    }
+    if (!(allow & CRYPTUI_WIZ_IMPORT_ALLOW_CTL_)) {
+        if (auto p = c32_fn<enum_ctl_t>("CertEnumCTLsInStore")) {
+            if (const cr::CTL_CONTEXT *c = p(src_store, nullptr)) {
+                if (auto f = c32_fn<free_ctl_t>("CertFreeCTLContext")) f(c);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static WINAPI BOOL tt_CryptUIWizImport(DWORD dwFlags, HWND hwndParent, const WCHAR *pwszWizardTitle,
                                        const CRYPTUI_WIZ_IMPORT_SRC_INFO_ *pImportSrc, void *hDestCertStore)
 {
@@ -759,6 +838,22 @@ static WINAPI BOOL tt_CryptUIWizImport(DWORD dwFlags, HWND hwndParent, const WCH
     }
     CRYPTUI_WIZ_IMPORT_SRC_INFO_ src{};
     memcpy(&src, pImportSrc, sizeof(src));
+
+    DWORD allow = dwFlags & CRYPTUI_WIZ_IMPORT_ALLOW_MASK_;
+    if (allow) {
+        if ((src.dwSubjectChoice == CRYPTUI_WIZ_IMPORT_CERT_ && !(allow & CRYPTUI_WIZ_IMPORT_ALLOW_CERT_)) ||
+            (src.dwSubjectChoice == CRYPTUI_WIZ_IMPORT_CRL_  && !(allow & CRYPTUI_WIZ_IMPORT_ALLOW_CRL_)) ||
+            (src.dwSubjectChoice == CRYPTUI_WIZ_IMPORT_CTL_  && !(allow & CRYPTUI_WIZ_IMPORT_ALLOW_CTL_))) {
+            tt_set_last_error(E_INVALIDARG_U32_);
+            return FALSE;
+        }
+        if (src.dwSubjectChoice == CRYPTUI_WIZ_IMPORT_STORE_) {
+            if (!src.hCertStore || !store_matches_allow_flags(src.hCertStore, allow)) {
+                tt_set_last_error(E_INVALIDARG_U32_);
+                return FALSE;
+            }
+        }
+    }
 
     using open_store_t  = void *(WINAPI *)(const char *, DWORD, ULONG_PTR, DWORD, const void *);
     using close_store_t = BOOL (WINAPI *)(void *, DWORD);
@@ -786,8 +881,13 @@ static WINAPI BOOL tt_CryptUIWizImport(DWORD dwFlags, HWND hwndParent, const WCH
     bool owned_dest = false;
     if (!dest) {
         static const WCHAR my_w[] = { 'M', 'Y', 0 };
+        const WCHAR *store_name = my_w;
+        if (src.dwSubjectChoice == CRYPTUI_WIZ_IMPORT_CERT_ &&
+            src.pCertContext && tt_mem_readable(src.pCertContext, sizeof(cr::CERT_CONTEXT))) {
+            store_name = choose_default_cert_store(src.pCertContext);
+        }
         DWORD loc = (dwFlags & CRYPTUI_WIZ_IMPORT_TO_LM_) ? CERT_SYS_STORE_LOCAL_MACHINE_ : CERT_SYS_STORE_CURRENT_USER_;
-        dest = pOpenStore((const char *)10, 0, 0, loc, my_w);
+        dest = pOpenStore((const char *)10, 0, 0, loc, store_name);
         if (!dest) return FALSE;
         owned_dest = true;
     }

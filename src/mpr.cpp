@@ -418,9 +418,41 @@ struct MprState {
     }
 };
 
+static void ensure_provider_order_keys()
+{
+    using reg_create_t = LONG (WINAPI *)(HANDLE, const char *, DWORD, char *, DWORD, DWORD, void *, HANDLE *, DWORD *);
+    using reg_query_t  = LONG (WINAPI *)(HANDLE, const char *, DWORD *, DWORD *, BYTE *, DWORD *);
+    using reg_set_t    = LONG (WINAPI *)(HANDLE, const char *, DWORD, DWORD, const BYTE *, DWORD);
+    using reg_close_t  = LONG (WINAPI *)(HANDLE);
+    auto rcreate = (reg_create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExA");
+    auto rquery  = (reg_query_t)tt_builtin_lookup("advapi32", "RegQueryValueExA");
+    auto rset    = (reg_set_t)tt_builtin_lookup("advapi32", "RegSetValueExA");
+    auto rclose  = (reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    if (!rcreate || !rquery || !rset || !rclose) return;
+    static const char *const paths[] = {
+        "System\\CurrentControlSet\\Control\\NetworkProvider\\Order",
+        "System\\CurrentControlSet\\Control\\NetworkProvider\\HwOrder",
+    };
+    const HANDLE hklm = (HANDLE)(uintptr_t)0x80000002u;
+    for (const char *p : paths) {
+        HANDLE hk = nullptr;
+        if (rcreate(hklm, p, 0, nullptr, 0, 0x2001Fu /* KEY_READ | KEY_WRITE */, nullptr, &hk, nullptr) == 0 && hk) {
+            DWORD type = 0, sz = 0;
+            if (rquery(hk, "ProviderOrder", nullptr, &type, nullptr, &sz) != 0) {
+                static const char empty_sz[1] = "";
+                rset(hk, "ProviderOrder", 0, 1 /* REG_SZ */, (const BYTE *)empty_sz, 1);
+            }
+            rclose(hk);
+        }
+    }
+}
+
 static MprState &mpr_state()
 {
-    static MprState *s = new MprState();
+    static MprState *s = []() {
+        ensure_provider_order_keys();
+        return new MprState();
+    }();
     return *s;
 }
 
@@ -462,6 +494,7 @@ static DWORD add_connection_core(const std::u16string &local_in, const std::u16s
 
     /* Validate and populate caller's accessName buffer BEFORE committing the connection. */
     if (accessName) {
+        if (bufSize && *bufSize == 0) return wnet_ret(WN_BAD_VALUE_);
         const std::u16string &assigned = local.empty() ? remote_in : local;
         DWORD werr = out_is_wide
             ? write_out_wstr(assigned, (LPWSTR)accessName, bufSize)

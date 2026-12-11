@@ -265,22 +265,29 @@ static WINAPI LONG tt_TTIsEmbeddingEnabled(HDC hdc, BOOL *enabled)
 
 static LONG tt_get_embedding_type_impl(HDC hdc, ULONG *status, bool probe_status)
 {
-    if (!valid_dc(hdc)) return T2_E_HDCINVALID;
-    NTSTATUS st = 0;
-    if (!status || (probe_status && !tt_probe_write_range(status, sizeof(ULONG), &st))) return T2_E_PERMISSIONSINVALID;
+    if (!hdc) return T2_E_HDCINVALID;
+    UI("gdi32", GetCurrentObject, HANDLE (WINAPI *)(HDC, UINT));
+    UI("gdi32", GetStockObject, HANDLE (WINAPI *)(int));
+    if (GetCurrentObject_ && GetStockObject_) {
+        HANDLE cur = GetCurrentObject_(hdc, 6 /* OBJ_FONT */);
+        if (!cur || cur == GetStockObject_(13 /* SYSTEM_FONT */)) return T2_E_NOTATRUETYPEFONT;
+    }
     UI("gdi32", GetFontData, DWORD (WINAPI *)(HDC, DWORD, DWORD, void *, DWORD));
     if (!GetFontData_) return T2_E_NOTATRUETYPEFONT;
     /* Read OS/2 table (tag '2/SO' = 0x322F534F in little-endian DWORD) */
     uint8_t os2[16] = {};
     DWORD got = GetFontData_(hdc, 0x322F534Fu, 0, os2, 10);
+    ULONG perm = EMBED_INSTALLABLE_;
     if (got == 0xFFFFFFFFu || got < 10) {
         /* Fallback: check if the font is at least a TrueType/OpenType font */
         DWORD sz = GetFontData_(hdc, 0, 0, nullptr, 0);
         if (sz == 0xFFFFFFFFu || sz < 12) return T2_E_NOTATRUETYPEFONT;
-        *status = EMBED_INSTALLABLE_;
-        return T2_E_NONE;
+    } else {
+        perm = fstype_to_embed(be16(os2 + 8));
     }
-    *status = fstype_to_embed(be16(os2 + 8));
+    NTSTATUS st = 0;
+    if (!status || (probe_status && !tt_probe_write_range(status, sizeof(ULONG), &st))) return T2_E_PERMISSIONSINVALID;
+    *status = perm;
     return T2_E_NONE;
 }
 
