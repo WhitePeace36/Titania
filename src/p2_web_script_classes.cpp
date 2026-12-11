@@ -6088,6 +6088,11 @@ static HRESULT script_eval_expr(ScriptDispatchObj *scope, const std::shared_ptr<
                                 const std::u16string &expr, VARIANT *out, int depth);
 static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIANT *this_val,
                                      const std::vector<VARIANT> &args, VARIANT *out, IServiceProvider_ *sp);
+static HRESULT script_call_external_disp(const std::shared_ptr<ScriptRuntimeState> &st,
+                                         IDispatch *disp, const VARIANT *this_val,
+                                         const std::vector<VARIANT> &args, WORD wFlags,
+                                         VARIANT *out, IServiceProvider_ *ext_sp,
+                                         LCID lcid = 0, EXCEPINFO *ext_ei = nullptr);
 
 class ScriptDispatchObj final : public IDispatchEx_ {
     struct Prop {
@@ -6776,16 +6781,28 @@ public:
         DISPPARAMS *use_dp = pdp ? pdp : &dp0;
         if ((wFlags & DISPATCH_METHOD_) && (!(wFlags & DISPATCH_PROPERTYGET_) || is_func || use_dp->cArgs > 0)) {
             if (vb->v.vt == VT_DISPATCH && vb->v.pdispVal && probe_com_vtable(vb->v.pdispVal, 7)) {
-                IDispatchEx_ *dex = nullptr;
-                if (SUCCEEDED(vb->v.pdispVal->QueryInterface(IID_IDispatchEx_, (void **)&dex)) && dex) {
-                    if (probe_com_vtable(dex, 9)) {
-                        HRESULT hr = dex->InvokeEx(0, lcid, DISPATCH_METHOD_, use_dp, pvarRes, pei, pspCaller);
-                        dex->Release();
-                        return hr;
+                std::vector<VARIANT> fwd_args;
+                VARIANT this_v;
+                tt_VariantInit(&this_v);
+                this_v.vt = VT_DISPATCH;
+                this_v.pdispVal = static_cast<IDispatch *>(this);
+                if (use_dp->cArgs > 0 && use_dp->rgvarg) {
+                    size_t abytes = 0;
+                    if (tt::checked_mul((size_t)use_dp->cArgs, sizeof(VARIANT), &abytes) &&
+                        tt_mem_readable(use_dp->rgvarg, abytes)) {
+                        UINT end_rev = 0;
+                        if (use_dp->cNamedArgs > 0 && use_dp->rgdispidNamedArgs &&
+                            tt_mem_readable(use_dp->rgdispidNamedArgs, sizeof(DISPID)) &&
+                            use_dp->rgdispidNamedArgs[0] == -613 /* DISPID_THIS */) {
+                            this_v = use_dp->rgvarg[0];
+                            end_rev = 1;
+                        }
+                        for (UINT k = use_dp->cArgs; k > end_rev; k--)
+                            fwd_args.push_back(use_dp->rgvarg[k - 1]);
                     }
-                    if (probe_com_ptr(dex)) dex->Release();
                 }
-                return vb->v.pdispVal->Invoke(0, IID_NULL_, lcid, DISPATCH_METHOD_, use_dp, pvarRes, pei, nullptr);
+                return script_call_external_disp(state_, vb->v.pdispVal, &this_v, fwd_args,
+                                                 DISPATCH_METHOD_, pvarRes, pspCaller, lcid, pei);
             }
             return S_OK;
         }
@@ -6870,6 +6887,81 @@ public:
 };
 
 using EmptyDispatchObj = ScriptDispatchObj;
+
+static HRESULT script_call_external_disp(const std::shared_ptr<ScriptRuntimeState> &st,
+                                         IDispatch *disp, const VARIANT *this_val,
+                                         const std::vector<VARIANT> &args, WORD wFlags,
+                                         VARIANT *out, IServiceProvider_ *ext_sp,
+                                         LCID lcid, EXCEPINFO *ext_ei)
+{
+    if (!disp || !probe_com_vtable(disp, 7)) return E_FAIL;
+    VARIANT tmp_res;
+    tt_VariantInit(&tmp_res);
+    VARIANT *res_p = out ? out : &tmp_res;
+    EXCEPINFO local_ei = {};
+    EXCEPINFO *use_ei = ext_ei ? ext_ei : &local_ei;
+
+    HRESULT hr = E_FAIL;
+    IDispatchEx_ *dex = nullptr;
+    if (SUCCEEDED(disp->QueryInterface(IID_IDispatchEx_, (void **)&dex)) && dex && probe_com_vtable(dex, 9)) {
+        ComBox<ScriptDispatchObj> gs;
+        IDispatch *this_disp = nullptr;
+        if (this_val && this_val->vt == VT_DISPATCH && this_val->pdispVal) {
+            this_disp = this_val->pdispVal;
+        } else if (st) {
+            pthread_mutex_lock(&st->mu);
+            gs = st->global_scope.lock();
+            pthread_mutex_unlock(&st->mu);
+            if (gs) this_disp = static_cast<IDispatch *>(gs->ptr);
+        }
+        std::vector<VARIANT> rev;
+        rev.reserve(args.size() + 1);
+        DISPID named = -613; /* DISPID_THIS */
+        DISPPARAMS dp = {};
+        if (this_disp) {
+            VARIANT tv;
+            tt_VariantInit(&tv);
+            tv.vt = VT_DISPATCH;
+            tv.pdispVal = this_disp;
+            rev.push_back(tv);
+            for (size_t i = 0; i < args.size(); i++) rev.push_back(args[args.size() - 1 - i]);
+            dp.rgvarg = rev.data();
+            dp.cArgs = (UINT)rev.size();
+            dp.rgdispidNamedArgs = &named;
+            dp.cNamedArgs = 1;
+        } else {
+            for (size_t i = 0; i < args.size(); i++) rev.push_back(args[args.size() - 1 - i]);
+            dp.rgvarg = rev.empty() ? nullptr : rev.data();
+            dp.cArgs = (UINT)rev.size();
+        }
+        ScriptCallerSP *owned_sp = nullptr;
+        IServiceProvider_ *use_sp = ext_sp;
+        if (!use_sp) {
+            owned_sp = new (std::nothrow) ScriptCallerSP(st, g_script_has_caller, g_script_ext_caller);
+            use_sp = owned_sp;
+        }
+        hr = dex->InvokeEx(0, lcid, wFlags, &dp, res_p, use_ei, use_sp);
+        if (owned_sp) owned_sp->Release();
+        dex->Release();
+    } else {
+        if (dex && probe_com_ptr(dex)) dex->Release();
+        std::vector<VARIANT> rev(args.size());
+        for (size_t i = 0; i < args.size(); i++) rev[i] = args[args.size() - 1 - i];
+        DISPPARAMS dp = {};
+        dp.rgvarg = rev.empty() ? nullptr : rev.data();
+        dp.cArgs = (UINT)rev.size();
+        UINT arg_err = 0;
+        hr = disp->Invoke(0, IID_NULL_, lcid, wFlags, &dp, res_p, use_ei, &arg_err);
+    }
+
+    if (!ext_ei) {
+        if (local_ei.bstrSource) tt_SysFreeString(local_ei.bstrSource);
+        if (local_ei.bstrDescription) tt_SysFreeString(local_ei.bstrDescription);
+        if (local_ei.bstrHelpFile) tt_SysFreeString(local_ei.bstrHelpFile);
+    }
+    if (!out) tt_VariantClear(&tmp_res);
+    return hr;
+}
 
 /* --- Lightweight JScript / VBScript expression & statement evaluator --- */
 
@@ -8283,7 +8375,10 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
     case JSB_FN_CALL:
     case JSB_FN_APPLY: {
         auto *target = get_this_sd();
-        if (!target) return S_OK;
+        IDispatch *ext_target = (!target && this_val && this_val->vt == VT_DISPATCH &&
+                                 this_val->pdispVal && probe_com_vtable(this_val->pdispVal, 7))
+                                    ? this_val->pdispVal : nullptr;
+        if (!target && !ext_target) return S_OK;
         const VARIANT *t_arg = !args.empty() ? &args[0] : nullptr;
         std::vector<VARIANT> call_args;
         if (bid == JSB_FN_CALL) {
@@ -8304,9 +8399,11 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                 a->Release();
             }
         }
-        HRESULT hr = target->call_with_this(t_arg, call_args, out, sp);
+        HRESULT hr = target
+            ? target->call_with_this(t_arg, call_args, out, sp)
+            : script_call_external_disp(st, ext_target, t_arg, call_args, DISPATCH_METHOD_, out, sp);
         for (auto &v : call_args) tt_VariantClear(&v);
-        target->Release();
+        if (target) target->Release();
         return hr;
     }
     case JSB_FN_TOSTRING:
@@ -10789,6 +10886,10 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                                 hr = static_cast<ScriptDispatchObj *>(raw_f)->call_with_this(&base, args, want_res ? out : nullptr, nullptr);
                                 static_cast<ScriptDispatchObj *>(raw_f)->Release();
                                 handled = true;
+                            } else if (probe_com_vtable(mfn.pdispVal, 7)) {
+                                WORD cf = want_res ? (DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_) : DISPATCH_METHOD_;
+                                hr = script_call_external_disp(st, mfn.pdispVal, &base, args, cf, want_res ? out : nullptr, nullptr);
+                                handled = true;
                             }
                         }
                         tt_VariantClear(&mfn);
@@ -10860,12 +10961,8 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                             hr = static_cast<ScriptDispatchObj *>(raw)->call_with_this(nullptr, args, want_res ? out : nullptr, nullptr);
                             static_cast<ScriptDispatchObj *>(raw)->Release();
                         } else {
-                            std::vector<VARIANT> rev(args.size());
-                            for (size_t i = 0; i < args.size(); i++) rev[i] = args[args.size() - 1 - i];
-                            DISPPARAMS dp = {};
-                            dp.rgvarg = rev.empty() ? nullptr : rev.data();
-                            dp.cArgs = (UINT)rev.size();
-                            hr = fn.pdispVal->Invoke(0, IID_NULL_, 0, DISPATCH_METHOD_, &dp, want_res ? out : nullptr, nullptr, nullptr);
+                            WORD cf = want_res ? (DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_) : DISPATCH_METHOD_;
+                            hr = script_call_external_disp(st, fn.pdispVal, nullptr, args, cf, want_res ? out : nullptr, nullptr);
                         }
                     }
                 }
