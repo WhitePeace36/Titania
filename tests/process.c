@@ -286,11 +286,12 @@ static int child(int argc, wchar_t **argv)
             if (WaitForSingleObject(t[i], 0) != WAIT_OBJECT_0 || !GetExitCodeThread(t[i], &code) || code != 5) bad |= 4;
             if (SuspendThread(t[i]) != (DWORD)-1 || GetLastError() != ERROR_ACCESS_DENIED) bad |= 8;
         }
-        if (ntp(NULL, 6) != 0) bad |= 16;                    /* again, with nobody left */
         HANDLE n = CreateThread(NULL, 0, late_worker, NULL, 0, NULL);   /* the process still works */
         DWORD code = 0;
         if (WaitForSingleObject(n, 5000) != WAIT_OBJECT_0 || !GetExitCodeThread(n, &code) || code != 42) bad |= 32;
         printf("[ntterm bad %d st %lx]", bad, (unsigned long)st); fflush(stdout);
+        /* second NULL handle terminates the process itself with the first call's exit code (5) */
+        ntp(NULL, 6);
         return 33;
     }
     if (!wcscmp(mode, L"unloadterm")) {
@@ -1803,7 +1804,7 @@ static void test_open_ended_thread(void)
     }
     {
         char out[256]; code = 0;
-        CHECK(run_child(L"ntterm", out, sizeof out, &code) && code == 33);
+        CHECK(run_child(L"ntterm", out, sizeof out, &code) && code == 5);
         CHECK(strstr(out, "[ntterm bad 0 st 0]") != NULL);
         if (!strstr(out, "[ntterm bad 0 st 0]")) printf("ntterm child (code %lu) said: %s\n", code, out);
     }

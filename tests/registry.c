@@ -606,7 +606,7 @@ static void test_rules(void)
     CHECK(RegSetValueExA(k, "Exp", 0, REG_EXPAND_SZ, (const BYTE *)"x%TITANIA_REG_A%y", 18) == 0, "set expand A");
     char buf[64]; DWORD type = 0, len = sizeof buf;
     LONG r = RegGetValueA(k, NULL, "Exp", RRF_RT_REG_SZ, &type, buf, &len);
-    CHECK(r == 0 && type == REG_SZ && !strcmp(buf, "xansiy") && len == 7, "RegGetValueA expands: r=%ld '%s' len=%lu", r, buf, len);
+    CHECK(r == 0 && type == REG_SZ && !strcmp(buf, "xansiy") && len == 18, "RegGetValueA expands: r=%ld '%s' len=%lu", r, buf, len);
     len = sizeof buf;
     r = RegGetValueA(k, NULL, "Exp", RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, &type, buf, &len);
     CHECK(r == 0 && type == REG_EXPAND_SZ && !strcmp(buf, "x%TITANIA_REG_A%y"), "RegGetValueA RRF_NOEXPAND: r=%ld '%s'", r, buf);

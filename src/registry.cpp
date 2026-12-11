@@ -100,7 +100,7 @@ u16 name_of(u16 s) { std::replace(s.begin(), s.end(), NAME_NUL, u'\0'); return s
 u16 lower(std::u16string_view s)
 {
     u16 r(s);
-    for (auto &c : r) c = c < 0x80 ? (char16_t)(c - u'A' < 26u ? c + 32 : c) : c == NAME_NUL ? u'\0' : (char16_t)tt_upcase16((WCHAR)c);
+    for (auto &c : r) c = c < 0x80 ? (char16_t)((unsigned)(c - u'A') < 26u ? c + 32 : c) : c == NAME_NUL ? u'\0' : (char16_t)tt_upcase16((WCHAR)c);
     return r;
 }
 
