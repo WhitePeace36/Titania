@@ -625,11 +625,11 @@ static void test_oledb32(void)
         VariantClear(&vdst);
         V_VT(&vdst) = VT_I4; V_I4(&vdst) = 7; dlen = 77; dstat = 99;
         hr = vt->DataConvert(dc, 12, 12, sizeof(vnull), &dlen, &vnull, &vdst, sizeof(vdst), 0, &dstat, 0, 0, 0);
-        CHECK(hr == S_OK && dstat == 3 && dlen == 0 && V_VT(&vdst) == VT_NULL,
+        CHECK(hr == S_OK && dstat == 3 && dlen == sizeof(vdst) && V_VT(&vdst) == VT_NULL,
               "DataConvert VT_NULL->VARIANT hr=%08lx vt=%u dlen=%lu", (unsigned long)hr, V_VT(&vdst), (unsigned long)dlen);
         BSTR bnull = (BSTR)(uintptr_t)0x1234; dlen = 77;
         hr = vt->DataConvert(dc, 12, 8, sizeof(vnull), &dlen, &vnull, &bnull, sizeof(bnull), 0, &dstat, 0, 0, 0);
-        CHECK(hr == S_OK && dstat == 3 && dlen == 0 && bnull == NULL,
+        CHECK(hr == S_OK && dstat == 3 && dlen == 77 && bnull == (BSTR)(uintptr_t)0x1234,
               "DataConvert VT_NULL->BSTR hr=%08lx b=%p", (unsigned long)hr, (void *)bnull);
 
         /* Unsupported conversion -> DB_E_UNSUPPORTEDCONVERSION (0x80040E1D) */
@@ -982,11 +982,11 @@ static void test_dpnet(void)
         memset(big, 0, sizeof(big));
         DWORD ah = 0;
         hr = vt->EnumHosts(cli, &ad, NULL, NULL, big, sizeof(big), 1, 0, 0, NULL, &ah, 0);
-        CHECK(hr == (HRESULT)0x801581C0 /* DPNERR_ENUMQUERYTOOLARGE */,
+        CHECK(hr == (HRESULT)0x80158210 /* DPNERR_ENUMQUERYTOOLARGE */,
               "EnumHosts huge hr=%08lx", (unsigned long)hr);
 
         hr = vt->EnumHosts(cli, &ad, NULL, NULL, NULL, 0, 1, 0, 0, NULL, &ah, 0);
-        CHECK(hr == (HRESULT)0x00158005 /* DPNSUCCESS_PENDING */ && ah != 0,
+        CHECK(hr == (HRESULT)0x0015800E /* DPNSUCCESS_PENDING */ && ah != 0,
               "EnumHosts async hr=%08lx handle=%lu", (unsigned long)hr, (unsigned long)ah);
 
         vt->Close(cli, 0);

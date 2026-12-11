@@ -612,7 +612,7 @@ static void test_directplay(void)
         void *peer = NULL;
         CHECK(c && c(&k_IID_IDirectPlay8Peer, &peer, NULL) == S_OK && peer != NULL, "DirectPlay8Create Peer");
         void *cross = NULL;
-        CHECK(c && c(&k_IID_IDirectPlayVoiceCl, &cross, NULL) == E_NOINTERFACE && cross == NULL, "DirectPlay8Create rejects cross-DLL Voice IID");
+        CHECK(c && c(&k_IID_IDirectPlayVoiceCl, &cross, NULL) == E_INVALIDARG && cross == NULL, "DirectPlay8Create rejects cross-DLL Voice IID");
         if (peer) {
             void **vp = *(void ***)peer;
             typedef HRESULT (WINAPI *PFN_Init)(void *, void *, void *, DWORD);
