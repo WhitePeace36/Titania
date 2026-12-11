@@ -16810,8 +16810,8 @@ static void probe_pass9_com_seh(void)
             snprintf(_extra, sizeof(_extra), "eq=%d", eq);
         PROBE_END();
 
-        PROBE_BEGIN("p9.ldr.actctx.deactivate_bad_cookie");
-            _ret = (uint64_t)DeactivateActCtx(0, (ULONG_PTR)0xdeadbeefULL);
+        PROBE_BEGIN("p9.ldr.actctx.activate_null_cookie");
+            _ret = (uint64_t)ActivateActCtx(INVALID_HANDLE_VALUE, NULL);
         PROBE_END();
 
         DeleteFileW(man_ok);
@@ -16893,7 +16893,7 @@ static void probe_pass9_com_seh(void)
 
             PROBE_BEGIN("p9.ldr.lock.bad_flags");
                 ULONG d = 0; PVOID c = NULL;
-                _ret = (uint32_t)pLdrLock(0xFF, &d, &c);
+                _ret = (uint32_t)pLdrLock(0xFE, &d, &c);
             PROBE_END();
 
             PROBE_BEGIN("p9.ldr.lock.null_cookie");
@@ -16907,7 +16907,7 @@ static void probe_pass9_com_seh(void)
             PROBE_END();
 
             PROBE_BEGIN("p9.ldr.unlock.bad_flags");
-                _ret = (uint32_t)pLdrUnlock(0xFF, NULL);
+                _ret = (uint32_t)pLdrUnlock(0xFE, NULL);
             PROBE_END();
         }
     }
@@ -17079,7 +17079,7 @@ static void probe_pass9_com_seh(void)
     {
         p9_stkoflw_res_t sr;
         memset(&sr, 0, sizeof(sr));
-        HANDLE ts = CreateThread(NULL, 65536, p9_stkoflw_worker, &sr, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+        HANDLE ts = CreateThread(NULL, 262144, p9_stkoflw_worker, &sr, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
         if (ts) { WaitForSingleObject(ts, 5000); CloseHandle(ts); }
         PROBE_BEGIN("p9.seh.stkoflw.first_catch");
             _ret = (uint32_t)sr.first_exc;
