@@ -1787,9 +1787,9 @@ bool pe_get_image_info(HMODULE h, SIZE_T *img_size, void **res_dir, ULONG *res_s
 
 } // namespace
 
-static WINAPI NTSTATUS tt_LdrAddLoadAsDataTable(void *module, const WCHAR *file_path, SIZE_T size,
-                                                HANDLE handle, ULONG flags)
+static WINAPI NTSTATUS tt_LdrAddLoadAsDataTable(void *module, const WCHAR *file_path, SIZE_T size, HANDLE handle)
 {
+    ULONG flags = 0;
     NTSTATUS pst = 0;
     if (!module || !file_path) return ST_INVALID_PARAMETER;
     std::u16string path;
@@ -1864,18 +1864,18 @@ static WINAPI NTSTATUS tt_LdrGetFileNameFromLoadAsDataTable(void *module, WCHAR 
 
 static WINAPI NTSTATUS tt_LdrAppxHandleIntegrityFailure(NTSTATUS status) { return status; }
 
-static WINAPI NTSTATUS tt_LdrCreateEnclave(HANDLE proc, void **base, ULONG enclave_type,
-                                           SIZE_T size, SIZE_T commit, const void *info,
+static WINAPI NTSTATUS tt_LdrCreateEnclave(HANDLE proc, void **base, ULONG reserved, SIZE_T size,
+                                           SIZE_T commit, ULONG enclave_type, const void *info,
                                            ULONG info_len, ULONG *enclave_err)
 {
+    (void)reserved;
     API(fn, "ntdll", NtCreateEnclave, WINAPI NTSTATUS (*NtCreateEnclave_t)(HANDLE, void **, ULONG_PTR, SIZE_T, SIZE_T, ULONG, void *, ULONG, ULONG *));
     return fn ? fn(proc, base, 0, size, commit, enclave_type, (void *)info, info_len, enclave_err) : ST_NOT_SUPPORTED;
 }
 
-static WINAPI NTSTATUS tt_LdrLoadEnclaveModule(void *base_addr, ULONG *flags, const UNICODE_STRING *path,
-                                               const UNICODE_STRING *name)
+static WINAPI NTSTATUS tt_LdrLoadEnclaveModule(void *base_addr, const WCHAR *path, const UNICODE_STRING *name)
 {
-    (void)flags; (void)path; (void)name;
+    (void)path; (void)name;
     if (!base_addr) return ST_INVALID_PARAMETER;
     return ST_NOT_SUPPORTED;
 }
@@ -1887,10 +1887,11 @@ static WINAPI NTSTATUS tt_LdrInitializeEnclave(HANDLE proc, void *base, const vo
     return fn ? fn(proc, base, (void *)info, info_len, enclave_err) : ST_NOT_SUPPORTED;
 }
 
-static WINAPI NTSTATUS tt_LdrCallEnclave(void *routine, void *param, ULONG flags, void **ret_val)
+static WINAPI NTSTATUS tt_LdrCallEnclave(void *routine, ULONG flags, void **param_ret)
 {
+    void *param = (param_ret && tt_mem_readable(param_ret, sizeof *param_ret)) ? *param_ret : nullptr;
     API(fn, "ntdll", NtCallEnclave, WINAPI NTSTATUS (*NtCallEnclave_t)(void *, void *, BOOLEAN, void **));
-    return fn ? fn(routine, param, (BOOLEAN)(flags != 0), ret_val) : ST_NOT_SUPPORTED;
+    return fn ? fn(routine, param, (BOOLEAN)(flags != 0), param_ret) : ST_NOT_SUPPORTED;
 }
 
 static WINAPI NTSTATUS tt_LdrDeleteEnclave(void *base)
@@ -1927,7 +1928,12 @@ static WINAPI NTSTATUS tt_LdrGetDllHandleByName(const UNICODE_STRING *base_name,
     if (!dll_handle) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(dll_handle, sizeof *dll_handle, &pst)) return pst;
     *dll_handle = nullptr;
-    const UNICODE_STRING *q = (full_name && full_name->Length) ? full_name : base_name;
+    const UNICODE_STRING *q = base_name;
+    if (full_name) {
+        UNICODE_STRING fu{};
+        if (!tt_probe_read_val(full_name, &fu, &pst)) return pst;
+        if (fu.Length) q = full_name;
+    }
     if (!q) return ST_INVALID_PARAMETER;
     API(fn, "ntdll", LdrGetDllHandleEx, WINAPI NTSTATUS (*LdrGetDllHandleEx_t)(ULONG, const WCHAR *, ULONG *, const UNICODE_STRING *, HMODULE *));
     return fn ? fn(2 /* LDR_GET_DLL_HANDLE_EX_UNCHANGED_REFCOUNT */, nullptr, nullptr, q, dll_handle) : ST_DLL_NOT_FOUND;
@@ -2017,10 +2023,15 @@ static WINAPI NTSTATUS tt_LdrQueryImageFileKeyOption(HANDLE key, const WCHAR *va
     vus.Length = (USHORT)(vn.size() * 2);
     vus.MaximumLength = (USHORT)((vn.size() + 1) * 2);
     vus.Buffer = (WCHAR *)vn.c_str();
-    std::vector<uint8_t> kvi(sizeof(ULONG) * 3 + buf_size + 64);
+    size_t alloc_sz = 12u + (size_t)std::min<ULONG>(buf_size, 1u << 20) + 64u;
+    std::vector<uint8_t> kvi(alloc_sz);
     ULONG need = 0;
     NTSTATUS st = tt_nt_query_value_key_internal(key, &vus, 2 /* KeyValuePartialInformation */,
                                                  kvi.data(), (ULONG)kvi.size(), &need);
+    if (st == ST_BUFFER_OVERFLOW || st == ST_BUFFER_TOO_SMALL) {
+        if (ret_len && need >= 12u) *ret_len = need - 12u;
+        return st;
+    }
     if (st) return st;
     ULONG vtype = 0, dlen = 0;
     memcpy(&vtype, kvi.data() + 4, 4);
@@ -2096,16 +2107,14 @@ static WINAPI NTSTATUS tt_LdrResFindResource(HMODULE dll, ULONG_PTR type, ULONG_
 
 static WINAPI NTSTATUS tt_LdrResFindResourceDirectory(HMODULE dll, ULONG_PTR type, ULONG_PTR name,
                                                       void **res_dir, SIZE_T *res_dir_len, void *culture,
-                                                      ULONG *culture_len, ULONG flags)
+                                                      ULONG flags)
 {
     (void)culture; (void)flags;
     NTSTATUS pst = 0;
     if (res_dir && !tt_probe_write_range(res_dir, sizeof *res_dir, &pst)) return pst;
     if (res_dir_len && !tt_probe_write_range(res_dir_len, sizeof *res_dir_len, &pst)) return pst;
-    if (culture_len && !tt_probe_write_range(culture_len, sizeof *culture_len, &pst)) return pst;
     if (res_dir) *res_dir = nullptr;
     if (res_dir_len) *res_dir_len = 0;
-    if (culture_len) *culture_len = 0;
     if (!dll) return ST_INVALID_PARAMETER;
     ULONG_PTR path[2] = { type, name };
     ULONG level = name ? 2u : (type ? 1u : 0u);
@@ -2159,9 +2168,9 @@ static WINAPI NTSTATUS tt_LdrResRelease(HMODULE dll, ULONG culture_id, ULONG fla
     return dll ? ST_SUCCESS : ST_INVALID_PARAMETER;
 }
 
-static WINAPI BOOLEAN tt_LdrRscIsTypeExist(HMODULE dll, ULONG_PTR type, ULONG flags)
+static WINAPI BOOLEAN tt_LdrRscIsTypeExist(HMODULE dll, ULONG_PTR type, ULONG flags, ULONG *reserved)
 {
-    (void)flags;
+    (void)flags; (void)reserved;
     if (!dll) return FALSE;
     API(find_dir, "ntdll", LdrFindResourceDirectory_U, WINAPI NTSTATUS (*LdrFindResourceDirectory_U_t)(HMODULE, const ULONG_PTR *, ULONG, void **));
     if (!find_dir) return FALSE;
@@ -2200,9 +2209,12 @@ static WINAPI NTSTATUS tt_LdrpResGetResourceDirectory(HMODULE dll, SIZE_T size, 
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_LdrSetImplicitPathOptions(ULONG options)
+static WINAPI NTSTATUS tt_LdrSetImplicitPathOptions(ULONG options, ULONG *prev_options)
 {
+    NTSTATUS pst = 0;
+    if (prev_options && !tt_probe_write_range(prev_options, sizeof *prev_options, &pst)) return pst;
     pthread_mutex_lock(&g_ldr_opt_mu);
+    if (prev_options) *prev_options = g_implicit_path_options;
     g_implicit_path_options = options;
     pthread_mutex_unlock(&g_ldr_opt_mu);
     return ST_SUCCESS;

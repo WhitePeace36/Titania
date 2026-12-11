@@ -551,30 +551,25 @@ static WINAPI NTSTATUS tt_PssNtWalkSnapshot(HANDLE snap, ULONG info_cls, HANDLE 
     return pss_win32_to_nt(fn(snap, info_cls, marker, buf, buf_len));
 }
 
-static WINAPI NTSTATUS tt_PssNtValidateDescriptor(const void *desc, ULONG desc_size)
+static WINAPI NTSTATUS tt_PssNtValidateDescriptor(HANDLE snap, void *ex_addr)
 {
-    NTSTATUS st = 0;
-    if (!desc || desc_size < sizeof(PSSNT_CAPTURE_DESC_)) return ST_INVALID_PARAMETER;
-    if (!probe_rd(desc, desc_size, &st)) return st;
-    PSSNT_CAPTURE_DESC_ d{};
-    memcpy(&d, desc, sizeof d);
-    if (d.Size < sizeof(PSSNT_CAPTURE_DESC_) || d.Size > desc_size) return ST_INVALID_PARAMETER;
+    (void)ex_addr;
+    if (!snap) return ST_INVALID_HANDLE;
     return ST_OK;
 }
 
 /* ================================================================== Wer* (2) + ShipAssert / Telemetry (5) */
 
-static WINAPI NTSTATUS tt_WerReportExceptionWorker(void *ex_info, void *ctx)
+static WINAPI NTSTATUS tt_WerReportExceptionWorker(void *ex_info)
 {
     NTSTATUS st = 0;
     if (ex_info && !probe_rd(ex_info, sizeof(void *), &st)) return st;
-    if (ctx && !probe_rd(ctx, sizeof(void *), &st)) return st;
     return ST_OK;
 }
 
-static WINAPI NTSTATUS tt_WerReportSQMEvent(ULONG dp_id, ULONG val, const WCHAR *str)
+static WINAPI NTSTATUS tt_WerReportSQMEvent(ULONG dp_id, ULONG val, const WCHAR *str, ULONG flags)
 {
-    (void)dp_id; (void)val; (void)str;
+    (void)dp_id; (void)val; (void)str; (void)flags;
     return ST_OK;
 }
 
@@ -627,10 +622,10 @@ void sqm_copy_wstr(const WCHAR *s, std::u16string &out)
 {
     out.clear();
     if (!s) return;
+    NTSTATUS pst = 0;
     for (size_t i = 0; i < 4096; i++) {
         WCHAR c = 0;
-        memcpy(&c, s + i, sizeof c);
-        if (!c) break;
+        if (!tt_probe_read_val(s + i, &c, &pst) || !c) break;
         out.push_back(c);
     }
 }
@@ -664,9 +659,9 @@ static WINAPI void tt_WinSqmCheckEscalationAddToStreamEx(HANDLE sess, ULONG dp_i
     (void)sess; (void)dp_id; (void)n_entries; (void)entries; (void)flags;
 }
 
-static WINAPI void tt_WinSqmCheckEscalationSetDWORD(HANDLE sess, ULONG dp_id, ULONG val)
+static WINAPI void tt_WinSqmCheckEscalationSetDWORD(HANDLE sess, ULONG dp_id, ULONG val, ULONG flags)
 {
-    (void)sess;
+    (void)sess; (void)flags;
     pthread_mutex_lock(&g_sqm_mu);
     auto &v = g_sqm_common[dp_id];
     v.type = 1;
@@ -674,9 +669,9 @@ static WINAPI void tt_WinSqmCheckEscalationSetDWORD(HANDLE sess, ULONG dp_id, UL
     pthread_mutex_unlock(&g_sqm_mu);
 }
 
-static WINAPI void tt_WinSqmCheckEscalationSetDWORD64(HANDLE sess, ULONG dp_id, ULONG64 val)
+static WINAPI void tt_WinSqmCheckEscalationSetDWORD64(HANDLE sess, ULONG dp_id, ULONG64 val, ULONG flags)
 {
-    (void)sess;
+    (void)sess; (void)flags;
     pthread_mutex_lock(&g_sqm_mu);
     auto &v = g_sqm_common[dp_id];
     v.type = 2;
@@ -684,9 +679,9 @@ static WINAPI void tt_WinSqmCheckEscalationSetDWORD64(HANDLE sess, ULONG dp_id, 
     pthread_mutex_unlock(&g_sqm_mu);
 }
 
-static WINAPI void tt_WinSqmCheckEscalationSetString(HANDLE sess, ULONG dp_id, const WCHAR *val)
+static WINAPI void tt_WinSqmCheckEscalationSetString(HANDLE sess, ULONG dp_id, const WCHAR *val, ULONG flags)
 {
-    (void)sess;
+    (void)sess; (void)flags;
     std::u16string s;
     sqm_copy_wstr(val, s);
     pthread_mutex_lock(&g_sqm_mu);
@@ -727,9 +722,9 @@ static WINAPI NTSTATUS tt_WinSqmCommonDatapointSetDWORD64(ULONG dp_id, ULONG64 v
 }
 
 static WINAPI NTSTATUS tt_WinSqmCommonDatapointSetStreamEx(ULONG dp_id, ULONG n_entries,
-                                                           const void *entries, ULONG flags)
+                                                           const void *entries, ULONG flags, ULONG r5)
 {
-    (void)dp_id; (void)n_entries; (void)entries; (void)flags;
+    (void)dp_id; (void)n_entries; (void)entries; (void)flags; (void)r5;
     return ST_OK;
 }
 
@@ -768,9 +763,9 @@ static WINAPI NTSTATUS tt_WinSqmGetEscalationRuleStatus(const void *guid, ULONG 
     return ST_OK;
 }
 
-static WINAPI NTSTATUS tt_WinSqmGetInstrumentationProperty(ULONG prop, void *buf, ULONG *size)
+static WINAPI NTSTATUS tt_WinSqmGetInstrumentationProperty(ULONG prop, void *buf, ULONG *size, ULONG flags)
 {
-    (void)prop;
+    (void)prop; (void)flags;
     NTSTATUS st = 0;
     if (!size) return ST_INVALID_PARAMETER;
     if (!probe_wr(size, sizeof *size, &st)) return st;
@@ -793,12 +788,12 @@ static WINAPI BOOLEAN tt_WinSqmIsSessionDisabled(const void *guid)
 
 static WINAPI void tt_WinSqmSetDWORD64(HANDLE sess, ULONG dp_id, ULONG64 val)
 {
-    tt_WinSqmCheckEscalationSetDWORD64(sess, dp_id, val);
+    tt_WinSqmCheckEscalationSetDWORD64(sess, dp_id, val, 0);
 }
 
-static WINAPI NTSTATUS tt_WinSqmSetEscalationInfo(HANDLE sess, const void *guid, ULONG flags)
+static WINAPI NTSTATUS tt_WinSqmSetEscalationInfo(HANDLE sess, const void *guid, ULONG flags, ULONG r4)
 {
-    (void)sess; (void)guid; (void)flags;
+    (void)sess; (void)guid; (void)flags; (void)r4;
     return ST_OK;
 }
 
@@ -817,7 +812,7 @@ static WINAPI void tt_WinSqmSetIfMinDWORD(HANDLE sess, ULONG dp_id, ULONG val)
 
 static WINAPI void tt_WinSqmSetString(HANDLE sess, ULONG dp_id, const WCHAR *val)
 {
-    tt_WinSqmCheckEscalationSetString(sess, dp_id, val);
+    tt_WinSqmCheckEscalationSetString(sess, dp_id, val, 0);
 }
 
 static WINAPI HANDLE tt_WinSqmStartSessionForPartner(const void *guid, ULONG sess_id, ULONG flags, const WCHAR *partner)

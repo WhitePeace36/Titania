@@ -1524,6 +1524,7 @@ static WINAPI NTSTATUS tt_RtlAllocateMemoryZone(void *h, SIZE_T size, void **blo
     if (it != g_mzone_map.end()) o = it->second;
     pthread_mutex_unlock(&g_mzone_mu);
     if (!o) return ST_INVALID_PARAMETER;
+    if (size > (SIZE_T)-1 - 15u) return ST_INSUFFICIENT_RESOURCES;
     SIZE_T need = (size + 15u) & ~(SIZE_T)15u;
     if (!need) need = 16u;
     pthread_mutex_lock(&o->mu);
@@ -1568,18 +1569,20 @@ std::unordered_map<ULONG, void *> g_pstore;
 constexpr NTSTATUS ST_NOT_FOUND_R = (NTSTATUS)0xC0000225;
 } // namespace
 
-static WINAPI NTSTATUS tt_RtlCompareExchangePointerMapping(void *key, void *new_val, void **old_val)
+static WINAPI NTSTATUS tt_RtlCompareExchangePointerMapping(void *key, void *new_val, void *expected, void **old_val)
 {
     NTSTATUS pst = 0;
     if (old_val && !tt_probe_write_range(old_val, sizeof *old_val, &pst)) return pst;
     pthread_mutex_lock(&g_pmap_mu);
-    void *prev = nullptr;
     auto it = g_pmap.find((uintptr_t)key);
-    if (it != g_pmap.end()) prev = it->second;
-    else g_pmap[(uintptr_t)key] = new_val;
+    void *prev = (it != g_pmap.end()) ? it->second : nullptr;
+    if (prev == expected) {
+        if (new_val) g_pmap[(uintptr_t)key] = new_val;
+        else if (it != g_pmap.end()) g_pmap.erase(it);
+    }
     pthread_mutex_unlock(&g_pmap_mu);
     if (old_val) *old_val = prev;
-    return ST_SUCCESS;
+    return (prev == expected) ? ST_SUCCESS : ST_UNSUCCESSFUL;
 }
 
 static WINAPI NTSTATUS tt_RtlQueryPointerMapping(void *key, void **val)
@@ -1612,7 +1615,7 @@ static WINAPI NTSTATUS tt_RtlRemovePointerMapping(void *key, void **val)
     return found ? ST_SUCCESS : ST_NOT_FOUND_R;
 }
 
-static WINAPI NTSTATUS tt_RtlCompareExchangePropertyStore(const ULONG *key, void *new_val, void **old_val)
+static WINAPI NTSTATUS tt_RtlCompareExchangePropertyStore(const ULONG *key, void *new_val, void *expected, void **old_val)
 {
     NTSTATUS pst = 0;
     if (!key) return ST_INVALID_PARAMETER;
@@ -1620,13 +1623,15 @@ static WINAPI NTSTATUS tt_RtlCompareExchangePropertyStore(const ULONG *key, void
     if (!tt_probe_read_val(key, &k, &pst)) return pst;
     if (old_val && !tt_probe_write_range(old_val, sizeof *old_val, &pst)) return pst;
     pthread_mutex_lock(&g_pstore_mu);
-    void *prev = nullptr;
     auto it = g_pstore.find(k);
-    if (it != g_pstore.end()) prev = it->second;
-    else g_pstore[k] = new_val;
+    void *prev = (it != g_pstore.end()) ? it->second : nullptr;
+    if (prev == expected) {
+        if (new_val) g_pstore[k] = new_val;
+        else if (it != g_pstore.end()) g_pstore.erase(it);
+    }
     pthread_mutex_unlock(&g_pstore_mu);
     if (old_val) *old_val = prev;
-    return ST_SUCCESS;
+    return (prev == expected) ? ST_SUCCESS : ST_UNSUCCESSFUL;
 }
 
 static WINAPI NTSTATUS tt_RtlQueryPropertyStore(const ULONG *key, void **val)
@@ -1763,19 +1768,23 @@ static WINAPI NTSTATUS tt_RtlIoEncodeMemIoResource(IO_RES_DESC_ *desc, UCHAR typ
     return ST_SUCCESS;
 }
 
-static WINAPI ULONG64 tt_RtlFindClosestEncodableLength(ULONG64 src_len, ULONG *bits_to_shift)
+static WINAPI NTSTATUS tt_RtlFindClosestEncodableLength(ULONG64 src_len, ULONG64 *target_len)
 {
-    if (src_len <= 0xFFFFFFFFULL) { if (bits_to_shift) *bits_to_shift = 0; return src_len; }
+    NTSTATUS pst = 0;
+    if (!target_len) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(target_len, sizeof *target_len, &pst)) return pst;
+    *target_len = 0;
+    if (src_len <= 0xFFFFFFFFULL) { *target_len = src_len; return ST_SUCCESS; }
     for (ULONG sh : { 8u, 16u, 32u }) {
         ULONG64 mask = (1ULL << sh) - 1ULL;
+        if (src_len > UINT64_MAX - mask) continue;
         ULONG64 rounded = (src_len + mask) & ~mask;
         if ((rounded >> sh) <= 0xFFFFFFFFULL) {
-            if (bits_to_shift) *bits_to_shift = sh;
-            return rounded;
+            *target_len = rounded;
+            return ST_SUCCESS;
         }
     }
-    if (bits_to_shift) *bits_to_shift = 0;
-    return 0;
+    return ST_UNSUCCESSFUL;
 }
 
 TT_EXPORTS("ntdll", ntdll_rtl_range,

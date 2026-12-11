@@ -1268,7 +1268,7 @@ void cpu_part_destroy(void *p) { delete (std::shared_ptr<CpuPartitionObj> *)p; }
 
 pthread_mutex_t g_cpu_part_mu = PTHREAD_MUTEX_INITIALIZER;
 ULONG g_cpu_part_next_id = 1;
-struct CpuPartEntry { std::u16string name; std::shared_ptr<CpuPartitionObj> obj; };
+struct CpuPartEntry { std::u16string name; std::weak_ptr<CpuPartitionObj> obj; };
 std::vector<CpuPartEntry> g_cpu_parts;
 
 struct IoRingObj {
@@ -1303,11 +1303,11 @@ static WINAPI NTSTATUS tt_NtAlertThreadByThreadIdEx(HANDLE tid, void *lock)
     return fn ? fn(tid) : ST_NOT_IMPLEMENTED;
 }
 
-static WINAPI NTSTATUS tt_NtSetEventEx(HANDLE h, LONG *prev, ULONG flags)
+static WINAPI NTSTATUS tt_NtSetEventEx(HANDLE h, LONG *prev, void *lock_addr)
 {
     NTSTATUS st = 0;
     if (prev && !wr(prev, sizeof(LONG), sizeof(LONG), &st)) return st;
-    if (flags & ~1u) return ST_INVALID_PARAMETER;
+    if (lock_addr && !rd(lock_addr, sizeof(void *), sizeof(void *), &st)) return st;
     static void *s_fn;
     using fn_t = WINAPI NTSTATUS (*)(HANDLE, LONG *);
     auto fn = (fn_t)tt_cached_builtin(&s_fn, "ntdll", "NtSetEvent");
@@ -1328,7 +1328,7 @@ static WINAPI NTSTATUS tt_NtReadVirtualMemoryEx(HANDLE proc, const void *base, v
 }
 
 static WINAPI NTSTATUS tt_NtCreateProcessStateChange(HANDLE *out, DWORD access, const void *oa,
-                                                     HANDLE proc, ULONG64 flags)
+                                                     HANDLE proc, ULONG flags)
 {
     NTSTATUS st = 0;
     if (!wr(out, sizeof *out, sizeof(void *), &st)) return st;
@@ -1351,7 +1351,7 @@ static WINAPI NTSTATUS tt_NtCreateProcessStateChange(HANDLE *out, DWORD access, 
 }
 
 static WINAPI NTSTATUS tt_NtChangeProcessState(HANDLE state_h, HANDLE proc, ULONG change_type,
-                                               void *ext_info, SIZE_T ext_len, ULONG64 flags)
+                                               void *ext_info, SIZE_T ext_len, ULONG flags)
 {
     NTSTATUS st = 0;
     if (ext_len && !rd(ext_info, ext_len, 1, &st)) return st;
@@ -1370,7 +1370,7 @@ static WINAPI NTSTATUS tt_NtChangeProcessState(HANDLE state_h, HANDLE proc, ULON
 }
 
 static WINAPI NTSTATUS tt_NtCreateThreadStateChange(HANDLE *out, DWORD access, const void *oa,
-                                                    HANDLE thr, ULONG64 flags)
+                                                    HANDLE thr, ULONG flags)
 {
     NTSTATUS st = 0;
     if (!wr(out, sizeof *out, sizeof(void *), &st)) return st;
@@ -1393,7 +1393,7 @@ static WINAPI NTSTATUS tt_NtCreateThreadStateChange(HANDLE *out, DWORD access, c
 }
 
 static WINAPI NTSTATUS tt_NtChangeThreadState(HANDLE state_h, HANDLE thr, ULONG change_type,
-                                              void *ext_info, SIZE_T ext_len, ULONG64 flags)
+                                              void *ext_info, SIZE_T ext_len, ULONG flags)
 {
     NTSTATUS st = 0;
     if (ext_len && !rd(ext_info, ext_len, 1, &st)) return st;
@@ -1411,17 +1411,20 @@ static WINAPI NTSTATUS tt_NtChangeThreadState(HANDLE state_h, HANDLE thr, ULONG 
     return ST_OK;
 }
 
-static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const void *oa)
+static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const void *oa, ULONG flags)
 {
     NTSTATUS st = 0;
     if (!wr(out, sizeof *out, sizeof(void *), &st)) return st;
     std::u16string name;
     if (!probe_opt_oa_name(oa, &name, &st)) return st;
+    if (flags != 0) return ST_INVALID_PARAMETER;
 
     pthread_mutex_lock(&g_cpu_part_mu);
+    g_cpu_parts.erase(std::remove_if(g_cpu_parts.begin(), g_cpu_parts.end(),
+        [](const CpuPartEntry &e) { return e.obj.expired(); }), g_cpu_parts.end());
     if (!name.empty()) {
         for (const auto &e : g_cpu_parts) {
-            if (e.name == name) {
+            if (e.name == name && !e.obj.expired()) {
                 pthread_mutex_unlock(&g_cpu_part_mu);
                 return ST_OBJECT_NAME_COLLISION;
             }
@@ -1458,9 +1461,11 @@ static WINAPI NTSTATUS tt_NtOpenCpuPartition(HANDLE *out, DWORD access, const vo
     if (name.empty()) return ST_INVALID_PARAMETER;
 
     pthread_mutex_lock(&g_cpu_part_mu);
+    g_cpu_parts.erase(std::remove_if(g_cpu_parts.begin(), g_cpu_parts.end(),
+        [](const CpuPartEntry &e) { return e.obj.expired(); }), g_cpu_parts.end());
     std::shared_ptr<CpuPartitionObj> found;
     for (const auto &e : g_cpu_parts) {
-        if (e.name == name) { found = e.obj; break; }
+        if (e.name == name) { found = e.obj.lock(); if (found) break; }
     }
     pthread_mutex_unlock(&g_cpu_part_mu);
     if (!found) return ST_OBJECT_PATH_NOT_FOUND;
@@ -1534,16 +1539,19 @@ static WINAPI NTSTATUS tt_NtQueryIoRingCapabilities(SIZE_T len, void *caps)
     return ST_OK;
 }
 
-static WINAPI NTSTATUS tt_NtCreateIoRing(HANDLE *out, ULONG ver, ULONG flags, ULONG sq_entries,
-                                         ULONG cq_entries, void *user_info)
+static WINAPI NTSTATUS tt_NtCreateIoRing(HANDLE *out, ULONG create_params_len, const void *create_params,
+                                         ULONG out_params_len, void *out_params)
 {
     NTSTATUS st = 0;
     if (!wr(out, sizeof *out, sizeof(void *), &st)) return st;
-    if (user_info && !wr(user_info, sizeof(ULONG) * 4, sizeof(ULONG), &st)) return st;
-    bool ok_ver = (ver >= 1u && ver <= 4u) || ver == 300u || ver == 400u;
-    if (!ok_ver || sq_entries == 0 || sq_entries > 0x10000u ||
-        cq_entries == 0 || cq_entries > 0x20000u)
-        return ST_INVALID_PARAMETER;
+    if (create_params_len && !rd(create_params, create_params_len, sizeof(ULONG), &st)) return st;
+    if (out_params_len && !wr(out_params, out_params_len, sizeof(ULONG), &st)) return st;
+    ULONG ver = 300u, flags = 0, sq_entries = 64u, cq_entries = 128u;
+    if (create_params && create_params_len >= sizeof(ULONG)) {
+        memcpy(&ver, create_params, sizeof ver);
+        bool ok_ver = (ver >= 1u && ver <= 4u) || ver == 300u || ver == 400u;
+        if (!ok_ver) return ST_INVALID_PARAMETER;
+    }
 
     auto *io = new (std::nothrow) IoRingObj();
     if (!io) return ST_NO_MEMORY;

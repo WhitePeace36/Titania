@@ -686,10 +686,10 @@ static WINAPI void *tt_SbSelectProcedure(ULONG sb_id, ULONG flags, void *ctx, UL
     return nullptr;
 }
 
-static WINAPI NTSTATUS tt_SbExecuteProcedure(void *proc, void *arg)
+static WINAPI NTSTATUS tt_SbExecuteProcedure(ULONG sig, ULONG p2, const void *table, ULONG idx, void *ctx)
 {
-    if (!proc) return ST_INVALID_PARAMETER;
-    (void)arg;
+    (void)sig; (void)p2; (void)idx; (void)ctx;
+    if (!table) return ST_INVALID_PARAMETER;
     return ST_SUCCESS;
 }
 

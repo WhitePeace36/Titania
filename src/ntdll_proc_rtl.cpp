@@ -1077,9 +1077,16 @@ static WINAPI BOOLEAN tt_RtlBarrierForDelete(void *bar, ULONG flags)
 
 static WINAPI BOOLEAN tt_RtlTryAcquirePebLock(void)
 {
-    PAPI(fn, "ntdll", RtlAcquirePebLock, WINAPI void (*RtlAcquirePebLock_t)(void));
-    if (fn) fn();
-    return TRUE;
+    /* Use PEB->FastPebLock (+0x38 on x64, +0x1C on i386) with non-blocking RtlTryEnterCriticalSection if set */
+    if (tt_peb) {
+        void *lock = nullptr;
+        memcpy(&lock, (const uint8_t *)tt_peb + (TT_64 ? 0x38 : 0x1C), sizeof lock);
+        if (lock) {
+            PAPI(fn, "ntdll", RtlTryEnterCriticalSection, WINAPI BOOLEAN (*RtlTryEnterCriticalSection_t)(void *));
+            if (fn) return fn(lock);
+        }
+    }
+    return FALSE;
 }
 
 static WINAPI HANDLE tt_RtlQueryCriticalSectionOwner(const void *cs)
@@ -1148,14 +1155,10 @@ static WINAPI BOOLEAN tt_RtlTlsSetValue(ULONG idx, void *val)
 
 /* ---- 3. WNF (11) ---- */
 
-static WINAPI NTSTATUS tt_RtlAllocateWnfSerializationGroup(ULONG *group)
+static WINAPI ULONG tt_RtlAllocateWnfSerializationGroup(void)
 {
-    NTSTATUS pst = 0;
-    if (!group) return ST_INVALID_PARAMETER;
-    if (!tt_probe_write_range(group, sizeof *group, &pst)) return pst;
     tt::ScopedLock l(g_wnf_mu);
-    *group = g_wnf_serial_group++;
-    return ST_SUCCESS;
+    return g_wnf_serial_group++;
 }
 
 static WINAPI BOOLEAN tt_RtlEqualWnfChangeStamps(ULONG a, ULONG b) { return a == b ? TRUE : FALSE; }
@@ -1189,53 +1192,37 @@ static WINAPI NTSTATUS tt_RtlTestAndPublishWnfStateData(ULONG64 state_name, cons
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlQueryWnfStateDataWithExplicitScope(ULONG64 *stamp_out, ULONG64 state_name,
-                                                                const void *type_id, const void *scope,
-                                                                void *buf, ULONG *buf_size)
+static WINAPI NTSTATUS tt_RtlQueryWnfStateDataWithExplicitScope(ULONG *stamp_out, ULONG64 state_name,
+                                                                void *cb, void *ctx, const void *type_id,
+                                                                const void *scope)
 {
-    (void)type_id; (void)scope;
+    (void)cb; (void)ctx; (void)type_id; (void)scope;
     NTSTATUS pst = 0;
-    if (!buf_size) return ST_INVALID_PARAMETER;
-    ULONG cap = 0;
-    if (!tt_probe_read_val(buf_size, &cap, &pst)) return pst;
-    if (!tt_probe_write_range(buf_size, sizeof *buf_size, &pst)) return pst;
-    if (stamp_out && !tt_probe_write_range(stamp_out, sizeof(ULONG), &pst)) return pst;
+    if (stamp_out && !tt_probe_write_range(stamp_out, sizeof *stamp_out, &pst)) return pst;
     tt::ScopedLock l(g_wnf_mu);
     auto it = g_wnf_store.find(state_name);
-    if (it == g_wnf_store.end()) {
-        if (stamp_out) *(ULONG *)stamp_out = 0;
-        *buf_size = 0;
-        return ST_SUCCESS;
-    }
-    if (stamp_out) *(ULONG *)stamp_out = it->second.change_stamp;
-    ULONG need = (ULONG)it->second.data.size();
-    *buf_size = need;
-    if (need > cap) return ST_BUFFER_TOO_SMALL_P;
-    if (need) {
-        if (!buf || !tt_probe_write_range(buf, need, &pst)) return pst ? pst : ST_INVALID_PARAMETER;
-        memcpy(buf, it->second.data.data(), need);
-    }
+    if (stamp_out) *stamp_out = (it != g_wnf_store.end()) ? it->second.change_stamp : 0u;
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlQueryWnfStateData(ULONG *stamp_out, ULONG64 state_name, const void *type_id,
-                                               const void *scope, void *buf, ULONG *buf_size)
+static WINAPI NTSTATUS tt_RtlQueryWnfStateData(ULONG *stamp_out, ULONG64 state_name, void *cb,
+                                               void *ctx, const void *type_id)
 {
-    return tt_RtlQueryWnfStateDataWithExplicitScope((ULONG64 *)stamp_out, state_name, type_id, scope, buf, buf_size);
+    return tt_RtlQueryWnfStateDataWithExplicitScope(stamp_out, state_name, cb, ctx, type_id, nullptr);
 }
 
-static WINAPI NTSTATUS tt_RtlQueryWnfMetaNotification(ULONG64 state_name, ULONG *flags)
+static WINAPI NTSTATUS tt_RtlQueryWnfMetaNotification(ULONG64 state_name, ULONG *flags, void *a3, void *a4)
 {
-    (void)state_name;
+    (void)state_name; (void)a3; (void)a4;
     if (flags) *flags = 0;
     return ST_SUCCESS;
 }
 
-static WINAPI NTSTATUS tt_RtlRegisterForWnfMetaNotification(ULONG64 state_name, ULONG flags, void *cb, void *ctx)
-{ (void)state_name; (void)flags; (void)cb; (void)ctx; return ST_SUCCESS; }
+static WINAPI NTSTATUS tt_RtlRegisterForWnfMetaNotification(ULONG64 state_name, ULONG flags, void *cb, void *ctx, void *a5)
+{ (void)state_name; (void)flags; (void)cb; (void)ctx; (void)a5; return ST_SUCCESS; }
 
-static WINAPI NTSTATUS tt_RtlWaitForWnfMetaNotification(ULONG64 state_name, ULONG flags, const int64_t *timeout)
-{ (void)state_name; (void)flags; (void)timeout; return ST_SUCCESS; }
+static WINAPI NTSTATUS tt_RtlWaitForWnfMetaNotification(ULONG64 state_name, ULONG flags, const int64_t *timeout, void *a4, void *a5)
+{ (void)state_name; (void)flags; (void)timeout; (void)a4; (void)a5; return ST_SUCCESS; }
 
 static WINAPI NTSTATUS tt_RtlUnsubscribeWnfNotificationWithCompletionCallback(void *sub, void *cb, void *ctx)
 { (void)sub; (void)cb; (void)ctx; return ST_SUCCESS; }
@@ -1422,12 +1409,12 @@ static WINAPI NTSTATUS tt_RtlCheckBootStatusIntegrity(HANDLE h, BOOLEAN *ok) { (
 static WINAPI NTSTATUS tt_RtlCheckSystemBootStatusIntegrity(BOOLEAN *ok) { if (ok) *ok = TRUE; return ST_SUCCESS; }
 static WINAPI NTSTATUS tt_RtlGetSystemBootStatus(ULONG item, void *buf, ULONG len, ULONG *ret)
 { (void)item; if (buf && len) memset(buf, 0, len); if (ret) *ret = len; return ST_SUCCESS; }
-static WINAPI NTSTATUS tt_RtlGetSystemBootStatusEx(ULONG item, void *buf, ULONG len, ULONG *ret)
-{ return tt_RtlGetSystemBootStatus(item, buf, len, ret); }
-static WINAPI NTSTATUS tt_RtlSetSystemBootStatus(ULONG item, const void *buf, ULONG len)
-{ (void)item; (void)buf; (void)len; return ST_SUCCESS; }
+static WINAPI NTSTATUS tt_RtlGetSystemBootStatusEx(ULONG item, void *buf, ULONG len)
+{ return tt_RtlGetSystemBootStatus(item, buf, len, nullptr); }
+static WINAPI NTSTATUS tt_RtlSetSystemBootStatus(ULONG item, const void *buf, ULONG len, ULONG *ret)
+{ (void)item; (void)buf; (void)len; if (ret) *ret = len; return ST_SUCCESS; }
 static WINAPI NTSTATUS tt_RtlSetSystemBootStatusEx(ULONG item, const void *buf, ULONG len)
-{ return tt_RtlSetSystemBootStatus(item, buf, len); }
+{ return tt_RtlSetSystemBootStatus(item, buf, len, nullptr); }
 static WINAPI NTSTATUS tt_RtlRestoreBootStatusDefaults(HANDLE h) { (void)h; return ST_SUCCESS; }
 static WINAPI NTSTATUS tt_RtlRestoreSystemBootStatusDefaults(void) { return ST_SUCCESS; }
 static WINAPI NTSTATUS tt_RtlCheckPortableOperatingSystem(BOOLEAN *is_portable)
@@ -1479,14 +1466,19 @@ static WINAPI NTSTATUS tt_RtlQueryProcessAvailableCpusCount(HANDLE proc, ULONG *
     if (seq) *seq = 1;
     return ST_SUCCESS;
 }
-static WINAPI NTSTATUS tt_RtlQueryProcessAvailableCpus(HANDLE proc, ULONG *buf, ULONG buf_len, ULONG *ret_len, ULONG64 *seq)
+static WINAPI NTSTATUS tt_RtlQueryProcessAvailableCpus(HANDLE proc, KAFFINITY_EX_ *aff, ULONG64 obs_seq, ULONG64 *seq)
 {
-    (void)proc;
-    ULONG n = online_cpu_count();
+    (void)proc; (void)obs_seq;
+    NTSTATUS pst = 0;
+    if (seq && !tt_probe_write_range(seq, sizeof *seq, &pst)) return pst;
     if (seq) *seq = 1;
-    if (ret_len) *ret_len = n;
-    if (!buf || buf_len < n) return ST_BUFFER_TOO_SMALL_P;
-    for (ULONG i = 0; i < n; i++) buf[i] = i;
+    if (!aff) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(aff, sizeof *aff, &pst)) return pst;
+    ULONG n = online_cpu_count();
+    ULONG_PTR mask = (n >= sizeof(ULONG_PTR) * 8) ? ~(ULONG_PTR)0 : (((ULONG_PTR)1 << n) - 1u);
+    aff->Count = 1;
+    if (aff->Size == 0) aff->Size = 1;
+    aff->Bitmap[0] = mask;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_RtlRegisterAvailableCpusChangeNotification(HANDLE proc, void *cb, void *ctx, void **reg)
@@ -1517,8 +1509,8 @@ static WINAPI BOOLEAN tt_RtlIsMultiSessionSku(void) { return FALSE; }
 static WINAPI BOOLEAN tt_RtlIsMultiUsersInSessionSku(void) { return FALSE; }
 static WINAPI BOOLEAN tt_RtlIsNonEmptyDirectoryReparsePointAllowed(const UNICODE_STRING *path) { (void)path; return TRUE; }
 static WINAPI BOOLEAN tt_RtlIsStateSeparationEnabled(void) { return FALSE; }
-static WINAPI NTSTATUS tt_RtlOsDeploymentState(ULONG flags, ULONG *state)
-{ (void)flags; if (!state) return ST_INVALID_PARAMETER; *state = 1 /* OS_DEPLOYMENT_STANDARD */; return ST_SUCCESS; }
+static WINAPI ULONG tt_RtlOsDeploymentState(ULONG flags)
+{ (void)flags; return 1u /* OS_DEPLOYMENT_STANDARD */; }
 
 static WINAPI NTSTATUS tt_RtlGetPersistedStateLocation(const WCHAR *src_id, const WCHAR *custom_val,
                                                        const WCHAR *def_path, ULONG type, WCHAR *out_buf,
@@ -1551,11 +1543,26 @@ static WINAPI NTSTATUS tt_RtlQueryModuleInformation(ULONG *info_len, ULONG size_
 static WINAPI NTSTATUS tt_RtlQueryRegistryValueWithFallback(HANDLE primary, HANDLE fallback, const UNICODE_STRING *name,
                                                              ULONG buf_len, ULONG *type, void *buf, ULONG *ret_len)
 {
+    NTSTATUS pst = 0;
     if (!name) return ST_INVALID_PARAMETER;
-    std::vector<uint8_t> kvi(12 + buf_len + 64);
+    if (type && !tt_probe_write_range(type, sizeof *type, &pst)) return pst;
+    if (ret_len && !tt_probe_write_range(ret_len, sizeof *ret_len, &pst)) return pst;
+    if (buf_len && buf && !tt_probe_write_range(buf, buf_len, &pst)) return pst;
+    std::u16string tmp_name;
+    if (!tt_probe_unicode_string(name, tmp_name, &pst)) return pst;
+    UNICODE_STRING local_name{};
+    local_name.Length = (USHORT)(tmp_name.size() * 2);
+    local_name.MaximumLength = (USHORT)((tmp_name.size() + 1) * 2);
+    local_name.Buffer = (WCHAR *)tmp_name.c_str();
+    size_t alloc_sz = 12u + (size_t)std::min<ULONG>(buf_len, 1u << 20) + 64u;
+    std::vector<uint8_t> kvi(alloc_sz);
     ULONG need = 0;
-    NTSTATUS st = primary ? tt_nt_query_value_key_internal(primary, name, 2, kvi.data(), (ULONG)kvi.size(), &need) : ST_NOT_FOUND_P;
-    if (st && fallback) st = tt_nt_query_value_key_internal(fallback, name, 2, kvi.data(), (ULONG)kvi.size(), &need);
+    NTSTATUS st = primary ? tt_nt_query_value_key_internal(primary, &local_name, 2, kvi.data(), (ULONG)kvi.size(), &need) : ST_NOT_FOUND_P;
+    if (st && fallback) st = tt_nt_query_value_key_internal(fallback, &local_name, 2, kvi.data(), (ULONG)kvi.size(), &need);
+    if (st == (NTSTATUS)0x80000005 || st == ST_BUFFER_TOO_SMALL_P) {
+        if (ret_len && need >= 12u) *ret_len = need - 12u;
+        return st;
+    }
     if (st) return st;
     ULONG vt = 0, dl = 0;
     memcpy(&vt, kvi.data() + 4, 4);
@@ -1563,14 +1570,14 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValueWithFallback(HANDLE primary, HAND
     if (type) *type = vt;
     if (ret_len) *ret_len = dl;
     if (!buf || buf_len < dl) return ST_BUFFER_TOO_SMALL_P;
-    if (dl) memcpy(buf, kvi.data() + 12, dl);
+    if (dl && 12u + dl <= kvi.size()) memcpy(buf, kvi.data() + 12, dl);
     return ST_SUCCESS;
 }
 
 static WINAPI NTSTATUS tt_RtlQueryResourcePolicy(ULONG flags, const void *guid, void *buf, ULONG len)
 { (void)flags; (void)guid; if (buf && len) memset(buf, 0, len); return ST_NOT_FOUND_P; }
-static WINAPI NTSTATUS tt_RtlQueryValidationRunlevel(const UNICODE_STRING *name, ULONG *level)
-{ (void)name; if (level) *level = 0; return ST_SUCCESS; }
+static WINAPI ULONG tt_RtlQueryValidationRunlevel(const UNICODE_STRING *name)
+{ (void)name; return 0; }
 static WINAPI NTSTATUS tt_RtlSwitchedVVI(void *ver_info, ULONG type_mask, ULONG64 cond_mask)
 {
     PAPI(fn, "ntdll", RtlVerifyVersionInfo, WINAPI NTSTATUS (*RtlVerifyVersionInfo_t)(void *, ULONG, ULONG64));
@@ -1603,30 +1610,22 @@ static WINAPI NTSTATUS tt_RtlCloneUserProcess(ULONG flags, void *proc_sd, void *
 { (void)flags; (void)proc_sd; (void)thr_sd; (void)dbg_port; (void)proc_info; return ST_NOT_SUPPORTED_P; }
 static WINAPI NTSTATUS tt_RtlCreateProcessReflection(HANDLE proc, ULONG flags, void *start, void *ctx, HANDLE ev, void *info)
 { (void)proc; (void)flags; (void)start; (void)ctx; (void)ev; (void)info; return ST_NOT_SUPPORTED_P; }
-static WINAPI NTSTATUS tt_RtlCreateUserProcessEx(const UNICODE_STRING *img, void *params, void *proc_sd, void *thr_sd,
-                                                 HANDLE parent, ULONG flags, void *info)
+static WINAPI NTSTATUS tt_RtlCreateUserProcessEx(const UNICODE_STRING *img, void *params, void *proc_sd,
+                                                 void *thr_sd, void *info)
 {
-    (void)flags;
     PAPI(fn, "ntdll", RtlCreateUserProcess,
          WINAPI NTSTATUS (*RtlCreateUserProcess_t)(const UNICODE_STRING *, ULONG, void *, void *, void *, HANDLE, BOOLEAN, HANDLE, HANDLE, void *));
-    return fn ? fn(img, 0x40, params, proc_sd, thr_sd, parent, FALSE, nullptr, nullptr, info) : ST_NOT_SUPPORTED_P;
+    return fn ? fn(img, 0x40, params, proc_sd, thr_sd, nullptr, FALSE, nullptr, nullptr, info) : ST_NOT_SUPPORTED_P;
 }
 
-static WINAPI NTSTATUS tt_RtlCreateProcessParametersWithTemplate(void **out, const UNICODE_STRING *img,
-                                                                 const UNICODE_STRING *dll_path,
-                                                                 const UNICODE_STRING *cur_dir,
-                                                                 const UNICODE_STRING *cmd_line, void *env,
-                                                                 const UNICODE_STRING *title,
-                                                                 const UNICODE_STRING *desktop,
-                                                                 const UNICODE_STRING *shell,
-                                                                 const UNICODE_STRING *rt_data, ULONG flags)
+static WINAPI NTSTATUS tt_RtlCreateProcessParametersWithTemplate(void **out, const void *tmpl, ULONG flags)
 {
-    PAPI(fn, "ntdll", RtlCreateProcessParametersEx,
-         WINAPI NTSTATUS (*RtlCreateProcessParametersEx_t)(void **, const UNICODE_STRING *, const UNICODE_STRING *,
-                                                           const UNICODE_STRING *, const UNICODE_STRING *, void *,
-                                                           const UNICODE_STRING *, const UNICODE_STRING *,
-                                                           const UNICODE_STRING *, const UNICODE_STRING *, ULONG));
-    return fn ? fn(out, img, dll_path, cur_dir, cmd_line, env, title, desktop, shell, rt_data, flags) : ST_NOT_SUPPORTED_P;
+    (void)tmpl; (void)flags;
+    NTSTATUS pst = 0;
+    if (!out) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(out, sizeof *out, &pst)) return pst;
+    *out = nullptr;
+    return ST_NOT_SUPPORTED_P;
 }
 
 static WINAPI NTSTATUS tt_RtlCreateEnvironmentEx(void *src_env, void **out_env, ULONG flags)
@@ -1718,10 +1717,25 @@ static WINAPI NTSTATUS tt_RtlUnlockModuleSection(void *addr) { return addr ? ST_
 static WINAPI NTSTATUS tt_RtlSetProxiedProcessId(ULONG pid)
 { tt::ScopedLock l(g_proc_rtl_ext_mu); g_proxied_pid = pid; return ST_SUCCESS; }
 static WINAPI void tt_RtlSetThreadSubProcessTag(void *tag) { g_thr_subproc_tag = tag; }
-static WINAPI NTSTATUS tt_RtlGetThreadWorkOnBehalfTicket(ULONG64 *ticket)
-{ if (!ticket) return ST_INVALID_PARAMETER; *ticket = g_thr_wob_ticket; return ST_SUCCESS; }
-static WINAPI NTSTATUS tt_RtlSetThreadWorkOnBehalfTicket(ULONG64 ticket)
-{ g_thr_wob_ticket = ticket; return ST_SUCCESS; }
+static WINAPI NTSTATUS tt_RtlGetThreadWorkOnBehalfTicket(ULONG64 *ticket, ULONG *flags)
+{
+    NTSTATUS pst = 0;
+    if (!ticket) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(ticket, sizeof *ticket, &pst)) return pst;
+    if (flags && !tt_probe_write_range(flags, sizeof *flags, &pst)) return pst;
+    *ticket = g_thr_wob_ticket;
+    if (flags) *flags = 0;
+    return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_RtlSetThreadWorkOnBehalfTicket(const ULONG64 *ticket)
+{
+    NTSTATUS pst = 0;
+    if (!ticket) return ST_INVALID_PARAMETER;
+    ULONG64 v = 0;
+    if (!tt_probe_read_val(ticket, &v, &pst)) return pst;
+    g_thr_wob_ticket = v;
+    return ST_SUCCESS;
+}
 static WINAPI NTSTATUS tt_RtlClearThreadWorkOnBehalfTicket(void)
 { g_thr_wob_ticket = 0; return ST_SUCCESS; }
 
@@ -1730,21 +1744,21 @@ static WINAPI NTSTATUS tt_RtlConnectToSm(const UNICODE_STRING *port_name, HANDLE
 static WINAPI NTSTATUS tt_RtlSendMsgToSm(HANDLE port, void *msg) { (void)port; (void)msg; return ST_NOT_SUPPORTED_P; }
 static WINAPI NTSTATUS tt_RtlRegisterThreadWithCsrss(void) { return ST_SUCCESS; }
 
-static WINAPI NTSTATUS tt_RtlConstructCrossVmEventPath(const void *guid, UNICODE_STRING *out)
-{ (void)guid; (void)out; return ST_NOT_SUPPORTED_P; }
-static WINAPI NTSTATUS tt_RtlConstructCrossVmMutexPath(const void *guid, UNICODE_STRING *out)
-{ (void)guid; (void)out; return ST_NOT_SUPPORTED_P; }
+static WINAPI NTSTATUS tt_RtlConstructCrossVmEventPath(const void *guid, const void *vm_id, UNICODE_STRING *out)
+{ (void)guid; (void)vm_id; (void)out; return ST_NOT_SUPPORTED_P; }
+static WINAPI NTSTATUS tt_RtlConstructCrossVmMutexPath(const void *guid, const void *vm_id, UNICODE_STRING *out)
+{ (void)guid; (void)vm_id; (void)out; return ST_NOT_SUPPORTED_P; }
 static WINAPI NTSTATUS tt_RtlRaiseCustomSystemEventTrigger(const void *config)
 { return config ? ST_SUCCESS : ST_INVALID_PARAMETER; }
 static WINAPI void tt_RtlLogUnexpectedCodepath(void *ctx) { (void)ctx; }
 static WINAPI NTSTATUS tt_RtlReportException(const void *ex_rec, const void *ctx, ULONG flags)
 { (void)ex_rec; (void)ctx; (void)flags; return ST_SUCCESS; }
-static WINAPI NTSTATUS tt_RtlReportExceptionEx(const void *ex_rec, const void *ctx, ULONG flags, ULONG64 *id)
-{ (void)ex_rec; (void)ctx; (void)flags; if (id) *id = 0; return ST_SUCCESS; }
+static WINAPI NTSTATUS tt_RtlReportExceptionEx(const void *ex_rec, const void *ctx, ULONG flags, ULONG64 *id, void *a5)
+{ (void)ex_rec; (void)ctx; (void)flags; (void)a5; if (id) *id = 0; return ST_SUCCESS; }
 static WINAPI NTSTATUS tt_RtlReportSilentProcessExit(HANDLE proc, NTSTATUS exit_status)
 { (void)proc; (void)exit_status; return ST_SUCCESS; }
-static WINAPI NTSTATUS tt_RtlReportSqmEscalation(ULONG id, ULONG flags, const void *data)
-{ (void)id; (void)flags; (void)data; return ST_SUCCESS; }
+static WINAPI NTSTATUS tt_RtlReportSqmEscalation(ULONG id, ULONG flags, const void *data, void *a4, void *a5, void *a6)
+{ (void)id; (void)flags; (void)data; (void)a4; (void)a5; (void)a6; return ST_SUCCESS; }
 static WINAPI NTSTATUS tt_RtlWerpReportException(ULONG pid, HANDLE mem_h, ULONG flags, HANDLE *ev)
 { (void)pid; (void)mem_h; (void)flags; if (ev) *ev = nullptr; return ST_SUCCESS; }
 static WINAPI LONG tt_RtlKnownExceptionFilter(void *ep) { (void)ep; return 0 /* EXCEPTION_CONTINUE_SEARCH */; }
@@ -1790,16 +1804,16 @@ static WINAPI void tt_RtlEnclaveCallDispatch(void) {}
 static WINAPI void tt_RtlEnclaveCallDispatchReturn(void) {}
 static WINAPI BOOLEAN tt_RtlIsEnclaveFeaturePresent(ULONG feat) { (void)feat; return FALSE; }
 
-static WINAPI NTSTATUS tt_RtlWow64CallFunction64(ULONG64 fn, ULONG flags, ULONG ctx_len, ULONG64 a1, ULONG64 a2, ULONG64 a3)
+static WINAPI NTSTATUS tt_RtlWow64CallFunction64(ULONG64 fn, ULONG flags, ULONG ctx_len, ULONG64 *a1, ULONG64 *a2, ULONG64 *a3)
 { (void)fn; (void)flags; (void)ctx_len; (void)a1; (void)a2; (void)a3; return ST_NOT_SUPPORTED_P; }
-static WINAPI NTSTATUS tt_RtlWow64ChangeProcessState(HANDLE st_h, HANDLE proc, ULONG type, void *ext, SIZE_T ext_len, ULONG64 flags)
+static WINAPI NTSTATUS tt_RtlWow64ChangeProcessState(HANDLE st_h, HANDLE proc, ULONG type, void *ext, SIZE_T ext_len, ULONG flags)
 {
-    PAPI(fn, "ntdll", NtChangeProcessState, WINAPI NTSTATUS (*NtChangeProcessState_t)(HANDLE, HANDLE, ULONG, void *, SIZE_T, ULONG64));
+    PAPI(fn, "ntdll", NtChangeProcessState, WINAPI NTSTATUS (*NtChangeProcessState_t)(HANDLE, HANDLE, ULONG, void *, SIZE_T, ULONG));
     return fn ? fn(st_h, proc, type, ext, ext_len, flags) : ST_NOT_SUPPORTED_P;
 }
-static WINAPI NTSTATUS tt_RtlWow64ChangeThreadState(HANDLE st_h, HANDLE thr, ULONG type, void *ext, SIZE_T ext_len, ULONG64 flags)
+static WINAPI NTSTATUS tt_RtlWow64ChangeThreadState(HANDLE st_h, HANDLE thr, ULONG type, void *ext, SIZE_T ext_len, ULONG flags)
 {
-    PAPI(fn, "ntdll", NtChangeThreadState, WINAPI NTSTATUS (*NtChangeThreadState_t)(HANDLE, HANDLE, ULONG, void *, SIZE_T, ULONG64));
+    PAPI(fn, "ntdll", NtChangeThreadState, WINAPI NTSTATUS (*NtChangeThreadState_t)(HANDLE, HANDLE, ULONG, void *, SIZE_T, ULONG));
     return fn ? fn(st_h, thr, type, ext, ext_len, flags) : ST_NOT_SUPPORTED_P;
 }
 static WINAPI NTSTATUS tt_RtlWow64GetCpuAreaEnabledFeatures(const void *area, ULONG64 *feats)

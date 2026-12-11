@@ -671,11 +671,13 @@ static CDECL NTSTATUS_S tt_RtlInitializeSidEx(void *sid, const BYTE *auth, BYTE 
     return ST_OK;
 }
 
-static CDECL NTSTATUS_S tt_RtlAllocateAndInitializeSidEx(const BYTE *auth, BYTE sub_count, void **out_sid, ...)
+static WINAPI NTSTATUS_S tt_RtlAllocateAndInitializeSidEx(const BYTE *auth, BYTE sub_count,
+                                                            const DWORD *sub_auths, void **out_sid)
 {
     NTSTATUS pst = 0;
-    if (!auth || !out_sid || sub_count > 15) return ST_INVALID_PARAMETER;
+    if (!auth || !out_sid || sub_count > 15 || (sub_count && !sub_auths)) return ST_INVALID_PARAMETER;
     if (!tt_probe_read_range(auth, 6, &pst)) return (NTSTATUS_S)pst;
+    if (sub_count && !tt_probe_read_range(sub_auths, (size_t)sub_count * 4u, &pst)) return (NTSTATUS_S)pst;
     if (!tt_probe_write_range(out_sid, sizeof *out_sid, &pst)) return (NTSTATUS_S)pst;
     *out_sid = nullptr;
     size_t need = 8u + (size_t)sub_count * 4u;
@@ -684,15 +686,7 @@ static CDECL NTSTATUS_S tt_RtlAllocateAndInitializeSidEx(const BYTE *auth, BYTE 
     b[0] = 1;
     b[1] = sub_count;
     memcpy(b + 2, auth, 6);
-    tt_va_list ap;
-    tt_va_start(ap, out_sid);
-    for (BYTE i = 0; i < sub_count; i++) {
-        ULONG_PTR slot = 0;
-        memcpy(&slot, (const uint8_t *)ap + (size_t)i * sizeof(void *), sizeof slot);
-        DWORD sub = (DWORD)slot;
-        memcpy(b + 8 + (size_t)i * 4, &sub, 4);
-    }
-    tt_va_end(ap);
+    if (sub_count) memcpy(b + 8, sub_auths, (size_t)sub_count * 4u);
     *out_sid = b;
     return ST_OK;
 }
@@ -943,9 +937,10 @@ static WINAPI const SID_ATTR_SEC_ *tt_RtlSidHashLookup(const SID_HASH_ *hash, co
 }
 
 static WINAPI NTSTATUS_S tt_RtlAddAccessFilterAce(ACL_ *acl, ULONG ace_rev, ULONG ace_flags,
-                                                  DWORD mask, const void *sid, const void *cond, ULONG cond_len)
+                                                  const void *sid, BYTE ace_type, DWORD mask,
+                                                  const void *cond, ULONG cond_len)
 {
-    return append_typed_ace(acl, ace_rev, ace_flags, mask, sid, 0x15 /* SYSTEM_ACCESS_FILTER_ACE_TYPE */, cond, cond_len);
+    return append_typed_ace(acl, ace_rev, ace_flags, mask, sid, ace_type ? ace_type : 0x15, cond, cond_len);
 }
 
 static WINAPI NTSTATUS_S tt_RtlAddResourceAttributeAce(ACL_ *acl, ULONG ace_rev, ULONG ace_flags,
@@ -1355,8 +1350,9 @@ static WINAPI NTSTATUS_S tt_RtlpConvertAbsoluteToRelativeSecurityAttribute(const
 }
 
 static WINAPI NTSTATUS_S tt_RtlpConvertRelativeToAbsoluteSecurityAttribute(const void *rel_attr, void *abs_buf,
-                                                                          ULONG *abs_len)
+                                                                          ULONG *abs_len, ULONG flags)
 {
+    (void)flags;
     NTSTATUS pst = 0;
     if (!rel_attr || !abs_len) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(abs_len, sizeof *abs_len, &pst)) return (NTSTATUS_S)pst;

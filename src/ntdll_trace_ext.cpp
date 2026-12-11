@@ -785,17 +785,22 @@ static WINAPI ULONG tt_EtwWriteUMSecurityEvent(const void *desc, USHORT prop, UL
 
 static WINAPI NTSTATUS tt_EtwRegisterSecurityProvider(void) { return ST_SUCCESS; }
 
+struct EVENT_INSTANCE_INFO_T_ {
+    HANDLE RegHandle;
+    ULONG InstanceId;
+};
+
 static WINAPI ULONG tt_EtwCreateTraceInstanceId(HANDLE reg_h, void *inst_info)
 {
     NTSTATUS pst = 0;
-    if (!inst_info || !tt_probe_write_range(inst_info, sizeof(HANDLE) + 16, &pst)) return 87;
+    if (!inst_info || !tt_probe_write_range(inst_info, sizeof(EVENT_INSTANCE_INFO_T_), &pst)) return 87;
     pthread_mutex_lock(&g_etw_mu);
-    ULONG64 seq = g_etw_next_inst++;
+    ULONG seq = (ULONG)(g_etw_next_inst++);
     pthread_mutex_unlock(&g_etw_mu);
-    uint8_t out[sizeof(HANDLE) + 16] = {};
-    memcpy(out, &reg_h, sizeof reg_h);
-    memcpy(out + sizeof(HANDLE), &seq, sizeof seq);
-    memcpy(inst_info, out, sizeof out);
+    EVENT_INSTANCE_INFO_T_ out{};
+    out.RegHandle = reg_h;
+    out.InstanceId = seq;
+    memcpy(inst_info, &out, sizeof out);
     return 0;
 }
 
@@ -805,7 +810,8 @@ static WINAPI ULONG tt_EtwTraceEventInstance(ULONG64 trace_h, const void *ev_hdr
     (void)trace_h; (void)parent_info;
     NTSTATUS pst = 0;
     if (!ev_hdr || !inst_info) return 87;
-    if (!tt_probe_read_range(ev_hdr, 8, &pst) || !tt_probe_read_range(inst_info, 16, &pst)) return 87;
+    if (!tt_probe_read_range(ev_hdr, 8, &pst) ||
+        !tt_probe_read_range(inst_info, sizeof(EVENT_INSTANCE_INFO_T_), &pst)) return 87;
     return 0;
 }
 
@@ -919,17 +925,19 @@ static WINAPI NTSTATUS tt_EtwpGetCpuSpeed(ULONG *drive_num, ULONG *speed_mhz)
 
 static WINAPI ULONG tt_EvtIntReportEventAndSourceAsync(ULONG64 handle, const void *src, ULONG flags,
                                                        ULONG level, ULONG64 keyword, ULONG event_id,
-                                                       ULONG param_count, const void *params)
+                                                       ULONG param_count, const void *params, const void *extra)
 {
-    (void)handle; (void)src; (void)flags; (void)level; (void)keyword; (void)event_id; (void)param_count; (void)params;
+    (void)handle; (void)src; (void)flags; (void)level; (void)keyword; (void)event_id;
+    (void)param_count; (void)params; (void)extra;
     return 0;
 }
 
 static WINAPI ULONG tt_EvtIntReportAuthzEventAndSourceAsync(ULONG64 handle, const void *src, ULONG flags,
                                                             ULONG level, ULONG64 keyword, ULONG event_id,
-                                                            ULONG param_count, const void *params)
+                                                            ULONG param_count, const void *params, const void *extra)
 {
-    (void)handle; (void)src; (void)flags; (void)level; (void)keyword; (void)event_id; (void)param_count; (void)params;
+    (void)handle; (void)src; (void)flags; (void)level; (void)keyword; (void)event_id;
+    (void)param_count; (void)params; (void)extra;
     return 0;
 }
 
@@ -1223,7 +1231,7 @@ static WINAPI NTSTATUS tt_TpCallbackSendAlpcMessageOnCompletion(void *inst, HAND
 static WINAPI NTSTATUS tt_TpCallbackSendPendingAlpcMessage(void *inst) { (void)inst; return ST_SUCCESS; }
 static WINAPI void *tt_TpCaptureCaller(ULONG type) { (void)type; return __builtin_return_address(0); }
 static WINAPI void tt_TpCheckTerminateWorker(HANDLE thr) { (void)thr; }
-static WINAPI void tt_TpDbgDumpHeapUsage(void *ctx, ULONG flags) { (void)ctx; (void)flags; }
+static WINAPI void tt_TpDbgDumpHeapUsage(void *ctx, ULONG flags, void *reserved) { (void)ctx; (void)flags; (void)reserved; }
 static WINAPI void tt_TpDbgSetLogRoutine(void *fn)
 {
     pthread_mutex_lock(&g_tp_ext_mu);
@@ -1265,13 +1273,16 @@ static WINAPI NTSTATUS tt_TpSetPoolThreadCpuSets(void *pool, const ULONG *cpu_se
         return pst ? pst : ST_INVALID_PARAMETER;
     return ST_SUCCESS;
 }
-static WINAPI void tt_TpSetPoolWorkerThreadIdleTimeout(void *pool, const int64_t *timeout) { (void)pool; (void)timeout; }
+static WINAPI void tt_TpSetPoolWorkerThreadIdleTimeout(void *pool, ULONG64 timeout) { (void)pool; (void)timeout; }
 static WINAPI ULONG tt_TpTimerOutstandingCallbackCount(void *timer) { (void)timer; return 0; }
 static WINAPI void tt_TpTrimPools(void) {}
-static WINAPI NTSTATUS tt_TpWorkOnBehalfSetTicket(void *inst, ULONG64 ticket)
+static WINAPI NTSTATUS tt_TpWorkOnBehalfSetTicket(const ULONG64 *ticket)
 {
-    (void)inst;
-    g_tp_wob_ticket = ticket;
+    NTSTATUS pst = 0;
+    if (!ticket) return ST_INVALID_PARAMETER;
+    ULONG64 v = 0;
+    if (!tt_probe_read_val(ticket, &v, &pst)) return pst;
+    g_tp_wob_ticket = v;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_TpWorkOnBehalfClearTicket(void *inst)
