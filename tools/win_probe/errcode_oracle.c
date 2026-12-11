@@ -21,6 +21,7 @@
 #include <string.h>
 #ifdef _MSC_VER
 #include <intrin.h>
+#include <malloc.h>
 #else
 #include <setjmp.h>
 #if defined(__GNUC__) && !defined(__clang__)
@@ -124,11 +125,13 @@ static void emit_ok(const char *id, uint64_t ret, DWORD gle, const char *extra)
         printf("%s\tOK\t0x%llx\tUNCHANGED\t%s\n", id, (unsigned long long)ret, extra ? extra : "");
     else
         printf("%s\tOK\t0x%llx\t0x%lx\t%s\n", id, (unsigned long long)ret, (unsigned long)gle, extra ? extra : "");
+    fflush(stdout);
 }
 
 static void emit_exc(const char *id, DWORD code)
 {
     printf("%s\tEXC\t0x%lx\t-\t\n", id, (unsigned long)code);
+    fflush(stdout);
 }
 
 #ifdef _MSC_VER
@@ -16370,6 +16373,11 @@ typedef struct {
 } p9_stkoflw_res_t;
 
 static volatile int g_p9_sink = 0;
+#ifdef _MSC_VER
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
 static void p9_burn_stack(int depth)
 {
     volatile char buf[4096];
@@ -16396,9 +16404,6 @@ static LONG CALLBACK p9_stk_veh(EXCEPTION_POINTERS *ep)
 
 static DWORD WINAPI p9_stkoflw_worker(LPVOID param)
 {
-    typedef int (__cdecl *fn_resetstkoflw)(void);
-    fn_resetstkoflw pReset = (fn_resetstkoflw)gpa("ucrtbase.dll", "_resetstkoflw");
-    if (!pReset) pReset = (fn_resetstkoflw)gpa("msvcrt.dll", "_resetstkoflw");
     p9_stkoflw_res_t *r = (p9_stkoflw_res_t *)param;
 #ifdef _MSC_VER
     __try {
@@ -16406,18 +16411,21 @@ static DWORD WINAPI p9_stkoflw_worker(LPVOID param)
     } __except (GetExceptionCode() == EXCEPTION_STACK_OVERFLOW ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
         r->first_exc = GetExceptionCode();
     }
-    if (r->first_exc == EXCEPTION_STACK_OVERFLOW && pReset) {
-        r->reset_ok = pReset() ? 1 : 0;
+    if (r->first_exc == EXCEPTION_STACK_OVERFLOW) {
+        r->reset_ok = _resetstkoflw() ? 1 : 0;
         if (r->reset_ok) {
             __try {
                 p9_burn_stack(0);
             } __except (GetExceptionCode() == EXCEPTION_STACK_OVERFLOW ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
                 r->second_exc = GetExceptionCode();
             }
-            if (r->second_exc == EXCEPTION_STACK_OVERFLOW) pReset();
+            if (r->second_exc == EXCEPTION_STACK_OVERFLOW) _resetstkoflw();
         }
     }
 #else
+    typedef int (__cdecl *fn_resetstkoflw)(void);
+    fn_resetstkoflw pReset = (fn_resetstkoflw)gpa("ucrtbase.dll", "_resetstkoflw");
+    if (!pReset) pReset = (fn_resetstkoflw)gpa("msvcrt.dll", "_resetstkoflw");
     g_p9_stk_tid = GetCurrentThreadId();
     g_p9_stk_code = 0;
     PVOID vh = AddVectoredExceptionHandler(1, p9_stk_veh);
@@ -16885,8 +16893,8 @@ static void probe_pass9_com_seh(void)
                 ULONG d1 = 0, d2 = 0; PVOID c1 = NULL, c2 = NULL;
                 NTSTATUS s1 = pLdrLock(0, &d1, &c1);
                 NTSTATUS s2 = pLdrLock(2 /* TRY_ONLY */, &d2, &c2);
-                NTSTATUS u2 = (s2 == 0) ? pLdrUnlock(0, c2) : s2;
-                NTSTATUS u1 = (s1 == 0) ? pLdrUnlock(0, c1) : s1;
+                NTSTATUS u2 = (s2 == 0 && d2 == 1) ? pLdrUnlock(0, c2) : s2;
+                NTSTATUS u1 = (s1 == 0 && d1 == 1) ? pLdrUnlock(0, c1) : s1;
                 _ret = (uint32_t)(s1 | s2 | u2 | u1);
                 snprintf(_extra, sizeof(_extra), "d1=%lu d2=%lu", (unsigned long)d1, (unsigned long)d2);
             PROBE_END();
