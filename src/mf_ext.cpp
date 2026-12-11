@@ -2927,16 +2927,16 @@ static WINAPI HRESULT tt_MFIsLocallyRegisteredSchemeHandler(const WCHAR *scheme,
     return scheme ? S_OK : E_POINTER;
 }
 
-static WINAPI HRESULT tt_MFGetSupportedMimeTypes(void *pv)
+static WINAPI HRESULT tt_MFGetSupportedMimeTypes(PROPVARIANT *pv)
 {
-    if (!pv || !tt_mem_writable(pv, 16)) return E_POINTER;
-    memset(pv, 0, 16);
+    if (!pv || !tt_mem_writable(pv, sizeof *pv)) return E_POINTER;
+    memset(pv, 0, sizeof *pv);
     return S_OK;
 }
-static WINAPI HRESULT tt_MFGetSupportedSchemes(void *pv)
+static WINAPI HRESULT tt_MFGetSupportedSchemes(PROPVARIANT *pv)
 {
-    if (!pv || !tt_mem_writable(pv, 16)) return E_POINTER;
-    memset(pv, 0, 16);
+    if (!pv || !tt_mem_writable(pv, sizeof *pv)) return E_POINTER;
+    memset(pv, 0, sizeof *pv);
     return S_OK;
 }
 

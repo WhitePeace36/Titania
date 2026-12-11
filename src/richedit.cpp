@@ -4892,7 +4892,7 @@ static const GUID exp_IID_IRicheditUiaOverrides =
 static const GUID exp_IID_IRicheditUiaNotificationOverrides =
     { 0xA2A89F34u, 0x41D8u, 0x4F90u, { 0xAB, 0xCE, 0x26, 0x1A, 0x55, 0x5C, 0x54, 0x1A } };
 static const GUID exp_IID_IRicheditWindowlessAccessibility =
-    { 0xC9E4C5E7u, 0x56C6u, 0x409Cu, { 0x83, 0x53, 0x0D, 0x7F, 0x42, 0x6B, 0x74, 0xE4 } };
+    { 0x983E572Du, 0x20CDu, 0x460Bu, { 0x91, 0x04, 0x83, 0x11, 0x15, 0x92, 0xDD, 0x10 } };
 
 static bool g_re_disable_oleinit_check = false;
 static void *g_re_custom_textout = nullptr;
@@ -4923,7 +4923,7 @@ static WINAPI LONG tt_SetTextServicesDpiCalculationOverride(DWORD mode)
 { g_re_dpi_override = mode; return 0; }
 
 /* Unicode Mathematical Alphanumeric Symbols mapping (U+1D400..U+1D7FF) */
-static WINAPI DWORD tt_GetMathAlphanumericCode(DWORD ch, DWORD style)
+static WINAPI DWORD tt_GetMathAlphanumeric(DWORD ch, DWORD style)
 {
     if (ch >= 'A' && ch <= 'Z') {
         DWORD base = (style == 1) ? 0x1D400u : (style == 2 ? 0x1D434u : (style == 3 ? 0x1D468u : 0u));
@@ -4936,9 +4936,25 @@ static WINAPI DWORD tt_GetMathAlphanumericCode(DWORD ch, DWORD style)
     }
     return ch;
 }
-static WINAPI DWORD tt_GetMathAlphanumeric(DWORD ch, DWORD style) { return tt_GetMathAlphanumericCode(ch, style); }
-static WINAPI LONG tt_MathBuildUp(void *range, DWORD flags) { (void)flags; return range ? 0 : (LONG)0x80070057; }
-static WINAPI LONG tt_MathBuildDown(void *range, DWORD flags) { (void)flags; return range ? 0 : (LONG)0x80070057; }
+static WINAPI DWORD tt_GetMathAlphanumericCode(DWORD ch_trail, WCHAR *pch)
+{
+    WCHAR out = 0;
+    DWORD code = 0;
+    DWORD cp = (ch_trail >= 0xDC00u && ch_trail <= 0xDFFFu) ? (0x1D400u + (ch_trail - 0xDC00u)) : ch_trail;
+    if (cp >= 0x1D400u && cp < 0x1D41Au) { out = (WCHAR)('A' + (cp - 0x1D400u)); code = 1; }
+    else if (cp >= 0x1D41Au && cp < 0x1D434u) { out = (WCHAR)('a' + (cp - 0x1D41Au)); code = 1; }
+    else if (cp >= 0x1D434u && cp < 0x1D44Eu) { out = (WCHAR)('A' + (cp - 0x1D434u)); code = 2; }
+    else if (cp >= 0x1D44Eu && cp < 0x1D468u) { out = (WCHAR)('a' + (cp - 0x1D44Eu)); code = 2; }
+    else if (cp >= 0x1D468u && cp < 0x1D482u) { out = (WCHAR)('A' + (cp - 0x1D468u)); code = 3; }
+    else if (cp >= 0x1D482u && cp < 0x1D49Cu) { out = (WCHAR)('a' + (cp - 0x1D482u)); code = 3; }
+    else if (cp >= 0x1D7CEu && cp <= 0x1D7D7u) { out = (WCHAR)('0' + (cp - 0x1D7CEu)); code = 1; }
+    if (pch && tt_mem_writable(pch, sizeof *pch)) *pch = out;
+    return code;
+}
+static WINAPI LONG tt_MathBuildUp(void *range, void *strs, LONG flags)
+{ (void)strs; (void)flags; return range ? 0 : (LONG)0x80070057; }
+static WINAPI LONG tt_MathBuildDown(void *range, void *strs, LONG flags)
+{ (void)strs; (void)flags; return range ? 0 : (LONG)0x80070057; }
 static WINAPI LONG tt_MathTranslate(void *range, DWORD flags) { (void)flags; return range ? 0 : (LONG)0x80070057; }
 
 TT_EXPORTS("riched20", riched20,

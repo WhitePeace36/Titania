@@ -42,6 +42,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 #define ERROR_BUFFER_TOO_SMALL 603
@@ -2181,36 +2182,66 @@ struct RasPbNode {
     std::u16string name;
     std::u16string phone;
 };
-} // namespace
+std::mutex g_ras_nodes_mu;
+std::unordered_map<void *, DWORD> g_ras_nodes;
 
-static WINAPI void *tt_CreateEntryNode(BOOL fEmpty)
+void *ras_node_alloc(DWORD kind, DWORD type)
 {
-    auto *n = new (std::nothrow) RasPbNode{ 1, fEmpty ? 0u : 1u, {}, {} };
+    auto *n = new (std::nothrow) RasPbNode{ kind, type, {}, {} };
+    if (!n) return nullptr;
+    std::lock_guard<std::mutex> g(g_ras_nodes_mu);
+    g_ras_nodes[n] = kind;
     return n;
 }
-static WINAPI void tt_DestroyEntryNode(void *node) { delete (RasPbNode *)node; }
-static WINAPI void *tt_DuplicateEntryNode(void *node)
+void ras_node_free(void *node, DWORD kind)
+{
+    if (!node) return;
+    RasPbNode *victim = nullptr;
+    {
+        std::lock_guard<std::mutex> g(g_ras_nodes_mu);
+        auto it = g_ras_nodes.find(node);
+        if (it == g_ras_nodes.end() || it->second != kind) return;
+        victim = (RasPbNode *)node;
+        g_ras_nodes.erase(it);
+    }
+    delete victim;
+}
+void *ras_node_dup(void *node, DWORD kind)
 {
     if (!node) return nullptr;
-    auto *src = (RasPbNode *)node;
-    return new (std::nothrow) RasPbNode(*src);
+    RasPbNode copy;
+    {
+        std::lock_guard<std::mutex> g(g_ras_nodes_mu);
+        auto it = g_ras_nodes.find(node);
+        if (it == g_ras_nodes.end() || it->second != kind) return nullptr;
+        copy = *(const RasPbNode *)node;
+    }
+    auto *n = new (std::nothrow) RasPbNode(std::move(copy));
+    if (!n) return nullptr;
+    std::lock_guard<std::mutex> g(g_ras_nodes_mu);
+    g_ras_nodes[n] = kind;
+    return n;
 }
-static WINAPI void *tt_CreateLinkNode(void) { return new (std::nothrow) RasPbNode{ 2, 0, {}, {} }; }
-static WINAPI void tt_DestroyLinkNode(void *node) { delete (RasPbNode *)node; }
-static WINAPI void *tt_CreatePhoneNode(void) { return new (std::nothrow) RasPbNode{ 3, 0, {}, {} }; }
-static WINAPI void tt_DestroyPhoneNode(void *node) { delete (RasPbNode *)node; }
-static WINAPI void *tt_DuplicatePhoneNode(void *node)
-{
-    if (!node) return nullptr;
-    return new (std::nothrow) RasPbNode(*(RasPbNode *)node);
-}
-static WINAPI void *tt_CreatePortNode(void) { return new (std::nothrow) RasPbNode{ 4, 0, {}, {} }; }
-static WINAPI void tt_DestroyPortNode(void *node) { delete (RasPbNode *)node; }
+} // namespace
+
+static WINAPI void *tt_CreateEntryNode(BOOL fEmpty) { return ras_node_alloc(1, fEmpty ? 0u : 1u); }
+static WINAPI void tt_DestroyEntryNode(void *node) { ras_node_free(node, 1); }
+static WINAPI void *tt_DuplicateEntryNode(void *node) { return ras_node_dup(node, 1); }
+static WINAPI void *tt_CreateLinkNode(void) { return ras_node_alloc(2, 0); }
+static WINAPI void tt_DestroyLinkNode(void *node) { ras_node_free(node, 2); }
+static WINAPI void *tt_CreatePhoneNode(void) { return ras_node_alloc(3, 0); }
+static WINAPI void tt_DestroyPhoneNode(void *node) { ras_node_free(node, 3); }
+static WINAPI void *tt_DuplicatePhoneNode(void *node) { return ras_node_dup(node, 3); }
+static WINAPI void *tt_CreatePortNode(void) { return ras_node_alloc(4, 0); }
+static WINAPI void tt_DestroyPortNode(void *node) { ras_node_free(node, 4); }
 
 static WINAPI DWORD tt_ChangeEntryType(void *pbk, void *node, DWORD new_type)
 {
     (void)pbk;
     if (!node) return ERROR_INVALID_PARAMETER;
+    std::lock_guard<std::mutex> g(g_ras_nodes_mu);
+    auto it = g_ras_nodes.find(node);
+    if (it == g_ras_nodes.end() || it->second != 1) return ERROR_INVALID_PARAMETER;
     ((RasPbNode *)node)->type = new_type;
     return 0;
 }
@@ -2273,16 +2304,16 @@ static WINAPI DWORD tt_GetPbkAndEntryName(const WCHAR *pbk, const WCHAR *entry, 
 static WINAPI BOOL tt_GetPhonebookDirectory(DWORD mode, WCHAR *buf)
 {
     (void)mode;
-    if (!buf || !tt_mem_writable(buf, 32 * sizeof(WCHAR))) return FALSE;
     static const char16_t kDir[] = u"C:\\ProgramData\\Microsoft\\Network\\Connections\\Pbk\\";
+    if (!buf || !tt_mem_writable(buf, sizeof kDir)) return FALSE;
     memcpy(buf, kDir, sizeof kDir);
     return TRUE;
 }
 static WINAPI BOOL tt_GetPersonalPhonebookPath(const WCHAR *dir, WCHAR *buf)
 {
     (void)dir;
-    if (!buf || !tt_mem_writable(buf, 64 * sizeof(WCHAR))) return FALSE;
     static const char16_t kP[] = u"C:\\ProgramData\\Microsoft\\Network\\Connections\\Pbk\\rasphone.pbk";
+    if (!buf || !tt_mem_writable(buf, sizeof kP)) return FALSE;
     memcpy(buf, kP, sizeof kP);
     return TRUE;
 }
