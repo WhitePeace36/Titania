@@ -846,8 +846,10 @@ static void test_rsa(void)
     BCRYPT_PKCS1_PADDING_INFO p1 = { BCRYPT_SHA1_ALGORITHM };
     CHECK(!BCryptGenerateKeyPair(BCRYPT_RSA_ALG_HANDLE, &k, 1024, 0) && !BCryptFinalizeKeyPair(k, 0));
     CHECK(!BCryptGetProperty(k, BCRYPT_KEY_STRENGTH, (UCHAR *)&v, 4, &n, 0) && v == 1024);   /* bug: reported 80 */
-    /* OAEP without padding information: SHA-1, no label (encryption only) */
-    CHECK(!BCryptEncrypt(k, in, 16, NULL, NULL, 0, ct, sizeof ct, &n, BCRYPT_PAD_OAEP) && n == 128);
+    /* OAEP without padding information: size query succeeds, actual encrypt requires padding info (Win10+) */
+    CHECK(!BCryptEncrypt(k, in, 16, NULL, NULL, 0, NULL, 0, &n, BCRYPT_PAD_OAEP) && n == 128);
+    CHECK(BCryptEncrypt(k, in, 16, NULL, NULL, 0, ct, sizeof ct, &n, BCRYPT_PAD_OAEP) == STATUS_INVALID_PARAMETER);
+    CHECK(!BCryptEncrypt(k, in, 16, &oaep, NULL, 0, ct, sizeof ct, &n, BCRYPT_PAD_OAEP) && n == 128);
     CHECK(!BCryptDecrypt(k, ct, n, &oaep, NULL, 0, pt, sizeof pt, &n2, BCRYPT_PAD_OAEP) && n2 == 16 && !memcmp(pt, in, 16));
     CHECK(BCryptDecrypt(k, ct, n, NULL, NULL, 0, pt, sizeof pt, &n2, BCRYPT_PAD_OAEP) == STATUS_INVALID_PARAMETER);
     CHECK(!BCryptDecrypt(k, ct, n, &oaep, NULL, 0, NULL, 0, &n2, BCRYPT_PAD_OAEP) && n2 == 16);   /* the size */

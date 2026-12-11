@@ -491,9 +491,9 @@ bool pe_signature(const std::vector<unsigned char> &f, size_t *dir, uint32_t *of
     if (!pe_sec_dir_offset(f, nullptr, nullptr, &d)) return false;
     *dir = d;   /* IMAGE_DIRECTORY_ENTRY_SECURITY */
     *off = rd32(f, *dir); *len = rd32(f, *dir + 4);
-    /* the table lies after the headers and inside the file (bug: an offset into the headers made the
-     * image hash's ranges wrap; off + len could wrap on 32-bit) */
-    if (!*off || *len < 8 || *len > f.size() || *off > f.size() - *len || *off < *dir + 8) return false;
+    /* the table lies after the headers and reaches EOF (trailing bytes after the security directory
+     * invalidate the certificate table on Windows -> TRUST_E_NOSIGNATURE) */
+    if (!*off || *len < 8 || *len > f.size() || *off != f.size() - *len || *off < *dir + 8) return false;
     uint32_t wl = rd32(f, *off);
     if (rd16(f, *off + 6) != 2 /* WIN_CERT_TYPE_PKCS_SIGNED_DATA */ || wl < 8 || wl > *len) return false;
     if (sig) sig->assign(f.begin() + *off + 8, f.begin() + *off + wl);
@@ -1091,18 +1091,23 @@ void verdict_remember(const unsigned char key[32])
 }
 /* WinVerifyTrust on one file (a PE image, a Windows Installer package or a cabinet): 0 or a TRUST_E_* code */
 LONG verify_pe(const std::vector<unsigned char> &f, const std::string &name, bool root_store = true, DWORD chain_flags = 0,
-               std::vector<unsigned char> *verified_signer_der = nullptr)
+               std::vector<unsigned char> *verified_signer_der = nullptr, bool hash_only = false)
 {
     std::vector<unsigned char> sig;
-    if (!file_signature(f, &sig)) return (LONG)0x800B0100;   /* TRUST_E_NOSIGNATURE */
+    if (!file_signature(f, &sig)) {
+        if (!hash_only && !is_pe_file(f) && !is_cfb(f) && !is_cab_file(f))
+            return (LONG)0x800B0003;   /* TRUST_E_SUBJECT_FORM_UNKNOWN */
+        return (LONG)0x800B0100;       /* TRUST_E_NOSIGNATURE */
+    }
     p7msg *m = msg_from_der(sig.data(), sig.size());
-    if (!m) return (LONG)0x80096010;
+    if (!m) return hash_only ? (LONG)0x800B0100 : (LONG)0x80096010;
     std::vector<unsigned char> content, want, have;
     const EVP_MD *md = nullptr;
     LONG r = 0;
     bool whole = true;
     if (!signed_content(m->p7, content, &whole) || !indirect_digest(content, &md, want)) r = (LONG)0x80096010;
     else if (!file_image_hash(f, md, have) || have != want) r = (LONG)0x80096010;   /* the file was changed after signing */
+    if (hash_only && r == (LONG)0x80096010) r = (LONG)0x800B0100;   /* WTD_HASH_ONLY_FLAG: bad digest reports TRUST_E_NOSIGNATURE */
     X509 *signer = nullptr;
     if (!r) r = verify_signer(m->p7, content, whole, &signer);
     if (signer && verified_signer_der) {
@@ -1117,7 +1122,7 @@ LONG verify_pe(const std::vector<unsigned char> &f, const std::string &name, boo
      * signature and not in the stores: a partial chain) CERT_E_CHAINING (Wine's wintrust tests: the
      * same for such a signature). The Root store covers the Microsoft Root Program through automatic
      * root update (crypt_chain.cpp), so honest third-party signatures anchor as they do on Windows. */
-    if (!r && root_store) {
+    if (!r && root_store && !hash_only) {
         unsigned char key[32];
         verdict_key(sig, chain_flags, key);
         if (!verdict_cached(key)) {
@@ -1687,9 +1692,10 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
     /* WTD_CACHE_ONLY_URL_RETRIEVAL -> CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL; WTD_REVOKE_WHOLECHAIN -> revocation check */
     DWORD cf = ((d->dwProvFlags & 0x1000) ? 0x4u : 0u) |
                (d->fdwRevocationChecks == 1 /* WTD_REVOKE_WHOLECHAIN */ ? 0x40000000u : 0u);
+    bool hash_only = (d->dwProvFlags & 0x200u /* WTD_HASH_ONLY_FLAG */) != 0;
     std::vector<unsigned char> verified_signer_der;
     LONG r = verify_pe(f, fi->pcwszFilePath ? wstr8(fi->pcwszFilePath) : std::string("(handle)"), true, cf,
-                       d->dwStateAction == 1 ? &verified_signer_der : nullptr);
+                       d->dwStateAction == 1 ? &verified_signer_der : nullptr, hash_only);
     return finish(r, f, false, &verified_signer_der);
 }
 static WINAPI LONG tt_WinVerifyTrustEx(HWND h, const GUID *action, void *data) { return tt_WinVerifyTrust(h, action, data); }

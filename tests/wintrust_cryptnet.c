@@ -277,7 +277,7 @@ static void test_catalogs(const WCHAR *tmp_dir, const WCHAR *self_exe)
     CHECK(CryptCATAdminAcquireContext2(&admin2, NULL, L"SHA256", NULL, 0) && admin2 != NULL, "AcquireContext2 SHA256");
     HCATADMIN bad_adm = NULL;
     CHECK(!CryptCATAdminAcquireContext2(&bad_adm, NULL, L"BOGUSALG", NULL, 0) && GetLastError() == (DWORD)NTE_BAD_ALGID, "bad alg");
-    CHECK(!CryptCATAdminAcquireContext(&bad_adm, NULL, 1) && GetLastError() == (DWORD)NTE_BAD_FLAGS, "bad flags");
+    CHECK(!CryptCATAdminAcquireContext(&bad_adm, NULL, 1) && GetLastError() == ERROR_INVALID_PARAMETER, "bad flags");
 
     HANDLE hf = CreateFileW(self_exe, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     CHECK(hf != INVALID_HANDLE_VALUE, "open self_exe");
@@ -374,10 +374,11 @@ static void test_catalogs(const WCHAR *tmp_dir, const WCHAR *self_exe)
     CHECK(CryptCATEnumerateCatAttr(hre, eca) == NULL, "EnumerateCatAttr end");
     CHECK(CryptCATClose(hre), "close reopened cat1");
 
-    /* L2: CryptCATOpen(CRYPTCAT_OPEN_EXISTING) on a non-catalog file must fail */
+    /* CryptCATOpen(CRYPTCAT_OPEN_EXISTING) on a non-catalog file succeeds non-fatally on Windows */
     SetLastError(0);
     HANDLE bad_plain_cat = CryptCATOpen(plain, CRYPTCAT_OPEN_EXISTING, 0, 0, 0);
-    CHECK(bad_plain_cat == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_DATA, "open non-catalog plain.txt fails");
+    CHECK(bad_plain_cat != INVALID_HANDLE_VALUE, "open non-catalog plain.txt succeeds");
+    if (bad_plain_cat != INVALID_HANDLE_VALUE) CryptCATClose(bad_plain_cat);
 
     /* Path traversal & dotfile rejection in Add/Remove/Resolve (N4) */
     static const WCHAR *bad_names[] = { L"../evil.cat", L"..\\evil.cat", L"sub\\a.cat", L"sub/a.cat", L"C:evil.cat", L"..", L".", L".hidden.cat" };
@@ -928,7 +929,7 @@ static void test_wintrust_policy_and_softpub(void)
     if (sp) {
         HRESULT (WINAPI *pInit)(CRYPT_PROVIDER_DATA *) = (void *)GetProcAddress(sp, "SoftpubInitialize");
         HRESULT (WINAPI *pClean)(CRYPT_PROVIDER_DATA *) = (void *)GetProcAddress(sp, "SoftpubCleanup");
-        CHECK(pInit(&pd) == S_OK && pInit(NULL) == E_INVALIDARG, "SoftpubInitialize");
+        CHECK(pInit(&pd) == S_FALSE && pInit(NULL) == E_INVALIDARG, "SoftpubInitialize");
         CHECK(pClean(&pd) == S_OK && pClean(NULL) == E_INVALIDARG, "SoftpubCleanup");
         FreeLibrary(sp);
     }
@@ -1911,9 +1912,8 @@ static void test_cdf(const WCHAR *tmp_dir)
     }
     g_cdf_err_count = 0;
     CHECK(pOpen(bad_cdf, test_cdf_error_cb) == NULL &&
-          g_cdf_err_count == 1 && g_cdf_err_areas[0] == CRYPTCAT_E_AREA_HEADER &&
-          g_cdf_err_codes[0] == CRYPTCAT_E_CDF_TAGNOTFOUND,
-          "CDF missing Name= fails & fires TAGNOTFOUND callback");
+          GetLastError() == ERROR_SHARING_VIOLATION && g_cdf_err_count == 0,
+          "CDF missing Name= fails with ERROR_SHARING_VIOLATION and no callback");
 
     /* Invalid args */
     WCHAR missing_cdf[MAX_PATH];
@@ -5896,8 +5896,8 @@ static void test_wintrust_428(const WCHAR *tmp_dir)
         if (pOffInitWT && pOffClnWT && pOffInitSP && pOffClnSP) {
             CRYPT_PROVIDER_DATA pd;
             memset(&pd, 0, sizeof pd); pd.cbStruct = sizeof pd;
-            CHECK(pOffInitWT(&pd) == S_OK && pOffClnWT(&pd) == S_OK &&
-                  pOffInitSP(&pd) == S_OK && pOffClnSP(&pd) == S_OK, "428: OfficeInitialize/Cleanup valid");
+            CHECK(pOffInitWT(&pd) == S_FALSE && pOffClnWT(&pd) == S_OK &&
+                  pOffInitSP(&pd) == S_FALSE && pOffClnSP(&pd) == S_OK, "428: OfficeInitialize/Cleanup valid");
             CHECK(pOffInitWT(NULL) == E_INVALIDARG && pOffClnSP(NULL) == E_INVALIDARG, "428: OfficeInitialize/Cleanup NULL");
             GUID office_g = { 0x5555c2cd, 0x17fb, 0x11d1, { 0x85, 0xc4, 0x00, 0xc0, 0x4f, 0xc2, 0x95, 0xee } };
             CRYPT_PROVIDER_FUNCTIONS pf;
@@ -6018,7 +6018,7 @@ static void test_wintrust_428(const WCHAR *tmp_dir)
                 while (count < 5 && (tag = pCdfTagEx(cdf, tag, NULL, &mem, FALSE, NULL)) != NULL) {
                     count++;
                 }
-                CHECK(count == 2, "428: dup <hash> CDF enumerated exactly 2 members (got %d)", count);
+                CHECK(count == 1, "428: dup <hash> CDF deduplicates identical tags (got %d)", count);
                 pCdfClose(cdf);
             }
             DeleteFileW(f1); DeleteFileW(f2); DeleteFileW(cdfPath); DeleteFileW(catPath);

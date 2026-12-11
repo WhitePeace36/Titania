@@ -278,7 +278,7 @@ int main(void)
     void *q = NULL;
 
     /* ---- D3DCreateBlob ---- */
-    CHECK(pD3DCreateBlob(16, NULL) == E_INVALIDARG);
+    CHECK(pD3DCreateBlob(16, NULL) == (HRESULT)0x8876086c /* D3DERR_INVALIDCALL */);
     CHECK(pD3DCreateBlob(16, &b) == S_OK && b && SIZE(b) == 16 && PTR(b));
     if (b) {
         static const unsigned char zero[16];
@@ -309,7 +309,7 @@ int main(void)
 
     /* ---- D3DGetBlobPart(D3D_BLOB_PRIVATE_DATA): the raw bytes ---- */
     CHECK(pD3DGetBlobPart(ps, sizeof ps, D3D_BLOB_PRIVATE_DATA, 0, &p) == E_FAIL && !p);   /* none */
-    CHECK(pD3DGetBlobPart(PTR(b), SIZE(b), D3D_BLOB_PRIVATE_DATA, 1, &p) == E_FAIL && !p);
+    CHECK(pD3DGetBlobPart(PTR(b), SIZE(b), D3D_BLOB_PRIVATE_DATA, 1, &p) == (HRESULT)0x8876086c /* D3DERR_INVALIDCALL */ && !p);
     CHECK(pD3DGetBlobPart(PTR(b), SIZE(b), D3D_BLOB_PRIVATE_DATA, 0, &p) == S_OK && p && SIZE(p) == 5 && !memcmp(PTR(p), "hello", 5));
     RELEASE(p);
 

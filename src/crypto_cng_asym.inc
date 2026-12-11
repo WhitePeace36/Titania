@@ -1449,8 +1449,8 @@ static WINAPI NTSTATUS_ tt_BCryptVerifySignature(void *key, void *pad, BYTE *has
     if (tt_debug) TT_TRACE("BCryptVerifySignature(%s, %u-byte hash, %u-byte signature) -> %#x\n", k ? k->alg.c_str() : "?", cbhash, cbsig, (unsigned)st);
     return st;
 }
-/* RSA encryption: the size first (a short buffer reports it); OAEP defaults to SHA-1 for encryption
- * and needs its padding information to decrypt; PKCS#1 and OAEP decryption report the plaintext size */
+/* RSA encryption: the size first (a short buffer reports it); OAEP requires BCRYPT_OAEP_PADDING_INFO
+ * when encrypting/decrypting into a buffer (Windows 10+: size query with NULL padding info still succeeds) */
 static NTSTATUS_ rsa_crypt(cng_akey *k, bool enc, BYTE *in, ULONG cbin, void *pad, BYTE *out, ULONG cbout, ULONG *res, ULONG flags)
 {
     if (k->kind != AK_RSA || k->alg == "RSA_SIGN") return ST_NOT_SUPPORTED;
@@ -1476,7 +1476,7 @@ static NTSTATUS_ rsa_crypt(cng_akey *k, bool enc, BYTE *in, ULONG cbin, void *pa
     NTSTATUS_ st = c && (enc ? EVP_PKEY_encrypt_init(c) : EVP_PKEY_decrypt_init(c)) > 0 && EVP_PKEY_CTX_set_rsa_padding(c, padding) > 0 ? ST_OK : ST_INVALID_PARAMETER;
     if (!st && padding == RSA_PKCS1_PADDING && !enc) EVP_PKEY_CTX_ctrl_str(c, "rsa_pkcs1_implicit_rejection", "0");   /* report failures, as Windows */
     if (!st && padding == RSA_PKCS1_OAEP_PADDING) {
-        const EVP_MD *md = oi && oi->alg ? md_of(hash_from_wname(oi->alg)) : oi ? nullptr : EVP_sha1();
+        const EVP_MD *md = (oi && oi->alg) ? md_of(hash_from_wname(oi->alg)) : nullptr;
         if (!md) st = ST_INVALID_PARAMETER;
         else if (EVP_PKEY_CTX_set_rsa_oaep_md(c, md) <= 0 || EVP_PKEY_CTX_set_rsa_mgf1_md(c, md) <= 0) st = ST_INVALID_PARAMETER;
         else if (oi && oi->label && oi->cblabel) {

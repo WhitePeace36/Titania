@@ -488,7 +488,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
             if (!closed) { errors += "error: unterminated block comment\n"; return false; }
         } else if (src[i] == '\\' && i + 1 < len && (src[i + 1] == '\n' || (src[i + 1] == '\r' && i + 2 < len && src[i + 2] == '\n'))) {
             i += (src[i + 1] == '\r') ? 3 : 2;
-        } else if (src[i] == '\r') {
+        } else if (src[i] == '\r' || src[i] == '\0') {
             i++;
         } else {
             clean += src[i++];
@@ -624,7 +624,7 @@ bool preprocess_asm_impl(const char *src, size_t len, const char *filename,
                 std::string inc_name = line.substr(a + 1, endq - a - 1);
                 const void *idata = nullptr;
                 UINT ibytes = 0;
-                if (inc->Open(close == '"' ? 0 : 1, inc_name.c_str(), src, &idata, &ibytes) < 0 || !idata) {
+                if (inc->Open(close == '"' ? 0 : 1, inc_name.c_str(), depth ? src : nullptr, &idata, &ibytes) < 0 || !idata) {
                     errors += "error: failed to open include '" + inc_name + "'\n";
                     return false;
                 }
@@ -1011,8 +1011,8 @@ const asm_op_info *find_asm_op(const std::string &name)
         { "nrm", 36, 1, 1, 0 }, { "sincos", 37, 1, -1, 0 }, { "rep", 38, 0, 1, 0 }, { "endrep", 39, 0, 0, 0 },
         { "if", 40, 0, 1, 0 }, { "ifc", 41, 0, 2, 0 }, { "else", 42, 0, 0, 0 }, { "endif", 43, 0, 0, 0 },
         { "break", 44, 0, 0, 0 }, { "breakc", 45, 0, 2, 0 }, { "mova", 46, 1, 1, 0 },
-        { "texcoord", 64, 1, -1, 0 }, { "texkill", 65, 1, 0, 0 }, { "tex", 66, 1, -1, 0 },
-        { "texld", 66, 1, 2, 0 }, { "texldp", 66, 1, 2, 1 }, { "texldb", 66, 1, 2, 2 },
+        { "texcoord", 64, 1, -1, 0 }, { "texcrd", 64, 1, 1, 0 }, { "texkill", 65, 1, 0, 0 }, { "tex", 66, 1, -1, 0 },
+        { "texld", 66, 1, -1, 0 }, { "texldp", 66, 1, 2, 1 }, { "texldb", 66, 1, 2, 2 },
         { "texbem", 67, 1, 1, 0 }, { "texbeml", 68, 1, 1, 0 }, { "texreg2ar", 69, 1, 1, 0 },
         { "texreg2gb", 70, 1, 1, 0 }, { "texm3x2pad", 71, 1, 1, 0 }, { "texm3x2tex", 72, 1, 1, 0 },
         { "texm3x3pad", 73, 1, 1, 0 }, { "texm3x3tex", 74, 1, 1, 0 }, { "texm3x3spec", 76, 1, 2, 0 },
@@ -1241,6 +1241,9 @@ HRESULT assemble_sm13(const std::string &src, const char *filename, ID3DBlob_ **
             /* Variable arg count: sincos (2 in SM3, 4 in SM2), tex/texcoord (1 in SM1.1..1.3, 2 in SM1.4+) */
             if (base_op == "sincos") {
                 if (args.size() != 2 && args.size() != 4) { st.err("sincos expects 2 or 4 operands"); goto fail; }
+            } else if (base_op == "texld") {
+                size_t want = (st.major == 1 && st.minor == 4) ? 2 : 3;
+                if (args.size() != want) { st.err("wrong operand count for 'texld'"); goto fail; }
             } else {
                 if (args.size() < 1 || args.size() > 2) { st.err(base_op + " expects 1 or 2 operands"); goto fail; }
             }

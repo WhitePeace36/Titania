@@ -144,6 +144,8 @@ const nc_alg nc_algs[] = {
     { "ECDH_P256", 4, 0x8 }, { "ECDH_P384", 4, 0x8 }, { "ECDH_P521", 4, 0x8 },
     { "ECDSA_P256", 5, 0x10 }, { "ECDSA_P384", 5, 0x10 }, { "ECDSA_P521", 5, 0x10 },
     { "ECDH", 4, 0x8 }, { "ECDSA", 5, 0x10 },
+    { "AES", 1 /* NCRYPT_CIPHER_INTERFACE */, 0x1 /* NCRYPT_CIPHER_OPERATION */ },
+    { "3DES", 1 /* NCRYPT_CIPHER_INTERFACE */, 0x1 /* NCRYPT_CIPHER_OPERATION */ },
 };
 const nc_alg *nc_alg_find(const WCHAR *w)
 {
@@ -215,7 +217,8 @@ cng_akey *akey_unfinalized(const std::string &alg)
     a->alg = d->name; a->kind = d->asym;
     a->generic = (a->kind == AK_ECDH || a->kind == AK_ECDSA) && !d->curve;
     a->curve = d->curve ? curve_of_bits(d->curve) : -1;
-    a->bits = a->curve >= 0 ? curve_bits(a->curve) : (int)lengths_of(a->kind, 0).def;
+    a->bits = a->curve >= 0 ? curve_bits(a->curve) :
+              (d->cls == CLS_CIPHER && d->key_min) ? (int)d->key_min : (int)lengths_of(a->kind, 0).def;
     if (a->generic) a->bits = 0;
     akey_publish(a);
     return a;
@@ -591,13 +594,30 @@ LONG key_property(nc_key *k, const WCHAR *prop, BYTE *out, DWORD cb, DWORD *res)
     DWORD v;
     if (pn(prop, "Algorithm Name")) return put_wprop(k->alg, out, cb, res);
     if (pn(prop, "Algorithm Group"))
-        return put_wprop(kind == AK_RSA ? "RSA" : kind == AK_ECDSA ? "ECDSA" : kind == AK_ECDH ? "ECDH" : kind == AK_DH ? "DH" : "DSA", out, cb, res);
+        return put_wprop(kind == AK_RSA ? "RSA" : kind == AK_ECDSA ? "ECDSA" : kind == AK_ECDH ? "ECDH" : kind == AK_DH ? "DH" : kind == AK_DSA ? "DSA" : k->alg, out, cb, res);
     if (pn(prop, "Length") || pn(prop, "PublicKeyLength")) {
         if (!a->bits) return NTE_NOT_FOUND__;   /* generic ECC before its curve */
         v = (DWORD)a->bits; return put_prop(&v, 4, out, cb, res);
     }
-    if (pn(prop, "Lengths")) { nc_lengths l = lengths_of(kind, a->curve >= 0 && !a->generic ? a->bits : 0); return put_prop(&l, 16, out, cb, res); }
-    if (pn(prop, "Block Length")) { if (kind != AK_RSA) return NTE_NOT_SUPPORTED__; v = ec_bytes(a->bits); return put_prop(&v, 4, out, cb, res); }
+    if (pn(prop, "Lengths")) {
+        if (kind == AK_NONE) {
+            const alg_desc *d = alg_find(k->alg);
+            if (!d || d->cls != CLS_CIPHER) return NTE_NOT_SUPPORTED__;
+            nc_lengths l = { d->key_min, d->key_max, d->key_inc, d->key_min };
+            return put_prop(&l, 16, out, cb, res);
+        }
+        nc_lengths l = lengths_of(kind, a->curve >= 0 && !a->generic ? a->bits : 0);
+        return put_prop(&l, 16, out, cb, res);
+    }
+    if (pn(prop, "Block Length")) {
+        if (kind == AK_NONE) {
+            const alg_desc *d = alg_find(k->alg);
+            if (!d || d->cls != CLS_CIPHER || !d->block) return NTE_NOT_SUPPORTED__;
+            v = d->block; return put_prop(&v, 4, out, cb, res);
+        }
+        if (kind != AK_RSA) return NTE_NOT_SUPPORTED__;
+        v = ec_bytes(a->bits); return put_prop(&v, 4, out, cb, res);
+    }
     if (pn(prop, "SignatureLength")) { if (kind == AK_ECDH || kind == AK_DH || !(v = sig_bytes(a))) return NTE_NOT_SUPPORTED__; return put_prop(&v, 4, out, cb, res); }
     if (pn(prop, "Export Policy")) return put_prop(&k->export_policy, 4, out, cb, res);
     if (pn(prop, "Key Usage")) return put_prop(&k->usage, 4, out, cb, res);

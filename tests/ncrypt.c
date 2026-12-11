@@ -276,7 +276,11 @@ static void test_handles(void)
     CHECKST(NCryptCreatePersistedKey(key, &key, BCRYPT_RSA_ALGORITHM, NULL, 0, 0), NTE_INVALID_HANDLE);
     CHECKST(NCryptCreatePersistedKey(prov, &key, BCRYPT_RSA_ALGORITHM, NULL, 0, 1), NTE_BAD_FLAGS);
     CHECKST(NCryptCreatePersistedKey(prov, NULL, BCRYPT_RSA_ALGORITHM, NULL, 0, 0), RPC_NULL_REF);
-    CHECKST(NCryptCreatePersistedKey(prov, &key, BCRYPT_AES_ALGORITHM, NULL, 0, 0), NTE_NOT_SUPPORTED);   /* no symmetric keys here */
+    {
+        NCRYPT_KEY_HANDLE aes_k = 0;
+        CHECKST(NCryptCreatePersistedKey(prov, &aes_k, BCRYPT_AES_ALGORITHM, NULL, 0, 0), ERROR_SUCCESS);
+        if (aes_k) NCryptFreeObject(aes_k);
+    }
     CHECKST(NCryptCreatePersistedKey(prov, &key, BCRYPT_SHA256_ALGORITHM, NULL, 0, 0), NTE_NOT_SUPPORTED);
     CHECKST(NCryptFinalizeKey(prov, 0), NTE_INVALID_HANDLE);
     CHECKST(NCryptDeleteKey(prov, 0), NTE_INVALID_HANDLE);

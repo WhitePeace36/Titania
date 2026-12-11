@@ -196,6 +196,7 @@ using namespace tt_d3dc;
 namespace {
 
 constexpr HRESULT E_FAIL_ = (HRESULT)0x80004005, E_INVALIDARG_ = (HRESULT)0x80070057, E_OUTOFMEMORY_ = (HRESULT)0x8007000E,
+                  D3DERR_INVALIDCALL_ = (HRESULT)0x8876086C,
     MOD_NOT_FOUND = (HRESULT)0x8007007E;
 inline HRESULT hr_from_win32(DWORD e) { return e ? (HRESULT)(0x80070000u | (e & 0xFFFF)) : 0; }
 
@@ -705,10 +706,12 @@ template <unsigned V> static WINAPI HRESULT tt_D3DReflect_v(const void *d, SIZE_
 {
     if (!out) return E_INVALIDARG_;
     *out = nullptr;
-    if (!d || n < 32) return E_INVALIDARG_;
-    /* an interface no d3dcompiler reflects into: E_NOINTERFACE like Windows (vkd3d says E_INVALIDARG) */
+    if (!d || n < 32) return D3DERR_INVALIDCALL_;
+    std::vector<chunk> cs;
+    if (!parse_dxbc(d, n, cs)) return D3DERR_INVALIDCALL_;
+    /* unsupported interface: d3dcompiler_47 returns E_INVALIDARG, _46 returns E_NOINTERFACE (Windows) */
     if (!(iid == IID_ID3D11ShaderReflection_ || iid == IID_ID3D11ShaderReflection46_ || iid == IID_ID3D12ShaderReflection_))
-        return E_NOINTERFACE;
+        return V >= 47 ? E_INVALIDARG_ : E_NOINTERFACE;
     if (!load() || (!vk.reflect && !vk.reflect47)) return MOD_NOT_FOUND;
     /* vkd3d before 2.1: the same reflection for 46 and 47 (47's interface) */
     if (!vk.reflect) return reflect_vkd3d20(d, n, iid, out);
@@ -731,23 +734,30 @@ static WINAPI HRESULT tt_D3DCompileFromFile(const WCHAR *file, const SHADER_MACR
 /* ---- version-independent ---- */
 static WINAPI HRESULT tt_D3DCreateBlob(SIZE_T n, ID3DBlob_ **out)
 {
-    if (!out) return E_INVALIDARG_;
+    if (!out) return D3DERR_INVALIDCALL_;
     *out = nullptr;
     return new_blob(nullptr, n, out);
 }
+static bool valid_blob_part(int part)
+{
+    return (part >= 0 && part <= 12) || (part >= 0x8000 && part <= 0x8003);
+}
 static WINAPI HRESULT tt_D3DGetBlobPart(const void *d, SIZE_T n, int part, UINT flags, ID3DBlob_ **out)
 {
-    if (!out) return E_INVALIDARG_;
-    *out = nullptr;
-    if (!d || !n) return E_FAIL_;
+    /* Windows leaves *out untouched on failure and returns D3DERR_INVALIDCALL on invalid args/DXBC */
+    if (!out || !d || n < 32 || flags || !valid_blob_part(part)) return D3DERR_INVALIDCALL_;
+    std::vector<chunk> cs;
+    if (!parse_dxbc(d, n, cs)) return D3DERR_INVALIDCALL_;
     if (part == BLOB_PRIVATE_DATA) {                       /* the PRIV chunk's bytes as they are */
-        std::vector<chunk> cs;
-        if (flags || !parse_dxbc(d, n, cs)) return E_FAIL_;
         for (auto &c : cs) if (c.tag == TAG_PRIV) return new_blob(c.data, c.size, out);
         return E_FAIL_;
     }
     if (!load() || !vk.blob_part) return MOD_NOT_FOUND;
-    return vk.blob_part(d, n, part, flags, out);
+    ID3DBlob_ *res = nullptr;
+    HRESULT hr = vk.blob_part(d, n, part, flags, &res);
+    if (hr >= 0) *out = res;
+    else if (res) res->Release();
+    return hr;
 }
 /* D3DSetBlobPart: only D3D_BLOB_PRIVATE_DATA can be set (Microsoft's documentation); an existing PRIV
  * chunk is replaced, otherwise one is added at the end */
@@ -771,12 +781,13 @@ BLOB1(D3DGetOutputSignatureBlob, output_sig)
 BLOB1(D3DGetInputAndOutputSignatureBlob, io_sig)
 static WINAPI HRESULT tt_D3DStripShader(const void *d, SIZE_T n, UINT flags, ID3DBlob_ **out)
 {
-    if (!out) return E_INVALIDARG_;
+    if (!out) return E_FAIL_;
     *out = nullptr;
-    if (!d || !n) return E_INVALIDARG_;
-    ID3DBlob_ *nopriv = nullptr;              /* D3DCOMPILER_STRIP_PRIVATE_DATA: drop the PRIV chunk ourselves */
+    if (!d || n < 32) return D3DERR_INVALIDCALL_;
     std::vector<chunk> cs;
-    if ((flags & STRIP_PRIVATE_DATA) && parse_dxbc(d, n, cs)) {
+    if (!parse_dxbc(d, n, cs)) return D3DERR_INVALIDCALL_;
+    ID3DBlob_ *nopriv = nullptr;              /* D3DCOMPILER_STRIP_PRIVATE_DATA: drop the PRIV chunk ourselves */
+    if (flags & STRIP_PRIVATE_DATA) {
         bool had = std::erase_if(cs, [](const chunk &c) { return c.tag == TAG_PRIV; });
         HRESULT hr = had ? build_dxbc(cs, &nopriv) : new_blob(d, rd32((const unsigned char *)d + 24), &nopriv);
         if (hr != S_OK) return hr;
@@ -798,11 +809,12 @@ static WINAPI HRESULT tt_D3DDisassemble(const void *d, SIZE_T n, UINT flags, con
 }
 static WINAPI HRESULT tt_D3DReadFileToBlob(const WCHAR *file, ID3DBlob_ **out)
 {
-    if (!file || !out) return E_INVALIDARG_;
-    *out = nullptr;
+    if (!file) return E_INVALIDARG_;
     std::vector<char> data;
     DWORD e = 0;
     if (!read_file((const char16_t *)file, data, &e)) return hr_from_win32(e);
+    if (!out) return E_INVALIDARG_;
+    *out = nullptr;
     HRESULT hr = tt_D3DCreateBlob(data.size(), out);
     if (hr == S_OK && !data.empty()) memcpy((*out)->GetBufferPointer(), data.data(), data.size());
     return hr;

@@ -371,13 +371,12 @@ int main(int argc, char **argv)
     /* ---- D3DReflect ---- */
     {
         ID3D11ShaderReflection *r = NULL;
-        CHECK(pD3DReflect("junk", 4, &IID_Refl47, (void **)&r) == E_INVALIDARG && !r);
-        {   /* an interface the compiler cannot reflect into: E_NOINTERFACE, nothing returned (bug: vkd3d 2.0 gave
-             * E_INVALIDARG for ID3D11ShaderReflection, which programs that probe the IID do not expect) */
+        CHECK(pD3DReflect("junk", 4, &IID_Refl47, (void **)&r) == (HRESULT)0x8876086c /* D3DERR_INVALIDCALL */ && !r);
+        {   /* an interface the compiler cannot reflect into: E_INVALIDARG on d3dcompiler_47 (Windows/Wine parity) */
             void *q = (void *)BAD;
-            CHECK(pD3DReflect(code->lpVtbl->GetBufferPointer(code), code->lpVtbl->GetBufferSize(code), &IID_ID3D10Blob, &q) == E_NOINTERFACE && !q);
+            CHECK(pD3DReflect(code->lpVtbl->GetBufferPointer(code), code->lpVtbl->GetBufferSize(code), &IID_ID3D10Blob, &q) == E_INVALIDARG && !q);
             q = (void *)BAD;
-            CHECK(pD3DReflect(code->lpVtbl->GetBufferPointer(code), code->lpVtbl->GetBufferSize(code), &IID_IUnknown, &q) == E_NOINTERFACE && !q);
+            CHECK(pD3DReflect(code->lpVtbl->GetBufferPointer(code), code->lpVtbl->GetBufferSize(code), &IID_IUnknown, &q) == E_INVALIDARG && !q);
             q = NULL;   /* ID3D12ShaderReflection: what vkd3d reflects into */
             CHECK(pD3DReflect(code->lpVtbl->GetBufferPointer(code), code->lpVtbl->GetBufferSize(code), &IID_Refl12, &q) == S_OK && q);
             if (q) ((IUnknown *)q)->lpVtbl->Release((IUnknown *)q);
@@ -395,7 +394,7 @@ int main(int argc, char **argv)
 
     /* ---- blob helpers ---- */
     const void *dx = code->lpVtbl->GetBufferPointer(code); SIZE_T dn = code->lpVtbl->GetBufferSize(code);
-    CHECK(pD3DCreateBlob(16, NULL) == E_INVALIDARG);
+    CHECK(pD3DCreateBlob(16, NULL) == (HRESULT)0x8876086c /* D3DERR_INVALIDCALL */);
     CHECK(pD3DCreateBlob(16, &b) == S_OK && b && b->lpVtbl->GetBufferSize(b) == 16);
     if (b) { b->lpVtbl->Release(b); b = NULL; }
     CHECK(FAILED(pD3DGetBlobPart("not dxbc", 8, D3D_BLOB_INPUT_SIGNATURE_BLOB, 0, &b)) && !b);
@@ -406,7 +405,7 @@ int main(int argc, char **argv)
     if (b) { b->lpVtbl->Release(b); b = NULL; }
     CHECK(pD3DGetOutputSignatureBlob(dx, dn, &b) == S_OK && b);
     if (b) { b->lpVtbl->Release(b); b = NULL; }
-    CHECK(pD3DStripShader(NULL, 0, 0, &b) == E_INVALIDARG);
+    CHECK(pD3DStripShader(NULL, 0, 0, &b) == (HRESULT)0x8876086c /* D3DERR_INVALIDCALL */);
     CHECK(pD3DStripShader(dx, dn, D3DCOMPILER_STRIP_REFLECTION_DATA, &b) == S_OK && b && b->lpVtbl->GetBufferSize(b) < dn);
     if (b) { b->lpVtbl->Release(b); b = NULL; }
     CHECK(pD3DDisassemble(NULL, 0, 0, NULL, &b) == E_INVALIDARG);
