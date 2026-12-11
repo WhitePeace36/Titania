@@ -177,31 +177,62 @@ public:
         if (pdp && !tt_mem_readable(pdp, sizeof(DISPPARAMS))) return E_POINTER;
         if (pvarRes && !tt_mem_writable(pvarRes, sizeof(VARIANT))) return E_POINTER;
         if (pei && !tt_mem_writable(pei, sizeof(EXCEPINFO))) return E_POINTER;
+        if (pvarRes) tt_VariantInit(pvarRes);
+        if (pei) memset(pei, 0, sizeof(*pei));
 
         DISPPARAMS local_dp = {};
         std::vector<VARIANT> args_copy;
         std::vector<VARTYPE> orig_vts;
+        std::vector<uint8_t> owned_copy;
+        auto cleanup_args = [&]() {
+            for (size_t i = 0; i < args_copy.size(); i++) {
+                if (owned_copy[i]) (void)tt_VariantClear(&args_copy[i]);
+            }
+        };
         if (pdp) {
             local_dp = *pdp;
             if (local_dp.cArgs > 0) {
                 if (local_dp.cArgs > 0x10000u || !local_dp.rgvarg ||
                     !tt_mem_readable(local_dp.rgvarg, (size_t)local_dp.cArgs * sizeof(VARIANT)))
                     return E_INVALIDARG;
-                args_copy.assign(local_dp.rgvarg, local_dp.rgvarg + local_dp.cArgs);
+                args_copy.resize(local_dp.cArgs);
                 orig_vts.resize(local_dp.cArgs);
-                for (UINT i = 0; i < local_dp.cArgs; i++) orig_vts[i] = args_copy[i].vt;
+                owned_copy.assign(local_dp.cArgs, 0);
+                for (UINT i = 0; i < local_dp.cArgs; i++) {
+                    tt_VariantInit(&args_copy[i]);
+                    orig_vts[i] = local_dp.rgvarg[i].vt;
+                    if (orig_vts[i] & 0x4000u /* VT_BYREF */) {
+                        args_copy[i] = local_dp.rgvarg[i];
+                    } else {
+                        HRESULT chr = tt_VariantCopy(&args_copy[i], &local_dp.rgvarg[i]);
+                        if (chr < 0) {
+                            cleanup_args();
+                            return chr;
+                        }
+                        owned_copy[i] = 1;
+                    }
+                }
                 local_dp.rgvarg = args_copy.data();
             }
         }
         HRESULT hr = target_->InvokeEx(id, lcid, (WORD)(wFlags & 0x0Fu),
                                        pdp ? &local_dp : nullptr, pvarRes, pei, pspCaller);
+        bool bad_callee = false;
         if (pdp && !orig_vts.empty()) {
             for (size_t i = 0; i < orig_vts.size(); i++) {
-                if (args_copy[i].vt != orig_vts[i])
-                    return (HRESULT)0x80020010; /* DISP_E_BADCALLEE */
+                if (args_copy[i].vt != orig_vts[i]) {
+                    bad_callee = true;
+                    break;
+                }
             }
         }
-        if (hr == (HRESULT)0x80020009 /* DISP_E_EXCEPTION */ && pei && pei->pfnDeferredFillIn) {
+        cleanup_args();
+        if (bad_callee) {
+            if (hr >= 0 && pvarRes) (void)tt_VariantClear(pvarRes);
+            return (HRESULT)0x80020010; /* DISP_E_BADCALLEE */
+        }
+        if (hr == (HRESULT)0x80020009 /* DISP_E_EXCEPTION */ && pei && pei->pfnDeferredFillIn &&
+            tt_mem_readable((const void *)pei->pfnDeferredFillIn, 1)) {
             pei->pfnDeferredFillIn(pei);
             pei->pfnDeferredFillIn = nullptr;
         }

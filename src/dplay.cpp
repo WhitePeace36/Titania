@@ -926,12 +926,78 @@ struct DPNMSG_ENUM_HOSTS_RESPONSE_ {
 };
 static_assert(offsetof(DPNMSG_ASYNC_OP_COMPLETE_, hResultCode) == (TT_64 ? 16 : 12), "DPNMSG_ASYNC_OP_COMPLETE ABI");
 
+struct DPN_APPLICATION_DESC_ {
+    DWORD  dwSize;
+    DWORD  dwFlags;
+    GUID   guidInstance;
+    GUID   guidApplication;
+    DWORD  dwMaxPlayers;
+    DWORD  dwCurrentPlayers;
+    WCHAR *pwszSessionName;
+    WCHAR *pwszPassword;
+    void  *pvReservedData;
+    DWORD  dwReservedDataSize;
+    void  *pvApplicationReservedData;
+    DWORD  dwApplicationReservedDataSize;
+};
+static_assert(sizeof(DPN_APPLICATION_DESC_) == (TT_64 ? 96 : 72), "DPN_APPLICATION_DESC ABI");
+static_assert(offsetof(DPN_APPLICATION_DESC_, guidApplication) == 24, "DPN_APPLICATION_DESC guidApplication offset");
+
+struct DP8AppDescCopy {
+    bool valid = false;
+    DPN_APPLICATION_DESC_ desc = {};
+    std::vector<WCHAR> session_name;
+    std::vector<WCHAR> password;
+    std::vector<BYTE> reserved_data;
+    std::vector<BYTE> app_reserved_data;
+
+    static DP8AppDescCopy from_guest(const void *app)
+    {
+        DP8AppDescCopy out;
+        if (!app || !tt_mem_readable(app, sizeof(DWORD))) return out;
+        DWORD sz = 0;
+        memcpy(&sz, app, sizeof(DWORD));
+        if (sz < sizeof(DPN_APPLICATION_DESC_) || sz > 4096 || !tt_mem_readable(app, sizeof(DPN_APPLICATION_DESC_)))
+            return out;
+        memcpy(&out.desc, app, sizeof(DPN_APPLICATION_DESC_));
+        out.desc.dwSize = sizeof(DPN_APPLICATION_DESC_);
+        auto copy_wstr = [](const WCHAR *ws, std::vector<WCHAR> &dst) {
+            if (!ws) return;
+            size_t len = 0;
+            if (!tt_safe_cwcsnlen(ws, 4096, &len)) return;
+            dst.assign(ws, ws + len);
+            dst.push_back(0);
+        };
+        auto copy_blob = [](const void *src, DWORD n, std::vector<BYTE> &dst, DWORD &out_n) {
+            out_n = 0;
+            if (!src || n == 0 || n > 65536u || !tt_mem_readable(src, n)) return;
+            dst.assign((const BYTE *)src, (const BYTE *)src + n);
+            out_n = n;
+        };
+        copy_wstr(out.desc.pwszSessionName, out.session_name);
+        copy_wstr(out.desc.pwszPassword, out.password);
+        copy_blob(out.desc.pvReservedData, out.desc.dwReservedDataSize, out.reserved_data, out.desc.dwReservedDataSize);
+        copy_blob(out.desc.pvApplicationReservedData, out.desc.dwApplicationReservedDataSize, out.app_reserved_data, out.desc.dwApplicationReservedDataSize);
+        out.fixup();
+        out.valid = true;
+        return out;
+    }
+
+    void fixup()
+    {
+        desc.pwszSessionName = session_name.empty() ? nullptr : session_name.data();
+        desc.pwszPassword = password.empty() ? nullptr : password.data();
+        desc.pvReservedData = reserved_data.empty() ? nullptr : reserved_data.data();
+        desc.pvApplicationReservedData = app_reserved_data.empty() ? nullptr : app_reserved_data.data();
+    }
+};
+
 struct DP8NetObj;
 struct DP8HostEntry {
     DP8NetObj *owner = nullptr;
     GUID app_guid = {};
     DWORD port = 0;
-    std::vector<BYTE> app_desc;
+    DP8AppDescCopy app_desc;
 };
 static std::mutex g_dp8_hosts_mtx;
 static std::vector<DP8HostEntry> g_dp8_hosts;
@@ -1057,8 +1123,8 @@ static HRESULT WINAPI dp8net_Close(DP8NetObj *self, DWORD)
         self->hosting = false;
         self->groups.clear();
         self->async_ops.clear();
+        dp8_host_unregister(self);
     }
-    dp8_host_unregister(self);
     if (was_hosting && handler) {
         DPNMSG_DESTROY_PLAYER_ dp = { sizeof(dp), 1, nullptr, 1 /* DPNDESTROYPLAYERREASON_NORMAL */ };
         handler(uctx, 0xFFFF0009u /* DPN_MSGID_DESTROY_PLAYER */, &dp);
@@ -1196,7 +1262,7 @@ static HRESULT WINAPI dp8net_EnumHosts(DP8NetObj *s, void *pAppDesc, void *pHost
             if (pAsyncHandle) *pAsyncHandle = h;
         }
     }
-    std::vector<BYTE> match_desc;
+    DP8AppDescCopy match_desc;
     {
         std::lock_guard<std::mutex> hl(g_dp8_hosts_mtx);
         for (const auto &e : g_dp8_hosts) {
@@ -1206,7 +1272,8 @@ static HRESULT WINAPI dp8net_EnumHosts(DP8NetObj *s, void *pAppDesc, void *pHost
             break;
         }
     }
-    if (!match_desc.empty() && handler) {
+    if (match_desc.valid && handler) {
+        match_desc.fixup();
         DP8AddressObj *sender = dp8addr_create_obj();
         DP8AddressObj *dev = dp8addr_create_obj();
         if (sender && dev) {
@@ -1218,7 +1285,7 @@ static HRESULT WINAPI dp8net_EnumHosts(DP8NetObj *s, void *pAppDesc, void *pHost
             resp.dwSize = sizeof(resp);
             resp.pAddressSender = sender;
             resp.pAddressDevice = dev;
-            resp.pApplicationDescription = match_desc.data();
+            resp.pApplicationDescription = &match_desc.desc;
             resp.pvUserContext = pvUserContext;
             int reps = sync ? (dwEnumCount >= 2 ? 2 : 1) : 1;
             for (int i = 0; i < reps; i++)
@@ -1239,12 +1306,10 @@ static HRESULT WINAPI dp8net_Host(DP8NetObj *s, const void *app, void **rgpDevic
 {
     if (!app || !tt_mem_readable(app, sizeof(DWORD))) return E_POINTER;
     DWORD sz = 0; memcpy(&sz, app, 4);
-    std::vector<BYTE> desc_copy;
-    GUID app_guid = {};
-    if (sz >= 4 && sz <= 4096 && tt_mem_readable(app, sz)) {
-        desc_copy.assign((const BYTE *)app, (const BYTE *)app + sz);
-        if (sz >= 40) memcpy(&app_guid, desc_copy.data() + 24, sizeof(GUID));
-    }
+    std::vector<BYTE> raw_copy;
+    if (sz >= 4 && sz <= 4096 && tt_mem_readable(app, sz))
+        raw_copy.assign((const BYTE *)app, (const BYTE *)app + sz);
+    DP8AppDescCopy deep = DP8AppDescCopy::from_guest(app);
     DWORD host_port = 0;
     if (cDeviceInfo > 0 && rgpDeviceInfo && tt_mem_readable(rgpDeviceInfo, sizeof(void *)))
         host_port = dp8addr_extract_port(rgpDeviceInfo[0]);
@@ -1253,18 +1318,19 @@ static HRESULT WINAPI dp8net_Host(DP8NetObj *s, const void *app, void **rgpDevic
     {
         std::lock_guard<std::mutex> l(s->mtx);
         if (!s->initialized) return DPNERR_UNINITIALIZED_;
-        if (!desc_copy.empty()) s->app_desc = desc_copy;
+        if (!raw_copy.empty()) s->app_desc = std::move(raw_copy);
         s->hosting = true;
         handler = (PFNDPNMESSAGEHANDLER_)s->msg_handler;
         uctx = s->user_ctx;
-    }
-    {
-        std::lock_guard<std::mutex> hl(g_dp8_hosts_mtx);
-        for (size_t i = 0; i < g_dp8_hosts.size(); ) {
-            if (g_dp8_hosts[i].owner == s) g_dp8_hosts.erase(g_dp8_hosts.begin() + (ptrdiff_t)i);
-            else i++;
+        if (deep.valid) {
+            std::lock_guard<std::mutex> hl(g_dp8_hosts_mtx);
+            for (size_t i = 0; i < g_dp8_hosts.size(); ) {
+                if (g_dp8_hosts[i].owner == s) g_dp8_hosts.erase(g_dp8_hosts.begin() + (ptrdiff_t)i);
+                else i++;
+            }
+            GUID ag = deep.desc.guidApplication;
+            g_dp8_hosts.push_back({ s, ag, host_port, std::move(deep) });
         }
-        g_dp8_hosts.push_back({ s, app_guid, host_port, std::move(desc_copy) });
     }
     if (handler) {
         DPNMSG_CREATE_PLAYER_ cp = { sizeof(cp), 1, nullptr };
@@ -1323,7 +1389,14 @@ static HRESULT WINAPI dp8net_GetCtx(DP8NetObj *s, DWORD, void **pp, DWORD) { if 
 static HRESULT WINAPI dp8net_GetConnInfoPeer(DP8NetObj *s, DWORD, void *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPNERR_DOESNOTEXIST_ : DPNERR_UNINITIALIZED_; }
 static HRESULT WINAPI dp8net_GetConnInfoClient(DP8NetObj *s, void *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPNERR_DOESNOTEXIST_ : DPNERR_UNINITIALIZED_; }
 static HRESULT WINAPI dp8net_RegisterLobby(DP8NetObj *s, DWORD, void *, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->initialized ? DPN_OK_ : DPNERR_UNINITIALIZED_; }
-static HRESULT WINAPI dp8net_TerminateSession(DP8NetObj *s, void *, DWORD, DWORD) { std::lock_guard<std::mutex> l(s->mtx); if (!s->initialized) return DPNERR_UNINITIALIZED_; s->hosting = false; return DPN_OK_; }
+static HRESULT WINAPI dp8net_TerminateSession(DP8NetObj *s, void *, DWORD, DWORD)
+{
+    std::lock_guard<std::mutex> l(s->mtx);
+    if (!s->initialized) return DPNERR_UNINITIALIZED_;
+    s->hosting = false;
+    dp8_host_unregister(s);
+    return DPN_OK_;
+}
 
 /* Exact vtable order matching dplay8.h */
 static const void *const k_dp8client_vtbl[] = {
