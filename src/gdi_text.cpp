@@ -825,10 +825,10 @@ static void fill_metrics(gdi_dc *dc, gdi_font *font, gdi_face *f, TEXTMETRICW_ *
     tm->tmPitchAndFamily = (BYTE)(family | (fixed ? 0 : 1 /* TMPF_FIXED_PITCH means variable */) | 2 /* TMPF_VECTOR */ | 4 /* TMPF_TRUETYPE */);
     tm->tmCharSet = realized_charset(f, font->lf.lfCharSet);
 }
-static bool dc_font(HDC h, gdi_dc **dc, gdi_font **font, gdi_face **face)
+static bool dc_font(HDC h, gdi_dc **dc, gdi_font **font, gdi_face **face, bool set_err = true)
 {
     *dc = gdi_get_dc(h);
-    if (!*dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
+    if (!*dc) { if (set_err) tt_set_last_error(ERROR_INVALID_HANDLE); return false; }
     *font = static_cast<gdi_font *>(gdi_get((*dc)->s.font, G_FONT));
     *face = *font ? face_for(*font, *dc) : nullptr;
     return *face != nullptr;
@@ -836,7 +836,7 @@ static bool dc_font(HDC h, gdi_dc **dc, gdi_font **font, gdi_face **face)
 static WINAPI BOOL tt_GetTextMetricsW(HDC h, TEXTMETRICW_ *tm)
 {
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
-    if (!tm || !gdi_get_dc(h) || !dc_font(h, &dc, &font, &f)) return FALSE;
+    if (!tm || !dc_font(h, &dc, &font, &f, false)) return FALSE;
     fill_metrics(dc, font, f, tm);
     return TRUE;
 }

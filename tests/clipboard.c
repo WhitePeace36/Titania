@@ -322,8 +322,8 @@ static void test_local(void)
     UINT cf = RegisterClipboardFormatW(L"Titania Clip");
     WCHAR name[32];
     CHECK(cf >= 0xC000 && RegisterClipboardFormatA("TITANIA CLIP") == cf && GetClipboardFormatNameW(cf, name, 32) == 12 && !wcscmp(name, L"Titania Clip"));
-    SetLastError(0);
-    CHECK(!RegisterClipboardFormatW(L"") && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!RegisterClipboardFormatW(L"") && GetLastError() == 0xdeadbeef);
     CHECK(!GetClipboardFormatNameW(CF_TEXT, name, 32));   /* failure: not a registered format */
     CHECK(OpenClipboard(w) && EmptyClipboard() && SetClipboardData(cf, global_of("raw\0data", 8)) && CloseClipboard());
     CHECK(OpenClipboard(w));

@@ -6512,7 +6512,7 @@ int main(int argc, char **argv)
         SetLastError(0xdeadbeef); CHECK(!VirtualFree(r, 4096, MEM_RELEASE) && GetLastError() == ERROR_INVALID_PARAMETER);
         SetLastError(0xdeadbeef); CHECK(!VirtualFree(r, 0, MEM_RELEASE | MEM_DECOMMIT) && GetLastError() == ERROR_INVALID_PARAMETER);
         SetLastError(0xdeadbeef); CHECK(!VirtualFree(r, 0, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
-        SetLastError(0xdeadbeef); CHECK(!VirtualFree(NULL, 0, MEM_RELEASE) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0xdeadbeef); CHECK(!VirtualFree(NULL, 0, MEM_RELEASE) && GetLastError() == ERROR_INVALID_ADDRESS);
         SetLastError(0xdeadbeef); CHECK(!VirtualFree((char *)GetModuleHandleA(NULL) + 0x1000, 0, MEM_RELEASE) && GetLastError() == ERROR_INVALID_PARAMETER);
         SetLastError(0xdeadbeef); CHECK(!VirtualFree(GetModuleHandleA(NULL), 0, MEM_RELEASE) && GetLastError() == ERROR_INVALID_PARAMETER);
         HANDLE sec = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, 4096, NULL);

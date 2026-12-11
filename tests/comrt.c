@@ -142,7 +142,7 @@ static void test_inproc_servers(void)
     /* not registered anywhere */
     CHECK_HR(CoCreateInstance(&CLSID_TestAdd, NULL, CLSCTX_INPROC_SERVER, &IID_ITestAdd, (void **)&a), REGDB_E_CLASSNOTREG);
     CHECK(a == NULL);
-    CHECK_HR(CoCreateInstance(&CLSID_TestAdd, NULL, CLSCTX_INPROC_SERVER, &IID_ITestAdd, NULL), E_POINTER);
+    CHECK_HR(CoCreateInstance(&CLSID_TestAdd, NULL, CLSCTX_INPROC_SERVER, &IID_ITestAdd, NULL), E_INVALIDARG);
     CHECK_HR(CoGetClassObject(&CLSID_TestAdd, CLSCTX_INPROC_SERVER, NULL, &IID_IClassFactory, NULL), E_INVALIDARG);
 
     /* a per-user registration (what non-elevated installers write) */

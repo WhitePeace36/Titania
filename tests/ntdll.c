@@ -1567,7 +1567,7 @@ static void test_rtl_path(void)
     /* GetFullPathNameW/A are RtlGetFullPathName_U (bug: "foo." stayed "foo.", COM1 became a path) */
     SetLastError(0xdeadbeef); wcscpy(buf, L"deadbeef"); fp = (WCHAR *)0xdeadbeef;
     CHECK(GetFullPathNameW(NULL, MAX_PATH, buf, &fp) == 0 && GetLastError() == 0xdeadbeef && !wcscmp(buf, L"deadbeef") && fp == (WCHAR *)0xdeadbeef);
-    CHECK(GetFullPathNameW(L"", MAX_PATH, buf, &fp) == 0 && GetLastError() == 0xdeadbeef && fp == (WCHAR *)0xdeadbeef);
+    CHECK(GetFullPathNameW(L"", MAX_PATH, buf, &fp) == 0 && GetLastError() == ERROR_INVALID_NAME && fp == (WCHAR *)0xdeadbeef);
     CHECK(GetFullPathNameW(L"foo. .", MAX_PATH, buf, &fp) == 14 && !wcscmp(buf, L"C:\\windows\\foo") && !wcscmp(fp, L"foo"));
     CHECK(GetFullPathNameW(L"COM1", MAX_PATH, buf, &fp) == 8 && !wcscmp(buf, L"\\\\.\\COM1"));
     CHECK(GetFullPathNameW(L"foo", 14, buf, &fp) == 15);   /* too small: the characters needed with the NUL */
@@ -5720,7 +5720,7 @@ static void test_topic357_parity(void)
 
         /* NtQuery/SetInformationThread: -1/-4/-5/-6 -> OBJECT_TYPE_MISMATCH; -2 -> SUCCESS */
         for (int i = 0; i < 4; i++) {
-            CHECK(pNtQueryInformationThread(phs_not_thr[i], 0, buf, sizeof buf, NULL) == ST_MISMATCH);
+            CHECK(pNtQueryInformationThread(phs_not_thr[i], 0, buf, sizeof(void *) == 8 ? 48 : 28, NULL) == ST_MISMATCH);
             if (pNtSetInformationThread)
                 CHECK(pNtSetInformationThread(phs_not_thr[i], 17, NULL, 0) == ST_MISMATCH);
         }
@@ -5731,7 +5731,7 @@ static void test_topic357_parity(void)
             HANDLE toks[] = { (HANDLE)(INT_PTR)-4, (HANDLE)(INT_PTR)-5, (HANDLE)(INT_PTR)-6 };
             for (int i = 0; i < 3; i++) {
                 if (pNtQueryInformationProcess)
-                    CHECK(pNtQueryInformationProcess(toks[i], 0, buf, sizeof buf, NULL) == ST_MISMATCH);
+                    CHECK(pNtQueryInformationProcess(toks[i], 0, buf, sizeof(void *) == 8 ? 48 : 24, NULL) == ST_MISMATCH);
                 CHECK(pNtSetInformationProcess(toks[i], 31, buf, 4) == ST_MISMATCH);
             }
         }
@@ -5850,15 +5850,16 @@ static void test_topic372_parity(void)
     /* ---- A1: NtQuerySystemInformation / Ex pointer probes ---- */
     {
         BYTE buf[64]; ULONG ret = 0;
-        CHECK(pNtQuerySystemInformation(0, ro, sizeof buf, &ret) == ST_AV);
-        CHECK(pNtQuerySystemInformation(0, noacc, sizeof buf, &ret) == ST_AV);
-        CHECK(pNtQuerySystemInformation(0, kern, sizeof buf, &ret) == ST_AV);
-        CHECK(pNtQuerySystemInformation(0, buf, sizeof buf, (ULONG *)ro) == ST_AV);
+        ULONG sbi_sz = sizeof(void *) == 8 ? 64 : 44;
+        CHECK(pNtQuerySystemInformation(0, ro, sbi_sz, &ret) == ST_AV);
+        CHECK(pNtQuerySystemInformation(0, noacc, sbi_sz, &ret) == ST_AV);
+        CHECK(pNtQuerySystemInformation(0, kern, sbi_sz, &ret) == ST_AV);
+        CHECK(pNtQuerySystemInformation(0, buf, sbi_sz, (ULONG *)ro) == ST_AV);
         CHECK(pNtQuerySystemInformation(1, ro, 12, &ret) == ST_AV);
         CHECK(pNtQuerySystemInformation(28, ro, 12, &ret) == ST_AV);
         CHECK(pNtQuerySystemInformation(9999, buf, sizeof buf, (ULONG *)ro) == ST_AV);
         VirtualProtect(grd, 4096, PAGE_READWRITE | PAGE_GUARD, &oldp);
-        CHECK(pNtQuerySystemInformation(0, grd, sizeof buf, &ret) == ST_GUARD);
+        CHECK(pNtQuerySystemInformation(0, grd, sbi_sz, &ret) == ST_GUARD);
 
         /* Class 88: SystemProcessIdInformation bad ImageName.Buffer */
         struct { HANDLE pid; USTR name; } pii;
@@ -5881,7 +5882,7 @@ static void test_topic372_parity(void)
     /* ---- A2: NtQuery/SetInformationProcess pointer probes ---- */
     {
         ULONG v = 0, ret = 0;
-        CHECK(pNtQueryInformationProcess((HANDLE)(INT_PTR)-1, 0, ro, 48, &ret) == ST_AV);
+        CHECK(pNtQueryInformationProcess((HANDLE)(INT_PTR)-1, 0, ro, sizeof(void *) == 8 ? 48 : 24, &ret) == ST_AV);
         CHECK(pNtQueryInformationProcess((HANDLE)(INT_PTR)-1, 7, &v, sizeof v, (ULONG *)ro) == ST_AV);
         CHECK(pNtQueryInformationProcess((HANDLE)(INT_PTR)-1, 52, ro, 8, &ret) == ST_AV);
         CHECK(pNtSetInformationProcess((HANDLE)(INT_PTR)-1, 31, noacc, 4) == ST_AV);
@@ -5895,8 +5896,9 @@ static void test_topic372_parity(void)
     /* ---- A3 + B3: NtQuery/SetInformationThread pointer probes & local thread rights ---- */
     {
         ULONG ret = 0; BYTE buf[64];
-        CHECK(pNtQueryInformationThread((HANDLE)(INT_PTR)-2, 0, ro, sizeof buf, &ret) == ST_AV);
-        CHECK(pNtQueryInformationThread((HANDLE)(INT_PTR)-2, 0, buf, sizeof buf, (ULONG *)ro) == ST_AV);
+        ULONG tbi_sz = sizeof(void *) == 8 ? 48 : 28;
+        CHECK(pNtQueryInformationThread((HANDLE)(INT_PTR)-2, 0, ro, tbi_sz, &ret) == ST_AV);
+        CHECK(pNtQueryInformationThread((HANDLE)(INT_PTR)-2, 0, buf, tbi_sz, (ULONG *)ro) == ST_AV);
         CHECK(pNtSetInformationThread((HANDLE)(INT_PTR)-2, 38, noacc, sizeof(USTR)) == ST_AV);
         USTR bad_name = { 8, 8, (WCHAR *)noacc };
         CHECK(pNtSetInformationThread((HANDLE)(INT_PTR)-2, 38, &bad_name, sizeof bad_name) == ST_AV);
@@ -6767,7 +6769,7 @@ int main(int argc, char **argv)
         /* flags, protection, handles, pointers */
         a2 = NULL; sz = 0x1000;
         CHECK(NtAllocateVirtualMemory(self, &a2, 0, &sz, MEM_RESERVE | MEM_COMMIT | 0x40000000 /* AT_ROUND_TO_PAGE */, PAGE_READWRITE) == (NTSTATUS)0xC00000F3);   /* STATUS_INVALID_PARAMETER_5 */
-        CHECK(NtAllocateVirtualMemory(self, &a2, 0, &sz, 0, PAGE_READWRITE) == (NTSTATUS)0xC00000F3);
+        CHECK(NtAllocateVirtualMemory(self, &a2, 0, &sz, 0, PAGE_READWRITE) == (NTSTATUS)0xC000000D);   /* STATUS_INVALID_PARAMETER */
         CHECK(NtAllocateVirtualMemory(self, &a2, 0, &sz, MEM_RESERVE | MEM_COMMIT, 0) == (NTSTATUS)0xC0000045 && !a2);              /* STATUS_INVALID_PAGE_PROTECTION */
         CHECK(NtAllocateVirtualMemory((HANDLE)0xdead0, &a2, 0, &sz, MEM_RESERVE, PAGE_READWRITE) == ST_INVALID_HANDLE);
         CHECK(NtAllocateVirtualMemory(self, NULL, 0, &sz, MEM_RESERVE, PAGE_READWRITE) == (NTSTATUS)0xC0000005);

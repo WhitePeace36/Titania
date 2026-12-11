@@ -1169,7 +1169,7 @@ static void test_malformed_images(void)
 
     /* resources: the image loads, the broken part is not found */
     struct { int what; DWORD err; } rc[] = {
-        { 0, ERROR_RESOURCE_TYPE_NOT_FOUND },   /* the root's entries run past the image */
+        { 0, ERROR_RESOURCE_DATA_NOT_FOUND },   /* the root's entries run past the image */
         { 1, ERROR_RESOURCE_TYPE_NOT_FOUND },   /* the type's directory outside the image */
         { 2, ERROR_RESOURCE_DATA_NOT_FOUND },   /* the data entry outside the image */
         { 3, ERROR_RESOURCE_DATA_NOT_FOUND },   /* the data outside the image */

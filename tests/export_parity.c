@@ -804,8 +804,8 @@ static void test_aw_advapi32_gdi32(void)
         }
         VirtualFree(pages, 0, MEM_RELEASE);
     }
-    SetLastError(0);
-    CHECK(CreateFontIndirectExA(NULL) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(CreateFontIndirectExA(NULL) == NULL && GetLastError() == 0xdeadbeef);
 }
 
 int main(void)

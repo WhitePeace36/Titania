@@ -1987,12 +1987,12 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
 {
     vm_change changed_;   /* (when it returns) */
     constexpr DWORD MEM_COALESCE_PH = 0x1u, MEM_PRESERVE_PH = 0x2u;
-    if (!addr) return (NTSTATUS)0xC00000A0;   /* STATUS_MEMORY_NOT_ALLOCATED -> ERROR_INVALID_ADDRESS */
     bool valid_type = (type == MEM_RELEASE) || (type == MEM_DECOMMIT) ||
                       (type == (MEM_RELEASE | MEM_PRESERVE_PH)) ||
                       (type == (MEM_RELEASE | MEM_COALESCE_PH));
     if (!valid_type) return (NTSTATUS)0xC00000F2;   /* STATUS_INVALID_PARAMETER_4 */
     if ((type & (MEM_PRESERVE_PH | MEM_COALESCE_PH)) && !size) return (NTSTATUS)0xC00000F1;   /* STATUS_INVALID_PARAMETER_3 */
+    if (!addr) return (NTSTATUS)0xC00000A0;   /* STATUS_MEMORY_NOT_ALLOCATED -> ERROR_INVALID_ADDRESS */
     mem_lock_enter();
     uint8_t *a_pg = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
     region_node *n = region_find(a_pg);
