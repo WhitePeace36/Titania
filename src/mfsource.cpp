@@ -870,7 +870,7 @@ static WINAPI HRESULT tt_MFCreateTempFile(DWORD access, DWORD mode, DWORD flags,
     char *path = tt_mf_unix_url(dir);
     HRESULT hr = open_file(path, access, mode, out);
     if (hr >= 0) unlink(path);   /* delete on close: the open descriptor keeps the data */
-    else if (hr != E_INVALIDARG) {
+    else if (hr != E_INVALIDARG && mode != 0) {
         int mfd = memfd_create("mf_temp", MFD_CLOEXEC);
         if (mfd >= 0) {
             FileStream *f = new (std::nothrow) FileStream(mfd, access & 3);

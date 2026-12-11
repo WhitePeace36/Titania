@@ -1520,10 +1520,11 @@ public:
     int kind;           /* 0 source, 1 stream, 2 stream sink */
     bool stopped = false; /* guarded by anchor->lock */
     bool dead = false;    /* guarded by anchor->lock: no BeginGetEvent pending */
+    uint64_t generation = 0; /* guarded by anchor->lock: incremented on park/reuse */
     EventListener(SessionAnchor *a, IMFMediaEventGenerator_ *g, int k);
     ~EventListener();
-    void stop() { tt::ScopedLock lk(anchor->lock); stopped = true; }
-    bool is_stopped() const { tt::ScopedLock lk(anchor->lock); return stopped; }
+    void stop() { tt::ScopedLock lk(anchor->lock); stopped = true; generation++; }
+    bool is_stopped_or_stale(uint64_t ev_gen) const { tt::ScopedLock lk(anchor->lock); return stopped || generation != ev_gen; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFAsyncCallback }); }
     HRESULT WINAPI GetParameters(DWORD *, DWORD *) override { return E_NOTIMPL; }
     HRESULT WINAPI Invoke(IMFAsyncResult_ *r) override;
@@ -1654,11 +1655,12 @@ public:
                 for (size_t i = 0; i < parked_.size(); ) {
                     EventListener *p = parked_[i];
                     if (p->dead) { parked_.erase(parked_.begin() + (long)i); drop.push_back(p); continue; }
-                    if (p->gen == g && p->kind == kind) {
+                    if (!reused && p->gen == g && p->kind == kind) {
                         parked_.erase(parked_.begin() + (long)i);
                         p->stopped = false;
+                        p->generation++;
                         reused = p;
-                        break;
+                        continue;
                     }
                     i++;
                 }
@@ -1681,8 +1683,13 @@ public:
         std::vector<EventListener *> drop;
         {
             tt::ScopedLock lk(anchor_->lock);
+            for (size_t i = 0; i < parked_.size(); ) {
+                if (parked_[i]->dead) { drop.push_back(parked_[i]); parked_.erase(parked_.begin() + (long)i); }
+                else i++;
+            }
             for (auto *l : listeners_) {
                 l->stopped = true;
+                l->generation++;
                 if (l->kind == 0 && !l->dead) parked_.push_back(l);
                 else drop.push_back(l);
             }
@@ -1700,6 +1707,13 @@ public:
         branches_.clear();
         for (auto *s : sources_) s->Release();
         sources_.clear();
+        for (auto &s : sinks_) {
+            IMFClockStateSink_ *cs = nullptr;
+            if (s && s.get()->QueryInterface(IID_IMFClockStateSink, (void **)&cs) >= 0 && cs) {
+                clock_->RemoveClockStateSink(cs);
+                cs->Release();
+            }
+        }
         sinks_.clear();
         if (topo_) { topo_->Release(); topo_ = nullptr; }
     }
@@ -1895,7 +1909,7 @@ public:
     }
 
     /* ---- events from sources, streams, sinks ---- */
-    void on_event(EventListener *l, IMFMediaEvent_ *e)
+    void on_event(EventListener *l, uint64_t ev_gen, IMFMediaEvent_ *e)
     {
         MediaEventType type = 0; HRESULT status = S_OK;
         PROPVARIANT v; memset(&v, 0, sizeof v);
@@ -1917,7 +1931,7 @@ public:
         std::vector<ComRef<IMFMediaStream_>> dropped_streams;
         {
             tt::ScopedLock lk(lock_);
-            if (state_ == SHUTDOWN || l->is_stopped()) {
+            if (state_ == SHUTDOWN || l->is_stopped_or_stale(ev_gen)) {
                 lk.unlock();
                 if (stream_src) stream_src->Release();
                 prop_clear(&v);
@@ -2076,6 +2090,11 @@ public:
             if (!c.topo && (c.flags & 4 /* MFSESSION_SETTOPOLOGY_CLEAR_CURRENT */)) {
                 if (state_ == STARTED || state_ == PAUSED) { clock_->Stop(); for (auto *s : sources_) s->Stop(); }
                 teardown();
+                state_ = NONE;
+                pending_ = P_NONE;
+                pending_count_ = 0;
+                first_start_ = true;
+                ended_ = false;
                 PROPVARIANT pv; memset(&pv, 0, sizeof pv);
                 session_event(MESessionTopologySet, S_OK, &pv);
                 break;
@@ -2344,13 +2363,16 @@ HRESULT WINAPI EventListener::Invoke(IMFAsyncResult_ *r)
     HRESULT hr = gen->EndGetEvent(r, &e);
     if (hr >= 0 && e) {
         Session *s = nullptr;
+        uint64_t ev_gen = 0;
         {
             tt::ScopedLock lk(anchor->lock);
-            if (!stopped && anchor->session && anchor->session->try_addref()) s = anchor->session;
-            else { stopped = true; dead = true; }
+            if (!stopped && anchor->session && anchor->session->try_addref()) {
+                s = anchor->session;
+                ev_gen = generation;
+            } else { stopped = true; dead = true; }
         }
         if (s) {
-            s->on_event(this, e);
+            s->on_event(this, ev_gen, e);
             s->Release();
         }
         e->Release();

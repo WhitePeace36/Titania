@@ -283,17 +283,21 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         if (bps <= 0 || conv_.rate <= 0 || out_n < 0 || out_n > INT_MAX - 32) return E_FAIL;
         int max = out_n + 32;
         if ((size_t)max > SIZE_MAX / (size_t)bps) return E_FAIL;
+        size_t rem = fifo_size();
+        if (rem && fifo_head_) memmove(fifo_.data(), fifo_.data() + fifo_head_, rem);
         fifo_head_ = 0;
-        fifo_.resize((size_t)max * (size_t)bps);
-        uint8_t *outp = fifo_.data();
+        size_t need = (size_t)max * (size_t)bps;
+        if (rem > SIZE_MAX - need) return E_FAIL;
+        fifo_.resize(rem + need);
+        uint8_t *outp = fifo_.data() + rem;
         int got = av.swr_convert(conv_.swr, &outp, max, (const uint8_t **)f->extended_data, f->nb_samples);
-        if (got < 0) { fifo_.clear(); return E_FAIL; }
-        fifo_.resize((size_t)got * (size_t)bps);
+        if (got < 0) { fifo_.resize(rem); return E_FAIL; }
+        fifo_.resize(rem + (size_t)got * (size_t)bps);
         int64_t pts = f->best_effort_timestamp != AV_NOPTS_VALUE ? f->best_effort_timestamp : f->pts;
         LONGLONG ts = pts != AV_NOPTS_VALUE ? tt_av_to_100ns(pts, TB_100NS) : conv_.next_ts >= 0 ? conv_.next_ts : 0;
         LONGLONG dur = (LONGLONG)((double)got * 1e7 / conv_.rate);
         conv_.next_ts = ts + dur;
-        fifo_ts_ = ts;
+        if (rem == 0) fifo_ts_ = ts;
         return S_OK;
     }
     HRESULT next_audio_to_fifo()

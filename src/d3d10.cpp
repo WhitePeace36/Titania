@@ -1173,6 +1173,8 @@ struct EffectImpl final : tt::Com<EffectImpl, ID3D10Effect_> {
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         if (is_pool) {
+            /* Real Windows d3d10.dll returns E_NOINTERFACE for IID_IUnknown and IID_ID3D10Effect on ID3D10EffectPool
+             * (verified by Wine d3d10:effect effect.c:6846-6869). */
             if (*piid == IID_ID3D10EffectPool_) { AddRef(); *out = static_cast<ID3D10EffectPool_ *>(&pool_v); return S_OK; }
             return E_NOINTERFACE;
         }
@@ -1421,7 +1423,7 @@ static HRESULT read_sig_elem(const std::vector<BYTE> &blob, const char tag[4], U
     memcpy(&cty,  e + 12, 4);
     memcpy(&reg,  e + 16, 4);
     memcpy(&mask_rw, e + 20, 4);
-    if (noff >= csz) return E_INVALIDARG;
+    if (noff >= csz || !memchr(c + noff, 0, csz - noff)) return E_INVALIDARG;
     SigDesc10 sd{};
     sd.SemanticName = (const char *)(c + noff);
     sd.SemanticIndex = sidx;
@@ -1433,6 +1435,8 @@ static HRESULT read_sig_elem(const std::vector<BYTE> &blob, const char tag[4], U
     memcpy(out, &sd, sizeof(sd));
     return S_OK;
 }
+/* Note: Windows d3d10.dll indexes flat effect-level shader and state tables (v->shader_base + idx /
+ * v->state_base + idx across the whole effect, verified by Wine d3d10:effect effect.c:4300-4411, 6450-6585). */
 HRESULT WINAPI ShaderView::GetInputSignatureElementDesc(UINT idx, UINT elem, void *desc)
 {
     if (!ok || !v->valid || !v->owner) return E_FAIL;
@@ -1617,10 +1621,11 @@ HRESULT WINAPI EffectPassImpl::GetDesc(D3D10_PASS_DESC_ *d)
     d->StencilRef = stencil_ref;
     d->SampleMask = sample_mask;
     memcpy(d->BlendFactor, blend_factor, sizeof(blend_factor));
-    if (shader_var[0] && owner) {
+    if (shader_var[0] && shader_var[0]->owner) {
+        auto *so = shader_var[0]->owner;
         size_t pos = (size_t)shader_var[0]->shader_base + shader_idx[0];
-        if (pos < owner->shaders.size() && !owner->shaders[pos].blob.empty()) {
-            const auto &blob = owner->shaders[pos].blob;
+        if (pos < so->shaders.size() && !so->shaders[pos].blob.empty()) {
+            const auto &blob = so->shaders[pos].blob;
             d->pIAInputSignature = (BYTE *)blob.data();
             d->IAInputSignatureSize = blob.size();
         }
@@ -1644,10 +1649,11 @@ HRESULT WINAPI EffectPassImpl::Apply(UINT)
             get_or_create_shader(shader_var[st], shader_idx[st], expect_tys[st], create_slots[st], &sh);
         dev_call(owner->dev, set_slots[st], sh);
         if (sh) ((tt::IUnknown *)sh)->Release();
-        if (!shader_var[st]) continue;
+        if (!shader_var[st] || !shader_var[st]->owner) continue;
+        auto *so = shader_var[st]->owner;
         size_t spos = (size_t)shader_var[st]->shader_base + shader_idx[st];
-        if (spos >= owner->shaders.size()) continue;
-        const auto &blob = owner->shaders[spos].blob;
+        if (spos >= so->shaders.size()) continue;
+        const auto &blob = so->shaders[spos].blob;
         const BYTE *rc = nullptr;
         UINT rsz = 0;
         if (!find_dxbc_chunk(blob.data(), blob.size(), "RDEF", &rc, &rsz) || rsz < 28) continue;
@@ -1891,6 +1897,8 @@ static void populate_var_children(EffectImpl *fx, EffectVarImpl *v, int depth = 
                 ev->name = v->name; ev->semantic = v->semantic;
                 ev->res_owner = v->res_owner ? v->res_owner : v;
                 ev->res_index = v->res_index + i;
+                ev->state_base = v->state_base + i;
+                ev->shader_base = v->shader_base + i;
                 uint64_t eo = (uint64_t)v->buf_offset + (uint64_t)i * v->type->stride;
                 ev->buf_offset = eo <= 0xffffffffu ? (UINT)eo : 0xffffffffu;
                 v->elements.push_back(ev);
@@ -1913,7 +1921,7 @@ static void populate_var_children(EffectImpl *fx, EffectVarImpl *v, int depth = 
     }
 }
 
-static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool, EffectImpl **out_fx)
+static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool, EffectImpl *pool_fx, EffectImpl **out_fx)
 {
     *out_fx = nullptr;
     if (len < 36 || memcmp(data, "DXBC", 4) != 0) return E_FAIL;
@@ -1958,7 +1966,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
     if (!fx) return E_OUTOFMEMORY;
 
     /* 1. Constant buffers */
-    uint64_t total_cb_bytes = 0;
+    uint64_t total_cb_bytes = 0, total_shader_bytes = 0;
     for (UINT i = 0; i < buf_count; i++) {
         UINT name_off = 0, cb_sz = 0, cb_flags = 0, var_cnt = 0, bind_pt = 0, ann_cnt = 0;
         if (!r.rd32(name_off) || !r.rd32(cb_sz) || !r.rd32(cb_flags) || !r.rd32(var_cnt) || !r.rd32(bind_pt) || !r.rd32(ann_cnt)) {
@@ -2039,6 +2047,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
         } else if (oty->ty == 15 || oty->ty == 16 || oty->ty == 21) { /* shader */
             ov->shader_base = (UINT)fx->shaders.size();
             for (UINT k = 0; k < cnt; k++) {
+                if (fx->shaders.size() >= 16384u) { fx->Release(); return E_OUTOFMEMORY; }
                 UINT bo = 0; if (!r.rd32(bo)) break;
                 FxShaderEntry se;
                 se.ty_code = oty->ty;
@@ -2048,8 +2057,11 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
                     se.so_decl = r.str_u(so_off);
                 }
                 UINT blen = 0;
-                if (bo && bo <= r.unstruct_len && r.unstruct_len - bo >= 4 && r.rd32_u(bo, blen) && blen <= r.unstruct_len - bo - 4)
+                if (bo && bo <= r.unstruct_len && r.unstruct_len - bo >= 4 && r.rd32_u(bo, blen) && blen <= r.unstruct_len - bo - 4) {
+                    if (blen > 0x4000000u - total_shader_bytes) { fx->Release(); return E_OUTOFMEMORY; }
+                    total_shader_bytes += blen;
                     se.blob.assign(r.unstruct + bo + 4, r.unstruct + bo + 4 + blen);
+                }
                 fx->shaders.push_back(std::move(se));
             }
         } else if (oty->ty == 24) { /* BlendState */
@@ -2204,8 +2216,19 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
         if (!skip_global) fx->globals.push_back(ov);
     }
 
+    if (pool_fx) {
+        pool_fx->AddRef();
+        fx->pool_fx = pool_fx;
+        fx->is_child = true;
+        fx->shared_cbs = (UINT)pool_fx->cbuffers.size();
+        fx->shared_vars = (UINT)pool_fx->globals.size();
+        for (auto *cb : pool_fx->cbuffers) fx->cbuffers.push_back(cb);
+        for (auto *g : pool_fx->globals) fx->globals.push_back(g);
+    }
+
     /* 3. Techniques & passes */
     auto make_anon_shader = [&](UINT ty_code, std::vector<BYTE> blob, std::string so_decl) -> EffectVarImpl * {
+        if (fx->shaders.size() >= 16384u || fx->all_vars.size() >= 65536u || fx->all_types.size() >= 16384u) return nullptr;
         auto *av = new (std::nothrow) EffectVarImpl();
         auto *aty = new (std::nothrow) EffectTypeImpl();
         if (!av || !aty) { delete av; delete aty; return nullptr; }
@@ -2233,6 +2256,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
         tech->valid = true; tech->name = r.str_u(tno);
         if (!parse_annotations(r, fx, tac, tech->annotations)) break;
         for (UINT p = 0; p < npass; p++) {
+            if (fx->all_passes.size() >= 16384u) { fx->Release(); return E_OUTOFMEMORY; }
             UINT pno = 0, nassign = 0, pac = 0;
             if (!r.rd32(pno) || !r.rd32(nassign) || !r.rd32(pac) || nassign > 4096u) break;
             auto *pass = new (std::nothrow) EffectPassImpl();
@@ -2290,8 +2314,11 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
                     std::string so_decl;
                     if (r.rd32_u(rhs, bo)) {
                         if (r.rd32_u(rhs + 4, so_off) && so_off) so_decl = r.str_u(so_off);
-                        if (bo && bo <= r.unstruct_len && r.unstruct_len - bo >= 4 && r.rd32_u(bo, blen) && blen <= r.unstruct_len - bo - 4)
+                        if (bo && bo <= r.unstruct_len && r.unstruct_len - bo >= 4 && r.rd32_u(bo, blen) && blen <= r.unstruct_len - bo - 4) {
+                            if (blen > 0x4000000u - total_shader_bytes) { fx->Release(); return E_OUTOFMEMORY; }
+                            total_shader_bytes += blen;
                             blob.assign(r.unstruct + bo + 4, r.unstruct + bo + 4 + blen);
+                        }
                     }
                     pass->shader_var[st] = make_anon_shader(ty_code, std::move(blob), std::move(so_decl));
                     pass->shader_idx[st] = 0;
@@ -2322,22 +2349,14 @@ static WINAPI HRESULT tt_D3D10CreateEffectFromMemory(void *data, SIZE_T len, UIN
     if (!tt_mem_readable(dev, sizeof(void *))) return E_NOTIMPL;
     if (pool && !tt_mem_readable(pool, sizeof(void *))) return E_INVALIDARG;
     if (!tt_mem_readable(data, len)) return E_FAIL;
-    d3d10_fx::EffectImpl *fx = nullptr;
-    HRESULT hr = d3d10_fx::parse_fx10((const BYTE *)data, len, dev, false, &fx);
-    if (hr < 0) return hr;
+    d3d10_fx::EffectImpl *pfx = nullptr;
     if (pool) {
         auto *ep = static_cast<d3d10_fx::ID3D10EffectPool_ *>(pool);
-        auto *pfx = static_cast<d3d10_fx::EffectImpl *>(ep->AsEffect());
-        if (pfx) {
-            pfx->AddRef();
-            fx->pool_fx = pfx;
-            fx->is_child = true;
-            fx->shared_cbs = (UINT)pfx->cbuffers.size();
-            fx->shared_vars = (UINT)pfx->globals.size();
-            for (auto *cb : pfx->cbuffers) fx->cbuffers.push_back(cb);
-            for (auto *g : pfx->globals) fx->globals.push_back(g);
-        }
+        pfx = static_cast<d3d10_fx::EffectImpl *>(ep->AsEffect());
     }
+    d3d10_fx::EffectImpl *fx = nullptr;
+    HRESULT hr = d3d10_fx::parse_fx10((const BYTE *)data, len, dev, false, pfx, &fx);
+    if (hr < 0) return hr;
     *out = static_cast<d3d10_fx::ID3D10Effect_ *>(fx);
     return S_OK;
 }
@@ -2352,7 +2371,7 @@ static WINAPI HRESULT tt_D3D10CreateEffectPoolFromMemory(void *data, SIZE_T len,
     if (!tt_mem_readable(dev, sizeof(void *))) return E_NOTIMPL;
     if (!tt_mem_readable(data, len)) return E_FAIL;
     d3d10_fx::EffectImpl *fx = nullptr;
-    HRESULT hr = d3d10_fx::parse_fx10((const BYTE *)data, len, dev, true, &fx);
+    HRESULT hr = d3d10_fx::parse_fx10((const BYTE *)data, len, dev, true, nullptr, &fx);
     if (hr < 0) return hr;
     *out = static_cast<d3d10_fx::ID3D10EffectPool_ *>(&fx->pool_v);
     return S_OK;
@@ -2429,7 +2448,7 @@ struct Refl11 : tt::IUnknown {
 };
 /* the D3D10 descriptions (d3d10shader.h) up to where D3D11's go on */
 struct shader_desc11 { UINT Version; const char *Creator; UINT counts[26]; UINT InputPrimitive; };
-struct signature_desc11 { const char *SemanticName; UINT SemanticIndex, Register, SystemValueType, ComponentType; BYTE Mask, ReadWriteMask; UINT Stream; };
+struct signature_desc11 { const char *SemanticName; UINT SemanticIndex, Register, SystemValueType, ComponentType; BYTE Mask, ReadWriteMask; UINT Stream, MinPrecision; };
 struct variable_desc11 { const char *Name; UINT StartOffset, Size, uFlags; void *DefaultValue; UINT StartTexture; };
 const size_t SHADER_DESC10 = offsetof(shader_desc11, InputPrimitive), SIGNATURE_DESC10 = offsetof(signature_desc11, Stream),
              VARIABLE_DESC10 = offsetof(variable_desc11, StartTexture), TYPE_DESC10 = 7 * sizeof(UINT);
@@ -2475,11 +2494,11 @@ struct Refl10 final : tt::Com<Refl10, tt::IUnknown> {
     virtual HRESULT WINAPI GetOutputParameterDesc(UINT i, void *d)
     {
         if (!d) return E_INVALIDARG;
-        signature_desc11 full{};
-        HRESULT hr = in->GetOutputParameterDesc(i, &full);
+        union { signature_desc11 s; UINT64 raw[8]; } full{};
+        HRESULT hr = in->GetOutputParameterDesc(i, full.raw);
         if (hr >= 0) {
-            if (full.SystemValueType >= 64u) full.SystemValueType = 0;
-            memcpy(d, &full, SIGNATURE_DESC10);
+            if (full.s.SystemValueType >= 64u) full.s.SystemValueType = 0;
+            memcpy(d, &full.s, SIGNATURE_DESC10);
         }
         return hr;
     }

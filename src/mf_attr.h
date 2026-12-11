@@ -232,15 +232,22 @@ public:
     HRESULT WINAPI SetItem(const GUID &k, const PROPVARIANT &value) override { Value v; if (!from_prop(value, &v)) return MF_E_INVALIDTYPE; return set(k, v); }
     HRESULT WINAPI DeleteItem(const GUID &k) override
     {
+        const GUID *pk = tt_refiid_ptr(k);
+        if (!pk || !tt_mem_readable(pk, sizeof(GUID))) return E_POINTER;
         tt::ScopedLock l(lock_);
-        for (size_t i = 0; i < items_.size(); i++) if (guid_eq(items_[i].first, k)) { items_.erase(items_.begin() + (long)i); break; }
+        for (size_t i = 0; i < items_.size(); i++) if (guid_eq(items_[i].first, *pk)) { items_.erase(items_.begin() + (long)i); break; }
         return S_OK;
     }
     HRESULT WINAPI DeleteAllItems() override { tt::ScopedLock l(lock_); items_.clear(); return S_OK; }
     HRESULT WINAPI SetUINT32(const GUID &k, UINT value) override { Value v; v.vt = T_UINT32; v.u32 = value; return set(k, v); }
     HRESULT WINAPI SetUINT64(const GUID &k, ULONGLONG value) override { Value v; v.vt = T_UINT64; v.u64 = value; return set(k, v); }
     HRESULT WINAPI SetDouble(const GUID &k, double value) override { Value v; v.vt = T_DOUBLE; v.d = value; return set(k, v); }
-    HRESULT WINAPI SetGUID(const GUID &k, const GUID &value) override { Value v; v.vt = T_GUID; v.g = value; return set(k, v); }
+    HRESULT WINAPI SetGUID(const GUID &k, const GUID &value) override
+    {
+        const GUID *pv = tt_refiid_ptr(value);
+        if (!pv || !tt_mem_readable(pv, sizeof(GUID))) return E_POINTER;
+        Value v; v.vt = T_GUID; v.g = *pv; return set(k, v);
+    }
     HRESULT WINAPI SetString(const GUID &k, const WCHAR *value) override
     {
         if (!value) return E_INVALIDARG;

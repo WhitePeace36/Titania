@@ -1558,40 +1558,45 @@ public:
                 }
                 ev->Release();
                 tt_mf_ifaces::ComRef<IMFTransform_> *mft_ref = nullptr;
+                tt_mf_ifaces::ComRef<IMFTransform_> *vp_ref = nullptr;
                 {
                     tt::ScopedLock l(lock_);
                     if (idx < streams_.size() && streams_[idx].dec_mft) {
                         mft_ref = streams_[idx].dec_mft;
                         mft_ref->grab();
+                        if (streams_[idx].vp_mft) {
+                            vp_ref = streams_[idx].vp_mft;
+                            vp_ref->grab();
+                        }
                     }
                 }
                 if (mft_ref && smp) {
                     IMFTransform_ *mft = mft_ref->ptr;
+                    auto make_out_sample = [&](const MFT_OUTPUT_STREAM_INFO_ &osi) -> IMFSample_ * {
+                        if (osi.dwFlags & (0x100u | 0x200u)) return nullptr;
+                        IMFSample_ *os = nullptr;
+                        IMFMediaBuffer_ *ob = nullptr;
+                        DWORD align = osi.cbSize ? osi.cbSize : 1u;
+                        DWORD cb = osi.cbSize >= 65536u ? osi.cbSize : (65536u / align * align);
+                        if (!cb) cb = align;
+                        if (tt_mf_create_sample(&os) >= 0 && os) {
+                            if (tt_mf_create_memory_buffer(cb, &ob) >= 0 && ob) {
+                                os->AddBuffer(ob);
+                                ob->Release();
+                                return os;
+                            }
+                            os->Release();
+                        }
+                        return nullptr;
+                    };
                     if (mft->ProcessInput(0, smp, 0) >= 0) {
                         MFT_OUTPUT_STREAM_INFO_ osi{};
                         mft->GetOutputStreamInfo(0, &osi);
-                        auto make_out_sample = [&]() -> IMFSample_ * {
-                            if (osi.dwFlags & (0x100u | 0x200u)) return nullptr;
-                            IMFSample_ *os = nullptr;
-                            IMFMediaBuffer_ *ob = nullptr;
-                            DWORD align = osi.cbSize ? osi.cbSize : 1u;
-                            DWORD cb = osi.cbSize >= 65536u ? osi.cbSize : (65536u / align * align);
-                            if (!cb) cb = align;
-                            if (tt_mf_create_sample(&os) >= 0 && os) {
-                                if (tt_mf_create_memory_buffer(cb, &ob) >= 0 && ob) {
-                                    os->AddBuffer(ob);
-                                    ob->Release();
-                                    return os;
-                                }
-                                os->Release();
-                            }
-                            return nullptr;
-                        };
                         bool need_more = false;
                         for (int attempt = 0; attempt < 2; attempt++) {
                             MFT_OUTPUT_DATA_BUFFER_ odb{};
                             odb.dwStreamID = 0;
-                            odb.pSample = make_out_sample();
+                            odb.pSample = make_out_sample(osi);
                             DWORD status = 0;
                             HRESULT ohr = mft->ProcessOutput(0, 1, &odb, &status);
                             if (odb.pEvents) odb.pEvents->Release();
@@ -1602,7 +1607,25 @@ public:
                                     if (mft->SetOutputType(0, new_t, 0) >= 0) {
                                         IMFMediaType_ *cur_t = nullptr;
                                         if (mft->GetOutputCurrentType(0, &cur_t) < 0 || !cur_t) { cur_t = new_t; cur_t->AddRef(); }
-                                        MtBox *nb = new (std::nothrow) MtBox(cur_t);
+                                        IMFMediaType_ *final_t = cur_t;
+                                        if (vp_ref) {
+                                            IMFTransform_ *vp = vp_ref->ptr;
+                                            IMFMediaType_ *vp_out = nullptr;
+                                            vp->GetOutputCurrentType(0, &vp_out);
+                                            if (vp->SetInputType(0, cur_t, 0) >= 0 && vp_out) {
+                                                vp->SetOutputType(0, vp_out, 0);
+                                            }
+                                            IMFMediaType_ *vp_cur = nullptr;
+                                            if (vp->GetOutputCurrentType(0, &vp_cur) >= 0 && vp_cur) {
+                                                cur_t->Release();
+                                                final_t = vp_cur;
+                                                if (vp_out) vp_out->Release();
+                                            } else if (vp_out) {
+                                                cur_t->Release();
+                                                final_t = vp_out;
+                                            }
+                                        }
+                                        MtBox *nb = new (std::nothrow) MtBox(final_t);
                                         if (nb) {
                                             MtBox *old_b = nullptr;
                                             {
@@ -1612,7 +1635,7 @@ public:
                                             if (nb) nb->unpin();
                                             if (old_b) old_b->unpin();
                                         } else {
-                                            cur_t->Release();
+                                            final_t->Release();
                                         }
                                         if (stream_flags) *stream_flags |= 0x10u /* MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED */;
                                         mft->GetOutputStreamInfo(0, &osi);
@@ -1631,9 +1654,31 @@ public:
                             }
                             break;
                         }
+                        if (!need_more && vp_ref && smp) {
+                            IMFTransform_ *vp = vp_ref->ptr;
+                            if (vp->ProcessInput(0, smp, 0) >= 0) {
+                                MFT_OUTPUT_STREAM_INFO_ vosi{};
+                                vp->GetOutputStreamInfo(0, &vosi);
+                                MFT_OUTPUT_DATA_BUFFER_ vodb{};
+                                vodb.dwStreamID = 0;
+                                vodb.pSample = make_out_sample(vosi);
+                                DWORD vstatus = 0;
+                                HRESULT vhr = vp->ProcessOutput(0, 1, &vodb, &vstatus);
+                                if (vodb.pEvents) vodb.pEvents->Release();
+                                if (vhr >= 0 && vodb.pSample) {
+                                    smp->Release();
+                                    smp = vodb.pSample;
+                                } else {
+                                    if (vodb.pSample) vodb.pSample->Release();
+                                    if (vhr == (HRESULT)0xC00D6D72 /* MF_E_TRANSFORM_NEED_MORE_INPUT */)
+                                        need_more = true;
+                                }
+                            }
+                        }
                         if (need_more) {
                             smp->Release();
                             mft_ref->drop();
+                            if (vp_ref) vp_ref->drop();
                             HRESULT rhr = sb->p->RequestSample(nullptr);
                             if (rhr < 0) {
                                 sb->unpin();
@@ -1650,8 +1695,10 @@ public:
                         }
                     }
                     mft_ref->drop();
-                } else if (mft_ref) {
-                    mft_ref->drop();
+                    if (vp_ref) vp_ref->drop();
+                } else {
+                    if (mft_ref) mft_ref->drop();
+                    if (vp_ref) vp_ref->drop();
                 }
                 LONGLONG st = 0;
                 if (smp) smp->GetSampleTime(&st);

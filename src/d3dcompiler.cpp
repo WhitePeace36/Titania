@@ -498,7 +498,8 @@ static void fix_dxbc_sig_masks(ID3DBlob_ *blob)
             cur += cnt;
             return true;
         }
-        if (num_comp == 1) op.mask = 0x1;
+        if (num_comp == 0 && (op.type == 14 || op.type == 21 || op.type == 26 || op.type == 27)) op.mask = 0x1;
+        else if (num_comp == 1) op.mask = 0x1;
         else if (num_comp == 2) {
             if (sel_mode == 0) op.mask = (uint8_t)((tok >> 4) & 0xfu);
             else if (sel_mode == 1) { op.is_swizzle = true; op.mask = 0xf; }
@@ -538,28 +539,32 @@ static void fix_dxbc_sig_masks(ID3DBlob_ *blob)
             uint32_t cur = pos + 1;
             uint32_t ext = tok >> 31;
             while (ext && cur < end) ext = rd_w(cur++) >> 31;
-            uint8_t dst_mask = 0xf;
-            bool no_dst = (opc == 0x03 /* BREAKC */ || opc == 0x0c /* CONTINUEC */ || opc == 0x0d /* CUT */ ||
-                           opc == 0x12 /* DISCARD */ || opc == 0x13 /* EMIT */ || opc == 0x16 /* CALL */ ||
-                           opc == 0x17 /* CALLC */ || opc == 0x1f /* IF */ || opc == 0x3a /* SWITCH */ ||
-                           opc == 0x3e /* RET */ || opc == 0x3f /* RETC */);
-            uint32_t n_dst = no_dst ? 0u : ((opc == 0x4d /* SINCOS */ || opc == 0x26 /* IMUL */ || opc == 0x51 /* UMUL */ ||
-                                             opc == 0x4e /* UDIV */ || opc == 0x4f /* UADDC */ || opc == 0x50 /* USUBB */) ? 2u : 1u);
-            uint8_t fixed_src_lanes = (opc == 0x0f /* DP2 */) ? 0x3 : (opc == 0x10 /* DP3 */) ? 0x7 : (opc == 0x11 /* DP4 */) ? 0xf : 0;
+            bool no_dst = (opc == 0x03 /* BREAKC */ || opc == 0x04 /* CALL */ || opc == 0x05 /* CALLC */ ||
+                           opc == 0x08 /* CONTINUEC */ || opc == 0x09 /* CUT */ || opc == 0x0d /* DISCARD */ ||
+                           opc == 0x13 /* EMIT */ || opc == 0x14 /* EMITTHENCUT */ || opc == 0x1f /* IF */ ||
+                           opc == 0x3e /* RET */ || opc == 0x3f /* RETC */ || opc == 0x4c /* SWITCH */ ||
+                           opc == 0x75 /* EMIT_STREAM */ || opc == 0x76 /* CUT_STREAM */ || opc == 0x77 /* EMITTHENCUT_STREAM */);
+            uint32_t n_dst = no_dst ? 0u : ((opc == 0x26 /* IMUL */ || opc == 0x4d /* SINCOS */ || opc == 0x4e /* UDIV */ ||
+                                             opc == 0x51 /* UMUL */ || opc == 0x71 /* SWAPC */ || opc == 0x82 /* UADDC */ ||
+                                             opc == 0x83 /* USUBB */) ? 2u : 1u);
+            bool tex_all = (opc >= 0x45 && opc <= 0x4a) /* SAMPLE* */ || opc == 0x2d /* LD */ || opc == 0x2e /* LD_MS */ ||
+                           opc == 0x6c /* LOD */ || opc == 0x6d /* GATHER4 */ || (opc >= 0x7e && opc <= 0x80) /* GATHER4_* */;
+            uint8_t fixed_src_lanes = tex_all ? 0xf : (opc == 0x0f /* DP2 */) ? 0x3 : (opc == 0x10 /* DP3 */) ? 0x7 : (opc == 0x11 /* DP4 */) ? 0xf : 0;
+            uint8_t dst_mask = 0;
             uint32_t oi = 0;
             while (cur < end) {
                 OpParsed op;
                 if (!parse_op(cur, end, op)) return;
                 bool is_dst = oi < n_dst;
                 if (is_dst) {
-                    if (oi == 0 && op.type != 13 /* NULL */) dst_mask = op.mask;
+                    if (op.type != 13 /* NULL */) dst_mask |= op.mask;
                     if (op.type == 2 /* OUTPUT */ && op.direct && op.reg < 64) out_written[op.reg] |= op.mask;
                     else if (op.type == 21 || op.type == 26 || op.type == 27) depth_written = true;
                     else if (op.type == 14) cov_written = true;
                 } else {
                     uint8_t rmask = op.mask;
                     if (op.is_swizzle) {
-                        uint8_t lanes = fixed_src_lanes ? fixed_src_lanes : dst_mask;
+                        uint8_t lanes = fixed_src_lanes ? fixed_src_lanes : (dst_mask ? dst_mask : 0xf);
                         rmask = 0;
                         for (int c = 0; c < 4; c++)
                             if (lanes & (1u << c)) rmask |= (uint8_t)(1u << ((op.tok >> (4 + 2 * c)) & 3u));
