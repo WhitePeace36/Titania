@@ -2037,21 +2037,43 @@ struct IDirectPlay8ThreadPool_ : IUnknown {
     virtual HRESULT WINAPI DoWork(DWORD dwAllowedTimeSlice, DWORD dwFlags) = 0;
 };
 
+struct DPNMSG_CREATE_THREAD_ {
+    DWORD dwSize;
+    DWORD dwFlags;
+    DWORD dwProcessorNum;
+    void *pvUserContext;
+};
+struct DPNMSG_DESTROY_THREAD_ {
+    DWORD dwSize;
+    DWORD dwProcessorNum;
+    void *pvUserContext;
+};
+
+struct DP8ThreadPoolState {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    bool initialized = false;
+    void *user_ctx = nullptr;
+    HRESULT (WINAPI *handler)(void *, DWORD, void *) = nullptr;
+    std::map<DWORD, DWORD> proc_threads;
+    DWORD default_threads = 0;
+    uint64_t work_calls = 0;
+};
+
+static DP8ThreadPoolState &dp8_tp_state()
+{
+    static DP8ThreadPoolState s;
+    return s;
+}
+
 class DirectPlay8ThreadPoolObj final : public IDirectPlay8ThreadPool_ {
     LONG refs_ = 1;
-    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
-    bool initialized_ = false;
-    void *user_ctx_ = nullptr;
-    void *handler_ = nullptr;
-    std::map<DWORD, DWORD> proc_threads_;
-    DWORD default_threads_ = 1;
-    uint64_t work_calls_ = 0;
 
     static constexpr DWORD kAllProcs = 0xFFFFFFFFu;
     static constexpr DWORD kMaxThreadsPerProc = 64u;
+    static constexpr HRESULT DPNERR_NOTREADY_ = (HRESULT)0x80158540;
 public:
     DirectPlay8ThreadPoolObj() = default;
-    ~DirectPlay8ThreadPoolObj() { pthread_mutex_destroy(&mu_); }
+    ~DirectPlay8ThreadPoolObj() = default;
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2067,35 +2089,56 @@ public:
     HRESULT WINAPI Initialize(void *pvUserContext, void *pfn, DWORD dwFlags) override
     {
         if (dwFlags != 0) return DPNERR_INVALIDFLAGS_;
-        ScopedLock lk(&mu_);
-        if (initialized_) return DPNERR_ALREADYINITIALIZED_;
-        user_ctx_ = pvUserContext;
-        handler_ = pfn;
-        initialized_ = true;
+        if (!pfn) return DPNERR_INVALIDPARAM_;
+        auto &st = dp8_tp_state();
+        ScopedLock lk(&st.mu);
+        if (st.initialized) return DPNERR_ALREADYINITIALIZED_;
+        st.user_ctx = pvUserContext;
+        st.handler = (HRESULT (WINAPI *)(void *, DWORD, void *))pfn;
+        st.default_threads = 0;
+        st.proc_threads.clear();
+        st.initialized = true;
         return DPN_OK_;
     }
     HRESULT WINAPI Close(DWORD dwFlags) override
     {
         if (dwFlags != 0) return DPNERR_INVALIDFLAGS_;
-        ScopedLock lk(&mu_);
-        if (!initialized_) return DPNERR_UNINITIALIZED_;
-        initialized_ = false;
-        user_ctx_ = nullptr;
-        handler_ = nullptr;
-        proc_threads_.clear();
+        auto &st = dp8_tp_state();
+        DWORD old_n = 0;
+        void *uctx = nullptr;
+        HRESULT (WINAPI *h)(void *, DWORD, void *) = nullptr;
+        {
+            ScopedLock lk(&st.mu);
+            if (!st.initialized) return DPNERR_UNINITIALIZED_;
+            old_n = st.default_threads;
+            uctx = st.user_ctx;
+            h = st.handler;
+            st.initialized = false;
+            st.user_ctx = nullptr;
+            st.handler = nullptr;
+            st.default_threads = 0;
+            st.proc_threads.clear();
+        }
+        if (h) {
+            for (DWORD i = 0; i < old_n; i++) {
+                DPNMSG_DESTROY_THREAD_ msg = { sizeof(msg), 0, uctx };
+                h(uctx, 0xFFFF0018u /* DPN_MSGID_DESTROY_THREAD */, &msg);
+            }
+        }
         return DPN_OK_;
     }
     HRESULT WINAPI GetThreadCount(DWORD dwProcessorNum, DWORD *pdwNumThreads, DWORD dwFlags) override
     {
         if (!pdwNumThreads || !tt_mem_writable(pdwNumThreads, sizeof(DWORD))) return DPNERR_INVALIDPOINTER_;
         if (dwFlags != 0) return DPNERR_INVALIDFLAGS_;
-        ScopedLock lk(&mu_);
-        if (!initialized_) return DPNERR_UNINITIALIZED_;
+        auto &st = dp8_tp_state();
+        ScopedLock lk(&st.mu);
+        if (!st.initialized) return DPNERR_UNINITIALIZED_;
         if (dwProcessorNum == kAllProcs) {
-            *pdwNumThreads = default_threads_;
+            *pdwNumThreads = st.default_threads;
         } else {
-            auto it = proc_threads_.find(dwProcessorNum);
-            *pdwNumThreads = (it != proc_threads_.end()) ? it->second : default_threads_;
+            auto it = st.proc_threads.find(dwProcessorNum);
+            *pdwNumThreads = (it != st.proc_threads.end()) ? it->second : st.default_threads;
         }
         return DPN_OK_;
     }
@@ -2103,13 +2146,38 @@ public:
     {
         if (dwFlags != 0) return DPNERR_INVALIDFLAGS_;
         if (dwNumThreads > kMaxThreadsPerProc) return DPNERR_INVALIDPARAM_;
-        ScopedLock lk(&mu_);
-        if (!initialized_) return DPNERR_UNINITIALIZED_;
-        if (dwProcessorNum == kAllProcs) {
-            default_threads_ = dwNumThreads;
-            proc_threads_.clear();
-        } else {
-            proc_threads_[dwProcessorNum] = dwNumThreads;
+        auto &st = dp8_tp_state();
+        DWORD old_n = 0;
+        void *uctx = nullptr;
+        HRESULT (WINAPI *h)(void *, DWORD, void *) = nullptr;
+        {
+            ScopedLock lk(&st.mu);
+            if (!st.initialized) return DPNERR_UNINITIALIZED_;
+            if (dwProcessorNum == kAllProcs) {
+                old_n = st.default_threads;
+                st.default_threads = dwNumThreads;
+                st.proc_threads.clear();
+            } else {
+                auto it = st.proc_threads.find(dwProcessorNum);
+                old_n = (it != st.proc_threads.end()) ? it->second : st.default_threads;
+                st.proc_threads[dwProcessorNum] = dwNumThreads;
+            }
+            uctx = st.user_ctx;
+            h = st.handler;
+        }
+        if (h) {
+            DWORD proc_id = (dwProcessorNum == kAllProcs) ? 0u : dwProcessorNum;
+            if (dwNumThreads > old_n) {
+                for (DWORD i = old_n; i < dwNumThreads; i++) {
+                    DPNMSG_CREATE_THREAD_ msg = { sizeof(msg), 0, proc_id, uctx };
+                    h(uctx, 0xFFFF0017u /* DPN_MSGID_CREATE_THREAD */, &msg);
+                }
+            } else if (dwNumThreads < old_n) {
+                for (DWORD i = dwNumThreads; i < old_n; i++) {
+                    DPNMSG_DESTROY_THREAD_ msg = { sizeof(msg), proc_id, uctx };
+                    h(uctx, 0xFFFF0018u /* DPN_MSGID_DESTROY_THREAD */, &msg);
+                }
+            }
         }
         return DPN_OK_;
     }
@@ -2117,9 +2185,13 @@ public:
     {
         (void)dwAllowedTimeSlice;
         if (dwFlags != 0) return DPNERR_INVALIDFLAGS_;
-        ScopedLock lk(&mu_);
-        if (!initialized_) return DPNERR_UNINITIALIZED_;
-        work_calls_++;
+        auto &st = dp8_tp_state();
+        ScopedLock lk(&st.mu);
+        if (!st.initialized) return DPNERR_UNINITIALIZED_;
+        if (st.default_threads > 0) return DPNERR_NOTREADY_;
+        for (const auto &kv : st.proc_threads)
+            if (kv.second > 0) return DPNERR_NOTREADY_;
+        st.work_calls++;
         return DPN_OK_;
     }
 };

@@ -798,19 +798,21 @@ HRESULT OutputPin::Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
         if (receiver->QueryDirection(&d) >= 0 && d != PINDIR_INPUT) return VFW_E_INVALID_DIRECTION;
         if (mt && !(mt->majortype == GUID_NULL_) && !(mt->subtype == GUID_NULL_) && !(mt->formattype == GUID_NULL_))
             return try_connect(receiver, mt);
-        for (int i = 0;; i++) {
-            AM_MEDIA_TYPE t = {};
-            if (get_type(i, &t) != S_OK) { mt_free(&t); break; }
-            HRESULT hr = mt_match(mt, &t) ? try_connect(receiver, &t) : VFW_E_TYPE_NOT_ACCEPTED;
-            mt_free(&t);
-            if (hr >= 0) return hr;
-        }
         if (receiver->EnumMediaTypes(&e) >= 0 && e) {
             AM_MEDIA_TYPE *t;
             ULONG got;
             while (e->Next(1, &t, &got) == S_OK && got == 1) {
                 HRESULT hr = mt_match(mt, t) && check_type(t) == S_OK ? try_connect(receiver, t) : VFW_E_TYPE_NOT_ACCEPTED;
                 mt_delete(t);
+                if (hr >= 0) { res = hr; break; }
+            }
+        }
+        if (res < 0) {
+            for (int i = 0;; i++) {
+                AM_MEDIA_TYPE t = {};
+                if (get_type(i, &t) != S_OK) { mt_free(&t); break; }
+                HRESULT hr = mt_match(mt, &t) ? try_connect(receiver, &t) : VFW_E_TYPE_NOT_ACCEPTED;
+                mt_free(&t);
                 if (hr >= 0) { res = hr; break; }
             }
         }
@@ -1096,7 +1098,7 @@ HRESULT BaseFilter::GetState(DWORD ms, FILTER_STATE *state)
     pthread_mutex_lock(&lock_);
     REFERENCE_TIME deadline = now_100ns() + (REFERENCE_TIME)ms * 10000;
     HRESULT hr;
-    while ((hr = intermediate()) != S_OK && state_ != State_Stopped) {
+    while ((hr = intermediate()) == VFW_S_STATE_INTERMEDIATE && state_ != State_Stopped) {
         REFERENCE_TIME n = now_100ns();
         if (ms != 0xFFFFFFFF && n >= deadline) break;
         cond_wait_ms(&cond_, &lock_, ms == 0xFFFFFFFF ? 50 : (DWORD)((deadline - n) / 10000 + 1));
