@@ -2392,6 +2392,202 @@ static WINAPI HRESULT tt_CreateStdDispatch(tt::IUnknown *outer, void *self, ITyp
     return S_OK;
 }
 
+/* ---- Automation typelib proxy/stub factory (CLSID_PSOAInterface / CLSID_PSDispatch) ---- */
+namespace tt_oleaut_psoa {
+struct IRpcStubBuffer_oa : tt::IUnknown {
+    virtual HRESULT WINAPI Connect(tt::IUnknown *server) = 0;
+    virtual void WINAPI Disconnect() = 0;
+    virtual HRESULT WINAPI Invoke(void *msg, tt::IUnknown *channel) = 0;
+    virtual IRpcStubBuffer_oa *WINAPI IsIIDSupported(const GUID &iid) = 0;
+    virtual ULONG WINAPI CountRefs() = 0;
+    virtual HRESULT WINAPI DebugServerQueryInterface(void **ppv) = 0;
+    virtual void WINAPI DebugServerRelease(void *pv) = 0;
+};
+struct IRpcProxyBuffer_oa : tt::IUnknown {
+    virtual HRESULT WINAPI Connect(tt::IUnknown *channel) = 0;
+    virtual void WINAPI Disconnect() = 0;
+};
+struct IPSFactoryBuffer_oa : tt::IUnknown {
+    virtual HRESULT WINAPI CreateProxy(tt::IUnknown *outer, const GUID &iid, void **proxy, void **ppv) = 0;
+    virtual HRESULT WINAPI CreateStub(const GUID &iid, tt::IUnknown *server, void **stub) = 0;
+};
+} // namespace tt_oleaut_psoa
+
+namespace {
+using namespace tt_oleaut_psoa;
+TT_GUID(IID_IPSFactoryBuffer_oa, 0xD5F569D0, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
+TT_GUID(IID_IRpcStubBuffer_oa,   0xD5F56AFC, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
+
+static bool parse_guid_w(const WCHAR *s, GUID *out)
+{
+    if (!s || !out) return false;
+    char a[64];
+    tt_utf16_to_utf8(s, -1, a, sizeof a);
+    unsigned d1, d2, d3, b[8];
+    if (sscanf(a, "{%8x-%4x-%4x-%2x%2x-%2x%2x%2x%2x%2x%2x}",
+               &d1, &d2, &d3, &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &b[6], &b[7]) != 11)
+        return false;
+    out->d1 = d1; out->d2 = (WORD)d2; out->d3 = (WORD)d3;
+    for (int i = 0; i < 8; i++) out->d4[i] = (BYTE)b[i];
+    return true;
+}
+
+static HRESULT psoa_verify_interface(const GUID &iid)
+{
+    if (iid == IID_IUnknown || iid == IID_IDispatch_) return S_OK;
+    char ig[40], key[96];
+    gstr(iid, ig);
+    snprintf(key, sizeof key, "Interface\\%s\\TypeLib", ig);
+    HANDLE hk = nullptr;
+    if (fn<open_t>("advapi32", "RegOpenKeyExW")(HKCR, tt::U16(key).c_str(), 0, 0x20019 /* KEY_READ */, &hk))
+        return TYPE_E_LIBNOTREGISTERED;
+    WCHAR lib_w[64] = {}, ver_w[32] = {};
+    DWORD nlib = sizeof lib_w, nver = sizeof ver_w;
+    bool have_lib = !fn<getv_t>("advapi32", "RegGetValueW")(hk, nullptr, nullptr, 2, nullptr, lib_w, &nlib) && lib_w[0];
+    bool have_ver = !fn<getv_t>("advapi32", "RegGetValueW")(hk, nullptr, tt::U16("Version").c_str(), 2, nullptr, ver_w, &nver) && ver_w[0];
+    fn<close_t>("advapi32", "RegCloseKey")(hk);
+    GUID lib_id{};
+    if (!have_lib || !parse_guid_w(lib_w, &lib_id)) return TYPE_E_LIBNOTREGISTERED;
+    WORD ma = 0xFFFF, mi = 0xFFFF;
+    if (have_ver) {
+        char va[32]; tt_utf16_to_utf8(ver_w, -1, va, sizeof va);
+        char *e = nullptr;
+        unsigned long vma = strtoul(va, &e, 16);
+        if (e && *e == '.') {
+            unsigned long vmi = strtoul(e + 1, &e, 16);
+            if (e && !*e && vma <= 0xFFFF && vmi <= 0xFFFF) { ma = (WORD)vma; mi = (WORD)vmi; }
+        }
+    }
+    ITypeLib *tl = nullptr;
+    HRESULT hr = load_reg_typelib(lib_id, ma, mi, 0, &tl);
+    if (hr < 0 || !tl) return hr < 0 ? hr : TYPE_E_LIBNOTREGISTERED;
+    ITypeInfo *ti = nullptr;
+    hr = tl->GetTypeInfoOfGuid(iid, &ti);
+    if (ti) ti->Release();
+    tl->Release();
+    return hr;
+}
+
+class PSOAStubBuffer final : public tt::Com<PSOAStubBuffer, IRpcStubBuffer_oa> {
+    GUID iid_;
+    std::shared_ptr<tt::IUnknown> server_;
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+public:
+    explicit PSOAStubBuffer(const GUID &iid) : iid_(iid) {}
+    ~PSOAStubBuffer()
+    {
+        Disconnect();
+        pthread_mutex_destroy(&mu_);
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IRpcStubBuffer_oa });
+    }
+    HRESULT WINAPI Connect(tt::IUnknown *server) override
+    {
+        std::shared_ptr<tt::IUnknown> next;
+        if (server) {
+            if (!tt_mem_readable(server, sizeof(void *))) return E_INVALIDARG;
+            server->AddRef();
+            next = std::shared_ptr<tt::IUnknown>(server, [](tt::IUnknown *p) { p->Release(); });
+        }
+        std::shared_ptr<tt::IUnknown> old;
+        pthread_mutex_lock(&mu_);
+        old = std::move(server_);
+        server_ = std::move(next);
+        pthread_mutex_unlock(&mu_);
+        old.reset();
+        return S_OK;
+    }
+    void WINAPI Disconnect() override
+    {
+        std::shared_ptr<tt::IUnknown> old;
+        pthread_mutex_lock(&mu_);
+        old = std::move(server_);
+        pthread_mutex_unlock(&mu_);
+        old.reset();
+    }
+    HRESULT WINAPI Invoke(void *, tt::IUnknown *) override { return E_NOTIMPL; }
+    IRpcStubBuffer_oa *WINAPI IsIIDSupported(const GUID &iid) override
+    {
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID)) || !(*p == iid_)) return nullptr;
+        AddRef();
+        return this;
+    }
+    ULONG WINAPI CountRefs() override
+    {
+        pthread_mutex_lock(&mu_);
+        ULONG n = server_ ? 1u : 0u;
+        pthread_mutex_unlock(&mu_);
+        return n;
+    }
+    HRESULT WINAPI DebugServerQueryInterface(void **ppv) override
+    {
+        if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+        std::shared_ptr<tt::IUnknown> keep;
+        pthread_mutex_lock(&mu_);
+        keep = server_;
+        pthread_mutex_unlock(&mu_);
+        if (keep) keep->AddRef();
+        *ppv = keep.get();
+        return keep ? S_OK : E_NOINTERFACE;
+    }
+    void WINAPI DebugServerRelease(void *pv) override
+    {
+        if (pv && tt_mem_readable(pv, sizeof(void *))) static_cast<tt::IUnknown *>(pv)->Release();
+    }
+};
+
+class PSOAFactoryBuffer final : public tt::Com<PSOAFactoryBuffer, IPSFactoryBuffer_oa> {
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return qi(iid, out, { &IID_IPSFactoryBuffer_oa });
+    }
+    HRESULT WINAPI CreateProxy(tt::IUnknown *, const GUID &iid, void **proxy, void **ppv) override
+    {
+        if (proxy && tt_mem_writable(proxy, sizeof(void *))) *proxy = nullptr;
+        if (ppv && tt_mem_writable(ppv, sizeof(void *))) *ppv = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
+        HRESULT hr = psoa_verify_interface(*p);
+        return hr < 0 ? hr : E_NOTIMPL;
+    }
+    HRESULT WINAPI CreateStub(const GUID &iid, tt::IUnknown *server, void **stub) override
+    {
+        if (!stub || !tt_mem_writable(stub, sizeof(void *))) return E_POINTER;
+        *stub = nullptr;
+        const GUID *p = tt_refiid_ptr(iid);
+        if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
+        GUID g{};
+        memcpy(&g, p, sizeof g);
+        HRESULT hr = psoa_verify_interface(g);
+        if (hr < 0) return hr;
+        auto *sb = new (std::nothrow) PSOAStubBuffer(g);
+        if (!sb) return E_OUTOFMEMORY;
+        if (server) {
+            hr = sb->Connect(server);
+            if (hr < 0) { sb->Release(); return hr; }
+        }
+        *stub = static_cast<IRpcStubBuffer_oa *>(sb);
+        return S_OK;
+    }
+};
+
+HRESULT create_psoa_factory(const GUID &iid, void **out)
+{
+    auto *f = new (std::nothrow) PSOAFactoryBuffer();
+    if (!f) return E_OUTOFMEMORY;
+    HRESULT hr = f->QueryInterface(iid, out);
+    f->Release();
+    return hr;
+}
+} // namespace
+
+TT_COM_CLASS(PSOAInterface, CLSID_PSOAInterface, create_psoa_factory)
+TT_COM_CLASS(PSDispatch, CLSID_PSDispatch, create_psoa_factory)
+
 TT_EXPORTS("oleaut32", oleaut32_typelib,
     TT_X(LoadTypeLib), TT_X(LoadTypeLibEx), TT_X(LoadRegTypeLib), TT_X(RegisterTypeLib), TT_X(RegisterTypeLibForUser),
     TT_X(UnRegisterTypeLib), TT_X(UnRegisterTypeLibForUser), TT_X(QueryPathOfRegTypeLib), TT_X(OaEnablePerUserTLibRegistration),

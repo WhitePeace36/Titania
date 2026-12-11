@@ -464,7 +464,25 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         if (!m || !u) return E_INVALIDARG;
         std::string mm = utf8(m), uu = utf8(u);
         if (mm.empty() || mm.find_first_of(" \t\r\n") != std::string::npos) return E_INVALIDARG;
+        std::string base;
+        { tt::ScopedLock l(mu); base = site_url; }
         size_t colon = uu.find("://");
+        if (colon == std::string::npos && !base.empty()) {
+            size_t bcol = base.find("://");
+            if (bcol != std::string::npos) {
+                if (uu.size() >= 2 && uu[0] == '/' && uu[1] == '/') {
+                    uu = base.substr(0, bcol + 1) + uu;
+                } else if (!uu.empty() && uu[0] == '/') {
+                    size_t sl = base.find('/', bcol + 3);
+                    uu = (sl == std::string::npos ? base : base.substr(0, sl)) + uu;
+                } else {
+                    size_t sl = base.rfind('/');
+                    if (sl != std::string::npos && sl >= bcol + 3) uu = base.substr(0, sl + 1) + uu;
+                    else uu = base + "/" + uu;
+                }
+                colon = uu.find("://");
+            }
+        }
         std::string scheme = colon == std::string::npos ? "" : uu.substr(0, colon);
         for (char &c : scheme) c = (char)tolower((unsigned char)c);
         if (colon == std::string::npos || colon == 0) return from_win32(12005);   /* ERROR_WINHTTP_INVALID_URL */
@@ -531,13 +549,14 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         return S_OK;
     }
     /* the request body: text (UTF-8), bytes, one of our documents, or a stream */
-    static HRESULT body_bytes(const VARIANT &in, std::string &out)
+    static HRESULT body_bytes(const VARIANT &in, std::string &out, bool *is_text = NULL)
     {
+        if (is_text) *is_text = false;
         VARIANT v = in;
         if (v.vt == (VT_VARIANT | VT_BYREF) && v.pvarVal) v = *v.pvarVal;
         switch (v.vt) {
         case VT_EMPTY: case VT_NULL: case VT_ERROR: return S_OK;
-        case VT_BSTR: out = utf8(v.bstrVal); return S_OK;
+        case VT_BSTR: out = utf8(v.bstrVal); if (is_text) *is_text = true; return S_OK;
         case VT_ARRAY | VT_UI1: case VT_ARRAY | VT_I1:
             if (v.parray) {
                 if (v.parray->cDims < 1) return E_INVALIDARG;
@@ -555,6 +574,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             VARIANT c; tt_VariantInit(&c);
             if (tt_VariantChangeType(&c, &v, 0, VT_BSTR) < 0) return E_INVALIDARG;
             out = utf8(c.bstrVal); tt_VariantClear(&c);
+            if (is_text) *is_text = true;
             return S_OK;
         }
         }
@@ -571,13 +591,21 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         pthread_cond_broadcast(&done_cv);
     }
     /* the transfer for the request set up by open(); mu held */
-    HRESULT start_locked(const std::string &data, tt_http_req **out)
+    HRESULT start_locked(const std::string &data, bool body_is_text, tt_http_req **out)
     {
         *out = NULL;
         if (state != LOADING || !xfer_done) return E_FAIL;
         tt_http_req *r = new tt_http_req();
         r->method = method; r->url = url; r->user = user; r->pass = pass;
         r->headers = headers;
+        auto has_hdr = [&](const char *nm) {
+            for (const auto &p : r->headers) if (!strcasecmp(p.first.c_str(), nm)) return true;
+            return false;
+        };
+        if (!site_url.empty() && !has_hdr("Referer"))
+            r->headers.push_back({ "Referer", site_url });
+        if (body_is_text && !data.empty() && !has_hdr("Content-Type"))
+            r->headers.push_back({ "Content-Type", "text/plain;charset=UTF-8" });
         r->agent = "Mozilla/4.0 (compatible; Win32; WinHttp.WinHttpRequest.5)";
         r->connect_ms = timeout_connect; r->recv_ms = timeout_recv;
         /* SXH_SERVER_CERT_IGNORE_*: each flag drops one check, the default verifies everything */
@@ -624,7 +652,8 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         /* read the request body and ensure the message window outside mu: body_bytes may invoke
          * guest IStream/IDispatch/MSXML methods and thread_window calls CreateWindowExW */
         std::string data;
-        HRESULT hr_body = body_bytes(b, data);
+        bool body_is_text = false;
+        HRESULT hr_body = body_bytes(b, data, &body_is_text);
         if (hr_body < 0) return hr_body;
         HWND w = as ? thread_window() : NULL;
         tt_http_req *r = NULL;
@@ -637,7 +666,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                 if (async_mode && !w) {
                     need_wnd = true;
                 } else {
-                    HRESULT hr = start_locked(data, &r);
+                    HRESULT hr = start_locked(data, body_is_text, &r);
                     if (hr < 0) return hr;
                     as = async_mode;
                     if (as) {

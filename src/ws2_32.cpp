@@ -1638,7 +1638,7 @@ SOCKET tt_ws2::sock_handle(int fd, int family, int type, int proto, bool inherit
     o->u.file.fd = fd;
     tt_sock *s = sock_new(o, family, type, proto);
     s->provider = true;
-    HANDLE h = tt_handle_alloc(o);
+    HANDLE h = tt_handle_alloc_access(o, 0x0016019Fu /* FILE_GENERIC_READ | FILE_GENERIC_WRITE | WRITE_DAC */);
     if (!h) { tt_object_release(o); set_wsa(WSAEMFILE); return INVALID_SOCKET; }
     if (inherit) tt_handle_set_flags(h, 1, 1);   /* sockets are inheritable unless WSA_FLAG_NO_HANDLE_INHERIT */
     if (out) *out = s;
@@ -2092,7 +2092,7 @@ void tt_sock_apc_kick(tt_thread *t)
     if (tid) syscall(SYS_tgkill, getpid(), tid, SIG_SOCKWAKE);
 }
 /* blocking or non-blocking receive into an iovec list */
-ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable)
+ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable, bool force_block)
 {
     ssize_t n;
     if (udp_icmp_recv_pending(r.s)) { int e = errno; reenable(r.s, WS_FD_READ | WS_FD_OOB); errno = e; return -1; }
@@ -2101,7 +2101,7 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable)
         if (n >= 0) break;
         if (errno == EINTR) continue;
         if (int u = udp_icmp_recv(r.s, r.fd, errno); u >= 0) { if (u) { errno = ECONNRESET; break; } continue; }
-        if (errno != EAGAIN || udp_icmp_recv_pending(r.s) || r.s->nonblock) break;   /* a reset a wait or poll found */
+        if (errno != EAGAIN || udp_icmp_recv_pending(r.s) || (!force_block && r.s->nonblock)) break;   /* a reset a wait or poll found */
         if (!wait_fd(r.s, r.fd, (flags & MSG_OOB) ? POLLPRI : POLLIN, r.s->rcv_ms, alertable)) break;
     }
     int e = errno;
@@ -2115,7 +2115,7 @@ ssize_t tt_ws2::do_recvmsg(sref &r, msghdr *m, int flags, bool alertable)
     return n;
 }
 /* blocking stream sends return once everything is buffered */
-ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockaddr *to, socklen_t tl, int flags, const char *ctl, size_t ctl_len, bool alertable)
+ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockaddr *to, socklen_t tl, int flags, const char *ctl, size_t ctl_len, bool alertable, bool force_block)
 {
     size_t total = 0, sent = 0;
     for (int i = 0; i < niov; i++) total += iov[i].iov_len;
@@ -2127,12 +2127,12 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
         ssize_t k = sendmsg(r.fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (flags & MSG_OOB));
         if (k >= 0) {
             sent += (size_t)k;
-            if (sent >= total || r.s->type != SOCK_STREAM || r.s->nonblock) break;
+            if (sent >= total || r.s->type != SOCK_STREAM || (!force_block && r.s->nonblock)) break;
             continue;
         }
         if (errno == EINTR || udp_icmp_send(r.s, r.fd, errno)) continue;
         if (errno == EAGAIN) {
-            if (r.s->nonblock) { if (sent) break; reenable(r.s, WS_FD_WRITE, true); errno = EAGAIN; return -1; }
+            if (!force_block && r.s->nonblock) { if (sent) break; reenable(r.s, WS_FD_WRITE, true); errno = EAGAIN; return -1; }
             if (!wait_fd(r.s, r.fd, POLLOUT, r.s->snd_ms, alertable)) { if (sent) break; return -1; }
             continue;
         }
@@ -2142,9 +2142,9 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
     }
     return (ssize_t)sent;
 }
-ssize_t tt_ws2::do_sendmsg(sref &r, const iovec *iov, int niov, const sockaddr *to, socklen_t tl, int flags, const std::vector<char> *ctl, bool alertable)
+ssize_t tt_ws2::do_sendmsg(sref &r, const iovec *iov, int niov, const sockaddr *to, socklen_t tl, int flags, const std::vector<char> *ctl, bool alertable, bool force_block)
 {
-    return do_sendmsg_raw(r, iov, niov, to, tl, flags, ctl && !ctl->empty() ? ctl->data() : nullptr, ctl ? ctl->size() : 0, alertable);
+    return do_sendmsg_raw(r, iov, niov, to, tl, flags, ctl && !ctl->empty() ? ctl->data() : nullptr, ctl ? ctl->size() : 0, alertable, force_block);
 }
 
 /* ReadFile/WriteFile on a socket handle */
@@ -2164,9 +2164,9 @@ int tt_sock_file_io(tt_object *o, void *buf, DWORD n, DWORD *done, void *ovp, bo
     }
     iovec v = { buf, n };
     ssize_t k;
-    /* a synchronous ReadFile/WriteFile is not alertable on Windows: APCs wait */
-    if (write) k = do_sendmsg(r, &v, 1, nullptr, 0, 0, nullptr, false);
-    else { msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1; k = do_recvmsg(r, &m, 0, false); }
+    /* a synchronous ReadFile/WriteFile is not alertable on Windows and always blocks even on non-blocking sockets */
+    if (write) k = do_sendmsg(r, &v, 1, nullptr, 0, 0, nullptr, false, true);
+    else { msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1; k = do_recvmsg(r, &m, 0, false, true); }
     if (k < 0) { fail(); return 0; }
     if (done) *done = (DWORD)k;
     return 1;

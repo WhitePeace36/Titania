@@ -3467,7 +3467,32 @@ template <class I> HRESULT WINAPI NodeImpl<I>::get_xml(BSTR *out)
 /* XSLPattern (the default selection language of msxml 2.x/3.0 documents) matches element names by
  * their qualified name, whatever their namespace: "UX" finds <UX xmlns="urn:x"> (WiX Burn's manifest
  * reader relies on it). As XPath, every element name test becomes *[name()='qname']. */
-static std::string xsl_pattern_to_xpath(const std::string &e)
+static void xsl_nodetype_fn(xmlXPathParserContextPtr ctxt, int nargs)
+{
+    if (nargs != 0) { xmlXPathSetArityError(ctxt); return; }
+    xmlNodePtr n = ctxt->context->node;
+    double nt = 0;
+    if (n) {
+        switch (n->type) {
+        case XML_ELEMENT_NODE:       nt = 1; break;
+        case XML_ATTRIBUTE_NODE:     nt = 2; break;
+        case XML_TEXT_NODE:          nt = 3; break;
+        case XML_CDATA_SECTION_NODE: nt = 4; break;
+        case XML_ENTITY_REF_NODE:    nt = 5; break;
+        case XML_ENTITY_NODE:        nt = 6; break;
+        case XML_PI_NODE:            nt = 7; break;
+        case XML_COMMENT_NODE:       nt = 8; break;
+        case XML_DOCUMENT_NODE:      nt = 9; break;
+        case XML_DTD_NODE:           nt = 10; break;
+        case XML_DOCUMENT_FRAG_NODE: nt = 11; break;
+        case XML_NOTATION_NODE:      nt = 12; break;
+        default: break;
+        }
+    }
+    valuePush(ctxt, xmlXPathNewFloat(nt));
+}
+
+static std::string xsl_pattern_to_xpath(const std::string &e, bool *bad = nullptr)
 {
     std::string o;
     char prev = 0;   /* last significant character emitted */
@@ -3479,16 +3504,106 @@ static std::string xsl_pattern_to_xpath(const std::string &e)
             o.append(e, i, j - i + 1); i = j + 1; prev = 'a';
             continue;
         }
+        if (c == '$') {
+            size_t j = e.find('$', i + 1);
+            if (j != std::string::npos && j > i + 1) {
+                std::string op = e.substr(i + 1, j - i - 1);
+                for (char &ch : op) ch = (char)tolower((unsigned char)ch);
+                i = j + 1;
+                if (op == "eq" || op == "ieq") { o += " = "; prev = '='; continue; }
+                if (op == "ne" || op == "ine") { o += " != "; prev = '='; continue; }
+                if (op == "lt" || op == "ilt") { o += " < "; prev = '<'; continue; }
+                if (op == "le" || op == "ile") { o += " <= "; prev = '<'; continue; }
+                if (op == "gt" || op == "igt") { o += " > "; prev = '>'; continue; }
+                if (op == "ge" || op == "ige") { o += " >= "; prev = '>'; continue; }
+                if (op == "and") { o += " and "; prev = '('; continue; }
+                if (op == "or")  { o += " or "; prev = '('; continue; }
+                if (op == "any" || op == "all") { o += " "; continue; }
+                if (op == "not") {
+                    while (i < e.size() && isspace((unsigned char)e[i])) i++;
+                    /* Wrap remainder of current predicate/paren group in not(...) */
+                    int dep = 0;
+                    size_t start = i, end = i;
+                    while (end < e.size()) {
+                        char ec = e[end];
+                        if (ec == '\'' || ec == '"') {
+                            size_t q = e.find(ec, end + 1);
+                            end = (q == std::string::npos) ? e.size() : q + 1;
+                            continue;
+                        }
+                        if (ec == '(' || ec == '[') dep++;
+                        else if (ec == ')' || ec == ']') { if (dep == 0) break; dep--; }
+                        else if (dep == 0 && (ec == '|' || ec == '&')) break;
+                        end++;
+                    }
+                    bool sub_bad = false;
+                    std::string inner = xsl_pattern_to_xpath(e.substr(start, end - start), &sub_bad);
+                    if (sub_bad && bad) *bad = true;
+                    o += "not(" + inner + ")";
+                    i = end; prev = ')';
+                    continue;
+                }
+            }
+        }
+        if (c == '|' && i + 1 < e.size() && e[i + 1] == '|') {
+            o += " or "; i += 2; prev = '('; continue;
+        }
+        if (c == '&' && i + 1 < e.size() && e[i + 1] == '&') {
+            o += " and "; i += 2; prev = '('; continue;
+        }
+        if (c == '[') {
+            /* XSLPattern numeric predicate [N] is 0-based -> XPath [N+1] */
+            size_t k = i + 1;
+            while (k < e.size() && isspace((unsigned char)e[k])) k++;
+            size_t num_s = k;
+            bool has_digit = false;
+            while (k < e.size() && isdigit((unsigned char)e[k])) { has_digit = true; k++; }
+            if (k < e.size() && e[k] == '.') { k++; while (k < e.size() && isdigit((unsigned char)e[k])) k++; }
+            size_t num_e = k;
+            while (k < e.size() && isspace((unsigned char)e[k])) k++;
+            if (has_digit && k < e.size() && e[k] == ']') {
+                double nv = strtod(e.substr(num_s, num_e - num_s).c_str(), nullptr);
+                char nb[64];
+                snprintf(nb, sizeof nb, "[position()=%g]", nv + 1.0);
+                o += nb;
+                i = k + 1; prev = ']';
+                continue;
+            }
+        }
         if (isalpha((unsigned char)c) || c == '_') {
             size_t j = i;
             while (j < e.size() && (isalnum((unsigned char)e[j]) || e[j] == '_' || e[j] == '-' || e[j] == '.' || (e[j] == ':' && j + 1 < e.size() && e[j + 1] != ':'))) j++;
             std::string name = e.substr(i, j - i);
             size_t k = j;
-            while (k < e.size() && e[k] == ' ') k++;
+            while (k < e.size() && isspace((unsigned char)e[k])) k++;
             bool func = k < e.size() && e[k] == '(';
             bool axis = k + 1 < e.size() && e[k] == ':' && e[k + 1] == ':';
             bool attr = prev == '@';
             bool op = (name == "and" || name == "or" || name == "div" || name == "mod") && prev && !strchr("/[(@,|", prev);
+            if (func && (name == "attribute" || name == "element" || name == "pi" || name == "textnode" ||
+                         name == "index" || name == "end" || name == "nodeName")) {
+                size_t rp = e.find(')', k + 1);
+                if (rp != std::string::npos) {
+                    std::string arg = e.substr(k + 1, rp - (k + 1));
+                    size_t a0 = 0, a1 = arg.size();
+                    while (a0 < a1 && isspace((unsigned char)arg[a0])) a0++;
+                    while (a1 > a0 && isspace((unsigned char)arg[a1 - 1])) a1--;
+                    arg = arg.substr(a0, a1 - a0);
+                    if (name == "index" && arg.empty()) { o += "(position()-1)"; i = rp + 1; prev = ')'; continue; }
+                    if (name == "end" && arg.empty()) { o += "(position()=last())"; i = rp + 1; prev = ')'; continue; }
+                    if (name == "nodeName" && arg.empty()) { o += "name()"; i = rp + 1; prev = ')'; continue; }
+                    if (name == "textnode" && arg.empty()) { o += "text()"; i = rp + 1; prev = ')'; continue; }
+                    if (name == "attribute" || name == "element" || name == "pi") {
+                        bool quoted = arg.size() >= 2 && ((arg.front() == '\'' && arg.back() == '\'') || (arg.front() == '"' && arg.back() == '"'));
+                        if (!arg.empty() && !quoted) { if (bad) *bad = true; return ""; }
+                        std::string inner = quoted ? arg.substr(1, arg.size() - 2) : "";
+                        if (name == "attribute") o += (inner.empty() || inner == "*") ? "@*" : ("@" + inner);
+                        else if (name == "element") o += (inner.empty() || inner == "*") ? "*" : ("*[name()='" + inner + "']");
+                        else o += (inner.empty() || inner == "*") ? "processing-instruction()" : ("processing-instruction('" + inner + "')");
+                        i = rp + 1; prev = ')'; continue;
+                    }
+                }
+            }
             if (attr && name.find(':') != std::string::npos) o += "*[name()='" + name + "']";   /* @p:n */
             else if (func || axis || attr || op) o += name;
             else o += "*[name()='" + name + "']";
@@ -3502,7 +3617,7 @@ static std::string xsl_pattern_to_xpath(const std::string &e)
             continue;
         }
         o += c;
-        if (c != ' ') prev = c;
+        if (!isspace((unsigned char)c)) prev = c;
         i++;
     }
     return o;
@@ -3512,9 +3627,13 @@ static std::string xsl_pattern_to_xpath(const std::string &e)
 static std::vector<xmlNodePtr> xpath(Document *doc, xmlNodePtr ctx, const std::string &expr_in, HRESULT *hr)
 {
     std::vector<xmlNodePtr> out;
-    std::string expr = doc->sel_lang == "XSLPattern" ? xsl_pattern_to_xpath(expr_in) : expr_in;
+    bool bad_pat = false;
+    std::string expr = doc->sel_lang == "XSLPattern" ? xsl_pattern_to_xpath(expr_in, &bad_pat) : expr_in;
+    if (bad_pat) { *hr = E_FAIL; return out; }
     xmlXPathContextPtr x = xmlXPathNewContext(doc->xdoc);
     x->node = ctx;
+    if (doc->sel_lang == "XSLPattern")
+        xmlXPathRegisterFunc(x, X("nodeType"), xsl_nodetype_fn);
     const std::string &ns = doc->sel_ns;
     for (size_t p = ns.find("xmlns"); p != std::string::npos; p = ns.find("xmlns", p + 5)) {
         size_t colon = p + 5, eq = ns.find('=', colon);

@@ -488,7 +488,8 @@ static bool map_option(int level, int opt, int *hl, int *ho, int *kind)
         case 18: *ho = IP_UNBLOCK_SOURCE; *kind = K_SPECIAL; return true;
         case 19: *ho = IP_PKTINFO; return true;
         case 21: *ho = IP_RECVTTL; return true;                         /* IP_RECVTTL / IP_HOPLIMIT */
-        case 28: case 32: case 76: *kind = K_EMU; return true;          /* IP_IFLIST, IP_RTHDR, IP_USER_MTU */
+        case 22: case 24: case 25: case 28: case 29: case 32: case 38: case 47:
+        case 51: case 60: case 70: case 75: case 76: *kind = K_EMU; return true; /* IP_RECEIVE_BROADCAST..IP_USER_MTU */
         case 31: *ho = IP_UNICAST_IF; return true;                      /* an interface index in network order on both */
         case 40: case 50: *ho = IP_RECVTOS; *kind = K_SPECIAL; return true;   /* IP_RECVTOS, IP_RECVECN */
         case 71: *ho = IP_MTU_DISCOVER; *kind = K_SPECIAL; return true;
@@ -499,7 +500,8 @@ static bool map_option(int level, int opt, int *hl, int *ho, int *kind)
     if (level == 41) {   /* IPPROTO_IPV6 */
         *hl = IPPROTO_IPV6;
         switch (opt) {
-        case 1: case 28: case 32: case 76: *kind = K_EMU; return true;  /* IPV6_HOPOPTS, IPV6_IFLIST, IPV6_RTHDR, IPV6_USER_MTU */
+        case 1: case 24: case 25: case 28: case 29: case 32: case 38: case 47:
+        case 51: case 60: case 70: case 75: case 76: *kind = K_EMU; return true; /* IPV6_HOPOPTS..IPV6_USER_MTU */
         case 2: *kind = K_EMU; return true;                             /* IPV6_HDRINCL (RAW only) */
         case 4: *ho = IPV6_UNICAST_HOPS; return true;
         case 9: *ho = IPV6_MULTICAST_IF; return true;
@@ -568,9 +570,12 @@ static bool sockopt_invalid_for_type(int type, int level, int opt)
 {
     if (level != 0 && level != 41) return false;
     if (opt == 2) return type != SOCK_RAW; /* IP_HDRINCL / IPV6_HDRINCL */
+    if (opt == 29) return true;            /* IP_GET_IFLIST / IPV6_GET_IFLIST */
+    if (opt == 75 && type != SOCK_DGRAM) return true; /* IP_RECVERR / IPV6_RECVERR */
     if (type == SOCK_STREAM) {
         switch (opt) {
-        case 9: case 10: case 11: case 19: case 21: case 40: case 50:
+        case 9: case 10: case 11: case 19: case 21: case 22: case 24: case 25:
+        case 38: case 40: case 47: case 50: case 51: case 60: case 70: case 75:
             return true; /* multicast & datagram pktinfo/recv* options invalid on TCP */
         }
     }
@@ -704,9 +709,9 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
         return sso(s, IPPROTO_IP, ho, &m, sizeof m);
     }
     case 14: { int p = v ? IP_PMTUDISC_DO : IP_PMTUDISC_DONT; return sso(s, IPPROTO_IP, IP_MTU_DISCOVER, &p, sizeof p); }
-    case 71: { if (v < 0 || v > 3) { set_wsa(WSAEINVAL); return SOCKET_ERROR; } int p = pmtud_in(v); return sso(s, IPPROTO_IP, IP_MTU_DISCOVER, &p, sizeof p); }
+    case 71: { if (v < 1 || v > 3) { set_wsa(WSAEINVAL); return SOCKET_ERROR; } int p = pmtud_in(v); return sso(s, IPPROTO_IP, IP_MTU_DISCOVER, &p, sizeof p); }
     }
-    if (level == 41 && opt == 71) { if (v < 0 || v > 3) { set_wsa(WSAEINVAL); return SOCKET_ERROR; } int p = pmtud_in(v); return sso(s, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &p, sizeof p); }
+    if (level == 41 && opt == 71) { if (v < 1 || v > 3) { set_wsa(WSAEINVAL); return SOCKET_ERROR; } int p = pmtud_in(v); return sso(s, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &p, sizeof p); }
     if ((level == 0 || level == 41) && (opt == 40 || opt == 50)) {   /* the TOS/traffic class arrives as one cmsg; which Windows ones to make */
         uint8_t bit = level == 0 ? (opt == 40 ? 1 : 2) : (opt == 40 ? 4 : 8), both = level == 0 ? 3 : 12;
         pthread_mutex_lock(&r.s->m);
@@ -743,7 +748,6 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
     auto put_dword = [&](DWORD v) { if (*len < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; } *(DWORD *)val = v; *len = 4; return 0; };
     auto put_bool = [&](bool bv) {
         if (*len >= 4) { DWORD d = bv ? 1u : 0u; memcpy(val, &d, 4); *len = 4; return 0; }
-        if (*len >= 2) { USHORT u = bv ? 1u : 0u; memcpy(val, &u, 2); *len = 2; return 0; }
         if (*len >= 1) { *val = bv ? 1 : 0; *len = 1; return 0; }
         set_wsa(WSAEFAULT); return SOCKET_ERROR;
     };

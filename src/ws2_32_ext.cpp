@@ -652,6 +652,14 @@ static WINAPI int tt_WSAEventSelect(SOCKET h, HANDLE ev, LONG mask)
     if (tt_debug > (s->state == ST_CONNECTING ? 2 : 1))
         TT_TRACE("WSAEventSelect(%p fd %d, mask %#x) state %d rd_eof %d armed %#x\n", (void *)h, r.fd, (unsigned)mask, s->state, (int)s->rd_eof, s->armed);
     s->nonblock = true;   /* WSAEventSelect makes the socket non-blocking, also after cancelling */
+    if (e && (mask & WS_FD_READ) && !(s->recorded & WS_FD_READ) && (s->enabled & WS_FD_READ) &&
+        s->state != ST_LISTENING && s->state != ST_CONNECTING) {
+        pollfd pf = { r.fd, POLLIN, 0 };
+        if (poll(&pf, 1, 0) > 0 && (pf.revents & POLLIN)) {
+            __atomic_store_n(&s->recorded, s->recorded | WS_FD_READ, __ATOMIC_RELAXED);
+            s->errs[0] = 0;
+        }
+    }
     if (e && (s->recorded & mask)) signal_event(e);
     update_interest(s);
     pthread_mutex_unlock(&s->m);

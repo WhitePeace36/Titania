@@ -262,9 +262,9 @@ bool ctl_from_win_buf(const WSAMSG_ *w, char *stk, size_t stk_cap, std::vector<c
 ULONG ctl_to_win(const tt_sock *s, msghdr *m, WSAMSG_ *w);
 void defer_release(tt_object *o);
 void discard(sock_op *op);
-ssize_t do_recvmsg(sref &r, msghdr *m, int flags, bool alertable = true);
-ssize_t do_sendmsg(sref &r, const iovec *iov, int niov, const sockaddr *to, socklen_t tl, int flags, const std::vector<char> *ctl = nullptr, bool alertable = true);
-ssize_t do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockaddr *to, socklen_t tl, int flags, const char *ctl, size_t ctl_len, bool alertable = true);
+ssize_t do_recvmsg(sref &r, msghdr *m, int flags, bool alertable = true, bool force_block = false);
+ssize_t do_sendmsg(sref &r, const iovec *iov, int niov, const sockaddr *to, socklen_t tl, int flags, const std::vector<char> *ctl = nullptr, bool alertable = true, bool force_block = false);
+ssize_t do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockaddr *to, socklen_t tl, int flags, const char *ctl, size_t ctl_len, bool alertable = true, bool force_block = false);
 int eai_to_wsa(int e);
 int errno_to_wsa(int e);
 int fail();
