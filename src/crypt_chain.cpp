@@ -543,7 +543,6 @@ bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_
                 if (strncasecmp(url.c_str(), "http://", 7) && strncasecmp(url.c_str(), "https://", 8)) continue;
                 {
                     tt::ScopedLock l(auto_lock);
-                    if (auto_offline_until && mono_ms() < auto_offline_until) break;
                     if (auto_failed && std::find(auto_failed->begin(), auto_failed->end(), url) != auto_failed->end()) continue;
                 }
                 ++tries;
@@ -551,7 +550,7 @@ bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_
                 fetch_result fr = fetch_root_file(url, deadline, der);
                 if (fr == FETCH_OK && !der.empty() && pCCC && pAdd) {
                     if (const CERT_CONTEXT *cand = pCCC(1 /* X509_ASN_ENCODING */, der.data(), (DWORD)der.size())) {
-                        if (issuer_match(top, cand)) {
+                        if (issuer_match(top, cand) && !store_has_cert(auto_store(), cand)) {
                             pAdd(auto_store(), 1, der.data(), (DWORD)der.size(), 3 /* CERT_STORE_ADD_REPLACE_EXISTING */, nullptr);
                             added = true;
                         }
@@ -560,9 +559,8 @@ bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_
                     }
                 }
                 tt::ScopedLock l(auto_lock);
-                if (fr == FETCH_UNREACHABLE) { auto_offline_until = mono_ms() + 5 * 60 * 1000; break; }
                 if (!auto_failed) auto_failed = new std::vector<std::string>();
-                auto_failed->push_back(url);
+                if (auto_failed->size() < 512) auto_failed->push_back(url);
             }
             tt_heap_free(aia);
         }

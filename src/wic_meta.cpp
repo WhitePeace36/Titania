@@ -1382,7 +1382,7 @@ static IWICMetadataReader_ *parse_ifd(const BYTE *t, size_t n, size_t off, bool 
                 budget.items_left--;
                 uint32_t sub_off = g32(d, le);
                 IWICMetadataReader_ *sub_r = parse_ifd(t, n, sub_off, le, sub, depth + 1, budget, src_stream, opts);
-                if (sub_r && src_stream) {
+                if (sub_r && src_stream && !(opts & 0x00010000u)) {
                     IWICStream_ *sub_stm = nullptr;
                     if (SUCCEEDED(wic_create_stream(&sub_stm)) && sub_stm) {
                         if (SUCCEEDED(sub_stm->InitializeFromIStream(src_stream))) {

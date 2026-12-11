@@ -3983,7 +3983,8 @@ public:
                     valname.assign((const char16_t *)v.bstrVal);
                 tt_VariantClear(&v);
             }
-            HANDLE root = (HANDLE)(intptr_t)(int32_t)hdef;
+            bool valid_hdef = (hdef >= 0x80000000u && hdef <= 0x80000005u);
+            HANDLE root = valid_hdef ? (HANDLE)(intptr_t)(int32_t)hdef : nullptr;
             using rck_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
             using rdk_t = LONG (WINAPI *)(HANDLE, const WCHAR *);
             using rok_t = LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
@@ -4000,21 +4001,21 @@ public:
             auto pRcls = (rcls_t)tt_builtin_lookup("advapi32", "RegCloseKey");
             if (ieq(m, "CreateKey")) {
                 HANDLE hk = nullptr;
-                LONG rc = pRck ? pRck(root, (const WCHAR *)subkey.c_str(), 0, nullptr, 0, 0x20019u /* KEY_READ */ | 0x20006u /* KEY_WRITE */, nullptr, &hk, nullptr) : 1;
+                LONG rc = !valid_hdef ? 6 : (pRck ? pRck(root, (const WCHAR *)subkey.c_str(), 0, nullptr, 0, 0x20019u /* KEY_READ */ | 0x20006u /* KEY_WRITE */, nullptr, &hk, nullptr) : 1);
                 if (rc == 0 && hk && pRcls) pRcls(hk);
                 add_i(out, "ReturnValue", rc, CIM_UINT32);
                 *out_co = new (std::nothrow) ClassObject(std::move(out));
                 return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
             }
             if (ieq(m, "DeleteKey")) {
-                LONG rc = pRdk ? pRdk(root, (const WCHAR *)subkey.c_str()) : 1;
+                LONG rc = !valid_hdef ? 6 : (pRdk ? pRdk(root, (const WCHAR *)subkey.c_str()) : 1);
                 add_i(out, "ReturnValue", rc, CIM_UINT32);
                 *out_co = new (std::nothrow) ClassObject(std::move(out));
                 return *out_co ? S_OK : WBEM_E_OUT_OF_MEMORY;
             }
             if (ieq(m, "EnumKey")) {
                 HANDLE hk = nullptr;
-                LONG rc = pRok ? pRok(root, (const WCHAR *)subkey.c_str(), 0, 0x20019u /* KEY_READ */, &hk) : 1;
+                LONG rc = !valid_hdef ? 6 : (pRok ? pRok(root, (const WCHAR *)subkey.c_str(), 0, 0x20019u /* KEY_READ */, &hk) : 1);
                 std::vector<std::string> names;
                 if (rc == 0 && hk && pRek) {
                     for (DWORD idx = 0; idx < 4096; idx++) {
@@ -4034,7 +4035,7 @@ public:
             }
             if (ieq(m, "EnumValues")) {
                 HANDLE hk = nullptr;
-                LONG rc = pRok ? pRok(root, (const WCHAR *)subkey.c_str(), 0, 0x20019u /* KEY_READ */, &hk) : 1;
+                LONG rc = !valid_hdef ? 6 : (pRok ? pRok(root, (const WCHAR *)subkey.c_str(), 0, 0x20019u /* KEY_READ */, &hk) : 1);
                 std::vector<std::string> names;
                 std::vector<int32_t> types;
                 if (rc == 0 && hk && pRev) {
@@ -4063,7 +4064,7 @@ public:
                 ieq(m, "GetDWORDValue") || ieq(m, "GetQWORDValue") ||
                 ieq(m, "GetBinaryValue") || ieq(m, "GetMultiStringValue")) {
                 HANDLE hk = nullptr;
-                LONG rc = pRok ? pRok(root, (const WCHAR *)subkey.c_str(), 0, 0x20019u /* KEY_READ */, &hk) : 1;
+                LONG rc = !valid_hdef ? 6 : (pRok ? pRok(root, (const WCHAR *)subkey.c_str(), 0, 0x20019u /* KEY_READ */, &hk) : 1);
                 DWORD vtype = 0, cb = 0;
                 std::vector<BYTE> data;
                 if (rc == 0 && hk && pRqv) {
@@ -4082,16 +4083,17 @@ public:
                     if (rc == 0 && (vtype == 1 /* REG_SZ */ || vtype == 2 /* REG_EXPAND_SZ */)) {
                         const WCHAR *ws = (const WCHAR *)data.data();
                         std::string sval;
+                        bool expanded = false;
                         if (ieq(m, "GetExpandedStringValue") && vtype == 2) {
                             using ees_t = DWORD (WINAPI *)(const WCHAR *, WCHAR *, DWORD);
                             auto pEes = (ees_t)tt_builtin_lookup("kernel32", "ExpandEnvironmentStringsW");
                             DWORD need = pEes ? pEes(ws, nullptr, 0) : 0;
                             if (need > 0 && need <= 32768) {
                                 std::vector<WCHAR> ebuf(need + 1, 0);
-                                if (pEes(ws, ebuf.data(), need)) sval = u8(ebuf.data());
+                                if (pEes(ws, ebuf.data(), need)) { sval = u8(ebuf.data()); expanded = true; }
                             }
                         }
-                        if (sval.empty()) sval = u8(ws);
+                        if (!expanded) sval = u8(ws);
                         add_s(out, "sValue", sval, CIM_STRING);
                     } else {
                         if (rc == 0) rc = 13 /* ERROR_INVALID_DATA */;

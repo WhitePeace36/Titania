@@ -1048,13 +1048,18 @@ struct MLangConvertCharsetImpl final : IMLangConvertCharset_sat {
         UINT slen = pcSrc ? *pcSrc : (UINT)-1;
         if (slen == (UINT)-1) {
             size_t measured = 0;
-            if (!tt_safe_strnlen(src, 1, 1u << 20, &measured)) return E_FAIL;
-            slen = (UINT)measured;
+            if (src_cp_ == 1200u) {
+                if (!tt_safe_wcsnlen((const WCHAR *)src, 1u << 20, &measured)) return E_FAIL;
+                slen = (UINT)(measured * sizeof(WCHAR));
+            } else {
+                if (!tt_safe_strnlen(src, 1, 1u << 20, &measured)) return E_FAIL;
+                slen = (UINT)measured;
+            }
         } else if (slen > (1u << 28) || (slen && !tt_mem_readable(src, slen))) {
             return E_FAIL;
         }
         UINT dcap = *pcDst;
-        if (dcap > (1u << 28) || (dcap && (!dst || !tt_mem_writable(dst, (size_t)dcap * sizeof(WCHAR))))) return E_FAIL;
+        if (dst && (dcap > (1u << 28) || (dcap && !tt_mem_writable(dst, (size_t)dcap * sizeof(WCHAR))))) return E_FAIL;
         if (slen == 0) {
             if (pcSrc) *pcSrc = 0;
             *pcDst = 0;
@@ -1101,7 +1106,7 @@ struct MLangConvertCharsetImpl final : IMLangConvertCharset_sat {
             return E_FAIL;
         }
         UINT dcap = *pcDst;
-        if (dcap > (1u << 28) || (dcap && (!dst || !tt_mem_writable(dst, dcap)))) return E_FAIL;
+        if (dst && (dcap > (1u << 28) || (dcap && !tt_mem_writable(dst, dcap)))) return E_FAIL;
         if (slen == 0) {
             if (pcSrc) *pcSrc = 0;
             *pcDst = 0;
