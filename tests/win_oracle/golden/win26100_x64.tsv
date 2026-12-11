@@ -1908,3 +1908,531 @@ p7.net.wsaioctl.ext.TransmitFile	OK	0x0	0x0	nz=1 cb=8
 p7.net.wsaioctl.ext.WSASendMsg	OK	0x0	0x0	nz=1 cb=8
 p7.net.wsa.gso_type_and_acceptconn_pre	OK	0x1	0x0	ty=1 ac=0
 p7.net.wsa.gso_acceptconn_listening	OK	0x0	0x0	ac=1
+p8.surf.dll.ntdll_nt_obj	OK	0x0	UNCHANGED	p=16/16 img=16 ssn=16 im=0x0 sm=0x0
+p8.surf.dll.ntdll_nt_sync	OK	0x0	UNCHANGED	p=16/16 img=16 ssn=16 im=0x0 sm=0x0
+p8.surf.dll.ntdll_nt_vmfile	OK	0x0	UNCHANGED	p=16/16 img=16 ssn=16 im=0x0 sm=0x0
+p8.surf.dll.ntdll_nt_reginfo	OK	0x0	UNCHANGED	p=16/16 img=16 ssn=16 im=0x0 sm=0x0
+p8.surf.dll.ntdll_zw_core	OK	0x0	UNCHANGED	p=16/16 img=16 ssn=16 im=0x0 sm=0x0
+p8.surf.dll.ntdll_rtl	OK	0x0	UNCHANGED	p=16/16 img=16 im=0x0
+p8.surf.dll.ntdll_ldr	OK	0x0	UNCHANGED	p=16/16 img=16 im=0x0
+p8.surf.dll.kernel32	OK	0x0	UNCHANGED	p=16/16 img=16 im=0x0
+p8.surf.dll.kernelbase	OK	0x0	UNCHANGED	p=16/16 img=16 im=0x0
+p8.surf.dll.user32	OK	0x0	UNCHANGED	p=16/16 img=16 im=0x0
+p8.surf.dll.gdi32	OK	0x0	UNCHANGED	p=16/16 img=16 im=0x0
+p8.surf.dll.advapi32	OK	0x0	UNCHANGED	p=16/16 img=16 im=0x0
+p8.surf.dll.win32u	OK	0x0	UNCHANGED	p=16/16 img=16 im=0x0
+p8.surf.dll.ole32	OK	0x0	UNCHANGED	p=16/16 img=16 im=0x0
+p8.surf.dll.oleaut32	OK	0x0	UNCHANGED	p=16/16 img=16 im=0x0
+p8.surf.dll.rpcrt4	OK	0x0	UNCHANGED	p=16/16 img=16 im=0x0
+p8.surf.dll.ws2_32	OK	0x0	UNCHANGED	p=16/16 img=16 im=0x0
+p8.surf.dll.crypt32	OK	0x0	UNCHANGED	p=16/16 img=16 im=0x0
+p8.surf.dll.bcrypt	OK	0x0	UNCHANGED	p=16/16 img=16 im=0x0
+p8.surf.dll.secur32	OK	0x0	UNCHANGED	p=16/16 img=16 im=0x0
+p8.surf.dll.shell32	OK	0x0	UNCHANGED	p=16/16 img=16 im=0x0
+p8.surf.dll.shlwapi	OK	0x0	UNCHANGED	p=16/16 img=16 im=0x0
+p8.surf.dll.comctl32	OK	0x0	UNCHANGED	p=16/16 img=16 im=0x0
+p8.surf.dll.uxtheme	OK	0x0	UNCHANGED	p=16/16 img=16 im=0x0
+p8.surf.dll.version	OK	0x0	UNCHANGED	p=12/12 img=12 im=0x0
+p8.surf.dll.psapi	OK	0x0	UNCHANGED	p=16/16 img=16 im=0x0
+p8.surf.dll.dbghelp	OK	0x0	UNCHANGED	p=16/16 img=16 im=0x0
+p8.surf.dll.ucrtbase	OK	0x0	UNCHANGED	p=16/16 img=16 im=0x0
+p8.surf.sm.cleanboot	OK	0x0	UNCHANGED	
+p8.surf.sm.network	OK	0x3	UNCHANGED	
+p8.surf.sm.slowmachine	OK	0x0	UNCHANGED	
+p8.surf.sm.immenabled	OK	0x1	UNCHANGED	
+p8.surf.sm.tabletpc	OK	0x0	UNCHANGED	
+p8.surf.sm.mediacenter	OK	0x0	0x2	
+p8.surf.sm.starter	OK	0x0	UNCHANGED	
+p8.surf.sm.serverr2	OK	0x0	UNCHANGED	
+p8.surf.sm.shuttingdown	OK	0x0	UNCHANGED	
+p8.surf.sm.digitizer	OK	0x0	UNCHANGED	
+p8.surf.sm.maxtouches	OK	0x0	UNCHANGED	
+p8.surf.sm.invalid_neg1	OK	0x0	0x57	
+p8.surf.sm.invalid_9999	OK	0x0	0x57	
+p8.surf.sm.cxscreen_pos	OK	0x1	UNCHANGED	
+p8.surf.sm.cyscreen_pos	OK	0x1	UNCHANGED	
+p8.surf.sm.cxicon_pos	OK	0x1	UNCHANGED	
+p8.surf.sm.cyicon_pos	OK	0x1	UNCHANGED	
+p8.surf.sm.cxsmicon_pos	OK	0x1	UNCHANGED	
+p8.surf.sm.cysmicon_pos	OK	0x1	UNCHANGED	
+p8.surf.sm.cxcursor_pos	OK	0x1	UNCHANGED	
+p8.surf.sm.cycursor_pos	OK	0x1	UNCHANGED	
+p8.surf.sm.cmonitors_pos	OK	0x1	UNCHANGED	
+p8.surf.sm.cxdoubleclk_pos	OK	0x1	UNCHANGED	
+p8.surf.sm.cydoubleclk_pos	OK	0x1	UNCHANGED	
+p8.surf.sm.cxvscroll_pos	OK	0x1	UNCHANGED	
+p8.surf.sm.mousepresent	OK	0x1	UNCHANGED	
+p8.surf.sm.swapbutton	OK	0x0	UNCHANGED	
+p8.surf.sm.debug	OK	0x0	UNCHANGED	
+p8.surf.sm.dbcsenabled	OK	0x0	UNCHANGED	
+p8.surf.sm.mideastenabled	OK	0x0	UNCHANGED	
+p8.surf.sm.penwindows	OK	0x0	UNCHANGED	
+p8.surf.sm.cxborder_pos	OK	0x1	UNCHANGED	
+p8.surf.sm.cyborder_pos	OK	0x1	UNCHANGED	
+p8.surf.sm.cxdlgframe_pos	OK	0x1	UNCHANGED	
+p8.surf.sm.cycaption_pos	OK	0x1	UNCHANGED	
+p8.surf.pf.fp_errata	OK	0x0	UNCHANGED	
+p8.surf.pf.cx8	OK	0x1	UNCHANGED	
+p8.surf.pf.mmx	OK	0x1	UNCHANGED	
+p8.surf.pf.sse	OK	0x1	UNCHANGED	
+p8.surf.pf.rdtsc	OK	0x1	UNCHANGED	
+p8.surf.pf.sse2	OK	0x1	UNCHANGED	
+p8.surf.pf.nx	OK	0x1	UNCHANGED	
+p8.surf.pf.sse3	OK	0x1	UNCHANGED	
+p8.surf.pf.cx16	OK	0x1	UNCHANGED	
+p8.surf.pf.xsave	OK	0x1	UNCHANGED	
+p8.surf.pf.fastfail	OK	0x1	UNCHANGED	
+p8.surf.pf.sse4_1	OK	0x1	UNCHANGED	
+p8.surf.pf.sse4_2	OK	0x1	UNCHANGED	
+p8.surf.pf.invalid_99	OK	0x0	UNCHANGED	
+p8.surf.pf.invalid_255	OK	0x0	UNCHANGED	
+p8.surf.kf.windows	OK	0x0	0x3f0	ne=1 dir=1
+p8.surf.kf.system	OK	0x0	0x0	ne=1 dir=1
+p8.surf.kf.systemx86	OK	0x0	0x0	ne=1 dir=1
+p8.surf.kf.programfiles	OK	0x0	0x0	ne=1 dir=1
+p8.surf.kf.programfilesx86	OK	0x0	0x0	ne=1 dir=1
+p8.surf.kf.programfilescommon	OK	0x0	0x0	ne=1 dir=1
+p8.surf.kf.programdata	OK	0x0	0x0	ne=1 dir=1
+p8.surf.kf.localappdata	OK	0x0	0x3f0	ne=1 dir=1
+p8.surf.kf.roamingappdata	OK	0x0	0x3f0	ne=1 dir=1
+p8.surf.kf.profile	OK	0x0	0x0	ne=1 dir=1
+p8.surf.kf.desktop	OK	0x0	0x3f0	ne=1 dir=1
+p8.surf.kf.documents	OK	0x0	0x3f0	ne=1 dir=1
+p8.surf.kf.fonts	OK	0x0	0x0	ne=1 dir=1
+p8.surf.kf.public	OK	0x0	0x0	ne=1 dir=1
+p8.surf.kf.null_out	EXC	0xc0000005	-	
+p8.surf.kf.unknown_guid	OK	0x80070002	0x0	p_null=1
+p8.surf.devcaps.bitspixel_pos	OK	0x1	UNCHANGED	
+p8.surf.devcaps.planes	OK	0x1	UNCHANGED	
+p8.surf.devcaps.technology	OK	0x1	UNCHANGED	
+p8.surf.devcaps.logpixelsx_pos	OK	0x1	UNCHANGED	
+p8.surf.devcaps.logpixelsy_pos	OK	0x1	UNCHANGED	
+p8.surf.devcaps.horzres_pos	OK	0x1	UNCHANGED	
+p8.surf.devcaps.vertres_pos	OK	0x1	UNCHANGED	
+p8.surf.devcaps.null_dc	OK	0x0	0x6	
+p8.surf.devcaps.bogus_dc	OK	0x0	0x6	
+p8.surf.devcaps.memdc_technology	OK	0x1	UNCHANGED	
+p8.surf.devcaps.memdc_planes	OK	0x1	UNCHANGED	
+p8.surf.devcaps.memdc_bitspixel_pos	OK	0x1	UNCHANGED	
+p8.surf.devcaps.memdc_rastercaps_nz	OK	0x1	UNCHANGED	
+p8.surf.spi.invalid_0	OK	0x0	0x59f	
+p8.surf.spi.invalid_99999	OK	0x0	0x57	
+p8.surf.spi.workarea_ok	OK	0x1	UNCHANGED	pos=1
+p8.surf.spi.workarea_null	OK	0x0	0x3e6	
+p8.surf.spi.ncm_ok	OK	0x1	UNCHANGED	
+p8.surf.spi.ncm_badsize	OK	0x0	UNCHANGED	
+p8.surf.spi.ncm_null	OK	0x0	UNCHANGED	
+p8.surf.spi.highcontrast_ok	OK	0x1	UNCHANGED	
+p8.surf.spi.highcontrast_badsize	OK	0x0	UNCHANGED	
+p8.surf.spi.iconmetrics_ok	OK	0x1	UNCHANGED	
+p8.surf.spi.iconmetrics_badsize	OK	0x0	UNCHANGED	
+p8.surf.spi.iconmetrics_null	OK	0x0	UNCHANGED	
+p8.surf.spi.minmetrics_ok	OK	0x1	UNCHANGED	
+p8.surf.spi.minmetrics_badsize	OK	0x0	UNCHANGED	
+p8.surf.spi.minmetrics_null	OK	0x0	UNCHANGED	
+p8.proc.ptal.size_query_1	OK	0x0	0x7a	pos=1
+p8.proc.ptal.size_query_2	OK	0x0	0x7a	gt=1
+p8.proc.ptal.size_query_bad_flags	OK	0x0	0x57	
+p8.proc.ptal.size_query_zero_cnt	OK	0x0	0x7a	pos=1
+p8.proc.ptal.init_small_buf	OK	0x0	0x7a	
+p8.proc.ptal.init_ok	OK	0x1	UNCHANGED	
+p8.proc.ptal.update_bad_flags	OK	0x0	0x57	
+p8.proc.ptal.update_zero_sz	OK	0x0	0x18	
+p8.proc.ptal.update_ok	OK	0x1	UNCHANGED	
+p8.proc.ptal.update_overflow_cnt	OK	0x0	0x1f	
+p8.proc.ptal.handle_list_inherit_exact	OK	0x1	UNCHANGED	mask=0x1
+p8.proc.ptal.handle_list_inherit_false_fail	OK	0x0	0x57	
+p8.proc.ptal.handle_list_noninherit_fail	OK	0x0	0x57	
+p8.proc.exitcode.still_active	OK	0x1	UNCHANGED	ec=259
+p8.proc.exitcode.after_exit_42	OK	0x1	UNCHANGED	ec=42
+p8.proc.exitcode.bogus_handle	OK	0x0	0x6	
+p8.proc.cmdline.child_roundtrip	OK	0x1	UNCHANGED	mask=0x7f
+p8.proc.open.self_query_limited	OK	0x1	UNCHANGED	
+p8.proc.open.pid_zero	OK	0x0	0x57	
+p8.proc.open.bogus_pid	OK	0x0	0x57	
+p8.proc.open.zero_access	OK	0x0	0x5	
+p8.proc.openthread.self_ok	OK	0x1	UNCHANGED	
+p8.proc.openthread.tid_zero	OK	0x0	0x57	
+p8.proc.create.missing_exe	OK	0x0	0x2	
+p8.proc.create.detached_and_newconsole_87	OK	0x0	0x57	
+p8.proc.times.self_ok	OK	0x1	UNCHANGED	cnz=1
+p8.proc.times.bogus_handle	OK	0x0	0x6	
+p8.proc.priority.get_self	OK	0x1	UNCHANGED	
+p8.proc.priority.get_bogus	OK	0x0	0x6	
+p8.proc.priority.set_invalid_87	OK	0x1	UNCHANGED	
+p8.proc.priority.set_bogus	OK	0x0	0x6	
+p8.proc.cmdline.quoted_space	OK	0x1	0x0	ac=2
+p8.proc.cmdline.escaped_q	OK	0x1	0x0	ac=2
+p8.proc.cmdline.dbl_bs_q	OK	0x1	0x0	ac=2
+p8.proc.cmdline.tri_bs_q	OK	0x1	0x0	ac=2
+p8.proc.cmdline.bs_no_q	OK	0x1	0x0	ac=2
+p8.proc.cmdline.empty_q	OK	0x1	0x0	ac=3
+p8.proc.cmdline.adj_dbl_q	OK	0x1	0x0	ac=2
+p8.proc.job.create_named	OK	0x1	0x0	
+p8.proc.job.create_dup_name	OK	0x1	0xb7	
+p8.proc.job.open_existing	OK	0x1	UNCHANGED	
+p8.proc.job.open_missing	OK	0x0	0x2	
+p8.proc.job.assign_bogus_job	OK	0x0	0x6	
+p8.proc.job.assign_bogus_proc	OK	0x0	0x6	
+p8.proc.job.query_bogus	OK	0x0	0x6	
+p8.proc.job.terminate_bogus	OK	0x0	0x6	
+p8.proc.job.query_bad_class	OK	0x0	0x57	
+p8.proc.job.query_small_buf	OK	0x0	0x18	
+p8.proc.job.set_ext_limit_breakaway	OK	0x1	UNCHANGED	fl=0x2800
+p8.proc.job.assoc_iocp	OK	0x1	UNCHANGED	
+p8.proc.job.in_job_before	OK	0x1	UNCHANGED	in=0
+p8.proc.job.assign_ok	OK	0x1	UNCHANGED	
+p8.proc.job.in_job_after	OK	0x1	UNCHANGED	in=1
+p8.proc.job.assign_nested	OK	0x1	UNCHANGED	in1=1 in2=1
+p8.proc.job.query_acct_active	OK	0x1	UNCHANGED	tot=1 act=1
+p8.proc.job.query_pidlist	OK	0x1	UNCHANGED	na=1 nl=1 m=1
+p8.proc.job.iocp_new_process	OK	0x1	UNCHANGED	msg=6 key=0x1234 pm=1
+p8.proc.job.iocp_exit_and_zero	OK	0x1	UNCHANGED	m1=7 m2=4 k1=0x1234
+p8.proc.job.query_acct_after_exit	OK	0x1	UNCHANGED	tot=1 act=0
+p8.proc.job.active_limit_exceeded	OK	0x0	0x718	
+p8.proc.job.kill_on_close	OK	0x0	UNCHANGED	
+p8.proc.job.terminate_exitcode	OK	0x1	UNCHANGED	w=0x0 ec=77
+p8.sync.wfmo.waitall_dup_handle	OK	0xffffffff	0x57	
+p8.sync.wfmo.waitany_dup_handle	OK	0x0	UNCHANGED	
+p8.sync.wfmo.zero_count	OK	0xffffffff	0x57	
+p8.sync.wfmo.too_many_65	OK	0xffffffff	0x57	
+p8.sync.wfmo.null_handles	EXC	0xc0000005	-	
+p8.sync.wfmo.waitall_partial_timeout	OK	0x102	UNCHANGED	
+p8.sync.wfmo.waitall_both_sig	OK	0x0	UNCHANGED	
+p8.sync.wfmo.waitany_idx1	OK	0x1	UNCHANGED	
+p8.sync.mutex.abandoned_single	OK	0x80	UNCHANGED	
+p8.sync.mutex.release_after_abandoned	OK	0x1	UNCHANGED	
+p8.sync.mutex.abandoned_multi_idx1	OK	0x81	UNCHANGED	
+p8.sync.mutex.release_unowned	OK	0x0	0x120	
+p8.sync.mutex.release_other_owner	OK	0x0	0x120	
+p8.sync.mutex.release_bogus	OK	0x0	0x6	
+p8.sync.sem.create_init_gt_max	OK	0x0	0x57	
+p8.sync.sem.create_max_zero	OK	0x0	0x57	
+p8.sync.sem.create_neg_init	OK	0x0	0x57	
+p8.sync.sem.release_over_max	OK	0x0	0x12a	prev=-1
+p8.sync.sem.release_zero	OK	0x0	0x57	
+p8.sync.sem.release_neg	OK	0x0	0x57	
+p8.sync.sem.release_ok	OK	0x1	UNCHANGED	prev=1
+p8.sync.sigwait.ev_to_ev_ok	OK	0x0	UNCHANGED	sig=0
+p8.sync.sigwait.ev_to_unsig_timeout	OK	0x102	UNCHANGED	sig=0
+p8.sync.sigwait.unowned_mutex	OK	0xffffffff	0x120	
+p8.sync.sigwait.sem_over_max	OK	0xffffffff	0x12a	
+p8.sync.sigwait.bogus_sig	OK	0xffffffff	0x6	
+p8.sync.sigwait.bogus_wait	OK	0xffffffff	0x6	
+p8.sync.msgwait.empty_timeout	OK	0x102	UNCHANGED	
+p8.sync.msgwait.postmsg_match	OK	0x1	UNCHANGED	
+p8.sync.msgwait.qs_key_nomatch	OK	0x102	UNCHANGED	
+p8.sync.msgwait.allevents_match	OK	0x1	UNCHANGED	
+p8.sync.msgwait.zero_handles_match	OK	0x0	UNCHANGED	
+p8.sync.msgwait.after_drain_timeout	OK	0x102	UNCHANGED	
+p8.sync.msgwait.count_64_invalid	OK	0xffffffff	0x57	
+p8.sync.msgwait.bad_flags	OK	0xffffffff	0x57	
+p8.sync.srw.try_ex_and_contention	OK	0x1	UNCHANGED	e1=1 e2=0 s1=0
+p8.sync.srw.try_sh_reentrant_and_ex_block	OK	0x1	UNCHANGED	s=11 e=001
+p8.sync.cv.sleep_cs_timeout	OK	0x0	0x5b4	
+p8.sync.cv.sleep_srw_ex_timeout	OK	0x0	0x5b4	
+p8.sync.cv.sleep_srw_sh_timeout	OK	0x0	0x5b4	
+p8.sync.cv.sleep_cs_wake	OK	0x1	UNCHANGED	
+p8.sync.cv.sleep_srw_wakeall	OK	0x1	UNCHANGED	
+p8.sync.woa.mismatch_immediate	OK	0x1	UNCHANGED	
+p8.sync.woa.timeout_10ms	OK	0x0	0x5b4	
+p8.sync.woa.bad_size_16	OK	0x0	0x57	
+p8.sync.woa.wake_single	OK	0x1	UNCHANGED	
+p8.sync.woa.wake_all_two	OK	0x1	UNCHANGED	
+p8.sync.ke.create	OK	0x0	UNCHANGED	
+p8.sync.ke.wait_odd_key	OK	0xc00000ef	UNCHANGED	
+p8.sync.ke.release_odd_key	OK	0xc00000ef	UNCHANGED	
+p8.sync.ke.wait_timeout	OK	0x102	UNCHANGED	
+p8.sync.ke.release_timeout	OK	0x102	UNCHANGED	
+p8.sync.ke.wait_bogus_handle	OK	0xc0000008	UNCHANGED	
+p8.sync.ke.handshake_explicit	OK	0x0	UNCHANGED	rel=0x0
+p8.sync.ke.handshake_default_null	OK	0x0	UNCHANGED	rel=0x0
+p8.sync.tp.work_null_cb	EXC	0xc000000d	-	
+p8.sync.tp.work_submit3	OK	0x1	UNCHANGED	cnt=3
+p8.sync.tp.timer_set_fire_clear	OK	0x1	UNCHANGED	s=010 cnt=1
+p8.sync.tp.wait_signaled	OK	0x0	UNCHANGED	
+p8.sync.tp.wait_timeout	OK	0x102	UNCHANGED	
+p8.sync.tp.cleanup_group	OK	0x1	UNCHANGED	wcnt=1 ccnt=1
+p8.sync.timer.create_dup_183	OK	0x1	0xb7	
+p8.sync.timer.open_existing	OK	0x1	UNCHANGED	
+p8.sync.timer.open_missing	OK	0x0	0x2	
+p8.sync.timer.set_rel_fire	OK	0x1	0x0	w=0x0
+p8.sync.timer.set_neg_period_87	OK	0x0	0x57	
+p8.sync.timer.cancel_ok	OK	0x1	UNCHANGED	
+p8.sync.timer.set_bogus	OK	0x0	0x6	
+p8.sync.event.create_dup_183	OK	0x1	0xb7	
+p8.sync.event.open_existing	OK	0x1	UNCHANGED	
+p8.sync.event.open_missing	OK	0x0	0x2	
+p8.sync.event.set_bogus	OK	0x0	0x6	
+p8.sync.event.reset_bogus	OK	0x0	0x6	
+p8.sec.tok.open_proc_ok	OK	0x1	UNCHANGED	
+p8.sec.tok.open_proc_bogus	OK	0x0	0x6	
+p8.sec.tok.open_thread_no_token	OK	0x0	0x3f0	
+p8.sec.tok.dup_primary	OK	0x1	UNCHANGED	
+p8.sec.tok.dup_impersonation	OK	0x1	UNCHANGED	
+p8.sec.tok.dup_bogus	OK	0x0	0x6	
+p8.sec.tok.dup_bad_type	OK	0x0	0x57	
+p8.sec.tok.dup_bad_level	OK	0x0	0x542	
+p8.sec.tok.info.user	OK	0x1	UNCHANGED	sid=1
+p8.sec.tok.info.groups_small	OK	0x0	0x7a	
+p8.sec.tok.info.groups	OK	0x1	UNCHANGED	nz=1
+p8.sec.tok.info.privileges_small	OK	0x0	0x7a	
+p8.sec.tok.info.privileges	OK	0x1	UNCHANGED	nz=1
+p8.sec.tok.info.owner	OK	0x1	UNCHANGED	sid=1
+p8.sec.tok.info.primary_group	OK	0x1	UNCHANGED	sid=1
+p8.sec.tok.info.default_dacl	OK	0x1	UNCHANGED	acl=1
+p8.sec.tok.info.type_primary	OK	0x1	UNCHANGED	tt=1 rl=4
+p8.sec.tok.info.type_impersonation	OK	0x1	UNCHANGED	tt=2 rl=4
+p8.sec.tok.info.implevel_imp	OK	0x1	UNCHANGED	il=2
+p8.sec.tok.info.implevel_on_primary	OK	0x0	0x57	
+p8.sec.tok.info.session_id	OK	0x1	UNCHANGED	rl=4
+p8.sec.tok.info.elevation_type	OK	0x1	UNCHANGED	rng=1 rl=4
+p8.sec.tok.info.elevation	OK	0x1	UNCHANGED	bool=1 rl=4
+p8.sec.tok.info.integrity_level	OK	0x1	0x0	valid=1 auth=16
+p8.sec.tok.info.is_appcontainer	OK	0x1	UNCHANGED	ac=0 rl=4
+p8.sec.tok.adjust_bogus_luid	OK	0x1	0x514	
+p8.sec.tok.adjust_not_held_tcb	OK	0x1	0x514	
+p8.sec.tok.adjust_held_changenotify	OK	0x1	0x0	
+p8.sec.tok.adjust_bogus_handle	OK	0x0	0x6	
+p8.sec.tok.chkmem_null_world	OK	0x1	UNCHANGED	m=1
+p8.sec.tok.chkmem_imp_world	OK	0x1	UNCHANGED	m=1
+p8.sec.tok.chkmem_primary_fail	OK	0x0	0x51d	
+p8.sec.tok.chkmem_null_sid	OK	0x0	0x57	
+p8.sec.sddl.valid_dacl	OK	0x1	0x0	v=1 nz=1
+p8.sec.sddl.valid_full	OK	0x1	0x0	v=1
+p8.sec.sddl.invalid_syntax	OK	0x0	0x57	
+p8.sec.sddl.empty	OK	0x1	0x0	
+p8.sec.sddl.bad_revision	OK	0x0	0x519	
+p8.sec.sddl.null_str	OK	0x0	0x57	
+p8.sec.accesscheck.allow_ok	OK	0x1	UNCHANGED	st=1 gr=0x1
+p8.sec.accesscheck.denied_bit	OK	0x1	0x5	st=0 gr=0x0
+p8.sec.accesscheck.max_allowed	OK	0x1	UNCHANGED	st=1 gr=0x1f0001
+p8.sec.accesscheck.primary_tok_fail	OK	0x0	0x51d	
+p8.sec.accesscheck.no_owner_fail	OK	0x0	0x53a	
+p8.sec.accesscheck.deny_ace_blocks	OK	0x1	0x5	st=0
+p8.sec.accesscheck.deny_ace_other_ok	OK	0x1	UNCHANGED	st=1 gr=0x1
+p8.sec.impersonate.set_primary_fail	OK	0x0	0x545	
+p8.sec.impersonate.set_imp_ok	OK	0x1	UNCHANGED	
+p8.sec.impersonate.open_thread_tok_ok	OK	0x1	UNCHANGED	
+p8.sec.impersonate.revert_to_self	OK	0x1	UNCHANGED	
+p8.sec.impersonate.open_after_revert	OK	0x0	0x3f0	
+p8.sec.sid.equal_same	OK	0x1	0x0	
+p8.sec.sid.equal_diff	OK	0x0	0x0	
+p8.sec.sid.length_world	OK	0xc	0x0	
+p8.sec.sid.to_str_world	OK	0x1	0x0	eq=1
+p8.sec.sid.from_str_wd	OK	0x1	0x0	eq=1
+p8.sec.sid.from_str_invalid	OK	0x0	0x539	
+p8.sec.sid.lookup_world	OK	0x1	UNCHANGED	use=5 ne=1
+p8.sec.sd.init_rev1_ok	OK	0x1	UNCHANGED	
+p8.sec.sd.init_bad_rev_1305	OK	0x0	0x519	
+p8.fs.share.r_s0__r_s0	OK	0x0	0x20	
+p8.fs.share.r_s0__r_sr	OK	0x0	0x20	
+p8.fs.share.r_s0__w_sall	OK	0x0	0x20	
+p8.fs.share.r_s0__d_sall	OK	0x0	0x20	
+p8.fs.share.r_s0__attr_s0	OK	0x1	0x0	
+p8.fs.share.r_sr__r_s0	OK	0x0	0x20	
+p8.fs.share.r_sr__r_sr	OK	0x1	0x0	
+p8.fs.share.r_sr__r_srw	OK	0x1	0x0	
+p8.fs.share.r_sr__w_sr	OK	0x0	0x20	
+p8.fs.share.r_sr__d_sr	OK	0x0	0x20	
+p8.fs.share.r_sw__r_sr	OK	0x0	0x20	
+p8.fs.share.r_sw__w_s0	OK	0x0	0x20	
+p8.fs.share.r_sw__w_sr	OK	0x1	0x0	
+p8.fs.share.r_sw__w_sw	OK	0x0	0x20	
+p8.fs.share.r_sd__d_sr	OK	0x1	0x0	
+p8.fs.share.r_sd__d_sd	OK	0x0	0x20	
+p8.fs.share.r_srw__r_sr	OK	0x1	0x0	
+p8.fs.share.r_srw__w_sr	OK	0x1	0x0	
+p8.fs.share.r_srw__d_sr	OK	0x0	0x20	
+p8.fs.share.r_sall__r_sr	OK	0x1	0x0	
+p8.fs.share.r_sall__w_sr	OK	0x1	0x0	
+p8.fs.share.r_sall__d_sr	OK	0x1	0x0	
+p8.fs.share.w_s0__r_sall	OK	0x0	0x20	
+p8.fs.share.w_s0__w_sall	OK	0x0	0x20	
+p8.fs.share.w_s0__d_sall	OK	0x0	0x20	
+p8.fs.share.w_s0__attr_s0	OK	0x1	0x0	
+p8.fs.share.w_sr__r_s0	OK	0x0	0x20	
+p8.fs.share.w_sr__r_sr	OK	0x0	0x20	
+p8.fs.share.w_sr__r_sw	OK	0x1	0x0	
+p8.fs.share.w_sr__w_sw	OK	0x0	0x20	
+p8.fs.share.w_sw__w_s0	OK	0x0	0x20	
+p8.fs.share.w_sw__w_sw	OK	0x1	0x0	
+p8.fs.share.w_sw__r_sw	OK	0x0	0x20	
+p8.fs.share.w_sd__d_sw	OK	0x1	0x0	
+p8.fs.share.w_sd__d_sd	OK	0x0	0x20	
+p8.fs.share.w_srw__r_sw	OK	0x1	0x0	
+p8.fs.share.w_srw__w_sw	OK	0x1	0x0	
+p8.fs.share.w_srw__d_sw	OK	0x0	0x20	
+p8.fs.share.w_sall__r_sw	OK	0x1	0x0	
+p8.fs.share.w_sall__w_sw	OK	0x1	0x0	
+p8.fs.share.w_sall__d_sw	OK	0x1	0x0	
+p8.fs.share.d_s0__r_sall	OK	0x0	0x20	
+p8.fs.share.d_s0__d_sall	OK	0x0	0x20	
+p8.fs.share.d_s0__attr_s0	OK	0x1	0x0	
+p8.fs.share.d_sr__r_sd	OK	0x1	0x0	
+p8.fs.share.d_sr__r_sr	OK	0x0	0x20	
+p8.fs.share.d_sw__w_sd	OK	0x1	0x0	
+p8.fs.share.d_sd__d_s0	OK	0x0	0x20	
+p8.fs.share.d_sd__d_sd	OK	0x1	0x0	
+p8.fs.share.d_sd__r_sd	OK	0x0	0x20	
+p8.fs.share.d_srw__r_sd	OK	0x1	0x0	
+p8.fs.share.d_srw__w_sd	OK	0x1	0x0	
+p8.fs.share.d_sall__r_sd	OK	0x1	0x0	
+p8.fs.share.d_sall__d_sd	OK	0x1	0x0	
+p8.fs.doc.simple_disappears	OK	0x1	0x2	
+p8.fs.doc.reopen_no_share_del_fails	OK	0x0	0x20	
+p8.fs.doc.reopen_with_share_del_ok	OK	0x1	0x0	
+p8.fs.doc.delete_pending_reopen_denied	OK	0x0	0x5	
+p8.fs.doc.gone_after_last_close	OK	0x0	0x2	
+p8.fs.getfi.basic	OK	0x1	UNCHANGED	ts=1 attr=1
+p8.fs.getfi.standard	OK	0x1	UNCHANGED	eof=5 nl=1 dp=0 dir=0
+p8.fs.getfi.name	OK	0x1	UNCHANGED	has=1
+p8.fs.getfi.attr_tag	OK	0x1	UNCHANGED	tag=0x0
+p8.fs.getfi.file_id	OK	0x1	UNCHANGED	vol=1 id=1
+p8.fs.getfi.basic_small_buf	OK	0x0	0x18	
+p8.fs.getfi.name_small_buf	OK	0x0	0xea	
+p8.fs.getfi.bad_class	OK	0x0	0x57	
+p8.fs.getfi.bogus_handle	OK	0x0	0x6	
+p8.fs.setfi.basic_readonly_toggle	OK	0x1	UNCHANGED	ro1=1 ro2=0
+p8.fs.setfi.basic_small_buf	OK	0x0	0x18	
+p8.fs.setfi.eof_extend_128	OK	0x1	UNCHANGED	sz=128
+p8.fs.setfi.eof_trunc_3	OK	0x1	UNCHANGED	sz=3
+p8.fs.setfi.eof_negative	OK	0x0	0x57	
+p8.fs.setfi.rename_new_ok	OK	0x1	0x2	a=0 b=1
+p8.fs.setfi.rename_exists_noreplace_fail	OK	0x0	0xb7	
+p8.fs.setfi.rename_exists_replace_ok	OK	0x1	0x2	b=0 c=1
+p8.fs.setfi.disp_set_and_unset_survives	OK	0x1	UNCHANGED	
+p8.fs.setfi.disp_delete_on_close	OK	0x1	0x2	
+p8.fs.setfi.eof_readonly_handle_denied	OK	0x0	0x5	
+p8.fs.setfi.disp_no_delete_access	OK	0x0	0x5	
+p8.fs.setfi.rename_no_delete_access	OK	0x0	0x5	
+p8.fs.setfi.disp_readonly_file_denied	OK	0x0	0x5	
+p8.fs.setfi.bogus_handle	OK	0x0	0x6	
+p8.fs.lock.shared_h1_ok	OK	0x1	UNCHANGED	
+p8.fs.lock.shared_h2_compatible	OK	0x1	UNCHANGED	
+p8.fs.lock.excl_h2_conflicts_shared	OK	0x0	0x21	
+p8.fs.lock.excl_h1_10_20	OK	0x1	UNCHANGED	
+p8.fs.lock.partial_overlap_shared_fail	OK	0x0	0x21	
+p8.fs.lock.partial_overlap_excl_fail	OK	0x0	0x21	
+p8.fs.lock.adjacent_20_30_ok	OK	0x1	UNCHANGED	
+p8.fs.lock.read_h2_blocked_33	OK	0x0	0x21	
+p8.fs.lock.write_h2_blocked_33	OK	0x0	0x21	
+p8.fs.lock.read_h1_owner_ok	OK	0x1	UNCHANGED	br=4
+p8.fs.lock.unlock_unmatched_158	OK	0x0	0x9e	
+p8.fs.lock.unlock_partial_158	OK	0x0	0x9e	
+p8.fs.lock.unlock_exact_and_relock	OK	0x1	UNCHANGED	
+p8.fs.lock.bogus_handle	OK	0x0	0x6	
+p8.fs.hardlink.create_nlinks_2	OK	0x1	0x0	nl=2
+p8.fs.hardlink.exists_183	OK	0x0	0xb7	
+p8.fs.hardlink.missing_src_2	OK	0x0	0x2	
+p8.fs.hardlink.dir_src_5	OK	0x0	0x5	
+p8.fs.hardlink.delete_src_leaves_dst_nl1	OK	0x1	0x0	nl=1
+p8.fs.path.ext_open_read	OK	0x1	UNCHANGED	
+p8.fs.path.ext_getattr	OK	0x1	UNCHANGED	
+p8.fs.nul.open_rw_type	OK	0x1	0x0	ft=2 w=1,5 r=1,0
+p8.fs.nul.dev_prefix_open	OK	0x1	0x0	ft=2
+p8.fs.vol.info_root_ok	OK	0x1	UNCHANGED	mc=255 fsne=1
+p8.fs.vol.info_nonroot_144	OK	0x0	0x90	
+p8.fs.disk.free_space_ok	OK	0x1	UNCHANGED	sane=1
+p8.fs.disk.free_space_missing_3	OK	0x0	0x3	
+p8.fs.find.missing_dir_3	OK	0x0	0x3	
+p8.fs.find.missing_file_2	OK	0x0	0x2	
+p8.fs.find.existing_basic	OK	0x1	UNCHANGED	
+p8.fs.find.bad_info_level	OK	0x0	0x57	
+p8.fs.find.bad_search_op	OK	0x0	0x57	
+p8.fs.dir.create_ok	OK	0x1	UNCHANGED	
+p8.fs.dir.create_exists_183	OK	0x0	0xb7	
+p8.fs.dir.create_missing_parent_3	OK	0x0	0x3	
+p8.fs.dir.remove_nonempty_145	OK	0x0	0x91	
+p8.fs.dir.remove_missing_2	OK	0x0	0x2	
+p8.fs.dir.remove_file_267	OK	0x0	0x10b	
+p8.fs.move.new_ok	OK	0x1	UNCHANGED	
+p8.fs.move.exists_noreplace_183	OK	0x0	0xb7	
+p8.fs.move.exists_replace_ok	OK	0x1	UNCHANGED	
+p8.fs.move.missing_src_2	OK	0x0	0x2	
+p8.fs.move.missing_dst_dir_3	OK	0x0	0x3	
+p8.fs.copy.new_ok	OK	0x1	0x0	
+p8.fs.copy.fail_if_exists_80	OK	0x0	0x50	
+p8.fs.copy.overwrite_ok	OK	0x1	0x0	
+p8.fs.copy.missing_src_2	OK	0x0	0x2	
+p8.fs.seek.begin_2	OK	0x1	UNCHANGED	pos=2
+p8.fs.seek.current_plus_2	OK	0x1	UNCHANGED	pos=4
+p8.fs.seek.end_minus_1	OK	0x1	UNCHANGED	pos=4
+p8.fs.seek.negative_before_0_131	OK	0x0	0x83	
+p8.fs.seek.bad_method_87	OK	0x0	0x57	
+p8.fs.seek.bogus_handle	OK	0x0	0x6	
+p8.reg.create.disp_new	OK	0x0	UNCHANGED	disp=1
+p8.reg.create.disp_existing	OK	0x0	UNCHANGED	disp=2
+p8.reg.volatile.create_parent	OK	0x0	UNCHANGED	disp=1
+p8.reg.volatile.nonvol_child_1021	OK	0x3fd	UNCHANGED	
+p8.reg.volatile.vol_child_ok	OK	0x0	UNCHANGED	disp=1
+p8.reg.delkeyex.nonempty_5	OK	0x5	UNCHANGED	
+p8.reg.delkeyex.missing_2	OK	0x2	UNCHANGED	
+p8.reg.deltree.nonempty_ok	OK	0x0	UNCHANGED	after=2
+p8.reg.deltree.missing_2	OK	0x2	UNCHANGED	
+p8.reg.delkeyex.leaf_ok	OK	0x0	UNCHANGED	
+p8.reg.getval.sz_ok	OK	0x0	UNCHANGED	ty=1 cb=12 eq=1
+p8.reg.getval.sz_as_dword_1630	OK	0x65e	UNCHANGED	
+p8.reg.getval.dword_ok	OK	0x0	UNCHANGED	ty=4 v=0x12345678
+p8.reg.getval.dword_as_sz_1630	OK	0x65e	UNCHANGED	
+p8.reg.getval.expand_auto	OK	0x0	UNCHANGED	ty=1 exp=1
+p8.reg.getval.expand_noexpand	OK	0x0	UNCHANGED	ty=2 raw=1
+p8.reg.getval.expand_without_noexpand_87	OK	0x65e	UNCHANGED	
+p8.reg.getval.multi_sz_ok	OK	0x0	UNCHANGED	ty=7 cb=18 eq=1
+p8.reg.getval.binary_ok	OK	0x0	UNCHANGED	ty=3 cb=4 eq=1
+p8.reg.getval.small_buf_zeroonfail	OK	0xea	UNCHANGED	cb=14 z=1
+p8.reg.getval.missing_2	OK	0x2	UNCHANGED	
+p8.reg.qve.sz_cb0_234	OK	0xea	UNCHANGED	ty=1 cb=12
+p8.reg.qve.sz_cb4_234	OK	0xea	UNCHANGED	ty=1 cb=12
+p8.reg.qve.sz_null_data_0	OK	0x0	UNCHANGED	ty=1 cb=12
+p8.reg.qve.dw_cb2_234	OK	0xea	UNCHANGED	ty=4 cb=4
+p8.reg.qve.msz_cb4_234	OK	0xea	UNCHANGED	ty=7 cb=18
+p8.reg.qve.missing_2	OK	0x2	UNCHANGED	
+p8.reg.notify.async_null_event_87	OK	0x57	UNCHANGED	
+p8.reg.notify.async_value_write	OK	0x0	UNCHANGED	w0=258 w1=0
+p8.reg.notify.async_subkey_create	OK	0x0	UNCHANGED	w1=258
+p8.reg.notify.close_signals_event	OK	0x0	UNCHANGED	w1=0
+p8.reg.wow64.hklm_64	OK	0x0	UNCHANGED	
+p8.reg.wow64.hklm_32	OK	0x0	UNCHANGED	
+p8.reg.wow64.hklm_both_87	OK	0x57	UNCHANGED	
+p8.reg.wow64.hkcu_shared_64_to_32	OK	0x0	UNCHANGED	
+p8.reg.ntqk.basic_len0	OK	0xc0000023	UNCHANGED	rl=32
+p8.reg.ntqk.basic_len16	OK	0x80000005	UNCHANGED	rl=32
+p8.reg.ntqk.basic_full	OK	0x0	UNCHANGED	rl=32
+p8.reg.ntqk.node_len0	OK	0xc0000023	UNCHANGED	rl=40
+p8.reg.ntqk.node_len24	OK	0x80000005	UNCHANGED	rl=40
+p8.reg.ntqk.node_full	OK	0x0	UNCHANGED	rl=40
+p8.reg.ntqk.full_len0	OK	0xc0000023	UNCHANGED	rl=44
+p8.reg.ntqk.full_ok	OK	0x0	UNCHANGED	rl=44 sk=1 vc=1
+p8.reg.ntqk.name_len0	OK	0xc0000023	UNCHANGED	gt4=1
+p8.reg.ntqk.name_len8	OK	0x80000005	UNCHANGED	gt8=1
+p8.reg.ntqk.name_full	OK	0x0	UNCHANGED	gt16=1
+p8.reg.ntqk.bad_class	OK	0xc000000d	UNCHANGED	
+p8.reg.ntqk.bogus_handle	OK	0xc0000008	UNCHANGED	
+p8.reg.ntek.basic_len0	OK	0xc0000023	UNCHANGED	rl=24
+p8.reg.ntek.basic_len16	OK	0x80000005	UNCHANGED	rl=24
+p8.reg.ntek.basic_full	OK	0x0	UNCHANGED	rl=24
+p8.reg.ntek.node_full	OK	0x0	UNCHANGED	rl=32
+p8.reg.ntek.full_ok	OK	0x0	UNCHANGED	rl=44
+p8.reg.ntek.idx1_nomore	OK	0x8000001a	UNCHANGED	
+p8.reg.ntek.bad_class	OK	0xc000000d	UNCHANGED	
+p8.reg.ntek.bogus_handle	OK	0xc0000008	UNCHANGED	
+p8.reg.ntevk.basic_len0	OK	0xc0000023	UNCHANGED	rl=20
+p8.reg.ntevk.basic_len12	OK	0x80000005	UNCHANGED	rl=20
+p8.reg.ntevk.basic_full	OK	0x0	UNCHANGED	rl=20
+p8.reg.ntevk.full_len0	OK	0xc0000023	UNCHANGED	rl=36
+p8.reg.ntevk.full_len20	OK	0x80000005	UNCHANGED	rl=36
+p8.reg.ntevk.full_ok	OK	0x0	UNCHANGED	rl=36
+p8.reg.ntevk.partial_len0	OK	0xc0000023	UNCHANGED	rl=16
+p8.reg.ntevk.partial_len12	OK	0x80000005	UNCHANGED	rl=16
+p8.reg.ntevk.partial_full	OK	0x0	UNCHANGED	rl=16
+p8.reg.ntevk.idx1_nomore	OK	0x8000001a	UNCHANGED	
+p8.reg.ntevk.bad_class	OK	0xc000000d	UNCHANGED	
+p8.reg.ntevk.bogus_handle	OK	0xc0000008	UNCHANGED	
+p8.reg.qinfo.fixedkey	OK	0x0	UNCHANGED	sk=1 msk=4 vc=1 mvn=4 mvd=4
+p8.reg.enumk.idx0_ok	OK	0x0	UNCHANGED	cch=4 eq=1
+p8.reg.enumk.idx0_small_buf_234	OK	0xea	UNCHANGED	
+p8.reg.enumk.idx1_259	OK	0x103	UNCHANGED	
+p8.reg.enumv.idx0_ok	OK	0x0	UNCHANGED	cch=4 ty=4 dv=0x42 eq=1
+p8.reg.enumv.idx0_small_data_234	OK	0xea	UNCHANGED	cb=4
+p8.reg.enumv.idx1_259	OK	0x103	UNCHANGED	

@@ -14,6 +14,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdint.h>
+#include <stddef.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11285,9 +11286,4005 @@ static P7_NOINLINE void probe_pass7_deep_extras(void)
     }
 }
 
+/* ============================================================================
+ * Pass 8: Core-DLL Surface/Constants, Process/Jobs/Sync/TP/Security, NTFS/Registry
+ * ============================================================================ */
+
+static int p8_run_child_mode(int argc, char **argv)
+{
+    /* --p8-wait-exit <event_name> <exit_code> */
+    if (argc >= 4 && strcmp(argv[1], "--p8-wait-exit") == 0) {
+        HANDLE ev = OpenEventA(SYNCHRONIZE, FALSE, argv[2]);
+        if (ev) {
+            WaitForSingleObject(ev, 15000);
+            CloseHandle(ev);
+        }
+        return atoi(argv[3]);
+    }
+    /* --p8-argv <test-args...>: verify OS GetCommandLineW + CommandLineToArgvW round-trip */
+    if (argc >= 2 && strcmp(argv[1], "--p8-argv") == 0) {
+        typedef LPWSTR *(WINAPI *fn_CmdToArgvW)(LPCWSTR, int *);
+        fn_CmdToArgvW pCmdToArgv = (fn_CmdToArgvW)gpa("shell32.dll", "CommandLineToArgvW");
+        if (!pCmdToArgv) return 0xFF;
+        int wargc = 0;
+        LPWSTR *wargv = pCmdToArgv(GetCommandLineW(), &wargc);
+        if (!wargv) return 0xFE;
+        /* Expected args after --p8-argv:
+         * [2]=L"hello world" [3]=L"a\"b" [4]=L"a\\b c" [5]=L"a\\\"b" [6]=L"" [7]=L"a\\\\b" */
+        static const WCHAR *exp[] = {
+            L"hello world", L"a\"b", L"a\\b c", L"a\\\"b", L"", L"a\\\\b"
+        };
+        int mask = 0;
+        if (wargc == 8) mask |= 1;
+        for (int i = 0; i < 6 && (i + 2) < wargc; i++) {
+            if (wcscmp(wargv[i + 2], exp[i]) == 0) mask |= (1 << (i + 1));
+        }
+        LocalFree(wargv);
+        return mask; /* 0x7F when all 7 checks match */
+    }
+    return -1;
+}
+
+static P7_NOINLINE void p8_sweep_dll(const char *id, const char *dll, const char *const *fns, size_t n, int check_ssn)
+{
+    PROBE_BEGIN(id);
+        HMODULE hm = GetModuleHandleA(dll);
+        if (!hm) hm = LoadLibraryA(dll);
+        if (!hm) {
+            _ret = (1u << n) - 1u;
+            snprintf(_extra, sizeof(_extra), "loaded=0");
+        } else {
+            unsigned miss = 0, img_miss = 0, ssn_miss = 0;
+            unsigned pcnt = 0, icnt = 0, scnt = 0;
+            for (size_t i = 0; i < n; i++) {
+                void *addr = (void *)(uintptr_t)GetProcAddress(hm, fns[i]);
+                if (!addr) {
+                    miss |= (1u << i);
+                    continue;
+                }
+                pcnt++;
+                MEMORY_BASIC_INFORMATION mbi;
+                memset(&mbi, 0, sizeof(mbi));
+                if (VirtualQuery(addr, &mbi, sizeof(mbi)) && mbi.Type == MEM_IMAGE && mbi.State == MEM_COMMIT) {
+                    icnt++;
+                } else {
+                    img_miss |= (1u << i);
+                }
+                if (check_ssn) {
+                    const unsigned char *b = (const unsigned char *)addr;
+#ifdef _WIN64
+                    int ok = (b[0] == 0x4Cu && b[1] == 0x8Bu && b[2] == 0xD1u && b[3] == 0xB8u);
+#else
+                    int ok = (b[0] == 0xB8u);
+#endif
+                    if (ok) scnt++;
+                    else ssn_miss |= (1u << i);
+                }
+            }
+            _ret = miss;
+            if (check_ssn) {
+                snprintf(_extra, sizeof(_extra), "p=%u/%u img=%u ssn=%u im=0x%x sm=0x%x",
+                         pcnt, (unsigned)n, icnt, scnt, img_miss, ssn_miss);
+            } else {
+                snprintf(_extra, sizeof(_extra), "p=%u/%u img=%u im=0x%x",
+                         pcnt, (unsigned)n, icnt, img_miss);
+            }
+        }
+    PROBE_END();
+}
+
+static P7_NOINLINE void probe_pass8_surface(void)
+{
+    /* 1. Core DLL export & ntdll SSN-prologue sweeper (28 groups, 444 exports across 22 DLLs) */
+    static const char *const f_nt_obj[16] = {
+        "NtClose", "NtDuplicateObject", "NtQueryObject", "NtSetInformationObject",
+        "NtWaitForSingleObject", "NtWaitForMultipleObjects", "NtSignalAndWaitForSingleObject", "NtCreateEvent",
+        "NtOpenEvent", "NtSetEvent", "NtResetEvent", "NtClearEvent",
+        "NtPulseEvent", "NtQueryEvent", "NtCreateMutant", "NtReleaseMutant"
+    };
+    static const char *const f_nt_sync[16] = {
+        "NtCreateSemaphore", "NtReleaseSemaphore", "NtCreateTimer", "NtSetTimer",
+        "NtCancelTimer", "NtCreateIoCompletion", "NtSetIoCompletion", "NtRemoveIoCompletion",
+        "NtCreateKeyedEvent", "NtWaitForKeyedEvent", "NtReleaseKeyedEvent", "NtOpenProcess",
+        "NtOpenThread", "NtTerminateProcess", "NtSuspendThread", "NtResumeThread"
+    };
+    static const char *const f_nt_vmfile[16] = {
+        "NtAllocateVirtualMemory", "NtFreeVirtualMemory", "NtProtectVirtualMemory", "NtQueryVirtualMemory",
+        "NtCreateSection", "NtOpenSection", "NtMapViewOfSection", "NtUnmapViewOfSection",
+        "NtCreateFile", "NtOpenFile", "NtReadFile", "NtWriteFile",
+        "NtQueryInformationFile", "NtSetInformationFile", "NtDeviceIoControlFile", "NtFsControlFile"
+    };
+    static const char *const f_nt_reginfo[16] = {
+        "NtCreateKey", "NtOpenKey", "NtOpenKeyEx", "NtQueryKey",
+        "NtQueryValueKey", "NtSetValueKey", "NtEnumerateKey", "NtEnumerateValueKey",
+        "NtDeleteKey", "NtDeleteValueKey", "NtQuerySystemInformation", "NtQueryInformationProcess",
+        "NtQueryInformationThread", "NtOpenProcessToken", "NtQueryInformationToken", "NtDelayExecution"
+    };
+    static const char *const f_zw_core[16] = {
+        "ZwClose", "ZwAllocateVirtualMemory", "ZwFreeVirtualMemory", "ZwProtectVirtualMemory",
+        "ZwQueryVirtualMemory", "ZwCreateSection", "ZwMapViewOfSection", "ZwUnmapViewOfSection",
+        "ZwCreateFile", "ZwOpenFile", "ZwReadFile", "ZwWriteFile",
+        "ZwWaitForSingleObject", "ZwDuplicateObject", "ZwQuerySystemInformation", "ZwOpenKey"
+    };
+    static const char *const f_nt_rtl[16] = {
+        "RtlInitUnicodeString", "RtlFreeUnicodeString", "RtlAnsiStringToUnicodeString", "RtlUnicodeStringToAnsiString",
+        "RtlNtStatusToDosError", "RtlGetLastWin32Error", "RtlSetLastWin32Error", "RtlAllocateHeap",
+        "RtlFreeHeap", "RtlReAllocateHeap", "RtlSizeHeap", "RtlEnterCriticalSection",
+        "RtlLeaveCriticalSection", "RtlInitializeSRWLock", "RtlAcquireSRWLockExclusive", "RtlReleaseSRWLockExclusive"
+    };
+    static const char *const f_nt_ldr[16] = {
+        "LdrLoadDll", "LdrUnloadDll", "LdrGetDllHandle", "LdrGetProcedureAddress",
+        "LdrRegisterDllNotification", "LdrUnregisterDllNotification", "RtlAddVectoredExceptionHandler", "RtlRemoveVectoredExceptionHandler",
+        "RtlCaptureStackBackTrace", "RtlCaptureContext", "RtlDosPathNameToNtPathName_U_WithStatus", "RtlGetVersion",
+        "RtlVerifyVersionInfo", "RtlCreateUserThread", "RtlExitUserThread", "RtlExitUserProcess"
+    };
+    static const char *const f_k32[16] = {
+        "CreateFileW", "ReadFile", "WriteFile", "CloseHandle",
+        "VirtualAlloc", "VirtualFree", "VirtualProtect", "VirtualQuery",
+        "CreateProcessW", "CreateThread", "WaitForSingleObject", "WaitForMultipleObjects",
+        "CreateJobObjectW", "CreateIoCompletionPort", "InitializeProcThreadAttributeList", "CreateThreadpoolWork"
+    };
+    static const char *const f_kbase[16] = {
+        "CreateFileW", "GetLastError", "SetLastError", "VirtualAlloc",
+        "VirtualQuery", "WaitForSingleObjectEx", "WaitOnAddress", "WakeByAddressSingle",
+        "WakeByAddressAll", "GetFileInformationByHandleEx", "SetFileInformationByHandle", "RegOpenKeyExW",
+        "RegGetValueW", "CompareObjectHandles", "GetSystemTimePreciseAsFileTime", "PathCchCombineEx"
+    };
+    static const char *const f_u32[16] = {
+        "CreateWindowExW", "DestroyWindow", "DefWindowProcW", "RegisterClassExW",
+        "GetMessageW", "PeekMessageW", "DispatchMessageW", "PostMessageW",
+        "SendMessageW", "GetDC", "ReleaseDC", "GetSystemMetrics",
+        "SystemParametersInfoW", "MsgWaitForMultipleObjectsEx", "GetClientRect", "SetWindowPos"
+    };
+    static const char *const f_g32[16] = {
+        "CreateCompatibleDC", "DeleteDC", "CreateCompatibleBitmap", "CreateDIBSection",
+        "SelectObject", "DeleteObject", "BitBlt", "StretchBlt",
+        "GetDeviceCaps", "GetObjectW", "CreateFontIndirectW", "TextOutW",
+        "GetTextExtentPoint32W", "CreateSolidBrush", "FillRgn", "GetStockObject"
+    };
+    static const char *const f_adv[16] = {
+        "RegOpenKeyExW", "RegCreateKeyExW", "RegQueryValueExW", "RegSetValueExW",
+        "RegDeleteKeyExW", "RegDeleteTreeW", "RegGetValueW", "RegNotifyChangeKeyValue",
+        "OpenProcessToken", "DuplicateTokenEx", "GetTokenInformation", "AdjustTokenPrivileges",
+        "CheckTokenMembership", "ConvertStringSecurityDescriptorToSecurityDescriptorW", "AccessCheck", "SetThreadToken"
+    };
+    static const char *const f_w32u[16] = {
+        "NtUserGetDC", "NtUserCreateWindowEx", "NtUserDestroyWindow", "NtUserShowWindow",
+        "NtUserPeekMessage", "NtUserGetMessage", "NtUserPostMessage", "NtUserSendInput",
+        "NtUserGetAsyncKeyState", "NtUserGetKeyState", "NtUserGetForegroundWindow", "NtUserGetCursorPos",
+        "NtGdiCreateCompatibleDC", "NtGdiDeleteObjectApp", "NtGdiCreateCompatibleBitmap", "NtGdiBitBlt"
+    };
+    static const char *const f_ole32[16] = {
+        "CoInitializeEx", "CoUninitialize", "CoCreateInstance", "CoTaskMemAlloc",
+        "CoTaskMemFree", "CoTaskMemRealloc", "CoCreateGuid", "StringFromGUID2",
+        "CLSIDFromString", "IIDFromString", "CreateStreamOnHGlobal", "GetHGlobalFromStream",
+        "OleInitialize", "OleUninitialize", "PropVariantClear", "CoGetClassObject"
+    };
+    static const char *const f_oleaut[16] = {
+        "SysAllocString", "SysAllocStringLen", "SysFreeString", "SysStringLen",
+        "SysStringByteLen", "VariantInit", "VariantClear", "VariantCopy",
+        "VariantCopyInd", "VariantChangeType", "SafeArrayCreate", "SafeArrayDestroy",
+        "SafeArrayAccessData", "SafeArrayUnaccessData", "LoadTypeLibEx", "DispGetIDsOfNames"
+    };
+    static const char *const f_rpc[16] = {
+        "UuidCreate", "UuidCreateSequential", "UuidFromStringW", "UuidToStringW",
+        "RpcStringFreeW", "UuidEqual", "UuidCompare", "UuidIsNil",
+        "UuidHash", "RpcStringBindingComposeW", "RpcBindingFromStringBindingW", "RpcBindingFree",
+        "NdrClientCall2", "I_RpcExceptionFilter", "RpcRaiseException", "RpcServerListen"
+    };
+    static const char *const f_ws2[16] = {
+        "WSAStartup", "WSACleanup", "WSAGetLastError", "WSASetLastError",
+        "socket", "closesocket", "bind", "listen",
+        "accept", "connect", "send", "recv",
+        "setsockopt", "getsockopt", "WSAIoctl", "getaddrinfo"
+    };
+    static const char *const f_crypt32[16] = {
+        "CertOpenStore", "CertCloseStore", "CertOpenSystemStoreW", "CertCreateCertificateContext",
+        "CertFreeCertificateContext", "CertEnumCertificatesInStore", "CertFindCertificateInStore", "CertVerifyCertificateChainPolicy",
+        "CertGetCertificateChain", "CertFreeCertificateChain", "CryptProtectData", "CryptUnprotectData",
+        "CryptStringToBinaryW", "CryptBinaryToStringW", "CryptDecodeObjectEx", "CryptQueryObject"
+    };
+    static const char *const f_bcrypt[16] = {
+        "BCryptOpenAlgorithmProvider", "BCryptCloseAlgorithmProvider", "BCryptGetProperty", "BCryptSetProperty",
+        "BCryptCreateHash", "BCryptHashData", "BCryptFinishHash", "BCryptDestroyHash",
+        "BCryptGenRandom", "BCryptGenerateSymmetricKey", "BCryptDestroyKey", "BCryptEncrypt",
+        "BCryptDecrypt", "BCryptDeriveKeyPBKDF2", "BCryptGenerateKeyPair", "BCryptFinalizeKeyPair"
+    };
+    static const char *const f_sec32[16] = {
+        "AcquireCredentialsHandleW", "FreeCredentialsHandle", "InitializeSecurityContextW", "AcceptSecurityContext",
+        "DeleteSecurityContext", "QueryContextAttributesW", "EncryptMessage", "DecryptMessage",
+        "EnumerateSecurityPackagesW", "QuerySecurityPackageInfoW", "FreeContextBuffer", "GetUserNameExW",
+        "GetComputerObjectNameW", "LsaConnectUntrusted", "LsaLookupAuthenticationPackage", "LsaDeregisterLogonProcess"
+    };
+    static const char *const f_sh32[16] = {
+        "SHGetKnownFolderPath", "SHGetFolderPathW", "CommandLineToArgvW", "ShellExecuteW",
+        "ShellExecuteExW", "SHFileOperationW", "SHGetFileInfoW", "SHBrowseForFolderW",
+        "SHGetPathFromIDListW", "SHParseDisplayName", "ILFree", "SHGetSpecialFolderPathW",
+        "Shell_NotifyIconW", "ExtractIconExW", "DragQueryFileW", "SHCreateItemFromParsingName"
+    };
+    static const char *const f_shlw[16] = {
+        "PathFileExistsW", "PathFindFileNameW", "PathFindExtensionW", "PathRemoveFileSpecW",
+        "PathCombineW", "PathCanonicalizeW", "PathIsRelativeW", "PathAppendW",
+        "UrlCanonicalizeW", "UrlCombineW", "StrStrIW", "StrCmpIW",
+        "SHCreateMemStream", "SHCreateStreamOnFileEx", "AssocQueryStringW", "HashData"
+    };
+    static const char *const f_comctl[16] = {
+        "InitCommonControls", "InitCommonControlsEx", "ImageList_Create", "ImageList_Destroy",
+        "ImageList_Add", "ImageList_GetImageCount", "ImageList_Draw", "CreateStatusWindowW",
+        "CreateToolbarEx", "PropertySheetW", "CreatePropertySheetPageW", "DestroyPropertySheetPage",
+        "SetWindowSubclass", "RemoveWindowSubclass", "DefSubclassProc", "DrawStatusTextW"
+    };
+    static const char *const f_ux[16] = {
+        "OpenThemeData", "CloseThemeData", "DrawThemeBackground", "DrawThemeText",
+        "GetThemePartSize", "GetThemeColor", "GetThemeInt", "GetThemeMetric",
+        "GetThemeMargins", "GetThemeSysColor", "IsThemeActive", "IsAppThemed",
+        "SetWindowTheme", "EnableThemeDialogTexture", "BufferedPaintInit", "BufferedPaintUnInit"
+    };
+    static const char *const f_ver[12] = {
+        "GetFileVersionInfoW", "GetFileVersionInfoA", "GetFileVersionInfoSizeW", "GetFileVersionInfoSizeA",
+        "GetFileVersionInfoExW", "GetFileVersionInfoExA", "GetFileVersionInfoSizeExW", "GetFileVersionInfoSizeExA",
+        "VerQueryValueW", "VerQueryValueA", "VerFindFileW", "VerInstallFileW"
+    };
+    static const char *const f_psapi[16] = {
+        "EnumProcesses", "EnumProcessModules", "EnumProcessModulesEx", "GetModuleBaseNameW",
+        "GetModuleFileNameExW", "GetModuleInformation", "GetProcessMemoryInfo", "GetMappedFileNameW",
+        "GetDeviceDriverBaseNameW", "EnumDeviceDrivers", "QueryWorkingSetEx", "EmptyWorkingSet",
+        "GetPerformanceInfo", "GetProcessImageFileNameW", "InitializeProcessForWsWatch", "GetWsChanges"
+    };
+    static const char *const f_dbgh[16] = {
+        "SymInitialize", "SymInitializeW", "SymCleanup", "SymSetOptions",
+        "SymGetOptions", "SymFromAddr", "SymFromName", "SymGetLineFromAddr64",
+        "SymLoadModuleExW", "SymUnloadModule64", "StackWalk64", "SymFunctionTableAccess64",
+        "SymGetModuleBase64", "UnDecorateSymbolName", "MiniDumpWriteDump", "ImageNtHeader"
+    };
+    static const char *const f_ucrt[16] = {
+        "malloc", "free", "calloc", "realloc",
+        "memcpy", "memmove", "memset", "strlen",
+        "wcslen", "strcmp", "strncmp", "strtol",
+        "qsort", "bsearch", "fopen", "fclose"
+    };
+
+    p8_sweep_dll("p8.surf.dll.ntdll_nt_obj",     "ntdll.dll",      f_nt_obj,     16, 1);
+    p8_sweep_dll("p8.surf.dll.ntdll_nt_sync",    "ntdll.dll",      f_nt_sync,    16, 1);
+    p8_sweep_dll("p8.surf.dll.ntdll_nt_vmfile",  "ntdll.dll",      f_nt_vmfile,  16, 1);
+    p8_sweep_dll("p8.surf.dll.ntdll_nt_reginfo", "ntdll.dll",      f_nt_reginfo, 16, 1);
+    p8_sweep_dll("p8.surf.dll.ntdll_zw_core",    "ntdll.dll",      f_zw_core,    16, 1);
+    p8_sweep_dll("p8.surf.dll.ntdll_rtl",        "ntdll.dll",      f_nt_rtl,     16, 0);
+    p8_sweep_dll("p8.surf.dll.ntdll_ldr",        "ntdll.dll",      f_nt_ldr,     16, 0);
+    p8_sweep_dll("p8.surf.dll.kernel32",         "kernel32.dll",   f_k32,        16, 0);
+    p8_sweep_dll("p8.surf.dll.kernelbase",       "kernelbase.dll", f_kbase,      16, 0);
+    p8_sweep_dll("p8.surf.dll.user32",           "user32.dll",     f_u32,        16, 0);
+    p8_sweep_dll("p8.surf.dll.gdi32",            "gdi32.dll",      f_g32,        16, 0);
+    p8_sweep_dll("p8.surf.dll.advapi32",         "advapi32.dll",   f_adv,        16, 0);
+    p8_sweep_dll("p8.surf.dll.win32u",           "win32u.dll",     f_w32u,       16, 0);
+    p8_sweep_dll("p8.surf.dll.ole32",            "ole32.dll",      f_ole32,      16, 0);
+    p8_sweep_dll("p8.surf.dll.oleaut32",         "oleaut32.dll",   f_oleaut,     16, 0);
+    p8_sweep_dll("p8.surf.dll.rpcrt4",           "rpcrt4.dll",     f_rpc,        16, 0);
+    p8_sweep_dll("p8.surf.dll.ws2_32",           "ws2_32.dll",     f_ws2,        16, 0);
+    p8_sweep_dll("p8.surf.dll.crypt32",          "crypt32.dll",    f_crypt32,    16, 0);
+    p8_sweep_dll("p8.surf.dll.bcrypt",           "bcrypt.dll",     f_bcrypt,     16, 0);
+    p8_sweep_dll("p8.surf.dll.secur32",          "secur32.dll",    f_sec32,      16, 0);
+    p8_sweep_dll("p8.surf.dll.shell32",          "shell32.dll",    f_sh32,       16, 0);
+    p8_sweep_dll("p8.surf.dll.shlwapi",          "shlwapi.dll",    f_shlw,       16, 0);
+    p8_sweep_dll("p8.surf.dll.comctl32",         "comctl32.dll",   f_comctl,     16, 0);
+    p8_sweep_dll("p8.surf.dll.uxtheme",          "uxtheme.dll",    f_ux,         16, 0);
+    p8_sweep_dll("p8.surf.dll.version",          "version.dll",    f_ver,        12, 0);
+    p8_sweep_dll("p8.surf.dll.psapi",            "psapi.dll",      f_psapi,      16, 0);
+    p8_sweep_dll("p8.surf.dll.dbghelp",          "dbghelp.dll",    f_dbgh,       16, 0);
+    p8_sweep_dll("p8.surf.dll.ucrtbase",         "ucrtbase.dll",   f_ucrt,       16, 0);
+
+    /* 2. GetSystemMetrics sweep */
+    {
+        static const struct { const char *name; int idx; int pos_only; } sms[] = {
+            { "cleanboot",      67,     0 },
+            { "network",        63,     0 },
+            { "slowmachine",    73,     0 },
+            { "immenabled",     82,     0 },
+            { "tabletpc",       86,     0 },
+            { "mediacenter",    87,     0 },
+            { "starter",        88,     0 },
+            { "serverr2",       89,     0 },
+            { "shuttingdown",   0x2000, 0 },
+            { "digitizer",      94,     0 },
+            { "maxtouches",     95,     0 },
+            { "invalid_neg1",   -1,     0 },
+            { "invalid_9999",   9999,   0 },
+            { "cxscreen_pos",   0,      1 },
+            { "cyscreen_pos",   1,      1 },
+            { "cxicon_pos",     11,     1 },
+            { "cyicon_pos",     12,     1 },
+            { "cxsmicon_pos",   49,     1 },
+            { "cysmicon_pos",   50,     1 },
+            { "cxcursor_pos",   13,     1 },
+            { "cycursor_pos",   14,     1 },
+            { "cmonitors_pos",  80,     1 },
+            { "cxdoubleclk_pos",36,     1 },
+            { "cydoubleclk_pos",37,     1 },
+            { "cxvscroll_pos",  2,      1 },
+            { "mousepresent",   19,     0 },
+            { "swapbutton",     23,     0 },
+            { "debug",          22,     0 },
+            { "dbcsenabled",    42,     0 },
+            { "mideastenabled", 74,     0 },
+            { "penwindows",     41,     0 },
+            { "cxborder_pos",   5,      1 },
+            { "cyborder_pos",   6,      1 },
+            { "cxdlgframe_pos", 7,      1 },
+            { "cycaption_pos",  4,      1 },
+        };
+        for (volatile size_t i = 0; i < sizeof(sms) / sizeof(sms[0]); i++) {
+            char id[64];
+            snprintf(id, sizeof(id), "p8.surf.sm.%s", sms[i].name);
+            PROBE_BEGIN(id);
+                int v = GetSystemMetrics(sms[i].idx);
+                _ret = sms[i].pos_only ? (v > 0 ? 1u : 0u) : (uint32_t)v;
+            PROBE_END();
+        }
+    }
+
+    /* 3. IsProcessorFeaturePresent(PF_*) sweep */
+    {
+        static const struct { const char *name; DWORD pf; } pfs[] = {
+            { "fp_errata",      0 },
+            { "cx8",            2 },
+            { "mmx",            3 },
+            { "sse",            6 },
+            { "rdtsc",          8 },
+            { "sse2",           10 },
+            { "nx",             12 },
+            { "sse3",           13 },
+            { "cx16",           14 },
+            { "xsave",          17 },
+            { "fastfail",       23 },
+            { "sse4_1",         37 },
+            { "sse4_2",         38 },
+            { "invalid_99",     99 },
+            { "invalid_255",    255 },
+        };
+        for (volatile size_t i = 0; i < sizeof(pfs) / sizeof(pfs[0]); i++) {
+            char id[64];
+            snprintf(id, sizeof(id), "p8.surf.pf.%s", pfs[i].name);
+            PROBE_BEGIN(id);
+                _ret = IsProcessorFeaturePresent(pfs[i].pf) ? 1u : 0u;
+            PROBE_END();
+        }
+    }
+
+    /* 4. SHGetKnownFolderPath sweep */
+    {
+        typedef HRESULT (WINAPI *fn_SHGetKnownFolderPath)(const GUID *, DWORD, HANDLE, PWSTR *);
+        typedef void    (WINAPI *fn_CoTaskMemFree)(LPVOID);
+        fn_SHGetKnownFolderPath pKF = (fn_SHGetKnownFolderPath)gpa("shell32.dll", "SHGetKnownFolderPath");
+        fn_CoTaskMemFree pFree = (fn_CoTaskMemFree)gpa("ole32.dll", "CoTaskMemFree");
+        static const struct { const char *name; GUID g; } kfs[] = {
+            { "windows",            {0xF38BF404,0x1D43,0x42F2,{0x93,0x05,0x67,0xDE,0x0B,0x28,0xFC,0x23}} },
+            { "system",             {0x1AC14E77,0x02E7,0x4E5D,{0xB7,0x44,0x2E,0xB1,0xAE,0x51,0x98,0xB7}} },
+            { "systemx86",          {0xD65231B0,0xB2F1,0x4857,{0xA4,0xCE,0xA8,0xE7,0xC6,0xEA,0x7D,0x27}} },
+            { "programfiles",       {0x905E63B6,0xC1BF,0x494E,{0xB2,0x9C,0x65,0xB7,0x32,0xD3,0xD2,0x1A}} },
+            { "programfilesx86",    {0x7C5A40EF,0xA0FB,0x4BFC,{0x87,0x4A,0xC0,0xF2,0xE0,0xB9,0xFA,0x8E}} },
+            { "programfilescommon", {0xF7F1ED05,0x9F6D,0x47A2,{0xAA,0xAE,0x29,0xD3,0x17,0xC6,0xF0,0x66}} },
+            { "programdata",        {0x62AB5D82,0xFDC1,0x4DC3,{0xA9,0xDD,0x07,0x0D,0x1D,0x49,0x5D,0x97}} },
+            { "localappdata",       {0xF1B32785,0x6FBA,0x4FCF,{0x9D,0x55,0x7B,0x8E,0x7F,0x15,0x70,0x91}} },
+            { "roamingappdata",     {0x3EB685DB,0x65F9,0x4CF6,{0xA0,0x3A,0xE3,0xEF,0x65,0x72,0x9F,0x3D}} },
+            { "profile",            {0x5E6C858F,0x0E22,0x4760,{0x9A,0xFE,0xEA,0x33,0x17,0xB6,0x71,0x73}} },
+            { "desktop",            {0xB4BFCC3A,0xDB2C,0x424C,{0xB0,0x29,0x7F,0xE9,0x9A,0x87,0xC6,0x41}} },
+            { "documents",          {0xFDD39AD0,0x238F,0x46AF,{0xAD,0xB4,0x6C,0x85,0x48,0x03,0x69,0xC7}} },
+            { "fonts",              {0xFD228CB7,0xAE11,0x4AE3,{0x86,0x4C,0x16,0xF3,0x91,0x0A,0xB8,0xFE}} },
+            { "public",             {0xDFDF76A2,0xC82A,0x4D63,{0x90,0x6A,0x56,0x44,0xAC,0x45,0x73,0x85}} },
+        };
+        if (pKF) {
+            for (volatile size_t i = 0; i < sizeof(kfs) / sizeof(kfs[0]); i++) {
+                char id[64];
+                snprintf(id, sizeof(id), "p8.surf.kf.%s", kfs[i].name);
+                PROBE_BEGIN(id);
+                    PWSTR p = NULL;
+                    HRESULT hr = pKF(&kfs[i].g, 0, NULL, &p);
+                    int ne = (p != NULL && p[0] != 0) ? 1 : 0;
+                    int isdir = 0;
+                    if (ne) {
+                        DWORD a = GetFileAttributesW(p);
+                        isdir = (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0) ? 1 : 0;
+                    }
+                    if (p && pFree) pFree(p);
+                    _ret = (uint32_t)hr;
+                    snprintf(_extra, sizeof(_extra), "ne=%d dir=%d", ne, isdir);
+                PROBE_END();
+            }
+            PROBE_BEGIN("p8.surf.kf.null_out");
+                _ret = (uint32_t)pKF(&kfs[0].g, 0, NULL, NULL);
+            PROBE_END();
+            PROBE_BEGIN("p8.surf.kf.unknown_guid");
+                GUID zg; memset(&zg, 0, sizeof(zg));
+                PWSTR p = (PWSTR)(uintptr_t)0x1;
+                _ret = (uint32_t)pKF(&zg, 0, NULL, &p);
+                snprintf(_extra, sizeof(_extra), "p_null=%d", p == NULL ? 1 : 0);
+            PROBE_END();
+        }
+    }
+
+    /* 5. GetDeviceCaps & SystemParametersInfoW */
+    {
+        HDC volatile hdc = GetDC(NULL);
+        PROBE_BEGIN("p8.surf.devcaps.bitspixel_pos");
+            _ret = (GetDeviceCaps(hdc, 12 /*BITSPIXEL*/) > 0) ? 1u : 0u;
+        PROBE_END();
+        PROBE_BEGIN("p8.surf.devcaps.planes");
+            _ret = (uint32_t)GetDeviceCaps(hdc, 14 /*PLANES*/);
+        PROBE_END();
+        PROBE_BEGIN("p8.surf.devcaps.technology");
+            _ret = (uint32_t)GetDeviceCaps(hdc, 2 /*TECHNOLOGY*/);
+        PROBE_END();
+        PROBE_BEGIN("p8.surf.devcaps.logpixelsx_pos");
+            _ret = (GetDeviceCaps(hdc, 88 /*LOGPIXELSX*/) > 0) ? 1u : 0u;
+        PROBE_END();
+        PROBE_BEGIN("p8.surf.devcaps.logpixelsy_pos");
+            _ret = (GetDeviceCaps(hdc, 90 /*LOGPIXELSY*/) > 0) ? 1u : 0u;
+        PROBE_END();
+        PROBE_BEGIN("p8.surf.devcaps.horzres_pos");
+            _ret = (GetDeviceCaps(hdc, 8 /*HORZRES*/) > 0) ? 1u : 0u;
+        PROBE_END();
+        PROBE_BEGIN("p8.surf.devcaps.vertres_pos");
+            _ret = (GetDeviceCaps(hdc, 10 /*VERTRES*/) > 0) ? 1u : 0u;
+        PROBE_END();
+        if (hdc) ReleaseDC(NULL, hdc);
+
+        PROBE_BEGIN("p8.surf.devcaps.null_dc");
+            _ret = (uint32_t)GetDeviceCaps(NULL, 12);
+        PROBE_END();
+        PROBE_BEGIN("p8.surf.devcaps.bogus_dc");
+            _ret = (uint32_t)GetDeviceCaps((HDC)g_bogus_h, 12);
+        PROBE_END();
+
+        {
+            HDC volatile mdc = CreateCompatibleDC(NULL);
+            PROBE_BEGIN("p8.surf.devcaps.memdc_technology");
+                _ret = (uint32_t)GetDeviceCaps(mdc, 2 /*TECHNOLOGY*/);
+            PROBE_END();
+            PROBE_BEGIN("p8.surf.devcaps.memdc_planes");
+                _ret = (uint32_t)GetDeviceCaps(mdc, 14 /*PLANES*/);
+            PROBE_END();
+            PROBE_BEGIN("p8.surf.devcaps.memdc_bitspixel_pos");
+                _ret = (GetDeviceCaps(mdc, 12 /*BITSPIXEL*/) > 0) ? 1u : 0u;
+            PROBE_END();
+            PROBE_BEGIN("p8.surf.devcaps.memdc_rastercaps_nz");
+                _ret = (GetDeviceCaps(mdc, 38 /*RASTERCAPS*/) != 0) ? 1u : 0u;
+            PROBE_END();
+            if (mdc) DeleteDC(mdc);
+        }
+
+        PROBE_BEGIN("p8.surf.spi.invalid_0");
+            _ret = SystemParametersInfoW(0, 0, NULL, 0) ? 1u : 0u;
+        PROBE_END();
+        PROBE_BEGIN("p8.surf.spi.invalid_99999");
+            _ret = SystemParametersInfoW(99999, 0, NULL, 0) ? 1u : 0u;
+        PROBE_END();
+        PROBE_BEGIN("p8.surf.spi.workarea_ok");
+            RECT rc; memset(&rc, 0, sizeof(rc));
+            BOOL ok = SystemParametersInfoW(SPI_GETWORKAREA, 0, &rc, 0);
+            _ret = ok ? 1u : 0u;
+            snprintf(_extra, sizeof(_extra), "pos=%d", (rc.right > rc.left && rc.bottom > rc.top) ? 1 : 0);
+        PROBE_END();
+        PROBE_BEGIN("p8.surf.spi.workarea_null");
+            _ret = SystemParametersInfoW(SPI_GETWORKAREA, 0, NULL, 0) ? 1u : 0u;
+        PROBE_END();
+        PROBE_BEGIN("p8.surf.spi.ncm_ok");
+            NONCLIENTMETRICSW ncm; memset(&ncm, 0, sizeof(ncm));
+            ncm.cbSize = sizeof(ncm);
+            _ret = SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0) ? 1u : 0u;
+        PROBE_END();
+        PROBE_BEGIN("p8.surf.spi.ncm_badsize");
+            NONCLIENTMETRICSW ncm; memset(&ncm, 0, sizeof(ncm));
+            ncm.cbSize = 4;
+            _ret = SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, 4, &ncm, 0) ? 1u : 0u;
+        PROBE_END();
+        PROBE_BEGIN("p8.surf.spi.ncm_null");
+            _ret = SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(NONCLIENTMETRICSW), NULL, 0) ? 1u : 0u;
+        PROBE_END();
+        PROBE_BEGIN("p8.surf.spi.highcontrast_ok");
+            HIGHCONTRASTW hc; memset(&hc, 0, sizeof(hc));
+            hc.cbSize = sizeof(hc);
+            _ret = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0) ? 1u : 0u;
+        PROBE_END();
+        PROBE_BEGIN("p8.surf.spi.highcontrast_badsize");
+            HIGHCONTRASTW hc; memset(&hc, 0, sizeof(hc));
+            hc.cbSize = 4;
+            _ret = SystemParametersInfoW(SPI_GETHIGHCONTRAST, 4, &hc, 0) ? 1u : 0u;
+        PROBE_END();
+
+        PROBE_BEGIN("p8.surf.spi.iconmetrics_ok");
+            ICONMETRICSW im; memset(&im, 0, sizeof(im));
+            im.cbSize = sizeof(im);
+            _ret = SystemParametersInfoW(SPI_GETICONMETRICS, sizeof(im), &im, 0) ? 1u : 0u;
+        PROBE_END();
+
+        PROBE_BEGIN("p8.surf.spi.iconmetrics_badsize");
+            ICONMETRICSW im; memset(&im, 0, sizeof(im));
+            im.cbSize = 4;
+            _ret = SystemParametersInfoW(SPI_GETICONMETRICS, 4, &im, 0) ? 1u : 0u;
+        PROBE_END();
+
+        PROBE_BEGIN("p8.surf.spi.iconmetrics_null");
+            _ret = SystemParametersInfoW(SPI_GETICONMETRICS, sizeof(ICONMETRICSW), NULL, 0) ? 1u : 0u;
+        PROBE_END();
+
+        PROBE_BEGIN("p8.surf.spi.minmetrics_ok");
+            MINIMIZEDMETRICS mm; memset(&mm, 0, sizeof(mm));
+            mm.cbSize = sizeof(mm);
+            _ret = SystemParametersInfoW(SPI_GETMINIMIZEDMETRICS, sizeof(mm), &mm, 0) ? 1u : 0u;
+        PROBE_END();
+
+        PROBE_BEGIN("p8.surf.spi.minmetrics_badsize");
+            MINIMIZEDMETRICS mm; memset(&mm, 0, sizeof(mm));
+            mm.cbSize = 4;
+            _ret = SystemParametersInfoW(SPI_GETMINIMIZEDMETRICS, 4, &mm, 0) ? 1u : 0u;
+        PROBE_END();
+
+        PROBE_BEGIN("p8.surf.spi.minmetrics_null");
+            _ret = SystemParametersInfoW(SPI_GETMINIMIZEDMETRICS, sizeof(MINIMIZEDMETRICS), NULL, 0) ? 1u : 0u;
+        PROBE_END();
+    }
+}
+
+/* ---- Pass 8.2: Process, Jobs, Sync, Threadpool & Security/Tokens ---- */
+
+typedef struct _P8_STARTUPINFOEXW {
+    STARTUPINFOW StartupInfo;
+    PVOID lpAttributeList;
+} P8_STARTUPINFOEXW;
+
+typedef struct _P8_JOB_ACCT {
+    LARGE_INTEGER TotalUserTime;
+    LARGE_INTEGER TotalKernelTime;
+    LARGE_INTEGER ThisPeriodTotalUserTime;
+    LARGE_INTEGER ThisPeriodTotalKernelTime;
+    DWORD TotalPageFaultCount;
+    DWORD TotalProcesses;
+    DWORD ActiveProcesses;
+    DWORD TotalTerminatedProcesses;
+} P8_JOB_ACCT;
+
+typedef struct _P8_JOB_BASIC_LIMIT {
+    LARGE_INTEGER PerProcessUserTimeLimit;
+    LARGE_INTEGER PerJobUserTimeLimit;
+    DWORD LimitFlags;
+    SIZE_T MinimumWorkingSetSize;
+    SIZE_T MaximumWorkingSetSize;
+    DWORD ActiveProcessLimit;
+    ULONG_PTR Affinity;
+    DWORD PriorityClass;
+    DWORD SchedulingClass;
+} P8_JOB_BASIC_LIMIT;
+
+typedef struct _P8_IO_COUNTERS {
+    ULONGLONG ReadOperationCount;
+    ULONGLONG WriteOperationCount;
+    ULONGLONG OtherOperationCount;
+    ULONGLONG ReadTransferCount;
+    ULONGLONG WriteTransferCount;
+    ULONGLONG OtherTransferCount;
+} P8_IO_COUNTERS;
+
+typedef struct _P8_JOB_EXT_LIMIT {
+    P8_JOB_BASIC_LIMIT BasicLimitInformation;
+    P8_IO_COUNTERS IoInfo;
+    SIZE_T ProcessMemoryLimit;
+    SIZE_T JobMemoryLimit;
+    SIZE_T PeakProcessMemoryUsed;
+    SIZE_T PeakJobMemoryUsed;
+} P8_JOB_EXT_LIMIT;
+
+typedef struct _P8_JOB_PID_LIST {
+    DWORD NumberOfAssignedProcesses;
+    DWORD NumberOfProcessIdsInList;
+    ULONG_PTR ProcessIdList[8];
+} P8_JOB_PID_LIST;
+
+typedef struct _P8_JOB_IOCP {
+    PVOID CompletionKey;
+    HANDLE CompletionPort;
+} P8_JOB_IOCP;
+
+typedef struct _P8_TP_CB_ENV {
+    DWORD Version;
+    PVOID Pool;
+    PVOID CleanupGroup;
+    void (WINAPI *CleanupGroupCancelCallback)(PVOID, PVOID);
+    PVOID RaceDll;
+    PVOID ActivationContext;
+    void (WINAPI *FinalizationCallback)(PVOID, PVOID);
+    union {
+        DWORD Flags;
+        struct { DWORD LongFunction : 1; DWORD Persistent : 1; DWORD Private : 30; } s;
+    } u;
+    DWORD CallbackPriority;
+    DWORD Size;
+} P8_TP_CB_ENV;
+
+typedef struct _P8_ABANDON_ARG {
+    HANDLE hMtx;
+    HANDLE hReady;
+} P8_ABANDON_ARG;
+
+static DWORD WINAPI p8_abandon_mtx_thread(LPVOID p)
+{
+    P8_ABANDON_ARG *a = (P8_ABANDON_ARG *)p;
+    WaitForSingleObject(a->hMtx, 5000);
+    if (a->hReady) SetEvent(a->hReady);
+    return 0; /* intentionally exit without releasing mutex */
+}
+
+typedef struct _P8_HOLD_MTX_ARG {
+    HANDLE hMtx;
+    HANDLE hAcquired;
+    HANDLE hRelease;
+} P8_HOLD_MTX_ARG;
+
+static DWORD WINAPI p8_hold_mtx_thread(LPVOID p)
+{
+    P8_HOLD_MTX_ARG *a = (P8_HOLD_MTX_ARG *)p;
+    WaitForSingleObject(a->hMtx, 5000);
+    SetEvent(a->hAcquired);
+    WaitForSingleObject(a->hRelease, 5000);
+    ReleaseMutex(a->hMtx);
+    return 0;
+}
+
+typedef struct _P8_CV_WAKE_ARG {
+    CRITICAL_SECTION *cs;
+    void **srw;
+    void **cv;
+    volatile LONG *pred;
+    void (WINAPI *pAcqSrwEx)(void **);
+    void (WINAPI *pRelSrwEx)(void **);
+    void (WINAPI *pWake)(void **);
+    HANDLE hGo;
+} P8_CV_WAKE_ARG;
+
+static DWORD WINAPI p8_cv_waker_thread(LPVOID p)
+{
+    P8_CV_WAKE_ARG *a = (P8_CV_WAKE_ARG *)p;
+    WaitForSingleObject(a->hGo, 5000);
+    Sleep(15);
+    if (a->cs) {
+        EnterCriticalSection(a->cs);
+        *a->pred = 1;
+        LeaveCriticalSection(a->cs);
+    } else if (a->srw && a->pAcqSrwEx && a->pRelSrwEx) {
+        a->pAcqSrwEx(a->srw);
+        *a->pred = 1;
+        a->pRelSrwEx(a->srw);
+    }
+    if (a->pWake) a->pWake(a->cv);
+    return 0;
+}
+
+typedef struct _P8_WOA_ARG {
+    volatile LONG *val;
+    BOOL (WINAPI *pWaitOnAddr)(volatile void *, void *, SIZE_T, DWORD);
+    void (WINAPI *pWake)(void *);
+    HANDLE hReady;
+    volatile LONG result;
+} P8_WOA_ARG;
+
+static DWORD WINAPI p8_woa_waker_thread(LPVOID p)
+{
+    P8_WOA_ARG *a = (P8_WOA_ARG *)p;
+    Sleep(15);
+    InterlockedExchange(a->val, 2);
+    if (a->pWake) a->pWake((void *)a->val);
+    return 0;
+}
+
+static DWORD WINAPI p8_woa_waiter_thread(LPVOID p)
+{
+    P8_WOA_ARG *a = (P8_WOA_ARG *)p;
+    LONG und = 1;
+    if (a->hReady) SetEvent(a->hReady);
+    BOOL ok = a->pWaitOnAddr(a->val, &und, sizeof(LONG), 3000);
+    a->result = ok ? 1 : 0;
+    return 0;
+}
+
+typedef NTSTATUS (NTAPI *fn_p8_NtCreateKeyedEvent)(PHANDLE, ACCESS_MASK, TT_OBJECT_ATTRIBUTES *, ULONG);
+typedef NTSTATUS (NTAPI *fn_p8_NtWaitForKeyedEvent)(HANDLE, PVOID, BOOLEAN, PLARGE_INTEGER);
+typedef NTSTATUS (NTAPI *fn_p8_NtReleaseKeyedEvent)(HANDLE, PVOID, BOOLEAN, PLARGE_INTEGER);
+
+typedef struct _P8_KE_ARG {
+    fn_p8_NtReleaseKeyedEvent pRel;
+    HANDLE hKE;
+    PVOID key;
+    NTSTATUS st;
+} P8_KE_ARG;
+
+static DWORD WINAPI p8_ke_release_thread(LPVOID p)
+{
+    P8_KE_ARG *a = (P8_KE_ARG *)p;
+    LARGE_INTEGER t; t.QuadPart = -30000000LL; /* 3s */
+    a->st = a->pRel(a->hKE, a->key, FALSE, &t);
+    return 0;
+}
+
+static volatile LONG g_p8_tp_work_cnt = 0;
+static volatile LONG g_p8_tp_timer_cnt = 0;
+static volatile LONG g_p8_tp_wait_res = -1;
+static volatile LONG g_p8_tp_cancel_cnt = 0;
+
+static void WINAPI p8_tp_work_cb(PVOID inst, PVOID ctx, PVOID work)
+{
+    (void)inst; (void)work;
+    if (ctx) InterlockedIncrement((volatile LONG *)ctx);
+    else InterlockedIncrement(&g_p8_tp_work_cnt);
+}
+
+static void WINAPI p8_tp_timer_cb(PVOID inst, PVOID ctx, PVOID timer)
+{
+    (void)inst; (void)ctx; (void)timer;
+    InterlockedIncrement(&g_p8_tp_timer_cnt);
+}
+
+static void WINAPI p8_tp_wait_cb(PVOID inst, PVOID ctx, PVOID wait, ULONG res)
+{
+    (void)inst; (void)wait;
+    InterlockedExchange(&g_p8_tp_wait_res, (LONG)res);
+    if (ctx) SetEvent((HANDLE)ctx);
+}
+
+static void WINAPI p8_tp_cancel_cb(PVOID obj_ctx, PVOID cleanup_ctx)
+{
+    (void)obj_ctx; (void)cleanup_ctx;
+    InterlockedIncrement(&g_p8_tp_cancel_cnt);
+}
+
+static P7_NOINLINE void probe_pass8_proc_sync_sec(void)
+{
+    HANDLE cur_p = GetCurrentProcess();
+    WCHAR self_path[MAX_PATH];
+    DWORD spl = GetModuleFileNameW(NULL, self_path, MAX_PATH);
+    int has_self = (spl > 0 && spl < MAX_PATH);
+    DWORD pid = GetCurrentProcessId();
+
+    /* ---- A. CreateProcessW + PROC_THREAD_ATTRIBUTE_LIST + ExitCode + Cmdline ---- */
+    {
+        typedef BOOL (WINAPI *fn_InitPTAL)(PVOID, DWORD, DWORD, PSIZE_T);
+        typedef BOOL (WINAPI *fn_UpdPTAL)(PVOID, DWORD, DWORD_PTR, PVOID, SIZE_T, PVOID, PSIZE_T);
+        typedef void (WINAPI *fn_DelPTAL)(PVOID);
+        typedef LPWSTR *(WINAPI *fn_CmdToArgvW)(LPCWSTR, int *);
+
+        fn_InitPTAL pInit = (fn_InitPTAL)gpa("kernel32.dll", "InitializeProcThreadAttributeList");
+        fn_UpdPTAL  pUpd  = (fn_UpdPTAL)gpa("kernel32.dll", "UpdateProcThreadAttribute");
+        fn_DelPTAL  pDel  = (fn_DelPTAL)gpa("kernel32.dll", "DeleteProcThreadAttributeList");
+        fn_CmdToArgvW pCmdToArgv = (fn_CmdToArgvW)gpa("shell32.dll", "CommandLineToArgvW");
+
+        if (pInit && pUpd && pDel) {
+            SIZE_T volatile cb1 = 0, cb2 = 0;
+            PROBE_BEGIN("p8.proc.ptal.size_query_1");
+                SIZE_T cb = 0;
+                BOOL ok = pInit(NULL, 1, 0, &cb);
+                cb1 = cb;
+                _ret = ok ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "pos=%d", cb > 0 ? 1 : 0);
+            PROBE_END();
+
+            PROBE_BEGIN("p8.proc.ptal.size_query_2");
+                SIZE_T cb = 0;
+                BOOL ok = pInit(NULL, 2, 0, &cb);
+                cb2 = cb;
+                _ret = ok ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "gt=%d", cb > cb1 ? 1 : 0);
+            PROBE_END();
+            (void)cb2;
+
+            PROBE_BEGIN("p8.proc.ptal.size_query_bad_flags");
+                SIZE_T cb = 0;
+                _ret = pInit(NULL, 1, 1, &cb) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.proc.ptal.size_query_zero_cnt");
+                SIZE_T cb = 0;
+                BOOL ok = pInit(NULL, 0, 0, &cb);
+                _ret = ok ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "pos=%d", cb > 0 ? 1 : 0);
+            PROBE_END();
+
+            PROBE_BEGIN("p8.proc.ptal.init_small_buf");
+                unsigned char small_b[8];
+                SIZE_T cb = 4;
+                _ret = pInit(small_b, 1, 0, &cb) ? 1u : 0u;
+            PROBE_END();
+
+            if (cb1 > 0 && cb1 <= 4096) {
+                unsigned char *buf = (unsigned char *)calloc(1, cb1);
+                SIZE_T cb = cb1;
+                PROBE_BEGIN("p8.proc.ptal.init_ok");
+                    _ret = pInit(buf, 1, 0, &cb) ? 1u : 0u;
+                PROBE_END();
+
+                SECURITY_ATTRIBUTES sa_inh;
+                memset(&sa_inh, 0, sizeof(sa_inh));
+                sa_inh.nLength = sizeof(sa_inh);
+                sa_inh.bInheritHandle = TRUE;
+                HANDLE evA = CreateEventW(&sa_inh, TRUE, FALSE, NULL);
+                HANDLE evB = CreateEventW(&sa_inh, TRUE, FALSE, NULL);
+                HANDLE evN = CreateEventW(NULL, TRUE, FALSE, NULL);
+
+                PROBE_BEGIN("p8.proc.ptal.update_bad_flags");
+                    HANDLE hl[1] = { evA };
+                    _ret = pUpd(buf, 1, 0x00020002u, hl, sizeof(hl), NULL, NULL) ? 1u : 0u;
+                PROBE_END();
+
+                /* Re-initialize fresh attribute list so a bad-flags accept cannot poison subsequent probes */
+                pDel(buf);
+                memset(buf, 0, cb1);
+                cb = cb1;
+                pInit(buf, 1, 0, &cb);
+
+                PROBE_BEGIN("p8.proc.ptal.update_zero_sz");
+                    HANDLE hl[1] = { evA };
+                    _ret = pUpd(buf, 0, 0x00020002u, hl, 0, NULL, NULL) ? 1u : 0u;
+                PROBE_END();
+
+                pDel(buf);
+                memset(buf, 0, cb1);
+                cb = cb1;
+                pInit(buf, 1, 0, &cb);
+
+                HANDLE hl_a[1] = { evA };
+                PROBE_BEGIN("p8.proc.ptal.update_ok");
+                    _ret = pUpd(buf, 0, 0x00020002u, hl_a, sizeof(hl_a), NULL, NULL) ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.proc.ptal.update_overflow_cnt");
+                    HANDLE hl_b[1] = { evB };
+                    _ret = pUpd(buf, 0, 0x00020002u, hl_b, sizeof(hl_b), NULL, NULL) ? 1u : 0u;
+                PROBE_END();
+
+                if (has_self && evA && evB) {
+                    /* Inherit ONLY evA (not evB) via PROC_THREAD_ATTRIBUTE_HANDLE_LIST */
+                    PROBE_BEGIN("p8.proc.ptal.handle_list_inherit_exact");
+                        WCHAR cmd[MAX_PATH + 128];
+                        swprintf(cmd, MAX_PATH + 128, L"\"%ls\" --p7-inh %llx %llx",
+                                 self_path, (unsigned long long)(uintptr_t)evA, (unsigned long long)(uintptr_t)evB);
+                        P8_STARTUPINFOEXW six;
+                        memset(&six, 0, sizeof(six));
+                        six.StartupInfo.cb = sizeof(six);
+                        six.lpAttributeList = buf;
+                        PROCESS_INFORMATION pi; memset(&pi, 0, sizeof(pi));
+                        BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, 0x00080000u, NULL, NULL, &six.StartupInfo, &pi);
+                        DWORD ec = 0xFFFFFFFFu;
+                        if (ok) {
+                            WaitForSingleObject(pi.hProcess, 10000);
+                            GetExitCodeProcess(pi.hProcess, &ec);
+                            CloseHandle(pi.hThread);
+                            CloseHandle(pi.hProcess);
+                        }
+                        _ret = ok ? 1u : 0u;
+                        snprintf(_extra, sizeof(_extra), "mask=0x%lx", (unsigned long)ec);
+                        SetLastError(GLE_SENTINEL);
+                    PROBE_END();
+
+                    /* bInheritHandles=FALSE with HANDLE_LIST must fail with 87 */
+                    PROBE_BEGIN("p8.proc.ptal.handle_list_inherit_false_fail");
+                        WCHAR cmd[MAX_PATH + 128];
+                        swprintf(cmd, MAX_PATH + 128, L"\"%ls\" --p7-inh %llx",
+                                 self_path, (unsigned long long)(uintptr_t)evA);
+                        P8_STARTUPINFOEXW six;
+                        memset(&six, 0, sizeof(six));
+                        six.StartupInfo.cb = sizeof(six);
+                        six.lpAttributeList = buf;
+                        PROCESS_INFORMATION pi; memset(&pi, 0, sizeof(pi));
+                        BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0x00080000u, NULL, NULL, &six.StartupInfo, &pi);
+                        if (ok) {
+                            WaitForSingleObject(pi.hProcess, 5000);
+                            CloseHandle(pi.hThread);
+                            CloseHandle(pi.hProcess);
+                        }
+                        _ret = ok ? 1u : 0u;
+                    PROBE_END();
+                }
+
+                pDel(buf);
+                memset(buf, 0, cb1);
+                cb = cb1;
+                if (has_self && evN && pInit(buf, 1, 0, &cb)) {
+                    HANDLE hl_n[1] = { evN };
+                    pUpd(buf, 0, 0x00020002u, hl_n, sizeof(hl_n), NULL, NULL);
+                    PROBE_BEGIN("p8.proc.ptal.handle_list_noninherit_fail");
+                        WCHAR cmd[MAX_PATH + 128];
+                        swprintf(cmd, MAX_PATH + 128, L"\"%ls\" --p7-inh %llx",
+                                 self_path, (unsigned long long)(uintptr_t)evN);
+                        P8_STARTUPINFOEXW six;
+                        memset(&six, 0, sizeof(six));
+                        six.StartupInfo.cb = sizeof(six);
+                        six.lpAttributeList = buf;
+                        PROCESS_INFORMATION pi; memset(&pi, 0, sizeof(pi));
+                        BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, TRUE, 0x00080000u, NULL, NULL, &six.StartupInfo, &pi);
+                        if (ok) {
+                            WaitForSingleObject(pi.hProcess, 5000);
+                            CloseHandle(pi.hThread);
+                            CloseHandle(pi.hProcess);
+                        }
+                        _ret = ok ? 1u : 0u;
+                    PROBE_END();
+                    pDel(buf);
+                }
+
+                if (evA) CloseHandle(evA);
+                if (evB) CloseHandle(evB);
+                if (evN) CloseHandle(evN);
+                free(buf);
+            }
+        }
+
+        /* GetExitCodeProcess: STILL_ACTIVE (259) -> exact 42 */
+        if (has_self) {
+            char evn[64];
+            snprintf(evn, sizeof(evn), "Local\\tt_p8_ec_%lu", (unsigned long)pid);
+            HANDLE hGo = CreateEventA(NULL, TRUE, FALSE, evn);
+            WCHAR cmd[MAX_PATH + 128];
+            swprintf(cmd, MAX_PATH + 128, L"\"%ls\" --p8-wait-exit %hs 42", self_path, evn);
+            STARTUPINFOW si; memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+            PROCESS_INFORMATION pi; memset(&pi, 0, sizeof(pi));
+            if (hGo && CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+                PROBE_BEGIN("p8.proc.exitcode.still_active");
+                    DWORD ec = 0;
+                    BOOL ok = GetExitCodeProcess(pi.hProcess, &ec);
+                    _ret = ok ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "ec=%lu", (unsigned long)ec);
+                PROBE_END();
+                SetEvent(hGo);
+                WaitForSingleObject(pi.hProcess, 10000);
+                PROBE_BEGIN("p8.proc.exitcode.after_exit_42");
+                    DWORD ec = 0;
+                    BOOL ok = GetExitCodeProcess(pi.hProcess, &ec);
+                    _ret = ok ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "ec=%lu", (unsigned long)ec);
+                PROBE_END();
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+            }
+            if (hGo) CloseHandle(hGo);
+
+            PROBE_BEGIN("p8.proc.exitcode.bogus_handle");
+                DWORD ec = 0;
+                _ret = GetExitCodeProcess(g_bogus_h, &ec) ? 1u : 0u;
+            PROBE_END();
+
+            /* CreateProcessW command-line quoting round-trip */
+            PROBE_BEGIN("p8.proc.cmdline.child_roundtrip");
+                WCHAR qcmd[MAX_PATH + 256];
+                swprintf(qcmd, MAX_PATH + 256,
+                         L"\"%ls\" --p8-argv \"hello world\" a\\\"b a\\\\\"b c\" a\\\\\\\"b \"\" a\\\\b",
+                         self_path);
+                STARTUPINFOW qsi; memset(&qsi, 0, sizeof(qsi)); qsi.cb = sizeof(qsi);
+                PROCESS_INFORMATION qpi; memset(&qpi, 0, sizeof(qpi));
+                BOOL ok = CreateProcessW(NULL, qcmd, NULL, NULL, FALSE, 0, NULL, NULL, &qsi, &qpi);
+                DWORD ec = 0;
+                if (ok) {
+                    WaitForSingleObject(qpi.hProcess, 10000);
+                    GetExitCodeProcess(qpi.hProcess, &ec);
+                    CloseHandle(qpi.hThread);
+                    CloseHandle(qpi.hProcess);
+                }
+                _ret = ok ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "mask=0x%lx", (unsigned long)ec);
+                SetLastError(GLE_SENTINEL);
+            PROBE_END();
+        }
+
+        /* OpenProcess / OpenThread / CreateProcessW errors / Times / Priority */
+        PROBE_BEGIN("p8.proc.open.self_query_limited");
+            HANDLE h = OpenProcess(0x1000u /*PROCESS_QUERY_LIMITED_INFORMATION*/, FALSE, pid);
+            _ret = h ? 1u : 0u;
+            if (h) CloseHandle(h);
+        PROBE_END();
+
+        PROBE_BEGIN("p8.proc.open.pid_zero");
+            HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, 0);
+            _ret = h ? 1u : 0u;
+            if (h) CloseHandle(h);
+        PROBE_END();
+
+        PROBE_BEGIN("p8.proc.open.bogus_pid");
+            HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, 0x7FFFFFFCu);
+            _ret = h ? 1u : 0u;
+            if (h) CloseHandle(h);
+        PROBE_END();
+
+        PROBE_BEGIN("p8.proc.open.zero_access");
+            HANDLE h = OpenProcess(0, FALSE, pid);
+            _ret = h ? 1u : 0u;
+            if (h) CloseHandle(h);
+        PROBE_END();
+
+        PROBE_BEGIN("p8.proc.openthread.self_ok");
+            HANDLE h = OpenThread(THREAD_QUERY_INFORMATION, FALSE, GetCurrentThreadId());
+            _ret = h ? 1u : 0u;
+            if (h) CloseHandle(h);
+        PROBE_END();
+
+        PROBE_BEGIN("p8.proc.openthread.tid_zero");
+            HANDLE h = OpenThread(THREAD_QUERY_INFORMATION, FALSE, 0);
+            _ret = h ? 1u : 0u;
+            if (h) CloseHandle(h);
+        PROBE_END();
+
+        PROBE_BEGIN("p8.proc.create.missing_exe");
+            STARTUPINFOW si; memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+            PROCESS_INFORMATION pi; memset(&pi, 0, sizeof(pi));
+            WCHAR cmd[64]; wcscpy(cmd, L"C:\\__NoSuchExeP8__.exe");
+            _ret = CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi) ? 1u : 0u;
+        PROBE_END();
+
+        PROBE_BEGIN("p8.proc.create.detached_and_newconsole_87");
+            STARTUPINFOW si; memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+            PROCESS_INFORMATION pi; memset(&pi, 0, sizeof(pi));
+            WCHAR cmd[MAX_PATH + 16]; swprintf(cmd, MAX_PATH + 16, L"\"%ls\"", self_path);
+            BOOL ok = CreateProcessW(NULL, cmd, NULL, NULL, FALSE,
+                                     DETACHED_PROCESS | CREATE_NEW_CONSOLE, NULL, NULL, &si, &pi);
+            if (ok) { TerminateProcess(pi.hProcess, 0); WaitForSingleObject(pi.hProcess, 2000); CloseHandle(pi.hThread); CloseHandle(pi.hProcess); }
+            _ret = ok ? 1u : 0u;
+        PROBE_END();
+
+        PROBE_BEGIN("p8.proc.times.self_ok");
+            FILETIME c, e, k, u; memset(&c, 0, sizeof(c));
+            BOOL ok = GetProcessTimes(cur_p, &c, &e, &k, &u);
+            _ret = ok ? 1u : 0u;
+            snprintf(_extra, sizeof(_extra), "cnz=%d", (c.dwLowDateTime || c.dwHighDateTime) ? 1 : 0);
+        PROBE_END();
+
+        PROBE_BEGIN("p8.proc.times.bogus_handle");
+            FILETIME c, e, k, u;
+            _ret = GetProcessTimes(g_bogus_h, &c, &e, &k, &u) ? 1u : 0u;
+        PROBE_END();
+
+        PROBE_BEGIN("p8.proc.priority.get_self");
+            DWORD pc = GetPriorityClass(cur_p);
+            _ret = (pc != 0) ? 1u : 0u;
+        PROBE_END();
+
+        PROBE_BEGIN("p8.proc.priority.get_bogus");
+            _ret = GetPriorityClass(g_bogus_h);
+        PROBE_END();
+
+        PROBE_BEGIN("p8.proc.priority.set_invalid_87");
+            _ret = SetPriorityClass(cur_p, 0x12345678u) ? 1u : 0u;
+        PROBE_END();
+
+        PROBE_BEGIN("p8.proc.priority.set_bogus");
+            _ret = SetPriorityClass(g_bogus_h, NORMAL_PRIORITY_CLASS) ? 1u : 0u;
+        PROBE_END();
+
+        if (pCmdToArgv) {
+            static const struct { const char *tag; const WCHAR *line; int exp_c; const WCHAR *exp_a1; } qcases[] = {
+                { "quoted_space",  L"prog \"hello world\"",    2, L"hello world" },
+                { "escaped_q",     L"prog a\\\"b",             2, L"a\"b" },
+                { "dbl_bs_q",      L"prog a\\\\\"b c\"",       2, L"a\\b c" },
+                { "tri_bs_q",      L"prog a\\\\\\\"b",         2, L"a\\\"b" },
+                { "bs_no_q",       L"prog a\\\\b",             2, L"a\\\\b" },
+                { "empty_q",       L"prog \"\" x",             3, L"" },
+                { "adj_dbl_q",     L"prog \"ab\"\"cd\"",       2, L"ab\"cd" },
+            };
+            for (volatile size_t i = 0; i < sizeof(qcases) / sizeof(qcases[0]); i++) {
+                char id[64];
+                snprintf(id, sizeof(id), "p8.proc.cmdline.%s", qcases[i].tag);
+                PROBE_BEGIN(id);
+                    int ac = 0;
+                    LPWSTR *av = pCmdToArgv(qcases[i].line, &ac);
+                    int ok = (av != NULL && ac == qcases[i].exp_c && wcscmp(av[1], qcases[i].exp_a1) == 0) ? 1 : 0;
+                    if (av) LocalFree(av);
+                    _ret = (uint32_t)ok;
+                    snprintf(_extra, sizeof(_extra), "ac=%d", ac);
+                PROBE_END();
+            }
+        }
+    }
+
+    /* ---- B. Job Objects ---- */
+    {
+        WCHAR jname[96];
+        swprintf(jname, 96, L"Local\\tt_p8_job_%lu", (unsigned long)pid);
+
+        HANDLE volatile hJobN = NULL;
+        PROBE_BEGIN("p8.proc.job.create_named");
+            hJobN = CreateJobObjectW(NULL, jname);
+            _ret = hJobN ? 1u : 0u;
+        PROBE_END();
+
+        PROBE_BEGIN("p8.proc.job.create_dup_name");
+            HANDLE h2 = CreateJobObjectW(NULL, jname);
+            _ret = h2 ? 1u : 0u;
+            if (h2) CloseHandle(h2);
+        PROBE_END();
+
+        PROBE_BEGIN("p8.proc.job.open_existing");
+            HANDLE ho = OpenJobObjectW(JOB_OBJECT_QUERY, FALSE, jname);
+            _ret = ho ? 1u : 0u;
+            if (ho) CloseHandle(ho);
+        PROBE_END();
+
+        PROBE_BEGIN("p8.proc.job.open_missing");
+            HANDLE ho = OpenJobObjectW(JOB_OBJECT_QUERY, FALSE, L"Local\\tt_p8_no_such_job");
+            _ret = ho ? 1u : 0u;
+            if (ho) CloseHandle(ho);
+        PROBE_END();
+
+        if (hJobN) CloseHandle(hJobN);
+
+        PROBE_BEGIN("p8.proc.job.assign_bogus_job");
+            _ret = AssignProcessToJobObject(g_bogus_h, cur_p) ? 1u : 0u;
+        PROBE_END();
+
+        PROBE_BEGIN("p8.proc.job.assign_bogus_proc");
+            HANDLE hj = CreateJobObjectW(NULL, NULL);
+            _ret = AssignProcessToJobObject(hj, g_bogus_h) ? 1u : 0u;
+            if (hj) CloseHandle(hj);
+        PROBE_END();
+
+        PROBE_BEGIN("p8.proc.job.query_bogus");
+            P8_JOB_ACCT ja; DWORD rl = 0;
+            _ret = QueryInformationJobObject(g_bogus_h, (JOBOBJECTINFOCLASS)1, &ja, sizeof(ja), &rl) ? 1u : 0u;
+        PROBE_END();
+
+        PROBE_BEGIN("p8.proc.job.terminate_bogus");
+            _ret = TerminateJobObject(g_bogus_h, 1) ? 1u : 0u;
+        PROBE_END();
+
+        if (has_self) {
+            HANDLE volatile hj1 = CreateJobObjectW(NULL, NULL);
+            HANDLE volatile hj2 = CreateJobObjectW(NULL, NULL);
+            HANDLE volatile iocp = CreateIoCompletionPort(INVALID_HANDLE_VALUE, NULL, 0, 1);
+
+            if (hj1 && hj2 && iocp) {
+                PROBE_BEGIN("p8.proc.job.query_bad_class");
+                    P8_JOB_ACCT ja; DWORD rl = 0;
+                    _ret = QueryInformationJobObject(hj1, (JOBOBJECTINFOCLASS)999, &ja, sizeof(ja), &rl) ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.proc.job.query_small_buf");
+                    unsigned char sb[4]; DWORD rl = 0;
+                    _ret = QueryInformationJobObject(hj1, (JOBOBJECTINFOCLASS)1, sb, sizeof(sb), &rl) ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.proc.job.set_ext_limit_breakaway");
+                    P8_JOB_EXT_LIMIT ex; memset(&ex, 0, sizeof(ex));
+                    ex.BasicLimitInformation.LimitFlags = 0x00000800u /*BREAKAWAY_OK*/ | 0x00002000u /*KILL_ON_JOB_CLOSE*/;
+                    BOOL s = SetInformationJobObject(hj1, (JOBOBJECTINFOCLASS)9, &ex, sizeof(ex));
+                    P8_JOB_EXT_LIMIT ex2; memset(&ex2, 0, sizeof(ex2)); DWORD rl = 0;
+                    BOOL q = QueryInformationJobObject(hj1, (JOBOBJECTINFOCLASS)9, &ex2, sizeof(ex2), &rl);
+                    _ret = (s && q) ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "fl=0x%lx", (unsigned long)ex2.BasicLimitInformation.LimitFlags);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.proc.job.assoc_iocp");
+                    P8_JOB_IOCP ji; ji.CompletionKey = (PVOID)(uintptr_t)0x1234u; ji.CompletionPort = iocp;
+                    _ret = SetInformationJobObject(hj1, (JOBOBJECTINFOCLASS)7, &ji, sizeof(ji)) ? 1u : 0u;
+                PROBE_END();
+
+                /* Spawn suspended child, assign to hj1 AND nested hj2 */
+                char evn[64];
+                snprintf(evn, sizeof(evn), "Local\\tt_p8_job1_%lu", (unsigned long)pid);
+                HANDLE hGo = CreateEventA(NULL, TRUE, FALSE, evn);
+                WCHAR cmd[MAX_PATH + 128];
+                swprintf(cmd, MAX_PATH + 128, L"\"%ls\" --p8-wait-exit %hs 19", self_path, evn);
+                STARTUPINFOW si; memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+                PROCESS_INFORMATION pi; memset(&pi, 0, sizeof(pi));
+                if (hGo && CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) {
+                    PROBE_BEGIN("p8.proc.job.in_job_before");
+                        BOOL in_j = TRUE;
+                        BOOL ok = IsProcessInJob(pi.hProcess, hj1, &in_j);
+                        _ret = ok ? 1u : 0u;
+                        snprintf(_extra, sizeof(_extra), "in=%d", in_j ? 1 : 0);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.proc.job.assign_ok");
+                        _ret = AssignProcessToJobObject(hj1, pi.hProcess) ? 1u : 0u;
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.proc.job.in_job_after");
+                        BOOL in_j = FALSE;
+                        BOOL ok = IsProcessInJob(pi.hProcess, hj1, &in_j);
+                        _ret = ok ? 1u : 0u;
+                        snprintf(_extra, sizeof(_extra), "in=%d", in_j ? 1 : 0);
+                    PROBE_END();
+
+                    /* Win8+ nested job assignment */
+                    PROBE_BEGIN("p8.proc.job.assign_nested");
+                        BOOL ok = AssignProcessToJobObject(hj2, pi.hProcess);
+                        BOOL in1 = FALSE, in2 = FALSE;
+                        IsProcessInJob(pi.hProcess, hj1, &in1);
+                        IsProcessInJob(pi.hProcess, hj2, &in2);
+                        _ret = ok ? 1u : 0u;
+                        snprintf(_extra, sizeof(_extra), "in1=%d in2=%d", in1 ? 1 : 0, in2 ? 1 : 0);
+                    PROBE_END();
+
+                    ResumeThread(pi.hThread);
+
+                    PROBE_BEGIN("p8.proc.job.query_acct_active");
+                        P8_JOB_ACCT ja; memset(&ja, 0, sizeof(ja)); DWORD rl = 0;
+                        BOOL ok = QueryInformationJobObject(hj1, (JOBOBJECTINFOCLASS)1, &ja, sizeof(ja), &rl);
+                        _ret = ok ? 1u : 0u;
+                        snprintf(_extra, sizeof(_extra), "tot=%lu act=%lu",
+                                 (unsigned long)ja.TotalProcesses, (unsigned long)ja.ActiveProcesses);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.proc.job.query_pidlist");
+                        P8_JOB_PID_LIST pl; memset(&pl, 0, sizeof(pl)); DWORD rl = 0;
+                        BOOL ok = QueryInformationJobObject(hj1, (JOBOBJECTINFOCLASS)3, &pl, sizeof(pl), &rl);
+                        int match = (pl.NumberOfProcessIdsInList == 1 && pl.ProcessIdList[0] == (ULONG_PTR)pi.dwProcessId) ? 1 : 0;
+                        _ret = ok ? 1u : 0u;
+                        snprintf(_extra, sizeof(_extra), "na=%lu nl=%lu m=%d",
+                                 (unsigned long)pl.NumberOfAssignedProcesses,
+                                 (unsigned long)pl.NumberOfProcessIdsInList, match);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.proc.job.iocp_new_process");
+                        DWORD msg = 0; ULONG_PTR key = 0; LPOVERLAPPED ov = NULL;
+                        BOOL ok = GetQueuedCompletionStatus(iocp, &msg, &key, &ov, 3000);
+                        int pm = ((DWORD)(uintptr_t)ov == pi.dwProcessId) ? 1 : 0;
+                        _ret = ok ? 1u : 0u;
+                        snprintf(_extra, sizeof(_extra), "msg=%lu key=0x%llx pm=%d",
+                                 (unsigned long)msg, (unsigned long long)key, pm);
+                    PROBE_END();
+
+                    SetEvent(hGo);
+                    WaitForSingleObject(pi.hProcess, 10000);
+
+                    PROBE_BEGIN("p8.proc.job.iocp_exit_and_zero");
+                        DWORD m1 = 0, m2 = 0; ULONG_PTR k1 = 0, k2 = 0; LPOVERLAPPED o1 = NULL, o2 = NULL;
+                        BOOL ok1 = GetQueuedCompletionStatus(iocp, &m1, &k1, &o1, 3000);
+                        BOOL ok2 = GetQueuedCompletionStatus(iocp, &m2, &k2, &o2, 3000);
+                        _ret = (ok1 && ok2) ? 1u : 0u;
+                        snprintf(_extra, sizeof(_extra), "m1=%lu m2=%lu k1=0x%llx",
+                                 (unsigned long)m1, (unsigned long)m2, (unsigned long long)k1);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.proc.job.query_acct_after_exit");
+                        P8_JOB_ACCT ja; memset(&ja, 0, sizeof(ja)); DWORD rl = 0;
+                        BOOL ok = QueryInformationJobObject(hj1, (JOBOBJECTINFOCLASS)1, &ja, sizeof(ja), &rl);
+                        _ret = ok ? 1u : 0u;
+                        snprintf(_extra, sizeof(_extra), "tot=%lu act=%lu",
+                                 (unsigned long)ja.TotalProcesses, (unsigned long)ja.ActiveProcesses);
+                    PROBE_END();
+
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                }
+                if (hGo) CloseHandle(hGo);
+            }
+            if (iocp) CloseHandle(iocp);
+            if (hj2) CloseHandle(hj2);
+            if (hj1) CloseHandle(hj1);
+
+            /* ACTIVE_PROCESS_LIMIT = 1 -> 2nd child rejected with ERROR_NOT_ENOUGH_QUOTA (1816) */
+            {
+                HANDLE hj_lim = CreateJobObjectW(NULL, NULL);
+                P8_JOB_BASIC_LIMIT bl; memset(&bl, 0, sizeof(bl));
+                bl.LimitFlags = 0x00000008u /*JOB_OBJECT_LIMIT_ACTIVE_PROCESS*/;
+                bl.ActiveProcessLimit = 1;
+                SetInformationJobObject(hj_lim, (JOBOBJECTINFOCLASS)2, &bl, sizeof(bl));
+                char evn[64];
+                snprintf(evn, sizeof(evn), "Local\\tt_p8_jlim_%lu", (unsigned long)pid);
+                HANDLE hGo = CreateEventA(NULL, TRUE, FALSE, evn);
+                WCHAR cmd[MAX_PATH + 128];
+                swprintf(cmd, MAX_PATH + 128, L"\"%ls\" --p8-wait-exit %hs 0", self_path, evn);
+                STARTUPINFOW si1, si2; memset(&si1, 0, sizeof(si1)); si1.cb = sizeof(si1);
+                memset(&si2, 0, sizeof(si2)); si2.cb = sizeof(si2);
+                PROCESS_INFORMATION pi1, pi2; memset(&pi1, 0, sizeof(pi1)); memset(&pi2, 0, sizeof(pi2));
+                BOOL c1 = (hj_lim && hGo) ? CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si1, &pi1) : FALSE;
+                BOOL c2 = c1 ? CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si2, &pi2) : FALSE;
+                if (c1 && c2) {
+                    AssignProcessToJobObject(hj_lim, pi1.hProcess);
+                    PROBE_BEGIN("p8.proc.job.active_limit_exceeded");
+                        _ret = AssignProcessToJobObject(hj_lim, pi2.hProcess) ? 1u : 0u;
+                    PROBE_END();
+                }
+                if (hGo) SetEvent(hGo);
+                if (c1) { ResumeThread(pi1.hThread); WaitForSingleObject(pi1.hProcess, 5000); CloseHandle(pi1.hThread); CloseHandle(pi1.hProcess); }
+                if (c2) { ResumeThread(pi2.hThread); WaitForSingleObject(pi2.hProcess, 5000); CloseHandle(pi2.hThread); CloseHandle(pi2.hProcess); }
+                if (hGo) CloseHandle(hGo);
+                if (hj_lim) CloseHandle(hj_lim);
+            }
+
+            /* KILL_ON_JOB_CLOSE + TerminateJobObject */
+            {
+                HANDLE hj_k = CreateJobObjectW(NULL, NULL);
+                P8_JOB_EXT_LIMIT ex; memset(&ex, 0, sizeof(ex));
+                ex.BasicLimitInformation.LimitFlags = 0x00002000u /*KILL_ON_JOB_CLOSE*/;
+                SetInformationJobObject(hj_k, (JOBOBJECTINFOCLASS)9, &ex, sizeof(ex));
+                char evn[64];
+                snprintf(evn, sizeof(evn), "Local\\tt_p8_jk_%lu", (unsigned long)pid);
+                HANDLE hGo = CreateEventA(NULL, TRUE, FALSE, evn);
+                WCHAR cmd[MAX_PATH + 128];
+                swprintf(cmd, MAX_PATH + 128, L"\"%ls\" --p8-wait-exit %hs 0", self_path, evn);
+                STARTUPINFOW si; memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+                PROCESS_INFORMATION pi; memset(&pi, 0, sizeof(pi));
+                if (hj_k && hGo && CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) {
+                    AssignProcessToJobObject(hj_k, pi.hProcess);
+                    ResumeThread(pi.hThread);
+                    PROBE_BEGIN("p8.proc.job.kill_on_close");
+                        CloseHandle(hj_k);
+                        hj_k = NULL;
+                        DWORD w = WaitForSingleObject(pi.hProcess, 5000);
+                        _ret = w;
+                    PROBE_END();
+                    if (WaitForSingleObject(pi.hProcess, 0) != WAIT_OBJECT_0) {
+                        TerminateProcess(pi.hProcess, 1);
+                        WaitForSingleObject(pi.hProcess, 2000);
+                    }
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                }
+                if (hGo) CloseHandle(hGo);
+                if (hj_k) CloseHandle(hj_k);
+            }
+            {
+                HANDLE hj_t = CreateJobObjectW(NULL, NULL);
+                char evn[64];
+                snprintf(evn, sizeof(evn), "Local\\tt_p8_jt_%lu", (unsigned long)pid);
+                HANDLE hGo = CreateEventA(NULL, TRUE, FALSE, evn);
+                WCHAR cmd[MAX_PATH + 128];
+                swprintf(cmd, MAX_PATH + 128, L"\"%ls\" --p8-wait-exit %hs 0", self_path, evn);
+                STARTUPINFOW si; memset(&si, 0, sizeof(si)); si.cb = sizeof(si);
+                PROCESS_INFORMATION pi; memset(&pi, 0, sizeof(pi));
+                if (hj_t && hGo && CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_SUSPENDED, NULL, NULL, &si, &pi)) {
+                    AssignProcessToJobObject(hj_t, pi.hProcess);
+                    ResumeThread(pi.hThread);
+                    PROBE_BEGIN("p8.proc.job.terminate_exitcode");
+                        BOOL ok = TerminateJobObject(hj_t, 77);
+                        DWORD w = WaitForSingleObject(pi.hProcess, 5000);
+                        DWORD ec = 0;
+                        GetExitCodeProcess(pi.hProcess, &ec);
+                        _ret = ok ? 1u : 0u;
+                        snprintf(_extra, sizeof(_extra), "w=0x%lx ec=%lu", (unsigned long)w, (unsigned long)ec);
+                    PROBE_END();
+                    CloseHandle(pi.hThread);
+                    CloseHandle(pi.hProcess);
+                }
+                if (hGo) CloseHandle(hGo);
+                if (hj_t) CloseHandle(hj_t);
+            }
+        }
+    }
+
+    /* ---- C. Sync, Wait Semantics, SRWLOCK, CondVar, WaitOnAddress, KeyedEvent, Threadpool ---- */
+    {
+        HANDLE ev0 = CreateEventW(NULL, TRUE, FALSE, NULL);
+        HANDLE ev1 = CreateEventW(NULL, TRUE, TRUE, NULL);
+        HANDLE ev2 = CreateEventW(NULL, TRUE, TRUE, NULL);
+
+        PROBE_BEGIN("p8.sync.wfmo.waitall_dup_handle");
+            HANDLE hs[2] = { ev1, ev1 };
+            _ret = WaitForMultipleObjects(2, hs, TRUE, 0);
+        PROBE_END();
+
+        PROBE_BEGIN("p8.sync.wfmo.waitany_dup_handle");
+            HANDLE hs[2] = { ev1, ev1 };
+            _ret = WaitForMultipleObjects(2, hs, FALSE, 0);
+        PROBE_END();
+
+        PROBE_BEGIN("p8.sync.wfmo.zero_count");
+            HANDLE hs[1] = { ev1 };
+            _ret = WaitForMultipleObjects(0, hs, FALSE, 0);
+        PROBE_END();
+
+        PROBE_BEGIN("p8.sync.wfmo.too_many_65");
+            HANDLE hs[65];
+            for (int k = 0; k < 65; k++) hs[k] = ev1;
+            _ret = WaitForMultipleObjects(65, hs, FALSE, 0);
+        PROBE_END();
+
+        PROBE_BEGIN("p8.sync.wfmo.null_handles");
+            _ret = WaitForMultipleObjects(1, NULL, FALSE, 0);
+        PROBE_END();
+
+        PROBE_BEGIN("p8.sync.wfmo.waitall_partial_timeout");
+            HANDLE hs[2] = { ev0, ev1 };
+            _ret = WaitForMultipleObjects(2, hs, TRUE, 0);
+        PROBE_END();
+
+        PROBE_BEGIN("p8.sync.wfmo.waitall_both_sig");
+            HANDLE hs[2] = { ev1, ev2 };
+            _ret = WaitForMultipleObjects(2, hs, TRUE, 0);
+        PROBE_END();
+
+        PROBE_BEGIN("p8.sync.wfmo.waitany_idx1");
+            HANDLE hs[2] = { ev0, ev1 };
+            _ret = WaitForMultipleObjects(2, hs, FALSE, 0);
+        PROBE_END();
+
+        /* Abandoned mutex (single + multiple) */
+        {
+            HANDLE hm1 = CreateMutexW(NULL, FALSE, NULL);
+            HANDLE hm2 = CreateMutexW(NULL, FALSE, NULL);
+            P8_ABANDON_ARG a1 = { hm1, NULL };
+            P8_ABANDON_ARG a2 = { hm2, NULL };
+            HANDLE t1 = CreateThread(NULL, 0, p8_abandon_mtx_thread, &a1, 0, NULL);
+            HANDLE t2 = CreateThread(NULL, 0, p8_abandon_mtx_thread, &a2, 0, NULL);
+            if (t1) { WaitForSingleObject(t1, 5000); CloseHandle(t1); }
+            if (t2) { WaitForSingleObject(t2, 5000); CloseHandle(t2); }
+
+            PROBE_BEGIN("p8.sync.mutex.abandoned_single");
+                _ret = WaitForSingleObject(hm1, 1000);
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sync.mutex.release_after_abandoned");
+                _ret = ReleaseMutex(hm1) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sync.mutex.abandoned_multi_idx1");
+                HANDLE hs[2] = { ev0, hm2 };
+                _ret = WaitForMultipleObjects(2, hs, FALSE, 1000);
+            PROBE_END();
+            ReleaseMutex(hm2);
+
+            /* ReleaseMutex by non-owner (unowned + owned by another live thread) */
+            PROBE_BEGIN("p8.sync.mutex.release_unowned");
+                _ret = ReleaseMutex(hm1) ? 1u : 0u;
+            PROBE_END();
+
+            HANDLE hAcq = CreateEventW(NULL, TRUE, FALSE, NULL);
+            HANDLE hRel = CreateEventW(NULL, TRUE, FALSE, NULL);
+            P8_HOLD_MTX_ARG ha = { hm1, hAcq, hRel };
+            HANDLE th = CreateThread(NULL, 0, p8_hold_mtx_thread, &ha, 0, NULL);
+            if (th) {
+                WaitForSingleObject(hAcq, 5000);
+                PROBE_BEGIN("p8.sync.mutex.release_other_owner");
+                    _ret = ReleaseMutex(hm1) ? 1u : 0u;
+                PROBE_END();
+                SetEvent(hRel);
+                WaitForSingleObject(th, 5000);
+                CloseHandle(th);
+            }
+            if (hAcq) CloseHandle(hAcq);
+            if (hRel) CloseHandle(hRel);
+
+            PROBE_BEGIN("p8.sync.mutex.release_bogus");
+                _ret = ReleaseMutex(g_bogus_h) ? 1u : 0u;
+            PROBE_END();
+
+            if (hm1) CloseHandle(hm1);
+            if (hm2) CloseHandle(hm2);
+        }
+
+        /* Semaphore limits & error codes */
+        {
+            PROBE_BEGIN("p8.sync.sem.create_init_gt_max");
+                HANDLE hs = CreateSemaphoreW(NULL, 3, 2, NULL);
+                _ret = hs ? 1u : 0u;
+                if (hs) CloseHandle(hs);
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sync.sem.create_max_zero");
+                HANDLE hs = CreateSemaphoreW(NULL, 0, 0, NULL);
+                _ret = hs ? 1u : 0u;
+                if (hs) CloseHandle(hs);
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sync.sem.create_neg_init");
+                HANDLE hs = CreateSemaphoreW(NULL, -1, 2, NULL);
+                _ret = hs ? 1u : 0u;
+                if (hs) CloseHandle(hs);
+            PROBE_END();
+
+            HANDLE hsem = CreateSemaphoreW(NULL, 1, 2, NULL);
+            if (hsem) {
+                PROBE_BEGIN("p8.sync.sem.release_over_max");
+                    LONG prev = -1;
+                    BOOL ok = ReleaseSemaphore(hsem, 2, &prev);
+                    _ret = ok ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "prev=%ld", (long)prev);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sync.sem.release_zero");
+                    _ret = ReleaseSemaphore(hsem, 0, NULL) ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sync.sem.release_neg");
+                    _ret = ReleaseSemaphore(hsem, -1, NULL) ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sync.sem.release_ok");
+                    LONG prev = -1;
+                    BOOL ok = ReleaseSemaphore(hsem, 1, &prev);
+                    _ret = ok ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "prev=%ld", (long)prev);
+                PROBE_END();
+
+                /* SignalObjectAndWait */
+                HANDLE evSig = CreateEventW(NULL, TRUE, FALSE, NULL);
+                PROBE_BEGIN("p8.sync.sigwait.ev_to_ev_ok");
+                    DWORD w = SignalObjectAndWait(evSig, ev1, 0, FALSE);
+                    DWORD chk = WaitForSingleObject(evSig, 0);
+                    _ret = w;
+                    snprintf(_extra, sizeof(_extra), "sig=%lu", (unsigned long)chk);
+                PROBE_END();
+
+                ResetEvent(evSig);
+                PROBE_BEGIN("p8.sync.sigwait.ev_to_unsig_timeout");
+                    DWORD w = SignalObjectAndWait(evSig, ev0, 0, FALSE);
+                    DWORD chk = WaitForSingleObject(evSig, 0);
+                    _ret = w;
+                    snprintf(_extra, sizeof(_extra), "sig=%lu", (unsigned long)chk);
+                PROBE_END();
+
+                HANDLE hmU = CreateMutexW(NULL, FALSE, NULL);
+                PROBE_BEGIN("p8.sync.sigwait.unowned_mutex");
+                    _ret = SignalObjectAndWait(hmU, ev1, 0, FALSE);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sync.sigwait.sem_over_max");
+                    _ret = SignalObjectAndWait(hsem, ev1, 0, FALSE);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sync.sigwait.bogus_sig");
+                    _ret = SignalObjectAndWait(g_bogus_h, ev1, 0, FALSE);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sync.sigwait.bogus_wait");
+                    _ret = SignalObjectAndWait(evSig, g_bogus_h, 0, FALSE);
+                PROBE_END();
+
+                if (hmU) CloseHandle(hmU);
+                if (evSig) CloseHandle(evSig);
+                CloseHandle(hsem);
+            }
+        }
+
+        /* MsgWaitForMultipleObjectsEx */
+        {
+            MSG m;
+            PeekMessageW(&m, NULL, 0, 0, PM_NOREMOVE); /* ensure thread msg queue exists */
+            while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {}
+
+            PROBE_BEGIN("p8.sync.msgwait.empty_timeout");
+                HANDLE hs[1] = { ev0 };
+                _ret = MsgWaitForMultipleObjectsEx(1, hs, 0, QS_ALLEVENTS, 0);
+            PROBE_END();
+
+            PostThreadMessageW(GetCurrentThreadId(), WM_USER + 10, 1, 2);
+
+            PROBE_BEGIN("p8.sync.msgwait.postmsg_match");
+                HANDLE hs[1] = { ev0 };
+                _ret = MsgWaitForMultipleObjectsEx(1, hs, 0, QS_POSTMESSAGE, 0);
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sync.msgwait.qs_key_nomatch");
+                HANDLE hs[1] = { ev0 };
+                _ret = MsgWaitForMultipleObjectsEx(1, hs, 0, QS_KEY, 0);
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sync.msgwait.allevents_match");
+                HANDLE hs[1] = { ev0 };
+                _ret = MsgWaitForMultipleObjectsEx(1, hs, 0, QS_ALLEVENTS, 0);
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sync.msgwait.zero_handles_match");
+                _ret = MsgWaitForMultipleObjectsEx(0, NULL, 0, QS_POSTMESSAGE, 0);
+            PROBE_END();
+
+            while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) {}
+            PROBE_BEGIN("p8.sync.msgwait.after_drain_timeout");
+                HANDLE hs[1] = { ev0 };
+                _ret = MsgWaitForMultipleObjectsEx(1, hs, 0, QS_POSTMESSAGE, 0);
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sync.msgwait.count_64_invalid");
+                HANDLE hs[64];
+                for (int k = 0; k < 64; k++) hs[k] = ev0;
+                _ret = MsgWaitForMultipleObjectsEx(64, hs, 0, QS_ALLEVENTS, 0);
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sync.msgwait.bad_flags");
+                HANDLE hs[1] = { ev0 };
+                _ret = MsgWaitForMultipleObjectsEx(1, hs, 0, QS_ALLEVENTS, 0xFFFFFFFFu);
+            PROBE_END();
+        }
+
+        /* SRWLOCK & CONDITION_VARIABLE */
+        {
+            typedef void (WINAPI *fn_InitSRW)(void **);
+            typedef BOOLEAN (WINAPI *fn_TrySRW)(void **);
+            typedef void (WINAPI *fn_AcqRelSRW)(void **);
+            typedef void (WINAPI *fn_InitCV)(void **);
+            typedef BOOL (WINAPI *fn_SleepCVCS)(void **, CRITICAL_SECTION *, DWORD);
+            typedef BOOL (WINAPI *fn_SleepCVSRW)(void **, void **, DWORD, ULONG);
+            typedef void (WINAPI *fn_WakeCV)(void **);
+
+            fn_InitSRW    pInitSrw  = (fn_InitSRW)gpa("kernel32.dll", "InitializeSRWLock");
+            fn_TrySRW     pTryEx    = (fn_TrySRW)gpa("kernel32.dll", "TryAcquireSRWLockExclusive");
+            fn_TrySRW     pTrySh    = (fn_TrySRW)gpa("kernel32.dll", "TryAcquireSRWLockShared");
+            fn_AcqRelSRW  pAcqEx    = (fn_AcqRelSRW)gpa("kernel32.dll", "AcquireSRWLockExclusive");
+            fn_AcqRelSRW  pRelEx    = (fn_AcqRelSRW)gpa("kernel32.dll", "ReleaseSRWLockExclusive");
+            fn_AcqRelSRW  pRelSh    = (fn_AcqRelSRW)gpa("kernel32.dll", "ReleaseSRWLockShared");
+            fn_InitCV     pInitCv   = (fn_InitCV)gpa("kernel32.dll", "InitializeConditionVariable");
+            fn_SleepCVCS  pSlpCs    = (fn_SleepCVCS)gpa("kernel32.dll", "SleepConditionVariableCS");
+            fn_SleepCVSRW pSlpSrw   = (fn_SleepCVSRW)gpa("kernel32.dll", "SleepConditionVariableSRW");
+            fn_WakeCV     pWake1    = (fn_WakeCV)gpa("kernel32.dll", "WakeConditionVariable");
+            fn_WakeCV     pWakeAll  = (fn_WakeCV)gpa("kernel32.dll", "WakeAllConditionVariable");
+
+            if (pInitSrw && pTryEx && pTrySh && pRelEx && pRelSh) {
+                void *srw = NULL;
+                pInitSrw(&srw);
+                PROBE_BEGIN("p8.sync.srw.try_ex_and_contention");
+                    BOOLEAN e1 = pTryEx(&srw);
+                    BOOLEAN e2 = pTryEx(&srw);
+                    BOOLEAN s1 = pTrySh(&srw);
+                    pRelEx(&srw);
+                    _ret = (e1 && !e2 && !s1) ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "e1=%d e2=%d s1=%d", e1 ? 1 : 0, e2 ? 1 : 0, s1 ? 1 : 0);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sync.srw.try_sh_reentrant_and_ex_block");
+                    BOOLEAN s1 = pTrySh(&srw);
+                    BOOLEAN s2 = pTrySh(&srw);
+                    BOOLEAN e1 = pTryEx(&srw);
+                    pRelSh(&srw);
+                    BOOLEAN e2 = pTryEx(&srw);
+                    pRelSh(&srw);
+                    BOOLEAN e3 = pTryEx(&srw);
+                    if (e3) pRelEx(&srw);
+                    _ret = (s1 && s2 && !e1 && !e2 && e3) ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "s=%d%d e=%d%d%d",
+                             s1 ? 1 : 0, s2 ? 1 : 0, e1 ? 1 : 0, e2 ? 1 : 0, e3 ? 1 : 0);
+                PROBE_END();
+
+                if (pInitCv && pSlpCs && pSlpSrw && pWake1 && pWakeAll && pAcqEx) {
+                    void *cv = NULL;
+                    pInitCv(&cv);
+                    CRITICAL_SECTION cs;
+                    InitializeCriticalSection(&cs);
+
+                    PROBE_BEGIN("p8.sync.cv.sleep_cs_timeout");
+                        EnterCriticalSection(&cs);
+                        BOOL ok = pSlpCs(&cv, &cs, 10);
+                        DWORD g = GetLastError();
+                        LeaveCriticalSection(&cs);
+                        SetLastError(g);
+                        _ret = ok ? 1u : 0u;
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.sync.cv.sleep_srw_ex_timeout");
+                        pAcqEx(&srw);
+                        BOOL ok = pSlpSrw(&cv, &srw, 10, 0);
+                        DWORD g = GetLastError();
+                        pRelEx(&srw);
+                        SetLastError(g);
+                        _ret = ok ? 1u : 0u;
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.sync.cv.sleep_srw_sh_timeout");
+                        pTrySh(&srw);
+                        BOOL ok = pSlpSrw(&cv, &srw, 10, 1 /*SHARED*/);
+                        DWORD g = GetLastError();
+                        pRelSh(&srw);
+                        SetLastError(g);
+                        _ret = ok ? 1u : 0u;
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.sync.cv.sleep_cs_wake");
+                        volatile LONG pred = 0;
+                        HANDLE hGo = CreateEventW(NULL, TRUE, FALSE, NULL);
+                        P8_CV_WAKE_ARG wa = { &cs, NULL, &cv, &pred, NULL, NULL, pWake1, hGo };
+                        HANDLE tw = CreateThread(NULL, 0, p8_cv_waker_thread, &wa, 0, NULL);
+                        EnterCriticalSection(&cs);
+                        SetEvent(hGo);
+                        BOOL ok = TRUE;
+                        while (!pred && ok) ok = pSlpCs(&cv, &cs, 3000);
+                        LeaveCriticalSection(&cs);
+                        if (tw) { WaitForSingleObject(tw, 3000); CloseHandle(tw); }
+                        if (hGo) CloseHandle(hGo);
+                        _ret = (ok && pred == 1) ? 1u : 0u;
+                        SetLastError(GLE_SENTINEL);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.sync.cv.sleep_srw_wakeall");
+                        volatile LONG pred = 0;
+                        HANDLE hGo = CreateEventW(NULL, TRUE, FALSE, NULL);
+                        P8_CV_WAKE_ARG wa = { NULL, &srw, &cv, &pred, pAcqEx, pRelEx, pWakeAll, hGo };
+                        HANDLE tw = CreateThread(NULL, 0, p8_cv_waker_thread, &wa, 0, NULL);
+                        pAcqEx(&srw);
+                        SetEvent(hGo);
+                        BOOL ok = TRUE;
+                        while (!pred && ok) ok = pSlpSrw(&cv, &srw, 3000, 0);
+                        pRelEx(&srw);
+                        if (tw) { WaitForSingleObject(tw, 3000); CloseHandle(tw); }
+                        if (hGo) CloseHandle(hGo);
+                        _ret = (ok && pred == 1) ? 1u : 0u;
+                        SetLastError(GLE_SENTINEL);
+                    PROBE_END();
+
+                    DeleteCriticalSection(&cs);
+                }
+            }
+        }
+
+        /* WaitOnAddress / WakeByAddressSingle / WakeByAddressAll */
+        {
+            typedef BOOL (WINAPI *fn_WOA)(volatile void *, void *, SIZE_T, DWORD);
+            typedef void (WINAPI *fn_WakeAddr)(void *);
+            fn_WOA pWOA = (fn_WOA)gpa("kernelbase.dll", "WaitOnAddress");
+            if (!pWOA) pWOA = (fn_WOA)gpa("api-ms-win-core-synch-l1-2-0.dll", "WaitOnAddress");
+            fn_WakeAddr pW1 = (fn_WakeAddr)gpa("kernelbase.dll", "WakeByAddressSingle");
+            if (!pW1) pW1 = (fn_WakeAddr)gpa("api-ms-win-core-synch-l1-2-0.dll", "WakeByAddressSingle");
+            fn_WakeAddr pWA = (fn_WakeAddr)gpa("kernelbase.dll", "WakeByAddressAll");
+            if (!pWA) pWA = (fn_WakeAddr)gpa("api-ms-win-core-synch-l1-2-0.dll", "WakeByAddressAll");
+
+            if (pWOA && pW1 && pWA) {
+                PROBE_BEGIN("p8.sync.woa.mismatch_immediate");
+                    volatile LONG v = 5; LONG u = 6;
+                    _ret = pWOA(&v, &u, sizeof(v), 1000) ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sync.woa.timeout_10ms");
+                    volatile LONG v = 5; LONG u = 5;
+                    _ret = pWOA(&v, &u, sizeof(v), 10) ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sync.woa.bad_size_16");
+                    volatile uint64_t v[2] = { 1, 2 }; uint64_t u[2] = { 1, 2 };
+                    _ret = pWOA(v, u, 16, 0) ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sync.woa.wake_single");
+                    volatile LONG v = 1; LONG u = 1;
+                    P8_WOA_ARG wa = { &v, pWOA, pW1, NULL, 0 };
+                    HANDLE tw = CreateThread(NULL, 0, p8_woa_waker_thread, &wa, 0, NULL);
+                    BOOL ok = TRUE;
+                    while (v == 1 && ok) ok = pWOA(&v, &u, sizeof(v), 3000);
+                    if (tw) { WaitForSingleObject(tw, 3000); CloseHandle(tw); }
+                    _ret = (ok && v == 2) ? 1u : 0u;
+                    SetLastError(GLE_SENTINEL);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sync.woa.wake_all_two");
+                    volatile LONG v = 1;
+                    HANDLE r1 = CreateEventW(NULL, TRUE, FALSE, NULL);
+                    HANDLE r2 = CreateEventW(NULL, TRUE, FALSE, NULL);
+                    P8_WOA_ARG a1 = { &v, pWOA, NULL, r1, 0 };
+                    P8_WOA_ARG a2 = { &v, pWOA, NULL, r2, 0 };
+                    HANDLE t1 = CreateThread(NULL, 0, p8_woa_waiter_thread, &a1, 0, NULL);
+                    HANDLE t2 = CreateThread(NULL, 0, p8_woa_waiter_thread, &a2, 0, NULL);
+                    WaitForSingleObject(r1, 3000);
+                    WaitForSingleObject(r2, 3000);
+                    Sleep(20);
+                    InterlockedExchange(&v, 2);
+                    pWA((void *)&v);
+                    if (t1) { WaitForSingleObject(t1, 3000); CloseHandle(t1); }
+                    if (t2) { WaitForSingleObject(t2, 3000); CloseHandle(t2); }
+                    if (r1) CloseHandle(r1);
+                    if (r2) CloseHandle(r2);
+                    _ret = (a1.result == 1 && a2.result == 1) ? 1u : 0u;
+                    SetLastError(GLE_SENTINEL);
+                PROBE_END();
+            }
+        }
+
+        /* NtCreateKeyedEvent / NtWaitForKeyedEvent / NtReleaseKeyedEvent */
+        {
+            fn_p8_NtCreateKeyedEvent  pCKE = (fn_p8_NtCreateKeyedEvent)gpa("ntdll.dll", "NtCreateKeyedEvent");
+            fn_p8_NtWaitForKeyedEvent pWKE = (fn_p8_NtWaitForKeyedEvent)gpa("ntdll.dll", "NtWaitForKeyedEvent");
+            fn_p8_NtReleaseKeyedEvent pRKE = (fn_p8_NtReleaseKeyedEvent)gpa("ntdll.dll", "NtReleaseKeyedEvent");
+            if (pCKE && pWKE && pRKE) {
+                HANDLE volatile hKE = NULL;
+                PROBE_BEGIN("p8.sync.ke.create");
+                    NTSTATUS st = pCKE((PHANDLE)&hKE, 0x001F0003u /*KEYEDEVENT_ALL_ACCESS*/, NULL, 0);
+                    _ret = (uint32_t)st;
+                PROBE_END();
+
+                if (hKE) {
+                    PROBE_BEGIN("p8.sync.ke.wait_odd_key");
+                        LARGE_INTEGER t; t.QuadPart = 0;
+                        _ret = (uint32_t)pWKE(hKE, (PVOID)(uintptr_t)1u, FALSE, &t);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.sync.ke.release_odd_key");
+                        LARGE_INTEGER t; t.QuadPart = 0;
+                        _ret = (uint32_t)pRKE(hKE, (PVOID)(uintptr_t)1u, FALSE, &t);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.sync.ke.wait_timeout");
+                        LARGE_INTEGER t; t.QuadPart = -100000LL; /* 10ms */
+                        _ret = (uint32_t)pWKE(hKE, (PVOID)(uintptr_t)0x100u, FALSE, &t);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.sync.ke.release_timeout");
+                        LARGE_INTEGER t; t.QuadPart = -100000LL;
+                        _ret = (uint32_t)pRKE(hKE, (PVOID)(uintptr_t)0x100u, FALSE, &t);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.sync.ke.wait_bogus_handle");
+                        LARGE_INTEGER t; t.QuadPart = 0;
+                        _ret = (uint32_t)pWKE(g_bogus_h, (PVOID)(uintptr_t)0x100u, FALSE, &t);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.sync.ke.handshake_explicit");
+                        P8_KE_ARG ka = { pRKE, hKE, (PVOID)(uintptr_t)0x200u, (NTSTATUS)-1 };
+                        HANDLE tr = CreateThread(NULL, 0, p8_ke_release_thread, &ka, 0, NULL);
+                        LARGE_INTEGER t; t.QuadPart = -30000000LL;
+                        NTSTATUS ws = pWKE(hKE, (PVOID)(uintptr_t)0x200u, FALSE, &t);
+                        if (tr) { WaitForSingleObject(tr, 3000); CloseHandle(tr); }
+                        _ret = (uint32_t)ws;
+                        snprintf(_extra, sizeof(_extra), "rel=0x%lx", (unsigned long)(uint32_t)ka.st);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.sync.ke.handshake_default_null");
+                        P8_KE_ARG ka = { pRKE, NULL, (PVOID)(uintptr_t)0x202u, (NTSTATUS)-1 };
+                        HANDLE tr = CreateThread(NULL, 0, p8_ke_release_thread, &ka, 0, NULL);
+                        LARGE_INTEGER t; t.QuadPart = -30000000LL;
+                        NTSTATUS ws = pWKE(NULL, (PVOID)(uintptr_t)0x202u, FALSE, &t);
+                        if (tr) { WaitForSingleObject(tr, 3000); CloseHandle(tr); }
+                        _ret = (uint32_t)ws;
+                        snprintf(_extra, sizeof(_extra), "rel=0x%lx", (unsigned long)(uint32_t)ka.st);
+                    PROBE_END();
+
+                    CloseHandle(hKE);
+                }
+            }
+        }
+
+        /* Threadpool: TP_WORK, TP_TIMER, TP_WAIT, TP_CLEANUP_GROUP */
+        {
+            typedef PVOID (WINAPI *fn_CreateTPWork)(void (WINAPI *)(PVOID, PVOID, PVOID), PVOID, P8_TP_CB_ENV *);
+            typedef void  (WINAPI *fn_SubmitTPWork)(PVOID);
+            typedef void  (WINAPI *fn_WaitTPWork)(PVOID, BOOL);
+            typedef void  (WINAPI *fn_CloseTPWork)(PVOID);
+            typedef PVOID (WINAPI *fn_CreateTPTimer)(void (WINAPI *)(PVOID, PVOID, PVOID), PVOID, P8_TP_CB_ENV *);
+            typedef void  (WINAPI *fn_SetTPTimer)(PVOID, PFILETIME, DWORD, DWORD);
+            typedef BOOL  (WINAPI *fn_IsTPTimerSet)(PVOID);
+            typedef void  (WINAPI *fn_WaitTPTimer)(PVOID, BOOL);
+            typedef void  (WINAPI *fn_CloseTPTimer)(PVOID);
+            typedef PVOID (WINAPI *fn_CreateTPWait)(void (WINAPI *)(PVOID, PVOID, PVOID, ULONG), PVOID, P8_TP_CB_ENV *);
+            typedef void  (WINAPI *fn_SetTPWait)(PVOID, HANDLE, PFILETIME);
+            typedef void  (WINAPI *fn_WaitTPWait)(PVOID, BOOL);
+            typedef void  (WINAPI *fn_CloseTPWait)(PVOID);
+            typedef PVOID (WINAPI *fn_CreateTPCG)(void);
+            typedef void  (WINAPI *fn_CloseTPCGMembers)(PVOID, BOOL, PVOID);
+            typedef void  (WINAPI *fn_CloseTPCG)(PVOID);
+
+            fn_CreateTPWork      pCrW   = (fn_CreateTPWork)gpa("kernel32.dll", "CreateThreadpoolWork");
+            fn_SubmitTPWork      pSubW  = (fn_SubmitTPWork)gpa("kernel32.dll", "SubmitThreadpoolWork");
+            fn_WaitTPWork        pWtW   = (fn_WaitTPWork)gpa("kernel32.dll", "WaitForThreadpoolWorkCallbacks");
+            fn_CloseTPWork       pClW   = (fn_CloseTPWork)gpa("kernel32.dll", "CloseThreadpoolWork");
+            fn_CreateTPTimer     pCrT   = (fn_CreateTPTimer)gpa("kernel32.dll", "CreateThreadpoolTimer");
+            fn_SetTPTimer        pSetT  = (fn_SetTPTimer)gpa("kernel32.dll", "SetThreadpoolTimer");
+            fn_IsTPTimerSet      pIsT   = (fn_IsTPTimerSet)gpa("kernel32.dll", "IsThreadpoolTimerSet");
+            fn_WaitTPTimer       pWtT   = (fn_WaitTPTimer)gpa("kernel32.dll", "WaitForThreadpoolTimerCallbacks");
+            fn_CloseTPTimer      pClT   = (fn_CloseTPTimer)gpa("kernel32.dll", "CloseThreadpoolTimer");
+            fn_CreateTPWait      pCrWt  = (fn_CreateTPWait)gpa("kernel32.dll", "CreateThreadpoolWait");
+            fn_SetTPWait         pSetWt = (fn_SetTPWait)gpa("kernel32.dll", "SetThreadpoolWait");
+            fn_WaitTPWait        pWtWt  = (fn_WaitTPWait)gpa("kernel32.dll", "WaitForThreadpoolWaitCallbacks");
+            fn_CloseTPWait       pClWt  = (fn_CloseTPWait)gpa("kernel32.dll", "CloseThreadpoolWait");
+            fn_CreateTPCG        pCrCG  = (fn_CreateTPCG)gpa("kernel32.dll", "CreateThreadpoolCleanupGroup");
+            fn_CloseTPCGMembers  pClCGM = (fn_CloseTPCGMembers)gpa("kernel32.dll", "CloseThreadpoolCleanupGroupMembers");
+            fn_CloseTPCG         pClCG  = (fn_CloseTPCG)gpa("kernel32.dll", "CloseThreadpoolCleanupGroup");
+
+            if (pCrW && pSubW && pWtW && pClW) {
+                PROBE_BEGIN("p8.sync.tp.work_null_cb");
+                    PVOID w = pCrW(NULL, NULL, NULL);
+                    _ret = w ? 1u : 0u;
+                    if (w) pClW(w);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sync.tp.work_submit3");
+                    g_p8_tp_work_cnt = 0;
+                    PVOID w = pCrW(p8_tp_work_cb, NULL, NULL);
+                    if (w) {
+                        pSubW(w); pSubW(w); pSubW(w);
+                        pWtW(w, FALSE);
+                        pClW(w);
+                    }
+                    _ret = (w != NULL && g_p8_tp_work_cnt == 3) ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "cnt=%ld", (long)g_p8_tp_work_cnt);
+                PROBE_END();
+            }
+
+            if (pCrT && pSetT && pIsT && pWtT && pClT) {
+                PROBE_BEGIN("p8.sync.tp.timer_set_fire_clear");
+                    g_p8_tp_timer_cnt = 0;
+                    PVOID tm = pCrT(p8_tp_timer_cb, NULL, NULL);
+                    BOOL s0 = FALSE, s1 = FALSE, s2 = FALSE;
+                    if (tm) {
+                        s0 = pIsT(tm);
+                        LARGE_INTEGER li; li.QuadPart = -100000LL; /* 10ms */
+                        FILETIME ft; ft.dwLowDateTime = li.LowPart; ft.dwHighDateTime = (DWORD)li.HighPart;
+                        pSetT(tm, &ft, 0, 0);
+                        s1 = pIsT(tm);
+                        for (int k = 0; k < 200 && g_p8_tp_timer_cnt == 0; k++) Sleep(5);
+                        pSetT(tm, NULL, 0, 0);
+                        s2 = pIsT(tm);
+                        pWtT(tm, TRUE);
+                        pClT(tm);
+                    }
+                    _ret = (tm != NULL && !s0 && s1 && !s2 && g_p8_tp_timer_cnt == 1) ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "s=%d%d%d cnt=%ld",
+                             s0 ? 1 : 0, s1 ? 1 : 0, s2 ? 1 : 0, (long)g_p8_tp_timer_cnt);
+                PROBE_END();
+            }
+
+            if (pCrWt && pSetWt && pWtWt && pClWt) {
+                PROBE_BEGIN("p8.sync.tp.wait_signaled");
+                    HANDLE evT = CreateEventW(NULL, TRUE, FALSE, NULL);
+                    HANDLE evDone = CreateEventW(NULL, TRUE, FALSE, NULL);
+                    g_p8_tp_wait_res = -1;
+                    PVOID wt = pCrWt(p8_tp_wait_cb, (PVOID)evDone, NULL);
+                    if (wt && evT && evDone) {
+                        pSetWt(wt, evT, NULL);
+                        SetEvent(evT);
+                        WaitForSingleObject(evDone, 3000);
+                        pWtWt(wt, FALSE);
+                        pClWt(wt);
+                    }
+                    if (evDone) CloseHandle(evDone);
+                    if (evT) CloseHandle(evT);
+                    _ret = (uint32_t)g_p8_tp_wait_res;
+                    SetLastError(GLE_SENTINEL);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sync.tp.wait_timeout");
+                    HANDLE evDone = CreateEventW(NULL, TRUE, FALSE, NULL);
+                    g_p8_tp_wait_res = -1;
+                    PVOID wt = pCrWt(p8_tp_wait_cb, (PVOID)evDone, NULL);
+                    if (wt && evDone) {
+                        LARGE_INTEGER li; li.QuadPart = -100000LL; /* 10ms */
+                        FILETIME ft; ft.dwLowDateTime = li.LowPart; ft.dwHighDateTime = (DWORD)li.HighPart;
+                        pSetWt(wt, ev0, &ft);
+                        WaitForSingleObject(evDone, 3000);
+                        pWtWt(wt, FALSE);
+                        pClWt(wt);
+                    }
+                    if (evDone) CloseHandle(evDone);
+                    _ret = (uint32_t)g_p8_tp_wait_res;
+                    SetLastError(GLE_SENTINEL);
+                PROBE_END();
+            }
+
+            if (pCrCG && pClCGM && pClCG && pCrW && pSubW) {
+                PROBE_BEGIN("p8.sync.tp.cleanup_group");
+                    PVOID cg = pCrCG();
+                    P8_TP_CB_ENV env;
+                    memset(&env, 0, sizeof(env));
+                    env.Version = 3;
+                    env.CleanupGroup = cg;
+                    env.CleanupGroupCancelCallback = p8_tp_cancel_cb;
+                    env.CallbackPriority = 1; /* TP_CALLBACK_PRIORITY_NORMAL */
+                    env.Size = (DWORD)sizeof(env);
+                    volatile LONG cg_cnt = 0;
+                    g_p8_tp_cancel_cnt = 0;
+                    PVOID w = pCrW(p8_tp_work_cb, (PVOID)&cg_cnt, &env);
+                    if (w) pSubW(w);
+                    if (cg) {
+                        pClCGM(cg, FALSE, (PVOID)(uintptr_t)0x1);
+                        pClCG(cg);
+                    }
+                    _ret = (cg != NULL && w != NULL && cg_cnt == 1) ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "wcnt=%ld ccnt=%ld", (long)cg_cnt, (long)g_p8_tp_cancel_cnt);
+                    SetLastError(GLE_SENTINEL);
+                PROBE_END();
+            }
+        }
+
+        /* WaitableTimer & Named Sync Objects */
+        {
+            WCHAR tname[96], ename[96];
+            swprintf(tname, 96, L"Local\\tt_p8_tmr_%lu", (unsigned long)pid);
+            swprintf(ename, 96, L"Local\\tt_p8_ev_%lu",  (unsigned long)pid);
+
+            HANDLE volatile htmr = CreateWaitableTimerW(NULL, TRUE, tname);
+            PROBE_BEGIN("p8.sync.timer.create_dup_183");
+                HANDLE h2 = CreateWaitableTimerW(NULL, TRUE, tname);
+                _ret = h2 ? 1u : 0u;
+                if (h2) CloseHandle(h2);
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sync.timer.open_existing");
+                HANDLE ho = OpenWaitableTimerW(SYNCHRONIZE, FALSE, tname);
+                _ret = ho ? 1u : 0u;
+                if (ho) CloseHandle(ho);
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sync.timer.open_missing");
+                HANDLE ho = OpenWaitableTimerW(SYNCHRONIZE, FALSE, L"Local\\tt_p8_no_tmr");
+                _ret = ho ? 1u : 0u;
+                if (ho) CloseHandle(ho);
+            PROBE_END();
+
+            if (htmr) {
+                PROBE_BEGIN("p8.sync.timer.set_rel_fire");
+                    LARGE_INTEGER due; due.QuadPart = -100000LL; /* 10ms */
+                    BOOL ok = SetWaitableTimer(htmr, &due, 0, NULL, NULL, FALSE);
+                    DWORD w = ok ? WaitForSingleObject(htmr, 2000) : 0xFFFFFFFFu;
+                    _ret = ok ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "w=0x%lx", (unsigned long)w);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sync.timer.set_neg_period_87");
+                    LARGE_INTEGER due; due.QuadPart = -100000LL;
+                    _ret = SetWaitableTimer(htmr, &due, -1, NULL, NULL, FALSE) ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sync.timer.cancel_ok");
+                    _ret = CancelWaitableTimer(htmr) ? 1u : 0u;
+                PROBE_END();
+
+                CloseHandle(htmr);
+            }
+
+            PROBE_BEGIN("p8.sync.timer.set_bogus");
+                LARGE_INTEGER due; due.QuadPart = -100000LL;
+                _ret = SetWaitableTimer(g_bogus_h, &due, 0, NULL, NULL, FALSE) ? 1u : 0u;
+            PROBE_END();
+
+            HANDLE hevN = CreateEventW(NULL, TRUE, FALSE, ename);
+            PROBE_BEGIN("p8.sync.event.create_dup_183");
+                HANDLE h2 = CreateEventW(NULL, TRUE, FALSE, ename);
+                _ret = h2 ? 1u : 0u;
+                if (h2) CloseHandle(h2);
+            PROBE_END();
+            PROBE_BEGIN("p8.sync.event.open_existing");
+                HANDLE ho = OpenEventW(SYNCHRONIZE, FALSE, ename);
+                _ret = ho ? 1u : 0u;
+                if (ho) CloseHandle(ho);
+            PROBE_END();
+            PROBE_BEGIN("p8.sync.event.open_missing");
+                HANDLE ho = OpenEventW(SYNCHRONIZE, FALSE, L"Local\\tt_p8_no_ev");
+                _ret = ho ? 1u : 0u;
+                if (ho) CloseHandle(ho);
+            PROBE_END();
+            PROBE_BEGIN("p8.sync.event.set_bogus");
+                _ret = SetEvent(g_bogus_h) ? 1u : 0u;
+            PROBE_END();
+            PROBE_BEGIN("p8.sync.event.reset_bogus");
+                _ret = ResetEvent(g_bogus_h) ? 1u : 0u;
+            PROBE_END();
+            if (hevN) CloseHandle(hevN);
+        }
+
+        if (ev0) CloseHandle(ev0);
+        if (ev1) CloseHandle(ev1);
+        if (ev2) CloseHandle(ev2);
+    }
+
+    /* ---- D. Security, Tokens, SDDL & AccessCheck ---- */
+    {
+        typedef BOOL (WINAPI *fn_CheckTokMem)(HANDLE, PSID, PBOOL);
+        typedef BOOL (WINAPI *fn_ConvSDDL)(LPCWSTR, DWORD, PSECURITY_DESCRIPTOR *, PULONG);
+        fn_CheckTokMem pChkMem = (fn_CheckTokMem)gpa("advapi32.dll", "CheckTokenMembership");
+        fn_ConvSDDL    pSDDL   = (fn_ConvSDDL)gpa("advapi32.dll", "ConvertStringSecurityDescriptorToSecurityDescriptorW");
+
+        HANDLE volatile hTok = NULL;
+        PROBE_BEGIN("p8.sec.tok.open_proc_ok");
+            _ret = OpenProcessToken(cur_p, TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ADJUST_PRIVILEGES, (PHANDLE)&hTok) ? 1u : 0u;
+        PROBE_END();
+
+        PROBE_BEGIN("p8.sec.tok.open_proc_bogus");
+            HANDLE t = NULL;
+            _ret = OpenProcessToken(g_bogus_h, TOKEN_QUERY, &t) ? 1u : 0u;
+        PROBE_END();
+
+        PROBE_BEGIN("p8.sec.tok.open_thread_no_token");
+            HANDLE t = NULL;
+            _ret = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &t) ? 1u : 0u;
+            if (t) CloseHandle(t);
+        PROBE_END();
+
+        HANDLE volatile hPri = NULL;
+        HANDLE volatile hImp = NULL;
+
+        if (hTok) {
+            PROBE_BEGIN("p8.sec.tok.dup_primary");
+                _ret = DuplicateTokenEx(hTok, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenPrimary, (PHANDLE)&hPri) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sec.tok.dup_impersonation");
+                _ret = DuplicateTokenEx(hTok, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, (PHANDLE)&hImp) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sec.tok.dup_bogus");
+                HANDLE d = NULL;
+                _ret = DuplicateTokenEx(g_bogus_h, TOKEN_QUERY, NULL, SecurityImpersonation, TokenPrimary, &d) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sec.tok.dup_bad_type");
+                HANDLE d = NULL;
+                _ret = DuplicateTokenEx(hTok, TOKEN_QUERY, NULL, SecurityImpersonation, (TOKEN_TYPE)99, &d) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sec.tok.dup_bad_level");
+                HANDLE d = NULL;
+                _ret = DuplicateTokenEx(hTok, TOKEN_QUERY, NULL, (SECURITY_IMPERSONATION_LEVEL)99, TokenImpersonation, &d) ? 1u : 0u;
+            PROBE_END();
+
+            /* GetTokenInformation sweep across 13 classes */
+            unsigned char tbuf[8192];
+            DWORD rl = 0;
+
+            PROBE_BEGIN("p8.sec.tok.info.user");
+                rl = 0;
+                BOOL ok = GetTokenInformation(hTok, TokenUser, tbuf, sizeof(tbuf), &rl);
+                TOKEN_USER *tu = (TOKEN_USER *)tbuf;
+                _ret = ok ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "sid=%d", (ok && IsValidSid(tu->User.Sid)) ? 1 : 0);
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sec.tok.info.groups_small");
+                rl = 0;
+                _ret = GetTokenInformation(hTok, TokenGroups, tbuf, 4, &rl) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sec.tok.info.groups");
+                rl = 0;
+                BOOL ok = GetTokenInformation(hTok, TokenGroups, tbuf, sizeof(tbuf), &rl);
+                TOKEN_GROUPS *tg = (TOKEN_GROUPS *)tbuf;
+                _ret = ok ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "nz=%d", (ok && tg->GroupCount > 0) ? 1 : 0);
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sec.tok.info.privileges_small");
+                rl = 0;
+                _ret = GetTokenInformation(hTok, TokenPrivileges, tbuf, 4, &rl) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sec.tok.info.privileges");
+                rl = 0;
+                BOOL ok = GetTokenInformation(hTok, TokenPrivileges, tbuf, sizeof(tbuf), &rl);
+                TOKEN_PRIVILEGES *tp = (TOKEN_PRIVILEGES *)tbuf;
+                _ret = ok ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "nz=%d", (ok && tp->PrivilegeCount > 0) ? 1 : 0);
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sec.tok.info.owner");
+                rl = 0;
+                BOOL ok = GetTokenInformation(hTok, TokenOwner, tbuf, sizeof(tbuf), &rl);
+                TOKEN_OWNER *to = (TOKEN_OWNER *)tbuf;
+                _ret = ok ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "sid=%d", (ok && IsValidSid(to->Owner)) ? 1 : 0);
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sec.tok.info.primary_group");
+                rl = 0;
+                BOOL ok = GetTokenInformation(hTok, TokenPrimaryGroup, tbuf, sizeof(tbuf), &rl);
+                TOKEN_PRIMARY_GROUP *tpg = (TOKEN_PRIMARY_GROUP *)tbuf;
+                _ret = ok ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "sid=%d", (ok && IsValidSid(tpg->PrimaryGroup)) ? 1 : 0);
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sec.tok.info.default_dacl");
+                rl = 0;
+                BOOL ok = GetTokenInformation(hTok, TokenDefaultDacl, tbuf, sizeof(tbuf), &rl);
+                TOKEN_DEFAULT_DACL *td = (TOKEN_DEFAULT_DACL *)tbuf;
+                _ret = ok ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "acl=%d", (ok && td->DefaultDacl && IsValidAcl(td->DefaultDacl)) ? 1 : 0);
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sec.tok.info.type_primary");
+                DWORD tt = 0; rl = 0;
+                BOOL ok = GetTokenInformation(hTok, TokenType, &tt, sizeof(tt), &rl);
+                _ret = ok ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "tt=%lu rl=%lu", (unsigned long)tt, (unsigned long)rl);
+            PROBE_END();
+
+            if (hImp) {
+                PROBE_BEGIN("p8.sec.tok.info.type_impersonation");
+                    DWORD tt = 0; rl = 0;
+                    BOOL ok = GetTokenInformation(hImp, TokenType, &tt, sizeof(tt), &rl);
+                    _ret = ok ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "tt=%lu rl=%lu", (unsigned long)tt, (unsigned long)rl);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sec.tok.info.implevel_imp");
+                    DWORD il = 0; rl = 0;
+                    BOOL ok = GetTokenInformation(hImp, TokenImpersonationLevel, &il, sizeof(il), &rl);
+                    _ret = ok ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "il=%lu", (unsigned long)il);
+                PROBE_END();
+            }
+
+            PROBE_BEGIN("p8.sec.tok.info.implevel_on_primary");
+                DWORD il = 0; rl = 0;
+                _ret = GetTokenInformation(hTok, TokenImpersonationLevel, &il, sizeof(il), &rl) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sec.tok.info.session_id");
+                DWORD sid_val = 0; rl = 0;
+                BOOL ok = GetTokenInformation(hTok, TokenSessionId, &sid_val, sizeof(sid_val), &rl);
+                _ret = ok ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "rl=%lu", (unsigned long)rl);
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sec.tok.info.elevation_type");
+                DWORD et = 0; rl = 0;
+                BOOL ok = GetTokenInformation(hTok, (TOKEN_INFORMATION_CLASS)18, &et, sizeof(et), &rl);
+                _ret = ok ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "rng=%d rl=%lu", (et >= 1 && et <= 3) ? 1 : 0, (unsigned long)rl);
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sec.tok.info.elevation");
+                DWORD ev = 99; rl = 0;
+                BOOL ok = GetTokenInformation(hTok, (TOKEN_INFORMATION_CLASS)20, &ev, sizeof(ev), &rl);
+                _ret = ok ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "bool=%d rl=%lu", (ev == 0 || ev == 1) ? 1 : 0, (unsigned long)rl);
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sec.tok.info.integrity_level");
+                rl = 0;
+                BOOL ok = GetTokenInformation(hTok, (TOKEN_INFORMATION_CLASS)25, tbuf, sizeof(tbuf), &rl);
+                SID_AND_ATTRIBUTES *sa_l = (SID_AND_ATTRIBUTES *)tbuf;
+                int valid = (ok && sa_l->Sid && IsValidSid(sa_l->Sid)) ? 1 : 0;
+                DWORD auth5 = 0;
+                if (valid) {
+                    PSID_IDENTIFIER_AUTHORITY ia = GetSidIdentifierAuthority(sa_l->Sid);
+                    auth5 = ia ? ia->Value[5] : 0;
+                }
+                _ret = ok ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "valid=%d auth=%lu", valid, (unsigned long)auth5);
+            PROBE_END();
+
+            PROBE_BEGIN("p8.sec.tok.info.is_appcontainer");
+                DWORD ac = 99; rl = 0;
+                BOOL ok = GetTokenInformation(hTok, (TOKEN_INFORMATION_CLASS)29, &ac, sizeof(ac), &rl);
+                _ret = ok ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "ac=%lu rl=%lu", (unsigned long)ac, (unsigned long)rl);
+            PROBE_END();
+
+            /* AdjustTokenPrivileges */
+            if (hPri) {
+                PROBE_BEGIN("p8.sec.tok.adjust_bogus_luid");
+                    TOKEN_PRIVILEGES tp;
+                    tp.PrivilegeCount = 1;
+                    tp.Privileges[0].Luid.LowPart = 0x77777777u;
+                    tp.Privileges[0].Luid.HighPart = 0;
+                    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+                    _ret = AdjustTokenPrivileges(hPri, FALSE, &tp, 0, NULL, NULL) ? 1u : 0u;
+                PROBE_END();
+
+                LUID tcb_luid;
+                if (LookupPrivilegeValueW(NULL, L"SeTcbPrivilege", &tcb_luid)) {
+                    PROBE_BEGIN("p8.sec.tok.adjust_not_held_tcb");
+                        TOKEN_PRIVILEGES tp;
+                        tp.PrivilegeCount = 1;
+                        tp.Privileges[0].Luid = tcb_luid;
+                        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+                        _ret = AdjustTokenPrivileges(hPri, FALSE, &tp, 0, NULL, NULL) ? 1u : 0u;
+                    PROBE_END();
+                }
+
+                LUID chg_luid;
+                if (LookupPrivilegeValueW(NULL, L"SeChangeNotifyPrivilege", &chg_luid)) {
+                    PROBE_BEGIN("p8.sec.tok.adjust_held_changenotify");
+                        TOKEN_PRIVILEGES tp;
+                        tp.PrivilegeCount = 1;
+                        tp.Privileges[0].Luid = chg_luid;
+                        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+                        _ret = AdjustTokenPrivileges(hPri, FALSE, &tp, 0, NULL, NULL) ? 1u : 0u;
+                    PROBE_END();
+                }
+
+                PROBE_BEGIN("p8.sec.tok.adjust_bogus_handle");
+                    TOKEN_PRIVILEGES tp;
+                    tp.PrivilegeCount = 1;
+                    tp.Privileges[0].Luid.LowPart = 23;
+                    tp.Privileges[0].Luid.HighPart = 0;
+                    tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+                    _ret = AdjustTokenPrivileges(g_bogus_h, FALSE, &tp, 0, NULL, NULL) ? 1u : 0u;
+                PROBE_END();
+            }
+
+            /* CheckTokenMembership */
+            if (pChkMem) {
+                SID_IDENTIFIER_AUTHORITY world_auth = SECURITY_WORLD_SID_AUTHORITY;
+                PSID world_sid = NULL;
+                if (AllocateAndInitializeSid(&world_auth, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, &world_sid)) {
+                    PROBE_BEGIN("p8.sec.tok.chkmem_null_world");
+                        BOOL is_m = FALSE;
+                        BOOL ok = pChkMem(NULL, world_sid, &is_m);
+                        _ret = ok ? 1u : 0u;
+                        snprintf(_extra, sizeof(_extra), "m=%d", is_m ? 1 : 0);
+                    PROBE_END();
+
+                    if (hImp) {
+                        PROBE_BEGIN("p8.sec.tok.chkmem_imp_world");
+                            BOOL is_m = FALSE;
+                            BOOL ok = pChkMem(hImp, world_sid, &is_m);
+                            _ret = ok ? 1u : 0u;
+                            snprintf(_extra, sizeof(_extra), "m=%d", is_m ? 1 : 0);
+                        PROBE_END();
+                    }
+
+                    if (hPri) {
+                        PROBE_BEGIN("p8.sec.tok.chkmem_primary_fail");
+                            BOOL is_m = FALSE;
+                            _ret = pChkMem(hPri, world_sid, &is_m) ? 1u : 0u;
+                        PROBE_END();
+                    }
+
+                    PROBE_BEGIN("p8.sec.tok.chkmem_null_sid");
+                        BOOL is_m = FALSE;
+                        _ret = pChkMem(NULL, NULL, &is_m) ? 1u : 0u;
+                    PROBE_END();
+
+                    FreeSid(world_sid);
+                }
+            }
+
+            /* SDDL + AccessCheck */
+            if (pSDDL) {
+                PROBE_BEGIN("p8.sec.sddl.valid_dacl");
+                    PSECURITY_DESCRIPTOR sd = NULL; ULONG sz = 0;
+                    BOOL ok = pSDDL(L"D:(A;;GA;;;WD)", 1, &sd, &sz);
+                    int v = (ok && sd && IsValidSecurityDescriptor(sd)) ? 1 : 0;
+                    if (sd) LocalFree(sd);
+                    _ret = ok ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "v=%d nz=%d", v, sz > 0 ? 1 : 0);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sec.sddl.valid_full");
+                    PSECURITY_DESCRIPTOR sd = NULL; ULONG sz = 0;
+                    BOOL ok = pSDDL(L"O:WDG:WDD:(A;;GR;;;WD)", 1, &sd, &sz);
+                    int v = (ok && sd && IsValidSecurityDescriptor(sd)) ? 1 : 0;
+                    if (sd) LocalFree(sd);
+                    _ret = ok ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "v=%d", v);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sec.sddl.invalid_syntax");
+                    PSECURITY_DESCRIPTOR sd = NULL;
+                    BOOL ok = pSDDL(L"NOT_A_VALID_SDDL", 1, &sd, NULL);
+                    if (sd) LocalFree(sd);
+                    _ret = ok ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sec.sddl.empty");
+                    PSECURITY_DESCRIPTOR sd = NULL;
+                    BOOL ok = pSDDL(L"", 1, &sd, NULL);
+                    if (sd) LocalFree(sd);
+                    _ret = ok ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sec.sddl.bad_revision");
+                    PSECURITY_DESCRIPTOR sd = NULL;
+                    BOOL ok = pSDDL(L"D:(A;;GA;;;WD)", 99, &sd, NULL);
+                    if (sd) LocalFree(sd);
+                    _ret = ok ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sec.sddl.null_str");
+                    PSECURITY_DESCRIPTOR sd = NULL;
+                    BOOL ok = pSDDL(NULL, 1, &sd, NULL);
+                    if (sd) LocalFree(sd);
+                    _ret = ok ? 1u : 0u;
+                PROBE_END();
+
+                if (hImp && hPri) {
+                    PSECURITY_DESCRIPTOR sd_allow = NULL;
+                    PSECURITY_DESCRIPTOR sd_noown = NULL;
+                    PSECURITY_DESCRIPTOR sd_deny = NULL;
+                    pSDDL(L"O:WDG:WDD:(A;;0x001F0001;;;WD)", 1, &sd_allow, NULL);
+                    pSDDL(L"D:(A;;GA;;;WD)", 1, &sd_noown, NULL);
+                    pSDDL(L"O:WDG:WDD:(D;;0x00000002;;;WD)(A;;0x00000003;;;WD)", 1, &sd_deny, NULL);
+                    GENERIC_MAPPING gm = { 0x00020001u, 0x00020002u, 0x00020004u, 0x001F0007u };
+
+                    if (sd_allow) {
+                        PROBE_BEGIN("p8.sec.accesscheck.allow_ok");
+                            PRIVILEGE_SET ps; DWORD psl = sizeof(ps); DWORD gr = 0; BOOL st = FALSE;
+                            BOOL ok = AccessCheck(sd_allow, hImp, 0x00000001u, &gm, &ps, &psl, &gr, &st);
+                            _ret = ok ? 1u : 0u;
+                            snprintf(_extra, sizeof(_extra), "st=%d gr=0x%lx", st ? 1 : 0, (unsigned long)gr);
+                        PROBE_END();
+
+                        PROBE_BEGIN("p8.sec.accesscheck.denied_bit");
+                            PRIVILEGE_SET ps; DWORD psl = sizeof(ps); DWORD gr = 0; BOOL st = TRUE;
+                            BOOL ok = AccessCheck(sd_allow, hImp, 0x00000002u, &gm, &ps, &psl, &gr, &st);
+                            _ret = ok ? 1u : 0u;
+                            snprintf(_extra, sizeof(_extra), "st=%d gr=0x%lx", st ? 1 : 0, (unsigned long)gr);
+                        PROBE_END();
+
+                        PROBE_BEGIN("p8.sec.accesscheck.max_allowed");
+                            PRIVILEGE_SET ps; DWORD psl = sizeof(ps); DWORD gr = 0; BOOL st = FALSE;
+                            BOOL ok = AccessCheck(sd_allow, hImp, MAXIMUM_ALLOWED, &gm, &ps, &psl, &gr, &st);
+                            _ret = ok ? 1u : 0u;
+                            snprintf(_extra, sizeof(_extra), "st=%d gr=0x%lx", st ? 1 : 0, (unsigned long)gr);
+                        PROBE_END();
+
+                        PROBE_BEGIN("p8.sec.accesscheck.primary_tok_fail");
+                            PRIVILEGE_SET ps; DWORD psl = sizeof(ps); DWORD gr = 0; BOOL st = FALSE;
+                            _ret = AccessCheck(sd_allow, hPri, 0x00000001u, &gm, &ps, &psl, &gr, &st) ? 1u : 0u;
+                        PROBE_END();
+
+                        LocalFree(sd_allow);
+                    }
+                    if (sd_noown) {
+                        PROBE_BEGIN("p8.sec.accesscheck.no_owner_fail");
+                            PRIVILEGE_SET ps; DWORD psl = sizeof(ps); DWORD gr = 0; BOOL st = FALSE;
+                            _ret = AccessCheck(sd_noown, hImp, 0x00000001u, &gm, &ps, &psl, &gr, &st) ? 1u : 0u;
+                        PROBE_END();
+                        LocalFree(sd_noown);
+                    }
+                    if (sd_deny) {
+                        PROBE_BEGIN("p8.sec.accesscheck.deny_ace_blocks");
+                            PRIVILEGE_SET ps; DWORD psl = sizeof(ps); DWORD gr = 0; BOOL st = TRUE;
+                            BOOL ok = AccessCheck(sd_deny, hImp, 0x00000002u, &gm, &ps, &psl, &gr, &st);
+                            _ret = ok ? 1u : 0u;
+                            snprintf(_extra, sizeof(_extra), "st=%d", st ? 1 : 0);
+                        PROBE_END();
+
+                        PROBE_BEGIN("p8.sec.accesscheck.deny_ace_other_ok");
+                            PRIVILEGE_SET ps; DWORD psl = sizeof(ps); DWORD gr = 0; BOOL st = FALSE;
+                            BOOL ok = AccessCheck(sd_deny, hImp, 0x00000001u, &gm, &ps, &psl, &gr, &st);
+                            _ret = ok ? 1u : 0u;
+                            snprintf(_extra, sizeof(_extra), "st=%d gr=0x%lx", st ? 1 : 0, (unsigned long)gr);
+                        PROBE_END();
+                        LocalFree(sd_deny);
+                    }
+                }
+            }
+
+            /* SetThreadToken / RevertToSelf */
+            if (hImp && hPri) {
+                PROBE_BEGIN("p8.sec.impersonate.set_primary_fail");
+                    _ret = SetThreadToken(NULL, hPri) ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sec.impersonate.set_imp_ok");
+                    _ret = SetThreadToken(NULL, hImp) ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sec.impersonate.open_thread_tok_ok");
+                    HANDLE tt = NULL;
+                    BOOL ok = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &tt);
+                    _ret = ok ? 1u : 0u;
+                    if (tt) CloseHandle(tt);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sec.impersonate.revert_to_self");
+                    _ret = RevertToSelf() ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sec.impersonate.open_after_revert");
+                    HANDLE tt = NULL;
+                    BOOL ok = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, &tt);
+                    _ret = ok ? 1u : 0u;
+                    if (tt) CloseHandle(tt);
+                PROBE_END();
+            }
+
+            /* SID & Security Descriptor helpers */
+            {
+                typedef BOOL (WINAPI *fn_SidToStrW)(PSID, LPWSTR *);
+                typedef BOOL (WINAPI *fn_StrToSidW)(LPCWSTR, PSID *);
+                fn_SidToStrW pSid2Str = (fn_SidToStrW)gpa("advapi32.dll", "ConvertSidToStringSidW");
+                fn_StrToSidW pStr2Sid = (fn_StrToSidW)gpa("advapi32.dll", "ConvertStringSidToSidW");
+
+                SID_IDENTIFIER_AUTHORITY wa = SECURITY_WORLD_SID_AUTHORITY;
+                SID_IDENTIFIER_AUTHORITY na = SECURITY_NT_AUTHORITY;
+                PSID s_world = NULL, s_sys = NULL;
+                AllocateAndInitializeSid(&wa, 1, SECURITY_WORLD_RID, 0, 0, 0, 0, 0, 0, 0, &s_world);
+                AllocateAndInitializeSid(&na, 1, SECURITY_LOCAL_SYSTEM_RID, 0, 0, 0, 0, 0, 0, 0, &s_sys);
+
+                if (s_world && s_sys) {
+                    PROBE_BEGIN("p8.sec.sid.equal_same");
+                        _ret = EqualSid(s_world, s_world) ? 1u : 0u;
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.sec.sid.equal_diff");
+                        _ret = EqualSid(s_world, s_sys) ? 1u : 0u;
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.sec.sid.length_world");
+                        _ret = GetLengthSid(s_world);
+                    PROBE_END();
+
+                    if (pSid2Str) {
+                        PROBE_BEGIN("p8.sec.sid.to_str_world");
+                            LPWSTR s = NULL;
+                            BOOL ok = pSid2Str(s_world, &s);
+                            int eq = (ok && s && wcscmp(s, L"S-1-1-0") == 0) ? 1 : 0;
+                            if (s) LocalFree(s);
+                            _ret = ok ? 1u : 0u;
+                            snprintf(_extra, sizeof(_extra), "eq=%d", eq);
+                        PROBE_END();
+                    }
+                    if (pStr2Sid) {
+                        PROBE_BEGIN("p8.sec.sid.from_str_wd");
+                            PSID out = NULL;
+                            BOOL ok = pStr2Sid(L"WD", &out);
+                            int eq = (ok && out && EqualSid(out, s_world)) ? 1 : 0;
+                            if (out) LocalFree(out);
+                            _ret = ok ? 1u : 0u;
+                            snprintf(_extra, sizeof(_extra), "eq=%d", eq);
+                        PROBE_END();
+
+                        PROBE_BEGIN("p8.sec.sid.from_str_invalid");
+                            PSID out = NULL;
+                            BOOL ok = pStr2Sid(L"NOT_A_SID", &out);
+                            if (out) LocalFree(out);
+                            _ret = ok ? 1u : 0u;
+                        PROBE_END();
+                    }
+
+                    PROBE_BEGIN("p8.sec.sid.lookup_world");
+                        WCHAR name[64], dom[64];
+                        DWORD nl = 64, dl = 64;
+                        SID_NAME_USE use = 0;
+                        BOOL ok = LookupAccountSidW(NULL, s_world, name, &nl, dom, &dl, &use);
+                        _ret = ok ? 1u : 0u;
+                        snprintf(_extra, sizeof(_extra), "use=%d ne=%d", (int)use, (ok && nl > 0) ? 1 : 0);
+                    PROBE_END();
+                }
+                if (s_world) FreeSid(s_world);
+                if (s_sys) FreeSid(s_sys);
+
+                PROBE_BEGIN("p8.sec.sd.init_rev1_ok");
+                    SECURITY_DESCRIPTOR sd;
+                    _ret = InitializeSecurityDescriptor(&sd, SECURITY_DESCRIPTOR_REVISION) ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.sec.sd.init_bad_rev_1305");
+                    SECURITY_DESCRIPTOR sd;
+                    _ret = InitializeSecurityDescriptor(&sd, 99) ? 1u : 0u;
+                PROBE_END();
+            }
+
+            if (hImp) CloseHandle(hImp);
+            if (hPri) CloseHandle(hPri);
+            CloseHandle(hTok);
+        }
+    }
+}
+
+/* ---- Pass 8.3: NTFS / Filesystem & Registry Deep Semantics ---- */
+
+typedef struct _P8_FILE_BASIC_INFO {
+    LARGE_INTEGER CreationTime;
+    LARGE_INTEGER LastAccessTime;
+    LARGE_INTEGER LastWriteTime;
+    LARGE_INTEGER ChangeTime;
+    DWORD FileAttributes;
+} P8_FILE_BASIC_INFO;
+
+typedef struct _P8_FILE_STANDARD_INFO {
+    LARGE_INTEGER AllocationSize;
+    LARGE_INTEGER EndOfFile;
+    DWORD NumberOfLinks;
+    BOOLEAN DeletePending;
+    BOOLEAN Directory;
+} P8_FILE_STANDARD_INFO;
+
+typedef struct _P8_FILE_NAME_INFO {
+    DWORD FileNameLength;
+    WCHAR FileName[260];
+} P8_FILE_NAME_INFO;
+
+typedef struct _P8_FILE_RENAME_INFO {
+    BOOLEAN ReplaceIfExists;
+    HANDLE RootDirectory;
+    DWORD FileNameLength;
+    WCHAR FileName[260];
+} P8_FILE_RENAME_INFO;
+
+typedef struct _P8_FILE_DISPOSITION_INFO {
+    BOOLEAN DeleteFile;
+} P8_FILE_DISPOSITION_INFO;
+
+typedef struct _P8_FILE_EOF_INFO {
+    LARGE_INTEGER EndOfFile;
+} P8_FILE_EOF_INFO;
+
+typedef struct _P8_FILE_ATTR_TAG_INFO {
+    DWORD FileAttributes;
+    DWORD ReparseTag;
+} P8_FILE_ATTR_TAG_INFO;
+
+typedef struct _P8_FILE_ID_INFO {
+    ULONGLONG VolumeSerialNumber;
+    BYTE FileId[16];
+} P8_FILE_ID_INFO;
+
+static void p8_write_small_file(const WCHAR *path, const char *data, DWORD len)
+{
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD w = 0;
+        WriteFile(h, data, len, &w, NULL);
+        CloseHandle(h);
+    }
+}
+
+static P7_NOINLINE void probe_pass8_fs_reg(void)
+{
+    DWORD pid = GetCurrentProcessId();
+    WCHAR fdir[MAX_PATH];
+    swprintf(fdir, MAX_PATH, L"%ls\\tt_p8_fs_%lu", g_tmp_dir, (unsigned long)pid);
+    CreateDirectoryW(fdir, NULL);
+
+    /* ---- A. CreateFileW Share-Mode Conflict Matrix (54 probes) ---- */
+    {
+        WCHAR sf[MAX_PATH];
+        swprintf(sf, MAX_PATH, L"%ls\\share_mat.dat", fdir);
+        p8_write_small_file(sf, "0123456789abcdef", 16);
+
+        enum {
+            SH0   = 0,
+            SHR   = FILE_SHARE_READ,
+            SHW   = FILE_SHARE_WRITE,
+            SHD   = FILE_SHARE_DELETE,
+            SHRW  = FILE_SHARE_READ | FILE_SHARE_WRITE,
+            SHALL = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        };
+        static const struct {
+            const char *tag;
+            DWORD a1, s1, a2, s2;
+        } mat[] = {
+            /* GENERIC_READ first */
+            { "r_s0__r_s0",       GENERIC_READ,  SH0,   GENERIC_READ,  SH0 },
+            { "r_s0__r_sr",       GENERIC_READ,  SH0,   GENERIC_READ,  SHR },
+            { "r_s0__w_sall",     GENERIC_READ,  SH0,   GENERIC_WRITE, SHALL },
+            { "r_s0__d_sall",     GENERIC_READ,  SH0,   DELETE,        SHALL },
+            { "r_s0__attr_s0",    GENERIC_READ,  SH0,   FILE_READ_ATTRIBUTES, SH0 },
+            { "r_sr__r_s0",       GENERIC_READ,  SHR,   GENERIC_READ,  SH0 },
+            { "r_sr__r_sr",       GENERIC_READ,  SHR,   GENERIC_READ,  SHR },
+            { "r_sr__r_srw",      GENERIC_READ,  SHR,   GENERIC_READ,  SHRW },
+            { "r_sr__w_sr",       GENERIC_READ,  SHR,   GENERIC_WRITE, SHR },
+            { "r_sr__d_sr",       GENERIC_READ,  SHR,   DELETE,        SHR },
+            { "r_sw__r_sr",       GENERIC_READ,  SHW,   GENERIC_READ,  SHR },
+            { "r_sw__w_s0",       GENERIC_READ,  SHW,   GENERIC_WRITE, SH0 },
+            { "r_sw__w_sr",       GENERIC_READ,  SHW,   GENERIC_WRITE, SHR },
+            { "r_sw__w_sw",       GENERIC_READ,  SHW,   GENERIC_WRITE, SHW },
+            { "r_sd__d_sr",       GENERIC_READ,  SHD,   DELETE,        SHR },
+            { "r_sd__d_sd",       GENERIC_READ,  SHD,   DELETE,        SHD },
+            { "r_srw__r_sr",      GENERIC_READ,  SHRW,  GENERIC_READ,  SHR },
+            { "r_srw__w_sr",      GENERIC_READ,  SHRW,  GENERIC_WRITE, SHR },
+            { "r_srw__d_sr",      GENERIC_READ,  SHRW,  DELETE,        SHR },
+            { "r_sall__r_sr",     GENERIC_READ,  SHALL, GENERIC_READ,  SHR },
+            { "r_sall__w_sr",     GENERIC_READ,  SHALL, GENERIC_WRITE, SHR },
+            { "r_sall__d_sr",     GENERIC_READ,  SHALL, DELETE,        SHR },
+            /* GENERIC_WRITE first */
+            { "w_s0__r_sall",     GENERIC_WRITE, SH0,   GENERIC_READ,  SHALL },
+            { "w_s0__w_sall",     GENERIC_WRITE, SH0,   GENERIC_WRITE, SHALL },
+            { "w_s0__d_sall",     GENERIC_WRITE, SH0,   DELETE,        SHALL },
+            { "w_s0__attr_s0",    GENERIC_WRITE, SH0,   FILE_READ_ATTRIBUTES, SH0 },
+            { "w_sr__r_s0",       GENERIC_WRITE, SHR,   GENERIC_READ,  SH0 },
+            { "w_sr__r_sr",       GENERIC_WRITE, SHR,   GENERIC_READ,  SHR },
+            { "w_sr__r_sw",       GENERIC_WRITE, SHR,   GENERIC_READ,  SHW },
+            { "w_sr__w_sw",       GENERIC_WRITE, SHR,   GENERIC_WRITE, SHW },
+            { "w_sw__w_s0",       GENERIC_WRITE, SHW,   GENERIC_WRITE, SH0 },
+            { "w_sw__w_sw",       GENERIC_WRITE, SHW,   GENERIC_WRITE, SHW },
+            { "w_sw__r_sw",       GENERIC_WRITE, SHW,   GENERIC_READ,  SHW },
+            { "w_sd__d_sw",       GENERIC_WRITE, SHD,   DELETE,        SHW },
+            { "w_sd__d_sd",       GENERIC_WRITE, SHD,   DELETE,        SHD },
+            { "w_srw__r_sw",      GENERIC_WRITE, SHRW,  GENERIC_READ,  SHW },
+            { "w_srw__w_sw",      GENERIC_WRITE, SHRW,  GENERIC_WRITE, SHW },
+            { "w_srw__d_sw",      GENERIC_WRITE, SHRW,  DELETE,        SHW },
+            { "w_sall__r_sw",     GENERIC_WRITE, SHALL, GENERIC_READ,  SHW },
+            { "w_sall__w_sw",     GENERIC_WRITE, SHALL, GENERIC_WRITE, SHW },
+            { "w_sall__d_sw",     GENERIC_WRITE, SHALL, DELETE,        SHW },
+            /* DELETE first */
+            { "d_s0__r_sall",     DELETE,        SH0,   GENERIC_READ,  SHALL },
+            { "d_s0__d_sall",     DELETE,        SH0,   DELETE,        SHALL },
+            { "d_s0__attr_s0",    DELETE,        SH0,   FILE_READ_ATTRIBUTES, SH0 },
+            { "d_sr__r_sd",       DELETE,        SHR,   GENERIC_READ,  SHD },
+            { "d_sr__r_sr",       DELETE,        SHR,   GENERIC_READ,  SHR },
+            { "d_sw__w_sd",       DELETE,        SHW,   GENERIC_WRITE, SHD },
+            { "d_sd__d_s0",       DELETE,        SHD,   DELETE,        SH0 },
+            { "d_sd__d_sd",       DELETE,        SHD,   DELETE,        SHD },
+            { "d_sd__r_sd",       DELETE,        SHD,   GENERIC_READ,  SHD },
+            { "d_srw__r_sd",      DELETE,        SHRW,  GENERIC_READ,  SHD },
+            { "d_srw__w_sd",      DELETE,        SHRW,  GENERIC_WRITE, SHD },
+            { "d_sall__r_sd",     DELETE,        SHALL, GENERIC_READ,  SHD },
+            { "d_sall__d_sd",     DELETE,        SHALL, DELETE,        SHD },
+        };
+        for (volatile size_t i = 0; i < sizeof(mat) / sizeof(mat[0]); i++) {
+            HANDLE h1 = CreateFileW(sf, mat[i].a1, mat[i].s1, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            char id[64];
+            snprintf(id, sizeof(id), "p8.fs.share.%s", mat[i].tag);
+            PROBE_BEGIN(id);
+                if (h1 == INVALID_HANDLE_VALUE) {
+                    _ret = 0xEEu;
+                } else {
+                    HANDLE h2 = CreateFileW(sf, mat[i].a2, mat[i].s2, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                    _ret = (h2 != INVALID_HANDLE_VALUE) ? 1u : 0u;
+                    if (h2 != INVALID_HANDLE_VALUE) CloseHandle(h2);
+                }
+            PROBE_END();
+            if (h1 != INVALID_HANDLE_VALUE) CloseHandle(h1);
+        }
+        DeleteFileW(sf);
+    }
+
+    /* ---- B. FILE_FLAG_DELETE_ON_CLOSE ---- */
+    {
+        WCHAR df1[MAX_PATH], df2[MAX_PATH];
+        swprintf(df1, MAX_PATH, L"%ls\\doc_simple.tmp", fdir);
+        swprintf(df2, MAX_PATH, L"%ls\\doc_shared.tmp", fdir);
+
+        PROBE_BEGIN("p8.fs.doc.simple_disappears");
+            HANDLE h = CreateFileW(df1, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                                   FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+            DWORD a_open = (h != INVALID_HANDLE_VALUE) ? GetFileAttributesW(df1) : INVALID_FILE_ATTRIBUTES;
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            DWORD a_after = GetFileAttributesW(df1);
+            _ret = (h != INVALID_HANDLE_VALUE && a_open != INVALID_FILE_ATTRIBUTES && a_after == INVALID_FILE_ATTRIBUTES) ? 1u : 0u;
+        PROBE_END();
+        DeleteFileW(df1);
+
+        HANDLE h1 = CreateFileW(df2, GENERIC_READ | GENERIC_WRITE | DELETE,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, NULL);
+        if (h1 != INVALID_HANDLE_VALUE) {
+            PROBE_BEGIN("p8.fs.doc.reopen_no_share_del_fails");
+                HANDLE h2 = CreateFileW(df2, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                _ret = (h2 != INVALID_HANDLE_VALUE) ? 1u : 0u;
+                if (h2 != INVALID_HANDLE_VALUE) CloseHandle(h2);
+            PROBE_END();
+
+            HANDLE volatile h2 = INVALID_HANDLE_VALUE;
+            PROBE_BEGIN("p8.fs.doc.reopen_with_share_del_ok");
+                h2 = CreateFileW(df2, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                _ret = (h2 != INVALID_HANDLE_VALUE) ? 1u : 0u;
+            PROBE_END();
+
+            CloseHandle(h1);
+            h1 = INVALID_HANDLE_VALUE;
+
+            if (h2 != INVALID_HANDLE_VALUE) {
+                PROBE_BEGIN("p8.fs.doc.delete_pending_reopen_denied");
+                    HANDLE h3 = CreateFileW(df2, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                    _ret = (h3 != INVALID_HANDLE_VALUE) ? 1u : 0u;
+                    if (h3 != INVALID_HANDLE_VALUE) CloseHandle(h3);
+                PROBE_END();
+
+                CloseHandle(h2);
+                PROBE_BEGIN("p8.fs.doc.gone_after_last_close");
+                    DWORD a = GetFileAttributesW(df2);
+                    _ret = (a != INVALID_FILE_ATTRIBUTES) ? 1u : 0u;
+                PROBE_END();
+            }
+        }
+        DeleteFileW(df2);
+    }
+
+    /* ---- C. SetFileInformationByHandle & GetFileInformationByHandleEx ---- */
+    {
+        typedef BOOL (WINAPI *fn_SetFInfo)(HANDLE, int, LPVOID, DWORD);
+        typedef BOOL (WINAPI *fn_GetFInfo)(HANDLE, int, LPVOID, DWORD);
+        fn_SetFInfo pSetFI = (fn_SetFInfo)gpa("kernel32.dll", "SetFileInformationByHandle");
+        fn_GetFInfo pGetFI = (fn_GetFInfo)gpa("kernel32.dll", "GetFileInformationByHandleEx");
+
+        if (pSetFI && pGetFI) {
+            WCHAR fA[MAX_PATH], fB[MAX_PATH], fC[MAX_PATH], fD[MAX_PATH];
+            swprintf(fA, MAX_PATH, L"%ls\\fi_a.txt", fdir);
+            swprintf(fB, MAX_PATH, L"%ls\\fi_b.txt", fdir);
+            swprintf(fC, MAX_PATH, L"%ls\\fi_c.txt", fdir);
+            swprintf(fD, MAX_PATH, L"%ls\\fi_d.txt", fdir);
+            p8_write_small_file(fA, "hello", 5);
+
+            /* GetFileInformationByHandleEx on fA */
+            HANDLE hf = CreateFileW(fA, GENERIC_READ | GENERIC_WRITE | DELETE,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hf != INVALID_HANDLE_VALUE) {
+                PROBE_BEGIN("p8.fs.getfi.basic");
+                    P8_FILE_BASIC_INFO bi; memset(&bi, 0, sizeof(bi));
+                    BOOL ok = pGetFI(hf, 0, &bi, (DWORD)sizeof(bi));
+                    _ret = ok ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "ts=%d attr=%d",
+                             (bi.CreationTime.QuadPart != 0 && bi.LastWriteTime.QuadPart != 0) ? 1 : 0,
+                             bi.FileAttributes != 0 ? 1 : 0);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.fs.getfi.standard");
+                    P8_FILE_STANDARD_INFO si; memset(&si, 0, sizeof(si));
+                    BOOL ok = pGetFI(hf, 1, &si, (DWORD)sizeof(si));
+                    _ret = ok ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "eof=%lld nl=%lu dp=%d dir=%d",
+                             (long long)si.EndOfFile.QuadPart, (unsigned long)si.NumberOfLinks,
+                             si.DeletePending ? 1 : 0, si.Directory ? 1 : 0);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.fs.getfi.name");
+                    P8_FILE_NAME_INFO ni; memset(&ni, 0, sizeof(ni));
+                    BOOL ok = pGetFI(hf, 2, &ni, (DWORD)sizeof(ni));
+                    int has_fn = (ok && ni.FileNameLength >= 16 && wcsstr(ni.FileName, L"fi_a.txt") != NULL) ? 1 : 0;
+                    _ret = ok ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "has=%d", has_fn);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.fs.getfi.attr_tag");
+                    P8_FILE_ATTR_TAG_INFO ati; memset(&ati, 0, sizeof(ati));
+                    BOOL ok = pGetFI(hf, 9, &ati, (DWORD)sizeof(ati));
+                    _ret = ok ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "tag=0x%lx", (unsigned long)ati.ReparseTag);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.fs.getfi.file_id");
+                    P8_FILE_ID_INFO idi; memset(&idi, 0, sizeof(idi));
+                    BOOL ok = pGetFI(hf, 18, &idi, (DWORD)sizeof(idi));
+                    int id_nz = 0;
+                    for (int k = 0; k < 16; k++) if (idi.FileId[k]) id_nz = 1;
+                    _ret = ok ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "vol=%d id=%d", idi.VolumeSerialNumber != 0 ? 1 : 0, id_nz);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.fs.getfi.basic_small_buf");
+                    unsigned char sb[4];
+                    _ret = pGetFI(hf, 0, sb, 4) ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.fs.getfi.name_small_buf");
+                    unsigned char sb[8];
+                    _ret = pGetFI(hf, 2, sb, 8) ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.fs.getfi.bad_class");
+                    unsigned char sb[64];
+                    _ret = pGetFI(hf, 99, sb, sizeof(sb)) ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.fs.getfi.bogus_handle");
+                    P8_FILE_STANDARD_INFO si;
+                    _ret = pGetFI(g_bogus_h, 1, &si, (DWORD)sizeof(si)) ? 1u : 0u;
+                PROBE_END();
+
+                /* SetFileInformationByHandle: FileBasicInfo (set/clear READONLY) */
+                PROBE_BEGIN("p8.fs.setfi.basic_readonly_toggle");
+                    P8_FILE_BASIC_INFO bi; memset(&bi, 0, sizeof(bi));
+                    bi.FileAttributes = FILE_ATTRIBUTE_READONLY;
+                    BOOL s1 = pSetFI(hf, 0, &bi, (DWORD)sizeof(bi));
+                    DWORD a1 = GetFileAttributesW(fA);
+                    bi.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+                    BOOL s2 = pSetFI(hf, 0, &bi, (DWORD)sizeof(bi));
+                    DWORD a2 = GetFileAttributesW(fA);
+                    _ret = (s1 && s2) ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "ro1=%d ro2=%d",
+                             (a1 & FILE_ATTRIBUTE_READONLY) ? 1 : 0,
+                             (a2 & FILE_ATTRIBUTE_READONLY) ? 1 : 0);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.fs.setfi.basic_small_buf");
+                    unsigned char sb[4]; memset(sb, 0, sizeof(sb));
+                    _ret = pSetFI(hf, 0, sb, 4) ? 1u : 0u;
+                PROBE_END();
+
+                /* FileEndOfFileInfo: extend 128, truncate 3, negative -1 */
+                PROBE_BEGIN("p8.fs.setfi.eof_extend_128");
+                    P8_FILE_EOF_INFO eof; eof.EndOfFile.QuadPart = 128;
+                    BOOL ok = pSetFI(hf, 6, &eof, (DWORD)sizeof(eof));
+                    LARGE_INTEGER sz; sz.QuadPart = 0; GetFileSizeEx(hf, &sz);
+                    _ret = ok ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "sz=%lld", (long long)sz.QuadPart);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.fs.setfi.eof_trunc_3");
+                    P8_FILE_EOF_INFO eof; eof.EndOfFile.QuadPart = 3;
+                    BOOL ok = pSetFI(hf, 6, &eof, (DWORD)sizeof(eof));
+                    LARGE_INTEGER sz; sz.QuadPart = 0; GetFileSizeEx(hf, &sz);
+                    _ret = ok ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "sz=%lld", (long long)sz.QuadPart);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.fs.setfi.eof_negative");
+                    P8_FILE_EOF_INFO eof; eof.EndOfFile.QuadPart = -1;
+                    _ret = pSetFI(hf, 6, &eof, (DWORD)sizeof(eof)) ? 1u : 0u;
+                PROBE_END();
+
+                /* FileRenameInfo: fA -> fB (replace=0), then fB -> fC (replace=0 fails 183, replace=1 ok) */
+                DeleteFileW(fB);
+                p8_write_small_file(fC, "oldc", 4);
+                PROBE_BEGIN("p8.fs.setfi.rename_new_ok");
+                    P8_FILE_RENAME_INFO ri; memset(&ri, 0, sizeof(ri));
+                    ri.ReplaceIfExists = FALSE;
+                    ri.FileNameLength = (DWORD)(wcslen(fB) * sizeof(WCHAR));
+                    wcscpy(ri.FileName, fB);
+                    BOOL ok = pSetFI(hf, 3, &ri, (DWORD)(offsetof(P8_FILE_RENAME_INFO, FileName) + ri.FileNameLength + sizeof(WCHAR)));
+                    _ret = ok ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "a=%d b=%d",
+                             GetFileAttributesW(fA) != INVALID_FILE_ATTRIBUTES ? 1 : 0,
+                             GetFileAttributesW(fB) != INVALID_FILE_ATTRIBUTES ? 1 : 0);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.fs.setfi.rename_exists_noreplace_fail");
+                    P8_FILE_RENAME_INFO ri; memset(&ri, 0, sizeof(ri));
+                    ri.ReplaceIfExists = FALSE;
+                    ri.FileNameLength = (DWORD)(wcslen(fC) * sizeof(WCHAR));
+                    wcscpy(ri.FileName, fC);
+                    _ret = pSetFI(hf, 3, &ri, (DWORD)(offsetof(P8_FILE_RENAME_INFO, FileName) + ri.FileNameLength + sizeof(WCHAR))) ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.fs.setfi.rename_exists_replace_ok");
+                    P8_FILE_RENAME_INFO ri; memset(&ri, 0, sizeof(ri));
+                    ri.ReplaceIfExists = TRUE;
+                    ri.FileNameLength = (DWORD)(wcslen(fC) * sizeof(WCHAR));
+                    wcscpy(ri.FileName, fC);
+                    BOOL ok = pSetFI(hf, 3, &ri, (DWORD)(offsetof(P8_FILE_RENAME_INFO, FileName) + ri.FileNameLength + sizeof(WCHAR)));
+                    _ret = ok ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "b=%d c=%d",
+                             GetFileAttributesW(fB) != INVALID_FILE_ATTRIBUTES ? 1 : 0,
+                             GetFileAttributesW(fC) != INVALID_FILE_ATTRIBUTES ? 1 : 0);
+                PROBE_END();
+
+                /* FileDispositionInfo: set then unset -> survives! */
+                PROBE_BEGIN("p8.fs.setfi.disp_set_and_unset_survives");
+                    P8_FILE_DISPOSITION_INFO di;
+                    di.DeleteFile = TRUE;
+                    BOOL s1 = pSetFI(hf, 4, &di, (DWORD)sizeof(di));
+                    di.DeleteFile = FALSE;
+                    BOOL s2 = pSetFI(hf, 4, &di, (DWORD)sizeof(di));
+                    CloseHandle(hf);
+                    hf = INVALID_HANDLE_VALUE;
+                    DWORD a = GetFileAttributesW(fC);
+                    _ret = (s1 && s2 && a != INVALID_FILE_ATTRIBUTES) ? 1u : 0u;
+                PROBE_END();
+            }
+
+            /* FileDispositionInfo: set TRUE + close -> deleted! */
+            p8_write_small_file(fD, "delme", 5);
+            PROBE_BEGIN("p8.fs.setfi.disp_delete_on_close");
+                HANDLE hd = CreateFileW(fD, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+                BOOL s = FALSE;
+                if (hd != INVALID_HANDLE_VALUE) {
+                    P8_FILE_DISPOSITION_INFO di; di.DeleteFile = TRUE;
+                    s = pSetFI(hd, 4, &di, (DWORD)sizeof(di));
+                    CloseHandle(hd);
+                }
+                DWORD a = GetFileAttributesW(fD);
+                _ret = (s && a == INVALID_FILE_ATTRIBUTES) ? 1u : 0u;
+            PROBE_END();
+
+            /* Permission failures on read-only handle + read-only file */
+            HANDLE hro = CreateFileW(fC, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                     NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hro != INVALID_HANDLE_VALUE) {
+                PROBE_BEGIN("p8.fs.setfi.eof_readonly_handle_denied");
+                    P8_FILE_EOF_INFO eof; eof.EndOfFile.QuadPart = 10;
+                    _ret = pSetFI(hro, 6, &eof, (DWORD)sizeof(eof)) ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.fs.setfi.disp_no_delete_access");
+                    P8_FILE_DISPOSITION_INFO di; di.DeleteFile = TRUE;
+                    _ret = pSetFI(hro, 4, &di, (DWORD)sizeof(di)) ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.fs.setfi.rename_no_delete_access");
+                    P8_FILE_RENAME_INFO ri; memset(&ri, 0, sizeof(ri));
+                    ri.ReplaceIfExists = TRUE;
+                    ri.FileNameLength = (DWORD)(wcslen(fD) * sizeof(WCHAR));
+                    wcscpy(ri.FileName, fD);
+                    _ret = pSetFI(hro, 3, &ri, (DWORD)(offsetof(P8_FILE_RENAME_INFO, FileName) + ri.FileNameLength + sizeof(WCHAR))) ? 1u : 0u;
+                PROBE_END();
+
+                CloseHandle(hro);
+            }
+
+            SetFileAttributesW(fC, FILE_ATTRIBUTE_READONLY);
+            HANDLE hdro = CreateFileW(fC, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hdro != INVALID_HANDLE_VALUE) {
+                PROBE_BEGIN("p8.fs.setfi.disp_readonly_file_denied");
+                    P8_FILE_DISPOSITION_INFO di; di.DeleteFile = TRUE;
+                    _ret = pSetFI(hdro, 4, &di, (DWORD)sizeof(di)) ? 1u : 0u;
+                PROBE_END();
+                CloseHandle(hdro);
+            }
+            SetFileAttributesW(fC, FILE_ATTRIBUTE_NORMAL);
+
+            PROBE_BEGIN("p8.fs.setfi.bogus_handle");
+                P8_FILE_EOF_INFO eof; eof.EndOfFile.QuadPart = 1;
+                _ret = pSetFI(g_bogus_h, 6, &eof, (DWORD)sizeof(eof)) ? 1u : 0u;
+            PROBE_END();
+
+            DeleteFileW(fA); DeleteFileW(fB); DeleteFileW(fC); DeleteFileW(fD);
+        }
+    }
+
+    /* ---- D. LockFileEx / UnlockFileEx ---- */
+    {
+        WCHAR lf[MAX_PATH];
+        swprintf(lf, MAX_PATH, L"%ls\\lock_test.dat", fdir);
+        p8_write_small_file(lf, "0123456789012345678901234567890123456789", 40);
+
+        HANDLE h1 = CreateFileW(lf, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        HANDLE h2 = CreateFileW(lf, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h1 != INVALID_HANDLE_VALUE && h2 != INVALID_HANDLE_VALUE) {
+            OVERLAPPED ov;
+            memset(&ov, 0, sizeof(ov));
+            PROBE_BEGIN("p8.fs.lock.shared_h1_ok");
+                _ret = LockFileEx(h1, LOCKFILE_FAIL_IMMEDIATELY, 0, 10, 0, &ov) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.fs.lock.shared_h2_compatible");
+                _ret = LockFileEx(h2, LOCKFILE_FAIL_IMMEDIATELY, 0, 10, 0, &ov) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.fs.lock.excl_h2_conflicts_shared");
+                _ret = LockFileEx(h2, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 10, 0, &ov) ? 1u : 0u;
+            PROBE_END();
+
+            UnlockFileEx(h1, 0, 10, 0, &ov);
+            UnlockFileEx(h2, 0, 10, 0, &ov);
+
+            /* Exclusive lock [10..20) on h1 */
+            ov.Offset = 10;
+            PROBE_BEGIN("p8.fs.lock.excl_h1_10_20");
+                _ret = LockFileEx(h1, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 10, 0, &ov) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.fs.lock.partial_overlap_shared_fail");
+                OVERLAPPED o2; memset(&o2, 0, sizeof(o2)); o2.Offset = 15;
+                _ret = LockFileEx(h2, LOCKFILE_FAIL_IMMEDIATELY, 0, 10, 0, &o2) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.fs.lock.partial_overlap_excl_fail");
+                OVERLAPPED o2; memset(&o2, 0, sizeof(o2)); o2.Offset = 15;
+                _ret = LockFileEx(h2, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 10, 0, &o2) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.fs.lock.adjacent_20_30_ok");
+                OVERLAPPED o2; memset(&o2, 0, sizeof(o2)); o2.Offset = 20;
+                BOOL ok = LockFileEx(h2, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 10, 0, &o2);
+                if (ok) UnlockFileEx(h2, 0, 10, 0, &o2);
+                _ret = ok ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.fs.lock.read_h2_blocked_33");
+                SetFilePointer(h2, 12, NULL, FILE_BEGIN);
+                char rb[4]; DWORD br = 0;
+                _ret = ReadFile(h2, rb, 4, &br, NULL) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.fs.lock.write_h2_blocked_33");
+                SetFilePointer(h2, 12, NULL, FILE_BEGIN);
+                DWORD bw = 0;
+                _ret = WriteFile(h2, "abcd", 4, &bw, NULL) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.fs.lock.read_h1_owner_ok");
+                SetFilePointer(h1, 12, NULL, FILE_BEGIN);
+                char rb[4]; DWORD br = 0;
+                BOOL ok = ReadFile(h1, rb, 4, &br, NULL);
+                _ret = ok ? 1u : 0u;
+                snprintf(_extra, sizeof(_extra), "br=%lu", (unsigned long)br);
+            PROBE_END();
+
+            PROBE_BEGIN("p8.fs.lock.unlock_unmatched_158");
+                OVERLAPPED o3; memset(&o3, 0, sizeof(o3)); o3.Offset = 100;
+                _ret = UnlockFileEx(h1, 0, 10, 0, &o3) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.fs.lock.unlock_partial_158");
+                OVERLAPPED o3; memset(&o3, 0, sizeof(o3)); o3.Offset = 10;
+                _ret = UnlockFileEx(h1, 0, 5, 0, &o3) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.fs.lock.unlock_exact_and_relock");
+                BOOL u = UnlockFileEx(h1, 0, 10, 0, &ov);
+                BOOL r = LockFileEx(h2, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 10, 0, &ov);
+                if (r) UnlockFileEx(h2, 0, 10, 0, &ov);
+                _ret = (u && r) ? 1u : 0u;
+            PROBE_END();
+        }
+        PROBE_BEGIN("p8.fs.lock.bogus_handle");
+            OVERLAPPED ov; memset(&ov, 0, sizeof(ov));
+            _ret = LockFileEx(g_bogus_h, LOCKFILE_FAIL_IMMEDIATELY, 0, 10, 0, &ov) ? 1u : 0u;
+        PROBE_END();
+        if (h1 != INVALID_HANDLE_VALUE) CloseHandle(h1);
+        if (h2 != INVALID_HANDLE_VALUE) CloseHandle(h2);
+        DeleteFileW(lf);
+    }
+
+    /* ---- E. CreateHardLinkW ---- */
+    {
+        WCHAR hl_src[MAX_PATH], hl_dst[MAX_PATH], hl_miss[MAX_PATH], hl_dst2[MAX_PATH];
+        swprintf(hl_src,  MAX_PATH, L"%ls\\hl_src.txt", fdir);
+        swprintf(hl_dst,  MAX_PATH, L"%ls\\hl_dst.txt", fdir);
+        swprintf(hl_miss, MAX_PATH, L"%ls\\hl_no_such.txt", fdir);
+        swprintf(hl_dst2, MAX_PATH, L"%ls\\hl_dst2.txt", fdir);
+        p8_write_small_file(hl_src, "hardlink!", 9);
+
+        PROBE_BEGIN("p8.fs.hardlink.create_nlinks_2");
+            BOOL ok = CreateHardLinkW(hl_dst, hl_src, NULL);
+            DWORD nl = 0;
+            HANDLE h = CreateFileW(hl_dst, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (h != INVALID_HANDLE_VALUE) {
+                BY_HANDLE_FILE_INFORMATION bhfi;
+                if (GetFileInformationByHandle(h, &bhfi)) nl = bhfi.nNumberOfLinks;
+                CloseHandle(h);
+            }
+            _ret = ok ? 1u : 0u;
+            snprintf(_extra, sizeof(_extra), "nl=%lu", (unsigned long)nl);
+        PROBE_END();
+
+        PROBE_BEGIN("p8.fs.hardlink.exists_183");
+            _ret = CreateHardLinkW(hl_dst, hl_src, NULL) ? 1u : 0u;
+        PROBE_END();
+
+        PROBE_BEGIN("p8.fs.hardlink.missing_src_2");
+            _ret = CreateHardLinkW(hl_dst2, hl_miss, NULL) ? 1u : 0u;
+        PROBE_END();
+
+        PROBE_BEGIN("p8.fs.hardlink.dir_src_5");
+            _ret = CreateHardLinkW(hl_dst2, fdir, NULL) ? 1u : 0u;
+        PROBE_END();
+
+        PROBE_BEGIN("p8.fs.hardlink.delete_src_leaves_dst_nl1");
+            DeleteFileW(hl_src);
+            DWORD nl = 0;
+            char rb[16]; DWORD br = 0;
+            memset(rb, 0, sizeof(rb));
+            HANDLE h = CreateFileW(hl_dst, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (h != INVALID_HANDLE_VALUE) {
+                BY_HANDLE_FILE_INFORMATION bhfi;
+                if (GetFileInformationByHandle(h, &bhfi)) nl = bhfi.nNumberOfLinks;
+                ReadFile(h, rb, 9, &br, NULL);
+                CloseHandle(h);
+            }
+            _ret = (nl == 1 && br == 9 && memcmp(rb, "hardlink!", 9) == 0) ? 1u : 0u;
+            snprintf(_extra, sizeof(_extra), "nl=%lu", (unsigned long)nl);
+        PROBE_END();
+
+        DeleteFileW(hl_src); DeleteFileW(hl_dst); DeleteFileW(hl_dst2);
+    }
+
+    /* ---- F. \\?\ Extended Path, NUL, Volume, DiskFreeSpace, FindFirstFileExW, Dir/Move/Copy/Seek ---- */
+    {
+        WCHAR f_ext[MAX_PATH], ext_p[MAX_PATH + 16];
+        swprintf(f_ext, MAX_PATH, L"%ls\\ext_read.txt", fdir);
+        p8_write_small_file(f_ext, "hello", 5);
+        swprintf(ext_p, MAX_PATH + 16, L"\\\\?\\%ls", f_ext);
+
+        PROBE_BEGIN("p8.fs.path.ext_open_read");
+            HANDLE h = CreateFileW(ext_p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            char rb[16]; DWORD br = 0; memset(rb, 0, sizeof(rb));
+            if (h != INVALID_HANDLE_VALUE) {
+                ReadFile(h, rb, 5, &br, NULL);
+                CloseHandle(h);
+            }
+            _ret = (h != INVALID_HANDLE_VALUE && br == 5 && memcmp(rb, "hello", 5) == 0) ? 1u : 0u;
+            SetLastError(GLE_SENTINEL);
+        PROBE_END();
+
+        PROBE_BEGIN("p8.fs.path.ext_getattr");
+            DWORD a = GetFileAttributesW(ext_p);
+            _ret = (a != INVALID_FILE_ATTRIBUTES) ? 1u : 0u;
+        PROBE_END();
+
+        PROBE_BEGIN("p8.fs.nul.open_rw_type");
+            HANDLE h = CreateFileW(L"NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            DWORD ft = 0, bw = 0, br = 99;
+            BOOL wok = FALSE, rok = FALSE;
+            char rb[8];
+            if (h != INVALID_HANDLE_VALUE) {
+                ft = GetFileType(h);
+                wok = WriteFile(h, "hello", 5, &bw, NULL);
+                rok = ReadFile(h, rb, 5, &br, NULL);
+                CloseHandle(h);
+            }
+            _ret = (h != INVALID_HANDLE_VALUE) ? 1u : 0u;
+            snprintf(_extra, sizeof(_extra), "ft=%lu w=%d,%lu r=%d,%lu",
+                     (unsigned long)ft, wok ? 1 : 0, (unsigned long)bw, rok ? 1 : 0, (unsigned long)br);
+        PROBE_END();
+
+        PROBE_BEGIN("p8.fs.nul.dev_prefix_open");
+            HANDLE h = CreateFileW(L"\\\\.\\NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            DWORD ft = (h != INVALID_HANDLE_VALUE) ? GetFileType(h) : 0;
+            if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+            _ret = (h != INVALID_HANDLE_VALUE) ? 1u : 0u;
+            snprintf(_extra, sizeof(_extra), "ft=%lu", (unsigned long)ft);
+        PROBE_END();
+
+        WCHAR root_p[8];
+        root_p[0] = g_tmp_dir[0]; root_p[1] = L':'; root_p[2] = L'\\'; root_p[3] = 0;
+        PROBE_BEGIN("p8.fs.vol.info_root_ok");
+            WCHAR vn[64], fsn[64]; DWORD ser = 0, mc = 0, fl = 0;
+            vn[0] = 0; fsn[0] = 0;
+            BOOL ok = GetVolumeInformationW(root_p, vn, 64, &ser, &mc, &fl, fsn, 64);
+            _ret = ok ? 1u : 0u;
+            snprintf(_extra, sizeof(_extra), "mc=%lu fsne=%d", (unsigned long)mc, fsn[0] != 0 ? 1 : 0);
+        PROBE_END();
+
+        WCHAR nonroot_p[MAX_PATH + 4];
+        swprintf(nonroot_p, MAX_PATH + 4, L"%ls\\", fdir);
+        PROBE_BEGIN("p8.fs.vol.info_nonroot_144");
+            WCHAR vn[64], fsn[64]; DWORD ser = 0, mc = 0, fl = 0;
+            _ret = GetVolumeInformationW(nonroot_p, vn, 64, &ser, &mc, &fl, fsn, 64) ? 1u : 0u;
+        PROBE_END();
+
+        PROBE_BEGIN("p8.fs.disk.free_space_ok");
+            ULARGE_INTEGER av, tot, fr;
+            av.QuadPart = tot.QuadPart = fr.QuadPart = 0;
+            BOOL ok = GetDiskFreeSpaceExW(fdir, &av, &tot, &fr);
+            _ret = ok ? 1u : 0u;
+            snprintf(_extra, sizeof(_extra), "sane=%d", (tot.QuadPart > 0 && fr.QuadPart <= tot.QuadPart && av.QuadPart <= tot.QuadPart) ? 1 : 0);
+        PROBE_END();
+
+        WCHAR miss_d[MAX_PATH];
+        swprintf(miss_d, MAX_PATH, L"%ls\\__NoDirP8__", fdir);
+        PROBE_BEGIN("p8.fs.disk.free_space_missing_3");
+            ULARGE_INTEGER av, tot, fr;
+            _ret = GetDiskFreeSpaceExW(miss_d, &av, &tot, &fr) ? 1u : 0u;
+        PROBE_END();
+
+        /* FindFirstFileExW */
+        WCHAR pat_md[MAX_PATH], pat_mf[MAX_PATH];
+        swprintf(pat_md, MAX_PATH, L"%ls\\__NoDirP8__\\*", fdir);
+        swprintf(pat_mf, MAX_PATH, L"%ls\\__NoFileP8__.txt", fdir);
+
+        PROBE_BEGIN("p8.fs.find.missing_dir_3");
+            WIN32_FIND_DATAW fd;
+            HANDLE h = FindFirstFileExW(pat_md, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, 0);
+            _ret = (h != INVALID_HANDLE_VALUE) ? 1u : 0u;
+            if (h != INVALID_HANDLE_VALUE) FindClose(h);
+        PROBE_END();
+
+        PROBE_BEGIN("p8.fs.find.missing_file_2");
+            WIN32_FIND_DATAW fd;
+            HANDLE h = FindFirstFileExW(pat_mf, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, 0);
+            _ret = (h != INVALID_HANDLE_VALUE) ? 1u : 0u;
+            if (h != INVALID_HANDLE_VALUE) FindClose(h);
+        PROBE_END();
+
+        PROBE_BEGIN("p8.fs.find.existing_basic");
+            WIN32_FIND_DATAW fd; memset(&fd, 0, sizeof(fd));
+            HANDLE h = FindFirstFileExW(f_ext, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, 0);
+            int ok = (h != INVALID_HANDLE_VALUE && fd.nFileSizeLow == 5 && fd.cAlternateFileName[0] == 0) ? 1 : 0;
+            if (h != INVALID_HANDLE_VALUE) FindClose(h);
+            _ret = (uint32_t)ok;
+        PROBE_END();
+
+        PROBE_BEGIN("p8.fs.find.bad_info_level");
+            WIN32_FIND_DATAW fd;
+            HANDLE h = FindFirstFileExW(f_ext, (FINDEX_INFO_LEVELS)99, &fd, FindExSearchNameMatch, NULL, 0);
+            _ret = (h != INVALID_HANDLE_VALUE) ? 1u : 0u;
+            if (h != INVALID_HANDLE_VALUE) FindClose(h);
+        PROBE_END();
+
+        PROBE_BEGIN("p8.fs.find.bad_search_op");
+            WIN32_FIND_DATAW fd;
+            HANDLE h = FindFirstFileExW(f_ext, FindExInfoStandard, &fd, (FINDEX_SEARCH_OPS)99, NULL, 0);
+            _ret = (h != INVALID_HANDLE_VALUE) ? 1u : 0u;
+            if (h != INVALID_HANDLE_VALUE) FindClose(h);
+        PROBE_END();
+
+        /* CreateDirectoryW / RemoveDirectoryW */
+        {
+            WCHAR d1[MAX_PATH], d_sub[MAX_PATH], d_mp[MAX_PATH], d_miss[MAX_PATH];
+            swprintf(d1,     MAX_PATH, L"%ls\\dir1", fdir);
+            swprintf(d_sub,  MAX_PATH, L"%ls\\dir1\\child", fdir);
+            swprintf(d_mp,   MAX_PATH, L"%ls\\__NoParentP8__\\x", fdir);
+            swprintf(d_miss, MAX_PATH, L"%ls\\__NoDirRemP8__", fdir);
+
+            PROBE_BEGIN("p8.fs.dir.create_ok");
+                _ret = CreateDirectoryW(d1, NULL) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.fs.dir.create_exists_183");
+                _ret = CreateDirectoryW(d1, NULL) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.fs.dir.create_missing_parent_3");
+                _ret = CreateDirectoryW(d_mp, NULL) ? 1u : 0u;
+            PROBE_END();
+
+            CreateDirectoryW(d_sub, NULL);
+            PROBE_BEGIN("p8.fs.dir.remove_nonempty_145");
+                _ret = RemoveDirectoryW(d1) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.fs.dir.remove_missing_2");
+                _ret = RemoveDirectoryW(d_miss) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.fs.dir.remove_file_267");
+                _ret = RemoveDirectoryW(f_ext) ? 1u : 0u;
+            PROBE_END();
+
+            RemoveDirectoryW(d_sub);
+            RemoveDirectoryW(d1);
+        }
+
+        /* MoveFileExW & CopyFileW */
+        {
+            WCHAR m1[MAX_PATH], m2[MAX_PATH], m3[MAX_PATH], m_miss[MAX_PATH], m_baddst[MAX_PATH];
+            swprintf(m1,       MAX_PATH, L"%ls\\mv1.txt", fdir);
+            swprintf(m2,       MAX_PATH, L"%ls\\mv2.txt", fdir);
+            swprintf(m3,       MAX_PATH, L"%ls\\mv3.txt", fdir);
+            swprintf(m_miss,   MAX_PATH, L"%ls\\mv_no.txt", fdir);
+            swprintf(m_baddst, MAX_PATH, L"%ls\\__NoMvDir__\\x.txt", fdir);
+            p8_write_small_file(m1, "mvdata", 6);
+            p8_write_small_file(m3, "olddst", 6);
+
+            PROBE_BEGIN("p8.fs.move.new_ok");
+                _ret = MoveFileExW(m1, m2, 0) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.fs.move.exists_noreplace_183");
+                _ret = MoveFileExW(m2, m3, 0) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.fs.move.exists_replace_ok");
+                _ret = MoveFileExW(m2, m3, MOVEFILE_REPLACE_EXISTING) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.fs.move.missing_src_2");
+                _ret = MoveFileExW(m_miss, m2, 0) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.fs.move.missing_dst_dir_3");
+                _ret = MoveFileExW(m3, m_baddst, 0) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.fs.copy.new_ok");
+                _ret = CopyFileW(m3, m2, TRUE) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.fs.copy.fail_if_exists_80");
+                _ret = CopyFileW(m3, m2, TRUE) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.fs.copy.overwrite_ok");
+                _ret = CopyFileW(m3, m2, FALSE) ? 1u : 0u;
+            PROBE_END();
+
+            PROBE_BEGIN("p8.fs.copy.missing_src_2");
+                _ret = CopyFileW(m_miss, m1, FALSE) ? 1u : 0u;
+            PROBE_END();
+
+            DeleteFileW(m1); DeleteFileW(m2); DeleteFileW(m3);
+        }
+
+        /* SetFilePointerEx */
+        {
+            HANDLE hs = CreateFileW(f_ext, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hs != INVALID_HANDLE_VALUE) {
+                PROBE_BEGIN("p8.fs.seek.begin_2");
+                    LARGE_INTEGER mv, np; mv.QuadPart = 2; np.QuadPart = -1;
+                    BOOL ok = SetFilePointerEx(hs, mv, &np, FILE_BEGIN);
+                    _ret = ok ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "pos=%lld", (long long)np.QuadPart);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.fs.seek.current_plus_2");
+                    LARGE_INTEGER mv, np; mv.QuadPart = 2; np.QuadPart = -1;
+                    BOOL ok = SetFilePointerEx(hs, mv, &np, FILE_CURRENT);
+                    _ret = ok ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "pos=%lld", (long long)np.QuadPart);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.fs.seek.end_minus_1");
+                    LARGE_INTEGER mv, np; mv.QuadPart = -1; np.QuadPart = -1;
+                    BOOL ok = SetFilePointerEx(hs, mv, &np, FILE_END);
+                    _ret = ok ? 1u : 0u;
+                    snprintf(_extra, sizeof(_extra), "pos=%lld", (long long)np.QuadPart);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.fs.seek.negative_before_0_131");
+                    LARGE_INTEGER mv, np; mv.QuadPart = -10; np.QuadPart = -1;
+                    _ret = SetFilePointerEx(hs, mv, &np, FILE_BEGIN) ? 1u : 0u;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.fs.seek.bad_method_87");
+                    LARGE_INTEGER mv, np; mv.QuadPart = 0; np.QuadPart = -1;
+                    _ret = SetFilePointerEx(hs, mv, &np, 99) ? 1u : 0u;
+                PROBE_END();
+
+                CloseHandle(hs);
+            }
+            PROBE_BEGIN("p8.fs.seek.bogus_handle");
+                LARGE_INTEGER mv, np; mv.QuadPart = 0;
+                _ret = SetFilePointerEx(g_bogus_h, mv, &np, FILE_BEGIN) ? 1u : 0u;
+            PROBE_END();
+        }
+
+        DeleteFileW(f_ext);
+    }
+    RemoveDirectoryW(fdir);
+
+    /* ---- G. Registry Deep Semantics ---- */
+    {
+        typedef LSTATUS (WINAPI *fn_RegDeleteTreeW)(HKEY, LPCWSTR);
+        typedef LSTATUS (WINAPI *fn_RegGetValueW)(HKEY, LPCWSTR, LPCWSTR, DWORD, LPDWORD, PVOID, LPDWORD);
+        typedef LSTATUS (WINAPI *fn_RegDeleteKeyExW)(HKEY, LPCWSTR, REGSAM, DWORD);
+        typedef NTSTATUS (NTAPI *fn_NtQueryKey)(HANDLE, ULONG, PVOID, ULONG, PULONG);
+        typedef NTSTATUS (NTAPI *fn_NtEnumKey)(HANDLE, ULONG, ULONG, PVOID, ULONG, PULONG);
+        typedef NTSTATUS (NTAPI *fn_NtEnumValKey)(HANDLE, ULONG, ULONG, PVOID, ULONG, PULONG);
+
+        fn_RegDeleteTreeW  pDelTree = (fn_RegDeleteTreeW)gpa("advapi32.dll", "RegDeleteTreeW");
+        fn_RegGetValueW    pGetVal  = (fn_RegGetValueW)gpa("advapi32.dll", "RegGetValueW");
+        fn_RegDeleteKeyExW pDelEx   = (fn_RegDeleteKeyExW)gpa("advapi32.dll", "RegDeleteKeyExW");
+        fn_NtQueryKey      pNtQK    = (fn_NtQueryKey)gpa("ntdll.dll", "NtQueryKey");
+        fn_NtEnumKey       pNtEK    = (fn_NtEnumKey)gpa("ntdll.dll", "NtEnumerateKey");
+        fn_NtEnumValKey    pNtEVK   = (fn_NtEnumValKey)gpa("ntdll.dll", "NtEnumerateValueKey");
+
+        WCHAR base_sub[128];
+        swprintf(base_sub, 128, L"Software\\TitaniaOracleP8_%lu", (unsigned long)pid);
+        if (pDelTree) pDelTree(HKEY_CURRENT_USER, base_sub);
+
+        HKEY volatile hBase = NULL;
+        PROBE_BEGIN("p8.reg.create.disp_new");
+            DWORD disp = 0;
+            LSTATUS st = RegCreateKeyExW(HKEY_CURRENT_USER, base_sub, 0, NULL, 0, KEY_ALL_ACCESS, NULL, (PHKEY)&hBase, &disp);
+            _ret = (uint32_t)st;
+            snprintf(_extra, sizeof(_extra), "disp=%lu", (unsigned long)disp);
+        PROBE_END();
+
+        PROBE_BEGIN("p8.reg.create.disp_existing");
+            HKEY hk = NULL; DWORD disp = 0;
+            LSTATUS st = RegCreateKeyExW(HKEY_CURRENT_USER, base_sub, 0, NULL, 0, KEY_ALL_ACCESS, NULL, &hk, &disp);
+            if (hk) RegCloseKey(hk);
+            _ret = (uint32_t)st;
+            snprintf(_extra, sizeof(_extra), "disp=%lu", (unsigned long)disp);
+        PROBE_END();
+
+        if (hBase) {
+            /* REG_OPTION_VOLATILE */
+            HKEY volatile hVol = NULL;
+            PROBE_BEGIN("p8.reg.volatile.create_parent");
+                DWORD disp = 0;
+                LSTATUS st = RegCreateKeyExW(hBase, L"VolParent", 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, (PHKEY)&hVol, &disp);
+                _ret = (uint32_t)st;
+                snprintf(_extra, sizeof(_extra), "disp=%lu", (unsigned long)disp);
+            PROBE_END();
+
+            if (hVol) {
+                PROBE_BEGIN("p8.reg.volatile.nonvol_child_1021");
+                    HKEY hc = NULL; DWORD disp = 0;
+                    LSTATUS st = RegCreateKeyExW(hVol, L"BadChild", 0, NULL, REG_OPTION_NON_VOLATILE, KEY_ALL_ACCESS, NULL, &hc, &disp);
+                    if (hc) RegCloseKey(hc);
+                    _ret = (uint32_t)st;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.reg.volatile.vol_child_ok");
+                    HKEY hc = NULL; DWORD disp = 0;
+                    LSTATUS st = RegCreateKeyExW(hVol, L"GoodChild", 0, NULL, REG_OPTION_VOLATILE, KEY_ALL_ACCESS, NULL, &hc, &disp);
+                    if (hc) RegCloseKey(hc);
+                    _ret = (uint32_t)st;
+                    snprintf(_extra, sizeof(_extra), "disp=%lu", (unsigned long)disp);
+                PROBE_END();
+
+                RegCloseKey(hVol);
+            }
+
+            /* RegDeleteKeyExW non-empty (5) vs RegDeleteTreeW (0) */
+            {
+                HKEY hDelP = NULL, hDelC = NULL;
+                RegCreateKeyExW(hBase, L"DelParent", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &hDelP, NULL);
+                if (hDelP) {
+                    RegCreateKeyExW(hDelP, L"DelChild", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &hDelC, NULL);
+                    if (hDelC) RegCloseKey(hDelC);
+                    RegCloseKey(hDelP);
+                }
+
+                if (pDelEx) {
+                    PROBE_BEGIN("p8.reg.delkeyex.nonempty_5");
+                        _ret = (uint32_t)pDelEx(hBase, L"DelParent", 0, 0);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.delkeyex.missing_2");
+                        _ret = (uint32_t)pDelEx(hBase, L"NoSuchKeyP8", 0, 0);
+                    PROBE_END();
+                }
+
+                if (pDelTree) {
+                    PROBE_BEGIN("p8.reg.deltree.nonempty_ok");
+                        LSTATUS st = pDelTree(hBase, L"DelParent");
+                        HKEY chk = NULL;
+                        LSTATUS st2 = RegOpenKeyExW(hBase, L"DelParent", 0, KEY_READ, &chk);
+                        if (chk) RegCloseKey(chk);
+                        _ret = (uint32_t)st;
+                        snprintf(_extra, sizeof(_extra), "after=%ld", (long)st2);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.deltree.missing_2");
+                        _ret = (uint32_t)pDelTree(hBase, L"NoSuchKeyP8");
+                    PROBE_END();
+                }
+
+                HKEY hLeaf = NULL;
+                RegCreateKeyExW(hBase, L"LeafKey", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &hLeaf, NULL);
+                if (hLeaf) RegCloseKey(hLeaf);
+                if (pDelEx) {
+                    PROBE_BEGIN("p8.reg.delkeyex.leaf_ok");
+                        _ret = (uint32_t)pDelEx(hBase, L"LeafKey", 0, 0);
+                    PROBE_END();
+                }
+            }
+
+            /* Values for RegGetValueW & RegQueryValueExW */
+            {
+                const WCHAR sz_v[] = L"hello";
+                const WCHAR exp_v[] = L"%SystemRoot%\\x";
+                DWORD dw_v = 0x12345678u;
+                const WCHAR msz_v[] = L"one\0two\0";
+                const BYTE bin_v[4] = { 1, 2, 3, 4 };
+                RegSetValueExW(hBase, L"v_sz",  0, REG_SZ,        (const BYTE *)sz_v,  sizeof(sz_v));
+                RegSetValueExW(hBase, L"v_exp", 0, REG_EXPAND_SZ, (const BYTE *)exp_v, sizeof(exp_v));
+                RegSetValueExW(hBase, L"v_dw",  0, REG_DWORD,     (const BYTE *)&dw_v, sizeof(dw_v));
+                RegSetValueExW(hBase, L"v_msz", 0, REG_MULTI_SZ,  (const BYTE *)msz_v, sizeof(msz_v));
+                RegSetValueExW(hBase, L"v_bin", 0, REG_BINARY,    bin_v,               sizeof(bin_v));
+
+                if (pGetVal) {
+                    PROBE_BEGIN("p8.reg.getval.sz_ok");
+                        WCHAR b[32]; DWORD ty = 0, cb = sizeof(b);
+                        LSTATUS st = pGetVal(hBase, NULL, L"v_sz", 0x00000002u /*RRF_RT_REG_SZ*/, &ty, b, &cb);
+                        _ret = (uint32_t)st;
+                        snprintf(_extra, sizeof(_extra), "ty=%lu cb=%lu eq=%d", (unsigned long)ty, (unsigned long)cb, wcscmp(b, L"hello") == 0 ? 1 : 0);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.getval.sz_as_dword_1630");
+                        DWORD out = 0, cb = sizeof(out);
+                        _ret = (uint32_t)pGetVal(hBase, NULL, L"v_sz", 0x00000010u /*RRF_RT_REG_DWORD*/, NULL, &out, &cb);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.getval.dword_ok");
+                        DWORD out = 0, ty = 0, cb = sizeof(out);
+                        LSTATUS st = pGetVal(hBase, NULL, L"v_dw", 0x00000010u, &ty, &out, &cb);
+                        _ret = (uint32_t)st;
+                        snprintf(_extra, sizeof(_extra), "ty=%lu v=0x%lx", (unsigned long)ty, (unsigned long)out);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.getval.dword_as_sz_1630");
+                        WCHAR b[32]; DWORD cb = sizeof(b);
+                        _ret = (uint32_t)pGetVal(hBase, NULL, L"v_dw", 0x00000002u, NULL, b, &cb);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.getval.expand_auto");
+                        WCHAR b[260]; DWORD ty = 0, cb = sizeof(b); b[0] = 0;
+                        LSTATUS st = pGetVal(hBase, NULL, L"v_exp", 0x00000002u /*RRF_RT_REG_SZ*/, &ty, b, &cb);
+                        _ret = (uint32_t)st;
+                        snprintf(_extra, sizeof(_extra), "ty=%lu exp=%d", (unsigned long)ty, (b[0] != 0 && b[0] != L'%') ? 1 : 0);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.getval.expand_noexpand");
+                        WCHAR b[260]; DWORD ty = 0, cb = sizeof(b); b[0] = 0;
+                        LSTATUS st = pGetVal(hBase, NULL, L"v_exp", 0x00000004u | 0x10000000u /*RRF_RT_REG_EXPAND_SZ|RRF_NOEXPAND*/, &ty, b, &cb);
+                        _ret = (uint32_t)st;
+                        snprintf(_extra, sizeof(_extra), "ty=%lu raw=%d", (unsigned long)ty, wcscmp(b, exp_v) == 0 ? 1 : 0);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.getval.expand_without_noexpand_87");
+                        WCHAR b[260]; DWORD cb = sizeof(b);
+                        _ret = (uint32_t)pGetVal(hBase, NULL, L"v_exp", 0x00000004u /*RRF_RT_REG_EXPAND_SZ*/, NULL, b, &cb);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.getval.multi_sz_ok");
+                        WCHAR b[32]; DWORD ty = 0, cb = sizeof(b);
+                        LSTATUS st = pGetVal(hBase, NULL, L"v_msz", 0x00000020u /*RRF_RT_REG_MULTI_SZ*/, &ty, b, &cb);
+                        _ret = (uint32_t)st;
+                        snprintf(_extra, sizeof(_extra), "ty=%lu cb=%lu eq=%d",
+                                 (unsigned long)ty, (unsigned long)cb, memcmp(b, msz_v, sizeof(msz_v)) == 0 ? 1 : 0);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.getval.binary_ok");
+                        BYTE b[16]; DWORD ty = 0, cb = sizeof(b);
+                        LSTATUS st = pGetVal(hBase, NULL, L"v_bin", 0x00000008u /*RRF_RT_REG_BINARY*/, &ty, b, &cb);
+                        _ret = (uint32_t)st;
+                        snprintf(_extra, sizeof(_extra), "ty=%lu cb=%lu eq=%d",
+                                 (unsigned long)ty, (unsigned long)cb, memcmp(b, bin_v, 4) == 0 ? 1 : 0);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.getval.small_buf_zeroonfail");
+                        BYTE b[4] = { 0xAA, 0xBB, 0xCC, 0xDD };
+                        DWORD cb = 4;
+                        LSTATUS st = pGetVal(hBase, NULL, L"v_sz", 0x00000002u | 0x20000000u /*RRF_ZEROONFAILURE*/, NULL, b, &cb);
+                        int z = (b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0) ? 1 : 0;
+                        _ret = (uint32_t)st;
+                        snprintf(_extra, sizeof(_extra), "cb=%lu z=%d", (unsigned long)cb, z);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.getval.missing_2");
+                        WCHAR b[16]; DWORD cb = sizeof(b);
+                        _ret = (uint32_t)pGetVal(hBase, NULL, L"v_missing", 0x0000FFFFu, NULL, b, &cb);
+                    PROBE_END();
+                }
+
+                /* RegQueryValueExW small-buffer exact lpcbData */
+                PROBE_BEGIN("p8.reg.qve.sz_cb0_234");
+                    BYTE b[4]; DWORD ty = 0, cb = 0;
+                    LSTATUS st = RegQueryValueExW(hBase, L"v_sz", NULL, &ty, b, &cb);
+                    _ret = (uint32_t)st;
+                    snprintf(_extra, sizeof(_extra), "ty=%lu cb=%lu", (unsigned long)ty, (unsigned long)cb);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.reg.qve.sz_cb4_234");
+                    BYTE b[4]; DWORD ty = 0, cb = 4;
+                    LSTATUS st = RegQueryValueExW(hBase, L"v_sz", NULL, &ty, b, &cb);
+                    _ret = (uint32_t)st;
+                    snprintf(_extra, sizeof(_extra), "ty=%lu cb=%lu", (unsigned long)ty, (unsigned long)cb);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.reg.qve.sz_null_data_0");
+                    DWORD ty = 0, cb = 0;
+                    LSTATUS st = RegQueryValueExW(hBase, L"v_sz", NULL, &ty, NULL, &cb);
+                    _ret = (uint32_t)st;
+                    snprintf(_extra, sizeof(_extra), "ty=%lu cb=%lu", (unsigned long)ty, (unsigned long)cb);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.reg.qve.dw_cb2_234");
+                    BYTE b[2]; DWORD ty = 0, cb = 2;
+                    LSTATUS st = RegQueryValueExW(hBase, L"v_dw", NULL, &ty, b, &cb);
+                    _ret = (uint32_t)st;
+                    snprintf(_extra, sizeof(_extra), "ty=%lu cb=%lu", (unsigned long)ty, (unsigned long)cb);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.reg.qve.msz_cb4_234");
+                    BYTE b[4]; DWORD ty = 0, cb = 4;
+                    LSTATUS st = RegQueryValueExW(hBase, L"v_msz", NULL, &ty, b, &cb);
+                    _ret = (uint32_t)st;
+                    snprintf(_extra, sizeof(_extra), "ty=%lu cb=%lu", (unsigned long)ty, (unsigned long)cb);
+                PROBE_END();
+
+                PROBE_BEGIN("p8.reg.qve.missing_2");
+                    BYTE b[16]; DWORD cb = sizeof(b);
+                    _ret = (uint32_t)RegQueryValueExW(hBase, L"v_missing", NULL, NULL, b, &cb);
+                PROBE_END();
+            }
+
+            /* RegNotifyChangeKeyValue async event */
+            {
+                HKEY hNot = NULL;
+                RegCreateKeyExW(hBase, L"NotifyKey", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &hNot, NULL);
+                if (hNot) {
+                    PROBE_BEGIN("p8.reg.notify.async_null_event_87");
+                        _ret = (uint32_t)RegNotifyChangeKeyValue(hNot, FALSE, REG_NOTIFY_CHANGE_LAST_SET, NULL, TRUE);
+                    PROBE_END();
+
+                    HANDLE evN = CreateEventW(NULL, TRUE, FALSE, NULL);
+                    if (evN) {
+                        PROBE_BEGIN("p8.reg.notify.async_value_write");
+                            LSTATUS st = RegNotifyChangeKeyValue(hNot, FALSE, REG_NOTIFY_CHANGE_LAST_SET, evN, TRUE);
+                            DWORD w0 = WaitForSingleObject(evN, 0);
+                            DWORD v = 1;
+                            RegSetValueExW(hNot, L"n1", 0, REG_DWORD, (const BYTE *)&v, sizeof(v));
+                            DWORD w1 = WaitForSingleObject(evN, 2000);
+                            _ret = (uint32_t)st;
+                            snprintf(_extra, sizeof(_extra), "w0=%lu w1=%lu", (unsigned long)w0, (unsigned long)w1);
+                        PROBE_END();
+
+                        ResetEvent(evN);
+                        PROBE_BEGIN("p8.reg.notify.async_subkey_create");
+                            LSTATUS st = RegNotifyChangeKeyValue(hNot, FALSE, REG_NOTIFY_CHANGE_NAME, evN, TRUE);
+                            HKEY hSub = NULL;
+                            RegCreateKeyExW(hNot, L"SubN", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &hSub, NULL);
+                            if (hSub) RegCloseKey(hSub);
+                            DWORD w1 = WaitForSingleObject(evN, 2000);
+                            _ret = (uint32_t)st;
+                            snprintf(_extra, sizeof(_extra), "w1=%lu", (unsigned long)w1);
+                        PROBE_END();
+
+                        ResetEvent(evN);
+                        PROBE_BEGIN("p8.reg.notify.close_signals_event");
+                            LSTATUS st = RegNotifyChangeKeyValue(hNot, FALSE, REG_NOTIFY_CHANGE_LAST_SET, evN, TRUE);
+                            RegCloseKey(hNot);
+                            hNot = NULL;
+                            DWORD w1 = WaitForSingleObject(evN, 2000);
+                            _ret = (uint32_t)st;
+                            snprintf(_extra, sizeof(_extra), "w1=%lu", (unsigned long)w1);
+                        PROBE_END();
+
+                        CloseHandle(evN);
+                    }
+                    if (hNot) RegCloseKey(hNot);
+                }
+            }
+
+            /* KEY_WOW64_64KEY / KEY_WOW64_32KEY */
+            {
+                PROBE_BEGIN("p8.reg.wow64.hklm_64");
+                    HKEY hk = NULL;
+                    LSTATUS st = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software", 0, KEY_READ | KEY_WOW64_64KEY, &hk);
+                    if (hk) RegCloseKey(hk);
+                    _ret = (uint32_t)st;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.reg.wow64.hklm_32");
+                    HKEY hk = NULL;
+                    LSTATUS st = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software", 0, KEY_READ | KEY_WOW64_32KEY, &hk);
+                    if (hk) RegCloseKey(hk);
+                    _ret = (uint32_t)st;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.reg.wow64.hklm_both_87");
+                    HKEY hk = NULL;
+                    LSTATUS st = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Software", 0, KEY_READ | KEY_WOW64_64KEY | KEY_WOW64_32KEY, &hk);
+                    if (hk) RegCloseKey(hk);
+                    _ret = (uint32_t)st;
+                PROBE_END();
+
+                PROBE_BEGIN("p8.reg.wow64.hkcu_shared_64_to_32");
+                    WCHAR wp[160];
+                    swprintf(wp, 160, L"%ls\\WowShared", base_sub);
+                    HKEY h64 = NULL, h32 = NULL;
+                    LSTATUS s1 = RegCreateKeyExW(HKEY_CURRENT_USER, wp, 0, NULL, 0, KEY_ALL_ACCESS | KEY_WOW64_64KEY, NULL, &h64, NULL);
+                    LSTATUS s2 = RegOpenKeyExW(HKEY_CURRENT_USER, wp, 0, KEY_READ | KEY_WOW64_32KEY, &h32);
+                    if (h32) RegCloseKey(h32);
+                    if (h64) RegCloseKey(h64);
+                    _ret = (uint32_t)(s1 == 0 ? s2 : s1);
+                PROBE_END();
+            }
+
+            /* NtQueryKey / NtEnumerateKey / NtEnumerateValueKey exact status & ResultLength */
+            if (pNtQK && pNtEK && pNtEVK) {
+                HKEY hFix = NULL, hSubA = NULL;
+                RegCreateKeyExW(hBase, L"FixedKey", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &hFix, NULL);
+                if (hFix) {
+                    RegCreateKeyExW(hFix, L"SubA", 0, NULL, 0, KEY_ALL_ACCESS, NULL, &hSubA, NULL);
+                    if (hSubA) RegCloseKey(hSubA);
+                    DWORD v = 0x42u;
+                    RegSetValueExW(hFix, L"ValA", 0, REG_DWORD, (const BYTE *)&v, sizeof(v));
+
+                    unsigned char nb[512];
+                    ULONG rl = 0;
+
+                    /* NtQueryKey */
+                    PROBE_BEGIN("p8.reg.ntqk.basic_len0");
+                        rl = 0;
+                        _ret = (uint32_t)pNtQK((HANDLE)hFix, 0, nb, 0, &rl);
+                        snprintf(_extra, sizeof(_extra), "rl=%lu", (unsigned long)rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntqk.basic_len16");
+                        rl = 0;
+                        _ret = (uint32_t)pNtQK((HANDLE)hFix, 0, nb, 16, &rl);
+                        snprintf(_extra, sizeof(_extra), "rl=%lu", (unsigned long)rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntqk.basic_full");
+                        rl = 0;
+                        _ret = (uint32_t)pNtQK((HANDLE)hFix, 0, nb, sizeof(nb), &rl);
+                        snprintf(_extra, sizeof(_extra), "rl=%lu", (unsigned long)rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntqk.node_len0");
+                        rl = 0;
+                        _ret = (uint32_t)pNtQK((HANDLE)hFix, 1, nb, 0, &rl);
+                        snprintf(_extra, sizeof(_extra), "rl=%lu", (unsigned long)rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntqk.node_len24");
+                        rl = 0;
+                        _ret = (uint32_t)pNtQK((HANDLE)hFix, 1, nb, 24, &rl);
+                        snprintf(_extra, sizeof(_extra), "rl=%lu", (unsigned long)rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntqk.node_full");
+                        rl = 0;
+                        _ret = (uint32_t)pNtQK((HANDLE)hFix, 1, nb, sizeof(nb), &rl);
+                        snprintf(_extra, sizeof(_extra), "rl=%lu", (unsigned long)rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntqk.full_len0");
+                        rl = 0;
+                        _ret = (uint32_t)pNtQK((HANDLE)hFix, 2, nb, 0, &rl);
+                        snprintf(_extra, sizeof(_extra), "rl=%lu", (unsigned long)rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntqk.full_ok");
+                        rl = 0; memset(nb, 0, sizeof(nb));
+                        NTSTATUS st = pNtQK((HANDLE)hFix, 2, nb, sizeof(nb), &rl);
+                        ULONG sub_k = 0, vals = 0;
+                        memcpy(&sub_k, nb + 20, 4);
+                        memcpy(&vals, nb + 32, 4);
+                        _ret = (uint32_t)st;
+                        snprintf(_extra, sizeof(_extra), "rl=%lu sk=%lu vc=%lu", (unsigned long)rl, (unsigned long)sub_k, (unsigned long)vals);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntqk.name_len0");
+                        rl = 0;
+                        _ret = (uint32_t)pNtQK((HANDLE)hFix, 3, nb, 0, &rl);
+                        snprintf(_extra, sizeof(_extra), "gt4=%d", rl > 4 ? 1 : 0);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntqk.name_len8");
+                        rl = 0;
+                        _ret = (uint32_t)pNtQK((HANDLE)hFix, 3, nb, 8, &rl);
+                        snprintf(_extra, sizeof(_extra), "gt8=%d", rl > 8 ? 1 : 0);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntqk.name_full");
+                        rl = 0;
+                        _ret = (uint32_t)pNtQK((HANDLE)hFix, 3, nb, sizeof(nb), &rl);
+                        snprintf(_extra, sizeof(_extra), "gt16=%d", rl > 16 ? 1 : 0);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntqk.bad_class");
+                        rl = 0;
+                        _ret = (uint32_t)pNtQK((HANDLE)hFix, 99, nb, sizeof(nb), &rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntqk.bogus_handle");
+                        rl = 0;
+                        _ret = (uint32_t)pNtQK(g_bogus_h, 0, nb, sizeof(nb), &rl);
+                    PROBE_END();
+
+                    /* NtEnumerateKey */
+                    PROBE_BEGIN("p8.reg.ntek.basic_len0");
+                        rl = 0;
+                        _ret = (uint32_t)pNtEK((HANDLE)hFix, 0, 0, nb, 0, &rl);
+                        snprintf(_extra, sizeof(_extra), "rl=%lu", (unsigned long)rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntek.basic_len16");
+                        rl = 0;
+                        _ret = (uint32_t)pNtEK((HANDLE)hFix, 0, 0, nb, 16, &rl);
+                        snprintf(_extra, sizeof(_extra), "rl=%lu", (unsigned long)rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntek.basic_full");
+                        rl = 0;
+                        _ret = (uint32_t)pNtEK((HANDLE)hFix, 0, 0, nb, sizeof(nb), &rl);
+                        snprintf(_extra, sizeof(_extra), "rl=%lu", (unsigned long)rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntek.node_full");
+                        rl = 0;
+                        _ret = (uint32_t)pNtEK((HANDLE)hFix, 0, 1, nb, sizeof(nb), &rl);
+                        snprintf(_extra, sizeof(_extra), "rl=%lu", (unsigned long)rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntek.full_ok");
+                        rl = 0;
+                        _ret = (uint32_t)pNtEK((HANDLE)hFix, 0, 2, nb, sizeof(nb), &rl);
+                        snprintf(_extra, sizeof(_extra), "rl=%lu", (unsigned long)rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntek.idx1_nomore");
+                        rl = 0;
+                        _ret = (uint32_t)pNtEK((HANDLE)hFix, 1, 0, nb, sizeof(nb), &rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntek.bad_class");
+                        rl = 0;
+                        _ret = (uint32_t)pNtEK((HANDLE)hFix, 0, 99, nb, sizeof(nb), &rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntek.bogus_handle");
+                        rl = 0;
+                        _ret = (uint32_t)pNtEK(g_bogus_h, 0, 0, nb, sizeof(nb), &rl);
+                    PROBE_END();
+
+                    /* NtEnumerateValueKey */
+                    PROBE_BEGIN("p8.reg.ntevk.basic_len0");
+                        rl = 0;
+                        _ret = (uint32_t)pNtEVK((HANDLE)hFix, 0, 0, nb, 0, &rl);
+                        snprintf(_extra, sizeof(_extra), "rl=%lu", (unsigned long)rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntevk.basic_len12");
+                        rl = 0;
+                        _ret = (uint32_t)pNtEVK((HANDLE)hFix, 0, 0, nb, 12, &rl);
+                        snprintf(_extra, sizeof(_extra), "rl=%lu", (unsigned long)rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntevk.basic_full");
+                        rl = 0;
+                        _ret = (uint32_t)pNtEVK((HANDLE)hFix, 0, 0, nb, sizeof(nb), &rl);
+                        snprintf(_extra, sizeof(_extra), "rl=%lu", (unsigned long)rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntevk.full_len0");
+                        rl = 0;
+                        _ret = (uint32_t)pNtEVK((HANDLE)hFix, 0, 1, nb, 0, &rl);
+                        snprintf(_extra, sizeof(_extra), "rl=%lu", (unsigned long)rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntevk.full_len20");
+                        rl = 0;
+                        _ret = (uint32_t)pNtEVK((HANDLE)hFix, 0, 1, nb, 20, &rl);
+                        snprintf(_extra, sizeof(_extra), "rl=%lu", (unsigned long)rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntevk.full_ok");
+                        rl = 0;
+                        _ret = (uint32_t)pNtEVK((HANDLE)hFix, 0, 1, nb, sizeof(nb), &rl);
+                        snprintf(_extra, sizeof(_extra), "rl=%lu", (unsigned long)rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntevk.partial_len0");
+                        rl = 0;
+                        _ret = (uint32_t)pNtEVK((HANDLE)hFix, 0, 2, nb, 0, &rl);
+                        snprintf(_extra, sizeof(_extra), "rl=%lu", (unsigned long)rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntevk.partial_len12");
+                        rl = 0;
+                        _ret = (uint32_t)pNtEVK((HANDLE)hFix, 0, 2, nb, 12, &rl);
+                        snprintf(_extra, sizeof(_extra), "rl=%lu", (unsigned long)rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntevk.partial_full");
+                        rl = 0;
+                        _ret = (uint32_t)pNtEVK((HANDLE)hFix, 0, 2, nb, sizeof(nb), &rl);
+                        snprintf(_extra, sizeof(_extra), "rl=%lu", (unsigned long)rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntevk.idx1_nomore");
+                        rl = 0;
+                        _ret = (uint32_t)pNtEVK((HANDLE)hFix, 1, 0, nb, sizeof(nb), &rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntevk.bad_class");
+                        rl = 0;
+                        _ret = (uint32_t)pNtEVK((HANDLE)hFix, 0, 99, nb, sizeof(nb), &rl);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.ntevk.bogus_handle");
+                        rl = 0;
+                        _ret = (uint32_t)pNtEVK(g_bogus_h, 0, 0, nb, sizeof(nb), &rl);
+                    PROBE_END();
+
+                    /* Win32 RegQueryInfoKeyW / RegEnumKeyExW / RegEnumValueW on FixedKey */
+                    PROBE_BEGIN("p8.reg.qinfo.fixedkey");
+                        DWORD sk = 0, msk = 0, vc = 0, mvn = 0, mvd = 0;
+                        LSTATUS st = RegQueryInfoKeyW(hFix, NULL, NULL, NULL, &sk, &msk, NULL, &vc, &mvn, &mvd, NULL, NULL);
+                        _ret = (uint32_t)st;
+                        snprintf(_extra, sizeof(_extra), "sk=%lu msk=%lu vc=%lu mvn=%lu mvd=%lu",
+                                 (unsigned long)sk, (unsigned long)msk, (unsigned long)vc,
+                                 (unsigned long)mvn, (unsigned long)mvd);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.enumk.idx0_ok");
+                        WCHAR kn[32]; DWORD cch = 32;
+                        LSTATUS st = RegEnumKeyExW(hFix, 0, kn, &cch, NULL, NULL, NULL, NULL);
+                        _ret = (uint32_t)st;
+                        snprintf(_extra, sizeof(_extra), "cch=%lu eq=%d", (unsigned long)cch, wcscmp(kn, L"SubA") == 0 ? 1 : 0);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.enumk.idx0_small_buf_234");
+                        WCHAR kn[2]; DWORD cch = 2;
+                        _ret = (uint32_t)RegEnumKeyExW(hFix, 0, kn, &cch, NULL, NULL, NULL, NULL);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.enumk.idx1_259");
+                        WCHAR kn[32]; DWORD cch = 32;
+                        _ret = (uint32_t)RegEnumKeyExW(hFix, 1, kn, &cch, NULL, NULL, NULL, NULL);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.enumv.idx0_ok");
+                        WCHAR vn[32]; DWORD cch = 32, ty = 0, cb = 4, dv = 0;
+                        LSTATUS st = RegEnumValueW(hFix, 0, vn, &cch, NULL, &ty, (LPBYTE)&dv, &cb);
+                        _ret = (uint32_t)st;
+                        snprintf(_extra, sizeof(_extra), "cch=%lu ty=%lu dv=0x%lx eq=%d",
+                                 (unsigned long)cch, (unsigned long)ty, (unsigned long)dv,
+                                 wcscmp(vn, L"ValA") == 0 ? 1 : 0);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.enumv.idx0_small_data_234");
+                        WCHAR vn[32]; DWORD cch = 32, ty = 0, cb = 2; BYTE db[2];
+                        LSTATUS st = RegEnumValueW(hFix, 0, vn, &cch, NULL, &ty, db, &cb);
+                        _ret = (uint32_t)st;
+                        snprintf(_extra, sizeof(_extra), "cb=%lu", (unsigned long)cb);
+                    PROBE_END();
+
+                    PROBE_BEGIN("p8.reg.enumv.idx1_259");
+                        WCHAR vn[32]; DWORD cch = 32;
+                        _ret = (uint32_t)RegEnumValueW(hFix, 1, vn, &cch, NULL, NULL, NULL, NULL);
+                    PROBE_END();
+
+                    RegCloseKey(hFix);
+                }
+            }
+
+            RegCloseKey(hBase);
+        }
+
+        if (pDelTree) pDelTree(HKEY_CURRENT_USER, base_sub);
+    }
+}
+
 int main(int argc, char **argv)
 {
     int child_rc = p7_run_child_mode(argc, argv);
+    if (child_rc >= 0) return child_rc;
+    child_rc = p8_run_child_mode(argc, argv);
     if (child_rc >= 0) return child_rc;
 #ifndef _MSC_VER
     AddVectoredExceptionHandler(1, oracle_veh);
@@ -11340,6 +15337,9 @@ int main(int argc, char **argv)
     probe_pass7_vm_sections_exports();
     probe_pass7_sys_wmi_ns_ldr_net();
     probe_pass7_deep_extras();
+    probe_pass8_surface();
+    probe_pass8_proc_sync_sec();
+    probe_pass8_fs_reg();
 
     DeleteFileW(g_tmp_file);
     return 0;
