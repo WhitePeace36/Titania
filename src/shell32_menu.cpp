@@ -523,4 +523,66 @@ static WINAPI HRESULT tt_SHCreateDefaultContextMenu(const DEFCONTEXTMENU_ *d, co
     return make_menu(d->hwnd, d->pidlFolder, d->cidl, d->apidl, d->psf, nullptr, (IContextMenuCB_ *)d->pcmcb, *riid, out);
 }
 
-TT_EXPORTS("shell32", shell32_menu, TT_X(CDefFolderMenu_Create2), TT_X(SHCreateDefaultContextMenu))
+static WINAPI HRESULT tt_SHELL32_CDefFolderMenu_Create2Ex(const void *folder, HWND hwnd, UINT n, const void **pidls,
+    IShellFolder_s32 *psf, IContextMenuCB_ *cb, UINT, const HANDLE *, void **out)
+{
+    if (!out || !tt_shell::can_write(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    return make_menu(hwnd, folder, n, pidls, psf, nullptr, cb, IID_IContextMenu_, out);
+}
+static WINAPI UINT tt_SHELL32_CDefFolderMenu_MergeMenu(HINSTANCE hinst, UINT idMainMerge, UINT idPopupMerge, void *pqcm)
+{
+    (void)hinst; (void)idMainMerge; (void)idPopupMerge; (void)pqcm;
+    return 0;
+}
+static WINAPI HRESULT tt_SHELL32_CDrivesContextMenu_Create(HWND hwnd, IShellFolder_s32 *psf, const void *folder,
+    UINT n, const void **pidls, const GUID *riid, void **out)
+{
+    if (!out || !tt_shell::can_write(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    if (!riid || !tt_shell::can_read(riid, sizeof(GUID))) return E_INVALIDARG;
+    return make_menu(hwnd, folder, n, pidls, psf, nullptr, nullptr, *riid, out);
+}
+static WINAPI HRESULT tt_SHELL32_CLocationContextMenu_Create(HWND hwnd, IShellFolder_s32 *psf, const void *folder,
+    UINT n, const void **pidls, const GUID *riid, void **out)
+{
+    return tt_SHELL32_CDrivesContextMenu_Create(hwnd, psf, folder, n, pidls, riid, out);
+}
+static WINAPI HRESULT tt_SHELL32_CRecentDocsContextMenu_CreateInstance(tt::IUnknown *outer, const GUID *riid, void **out)
+{
+    if (!out || !tt_shell::can_write(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    if (outer) return (HRESULT)0x80040110u; /* CLASS_E_NOAGGREGATION */
+    if (!riid || !tt_shell::can_read(riid, sizeof(GUID))) return E_INVALIDARG;
+    return make_menu(nullptr, nullptr, 0, nullptr, nullptr, nullptr, nullptr, *riid, out);
+}
+static WINAPI HRESULT tt_SHELL32_CreateFileFolderContextMenu(HWND hwnd, IShellFolder_s32 *psf, const void *folder,
+    UINT n, const void **pidls, const GUID *riid, void **out)
+{
+    return tt_SHELL32_CDrivesContextMenu_Create(hwnd, psf, folder, n, pidls, riid, out);
+}
+static WINAPI HRESULT tt_SHELL32_SendToMenu_InvokeTargetedCommand(void *pCtxMenu, void *pSite, void *pDataObj, const WCHAR *pszVerb)
+{
+    (void)pSite; (void)pszVerb;
+    if (!pCtxMenu || !pDataObj) return E_INVALIDARG;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_SHELL32_SendToMenu_VerifyTargetedCommand(void *pCtxMenu, void *pDataObj, const WCHAR *pszVerb)
+{
+    (void)pszVerb;
+    if (!pCtxMenu || !pDataObj) return E_INVALIDARG;
+    return E_NOTIMPL;
+}
+
+TT_EXPORTS("shell32", shell32_menu,
+    TT_X(CDefFolderMenu_Create2), TT_X(SHCreateDefaultContextMenu),
+    { "SHELL32_CDefFolderMenu_Create2", (void *)tt_CDefFolderMenu_Create2 },
+    { "SHELL32_SHCreateDefaultContextMenu", (void *)tt_SHCreateDefaultContextMenu },
+    TT_X(SHELL32_CDefFolderMenu_Create2Ex),
+    TT_X(SHELL32_CDefFolderMenu_MergeMenu),
+    TT_X(SHELL32_CDrivesContextMenu_Create),
+    TT_X(SHELL32_CLocationContextMenu_Create),
+    TT_X(SHELL32_CRecentDocsContextMenu_CreateInstance),
+    TT_X(SHELL32_CreateFileFolderContextMenu),
+    TT_X(SHELL32_SendToMenu_InvokeTargetedCommand),
+    TT_X(SHELL32_SendToMenu_VerifyTargetedCommand))

@@ -2202,6 +2202,198 @@ static WINAPI BOOL tt_ShellExecuteEx(void *pExecInfo)
     return fn ? fn(pExecInfo) : FALSE;
 }
 
+/* ------------------------------------------------------------------ Win26100 PIDL / Property / Folder / StorageItem Exports (22) */
+
+static WINAPI HRESULT tt_SHBindToFolderIDListParentEx(IShellFolder_s32 *psfRoot, const void *pidl, void *pbc,
+    const GUID *riid, void **ppv, const void **ppidlLast)
+{
+    if (ppidlLast && tt_shell::can_write(ppidlLast, sizeof(*ppidlLast))) *ppidlLast = nullptr;
+    if (!ppv || !tt_shell::can_write(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_shell::can_read(riid, sizeof(GUID))) return E_INVALIDARG;
+    (void)pbc;
+    return tt_SHBindToFolderIDListParent(psfRoot, pidl, riid, ppv, ppidlLast);
+}
+
+static WINAPI HRESULT tt_SHGetPropertyStoreFromIDList(const void *pidl, DWORD flags, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_shell::can_write(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!pidl || !riid || !tt_shell::can_read(riid, sizeof(GUID))) return E_INVALIDARG;
+    WCHAR path[32768];
+    auto gp = TT_BUILTIN_FN("shell32", SHGetPathFromIDListW, BOOL, const void *, WCHAR *);
+    if (!gp || !gp(pidl, path)) return E_INVALIDARG;
+    return tt_SHGetPropertyStoreFromParsingName(path, nullptr, flags, riid, ppv);
+}
+
+static WINAPI HRESULT tt_SHGetTemporaryPropertyForItem(IShellItem_s32 *psi, const PROPERTYKEY *propkey, PROPVARIANT *ppropvar)
+{
+    if (!psi || !propkey || !ppropvar || !tt_shell::can_read(psi, sizeof(void *)) ||
+        !tt_shell::can_read(propkey, sizeof(PROPERTYKEY)) || !tt_shell::can_write(ppropvar, sizeof(PROPVARIANT)))
+        return E_INVALIDARG;
+    memset(ppropvar, 0, sizeof(*ppropvar));
+    WCHAR *p = nullptr;
+    HRESULT hr = psi->GetDisplayName(0x80058000 /* SIGDN_FILESYSPATH */, &p);
+    if (hr < 0 || !p) return hr < 0 ? hr : E_FAIL;
+    wstr path(p);
+    sh_free_mem(p);
+    IPropertyStore_s32 *ps = get_or_create_temp_prop_store(path, false);
+    if (!ps) return S_OK;
+    hr = ps->GetValue(propkey, ppropvar);
+    ps->Release();
+    return hr;
+}
+
+static WINAPI HRESULT tt_SHGetAttributesFromDataObject(IDataObject_s32 *pdo, DWORD dwAttributeMask,
+    DWORD *pdwAttributes, UINT *pcItems)
+{
+    if (pdwAttributes && tt_shell::can_write(pdwAttributes, sizeof(*pdwAttributes))) *pdwAttributes = 0;
+    if (pcItems && tt_shell::can_write(pcItems, sizeof(*pcItems))) *pcItems = 0;
+    if (!pdo || !tt_shell::can_read(pdo, sizeof(void *))) return E_INVALIDARG;
+    IShellItemArray_s32 *arr = nullptr;
+    HRESULT hr = tt_SHCreateShellItemArrayFromDataObject(pdo, &IID_IShellItemArray_s32, (void **)&arr);
+    if (hr < 0 || !arr) return hr < 0 ? hr : E_FAIL;
+    DWORD cnt = 0;
+    arr->GetCount(&cnt);
+    if (pcItems && tt_shell::can_write(pcItems, sizeof(*pcItems))) *pcItems = cnt;
+    if (pdwAttributes && tt_shell::can_write(pdwAttributes, sizeof(*pdwAttributes))) {
+        DWORD attrs = 0;
+        arr->GetAttributes(1 /* SIATTRIBFLAGS_AND */, dwAttributeMask, &attrs);
+        *pdwAttributes = attrs;
+    }
+    arr->Release();
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_SHSetFolderPathW(int csidl, HANDLE hToken, DWORD dwFlags, const WCHAR *pszPath)
+{
+    (void)csidl; (void)hToken; (void)dwFlags;
+    if (!pszPath || !tt_shell::can_read(pszPath, sizeof(WCHAR))) return E_INVALIDARG;
+    return (HRESULT)0x80070005u; /* E_ACCESSDENIED */
+}
+static WINAPI HRESULT tt_SHSetFolderPathA(int csidl, HANDLE hToken, DWORD dwFlags, const char *pszPath)
+{
+    (void)csidl; (void)hToken; (void)dwFlags;
+    if (!pszPath || !tt_shell::can_read(pszPath, 1)) return E_INVALIDARG;
+    return (HRESULT)0x80070005u; /* E_ACCESSDENIED */
+}
+static WINAPI HRESULT tt_SHSetKnownFolderPath(const GUID *rfid, DWORD dwFlags, HANDLE hToken, const WCHAR *pszPath)
+{
+    (void)dwFlags; (void)hToken;
+    if (!rfid || !tt_shell::can_read(rfid, sizeof(GUID)) || !pszPath || !tt_shell::can_read(pszPath, sizeof(WCHAR)))
+        return E_INVALIDARG;
+    return (HRESULT)0x80070005u; /* E_ACCESSDENIED */
+}
+
+static WINAPI HRESULT tt_SHAddDefaultPropertiesByExt(const WCHAR *pszExt, IPropertyStore_s32 *pPropStore)
+{
+    if (!pszExt || !tt_shell::can_read(pszExt, sizeof(WCHAR)) || !pPropStore) return E_INVALIDARG;
+    return S_OK;
+}
+static WINAPI HRESULT tt_SHCreateDefaultPropertiesOp(IShellItem_s32 *psi, void **ppFileOp)
+{
+    if (!ppFileOp || !tt_shell::can_write(ppFileOp, sizeof(*ppFileOp))) return E_POINTER;
+    *ppFileOp = nullptr;
+    if (!psi) return E_INVALIDARG;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_SHSetDefaultProperties(HWND hwnd, IShellItem_s32 *psi, DWORD dwFileOpFlags, void *pfops)
+{
+    (void)hwnd; (void)dwFileOpFlags; (void)pfops;
+    if (!psi) return E_INVALIDARG;
+    return S_OK;
+}
+static WINAPI HRESULT tt_SHResolveLibrary(IShellItem_s32 *psiLibrary)
+{
+    return psiLibrary ? S_OK : E_INVALIDARG;
+}
+static WINAPI HRESULT tt_SHShowManageLibraryUI(IShellItem_s32 *psiLibrary, HWND hwndOwner, const WCHAR *pszTitle,
+    const WCHAR *pszInstruction, DWORD lmdOptions)
+{
+    (void)hwndOwner; (void)pszTitle; (void)pszInstruction; (void)lmdOptions;
+    return psiLibrary ? E_NOTIMPL : E_INVALIDARG;
+}
+static WINAPI HRESULT tt_SHELL32_SHLogILFromFSIL(const void *pidlFS, void **ppidlLog)
+{
+    if (!ppidlLog || !tt_shell::can_write(ppidlLog, sizeof(*ppidlLog))) return E_POINTER;
+    *ppidlLog = nullptr;
+    if (!pidlFS) return E_INVALIDARG;
+    size_t sz = safe_pidl_size(pidlFS);
+    if (!sz) return E_INVALIDARG;
+    void *dup = sh_alloc_mem(sz);
+    if (!dup) return E_OUTOFMEMORY;
+    memcpy(dup, pidlFS, sz);
+    *ppidlLog = dup;
+    return S_OK;
+}
+static WINAPI HRESULT tt_SHELL32_Printjob_GetPidl(const WCHAR *pszPrinter, DWORD jobId, void **ppidl)
+{
+    (void)jobId;
+    if (!ppidl || !tt_shell::can_write(ppidl, sizeof(*ppidl))) return E_POINTER;
+    *ppidl = nullptr;
+    if (!pszPrinter) return E_INVALIDARG;
+    return E_NOTIMPL;
+}
+
+/* ---- WinRT StorageItem bridge exports (9) ---- */
+static WINAPI HRESULT tt_CStorageItem_GetValidatedStorageItemObject(tt::IUnknown *pUnk, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_shell::can_write(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!pUnk || !riid || !tt_shell::can_read(riid, sizeof(GUID))) return E_INVALIDARG;
+    return E_NOINTERFACE;
+}
+static WINAPI HRESULT tt_GetSystemPersistedStorageItemList(const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_shell::can_write(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_shell::can_read(riid, sizeof(GUID))) return E_INVALIDARG;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_CreateStorageItemFromPath_FullTrustCaller(const WCHAR *path, DWORD flags, const GUID *riid, void **ppv)
+{
+    (void)flags;
+    if (!ppv || !tt_shell::can_write(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!path || !riid || !tt_shell::can_read(riid, sizeof(GUID))) return E_INVALIDARG;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_CreateStorageItemFromPath_FullTrustCaller_ForPackage(const WCHAR *path, DWORD flags,
+    const WCHAR *pkg, const GUID *riid, void **ppv)
+{
+    (void)pkg;
+    return tt_CreateStorageItemFromPath_FullTrustCaller(path, flags, riid, ppv);
+}
+static WINAPI HRESULT tt_CreateStorageItemFromPath_PartialTrustCaller(const WCHAR *path, DWORD flags, const GUID *riid, void **ppv)
+{
+    return tt_CreateStorageItemFromPath_FullTrustCaller(path, flags, riid, ppv);
+}
+static WINAPI HRESULT tt_CreateStorageItemFromShellItem_FullTrustCaller(IShellItem_s32 *psi, DWORD flags, const GUID *riid, void **ppv)
+{
+    (void)flags;
+    if (!ppv || !tt_shell::can_write(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!psi || !riid || !tt_shell::can_read(riid, sizeof(GUID))) return E_INVALIDARG;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_CreateStorageItemFromShellItem_FullTrustCaller_ForPackage(IShellItem_s32 *psi, DWORD flags,
+    const WCHAR *pkg, const GUID *riid, void **ppv)
+{
+    (void)pkg;
+    return tt_CreateStorageItemFromShellItem_FullTrustCaller(psi, flags, riid, ppv);
+}
+static WINAPI HRESULT tt_CreateStorageItemFromShellItem_FullTrustCaller_ForPackage_WithProcessHandle(IShellItem_s32 *psi,
+    DWORD flags, const WCHAR *pkg, HANDLE hProc, const GUID *riid, void **ppv)
+{
+    (void)pkg; (void)hProc;
+    return tt_CreateStorageItemFromShellItem_FullTrustCaller(psi, flags, riid, ppv);
+}
+static WINAPI HRESULT tt_CreateStorageItemFromShellItem_FullTrustCaller_UseImplicitFlagsAndPackage(IShellItem_s32 *psi,
+    const GUID *riid, void **ppv)
+{
+    return tt_CreateStorageItemFromShellItem_FullTrustCaller(psi, 0, riid, ppv);
+}
+
 TT_EXPORTS("shell32", shell32_pidl,
     TT_X(SHAlloc), TT_X(SHFree), TT_X(ILIsEqual), TT_X(SHParseDisplayName), TT_X(SHGetSpecialFolderLocation),
     TT_X(SHCreateItemFromParsingName), TT_X(SHCreateItemFromIDList), TT_X(SHGetIDListFromObject),
@@ -2210,13 +2402,27 @@ TT_EXPORTS("shell32", shell32_pidl,
     TT_X(SHILCreateFromPath), TT_X(SHSimpleIDListFromPath), TT_X(SHCloneSpecialIDList),
     TT_X(SHGetFolderLocation), TT_X(SHGetFolderPathEx), TT_X(SHGetKnownFolderIDList), TT_X(SHGetKnownFolderItem),
     TT_X(SHGetNameFromIDList), TT_X(SHGetRealIDL),
-    TT_X(SHBindToFolderIDListParent), TT_X(SHBindToObject), TT_X(SHBindToParent),
+    TT_X(SHBindToFolderIDListParent), TT_X(SHBindToFolderIDListParentEx), TT_X(SHBindToObject), TT_X(SHBindToParent),
     TT_X(SHGetDataFromIDListA), TT_X(SHGetDataFromIDListW),
     TT_X(SHCreateShellItem), TT_X(SHCreateItemFromRelativeName), TT_X(SHCreateItemInKnownFolder),
     TT_X(SHCreateItemWithParent), TT_X(SHGetItemFromDataObject), TT_X(SHGetItemFromObject),
     TT_X(SHCreateShellItemArray), TT_X(SHCreateShellItemArrayFromDataObject),
     TT_X(SHCreateShellItemArrayFromIDLists), TT_X(SHCreateShellItemArrayFromShellItem),
-    TT_X(SHGetPropertyStoreFromParsingName), TT_X(SHSetTemporaryPropertyForItem),
+    TT_X(SHGetPropertyStoreFromParsingName), TT_X(SHGetPropertyStoreFromIDList),
+    TT_X(SHSetTemporaryPropertyForItem), TT_X(SHGetTemporaryPropertyForItem),
+    TT_X(SHGetAttributesFromDataObject),
+    TT_X(SHSetFolderPathA), TT_X(SHSetFolderPathW), TT_X(SHSetKnownFolderPath),
+    TT_X(SHAddDefaultPropertiesByExt), TT_X(SHCreateDefaultPropertiesOp), TT_X(SHSetDefaultProperties),
+    TT_X(SHResolveLibrary), TT_X(SHShowManageLibraryUI),
+    TT_X(SHELL32_SHLogILFromFSIL), TT_X(SHELL32_Printjob_GetPidl),
+    TT_X(CStorageItem_GetValidatedStorageItemObject), TT_X(GetSystemPersistedStorageItemList),
+    TT_X(CreateStorageItemFromPath_FullTrustCaller),
+    TT_X(CreateStorageItemFromPath_FullTrustCaller_ForPackage),
+    TT_X(CreateStorageItemFromPath_PartialTrustCaller),
+    TT_X(CreateStorageItemFromShellItem_FullTrustCaller),
+    TT_X(CreateStorageItemFromShellItem_FullTrustCaller_ForPackage),
+    TT_X(CreateStorageItemFromShellItem_FullTrustCaller_ForPackage_WithProcessHandle),
+    TT_X(CreateStorageItemFromShellItem_FullTrustCaller_UseImplicitFlagsAndPackage),
     TT_X(CIDLData_CreateFromIDArray), TT_X(SHCreateDataObject), TT_X(SHCreateStdEnumFmtEtc),
     TT_X(SHBrowseForFolder), TT_X(SHGetPathFromIDList), TT_X(SHGetFileInfo),
     TT_X(ExtractIconEx), TT_X(ShellExecuteEx))

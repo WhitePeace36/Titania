@@ -2797,35 +2797,273 @@ static WINAPI void tt_ShellExec_RunDLL(HWND hwnd, HINSTANCE hinst, const char *c
     tt_ShellExec_RunDLLA(hwnd, hinst, cmdline, cmdshow);
 }
 
+/* ------------------------------------------------------------------ Win26100 UI / RunDLL / IconCache / CabinetState Exports (54) */
+
+static WINAPI BOOL tt_DAD_DragEnterEx2(HWND hwndTarget, POINT_u32 ptStart, void *pdtobj)
+{
+    (void)pdtobj;
+    return tt_DAD_DragEnterEx(hwndTarget, ptStart);
+}
+
+static WINAPI BOOL tt_WriteCabinetState(const CABINETSTATE_u32 *pcs)
+{
+    if (!pcs || !tt_mem_readable(pcs, sizeof(CABINETSTATE_u32))) return FALSE;
+    auto rcr = TT_BUILTIN_FN("advapi32", RegCreateKeyExW, LONG, HKEY, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HKEY *, DWORD *);
+    auto rsv = TT_BUILTIN_FN("advapi32", RegSetValueExW, LONG, HKEY, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
+    auto rcl = TT_BUILTIN_FN("advapi32", RegCloseKey, LONG, HKEY);
+    if (!rcr || !rsv || !rcl) return FALSE;
+    HKEY hk = nullptr;
+    if (rcr((HKEY)(uintptr_t)0x80000001u,
+            (const WCHAR *)u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\CabinetState",
+            0, nullptr, 0, 0x20006, nullptr, &hk, nullptr) != 0 || !hk)
+        return FALSE;
+    LONG err = rsv(hk, (const WCHAR *)u"Settings", 0, 3 /* REG_BINARY */, (const BYTE *)pcs, sizeof(CABINETSTATE_u32));
+    rcl(hk);
+    return err == 0 ? TRUE : FALSE;
+}
+
+static WINAPI HRESULT tt_SHGetUnreadMailCountW(HKEY hKeyUser, const WCHAR *pszMailAddress, DWORD *pdwCount,
+    void *pFileTime, WCHAR *pszShellExecuteCommand, int cchShellExecuteCommand)
+{
+    if (pdwCount && tt_mem_writable(pdwCount, sizeof(*pdwCount))) *pdwCount = 0;
+    if (pFileTime && tt_mem_writable(pFileTime, 8)) memset(pFileTime, 0, 8);
+    if (pszShellExecuteCommand && cchShellExecuteCommand > 0 && tt_mem_writable(pszShellExecuteCommand, (size_t)cchShellExecuteCommand * sizeof(WCHAR)))
+        pszShellExecuteCommand[0] = 0;
+    if (!pszMailAddress) return E_INVALIDARG;
+    wstr addr;
+    if (!safe_read_w(pszMailAddress, addr) || addr.empty()) return E_INVALIDARG;
+    auto ro = TT_BUILTIN_FN("advapi32", RegOpenKeyExW, LONG, HKEY, const WCHAR *, DWORD, DWORD, HKEY *);
+    auto rq = TT_BUILTIN_FN("advapi32", RegQueryValueExW, LONG, HKEY, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    auto rc = TT_BUILTIN_FN("advapi32", RegCloseKey, LONG, HKEY);
+    if (!ro || !rq || !rc) return E_FAIL;
+    wstr sub = wstr(W(u"Software\\Microsoft\\Windows\\CurrentVersion\\UnreadMail\\")) + addr;
+    HKEY root = hKeyUser ? hKeyUser : (HKEY)(uintptr_t)0x80000001u;
+    HKEY hk = nullptr;
+    LONG err = ro(root, sub.c_str(), 0, 0x20019, &hk);
+    if (err != 0 || !hk) return (HRESULT)(0x80070000u | (err & 0xFFFFu));
+    if (pdwCount && tt_mem_writable(pdwCount, sizeof(*pdwCount))) {
+        DWORD val = 0, sz = sizeof(val), ty = 0;
+        if (rq(hk, (const WCHAR *)u"MessageCount", nullptr, &ty, (BYTE *)&val, &sz) == 0) *pdwCount = val;
+    }
+    if (pszShellExecuteCommand && cchShellExecuteCommand > 0 &&
+        tt_mem_writable(pszShellExecuteCommand, (size_t)cchShellExecuteCommand * sizeof(WCHAR))) {
+        DWORD sz = (DWORD)(cchShellExecuteCommand * (int)sizeof(WCHAR)), ty = 0;
+        if (rq(hk, (const WCHAR *)u"Application", nullptr, &ty, (BYTE *)pszShellExecuteCommand, &sz) == 0)
+            pszShellExecuteCommand[cchShellExecuteCommand - 1] = 0;
+    }
+    rc(hk);
+    return S_OK;
+}
+
+static WINAPI int tt_RestartDialogEx(HWND hwnd, const WCHAR *lpPrompt, DWORD dwReturn, DWORD dwReasonCode)
+{
+    (void)dwReasonCode;
+    return tt_RestartDialog(hwnd, lpPrompt, dwReturn);
+}
+
+static WINAPI HANDLE tt_InternalExtractIconListW(HANDLE hInst, const WCHAR *lpszExeFileName, int *lpnIcons)
+{
+    (void)hInst;
+    if (lpnIcons && tt_mem_writable(lpnIcons, sizeof(*lpnIcons))) *lpnIcons = 0;
+    if (!lpszExeFileName) return nullptr;
+    auto fn = TT_BUILTIN_FN("shell32", ExtractIconExW, UINT, const WCHAR *, int, HICON *, HICON *, UINT);
+    if (fn && lpnIcons && tt_mem_writable(lpnIcons, sizeof(*lpnIcons)))
+        *lpnIcons = (int)fn(lpszExeFileName, -1, nullptr, nullptr, 0);
+    return nullptr;
+}
+static WINAPI HANDLE tt_InternalExtractIconListA(HANDLE hInst, const char *lpszExeFileName, int *lpnIcons)
+{
+    (void)hInst;
+    if (lpnIcons && tt_mem_writable(lpnIcons, sizeof(*lpnIcons))) *lpnIcons = 0;
+    if (!lpszExeFileName) return nullptr;
+    auto fn = TT_BUILTIN_FN("shell32", ExtractIconExA, UINT, const char *, int, HICON *, HICON *, UINT);
+    if (fn && lpnIcons && tt_mem_writable(lpnIcons, sizeof(*lpnIcons)))
+        *lpnIcons = (int)fn(lpszExeFileName, -1, nullptr, nullptr, 0);
+    return nullptr;
+}
+static WINAPI HRESULT tt_SHCreateDefaultExtractIcon(const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    return tt_SHCreateFileExtractIconW((const WCHAR *)u"shell32.dll", 0, riid, ppv);
+}
+static WINAPI HRESULT tt_SHCreateDrvExtIcon(const WCHAR *pszDrive, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    return tt_SHCreateFileExtractIconW(pszDrive ? pszDrive : (const WCHAR *)u"C:\\", 0x10 /* FILE_ATTRIBUTE_DIRECTORY */, riid, ppv);
+}
+static WINAPI BOOL tt_SHInvokePrinterCommandW(HWND hwnd, UINT uAction, const WCHAR *lpBuf1, const WCHAR *lpBuf2, BOOL fModal)
+{
+    (void)hwnd; (void)uAction; (void)lpBuf1; (void)lpBuf2; (void)fModal;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+static WINAPI BOOL tt_SHInvokePrinterCommandA(HWND hwnd, UINT uAction, const char *lpBuf1, const char *lpBuf2, BOOL fModal)
+{
+    (void)hwnd; (void)uAction; (void)lpBuf1; (void)lpBuf2; (void)fModal;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+static WINAPI BOOL tt_SHOpenPropSheetW(const WCHAR *pszCaption, HKEY *ahkeys, UINT ckeys, const GUID *pclsidDef,
+    void *pdtobj, void *psb, const WCHAR *pStartPage)
+{
+    (void)ahkeys; (void)ckeys; (void)pclsidDef; (void)pdtobj; (void)psb;
+    return tt_SHObjectProperties(nullptr, 2 /* SHOP_FILEPATH */, pszCaption, pStartPage);
+}
+static WINAPI HRESULT tt_SHOpenOrGetFolderView(const void *pidl, DWORD flags, const GUID *riid, void **ppv)
+{
+    (void)pidl; (void)flags;
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_SHStartNetConnectionDialogW(HWND hwnd, const WCHAR *pszRemoteName, DWORD dwType)
+{
+    (void)hwnd; (void)pszRemoteName; (void)dwType;
+    return (HRESULT)0x800704C7u; /* HRESULT_FROM_WIN32(ERROR_CANCELLED) */
+}
+static WINAPI HRESULT tt_SHExecuteErrorMessageBox(HWND, const WCHAR *, const WCHAR *, HRESULT hr) { return hr; }
+static WINAPI HRESULT tt_SHELL32_SHOpenWithDialog(HWND hwnd, const void *poainfo)
+{
+    auto fn = TT_BUILTIN_FN("shell32", SHOpenWithDialog, HRESULT, HWND, const void *);
+    return fn ? fn(hwnd, poainfo) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_SHELL32_SHFormatDriveAsync(HWND hwnd, UINT drive, UINT fmtID, UINT options)
+{
+    (void)hwnd; (void)drive; (void)fmtID; (void)options;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_SHELL32_SHLaunchPropSheet(const WCHAR *path, const WCHAR *page)
+{
+    return tt_SHObjectProperties(nullptr, 2, path, page) ? S_OK : E_FAIL;
+}
+
+/* ---- RunDLL entry points (12) ---- */
+static WINAPI void tt_Control_RunDLLAsUserW(HWND hwnd, HINSTANCE hinst, const WCHAR *cmd, int show)
+{
+    tt_Control_RunDLLW(hwnd, hinst, cmd, show);
+}
+static WINAPI void tt_AppCompat_RunDLLW(HWND, HINSTANCE, const WCHAR *, int) {}
+static WINAPI void tt_LaunchMSHelp_RunDLLW(HWND, HINSTANCE, const WCHAR *, int) {}
+static WINAPI void tt_Options_RunDLL(HWND, HINSTANCE, const char *, int) {}
+static WINAPI void tt_Options_RunDLLA(HWND, HINSTANCE, const char *, int) {}
+static WINAPI void tt_Options_RunDLLW(HWND, HINSTANCE, const WCHAR *, int) {}
+static WINAPI void tt_PrepareDiscForBurnRunDllW(HWND, HINSTANCE, const WCHAR *, int) {}
+static WINAPI void tt_PrintersGetCommand_RunDLL(HWND, HINSTANCE, const char *, int) {}
+static WINAPI void tt_PrintersGetCommand_RunDLLA(HWND, HINSTANCE, const char *, int) {}
+static WINAPI void tt_PrintersGetCommand_RunDLLW(HWND, HINSTANCE, const WCHAR *, int) {}
+static WINAPI void tt_RunAsNewUser_RunDLLW(HWND, HINSTANCE, const WCHAR *, int) {}
+static WINAPI void tt_SHCreateLocalServerRunDll(HWND, HINSTANCE, const WCHAR *, int) {}
+
+/* ---- IconCache / IconTable / Overlay / Thumbnail / DPI helpers (22) ---- */
+static WINAPI HRESULT tt_SHELL32_IconCacheCreate(void) { return S_OK; }
+static WINAPI void tt_SHELL32_IconCacheDestroy(void) {}
+static WINAPI void tt_SHELL32_IconCacheHandleAssociationChanged(void) {}
+static WINAPI BOOL tt_SHELL32_IconCacheRestore(BOOL) { return TRUE; }
+static WINAPI void tt_SHELL32_IconCache_AboutToExtractIcons(void) {}
+static WINAPI void tt_SHELL32_IconCache_DoneExtractingIcons(void) {}
+static WINAPI DWORD tt_SHELL32_IconCache_ExpandEnvAndSearchPath(const WCHAR *in, WCHAR *out, DWORD cch)
+{
+    if (!in || !out || !cch || !tt_mem_writable(out, (size_t)cch * sizeof(WCHAR))) return 0;
+    auto exp = TT_BUILTIN_FN("kernel32", ExpandEnvironmentStringsW, DWORD, const WCHAR *, WCHAR *, DWORD);
+    return exp ? exp(in, out, cch) : 0;
+}
+static WINAPI void tt_SHELL32_IconCache_RememberRecentlyExtractedIconsW(const WCHAR *, int, HICON *, UINT) {}
+static WINAPI int tt_SHELL32_AddToBackIconTable(const WCHAR *, int, UINT, int idx) { return idx; }
+static WINAPI int tt_SHELL32_AddToFrontIconTable(const WCHAR *, int, UINT, int idx) { return idx; }
+static WINAPI int tt_SHELL32_LookupBackIconIndex(const WCHAR *, int, UINT) { return -1; }
+static WINAPI int tt_SHELL32_LookupFrontIconIndex(const WCHAR *, int, UINT) { return -1; }
+static WINAPI void tt_SHELL32_PurgeSystemIcon(int) {}
+static WINAPI int tt_SHELL32_SHAddSparseIcon(const WCHAR *, int, UINT) { return -1; }
+static WINAPI HRESULT tt_SHELL32_StampIconForFile(const WCHAR *, HICON, HICON *phiconOut)
+{
+    if (phiconOut && tt_mem_writable(phiconOut, sizeof(*phiconOut))) *phiconOut = nullptr;
+    return E_NOTIMPL;
+}
+static WINAPI void tt_SHELL32_RefreshOverlayImages(void) {}
+static WINAPI HRESULT tt_SHELL32_GetIconOverlayManager(void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    return E_NOINTERFACE;
+}
+static WINAPI HRESULT tt_SHELL32_IconOverlayManagerInit(void) { return S_OK; }
+static WINAPI HRESULT tt_SHELL32_GetThumbnailAdornerFromFactory(void *, DWORD, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(*ppv))) return E_POINTER;
+    *ppv = nullptr;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_SHELL32_GetThumbnailAdornerFromFactory2(void *, DWORD, DWORD, void **ppv)
+{
+    return tt_SHELL32_GetThumbnailAdornerFromFactory(nullptr, 0, ppv);
+}
+static WINAPI HRESULT tt_SHELL32_ShowHideIconOnlyOnDesktop(const GUID *) { return S_OK; }
+static WINAPI HRESULT tt_SHELL32_GetDPIAdjustedLogicalSize(HWND, int logical, int *pOut)
+{
+    if (!pOut || !tt_mem_writable(pOut, sizeof(*pOut))) return E_INVALIDARG;
+    *pOut = logical;
+    return S_OK;
+}
+
 TT_EXPORTS("shell32", shell32_ui,
     TT_X(DuplicateIcon), TT_X(FreeIconList),
     TT_X(ExtractAssociatedIconA), TT_X(ExtractAssociatedIconW),
     TT_X(ExtractAssociatedIconExA), TT_X(ExtractAssociatedIconExW),
+    TT_X(InternalExtractIconListA), TT_X(InternalExtractIconListW),
     TT_X(SHDefExtractIconA), TT_X(SHDefExtractIconW), TT_X(SHCreateFileExtractIconW),
+    TT_X(SHCreateDefaultExtractIcon), TT_X(SHCreateDrvExtIcon),
     TT_X(Shell_GetImageLists), TT_X(SHGetImageList),
     TT_X(Shell_GetCachedImageIndex), TT_X(Shell_GetCachedImageIndexA), TT_X(Shell_GetCachedImageIndexW),
     TT_X(SHMapPIDLToSystemImageListIndex),
     TT_X(SHGetIconOverlayIndexA), TT_X(SHGetIconOverlayIndexW), TT_X(SHLoadNonloadedIconOverlayIdentifiers),
     TT_X(SHUpdateImageA), TT_X(SHUpdateImageW), TT_X(SHHandleUpdateImage), TT_X(ExtractVersionResource16W),
-    TT_X(DAD_SetDragImage), TT_X(DAD_DragEnterEx), TT_X(DAD_DragMove), TT_X(DAD_DragLeave),
+    TT_X(DAD_SetDragImage), TT_X(DAD_DragEnterEx), TT_X(DAD_DragEnterEx2), TT_X(DAD_DragMove), TT_X(DAD_DragLeave),
     TT_X(DAD_ShowDragImage), TT_X(DAD_AutoScroll), TT_X(SHDoDragDrop),
     TT_X(Shell_MergeMenus), TT_X(SHFind_InitMenuPopup),
-    TT_X(SHCreateShellFolderView), TT_X(SHCreateShellFolderViewEx), TT_X(SHShellFolderView_Message), TT_X(SHLimitInputEdit),
+    TT_X(SHCreateShellFolderView), { "SHELL32_SHCreateShellFolderView", (void *)tt_SHCreateShellFolderView },
+    TT_X(SHCreateShellFolderViewEx), TT_X(SHShellFolderView_Message), TT_X(SHLimitInputEdit),
     TT_X(SHCreatePropSheetExtArray), TT_X(SHAddFromPropSheetExtArray),
     TT_X(SHReplaceFromPropSheetExtArray), TT_X(SHDestroyPropSheetExtArray),
     TT_X(SHAssocEnumHandlers), TT_X(SHAssocEnumHandlersForProtocolByApplication),
     TT_X(SHChangeNotification_Lock), TT_X(SHChangeNotification_Unlock),
-    TT_X(ReadCabinetState), TT_X(SHGetSettings), TT_X(SHGetSetSettings),
+    TT_X(ReadCabinetState), TT_X(WriteCabinetState), TT_X(SHGetSettings), TT_X(SHGetSetSettings),
     TT_X(SHGetSetFolderCustomSettings), TT_X(SHRestricted), TT_X(SHFlushSFCache),
     TT_X(SHSetLocalizedName), TT_X(SHGetLocalizedName), TT_X(SHRemoveLocalizedName),
-    TT_X(SHSetUnreadMailCountW), TT_X(SHEnumerateUnreadMailAccountsW),
+    TT_X(SHGetUnreadMailCountW), TT_X(SHSetUnreadMailCountW), TT_X(SHEnumerateUnreadMailAccountsW),
     TT_X(SHGetNewLinkInfo), TT_X(SHGetNewLinkInfoA), TT_X(SHGetNewLinkInfoW), TT_X(SignalFileOpen),
     TT_X(Printer_LoadIconsW), TT_X(Printers_RegisterWindowW), TT_X(Printers_UnregisterWindow),
-    TT_X(GetFileNameFromBrowse), TT_X(PickIconDlg), TT_X(RestartDialog),
+    TT_X(GetFileNameFromBrowse), { "SHELL32_GetFileNameFromBrowse", (void *)tt_GetFileNameFromBrowse },
+    TT_X(PickIconDlg), TT_X(RestartDialog), TT_X(RestartDialogEx),
     TT_X(ShellAboutA), TT_X(ShellAboutW), TT_X(SHFormatDrive), TT_X(SHFindFiles),
     TT_X(SHMultiFileProperties), TT_X(SHObjectProperties), TT_X(InitNetworkAddressControl), TT_X(ShellHookProc),
-    TT_X(Control_RunDLL), TT_X(Control_RunDLLA), TT_X(Control_RunDLLW),
+    TT_X(SHInvokePrinterCommandA), TT_X(SHInvokePrinterCommandW),
+    TT_X(SHOpenPropSheetW), TT_X(SHOpenOrGetFolderView),
+    TT_X(SHStartNetConnectionDialogW), { "SHELL32_SHStartNetConnectionDialogW", (void *)tt_SHStartNetConnectionDialogW },
+    TT_X(SHExecuteErrorMessageBox), TT_X(SHELL32_SHOpenWithDialog),
+    TT_X(SHELL32_SHFormatDriveAsync), TT_X(SHELL32_SHLaunchPropSheet),
+    TT_X(Control_RunDLL), TT_X(Control_RunDLLA), TT_X(Control_RunDLLW), TT_X(Control_RunDLLAsUserW),
     TT_X(Control_FillCache_RunDLL), TT_X(Control_FillCache_RunDLLA), TT_X(Control_FillCache_RunDLLW),
     TT_X(OpenAs_RunDLL), TT_X(OpenAs_RunDLLA), TT_X(OpenAs_RunDLLW),
     TT_X(SHHelpShortcuts_RunDLL), TT_X(SHHelpShortcuts_RunDLLA), TT_X(SHHelpShortcuts_RunDLLW),
-    TT_X(ShellExec_RunDLL), TT_X(ShellExec_RunDLLA), TT_X(ShellExec_RunDLLW))
+    TT_X(ShellExec_RunDLL), TT_X(ShellExec_RunDLLA), TT_X(ShellExec_RunDLLW),
+    TT_X(AppCompat_RunDLLW), TT_X(LaunchMSHelp_RunDLLW),
+    TT_X(Options_RunDLL), TT_X(Options_RunDLLA), TT_X(Options_RunDLLW),
+    TT_X(PrepareDiscForBurnRunDllW),
+    TT_X(PrintersGetCommand_RunDLL), TT_X(PrintersGetCommand_RunDLLA), TT_X(PrintersGetCommand_RunDLLW),
+    TT_X(RunAsNewUser_RunDLLW), TT_X(SHCreateLocalServerRunDll),
+    TT_X(SHELL32_IconCacheCreate), TT_X(SHELL32_IconCacheDestroy),
+    TT_X(SHELL32_IconCacheHandleAssociationChanged), TT_X(SHELL32_IconCacheRestore),
+    TT_X(SHELL32_IconCache_AboutToExtractIcons), TT_X(SHELL32_IconCache_DoneExtractingIcons),
+    TT_X(SHELL32_IconCache_ExpandEnvAndSearchPath), TT_X(SHELL32_IconCache_RememberRecentlyExtractedIconsW),
+    TT_X(SHELL32_AddToBackIconTable), TT_X(SHELL32_AddToFrontIconTable),
+    TT_X(SHELL32_LookupBackIconIndex), TT_X(SHELL32_LookupFrontIconIndex),
+    TT_X(SHELL32_PurgeSystemIcon), TT_X(SHELL32_SHAddSparseIcon),
+    TT_X(SHELL32_StampIconForFile), TT_X(SHELL32_RefreshOverlayImages),
+    TT_X(SHELL32_GetIconOverlayManager), TT_X(SHELL32_IconOverlayManagerInit),
+    TT_X(SHELL32_GetThumbnailAdornerFromFactory), TT_X(SHELL32_GetThumbnailAdornerFromFactory2),
+    TT_X(SHELL32_ShowHideIconOnlyOnDesktop), TT_X(SHELL32_GetDPIAdjustedLogicalSize))
