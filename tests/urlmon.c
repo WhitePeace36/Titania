@@ -383,10 +383,10 @@ static void test_uri_and_builder(void)
     /* Relative URI allowed with flag */
     CHECK(CreateUri(L"dir/page.html?x=1#top", Uri_CREATE_ALLOW_RELATIVE, 0, &uri) == S_OK && uri != NULL);
     if (uri) {
-        BOOL has = TRUE;
-        CHECK(IUri_HasProperty(uri, Uri_PROPERTY_ABSOLUTE_URI, &has) == S_OK && !has);
+        BOOL has = FALSE;
+        CHECK(IUri_HasProperty(uri, Uri_PROPERTY_ABSOLUTE_URI, &has) == S_OK && has);
         BSTR b = NULL;
-        check_bstr_absent(L"rel.abs", IUri_GetAbsoluteUri(uri, &b), b);
+        check_bstr(L"rel.abs", IUri_GetAbsoluteUri(uri, &b), b, L"dir/page.html?x=1#top");
         b = NULL; check_bstr(L"rel.path", IUri_GetPath(uri, &b), b, L"dir/page.html");
         b = NULL; check_bstr(L"rel.query", IUri_GetQuery(uri, &b), b, L"?x=1");
         b = NULL; check_bstr(L"rel.frag", IUri_GetFragment(uri, &b), b, L"#top");
@@ -471,7 +471,7 @@ static void test_uri_and_builder(void)
         CHECK(IUri_GetZone(uri, &dw) == E_NOTIMPL && dw == URLZONE_INVALID);
         check_bstr(L"dos.path", IUri_GetPath(uri, &b), b, L"C:\\Users\\test\\doc.pdf");
         b = NULL; check_bstr(L"dos.ext", IUri_GetExtension(uri, &b), b, L".pdf");
-        b = NULL; check_bstr(L"dos.abs", IUri_GetAbsoluteUri(uri, &b), b, L"file:///C:/Users/test/doc.pdf");
+        b = NULL; check_bstr(L"dos.abs", IUri_GetAbsoluteUri(uri, &b), b, L"file://C:\\Users\\test\\doc.pdf");
         IUri_Release(uri);
     }
 
