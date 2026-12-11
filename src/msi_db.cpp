@@ -453,6 +453,28 @@ void Table::ensure_index() const
     }
     pk_built = true;
 }
+static bool table_pk_less(const Table &t, const std::vector<size_t> &keys, const std::shared_ptr<Row> &a, const std::shared_ptr<Row> &b)
+{
+    for (size_t c : keys) {
+        const Field &x = a->v[c], &y = b->v[c];
+        if (x.null() != y.null()) return x.null();
+        if (x.null()) continue;
+        if (!is_string(t.cols[c].type)) {
+            int xi = x.integer(), yi = y.integer();
+            if (xi != yi) return xi < yi;
+        } else if (x.s != y.s) {
+            return x.s < y.s;
+        }
+    }
+    return false;
+}
+static void table_sort_int_pk(Table &t)
+{
+    std::vector<size_t> keys;
+    for (size_t c = 0; c < t.cols.size(); c++) if (t.cols[c].type & T_KEY) keys.push_back(c);
+    if (!keys.empty() && !is_string(t.cols[keys[0]].type))
+        std::stable_sort(t.rows.begin(), t.rows.end(), [&](const auto &a, const auto &b) { return table_pk_less(t, keys, a, b); });
+}
 void Table::add_row(const std::shared_ptr<Row> &r)
 {
     size_t pos = rows.size();
@@ -463,21 +485,7 @@ void Table::add_row(const std::shared_ptr<Row> &r)
          * string-keyed tables keep string-pool insertion order except NULL key sorts first. */
         bool int_pk = !is_string(cols[keys[0]].type);
         if (int_pk) {
-            auto pk_less = [&](const std::shared_ptr<Row> &a, const std::shared_ptr<Row> &b) {
-                for (size_t c : keys) {
-                    const Field &x = a->v[c], &y = b->v[c];
-                    if (x.null() != y.null()) return x.null();
-                    if (x.null()) continue;
-                    if (!is_string(cols[c].type)) {
-                        int xi = x.integer(), yi = y.integer();
-                        if (xi != yi) return xi < yi;
-                    } else if (x.s != y.s) {
-                        return x.s < y.s;
-                    }
-                }
-                return false;
-            };
-            auto it = std::upper_bound(rows.begin(), rows.end(), r, pk_less);
+            auto it = std::upper_bound(rows.begin(), rows.end(), r, [&](const auto &a, const auto &b) { return table_pk_less(*this, keys, a, b); });
             pos = (size_t)(it - rows.begin());
         } else if (r->v[keys[0]].null()) {
             pos = 0;
@@ -1003,7 +1011,6 @@ struct Expr {
     ustr sval;
     int param = 0;
     std::unique_ptr<Expr> l, r;
-    int maxt = -1;      /* the last FROM table this expression refers to */
     ~Expr()
     {
         if (!l && !r) return;
@@ -1270,20 +1277,15 @@ bool resolve_col(Database *db, Query &q, ColRef &c)
 bool resolve_expr(Database *db, Query &q, Expr *root)
 {
     if (!root) return true;
-    std::vector<std::pair<Expr *, bool>> st;
-    st.push_back({ root, false });
+    std::vector<Expr *> st = { root };
     while (!st.empty()) {
-        auto [e, done] = st.back();
+        Expr *e = st.back();
         st.pop_back();
         if (e->op == X_COL) {
             if (!resolve_col(db, q, e->col)) return false;
-            e->maxt = e->col.ti;
-        } else if (!done) {
-            st.push_back({ e, true });
-            if (e->r) st.push_back({ e->r.get(), false });
-            if (e->l) st.push_back({ e->l.get(), false });
         } else {
-            e->maxt = std::max(e->l ? e->l->maxt : -1, e->r ? e->r->maxt : -1);
+            if (e->r) st.push_back(e->r.get());
+            if (e->l) st.push_back(e->l.get());
         }
     }
     return true;
@@ -1776,6 +1778,7 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
         if (touches_key) {
             t->invalidate_index();
             if (!t->keys_unique()) { undo(); return E_FUNCTION_FAILED; }
+            table_sort_int_pk(*t);
         }
         for (auto &tu : rows) commit_streams(db, t, *tu[0]);
         db->dirty = true;

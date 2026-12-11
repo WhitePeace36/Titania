@@ -681,7 +681,7 @@ public:
             bool skip = false;
             if (exclude) for (WCHAR **p = exclude; *p; p++) if (!cfb::name_cmp(wstr(*p), ci.name)) skip = true;
             if (skip) continue;
-            if ((hr = copy_one_foreign(t, n, ci, dst, (const WCHAR *)ci.name.c_str(), depth)) < 0) return hr;
+            if ((hr = copy_one_foreign(t, n, ci, dst, (const WCHAR *)ci.name.c_str(), depth, true, no_stg, no_stm)) < 0) return hr;
         }
         return S_OK;
     }
@@ -746,7 +746,8 @@ public:
         if (in.type == cfb::T_STORAGE) { cfb::InfoSet s; s.ctime = &in.ctime; s.mtime = &in.mtime; d->vt->set_info(x, s); }
         return flags == 0 ? vt->destroy(n) : S_OK;
     }
-    HRESULT copy_one_foreign(cfb::Tree *t, uint32_t n, const cfb::Info &in, IStorage *dst, const WCHAR *as, int depth = 0, bool overwrite = true)
+    HRESULT copy_one_foreign(cfb::Tree *t, uint32_t n, const cfb::Info &in, IStorage *dst, const WCHAR *as,
+                             int depth = 0, bool overwrite = true, bool no_stg = false, bool no_stm = false)
     {
         HRESULT hr;
         DWORD cmode = (overwrite ? STGM_CREATE : 0u) | STGM_READWRITE | STGM_SHARE_EXCLUSIVE;
@@ -766,7 +767,7 @@ public:
         }
         IStorage *sub = nullptr;
         if ((hr = dst->CreateStorage(as, cmode, 0, 0, &sub)) < 0) return hr;
-        hr = copy_foreign(t, n, sub, false, false, nullptr, depth + 1);
+        hr = copy_foreign(t, n, sub, no_stg, no_stm, nullptr, depth + 1);
         sub->Release();
         return hr;
     }

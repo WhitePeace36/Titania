@@ -458,13 +458,15 @@ std::vector<ustr> related_products(const ustr &up)
     add_from(userdata_root(), INSTALLER_UPGRADE + sq);
     return out;
 }
+static bool is_source_comp_path(const ustr &v)
+{
+    return v.size() > 2 && v[0] >= u'0' && v[0] <= u'9' && v[1] >= u'0' && v[1] <= u'9' && v[2] != u':';
+}
 int component_registered_state(const ustr &comp, const ustr &product, ustr *keypath)
 {
     ustr sc = squash_guid(comp);
     if (sc.empty()) return IS_UNKNOWN;
-    auto state_of = [](const ustr &v) {
-        return (v.size() > 2 && v[0] >= u'0' && v[0] <= u'9' && v[1] >= u'0' && v[1] <= u'9' && v[2] != u':') ? IS_SOURCE : IS_LOCAL;
-    };
+    auto state_of = [](const ustr &v) { return is_source_comp_path(v) ? IS_SOURCE : IS_LOCAL; };
     for (bool m : { true, false }) {
         ustr key = userdata(m) + u"Components\\" + sc;
         if (product.empty()) {
@@ -853,6 +855,20 @@ static std::vector<std::pair<ustr, bool>> all_products()
     return out;
 }
 
+static bool product_in_ctx(const ustr &sq, const ustr &sid, int ctx, bool *has_props_out = nullptr)
+{
+    bool mach = (ctx == 4);
+    bool hp = reg_key_exists(userdata_root(), userdata_for(sid, mach) + u"Products\\" + sq + u"\\InstallProperties");
+    if (has_props_out) *has_props_out = hp;
+    if (ctx == 1) return reg_key_exists(reg_root(2), managed_products_key(sid) + sq);
+    if (ctx == 2) {
+        bool foreign_sid = !sid.empty() && !ieq(sid, user_sid());
+        bool hk = !foreign_sid && reg_key_exists(reg_root(1), products_key(false) + sq);
+        return hk || (hp && !reg_key_exists(reg_root(2), managed_products_key(sid) + sq));
+    }
+    return reg_key_exists(reg_root(2), products_key(true) + sq) || hp;
+}
+
 /* MsiGetProductInfo attributes */
 static UINT product_info(const ustr &code, const ustr &attr, ustr &v, int force_ctx = 0, const ustr &sid = ustr())
 {
@@ -870,12 +886,11 @@ static UINT product_info(const ustr &code, const ustr &attr, ustr &v, int force_
     };
     for (auto &t : tries) {
         if (force_ctx && t.ctx != force_ctx) continue;
-        ustr ud_props = userdata_for(sid, t.mach) + u"Products\\" + sq + u"\\InstallProperties";
-        bool hp = reg_key_exists(userdata_root(), ud_props);
-        bool hk = reg_key_exists(t.proot, t.pbase);
-        if (hk || hp) {
+        bool hp = false;
+        if (product_in_ctx(sq, sid, t.ctx, &hp)) {
             found = true; has_props = hp;
-            prod_root = t.proot; prod_key = t.pbase; pkey = ud_props;
+            prod_root = t.proot; prod_key = t.pbase;
+            pkey = userdata_for(sid, t.mach) + u"Products\\" + sq + u"\\InstallProperties";
             break;
         }
     }
@@ -1180,7 +1195,7 @@ static WINAPI int tt_MsiGetComponentPathW(const WCHAR *product, const WCHAR *com
     if (!product || !comp) return IS_INVALIDARG;
     ustr p;
     int s = component_path(wz(product), wz(comp), p);
-    if (s == IS_LOCAL || s == IS_ABSENT) if (copy_out_w(p, buf, len) == ERROR_MORE_DATA) return -4;   /* INSTALLSTATE_MOREDATA */
+    if (s == IS_LOCAL || s == IS_ABSENT || s == IS_SOURCE) if (copy_out_w(p, buf, len) == ERROR_MORE_DATA) return -4;   /* INSTALLSTATE_MOREDATA */
     return s;
 }
 static WINAPI int tt_MsiGetComponentPathA(const char *product, const char *comp, char *buf, DWORD *len)
@@ -1188,7 +1203,7 @@ static WINAPI int tt_MsiGetComponentPathA(const char *product, const char *comp,
     if (!product || !comp) return IS_INVALIDARG;
     ustr p;
     int s = component_path(ansi_to_u16(product), ansi_to_u16(comp), p);
-    if (s == IS_LOCAL || s == IS_ABSENT) if (copy_out_a(p, buf, len) == ERROR_MORE_DATA) return -4;
+    if (s == IS_LOCAL || s == IS_ABSENT || s == IS_SOURCE) if (copy_out_a(p, buf, len) == ERROR_MORE_DATA) return -4;
     return s;
 }
 static int component_path_ctx(const ustr &product, const ustr &comp, const ustr &sid, int ctx, ustr &path)
@@ -1196,23 +1211,30 @@ static int component_path_ctx(const ustr &product, const ustr &comp, const ustr 
     path.clear();
     if (!valid_guid(comp) || (!product.empty() && !valid_guid(product))) return IS_INVALIDARG;
     if (!ctx || (ctx & ~7)) return IS_INVALIDARG;
-    bool sid_filter = !sid.empty() && !ieq(sid, u"s-1-1-0");
+    ustr eff_sid = ieq(sid, u"s-1-1-0") ? ustr() : sid;
     ustr sc = squash_guid(comp), sp = product.empty() ? ustr() : squash_guid(product);
     bool found = false;
+    auto user_ctx_ok = [&](const ustr &prod_sq) -> bool {
+        if ((ctx & 3) == 3) return true;
+        bool is_mgr = reg_key_exists(reg_root(2), managed_products_key(eff_sid) + prod_sq);
+        return (ctx & 1) ? is_mgr : !is_mgr;
+    };
     for (bool m : { true, false }) {
         if (m ? !(ctx & 4) : !(ctx & 3)) continue;
-        if (!m && sid_filter && !ieq(sid, user_sid())) continue;
-        ustr key = userdata(m) + u"Components\\" + sc;
+        ustr key = userdata_for(m ? ustr() : eff_sid, m) + u"Components\\" + sc;
         if (!product.empty()) {
+            if (!m && !user_ctx_ok(sp)) continue;
             if (reg_get_str(userdata_root(), key, sp, path)) { found = true; break; }
         } else {
             for (auto &v : reg_values(userdata_root(), key)) {
+                if (!m && !user_ctx_ok(v)) continue;
                 if (reg_get_str(userdata_root(), key, v, path)) { found = true; break; }
             }
             if (found) break;
         }
     }
     if (!found) return IS_UNKNOWN;
+    if (is_source_comp_path(path)) return IS_SOURCE;
     if (path.size() > 3 && path[2] == u':' && path[0] >= u'0' && path[0] <= u'9') return IS_LOCAL;
     std::string u = unix_path(path);
     struct stat st;
@@ -1230,7 +1252,7 @@ static WINAPI int tt_MsiGetComponentPathExW(const WCHAR *product, const WCHAR *c
     if (len && !tt_mem_writable(len, sizeof(DWORD))) return IS_INVALIDARG;
     ustr p;
     int s = component_path_ctx(pw, cw, sw, ctx, p);
-    if (s == IS_LOCAL || s == IS_ABSENT) {
+    if (s == IS_LOCAL || s == IS_ABSENT || s == IS_SOURCE) {
         UINT cr = copy_out_w(p, buf, len);
         if (cr == ERROR_MORE_DATA) return -4;
         if (cr != ERROR_SUCCESS) return IS_INVALIDARG;
@@ -1252,7 +1274,7 @@ static WINAPI int tt_MsiGetComponentPathExA(const char *product, const char *com
     if (len && !tt_mem_writable(len, sizeof(DWORD))) return IS_INVALIDARG;
     ustr p;
     int s = component_path_ctx(pw, cw, sw, ctx, p);
-    if (s == IS_LOCAL || s == IS_ABSENT) {
+    if (s == IS_LOCAL || s == IS_ABSENT || s == IS_SOURCE) {
         UINT cr = copy_out_a(p, buf, len);
         if (cr == ERROR_MORE_DATA) return -4;
         if (cr != ERROR_SUCCESS) return IS_INVALIDARG;
@@ -1264,7 +1286,7 @@ static WINAPI int tt_MsiLocateComponentW(const WCHAR *comp, WCHAR *buf, DWORD *l
     if (!comp) return IS_INVALIDARG;
     ustr p;
     int s = component_path(ustr(), wz(comp), p);
-    if (s == IS_LOCAL || s == IS_ABSENT) if (copy_out_w(p, buf, len) == ERROR_MORE_DATA) return -4;
+    if (s == IS_LOCAL || s == IS_ABSENT || s == IS_SOURCE) if (copy_out_w(p, buf, len) == ERROR_MORE_DATA) return -4;
     return s;
 }
 static WINAPI int tt_MsiLocateComponentA(const char *comp, char *buf, DWORD *len)
@@ -1272,7 +1294,7 @@ static WINAPI int tt_MsiLocateComponentA(const char *comp, char *buf, DWORD *len
     if (!comp) return IS_INVALIDARG;
     ustr p;
     int s = component_path(ustr(), ansi_to_u16(comp), p);
-    if (s == IS_LOCAL || s == IS_ABSENT) if (copy_out_a(p, buf, len) == ERROR_MORE_DATA) return -4;
+    if (s == IS_LOCAL || s == IS_ABSENT || s == IS_SOURCE) if (copy_out_a(p, buf, len) == ERROR_MORE_DATA) return -4;
     return s;
 }
 static int feature_state(const ustr &product, const ustr &feature)
@@ -1359,19 +1381,17 @@ static UINT query_feature_state_ex_impl(const ustr &product, const ustr &sid, in
     bool machine = (ctx == 4);
     ustr sq = squash_guid(product);
     HKEY_ proot = (ctx == 2) ? reg_root(1) : reg_root(2);
-    ustr pkey = (ctx == 1) ? managed_products_key(sid) + sq : products_key(machine) + sq;
     ustr fkey = (ctx == 1) ? managed_features_key(sid) + sq : features_key(machine) + sq;
     ustr ud = userdata_for(sid, machine);
-    bool prod_exists = reg_key_exists(userdata_root(), ud + u"Products\\" + sq + u"\\InstallProperties") ||
-                       reg_key_exists(proot, pkey);
-    if (!prod_exists) return E_UNKNOWN_PRODUCT;
+    if (!product_in_ctx(sq, sid, ctx)) return E_UNKNOWN_PRODUCT;
     ustr fv;
     if (!reg_get_str(proot, fkey, feature, fv)) {
         if (state) *state = IS_UNKNOWN;
         return E_UNKNOWN_FEATURE;
     }
-    int st = reg_get_str(userdata_root(), ud + u"Products\\" + sq + u"\\Features", feature, fv)
-             ? IS_LOCAL : IS_ADVERTISED;
+    int st = IS_ADVERTISED;
+    if (reg_get_str(userdata_root(), ud + u"Products\\" + sq + u"\\Features", feature, fv))
+        st = (!fv.empty() && fv[0] == u'\x02') ? IS_SOURCE : IS_LOCAL;
     if (state) *state = st;
     return ERROR_SUCCESS;
 }
@@ -1397,19 +1417,15 @@ static UINT query_component_state_impl(const ustr &product, const ustr &sid, int
     if (ctx == 4 && !sid.empty()) return ERROR_INVALID_PARAMETER;
     bool machine = (ctx == 4);
     ustr sq = squash_guid(product), sc = squash_guid(comp);
-    HKEY_ proot = (ctx == 2) ? reg_root(1) : reg_root(2);
-    ustr pkey = (ctx == 1) ? managed_products_key(sid) + sq : products_key(machine) + sq;
     ustr ud = userdata_for(sid, machine);
-    bool prod_installed = reg_key_exists(userdata_root(), ud + u"Products\\" + sq + u"\\InstallProperties");
-    bool prod_advertised = reg_key_exists(proot, pkey);
-    if (!prod_installed && !prod_advertised) return E_UNKNOWN_PRODUCT;
+    if (!product_in_ctx(sq, sid, ctx)) return E_UNKNOWN_PRODUCT;
     *state = IS_UNKNOWN;
     ustr val;
     if (!reg_get_str(userdata_root(), ud + u"Components\\" + sc, sq, val))
         return E_UNKNOWN_COMPONENT;
     if (val.empty()) {
         *state = -7; /* INSTALLSTATE_NOTUSED */
-    } else if (val.size() > 2 && val[0] >= u'0' && val[0] <= u'9' && val[1] >= u'0' && val[1] <= u'9' && val[2] != u':') {
+    } else if (is_source_comp_path(val)) {
         *state = IS_SOURCE;
     } else {
         *state = IS_LOCAL;
@@ -1886,7 +1902,7 @@ static UINT sl_resolve_key(const ustr &code, const ustr &sid, int ctx, DWORD cod
     }
     ustr pbase = (ctx == 1) ? managed_products_key(sid) + sq : products_key(machine) + sq;
     if (ctx == 1) root = reg_root(2);
-    if (!reg_key_exists(root, pbase) && !reg_key_exists(userdata_root(), userdata_for(sid, machine) + u"Products\\" + sq + u"\\InstallProperties"))
+    if (!product_in_ctx(sq, sid, ctx))
         return E_UNKNOWN_PRODUCT;
     sl_key = pbase + u"\\SourceList";
     return ERROR_SUCCESS;
