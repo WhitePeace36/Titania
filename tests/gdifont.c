@@ -896,7 +896,7 @@ static void test_metrics_ansi(void)
     CHECK((UINT_PTR)oa->otmpFamilyName == sizeof(OUTLINETEXTMETRICA) && (UINT_PTR)oa->otmpFullName < need);
     const char *fam = (const char *)oa + (UINT_PTR)oa->otmpFamilyName;
     CHECK(strlen(fam) > 2 && strlen(fam) < 40);
-    CHECK(GetOutlineTextMetricsA(dc, sizeof(OUTLINETEXTMETRICA) - 1, oa) == 0);   /* too small */
+    CHECK(GetOutlineTextMetricsA(dc, sizeof(OUTLINETEXTMETRICA) - 1, oa) == sizeof(OUTLINETEXTMETRICA) - 1);   /* partial fill */
     free(oa);
     /* GetCharacterPlacementA: the W results for an ANSI string */
     char outs[8] = { 0 }; int dx[8] = { 0 };

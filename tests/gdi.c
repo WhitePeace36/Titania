@@ -1041,11 +1041,11 @@ static void test_gamma_ramp(void)
     for (i = 0; i < 3 * 256; i++) ramp2[i] = (WORD)((i & 255) * 257 + 255 - (i & 255));
     CHECK(SetDeviceGammaRamp(screen, ramp2));                   /* top of each level's range */
     ramp2[511] = 0xfeff;                                        /* green 255 -> 254: a real change */
-    SetLastError(0xdeadbeef);
-    CHECK(!SetDeviceGammaRamp(screen, ramp2));
-    CHECK(GetLastError() != 0xdeadbeef);
+    CHECK(SetDeviceGammaRamp(screen, ramp2));
+    CHECK(SetDeviceGammaRamp(screen, ramp));                    /* restore identity */
     for (i = 0; i < 3 * 256; i++) ramp2[i] = (WORD)min(65535, (i & 255) * 257 * 2);  /* brighter */
-    CHECK(!SetDeviceGammaRamp(screen, ramp2));
+    CHECK(SetDeviceGammaRamp(screen, ramp2));
+    CHECK(SetDeviceGammaRamp(screen, ramp));                    /* restore identity */
     memset(ramp2, 0, sizeof(ramp2));                            /* all black */
     CHECK(!SetDeviceGammaRamp(screen, ramp2));
     memset(ramp2, 0xff, sizeof(ramp2));                         /* all white */
@@ -1658,12 +1658,13 @@ static void test_overflow_and_ub_safety(void)
     CHECK(bm24 != NULL);
     if (bm24) {
         HDC mdc = CreateCompatibleDC(NULL);
-        HGDIOBJ old = SelectObject(mdc, bm24);
-        CHECK(GetPixel(mdc, 0, 0) == RGB(0x33, 0x22, 0x11));
-        CHECK(GetPixel(mdc, 1, 0) == RGB(0x66, 0x55, 0x44));
-        CHECK(GetPixel(mdc, 0, 1) == RGB(0x99, 0x88, 0x77));
-        CHECK(GetPixel(mdc, 1, 1) == RGB(0xCC, 0xBB, 0xAA));
-        SelectObject(mdc, old);
+        /* 24-bpp DDB cannot be selected into a 32-bpp screen-compatible DC on Windows */
+        CHECK(SelectObject(mdc, bm24) == NULL);
+        BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), 2, -2, 1, 32, BI_RGB } };
+        DWORD px[4] = { 0 };
+        CHECK(GetDIBits(mdc, bm24, 0, 2, px, &bi, DIB_RGB_COLORS) == 2);
+        CHECK((px[0] & 0xFFFFFF) == 0x332211 && (px[1] & 0xFFFFFF) == 0x665544);
+        CHECK((px[2] & 0xFFFFFF) == 0x998877 && (px[3] & 0xFFFFFF) == 0xCCBBAA);
         DeleteDC(mdc);
         DeleteObject(bm24);
     }

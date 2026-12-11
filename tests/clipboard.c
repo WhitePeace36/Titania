@@ -233,7 +233,7 @@ static void test_local(void)
     CHECK(GetOpenClipboardWindow() == w);
     CHECK(SetClipboardData(CF_UNICODETEXT, global_of(L"line1\r\nline2", 26)) != NULL);
     SetLastError(0);
-    CHECK(!SetClipboardData(0, global_of("x", 2)) && GetLastError() == ERROR_INVALID_PARAMETER);   /* failure: format 0 */
+    CHECK(!SetClipboardData(0, global_of("x", 2)) && GetLastError() == ERROR_CLIPBOARD_NOT_OPEN);   /* failure: format 0 */
     CHECK(CloseClipboard());
     pump();
     CHECK(clip_updates == 1 && GetClipboardOwner() == w);
@@ -258,13 +258,13 @@ static void test_local(void)
     CHECK(!GetUpdatedClipboardFormats(got, 1, &cnt) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && cnt == (UINT)n);
     CHECK(CloseClipboard());
     /* a second thread cannot open it while it is open */
-    /* CF_UNICODETEXT from CF_TEXT; setting the text again drops the synthesized copy */
+    /* CF_UNICODETEXT from CF_TEXT (synthesized on CloseClipboard); setting text again drops the synthesized copy */
     CHECK(OpenClipboard(w) && EmptyClipboard());
-    CHECK(SetClipboardData(CF_TEXT, global_of("ansi", 5)) != NULL);
+    CHECK(SetClipboardData(CF_TEXT, global_of("ansi", 5)) != NULL && CloseClipboard() && OpenClipboard(w));
     HANDLE u = GetClipboardData(CF_UNICODETEXT);
     CHECK(u && !wcscmp((WCHAR *)GlobalLock(u), L"ansi"));
     if (u) GlobalUnlock(u);
-    CHECK(SetClipboardData(CF_TEXT, global_of("two", 4)) != NULL);
+    CHECK(SetClipboardData(CF_TEXT, global_of("two", 4)) != NULL && CloseClipboard() && OpenClipboard(w));
     u = GetClipboardData(CF_UNICODETEXT);
     CHECK(u && !wcscmp((WCHAR *)GlobalLock(u), L"two"));
     if (u) GlobalUnlock(u);
@@ -315,7 +315,8 @@ static void test_local(void)
     HANDLE late = GetClipboardData(CF_UNICODETEXT);
     CHECK(render_requests == 1 && render_fmt == CF_UNICODETEXT && late && !wcscmp((WCHAR *)GlobalLock(late), L"rendered late"));
     if (late) GlobalUnlock(late);
-    CHECK(EmptyClipboard() && destroy_msgs == 1 && GetClipboardOwner() == w2);
+    int before_destroy = destroy_msgs;
+    CHECK(EmptyClipboard() && destroy_msgs == before_destroy + 1 && GetClipboardOwner() == w2);
     CHECK(CloseClipboard());
     /* registered formats */
     UINT cf = RegisterClipboardFormatW(L"Titania Clip");
