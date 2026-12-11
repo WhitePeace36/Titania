@@ -223,7 +223,7 @@ static NTSTATUS lznt1_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, ULO
             BYTE *end = lznt1_decompress_chunk(tmp, sizeof(tmp), sc, csz);
             if (!end) return ST_BAD_COMPRESSION_BUFFER;
             ULONG got = (ULONG)(end - tmp);
-            if (got >= offset && got > 0) {
+            if (got >= offset) {
                 ULONG cp = (got - offset) < (ULONG)(de - dc) ? (got - offset) : (ULONG)(de - dc);
                 if (cp) { memcpy(dc, tmp + offset, cp); dc += cp; }
             } else {
@@ -1280,7 +1280,7 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
             while (off + 4 <= dlen) {
                 const WCHAR *w = (const WCHAR *)(data + off);
                 size_t n = 0;
-                while ((off + n * 2) < dlen && w[n]) n++;
+                while ((off + n * 2 + 2) <= dlen && w[n]) n++;
                 ULONG bytes = (ULONG)((n + 1) * 2);
                 if (off + bytes + 2 > dlen) break;
                 NTSTATUS r = q.QueryRoutine(q.Name, 1, (void *)w, bytes, ctx, q.EntryContext);

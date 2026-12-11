@@ -295,14 +295,15 @@ static WINAPI BOOL tt_LookupAccountSidA(const char *sys, const void *sid, char *
 {
     if (!is_local_sys_u8(sys)) { tt_set_last_error(1722 /* RPC_S_SERVER_UNAVAILABLE */); return FALSE; }
     if (!nlen || !dlen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    WCHAR wn[256], wd[256]; DWORD a = 256, b = 256;
-    if (!tt_LookupAccountSidW(NULL, sid, wn, &a, wd, &b, use)) return FALSE;
+    WCHAR wn[256], wd[256]; DWORD a = 256, b = 256; int t = 0;
+    if (!tt_LookupAccountSidW(NULL, sid, wn, &a, wd, &b, &t)) return FALSE;
     char *un = tt_w2acp(wn, -1), *ud = tt_w2acp(wd, -1);
     DWORD ln = (DWORD)strlen(un), ld = (DWORD)strlen(ud); bool small = false;
     if (*nlen < ln + 1) { *nlen = ln + 1; small = true; } else { if (name) memcpy(name, un, ln + 1); *nlen = ln; }
     if (*dlen < ld + 1) { *dlen = ld + 1; small = true; } else { if (dom) memcpy(dom, ud, ld + 1); *dlen = ld; }
     free(un); free(ud);
     if (small) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (use) *use = t;
     return TRUE;
 }
 WINAPI BOOL tt_sec::tt_LookupAccountNameW(const WCHAR *sys, const WCHAR *acct, void *sid, DWORD *slen, WCHAR *dom, DWORD *dlen, int *use)
@@ -342,8 +343,8 @@ static WINAPI BOOL tt_LookupAccountNameA(const char *sys, const char *acct, void
 {
     if (!is_local_sys_u8(sys)) { tt_set_last_error(1722 /* RPC_S_SERVER_UNAVAILABLE */); return FALSE; }
     if (!slen || !dlen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    WCHAR *wa = acct ? tt_acp2w(acct, -1) : NULL, wd[256]; DWORD wl = 256;
-    BOOL ok = tt_sec::tt_LookupAccountNameW(NULL, wa, sid, slen, wd, &wl, use);
+    WCHAR *wa = acct ? tt_acp2w(acct, -1) : NULL, wd[256] = { 0 }; DWORD wl = 256; int t = 0;
+    BOOL ok = tt_sec::tt_LookupAccountNameW(NULL, wa, sid, slen, wd, &wl, &t);
     free(wa);
     bool small = !ok && tt_get_last_error() == ERROR_INSUFFICIENT_BUFFER;
     if (!ok && !small) return FALSE;
@@ -353,6 +354,7 @@ static WINAPI BOOL tt_LookupAccountNameA(const char *sys, const char *acct, void
     else { memcpy(dom, ud, ld + 1); *dlen = small ? ld + 1 : ld; }
     free(ud);
     if (small) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (use) *use = t;
     return TRUE;
 }
 
@@ -485,7 +487,7 @@ static WINAPI BOOL tt_DeleteAce(ACL_ *acl, DWORD i)
  * revision 3; the ACL's revision is raised to the one given. */
 static WINAPI BOOL tt_AddAce(ACL_ *acl, DWORD rev, DWORD start, void *list, DWORD list_len)
 {
-    if (!acl || acl->AclRevision < 2 || acl->AclRevision > 4 || acl->AclSize < sizeof(ACL_) || !list) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!acl || rev > 0xFFu || acl->AclRevision < 2 || acl->AclRevision > 4 || acl->AclSize < sizeof(ACL_) || !list) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (list_len > (DWORD)(acl->AclSize - sizeof(ACL_))) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     BYTE *l = (BYTE *)list, *p = l, *lend = l + list_len;
     DWORD add = 0;

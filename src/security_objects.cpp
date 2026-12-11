@@ -683,8 +683,11 @@ static WINAPI BOOL tt_SetFileSecurityW(const WCHAR *f, DWORD what, SD_ *sd) { ch
 static WINAPI BOOL tt_SetKernelObjectSecurity(HANDLE h, DWORD what, SD_ *sd)
 {
     if (what & 8 /* SACL_SECURITY_INFORMATION */) {
+        sd_view v;
+        if (DWORD e = check_set_sd(sd, what & ~8u, v)) { tt_set_last_error(e); return FALSE; }
         tt::Ref r = tt::handle(h);
-        if (r && r->type != TT_OBJ_KEY && !(tt_handle_access(h) & 0x01000000u /* ACCESS_SYSTEM_SECURITY */)) {
+        if (r && r->type != TT_OBJ_KEY && !priv_enabled(8 /* SeSecurityPrivilege */) &&
+            !(tt_handle_access(h) & 0x01000000u /* ACCESS_SYSTEM_SECURITY */)) {
             tt_set_last_error(ERROR_ACCESS_DENIED);
             return FALSE;
         }
@@ -699,6 +702,7 @@ static NTSTATUS_S win_to_nt(DWORD e)
     switch (e) {
     case 0: return 0;
     case ERROR_INVALID_HANDLE: return (NTSTATUS_S)0xC0000008;
+    case 1305 /* ERROR_UNKNOWN_REVISION */: return (NTSTATUS_S)0xC0000058;   /* STATUS_UNKNOWN_REVISION */
     case ERROR_INVALID_OWNER: return (NTSTATUS_S)0xC000005A;
     case ERROR_INVALID_PRIMARY_GROUP: return (NTSTATUS_S)0xC000005B;
     case 1336 /* ERROR_INVALID_ACL */: return (NTSTATUS_S)0xC0000077;   /* STATUS_INVALID_ACL */

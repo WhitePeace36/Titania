@@ -571,7 +571,7 @@ static WINAPI DWORD tt_SetEntriesInAclW(ULONG n, EXPLICIT_ACCESS_W_ *entries, AC
         if (!trustee_sid(&t, sids[i])) return 1332;   /* ERROR_NONE_MAPPED */
     }
     struct ace { BYTE type, flags; DWORD mask; const void *sid; };
-    std::vector<ace> deny, keep, grant, inherited;
+    std::vector<ace> deny, keep_deny, keep, grant, inherited;
     if (old) {
         BYTE *p = (BYTE *)(old + 1);
         for (WORD i = 0; i < old->AceCount; i++, p += *(WORD *)(p + 2)) {
@@ -580,7 +580,7 @@ static WINAPI DWORD tt_SetEntriesInAclW(ULONG n, EXPLICIT_ACCESS_W_ *entries, AC
             bool drop = false;
             for (ULONG k = 0; k < n && !drop; k++)
                 if ((entries[k].grfAccessMode == SET_ACCESS || (entries[k].grfAccessMode == REVOKE_ACCESS && a.type == 0)) && sid_eq(sids[k].b, a.sid)) drop = true;
-            if (!drop) keep.push_back(a);
+            if (!drop) (a.type == 1 ? keep_deny : keep).push_back(a);
         }
     }
     for (ULONG i = 0; i < n; i++) {
@@ -594,11 +594,11 @@ static WINAPI DWORD tt_SetEntriesInAclW(ULONG n, EXPLICIT_ACCESS_W_ *entries, AC
         }
     }
     DWORD size = sizeof(ACL_);
-    for (auto *v : { &deny, &grant, &keep, &inherited }) for (const ace &a : *v) size += 8 + sid_len(a.sid);
+    for (auto *v : { &deny, &keep_deny, &grant, &keep, &inherited }) for (const ace &a : *v) size += 8 + sid_len(a.sid);
     ACL_ *acl = (ACL_ *)tt_local_alloc(size, true);
     if (!acl) return ERROR_NOT_ENOUGH_MEMORY;
     tt_InitializeAcl(acl, size, old ? old->AclRevision : 2);
-    for (auto *v : { &deny, &grant, &keep, &inherited }) for (const ace &a : *v) add_ace(acl, a.type, a.flags, a.mask, a.sid);
+    for (auto *v : { &deny, &keep_deny, &grant, &keep, &inherited }) for (const ace &a : *v) add_ace(acl, a.type, a.flags, a.mask, a.sid);
     *out = acl;
     return 0;
 }

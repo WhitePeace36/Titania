@@ -4242,9 +4242,7 @@ static WINAPI NTSTATUS_ tt_NtLoadKeyEx(OBJECT_ATTRIBUTES_ *key, OBJECT_ATTRIBUTE
         else tt_handle_close(ah);
         return ST_SUCCESS;
     }
-    NTSTATUS_ st = tt_NtLoadKey2(key, file, flags);
-    if (!st && out) st = tt_NtOpenKeyEx(out, access, key, 0);
-    return st;
+    return tt_NtLoadKey2(key, file, flags);
 }
 static WINAPI NTSTATUS_ tt_NtUnloadKey(OBJECT_ATTRIBUTES_ *key)
 {
