@@ -732,8 +732,7 @@ INT_PTR modal_loop(HWND h, HWND owner)
     FN("user32", LRESULT (WINAPI *)(const MSG *), DispatchMessageW);
     FN("user32", BOOL (WINAPI *)(HWND, MSG *), IsDialogMessageW);
     FN("user32", void (WINAPI *)(int), PostQuitMessage);
-    bool shown = visible(h);
-    if (!shown && !d->ended && is_window(h)) { shown = true; show_window(h, 5 /* SW_SHOW */); }
+    if (!d->dead && !d->ended && is_window(h) && !visible(h)) show_window(h, 5 /* SW_SHOW */);
     bool idle_sent = false;
     while (!d->dead && is_window(h) && !d->ended) {
         MSG m;

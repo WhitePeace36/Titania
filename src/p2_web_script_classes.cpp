@@ -6785,6 +6785,59 @@ public:
         return hr;
     }
 
+    HRESULT default_value(VARIANT *pvarRes, LCID lcid, EXCEPINFO *pei, bool enter_script)
+    {
+        if (!pvarRes) return S_OK;
+        if (kind_ == u"Date") {
+            pvarRes->vt = VT_BSTR;
+            pvarRes->bstrVal = alloc_bstr(u"Thu Dec 10 2026 00:00:00 UTC");
+            return S_OK;
+        }
+        if (get_prim(pvarRes)) return S_OK;
+        VARIANT self_v; tt_VariantInit(&self_v);
+        self_v.vt = VT_DISPATCH; self_v.pdispVal = static_cast<IDispatch *>(this);
+        VARIANT fn;
+        tt_VariantInit(&fn);
+        if (get_member(u"valueOf", &fn) && fn.vt == VT_DISPATCH && fn.pdispVal) {
+            void *raw = nullptr;
+            HRESULT hr = E_FAIL;
+            if (SUCCEEDED(fn.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
+                auto *sd = static_cast<ScriptDispatchObj *>(raw);
+                if (sd->builtin_id() != JSB_OBJ_VALUEOF)
+                    hr = sd->call_with_this(&self_v, {}, pvarRes, nullptr, enter_script);
+                sd->Release();
+            } else {
+                DISPPARAMS dp0 = {};
+                hr = fn.pdispVal->Invoke(0, IID_NULL_, lcid, DISPATCH_METHOD_, &dp0, pvarRes, pei, nullptr);
+            }
+            tt_VariantClear(&fn);
+            if (SUCCEEDED(hr) && pvarRes->vt != VT_EMPTY && pvarRes->vt != VT_DISPATCH) return S_OK;
+            tt_VariantClear(pvarRes);
+        } else {
+            tt_VariantClear(&fn);
+        }
+        if (get_member(u"toString", &fn) && fn.vt == VT_DISPATCH && fn.pdispVal) {
+            void *raw = nullptr;
+            HRESULT hr = E_FAIL;
+            if (SUCCEEDED(fn.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
+                auto *sd = static_cast<ScriptDispatchObj *>(raw);
+                hr = sd->call_with_this(&self_v, {}, pvarRes, nullptr, enter_script);
+                sd->Release();
+            } else {
+                DISPPARAMS dp0 = {};
+                hr = fn.pdispVal->Invoke(0, IID_NULL_, lcid, DISPATCH_METHOD_, &dp0, pvarRes, pei, nullptr);
+            }
+            tt_VariantClear(&fn);
+            if (SUCCEEDED(hr) && pvarRes->vt != VT_EMPTY) return S_OK;
+            tt_VariantClear(pvarRes);
+        } else {
+            tt_VariantClear(&fn);
+        }
+        pvarRes->vt = VT_BSTR;
+        pvarRes->bstrVal = alloc_bstr(u"[object Object]");
+        return S_OK;
+    }
+
     HRESULT WINAPI InvokeEx(DISPID id, LCID lcid, WORD wFlags, DISPPARAMS *pdp,
                             VARIANT *pvarRes, EXCEPINFO *pei, IServiceProvider_ *pspCaller) override
     {
@@ -6830,55 +6883,7 @@ public:
                 return hr;
             }
             if (wFlags & DISPATCH_PROPERTYGET_) {
-                if (!pvarRes) return S_OK;
-                if (kind_ == u"Date") {
-                    pvarRes->vt = VT_BSTR;
-                    pvarRes->bstrVal = alloc_bstr(u"Thu Dec 10 2026 00:00:00 UTC");
-                    return S_OK;
-                }
-                if (get_prim(pvarRes)) return S_OK;
-                VARIANT self_v; tt_VariantInit(&self_v);
-                self_v.vt = VT_DISPATCH; self_v.pdispVal = static_cast<IDispatch *>(this);
-                VARIANT fn;
-                tt_VariantInit(&fn);
-                if (get_member(u"valueOf", &fn) && fn.vt == VT_DISPATCH && fn.pdispVal) {
-                    void *raw = nullptr;
-                    HRESULT hr = E_FAIL;
-                    if (SUCCEEDED(fn.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
-                        auto *sd = static_cast<ScriptDispatchObj *>(raw);
-                        if (sd->builtin_id() != JSB_OBJ_VALUEOF)
-                            hr = sd->call_with_this(&self_v, {}, pvarRes, nullptr, true);
-                        sd->Release();
-                    } else {
-                        DISPPARAMS dp0 = {};
-                        hr = fn.pdispVal->Invoke(0, IID_NULL_, lcid, DISPATCH_METHOD_, &dp0, pvarRes, pei, nullptr);
-                    }
-                    tt_VariantClear(&fn);
-                    if (SUCCEEDED(hr) && pvarRes->vt != VT_EMPTY && pvarRes->vt != VT_DISPATCH) return S_OK;
-                    tt_VariantClear(pvarRes);
-                } else {
-                    tt_VariantClear(&fn);
-                }
-                if (get_member(u"toString", &fn) && fn.vt == VT_DISPATCH && fn.pdispVal) {
-                    void *raw = nullptr;
-                    HRESULT hr = E_FAIL;
-                    if (SUCCEEDED(fn.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
-                        auto *sd = static_cast<ScriptDispatchObj *>(raw);
-                        hr = sd->call_with_this(&self_v, {}, pvarRes, nullptr, true);
-                        sd->Release();
-                    } else {
-                        DISPPARAMS dp0 = {};
-                        hr = fn.pdispVal->Invoke(0, IID_NULL_, lcid, DISPATCH_METHOD_, &dp0, pvarRes, pei, nullptr);
-                    }
-                    tt_VariantClear(&fn);
-                    if (SUCCEEDED(hr) && pvarRes->vt != VT_EMPTY) return S_OK;
-                    tt_VariantClear(pvarRes);
-                } else {
-                    tt_VariantClear(&fn);
-                }
-                pvarRes->vt = VT_BSTR;
-                pvarRes->bstrVal = alloc_bstr(u"[object Object]");
-                return S_OK;
+                return default_value(pvarRes, lcid, pei, true);
             }
             return S_OK;
         }
@@ -7545,9 +7550,17 @@ static bool script_to_primitive(const VARIANT &v, VARIANT *out, int depth = 0)
         return tt_VariantCopy(out, &v) >= 0;
     }
     if (!probe_com_vtable(v.pdispVal, 7)) return false;
-    DISPPARAMS dp = {};
     VARIANT res; tt_VariantInit(&res);
-    HRESULT hr = v.pdispVal->Invoke(0, IID_NULL_, 0, DISPATCH_PROPERTYGET_, &dp, &res, nullptr, nullptr);
+    HRESULT hr = E_FAIL;
+    void *raw = nullptr;
+    if (SUCCEEDED(v.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw)) && raw) {
+        auto *sd = static_cast<ScriptDispatchObj *>(raw);
+        hr = sd->default_value(&res, 0, nullptr, false);
+        sd->Release();
+    } else {
+        DISPPARAMS dp = {};
+        hr = v.pdispVal->Invoke(0, IID_NULL_, 0, DISPATCH_PROPERTYGET_, &dp, &res, nullptr, nullptr);
+    }
     if (SUCCEEDED(hr) && res.vt != VT_DISPATCH) {
         *out = res;
         return true;
@@ -8509,7 +8522,15 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         }
         auto *o = script_make_js_obj(st, okind);
         if (!o) return E_OUTOFMEMORY;
-        if (!args.empty() && args[0].vt != VT_EMPTY && args[0].vt != VT_NULL) o->set_prim(args[0]);
+        if (!args.empty() && args[0].vt != VT_EMPTY && args[0].vt != VT_NULL) {
+            o->set_prim(args[0]);
+            if (args[0].vt == VT_BSTR) {
+                std::u16string s;
+                if (args[0].bstrVal) safe_read_wstr(args[0].bstrVal, &s, true);
+                VARIANT lv; tt_VariantInit(&lv); lv.vt = VT_I4; lv.lVal = (LONG)s.size();
+                o->set_member(u"length", lv, false, false, false, {}, false);
+            }
+        }
         out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(o);
         return S_OK;
     }
@@ -8593,7 +8614,6 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
     }
 
     case JSB_OBJ_TOLOCALESTR: {
-        if (!out) return S_OK;
         if (auto *sd = get_this_sd()) {
             VARIANT ts; tt_VariantInit(&ts);
             bool got = sd->get_member(u"toString", &ts);
@@ -11413,35 +11433,6 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(inst);
             return S_OK;
         }
-        if (!vbs && (cexpr == u"Error" || cexpr == u"TypeError" || cexpr == u"RangeError" ||
-                     cexpr == u"SyntaxError" || cexpr == u"ReferenceError" || cexpr == u"URIError" ||
-                     cexpr == u"EvalError" || cexpr == u"RegExpError")) {
-            auto *inst = script_make_js_obj(st, u"Error");
-            if (!inst) { for (auto &a : nargs) tt_VariantClear(&a); return E_OUTOFMEMORY; }
-            std::u16string msg = nargs.empty() ? u"" : script_to_string(nargs[0], false);
-            LONG num = 0;
-            if (nargs.size() >= 2) {
-                double dn = 0.0; script_to_number(nargs[0], &dn, false);
-                num = script_to_int32(dn);
-                msg = script_to_string(nargs[1], false);
-            } else if (nargs.size() == 1 && script_is_numeric_vt(nargs[0].vt)) {
-                double dn = 0.0; script_to_number(nargs[0], &dn, false);
-                num = script_to_int32(dn);
-                msg.clear();
-            }
-            VARIANT mv; tt_VariantInit(&mv); mv.vt = VT_BSTR; mv.bstrVal = alloc_bstr(msg);
-            inst->set_member(u"message", mv, false, false, false, {}, false);
-            inst->set_member(u"description", mv, false, false, false, {}, false);
-            tt_VariantClear(&mv);
-            VARIANT nv; tt_VariantInit(&nv); nv.vt = VT_BSTR; nv.bstrVal = alloc_bstr(cexpr);
-            inst->set_member(u"name", nv, false, false, false, {}, false);
-            tt_VariantClear(&nv);
-            VARIANT numv; tt_VariantInit(&numv); numv.vt = VT_I4; numv.lVal = num;
-            inst->set_member(u"number", numv, false, false, false, {}, false);
-            for (auto &a : nargs) tt_VariantClear(&a);
-            out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(inst);
-            return S_OK;
-        }
         if (!vbs && cexpr == u"Date") {
             auto *inst = script_make_js_obj(st, u"Date");
             if (!inst) { for (auto &a : nargs) tt_VariantClear(&a); return E_OUTOFMEMORY; }
@@ -11559,7 +11550,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 if (SUCCEEDED(ctor.pdispVal->QueryInterface(IID_TT_ScriptDispatchInternal_, &raw_c)) && raw_c) {
                     auto *sd_c = static_cast<ScriptDispatchObj *>(raw_c);
                     int cbid = sd_c->builtin_id();
-                    if (cbid == JSB_NONE || cbid == JSB_OBJ_CTOR || cbid == JSB_ERR_CTOR) {
+                    if (cbid == JSB_NONE || (cbid == JSB_OBJ_CTOR && sd_c->proc_name_copy() == u"Object") || cbid == JSB_ERR_CTOR) {
                         VARIANT this_v, cres; tt_VariantInit(&this_v); tt_VariantInit(&cres);
                         this_v.vt = VT_DISPATCH; this_v.pdispVal = static_cast<IDispatch *>(inst);
                         sd_c->call_with_this(&this_v, nargs, &cres, nullptr);

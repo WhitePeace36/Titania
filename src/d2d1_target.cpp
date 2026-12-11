@@ -2340,6 +2340,7 @@ static HRESULT make_compatible_rt(RT *parent, const D2D1_SIZE_F *size, const D2D
     if (!o) { b->Release(); return E_OUTOFMEMORY; }
     parent->dev->AddRef();
     rt_setup(o->core, parent->factory, parent->dev, RT_BITMAP, dx, dy);
+    if (options & 1) o->core.usage = D2D1_RENDER_TARGET_USAGE_GDI_COMPATIBLE;
     o->core.pf = pf;
     o->core.set_target(b);
     o->bitmap = b;   /* adopts */
@@ -2490,7 +2491,6 @@ HRESULT WINAPI Factory::CreateWicBitmapRenderTarget(IWICBitmap_ *bmp, const D2D1
     if (pf.format == DXGI_FORMAT_UNKNOWN_) pf.format = wic_dxgi;
     if (pf.alphaMode == D2D1_ALPHA_MODE_UNKNOWN) pf.alphaMode = wic_alpha;
     if (pf.format != wic_dxgi || pf.alphaMode != wic_alpha) return E_INVALIDARG;
-    if (!format_ok(pf)) return D2DERR_UNSUPPORTED_PIXEL_FORMAT;
     Device *dev = nullptr;
     if (FAILED(hr = shared_device(&dev))) return hr;
     Bitmap *b = nullptr;
