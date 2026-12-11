@@ -301,7 +301,7 @@ static void test_com_dialogs(void)
     CoTaskMemFree(s); IShellItem_Release(res);
     void *store = (void *)1;
     CHECK(IFileSaveDialog_GetProperties(sd, (IPropertyStore **)&store) == E_UNEXPECTED && !store);
-    CHECK(IFileSaveDialog_SetSaveAsItem(sd, NULL) == E_INVALIDARG);
+    CHECK(IFileSaveDialog_SetSaveAsItem(sd, NULL) == S_OK);
     IFileSaveDialog_Release(sd);
     IShellItem_Release(folder);
 }

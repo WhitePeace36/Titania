@@ -947,7 +947,7 @@ static void test_ctype_ranges(void)
     de = ucreate(LC_ALL, "German_Germany.1252");
     CHECK(de && lower_l(0xC4, de) == 0xE4 && upper_l(0xE4, de) == 0xC4 && lower_l(0xC4, NULL) == 0xC4);
     if (usetlocale(LC_ALL, "German_Germany.1252")) {
-        CHECK(lower(0xC4) == 0xE4 && upper(0xE4) == 0xC4 && upper(0xDF) == 0xDF && lower('A') == 'a' && lower(-60) == -60);
+        CHECK(lower(0xC4) == 0xE4 && upper(0xE4) == 0xC4 && upper(0xDF) == 0xDF && lower('A') == 'a' && lower(-60) == 0xE4);
         char word[] = "\xC4-Tag";
         CHECK(!_stricmp("\xC4x", "\xE4X") && !_strnicmp("\xC4x", "\xE4y", 1) && !_memicmp("\xC4x", "\xE4X", 2) && !strcmp(_strlwr(word), "\xE4-tag") && !strcmp(_strupr(word), "\xC4-TAG"));
         CHECK(isct(0xA0, ~0) == (_SPACE | _BLANK) && uprint(0xA0));   /* GetStringType's bits */

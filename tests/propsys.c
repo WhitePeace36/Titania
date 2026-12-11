@@ -295,7 +295,8 @@ static void test_property_keys(void)
     /* PSStringFromPropertyKey + PSPropertyKeyFromString */
     WCHAR str[PKEYSTR_MAX];
     CHECK(PSStringFromPropertyKey(&PKEY_AppUserModel_ID, NULL, PKEYSTR_MAX) == E_POINTER);
-    CHECK(PSStringFromPropertyKey(&PKEY_AppUserModel_ID, str, 10) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) && str[0] == 0);
+    str[0] = L'X';
+    CHECK(PSStringFromPropertyKey(&PKEY_AppUserModel_ID, str, 10) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER) && str[0] == L'X');
     CHECK(PSStringFromPropertyKey(&PKEY_AppUserModel_ID, str, PKEYSTR_MAX) == S_OK);
     CHECK(!wcscmp(str, L"{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3} 5"));
 
@@ -468,13 +469,13 @@ static void test_review_regressions(void)
         }
     }
 
-    /* L3: VariantCompare on unsupported types returns nonzero (-1), not 0 (equal) */
+    /* Windows/Wine propsys.c:1024-1027: VariantCompare on unsupported types returns 0 */
     {
         VARIANT v1, v2;
         VariantInit(&v1); VariantInit(&v2);
         v1.vt = VT_UNKNOWN; v1.punkVal = (IUnknown *)1;
         v2.vt = VT_UNKNOWN; v2.punkVal = (IUnknown *)2;
-        CHECK(pVariantCompare(&v1, &v2) != 0);
+        CHECK(pVariantCompare(&v1, &v2) == 0);
     }
 
     /* M4: re-entrant Release() during SetValue / SetValueAndState / SetNamedValue */

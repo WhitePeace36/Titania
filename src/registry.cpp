@@ -3195,7 +3195,20 @@ LONG query_performance(const char16_t *name, DWORD *type, BYTE *data, DWORD *len
 }
 LONG query_value(HANDLE h, const char16_t *name, DWORD *type, BYTE *data, DWORD *len, bool ansi)
 {
-    if (is_performance(h)) return query_performance(name, type, data, len, ansi);
+    if (is_performance(h)) {
+        if ((ULONG_PTR)predefined(h) == 0x80000050u) {
+            tt::ScopedLock l(reg.lock);
+            Key *k = nullptr; bool cr_unused = false;
+            if (find_key(&reg.machine, u"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Perflib\\009", 0, false, 0, &k, &cr_unused, false) == ERROR_SUCCESS && k) {
+                if (const Value *found = find_value(k, Cr{}, name)) {
+                    const Value &v = *found;
+                    if (ansi && is_string_type(v.type)) return copy_out(to_ansi(v.data), v.type, type, data, len, true);
+                    return copy_out(v.data, v.type, type, data, len, ansi);
+                }
+            }
+        }
+        return query_performance(name, type, data, len, ansi);
+    }
     tt::ScopedLock l(reg.lock);
     Cr cr;
     Key *k = key_of(h, nullptr, &cr);
