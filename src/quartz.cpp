@@ -701,8 +701,37 @@ public:
         release_all(ins);
         return hr;
     }
-    void render_outputs(IBaseFilter_ *f, RenderResult *r, int depth)
+    static bool is_stub_mapper_clsid(const GUID &c)
     {
+        static const GUID stubs[] = {
+            { 0x1b544c20, 0xfd0b, 0x11ce, { 0x8c, 0x63, 0x00, 0xaa, 0x00, 0x44, 0xb5, 0x1e } }, /* CLSID_AviSplitter */
+            { 0x336475d0, 0x942a, 0x11ce, { 0xa8, 0x70, 0x00, 0xaa, 0x00, 0x2f, 0xea, 0xb5 } }, /* CLSID_MPEG1Splitter */
+            { 0xd51bd5a1, 0x7548, 0x11cf, { 0xa5, 0x20, 0x00, 0x80, 0xc7, 0x7e, 0xf5, 0x8a } }, /* CLSID_WAVEParser */
+            { 0xcf49d4e0, 0x1115, 0x11ce, { 0xb0, 0x3a, 0x00, 0x20, 0xaf, 0x0b, 0xa7, 0x70 } }, /* CLSID_AVIDec */
+            { 0x1643e180, 0x90f5, 0x11ce, { 0x97, 0xd5, 0x00, 0xaa, 0x00, 0x55, 0x59, 0x5a } }, /* CLSID_Colour */
+            { 0x6a08cf80, 0x0e18, 0x11cf, { 0xa2, 0x4d, 0x00, 0x20, 0xaf, 0xd7, 0x97, 0x67 } }, /* CLSID_ACMWrapper */
+            { 0x4a2286e0, 0x7bef, 0x11ce, { 0x9b, 0xd9, 0x00, 0x00, 0xe2, 0x02, 0x59, 0x9c } }, /* CLSID_CMpegAudioCodec */
+            { 0xfeb50740, 0x7bef, 0x11ce, { 0x9b, 0xd9, 0x00, 0x00, 0xe2, 0x02, 0x59, 0x9c } }, /* CLSID_CMpegVideoCodec */
+            { 0x38be3000, 0xdbf4, 0x11d0, { 0x86, 0x0e, 0x00, 0xa0, 0x24, 0xcf, 0xef, 0x6d } }, /* CLSID_MPEGLayer3Decoder */
+            { 0x94297043, 0xbd82, 0x4dfd, { 0xb0, 0xde, 0x81, 0x77, 0x73, 0x9c, 0x6d, 0x20 } }, /* CLSID_DMOWrapperFilter */
+        };
+        for (const auto &s : stubs) if (c == s) return true;
+        return false;
+    }
+    static bool has_filter(const std::vector<IBaseFilter_ *> &v, IBaseFilter_ *f)
+    {
+        for (auto *x : v) if (x == f) return true;
+        return false;
+    }
+    static bool has_clsid(const std::vector<GUID> &v, const GUID &g)
+    {
+        for (const auto &x : v) if (x == g) return true;
+        return false;
+    }
+    void render_outputs(IBaseFilter_ *f, RenderResult *r, int depth, std::vector<IBaseFilter_ *> &visited, std::vector<GUID> &visited_clsids)
+    {
+        bool pushed = false;
+        if (f && !has_filter(visited, f)) { visited.push_back(f); pushed = true; }
         std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
         for (auto *o : outs) {
             if (is_connected(o)) continue;
@@ -711,9 +740,10 @@ public:
                 if (pi.pFilter) pi.pFilter->Release();
                 if (pi.achName[0] == '~') continue;   /* "~" pin name (not ID) is not rendered (Windows) */
             }
-            render_pin(o, r, depth);
+            render_pin(o, r, depth, visited, visited_clsids);
         }
         release_all(outs);
+        if (pushed) visited.pop_back();
     }
     bool pin_major(IPin_ *p, GUID *major, GUID *sub = nullptr)
     {
@@ -738,9 +768,10 @@ public:
         }
         return ok;
     }
-    bool try_mapper_render(IPin_ *out, const GUID &major, const GUID &sub, RenderResult *r, int depth)
+    bool try_mapper_render(IPin_ *out, const GUID &major, const GUID &sub, RenderResult *r, int depth,
+                           std::vector<IBaseFilter_ *> &visited, std::vector<GUID> &visited_clsids)
     {
-        if (depth >= 4) return false;
+        if (depth >= 4 || major == GUID_NULL_) return false;
         tt::IUnknown *mu = ensure_mapper();
         if (!mu) return false;
         IFilterMapper2_q *fm = nullptr;
@@ -757,7 +788,9 @@ public:
         for (int tried = 0; !rendered && tried < 32 && em->Next(1, &mk, &got) == S_OK && got == 1 && mk; ++tried) {
             IBaseFilter_ *f = nullptr;
             if (mk->BindToObject(nullptr, nullptr, IID_IBaseFilter, (void **)&f) >= 0 && f) {
-                if (AddFilter(f, nullptr) >= 0) {
+                GUID clsid = {};
+                bool have_clsid = f->GetClassID(&clsid) >= 0 && !(clsid == GUID_NULL_);
+                if ((!have_clsid || (!is_stub_mapper_clsid(clsid) && !has_clsid(visited_clsids, clsid))) && AddFilter(f, nullptr) >= 0) {
                     if (connect_to_filter(out, f, nullptr) >= 0) {
                         std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
                         bool has_out = false;
@@ -776,8 +809,10 @@ public:
                             r->ok++;
                             rendered = true;
                         } else {
+                            if (have_clsid) visited_clsids.push_back(clsid);
                             RenderResult subr;
-                            render_outputs(f, &subr, depth + 1);
+                            render_outputs(f, &subr, depth + 1, visited, visited_clsids);
+                            if (have_clsid) visited_clsids.pop_back();
                             if (subr.ok) {
                                 r->ok += subr.ok; r->failed += subr.failed;
                                 r->failed_audio += subr.failed_audio; r->failed_video += subr.failed_video;
@@ -800,6 +835,7 @@ public:
     }
     bool try_mapper_connect(IPin_ *out, IPin_ *in, const GUID &major, const GUID &sub)
     {
+        if (major == GUID_NULL_) return false;
         tt::IUnknown *mu = ensure_mapper();
         if (!mu) return false;
         IFilterMapper2_q *fm = nullptr;
@@ -816,7 +852,9 @@ public:
         for (int tried = 0; !linked && tried < 32 && em->Next(1, &mk, &got) == S_OK && got == 1 && mk; ++tried) {
             IBaseFilter_ *f = nullptr;
             if (mk->BindToObject(nullptr, nullptr, IID_IBaseFilter, (void **)&f) >= 0 && f) {
-                if (AddFilter(f, nullptr) >= 0) {
+                GUID clsid = {};
+                bool skip = f->GetClassID(&clsid) >= 0 && is_stub_mapper_clsid(clsid);
+                if (!skip && AddFilter(f, nullptr) >= 0) {
                     if (connect_to_filter(out, f, nullptr) >= 0) {
                         std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
                         for (auto *o : outs) {
@@ -840,19 +878,21 @@ public:
         em->Release();
         return linked;
     }
-    /* renders the output pin `out`: filters already in the graph (LIFO) first, then mapper/new ones */
-    void render_pin(IPin_ *out, RenderResult *r, int depth)
+    /* renders the output pin `out`: filters already in the graph (LIFO), then Titania's built-ins, then FilterMapper2 */
+    void render_pin(IPin_ *out, RenderResult *r, int depth, std::vector<IBaseFilter_ *> &visited, std::vector<GUID> &visited_clsids)
     {
         GUID major = {}, sub = {};
         pin_major(out, &major, &sub);
         bool video = major == MEDIATYPE_Video, audio = major == MEDIATYPE_Audio;
         if (depth > 8) { r->failed++; return; }
         IBaseFilter_ *self = pin_filter(out);
+        bool pushed_self = false;
+        if (self && !has_filter(visited, self)) { visited.push_back(self); pushed_self = true; }
         /* filters in the graph (LIFO: most recently added first) */
         std::vector<IBaseFilter_ *> existing;
         existing.reserve(filters_.size());
         for (size_t idx = filters_.size(); idx-- > 0; )
-            if (filters_[idx].f != self) existing.push_back(filters_[idx].f);
+            if (!has_filter(visited, filters_[idx].f)) existing.push_back(filters_[idx].f);
         for (auto *f : existing) {
             if (!find(f)) continue;
             if (connect_to_filter(out, f, nullptr) < 0) continue;
@@ -869,26 +909,26 @@ public:
                 break;
             }
             release_all(outs);
-            if (!has_renderable_out) { r->ok++; return; }
+            if (!has_renderable_out) { r->ok++; if (pushed_self) visited.pop_back(); return; }
             RenderResult subr;
-            render_outputs(f, &subr, depth + 1);
+            render_outputs(f, &subr, depth + 1, visited, visited_clsids);
             if (subr.ok) {
                 r->ok += subr.ok; r->failed += subr.failed;
                 r->failed_audio += subr.failed_audio; r->failed_video += subr.failed_video;
+                if (pushed_self) visited.pop_back();
                 return;
             }
             IPin_ *peer = nullptr;
             if (out->ConnectedTo(&peer) >= 0 && peer) { peer->Disconnect(); peer->Release(); }
             out->Disconnect();
         }
-        if (try_mapper_render(out, major, sub, r, depth)) return;
-        /* Titania's filters for the type */
+        /* Titania's real built-in splitter/renderers first so stub mapper entries cannot preempt playback */
         struct Cand { HRESULT (*create)(const GUID &, void **); const WCHAR *name; };
         std::vector<Cand> cands;
         if (major == MEDIATYPE_Stream) cands.push_back({ create_ffmpeg_splitter, DSW("Splitter") });
         else if (video) cands.push_back({ create_vmr7, DSW("Video Renderer") });
         else if (audio) { cands.push_back({ create_dsound_renderer, DSW("Default DirectSound Device") }); cands.push_back({ create_waveout_renderer, DSW("Default WaveOut Device") }); }
-        else cands.push_back({ create_ffmpeg_splitter, DSW("Splitter") });   /* any stream FFmpeg may read */
+        else if (major == GUID_NULL_) cands.push_back({ create_ffmpeg_splitter, DSW("Splitter") });
         for (auto &c : cands) {
             IBaseFilter_ *f = nullptr;
             if (add_new(c.create, c.name, &f) < 0) continue;
@@ -896,14 +936,20 @@ public:
             std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
             bool has_outputs = !outs.empty();
             release_all(outs);
-            if (!has_outputs) { f->Release(); r->ok++; return; }
+            if (!has_outputs) { f->Release(); r->ok++; if (pushed_self) visited.pop_back(); return; }
             RenderResult sub;
-            render_outputs(f, &sub, depth + 1);
+            render_outputs(f, &sub, depth + 1, visited, visited_clsids);
             if (!sub.ok) { disconnect_all(f); remove_new(f); r->failed += sub.failed ? sub.failed : 1; continue; }
             r->ok += sub.ok; r->failed += sub.failed; r->failed_audio += sub.failed_audio; r->failed_video += sub.failed_video;
             f->Release();
+            if (pushed_self) visited.pop_back();
             return;
         }
+        if (try_mapper_render(out, major, sub, r, depth, visited, visited_clsids)) {
+            if (pushed_self) visited.pop_back();
+            return;
+        }
+        if (pushed_self) visited.pop_back();
         if (major == MEDIATYPE_Stream) r->unsupported = true;
         r->failed++;
         if (video) r->failed_video++;
@@ -965,23 +1011,25 @@ public:
                     release_all(ins);
                 }
                 if (linked) break;
+                /* through Titania's real splitter/decoder first, then FilterMapper2 for custom types */
+                if (add_new(create_ffmpeg_splitter, DSW("Splitter"), &f) >= 0) {
+                    if (connect_to_filter(out, f, nullptr) >= 0) {
+                        std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
+                        for (auto *o : outs)
+                            if (o->Connect(in, nullptr) >= 0) { res = S_OK; break; }
+                        release_all(outs);
+                    }
+                    if (res < 0) {
+                        disconnect_all(f);
+                        remove_new(f);
+                        f = nullptr;
+                    }
+                }
+                if (res >= 0) break;
                 {
                     GUID major = {}, sub = {};
                     pin_major(out, &major, &sub);
                     if (try_mapper_connect(out, in, major, sub)) { res = S_OK; break; }
-                }
-                /* through the splitter/decoder */
-                if (add_new(create_ffmpeg_splitter, DSW("Splitter"), &f) < 0) { res = VFW_E_CANNOT_CONNECT; break; }
-                if (connect_to_filter(out, f, nullptr) >= 0) {
-                    std::vector<IPin_ *> outs = filter_pins(f, PINDIR_OUTPUT);
-                    for (auto *o : outs)
-                        if (o->Connect(in, nullptr) >= 0) { res = S_OK; break; }
-                    release_all(outs);
-                }
-                if (res < 0) {
-                    disconnect_all(f);
-                    remove_new(f);
-                    f = nullptr;
                 }
             } while (0);
         }
@@ -998,7 +1046,9 @@ public:
         if (out->QueryDirection(&d) < 0 || d != PINDIR_OUTPUT) return VFW_E_INVALID_DIRECTION;
         if (is_connected(out)) return VFW_E_ALREADY_CONNECTED;
         RenderResult r;
-        render_pin(out, &r, 0);
+        std::vector<IBaseFilter_ *> visited;
+        std::vector<GUID> visited_clsids;
+        render_pin(out, &r, 0, visited, visited_clsids);
         return result_of(r);
     }
     HRESULT WINAPI RenderEx(IPin_ *pin, DWORD flags, DWORD *ctx) override
@@ -1037,7 +1087,9 @@ public:
             hr = AddSourceFilter(file, file, &src);
             if (hr < 0) return hr;
             RenderResult r;
-            render_outputs(src, &r, 0);
+            std::vector<IBaseFilter_ *> visited;
+            std::vector<GUID> visited_clsids;
+            render_outputs(src, &r, 0, visited, visited_clsids);
             hr = result_of(r);
             if (hr < 0) { disconnect_all(src); RemoveFilter(src); }
         }

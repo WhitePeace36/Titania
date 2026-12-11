@@ -245,6 +245,9 @@ LRESULT WINAPI header_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x2005: { bool o = d->unicode_notify; d->unicode_notify = wp != 0; return o; }   /* CCM_SETUNICODEFORMAT */
     case 0x2006: return d->unicode_notify;                                                 /* CCM_GETUNICODEFORMAT */
+    case 0x0055:                                                                           /* WM_NOTIFYFORMAT */
+        if (lp == 4 /* NF_REQUERY */) d->unicode_notify = parent_unicode(h);
+        return d->unicode_notify ? 2 : 1;
     case 0x0201: {   /* WM_LBUTTONDOWN */
         UINT f; POINT pt = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
         int i = hd_hittest(d, pt, &f);
@@ -536,11 +539,11 @@ RECT sub_rect(listview *v, int i, int sub, int code)
     return r;
 }
 /* hit-testing in client coordinates */
-int hittest(listview *v, POINT pt, UINT *flags, int *sub)
+int hittest(listview *v, POINT pt, UINT *flags, int *sub, bool subitem_msg = false)
 {
     RECT c; client_rect(v->hwnd, &c);
     *flags = 0;
-    if (sub && view(v) == LV_REPORT) {
+    if (subitem_msg && sub && view(v) == LV_REPORT) {
         int col = -1;
         for (size_t k = 0; k < v->cols.size(); k++) {
             int l = col_left(v, (int)k) - v->xoff;
@@ -549,8 +552,14 @@ int hittest(listview *v, POINT pt, UINT *flags, int *sub)
         if (col < 0) { *sub = -1; *flags = LVHT_NOWHERE; return -1; }
         int hh = header_height(v), rh = row_height(v), n = count(v);
         int dy = pt.y - hh;
-        int row = v->top + (dy >= 0 ? dy / rh : -((-dy + rh - 1) / rh));
         *sub = col;
+        if (dy < 0) {
+            int above = -((-dy + rh - 1) / rh);
+            if (v->top == 0 && above <= -2) { *flags = LVHT_ONITEMLABEL; return above; }
+            *flags = LVHT_NOWHERE;
+            return -1;
+        }
+        int row = v->top + dy / rh;
         if (row >= 0 && row < n) {
             if (col == 0) {
                 RECT b = bounds(v, row), st = { part(v, row, 1).left - state_w(v), b.top, part(v, row, 1).left, b.bottom };
@@ -563,7 +572,6 @@ int hittest(listview *v, POINT pt, UINT *flags, int *sub)
             }
             return row;
         }
-        if (row <= -2) { *flags = LVHT_ONITEMLABEL; return row; }
         *flags = LVHT_NOWHERE;
         return -1;
     }
@@ -585,6 +593,12 @@ int hittest(listview *v, POINT pt, UINT *flags, int *sub)
         else if (pt_in(lb, pt)) *flags = LVHT_ONITEMLABEL;
         else if (view(v) == LV_REPORT && (v->ex & LVS_EX_FULLROWSELECT)) *flags = LVHT_ONITEMLABEL;
         else continue;
+        if (sub && view(v) == LV_REPORT) {
+            for (size_t k = 0; k < v->cols.size(); k++) {
+                RECT s = sub_rect(v, i, (int)k, 0);
+                if (k && pt.x >= s.left && pt.x < s.right) { *sub = (int)k; break; }
+            }
+        }
         return i;
     }
     *flags = LVHT_NOWHERE;
@@ -1307,10 +1321,11 @@ void end_edit(listview *v, bool cancel)
         else { text_out(t, abuf.data(), (int)abuf.size(), true); di.item.pszText = abuf.data(); di.item.cchTextMax = (int)abuf.size(); }
     }
     LRESULT r = lv_notify(v, &di.hdr, v->unicode_notify ? LVN_ENDLABELEDITW : LVN_ENDLABELEDITA);
-    v->edit = nullptr; v->edit_item = -1; v->ending_edit = false;
-    label_edit_finish(e);
+    v->ending_edit = false;
+    if (v->edit == e) { v->edit = nullptr; v->edit_item = -1; }
+    if (!v->dead) label_edit_finish(e);
     if (v->dead) return;
-    if (had_focus || !get_focus()) set_focus(v->hwnd);
+    if (!v->edit && (had_focus || !get_focus())) set_focus(v->hwnd);
     if (v->dead) return;
     if (!cancel && r && valid(v, i) && !owner_data(v) && !v->items[(size_t)i].cb) { v->items[(size_t)i].text = t; v->cached_list_cx = -1; redraw(v); }
 }
@@ -1615,7 +1630,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         LVHITTESTINFO_ *hi = (LVHITTESTINFO_ *)lp;
         if (!hi) return -1;
         int sub = 0;
-        hi->iItem = hittest(v, hi->pt, &hi->flags, m == 0x1039 ? &sub : nullptr);
+        hi->iItem = hittest(v, hi->pt, &hi->flags, m == 0x1039 ? &sub : nullptr, m == 0x1039);
         if (m == 0x1039) hi->iSubItem = sub;
         return hi->iItem;
     }

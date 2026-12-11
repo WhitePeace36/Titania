@@ -67,7 +67,6 @@ public:
     PassThruPosition position_;
     GrabOut(BaseFilter *f, BasePin *in) : OutputPin(f, DSW("Output"), DSW("Out")), seeking_(this, in), position_(this, &seeking_) {}
     HRESULT check_type(const AM_MEDIA_TYPE *mt) override;
-    HRESULT get_type(int i, AM_MEDIA_TYPE *mt) override;
     HRESULT on_connect(IPin_ *peer) override;
     void buffer_props(ALLOCATOR_PROPERTIES *p) override;
     HRESULT WINAPI Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt) override;
@@ -102,7 +101,7 @@ public:
     GrabOut *out_;
     GrabberImpl sg_{ this };
     AM_MEDIA_TYPE want_ = {};
-    bool one_shot_ = false, buffer_ = false, done_ = false, have_ = false, flushing_ = false;
+    bool one_shot_ = false, buffer_ = false, done_ = false, have_ = false;
     std::vector<BYTE> buf_;
     pthread_mutex_t cb_lock_ = PTHREAD_MUTEX_INITIALIZER;
     GrabCbBox *cb_ = nullptr;
@@ -124,16 +123,14 @@ public:
     }
     HRESULT on_pause() override
     {
-        if (state_ == State_Stopped) { done_ = false; flushing_ = false; }
+        if (state_ == State_Stopped) done_ = false;
         return S_OK;
     }
     HRESULT receive(InputPin *, IMediaSample_ *s) override
     {
-        bool out_conn = false;
         {
             tt::ScopedLock l(lock_);
-            out_conn = out_->connected();
-            if (state_ == State_Stopped && out_conn) return VFW_E_WRONG_STATE;
+            if (state_ == State_Stopped && out_->connected()) return VFW_E_WRONG_STATE;
             if (done_) return S_FALSE;
         }
         BYTE *p = nullptr;
@@ -176,12 +173,11 @@ public:
     HRESULT end_of_stream(InputPin *) override { return out_->connected() ? out_->deliver_eos() : S_OK; }
     HRESULT begin_flush(InputPin *) override
     {
-        { tt::ScopedLock l(lock_); flushing_ = true; }
         return out_->connected() ? out_->deliver_begin_flush() : S_OK;
     }
     HRESULT end_flush(InputPin *) override
     {
-        { tt::ScopedLock l(lock_); flushing_ = false; done_ = false; }
+        { tt::ScopedLock l(lock_); done_ = false; }
         return out_->connected() ? out_->deliver_end_flush() : S_OK;
     }
     HRESULT new_segment(InputPin *, REFERENCE_TIME a, REFERENCE_TIME b, double r) override
@@ -240,13 +236,20 @@ HRESULT WINAPI GrabOut::EnumMediaTypes(IEnumMediaTypes_ **out)
 HRESULT GrabOut::on_connect(IPin_ *peer)
 {
     Grabber *g = (Grabber *)filter_;
-    if (g->in_->alloc_) {
-        if (peer->QueryInterface(IID_IMemInputPin, (void **)&input_) < 0) { input_ = nullptr; return E_NOINTERFACE; }
-        if (input_->NotifyAllocator(g->in_->alloc_, FALSE) >= 0) {
-            alloc_ = g->in_->alloc_;
-            alloc_->AddRef();
+    IMemAllocator_ *up_alloc = g->in_->alloc_;
+    BOOL up_ro = g->in_->readonly_ ? TRUE : FALSE;
+    if (up_alloc) {
+        up_alloc->AddRef();
+        if (peer->QueryInterface(IID_IMemInputPin, (void **)&input_) < 0) {
+            input_ = nullptr;
+            up_alloc->Release();
+            return E_NOINTERFACE;
+        }
+        if (input_->NotifyAllocator(up_alloc, up_ro) >= 0) {
+            alloc_ = up_alloc;
             return S_OK;
         }
+        up_alloc->Release();
         input_->Release();
         input_ = nullptr;
     }
@@ -286,6 +289,10 @@ HRESULT WINAPI GrabOut::Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
                     if (tr >= 0) { hr = tr; break; }
                 }
             }
+            if (hr < 0 && g->in_->connected() && mt_match(mt, &g->in_->mt_) && check_type(&g->in_->mt_) == S_OK) {
+                HRESULT tr = try_connect(receiver, &g->in_->mt_);
+                if (tr >= 0) hr = tr;
+            }
         }
     }
     if (e) e->Release();
@@ -314,12 +321,6 @@ HRESULT WINAPI GrabOut::Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
         in_peer->Release();
     }
     return hr;
-}
-HRESULT GrabOut::get_type(int i, AM_MEDIA_TYPE *mt)
-{
-    Grabber *g = (Grabber *)filter_;
-    if (i != 0 || !g->in_->connected()) return VFW_S_NO_MORE_ITEMS;
-    return mt_copy(mt, &g->in_->mt_);
 }
 void GrabOut::buffer_props(ALLOCATOR_PROPERTIES *p)
 {
