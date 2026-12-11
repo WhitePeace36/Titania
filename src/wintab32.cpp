@@ -542,7 +542,7 @@ static HCTX wt_open_impl(HWND hWnd, const LOGCONTEXTW *lc, BOOL fEnable)
     if (st->ctx.lcPktRate == 0) st->ctx.lcPktRate = 133;
     st->enabled = fEnable != 0;
     st->ctx.lcStatus = st->enabled ? CXS_ONTOP : CXS_DISABLED;
-    st->queue_cap = 32;
+    st->queue_cap = 50;
     g_contexts.push_back(st);
     pthread_mutex_unlock(&g_wt_mu);
     return st->handle;

@@ -278,6 +278,7 @@ class ShutdownAsyncAction final : public IAsyncAction_CM {
     AsyncHandlerNode *handler_node_ = nullptr;
     bool handler_assigned_ = false;
     bool handler_invoked_ = false;
+    bool closed_ = false;
     AsyncInfoTearOff info_iface_{ this };
 
     ~ShutdownAsyncAction()
@@ -338,6 +339,11 @@ public:
         }
         AsyncHandlerNode *to_invoke = nullptr;
         pthread_mutex_lock(&lock_);
+        if (closed_) {
+            pthread_mutex_unlock(&lock_);
+            if (node) node->release();
+            return E_ILLEGAL_METHOD_CALL_;
+        }
         if (handler_assigned_) {
             pthread_mutex_unlock(&lock_);
             if (node) node->release();
@@ -361,9 +367,14 @@ public:
     }
     HRESULT WINAPI get_Completed(IAsyncActionCompletedHandler_CM **handler) override
     {
-        if (!handler) return E_POINTER;
+        if (!handler || !tt_mem_writable(handler, sizeof(*handler))) return E_POINTER;
+        *handler = nullptr;
         AsyncHandlerNode *node = nullptr;
         pthread_mutex_lock(&lock_);
+        if (closed_) {
+            pthread_mutex_unlock(&lock_);
+            return E_ILLEGAL_METHOD_CALL_;
+        }
         node = handler_node_;
         if (node) node->addref();
         pthread_mutex_unlock(&lock_);
@@ -377,25 +388,57 @@ public:
     {
         pthread_mutex_lock(&lock_);
         int32_t st = status_;
+        bool cl = closed_;
         pthread_mutex_unlock(&lock_);
+        if (cl) return E_ILLEGAL_METHOD_CALL_;
         return st == ASYNC_COMPLETED_ ? S_OK : E_ILLEGAL_METHOD_CALL_;
     }
 
-    HRESULT info_get_id(UINT32 *id) { if (!id) return E_POINTER; *id = id_; return S_OK; }
-    HRESULT info_get_status(int32_t *st)
+    HRESULT info_get_id(UINT32 *id)
     {
-        if (!st) return E_POINTER;
+        if (!id || !tt_mem_writable(id, sizeof(*id))) return E_POINTER;
         pthread_mutex_lock(&lock_);
-        *st = status_;
+        bool cl = closed_;
         pthread_mutex_unlock(&lock_);
+        if (cl) return E_ILLEGAL_METHOD_CALL_;
+        *id = id_;
         return S_OK;
     }
-    HRESULT info_get_error(HRESULT *err) { if (!err) return E_POINTER; *err = S_OK; return S_OK; }
+    HRESULT info_get_status(int32_t *st)
+    {
+        if (!st || !tt_mem_writable(st, sizeof(*st))) return E_POINTER;
+        pthread_mutex_lock(&lock_);
+        bool cl = closed_;
+        int32_t cur = status_;
+        pthread_mutex_unlock(&lock_);
+        if (cl) { *st = 4; return E_ILLEGAL_METHOD_CALL_; }
+        *st = cur;
+        return S_OK;
+    }
+    HRESULT info_get_error(HRESULT *err)
+    {
+        if (!err || !tt_mem_writable(err, sizeof(*err))) return E_POINTER;
+        pthread_mutex_lock(&lock_);
+        bool cl = closed_;
+        pthread_mutex_unlock(&lock_);
+        if (cl) return E_ILLEGAL_METHOD_CALL_;
+        *err = S_OK;
+        return S_OK;
+    }
+    HRESULT info_cancel()
+    {
+        pthread_mutex_lock(&lock_);
+        bool cl = closed_;
+        pthread_mutex_unlock(&lock_);
+        return cl ? E_ILLEGAL_METHOD_CALL_ : S_OK;
+    }
 
     void close()
     {
         AsyncHandlerNode *drop = nullptr;
         pthread_mutex_lock(&lock_);
+        closed_ = true;
+        status_ = 4;
         drop = handler_node_;
         handler_node_ = nullptr;
         pthread_mutex_unlock(&lock_);
@@ -406,6 +449,10 @@ public:
     {
         AsyncHandlerNode *to_invoke = nullptr;
         pthread_mutex_lock(&lock_);
+        if (closed_) {
+            pthread_mutex_unlock(&lock_);
+            return;
+        }
         status_ = ASYNC_COMPLETED_;
         if (handler_node_ && !handler_invoked_) {
             handler_invoked_ = true;
@@ -431,7 +478,7 @@ HRESULT WINAPI AsyncInfoTearOff::GetTrustLevel(int *level) { return owner->GetTr
 HRESULT WINAPI AsyncInfoTearOff::get_Id(UINT32 *id) { return owner->info_get_id(id); }
 HRESULT WINAPI AsyncInfoTearOff::get_Status(int32_t *status) { return owner->info_get_status(status); }
 HRESULT WINAPI AsyncInfoTearOff::get_ErrorCode(HRESULT *errorCode) { return owner->info_get_error(errorCode); }
-HRESULT WINAPI AsyncInfoTearOff::Cancel() { return S_OK; }
+HRESULT WINAPI AsyncInfoTearOff::Cancel() { return owner->info_cancel(); }
 HRESULT WINAPI AsyncInfoTearOff::Close() { owner->close(); return S_OK; }
 
 /* ---- Forward declarations & global HWND/TID tables */
@@ -1387,13 +1434,13 @@ public:
 
 HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQueueController_CM **out)
 {
-    if (!out) return E_POINTER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
     if (options.dwSize != sizeof(DispatcherQueueOptions_)) return E_INVALIDARG;
     if (options.threadType != DQTYPE_DEDICATED_ && options.threadType != DQTYPE_CURRENT_) return E_INVALIDARG;
     if (options.threadType == DQTYPE_DEDICATED_ &&
         (options.apartmentType < DQTAT_NONE_ || options.apartmentType > DQTAT_STA_))
         return E_INVALIDARG;
-    *out = nullptr;
 
     if (options.threadType == DQTYPE_CURRENT_) {
         DWORD tid = cm_current_tid();

@@ -3233,7 +3233,12 @@ static WINAPI BOOL tt_CreateEnvironmentBlock(void **env, HANDLE token, BOOL inhe
     *env = b;
     return TRUE;
 }
-static WINAPI BOOL tt_DestroyEnvironmentBlock(void *env) { if (env) tt_heap_free(env); return TRUE; }
+static WINAPI BOOL tt_DestroyEnvironmentBlock(void *env)
+{
+    if (!env) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    tt_heap_free(env);
+    return TRUE;
+}
 /* ExpandEnvironmentStringsForUser: %VAR% expanded against the user's environment, which is the environment
  * CreateEnvironmentBlock gives (one user per prefix); TRUE when it fits dst (dwSize characters with the NUL),
  * else ERROR_INSUFFICIENT_BUFFER. EdgeUpdate's downloader delay-loads the W function. */

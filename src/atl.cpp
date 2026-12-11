@@ -1402,7 +1402,16 @@ void atl_cs_del(ATL_CS *cs)
 static WINAPI HRESULT tt_AtlModuleInit(ATL_MODULEW_ *pM, ATL_OBJMAP_ENTRYW_ *p, HINSTANCE h)
 {
     if (!pM || !tt_mem_readable(pM, sizeof(UINT))) return E_INVALIDARG;
-    if (pM->cbSize < offsetof(ATL_MODULEW_, dwAtlBuildVer) || pM->cbSize > 65536u) return E_INVALIDARG;
+    constexpr UINT sz_v21 = (UINT)offsetof(ATL_MODULEW_, dwAtlBuildVer);
+    constexpr UINT sz_v30 = (UINT)sizeof(ATL_MODULEW_);
+#if TT_64
+    constexpr UINT sz_v30_pad = (UINT)(sizeof(ATL_MODULEW_) + sizeof(void *));
+    if (pM->cbSize != sz_v21 && pM->cbSize != sz_v30 && pM->cbSize != sz_v30_pad)
+        return E_INVALIDARG;
+#else
+    if (pM->cbSize != sz_v21 && pM->cbSize != sz_v30)
+        return E_INVALIDARG;
+#endif
     if (!tt_mem_writable(pM, pM->cbSize)) return E_INVALIDARG;
     pM->m_hInst = h;
     pM->m_hInstResource = h;
@@ -1454,7 +1463,8 @@ static WINAPI HRESULT tt_AtlModuleTerm(ATL_MODULEW_ *pM)
 
 static WINAPI HRESULT tt_AtlModuleAddTermFunc(ATL_MODULEW_ *pM, ATL_TERMFUNC_ pFunc, DWORD_PTR dw)
 {
-    if (!pM || !pFunc || pM->cbSize < sizeof(ATL_MODULEW_)) return E_INVALIDARG;
+    if (!pM || !pFunc) return E_INVALIDARG;
+    if (pM->cbSize < sizeof(ATL_MODULEW_)) return S_OK;
     auto *elem = (ATL_TERMFUNC_ELEM_ *)tt_heap_alloc(sizeof(ATL_TERMFUNC_ELEM_), false);
     if (!elem) return E_OUTOFMEMORY;
     elem->pFunc = pFunc;
@@ -1702,7 +1712,7 @@ static WINAPI WORD tt_AtlModuleRegisterWndClassInfoW(ATL_MODULEW_ *pm, ATL_WNDCL
             wci->m_wc.hInstance = pm->m_hInst;
             if (!wci->m_wc.lpszClassName) {
                 char tmp[32];
-                snprintf(tmp, sizeof(tmp), "ATL:%p", (void *)&wci->m_wc);
+                snprintf(tmp, sizeof(tmp), "ATL:%0*llX", (int)(sizeof(void *) * 2), (unsigned long long)(uintptr_t)&wci->m_wc);
                 size_t max_chars = sizeof(wci->m_szAutoName) / sizeof(WCHAR);
                 size_t i = 0;
                 for (; i + 1 < max_chars && tmp[i]; i++)
@@ -1746,7 +1756,8 @@ static WINAPI WORD tt_AtlModuleRegisterWndClassInfoA(ATL_MODULEW_ *pm, ATL_WNDCL
             }
             wci->m_wc.hInstance = pm->m_hInst;
             if (!wci->m_wc.lpszClassName) {
-                snprintf(wci->m_szAutoName, sizeof(wci->m_szAutoName), "ATL:%p", (void *)&wci->m_wc);
+                snprintf(wci->m_szAutoName, sizeof(wci->m_szAutoName), "ATL:%0*llX",
+                         (int)(sizeof(void *) * 2), (unsigned long long)(uintptr_t)&wci->m_wc);
                 wci->m_wc.lpszClassName = wci->m_szAutoName;
             }
             if (!wci->m_wc.hCursor && wci->m_lpszCursorID && lc)

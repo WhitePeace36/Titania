@@ -411,8 +411,11 @@ public:
 
 class SWbemSecurity final : public tt::Com<SWbemSecurity, ISWbemSecurity> {
     LONG imp_ = 3;   /* wbemImpersonationLevelImpersonate */
-    LONG auth_ = 0;  /* wbemAuthenticationLevelDefault */
+    bool has_auth_;
+    LONG auth_;
 public:
+    explicit SWbemSecurity(bool has_auth = true, LONG auth = 6 /* wbemAuthenticationLevelPktPrivacy */)
+        : has_auth_(has_auth), auth_(auth) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ISWbemSecurity, &IID_IDispatch_ }); }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n) return E_POINTER; *n = 0; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { if (ti) *ti = nullptr; return E_NOTIMPL; }
@@ -436,8 +439,14 @@ public:
     }
     HRESULT WINAPI get_ImpersonationLevel(LONG *l) override { if (!l) return E_POINTER; *l = imp_; return S_OK; }
     HRESULT WINAPI put_ImpersonationLevel(LONG l) override { imp_ = l; return S_OK; }
-    HRESULT WINAPI get_AuthenticationLevel(LONG *l) override { if (!l) return E_POINTER; *l = auth_; return S_OK; }
-    HRESULT WINAPI put_AuthenticationLevel(LONG l) override { auth_ = l; return S_OK; }
+    HRESULT WINAPI get_AuthenticationLevel(LONG *l) override
+    {
+        if (!l) return E_POINTER;
+        if (!has_auth_) return WBEM_E_FAILED;
+        *l = auth_;
+        return S_OK;
+    }
+    HRESULT WINAPI put_AuthenticationLevel(LONG l) override { auth_ = l; has_auth_ = true; return S_OK; }
     HRESULT WINAPI get_Privileges(ISWbemPrivilegeSet **p) override { if (p) *p = nullptr; return E_NOTIMPL; }
 };
 
@@ -1095,11 +1104,13 @@ public:
 
 /* ------------------------------------------------------------------ ISWbemObject (with dynamic WMI property IDispatch) */
 
-constexpr DISPID DYN_PROP_BASE = 0x01000000;
+constexpr DISPID DYN_METHOD_BASE = 0x01000001;
+constexpr DISPID DYN_PROP_BASE   = 0x01800001;
 
 class SWbemObject final : public tt::Com<SWbemObject, ISWbemObject> {
     IWbemClassObject *obj_;
     std::vector<std::u16string> dyn_props_;
+    std::vector<std::u16string> dyn_methods_;
     pthread_mutex_t dyn_lock_ = PTHREAD_MUTEX_INITIALIZER;
 public:
     explicit SWbemObject(IWbemClassObject *obj) : obj_(obj) { obj_->AddRef(); }
@@ -1110,7 +1121,7 @@ public:
     {
         return qi(iid, out, { &IID_ISWbemObject, &IID_IDispatch_ });
     }
-    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n) return E_POINTER; *n = 0; return S_OK; }
+    HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n) return E_POINTER; *n = 1; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **ti) override { if (ti) *ti = nullptr; return E_NOTIMPL; }
     HRESULT WINAPI GetIDsOfNames(const GUID &, WCHAR **names, UINT count, LCID, DISPID *ids) override
     {
@@ -1141,6 +1152,22 @@ public:
             ids[0] = found;
             return count == 1 ? S_OK : DISP_E_UNKNOWNNAME;
         }
+        /* Dynamic WMI method lookup on the underlying IWbemClassObject */
+        if (SUCCEEDED(obj_->GetMethod(names[0], 0, nullptr, nullptr))) {
+            std::u16string mn((const char16_t *)names[0]);
+            pthread_mutex_lock(&dyn_lock_);
+            DISPID found = DISPID_UNKNOWN_;
+            for (size_t i = 0; i < dyn_methods_.size(); i++) {
+                if (ieq_u16(dyn_methods_[i], mn)) { found = DYN_METHOD_BASE + (DISPID)i; break; }
+            }
+            if (found == DISPID_UNKNOWN_) {
+                found = DYN_METHOD_BASE + (DISPID)dyn_methods_.size();
+                dyn_methods_.push_back(std::move(mn));
+            }
+            pthread_mutex_unlock(&dyn_lock_);
+            ids[0] = found;
+            return count == 1 ? S_OK : DISP_E_UNKNOWNNAME;
+        }
         return DISP_E_UNKNOWNNAME;
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *p, VARIANT *res, EXCEPINFO *, UINT *) override
@@ -1160,6 +1187,13 @@ public:
             }
             if (!res) return S_OK;
             return obj_->Get((LPCWSTR)pn.c_str(), 0, res, nullptr, nullptr);
+        }
+        if (id >= DYN_METHOD_BASE) {
+            size_t idx = (size_t)(id - DYN_METHOD_BASE);
+            pthread_mutex_lock(&dyn_lock_);
+            if (idx >= dyn_methods_.size()) { pthread_mutex_unlock(&dyn_lock_); return DISP_E_MEMBERNOTFOUND; }
+            pthread_mutex_unlock(&dyn_lock_);
+            return WBEM_E_METHOD_NOT_IMPLEMENTED;
         }
         switch (id) {
         case 15: { ISWbemObject *c = nullptr; HRESULT hr = Clone_(&c); if (SUCCEEDED(hr)) set_result_disp(res, c); return hr; }
@@ -1437,9 +1471,11 @@ HRESULT WINAPI SWbemObject::get_Methods_(ISWbemMethodSet **m)
 
 class SWbemObjectSet final : public tt::Com<SWbemObjectSet, ISWbemObjectSet> {
     std::vector<IWbemClassObject *> objs_;
+    ISWbemServices *parent_ = nullptr;
 public:
-    explicit SWbemObjectSet(IEnumWbemClassObject *en)
+    explicit SWbemObjectSet(IEnumWbemClassObject *en, ISWbemServices *parent = nullptr) : parent_(parent)
     {
+        if (parent_) parent_->AddRef();
         if (!en) return;
         for (;;) {
             IWbemClassObject *o = nullptr; ULONG got = 0;
@@ -1449,7 +1485,7 @@ public:
             if (hr == WBEM_S_FALSE) break;
         }
     }
-    ~SWbemObjectSet() { for (auto *o : objs_) o->Release(); }
+    ~SWbemObjectSet() { for (auto *o : objs_) o->Release(); if (parent_) parent_->Release(); }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ISWbemObjectSet, &IID_IDispatch_ }); }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (!n) return E_POINTER; *n = 0; return S_OK; }
@@ -1653,7 +1689,7 @@ public:
         HRESULT hr = svc_->CreateInstanceEnum(cls, flags, ctx, &en);
         if (ctx) ctx->Release();
         if (FAILED(hr) || !en) return FAILED(hr) ? hr : WBEM_E_FAILED;
-        *set = new (std::nothrow) SWbemObjectSet(en);
+        *set = new (std::nothrow) SWbemObjectSet(en, this);
         en->Release();
         return *set ? S_OK : E_OUTOFMEMORY;
     }
@@ -1671,7 +1707,7 @@ public:
         if (ctx) ctx->Release();
         if (wql != lang) tt_SysFreeString(wql);
         if (FAILED(hr) || !en) return FAILED(hr) ? hr : WBEM_E_FAILED;
-        *set = new (std::nothrow) SWbemObjectSet(en);
+        *set = new (std::nothrow) SWbemObjectSet(en, this);
         en->Release();
         return *set ? S_OK : E_OUTOFMEMORY;
     }
@@ -1743,7 +1779,7 @@ public:
         svc->Release();
         return *out ? S_OK : E_OUTOFMEMORY;
     }
-    HRESULT WINAPI get_Security_(ISWbemSecurity **sec) override { if (!sec) return E_POINTER; *sec = new (std::nothrow) SWbemSecurity(); return *sec ? S_OK : E_OUTOFMEMORY; }
+    HRESULT WINAPI get_Security_(ISWbemSecurity **sec) override { if (!sec) return E_POINTER; *sec = new (std::nothrow) SWbemSecurity(false, 0); return *sec ? S_OK : E_OUTOFMEMORY; }
 };
 
 /* ------------------------------------------------------------------ CLSID_WinMGMTS (IParseDisplayName for "winmgmts:") */

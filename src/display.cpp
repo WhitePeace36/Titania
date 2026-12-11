@@ -409,6 +409,8 @@ void tt_display_adapters(std::vector<tt_display_adapter> &out)
         tt_display_adapter a;
         memset(&a, 0, sizeof a);
         a.cls = 0x030000;
+        a.ven = 0x1414; /* Microsoft Basic Render Driver */
+        a.dev = 0x008C;
         a.hash = 0x54540001;
         a.vram_total = 2ULL << 30;
         a.shared_mem = shared;

@@ -123,6 +123,32 @@ BOOL encode_string(const BYTE *d, DWORD n, DWORD flags, std::string &o)
         else if (!nocrlf) o += "\r\n";
         break;
     }
+    case 5: case 0xa: case 0xb: {
+        bool has_addr = (type == 0xa || type == 0xb);
+        bool has_ascii = (type == 5 || type == 0xb);
+        const char *leol = nocr ? "\n" : (nocrlf ? "" : "\r\n");
+        char b[16];
+        for (DWORD row = 0; row < n; row += 16) {
+            DWORD cnt = std::min<DWORD>(16u, n - row);
+            if (has_addr) { snprintf(b, sizeof b, "%04x\t", (unsigned)row); o += b; }
+            for (DWORD j = 0; j < cnt; j++) {
+                snprintf(b, sizeof b, "%02x", d[row + j]); o += b;
+                if (j + 1 < cnt) o += (j == 7) ? "  " : " ";
+            }
+            if (has_ascii) {
+                /* Pad partial row to align ASCII column */
+                for (DWORD j = cnt; j < 16; j++) o += (j == 8) ? "    " : "   ";
+                o += "   ";
+                for (DWORD j = 0; j < cnt; j++) {
+                    BYTE ch = d[row + j];
+                    o.push_back((ch >= 0x20 && ch < 0x7f) ? (char)ch : '.');
+                }
+            }
+            o += leol;
+        }
+        if (n == 0) o += leol;
+        break;
+    }
     case 2: o.assign((const char *)d, n); break;
     default: tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
@@ -155,7 +181,8 @@ BOOL decode_hex_direct(const char *s, size_t len, bool wide, DWORD type, BYTE *o
         }
         if (out && byte_idx < *cb) out[byte_idx] = (BYTE)((d1 << 4) | d2);
         byte_idx++;
-        do { c = next_ch(); } while (c == '-' || c == ',');
+        if (type == 0xc) { do { c = next_ch(); } while (c == '-' || c == ','); }
+        else { do { c = next_ch(); } while (c && c != 0xFFFF && is_hex_sep((unsigned char)c)); }
     }
     while (c) {
         if (c == 0xFFFF || !is_hex_sep((unsigned char)c)) {
@@ -264,6 +291,44 @@ static BOOL string_to_binary(const std::string &s, bool wide, DWORD flags, BYTE 
             if (from_base64(s.data(), s.size(), v) && !v.empty()) { ok = true; resolved = 1; }
             else { v.assign(s.begin(), s.end()); ok = true; resolved = 2; }
         }
+        break;
+    }
+    case 5: case 0xa: case 0xb: {
+        bool has_addr = (type == 0xa || type == 0xb);
+        bool has_ascii = (type == 5 || type == 0xb);
+        size_t pos = 0, slen = s.size();
+        ok = true;
+        while (pos < slen && ok) {
+            size_t eol = pos;
+            while (eol < slen && s[eol] != '\r' && s[eol] != '\n') eol++;
+            size_t p = pos;
+            while (p < eol && (s[p] == ' ' || s[p] == '\t')) p++;
+            if (p < eol) {
+                if (has_addr) {
+                    size_t ap = p;
+                    while (ap < eol && hex_val((unsigned char)s[ap]) >= 0) ap++;
+                    if (ap == p || ap >= eol || (s[ap] != '\t' && s[ap] != ' ')) { ok = false; break; }
+                    p = ap;
+                    while (p < eol && (s[p] == ' ' || s[p] == '\t')) p++;
+                }
+                int row_bytes = 0;
+                while (p < eol && row_bytes < 16) {
+                    int d1 = hex_val((unsigned char)s[p]);
+                    int d2 = (p + 1 < eol) ? hex_val((unsigned char)s[p + 1]) : -1;
+                    if (d1 < 0 || d2 < 0) { ok = false; break; }
+                    v.push_back((unsigned char)((d1 << 4) | d2));
+                    p += 2;
+                    row_bytes++;
+                    size_t sp = 0;
+                    while (p < eol && (s[p] == ' ' || s[p] == '\t')) { p++; sp++; }
+                    if (has_ascii && sp >= 3) break;
+                }
+                if (!has_ascii && p < eol) { ok = false; break; }
+            }
+            pos = eol;
+            while (pos < slen && (s[pos] == '\r' || s[pos] == '\n')) pos++;
+        }
+        resolved = type;
         break;
     }
     default:

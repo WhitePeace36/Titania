@@ -308,7 +308,7 @@ public:
 
     HRESULT WINAPI SetText(ULONG mode, LPCWSTR path) override
     {
-        if (!path || mode == 0) return WBEM_E_INVALID_PARAMETER;
+        if (!path || mode == 0 || (mode & ~0xFu) != 0) return WBEM_E_INVALID_PARAMETER;
         if ((mode & (WBEMPATH_CREATE_ACCEPT_RELATIVE | WBEMPATH_CREATE_ACCEPT_ABSOLUTE | WBEMPATH_CREATE_ACCEPT_ALL)) == 0)
             return WBEM_E_INVALID_PARAMETER;
 

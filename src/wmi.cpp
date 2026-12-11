@@ -131,6 +131,33 @@ static bool build_method_sigs(const std::string &cls, const std::string &method,
         }
         return false;
     }
+    if (ieq(cls, "StdRegProv")) {
+        out_obj = object{};
+        out_obj.cls = "__PARAMETERS";
+        out_obj.genus = WBEM_GENUS_CLASS;
+        if (ieq(method, "GetStringValue") || ieq(method, "GetExpandedStringValue") ||
+            ieq(method, "GetDWORDValue") || ieq(method, "GetQWORDValue") ||
+            ieq(method, "GetBinaryValue") || ieq(method, "GetMultiStringValue") ||
+            ieq(method, "EnumKey") || ieq(method, "EnumValues")) {
+            in_obj = object{};
+            in_obj.cls = "__PARAMETERS";
+            in_obj.genus = WBEM_GENUS_CLASS;
+            add_null(in_obj, "hDefKey", CIM_UINT32); add_id_qual(in_obj.props.back(), 0);
+            add_null(in_obj, "sSubKeyName", CIM_STRING); add_id_qual(in_obj.props.back(), 1);
+            if (!ieq(method, "EnumKey") && !ieq(method, "EnumValues")) {
+                add_null(in_obj, "sValueName", CIM_STRING); add_id_qual(in_obj.props.back(), 2);
+            }
+            has_in = true;
+            if (ieq(method, "GetStringValue") || ieq(method, "GetExpandedStringValue"))
+                add_null(out_obj, "sValue", CIM_STRING);
+            else if (ieq(method, "GetDWORDValue"))
+                add_null(out_obj, "uValue", CIM_UINT32);
+            add_null(out_obj, "ReturnValue", CIM_UINT32);
+            has_out = true;
+            return true;
+        }
+        return false;
+    }
     if (!ieq(cls, "Win32_Process")) return false;
     out_obj = object{};
     out_obj.cls = "__PARAMETERS";
@@ -3366,6 +3393,15 @@ class Services final : public tt::Com<Services, IWbemServices> {
         } else if (ieq(ns_, "root\\microsoft\\windows\\defender")) {
             if (!ieq(q.cls, "MSFT_MpComputerStatus") && !ieq(q.cls, "MSFT_MpPreference"))
                 return WBEM_E_INVALID_CLASS;
+        } else if (ieq(ns_, "root\\default")) {
+            if (ieq(q.cls, "StdRegProv")) {
+                object o;
+                o.cls = "StdRegProv";
+                o.genus = WBEM_GENUS_CLASS;
+                all.push_back(std::move(o));
+            } else {
+                return WBEM_E_INVALID_CLASS;
+            }
         } else if (ieq(ns_, "root\\microsoft\\windows\\storage")) {
             if (!ieq(q.cls, "MSFT_PhysicalDisk"))
                 return WBEM_E_INVALID_CLASS;
@@ -4554,10 +4590,24 @@ public:
         *out = nullptr;
         std::string ns = u8(res);
         for (char &c : ns) if (c == '/') c = '\\';
-        /* "ROOT\CIMV2", "\\.\root\cimv2", "\\HOST\root\cimv2" */
-        if (!ns.compare(0, 2, "\\\\")) { size_t s = ns.find('\\', 2); ns = s == std::string::npos ? "" : ns.substr(s + 1); }
-        while (!ns.empty() && ns.front() == '\\') ns.erase(ns.begin());
-        while (!ns.empty() && ns.back() == '\\') ns.pop_back();
+        if (ns.empty()) return WBEM_E_INVALID_NAMESPACE;
+        if (ns.size() >= 3 && ns[0] == '\\' && ns[1] == '\\' && ns[2] == '\\')
+            return WBEM_E_INVALID_PARAMETER;
+        /* "ROOT\CIMV2", "\\.\root\cimv2", "\\localhost\root\cimv2" */
+        if (ns.size() >= 2 && ns[0] == '\\' && ns[1] == '\\') {
+            size_t s = ns.find('\\', 2);
+            std::string host = (s == std::string::npos) ? ns.substr(2) : ns.substr(2, s - 2);
+            if (host.empty()) return WBEM_E_INVALID_NAMESPACE;
+            if (host != "." && !ieq(host, "localhost")) {
+                char hn[256] = {};
+                if (gethostname(hn, sizeof(hn) - 1) != 0 || !ieq(host, hn))
+                    return (HRESULT)0x800706BAu /* HRESULT_FROM_WIN32(RPC_S_SERVER_UNAVAILABLE) */;
+            }
+            if (s == std::string::npos) return WBEM_E_INVALID_NAMESPACE;
+            ns = ns.substr(s + 1);
+        }
+        if (ns.empty() || ns.front() == '\\' || ns.back() == '\\' || ns.find("\\\\") != std::string::npos)
+            return WBEM_E_INVALID_NAMESPACE;
         TT_TRACE("wmi: connect %s\n", ns.c_str());
         bool cimv2 = ieq(ns, "root\\cimv2");
         if (!valid_namespace(ns))

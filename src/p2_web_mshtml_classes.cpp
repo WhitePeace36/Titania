@@ -1131,6 +1131,8 @@ static bool load_res_url_bytes(const std::u16string &url, std::vector<uint8_t> &
         rest.push_back(raw_rest[i]);
     }
     for (char16_t &c : rest) if (c == u'\\') c = u'/';
+    if (rest.size() >= 2 && ((rest[0] >= u'A' && rest[0] <= u'Z') || (rest[0] >= u'a' && rest[0] <= u'z')) && rest[1] == u'/')
+        rest.insert(rest.begin() + 1, u':');
     size_t last_slash = rest.rfind(u'/');
     if (last_slash == std::u16string::npos || last_slash == 0 || last_slash + 1 >= rest.size()) return false;
 

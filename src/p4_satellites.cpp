@@ -392,6 +392,8 @@ TT_GUID(IID_IMimeBody_,            0xc558834c, 0x7f86, 0x11d0, 0x82, 0x52, 0x00,
 TT_GUID(IID_IMimeAllocator_,       0xc5588351, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
 TT_GUID(IID_IMimeSecurity_,        0xc5588353, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
 TT_GUID(IID_IMimeInternational_,   0xc5588349, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
+TT_GUID(IID_IMultiLanguage_,       0x275c23e1, 0x3747, 0x11d0, 0x9f, 0xea, 0x00, 0xaa, 0x00, 0x3f, 0x86, 0x46);
+TT_GUID(CLSID_CMultiLanguage_,     0x275c23e2, 0x3747, 0x11d0, 0x9f, 0xea, 0x00, 0xaa, 0x00, 0x3f, 0x86, 0x46);
 TT_GUID(IID_IMimePropertySchema_,  0xfd853cec, 0x7f86, 0x11d0, 0x82, 0x52, 0x00, 0xc0, 0x4f, 0xd8, 0x5a, 0xb4);
 TT_GUID(IID_ISMTPTransport_,       0x83303520, 0x4182, 0x11d1, 0xaa, 0x67, 0x00, 0x60, 0xb0, 0xec, 0x02, 0x7b);
 TT_GUID(IID_IPOP3Transport_,       0x20eec340, 0x430f, 0x11d1, 0xaa, 0x68, 0x00, 0x60, 0xb0, 0xec, 0x02, 0x7b);
@@ -945,6 +947,144 @@ struct MimeSubStreamImpl final : IStream_sat {
         return S_OK;
     }
 };
+
+struct MIMECPINFO_sat {
+    DWORD dwFlags;
+    UINT  uiCodePage;
+    UINT  uiFamilyCodePage;
+    WCHAR wszDescription[64];
+    WCHAR wszWebCharset[50];
+    WCHAR wszHeaderCharset[50];
+    WCHAR wszBodyCharset[50];
+    WCHAR wszFixedWidthFont[32];
+    WCHAR wszProportionalFont[32];
+    BYTE  bGDICharset;
+};
+static_assert(sizeof(MIMECPINFO_sat) == 572, "MIMECPINFO ABI");
+
+struct MIMECSETINFO_sat {
+    UINT  uiCodePage;
+    UINT  uiInternetEncoding;
+    WCHAR wszCharset[50];
+};
+static_assert(sizeof(MIMECSETINFO_sat) == 108, "MIMECSETINFO ABI");
+
+struct IMultiLanguage_sat : tt::IUnknown {
+    virtual HRESULT WINAPI GetNumberOfCodePageInfo(UINT *pcCodePage) = 0;
+    virtual HRESULT WINAPI GetCodePageInfo(UINT uiCodePage, MIMECPINFO_sat *pCodePageInfo) = 0;
+    virtual HRESULT WINAPI GetFamilyCodePage(UINT uiCodePage, UINT *puiFamilyCodePage) = 0;
+    virtual HRESULT WINAPI EnumCodePages(DWORD grfFlags, void **ppEnumCodePage) = 0;
+    virtual HRESULT WINAPI GetCharsetInfo(WCHAR *Charset, MIMECSETINFO_sat *pCharsetInfo) = 0;
+    virtual HRESULT WINAPI IsConvertible(DWORD dwSrcEncoding, DWORD dwDstEncoding) = 0;
+    virtual HRESULT WINAPI ConvertString(DWORD *pdwMode, DWORD dwSrcEncoding, DWORD dwDstEncoding,
+                                         BYTE *pSrcStr, UINT *pcSrcSize, BYTE *pDstStr, UINT *pcDstSize) = 0;
+    virtual HRESULT WINAPI ConvertStringToUnicode(DWORD *pdwMode, DWORD dwEncoding, char *pSrcStr,
+                                                  UINT *pcSrcSize, WCHAR *pDstStr, UINT *pcDstSize) = 0;
+    virtual HRESULT WINAPI ConvertStringFromUnicode(DWORD *pdwMode, DWORD dwEncoding, WCHAR *pSrcStr,
+                                                    UINT *pcSrcSize, char *pDstStr, UINT *pcDstSize) = 0;
+    virtual HRESULT WINAPI ConvertStringReset() = 0;
+    virtual HRESULT WINAPI GetRfc1766FromLcid(LCID Locale, WCHAR **pbstrRfc1766) = 0;
+    virtual HRESULT WINAPI GetLcidFromRfc1766(LCID *pLocale, WCHAR *bstrRfc1766) = 0;
+    virtual HRESULT WINAPI EnumRfc1766(void **ppEnumRfc1766) = 0;
+    virtual HRESULT WINAPI GetRfc1766Info(LCID Locale, void *pRfc1766Info) = 0;
+    virtual HRESULT WINAPI CreateConvertCharset(UINT uiSrcCodePage, UINT uiDstCodePage,
+                                                DWORD dwProperty, void **ppMLangConvertCharset) = 0;
+};
+
+struct MultiLanguageImpl final : IMultiLanguage_sat {
+    std::atomic<ULONG> ref_{1};
+    static void copy_ascii_w(WCHAR *dst, size_t cap, const char *src) {
+        size_t i = 0;
+        for (; i + 1 < cap && src[i]; i++) dst[i] = (WCHAR)(unsigned char)src[i];
+        dst[i] = 0;
+    }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+        HRESULT err = E_POINTER;
+        const GUID *piid = sat_probe_qi(riid, ppv, &err);
+        if (!piid) return err;
+        if (*piid == IID_IUnknown || *piid == IID_IMultiLanguage_) {
+            AddRef(); *ppv = static_cast<IMultiLanguage_sat *>(this); return S_OK;
+        }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
+    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
+    HRESULT WINAPI GetNumberOfCodePageInfo(UINT *pc) override {
+        if (!pc || !tt_mem_writable(pc, sizeof(UINT))) return E_POINTER;
+        *pc = (UINT)(sizeof(kCharsets) / sizeof(kCharsets[0]));
+        return S_OK;
+    }
+    HRESULT WINAPI GetCodePageInfo(UINT cp, MIMECPINFO_sat *info) override {
+        if (!info || !tt_mem_writable(info, sizeof(*info))) return E_POINTER;
+        const CharsetEntry *c = find_charset_by_cp(cp);
+        if (!c) return E_FAIL;
+        memset(info, 0, sizeof(*info));
+        info->dwFlags = 0x10000u /* MIMECONTF_VALID */;
+        info->uiCodePage = c->cpiInet;
+        info->uiFamilyCodePage = c->cpiWin;
+        copy_ascii_w(info->wszDescription, 64, c->name);
+        copy_ascii_w(info->wszWebCharset, 50, c->name);
+        copy_ascii_w(info->wszHeaderCharset, 50, c->name);
+        copy_ascii_w(info->wszBodyCharset, 50, c->name);
+        return S_OK;
+    }
+    HRESULT WINAPI GetFamilyCodePage(UINT cp, UINT *fam) override {
+        if (!fam || !tt_mem_writable(fam, sizeof(UINT))) return E_POINTER;
+        const CharsetEntry *c = find_charset_by_cp(cp);
+        if (!c) return E_FAIL;
+        *fam = c->cpiWin;
+        return S_OK;
+    }
+    HRESULT WINAPI EnumCodePages(DWORD, void **pp) override {
+        if (pp && tt_mem_writable(pp, sizeof(void *))) *pp = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI GetCharsetInfo(WCHAR *charset, MIMECSETINFO_sat *info) override {
+        if (!charset || !info || !tt_mem_writable(info, sizeof(*info))) return E_INVALIDARG;
+        size_t wlen = 0;
+        if (!tt_safe_wcsnlen(charset, 128, &wlen) || wlen == 0) return E_FAIL;
+        std::string nm;
+        nm.reserve(wlen);
+        for (size_t i = 0; i < wlen; i++) nm.push_back(charset[i] < 128 ? (char)charset[i] : '?');
+        const CharsetEntry *c = find_charset_by_name(nm.c_str());
+        if (!c) return E_FAIL;
+        memset(info, 0, sizeof(*info));
+        info->uiCodePage = c->cpiWin;
+        info->uiInternetEncoding = c->cpiInet;
+        copy_ascii_w(info->wszCharset, 50, c->name);
+        return S_OK;
+    }
+    HRESULT WINAPI IsConvertible(DWORD, DWORD) override { return S_OK; }
+    HRESULT WINAPI ConvertString(DWORD *, DWORD, DWORD, BYTE *, UINT *, BYTE *, UINT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI ConvertStringToUnicode(DWORD *, DWORD, char *, UINT *, WCHAR *, UINT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI ConvertStringFromUnicode(DWORD *, DWORD, WCHAR *, UINT *, char *, UINT *) override { return E_NOTIMPL; }
+    HRESULT WINAPI ConvertStringReset() override { return S_OK; }
+    HRESULT WINAPI GetRfc1766FromLcid(LCID, WCHAR **p) override {
+        if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI GetLcidFromRfc1766(LCID *, WCHAR *) override { return E_NOTIMPL; }
+    HRESULT WINAPI EnumRfc1766(void **p) override {
+        if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
+        return E_NOTIMPL;
+    }
+    HRESULT WINAPI GetRfc1766Info(LCID, void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI CreateConvertCharset(UINT, UINT, DWORD, void **p) override {
+        if (p && tt_mem_writable(p, sizeof(void *))) *p = nullptr;
+        return E_NOTIMPL;
+    }
+};
+
+static HRESULT create_mlang_obj(const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    auto *o = new (std::nothrow) MultiLanguageImpl();
+    if (!o) return E_OUTOFMEMORY;
+    HRESULT hr = o->QueryInterface(iid, out);
+    o->Release();
+    return hr;
+}
 
 struct IMimeInternational_sat : tt::IUnknown {
     virtual HRESULT WINAPI SetDefaultCharset(HANDLE hCharset) = 0;
@@ -3243,6 +3383,7 @@ TT_COM_CLASS(IRangeList,          CLSID_IRangeList_,          create_inetcomm_fo
 TT_COM_CLASS(ISMTPTransport,      CLSID_ISMTPTransport_,      create_inetcomm_for<&CLSID_ISMTPTransport_>)
 TT_COM_CLASS(ISMTPTransport2,     CLSID_ISMTPTransport2_,     create_inetcomm_for<&CLSID_ISMTPTransport2_>)
 TT_COM_CLASS(IVirtualStream,      CLSID_IVirtualStream_,      create_inetcomm_for<&CLSID_IVirtualStream_>)
+TT_COM_CLASS(CMultiLanguage,      CLSID_CMultiLanguage_,      create_mlang_obj)
 TT_COM_CLASS_AGG(MimeHtmlProtocol, CLSID_MimeHtmlProtocol_, create_mime_html_protocol_agg)
 TT_COM_CLASS_AGG(StillImage,      CLSID_StillImage_,          create_still_image_agg)
 TT_COM_CLASS(WiaDevMgr,           CLSID_WiaDevMgr_,           create_wia_devmgr)
@@ -5076,7 +5217,10 @@ static WINAPI uint16_t tt_DSM_Entry(TW_IDENTITY_ *pOrigin, TW_IDENTITY_ *pDest, 
         } else if (DAT == 3 /* DAT_IDENTITY */) {
             if (pData && !tt_mem_writable(pData, sizeof(TW_IDENTITY_))) {
                 g_twain_cc = 9;
-            } else if (MSG == 4 /* MSG_GETFIRST */ || MSG == 5 /* MSG_GETNEXT */) {
+            } else if (MSG == 4 /* MSG_GETFIRST */) {
+                g_twain_cc = 3; /* TWCC_NODS */
+                rc = 1; /* TWRC_FAILURE */
+            } else if (MSG == 5 /* MSG_GETNEXT */) {
                 g_twain_cc = 0;
                 rc = 7; /* TWRC_ENDOFLIST */
             } else if (MSG == 3 /* MSG_GETDEFAULT */ || MSG == 0x0401 /* MSG_OPENDS */) {

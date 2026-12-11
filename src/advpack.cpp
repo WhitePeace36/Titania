@@ -490,7 +490,7 @@ LONG version_from_file(const WCHAR *file, DWORD *ms, DWORD *ls, BOOL version)
         return HR_E_INVALIDARG;
     *ms = *ls = 0;
     ustr path;
-    if (!file) return HR_S_OK;
+    if (!file) return HR_E_INVALIDARG;
     if (!probe_wstr(file, path)) return HR_E_INVALIDARG;
     typedef DWORD (WINAPI *size_t_)(const WCHAR *, DWORD *);
     typedef BOOL (WINAPI *info_t)(const WCHAR *, DWORD, DWORD, void *);
