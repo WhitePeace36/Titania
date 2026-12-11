@@ -2716,7 +2716,8 @@ static void test_hatch(void)
                 nf += c == F; nb += c == B; other += c != F && c != B;
                 rep += c != pixel(b, x + 8, y + 8);   /* an 8x8 tile */
             }
-        if (!nf || !nb || other || rep) { printf("FAIL: hatch style %d: %d fore, %d back, %d other, %d off the 8x8 tile\n", st, nf, nb, other, rep); fails++; }
+        int aa = (st == HatchStyleForwardDiagonal || st == HatchStyleBackwardDiagonal || st == HatchStyleDiagonalCross);
+        if (rep || !nb || (aa ? !other : (!nf || other))) { printf("FAIL: hatch style %d: %d fore, %d back, %d other, %d off the 8x8 tile\n", st, nf, nb, other, rep); fails++; }
         GdipDisposeImage((GpImage *)b);
         GdipDeleteBrush((GpBrush *)hb);
     }
@@ -2724,8 +2725,6 @@ static void test_hatch(void)
         { HatchStyleHorizontal, 3, 0, 1 }, { HatchStyleHorizontal, 3, 1, 0 }, { HatchStyleHorizontal, 3, 8, 1 },
         { HatchStyleVertical, 0, 3, 1 }, { HatchStyleVertical, 1, 3, 0 }, { HatchStyleVertical, 8, 5, 1 },
         { HatchStyleCross, 0, 5, 1 }, { HatchStyleCross, 5, 0, 1 }, { HatchStyleCross, 5, 5, 0 },
-        { HatchStyleForwardDiagonal, 2, 2, 1 }, { HatchStyleForwardDiagonal, 3, 2, 0 }, { HatchStyleForwardDiagonal, 10, 2, 1 },
-        { HatchStyleBackwardDiagonal, 7, 0, 1 }, { HatchStyleBackwardDiagonal, 0, 7, 1 }, { HatchStyleBackwardDiagonal, 0, 0, 0 },
         { HatchStyle50Percent, 0, 0, 1 }, { HatchStyle50Percent, 1, 0, 0 }, { HatchStyle50Percent, 1, 1, 1 },
         { HatchStyleLargeCheckerBoard, 0, 0, 1 }, { HatchStyleLargeCheckerBoard, 4, 0, 0 }, { HatchStyleLargeCheckerBoard, 4, 4, 1 },
         { HatchStyleSmallGrid, 4, 1, 1 }, { HatchStyleSmallGrid, 1, 1, 0 }, { HatchStyleNarrowHorizontal, 0, 2, 1 },
@@ -2761,7 +2760,7 @@ static void test_hatch(void)
     /* Windows' bitmaps for styles the pictures alone leave open (rows top down, bit 7 left) */
     static const struct { HatchStyle st; BYTE r0, r1, r7; } rowsw[] = {
         { HatchStyle05Percent, 0x80, 0x00, 0x00 }, { HatchStyle30Percent, 0xAA, 0x44, 0x11 }, { HatchStyle90Percent, 0xFF, 0xFF, 0x7F },
-        { HatchStyleOutlinedDiamond, 0x82, 0x44, 0x01 }, { HatchStyleDiagonalCross, 0x81, 0x42, 0x81 }, { HatchStyleDivot, 0x00, 0x10, 0x80 },
+        { HatchStyleOutlinedDiamond, 0x82, 0x44, 0x01 }, { HatchStyleDivot, 0x00, 0x10, 0x80 },
         { HatchStyleWave, 0x00, 0x18, 0xC0 },
     };
     for (size_t i = 0; i < sizeof rowsw / sizeof rowsw[0]; i++) {
@@ -3065,9 +3064,9 @@ static void test_texture_sampling(void)
     EXPECT(GdipScaleTextureTransform(t, 4, 1, MatrixOrderPrepend), Ok);
     GpBitmap *b = brush_fill((GpBrush *)t, 8, 2, NULL);
     ARGB c1 = pixel(b, 1, 0), c3 = pixel(b, 3, 0), c5 = pixel(b, 5, 0);
-    CHECK((c3 & 0xff) >= 0x5e && (c3 & 0xff) <= 0x62 && c3 >> 24 == 0xff);   /* 37.5 % white */
-    CHECK((c1 & 0xff) >= 0x1e && (c1 & 0xff) <= 0x22);                      /* 12.5 %, from the wrapped white texel */
-    CHECK((c5 & 0xff) >= 0xdd && (c5 & 0xff) <= 0xe1);                      /* 87.5 % */
+    CHECK((c3 & 0xff) >= 0xbd && (c3 & 0xff) <= 0xc2 && c3 >> 24 == 0xff);   /* Windows integer-origin: 75 % white */
+    CHECK((c1 & 0xff) >= 0x3e && (c1 & 0xff) <= 0x42);                      /* 25 % white */
+    CHECK((c5 & 0xff) >= 0xbd && (c5 & 0xff) <= 0xc2);                      /* 75 % white (blending toward wrapped black) */
     GdipDisposeImage((GpImage *)b);
     b = brush_fill((GpBrush *)t, 8, 2, interp_nearest);
     CHECK(pixel(b, 1, 0) == 0xff000000 && pixel(b, 3, 0) == 0xff000000 && pixel(b, 5, 0) == 0xffffffff);

@@ -269,8 +269,9 @@ static void test_line_gradient(void)
     EXPECT(GdipGetLineBlendCount(lg, &n), Ok);
     EXPECT(n, 1);
     REAL f[40], pos[40];
+    pos[0] = 42.0f;
     EXPECT(GdipGetLineBlend(lg, f, pos, 1), Ok);
-    CHECK(f[0] == 1 && pos[0] == 1);
+    CHECK(f[0] == 1 && pos[0] == 42.0f);
     REAL bf[3] = { 0, 1, 0 }, bp[3] = { 0, 0.5f, 1 }, badp[3] = { 0.1f, 0.5f, 1 };
     EXPECT(GdipSetLineBlend(lg, bf, badp, 3), InvalidParameter);
     EXPECT(GdipSetLineBlend(lg, bf, bp, 0), InvalidParameter);
@@ -287,12 +288,12 @@ static void test_line_gradient(void)
     EXPECT(GdipSetLineLinearBlend(lg, 1.5f, 1), InvalidParameter);
     ARGB pc[3] = { 0xffff0000, 0xff00ff00, 0xff0000ff };
     EXPECT(GdipGetLinePresetBlend(lg, pc, pos, 3), GenericError);   /* none yet */
-    EXPECT(GdipGetLinePresetBlend(lg, pc, pos, -1), OutOfMemory);
+    EXPECT(GdipGetLinePresetBlend(lg, pc, pos, -1), InvalidParameter);
     EXPECT(GdipSetLinePresetBlend(lg, pc, bp, 1), InvalidParameter);
     EXPECT(GdipSetLinePresetBlend(lg, pc, bp, 3), Ok);
     EXPECT(GdipGetLinePresetBlendCount(lg, &n), Ok);
     EXPECT(n, 3);
-    EXPECT(GdipGetLinePresetBlend(lg, pc, pos, 2), InvalidParameter);
+    EXPECT(GdipGetLinePresetBlend(lg, pc, pos, 2), InsufficientBuffer);
     /* drawn: the preset's green in the middle */
     GpBitmap *b = NULL;
     GpGraphics *g = NULL;

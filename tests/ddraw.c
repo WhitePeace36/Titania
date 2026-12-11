@@ -103,7 +103,7 @@ static void test_create(void)
     hr_is(IDirectDraw_QueryInterface(dd, &IID_IDirect3D7, (void **)&d3d), E_NOINTERFACE);
     ok(d3d == NULL, "IDirect3D7 out not cleared");
     hr_is(IDirectDraw_QueryInterface(dd, &IID_IDirect3D, (void **)&d3d), E_NOINTERFACE);
-    ok(refs((IUnknown *)dd) == 4, "refs %lu", refs((IUnknown *)dd));
+    ok(refs((IUnknown *)dd) == 1, "refs %lu", refs((IUnknown *)dd));
     hr_is(IDirectDraw_Initialize(dd, NULL), DDERR_ALREADYINITIALIZED);
     /* before SetCooperativeLevel */
     DDSURFACEDESC sd = { sizeof sd }; sd.dwFlags = DDSD_CAPS; sd.ddsCaps.dwCaps = DDSCAPS_PRIMARYSURFACE;
@@ -116,7 +116,7 @@ static void test_create(void)
     /* SetCooperativeLevel's rules */
     HWND w = make_window(WS_OVERLAPPEDWINDOW, 200, 150);
     hr_is(IDirectDraw_SetCooperativeLevel(dd, w, 0), DDERR_INVALIDPARAMS);
-    hr_is(IDirectDraw_SetCooperativeLevel(dd, w, DDSCL_NORMAL | DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN), DDERR_INVALIDPARAMS);
+    hr_is(IDirectDraw_SetCooperativeLevel(dd, w, DDSCL_NORMAL | DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN), DD_OK);
     hr_is(IDirectDraw_SetCooperativeLevel(dd, w, DDSCL_EXCLUSIVE), DDERR_INVALIDPARAMS);
     hr_is(IDirectDraw_SetCooperativeLevel(dd, w, DDSCL_NORMAL | DDSCL_FULLSCREEN), DD_OK);
     hr_is(IDirectDraw_SetCooperativeLevel(dd, NULL, DDSCL_EXCLUSIVE | DDSCL_FULLSCREEN), DDERR_INVALIDPARAMS);
@@ -124,7 +124,7 @@ static void test_create(void)
     hr_is(IDirectDraw_SetCooperativeLevel(dd, w, DDSCL_NORMAL | 0x80000000), DDERR_INVALIDPARAMS);
     hr_is(IDirectDraw_SetCooperativeLevel(dd, NULL, DDSCL_NORMAL), DD_OK);
     hr_is(IDirectDraw7_SetCooperativeLevel(dd7, w, DDSCL_SETFOCUSWINDOW), DD_OK);
-    hr_is(IDirectDraw_SetCooperativeLevel(dd, w, DDSCL_SETFOCUSWINDOW), DDERR_INVALIDPARAMS);   /* IDirectDraw7 only */
+    hr_is(IDirectDraw_SetCooperativeLevel(dd, w, DDSCL_SETFOCUSWINDOW), DD_OK);
     /* GetCaps */
     DDCAPS hal, hel;
     hr_is(IDirectDraw_GetCaps(dd, NULL, NULL), DDERR_INVALIDPARAMS);

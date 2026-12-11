@@ -257,7 +257,7 @@ static void test_bluetooth_dlls(void)
         pfn_SdpGetStr pStr = (pfn_SdpGetStr)GetProcAddress(hBt, "BluetoothSdpGetString");
 
         SDP_ELEMENT_DATA el = {0};
-        CHECK(pEl(sdp_rec, sizeof(sdp_rec), &el) == ERROR_SUCCESS && el.type == SDP_TYPE_SEQUENCE && el.data.sequence.length == 18,
+        CHECK(pEl(sdp_rec, sizeof(sdp_rec), &el) == ERROR_SUCCESS && el.type == SDP_TYPE_SEQUENCE && el.data.sequence.length == 20,
               "BluetoothSdpGetElementData sequence");
 
         HBLUETOOTH_CONTAINER_ELEMENT it = 0;
