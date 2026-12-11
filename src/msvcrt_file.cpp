@@ -26,7 +26,6 @@ CRT_K32(MoveFileExW, BOOL, (const WCHAR *, const WCHAR *, DWORD))
 CRT_K32(CreateDirectoryW, BOOL, (const WCHAR *, void *))
 CRT_K32(RemoveDirectoryW, BOOL, (const WCHAR *))
 CRT_K32(DeleteFileW, BOOL, (const WCHAR *))
-CRT_K32(DeleteFileA, BOOL, (const char *))
 CRT_K32(GetFileAttributesW, DWORD, (const WCHAR *))
 constexpr DWORD NO_ATTRS = 0xFFFFFFFF, ATTR_DIRECTORY = 0x10;   /* INVALID_FILE_ATTRIBUTES, FILE_ATTRIBUTE_DIRECTORY */
 /* a NULL path: the invalid-parameter handler, then EINVAL, as the CRT's _VALIDATE_RETURN (with no handler set Titania
@@ -50,7 +49,7 @@ static CDECL int tt__wrmdir(const WCHAR *p)
     return dev ? -1 : crt_win32(RemoveDirectoryW_k()(p));
 }
 static CDECL int tt__wremove(const WCHAR *p) { if (!p) return crt_null(); return crt_win32(DeleteFileW_k()(p)); }
-static CDECL int tt_remove(const char *p) { if (!p) return crt_null(); return crt_win32(DeleteFileA_k()(p)); }   /* ANSI */
+static CDECL int tt_remove(const char *p) { if (!p) return crt_null(); WCHAR *w = crt_path_to_w(p); int r = tt__wremove(w); free(w); return r; }
 /* _access: existence, and for mode 2 (write) a file without the read-only attribute (GetFileAttributes' view) in one
  * stat: _access sits in asset-probe loops (review 221 M1: through GetFileAttributesW it cost two more conversions, a
  * user.DOSATTRIB read on every hit and a parent stat on every miss). A missing name is ERROR_FILE_NOT_FOUND, also when
@@ -82,7 +81,7 @@ static int u8_access(const char *p, int m)
     return ro ? crt_dosmaperr(ERROR_ACCESS_DENIED) : 0;
 }
 static CDECL int tt__waccess(const WCHAR *p, int m) { if (!p) return crt_null(); char *a = tt_w2u(p, -1); int r = u8_access(a, m); free(a); return r; }
-static CDECL int tt__access(const char *p, int m) { return u8_access(tt::AU(p), m); }   /* ANSI, converted once */
+static CDECL int tt__access(const char *p, int m) { return crt_ctype_cp(nullptr) == 65001 ? u8_access(p, m) : u8_access(tt::AU(p), m); }
 static CDECL int tt__access_s(const char *p, int m)
 {
     if (!p || (m & ~6) != 0) { tt_crt_invalid_parameter(); errno = EINVAL; return EINVAL; }
@@ -110,7 +109,7 @@ static CDECL char *tt__getdcwd(int drive, char *buf, int size)
     static wgetdcwd_t wg = (wgetdcwd_t)tt_builtin_lookup("msvcrt", "_wgetdcwd");
     WCHAR *w = wg ? wg(drive, NULL, 0) : NULL;
     if (!w) return NULL;
-    int need = tt_utf16_to_acp(w, -1, NULL, 0);
+    int need = crt_w_to_path(w, NULL, 0);
     if (need <= 0) { tt_heap_free(w); errno = ENOENT; return NULL; }
     if (!buf) {
         int cap = size > need ? size : need;
@@ -122,7 +121,7 @@ static CDECL char *tt__getdcwd(int drive, char *buf, int size)
         errno = ERANGE;
         return NULL;
     }
-    tt_utf16_to_acp(w, -1, buf, size);
+    crt_w_to_path(w, buf, size);
     tt_heap_free(w);
     return buf;
 }
@@ -147,8 +146,8 @@ static CDECL unsigned tt__getdiskfree(unsigned disk, ms_diskfree_t *d)
     crt_dosmaperr(err);
     return err;
 }
-/* the narrow forms: paths in the ANSI code page */
-template <class F> static int crt_acp1(const char *p, F f) { if (!p) return crt_null(); WCHAR *w = tt_acp2w(p, -1); int r = f(w); free(w); return r; }
+/* the narrow forms: paths in the active CRT code page (ACP or UTF-8) */
+template <class F> static int crt_acp1(const char *p, F f) { if (!p) return crt_null(); WCHAR *w = crt_path_to_w(p); int r = f(w); free(w); return r; }
 static CDECL int tt__rmdir(const char *p) { return crt_acp1(p, [](const WCHAR *w) { return tt__wrmdir(w); }); }
 /* As the Windows CRT: after the change, a drive-letter directory is also recorded in the "=X:" variable, which
  * RtlGetFullPathName_U reads for "X:foo" once another drive is current (SetCurrentDirectory itself does not set it,
@@ -182,16 +181,17 @@ CDECL char *tt_crt::u8_getcwd(char *b, int n) { char *w = tt_cwd_get(); if (!w) 
 static CDECL int tt_rename(const char *a, const char *b)
 {
     if (!a || !b) return crt_null();
-    WCHAR *x = tt_acp2w(a, -1), *y = tt_acp2w(b, -1); int r = tt__wrename(x, y); free(x); free(y); return r;
+    WCHAR *x = crt_path_to_w(a), *y = crt_path_to_w(b); int r = tt__wrename(x, y); free(x); free(y); return r;
 }
 static CDECL int tt__mkdir(const char *p) { return crt_acp1(p, [](const WCHAR *w) { return tt__wmkdir(w); }); }
-static CDECL int tt__chdir(const char *p) { return u8_chdir(tt::AU(p)); }
+static CDECL int tt__chdir(const char *p) { return crt_ctype_cp(nullptr) == 65001 ? u8_chdir(p) : u8_chdir(tt::AU(p)); }
 static CDECL char *tt__getcwd(char *b, int n)
 {
     if ((b && n <= 0) || (!b && n < 0)) { tt_crt_invalid_parameter(); errno = EINVAL; return NULL; }
     char *u = u8_getcwd(NULL, 0);
     if (!u) return NULL;
-    char *a = tt_u2a(u, -1, tt_acp); free(u);
+    char *a = crt_ctype_cp(nullptr) == 65001 ? u : tt_u2a(u, -1, tt_acp);
+    if (a != u) free(u);
     if (!a) { errno = ENOMEM; return NULL; }
     size_t need = strlen(a) + 1;
     if (!b) {
@@ -219,7 +219,7 @@ static CDECL int u8_chmod(const char *path, int mode)
     free(u);
     return r;
 }
-static CDECL int tt__chmod(const char *path, int mode) { return u8_chmod(tt::AU(path), mode); }
+static CDECL int tt__chmod(const char *path, int mode) { return crt_ctype_cp(nullptr) == 65001 ? u8_chmod(path, mode) : u8_chmod(tt::AU(path), mode); }
 static CDECL int tt__wchmod(const WCHAR *path, int mode) { char *a = tt_w2u(path, -1); int r = u8_chmod(a, mode); free(a); return r; }
 /* abort() behaviour flags (_WRITE_ABORT_MSG 1, _CALL_REPORTFAULT 2): kept, abort always just ends the process */
 static unsigned crt_abort_flags = 3;
@@ -326,13 +326,13 @@ static WCHAR **argv_w(const char *const *a)
     if (!a) return NULL;
     int n = 0; while (a[n]) n++;
     WCHAR **w = (WCHAR **)calloc((size_t)n + 1, sizeof *w);
-    for (int i = 0; i < n; i++) w[i] = tt_acp2w(a[i], -1);   /* the ANSI code page */
+    for (int i = 0; i < n; i++) w[i] = crt_path_to_w(a[i]);
     return w;
 }
 static void argv_w_free(WCHAR **w) { if (!w) return; for (int i = 0; w[i]; i++) free(w[i]); free(w); }
 static intptr_t spawn_a(int mode, const char *path, const char *const *argv, const char *const *envp, bool search)
 {
-    WCHAR *p = path ? tt_acp2w(path, -1) : NULL;
+    WCHAR *p = path ? crt_path_to_w(path) : NULL;
     WCHAR **a = argv_w(argv), **e = argv_w(envp);
     intptr_t r = spawn_w(mode, p, a, e, search, false);
     free(p); argv_w_free(a); argv_w_free(e);
@@ -408,7 +408,7 @@ static int system_w(const WCHAR *cmd, bool wide_env = true)
     return r;
 }
 static CDECL int tt__wsystem(const WCHAR *c) { return system_w(c); }
-static CDECL int tt_system(const char *c) { WCHAR *w = c ? tt_acp2w(c, -1) : NULL; int r = system_w(w, false); free(w); return r; }   /* the ANSI code page */
+static CDECL int tt_system(const char *c) { WCHAR *w = c ? crt_path_to_w(c) : NULL; int r = system_w(w, false); free(w); return r; }
 
 struct popen_ent { void *file; HANDLE proc; };
 static std::vector<popen_ent> popen_list;
@@ -471,7 +471,7 @@ static void *popen_w(const WCHAR *cmd, const WCHAR *mode, bool wide_env = true)
 static CDECL void *tt__wpopen(const WCHAR *c, const WCHAR *m) { return popen_w(c, m); }
 static CDECL void *tt__popen(const char *c, const char *m)
 {
-    WCHAR *wc = c ? tt_acp2w(c, -1) : NULL, *wm = m ? tt_u2w(m, -1) : NULL;   /* the command: the ANSI code page */
+    WCHAR *wc = c ? crt_path_to_w(c) : NULL, *wm = m ? tt_u2w(m, -1) : NULL;
     void *f = popen_w(wc, wm, false);
     free(wc); free(wm);
     return f;
@@ -593,7 +593,7 @@ extern "C" int tt_crt_stat_fd(int fd, ms_stat64 *m)
     return 0;
 }
 static CDECL int tt__wstat64(const WCHAR *p, ms_stat64 *m) { return tt_crt_stat_path(p, m, false); }
-static CDECL int tt__stat64(const char *p, ms_stat64 *m) { if (!p) { crt_einval(); return -1; } WCHAR *w = tt_acp2w(p, -1); int r = tt_crt_stat_path(w, m, false); free(w); return r; }
+static CDECL int tt__stat64(const char *p, ms_stat64 *m) { if (!p) { crt_einval(); return -1; } WCHAR *w = crt_path_to_w(p); int r = tt_crt_stat_path(w, m, false); free(w); return r; }
 CDECL int tt_crt::tt__fstat64(int fd, ms_stat64 *m) { return tt_crt_stat_fd(fd, m); }
 /* _fstat32i64: 32-bit times, 64-bit size */
 typedef struct { uint32_t st_dev; uint16_t st_ino, st_mode; int16_t st_nlink, st_uid, st_gid; uint32_t st_rdev; ms_i64 st_size; int32_t st_atime_, st_mtime_, st_ctime_; } ms_stati64;

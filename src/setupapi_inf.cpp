@@ -450,6 +450,7 @@ struct Parser {
             const std::vector<Line> &ls = file->sections[file->strings].lines;
             for (size_t i = 0; i < ls.size(); i++) if (ls[i].has_key && !ls[i].fields.empty()) file->string_index.emplace(fold(ls[i].key), i);
         }
+        if (file->sections.empty()) { if (err_line) *err_line = 0; return E_WRONG_INF_STYLE; }
         if (file->strings == -1 && broken_line) { if (err_line) *err_line = broken_line; return E_EXPECTED_SECTION_NAME; }
         return 0;
     }
@@ -647,7 +648,7 @@ BOOL out_a(const ustr &s, char *buf, DWORD size, DWORD *req)
 
 /* ------------------------------------------------------------------ the INF API */
 
-void *open_inf(const ustr &name, UINT style, UINT *err_line)
+void *open_inf(const ustr &name, UINT style, UINT *err_line, bool reverse_search = false)
 {
     ustr path;
     DWORD err = 0;
@@ -655,12 +656,12 @@ void *open_inf(const ustr &name, UINT style, UINT *err_line)
     if (name.find_first_of(u"\\/") != ustr::npos) {
         path = full_path(name);
         f = parse_inf(path, style, err_line, err);
-    } else {   /* a bare name: %windir%\inf, then system32 */
-        path = windows_dir() + u"\\inf\\" + name;
-        f = parse_inf(path, style, err_line, err);
+    } else {   /* a bare name: %windir%\inf then system32 (reversed for INFINFO_REVERSE_DEFAULT_SEARCH) */
+        ustr first = reverse_search ? (system_dir() + u"\\" + name) : (windows_dir() + u"\\inf\\" + name);
+        ustr second = reverse_search ? (windows_dir() + u"\\inf\\" + name) : (system_dir() + u"\\" + name);
+        f = parse_inf(first, style, err_line, err);
         if (!f && (err == ERR_FILE_NOT_FOUND || err == ERR_PATH_NOT_FOUND)) {
-            path = system_dir() + u"\\" + name;
-            f = parse_inf(path, style, err_line, err);
+            f = parse_inf(second, style, err_line, err);
         }
     }
     if (!f) { set_error(err); return (void *)-1; }
@@ -1018,8 +1019,13 @@ WINAPI BOOL tt_SetupEnumInfSectionsW(void *h, UINT index, WCHAR *buf, DWORD size
     ustr n;
     if (!enum_sections(h, index, n)) return FALSE;
     if (need) *need = (DWORD)n.size() + 1;
-    if (buf) { if (size <= n.size()) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; } memcpy(buf, n.c_str(), (n.size() + 1) * 2); }
-    else if (!need) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (!buf) {
+        if (size > 0) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
+        if (!need) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    } else {
+        if (size <= n.size()) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; }
+        memcpy(buf, n.c_str(), (n.size() + 1) * 2);
+    }
     set_error(0);
     return TRUE;
 }
@@ -1029,8 +1035,13 @@ WINAPI BOOL tt_SetupEnumInfSectionsA(void *h, UINT index, char *buf, DWORD size,
     if (!enum_sections(h, index, n)) return FALSE;
     std::string a = u16_to_ansi(n);
     if (need) *need = (DWORD)a.size() + 1;
-    if (buf) { if (size <= a.size()) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; } memcpy(buf, a.c_str(), a.size() + 1); }
-    else if (!need) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (!buf) {
+        if (size > 0) { set_error(ERR_INVALID_USER_BUFFER); return FALSE; }
+        if (!need) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    } else {
+        if (size <= a.size()) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; }
+        memcpy(buf, a.c_str(), a.size() + 1);
+    }
     set_error(0);
     return TRUE;
 }
@@ -1073,6 +1084,7 @@ std::vector<BYTE> inf_information(const Inf *head)
 }
 BOOL get_inf_information(const void *spec, DWORD search, bool wide, SP_INF_INFORMATION *buf, DWORD size, DWORD *req)
 {
+    if (search == INFINFO_INF_SPEC_IS_HINF && !spec) { set_error(ERR_INVALID_HANDLE); return FALSE; }
     if (!spec) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     Inf *head = nullptr;
     bool own = false;
@@ -1080,14 +1092,18 @@ BOOL get_inf_information(const void *spec, DWORD search, bool wide, SP_INF_INFOR
         if (!(head = inf_of((void *)spec))) { set_error(ERR_INVALID_HANDLE); return FALSE; }
     } else if (search >= INFINFO_INF_NAME_IS_ABSOLUTE && search <= INFINFO_INF_PATH_LIST_SEARCH) {
         ustr n = wide ? wz((const WCHAR *)spec) : from_a((const char *)spec);
-        void *h = open_inf(n, INF_STYLE_WIN4 | INF_STYLE_OLDNT, nullptr);
+        void *h = open_inf(n, INF_STYLE_WIN4 | INF_STYLE_OLDNT, nullptr, search == INFINFO_REVERSE_DEFAULT_SEARCH);
         if (h == (void *)-1) return FALSE;
         head = (Inf *)h; own = true;
     } else { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     std::vector<BYTE> d = inf_information(head);
     if (own) tt_SetupCloseInfFile(head);
     if (req) *req = (DWORD)d.size();
-    if (!buf) { if (!req) { set_error(ERR_INVALID_PARAMETER); return FALSE; } set_error(0); return TRUE; }
+    if (!buf) {
+        if (size >= d.size()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+        set_error(0);
+        return TRUE;
+    }
     if (size < d.size()) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; }
     memcpy(buf, d.data(), d.size());
     set_error(0);
@@ -1801,11 +1817,23 @@ WINAPI BOOL tt_SetupCommitFileQueueA(HANDLE owner, void *q, file_cb cb, void *ct
 
 /* the default callback: do everything, take the media where the queue says it is; errors end the
  * queue (no dialog: Titania's installs run unattended) */
-struct DefCtx { uint32_t magic; HANDLE owner, progress; UINT msg; };
+struct DefCtx {
+    DWORD magic;
+    HANDLE owner;
+    DWORD unk1[4];
+    ULONG_PTR unk2[7];
+    HANDLE progress;
+    UINT msg;
+    ULONG_PTR unk3[5];
+};
 WINAPI void *tt_SetupInitDefaultQueueCallbackEx(HANDLE owner, HANDLE progress, UINT msg, DWORD, void *)
 {
-    DefCtx *c = new (std::nothrow) DefCtx{ 0x43515053, owner, progress, msg };
-    if (!c) set_error(ERROR_NOT_ENOUGH_MEMORY);
+    DefCtx *c = new (std::nothrow) DefCtx{};
+    if (!c) { set_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    c->magic = 0x43515053;
+    c->owner = owner;
+    c->progress = progress;
+    c->msg = msg;
     return c;
 }
 WINAPI void *tt_SetupInitDefaultQueueCallback(HANDLE owner) { return tt_SetupInitDefaultQueueCallbackEx(owner, nullptr, 0, 0, nullptr); }
@@ -2111,8 +2139,9 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
     tt_cab_from_fd(cab, fd);
     if (!cab.open()) { close(fd); set_error(ERR_INVALID_DATA); return FALSE; }
     if (!cb) { close(fd); set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    ustr full = full_path(cabw), dir = dir_of(full), name = base_of(full);
-    CABINET_INFO_W ci = { wc(dir), wc(name), W(u""), cab.set_id, cab.index };
+    ustr full = full_path(cabw), dir = dir_of(full);
+    if (!dir.empty() && dir.back() != u'\\') dir += u'\\';
+    CABINET_INFO_W ci = { wc(dir), W(u""), W(u""), cab.set_id, cab.index };
     cb(ctx, SPFILENOTIFY_CABINETINFO, (UINT_PTR)&ci, 0);
     typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
     typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
@@ -2137,7 +2166,7 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
         k32<ch_t>("CloseHandle")(out);
         out = (HANDLE)-1;
         k32<sfa_t>("SetFileAttributesW")(wc(target), f.attribs & 0x27 ? f.attribs & 0x27 : 0x80);
-        FILEPATHS_W fp = { wc(target), wc(full), write_err ? (UINT)ERR_FILE_CORRUPT : 0u, 0 };
+        FILEPATHS_W fp = { wc(target), wc(cabw), write_err ? (UINT)ERR_FILE_CORRUPT : 0u, 0 };
         UINT r = cb(ctx, SPFILENOTIFY_FILEEXTRACTED, (UINT_PTR)&fp, 0);
         if (r) { aborted = true; abort_err = r; return false; }
         return true;
@@ -2149,7 +2178,7 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
         for (char16_t &c : nm) if (c == u'/') c = u'\\';
         FILE_IN_CABINET_INFO_W fi = {};
         fi.NameInCabinet = wc(nm); fi.FileSize = f.size; fi.DosDate = f.date; fi.DosTime = f.time; fi.DosAttribs = f.attribs;
-        UINT r = cb(ctx, SPFILENOTIFY_FILEINCABINET, (UINT_PTR)&fi, (UINT_PTR)wc(full));
+        UINT r = cb(ctx, SPFILENOTIFY_FILEINCABINET, (UINT_PTR)&fi, (UINT_PTR)wc(cabw));
         if (r == FILEOP_ABORT) { aborted = true; abort_err = fi.Win32Error ? fi.Win32Error : last_error(); return false; }
         if (r != FILEOP_DOIT) return true;
         fi.FullTargetName[MAX_PATH_ - 1] = 0;
@@ -2157,7 +2186,7 @@ BOOL iterate_cabinet(const ustr &cabw, file_cb cb, void *ctx)
         write_err = false;
         out = k32<cf_t>("CreateFileW")(wc(target), 0x40000000 /* GENERIC_WRITE */, 0, nullptr, 2 /* CREATE_ALWAYS */, 0x80, nullptr);
         if (out == (HANDLE)-1) {
-            FILEPATHS_W fp = { wc(target), wc(full), last_error(), 0 };
+            FILEPATHS_W fp = { wc(target), wc(cabw), last_error(), 0 };
             UINT e = cb(ctx, SPFILENOTIFY_FILEEXTRACTED, (UINT_PTR)&fp, 0);
             if (e) { aborted = true; abort_err = e; return false; }
         }
@@ -3460,11 +3489,12 @@ WINAPI BOOL tt_SetupOpenLog(BOOL erase)
     return TRUE;
 }
 
-BOOL setup_log_error_impl(const ustr &msg, DWORD severity)
+BOOL setup_log_error_impl(const ustr *msg, DWORD severity)
 {
-    if (severity >= LogSevMaximum) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (severity >= LogSevMaximum) return FALSE;   /* Windows preserves LastError */
     std::lock_guard<std::mutex> l(setup_log_lock);
-    if (g_setup_log_refs <= 0) { set_error(ERR_FILE_NOT_FOUND); return FALSE; }
+    if (g_setup_log_refs <= 0) { set_error(1006 /* ERROR_FILE_INVALID */); return FALSE; }
+    if (!msg) return TRUE;
     ustr logp = windows_dir() + u"\\setupapi.log";
     if (!in_drive_c(logp)) { set_error(ERR_ACCESS_DENIED); return FALSE; }
     char *u = tt_win_to_unix(u8(logp).c_str());
@@ -3474,7 +3504,7 @@ BOOL setup_log_error_impl(const ustr &msg, DWORD severity)
     free(u);
     if (fd < 0) { set_error(tt_errno_to_win(errno)); return FALSE; }
     static const char *const kSev[] = { "Information", "Warning", "Error", "FatalError" };
-    std::string line = std::string("[") + kSev[severity] + "] " + u8(msg) + "\r\n";
+    std::string line = std::string("[") + kSev[severity] + "] " + u8(*msg) + "\r\n";
     bool ok = safe_write_all_fd(fd, line.data(), line.size());
     close(fd);
     if (!ok) { set_error(ERR_INVALID_DATA); return FALSE; }
@@ -3484,16 +3514,18 @@ BOOL setup_log_error_impl(const ustr &msg, DWORD severity)
 
 WINAPI BOOL tt_SetupLogErrorW(const WCHAR *msg, DWORD severity)
 {
+    if (!msg) return setup_log_error_impl(nullptr, severity);
     ustr s;
     if (!probe_wstr_in(msg, s)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    return setup_log_error_impl(s, severity);
+    return setup_log_error_impl(&s, severity);
 }
 
 WINAPI BOOL tt_SetupLogErrorA(const char *msg, DWORD severity)
 {
+    if (!msg) return setup_log_error_impl(nullptr, severity);
     ustr s;
     if (!probe_astr_in(msg, s)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    return setup_log_error_impl(s, severity);
+    return setup_log_error_impl(&s, severity);
 }
 
 WINAPI void tt_SetupCloseLog(void)
@@ -3920,8 +3952,7 @@ bool probe_compression_info(const ustr &src_in, ustr &actual_out, DWORD &src_sz,
         tt_cab cab;
         tt_cab_from_fd(cab, fd);
         if (cab.open() && !cab.files.empty()) {
-            uint16_t method = !cab.folders.empty() ? (cab.folders[0].comp & 0xFu) : 0;
-            comp_type = (method == 1 /* MSZIP */) ? FILE_COMPRESSION_MSZIP : FILE_COMPRESSION_NTCAB;
+            comp_type = FILE_COMPRESSION_MSZIP;   /* Windows reports MSZIP for all MSCF cabinets */
             dst_sz = cab.files[0].size;
         }
     }
@@ -3949,6 +3980,11 @@ WINAPI BOOL tt_SetupGetFileCompressionInfoExW(const WCHAR *src, WCHAR *actual_bu
     if (src_sz) *src_sz = ssz;
     if (dst_sz) *dst_sz = dsz;
     if (comp_type) *comp_type = ct;
+    if (!actual_buf) {
+        if (req_len) *req_len = (DWORD)actual.size() + 1;
+        set_error(ERR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
     if (!out_w(actual, actual_buf, actual_len, req_len)) return FALSE;
     set_error(0);
     return TRUE;
@@ -3973,6 +4009,12 @@ WINAPI BOOL tt_SetupGetFileCompressionInfoExA(const char *src, char *actual_buf,
     if (src_sz) *src_sz = ssz;
     if (dst_sz) *dst_sz = dsz;
     if (comp_type) *comp_type = ct;
+    if (!actual_buf) {
+        std::string a = u16_to_ansi(actual);
+        if (req_len) *req_len = (DWORD)a.size() + 1;
+        set_error(ERR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
     if (!out_a(actual, actual_buf, actual_len, req_len)) return FALSE;
     set_error(0);
     return TRUE;
@@ -4103,15 +4145,17 @@ BOOL get_source_file_location_impl(void *hinf, INFCONTEXT *ctx, const ustr *fnam
     if (!h) { set_error(ERR_INVALID_HANDLE); return FALSE; }
     if (!src_id || !tt_mem_writable(src_id, sizeof(UINT))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     ustr fname;
-    if (fname_in && !fname_in->empty()) {
-        fname = *fname_in;
-    } else if (ctx) {
+    if (ctx) {
         if (!tt_mem_readable(ctx, sizeof(INFCONTEXT))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
         WCHAR b[MAX_PATH_] = {};
-        if (tt_SetupGetStringFieldW(ctx, 2, b, MAX_PATH_, nullptr) && *b) fname = wz(b);
-        else if (tt_SetupGetStringFieldW(ctx, 1, b, MAX_PATH_, nullptr) && *b) fname = wz(b);
+        if (tt_SetupGetStringFieldW(ctx, 1, b, MAX_PATH_, nullptr) && *b) fname = wz(b);
+    } else if (fname_in) {
+        fname = *fname_in;
+    } else {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
     }
-    if (fname.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (fname.empty()) { set_error(E_LINE_NOT_FOUND); return FALSE; }
     INFCONTEXT c;
     if (!find_decorated(h, u"SourceDisksFiles", fname, &c)) { set_error(E_LINE_NOT_FOUND); return FALSE; }
     INT id = 0;
@@ -4197,8 +4241,8 @@ BOOL get_target_path_impl(void *hinf, INFCONTEXT *ctx, const ustr *sec_in, ustr 
     if (ctx) {
         if (!tt_mem_readable(ctx, sizeof(INFCONTEXT))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
         Inf *cf = ctx_file(ctx);
-        if (!cf || ctx->Section >= cf->sections.size()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-        sec = cf->sections[ctx->Section].name;
+        if (!cf) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+        if (ctx->Section < cf->sections.size()) sec = cf->sections[ctx->Section].name;
     } else if (sec_in) {
         sec = *sec_in;
     }
@@ -5183,8 +5227,8 @@ WINAPI void *tt_StringTableInitializeEx(DWORD max_extra, DWORD reserved)
     if (!t->data) { tt_MyFree(t); return nullptr; }
     t->allocated = init_alloc;
     t->nextoffset = ST_HEADER_BYTES;
-    t->unk[0] = 0;
-    t->unk[1] = 0;
+    t->unk[0] = 1;
+    t->unk[1] = 1;
     t->max_extra_size = max_extra;
     t->lcid = k32<DWORD (WINAPI *)(void)>("GetThreadLocale")();
     memset(t->data, 0xff, ST_HEADER_BYTES);
@@ -5858,7 +5902,8 @@ WINAPI BOOL tt_SetupUninstallOEMInfW(const WCHAR *inf_file, DWORD flags, void *r
 {
     (void)flags; (void)reserved;
     ustr name;
-    if (!inf_file || !probe_wstr_in(inf_file, name) || name.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (!inf_file || !probe_wstr_in(inf_file, name)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (name.empty()) { set_error(ERR_FILE_NOT_FOUND); return FALSE; }
     if (name.find(u"..") != ustr::npos || name.find(u'\\') != ustr::npos || name.find(u'/') != ustr::npos) {
         set_error(ERR_INVALID_PARAMETER);
         return FALSE;
@@ -5923,7 +5968,7 @@ WINAPI BOOL tt_SetupUninstallOEMInfW(const WCHAR *inf_file, DWORD flags, void *r
 WINAPI BOOL tt_SetupUninstallOEMInfA(const char *inf_file, DWORD flags, void *reserved)
 {
     ustr name;
-    if (!inf_file || !probe_astr_in(inf_file, name)) return FALSE;
+    if (!inf_file || !probe_astr_in(inf_file, name)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     return tt_SetupUninstallOEMInfW(wc(name), flags, reserved);
 }
 

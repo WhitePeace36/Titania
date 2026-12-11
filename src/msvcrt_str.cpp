@@ -120,8 +120,8 @@ static char *crt__strerror_impl(const char *prefix, bool ucrt)
 static CDECL char *tt__strerror(const char *s) { return crt__strerror_impl(s, false); }
 static CDECL char *ucrt__strerror(const char *s) { return crt__strerror_impl(s, true); }
 
-static CDECL int tt_tolower(int c) { return crt_case(crt_lower_cur(), c); }
-static CDECL int tt_toupper(int c) { return crt_case(crt_upper_cur(), c); }
+static CDECL int tt_tolower(int c) { return crt_case_compat(nullptr, crt_lower_cur(), c); }
+static CDECL int tt_toupper(int c) { return crt_case_compat(nullptr, crt_upper_cur(), c); }
 static CDECL int tt__tolower(int c) { return c - 'A' + 'a'; }
 static CDECL int tt__toupper(int c) { return c - 'a' + 'A'; }
 /* The classes come from LC_CTYPE's table (isalpha(0xE4) is true under German_Germany.1252), behind the window
@@ -480,8 +480,8 @@ static int putenv_s_u8(const char *n, const char *v, bool wide)
     return e;
 }
 CDECL int tt_crt::u8_putenv_s(const char *n, const char *v) { return putenv_s_u8(n, v, false); }
-static CDECL int tt__putenv(const char *s) { return u8_putenv(tt::AU(s)); }
-static CDECL int tt__putenv_s(const char *n, const char *v) { tt::AU a(n), b(v); return u8_putenv_s(a, b); }
+static CDECL int tt__putenv(const char *s) { return crt_ctype_cp(nullptr) == 65001 ? u8_putenv(s) : u8_putenv(tt::AU(s)); }
+static CDECL int tt__putenv_s(const char *n, const char *v) { if (crt_ctype_cp(nullptr) == 65001) return u8_putenv_s(n, v); tt::AU a(n), b(v); return u8_putenv_s(a, b); }
 static CDECL int tt__wputenv(const WCHAR *s)
 {
     if (!s) { tt_crt_invalid_parameter(); errno = EINVAL; return -1; }
@@ -686,7 +686,7 @@ CDECL int tt_crt::tt__wcsicmp(const WCHAR *a, const WCHAR *b)
 }
 CDECL int tt_crt::tt__wcsnicmp(const WCHAR *a, const WCHAR *b, size_t n)
 {
-    if (__builtin_expect(!a || !b || n > (size_t)INT_MAX, 0)) return stricmp_null();
+    if (__builtin_expect(!a || !b, 0)) return stricmp_null();
     for (size_t i = 0; i < n; i++) { WCHAR x = (WCHAR)towlower(rd16(a + i)), y = (WCHAR)towlower(rd16(b + i)); if (x != y) return x < y ? -1 : 1; if (!x) return 0; }
     return 0;
 }

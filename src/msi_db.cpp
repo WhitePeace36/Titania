@@ -177,9 +177,17 @@ ustr Field::str() const
 int Field::integer() const
 {
     if (k == INT) return i;
-    int v;
-    if (k == STR && stoi_strict(s, v)) return v;
-    return NULLINT;
+    if (k != STR || s.empty()) return NULLINT;
+    size_t pos = 0;
+    bool neg = false;
+    if (s[0] == u'-') { neg = true; pos = 1; }
+    if (pos >= s.size()) return NULLINT;
+    uint32_t acc = 0;
+    for (; pos < s.size(); pos++) {
+        if (s[pos] < u'0' || s[pos] > u'9') return NULLINT;
+        acc = acc * 10u + (uint32_t)(s[pos] - u'0');
+    }
+    return neg ? (int)(0u - acc) : (int)acc;
 }
 
 /* ================================================================== compound files */

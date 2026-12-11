@@ -701,7 +701,12 @@ static CDECL unsigned char *tt__mbsrev(unsigned char *s)
 {
     if (!s) return (unsigned char *)fail_null(EINVAL_);
     size_t n = strlen((char *)s);
-    for (size_t k = 0; k < n; k++) if (lead(s[k]) && k + 1 < n) { unsigned char t = s[k]; s[k] = s[k + 1]; s[k + 1] = t; k++; }
+    for (size_t k = 0; k < n; k++) {
+        if (lead(s[k])) {
+            if (k + 1 < n) { unsigned char t = s[k]; s[k] = s[k + 1]; s[k + 1] = t; k++; }
+            else { s[--n] = 0; break; }
+        }
+    }
     for (size_t a = 0, b = n ? n - 1 : 0; a < b; a++, b--) { unsigned char t = s[a]; s[a] = s[b]; s[b] = t; }
     return s;
 }

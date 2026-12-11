@@ -39,8 +39,21 @@ L1(int, _iswdigit_l, iswdigit, int (CDECL *)(WCHAR), WCHAR) L1(int, _iswlower_l,
 L1(int, _iswprint_l, iswprint, int (CDECL *)(WCHAR), WCHAR) L1(int, _iswpunct_l, iswpunct, int (CDECL *)(WCHAR), WCHAR)
 L1(int, _iswspace_l, iswspace, int (CDECL *)(WCHAR), WCHAR) L1(int, _iswupper_l, iswupper, int (CDECL *)(WCHAR), WCHAR)
 L1(int, _iswxdigit_l, iswxdigit, int (CDECL *)(WCHAR), WCHAR)
-static CDECL int tt__tolower_l(int c, void *loc) { return crt_case(crt_case_of(loc, false), c); }
-static CDECL int tt__toupper_l(int c, void *loc) { return crt_case(crt_case_of(loc, true), c); }
+static inline int crt_case_compat_l(void *loc, const unsigned char *map, int c)
+{
+    if (__builtin_expect((unsigned)c < 256u, 1)) return map[c];
+    if (c >= -128 && c < -1) {
+        unsigned cp = crt_ctype_cp(loc);
+        if (cp != 0 && cp != 65001) {
+            errno = 42 /* EILSEQ */;
+            if (cp == 932 || cp == 936 || cp == 949 || cp == 950) return c;
+            return map[(unsigned char)c];
+        }
+    }
+    return c;
+}
+static CDECL int tt__tolower_l(int c, void *loc) { return crt_case_compat_l(loc, crt_case_of(loc, false), c); }
+static CDECL int tt__toupper_l(int c, void *loc) { return crt_case_compat_l(loc, crt_case_of(loc, true), c); }
 static CDECL int tt_isctype(int c, int mask) { CRT(_isctype, int (CDECL *)(int, int)); return _isctype_(c, mask); }
 
 /* ================================================================== files */
@@ -64,7 +77,7 @@ template <class T, bool big_size, bool big_time> static int stat_to(const char *
     int r;
     if (by_fd) r = tt_crt_stat_fd(fd, &s);
     else if (w) r = tt_crt_stat_path(w, &s, ucrt);
-    else { WCHAR *t = tt_acp2w(p, -1); r = tt_crt_stat_path(t, &s, ucrt); free(t); }
+    else { WCHAR *t = crt_ctype_cp(nullptr) == 65001 ? tt_u2w(p, -1) : tt_acp2w(p, -1); r = tt_crt_stat_path(t, &s, ucrt); free(t); }
     if (r) return -1;
     if ((!big_size && s.size > 0x7FFFFFFF) || (!big_time && (s.mtime_ > 0x7FFFFFFF || s.atime_ > 0x7FFFFFFF || s.ctime_ > 0x7FFFFFFF)))
         return fail(132 /* EOVERFLOW */), -1;
@@ -249,12 +262,12 @@ static CDECL void tt__wsearchenv(const WCHAR *file, const WCHAR *var, WCHAR *buf
 static CDECL int tt__searchenv_s(const char *file, const char *var, char *buf, size_t n)
 {
     if (!file || !buf || !n) return invalid(EINVAL_);
-    WCHAR *wf = tt_acp2w(file, -1), *wv = var ? tt_acp2w(var, -1) : nullptr, wb[260];
+    WCHAR *wf = crt_ctype_cp(nullptr) == 65001 ? tt_u2w(file, -1) : tt_acp2w(file, -1), *wv = var ? (crt_ctype_cp(nullptr) == 65001 ? tt_u2w(var, -1) : tt_acp2w(var, -1)) : nullptr, wb[260];
     int r = search_env(wf, wv, wb, 260, false);
     free(wf); free(wv);
     buf[0] = 0;
     if (r) return r;
-    std::string s; { char *a = tt_w2acp(wb, -1); s = a ? a : ""; free(a); }
+    std::string s; { char *a = crt_ctype_cp(nullptr) == 65001 ? tt_w2u(wb, -1) : tt_w2acp(wb, -1); s = a ? a : ""; free(a); }
     if (s.size() + 1 > n) return fail(ERANGE_);
     memcpy(buf, s.c_str(), s.size() + 1);
     return 0;

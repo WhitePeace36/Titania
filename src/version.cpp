@@ -288,7 +288,8 @@ std::vector<uint8_t> synth(const std::string &file)
 /* the version block of a file, or false with the error set */
 bool block_of(LPCWSTR file, std::vector<uint8_t> &out)
 {
-    if (!file || !*file) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    if (!file) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+    if (!*file) { tt_set_last_error(2 /* ERROR_FILE_NOT_FOUND */); return false; }
     tt::U8 name(file);
     std::string n = name.c_str();
     size_t slash = n.find_last_of("\\/");
@@ -298,7 +299,7 @@ bool block_of(LPCWSTR file, std::vector<uint8_t> &out)
     char *u = tt_win_to_unix(n.c_str());
     /* a builtin's system32 file (review 216 L2: a base DLL's is 2 MB of mostly zeros, read per call): no resources,
      * the synthesised block without reading it */
-    if (u && tt_builtin_image_at(u) && tt_is_builtin_dll(stem.c_str())) { free(u); out = synth(base); return true; }
+    if (u && tt_builtin_image_at(u) && tt_is_builtin_dll(stem.c_str())) { free(u); out = synth(base); tt_set_last_error(0); return true; }
     bool have_file = false;
     bool have_res = u && read_version_resource(u, out, &have_file);
     free(u);
@@ -311,12 +312,12 @@ bool block_of(LPCWSTR file, std::vector<uint8_t> &out)
             free(uu);
         }
     }
-    if (have_res) return true;
+    if (have_res) { tt_set_last_error(0); return true; }
     /* a game's amd_ags DLL the builtin stands in for (src/amd_ags.cpp) is the game's file: without a version
      * resource (AGS 4.0.3, 6.0) it has none, as on Windows (bug: it got Titania's synthesised block) */
     bool ags_file = have_file && (stem == "amd_ags_x64" || stem == "amd_ags_x86");
-    if (tt_is_builtin_dll(stem.c_str()) && !ags_file) { out = synth(base); return true; }
-    tt_set_last_error(have_file ? 1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */ : 2);
+    if (tt_is_builtin_dll(stem.c_str()) && !ags_file) { out = synth(base); tt_set_last_error(0); return true; }
+    tt_set_last_error(have_file ? 1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */ : 2);
     return false;
 }
 
@@ -345,7 +346,7 @@ bool parse(const uint8_t *p, const uint8_t *end, view *v)
         val_off = v->len;
     }
     if (vbytes > (size_t)v->len - val_off) return false;
-    v->value = p + val_off;
+    v->value = (v->type == 1 && v->vlen == 0) ? (q - 2) : (p + val_off);
     v->vbytes = vbytes;
     size_t ch_off = (val_off + vbytes + 3) & ~(size_t)3;
     v->children = ch_off <= v->len ? p + ch_off : node_end;
@@ -433,21 +434,20 @@ bool tt_pe_version_string(const char *unix_path, const char16_t *key, std::strin
     return true;
 }
 
-static size_t version_base_len(const std::vector<uint8_t> &b)
+static size_t version_raw_len(const std::vector<uint8_t> &b)
 {
     uint16_t total = 0;
     if (b.size() >= 6) memcpy(&total, b.data(), 2);
-    size_t raw = (total >= 6 && total <= b.size()) ? (size_t)total : b.size();
-    return (raw + 3u) & ~(size_t)3u;
+    return (total >= 6 && total <= b.size()) ? (size_t)total : b.size();
 }
 static WINAPI DWORD tt_GetFileVersionInfoSizeW(LPCWSTR file, DWORD *handle)
 {
     if (handle) *handle = 0;
     std::vector<uint8_t> b;
     if (!block_of(file, b)) return 0;
-    /* base VS_VERSIONINFO + 8-byte FE2X/capacity header + 2*base scratch tail (up to 4 bytes per UTF-16 unit) */
-    size_t base = version_base_len(b);
-    return (DWORD)(base * 3 + 8);
+    /* Windows Win2k+: (wLength * 2) + 4 (raw VS_VERSIONINFO + 4-byte "FE2X" tag + wLength ANSI scratch tail) */
+    size_t raw = version_raw_len(b);
+    return (DWORD)(raw * 2 + 4);
 }
 static WINAPI DWORD tt_GetFileVersionInfoSizeA(LPCSTR file, DWORD *handle) { tt::A16 w(file); return tt_GetFileVersionInfoSizeW(file ? w.c_str() : nullptr, handle); }
 static WINAPI BOOL tt_GetFileVersionInfoW(LPCWSTR file, DWORD handle, DWORD n, void *data)
@@ -456,8 +456,8 @@ static WINAPI BOOL tt_GetFileVersionInfoW(LPCWSTR file, DWORD handle, DWORD n, v
     std::vector<uint8_t> b;
     if (!data || !block_of(file, b)) return FALSE;
     memset(data, 0, n);
-    size_t base = version_base_len(b);
-    size_t copied = std::min<size_t>(n, std::min(b.size(), base));
+    size_t raw = version_raw_len(b);
+    size_t copied = std::min<size_t>(n, std::min(b.size(), raw));
     memcpy(data, b.data(), copied);
     /* VerQueryValue walks wLength bytes of the caller's buffer: a buffer smaller than the block (truncated, as
      * Windows does) must not send it past what was copied. Rewriting wLength is Titania's own choice: whether
@@ -466,10 +466,8 @@ static WINAPI BOOL tt_GetFileVersionInfoW(LPCWSTR file, DWORD handle, DWORD n, v
     uint16_t total = 0;
     if (n >= 2) memcpy(&total, data, 2);
     if (total > copied) { total = (uint16_t)copied; memcpy(data, &total, 2); }
-    if (n < base + 8) return TRUE;
-    memcpy((uint8_t *)data + base, "FE2X", 4);   /* marks the scratch tail + records its byte capacity */
-    uint32_t avail = (uint32_t)(n - (base + 8));
-    memcpy((uint8_t *)data + base + 4, &avail, 4);
+    if (n < raw + 4) return TRUE;
+    memcpy((uint8_t *)data + raw, "FE2X", 4);
     return TRUE;
 }
 static WINAPI BOOL tt_GetFileVersionInfoA(LPCSTR file, DWORD handle, DWORD n, void *data) { tt::A16 w(file); return tt_GetFileVersionInfoW(file ? w.c_str() : nullptr, handle, n, data); }
@@ -494,7 +492,7 @@ static WINAPI BOOL tt_GetFileVersionInfoByHandle(DWORD flags, HANDLE file, DWORD
 static WINAPI BOOL tt_VerQueryValueW(const void *block, LPCWSTR sub, void **out, UINT *len)
 {
     size_t slen = 0;
-    if (!block || !sub || !out || !tt_safe_wcsnlen(sub, 4096, &slen) ||
+    if (!block || !out || (sub && !tt_safe_wcsnlen(sub, 4096, &slen)) ||
         !tt_mem_writable(out, sizeof *out) || (len && !tt_mem_writable(len, sizeof *len))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -512,7 +510,8 @@ static WINAPI BOOL tt_VerQueryValueW(const void *block, LPCWSTR sub, void **out,
         return FALSE;
     }
     const uint8_t *v; UINT n; bool text;
-    if (!query((const uint8_t *)block, std::u16string((const char16_t *)sub, slen), &v, &n, &text)) {
+    std::u16string path = sub ? std::u16string((const char16_t *)sub, slen) : std::u16string();
+    if (!query((const uint8_t *)block, path, &v, &n, &text)) {
         /* Windows leaves *out untouched and zeroes *len on failure */
         if (len) *len = 0;
         tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */);
@@ -525,7 +524,7 @@ static WINAPI BOOL tt_VerQueryValueW(const void *block, LPCWSTR sub, void **out,
 static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, UINT *len)
 {
     size_t slen = 0;
-    if (!block || !sub || !out || !tt_safe_strnlen(sub, 1, 4096, &slen) || slen >= 4096 ||
+    if (!block || !out || (sub && (!tt_safe_strnlen(sub, 1, 4096, &slen) || slen >= 4096)) ||
         !tt_mem_writable(out, sizeof *out) || (len && !tt_mem_writable(len, sizeof *len))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -542,7 +541,7 @@ static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, 
         tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */);
         return FALSE;
     }
-    tt::A16 w(sub);
+    tt::A16 w(sub ? sub : "");
     const uint8_t *v; UINT n; bool text;
     if (!query((const uint8_t *)block, (const char16_t *)w.c_str(), &v, &n, &text)) {
         if (len) *len = 0;
@@ -568,44 +567,36 @@ static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, 
     /* the ANSI copy lives in the FE2X-marked scratch tail after the VS_VERSIONINFO block when present. */
     uint16_t total = 0;
     memcpy(&total, block, 2);
-    size_t base = ((size_t)total + 3u) & ~(size_t)3u;
-    const uint8_t *hdr = (const uint8_t *)block + base;
-    if (tt_mem_readable(hdr, 8) && memcmp(hdr, "FE2X", 4) == 0) {
-        uint32_t scratch_cap = 0;
-        memcpy(&scratch_cap, hdr + 4, 4);
-        if (scratch_cap) {
-            size_t off = (size_t)(v - (const uint8_t *)block);
-            size_t vbytes = (size_t)n * 2;
-            size_t scratch_off, slot_cap;
-            if (scratch_cap >= base * 2) { scratch_off = off * 2; slot_cap = vbytes ? vbytes * 2 : 1; }
-            else if (scratch_cap >= base) { scratch_off = off; slot_cap = vbytes ? vbytes : 1; }
-            else { scratch_off = off / 2; slot_cap = n ? (size_t)n : 1; }
-            if (scratch_off < scratch_cap) {
-                size_t cap = std::min<size_t>(slot_cap, scratch_cap - scratch_off);
-                char *dst = (char *)block + base + 8 + scratch_off;
-                if (cap > 0 && tt_mem_writable(dst, cap)) {
-                    int written = 0;
-                    if (!wtmp.empty() && cap > 1) {
-                        int r = tt_utf16_to_acp(wtmp.data(), (int)wtmp.size(), dst, (int)(cap - 1));
-                        if (r >= 0) {
-                            written = r;
-                        } else {
-                            for (size_t i = 0; i < wtmp.size(); ) {
-                                size_t step = (wtmp[i] >= 0xD800 && wtmp[i] <= 0xDBFF && i + 1 < wtmp.size() && wtmp[i + 1] >= 0xDC00 && wtmp[i + 1] <= 0xDFFF) ? 2 : 1;
-                                char tmp[8];
-                                int k = tt_utf16_to_acp(wtmp.data() + i, (int)step, tmp, (int)sizeof tmp);
-                                if (k <= 0 || (size_t)written + (size_t)k >= cap) break;
-                                memcpy(dst + written, tmp, (size_t)k);
-                                written += k;
-                                i += step;
-                            }
+    size_t raw = (size_t)total;
+    const uint8_t *hdr = (const uint8_t *)block + raw;
+    if (tt_mem_readable(hdr, 4) && memcmp(hdr, "FE2X", 4) == 0) {
+        size_t off = (size_t)(v - (const uint8_t *)block);
+        size_t vbytes = (size_t)n * 2;
+        if (off < raw) {
+            size_t cap = std::min<size_t>(vbytes ? vbytes : 1, raw - off);
+            char *dst = (char *)block + raw + 4 + off;
+            if (cap > 0 && tt_mem_writable(dst, cap)) {
+                int written = 0;
+                if (!wtmp.empty() && cap > 1) {
+                    int r = tt_utf16_to_acp(wtmp.data(), (int)wtmp.size(), dst, (int)(cap - 1));
+                    if (r >= 0) {
+                        written = r;
+                    } else {
+                        for (size_t i = 0; i < wtmp.size(); ) {
+                            size_t step = (wtmp[i] >= 0xD800 && wtmp[i] <= 0xDBFF && i + 1 < wtmp.size() && wtmp[i + 1] >= 0xDC00 && wtmp[i + 1] <= 0xDFFF) ? 2 : 1;
+                            char tmp[8];
+                            int k = tt_utf16_to_acp(wtmp.data() + i, (int)step, tmp, (int)sizeof tmp);
+                            if (k <= 0 || (size_t)written + (size_t)k >= cap) break;
+                            memcpy(dst + written, tmp, (size_t)k);
+                            written += k;
+                            i += step;
                         }
                     }
-                    dst[written] = '\0';
-                    *out = dst;
-                    if (len) *len = (UINT)written + 1;
-                    return TRUE;
                 }
+                dst[written] = '\0';
+                *out = dst;
+                if (len) *len = (UINT)written + 1;
+                return TRUE;
             }
         }
     }
@@ -743,16 +734,35 @@ static WINAPI DWORD tt_VerFindFileW(DWORD uFlags, LPCWSTR szFileName, LPCWSTR sz
         !tt_mem_writable(puDestDirLen, sizeof(*puDestDirLen)))
         return 0;
     std::string fn = tt::U8(szFileName).c_str();
-    std::string win_dir = (szWinDir && szWinDir[0]) ? tt::U8(szWinDir).c_str() : "C:\\windows";
-    std::string sys_dir = "C:\\windows\\system32";
+    auto get_dir = [](const char *api_name, const char *fallback) -> std::string {
+        typedef UINT (WINAPI *gd_t)(LPWSTR, UINT);
+        auto p = (gd_t)tt_builtin_lookup("kernel32", api_name);
+        WCHAR buf[MAX_PATH] = {};
+        if (p) {
+            UINT n = p(buf, MAX_PATH);
+            if (n > 0 && n < MAX_PATH) return tt::U8(buf).c_str();
+        }
+        return fallback;
+    };
+    std::string win_dir = (szWinDir && szWinDir[0]) ? tt::U8(szWinDir).c_str() : get_dir("GetWindowsDirectoryW", "C:\\windows");
+    std::string sys_dir = get_dir("GetSystemDirectoryW", "C:\\windows\\system32");
     std::string app_dir = (szAppDir && szAppDir[0]) ? tt::U8(szAppDir).c_str() : "";
     bool shared = (uFlags & 1u /* VFFF_ISSHAREDFILE */) != 0;
-    std::string dest = shared ? sys_dir : (!app_dir.empty() ? app_dir : win_dir);
+    std::string dest = shared ? sys_dir : app_dir;
 
-    /* Search order for existing file: app_dir, win_dir, sys_dir */
+    /* Search order for existing file: app_dir, current dir, win_dir, sys_dir */
     std::string cur;
     std::vector<std::string> search;
     if (!app_dir.empty()) search.push_back(app_dir);
+    {
+        typedef DWORD (WINAPI *gcd_t)(DWORD, LPWSTR);
+        auto p = (gcd_t)tt_builtin_lookup("kernel32", "GetCurrentDirectoryW");
+        WCHAR buf[MAX_PATH] = {};
+        if (p) {
+            DWORD n = p(MAX_PATH, buf);
+            if (n > 0 && n < MAX_PATH) search.push_back(tt::U8(buf).c_str());
+        }
+    }
     search.push_back(win_dir);
     search.push_back(sys_dir);
     for (const auto &d : search) {

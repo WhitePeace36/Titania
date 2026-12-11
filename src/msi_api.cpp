@@ -209,7 +209,9 @@ static WINAPI UINT tt_MsiViewFetch(DWORD hv, DWORD *phrec)
     if (!v) return ERROR_INVALID_HANDLE;
     if (!v->executed) return E_FUNCTION_FAILED;
     if (v->pos >= v->results.size()) return ERROR_NO_MORE_ITEMS;
-    *phrec = handle_new(v->results[v->pos++].get());
+    Record *rec = v->results[v->pos++].get();
+    if (rec && rec->f[0].k == Field::NUL) rec->f[0] = Field::of((int)v->pos);
+    *phrec = handle_new(rec);
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiViewClose(DWORD hv)
@@ -475,7 +477,7 @@ static UINT record_set_stream(DWORD h, UINT i, const char *upath, bool reset)
 {
     Ptr<Record> r = get<Record>(h, O_RECORD);
     if (!r) return ERROR_INVALID_HANDLE;
-    if (!r->in(i)) return ERROR_INVALID_PARAMETER;
+    if (i == 0 || !r->in(i)) return ERROR_INVALID_PARAMETER;
     if (reset) {
         if (r->f[i].k != Field::STREAM) return ERROR_INVALID_PARAMETER;
         r->f[i].rpos = 0;
@@ -577,7 +579,7 @@ static UINT get_suminfo(DWORD hdb, const ustr &path, UINT updates, DWORD *ph)
         s->db = db;
         s->si = updates ? std::make_shared<SummaryInfo>(*db->suminfo) : db->suminfo;
     } else {
-        if (path.empty()) return ERROR_INVALID_PARAMETER;
+        if (path.empty()) return 1619 /* ERROR_INSTALL_PACKAGE_OPEN_FAILED */;
         Ptr<Database> db(new Database());
         UINT r = db->open(path, updates ? 1 : 0, ustr());
         if (r) return r;
@@ -605,12 +607,17 @@ static UINT suminfo_get(DWORD h, UINT pid, UINT *type, int *iv, FILETIME_ *ft, u
     if (DWORD rh = remote_of(h, O_SUMINFO)) return r_si_get(rh, pid, type, iv, (DWORD *)ft, s, is_str);
     Ptr<SumInfoObj> si = get<SumInfoObj>(h, O_SUMINFO);
     if (!si) return ERROR_INVALID_HANDLE;
+    if (pid > 19 /* PID_SECURITY */) return E_UNKNOWN_PROPERTY;
     auto it = si->si->props.find(pid);
     UINT t = it == si->si->props.end() ? 0 : it->second.type;
     if (type) *type = t;
     if (t == 2 || t == 3) { if (iv) *iv = it->second.i; }
     else if (t == 64) { if (ft) { ft->lo = (DWORD)it->second.ft; ft->hi = (DWORD)(it->second.ft >> 32); } }
-    else if (t == 30) { is_str = true; *s = si->si->str(pid); }
+    else if (t == 30) {
+        is_str = true;
+        UINT want = suminfo_type(pid);
+        *s = (want && want != 30) ? ustr() : si->si->str(pid);
+    }
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiSummaryInfoGetPropertyW(DWORD h, UINT pid, UINT *type, int *iv, FILETIME_ *ft, WCHAR *buf, DWORD *len)
@@ -632,6 +639,7 @@ static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *f
     if (DWORD rh = remote_of(h, O_SUMINFO)) return r_si_set(rh, pid, type, iv, (const DWORD *)ft, s);
     Ptr<SumInfoObj> si = get<SumInfoObj>(h, O_SUMINFO);
     if (!si) return ERROR_INVALID_HANDLE;
+    if (pid == 0) return E_DATATYPE_MISMATCH;
     UINT want = suminfo_type(pid);
     if (!want) return E_UNKNOWN_PROPERTY;
     if (type == 0x1E /* VT_LPSTR */ && want == 30) {}
@@ -639,6 +647,10 @@ static UINT suminfo_set(DWORD h, UINT pid, UINT type, int iv, const FILETIME_ *f
     if (want == 64 && !ft) return ERROR_INVALID_PARAMETER;
     if (want == 30 && !s) return ERROR_INVALID_PARAMETER;
     if (!si->updates) return E_FUNCTION_FAILED;
+    if (!si->si->props.count(pid)) {
+        size_t base = (si->db && si->db->suminfo) ? si->db->suminfo->props.size() : 0;
+        if (si->si->props.size() >= base + si->updates) return E_FUNCTION_FAILED;
+    }
     SummaryInfo::Prop p;
     p.type = want;
     if (want == 2 || want == 3) p.i = want == 2 ? (int16_t)iv : iv;
@@ -671,7 +683,7 @@ static WINAPI UINT tt_MsiSummaryInfoPersist(DWORD h)
     if (db->read_only) return E_FUNCTION_FAILED;
     *db->suminfo = *si->si;
     db->dirty = true;
-    if (!si->path.empty()) return db->commit();   /* opened by path: written now */
+    if (!si->path.empty() || db->mode == 2 || db->mode == 4) return db->commit();   /* path or DIRECT/CREATEDIRECT: write now */
     return ERROR_SUCCESS;
 }
 
