@@ -2224,59 +2224,48 @@ static WINAPI HRESULT tt_CoGetClassVersion(void *pClassSpec, DWORD *pdwVersionMS
     return S_OK;
 }
 
+static HRESULT read_pe_machine(const WCHAR *pwszFile, USHORT *pMachine)
+{
+    size_t len = 0;
+    if (!pwszFile || !tt_safe_cwcsnlen(pwszFile, 32768, &len) || len == 0)
+        return E_INVALIDARG;
+    char *u8 = tt_w2u(pwszFile, (int)len);
+    if (!u8) return E_OUTOFMEMORY;
+    char *unix_path = tt_win_to_unix(u8);
+    free(u8);
+    if (!unix_path) return HR_ERROR_FILE_NOT_FOUND_;
+    /* O_NONBLOCK + S_ISREG prevents blocking on FIFOs/special files */
+    int fd = open(unix_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    int saved_err = errno;
+    free(unix_path);
+    if (fd < 0) return saved_err == EACCES ? E_ACCESSDENIED_ : HR_ERROR_FILE_NOT_FOUND_;
+    struct stat fst{};
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) { close(fd); return HR_ERROR_BAD_EXE_FORMAT_; }
+    BYTE dos[64] = {};
+    ssize_t r;
+    do { r = pread(fd, dos, sizeof(dos), 0); } while (r < 0 && errno == EINTR);
+    if (r != (ssize_t)sizeof(dos) || dos[0] != 'M' || dos[1] != 'Z') { close(fd); return HR_ERROR_BAD_EXE_FORMAT_; }
+    uint32_t pe_off = 0;
+    memcpy(&pe_off, dos + 60, sizeof(pe_off));
+    if (pe_off > 0x10000000u) { close(fd); return HR_ERROR_BAD_EXE_FORMAT_; }
+    BYTE pe_hdr[6] = {};
+    do { r = pread(fd, pe_hdr, sizeof(pe_hdr), (off_t)pe_off); } while (r < 0 && errno == EINTR);
+    close(fd);
+    if (r != (ssize_t)sizeof(pe_hdr) || pe_hdr[0] != 'P' || pe_hdr[1] != 'E' || pe_hdr[2] != 0 || pe_hdr[3] != 0)
+        return HR_ERROR_BAD_EXE_FORMAT_;
+    memcpy(pMachine, pe_hdr + 4, sizeof(USHORT));
+    return S_OK;
+}
+
 static WINAPI HRESULT tt_CoGetModuleType(const WCHAR *pwszFile, int *pModuleType)
 {
     NTSTATUS st = 0;
     if (!pModuleType || !tt_probe_write_range(pModuleType, sizeof(int), &st))
         return E_INVALIDARG;
     *pModuleType = 0;
-
-    size_t len = 0;
-    if (!pwszFile || !tt_safe_cwcsnlen(pwszFile, 32768, &len) || len == 0)
-        return E_INVALIDARG;
-
-    char *u8 = tt_w2u(pwszFile, (int)len);
-    if (!u8) return E_OUTOFMEMORY;
-    char *unix_path = tt_win_to_unix(u8);
-    free(u8);
-    if (!unix_path) return HR_ERROR_FILE_NOT_FOUND_;
-
-    /* O_NONBLOCK + S_ISREG prevents blocking on FIFOs/special files */
-    int fd = open(unix_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-    int saved_err = errno;
-    free(unix_path);
-    if (fd < 0) {
-        if (saved_err == EACCES) return E_ACCESSDENIED_;
-        return HR_ERROR_FILE_NOT_FOUND_;
-    }
-
-    struct stat fst{};
-    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
-        close(fd);
-        return HR_ERROR_BAD_EXE_FORMAT_;
-    }
-
-    BYTE dos[64] = {};
-    ssize_t r;
-    do { r = pread(fd, dos, sizeof(dos), 0); } while (r < 0 && errno == EINTR);
-    if (r != (ssize_t)sizeof(dos) || dos[0] != 'M' || dos[1] != 'Z') {
-        close(fd);
-        return HR_ERROR_BAD_EXE_FORMAT_;
-    }
-    uint32_t pe_off = 0;
-    memcpy(&pe_off, dos + 60, sizeof(pe_off));
-    if (pe_off > 0x10000000u) {
-        close(fd);
-        return HR_ERROR_BAD_EXE_FORMAT_;
-    }
-    BYTE pe_hdr[6] = {};
-    do { r = pread(fd, pe_hdr, sizeof(pe_hdr), (off_t)pe_off); } while (r < 0 && errno == EINTR);
-    close(fd);
-    if (r != (ssize_t)sizeof(pe_hdr) || pe_hdr[0] != 'P' || pe_hdr[1] != 'E' || pe_hdr[2] != 0 || pe_hdr[3] != 0)
-        return HR_ERROR_BAD_EXE_FORMAT_;
-
-    uint16_t machine = 0;
-    memcpy(&machine, pe_hdr + 4, sizeof(machine));
+    USHORT machine = 0;
+    HRESULT hr = read_pe_machine(pwszFile, &machine);
+    if (hr < 0) return hr;
     if (machine == IMAGE_FILE_MACHINE_I386_ || machine == IMAGE_FILE_MACHINE_ARM_ || machine == IMAGE_FILE_MACHINE_ARMNT_) {
         *pModuleType = 1; /* 32-bit binary */
         return S_OK;
@@ -2727,33 +2716,9 @@ static WINAPI HRESULT tt_CoGetModuleArchitecture(const WCHAR *pwszFile, USHORT *
     NTSTATUS st = 0;
     if (!pArch || !tt_probe_write_range(pArch, sizeof(USHORT), &st)) return E_INVALIDARG;
     *pArch = 0;
-    size_t len = 0;
-    if (!pwszFile || !tt_safe_cwcsnlen(pwszFile, 32768, &len) || len == 0) return E_INVALIDARG;
-    char *u8 = tt_w2u(pwszFile, (int)len);
-    if (!u8) return E_OUTOFMEMORY;
-    char *unix_path = tt_win_to_unix(u8);
-    free(u8);
-    if (!unix_path) return HR_ERROR_FILE_NOT_FOUND_;
-    int fd = open(unix_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
-    int saved_err = errno;
-    free(unix_path);
-    if (fd < 0) return saved_err == EACCES ? E_ACCESSDENIED_ : HR_ERROR_FILE_NOT_FOUND_;
-    struct stat fst{};
-    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) { close(fd); return HR_ERROR_BAD_EXE_FORMAT_; }
-    BYTE dos[64] = {};
-    ssize_t r;
-    do { r = pread(fd, dos, sizeof(dos), 0); } while (r < 0 && errno == EINTR);
-    if (r != (ssize_t)sizeof(dos) || dos[0] != 'M' || dos[1] != 'Z') { close(fd); return HR_ERROR_BAD_EXE_FORMAT_; }
-    uint32_t pe_off = 0;
-    memcpy(&pe_off, dos + 60, sizeof(pe_off));
-    if (pe_off > 0x10000000u) { close(fd); return HR_ERROR_BAD_EXE_FORMAT_; }
-    BYTE pe[6] = {};
-    do { r = pread(fd, pe, sizeof(pe), (off_t)pe_off); } while (r < 0 && errno == EINTR);
-    close(fd);
-    if (r != (ssize_t)sizeof(pe) || pe[0] != 'P' || pe[1] != 'E' || pe[2] != 0 || pe[3] != 0)
-        return HR_ERROR_BAD_EXE_FORMAT_;
     USHORT mach = 0;
-    memcpy(&mach, pe + 4, sizeof(mach));
+    HRESULT hr = read_pe_machine(pwszFile, &mach);
+    if (hr < 0) return hr;
     *pArch = mach;
     return S_OK;
 }

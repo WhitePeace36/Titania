@@ -2035,6 +2035,18 @@ static const char *protseq_name_a(ULONG ps)
     default: return nullptr;
     }
 }
+static bool rpc_probe_opt_a(const char *s)
+{
+    if (!s) return true;
+    size_t n = 0;
+    return tt_safe_cstrnlen(s, 32768, &n) && n < 32768;
+}
+static bool rpc_probe_opt_w(const WCHAR *s)
+{
+    if (!s) return true;
+    size_t n = 0;
+    return tt_safe_cwcsnlen(s, 32768, &n) && n < 32768;
+}
 static WINAPI LONG tt_RpcBindingCreateA(const RPC_BINDING_HANDLE_TEMPLATE_V1_A_ *tmpl,
     const RPC_BINDING_HANDLE_SECURITY_V1_A_ *sec, const RPC_BINDING_HANDLE_OPTIONS_V1_ *opts, void **out)
 {
@@ -2043,14 +2055,24 @@ static WINAPI LONG tt_RpcBindingCreateA(const RPC_BINDING_HANDLE_TEMPLATE_V1_A_ 
     if (!tmpl || !tt_mem_readable(tmpl, sizeof *tmpl) || tmpl->Version != 1) return RPC_S_INVALID_ARG;
     if (sec && (!tt_mem_readable(sec, sizeof *sec) || sec->Version != 1)) return RPC_S_INVALID_ARG;
     if (opts && (!tt_mem_readable(opts, sizeof *opts) || opts->Version != 1)) return RPC_S_INVALID_ARG;
+    if (!rpc_probe_opt_a(tmpl->NetworkAddress) || !rpc_probe_opt_a(tmpl->StringEndpoint) ||
+        (sec && !rpc_probe_opt_a(sec->ServerPrincName))) return RPC_S_INVALID_ARG;
     const char *ps = protseq_name_a(tmpl->ProtocolSequence);
     if (!ps) return RPC_S_PROTSEQ_NOT_SUPPORTED;
     auto compose = api<LONG (WINAPI *)(char *, char *, char *, char *, char *, char **)>("rpcrt4", "RpcStringBindingComposeA");
     auto from_str = api<LONG (WINAPI *)(char *, void **)>("rpcrt4", "RpcBindingFromStringBindingA");
     auto str_free = api<LONG (WINAPI *)(char **)>("rpcrt4", "RpcStringFreeA");
     if (!compose || !from_str || !str_free) return RPC_S_CANNOT_SUPPORT;
+    char uuid_a[40] = {};
+    char *uuid_ptr = nullptr;
+    if (tmpl->Flags & 1u /* RPC_BHT_OBJECT_UUID_VALID */) {
+        const GUID &g = tmpl->ObjectUuid;
+        snprintf(uuid_a, sizeof uuid_a, "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                 g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
+        uuid_ptr = uuid_a;
+    }
     char *sb = nullptr;
-    LONG st = compose(nullptr, (char *)ps, tmpl->NetworkAddress, tmpl->StringEndpoint, nullptr, &sb);
+    LONG st = compose(uuid_ptr, (char *)ps, tmpl->NetworkAddress, tmpl->StringEndpoint, nullptr, &sb);
     if (st != 0 || !sb) return st ? st : (LONG)RPC_S_OUT_OF_MEMORY_;
     st = from_str(sb, out);
     str_free(&sb);
@@ -2068,6 +2090,8 @@ static WINAPI LONG tt_RpcBindingCreateW(const RPC_BINDING_HANDLE_TEMPLATE_V1_W_ 
     if (!tmpl || !tt_mem_readable(tmpl, sizeof *tmpl) || tmpl->Version != 1) return RPC_S_INVALID_ARG;
     if (sec && (!tt_mem_readable(sec, sizeof *sec) || sec->Version != 1)) return RPC_S_INVALID_ARG;
     if (opts && (!tt_mem_readable(opts, sizeof *opts) || opts->Version != 1)) return RPC_S_INVALID_ARG;
+    if (!rpc_probe_opt_w(tmpl->NetworkAddress) || !rpc_probe_opt_w(tmpl->StringEndpoint) ||
+        (sec && !rpc_probe_opt_w(sec->ServerPrincName))) return RPC_S_INVALID_ARG;
     const char *ps_a = protseq_name_a(tmpl->ProtocolSequence);
     if (!ps_a) return RPC_S_PROTSEQ_NOT_SUPPORTED;
     WCHAR ps_w[32] = {};
@@ -2076,8 +2100,18 @@ static WINAPI LONG tt_RpcBindingCreateW(const RPC_BINDING_HANDLE_TEMPLATE_V1_W_ 
     auto from_str = api<LONG (WINAPI *)(WCHAR *, void **)>("rpcrt4", "RpcBindingFromStringBindingW");
     auto str_free = api<LONG (WINAPI *)(WCHAR **)>("rpcrt4", "RpcStringFreeW");
     if (!compose || !from_str || !str_free) return RPC_S_CANNOT_SUPPORT;
+    WCHAR uuid_w[40] = {};
+    WCHAR *uuid_ptr = nullptr;
+    if (tmpl->Flags & 1u /* RPC_BHT_OBJECT_UUID_VALID */) {
+        const GUID &g = tmpl->ObjectUuid;
+        char uuid_a[40];
+        snprintf(uuid_a, sizeof uuid_a, "%08x-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+                 g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
+        tt_utf8_to_utf16(uuid_a, -1, uuid_w, 40);
+        uuid_ptr = uuid_w;
+    }
     WCHAR *sb = nullptr;
-    LONG st = compose(nullptr, ps_w, tmpl->NetworkAddress, tmpl->StringEndpoint, nullptr, &sb);
+    LONG st = compose(uuid_ptr, ps_w, tmpl->NetworkAddress, tmpl->StringEndpoint, nullptr, &sb);
     if (st != 0 || !sb) return st ? st : (LONG)RPC_S_OUT_OF_MEMORY_;
     st = from_str(sb, out);
     str_free(&sb);
@@ -2289,10 +2323,10 @@ static WINAPI LONG tt_Ndr64DcomAsyncStubCall(void *pThis, void *chan, RPC_MESSAG
 {
     return tt_NdrDcomAsyncStubCall(pThis, chan, msg, phase);
 }
-static WINAPI HRESULT tt_NdrCreateServerInterfaceFromStub(void *pStub, void *pServerIf)
+static WINAPI LONG tt_NdrCreateServerInterfaceFromStub(void *pStub, void *pServerIf)
 {
-    if (!pStub || !pServerIf || !tt_mem_writable(pServerIf, sizeof(DWORD))) return E_INVALIDARG;
-    return E_NOTIMPL;
+    if (!pStub || !pServerIf || !tt_mem_writable(pServerIf, sizeof(DWORD))) return RPC_S_INVALID_ARG;
+    return RPC_S_CANNOT_SUPPORT;
 }
 static WINAPI HRESULT tt_NdrGetBaseInterfaceFromStub(void *pStub, void **ppBaseStub, GUID *pBaseIID)
 {
@@ -2301,8 +2335,16 @@ static WINAPI HRESULT tt_NdrGetBaseInterfaceFromStub(void *pStub, void **ppBaseS
     if (!pStub || !ppBaseStub) return E_INVALIDARG;
     return E_NOINTERFACE;
 }
-static WINAPI void tt_NdrMesSimpleTypeAlignSizeAll(void *h) { tt_NdrMesSimpleTypeAlignSize(h); }
-static WINAPI void tt_NdrMesSimpleTypeDecodeAll(void *h, void *obj, short size) { tt_NdrMesSimpleTypeDecode(h, obj, size); }
+static WINAPI SIZE_T tt_NdrMesSimpleTypeAlignSizeAll(void *h, const void *proxy_info)
+{
+    (void)proxy_info;
+    return tt_NdrMesSimpleTypeAlignSize(h);
+}
+static WINAPI void tt_NdrMesSimpleTypeDecodeAll(void *h, const void *proxy_info, void *obj, short size)
+{
+    (void)proxy_info;
+    tt_NdrMesSimpleTypeDecode(h, obj, size);
+}
 static WINAPI void tt_NdrMesSimpleTypeEncodeAll(void *h, const void *stub_desc, const void *obj, short size)
 {
     tt_NdrMesSimpleTypeEncode(h, stub_desc, obj, size);
@@ -2332,7 +2374,8 @@ static WINAPI LONG tt_I_RpcBindingCreateNP(WCHAR *server_name, WCHAR *service_na
 {
     if (!out || !tt_mem_writable(out, sizeof(void *))) return RPC_S_INVALID_ARG;
     *out = nullptr;
-    if (!service_name) return RPC_S_INVALID_ARG;
+    if (!service_name || !rpc_probe_opt_w(server_name) || !rpc_probe_opt_w(service_name) || !rpc_probe_opt_w(network_options))
+        return RPC_S_INVALID_ARG;
     WCHAR ps[] = { 'n','c','a','c','n','_','n','p',0 };
     auto compose = api<LONG (WINAPI *)(WCHAR *, WCHAR *, WCHAR *, WCHAR *, WCHAR *, WCHAR **)>("rpcrt4", "RpcStringBindingComposeW");
     auto from_str = api<LONG (WINAPI *)(WCHAR *, void **)>("rpcrt4", "RpcBindingFromStringBindingW");

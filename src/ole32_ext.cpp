@@ -4332,16 +4332,25 @@ static WINAPI ULONG tt_HMONITOR_UserSize(ULONG *flags, ULONG start, HANDLE *h)
     if (err) raise_rpc(err);
     return sz;
 }
+static bool um_check_write(const ULONG *flags, unsigned char *raw_buf, unsigned char *aligned_buf, size_t need)
+{
+    unsigned char *end = buffer_end_of(flags, raw_buf);
+    if (end && (aligned_buf > end || (size_t)(end - aligned_buf) < need)) return false;
+    return tt_mem_writable(aligned_buf, need);
+}
 static WINAPI unsigned char *tt_HMONITOR_UserMarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
-    if (!buf || !tt_mem_writable(buf, 8)) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return nullptr; }
+    if (!buf) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return nullptr; }
+    unsigned char *raw_buf = buf;
     buf = um_align(buf, 3);
     HANDLE hv = (h && tt_mem_readable(h, sizeof *h)) ? *h : nullptr;
     if (um_ctx(flags) == MSHCTX_INPROC_) {
+        if (!um_check_write(flags, raw_buf, buf, 4u + sizeof(HANDLE))) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return nullptr; }
         um_put<DWORD>(buf, sizeof(HANDLE) == 8 ? WDT_INPROC64_CALL_ : WDT_INPROC_CALL_);
         um_put<HANDLE>(buf, hv);
         return buf;
     }
+    if (!um_check_write(flags, raw_buf, buf, 8u)) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return nullptr; }
     um_put<DWORD>(buf, WDT_INPROC_CALL_);
     um_put<DWORD>(buf, (DWORD)(ULONG_PTR)hv);
     return buf;
@@ -4388,19 +4397,30 @@ static WINAPI ULONG tt_HRGN_UserSize(ULONG *flags, ULONG start, HANDLE *h)
 }
 static WINAPI unsigned char *tt_HRGN_UserMarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
-    if (!buf || !tt_mem_writable(buf, 8)) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return nullptr; }
+    if (!buf) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return nullptr; }
+    unsigned char *raw_buf = buf;
     buf = um_align(buf, 3);
     HANDLE hv = (h && tt_mem_readable(h, sizeof *h)) ? *h : nullptr;
     if (um_ctx(flags) == MSHCTX_INPROC_) {
+        if (!um_check_write(flags, raw_buf, buf, 4u + sizeof(HANDLE))) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return nullptr; }
         um_put<DWORD>(buf, sizeof(HANDLE) == 8 ? WDT_INPROC64_CALL_ : WDT_INPROC_CALL_);
         um_put<HANDLE>(buf, hv);
         return buf;
     }
-    um_put<DWORD>(buf, WDT_REMOTE_CALL_);
-    um_put<DWORD>(buf, hv ? 0x52676E31u : 0u);
-    if (!hv) return buf;
+    if (!hv) {
+        if (!um_check_write(flags, raw_buf, buf, 8u)) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return nullptr; }
+        um_put<DWORD>(buf, WDT_REMOTE_CALL_);
+        um_put<DWORD>(buf, 0u);
+        return buf;
+    }
     auto get_rgn = api<DWORD (WINAPI *)(HANDLE, DWORD, void *)>("gdi32", "GetRegionData");
     DWORD n = get_rgn ? get_rgn(hv, 0, nullptr) : 0;
+    if (n > (16u << 20) || !um_check_write(flags, raw_buf, buf, 12u + (size_t)n)) {
+        raise_rpc(ndr::RPC_X_BAD_STUB_DATA);
+        return nullptr;
+    }
+    um_put<DWORD>(buf, WDT_REMOTE_CALL_);
+    um_put<DWORD>(buf, 0x52676E31u);
     um_put<DWORD>(buf, n);
     if (n && get_rgn) get_rgn(hv, n, buf);
     return buf + n;
@@ -4761,6 +4781,33 @@ static size_t dvtd_wstr_cch(const BYTE *base, DWORD tdSize, WORD off)
     }
     return n + 1;
 }
+static size_t dvtd_dm16_to_32_size(const BYTE *dm, size_t rem)
+{
+    if (rem < 40) return rem;
+    WORD dm_sz = 0, dm_extra = 0;
+    memcpy(&dm_sz, dm + 36, 2);
+    memcpy(&dm_extra, dm + 38, 2);
+    size_t base = dm_sz < rem ? (size_t)dm_sz : rem;
+    size_t extra = (base + dm_extra <= rem) ? (size_t)dm_extra : (rem - base);
+    size_t add = 0;
+    if (base > 0) add += (base < 32 ? base : 32);
+    if (base > 70) add += ((base - 70) < 32 ? (base - 70) : 32);
+    return base + add + extra;
+}
+static size_t dvtd_dm32_to_16_size(const BYTE *dm, size_t rem)
+{
+    if (rem < 72) return rem;
+    WORD dm_sz = 0, dm_extra = 0;
+    memcpy(&dm_sz, dm + 68, 2);
+    memcpy(&dm_extra, dm + 70, 2);
+    size_t base = dm_sz < rem ? (size_t)dm_sz : rem;
+    size_t extra = (base + dm_extra <= rem) ? (size_t)dm_extra : (rem - base);
+    size_t sub = 0;
+    if (base >= 64) sub += 32;
+    if (base >= 166) sub += 32;
+    else if (base > 102) sub += (base - 102) / 2;
+    return (base > sub ? base - sub : 0) + extra;
+}
 static WINAPI HRESULT tt_UtGetDvtd16Info(const DVTARGETDEVICE_e *pdvtd16, DVTDINFO_e *info)
 {
     if (!pdvtd16 || !info || !tt_mem_readable(pdvtd16, offsetof(DVTARGETDEVICE_e, tdData)) ||
@@ -4773,11 +4820,11 @@ static WINAPI HRESULT tt_UtGetDvtd16Info(const DVTARGETDEVICE_e *pdvtd16, DVTDIN
     info->cchPortName = (UINT)dvtd_astr_cch(b, pdvtd16->tdSize, pdvtd16->tdPortNameOffset);
     size_t sz = offsetof(DVTARGETDEVICE_e, tdData)
               + ((size_t)info->cchDrvName + info->cchDevName + info->cchPortName) * sizeof(WCHAR);
+    if (sz > 0xFFFFu) return E_INVALIDARG;
     if (pdvtd16->tdExtDevmodeOffset && pdvtd16->tdExtDevmodeOffset < pdvtd16->tdSize) {
-        size_t dm_rem = pdvtd16->tdSize - pdvtd16->tdExtDevmodeOffset;
         sz = (sz + 3u) & ~3u;
-        /* DEVMODEW is 64 bytes larger than DEVMODEA (32-char dmDeviceName + 32-char dmFormName) */
-        sz += dm_rem + 64u;
+        if (sz > 0xFFFFu) return E_INVALIDARG;
+        sz += dvtd_dm16_to_32_size(b + pdvtd16->tdExtDevmodeOffset, pdvtd16->tdSize - pdvtd16->tdExtDevmodeOffset);
     }
     info->cbConvertSize = (UINT)sz;
     return S_OK;
@@ -4794,10 +4841,11 @@ static WINAPI HRESULT tt_UtGetDvtd32Info(const DVTARGETDEVICE_e *pdvtd32, DVTDIN
     info->cchPortName = (UINT)dvtd_wstr_cch(b, pdvtd32->tdSize, pdvtd32->tdPortNameOffset);
     size_t sz = offsetof(DVTARGETDEVICE_e, tdData)
               + (size_t)info->cchDrvName + info->cchDevName + info->cchPortName;
+    if (sz > 0xFFFFu) return E_INVALIDARG;
     if (pdvtd32->tdExtDevmodeOffset && pdvtd32->tdExtDevmodeOffset < pdvtd32->tdSize) {
-        size_t dm_rem = pdvtd32->tdSize - pdvtd32->tdExtDevmodeOffset;
         sz = (sz + 3u) & ~3u;
-        sz += dm_rem;
+        if (sz > 0xFFFFu) return E_INVALIDARG;
+        sz += dvtd_dm32_to_16_size(b + pdvtd32->tdExtDevmodeOffset, pdvtd32->tdSize - pdvtd32->tdExtDevmodeOffset);
     }
     info->cbConvertSize = (UINT)sz;
     return S_OK;
@@ -4813,8 +4861,9 @@ static WINAPI HRESULT tt_UtConvertDvtd16toDvtd32(const DVTARGETDEVICE_e *src, co
     const BYTE *sb = (const BYTE *)src;
     BYTE *db = (BYTE *)dst;
     size_t pos = offsetof(DVTARGETDEVICE_e, tdData);
-    auto copy_a2w = [&](WORD src_off, UINT cch, WORD &dst_off) {
-        if (!src_off || !cch || src_off >= src->tdSize) { dst_off = 0; return; }
+    auto copy_a2w = [&](WORD src_off, UINT cch, WORD &dst_off) -> bool {
+        if (!src_off || !cch || src_off >= src->tdSize) { dst_off = 0; return true; }
+        if (pos > 0xFFFFu) return false;
         dst_off = (WORD)pos;
         for (UINT i = 0; i + 1 < cch && src_off + i < src->tdSize; i++) {
             WCHAR w = (WCHAR)sb[src_off + i];
@@ -4823,17 +4872,52 @@ static WINAPI HRESULT tt_UtConvertDvtd16toDvtd32(const DVTARGETDEVICE_e *src, co
         WCHAR nul = 0;
         memcpy(db + pos + (cch - 1) * 2, &nul, 2);
         pos += (size_t)cch * 2;
+        return true;
     };
-    copy_a2w(src->tdDriverNameOffset, chk.cchDrvName, dst->tdDriverNameOffset);
-    copy_a2w(src->tdDeviceNameOffset, chk.cchDevName, dst->tdDeviceNameOffset);
-    copy_a2w(src->tdPortNameOffset, chk.cchPortName, dst->tdPortNameOffset);
+    if (!copy_a2w(src->tdDriverNameOffset, chk.cchDrvName, dst->tdDriverNameOffset) ||
+        !copy_a2w(src->tdDeviceNameOffset, chk.cchDevName, dst->tdDeviceNameOffset) ||
+        !copy_a2w(src->tdPortNameOffset, chk.cchPortName, dst->tdPortNameOffset))
+        return E_INVALIDARG;
     if (src->tdExtDevmodeOffset && src->tdExtDevmodeOffset < src->tdSize) {
         pos = (pos + 3u) & ~3u;
+        if (pos > 0xFFFFu) return E_INVALIDARG;
         dst->tdExtDevmodeOffset = (WORD)pos;
+        const BYTE *dm = sb + src->tdExtDevmodeOffset;
         size_t rem = src->tdSize - src->tdExtDevmodeOffset;
-        if (pos + rem <= chk.cbConvertSize) {
-            memcpy(db + pos, sb + src->tdExtDevmodeOffset, rem);
+        BYTE *out = db + pos;
+        if (rem < 40) {
+            memcpy(out, dm, rem);
             pos += rem;
+        } else {
+            WORD dm_sz = 0, dm_extra = 0;
+            memcpy(&dm_sz, dm + 36, 2);
+            memcpy(&dm_extra, dm + 38, 2);
+            size_t base = dm_sz < rem ? (size_t)dm_sz : rem;
+            size_t extra = (base + dm_extra <= rem) ? (size_t)dm_extra : (rem - base);
+            size_t dpos = 0;
+            size_t dev_n = base < 32 ? base : 32;
+            for (size_t i = 0; i < dev_n; i++) { WCHAR w = (WCHAR)dm[i]; memcpy(out + dpos + i * 2, &w, 2); }
+            dpos += dev_n * 2;
+            if (base > 32) {
+                size_t mid = (base < 70 ? base : 70) - 32;
+                memcpy(out + dpos, dm + 32, mid);
+                dpos += mid;
+            }
+            if (base > 70) {
+                size_t form_n = (base < 102 ? base : 102) - 70;
+                for (size_t i = 0; i < form_n; i++) { WCHAR w = (WCHAR)dm[70 + i]; memcpy(out + dpos + i * 2, &w, 2); }
+                dpos += form_n * 2;
+            }
+            if (base > 102) {
+                size_t tail = base - 102;
+                memcpy(out + dpos, dm + 102, tail);
+                dpos += tail;
+            }
+            WORD new_sz = (WORD)dpos;
+            WORD new_extra = (WORD)extra;
+            if (dpos >= 72) { memcpy(out + 68, &new_sz, 2); memcpy(out + 70, &new_extra, 2); }
+            if (extra) { memcpy(out + dpos, dm + base, extra); dpos += extra; }
+            pos += dpos;
         }
     }
     dst->tdSize = (DWORD)pos;
@@ -4850,8 +4934,9 @@ static WINAPI HRESULT tt_UtConvertDvtd32toDvtd16(const DVTARGETDEVICE_e *src, co
     const BYTE *sb = (const BYTE *)src;
     BYTE *db = (BYTE *)dst;
     size_t pos = offsetof(DVTARGETDEVICE_e, tdData);
-    auto copy_w2a = [&](WORD src_off, UINT cch, WORD &dst_off) {
-        if (!src_off || !cch || (size_t)src_off + 2 > src->tdSize) { dst_off = 0; return; }
+    auto copy_w2a = [&](WORD src_off, UINT cch, WORD &dst_off) -> bool {
+        if (!src_off || !cch || (size_t)src_off + 2 > src->tdSize) { dst_off = 0; return true; }
+        if (pos > 0xFFFFu) return false;
         dst_off = (WORD)pos;
         for (UINT i = 0; i + 1 < cch && (size_t)src_off + (i + 1) * 2 <= src->tdSize; i++) {
             WCHAR w = 0;
@@ -4860,17 +4945,55 @@ static WINAPI HRESULT tt_UtConvertDvtd32toDvtd16(const DVTARGETDEVICE_e *src, co
         }
         db[pos + cch - 1] = 0;
         pos += cch;
+        return true;
     };
-    copy_w2a(src->tdDriverNameOffset, chk.cchDrvName, dst->tdDriverNameOffset);
-    copy_w2a(src->tdDeviceNameOffset, chk.cchDevName, dst->tdDeviceNameOffset);
-    copy_w2a(src->tdPortNameOffset, chk.cchPortName, dst->tdPortNameOffset);
+    if (!copy_w2a(src->tdDriverNameOffset, chk.cchDrvName, dst->tdDriverNameOffset) ||
+        !copy_w2a(src->tdDeviceNameOffset, chk.cchDevName, dst->tdDeviceNameOffset) ||
+        !copy_w2a(src->tdPortNameOffset, chk.cchPortName, dst->tdPortNameOffset))
+        return E_INVALIDARG;
     if (src->tdExtDevmodeOffset && src->tdExtDevmodeOffset < src->tdSize) {
         pos = (pos + 3u) & ~3u;
+        if (pos > 0xFFFFu) return E_INVALIDARG;
         dst->tdExtDevmodeOffset = (WORD)pos;
+        const BYTE *dm = sb + src->tdExtDevmodeOffset;
         size_t rem = src->tdSize - src->tdExtDevmodeOffset;
-        if (pos + rem <= chk.cbConvertSize) {
-            memcpy(db + pos, sb + src->tdExtDevmodeOffset, rem);
+        BYTE *out = db + pos;
+        if (rem < 72) {
+            memcpy(out, dm, rem);
             pos += rem;
+        } else {
+            WORD dm_sz = 0, dm_extra = 0;
+            memcpy(&dm_sz, dm + 68, 2);
+            memcpy(&dm_extra, dm + 70, 2);
+            size_t base = dm_sz < rem ? (size_t)dm_sz : rem;
+            size_t extra = (base + dm_extra <= rem) ? (size_t)dm_extra : (rem - base);
+            size_t dpos = 0;
+            for (size_t i = 0; i < 32 && (i + 1) * 2 <= base; i++) {
+                WCHAR w = 0; memcpy(&w, dm + i * 2, 2);
+                out[dpos++] = w < 0x80 ? (BYTE)w : (BYTE)'?';
+            }
+            if (base > 64) {
+                size_t mid = (base < 102 ? base : 102) - 64;
+                memcpy(out + dpos, dm + 64, mid);
+                dpos += mid;
+            }
+            if (base > 102) {
+                size_t form_w = ((base < 166 ? base : 166) - 102) / 2;
+                for (size_t i = 0; i < form_w; i++) {
+                    WCHAR w = 0; memcpy(&w, dm + 102 + i * 2, 2);
+                    out[dpos++] = w < 0x80 ? (BYTE)w : (BYTE)'?';
+                }
+            }
+            if (base > 166) {
+                size_t tail = base - 166;
+                memcpy(out + dpos, dm + 166, tail);
+                dpos += tail;
+            }
+            WORD new_sz = (WORD)dpos;
+            WORD new_extra = (WORD)extra;
+            if (dpos >= 40) { memcpy(out + 36, &new_sz, 2); memcpy(out + 38, &new_extra, 2); }
+            if (extra) { memcpy(out + dpos, dm + base, extra); dpos += extra; }
+            pos += dpos;
         }
     }
     dst->tdSize = (DWORD)pos;
@@ -4909,11 +5032,13 @@ static WINAPI HRESULT tt_WriteStringStream(IStream *pstm, const WCHAR *psz)
     DWORD cb = 0;
     if (psz) {
         size_t len = 0;
+        bool found_nul = false;
         while (len < (8u << 20)) {
             if (!tt_mem_readable(psz + len, sizeof(WCHAR))) return E_POINTER;
-            if (!psz[len]) break;
+            if (!psz[len]) { found_nul = true; break; }
             len++;
         }
+        if (!found_nul) return E_INVALIDARG;
         cb = (DWORD)((len + 1) * sizeof(WCHAR));
     }
     ULONG put = 0;
@@ -4931,30 +5056,34 @@ static WINAPI ULONG tt_StgPropertyLengthAsVariant(const SPV_ *pProp, ULONG cbPro
     DWORD vt = pProp->dwType;
     const BYTE *d = pProp->rgb;
     ULONG avail = cbProp - 4;
-    auto aligned4 = [](uint64_t n) -> ULONG { uint64_t a = (n + 3ull) & ~3ull; return a > 0xFFFFFFFFull ? 0 : (ULONG)a; };
+    auto total_pv = [](uint64_t extra) -> ULONG {
+        uint64_t t = sizeof(PV_) + extra;
+        return t > 0xFFFFFFFFull ? 0 : (ULONG)t;
+    };
     switch (vt) {
-    case VT_EMPTY: case VT_NULL: return 4;
+    case VT_EMPTY: case VT_NULL:
+        return (ULONG)sizeof(PV_);
     case VT_I1: case VT_UI1: case VT_I2: case VT_UI2: case VT_BOOL:
     case VT_I4: case VT_UI4: case VT_R4: case VT_ERROR: case VT_INT: case VT_UINT:
-        return avail >= 4 ? 8 : 0;
+        return avail >= 4 ? (ULONG)sizeof(PV_) : 0;
     case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE: case 64 /* VT_FILETIME */:
-        return avail >= 8 ? 12 : 0;
+        return avail >= 8 ? (ULONG)sizeof(PV_) : 0;
     case VT_CLSID:
-        return avail >= 16 ? 20 : 0;
+        return avail >= 16 ? total_pv(sizeof(GUID)) : 0;
     case VT_LPSTR: case VT_BLOB: case VT_BSTR: {
         if (avail < 4 || !tt_mem_readable(d, 4)) return 0;
         DWORD n = 0; memcpy(&n, d, 4);
         if ((uint64_t)n + 4ull > avail) return 0;
-        return aligned4(8ull + n);
+        return total_pv(n ? (uint64_t)n : 1ull);
     }
     case VT_LPWSTR: {
         if (avail < 4 || !tt_mem_readable(d, 4)) return 0;
         DWORD n = 0; memcpy(&n, d, 4);
         if ((uint64_t)n * 2ull + 4ull > avail) return 0;
-        return aligned4(8ull + (uint64_t)n * 2ull);
+        return total_pv((n ? (uint64_t)n : 1ull) * sizeof(WCHAR));
     }
     default:
-        return cbProp;
+        return total_pv(avail);
     }
 }
 static WINAPI HRESULT tt_ReadStorageProperties(IStorage *pStg, const GUID *fmtid, DWORD flags, ULONG cProps, const void *rgpspec, void *rgvar)
