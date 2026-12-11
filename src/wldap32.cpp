@@ -2358,6 +2358,7 @@ static bool extract_attrs_w(WCHAR **attrs, std::vector<std::string> &out)
 
 static CDECL BerElement_ *tt_ber_alloc_t(INT options)
 {
+    if (!(options & 1 /* LBER_USE_DER */)) return nullptr;
     BerImpl *b = new (std::nothrow) BerImpl();
     if (!b) return nullptr;
     b->options = (ULONG)options;
@@ -2505,7 +2506,14 @@ static CDECL INT tt_ber_printf(BerElement_ *ber, const char *fmt, ...)
         }
         case 'i': {
             int v = va_arg(ap, int);
-            if (!ber_write_int(b->buf, ber_take_tag(b, 0x02), v)) { ret = -1; goto done; }
+            ULONG tag = ber_take_tag(b, 0x02);
+            if (v < 0) {
+                uint32_t u = (uint32_t)v;
+                uint8_t raw[4] = { (uint8_t)(u >> 24), (uint8_t)(u >> 16), (uint8_t)(u >> 8), (uint8_t)u };
+                if (!ber_write_tlv(b->buf, tag, raw, 4)) { ret = -1; goto done; }
+            } else {
+                if (!ber_write_int(b->buf, tag, v)) { ret = -1; goto done; }
+            }
             break;
         }
         case 'n': {
@@ -2590,7 +2598,18 @@ static CDECL INT tt_ber_printf(BerElement_ *ber, const char *fmt, ...)
             b->enc_stack.pop_back();
             std::vector<uint8_t> hdr;
             ber_append_tag(hdr, fr.tag);
-            ber_append_len(hdr, b->buf.size() - fr.start_off);
+            size_t clen = b->buf.size() - fr.start_off;
+            /* WinBER LBER_USE_DER uses fixed 4-byte definite length (0x84 xx xx xx xx) for constructed containers. */
+            if (clen <= 0xFFFFFFFFu) {
+                hdr.push_back(0x84);
+                hdr.push_back((uint8_t)(clen >> 24));
+                hdr.push_back((uint8_t)(clen >> 16));
+                hdr.push_back((uint8_t)(clen >> 8));
+                hdr.push_back((uint8_t)clen);
+            } else {
+                ret = -1;
+                goto done;
+            }
             if (!ber_check_capacity(b->buf, hdr.size())) { ret = -1; goto done; }
             b->buf.insert(b->buf.begin() + (ptrdiff_t)fr.start_off, hdr.begin(), hdr.end());
             break;
@@ -2818,7 +2837,7 @@ static CDECL ULONG tt_ber_scanf(BerElement_ *ber, const char *fmt, ...)
     }
 done:
     tt_va_end(ap);
-    return last_tag;
+    return last_tag == LBER_ERROR_VAL ? LBER_ERROR_VAL : 0;
 }
 
 /* ============================================================================

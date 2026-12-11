@@ -82,7 +82,6 @@ constexpr DWORD STATUS_ERROR_SIGNATURE_INVALID       = 0x00010000;
 constexpr DWORD STATUS_ERROR_KEYINFO_NOT_PARSED      = 0x00020000;
 
 constexpr DWORD STATUS_INTERNAL_REFERENCE            = 0x00000001;
-constexpr DWORD STATUS_KEY_AVAILABLE                 = 0x00000002;
 constexpr DWORD STATUS_DIGESTING                     = 0x00000004;
 constexpr DWORD STATUS_DIGEST_VALID                  = 0x00000008;
 constexpr DWORD STATUS_SIGNATURE_VALID               = 0x00010000;
@@ -1472,7 +1471,6 @@ void parse_key_info(xmlNodePtr ki_node, SigState &ss, Arena &arena)
     ss.pub_key_info.rgKeyInfo = ss.pub_key_items.empty() ? nullptr : ss.pub_key_items.data();
 
     if (ss.embedded_pkey) {
-        ss.status.dwInfoStatus |= STATUS_KEY_AVAILABLE;
         if (pkey_to_bcrypt_handle(ss.embedded_pkey, ss.bcrypt_alg, ss.bcrypt_key))
             ss.pub_key_info.hVerifyKey = ss.bcrypt_key;
     }
@@ -2348,7 +2346,7 @@ static WINAPI HRESULT tt_CryptXmlVerifySignature(HCRYPTXML_ hSignature, BCRYPT_K
         e.doc->status.dwInfoStatus  = agg_info;
     };
 
-    const DWORD base_info = ss.embedded_pkey ? STATUS_KEY_AVAILABLE : 0u;
+    const DWORD base_info = 0u;
 
     /* 1. Validate CanonicalizationMethod and SignatureMethod algorithms */
     C14nSpec c14n_spec;
@@ -2451,7 +2449,7 @@ static WINAPI HRESULT tt_CryptXmlVerifySignature(HCRYPTXML_ hSignature, BCRYPT_K
         if (rhr != HR_S_OK) {
             all_refs_valid = false;
             ss.status.dwErrorStatus |= rp->status.dwErrorStatus;
-            if (first_ref_err == HR_S_OK) first_ref_err = rhr;
+            if (rhr != HR_CRYPT_XML_E_INVALID_DIGEST && first_ref_err == HR_S_OK) first_ref_err = rhr;
         }
     }
 
@@ -2460,6 +2458,9 @@ static WINAPI HRESULT tt_CryptXmlVerifySignature(HCRYPTXML_ hSignature, BCRYPT_K
         ss.status.dwInfoStatus |= STATUS_DIGEST_VALID;
     }
     sync_doc_status();
+    /* Windows CryptXmlVerifySignature returns S_OK when <SignedInfo> signature verifies
+     * and only digest mismatch occurs (surfaced via dwErrorStatus, cryptxml.c:149-152);
+     * structural/transform/algorithm errors still fail. */
     return first_ref_err;
 }
 

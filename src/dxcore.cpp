@@ -204,9 +204,9 @@ public:
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
-        /* Fast path while refcount > 1; slow path serializes 1 -> 0 with factory cache. */
+        /* Fast path while refcount > 2; slow path serializes <= 2 with factory cache. */
         LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
-        while (cur > 1) {
+        while (cur > 2) {
             if (__atomic_compare_exchange_n(&refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
                 return (ULONG)(cur - 1);
         }
@@ -561,6 +561,8 @@ class DXCoreAdapterFactoryImpl final : public dxcore_ifaces::IDXCoreAdapterFacto
         }
         DXCoreAdapterImpl *obj = new (std::nothrow) DXCoreAdapterImpl(ad);
         if (!obj) return nullptr;
+        /* Hold 1 ref for the factory's live_adapters_ cache + 1 ref for the caller (Windows dxcore parity). */
+        obj->refs_ = 2;
         live_adapters_.push_back(obj);
         return obj;
     }
@@ -574,14 +576,16 @@ public:
             tt::ScopedLock cl(cache_lock_);
             LONG cur = __atomic_load_n(&a->refs_, __ATOMIC_ACQUIRE);
             while (cur > 0) {
-                if (__atomic_compare_exchange_n(&a->refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-                    if (cur == 1) {
+                /* If factory has no external refs and this drops the last non-cache ref (2 -> 1), drop cache ref too. */
+                LONG next = (cur == 2 && __atomic_load_n(&refs_, __ATOMIC_ACQUIRE) == 0) ? 0 : (cur - 1);
+                if (__atomic_compare_exchange_n(&a->refs_, &cur, next, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                    if (next == 0) {
                         auto it = std::find(live_adapters_.begin(), live_adapters_.end(), a);
                         if (it != live_adapters_.end()) live_adapters_.erase(it);
                         detach_notifs_locked(static_cast<tt::IUnknown *>(a));
                         destroy = true;
                     } else {
-                        rem = (ULONG)(cur - 1);
+                        rem = (ULONG)next;
                     }
                     break;
                 }
@@ -635,8 +639,30 @@ public:
     {
         LONG cur = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
         while (cur > 0) {
-            if (__atomic_compare_exchange_n(&refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                return (ULONG)(cur - 1);
+            if (__atomic_compare_exchange_n(&refs_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                ULONG rem = (ULONG)(cur - 1);
+                if (rem == 0) {
+                    std::vector<DXCoreAdapterImpl *> doomed;
+                    {
+                        tt::ScopedLock cl(cache_lock_);
+                        if (__atomic_load_n(&refs_, __ATOMIC_ACQUIRE) == 0) {
+                            for (auto it = live_adapters_.begin(); it != live_adapters_.end(); ) {
+                                DXCoreAdapterImpl *a = *it;
+                                LONG ac = 1;
+                                if (__atomic_compare_exchange_n(&a->refs_, &ac, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                                    detach_notifs_locked(static_cast<tt::IUnknown *>(a));
+                                    doomed.push_back(a);
+                                    it = live_adapters_.erase(it);
+                                } else {
+                                    ++it;
+                                }
+                            }
+                        }
+                    }
+                    for (DXCoreAdapterImpl *a : doomed) delete a;
+                }
+                return rem;
+            }
         }
         return 0;
     }

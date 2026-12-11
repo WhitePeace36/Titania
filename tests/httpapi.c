@@ -490,7 +490,7 @@ static void test_v1_get_retry_and_keepalive(void)
     closesocket(cli);
 
     /* HttpRemoveUrl */
-    CHECK(HttpRemoveUrl(NULL, url) == ERROR_INVALID_HANDLE);
+    CHECK(HttpRemoveUrl(NULL, url) == ERROR_INVALID_PARAMETER);
     CHECK(HttpRemoveUrl(queue, url) == NO_ERROR);
     CHECK(HttpRemoveUrl(queue, url) == ERROR_FILE_NOT_FOUND);
     CHECK(CloseHandle(queue));
@@ -1183,9 +1183,10 @@ static void test_error_responses_and_smuggling_h1_h7_m5(void)
     unsigned short port = add_url_v1_ephemeral(q_api, L"http://127.0.0.1:%u/api/", u_api, 128);
     CHECK(port != 0);
 
-    /* M5: URL prefix validation rejects missing trailing '/', '//', and dot segments */
+    /* M5: URL prefix validation normalizes missing trailing '/' on v1, rejects '//' and dot segments */
     swprintf(u_bad, 128, L"http://127.0.0.1:%u/notrail", (unsigned)port);
-    CHECK(HttpAddUrl(q_api, u_bad, NULL) == ERROR_INVALID_PARAMETER);
+    CHECK(HttpAddUrl(q_api, u_bad, NULL) == NO_ERROR);
+    CHECK(HttpRemoveUrl(q_api, u_bad) == NO_ERROR);
     swprintf(u_bad, 128, L"http://127.0.0.1:%u//bad/", (unsigned)port);
     CHECK(HttpAddUrl(q_api, u_bad, NULL) == ERROR_INVALID_PARAMETER);
     swprintf(u_bad, 128, L"http://127.0.0.1:%u/a/../b/", (unsigned)port);

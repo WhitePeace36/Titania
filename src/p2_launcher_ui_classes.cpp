@@ -2034,16 +2034,18 @@ public:
     HRESULT WINAPI Enable() override
     {
         pthread_mutex_lock(&mu_);
+        bool was = enabled_;
         enabled_ = true;
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return was ? S_FALSE : S_OK;
     }
     HRESULT WINAPI Disable() override
     {
         pthread_mutex_lock(&mu_);
+        bool was = enabled_;
         enabled_ = false;
         pthread_mutex_unlock(&mu_);
-        return S_OK;
+        return was ? S_OK : S_FALSE;
     }
     HRESULT WINAPI IsEnabled() override
     {

@@ -849,14 +849,12 @@ static BOOL arc_shape(HDC h, int l, int t, int r, int b, int xs, int ys, int xe,
         if (kind == 3) {
             path_ensure_fig(dc);
             path_push_pt(dc, sx, sy, 2, false);
-        } else if (kind == 2) {
-            path_push_pt(dc, cx, cy, 6, false);
-            path_push_pt(dc, sx, sy, 2, false);
         } else {
             path_push_pt(dc, sx, sy, 6, false);
         }
         path_arc_beziers(dc, dl, dt, dr, db, a0, sw, false);
-        if (kind == 1 || kind == 2) dc->path.type.back() |= 1;
+        if (kind == 2) path_push_pt(dc, cx, cy, 2 | 1, false);
+        else if (kind == 1) dc->path.type.back() |= 1;
         if (kind == 3) {
             double ae = a0 + sw;
             dc->s.cur_x = cx + rx * cos(ae); dc->s.cur_y = cy - ry * sin(ae);

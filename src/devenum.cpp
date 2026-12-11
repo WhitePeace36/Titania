@@ -97,6 +97,7 @@ static const GUID GUID_MOUSE = { 0x4d36e96f, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08,
 static const GUID GUID_SYSTEM = { 0x4d36e97d, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
 static const GUID GUID_DEVINTERFACE_MONITOR = { 0xe6f07b5f, 0xee97, 0x4a90, { 0xb0, 0x76, 0x33, 0xf5, 0x7b, 0xf4, 0xea, 0xa7 } };
 static const GUID GUID_DEVINTERFACE_DISPLAY_ADAPTER = { 0x5b45201d, 0xf2f2, 0x4f3b, { 0x85, 0xbb, 0x30, 0xff, 0x1f, 0x95, 0x35, 0x99 } };
+static const GUID GUID_DISPLAY_DEVICE_ARRIVAL = { 0x1ca05180, 0xa699, 0x450a, { 0x9a, 0x0c, 0xde, 0x4f, 0xbe, 0x3d, 0xdd, 0x89 } };
 static const GUID GUID_MONITORCLASS = { 0x4d36e96e, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
 static const GUID GUID_DISPLAYCLASS = { 0x4d36e968, 0xe325, 0x11ce, { 0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18 } };
 static const GUID GUID_BUS_PCI = { 0xc8ebdfb0, 0xb510, 0x11d0, { 0x80, 0xe5, 0x00, 0xa0, 0xc9, 0x25, 0x42, 0xe3 } };
@@ -118,6 +119,7 @@ static const GUID DEVPKEY_CLASS_REG  = { 0x4321918b, 0xf69e, 0x470d, { 0xa5, 0xd
 
 static const GUID *const builtin_iface_classes[] = {
     &GUID_DEVINTERFACE_HID, &GUID_DEVINTERFACE_XUSB, &GUID_DEVINTERFACE_MONITOR, &GUID_DEVINTERFACE_DISPLAY_ADAPTER,
+    &GUID_DISPLAY_DEVICE_ARRIVAL,
 };
 
 static bool guid_eq(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
@@ -410,6 +412,10 @@ void sync_nodes(bool force = false)
     tt_display_adapter_info(&ad);
     int an = add_node_locked(tt_display_adapter_id(ad), 0, K_ADAPTER, -1, -1);
     nodes[an].adapter = std::make_shared<const tt_display_adapter>(ad);
+    bool has_arrival = false;
+    for (const auto &ci : custom_ifaces)
+        if (ci.ni == an && guid_eq(ci.cls, GUID_DISPLAY_DEVICE_ARRIVAL) && ci.ref.empty()) { has_arrival = true; break; }
+    if (!has_arrival) custom_ifaces.push_back({ an, GUID_DISPLAY_DEVICE_ARRIVAL, "", true });
     for (int i = 0; i < tt_wl_monitor_count(); i++) {
         tt_display_mon m;
         tt_display_monitor(i, &m);

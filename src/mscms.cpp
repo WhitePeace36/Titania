@@ -1611,10 +1611,14 @@ static WINAPI BOOL tt_GetStandardColorSpaceProfileA(LPCSTR machine, DWORD scs, L
 static WINAPI BOOL tt_SetStandardColorSpaceProfileW(LPCWSTR machine, DWORD scs, LPWSTR profile_name)
 {
     if (machine && machine[0]) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
-    if (!profile_name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (scs != LCS_sRGB_ && scs != LCS_WINDOWS_COLOR_SPACE_) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
+    }
+    if (!profile_name || !profile_name[0]) {
+        tt::ScopedLock lk(g_cms_lock);
+        g_standard_profiles.erase(scs);
+        return TRUE;
     }
     tt::U8 u(profile_name);
     std::string val = u.c_str();
@@ -1628,7 +1632,7 @@ static WINAPI BOOL tt_SetStandardColorSpaceProfileW(LPCWSTR machine, DWORD scs, 
 static WINAPI BOOL tt_SetStandardColorSpaceProfileA(LPCSTR machine, DWORD scs, LPSTR profile_name)
 {
     if (machine && machine[0]) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
-    if (!profile_name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!profile_name) return tt_SetStandardColorSpaceProfileW(nullptr, scs, nullptr);
     WCHAR *w = tt_acp2w(profile_name, -1);
     if (!w) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     BOOL r = tt_SetStandardColorSpaceProfileW(nullptr, scs, w);

@@ -1484,6 +1484,18 @@ constexpr DWORD DS_MANGLE_UNKNOWN_                = 0u;
 constexpr DWORD DS_MANGLE_OBJECT_RDN_FOR_DELETION_      = 1u;
 constexpr DWORD DS_MANGLE_OBJECT_RDN_FOR_NAME_CONFLICT_ = 2u;
 
+static bool is_valid_port_str(const std::string &s, size_t start)
+{
+    if (start >= s.size()) return false;
+    uint64_t port = 0;
+    for (size_t i = start; i < s.size(); i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+        port = port * 10 + (uint64_t)(s[i] - '0');
+        if (port > 65535) return false;
+    }
+    return true;
+}
+
 static bool is_ip_literal_u16(const std::u16string &s)
 {
     std::string a = u16_to_utf8(s);
@@ -1492,6 +1504,30 @@ static bool is_ip_literal_u16(const std::u16string &s)
     struct in6_addr v6{};
     if (inet_pton(AF_INET, a.c_str(), &v4) == 1) return true;
     if (inet_pton(AF_INET6, a.c_str(), &v6) == 1) return true;
+    /* IPv4 with optional :port (Windows WSAStringToAddress behavior in DsMakeSpn) */
+    size_t colon = a.rfind(':');
+    if (colon != std::string::npos && a.find(':') == colon && is_valid_port_str(a, colon + 1)) {
+        if (inet_pton(AF_INET, a.substr(0, colon).c_str(), &v4) == 1) return true;
+    }
+    /* IPv6 with optional %scope or [addr]:port */
+    std::string h6 = a;
+    if (h6.front() == '[') {
+        size_t br = h6.find(']');
+        if (br == std::string::npos || br <= 1) return false;
+        if (br + 1 < h6.size()) {
+            if (h6[br + 1] != ':' || !is_valid_port_str(h6, br + 2)) return false;
+        }
+        h6 = h6.substr(1, br - 1);
+    }
+    size_t pct = h6.find('%');
+    if (pct != std::string::npos && pct + 1 < h6.size()) {
+        bool ok = true;
+        for (size_t i = pct + 1; i < h6.size(); i++) {
+            if (h6[i] < '0' || h6[i] > '9') { ok = false; break; }
+        }
+        if (ok && inet_pton(AF_INET6, h6.substr(0, pct).c_str(), &v6) == 1) return true;
+    }
+    if (h6 != a && inet_pton(AF_INET6, h6.c_str(), &v6) == 1) return true;
     return false;
 }
 

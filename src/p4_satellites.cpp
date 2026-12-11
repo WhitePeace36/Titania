@@ -2381,6 +2381,9 @@ struct IClassFactory_sat : tt::IUnknown {
     virtual HRESULT WINAPI LockServer(BOOL fLock) = 0;
 };
 
+extern const GUID CLSID_StillImage_;
+static HRESULT create_still_image_agg(tt::IUnknown *pOuter, const GUID &riid, void **ppv);
+
 struct GenericClassFactory final : IClassFactory_sat {
     std::atomic<ULONG> ref_{1};
     GUID clsid_;
@@ -2399,6 +2402,7 @@ struct GenericClassFactory final : IClassFactory_sat {
     ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
     HRESULT WINAPI CreateInstance(tt::IUnknown *pOuter, const GUID &riid, void **ppv) override {
         if (clsid_ == CLSID_MimeHtmlProtocol_) return create_mime_html_protocol_agg(pOuter, riid, ppv);
+        if (clsid_ == CLSID_StillImage_) return create_still_image_agg(pOuter, riid, ppv);
         if (pOuter) return (HRESULT)0x80040110; /* CLASS_E_NOAGGREGATION */
         return fn_(clsid_, riid, ppv);
     }
@@ -2432,53 +2436,86 @@ struct IStillImage_sat : tt::IUnknown {
     virtual HRESULT WINAPI WriteToErrorLog(DWORD dwMessageType, const void *pszMessage) = 0;
 };
 
-struct StillImageImpl final : IStillImage_sat {
+struct StillImageImpl {
     std::atomic<ULONG> ref_{1};
-    bool wide_;
-    explicit StillImageImpl(bool w) : wide_(w) {}
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
-        HRESULT err = E_POINTER;
-        const GUID *piid = sat_probe_qi(riid, ppv, &err);
-        if (!piid) return err;
-        if (*piid == IID_IUnknown || (wide_ && *piid == IID_IStillImageW_) || (!wide_ && *piid == IID_IStillImageA_)) {
-            AddRef(); *ppv = static_cast<IStillImage_sat *>(this); return S_OK;
+    tt::IUnknown *outer_;
+
+    struct InnerUnk final : tt::IUnknown {
+        StillImageImpl *owner_;
+        explicit InnerUnk(StillImageImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override {
+            HRESULT err = E_POINTER;
+            const GUID *piid = sat_probe_qi(riid, ppv, &err);
+            if (!piid) return err;
+            if (*piid == IID_IUnknown) {
+                AddRef(); *ppv = static_cast<tt::IUnknown *>(this); return S_OK;
+            }
+            if (*piid == IID_IStillImageW_ || *piid == IID_IStillImageA_) {
+                owner_->outer_->AddRef(); *ppv = static_cast<IStillImage_sat *>(&owner_->iface_); return S_OK;
+            }
+            *ppv = nullptr; return E_NOINTERFACE;
         }
-        *ppv = nullptr; return E_NOINTERFACE;
-    }
-    ULONG WINAPI AddRef() override { return ref_.fetch_add(1) + 1; }
-    ULONG WINAPI Release() override { ULONG r = ref_.fetch_sub(1) - 1; if (!r) delete this; return r; }
-    HRESULT WINAPI Initialize(HINSTANCE, DWORD) override { return S_OK; }
-    HRESULT WINAPI GetDeviceList(DWORD, DWORD, DWORD *pdwItems, LPVOID *ppBuf) override {
-        if (pdwItems) *pdwItems = 0;
-        if (ppBuf) *ppBuf = nullptr;
-        return S_OK;
-    }
-    HRESULT WINAPI GetDeviceInfo(void *, LPVOID *ppBuf) override { if (ppBuf) *ppBuf = nullptr; return (HRESULT)0x80070002; }
-    HRESULT WINAPI CreateDevice(void *, DWORD, void **pDev, tt::IUnknown *) override { if (pDev) *pDev = nullptr; return (HRESULT)0x80070002; }
-    HRESULT WINAPI GetDeviceValue(void *, void *, DWORD *, BYTE *, DWORD *) override { return (HRESULT)0x80070002; }
-    HRESULT WINAPI SetDeviceValue(void *, void *, DWORD, BYTE *, DWORD) override { return (HRESULT)0x80070002; }
-    HRESULT WINAPI GetSTILaunchInformation(void *, DWORD *, void *) override { return E_FAIL; }
-    HRESULT WINAPI RegisterLaunchApplication(void *, void *) override { return S_OK; }
-    HRESULT WINAPI UnregisterLaunchApplication(void *) override { return S_OK; }
-    HRESULT WINAPI EnableHwNotifications(const void *, BOOL) override { return S_OK; }
-    HRESULT WINAPI GetHwNotificationState(const void *, BOOL *pb) override { if (pb) *pb = FALSE; return S_OK; }
-    HRESULT WINAPI RefreshDeviceBus(const void *) override { return S_OK; }
-    HRESULT WINAPI LaunchApplicationForDevice(void *, void *, void *) override { return E_FAIL; }
-    HRESULT WINAPI SetupDeviceParameters(void *) override { return S_OK; }
-    HRESULT WINAPI WriteToErrorLog(DWORD, const void *) override { return S_OK; }
+        ULONG WINAPI AddRef() override { return owner_->ref_.fetch_add(1) + 1; }
+        ULONG WINAPI Release() override { ULONG r = owner_->ref_.fetch_sub(1) - 1; if (!r) delete owner_; return r; }
+    };
+
+    struct StiIface final : IStillImage_sat {
+        StillImageImpl *owner_;
+        explicit StiIface(StillImageImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->outer_->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return owner_->outer_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->outer_->Release(); }
+        HRESULT WINAPI Initialize(HINSTANCE, DWORD) override { return S_OK; }
+        HRESULT WINAPI GetDeviceList(DWORD, DWORD, DWORD *pdwItems, LPVOID *ppBuf) override {
+            if (pdwItems) *pdwItems = 0;
+            if (ppBuf) *ppBuf = nullptr;
+            return S_OK;
+        }
+        HRESULT WINAPI GetDeviceInfo(void *, LPVOID *ppBuf) override { if (ppBuf) *ppBuf = nullptr; return (HRESULT)0x80070002; }
+        HRESULT WINAPI CreateDevice(void *, DWORD, void **pDev, tt::IUnknown *) override { if (pDev) *pDev = nullptr; return (HRESULT)0x80070002; }
+        HRESULT WINAPI GetDeviceValue(void *, void *, DWORD *, BYTE *, DWORD *) override { return (HRESULT)0x80070002; }
+        HRESULT WINAPI SetDeviceValue(void *, void *, DWORD, BYTE *, DWORD) override { return (HRESULT)0x80070002; }
+        HRESULT WINAPI GetSTILaunchInformation(void *, DWORD *, void *) override { return E_FAIL; }
+        HRESULT WINAPI RegisterLaunchApplication(void *, void *) override { return S_OK; }
+        HRESULT WINAPI UnregisterLaunchApplication(void *) override { return S_OK; }
+        HRESULT WINAPI EnableHwNotifications(const void *, BOOL) override { return S_OK; }
+        HRESULT WINAPI GetHwNotificationState(const void *, BOOL *pb) override { if (pb) *pb = FALSE; return S_OK; }
+        HRESULT WINAPI RefreshDeviceBus(const void *) override { return S_OK; }
+        HRESULT WINAPI LaunchApplicationForDevice(void *, void *, void *) override { return E_FAIL; }
+        HRESULT WINAPI SetupDeviceParameters(void *) override { return S_OK; }
+        HRESULT WINAPI WriteToErrorLog(DWORD, const void *) override { return S_OK; }
+    };
+
+    InnerUnk inner_;
+    StiIface iface_;
+
+    explicit StillImageImpl(tt::IUnknown *outer) : outer_(outer ? outer : &inner_), inner_(this), iface_(this) {}
 };
 
-static HRESULT create_still_image(const GUID &, const GUID &riid, void **ppv)
+static HRESULT create_still_image_agg(tt::IUnknown *pOuter, const GUID &riid, void **ppv)
 {
     HRESULT err = E_POINTER;
     const GUID *piid = sat_probe_qi(riid, ppv, &err);
     if (!piid) return err;
-    bool wide = !(*piid == IID_IStillImageA_);
-    StillImageImpl *s = new (std::nothrow) StillImageImpl(wide);
+    *ppv = nullptr;
+    if (pOuter) {
+        if (!(*piid == IID_IUnknown)) return (HRESULT)0x80040110; /* CLASS_E_NOAGGREGATION */
+        if (!sat_unk_vtable_ok(pOuter)) return E_INVALIDARG;
+    }
+    StillImageImpl *s = new (std::nothrow) StillImageImpl(pOuter);
     if (!s) return E_OUTOFMEMORY;
-    HRESULT hr = s->QueryInterface(*piid, ppv);
-    s->Release();
+    if (pOuter) {
+        *ppv = static_cast<tt::IUnknown *>(&s->inner_);
+        return S_OK;
+    }
+    HRESULT hr = s->inner_.QueryInterface(*piid, ppv);
+    s->inner_.Release();
     return hr;
+}
+
+static HRESULT create_still_image(const GUID &, const GUID &riid, void **ppv)
+{
+    return create_still_image_agg(nullptr, riid, ppv);
 }
 
 TT_GUID(CLSID_WiaDevMgr_, 0xa1f4e726, 0x8cf1, 0x11d1, 0xbf, 0x92, 0x00, 0x60, 0x08, 0x1e, 0xd8, 0x11);
@@ -3207,7 +3244,7 @@ TT_COM_CLASS(ISMTPTransport,      CLSID_ISMTPTransport_,      create_inetcomm_fo
 TT_COM_CLASS(ISMTPTransport2,     CLSID_ISMTPTransport2_,     create_inetcomm_for<&CLSID_ISMTPTransport2_>)
 TT_COM_CLASS(IVirtualStream,      CLSID_IVirtualStream_,      create_inetcomm_for<&CLSID_IVirtualStream_>)
 TT_COM_CLASS_AGG(MimeHtmlProtocol, CLSID_MimeHtmlProtocol_, create_mime_html_protocol_agg)
-TT_COM_CLASS(StillImage,          CLSID_StillImage_,          [](const GUID &riid, void **ppv){ return create_still_image(CLSID_StillImage_, riid, ppv); })
+TT_COM_CLASS_AGG(StillImage,      CLSID_StillImage_,          create_still_image_agg)
 TT_COM_CLASS(WiaDevMgr,           CLSID_WiaDevMgr_,           create_wia_devmgr)
 
 /* ==================================================================
@@ -4643,17 +4680,15 @@ static WINAPI void tt_CryptExtOpenCER(HWND hwnd, HINSTANCE hinst, LPCSTR pszFile
 static WINAPI HRESULT tt_StiCreateInstanceW(HINSTANCE hinst, DWORD dwVer, void **ppSti, tt::IUnknown *pUnkOuter)
 {
     (void)hinst; (void)dwVer;
-    if (pUnkOuter) return (HRESULT)0x80040110;
     if (!ppSti || !tt_mem_writable(ppSti, sizeof(void *))) return E_POINTER;
-    return create_still_image(CLSID_StillImage_, IID_IStillImageW_, ppSti);
+    return create_still_image_agg(pUnkOuter, pUnkOuter ? IID_IUnknown : IID_IStillImageW_, ppSti);
 }
 
 static WINAPI HRESULT tt_StiCreateInstanceA(HINSTANCE hinst, DWORD dwVer, void **ppSti, tt::IUnknown *pUnkOuter)
 {
     (void)hinst; (void)dwVer;
-    if (pUnkOuter) return (HRESULT)0x80040110;
     if (!ppSti || !tt_mem_writable(ppSti, sizeof(void *))) return E_POINTER;
-    return create_still_image(CLSID_StillImage_, IID_IStillImageA_, ppSti);
+    return create_still_image_agg(pUnkOuter, pUnkOuter ? IID_IUnknown : IID_IStillImageA_, ppSti);
 }
 
 static WINAPI HRESULT tt_sti_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
@@ -4688,6 +4723,14 @@ struct MONITOR_INFO_2W_SAT {
 static WINAPI HANDLE tt_PSetupCreateMonitorInfo(DWORD dwFlags, LPCWSTR pServerName)
 {
     (void)dwFlags;
+    if (pServerName) {
+        size_t slen = 0;
+        if (!tt_safe_cwcsnlen(pServerName, 260, &slen)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+        if (slen > 0 && (slen < 3 || pServerName[0] != u'\\' || pServerName[1] != u'\\')) {
+            tt_set_last_error(123 /* ERROR_INVALID_NAME */);
+            return nullptr;
+        }
+    }
     typedef BOOL (WINAPI *em_t)(LPCWSTR, DWORD, BYTE *, DWORD, DWORD *, DWORD *);
     auto fn = sat_api<em_t>("winspool.drv", "EnumMonitorsW");
     NtPrintMonInfo *mi = new (std::nothrow) NtPrintMonInfo();

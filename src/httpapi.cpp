@@ -659,8 +659,8 @@ struct ParsedUrl {
     BindEndpoint bind_ep;
 };
 
-/* Parse a Windows http.sys URL prefix: http://host:port/path/ (trailing '/' required) */
-ULONG parse_url_prefix(const WCHAR *url_w, ParsedUrl &out)
+/* Parse a Windows http.sys URL prefix: http://host:port/path/ */
+ULONG parse_url_prefix(const WCHAR *url_w, ParsedUrl &out, bool allow_no_trailing_slash = false)
 {
     if (!url_w) return ERR_INVALID_PARAMETER;
     if (!probe_wstr_readable(url_w, MAX_URL_BYTES + 2)) return ERR_NOACCESS;
@@ -763,9 +763,14 @@ ULONG parse_url_prefix(const WCHAR *url_w, ParsedUrl &out)
         }
     }
 
-    /* Windows http.sys URL prefixes MUST start and end with '/', and reject '//', '/./', '/../' */
+    /* Windows http.sys URL prefixes MUST start with '/', reject '//', '/./', '/../';
+     * HttpAddUrl/HttpRemoveUrl (v1) also accept non-empty relative paths without a trailing '/'. */
     std::string rel = to_lower_ascii(s.substr(slash));
-    if (rel.empty() || rel.front() != '/' || rel.back() != '/') return ERR_INVALID_PARAMETER;
+    if (rel.empty() || rel.front() != '/') return ERR_INVALID_PARAMETER;
+    if (rel.back() != '/') {
+        if (!allow_no_trailing_slash) return ERR_INVALID_PARAMETER;
+        rel.push_back('/');
+    }
     if (rel.size() > 1) {
         size_t seg_start = 1;
         while (seg_start < rel.size()) {
@@ -2894,7 +2899,7 @@ static WINAPI ULONG tt_HttpAddUrl(HANDLE queue, const WCHAR *url, void *reserved
     if (!qobj) return ERR_INVALID_HANDLE;
 
     ParsedUrl pu;
-    ULONG pe = parse_url_prefix(url, pu);
+    ULONG pe = parse_url_prefix(url, pu, true);
     if (pe != NO_ERROR) return pe;
 
     pthread_mutex_lock(&g_mu);
@@ -2942,11 +2947,12 @@ static WINAPI ULONG tt_HttpAddUrl(HANDLE queue, const WCHAR *url, void *reserved
 
 static WINAPI ULONG tt_HttpRemoveUrl(HANDLE queue, const WCHAR *url)
 {
+    if (!queue) return ERR_INVALID_PARAMETER;
     tt::Ref qobj = get_queue_obj(queue);
     if (!qobj) return ERR_INVALID_HANDLE;
 
     ParsedUrl pu;
-    ULONG pe = parse_url_prefix(url, pu);
+    ULONG pe = parse_url_prefix(url, pu, true);
     if (pe != NO_ERROR) return pe;
 
     pthread_mutex_lock(&g_mu);

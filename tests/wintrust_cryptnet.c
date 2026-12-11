@@ -2649,8 +2649,8 @@ static void test_cryptxml(void)
                 const CRYPT_XML_DOC_CTXT_T *dct = NULL;
                 pGetDoc(ht, &dct);
                 HCRYPTXML_T hst = dct->rgpSignature[0]->hSignature;
-                CHECK(pVerify(hst, NULL, 0) == (HRESULT)0x80092109 /* CRYPT_XML_E_INVALID_DIGEST */,
-                      "tampered referenced element FAILS with CRYPT_XML_E_INVALID_DIGEST");
+                CHECK(pVerify(hst, NULL, 0) == S_OK,
+                      "tampered referenced element returns S_OK with DIGEST_INVALID status (Windows parity)");
                 CHECK(pGetSt(hst, &st) == S_OK && (st.dwErrorStatus & 0x2u) != 0 && (st.dwInfoStatus & 0x00010000u) != 0,
                       "tampered element sets DIGEST_INVALID + SIGNATURE_VALID");
                 pClose(ht);
@@ -2832,8 +2832,10 @@ static void test_cryptxml(void)
         CHECK(pOpen(NULL, 0, NULL, 0, &bbb, &hbb) == S_OK && hbb != NULL, "M1: open [base64, base64] NUL test");
         if (hbb) {
             const CRYPT_XML_DOC_CTXT_T *dc = NULL; pGetDoc(hbb, &dc);
-            CHECK(pVerify(dc->rgpSignature[0]->hSignature, rsa_key, 0) == (HRESULT)0x80092109 /* CRYPT_XML_E_INVALID_DIGEST */,
-                  "M1: [base64, base64] rejects embedded NUL instead of truncating");
+            CRYPT_XML_STATUS_T bbst = { 0, 0, 0 };
+            CHECK(pVerify(dc->rgpSignature[0]->hSignature, rsa_key, 0) == S_OK &&
+                  pGetSt(dc->rgpSignature[0]->hSignature, &bbst) == S_OK && (bbst.dwErrorStatus & 0x2u) != 0,
+                  "M1: [base64, base64] rejects embedded NUL with DIGEST_INVALID");
             pClose(hbb);
         }
     }
@@ -2896,12 +2898,12 @@ static void test_cryptxml(void)
                 const CRYPT_XML_SIGNATURE_T *sg = NULL; pGetSig(dc->rgpSignature[0]->hSignature, &sg);
                 CHECK(sg->pKeyInfo && sg->pKeyInfo->hVerifyKey != NULL, "L2: ECDSA KeyInfo hVerifyKey non-NULL");
                 CRYPT_XML_STATUS_T est = { 0, 0, 0 };
-                CHECK(pGetSt(sg->hSignature, &est) == S_OK && (est.dwInfoStatus & 0x2u) != 0,
-                      "L2: STATUS_KEY_AVAILABLE set on sig before verify");
+                CHECK(pGetSt(sg->hSignature, &est) == S_OK && (est.dwInfoStatus & 0x2u) == 0,
+                      "L2: STATUS_KEY_AVAILABLE omitted before verify (Windows parity)");
                 CHECK(pVerify(sg->hSignature, sg->pKeyInfo->hVerifyKey, 0) == S_OK,
                       "M2/L4: ECDSA P-256 + C14N 1.1 verification PASSES");
-                CHECK(pGetSt(sg->hSignature, &est) == S_OK && (est.dwInfoStatus & 0x0001000Au) == 0x0001000Au,
-                      "L2: STATUS_KEY_AVAILABLE preserved after verify (info=%#lx)", (unsigned long)est.dwInfoStatus);
+                CHECK(pGetSt(sg->hSignature, &est) == S_OK && (est.dwInfoStatus & 0x00010008u) == 0x00010008u && (est.dwInfoStatus & 0x2u) == 0,
+                      "L2: valid info status after verify (info=%#lx)", (unsigned long)est.dwInfoStatus);
                 pClose(hec);
             }
 
