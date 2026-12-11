@@ -3328,8 +3328,10 @@ struct FILE_STAT_BASIC_INFO_W705 {
     DWORD DeviceType;
     DWORD DeviceCharacteristics;
     DWORD Reserved;
+    int64_t VolumeSerialNumber;
+    BYTE FileId128[16];
 };
-static_assert(sizeof(FILE_STAT_BASIC_INFO_W705) == 80, "FILE_STAT_BASIC_INFORMATION size");
+static_assert(sizeof(FILE_STAT_BASIC_INFO_W705) == 104, "FILE_STAT_BASIC_INFORMATION size");
 
 static WINAPI BOOL tt_GetFileInformationByName(const WCHAR *fileName, int infoClass, void *buf, DWORD bufSize)
 {
@@ -3367,7 +3369,13 @@ static WINAPI BOOL tt_GetFileInformationByName(const WCHAR *fileName, int infoCl
     }
     struct { int64_t ct, at, wt, ch; DWORD attr; DWORD pad; } basic{};
     struct { int64_t alloc, eof; DWORD links; BYTE del, dir, pad[2]; } stdi{};
-    struct { DWORD attr; uint64_t ct, at, wt; DWORD vol, szh, szl, links, idh, idl; } byh{};
+    struct BY_H_FILE_INFO_W705 {
+        DWORD attr;
+        DWORD ct_lo, ct_hi, at_lo, at_hi, wt_lo, wt_hi;
+        DWORD vol, szh, szl, links, idh, idl;
+    };
+    static_assert(sizeof(BY_H_FILE_INFO_W705) == 52, "BY_HANDLE_FILE_INFORMATION size");
+    BY_H_FILE_INFO_W705 byh{};
     BOOL ok1 = pGFI(h, 0 /* FileBasicInfo */, &basic, sizeof basic);
     BOOL ok2 = pGFI(h, 1 /* FileStandardInfo */, &stdi, sizeof stdi);
     if (pGFBH) pGFBH(h, &byh);
@@ -3404,6 +3412,8 @@ static WINAPI BOOL tt_GetFileInformationByName(const WCHAR *fileName, int infoCl
         sb.FileAttributes = st.FileAttributes;
         sb.NumberOfLinks = st.NumberOfLinks;
         sb.DeviceType = 7; /* FILE_DEVICE_DISK */
+        sb.VolumeSerialNumber = (int64_t)byh.vol;
+        memcpy(sb.FileId128, &sb.FileId, sizeof(sb.FileId));
         memcpy(buf, &sb, sizeof sb);
     }
     return TRUE;
