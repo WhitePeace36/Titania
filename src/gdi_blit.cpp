@@ -3,9 +3,11 @@
 
 /* ------------------------------------------------------------------ fills */
 
+static inline bool dc_no_draw(const gdi_dc *dc) { return dc->kind == 3 || dc->kind == 4 || (dc->kind == 6 && dc->print && !dc->print->in_page); }
+
 static BOOL fill_region_dev(gdi_dc *dc, const pixman_region32_t *dev_rgn, gdi_paint *p)
 {
-    if (!dc->surface || dc->kind == 3 || dc->kind == 4) return TRUE;
+    if (!dc->surface || dc_no_draw(dc)) return TRUE;
     pixman_region32_t clip, r;
     gdi_clip_region(dc, &clip);
     pixman_region32_init(&r); pixman_region32_copy(&r, (pixman_region32_t *)dev_rgn);
@@ -238,7 +240,7 @@ static bool fetch_filtered(const src_info &s, double sx, double sy, double sw, d
  * the DC's clip region (the caller finishes it) */
 static bool blit_area(gdi_dc *dc, int ox, int oy, int dw, int dh, pixman_region32_t *clip, RECT *area)
 {
-    if (!dc->surface || dc->kind == 3 || dc->kind == 4) return false;
+    if (!dc->surface || dc_no_draw(dc)) return false;
     gdi_clip_region(dc, clip);
     pixman_box32_t *e = pixman_region32_extents(clip);
     long long a0 = std::max<long long>(ox, e->x1), b0 = std::max<long long>(oy, e->y1);
@@ -263,7 +265,7 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
     gdi_lp_to_dp(dc, lr.left, lr.top, &dx0, &dy0); gdi_lp_to_dp(dc, lr.right, lr.bottom, &dx1, &dy1);
     bool flip_x = (dx1 < dx0) != (sw < 0), flip_y = (dy1 < dy0) != (sh < 0);
     long long dwl = (long long)d.right - d.left, dhl = (long long)d.bottom - d.top;
-    if (dwl <= 0 || dhl <= 0 || !dc->surface || dc->kind == 3 || dc->kind == 4 || !dc->surface->top || dc->surface->w <= 0 || dc->surface->h <= 0) return TRUE;
+    if (dwl <= 0 || dhl <= 0 || !dc->surface || dc_no_draw(dc) || !dc->surface->top || dc->surface->w <= 0 || dc->surface->h <= 0) return TRUE;
     int dw = (int)std::min<long long>(dwl, INT_MAX), dh = (int)std::min<long long>(dhl, INT_MAX);
     long long oxl = (long long)d.left + dc->origin.x, oyl = (long long)d.top + dc->origin.y;
     /* the destination area in surface pixels: the rectangle, the surface and the clip region */
@@ -451,7 +453,7 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
 }
 static bool source_of(gdi_dc *dst, gdi_dc *sdc, src_info *si)
 {
-    if (!sdc->surface || sdc->kind == 3 || sdc->kind == 4) return false;
+    if (!sdc->surface || dc_no_draw(sdc)) return false;
     si->b = sdc->surface; si->ox = sdc->origin.x; si->oy = sdc->origin.y;
     bool src_ddb1 = sdc->surface->bpp == 1 && !sdc->surface->dib, dst_ddb1 = dst->surface && dst->surface->bpp == 1 && !dst->surface->dib;
     si->mono_ddb = src_ddb1 && !dst_ddb1;
@@ -681,7 +683,7 @@ static WINAPI BOOL tt_GdiGradientFill(HDC h, TRIVERTEX_ *vert, ULONG nvert, void
         if (!tt_mf_gradient(dc, vert, nvert, idx, ngrad, mode)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         return TRUE;
     }
-    if (!dc->surface || dc->kind == 3 || dc->kind == 4) return TRUE;
+    if (!dc->surface || dc_no_draw(dc)) return TRUE;
     pixman_region32_t clip; gdi_clip_region(dc, &clip);
     pixman_box32_t *e = pixman_region32_extents(&clip);
     RECT area = { e->x1, e->y1, e->x2, e->y2 };

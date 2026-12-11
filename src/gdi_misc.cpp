@@ -95,28 +95,29 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
         if (w > 0x7FFFFFFF || h > 0x7FFFFFFF) return d.h;
         uint8_t *rle_buf = nullptr, *rle_mask = nullptr;
         if (!tt_gdi_rle_decode_mask(&d, bits, &rle_buf, &rle_mask)) return 0;
-        gdi_bitmap view; dib_to_view(d, rle_buf, &view);
         double dx0, dy0; gdi_lp_to_dp(dc, x, y, &dx0, &dy0);
-        int ox = (int)rnd(dx0) + dc->origin.x, oy = (int)rnd(dy0) + dc->origin.y;
-        RECT need = { ox, oy, ox + (int)w, oy + (int)h };
+        int64_t ox = (int64_t)rnd(dx0) + dc->origin.x, oy = (int64_t)rnd(dy0) + dc->origin.y;
+        int64_t ox1 = ox + (int64_t)w, oy1 = oy + (int64_t)h;
+        auto clamp_i = [](int64_t v) { return (LONG)std::max<int64_t>(INT_MIN, std::min<int64_t>(INT_MAX, v)); };
+        RECT need = { clamp_i(ox), clamp_i(oy), clamp_i(ox1), clamp_i(oy1) };
         gdi_view dv;
         if (gdi_begin(dc, &dv, &need)) {
             pixman_region32_t clip; gdi_clip_region(dc, &clip);
-            int top_y = d.h - sy - (int)h;
+            int64_t top_y = (int64_t)d.h - (int64_t)sy - (int64_t)h;
             int nboxes = 0;
             pixman_box32_t *boxes = pixman_region32_rectangles(&clip, &nboxes);
             for (int bi_i = 0; bi_i < nboxes; bi_i++) {
-                int bx0 = std::max(ox, boxes[bi_i].x1), by0 = std::max(oy, boxes[bi_i].y1);
-                int bx1 = std::min(ox + (int)w, boxes[bi_i].x2), by1 = std::min(oy + (int)h, boxes[bi_i].y2);
-                for (int dy = by0; dy < by1; dy++) {
-                    int s_top = top_y + (dy - oy);
+                int64_t bx0 = std::max<int64_t>(ox, boxes[bi_i].x1), by0 = std::max<int64_t>(oy, boxes[bi_i].y1);
+                int64_t bx1 = std::min<int64_t>(ox1, boxes[bi_i].x2), by1 = std::min<int64_t>(oy1, boxes[bi_i].y2);
+                for (int64_t dy = by0; dy < by1; dy++) {
+                    int64_t s_top = top_y + (dy - oy);
                     if (s_top < 0 || s_top >= d.h) continue;
-                    int py = d.h - 1 - s_top;
+                    int py = d.h - 1 - (int)s_top;
                     const uint8_t *mrow = rle_mask + (size_t)py * (size_t)d.w;
                     const uint8_t *srow = rle_buf + (size_t)py * (size_t)d.stride;
                     uint32_t *drow = dv.px + (long)dy * dv.pitch;
-                    for (int dx = bx0; dx < bx1; dx++) {
-                        int px = sx + (dx - ox);
+                    for (int64_t dx = bx0; dx < bx1; dx++) {
+                        int64_t px = (int64_t)sx + (dx - ox);
                         if (px < 0 || px >= d.w || !mrow[px]) continue;
                         uint8_t idx = d.compression == 1 ? srow[px] : (uint8_t)((px & 1) ? (srow[px >> 1] & 0x0F) : (srow[px >> 1] >> 4));
                         drow[dx] = d.pal[idx] & 0xFFFFFFu;
@@ -126,7 +127,6 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
             pixman_region32_fini(&clip);
             gdi_end(dc, &need);
         }
-        view.top = nullptr;
         free(rle_buf); free(rle_mask);
         return d.h;
     }
@@ -245,11 +245,12 @@ static WINAPI UINT tt_SetBoundsRect(HDC h, const RECT *r, UINT flags)
     UINT old = (dc->track_bounds ? 4u /* DCB_ENABLE */ : 8u /* DCB_DISABLE */) |
                (bounds_set(dc->bounds) ? 3u /* DCB_SET */ : 1u /* DCB_RESET */);
     if (flags & 1u /* DCB_RESET */) dc->bounds = {};
-    if ((flags & 2u /* DCB_ACCUMULATE */) && r) {
+    if ((flags & 2u /* DCB_ACCUMULATE */) && r && bounds_set(*r)) {
         double x0, y0, x1, y1;
         gdi_lp_to_dp(dc, r->left, r->top, &x0, &y0);
         gdi_lp_to_dp(dc, r->right, r->bottom, &x1, &y1);
-        RECT d = { (LONG)rnd(x0), (LONG)rnd(y0), (LONG)rnd(x1), (LONG)rnd(y1) };
+        RECT d = { (LONG)rnd(std::min(x0, x1)), (LONG)rnd(std::min(y0, y1)),
+                   (LONG)rnd(std::max(x0, x1)), (LONG)rnd(std::max(y0, y1)) };
         if (bounds_set(d)) {
             if (!bounds_set(dc->bounds)) dc->bounds = d;
             else {
@@ -279,14 +280,22 @@ static WINAPI UINT tt_GetBoundsRect(HDC h, RECT *r, UINT flags)
     } else {
         RECT d = dc->bounds;
         if (dc->kind == 0 && dc->surface) {
+            d.left = std::max(d.left, dc->vis.left);
+            d.top = std::max(d.top, dc->vis.top);
             d.right = std::min(d.right, dc->vis.right);
             d.bottom = std::min(d.bottom, dc->vis.bottom);
         }
-        double x0, y0, x1, y1;
-        gdi_dp_to_lp(dc, d.left, d.top, &x0, &y0);
-        gdi_dp_to_lp(dc, d.right, d.bottom, &x1, &y1);
-        *r = { (LONG)rnd(x0), (LONG)rnd(y0), (LONG)rnd(x1), (LONG)rnd(y1) };
-        ret = 3u /* DCB_SET */;
+        if (!bounds_set(d)) {
+            *r = { 0, 0, 0, 0 };
+            ret = 1u /* DCB_RESET */;
+        } else {
+            double x0, y0, x1, y1;
+            gdi_dp_to_lp(dc, d.left, d.top, &x0, &y0);
+            gdi_dp_to_lp(dc, d.right, d.bottom, &x1, &y1);
+            *r = { (LONG)rnd(std::min(x0, x1)), (LONG)rnd(std::min(y0, y1)),
+                   (LONG)rnd(std::max(x0, x1)), (LONG)rnd(std::max(y0, y1)) };
+            ret = 3u /* DCB_SET */;
+        }
     }
     if (flags & 1u /* DCB_RESET */) dc->bounds = {};
     return ret;

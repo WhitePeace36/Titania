@@ -800,11 +800,10 @@ static WINAPI BOOL tt_CloseFigure(HDC h)
     if (!dc->path.type.empty()) dc->path.type.back() |= 1;
     return TRUE;
 }
-static bool take_path(gdi_dc *dc, figures *out, bool *widened)
+static bool take_path(gdi_dc *dc, figures *out)
 {
     if (!dc->path.closed) { tt_set_last_error(ERROR_CAN_NOT_COMPLETE); return false; }
     *out = path_figures(dc->path);
-    *widened = dc->path.widened;
     dc->path = gdi_path();
     return true;
 }
@@ -812,16 +811,10 @@ static BOOL path_op(HDC h, bool do_fill, bool do_stroke)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return FALSE;
-    figures figs; bool widened;
-    if (!take_path(dc, &figs, &widened)) return FALSE;
+    figures figs;
+    if (!take_path(dc, &figs)) return FALSE;
     painter pt(dc);
     if (!pt.ok) return TRUE;
-    if (widened && do_fill) {   /* a widened path fills as the pen's outline */
-        pen_info pi = pen_of(dc);
-        gdi_paint br;
-        if (gdi_brush_paint(dc, &br)) { pi.cosmetic = false; if (pi.width < 1) pi.width = 1; wide_stroke(pt, br, pi, figs); }
-        return TRUE;
-    }
     if (do_fill) { for (figure &f : figs) f.closed = true; fill(dc, pt, figs, dc->s.polyfill == 2); }
     if (do_stroke) stroke(dc, pt, figs);
     return TRUE;
@@ -834,8 +827,7 @@ static WINAPI BOOL tt_FlattenPath(HDC h)
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !dc->path.closed) { tt_set_last_error(ERROR_CAN_NOT_COMPLETE); return FALSE; }
     figures figs = path_figures(dc->path);
-    bool w = dc->path.widened;
-    dc->path = gdi_path(); dc->path.open = true; path_add(dc, figs); dc->path.open = false; dc->path.closed = true; dc->path.widened = w;
+    dc->path = gdi_path(); dc->path.open = true; path_add(dc, figs); dc->path.open = false; dc->path.closed = true;
     return TRUE;
 }
 static WINAPI BOOL tt_WidenPath(HDC h)
@@ -849,48 +841,45 @@ static WINAPI BOOL tt_WidenPath(HDC h)
     for (const figure &f : figs) {
         size_t n = f.x.size();
         if (n < 2) continue;
-        figure out; out.closed = true;
         std::vector<double> lx, ly, rx, ry;
-        for (size_t i = 0; i < n; i++) {
-            double dx = 0, dy = 0;
-            if (i + 1 < n) { dx = f.x[i + 1] - f.x[i]; dy = f.y[i + 1] - f.y[i]; }
-            else { dx = f.x[i] - f.x[i - 1]; dy = f.y[i] - f.y[i - 1]; }
+        size_t segs = f.closed ? n : (n - 1);
+        for (size_t i = 0; i < segs; i++) {
+            size_t j = (i + 1) % n;
+            double dx = f.x[j] - f.x[i], dy = f.y[j] - f.y[i];
             double len = hypot(dx, dy);
-            if (len < 1e-9 && i > 0) { dx = f.x[i] - f.x[i - 1]; dy = f.y[i] - f.y[i - 1]; len = hypot(dx, dy); }
-            if (len < 1e-9) { dx = 1; dy = 0; len = 1; }
+            if (len < 1e-9) continue;
             double nx = -dy / len * hw, ny = dx / len * hw;
             lx.push_back(f.x[i] + nx); ly.push_back(f.y[i] + ny);
+            lx.push_back(f.x[j] + nx); ly.push_back(f.y[j] + ny);
             rx.push_back(f.x[i] - nx); ry.push_back(f.y[i] - ny);
+            rx.push_back(f.x[j] - nx); ry.push_back(f.y[j] - ny);
         }
-        for (size_t i = 0; i < lx.size(); i++) { out.x.push_back(lx[i]); out.y.push_back(ly[i]); }
-        for (size_t i = rx.size(); i > 0; i--) { out.x.push_back(rx[i - 1]); out.y.push_back(ry[i - 1]); }
-        widened_figs.push_back(std::move(out));
+        if (lx.empty()) continue;
+        if (f.closed) {
+            figure outer, inner; outer.closed = inner.closed = true;
+            outer.x = std::move(lx); outer.y = std::move(ly);
+            for (size_t i = rx.size(); i > 0; i--) { inner.x.push_back(rx[i - 1]); inner.y.push_back(ry[i - 1]); }
+            widened_figs.push_back(std::move(outer));
+            widened_figs.push_back(std::move(inner));
+        } else {
+            figure out; out.closed = true;
+            for (size_t i = 0; i < lx.size(); i++) { out.x.push_back(lx[i]); out.y.push_back(ly[i]); }
+            for (size_t i = rx.size(); i > 0; i--) { out.x.push_back(rx[i - 1]); out.y.push_back(ry[i - 1]); }
+            widened_figs.push_back(std::move(out));
+        }
     }
-    dc->path = gdi_path(); dc->path.open = true; path_add(dc, widened_figs); dc->path.open = false; dc->path.closed = true; dc->path.widened = false;
+    dc->path = gdi_path(); dc->path.open = true; path_add(dc, widened_figs); dc->path.open = false; dc->path.closed = true;
     return TRUE;
 }
 namespace { void region_span(void *c, int y, int x0, int x1) { ((std::vector<pixman_box32_t> *)c)->push_back({ x0, y, x1, y + 1 }); } }
 /* false (ERROR_NOT_ENOUGH_MEMORY) for a path of more rows than a region can hold in memory */
-static bool path_region(gdi_dc *dc, const figures &figs, bool widened, pixman_region32_t *r)
+static bool path_region(gdi_dc *dc, const figures &figs, pixman_region32_t *r)
 {
     std::vector<pixman_box32_t> spans;
     std::vector<double> X, Y; std::vector<int> counts;
-    if (widened) {
-        pen_info pi = pen_of(dc);
-        double hw = std::max(pi.width, 1.0) / 2;
-        for (const figure &f : figs)
-            for (size_t i = 0; i + 1 < f.x.size() + (f.closed ? 1 : 0); i++) {
-                size_t j = (i + 1) % f.x.size();
-                double dx = f.x[j] - f.x[i], dy = f.y[j] - f.y[i], len = hypot(dx, dy);
-                if (len == 0) continue;
-                double nx = -dy / len * hw, ny = dx / len * hw;
-                double qx[4] = { f.x[i] + nx, f.x[j] + nx, f.x[j] - nx, f.x[i] - nx }, qy[4] = { f.y[i] + ny, f.y[j] + ny, f.y[j] - ny, f.y[i] - ny };
-                add_poly(X, Y, counts, qx, qy, 4);
-            }
-    } else
-        for (const figure &f : figs) { if (f.x.size() < 3) continue; X.insert(X.end(), f.x.begin(), f.x.end()); Y.insert(Y.end(), f.y.begin(), f.y.end()); counts.push_back((int)f.x.size()); }
+    for (const figure &f : figs) { if (f.x.size() < 3) continue; X.insert(X.end(), f.x.begin(), f.x.end()); Y.insert(Y.end(), f.y.begin(), f.y.end()); counts.push_back((int)f.x.size()); }
     if (!gdi_region_rows_ok(Y.data(), Y.size())) return false;
-    gdi_rasterize(X.data(), Y.data(), counts.data(), (int)counts.size(), widened || dc->s.polyfill == 2, region_span, &spans);
+    gdi_rasterize(X.data(), Y.data(), counts.data(), (int)counts.size(), dc->s.polyfill == 2, region_span, &spans);
     gdi_region_from_spans(r, spans);
     return true;
 }
@@ -898,32 +887,28 @@ static WINAPI HGDIOBJ tt_PathToRegion(HDC h)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return nullptr;
-    figures figs; bool widened;
-    if (!take_path(dc, &figs, &widened)) return nullptr;
+    figures figs;
+    if (!take_path(dc, &figs)) return nullptr;
     if (figs.empty()) return nullptr;
     gdi_region *r = new (std::nothrow) gdi_region();
     if (!r) return nullptr;
     r->type = G_REGION;
-    if (!path_region(dc, figs, widened, &r->r)) { delete r; return nullptr; }
+    if (!path_region(dc, figs, &r->r)) { delete r; return nullptr; }
     return gdi_add(r);
 }
+extern int gdi_select_clip_region(gdi_dc *dc, pixman_region32_t *in_rgn, int mode, bool mirror_rtl);
 static WINAPI BOOL tt_SelectClipPath(HDC h, int mode)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return FALSE;
-    figures figs; bool widened;
-    if (!take_path(dc, &figs, &widened)) return FALSE;
+    figures figs;
+    if (!take_path(dc, &figs)) return FALSE;
     if (figs.empty()) return FALSE;
-    gdi_region *t = new (std::nothrow) gdi_region();
-    if (!t) return FALSE;
-    t->type = G_REGION;
-    if (!path_region(dc, figs, widened, &t->r)) { delete t; return FALSE; }
-    HGDIOBJ tmp = gdi_add(t);
-    typedef int (WINAPI *esc_t)(HDC, HGDIOBJ, int);
-    static esc_t esc = (esc_t)tt_builtin_lookup("gdi32", "ExtSelectClipRgn");
-    static BOOL (WINAPI *del)(HGDIOBJ) = (BOOL (WINAPI *)(HGDIOBJ))tt_builtin_lookup("gdi32", "DeleteObject");
-    int res = esc(h, tmp, mode);
-    del(tmp);
+    pixman_region32_t tmp;
+    pixman_region32_init(&tmp);
+    if (!path_region(dc, figs, &tmp)) { pixman_region32_fini(&tmp); return FALSE; }
+    int res = gdi_select_clip_region(dc, &tmp, mode, false);
+    pixman_region32_fini(&tmp);
     return res != 0;
 }
 static WINAPI int tt_GetPath(HDC h, POINT *pts, BYTE *types, int n)

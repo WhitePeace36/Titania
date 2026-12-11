@@ -1178,7 +1178,7 @@ static WINAPI UINT tt_GetWinMetaFileBits(HGDIOBJ hemf, UINT n, BYTE *out, int ma
     for (uint32_t ci = 0; ci < nchunks; ci++) {
         uint32_t off = ci * chunk_size;
         uint32_t csz = (ci == nchunks - 1u) ? (emf_size - off) : chunk_size;
-        uint32_t rd_words = (csz + 44u) / 2u;
+        uint32_t rd_words = (csz + 45u) / 2u;
         if (rd_words > max_rec) max_rec = rd_words;
         put32(wmf, rd_words);
         put16(wmf, 0x0626);                   /* META_ESCAPE */

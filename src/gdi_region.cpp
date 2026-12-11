@@ -308,22 +308,19 @@ static void mirror_region_x(pixman_region32_t *dst, const pixman_region32_t *src
     if (!out.empty()) pixman_region32_init_rects(dst, out.data(), (int)out.size());
     else pixman_region32_init(dst);
 }
-static WINAPI int tt_ExtSelectClipRgn(HDC h, HGDIOBJ rgn, int mode)
+int gdi_select_clip_region(gdi_dc *dc, pixman_region32_t *in_rgn, int mode, bool mirror_rtl)
 {
-    gdi_guard g;
-    gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return 0;
-    gdi_region *r = get_region(rgn);
-    if (!r) {
+    if (!in_rgn) {
         if (mode != 5 /* RGN_COPY */) return 0;
         if (dc->s.clip) { delete dc->s.clip; dc->s.clip = nullptr; }
         return clip_type(dc);
     }
+    if (mode < 1 || mode > 5) return 0;
     pixman_region32_t mir;
-    pixman_region32_t *src = &r->r;
-    if (dc->s.layout & 1 /* LAYOUT_RTL */) {
+    pixman_region32_t *src = in_rgn;
+    if (mirror_rtl && (dc->s.layout & 1 /* LAYOUT_RTL */)) {
         pixman_region32_init(&mir);
-        mirror_region_x(&mir, &r->r, dc->vis.right - dc->vis.left);
+        mirror_region_x(&mir, in_rgn, dc->vis.right - dc->vis.left);
         src = &mir;
     }
     if (!dc->s.clip) {
@@ -348,10 +345,17 @@ static WINAPI int tt_ExtSelectClipRgn(HDC h, HGDIOBJ rgn, int mode)
     case 3: { pixman_region32_t u, i; pixman_region32_init(&u); pixman_region32_init(&i); pixman_region32_union(&u, c, src); pixman_region32_intersect(&i, c, src); pixman_region32_subtract(c, &u, &i); pixman_region32_fini(&u); pixman_region32_fini(&i); break; }
     case 4: pixman_region32_subtract(c, c, src); break;
     case 5: pixman_region32_copy(c, src); break;
-    default: if (src == &mir) pixman_region32_fini(&mir); return 0;
     }
     if (src == &mir) pixman_region32_fini(&mir);
     return clip_type(dc);
+}
+static WINAPI int tt_ExtSelectClipRgn(HDC h, HGDIOBJ rgn, int mode)
+{
+    gdi_guard g;
+    gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return 0;
+    gdi_region *r = get_region(rgn);
+    return gdi_select_clip_region(dc, r ? &r->r : nullptr, mode, true);
 }
 WINAPI int tt_gdi::tt_SelectClipRgn(HDC h, HGDIOBJ rgn) { return tt_ExtSelectClipRgn(h, rgn, 5); }
 static int clip_rect_op(HDC h, int l, int t, int r, int b, bool exclude)

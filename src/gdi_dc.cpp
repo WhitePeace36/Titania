@@ -684,7 +684,7 @@ static thread_local RECT shadow_valid;
 static thread_local bool shadow_overwrite;
 bool gdi_begin(gdi_dc *dc, gdi_view *v, const RECT *need, bool overwrite)
 {
-    if (!dc || dc->kind == 3 || dc->kind == 4) return false;
+    if (!dc || dc->kind == 3 || dc->kind == 4 || (dc->kind == 6 && dc->print && !dc->print->in_page)) return false;
     gdi_bitmap *b = dc->surface;
     if (!b || !b->top || b->w <= 0 || b->h <= 0) return false;
     if (b->argb()) { v->px = (uint32_t *)b->top; v->pitch = b->pitch / 4; v->w = b->w; v->h = b->h; return true; }
