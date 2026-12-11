@@ -2359,6 +2359,156 @@ static WINAPI DWORD tt_WNetPasswordChangeNotify(LPCWSTR lpAuthentInfoType, void 
     return wnet_ret(WN_NOT_SUPPORTED_);
 }
 
+/* ================================================================== Win26100 MPR Extensions (31) */
+
+static WINAPI DWORD tt_WNetAddConnection4W(HWND hwndOwner, NETRESOURCEW_ *lpNetResource, void *pAuthBuffer,
+    DWORD cbAuthBuffer, DWORD dwFlags, BYTE *lpUseOptions, DWORD cbUseOptions)
+{
+    (void)pAuthBuffer; (void)cbAuthBuffer; (void)lpUseOptions; (void)cbUseOptions;
+    return tt_WNetAddConnection3W(hwndOwner, lpNetResource, nullptr, nullptr, dwFlags);
+}
+static WINAPI DWORD tt_WNetAddConnection4A(HWND hwndOwner, NETRESOURCEA_ *lpNetResource, void *pAuthBuffer,
+    DWORD cbAuthBuffer, DWORD dwFlags, BYTE *lpUseOptions, DWORD cbUseOptions)
+{
+    (void)pAuthBuffer; (void)cbAuthBuffer; (void)lpUseOptions; (void)cbUseOptions;
+    return tt_WNetAddConnection3A(hwndOwner, lpNetResource, nullptr, nullptr, dwFlags);
+}
+static WINAPI DWORD tt_WNetUseConnection4W(HWND hwndOwner, NETRESOURCEW_ *lpNetResource, void *pAuthBuffer,
+    DWORD cbAuthBuffer, DWORD dwFlags, BYTE *lpUseOptions, DWORD cbUseOptions,
+    LPWSTR lpAccessName, LPDWORD lpBufferSize, LPDWORD lpResult)
+{
+    (void)pAuthBuffer; (void)cbAuthBuffer; (void)lpUseOptions; (void)cbUseOptions;
+    return tt_WNetUseConnectionW(hwndOwner, lpNetResource, nullptr, nullptr, dwFlags, lpAccessName, lpBufferSize, lpResult);
+}
+static WINAPI DWORD tt_WNetUseConnection4A(HWND hwndOwner, NETRESOURCEA_ *lpNetResource, void *pAuthBuffer,
+    DWORD cbAuthBuffer, DWORD dwFlags, BYTE *lpUseOptions, DWORD cbUseOptions,
+    LPSTR lpAccessName, LPDWORD lpBufferSize, LPDWORD lpResult)
+{
+    (void)pAuthBuffer; (void)cbAuthBuffer; (void)lpUseOptions; (void)cbUseOptions;
+    return tt_WNetUseConnectionA(hwndOwner, lpNetResource, nullptr, nullptr, dwFlags, lpAccessName, lpBufferSize, lpResult);
+}
+static WINAPI DWORD tt_WNetGetConnection2W(LPCWSTR lpLocalName, void *lpBuffer, LPDWORD lpnLength)
+{
+    if (!lpLocalName || !lpnLength || !tt_mem_writable(lpnLength, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
+    return wnet_ret(WN_NOT_CONNECTED_);
+}
+static WINAPI DWORD tt_WNetGetConnection2A(LPCSTR lpLocalName, void *lpBuffer, LPDWORD lpnLength)
+{
+    if (!lpLocalName || !lpnLength || !tt_mem_writable(lpnLength, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
+    return wnet_ret(WN_NOT_CONNECTED_);
+}
+static WINAPI DWORD tt_WNetGetConnection3W(LPCWSTR lpLocalName, LPCWSTR lpProviderName, DWORD dwInfoLevel, void *lpBuffer, LPDWORD lpnLength)
+{
+    (void)lpProviderName; (void)dwInfoLevel; (void)lpBuffer;
+    if (!lpLocalName || !lpnLength || !tt_mem_writable(lpnLength, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
+    return wnet_ret(WN_NOT_CONNECTED_);
+}
+static WINAPI DWORD tt_WNetGetConnection3A(LPCSTR lpLocalName, LPCSTR lpProviderName, DWORD dwInfoLevel, void *lpBuffer, LPDWORD lpnLength)
+{
+    (void)lpProviderName; (void)dwInfoLevel; (void)lpBuffer;
+    if (!lpLocalName || !lpnLength || !tt_mem_writable(lpnLength, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
+    return wnet_ret(WN_NOT_CONNECTED_);
+}
+static WINAPI void tt_WNetSetLastErrorW(DWORD err, LPWSTR lpError, LPWSTR lpProviders)
+{
+    WNetExtError ex{};
+    ex.code = err;
+    if (lpError) read_guest_wstr(lpError, ex.text, 4096);
+    if (lpProviders) read_guest_wstr(lpProviders, ex.provider, 4096);
+    auto &st = mpr_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.ext_errors[cur_tid_key()] = std::move(ex);
+}
+static WINAPI void tt_WNetSetLastErrorA(DWORD err, LPSTR lpError, LPSTR lpProviders)
+{
+    WNetExtError ex{};
+    ex.code = err;
+    if (lpError) {
+        std::string s;
+        if (read_guest_astr(lpError, s, 4096)) ex.text = acp_to_u16(s);
+    }
+    if (lpProviders) {
+        std::string s;
+        if (read_guest_astr(lpProviders, s, 4096)) ex.provider = acp_to_u16(s);
+    }
+    auto &st = mpr_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.ext_errors[cur_tid_key()] = std::move(ex);
+}
+static WINAPI DWORD tt_WNetGetProviderTypeW(LPCWSTR lpProvider, LPDWORD lpNetType)
+{
+    if (!lpProvider || !lpNetType || !tt_mem_writable(lpNetType, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
+    *lpNetType = 0;
+    return wnet_ret(WN_NO_NETWORK_);
+}
+static WINAPI DWORD tt_WNetGetProviderTypeA(LPCSTR lpProvider, LPDWORD lpNetType)
+{
+    if (!lpProvider || !lpNetType || !tt_mem_writable(lpNetType, sizeof(DWORD))) return wnet_ret(WN_BAD_POINTER_);
+    *lpNetType = 0;
+    return wnet_ret(WN_NO_NETWORK_);
+}
+static WINAPI DWORD tt_WNetDirectoryNotifyW(HWND hwnd, LPWSTR lpDir, DWORD dwOper)
+{
+    (void)hwnd; (void)dwOper;
+    if (!lpDir) return wnet_ret(WN_BAD_POINTER_);
+    return wnet_ret(WN_NOT_SUPPORTED_);
+}
+static WINAPI DWORD tt_WNetDirectoryNotifyA(HWND hwnd, LPSTR lpDir, DWORD dwOper)
+{
+    (void)hwnd; (void)dwOper;
+    if (!lpDir) return wnet_ret(WN_BAD_POINTER_);
+    return wnet_ret(WN_NOT_SUPPORTED_);
+}
+static WINAPI DWORD tt_WNetGetDirectoryTypeW(LPWSTR lpName, int *lpType, BOOL bFlushCache)
+{
+    (void)bFlushCache;
+    if (!lpName || !lpType || !tt_mem_writable(lpType, sizeof(int))) return wnet_ret(WN_BAD_POINTER_);
+    *lpType = 0;
+    return wnet_ret(WN_NOT_SUPPORTED_);
+}
+static WINAPI DWORD tt_WNetGetPropertyTextW(DWORD iButton, DWORD nPropSel, LPWSTR lpszName, LPWSTR lpszButtonName, DWORD nButtonNameLen, DWORD nType)
+{
+    (void)iButton; (void)nPropSel; (void)lpszName; (void)nType;
+    if (lpszButtonName && nButtonNameLen && tt_mem_writable(lpszButtonName, sizeof(WCHAR))) lpszButtonName[0] = 0;
+    return wnet_ret(WN_NOT_SUPPORTED_);
+}
+static WINAPI DWORD tt_WNetPropertyDialogW(HWND hwndParent, DWORD iButton, DWORD nPropSel, LPWSTR lpszFileName, DWORD nType)
+{
+    (void)hwndParent; (void)iButton; (void)nPropSel; (void)lpszFileName; (void)nType;
+    return wnet_ret(WN_NOT_SUPPORTED_);
+}
+static WINAPI DWORD tt_WNetConnectionDialog2(HWND hwnd, DWORD dwType, LPWSTR lpHelpFile, DWORD nHelpContext)
+{
+    (void)lpHelpFile; (void)nHelpContext;
+    return tt_WNetConnectionDialog(hwnd, dwType);
+}
+static WINAPI DWORD tt_WNetDisconnectDialog2(HWND hwnd, DWORD dwType, LPWSTR lpHelpFile, DWORD nHelpContext)
+{
+    (void)lpHelpFile; (void)nHelpContext;
+    return tt_WNetDisconnectDialog(hwnd, dwType);
+}
+static WINAPI DWORD tt_WNetRestoreAllConnectionsW(HWND hwndParent, HANDLE hToken)
+{
+    (void)hwndParent; (void)hToken;
+    return WN_NO_ERROR_;
+}
+static WINAPI DWORD tt_WNetRestoreSingleConnectionW(HWND hwndParent, LPCWSTR lpDevice, BOOL fUseUI)
+{
+    (void)hwndParent; (void)fUseUI;
+    if (!lpDevice) return wnet_ret(WN_BAD_POINTER_);
+    return WN_NO_ERROR_;
+}
+static WINAPI void *tt_WNetGetSearchDialog(LPCWSTR lpProvider) { (void)lpProvider; return nullptr; }
+static WINAPI BOOL tt_WNetSupportGlobalEnum(LPCWSTR lpProvider) { (void)lpProvider; return FALSE; }
+static WINAPI DWORD tt_DoBroadcastSystemMessage(LPCWSTR, BOOL) { return WN_NO_ERROR_; }
+static WINAPI DWORD tt_DoCommandLinePrompt(HWND, LPWSTR, DWORD, LPWSTR, DWORD) { return wnet_ret(WN_NOT_SUPPORTED_); }
+static WINAPI DWORD tt_DoPasswordDialog(HWND, LPWSTR, LPWSTR, LPWSTR, DWORD, BOOL *, DWORD) { return wnet_ret(WN_CANCEL_); }
+static WINAPI DWORD tt_DoProfileErrorDialog(HWND, LPCWSTR, LPCWSTR, LPCWSTR, BOOL, BOOL, BOOL *, BOOL *) { return WN_NO_ERROR_; }
+static WINAPI DWORD tt_I_MprSaveConn(HANDLE, LPCWSTR, DWORD, LPCWSTR, LPCWSTR, LPCWSTR, DWORD, DWORD, DWORD) { return wnet_ret(WN_NOT_SUPPORTED_); }
+static WINAPI DWORD tt_ShowReconnectDialog(HWND, void *) { return wnet_ret(WN_CANCEL_); }
+static WINAPI void tt_ShowReconnectDialogEnd(void *) {}
+static WINAPI DWORD tt_ShowReconnectDialogUI(void *, LPWSTR) { return wnet_ret(WN_CANCEL_); }
+
 } // anonymous namespace
 
 TT_EXPORTS("mpr", mpr_api,
@@ -2368,8 +2518,12 @@ TT_EXPORTS("mpr", mpr_api,
     TT_X(WNetAddConnection2W),
     TT_X(WNetAddConnection3A),
     TT_X(WNetAddConnection3W),
+    TT_X(WNetAddConnection4A),
+    TT_X(WNetAddConnection4W),
     TT_X(WNetUseConnectionA),
     TT_X(WNetUseConnectionW),
+    TT_X(WNetUseConnection4A),
+    TT_X(WNetUseConnection4W),
     TT_X(WNetCancelConnectionA),
     TT_X(WNetCancelConnectionW),
     TT_X(WNetCancelConnection2A),
@@ -2377,6 +2531,10 @@ TT_EXPORTS("mpr", mpr_api,
     TT_X(WNetClearConnections),
     TT_X(WNetGetConnectionA),
     TT_X(WNetGetConnectionW),
+    TT_X(WNetGetConnection2A),
+    TT_X(WNetGetConnection2W),
+    TT_X(WNetGetConnection3A),
+    TT_X(WNetGetConnection3W),
     TT_X(WNetSetConnectionA),
     TT_X(WNetSetConnectionW),
     TT_X(WNetGetUniversalNameA),
@@ -2396,16 +2554,39 @@ TT_EXPORTS("mpr", mpr_api,
     TT_X(WNetGetNetworkInformationW),
     TT_X(WNetGetProviderNameA),
     TT_X(WNetGetProviderNameW),
+    TT_X(WNetGetProviderTypeA),
+    TT_X(WNetGetProviderTypeW),
     TT_X(WNetGetLastErrorA),
     TT_X(WNetGetLastErrorW),
+    TT_X(WNetSetLastErrorA),
+    TT_X(WNetSetLastErrorW),
     TT_X(WNetRestoreConnectionA),
     TT_X(WNetRestoreConnectionW),
+    TT_X(WNetRestoreAllConnectionsW),
+    TT_X(WNetRestoreSingleConnectionW),
     TT_X(WNetConnectionDialog),
     TT_X(WNetConnectionDialog1A),
     TT_X(WNetConnectionDialog1W),
+    TT_X(WNetConnectionDialog2),
     TT_X(WNetDisconnectDialog),
     TT_X(WNetDisconnectDialog1A),
     TT_X(WNetDisconnectDialog1W),
+    TT_X(WNetDisconnectDialog2),
+    TT_X(WNetDirectoryNotifyA),
+    TT_X(WNetDirectoryNotifyW),
+    TT_X(WNetGetDirectoryTypeW),
+    TT_X(WNetGetPropertyTextW),
+    TT_X(WNetPropertyDialogW),
+    TT_X(WNetGetSearchDialog),
+    TT_X(WNetSupportGlobalEnum),
+    TT_X(DoBroadcastSystemMessage),
+    TT_X(DoCommandLinePrompt),
+    TT_X(DoPasswordDialog),
+    TT_X(DoProfileErrorDialog),
+    TT_X(I_MprSaveConn),
+    TT_X(ShowReconnectDialog),
+    TT_X(ShowReconnectDialogEnd),
+    TT_X(ShowReconnectDialogUI),
     TT_X(MultinetGetConnectionPerformanceA),
     TT_X(MultinetGetConnectionPerformanceW),
     TT_X(MultinetGetErrorTextA),

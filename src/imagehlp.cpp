@@ -2543,15 +2543,34 @@ static WINAPI BOOL tt_UpdateDebugInfoFileEx(const char *ImageFileName, const cha
     return update_debug_info_file_impl(ImageFileName, SymbolPath, DebugFilePath, NtHeaders, true, OldChecksum);
 }
 
+static WINAPI BOOL tt_ImageGetCertificateDataEx(HANDLE FileHandle, DWORD CertificateIndex,
+                                                WIN_CERTIFICATE_ *Certificate, DWORD *RequiredLength, DWORD *Flags)
+{
+    if (Flags && tt_mem_writable(Flags, sizeof(DWORD))) *Flags = 0;
+    return tt_ImageGetCertificateData(FileHandle, CertificateIndex, Certificate, RequiredLength);
+}
+static WINAPI BOOL tt_IsBufferCleanOfInvalidMarkers(const void *buf, DWORD size)
+{
+    if (size && (!buf || !tt_mem_readable(buf, size))) return fail(ERROR_INVALID_PARAMETER);
+    return TRUE;
+}
+static WINAPI BOOL tt_RemovePrivateCvSymbolicEx(char *DebugData, ULONG DebugSize, char **NewDebugData, ULONG *NewDebugSize)
+{
+    (void)DebugSize;
+    return tt_RemovePrivateCvSymbolic(DebugData, NewDebugData, NewDebugSize);
+}
+
 } /* namespace */
 
 TT_EXPORTS("imagehlp", imagehlp_ext,
     TT_X(ImageEnumerateCertificates),
     TT_X(ImageGetCertificateHeader),
     TT_X(ImageGetCertificateData),
+    TT_X(ImageGetCertificateDataEx),
     TT_X(ImageGetDigestStream),
     TT_X(ImageAddCertificate),
     TT_X(ImageRemoveCertificate),
+    TT_X(IsBufferCleanOfInvalidMarkers),
     TT_X(MapAndLoad),
     TT_X(UnMapAndLoad),
     TT_X(ImageLoad),
@@ -2566,6 +2585,7 @@ TT_EXPORTS("imagehlp", imagehlp_ext,
     TT_X(ReBaseImage64),
     TT_X(RemoveRelocations),
     TT_X(RemovePrivateCvSymbolic),
+    TT_X(RemovePrivateCvSymbolicEx),
     TT_X(SplitSymbols),
     TT_X(UpdateDebugInfoFile),
     TT_X(UpdateDebugInfoFileEx))

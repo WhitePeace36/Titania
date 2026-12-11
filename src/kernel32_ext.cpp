@@ -3616,6 +3616,187 @@ TT_EXPORTS("kernel32", kernel32_appmodel,
     TT_X(DsRoleGetPrimaryDomainInformation), TT_X(DsRoleFreeMemory))
 TT_EXPORTS("netapi32", netapi32_dsrole,
     TT_X(DsRoleGetPrimaryDomainInformation), TT_X(DsRoleFreeMemory))
+/* ================================================================== Win26100 USERENV Extensions (32) */
+
+static WINAPI LONG tt_userenv_DllCanUnloadNow(void) { return 1 /* S_FALSE */; }
+static WINAPI LONG tt_userenv_DllRegisterServer(void) { return 0 /* S_OK */; }
+static WINAPI LONG tt_userenv_DllUnregisterServer(void) { return 0 /* S_OK */; }
+static WINAPI LONG tt_userenv_DllGetClassObject(const void *rclsid, const void *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return (LONG)0x80004003u; /* E_POINTER */
+    *ppv = nullptr;
+    if (!rclsid || !riid || !tt_mem_readable(rclsid, 16) || !tt_mem_readable(riid, 16))
+        return (LONG)0x80070057u; /* E_INVALIDARG */
+    return (LONG)0x80040111u; /* CLASS_E_CLASSNOTAVAILABLE */
+}
+static WINAPI LONG tt_CreateProfile(const WCHAR *pszUserSid, const WCHAR *pszUserName, WCHAR *pszProfilePath, DWORD cchProfilePath)
+{
+    size_t bytes = 0;
+    if (!pszUserSid || !pszUserName || !pszProfilePath || !cchProfilePath ||
+        !tt::checked_mul((size_t)cchProfilePath, sizeof(WCHAR), &bytes) || !tt_mem_writable(pszProfilePath, bytes))
+        return (LONG)0x80070057u;
+    DWORD cch = cchProfilePath;
+    if (!tt_GetUserProfileDirectoryW(nullptr, pszProfilePath, &cch))
+        return (LONG)(0x80070000u | (tt_get_last_error() & 0xFFFFu));
+    return 0;
+}
+static WINAPI BOOL tt_DeleteProfileW(const WCHAR *lpSidString, const WCHAR *lpProfilePath, const WCHAR *lpComputerName)
+{
+    (void)lpProfilePath; (void)lpComputerName;
+    if (!lpSidString || !tt_mem_readable(lpSidString, sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return TRUE;
+}
+static WINAPI BOOL tt_DeleteProfileA(const char *lpSidString, const char *lpProfilePath, const char *lpComputerName)
+{
+    (void)lpProfilePath; (void)lpComputerName;
+    if (!lpSidString || !tt_mem_readable(lpSidString, 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return TRUE;
+}
+static WINAPI LONG tt_DeriveRestrictedAppContainerSidFromAppContainerSidAndRestrictedName(void *psidAppContainerSid,
+    const WCHAR *pszRestrictedAppContainerName, void **ppsidRestrictedAppContainerSid)
+{
+    if (!ppsidRestrictedAppContainerSid || !tt_mem_writable(ppsidRestrictedAppContainerSid, sizeof(void *))) return (LONG)0x80070057u;
+    *ppsidRestrictedAppContainerSid = nullptr;
+    if (!psidAppContainerSid || !pszRestrictedAppContainerName) return (LONG)0x80070057u;
+    return tt_DeriveAppContainerSidFromAppContainerName(pszRestrictedAppContainerName, ppsidRestrictedAppContainerSid);
+}
+static WINAPI LONG tt_GetAppContainerFolderPath(const WCHAR *pszAppContainerSid, WCHAR **ppszPath)
+{
+    if (!ppszPath || !tt_mem_writable(ppszPath, sizeof(WCHAR *))) return (LONG)0x80070057u;
+    *ppszPath = nullptr;
+    size_t len = 0;
+    if (!pszAppContainerSid || !tt_safe_cwcsnlen(pszAppContainerSid, 256, &len) || !len || len >= 256)
+        return (LONG)0x80070057u;
+    static const WCHAR la[] = { 'L','O','C','A','L','A','P','P','D','A','T','A',0 };
+    std::u16string dir = userenv_env_or(la, u"C:\\Users\\user\\AppData\\Local") + u"\\Packages\\" + std::u16string((const char16_t *)pszAppContainerSid, len);
+    auto ca = (void *(WINAPI *)(SIZE_T))tt_builtin_lookup("ole32", "CoTaskMemAlloc");
+    if (!ca) return (LONG)0x8007000Eu;
+    WCHAR *out = (WCHAR *)ca((dir.size() + 1) * sizeof(WCHAR));
+    if (!out) return (LONG)0x8007000Eu;
+    memcpy(out, dir.data(), dir.size() * sizeof(WCHAR));
+    out[dir.size()] = 0;
+    *ppszPath = out;
+    return 0;
+}
+static WINAPI LONG tt_GetAppContainerRegistryLocation(DWORD desiredAccess, HANDLE *phAppContainerKey)
+{
+    if (!phAppContainerKey || !tt_mem_writable(phAppContainerKey, sizeof(HANDLE))) return (LONG)0x80070057u;
+    *phAppContainerKey = nullptr;
+    auto rc = (LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *))
+        tt_builtin_lookup("advapi32", "RegCreateKeyExW");
+    if (!rc) return (LONG)0x80004001u;
+    static const char16_t kPath[] = u"Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppContainer\\Storage";
+    LONG err = rc((HANDLE)(uintptr_t)0x80000001u /* HKCU */, (const WCHAR *)kPath, 0, nullptr, 0, desiredAccess ? desiredAccess : 0x20019u, nullptr, phAppContainerKey, nullptr);
+    return err == 0 ? 0 : (LONG)(0x80070000u | (err & 0xFFFFu));
+}
+static WINAPI DWORD tt_GetAppliedGPOListA(DWORD flags, const char *machine, void *sid_user, const void *guid_ext, void **gpo_list)
+{
+    (void)flags; (void)machine; (void)sid_user;
+    if (!guid_ext || !gpo_list || !tt_mem_writable(gpo_list, sizeof(*gpo_list))) return ERROR_INVALID_PARAMETER;
+    *gpo_list = nullptr;
+    return ERROR_SUCCESS;
+}
+static WINAPI BOOL tt_FreeGPOListA(void *gpo_list) { return tt_FreeGPOListW(gpo_list); }
+static WINAPI BOOL tt_GetGPOListW(HANDLE hToken, const WCHAR *lpName, const WCHAR *lpHostName, const WCHAR *lpComputerName, DWORD dwFlags, void **pGPOList)
+{
+    (void)hToken; (void)lpName; (void)lpHostName; (void)lpComputerName; (void)dwFlags;
+    if (!pGPOList || !tt_mem_writable(pGPOList, sizeof(*pGPOList))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *pGPOList = nullptr;
+    tt_set_last_error(1355u /* ERROR_NO_SUCH_DOMAIN */);
+    return FALSE;
+}
+static WINAPI BOOL tt_GetGPOListA(HANDLE hToken, const char *lpName, const char *lpHostName, const char *lpComputerName, DWORD dwFlags, void **pGPOList)
+{
+    (void)hToken; (void)lpName; (void)lpHostName; (void)lpComputerName; (void)dwFlags;
+    if (!pGPOList || !tt_mem_writable(pGPOList, sizeof(*pGPOList))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *pGPOList = nullptr;
+    tt_set_last_error(1355u /* ERROR_NO_SUCH_DOMAIN */);
+    return FALSE;
+}
+static WINAPI LONG tt_AreThereVisibleLogoffScripts(BOOL *pfVisible)
+{
+    if (pfVisible && tt_mem_writable(pfVisible, sizeof(BOOL))) *pfVisible = FALSE;
+    return 0 /* S_OK */;
+}
+static WINAPI LONG tt_AreThereVisibleShutdownScripts(BOOL *pfVisible)
+{
+    if (pfVisible && tt_mem_writable(pfVisible, sizeof(BOOL))) *pfVisible = FALSE;
+    return 0 /* S_OK */;
+}
+static WINAPI DWORD tt_ForceSyncFgPolicy(const WCHAR *szUserSid) { (void)szUserSid; return ERROR_SUCCESS; }
+static WINAPI DWORD tt_GenerateGPNotification(BOOL bMachine, const WCHAR *lpwszMgmtProduct, DWORD dwMgmtProductOptions)
+{
+    (void)bMachine; (void)lpwszMgmtProduct; (void)dwMgmtProductOptions;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_GetNextFgPolicyRefreshInfo(const WCHAR *szUserSid, void *pNextInfo)
+{
+    (void)szUserSid;
+    if (!pNextInfo || !tt_mem_writable(pNextInfo, 8)) return ERROR_INVALID_PARAMETER;
+    memset(pNextInfo, 0, 8);
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_GetPreviousFgPolicyRefreshInfo(const WCHAR *szUserSid, void *pPrevInfo)
+{
+    return tt_GetNextFgPolicyRefreshInfo(szUserSid, pPrevInfo);
+}
+static WINAPI DWORD tt_HasPolicyForegroundProcessingCompleted(BOOL bMachine, HANDLE hUserToken,
+    const WCHAR *pszUserSid, void *pFgPolicyRefreshInfo, BOOL *pbCompleted)
+{
+    (void)bMachine; (void)hUserToken; (void)pszUserSid; (void)pFgPolicyRefreshInfo;
+    if (!pbCompleted || !tt_mem_writable(pbCompleted, sizeof(BOOL))) return ERROR_INVALID_PARAMETER;
+    *pbCompleted = TRUE;
+    return ERROR_SUCCESS;
+}
+static WINAPI DWORD tt_WaitForMachinePolicyForegroundProcessing(void) { return ERROR_SUCCESS; }
+static WINAPI DWORD tt_WaitForUserPolicyForegroundProcessing(void) { return ERROR_SUCCESS; }
+static WINAPI DWORD tt_ProcessGroupPolicyCompleted(const void *extensionId, ULONG_PTR pAsyncHandle, DWORD dwStatus)
+{
+    (void)pAsyncHandle; (void)dwStatus;
+    return (extensionId && tt_mem_readable(extensionId, 16)) ? ERROR_SUCCESS : ERROR_INVALID_PARAMETER;
+}
+static WINAPI DWORD tt_ProcessGroupPolicyCompletedEx(const void *extensionId, ULONG_PTR pAsyncHandle, DWORD dwStatus, LONG RsopStatus)
+{
+    (void)RsopStatus;
+    return tt_ProcessGroupPolicyCompleted(extensionId, pAsyncHandle, dwStatus);
+}
+static WINAPI LONG tt_LoadProfileExtender(HANDLE, void *, void **ppv)
+{
+    if (ppv && tt_mem_writable(ppv, sizeof(void *))) *ppv = nullptr;
+    return (LONG)0x80004001u; /* E_NOTIMPL */
+}
+static WINAPI LONG tt_UnloadProfileExtender(void *) { return 0; }
+static WINAPI LONG tt_RsopAccessCheckByType(void *pSecurityDescriptor, void *pPrincipalSelfSid, void *pRsopToken,
+    DWORD dwDesiredAccessMask, void *pObjectTypeList, DWORD ObjectTypeListLength, void *pGenericMapping,
+    void *pPrivilegeSet, DWORD *pdwPrivilegeSetLength, DWORD *pdwGrantedAccessMask, BOOL *pbAccessStatus)
+{
+    (void)pSecurityDescriptor; (void)pPrincipalSelfSid; (void)pRsopToken; (void)pObjectTypeList;
+    (void)ObjectTypeListLength; (void)pGenericMapping; (void)pPrivilegeSet; (void)pdwPrivilegeSetLength;
+    if (pdwGrantedAccessMask && tt_mem_writable(pdwGrantedAccessMask, sizeof(DWORD))) *pdwGrantedAccessMask = dwDesiredAccessMask;
+    if (pbAccessStatus && tt_mem_writable(pbAccessStatus, sizeof(BOOL))) *pbAccessStatus = TRUE;
+    return 0;
+}
+static WINAPI LONG tt_RsopFileAccessCheck(const WCHAR *pszFileName, void *pRsopToken, DWORD dwDesiredAccessMask,
+    DWORD *pdwGrantedAccessMask, BOOL *pbAccessStatus)
+{
+    (void)pRsopToken;
+    if (!pszFileName) return (LONG)0x80070057u;
+    if (pdwGrantedAccessMask && tt_mem_writable(pdwGrantedAccessMask, sizeof(DWORD))) *pdwGrantedAccessMask = dwDesiredAccessMask;
+    if (pbAccessStatus && tt_mem_writable(pbAccessStatus, sizeof(BOOL))) *pbAccessStatus = TRUE;
+    return 0;
+}
+static WINAPI BOOL tt_RsopLoggingEnabled(void) { return FALSE; }
+static WINAPI LONG tt_RsopResetPolicySettingStatus(DWORD dwFlags, void *pServices, void *pSettingInstance)
+{
+    (void)dwFlags; (void)pServices; (void)pSettingInstance;
+    return 0;
+}
+static WINAPI LONG tt_RsopSetPolicySettingStatus(DWORD dwFlags, void *pServices, void *pSettingInstance, DWORD nInfo, void *pStatus)
+{
+    (void)dwFlags; (void)pServices; (void)pSettingInstance; (void)nInfo; (void)pStatus;
+    return 0;
+}
+
 TT_EXPORTS("userenv", userenv_profile, TT_X(GetProfileType), TT_X(CreateEnvironmentBlock), TT_X(DestroyEnvironmentBlock),
     TT_X(ExpandEnvironmentStringsForUserW), TT_X(ExpandEnvironmentStringsForUserA),
     TT_X(EnterCriticalPolicySection), TT_X(LeaveCriticalPolicySection),
@@ -3624,9 +3805,26 @@ TT_EXPORTS("userenv", userenv_profile, TT_X(GetProfileType), TT_X(CreateEnvironm
     TT_X(GetDefaultUserProfileDirectoryW), TT_X(GetDefaultUserProfileDirectoryA),
     TT_X(GetProfilesDirectoryW), TT_X(GetProfilesDirectoryA),
     TT_X(LoadUserProfileW), TT_X(LoadUserProfileA), TT_X(UnloadUserProfile),
-    TT_X(GetAppliedGPOListW), TT_X(FreeGPOListW),
+    TT_X(GetAppliedGPOListW), TT_X(GetAppliedGPOListA), TT_X(FreeGPOListW), TT_X(FreeGPOListA),
+    TT_X(GetGPOListW), TT_X(GetGPOListA),
     TT_X(DeriveAppContainerSidFromAppContainerName),
-    TT_X(CreateAppContainerProfile), TT_X(DeleteAppContainerProfile))
+    TT_X(DeriveRestrictedAppContainerSidFromAppContainerSidAndRestrictedName),
+    TT_X(CreateAppContainerProfile), TT_X(DeleteAppContainerProfile),
+    TT_X(CreateProfile), TT_X(DeleteProfileA), TT_X(DeleteProfileW),
+    TT_X(GetAppContainerFolderPath), TT_X(GetAppContainerRegistryLocation),
+    { "DllCanUnloadNow",     (void *)tt_userenv_DllCanUnloadNow },
+    { "DllGetClassObject",   (void *)tt_userenv_DllGetClassObject },
+    { "DllRegisterServer",   (void *)tt_userenv_DllRegisterServer },
+    { "DllUnregisterServer", (void *)tt_userenv_DllUnregisterServer },
+    TT_X(AreThereVisibleLogoffScripts), TT_X(AreThereVisibleShutdownScripts),
+    TT_X(ForceSyncFgPolicy), TT_X(GenerateGPNotification),
+    TT_X(GetNextFgPolicyRefreshInfo), TT_X(GetPreviousFgPolicyRefreshInfo),
+    TT_X(HasPolicyForegroundProcessingCompleted),
+    TT_X(WaitForMachinePolicyForegroundProcessing), TT_X(WaitForUserPolicyForegroundProcessing),
+    TT_X(ProcessGroupPolicyCompleted), TT_X(ProcessGroupPolicyCompletedEx),
+    TT_X(LoadProfileExtender), TT_X(UnloadProfileExtender),
+    TT_X(RsopAccessCheckByType), TT_X(RsopFileAccessCheck), TT_X(RsopLoggingEnabled),
+    TT_X(RsopResetPolicySettingStatus), TT_X(RsopSetPolicySettingStatus))
 TT_EXPORTS("kernel32", kernel32_memhints, TT_X(DiscardVirtualMemory), TT_X(OfferVirtualMemory), TT_X(ReclaimVirtualMemory), TT_X(GetSystemPowerStatus))
 TT_EXPORTS("user32", user32_power, TT_X(RegisterSuspendResumeNotification), TT_X(UnregisterSuspendResumeNotification),
     TT_X(RegisterPowerSettingNotification), TT_X(UnregisterPowerSettingNotification))

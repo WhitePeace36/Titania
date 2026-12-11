@@ -6040,6 +6040,217 @@ static WINAPI HRESULT tt_wdbg_dbghelp(void *client, const char *args) { (void)cl
 static WINAPI void tt_wdbg_ext_cmd(HANDLE proc, HANDLE thread, ULONG64 pc, ULONG cpu, const char *args)
 { (void)proc; (void)thread; (void)pc; (void)cpu; (void)args; }
 
+/* ================================================================== Win26100 DBGHELP Extensions (40) */
+
+namespace {
+thread_local DWORD g_sym_load_error = 0;
+struct RangeEntry_ { uint64_t addr; std::vector<uint8_t> data; };
+struct RangeMapObj_ { std::vector<RangeEntry_> ranges; };
+std::unordered_map<uintptr_t, RangeMapObj_> g_rangemaps;
+uintptr_t g_rangemap_seq = 1;
+}
+
+static WINAPI DWORD tt_GetSymLoadError(void) { return g_sym_load_error; }
+static WINAPI void tt_SetSymLoadError(DWORD error) { g_sym_load_error = error; }
+
+static WINAPI void *tt_SymGetParentWindow(void)
+{
+    tt::ScopedLock l(sym_lock);
+    return sym_parent_hwnd;
+}
+
+static WINAPI BOOL tt_StackWalk2(DWORD machine, HANDLE process, HANDLE thread, STACKFRAME_EX_ *f, void *ctx,
+    read_mem_t rd, void *fta, void *gmb, void *tr, void *get_ts, DWORD flags)
+{
+    (void)get_ts;
+    return tt_StackWalkEx(machine, process, thread, f, ctx, rd, fta, gmb, tr, flags);
+}
+
+static WINAPI BOOL tt_SymEnumSymbolsEx(HANDLE process, DWORD64 base, const char *mask, enum_sym_cb<char> cb, void *ctx, DWORD options)
+{
+    (void)options;
+    return tt_SymEnumSymbols(process, base, mask, cb, ctx);
+}
+static WINAPI BOOL tt_SymEnumSymbolsExW(HANDLE process, DWORD64 base, const WCHAR *mask, enum_sym_cb<WCHAR> cb, void *ctx, DWORD options)
+{
+    (void)options;
+    return tt_SymEnumSymbolsW(process, base, mask, cb, ctx);
+}
+
+static WINAPI void *tt_SymFunctionTableAccess64AccessRoutines(HANDLE process, DWORD64 addr, read_mem_t rd, void *gmb)
+{
+    (void)rd; (void)gmb;
+    return tt_SymFunctionTableAccess64(process, addr);
+}
+
+static WINAPI WCHAR *tt_SymAllocDiaString(const WCHAR *str)
+{
+    if (!str) return nullptr;
+    auto fn = (WCHAR *(WINAPI *)(const WCHAR *))tt_builtin_lookup("oleaut32", "SysAllocString");
+    return fn ? fn(str) : nullptr;
+}
+static WINAPI void tt_SymFreeDiaString(WCHAR *str)
+{
+    if (!str) return;
+    auto fn = (void (WINAPI *)(WCHAR *))tt_builtin_lookup("oleaut32", "SysFreeString");
+    if (fn) fn(str);
+}
+
+static WINAPI BOOL tt_SymGetDiaSession(HANDLE process, DWORD64 base, void **session)
+{
+    (void)process; (void)base;
+    if (!session || !tt_mem_writable(session, sizeof(void *))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    *session = nullptr;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+static WINAPI BOOL tt_SymSetDiaSession(HANDLE process, DWORD64 base, void *session)
+{
+    (void)process; (void)base; (void)session;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+static WINAPI BOOL tt_SymGetDiaSource(HANDLE process, DWORD64 base, void **source)
+{
+    (void)process; (void)base;
+    if (!source || !tt_mem_writable(source, sizeof(void *))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    *source = nullptr;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+static WINAPI BOOL tt_SymSetServiceManager(HANDLE process, void *svc_mgr)
+{
+    (void)process; (void)svc_mgr;
+    return TRUE;
+}
+static WINAPI BOOL tt_SymGetOmaps(HANDLE process, DWORD64 base, void **omapTo, DWORD64 *cOmapTo, void **omapFrom, DWORD64 *cOmapFrom)
+{
+    (void)process; (void)base;
+    if (omapTo && tt_mem_writable(omapTo, sizeof(void *))) *omapTo = nullptr;
+    if (cOmapTo && tt_mem_writable(cOmapTo, sizeof(DWORD64))) *cOmapTo = 0;
+    if (omapFrom && tt_mem_writable(omapFrom, sizeof(void *))) *omapFrom = nullptr;
+    if (cOmapFrom && tt_mem_writable(cOmapFrom, sizeof(DWORD64))) *cOmapFrom = 0;
+    tt_set_last_error(1168u /* ERROR_NOT_FOUND */);
+    return FALSE;
+}
+static WINAPI BOOL tt_SymGetSourceFileChecksum(HANDLE process, DWORD64 base, const char *file, DWORD *algo, BYTE *csum, DWORD csum_sz, DWORD *actual_sz)
+{
+    (void)process; (void)base; (void)file; (void)csum; (void)csum_sz;
+    if (algo && tt_mem_writable(algo, sizeof(DWORD))) *algo = 0;
+    if (actual_sz && tt_mem_writable(actual_sz, sizeof(DWORD))) *actual_sz = 0;
+    tt_set_last_error(1168u /* ERROR_NOT_FOUND */);
+    return FALSE;
+}
+static WINAPI BOOL tt_SymGetSourceFileChecksumW(HANDLE process, DWORD64 base, const WCHAR *file, DWORD *algo, BYTE *csum, DWORD csum_sz, DWORD *actual_sz)
+{
+    (void)process; (void)base; (void)file; (void)csum; (void)csum_sz;
+    if (algo && tt_mem_writable(algo, sizeof(DWORD))) *algo = 0;
+    if (actual_sz && tt_mem_writable(actual_sz, sizeof(DWORD))) *actual_sz = 0;
+    tt_set_last_error(1168u /* ERROR_NOT_FOUND */);
+    return FALSE;
+}
+static WINAPI BOOL tt_SymGetSourceFileFromTokenByTokenName(HANDLE process, void *token, const char *token_name, const char *params, char *file_path, DWORD size)
+{
+    (void)token_name;
+    return tt_SymGetSourceFileFromToken(process, token, params, file_path, size);
+}
+static WINAPI BOOL tt_SymGetSourceFileFromTokenByTokenNameW(HANDLE process, void *token, const WCHAR *token_name, const WCHAR *params, WCHAR *file_path, DWORD size)
+{
+    (void)token_name;
+    return tt_SymGetSourceFileFromTokenW(process, token, params, file_path, size);
+}
+static WINAPI BOOL tt_SymGetSourceFileTokenByTokenName(HANDLE process, DWORD64 base, const char *file, const char *token_name, void **token, DWORD *size)
+{
+    (void)token_name;
+    return tt_SymGetSourceFileToken(process, base, file, token, size);
+}
+static WINAPI BOOL tt_SymGetSourceFileTokenByTokenNameW(HANDLE process, DWORD64 base, const WCHAR *file, const WCHAR *token_name, void **token, DWORD *size)
+{
+    (void)token_name;
+    return tt_SymGetSourceFileTokenW(process, base, file, token, size);
+}
+static WINAPI BOOL tt_SymRegisterGetSourcePathPartCallback(void *cb, void *ctx) { (void)cb; (void)ctx; return TRUE; }
+static WINAPI BOOL tt_SymRegisterSourceFileUrlListCallback(void *cb, void *ctx) { (void)cb; (void)ctx; return TRUE; }
+static WINAPI BOOL tt_SetCheckUserInterruptShared(void *fn) { (void)fn; return TRUE; }
+static WINAPI void tt_RemoveInvalidModuleList(HANDLE process) { (void)process; }
+static WINAPI BOOL tt_ReportSymbolLoadSummary(HANDLE process, const WCHAR *pdb, void *summary)
+{
+    (void)process; (void)pdb; (void)summary;
+    return TRUE;
+}
+
+/* ---- RangeMap* (6, opaque monotonic handle table) ---- */
+static WINAPI void *tt_RangeMapCreate(void)
+{
+    uintptr_t h = (__atomic_fetch_add(&g_rangemap_seq, 1, __ATOMIC_RELAXED) << 2) | 2u;
+    tt::ScopedLock l(sym_lock);
+    if (g_rangemaps.size() >= 4096) return nullptr;
+    g_rangemaps.emplace(h, RangeMapObj_{});
+    return (void *)h;
+}
+static WINAPI void tt_RangeMapFree(void *rm)
+{
+    if (!rm) return;
+    tt::ScopedLock l(sym_lock);
+    g_rangemaps.erase((uintptr_t)rm);
+}
+static WINAPI BOOL tt_RangeMapWrite(void *rm, ULONG64 offset, void *buf, DWORD size, DWORD flags, ULONG64 *written)
+{
+    (void)flags;
+    if (written && tt_mem_writable(written, sizeof(ULONG64))) *written = 0;
+    if (!rm || (size && (!buf || !tt_mem_readable(buf, size))) || size > (16u << 20)) return FALSE;
+    tt::ScopedLock l(sym_lock);
+    auto it = g_rangemaps.find((uintptr_t)rm);
+    if (it == g_rangemaps.end()) return FALSE;
+    RangeEntry_ ent{ offset, std::vector<uint8_t>(size) };
+    if (size) memcpy(ent.data.data(), buf, size);
+    it->second.ranges.push_back(std::move(ent));
+    if (written && tt_mem_writable(written, sizeof(ULONG64))) *written = size;
+    return TRUE;
+}
+static WINAPI BOOL tt_RangeMapRead(void *rm, ULONG64 offset, void *buf, DWORD size, DWORD flags, ULONG64 *read_out)
+{
+    (void)flags;
+    if (read_out && tt_mem_writable(read_out, sizeof(ULONG64))) *read_out = 0;
+    if (!rm || (size && (!buf || !tt_mem_writable(buf, size)))) return FALSE;
+    tt::ScopedLock l(sym_lock);
+    auto it = g_rangemaps.find((uintptr_t)rm);
+    if (it == g_rangemaps.end()) return FALSE;
+    for (auto rit = it->second.ranges.rbegin(); rit != it->second.ranges.rend(); ++rit) {
+        if (offset >= rit->addr && offset - rit->addr < rit->data.size()) {
+            size_t off = (size_t)(offset - rit->addr);
+            size_t avail = rit->data.size() - off;
+            size_t cp = size < avail ? size : avail;
+            if (cp) memcpy(buf, rit->data.data() + off, cp);
+            if (read_out && tt_mem_writable(read_out, sizeof(ULONG64))) *read_out = cp;
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+static WINAPI BOOL tt_RangeMapRemove(void *rm, ULONG64 offset)
+{
+    if (!rm) return FALSE;
+    tt::ScopedLock l(sym_lock);
+    auto it = g_rangemaps.find((uintptr_t)rm);
+    if (it == g_rangemaps.end()) return FALSE;
+    for (size_t i = 0; i < it->second.ranges.size(); i++) {
+        if (it->second.ranges[i].addr == offset) {
+            it->second.ranges.erase(it->second.ranges.begin() + (long)i);
+            return TRUE;
+        }
+    }
+    return FALSE;
+}
+static WINAPI BOOL tt_RangeMapAddPeImageSections(void *rm, WCHAR *img_name, void *mapped, DWORD mapped_sz,
+    ULONG64 base, ULONG64 rva_base, DWORD flags)
+{
+    (void)img_name; (void)mapped; (void)mapped_sz; (void)base; (void)rva_base; (void)flags;
+    if (!rm) return FALSE;
+    tt::ScopedLock l(sym_lock);
+    return g_rangemaps.find((uintptr_t)rm) != g_rangemaps.end() ? TRUE : FALSE;
+}
+
 TT_EXPORTS("imagehlp", imagehlp, TT_X(CheckSumMappedFile), TT_X(MapFileAndCheckSumA), TT_X(MapFileAndCheckSumW))
 
 TT_EXPORTS("dbghelp", dbghelp,
@@ -6048,10 +6259,10 @@ TT_EXPORTS("dbghelp", dbghelp,
     TT_X(SymSetSearchPathW), TT_X(SymGetSearchPath), TT_X(SymGetSearchPathW), TT_X(SymRefreshModuleList), TT_X(SymLoadModuleExW),
     TT_X(SymLoadModuleEx), TT_X(SymLoadModule64), TT_X(SymLoadModule), TT_X(SymUnloadModule64), TT_X(SymUnloadModule),
     TT_X(SymGetModuleBase64), TT_X(SymGetModuleBase), TT_X(SymGetModuleInfo64), TT_X(SymGetModuleInfoW64), TT_X(SymFunctionTableAccess64),
-    TT_X(SymFunctionTableAccess), TT_X(SymFromAddr), TT_X(SymFromAddrW), TT_X(SymFromName), TT_X(SymFromNameW),
+    TT_X(SymFunctionTableAccess), TT_X(SymFunctionTableAccess64AccessRoutines), TT_X(SymFromAddr), TT_X(SymFromAddrW), TT_X(SymFromName), TT_X(SymFromNameW),
     TT_X(SymFromIndex), TT_X(SymFromIndexW), TT_X(SymFromInlineContext), TT_X(SymFromInlineContextW),
     TT_X(SymGetSymFromAddr64), TT_X(SymGetSymFromName64), TT_X(SymGetSymNext64), TT_X(SymGetSymPrev64),
-    TT_X(SymEnumSymbols), TT_X(SymEnumSymbolsW), TT_X(SymGetLineFromAddr64),
+    TT_X(SymEnumSymbols), TT_X(SymEnumSymbolsW), TT_X(SymEnumSymbolsEx), TT_X(SymEnumSymbolsExW), TT_X(SymGetLineFromAddr64),
     TT_X(SymGetLineFromAddrW64), TT_X(SymGetSymFromAddr),
     TT_X(SymEnumLines), TT_X(SymEnumLinesW),
     TT_X(SymGetLineFromName64), TT_X(SymGetLineFromNameW64), TT_X(SymGetLineNext64), TT_X(SymGetLineNextW64),
@@ -6072,12 +6283,12 @@ TT_EXPORTS("dbghelp", dbghelp,
     TT_X(SymMatchFileName), TT_X(SymMatchFileNameW),
     { "SymMatchString", (void *)tt_SymMatchStringA }, TT_X(SymMatchStringA), TT_X(SymMatchStringW),
     TT_X(SymSearch), TT_X(SymSearchW),
-    TT_X(SymSetContext), TT_X(SymSetHomeDirectory), TT_X(SymSetHomeDirectoryW), TT_X(SymSetParentWindow),
+    TT_X(SymSetContext), TT_X(SymSetHomeDirectory), TT_X(SymSetHomeDirectoryW), TT_X(SymSetParentWindow), TT_X(SymGetParentWindow),
     TT_X(SymSetScopeFromAddr), TT_X(SymSetScopeFromIndex), TT_X(SymSetScopeFromInlineContext),
     TT_X(SymSrvGetFileIndexInfo), TT_X(SymSrvGetFileIndexInfoW),
     TT_X(SymSrvGetFileIndexes), TT_X(SymSrvGetFileIndexesW),
     TT_X(ExtensionApiVersion), TT_X(WinDbgExtensionDllInit),
-    TT_X(StackWalk64), TT_X(StackWalkEx),
+    TT_X(StackWalk64), TT_X(StackWalkEx), TT_X(StackWalk2),
     TT_X(SymGetModuleInfo), TT_X(SymGetModuleInfoW), TT_X(SymGetSymFromName), TT_X(SymGetSymNext), TT_X(SymGetSymPrev),
     TT_X(SymGetTypeInfo), TT_X(SymGetTypeFromName), TT_X(SymGetSourceFileToken), TT_X(SymGetSourceFileTokenW),
     TT_X(DbgHelpCreateUserDump), TT_X(DbgHelpCreateUserDumpW),
@@ -6104,6 +6315,17 @@ TT_EXPORTS("dbghelp", dbghelp,
     TT_X(SymSrvIsStore), TT_X(SymSrvIsStoreW),
     TT_X(SymSrvStoreFile), TT_X(SymSrvStoreFileW),
     TT_X(SymSrvStoreSupplement), TT_X(SymSrvStoreSupplementW),
+    TT_X(GetSymLoadError), TT_X(SetSymLoadError),
+    TT_X(SymAllocDiaString), TT_X(SymFreeDiaString),
+    TT_X(SymGetDiaSession), TT_X(SymSetDiaSession), TT_X(SymGetDiaSource),
+    TT_X(SymSetServiceManager), TT_X(SymGetOmaps),
+    TT_X(SymGetSourceFileChecksum), TT_X(SymGetSourceFileChecksumW),
+    TT_X(SymGetSourceFileFromTokenByTokenName), TT_X(SymGetSourceFileFromTokenByTokenNameW),
+    TT_X(SymGetSourceFileTokenByTokenName), TT_X(SymGetSourceFileTokenByTokenNameW),
+    TT_X(SymRegisterGetSourcePathPartCallback), TT_X(SymRegisterSourceFileUrlListCallback),
+    TT_X(SetCheckUserInterruptShared), TT_X(RemoveInvalidModuleList), TT_X(ReportSymbolLoadSummary),
+    TT_X(RangeMapCreate), TT_X(RangeMapFree), TT_X(RangeMapAddPeImageSections),
+    TT_X(RangeMapRead), TT_X(RangeMapRemove), TT_X(RangeMapWrite),
     { "dbghelp", (void *)tt_wdbg_dbghelp },
     { "block", (void *)tt_wdbg_ext_cmd }, { "chksym", (void *)tt_wdbg_ext_cmd },
     { "dh", (void *)tt_wdbg_ext_cmd }, { "fptr", (void *)tt_wdbg_ext_cmd },
@@ -6113,6 +6335,9 @@ TT_EXPORTS("dbghelp", dbghelp,
     { "stack_force_ebp", (void *)tt_wdbg_ext_cmd }, { "stackdbg", (void *)tt_wdbg_ext_cmd },
     { "sym", (void *)tt_wdbg_ext_cmd }, { "symsrv", (void *)tt_wdbg_ext_cmd },
     { "vc7fpo", (void *)tt_wdbg_ext_cmd },
+    { "_EFN_DumpImage", (void *)tt_wdbg_ext_cmd }, { "inlinedbg", (void *)tt_wdbg_ext_cmd },
+    { "lmsourcesinfo", (void *)tt_wdbg_ext_cmd }, { "optdbgdump", (void *)tt_wdbg_ext_cmd },
+    { "optdbgdumpaddr", (void *)tt_wdbg_ext_cmd },
 #ifndef __x86_64__
     TT_X(SymGetLineFromAddr), TT_X(SymGetLineFromAddrW), TT_X(SymGetLineFromName), TT_X(SymGetLineNext), TT_X(SymGetLinePrev),
     TT_X(SymEnumerateModules), TT_X(SymEnumerateSymbols), TT_X(SymEnumerateSymbolsW),
@@ -6121,9 +6346,13 @@ TT_EXPORTS("dbghelp", dbghelp,
 #else
     { "SymGetLineFromAddr", (void *)tt_SymGetLineFromAddr64 },
     { "SymGetLineFromAddrW", (void *)tt_SymGetLineFromAddrW64 },
+    { "SymGetLineFromAddrEx", (void *)tt_SymGetLineFromAddr64 },
     { "SymGetLineFromName", (void *)tt_SymGetLineFromName64 },
+    { "SymGetLineFromNameEx", (void *)tt_SymGetLineFromName64 },
     { "SymGetLineNext", (void *)tt_SymGetLineNext64 },
+    { "SymGetLineNextEx", (void *)tt_SymGetLineNext64 },
     { "SymGetLinePrev", (void *)tt_SymGetLinePrev64 },
+    { "SymGetLinePrevEx", (void *)tt_SymGetLinePrev64 },
     { "SymEnumerateModules", (void *)tt_SymEnumerateModules64 },
     { "SymEnumerateSymbols", (void *)tt_SymEnumerateSymbols64 },
     { "SymEnumerateSymbolsW", (void *)tt_SymEnumerateSymbolsW64 },
