@@ -2648,6 +2648,14 @@ void job_attach_locked(job *j, tt_object *o)
         tt_object_release(o);
     }
 }
+bool job_active_limit_hit_locked(const job *aj)
+{
+    if (!(aj->limit_flags & 0x00000008u /* JOB_OBJECT_LIMIT_ACTIVE_PROCESS */)) return false;
+    DWORD act = aj->has_self ? 1u : 0u;
+    for (tt_object *m : aj->procs)
+        if (!__atomic_load_n(&m->u.process.exited, __ATOMIC_ACQUIRE)) act++;
+    return act >= aj->active_process_limit;
+}
 NTSTATUS job_assign(HANDLE jh, HANDLE ph, bool check_proc_access = true)
 {
     tt::Ref jr; job *j;
@@ -2667,12 +2675,7 @@ NTSTATUS job_assign(HANDLE jh, HANDLE ph, bool check_proc_access = true)
     if (ph != (HANDLE)(LONG_PTR)-1) tt_spawn_sync_obj(proc_ref.get());
     tt::ScopedLock l(job_lock);
     auto active_limit_hit = [](const std::vector<job *> &list) -> bool {
-        for (job *aj : list) {
-            if (!(aj->limit_flags & 0x00000008u /* JOB_OBJECT_LIMIT_ACTIVE_PROCESS */)) continue;
-            DWORD act = aj->has_self ? 1u : 0u;
-            for (tt_object *m : aj->procs) if (!m->u.process.exited) act++;
-            if (act >= aj->active_process_limit) return true;
-        }
+        for (job *aj : list) if (job_active_limit_hit_locked(aj)) return true;
         return false;
     };
     if (ph == (HANDLE)(LONG_PTR)-1 || tt_process_is_self(proc_ref.get())) {
@@ -2930,6 +2933,8 @@ static NTSTATUS spawn_assign_jobs(HANDLE hproc, const std::vector<HANDLE> &job_l
             if (breaking && (j->limit_flags & 0x0800u /* BREAKAWAY_OK */)) { keep--; continue; }
             break;
         }
+        for (size_t idx = 0; idx < keep; idx++)
+            if (job_active_limit_hit_locked(self_jobs[idx])) return (NTSTATUS)0xC0000044u /* STATUS_QUOTA_EXCEEDED */;
         for (size_t idx = 0; idx < keep; idx++)
             job_attach_locked(self_jobs[idx], o);
     }

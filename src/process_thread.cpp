@@ -180,7 +180,6 @@ static WINAPI BOOL tt_SetPriorityClass(HANDLE h, DWORD c)
         tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
         if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         if (!tt_process_access_ok(h, 0x200 /* PROCESS_SET_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-        if (c == 0x100000 || c == 0x200000) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         DWORD dc = decode_priority_class(c);
         if (!dc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* (background mode: the current process only) */
         if (dc == 0x100 && !tt_privilege_held(14)) dc = 0x80;

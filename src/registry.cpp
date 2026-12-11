@@ -3439,6 +3439,7 @@ void clear_key(Key *k);
 /* sub == nullptr without tree (NtDeleteKey): the key of the handle itself, whose rights decide */
 LONG delete_key(HANDLE h, const char16_t *sub, bool tree, DWORD sam = 0)
 {
+    if ((sam & (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) == (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock l(reg.lock);
     int view;
     Cr cr;
