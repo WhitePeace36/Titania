@@ -157,7 +157,7 @@ user32.DestroyIcon.null	OK	0x0	0x57a
 user32.DestroyCursor.bogus	OK	0x0	0x57a	
 win32u.NtUserGetAtomName.zero	OK	0x0	0x57	
 win32u.NtUserGetAtomName.0xC000	OK	0x0	0x6	
-win32u.NtUserGetAtomName.pinned_0xC017	OK	0x15	UNCHANGED	
+win32u.NtUserGetAtomName.pinned_0xC017	OK	0x15	UNCHANGED	s=AdditionalFGBoostProp
 win32u.NtUserGetAtomName.tiny_buf	OK	0x2	UNCHANGED	
 win32u.NtUserGetAtomName.zero_buf	OK	0x0	0x7a	
 gdi32.DeleteObject.null	OK	0x0	UNCHANGED	
@@ -192,10 +192,10 @@ ws2.socket.bad_af	OK	0xffffffff	0x273f	wsa=10047
 ws2.socket.bad_type	OK	0xffffffff	0x273c	wsa=10044
 ws2.closesocket.invalid	OK	0xffffffff	0x2736	wsa=10038
 ws2.send.invalid_sock	OK	0xffffffff	0x2736	wsa=10038
-ws2.send.not_connected	OK	0xffffffff	0x0	wsa=10057
-ws2.getpeername.not_connected	OK	0xffffffff	0x0	wsa=10057
-ws2.getsockopt.bad_optlen	OK	0xffffffff	0x0	wsa=10014
-ws2.setsockopt.bad_optname	OK	0xffffffff	0x0	wsa=10042
+ws2.send.not_connected	OK	0xffffffff	0x2749	wsa=10057
+ws2.getpeername.not_connected	OK	0xffffffff	0x2749	wsa=10057
+ws2.getsockopt.bad_optlen	OK	0xffffffff	0x271e	wsa=10014
+ws2.setsockopt.bad_optname	OK	0xffffffff	0x273a	wsa=10042
 winhttp.CloseHandle.null	OK	0x0	0x139f	
 winhttp.CloseHandle.bogus	OK	0x0	0x139f	
 winhttp.CrackUrl.bad_url	OK	0x0	0x2ee6	
@@ -335,3 +335,152 @@ oleaut32.VarBoolFromStr.bad	OK	0x80020005	0x0
 urlmon.CoInternetParseUrl.small_buf	OK	0x80004003	UNCHANGED	out=24
 urlmon.CoInternetParseUrl.null_out	OK	0x80070057	UNCHANGED	
 crypt32.CryptBinaryToStringW.small_buf	OK	0x0	0xea	
+ntdll.NtCreateSection.zero_pagefile	OK	0xc00000f2	UNCHANGED	
+ntdll.NtCreateSection.bad_prot	OK	0xc0000045	UNCHANGED	
+ntdll.NtCreateSection.bad_attrs	OK	0xc00000f4	UNCHANGED	
+ntdll.NtCreateSection.bad_file	OK	0xc0000008	UNCHANGED	
+ntdll.NtMapViewOfSection.bad_sec	OK	0xc0000008	UNCHANGED	
+ntdll.NtUnmapViewOfSection.null_base	OK	0xc0000019	UNCHANGED	
+ntdll.NtUnmapViewOfSection.bad_proc	OK	0xc0000008	UNCHANGED	
+ntdll.NtReleaseMutant.not_owned	OK	0xc0000046	UNCHANGED	
+ntdll.NtReleaseMutant.bad_handle	OK	0xc0000008	UNCHANGED	
+ntdll.NtCreateTimer.bad_type	OK	0xc00000f2	UNCHANGED	
+ntdll.NtQueryInformationFile.bad_handle	OK	0xc0000008	UNCHANGED	
+ntdll.NtQueryInformationFile.bad_class	OK	0xc0000003	UNCHANGED	
+ntdll.NtQueryInformationFile.small_buf	OK	0xc0000004	UNCHANGED	
+ntdll.NtQueryVolumeInformationFile.bad_handle	OK	0xc0000008	UNCHANGED	
+k32.CreateFileMappingW.bad_prot	OK	0x0	0x57	
+k32.CreateFileMappingW.pagefile_zero	OK	0x0	0x57	
+k32.MapViewOfFile.bad_handle	OK	0x0	0x6	
+k32.MapViewOfFile.unaligned_off	OK	0x0	0x46c	
+k32.UnmapViewOfFile.null	OK	0x0	0x1e7	
+k32.MoveFileExW.not_found	OK	0x0	0x2	
+k32.CopyFileW.not_found	OK	0x0	0x2	
+k32.CopyFileW.dest_exists_failif	OK	0x0	0x50	
+k32.SetFileAttributesW.not_found	OK	0x0	0x2	
+k32.SetFileAttributesW.empty	OK	0x0	0x3	
+k32.GetFileInformationByHandle.bad_handle	OK	0x0	0x6	
+k32.LockFile.bad_handle	OK	0x0	0x6	
+k32.UnlockFile.not_locked	OK	0x0	0x9e	
+k32.CreateNamedPipeW.bad_name	OK	0x0	0x7b	
+k32.CreateNamedPipeW.max0	OK	0x0	0x57	
+k32.PeekNamedPipe.bad_handle	OK	0x0	0x6	
+k32.GetNamedPipeInfo.bad_handle	OK	0x0	0x6	
+k32.GetLongPathNameW.not_found	OK	0x0	0x2	
+k32.GetShortPathNameW.not_found	OK	0x0	0x2	
+k32.SearchPathW.not_found	OK	0x0	0x2	
+k32.ExpandEnvironmentStringsW.small_buf	OK	0xb	UNCHANGED	
+k32.FileTimeToSystemTime.overflow	OK	0x0	0x57	
+k32.GetDateFormatEx.bad_locale	OK	0x0	0x57	
+k32.GetDateFormatEx.small_buf	OK	0x0	0x7a	
+k32.GetTimeFormatEx.bad_locale	OK	0x0	0x57	
+k32.LCMapStringEx.bad_locale	OK	0x0	0x57	
+k32.ResolveLocaleName.bad_locale	OK	0x1	UNCHANGED	
+k32.FlsGetValue.valid_clears_gle	OK	0x1	0x0	
+k32.FlsGetValue.invalid_idx	OK	0x0	0x57	
+k32.FlsFree.invalid_idx	OK	0x0	0x57	
+k32.FormatMessageW.from_string_ok	OK	0x5	UNCHANGED	
+k32.FormatMessageW.from_string_small	OK	0x0	0x7a	
+k32.CreateThreadpoolWork.null_cb	EXC	0xc000000d	-	
+k32.HeapDestroy.process_heap	OK	0x0	0x8	
+advapi.RegCreateKeyExW.bad_hkey	OK	0x6	UNCHANGED	
+advapi.RegSetValueExW.bad_hkey	OK	0x6	UNCHANGED	
+advapi.RegSetValueExW.readonly_key	OK	0x5	UNCHANGED	
+advapi.RegDeleteValueW.not_found	OK	0x2	UNCHANGED	
+advapi.RegQueryInfoKeyW.bad_hkey	OK	0x6	UNCHANGED	
+advapi.RegEnumValueW.bad_hkey	OK	0x6	UNCHANGED	
+advapi.RegEnumValueW.no_more_items	OK	0x103	UNCHANGED	
+advapi.OpenThreadToken.no_token	OK	0x0	0x3f0	
+advapi.AllocateAndInitializeSid.subauth9	OK	0x0	0x539	
+advapi.IsValidSid.bad_rev	OK	0x0	0x539	
+advapi.LookupPrivilegeValueW.unknown	OK	0x0	0x521	
+advapi.CryptAcquireContextW.bad_provtype	OK	0x0	0x80090014	
+advapi.CryptAcquireContextW.verify_and_new	OK	0x1	0x0	
+advapi.CryptReleaseContext.null	OK	0x0	0x57	
+advapi.CryptCreateHash.bad_algid	OK	0x0	0x80090008	
+bcrypt.CreateHash.null_alg	OK	0xc0000008	UNCHANGED	
+bcrypt.DestroyHash.null	OK	0xc000000d	UNCHANGED	
+bcrypt.FinishHash.small_buf	OK	0xc000000d	UNCHANGED	
+bcrypt.CreateHash.bad_flags	OK	0xc000000d	UNCHANGED	
+crypt32.CertCreateCertificateContext.bad_der	OK	0x0	0x8009310b	
+crypt32.CertFreeCertificateContext.null	OK	0x1	UNCHANGED	
+user32.SetParent.bogus	OK	0x0	0x578	
+user32.GetDlgItem.bogus	OK	0x0	0x578	
+user32.SetTimer.bogus	OK	0x0	0x578	
+user32.KillTimer.bogus	OK	0x0	0x578	
+user32.GetClassInfoExW.missing	OK	0x0	0x583	
+user32.ClientToScreen.bogus	OK	0x0	0x578	
+user32.ScreenToClient.bogus	OK	0x0	0x578	
+user32.SetWindowPos.bogus	OK	0x0	0x578	
+user32.GetWindowPlacement.bogus	OK	0x0	0x578	
+user32.GetPropW.bogus	OK	0x0	0x578	
+user32.RemovePropW.bogus	OK	0x0	0x2	
+user32.OpenClipboard.bogus	OK	0x0	0x578	
+user32.EmptyClipboard.not_open	OK	0x0	0x58a	
+user32.CloseClipboard.not_open	OK	0x0	0x58a	
+user32.GetClipboardData.not_open	OK	0x0	0x58a	
+gdi32.GetPixel.null_dc	OK	0xffffffff	UNCHANGED	
+gdi32.SetPixel.null_dc	OK	0xffffffff	0x6	
+gdi32.BitBlt.null_dc	OK	0x0	0x6	
+gdi32.CreateCompatibleBitmap.null_dc	OK	0x0	UNCHANGED	
+gdi32.CreateCompatibleBitmap.neg_w	OK	0x0	0x57	
+gdi32.GetObjectType.null	OK	0x0	0x6	
+gdi32.GetObjectType.bogus	OK	0x0	UNCHANGED	
+gdi32.GetCurrentObject.bad_type	OK	0x0	0x57	
+gdi32.OffsetRgn.null	OK	0x0	UNCHANGED	
+gdi32.PtInRegion.null	OK	0x0	0x6	
+gdi32.EqualRgn.null	OK	0x0	UNCHANGED	
+gdi32.CreateDIBSection.null_bmi	OK	0x0	UNCHANGED	
+gdiplus.CreateBitmapFromScan0.neg_w	OK	0x2	UNCHANGED	
+gdiplus.CreateBitmapFromScan0.null_out	OK	0x2	UNCHANGED	
+gdiplus.DeleteGraphics.null	OK	0x2	UNCHANGED	
+gdiplus.CreateSolidFill.null_out	OK	0x2	UNCHANGED	
+comctl32.ImageList_Create.zero_dims	OK	0x0	UNCHANGED	
+comctl32.ImageList_Create.neg_dims	OK	0x0	UNCHANGED	
+comctl32.ImageList_GetImageCount.null	OK	0x0	UNCHANGED	
+comctl32.ImageList_Destroy.null	OK	0x0	UNCHANGED	
+comctl32.InitCommonControlsEx.bad_size	OK	0x0	UNCHANGED	
+ole32.CoGetClassObject.unknown	OK	0x80040154	0x36b7	
+ole32.CoGetClassObject.null_ppv	OK	0x80070057	UNCHANGED	
+ole32.CoCreateGuid.null	OK	0x80070057	UNCHANGED	
+ole32.StringFromGUID2.small_buf	OK	0x0	UNCHANGED	
+ole32.IIDFromString.bad	OK	0x80070057	UNCHANGED	
+ole32.IIDFromString.null_str	OK	0x0	UNCHANGED	
+ole32.ProgIDFromCLSID.unknown	OK	0x80040154	0x36b7	
+ole32.CLSIDFromProgID.unknown	OK	0x800401f3	0x36b7	
+ole32.CLSIDFromProgID.null	OK	0x80070057	UNCHANGED	
+oleaut32.SysStringLen.null	OK	0x0	UNCHANGED	
+oleaut32.SysStringByteLen.null	OK	0x0	UNCHANGED	
+oleaut32.VariantCopy.bad_vt	OK	0x80020008	UNCHANGED	
+oleaut32.SafeArrayAccessData.null	OK	0x80070057	UNCHANGED	
+oleaut32.SafeArrayGetLBound.null	OK	0x80070057	UNCHANGED	
+oleaut32.VarI1FromI4.overflow	OK	0x8002000a	UNCHANGED	
+oleaut32.VarUI1FromI4.negative	OK	0x8002000a	UNCHANGED	
+oleaut32.VarI2FromI4.overflow	OK	0x8002000a	UNCHANGED	
+oleaut32.VarDecFromStr.bad	OK	0x80020005	0x0	
+oleaut32.VarCyFromStr.bad	OK	0x80020005	0x0	
+shell32.SHGetKnownFolderPath.unknown	OK	0x80070002	0x0	
+shell32.SHGetKnownFolderPath.null_out	EXC	0xc0000005	-	
+shlwapi.UrlCombineW.small_buf	OK	0x80004003	UNCHANGED	
+shlwapi.StrToIntExW.non_digit	OK	0x0	UNCHANGED	
+shlwapi.StrToIntExW.empty	OK	0x0	UNCHANGED	
+msi.MsiQueryProductStateW.unknown	OK	0xffffffff	0x0	
+msi.MsiQueryProductStateW.bad_guid	OK	0xfffffffe	UNCHANGED	
+msi.MsiEnumProductsW.huge_idx	OK	0x57	UNCHANGED	
+msi.MsiDatabaseOpenViewW.bad_db	OK	0x6	UNCHANGED	
+dbghelp.UnDecorateSymbolName.null_out	OK	0x0	0x57	
+dnsapi.DnsValidateName_W.empty	OK	0x7b	0x57	
+dnsapi.DnsValidateName_W.valid	OK	0x0	UNCHANGED	
+dnsapi.DnsValidateName_W.bad_space	OK	0x2558	UNCHANGED	
+ws2.select.all_null	OK	0xffffffff	0x2726	wsa=10022
+ws2.listen.unbound	OK	0xffffffff	0x2726	wsa=10022
+ws2.shutdown.not_connected	OK	0xffffffff	0x2749	wsa=10057
+ws2.InetPtonW.bad_af	OK	0xffffffff	0x273f	wsa=10047
+ws2.InetPtonW.bad_addr	OK	0x0	0x2726	wsa=10022
+ws2.InetPtonW.valid_v4	OK	0x1	UNCHANGED	
+ucrtbase.memcpy_s.small_dst	OK	0x22	UNCHANGED	
+ucrtbase.memcpy_s.null_src	OK	0x16	UNCHANGED	
+ucrtbase.strcpy_s.small_dst	OK	0x22	UNCHANGED	
+ucrtbase.strcpy_s.null_src	OK	0x16	UNCHANGED	
+ucrtbase._gmtime64_s.negative	OK	0x0	UNCHANGED	
+ucrtbase._gmtime64_s.huge	OK	0x16	UNCHANGED	
