@@ -8550,30 +8550,11 @@ struct IMFTransform_ : IUnknown {
 };
 
 TT_GUID(IID_IPropertyStore_, 0x886D8EEB, 0x8CF2, 0x4446, 0x8D, 0x02, 0xCD, 0xBA, 0x1D, 0xBD, 0xCF, 0x99);
-struct PROPERTYKEY_ {
-    GUID fmtid;
-    DWORD pid;
-};
-static_assert(sizeof(PROPERTYKEY_) == 20, "PROPERTYKEY layout");
-struct PROPVARIANT_ {
-    WORD vt;
-    WORD wReserved1;
-    WORD wReserved2;
-    WORD wReserved3;
-    union {
-        int64_t i64;
-        uint64_t u64;
-        double d;
-        void *p;
-        BYTE raw[TT_64 ? 16 : 8];
-    };
-};
-static_assert(sizeof(PROPVARIANT_) == (TT_64 ? 24 : 16), "PROPVARIANT layout");
 struct IPropertyStore_ : IUnknown {
     virtual HRESULT WINAPI GetCount(DWORD *cProps) = 0;
-    virtual HRESULT WINAPI GetAt(DWORD iProp, PROPERTYKEY_ *pkey) = 0;
-    virtual HRESULT WINAPI GetValue(const PROPERTYKEY_ *key, PROPVARIANT_ *pv) = 0;
-    virtual HRESULT WINAPI SetValue(const PROPERTYKEY_ *key, const PROPVARIANT_ *pv) = 0;
+    virtual HRESULT WINAPI GetAt(DWORD iProp, PROPERTYKEY *pkey) = 0;
+    virtual HRESULT WINAPI GetValue(const PROPERTYKEY *key, PROPVARIANT *pv) = 0;
+    virtual HRESULT WINAPI SetValue(const PROPERTYKEY *key, const PROPVARIANT *pv) = 0;
     virtual HRESULT WINAPI Commit() = 0;
 };
 
@@ -8587,9 +8568,13 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
         DMO_MEDIA_TYPE_ mt{};
         std::vector<uint8_t> fmt;
     };
+    struct PropHolder {
+        PROPVARIANT val{};
+        ~PropHolder() { clear_pv(&val); }
+    };
     struct StoredProp {
-        PROPERTYKEY_ key{};
-        PROPVARIANT_ val{};
+        PROPERTYKEY key{};
+        std::shared_ptr<PropHolder> val;
     };
     std::vector<StoredType> in_types_;
     std::vector<StoredType> out_types_;
@@ -8603,16 +8588,16 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
     DWORD queued_flags_ = 0;
     bool has_queued_ = false;
 
-    static void clear_pv(PROPVARIANT_ *pv)
+    static void clear_pv(PROPVARIANT *pv)
     {
-        using fn_t = HRESULT (WINAPI *)(PROPVARIANT_ *);
+        using fn_t = HRESULT (WINAPI *)(PROPVARIANT *);
         auto fn = lookup_fn<fn_t>("ole32", "PropVariantClear");
         if (fn) { fn(pv); return; }
         memset(pv, 0, sizeof(*pv));
     }
-    static HRESULT copy_pv(PROPVARIANT_ *dst, const PROPVARIANT_ *src)
+    static HRESULT copy_pv(PROPVARIANT *dst, const PROPVARIANT *src)
     {
-        using fn_t = HRESULT (WINAPI *)(PROPVARIANT_ *, const PROPVARIANT_ *);
+        using fn_t = HRESULT (WINAPI *)(PROPVARIANT *, const PROPVARIANT *);
         auto fn = lookup_fn<fn_t>("ole32", "PropVariantCopy");
         if (fn) return fn(dst, src);
         *dst = *src;
@@ -8802,59 +8787,54 @@ class GenericDmoMftObj final : public tt::Com<GenericDmoMftObj, IMediaObject_> {
             pthread_mutex_unlock(&p_->mu_);
             return S_OK;
         }
-        HRESULT WINAPI GetAt(DWORD iProp, PROPERTYKEY_ *pkey) override
+        HRESULT WINAPI GetAt(DWORD iProp, PROPERTYKEY *pkey) override
         {
-            if (!pkey || !tt_mem_writable(pkey, sizeof(PROPERTYKEY_))) return E_POINTER;
+            if (!pkey || !tt_mem_writable(pkey, sizeof(PROPERTYKEY))) return E_POINTER;
             pthread_mutex_lock(&p_->mu_);
             if (iProp >= p_->props_.size()) { pthread_mutex_unlock(&p_->mu_); return E_INVALIDARG; }
             *pkey = p_->props_[iProp].key;
             pthread_mutex_unlock(&p_->mu_);
             return S_OK;
         }
-        HRESULT WINAPI GetValue(const PROPERTYKEY_ *key, PROPVARIANT_ *pv) override
+        HRESULT WINAPI GetValue(const PROPERTYKEY *key, PROPVARIANT *pv) override
         {
-            if (!key || !tt_mem_readable(key, sizeof(PROPERTYKEY_)) || !pv || !tt_mem_writable(pv, sizeof(PROPVARIANT_)))
+            if (!key || !tt_mem_readable(key, sizeof(PROPERTYKEY)) || !pv || !tt_mem_writable(pv, sizeof(PROPVARIANT)))
                 return E_POINTER;
             memset(pv, 0, sizeof(*pv));
+            std::shared_ptr<PropHolder> snap;
             pthread_mutex_lock(&p_->mu_);
             for (const auto &e : p_->props_) {
-                if (e.key.pid == key->pid && e.key.fmtid == key->fmtid) {
-                    HRESULT hr = copy_pv(pv, &e.val);
-                    pthread_mutex_unlock(&p_->mu_);
-                    return hr;
-                }
-            }
-            pthread_mutex_unlock(&p_->mu_);
-            return S_OK;
-        }
-        HRESULT WINAPI SetValue(const PROPERTYKEY_ *key, const PROPVARIANT_ *pv) override
-        {
-            if (!key || !tt_mem_readable(key, sizeof(PROPERTYKEY_)) || !pv || !tt_mem_readable(pv, sizeof(PROPVARIANT_)))
-                return E_POINTER;
-            PROPVARIANT_ copy{};
-            HRESULT hr = copy_pv(&copy, pv);
-            if (hr < 0) return hr;
-            PROPVARIANT_ old{};
-            bool had_old = false;
-            pthread_mutex_lock(&p_->mu_);
-            for (auto &e : p_->props_) {
-                if (e.key.pid == key->pid && e.key.fmtid == key->fmtid) {
-                    old = e.val;
-                    e.val = copy;
-                    had_old = true;
+                if (e.key == *key) {
+                    snap = e.val;
                     break;
                 }
             }
-            if (!had_old) {
-                if (p_->props_.size() >= 1024) {
-                    pthread_mutex_unlock(&p_->mu_);
-                    clear_pv(&copy);
-                    return E_OUTOFMEMORY;
-                }
-                p_->props_.push_back({ *key, copy });
-            }
             pthread_mutex_unlock(&p_->mu_);
-            if (had_old) clear_pv(&old);
+            return snap ? copy_pv(pv, &snap->val) : S_OK;
+        }
+        HRESULT WINAPI SetValue(const PROPERTYKEY *key, const PROPVARIANT *pv) override
+        {
+            if (!key || !tt_mem_readable(key, sizeof(PROPERTYKEY)) || !pv || !tt_mem_readable(pv, sizeof(PROPVARIANT)))
+                return E_POINTER;
+            auto holder = std::make_shared<PropHolder>();
+            HRESULT hr = copy_pv(&holder->val, pv);
+            if (hr < 0) return hr;
+            std::shared_ptr<PropHolder> old;
+            pthread_mutex_lock(&p_->mu_);
+            for (auto &e : p_->props_) {
+                if (e.key == *key) {
+                    old = std::move(e.val);
+                    e.val = std::move(holder);
+                    pthread_mutex_unlock(&p_->mu_);
+                    return S_OK;
+                }
+            }
+            if (p_->props_.size() >= 1024) {
+                pthread_mutex_unlock(&p_->mu_);
+                return E_OUTOFMEMORY;
+            }
+            p_->props_.push_back({ *key, std::move(holder) });
+            pthread_mutex_unlock(&p_->mu_);
             return S_OK;
         }
         HRESULT WINAPI Commit() override { return S_OK; }
@@ -8868,7 +8848,7 @@ public:
           mft_in_types_(nin), mft_out_types_(nout) {}
     ~GenericDmoMftObj()
     {
-        for (auto &e : props_) clear_pv(&e.val);
+        props_.clear();
         pthread_mutex_destroy(&mu_);
     }
 

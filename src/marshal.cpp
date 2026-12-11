@@ -1141,7 +1141,7 @@ bool is_ole32_std_iid(const GUID &g) { return ole32_std_iid_vtbl(g) != nullptr; 
 
 static std::shared_ptr<tt::IUnknown> wrap_com_owned(tt::IUnknown *u)
 {
-    return std::shared_ptr<tt::IUnknown>(u, [](tt::IUnknown *p) { if (p) p->Release(); });
+    return u ? std::shared_ptr<tt::IUnknown>(u, safe_release) : std::shared_ptr<tt::IUnknown>();
 }
 
 class Ole32StubBuffer final : public IRpcStubBuffer_m {
@@ -1196,7 +1196,7 @@ public:
     {
         auto *msg = (RPCOLEMESSAGE_ *)pmsg;
         if (!msg || !pchan) return E_INVALIDARG;
-        if (iid_ == IID_IPersist_m && msg->ProcNum == 3) {
+        if (iid_ == IID_IPersist_m && (msg->ProcNum & ~0x8000u) == 3) {
             std::shared_ptr<tt::IUnknown> srv = snap_server();
             if (!srv) return (HRESULT)0x8000FFFF;
             GUID clsid = {};
@@ -1207,9 +1207,13 @@ public:
             if (hr < 0 || !ch) return hr < 0 ? hr : E_NOINTERFACE;
             msg->BufferLength = sizeof(GUID) + sizeof(HRESULT);
             hr = ch->GetBuffer(msg, iid_);
-            if (hr >= 0 && msg->Buffer) {
-                memcpy(msg->Buffer, &clsid, sizeof(GUID));
-                memcpy((BYTE *)msg->Buffer + sizeof(GUID), &mhr, sizeof(HRESULT));
+            if (hr >= 0) {
+                if (msg->Buffer && msg->BufferLength >= sizeof(GUID) + sizeof(HRESULT)) {
+                    memcpy(msg->Buffer, &clsid, sizeof(GUID));
+                    memcpy((BYTE *)msg->Buffer + sizeof(GUID), &mhr, sizeof(HRESULT));
+                } else {
+                    hr = E_OUTOFMEMORY;
+                }
             }
             ch->Release();
             return hr;
@@ -1324,7 +1328,8 @@ WINAPI HRESULT proxy_persist_get_class_id(Ole32ProxyIface *This, GUID *clsid)
     if (hr >= 0) {
         ULONG status = 0;
         hr = ch->SendReceive(&msg, &status);
-        if (hr >= 0) {
+        bool sent = (hr >= 0);
+        if (sent) {
             if (msg.Buffer && msg.BufferLength >= sizeof(GUID) + sizeof(HRESULT)) {
                 memcpy(clsid, msg.Buffer, sizeof(GUID));
                 HRESULT mhr = S_OK;
@@ -1334,7 +1339,7 @@ WINAPI HRESULT proxy_persist_get_class_id(Ole32ProxyIface *This, GUID *clsid)
                 hr = (HRESULT)0x800706F7 /* HRESULT_FROM_WIN32(RPC_X_BAD_STUB_DATA) */;
             }
         }
-        ch->FreeBuffer(&msg);
+        if (sent && msg.Buffer) ch->FreeBuffer(&msg);
     }
     ch->Release();
     return hr;

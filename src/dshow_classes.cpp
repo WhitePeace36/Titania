@@ -10232,7 +10232,7 @@ public:
     ULONG WINAPI AddRef() override;
     ULONG WINAPI Release() override;
     HRESULT WINAPI GetCurrentDomain(DWORD *d) override { if (!d || !tt_mem_writable(d, sizeof(*d))) return E_POINTER; *d = 1; return S_OK; }
-    HRESULT WINAPI GetCurrentLocation(void *p) override { if (!p || !tt_mem_writable(p, 16)) return E_POINTER; memset(p, 0, 16); return S_OK; }
+    HRESULT WINAPI GetCurrentLocation(void *p) override { if (!p || !tt_mem_writable(p, sizeof(ULONG) * 3)) return E_POINTER; memset(p, 0, sizeof(ULONG) * 3); return S_OK; }
     HRESULT WINAPI GetTotalTitleTime(ULONG *t) override { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; *t = 0; return VFW_E_DVD_INVALIDDOMAIN_; }
     HRESULT WINAPI GetCurrentButton(ULONG *a, ULONG *b) override { if (!a || !b || !tt_mem_writable(a, sizeof(*a)) || !tt_mem_writable(b, sizeof(*b))) return E_POINTER; *a = 0; *b = 0; return S_OK; }
     HRESULT WINAPI GetCurrentAngle(ULONG *a, ULONG *b) override { if (!a || !b || !tt_mem_writable(a, sizeof(*a)) || !tt_mem_writable(b, sizeof(*b))) return E_POINTER; *a = 1; *b = 1; return S_OK; }
