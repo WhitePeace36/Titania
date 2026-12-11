@@ -453,6 +453,8 @@ ustr squash_guid(const ustr &guid);              /* {12345678-...} -> packed for
 ustr unsquash_guid(const ustr &packed);
 bool valid_guid(const ustr &g);
 void register_product(Package *p);
+void publish_features(Package *p);
+void publish_product(Package *p);
 void unregister_product(Package *p);
 bool product_registered(const ustr &code, bool *machine = nullptr);
 ustr product_local_package(const ustr &code);

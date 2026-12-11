@@ -378,7 +378,12 @@ struct Formatter {
         bool digits = true;
         for (char16_t c : k) if (c < u'0' || c > u'9') digits = false;
         ustr v;
-        if (digits && rec) { int n = 0; stoi_strict(k, n); v = rec->str((UINT)n); }
+        if (digits && rec) {
+            int n = 0; stoi_strict(k, n);
+            v = rec->str((UINT)n);
+            if (p && !v.empty() && (v.find(u'[') != ustr::npos || v.find(u'{') != ustr::npos))
+                v = p->format(v);
+        }
         else if (!p) v = digits ? ustr() : u"[" + k + u"]";
         else if (k[0] == u'%') v = env(k.substr(1));
         else if (k[0] == u'#' || k[0] == u'!') {
@@ -608,7 +613,23 @@ void Package::resolve_dirs()
         if (!root) res(d.parent);
         ustr src_parent, tgt_parent;
         if (!root) { tgt_parent = dirs[d.parent].target; src_parent = dirs[d.parent].source; }
-        else { src_parent = with_bs(prop(u"SourceDir")); if (src_parent.empty()) src_parent = with_bs(prop(u"SOURCEDIR")); }
+        else {
+            src_parent = with_bs(prop(u"SourceDir"));
+            if (src_parent.empty()) src_parent = with_bs(prop(u"SOURCEDIR"));
+            if (src_parent.empty()) {
+                ustr bp = !package_path.empty() ? package_path : (db ? db->path : ustr());
+                if (!bp.empty()) {
+                    ustr fp = full_path(bp);
+                    size_t sl = fp.find_last_of(u'\\');
+                    if (sl != ustr::npos) src_parent = fp.substr(0, sl + 1);
+                }
+                if (src_parent.empty()) {
+                    WCHAR cwd[1024];
+                    DWORD n = k32<DWORD (WINAPI *)(DWORD, WCHAR *)>("GetCurrentDirectoryW")(1024, cwd);
+                    if (n && n < 1024) src_parent = with_bs(wz(cwd));
+                }
+            }
+        }
         if (pv != props.end() && !pv->second.empty() && dir_set[id]) d.target = with_bs(pv->second);
         else if (root) d.target = with_bs(id == u"TARGETDIR" ? (prop(u"ROOTDRIVE").empty() ? ustr(u"C:\\") : prop(u"ROOTDRIVE")) : prop(id));
         else if (d.target_name == u"." || d.target_name.empty()) d.target = tgt_parent;
@@ -744,7 +765,8 @@ UINT Package::costing()
         c.installed = IS_ABSENT;
         if (installed && !c.id.empty()) {
             ustr reg_path;
-            c.installed = component_registered_state(c.id, pc, &reg_path) == IS_LOCAL ? IS_LOCAL : IS_ABSENT;
+            int cs = component_registered_state(c.id, pc, &reg_path);
+            c.installed = (cs == IS_LOCAL || cs == IS_SOURCE) ? cs : IS_ABSENT;
             if (c.installed == IS_LOCAL && !reg_path.empty() && !c.dir.empty() && dirs.count(c.dir) && !dir_set[c.dir] &&
                 reg_path.size() >= 3 && reg_path[1] == u':' && reg_path[2] == u'\\') {
                 ustr reg_dir = reg_path;
@@ -2502,7 +2524,7 @@ static UINT act_find_related(Package *p)
             bool mach;
             if (!product_registered(pc, &mach)) continue;
             ustr sq = squash_guid(pc);
-            if (reg_get_str(reg_root(mach ? 2 : 1), (mach ? ustr(u"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData\\S-1-5-18\\Products\\") : u"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData\\" + user_sid() + u"\\Products\\") + sq + u"\\InstallProperties", u"DisplayVersion", ver)) v = version_dword(ver);
+            if (reg_get_str(reg_root(2), (mach ? ustr(u"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData\\S-1-5-18\\Products\\") : u"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData\\" + user_sid() + u"\\Products\\") + sq + u"\\InstallProperties", u"DisplayVersion", ver)) v = version_dword(ver);
             if (have_min && (attrs & 0x100 ? v < vmin : v <= vmin)) continue;
             if (have_max && (attrs & 0x200 ? v > vmax : v >= vmax)) continue;
             ustr prop = r->str(6);
@@ -2824,10 +2846,11 @@ static UINT act_process_components(Package *p)
     for (auto &kv : p->comps) {
         const Comp c = kv.second;
         if (c.id.empty()) continue;
-        if (c.action == IS_LOCAL) {
+        if (c.action == IS_LOCAL || c.action == IS_SOURCE) {
             ustr kp;
             auto fi = p->file_index.find(c.keypath);
-            if (fi != p->file_index.end()) kp = p->files[fi->second].target;
+            if (c.action == IS_SOURCE) kp = u"00\\" + (fi != p->file_index.end() ? p->files[fi->second].name : p->source_path(c.dir));
+            else if (fi != p->file_index.end()) kp = p->files[fi->second].target;
             else if (c.attrs & 4) kp = u"02:\\" + c.keypath;   /* registry key path (simplified) */
             else kp = p->target_path(c.dir);
             schedule(p, [p, c, kp]() { register_component(p, c, kp, true); return (UINT)ERROR_SUCCESS; });
@@ -2857,6 +2880,16 @@ static UINT act_register_product(Package *p)
     schedule(p, [p]() { register_product(p); return (UINT)ERROR_SUCCESS; });
     return ERROR_SUCCESS;
 }
+static UINT act_publish_features(Package *p)
+{
+    if (!all_features_gone(p)) schedule(p, [p]() { publish_features(p); return (UINT)ERROR_SUCCESS; });
+    return ERROR_SUCCESS;
+}
+static UINT act_publish_product(Package *p)
+{
+    if (!all_features_gone(p)) schedule(p, [p]() { publish_product(p); return (UINT)ERROR_SUCCESS; });
+    return ERROR_SUCCESS;
+}
 
 /* ------------------------------------------------------------------ actions */
 
@@ -2866,7 +2899,7 @@ UINT Package::do_action(const ustr &a)
     MachineWrites machine_(per_machine());
     static const char *const nothing[] = {
         "FileCost", "InstallValidate", "ValidateProductID", "AllocateRegistrySpace", "ResolveSource", "ExecuteAction", "IsolateComponents",
-        "MigrateFeatureStates", "RegisterUser", "PublishFeatures", "UnpublishFeatures", "PublishProduct", "UnpublishProduct", "CCPSearch", "RMCCPSearch",
+        "MigrateFeatureStates", "RegisterUser", "UnpublishFeatures", "UnpublishProduct", "CCPSearch", "RMCCPSearch",
         "InstallSFPCatalogFile", "BindImage", "PublishComponents", "UnpublishComponents", "DisableRollback",
         "InstallAdminPackage", "SetODBCFolders", "InstallODBC", "RemoveODBC",
         "MsiConfigureServices", "RegisterComPlus", "UnregisterComPlus", "RegisterClassInfo", "UnregisterClassInfo", "RegisterProgIdInfo", "UnregisterProgIdInfo",
@@ -2961,6 +2994,8 @@ UINT Package::do_action(const ustr &a)
     if (a == u"CreateShortcuts") return act_shortcuts(this, false);
     if (a == u"RemoveShortcuts") return act_shortcuts(this, true);
     if (a == u"RegisterProduct") return act_register_product(this);
+    if (a == u"PublishFeatures") return act_publish_features(this);
+    if (a == u"PublishProduct") return act_publish_product(this);
     if (a == u"RemoveExistingProducts") return act_remove_existing(this);
     if (a == u"ScheduleReboot") { if (!reboot) reboot = 1; return ERROR_SUCCESS; }
     if (a == u"ForceReboot") { reboot = 2; return ERROR_SUCCESS; }
@@ -3143,13 +3178,13 @@ UINT package_create(Database *db, const ustr &path, const ustr &cmdline, Ptr<Pac
     bool mach;
     if (!pc.empty() && product_registered(pc, &mach)) {
         ustr date;
-        if (!reg_get_str(reg_root(mach ? 2 : 1), (mach ? ustr(u"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData\\S-1-5-18\\Products\\") : u"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData\\" + user_sid() + u"\\Products\\") + squash_guid(pc) + u"\\InstallProperties", u"InstallDate", date) || date.empty()) date = u"1";
+        if (!reg_get_str(reg_root(2), (mach ? ustr(u"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData\\S-1-5-18\\Products\\") : u"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData\\" + user_sid() + u"\\Products\\") + squash_guid(pc) + u"\\InstallProperties", u"InstallDate", date) || date.empty()) date = u"1";
         p->props[u"Installed"] = date;
         p->props[u"ProductState"] = u"5";
         /* maintenance from the cached package: the files come from where the product was installed from */
         ustr local = product_local_package(pc), src;
         if (!local.empty() && ieq(full_path(local), p->package_path) &&
-            reg_get_str(reg_root(mach ? 2 : 1), (mach ? ustr(u"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData\\S-1-5-18\\Products\\") : u"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData\\" + user_sid() + u"\\Products\\") + squash_guid(pc) + u"\\InstallProperties", u"InstallSource", src) && !src.empty()) {
+            reg_get_str(reg_root(2), (mach ? ustr(u"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData\\S-1-5-18\\Products\\") : u"Software\\Microsoft\\Windows\\CurrentVersion\\Installer\\UserData\\" + user_sid() + u"\\Products\\") + squash_guid(pc) + u"\\InstallProperties", u"InstallSource", src) && !src.empty()) {
             p->props[u"SourceDir"] = with_bs(src); p->props[u"SOURCEDIR"] = with_bs(src);
         }
         /* maintenance runs in the context the product is registered in, whatever the package's ALLUSERS says
@@ -3434,7 +3469,12 @@ static UINT get_target(DWORD h, const ustr &dir, ustr &v, bool source)
     if (DWORD rh = remote_of(h, O_PACKAGE)) return r_get_target(rh, dir, v, source);
     Ptr<Package> p = pkg(h);
     if (!p) return ERROR_INVALID_HANDLE;
-    if (!p->cost_initialized || !p->dirs.count(dir)) return E_DIRECTORY;
+    if (!p->cost_initialized) return E_DIRECTORY;
+    if (source && dir == u"SourceDir" && !p->dirs.count(dir) && p->dirs.count(u"TARGETDIR")) {
+        v = p->source_path(u"TARGETDIR");
+        return ERROR_SUCCESS;
+    }
+    if (!p->dirs.count(dir)) return E_DIRECTORY;
     v = source ? p->source_path(dir) : p->target_path(dir);
     return ERROR_SUCCESS;
 }

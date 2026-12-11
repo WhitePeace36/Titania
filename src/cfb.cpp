@@ -1282,7 +1282,7 @@ HRESULT copy_element(Tree *src, uint32_t from, Tree *dst, uint32_t to, const std
             dst->info(d, di);
             if (di.type != ci.type) { if ((hr = dst->destroy(d)) < 0) return hr; if ((hr = dst->create(to, ci.name, ci.type, &d)) < 0) return hr; }
         } else if ((hr = dst->create(to, ci.name, ci.type, &d)) < 0) return hr;
-        if ((hr = copy_element(src, c, dst, d, nullptr, false, false, depth + 1)) < 0) return hr;
+        if ((hr = copy_element(src, c, dst, d, nullptr, skip_storages, skip_streams, depth + 1)) < 0) return hr;
     }
     return S_OK;
 }

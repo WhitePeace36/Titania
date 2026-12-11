@@ -999,6 +999,8 @@ PropStg *new_set(IStream *stm, IStorage *holder, const GUID &fmtid, const GUID *
     PropStg *p = new PropStg(stm, holder, fmtid, flags, mode);
     if (clsid) p->clsid = *clsid;
     p->cp = (flags & PROPSETFLAG_ANSI) ? acp() : CP_UNICODE;
+    p->have_locale = true;
+    p->locale = 0x0409;   /* Windows writes PID_LOCALE on newly created property sets */
     if (keep_others) {
         /* the user-defined section next to an existing document summary section */
         PropStg probe(stm, nullptr, fmtid, 0, STGM_READ);
@@ -1058,7 +1060,7 @@ public:
         if (!pfmtid) return E_INVALIDARG;   /* Windows; bug: a fault */
         const GUID &fmtid = *pfmtid;
         if (flags & ~(PROPSETFLAG_NONSIMPLE | PROPSETFLAG_ANSI | PROPSETFLAG_UNBUFFERED | PROPSETFLAG_CASE_SENSITIVE)) return cfb::STG_E_INVALIDFLAG;
-        if ((mode & 0x70) != STGM_SHARE_EXCLUSIVE || (mode & 3) == STGM_READ || (mode & ~(0x73u | STGM_CREATE | STGM_TRANSACTED | STGM_DIRECT)))
+        if ((mode & 0x70) != STGM_SHARE_EXCLUSIVE || (mode & 3) != STGM_READWRITE || (mode & ~(0x73u | STGM_CREATE | STGM_TRANSACTED | STGM_DIRECT)))
             return cfb::STG_E_INVALIDFLAG;
         if (fmtid == FMTID_UserDefinedProperties_ && (flags & PROPSETFLAG_NONSIMPLE)) return cfb::STG_E_INVALIDPARAMETER;
         ustr name = fmtid_name(fmtid);

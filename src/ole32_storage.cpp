@@ -125,15 +125,24 @@ struct FileBacking final : cfb::Backing {
         }
         DWORD acc = mode & 3u;
         DWORD sh = mode & 0x70u;
+        if (mode & 0x00200000u /* STGM_NOSNAPSHOT */) {
+            if (sh == 0x30 /* DENY_READ */) sh = 0x10 /* EXCLUSIVE */;
+            else if (sh != 0x10 /* EXCLUSIVE */) sh = 0x20 /* DENY_WRITE */;
+        }
         bool want_read  = (acc == 0 || acc == 2);
         bool want_write = (acc == 1 || acc == 2);
         bool deny_read  = (sh == 0x10 /* EXCLUSIVE */ || sh == 0x30 /* DENY_READ */);
-        bool deny_write = (sh == 0x10 /* EXCLUSIVE */ || sh == 0x20 /* DENY_WRITE */ || (mode & 0x00200000u /* STGM_NOSNAPSHOT */));
+        bool deny_write = (sh == 0x10 /* EXCLUSIVE */ || sh == 0x20 /* DENY_WRITE */);
         if ((want_read  && !region_free(L_DENY_READ,  L_SLOTS)) ||
             (want_write && !region_free(L_DENY_WRITE, L_SLOTS)) ||
             (deny_read  && !region_free(L_READ,       L_SLOTS)) ||
             (deny_write && !region_free(L_WRITE,      L_SLOTS)))
             return conflict_hr();
+        if (acc == 0 && sh == 0x10) {
+            /* Windows STGM_READ | STGM_SHARE_EXCLUSIVE checks the full lock region outside RANGELOCK_CHECKLOCKS (0x7FFFFF92) */
+            if (!region_free(0u, 0x7FFFFF92u) || !region_free(0x7FFFFF93u, 0x6Du))
+                return cfb::STG_E_LOCKVIOLATION;
+        }
         if (((mode & 0x00200000u) && !take_slot(L_NOSNAPSHOT, L_SLOTS)) ||
             (want_read  && !take_slot(L_READ,       L_SLOTS)) ||
             (want_write && !take_slot(L_WRITE,      L_SLOTS)) ||
@@ -332,7 +341,8 @@ public:
     ElemRef e;
     DWORD mode;
     uint64_t pos = 0;
-    Stream(Doc *d, const ElemRef &r, DWORD m) : doc(d), e(r), mode(m) { doc->ref(); doc->open.push_back(&e); }
+    bool simple_created = false;
+    Stream(Doc *d, const ElemRef &r, DWORD m, bool sc = false) : doc(d), e(r), mode(m), simple_created(sc) { doc->ref(); doc->open.push_back(&e); }
     ~Stream() { { Lock l(doc); doc->forget(&e); } magic = 0; doc->unref(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IStream, &IID_ISequentialStream }); }
 
@@ -390,6 +400,7 @@ public:
         if (!e.valid()) return cfb::STG_E_REVERTED;
         if (!can_write(mode)) return cfb::STG_E_ACCESSDENIED;
         if (doc->file.shift == 9 && n >> 32) return cfb::STG_E_INVALIDFUNCTION;
+        if (simple_created && n < 4096) n = 4096;
         return e.tree->set_size(e.node, n);
     }
     HRESULT WINAPI CopyTo(IStream *dst, uint64_t n, uint64_t *rd, uint64_t *wr) override
@@ -433,7 +444,7 @@ public:
         e.tree->info(e.node, in);
         memset(st, 0, sizeof *st);
         st->type = STGTY_STREAM;
-        st->cbSize = in.size;
+        st->cbSize = simple_created ? pos : in.size;
         st->grfMode = mode;
         st->grfStateBits = in.state;
         memcpy(&st->clsid, in.clsid, 16);
@@ -554,13 +565,14 @@ public:
     {
         ustr nm = wstr(name);
         if (!cfb::name_valid(nm)) return cfb::STG_E_INVALIDNAME;
-        if (!can_write(mode) && !(mode & STGM_TRANSACTED)) return cfb::STG_E_ACCESSDENIED;
+        bool ro = !can_write(mode) && !(mode & STGM_TRANSACTED);
         uint32_t n;
         HRESULT hr;
         if (vt->find(vn, nm, &n) >= 0) {
+            if (ro) return type == cfb::T_STORAGE ? cfb::STG_E_FILEALREADYEXISTS : cfb::STG_E_ACCESSDENIED;
             if (!(m & STGM_CREATE)) return cfb::STG_E_FILEALREADYEXISTS;
             if ((hr = vt->destroy(n)) < 0) return hr;
-        }
+        } else if (ro) return cfb::STG_E_ACCESSDENIED;
         return vt->create(vn, nm, type, out);
     }
     HRESULT WINAPI CreateStream(const WCHAR *name, DWORD m, DWORD r1, DWORD r2, IStream **out) override
@@ -575,7 +587,7 @@ public:
         if (doc->simple && (m & STGM_CREATE)) return cfb::STG_E_INVALIDFLAG;
         uint32_t n;
         if ((hr = create_elem(name, m, cfb::T_STREAM, &n)) < 0) return hr;
-        *out = new (std::nothrow) Stream(doc, child(n), m & ~STGM_CREATE);
+        *out = new (std::nothrow) Stream(doc, child(n), m & ~STGM_CREATE, doc->simple);
         if (!*out) { vt->destroy(n); return cfb::STG_E_INSUFFICIENTMEMORY; }
         return S_OK;
     }
@@ -691,7 +703,7 @@ public:
         Lock2 l(doc, d->doc);
         if (!valid() || !d->valid()) return cfb::STG_E_REVERTED;
         if (!can_write(d->mode)) return cfb::STG_E_ACCESSDENIED;
-        if (d->doc == doc && reaches(d->me.get(), d->vt, d->vn, vt, vn)) return cfb::STG_E_ACCESSDENIED;
+        if (!no_stg && d->doc == doc && reaches(d->me.get(), d->vt, d->vn, vt, vn)) return cfb::STG_E_ACCESSDENIED;
         return cfb::copy_element(vt, vn, d->vt, d->vn, &skip, no_stg, no_stm);
     }
     HRESULT WINAPI MoveElementTo(const WCHAR *name, IStorage *dst, const WCHAR *newname, DWORD flags) override

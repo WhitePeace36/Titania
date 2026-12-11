@@ -455,7 +455,36 @@ void Table::ensure_index() const
 }
 void Table::add_row(const std::shared_ptr<Row> &r)
 {
-    rows.push_back(r);
+    size_t pos = rows.size();
+    std::vector<size_t> keys;
+    for (size_t c = 0; c < cols.size(); c++) if (cols[c].type & T_KEY) keys.push_back(c);
+    if (!keys.empty()) {
+        /* MSI keeps integer-keyed tables ordered by biased PK (NULL first, then ascending integer);
+         * string-keyed tables keep string-pool insertion order except NULL key sorts first. */
+        bool int_pk = !is_string(cols[keys[0]].type);
+        if (int_pk) {
+            auto pk_less = [&](const std::shared_ptr<Row> &a, const std::shared_ptr<Row> &b) {
+                for (size_t c : keys) {
+                    const Field &x = a->v[c], &y = b->v[c];
+                    if (x.null() != y.null()) return x.null();
+                    if (x.null()) continue;
+                    if (!is_string(cols[c].type)) {
+                        int xi = x.integer(), yi = y.integer();
+                        if (xi != yi) return xi < yi;
+                    } else if (x.s != y.s) {
+                        return x.s < y.s;
+                    }
+                }
+                return false;
+            };
+            auto it = std::upper_bound(rows.begin(), rows.end(), r, pk_less);
+            pos = (size_t)(it - rows.begin());
+        } else if (r->v[keys[0]].null()) {
+            pos = 0;
+            while (pos < rows.size() && rows[pos]->v[keys[0]].null()) pos++;
+        }
+    }
+    rows.insert(rows.begin() + (ptrdiff_t)pos, r);
     if (pk_built && !pk_cols.empty()) pk_index.emplace(encode_row_key(*r, pk_cols), r);
 }
 void Table::unindex_row(const Row &r)
@@ -1361,6 +1390,24 @@ void split_and(Expr *e, std::vector<Expr *> &out)
 
 std::string fkey(const Field &f) { return f.null() ? std::string("\x01") : f.k == Field::INT ? "i" + std::to_string(f.i) : "s" + u8(f.s); }
 
+/* Rightmost table in FROM is the outer loop, leftmost is the inner loop (matches Windows MSI join order). */
+int max_step(const Expr *e, size_t nt)
+{
+    if (!e) return -1;
+    int m = -1;
+    std::vector<const Expr *> st{ e };
+    while (!st.empty()) {
+        const Expr *cur = st.back(); st.pop_back();
+        if (cur->op == X_COL) {
+            int s = (int)(nt - 1 - (size_t)cur->col.ti);
+            if (s > m) m = s;
+        }
+        if (cur->l) st.push_back(cur->l.get());
+        if (cur->r) st.push_back(cur->r.get());
+    }
+    return m;
+}
+
 /* the matching row tuples of a SELECT/UPDATE/DELETE */
 bool select_rows(Database *db, Query &q, const Record *params, std::vector<std::vector<std::shared_ptr<Row>>> &out)
 {
@@ -1369,16 +1416,18 @@ bool select_rows(Database *db, Query &q, const Record *params, std::vector<std::
     std::vector<Expr *> conj;
     split_and(q.where.get(), conj);
     size_t nt = x.tabs.size();
-    /* per depth: conjuncts to check, a persistent primary-key index lookup when all PK columns are
-     * constrained by equality, or a single-column equality (linear scan at depth 0, hash join at d > 0) */
+    /* per join step (step 0 = rightmost table nt-1, step nt-1 = leftmost table 0): conjuncts to check,
+     * a persistent primary-key index lookup when all PK columns are constrained by equality, or a
+     * single-column equality (linear scan at step 0, hash join at step > 0) */
     std::vector<std::vector<Expr *>> checks(nt);
     std::vector<std::vector<Expr *>> pk_rhs(nt);
     std::vector<Expr *> idx(nt, nullptr);
     std::vector<bool> idx_left(nt);
     std::vector<std::vector<Expr *>> depth_conj(nt);
-    for (Expr *e : conj) depth_conj[(size_t)std::max(0, e->maxt)].push_back(e);
-    for (size_t d = 0; d < nt; d++) {
-        Table *t = x.tabs[d];
+    for (Expr *e : conj) depth_conj[(size_t)std::max(0, max_step(e, nt))].push_back(e);
+    for (size_t step = 0; step < nt; step++) {
+        size_t ti = nt - 1 - step;
+        Table *t = x.tabs[ti];
         bool virtual_tab = !t->name.empty() && t->name[0] == u'_';
         if (!virtual_tab) t->ensure_index();
         std::vector<Expr *> used_pk;
@@ -1386,10 +1435,10 @@ bool select_rows(Database *db, Query &q, const Record *params, std::vector<std::
             std::vector<Expr *> rhs(t->pk_cols.size(), nullptr);
             std::vector<Expr *> matched(t->pk_cols.size(), nullptr);
             size_t got = 0;
-            for (Expr *e : depth_conj[d]) {
+            for (Expr *e : depth_conj[step]) {
                 if (e->op != X_CMP || e->cmp != u"=") continue;
-                bool lcol = e->l->op == X_COL && e->l->col.ti == (int)d && (e->r->maxt < (int)d);
-                bool rcol = e->r->op == X_COL && e->r->col.ti == (int)d && (e->l->maxt < (int)d);
+                bool lcol = e->l->op == X_COL && e->l->col.ti == (int)ti && (max_step(e->r.get(), nt) < (int)step);
+                bool rcol = e->r->op == X_COL && e->r->col.ti == (int)ti && (max_step(e->l.get(), nt) < (int)step);
                 if (!lcol && !rcol) continue;
                 size_t ci = (size_t)(lcol ? e->l : e->r)->col.ci;
                 for (size_t k = 0; k < t->pk_cols.size(); k++) {
@@ -1402,47 +1451,49 @@ bool select_rows(Database *db, Query &q, const Record *params, std::vector<std::
                 }
             }
             if (got == t->pk_cols.size()) {
-                pk_rhs[d] = std::move(rhs);
+                pk_rhs[step] = std::move(rhs);
                 used_pk = std::move(matched);
             }
         }
-        for (Expr *e : depth_conj[d]) {
+        for (Expr *e : depth_conj[step]) {
             if (!used_pk.empty() && std::find(used_pk.begin(), used_pk.end(), e) != used_pk.end()) continue;
-            if (pk_rhs[d].empty() && e->op == X_CMP && e->cmp == u"=" && !idx[d]) {
-                bool lcol = e->l->op == X_COL && e->l->col.ti == (int)d && (e->r->maxt < (int)d);
-                bool rcol = e->r->op == X_COL && e->r->col.ti == (int)d && (e->l->maxt < (int)d);
-                if (lcol || rcol) { idx[d] = e; idx_left[d] = lcol; continue; }
+            if (pk_rhs[step].empty() && e->op == X_CMP && e->cmp == u"=" && !idx[step]) {
+                bool lcol = e->l->op == X_COL && e->l->col.ti == (int)ti && (max_step(e->r.get(), nt) < (int)step);
+                bool rcol = e->r->op == X_COL && e->r->col.ti == (int)ti && (max_step(e->l.get(), nt) < (int)step);
+                if (lcol || rcol) { idx[step] = e; idx_left[step] = lcol; continue; }
             }
-            checks[d].push_back(e);
+            checks[step].push_back(e);
         }
     }
     std::vector<std::unordered_map<std::string, std::vector<size_t>>> index(nt);
-    for (size_t d = 1; d < nt; d++) {
-        if (!idx[d]) continue;
-        int ci = (idx_left[d] ? idx[d]->l : idx[d]->r)->col.ci;
-        for (size_t r = 0; r < x.tabs[d]->rows.size(); r++) {
-            const Field &f = x.tabs[d]->rows[r]->v[ci];
-            index[d][fkey(f)].push_back(r);
+    for (size_t step = 1; step < nt; step++) {
+        if (!idx[step]) continue;
+        size_t ti = nt - 1 - step;
+        int ci = (idx_left[step] ? idx[step]->l : idx[step]->r)->col.ci;
+        for (size_t r = 0; r < x.tabs[ti]->rows.size(); r++) {
+            const Field &f = x.tabs[ti]->rows[r]->v[ci];
+            index[step][fkey(f)].push_back(r);
         }
     }
     x.cur.assign(nt, nullptr);
     std::vector<std::shared_ptr<Row>> pick(nt);
-    std::function<void(size_t)> rec = [&](size_t d) {
-        if (d == nt) {
+    std::function<void(size_t)> rec = [&](size_t step) {
+        if (step == nt) {
             out.push_back(pick);
             return;
         }
+        size_t ti = nt - 1 - step;
         auto visit = [&](const std::shared_ptr<Row> &row) {
-            x.cur[d] = row.get();
-            pick[d] = row;
-            for (Expr *e : checks[d]) if (!x.eval(e)) return;
-            rec(d + 1);
+            x.cur[ti] = row.get();
+            pick[ti] = row;
+            for (Expr *e : checks[step]) if (!x.eval(e)) return;
+            rec(step + 1);
         };
-        if (!pk_rhs[d].empty()) {
-            Table *t = x.tabs[d];
-            std::vector<Field> kv(pk_rhs[d].size());
-            for (size_t k = 0; k < pk_rhs[d].size(); k++) {
-                Field key = x.val(pk_rhs[d][k]);
+        if (!pk_rhs[step].empty()) {
+            Table *t = x.tabs[ti];
+            std::vector<Field> kv(pk_rhs[step].size());
+            for (size_t k = 0; k < pk_rhs[step].size(); k++) {
+                Field key = x.val(pk_rhs[step][k]);
                 if (!key.null()) {
                     size_t ci = t->pk_cols[k];
                     if (!is_string(t->cols[ci].type)) { int v = key.integer(); if (v == NULLINT) return; key = Field::of(v); }
@@ -1452,18 +1503,18 @@ bool select_rows(Database *db, Query &q, const Record *params, std::vector<std::
             }
             auto r = t->find(kv);
             if (r) visit(r);
-        } else if (idx[d]) {
-            Field key = x.val((idx_left[d] ? idx[d]->r : idx[d]->l).get());
-            int ci = (idx_left[d] ? idx[d]->l : idx[d]->r)->col.ci;
-            bool col_str = is_string(x.tabs[d]->cols[ci].type);
+        } else if (idx[step]) {
+            Field key = x.val((idx_left[step] ? idx[step]->r : idx[step]->l).get());
+            int ci = (idx_left[step] ? idx[step]->l : idx[step]->r)->col.ci;
+            bool col_str = is_string(x.tabs[ti]->cols[ci].type);
             Field k2 = key;
             if (!key.null()) {
                 /* integer columns compare numerically with string keys too */
                 if (!col_str) { int v = key.integer(); if (v == NULLINT) return; k2 = Field::of(v); }
                 else if (key.k == Field::INT) k2 = Field::of(key.str());
             }
-            if (d == 0) {
-                for (auto &row : x.tabs[0]->rows) {
+            if (step == 0) {
+                for (auto &row : x.tabs[ti]->rows) {
                     const Field &f = row->v[ci];
                     if (k2.null()) { if (!f.null()) continue; }
                     else if (f.null()) continue;
@@ -1472,13 +1523,13 @@ bool select_rows(Database *db, Query &q, const Record *params, std::vector<std::
                     visit(row);
                 }
             } else {
-                auto it = index[d].find(fkey(k2));
-                if (it == index[d].end()) return;
+                auto it = index[step].find(fkey(k2));
+                if (it == index[step].end()) return;
                 const std::vector<size_t> &rows = it->second;
-                for (size_t r : rows) visit(x.tabs[d]->rows[r]);
+                for (size_t r : rows) visit(x.tabs[ti]->rows[r]);
             }
         } else {
-            for (auto &row : x.tabs[d]->rows) visit(row);
+            for (auto &row : x.tabs[ti]->rows) visit(row);
         }
     };
     if (nt) rec(0);
@@ -1515,7 +1566,11 @@ Field param_or_const(const Expr *e, const Record *params)
 UINT store_field(Database *db, Table *t, Row &r, size_t c, const Field &f)
 {
     int type = t->cols[c].type;
-    if (f.null()) { r.v[c] = Field(); return ERROR_SUCCESS; }
+    if (f.null()) {
+        if (!(type & T_NULLABLE)) return E_DATATYPE_MISMATCH;
+        r.v[c] = Field();
+        return ERROR_SUCCESS;
+    }
     if (is_binary(type)) {
         if (f.k == Field::STREAM) { r.v[c].k = Field::STR; r.v[c].s = u"\x01pending"; r.v[c].blob = f.blob; return ERROR_SUCCESS; }
         return E_DATATYPE_MISMATCH;
@@ -1549,7 +1604,17 @@ UINT sql_prepare(Database *db, const ustr &sql, std::shared_ptr<Query> &q)
         if (!resolve(db, *q)) return E_BAD_QUERY_SYNTAX;
         q->resolved = true;
     }
-    if (q->kind == Query::CREATE && db->table(q->from[0])) return E_BAD_QUERY_SYNTAX;
+    if (q->kind == Query::CREATE) {
+        if (db->table(q->from[0])) return E_BAD_QUERY_SYNTAX;
+        for (size_t i = 0; i < q->create.size(); i++)
+            for (size_t j = i + 1; j < q->create.size(); j++)
+                if (q->create[i].name == q->create[j].name) return E_BAD_QUERY_SYNTAX;
+        for (auto &k : q->keys) {
+            bool ok = false;
+            for (auto &c : q->create) if (c.name == k) { ok = true; break; }
+            if (!ok) return E_BAD_QUERY_SYNTAX;
+        }
+    }
     if ((q->kind == Query::DROP || q->kind == Query::ALTER) && !db->table(q->from[0])) return E_BAD_QUERY_SYNTAX;
     return ERROR_SUCCESS;
 }
@@ -1671,6 +1736,8 @@ UINT sql_execute(Database *db, Query &q, const Record *params, std::vector<Ptr<R
             UINT e = store_field(db, t, *r, q.ins_cols[i].ci, param_or_const(q.values[i].get(), params));
             if (e) return E_FUNCTION_FAILED;
         }
+        for (size_t c = 0; c < t->cols.size(); c++)
+            if (!(t->cols[c].type & T_NULLABLE) && r->v[c].null()) return E_FUNCTION_FAILED;
         std::vector<Field> keys;
         for (size_t c = 0; c < t->cols.size(); c++) if (t->cols[c].type & T_KEY) keys.push_back(r->v[c]);
         if (t->find(keys)) return E_FUNCTION_FAILED;
@@ -1846,7 +1913,6 @@ UINT view_modify(View *v, int mode, Record *rec)
         return ERROR_SUCCESS;
     }
     case 1: case 7: case 3: case 4: case 5: {   /* INSERT, INSERT_TEMPORARY, ASSIGN, REPLACE, MERGE */
-        if (!keys_selected()) return E_FUNCTION_FAILED;
         auto r = std::make_shared<Row>();
         r->v.resize(t->cols.size());
         if (to_row(*r)) return E_FUNCTION_FAILED;
@@ -1862,6 +1928,11 @@ UINT view_modify(View *v, int mode, Record *rec)
             rec->row = old.get(); rec->row_keep = old; rec->table = t;
         } else {
             if (mode == 4) return E_FUNCTION_FAILED;   /* REPLACE needs an existing row */
+            for (size_t c = 0; c < t->cols.size(); c++)
+                if (!(t->cols[c].type & T_NULLABLE) && r->v[c].null()) {
+                    v->last_error = 2 /* MSIDBERROR_REQUIRED */; v->last_error_col = (int)c;
+                    return E_FUNCTION_FAILED;
+                }
             r->temporary = mode == 7 || t->temporary;
             commit_streams(db, t, *r);
             t->add_row(r);
