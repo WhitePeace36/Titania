@@ -82,6 +82,7 @@ struct tt_dirwatch {
 };
 
 static pthread_mutex_t dw_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t dw_drain_lock = PTHREAD_MUTEX_INITIALIZER; /* lock order: dw_drain_lock -> dw_lock */
 static std::map<uint64_t, tt_dirwatch *> live;
 static uint32_t live_count = 0;
 static std::map<HANDLE, tt_dirwatch *> notify_handles;   /* FindFirstChangeNotification handles */
@@ -426,6 +427,7 @@ static void drain_watch_by_id(uint64_t id, char *buf, size_t bufsz)
     uint64_t wid = 0;
     std::string wroot;
     DWORD wfilter = 0;
+    pthread_mutex_lock(&dw_drain_lock);
     pthread_mutex_lock(&dw_lock);
     auto it = live.find(id);
     if (it != live.end()) {
@@ -444,6 +446,7 @@ static void drain_watch_by_id(uint64_t id, char *buf, size_t bufsz)
      * comp promptly BEFORE performing any recursive opendir/readdir subtree traversal. */
     if (!new_dirs.empty()) new_dirs = watch_seed_dirs_unlocked(wid, wroot, wfilter, std::move(new_dirs));
     complete_all_unlocked(comps);
+    pthread_mutex_unlock(&dw_drain_lock);
     if (!new_dirs.empty()) add_subdirs_unlocked(wid, wroot, wfilter, std::move(new_dirs), false);
 }
 

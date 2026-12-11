@@ -535,7 +535,7 @@ public:
     }
 
     /* checks shared by Create/Open of children */
-    HRESULT child_mode(DWORD m, bool storage)
+    HRESULT child_mode(DWORD m, bool storage, bool create = false)
     {
         if (m & ~KNOWN) return cfb::STG_E_INVALIDFLAG;
         if ((m & 0x70) != STGM_SHARE_EXCLUSIVE) return cfb::STG_E_INVALIDFLAG;
@@ -543,7 +543,8 @@ public:
         if (m & (STGM_DELETEONRELEASE | STGM_PRIORITY | STGM_CONVERT)) return cfb::STG_E_INVALIDFUNCTION;
         if (!storage && (m & STGM_TRANSACTED)) return cfb::STG_E_INVALIDFUNCTION;
         if (!valid()) return cfb::STG_E_REVERTED;
-        if (can_write(m) && !can_write(mode)) return cfb::STG_E_ACCESSDENIED;
+        if (can_write(m) && !can_write(mode) && !(mode & STGM_TRANSACTED))
+            return (storage || create) ? cfb::STG_E_ACCESSDENIED : cfb::STG_E_INVALIDFLAG;
         if (can_read(m) && !can_read(mode)) return cfb::STG_E_ACCESSDENIED;
         return S_OK;
     }
@@ -553,7 +554,7 @@ public:
     {
         ustr nm = wstr(name);
         if (!cfb::name_valid(nm)) return cfb::STG_E_INVALIDNAME;
-        if (!can_write(mode)) return cfb::STG_E_ACCESSDENIED;
+        if (!can_write(mode) && !(mode & STGM_TRANSACTED)) return cfb::STG_E_ACCESSDENIED;
         uint32_t n;
         HRESULT hr;
         if (vt->find(vn, nm, &n) >= 0) {
@@ -569,7 +570,7 @@ public:
         *out = nullptr;
         if (!name) return cfb::STG_E_INVALIDNAME;
         Lock l(doc);
-        HRESULT hr = child_mode(m, false);
+        HRESULT hr = child_mode(m, false, true);
         if (hr < 0) return hr;
         if (doc->simple && (m & STGM_CREATE)) return cfb::STG_E_INVALIDFLAG;
         uint32_t n;
@@ -586,7 +587,7 @@ public:
         if (!name) return cfb::STG_E_INVALIDNAME;
         if (m & STGM_CREATE) return cfb::STG_E_INVALIDFLAG;
         Lock l(doc);
-        HRESULT hr = child_mode(m, false);
+        HRESULT hr = child_mode(m, false, false);
         if (hr < 0) return hr;
         ustr nm = wstr(name);
         if (nm.size() > 31) return cfb::STG_E_INVALIDNAME;
@@ -605,7 +606,7 @@ public:
         if (!name) return cfb::STG_E_INVALIDNAME;
         Lock l(doc);
         if (doc->simple) return cfb::STG_E_INVALIDFUNCTION;
-        HRESULT hr = child_mode(m, true);
+        HRESULT hr = child_mode(m, true, true);
         if (hr < 0) return hr;
         uint32_t n;
         if ((hr = create_elem(name, m, cfb::T_STORAGE, &n)) < 0) return hr;
@@ -763,9 +764,9 @@ public:
         Lock l(doc);
         if (!valid()) return cfb::STG_E_REVERTED;
         HRESULT hr = S_OK;
-        if (root && (mode & STGM_TRANSACTED)) return can_write(mode) ? commit_root(flags) : S_OK;
+        if (root && (mode & STGM_TRANSACTED)) return can_write(mode) ? commit_root(flags) : cfb::STG_E_ACCESSDENIED;
         if (mode & STGM_TRANSACTED) {
-            if (!can_write(mode)) return S_OK;
+            if (!can_write(mode)) return cfb::STG_E_ACCESSDENIED;
             if ((hr = me->ov->commit()) < 0) return hr;
         }
         /* the file's metadata once a change reaches it (the root, or anything in direct mode below a direct root) */

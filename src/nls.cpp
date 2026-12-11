@@ -1528,20 +1528,24 @@ static WINAPI BOOL tt_IsValidLocale(DWORD lcid, DWORD flags)
 }
 static WINAPI BOOL tt_IsValidLocaleName(const WCHAR *name) { return name && tt_nls_from_name(name) != nullptr; }
 
+static const tt_nls_locale *specific(const tt_nls_locale *l);
 static WINAPI int tt_GetLocaleInfoW(DWORD lcid, DWORD type, WCHAR *b, int n)
 {
     const tt_nls_locale *l = lcid_or_fail(lcid);
+    if (l && l->neutral) l = specific(l);
     return l ? tt_nls_info(l, type, b, n) : 0;
 }
 static WINAPI int tt_GetLocaleInfoEx(const WCHAR *name, DWORD type, WCHAR *b, int n)
 {
     const tt_nls_locale *l = name_or_fail(name);
+    if (l && l->neutral && (type & 0xFFFF) == 0x0001 /* LOCALE_ILANGUAGE */) l = specific(l);
     return l ? tt_nls_info(l, type, b, n) : 0;
 }
 static WINAPI int tt_GetLocaleInfoA(DWORD lcid, DWORD type, char *b, int n)
 {
     const tt_nls_locale *l = lcid_or_fail(lcid);
     if (!l) return 0;
+    if (l->neutral) l = specific(l);
     if (n < 0 || (n && !b)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (type & RETURN_NUMBER) {
         DWORD v; if (!tt_nls_info(l, type, (WCHAR *)&v, 2)) return 0;
@@ -2153,12 +2157,7 @@ template <class F> BOOL enum_calendar(const tt_nls_locale *L, DWORD calid, DWORD
     for (int i = 0; i < n; i++) {
         ustr v; DWORD num = 0; bool numeric;
         if (!cal_value(L, ids[i], type & 0xFFFF, (type & RETURN_GENITIVE) != 0, &v, &num, &numeric)) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
-        if (type & RETURN_NUMBER) {
-            if (!numeric) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
-            WCHAR w[sizeof(DWORD) / sizeof(WCHAR) + 1] = {}; memcpy(w, &num, sizeof num);
-            if (!fn(w, ids[i])) break;
-            continue;
-        }
+        if ((type & RETURN_NUMBER) && !numeric) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
         std::vector<WCHAR> w(v.size() + 1);
         memcpy(w.data(), v.data(), v.size() * sizeof(WCHAR)); w[v.size()] = 0;
         if (!fn(w.data(), ids[i])) break;
@@ -2224,7 +2223,6 @@ static WINAPI BOOL tt_EnumCalendarInfoA(CALINFO_ENUMPROCA_ p, DWORD lcid, DWORD 
 {
     if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return enum_calendar(lcid_or_fail(lcid), calid, type, [&](WCHAR *s, DWORD) {
-        if (type & RETURN_NUMBER) return p((char *)s) != 0;
         a_buf a(s); return p(a.s) != 0;
     });
 }
@@ -2237,7 +2235,6 @@ static WINAPI BOOL tt_EnumCalendarInfoExA(CALINFO_ENUMPROCEXA_ p, DWORD lcid, DW
 {
     if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return enum_calendar(lcid_or_fail(lcid), calid, type, [&](WCHAR *s, DWORD c) {
-        if (type & RETURN_NUMBER) return p((char *)s, c) != 0;
         a_buf a(s); return p(a.s, c) != 0;
     });
 }
