@@ -750,10 +750,13 @@ public:
                 if (ehr < 0) { res = ehr; break; }
                 /* try intermediate filters already in the graph (LIFO enumeration order) before creating a splitter */
                 IBaseFilter_ *fo = pin_filter(out), *fi = pin_filter(in);
+                std::vector<IBaseFilter_ *> existing;
+                existing.reserve(filters_.size());
+                for (size_t idx = filters_.size(); idx-- > 0; ) existing.push_back(filters_[idx].f);
                 bool linked = false;
-                for (size_t idx = filters_.size(); idx-- > 0 && !linked; ) {
-                    IBaseFilter_ *mid = filters_[idx].f;
-                    if (!mid || mid == fo || mid == fi) continue;
+                for (auto *mid : existing) {
+                    if (linked) break;
+                    if (!mid || mid == fo || mid == fi || !find(mid)) continue;
                     std::vector<IPin_ *> ins = filter_pins(mid, PINDIR_INPUT);
                     for (auto *ip : ins) {
                         if (is_connected(ip)) continue;
@@ -996,7 +999,9 @@ public:
         if (state_ == State_Stopped) return S_OK;
         LONGLONG pos = 0;
         ms_.GetCurrentPosition(&pos);
-        if (state_ == State_Running) pause();
+        if (state_ == State_Running) {
+            for (auto *f : ordered()) f->Pause();
+        }
         HRESULT hr = stop_filters();
         state_ = State_Stopped;
         resume_pos_ = pos;

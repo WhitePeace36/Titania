@@ -1763,8 +1763,8 @@ struct AsyncState {
         {
             using Fn = typename std::remove_reference<F>::type;
             tt::ScopedLock l(mu);
-            if (!running) return false;
-            while (has_work) pthread_cond_wait(&cv, &mu);
+            while (has_work && running && !stop_req) pthread_cond_wait(&cv, &mu);
+            if (!running || stop_req) return false;
             auto thunk = [](void *p) { (*static_cast<Fn *>(p))(); };
             fn = thunk; arg = &f; has_work = true;
             pthread_cond_broadcast(&cv);
@@ -2222,13 +2222,18 @@ public:
             st_->unref();
             {
                 tt::ScopedLock l(st_->lock);
-                st_->thread = false; st_->cb = nullptr; st_->cba = nullptr;
+                st_->opening = true; st_->cb = nullptr; st_->cba = nullptr;
             }
             if (cba) cba->Release();
             cb->Release();
             auto do_close = [&]() { tt::ScopedLock c(st_->core.lock); st_->core.close(); };
             if (!st_->io_worker.call(do_close)) do_close();
             st_->io_worker.stop();
+            {
+                tt::ScopedLock l(st_->lock);
+                st_->thread = st_->closing = st_->opening = false;
+                pthread_cond_broadcast(&st_->cond);
+            }
             return E_OUTOFMEMORY;
         }
         return S_OK;
