@@ -1715,7 +1715,7 @@ static WINAPI int tt_ShellMessageBoxInternal(BOOL fUnicode, HINSTANCE hInst, HWN
         const WCHAR *t = load_w(lpcText, tbuf, 1024);
         const WCHAR *c = caption_or_owner(load_w(lpcTitle, cbuf, 256));
         WCHAR *msg = nullptr;
-        if (t && pFmw) pFmw(fm_flags, t, 0, 0, (WCHAR *)&msg, 0, va_safe);
+        if (t && pFmw) pFmw(fm_flags, t, 0, 0, (WCHAR *)&msg, 0, va_safe ? &va_safe : nullptr);
         int r = pMb(hWnd, msg ? msg : (t ? t : W_("")), c, fuStyle);
         if (msg && pLf) pLf(msg);
         return r;
@@ -1735,7 +1735,7 @@ static WINAPI int tt_ShellMessageBoxInternal(BOOL fUnicode, HINSTANCE hInst, HWN
     const char *t = load_a(lpcText, tbuf, 1024);
     const char *c = load_a(lpcTitle, cbuf, 256);
     char *msg = nullptr;
-    if (t && pFma) pFma(fm_flags, t, 0, 0, (char *)&msg, 0, va_safe);
+    if (t && pFma) pFma(fm_flags, t, 0, 0, (char *)&msg, 0, va_safe ? &va_safe : nullptr);
     tt::A16 tw(msg ? msg : (t ? t : ""));
     tt::A16 cw(c ? c : "");
     if (msg && pLf) pLf(msg);
