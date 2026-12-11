@@ -140,10 +140,11 @@ static bool sacl_needs_privilege(const ACL_ *sacl)
 /* checks a descriptor a program sets; 0 or the error */
 static DWORD check_set_sd(const SD_ *sd, DWORD what, sd_view &v)
 {
+    if (sd && sd->Revision != 1) return 1305 /* ERROR_UNKNOWN_REVISION */;
     bool bad_acl = false;
     if (!sd || !view_sd(sd, (size_t)-1, v, &bad_acl)) return bad_acl ? 1336 /* ERROR_INVALID_ACL */ : ERROR_INVALID_SECURITY_DESCR;
-    if ((what & 1) && !v.part[0]) return ERROR_INVALID_OWNER;
-    if ((what & 2) && !v.part[1]) return ERROR_INVALID_PRIMARY_GROUP;
+    if ((what & 1) && !v.part[0]) return ERROR_INVALID_SECURITY_DESCR;
+    if ((what & 2) && !v.part[1]) return ERROR_INVALID_SECURITY_DESCR;
     if ((what & 8) && !priv_enabled(8 /* SeSecurityPrivilege */)) return ERROR_PRIVILEGE_NOT_HELD;
     if ((what & 1) && !owner_allowed(v.part[0])) return ERROR_INVALID_OWNER;   /* bug: any owner was taken */
     return 0;
@@ -439,7 +440,9 @@ std::vector<BYTE> tt_key_sd(HANDLE k, DWORD what, DWORD *err)
     *err = 0;
     std::vector<std::vector<BYTE>> chain; std::vector<char> dyn; int kind = 0;
     if (!tt_key_sd_chain(k, &chain, &dyn, &kind)) { *err = ERROR_INVALID_HANDLE; return {}; }
-    if (DWORD e = tt_key_need(k, tt_sec_info_rights(what, false))) { *err = e; return {}; }
+    DWORD need = tt_sec_info_rights(what, false);
+    if ((what & 8) && priv_enabled(8)) need &= ~0x01000000u;
+    if (DWORD e = tt_key_need(k, need)) { *err = e; return {}; }
     return key_sd_of(chain, dyn, kind, what, err);
 }
 /* the access check of a key (registry.cpp, its chain as tt_key_sd_chain): 0 with the granted rights, or the error */
@@ -558,7 +561,10 @@ static DWORD handle_sec_access(HANDLE h, const tt_object *o, DWORD what, bool se
 static std::vector<BYTE> sd_for_handle(HANDLE h, int type, DWORD what, DWORD *err)
 {
     *err = 0;
-    if (is_registry_type(type)) return tt_key_sd(h, what, err);
+    if (is_registry_type(type)) {
+        if (((ULONG_PTR)h & 0xFFFFFFFFu) == 0x80000006u /* HKEY_DYN_DATA */) { *err = 120 /* ERROR_CALL_NOT_IMPLEMENTED */; return {}; }
+        return tt_key_sd(h, what, err);
+    }
     tt::Ref r = tt::handle(h);
     if (!r && !known_handle(h)) { *err = ERROR_INVALID_HANDLE; return {}; }
     if (r && r->type != TT_OBJ_KEY) if (DWORD e = handle_sec_access(h, r.get(), what, false)) { *err = e; return {}; }
@@ -676,6 +682,13 @@ static WINAPI BOOL tt_SetFileSecurityA(const char *f, DWORD what, SD_ *sd) { ret
 static WINAPI BOOL tt_SetFileSecurityW(const WCHAR *f, DWORD what, SD_ *sd) { char *a = f ? tt_w2u(f, -1) : nullptr; BOOL r = set_file_security(a, what, sd); free(a); return r; }
 static WINAPI BOOL tt_SetKernelObjectSecurity(HANDLE h, DWORD what, SD_ *sd)
 {
+    if (what & 8 /* SACL_SECURITY_INFORMATION */) {
+        tt::Ref r = tt::handle(h);
+        if (r && r->type != TT_OBJ_KEY && !(tt_handle_access(h) & 0x01000000u /* ACCESS_SYSTEM_SECURITY */)) {
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+    }
     DWORD e = set_handle_sd(h, 6 /* SE_KERNEL_OBJECT */, what, sd, false);
     if (e) { tt_set_last_error(e); return FALSE; }
     return TRUE;

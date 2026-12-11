@@ -225,8 +225,10 @@ static NTSTATUS make_self_relative_impl(const SD_ *abs, SD_ *rel, ULONG *len)
     ULONG sl = s ? align4(((const ACL_ *)s)->AclSize) : 0;
     ULONG dl = d ? align4(((const ACL_ *)d)->AclSize) : 0;
     ULONG need = (ULONG)sizeof(SD_REL_) + ol + gl + sl + dl;
-    if (!tt_probe_write_val(len, need, &st)) return st;
-    if (!rel || cap < need) return ST_BUFFER_TOO_SMALL;
+    if (!rel || cap < need) {
+        if (!tt_probe_write_val(len, need, &st)) return st;
+        return ST_BUFFER_TOO_SMALL;
+    }
     if (!tt_probe_write_range(rel, need, &st)) return st;
     /* Copy into temporary buffer first so rel == abs works safely */
     std::vector<BYTE> tmp(need, 0);
@@ -269,7 +271,7 @@ static WINAPI BOOLEAN tt_RtlValidSid(const void *sid)
 static WINAPI NTSTATUS tt_RtlInitializeSid(void *sid, const BYTE *auth, BYTE count)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (count > 15) return ST_INVALID_SID;
+    if (count > 15) return ST_INVALID_PARAMETER;
     if (!sid || !auth) return ST_INVALID_PARAMETER;
     DWORD need = 8u + (DWORD)count * 4u;
     if (!tt_probe_write_range(sid, need, &st)) return st;
@@ -548,11 +550,19 @@ static WINAPI BOOLEAN tt_RtlFirstFreeAce(ACL_ *acl, void **ace)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!ace || !tt_probe_write_val(ace, (void *)nullptr, &st)) return FALSE;
-    if (!acl || !probe_acl_read(acl, &st)) return FALSE;
-    BYTE *e = acl_end(acl);
-    if (!e) return FALSE;
-    size_t used = (size_t)(e - (BYTE *)acl);
-    *ace = (used < acl->AclSize) ? (void *)e : nullptr;
+    if (!acl || !tt_probe_read_range(acl, sizeof(ACL_), &st)) return FALSE;
+    if (acl->AclRevision < 2 || acl->AclRevision > 4) return FALSE;
+    if (acl->AclSize < sizeof(ACL_)) return acl->AceCount == 0 ? TRUE : FALSE;
+    if (!tt_probe_read_range(acl, acl->AclSize, &st)) return FALSE;
+    BYTE *p = (BYTE *)acl + sizeof(ACL_), *lim = (BYTE *)acl + acl->AclSize;
+    for (WORD i = 0; i < acl->AceCount; i++) {
+        if ((size_t)(lim - p) < sizeof(ACE_HDR_)) return FALSE;
+        WORD sz = 0;
+        memcpy(&sz, p + 2, 2);
+        if ((size_t)(lim - p) < sz) return FALSE;
+        p += sz;
+    }
+    *ace = (p <= lim) ? (void *)p : nullptr;
     return TRUE;
 }
 

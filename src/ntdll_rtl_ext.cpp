@@ -190,14 +190,11 @@ static BYTE *lznt1_decompress_chunk(BYTE *dst, ULONG dst_size, const BYTE *src, 
 }
 
 static NTSTATUS lznt1_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, ULONG src_size,
-                                 ULONG offset, ULONG *final_size)
+                                 ULONG offset, ULONG *final_size, bool is_fragment)
 {
     const BYTE *sc = src, *se = src + src_size;
     BYTE *dc = dst, *de = dst + dst_size;
-    if (src_size == 0) {
-        if (final_size) *final_size = 0;
-        return ST_SUCCESS;
-    }
+    if (src_size == 0) return ST_BAD_COMPRESSION_BUFFER;
     if (sc + 2 > se) return ST_BAD_COMPRESSION_BUFFER;
 
     while (offset >= 0x1000u && sc + 2 <= se) {
@@ -205,9 +202,9 @@ static NTSTATUS lznt1_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, ULO
         memcpy(&hdr, sc, 2);
         sc += 2;
         if (!hdr) goto done;
-        if ((hdr & 0x7000u) != 0x3000u) return ST_BAD_COMPRESSION_BUFFER;
         ULONG csz = (hdr & 0xFFFu) + 1u;
         if ((size_t)(se - sc) < csz) return ST_BAD_COMPRESSION_BUFFER;
+        if (is_fragment && !(hdr & 0x8000u) && csz != 0x1000u) return ST_BAD_COMPRESSION_BUFFER;
         sc += csz;
         offset -= 0x1000u;
     }
@@ -217,28 +214,26 @@ static NTSTATUS lznt1_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, ULO
         memcpy(&hdr, sc, 2);
         sc += 2;
         if (!hdr) goto done;
-        if ((hdr & 0x7000u) != 0x3000u) return ST_BAD_COMPRESSION_BUFFER;
         ULONG csz = (hdr & 0xFFFu) + 1u;
         if ((size_t)(se - sc) < csz) return ST_BAD_COMPRESSION_BUFFER;
+        if (is_fragment && !(hdr & 0x8000u) && csz != 0x1000u) return ST_BAD_COMPRESSION_BUFFER;
         if (dc >= de) goto done;
         if (hdr & 0x8000u) {
             BYTE tmp[4096];
             BYTE *end = lznt1_decompress_chunk(tmp, sizeof(tmp), sc, csz);
             if (!end) return ST_BAD_COMPRESSION_BUFFER;
             ULONG got = (ULONG)(end - tmp);
-            if (got > offset) {
+            if (got >= offset && got > 0) {
                 ULONG cp = (got - offset) < (ULONG)(de - dc) ? (got - offset) : (ULONG)(de - dc);
-                memcpy(dc, tmp + offset, cp);
-                dc += cp;
+                if (cp) { memcpy(dc, tmp + offset, cp); dc += cp; }
             } else {
                 ULONG z = (0x1000u - offset) < (ULONG)(de - dc) ? (0x1000u - offset) : (ULONG)(de - dc);
                 if (z) { memset(dc, 0, z); dc += z; }
             }
         } else {
-            if (csz > offset) {
+            if (csz >= offset) {
                 ULONG cp = (csz - offset) < (ULONG)(de - dc) ? (csz - offset) : (ULONG)(de - dc);
-                memcpy(dc, sc + offset, cp);
-                dc += cp;
+                if (cp) { memcpy(dc, sc + offset, cp); dc += cp; }
             } else {
                 ULONG z = (0x1000u - offset) < (ULONG)(de - dc) ? (0x1000u - offset) : (ULONG)(de - dc);
                 if (z) { memset(dc, 0, z); dc += z; }
@@ -252,9 +247,9 @@ static NTSTATUS lznt1_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, ULO
         memcpy(&hdr, sc, 2);
         sc += 2;
         if (!hdr) goto done;
-        if ((hdr & 0x7000u) != 0x3000u) return ST_BAD_COMPRESSION_BUFFER;
         ULONG csz = (hdr & 0xFFFu) + 1u;
         if ((size_t)(se - sc) < csz) return ST_BAD_COMPRESSION_BUFFER;
+        if (is_fragment && !(hdr & 0x8000u) && csz != 0x1000u) return ST_BAD_COMPRESSION_BUFFER;
         ULONG pad = ((ULONG)(dc - dst) + offset) & 0xFFFu;
         if (pad) {
             ULONG fill = 0x1000u - pad;
@@ -713,10 +708,9 @@ static WINAPI NTSTATUS tt_RtlCompressBuffer(USHORT format, BYTE *uncompressed, U
     return ret;
 }
 
-static WINAPI NTSTATUS tt_RtlDecompressFragment(USHORT format, BYTE *uncompressed, ULONG uncompressed_size,
-    BYTE *compressed, ULONG compressed_size, ULONG offset, ULONG *final_size, void *workspace)
+static NTSTATUS decompress_impl(USHORT format, BYTE *uncompressed, ULONG uncompressed_size,
+    BYTE *compressed, ULONG compressed_size, ULONG offset, ULONG *final_size, bool is_fragment)
 {
-    (void)workspace;
     NTSTATUS st = ST_SUCCESS;
     USHORT fmt = format & COMP_FMT_MASK;
     if (fmt == COMP_FMT_NONE || fmt == COMP_FMT_DEFAULT) return ST_INVALID_PARAMETER;
@@ -726,7 +720,7 @@ static WINAPI NTSTATUS tt_RtlDecompressFragment(USHORT format, BYTE *uncompresse
     ULONG out_len = 0;
     NTSTATUS ret;
     if (fmt == COMP_FMT_LZNT1) {
-        ret = lznt1_decompress(uncompressed, uncompressed_size, compressed, compressed_size, offset, &out_len);
+        ret = lznt1_decompress(uncompressed, uncompressed_size, compressed, compressed_size, offset, &out_len, is_fragment);
     } else {
         if (offset == 0) {
             ret = xpress_decompress(uncompressed, uncompressed_size, compressed, compressed_size, &out_len);
@@ -748,10 +742,17 @@ static WINAPI NTSTATUS tt_RtlDecompressFragment(USHORT format, BYTE *uncompresse
     return ret;
 }
 
+static WINAPI NTSTATUS tt_RtlDecompressFragment(USHORT format, BYTE *uncompressed, ULONG uncompressed_size,
+    BYTE *compressed, ULONG compressed_size, ULONG offset, ULONG *final_size, void *workspace)
+{
+    (void)workspace;
+    return decompress_impl(format, uncompressed, uncompressed_size, compressed, compressed_size, offset, final_size, true);
+}
+
 static WINAPI NTSTATUS tt_RtlDecompressBuffer(USHORT format, BYTE *uncompressed, ULONG uncompressed_size,
     BYTE *compressed, ULONG compressed_size, ULONG *final_size)
 {
-    return tt_RtlDecompressFragment(format, uncompressed, uncompressed_size, compressed, compressed_size, 0, final_size, nullptr);
+    return decompress_impl(format, uncompressed, uncompressed_size, compressed, compressed_size, 0, final_size, false);
 }
 
 /* ================================================================== ALPC exports */
@@ -1173,7 +1174,7 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
                 dlen = (ULONG)msz_buf.size();
             }
         } else {
-            type = q.DefaultType;
+            type = q.DefaultType & 0xFFFFFFu;
             data = (const BYTE *)q.DefaultData;
             dlen = q.DefaultLength;
             if (!data) return ST_DATA_OVERRUN;
@@ -1274,13 +1275,14 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
                 exp(env, &src_us, &dst_us, &need);
                 return q.QueryRoutine(q.Name, 1 /* REG_SZ */, tmp.data(), need, ctx, q.EntryContext);
             }
-            /* REG_MULTI_SZ expanded into individual REG_SZ callbacks */
+            /* REG_MULTI_SZ expanded into individual REG_SZ callbacks (require trailing NUL word) */
             ULONG off = 0;
             while (off + 4 <= dlen) {
                 const WCHAR *w = (const WCHAR *)(data + off);
                 size_t n = 0;
                 while ((off + n * 2) < dlen && w[n]) n++;
                 ULONG bytes = (ULONG)((n + 1) * 2);
+                if (off + bytes + 2 > dlen) break;
                 NTSTATUS r = q.QueryRoutine(q.Name, 1, (void *)w, bytes, ctx, q.EntryContext);
                 if (r != ST_SUCCESS && r != ST_BUFFER_TOO_SMALL) return r;
                 off += bytes;
@@ -1316,7 +1318,7 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
                 h = topkey;
             }
         }
-        if (q.Flags & RTL_QREG_NOVALUE) {
+        if ((q.Flags & RTL_QREG_NOVALUE) && !q.Name) {
             if (q.QueryRoutine) {
                 NTSTATUS r = q.QueryRoutine(q.Name, 0, nullptr, 0, ctx, q.EntryContext);
                 if (r != ST_SUCCESS && r != ST_BUFFER_TOO_SMALL) { ret = r; break; }
@@ -1327,7 +1329,10 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
             if (q.Flags & RTL_QREG_REQUIRED) { ret = ST_OBJECT_NAME_NOT_FOUND; break; }
             continue;
         }
-        if (!q.Name) {
+        if ((q.Flags & RTL_QREG_SUBKEY) && !q.QueryRoutine && !(q.Flags & RTL_QREG_DIRECT)) {
+            continue;
+        }
+        if (!q.Name || (q.Flags & RTL_QREG_SUBKEY)) {
             if (q.Flags & RTL_QREG_DIRECT) { ret = ST_INVALID_PARAMETER; break; }
             ULONG count = 0;
             for (ULONG i = 0;;) {
@@ -1366,14 +1371,17 @@ static WINAPI NTSTATUS tt_RtlQueryRegistryValues(ULONG rel, const WCHAR *path,
                 qs = tt_nt_query_value_key_internal(h, &vn, 1, buf.data(), (ULONG)buf.size(), &need);
             }
             if (qs != ST_SUCCESS) {
-                if (q.Flags & RTL_QREG_REQUIRED) { ret = ST_OBJECT_NAME_NOT_FOUND; break; }
-                if (q.DefaultData) {
+                ULONG def_type = q.DefaultType & 0xFFFFFFu;
+                if (def_type != 0 /* REG_NONE */) {
                     NTSTATUS rs = report_val(nullptr, q);
-                    if (rs != ST_SUCCESS && ((q.Flags & RTL_QREG_DIRECT) || rs != ST_BUFFER_TOO_SMALL)) { ret = rs; break; }
+                    if (rs != ST_SUCCESS && rs != ST_BUFFER_TOO_SMALL) { ret = rs; break; }
+                } else if (q.Flags & RTL_QREG_REQUIRED) {
+                    ret = ST_OBJECT_NAME_NOT_FOUND;
+                    break;
                 }
             } else {
                 NTSTATUS rs = report_val(buf.data(), q);
-                if (rs != ST_SUCCESS && ((q.Flags & RTL_QREG_DIRECT) || rs != ST_BUFFER_TOO_SMALL)) { ret = rs; break; }
+                if (rs != ST_SUCCESS && rs != ST_BUFFER_TOO_SMALL) { ret = rs; break; }
                 if (q.Flags & RTL_QREG_DELETE) tt_nt_delete_value_key_internal(h, &vn);
             }
         }

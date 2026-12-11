@@ -610,12 +610,29 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
         memcpy(buf, &o, sizeof o);
         return ST_SUCCESS;
     }
+    case 23: {   /* SystemInterruptInformation: 24 bytes per logical processor */
+        ULONG sz = 24u * (ULONG)tt_ncpus();
+        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (len < sz || !buf) return ST_INFO_LENGTH_MISMATCH;
+        memset(buf, 0, sz);
+        return ST_SUCCESS;
+    }
     case 28: {   /* SYSTEM_TIME_ADJUSTMENT_QUERY { ULONG TimeAdjustment, TimeIncrement; BOOLEAN Enable; } */
         ULONG sz = 12;
         if (ret) memcpy(ret, &sz, sizeof sz);
         if (len != 12) return ST_INFO_LENGTH_MISMATCH;
         ULONG o[3] = { 156250, 156250, 1 };   /* no adjustment in effect (Enable at byte 8 = 1) */
         memcpy(buf, o, sizeof o);
+        return ST_SUCCESS;
+    }
+    case 37: {   /* SystemRegistryQuotaInformation: SYSTEM_REGISTRY_QUOTA_INFORMATION (16B x64, 12B i386) */
+        struct SYS_REG_QUOTA_ { ULONG RegistryQuotaAllowed, RegistryQuotaUsed; void *Reserved1; };
+        static_assert(sizeof(SYS_REG_QUOTA_) == (TT_64 ? 16 : 12), "SYSTEM_REGISTRY_QUOTA_INFORMATION");
+        ULONG sz = sizeof(SYS_REG_QUOTA_);
+        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (len < sz || !buf) return ST_INFO_LENGTH_MISMATCH;
+        SYS_REG_QUOTA_ o = { 0x40000000u, 0x00100000u, nullptr };
+        memcpy(buf, &o, sizeof o);
         return ST_SUCCESS;
     }
     case 55: return numa_info(false, buf, len, ret);
@@ -634,6 +651,23 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
     case 83: return proc_idle_cycle_time(buf, len, ret);
     case 88: return process_id_info(buf, len, ret);
     case 90: return boot_environment(buf, len, ret);
+    case 105: {   /* SystemProcessorBrandString: 48-byte CPUID brand string + NUL (49 bytes), 4-byte aligned buffer */
+        if (buf && ((uintptr_t)buf & 3u)) return (NTSTATUS)0x80000002u /* STATUS_DATATYPE_MISALIGNMENT */;
+        ULONG sz = 49;
+        if (ret) memcpy(ret, &sz, sizeof sz);
+        if (len < sz || !buf) return ST_INFO_LENGTH_MISMATCH;
+        char brand[49] = {};
+        unsigned int max_ext = 0, b_reg = 0, c_reg = 0, d_reg = 0;
+        if (__get_cpuid(0x80000000u, &max_ext, &b_reg, &c_reg, &d_reg) && max_ext >= 0x80000004u) {
+            unsigned int regs[12] = {};
+            for (unsigned int i = 0; i < 3; i++)
+                __get_cpuid(0x80000002u + i, &regs[i * 4 + 0], &regs[i * 4 + 1], &regs[i * 4 + 2], &regs[i * 4 + 3]);
+            memcpy(brand, regs, 48);
+        }
+        brand[48] = '\0';
+        memcpy(buf, brand, 49);
+        return ST_SUCCESS;
+    }
     case 140: {   /* SystemBootLogoInformation: SYSTEM_BOOT_LOGO_INFORMATION { ULONG Flags; ULONG BitmapOffset; } */
         ULONG sz = 8;
         if (ret) memcpy(ret, &sz, sizeof sz);
@@ -668,7 +702,7 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
         memcpy(buf, &z, sizeof z);
         return ST_SUCCESS;
     }
-    /* (classes 53, 57 and 148, the other process lists, come here: they would have to list tt_visible_processes, as class 5) */
+    /* (classes 53 and 148, the other process lists, come here: they would have to list tt_visible_processes, as class 5) */
     default:
         if (tt_debug) TT_TRACE("NtQuerySystemInformation: unsupported class %d (len %u)\n", cls, (unsigned)len);
         if (ret) { ULONG zero = 0; memcpy(ret, &zero, sizeof zero); }

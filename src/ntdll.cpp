@@ -1548,20 +1548,28 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
     }
     case 8: {   /* SystemProcessorPerformanceInformation: one entry per CPU from /proc/stat */
         int n = tt_ncpus();
-        if (!need(48 * (ULONG)n)) return ST_INFO_LENGTH_MISMATCH;
-        memset(b, 0, 48 * (size_t)n);
+        if (len < 48 || !b) {
+            if (ret) { ULONG need_sz = 48 * (ULONG)n; memcpy(ret, &need_sz, sizeof need_sz); }
+            return ST_INFO_LENGTH_MISMATCH;
+        }
+        int cnt = (int)(len / 48);
+        if (cnt > n) cnt = n;
+        ULONG written = 48 * (ULONG)cnt;
+        memset(b, 0, written);
         /* by logical processor index (bug: indexed by Linux CPU number, wrong when the process
            runs on CPUs 4-7, and per-CPU sums disagreed with GetSystemTimes) */
         std::vector<tt_cpu_time> c((size_t)n);
         tt_cpu_times(c.data(), n);
-        for (int i = 0; i < n; i++) {
+        for (int i = 0; i < cnt; i++) {
             int64_t *e = (int64_t *)(b + 48 * i);
             e[0] = (int64_t)c[(size_t)i].idle; e[1] = (int64_t)c[(size_t)i].kernel; e[2] = (int64_t)c[(size_t)i].user;
             e[3] = (int64_t)c[(size_t)i].dpc; e[4] = (int64_t)c[(size_t)i].irq;   /* DpcTime, InterruptTime */
         }
+        if (ret) memcpy(ret, &written, sizeof written);
         return ST_SUCCESS;
     }
-    case 5: {   /* SystemProcessInformation: all live prefix processes and their threads */
+    case 5: case 57: {   /* SystemProcessInformation / SystemExtendedProcessInformation: all live prefix processes and their threads */
+        bool ext = (cls == 57);
         struct SYS_THREAD_INFO_ {
             alignas(8) LONGLONG KernelTime, UserTime, CreateTime;
             ULONG WaitTime;
@@ -1569,6 +1577,11 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             HANDLE UniqueProcess, UniqueThread;
             LONG Priority, BasePriority;
             ULONG ContextSwitches, ThreadState, WaitReason, Reserved;
+        };
+        struct SYS_EXT_THREAD_INFO_ {
+            SYS_THREAD_INFO_ ThreadInfo;
+            void *StackBase, *StackLimit, *Win32StartAddress, *TebBase;
+            ULONG_PTR Reserved2, Reserved3, Reserved4;
         };
         struct SYS_PROC_INFO_ {
             ULONG NextEntryOffset, NumberOfThreads;
@@ -1585,6 +1598,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             alignas(8) ULONGLONG IoCounters[6];
         };
         static_assert(sizeof(SYS_THREAD_INFO_) == (TT_64 ? 0x50 : 0x40), "SYSTEM_THREAD_INFORMATION size");
+        static_assert(sizeof(SYS_EXT_THREAD_INFO_) == (TT_64 ? 0x88 : 0x60), "SYSTEM_EXTENDED_THREAD_INFORMATION size");
         static_assert(offsetof(SYS_THREAD_INFO_, StartAddress) == (TT_64 ? 0x20 : 0x1C), "StartAddress offset");
         static_assert(offsetof(SYS_THREAD_INFO_, UniqueProcess) == (TT_64 ? 0x28 : 0x20), "ClientId offset");
         static_assert(sizeof(SYS_PROC_INFO_) == (TT_64 ? 0x100 : 0xB8), "SYSTEM_PROCESS_INFORMATION size");
@@ -1592,7 +1606,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         static_assert(offsetof(SYS_PROC_INFO_, UniqueProcessId) == (TT_64 ? 0x50 : 0x44), "UniqueProcessId offset");
         static_assert(offsetof(SYS_PROC_INFO_, HandleCount) == (TT_64 ? 0x60 : 0x4C), "HandleCount offset");
 
-        struct thr_rec { DWORD tid; void *start; uint64_t create_time; };
+        struct thr_rec { DWORD tid; void *start, *win32_start, *teb; uint64_t create_time; };
         struct proc_rec { DWORD pid, ppid, handles, session; uint64_t create_time; std::u16string name; std::vector<thr_rec> threads; };
         auto base_u16 = [](const std::u16string &path) -> std::u16string {
             size_t s = path.find_last_of(u"\\/");
@@ -1621,25 +1635,26 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
                 if (t->finished) continue;
                 uint64_t ct = t->create_time ? t->create_time : now_ft;
                 if (!min_ct || ct < min_ct) min_ct = ct;
-                self_p.threads.push_back({ (DWORD)t->tid, fallback_start, ct });
+                self_p.threads.push_back({ (DWORD)t->tid, fallback_start, t->win32_start ? t->win32_start : fallback_start, t->teb, ct });
             }
             pthread_mutex_unlock(&tt_threads_lock);
             if (min_ct) self_p.create_time = min_ct;
-            if (self_p.threads.empty()) self_p.threads.push_back({ self_pid, fallback_start, self_p.create_time });
+            if (self_p.threads.empty()) self_p.threads.push_back({ self_pid, fallback_start, fallback_start, nullptr, self_p.create_time });
             procs.push_back(std::move(self_p));
         }
         for (const tt_procinfo &pi : tt_visible_processes()) {   /* the others a program can see */
             if (pi.pid == self_pid) continue;
             proc_rec pr = { pi.pid, pi.ppid, 0, pi.session, now_ft, base_u16(wide(pi.image.c_str())), {} };
             if (pr.name.empty()) pr.name = u"titania.exe";
-            for (DWORD tid : tt_process_threads(pi, &pr.handles)) pr.threads.push_back({ tid, fallback_start, now_ft });
+            for (DWORD tid : tt_process_threads(pi, &pr.handles)) pr.threads.push_back({ tid, fallback_start, fallback_start, nullptr, now_ft });
             procs.push_back(std::move(pr));
         }
 
+        ULONG th_sz = ext ? (ULONG)sizeof(SYS_EXT_THREAD_INFO_) : (ULONG)sizeof(SYS_THREAD_INFO_);
         ULONG total = 0;
         std::vector<ULONG> entry_sizes(procs.size());
         for (size_t i = 0; i < procs.size(); i++) {
-            ULONG sz = (ULONG)sizeof(SYS_PROC_INFO_) + (ULONG)sizeof(SYS_THREAD_INFO_) * (ULONG)procs[i].threads.size() +
+            ULONG sz = (ULONG)sizeof(SYS_PROC_INFO_) + th_sz * (ULONG)procs[i].threads.size() +
                        (ULONG)(procs[i].name.size() + 1) * 2u;
             if (i + 1 < procs.size()) sz = (sz + 7u) & ~7u;
             entry_sizes[i] = sz;
@@ -1652,7 +1667,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         for (size_t i = 0; i < procs.size(); i++) {
             const proc_rec &pr = procs[i];
             uint8_t *ep = b + pos;
-            ULONG name_off = (ULONG)sizeof(SYS_PROC_INFO_) + (ULONG)sizeof(SYS_THREAD_INFO_) * (ULONG)pr.threads.size();
+            ULONG name_off = (ULONG)sizeof(SYS_PROC_INFO_) + th_sz * (ULONG)pr.threads.size();
             WCHAR *nm = (WCHAR *)(ep + name_off);
             memcpy(nm, pr.name.c_str(), (pr.name.size() + 1) * 2);
 
@@ -1681,7 +1696,15 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
                 sti.BasePriority = 8;
                 sti.ContextSwitches = 1;
                 sti.ThreadState = (pr.pid == self_pid && pr.threads[j].tid == self_tid) ? 2 /* Running */ : 5 /* Waiting */;
-                memcpy(ep + sizeof(SYS_PROC_INFO_) + j * sizeof(SYS_THREAD_INFO_), &sti, sizeof sti);
+                if (ext) {
+                    SYS_EXT_THREAD_INFO_ eti = {};
+                    eti.ThreadInfo = sti;
+                    eti.Win32StartAddress = pr.threads[j].win32_start;
+                    eti.TebBase = pr.threads[j].teb;
+                    memcpy(ep + sizeof(SYS_PROC_INFO_) + j * sizeof(SYS_EXT_THREAD_INFO_), &eti, sizeof eti);
+                } else {
+                    memcpy(ep + sizeof(SYS_PROC_INFO_) + j * sizeof(SYS_THREAD_INFO_), &sti, sizeof sti);
+                }
             }
             pos += entry_sizes[i];
         }
@@ -1843,6 +1866,35 @@ static bool self_process(HANDLE h)
 }
 static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest = true)
 {
+    if (probe_guest && ret) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
+    }
+    /* Windows validates information class and fixed buffer length before referencing the handle */
+    constexpr ULONG pbi_min = TT_64 ? 48u : 24u;
+    constexpr ULONG vmc_sz = TT_64 ? 88u : 44u, vmc_ex_sz = TT_64 ? 96u : 48u, vmc_ex2_sz = TT_64 ? 112u : 64u;
+    {
+        ULONG expect = 0;
+        switch (cls) {
+        case 0: if (len < pbi_min) expect = pbi_min; break;
+        case 2: if (len != 48u) expect = 48u; break;
+        case 3: if (len != vmc_sz && len != vmc_ex_sz && len != vmc_ex2_sz) expect = vmc_sz; break;
+        case 4: if (len != 32u) expect = 32u; break;
+        case 7: case 26: case 49: if (len != (ULONG)sizeof(ULONG_PTR)) expect = (ULONG)sizeof(ULONG_PTR); break;
+        case 12: case 20: case 24: case 29: case 31: case 34: case 36: case 39: if (len != 4u) expect = 4u; break;
+        case 30: if (len != (ULONG)sizeof(HANDLE)) expect = (ULONG)sizeof(HANDLE); break;
+        case 37: if (len != (TT_64 ? 64u : 48u)) expect = TT_64 ? 64u : 48u; break;
+        case 52: case 97: if (len != 8u) expect = 8u; break;
+        case 77: if (len != 12u) expect = 12u; break;
+        case 88: if (len != 56u) expect = 56u; break;
+        case 18: case 22: case 27: case 33: case 43: case 58: case 64: break;
+        default: if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); } return ST_INVALID_INFO_CLASS;
+        }
+        if (expect) {
+            if (ret) memcpy(ret, &expect, sizeof expect);
+            return ST_INFO_LENGTH_MISMATCH;
+        }
+    }
     /* one check for every class (process_of gives the same answers): a process handle with a query right (bug: any handle was taken, a thread's and a closed one too, and a handle
      * opened with SYNCHRONIZE only could query) */
     {
@@ -1852,7 +1904,6 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     }
     if (probe_guest) {
         NTSTATUS pst = 0;
-        if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
         size_t buf_align = (cls == 30 && len == sizeof(HANDLE)) ? 4u
                          : (cls == 49 && len == sizeof(ULONG_PTR)) ? sizeof(ULONG_PTR) : 1u;
         if (len && !tt_probe_write_aligned(buf, len, buf_align, &pst)) return (NTSTATUS_)pst;
@@ -1889,6 +1940,75 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         }
         memcpy(b, &o, sizeof o);
         if (ret) { ULONG sz = sizeof(PBI); memcpy(ret, &sz, sizeof sz); }
+        return ST_SUCCESS;
+    }
+    case 2: {   /* ProcessIoCounters: IO_COUNTERS (48 bytes) */
+        if (!exact(48)) return ST_INFO_LENGTH_MISMATCH;
+        DWORD pid = (DWORD)getpid(), ppid = 0, status = 0x103;
+        if (h != (HANDLE)(LONG_PTR)-1) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
+        uint64_t io[6] = {};
+        char ppath[48];
+        snprintf(ppath, sizeof ppath, "/proc/%u/io", (unsigned)pid);
+        if (FILE *f = fopen(ppath, "r")) {
+            char line[128];
+            while (fgets(line, sizeof line, f)) {
+                unsigned long long v = 0;
+                if (sscanf(line, "syscr: %llu", &v) == 1) io[0] = v;
+                else if (sscanf(line, "syscw: %llu", &v) == 1) io[1] = v;
+                else if (sscanf(line, "read_bytes: %llu", &v) == 1) io[3] = v;
+                else if (sscanf(line, "write_bytes: %llu", &v) == 1) io[4] = v;
+            }
+            fclose(f);
+        }
+        io[2] = io[0] + io[1] ? io[0] + io[1] : 1;   /* OtherOperationCount */
+        memcpy(b, io, sizeof io);
+        return ST_SUCCESS;
+    }
+    case 3: {   /* ProcessVmCounters: VM_COUNTERS / VM_COUNTERS_EX / VM_COUNTERS_EX2 */
+        struct VMC_EX2 {
+            SIZE_T PeakVirtualSize, VirtualSize;
+            ULONG PageFaultCount;
+            SIZE_T PeakWorkingSetSize, WorkingSetSize;
+            SIZE_T QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage;
+            SIZE_T QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage;
+            SIZE_T PagefileUsage, PeakPagefileUsage;
+            SIZE_T PrivateUsage;
+            SIZE_T PrivateWorkingSetSize;
+            alignas(8) ULONGLONG SharedCommitUsage;
+        };
+        static_assert(sizeof(VMC_EX2) == vmc_ex2_sz, "VM_COUNTERS_EX2");
+        if (!b || (len != vmc_sz && len != vmc_ex_sz && len != vmc_ex2_sz)) {
+            if (ret) memcpy(ret, &vmc_sz, sizeof vmc_sz);
+            return ST_INFO_LENGTH_MISMATCH;
+        }
+        DWORD pid = (DWORD)getpid(), ppid = 0, status = 0x103;
+        if (h != (HANDLE)(LONG_PTR)-1) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
+        unsigned long long vm_peak = 0, vm_size = 0, vm_hwm = 0, vm_rss = 0, vm_data = 0;
+        char ppath[48];
+        snprintf(ppath, sizeof ppath, "/proc/%u/status", (unsigned)pid);
+        if (FILE *f = fopen(ppath, "r")) {
+            char line[160];
+            while (fgets(line, sizeof line, f)) {
+                unsigned long long kb = 0;
+                if (sscanf(line, "VmPeak: %llu kB", &kb) == 1) vm_peak = kb * 1024ull;
+                else if (sscanf(line, "VmSize: %llu kB", &kb) == 1) vm_size = kb * 1024ull;
+                else if (sscanf(line, "VmHWM: %llu kB", &kb) == 1) vm_hwm = kb * 1024ull;
+                else if (sscanf(line, "VmRSS: %llu kB", &kb) == 1) vm_rss = kb * 1024ull;
+                else if (sscanf(line, "VmData: %llu kB", &kb) == 1) vm_data = kb * 1024ull;
+            }
+            fclose(f);
+        }
+        VMC_EX2 o = {};
+        o.VirtualSize = (SIZE_T)vm_size;
+        o.PeakVirtualSize = (SIZE_T)(vm_peak ? vm_peak : vm_size);
+        o.WorkingSetSize = (SIZE_T)(vm_rss ? vm_rss : 4096ull);
+        o.PeakWorkingSetSize = (SIZE_T)(vm_hwm ? vm_hwm : o.WorkingSetSize);
+        o.PagefileUsage = (SIZE_T)(vm_data ? vm_data : o.WorkingSetSize);
+        o.PeakPagefileUsage = o.PagefileUsage;
+        o.PrivateUsage = o.PagefileUsage;
+        o.PrivateWorkingSetSize = o.WorkingSetSize;
+        memcpy(b, &o, len);
+        if (ret) memcpy(ret, &len, sizeof len);
         return ST_SUCCESS;
     }
     /* the debug port (debugapi.cpp): a Windows debugger attached through the debugger API, never a Linux tracer */
@@ -2925,6 +3045,12 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
             s += wide(user_name);
         }
         else if (o && tt_alpc::port_object_name(o.get(), s)) {}
+        else if (o && o->type == TT_OBJ_KEY) {
+            extern LONG tt_reg_key_names(HANDLE h, std::u16string *name, std::u16string *cls, std::u16string *path, int *hive, uint64_t *time);
+            std::u16string kname, kcls, kpath; int khive = 0;
+            if (LONG e = tt_reg_key_names(h, &kname, &kcls, &kpath, &khive, NULL)) return reg_status(e);
+            s = khive == 4 ? u"\\REGISTRY" : (khive == 0 ? u"\\REGISTRY\\MACHINE" : khive == 3 ? u"\\REGISTRY\\A" : u"\\REGISTRY\\USER") + (khive == 1 ? u"\\" + wide(user_sid_string()) : u"") + kpath;
+        }
         else if (o && o->type == TT_OBJ_FILE && o->u.file.path) { std::u16string w = win_name(o->u.file.path); s = w.size() > 2 ? tt_fp::nt_path(w) : w; }
         else if (o && o->type == TT_OBJ_FILE && o->u.file.pipe) {
             std::string pn; bool pdir = false;
@@ -4104,6 +4230,18 @@ static WINAPI NTSTATUS_ tt_NtLoadKeyEx(OBJECT_ATTRIBUTES_ *key, OBJECT_ATTRIBUTE
         if (NTSTATUS_ st = tt_nt_ref(event, TT_OBJ_EVENT, ev_ref)) return st;
     }
     if (out) { HANDLE null_h = NULL; memcpy(out, &null_h, sizeof null_h); }
+    if (out && !(flags & 0x10u /* REG_APP_HIVE */)) return (NTSTATUS_)0xC00000F5u; /* STATUS_INVALID_PARAMETER_7 */
+    if (flags & 0x10u /* REG_APP_HIVE */) {
+        std::u16string path;
+        if (NTSTATUS_ st = nt_to_win32(file, path)) return st;
+        FN(rlak, "advapi32", RegLoadAppKeyW, LONG (WINAPI *RegLoadAppKeyW_t)(const WCHAR *, HANDLE *, DWORD, DWORD, DWORD));
+        HANDLE ah = NULL;
+        LONG r = rlak((const WCHAR *)path.c_str(), &ah, access, 0, 0);
+        if (r) return reg_status(r);
+        if (out) memcpy(out, &ah, sizeof ah);
+        else tt_handle_close(ah);
+        return ST_SUCCESS;
+    }
     NTSTATUS_ st = tt_NtLoadKey2(key, file, flags);
     if (!st && out) st = tt_NtOpenKeyEx(out, access, key, 0);
     return st;

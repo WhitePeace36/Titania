@@ -251,68 +251,88 @@ static WINAPI BOOL tt_ConvertStringSecurityDescriptorToSecurityDescriptorW(const
 
 /* ------------------------------------------------------------------ account lookup */
 
-static int put_name(const char *src, WCHAR *dst, DWORD *len, bool &small)
+static bool is_local_sys_u8(const char *s)
 {
-    DWORD n = (DWORD)strlen(src);
-    if (!dst || *len < n + 1) { *len = n + 1; small = true; return 0; }
-    for (DWORD i = 0; i <= n; i++) dst[i] = (WCHAR)(unsigned char)src[i];
-    *len = n;
-    return 1;
+    if (!s || !*s) return true;
+    const char *p = s;
+    if (p[0] == '\\' && p[1] == '\\') p += 2;
+    if (!*p || !strcmp(p, ".") || !strcasecmp(p, "localhost")) return true;
+    std::string comp = tt_fp::computer_name();
+    return !strcasecmp(p, comp.c_str());
+}
+static bool is_local_sys_w(const WCHAR *sys)
+{
+    if (!sys || !*sys) return true;
+    char *s = tt_w2u(sys, -1);
+    bool ok = !s || is_local_sys_u8(s);
+    free(s);
+    return ok;
 }
 static WINAPI BOOL tt_LookupAccountSidW(const WCHAR *sys, const void *sid, WCHAR *name, DWORD *nlen, WCHAR *dom, DWORD *dlen, int *use)
 {
-    (void)sys;
+    if (!is_local_sys_w(sys)) { tt_set_last_error(1722 /* RPC_S_SERVER_UNAVAILABLE */); return FALSE; }
     if (!sid_valid(sid) || !nlen || !dlen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     char user[256] = "user", host[256];
     snprintf(user, sizeof user, "%s", tt_user_name());
     snprintf(host, sizeof host, "%s", tt_fp::computer_name().c_str());   /* GetComputerName's (was the live host name, all of it) */
     const char *n = NULL, *d = NULL; int t = 0;
-    sid_buf us = user_sid(), ng = none_group_sid();
+    sid_buf us = user_sid(), ng = none_group_sid(), mdom = us;
+    mdom.b[1] = 4;
     if (sid_eq(sid, us.b)) { n = user; d = host; t = 1; }
+    else if (sid_eq(sid, mdom.b)) { n = host; d = host; t = 3 /* SidTypeDomain */; }
     else if (sid_eq(sid, ng.b)) { n = "None"; d = host; t = 2; }
     else for (const wk &w : known) { sid_buf b = wk_sid(w); if (sid_eq(sid, b.b)) { n = w.name; d = w.domain; t = w.use; break; } }
     if (!n) { tt_set_last_error(1332 /* ERROR_NONE_MAPPED */); return FALSE; }
+    DWORD ln = (DWORD)strlen(n), ld = (DWORD)strlen(d);
     bool small = false;
-    put_name(n, name, nlen, small); put_name(d, dom, dlen, small);
+    if (*nlen < ln + 1) { *nlen = ln + 1; small = true; } else { if (name) for (DWORD i = 0; i <= ln; i++) name[i] = (WCHAR)(unsigned char)n[i]; *nlen = ln; }
+    if (*dlen < ld + 1) { *dlen = ld + 1; small = true; } else { if (dom) for (DWORD i = 0; i <= ld; i++) dom[i] = (WCHAR)(unsigned char)d[i]; *dlen = ld; }
     if (small) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (use) *use = t;
     return TRUE;
 }
 static WINAPI BOOL tt_LookupAccountSidA(const char *sys, const void *sid, char *name, DWORD *nlen, char *dom, DWORD *dlen, int *use)
 {
-    (void)sys;
+    if (!is_local_sys_u8(sys)) { tt_set_last_error(1722 /* RPC_S_SERVER_UNAVAILABLE */); return FALSE; }
     if (!nlen || !dlen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     WCHAR wn[256], wd[256]; DWORD a = 256, b = 256;
     if (!tt_LookupAccountSidW(NULL, sid, wn, &a, wd, &b, use)) return FALSE;
     char *un = tt_w2acp(wn, -1), *ud = tt_w2acp(wd, -1);
     DWORD ln = (DWORD)strlen(un), ld = (DWORD)strlen(ud); bool small = false;
-    if (!name || *nlen < ln + 1) { *nlen = ln + 1; small = true; } else { memcpy(name, un, ln + 1); *nlen = ln; }
-    if (!dom || *dlen < ld + 1) { *dlen = ld + 1; small = true; } else { memcpy(dom, ud, ld + 1); *dlen = ld; }
+    if (*nlen < ln + 1) { *nlen = ln + 1; small = true; } else { if (name) memcpy(name, un, ln + 1); *nlen = ln; }
+    if (*dlen < ld + 1) { *dlen = ld + 1; small = true; } else { if (dom) memcpy(dom, ud, ld + 1); *dlen = ld; }
     free(un); free(ud);
     if (small) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     return TRUE;
 }
 WINAPI BOOL tt_sec::tt_LookupAccountNameW(const WCHAR *sys, const WCHAR *acct, void *sid, DWORD *slen, WCHAR *dom, DWORD *dlen, int *use)
 {
-    (void)sys;
-    if (!acct || !slen || !dlen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    char *a = tt_w2u(acct, -1), *bs = strrchr(a, '\\');
-    const char *name = bs ? bs + 1 : a;
-    const char *u = tt_user_name();
+    if (!is_local_sys_w(sys)) { tt_set_last_error(1722 /* RPC_S_SERVER_UNAVAILABLE */); return FALSE; }
+    if (!slen || !dlen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string host = tt_fp::computer_name();   /* the user's domain: the computer (bug: "TITANIA", LookupAccountSid said the computer) */
     sid_buf s; const char *d = host.c_str(); int t = 1; bool ok = false;
-    if (u && !strcasecmp(name, u)) { s = user_sid(); ok = true; }
-    else {
-        const char *canon = !strcasecmp(name, "LocalService") ? "LOCAL SERVICE"
-                          : !strcasecmp(name, "NetworkService") ? "NETWORK SERVICE"
-                          : !strcasecmp(name, "LocalSystem") ? "SYSTEM" : name;
-        for (const wk &w : known) if (!strcasecmp(canon, w.name)) { s = wk_sid(w); d = w.domain; t = w.use; ok = true; break; }
+    if (!acct || !*acct) {
+        s = user_sid(); s.b[1] = 4; d = host.c_str(); t = 3 /* SidTypeDomain */; ok = true;
+    } else {
+        char *a = tt_w2u(acct, -1), *bs = strrchr(a, '\\');
+        const char *name = bs ? bs + 1 : a;
+        const char *u = tt_user_name();
+        if (u && !strcasecmp(name, u)) { s = user_sid(); ok = true; }
+        else if (!strcasecmp(name, host.c_str())) { s = user_sid(); s.b[1] = 4; t = 3; ok = true; }
+        else {
+            const char *canon = !strcasecmp(name, "LocalService") ? "LOCAL SERVICE"
+                              : !strcasecmp(name, "NetworkService") ? "NETWORK SERVICE"
+                              : !strcasecmp(name, "LocalSystem") ? "SYSTEM" : name;
+            for (const wk &w : known) if (!strcasecmp(canon, w.name)) { s = wk_sid(w); d = w.domain; t = w.use; ok = true; break; }
+        }
+        free(a);
     }
-    free(a);
     if (!ok) { tt_set_last_error(1332); return FALSE; }
     DWORD l = sid_len(s.b); bool small = false;
     if (!sid || *slen < l) { *slen = l; small = true; } else { memcpy(sid, s.b, l); *slen = l; }
-    put_name(d, dom, dlen, small);
+    DWORD ld = (DWORD)strlen(d);
+    if (!dom || *dlen < ld + 1) { *dlen = ld + 1; small = true; }
+    else { for (DWORD i = 0; i <= ld; i++) dom[i] = (WCHAR)(unsigned char)d[i]; *dlen = small ? ld + 1 : ld; }
     if (small) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (use) *use = t;
     return TRUE;
@@ -320,16 +340,17 @@ WINAPI BOOL tt_sec::tt_LookupAccountNameW(const WCHAR *sys, const WCHAR *acct, v
 /* (it was unresolved: an import that returned 0 without an error) */
 static WINAPI BOOL tt_LookupAccountNameA(const char *sys, const char *acct, void *sid, DWORD *slen, char *dom, DWORD *dlen, int *use)
 {
-    (void)sys;
-    if (!acct || !slen || !dlen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    WCHAR *wa = tt_acp2w(acct, -1), wd[256]; DWORD wl = 256;
+    if (!is_local_sys_u8(sys)) { tt_set_last_error(1722 /* RPC_S_SERVER_UNAVAILABLE */); return FALSE; }
+    if (!slen || !dlen) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    WCHAR *wa = acct ? tt_acp2w(acct, -1) : NULL, wd[256]; DWORD wl = 256;
     BOOL ok = tt_sec::tt_LookupAccountNameW(NULL, wa, sid, slen, wd, &wl, use);
     free(wa);
     bool small = !ok && tt_get_last_error() == ERROR_INSUFFICIENT_BUFFER;
     if (!ok && !small) return FALSE;
     char *ud = tt_w2acp(wd, -1);
     DWORD ld = (DWORD)strlen(ud);
-    if (!dom || *dlen < ld + 1) { *dlen = ld + 1; small = true; } else { memcpy(dom, ud, ld + 1); *dlen = ld; }
+    if (!dom || *dlen < ld + 1) { *dlen = ld + 1; small = true; }
+    else { memcpy(dom, ud, ld + 1); *dlen = small ? ld + 1 : ld; }
     free(ud);
     if (small) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     return TRUE;
@@ -341,7 +362,8 @@ WINAPI BOOL tt_sec::tt_InitializeSecurityDescriptor(SD_ *sd, DWORD rev) { if (!s
 static WINAPI BOOL tt_IsValidSecurityDescriptor(const SD_ *sd)
 {
     sd_view v;
-    return view_sd(sd, (size_t)-1, v);
+    if (!view_sd(sd, (size_t)-1, v)) { tt_set_last_error(1338 /* ERROR_INVALID_SECURITY_DESCR */); return FALSE; }
+    return TRUE;
 }
 static WINAPI DWORD tt_GetSecurityDescriptorLength(const SD_ *sd)
 {
@@ -379,7 +401,9 @@ static WINAPI BOOL tt_SetSecurityDescriptorGroup(SD_ *sd, void *grp, BOOL def) {
 static WINAPI BOOL tt_SetSecurityDescriptorSacl(SD_ *sd, BOOL present, void *sacl, BOOL def) { if (!sd_settable(sd)) return FALSE; sd->Sacl = present ? sacl : NULL; sd->Control = (WORD)((sd->Control & ~0x30u) | (present ? 0x10 : 0) | (def ? 0x20 : 0)); return TRUE; }
 WINAPI BOOL tt_sec::tt_InitializeAcl(ACL_ *acl, DWORD len, DWORD rev)
 {
-    if (!acl || len < sizeof(ACL_) || len > 0xFFFF || (rev != 2 && rev != 4)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!acl) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (len < sizeof(ACL_)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (len > 0xFFFF || rev < 2 || rev > 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     acl->AclRevision = (BYTE)rev; acl->Sbz1 = 0; acl->AclSize = (WORD)(len & ~3u); acl->AceCount = 0; acl->Sbz2 = 0;
     return TRUE;
 }
@@ -461,7 +485,7 @@ static WINAPI BOOL tt_DeleteAce(ACL_ *acl, DWORD i)
  * revision 3; the ACL's revision is raised to the one given. */
 static WINAPI BOOL tt_AddAce(ACL_ *acl, DWORD rev, DWORD start, void *list, DWORD list_len)
 {
-    if (!acl || acl->AclRevision < 2 || acl->AclRevision > 4 || acl->AclSize < sizeof(ACL_) || rev < 2 || rev > 4 || !list) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!acl || acl->AclRevision < 2 || acl->AclRevision > 4 || acl->AclSize < sizeof(ACL_) || !list) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (list_len > (DWORD)(acl->AclSize - sizeof(ACL_))) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     BYTE *l = (BYTE *)list, *p = l, *lend = l + list_len;
     DWORD add = 0;

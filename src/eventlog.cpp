@@ -85,6 +85,7 @@ std::string log_of(const std::u16string &name)
     for (const char16_t *b : builtin) { bool seen = false; for (auto &l : logs) seen |= lower(l) == lower(b); if (!seen) logs.push_back(b); }
     for (auto &l : logs) if (lower(l) == lower(name)) { tt::U8 u((const WCHAR *)l.c_str()); return u.c_str(); }
     for (auto &l : logs) if (log_has_source(l, name)) { tt::U8 u((const WCHAR *)l.c_str()); return u.c_str(); }
+    if (lower(name) == u"eventlog") return "System";
     return "Application";
 }
 /* a server name: NULL, empty or this computer are local */
@@ -145,6 +146,8 @@ bool header_ok(const ELFHDR &h, uint64_t size)
     return h.HeaderSize == 48 && h.Signature == LFLE && h.EndHeaderSize == 48 && h.StartOffset >= 48 && h.StartOffset <= h.EndOffset &&
            (uint64_t)h.EndOffset + sizeof(ELFEOF) <= size && h.OldestRecordNumber <= h.CurrentRecordNumber && h.OldestRecordNumber >= 1;
 }
+std::vector<uint8_t> build(bool ansi, const EVREC &base, const char16_t *source, const char16_t *computer, const uint8_t *sid, DWORD sidlen,
+                           const std::vector<std::u16string> &strs, const uint8_t *data, DWORD dlen);
 /* the log's file, opened and locked (shared or exclusive), its header read. An empty file gets a new header. A
  * header that is not right is never wiped: readers fail (ERROR_EVENTLOG_FILE_CORRUPT), a writer puts the file
  * aside as <log>.evt.corrupt (for whoever wants to look at it) and starts a new log. */
@@ -205,6 +208,23 @@ struct LogFile {
                 h = { 48, LFLE, 1, 1, 48, 48, 1, 1, 0, 0, 0, 48 };   /* new: the first record will be number 1 */
                 ELFEOF e = eof_of(h);
                 if (!pwrite_all(fd, &h, sizeof h, 0) || !pwrite_all(fd, &e, sizeof e, 48)) { close(); err = ERROR_ACCESS_DENIED; return false; }
+                if (log == "System") {
+                    /* Seed initial Windows System boot records (incl. EVENT_EventlogStarted 0x80001775). */
+                    typedef BOOL (WINAPI *gcn_t)(WCHAR *, DWORD *);
+                    WCHAR comp[64] = { 0 }; DWORD cn = 64;
+                    if (auto gcn = lookup<gcn_t>("kernel32", "GetComputerNameW")) gcn(comp, &cn);
+                    uint8_t zeros[24] = {};
+                    std::vector<std::u16string> empty_strs;
+                    DWORD now = (DWORD)time(NULL);
+                    for (int k = 0; k < 10; k++) {
+                        EVREC r = {};
+                        r.TimeGenerated = r.TimeWritten = now;
+                        r.EventID = k == 0 ? 0x80001775u /* EVENT_EventlogStarted */ : (0x40001776u + (DWORD)k);
+                        r.EventType = 4 /* EVENTLOG_INFORMATION_TYPE */;
+                        std::vector<uint8_t> rec = build(false, r, u"EventLog", (const char16_t *)comp, nullptr, 0, empty_strs, zeros, sizeof zeros);
+                        append(rec, 20u << 20, 0);
+                    }
+                }
             } else if (!pread_all(fd, &h, sizeof h, 0) || !header_ok(h, (uint64_t)st.st_size)) {
                 if (!writer) { close(); err = ERROR_EVENTLOG_FILE_CORRUPT_; return false; }
                 if (!set_aside()) { err = ERROR_EVENTLOG_FILE_CORRUPT_; return false; }
@@ -325,8 +345,8 @@ std::vector<uint8_t> build(bool ansi, const EVREC &base, const char16_t *source,
     std::vector<uint8_t> v(sizeof(EVREC));
     EVREC r = base;
     if (ansi) { put_stra(v, source); put_stra(v, computer); } else { put_str16(v, source); put_str16(v, computer); }
-    align4(v);
-    r.UserSidLength = sidlen; r.UserSidOffset = sidlen ? (DWORD)v.size() : 0;
+    while (v.size() % 8) v.push_back(0);
+    r.UserSidLength = sidlen; r.UserSidOffset = (DWORD)v.size();
     if (sidlen) put(v, sid, sidlen);
     r.StringOffset = (DWORD)v.size(); r.NumStrings = (WORD)strs.size();
     for (auto &s : strs) if (ansi) put_stra(v, s.c_str()); else put_str16(v, s.c_str());
@@ -378,7 +398,7 @@ struct EvHandle {
     bool is_backup = false; std::string backup_path;
     int refs = 1;                                  /* the handle list's, and each call's (under lock) */
     pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; /* the read position */
-    bool started = false; DWORD next = 0, next_off = 0;
+    bool started = false, last_fwd = true; DWORD next = 0, next_off = 0;
     tt_object *notify_evt = nullptr;               /* guarded by lock */
     ~EvHandle() { if (notify_evt) tt_object_release(notify_evt); }
 };
@@ -508,7 +528,13 @@ BOOL read_log(HANDLE h, DWORD flags, DWORD offset, void *buf, DWORD size, DWORD 
         if (offset < oldest || offset >= end) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         at = offset;
     } else {
-        at = e->started ? e->next : fwd ? oldest : end - 1;   /* (the position is fixed by the first record read) */
+        if (!e->started) {
+            at = fwd ? oldest : (end > oldest ? end - 1 : 0);
+        } else if (fwd == e->last_fwd) {
+            at = e->next;
+        } else {
+            at = fwd ? (e->next + 1) : (e->next > 0 ? e->next - 1 : 0);
+        }
         if (at < oldest && fwd) at = oldest;   /* the oldest went (cleared, overwritten) */
     }
     if (at < oldest || at >= end) { tt_set_last_error(ERROR_HANDLE_EOF_); return FALSE; }
@@ -521,7 +547,7 @@ BOOL read_log(HANDLE h, DWORD flags, DWORD offset, void *buf, DWORD size, DWORD 
         if (ansi && !to_ansi(v, &a)) { if (done) break; tt_set_last_error(ERROR_EVENTLOG_FILE_CORRUPT_); return FALSE; }
         const std::vector<uint8_t> &out = ansi ? a : v;
         if (out.size() > size - done) {
-            if (!done) { *read = 0; *needed = (DWORD)out.size(); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); e->started = true; e->next = r; e->next_off = off; return FALSE; }
+            if (!done) { *read = 0; *needed = (DWORD)out.size(); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); e->started = true; e->last_fwd = fwd; e->next = r; e->next_off = off; return FALSE; }
             break;
         }
         memcpy((uint8_t *)buf + done, out.data(), out.size());
@@ -529,7 +555,7 @@ BOOL read_log(HANDLE h, DWORD flags, DWORD offset, void *buf, DWORD size, DWORD 
         if (fwd) { off += (DWORD)v.size(); if (++r >= end) break; }
         else { if (r-- == oldest) break; DWORD tail; if (!pread_all(f.fd, &tail, 4, off - 4) || tail > off - f.h.StartOffset) break; off -= tail; }
     }
-    e->started = true; e->next = r; e->next_off = off;
+    e->started = true; e->last_fwd = fwd; e->next = r; e->next_off = off;
     *read = done; *needed = 0;
     return TRUE;
 }

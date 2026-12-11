@@ -879,7 +879,6 @@ static WINAPI BOOL tt_EqualDomainSid(void *sid1, void *sid2, BOOL *equal)
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
-    *equal = FALSE;
     auto get_dom = [](const void *s, sid_buf &dom) -> bool {
         const BYTE *b = (const BYTE *)s;
         BYTE n = b[1];

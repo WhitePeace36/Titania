@@ -579,7 +579,7 @@ static WINAPI DWORD tt_SetEntriesInAclW(ULONG n, EXPLICIT_ACCESS_W_ *entries, AC
             if (a.flags & 0x10 /* INHERITED_ACE */) { inherited.push_back(a); continue; }
             bool drop = false;
             for (ULONG k = 0; k < n && !drop; k++)
-                if ((entries[k].grfAccessMode == SET_ACCESS || entries[k].grfAccessMode == REVOKE_ACCESS) && sid_eq(sids[k].b, a.sid)) drop = true;
+                if ((entries[k].grfAccessMode == SET_ACCESS || (entries[k].grfAccessMode == REVOKE_ACCESS && a.type == 0)) && sid_eq(sids[k].b, a.sid)) drop = true;
             if (!drop) keep.push_back(a);
         }
     }
@@ -594,11 +594,11 @@ static WINAPI DWORD tt_SetEntriesInAclW(ULONG n, EXPLICIT_ACCESS_W_ *entries, AC
         }
     }
     DWORD size = sizeof(ACL_);
-    for (auto *v : { &deny, &keep, &grant, &inherited }) for (const ace &a : *v) size += 8 + sid_len(a.sid);
+    for (auto *v : { &deny, &grant, &keep, &inherited }) for (const ace &a : *v) size += 8 + sid_len(a.sid);
     ACL_ *acl = (ACL_ *)tt_local_alloc(size, true);
     if (!acl) return ERROR_NOT_ENOUGH_MEMORY;
     tt_InitializeAcl(acl, size, old ? old->AclRevision : 2);
-    for (auto *v : { &deny, &keep, &grant, &inherited }) for (const ace &a : *v) add_ace(acl, a.type, a.flags, a.mask, a.sid);
+    for (auto *v : { &deny, &grant, &keep, &inherited }) for (const ace &a : *v) add_ace(acl, a.type, a.flags, a.mask, a.sid);
     *out = acl;
     return 0;
 }
@@ -608,7 +608,11 @@ static WINAPI DWORD tt_BuildSecurityDescriptorW(TRUSTEE_W_ *owner, TRUSTEE_W_ *g
     if (!size || !out) return ERROR_INVALID_PARAMETER;
     SD_ sd; tt_InitializeSecurityDescriptor(&sd, 1);
     void *oo = NULL, *og = NULL, *os = NULL, *od = NULL;
-    if (old) { sd_parts(old, &oo, &og, &os, &od); sd.Control = (WORD)(old->Control & ~0x8000); }
+    if (old) {
+        if (old->Revision != 1 || !(old->Control & 0x8000)) return 1338 /* ERROR_INVALID_SECURITY_DESCR */;
+        sd_parts(old, &oo, &og, &os, &od);
+        sd.Control = (WORD)(old->Control & ~0x8000);
+    }
     sid_buf ow, gr;
     if (owner) { if (!trustee_sid(owner, ow)) return 1332; sd.Owner = ow.b; } else sd.Owner = oo;
     if (group) { if (!trustee_sid(group, gr)) return 1332; sd.Group = gr.b; } else sd.Group = og;
