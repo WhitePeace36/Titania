@@ -861,38 +861,23 @@ template <class P, class C> static P *pkg_info(int count)
     }
     return p;
 }
-template <class P, class C> static P *kerberos_pkg_info()
+template <class P, class C> static P *single_pkg_info(ULONG caps, WORD rpcid, ULONG max_token, const char *name, const char *comment)
 {
-    static const char *const kName = "Kerberos";
-    static const char *const kComment = "Microsoft Kerberos V1.0";
-    size_t sz = sizeof(P) + (strlen(kName) + strlen(kComment) + 2) * sizeof(C);
+    size_t sz = sizeof(P) + (strlen(name) + strlen(comment) + 2) * sizeof(C);
     P *p = (P *)out_alloc(sz);
     if (!p) return nullptr;
     C *s = (C *)(p + 1);
-    p->fCapabilities = 0x00073BBFu; p->wVersion = 1; p->wRPCID = 16; p->cbMaxToken = 48000;
-    p->Name = s; for (const char *q = kName; *q; q++) *s++ = (C)*q; *s++ = 0;
-    p->Comment = s; for (const char *q = kComment; *q; q++) *s++ = (C)*q; *s++ = 0;
-    return p;
-}
-template <class P, class C> static P *negotiate_pkg_info()
-{
-    static const char *const kName = "Negotiate";
-    static const char *const kComment = "Microsoft Package Negotiator";
-    size_t sz = sizeof(P) + (strlen(kName) + strlen(kComment) + 2) * sizeof(C);
-    P *p = (P *)out_alloc(sz);
-    if (!p) return nullptr;
-    C *s = (C *)(p + 1);
-    p->fCapabilities = 0x00083BB3u; p->wVersion = 1; p->wRPCID = 9; p->cbMaxToken = 12288;
-    p->Name = s; for (const char *q = kName; *q; q++) *s++ = (C)*q; *s++ = 0;
-    p->Comment = s; for (const char *q = kComment; *q; q++) *s++ = (C)*q; *s++ = 0;
+    p->fCapabilities = caps; p->wVersion = 1; p->wRPCID = rpcid; p->cbMaxToken = max_token;
+    p->Name = s; for (const char *q = name; *q; q++) *s++ = (C)*q; *s++ = 0;
+    p->Comment = s; for (const char *q = comment; *q; q++) *s++ = (C)*q; *s++ = 0;
     return p;
 }
 static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoW(const WCHAR *name, SecPkgInfoW **info)
 {
     if (!info) return SEC_E_INVALID_PARAMETER;
     std::string n = u8(name);
-    if (is_kerberos(n)) { *info = kerberos_pkg_info<SecPkgInfoW, WCHAR>(); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
-    if (is_negotiate(n)) { *info = negotiate_pkg_info<SecPkgInfoW, WCHAR>(); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
+    if (is_kerberos(n)) { *info = single_pkg_info<SecPkgInfoW, WCHAR>(0x00073BBFu, 16, 48000, "Kerberos", "Microsoft Kerberos V1.0"); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
+    if (is_negotiate(n)) { *info = single_pkg_info<SecPkgInfoW, WCHAR>(0x00083BB3u, 9, 48256, "Negotiate", "Microsoft Package Negotiator"); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
     if (!is_schannel(n)) return SEC_E_SECPKG_NOT_FOUND;
     *info = pkg_info<SecPkgInfoW, WCHAR>(1);
     return SEC_E_OK;
@@ -901,8 +886,8 @@ static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoA(const char *name, Sec
 {
     if (!info) return SEC_E_INVALID_PARAMETER;
     if (!name) return SEC_E_SECPKG_NOT_FOUND;
-    if (is_kerberos(name)) { *info = kerberos_pkg_info<SecPkgInfoA, char>(); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
-    if (is_negotiate(name)) { *info = negotiate_pkg_info<SecPkgInfoA, char>(); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
+    if (is_kerberos(name)) { *info = single_pkg_info<SecPkgInfoA, char>(0x00073BBFu, 16, 48000, "Kerberos", "Microsoft Kerberos V1.0"); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
+    if (is_negotiate(name)) { *info = single_pkg_info<SecPkgInfoA, char>(0x00083BB3u, 9, 48256, "Negotiate", "Microsoft Package Negotiator"); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
     if (!is_schannel(name)) return SEC_E_SECPKG_NOT_FOUND;
     *info = pkg_info<SecPkgInfoA, char>(1);
     return SEC_E_OK;

@@ -2333,7 +2333,7 @@ static void test_capture(void)
     if (!have_mic) { printf("FAIL: no TitaniaTestMic capture device\n"); fails++; return; }
     /* the server may briefly re-create the test source's node (the endpoint is gone meanwhile): look again */
     HRESULT chr;
-    for (int i = 0; (chr = DirectSoundCaptureCreate8(&mic_guid, &c, NULL)) == DSERR_INVALIDPARAM && i < 20; i++) {
+    for (int i = 0; (chr = DirectSoundCaptureCreate8(&mic_guid, &c, NULL)) == DSERR_NODRIVER && i < 20; i++) {
         if (!i) printf("note: the test source is not an active endpoint right now; waiting\n");
         Sleep(100);
         have_mic = 0; capture_calls = 0;

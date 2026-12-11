@@ -1417,7 +1417,6 @@ MCIERROR send_string(const str &cmd, str *result, HWND cb)
         pb.sound.lpstrSoundName = w.data();
         return command(0, MCI_SOUND, flags, (DWORD_PTR)&pb, cx);
     }
-    if (!ps.more()) return MCIERR_MISSING_DEVICE_NAME;
     str dev = ps.t[ps.i++].s;
 
     if (msg == MCI_OPEN) {

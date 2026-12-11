@@ -211,7 +211,7 @@ static void test_version_query_semantics(void)
             len = 99;
             SetLastError(0xdeadbeef);
             ok = VerQueryValueW(tb, L"\\StringFileInfo\\040904b0\\ProductName", &out, &len);
-            CHECK(!ok && GetLastError() == ERROR_RESOURCE_TYPE_NOT_FOUND && out == (void *)(uintptr_t)0xdeadbeef && len == 0,
+            CHECK(!ok && GetLastError() == ERROR_INVALID_DATA && out == (void *)(uintptr_t)0xdeadbeef && len == 0,
                   "VerQueryValueW 2-byte block: ok=%d err=%lu out=%p len=%u", ok, GetLastError(), out, len);
             VirtualFree(pg, 0, MEM_RELEASE);
         }

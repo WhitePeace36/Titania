@@ -1816,7 +1816,7 @@ static int scheme_id(const std::string &s, bool winhttp)
 /* shared with winhttp.cpp: 0 ok, else a Windows error */
 template <class C> DWORD tt_crack_url(const C *url, DWORD n, DWORD flags, tt_url_components<C> *uc, bool winhttp)
 {
-    if (!url || !uc || (winhttp && uc->dwStructSize != sizeof *uc)) return ERROR_INVALID_PARAMETER;
+    if (!url || !uc || ((winhttp || sizeof(C) == 1) && uc->dwStructSize != sizeof *uc)) return ERROR_INVALID_PARAMETER;
     if (!n) n = (DWORD)clen(url);
     if (winhttp && (flags & 0x10000000 /* ICU_DECODE */) &&
         !uc->lpszScheme && !uc->lpszHostName && !uc->lpszUserName &&
