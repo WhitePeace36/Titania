@@ -3008,7 +3008,7 @@ static WINAPI BOOL tt_SetWaitableTimer(HANDLE h, const LONGLONG *due, LONG perio
     tt_shobj_unlock(o.get());
     tt_shobj_notify(o.get());   /* other processes' lists follow (tt_timer_sync) */
     tt_obj_unlock(o.get());
-    if (resume) tt_set_last_error(ERROR_NOT_SUPPORTED);   /* no wake from suspend: still TRUE */
+    tt_set_last_error(resume ? ERROR_NOT_SUPPORTED : 0);   /* Windows reports ERROR_SUCCESS; no wake from suspend: still TRUE */
     return TRUE;
 }
 static WINAPI BOOL tt_SetWaitableTimerEx(HANDLE h, const LONGLONG *due, LONG period, void *cb, void *arg, void *wc, ULONG delay)

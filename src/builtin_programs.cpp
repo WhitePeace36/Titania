@@ -1,5 +1,5 @@
 /*
- * Builtin programs: Windows system programs Titania implements itself (msiexec.exe, netsh.exe, hostopen.exe, regsvr32.exe, belauncher.exe, explorer.exe, svchost.exe, schtasks.exe, regedit.exe, reg.exe, cmd.exe), and titaniasetup.exe (the window of runtime installs). Each
+ * Builtin programs: Windows system programs Titania implements itself (msiexec.exe, netsh.exe, hostopen.exe and OpenWith.exe (the file in the desktop's handler), regsvr32.exe, belauncher.exe, explorer.exe, svchost.exe, schtasks.exe, regedit.exe, reg.exe, cmd.exe), and titaniasetup.exe (the window of runtime installs). Each
  * prefix gets a small stub PE file under its system name (system32: PE32+, SysWOW64: PE32) so that
  * CreateProcess, ShellExecute and file-existence checks find it; the stub has no code and no marker (stub_of
  * recognises it by its bytes), and the loader runs the builtin entry point in its place.
@@ -148,7 +148,7 @@ const char *const image_dlls[] = {
 /* WMI COM DLLs installed under system32\wbem\ and SysWOW64\wbem\ on Windows 10 */
 const char *const wbem_image_dlls[] = { "wbemprox", "wbemdisp", "wmiutils" };
 struct Program { const char *name; int (*entry)(void); };
-const Program programs[] = { { "msiexec", tt_msiexec_main }, { "netsh", tt_netsh_main }, { "hostopen", tt_hostopen_main }, { "regsvr32", tt_regsvr32_main },
+const Program programs[] = { { "msiexec", tt_msiexec_main }, { "netsh", tt_netsh_main }, { "hostopen", tt_hostopen_main }, { "OpenWith", tt_hostopen_main }, { "regsvr32", tt_regsvr32_main },
                              { "belauncher", tt_belauncher_main }, { "explorer", tt_explorer_main }, { "titaniasetup", tt_redist_ui_main },
                              { "svchost", tt_svchost_main }, { "schtasks", tt_schtasks_main }, { "regedit", tt_regedit_main },
                              { "reg", tt_reg_main }, { "cmd", tt_cmd_main } };

@@ -819,7 +819,7 @@ static void test_timers(void)
     due.QuadPart = -500000;   /* 50 ms */
     SetLastError(0xdeadbeef);
     DWORD t0 = GetTickCount();
-    CHECK(SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE) && GetLastError() == 0xdeadbeef);
+    CHECK(SetWaitableTimer(t, &due, 0, NULL, NULL, FALSE) && GetLastError() == ERROR_SUCCESS);   /* success clears it (Windows 10.0.26100) */
     CHECK(WaitForSingleObject(t, 0) == WAIT_TIMEOUT);
     CHECK(WaitForSingleObject(t, 2000) == WAIT_OBJECT_0);
     DWORD dt = GetTickCount() - t0;

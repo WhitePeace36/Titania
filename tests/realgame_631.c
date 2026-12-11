@@ -280,7 +280,7 @@ static void test_thread_info(void)
     /* cls=38: ThreadNameInformation */
     static const WCHAR want_name[] = L"AionWorker631";
     const ULONG want_bytes = (ULONG)(13 * sizeof(WCHAR));
-    CHECK(pStd(cur, want_name) == S_OK);
+    CHECK(pStd(cur, want_name) == (HRESULT)0x10000000);   /* HRESULT_FROM_NT(STATUS_SUCCESS), Windows 10.0.26100 */
 
     ULONG need = 0;
     CHECK(pQit(cur, 38, NULL, 0, &need) == (NTSTATUS_)0xC0000023);
@@ -303,7 +303,7 @@ static void test_thread_info(void)
 #endif
 
     /* Clear thread description -> empty UNICODE_STRING */
-    CHECK(pStd(cur, NULL) == S_OK);
+    CHECK(pStd(cur, NULL) == (HRESULT)0x10000000);
     ret = 0;
     CHECK(pQit(cur, 38, nbuf, sizeof(USTR_), &ret) == 0 && ret == sizeof(USTR_));
     CHECK(us->Length == 0 && us->MaximumLength == 0 && us->Buffer == (WCHAR *)(nbuf + sizeof(USTR_)));

@@ -54,6 +54,8 @@ static WINAPI UINT tt_RegisterWindowMessageW(LPCWSTR n)
 {
     if (!n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if ((uintptr_t)n >= 0x10000 && !*n) return 0;   /* Windows sets no error for "" */
+    /* a name past the 255 characters an atom holds does not fit win32k's capture buffer: ERROR_MORE_DATA */
+    if ((uintptr_t)n >= 0x10000 && tt_wcslen(n) > 255) { tt_set_last_error(ERROR_MORE_DATA); return 0; }
     return tt_user_atom_add(n);
 }
 static WINAPI UINT tt_RegisterWindowMessageA(LPCSTR n)

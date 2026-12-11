@@ -58,3 +58,9 @@ inline void tt_cab_from_memory(tt_cab &c, const uint8_t *data, size_t n)
 }
 /* a cabinet file (the descriptor stays owned by the caller) */
 void tt_cab_from_fd(tt_cab &c, int fd, uint64_t base = 0);
+
+/* [MS-XCA] raw XPRESS (3) / XPRESS_HUFF (4) codecs of cabinet.dll's Compression API, shared with ntdll's
+ * RtlCompressBuffer / RtlDecompressBuffer(Ex). Decompress: false on corrupt data, or with *overflow set
+ * when the output would exceed max_out (out then holds what fit). */
+bool tt_xca_compress(unsigned format, const uint8_t *in, size_t n, bool max_effort, std::vector<uint8_t> &out);
+bool tt_xca_decompress(unsigned format, const uint8_t *in, size_t n, size_t max_out, std::vector<uint8_t> &out, bool *overflow);

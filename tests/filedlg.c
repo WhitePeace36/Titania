@@ -208,6 +208,8 @@ static void test_pidls_items(void)
     IShellItem *none = (IShellItem *)1;
     CHECK(SHCreateItemFromParsingName(L"C:\\no\\such\\thing", NULL, &IID_IShellItem, (void **)&none) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) && !none);
     CHECK(SHCreateItemFromIDList(NULL, &IID_IShellItem, (void **)&none) == E_INVALIDARG);
+    none = (IShellItem *)1;   /* CLSID_NULL names no class: E_INVALIDARG, an unregistered CLSID is not found (Windows 10.0.26100) */
+    CHECK(SHCreateItemFromParsingName(L"::{00000000-0000-0000-0000-000000000000}", NULL, &IID_IShellItem, (void **)&none) == E_INVALIDARG && !none);
     IShellItem_Release(si);
 
     /* SHBrowseForFolder: the portal's folder picker, starting at pidlRoot */

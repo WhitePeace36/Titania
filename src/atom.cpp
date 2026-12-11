@@ -727,12 +727,13 @@ static WINAPI ATOM_ tt_GlobalFindAtomA(const char *s)
     if (!ok_or_error(shared_find(0, w, n, &a))) return 0;
     return a;
 }
+/* Windows 10.0.26100 returns 0 for an atom that is already gone too, with ERROR_INVALID_HANDLE set */
 static WINAPI ATOM_ tt_GlobalDeleteAtom(ATOM_ a)
 {
-    if (a >= MAXINTATOM_ && !ok_or_error(shared_delete(0, a))) return a;
+    if (a >= MAXINTATOM_) ok_or_error(shared_delete(0, a));
     return 0;
 }
-/* the name fills the buffer without a terminator when it is one character too long (Windows) */
+/* a longer name fills the buffer without a terminator and returns count, setting no error (Windows) */
 static WINAPI UINT tt_GlobalGetAtomNameW(ATOM_ a, WCHAR *buf, int count)
 {
     if (count <= 0) { tt_set_last_error(234 /* ERROR_MORE_DATA */); return 0; }
@@ -743,7 +744,7 @@ static WINAPI UINT tt_GlobalGetAtomNameW(ATOM_ a, WCHAR *buf, int count)
     else if (!shared_info(0, a, name, &len, nullptr, nullptr)) { tt_set_last_error(6); return 0; }
     size_t k = len < (size_t)count ? len : (size_t)count;
     memcpy(buf, name, k * 2);
-    if (k < len) { tt_set_last_error(234); return (UINT)count; }
+    if (k < len) return (UINT)count;
     if (k < (size_t)count) buf[k] = 0;
     return (UINT)k;
 }
@@ -807,9 +808,9 @@ static WINAPI ATOM_ tt_FindAtomA(const char *s)
     free(w);
     return ok ? a : 0;
 }
-static WINAPI ATOM_ tt_DeleteAtom(ATOM_ a)
+static WINAPI ATOM_ tt_DeleteAtom(ATOM_ a)   /* 0 for a gone atom too (ERROR_INVALID_HANDLE), as GlobalDeleteAtom */
 {
-    if (a >= MAXINTATOM_ && !ok_or_error(local_delete(get_local_table(), a))) return a;
+    if (a >= MAXINTATOM_) ok_or_error(local_delete(get_local_table(), a));
     return 0;
 }
 static WINAPI UINT tt_GetAtomNameW(ATOM_ a, WCHAR *buf, int count)

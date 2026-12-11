@@ -68,7 +68,8 @@ static void test_global(void)
     CHECK(GlobalGetAtomNameA(a, buf, 6) == 0 && GetLastError() == ERROR_MORE_DATA && !memcmp(buf, name, 5) && buf[5] == 0 && buf[6] == '.');
     /* W fills the whole buffer without a terminator and returns its size */
     for (int i = 0; i < 20; i++) wbuf[i] = '.';
-    CHECK(GlobalGetAtomNameW(a, wbuf, 6) == 6 && wbuf[0] == 'T' && wbuf[5] == 'i' && wbuf[6] == '.');
+    SetLastError(0xdeadbeef);   /* and sets no error (Windows 10.0.26100) */
+    CHECK(GlobalGetAtomNameW(a, wbuf, 6) == 6 && wbuf[0] == 'T' && wbuf[5] == 'i' && wbuf[6] == '.' && GetLastError() == 0xdeadbeef);
     /* exact fit without room for the terminator: the whole name, no NUL, no error */
     size_t len = strlen(name);
     for (int i = 0; i < 64; i++) wbuf[i] = '.';
@@ -84,7 +85,7 @@ static void test_global(void)
     CHECK(GlobalDeleteAtom(a) == 0 && GlobalFindAtomA(name) == a);
     CHECK(GlobalDeleteAtom(a) == 0 && GlobalFindAtomA(name) == 0);
     SetLastError(0xdeadbeef);
-    CHECK(GlobalDeleteAtom(a) == a && GetLastError() == ERROR_INVALID_HANDLE);   /* no references left */
+    CHECK(GlobalDeleteAtom(a) == 0 && GetLastError() == ERROR_INVALID_HANDLE);   /* no references left: 0 all the same (Windows 10.0.26100) */
     SetLastError(0xdeadbeef);
     CHECK(GlobalGetAtomNameA(a, buf, 64) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
     /* integer atoms: their own value below 0xC000; "#n" strings too */
@@ -173,7 +174,7 @@ static void test_local(void)
     CHECK(AddAtomA(buf) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(DeleteAtom(b) == 0 && DeleteAtom(a) == 0 && DeleteAtom(a) == 0 && FindAtomA("foobar") == 0);
     SetLastError(0xdeadbeef);
-    CHECK(DeleteAtom(a) == a && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(DeleteAtom(a) == 0 && GetLastError() == ERROR_INVALID_HANDLE);   /* gone: 0 and the error (Windows 10.0.26100) */
     SetLastError(0xdeadbeef);
     CHECK(GetAtomNameA(a, buf, 10) == 0 && GetLastError() == ERROR_INVALID_HANDLE);
 }

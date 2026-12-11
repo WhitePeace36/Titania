@@ -370,13 +370,16 @@ static WINAPI BOOL tt_ImmDestroyContext(void *himc)
 {
     imc *c = (imc *)himc;
     imc *del = nullptr;
+    bool reassoc = false;
     {
         tt::ScopedLock l(imm_lock);
-        if (!c || c == &default_imc || !live_imcs.erase(c)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-        for (auto &a : assoc) if (a.second == c) a.second = &default_imc;
+        if (c == &default_imc) return FALSE;   /* the thread's own: refused, the last error as it was */
+        if (!c || !live_imcs.erase(c)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        for (auto &a : assoc) if (a.second == c) { a.second = &default_imc; reassoc = true; }
         if (--c->refs == 0) del = c;
     }
     if (del) delete_imc(del);
+    if (reassoc) tt_set_last_error(0);   /* its windows went back to the default context: ERROR_SUCCESS (Windows) */
     return TRUE;
 }
 static WINAPI void *tt_ImmAssociateContext(HWND h, void *himc)
@@ -396,6 +399,7 @@ static WINAPI void *tt_ImmAssociateContext(HWND h, void *himc)
         assoc[h] = c;
     }
     if (h == focus_window()) tt_imm_focus_changed(nullptr, h);
+    tt_set_last_error(0);
     return old;
 }
 static WINAPI BOOL tt_ImmAssociateContextEx(HWND h, void *himc, DWORD flags)
@@ -442,17 +446,27 @@ static WINAPI BOOL tt_ImmDisableTextFrameService(DWORD tid)
     else tsf_disabled_threads.insert(tid ? tid : current_tid());
     return TRUE;
 }
-/* ImmIsIME: on Windows an IME keyboard layout has high word in 0xE000..0xEFFF (e.g. 0xE0010411),
- * or matches a registered IME HKL. Standard non-IME keyboard layouts (0x04090409, etc.) return FALSE. */
+/* ImmIsIME: an IME keyboard layout (high word 0xE000..0xEFFF, e.g. 0xE0010411) or a registered IME HKL; any other
+ * layout is the text services framework's IME's (Windows 8+: TRUE) unless ImmDisableTextFrameService turned that off
+ * for the thread or the process. NULL: FALSE. */
 static WINAPI BOOL tt_ImmIsIME(void *hkl)
 {
     if (!hkl) return FALSE;
     DWORD kl = (DWORD)(uintptr_t)hkl;
     if (((kl >> 16) & 0xF000u) == 0xE000u) return TRUE;
+    DWORD tid = current_tid();
     tt::ScopedLock l(imm_lock);
-    return registered_ime_hkls.count(kl) ? TRUE : FALSE;
+    return registered_ime_hkls.count(kl) || !(tsf_disabled_process || tsf_disabled_threads.count(tid)) ? TRUE : FALSE;
 }
-static WINAPI BOOL tt_ImmGetOpenStatus(void *himc) { imc_ref c = ctx_of(himc); if (!c) return FALSE; tt::ScopedLock l(imm_lock); return c->open; }
+/* GetOpen/ConversionStatus and AssociateContext: ERROR_SUCCESS when they succeed (Windows) */
+static WINAPI BOOL tt_ImmGetOpenStatus(void *himc)
+{
+    imc_ref c = ctx_of(himc);
+    if (!c) return FALSE;
+    tt_set_last_error(0);
+    tt::ScopedLock l(imm_lock);
+    return c->open;
+}
 static WINAPI BOOL tt_ImmSetOpenStatus(void *himc, BOOL open)
 {
     imc_ref c = ctx_of(himc);
@@ -488,6 +502,7 @@ static WINAPI BOOL tt_ImmGetConversionStatus(void *himc, DWORD *conv, DWORD *sen
     { tt::ScopedLock l(imm_lock); cv = c->conversion; st = c->sentence; }
     if (conv) *conv = cv;
     if (sent) *sent = st;
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_ImmSetConversionStatus(void *himc, DWORD conv, DWORD sent)

@@ -796,6 +796,7 @@ int main(void)
     pWindowsGetStringRawBuffer = (pfn_WindowsGetStringRawBuffer)(void *)GetProcAddress(hcb, "WindowsGetStringRawBuffer");
     CHECK(pRoInitialize && pRoGetActivationFactory && pRoActivateInstance && pWindowsCreateString, "combase WinRT procs");
 
+    CHECK(pRoInitialize(2) == E_INVALIDARG, "RoInitialize(bad type)");   /* nothing initialised */
     CHECK(pRoInitialize(1 /* RO_INIT_MULTITHREADED */) == S_OK, "RoInitialize(MTA)");
 
     test_wintypes_and_crypto();

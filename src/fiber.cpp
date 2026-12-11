@@ -283,7 +283,8 @@ static tt_fiber *current(void) { tt_fiber *f = TEB_FIELD(tt_fiber *, TEB_FiberDa
 
 static WINAPI void *tt_ConvertThreadToFiberEx(void *param, DWORD flags)
 {
-    (void)flags;   /* FIBER_FLAG_FLOAT_SWITCH: floating-point state is always switched */
+    /* FIBER_FLAG_FLOAT_SWITCH (1) is the only flag; floating-point state is always switched */
+    if (flags & ~1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     if (current()) { tt_set_last_error(1280 /* ERROR_ALREADY_FIBER */); return NULL; }
     tt_fiber *f = (tt_fiber *)calloc(1, sizeof *f);
     if (!f) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
@@ -340,8 +341,7 @@ static WINAPI BOOL tt_IsThreadAFiber(void) { return current() != NULL; }
 
 static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags, void (WINAPI *proc)(void *), void *param)
 {
-    (void)flags;
-    if (!proc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (!proc || (flags & ~1u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* FIBER_FLAG_FLOAT_SWITCH only */
     size_t size = reserve > commit ? reserve : commit;
     if (size < (256u << 10)) size = 1u << 20;              /* the usual 1 MiB image default */
     if (size > SIZE_MAX / 2) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }

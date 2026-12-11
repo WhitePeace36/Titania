@@ -624,7 +624,14 @@ static void test_aw_kernel32(void)
     SetLastError(0);
     CHECK(!GetVolumeNameForVolumeMountPointA("C:\\", vol, 10) && GetLastError() == ERROR_FILENAME_EXCED_RANGE);
     SetLastError(0);
-    CHECK(!GetVolumeNameForVolumeMountPointA("notadrive", vol, sizeof vol) && GetLastError() == ERROR_NOT_A_REPARSE_POINT);
+    CHECK(!GetVolumeNameForVolumeMountPointA("C:\\windows\\", vol, sizeof vol) && GetLastError() == ERROR_NOT_A_REPARSE_POINT);
+    CHECK(GetVolumeNameForVolumeMountPointA("C:/windows/..\\", vol, sizeof vol) && !strncmp(vol, "\\\\?\\Volume{", 11));   /* ".." resolved: C:\ */
+    SetLastError(0);
+    CHECK(!GetVolumeNameForVolumeMountPointA("C:\\tt816-no-such-dir\\", vol, sizeof vol) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    SetLastError(0);   /* no trailing backslash: ERROR_INVALID_NAME (Windows 10.0.26100, Wine's volume test) */
+    CHECK(!GetVolumeNameForVolumeMountPointA("notadrive", vol, sizeof vol) && GetLastError() == ERROR_INVALID_NAME);
+    SetLastError(0);
+    CHECK(!GetVolumeNameForVolumeMountPointA("C:", vol, sizeof vol) && GetLastError() == ERROR_INVALID_NAME);
     SetLastError(0);
     CHECK(!GetVolumeNameForVolumeMountPointA(NULL, vol, sizeof vol) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0);

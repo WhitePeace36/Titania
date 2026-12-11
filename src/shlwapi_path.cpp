@@ -274,18 +274,26 @@ template <class C> static BOOL is_same_root(const C *a, const C *b)
 }
 /* PathCanonicalize: drop "." components and let ".." remove the previous one, never the root or a
  * UNC server name. Only '\' separates components; empty components ("a\\b") stay. A ".." that
- * climbs out of a relative path leaves it rooted ("..\a" -> "\a"). */
+ * climbs out of a relative path, or removes its first component, leaves it rooted ("..\a" -> "\a",
+ * "b\..\c" -> "\c"). As PathCchCanonicalize (Windows 10+): a "\\?\" prefix goes, and so does one
+ * trailing dot of the last component ("C:\a\b." -> "C:\a\b"). */
 template <class C> static BOOL canonicalize(C *out, const C *in)
 {
-    if (!out || !in) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!out || !in) { if (out) *out = 0; tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     size_t n = slen(in);
     if (n >= MAXP) { *out = 0; return FALSE; }
     std::basic_string<C> root;
     const C *s = in;
     bool unc = false;
-    if (s[0] == '\\' && s[1] == '\\') { root = L<C>("\\\\"); s += 2; unc = true; }
-    else if (s[0] == '\\') { root = L<C>("\\"); s++; }
-    else if (s[0] && s[1] == ':') { root.assign(s, 2); s += 2; if (*s == '\\') { root += (C)'\\'; s++; } }
+    if (s[0] == '\\' && s[1] == '\\' && s[2] == '?' && s[3] == '\\') {
+        if (s[4] && s[5] == ':') s += 4;                                      /* \\?\C:\... */
+        else if ((s[4] | 0x20) == 'u' && (s[5] | 0x20) == 'n' && (s[6] | 0x20) == 'c' && s[7] == '\\') { root = L<C>("\\\\"); s += 8; unc = true; }
+    }
+    if (!unc) {
+        if (s[0] == '\\' && s[1] == '\\') { root = L<C>("\\\\"); s += 2; unc = true; }
+        else if (s[0] == '\\') { root = L<C>("\\"); s++; }
+        else if (s[0] && s[1] == ':') { root.assign(s, 2); s += 2; if (*s == '\\') { root += (C)'\\'; s++; } }
+    }
     std::vector<std::basic_string<C>> segs;
     size_t keep = 0;   /* components ".." may not remove (the UNC server) */
     if (*s || !root.empty()) {
@@ -295,7 +303,7 @@ template <class C> static BOOL canonicalize(C *out, const C *in)
             bool dot = seg.size() == 1 && seg[0] == '.', dotdot = seg.size() == 2 && seg[0] == '.' && seg[1] == '.';
             if (dotdot) {
                 if (segs.size() > keep) segs.pop_back();
-                else if (root.empty()) root = L<C>("\\");
+                if (segs.empty() && root.empty()) root = L<C>("\\");
             } else if (!dot) {
                 segs.push_back(seg);
                 if (unc && segs.size() == 1) keep = 1;
@@ -304,6 +312,10 @@ template <class C> static BOOL canonicalize(C *out, const C *in)
             b = e + 1;
             if (!*b) { segs.push_back(std::basic_string<C>()); break; }   /* trailing '\' */
         }
+    }
+    if (!segs.empty()) {
+        std::basic_string<C> &last = segs.back();
+        if (last.size() > 1 && last.back() == '.' && !(last.size() == 2 && last[0] == '.')) last.pop_back();
     }
     std::basic_string<C> r = root;
     for (size_t i = 0; i < segs.size(); i++) { if (i) r += (C)'\\'; r += segs[i]; }
@@ -435,6 +447,7 @@ enum { PMSF_MULTIPLE = 1, PMSF_DONT_STRIP_SPACES = 0x10000 };
 template <class C> static HRESULT match_spec_ex(const C *name, const C *spec, DWORD flags)
 {
     if (!name || !spec) return E_INVALIDARG;
+    if (!*spec) return S_OK;   /* an empty spec matches everything (Windows 10.0.26100) */
     if (!(flags & PMSF_MULTIPLE)) {
         if (!(flags & PMSF_DONT_STRIP_SPACES)) while (*spec == ' ') spec++;
         return match_mask(name, spec, spec + slen(spec), !(flags & PMSF_DONT_STRIP_SPACES)) ? S_OK : S_FALSE;

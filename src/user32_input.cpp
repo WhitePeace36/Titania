@@ -171,8 +171,13 @@ void tt_user_dinput_exclusive_mouse(bool on)
     update_pointer_mode();
 }
 
-static WINAPI SHORT tt_GetAsyncKeyState(int vk) { return (vk >= 0 && vk < 256 && (__atomic_load_n(&key_state[vk], __ATOMIC_RELAXED) & 0x80)) ? (SHORT)0x8000 : 0; }
-static WINAPI SHORT tt_GetKeyState(int vk) { if (vk < 0 || vk >= 256) return 0; uint8_t v = __atomic_load_n(&key_state[vk], __ATOMIC_RELAXED); return (SHORT)(((v & 0x80) ? 0xFF80 : 0) | (v & 1)); }
+/* a virtual key outside 0..255: 0 with ERROR_INVALID_PARAMETER (Windows) */
+static WINAPI SHORT tt_GetAsyncKeyState(int vk)
+{
+    if ((unsigned)vk >= 256) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    return (__atomic_load_n(&key_state[vk], __ATOMIC_RELAXED) & 0x80) ? (SHORT)0x8000 : 0;
+}
+static WINAPI SHORT tt_GetKeyState(int vk) { if ((unsigned)vk >= 256) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; } uint8_t v = __atomic_load_n(&key_state[vk], __ATOMIC_RELAXED); return (SHORT)(((v & 0x80) ? 0xFF80 : 0) | (v & 1)); }
 static WINAPI BOOL tt_GetKeyboardState(BYTE *s) { if (!s) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } for (int i = 0; i < 256; i++) s[i] = __atomic_load_n(&key_state[i], __ATOMIC_RELAXED); return TRUE; }
 static WINAPI BOOL tt_SetKeyboardState(const BYTE *s) { if (!s) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } for (int i = 0; i < 256; i++) __atomic_store_n(&key_state[i], s[i], __ATOMIC_RELAXED); return TRUE; }
 /* the layout functions work on the xkb keymap (kbdlayout.cpp) */
@@ -318,7 +323,7 @@ static void thread_hkl_set(uint64_t ser, HANDLE hkl, bool for_process)
 static WINAPI HANDLE tt_GetKeyboardLayout(DWORD t)
 {
     uint64_t ser = find_live_thread_serial_kbd(t);
-    if (!ser) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (!ser) return NULL;   /* no such thread: NULL, the last error as it was (Windows) */
     return thread_hkl_get(ser);
 }
 static WINAPI int tt_GetKeyboardLayoutList(int n, HANDLE *l) { return tt_kbd_list(n, l); }
@@ -384,7 +389,8 @@ static WINAPI BOOL tt_UnloadKeyboardLayout(HANDLE l)
 static WCHAR tu_dead;
 WINAPI int tt_user32::tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT flags, HANDLE l)
 {
-    if (!st || !buf || n <= 0) return 0;
+    if (n <= 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }   /* no room at all (Windows) */
+    if (!st || !buf) return 0;
     if (scan & 0x8000) { buf[0] = 0; return 0; }   /* a key release */
     WCHAR c[2], out[3]; bool dead = false;
     int k = tt_kbd_vk_chars(l ? l : tt_user_thread_hkl(), vk, st, c, &dead), m = 0;

@@ -3919,6 +3919,74 @@ static void test_write_watch(void)
     CHECK(GetWriteWatch(0, m, 0x10000, addrs, &n, &gran) == ~0u && GetLastError() == ERROR_INVALID_PARAMETER);   /* released */
 }
 
+/* wave 816 (Windows 10.0.26100): GetFileInformationByHandleEx's stream, compression, alignment and remote classes and
+ * its parameter order; FSCTL_SET_SPARSE / FSCTL_QUERY_ALLOCATED_RANGES; a failed DeviceIoControl leaves the count */
+static void test_file_info_816(void)
+{
+    char tmp[MAX_PATH], path[MAX_PATH];
+    GetTempPathA(MAX_PATH, tmp);
+    snprintf(path, sizeof path, "%stt_816_file", tmp);
+    HANDLE f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    CHECK(f != INVALID_HANDLE_VALUE);
+    static BYTE data[4096];
+    DWORD w = 0, n;
+    memset(data, 'x', sizeof data);
+    CHECK(WriteFile(f, data, sizeof data, &w, NULL) && w == sizeof data);
+    ULONGLONG info[64];
+    FILE_STREAM_INFO *fs = (FILE_STREAM_INFO *)info;
+    CHECK(GetFileInformationByHandleEx(f, FileStreamInfo, info, sizeof info) && !fs->NextEntryOffset && fs->StreamNameLength == 14 &&
+          fs->StreamSize.QuadPart == 4096 && !memcmp(fs->StreamName, L"::$DATA", 14));
+    SetLastError(0xdeadbeef);
+    CHECK(!GetFileInformationByHandleEx(f, FileStreamInfo, info, 1) && GetLastError() == ERROR_BAD_LENGTH);
+    FILE_COMPRESSION_INFO ci;
+    CHECK(GetFileInformationByHandleEx(f, FileCompressionInfo, &ci, sizeof ci) && ci.CompressedFileSize.QuadPart == 4096);
+    FILE_ALIGNMENT_INFO ai = { 99 };
+    CHECK(GetFileInformationByHandleEx(f, FileAlignmentInfo, &ai, sizeof ai) && ai.AlignmentRequirement == 0);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetFileInformationByHandleEx(f, FileRemoteProtocolInfo, info, sizeof info) && GetLastError() == ERROR_INVALID_PARAMETER);   /* local */
+    SetLastError(0xdeadbeef);
+    CHECK(!GetFileInformationByHandleEx(f, FileEndOfFileInfo, info, sizeof info) && GetLastError() == ERROR_INVALID_PARAMETER);   /* set-only */
+    SetLastError(0xdeadbeef);
+    CHECK(!GetFileInformationByHandleEx(INVALID_HANDLE_VALUE, FileDispositionInfo, info, sizeof info) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetFileInformationByHandleEx(f, FileBasicInfo, NULL, 40) && GetLastError() == ERROR_NOACCESS);
+    SetLastError(0xdeadbeef);
+    CHECK(!GetFileInformationByHandleEx(f, FileIdBothDirectoryInfo, info, sizeof info) && GetLastError() == ERROR_INVALID_PARAMETER);   /* a file */
+    /* not sparse: allocated throughout, clipped to the file */
+    LONGLONG q[2] = { 0, 0x200000 }, r[4] = { 0 };
+    n = 0xAA;
+    CHECK(DeviceIoControl(f, FSCTL_QUERY_ALLOCATED_RANGES, q, sizeof q, r, sizeof r, &n, NULL) && n == 16 && r[0] == 0 && r[1] == 4096);
+    n = 0xAA; SetLastError(0xdeadbeef);
+    CHECK(!DeviceIoControl(f, FSCTL_QUERY_ALLOCATED_RANGES, q, sizeof q, r, 8, &n, NULL) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && n == 0xAA);
+    n = 0xAA; SetLastError(0xdeadbeef);
+    CHECK(!DeviceIoControl(f, FSCTL_QUERY_ALLOCATED_RANGES, q, 0, r, sizeof r, &n, NULL) && GetLastError() == ERROR_INVALID_PARAMETER && n == 0xAA);
+    q[0] = -1; SetLastError(0xdeadbeef);
+    CHECK(!DeviceIoControl(f, FSCTL_QUERY_ALLOCATED_RANGES, q, sizeof q, r, sizeof r, &n, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    q[0] = 0x100000;
+    CHECK(DeviceIoControl(f, FSCTL_QUERY_ALLOCATED_RANGES, q, sizeof q, r, sizeof r, &n, NULL) && n == 0);   /* past the end */
+    n = 0xAA; SetLastError(0xdeadbeef);
+    BYTE sq[12] = { 0 };
+    CHECK(!DeviceIoControl(f, IOCTL_STORAGE_QUERY_PROPERTY, sq, sizeof sq, info, sizeof info, &n, NULL) && GetLastError() == ERROR_INVALID_PARAMETER && n == 0xAA);
+    /* sparse: where the data is, in 64 KB units */
+    if (DeviceIoControl(f, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &n, NULL) && (GetFileAttributesA(path) & FILE_ATTRIBUTE_SPARSE_FILE)) {
+        LARGE_INTEGER p;
+        p.QuadPart = 0x200000; SetFilePointerEx(f, p, NULL, FILE_BEGIN); SetEndOfFile(f);
+        p.QuadPart = 0x100000; SetFilePointerEx(f, p, NULL, FILE_BEGIN); WriteFile(f, "y", 1, &w, NULL);
+        q[0] = 0;
+        CHECK(DeviceIoControl(f, FSCTL_QUERY_ALLOCATED_RANGES, q, sizeof q, r, sizeof r, &n, NULL) && n == 32 &&
+              r[0] == 0 && r[1] == 0x10000 && r[2] == 0x100000 && r[3] == 0x10000);
+        LARGE_INTEGER pos = { 0 }, zero = { 0 };
+        CHECK(SetFilePointerEx(f, zero, &pos, FILE_CURRENT) && pos.QuadPart == 0x100001);   /* the file pointer stayed */
+        n = 0xAA; SetLastError(0xdeadbeef);
+        CHECK(!DeviceIoControl(f, FSCTL_QUERY_ALLOCATED_RANGES, q, sizeof q, r, 16, &n, NULL) && GetLastError() == ERROR_MORE_DATA && n == 16 && r[0] == 0);
+        CHECK(SetFileAttributesA(path, FILE_ATTRIBUTE_ARCHIVE) && (GetFileAttributesA(path) & FILE_ATTRIBUTE_SPARSE_FILE));   /* only the FSCTL changes it */
+        BYTE off = 0;
+        CHECK(DeviceIoControl(f, FSCTL_SET_SPARSE, &off, 1, NULL, 0, &n, NULL) && !(GetFileAttributesA(path) & FILE_ATTRIBUTE_SPARSE_FILE));
+    } else printf("  NOTE: no user xattrs here, sparse files not tested\n");
+    CloseHandle(f);
+    DeleteFileA(path);
+}
+
 /* DeviceIoControl(FSCTL_SET_COMPRESSION / FSCTL_GET_COMPRESSION) on files and directories of C: (NTFS).
  * Bug: every FSCTL failed with ERROR_NOT_SUPPORTED; the .NET Framework package's DirectoryEnableCompression
  * custom action failed with error 50. */
@@ -6712,7 +6780,11 @@ int main(int argc, char **argv)
         CHECK(!HeapFree(GetProcessHeap(), 0, b));   /* double free: refused */
         HANDLE wt = CreateWaitableTimerA(NULL, TRUE, NULL);
         LARGE_INTEGER due; due.QuadPart = -100000;   /* 10 ms */
-        CHECK(wt && SetWaitableTimer(wt, &due, 0, NULL, NULL, FALSE) && WaitForSingleObject(wt, 1000) == WAIT_OBJECT_0);
+        SetLastError(0xdeadbeef);   /* success clears the error (Windows; SetWaitableTimer: sync.c) */
+        CHECK(wt && SetWaitableTimerEx(wt, &due, 0, NULL, NULL, NULL, 0) && GetLastError() == ERROR_SUCCESS);
+        CHECK(WaitForSingleObject(wt, 1000) == WAIT_OBJECT_0);
+        SetLastError(0xdeadbeef);
+        CHECK(!SetWaitableTimerEx(NULL, &due, 0, NULL, NULL, NULL, 0) && GetLastError() == ERROR_INVALID_HANDLE);
         CloseHandle(wt);
     }
 
@@ -7058,6 +7130,7 @@ int main(int argc, char **argv)
     test_sec_image_crafted();
     test_write_watch();
     test_compression_fsctl();
+    test_file_info_816();
 
     test_expand_for_user();
     test_set_env_strings();

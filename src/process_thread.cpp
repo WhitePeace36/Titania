@@ -145,7 +145,7 @@ static void set_affinity(DWORD_PTR m)
 {
     pthread_mutex_lock(&tt_threads_lock);
     proc_affinity = m;
-    for (tt_thread *t = tt_threads; t; t = t->next) { if (t->affinity && !(t->affinity & m)) t->affinity = 0; apply_thread(t); }
+    for (tt_thread *t = tt_threads; t; t = t->next) { t->affinity = m; apply_thread(t); }   /* Windows: every thread gets the mask */
     apply_host_threads();
     pthread_mutex_unlock(&tt_threads_lock);
 }
@@ -244,6 +244,36 @@ static WINAPI DWORD_PTR tt_SetThreadAffinityMask(HANDLE h, DWORD_PTR m)
     apply_thread(t);
     return prev;
 }
+/* one processor group (0) holds every CPU. Unlike SetThreadAffinityMask the mask may leave the process's: the
+ * process then spans the whole group again (Windows). Another group, CPUs it does not have or non-zero Reserved:
+ * ERROR_INVALID_PARAMETER; a zero mask: the process's mask */
+struct GROUP_AFFINITY_ { ULONG_PTR Mask; WORD Group; WORD Reserved[3]; };
+static WINAPI BOOL tt_GetThreadGroupAffinity(HANDLE h, GROUP_AFFINITY_ *ga)
+{
+    tt::Ref href; tt_thread *t = thread_of(h, href);
+    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!ga) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    memset(ga, 0, sizeof *ga);
+    ga->Mask = tt_thread_get_affinity(t);
+    return TRUE;
+}
+static WINAPI BOOL tt_SetThreadGroupAffinity(HANDLE h, const GROUP_AFFINITY_ *ga, GROUP_AFFINITY_ *prev)
+{
+    tt::Ref href; tt_thread *t = thread_of(h, href);
+    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!ga) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (ga->Group || ga->Reserved[0] || ga->Reserved[1] || ga->Reserved[2] || (ga->Mask & ~system_mask())) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (prev) { memset(prev, 0, sizeof *prev); prev->Mask = tt_thread_get_affinity(t); }
+    pthread_mutex_lock(&tt_threads_lock);
+    if (ga->Mask & ~process_mask()) proc_affinity = 0;   /* every CPU of the group */
+    t->affinity = ga->Mask ? ga->Mask : process_mask();
+    apply_thread(t);
+    pthread_mutex_unlock(&tt_threads_lock);
+    return TRUE;
+}
 static WINAPI BOOL tt_SetProcessAffinityMask(HANDLE h, DWORD_PTR m)
 {
     bool self = is_current_process(h);
@@ -312,11 +342,14 @@ static pthread_mutex_t desc_lock = PTHREAD_MUTEX_INITIALIZER;
 static tt_thread *desc_thread(HANDLE h, tt::Ref &o, LONG *hr)
 {
     if (h == (HANDLE)(LONG_PTR)-2) return tt_current();
+    if (h == (HANDLE)(LONG_PTR)-1) { *hr = (LONG)0xD0000024; return NULL; }                /* the current process */
     o = tt::handle(h, 0);
     if (!o) { *hr = (LONG)0xD0000008; return NULL; }                                       /* STATUS_INVALID_HANDLE */
     if (o->type != TT_OBJ_THREAD) { *hr = (LONG)0xD0000024; return NULL; }                 /* STATUS_OBJECT_TYPE_MISMATCH */
     return o->u.thread.t;
 }
+/* both return HRESULT_FROM_NT(NtSetInformationThread's status): success is 0x10000000 (FACILITY_NT_BIT), not S_OK */
+constexpr LONG S_OK_NT = 0x10000000;
 /* a NULL description clears it (Windows) */
 static WINAPI LONG tt_SetThreadDescription(HANDLE h, LPCWSTR d)
 {
@@ -339,7 +372,7 @@ static WINAPI LONG tt_SetThreadDescription(HANDLE h, LPCWSTR d)
         pthread_setname_np(t->pthread, s);
         free(s);
     }
-    return 0;
+    return S_OK_NT;
 }
 static WINAPI LONG tt_GetThreadDescription(HANDLE h, WCHAR **out)
 {
@@ -356,7 +389,7 @@ static WINAPI LONG tt_GetThreadDescription(HANDLE h, WCHAR **out)
     pthread_mutex_unlock(&desc_lock);
     if (!r) return (LONG)0x8007000E;   /* E_OUTOFMEMORY */
     *out = r;
-    return 0;
+    return S_OK_NT;
 }
 size_t tt_thread_copy_description(tt_thread *t, WCHAR *out, size_t cap)
 {
@@ -913,7 +946,7 @@ static WINAPI BOOL tt_SetThreadIdealProcessorEx(HANDLE h, PROCESSOR_NUMBER_ *p, 
 {
     tt::Ref href; tt_thread *t = thread_of(h, href);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!p || p->Group || p->Number >= tt_ncpus()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!p || p->Group || p->Reserved || p->Number >= tt_ncpus()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     uint8_t old = __atomic_exchange_n(&t->ideal_cpu, p->Number, __ATOMIC_RELAXED);
     if (prev) { prev->Group = 0; prev->Number = old; prev->Reserved = 0; }
     return TRUE;
@@ -1068,7 +1101,8 @@ static WINAPI BOOL tt_SetThreadInformation(HANDLE h, int cls, void *info, DWORD 
     tt::Ref href; tt_thread *t = thread_of(h, href);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!info || cls < 0 || cls > 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (size != (cls == 3 ? 12u : 4u)) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
+    /* a THREAD_POWER_THROTTLING_STATE of the wrong size is an invalid parameter on Windows, not a bad length */
+    if (size != (cls == 3 ? 12u : 4u)) { tt_set_last_error(cls == 3 ? ERROR_INVALID_PARAMETER : ERROR_BAD_LENGTH); return FALSE; }
     ULONG v[3]; memcpy(v, info, size);
     switch (cls) {
     case 0:
@@ -1110,7 +1144,8 @@ static WINAPI BOOL tt_GetThreadInformation(HANDLE h, int cls, void *info, DWORD 
 {
     tt::Ref href; tt_thread *t = thread_of(h, href);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!info || cls < 0 || cls > 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* WOW64 does not pass the ThreadPowerThrottling query on: 32-bit programs get ERROR_INVALID_PARAMETER */
+    if (!info || cls < 0 || cls > 3 || (!TT_64 && cls == 3)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (size != (cls == 3 ? 12u : 4u)) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
     ULONG v[3] = { 0, 0, 0 };
     uint8_t mp = __atomic_load_n(&t->mem_priority, __ATOMIC_RELAXED);
@@ -1131,4 +1166,4 @@ TT_EXPORTS("kernel32", process_thread, TT_X(SetProcessAffinityMask), TT_X(SetThr
     TT_X(GetCurrentProcessorNumber), TT_X(SetThreadDescription), TT_X(GetThreadDescription), TT_X(IsWow64Process), TT_X(ExitProcess),
     TT_X(TerminateProcess), TT_X(TerminateThread), TT_X(SetThreadIdealProcessor), TT_X(SetThreadIdealProcessorEx),
     TT_X(GetThreadIdealProcessorEx), TT_X(GetThreadIOPendingFlag), TT_X(SetProcessPriorityBoost), TT_X(GetProcessPriorityBoost),
-    TT_X(SetThreadInformation), TT_X(GetThreadInformation))
+    TT_X(SetThreadInformation), TT_X(GetThreadInformation), TT_X(GetThreadGroupAffinity), TT_X(SetThreadGroupAffinity))

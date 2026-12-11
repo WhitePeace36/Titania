@@ -1096,17 +1096,6 @@ static WINAPI ULONG64 tt_RtlCrc64(const void *data, SIZE_T len, ULONG64 init)
     return ~crc;
 }
 
-static WINAPI NTSTATUS tt_RtlDecompressBufferEx(USHORT fmt, BYTE *uncomp, ULONG uncomp_sz,
-                                                const BYTE *comp, ULONG comp_sz,
-                                                ULONG *final_sz, void *workspace)
-{
-    (void)workspace;
-    static void *s_fn;
-    using fn_t = WINAPI NTSTATUS (*)(USHORT, BYTE *, ULONG, const BYTE *, ULONG, ULONG *);
-    auto fn = (fn_t)tt_cached_builtin(&s_fn, "ntdll", "RtlDecompressBuffer");
-    return fn ? fn(fmt, uncomp, uncomp_sz, comp, comp_sz, final_sz) : (NTSTATUS)0xC00000BB;
-}
-
 static WINAPI BOOLEAN tt_RtlIsZeroMemory(const void *buf, SIZE_T len)
 {
     if (!buf) return len == 0 ? TRUE : FALSE;
@@ -1812,7 +1801,7 @@ TT_EXPORTS("ntdll", ntdll_rtl_range,
     /* AVL (2) */
     TT_X(RtlAvlInsertNodeEx), TT_X(RtlAvlRemoveNode),
     /* CRC / DecompressEx / Mem / Udiv128 (6) */
-    TT_X(RtlCrc32), TT_X(RtlCrc64), TT_X(RtlDecompressBufferEx),
+    TT_X(RtlCrc32), TT_X(RtlCrc64),
     TT_X(RtlIsZeroMemory), TT_X(RtlCopyMappedMemory), TT_X(RtlUdiv128),
     /* Ethernet (4) */
     TT_X(RtlEthernetAddressToStringA), TT_X(RtlEthernetAddressToStringW),

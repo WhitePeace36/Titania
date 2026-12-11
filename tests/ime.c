@@ -91,10 +91,22 @@ int main(void)
     CHECK(ImmAssociateContextEx(w, mine, IACE_CHILDREN) && ImmGetContext(child) == mine && ImmGetContext(w) == mine);
     CHECK(ImmAssociateContextEx(w, NULL, IACE_CHILDREN | IACE_DEFAULT) && ImmGetContext(child) == def);
     CHECK(!ImmAssociateContextEx((HWND)0x1234, NULL, 0));   /* failure */
-    CHECK(ImmDestroyContext(mine) && !ImmDestroyContext(def));   /* the default context stays */
+    SetLastError(0xdeadbeef);
+    CHECK(ImmAssociateContext(child, mine) && GetLastError() == ERROR_SUCCESS);   /* success clears the last error (Windows) */
+    SetLastError(0xdeadbeef);
+    CHECK(ImmDestroyContext(mine) && GetLastError() == ERROR_SUCCESS);   /* the child goes back to the default one */
+    HIMC lone = ImmCreateContext();
+    SetLastError(0xdeadbeef);
+    CHECK(lone && ImmDestroyContext(lone) && GetLastError() == 0xdeadbeef);   /* associated with nothing: last error kept */
+    SetLastError(0xdeadbeef);
+    CHECK(!ImmDestroyContext(def) && GetLastError() == 0xdeadbeef);   /* the default context stays, the last error too */
+    SetLastError(0xdeadbeef);
+    CHECK(!ImmDestroyContext(mine) && GetLastError() == ERROR_INVALID_HANDLE);   /* gone */
+    CHECK(ImmIsIME(GetKeyboardLayout(0)) && !ImmIsIME(NULL));   /* the text services' IME serves any layout */
 
     /* open and conversion status */
-    CHECK(ImmGetOpenStatus(def));
+    SetLastError(0xdeadbeef);
+    CHECK(ImmGetOpenStatus(def) && GetLastError() == ERROR_SUCCESS);
     nnotes = 0;
     CHECK(ImmSetOpenStatus(def, FALSE) && !ImmGetOpenStatus(def));
     int i = find(WM_IME_NOTIFY, 0);

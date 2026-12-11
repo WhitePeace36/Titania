@@ -466,7 +466,7 @@ static void dump_check(HANDLE proc, DWORD pid, DWORD tid, HANDLE thread, const E
     /* not its process: a process handle of another process with another id */
     SetLastError(0xdeadbeef);
     f = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
-    CHECK(!MiniDumpWriteDump(proc, GetCurrentProcessId(), f, MiniDumpNormal, NULL, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!MiniDumpWriteDump(proc, GetCurrentProcessId(), f, MiniDumpNormal, NULL, NULL, NULL) && GetLastError() == HRESULT_FROM_WIN32(ERROR_INVALID_PARAMETER));   /* an HRESULT (documented) */
     CloseHandle(f);
     DeleteFileA(path);
 }

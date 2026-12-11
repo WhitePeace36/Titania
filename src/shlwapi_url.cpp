@@ -524,6 +524,9 @@ void Canon::run(const WCHAR *url)
                 }
             }
         } else {
+            /* the scheme's default port goes ("http://a:80/" -> "http://a/", Windows 10.0.26100) */
+            const char *dport = scheme == S_HTTP ? ":80" : scheme == S_HTTPS ? ":443" : nullptr;
+            if (dport) { size_t dl = strlen(dport); if (hostlen > dl && starts_ci(host + hostlen - dl, dport)) hostlen -= dl; }
             for (size_t i = 0; i < hostlen; i++) out += unknown() ? host[i] : ascii_lower(host[i]);
             if (is_slash(*src)) { out += keeps_backslash() ? *src : (WCHAR)'/'; src++; }
             else out += (WCHAR)'/';
@@ -608,6 +611,7 @@ void Canon::run(const WCHAR *url)
 void canonicalize(const WCHAR *url, DWORD flags, wstr &res)
 {
     if (flags & F_FILE_USE_PATHURL) flags &= ~F_WININET_COMPATIBILITY;   /* PATHURL wins */
+    if (!(flags & F_ESCAPE_UNSAFE)) flags &= ~F_ESCAPE_PERCENT;           /* alone it changes nothing (Windows 10.0.26100) */
     /* leading and trailing C0 controls and spaces go, and tabs and line breaks anywhere */
     while (*url > 0 && *url <= 0x20) url++;
     size_t n = slen(url);
@@ -620,7 +624,11 @@ void canonicalize(const WCHAR *url, DWORD flags, wstr &res)
     c.pathurl = flags & (F_FILE_USE_PATHURL | F_WININET_COMPATIBILITY);
     c.run(clean.c_str());
     flags = c.flags;
-    if (flags & F_UNESCAPE) { wstr u; unescape_into(c.out.c_str(), 0, false, u); c.out.swap(u); }
+    if (flags & F_UNESCAPE) {   /* unescaped trailing blanks are trimmed like the input's ("%41%20" -> "A") */
+        wstr u; unescape_into(c.out.c_str(), 0, false, u);
+        while (!u.empty() && u.back() > 0 && u.back() <= 0x20) u.pop_back();
+        c.out.swap(u);
+    }
     /* URL_ESCAPE_SEGMENT_ONLY is ignored here */
     DWORD esc = flags & (F_ESCAPE_UNSAFE | F_ESCAPE_SPACES_ONLY | F_ESCAPE_PERCENT | F_DONT_ESCAPE_EXTRA_INFO);
     if (esc) { escape_into(c.out.c_str(), esc & ~F_ESCAPE_UNSAFE, res); return; }
@@ -678,7 +686,12 @@ void combine(const WCHAR *base_in, const WCHAR *rel, DWORD flags, wstr &pre)
         else if (ascii_alpha(rel[0]) && rel[1] == ':') { pre = L<WCHAR>("file:///"); how = C_APPEND; }
         else if (is_slash(rel[0]) && is_slash(rel[1])) how = C_SCHEME;
         else if (is_slash(rel[0])) how = C_ROOT;
-        else if (*rel == '#') {
+        else if (*rel == '?') {   /* RFC 3986 5.2.2: the base's path with the new query (its fragment goes too) */
+            const WCHAR *q = suffix + sizeloc;
+            while (*q && *q != '?' && *q != '#') q++;
+            pre.assign(bproto, q);
+            how = C_APPEND;
+        } else if (*rel == '#') {
             const WCHAR *h = schr(suffix + dirlen, '#');
             if (!h) h = suffix + slen(suffix);
             pre.assign(bproto, h);

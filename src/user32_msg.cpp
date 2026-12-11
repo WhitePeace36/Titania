@@ -92,8 +92,8 @@ static WINAPI BOOL tt_EndTask(HWND h, BOOL shutdown, BOOL force)
 static WINAPI LRESULT tt_SendMessageTimeoutA(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r) { return smto(h, m, w, l, f, t, r, 1); }
 LRESULT tt_send_raw(HWND h, UINT m, WPARAM w, LPARAM l) { return send_message(h, m, w, l); }
 /* Windows' set of messages below WM_USER whose parameters point at memory (Wine: message_pointer_flags).
- * PostMessage, SendNotifyMessage and SendMessageCallback refuse them for other threads and processes
- * (ERROR_MESSAGE_SYNC_ONLY): the pointed-at data would be gone or in another process. Between processes,
+ * PostMessage and PostThreadMessage refuse them always, SendNotifyMessage and SendMessageCallback for other
+ * threads and processes (ERROR_MESSAGE_SYNC_ONLY): the pointed-at data would be gone or in another process. Between processes,
  * SendMessage marshals them or refuses them (xm_kind): nothing known to carry a pointer goes raw (M2: the
  * list box, combo box, edit and scroll bar messages with a RECT, array or range went raw, and the
  * receiver's control wrote through the sender's address; the LB_/CB_/EM_ string messages could be posted).
@@ -185,9 +185,8 @@ static WINAPI BOOL tt_SendMessageCallbackA(HWND h, UINT m, WPARAM w, LPARAM l, S
 /* PostMessage to another process's window: queued there by the owner (the parameters as they are; those
  * pointing at memory are refused, ERROR_MESSAGE_SYNC_ONLY, as on Windows; DDE packed lParams / HGLOBALs
  * are marshaled across processes) */
-static BOOL xproc_post(HWND h, UINT m, WPARAM wp, LPARAM lp)
+static BOOL xproc_post(HWND h, UINT m, WPARAM wp, LPARAM lp)   /* pointer messages: refused by tt_PostMessageW */
 {
-    if (pointer_message(m, wp, lp)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
     tt_xm_hdr req = {}, rp = {};
     req.op = XM_POST; req.msg = m; req.from = 2; req.wp = (uint64_t)wp; req.lp = (uint64_t)(int64_t)lp;
     std::vector<uint8_t> out;
@@ -260,6 +259,8 @@ static BOOL xproc_post(HWND h, UINT m, WPARAM wp, LPARAM lp)
 }
 WINAPI BOOL tt_user32::tt_PostMessageW(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
+    /* a posted pointer would outlive what it points at: Windows refuses these even for the own thread */
+    if (pointer_message(m, wp, lp)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
     if (!h) return queue_post(tt_ensure_thread(), NULL, m, wp, lp);
     tt_window *w = tt_window_get(h);
     if (__builtin_expect(w != NULL, 1)) return queue_post(w->thread, h, m, wp, lp);
@@ -290,6 +291,7 @@ static WINAPI BOOL tt_PostThreadMessageA(DWORD tid, UINT m, WPARAM wp, LPARAM lp
 }
 static WINAPI BOOL tt_PostThreadMessageW(DWORD tid, UINT m, WPARAM wp, LPARAM lp)
 {
+    if (pointer_message(m, wp, lp)) { tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */); return FALSE; }
     pthread_mutex_lock(&tt_threads_lock);
     tt_thread *t = tt_threads;
     while (t && (DWORD)t->tid != tid) t = t->next;

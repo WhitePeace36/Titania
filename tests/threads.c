@@ -292,6 +292,28 @@ static int test_priority_affinity(void)
         PCHECK(!GetThreadIdealProcessorEx(bad, &pn) && GetLastError() == ERROR_INVALID_HANDLE);
         SetLastError(0);
         PCHECK(!GetThreadIdealProcessorEx(me, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+        pn.Number = 0; pn.Reserved = 1; SetLastError(0);
+        PCHECK(!SetThreadIdealProcessorEx(me, &pn, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);   /* Reserved must be 0 */
+        pn.Reserved = 0;
+        /* group affinity: one group; a bad handle, another group or Reserved bits fail like Windows */
+        GROUP_AFFINITY ga, ga2;
+        PCHECK(GetThreadGroupAffinity(me, &ga) && ga.Mask && ga.Group == 0 && !ga.Reserved[0]);
+        SetLastError(0);
+        PCHECK(!GetThreadGroupAffinity(bad, &ga2) && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0);
+        PCHECK(!SetThreadGroupAffinity(bad, &ga, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+        SetLastError(0);
+        PCHECK(!SetThreadGroupAffinity(me, NULL, NULL) && GetLastError() == ERROR_NOACCESS);
+        ga2 = ga; ga2.Group = 99; SetLastError(0);
+        PCHECK(!SetThreadGroupAffinity(me, &ga2, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+        ga2 = ga; ga2.Reserved[1] = 1; SetLastError(0);
+        PCHECK(!SetThreadGroupAffinity(me, &ga2, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+        ga2 = ga; ga2.Mask = ga.Mask & (~ga.Mask + 1);   /* the lowest CPU: set, read back, restore */
+        GROUP_AFFINITY old;
+        PCHECK(SetThreadGroupAffinity(me, &ga2, &old) && old.Mask == ga.Mask);
+        PCHECK(GetThreadGroupAffinity(me, &ga2) && ga2.Mask == (ga.Mask & (~ga.Mask + 1)));
+        ga2.Mask = 0;   /* zero: the whole group */
+        PCHECK(SetThreadGroupAffinity(me, &ga2, NULL) && GetThreadGroupAffinity(me, &ga2) && ga2.Mask == ga.Mask);
         /* per thread: another thread's does not move ours */
         HANDLE t = CreateThread(NULL, 0, ideal_thread, NULL, CREATE_SUSPENDED, NULL);
         PCHECK(t != NULL);
@@ -319,7 +341,7 @@ static int test_priority_affinity(void)
         PCHECK(SetThreadAffinityMask(me, 3) == 2);
         PCHECK(task_affinity(GetCurrentThreadId(), list) && !strcmp(list, now));
         PCHECK(SetProcessAffinityMask(GetCurrentProcess(), sm));
-        PCHECK(SetThreadAffinityMask(me, sm) == 3);
+        PCHECK(SetThreadAffinityMask(me, sm) == sm);   /* SetProcessAffinityMask gave every thread its mask (Windows; Wine's thread.c) */
         PCHECK(task_affinity(GetCurrentProcessId(), now) && !strcmp(now, before));     /* back on what it had */
         PCHECK(tasks_not_on(before, &differ) >= 2 && differ == 0);
     }
@@ -354,19 +376,22 @@ static int thread_description_tests(void)
 {
     int ok = 1;
 #define T(c) do { if (!(c)) { printf("description FAIL line %d: %s\n", __LINE__, #c); ok = 0; } } while (0)
+    /* Windows returns HRESULT_FROM_NT(STATUS_SUCCESS), not S_OK (Wine's test checks the same) */
+#define HR_NT_OK ((HRESULT)0x10000000)
     WCHAR *d = NULL;
-    T(GetThreadDescription(GetCurrentThread(), &d) == S_OK && d && !wcscmp(d, L"")); LocalFree(d);
-    T(SetThreadDescription(GetCurrentThread(), L"main thread") == S_OK);
-    T(GetThreadDescription(GetCurrentThread(), &d) == S_OK && d && !wcscmp(d, L"main thread")); LocalFree(d);
+    T(GetThreadDescription(GetCurrentThread(), &d) == HR_NT_OK && d && !wcscmp(d, L"")); LocalFree(d);
+    T(SetThreadDescription(GetCurrentThread(), L"main thread") == HR_NT_OK);
+    T(GetThreadDescription(GetCurrentThread(), &d) == HR_NT_OK && d && !wcscmp(d, L"main thread")); LocalFree(d);
     /* bug: a NULL description failed with E_HANDLE; Windows clears the description */
-    T(SetThreadDescription(GetCurrentThread(), NULL) == S_OK);
-    T(GetThreadDescription(GetCurrentThread(), &d) == S_OK && d && !wcscmp(d, L"")); LocalFree(d);
+    T(SetThreadDescription(GetCurrentThread(), NULL) == HR_NT_OK);
+    T(GetThreadDescription(GetCurrentThread(), &d) == HR_NT_OK && d && !wcscmp(d, L"")); LocalFree(d);
     /* bug: an invalid handle gave HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE); Windows returns
      * HRESULT_FROM_NT(STATUS_INVALID_HANDLE) */
     T(SetThreadDescription((HANDLE)(ULONG_PTR)0xdead0, L"x") == (HRESULT)0xD0000008);
     d = (WCHAR *)1;
     T(GetThreadDescription((HANDLE)(ULONG_PTR)0xdead0, &d) == (HRESULT)0xD0000008 && d == NULL);
     T(SetThreadDescription(CreateEventA(NULL, FALSE, FALSE, NULL), L"x") == (HRESULT)0xC0000024 + 0x10000000);   /* STATUS_OBJECT_TYPE_MISMATCH */
+    T(SetThreadDescription(GetCurrentProcess(), L"x") == (HRESULT)0xD0000024);   /* the process pseudo-handle too */
     /* bug: naming a thread that had ended renamed whichever Linux thread had since been given the
      * ended thread's pthread descriptor (glibc reuses them); the name stays with the thread object */
     HANDLE a = CreateThread(NULL, 0, quick_thread, NULL, 0, NULL);
@@ -374,9 +399,9 @@ static int thread_description_tests(void)
     Sleep(50);   /* let the ended thread give its stack back */
     HANDLE go = CreateEventA(NULL, TRUE, FALSE, NULL);
     HANDLE b = CreateThread(NULL, 0, idle_thread, go, 0, NULL);
-    T(SetThreadDescription(b, L"other") == S_OK);
-    T(SetThreadDescription(a, L"stale") == S_OK);
-    T(GetThreadDescription(a, &d) == S_OK && d && !wcscmp(d, L"stale")); LocalFree(d);
+    T(SetThreadDescription(b, L"other") == HR_NT_OK);
+    T(SetThreadDescription(a, L"stale") == HR_NT_OK);
+    T(GetThreadDescription(a, &d) == HR_NT_OK && d && !wcscmp(d, L"stale")); LocalFree(d);
     /* bug: GetThreadId gave 0 for a thread that had not run yet (the ID was only known once it
      * started); Windows assigns it at creation, and the comm check below read task/0 */
     for (int i = 0; i < 20; i++) {
@@ -1043,7 +1068,13 @@ static int process_info_tests(void)
     THREAD_POWER_THROTTLING_STATE tp = { THREAD_POWER_THROTTLING_CURRENT_VERSION, THREAD_POWER_THROTTLING_EXECUTION_SPEED, 0 };
     PCHECK(SetThreadInformation(th, ThreadPowerThrottling, &tp, sizeof tp));
     memset(&tp, 0xcc, sizeof tp);
+#ifdef _WIN64
     PCHECK(GetThreadInformation(th, ThreadPowerThrottling, &tp, sizeof tp) && tp.Version == 1 && tp.ControlMask == 1 && tp.StateMask == 0);
+#else   /* WOW64 does not pass the query on (Windows 10.0.26100) */
+    SetLastError(0); PCHECK(!GetThreadInformation(th, ThreadPowerThrottling, &tp, sizeof tp) && GetLastError() == ERROR_INVALID_PARAMETER);
+    tp.Version = 1; tp.StateMask = 0;
+#endif
+    SetLastError(0); PCHECK(!SetThreadInformation(th, ThreadPowerThrottling, &tp, 4) && GetLastError() == ERROR_INVALID_PARAMETER);
     tp.ControlMask = 4; PCHECK(!SetThreadInformation(th, ThreadPowerThrottling, &tp, sizeof tp));   /* process-only flag */
     DWORD dc = 1;                                                              /* THREAD_DYNAMIC_CODE_ALLOW */
     SetLastError(0); PCHECK(!SetThreadInformation(th, ThreadDynamicCodePolicy, &dc, 4) && GetLastError() == ERROR_ACCESS_DENIED);

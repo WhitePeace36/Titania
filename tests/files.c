@@ -2154,10 +2154,10 @@ static int test_drive_types(void)
     DCHECK(GetDriveTypeA(NULL) == DRIVE_FIXED);                 /* the current directory's drive */
     DCHECK(GetDriveTypeA("Z:\\") == DRIVE_FIXED);
     DCHECK(GetDriveTypeA("\\") == DRIVE_FIXED);                 /* the current drive's root */
-    /* bug: a directory returned its volume's type; Windows wants a root (DRIVE_NO_ROOT_DIR otherwise) */
-    DCHECK(GetDriveTypeA("C:\\windows\\") == DRIVE_NO_ROOT_DIR);
+    /* a directory with a trailing backslash is its volume's (Windows 10.0.26100); without one it is no root */
+    DCHECK(GetDriveTypeA("C:\\windows\\") == DRIVE_FIXED);
+    DCHECK(GetDriveTypeW(L"C:\\windows\\system32\\") == DRIVE_FIXED);
     DCHECK(GetDriveTypeA("C:\\windows") == DRIVE_NO_ROOT_DIR);
-    DCHECK(GetDriveTypeA("Z:\\dev\\shm\\") == DRIVE_NO_ROOT_DIR);
     DCHECK(GetDriveTypeA(".") == DRIVE_NO_ROOT_DIR);
     DCHECK(GetDriveTypeA("C") == DRIVE_NO_ROOT_DIR);
     DCHECK(GetDriveTypeA("C?") == DRIVE_NO_ROOT_DIR);
@@ -3069,6 +3069,13 @@ int main(int argc, char **argv) {
     WCHAR vol[MAX_PATH];
     if (!GetVolumePathNameW(L"C:\\windows\\system32\\x.dll", vol, MAX_PATH) || wcscmp(vol, L"C:\\")) { printf("GetVolumePathNameW '%ls'\n", vol); ok2 = 0; }
     if (!GetVolumePathNameW(L"\\\\srv\\share\\dir\\f", vol, MAX_PATH) || wcscmp(vol, L"\\\\srv\\share\\")) { printf("GetVolumePathNameW UNC '%ls'\n", vol); ok2 = 0; }
+    {   /* a drive letter without a drive: ERROR_FILE_NOT_FOUND (Windows 10.0.26100) */
+        WCHAR nodrv[] = L"?:\\foo";
+        DWORD dm = GetLogicalDrives();
+        for (int d = 25; d >= 3 && nodrv[0] == '?'; d--) if (!(dm & (1u << d))) nodrv[0] = (WCHAR)('A' + d);
+        SetLastError(0xdeadbeef);
+        if (nodrv[0] != '?' && (GetVolumePathNameW(nodrv, vol, MAX_PATH) || GetLastError() != ERROR_FILE_NOT_FOUND)) { printf("GetVolumePathNameW no drive\n"); ok2 = 0; }
+    }
     HANDLE cf = CreateFileA("csize.txt", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     DWORD cw; WriteFile(cf, "0123456789", 10, &cw, NULL); CloseHandle(cf);
     DWORD chi = 1;

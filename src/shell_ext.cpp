@@ -633,12 +633,12 @@ static int shell_execute(SEIW *e)
         verb_root = e->hkeyClass;
         found = e->hkeyClass && class_verb(e->hkeyClass, u"", verb, &cmd, &verb_key);
     } else if (cls) {
-        if (!cname.empty()) {
+        if (!url) prog = program_class(cname);   /* exefile & co. run the file itself, whatever HKCR says */
+        if (!prog && !cname.empty()) {
             std::u16string progid;
             found = (cr_str(cname, nullptr, &progid) && !progid.empty() && cr_verb(progid, verb, &cmd, &verb_key)) ||
                     cr_verb(cname, verb, &cmd, &verb_key);
         }
-        if (!found && !url) prog = program_class(cname);
     } else if (url) {
         found = cr_verb(scheme_of(file), verb, &cmd, &verb_key);
     } else {
@@ -666,7 +666,7 @@ static WINAPI BOOL tt_ShellExecuteExW(SEIW *e)
 {
     /* a wrong cbSize: ERROR_ACCESS_DENIED, as Windows (audit2 3.5: was ERROR_INVALID_PARAMETER) */
     if (!e) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (e->cbSize != sizeof(SEIW)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (e->cbSize != sizeof(SEIW)) { e->hInstApp = (HINSTANCE)5 /* SE_ERR_ACCESSDENIED */; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     e->hProcess = nullptr;
     int r = shell_execute(e);
     e->hInstApp = (HINSTANCE)(intptr_t)r;
@@ -686,7 +686,7 @@ typedef struct {
 static WINAPI BOOL tt_ShellExecuteExA(SEIA *a)
 {
     if (!a) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (a->cbSize != sizeof(SEIA)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (a->cbSize != sizeof(SEIA)) { a->hInstApp = (HINSTANCE)5 /* SE_ERR_ACCESSDENIED */; tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     tt::A16 verb(a->lpVerb), file(a->lpFile), par(a->lpParameters), dir(a->lpDirectory), cls(a->lpClass);
     SEIW w = {};
     w.cbSize = sizeof w; w.fMask = a->fMask; w.hwnd = a->hwnd; w.nShow = a->nShow; w.lpIDList = a->lpIDList;

@@ -23,7 +23,7 @@
  * case-insensitively and keep the case they were written with; rewriting replaces (also across
  * Persist values); CRED_PRESERVE_CREDENTIAL_BLOB; domain passwords and certificates are never
  * returned to applications (CredentialBlobSize 0, as only LSA can read them); limits and errors
- * as Windows reports them (ERROR_NOT_FOUND, ERROR_BAD_USERNAME, ERROR_INVALID_FLAGS, ...).
+ * as Windows reports them (ERROR_NOT_FOUND, ERROR_BAD_USERNAME, ERROR_INVALID_PARAMETER, ...).
  */
 #include "titania.h"
 #include "nls.h"
@@ -577,7 +577,7 @@ uint64_t now_ft() { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); retu
 /* Windows' checks, in its order of precedence; 0 = valid */
 DWORD validate(const cred_rec &r, DWORD flags)
 {
-    if (flags & ~CRED_PRESERVE_CREDENTIAL_BLOB) return ERROR_INVALID_FLAGS;
+    if (flags & ~CRED_PRESERVE_CREDENTIAL_BLOB) return ERROR_INVALID_PARAMETER;   /* Vista and later: not ERROR_INVALID_FLAGS */
     if (!valid_type(r.type)) return ERROR_INVALID_PARAMETER;
     if (r.flags & ~(DWORD)(CRED_FLAGS_PROMPT_NOW | CRED_FLAGS_USERNAME_TARGET)) return ERROR_INVALID_PARAMETER;
     if (r.persist < CRED_PERSIST_SESSION || r.persist > CRED_PERSIST_ENTERPRISE) return ERROR_INVALID_PARAMETER;
@@ -586,7 +586,6 @@ DWORD validate(const cred_rec &r, DWORD flags)
     if (r.comment.set && r.comment.s.size() > CRED_MAX_STRING_LENGTH) return ERROR_INVALID_PARAMETER;
     if (r.alias.set && r.alias.s.size() > CRED_MAX_STRING_LENGTH) return ERROR_INVALID_PARAMETER;
     if (r.user.set && r.user.s.size() > CRED_MAX_USERNAME_LENGTH) return ERROR_INVALID_PARAMETER;
-    if (r.blob.size() > CRED_MAX_CREDENTIAL_BLOB_SIZE) return ERROR_INVALID_PARAMETER;
     if (r.attrs.size() > CRED_MAX_ATTRIBUTES) return ERROR_INVALID_PARAMETER;
     for (const cred_attr &a : r.attrs)
         if (a.keyword.empty() || a.keyword.size() > CRED_MAX_STRING_LENGTH || a.value.size() > CRED_MAX_VALUE_SIZE) return ERROR_INVALID_PARAMETER;
@@ -671,7 +670,8 @@ template <class C> BOOL cred_write(const CREDENTIAL_<C> *in, DWORD flags)
     r.flags = in->Flags; r.type = in->Type; r.persist = in->Persist;
     r.target = in_str(in->TargetName); r.comment = in_ostr(in->Comment); r.alias = in_ostr(in->TargetAlias); r.user = in_ostr(in->UserName);
     if (in->CredentialBlobSize && !in->CredentialBlob) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (in->CredentialBlobSize > CRED_MAX_CREDENTIAL_BLOB_SIZE) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* the size bound is in the RPC interface to LSA: its stub rejects a bigger blob */
+    if (in->CredentialBlobSize > CRED_MAX_CREDENTIAL_BLOB_SIZE) { tt_set_last_error(1783 /* RPC_X_BAD_STUB_DATA */); return FALSE; }
     if (in->CredentialBlobSize) r.blob.assign((const char *)in->CredentialBlob, in->CredentialBlobSize);
     if (in->AttributeCount > CRED_MAX_ATTRIBUTES || (in->AttributeCount && !in->Attributes)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     for (DWORD i = 0; i < in->AttributeCount; i++) {
@@ -700,7 +700,8 @@ template <class C> BOOL cred_read(const C *target, DWORD type, DWORD flags, CRED
 {
     if (!target || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!valid_type(type)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (flags) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    /* CRED_CACHE_TARGET_INFORMATION (1) is accepted; there is no target information cache to fill */
+    if (flags & ~1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string key = key_of(type, in_str(target));
     tt::ScopedLock l(cred_lock);
     std::vector<cred_rec> v; DWORD err = 0;
@@ -716,7 +717,7 @@ template <class C> BOOL cred_delete(const C *target, DWORD type, DWORD flags)
 {
     if (!target) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!valid_type(type)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (flags) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    if (flags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::ScopedLock l(cred_lock);
     bool found = false; DWORD err = 0;
     if (!store_delete(key_of(type, in_str(target)), &found, &err)) { tt_set_last_error(err); return FALSE; }
@@ -736,7 +737,7 @@ bool filter_match(const wstr &f, const wstr &t)
 }
 template <class C> BOOL cred_enumerate(const C *filter, DWORD flags, DWORD *count, CREDENTIAL_<C> ***out)
 {
-    if (flags & ~(DWORD)CRED_ENUMERATE_ALL_CREDENTIALS) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
+    if (flags & ~(DWORD)CRED_ENUMERATE_ALL_CREDENTIALS) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!count || !out || ((flags & CRED_ENUMERATE_ALL_CREDENTIALS) && filter)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *count = 0; *out = NULL;
     wstr f; if (filter) f = in_str(filter);

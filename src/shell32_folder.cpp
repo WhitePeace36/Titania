@@ -714,7 +714,8 @@ static HRESULT parse_below(const Loc &base, const wstr &name, void *pbc, Pidl &o
             return hr;
         }
         GUID g;
-        if (!from || from(part.c_str() + 2, &g) < 0) return E_INVALIDARG;
+        /* CLSID_NULL names no class at all: E_INVALIDARG, unlike an unregistered one (Windows) */
+        if (!from || from(part.c_str() + 2, &g) < 0 || g == GUID{}) return E_INVALIDARG;
         const Virtual *v = find_virtual(g);
         if (!v) {
             if (!class_registered(g)) return HR_FILE_NOT_FOUND;

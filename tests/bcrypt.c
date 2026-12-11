@@ -957,6 +957,9 @@ static void test_kdf(void)
     CHECK(!BCryptDeriveKeyPBKDF2(BCRYPT_HMAC_MD4_ALG_HANDLE, (UCHAR *)"password", 8, (UCHAR *)"salt", 4, 2, out, 16, 0) && hexeq(out, 16, "772c04936c276847314479e43a575a38"));
     CHECK(BCryptDeriveKeyPBKDF2(BCRYPT_MD4_ALG_HANDLE, (UCHAR *)"password", 8, (UCHAR *)"salt", 4, 2, out, 16, 0) == STATUS_INVALID_HANDLE);   /* not HMAC */
     CHECK(BCryptDeriveKeyPBKDF2(BCRYPT_HMAC_SHA1_ALG_HANDLE, (UCHAR *)"password", 8, (UCHAR *)"salt", 4, 0, out, 16, 0) == STATUS_INVALID_PARAMETER);
+    /* no output and non-zero (reserved) flags are invalid parameters (Windows 10.0.26100) */
+    CHECK(BCryptDeriveKeyPBKDF2(BCRYPT_HMAC_SHA1_ALG_HANDLE, (UCHAR *)"password", 8, (UCHAR *)"salt", 4, 1, out, 0, 0) == STATUS_INVALID_PARAMETER);
+    CHECK(BCryptDeriveKeyPBKDF2(BCRYPT_HMAC_SHA1_ALG_HANDLE, (UCHAR *)"password", 8, (UCHAR *)"salt", 4, 1, out, 16, 1) == STATUS_INVALID_PARAMETER);
     /* BCryptDeriveKey's SP800_108_CTR_HMAC and HKDF match the KDF keys on the raw secret */
     BCRYPT_KEY_HANDLE a = NULL, b = NULL; BCRYPT_SECRET_HANDLE s = NULL;
     BYTE z[32], zb[32], o2[32];

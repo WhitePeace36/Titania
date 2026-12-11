@@ -65,8 +65,10 @@ static void test_symbols(void)
     si->SizeOfStruct = sizeof(SYMBOL_INFO); si->MaxNameLen = 256;
     SetLastError(0xdeadbeef);
     CHECK(!SymFromAddr((HANDLE)0x1234, (DWORD64)(ULONG_PTR)dbg_exported_one, &disp, si) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(SymGetOptions() == SYMOPT_UNDNAME);   /* Windows' default */
     CHECK(SymInitialize(proc, NULL, TRUE));
-    CHECK(SymInitialize(proc, NULL, TRUE));                              /* again: still TRUE, like native */
+    SetLastError(0xdeadbeef);
+    CHECK(SymInitialize(proc, NULL, TRUE) && GetLastError() == ERROR_INVALID_HANDLE);   /* again: still TRUE, like native */
     DWORD opts = SymGetOptions();
     CHECK(SymSetOptions(opts | SYMOPT_LOAD_LINES) == (opts | SYMOPT_LOAD_LINES) && SymGetOptions() == (opts | SYMOPT_LOAD_LINES));
     SymSetOptions(opts);
@@ -206,7 +208,7 @@ static void test_walk(void)
     STACKFRAME64 f; memset(&f, 0, sizeof f);
     CONTEXT c = captured;
     SetLastError(0xdeadbeef);
-    CHECK(!StackWalk64(0x1234, proc, GetCurrentThread(), &f, &c, NULL, NULL, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!StackWalk64(0x1234, proc, GetCurrentThread(), &f, &c, NULL, NULL, NULL, NULL) && GetLastError() == ERROR_SUCCESS);   /* Windows 10.0.26100 */
     CHECK(!StackWalk64(IMAGE_FILE_MACHINE_AMD64 + IMAGE_FILE_MACHINE_I386, proc, GetCurrentThread(), NULL, &c, NULL, NULL, NULL, NULL));
 #ifdef _WIN64
     CHECK(SymFunctionTableAccess64(proc, (DWORD64)(ULONG_PTR)dbg_walk_b) != NULL);
@@ -264,7 +266,7 @@ static void test_minidump(void)
     MINIDUMP_USER_STREAM_INFORMATION usi = { 1, &us };
     CHECK(MiniDumpWriteDump(proc, GetCurrentProcessId(), f, MiniDumpNormal, &mei, &usi, NULL));
     SetLastError(0xdeadbeef);
-    CHECK(!MiniDumpWriteDump(proc, GetCurrentProcessId(), INVALID_HANDLE_VALUE, MiniDumpNormal, NULL, NULL, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    CHECK(!MiniDumpWriteDump(proc, GetCurrentProcessId(), INVALID_HANDLE_VALUE, MiniDumpNormal, NULL, NULL, NULL) && GetLastError() == HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE));
     CHECK(!MiniDumpWriteDump(proc, GetCurrentProcessId() + 4, f, MiniDumpNormal, NULL, NULL, NULL));
     DWORD sz = GetFileSize(f, NULL);
     HANDLE map = CreateFileMappingA(f, NULL, PAGE_READONLY, 0, 0, NULL);
@@ -1418,7 +1420,14 @@ static void test_cabinet_compress(void)
         SetLastError(0);
         CHECK(!pCreateC(COMPRESS_ALGORITHM_INVALID, NULL, &hbad) && GetLastError() == ERROR_INVALID_PARAMETER);
         SetLastError(0);
-        CHECK(!pCreateC(COMPRESS_ALGORITHM_NULL, NULL, &hbad) && GetLastError() == ERROR_NOT_SUPPORTED);
+        /* Windows 10.0.26100 accepts the NULL algorithm (stored data) */
+        CHECK(pCreateC(COMPRESS_ALGORITHM_NULL, NULL, &hbad) && hbad);
+        if (hbad) {
+            BYTE nb[64]; SIZE_T nsz = 0;
+            CHECK(pCompress(hbad, "abc", 3, nb, sizeof(nb), &nsz) && nsz >= 3);
+            CHECK(pCloseC(hbad));
+            hbad = NULL;
+        }
         SetLastError(0);
         CHECK(!pCreateC(COMPRESS_ALGORITHM_LZMS, NULL, &hbad) && GetLastError() == ERROR_NOT_SUPPORTED);
         SetLastError(0);
@@ -2580,6 +2589,93 @@ static void test_dbghelp_413(void)
     FreeLibrary(dh);
 }
 
+/* wave 816 (Windows 10.0.26100): PE32 and PE32+ images whatever the caller's bitness, ImageRvaToVa within the raw data,
+ * UnDecorateSymbolName's empty name and buffer limit, and the Sym* error semantics */
+static ULONGLONG pe_q[0x80];
+static void build_pe(int plus)
+{
+    BYTE *b = (BYTE *)pe_q;
+    memset(b, 0, 0x400);
+    ((IMAGE_DOS_HEADER *)b)->e_magic = IMAGE_DOS_SIGNATURE; ((IMAGE_DOS_HEADER *)b)->e_lfanew = 0x80;
+    *(DWORD *)(b + 0x80) = IMAGE_NT_SIGNATURE;
+    IMAGE_FILE_HEADER *fh = (IMAGE_FILE_HEADER *)(b + 0x84);
+    fh->Machine = plus ? IMAGE_FILE_MACHINE_AMD64 : IMAGE_FILE_MACHINE_I386; fh->NumberOfSections = 1;
+    IMAGE_DATA_DIRECTORY *dd;
+    if (plus) { IMAGE_OPTIONAL_HEADER64 *o = (void *)(b + 0x98); fh->SizeOfOptionalHeader = sizeof *o; o->Magic = 0x20b; o->SizeOfHeaders = 0x200; o->NumberOfRvaAndSizes = 16; dd = o->DataDirectory; }
+    else { IMAGE_OPTIONAL_HEADER32 *o = (void *)(b + 0x98); fh->SizeOfOptionalHeader = sizeof *o; o->Magic = 0x10b; o->SizeOfHeaders = 0x200; o->NumberOfRvaAndSizes = 16; dd = o->DataDirectory; }
+    dd[0].VirtualAddress = 0x1000; dd[0].Size = 0x28;   /* in .text's raw data */
+    dd[1].VirtualAddress = 0x100;  dd[1].Size = 0x10;   /* in the headers */
+    dd[3].VirtualAddress = 0x5000; dd[3].Size = 0x10;   /* in no section */
+    IMAGE_SECTION_HEADER *sh = (IMAGE_SECTION_HEADER *)(b + 0x98 + fh->SizeOfOptionalHeader);
+    sh->Misc.VirtualSize = 0x1000; sh->VirtualAddress = 0x1000; sh->SizeOfRawData = 0x200; sh->PointerToRawData = 0x200;
+}
+static void test_dbghelp_816(void)
+{
+    BYTE *b = (BYTE *)pe_q;
+    for (int plus = 0; plus < 2; plus++) {
+        build_pe(plus);
+        ULONG sz; PIMAGE_SECTION_HEADER sec;
+        sz = 0xAAAA; sec = (void *)1;
+        CHECK(ImageDirectoryEntryToDataEx(b, FALSE, 0, &sz, &sec) == b + 0x200 && sz == 0x28 && sec && sec != (void *)1);
+        sz = 0xAAAA; sec = (void *)1;
+        CHECK(ImageDirectoryEntryToDataEx(b, FALSE, 1, &sz, &sec) == b + 0x100 && sz == 0x10 && !sec);   /* the headers */
+        sz = 0xAAAA; sec = (void *)1; SetLastError(0xdeadbeef);
+        CHECK(!ImageDirectoryEntryToDataEx(b, FALSE, 3, &sz, &sec) && sz == 0x10 && sec == (void *)1 && GetLastError() == 0xdeadbeef);
+        sz = 0xAAAA; sec = (void *)1;
+        CHECK(ImageDirectoryEntryToDataEx(b, TRUE, 3, &sz, &sec) == b + 0x5000 && sz == 0x10 && !sec);   /* mapped: base + rva */
+        sz = 0xAAAA; sec = (void *)1; SetLastError(0xdeadbeef);
+        CHECK(!ImageDirectoryEntryToDataEx(b, TRUE, 99, &sz, &sec) && sz == 0 && sec == (void *)1 && GetLastError() == 0xdeadbeef);
+        PIMAGE_SECTION_HEADER last = NULL;
+        CHECK(ImageRvaToVa((PIMAGE_NT_HEADERS)(b + 0x80), b, 0x1000, &last) == b + 0x200 && last);
+        last = NULL; SetLastError(0xdeadbeef);
+        CHECK(!ImageRvaToVa((PIMAGE_NT_HEADERS)(b + 0x80), b, 0x1200, &last) && !last && GetLastError() == 0xdeadbeef);   /* past the raw data */
+        CHECK(!ImageRvaToVa((PIMAGE_NT_HEADERS)(b + 0x80), b, 0x80, &last) && !last);   /* the headers are in no section */
+    }
+    char und[16] = "~";
+    CHECK(UnDecorateSymbolName("", und, sizeof und, 0) == 4 && !strcmp(und, " ?? "));
+    CHECK(UnDecorateSymbolName("?x@@3HA", und, 4, 0) == 2 && !strcmp(und, "in"));   /* the undecorator gets n - 1 */
+
+    const DWORD64 vb = 0x10000000;
+    SYMBOL_INFO si = { 0 };
+    si.SizeOfStruct = 4;
+    SetLastError(0xdeadbeef);
+    CHECK(!SymFromAddr(proc, vb + 4, NULL, &si) && GetLastError() == ERROR_INVALID_PARAMETER);   /* before the lookup */
+    CHECK(SymLoadModuleEx(proc, NULL, "tt816virt", NULL, vb, 0x1000, NULL, SLMFLAG_VIRTUAL) == vb);
+    SetLastError(0xdeadbeef);
+    CHECK(SymLoadModuleEx(proc, NULL, "tt816virt", NULL, vb, 0x1000, NULL, SLMFLAG_VIRTUAL) == vb && GetLastError() == ERROR_SUCCESS);
+    CHECK(SymAddSymbol(proc, vb, "tt816sym", vb + 0x100, 0x10, 0));
+    char sbuf[sizeof(SYMBOL_INFO) + 64]; SYMBOL_INFO *ps = (SYMBOL_INFO *)sbuf; DWORD64 disp = 0;
+    memset(sbuf, 0, sizeof sbuf); ps->SizeOfStruct = sizeof *ps; ps->MaxNameLen = 64;
+    CHECK(SymFromAddr(proc, vb + 0x104, &disp, ps) && disp == 4 && ps->Size == 0x10 && !strcmp(ps->Name, "tt816sym"));
+    SetLastError(0xdeadbeef);
+    CHECK(SymGetModuleBase64(proc, 0x70000000) == 0 && GetLastError() == ERROR_SUCCESS);
+    CHECK(SymUnloadModule64(proc, vb));
+    SetLastError(0xdeadbeef);
+    CHECK(!SymUnloadModule64(proc, vb) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* an image file not loaded here: looked for as named, then in the search path (the last attempt's error) */
+    char old[512] = "";
+    SymGetSearchPath(proc, old, sizeof old);
+    CHECK(SymSetSearchPath(proc, "C:\\tt816_no_dir"));
+    SetLastError(0xdeadbeef);
+    CHECK(SymLoadModuleEx(proc, NULL, "C:\\tt816_no_such.dll", NULL, 0, 0, NULL, 0) == 0 && GetLastError() == ERROR_PATH_NOT_FOUND);
+    char img[MAX_PATH];
+    GetTempPathA(MAX_PATH, img); strcat(img, "tt816_img.dll");
+    for (int plus = 0; plus < 2; plus++) {   /* a PE32 and a PE32+ file: the preferred base and size from the headers */
+        build_pe(plus);
+        if (plus) { ((IMAGE_OPTIONAL_HEADER64 *)(b + 0x98))->ImageBase = 0x31000000; ((IMAGE_OPTIONAL_HEADER64 *)(b + 0x98))->SizeOfImage = 0x2000; }
+        else { ((IMAGE_OPTIONAL_HEADER32 *)(b + 0x98))->ImageBase = 0x30000000; ((IMAGE_OPTIONAL_HEADER32 *)(b + 0x98))->SizeOfImage = 0x2000; }
+        HANDLE f = CreateFileA(img, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        DWORD w = 0;
+        CHECK(f != INVALID_HANDLE_VALUE && WriteFile(f, b, 0x400, &w, NULL) && w == 0x400);
+        CloseHandle(f);
+        DWORD64 want = plus ? 0x31000000 : 0x30000000, ib = SymLoadModuleEx(proc, NULL, img, NULL, 0, 0, NULL, 0);
+        CHECK(ib == want);
+        if (ib) CHECK(SymUnloadModule64(proc, ib));
+    }
+    DeleteFileA(img);
+    SymSetSearchPath(proc, old);
+}
+
 int main(void)
 {
     proc = GetCurrentProcess();
@@ -2595,7 +2691,11 @@ int main(void)
     test_wer();
     test_pdh_413();
     test_dbghelp_413();
+    test_dbghelp_816();
+    /* one SymCleanup per SymInitialize (test_symbols initialises twice; Windows 10.0.26100) */
     CHECK(SymCleanup(proc));
+    SetLastError(0xdeadbeef);
+    CHECK(SymCleanup(proc) && GetLastError() == ERROR_SUCCESS);
     SetLastError(0xdeadbeef);
     CHECK(!SymCleanup(proc) && GetLastError() == ERROR_INVALID_HANDLE);
     if (!fails) printf("DBGHELP OK\n");

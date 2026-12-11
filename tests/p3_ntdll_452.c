@@ -313,6 +313,29 @@ static void test_compression(void)
     CHECK(pComp(3, src, sizeof(src), comp, sizeof(comp), 4096, &clen, ws) == 0 && clen < sizeof(src), "XPRESS compress");
     memset(out, 0, sizeof(out));
     CHECK(pDecomp(3, out, sizeof(out), comp, clen, &dlen) == 0 && dlen == sizeof(src) && memcmp(src, out, sizeof(src)) == 0, "XPRESS roundtrip");
+    /* XPRESS without its end (the final flags word cut off): STATUS_BAD_COMPRESSION_BUFFER, not a short success */
+    CHECK(pDecomp(3, out, sizeof(out), comp, clen - 4, &dlen) == (NTSTATUS)0xC0000242, "XPRESS truncated");
+
+    /* XPRESS_HUFF (4), standard and maximum engine: RtlDecompressBufferEx with a workspace; plain RtlDecompressBuffer
+     * has none for it (STATUS_INVALID_USER_BUFFER); an engine other than standard/maximum is STATUS_NOT_SUPPORTED */
+    NTSTATUS (WINAPI *pDecompEx)(USHORT, PUCHAR, ULONG, PUCHAR, ULONG, PULONG, PVOID) = (void *)GET_PROC(g_ntdll, RtlDecompressBufferEx);
+    CHECK(pGetWS(4, &cws, &dws) == 0 && cws && dws, "WS XPRESS_HUFF");
+    CHECK(pGetWS(0x204, &cws, &dws) == (NTSTATUS)0xC00000BB, "WS bad engine");
+    void *ws2 = malloc(0x10000);
+    for (USHORT fmt = 4; fmt <= 0x104; fmt += 0x100) {
+        clen = 0; dlen = 0;
+        CHECK(pComp(fmt, src, sizeof(src), comp, sizeof(comp), 4096, &clen, ws2) == 0 && clen < sizeof(src) / 4, "HUFF compress %#x", fmt);
+        memset(out, 0, sizeof(out));
+        CHECK(pDecompEx(4, out, sizeof(out), comp, clen, &dlen, ws2) == 0 && dlen == sizeof(src) && !memcmp(src, out, sizeof(src)), "HUFF roundtrip %#x", fmt);
+    }
+    CHECK(pDecomp(4, out, sizeof(out), comp, clen, &dlen) == (NTSTATUS)0xC00000E8, "HUFF without workspace");
+    CHECK(pDecompEx(4, out, sizeof(out), comp, clen, &dlen, NULL) == (NTSTATUS)0xC00000E8, "HUFF Ex NULL workspace");
+    CHECK(pDecompEx(4, out, sizeof(out), comp, 100, &dlen, ws2) == (NTSTATUS)0xC0000242, "HUFF truncated");
+    free(ws2);
+
+    /* LZNT1 of all zeros: STATUS_BUFFER_ALL_ZEROS (NTFS keeps the range sparse) */
+    BYTE zero[4096] = {0};
+    CHECK(pComp(COMPRESSION_FORMAT_LZNT1, zero, sizeof(zero), comp, sizeof(comp), 4096, &clen, ws) == 0x117, "LZNT1 all zeros");
     free(ws);
 }
 

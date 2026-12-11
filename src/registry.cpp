@@ -1911,6 +1911,25 @@ void seed_defaults()
             if (x.type && !has(k, u"Content Type")) set_sz(k, u"Content Type", x.type);
         }
     }
+    /* programs (.exe: exefile, "Application", run as "%1" %*) and Unknown, the class Windows gives a type nothing
+     * registered (OpenWith.exe: here the builtin that opens the file in the desktop's handler). Once, where missing. */
+    if (!has(tk, u"ProgramHandlers")) {
+        set_dword(tk, u"ProgramHandlers", 1);
+        Key *x = walk(m, u"Software\\Classes\\.exe", true);
+        if (!has(x, u"")) set_sz(x, u"", "exefile");
+        if (!has(x, u"Content Type")) set_sz(x, u"Content Type", "application/x-msdownload");
+        static const struct { const char16_t *cls; const char *name, *cmd; } h[] = {
+            { u"Software\\Classes\\exefile", "Application", "\"%1\" %*" },
+            { u"Software\\Classes\\Unknown", nullptr, "C:\\windows\\system32\\OpenWith.exe \"%1\"" },
+        };
+        for (auto &c : h) {
+            Key *k = walk(m, c.cls, true);
+            if (walk(k, u"shell", false)) continue;   /* a handler is registered */
+            if (c.name && !has(k, u"")) set_sz(k, u"", c.name);
+            for (const char16_t *v : { u"shell\\open\\command", c.name ? u"shell\\runas\\command" : u"shell\\openas\\command" })
+                set_sz(walk(k, v, true), u"", c.cmd);
+        }
+    }
     /* the OLE Automation type library (stdole2.tlb, src/builtin_programs.cpp) as Windows registers it: TypeLib is shared
      * by both views (win32: SysWOW64, win64: system32); its dispinterfaces in both views' Interface keys go through
      * IDispatch (PSDispatch). Type libraries that import stdole2 find OLE_COLOR, IFontDisp, ... through it. Values

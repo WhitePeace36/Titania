@@ -23,6 +23,7 @@
 #include "nt_internal.h"
 #include "nls.h"
 #include "timezones.h"
+#include "cab.h"
 #include <algorithm>
 #include <atomic>
 #include <map>
@@ -33,6 +34,7 @@ extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
 
 namespace {
 
+constexpr NTSTATUS ST_BUFFER_ALL_ZEROS        = (NTSTATUS)0x00000117;
 constexpr NTSTATUS ST_SUCCESS                 = 0;
 constexpr NTSTATUS ST_BUFFER_OVERFLOW         = (NTSTATUS)0x80000005;
 constexpr NTSTATUS ST_NO_MORE_ENTRIES         = (NTSTATUS)0x8000001A;
@@ -50,6 +52,7 @@ constexpr NTSTATUS ST_OBJECT_PATH_SYNTAX_BAD  = (NTSTATUS)0xC000003B;
 constexpr NTSTATUS ST_DATA_OVERRUN            = (NTSTATUS)0xC000003C;
 constexpr NTSTATUS ST_PRIVILEGE_NOT_HELD      = (NTSTATUS)0xC0000061;
 constexpr NTSTATUS ST_NOT_SUPPORTED           = (NTSTATUS)0xC00000BB;
+constexpr NTSTATUS ST_INVALID_USER_BUFFER     = (NTSTATUS)0xC00000E8;
 constexpr NTSTATUS ST_NOT_FOUND               = (NTSTATUS)0xC0000225;
 constexpr NTSTATUS ST_BAD_COMPRESSION_BUFFER  = (NTSTATUS)0xC0000242;
 constexpr NTSTATUS ST_UNSUPPORTED_COMPRESSION = (NTSTATUS)0xC000025F;
@@ -158,7 +161,8 @@ static NTSTATUS lznt1_compress(const BYTE *src, ULONG src_size, BYTE *dst, ULONG
     return ST_SUCCESS;
 }
 
-static BYTE *lznt1_decompress_chunk(BYTE *dst, ULONG dst_size, const BYTE *src, ULONG src_size)
+/* strict: a chunk that does not fit the output is corrupt (RtlDecompressBuffer); fragments stop at the end */
+static BYTE *lznt1_decompress_chunk(BYTE *dst, ULONG dst_size, const BYTE *src, ULONG src_size, bool strict)
 {
     const BYTE *sc = src, *se = src + src_size;
     BYTE *dc = dst, *de = dst + dst_size;
@@ -176,18 +180,18 @@ static BYTE *lznt1_decompress_chunk(BYTE *dst, ULONG dst_size, const BYTE *src, 
                 ULONG cdisp = (code >> lbits) + 1u;
                 if ((ULONG)(dc - dst) < cdisp) return nullptr;
                 while (clen--) {
-                    if (dc >= de) return dc;
+                    if (dc >= de) return strict ? nullptr : dc;
                     *dc = *(dc - cdisp);
                     dc++;
                 }
             } else {
-                if (dc >= de) return dc;
+                if (dc >= de) return strict ? nullptr : dc;
                 *dc++ = *sc++;
             }
             flags >>= 1;
         }
     }
-    return dc;
+    return strict && sc < se ? nullptr : dc;
 }
 
 static NTSTATUS lznt1_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, ULONG src_size,
@@ -221,7 +225,7 @@ static NTSTATUS lznt1_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, ULO
         if (dc >= de) goto done;
         if (hdr & 0x8000u) {
             BYTE tmp[4096];
-            BYTE *end = lznt1_decompress_chunk(tmp, sizeof(tmp), sc, csz);
+            BYTE *end = lznt1_decompress_chunk(tmp, sizeof(tmp), sc, csz, false);
             if (!end) return ST_BAD_COMPRESSION_BUFFER;
             ULONG got = (ULONG)(end - tmp);
             if (got >= offset) {
@@ -247,7 +251,10 @@ static NTSTATUS lznt1_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, ULO
         WORD hdr = 0;
         memcpy(&hdr, sc, 2);
         sc += 2;
-        if (!hdr) goto done;
+        if (!hdr) {
+            if (sc == src + 2) return ST_BAD_COMPRESSION_BUFFER; /* no chunk before the end marker */
+            goto done;
+        }
         ULONG csz = (hdr & 0xFFFu) + 1u;
         if ((size_t)(se - sc) < csz) return ST_BAD_COMPRESSION_BUFFER;
         if (is_fragment && !(hdr & 0x8000u) && csz != 0x1000u) return ST_BAD_COMPRESSION_BUFFER;
@@ -261,9 +268,10 @@ static NTSTATUS lznt1_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, ULO
         }
         if (dc >= de) goto done;
         if (hdr & 0x8000u) {
-            dc = lznt1_decompress_chunk(dc, (ULONG)(de - dc), sc, csz);
+            dc = lznt1_decompress_chunk(dc, (ULONG)(de - dc), sc, csz, !is_fragment);
             if (!dc) return ST_BAD_COMPRESSION_BUFFER;
         } else {
+            if (!is_fragment && csz > (ULONG)(de - dc)) return ST_BAD_COMPRESSION_BUFFER;
             ULONG cp = csz < (ULONG)(de - dc) ? csz : (ULONG)(de - dc);
             memcpy(dc, sc, cp);
             dc += cp;
@@ -272,148 +280,6 @@ static NTSTATUS lznt1_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, ULO
     }
 done:
     if (final_size) *final_size = (ULONG)(dc - dst);
-    return ST_SUCCESS;
-}
-
-/* Plain XPRESS LZ77 (MS-XCA 2.3 / COMPRESSION_FORMAT_XPRESS = 3) */
-static NTSTATUS xpress_compress(const BYTE *src, ULONG src_size, BYTE *dst, ULONG dst_size, ULONG *final_size)
-{
-    ULONG sp = 0, dp = 0;
-    ULONG nibble_pos = ~0u;
-    while (sp < src_size) {
-        if (dst_size - dp < 4u) return ST_BUFFER_TOO_SMALL;
-        ULONG flag_pos = dp;
-        dp += 4;
-        ULONG flags = 0;
-        int bit = 31;
-        while (bit >= 0 && sp < src_size) {
-            ULONG best_len = 0, best_disp = 0;
-            if (sp > 0 && src_size - sp >= 3) {
-                ULONG max_disp = sp < 8192u ? sp : 8192u;
-                ULONG scan = max_disp < 512u ? max_disp : 512u;
-                ULONG rem = src_size - sp;
-                if (rem > 65535u) rem = 65535u;
-                for (ULONG d = 1; d <= scan; d++) {
-                    if (src[sp - d] == src[sp] && src[sp - d + 1] == src[sp + 1] && src[sp - d + 2] == src[sp + 2]) {
-                        ULONG l = 3;
-                        while (l < rem && src[sp - d + l] == src[sp + l]) l++;
-                        if (l > best_len) { best_len = l; best_disp = d; if (l == rem) break; }
-                    }
-                }
-            }
-            if (best_len >= 3) {
-                flags |= (1u << bit);
-                ULONG len_m3 = best_len - 3u;
-                WORD tok = (WORD)(((best_disp - 1u) << 3) | (len_m3 < 7u ? len_m3 : 7u));
-                if (dst_size - dp < 2u) return ST_BUFFER_TOO_SMALL;
-                memcpy(dst + dp, &tok, 2);
-                dp += 2;
-                if (len_m3 >= 7u) {
-                    ULONG rem_len = len_m3 - 7u;
-                    BYTE nib = rem_len < 15u ? (BYTE)rem_len : 15u;
-                    if (nibble_pos == ~0u) {
-                        if (dst_size - dp < 1u) return ST_BUFFER_TOO_SMALL;
-                        nibble_pos = dp++;
-                        dst[nibble_pos] = nib;
-                    } else {
-                        dst[nibble_pos] |= (BYTE)(nib << 4);
-                        nibble_pos = ~0u;
-                    }
-                    if (rem_len >= 15u) {
-                        ULONG rem2 = rem_len - 15u;
-                        if (rem2 < 255u) {
-                            if (dst_size - dp < 1u) return ST_BUFFER_TOO_SMALL;
-                            dst[dp++] = (BYTE)rem2;
-                        } else {
-                            if (dst_size - dp < 3u) return ST_BUFFER_TOO_SMALL;
-                            dst[dp++] = 255u;
-                            WORD w = (WORD)best_len;
-                            memcpy(dst + dp, &w, 2);
-                            dp += 2;
-                        }
-                    }
-                }
-                sp += best_len;
-            } else {
-                if (dst_size - dp < 1u) return ST_BUFFER_TOO_SMALL;
-                dst[dp++] = src[sp++];
-            }
-            bit--;
-        }
-        memcpy(dst + flag_pos, &flags, 4);
-    }
-    if (final_size) *final_size = dp;
-    return ST_SUCCESS;
-}
-
-static NTSTATUS xpress_decompress(BYTE *dst, ULONG dst_size, const BYTE *src, ULONG src_size, ULONG *final_size)
-{
-    ULONG sp = 0, dp = 0;
-    ULONG flags = 0;
-    int flag_bits = 0;
-    ULONG nibble_pos = ~0u;
-    while (sp < src_size && dp < dst_size) {
-        if (flag_bits == 0) {
-            if (src_size - sp < 4u) break;
-            memcpy(&flags, src + sp, 4);
-            sp += 4;
-            flag_bits = 32;
-        }
-        bool is_match = (flags & 0x80000000u) != 0;
-        flags <<= 1;
-        flag_bits--;
-        if (!is_match) {
-            if (sp >= src_size) return ST_BAD_COMPRESSION_BUFFER;
-            dst[dp++] = src[sp++];
-        } else {
-            if (src_size - sp < 2u) return ST_BAD_COMPRESSION_BUFFER;
-            WORD tok = 0;
-            memcpy(&tok, src + sp, 2);
-            sp += 2;
-            ULONG disp = (tok >> 3) + 1u;
-            ULONG len = tok & 7u;
-            if (len == 7u) {
-                BYTE nib;
-                if (nibble_pos == ~0u) {
-                    if (sp >= src_size) return ST_BAD_COMPRESSION_BUFFER;
-                    nibble_pos = sp++;
-                    nib = src[nibble_pos] & 0x0Fu;
-                } else {
-                    nib = (src[nibble_pos] >> 4) & 0x0Fu;
-                    nibble_pos = ~0u;
-                }
-                len = 7u + nib;
-                if (nib == 15u) {
-                    if (sp >= src_size) return ST_BAD_COMPRESSION_BUFFER;
-                    BYTE b = src[sp++];
-                    if (b < 255u) {
-                        len = 22u + b;
-                    } else {
-                        if (src_size - sp < 2u) return ST_BAD_COMPRESSION_BUFFER;
-                        WORD w = 0;
-                        memcpy(&w, src + sp, 2);
-                        sp += 2;
-                        if (w == 0) {
-                            if (src_size - sp < 4u) return ST_BAD_COMPRESSION_BUFFER;
-                            memcpy(&len, src + sp, 4);
-                            sp += 4;
-                        } else {
-                            len = w;
-                        }
-                        if (len < 3u) return ST_BAD_COMPRESSION_BUFFER;
-                        len -= 3u;
-                    }
-                }
-            }
-            len += 3u;
-            if (disp > dp || len > dst_size - dp) return ST_BAD_COMPRESSION_BUFFER;
-            for (ULONG i = 0; i < len; i++) {
-                dst[dp] = dst[dp - disp];
-                dp++;
-            }
-        }
-    }
-    if (final_size) *final_size = dp;
     return ST_SUCCESS;
 }
 
@@ -677,14 +543,28 @@ static NTSTATUS get_tz_bias_100ns(LONGLONG *bias_100ns)
 
 /* ================================================================== Compression exports */
 
+/* Format (low byte) and engine (high byte) as Windows validates them: 0/1 are invalid, unknown formats
+ * unsupported, and only the standard (0) and maximum (0x100) engines exist. */
+static NTSTATUS check_comp_format(USHORT format, bool engine)
+{
+    USHORT fmt = format & COMP_FMT_MASK;
+    if (fmt == COMP_FMT_NONE || fmt == COMP_FMT_DEFAULT) return ST_INVALID_PARAMETER;
+    if (fmt != COMP_FMT_LZNT1 && fmt != COMP_FMT_XPRESS && fmt != COMP_FMT_XPRESS_HUFF) return ST_UNSUPPORTED_COMPRESSION;
+    if (engine && (format & ~(COMP_FMT_MASK | 0x0100u))) return ST_NOT_SUPPORTED;
+    return ST_SUCCESS;
+}
+
 static WINAPI NTSTATUS tt_RtlGetCompressionWorkSpaceSize(USHORT format, ULONG *compress_ws, ULONG *decompress_ws)
 {
     NTSTATUS st = ST_SUCCESS;
     USHORT fmt = format & COMP_FMT_MASK;
-    if (fmt == COMP_FMT_NONE || fmt == COMP_FMT_DEFAULT) return ST_INVALID_PARAMETER;
-    if (fmt != COMP_FMT_LZNT1 && fmt != COMP_FMT_XPRESS) return ST_UNSUPPORTED_COMPRESSION;
-    ULONG cws = (fmt == COMP_FMT_LZNT1) ? 0x1000u : 0x4000u;
-    ULONG dws = 0x1000u;
+    /* Windows 26100 also sizes format 5 (an undocumented engine); its codec is not implemented, so the
+     * buffer calls below still report STATUS_UNSUPPORTED_COMPRESSION for it. */
+    NTSTATUS fst = fmt == 5 ? (format & ~(COMP_FMT_MASK | 0x0100u) ? ST_NOT_SUPPORTED : ST_SUCCESS) : check_comp_format(format, true);
+    if (fst) return fst;
+    /* XPRESS decodes without a workspace; Titania's coders keep their state on the heap, these are what callers allocate */
+    ULONG cws = fmt == COMP_FMT_LZNT1 ? 0x1000u : 0x4000u;
+    ULONG dws = fmt == COMP_FMT_XPRESS ? 0u : 0x1000u;
     if (compress_ws && !tt_probe_write_val(compress_ws, cws, &st)) return st;
     if (decompress_ws && !tt_probe_write_val(decompress_ws, dws, &st)) return st;
     return ST_SUCCESS;
@@ -695,49 +575,51 @@ static WINAPI NTSTATUS tt_RtlCompressBuffer(USHORT format, BYTE *uncompressed, U
 {
     (void)chunk_size;
     (void)workspace;
-    NTSTATUS st = ST_SUCCESS;
+    NTSTATUS st = check_comp_format(format, true);
+    if (st) return st;
     USHORT fmt = format & COMP_FMT_MASK;
-    if (fmt == COMP_FMT_NONE || fmt == COMP_FMT_DEFAULT) return ST_INVALID_PARAMETER;
-    if (fmt != COMP_FMT_LZNT1 && fmt != COMP_FMT_XPRESS) return ST_UNSUPPORTED_COMPRESSION;
+    bool max_effort = (format & 0x0100u) != 0;
     if (uncompressed_size && (!uncompressed || !tt_probe_read_range(uncompressed, uncompressed_size, &st))) return st ? st : ST_ACCESS_VIOLATION;
     if (compressed_size && (!compressed || !tt_probe_write_range(compressed, compressed_size, &st))) return st ? st : ST_ACCESS_VIOLATION;
     ULONG out_len = 0;
-    NTSTATUS ret = (fmt == COMP_FMT_LZNT1)
-        ? lznt1_compress(uncompressed, uncompressed_size, compressed, compressed_size, &out_len, (format & 0x0100u) != 0)
-        : xpress_compress(uncompressed, uncompressed_size, compressed, compressed_size, &out_len);
-    if (ret == ST_SUCCESS && final_size && !tt_probe_write_val(final_size, out_len, &st)) return st;
+    NTSTATUS ret = ST_SUCCESS;
+    if (fmt == COMP_FMT_LZNT1) {
+        ret = lznt1_compress(uncompressed, uncompressed_size, compressed, compressed_size, &out_len, max_effort);
+        /* LZNT1 tells NTFS a buffer of zeros (it can stay sparse) with this success code */
+        if (ret == ST_SUCCESS && uncompressed_size && std::all_of(uncompressed, uncompressed + uncompressed_size, [](BYTE b) { return b == 0; })) ret = ST_BUFFER_ALL_ZEROS;
+    } else {
+        std::vector<uint8_t> out;
+        if (!tt_xca_compress(fmt, uncompressed, uncompressed_size, max_effort, out)) return ST_NO_MEMORY;
+        if (out.size() > compressed_size) return ST_BUFFER_TOO_SMALL;
+        if (!out.empty()) memcpy(compressed, out.data(), out.size());
+        out_len = (ULONG)out.size();
+    }
+    if (final_size && !tt_probe_write_val(final_size, out_len, &st)) return st;
     return ret;
 }
 
 static NTSTATUS decompress_impl(USHORT format, BYTE *uncompressed, ULONG uncompressed_size,
     BYTE *compressed, ULONG compressed_size, ULONG offset, ULONG *final_size, bool is_fragment)
 {
-    NTSTATUS st = ST_SUCCESS;
+    NTSTATUS st = check_comp_format(format, false);
+    if (st) return st;
     USHORT fmt = format & COMP_FMT_MASK;
-    if (fmt == COMP_FMT_NONE || fmt == COMP_FMT_DEFAULT) return ST_INVALID_PARAMETER;
-    if (fmt != COMP_FMT_LZNT1 && fmt != COMP_FMT_XPRESS) return ST_UNSUPPORTED_COMPRESSION;
     if (compressed_size && (!compressed || !tt_probe_read_range(compressed, compressed_size, &st))) return st ? st : ST_ACCESS_VIOLATION;
     if (uncompressed_size && (!uncompressed || !tt_probe_write_range(uncompressed, uncompressed_size, &st))) return st ? st : ST_ACCESS_VIOLATION;
     ULONG out_len = 0;
-    NTSTATUS ret;
+    NTSTATUS ret = ST_SUCCESS;
     if (fmt == COMP_FMT_LZNT1) {
         ret = lznt1_decompress(uncompressed, uncompressed_size, compressed, compressed_size, offset, &out_len, is_fragment);
     } else {
-        if (offset == 0) {
-            ret = xpress_decompress(uncompressed, uncompressed_size, compressed, compressed_size, &out_len);
-        } else {
-            if (offset > UINT32_MAX - uncompressed_size) return ST_INVALID_PARAMETER;
-            ULONG full_sz = offset + uncompressed_size;
-            BYTE *full = (BYTE *)malloc(full_sz);
-            if (!full) return ST_NO_MEMORY;
-            ULONG got = 0;
-            ret = xpress_decompress(full, full_sz, compressed, compressed_size, &got);
-            if (ret == ST_SUCCESS) {
-                out_len = got > offset ? (got - offset < uncompressed_size ? got - offset : uncompressed_size) : 0;
-                if (out_len) memcpy(uncompressed, full + offset, out_len);
-            }
-            free(full);
-        }
+        if (offset > UINT32_MAX - uncompressed_size) return ST_INVALID_PARAMETER;
+        /* a fragment decodes the stream up to its end and keeps the tail; a buffer must fit completely */
+        std::vector<uint8_t> out;
+        bool overflow = false;
+        if (!tt_xca_decompress(fmt, compressed, compressed_size, (size_t)offset + uncompressed_size, out, &overflow) &&
+            !(is_fragment && overflow))
+            return ST_BAD_COMPRESSION_BUFFER;
+        out_len = out.size() > offset ? (ULONG)(out.size() - offset) : 0;
+        if (out_len) memcpy(uncompressed, out.data() + offset, out_len);
     }
     if (ret == ST_SUCCESS && final_size && !tt_probe_write_val(final_size, out_len, &st)) return st;
     return ret;
@@ -753,6 +635,15 @@ static WINAPI NTSTATUS tt_RtlDecompressFragment(USHORT format, BYTE *uncompresse
 static WINAPI NTSTATUS tt_RtlDecompressBuffer(USHORT format, BYTE *uncompressed, ULONG uncompressed_size,
     BYTE *compressed, ULONG compressed_size, ULONG *final_size)
 {
+    /* XPRESS_HUFF needs the workspace only RtlDecompressBufferEx takes */
+    if ((format & COMP_FMT_MASK) == COMP_FMT_XPRESS_HUFF) return ST_INVALID_USER_BUFFER;
+    return decompress_impl(format, uncompressed, uncompressed_size, compressed, compressed_size, 0, final_size, false);
+}
+
+static WINAPI NTSTATUS tt_RtlDecompressBufferEx(USHORT format, BYTE *uncompressed, ULONG uncompressed_size,
+    BYTE *compressed, ULONG compressed_size, ULONG *final_size, void *workspace)
+{
+    if ((format & COMP_FMT_MASK) == COMP_FMT_XPRESS_HUFF && !workspace) return ST_INVALID_USER_BUFFER;
     return decompress_impl(format, uncompressed, uncompressed_size, compressed, compressed_size, 0, final_size, false);
 }
 
@@ -2216,7 +2107,7 @@ static WINAPI void tt_WinSqmSetIfMaxDWORD(HANDLE session, DWORD dp_id, DWORD val
 }
 
 TT_EXPORTS("ntdll", ntdll_rtl_ext,
-    TT_X(RtlGetCompressionWorkSpaceSize), TT_X(RtlCompressBuffer),
+    TT_X(RtlGetCompressionWorkSpaceSize), TT_X(RtlCompressBuffer), TT_X(RtlDecompressBufferEx),
     TT_X(RtlDecompressBuffer), TT_X(RtlDecompressFragment),
     TT_X(AlpcGetHeaderSize), TT_X(AlpcGetMessageAttribute), TT_X(AlpcInitializeMessageAttribute),
     TT_X(RtlInitializeHandleTable), TT_X(RtlDestroyHandleTable), TT_X(RtlAllocateHandle),

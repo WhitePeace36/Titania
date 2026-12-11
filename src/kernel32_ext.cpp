@@ -120,27 +120,6 @@ static WINAPI BOOL tt_SetThreadStackGuarantee(ULONG *size)
     return TRUE;
 }
 struct GROUP_AFFINITY_ { ULONG_PTR Mask; WORD Group; WORD Reserved[3]; };
-static ULONG_PTR all_cpus(void) { int n = tt_ncpus(); return n >= 64 ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1; }
-static bool thread_handle_ok(HANDLE h) { return h == (HANDLE)(LONG_PTR)-2 || tt::handle(h, TT_OBJ_THREAD); }
-static WINAPI BOOL tt_GetThreadGroupAffinity(HANDLE h, GROUP_AFFINITY_ *ga)
-{
-    if (!thread_handle_ok(h)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
-    if (!ga) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    memset(ga, 0, sizeof *ga); ga->Mask = all_cpus();
-    return TRUE;
-}
-/* shortcut: validated but not applied (as GetThreadGroupAffinity reports every CPU); upgrade with a real group affinity */
-static WINAPI BOOL tt_SetThreadGroupAffinity(HANDLE h, const GROUP_AFFINITY_ *ga, GROUP_AFFINITY_ *prev)
-{
-    if (!thread_handle_ok(h)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
-    GROUP_AFFINITY_ v;
-    if (!ga || !tt_mem_readable(ga, sizeof v)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    memcpy(&v, ga, sizeof v);
-    /* group 0 is the only one; a mask names only its processors (0: all of them, as on Windows) */
-    if (v.Group || v.Reserved[0] || v.Reserved[1] || v.Reserved[2] || (v.Mask & ~all_cpus())) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (prev) { memset(prev, 0, sizeof *prev); prev->Mask = all_cpus(); }
-    return TRUE;
-}
 static WINAPI BOOL tt_GetProcessGroupAffinity(HANDLE h, USHORT *count, USHORT *groups)
 {
     (void)h;
@@ -3312,6 +3291,7 @@ static WINAPI LONG tt_AppPolicyGetLifecycleManagement(HANDLE tok, int *p) { (voi
 static WINAPI LONG tt_RoInitialize(int type)
 {
     typedef LONG (WINAPI *coinit_t)(void *, DWORD);
+    if (type != 0 && type != 1) return (LONG)0x80070057;   /* E_INVALIDARG: only RO_INIT_SINGLETHREADED / MULTITHREADED */
     static void *ci_slot_; coinit_t const ci = (coinit_t)tt_cached_builtin(&ci_slot_, "ole32", "CoInitializeEx");
     return ci ? ci(NULL, type == 1 ? 0 /* COINIT_MULTITHREADED */ : 2 /* COINIT_APARTMENTTHREADED */) : 0;
 }
@@ -4114,7 +4094,7 @@ TT_EXPORTS("kernel32", kernel32_lang, TT_X(GetThreadUILanguage), TT_X(SetThreadU
 
 TT_EXPORTS("kernel32", kernel32_ext,
     TT_X(MulDiv), TT_X(GetCurrentThreadStackLimits),
-    TT_X(SetThreadStackGuarantee), TT_X(GetThreadGroupAffinity), TT_X(SetThreadGroupAffinity), TT_X(GetProcessGroupAffinity),
+    TT_X(SetThreadStackGuarantee), TT_X(GetProcessGroupAffinity),
     TT_X(GetActiveProcessorGroupCount), TT_X(GetMaximumProcessorGroupCount), TT_X(GetActiveProcessorCount),
     TT_X(GetMaximumProcessorCount), 
     TT_X(GetCurrentProcessorNumberEx), TT_X(InitializeProcThreadAttributeList), TT_X(UpdateProcThreadAttribute),

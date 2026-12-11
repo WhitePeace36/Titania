@@ -89,12 +89,13 @@ int main(int argc, char **argv)
     PCREDENTIALW c = NULL;
     ERR(CredReadW(L"titania/generic", (DWORD)-1, 0, &c), ERROR_INVALID_PARAMETER);
     ERR(CredReadW(L"titania/generic", 0, 0, &c), ERROR_INVALID_PARAMETER);
-    ERR(CredReadW(L"titania/generic", CRED_TYPE_GENERIC, 0xdeadbeef, &c), ERROR_INVALID_FLAGS);
+    ERR(CredReadW(L"titania/generic", CRED_TYPE_GENERIC, 0xdeadbeef, &c), ERROR_INVALID_PARAMETER);   /* Vista+: not ERROR_INVALID_FLAGS (Wine accepts both) */
+    ERR(CredReadW(L"titania/generic", CRED_TYPE_GENERIC, CRED_CACHE_TARGET_INFORMATION, &c), ERROR_NOT_FOUND);   /* a valid flag */
     ERR(CredReadW(NULL, CRED_TYPE_GENERIC, 0, &c), ERROR_INVALID_PARAMETER);
     ERR(CredReadW(L"titania/generic", CRED_TYPE_GENERIC, 0, &c), ERROR_NOT_FOUND);
     ERR(CredReadA("titania/generic", CRED_TYPE_GENERIC, 0, (PCREDENTIALA *)&c), ERROR_NOT_FOUND);
     ERR(CredDeleteW(L"titania/generic", (DWORD)-1, 0), ERROR_INVALID_PARAMETER);
-    ERR(CredDeleteW(L"titania/generic", CRED_TYPE_GENERIC, 0xdeadbeef), ERROR_INVALID_FLAGS);
+    ERR(CredDeleteW(L"titania/generic", CRED_TYPE_GENERIC, 0xdeadbeef), ERROR_INVALID_PARAMETER);
     ERR(CredDeleteW(NULL, CRED_TYPE_GENERIC, 0), ERROR_INVALID_PARAMETER);
     ERR(CredDeleteW(L"titania/generic", CRED_TYPE_GENERIC, 0), ERROR_NOT_FOUND);
     ERR(CredDeleteA("titania/generic", CRED_TYPE_GENERIC, 0), ERROR_NOT_FOUND);
@@ -105,7 +106,7 @@ int main(int argc, char **argv)
     w.TargetName = NULL; ERR(CredWriteW(&w, 0), ERROR_INVALID_PARAMETER);
     w.TargetName = L""; ERR(CredWriteW(&w, 0), ERROR_INVALID_PARAMETER);
     w.TargetName = L"titania/generic";
-    ERR(CredWriteW(&w, 0x10), ERROR_INVALID_FLAGS);
+    ERR(CredWriteW(&w, 0x10), ERROR_INVALID_PARAMETER);   /* Windows 10.0.26100 */
     w.Type = 0; ERR(CredWriteW(&w, 0), ERROR_INVALID_PARAMETER);
     w.Type = TT_CRED_TYPE_MAXIMUM; ERR(CredWriteW(&w, 0), ERROR_INVALID_PARAMETER);
     w.Type = CRED_TYPE_GENERIC;
@@ -113,7 +114,7 @@ int main(int argc, char **argv)
     w.Persist = 4; ERR(CredWriteW(&w, 0), ERROR_INVALID_PARAMETER);
     w.Persist = CRED_PERSIST_LOCAL_MACHINE;
     static BYTE big[TT_CRED_MAX_BLOB + 1];
-    w.CredentialBlob = big; w.CredentialBlobSize = sizeof big; ERR(CredWriteW(&w, 0), ERROR_INVALID_PARAMETER);
+    w.CredentialBlob = big; w.CredentialBlobSize = sizeof big; ERR(CredWriteW(&w, 0), RPC_X_BAD_STUB_DATA);   /* LSA's RPC stub bound */
     w.CredentialBlobSize = TT_CRED_MAX_BLOB; CHECK(CredWriteW(&w, 0));   /* the limit itself is fine */
     CHECK(CredDeleteW(L"titania/generic", CRED_TYPE_GENERIC, 0));
     w.CredentialBlob = (BYTE *)PW; w.CredentialBlobSize = sizeof PW;
@@ -206,7 +207,7 @@ int main(int argc, char **argv)
     PCREDENTIALA *la = NULL; DWORD na = 0;
     CHECK(CredEnumerateA("titania/an*", 0, &na, &la) && na == 1 && la && !strcmp(la[0]->TargetName, "titania/ansi"));
     CredFree(la);
-    ERR(CredEnumerateA("titania/an*", 2, &na, &la), ERROR_INVALID_FLAGS);
+    ERR(CredEnumerateA("titania/an*", 2, &na, &la), ERROR_INVALID_PARAMETER);
     CHECK(CredDeleteA("TITANIA/ansi", CRED_TYPE_GENERIC, 0));
 
     /* ---- non-ASCII targets compare case-insensitively too ---- */
@@ -237,7 +238,7 @@ int main(int argc, char **argv)
     ERR(CredEnumerateW(L"no-such-target*", 0, &n, &list), ERROR_NOT_FOUND);
     CHECK(n == 0 && list == NULL);
     ERR(CredEnumerateW(L"titania.visibl", 0, &n, &list), ERROR_NOT_FOUND);   /* no '*': the whole name */
-    ERR(CredEnumerateW(NULL, 0x2, &n, &list), ERROR_INVALID_FLAGS);
+    ERR(CredEnumerateW(NULL, 0x2, &n, &list), ERROR_INVALID_PARAMETER);
     ERR(CredEnumerateW(L"t*", CRED_ENUMERATE_ALL_CREDENTIALS, &n, &list), ERROR_INVALID_PARAMETER);
     ERR(CredEnumerateW(NULL, 0, NULL, &list), ERROR_INVALID_PARAMETER);
     ERR(CredEnumerateW(NULL, 0, &n, NULL), ERROR_INVALID_PARAMETER);

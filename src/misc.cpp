@@ -15,9 +15,12 @@
 #include "istream.h"
 #include "nls.h"
 #include <initializer_list>
+#include <algorithm>
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/xattr.h>
+#include <fcntl.h>
 #include <time.h>
 #include <wctype.h>
 #include <errno.h>
@@ -142,7 +145,7 @@ static bool folder_path(int csidl, char *out, size_t n, bool def = false)
     return false;
 }
 /* the path is NUL-terminated even on failure; a CSIDL without a file system path (virtual folders,
- * unknown numbers) and flags other than SHGFP_TYPE_CURRENT/DEFAULT are E_INVALIDARG */
+ * unknown numbers) are E_INVALIDARG; of the flags only SHGFP_TYPE_DEFAULT (bit 0) counts (Windows: 2 is current) */
 static bool valid_shell_tok(HANDLE tok)
 {
     if (!tok || tok == (HANDLE)(LONG_PTR)-1 || tok == (HANDLE)(LONG_PTR)-4 ||
@@ -156,7 +159,7 @@ static WINAPI LONG tt_SHGetFolderPathW(HWND h, int csidl, HANDLE tok, DWORD f, L
     if (!path) return E_INVALIDARG;  /* review F12: wrote through NULL */
     *path = 0;
     if (!valid_shell_tok(tok)) return (LONG)0x80070006u; /* E_HANDLE */
-    if (f > 1 || !folder_path(csidl, p, sizeof p, f == 1)) return E_INVALIDARG;
+    if (!folder_path(csidl, p, sizeof p, f & 1)) return E_INVALIDARG;
     if (csidl & 0x8000) ensure_dir(p);
     tt_utf8_to_utf16(p, -1, path, MAX_PATH);
     path[MAX_PATH - 1] = 0;
@@ -168,7 +171,7 @@ static WINAPI LONG tt_SHGetFolderPathA(HWND h, int csidl, HANDLE tok, DWORD f, L
     if (!path) return E_INVALIDARG;
     *path = 0;
     if (!valid_shell_tok(tok)) return (LONG)0x80070006u; /* E_HANDLE */
-    if (f > 1 || !folder_path(csidl, p, sizeof p, f == 1)) return E_INVALIDARG;
+    if (!folder_path(csidl, p, sizeof p, f & 1)) return E_INVALIDARG;
     if (csidl & 0x8000) ensure_dir(p);
     tt::UA a(p);   /* the ANSI code page */
     snprintf(path, MAX_PATH, "%s", a.c_str());
@@ -182,9 +185,8 @@ static WINAPI LONG tt_SHGetFolderPathAndSubDirW(HWND h, int csidl, HANDLE tok, D
         *path = 0;
     }
     if (!valid_shell_tok(tok)) return (LONG)0x80070006u; /* E_HANDLE */
-    if (f > 1) return E_INVALIDARG;
     char base[MAX_PATH * 4];
-    if (!folder_path(csidl, base, sizeof base, f == 1)) return E_INVALIDARG;
+    if (!folder_path(csidl, base, sizeof base, f & 1)) return E_INVALIDARG;
 
     WCHAR base_w[MAX_PATH + 4];
     int bn = tt_utf8_to_utf16(base, -1, base_w, MAX_PATH + 1);
@@ -1591,14 +1593,57 @@ static bool in_prefix_drive(int fd)
     free(root);
     return r;
 }
+/* FILE_ATTRIBUTE_SPARSE_FILE (FSCTL_SET_SPARSE) lives in user.DOSATTRIB with the other stored attributes */
+static DWORD fd_dosattrib(int fd)
+{
+    char v[32];
+    ssize_t n = fgetxattr(fd, "user.DOSATTRIB", v, sizeof v - 1);
+    if (n <= 0) return 0;
+    v[n] = 0;
+    return (DWORD)strtoul(v, nullptr, 0);
+}
+/* FSCTL_QUERY_ALLOCATED_RANGES: a file that is not sparse is allocated throughout; a sparse one where it has data,
+ * in NTFS' 64 KB allocation units. Clipped to the query and the file size. A private descriptor seeks for
+ * data/holes, so the handle's file pointer stays. false: STATUS_BUFFER_OVERFLOW (out holds what fitted) */
+static bool allocated_ranges(int fd, int64_t off, int64_t len, BYTE *out, DWORD max, DWORD *n)
+{
+    struct stat st;
+    int64_t end = fstat(fd, &st) ? off : std::min<int64_t>(off + len, st.st_size);
+    int64_t last[2] = {};   /* the range written last: start, length (out is the caller's, maybe unaligned) */
+    *n = 0;
+    auto add = [&](int64_t a, int64_t b) {
+        a = std::max(a, off); b = std::min(b, end);
+        if (a >= b) return true;
+        if (*n && last[0] + last[1] >= a) last[1] = b - last[0];
+        else if (*n == max) return false;
+        else { last[0] = a; last[1] = b - a; ++*n; }
+        memcpy(out + (size_t)(*n - 1) * 16, last, 16);
+        return true;
+    };
+    char path[40];
+    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+    int sfd = (fd_dosattrib(fd) & 0x200 /* SPARSE_FILE */) ? open(path, O_RDONLY | O_CLOEXEC) : -1;
+    if (sfd < 0) return add(off, end);   /* not sparse (or no second descriptor): all of it */
+    bool ok = true;
+    for (int64_t pos = off; ok && pos < end;) {
+        off_t d = lseek(sfd, pos, SEEK_DATA);
+        if (d < 0 || d >= end) break;
+        off_t hole = lseek(sfd, d, SEEK_HOLE);
+        if (hole < 0) hole = end;
+        ok = add((int64_t)d & ~(int64_t)0xFFFF, ((int64_t)hole + 0xFFFF) & ~(int64_t)0xFFFF);
+        pos = hole;
+    }
+    close(sfd);
+    return ok;
+}
 static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void *o, DWORD on, DWORD *r, void *ov)
 {
+    /* *r is left as it was when the request fails with an error status (Windows: only warnings/success report a count) */
     tt::Ref f = tt::handle(h, 0);
-    if (!f) { if (r) *r = 0; tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!f) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (f->type == TT_OBJ_FILE && f->u.file.hid) return tt_hid_ioctl(f.get(), c, i, in, o, on, r, ov);
     if (f->type == TT_OBJ_FILE && f->u.file.disk) return tt_disk_ioctl(f.get(), c, i, in, o, on, r, ov);
     if (f->type == TT_OBJ_FILE && f->u.file.xusb) return tt_xusb_ioctl(f.get(), c, i, in, o, on, r, ov);
-    if (r) *r = 0;
     /* (bug: the OVERLAPPED of a request that succeeded was left as it was, its event not set) */
     auto done = [&](DWORD n) -> BOOL { if (r) *r = n; if (ov) tt_overlapped_complete(f.get(), ov, 0, n, true); return TRUE; };
     /* FSCTL_SET_COMPRESSION / FSCTL_GET_COMPRESSION on files and directories of C: (NTFS): the Linux
@@ -1624,12 +1669,36 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
         memcpy(o, &fmt, 2);
         return done(2);
     }
+    bool plain = f->type == TT_OBJ_FILE && !f->u.file.pipe && f->u.file.fd >= 0;
+    if (plain && c == 0x900C4) {   /* FSCTL_SET_SPARSE: FILE_SET_SPARSE_BUFFER (BOOLEAN SetSparse) or none (TRUE) */
+        if (f->u.file.access && !(f->u.file.access & (0x2 /* FILE_WRITE_DATA */ | 0x100 /* FILE_WRITE_ATTRIBUTES */))) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        bool set = !i || !in || *(const BYTE *)i;
+        DWORD a = fd_dosattrib(f->u.file.fd), na = set ? a | 0x200 : a & ~0x200u;
+        char v[16];
+        int vn = snprintf(v, sizeof v, "0x%x", (unsigned)na);
+        if (na != a && fsetxattr(f->u.file.fd, "user.DOSATTRIB", v, (size_t)vn, 0) && errno != ENOTSUP) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+        return done(0);
+    }
+    if (plain && c == 0x940CF) {   /* FSCTL_QUERY_ALLOCATED_RANGES: FILE_ALLOCATED_RANGE_BUFFER in, an array of them out */
+        LONGLONG q[2];
+        if (!i || in < sizeof q) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        memcpy(q, i, sizeof q);
+        if (q[0] < 0 || q[1] < 0 || q[0] > INT64_MAX - q[1]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!o || on < sizeof q) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        DWORD n = 0;
+        bool all = allocated_ranges(f->u.file.fd, q[0], q[1], (BYTE *)o, on / 16, &n);
+        if (all) return done(n * 16);
+        if (r) *r = n * 16;   /* STATUS_BUFFER_OVERFLOW: a warning, the ranges that fitted */
+        tt_set_last_error(ERROR_MORE_DATA);
+        return FALSE;
+    }
+    if (plain && c == 0x2D1400) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* IOCTL_STORAGE_QUERY_PROPERTY: a volume's, not a file's */
     if (f->type == TT_OBJ_FILE) {   /* FSCTL_GET/SET/DELETE_REPARSE_POINT (file_reparse.cpp) */
         extern bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void *out, ULONG outl, NTSTATUS *st, ULONG *ret);
         NTSTATUS st; ULONG n;
         if (tt_reparse_fsctl(f.get(), c, i, in, o, on, &st, &n)) {
             if (!st) return done(n);
-            if (r) *r = n;
+            if (r && ((ULONG)st >> 30) != 3) *r = n;   /* a warning reports its count, an error leaves *r */
             typedef DWORD (WINAPI *map_t)(NTSTATUS);
             tt_set_last_error(((map_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError"))(st));
             return FALSE;

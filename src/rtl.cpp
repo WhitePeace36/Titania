@@ -163,10 +163,8 @@ const section *rva_section(const uint8_t *nt, DWORD rva)
     WORD n = 0;
     const section *s = sections(nt, &n);
     if (!s) return nullptr;
-    for (WORD i = 0; i < n; i++) {
-        DWORD size = s[i].vsize ? s[i].vsize : s[i].rawsize;
-        if ((uint64_t)rva >= (uint64_t)s[i].va && (uint64_t)rva < (uint64_t)s[i].va + (uint64_t)size) return &s[i];
-    }
+    for (WORD i = 0; i < n; i++)   /* the raw data only (Windows): past SizeOfRawData nothing is in the file */
+        if ((uint64_t)rva >= (uint64_t)s[i].va && (uint64_t)rva < (uint64_t)s[i].va + (uint64_t)s[i].rawsize) return &s[i];
     return nullptr;
 }
 
@@ -917,7 +915,8 @@ static WINAPI void *tt_RtlImageDirectoryEntryToData(HMODULE base, BOOLEAN image,
     if (!tt_peek_u32(dd + (size_t)dir * 8u, &rva) || !tt_peek_u32(dd + (size_t)dir * 8u + 4u, &sz)) return nullptr;
     if (!rva) return nullptr;
     if (size) *size = sz;
-    if (image || rva < 0x1000u) return (uint8_t *)base + rva;
+    uint32_t hdrs = 0;   /* SizeOfHeaders: the same offset in PE32 and PE32+ */
+    if (image || (tt_peek_u32(nt + 24u + 60u, &hdrs) && rva < hdrs)) return (uint8_t *)base + rva;
     const section *s = rva_section(nt, rva);                         /* a file mapping: sections at their raw offsets */
     return s ? (uint8_t *)base + (rva - s->va + s->rawptr) : nullptr;
 }
@@ -940,10 +939,7 @@ static WINAPI void *tt_RtlImageRvaToVa(const void *nt, HMODULE base, ULONG rva, 
         if (!tt_probe_read_val(cache, &s, &pst) || !tt_probe_write_range(cache, sizeof(*cache), &pst)) return nullptr;
         if (s && !tt_probe_read_range(s, sizeof(*s), &pst)) s = nullptr;
     }
-    if (s) {
-        DWORD size = s->vsize ? s->vsize : s->rawsize;
-        if ((uint64_t)rva < (uint64_t)s->va || (uint64_t)rva >= (uint64_t)s->va + (uint64_t)size) s = nullptr;
-    }
+    if (s && ((uint64_t)rva < (uint64_t)s->va || (uint64_t)rva >= (uint64_t)s->va + (uint64_t)s->rawsize)) s = nullptr;
     if (!s) s = rva_section((const uint8_t *)nt, rva);
     if (!s) return nullptr;
     if (cache) *cache = s;

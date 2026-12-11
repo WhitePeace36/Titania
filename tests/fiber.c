@@ -150,6 +150,11 @@ int main(void)
     main_fiber = ConvertThreadToFiber((void *)0xABCD);
     CHECK(main_fiber && IsThreadAFiber() && GetFiberData() == (void *)0xABCD && GetCurrentFiber() == main_fiber);
     CHECK(ConvertThreadToFiber(NULL) == NULL && GetLastError() == ERROR_ALREADY_FIBER);
+    /* FIBER_FLAG_FLOAT_SWITCH is the only flag (Windows: ERROR_INVALID_PARAMETER, checked first) */
+    SetLastError(0);
+    CHECK(ConvertThreadToFiberEx(NULL, 0x80000000u) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    CHECK(CreateFiberEx(0, 0, 2, proc2, NULL) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
     NT_TIB *tib = (NT_TIB *)NtCurrentTeb();
     void *base = tib->StackBase;
     FlsSetValue(fls, (void *)0xF0);

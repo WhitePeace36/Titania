@@ -1309,7 +1309,8 @@ static WINAPI NTSTATUS_ tt_BCryptDeriveKeyPBKDF2(void *prf, BYTE *pw, ULONG cbpw
     ref<cng_alg> held(small_handle(prf) ? nullptr : alg_get(prf));
     cng_alg *a = small_handle(prf) ? pseudo_alg((uintptr_t)prf) : held.get();
     if (!a || a->d->cls != CLS_HASH || !a->hmac) return ST_INVALID_HANDLE;
-    if (!out || !iter || (cbpw && !pw) || (cbsalt && !salt)) return ST_INVALID_PARAMETER;   /* dwFlags is reserved */
+    /* dwFlags is reserved (must be 0); an empty output is invalid too */
+    if (!out || !cbout || !iter || flags || (cbpw && !pw) || (cbsalt && !salt)) return ST_INVALID_PARAMETER;
     return pbkdf2(a->d->hash, pw, cbpw, salt, cbsalt, iter, out, cbout) ? ST_OK : ST_INVALID_PARAMETER;
 }
 /* BCryptDeriveKeyCapi: CryptDeriveKey's key from a finished hash value */

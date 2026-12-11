@@ -783,7 +783,9 @@ static void test_shell32(void)
     CHECK(fnSubW(NULL, CSIDL_APPDATA | CSIDL_FLAG_CREATE, NULL, 0, L"Created_475_SubDir", NULL) == S_OK, "SHGetFolderPathAndSubDirW NULL path");
     RemoveDirectoryW(wpath);
 
-    CHECK(fnSubW(NULL, CSIDL_APPDATA, NULL, 99, NULL, wpath) == E_INVALIDARG, "SHGetFolderPathAndSubDirW bad flags");
+    /* Windows 10.0.26100: of the flags only SHGFP_TYPE_DEFAULT (bit 0) counts, others are ignored (oracle p11.shell.folder.bad_type) */
+    CHECK(fnSubW(NULL, CSIDL_APPDATA, NULL, 2, NULL, wpath) == S_OK && wpath[0], "SHGetFolderPathAndSubDirW unknown flags ignored");
+    CHECK(fnSubW(NULL, 0x7fff, NULL, 2, NULL, wpath) == E_INVALIDARG, "SHGetFolderPathAndSubDirW bad CSIDL");
     /* H6: '..' traversal, invalid chars, and regular-file rejection */
     CHECK(fnSubW(NULL, CSIDL_APPDATA | CSIDL_FLAG_DONT_VERIFY, NULL, 0, L"..\\escape475", wpath) == E_INVALIDARG, "SHGetFolderPathAndSubDirW .. traversal (H6)");
     CHECK(fnSubW(NULL, CSIDL_APPDATA | CSIDL_FLAG_DONT_VERIFY, NULL, 0, L"bad:dir", wpath) == E_INVALIDARG, "SHGetFolderPathAndSubDirW colon char (H6)");

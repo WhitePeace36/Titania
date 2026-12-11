@@ -489,7 +489,7 @@ int ber_header(const BYTE *p, size_t n, BYTE *tag, size_t *hl, size_t *len, bool
     if (p[1] < 0x80) { *len = p[1]; *hl = 2; return 1; }
     if (p[1] == 0x80) { if (!(p[0] & 0x20)) { *err = E_ASN1_CORRUPT; return -1; } *indef = true; *len = 0; *hl = 2; return 1; }
     unsigned nl = p[1] & 0x7F;
-    if (nl > 4) { *err = E_ASN1_LARGE; return -1; }
+    if (nl > 4) { *err = E_ASN1_CORRUPT; return -1; }   /* as crypt_asn1.cpp der_read */
     if (n < 2 + nl) return 0;
     size_t l = 0;
     for (unsigned i = 0; i < nl; i++) l = l << 8 | p[2 + i];

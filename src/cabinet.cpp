@@ -1452,6 +1452,8 @@ bool xpress_compress_raw(const uint8_t *in, size_t in_size, uint32_t level, std:
         int rem = 32 - flag_count;
         flags = (flags << rem) | ((1u << rem) - 1u);
         patch_le32(out, flag_pos, flags);
+    } else {
+        wr_le32(out, 0xFFFFFFFFu);   /* a full last word: the end needs a word of its own (a match bit at the end of input) */
     }
     return true;
 }
@@ -1468,7 +1470,7 @@ bool xpress_decompress_raw(const uint8_t *in, size_t in_size, size_t max_out, st
 
     while (true) {
         if (flag_bits == 0) {
-            if (pos == in_size) break;
+            /* the end is a match bit at the end of input; running out where a flags word belongs is truncation */
             if (in_size - pos < 4) { *err = COMP_ERR_BAD_BUFFER; return false; }
             flags = rd_le32(in + pos);
             pos += 4;
@@ -1966,6 +1968,7 @@ bool xhuff_decompress_raw(const uint8_t *in, size_t in_size, size_t max_out, std
 bool compress_raw_algo(DWORD algo, const uint8_t *in, size_t in_size, uint32_t level, std::vector<uint8_t> &out)
 {
     switch (algo) {
+    case COMP_ALG_NULL:        out.assign(in, in + in_size); return true;
     case COMP_ALG_MSZIP:       return mszip_compress_raw(in, in_size, level, out);
     case COMP_ALG_XPRESS:      return xpress_compress_raw(in, in_size, level, out);
     case COMP_ALG_XPRESS_HUFF: return xhuff_compress_raw(in, in_size, level, out);
@@ -1976,6 +1979,10 @@ bool compress_raw_algo(DWORD algo, const uint8_t *in, size_t in_size, uint32_t l
 bool decompress_raw_algo(DWORD algo, const uint8_t *in, size_t in_size, size_t max_out, std::vector<uint8_t> &out, DWORD *err)
 {
     switch (algo) {
+    case COMP_ALG_NULL:
+        if (in_size > max_out) { *err = COMP_ERR_NOT_ENOUGH_MEMORY; return false; }
+        out.assign(in, in + in_size);
+        return true;
     case COMP_ALG_MSZIP:       return mszip_decompress_raw(in, in_size, max_out, out, err);
     case COMP_ALG_XPRESS:      return xpress_decompress_raw(in, in_size, max_out, out, err);
     case COMP_ALG_XPRESS_HUFF: return xhuff_decompress_raw(in, in_size, max_out, out, err);
@@ -2159,7 +2166,7 @@ BOOL create_comp_obj(DWORD algorithm, COMPRESS_ALLOCATION_ROUTINES_ *routines, v
         tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (base_algo == COMP_ALG_NULL || base_algo == COMP_ALG_LZMS) {
+    if (base_algo == COMP_ALG_LZMS) {
         tt_set_last_error(COMP_ERR_NOT_SUPPORTED);
         return FALSE;
     }
@@ -2238,6 +2245,21 @@ BOOL close_comp_obj(void *h, bool is_compressor)
 }
 
 } // namespace
+
+bool tt_xca_compress(unsigned format, const uint8_t *in, size_t n, bool max_effort, std::vector<uint8_t> &out)
+{
+    return (format == COMP_ALG_XPRESS || format == COMP_ALG_XPRESS_HUFF) && compress_raw_algo(format, in, n, max_effort, out);
+}
+
+bool tt_xca_decompress(unsigned format, const uint8_t *in, size_t n, size_t max_out, std::vector<uint8_t> &out, bool *overflow)
+{
+    DWORD err = 0;
+    *overflow = false;
+    if (format != COMP_ALG_XPRESS && format != COMP_ALG_XPRESS_HUFF) return false;
+    if (decompress_raw_algo(format, in, n, max_out, out, &err)) return true;
+    *overflow = err == COMP_ERR_NOT_ENOUGH_MEMORY;
+    return false;
+}
 
 static WINAPI BOOL tt_CreateCompressor(DWORD Algorithm, COMPRESS_ALLOCATION_ROUTINES_ *AllocationRoutines, void **CompressorHandle)
 {

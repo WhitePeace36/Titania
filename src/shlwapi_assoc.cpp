@@ -131,6 +131,7 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
     HANDLE progid = nullptr;   /* the ProgID key (may be source itself) */
     wstr progid_name;
     wstr exe_name;             /* ASSOCF_INIT_BYEXENAME: the application's file name */
+    wstr ext;                  /* the extension the association was named by */
 
     ~QueryAssociations() { reset(); }
     void reset()
@@ -138,7 +139,7 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
         if (progid != source) close_key(progid);
         close_key(source);
         source = progid = nullptr;
-        progid_name.clear(); exe_name.clear();
+        progid_name.clear(); exe_name.clear(); ext.clear();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IQueryAssociations_ }); }
 
@@ -171,6 +172,13 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
             /* the fallbacks for a type nothing registered */
             if (!source && flags & ASSOCF_INIT_DEFAULTTOSTAR) { source = progid = open_key(HKCR, "*"); progid_name = L<WCHAR>("*"); }
             if (!source && flags & ASSOCF_INIT_DEFAULTTOFOLDER) { source = progid = open_key(HKCR, "Folder"); progid_name = L<WCHAR>("Folder"); }
+            /* an extension no class handles is Unknown's (Windows: OpenWith.exe), its own shell\ verbs first */
+            if (assoc[0] == '.' && !(flags & ASSOCF_INIT_BYEXENAME)) {
+                ext = assoc;
+                HANDLE sh = source && !progid ? open_key(source, "shell") : nullptr;
+                if (!progid && !sh && (progid = open_key(HKCR, "Unknown")) && !source) source = progid;
+                close_key(sh);
+            }
             return S_OK;   /* an unknown type is not an error until something is asked for (Windows) */
         }
         if (key) { source = progid = open_key(key, (const WCHAR *)nullptr); return S_OK; }
@@ -307,7 +315,15 @@ struct QueryAssociations final : tt::Com<QueryAssociations, IQueryAssociations_>
                 if (SHL_API("shlwapi", SHLoadIndirectString, HRESULT, const WCHAR *, WCHAR *, UINT, void **)(r.c_str(), buf, MAXP, nullptr) == S_OK) r = buf;
                 else r.clear();
             }
-            if (r.empty() && !str_value(progid, (const WCHAR *)nullptr, r)) hr = E_NO_ASSOC;
+            if (r.empty() && !str_value(progid, (const WCHAR *)nullptr, r)) {
+                /* a type without a name: "EXT File", as Explorer shows it */
+                if (ext.size() < 2) hr = E_NO_ASSOC;
+                else {
+                    r = ext.substr(1);
+                    SHL_API("user32", CharUpperBuffW, DWORD, WCHAR *, DWORD)(r.data(), (DWORD)r.size());
+                    r += L<WCHAR>(" File");
+                }
+            }
             break;
         case STR_FRIENDLYAPPNAME: {
             /* Applications\<exe>\FriendlyAppName, else the program's FileDescription, else its file name */

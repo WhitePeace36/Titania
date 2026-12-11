@@ -106,6 +106,12 @@ BOOL encode_string(const BYTE *d, DWORD n, DWORD flags, std::string &o)
     switch (type) {
     case 0: o = std::string("-----BEGIN CERTIFICATE-----") + eol + to_base64(d, n, wrap, !nocr, eol_end) + "-----END CERTIFICATE-----" + eol; break;
     case 1: o = to_base64(d, n, wrap, !nocr, eol_end); break;
+    case 0xd:   /* CRYPT_STRING_BASE64URI: RFC 4648 base64url, without padding */
+        o = to_base64(d, n, wrap, !nocr, eol_end);
+        o.erase(std::remove(o.begin(), o.end(), '='), o.end());
+        std::replace(o.begin(), o.end(), '+', '-');
+        std::replace(o.begin(), o.end(), '/', '_');
+        break;
     case 3: o = std::string("-----BEGIN NEW CERTIFICATE REQUEST-----") + eol + to_base64(d, n, wrap, !nocr, eol_end) + "-----END NEW CERTIFICATE REQUEST-----" + eol; break;
     case 9: o = std::string("-----BEGIN X509 CRL-----") + eol + to_base64(d, n, wrap, !nocr, eol_end) + "-----END X509 CRL-----" + eol; break;
     case 0xc: { char b[3]; for (DWORD i = 0; i < n; i++) { snprintf(b, sizeof b, "%02x", d[i]); o += b; } o += eol; break; }
@@ -158,7 +164,6 @@ inline bool is_hex_sep(unsigned char c) { return c == '-' || c == ',' || c == ' 
 inline int hex_val(unsigned char c) { return (c >= '0' && c <= '9') ? c - '0' : (c >= 'a' && c <= 'f') ? c - 'a' + 10 : (c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1; }
 BOOL decode_hex_direct(const char *s, size_t len, bool wide, DWORD type, BYTE *out, DWORD *cb, DWORD *skip, DWORD *used)
 {
-    if (wide && !len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (skip) *skip = 0;
     if (used) *used = 0;
     size_t pos = 0;
@@ -198,9 +203,10 @@ BOOL decode_hex_direct(const char *s, size_t len, bool wide, DWORD type, BYTE *o
     return TRUE;
 }
 }
+/* no data at all is an invalid parameter, whatever the format (Windows 10.0.26100) */
 static WINAPI BOOL tt_CryptBinaryToStringA(const BYTE *d, DWORD n, DWORD flags, char *out, DWORD *cch)
 {
-    if (!d || !cch) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!d || !n || !cch) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD type = flags & 0xffff;
     if (type == 2 /* CRYPT_STRING_BINARY */) {
         if (!out) { *cch = n; return TRUE; }
@@ -231,7 +237,7 @@ static WINAPI BOOL tt_CryptBinaryToStringA(const BYTE *d, DWORD n, DWORD flags, 
 }
 static WINAPI BOOL tt_CryptBinaryToStringW(const BYTE *d, DWORD n, DWORD flags, WCHAR *out, DWORD *cch)
 {
-    if (!d || !cch) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!d || !n || !cch) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD type = flags & 0xffff;
     /* CRYPT_STRING_BINARY copies raw bytes (no UTF-16 widening, no NUL terminator); *cch is byte count. */
     if (type == 2 /* CRYPT_STRING_BINARY */) {
@@ -244,8 +250,7 @@ static WINAPI BOOL tt_CryptBinaryToStringW(const BYTE *d, DWORD n, DWORD flags, 
     std::string o; if (!encode_string(d, n, flags, o)) return FALSE;
     DWORD need = (DWORD)o.size() + 1;
     if (!out) { *cch = need; return TRUE; }
-    if (*cch < need) {
-        if (type != 4 && type != 0xc) *cch = need;
+    if (*cch < need) {   /* W leaves *cch as it was (Windows) */
         tt_set_last_error(ERROR_MORE_DATA);
         return FALSE;
     }
@@ -256,7 +261,8 @@ static WINAPI BOOL tt_CryptBinaryToStringW(const BYTE *d, DWORD n, DWORD flags, 
 static BOOL string_to_binary(const std::string &s, bool wide, DWORD flags, BYTE *out, DWORD *cb, DWORD *skip, DWORD *used)
 {
     if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (flags & ~0x0000FFFFu) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
+    if (flags & ~0x2000FFFFu) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }   /* CRYPT_STRING_STRICT may be set */
+    if (wide && s.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD type = flags & 0xffff;
     if (type == 4 || type == 0xc || type == 8)
         return decode_hex_direct(s.data(), s.size(), wide, type, out, cb, skip, used);
@@ -268,6 +274,13 @@ static BOOL string_to_binary(const std::string &s, bool wide, DWORD flags, BYTE 
         ok = from_base64(s.data(), s.size(), v);
         resolved = 1;
         break;
+    case 0xd: {   /* CRYPT_STRING_BASE64URI */
+        std::string t = s;
+        for (char &c : t) c = c == '-' ? '+' : c == '_' ? '/' : c == '+' || c == '/' ? '!' : c;
+        ok = from_base64(t.data(), t.size(), v);
+        resolved = 0xd;
+        break;
+    }
     case 0: case 3: case 9: {
         size_t bo = 0, bl = 0;
         if (find_pem(s, &bo, &bl, &skip_pos)) ok = from_base64(s.data() + bo, bl, v);

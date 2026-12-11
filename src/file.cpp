@@ -10,6 +10,8 @@
 #include "file_internal.h"
 #include "nt_internal.h"
 #include <sys/uio.h>
+#include <sys/ioctl.h>
+#include <linux/fs.h>
 #include <unordered_map>
 #include <vector>
 static HANDLE std_handles[3];
@@ -1261,7 +1263,11 @@ template <class C> static BOOL volume_path(const C *p, C *out, DWORD n)
 {
     if (!p || !out || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::basic_string<C> r;
-    if (p[0] && p[1] == ':') { r += p[0]; r += (C)':'; r += (C)'\\'; }
+    if (p[0] && p[1] == ':') {
+        int d = (p[0] | 0x20) - 'a';
+        if (d < 0 || d >= 26 || !drive_present(d)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }   /* no such drive */
+        r += p[0]; r += (C)':'; r += (C)'\\';
+    }
     else if ((p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/')) {
         size_t i = 2; int parts = 0;
         r += (C)'\\'; r += (C)'\\';
@@ -1274,25 +1280,74 @@ template <class C> static BOOL volume_path(const C *p, C *out, DWORD n)
 }
 /* GetVolumeNameForVolumeMountPoint: "\\\\?\\Volume{GUID}\\", the drive's GUID in HKLM\\SYSTEM\\MountedDevices, random per prefix
  * (src/fingerprint.cpp; bug: Volume{7174616e-6961-40xx-...}, the same on every machine). No such drive: ERROR_FILE_NOT_FOUND. */
+extern bool tt_lookup_custom_vol_mount(const char *mount_path, std::string &vol_out);
+/* the path a mount point query means (Windows): "." and ".." resolved, then the volume mount points
+ * (SetVolumeMountPoint) and symbolic links among its parent directories followed; "" when it cannot be resolved */
+static std::string resolve_mount_path(const WCHAR *mount)
+{
+    typedef DWORD (WINAPI *gfp_t)(const WCHAR *, DWORD, WCHAR *, WCHAR **);
+    static gfp_t gfp = (gfp_t)tt_builtin_lookup("kernel32", "GetFullPathNameW");
+    WCHAR full[MAX_PATH * 4];
+    DWORD fl = gfp ? gfp(mount, MAX_PATH * 4, full, NULL) : 0;
+    if (!fl || fl >= MAX_PATH * 4) return {};
+    tt::U8 fu(full);
+    std::string p = fu.c_str() ? fu.c_str() : "";
+    for (int hops = 0; hops < 32; hops++) {   /* a loop of links ends here */
+        bool moved = false;
+        for (size_t i = 3; i + 1 < p.size() && !moved; i++) {
+            if (p[i] != '\\') continue;
+            std::string pre = p.substr(0, i + 1), rest = p.substr(i + 1), vol;
+            if (tt_lookup_custom_vol_mount(pre.c_str(), vol)) {   /* a mounted volume: continue in its drive's root */
+                size_t b = vol.find('{'), e = vol.find('}');
+                char d = b != std::string::npos && e != std::string::npos && e > b ? tt_fp::volume_letter(vol.substr(b, e - b + 1)) : 0;
+                if (d) { p = std::string(1, d) + ":\\" + rest; moved = true; }
+                continue;
+            }
+            char *u = tt_win_to_unix(p.substr(0, i).c_str());
+            char t[PATH_MAX];
+            ssize_t n = u ? readlink(u, t, sizeof t - 1) : -1;
+            if (n > 0) {   /* a symbolic link: its target */
+                t[n] = 0;
+                std::string abs = t[0] == '/' ? std::string(t) : std::string(u).substr(0, std::string(u).rfind('/') + 1) + t;
+                char *w = tt_unix_to_win(abs.c_str());
+                if (w) {
+                    p = w;
+                    if (p.empty() || p.back() != '\\') p += '\\';
+                    p += rest;
+                    moved = true;
+                }
+                free(w);
+            }
+            free(u);
+        }
+        if (!moved) return p;
+    }
+    return {};
+}
 static WINAPI BOOL tt_GetVolumeNameForVolumeMountPointW(const WCHAR *mount, WCHAR *out, DWORD n)
 {
     if (!mount || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    extern bool tt_lookup_custom_vol_mount(const char *mount_path, std::string &vol_out);
-    {
-        tt::U8 mu(mount);
-        std::string custom_vol;
-        if (mu.c_str() && tt_lookup_custom_vol_mount(mu.c_str(), custom_vol)) {
-            size_t l = custom_vol.size();
-            if (n < l + 1) { tt_set_last_error(206 /* ERROR_FILENAME_EXCED_RANGE */); return FALSE; }
-            for (size_t i = 0; i <= l; i++) out[i] = (WCHAR)(unsigned char)custom_vol.c_str()[i];
-            return TRUE;
+    /* a mount point ends in a backslash (else ERROR_INVALID_NAME) */
+    size_t ml = tt_wcslen(mount);
+    if (!ml || (mount[ml - 1] != '\\' && mount[ml - 1] != '/')) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
+    std::string p = resolve_mount_path(mount), b;
+    if (p.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    if (!tt_lookup_custom_vol_mount(p.c_str(), b)) {
+        WCHAR d = p[0] >= 'a' && p[0] <= 'z' ? (WCHAR)(p[0] - 32) : (WCHAR)p[0];
+        if (d < 'A' || d > 'Z' || p[1] != ':' || p.size() != 3) {
+            /* a directory that is no mount point: ERROR_NOT_A_REPARSE_POINT; a link itself: ERROR_INVALID_PARAMETER;
+             * nothing there: ERROR_FILE_NOT_FOUND */
+            char *u = tt_win_to_unix(p.substr(0, p.size() - 1).c_str());
+            struct stat st;
+            DWORD e = !u || stat(u, &st) ? ERROR_FILE_NOT_FOUND : !lstat(u, &st) && S_ISLNK(st.st_mode) ? ERROR_INVALID_PARAMETER : 4390 /* ERROR_NOT_A_REPARSE_POINT */;
+            free(u);
+            tt_set_last_error(e);
+            return FALSE;
         }
+        std::string g = drive_present(d - 'A') ? tt_fp::volume_guid((char)d) : std::string();
+        if (g.empty()) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+        b = "\\\\?\\Volume" + g + "\\";
     }
-    WCHAR d = mount[0] >= 'a' && mount[0] <= 'z' ? (WCHAR)(mount[0] - 32) : mount[0];
-    if (d < 'A' || d > 'Z' || mount[1] != ':') { tt_set_last_error(4390 /* ERROR_NOT_A_REPARSE_POINT */); return FALSE; }
-    std::string g = drive_present(d - 'A') ? tt_fp::volume_guid((char)d) : std::string();
-    if (g.empty()) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
-    std::string b = "\\\\?\\Volume" + g + "\\";
     size_t l = b.size();
     if (n < l + 1) { tt_set_last_error(206 /* ERROR_FILENAME_EXCED_RANGE */); return FALSE; }
     for (size_t i = 0; i <= l; i++) out[i] = (WCHAR)(unsigned char)b.c_str()[i];
@@ -1443,7 +1498,7 @@ static bool read_dosattrib(const char *path, DWORD *out)
     if (n <= 0) return false;
     v[n] = 0;
     unsigned long x = strtoul(v, nullptr, 0);
-    *out = (DWORD)x & (DOSATTRIB_STORED | 0x1 /* READONLY, for directories */);
+    *out = (DWORD)x & (DOSATTRIB_STORED | 0x1 /* READONLY, for directories */ | 0x200 /* SPARSE_FILE: FSCTL_SET_SPARSE */);
     return true;
 }
 __thread char tt_file::find_full_path[PATH_MAX];   /* the entry next_entry stat()ed, for attrs_from_stat */
@@ -1513,14 +1568,17 @@ static WINAPI BOOL tt_SetFileTime(HANDLE h, const FILETIME *c, const FILETIME *a
 }
 static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf, DWORD size)
 {
-    if (cls < 0 || cls >= 25) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    /* unknown classes and the ones only SetFileInformationByHandle takes: before the handle (Windows) */
+    static const bool set_only[25] = { false, false, false, true, true, true, true, false, false, false, false, false, true,
+                                       false, false, false, false, false, false, false, false, true, true };
+    if (cls < 0 || cls >= 25 || set_only[cls]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     extern bool tt_pipe_file_info(tt_object *o, int cls, void *buf, DWORD size, BOOL *ok);
     BOOL ok = TRUE;
     if (o && o->u.file.pipe && buf && tt_pipe_file_info(o.get(), cls, buf, size, &ok)) return ok;
     if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (cls == 10 || cls == 11 || cls == 14 || cls == 15) { /* FileFull/IdBothDirectory(Restart)Info */
-        DWORD min_dir = (cls == 10 || cls == 11) ? 104u : 68u;
+    if (cls == 10 || cls == 11 || cls == 14 || cls == 15 || cls == 19 || cls == 20) { /* FileFull/IdBoth/IdExtdDirectory(Restart)Info */
+        DWORD min_dir = (cls == 10 || cls == 11) ? 104u : cls >= 19 ? 96u : 68u;
         if (size < min_dir) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
         if (!buf || !tt_mem_writable(buf, size)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
         typedef NTSTATUS (WINAPI *qdf_t)(HANDLE, HANDLE, void *, void *, void *, void *, ULONG, int, BOOLEAN, void *, BOOLEAN);
@@ -1528,15 +1586,18 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         auto qdf = (qdf_t)tt_cached_builtin(&s_qdf, "ntdll", "NtQueryDirectoryFile");
         if (!qdf) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
         struct { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; } io = {};
-        int nt_cls = (cls == 10 || cls == 11) ? 37 : 2;
-        BOOLEAN restart = (cls == 11 || cls == 15) ? TRUE : FALSE;
+        int nt_cls = (cls == 10 || cls == 11) ? 37 : cls >= 19 ? 60 : 2;
+        BOOLEAN restart = (cls == 11 || cls == 15 || cls == 20) ? TRUE : FALSE;
         NTSTATUS st = qdf(h, NULL, NULL, NULL, &io, buf, size, nt_cls, FALSE, NULL, restart);
         if (st) { tt_set_last_error(nt_error(st)); return FALSE; }
         return TRUE;
     }
-    /* a known class with a buffer below its fixed part: ERROR_BAD_LENGTH (was ERROR_NOT_SUPPORTED) */
-    static const DWORD min_size[19] = { 40, 24, 8, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 24 };
-    if (cls < 19 && min_size[cls] && (!buf || size < min_size[cls])) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
+    /* a known class with a buffer below its fixed part: ERROR_BAD_LENGTH (was ERROR_NOT_SUPPORTED); then a buffer
+     * that is not there: ERROR_NOACCESS */
+    static const DWORD min_size[19] = { 40, 24, 8, 0, 0, 0, 0, 32 /* Stream */, 16 /* Compression */, 8, 0, 0, 0, 116 /* RemoteProtocol */,
+                                        0, 0, 0, 4 /* Alignment */, 24 };
+    if (cls < 19 && min_size[cls] && size < min_size[cls]) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
+    if (cls < 19 && min_size[cls] && (!buf || !tt_mem_writable(buf, size))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     struct stat st; struct timespec birth;
     if (tt_stat_birth(fd, "", AT_EMPTY_PATH, &st, &birth)) { tt_set_last_error(tt_path_error(o->u.file.path, errno)); return FALSE; }
     DWORD rp = o->u.file.link == TT_FILE_LINK ? tt_file_link_stat(o.get(), &st) : 0;   /* the link itself: REPARSE_POINT */
@@ -1562,6 +1623,27 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         ((DWORD *)buf)[0] = attrs_from_stat(&st, o->u.file.path) | rp; ((DWORD *)buf)[1] = rp ? TT_REPARSE_TAG_SYMLINK : 0;
     } else if (cls == 18 && size >= 24) {  /* FileIdInfo */
         memset(buf, 0, 24); *(ULONGLONG *)buf = tt_fp::volume_serial(st.st_dev, o->u.file.fd, o->u.file.path); *(ULONGLONG *)((uint8_t *)buf + 8) = st.st_ino;
+    } else if (cls == 7) {                 /* FileStreamInfo: a file's one unnamed data stream; a directory has none */
+        static const char16_t name[] = u"::$DATA";
+        if (S_ISDIR(st.st_mode)) { ok = FALSE; tt_set_last_error(38 /* ERROR_HANDLE_EOF */); }
+        else if (size < 24 + sizeof name - 2) { ok = FALSE; tt_set_last_error(ERROR_MORE_DATA); }
+        else {
+            uint8_t *b = (uint8_t *)buf;
+            LONGLONG sz = st.st_size, alloc = (LONGLONG)st.st_blocks * 512;
+            memset(b, 0, 8); *(DWORD *)(b + 4) = sizeof name - 2;
+            memcpy(b + 8, &sz, 8); memcpy(b + 16, &alloc, 8); memcpy(b + 24, name, sizeof name - 2);
+        }
+    } else if (cls == 8) {                 /* FileCompressionInfo: LZNT1 where FSCTL_SET_COMPRESSION set the host's flag */
+        int fl = 0;
+        bool lznt1 = !ioctl(fd, FS_IOC_GETFLAGS, &fl) && (fl & FS_COMPR_FL);
+        uint8_t *b = (uint8_t *)buf;
+        LONGLONG sz = st.st_size;
+        memset(b, 0, 16); memcpy(b, &sz, 8);
+        if (lznt1) { b[8] = 2; b[10] = 12; b[11] = 12; b[12] = 16; }   /* format, chunk/cluster/compression unit shifts */
+    } else if (cls == 13) {                /* FileRemoteProtocolInfo: a local file has none */
+        ok = FALSE; tt_set_last_error(ERROR_INVALID_PARAMETER);
+    } else if (cls == 17) {                /* FileAlignmentInfo: byte alignment */
+        *(DWORD *)buf = 0;
     } else { ok = FALSE; tt_set_last_error(ERROR_NOT_SUPPORTED); }
     return ok;
 }

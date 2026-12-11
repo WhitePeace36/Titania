@@ -1417,6 +1417,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
     case 33: fixed = 16; min_len = 16; break;
     case 37: fixed = 104; min_len = 112; break;
     case 38: fixed = 80; min_len = 88; break;
+    case 60: fixed = 88; min_len = 96; break;   /* FileIdExtdDirectoryInformation: a 128-bit FileId, the tag in its own field */
     default: return ST_INVALID_INFO_CLASS;
     }
     if (len < min_len) return ST_INFO_LENGTH_MISMATCH;
@@ -1441,6 +1442,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
             for (const char *n : { ".", ".." }) if (wild_match(c.mask, n)) c.names.push_back(n);
         } else {
             DIR *d = opendir(o->u.file.path);
+            if (!d && errno == ENOTDIR) return ST_INVALID_PARAMETER;   /* a file: the IOSB stays (Windows) */
             if (!d) return io->Status = ST_NOT_A_DIRECTORY;
             extern bool tt_dir_case_alias(const char *dir, const struct dirent *e);   /* file_path.cpp: windows/syswow64 */
             for (struct dirent *e; (e = readdir(d));) {
@@ -1473,7 +1475,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
         *(int64_t *)(e + 48) = (int64_t)st.st_blocks * 512;
         *(ULONG *)(e + 56) = bi.Attributes | rp;
         *(ULONG *)(e + 60) = nbytes;
-        if (rp && cls != 1) *(ULONG *)(e + 64) = TT_REPARSE_TAG_SYMLINK;   /* EaSize: the reparse tag */
+        if (rp && cls != 1) *(ULONG *)(e + (cls == 60 ? 68 : 64)) = TT_REPARSE_TAG_SYMLINK;   /* EaSize (60: ReparsePointTag): the reparse tag */
         if (cls == 3 || cls == 37) {
             std::string sn = make_short_name(name);
             if (!sn.empty() && sn.size() <= 12) {
@@ -1483,7 +1485,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
             }
         }
         if (cls == 37) *(int64_t *)(e + 96) = (int64_t)st.st_ino;    /* FileId after ShortName[12] */
-        if (cls == 38) *(int64_t *)(e + 72) = (int64_t)st.st_ino;
+        if (cls == 38 || cls == 60) *(int64_t *)(e + 72) = (int64_t)st.st_ino;
         memcpy(e + fixed, wn.data(), nbytes);
     };
     while (c.pos < c.names.size()) {

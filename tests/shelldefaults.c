@@ -104,10 +104,10 @@ static void test_shell_folders(void)
     CHECK(SHGetKnownFolderPath(&FOLDERID_CommonTemplates, 0, NULL, &p) == S_OK && p && !wcscmp(p, L"C:\\ProgramData\\Microsoft\\Windows\\Templates"));
     CoTaskMemFree(p);
     /* failing cases: a CSIDL Windows does not know, a virtual folder without a path, unknown flags;
-     * the buffer is an empty string then */
+     * the buffer is an empty string then; flags other than SHGFP_TYPE_DEFAULT are ignored (Windows 10.0.26100) */
     path[0] = 'x'; CHECK(SHGetFolderPathW(NULL, 0x7F, NULL, SHGFP_TYPE_CURRENT, path) == E_INVALIDARG && !path[0]);
     path[0] = 'x'; CHECK(SHGetFolderPathW(NULL, CSIDL_DRIVES, NULL, SHGFP_TYPE_CURRENT, path) == E_INVALIDARG && !path[0]);
-    path[0] = 'x'; CHECK(SHGetFolderPathW(NULL, CSIDL_PERSONAL, NULL, 2, path) == E_INVALIDARG && !path[0]);
+    CHECK(SHGetFolderPathW(NULL, CSIDL_WINDOWS, NULL, 2, path) == S_OK && !_wcsicmp(path, L"C:\\windows"));
     char a[MAX_PATH] = "x";
     CHECK(SHGetFolderPathA(NULL, CSIDL_DRIVES, NULL, SHGFP_TYPE_CURRENT, a) == E_INVALIDARG && !a[0]);
     CHECK(SHGetFolderPathA(NULL, CSIDL_COMMON_APPDATA, NULL, SHGFP_TYPE_DEFAULT, a) == S_OK && !strcmp(a, "C:\\ProgramData"));
@@ -221,8 +221,10 @@ static void test_default_handlers(void)
     n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L".txt", NULL, v, &n) == S_OK && !wcscmp(v, L"Text Document"));
     /* the program the handlers run exists (a builtin stub, as msiexec.exe) */
     CHECK(GetFileAttributesW(L"C:\\windows\\system32\\hostopen.exe") != INVALID_FILE_ATTRIBUTES);
-    /* failing: nothing registered for an unknown extension or verb */
-    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_COMMAND, L".tt-none-registered", NULL, v, &n) == NOASSOC_HR);
+    /* failing: nothing registered for an unknown name or verb */
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_COMMAND, L"tt-none-registered", NULL, v, &n) == NOASSOC_HR);
+    /* an unregistered extension: Unknown's OpenWith.exe (Windows 8+) */
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_COMMAND, L".tt-none-registered", NULL, v, &n) == S_OK && !wcscmp(v, L"C:\\windows\\system32\\OpenWith.exe \"%1\""));
     n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_COMMAND, L".txt", L"tt-noverb", v, &n) == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
 }
 
@@ -664,11 +666,11 @@ static void test_hostopen(void)
         for (int i = 0; i < 4; i++) {
             SHELLEXECUTEINFOA sa = { sizes_a[i] }; sa.lpFile = folder;
             SetLastError(0xdeadbeef);
-            CHECK(!ShellExecuteExA(&sa) && GetLastError() == ERROR_ACCESS_DENIED);
+            CHECK(!ShellExecuteExA(&sa) && GetLastError() == ERROR_ACCESS_DENIED && sa.hInstApp == (HINSTANCE)SE_ERR_ACCESSDENIED);
             SHELLEXECUTEINFOW sw = { sizes_a[i] };   /* (the A and W structures have the same size) */
             sw.lpFile = L"C:\\windows";
             SetLastError(0xdeadbeef);
-            CHECK(!ShellExecuteExW(&sw) && GetLastError() == ERROR_ACCESS_DENIED);
+            CHECK(!ShellExecuteExW(&sw) && GetLastError() == ERROR_ACCESS_DENIED && sw.hInstApp == (HINSTANCE)SE_ERR_ACCESSDENIED);
         }
         Sleep(200);
         CHECK(xdg_lines(NULL, 0) == c);   /* nothing opened for the failures */

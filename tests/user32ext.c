@@ -63,6 +63,14 @@ static void test_async_send(void)
     CHECK(GetTickCount() - t0 < 1000 && an_count == 0);   /* bug: SendNotifyMessage waited for the other thread */
     SetLastError(0xdeadbeef);
     CHECK(!SendNotifyMessageW(an_wnd, WM_SETTEXT, 0, (LPARAM)L"x") && GetLastError() == ERROR_MESSAGE_SYNC_ONLY);
+    /* posting a pointer message fails even to the own thread (Windows 10.0.26100: WM_COPYDATA) */
+    COPYDATASTRUCT cds = { 1, 2, (void *)"x" };
+    SetLastError(0xdeadbeef);
+    CHECK(!PostMessageW(an_wnd, WM_COPYDATA, 0, (LPARAM)&cds) && GetLastError() == ERROR_MESSAGE_SYNC_ONLY);
+    SetLastError(0xdeadbeef);
+    CHECK(!PostMessageW(NULL, WM_COPYDATA, 0, (LPARAM)&cds) && GetLastError() == ERROR_MESSAGE_SYNC_ONLY);
+    SetLastError(0xdeadbeef);
+    CHECK(!PostThreadMessageW(GetCurrentThreadId(), WM_COPYDATA, 0, (LPARAM)&cds) && GetLastError() == ERROR_MESSAGE_SYNC_ONLY);
     SetLastError(0xdeadbeef);
     CHECK(!SendMessageCallbackW((HWND)(ULONG_PTR)0xDEAD0, WM_APP + 7, 0, 0, an_callback, 0) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
     SetEvent(an_go);
@@ -1857,7 +1865,7 @@ static void test_topic_390_user32(void)
     HKL orig = GetKeyboardLayout(0);
     CHECK(orig != NULL && GetKeyboardLayout(GetCurrentThreadId()) == orig);
     SetLastError(0xdeadbeef);
-    CHECK(GetKeyboardLayout(0x7FFFFFFF) == NULL && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(GetKeyboardLayout(0x7FFFFFFF) == NULL && GetLastError() == 0xdeadbeef);   /* last error untouched (Windows 10.0.26100) */
 
     HKL hkl_de = LoadKeyboardLayoutW(L"00000407", 0);
     HKL hkl_us = LoadKeyboardLayoutW(L"00000409", 0);

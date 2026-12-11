@@ -724,7 +724,14 @@ int main(void)
         CHECK(pGMI(ms, &maxm, &nextm, &cnt, &to) && maxm == 512 && nextm == (DWORD)-1 && cnt == 0 && to == 1000, "GetMailslotInfo failed");
         CHECK(pSMI(ms, 2500), "SetMailslotInfo failed");
         CHECK(pGMI(ms, NULL, NULL, NULL, &to) && to == 2500, "SetMailslotInfo did not update timeout");
+        HANDLE mcli = CreateFileW(L"\\\\.\\mailslot\\titania_453_ms", GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(mcli != INVALID_HANDLE_VALUE, "mailslot client open failed");
         CloseHandle(ms);
+        DWORD mw = 99;   /* the reader is gone: ERROR_HANDLE_EOF (Windows 10.0.26100) */
+        CHECK(!WriteFile(mcli, "x", 1, &mw, NULL) && GetLastError() == ERROR_HANDLE_EOF, "mailslot write after server close: %lu", GetLastError());
+        if (mcli != INVALID_HANDLE_VALUE) CloseHandle(mcli);
+        SetLastError(0);
+        CHECK(pCM(L"", 0, 0, NULL) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND, "CreateMailslotW(\"\") error");
     }
 
     /* 9. Console aliases, input exe name, PseudoConsole, UMS, WinMM via kernel32, Legacy Thunks, sechost */

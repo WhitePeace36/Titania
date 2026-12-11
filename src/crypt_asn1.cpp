@@ -68,7 +68,7 @@ static bool der_read_depth(const BYTE *d, size_t n, tlv &t, DWORD *err, int dept
         return true;
     } else {
         unsigned nl = d[1] & 0x7F;
-        if (nl > 4) { *err = E_ASN1_LARGE; return false; }
+        if (nl > 4) { *err = E_ASN1_CORRUPT; return false; }   /* a length of more than 4 octets is malformed (Windows) */
         if (2 + nl > n) { *err = E_ASN1_CORRUPT; return false; }
         len = 0;
         for (unsigned i = 0; i < nl; i++) len = len << 8 | d[2 + i];

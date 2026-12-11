@@ -176,7 +176,12 @@ static void test_to_unicode(void)
     /* failures: no state, no buffer, a key release, no character */
     CHECK(ToUnicode('A', 0x1E, NULL, b, 8, 0) == 0);
     CHECK(ToUnicodeEx('A', 0x1E, NULL, b, 8, 0, de) == 0);
-    CHECK(ToUnicode('A', 0x1E, st, b, 0, 0) == 0);
+    SetLastError(0xdeadbeef);
+    CHECK(ToUnicode('A', 0x1E, st, b, 0, 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(GetKeyState(256) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0xdeadbeef);
+    CHECK(GetAsyncKeyState(-1) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(ToUnicode('A', 0x1E | 0x8000, st, b, 8, 0) == 0);
     CHECK(ToUnicode(VK_F5, 0x3F, st, b, 8, 0) == 0);
 

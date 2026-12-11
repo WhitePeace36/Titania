@@ -237,10 +237,16 @@ static void test_path_strings(void)
     CHECK(PathCanonicalizeA(a, "..\\x") && AEQ(a, "\\x") && PathCanonicalizeA(a, "a\\\\b") && AEQ(a, "a\\\\b"));
     CHECK(PathCanonicalizeA(a, "\\\\srv\\share\\..\\..\\x") && AEQ(a, "\\\\srv\\x"));   /* the server stays */
     SetLastError(0xdeadbeef); strcpy(a, "keep");
-    CHECK(!PathCanonicalizeA(a, NULL) && GetLastError() == ERROR_INVALID_PARAMETER && AEQ(a, "keep"));
+    CHECK(!PathCanonicalizeA(a, NULL) && GetLastError() == ERROR_INVALID_PARAMETER && !a[0]);   /* Vista+: emptied */
     SetLastError(0xdeadbeef); CHECK(!PathCanonicalizeW(NULL, L"c:\\") && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef); CHECK(!PathCanonicalizeA(a, longa) && !a[0] && GetLastError() == 0xdeadbeef);
     CHECK(PathCanonicalizeW(w, L"c:\\a\\.\\b\\..") && WEQ(w, L"c:\\a"));
+    /* as PathCchCanonicalize (Windows 10.0.26100): a removed first component roots a relative path, one trailing
+     * dot goes, and so does a \\?\ prefix */
+    CHECK(PathCanonicalizeW(w, L"b\\..\\c") && WEQ(w, L"\\c") && PathCanonicalizeW(w, L"a\\b\\..\\c") && WEQ(w, L"a\\c"));
+    CHECK(PathCanonicalizeW(w, L"C:\\a\\b.") && WEQ(w, L"C:\\a\\b") && PathCanonicalizeW(w, L"C:\\a\\..") && WEQ(w, L"C:\\"));
+    CHECK(PathCanonicalizeW(w, L"\\\\?\\C:\\a\\..\\b") && WEQ(w, L"C:\\b"));
+    CHECK(PathCanonicalizeW(w, L"\\\\?\\UNC\\s\\h\\..\\x") && WEQ(w, L"\\\\s\\x"));
 
     /* PathCombine / PathAppend */
     SetLastError(0xdeadbeef);
@@ -285,6 +291,7 @@ static void test_path_strings(void)
     CHECK(PathMatchSpecA(pa, "* .ext") && PathMatchSpecA(pa, "*. ext") && !PathMatchSpecA(pa, "* . ext") && PathMatchSpecW(L"a b.txt", L"a b.txt"));
     CHECK(PathMatchSpecExA("ab", "a b", PMSF_NORMAL | PMSF_DONT_STRIP_SPACES) == S_FALSE && PathMatchSpecExA("ab", "a b", PMSF_NORMAL) == S_OK);
     CHECK(PathMatchSpecA("ab", "a b") && !PathMatchSpecA("ab", "a  b") && !PathMatchSpecA("ab", "ab ") && PathMatchSpecA("x.c", "*.h; * .c"));
+    CHECK(PathMatchSpecW(L"a.txt", L"") && PathMatchSpecExW(L"a.txt", L"", PMSF_NORMAL) == S_OK);   /* an empty spec matches (Windows 10.0.26100) */
     CHECK(PathMatchSpecA(pa, "*.e?t") && !PathMatchSpecA(pa, "filename.ext") && PathMatchSpecA(pa, "*bar\\filename.ext"));
     CHECK(PathMatchSpecA(pa, " foo; *.ext") && PathMatchSpecA("noext", "*.*") && PathMatchSpecW(L"A.TXT", L"*.txt") && !PathMatchSpecA(NULL, "*"));
     CHECK(PathMatchSpecExA("a.c", "*.h;*.c", PMSF_NORMAL) == S_FALSE && PathMatchSpecExA("a.c", "*.h;*.c", PMSF_MULTIPLE) == S_OK);
@@ -1427,7 +1434,15 @@ static void test_assoc(void)
     n = MAX_PATH; CHECK(AssocQueryStringW(ASSOCF_INIT_BYEXENAME, ASSOCSTR_FRIENDLYAPPNAME, L"C:\\x\\ttapp.exe", NULL, w, &n) == S_OK && WEQ(w, L"Titania App"));
     n = MAX_PATH; CHECK(AssocQueryStringW(ASSOCF_INIT_BYEXENAME, ASSOCSTR_COMMAND, L"ttapp.exe", NULL, w, &n) == S_OK && WEQ(w, L"ttapp.exe %1"));
     /* errors: unknown types and verbs, bad parameters (len untouched) */
-    n = 0xdeadbeef; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L".nonexistent-tt", L"open", NULL, &n) == NO_ASSOC && n == 0xdeadbeef);
+    n = 0xdeadbeef; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L"nonexistent-tt", L"open", NULL, &n) == NO_ASSOC && n == 0xdeadbeef);
+    /* an unregistered extension is Unknown's (Windows 8+: OpenWith.exe), its name "EXT File"; no ProgID */
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L".nonexistent-tt", L"open", w, &n) == S_OK && !lstrcmpiW(w, L"C:\\windows\\system32\\OpenWith.exe"));
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L".nonexistent-tt", NULL, w, &n) == S_OK && WEQ(w, L"NONEXISTENT-TT File") && n == 20);
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_PROGID, L".nonexistent-tt", NULL, w, &n) == NO_ASSOC);
+    /* programs: exefile, run as themselves */
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L".exe", NULL, w, &n) == S_OK && WEQ(w, L"%1"));
+    n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L".exe", NULL, w, &n) == S_OK && WEQ(w, L"Application"));
+    n = 0; CHECK(AssocQueryStringW(0, ASSOCSTR_PROGID, L".exe", NULL, NULL, &n) == S_FALSE && n == 8);
     n = 0xdeadbeef; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, L".ttassoc", L"invalid", NULL, &n) == NOT_FOUND && n == 0xdeadbeef);
     n = 0xdeadbeef; CHECK(AssocQueryStringW(0, ASSOCSTR_EXECUTABLE, NULL, L"open", NULL, &n) == E_INVALIDARG && n == 0xdeadbeef);
     n = MAX_PATH; CHECK(AssocQueryStringW(0, ASSOCSTR_FRIENDLYDOCNAME, L"", NULL, w, &n) == NO_ASSOC);   /* not HKCR's own default value */
@@ -1458,8 +1473,11 @@ static void test_assoc(void)
             BYTE data[8]; DWORD ef = 0;
             CHECK(q->lpVtbl->Init(q, 0, NULL, NULL, NULL) == E_INVALIDARG);
             n = MAX_PATH; CHECK(q->lpVtbl->GetString(q, 0, ASSOCSTR_COMMAND, NULL, w, &n) == NO_ASSOC);   /* not initialised */
-            CHECK(q->lpVtbl->Init(q, 0, L".nonexistent-tt", NULL, NULL) == S_OK);   /* unknown: fails only when asked */
+            CHECK(q->lpVtbl->Init(q, 0, L"nonexistent-tt", NULL, NULL) == S_OK);   /* unknown ProgID: fails only when asked */
             n = MAX_PATH; CHECK(q->lpVtbl->GetString(q, 0, ASSOCSTR_COMMAND, NULL, w, &n) == NO_ASSOC);
+            /* an unknown extension falls back to HKCR\Unknown (Windows 10.0.26100: OpenWith.exe) */
+            CHECK(q->lpVtbl->Init(q, 0, L".nonexistent-tt", NULL, NULL) == S_OK);
+            n = MAX_PATH; CHECK(q->lpVtbl->GetString(q, 0, ASSOCSTR_COMMAND, NULL, w, &n) == S_OK && wcsstr(w, L"OpenWith.exe"));
             CHECK(q->lpVtbl->Init(q, ASSOCF_INIT_DEFAULTTOSTAR, L".nonexistent-tt", NULL, NULL) == S_OK);
             CHECK(q->lpVtbl->Init(q, 0, L".ttassoc", NULL, NULL) == S_OK);
             n = 4; CHECK(q->lpVtbl->GetData(q, 0, ASSOCDATA_EDITFLAGS, NULL, &ef, &n) == S_OK && ef == 0x20000 && n == 4);

@@ -180,6 +180,8 @@ static WINAPI BOOL u8_SetFileAttributes(LPCSTR p, DWORD a)
     if (unlock && chmod(u, (st.st_mode | S_IWUSR) & 07777)) { tt_set_last_error(tt_errno_to_win(errno)); free(u); return FALSE; }
     DWORD keep = a & (DOSATTRIB_STORED | (dir ? FILE_ATTRIBUTE_READONLY : 0));
     char v[16];
+    ssize_t on = getxattr(u, "user.DOSATTRIB", v, sizeof v - 1);   /* SPARSE_FILE stays: only FSCTL_SET_SPARSE changes it */
+    if (on > 0) { v[on] = 0; keep |= (DWORD)strtoul(v, nullptr, 0) & 0x200; }
     int n = snprintf(v, sizeof v, "0x%x", (unsigned)keep);
     int xe = setxattr(u, "user.DOSATTRIB", v, (size_t)n, 0) ? errno : 0;
     if ((m != st.st_mode || unlock) && chmod(u, m & 07777)) { tt_set_last_error(tt_errno_to_win(errno)); free(u); return FALSE; }
@@ -771,9 +773,10 @@ static UINT unix_drive_type(const char *u)
     }
     return 3;
 }
-/* GetDriveType takes a root directory: "X:\", "X:" or "\" (the current drive). DRIVE_NO_ROOT_DIR (1) for a
- * drive letter without a drive and for anything that is not a root ("C:\Windows", relative paths, "C",
- * "") as on Windows (bug: a directory returned its volume's type); NULL is the current directory's drive.
+/* GetDriveType takes a root directory: "X:\", "X:" or "\" (the current drive), or an existing directory with a
+ * trailing backslash ("C:\Windows\": its volume's type, Windows opens it). DRIVE_NO_ROOT_DIR (1) for a drive letter
+ * without a drive and for anything else ("C:\Windows", files, missing directories, relative paths, "C", "") as on
+ * Windows; NULL is the current directory's drive.
  * C: (the prefix, Windows' system drive) and Z: (the host's /) are always DRIVE_FIXED: no Windows has a
  * removable or network system drive, and installers refuse one (bug: a prefix on NFS or a USB stick made
  * C: DRIVE_REMOTE/DRIVE_REMOVABLE). The other drives (dosdevices links) get their volume's type. */
@@ -796,9 +799,19 @@ static WINAPI UINT tt_GetDriveTypeW(LPCWSTR r)
         p = here;
     }
     bool letter = ((p[0] | 0x20) >= 'a' && (p[0] | 0x20) <= 'z') && p[1] == ':';
-    if (!letter || !(!p[2] || ((p[2] == '\\' || p[2] == '/') && !p[3]))) return 1;   /* not a root directory */
+    if (!letter || (p[2] && p[2] != '\\' && p[2] != '/')) return 1;   /* not on a drive */
     int d = (p[0] | 0x20) - 'a';
     if (!drive_present(d)) return 1;
+    if (p[2] && p[3]) {   /* a directory below the root: it must exist and end in a separator */
+        size_t n = 0;
+        while (p[n]) n++;
+        if (p[n - 1] != '\\' && p[n - 1] != '/') return 1;
+        char *a = tt_w2u(p, -1), *u = a ? tt_win_to_unix(a) : nullptr;
+        struct stat st;
+        UINT t = u && !stat(u, &st) && S_ISDIR(st.st_mode) ? (d == 2 ? 3 : unix_drive_type(u)) : 1;   /* C: is fixed throughout */
+        free(a); free(u);
+        return t;
+    }
     if (d == 2 || d == 25) return 3;   /* C:, Z: */
     char root[] = "C:\\";
     root[0] = (char)('A' + d);

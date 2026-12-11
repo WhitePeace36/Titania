@@ -1500,9 +1500,9 @@ static NTSTATUS mailslot_write_core(mailslot_handle *mh, mailslot_core *c, const
         return c->from_nt_write ? (NTSTATUS)0xC000000D /* STATUS_INVALID_PARAMETER */
                                 : (NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */;
     pthread_mutex_lock(&c->mu);
-    if (!c->server_alive) {
+    if (!c->server_alive) {   /* the reader closed its end: the slot is at its end (Windows: ERROR_HANDLE_EOF) */
         pthread_mutex_unlock(&c->mu);
-        return (NTSTATUS)0xC0000034; /* STATUS_OBJECT_NAME_NOT_FOUND */
+        return (NTSTATUS)0xC0000011; /* STATUS_END_OF_FILE */
     }
     if (c->max_msg_size && len > c->max_msg_size) {
         pthread_mutex_unlock(&c->mu);
@@ -1565,6 +1565,7 @@ static DWORD mailslot_nt_to_win32(NTSTATUS st)
     case 0xC0000022u: return ERROR_ACCESS_DENIED;
     case 0xC000000Du: return ERROR_INVALID_PARAMETER;
     case 0xC0000034u: return ERROR_FILE_NOT_FOUND;
+    case 0xC0000011u: return 38; /* ERROR_HANDLE_EOF */
     default: return ERROR_INVALID_FUNCTION;
     }
 }
@@ -1676,6 +1677,7 @@ namespace {
 
 static HANDLE create_mailslot_impl(const std::u16string &nw, DWORD max_msg_size, DWORD read_timeout, void *sa)
 {
+    if (nw.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }   /* "" is no path at all */
     std::string key;
     if (!mailslot_extract_key(u16_to_utf8(nw), false, key)) {
         tt_set_last_error(ERROR_INVALID_NAME);

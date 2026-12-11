@@ -338,6 +338,10 @@ static WINAPI void *tt_PFXImportCertStore(BLOB *b, const WCHAR *pw, DWORD flags)
     PKCS12 *p12 = nullptr;
     if (!b) return (void *)(intptr_t)fail(ERROR_INVALID_PARAMETER);
     if (!pfx_parse(b, pw, &p12)) return (void *)(intptr_t)fail(E_BAD_ENCODE);
+    /* a PFX without readable authenticated safes (just the outer header) is malformed, not a password matter */
+    STACK_OF(PKCS7) *safes = PKCS12_unpack_authsafes(p12);
+    if (!safes) { PKCS12_free(p12); return (void *)(intptr_t)fail(E_BAD_ENCODE); }
+    sk_PKCS7_pop_free(safes, PKCS7_free);
     std::string u; const char *use = nullptr;
     if (!pfx_mac_ok(p12, pw, u, &use)) { PKCS12_free(p12); return (void *)(intptr_t)fail(86 /* ERROR_INVALID_PASSWORD */); }
     EVP_PKEY *key = nullptr; X509 *leaf = nullptr; STACK_OF(X509) *ca = nullptr;
