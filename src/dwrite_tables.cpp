@@ -93,11 +93,67 @@ HRESULT dwrite_unicode_ranges(FaceData *d, UINT32 max, DWRITE_UNICODE_RANGE_ *ra
     tt::ScopedLock l(d->lock);
     if (!d->have_ranges) {
         FT_Face f = d->face;
-        dwrite_select_charmap(f);
-        FT_UInt g = 0;
-        for (FT_ULong c = FT_Get_First_Char(f, &g); g && c <= 0x10FFFF; c = FT_Get_Next_Char(f, c, &g)) {
-            if (!d->ranges.empty() && d->ranges.back().last + 1 == c) d->ranges.back().last = (UINT32)c;
-            else d->ranges.push_back({ (UINT32)c, (UINT32)c });
+        bool from_cmap = false;
+        FT_ULong cmap_len = 0;
+        if (!FT_Load_Sfnt_Table(f, FT_MAKE_TAG('c', 'm', 'a', 'p'), 0, nullptr, &cmap_len) && cmap_len >= 4 && cmap_len <= 16u * 1024u * 1024u) {
+            std::vector<uint8_t> cmap(cmap_len);
+            if (!FT_Load_Sfnt_Table(f, FT_MAKE_TAG('c', 'm', 'a', 'p'), 0, cmap.data(), &cmap_len)) {
+                auto rd16 = [&](size_t off) -> uint16_t { return (uint16_t)((cmap[off] << 8) | cmap[off + 1]); };
+                auto rd32 = [&](size_t off) -> uint32_t {
+                    return ((uint32_t)cmap[off] << 24) | ((uint32_t)cmap[off + 1] << 16) | ((uint32_t)cmap[off + 2] << 8) | cmap[off + 3];
+                };
+                uint16_t ntab = rd16(2);
+                uint32_t off_full = 0, off_bmp = 0;
+                for (uint16_t i = 0; i < ntab && 4u + (size_t)(i + 1) * 8u <= cmap_len; i++) {
+                    size_t rec = 4u + (size_t)i * 8u;
+                    if (rd16(rec) == 3 /* Windows */) {
+                        uint16_t enc = rd16(rec + 2);
+                        uint32_t off = rd32(rec + 4);
+                        if (enc == 10 && off) { off_full = off; break; }
+                        if (enc == 1 && off && !off_bmp) off_bmp = off;
+                    }
+                }
+                uint32_t sub = off_full ? off_full : off_bmp;
+                auto push_range = [&](uint32_t first, uint32_t last) {
+                    if (first > last) return;
+                    if (!d->ranges.empty() && d->ranges.back().last < UINT32_MAX && d->ranges.back().last + 1u == first) d->ranges.back().last = last;
+                    else d->ranges.push_back({ first, last });
+                };
+                if (sub && (size_t)sub + 2u <= cmap_len) {
+                    uint16_t fmt = rd16(sub);
+                    if (fmt == 4 && (size_t)sub + 14u <= cmap_len) {
+                        uint16_t segs = rd16(sub + 6) / 2u;
+                        size_t end_off = (size_t)sub + 14u;
+                        size_t start_off = end_off + (size_t)segs * 2u + 2u;
+                        if (start_off + (size_t)segs * 2u <= cmap_len) {
+                            from_cmap = true;
+                            for (uint16_t j = 0; j < segs; j++) {
+                                uint16_t endc = rd16(end_off + (size_t)j * 2u);
+                                if (endc == 0xFFFFu) break;
+                                push_range(rd16(start_off + (size_t)j * 2u), endc);
+                            }
+                        }
+                    } else if (fmt == 12 && (size_t)sub + 16u <= cmap_len) {
+                        uint32_t ngroups = rd32(sub + 12);
+                        size_t g_off = (size_t)sub + 16u;
+                        if (ngroups <= (cmap_len - g_off) / 12u) {
+                            from_cmap = true;
+                            for (uint32_t j = 0; j < ngroups; j++) {
+                                size_t go = g_off + (size_t)j * 12u;
+                                push_range(rd32(go), rd32(go + 4u));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (!from_cmap) {
+            dwrite_select_charmap(f);
+            FT_UInt g = 0;
+            for (FT_ULong c = FT_Get_First_Char(f, &g); g && c <= 0x10FFFF; c = FT_Get_Next_Char(f, c, &g)) {
+                if (!d->ranges.empty() && d->ranges.back().last + 1 == c) d->ranges.back().last = (UINT32)c;
+                else d->ranges.push_back({ (UINT32)c, (UINT32)c });
+            }
         }
         d->have_ranges = true;
     }

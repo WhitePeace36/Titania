@@ -623,51 +623,156 @@ struct KEYBDINPUT_ { WORD wVk, wScan; DWORD dwFlags, time; ULONG_PTR dwExtraInfo
 struct MOUSEINPUT_ { LONG dx, dy; DWORD mouseData, dwFlags, time; ULONG_PTR dwExtraInfo; };
 struct INPUT_ { DWORD type; union { MOUSEINPUT_ mi; KEYBDINPUT_ ki; struct { DWORD uMsg; WORD l, h; } hi; }; };
 static_assert(sizeof(INPUT_) == (TT_64 ? 40 : 28));
+void tt_dinput_keyboard(unsigned dik, bool down);
+static bool send_alt_alone;
+static bool send_altgr_ctrl;
+static WCHAR send_input_dead;
 static void inject_key(const KEYBDINPUT_ &k)
 {
     bool up = k.dwFlags & 0x2 /* KEYEVENTF_KEYUP */, ext = k.dwFlags & 0x1 /* EXTENDEDKEY */;
+    bool down = !up;
     tt_window *w = tt_window_get(focus_hwnd);
     if (!w) w = tt_window_get(active_hwnd);
     /* the two paths without a physical key make raw input too and no window messages under a
      * RIDEV_NOLEGACY keyboard (bug: they queued WM_KEYDOWN/UP directly, past both) */
-    if (k.dwFlags & 0x4 /* KEYEVENTF_UNICODE */) {       /* VK_PACKET carrying a UTF-16 unit */
-        if (raw_on(raw_kbd_rt)) post_raw_key(0, false, 0xE7 /* VK_PACKET */, !up);
-        if (hooked(WH_KEYBOARD_LL_) && ll_key_eaten(0xE7, k.wScan, false, !up, false, (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) != 0)) return;
-        if (!w || raw_nolegacy(raw_kbd_rt)) return;
-        LPARAM lp = 1 | ((LPARAM)k.wScan << 16) | (up ? ((LPARAM)3 << 30) : 0);
-        WCHAR ch = (WCHAR)k.wScan;
-        queue_input(w->thread, w->hwnd, up ? WM_KEYUP : WM_KEYDOWN, 0xE7, lp, false, up ? 0 : key_chars_pack(&ch, 1, false, false));
+    if ((k.dwFlags & 0x4 /* KEYEVENTF_UNICODE */) && (k.wVk == 0 || k.wVk == 0xE7 /* VK_PACKET */)) {
+        WCHAR ch = (k.wVk == 0xE7) ? (WCHAR)(BYTE)k.wScan : (WCHAR)k.wScan;
+        if (raw_on(raw_kbd_rt)) post_raw_key(0, false, 0xE7 /* VK_PACKET */, down);
+        bool ctrl_now = (__atomic_load_n(&key_state[0x11], __ATOMIC_RELAXED) & 0x80) != 0;
+        bool alt_now = (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) != 0;
+        bool sys = alt_now && !ctrl_now;
+        if (hooked(WH_KEYBOARD_LL_) && ll_key_eaten(0xE7, ch, false, down, sys, sys)) return;
+        bool was = (__atomic_load_n(&key_state[0xE7], __ATOMIC_RELAXED) & 0x80) != 0;
+        set_key_state(0xE7, down);
+        if (sys) send_alt_alone = false;
+        tt_window *f = tt_window_get(focus_hwnd);
+        if (!f) f = w;
+        if (!f || raw_nolegacy(raw_kbd_rt)) return;
+        LPARAM lp = 1 | ((LPARAM)(alt_now ? 1 : 0) << 29) | ((LPARAM)(was ? 1 : 0) << 30) | ((LPARAM)(down ? 0 : 1) << 31);
+        UINT km = down ? (sys ? WM_SYSKEYDOWN : WM_KEYDOWN) : (sys ? WM_SYSKEYUP : WM_KEYUP);
+        queue_input(f->thread, f->hwnd, km, 0xE7, lp, false, down ? key_chars_pack(&ch, 1, false, sys) : 0);
         return;
     }
     HANDLE hkl = w ? thread_hkl_of(w->thread) : thread_hkl_of(tt_ensure_thread());
-    int evdev = -1;
-    uint8_t force_vk = 0;
     if (k.dwFlags & 0x8 /* KEYEVENTF_SCANCODE */) {
-        uint8_t sc = (uint8_t)k.wScan; bool e = ext || (k.wScan & 0xFF00) == 0xE000;
-        for (int i = 0; i < 256 && evdev < 0; i++) { uint8_t s; bool x; if (tt_kbd_scan((uint32_t)i, &s, &x) && s == sc && x == e && tt_kbd_vk(hkl, (uint32_t)i)) evdev = i; }
-    } else {
-        WORD vk = k.wVk;
-        if (vk == 0x10) vk = ext ? 0xA1 : 0xA0;              /* generic modifiers: the left key, or the right one when extended */
-        else if (vk == 0xA0 && ext) vk = 0xA1;
-        else if (vk == 0x11) vk = ext ? 0xA3 : 0xA2;
-        else if (vk == 0x12) vk = ext ? 0xA5 : 0xA4;
-        if (vk && vk < 256) evdev = tt_kbd_evdev(hkl, vk, ext);
-        if (evdev >= 0 && tt_kbd_numpad_nav((uint32_t)evdev)) force_vk = (uint8_t)vk;   /* VK_NUMPADn or the navigation key, whatever Num Lock says */
-    }
-    if (evdev < 0) {                                         /* no physical key (VK_BROWSER_* and friends): messages only */
-        if (k.wVk && k.wVk < 256 && raw_on(raw_kbd_rt)) post_raw_key((uint8_t)k.wScan, ext, (uint8_t)k.wVk, !up);
-        if (k.wVk && k.wVk < 256 && hooked(WH_KEYBOARD_LL_) &&
-            ll_key_eaten((uint8_t)k.wVk, k.wScan, ext, !up, false, (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) != 0)) return;
-        if (k.wVk && k.wVk < 256) {
-            if (up) __atomic_and_fetch(&key_state[k.wVk], (uint8_t)~0x80, __ATOMIC_RELAXED);
-            else __atomic_or_fetch(&key_state[k.wVk], 0x80, __ATOMIC_RELAXED);
+        int evdev = -1;
+        uint8_t sc = (uint8_t)k.wScan;
+        for (int i = 0; i < 256 && evdev < 0; i++) { uint8_t s; bool x; if (tt_kbd_scan((uint32_t)i, &s, &x) && s == sc && x == ext && tt_kbd_vk(hkl, (uint32_t)i)) evdev = i; }
+        if (evdev >= 0) {
+            uint8_t vk = tt_kbd_vk(hkl, (uint32_t)evdev);
+            if (vk == 0xA1 && !ext) {
+                /* KEYEVENTF_SCANCODE for 0x36 without EXTENDEDKEY: hook sees VK_RSHIFT, state sets VK_LSHIFT */
+                if (raw_on(raw_kbd_rt)) post_raw_key(sc, false, 0x10, down);
+                if (hooked(WH_KEYBOARD_LL_) && ll_key_eaten(0xA1, sc, false, down, false, false)) return;
+                bool was = (__atomic_load_n(&key_state[0x10], __ATOMIC_RELAXED) & 0x80) != 0;
+                set_key_state(0xA0, down);
+                tt_window *f = tt_window_get(focus_hwnd);
+                if (!f) f = w;
+                if (f && !raw_nolegacy(raw_kbd_rt)) {
+                    LPARAM lp = 1 | ((LPARAM)sc << 16) | ((LPARAM)(was ? 1 : 0) << 30) | ((LPARAM)(down ? 0 : 1) << 31);
+                    queue_input(f->thread, f->hwnd, down ? WM_KEYDOWN : WM_KEYUP, 0x10, lp, false, 0);
+                }
+                return;
+            }
+            bool was = (__atomic_load_n(&key_state[vk], __ATOMIC_RELAXED) & 0x80) != 0;
+            key_input(w, (uint32_t)evdev, down, 0, down && was, 0);
+            return;
         }
+        if (k.wVk && k.wVk < 256 && raw_on(raw_kbd_rt)) post_raw_key((uint8_t)k.wScan, ext, (uint8_t)k.wVk, down);
+        if (k.wVk && k.wVk < 256 && hooked(WH_KEYBOARD_LL_) &&
+            ll_key_eaten((uint8_t)k.wVk, k.wScan, ext, down, false, (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) != 0)) return;
+        if (k.wVk && k.wVk < 256) set_key_state((uint8_t)k.wVk, down);
         if (w && k.wVk && !raw_nolegacy(raw_kbd_rt)) queue_input(w->thread, w->hwnd, up ? WM_KEYUP : WM_KEYDOWN, k.wVk, 1 | ((LPARAM)k.wScan << 16) | (up ? ((LPARAM)3 << 30) : 0));
         return;
     }
-    uint8_t vk = force_vk ? force_vk : tt_kbd_vk(hkl, (uint32_t)evdev);
-    bool was = (__atomic_load_n(&key_state[vk], __ATOMIC_RELAXED) & 0x80) != 0;
-    key_input(w, (uint32_t)evdev, !up, 0, !up && was, force_vk);
+
+    /* Virtual-key SendInput: preserve caller-supplied wScan and extended flag, and match
+     * Windows' modifier rules between WH_KEYBOARD_LL, key_state[], and WM_(SYS)KEY*. */
+    WORD wvk = k.wVk;
+    if (!wvk || wvk >= 256) return;
+    uint8_t hook_vk = (uint8_t)wvk;
+    uint8_t state_vk = (uint8_t)wvk;
+    if (wvk == 0x10) { hook_vk = 0xA0; state_vk = ext ? 0xA1 : 0xA0; }
+    else if (wvk == 0xA0) { state_vk = ext ? 0xA1 : 0xA0; }
+    else if (wvk == 0xA1) { state_vk = 0xA1; }
+    else if (wvk == 0x11) { hook_vk = ext ? 0xA3 : 0xA2; state_vk = hook_vk; }
+    else if (wvk == 0xA2 || wvk == 0xA3) { state_vk = ext ? 0xA3 : 0xA2; }
+    else if (wvk == 0x12) { hook_vk = ext ? 0xA5 : 0xA4; state_vk = hook_vk; }
+    else if (wvk == 0xA4 || wvk == 0xA5) { state_vk = ext ? 0xA5 : 0xA4; }
+
+    auto gen_vk = [](uint8_t v) -> uint8_t {
+        return (v == 0xA0 || v == 0xA1) ? 0x10 : (v == 0xA2 || v == 0xA3) ? 0x11 : (v == 0xA4 || v == 0xA5) ? 0x12 : v;
+    };
+    uint8_t msg_vk = gen_vk(state_vk);
+    if (state_vk == 0xA5 && (down ? tt_kbd_altgr(hkl) : send_altgr_ctrl)) {
+        send_altgr_ctrl = down;
+        KEYBDINPUT_ ck = {};
+        ck.wVk = 0xA2; ck.wScan = 0x1D; ck.dwFlags = down ? 0 : 0x2;
+        inject_key(ck);
+    }
+    bool ll_ext = ext || (hook_vk == 0xA1);
+    bool msg_ext = (msg_vk == 0x10) ? false : ext;
+    uint8_t scan = (uint8_t)k.wScan;
+
+    int evdev = tt_kbd_evdev(hkl, state_vk, ext);
+    if (evdev >= 0) {
+        uint8_t psc = 0; bool pex = false;
+        if (tt_kbd_scan((uint32_t)evdev, &psc, &pex)) {
+            bool was_ev = (__atomic_load_n(&key_state[state_vk], __ATOMIC_RELAXED) & 0x80) != 0;
+            if (!down || !was_ev) tt_dinput_keyboard(psc | (pex ? 0x80u : 0u), down);
+        }
+    }
+    if (raw_on(raw_kbd_rt)) post_raw_key(scan, msg_ext, msg_vk, down);
+
+    bool ctrl_now = (__atomic_load_n(&key_state[0x11], __ATOMIC_RELAXED) & 0x80) != 0;
+    bool alt_now = (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) != 0;
+    bool hook_sys = (msg_vk == 0x12) ? (down && !ctrl_now)
+                  : (msg_vk == 0x11) ? (!down && alt_now)
+                  : ((alt_now && !ctrl_now) || msg_vk == 0x79);
+    if (hooked(WH_KEYBOARD_LL_) && ll_key_eaten(hook_vk, scan, ll_ext, down, hook_sys, hook_sys)) return;
+
+    bool was = (__atomic_load_n(&key_state[msg_vk], __ATOMIC_RELAXED) & 0x80) != 0;
+    set_key_state(state_vk, down);
+    /* Releasing one Shift/Ctrl/Alt while the other side is still held does not emit WM_KEYUP for Shift */
+    if (!down && msg_vk == 0x10 && (__atomic_load_n(&key_state[0x10], __ATOMIC_RELAXED) & 0x80)) return;
+    bool alt_after = (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) != 0;
+    bool ctrl_after = (__atomic_load_n(&key_state[0x11], __ATOMIC_RELAXED) & 0x80) != 0;
+    bool sys = (msg_vk == 0x12) ? (down ? !ctrl_after : send_alt_alone)
+             : (msg_vk == 0x11) ? (!down && alt_after)
+             : ((alt_after && !ctrl_after) || msg_vk == 0x79);
+    if (msg_vk != 0x12) { if (sys) send_alt_alone = false; }
+    else if (!down) send_alt_alone = false;
+    else if (sys) send_alt_alone = true;
+
+    tt_window *f = tt_window_get(focus_hwnd);
+    if (!f) f = w;
+    if (!f || raw_nolegacy(raw_kbd_rt)) return;
+
+    uint64_t xc = 0;
+    if (down) {
+        WCHAR c[2]; bool dead = false;
+        uint8_t ksnap[256];
+        for (int i = 0; i < 256; i++) ksnap[i] = __atomic_load_n(&key_state[i], __ATOMIC_RELAXED);
+        int n = evdev >= 0 ? tt_kbd_key_chars(hkl, (uint32_t)evdev, msg_vk, ksnap, c, &dead) : 0;
+        if (n > 0) {
+            if (dead) {
+                if (send_input_dead) { WCHAR both[2] = { send_input_dead, c[0] }; send_input_dead = 0; xc = key_chars_pack(both, 2, false, sys); }
+                else { send_input_dead = c[0]; xc = key_chars_pack(c, 1, true, sys); }
+            } else if (send_input_dead) {
+                WCHAR d = send_input_dead, comp = (n == 1) ? tt_kbd_compose(d, c[0]) : 0;
+                send_input_dead = 0;
+                if (comp) xc = key_chars_pack(&comp, 1, false, sys);
+                else { WCHAR all[3] = { d, c[0], n > 1 ? c[1] : (WCHAR)0 }; xc = key_chars_pack(all, n + 1, false, sys); }
+            } else {
+                xc = key_chars_pack(c, n, false, sys);
+            }
+        }
+    }
+    LPARAM lp = 1 | ((LPARAM)scan << 16) | ((LPARAM)(msg_ext ? 1 : 0) << 24)
+              | ((LPARAM)(alt_after ? 1 : 0) << 29) | ((LPARAM)(was ? 1 : 0) << 30) | ((LPARAM)(down ? 0 : 1) << 31);
+    UINT km = down ? (sys ? WM_SYSKEYDOWN : WM_KEYDOWN) : (sys ? WM_SYSKEYUP : WM_KEYUP);
+    if (tt_xembed_route_key(focus_hwnd, km, msg_vk, lp, xc)) return;
+    queue_input(f->thread, f->hwnd, km, msg_vk, lp, false, xc);
 }
 static void inject_mouse(const MOUSEINPUT_ &m)
 {

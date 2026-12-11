@@ -712,6 +712,7 @@ struct FontFace final : tt::Com<FontFace, IDWriteFontFace3> {
     std::vector<tt::ComPtr<IDWriteFontFile>> files;
     UINT32 index = 0; int sims = 0, type = 1;
     std::string unix_path;   /* identity for GetFontFromFontFace (local files) */
+    ws win32_family;         /* Win32 family name when created from an alias Font */
     FontFace()
     {
         face_ref_.p = this;
@@ -1254,7 +1255,16 @@ struct Font final : tt::Com<Font, IDWriteFont3> {
     HRESULT WINAPI GetFontFamily(IDWriteFontFamily **family) override;
     int WINAPI GetWeight() override { return (sims & 1) ? 700 : e().weight; }
     int WINAPI GetStretch() override { return e().stretch; }
-    int WINAPI GetStyle() override { return (sims & 2) ? 1 : e().style; }
+    int WINAPI GetStyle() override
+    {
+        if (sims & 2) return 1;
+        if (auto d = face_data()) {
+            int sl = 0;
+            dwrite_face_style_props(d.get(), nullptr, nullptr, &sl);
+            return sl;
+        }
+        return e().style;
+    }
     BOOL WINAPI IsSymbolFont() override
     {
         auto d = face_data();
@@ -1301,7 +1311,12 @@ struct Font final : tt::Com<Font, IDWriteFont3> {
         if (!face) return E_INVALIDARG;
         *face = NULL;
         auto d = face_data();
-        return d ? make_face(e().file.get(), e().path, (UINT32)e().index, sims, face, d) : DWRITE_E_FILEFORMAT;
+        if (!d) return DWRITE_E_FILEFORMAT;
+        FontFace *ff = NULL;
+        HRESULT hr = make_face(e().file.get(), e().path, (UINT32)e().index, sims, &ff, d);
+        if (ff) ff->win32_family = e().family;
+        *face = ff;
+        return hr;
     }
     /* null when the file does not open */
     std::shared_ptr<FaceData> face_data()
@@ -1351,6 +1366,7 @@ struct Font final : tt::Com<Font, IDWriteFont3> {
         if (!d) return DWRITE_E_FILEFORMAT;
         FontFace *ff = NULL;
         HRESULT hr = make_face(e().file.get(), e().path, (UINT32)e().index, sims, &ff, d);
+        if (ff) ff->win32_family = e().family;
         *face3 = ff;
         return hr;
     }
@@ -1630,6 +1646,7 @@ struct GlyphBitmap { int x, y, w, h; std::vector<uint8_t> a; };
 struct GlyphRunAnalysis final : tt::Com<GlyphRunAnalysis, IDWriteGlyphRunAnalysis> {
     std::vector<GlyphBitmap> glyphs; RECT_ bounds = { 0, 0, 0, 0 };
     int texture = 1;   /* DWRITE_TEXTURE_CLEARTYPE_3x1, or ALIASED_1x1 (aliased and grayscale) */
+    int render_mode = 0;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteGlyphRunAnalysis }); }
     HRESULT WINAPI GetAlphaTextureBounds(int type, RECT_ *b) override
     {
@@ -1661,8 +1678,18 @@ struct GlyphRunAnalysis final : tt::Com<GlyphRunAnalysis, IDWriteGlyphRunAnalysi
     }
     HRESULT WINAPI GetAlphaBlendParams(IDWriteRenderingParams *p, FLOAT *gamma, FLOAT *contrast, FLOAT *cleartype) override
     {
-        if (!gamma || !contrast || !cleartype) return E_INVALIDARG;
-        *gamma = p ? p->GetGamma() : 1.8f; *contrast = p ? p->GetEnhancedContrast() : 0.5f; *cleartype = p ? p->GetClearTypeLevel() : 1.0f;
+        if (!p || !gamma || !contrast || !cleartype) return E_INVALIDARG;
+        if (render_mode == 2 /* GDI_CLASSIC */ || render_mode == 3 /* GDI_NATURAL */) {
+            typedef BOOL (WINAPI *spi_t)(UINT, UINT, void *, UINT);
+            auto spi = (spi_t)tt_builtin_lookup("user32", "SystemParametersInfoW");
+            UINT val = 1200;
+            if (spi) spi(0x200Cu /* SPI_GETFONTSMOOTHINGCONTRAST */, 0, &val, 0);
+            *gamma = (FLOAT)(val / 1000.0);
+            *contrast = 0.0f;
+            *cleartype = 1.0f;
+            return S_OK;
+        }
+        *gamma = p->GetGamma(); *contrast = p->GetEnhancedContrast(); *cleartype = p->GetClearTypeLevel();
         return S_OK;
     }
 };
@@ -1682,9 +1709,11 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *run, FLOAT ppd, const DWRITE_MAT
         if (HRESULT hr = dwrite_run_advances(run, measuring, ppd, t, nominal)) return hr;
         advances = nominal.data();
     }
-    auto *a = new GlyphRunAnalysis();
+    auto *a = new (std::nothrow) GlyphRunAnalysis();
+    if (!a) return E_OUTOFMEMORY;
     bool aliased = mode == 1;
     a->texture = aliased || grayscale ? 0 : 1;
+    a->render_mode = mode;
     FLOAT px = run->fontEmSize * ppd;
     if (!(px > 0) || !run->glyphCount) { *out = a; return S_OK; }
     if (px > 16384.0f) px = 16384.0f;
@@ -1921,6 +1950,47 @@ struct BitmapRenderTarget final : tt::Com<BitmapRenderTarget, IDWriteBitmapRende
     }
 };
 
+static void fill_logfont_from_face(FaceData *d, int sims, int style, const ws &family, int fallback_weight, LOGFONTW_ *lf)
+{
+    LONG weight = 400;
+    BYTE italic = (sims & 2) ? 1 : 0;
+    if (d) {
+        tt::ScopedLock l(d->lock);
+        const TT_OS2 *os2 = (const TT_OS2 *)FT_Get_Sfnt_Table(d->face, FT_SFNT_OS2);
+        const TT_Header *head = (const TT_Header *)FT_Get_Sfnt_Table(d->face, FT_SFNT_HEAD);
+        if (os2) {
+            UINT16 wc = os2->usWeightClass;
+            if (wc >= 1 && wc <= 9) wc = (UINT16)(wc * 100);
+            if (wc > 950) weight = 950;
+            else if (wc > 0) weight = wc;
+        } else if (head && (head->Mac_Style & 1)) {
+            weight = 700;
+        }
+        if (!italic && (style == 1 || style == 2)) {
+            if (os2) italic = (os2->fsSelection & 1) ? 1 : 0;
+            else if (head) italic = (head->Mac_Style & 2) ? 1 : 0;
+        }
+    } else {
+        weight = fallback_weight;
+        if (!italic && style != 0) italic = 1;
+    }
+    if (sims & 1) weight += 151; /* (FW_BOLD - FW_REGULAR) / 2 + 1 */
+    lf->lfWeight = weight;
+    lf->lfItalic = italic;
+    lf->lfCharSet = 1 /* DEFAULT_CHARSET */;
+    lf->lfOutPrecision = 8 /* OUT_OUTLINE_PRECIS */;
+    lf->lfQuality = 0;
+    ws n = family;
+    if (n.empty() && d) {
+        auto items = dwrite_face_info_strings(d, 11 /* WIN32_FAMILY_NAMES */);
+        for (const auto &kv : items) if (ieq(kv.first, u"en-us")) { n = kv.second; break; }
+        if (n.empty() && !items.empty()) n = items[0].second;
+    }
+    size_t k = n.size() < 31 ? n.size() : 31;
+    memcpy(lf->lfFaceName, n.data(), k * 2);
+    lf->lfFaceName[k] = 0;
+}
+
 struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop1> {
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IDWriteGdiInterop, &IID_IDWriteGdiInterop1 }); }
     HRESULT WINAPI CreateFontFromLOGFONT(const LOGFONTW_ *lf, IDWriteFont **font) override
@@ -1934,22 +2004,27 @@ struct GdiInterop final : tt::Com<GdiInterop, IDWriteGdiInterop1> {
         *system = FALSE;
         auto f = as_font(font);
         if (!f) return E_INVALIDARG;
-        lf->lfWeight = f->GetWeight(); lf->lfItalic = f->GetStyle() != 0; lf->lfCharSet = 1 /* DEFAULT_CHARSET */;
-        lf->lfOutPrecision = 8 /* OUT_OUTLINE_PRECIS */; lf->lfQuality = 0;
-        ws n = f->e().family; size_t k = n.size() < 31 ? n.size() : 31;
-        memcpy(lf->lfFaceName, n.data(), k * 2); lf->lfFaceName[k] = 0;
+        auto d = f->face_data();
+        fill_logfont_from_face(d.get(), f->sims, f->GetStyle(), f->e().family, f->GetWeight(), lf);
         *system = f->data == system_collection();
         return S_OK;
     }
     HRESULT WINAPI ConvertFontFaceToLOGFONT(IDWriteFontFace *face, LOGFONTW_ *lf) override
     {
         if (!face || !lf) return E_INVALIDARG;
-        IDWriteFont *font = NULL;
-        HRESULT hr = get_system_coll()->GetFontFromFontFace(face, &font);
-        if (hr) return hr;
-        BOOL sys; hr = ConvertFontToLOGFONT(font, lf, &sys);
-        font->Release();
-        return hr;
+        memset(lf, 0, sizeof *lf);
+        auto ff = as_font_face(face);
+        if (!ff) return DWRITE_E_NOFONT;
+        ws fam = ff->win32_family;
+        if (fam.empty()) {
+            IDWriteFont *font = NULL;
+            if (!FAILED(get_system_coll()->GetFontFromFontFace(face, &font)) && font) {
+                if (auto f = as_font(font)) fam = f->e().family;
+                font->Release();
+            }
+        }
+        fill_logfont_from_face(ff->data.get(), ff->sims, ff->GetStyle(), fam, ff->GetWeight(), lf);
+        return S_OK;
     }
     HRESULT WINAPI CreateFontFaceFromHdc(HDC dc, IDWriteFontFace **face) override
     {

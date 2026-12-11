@@ -506,15 +506,22 @@ static inline uint32_t mask_extract8(uint32_t px, uint32_t m)
 {
     if (!m) return 0;
     int sh = __builtin_ctz(m);
-    uint32_t v = (px & m) >> sh, maxv = m >> sh;
-    return maxv == 255 ? v : maxv ? (uint32_t)(((uint64_t)v * 255 + maxv / 2) / maxv) : 0;
+    uint32_t maxv = m >> sh;
+    uint32_t v = (px & m) >> sh;
+    int bits = 32 - __builtin_clz(maxv);
+    if (bits >= 8) return v >> (bits - 8);
+    uint32_t out = v << (8 - bits);
+    for (int filled = bits; filled < 8; filled += bits) out |= out >> filled;
+    return out & 0xFFu;
 }
 static inline uint32_t mask_pack8(uint32_t c8, uint32_t m)
 {
     if (!m) return 0;
     int sh = __builtin_ctz(m);
     uint32_t maxv = m >> sh;
-    return ((maxv == 255 ? c8 : (uint32_t)(((uint64_t)c8 * maxv + 127) / 255)) << sh) & m;
+    int bits = 32 - __builtin_clz(maxv);
+    uint32_t v = bits <= 8 ? (c8 >> (8 - bits)) : ((c8 << (bits - 8)) | (bits < 16 ? (c8 >> (16 - bits)) : 0u));
+    return (v << sh) & m;
 }
 static inline uint32_t expand16(const gdi_bitmap *b, uint16_t v)
 {

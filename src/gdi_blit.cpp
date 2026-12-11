@@ -95,6 +95,29 @@ static WINAPI BOOL tt_DrawFocusRect(HDC h, const RECT *r)
     gdi_end(dc, &ch);
     return TRUE;
 }
+static BOOL fill_region_logical(gdi_dc *dc, const pixman_region32_t *log_rgn, gdi_paint *p)
+{
+    if (!(dc->s.layout & 1) && dc->s.mapmode == 1 && !dc->s.wnd_org.x && !dc->s.wnd_org.y &&
+        !dc->s.vp_org.x && !dc->s.vp_org.y && dc->s.world.m11 == 1.0f && dc->s.world.m22 == 1.0f &&
+        dc->s.world.m12 == 0.0f && dc->s.world.m21 == 0.0f && dc->s.world.dx == 0.0f && dc->s.world.dy == 0.0f)
+        return fill_region_dev(dc, log_rgn, p);
+    int n = 0;
+    pixman_box32_t *b = pixman_region32_rectangles((pixman_region32_t *)log_rgn, &n);
+    pixman_region32_t dev;
+    pixman_region32_init(&dev);
+    for (int i = 0; i < n; i++) {
+        double x0, y0, x1, y1;
+        gdi_lp_to_dp(dc, b[i].x1, b[i].y1, &x0, &y0);
+        gdi_lp_to_dp(dc, b[i].x2, b[i].y2, &x1, &y1);
+        LONG l = (LONG)rnd(std::min(x0, x1)), t = (LONG)rnd(std::min(y0, y1));
+        LONG r = (LONG)rnd(std::max(x0, x1)), bt = (LONG)rnd(std::max(y0, y1));
+        if (r > l && bt > t)
+            pixman_region32_union_rect(&dev, &dev, l, t, (unsigned)(r - l), (unsigned)(bt - t));
+    }
+    BOOL ok = fill_region_dev(dc, &dev, p);
+    pixman_region32_fini(&dev);
+    return ok;
+}
 static WINAPI BOOL tt_FillRgn(HDC h, HGDIOBJ rgn, HGDIOBJ hb)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h); gdi_region *r = get_region(rgn);
@@ -102,7 +125,7 @@ static WINAPI BOOL tt_FillRgn(HDC h, HGDIOBJ rgn, HGDIOBJ hb)
     gdi_paint p;
     if (!paint_for_brush(dc, hb, &p)) return TRUE;
     p.rop2 = dc->s.rop2;
-    return fill_region_dev(dc, &r->r, &p);   /* region coordinates are device units */
+    return fill_region_logical(dc, &r->r, &p);   /* region coordinates are logical units */
 }
 static WINAPI BOOL tt_PaintRgn(HDC h, HGDIOBJ rgn) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? tt_FillRgn(h, rgn, dc->s.brush) : FALSE; }
 static WINAPI BOOL tt_InvertRgn(HDC h, HGDIOBJ rgn)
@@ -110,7 +133,7 @@ static WINAPI BOOL tt_InvertRgn(HDC h, HGDIOBJ rgn)
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h); gdi_region *r = get_region(rgn);
     if (!dc || !r) return FALSE;
     gdi_paint p; p.rop2 = 6;
-    return fill_region_dev(dc, &r->r, &p);
+    return fill_region_logical(dc, &r->r, &p);
 }
 static WINAPI BOOL tt_FrameRgn(HDC h, HGDIOBJ rgn, HGDIOBJ hb, int w, int hh)
 {
@@ -125,7 +148,7 @@ static WINAPI BOOL tt_FrameRgn(HDC h, HGDIOBJ rgn, HGDIOBJ hb, int w, int hh)
     pixman_region32_subtract(&frame, &r->r, &in);
     gdi_paint p;
     BOOL ok = TRUE;
-    if (paint_for_brush(dc, hb, &p)) ok = fill_region_dev(dc, &frame, &p);
+    if (paint_for_brush(dc, hb, &p)) ok = fill_region_logical(dc, &frame, &p);
     pixman_region32_fini(&in); pixman_region32_fini(&frame);
     return ok;
 }
@@ -608,11 +631,19 @@ static WINAPI BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, 
             for (int xx = x0; xx < x1; xx++) {
                 /* out = src * ca + dst * (1 - src_alpha * ca); without AC_SRC_ALPHA the source is opaque */
                 uint32_t S = sr[xx], D = row[xx], o = 0;
-                uint32_t sa8 = per_pixel ? S >> 24 : 255, sa = (sa8 * ca + 127) / 255;
-                for (int c = 0; c < 32; c += 8) {
-                    uint32_t sc = c == 24 ? sa8 : (S >> c) & 0xFF, dv = (D >> c) & 0xFF;
-                    uint32_t r = (sc * ca + 127) / 255 + (dv * (255 - sa) + 127) / 255;
-                    o |= (r > 255 ? 255 : r) << c;
+                if (per_pixel) {
+                    uint32_t sa8 = S >> 24, sa = (sa8 * ca + 127) / 255;
+                    for (int c = 0; c < 32; c += 8) {
+                        uint32_t sc = (S >> c) & 0xFF, dv = (D >> c) & 0xFF;
+                        uint32_t r = (sc * ca + 127) / 255 + (dv * (255 - sa) + 127) / 255;
+                        o |= (r > 255 ? 255 : r) << c;
+                    }
+                } else {
+                    for (int c = 0; c < 24; c += 8) {
+                        uint32_t sc = (S >> c) & 0xFF, dv = (D >> c) & 0xFF;
+                        uint32_t r = (sc * ca + dv * (255 - ca) + 127) / 255;
+                        o |= (r > 255 ? 255 : r) << c;
+                    }
                 }
                 row[xx] = o;
             }
@@ -755,6 +786,11 @@ static WINAPI BOOL tt_GdiGradientFill(HDC h, TRIVERTEX_ *vert, ULONG nvert, void
         if (!big) det = (Y[2] - Y[1]) * (X[2] - X[0]) - (X[2] - X[1]) * (Y[2] - Y[0]);
         else detf = (long double)(Y[2] - Y[1]) * (X[2] - X[0]) - (long double)(X[2] - X[1]) * (Y[2] - Y[0]);
         if (big ? detf == 0 : !det) { ret = FALSE; continue; }
+        {
+            long long tx0 = std::max<long long>(bl, area.left), ty0 = std::max<long long>(Y[0], area.top);
+            long long tx1 = std::min<long long>(br, area.right), ty1 = std::min<long long>(Y[2], area.bottom);
+            if (tx0 < tx1 && ty0 < ty1) touch(tx0, ty0, tx1, ty1);
+        }
         for (int i = 0; i < n; i++) {
             long long y0 = std::max<long long>(Y[0], bx[i].y1), y1 = std::min<long long>(Y[2], bx[i].y2);
             for (long long y = y0; y < y1; y++) {

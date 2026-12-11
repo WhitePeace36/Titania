@@ -125,13 +125,25 @@ void cosmetic_segment(painter &pt, const gdi_paint &pen, const gdi_paint *gap, c
         /* and the steps after it, so the next segment of a polyline continues the pattern (it
          * started where the visible part ended) */
         skip(major - std::max(done, t1 + 1));
-    } else {
-        long long dx = adx, dy = -ady, err = dx + dy, x = x0, y = y0;
-        while (x != x1 || y != y1) {   /* the end point is not drawn */
+    } else if (adx >= ady) {
+        /* Windows GDI GIQ bias: exact half-pixel ties round toward smaller y (bias -1 when sy > 0) */
+        long long err = 2 * ady - adx + (sy > 0 ? -1 : 0);
+        long long x = x0, y = y0;
+        for (long long i = 0; i < adx; i++) {
             plot(x, y);
-            long long e2 = 2 * err;
-            if (e2 >= dy) { err += dy; x += sx; }
-            if (e2 <= dx) { err += dx; y += sy; }
+            x += sx;
+            if (err >= 0) { y += sy; err -= 2 * adx; }
+            err += 2 * ady;
+        }
+    } else {
+        /* Y-major: exact half-pixel ties round toward smaller x (bias -1 when sx > 0) */
+        long long err = 2 * adx - ady + (sx > 0 ? -1 : 0);
+        long long x = x0, y = y0;
+        for (long long i = 0; i < ady; i++) {
+            plot(x, y);
+            y += sy;
+            if (err >= 0) { x += sx; err -= 2 * ady; }
+            err += 2 * adx;
         }
     }
     auto clampi = [](long long v) { return (int)std::max<long long>(INT_MIN / 2, std::min<long long>(INT_MAX / 2, v)); };
@@ -231,7 +243,7 @@ void stroke(gdi_dc *dc, painter &pt, const figures &figs)
     if (pi.null || !gdi_pen_paint(dc, &pen)) return;
     if (dc->track_bounds) {
         gdi_pen *gp_obj = static_cast<gdi_pen *>(gdi_get(dc->s.pen, G_PEN));
-        if (gp_obj && gp_obj->ext && (gp_obj->style & 0x10000 /* PS_GEOMETRIC */)) {
+        if (gp_obj && (!pi.cosmetic || (gp_obj->ext && (gp_obj->style & 0x10000 /* PS_GEOMETRIC */)))) {
             bool any = false;
             int64_t min_x = INT64_MAX, min_y = INT64_MAX, max_x = INT64_MIN, max_y = INT64_MIN;
             for (const figure &f : figs) {
@@ -466,7 +478,9 @@ BOOL emit(gdi_dc *dc, const figures &figs, bool filled, bool winding = false)
 figure rect_figure(gdi_dc *dc, double l, double t, double r, double b)
 {
     figure f;
-    double xs[4] = { l, r, r, l }, ys[4] = { t, t, b, b };
+    bool cw = dc->s.arcdir == 2;
+    double xs[4] = { r, l, l, r };
+    double ys[4] = { cw ? b : t, cw ? b : t, cw ? t : b, cw ? t : b };
     for (int i = 0; i < 4; i++) { double x, y; dev(dc, xs[i], ys[i], &x, &y); f.x.push_back(x); f.y.push_back(y); }
     f.closed = true;
     return f;
@@ -737,7 +751,21 @@ static WINAPI BOOL tt_Rectangle(HDC h, int l, int t, int r, int b)
         acc_bounds(dc, { (LONG)rnd(std::min(x0, x1)), (LONG)rnd(std::min(y0, y1)),
                          (LONG)rnd(std::max(x0, x1)), (LONG)rnd(std::max(y0, y1)) });
     }
+    if (l == r || t == b) return TRUE;
     normalize(dc, &l, &t, &r, &b, false);
+    if (l == r && t == b) {
+        /* 1x1 rectangle in GM_COMPATIBLE: draw a single pixel with the pen (or brush if null pen) */
+        painter pt(dc);
+        if (!pt.ok) return TRUE;
+        double dx, dy; dev(dc, l, t, &dx, &dy);
+        int px = (int)rnd(dx) + dc->origin.x, py = (int)rnd(dy) + dc->origin.y;
+        gdi_paint p;
+        if (gdi_pen_paint(dc, &p) || gdi_brush_paint(dc, &p)) {
+            gdi_paint_pixel(&pt.v, &pt.clip, &p, px, py);
+            pt.touch(px, py, px + 1, py + 1);
+        }
+        return TRUE;
+    }
     figure f = rect_figure(dc, l, t, r, b);
     painter pt(dc);
     if (!pt.ok) return TRUE;

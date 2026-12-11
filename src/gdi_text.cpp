@@ -942,29 +942,59 @@ static WINAPI BOOL tt_GetCharWidth32W(HDC h, UINT first, UINT last, int *out)
     return TRUE;
 }
 /* an ANSI code page character code (a DBCS one as lead << 8 | trail) as UTF-16 */
-static UINT acp_char(UINT c)
+static UINT font_cp_of(HDC h)
+{
+    gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+    if (!dc_font(h, &dc, &font, &f)) return tt_acp;
+    BYTE cs = font->lf.lfCharSet;
+    switch (cs) {
+    case 128: return 932;  /* SHIFTJIS_CHARSET */
+    case 129: return 949;  /* HANGEUL_CHARSET */
+    case 130: return 1361; /* JOHAB_CHARSET */
+    case 134: return 936;  /* GB2312_CHARSET */
+    case 136: return 950;  /* CHINESEBIG5_CHARSET */
+    case 161: return 1253; /* GREEK_CHARSET */
+    case 162: return 1254; /* TURKISH_CHARSET */
+    case 163: return 1258; /* VIETNAMESE_CHARSET */
+    case 177: return 1255; /* HEBREW_CHARSET */
+    case 178: return 1256; /* ARABIC_CHARSET */
+    case 186: return 1257; /* BALTIC_CHARSET */
+    case 204: return 1251; /* RUSSIAN_CHARSET */
+    case 222: return 874;  /* THAI_CHARSET */
+    case 238: return 1250; /* EASTEUROPE_CHARSET */
+    case 0:   return 1252; /* ANSI_CHARSET */
+    default:  return tt_acp;
+    }
+}
+static bool cp_is_dbcs(UINT cp) { return cp == 932 || cp == 936 || cp == 949 || cp == 950 || cp == 1361; }
+static UINT cp_char_to_u16(UINT cp, UINT c)
 {
     char b[2]; int n = 0;
     if (c > 0xFF) b[n++] = (char)(c >> 8);
     b[n++] = (char)c;
     WCHAR w[2];
+    typedef int (WINAPI *m2w_t)(UINT, DWORD, const char *, int, WCHAR *, int);
+    static void *m2w_slot;
+    auto m2w = (m2w_t)tt_cached_builtin(&m2w_slot, "kernel32", "MultiByteToWideChar");
+    if (m2w && m2w(cp, 0, b, n, w, 2) == 1) return w[0];
     return tt_acp_to_utf16(b, n, w, 2) == 1 ? w[0] : c;
 }
 /* the code range of GetCharWidth(32)A, GetCharABCWidthsA and their Float forms: single bytes in a
  * single-byte (or UTF-8) code page; in a double-byte one codes up to 0xFFFF that share the lead byte
  * (lead << 8 | trail). Windows fails any other range (bug: they were all taken, 0..0xFFFFFFFF
  * walked four billion characters through the caller's buffer). */
-static bool a_range_ok(UINT first, UINT last)
+static bool a_range_ok(UINT first, UINT last, UINT cp)
 {
     if (last < first) return false;
-    return tt_acp_dbcs() ? last <= 0xFFFF && (first ^ last) <= 0xFF : last <= 0xFF;
+    return (tt_acp_dbcs() || cp_is_dbcs(cp)) ? last <= 0xFFFF && (first ^ last) <= 0xFF : last <= 0xFF;
 }
 /* GetCharWidth(32)A: a range of ANSI code page characters */
 static WINAPI BOOL tt_GetCharWidth32A(HDC h, UINT first, UINT last, int *out)
 {
-    if (!out || !a_range_ok(first, last)) return FALSE;
-    if (tt_cp_is_utf8(tt_acp)) return tt_GetCharWidth32W(h, first, last, out);
-    for (UINT c = first; c <= last; c++) if (!tt_GetCharWidth32W(h, acp_char(c), acp_char(c), out + (c - first))) return FALSE;
+    UINT cp = font_cp_of(h);
+    if (!out || !a_range_ok(first, last, cp)) return FALSE;
+    if (!cp_is_dbcs(cp) && tt_cp_is_utf8(tt_acp)) return tt_GetCharWidth32W(h, first, last, out);
+    for (UINT c = first; c <= last; c++) if (!tt_GetCharWidth32W(h, cp_char_to_u16(cp, c), cp_char_to_u16(cp, c), out + (c - first))) return FALSE;
     return TRUE;
 }
 static WINAPI BOOL tt_GetCharWidthI(HDC h, UINT first, UINT n, const WORD *gis, int *out)
@@ -998,9 +1028,10 @@ static WINAPI BOOL tt_GetCharABCWidthsW(HDC h, UINT first, UINT last, ABC_ *out)
 }
 static WINAPI BOOL tt_GetCharABCWidthsA(HDC h, UINT first, UINT last, ABC_ *out)
 {
-    if (!out || !a_range_ok(first, last)) return FALSE;
-    if (tt_cp_is_utf8(tt_acp)) return tt_GetCharABCWidthsW(h, first, last, out);
-    for (UINT c = first; c <= last; c++) if (!tt_GetCharABCWidthsW(h, acp_char(c), acp_char(c), out + (c - first))) return FALSE;   /* the ANSI code page */
+    UINT cp = font_cp_of(h);
+    if (!out || !a_range_ok(first, last, cp)) return FALSE;
+    if (!cp_is_dbcs(cp) && tt_cp_is_utf8(tt_acp)) return tt_GetCharABCWidthsW(h, first, last, out);
+    for (UINT c = first; c <= last; c++) if (!tt_GetCharABCWidthsW(h, cp_char_to_u16(cp, c), cp_char_to_u16(cp, c), out + (c - first))) return FALSE;
     return TRUE;
 }
 static WINAPI BOOL tt_GetCharABCWidthsI(HDC h, UINT first, UINT n, const WORD *gis, ABC_ *out)
@@ -1451,7 +1482,7 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
 DWORD tt_gdi_glyph_outline(HDC h, UINT ch, UINT fmt, void *gm, DWORD n, void *buf, const void *mat)
 { return tt_GetGlyphOutlineW(h, ch, fmt, (GLYPHMETRICS_ *)gm, n, buf, (const MAT2_ *)mat); }
 static WINAPI DWORD tt_GetGlyphOutlineA(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ *gm, DWORD n, void *buf, const MAT2_ *mat)
-{ return tt_GetGlyphOutlineW(h, (fmt & 0x80 /* GGO_GLYPH_INDEX */) ? ch : acp_char(ch), fmt, gm, n, buf, mat); }
+{ return tt_GetGlyphOutlineW(h, (fmt & 0x80 /* GGO_GLYPH_INDEX */) ? ch : cp_char_to_u16(font_cp_of(h), ch), fmt, gm, n, buf, mat); }
 
 /* ------------------------------------------------------------------ drawing text */
 
@@ -2453,25 +2484,21 @@ static WINAPI DWORD tt_GetCharacterPlacementA(HDC h, LPCSTR s, int n, int max, G
 /* the float widths of ANSI codes: below 0x80 every ANSI code page is ASCII */
 static WINAPI BOOL tt_GetCharWidthFloatA(HDC h, UINT first, UINT last, float *out)
 {
-    if (!out || !a_range_ok(first, last)) return FALSE;
+    UINT cp = font_cp_of(h);
+    if (!out || !a_range_ok(first, last, cp)) return FALSE;
     for (UINT c = first; c <= last; c++) {
-        char b[2]; int k = 0;
-        if (c > 0xFF) b[k++] = (char)(c >> 8);
-        b[k++] = (char)c;
-        std::u16string w = c < 0x80 ? std::u16string(1, (char16_t)c) : acp_to_w(b, k);
-        if (!tt_GetCharWidthFloatW(h, w.empty() ? c : w[0], w.empty() ? c : w[0], out + (c - first))) return FALSE;
+        UINT u = c < 0x80 ? c : cp_char_to_u16(cp, c);
+        if (!tt_GetCharWidthFloatW(h, u, u, out + (c - first))) return FALSE;
     }
     return TRUE;
 }
 static WINAPI BOOL tt_GetCharABCWidthsFloatA(HDC h, UINT first, UINT last, ABCFLOAT_ *out)
 {
-    if (!out || !a_range_ok(first, last)) return FALSE;
+    UINT cp = font_cp_of(h);
+    if (!out || !a_range_ok(first, last, cp)) return FALSE;
     for (UINT c = first; c <= last; c++) {
-        char b[2]; int k = 0;
-        if (c > 0xFF) b[k++] = (char)(c >> 8);
-        b[k++] = (char)c;
-        std::u16string w = c < 0x80 ? std::u16string(1, (char16_t)c) : acp_to_w(b, k);
-        if (!tt_GetCharABCWidthsFloatW(h, w.empty() ? c : w[0], w.empty() ? c : w[0], out + (c - first))) return FALSE;
+        UINT u = c < 0x80 ? c : cp_char_to_u16(cp, c);
+        if (!tt_GetCharABCWidthsFloatW(h, u, u, out + (c - first))) return FALSE;
     }
     return TRUE;
 }
