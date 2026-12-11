@@ -363,3 +363,5 @@ TT_EXPORTS("kernel32", normaliz,
     TT_X(FoldStringW), TT_X(FoldStringA))
 TT_EXPORTS("ntdll", normaliz_nt,
     TT_X(RtlIdnToAscii), TT_X(RtlIdnToUnicode), TT_X(RtlIdnToNameprepUnicode))
+TT_EXPORTS("normaliz", normaliz_dll,
+    TT_X(NormalizeString), TT_X(IsNormalizedString), TT_X(IdnToAscii), TT_X(IdnToUnicode), TT_X(IdnToNameprepUnicode))

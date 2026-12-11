@@ -2264,6 +2264,40 @@ static DWORD WINAPI tt_ClassInstall32(DWORD InstallFunction, void *DeviceInfoSet
     }
 }
 
+/* ---- scarddlg.dll (smart card selection dialogs) ---- */
+
+static WINAPI LONG tt_GetOpenCardNameA(void *ocn)
+{
+    if (!ocn || !tt_mem_readable(ocn, 4)) return SCARD_E_INVALID_PARAMETER_;
+    return SCARD_E_CANCELLED_;
+}
+static WINAPI LONG tt_GetOpenCardNameW(void *ocn)
+{
+    if (!ocn || !tt_mem_readable(ocn, 4)) return SCARD_E_INVALID_PARAMETER_;
+    return SCARD_E_CANCELLED_;
+}
+static WINAPI LONG tt_SCardUIDlgSelectCardA(void *ocn)
+{
+    if (!ocn || !tt_mem_readable(ocn, 4)) return SCARD_E_INVALID_PARAMETER_;
+    return SCARD_E_CANCELLED_;
+}
+static WINAPI LONG tt_SCardUIDlgSelectCardW(void *ocn)
+{
+    if (!ocn || !tt_mem_readable(ocn, 4)) return SCARD_E_INVALID_PARAMETER_;
+    return SCARD_E_CANCELLED_;
+}
+static WINAPI LONG tt_SCardDlgExtendedError(void)
+{
+    return 0;
+}
+
+TT_EXPORTS("scarddlg", scarddlg,
+    TT_X(GetOpenCardNameA),
+    TT_X(GetOpenCardNameW),
+    TT_X(SCardDlgExtendedError),
+    TT_X(SCardUIDlgSelectCardA),
+    TT_X(SCardUIDlgSelectCardW))
+
 TT_EXPORTS("winscard", winscard,
     TT_X(ClassInstall32),
     TT_X(SCardAccessNewReaderEvent),

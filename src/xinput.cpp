@@ -1236,7 +1236,10 @@ TT_EXPORTS("xinput1_3", xinput1_3,
     { "#100", (void *)tt_XInputGetStateEx }, { "#101", (void *)tt_XInputWaitForGuideButton },
     { "#102", (void *)tt_XInputCancelGuideButtonWait }, { "#103", (void *)tt_XInputPowerOffController })
 
+static WINAPI BOOL tt_xinput14_DllMain(HINSTANCE, DWORD, void *) { return TRUE; }
+
 TT_EXPORTS("xinput1_4", xinput1_4,
+    { "DllMain", (void *)tt_xinput14_DllMain },
     TT_X(XInputGetState), TT_X(XInputSetState), TT_X(XInputGetCapabilities), TT_X(XInputEnable),
     TT_X(XInputGetBatteryInformation), TT_X(XInputGetKeystroke), TT_X(XInputGetAudioDeviceIds),
     TT_X(XInputGetStateEx), TT_X(XInputGetCapabilitiesEx),

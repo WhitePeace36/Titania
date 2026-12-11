@@ -2164,6 +2164,57 @@ static WINAPI DWORD tt_NsiSetObjectSecurity(NSI_OBJECT_SECURITY_PARAMS *params)
     return NSI_ERR_SUCCESS;
 }
 
+/* ---- WinNSI RPC client wrappers (winnsi.dll) ---- */
+
+static constexpr uintptr_t WINNSI_LOCAL_HANDLE = 0x4E534901u;
+
+static WINAPI HANDLE tt_NsiConnectToServer(const WCHAR *server)
+{
+    if (server) {
+        size_t len = 0;
+        if (!tt_safe_cwcsnlen(server, 260, &len)) { tt_set_last_error(NSI_ERR_INVALID_PARAM); return nullptr; }
+        if (len > 0) { tt_set_last_error(5 /* ERROR_ACCESS_DENIED */); return nullptr; }
+    }
+    return (HANDLE)WINNSI_LOCAL_HANDLE;
+}
+static WINAPI DWORD tt_NsiDisconnectFromServer(HANDLE h)
+{
+    return (h == (HANDLE)WINNSI_LOCAL_HANDLE) ? (DWORD)NSI_ERR_SUCCESS : (DWORD)6 /* ERROR_INVALID_HANDLE */;
+}
+static bool winnsi_handle_ok(HANDLE h) { return !h || h == (HANDLE)WINNSI_LOCAL_HANDLE; }
+static WINAPI DWORD tt_NsiRpcGetParameterEx(HANDLE h, NSI_GET_PARAM_EX *p)
+{ return winnsi_handle_ok(h) ? tt_NsiGetParameterEx(p) : 6; }
+static WINAPI DWORD tt_NsiRpcGetParameter(HANDLE h, DWORD store, const NPI_MODULEID_ *m, DWORD t,
+    const void *k, DWORD ks, ULONG_PTR pt, void *d, DWORD ds, DWORD off)
+{ return winnsi_handle_ok(h) ? tt_NsiGetParameter(store, m, t, k, ks, pt, d, ds, off) : 6; }
+static WINAPI DWORD tt_NsiRpcGetAllParametersEx(HANDLE h, NSI_GET_ALL_EX *p)
+{ return winnsi_handle_ok(h) ? tt_NsiGetAllParametersEx(p) : 6; }
+static WINAPI DWORD tt_NsiRpcGetAllParameters(HANDLE h, DWORD store, const NPI_MODULEID_ *m, DWORD t,
+    const void *k, DWORD ks, void *rw, DWORD rws, void *dyn, DWORD dyns, void *st, DWORD sts)
+{ return winnsi_handle_ok(h) ? tt_NsiGetAllParameters(store, m, t, k, ks, rw, rws, dyn, dyns, st, sts) : 6; }
+static WINAPI DWORD tt_NsiRpcEnumerateObjectsAllParameters(HANDLE h, DWORD store, DWORD act, const NPI_MODULEID_ *m,
+    DWORD t, void *ks, DWORD ksz, void *rw, DWORD rws, void *dyn, DWORD dyns, void *st, DWORD sts, DWORD *cnt)
+{ return winnsi_handle_ok(h) ? tt_NsiEnumerateObjectsAllParameters(store, act, m, t, ks, ksz, rw, rws, dyn, dyns, st, sts, cnt) : 6; }
+static WINAPI DWORD tt_NsiRpcSetParameterEx(HANDLE h, NSI_SET_PARAM_EX *p)
+{ return winnsi_handle_ok(h) ? tt_NsiSetParameterEx(p) : 6; }
+static WINAPI DWORD tt_NsiRpcSetParameter(HANDLE h, DWORD store, DWORD act, const NPI_MODULEID_ *m, DWORD t,
+    const void *k, DWORD ks, ULONG_PTR pt, const void *d, DWORD ds, DWORD off)
+{ return winnsi_handle_ok(h) ? tt_NsiSetParameter(store, act, m, t, k, ks, pt, d, ds, off) : 6; }
+static WINAPI DWORD tt_NsiRpcSetAllParametersEx(HANDLE h, NSI_SET_ALL_EX *p)
+{ return winnsi_handle_ok(h) ? tt_NsiSetAllParametersEx(p) : 6; }
+static WINAPI DWORD tt_NsiRpcSetAllParameters(HANDLE h, DWORD store, DWORD act, const NPI_MODULEID_ *m, DWORD t,
+    const void *k, DWORD ks, const void *rw, DWORD rws)
+{ return winnsi_handle_ok(h) ? tt_NsiSetAllParameters(store, act, m, t, k, ks, rw, rws) : 6; }
+static WINAPI DWORD tt_NsiRpcRegisterChangeNotificationEx(HANDLE h, NSI_REG_NOTIF_EX *p)
+{ return winnsi_handle_ok(h) ? tt_NsiRegisterChangeNotificationEx(p) : 6; }
+static WINAPI DWORD tt_NsiRpcRegisterChangeNotification(HANDLE h, const NPI_MODULEID_ *m, DWORD t,
+    void *cb, void *ctx, BOOLEAN init, HANDLE *out)
+{ return winnsi_handle_ok(h) ? tt_NsiRegisterChangeNotification(m, t, cb, ctx, init, out) : 6; }
+static WINAPI DWORD tt_NsiRpcDeregisterChangeNotificationEx(HANDLE h, NSI_DEREG_NOTIF_EX *p)
+{ return winnsi_handle_ok(h) ? tt_NsiDeregisterChangeNotificationEx(p) : 6; }
+static WINAPI DWORD tt_NsiRpcDeregisterChangeNotification(HANDLE h, const NPI_MODULEID_ *m, DWORD t, HANDLE nh)
+{ return winnsi_handle_ok(h) ? tt_NsiDeregisterChangeNotification(m, t, nh) : 6; }
+
 TT_EXPORTS("nsi", nsi,
     TT_X(NsiAllocateAndGetPersistentDataWithMaskTable),
     TT_X(NsiAllocateAndGetTable),
@@ -2178,6 +2229,7 @@ TT_EXPORTS("nsi", nsi,
     TT_X(NsiGetAllParameters),
     TT_X(NsiGetAllParametersEx),
     TT_X(NsiGetAllPersistentParametersWithMask),
+    { "NsiGetObjectSecurity", (void *)tt_NsiObjectSecurity },
     TT_X(NsiGetParameter),
     TT_X(NsiGetParameterEx),
     TT_X(NsiObjectSecurity),
@@ -2191,3 +2243,20 @@ TT_EXPORTS("nsi", nsi,
     TT_X(NsiSetObjectSecurity),
     TT_X(NsiSetParameter),
     TT_X(NsiSetParameterEx))
+
+TT_EXPORTS("winnsi", winnsi,
+    TT_X(NsiConnectToServer),
+    TT_X(NsiDisconnectFromServer),
+    TT_X(NsiRpcDeregisterChangeNotification),
+    TT_X(NsiRpcDeregisterChangeNotificationEx),
+    TT_X(NsiRpcEnumerateObjectsAllParameters),
+    TT_X(NsiRpcGetAllParameters),
+    TT_X(NsiRpcGetAllParametersEx),
+    TT_X(NsiRpcGetParameter),
+    TT_X(NsiRpcGetParameterEx),
+    TT_X(NsiRpcRegisterChangeNotification),
+    TT_X(NsiRpcRegisterChangeNotificationEx),
+    TT_X(NsiRpcSetAllParameters),
+    TT_X(NsiRpcSetAllParametersEx),
+    TT_X(NsiRpcSetParameter),
+    TT_X(NsiRpcSetParameterEx))

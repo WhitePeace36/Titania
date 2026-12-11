@@ -2449,6 +2449,157 @@ static WINAPI HRESULT tt_GetApplicationRecoveryCallback(HANDLE process, void **c
     return 0;
 }
 
+static WINAPI BOOL tt_WTSIsChildSessionsEnabled(BOOL *enabled)
+{
+    if (!enabled || !tt_mem_writable(enabled, sizeof(*enabled))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt::ScopedLock l(wts_srv_lock);
+    *enabled = wts_child_sessions_enabled ? TRUE : FALSE;
+    return TRUE;
+}
+static WINAPI BOOL tt_WTSGetChildSessionId(ULONG *sid)
+{
+    if (!sid || !tt_mem_writable(sid, sizeof(*sid))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    bool en = false;
+    { tt::ScopedLock l(wts_srv_lock); en = wts_child_sessions_enabled; }
+    if (!en) { *sid = 0xFFFFFFFFu; tt_set_last_error(1168 /* ERROR_NOT_FOUND */); return FALSE; }
+    *sid = tt_session_id();
+    return TRUE;
+}
+static WINAPI BOOL tt_WTSActiveSessionExists(BOOL *active)
+{
+    if (!active || !tt_mem_writable(active, sizeof(*active))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *active = TRUE;
+    return TRUE;
+}
+static WINAPI BOOL tt_IsInteractiveUserSession(ULONG sid, BOOL *interactive)
+{
+    if (!interactive || !tt_mem_writable(interactive, sizeof(*interactive))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *interactive = (sid == tt_session_id()) ? TRUE : FALSE;
+    return TRUE;
+}
+static WINAPI BOOL tt_QueryActiveSession(ULONG *sid)
+{
+    if (!sid || !tt_mem_writable(sid, sizeof(*sid))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *sid = tt_session_id();
+    return TRUE;
+}
+static WINAPI BOOL tt_QueryUserToken(ULONG sid, HANDLE *tok) { return tt_WTSQueryUserToken(sid, tok); }
+static WINAPI BOOL tt_RegisterUsertokenForNoWinlogon(HANDLE tok)
+{
+    if (!tok) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    tt_set_last_error(ERROR_ACCESS_DENIED);
+    return FALSE;
+}
+static WINAPI BOOL tt_WTSEnumerateListenersW(HANDLE srv, void *res, DWORD res2, void *out, DWORD *count)
+{
+    (void)srv; (void)res; (void)res2; (void)out;
+    if (!count || !tt_mem_writable(count, sizeof(*count))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *count = 0;
+    return TRUE;
+}
+static WINAPI BOOL tt_WTSEnumerateListenersA(HANDLE srv, void *res, DWORD res2, void *out, DWORD *count)
+{ return tt_WTSEnumerateListenersW(srv, res, res2, out, count); }
+static WINAPI BOOL tt_WTSCreateListenerW(HANDLE srv, void *r1, DWORD r2, const WCHAR *name, void *cfg, DWORD fl)
+{
+    (void)srv; (void)r1; (void)r2; (void)fl;
+    if (!name || !cfg) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
+    return FALSE;
+}
+static WINAPI BOOL tt_WTSCreateListenerA(HANDLE srv, void *r1, DWORD r2, const char *name, void *cfg, DWORD fl)
+{
+    (void)srv; (void)r1; (void)r2; (void)fl;
+    if (!name || !cfg) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED);
+    return FALSE;
+}
+static WINAPI BOOL tt_WTSQueryListenerConfigW(HANDLE srv, void *r1, DWORD r2, const WCHAR *name, void *cfg)
+{
+    (void)srv; (void)r1; (void)r2;
+    if (!name || !cfg) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_set_last_error(1168 /* ERROR_NOT_FOUND */);
+    return FALSE;
+}
+static WINAPI BOOL tt_WTSQueryListenerConfigA(HANDLE srv, void *r1, DWORD r2, const char *name, void *cfg)
+{
+    (void)srv; (void)r1; (void)r2;
+    if (!name || !cfg) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_set_last_error(1168 /* ERROR_NOT_FOUND */);
+    return FALSE;
+}
+static WINAPI BOOL tt_WTSGetListenerSecurityW(HANDLE srv, void *r1, DWORD r2, const WCHAR *name, DWORD si, void *sd, DWORD len, DWORD *need)
+{
+    (void)srv; (void)r1; (void)r2; (void)si; (void)sd; (void)len;
+    if (need && tt_mem_writable(need, sizeof(*need))) *need = 0;
+    if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_set_last_error(1168 /* ERROR_NOT_FOUND */);
+    return FALSE;
+}
+static WINAPI BOOL tt_WTSGetListenerSecurityA(HANDLE srv, void *r1, DWORD r2, const char *name, DWORD si, void *sd, DWORD len, DWORD *need)
+{
+    (void)srv; (void)r1; (void)r2; (void)si; (void)sd; (void)len;
+    if (need && tt_mem_writable(need, sizeof(*need))) *need = 0;
+    if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_set_last_error(1168 /* ERROR_NOT_FOUND */);
+    return FALSE;
+}
+static WINAPI BOOL tt_WTSSetListenerSecurityW(HANDLE srv, void *r1, DWORD r2, const WCHAR *name, DWORD si, void *sd)
+{
+    (void)srv; (void)r1; (void)r2; (void)si;
+    if (!name || !sd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_set_last_error(1168 /* ERROR_NOT_FOUND */);
+    return FALSE;
+}
+static WINAPI BOOL tt_WTSSetListenerSecurityA(HANDLE srv, void *r1, DWORD r2, const char *name, DWORD si, void *sd)
+{
+    (void)srv; (void)r1; (void)r2; (void)si;
+    if (!name || !sd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_set_last_error(1168 /* ERROR_NOT_FOUND */);
+    return FALSE;
+}
+static WINAPI HRESULT tt_WTSSetRenderHint(uint64_t *hint_id, HWND owner, DWORD type, DWORD cb, BYTE *data)
+{
+    (void)owner; (void)type; (void)cb; (void)data;
+    if (!hint_id || !tt_mem_writable(hint_id, sizeof(*hint_id))) return (HRESULT)0x80070057u /* E_INVALIDARG */;
+    if (!*hint_id) { static uint64_t next_hint = 1; *hint_id = __atomic_fetch_add(&next_hint, 1, __ATOMIC_RELAXED); }
+    return 0 /* S_OK */;
+}
+static WINAPI HANDLE tt_WTSCloudAuthOpen(const GUID *act)
+{
+    (void)act;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return nullptr;
+}
+static WINAPI void tt_WTSCloudAuthClose(HANDLE h) { (void)h; }
+static WINAPI HRESULT tt_WTSCloudAuthGetServerNonce(HANDLE h, WCHAR **nonce)
+{
+    (void)h;
+    if (nonce && tt_mem_writable(nonce, sizeof(*nonce))) *nonce = nullptr;
+    return (HRESULT)0x80004001u /* E_NOTIMPL */;
+}
+static WINAPI HRESULT tt_WTSCloudAuthConvertAssertionToSerializedUserCredential(
+    HANDLE h, const BYTE *a, ULONG alen, const WCHAR *r, ULONG f, BYTE **out, ULONG *olen)
+{
+    (void)h; (void)a; (void)alen; (void)r; (void)f;
+    if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+    if (olen && tt_mem_writable(olen, sizeof(*olen))) *olen = 0;
+    return (HRESULT)0x80004001u /* E_NOTIMPL */;
+}
+static WINAPI HRESULT tt_WTSCloudAuthDuplicateSerializedUserCredential(
+    const BYTE *in, ULONG inlen, BYTE **out, ULONG *olen)
+{
+    (void)in; (void)inlen;
+    if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+    if (olen && tt_mem_writable(olen, sizeof(*olen))) *olen = 0;
+    return (HRESULT)0x80004001u /* E_NOTIMPL */;
+}
+static WINAPI HRESULT tt_WTSCloudAuthNetworkLogonWithSerializedCredential(
+    HANDLE h, const BYTE *c, ULONG clen, ULONG f, void *out)
+{
+    (void)h; (void)c; (void)clen; (void)f; (void)out;
+    return (HRESULT)0x80004001u /* E_NOTIMPL */;
+}
+
 TT_EXPORTS("kernel32", session,
     TT_X(RegisterApplicationRestart), TT_X(UnregisterApplicationRestart), TT_X(GetApplicationRestartSettings), TT_X(SetHandleCount),
     TT_X(RegisterApplicationRecoveryCallback),
@@ -2481,3 +2632,35 @@ TT_EXPORTS("kernel32", session,
     TT_X(WindowsCreateString), TT_X(WindowsCreateStringReference), TT_X(WindowsDeleteString), TT_X(WindowsDuplicateString),
     TT_X(WindowsGetStringRawBuffer), TT_X(WindowsGetStringLen), TT_X(WindowsIsStringEmpty), TT_X(WindowsCompareStringOrdinal),
     TT_X(WindowsConcatString))   /* RoActivateInstance: src/winrt.cpp */
+
+TT_EXPORTS("wtsapi32", wtsapi32_dll,
+    TT_X(IsInteractiveUserSession), TT_X(QueryActiveSession), TT_X(QueryUserToken), TT_X(RegisterUsertokenForNoWinlogon),
+    TT_X(WTSActiveSessionExists), TT_X(WTSCloseServer),
+    TT_X(WTSCloudAuthClose), TT_X(WTSCloudAuthConvertAssertionToSerializedUserCredential),
+    TT_X(WTSCloudAuthDuplicateSerializedUserCredential), TT_X(WTSCloudAuthGetServerNonce),
+    TT_X(WTSCloudAuthNetworkLogonWithSerializedCredential), TT_X(WTSCloudAuthOpen),
+    TT_X(WTSConnectSessionA), TT_X(WTSConnectSessionW),
+    TT_X(WTSCreateListenerA), TT_X(WTSCreateListenerW),
+    TT_X(WTSDisconnectSession), TT_X(WTSEnableChildSessions),
+    TT_X(WTSEnumerateListenersA), TT_X(WTSEnumerateListenersW),
+    TT_X(WTSEnumerateProcessesA), TT_X(WTSEnumerateProcessesExA), TT_X(WTSEnumerateProcessesExW), TT_X(WTSEnumerateProcessesW),
+    TT_X(WTSEnumerateServersA), TT_X(WTSEnumerateServersW),
+    TT_X(WTSEnumerateSessionsA), TT_X(WTSEnumerateSessionsExA), TT_X(WTSEnumerateSessionsExW), TT_X(WTSEnumerateSessionsW),
+    TT_X(WTSFreeMemory), TT_X(WTSFreeMemoryExA), TT_X(WTSFreeMemoryExW),
+    TT_X(WTSGetChildSessionId), TT_X(WTSGetListenerSecurityA), TT_X(WTSGetListenerSecurityW),
+    TT_X(WTSIsChildSessionsEnabled), TT_X(WTSLogoffSession),
+    TT_X(WTSOpenServerA), TT_X(WTSOpenServerExA), TT_X(WTSOpenServerExW), TT_X(WTSOpenServerW),
+    TT_X(WTSQueryListenerConfigA), TT_X(WTSQueryListenerConfigW),
+    TT_X(WTSQuerySessionInformationA), TT_X(WTSQuerySessionInformationW),
+    TT_X(WTSQueryUserConfigA), TT_X(WTSQueryUserConfigW), TT_X(WTSQueryUserToken),
+    TT_X(WTSRegisterSessionNotification), TT_X(WTSRegisterSessionNotificationEx),
+    TT_X(WTSSendMessageA), TT_X(WTSSendMessageW),
+    TT_X(WTSSetListenerSecurityA), TT_X(WTSSetListenerSecurityW), TT_X(WTSSetRenderHint),
+    TT_X(WTSSetSessionInformationA), TT_X(WTSSetSessionInformationW),
+    TT_X(WTSSetUserConfigA), TT_X(WTSSetUserConfigW),
+    TT_X(WTSShutdownSystem), TT_X(WTSStartRemoteControlSessionA), TT_X(WTSStartRemoteControlSessionW),
+    TT_X(WTSStopRemoteControlSession), TT_X(WTSTerminateProcess),
+    TT_X(WTSUnRegisterSessionNotification), TT_X(WTSUnRegisterSessionNotificationEx),
+    TT_X(WTSVirtualChannelClose), TT_X(WTSVirtualChannelOpen), TT_X(WTSVirtualChannelOpenEx),
+    TT_X(WTSVirtualChannelPurgeInput), TT_X(WTSVirtualChannelPurgeOutput), TT_X(WTSVirtualChannelQuery),
+    TT_X(WTSVirtualChannelRead), TT_X(WTSVirtualChannelWrite), TT_X(WTSWaitSystemEvent))

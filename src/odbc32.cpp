@@ -4289,6 +4289,32 @@ TT_EXPORTS("odbc32", odbc32,
     TT_X(SQLTablesW),
     TT_X(SQLTransact))
 
+static WINAPI BOOL tt_SQLCreateDataSourceEx(HWND hwnd, const char *dsn, const char *drv, WORD flags)
+{
+    (void)drv; (void)flags;
+    return tt_SQLCreateDataSource(hwnd, dsn);
+}
+static WINAPI BOOL tt_SQLCreateDataSourceExW(HWND hwnd, const WCHAR *dsn, const WCHAR *drv, WORD flags)
+{
+    (void)drv; (void)flags;
+    return tt_SQLCreateDataSourceW(hwnd, dsn);
+}
+static WINAPI INT_PTR tt_SelectTransDlg(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    (void)hwnd; (void)msg; (void)wp; (void)lp;
+    return 0;
+}
+static WINAPI BOOL tt_SQLLoadDriverListBox(HWND hDlg, int idListBox)
+{
+    (void)hDlg; (void)idListBox;
+    return FALSE;
+}
+static WINAPI BOOL tt_SQLLoadDataSourcesListBox(HWND hDlg, int idListBox, WORD fRequest)
+{
+    (void)hDlg; (void)idListBox; (void)fRequest;
+    return FALSE;
+}
+
 TT_EXPORTS("odbccp32", odbccp32,
     TT_X(ODBCCPlApplet),
     TT_X(SQLConfigDataSource),
@@ -4296,7 +4322,12 @@ TT_EXPORTS("odbccp32", odbccp32,
     TT_X(SQLConfigDriver),
     TT_X(SQLConfigDriverW),
     TT_X(SQLCreateDataSource),
+    TT_X(SQLCreateDataSourceEx),
+    TT_X(SQLCreateDataSourceExW),
     TT_X(SQLCreateDataSourceW),
+    TT_X(SQLLoadDataSourcesListBox),
+    TT_X(SQLLoadDriverListBox),
+    TT_X(SelectTransDlg),
     TT_X(SQLGetAvailableDrivers),
     TT_X(SQLGetAvailableDriversW),
     TT_X(SQLGetConfigMode),

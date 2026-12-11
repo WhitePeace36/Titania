@@ -748,6 +748,155 @@ static WINAPI HRESULT tt_mshtml_DllGetClassObject(const GUID *rclsid, const GUID
     return tt_p2_mshtml_dll_get_class_object(rclsid, riid, ppv);
 }
 
+/* ---- Additional Win26100 iertutil.dll named exports (33) ---- */
+
+static WINAPI HRESULT tt_iertutil_CreateUriFromMultiByteString(
+    const char *uri, DWORD enc_flags, DWORD cp, DWORD flags, DWORD_PTR res, void **out)
+{
+    (void)enc_flags; (void)cp;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
+    *out = nullptr;
+    if (!uri) return E_INVALIDARG_;
+    std::string raw;
+    if (!read_guest_astr_web(uri, raw)) return E_INVALIDARG_;
+    std::u16string w;
+    if (!acp_to_u16_web(raw, w)) return E_OUTOFMEMORY_;
+    return tt_iertutil_CreateUri((const WCHAR *)w.c_str(), flags, res, out);
+}
+static WINAPI HRESULT tt_iertutil_CreateUriPriv(
+    const WCHAR *uri, const WCHAR *frag, DWORD flags, DWORD ext_flags, DWORD_PTR res, DWORD_PTR res2, void **out)
+{
+    (void)ext_flags; (void)res2;
+    if (frag) return tt_iertutil_CreateUriWithFragment(uri, frag, flags, res, out);
+    return tt_iertutil_CreateUri(uri, flags, res, out);
+}
+static WINAPI HRESULT tt_iertutil_DllGetActivationFactory(void *cls, void **factory)
+{
+    (void)cls;
+    if (!factory || !tt_mem_writable(factory, sizeof(*factory))) return E_POINTER;
+    *factory = nullptr;
+    return (HRESULT)0x80040111u /* CLASS_E_CLASSNOTAVAILABLE */;
+}
+static WINAPI DWORD tt_iertutil_CreateStringHashN(const WCHAR *s, DWORD len)
+{
+    if (!s || !len || !tt_mem_readable(s, (size_t)len * sizeof(WCHAR))) return 0;
+    DWORD h = 2166136261u;
+    for (DWORD i = 0; i < len; i++) { h ^= (DWORD)s[i]; h *= 16777619u; }
+    return h;
+}
+static WINAPI DWORD tt_iertutil_GetPortFromUrlScheme(DWORD scheme)
+{
+    switch (scheme) {
+    case 1 /* URL_SCHEME_FTP */: return 21;
+    case 2 /* URL_SCHEME_HTTP */: return 80;
+    case 11 /* URL_SCHEME_HTTPS */: return 443;
+    default: return 0;
+    }
+}
+static WINAPI BOOL tt_iertutil_IsDWORDProperty(DWORD prop)
+{
+    return (prop >= 15 && prop <= 18) ? TRUE : FALSE; /* Uri_PROPERTY_DWORD_START..END */
+}
+static WINAPI BOOL tt_iertutil_IsStringProperty(DWORD prop)
+{
+    return (prop <= 14) ? TRUE : FALSE; /* Uri_PROPERTY_STRING_START..END */
+}
+static WINAPI BOOL tt_iertutil_IsDriveAndNotIPv6(const WCHAR *s, DWORD len)
+{
+    if (!s || len < 2 || !tt_mem_readable(s, 2 * sizeof(WCHAR))) return FALSE;
+    WCHAR c = s[0];
+    return (((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) && s[1] == ':') ? TRUE : FALSE;
+}
+static WINAPI const WCHAR *tt_iertutil_GetPropertyName(DWORD prop) { (void)prop; return nullptr; }
+static WINAPI HRESULT tt_iertutil_GetPropertyFromName(const WCHAR *name, DWORD *prop)
+{
+    (void)name;
+    if (!prop || !tt_mem_writable(prop, sizeof(*prop))) return E_INVALIDARG_;
+    *prop = 0;
+    return E_INVALIDARG_;
+}
+static WINAPI HRESULT tt_iertutil_GetIUriPriv(void *uri, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
+    *out = nullptr;
+    return uri ? E_NOINTERFACE : E_INVALIDARG_;
+}
+static WINAPI HRESULT tt_iertutil_GetIUriPriv2(void *uri, void **out) { return tt_iertutil_GetIUriPriv(uri, out); }
+static WINAPI HRESULT tt_iertutil_PrivateCoInternetCanonicalizeIUri(void *uri, DWORD flags, void **out)
+{
+    (void)flags;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
+    *out = nullptr;
+    return uri ? E_NOTIMPL : E_INVALIDARG_;
+}
+static WINAPI HRESULT tt_iertutil_UriFromHostAndScheme(DWORD scheme, const WCHAR *host, DWORD hlen, DWORD port, DWORD flags, void **out)
+{
+    (void)scheme; (void)host; (void)hlen; (void)port; (void)flags;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG_;
+    *out = nullptr;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_iertutil_IUriBuilderInternalCreateDomain(void *b, DWORD f, WCHAR **out)
+{
+    (void)b; (void)f;
+    if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_iertutil_IntlPercentEncodeNormalize(const WCHAR *in, DWORD in_len, DWORD flags, WCHAR *out, DWORD *out_len)
+{
+    (void)in; (void)in_len; (void)flags; (void)out;
+    if (out_len && tt_mem_writable(out_len, sizeof(*out_len))) *out_len = 0;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_iertutil_GetIDNSettingsForIE(DWORD *flags)
+{
+    if (!flags || !tt_mem_writable(flags, sizeof(*flags))) return E_INVALIDARG_;
+    *flags = 0;
+    return S_OK;
+}
+static WINAPI void tt_iertutil_ResetIDNLanguageData(void) {}
+static WINAPI HRESULT tt_iertutil_ResetIEExtensibility(void) { return S_OK; }
+static WINAPI HRESULT tt_iertutil_ResetIERegistrySettings(void) { return S_OK; }
+static WINAPI void *tt_iertutil_IEGetFrameUtilExports(void) { return nullptr; }
+static WINAPI void *tt_iertutil_IEGetTabWindowExports(void) { return nullptr; }
+static WINAPI HMODULE tt_iertutil_IEGetProcessModule(void) { return nullptr; }
+static WINAPI HRESULT tt_iertutil_FastMimeLookupKnownType(const WCHAR *mime, DWORD *out)
+{
+    (void)mime;
+    if (out && tt_mem_writable(out, sizeof(*out))) *out = 0;
+    return E_FAIL_;
+}
+static WINAPI HRESULT tt_iertutil_FastMimeGetFileExtension(const WCHAR *mime, WCHAR *ext, DWORD cch)
+{
+    (void)mime;
+    if (ext && cch && tt_mem_writable(ext, sizeof(WCHAR))) ext[0] = 0;
+    return E_FAIL_;
+}
+static int g_iertutil_mime_filter = 0;
+static WINAPI BOOL tt_iertutil_FastMimeGetIsMimeFilterEnabled(void) { return __atomic_load_n(&g_iertutil_mime_filter, __ATOMIC_RELAXED) != 0; }
+static WINAPI void tt_iertutil_FastMimeSetIsMimeFilterEnabled(BOOL en) { __atomic_store_n(&g_iertutil_mime_filter, en ? 1 : 0, __ATOMIC_RELAXED); }
+static WINAPI HRESULT tt_iertutil_ImpersonateUser(HANDLE tok) { return tok ? S_OK : E_INVALIDARG_; }
+static WINAPI HRESULT tt_iertutil_RevertImpersonate(void) { return S_OK; }
+static WINAPI HRESULT tt_iertutil_OutOfProcessExceptionEventCallback(void *ctx, const void *info, BOOL *claim, WCHAR *evt, DWORD *cch)
+{
+    (void)ctx; (void)info; (void)evt; (void)cch;
+    if (claim && tt_mem_writable(claim, sizeof(*claim))) *claim = FALSE;
+    return S_OK;
+}
+static WINAPI HRESULT tt_iertutil_OutOfProcessExceptionEventSignatureCallback(void *ctx, const void *info, DWORD idx, WCHAR *name, DWORD *nlen, WCHAR *val, DWORD *vlen)
+{
+    (void)ctx; (void)info; (void)idx; (void)name; (void)nlen; (void)val; (void)vlen;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_iertutil_OutOfProcessExceptionEventDebuggerLaunchCallback(void *ctx, const void *info, BOOL *launch, WCHAR *cmd, DWORD *cch, BOOL *auto_launch)
+{
+    (void)ctx; (void)info; (void)cmd; (void)cch;
+    if (launch && tt_mem_writable(launch, sizeof(*launch))) *launch = FALSE;
+    if (auto_launch && tt_mem_writable(auto_launch, sizeof(*auto_launch))) *auto_launch = FALSE;
+    return S_OK;
+}
+static WINAPI HRESULT tt_iertutil_RetiredOrdinal(void) { return E_NOTIMPL; }
+
 TT_EXPORTS("iertutil", iertutil,
     { "CreateUri", (void *)tt_iertutil_CreateUri },
     { "CreateUriWithFragment", (void *)tt_iertutil_CreateUriWithFragment },
@@ -755,7 +904,40 @@ TT_EXPORTS("iertutil", iertutil,
     { "PrivateCoInternetCombineIUri", (void *)tt_iertutil_PrivateCoInternetCombineIUri },
     { "PrivateCoInternetParseIUri", (void *)tt_iertutil_PrivateCoInternetParseIUri },
     { "DllCanUnloadNow", (void *)tt_web_DllCanUnloadNow_ok },
-    { "DllGetClassObject", (void *)tt_iertutil_DllGetClassObject })
+    { "DllGetClassObject", (void *)tt_iertutil_DllGetClassObject },
+    { "CreateStringHashN", (void *)tt_iertutil_CreateStringHashN },
+    { "CreateUriFromMultiByteString", (void *)tt_iertutil_CreateUriFromMultiByteString },
+    { "CreateUriPriv", (void *)tt_iertutil_CreateUriPriv },
+    { "DllGetActivationFactory", (void *)tt_iertutil_DllGetActivationFactory },
+    { "FastMimeGetFileExtension", (void *)tt_iertutil_FastMimeGetFileExtension },
+    { "FastMimeGetIsMimeFilterEnabled", (void *)tt_iertutil_FastMimeGetIsMimeFilterEnabled },
+    { "FastMimeLookupKnownType", (void *)tt_iertutil_FastMimeLookupKnownType },
+    { "FastMimeSetIsMimeFilterEnabled", (void *)tt_iertutil_FastMimeSetIsMimeFilterEnabled },
+    { "GetIDNSettingsForIE", (void *)tt_iertutil_GetIDNSettingsForIE },
+    { "GetIUriPriv", (void *)tt_iertutil_GetIUriPriv },
+    { "GetIUriPriv2", (void *)tt_iertutil_GetIUriPriv2 },
+    { "GetPortFromUrlScheme", (void *)tt_iertutil_GetPortFromUrlScheme },
+    { "GetPropertyFromName", (void *)tt_iertutil_GetPropertyFromName },
+    { "GetPropertyName", (void *)tt_iertutil_GetPropertyName },
+    { "IEGetFrameUtilExports", (void *)tt_iertutil_IEGetFrameUtilExports },
+    { "IEGetProcessModule", (void *)tt_iertutil_IEGetProcessModule },
+    { "IEGetTabWindowExports", (void *)tt_iertutil_IEGetTabWindowExports },
+    { "IUriBuilderInternalCreateDomain", (void *)tt_iertutil_IUriBuilderInternalCreateDomain },
+    { "ImpersonateUser", (void *)tt_iertutil_ImpersonateUser },
+    { "IntlPercentEncodeNormalize", (void *)tt_iertutil_IntlPercentEncodeNormalize },
+    { "IsDWORDProperty", (void *)tt_iertutil_IsDWORDProperty },
+    { "IsDriveAndNotIPv6", (void *)tt_iertutil_IsDriveAndNotIPv6 },
+    { "IsStringProperty", (void *)tt_iertutil_IsStringProperty },
+    { "OutOfProcessExceptionEventCallback", (void *)tt_iertutil_OutOfProcessExceptionEventCallback },
+    { "OutOfProcessExceptionEventDebuggerLaunchCallback", (void *)tt_iertutil_OutOfProcessExceptionEventDebuggerLaunchCallback },
+    { "OutOfProcessExceptionEventSignatureCallback", (void *)tt_iertutil_OutOfProcessExceptionEventSignatureCallback },
+    { "PrivateCoInternetCanonicalizeIUri", (void *)tt_iertutil_PrivateCoInternetCanonicalizeIUri },
+    { "ResetIDNLanguageData", (void *)tt_iertutil_ResetIDNLanguageData },
+    { "ResetIEExtensibility", (void *)tt_iertutil_ResetIEExtensibility },
+    { "ResetIERegistrySettings", (void *)tt_iertutil_ResetIERegistrySettings },
+    { "RetiredOrdinal", (void *)tt_iertutil_RetiredOrdinal },
+    { "RevertImpersonate", (void *)tt_iertutil_RevertImpersonate },
+    { "UriFromHostAndScheme", (void *)tt_iertutil_UriFromHostAndScheme })
 
 /* ================================================================== ieframe.dll exports (4) */
 

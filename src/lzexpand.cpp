@@ -408,6 +408,33 @@ static WINAPI int tt_GetExpandedNameW(const WCHAR *in, WCHAR *out)
     if (r > 0) api<m2w_t>("MultiByteToWideChar")(0, 0, o.c_str(), -1, out, n + 1);
     return r;
 }
+static WINAPI int tt_LZCreateFileW(const WCHAR *name, DWORD access, DWORD share, DWORD disp, WCHAR *out_name)
+{
+    if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return LZERROR_BADINHANDLE; }
+    if (out_name && !tt_mem_writable(out_name, 260 * sizeof(WCHAR))) return LZERROR_BADVALUE;
+    typedef HANDLE (WINAPI *cfw_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+    typedef BOOL (WINAPI *ch_t)(HANDLE);
+    HANDLE h = api<cfw_t>("CreateFileW")(name, access, share, nullptr, disp, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+    if (h == (HANDLE)(LONG_PTR)-1) return LZERROR_BADINHANDLE;
+    int fd = (int)(INT_PTR)h;
+    int lz = tt_LZInit(fd);
+    if (lz < 0) { api<ch_t>("CloseHandle")(h); return lz; }
+    if (out_name) {
+        size_t len = 0;
+        if (tt_safe_cwcsnlen(name, 259, &len)) {
+            memcpy(out_name, name, len * sizeof(WCHAR));
+            out_name[len] = 0;
+        } else out_name[0] = 0;
+    }
+    return lz;
+}
+static WINAPI void tt_LZCloseFile(int h)
+{
+    tt_LZClose(h);
+}
 TT_EXPORTS("kernel32", lzexpand, TT_X(OpenFile), TT_X(LZStart), TT_X(LZDone), TT_X(LZInit), TT_X(LZClose), TT_X(LZRead),
     TT_X(LZSeek), TT_X(LZCopy), { "CopyLZFile", (void *)tt_LZCopy }, TT_X(LZOpenFileA), TT_X(LZOpenFileW),
+    TT_X(GetExpandedNameA), TT_X(GetExpandedNameW))
+TT_EXPORTS("lz32", lz32_dll, TT_X(LZStart), TT_X(LZDone), TT_X(LZInit), TT_X(LZClose), TT_X(LZCloseFile), TT_X(LZCreateFileW),
+    TT_X(LZRead), TT_X(LZSeek), TT_X(LZCopy), { "CopyLZFile", (void *)tt_LZCopy }, TT_X(LZOpenFileA), TT_X(LZOpenFileW),
     TT_X(GetExpandedNameA), TT_X(GetExpandedNameW))

@@ -2798,9 +2798,17 @@ TT_EXPORTS("advapi32", capi_sysfn,
     TT_X(SystemFunction030), { "SystemFunction031", (void *)tt_SystemFunction030 },
     TT_X(SystemFunction032), { "SystemFunction033", (void *)tt_SystemFunction032 },
     { "SystemFunction035", (void *)tt_CheckSignatureInFile })
+static WINAPI BOOLEAN tt_cryptbase_SystemFunction036(void *buf, ULONG n)
+{
+    if (n && (!buf || !tt_mem_writable(buf, n))) return FALSE;
+    typedef BOOLEAN (WINAPI *fn_t)(void *, ULONG);
+    auto fn = (fn_t)tt_builtin_lookup("kernel32", "SystemFunction036");
+    return fn ? fn(buf, n) : FALSE;
+}
 TT_EXPORTS("cryptbase", cryptbase_fns,
     TT_X(SystemFunction001), TT_X(SystemFunction002), TT_X(SystemFunction003),
     TT_X(SystemFunction004), TT_X(SystemFunction005),
+    { "SystemFunction036", (void *)tt_cryptbase_SystemFunction036 },
     TT_X(SystemFunction040), TT_X(SystemFunction041))
 TT_EXPORTS("cryptsp", cryptsp_sig, TT_X(CheckSignatureInFile))
 TT_EXPORTS("crypt32", crypt32_capi, { "CryptAcquireContextU", (void *)tt_CryptAcquireContextW })

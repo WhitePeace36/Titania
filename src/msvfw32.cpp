@@ -3276,6 +3276,12 @@ static WINAPI LRESULT tt_ICMThunk(DWORD arg1, DWORD arg2, DWORD arg3, DWORD arg4
     return ICERR_UNSUPPORTED_;
 }
 
+static WINAPI LRESULT tt_ICMThunk32(DWORD a1, DWORD a2, DWORD a3, DWORD a4, DWORD a5)
+{
+    (void)a5;
+    return tt_ICMThunk(a1, a2, a3, a4);
+}
+
 /* ------------------------------------------------------------------ Preview File Dialogs */
 
 static WINAPI BOOL tt_GetOpenFileNamePreviewA(void *lpofn)
@@ -3410,6 +3416,7 @@ TT_EXPORTS("msvfw32", msvfw32,
     TT_X(ICInstall),
     TT_X(ICLocate),
     TT_X(ICMThunk),
+    TT_X(ICMThunk32),
     TT_X(ICOpen),
     TT_X(ICOpenFunction),
     TT_X(ICRemove),
