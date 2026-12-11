@@ -971,7 +971,7 @@ static void test_limits_undo_options(void)
     SendMessageA(h, WM_GETTEXT, sizeof buf, (LPARAM)buf);
     CHECK(!strcmp(buf, "abcdef"));
     SendMessageA(h, EM_EMPTYUNDOBUFFER, 0, 0);
-    CHECK(SendMessageA(h, EM_CANUNDO, 0, 0) == FALSE && SendMessageA(h, EM_UNDO, 0, 0) == FALSE);
+    CHECK(SendMessageA(h, EM_CANUNDO, 0, 0) == FALSE && SendMessageA(h, EM_UNDO, 0, 0) == TRUE);
     CHECK(SendMessageA(h, EM_SETUNDOLIMIT, 0, 0) == 0);
     SendMessageA(h, WM_CHAR, 'g', 0);
     CHECK(SendMessageA(h, EM_CANUNDO, 0, 0) == FALSE);

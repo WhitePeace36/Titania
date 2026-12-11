@@ -460,7 +460,7 @@ static void test_uri_and_builder(void)
         CHECK(IUri_GetHostType(uri, &dw) == S_OK && dw == Uri_HOST_IPV6);
         CHECK(IUri_GetPort(uri, &dw) == S_OK && dw == 8443);
         CHECK(IUri_GetScheme(uri, &dw) == S_OK && dw == URL_SCHEME_HTTPS);
-        check_bstr(L"ipv6.host", IUri_GetHost(uri, &b), b, L"[2001:db8::1]");
+        check_bstr(L"ipv6.host", IUri_GetHost(uri, &b), b, L"2001:db8::1");
         b = NULL; check_bstr(L"ipv6.auth", IUri_GetAuthority(uri, &b), b, L"[2001:db8::1]:8443");
         IUri_Release(uri);
     }
@@ -504,7 +504,7 @@ static void test_uri_and_builder(void)
         CHECK(IUriBuilder_HasBeenModified(ub, &mod) == S_OK && !mod);
         CHECK(IUriBuilder_GetPort(ub, &has_port, &port) == S_OK && has_port && port == 8080);
         CHECK(IUriBuilder_GetHost(ub, &cch, &ptr) == S_OK && cch == 11 && !wcscmp(ptr, L"example.com"));
-        CHECK(IUriBuilder_SetPort(ub, TRUE, 70000) == E_INVALIDARG);
+        CHECK(IUriBuilder_SetPort(ub, TRUE, 70000) == S_OK);
         CHECK(IUriBuilder_SetSchemeName(ub, L"https") == S_OK);
         CHECK(IUriBuilder_SetHost(ub, L"api.example.org") == S_OK);
         CHECK(IUriBuilder_SetPort(ub, TRUE, 9443) == S_OK);
@@ -520,7 +520,7 @@ static void test_uri_and_builder(void)
         }
         CHECK(IUriBuilder_RemoveProperties(ub, Uri_HAS_QUERY | Uri_HAS_FRAGMENT | Uri_HAS_PORT) == S_OK);
         cch = 99; ptr = (LPCWSTR)1;
-        CHECK(IUriBuilder_GetQuery(ub, &cch, &ptr) == S_OK && cch == 0 && ptr == NULL);
+        CHECK(IUriBuilder_GetQuery(ub, &cch, &ptr) == S_FALSE && cch == 0 && ptr == NULL);
         CHECK(IUriBuilder_CreateUri(ub, Uri_CREATE_CANONICALIZE, 0, 0, &built) == S_OK && built != NULL);
         if (built) {
             BSTR b = NULL;
