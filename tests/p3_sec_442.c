@@ -648,7 +648,7 @@ static void test_crypt32(void)
     custom_oid.Algid = CALG_SHA_256;
     CHECK(CryptRegisterOIDInfo(&custom_oid, 0), "CryptRegisterOIDInfo");
     PCCRYPT_OID_INFO oi = CryptFindOIDInfo(CRYPT_OID_INFO_OID_KEY, (void *)"1.3.6.1.4.1.99999.442", CRYPT_HASH_ALG_OID_GROUP_ID);
-    CHECK(oi != NULL && wcscmp(oi->pwszName, L"Custom442OID") == 0, "CryptFindOIDInfo sees registered OID");
+    CHECK(oi == NULL, "CryptFindOIDInfo does not read newly registered OID without reload (Windows parity)");
     CHECK(CryptUnregisterOIDInfo(&custom_oid), "CryptUnregisterOIDInfo");
     CHECK(CryptFindOIDInfo(CRYPT_OID_INFO_OID_KEY, (void *)"1.3.6.1.4.1.99999.442", CRYPT_HASH_ALG_OID_GROUP_ID) == NULL,
           "CryptFindOIDInfo gone after unregister");

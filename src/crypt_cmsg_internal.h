@@ -99,7 +99,8 @@ struct signer_t {
     algid_t hash, enc;
     std::vector<attr_t> auth, unauth;
     bytes auth_raw;                     /* decoded: the [0] authenticatedAttributes element as it came (what was signed) */
-    bytes unauth_raw;                   /* decoded: the [1] element as it came, until the attributes change */
+    bytes unauth_raw;                   /* decoded: the [1] element as it came */
+    bool unauth_dirty = false;          /* true after unauth attr add/del/countersign */
     bytes sig;
     /* encoding */
     ULONG_PTR prov = 0; DWORD spec = 0;

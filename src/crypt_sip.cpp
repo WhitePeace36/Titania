@@ -533,13 +533,22 @@ static WINAPI BOOL tt_CryptSIPLoad(const GUID_ *pgSubject, DWORD dwFlags, SIP_DI
         d.hSIP = mod ? mod : (HANDLE)(uintptr_t)0x53495001;
     } else if (is_builtin_sip(*pgSubject)) {
         typedef HANDLE (WINAPI *getmod_t)(const WCHAR *);
-        HANDLE wt = ((getmod_t)tt_builtin_lookup("kernel32", "GetModuleHandleW"))((const WCHAR *)u"wintrust.dll");
+        typedef void *(WINAPI *gpa_t)(HANDLE, const char *);
+        auto getmod = (getmod_t)tt_builtin_lookup("kernel32", "GetModuleHandleW");
+        auto gpa = (gpa_t)tt_builtin_lookup("kernel32", "GetProcAddress");
+        HANDLE wt = getmod ? getmod((const WCHAR *)u"wintrust.dll") : nullptr;
+        HANDLE c32 = getmod ? getmod((const WCHAR *)u"crypt32.dll") : nullptr;
         d.hSIP = wt ? wt : (HANDLE)(uintptr_t)0x53495002;
-        d.pfGet = tt_CryptSIPGetSignedDataMsg;
-        d.pfPut = tt_CryptSIPPutSignedDataMsg;
-        d.pfCreate = tt_CryptSIPCreateIndirectData;
-        d.pfVerify = tt_CryptSIPVerifyIndirectData;
-        d.pfRemove = tt_CryptSIPRemoveSignedDataMsg;
+        auto p_get = (c32 && gpa) ? (decltype(d.pfGet))gpa(c32, "CryptSIPGetSignedDataMsg") : nullptr;
+        auto p_put = (c32 && gpa) ? (decltype(d.pfPut))gpa(c32, "CryptSIPPutSignedDataMsg") : nullptr;
+        auto p_cre = (c32 && gpa) ? (decltype(d.pfCreate))gpa(c32, "CryptSIPCreateIndirectData") : nullptr;
+        auto p_ver = (c32 && gpa) ? (decltype(d.pfVerify))gpa(c32, "CryptSIPVerifyIndirectData") : nullptr;
+        auto p_rem = (c32 && gpa) ? (decltype(d.pfRemove))gpa(c32, "CryptSIPRemoveSignedDataMsg") : nullptr;
+        d.pfGet = p_get ? p_get : tt_CryptSIPGetSignedDataMsg;
+        d.pfPut = p_put ? p_put : tt_CryptSIPPutSignedDataMsg;
+        d.pfCreate = p_cre ? p_cre : tt_CryptSIPCreateIndirectData;
+        d.pfVerify = p_ver ? p_ver : tt_CryptSIPVerifyIndirectData;
+        d.pfRemove = p_rem ? p_rem : tt_CryptSIPRemoveSignedDataMsg;
     } else {
         return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }

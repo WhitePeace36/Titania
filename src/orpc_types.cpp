@@ -840,7 +840,7 @@ Iface *from_proxy_dll(const GUID &iid, const GUID &psclsid)
 namespace {
 struct Tlb {
     std::vector<uint8_t> d;
-    int32_t ntypes = 0, ti_off = 0, guid_off = 0, td_off = 0, td_len = 0, ad_off = 0, ad_len = 0, imp_off = 0, impfile_off = 0;
+    int32_t ntypes = 0, ti_off = 0, ref_off = 0, ref_len = 0, guid_off = 0, td_off = 0, td_len = 0, ad_off = 0, ad_len = 0, imp_off = 0, impfile_off = 0;
     int syskind = 1;
     std::unordered_map<int32_t, const Type *> memo;
     bool ok(size_t off, size_t n) const { return off <= d.size() && n <= d.size() - off; }
@@ -859,6 +859,8 @@ bool tlb_parse(Tlb &t)
     t.ti_off = t.i32(seg);              /* pTypeInfoTab */
     t.imp_off = t.i32(seg + 16);        /* pImpInfo */
     t.impfile_off = t.i32(seg + 2 * 16);   /* pImpFiles */
+    t.ref_off = t.i32(seg + 3 * 16);       /* pRefTab */
+    t.ref_len = t.i32(seg + 3 * 16 + 4);
     t.guid_off = t.i32(seg + 5 * 16);   /* pGuidTab */
     t.td_off = t.i32(seg + 9 * 16);     /* pTypdescTab */
     t.td_len = t.i32(seg + 9 * 16 + 4);
@@ -920,8 +922,8 @@ const Type *tlb_href(Tlb &t, int32_t href, bool byptr, int depth, bool is_param 
     if (href & 1) {   /* imported */
         int kind = tlb_import_kind(t, href);
         if (kind == 0) return &T_I4;                                           /* TKIND_ENUM */
-        if (kind == 3 || kind == 4) {                                          /* interfaces: by pointer only */
-            if (!byptr) return nullptr;
+        if (kind == 3 || kind == 4) {                                          /* interfaces */
+            if (!byptr && !is_param) return nullptr;
             int32_t flags = t.i32((size_t)t.imp_off + (size_t)(href & ~3));
             GUID *g = new GUID;
             if ((flags & 0x10000) && t.guid(t.i32((size_t)t.imp_off + (href & ~3) + 8), g)) return iface(g);
@@ -939,10 +941,30 @@ const Type *tlb_href(Tlb &t, int32_t href, bool byptr, int depth, bool is_param 
     int kind = t.i32(ti) & 0xF;
     switch (kind) {
     case 3: case 4: {                                                   /* TKIND_INTERFACE, TKIND_DISPATCH */
-        if (!byptr) return nullptr;
+        if (!byptr && !is_param) return nullptr;
         GUID *g = new GUID;
         t.guid(t.i32(ti + 0x2c), g);
         return iface(g);
+    }
+    case 5: {                                                           /* TKIND_COCLASS: default non-source interface */
+        if (!byptr && !is_param) return nullptr;
+        WORD nimpl = t.u16(ti + 0x4c);
+        int32_t r = t.i32(ti + 0x54);
+        int32_t def_href = -1, first_href = -1;
+        for (int i = 0; i < nimpl && r != -1; i++) {
+            if (t.ref_off < 0 || t.ref_len < 0 || r < 0 || (r % 4) ||
+                (uint64_t)r + 16 > (uint64_t)t.ref_len || !t.ok((size_t)t.ref_off + (size_t)r, 16))
+                return nullptr;
+            size_t at = (size_t)t.ref_off + (size_t)r;
+            int32_t hr = t.i32(at), fl = t.i32(at + 4);
+            if (!(fl & 2 /* IMPLTYPEFLAG_FSOURCE */)) {
+                if (first_href == -1) first_href = hr;
+                if (fl & 1 /* IMPLTYPEFLAG_FDEFAULT */) { def_href = hr; break; }
+            }
+            r = t.i32(at + 12);
+        }
+        int32_t target = def_href != -1 ? def_href : first_href;
+        return target != -1 ? tlb_href(t, target, true, depth + 1, false) : iface(&IID_IUnknown);
     }
     case 0: return &T_I4;                                              /* TKIND_ENUM */
     case 6: return tlb_type(t, t.i32(ti + 0x54), byptr, depth + 1, is_param);    /* TKIND_ALIAS: datatype1 */
@@ -1082,11 +1104,13 @@ uint32_t tlb_arg_size(Tlb &t, int32_t td, int depth)
         if (href & 1) {
             int kind = tlb_import_kind(t, href);
             if (kind == 0) return 4;
+            if (kind == 3 || kind == 4 || kind == 5) return PTR;
             Tlb lib; int idx = -1;
-            if (kind == 3 || kind == 4 || !tlb_import(t, href, lib, &idx)) return 0;
+            if (!tlb_import(t, href, lib, &idx)) return 0;
             size_t ti = lib.ti_off + (size_t)idx * 0x64;
             int k = lib.i32(ti) & 0xF;
             if (k == 6) return tlb_arg_size(lib, lib.i32(ti + 0x54), depth + 1);
+            if (k == 3 || k == 4 || k == 5) return PTR;
             return k == 0 ? 4 : (k == 1 || k == 7) ? (uint32_t)lib.i32(ti + 0x50) : 0;
         }
         int idx = href / 0x64;
@@ -1095,6 +1119,7 @@ uint32_t tlb_arg_size(Tlb &t, int32_t td, int depth)
         int k = t.i32(ti) & 0xF;
         if (k == 6) return tlb_arg_size(t, t.i32(ti + 0x54), depth + 1);   /* alias */
         if (k == 0) return 4;                                               /* enum */
+        if (k == 3 || k == 4 || k == 5) return PTR;                         /* interface, dispatch, coclass */
         if (k == 1 || k == 7) { uint32_t n = (uint32_t)t.i32(ti + 0x50); return n <= 0xFFFF ? n : 0; }   /* record, union */
         return 0;
     }

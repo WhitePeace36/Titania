@@ -3081,6 +3081,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     std::vector<std::pair<HREFTYPE, INT>> impls;
     std::vector<std::pair<GUID, VARIANT>> custdata;
     int32_t next_auto_memid = 0;
+    int32_t next_auto_var_memid = 0;
 
     CreateTypeInfo2Impl() : ti_view(this) { alias_td.vt = VT_I4; }
 
@@ -3159,7 +3160,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
         tt::ScopedLock l(lock);
         if (index > funcs.size()) return (HRESULT)0x8002802B; /* TYPE_E_ELEMENTNOTFOUND */
         if (funcs.size() >= 0xFFFFu) return E_OUTOFMEMORY;
-        if (f.memid == -1) f.memid = 0x60010000 + next_auto_memid++;
+        if (f.memid == -1) f.memid = 0x60000000 + next_auto_memid++;
         if (index == funcs.size()) funcs.push_back(std::move(f));
         else funcs.insert(funcs.begin() + index, std::move(f));
         return S_OK;
@@ -3205,6 +3206,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
             tt_VariantClear(&v.value);
             return E_OUTOFMEMORY;
         }
+        if (v.memid == -1) v.memid = 0x40000000 + next_auto_var_memid++;
         if (index >= vars.size()) vars.push_back(std::move(v));
         else vars.insert(vars.begin() + index, std::move(v));
         return S_OK;
@@ -3238,7 +3240,7 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     {
         if (!szName) return E_INVALIDARG;
         tt::ScopedLock l(lock);
-        if (index >= vars.size()) return E_INVALIDARG;
+        if (index >= vars.size()) return (HRESULT)0x8002802B; /* TYPE_E_ELEMENTNOTFOUND */
         vars[index].name = szName;
         return S_OK;
     }
@@ -3259,16 +3261,18 @@ struct CreateTypeInfo2Impl final : ICreateTypeInfo2_ {
     }
     HRESULT WINAPI SetFuncDocString(UINT index, WCHAR *s) override
     {
+        if (!s) return E_INVALIDARG;
         tt::ScopedLock l(lock);
         if (index >= funcs.size()) return (HRESULT)0x8002802B;
-        funcs[index].doc = s ? s : std::basic_string<WCHAR>();
+        funcs[index].doc = s;
         return S_OK;
     }
     HRESULT WINAPI SetVarDocString(UINT index, WCHAR *s) override
     {
+        if (!s) return E_INVALIDARG;
         tt::ScopedLock l(lock);
         if (index >= vars.size()) return (HRESULT)0x8002802B;
-        vars[index].doc = s ? s : std::basic_string<WCHAR>();
+        vars[index].doc = s;
         return S_OK;
     }
     HRESULT WINAPI SetFuncHelpContext(UINT index, DWORD h) override

@@ -1385,16 +1385,20 @@ template <class I> struct TextImpl : CharDataImpl<I> {
     using CharDataImpl<I>::CharDataImpl;
     HRESULT WINAPI splitText(LONG off, IXMLDOMText **out) override
     {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        if (off < 0) return E_INVALIDARG;
+        *out = nullptr;
         LOCK;
         std::u16string s = this->data16();
-        if (off < 0 || (size_t)off > s.size()) return E_INVALIDARG;
+        if ((size_t)off > s.size()) return E_INVALIDARG;
+        if ((size_t)off == s.size()) return S_FALSE;
         std::u16string tail = s.substr((size_t)off);
         this->set16(s.substr(0, (size_t)off));
         BSTR b = tt_SysAllocStringLen((const WCHAR *)tail.data(), (UINT)tail.size());
         xmlNodePtr n = this->node->type == XML_CDATA_SECTION_NODE ? xmlNewCDataBlock(this->node->doc, X(utf8(b)), (int)utf8(b).size()) : xmlNewDocText(this->node->doc, X(utf8(b)));
         tt_SysFreeString(b);
         if (this->node->parent) link_after(this->node, n); else this->track_detached(n);
-        if (out) *out = (IXMLDOMText *)wrap(n, this->doc);
+        *out = (IXMLDOMText *)wrap(n, this->doc);
         return S_OK;
     }
 };

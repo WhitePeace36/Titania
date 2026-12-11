@@ -285,7 +285,7 @@ bytes signer_der(const signer_t &s)
     else if (!s.auth.empty()) append(v, attrs_der(s.auth, 0xA0));
     append(v, algid_der(s.enc));
     der_put(v, 0x04, s.sig);
-    if (!s.unauth_raw.empty()) append(v, s.unauth_raw);   /* as received (order and encoding) */
+    if (!s.unauth_dirty && !s.unauth_raw.empty()) append(v, s.unauth_raw);   /* as received (order and encoding) */
     else if (!s.unauth.empty()) append(v, attrs_der(s.unauth, 0xA1));
     return der_wrap(0x30, v);
 }

@@ -609,6 +609,8 @@ static WINAPI BOOL tt_CryptImportPublicKeyInfoEx(ULONG_PTR prov, DWORD enc, cons
     if (!spki || !key) return fail(E_INVALIDARG_);
     if ((enc & 0xFFFF) != 1) return fail(ERROR_FILE_NOT_FOUND);
     if (!spki->Algorithm.pszObjId) return fail(ERROR_FILE_NOT_FOUND);
+    if (spki->PublicKey.cbData && spki->PublicKey.pbData && tt_mem_readable(spki->PublicKey.pbData, 1) && spki->PublicKey.pbData[0] != 0x30)
+        return fail(0x8009310Bu /* CRYPT_E_ASN1_BADTAG */);
     DWORD err, size = 0;
     BYTE *blob = (BYTE *)decode_alloc(x509_type(19), spki->PublicKey.pbData, spki->PublicKey.cbData, &err, &size);
     if (!blob) return fail(err);

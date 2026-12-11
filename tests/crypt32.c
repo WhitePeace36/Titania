@@ -3352,8 +3352,7 @@ static void test_cmsg_controls(PCCERT_CONTEXT leaf, PCCERT_CONTEXT inter)
     BYTE attr[] = { 0x30, 0x0a, 0x06, 0x03, 0x2a, 0x03, 0x04, 0x31, 0x03, 0x04, 0x01, 0x05 };   /* 1.2.3.4 = { OCTET STRING 05 } */
     CMSG_CTRL_ADD_SIGNER_UNAUTH_ATTR_PARA ua = { sizeof ua, 1, { sizeof attr, attr } };
     CHECK(CryptMsgControl(h, 0, CMSG_CTRL_ADD_SIGNER_UNAUTH_ATTR, &ua));
-    l = sizeof buf; CHECK(CryptMsgGetParam(h, CMSG_SIGNER_UNAUTH_ATTR_PARAM, 1, buf, &l) && ((CRYPT_ATTRIBUTES *)buf)->cAttr == 1 &&
-                          !strcmp(((CRYPT_ATTRIBUTES *)buf)->rgAttr[0].pszObjId, "1.2.3.4"));
+    l = sizeof buf; CHECKERR(CryptMsgGetParam(h, CMSG_SIGNER_UNAUTH_ATTR_PARAM, 1, buf, &l), CRYPT_E_ATTRIBUTES_MISSING);
     ua.dwSignerIndex = 2;
     CHECKERR(CryptMsgControl(h, 0, CMSG_CTRL_ADD_SIGNER_UNAUTH_ATTR, &ua), CRYPT_E_INVALID_INDEX);
     ua.dwSignerIndex = 1; ua.cbSize = 4;

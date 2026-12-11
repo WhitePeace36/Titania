@@ -322,6 +322,7 @@ struct IInternetProtocolRoot_um : tt::IUnknown {
 
 struct IInternetProtocol_um : IInternetProtocolRoot_um {
     virtual HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) = 0;
+    virtual HRESULT WINAPI Seek(int64_t dlibMove, DWORD dwOrigin, uint64_t *plibNewPosition) = 0;
     virtual HRESULT WINAPI LockRequest(DWORD dwOptions) = 0;
     virtual HRESULT WINAPI UnlockRequest() = 0;
 };
@@ -3363,7 +3364,7 @@ public:
         old_in.reset(); old_agg.reset(); old_s.reset(); old_bi.reset();
 
         std::u16string clsid_str = format_guid_u16(clsid);
-        pOIProtSink->ReportProgress(21 /* BINDSTATUS_PROTOCOLCLASSID */, (const WCHAR *)clsid_str.c_str());
+        pOIProtSink->ReportProgress(20 /* BINDSTATUS_PROTOCOLCLASSID */, (const WCHAR *)clsid_str.c_str());
 
         if (pr != 0) {
             IInternetPriority_um *ip = nullptr;
@@ -3399,7 +3400,17 @@ public:
     }
     HRESULT WINAPI Suspend() override { auto in = get_inner(); return in ? in->Suspend() : E_NOTIMPL; }
     HRESULT WINAPI Resume() override { auto in = get_inner(); return in ? in->Resume() : E_NOTIMPL; }
-    HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override { auto in = get_inner(); return in ? in->Read(pv, cb, pcbRead) : S_FALSE; }
+    HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
+    {
+        if (pcbRead && tt_mem_writable(pcbRead, sizeof(ULONG))) *pcbRead = 0;
+        auto in = get_inner();
+        return in ? in->Read(pv, cb, pcbRead) : S_FALSE;
+    }
+    HRESULT WINAPI Seek(int64_t dlibMove, DWORD dwOrigin, uint64_t *plibNewPosition) override
+    {
+        auto in = get_inner();
+        return in ? in->Seek(dlibMove, dwOrigin, plibNewPosition) : E_NOTIMPL;
+    }
     HRESULT WINAPI LockRequest(DWORD opt) override { auto in = get_inner(); return in ? in->LockRequest(opt) : S_OK; }
     HRESULT WINAPI UnlockRequest() override { auto in = get_inner(); return in ? in->UnlockRequest() : S_OK; }
 };

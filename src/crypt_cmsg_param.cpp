@@ -281,7 +281,9 @@ BOOL decode_get_param(msg_t *m, DWORD type, DWORD index, void *buf, DWORD *len)
             case P_SIGNER_CERT_ID: return cert_id_out(s.id_choice, s.issuer, s.serial, s.keyid, buf, len);
             case P_SIGNER_HASH_ALG: return algid_out(s.hash, false, buf, len);
             case P_SIGNER_AUTH: return attrs_out(s.auth, buf, len, s.auth_raw);
-            case P_SIGNER_UNAUTH: return attrs_out(s.unauth, buf, len, s.unauth_raw);
+            case P_SIGNER_UNAUTH:
+                if (s.unauth_raw.empty()) { if (len) *len = 0; return fail(E_ATTRIBUTES_MISSING); }
+                return attrs_out(s.unauth, buf, len, s.unauth_raw);
             case P_ENCRYPTED_DIGEST: return put_bytes(s.sig.data(), s.sig.size(), buf, len);
             case P_COMPUTED_HASH: {
                 const bytes *d = signer_digest(m, index);
@@ -591,7 +593,7 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         std::vector<attr_t> at;
         if (!read_attrs(w, at, &err)) return fail(err);
         m->signers[a->dwSignerIndex].unauth.push_back(at[0]);
-        m->signers[a->dwSignerIndex].unauth_raw.clear();
+        m->signers[a->dwSignerIndex].unauth_dirty = true;
         m->modified = true;
         return TRUE;
     }
@@ -603,7 +605,8 @@ static WINAPI BOOL tt_CryptMsgControl(void *h, DWORD flags, DWORD ctrl, const vo
         auto &u = m->signers[a->dwSignerIndex].unauth;
         if (a->dwUnauthAttrIndex >= u.size()) return fail(E_INVALID_INDEX);
         u.erase(u.begin() + a->dwUnauthAttrIndex); m->modified = true;
-        m->signers[a->dwSignerIndex].unauth_raw.clear();
+        m->signers[a->dwSignerIndex].unauth_dirty = true;
+        m->signers[a->dwSignerIndex].unauth_raw = u.empty() ? bytes() : attrs_der(u, 0xA1);
         return TRUE;
     }
     case 20: {  /* CMSG_CTRL_ADD_CMS_SIGNER_INFO: a CMSG_CMS_SIGNER_INFO as is */
@@ -792,7 +795,8 @@ static WINAPI BOOL tt_CryptMsgCountersign(void *h, DWORD index, DWORD n, const S
     attr_t a; a.oid = "1.2.840.113549.1.9.6";   /* szOID_RSA_counterSign */
     a.vals = cs;
     m->signers[index].unauth.push_back(std::move(a));
-    m->signers[index].unauth_raw.clear();
+    m->signers[index].unauth_dirty = true;
+    m->signers[index].unauth_raw = attrs_der(m->signers[index].unauth, 0xA1);
     m->modified = true;
     return TRUE;
 }
