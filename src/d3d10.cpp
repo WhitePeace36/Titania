@@ -1289,40 +1289,144 @@ HRESULT WINAPI CbView::GetTextureBuffer(void **srv)
     *srv = v->d3d_tbuf;
     return S_OK;
 }
-HRESULT WINAPI ScalarView::SetFloat(float val) { return ok ? v->SetRawValue(&val, 0, 4) : E_FAIL; }
-HRESULT WINAPI ScalarView::GetFloat(float *val) { return ok ? v->GetRawValue(val, 0, 4) : E_FAIL; }
-HRESULT WINAPI ScalarView::SetFloatArray(float *d, UINT off, UINT n) { return (ok && off <= 0x10000000u && n <= 0x10000000u) ? v->SetRawValue(d, off * 4, n * 4) : E_FAIL; }
-HRESULT WINAPI ScalarView::GetFloatArray(float *d, UINT off, UINT n) { return (ok && off <= 0x10000000u && n <= 0x10000000u) ? v->GetRawValue(d, off * 4, n * 4) : E_FAIL; }
-HRESULT WINAPI ScalarView::SetInt(int val) { return ok ? v->SetRawValue(&val, 0, 4) : E_FAIL; }
-HRESULT WINAPI ScalarView::GetInt(int *val) { return ok ? v->GetRawValue(val, 0, 4) : E_FAIL; }
-HRESULT WINAPI ScalarView::SetIntArray(int *d, UINT off, UINT n) { return (ok && off <= 0x10000000u && n <= 0x10000000u) ? v->SetRawValue(d, off * 4, n * 4) : E_FAIL; }
-HRESULT WINAPI ScalarView::GetIntArray(int *d, UINT off, UINT n) { return (ok && off <= 0x10000000u && n <= 0x10000000u) ? v->GetRawValue(d, off * 4, n * 4) : E_FAIL; }
-HRESULT WINAPI ScalarView::SetBool(BOOL val) { BOOL b = val ? 1 : 0; return ok ? v->SetRawValue(&b, 0, 4) : E_FAIL; }
-HRESULT WINAPI ScalarView::GetBool(BOOL *val) { return ok ? v->GetRawValue(val, 0, 4) : E_FAIL; }
-HRESULT WINAPI ScalarView::SetBoolArray(BOOL *d, UINT off, UINT n) { return (ok && off <= 0x10000000u && n <= 0x10000000u) ? v->SetRawValue(d, off * 4, n * 4) : E_FAIL; }
-HRESULT WINAPI ScalarView::GetBoolArray(BOOL *d, UINT off, UINT n) { return (ok && off <= 0x10000000u && n <= 0x10000000u) ? v->GetRawValue(d, off * 4, n * 4) : E_FAIL; }
+static void fx_write_elem(BYTE *dst, UINT dst_ty, const void *src, UINT src_ty)
+{
+    int32_t iv = 0;
+    float fv = 0.0f;
+    if (src_ty == 3) memcpy(&fv, src, 4);
+    else memcpy(&iv, src, 4);
+    if (dst_ty == 3 /* FLOAT */) {
+        float out = (src_ty == 3) ? fv : (src_ty == 1 ? (iv ? -1.0f : 0.0f) : (float)iv);
+        memcpy(dst, &out, 4);
+    } else if (dst_ty == 1 /* BOOL */) {
+        int32_t out = (src_ty == 1) ? iv : (src_ty == 3 ? (fv != 0.0f ? -1 : 0) : (iv ? -1 : 0));
+        memcpy(dst, &out, 4);
+    } else { /* INT / UINT */
+        int32_t out = 0;
+        if (src_ty == 3) {
+            if (fv >= 2147483648.0f) out = INT32_MAX;
+            else if (fv <= -2147483648.0f) out = INT32_MIN;
+            else if (fv == fv) out = (int32_t)fv;
+        } else if (src_ty == 1) {
+            out = iv ? -1 : 0;
+        } else {
+            out = iv;
+        }
+        memcpy(dst, &out, 4);
+    }
+}
 
-HRESULT WINAPI VectorView::SetBoolVector(BOOL *d) { return (ok && v->type) ? v->SetRawValue(d, 0, v->type->cols * 4) : E_FAIL; }
-HRESULT WINAPI VectorView::SetIntVector(int *d) { return (ok && v->type) ? v->SetRawValue(d, 0, v->type->cols * 4) : E_FAIL; }
-HRESULT WINAPI VectorView::SetFloatVector(float *d) { return (ok && v->type) ? v->SetRawValue(d, 0, v->type->cols * 4) : E_FAIL; }
-HRESULT WINAPI VectorView::GetBoolVector(BOOL *d) { return (ok && v->type) ? v->GetRawValue(d, 0, v->type->cols * 4) : E_FAIL; }
-HRESULT WINAPI VectorView::GetIntVector(int *d) { return (ok && v->type) ? v->GetRawValue(d, 0, v->type->cols * 4) : E_FAIL; }
-HRESULT WINAPI VectorView::GetFloatVector(float *d) { return (ok && v->type) ? v->GetRawValue(d, 0, v->type->cols * 4) : E_FAIL; }
-HRESULT WINAPI VectorView::SetBoolVectorArray(BOOL *d, UINT off, UINT n) { return (ok && off <= 0x04000000u && n <= 0x04000000u) ? v->SetRawValue(d, off * 16, n * 16) : E_FAIL; }
-HRESULT WINAPI VectorView::SetIntVectorArray(int *d, UINT off, UINT n) { return (ok && off <= 0x04000000u && n <= 0x04000000u) ? v->SetRawValue(d, off * 16, n * 16) : E_FAIL; }
-HRESULT WINAPI VectorView::SetFloatVectorArray(float *d, UINT off, UINT n) { return (ok && off <= 0x04000000u && n <= 0x04000000u) ? v->SetRawValue(d, off * 16, n * 16) : E_FAIL; }
-HRESULT WINAPI VectorView::GetBoolVectorArray(BOOL *d, UINT off, UINT n) { return (ok && off <= 0x04000000u && n <= 0x04000000u) ? v->GetRawValue(d, off * 16, n * 16) : E_FAIL; }
-HRESULT WINAPI VectorView::GetIntVectorArray(int *d, UINT off, UINT n) { return (ok && off <= 0x04000000u && n <= 0x04000000u) ? v->GetRawValue(d, off * 16, n * 16) : E_FAIL; }
-HRESULT WINAPI VectorView::GetFloatVectorArray(float *d, UINT off, UINT n) { return (ok && off <= 0x04000000u && n <= 0x04000000u) ? v->GetRawValue(d, off * 16, n * 16) : E_FAIL; }
+static void fx_read_elem(void *dst, UINT dst_ty, const BYTE *src, UINT src_ty)
+{
+    fx_write_elem((BYTE *)dst, dst_ty, src, src_ty);
+}
 
-HRESULT WINAPI MatrixView::SetMatrix(float *d) { return (ok && v->type) ? v->SetRawValue(d, 0, v->type->rows * v->type->cols * 4) : E_FAIL; }
-HRESULT WINAPI MatrixView::GetMatrix(float *d) { return (ok && v->type) ? v->GetRawValue(d, 0, v->type->rows * v->type->cols * 4) : E_FAIL; }
-HRESULT WINAPI MatrixView::SetMatrixArray(float *d, UINT off, UINT n) { return (ok && off <= 0x01000000u && n <= 0x01000000u) ? v->SetRawValue(d, off * 64, n * 64) : E_FAIL; }
-HRESULT WINAPI MatrixView::GetMatrixArray(float *d, UINT off, UINT n) { return (ok && off <= 0x01000000u && n <= 0x01000000u) ? v->GetRawValue(d, off * 64, n * 64) : E_FAIL; }
-HRESULT WINAPI MatrixView::SetMatrixTranspose(float *d) { return SetMatrix(d); }
-HRESULT WINAPI MatrixView::GetMatrixTranspose(float *d) { return GetMatrix(d); }
-HRESULT WINAPI MatrixView::SetMatrixTransposeArray(float *d, UINT off, UINT n) { return SetMatrixArray(d, off, n); }
-HRESULT WINAPI MatrixView::GetMatrixTransposeArray(float *d, UINT off, UINT n) { return GetMatrixArray(d, off, n); }
+static HRESULT fx_set_vec_arr(EffectVarImpl *v, bool ok, const void *d, UINT src_ty, UINT off, UINT n, UINT comps)
+{
+    if (!ok || !v->valid || !v->type) return E_FAIL;
+    if (n == 0) return S_OK;
+    if (!d || comps == 0 || comps > 4 || n > 0x04000000u || off > 0x04000000u) return E_INVALIDARG;
+    size_t caller_bytes = (size_t)n * comps * 4u;
+    if (!tt_mem_readable(d, caller_bytes)) return E_INVALIDARG;
+    size_t avail = 0;
+    BYTE *base = v->storage(&avail);
+    if (!base) return E_INVALIDARG;
+    size_t stride = v->type->stride ? v->type->stride : 16u;
+    const BYTE *src = (const BYTE *)d;
+    for (UINT i = 0; i < n; i++) {
+        size_t eoff = (size_t)(off + i) * stride;
+        if (eoff > avail || (size_t)comps * 4u > avail - eoff) return E_INVALIDARG;
+        for (UINT c = 0; c < comps; c++)
+            fx_write_elem(base + eoff + (size_t)c * 4u, v->type->ty, src + ((size_t)i * comps + c) * 4u, src_ty);
+    }
+    return S_OK;
+}
+
+static HRESULT fx_get_vec_arr(EffectVarImpl *v, bool ok, void *d, UINT dst_ty, UINT off, UINT n, UINT comps)
+{
+    if (!ok || !v->valid || !v->type) return E_FAIL;
+    if (n == 0) return S_OK;
+    if (!d || comps == 0 || comps > 4 || n > 0x04000000u || off > 0x04000000u) return E_INVALIDARG;
+    size_t caller_bytes = (size_t)n * comps * 4u;
+    if (!tt_mem_writable(d, caller_bytes)) return E_INVALIDARG;
+    size_t avail = 0;
+    BYTE *base = v->storage(&avail);
+    if (!base) return E_INVALIDARG;
+    size_t stride = v->type->stride ? v->type->stride : 16u;
+    BYTE *dst = (BYTE *)d;
+    for (UINT i = 0; i < n; i++) {
+        size_t eoff = (size_t)(off + i) * stride;
+        if (eoff > avail || (size_t)comps * 4u > avail - eoff) return E_INVALIDARG;
+        for (UINT c = 0; c < comps; c++)
+            fx_read_elem(dst + ((size_t)i * comps + c) * 4u, dst_ty, base + eoff + (size_t)c * 4u, v->type->ty);
+    }
+    return S_OK;
+}
+
+static HRESULT fx_matrix_xfer(EffectVarImpl *v, bool ok, float *d, UINT off, UINT n, bool write, bool transpose)
+{
+    if (!ok || !v->valid || !v->type) return E_FAIL;
+    if (n == 0) return S_OK;
+    if (!d || n > 0x01000000u || off > 0x01000000u) return E_INVALIDARG;
+    UINT rows = v->type->rows, cols = v->type->cols;
+    if (rows == 0 || rows > 4 || cols == 0 || cols > 4) return E_FAIL;
+    size_t max_fi = (size_t)(n - 1) * 16u + (transpose ? ((size_t)(cols - 1) * 4u + (rows - 1)) : ((size_t)(rows - 1) * 4u + (cols - 1)));
+    size_t caller_bytes = (max_fi + 1u) * 4u;
+    if (write ? !tt_mem_readable(d, caller_bytes) : !tt_mem_writable(d, caller_bytes)) return E_INVALIDARG;
+    size_t avail = 0;
+    BYTE *base = v->storage(&avail);
+    if (!base) return E_INVALIDARG;
+    bool row_major = (v->type->cls == 2 /* D3D10_SVC_MATRIX_ROWS */);
+    size_t elem_stride = v->type->stride ? v->type->stride : (size_t)(row_major ? rows : cols) * 16u;
+    for (UINT k = 0; k < n; k++) {
+        size_t eoff = (size_t)(off + k) * elem_stride;
+        for (UINT r = 0; r < rows; r++) {
+            for (UINT c = 0; c < cols; c++) {
+                size_t cell = eoff + (row_major ? ((size_t)r * 16u + (size_t)c * 4u) : ((size_t)c * 16u + (size_t)r * 4u));
+                if (cell > avail || 4u > avail - cell) return E_INVALIDARG;
+                size_t fi = (size_t)k * 16u + (transpose ? ((size_t)c * 4u + r) : ((size_t)r * 4u + c));
+                if (write) memcpy(base + cell, &d[fi], 4);
+                else memcpy(&d[fi], base + cell, 4);
+            }
+        }
+    }
+    return S_OK;
+}
+
+HRESULT WINAPI ScalarView::SetFloat(float val) { return fx_set_vec_arr(v, ok, &val, 3, 0, 1, 1); }
+HRESULT WINAPI ScalarView::GetFloat(float *val) { return fx_get_vec_arr(v, ok, val, 3, 0, 1, 1); }
+HRESULT WINAPI ScalarView::SetFloatArray(float *d, UINT off, UINT n) { return fx_set_vec_arr(v, ok, d, 3, off, n, 1); }
+HRESULT WINAPI ScalarView::GetFloatArray(float *d, UINT off, UINT n) { return fx_get_vec_arr(v, ok, d, 3, off, n, 1); }
+HRESULT WINAPI ScalarView::SetInt(int val) { return fx_set_vec_arr(v, ok, &val, 2, 0, 1, 1); }
+HRESULT WINAPI ScalarView::GetInt(int *val) { return fx_get_vec_arr(v, ok, val, 2, 0, 1, 1); }
+HRESULT WINAPI ScalarView::SetIntArray(int *d, UINT off, UINT n) { return fx_set_vec_arr(v, ok, d, 2, off, n, 1); }
+HRESULT WINAPI ScalarView::GetIntArray(int *d, UINT off, UINT n) { return fx_get_vec_arr(v, ok, d, 2, off, n, 1); }
+HRESULT WINAPI ScalarView::SetBool(BOOL val) { return fx_set_vec_arr(v, ok, &val, 1, 0, 1, 1); }
+HRESULT WINAPI ScalarView::GetBool(BOOL *val) { return fx_get_vec_arr(v, ok, val, 1, 0, 1, 1); }
+HRESULT WINAPI ScalarView::SetBoolArray(BOOL *d, UINT off, UINT n) { return fx_set_vec_arr(v, ok, d, 1, off, n, 1); }
+HRESULT WINAPI ScalarView::GetBoolArray(BOOL *d, UINT off, UINT n) { return fx_get_vec_arr(v, ok, d, 1, off, n, 1); }
+
+HRESULT WINAPI VectorView::SetBoolVector(BOOL *d) { return fx_set_vec_arr(v, ok, d, 1, 0, 1, v->type ? v->type->cols : 0); }
+HRESULT WINAPI VectorView::SetIntVector(int *d) { return fx_set_vec_arr(v, ok, d, 2, 0, 1, v->type ? v->type->cols : 0); }
+HRESULT WINAPI VectorView::SetFloatVector(float *d) { return fx_set_vec_arr(v, ok, d, 3, 0, 1, v->type ? v->type->cols : 0); }
+HRESULT WINAPI VectorView::GetBoolVector(BOOL *d) { return fx_get_vec_arr(v, ok, d, 1, 0, 1, v->type ? v->type->cols : 0); }
+HRESULT WINAPI VectorView::GetIntVector(int *d) { return fx_get_vec_arr(v, ok, d, 2, 0, 1, v->type ? v->type->cols : 0); }
+HRESULT WINAPI VectorView::GetFloatVector(float *d) { return fx_get_vec_arr(v, ok, d, 3, 0, 1, v->type ? v->type->cols : 0); }
+HRESULT WINAPI VectorView::SetBoolVectorArray(BOOL *d, UINT off, UINT n) { return fx_set_vec_arr(v, ok, d, 1, off, n, v->type ? v->type->cols : 0); }
+HRESULT WINAPI VectorView::SetIntVectorArray(int *d, UINT off, UINT n) { return fx_set_vec_arr(v, ok, d, 2, off, n, v->type ? v->type->cols : 0); }
+HRESULT WINAPI VectorView::SetFloatVectorArray(float *d, UINT off, UINT n) { return fx_set_vec_arr(v, ok, d, 3, off, n, v->type ? v->type->cols : 0); }
+HRESULT WINAPI VectorView::GetBoolVectorArray(BOOL *d, UINT off, UINT n) { return fx_get_vec_arr(v, ok, d, 1, off, n, v->type ? v->type->cols : 0); }
+HRESULT WINAPI VectorView::GetIntVectorArray(int *d, UINT off, UINT n) { return fx_get_vec_arr(v, ok, d, 2, off, n, v->type ? v->type->cols : 0); }
+HRESULT WINAPI VectorView::GetFloatVectorArray(float *d, UINT off, UINT n) { return fx_get_vec_arr(v, ok, d, 3, off, n, v->type ? v->type->cols : 0); }
+
+HRESULT WINAPI MatrixView::SetMatrix(float *d) { return fx_matrix_xfer(v, ok, d, 0, 1, true, false); }
+HRESULT WINAPI MatrixView::GetMatrix(float *d) { return fx_matrix_xfer(v, ok, d, 0, 1, false, false); }
+HRESULT WINAPI MatrixView::SetMatrixArray(float *d, UINT off, UINT n) { return fx_matrix_xfer(v, ok, d, off, n, true, false); }
+HRESULT WINAPI MatrixView::GetMatrixArray(float *d, UINT off, UINT n) { return fx_matrix_xfer(v, ok, d, off, n, false, false); }
+HRESULT WINAPI MatrixView::SetMatrixTranspose(float *d) { return fx_matrix_xfer(v, ok, d, 0, 1, true, true); }
+HRESULT WINAPI MatrixView::GetMatrixTranspose(float *d) { return fx_matrix_xfer(v, ok, d, 0, 1, false, true); }
+HRESULT WINAPI MatrixView::SetMatrixTransposeArray(float *d, UINT off, UINT n) { return fx_matrix_xfer(v, ok, d, off, n, true, true); }
+HRESULT WINAPI MatrixView::GetMatrixTransposeArray(float *d, UINT off, UINT n) { return fx_matrix_xfer(v, ok, d, off, n, false, true); }
 
 HRESULT WINAPI StringView::GetString(const char **str)
 {

@@ -1112,7 +1112,10 @@ static WINAPI BOOL tt_WinHttpReceiveResponse(void *r, void *reserved)
     if (!h) return FALSE;
     if (!h->req || !h->req->started) { tt_set_last_error(ERROR_WINHTTP_CANNOT_CALL_BEFORE_SEND); return FALSE; }
     if (!h->async) {
+        notify(h.get(), 0x40 /* RECEIVING_RESPONSE */, nullptr, 0);
         if (!tt_http_wait_headers(h->req)) { tt_set_last_error(map_err(tt_http_get_err(h->req))); return FALSE; }
+        DWORD n = (DWORD)tt_http_raw_size(h->req);
+        notify(h.get(), 0x80 /* RESPONSE_RECEIVED */, &n, sizeof n);
         return TRUE;
     }
     whandle *hp = h.get();

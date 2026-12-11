@@ -466,8 +466,8 @@ static void fix_dxbc_sig_masks(ID3DBlob_ *blob)
     uint32_t stype = (rd32(shdr) >> 16) & 0xffffu;
     if (stype > 2u) return; /* VS/PS/GS only */
 
-    uint8_t in_read[64] = {}, out_written[64] = {};
-    bool prim_id_read = false, depth_written = false, cov_written = false;
+    uint8_t in_read[64] = {}, out_written[64] = {}, temp_written[64] = {};
+    bool prim_id_read = false, depth_written = false, cov_written = false, saw_loop = false;
     auto rd_w = [&](uint32_t idx) -> uint32_t { return rd32(shdr + 4 * idx); };
 
     struct OpParsed {
@@ -550,18 +550,48 @@ static void fix_dxbc_sig_masks(ID3DBlob_ *blob)
             bool tex_all = (opc >= 0x45 && opc <= 0x4a) /* SAMPLE* */ || opc == 0x2d /* LD */ || opc == 0x2e /* LD_MS */ ||
                            opc == 0x6c /* LOD */ || opc == 0x6d /* GATHER4 */ || (opc >= 0x7e && opc <= 0x80) /* GATHER4_* */;
             uint8_t fixed_src_lanes = tex_all ? 0xf : (opc == 0x0f /* DP2 */) ? 0x3 : (opc == 0x10 /* DP3 */) ? 0x7 : (opc == 0x11 /* DP4 */) ? 0xf : 0;
+            if (opc == 0x30 /* LOOP */ || opc == 0x16 /* ENDLOOP */) {
+                saw_loop = true;
+                memset(temp_written, 0xf, sizeof(temp_written));
+            }
             uint8_t dst_mask = 0;
             uint32_t oi = 0;
+            bool defer_mov_out = false;
+            OpParsed mov_dst = {};
             while (cur < end) {
                 OpParsed op;
                 if (!parse_op(cur, end, op)) return;
                 bool is_dst = oi < n_dst;
                 if (is_dst) {
                     if (op.type != 13 /* NULL */) dst_mask |= op.mask;
-                    if (op.type == 2 /* OUTPUT */ && op.direct && op.reg < 64) out_written[op.reg] |= op.mask;
-                    else if (op.type == 21 || op.type == 26 || op.type == 27) depth_written = true;
+                    if (opc == 0x36 /* MOV */ && oi == 0 && !saw_loop && op.direct && op.reg < 64 &&
+                        (op.type == 2 /* OUTPUT */ || op.type == 0 /* TEMP */)) {
+                        defer_mov_out = true;
+                        mov_dst = op;
+                    } else if (op.type == 2 /* OUTPUT */ && op.direct && op.reg < 64) {
+                        out_written[op.reg] |= op.mask;
+                    } else if (op.type == 0 /* TEMP */ && op.direct && op.reg < 64) {
+                        temp_written[op.reg] |= op.mask;
+                    } else if (op.type == 21 || op.type == 26 || op.type == 27) depth_written = true;
                     else if (op.type == 14) cov_written = true;
                 } else {
+                    if (defer_mov_out && oi == 1) {
+                        uint8_t eff = mov_dst.mask;
+                        if (op.type == 0 /* TEMP */ && op.direct && op.reg < 64) {
+                            uint8_t src_def = temp_written[op.reg];
+                            uint32_t sel_mode = (op.tok >> 2) & 3u;
+                            eff = 0;
+                            for (int c = 0; c < 4; c++) {
+                                if (!(mov_dst.mask & (1u << c))) continue;
+                                int sc = op.is_swizzle ? (int)((op.tok >> (4 + 2 * c)) & 3u)
+                                                       : (sel_mode == 2 ? (int)((op.tok >> 4) & 3u) : c);
+                                if (src_def & (1u << sc)) eff |= (uint8_t)(1u << c);
+                            }
+                        }
+                        if (mov_dst.type == 2 /* OUTPUT */) out_written[mov_dst.reg] |= eff;
+                        else temp_written[mov_dst.reg] |= eff;
+                        defer_mov_out = false;
+                    }
                     uint8_t rmask = op.mask;
                     if (op.is_swizzle) {
                         uint8_t lanes = fixed_src_lanes ? fixed_src_lanes : (dst_mask ? dst_mask : 0xf);
@@ -573,6 +603,10 @@ static void fix_dxbc_sig_masks(ID3DBlob_ *blob)
                     else if (op.type == 11 /* INPUT_PRIMITIVEID */) prim_id_read = true;
                 }
                 oi++;
+            }
+            if (defer_mov_out) {
+                if (mov_dst.type == 2) out_written[mov_dst.reg] |= mov_dst.mask;
+                else temp_written[mov_dst.reg] |= mov_dst.mask;
             }
         }
         pos = end;

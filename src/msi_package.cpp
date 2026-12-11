@@ -800,6 +800,18 @@ UINT Package::costing()
             if (it != features.end() && eval_condition(r->str(3)) == 1) it->second.level = r->integer(2);
         }
     }
+    std::set<ustr> comp_compressed;
+    for (const auto &fl : files)
+        if (fl.attrs & 0x4000 /* msidbFileAttributesCompressed */) comp_compressed.insert(fl.comp);
+    if (installed) {
+        for (auto &kv : comps) {
+            if (kv.second.installed != IS_SOURCE) continue;
+            for (const auto &fn : kv.second.features) {
+                auto it = features.find(fn);
+                if (it != features.end() && it->second.installed == IS_LOCAL) it->second.installed = IS_SOURCE;
+            }
+        }
+    }
     int install_level = 1;
     { int v; if (stoi_strict(prop(u"INSTALLLEVEL"), v)) install_level = v; }
     std::vector<ustr> addlocal, remove, reinstall, addsource, adddefault;
@@ -815,15 +827,27 @@ UINT Package::costing()
         f.action = IS_UNKNOWN;
         if (f.request != IS_UNKNOWN) { f.action = f.request; continue; }   /* MsiSetFeatureState */
         int def_act = (f.attrs & 0x01 /* FavorSource */) ? IS_SOURCE : IS_LOCAL;
-        if (listed(remove, n)) f.action = IS_ABSENT;
+        bool f_inst = f.installed == IS_LOCAL || f.installed == IS_SOURCE;
+        if (listed(remove, n)) f.action = f_inst ? IS_ABSENT : IS_UNKNOWN;
         else if (listed(addlocal, n)) f.action = IS_LOCAL;
         else if (listed(addsource, n)) f.action = IS_SOURCE;
         else if (listed(adddefault, n)) f.action = def_act;
-        else if (listed(reinstall, n) && (f.installed == IS_LOCAL || f.installed == IS_SOURCE)) f.action = f.installed;
+        else if (listed(reinstall, n) && f_inst) f.action = f.installed;
         else if (listed(reinstall, n) && patch_added_features.count(n) && f.level > 0 && f.level <= install_level) f.action = def_act;
         else if (!installed && !explicit_sel) f.action = (f.level > 0 && f.level <= install_level) ? def_act : IS_UNKNOWN;
         else if (!installed && explicit_sel && remove.empty() && addlocal.empty() && !reinstall.empty()) f.action = IS_UNKNOWN;
         if (f.level <= 0 && (f.action == IS_LOCAL || f.action == IS_SOURCE) && !listed(addlocal, n) && !listed(addsource, n)) f.action = IS_UNKNOWN;
+        if (f.action == IS_SOURCE) {
+            bool has_comp = false, any_sourceable = false;
+            for (const auto &ckv : comps) {
+                for (const auto &fn : ckv.second.features) {
+                    if (fn != n) continue;
+                    has_comp = true;
+                    if (!comp_compressed.count(ckv.first)) any_sourceable = true;
+                }
+            }
+            if (has_comp && !any_sourceable) f.action = IS_LOCAL;
+        }
     }
     /* children follow parents that go away or are not installed */
     for (int pass = 0; pass < 8; pass++)
@@ -841,22 +865,23 @@ UINT Package::costing()
         Comp &c = kv.second;
         c.action = IS_UNKNOWN;
         if (c.request != IS_UNKNOWN) { c.action = c.request; continue; }
-        bool want_local = false, want_source = false, keep = false;
+        bool want_local = false, want_source = false, keep = false, feat_reinstall = false;
         for (auto &fn : c.features) {
             auto it = features.find(fn);
             if (it == features.end()) continue;
             if (it->second.action == IS_LOCAL) want_local = true;
             else if (it->second.action == IS_SOURCE) want_source = true;
             else if (it->second.action == IS_UNKNOWN && (it->second.installed == IS_LOCAL || it->second.installed == IS_SOURCE)) keep = true;
+            if (listed(reinstall, fn)) feat_reinstall = true;
         }
         bool cond_ok = c.condition.empty() || eval_condition(c.condition) != 0;
         c.enabled = cond_ok;
         bool c_inst = c.installed == IS_LOCAL || c.installed == IS_SOURCE;
         if ((want_local || want_source) && cond_ok) {
-            bool reinstalling = !reinstall.empty();
             int mode = c.attrs & 0x03; /* 0=LocalOnly, 1=SourceOnly, 2=Optional */
-            int target = (mode == 1) ? IS_SOURCE : (mode == 0) ? IS_LOCAL : (want_local ? IS_LOCAL : IS_SOURCE);
-            if (c.installed != target || reinstalling) c.action = target;
+            int target = comp_compressed.count(kv.first) ? IS_LOCAL
+                : (mode == 1) ? IS_SOURCE : (mode == 0) ? IS_LOCAL : (want_local ? IS_LOCAL : IS_SOURCE);
+            if (c.installed != target || feat_reinstall || want_local || target == IS_LOCAL) c.action = target;
         } else if (!want_local && !want_source && !keep && c_inst) c.action = IS_ABSENT;
         else if ((want_local || want_source) && !cond_ok && c_inst && (c.attrs & 0x40 /* transitive */)) c.action = IS_ABSENT;
     }

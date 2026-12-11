@@ -1044,7 +1044,10 @@ static WINAPI BOOL tt_InternetWriteFile(HANDLE r, const void *buf, DWORD n, DWOR
     }
     if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
     if (!h->req || !h->req->started) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE); return FALSE; }
+    notify(h.get(), 30 /* SENDING_REQUEST */, nullptr, 0);
     tt_http_write(h->req, buf, n);
+    DWORD sent = n;
+    notify(h.get(), 31 /* REQUEST_SENT */, &sent, sizeof sent);
     *written = n;
     return TRUE;
 }

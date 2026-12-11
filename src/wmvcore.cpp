@@ -490,6 +490,12 @@ struct WmStream {
     DWORD settings[NSETTINGS];
     std::string codec_name;
     unsigned gen = 0;                /* bumped when the output type or compressed mode changes */
+    IMFSample_ *peek_smp = nullptr;
+    LONGLONG peek_ts = 0, peek_dur = 0;
+    UINT peek_key = 0;
+    unsigned peek_gen = 0;
+    IMFSample_ *take_peek() { IMFSample_ *p = peek_smp; peek_smp = nullptr; return p; }
+    void clear_peek() { if (peek_smp) { peek_smp->Release(); peek_smp = nullptr; } }
 };
 
 struct Attr { std::string name; int type; std::vector<BYTE> value; };
@@ -611,6 +617,7 @@ public:
     void close()
     {
         for (auto &s : streams) {
+            s.clear_peek();
             if (s.alloc_stream) s.alloc_stream->release();
             if (s.alloc_output) s.alloc_output->release();
         }
@@ -766,6 +773,7 @@ public:
         s->output = t;
         derive(*s);
         s->gen++;   /* samples read in the old type are not delivered (AsyncState::deliver) */
+        s->clear_peek();
         if (s->compressed) return S_OK;   /* takes effect when the stream is read uncompressed again */
         if (apply(*s) < 0) {
             HRESULT err = s->type_hr;
@@ -823,7 +831,7 @@ public:
         if (!ok) { moved = true; ok = mf->SetCurrentPosition(null_guid, pv) >= 0; }
         range_start = start;
         range_end = dur && dur <= INT64_MAX - start ? start + dur : -1;
-        for (auto &s : streams) { s.eos = !ok; s.discont = true; s.next_ts = start; }
+        for (auto &s : streams) { s.clear_peek(); s.eos = !ok; s.discont = true; s.next_ts = start; }
         return S_OK;
     }
     /* where playback is: the earliest next sample of the streams still playing */
@@ -836,46 +844,58 @@ public:
     }
 
     /* ---- reading ---- */
-    /* the next sample of a stream, or of the stream that is furthest behind (want == nullptr) */
-    HRESULT read(WmStream *want, RawSample *out)
+    HRESULT fill_peek(WmStream &x)
     {
+        if (x.peek_smp && x.peek_gen != x.gen) x.clear_peek();
+        if (x.peek_smp) return S_OK;
+        if (x.eos) return NS_E_NO_MORE_SAMPLES;
+        if (x.type_hr < 0) { x.eos = true; return x.type_hr; }
         for (;;) {
-            WmStream *s = want;
-            if (!s) {
-                for (auto &x : streams)
-                    if (x.selection != WMT_OFF && !x.eos && (!s || x.next_ts < s->next_ts)) s = &x;
-                if (!s) return NS_E_NO_MORE_SAMPLES;
-            } else if (s->eos) return NS_E_NO_MORE_SAMPLES;
-            if (s->type_hr < 0) {
-                if (want) return s->type_hr;
-                s->eos = true;
-                continue;
-            }
             DWORD actual, fl = 0; LONGLONG ts = 0;
             IMFSample_ *smp = nullptr;
             moved = true;
-            HRESULT hr = mf->ReadSample(s->index, 0, &actual, &fl, &ts, &smp);
+            HRESULT hr = mf->ReadSample(x.index, 0, &actual, &fl, &ts, &smp);
             if (hr < 0 || (fl & 2 /* ENDOFSTREAM */) || !smp) {
                 if (smp) smp->Release();
-                s->eos = true;
-                if (want) return NS_E_NO_MORE_SAMPLES;
-                continue;
+                x.eos = true;
+                return NS_E_NO_MORE_SAMPLES;
             }
             LONGLONG dur = 0;
             smp->GetSampleDuration(&dur);
             UINT key = 0;
             smp->GetUINT32(MFSampleExtension_CleanPoint, &key);
-            s->next_ts = ts + (dur > 0 ? dur : 1);
+            if (range_end >= 0 && ts >= range_end) { x.eos = true; smp->Release(); return NS_E_NO_MORE_SAMPLES; }
             bool drop = false;
-            if (range_end >= 0 && ts >= range_end) { s->eos = true; smp->Release(); if (want) return NS_E_NO_MORE_SAMPLES; continue; }
-            if (!s->compressed && ts + std::max<LONGLONG>(dur, 1) <= range_start) drop = true;   /* decoded from the key frame before the range */
-            if (s->compressed && s->selection == WMT_CLEANPOINT_ONLY && !key) drop = true;
+            if (!x.compressed && ts + std::max<LONGLONG>(dur, 1) <= range_start) drop = true;
+            if (x.compressed && x.selection == WMT_CLEANPOINT_ONLY && !key) drop = true;
             if (drop) { smp->Release(); continue; }
-            out->smp = smp; out->s = s; out->ts = ts; out->dur = dur; out->gen = s->gen;
-            out->flags = s->compressed ? (key ? (DWORD)WM_SF_CLEANPOINT : 0u) : (DWORD)WM_SF_CLEANPOINT;
-            if (s->discont) { out->flags |= WM_SF_DISCONTINUITY; s->discont = false; }
+            x.peek_smp = smp; x.peek_ts = ts; x.peek_dur = dur; x.peek_key = key; x.peek_gen = x.gen;
+            x.next_ts = ts;
             return S_OK;
         }
+    }
+    /* the next sample of a stream, or of the stream with the earliest actual timestamp (want == nullptr) */
+    HRESULT read(WmStream *want, RawSample *out)
+    {
+        WmStream *s = want;
+        if (s) {
+            HRESULT hr = fill_peek(*s);
+            if (hr < 0) return hr;
+        } else {
+            for (auto &x : streams)
+                if (x.selection != WMT_OFF && !x.eos) (void)fill_peek(x);
+            for (auto &x : streams) {
+                if (x.selection == WMT_OFF || !x.peek_smp) continue;
+                if (!s || x.peek_ts < s->peek_ts || (x.peek_ts == s->peek_ts && x.number < s->number))
+                    s = &x;
+            }
+            if (!s) return NS_E_NO_MORE_SAMPLES;
+        }
+        out->smp = s->take_peek(); out->s = s; out->ts = s->peek_ts; out->dur = s->peek_dur; out->gen = s->peek_gen;
+        s->next_ts = s->peek_ts + (s->peek_dur > 0 ? s->peek_dur : 1);
+        out->flags = s->compressed ? (s->peek_key ? (DWORD)WM_SF_CLEANPOINT : 0u) : (DWORD)WM_SF_CLEANPOINT;
+        if (s->discont) { out->flags |= WM_SF_DISCONTINUITY; s->discont = false; }
+        return S_OK;
     }
     static OutFmt out_fmt(const WmStream &s)
     {
@@ -1438,13 +1458,18 @@ struct ReaderCommon {
     }
     static HRESULT set_compressed(WmCore &c, WORD n, BOOL compressed)
     {
-        tt::ScopedLock l(c.lock);
-        WmStream *s = c.by_number(n);
-        if (!s) return E_INVALIDARG;
-        if (s->compressed == !!compressed) return S_OK;
-        s->compressed = !!compressed;
-        s->gen++;
-        c.apply(*s);
+        IMFSample_ *drop = nullptr;
+        {
+            tt::ScopedLock l(c.lock);
+            WmStream *s = c.by_number(n);
+            if (!s) return E_INVALIDARG;
+            if (s->compressed == !!compressed) return S_OK;
+            s->compressed = !!compressed;
+            s->gen++;
+            drop = s->take_peek();
+            c.apply(*s);
+        }
+        if (drop) drop->Release();
         return S_OK;
     }
     static HRESULT get_compressed(WmCore &c, WORD n, BOOL *compressed)

@@ -208,8 +208,23 @@ struct LockBytesBacking final : cfb::Backing {
      * last sector, read there; a program's ILockBytes over an array may assert on that, the Guild Wars 2 class) */
     uint64_t end = 0;
     bool end_known = false;
+    bool locked = false;
     explicit LockBytesBacking(ILockBytes *l) : lb(l) { lb->AddRef(); }
-    ~LockBytesBacking() override { lb->Release(); }
+    ~LockBytesBacking() override
+    {
+        if (locked) lb->UnlockRegion(0x7FFFFF80ULL, 1, 2);
+        lb->Release();
+    }
+    HRESULT acquire_lock()
+    {
+        STATSTG st = {};
+        if (lb->Stat(&st, STATFLAG_NONAME) >= 0 && (st.grfLocksSupported & 2u /* LOCK_EXCLUSIVE */)) {
+            HRESULT hr = lb->LockRegion(0x7FFFFF80ULL, 1, 2);
+            if (hr < 0) return hr;
+            locked = true;
+        }
+        return S_OK;
+    }
     HRESULT read(uint64_t off, void *buf, size_t n, size_t *got) override
     {
         *got = 0;
@@ -332,6 +347,16 @@ class Storage;
 Storage *as_ours(IStorage *s);
 /* our own objects answer this private interface with themselves (CopyTo/MoveElementTo between them work on the trees) */
 TT_GUID(IID_TitaniaSelf, 0x7469746e, 0x6961, 0x5354, 0x47, 0x00, 0x53, 0x45, 0x4c, 0x46, 0x00, 0x01);
+}   /* namespace */
+namespace tt_stg_dwl {
+TT_GUID(IID_IDirectWriterLock_, 0x0E6D4D92, 0x6738, 0x11CF, 0x96, 0x08, 0x00, 0xAA, 0x00, 0x68, 0x0D, 0xB4);
+struct IDirectWriterLock_ : tt::IUnknown {
+    virtual HRESULT WINAPI WaitForWriteAccess(DWORD dwTimeout) = 0;
+    virtual HRESULT WINAPI ReleaseWriteAccess() = 0;
+    virtual HRESULT WINAPI HaveWriteAccess() = 0;
+};
+}   /* namespace tt_stg_dwl */
+namespace {
 
 class Stream final : public tt::Com<Stream, IStream> {
 public:
@@ -534,6 +559,18 @@ public:
         if (!e.in || !e.in->ok()) return false;
         return (mode & STGM_TRANSACTED) ? me->ov->base_alive() : e.tree->alive(e.node, e.gen);
     }
+    struct WriterLockTearOff final : tt_stg_dwl::IDirectWriterLock_ {
+        Storage *s;
+        bool held = false;
+        explicit WriterLockTearOff(Storage *p) : s(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return s->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return s->AddRef(); }
+        ULONG WINAPI Release() override { return s->Release(); }
+        HRESULT WINAPI WaitForWriteAccess(DWORD) override { held = true; return S_OK; }
+        HRESULT WINAPI ReleaseWriteAccess() override { held = false; return S_OK; }
+        HRESULT WINAPI HaveWriteAccess() override { return held ? S_OK : S_FALSE; }
+    } dw_lock_{ this };
+
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -541,6 +578,11 @@ public:
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
         if (*piid == IID_IPropertySetStorage) return propset_create(this, out);
+        if (*piid == tt_stg_dwl::IID_IDirectWriterLock_ && (mode & STGM_DIRECT_SWMR) && can_write(mode)) {
+            AddRef();
+            *out = static_cast<tt_stg_dwl::IDirectWriterLock_ *>(&dw_lock_);
+            return S_OK;
+        }
         if (*piid == IID_TitaniaSelf) { AddRef(); *out = this; return S_OK; }
         return qi(*piid, out, { &IID_IStorage });
     }
@@ -793,6 +835,13 @@ public:
         cfb::File &f = doc->file;
         cfb::Overlay *ov = me->ov.get();
         HRESULT hr;
+        if (doc->bk) {
+            static const uint8_t SIG[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
+            uint8_t sig[8] = {};
+            size_t got = 0;
+            if (doc->bk->read(0, sig, 8, &got) < 0 || got != 8 || memcmp(sig, SIG, 8) != 0)
+                return cfb::STG_E_INVALIDHEADER;
+        }
         if (f.changed_on_disk()) {
             /* another writer committed (STGM_SHARE_DENY_NONE): refuse, or replace its version with ours */
             if (flags & STGC_ONLYIFCURRENT) return cfb::STG_E_NOTCURRENT;
@@ -1042,7 +1091,12 @@ HRESULT check_create_mode(DWORD m)
     if (access(m) == STGM_READ || access(m) == 3) return cfb::STG_E_INVALIDFLAG;
     DWORD sh = m & 0x70;
     if (sh > STGM_SHARE_DENY_NONE) return cfb::STG_E_INVALIDFLAG;
-    if (!(m & STGM_TRANSACTED) && sh != STGM_SHARE_EXCLUSIVE) return cfb::STG_E_INVALIDFLAG;
+    if (m & STGM_DIRECT_SWMR) {
+        if ((m & STGM_TRANSACTED) || access(m) != STGM_READWRITE || sh != STGM_SHARE_DENY_WRITE)
+            return cfb::STG_E_INVALIDFLAG;
+    } else if (!(m & STGM_TRANSACTED) && sh != STGM_SHARE_EXCLUSIVE) {
+        return cfb::STG_E_INVALIDFLAG;
+    }
     if ((m & STGM_CREATE) && (m & STGM_CONVERT)) return cfb::STG_E_INVALIDFLAG;
     if ((m & STGM_SIMPLE) && (m & STGM_TRANSACTED)) return cfb::STG_E_INVALIDFLAG;
     return S_OK;
@@ -1060,7 +1114,12 @@ HRESULT check_open_mode(DWORD m)
         return S_OK;
     }
     if ((m & STGM_SIMPLE) && (m & STGM_TRANSACTED)) return cfb::STG_E_INVALIDFLAG;
-    if (!(m & STGM_TRANSACTED)) {
+    if (m & STGM_DIRECT_SWMR) {
+        if (m & STGM_TRANSACTED) return cfb::STG_E_INVALIDFLAG;
+        bool ok_r = (access(m) == STGM_READ && sh == STGM_SHARE_DENY_NONE);
+        bool ok_w = (access(m) == STGM_READWRITE && sh == STGM_SHARE_DENY_WRITE);
+        if (!ok_r && !ok_w) return cfb::STG_E_INVALIDFLAG;
+    } else if (!(m & STGM_TRANSACTED)) {
         if (access(m) == STGM_READ ? (sh != STGM_SHARE_EXCLUSIVE && sh != STGM_SHARE_DENY_WRITE) : sh != STGM_SHARE_EXCLUSIVE)
             return cfb::STG_E_INVALIDFLAG;
     }
@@ -1297,6 +1356,7 @@ static WINAPI HRESULT tt_StgCreateDocfileOnILockBytes(ILockBytes *lb, DWORD mode
     if (mode & STGM_DELETEONRELEASE) return cfb::STG_E_INVALIDFLAG;
     std::unique_ptr<LockBytesBacking> b(new (std::nothrow) LockBytesBacking(lb));
     if (!b) return cfb::STG_E_INSUFFICIENTMEMORY;
+    if ((hr = b->acquire_lock()) < 0) return hr;
     uint64_t n = 0;
     if ((hr = b->size(&n)) < 0) return hr;
     if (n && !(mode & (STGM_CREATE | STGM_CONVERT))) return cfb::STG_E_FILEALREADYEXISTS;
