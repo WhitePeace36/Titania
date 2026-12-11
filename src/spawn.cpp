@@ -2168,6 +2168,7 @@ void job_destroy(void *p)
     {
         tt::ScopedLock l(job_lock);
         for (size_t i = 0; i < all_jobs.size(); i++) if (all_jobs[i] == j) { all_jobs[i] = all_jobs.back(); all_jobs.pop_back(); break; }
+        if (j->parent_id) for (job *c : all_jobs) if (c->parent_id == j->id) c->parent_id = j->parent_id;
         for (size_t i = 0; i < self_jobs.size(); i++) if (self_jobs[i] == j) { self_jobs.erase(self_jobs.begin() + (ptrdiff_t)i); break; }
     }
     if (j->port) tt_object_release(j->port);

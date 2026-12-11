@@ -216,7 +216,8 @@ LONG tt_thread_set_affinity(tt_thread *t, ULONG_PTR m)
 }
 ULONG_PTR tt_thread_get_affinity(const tt_thread *t)
 {
-    return (t && t->affinity) ? t->affinity : process_mask();
+    ULONG_PTR pm = process_mask();
+    return (t && (t->affinity & pm)) ? (t->affinity & pm) : pm;
 }
 static WINAPI DWORD_PTR tt_SetThreadAffinityMask(HANDLE h, DWORD_PTR m)
 {

@@ -1332,7 +1332,14 @@ static void find_store(void *out, find_layout L, bool wide, const find_fields &f
             int need = crt_w_to_path(f.name, NULL, 0);
             if (need > 0) {
                 char *tmp = (char *)malloc((size_t)need);
-                if (tmp) { crt_w_to_path(f.name, tmp, need); memcpy(p + name_off, tmp, 259); ((char *)(p + name_off))[259] = 0; free(tmp); }
+                if (tmp) {
+                    int got = crt_w_to_path(f.name, tmp, need);
+                    size_t copy_n = got > 0 ? (size_t)(got - 1) : 0;
+                    if (copy_n > 259) copy_n = 259;
+                    memcpy(p + name_off, tmp, copy_n);
+                    ((char *)(p + name_off))[copy_n] = 0;
+                    free(tmp);
+                }
                 else ((char *)(p + name_off))[0] = 0;
             } else ((char *)(p + name_off))[0] = 0;
         }

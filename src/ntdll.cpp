@@ -2730,8 +2730,7 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
         return ST_SUCCESS;
     }
     case 7:
-        if (len != 1) return ST_INFO_LENGTH_MISMATCH;
-        return buf ? ST_SUCCESS : ST_ACCESS_VIOLATION;
+        return ST_SUCCESS;
     case 29:   /* ThreadWow64Context */
         if (len != 716) return ST_INFO_LENGTH_MISMATCH;
         return buf ? ST_SUCCESS : ST_ACCESS_VIOLATION;

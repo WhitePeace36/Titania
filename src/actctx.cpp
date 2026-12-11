@@ -2011,10 +2011,10 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
                         if (n->type != XML_ELEMENT_NODE) continue;
                         if (!strcmp((const char *)n->name, "requestedExecutionLevel")) {
                             std::string lv = attr(n, "level"), ua = attr(n, "uiAccess");
-                            if (lv == "asInvoker") rl = 1;
-                            else if (lv == "highestAvailable") rl = 2;
-                            else if (lv == "requireAdministrator") rl = 3;
-                            if (ua == "true" || ua == "1") uia = 1;
+                            if (!strcasecmp(lv.c_str(), "asInvoker")) rl = 1;
+                            else if (!strcasecmp(lv.c_str(), "highestAvailable")) rl = 2;
+                            else if (!strcasecmp(lv.c_str(), "requireAdministrator")) rl = 3;
+                            if (!strcasecmp(ua.c_str(), "true") || ua == "1") uia = 1;
                         }
                         self(self, n->children);
                     }
