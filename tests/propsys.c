@@ -1398,8 +1398,8 @@ static void test_coremessaging_and_twinapi(void)
             bad.dwSize = sizeof bad;
             bad.threadType = 99;
             CHECK(pCreateDQC(bad, &ctrl) == E_INVALIDARG && !ctrl);
-            bad.threadType = DQTYPE_THREAD_CURRENT_T;
-            bad.apartmentType = DQTAT_COM_STA_T;
+            bad.threadType = DQTYPE_THREAD_DEDICATED_T;
+            bad.apartmentType = 99;
             CHECK(pCreateDQC(bad, &ctrl) == E_INVALIDARG && !ctrl);
 
             /* 1. DQTYPE_THREAD_DEDICATED: real worker thread, TryEnqueue, Timer, ShutdownQueueAsync */

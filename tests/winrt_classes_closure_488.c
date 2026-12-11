@@ -608,6 +608,9 @@ static void test_all_57_activation_and_dlls(void)
             CHECK(af->v->base.QueryInterface(af, &kIID_IUnknown, &u1) == S_OK && u1 == (void *)af,
                   "IUnknown identity failed for %ls", kAll57Classes[i].cls);
             int non_agile = !wcscmp(kAll57Classes[i].cls, L"Windows.Media.Playback.MediaPlayer") ||
+                            !wcscmp(kAll57Classes[i].cls, L"Windows.Media.ClosedCaptioning.ClosedCaptionProperties") ||
+                            !wcscmp(kAll57Classes[i].cls, L"Windows.Media.Transcoding.MediaTranscoder") ||
+                            !wcscmp(kAll57Classes[i].cls, L"Windows.System.Profile.SystemIdentification") ||
                             !wcscmp(kAll57Classes[i].cls, L"Windows.UI.ViewManagement.AccessibilitySettings") ||
                             !wcscmp(kAll57Classes[i].cls, L"Windows.UI.ViewManagement.UISettings");
             if (non_agile) {

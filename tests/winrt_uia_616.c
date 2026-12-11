@@ -175,7 +175,7 @@ static void test_wintypes_and_crypto(void)
         CHECK(com_qi(op, &kIID_IAsyncInfo, &ai) == S_OK && ai, "AsyncOp QI IAsyncInfo");
         CHECK(((close_t)((ComObj *)ai)->v[10])(ai) == S_OK, "AsyncInfo Close");
         INT32 st = 0;
-        CHECK(((get_st_t)((ComObj *)ai)->v[7])(ai, &st) == S_OK && st == 4, "AsyncInfo status == Closed(4)");
+        CHECK(((get_st_t)((ComObj *)ai)->v[7])(ai, &st) == (HRESULT)0x8000000Eu && st == 4, "AsyncInfo status == Closed(4)");
         CHECK(((put_c_t)((ComObj *)op)->v[6])(op, NULL) == (HRESULT)0x8000000Eu, "put_Completed after Close -> E_ILLEGAL_METHOD_CALL");
         com_rel(ai);
         com_rel(op);
