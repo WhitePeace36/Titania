@@ -31,6 +31,18 @@ BINS = {
 }
 
 
+def detect_dll_path(arch):
+    override = os.environ.get("TITANIA_ORACLE_DLL_PATH")
+    if override is not None:
+        return override
+    base = os.path.expanduser("~/Projects/titania-deps/titania-built")
+    cands = [
+        os.path.join(base, "dxvk", "x64" if arch == "x64" else "x32"),
+        os.path.join(base, "vkd3d-proton", "x64" if arch == "x64" else "x86"),
+    ]
+    return ":".join(d for d in cands if os.path.isdir(d))
+
+
 def load_tsv(path):
     rows = {}
     with open(path, encoding="utf-8") as f:
@@ -76,10 +88,15 @@ def run_arch(arch, titania_bin, verbose=False, ret_only=False):
             "--setenv", "DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent",
             "--setenv", "TITANIA_VCREDIST", "0",
             "--setenv", "TITANIA_AUDIO", "null",
-            titania_bin, exe,
         ]
+        if os.path.exists("/dev/dri"):
+            cmd += ["--dev-bind", "/dev/dri", "/dev/dri"]
+        dll_path = detect_dll_path(arch)
+        if dll_path:
+            cmd += ["--setenv", "TITANIA_DLL_PATH", dll_path]
+        cmd += [titania_bin, exe]
         with open(out_tsv, "wb") as fo, open(err_log, "wb") as fe:
-            p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, timeout=45)
+            p = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=fo, stderr=fe, timeout=60)
         if p.returncode != 0:
             print(f"[{arch}] ERROR: oracle exited rc={p.returncode}", file=sys.stderr)
             return 1, 0, len(golden)

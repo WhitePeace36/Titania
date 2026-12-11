@@ -3955,6 +3955,721 @@ static void probe_pass3_com_shell_net_dx(void)
     }
 }
 
+/* ============================================ 20. Pass 4: Graphics Oracle Probes */
+static void probe_pass4_graphics(void)
+{
+    static const GUID k_bogus_iid = { 0xdeadbeef, 0x1111, 0x2222, {0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa} };
+    typedef ULONG (WINAPI *fn_Release)(void *);
+    #define COM_VTBL(p) (*(void **const *)(p))
+    #define COM_REL(p) do { if (p) { ((fn_Release)COM_VTBL(p)[2])(p); (p) = NULL; } } while (0)
+
+    /* 1. DXGI */
+    {
+        static const GUID k_iid_dxgi1 = { 0x770aae78, 0xf26f, 0x4dba, {0xa8,0x29,0x25,0x3c,0x83,0xd1,0xb3,0x87} };
+        static const GUID k_iid_dxgi2 = { 0x50c83a1c, 0xe072, 0x4c48, {0x87,0xb0,0x36,0x30,0xfa,0x36,0xa6,0xd0} };
+        typedef HRESULT (WINAPI *fn_CreateDXGIFactory1)(const GUID *, void **);
+        typedef HRESULT (WINAPI *fn_CreateDXGIFactory2)(UINT, const GUID *, void **);
+        typedef HRESULT (WINAPI *fn_MakeWindowAssoc)(void *, HWND, UINT);
+        typedef HRESULT (WINAPI *fn_EnumAdapters1)(void *, UINT, void **);
+        fn_CreateDXGIFactory1 pF1 = (fn_CreateDXGIFactory1)gpa("dxgi.dll", "CreateDXGIFactory1");
+        fn_CreateDXGIFactory2 pF2 = (fn_CreateDXGIFactory2)gpa("dxgi.dll", "CreateDXGIFactory2");
+        if (pF1) {
+            PROBE_BEGIN("p4.gfx.dxgi.CreateFactory1.bad_iid");
+                void *f = NULL; _ret = (uint32_t)pF1(&k_bogus_iid, &f); COM_REL(f);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.dxgi.CreateFactory1.null_out");
+                _ret = (uint32_t)pF1(&k_iid_dxgi1, NULL);
+            PROBE_END();
+            void *fac = NULL;
+            PROBE_BEGIN("p4.gfx.dxgi.CreateFactory1.valid");
+                _ret = (uint32_t)pF1(&k_iid_dxgi1, &fac);
+            PROBE_END();
+            if (fac) {
+                PROBE_BEGIN("p4.gfx.dxgi.EnumAdapters1.oob_999");
+                    void *ad = NULL;
+                    _ret = (uint32_t)((fn_EnumAdapters1)COM_VTBL(fac)[12])(fac, 999, &ad);
+                    COM_REL(ad);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.dxgi.EnumAdapters1.null_out");
+                    _ret = (uint32_t)((fn_EnumAdapters1)COM_VTBL(fac)[12])(fac, 0, NULL);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.dxgi.MakeWindowAssociation.null_hwnd");
+                    _ret = (uint32_t)((fn_MakeWindowAssoc)COM_VTBL(fac)[8])(fac, NULL, 0);
+                PROBE_END();
+                COM_REL(fac);
+            }
+        }
+        if (pF2) {
+            PROBE_BEGIN("p4.gfx.dxgi.CreateFactory2.bad_flags");
+                void *f = NULL; _ret = (uint32_t)pF2(0xDEADu, &k_iid_dxgi2, &f); COM_REL(f);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.dxgi.CreateFactory2.bad_iid");
+                void *f = NULL; _ret = (uint32_t)pF2(0, &k_bogus_iid, &f); COM_REL(f);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.dxgi.CreateFactory2.valid");
+                void *f = NULL; _ret = (uint32_t)pF2(0, &k_iid_dxgi2, &f); COM_REL(f);
+            PROBE_END();
+        }
+    }
+
+    /* 2. D3D11 */
+    {
+        typedef HRESULT (WINAPI *fn_D3D11CreateDevice)(void *, UINT, HMODULE, UINT, const UINT *, UINT, UINT, void **, UINT *, void **);
+        typedef HRESULT (WINAPI *fn_CreateBuffer)(void *, const void *, const void *, void **);
+        typedef HRESULT (WINAPI *fn_CreateTexture2D)(void *, const void *, const void *, void **);
+        typedef HRESULT (WINAPI *fn_CreateSRV)(void *, void *, const void *, void **);
+        typedef HRESULT (WINAPI *fn_CheckFormatSupport)(void *, UINT, UINT *);
+        fn_D3D11CreateDevice pD11 = (fn_D3D11CreateDevice)gpa("d3d11.dll", "D3D11CreateDevice");
+        if (pD11) {
+            PROBE_BEGIN("p4.gfx.d3d11.CreateDevice.bad_sdk_ver");
+                _ret = (uint32_t)pD11(NULL, 5 /* WARP */, NULL, 0, NULL, 0, 0, NULL, NULL, NULL);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.d3d11.CreateDevice.bad_driver_type");
+                _ret = (uint32_t)pD11(NULL, 99, NULL, 0, NULL, 0, 7, NULL, NULL, NULL);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.d3d11.CreateDevice.bad_flags");
+                _ret = (uint32_t)pD11(NULL, 5 /* WARP */, NULL, 0x80000000u, NULL, 0, 7, NULL, NULL, NULL);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.d3d11.CreateDevice.unknown_null_adapter");
+                _ret = (uint32_t)pD11(NULL, 0 /* UNKNOWN */, NULL, 0, NULL, 0, 7, NULL, NULL, NULL);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.d3d11.CreateDevice.bad_fl_array");
+                UINT fl = 0x1234u;
+                _ret = (uint32_t)pD11(NULL, 5 /* WARP */, NULL, 0, &fl, 1, 7, NULL, NULL, NULL);
+            PROBE_END();
+
+            void *dev = NULL, *ctx = NULL;
+            UINT fl_got = 0;
+            UINT fl_req = 0xb000u; /* D3D_FEATURE_LEVEL_11_0 */
+            PROBE_BEGIN("p4.gfx.d3d11.CreateDevice.warp_valid");
+                _ret = (uint32_t)pD11(NULL, 5 /* WARP */, NULL, 0, &fl_req, 1, 7, &dev, &fl_got, &ctx);
+            PROBE_END();
+            if (dev) {
+                typedef struct { UINT ByteWidth, Usage, BindFlags, CPUAccessFlags, MiscFlags, StructureByteStride; } BUF_DESC_;
+                typedef struct { UINT W, H, Mips, Arr, Fmt, SCnt, SQ, Usage, Bind, CPU, Misc; } TEX2D_DESC_;
+                PROBE_BEGIN("p4.gfx.d3d11.CreateBuffer.null_desc");
+                    void *b = NULL;
+                    _ret = (uint32_t)((fn_CreateBuffer)COM_VTBL(dev)[3])(dev, NULL, NULL, &b);
+                    COM_REL(b);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.d3d11.CreateBuffer.zero_width");
+                    BUF_DESC_ d = { 0, 0, 1 /* VERTEX */, 0, 0, 0 }; void *b = NULL;
+                    _ret = (uint32_t)((fn_CreateBuffer)COM_VTBL(dev)[3])(dev, &d, NULL, &b);
+                    COM_REL(b);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.d3d11.CreateBuffer.bad_bind_flags");
+                    BUF_DESC_ d = { 64, 0, 0x80000000u, 0, 0, 0 }; void *b = NULL;
+                    _ret = (uint32_t)((fn_CreateBuffer)COM_VTBL(dev)[3])(dev, &d, NULL, &b);
+                    COM_REL(b);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.d3d11.CreateTexture2D.null_desc");
+                    void *t = NULL;
+                    _ret = (uint32_t)((fn_CreateTexture2D)COM_VTBL(dev)[5])(dev, NULL, NULL, &t);
+                    COM_REL(t);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.d3d11.CreateTexture2D.zero_dims");
+                    TEX2D_DESC_ d = { 0, 0, 1, 1, 28 /* R8G8B8A8_UNORM */, 1, 0, 0, 8 /* SRV */, 0, 0 }; void *t = NULL;
+                    _ret = (uint32_t)((fn_CreateTexture2D)COM_VTBL(dev)[5])(dev, &d, NULL, &t);
+                    COM_REL(t);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.d3d11.CreateTexture2D.bad_format");
+                    TEX2D_DESC_ d = { 16, 16, 1, 1, 0xFFFFu, 1, 0, 0, 8 /* SRV */, 0, 0 }; void *t = NULL;
+                    _ret = (uint32_t)((fn_CreateTexture2D)COM_VTBL(dev)[5])(dev, &d, NULL, &t);
+                    COM_REL(t);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.d3d11.CreateSRV.null_resource");
+                    void *v = NULL;
+                    _ret = (uint32_t)((fn_CreateSRV)COM_VTBL(dev)[7])(dev, NULL, NULL, &v);
+                    COM_REL(v);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.d3d11.CheckFormatSupport.bad_format");
+                    UINT sup = 0;
+                    _ret = (uint32_t)((fn_CheckFormatSupport)COM_VTBL(dev)[29])(dev, 0xFFFFu, &sup);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.d3d11.CheckFormatSupport.rgba8_unorm");
+                    UINT sup = 0;
+                    HRESULT hr = ((fn_CheckFormatSupport)COM_VTBL(dev)[29])(dev, 28 /* R8G8B8A8_UNORM */, &sup);
+                    _ret = (hr == 0 && (sup & 0x20u /* TEXTURE2D */) != 0) ? 0u : (uint32_t)hr;
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.d3d11.CreateBuffer.valid_64b");
+                    BUF_DESC_ d = { 64, 0, 1 /* VERTEX */, 0, 0, 0 }; void *b = NULL;
+                    _ret = (uint32_t)((fn_CreateBuffer)COM_VTBL(dev)[3])(dev, &d, NULL, &b);
+                    COM_REL(b);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.d3d11.CreateTexture2D.valid_16x16");
+                    TEX2D_DESC_ d = { 16, 16, 1, 1, 28 /* R8G8B8A8_UNORM */, 1, 0, 0, 8 /* SRV */, 0, 0 }; void *t = NULL;
+                    _ret = (uint32_t)((fn_CreateTexture2D)COM_VTBL(dev)[5])(dev, &d, NULL, &t);
+                    COM_REL(t);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.d3d11.CreateRTV.null_resource");
+                    void *v = NULL;
+                    _ret = (uint32_t)((fn_CreateSRV)COM_VTBL(dev)[9])(dev, NULL, NULL, &v);
+                    COM_REL(v);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.d3d11.CreateDSV.null_resource");
+                    void *v = NULL;
+                    _ret = (uint32_t)((fn_CreateSRV)COM_VTBL(dev)[10])(dev, NULL, NULL, &v);
+                    COM_REL(v);
+                PROBE_END();
+                {
+                    typedef HRESULT (WINAPI *fn_CreateVS)(void *, const void *, SIZE_T, void *, void **);
+                    typedef HRESULT (WINAPI *fn_CreateState)(void *, const void *, void **);
+                    PROBE_BEGIN("p4.gfx.d3d11.CreateVertexShader.bad_bc");
+                        const char junk[16] = "NOT_DXBC_BYTES!"; void *vs = NULL;
+                        _ret = (uint32_t)((fn_CreateVS)COM_VTBL(dev)[12])(dev, junk, sizeof junk, NULL, &vs);
+                        COM_REL(vs);
+                    PROBE_END();
+                    PROBE_BEGIN("p4.gfx.d3d11.CreateBlendState.null_desc");
+                        void *bs = NULL;
+                        _ret = (uint32_t)((fn_CreateState)COM_VTBL(dev)[20])(dev, NULL, &bs);
+                        COM_REL(bs);
+                    PROBE_END();
+                    PROBE_BEGIN("p4.gfx.d3d11.CreateDepthStencilState.null_desc");
+                        void *ds = NULL;
+                        _ret = (uint32_t)((fn_CreateState)COM_VTBL(dev)[21])(dev, NULL, &ds);
+                        COM_REL(ds);
+                    PROBE_END();
+                }
+                COM_REL(ctx);
+                COM_REL(dev);
+            }
+        }
+    }
+
+    /* 3. D3D12 */
+    {
+        static const GUID k_iid_d3d12_dev = { 0x189819f1, 0x1db6, 0x4b57, {0xbe,0x54,0x18,0x21,0x33,0x9b,0x85,0xf7} };
+        static const GUID k_iid_d3d12_dbg = { 0x344488b7, 0x6846, 0x474b, {0xb9,0x89,0xf0,0x27,0x44,0x82,0x45,0xe0} };
+        typedef HRESULT (WINAPI *fn_D3D12CreateDevice)(void *, UINT, const GUID *, void **);
+        typedef HRESULT (WINAPI *fn_D3D12GetDebugInterface)(const GUID *, void **);
+        typedef HRESULT (WINAPI *fn_D3D12SerializeRS)(const void *, UINT, void **, void **);
+        fn_D3D12CreateDevice pD12 = (fn_D3D12CreateDevice)gpa("d3d12.dll", "D3D12CreateDevice");
+        fn_D3D12GetDebugInterface pDbg12 = (fn_D3D12GetDebugInterface)gpa("d3d12.dll", "D3D12GetDebugInterface");
+        fn_D3D12SerializeRS pSer12 = (fn_D3D12SerializeRS)gpa("d3d12.dll", "D3D12SerializeRootSignature");
+        if (pD12) {
+            PROBE_BEGIN("p4.gfx.d3d12.CreateDevice.bad_iid");
+                void *d = NULL; _ret = (uint32_t)pD12(NULL, 0xb000u, &k_bogus_iid, &d); COM_REL(d);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.d3d12.CreateDevice.bad_fl");
+                void *d = NULL; _ret = (uint32_t)pD12(NULL, 0x9999u, &k_iid_d3d12_dev, &d); COM_REL(d);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.d3d12.CreateDevice.null_adapter_fl11");
+                void *d = NULL; _ret = (uint32_t)pD12(NULL, 0xb000u, &k_iid_d3d12_dev, &d); COM_REL(d);
+            PROBE_END();
+        }
+        if (pDbg12) {
+            PROBE_BEGIN("p4.gfx.d3d12.GetDebugInterface.bad_iid");
+                void *d = NULL; _ret = (uint32_t)pDbg12(&k_bogus_iid, &d); COM_REL(d);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.d3d12.GetDebugInterface.null_out");
+                _ret = (uint32_t)pDbg12(&k_iid_d3d12_dbg, NULL);
+            PROBE_END();
+        }
+        if (pSer12) {
+            typedef struct { UINT np; const void *p; UINT ns; const void *s; UINT fl; } RS_DESC_;
+            RS_DESC_ rd = { 0, NULL, 0, NULL, 0 };
+            PROBE_BEGIN("p4.gfx.d3d12.SerializeRootSig.null_desc");
+                void *b = NULL, *e = NULL; _ret = (uint32_t)pSer12(NULL, 1, &b, &e); COM_REL(b); COM_REL(e);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.d3d12.SerializeRootSig.bad_ver");
+                void *b = NULL, *e = NULL; _ret = (uint32_t)pSer12(&rd, 99, &b, &e); COM_REL(b); COM_REL(e);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.d3d12.SerializeRootSig.null_blob");
+                void *e = NULL; _ret = (uint32_t)pSer12(&rd, 1, NULL, &e); COM_REL(e);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.d3d12.SerializeRootSig.empty_valid");
+                void *b = NULL, *e = NULL; _ret = (uint32_t)pSer12(&rd, 1, &b, &e); COM_REL(b); COM_REL(e);
+            PROBE_END();
+        }
+    }
+
+    /* 4. D3D9 */
+    {
+        typedef void *(WINAPI *fn_Direct3DCreate9)(UINT);
+        typedef HRESULT (WINAPI *fn_Direct3DCreate9Ex)(UINT, void **);
+        typedef UINT (WINAPI *fn_GetAdapterCount)(void *);
+        typedef HRESULT (WINAPI *fn_CheckDeviceType)(void *, UINT, UINT, UINT, UINT, BOOL);
+        fn_Direct3DCreate9 pD9 = (fn_Direct3DCreate9)gpa("d3d9.dll", "Direct3DCreate9");
+        fn_Direct3DCreate9Ex pD9Ex = (fn_Direct3DCreate9Ex)gpa("d3d9.dll", "Direct3DCreate9Ex");
+        if (pD9) {
+            PROBE_BEGIN("p4.gfx.d3d9.Create9.sdk_zero");
+                void *d = pD9(0); _ret = d != NULL ? 1u : 0u; COM_REL(d);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.d3d9.Create9.sdk_999999");
+                void *d = pD9(999999u); _ret = d != NULL ? 1u : 0u; COM_REL(d);
+            PROBE_END();
+            void *volatile d3d9_v = NULL;
+            PROBE_BEGIN("p4.gfx.d3d9.Create9.valid_32");
+                void *d = pD9(32 /* D3D_SDK_VERSION */); d3d9_v = d; _ret = d != NULL ? 1u : 0u;
+            PROBE_END();
+            void *d3d9 = d3d9_v;
+            if (d3d9) {
+                PROBE_BEGIN("p4.gfx.d3d9.GetAdapterCount.nonzero");
+                    UINT n = ((fn_GetAdapterCount)COM_VTBL(d3d9)[4])(d3d9);
+                    _ret = n > 0u ? 1u : 0u;
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.d3d9.CheckDeviceType.bad_adapter_999");
+                    _ret = (uint32_t)((fn_CheckDeviceType)COM_VTBL(d3d9)[9])(d3d9, 999u, 1 /* HAL */, 22 /* X8R8G8B8 */, 22, TRUE);
+                PROBE_END();
+                COM_REL(d3d9);
+            }
+        }
+        if (pD9Ex) {
+            PROBE_BEGIN("p4.gfx.d3d9.Create9Ex.bad_sdk");
+                void *d = NULL; _ret = (uint32_t)pD9Ex(0, &d); COM_REL(d);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.d3d9.Create9Ex.null_out");
+                _ret = (uint32_t)pD9Ex(32, NULL);
+            PROBE_END();
+        }
+    }
+
+    /* 5. D2D1 & DWrite */
+    {
+        static const GUID k_iid_d2d1 = { 0x06152247, 0x6f50, 0x465a, {0x92,0x45,0x11,0x8b,0xfd,0x3b,0x60,0x07} };
+        typedef HRESULT (WINAPI *fn_D2D1CreateFactory)(UINT, const GUID *, const void *, void **);
+        typedef HRESULT (WINAPI *fn_CreateRectGeo)(void *, const void *, void **);
+        typedef HRESULT (WINAPI *fn_CreatePathGeo)(void *, void **);
+        typedef HRESULT (WINAPI *fn_CreateStroke)(void *, const void *, const float *, UINT, void **);
+        fn_D2D1CreateFactory pD2D = (fn_D2D1CreateFactory)gpa("d2d1.dll", "D2D1CreateFactory");
+        if (pD2D) {
+            PROBE_BEGIN("p4.gfx.d2d1.CreateFactory.bad_type");
+                void *f = NULL; _ret = (uint32_t)pD2D(99, &k_iid_d2d1, NULL, &f); COM_REL(f);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.d2d1.CreateFactory.bad_iid");
+                void *f = NULL; _ret = (uint32_t)pD2D(0, &k_bogus_iid, NULL, &f); COM_REL(f);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.d2d1.CreateFactory.null_out");
+                _ret = (uint32_t)pD2D(0, &k_iid_d2d1, NULL, NULL);
+            PROBE_END();
+            void *fac = NULL;
+            PROBE_BEGIN("p4.gfx.d2d1.CreateFactory.single_threaded");
+                _ret = (uint32_t)pD2D(0, &k_iid_d2d1, NULL, &fac);
+            PROBE_END();
+            if (fac) {
+                PROBE_BEGIN("p4.gfx.d2d1.CreateRectGeo.null_rect");
+                    void *g = NULL; _ret = (uint32_t)((fn_CreateRectGeo)COM_VTBL(fac)[5])(fac, NULL, &g); COM_REL(g);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.d2d1.CreatePathGeo.null_out");
+                    _ret = (uint32_t)((fn_CreatePathGeo)COM_VTBL(fac)[10])(fac, NULL);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.d2d1.CreateStrokeStyle.null_props");
+                    void *s = NULL; _ret = (uint32_t)((fn_CreateStroke)COM_VTBL(fac)[11])(fac, NULL, NULL, 0, &s); COM_REL(s);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.d2d1.CreateRectGeo.valid");
+                    float rc[4] = { 0.0f, 0.0f, 10.0f, 10.0f }; void *g = NULL;
+                    _ret = (uint32_t)((fn_CreateRectGeo)COM_VTBL(fac)[5])(fac, rc, &g); COM_REL(g);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.d2d1.CreateRoundedRectGeo.null_rect");
+                    void *g = NULL; _ret = (uint32_t)((fn_CreateRectGeo)COM_VTBL(fac)[6])(fac, NULL, &g); COM_REL(g);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.d2d1.CreateEllipseGeo.null_ellipse");
+                    void *g = NULL; _ret = (uint32_t)((fn_CreateRectGeo)COM_VTBL(fac)[7])(fac, NULL, &g); COM_REL(g);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.d2d1.CreatePathGeo.valid");
+                    void *g = NULL; _ret = (uint32_t)((fn_CreatePathGeo)COM_VTBL(fac)[10])(fac, &g); COM_REL(g);
+                PROBE_END();
+                COM_REL(fac);
+            }
+        }
+
+        static const GUID k_iid_dwrite = { 0xb859ee5a, 0xd838, 0x4b5b, {0xa2,0xe8,0x1a,0xdc,0x7d,0x93,0xdb,0x48} };
+        typedef HRESULT (WINAPI *fn_DWriteCreateFactory)(UINT, const GUID *, void **);
+        typedef HRESULT (WINAPI *fn_GetSysFontColl)(void *, void **, BOOL);
+        typedef HRESULT (WINAPI *fn_CreateTextFormat)(void *, const WCHAR *, void *, UINT, UINT, UINT, float, const WCHAR *, void **);
+        typedef HRESULT (WINAPI *fn_FindFamilyName)(void *, const WCHAR *, UINT *, BOOL *);
+        fn_DWriteCreateFactory pDW = (fn_DWriteCreateFactory)gpa("dwrite.dll", "DWriteCreateFactory");
+        if (pDW) {
+            PROBE_BEGIN("p4.gfx.dwrite.CreateFactory.bad_type");
+                void *f = NULL; _ret = (uint32_t)pDW(99, &k_iid_dwrite, &f); COM_REL(f);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.dwrite.CreateFactory.bad_iid");
+                void *f = NULL; _ret = (uint32_t)pDW(0, &k_bogus_iid, &f); COM_REL(f);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.dwrite.CreateFactory.null_out");
+                _ret = (uint32_t)pDW(0, &k_iid_dwrite, NULL);
+            PROBE_END();
+            void *dwf = NULL;
+            PROBE_BEGIN("p4.gfx.dwrite.CreateFactory.shared");
+                _ret = (uint32_t)pDW(0 /* SHARED */, &k_iid_dwrite, &dwf);
+            PROBE_END();
+            if (dwf) {
+                PROBE_BEGIN("p4.gfx.dwrite.CreateTextFormat.null_family");
+                    void *tf = NULL;
+                    _ret = (uint32_t)((fn_CreateTextFormat)COM_VTBL(dwf)[15])(dwf, NULL, NULL, 400, 0, 5, 12.0f, L"en-us", &tf);
+                    COM_REL(tf);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.dwrite.CreateTextFormat.zero_size");
+                    void *tf = NULL;
+                    _ret = (uint32_t)((fn_CreateTextFormat)COM_VTBL(dwf)[15])(dwf, L"Arial", NULL, 400, 0, 5, 0.0f, L"en-us", &tf);
+                    COM_REL(tf);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.dwrite.CreateTextFormat.neg_size");
+                    void *tf = NULL;
+                    _ret = (uint32_t)((fn_CreateTextFormat)COM_VTBL(dwf)[15])(dwf, L"Arial", NULL, 400, 0, 5, -5.0f, L"en-us", &tf);
+                    COM_REL(tf);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.dwrite.CreateTextFormat.null_out");
+                    _ret = (uint32_t)((fn_CreateTextFormat)COM_VTBL(dwf)[15])(dwf, L"Arial", NULL, 400, 0, 5, 12.0f, L"en-us", NULL);
+                PROBE_END();
+                void *coll = NULL;
+                if (((fn_GetSysFontColl)COM_VTBL(dwf)[3])(dwf, &coll, FALSE) == 0 && coll) {
+                    PROBE_BEGIN("p4.gfx.dwrite.FindFamilyName.missing");
+                        UINT idx = 0xDEADBEEFu; BOOL ex = TRUE;
+                        HRESULT hr = ((fn_FindFamilyName)COM_VTBL(coll)[5])(coll, L"__NoSuchFont999__", &idx, &ex);
+                        _ret = (uint32_t)hr;
+                        snprintf(_extra, sizeof _extra, "exists=%d", ex ? 1 : 0);
+                    PROBE_END();
+                    COM_REL(coll);
+                }
+                COM_REL(dwf);
+            }
+        }
+    }
+
+    /* 6. D3DCompiler (d3dcompiler_47.dll) */
+    {
+        static const GUID k_iid_refl = { 0x8d536ca1, 0x0cca, 0x4956, {0xa8,0x37,0x78,0x69,0x63,0x75,0x55,0x84} };
+        typedef HRESULT (WINAPI *fn_D3DCompile)(const void *, SIZE_T, const char *, const void *, void *, const char *, const char *, UINT, UINT, void **, void **);
+        typedef HRESULT (WINAPI *fn_D3DReflect)(const void *, SIZE_T, const GUID *, void **);
+        typedef HRESULT (WINAPI *fn_D3DDisassemble)(const void *, SIZE_T, UINT, const char *, void **);
+        typedef HRESULT (WINAPI *fn_D3DStripShader)(const void *, SIZE_T, UINT, void **);
+        typedef void *(WINAPI *fn_BlobPtr)(void *);
+        typedef SIZE_T (WINAPI *fn_BlobSz)(void *);
+        fn_D3DCompile pComp = (fn_D3DCompile)gpa("d3dcompiler_47.dll", "D3DCompile");
+        fn_D3DReflect pRefl = (fn_D3DReflect)gpa("d3dcompiler_47.dll", "D3DReflect");
+        fn_D3DDisassemble pDis = (fn_D3DDisassemble)gpa("d3dcompiler_47.dll", "D3DDisassemble");
+        fn_D3DStripShader pStrip = (fn_D3DStripShader)gpa("d3dcompiler_47.dll", "D3DStripShader");
+        if (pComp) {
+            PROBE_BEGIN("p4.gfx.d3dcompiler.Compile.null_src");
+                void *c = NULL, *e = NULL;
+                _ret = (uint32_t)pComp(NULL, 0, NULL, NULL, NULL, "main", "vs_4_0", 0, 0, &c, &e);
+                COM_REL(c); COM_REL(e);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.d3dcompiler.Compile.syntax_err");
+                const char *bad = "float4 main() : SV_POSITION { @@@ }";
+                void *c = NULL, *e = NULL;
+                _ret = (uint32_t)pComp(bad, strlen(bad), NULL, NULL, NULL, "main", "vs_4_0", 0, 0, &c, &e);
+                COM_REL(c); COM_REL(e);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.d3dcompiler.Compile.bad_target");
+                const char *ok = "float4 main():SV_POSITION{return 0;}";
+                void *c = NULL, *e = NULL;
+                _ret = (uint32_t)pComp(ok, strlen(ok), NULL, NULL, NULL, "main", "vs_9_9", 0, 0, &c, &e);
+                COM_REL(c); COM_REL(e);
+            PROBE_END();
+            void *code = NULL;
+            PROBE_BEGIN("p4.gfx.d3dcompiler.Compile.valid_vs");
+                const char *ok = "float4 main():SV_POSITION{return 0;}";
+                void *e = NULL;
+                _ret = (uint32_t)pComp(ok, strlen(ok), NULL, NULL, NULL, "main", "vs_4_0", 0, 0, &code, &e);
+                COM_REL(e);
+            PROBE_END();
+            if (code) {
+                const void *volatile bc = ((fn_BlobPtr)COM_VTBL(code)[3])(code);
+                volatile SIZE_T bsz = ((fn_BlobSz)COM_VTBL(code)[4])(code);
+                if (pRefl) {
+                    PROBE_BEGIN("p4.gfx.d3dcompiler.Reflect.valid");
+                        void *r = NULL; _ret = (uint32_t)pRefl(bc, bsz, &k_iid_refl, &r); COM_REL(r);
+                    PROBE_END();
+                    PROBE_BEGIN("p4.gfx.d3dcompiler.Reflect.bad_iid");
+                        void *r = NULL; _ret = (uint32_t)pRefl(bc, bsz, &k_bogus_iid, &r); COM_REL(r);
+                    PROBE_END();
+                }
+                if (pDis) {
+                    PROBE_BEGIN("p4.gfx.d3dcompiler.Disassemble.valid");
+                        void *d = NULL; _ret = (uint32_t)pDis(bc, bsz, 0, NULL, &d); COM_REL(d);
+                    PROBE_END();
+                    PROBE_BEGIN("p4.gfx.d3dcompiler.Disassemble.null_bc");
+                        void *d = NULL; _ret = (uint32_t)pDis(NULL, 0, 0, NULL, &d); COM_REL(d);
+                    PROBE_END();
+                }
+                COM_REL(code);
+            }
+            if (pStrip) {
+                PROBE_BEGIN("p4.gfx.d3dcompiler.StripShader.bad_bc");
+                    const char junk[16] = "NOT_DXBC_BYTES!";
+                    void *s = NULL; _ret = (uint32_t)pStrip(junk, sizeof junk, 0, &s); COM_REL(s);
+                PROBE_END();
+            }
+        }
+    }
+
+    /* 7. WIC (windowscodecs.dll) */
+    {
+        static const GUID k_clsid_wic = { 0xcacaf262, 0x9370, 0x4615, {0xa1,0x3b,0x9f,0x55,0x39,0xda,0x4c,0x0a} };
+        static const GUID k_iid_wic   = { 0xec5ec8a9, 0xc395, 0x4314, {0x9c,0x77,0x54,0xd7,0xa9,0x35,0xff,0x70} };
+        static const GUID k_pf_bgra32 = { 0x6fddc324, 0x4e03, 0x4bfe, {0xb1,0x85,0x3d,0x77,0x76,0x8d,0xc9,0x0f} };
+        typedef HRESULT (WINAPI *fn_CoCreateInstance)(const GUID *, void *, DWORD, const GUID *, void **);
+        typedef HRESULT (WINAPI *fn_CreateDecFile)(void *, LPCWSTR, const GUID *, DWORD, UINT, void **);
+        typedef HRESULT (WINAPI *fn_CreateStream)(void *, void **);
+        typedef HRESULT (WINAPI *fn_CreateBitmap)(void *, UINT, UINT, const GUID *, UINT, void **);
+        fn_CoCreateInstance pCci = (fn_CoCreateInstance)gpa("ole32.dll", "CoCreateInstance");
+        if (pCci) {
+            void *wic = NULL;
+            PROBE_BEGIN("p4.gfx.wic.CreateFactory");
+                _ret = (uint32_t)pCci(&k_clsid_wic, NULL, 1 /* CLSCTX_INPROC_SERVER */, &k_iid_wic, &wic);
+            PROBE_END();
+            if (wic) {
+                PROBE_BEGIN("p4.gfx.wic.CreateBitmap.zero_zero");
+                    void *b = NULL;
+                    _ret = (uint32_t)((fn_CreateBitmap)COM_VTBL(wic)[17])(wic, 0, 0, &k_pf_bgra32, 2 /* CacheOnLoad */, &b);
+                    COM_REL(b);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.wic.CreateBitmap.bad_pixel_fmt");
+                    void *b = NULL;
+                    _ret = (uint32_t)((fn_CreateBitmap)COM_VTBL(wic)[17])(wic, 16, 16, &k_bogus_iid, 2, &b);
+                    COM_REL(b);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.wic.CreateDecoderFromFilename.not_found");
+                    void *d = NULL;
+                    _ret = (uint32_t)((fn_CreateDecFile)COM_VTBL(wic)[3])(wic, L"C:\\NoSuchImg_TT_Oracle_999.png", NULL, GENERIC_READ, 0, &d);
+                    COM_REL(d);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.wic.CreateStream.null_out");
+                    _ret = (uint32_t)((fn_CreateStream)COM_VTBL(wic)[14])(wic, NULL);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.wic.CreateBitmap.valid_16x16");
+                    void *b = NULL;
+                    _ret = (uint32_t)((fn_CreateBitmap)COM_VTBL(wic)[17])(wic, 16, 16, &k_pf_bgra32, 2, &b);
+                    COM_REL(b);
+                PROBE_END();
+                PROBE_BEGIN("p4.gfx.wic.CreateStream.valid");
+                    void *s = NULL;
+                    _ret = (uint32_t)((fn_CreateStream)COM_VTBL(wic)[14])(wic, &s);
+                    COM_REL(s);
+                PROBE_END();
+                COM_REL(wic);
+            }
+        }
+    }
+
+    /* 8. GDI+ (gdiplus.dll) */
+    {
+        typedef struct { UINT32 ver; void *cb; BOOL no_bg; BOOL no_ext; } GP_IN_;
+        typedef int (WINAPI *fn_GdiplusStartup)(ULONG_PTR *, const GP_IN_ *, void *);
+        typedef void (WINAPI *fn_GdiplusShutdown)(ULONG_PTR);
+        typedef int (WINAPI *fn_CreateBmpScan0)(int, int, int, int, BYTE *, void **);
+        typedef int (WINAPI *fn_DisposeImg)(void *);
+        typedef int (WINAPI *fn_DeleteBrush)(void *);
+        typedef int (WINAPI *fn_CreateSolidFill)(DWORD, void **);
+        typedef int (WINAPI *fn_CreateMatrix2)(float, float, float, float, float, float, void **);
+        typedef int (WINAPI *fn_InvertMatrix)(void *);
+        typedef int (WINAPI *fn_DeleteMatrix)(void *);
+        fn_GdiplusStartup pUp = (fn_GdiplusStartup)gpa("gdiplus.dll", "GdiplusStartup");
+        fn_GdiplusShutdown pDown = (fn_GdiplusShutdown)gpa("gdiplus.dll", "GdiplusShutdown");
+        fn_CreateBmpScan0 pBmp = (fn_CreateBmpScan0)gpa("gdiplus.dll", "GdipCreateBitmapFromScan0");
+        fn_DisposeImg pDisp = (fn_DisposeImg)gpa("gdiplus.dll", "GdipDisposeImage");
+        fn_DeleteBrush pDelBr = (fn_DeleteBrush)gpa("gdiplus.dll", "GdipDeleteBrush");
+        fn_CreateSolidFill pFill = (fn_CreateSolidFill)gpa("gdiplus.dll", "GdipCreateSolidFill");
+        fn_CreateMatrix2 pMat2 = (fn_CreateMatrix2)gpa("gdiplus.dll", "GdipCreateMatrix2");
+        fn_InvertMatrix pInv = (fn_InvertMatrix)gpa("gdiplus.dll", "GdipInvertMatrix");
+        fn_DeleteMatrix pDelM = (fn_DeleteMatrix)gpa("gdiplus.dll", "GdipDeleteMatrix");
+        if (pUp && pDown) {
+            PROBE_BEGIN("p4.gfx.gdiplus.Startup.null_token");
+                GP_IN_ in = { 1, NULL, FALSE, FALSE };
+                _ret = (uint32_t)pUp(NULL, &in, NULL);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.gdiplus.Startup.bad_version_99");
+                ULONG_PTR tok = 0; GP_IN_ in = { 99, NULL, FALSE, FALSE };
+                _ret = (uint32_t)pUp(&tok, &in, NULL);
+                if (_ret == 0 && tok) pDown(tok);
+            PROBE_END();
+            ULONG_PTR tok = 0;
+            PROBE_BEGIN("p4.gfx.gdiplus.Startup.valid_v1");
+                GP_IN_ in = { 1, NULL, FALSE, FALSE };
+                _ret = (uint32_t)pUp(&tok, &in, NULL);
+            PROBE_END();
+            if (tok) {
+                if (pBmp && pDisp) {
+                    PROBE_BEGIN("p4.gfx.gdiplus.CreateBitmapFromScan0.zero_zero");
+                        void *b = NULL; _ret = (uint32_t)pBmp(0, 0, 0, 0x26200A /* 32bppARGB */, NULL, &b); if (b) pDisp(b);
+                    PROBE_END();
+                    PROBE_BEGIN("p4.gfx.gdiplus.CreateBitmapFromScan0.neg_dim");
+                        void *b = NULL; _ret = (uint32_t)pBmp(-10, 10, 0, 0x26200A, NULL, &b); if (b) pDisp(b);
+                    PROBE_END();
+                    PROBE_BEGIN("p4.gfx.gdiplus.CreateBitmapFromScan0.bad_fmt");
+                        void *b = NULL; _ret = (uint32_t)pBmp(10, 10, 0, 0x123456, NULL, &b); if (b) pDisp(b);
+                    PROBE_END();
+                }
+                if (pDelBr) {
+                    PROBE_BEGIN("p4.gfx.gdiplus.DeleteBrush.null");
+                        _ret = (uint32_t)pDelBr(NULL);
+                    PROBE_END();
+                }
+                if (pFill) {
+                    PROBE_BEGIN("p4.gfx.gdiplus.CreateSolidFill.null_out");
+                        _ret = (uint32_t)pFill(0xFF000000u, NULL);
+                    PROBE_END();
+                }
+                if (pFill && pDelBr) {
+                    PROBE_BEGIN("p4.gfx.gdiplus.CreateSolidFill.valid");
+                        void *br = NULL; _ret = (uint32_t)pFill(0xFF112233u, &br); if (br) pDelBr(br);
+                    PROBE_END();
+                }
+                if (pMat2 && pInv && pDelM) {
+                    PROBE_BEGIN("p4.gfx.gdiplus.InvertMatrix.singular");
+                        void *m = NULL;
+                        int st = pMat2(0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, &m);
+                        _ret = (st == 0 && m) ? (uint32_t)pInv(m) : (uint32_t)st;
+                        if (m) pDelM(m);
+                    PROBE_END();
+                    PROBE_BEGIN("p4.gfx.gdiplus.InvertMatrix.identity");
+                        void *m = NULL;
+                        int st = pMat2(1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, &m);
+                        _ret = (st == 0 && m) ? (uint32_t)pInv(m) : (uint32_t)st;
+                        if (m) pDelM(m);
+                    PROBE_END();
+                }
+                pDown(tok);
+            }
+        }
+    }
+
+    /* 9. DWM, OpenGL, DDraw, DXCore, DComp */
+    {
+        typedef HRESULT (WINAPI *fn_DwmIsComp)(BOOL *);
+        typedef HRESULT (WINAPI *fn_DwmGetAttr)(HWND, DWORD, PVOID, DWORD);
+        typedef HRESULT (WINAPI *fn_DwmSetAttr)(HWND, DWORD, LPCVOID, DWORD);
+        typedef HRESULT (WINAPI *fn_DwmExtend)(HWND, const void *);
+        fn_DwmIsComp pDwmC = (fn_DwmIsComp)gpa("dwmapi.dll", "DwmIsCompositionEnabled");
+        fn_DwmGetAttr pDwmG = (fn_DwmGetAttr)gpa("dwmapi.dll", "DwmGetWindowAttribute");
+        fn_DwmSetAttr pDwmS = (fn_DwmSetAttr)gpa("dwmapi.dll", "DwmSetWindowAttribute");
+        fn_DwmExtend pDwmE = (fn_DwmExtend)gpa("dwmapi.dll", "DwmExtendFrameIntoClientArea");
+        if (pDwmC) {
+            PROBE_BEGIN("p4.gfx.dwm.IsCompositionEnabled.null");
+                _ret = (uint32_t)pDwmC(NULL);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.dwm.IsCompositionEnabled.valid");
+                BOOL en = FALSE;
+                HRESULT hr = pDwmC(&en);
+                _ret = (uint32_t)hr;
+                snprintf(_extra, sizeof _extra, "en=%d", en ? 1 : 0);
+            PROBE_END();
+        }
+        if (pDwmG) {
+            PROBE_BEGIN("p4.gfx.dwm.GetWindowAttribute.null_hwnd");
+                DWORD v = 0; _ret = (uint32_t)pDwmG(NULL, 1, &v, sizeof v);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.dwm.GetWindowAttribute.bogus_hwnd");
+                DWORD v = 0; _ret = (uint32_t)pDwmG((HWND)g_bogus_h, 1, &v, sizeof v);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.dwm.GetWindowAttribute.bad_attr");
+                DWORD v = 0; _ret = (uint32_t)pDwmG(GetDesktopWindow(), 9999, &v, sizeof v);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.dwm.GetWindowAttribute.small_cb");
+                BYTE v = 0; _ret = (uint32_t)pDwmG(GetDesktopWindow(), 1, &v, 1);
+            PROBE_END();
+        }
+        if (pDwmS) {
+            PROBE_BEGIN("p4.gfx.dwm.SetWindowAttribute.bogus_hwnd");
+                DWORD v = 1; _ret = (uint32_t)pDwmS((HWND)g_bogus_h, 2, &v, sizeof v);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.dwm.SetWindowAttribute.bad_attr");
+                DWORD v = 1; _ret = (uint32_t)pDwmS(GetDesktopWindow(), 9999, &v, sizeof v);
+            PROBE_END();
+        }
+        if (pDwmE) {
+            PROBE_BEGIN("p4.gfx.dwm.ExtendFrame.bogus_hwnd");
+                int m[4] = {0,0,0,0}; _ret = (uint32_t)pDwmE((HWND)g_bogus_h, m);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.dwm.ExtendFrame.null_margins");
+                _ret = (uint32_t)pDwmE(GetDesktopWindow(), NULL);
+            PROBE_END();
+        }
+
+        /* OpenGL (opengl32.dll) */
+        typedef HGLRC (WINAPI *fn_wglCreateContext)(HDC);
+        typedef BOOL (WINAPI *fn_wglDeleteContext)(HGLRC);
+        typedef BOOL (WINAPI *fn_wglMakeCurrent)(HDC, HGLRC);
+        typedef PROC (WINAPI *fn_wglGetProcAddress)(LPCSTR);
+        typedef BOOL (WINAPI *fn_wglShareLists)(HGLRC, HGLRC);
+        fn_wglCreateContext pWglC = (fn_wglCreateContext)gpa("opengl32.dll", "wglCreateContext");
+        fn_wglDeleteContext pWglD = (fn_wglDeleteContext)gpa("opengl32.dll", "wglDeleteContext");
+        fn_wglMakeCurrent pWglM = (fn_wglMakeCurrent)gpa("opengl32.dll", "wglMakeCurrent");
+        fn_wglGetProcAddress pWglP = (fn_wglGetProcAddress)gpa("opengl32.dll", "wglGetProcAddress");
+        fn_wglShareLists pWglS = (fn_wglShareLists)gpa("opengl32.dll", "wglShareLists");
+        if (pWglC) {
+            PROBE_BEGIN("p4.gfx.wgl.CreateContext.null");
+                HGLRC r = pWglC(NULL); _ret = r != NULL ? 1u : 0u; if (r && pWglD) pWglD(r);
+            PROBE_END();
+        }
+        if (pWglD) {
+            PROBE_BEGIN("p4.gfx.wgl.DeleteContext.null");
+                _ret = (uint32_t)pWglD(NULL);
+            PROBE_END();
+        }
+        if (pWglM) {
+            PROBE_BEGIN("p4.gfx.wgl.MakeCurrent.null_bogus");
+                _ret = (uint32_t)pWglM(NULL, (HGLRC)g_bogus_h);
+            PROBE_END();
+        }
+        if (pWglP) {
+            PROBE_BEGIN("p4.gfx.wgl.GetProcAddress.null");
+                _ret = pWglP(NULL) != NULL ? 1u : 0u;
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.wgl.GetProcAddress.empty");
+                _ret = pWglP("") != NULL ? 1u : 0u;
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.wgl.GetProcAddress.unknown");
+                _ret = pWglP("__no_such_gl_fn__") != NULL ? 1u : 0u;
+            PROBE_END();
+        }
+        if (pWglS) {
+            PROBE_BEGIN("p4.gfx.wgl.ShareLists.null_null");
+                _ret = (uint32_t)pWglS(NULL, NULL);
+            PROBE_END();
+        }
+
+        /* DDraw, DXCore, DComp */
+        static const GUID k_iid_dd7    = { 0x15e65ec0, 0x3b9c, 0x11d2, {0xb9,0x2f,0x00,0x60,0x97,0x97,0xea,0x5b} };
+        static const GUID k_iid_dxcore = { 0x78ee5945, 0xc36e, 0x4b13, {0xa6,0x69,0x00,0x5d,0xd1,0x1c,0x0f,0x06} };
+        static const GUID k_iid_dcomp  = { 0xc37ea93a, 0xe7aa, 0x450d, {0xb1,0x6f,0x97,0x46,0xcb,0x04,0x07,0xf3} };
+        typedef HRESULT (WINAPI *fn_DirectDrawCreate)(GUID *, void **, void *);
+        typedef HRESULT (WINAPI *fn_DirectDrawCreateEx)(GUID *, void **, const GUID *, void *);
+        typedef HRESULT (WINAPI *fn_DXCoreCreate)(const GUID *, void **);
+        typedef HRESULT (WINAPI *fn_DCompCreate)(void *, const GUID *, void **);
+        fn_DirectDrawCreate pDD = (fn_DirectDrawCreate)gpa("ddraw.dll", "DirectDrawCreate");
+        fn_DirectDrawCreateEx pDDEx = (fn_DirectDrawCreateEx)gpa("ddraw.dll", "DirectDrawCreateEx");
+        fn_DXCoreCreate pDXC = (fn_DXCoreCreate)gpa("dxcore.dll", "DXCoreCreateAdapterFactory");
+        fn_DCompCreate pDComp = (fn_DCompCreate)gpa("dcomp.dll", "DCompositionCreateDevice");
+        if (pDD) {
+            PROBE_BEGIN("p4.gfx.ddraw.Create.null_out");
+                _ret = (uint32_t)pDD(NULL, NULL, NULL);
+            PROBE_END();
+        }
+        if (pDDEx) {
+            PROBE_BEGIN("p4.gfx.ddraw.CreateEx.bad_iid");
+                void *d = NULL; _ret = (uint32_t)pDDEx(NULL, &d, &k_bogus_iid, NULL); COM_REL(d);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.ddraw.CreateEx.null_out");
+                _ret = (uint32_t)pDDEx(NULL, NULL, &k_iid_dd7, NULL);
+            PROBE_END();
+        }
+        if (pDXC) {
+            PROBE_BEGIN("p4.gfx.dxcore.CreateAdapterFactory.bad_iid");
+                void *f = NULL; _ret = (uint32_t)pDXC(&k_bogus_iid, &f); COM_REL(f);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.dxcore.CreateAdapterFactory.null_out");
+                _ret = (uint32_t)pDXC(&k_iid_dxcore, NULL);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.dxcore.CreateAdapterFactory.valid");
+                void *f = NULL; _ret = (uint32_t)pDXC(&k_iid_dxcore, &f); COM_REL(f);
+            PROBE_END();
+        }
+        if (pDComp) {
+            PROBE_BEGIN("p4.gfx.dcomp.CreateDevice.bad_iid");
+                void *d = NULL; _ret = (uint32_t)pDComp(NULL, &k_bogus_iid, &d); COM_REL(d);
+            PROBE_END();
+            PROBE_BEGIN("p4.gfx.dcomp.CreateDevice.null_out");
+                _ret = (uint32_t)pDComp(NULL, &k_iid_dcomp, NULL);
+            PROBE_END();
+        }
+    }
+    #undef COM_REL
+    #undef COM_VTBL
+}
+
 int main(void)
 {
 #ifndef _MSC_VER
@@ -3997,6 +4712,7 @@ int main(void)
     probe_pass3_kernel32_deep();
     probe_pass3_advapi_user_gdi();
     probe_pass3_com_shell_net_dx();
+    probe_pass4_graphics();
 
     DeleteFileW(g_tmp_file);
     return 0;
