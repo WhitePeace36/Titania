@@ -128,6 +128,7 @@ constexpr HRESULT DPERR_NOMESSAGES_        = make_hr(1, 0x877, 190);
 constexpr HRESULT DPERR_NOSESSIONS_        = make_hr(1, 0x877, 220);
 constexpr HRESULT DPERR_UNAVAILABLE_       = make_hr(1, 0x877, 250);
 constexpr HRESULT DPERR_UNINITIALIZED_     = make_hr(1, 0x877, 320);
+constexpr HRESULT DPERR_INVALIDPARAMS_     = E_INVALIDARG;
 constexpr HRESULT DPERR_NOTLOBBIED_        = make_hr(1, 0x877, 1070);
 
 constexpr HRESULT DPN_OK_                  = S_OK;
@@ -1246,9 +1247,19 @@ struct DPCAPS_ {
     DWORD dwHundredBaud, dwLatency, dwMaxLocalPlayers, dwHeaderLength, dwTimeout;
 };
 
+struct DPNAME_ {
+    DWORD dwSize;
+    DWORD dwFlags;
+    union { WCHAR *lpszShortName; char *lpszShortNameA; };
+    union { WCHAR *lpszLongName;  char *lpszLongNameA; };
+};
+static_assert(sizeof(DPNAME_) == (TT_64 ? 24 : 16), "DPNAME ABI");
+
 struct DPPlayer {
-    DWORD id;
+    DWORD id = 0;
+    DWORD flags = 0;
     std::string short_name, long_name;
+    std::vector<WCHAR> short_name_w, long_name_w;
     std::vector<BYTE> data;
 };
 
@@ -1351,38 +1362,139 @@ static ULONG WINAPI dp4_AddRef(DP4Obj *self) { return (ULONG)self->ref.fetch_add
 static ULONG WINAPI dp4_Release(DP4Obj *self) { LONG r = self->ref.fetch_sub(1, std::memory_order_acq_rel) - 1; if (r == 0) delete self; return (ULONG)r; }
 static HRESULT WINAPI dp4_AddPlayerToGroup(DP4Obj *s, DWORD, DWORD) { std::lock_guard<std::mutex> l(s->mtx); return s->session_open ? DP_OK_ : DPERR_UNINITIALIZED_; }
 static HRESULT WINAPI dp4_Close(DP4Obj *s) { std::lock_guard<std::mutex> l(s->mtx); s->session_open = false; s->players.clear(); s->groups.clear(); s->inbox.clear(); return DP_OK_; }
-static HRESULT WINAPI dp4_CreateGroup(DP4Obj *s, DWORD *pid, void *, void *data, DWORD sz, DWORD)
+static void dp_read_name(const void *name_ptr, bool ansi, DPPlayer &dst)
 {
-    if (!pid || !tt_mem_writable(pid, 4)) return E_POINTER;
+    if (!name_ptr || !tt_mem_readable(name_ptr, sizeof(DPNAME_))) return;
+    DPNAME_ dn{};
+    memcpy(&dn, name_ptr, sizeof(dn));
+    if (ansi) {
+        if (dn.lpszShortNameA) {
+            for (size_t i = 0; i < 256 && tt_mem_readable(dn.lpszShortNameA + i, 1); i++) {
+                char c = dn.lpszShortNameA[i];
+                if (!c) break;
+                dst.short_name.push_back(c);
+                dst.short_name_w.push_back((WCHAR)(unsigned char)c);
+            }
+            if (!dst.short_name_w.empty()) dst.short_name_w.push_back(0);
+        }
+        if (dn.lpszLongNameA) {
+            for (size_t i = 0; i < 256 && tt_mem_readable(dn.lpszLongNameA + i, 1); i++) {
+                char c = dn.lpszLongNameA[i];
+                if (!c) break;
+                dst.long_name.push_back(c);
+                dst.long_name_w.push_back((WCHAR)(unsigned char)c);
+            }
+            if (!dst.long_name_w.empty()) dst.long_name_w.push_back(0);
+        }
+    } else {
+        if (dn.lpszShortName) {
+            for (size_t i = 0; i < 256 && tt_mem_readable(dn.lpszShortName + i, 2); i++) {
+                WCHAR c = dn.lpszShortName[i];
+                if (!c) break;
+                dst.short_name_w.push_back(c);
+                dst.short_name.push_back(c < 0x80 ? (char)c : '?');
+            }
+            if (!dst.short_name_w.empty()) dst.short_name_w.push_back(0);
+        }
+        if (dn.lpszLongName) {
+            for (size_t i = 0; i < 256 && tt_mem_readable(dn.lpszLongName + i, 2); i++) {
+                WCHAR c = dn.lpszLongName[i];
+                if (!c) break;
+                dst.long_name_w.push_back(c);
+                dst.long_name.push_back(c < 0x80 ? (char)c : '?');
+            }
+            if (!dst.long_name_w.empty()) dst.long_name_w.push_back(0);
+        }
+    }
+}
+
+static HRESULT dp4_create_group_impl(DP4Obj *s, DWORD *pid, void *name_ptr, void *data, DWORD sz, DWORD flags, bool ansi)
+{
+    {
+        std::lock_guard<std::mutex> l(s->mtx);
+        if (!s->initialized) return DPERR_UNINITIALIZED_;
+        if (!s->session_open) return DPERR_INVALIDPARAMS_;
+    }
+    if (!pid || !tt_mem_writable(pid, 4)) return DPERR_INVALIDPARAMS_;
     if (sz > 0x100000u) return E_INVALIDARG;
     if (sz > 0 && (!data || !tt_mem_readable(data, sz))) return E_POINTER;
+    DPPlayer g;
+    g.flags = flags | 0x8u /* DPPLAYER_LOCAL */;
+    dp_read_name(name_ptr, ansi, g);
+    if (sz > 0) g.data.assign((const BYTE *)data, (const BYTE *)data + sz);
     std::lock_guard<std::mutex> l(s->mtx);
     DWORD id = s->next_id++;
-    DPPlayer g = {}; g.id = id;
-    if (sz > 0) g.data.assign((const BYTE *)data, (const BYTE *)data + sz);
+    g.id = id;
     s->groups[id] = std::move(g);
     *pid = id;
     return DP_OK_;
 }
-static HRESULT WINAPI dp4_CreatePlayer(DP4Obj *s, DWORD *pid, void *, HANDLE, void *data, DWORD sz, DWORD)
+static HRESULT WINAPI dp4_CreateGroup(DP4Obj *s, DWORD *pid, void *n, void *data, DWORD sz, DWORD f)
+{ return dp4_create_group_impl(s, pid, n, data, sz, f, false); }
+
+static HRESULT dp4_create_player_impl(DP4Obj *s, DWORD *pid, void *name_ptr, HANDLE, void *data, DWORD sz, DWORD flags, bool ansi)
 {
-    if (!pid || !tt_mem_writable(pid, 4)) return E_POINTER;
+    {
+        std::lock_guard<std::mutex> l(s->mtx);
+        if (!s->initialized) return DPERR_UNINITIALIZED_;
+        if (!s->session_open) return DPERR_INVALIDPARAMS_;
+    }
+    if (!pid || !tt_mem_writable(pid, 4)) return DPERR_INVALIDPARAMS_;
     if (sz > 0x100000u) return E_INVALIDARG;
     if (sz > 0 && (!data || !tt_mem_readable(data, sz))) return E_POINTER;
+    DPPlayer p;
+    p.flags = flags | 0x8u /* DPPLAYER_LOCAL */;
+    dp_read_name(name_ptr, ansi, p);
+    if (sz > 0) p.data.assign((const BYTE *)data, (const BYTE *)data + sz);
     std::lock_guard<std::mutex> l(s->mtx);
     DWORD id = s->next_id++;
-    DPPlayer p = {}; p.id = id;
-    if (sz > 0) p.data.assign((const BYTE *)data, (const BYTE *)data + sz);
+    p.id = id;
     s->players[id] = std::move(p);
     *pid = id;
     return DP_OK_;
 }
+static HRESULT WINAPI dp4_CreatePlayer(DP4Obj *s, DWORD *pid, void *n, HANDLE e, void *data, DWORD sz, DWORD f)
+{ return dp4_create_player_impl(s, pid, n, e, data, sz, f, false); }
 static HRESULT WINAPI dp4_DelPlayerFromGroup(DP4Obj *, DWORD, DWORD) { return DP_OK_; }
 static HRESULT WINAPI dp4_DestroyGroup(DP4Obj *s, DWORD id) { std::lock_guard<std::mutex> l(s->mtx); return s->groups.erase(id) ? DP_OK_ : DPERR_INVALIDGROUP_; }
 static HRESULT WINAPI dp4_DestroyPlayer(DP4Obj *s, DWORD id) { std::lock_guard<std::mutex> l(s->mtx); return s->players.erase(id) ? DP_OK_ : DPERR_INVALIDPLAYER_; }
 static HRESULT WINAPI dp4_EnumGroupPlayers(DP4Obj *, DWORD, GUID *, void *, void *, DWORD) { return DP_OK_; }
-static HRESULT WINAPI dp4_EnumGroups(DP4Obj *, GUID *, void *, void *, DWORD) { return DP_OK_; }
-static HRESULT WINAPI dp4_EnumPlayers(DP4Obj *, GUID *, void *, void *, DWORD) { return DP_OK_; }
+
+static HRESULT dp4_enum_players_or_groups_impl(DP4Obj *s, GUID *, void *cb_ptr, void *ctx, DWORD flags, bool is_group, bool ansi)
+{
+    if (!cb_ptr) return DPERR_INVALIDPARAMS_;
+    std::vector<DPPlayer> snap;
+    {
+        std::lock_guard<std::mutex> l(s->mtx);
+        if (!s->initialized) return DPERR_UNINITIALIZED_;
+        if (!s->session_open) return DPERR_NOSESSIONS_;
+        if ((flags & 0x10u /* DPENUMPLAYERS_REMOTE */) && !(flags & 0x8u /* DPENUMPLAYERS_LOCAL */))
+            return DP_OK_;
+        const auto &src = is_group ? s->groups : s->players;
+        snap.reserve(src.size());
+        for (const auto &kv : src) snap.push_back(kv.second);
+    }
+    using EnumPlayersCb = BOOL (WINAPI *)(DWORD, DWORD, const DPNAME_ *, DWORD, void *);
+    auto cb = (EnumPlayersCb)cb_ptr;
+    for (auto &p : snap) {
+        DPNAME_ dn{};
+        dn.dwSize = sizeof(dn);
+        if (ansi) {
+            dn.lpszShortNameA = p.short_name.empty() ? nullptr : const_cast<char *>(p.short_name.c_str());
+            dn.lpszLongNameA = p.long_name.empty() ? nullptr : const_cast<char *>(p.long_name.c_str());
+        } else {
+            dn.lpszShortName = p.short_name_w.empty() ? nullptr : p.short_name_w.data();
+            dn.lpszLongName = p.long_name_w.empty() ? nullptr : p.long_name_w.data();
+        }
+        if (!cb(p.id, is_group ? 0u /* DPPLAYERTYPE_GROUP */ : 1u /* DPPLAYERTYPE_PLAYER */, &dn, p.flags, ctx))
+            break;
+    }
+    return DP_OK_;
+}
+static HRESULT WINAPI dp4_EnumGroups(DP4Obj *s, GUID *g, void *cb, void *ctx, DWORD f)
+{ return dp4_enum_players_or_groups_impl(s, g, cb, ctx, f, true, false); }
+static HRESULT WINAPI dp4_EnumPlayers(DP4Obj *s, GUID *g, void *cb, void *ctx, DWORD f)
+{ return dp4_enum_players_or_groups_impl(s, g, cb, ctx, f, false, false); }
 
 #pragma pack(push, 1)
 struct DP_SockAddrIn_ {
@@ -2041,14 +2153,14 @@ static ULONG   WINAPI dp4a_AddRef(void *p) { return dp4_AddRef(dp4_from_a(p)); }
 static ULONG   WINAPI dp4a_Release(void *p) { return dp4_Release(dp4_from_a(p)); }
 static HRESULT WINAPI dp4a_AddPlayerToGroup(void *p, DWORD g, DWORD pl) { return dp4_AddPlayerToGroup(dp4_from_a(p), g, pl); }
 static HRESULT WINAPI dp4a_Close(void *p) { return dp4_Close(dp4_from_a(p)); }
-static HRESULT WINAPI dp4a_CreateGroup(void *p, DWORD *id, void *n, void *d, DWORD s, DWORD f) { return dp4_CreateGroup(dp4_from_a(p), id, n, d, s, f); }
-static HRESULT WINAPI dp4a_CreatePlayer(void *p, DWORD *id, void *n, HANDLE e, void *d, DWORD s, DWORD f) { return dp4_CreatePlayer(dp4_from_a(p), id, n, e, d, s, f); }
+static HRESULT WINAPI dp4a_CreateGroup(void *p, DWORD *id, void *n, void *d, DWORD s, DWORD f) { return dp4_create_group_impl(dp4_from_a(p), id, n, d, s, f, true); }
+static HRESULT WINAPI dp4a_CreatePlayer(void *p, DWORD *id, void *n, HANDLE e, void *d, DWORD s, DWORD f) { return dp4_create_player_impl(dp4_from_a(p), id, n, e, d, s, f, true); }
 static HRESULT WINAPI dp4a_DelPlayerFromGroup(void *p, DWORD g, DWORD pl) { return dp4_DelPlayerFromGroup(dp4_from_a(p), g, pl); }
 static HRESULT WINAPI dp4a_DestroyGroup(void *p, DWORD id) { return dp4_DestroyGroup(dp4_from_a(p), id); }
 static HRESULT WINAPI dp4a_DestroyPlayer(void *p, DWORD id) { return dp4_DestroyPlayer(dp4_from_a(p), id); }
 static HRESULT WINAPI dp4a_EnumGroupPlayers(void *p, DWORD g, GUID *i, void *cb, void *ctx, DWORD f) { return dp4_EnumGroupPlayers(dp4_from_a(p), g, i, cb, ctx, f); }
-static HRESULT WINAPI dp4a_EnumGroups(void *p, GUID *i, void *cb, void *ctx, DWORD f) { return dp4_EnumGroups(dp4_from_a(p), i, cb, ctx, f); }
-static HRESULT WINAPI dp4a_EnumPlayers(void *p, GUID *i, void *cb, void *ctx, DWORD f) { return dp4_EnumPlayers(dp4_from_a(p), i, cb, ctx, f); }
+static HRESULT WINAPI dp4a_EnumGroups(void *p, GUID *i, void *cb, void *ctx, DWORD f) { return dp4_enum_players_or_groups_impl(dp4_from_a(p), i, cb, ctx, f, true, true); }
+static HRESULT WINAPI dp4a_EnumPlayers(void *p, GUID *i, void *cb, void *ctx, DWORD f) { return dp4_enum_players_or_groups_impl(dp4_from_a(p), i, cb, ctx, f, false, true); }
 static HRESULT WINAPI dp4a_EnumSessions(void *p, void *d, DWORD t, void *cb, void *ctx, DWORD f) { return dp4_enum_sessions_impl(dp4_from_a(p), d, t, cb, ctx, f, true); }
 static HRESULT WINAPI dp4a_GetCaps(void *p, DPCAPS_ *c, DWORD f) { return dp4_GetCaps(dp4_from_a(p), c, f); }
 static HRESULT WINAPI dp4a_GetGroupData(void *p, DWORD id, void *b, DWORD *s, DWORD f) { return dp4_GetGroupData(dp4_from_a(p), id, b, s, f); }

@@ -45,7 +45,11 @@ enum : DWORD { DXVA2_VideoDecoderRenderTarget = 0, DXVA2_VideoProcessorRenderTar
 /* the IDirect3DDevice9 methods used here, by vtable slot (d3d9.h order) */
 namespace {
 HRESULT d3d9_create_render_target(void *dev, UINT w, UINT h, UINT fmt, void **s, HANDLE *sh)
-{ return tt_d3d::call<HRESULT>(dev, 28, w, h, fmt, (UINT)0 /* D3DMULTISAMPLE_NONE */, (DWORD)0, (BOOL)FALSE, s, sh); }
+{
+    HRESULT hr = tt_d3d::call<HRESULT>(dev, 28, w, h, fmt, (UINT)0 /* D3DMULTISAMPLE_NONE */, (DWORD)0, (BOOL)TRUE, s, sh);
+    if (hr < 0) hr = tt_d3d::call<HRESULT>(dev, 28, w, h, fmt, (UINT)0 /* D3DMULTISAMPLE_NONE */, (DWORD)0, (BOOL)FALSE, s, sh);
+    return hr;
+}
 HRESULT d3d9_stretch_rect(void *dev, void *src, const RECT *sr, void *dst, const RECT *dr, UINT filter)
 { return tt_d3d::call<HRESULT>(dev, 34, src, sr, dst, dr, filter); }
 HRESULT d3d9_create_offscreen(void *dev, UINT w, UINT h, UINT fmt, UINT pool, void **s, HANDLE *sh)

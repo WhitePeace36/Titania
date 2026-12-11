@@ -3986,7 +3986,7 @@ public:
                 if (SUCCEEDED(pCreateSurf(dd, &rtsd, (void **)&rt, nullptr)) && rt) {
                     D3DRM_DDSD1_ zsd{};
                     zsd.dwSize = D3DRM_SD1_SIZE;
-                    zsd.dwFlags = 1u | 2u | 4u | 0x00020000u /* DDSD_CAPS | DDSD_HEIGHT | DDSD_WIDTH | DDSD_ZBUFFERBITDEPTH */;
+                    zsd.dwFlags = 1u | 2u | 4u | 0x00000040u /* DDSD_CAPS | DDSD_HEIGHT | DDSD_WIDTH | DDSD_ZBUFFERBITDEPTH */;
                     zsd.dwWidth = (DWORD)w;
                     zsd.dwHeight = (DWORD)h;
                     zsd.dwMipMapCount = 16; /* union with dwZBufferBitDepth */

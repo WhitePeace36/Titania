@@ -764,6 +764,7 @@ struct Renderer {
             return;
         }
         case FX_OPACITY: for (float &v : fx.c[0]) v = e.f(0)[0]; simple(o, fx, OP_SCALE, a); return;
+        case FX_POINT_SPECULAR: simple(o, fx, OP_COPY, a); return;
         case FX_TINT: premultiplied(e.f(0), fx.c[0]); clamp_if(1); simple(o, fx, OP_SCALE, a); return;
         case FX_PREMULTIPLY: simple(o, fx, OP_PREMULTIPLY, a); return;
         case FX_UNPREMULTIPLY: simple(o, fx, OP_UNPREMULTIPLY, a); return;

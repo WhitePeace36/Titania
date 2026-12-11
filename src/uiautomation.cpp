@@ -316,6 +316,7 @@ TT_GUID(CLSID_CUIAutomation8_,                0xe22ad333, 0xb25f, 0x460c, 0x83, 
 TT_GUID(IID_IUIAutomation_,                   0x30cbe57d, 0xd9d0, 0x452a, 0xab, 0x13, 0x7a, 0xc5, 0xac, 0x48, 0x25, 0xee);
 TT_GUID(IID_IUIAutomation2_,                  0x34723aff, 0x0c9d, 0x49d0, 0x98, 0x96, 0x7a, 0xb5, 0x2d, 0xf8, 0xcd, 0x8a);
 TT_GUID(IID_IUIAutomationElement_,            0xd22108aa, 0x8ac5, 0x49a5, 0x83, 0x7b, 0x37, 0xbb, 0xb3, 0xd7, 0x59, 0x1e);
+TT_GUID(IID_IUIAutomationElement2_,           0x6749c683, 0xf70d, 0x4487, 0xa6, 0x98, 0x5f, 0x79, 0xd5, 0x52, 0x90, 0xd6);
 TT_GUID(IID_IUIAutomationElementArray_,       0x14314595, 0xb4bc, 0x4055, 0x95, 0xf2, 0x58, 0xf2, 0xe4, 0x2c, 0x98, 0x55);
 TT_GUID(IID_IUIAutomationCondition_,          0x352ffba8, 0x0973, 0x437c, 0xa6, 0x1f, 0xf6, 0x4c, 0xaf, 0xd8, 0x1d, 0xf9);
 TT_GUID(IID_IUIAutomationBoolCondition_,      0x1b4e1f2e, 0x75eb, 0x4d0b, 0x89, 0x52, 0x5a, 0x69, 0x98, 0x8e, 0x23, 0x07);
@@ -534,6 +535,15 @@ struct IUIAutomationElement_ : IUnknown {
     virtual HRESULT WINAPI get_CachedFlowsTo(IUIAutomationElementArray_ **retVal) = 0;
     virtual HRESULT WINAPI get_CachedProviderDescription(BSTR *retVal) = 0;
     virtual HRESULT WINAPI GetClickablePoint(POINT *clickable, BOOL *gotClickable) = 0;
+};
+
+struct IUIAutomationElement2_ : IUIAutomationElement_ {
+    virtual HRESULT WINAPI get_CurrentOptimizeForVisualContent(BOOL *retVal) = 0;
+    virtual HRESULT WINAPI get_CachedOptimizeForVisualContent(BOOL *retVal) = 0;
+    virtual HRESULT WINAPI get_CurrentLiveSetting(int *retVal) = 0;
+    virtual HRESULT WINAPI get_CachedLiveSetting(int *retVal) = 0;
+    virtual HRESULT WINAPI get_CurrentFlowsFrom(IUIAutomationElementArray_ **retVal) = 0;
+    virtual HRESULT WINAPI get_CachedFlowsFrom(IUIAutomationElementArray_ **retVal) = 0;
 };
 
 struct IUIAutomation_ : IUnknown {
@@ -2160,7 +2170,7 @@ HRESULT build_scoped_cache(void *root, int scope, const UiaCondition_ *view_cond
 
 /* ---- Event dispatch helper (invokes callbacks OUTSIDE all locks) ---- */
 
-static IUIAutomationElement_ *make_com_element_from_node(void *hnode);
+static IUIAutomationElement_ *make_com_element_from_node(void *hnode, bool is_v8 = false);
 
 void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int prop_id,
                         UiaEventArgs_ *args, const VARIANT *new_prop_val,
@@ -2587,8 +2597,9 @@ public:
     }
 };
 
-class ComElement final : public tt::Com<ComElement, IUIAutomationElement_> {
+class ComElement final : public tt::Com<ComElement, IUIAutomationElement2_> {
     void *hnode_ = nullptr;
+    bool is_v8_ = false;
 
     HRESULT get_bstr_prop(int pid, BSTR *out)
     {
@@ -2631,7 +2642,7 @@ class ComElement final : public tt::Com<ComElement, IUIAutomationElement_> {
         if (depth > 32 || (first_only && !out.empty())) return;
         if ((scope & Scope_Element) && depth == 0) {
             if (eval_com_condition(cur, cond, 0)) {
-                out.push_back(make_com_element_from_node(cur));
+                out.push_back(make_com_element_from_node(cur, is_v8_));
                 if (first_only) return;
             }
         }
@@ -2640,7 +2651,7 @@ class ComElement final : public tt::Com<ComElement, IUIAutomationElement_> {
             int guard = 0;
             while (ch && guard++ < 512) {
                 if (eval_com_condition(ch, cond, 0)) {
-                    out.push_back(make_com_element_from_node(ch));
+                    out.push_back(make_com_element_from_node(ch, is_v8_));
                     if (first_only) { tt_UiaNodeRelease(ch); return; }
                 }
                 if (scope & Scope_Descendants) {
@@ -2657,7 +2668,7 @@ class ComElement final : public tt::Com<ComElement, IUIAutomationElement_> {
 
     IUIAutomationElement_ *cached_parent_ = nullptr;
 public:
-    explicit ComElement(void *hnode)
+    explicit ComElement(void *hnode, bool is_v8 = false) : is_v8_(is_v8)
     {
         hnode_ = static_cast<void *>(acquire_node(hnode));
         pthread_mutex_lock(&g_uia_lock);
@@ -2677,6 +2688,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        if (is_v8_) return qi(iid, out, { &IID_IUIAutomationElement_, &IID_IUIAutomationElement2_ });
         return qi(iid, out, { &IID_IUIAutomationElement_ });
     }
     HRESULT WINAPI SetFocus() override
@@ -2728,8 +2740,8 @@ public:
     HRESULT WINAPI BuildUpdatedCache(IUIAutomationCacheRequest_ *, IUIAutomationElement_ **updated) override
     {
         if (!updated || !tt_mem_writable(updated, sizeof *updated)) return E_POINTER;
-        *updated = make_com_element_from_node(hnode_);
-        return S_OK;
+        *updated = make_com_element_from_node(hnode_, is_v8_);
+        return *updated ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI GetCurrentPropertyValue(int pid, VARIANT *v) override { return tt_UiaGetPropertyValue(hnode_, pid, v); }
     HRESULT WINAPI GetCurrentPropertyValueEx(int pid, BOOL ignoreDef, VARIANT *v) override
@@ -2925,11 +2937,23 @@ public:
         }
         return S_OK;
     }
+    /* IUIAutomationElement2 methods */
+    HRESULT WINAPI get_CurrentOptimizeForVisualContent(BOOL *r) override { return get_bool_prop(30111 /* UIA_OptimizeForVisualContentPropertyId */, r, FALSE); }
+    HRESULT WINAPI get_CachedOptimizeForVisualContent(BOOL *r) override { return get_CurrentOptimizeForVisualContent(r); }
+    HRESULT WINAPI get_CurrentLiveSetting(int *r) override { return get_int_prop(30135 /* UIA_LiveSettingPropertyId */, r, 0); }
+    HRESULT WINAPI get_CachedLiveSetting(int *r) override { return get_CurrentLiveSetting(r); }
+    HRESULT WINAPI get_CurrentFlowsFrom(IUIAutomationElementArray_ **r) override
+    {
+        if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
+        *r = new (std::nothrow) ComElementArray({});
+        return *r ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT WINAPI get_CachedFlowsFrom(IUIAutomationElementArray_ **r) override { return get_CurrentFlowsFrom(r); }
 };
 
-static IUIAutomationElement_ *make_com_element_from_node(void *hnode)
+static IUIAutomationElement_ *make_com_element_from_node(void *hnode, bool is_v8)
 {
-    return hnode ? new ComElement(hnode) : nullptr;
+    return hnode ? new (std::nothrow) ComElement(hnode, is_v8) : nullptr;
 }
 
 /* Safely acquire a refcounted UiaNode* from a COM IUIAutomationElement* under g_uia_lock */
@@ -2951,6 +2975,7 @@ static UiaNode *acquire_node_from_com_element(IUIAutomationElement_ *el)
 
 class ComTreeWalker final : public tt::Com<ComTreeWalker, IUIAutomationTreeWalker_> {
     IUIAutomationCondition_ *cond_;
+    bool is_v8_ = false;
     HRESULT nav_dir(IUIAutomationElement_ *el, int dir, IUIAutomationElement_ **out)
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
@@ -2963,9 +2988,9 @@ class ComTreeWalker final : public tt::Com<ComTreeWalker, IUIAutomationTreeWalke
         int guard = 0;
         while (next && guard++ < 512) {
             if (eval_com_condition(next, cond_, 0)) {
-                *out = make_com_element_from_node(next);
+                *out = make_com_element_from_node(next, is_v8_);
                 tt_UiaNodeRelease(next);
-                return S_OK;
+                return *out ? S_OK : E_OUTOFMEMORY;
             }
             int step = (dir == Nav_FirstChild) ? Nav_NextSibling : (dir == Nav_LastChild ? Nav_PreviousSibling : dir);
             void *adv = navigate_one_step(next, step);
@@ -2976,7 +3001,7 @@ class ComTreeWalker final : public tt::Com<ComTreeWalker, IUIAutomationTreeWalke
         return S_OK;
     }
 public:
-    explicit ComTreeWalker(IUIAutomationCondition_ *c) : cond_(c) { if (cond_) cond_->AddRef(); }
+    explicit ComTreeWalker(IUIAutomationCondition_ *c, bool is_v8 = false) : cond_(c), is_v8_(is_v8) { if (cond_) cond_->AddRef(); }
     ~ComTreeWalker() { if (cond_) cond_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -3075,9 +3100,9 @@ public:
         void *hn = nullptr;
         HRESULT hr = tt_UiaGetRootNode(&hn);
         if (hr < 0 || !hn) return hr < 0 ? hr : E_FAIL;
-        *root = make_com_element_from_node(hn);
+        *root = make_com_element_from_node(hn, is_v8_);
         tt_UiaNodeRelease(hn);
-        return S_OK;
+        return *root ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI ElementFromHandle(void *hwnd, IUIAutomationElement_ **el) override
     {
@@ -3086,9 +3111,9 @@ public:
         void *hn = nullptr;
         HRESULT hr = tt_UiaNodeFromHandle((HWND)hwnd, &hn);
         if (hr < 0 || !hn) return hr < 0 ? hr : E_FAIL;
-        *el = make_com_element_from_node(hn);
+        *el = make_com_element_from_node(hn, is_v8_);
         tt_UiaNodeRelease(hn);
-        return S_OK;
+        return *el ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI ElementFromPoint(POINT pt, IUIAutomationElement_ **el) override
     {
@@ -3111,7 +3136,7 @@ public:
         if (!w || !tt_mem_writable(w, sizeof *w)) return E_POINTER;
         *w = nullptr;
         if (!cond) return E_INVALIDARG;
-        *w = new (std::nothrow) ComTreeWalker(cond);
+        *w = new (std::nothrow) ComTreeWalker(cond, is_v8_);
         return *w ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI get_ControlViewWalker(IUIAutomationTreeWalker_ **w) override
@@ -3720,9 +3745,9 @@ public:
         hr = tt_UiaNodeFromProvider(prov, &hn);
         prov->Release();
         if (hr < 0 || !hn) return hr < 0 ? hr : E_FAIL;
-        *el = make_com_element_from_node(hn);
+        *el = make_com_element_from_node(hn, is_v8_);
         tt_UiaNodeRelease(hn);
-        return S_OK;
+        return *el ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI ElementFromIAccessibleBuildCache(IAccessible_uia_ *acc, int childId, IUIAutomationCacheRequest_ *, IUIAutomationElement_ **el) override
     {

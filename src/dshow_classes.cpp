@@ -5877,6 +5877,34 @@ HRESULT WINAPI AMDDStreamAMS::JoinFilterGraph(IFilterGraph_ *fg)
 }
 
 /* MediaStreamFilter */
+class MediaStreamFilterImpl;
+class MediaStreamFilterSeeking final : public IMediaSeeking_ {
+public:
+    MediaStreamFilterImpl *owner_;
+    explicit MediaStreamFilterSeeking(MediaStreamFilterImpl *o) : owner_(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    IMediaSeeking_ *upstream();
+    HRESULT WINAPI GetCapabilities(DWORD *c) override { if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->GetCapabilities(c); u->Release(); return hr; } *c = 0; return S_OK; }
+    HRESULT WINAPI CheckCapabilities(DWORD *c) override { if (!c || !tt_mem_writable(c, sizeof(*c))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->CheckCapabilities(c); u->Release(); return hr; } return E_NOTIMPL; }
+    HRESULT WINAPI IsFormatSupported(const GUID *f) override { if (!f || !tt_mem_readable(f, sizeof(*f))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->IsFormatSupported(f); u->Release(); return hr; } return *f == TIME_FORMAT_MEDIA_TIME ? S_OK : S_FALSE; }
+    HRESULT WINAPI QueryPreferredFormat(GUID *f) override { if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->QueryPreferredFormat(f); u->Release(); return hr; } *f = TIME_FORMAT_MEDIA_TIME; return S_OK; }
+    HRESULT WINAPI GetTimeFormat(GUID *f) override { if (!f || !tt_mem_writable(f, sizeof(*f))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->GetTimeFormat(f); u->Release(); return hr; } *f = TIME_FORMAT_MEDIA_TIME; return S_OK; }
+    HRESULT WINAPI IsUsingTimeFormat(const GUID *f) override { if (!f || !tt_mem_readable(f, sizeof(*f))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->IsUsingTimeFormat(f); u->Release(); return hr; } return *f == TIME_FORMAT_MEDIA_TIME ? S_OK : S_FALSE; }
+    HRESULT WINAPI SetTimeFormat(const GUID *f) override { if (!f || !tt_mem_readable(f, sizeof(*f))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->SetTimeFormat(f); u->Release(); return hr; } return *f == TIME_FORMAT_MEDIA_TIME ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI GetDuration(LONGLONG *d) override { if (!d || !tt_mem_writable(d, sizeof(*d))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->GetDuration(d); u->Release(); return hr; } *d = 0; return S_OK; }
+    HRESULT WINAPI GetStopPosition(LONGLONG *s) override { if (!s || !tt_mem_writable(s, sizeof(*s))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->GetStopPosition(s); u->Release(); return hr; } *s = 0; return S_OK; }
+    HRESULT WINAPI GetCurrentPosition(LONGLONG *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->GetCurrentPosition(p); u->Release(); return hr; } *p = 0; return S_OK; }
+    HRESULT WINAPI ConvertTimeFormat(LONGLONG *t, const GUID *tf, LONGLONG s, const GUID *sf) override { if (!t || !tt_mem_writable(t, sizeof(*t))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->ConvertTimeFormat(t, tf, s, sf); u->Release(); return hr; } *t = s; return S_OK; }
+    HRESULT WINAPI SetPositions(LONGLONG *c, DWORD cf, LONGLONG *s, DWORD sf) override { if (auto *u = upstream()) { HRESULT hr = u->SetPositions(c, cf, s, sf); u->Release(); return hr; } return S_OK; }
+    HRESULT WINAPI GetPositions(LONGLONG *c, LONGLONG *s) override { if (auto *u = upstream()) { HRESULT hr = u->GetPositions(c, s); u->Release(); return hr; } if (c && tt_mem_writable(c, sizeof(*c))) *c = 0; if (s && tt_mem_writable(s, sizeof(*s))) *s = 0; return S_OK; }
+    HRESULT WINAPI GetAvailable(LONGLONG *e, LONGLONG *l) override { if (auto *u = upstream()) { HRESULT hr = u->GetAvailable(e, l); u->Release(); return hr; } if (e && tt_mem_writable(e, sizeof(*e))) *e = 0; if (l && tt_mem_writable(l, sizeof(*l))) *l = 0; return S_OK; }
+    HRESULT WINAPI SetRate(double r) override { if (auto *u = upstream()) { HRESULT hr = u->SetRate(r); u->Release(); return hr; } return r > 0.0 ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI GetRate(double *r) override { if (!r || !tt_mem_writable(r, sizeof(*r))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->GetRate(r); u->Release(); return hr; } *r = 1.0; return S_OK; }
+    HRESULT WINAPI GetPreroll(LONGLONG *p) override { if (!p || !tt_mem_writable(p, sizeof(*p))) return E_POINTER; if (auto *u = upstream()) { HRESULT hr = u->GetPreroll(p); u->Release(); return hr; } *p = 0; return S_OK; }
+};
+
 class MediaStreamFilterImpl final : public tt::AggCom<MediaStreamFilterImpl, IMediaStreamFilter_> {
 public:
     pthread_mutex_t lock_ = PTHREAD_MUTEX_INITIALIZER;
@@ -5887,6 +5915,7 @@ public:
     WCHAR name_[128] = {};
     std::vector<std::shared_ptr<IAMMediaStream_>> streams_;
     FilterMiscFlagsTearOff misc_{ this, 1 /* AM_FILTER_MISC_FLAGS_IS_RENDERER */ };
+    MediaStreamFilterSeeking seeking_{ this };
 
     ~MediaStreamFilterImpl()
     {
@@ -5894,6 +5923,25 @@ public:
         streams_.clear();
         clock_.reset();
         pthread_mutex_destroy(&lock_);
+    }
+
+    bool has_connected_stream()
+    {
+        std::vector<std::shared_ptr<IAMMediaStream_>> snap;
+        pthread_mutex_lock(&lock_);
+        snap = streams_;
+        pthread_mutex_unlock(&lock_);
+        for (auto &s : snap) {
+            IPin_ *pin = nullptr;
+            if (s && s->QueryInterface(IID_IPin, (void **)&pin) >= 0 && pin) {
+                IPin_ *peer = nullptr;
+                HRESULT chr = pin->ConnectedTo(&peer);
+                if (peer) peer->Release();
+                pin->Release();
+                if (chr >= 0 && peer) return true;
+            }
+        }
+        return false;
     }
 
     HRESULT inner_qi(const GUID &iid, void **out)
@@ -5908,6 +5956,11 @@ public:
         if (g == IID_IAMFilterMiscFlags) {
             AddRef();
             *out = static_cast<IAMFilterMiscFlags_ *>(&misc_);
+            return S_OK;
+        }
+        if (g == IID_IMediaSeeking && has_connected_stream()) {
+            AddRef();
+            *out = static_cast<IMediaSeeking_ *>(&seeking_);
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -6142,6 +6195,32 @@ public:
     HRESULT WINAPI Flush(BOOL) override { return S_OK; }
     HRESULT WINAPI EndOfStream() override { return S_OK; }
 };
+
+HRESULT WINAPI MediaStreamFilterSeeking::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
+ULONG WINAPI MediaStreamFilterSeeking::AddRef() { return owner_->AddRef(); }
+ULONG WINAPI MediaStreamFilterSeeking::Release() { return owner_->Release(); }
+IMediaSeeking_ *MediaStreamFilterSeeking::upstream()
+{
+    std::vector<std::shared_ptr<IAMMediaStream_>> snap;
+    pthread_mutex_lock(&owner_->lock_);
+    snap = owner_->streams_;
+    pthread_mutex_unlock(&owner_->lock_);
+    for (auto &s : snap) {
+        IPin_ *pin = nullptr;
+        if (s && s->QueryInterface(IID_IPin, (void **)&pin) >= 0 && pin) {
+            IPin_ *peer = nullptr;
+            HRESULT chr = pin->ConnectedTo(&peer);
+            pin->Release();
+            if (chr >= 0 && peer) {
+                IMediaSeeking_ *ms = nullptr;
+                HRESULT qhr = peer->QueryInterface(IID_IMediaSeeking, (void **)&ms);
+                peer->Release();
+                if (qhr >= 0 && ms) return ms;
+            }
+        }
+    }
+    return nullptr;
+}
 
 /* AMMultiMediaStream */
 class AMMultiMediaStreamImpl;
@@ -6550,14 +6629,23 @@ public:
         bool init = initialized_;
         filename_ = path;
         pthread_mutex_unlock(&lock_);
-        if (!init) {
-            HRESULT hr = Initialize(STREAMTYPE_READ_, 0, nullptr);
-            if (hr < 0) return hr;
-        }
         std::shared_ptr<IGraphBuilder_> g;
-        pthread_mutex_lock(&lock_);
-        g = graph_;
-        pthread_mutex_unlock(&lock_);
+        if (!init) {
+            HRESULT hr = ensure_graph_and_filter(&g, nullptr);
+            if (hr < 0) return hr;
+            pthread_mutex_lock(&lock_);
+            if (!initialized_) {
+                type_ = STREAMTYPE_READ_;
+                flags_ = 0;
+                initialized_ = true;
+            }
+            g = graph_;
+            pthread_mutex_unlock(&lock_);
+        } else {
+            pthread_mutex_lock(&lock_);
+            g = graph_;
+            pthread_mutex_unlock(&lock_);
+        }
         if (!g) return E_FAIL;
         HRESULT hr = S_OK;
         if ((dwFlags & 3) != 2 /* AMMSF_NORENDER */) {

@@ -45,6 +45,15 @@ static const Prop hue_props[] = { RANGE("Angle", 0, 0, 360) };
 static const Prop linear_props[] = { LINEAR("Red"), LINEAR("Green"), LINEAR("Blue"), LINEAR("Alpha"), CLAMP_OUTPUT };
 static const Prop morphology_props[] = { { "Mode", T_ENUM, { 0 }, 0, 0, "Erode|Dilate", 0 }, { "Width", T_UINT32, { 1 }, 1, 100, nullptr, 0 }, { "Height", T_UINT32, { 1 }, 1, 100, nullptr, 0 } };
 static const Prop opacity_props[] = { RANGE("Opacity", 1, 0, 1) };
+static const Prop point_specular_props[] = {
+    OF_TYPE("LightPosition", T_VECTOR3, 0, 0, 0),
+    RANGE("SpecularExponent", 1, 1, 128),
+    RANGE("SpecularConstant", 1, 0, 10000),
+    RANGE("SurfaceScale", 1, -10000, 10000),
+    OF_TYPE("Color", T_VECTOR3, 1, 1, 1),
+    OF_TYPE("KernelUnitLength", T_VECTOR2, 1, 1),
+    { "ScaleMode", T_ENUM, { 1 }, 0, 0, "NearestNeighbor|Linear|Cubic|MultiSampleLinear|Anisotropic|HighQualityCubic", 0 }
+};
 static const Prop saturation_props[] = { RANGE("Saturation", 0.5f, 0, 2) };
 static const Prop scale_props[] = { OF_TYPE("Scale", T_VECTOR2, 1, 1), OF_TYPE("CenterPoint", T_VECTOR2, 0), INTERPOLATION("|HighQualityCubic"), BORDER_MODE, RANGE("Sharpness", 0, 0, 1) };
 static const Prop shadow_props[] = { RANGE("BlurStandardDeviation", 3, 0, 250), OF_TYPE("Color", T_VECTOR4, 0, 0, 0, 1), OPTIMIZATION };
@@ -77,6 +86,7 @@ static const EffectDesc effects[] = {
     { { 0x41251ab7, 0x0beb, 0x46f8, { 0x9d, 0xa7, 0x59, 0xe9, 0x3f, 0xcc, 0xe5, 0xde } }, FX_LUMINANCE, "Luminance To Alpha", "Color", "Makes the luminance the alpha.", ONE, nullptr, 0 },
     { { 0xeae6c40d, 0x626a, 0x4c2d, { 0xbf, 0xcb, 0x39, 0x10, 0x01, 0xab, 0xe2, 0x02 } }, FX_MORPHOLOGY, "Morphology", "Filter", "Thins or thickens an image.", ONE, PROPS(morphology_props) },
     { { 0x811d79a4, 0xde28, 0x4454, { 0x80, 0x94, 0xc6, 0x46, 0x85, 0xf8, 0xbd, 0x4c } }, FX_OPACITY, "Opacity", "Composition", "Makes an image more transparent.", ONE, PROPS(opacity_props) },
+    { { 0x09c3ca26, 0x3ae2, 0x4f09, { 0x9e, 0xbc, 0xed, 0x38, 0x65, 0xd5, 0x3f, 0x22 } }, FX_POINT_SPECULAR, "Point-Specular Lighting", "Stylize", "Creates a specular lighting image using a point light source.", ONE, PROPS(point_specular_props) },
     { { 0x06eab419, 0xdeed, 0x4018, { 0x80, 0xd2, 0x3e, 0x1d, 0x47, 0x1a, 0xde, 0xb2 } }, FX_PREMULTIPLY, "Premultiply", "Color", "Multiplies the colour by the alpha.", ONE, nullptr, 0 },
     { { 0x5cb2d9cf, 0x327d, 0x459f, { 0xa0, 0xce, 0x40, 0xc0, 0xb2, 0x08, 0x6b, 0xf7 } }, FX_SATURATION, "Saturation", "Color", "Changes the saturation.", ONE, PROPS(saturation_props) },
     { { 0x9daf9369, 0x3846, 0x4d0e, { 0xa4, 0x4e, 0x0c, 0x60, 0x79, 0x34, 0xa5, 0xd7 } }, FX_SCALE, "Scale", "Transform", "Scales an image about a point.", ONE, PROPS(scale_props) },

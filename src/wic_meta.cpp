@@ -375,6 +375,8 @@ public:
             if (!s) return E_INVALIDARG;
             *s = nullptr;
             if (!outer->stream) return WINCODEC_ERR_STREAMNOTAVAILABLE;
+            uint64_t np = 0;
+            (void)outer->stream->Seek((int64_t)outer->load_pos, 0, &np);
             outer->stream->AddRef(); *s = outer->stream;
             return S_OK;
         }
@@ -399,6 +401,7 @@ public:
     bool has_clsid = false;
     bool is_writer = false;
     IStream_ *stream = nullptr;
+    uint64_t load_pos = 0;
     DWORD persist_opts = 0;
     GUID vendor = {};
     std::vector<wic_item> items;
@@ -443,6 +446,8 @@ public:
         s->AddRef();
         if (stream) stream->Release();
         stream = (opts & 0x00010000u /* WICPersistOptionNoCacheStream */) ? (s->Release(), nullptr) : s;
+        load_pos = 0;
+        (void)s->Seek(0, 1, &load_pos);
         /* Read from current stream position up to 16 MiB cap (untrusted input) */
         std::vector<BYTE> buf;
         BYTE tmp[4096];
@@ -527,6 +532,43 @@ public:
             if (len >= 32) {
                 static const char *const names[] = { "WhitePointX", "WhitePointY", "RedX", "RedY", "GreenX", "GreenY", "BlueX", "BlueY" };
                 for (int i = 0; i < 8; i++) add_w(names[i], wic_pv_ui(VT_UI4, be32(d + 4 * i)));
+            }
+        } else if (fmt == GUID_MetadataFormatApp1) {
+            if (n >= 14 && !memcmp(p, "Exif\0\0", 6)) {
+                const BYTE *t = p + 6;
+                bool le = (t[0] == 'I' && t[1] == 'I' && t[2] == 0x2A && t[3] == 0x00);
+                bool be = (t[0] == 'M' && t[1] == 'M' && t[2] == 0x00 && t[3] == 0x2A);
+                if (le || be) {
+                    uint32_t ifd_off = le ? ((uint32_t)t[4] | ((uint32_t)t[5] << 8) | ((uint32_t)t[6] << 16) | ((uint32_t)t[7] << 24))
+                                          : be32(t + 4);
+                    if (ifd_off <= n - 6) {
+                        IWICStream_ *sub = nullptr;
+                        if (SUCCEEDED(wic_create_stream(&sub)) && sub) {
+                            if (SUCCEEDED(sub->InitializeFromIStreamRegion(s, load_pos + 6, (uint64_t)(n - 6)))) {
+                                uint64_t np = 0;
+                                if (SUCCEEDED(sub->Seek((int64_t)ifd_off, 0, &np))) {
+                                    MetaReader *ifd = new (std::nothrow) MetaReader();
+                                    if (ifd) {
+                                        ifd->fmt = GUID_MetadataFormatIfd;
+                                        ifd->clsid = CLSID_WICIfdMetadataReader;
+                                        ifd->has_clsid = true;
+                                        DWORD ifd_opts = (opts & ~1u) | (le ? 0u : 1u);
+                                        if (SUCCEEDED(ifd->load_stream(sub, pv, ifd_opts))) {
+                                            wic_item it; memset(&it, 0, sizeof it);
+                                            it.id = wic_pv_ui(VT_UI2, 0);
+                                            it.value.vt = VT_UNKNOWN;
+                                            it.value.punkVal = static_cast<IWICMetadataReader_ *>(ifd);
+                                            items.push_back(it);
+                                            ifd = nullptr;
+                                        }
+                                        if (ifd) ifd->Release();
+                                    }
+                                }
+                            }
+                            sub->Release();
+                        }
+                    }
+                }
             }
         } else if (fmt == GUID_MetadataFormatIfd || fmt == GUID_MetadataFormatExif || fmt == GUID_MetadataFormatGps) {
             uint64_t cur_off = 0, np = 0;

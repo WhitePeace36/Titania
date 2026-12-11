@@ -94,6 +94,9 @@ constexpr HRESULT DMUS_E_NOT_FOUND_          = dm_hr(1, FAC_DMUS, 0x1161);
 constexpr HRESULT DMUS_E_NOT_INIT_           = dm_hr(1, FAC_DMUS, 0x1162);
 constexpr HRESULT DMUS_E_TYPE_UNSUPPORTED_   = dm_hr(1, FAC_DMUS, 0x1164);
 constexpr HRESULT DMUS_E_TRACK_NOT_FOUND_    = dm_hr(1, FAC_DMUS, 0x1166);
+constexpr HRESULT DMUS_E_NO_MASTER_CLOCK_    = dm_hr(1, FAC_DMUS, 0x1170);
+constexpr HRESULT DMUS_E_ALREADY_SENT_       = dm_hr(1, FAC_DMUS, 0x1204);
+constexpr HRESULT DMUS_E_CANNOT_FREE_        = dm_hr(1, FAC_DMUS, 0x1205);
 constexpr HRESULT DMUS_E_LOADER_NOCLASSID_   = dm_hr(1, FAC_DMUS, 0x1180);
 constexpr HRESULT DMUS_E_LOADER_BADPATH_     = dm_hr(1, FAC_DMUS, 0x1181);
 constexpr HRESULT DMUS_E_LOADER_FAILEDOPEN_  = dm_hr(1, FAC_DMUS, 0x1182);
@@ -4350,7 +4353,8 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
     BOOL  auto_download_ = FALSE;
     REFERENCE_TIME time_offset_ = 0;
     HANDLE notif_event_ = nullptr;
-    std::map<void *, ULONG> live_pmsgs_;
+    struct PMsgSlot { ULONG cb = 0; bool sent = false; };
+    std::map<void *, PMsgSlot> live_pmsgs_;
 
     static void free_pmsg_raw(void *ptr)
     {
@@ -4375,7 +4379,7 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
         std::vector<ComRef<IDirectMusicPort_>> ps;
         std::vector<ComRef<DirectMusicSegmentStateObj>> pl;
         std::map<DWORD, PChannelMap> pcs;
-        std::map<void *, ULONG> pmsgs;
+        std::map<void *, PMsgSlot> pmsgs;
         {
             std::lock_guard<std::mutex> l(mtx_);
             inited_ = false;
@@ -4828,9 +4832,61 @@ public:
     HRESULT WINAPI SendPMsg(DMUS_PMSG_ *pPMSG) override
     {
         if (!pPMSG || !tt_mem_writable(pPMSG, sizeof(DMUS_PMSG_))) return E_POINTER;
-        ComRef<IDirectMusicGraph_> gr;
-        { std::lock_guard<std::mutex> l(mtx_); gr = graph_; }
-        if (gr) (void)gr.get()->StampPMsg(pPMSG);
+        {
+            std::lock_guard<std::mutex> l(mtx_);
+            if (!inited_) return DMUS_E_NO_MASTER_CLOCK_;
+            auto it = live_pmsgs_.find(pPMSG);
+            if (it != live_pmsgs_.end() && it->second.sent) return DMUS_E_ALREADY_SENT_;
+        }
+        DWORD flags = pPMSG->dwFlags;
+        if (!(flags & (DMUS_PMSGF_REFTIME_ | DMUS_PMSGF_MUSICTIME_))) return E_INVALIDARG;
+        if ((flags & DMUS_PMSGF_MUSICTIME_) && !(flags & DMUS_PMSGF_REFTIME_)) {
+            REFERENCE_TIME rt = 0;
+            if (MusicToReferenceTime(pPMSG->mtTime, &rt) >= 0) {
+                pPMSG->rtTime = rt;
+                flags |= DMUS_PMSGF_REFTIME_;
+            }
+        } else if ((flags & DMUS_PMSGF_REFTIME_) && !(flags & DMUS_PMSGF_MUSICTIME_)) {
+            MUSIC_TIME_ mt = 0;
+            if (ReferenceToMusicTime(pPMSG->rtTime, &mt) >= 0) {
+                pPMSG->mtTime = mt;
+                flags |= DMUS_PMSGF_MUSICTIME_;
+            }
+        }
+        if (!(flags & (0x04u | 0x08u | 0x10u | 0x20u)))
+            flags |= 0x08u /* DMUS_PMSGF_TOOL_QUEUE */;
+        pPMSG->dwFlags = flags;
+        {
+            std::lock_guard<std::mutex> l(mtx_);
+            auto it = live_pmsgs_.find(pPMSG);
+            if (it != live_pmsgs_.end()) {
+                if (it->second.sent) return DMUS_E_ALREADY_SENT_;
+                it->second.sent = true;
+            }
+        }
+        if (!pPMSG->pTool) return S_OK;
+        /* Deliver stamped PMsg through tool chain; clear sent flag so tool can FreePMsg if it returns S_OK. */
+        {
+            std::lock_guard<std::mutex> l(mtx_);
+            auto it = live_pmsgs_.find(pPMSG);
+            if (it != live_pmsgs_.end()) it->second.sent = false;
+        }
+        for (int hops = 0; hops < 64 && pPMSG->pTool; hops++) {
+            IDirectMusicTool8_ *tool = (IDirectMusicTool8_ *)pPMSG->pTool;
+            if (!tt_mem_readable(tool, sizeof(void *))) break;
+            HRESULT thr = tool->ProcessPMsg(this, pPMSG);
+            if (thr == DMUS_S_FREE_) {
+                (void)FreePMsg(pPMSG);
+                break;
+            }
+            if (thr == DMUS_S_REQUEUE_) {
+                if (pPMSG->pTool == static_cast<void *>(tool)) {
+                    if (perf_graph_stamp(pPMSG) != S_OK) { (void)FreePMsg(pPMSG); break; }
+                }
+                continue;
+            }
+            break;
+        }
         return S_OK;
     }
     HRESULT WINAPI MusicToReferenceTime(MUSIC_TIME_ mtTime, REFERENCE_TIME *prtTime) override
@@ -4893,7 +4949,7 @@ public:
         {
             std::lock_guard<std::mutex> l(mtx_);
             if (live_pmsgs_.size() >= 65536) full = true;
-            else live_pmsgs_[mem] = cb;
+            else live_pmsgs_[mem] = { cb, false };
         }
         if (full) {
             tt_heap_free(mem);
@@ -4909,6 +4965,7 @@ public:
             std::lock_guard<std::mutex> l(mtx_);
             auto it = live_pmsgs_.find(pPMSG);
             if (it == live_pmsgs_.end()) return E_INVALIDARG;
+            if (it->second.sent) return DMUS_E_CANNOT_FREE_;
             live_pmsgs_.erase(it);
         }
         free_pmsg_raw(pPMSG);
@@ -4923,7 +4980,7 @@ public:
             std::lock_guard<std::mutex> l(mtx_);
             auto it = live_pmsgs_.find(pSrc);
             if (it == live_pmsgs_.end()) return E_INVALIDARG;
-            recorded_sz = it->second;
+            recorded_sz = it->second.cb;
         }
         DWORD sz = pSrc->dwSize;
         if (sz < sizeof(DMUS_PMSG_) || sz > recorded_sz || !tt_mem_readable(pSrc, sz)) return E_INVALIDARG;
