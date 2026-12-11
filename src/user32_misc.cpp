@@ -1421,25 +1421,26 @@ static WINAPI UINT tt_RealGetWindowClassW(HWND h, LPWSTR buf, UINT n)
 {
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     if (!n) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    if (!buf || !tt_mem_writable(buf, (size_t)n * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    if (const char *rc = lookup_real_class(h)) {
-        UINT i = 0;
-        for (; rc[i] && i + 1 < n; i++) buf[i] = (WCHAR)(unsigned char)rc[i];
-        buf[i] = 0;
-        return i;
-    }
+    if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     WCHAR tmp[256] = {};
-    int len = tt_GetClassNameW(h, tmp, 256);
-    if (len <= 0) return 0;
     const WCHAR *src = tmp;
-    static const WCHAR kListBox[] = { 'L','i','s','t','B','o','x',0 };
-    if (len == 9) {
-        static const char clb[] = "combolbox";
-        bool match = true;
-        for (int k = 0; k < 9; k++) if ((tmp[k] | 0x20) != (WCHAR)clb[k]) { match = false; break; }
-        if (match) { src = kListBox; len = 7; }
+    int len = 0;
+    if (const char *rc = lookup_real_class(h)) {
+        for (; rc[len] && len < 255; len++) tmp[len] = (WCHAR)(unsigned char)rc[len];
+        tmp[len] = 0;
+    } else {
+        len = tt_GetClassNameW(h, tmp, 256);
+        if (len <= 0) return 0;
+        static const WCHAR kListBox[] = { 'L','i','s','t','B','o','x',0 };
+        if (len == 9) {
+            static const char clb[] = "combolbox";
+            bool match = true;
+            for (int k = 0; k < 9; k++) if ((tmp[k] | 0x20) != (WCHAR)clb[k]) { match = false; break; }
+            if (match) { src = kListBox; len = 7; }
+        }
     }
     UINT cp = (UINT)len < n - 1 ? (UINT)len : n - 1;
+    if (!tt_mem_writable(buf, (size_t)(cp + 1) * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     memcpy(buf, src, cp * sizeof(WCHAR));
     buf[cp] = 0;
     return cp;
@@ -1449,13 +1450,19 @@ static WINAPI UINT tt_RealGetWindowClassA(HWND h, LPSTR buf, UINT n)
 {
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     if (!n) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    if (!buf || !tt_mem_writable(buf, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     WCHAR w[256] = {};
     UINT wl = tt_RealGetWindowClassW(h, w, 256);
     if (!wl) return 0;
-    UINT cp = wl < n - 1 ? wl : n - 1;
-    for (UINT i = 0; i < cp; i++) buf[i] = w[i] < 0x80 ? (char)w[i] : '?';
+    int l = tt_utf16_to_acp(w, -1, NULL, 0) - 1;
+    if (l < 0) l = 0;
+    UINT cp = (UINT)l < n - 1 ? (UINT)l : n - 1;
+    if (!tt_mem_writable(buf, (size_t)(cp + 1))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    char *s = tt_w2acp(w, -1);
+    if (!s) return 0;
+    memcpy(buf, s, cp);
     buf[cp] = 0;
+    free(s);
     return cp;
 }
 /* ToAscii: the characters ToUnicode makes, in the ANSI code page (one byte each when they fit) */

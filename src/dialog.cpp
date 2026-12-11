@@ -369,7 +369,7 @@ void focus_control(HWND dlg, HWND ctl)
     if (!ctl) return;
     HWND old_focus = get_focus();
     UINT tcode = dlgcode(ctl, nullptr);
-    if (old_focus && old_focus != ctl && (dlgcode(old_focus, nullptr) & DLGC_DEFPUSHBUTTON))
+    if (old_focus && old_focus != ctl && is_child(dlg, old_focus) && (dlgcode(old_focus, nullptr) & DLGC_DEFPUSHBUTTON))
         send(old_focus, 0x00F4 /* BM_SETSTYLE */, 0 /* BS_PUSHBUTTON */, TRUE);
     dlg_ref dr = info(dlg);
     dialog *d = dr.get();
@@ -444,9 +444,10 @@ LRESULT dialog_default(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
         if (!d) { dr = ensure_info(h); d = dr.get(); }
         if (d) {
             if (LOWORD_(wp)) {
-                if (d->focus && is_window(d->focus) && is_child(h, d->focus) && enabled(d->focus))
-                    set_focus(d->focus);
+                HWND f = d->focus;
                 d->focus = nullptr;
+                if (f && is_window(f) && is_child(h, f) && enabled(f))
+                    set_focus(f);
             } else {
                 HWND f = get_focus();
                 d->focus = (f && is_child(h, f)) ? f : nullptr;
@@ -555,9 +556,17 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
     HWND h = CreateWindowExW_(ex, cls, t.title ? t.title : empty, style, x, y, w, hgt, owner, menu, inst, nullptr);
     if (!h) return nullptr;
     {
-        std::lock_guard<std::mutex> l(dlg_lock);
-        __atomic_add_fetch(&d->refs, 1u, __ATOMIC_RELAXED);   /* map's ref */
-        dialogs[h] = d;
+        dlg_ref old_dr;
+        {
+            std::lock_guard<std::mutex> l(dlg_lock);
+            auto it = dialogs.find(h);
+            if (it != dialogs.end()) {
+                it->second->dead = true;
+                old_dr = dlg_ref(it->second, dlg_ref::adopt_t{});
+            }
+            __atomic_add_fetch(&d->refs, 1u, __ATOMIC_RELAXED);   /* map's ref */
+            dialogs[h] = d;
+        }
     }
     /* a builtin dialog's procedure (message box, common dialogs, property sheet) is stored as its image thunk: the
      * program reads these bytes itself (GetWindowLongPtr), and DefDlgProc calls what they hold */

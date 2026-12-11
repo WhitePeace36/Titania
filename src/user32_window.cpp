@@ -663,7 +663,6 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     else FOR_WINDOWS(c) if (!c->destroyed && c->thread != w->thread && (c->parent == h || c->owner == h)) destroy_on_thread(c->thread, c->hwnd);
     if (how == DESTROY_CALL && hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_DESTROYWND_, (WPARAM)h, 0)) { w->destroying = false; return FALSE; }
     w->in_create = false;
-    tt_clear_real_class(h);
     if (how == DESTROY_CALL) {   /* (a creation that failed was never announced) */
         if (w->visible) window_event(EVENT_OBJECT_HIDE_, w);
         window_event(EVENT_OBJECT_DESTROY_, w);
@@ -679,7 +678,9 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     /* Set before the focus, active and pointer window are looked at below (focus_event, pointer_motion). The first one
      * takes the window apart: a thread that ends and one that destroys the parent may both get here. */
     if (__atomic_exchange_n(&w->destroyed, true, __ATOMIC_SEQ_CST)) return TRUE;
-    if (!messages) { tt_listbox_forget(h); tt_combo_forget(h); tt_dialog_forget(h); }   /* no WM_NCDESTROY told them */
+    tt_clear_real_class(h);
+    tt_dialog_forget(h);
+    if (!messages) { tt_listbox_forget(h); tt_combo_forget(h); }   /* no WM_NCDESTROY told them */
     if (uncover) redraw_parent_area(w, w->rect);   /* its place shows the parent again */
     pthread_mutex_lock(&upd_lock);
     if (w->update) { pixman_region32_fini(w->update); delete w->update; w->update = NULL; }

@@ -234,6 +234,7 @@ static bool remove_item(HMENU h, UINT pos, UINT flags, bool destroy)
     if (!i) { tt_set_last_error(1456); return false; }
     HMENU sub = i->sub;
     o->items.erase(o->items.begin() + k);
+    o->laid_out = false;
     if (menu *s = destroy && sub ? claim_menu(sub) : nullptr) free_menu_claimed(s);
     return true;
 }
@@ -359,8 +360,9 @@ static bool set_info(menu *owner, item *i, const MII *mi, bool ansi)
     if (f & MIIM_TYPE_) {   /* the old combined form: type plus string or bitmap */
         f |= MIIM_FTYPE_;
         if (mi->fType & MF_BITMAP_) {
-            int16_t lo = (int16_t)(UINT_PTR)mi->dwTypeData;
-            i->bmp = (lo >= -1 && lo < 12) ? (HANDLE)(INT_PTR)lo : (HANDLE)mi->dwTypeData;
+            UINT_PTR raw = (UINT_PTR)mi->dwTypeData;
+            i->bmp = (raw == (UINT_PTR)-1 || raw == (UINT_PTR)0xFFFFFFFFu)
+                         ? (HANDLE)(INT_PTR)-1 : (HANDLE)mi->dwTypeData;
         }
         else if (!(mi->fType & (MF_SEPARATOR_ | MF_OWNERDRAW_))) f |= MIIM_STRING_;
     }
@@ -379,9 +381,10 @@ static bool set_info(menu *owner, item *i, const MII *mi, bool ansi)
     if (f & MIIM_DATA_) i->data = mi->dwItemData;
     if (f & MIIM_BITMAP_) i->bmp = mi->hbmpItem;
     if (!i->has_text && !(i->type & MF_OWNERDRAW_) && !i->bmp) i->type |= MF_SEPARATOR_;   /* nothing to show: a separator, as on Windows */
+    owner->laid_out = false;
     return true;
 }
-static void insert_item(menu *m, size_t at, const item &it) { m->items.insert(m->items.begin() + (long)insert_at(m, at), it); }
+static void insert_item(menu *m, size_t at, const item &it) { m->items.insert(m->items.begin() + (long)insert_at(m, at), it); m->laid_out = false; }
 /* the old flags of AppendMenu, InsertMenu and ModifyMenu as item information (Wine's MENU_mnu2mnuii): a text clears
  * the bitmap and the other way round, a string item without text is a separator, a separator is grayed and
  * disabled, the ID of an item that opens a submenu is its handle */
@@ -446,7 +449,6 @@ static void get_info(const item *i, MII *mi, bool ansi)
         INT_PTR magic = (INT_PTR)i->bmp;   /* HBMMENU_*: -1 and 1..11 are no real bitmaps */
         if (i->bmp && !(magic >= -1 && magic < 12)) mi->fType |= MF_BITMAP_;
         mi->hbmpItem = i->bmp;
-        mi->hSubMenu = i->sub;
         if (mi->fType & MF_BITMAP_) {
             mi->dwTypeData = (LPWSTR)i->bmp;
             if (!i->has_text) mi->cch = 0;
@@ -1541,8 +1543,8 @@ static bool item_screen_rect(HWND h, menu *m, int pos, RECT *r)
         return true;
     }
     if (!m->laid_out) {
-        layout_popup(m, h);
         m->laid_out = true;
+        layout_popup(m, h);
     }
     if (!at(m, pos)) return false;
     const RECT &i = m->items[pos].rect;
@@ -1588,8 +1590,9 @@ static WINAPI BOOL tt_GetMenuBarInfo(HWND h, LONG obj, LONG id, MENUBARINFO_ *mb
     int sel = -1;
     if (cur && obj == -3 && cur->barwnd == h) sel = cur->bar_sel;
     if (cur && obj == -4) for (level &l : cur->pops) if (l.wnd == h) sel = l.sel;
+    item *mi = (id > 0) ? at(m, id - 1) : nullptr;
     bool item_focus = (id == 0) ? bar_focus
-                                : (bar_focus && (sel == id - 1 || (m->items[id - 1].state & MFS_HILITE_)));
+                                : (bar_focus && (sel == id - 1 || (mi && (mi->state & MFS_HILITE_))));
     mbi->fFocused = (bar_focus ? 1 : 0) | (item_focus ? 2 : 0);
     return TRUE;
 }

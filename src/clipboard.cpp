@@ -873,6 +873,7 @@ void apply_foreign()
     clip.clear();
     clip_owner = nullptr; clip_owner_thread = nullptr;
     for (auto &f : foreign_formats(foreign_mimes, false)) clip.push_back({ f.first, nullptr, false, f.second });
+    clip_synth_ready = true;
     pthread_mutex_unlock(&clip_lock);
     uint32_t shm_seq = peek_shm_seq();
     pthread_mutex_lock(&clip_lock);
@@ -942,6 +943,7 @@ HANDLE get(UINT fmt)
 }
 HANDLE synthesize(UINT want)
 {
+    if (!clip_synth_ready) return nullptr;
     HANDLE out = nullptr;
     if (want == CF_LOCALE) {
         if (!find(CF_UNICODETEXT) && !find(CF_TEXT) && !find(CF_OEMTEXT)) return nullptr;
@@ -957,22 +959,22 @@ HANDLE synthesize(UINT want)
             HANDLE src = get(from);
             std::string b = global_bytes(src);
             if (from == CF_UNICODETEXT) {
-                if (b.size() < 2) return nullptr;
+                if (b.size() < 2) continue;
                 int wlen = (int)(b.size() / 2);
                 std::vector<WCHAR> wbuf((size_t)wlen);
                 memcpy(wbuf.data(), b.data(), (size_t)wlen * 2);
                 wbuf[(size_t)wlen - 1] = 0;
                 int alen = w2m(text_cp(want), 0, wbuf.data(), wlen, nullptr, 0, nullptr, nullptr);
-                if (alen <= 0) return nullptr;
+                if (alen <= 0) continue;
                 std::vector<char> abuf((size_t)alen, 0);
                 w2m(text_cp(want), 0, wbuf.data(), wlen, abuf.data(), alen, nullptr, nullptr);
                 abuf[(size_t)alen - 1] = 0;
                 out = global_from(abuf.data(), abuf.size());
             } else {
-                if (b.empty()) return nullptr;
+                if (b.empty()) continue;
                 b[b.size() - 1] = 0;
                 int wlen = m2w(text_cp(from), 0, b.data(), (int)b.size(), nullptr, 0);
-                if (wlen <= 0) return nullptr;
+                if (wlen <= 0) continue;
                 std::vector<WCHAR> wbuf((size_t)wlen, 0);
                 m2w(text_cp(from), 0, b.data(), (int)b.size(), wbuf.data(), wlen);
                 wbuf[(size_t)wlen - 1] = 0;
@@ -980,7 +982,7 @@ HANDLE synthesize(UINT want)
                     out = global_from(wbuf.data(), wbuf.size() * 2);
                 } else {
                     int alen = w2m(text_cp(want), 0, wbuf.data(), wlen, nullptr, 0, nullptr, nullptr);
-                    if (alen <= 0) return nullptr;
+                    if (alen <= 0) continue;
                     std::vector<char> abuf((size_t)alen, 0);
                     w2m(text_cp(want), 0, wbuf.data(), wlen, abuf.data(), alen, nullptr, nullptr);
                     abuf[(size_t)alen - 1] = 0;
@@ -1322,15 +1324,15 @@ static WINAPI HANDLE tt_SetClipboardData(UINT fmt, HANDLE h)
     tt::ScopedLock l(clip_lock);
     DWORD tid = cur_tid();
     bool rendering = tid_is_rendering(tid);
-    bool is_owner_tid = false;
-    if (clip_owner) {
+    auto is_owner_tid = [&]() -> bool {
+        if (!clip_owner) return false;
         tt_window *ow = tt_window_get(clip_owner);
-        if (ow && ow->thread == tt_ensure_thread()) is_owner_tid = true;
-    }
-    if (clip_open_tid != tid && !rendering && !is_owner_tid) { tt_set_last_error(1418); return nullptr; }
+        return ow && ow->thread == tt_ensure_thread();
+    };
+    if (clip_open_tid != tid && !rendering && !is_owner_tid()) { tt_set_last_error(1418); return nullptr; }
     if (!fmt) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return nullptr; }
     apply_foreign();
-    if (clip_open_tid != tid && !rendering && !is_owner_tid) { tt_set_last_error(1418); return nullptr; }
+    if (clip_open_tid != tid && !rendering && !is_owner_tid()) { tt_set_last_error(1418); return nullptr; }
     /* Windows forces NUL termination on the final char/WCHAR of stored text handles */
     if (h && is_text(fmt)) {
         SIZE_T sz = k32<SIZE_T (WINAPI *)(HANDLE)>("GlobalSize")(h);
