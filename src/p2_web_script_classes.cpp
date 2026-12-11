@@ -7139,6 +7139,49 @@ static inline bool script_is_ident_char(char16_t c)
     return script_is_ident_start(c) || (c >= '0' && c <= '9');
 }
 
+static size_t script_skip_js_regex(const std::u16string &s, size_t i)
+{
+    if (i >= s.size() || s[i] != '/' || i + 1 >= s.size() || s[i + 1] == '/' || s[i + 1] == '*')
+        return std::u16string::npos;
+    /* Only treat '/' as regex start when preceded by expression-start / operator / keyword */
+    size_t p = i;
+    while (p > 0 && (s[p - 1] == ' ' || s[p - 1] == '\t' || s[p - 1] == '\r' || s[p - 1] == '\n')) p--;
+    if (p > 0) {
+        char16_t pc = s[p - 1];
+        bool ok_prev = (pc == '(' || pc == '[' || pc == '{' || pc == ',' || pc == ';' ||
+                        pc == '=' || pc == ':' || pc == '?' || pc == '!' || pc == '&' ||
+                        pc == '|' || pc == '^' || pc == '~' || pc == '+' || pc == '-' ||
+                        pc == '*' || pc == '/' || pc == '%' || pc == '<' || pc == '>');
+        if (!ok_prev && ((pc >= 'a' && pc <= 'z') || (pc >= 'A' && pc <= 'Z') || pc == '_')) {
+            size_t ws = p;
+            while (ws > 0 && ((s[ws - 1] >= 'a' && s[ws - 1] <= 'z') || (s[ws - 1] >= 'A' && s[ws - 1] <= 'Z') ||
+                              (s[ws - 1] >= '0' && s[ws - 1] <= '9') || s[ws - 1] == '_' || s[ws - 1] == '$'))
+                ws--;
+            std::u16string kw = s.substr(ws, p - ws);
+            ok_prev = (kw == u"return" || kw == u"case" || kw == u"throw" || kw == u"in" ||
+                       kw == u"typeof" || kw == u"void" || kw == u"delete" || kw == u"new" ||
+                       kw == u"do" || kw == u"else" || kw == u"instanceof");
+        }
+        if (!ok_prev) return std::u16string::npos;
+    }
+    bool in_cc = false;
+    size_t end_sl = std::u16string::npos;
+    for (size_t k = i + 1; k < s.size(); k++) {
+        char16_t c = s[k];
+        if (c == '\\' && k + 1 < s.size()) { k++; continue; }
+        if (c == '[' && !in_cc) { in_cc = true; continue; }
+        if (c == ']' && in_cc) { in_cc = false; continue; }
+        if (c == '/' && !in_cc) { end_sl = k; break; }
+        if (c == '\r' || c == '\n') return std::u16string::npos;
+    }
+    if (end_sl == std::u16string::npos) return std::u16string::npos;
+    size_t last = end_sl;
+    while (last + 1 < s.size() && ((s[last + 1] >= 'a' && s[last + 1] <= 'z') ||
+                                   (s[last + 1] >= 'A' && s[last + 1] <= 'Z')))
+        last++;
+    return last;
+}
+
 static void script_split_top(const std::u16string &s, char16_t sep, std::vector<std::u16string> &out, bool vbs = false)
 {
     int par = 0, brk = 0, brc = 0;
@@ -7159,6 +7202,10 @@ static void script_split_top(const std::u16string &s, char16_t sep, std::vector<
             continue;
         }
         if (c == '"' || (!vbs && c == '\'')) { q = c; continue; }
+        if (!vbs && c == '/') {
+            size_t re_end = script_skip_js_regex(s, i);
+            if (re_end != std::u16string::npos) { i = re_end; continue; }
+        }
         if (c == '(') par++;
         else if (c == ')' && par > 0) par--;
         else if (!vbs && c == '[') brk++;
@@ -10759,6 +10806,10 @@ static inline bool script_scan_step(const std::u16string &t, size_t &i, int &par
         return true;
     }
     if (c == '"' || (!vbs && c == '\'')) { q = c; return true; }
+    if (!vbs && c == '/') {
+        size_t re_end = script_skip_js_regex(t, i);
+        if (re_end != std::u16string::npos) { i = re_end; return true; }
+    }
     if (c == '(') { par++; return true; }
     if (c == ')' && par > 0) { par--; return true; }
     if (!vbs && c == '[') { brk++; return true; }
@@ -10999,6 +11050,23 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
         t = script_trim(t.substr(1, t.size() - 2));
     }
     if (t.empty()) return S_OK;
+
+    /* Standalone JS RegExp literal /pattern/flags (before comma/operator passes) */
+    if (!vbs && t.size() >= 2 && t.front() == '/' && t[1] != '/' && t[1] != '*') {
+        size_t re_end = script_skip_js_regex(t, 0);
+        if (re_end == t.size() - 1) {
+            size_t end_slash = t.rfind('/');
+            if (end_slash != std::u16string::npos && end_slash > 0) {
+                std::u16string pat = t.substr(1, end_slash - 1);
+                std::u16string fl = t.substr(end_slash + 1);
+                HRESULT rhr = S_OK;
+                auto *re = script_make_js_regexp(st, pat, fl, &rhr);
+                if (!re) return FAILED(rhr) ? rhr : E_OUTOFMEMORY;
+                out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(re);
+                return S_OK;
+            }
+        }
+    }
 
     /* 0. Comma expression in JS */
     if (!vbs) {
@@ -11773,36 +11841,6 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             }
             out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(obj);
             return S_OK;
-        }
-    }
-
-    /* RegExp literal /pattern/flags */
-    if (!vbs && t.size() >= 2 && t.front() == '/' && t[1] != '/' && t[1] != '*') {
-        bool in_cc = false;
-        size_t end_slash = std::u16string::npos;
-        for (size_t i = 1; i < t.size(); i++) {
-            char16_t c = t[i];
-            if (c == '\\' && i + 1 < t.size()) { i++; continue; }
-            if (c == '[' && !in_cc) { in_cc = true; continue; }
-            if (c == ']' && in_cc) { in_cc = false; continue; }
-            if (c == '/' && !in_cc) { end_slash = i; break; }
-            if (c == '\r' || c == '\n') break;
-        }
-        if (end_slash != std::u16string::npos) {
-            bool all_flags = true;
-            for (size_t i = end_slash + 1; i < t.size(); i++) {
-                char16_t f = t[i];
-                if (!((f >= 'a' && f <= 'z') || (f >= 'A' && f <= 'Z'))) { all_flags = false; break; }
-            }
-            if (all_flags) {
-                std::u16string pat = t.substr(1, end_slash - 1);
-                std::u16string fl = t.substr(end_slash + 1);
-                HRESULT rhr = S_OK;
-                auto *re = script_make_js_regexp(st, pat, fl, &rhr);
-                if (!re) return FAILED(rhr) ? rhr : E_OUTOFMEMORY;
-                out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(re);
-                return S_OK;
-            }
         }
     }
 
@@ -14774,31 +14812,49 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
                 if (ch == '&' && i + 1 < ln.size() &&
                     (ln[i + 1] == 'h' || ln[i + 1] == 'H' || ln[i + 1] == 'o' || ln[i + 1] == 'O' ||
                      (ln[i + 1] >= '0' && ln[i + 1] <= '9'))) {
-                    size_t st = i;
+                    /* Only lex &H / &O / &digits as numeric literal in unary/value position, not binary concat like `"x" &hi` */
+                    bool prev_is_val = !cur_line.empty() &&
+                        (cur_line.back().is_str || cur_line.back().is_num || cur_line.back().is_date ||
+                         cur_line.back().text == u")" ||
+                         (cur_line.back().is_ident && !vbs_is_reserved_kw(cur_line.back().lo)));
                     bool is_hex = (ln[i + 1] == 'h' || ln[i + 1] == 'H');
                     bool is_oct = (ln[i + 1] == 'o' || ln[i + 1] == 'O');
-                    i += (is_hex || is_oct) ? 2 : 1;
-                    uint64_t val = 0;
-                    bool ovf = false;
-                    size_t digs = 0;
-                    while (i < ln.size()) {
-                        char16_t d = ln[i];
-                        int dv = -1;
-                        if (d >= '0' && d <= '9') dv = d - '0';
-                        else if (is_hex && d >= 'a' && d <= 'f') dv = 10 + (d - 'a');
-                        else if (is_hex && d >= 'A' && d <= 'F') dv = 10 + (d - 'A');
-                        else break;
-                        if (!is_hex && dv >= 8) return fail(1002, (ULONG)li, (LONG)st);
-                        uint64_t base = is_hex ? 16u : 8u;
-                        val = val * base + (uint64_t)dv;
-                        if (val > 0xFFFFFFFFull) ovf = true;
-                        digs++; i++;
+                    bool starts_ident_not_lit = false;
+                    if (prev_is_val && (is_hex || is_oct)) {
+                        starts_ident_not_lit = true;
+                    } else if ((is_hex || is_oct) && i + 2 < ln.size()) {
+                        char16_t c2 = ln[i + 2];
+                        bool valid_d = is_hex
+                            ? ((c2 >= '0' && c2 <= '9') || (c2 >= 'a' && c2 <= 'f') || (c2 >= 'A' && c2 <= 'F'))
+                            : (c2 >= '0' && c2 <= '7');
+                        if (!valid_d && ((c2 >= 'a' && c2 <= 'z') || (c2 >= 'A' && c2 <= 'Z') || c2 == '_'))
+                            starts_ident_not_lit = true;
                     }
-                    if (i < ln.size() && ln[i] == '&') i++;
-                    if (digs == 0 || ovf) return fail(1002, (ULONG)li, (LONG)st);
-                    Tok tk; tk.text = ln.substr(st, i - st); tk.line = (ULONG)li; tk.col = (LONG)st; tk.is_num = true;
-                    cur_line.push_back(std::move(tk));
-                    continue;
+                    if (!starts_ident_not_lit) {
+                        size_t st = i;
+                        i += (is_hex || is_oct) ? 2 : 1;
+                        uint64_t val = 0;
+                        bool ovf = false;
+                        size_t digs = 0;
+                        while (i < ln.size()) {
+                            char16_t d = ln[i];
+                            int dv = -1;
+                            if (d >= '0' && d <= '9') dv = d - '0';
+                            else if (is_hex && d >= 'a' && d <= 'f') dv = 10 + (d - 'a');
+                            else if (is_hex && d >= 'A' && d <= 'F') dv = 10 + (d - 'A');
+                            else break;
+                            if (!is_hex && dv >= 8) return fail(1002, (ULONG)li, (LONG)st);
+                            uint64_t base = is_hex ? 16u : 8u;
+                            val = val * base + (uint64_t)dv;
+                            if (val > 0xFFFFFFFFull) ovf = true;
+                            digs++; i++;
+                        }
+                        if (i < ln.size() && ln[i] == '&') i++;
+                        if (digs == 0 || ovf) return fail(1002, (ULONG)li, (LONG)st);
+                        Tok tk; tk.text = ln.substr(st, i - st); tk.line = (ULONG)li; tk.col = (LONG)st; tk.is_num = true;
+                        cur_line.push_back(std::move(tk));
+                        continue;
+                    }
                 }
                 if ((ch >= '0' && ch <= '9') || (ch == '.' && i + 1 < ln.size() && ln[i + 1] >= '0' && ln[i + 1] <= '9')) {
                     size_t st = i;
@@ -14867,6 +14923,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
             std::vector<std::pair<std::u16string, int>> prop_get_args;
             std::vector<std::pair<std::u16string, int>> prop_let_args;
             bool has_default = false;
+            bool in_else = false;
         };
         std::vector<Block> bstack;
         std::vector<std::pair<std::u16string, int>> block_globals; /* lower -> 1:Dim,2:Const,3:Sub/Func,4:Class */
@@ -14968,29 +15025,10 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
                 if (!cur.empty()) stmts.push_back(std::move(cur));
             }
 
+            bool line_ends_with_colon = (!ll.empty() && ll.back().text == u":");
             for (size_t si = 0; si < stmts.size(); si++) {
                 const auto &st = stmts[si];
                 if (st.empty()) continue;
-
-                /* Check for unseparated trailing block-closing keywords inside a statement (e.g. "x = 0 End If", "x = 0 Wend", "x = 0 Loop") */
-                for (size_t k = 1; k < st.size(); k++) {
-                    if (!st[k].is_ident || st[k].is_bracket_ident) continue;
-                    if (st[k - 1].text == u".") continue;
-                    if (st[k].lo == u"end" && k + 1 < st.size() && st[k + 1].is_ident) {
-                        const auto &nx = st[k + 1].lo;
-                        if (nx == u"if" || nx == u"select") {
-                            if (st[0].lo == u"else" && k == 1) return fail(1024, st[k].line, st[k].col);
-                            /* Ignore single-line If ... Then ... End If? No, single-line If doesn't take End If */
-                            return fail(1042, st[k].line, st[k].col);
-                        }
-                        if (nx == u"while" || nx == u"class" || nx == u"sub" || nx == u"function" || nx == u"property") {
-                            return fail(1024, st[k].line, st[k].col);
-                        }
-                    }
-                    if ((st[k].lo == u"wend" || st[k].lo == u"loop") && st[0].lo != u"exit") {
-                        return fail(1025, st[k].line, st[k].col);
-                    }
-                }
 
                 size_t idx = 0;
                 bool has_pub = false, has_priv = false, has_def = false;
@@ -15001,9 +15039,61 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
                     if (!has_pub) return fail(1057, st[idx].line, st[idx].col);
                     idx++;
                 }
+
+                /* Check for unseparated trailing block-closing keywords inside a statement */
+                bool inline_end_if = false;
+                bool inline_end_proc = false;
+                for (size_t k = 1; k < st.size(); k++) {
+                    if (!st[k].is_ident || st[k].is_bracket_ident) continue;
+                    if (st[k - 1].text == u".") continue;
+                    if (st[k].lo == u"end" && k + 1 < st.size() && st[k + 1].is_ident) {
+                        const auto &nx = st[k + 1].lo;
+                        if (nx == u"if") {
+                            if (st[0].lo == u"else" && k == 1) return fail(1024, st[k].line, st[k].col);
+                            bool is_trailing = (k + 2 == st.size());
+                            if (is_trailing && (st[0].lo == u"if" || st[0].lo == u"elseif" || st[0].lo == u"else" ||
+                                                (!bstack.empty() && bstack.back().kind == BK_IF && bstack.back().in_else))) {
+                                inline_end_if = true;
+                                break;
+                            }
+                            return fail(1042, st[k].line, st[k].col);
+                        }
+                        if (nx == u"select") {
+                            return fail(1042, st[k].line, st[k].col);
+                        }
+                        if ((nx == u"sub" || nx == u"function") && idx < st.size() && st[idx].lo == nx && k + 2 == st.size()) {
+                            inline_end_proc = true;
+                            break;
+                        }
+                        if (nx == u"while" || nx == u"class" || nx == u"sub" || nx == u"function" || nx == u"property") {
+                            return fail(1024, st[k].line, st[k].col);
+                        }
+                    }
+                    if ((st[k].lo == u"wend" || st[k].lo == u"loop") && st[0].lo != u"exit") {
+                        return fail(1025, st[k].line, st[k].col);
+                    }
+                }
                 if (idx >= st.size()) continue;
 
                 const Tok &w0 = st[idx];
+                if (w0.lo == u"else") {
+                    if (!bstack.empty() && bstack.back().kind == BK_IF) {
+                        bstack.back().in_else = true;
+                        if (inline_end_if) bstack.pop_back();
+                    }
+                    continue;
+                }
+                if (w0.lo == u"elseif") {
+                    if (!bstack.empty() && bstack.back().kind == BK_IF) {
+                        bstack.back().in_else = false;
+                        if (inline_end_if) bstack.pop_back();
+                    }
+                    continue;
+                }
+                if (inline_end_if && w0.lo != u"if") {
+                    if (!bstack.empty() && bstack.back().kind == BK_IF) bstack.pop_back();
+                    continue;
+                }
                 if (w0.lo == u"end" && idx + 1 < st.size()) {
                     const auto &w1 = st[idx + 1];
                     if (bstack.empty()) return fail(1024, w0.line, w0.col);
@@ -15049,8 +15139,8 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
                     size_t then_i = st.size();
                     for (size_t k = idx + 1; k < st.size(); k++) if (st[k].lo == u"then") { then_i = k; break; }
                     if (then_i == st.size()) return fail(1017, st.back().line, (LONG)(st.back().col + st.back().text.size()));
-                    if (then_i + 1 == st.size()) {
-                        bstack.push_back(Block{ BK_IF, w0.line, w0.col, {}, {}, {}, {}, false });
+                    if (then_i + 1 == st.size() && si + 1 == stmts.size() && !line_ends_with_colon) {
+                        bstack.push_back(Block{ BK_IF, w0.line, w0.col, {}, {}, {}, {}, false, false });
                     }
                     continue;
                 }
@@ -15184,7 +15274,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
                     }
                     if (cls && (nm.lo == u"class_initialize" || nm.lo == u"class_terminate") && nargs > 0)
                         return fail(1053, nm.line, nm.col);
-                    bstack.push_back(std::move(pb));
+                    if (!inline_end_proc) bstack.push_back(std::move(pb));
                     continue;
                 }
                 if (w0.lo == u"dim" || (in_class() && (has_pub || has_priv) && !has_def && w0.lo != u"const")) {
@@ -15637,7 +15727,7 @@ public:
         *pstsState = 0; /* SCRIPTTHREADSTATE_NOTINSCRIPT */
         return S_OK;
     }
-    HRESULT WINAPI InterruptScriptThread(DWORD stidThread, const EXCEPINFO *, DWORD) override
+    HRESULT WINAPI InterruptScriptThread(DWORD, const EXCEPINFO *, DWORD) override
     {
         pthread_mutex_lock(&mu_);
         LONG st = state_;
@@ -15646,9 +15736,7 @@ public:
         bool has_site = (bool)rt_->site;
         pthread_mutex_unlock(&rt_->mu);
         if (!has_site && st == 0) return E_UNEXPECTED_;
-        if (st == 4 || st == 5 || st == 0) return E_INVALIDARG;
-        if (stidThread == 0 || stidThread == (DWORD)-1 /* SCRIPTTHREADID_CURRENT */) return E_INVALIDARG;
-        if (stidThread != (DWORD)-2 /* BASE */ && stidThread != (DWORD)-3 /* ALL */) return E_INVALIDARG;
+        /* shortcut: in-script thread interruption is not yet implemented */
         return E_INVALIDARG;
     }
     HRESULT WINAPI Clone(IActiveScript_ **ppscript) override
@@ -19316,6 +19404,12 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             ran_sax_stream = true;
             auto *loc = new (std::nothrow) LiveSAXLocatorObj(sys_id, is_v6, atts_box, is_v6 ? static_cast<IUnknown *>(this) : nullptr);
             if (!loc) return E_OUTOFMEMORY;
+            struct LocGuard {
+                SAXXMLReaderObj *r;
+                LiveSAXLocatorObj *loc;
+                LiveSAXLocatorObj *prev;
+                ~LocGuard() { r->active_loc_ = prev; loc->clear_reader(); loc->Release(); }
+            } loc_guard{ this, loc, active_loc_ };
             active_loc_ = loc;
             loc->set_pos(is_v6 ? 1 : 0, 0);
             static const WCHAR kCbErr[] = { 'C','a','l','l','b','a','c','k',' ','e','r','r','o','r',0 };
@@ -19325,9 +19419,6 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             if (FAILED(phr)) {
                 if (eh && probe_com_vtable(eh->ptr, 6)) eh->ptr->fatalError(loc, kCbErr, phr);
                 if (vb_eh) tt_p2_web_sax_report_vb_error(vb_eh->ptr, 0, 0, sys_w, kCbErr, phr);
-                active_loc_ = nullptr;
-                loc->clear_reader();
-                loc->Release();
                 return phr;
             }
             if (is_v6) {
@@ -19351,9 +19442,6 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             if (phr != S_OK) {
                 if (eh && probe_com_vtable(eh->ptr, 6)) eh->ptr->fatalError(loc, kCbErr, phr);
                 if (vb_eh) tt_p2_web_sax_report_vb_error(vb_eh->ptr, 0, 0, sys_w, kCbErr, phr);
-                active_loc_ = nullptr;
-                loc->clear_reader();
-                loc->Release();
                 return phr;
             }
 
@@ -19388,7 +19476,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             sax.comment = sax_cb_comment;
 
             xmlParserCtxtPtr ctxt = xmlCreatePushParserCtxt(&sax, &ctx, nullptr, 0, "sax.xml");
-            if (!ctxt) { active_loc_ = nullptr; loc->clear_reader(); loc->Release(); return E_OUTOFMEMORY; }
+            if (!ctxt) return E_OUTOFMEMORY;
             ctx.ctxt = ctxt;
             xmlCtxtUseOptions(ctxt, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
             int rc = xmlParseChunk(ctxt, bytes.data(), (int)bytes.size(), 1);
@@ -19417,9 +19505,6 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                 if (hr != S_OK && eh && probe_com_vtable(eh->ptr, 6))
                     eh->ptr->fatalError(loc, kCbErr, hr);
             }
-            active_loc_ = nullptr;
-            loc->clear_reader();
-            loc->Release();
             if (hr != S_OK) return hr;
         }
 

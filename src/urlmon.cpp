@@ -2363,7 +2363,7 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
         while (pos <= host.size()) {
             size_t dot = host.find('.', pos);
             std::u16string lbl = (dot == std::u16string::npos) ? host.substr(pos) : host.substr(pos, dot - pos);
-            if (!res.empty()) res.push_back('.');
+            if (pos > 0) res.push_back('.');
             res += punycode_encode_label(lbl);
             if (dot == std::u16string::npos) break;
             pos = dot + 1;

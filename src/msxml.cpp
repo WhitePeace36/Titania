@@ -3765,17 +3765,33 @@ static bool xsl_try_rewrite_cmp(const std::string &pred, std::string &out_xp, bo
                 std::string tok = s.substr(i + 1, j - i - 1);
                 for (char &ch : tok) ch = (char)tolower((unsigned char)ch);
                 if (tok == "and" || tok == "or") return false;
-                if (tok == "ieq" || tok == "eq") { op_pos = i; op_len = j - i + 1; op_norm = "=";  ci_mode = (tok[0] == 'i'); break; }
-                if (tok == "ine" || tok == "ne") { op_pos = i; op_len = j - i + 1; op_norm = "!="; ci_mode = (tok[0] == 'i'); break; }
-                if (tok == "ilt" || tok == "lt") { op_pos = i; op_len = j - i + 1; op_norm = "<";  ci_mode = (tok[0] == 'i'); break; }
-                if (tok == "ile" || tok == "le") { op_pos = i; op_len = j - i + 1; op_norm = "<="; ci_mode = (tok[0] == 'i'); break; }
-                if (tok == "igt" || tok == "gt") { op_pos = i; op_len = j - i + 1; op_norm = ">";  ci_mode = (tok[0] == 'i'); break; }
-                if (tok == "ige" || tok == "ge") { op_pos = i; op_len = j - i + 1; op_norm = ">="; ci_mode = (tok[0] == 'i'); break; }
+                const char *mapped = nullptr;
+                if (tok == "ieq" || tok == "eq") mapped = "=";
+                else if (tok == "ine" || tok == "ne") mapped = "!=";
+                else if (tok == "ilt" || tok == "lt") mapped = "<";
+                else if (tok == "ile" || tok == "le") mapped = "<=";
+                else if (tok == "igt" || tok == "gt") mapped = ">";
+                else if (tok == "ige" || tok == "ge") mapped = ">=";
+                if (mapped) {
+                    if (op_pos != std::string::npos) return false;
+                    op_pos = i; op_len = j - i + 1; op_norm = mapped; ci_mode = (tok[0] == 'i');
+                    i = j;
+                    continue;
+                }
             }
         }
-        if (c == '!' && i + 1 < s.size() && s[i + 1] == '=') { op_pos = i; op_len = 2; op_norm = "!="; break; }
-        if ((c == '<' || c == '>') && i + 1 < s.size() && s[i + 1] == '=') { op_pos = i; op_len = 2; op_norm = s.substr(i, 2); break; }
-        if (c == '<' || c == '>' || c == '=') { op_pos = i; op_len = 1; op_norm.assign(1, c); break; }
+        if (c == '!' && i + 1 < s.size() && s[i + 1] == '=') {
+            if (op_pos != std::string::npos) return false;
+            op_pos = i; op_len = 2; op_norm = "!="; i++; continue;
+        }
+        if ((c == '<' || c == '>') && i + 1 < s.size() && s[i + 1] == '=') {
+            if (op_pos != std::string::npos) return false;
+            op_pos = i; op_len = 2; op_norm = s.substr(i, 2); i++; continue;
+        }
+        if (c == '<' || c == '>' || c == '=') {
+            if (op_pos != std::string::npos) return false;
+            op_pos = i; op_len = 1; op_norm.assign(1, c); continue;
+        }
     }
     if (op_pos == std::string::npos) return false;
 
