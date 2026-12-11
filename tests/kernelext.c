@@ -733,7 +733,8 @@ static void test_system_times(void)
     struct { LONGLONG idle, kernel, user, dpc, irq; ULONG count; } *pp = calloc(n, 48);
     CHECK(sizeof *pp == 48 && qsi && pp);
     ULONG ret = 0;
-    CHECK(qsi(8, pp, 48 * n - 1, &ret) == (LONG)0xC0000004 && ret == 48 * n);
+    CHECK(qsi(8, pp, 47, &ret) == (LONG)0xC0000004 && ret == 48 * n);
+    if (n > 1) { ret = 0; CHECK(qsi(8, pp, 48 * n - 1, &ret) == 0 && ret == 48 * (n - 1)); }
     ret = 0;
     CHECK(qsi(8, NULL, 0, &ret) == (LONG)0xC0000004 && ret == 48 * n);
     BYTE perf[344];
