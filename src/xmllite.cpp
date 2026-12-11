@@ -1651,6 +1651,53 @@ class XmlWriterObj final : public tt::Com<XmlWriterObj, IXmlWriter_> {
         for (size_t i = 0; i < level; i++) out_buf_.append(u"  ");
     }
 
+    static bool is_valid_xml_char_u16(char16_t c)
+    {
+        return c == 0x09 || c == 0x0A || c == 0x0D ||
+               (c >= 0x20 && c <= 0xD7FF) ||
+               (c >= 0xE000 && c <= 0xFFFD);
+    }
+
+    HRESULT append_validated_u16(const char16_t *s, size_t n, bool escape_text)
+    {
+        for (size_t i = 0; i < n; i++) {
+            char16_t c = s[i];
+            if (c >= 0xD800 && c <= 0xDBFF) {
+                if (i + 1 >= n || s[i + 1] < 0xDC00 || s[i + 1] > 0xDFFF)
+                    return WR_E_INVALIDSURROGATE_;
+                out_buf_.push_back(c);
+                out_buf_.push_back(s[++i]);
+                continue;
+            }
+            if (c >= 0xDC00 && c <= 0xDFFF)
+                return WR_E_INVALIDSURROGATE_;
+            if (!is_valid_xml_char_u16(c))
+                return WC_E_XMLCHARACTER_;
+            if (escape_text) {
+                if (c == '&') out_buf_.append(u"&amp;");
+                else if (c == '<') out_buf_.append(u"&lt;");
+                else if (c == '>') out_buf_.append(u"&gt;");
+                else if (c == '\r') out_buf_.append(u"&#xD;");
+                else out_buf_.push_back(c);
+            } else {
+                out_buf_.push_back(c);
+            }
+        }
+        return S_OK;
+    }
+
+    void maybe_emit_auto_xml_decl()
+    {
+        if (!doc_started_ && !root_written_ && !doctype_written_ && !xml_pi_written_ && stack_.empty()) {
+            doc_started_ = true;
+            if (!omit_decl_) {
+                out_buf_.append(u"<?xml version=\"1.0\" encoding=\"");
+                out_buf_.append(enc_name_);
+                out_buf_.append(u"\"?>");
+            }
+        }
+    }
+
     void append_escaped_text(const char16_t *s, size_t n, bool attr)
     {
         for (size_t i = 0; i < n; i++) {
@@ -1848,11 +1895,11 @@ public:
     HRESULT WINAPI WriteStartElement(const WCHAR *pwszPrefix, const WCHAR *pwszLocalName,
                                      const WCHAR *pwszNamespaceUri) override
     {
-        if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         if (!pwszLocalName) return E_INVALIDARG_;
         std::u16string pref, loc, ns;
-        if (pwszPrefix && !read_guest_wstr_xl(pwszPrefix, pref)) return E_INVALIDARG_;
         if (!read_guest_wstr_xl(pwszLocalName, loc) || loc.empty()) return E_INVALIDARG_;
+        if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
+        if (pwszPrefix && !read_guest_wstr_xl(pwszPrefix, pref)) return E_INVALIDARG_;
         if (pwszNamespaceUri && !read_guest_wstr_xl(pwszNamespaceUri, ns)) return E_INVALIDARG_;
         if (!is_valid_ncname(loc)) return WC_E_NAMECHARACTER_;
         if (!pref.empty() && !is_valid_ncname(pref)) return WC_E_NAMECHARACTER_;
@@ -1865,6 +1912,10 @@ public:
             for (size_t i = ns_stack_.size(); i > 0 && !bound; i--)
                 if (ns_stack_[i - 1].prefix == pref) bound = true;
             if (!bound) return WR_E_NSPREFIXWITHEMPTYNSURI_;
+        }
+        if (!pwszPrefix && !ns.empty()) {
+            std::u16string found;
+            if (find_prefix_for_uri(ns, found)) pref = std::move(found);
         }
 
         if (!stack_.empty()) {
@@ -2032,35 +2083,33 @@ public:
 
     HRESULT WINAPI WriteString(const WCHAR *pwszText) override
     {
-        if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         if (!pwszText) return S_OK;
+        if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         std::u16string s;
         if (!read_guest_wstr_xl(pwszText, s)) return E_INVALIDARG_;
-        if (s.empty()) return S_OK;
         if (conformance_ == XMLCONF_Document && stack_.empty()) {
             for (char16_t c : s) if (!is_xml_ws(c)) return fail_action();
         }
         close_start_tag_if_open();
+        if (s.empty()) return S_OK;
         if (!stack_.empty()) stack_.back().has_text = true;
-        append_escaped_text(s.data(), s.size(), false);
-        return S_OK;
+        return append_validated_u16(s.data(), s.size(), true);
     }
 
     HRESULT WINAPI WriteChars(const WCHAR *pwch, UINT cwch) override
     {
-        if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         if (cwch == 0) return S_OK;
         size_t bytes = 0;
         if (!pwch || !tt::checked_mul((size_t)cwch, sizeof(WCHAR), &bytes) || !tt_mem_readable(pwch, bytes))
             return E_INVALIDARG_;
+        if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         if (conformance_ == XMLCONF_Document && stack_.empty()) {
             const char16_t *cp = (const char16_t *)pwch;
             for (UINT i = 0; i < cwch; i++) if (!is_xml_ws(cp[i])) return fail_action();
         }
         close_start_tag_if_open();
         if (!stack_.empty()) stack_.back().has_text = true;
-        append_escaped_text((const char16_t *)pwch, cwch, false);
-        return S_OK;
+        return append_validated_u16((const char16_t *)pwch, cwch, true);
     }
 
     HRESULT WINAPI WriteCData(const WCHAR *pwszText) override
@@ -2069,11 +2118,20 @@ public:
         if (conformance_ == XMLCONF_Document && stack_.empty()) return fail_action();
         std::u16string s;
         if (pwszText && !read_guest_wstr_xl(pwszText, s)) return E_INVALIDARG_;
-        if (s.find(u"]]>") != std::u16string::npos) return E_INVALIDARG_;
         close_start_tag_if_open();
         if (!stack_.empty()) stack_.back().has_text = true;
         out_buf_.append(u"<![CDATA[");
-        out_buf_.append(s);
+        size_t pos = 0;
+        while (pos < s.size()) {
+            size_t f = s.find(u"]]>", pos);
+            if (f == std::u16string::npos) {
+                out_buf_.append(s, pos, s.size() - pos);
+                break;
+            }
+            out_buf_.append(s, pos, f - pos);
+            out_buf_.append(u"]]]]><![CDATA[>");
+            pos = f + 3;
+        }
         out_buf_.append(u"]]>");
         return S_OK;
     }
@@ -2083,7 +2141,6 @@ public:
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         std::u16string s;
         if (pwszComment && !read_guest_wstr_xl(pwszComment, s)) return E_INVALIDARG_;
-        if (s.find(u"--") != std::u16string::npos || (!s.empty() && s.back() == '-')) return E_INVALIDARG_;
         close_start_tag_if_open();
         if (!stack_.empty()) {
             stack_.back().has_children = true;
@@ -2092,7 +2149,11 @@ public:
             write_indent(0);
         }
         out_buf_.append(u"<!--");
-        out_buf_.append(s);
+        for (size_t i = 0; i < s.size(); i++) {
+            out_buf_.push_back(s[i]);
+            if (s[i] == '-' && i + 1 < s.size() && s[i + 1] == '-') out_buf_.push_back(' ');
+        }
+        if (!s.empty() && s.back() == '-') out_buf_.push_back(' ');
         out_buf_.append(u"-->");
         return S_OK;
     }
@@ -2180,10 +2241,10 @@ public:
 
     HRESULT WINAPI WriteSurrogateCharEntity(WCHAR wchLow, WCHAR wchHigh) override
     {
+        if (wchHigh < 0xD800 || wchHigh > 0xDBFF || wchLow < 0xDC00 || wchLow > 0xDFFF)
+            return WC_E_XMLCHARACTER_;
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         if (conformance_ == XMLCONF_Document && stack_.empty()) return fail_action();
-        if (wchHigh < 0xD800 || wchHigh > 0xDBFF || wchLow < 0xDC00 || wchLow > 0xDFFF)
-            return WR_E_INVALIDSURROGATE_;
         uint32_t cp = 0x10000 + (((uint32_t)(wchHigh - 0xD800) << 10) | (uint32_t)(wchLow - 0xDC00));
         close_start_tag_if_open();
         if (!stack_.empty()) stack_.back().has_text = true;
@@ -2257,27 +2318,40 @@ public:
 
     HRESULT WINAPI WriteRaw(const WCHAR *pwszData) override
     {
-        if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         if (!pwszData) return S_OK;
+        if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         std::u16string s;
         if (!read_guest_wstr_xl(pwszData, s)) return E_INVALIDARG_;
+        if (s.empty()) return S_OK;
+        for (size_t i = 0; i < s.size(); i++) {
+            char16_t c = s[i];
+            if (c >= 0xD800 && c <= 0xDBFF) {
+                if (i + 1 >= s.size() || s[i + 1] < 0xDC00 || s[i + 1] > 0xDFFF) return WR_E_INVALIDSURROGATE_;
+                i++;
+            } else if (c >= 0xDC00 && c <= 0xDFFF) {
+                return WR_E_INVALIDSURROGATE_;
+            } else if (!is_valid_xml_char_u16(c)) {
+                return WC_E_XMLCHARACTER_;
+            }
+        }
+        maybe_emit_auto_xml_decl();
         close_start_tag_if_open();
-        if (!stack_.empty() && !s.empty()) stack_.back().has_text = true;
+        if (!stack_.empty()) stack_.back().has_text = true;
         out_buf_.append(s);
         return S_OK;
     }
 
     HRESULT WINAPI WriteRawChars(const WCHAR *pwch, UINT cwch) override
     {
-        if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         if (cwch == 0) return S_OK;
         size_t bytes = 0;
         if (!pwch || !tt::checked_mul((size_t)cwch, sizeof(WCHAR), &bytes) || !tt_mem_readable(pwch, bytes))
             return E_INVALIDARG_;
+        if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
+        maybe_emit_auto_xml_decl();
         close_start_tag_if_open();
         if (!stack_.empty()) stack_.back().has_text = true;
-        out_buf_.append((const char16_t *)pwch, cwch);
-        return S_OK;
+        return append_validated_u16((const char16_t *)pwch, cwch, false);
     }
 
     HRESULT WINAPI WriteWhitespace(const WCHAR *pwszWhitespace) override

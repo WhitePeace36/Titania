@@ -346,6 +346,20 @@ struct IPersistMoniker_um : tt::IUnknown {
     virtual HRESULT WINAPI GetCurMoniker(ttcom::IMoniker **ppimkName) = 0;
 };
 
+struct IMonikerProp_um : tt::IUnknown {
+    virtual HRESULT WINAPI PutProperty(DWORD mkp, const WCHAR *val) = 0;
+};
+
+struct STATSTG_um {
+    WCHAR *pwcsName;
+    DWORD type;
+    uint64_t cbSize;
+    uint64_t mtime, ctime, atime;
+    DWORD grfMode, grfLocksSupported;
+    GUID clsid;
+    DWORD grfStateBits, reserved;
+};
+
 struct IInternetSecurityManager_ : tt::IUnknown {
     virtual HRESULT WINAPI SetSecuritySite(tt::IUnknown *pSite) = 0;
     virtual HRESULT WINAPI GetSecuritySite(tt::IUnknown **ppSite) = 0;
@@ -599,6 +613,8 @@ constexpr DWORD Uri_CREATE_IE_SETTINGS_ = 0x2000;
 constexpr DWORD Uri_CREATE_NO_IE_SETTINGS_ = 0x4000;
 constexpr DWORD Uri_CREATE_NO_ENCODE_FORBIDDEN_CHARACTERS_ = 0x8000;
 constexpr DWORD Uri_DISPLAY_NO_FRAGMENT_ = 0x1;
+constexpr DWORD Uri_PUNYCODE_IDN_HOST_ = 0x2;
+constexpr DWORD Uri_DISPLAY_IDN_HOST_ = 0x4;
 constexpr DWORD UriBuilder_USE_ORIGINAL_FLAGS_ = 0x1;
 
 constexpr DWORD URL_UNESCAPE_ = 0x10000000;
@@ -1531,21 +1547,23 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
         std::u16string main_part = s;
         bool use_dos = (dwFlags & Uri_CREATE_FILE_USE_DOS_PATH_) != 0;
         if (use_dos) {
-            size_t hash = main_part.find('#');
-            if (hash != std::u16string::npos) {
-                if (!(dwFlags & Uri_CREATE_NOFRAG_)) {
-                    fragment = main_part.substr(hash);
-                    if (canon && decode_extra) fragment = decode_unreserved_str(fragment);
-                    u.set_str(Uri_PROPERTY_FRAGMENT_, fragment);
-                }
-                main_part = main_part.substr(0, hash);
-            }
             size_t qpos = main_part.find('?');
             if (qpos != std::u16string::npos) {
-                query = main_part.substr(qpos);
+                std::u16string qf = main_part.substr(qpos);
+                main_part = main_part.substr(0, qpos);
+                size_t hash = qf.find('#');
+                if (hash != std::u16string::npos) {
+                    if (!(dwFlags & Uri_CREATE_NOFRAG_)) {
+                        fragment = qf.substr(hash);
+                        if (canon && decode_extra) fragment = decode_unreserved_str(fragment);
+                        u.set_str(Uri_PROPERTY_FRAGMENT_, fragment);
+                    }
+                    query = qf.substr(0, hash);
+                } else {
+                    query = qf;
+                }
                 if (canon && decode_extra) query = decode_unreserved_str(query);
                 u.set_str(Uri_PROPERTY_QUERY_, query);
-                main_part = main_part.substr(0, qpos);
             }
         }
 
@@ -1730,7 +1748,7 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
             file_drive_after_slashes = true;
             auth_end = p;
         } else if (u.has_slashes || is_wildcard_auth) {
-            bool stop_on_bs = (scheme_id != URL_SCHEME_RES_ && (!is_unknown_scheme || canon));
+            bool stop_on_bs = (scheme_id != URL_SCHEME_RES_ && !is_unknown_scheme);
             while (auth_end < rest.size() && rest[auth_end] != '/' && rest[auth_end] != '?' &&
                    (!stop_on_bs || rest[auth_end] != '\\'))
                 auth_end++;
@@ -1756,7 +1774,7 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
                 } else {
                     if (canon && !is_unknown_scheme) userinfo = decode_unreserved_str(userinfo);
                     user = userinfo;
-                    has_user = !user.empty();
+                    has_user = true;
                 }
             }
 
@@ -1910,7 +1928,7 @@ HRESULT parse_uri(const std::u16string &input, DWORD dwFlags, ParsedUri &u, unsi
             std::u16string auth_out;
             if (has_user || has_pass) auth_out += userinfo + u"@";
             auth_out += host_auth;
-            if (has_port && (!has_def_port || port != def_port || (u.has_explicit_port && !canon))) {
+            if (has_port && (!has_def_port || port != def_port)) {
                 auth_out.push_back(':');
                 auth_out += (!canon && !raw_port_str.empty()) ? raw_port_str : ascii_to_u16(std::to_string(port).c_str());
             }
@@ -2279,10 +2297,117 @@ class UriObj final : public tt::Com<UriObj, IUriPriv_> {
         }
     }
 
+    static std::u16string punycode_encode_label(const std::u16string &label)
+    {
+        bool has_non_ascii = false;
+        for (char16_t c : label) if (c >= 0x80) { has_non_ascii = true; break; }
+        if (!has_non_ascii) return label;
+        std::vector<uint32_t> cps;
+        for (size_t i = 0; i < label.size(); i++) {
+            uint32_t cp = label[i];
+            if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < label.size() &&
+                label[i + 1] >= 0xDC00 && label[i + 1] <= 0xDFFF) {
+                cp = 0x10000u + (((cp - 0xD800u) << 10) | (label[i + 1] - 0xDC00u));
+                i++;
+            }
+            cps.push_back(cp);
+        }
+        std::u16string out = u"xn--";
+        size_t b = 0;
+        for (uint32_t cp : cps) {
+            if (cp < 0x80) { out.push_back((char16_t)cp); b++; }
+        }
+        if (b > 0) out.push_back('-');
+        size_t h = b, n = 128, delta = 0, bias = 72;
+        auto enc_digit = [](uint32_t d) -> char16_t { return (char16_t)(d < 26 ? ('a' + d) : ('0' + (d - 26))); };
+        while (h < cps.size()) {
+            uint32_t m = 0xFFFFFFFFu;
+            for (uint32_t cp : cps) if (cp >= n && cp < m) m = cp;
+            if (m == 0xFFFFFFFFu) break;
+            if ((uint64_t)(m - n) > (0x7FFFFFFFu - delta) / (h + 1)) return label;
+            delta += (size_t)(m - n) * (h + 1);
+            n = m;
+            for (uint32_t cp : cps) {
+                if (cp < n) {
+                    if (++delta == 0) return label;
+                } else if (cp == n) {
+                    size_t q = delta;
+                    for (size_t k = 36; ; k += 36) {
+                        size_t t = (k <= bias) ? 1 : (k >= bias + 26 ? 26 : k - bias);
+                        if (q < t) { out.push_back(enc_digit((uint32_t)q)); break; }
+                        out.push_back(enc_digit((uint32_t)(t + ((q - t) % (36 - t)))));
+                        q = (q - t) / (36 - t);
+                    }
+                    size_t ad = (h == b) ? (delta / 700) : (delta / 2);
+                    ad += ad / (h + 1);
+                    size_t ak = 0;
+                    while (ad > 455) { ad /= 35; ak += 36; }
+                    bias = ak + (36 * ad) / (ad + 38);
+                    delta = 0;
+                    h++;
+                }
+            }
+            delta++;
+            n++;
+        }
+        return out;
+    }
+
+    static std::u16string punycode_encode_host(const std::u16string &host)
+    {
+        bool any = false;
+        for (char16_t c : host) if (c >= 0x80) { any = true; break; }
+        if (!any) return host;
+        std::u16string res;
+        size_t pos = 0;
+        while (pos <= host.size()) {
+            size_t dot = host.find('.', pos);
+            std::u16string lbl = (dot == std::u16string::npos) ? host.substr(pos) : host.substr(pos, dot - pos);
+            if (!res.empty()) res.push_back('.');
+            res += punycode_encode_label(lbl);
+            if (dot == std::u16string::npos) break;
+            pos = dot + 1;
+        }
+        return res;
+    }
+
+    static bool valid_str_prop_flags(DWORD uriProp, DWORD dwFlags)
+    {
+        if (dwFlags == 0) return true;
+        if (dwFlags & ~(Uri_DISPLAY_NO_FRAGMENT_ | Uri_PUNYCODE_IDN_HOST_ | Uri_DISPLAY_IDN_HOST_))
+            return false;
+        if (dwFlags & Uri_DISPLAY_NO_FRAGMENT_) {
+            if (uriProp != Uri_PROPERTY_DISPLAY_URI_) return false;
+            if (dwFlags & (Uri_PUNYCODE_IDN_HOST_ | Uri_DISPLAY_IDN_HOST_)) return false;
+            return true;
+        }
+        /* Uri_PUNYCODE_IDN_HOST / Uri_DISPLAY_IDN_HOST are valid only on ABSOLUTE_URI, DOMAIN, HOST */
+        if ((dwFlags & Uri_PUNYCODE_IDN_HOST_) && (dwFlags & Uri_DISPLAY_IDN_HOST_)) return false;
+        return uriProp == Uri_PROPERTY_ABSOLUTE_URI_ || uriProp == Uri_PROPERTY_DOMAIN_ || uriProp == Uri_PROPERTY_HOST_;
+    }
+
     std::u16string get_str_val(DWORD prop, DWORD dwFlags) const
     {
         if (prop == Uri_PROPERTY_DISPLAY_URI_ && (dwFlags & Uri_DISPLAY_NO_FRAGMENT_) && u_.has(Uri_PROPERTY_FRAGMENT_))
             return display_no_frag_;
+        if ((dwFlags & (Uri_PUNYCODE_IDN_HOST_ | Uri_DISPLAY_IDN_HOST_)) && u_.has(Uri_PROPERTY_HOST_)) {
+            const std::u16string &host = u_.str[Uri_PROPERTY_HOST_];
+            std::u16string phost = punycode_encode_host(host);
+            if (phost != host) {
+                if (prop == Uri_PROPERTY_HOST_) return phost;
+                if (prop == Uri_PROPERTY_DOMAIN_) return punycode_encode_host(u_.str[Uri_PROPERTY_DOMAIN_]);
+                if (prop == Uri_PROPERTY_ABSOLUTE_URI_) {
+                    std::u16string abs = u_.str[Uri_PROPERTY_ABSOLUTE_URI_];
+                    size_t sl = abs.find(u"://");
+                    if (sl != std::u16string::npos) {
+                        size_t hpos = abs.find(host, sl + 3);
+                        if (hpos != std::u16string::npos)
+                            abs.replace(hpos, host.size(), phost);
+                    }
+                    return abs;
+                }
+            }
+        }
         return u_.str[prop];
     }
 
@@ -2321,7 +2446,7 @@ public:
         if (!pbstrProperty || !tt_mem_writable(pbstrProperty, sizeof(BSTR))) return E_POINTER;
         *pbstrProperty = nullptr;
         if (uriProp > Uri_PROPERTY_USER_NAME_) return E_INVALIDARG_;
-        if (uriProp != Uri_PROPERTY_DISPLAY_URI_ && dwFlags != 0) return E_INVALIDARG_;
+        if (!valid_str_prop_flags(uriProp, dwFlags)) return E_INVALIDARG_;
         if (!u_.has(uriProp)) {
             BSTR empty = tt_SysAllocStringLen(nullptr, 0);
             if (!empty) return E_OUTOFMEMORY_;
@@ -2341,7 +2466,7 @@ public:
         DWORD zero = 0;
         memcpy(pcchProperty, &zero, sizeof zero);
         if (uriProp > Uri_PROPERTY_USER_NAME_) return E_INVALIDARG_;
-        if (uriProp != Uri_PROPERTY_DISPLAY_URI_ && dwFlags != 0) return E_INVALIDARG_;
+        if (!valid_str_prop_flags(uriProp, dwFlags)) return E_INVALIDARG_;
         if (!u_.has(uriProp)) return S_FALSE;
         std::u16string val = get_str_val(uriProp, dwFlags);
         DWORD len = (DWORD)val.size();
@@ -2580,7 +2705,8 @@ class UriBuilderObj final : public tt::Com<UriBuilderObj, IUriBuilder_> {
                             }
                         }
                     }
-                    if (explicit_p) { f.has_port = true; f.port = p; }
+                    f.port = p;
+                    if (explicit_p) f.has_port = true;
                 }
             }
             IUriPriv_ *priv = nullptr;
@@ -4202,8 +4328,10 @@ public:
 
 class UrlBindStream final : public tt::Com<UrlBindStream, IStream_um> {
     IStream_um *inner_;
+    std::u16string cache_name_;
 public:
-    explicit UrlBindStream(IStream_um *inner) : inner_(inner) {}
+    explicit UrlBindStream(IStream_um *inner, std::u16string cache_name = {})
+        : inner_(inner), cache_name_(std::move(cache_name)) {}
     ~UrlBindStream() { if (inner_) inner_->Release(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IStream_, &IID_ISequentialStream_ }); }
     HRESULT WINAPI Read(void *pv, ULONG cb, ULONG *pcbRead) override
@@ -4214,15 +4342,43 @@ public:
         if (hr == S_OK && cb > 0 && got == 0) return S_FALSE;
         return hr;
     }
-    HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override { return inner_->Write(pv, cb, pcbWritten); }
+    HRESULT WINAPI Write(const void *pv, ULONG cb, ULONG *pcbWritten) override
+    {
+        (void)pv; (void)cb; (void)pcbWritten;
+        return (HRESULT)0x80030005 /* STG_E_ACCESSDENIED */;
+    }
     HRESULT WINAPI Seek(LONGLONG dlibMove, DWORD dwOrigin, ULONGLONG *plibNewPosition) override { return inner_->Seek(dlibMove, dwOrigin, plibNewPosition); }
     HRESULT WINAPI SetSize(ULONGLONG libNewSize) override { return inner_->SetSize(libNewSize); }
     HRESULT WINAPI CopyTo(IStream_um *pstm, ULONGLONG cb, ULONGLONG *pcbRead, ULONGLONG *pcbWritten) override { return inner_->CopyTo(pstm, cb, pcbRead, pcbWritten); }
-    HRESULT WINAPI Commit(DWORD grfCommitFlags) override { return inner_->Commit(grfCommitFlags); }
-    HRESULT WINAPI Revert() override { return inner_->Revert(); }
+    HRESULT WINAPI Commit(DWORD grfCommitFlags) override { (void)grfCommitFlags; return E_NOTIMPL; }
+    HRESULT WINAPI Revert() override { return E_NOTIMPL; }
     HRESULT WINAPI LockRegion(ULONGLONG libOffset, ULONGLONG cb, DWORD dwLockType) override { return inner_->LockRegion(libOffset, cb, dwLockType); }
     HRESULT WINAPI UnlockRegion(ULONGLONG libOffset, ULONGLONG cb, DWORD dwLockType) override { return inner_->UnlockRegion(libOffset, cb, dwLockType); }
-    HRESULT WINAPI Stat(void *pstatstg, DWORD grfStatFlag) override { return inner_->Stat(pstatstg, grfStatFlag); }
+    HRESULT WINAPI Stat(void *pstatstg, DWORD grfStatFlag) override
+    {
+        if (!pstatstg || !tt_mem_writable(pstatstg, sizeof(STATSTG_um))) return E_FAIL_;
+        STATSTG_um st{};
+        HRESULT hr = inner_->Stat(&st, 1 /* STATFLAG_NONAME */);
+        if (FAILED(hr)) return hr;
+        st.pwcsName = nullptr;
+        if (grfStatFlag == 0 /* STATFLAG_DEFAULT */ && !cache_name_.empty()) {
+            auto alloc = api<void *(WINAPI *)(SIZE_T)>("ole32", "CoTaskMemAlloc");
+            if (alloc) {
+                size_t cb = (cache_name_.size() + 1) * sizeof(WCHAR);
+                WCHAR *buf = (WCHAR *)alloc(cb);
+                if (buf) {
+                    memcpy(buf, cache_name_.c_str(), cb);
+                    st.pwcsName = buf;
+                }
+            }
+        }
+        st.grfMode = (st.cbSize != 0) ? 0x80000000u /* GENERIC_READ */ : 0u;
+        st.grfLocksSupported = 0;
+        st.grfStateBits = 0;
+        st.reserved = 0;
+        memcpy(pstatstg, &st, sizeof(st));
+        return S_OK;
+    }
     HRESULT WINAPI Clone(IStream_um **ppstm) override
     {
         if (!ppstm || !tt_mem_writable(ppstm, sizeof(IStream_um *))) return E_POINTER;
@@ -4230,7 +4386,7 @@ public:
         IStream_um *c = nullptr;
         HRESULT hr = inner_->Clone(&c);
         if (FAILED(hr) || !c) return FAILED(hr) ? hr : E_OUTOFMEMORY_;
-        auto *w = new (std::nothrow) UrlBindStream(c);
+        auto *w = new (std::nothrow) UrlBindStream(c, cache_name_);
         if (!w) { c->Release(); return E_OUTOFMEMORY_; }
         *ppstm = w;
         return S_OK;
@@ -4239,7 +4395,11 @@ public:
 
 TT_GUID(IID_SimpleBindingInternal_um, 0x91B2C3D4, 0xE5F6, 0x47A8, 0x9B, 0x0C, 0x1D, 0x2E, 0x3F, 0x40, 0x51, 0x62);
 TT_GUID(IID_IPersistMoniker_um, 0x79EAC9C9, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
+TT_GUID(IID_IMonikerProp_um, 0x79EAC9CA, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
 TT_GUID(CLSID_HTMLDocument_um, 0x25336920, 0x03F9, 0x11CF, 0x8F, 0xD0, 0x00, 0xAA, 0x00, 0x68, 0x6F, 0x13);
+
+class NsBindSink;
+static bool clsid_from_mime(const std::u16string &mime, GUID *out);
 
 class SimpleBinding final : public tt::Com<SimpleBinding, IBinding_> {
     LONG prio_ = 0;
@@ -4249,6 +4409,7 @@ class SimpleBinding final : public tt::Com<SimpleBinding, IBinding_> {
     DWORD result_ = 0;
     bool has_cached_body_ = false;
     std::vector<BYTE> cached_body_;
+    NsBindSink *active_sink_ = nullptr;
 public:
     bool is_aborted() const { return __atomic_load_n(&aborted_, __ATOMIC_ACQUIRE) != 0; }
     void enable_http_info() { __atomic_store_n(&allow_http_info_, 1, __ATOMIC_RELEASE); }
@@ -4256,6 +4417,8 @@ public:
     void set_cached_body(std::vector<BYTE> &&b) { cached_body_ = std::move(b); has_cached_body_ = true; }
     bool has_cached_body() const { return has_cached_body_; }
     const std::vector<BYTE> &cached_body() const { return cached_body_; }
+    void set_active_sink(NsBindSink *s) { active_sink_ = s; }
+    NsBindSink *active_sink() const { return active_sink_; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (out && tt_mem_writable(out, sizeof(void *))) {
@@ -4320,7 +4483,7 @@ IBindStatusCallback_ *get_bsc_from_bc(ttcom::IBindCtx *pbc)
     return bsc;
 }
 
-static IStream_um *build_stream_from_bytes(const std::vector<BYTE> &body)
+static IStream_um *build_stream_from_bytes(const std::vector<BYTE> &body, const std::u16string &cache_name = {})
 {
     auto ga = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc");
     auto gl = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock");
@@ -4339,9 +4502,49 @@ static IStream_um *build_stream_from_bytes(const std::vector<BYTE> &body)
     IStream_um *raw = nullptr;
     if (FAILED(csh(hMem, TRUE, &raw)) || !raw) { gf(hMem); return nullptr; }
     if (body.empty()) raw->SetSize(0);
-    IStream_um *stm = new (std::nothrow) UrlBindStream(raw);
+    IStream_um *stm = new (std::nothrow) UrlBindStream(raw, cache_name);
     if (!stm) { raw->Release(); return nullptr; }
     return stm;
+}
+
+static bool read_file_to_vec(const std::u16string &path, std::vector<BYTE> &out)
+{
+    if (path.empty()) return false;
+    auto cf = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
+    auto gfs = api<DWORD (WINAPI *)(HANDLE, DWORD *)>("kernel32", "GetFileSize");
+    auto rf = api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
+    auto ch = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    if (!cf || !gfs || !rf || !ch) return false;
+    HANDLE h = cf((const WCHAR *)path.c_str(), 0x80000000u /* GENERIC_READ */, 7 /* FILE_SHARE_READ|WRITE|DELETE */,
+                  nullptr, 3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+    if (h == (HANDLE)(LONG_PTR)-1) return false;
+    DWORD hi = 0, lo = gfs(h, &hi);
+    if (lo == 0xFFFFFFFFu || hi != 0 || lo > 0x4000000u) { ch(h); return false; }
+    out.resize(lo);
+    DWORD rd = 0;
+    BOOL ok = (lo == 0) ? TRUE : rf(h, out.data(), lo, &rd, nullptr);
+    ch(h);
+    if (!ok) { out.clear(); return false; }
+    out.resize(rd);
+    return true;
+}
+
+static WORD mime_clipformat(const std::u16string &mime)
+{
+    if (mime.empty()) return 0;
+    auto regcfw = api<UINT (WINAPI *)(const WCHAR *)>("user32", "RegisterClipboardFormatW");
+    if (regcfw) return (WORD)regcfw((const WCHAR *)mime.c_str());
+    return 0;
+}
+
+static std::u16string format_guid_braces_um(const GUID &g)
+{
+    char buf[48];
+    snprintf(buf, sizeof(buf), "{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+             (unsigned)g.d1, (unsigned)g.d2, (unsigned)g.d3,
+             g.d4[0], g.d4[1], g.d4[2], g.d4[3],
+             g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
+    return ascii_to_u16(buf);
 }
 
 /* Protocol sink/bindinfo bridge for UrlMoniker::BindToStorage with RegisterNameSpace handlers */
@@ -4360,6 +4563,7 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
     };
 
     IBindStatusCallback_ *bsc_;
+    IBindStatusCallback_ *storage_bsc_ = nullptr;
     SimpleBinding *bind_;
     IInternetProtocol_um *proto_;
     GUID clsid_;
@@ -4368,12 +4572,25 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
     pthread_t main_tid_;
     bool in_continue_ = false;
     bool began_ = false;
+    bool locked_ = false;
     bool stopped_ = false;
+    bool storage_stopped_ = false;
     bool aborted_ = false;
     bool done_ = false;
     bool obj_mode_ = false;
+    bool obj_started_ = false;
+    bool obj_created_ = false;
+    DWORD last_bscf_ = 0;
+    ULONG last_maxp_ = 0;
+    ttcom::IMoniker *moniker_ = nullptr;
+    ttcom::IBindCtx *pbc_ = nullptr;
+    DWORD scheme_ = URL_SCHEME_UNKNOWN_;
+    GUID riid_{};
+    tt::IUnknown *obj_ = nullptr;
+    HRESULT obj_hr_ = S_OK;
     HRESULT result_hr_ = S_OK;
     std::u16string mime_;
+    std::u16string cache_file_;
     std::vector<BYTE> body_;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv_ = PTHREAD_COND_INITIALIZER;
@@ -4394,7 +4611,11 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
             if (cb < sizeof(ULONG) || cb > sizeof(BINDINFO_) || !tt_mem_writable(pbindinfo, cb)) return E_INVALIDARG_;
             memset(pbindinfo, 0, cb);
             memcpy(&pbindinfo->cbSize, &cb, sizeof cb);
-            *grfBINDF = p->bindf_ | 0x00100000u /* BINDF_FROMURLMON */ | 0x00000040u /* BINDF_NEEDFILE */;
+            if (p->obj_mode_ && cb >= offsetof(BINDINFO_, dwOptions) + sizeof(DWORD))
+                pbindinfo->dwOptions = 0x100000u;
+            DWORD nf = ((p->bindf_ & 0x00000002u /* BINDF_ASYNCSTORAGE */) &&
+                        (p->bindf_ & 0x00000080u /* BINDF_PULLDATA */)) ? 0u : 0x00000040u /* BINDF_NEEDFILE */;
+            *grfBINDF = p->bindf_ | 0x00100000u /* BINDF_FROMURLMON */ | nf;
             return S_OK;
         }
         HRESULT WINAPI GetBindString(ULONG ulStringType, WCHAR **ppwzStr, ULONG cEl, ULONG *pcElFetched) override
@@ -4507,12 +4728,110 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
         if (stopped_) return;
         if ((code == 13 /* BINDSTATUS_MIMETYPEAVAILABLE */ || code == 22 /* BINDSTATUS_VERIFIEDMIMETYPEAVAILABLE */) && !text.empty())
             mime_ = text;
-        if (!bsc_) return;
+        if (code == 14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */ && !text.empty())
+            cache_file_ = text;
+        IBindStatusCallback_ *target = (obj_mode_ && obj_started_) ? storage_bsc_ : bsc_;
+        if (!target) return;
         ULONG out_code = (code == 22 /* BINDSTATUS_VERIFIEDMIMETYPEAVAILABLE */) ? 13 /* BINDSTATUS_MIMETYPEAVAILABLE */ : code;
-        bsc_->OnProgress(0, 0, out_code, text.empty() ? (const WCHAR *)u"" : (const WCHAR *)text.c_str());
+        target->OnProgress(0, 0, out_code, text.empty() ? (const WCHAR *)u"" : (const WCHAR *)text.c_str());
         if (bind_->is_aborted() && !aborted_ && proto_) {
             aborted_ = true;
             proto_->Abort((HRESULT)0x80004004, 0);
+        }
+    }
+
+    IStream_um *build_delivery_stream(DWORD *out_sz)
+    {
+        std::vector<BYTE> file_bytes;
+        if (!(bindf_ & 1u /* BINDF_ASYNCHRONOUS */) && !cache_file_.empty() && read_file_to_vec(cache_file_, file_bytes)) {
+            if (out_sz) *out_sz = (DWORD)file_bytes.size();
+            return build_stream_from_bytes(file_bytes, cache_file_);
+        }
+        if (out_sz) *out_sz = (DWORD)body_.size();
+        return build_stream_from_bytes(body_, cache_file_);
+    }
+
+    void deliver_data_to(IBindStatusCallback_ *target, DWORD bscf, ULONG maxp, bool is_last)
+    {
+        if (!target) return;
+        DWORD sz = 0;
+        IStream_um *stm = build_delivery_stream(&sz);
+        if (is_last)
+            target->OnProgress(sz, sz, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_.c_str());
+        else
+            target->OnProgress(sz, maxp, 5 /* BINDSTATUS_DOWNLOADINGDATA */, (const WCHAR *)url_.c_str());
+        if (stm) {
+            FORMATETC_ fe = {};
+            fe.cfFormat = mime_clipformat(mime_);
+            fe.dwAspect = 1; fe.lindex = -1; fe.tymed = TYMED_ISTREAM_;
+            STGMEDIUM_ stg = {};
+            stg.tymed = TYMED_ISTREAM_;
+            stg.h = stm;
+            stm->AddRef();
+            stg.pUnkForRelease = stm;
+            target->OnDataAvailable(bscf, sz, &fe, &stg);
+            stm->Release();
+            stm->Release();
+        }
+        if (bind_->is_aborted() && !aborted_ && proto_) {
+            aborted_ = true;
+            proto_->Abort((HRESULT)0x80004004, 0);
+        }
+    }
+
+    void start_object_binding(DWORD bscf, ULONG maxp)
+    {
+        obj_started_ = true;
+        last_bscf_ = bscf;
+        last_maxp_ = maxp;
+        if (bsc_) bsc_->OnProgress(0, maxp, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_.c_str());
+        GUID clsid = {};
+        HRESULT hr = S_OK;
+        if (!clsid_from_mime(mime_, &clsid)) {
+            hr = (HRESULT)0x80040154 /* REGDB_E_CLASSNOTREG */;
+        } else {
+            std::u16string clsid_s = format_guid_braces_um(clsid);
+            if (bsc_) {
+                bsc_->OnProgress(0, 0, 12 /* BINDSTATUS_CLASSIDAVAILABLE */, (const WCHAR *)clsid_s.c_str());
+                bsc_->OnProgress(0, 0, 23 /* BINDSTATUS_BEGINSYNCOPERATION */, nullptr);
+            }
+            auto cci = api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
+            IPersistMoniker_um *pm = nullptr;
+            hr = cci ? cci(&clsid, nullptr, 5 /* CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER */, &IID_IPersistMoniker_um, (void **)&pm)
+                     : (HRESULT)0x80040154;
+            if (SUCCEEDED(hr) && pm) {
+                IMonikerProp_um *mp = nullptr;
+                if (SUCCEEDED(pm->QueryInterface(IID_IMonikerProp_um, (void **)&mp)) && mp) {
+                    if (!mime_.empty()) mp->PutProperty(0 /* MIMETYPEPROP */, (const WCHAR *)mime_.c_str());
+                    mp->PutProperty(3 /* CLASSIDPROP */, (const WCHAR *)clsid_s.c_str());
+                    mp->Release();
+                }
+                bind_->set_active_sink(this);
+                char16_t cb_key[] = u"CBinding Context";
+                if (pbc_) pbc_->RegisterObjectParam((WCHAR *)cb_key, bind_);
+                BOOL fully_avail = (scheme_ != URL_SCHEME_HTTP_ && scheme_ != URL_SCHEME_HTTPS_) ? TRUE : FALSE;
+                hr = pm->Load(fully_avail, moniker_, pbc_, 0x12 /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */);
+                if (pbc_) pbc_->RevokeObjectParam((WCHAR *)cb_key);
+                bind_->set_active_sink(nullptr);
+                if (SUCCEEDED(hr)) hr = pm->QueryInterface(riid_, (void **)&obj_);
+                pm->Release();
+            }
+            if (bsc_) bsc_->OnProgress(0, 0, 24 /* BINDSTATUS_ENDSYNCOPERATION */, nullptr);
+        }
+        obj_hr_ = hr;
+        obj_created_ = true;
+        if (SUCCEEDED(hr) && obj_) {
+            if (bindf_ & 1u /* BINDF_ASYNCHRONOUS */) {
+                if (bsc_) {
+                    bsc_->OnObjectAvailable(&riid_, obj_);
+                    bsc_->OnStopBinding(S_OK, nullptr);
+                }
+                obj_->Release();
+                obj_ = nullptr;
+            }
+        } else {
+            if (obj_) { obj_->Release(); obj_ = nullptr; }
+            if (bsc_) bsc_->OnStopBinding(hr, nullptr);
         }
     }
 
@@ -4522,8 +4841,11 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
         if (stopped_ || !proto_) return;
         if (!began_) {
             began_ = true;
-            if (bsc_ && !obj_mode_) bsc_->OnProgress(0, maxp, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_.c_str());
-            proto_->LockRequest(0);
+            if (!obj_mode_) {
+                if (bsc_) bsc_->OnProgress(0, maxp, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_.c_str());
+                proto_->LockRequest(0);
+                locked_ = true;
+            }
         }
         BYTE chunk[4096];
         HRESULT rhr = S_OK;
@@ -4535,28 +4857,18 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
             if (rhr == (HRESULT)0x8000000A /* E_PENDING */ || rhr == S_FALSE || FAILED(rhr) || got == 0 || got > sizeof(chunk))
                 break;
         }
-        if (stopped_ || obj_mode_) return;
+        if (stopped_) return;
         bool is_last = (rhr == S_FALSE) || ((bscf & 0x4u) != 0);
-        if (bsc_) {
-            if (is_last)
-                bsc_->OnProgress((ULONG)body_.size(), (ULONG)body_.size(), 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_.c_str());
-            else
-                bsc_->OnProgress((ULONG)body_.size(), maxp, 5 /* BINDSTATUS_DOWNLOADINGDATA */, (const WCHAR *)url_.c_str());
-            IStream_um *stm = build_stream_from_body();
-            if (stm) {
-                FORMATETC_ fe = {};
-                fe.dwAspect = 1; fe.lindex = -1; fe.tymed = TYMED_ISTREAM_;
-                STGMEDIUM_ stg = {};
-                stg.tymed = TYMED_ISTREAM_;
-                stg.h = stm;
-                bsc_->OnDataAvailable(bscf, (DWORD)body_.size(), &fe, &stg);
-                stm->Release();
+        if (obj_mode_) {
+            if (!obj_started_) {
+                start_object_binding(bscf, maxp);
+                return;
             }
-            if (bind_->is_aborted() && !aborted_ && proto_) {
-                aborted_ = true;
-                proto_->Abort((HRESULT)0x80004004, 0);
-            }
+            if (storage_bsc_ && !storage_stopped_)
+                deliver_data_to(storage_bsc_, bscf, maxp, is_last);
+            return;
         }
+        deliver_data_to(bsc_, bscf, maxp, is_last);
     }
 
     void exec_result(HRESULT hr, const std::u16string &res)
@@ -4565,11 +4877,23 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
         stopped_ = true;
         result_hr_ = hr;
         bind_->set_result(hr == S_OK ? GUID{} : clsid_, (DWORD)hr);
-        if (bsc_ && !obj_mode_) bsc_->OnStopBinding(hr, res.empty() ? nullptr : (const WCHAR *)res.c_str());
+        if (!obj_mode_) {
+            if (bsc_) bsc_->OnStopBinding(hr, res.empty() ? nullptr : (const WCHAR *)res.c_str());
+        } else {
+            if (storage_bsc_ && !storage_stopped_) {
+                storage_stopped_ = true;
+                storage_bsc_->OnStopBinding(hr, res.empty() ? nullptr : (const WCHAR *)res.c_str());
+            }
+            if (!obj_created_ && FAILED(hr) && bsc_) {
+                obj_created_ = true;
+                obj_hr_ = hr;
+                bsc_->OnStopBinding(hr, res.empty() ? nullptr : (const WCHAR *)res.c_str());
+            }
+        }
         IInternetProtocol_um *drop_proto = proto_;
         proto_ = nullptr;
         if (drop_proto) {
-            if (began_) drop_proto->UnlockRequest();
+            if (locked_) drop_proto->UnlockRequest();
             drop_proto->Terminate(0);
             drop_proto->Release();
         }
@@ -4589,10 +4913,54 @@ public:
         if (bind_) bind_->AddRef();
         if (proto_) proto_->AddRef();
     }
+    void set_obj_context(ttcom::IMoniker *m, ttcom::IBindCtx *pbc, DWORD scheme, const GUID &riid)
+    {
+        moniker_ = m; pbc_ = pbc; scheme_ = scheme; riid_ = riid;
+    }
+    void clear_obj_context() { moniker_ = nullptr; pbc_ = nullptr; }
+    bool obj_created() const { return obj_created_; }
+    HRESULT obj_hr() const { return obj_hr_; }
+    tt::IUnknown *take_obj() { tt::IUnknown *o = obj_; obj_ = nullptr; return o; }
+    HRESULT bind_storage_from_load(IBindStatusCallback_ *bsc, const std::u16string &url_str, IStream_um **ppStm)
+    {
+        if (storage_bsc_) { storage_bsc_->Release(); storage_bsc_ = nullptr; }
+        if (bsc) { bsc->AddRef(); storage_bsc_ = bsc; }
+        if (proto_ && !locked_) { proto_->LockRequest(0); locked_ = true; }
+        DWORD sz = 0;
+        IStream_um *stm = build_delivery_stream(&sz);
+        if (!stm) return E_OUTOFMEMORY_;
+        bool finish_now = (scheme_ != URL_SCHEME_HTTP_ && scheme_ != URL_SCHEME_HTTPS_) || done_ || ((last_bscf_ & 0x4u) != 0);
+        if (storage_bsc_) {
+            storage_bsc_->OnStartBinding(0xff, bind_);
+            storage_bsc_->OnProgress(0, last_maxp_ ? last_maxp_ : sz, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+            if (scheme_ == URL_SCHEME_FILE_ && !cache_file_.empty())
+                storage_bsc_->OnProgress(0, 0, 14 /* BINDSTATUS_CACHEFILENAMEAVAILABLE */, (const WCHAR *)cache_file_.c_str());
+            if (finish_now)
+                storage_bsc_->OnProgress(sz, sz, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+            FORMATETC_ fe = {};
+            fe.cfFormat = mime_clipformat(mime_);
+            fe.dwAspect = 1; fe.lindex = -1; fe.tymed = TYMED_ISTREAM_;
+            STGMEDIUM_ stg = {};
+            stg.tymed = TYMED_ISTREAM_;
+            stg.h = stm;
+            stm->AddRef();
+            stg.pUnkForRelease = stm;
+            storage_bsc_->OnDataAvailable(finish_now ? (last_bscf_ | 0x5u) : (last_bscf_ | 0x1u), sz, &fe, &stg);
+            stm->Release();
+            if (finish_now) {
+                storage_stopped_ = true;
+                storage_bsc_->OnStopBinding(S_OK, nullptr);
+            }
+        }
+        *ppStm = stm;
+        return S_OK;
+    }
     const std::u16string &mime() const { return mime_; }
     std::vector<BYTE> take_body() { return std::move(body_); }
     ~NsBindSink()
     {
+        if (obj_) obj_->Release();
+        if (storage_bsc_) storage_bsc_->Release();
         if (proto_) proto_->Release();
         if (bind_) bind_->Release();
         if (bsc_) bsc_->Release();
@@ -4843,6 +5211,7 @@ static HRESULT bind_object_via_protocol(ttcom::IMoniker *moniker, ttcom::IBindCt
         proto->Release();
         return E_OUTOFMEMORY_;
     }
+    sink->set_obj_context(moniker, pbc, scheme, riid);
 
     HRESULT shr = proto->Start((const WCHAR *)url_str.c_str(), sink, sink->bind_info(), 0, 0);
     if (FAILED(shr) && shr != (HRESULT)0x8000000A /* E_PENDING */) {
@@ -4854,6 +5223,31 @@ static HRESULT bind_object_via_protocol(ttcom::IMoniker *moniker, ttcom::IBindCt
                 break;
             }
         }
+    }
+    sink->clear_obj_context();
+
+    if (sink->obj_created()) {
+        HRESULT ohr = sink->obj_hr();
+        tt::IUnknown *obj = sink->take_obj();
+        sink->Release();
+        proto->Release();
+        HRESULT ret_hr = ohr;
+        if (SUCCEEDED(ohr)) {
+            if (bindf & 1u /* BINDF_ASYNCHRONOUS */) {
+                if (obj) obj->Release();
+                *ppvResult = nullptr;
+                ret_hr = (HRESULT)0x000401E8 /* MK_S_ASYNCHRONOUS */;
+            } else if (obj) {
+                *ppvResult = obj;
+                if (bsc) bsc->OnStopBinding(S_OK, nullptr);
+                ret_hr = S_OK;
+            }
+        } else if (obj) {
+            obj->Release();
+        }
+        bind->Release();
+        if (bsc) bsc->Release();
+        return ret_hr;
     }
 
     HRESULT hr = sink->result_hr();
@@ -5171,32 +5565,48 @@ public:
             tt::IUnknown *cb_unk = nullptr;
             if (SUCCEEDED(pbc->GetObjectParam((WCHAR *)cb_key, &cb_unk)) && cb_unk) {
                 SimpleBinding *cb_bind = nullptr;
-                if (SUCCEEDED(cb_unk->QueryInterface(IID_SimpleBindingInternal_um, (void **)&cb_bind)) && cb_bind && cb_bind->has_cached_body()) {
-                    cb_unk->Release();
-                    u->Release();
-                    IStream_um *stm = build_stream_from_bytes(cb_bind->cached_body());
-                    DWORD sz = (DWORD)cb_bind->cached_body().size();
-                    if (bsc) {
-                        bsc->OnStartBinding(0xff, cb_bind);
-                        bsc->OnProgress(0, sz, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
-                        bsc->OnProgress(sz, sz, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
-                        if (stm) {
-                            FORMATETC_ fe = {};
-                            fe.dwAspect = 1; fe.lindex = -1; fe.tymed = TYMED_ISTREAM_;
-                            STGMEDIUM_ stg = {};
-                            stg.tymed = TYMED_ISTREAM_;
-                            stg.h = stm;
-                            bsc->OnDataAvailable(0x5 /* BSCF_FIRSTDATANOTIFICATION | BSCF_LASTDATANOTIFICATION */, sz, &fe, &stg);
+                if (SUCCEEDED(cb_unk->QueryInterface(IID_SimpleBindingInternal_um, (void **)&cb_bind)) && cb_bind) {
+                    if (NsBindSink *active = cb_bind->active_sink()) {
+                        cb_unk->Release();
+                        u->Release();
+                        IStream_um *stm = nullptr;
+                        HRESULT shr = active->bind_storage_from_load(bsc, url_str, &stm);
+                        if (bsc) bsc->Release();
+                        cb_bind->Release();
+                        if (FAILED(shr) || !stm) return FAILED(shr) ? shr : E_OUTOFMEMORY_;
+                        *ppvObj = stm;
+                        return S_OK;
+                    }
+                    if (cb_bind->has_cached_body()) {
+                        cb_unk->Release();
+                        u->Release();
+                        IStream_um *stm = build_stream_from_bytes(cb_bind->cached_body());
+                        DWORD sz = (DWORD)cb_bind->cached_body().size();
+                        if (bsc) {
+                            bsc->OnStartBinding(0xff, cb_bind);
+                            bsc->OnProgress(0, sz, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                            bsc->OnProgress(sz, sz, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                            if (stm) {
+                                FORMATETC_ fe = {};
+                                fe.dwAspect = 1; fe.lindex = -1; fe.tymed = TYMED_ISTREAM_;
+                                STGMEDIUM_ stg = {};
+                                stg.tymed = TYMED_ISTREAM_;
+                                stg.h = stm;
+                                stm->AddRef();
+                                stg.pUnkForRelease = stm;
+                                bsc->OnDataAvailable(0x5 /* BSCF_FIRSTDATANOTIFICATION | BSCF_LASTDATANOTIFICATION */, sz, &fe, &stg);
+                                stm->Release();
+                            }
+                            bsc->OnStopBinding(stm ? S_OK : E_OUTOFMEMORY_, nullptr);
+                            bsc->Release();
                         }
-                        bsc->OnStopBinding(stm ? S_OK : E_OUTOFMEMORY_, nullptr);
-                        bsc->Release();
+                        cb_bind->Release();
+                        if (!stm) return E_OUTOFMEMORY_;
+                        *ppvObj = stm;
+                        return S_OK;
                     }
                     cb_bind->Release();
-                    if (!stm) return E_OUTOFMEMORY_;
-                    *ppvObj = stm;
-                    return S_OK;
                 }
-                if (cb_bind) cb_bind->Release();
                 cb_unk->Release();
             }
         }

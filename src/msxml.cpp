@@ -427,13 +427,37 @@ std::string qname(xmlNodePtr n)
 /* the <?xml ...?> declaration: a processing instruction "xml" that is the document's first child, as in MSXML */
 bool is_xml_decl(xmlNodePtr n) { return n && n->type == XML_PI_NODE && n->name && !strcmp((const char *)n->name, "xml") && n->parent && n->parent->type == XML_DOCUMENT_NODE; }
 std::string content(xmlNodePtr n) { xmlChar *c = xmlNodeGetContent(n); std::string s = c ? (const char *)c : ""; xmlFree(c); return s; }
+static std::string normalize_xml_lf(const std::string &in)
+{
+    std::string out;
+    out.reserve(in.size());
+    for (size_t i = 0; i < in.size(); i++) {
+        if (in[i] == '\r') {
+            out.push_back('\n');
+            if (i + 1 < in.size() && in[i + 1] == '\n') i++;
+        } else {
+            out.push_back(in[i]);
+        }
+    }
+    return out;
+}
+static std::string lf_to_crlf(const std::string &in)
+{
+    std::string out;
+    out.reserve(in.size() + 8);
+    for (size_t i = 0; i < in.size(); i++) {
+        if (in[i] == '\n' && (i == 0 || in[i - 1] != '\r')) out.push_back('\r');
+        out.push_back(in[i]);
+    }
+    return out;
+}
 std::string dump(xmlNodePtr n)
 {
     xmlBufferPtr b = xmlBufferCreate();
     xmlNodeDump(b, n->doc, n, 0, 0);
     std::string s((const char *)xmlBufferContent(b), (size_t)xmlBufferLength(b));
     xmlBufferFree(b);
-    return s;
+    return lf_to_crlf(s);
 }
 std::string variant_string(const VARIANT &v)
 {
@@ -706,6 +730,9 @@ template <class I> struct NodeImpl : I {
         if (ty != XML_TEXT_NODE && ty != XML_CDATA_SECTION_NODE && ty != XML_COMMENT_NODE && ty != XML_PI_NODE && ty != XML_ATTRIBUTE_NODE)
             return E_FAIL;
         std::string s = variant_string(v);   /* outside msx_lock: VariantChangeType may invoke guest IDispatch */
+        if (ty == XML_COMMENT_NODE && (s.find("--") != std::string::npos || (!s.empty() && s.back() == '-')))
+            return E_INVALIDARG;
+        if (ty != XML_ATTRIBUTE_NODE) s = normalize_xml_lf(s);
         LOCK;
         xmlChar *esc = node->type == XML_ATTRIBUTE_NODE ? xmlEncodeSpecialChars(node->doc, X(s)) : NULL;
         xmlNodeSetContent(node, esc ? esc : X(s));
@@ -815,6 +842,9 @@ template <class I> struct NodeImpl : I {
         LOCK;
         if (node->type == XML_DOCUMENT_NODE) return E_FAIL;
         std::string s = utf8(t);
+        if (node->type == XML_COMMENT_NODE && (s.find("--") != std::string::npos || (!s.empty() && s.back() == '-')))
+            return E_INVALIDARG;
+        if (node->type != XML_ATTRIBUTE_NODE) s = normalize_xml_lf(s);
         if (node->type == XML_ELEMENT_NODE || node->type == XML_ATTRIBUTE_NODE) {
             xmlChar *esc = xmlEncodeSpecialChars(node->doc, X(s));
             xmlNodeSetContent(node, esc); xmlFree(esc);
@@ -1424,9 +1454,15 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         return created(new_element(n, ""), out);
     }
     HRESULT WINAPI createDocumentFragment(IXMLDOMDocumentFragment **out) override { LOCK; return created(xmlNewDocFragment(xdoc), out); }
-    HRESULT WINAPI createTextNode(BSTR t, IXMLDOMText **out) override { LOCK; return created(xmlNewDocText(xdoc, X(utf8(t))), out); }
-    HRESULT WINAPI createComment(BSTR t, IXMLDOMComment **out) override { LOCK; return created(xmlNewDocComment(xdoc, X(utf8(t))), out); }
-    HRESULT WINAPI createCDATASection(BSTR t, IXMLDOMCDATASection **out) override { LOCK; std::string s = utf8(t); return created(xmlNewCDataBlock(xdoc, X(s), (int)s.size()), out); }
+    HRESULT WINAPI createTextNode(BSTR t, IXMLDOMText **out) override { LOCK; std::string s = normalize_xml_lf(utf8(t)); return created(xmlNewDocText(xdoc, X(s)), out); }
+    HRESULT WINAPI createComment(BSTR t, IXMLDOMComment **out) override
+    {
+        LOCK;
+        std::string s = normalize_xml_lf(utf8(t));
+        if (s.find("--") != std::string::npos || (!s.empty() && s.back() == '-')) { if (out) *out = NULL; return E_INVALIDARG; }
+        return created(xmlNewDocComment(xdoc, X(s)), out);
+    }
+    HRESULT WINAPI createCDATASection(BSTR t, IXMLDOMCDATASection **out) override { LOCK; std::string s = normalize_xml_lf(utf8(t)); return created(xmlNewCDataBlock(xdoc, X(s), (int)s.size()), out); }
     HRESULT WINAPI createProcessingInstruction(BSTR target, BSTR data, IXMLDOMProcessingInstruction **out) override
     {
         if (!out) return E_INVALIDARG;
@@ -1665,9 +1701,17 @@ static void rebind_subtree(xmlNodePtr n, Document *new_doc, std::vector<Document
 template <class I> struct CharDataImpl : NodeImpl<I> {
     using NodeImpl<I>::NodeImpl;
     std::u16string data16() { BSTR b = bstr8n(content(this->node)); std::u16string s((const char16_t *)b, tt_SysStringLen(b)); tt_SysFreeString(b); return s; }
-    void set16(const std::u16string &s) { BSTR b = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size()); std::string u = utf8(b); tt_SysFreeString(b); xmlNodeSetContent(this->node, X(u)); }
+    void set16(const std::u16string &s) { BSTR b = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size()); std::string u = normalize_xml_lf(utf8(b)); tt_SysFreeString(b); xmlNodeSetContent(this->node, X(u)); }
     HRESULT WINAPI get_data(BSTR *out) override { LOCK; return str_out(out, bstr8n(content(this->node))); }
-    HRESULT WINAPI put_data(BSTR d) override { LOCK; xmlNodeSetContent(this->node, X(utf8(d))); return S_OK; }
+    HRESULT WINAPI put_data(BSTR d) override
+    {
+        LOCK;
+        std::string s = normalize_xml_lf(utf8(d));
+        if (this->node->type == XML_COMMENT_NODE && (s.find("--") != std::string::npos || (!s.empty() && s.back() == '-')))
+            return E_INVALIDARG;
+        xmlNodeSetContent(this->node, X(s));
+        return S_OK;
+    }
     HRESULT WINAPI get_length(LONG *n) override { LOCK; if (!n) return E_INVALIDARG; *n = (LONG)data16().size(); return S_OK; }
     HRESULT WINAPI substringData(LONG off, LONG cnt, BSTR *out) override
     {
@@ -3591,7 +3635,166 @@ static void xsl_nodetype_fn(xmlXPathParserContextPtr ctxt, int nargs)
     valuePush(ctxt, xmlXPathNewFloat(nt));
 }
 
-static std::string xsl_pattern_to_xpath(const std::string &e, bool *bad = nullptr, int depth = 0)
+static void xsl_cmp_fn(xmlXPathParserContextPtr ctxt, int nargs)
+{
+    if (nargs != 5) { xmlXPathSetArityError(ctxt); return; }
+    int all_mode = (int)xmlXPathPopNumber(ctxt);
+    int ci_mode  = (int)xmlXPathPopNumber(ctxt);
+    xmlChar *op_x = xmlXPathPopString(ctxt);
+    xmlXPathObjectPtr rhs = valuePop(ctxt);
+    xmlXPathObjectPtr lhs = valuePop(ctxt);
+    if (!op_x || !rhs || !lhs) {
+        xmlFree(op_x);
+        if (rhs) xmlXPathFreeObject(rhs);
+        if (lhs) xmlXPathFreeObject(lhs);
+        valuePush(ctxt, xmlXPathNewBoolean(0));
+        return;
+    }
+    std::string op((const char *)op_x);
+    xmlFree(op_x);
+
+    auto collect_vals = [](xmlXPathObjectPtr obj, std::vector<std::string> &out) {
+        if (obj->type == XPATH_NODESET) {
+            if (obj->nodesetval) {
+                for (int i = 0; i < obj->nodesetval->nodeNr; i++) {
+                    xmlChar *s = xmlXPathCastNodeToString(obj->nodesetval->nodeTab[i]);
+                    out.emplace_back(s ? (const char *)s : "");
+                    xmlFree(s);
+                }
+            }
+        } else {
+            xmlChar *s = xmlXPathCastToString(obj);
+            out.emplace_back(s ? (const char *)s : "");
+            xmlFree(s);
+        }
+    };
+    std::vector<std::string> lv, rv;
+    collect_vals(lhs, lv);
+    collect_vals(rhs, rv);
+    xmlXPathFreeObject(lhs);
+    xmlXPathFreeObject(rhs);
+
+    auto cmp_pair = [&](const std::string &a, const std::string &b) -> bool {
+        int c = 0;
+        if (ci_mode) {
+            c = strcasecmp(a.c_str(), b.c_str());
+        } else {
+            char *ea = nullptr, *eb = nullptr;
+            double da = (!a.empty()) ? strtod(a.c_str(), &ea) : NAN;
+            double db = (!b.empty()) ? strtod(b.c_str(), &eb) : NAN;
+            if (ea && *ea == '\0' && eb && *eb == '\0' && std::isfinite(da) && std::isfinite(db)) {
+                c = (da < db) ? -1 : (da > db ? 1 : 0);
+            } else {
+                c = strcmp(a.c_str(), b.c_str());
+            }
+        }
+        if (op == "=")  return c == 0;
+        if (op == "!=") return c != 0;
+        if (op == "<")  return c < 0;
+        if (op == "<=") return c <= 0;
+        if (op == ">")  return c > 0;
+        if (op == ">=") return c >= 0;
+        return false;
+    };
+
+    int res = 0;
+    if (all_mode) {
+        res = 1;
+        for (const auto &a : lv) {
+            for (const auto &b : rv) {
+                if (!cmp_pair(a, b)) { res = 0; break; }
+            }
+            if (!res) break;
+        }
+    } else {
+        res = 0;
+        for (const auto &a : lv) {
+            for (const auto &b : rv) {
+                if (cmp_pair(a, b)) { res = 1; break; }
+            }
+            if (res) break;
+        }
+    }
+    valuePush(ctxt, xmlXPathNewBoolean(res));
+}
+
+static std::string xsl_pattern_to_xpath(const std::string &e, bool *bad = nullptr, int depth = 0);
+
+static bool xsl_try_rewrite_cmp(const std::string &pred, std::string &out_xp, bool *bad, int depth)
+{
+    std::string s = pred;
+    size_t a = 0, b = s.size();
+    while (a < b && isspace((unsigned char)s[a])) a++;
+    while (b > a && isspace((unsigned char)s[b - 1])) b--;
+    s = s.substr(a, b - a);
+    if (s.empty()) return false;
+
+    int all_mode = 0;
+    if (s.size() >= 5 && s[0] == '$' && s[4] == '$') {
+        std::string q = s.substr(1, 3);
+        for (char &ch : q) ch = (char)tolower((unsigned char)ch);
+        if (q == "all" || q == "any") {
+            all_mode = (q == "all") ? 1 : 0;
+            size_t p = 5;
+            while (p < s.size() && isspace((unsigned char)s[p])) p++;
+            s = s.substr(p);
+        }
+    }
+
+    /* Find top-level comparison operator ($ieq$/$ine$/$ilt$/$ile$/$igt$/$ige$ or != / <= / >= / < / > / =) */
+    int dep = 0;
+    size_t op_pos = std::string::npos, op_len = 0;
+    std::string op_norm;
+    int ci_mode = 0;
+    for (size_t i = 0; i < s.size(); i++) {
+        char c = s[i];
+        if (c == '\'' || c == '"') {
+            size_t q = s.find(c, i + 1);
+            if (q == std::string::npos) break;
+            i = q; continue;
+        }
+        if (c == '(' || c == '[') { dep++; continue; }
+        if (c == ')' || c == ']') { if (dep > 0) dep--; continue; }
+        if (dep != 0) continue;
+        if ((c == '|' && i + 1 < s.size() && s[i + 1] == '|') ||
+            (c == '&' && i + 1 < s.size() && s[i + 1] == '&'))
+            return false; /* compound boolean expression: leave to outer translator */
+        if (c == '$') {
+            size_t j = s.find('$', i + 1);
+            if (j != std::string::npos && j > i + 1) {
+                std::string tok = s.substr(i + 1, j - i - 1);
+                for (char &ch : tok) ch = (char)tolower((unsigned char)ch);
+                if (tok == "and" || tok == "or") return false;
+                if (tok == "ieq" || tok == "eq") { op_pos = i; op_len = j - i + 1; op_norm = "=";  ci_mode = (tok[0] == 'i'); break; }
+                if (tok == "ine" || tok == "ne") { op_pos = i; op_len = j - i + 1; op_norm = "!="; ci_mode = (tok[0] == 'i'); break; }
+                if (tok == "ilt" || tok == "lt") { op_pos = i; op_len = j - i + 1; op_norm = "<";  ci_mode = (tok[0] == 'i'); break; }
+                if (tok == "ile" || tok == "le") { op_pos = i; op_len = j - i + 1; op_norm = "<="; ci_mode = (tok[0] == 'i'); break; }
+                if (tok == "igt" || tok == "gt") { op_pos = i; op_len = j - i + 1; op_norm = ">";  ci_mode = (tok[0] == 'i'); break; }
+                if (tok == "ige" || tok == "ge") { op_pos = i; op_len = j - i + 1; op_norm = ">="; ci_mode = (tok[0] == 'i'); break; }
+            }
+        }
+        if (c == '!' && i + 1 < s.size() && s[i + 1] == '=') { op_pos = i; op_len = 2; op_norm = "!="; break; }
+        if ((c == '<' || c == '>') && i + 1 < s.size() && s[i + 1] == '=') { op_pos = i; op_len = 2; op_norm = s.substr(i, 2); break; }
+        if (c == '<' || c == '>' || c == '=') { op_pos = i; op_len = 1; op_norm.assign(1, c); break; }
+    }
+    if (op_pos == std::string::npos) return false;
+
+    std::string lhs = s.substr(0, op_pos);
+    std::string rhs = s.substr(op_pos + op_len);
+    size_t ra = 0; while (ra < rhs.size() && isspace((unsigned char)rhs[ra])) ra++;
+    bool rhs_is_str = (ra < rhs.size() && (rhs[ra] == '\'' || rhs[ra] == '"'));
+    bool need_custom = ci_mode || all_mode || (rhs_is_str && (op_norm == "<" || op_norm == "<=" || op_norm == ">" || op_norm == ">="));
+    if (!need_custom) return false;
+
+    bool b1 = false, b2 = false;
+    std::string lxp = xsl_pattern_to_xpath(lhs, &b1, depth + 1);
+    std::string rxp = xsl_pattern_to_xpath(rhs, &b2, depth + 1);
+    if ((b1 || b2) && bad) *bad = true;
+    out_xp = "__xsl_cmp(" + lxp + "," + rxp + ",'" + op_norm + "'," + (ci_mode ? "1" : "0") + "," + (all_mode ? "1" : "0") + ")";
+    return true;
+}
+
+static std::string xsl_pattern_to_xpath(const std::string &e, bool *bad, int depth)
 {
     if (depth > 64) { if (bad) *bad = true; return ""; }
     std::string o;
@@ -3661,7 +3864,52 @@ static std::string xsl_pattern_to_xpath(const std::string &e, bool *bad = nullpt
         if (c == '&' && i + 1 < e.size() && e[i + 1] == '&') {
             o += " and "; i += 2; prev = '('; continue;
         }
+        if (c == '(' && prev == '/') {
+            /* XSLPattern parenthesized step like root//(elem)[0] -> root//elem[position()=1] */
+            int dep = 1;
+            size_t j = i + 1;
+            while (j < e.size() && dep > 0) {
+                if (e[j] == '\'' || e[j] == '"') {
+                    size_t q = e.find(e[j], j + 1);
+                    if (q == std::string::npos) break;
+                    j = q + 1; continue;
+                }
+                if (e[j] == '(') dep++;
+                else if (e[j] == ')') dep--;
+                j++;
+            }
+            if (dep == 0) {
+                bool sub_bad = false;
+                std::string inner = xsl_pattern_to_xpath(e.substr(i + 1, j - i - 2), &sub_bad, depth + 1);
+                if (sub_bad && bad) *bad = true;
+                o += inner;
+                i = j; prev = 'a';
+                continue;
+            }
+        }
         if (c == '[') {
+            /* Find matching ']' for custom XSLPattern comparison/quantifier rewrite */
+            int dep = 1;
+            size_t rb = i + 1;
+            while (rb < e.size() && dep > 0) {
+                if (e[rb] == '\'' || e[rb] == '"') {
+                    size_t q = e.find(e[rb], rb + 1);
+                    if (q == std::string::npos) break;
+                    rb = q + 1; continue;
+                }
+                if (e[rb] == '[') dep++;
+                else if (e[rb] == ']') dep--;
+                rb++;
+            }
+            if (dep == 0) {
+                std::string pbody = e.substr(i + 1, rb - i - 2);
+                std::string rewritten;
+                if (xsl_try_rewrite_cmp(pbody, rewritten, bad, depth + 1)) {
+                    o += "[" + rewritten + "]";
+                    i = rb; prev = ']';
+                    continue;
+                }
+            }
             /* XSLPattern numeric predicate [N] (or [$any$/$all$ N]) is 0-based -> XPath [N+1] */
             size_t k = i + 1;
             while (k < e.size() && isspace((unsigned char)e[k])) k++;
@@ -3785,8 +4033,10 @@ static std::vector<xmlNodePtr> xpath(Document *doc, xmlNodePtr ctx, const std::s
     if (bad_pat) { *hr = E_FAIL; return out; }
     xmlXPathContextPtr x = xmlXPathNewContext(doc->xdoc);
     x->node = ctx;
-    if (doc->sel_lang == "XSLPattern")
+    if (doc->sel_lang == "XSLPattern") {
         xmlXPathRegisterFunc(x, X("nodeType"), xsl_nodetype_fn);
+        xmlXPathRegisterFunc(x, X("__xsl_cmp"), xsl_cmp_fn);
+    }
     const std::string &ns = doc->sel_ns;
     for (size_t p = ns.find("xmlns"); p != std::string::npos; p = ns.find("xmlns", p + 5)) {
         size_t colon = p + 5, eq = ns.find('=', colon);
