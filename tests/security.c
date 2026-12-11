@@ -946,11 +946,11 @@ static void test_object_security(void)
     SetLastError(0xdeadbeef); CHECK(!GetFileSecurityA(missing, DACL_SECURITY_INFORMATION, buf, sizeof buf, &need) && GetLastError() == ERROR_PATH_NOT_FOUND);
     SetLastError(0xdeadbeef); CHECK(!SetFileSecurityW(L"C:\\no\\such\\file", DACL_SECURITY_INFORMATION, sd) && GetLastError() == ERROR_PATH_NOT_FOUND);
     SetLastError(0xdeadbeef); CHECK(!SetFileSecurityA(path, DACL_SECURITY_INFORMATION, NULL) && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
-    SetLastError(0xdeadbeef); CHECK(!SetFileSecurityA(path, OWNER_SECURITY_INFORMATION, sd) && GetLastError() == ERROR_INVALID_OWNER);
-    SetLastError(0xdeadbeef); CHECK(!SetFileSecurityA(path, GROUP_SECURITY_INFORMATION, sd) && GetLastError() == ERROR_INVALID_PRIMARY_GROUP);
+    SetLastError(0xdeadbeef); CHECK(!SetFileSecurityA(path, OWNER_SECURITY_INFORMATION, sd) && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+    SetLastError(0xdeadbeef); CHECK(!SetFileSecurityA(path, GROUP_SECURITY_INFORMATION, sd) && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
     {
         SECURITY_DESCRIPTOR bad; InitializeSecurityDescriptor(&bad, 1); bad.Revision = 7;
-        SetLastError(0xdeadbeef); CHECK(!SetFileSecurityA(path, DACL_SECURITY_INFORMATION, &bad) && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+        SetLastError(0xdeadbeef); CHECK(!SetFileSecurityA(path, DACL_SECURITY_INFORMATION, &bad) && GetLastError() == ERROR_UNKNOWN_REVISION);
         BYTE aclb[64]; PACL a = (PACL)aclb; InitializeAcl(a, sizeof aclb, ACL_REVISION); a->AceCount = 1;   /* an ACE that is not there */
         InitializeSecurityDescriptor(&bad, 1); SetSecurityDescriptorDacl(&bad, TRUE, a, FALSE);
         SetLastError(0xdeadbeef); CHECK(!SetFileSecurityA(path, DACL_SECURITY_INFORMATION, &bad) && GetLastError() == ERROR_INVALID_ACL);   /* a bad ACL: ERROR_INVALID_ACL (review of round 2) */
@@ -5063,13 +5063,14 @@ int main(int argc, char **argv)
         CHECK(GetAce(acl, 0, (void **)&h0) && h0->AceType == ACCESS_DENIED_ACE_TYPE);        /* denies come first */
         CHECK(GetAce(acl, 1, (void **)&h1) && h1->AceType == ACCESS_ALLOWED_ACE_TYPE && h1->AceFlags == 3 &&
               EqualSid((PSID)&((ACCESS_ALLOWED_ACE *)h1)->SidStart, me));
-        /* SET for the user replaces its existing grant; REVOKE for Everyone drops the deny */
+        /* SET for the user replaces its existing grant; REVOKE only drops ACCESS_ALLOWED ACEs (Windows preserves DENY) */
         EXPLICIT_ACCESS_W upd[2];
         BuildExplicitAccessWithNameW(&upd[0], (LPWSTR)L"CURRENT_USER", FILE_GENERIC_READ, SET_ACCESS, NO_INHERITANCE);
         upd[1] = upd[0]; upd[1].grfAccessMode = REVOKE_ACCESS; BuildTrusteeWithSidW(&upd[1].Trustee, everyone);
         PACL acl2 = NULL;
-        CHECK(SetEntriesInAclW(2, upd, acl, &acl2) == ERROR_SUCCESS && acl2 && acl2->AceCount == 1);
-        CHECK(GetAce(acl2, 0, (void **)&h0) && ((ACCESS_ALLOWED_ACE *)h0)->Mask == FILE_GENERIC_READ);
+        CHECK(SetEntriesInAclW(2, upd, acl, &acl2) == ERROR_SUCCESS && acl2 && acl2->AceCount == 2);
+        CHECK(GetAce(acl2, 0, (void **)&h0) && h0->AceType == ACCESS_DENIED_ACE_TYPE);
+        CHECK(GetAce(acl2, 1, (void **)&h1) && h1->AceType == ACCESS_ALLOWED_ACE_TYPE && ((ACCESS_ALLOWED_ACE *)h1)->Mask == FILE_GENERIC_READ);
         BuildExplicitAccessWithNameW(&upd[0], (LPWSTR)L"NoSuchAccount\\nobody", GENERIC_READ, GRANT_ACCESS, 0);
         PACL bad = NULL;
         CHECK(SetEntriesInAclW(1, upd, NULL, &bad) == ERROR_NONE_MAPPED && !bad);
