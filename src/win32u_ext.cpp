@@ -2992,6 +2992,16 @@ static LRESULT w32_send_msg_call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
     case 0x0148u: /* CB_GETLBTEXT */
     case 0x0189u: { /* LB_GETTEXT */
         if (!lparam) return send_fn(hwnd, msg, wparam, lparam);
+        W32_FN(LONG, "user32", GetWindowLongW, HWND, int);
+        DWORD st = fn ? (DWORD)fn(hwnd, -16 /* GWL_STYLE */) : 0;
+        bool ownerdraw_bin = (st & 0x30u) && !(st & (msg == 0x0148u ? 0x200u /* CBS_HASSTRINGS */ : 0x40u /* LBS_HASSTRINGS */));
+        if (ownerdraw_bin) {
+            ULONG_PTR item = 0;
+            LRESULT r = send_fn(hwnd, msg, wparam, (LPARAM)&item);
+            if (r >= 0 && w32_probe_w((void *)lparam, sizeof(item)))
+                memcpy((void *)lparam, &item, sizeof(item));
+            return r;
+        }
         UINT len_msg = (msg == 0x0148u) ? 0x0149u /* CB_GETLBTEXTLEN */ : 0x018Au /* LB_GETTEXTLEN */;
         LRESULT len = send_fn(hwnd, len_msg, wparam, 0);
         if (len < 0) len = 0;
@@ -3003,6 +3013,7 @@ static LRESULT w32_send_msg_call(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lpar
         uint8_t *buf = alloc_tmp(buf_bytes);
         if (!buf) return 0;
         LRESULT r = send_fn(hwnd, msg, wparam, (LPARAM)buf);
+        if (r < 0) return r;
         size_t n = 0;
         if (ansi) {
             while (n < max_chars && buf[n] != 0) n++;

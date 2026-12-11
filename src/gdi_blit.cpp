@@ -105,14 +105,20 @@ static BOOL fill_region_logical(gdi_dc *dc, const pixman_region32_t *log_rgn, gd
     pixman_box32_t *b = pixman_region32_rectangles((pixman_region32_t *)log_rgn, &n);
     pixman_region32_t dev;
     pixman_region32_init(&dev);
+    auto sat = [](double v) -> int64_t {
+        v = floor(v + 0.5);
+        if (v >= (double)(INT_MAX / 2)) return INT_MAX / 2;
+        if (v <= (double)(INT_MIN / 2)) return INT_MIN / 2;
+        return v == v ? (int64_t)v : 0;
+    };
     for (int i = 0; i < n; i++) {
         double x0, y0, x1, y1;
         gdi_lp_to_dp(dc, b[i].x1, b[i].y1, &x0, &y0);
         gdi_lp_to_dp(dc, b[i].x2, b[i].y2, &x1, &y1);
-        LONG l = (LONG)rnd(std::min(x0, x1)), t = (LONG)rnd(std::min(y0, y1));
-        LONG r = (LONG)rnd(std::max(x0, x1)), bt = (LONG)rnd(std::max(y0, y1));
+        int64_t l = sat(std::min(x0, x1)), t = sat(std::min(y0, y1));
+        int64_t r = sat(std::max(x0, x1)), bt = sat(std::max(y0, y1));
         if (r > l && bt > t)
-            pixman_region32_union_rect(&dev, &dev, l, t, (unsigned)(r - l), (unsigned)(bt - t));
+            pixman_region32_union_rect(&dev, &dev, (int32_t)l, (int32_t)t, (unsigned)(r - l), (unsigned)(bt - t));
     }
     BOOL ok = fill_region_dev(dc, &dev, p);
     pixman_region32_fini(&dev);
@@ -621,7 +627,6 @@ static WINAPI BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, 
     fetch_scaled(si, ax0 + si.ox, ay0 + si.oy, ax1 - ax0, ay1 - ay0, dw, dh, area.left - ox, area.top - oy, area.right - ox, area.bottom - oy, s, true);
     uint32_t ca = bf.SourceConstantAlpha;
     bool per_pixel = bf.AlphaFormat & 1;   /* AC_SRC_ALPHA: premultiplied source */
-    if (!per_pixel && si.b->bpp != 32) for (uint32_t &p : s) p |= 0xFF000000;
     int n; pixman_box32_t *b = pixman_region32_rectangles(&clip, &n);
     for (int i = 0; i < n; i++) {
         int x0 = std::max<int>(area.left, b[i].x1), y0 = std::max<int>(area.top, b[i].y1), x1 = std::min<int>(area.right, b[i].x2), y1 = std::min<int>(area.bottom, b[i].y2);

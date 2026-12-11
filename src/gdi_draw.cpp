@@ -758,7 +758,8 @@ static WINAPI BOOL tt_Rectangle(HDC h, int l, int t, int r, int b)
         painter pt(dc);
         if (!pt.ok) return TRUE;
         double dx, dy; dev(dc, l, t, &dx, &dy);
-        int px = (int)rnd(dx) + dc->origin.x, py = (int)rnd(dy) + dc->origin.y;
+        auto clampi = [](long long v) { return (int)std::max<long long>(INT_MIN / 2, std::min<long long>(INT_MAX / 2, v)); };
+        int px = clampi(llrnd(dx) + dc->origin.x), py = clampi(llrnd(dy) + dc->origin.y);
         gdi_paint p;
         if (gdi_pen_paint(dc, &p) || gdi_brush_paint(dc, &p)) {
             gdi_paint_pixel(&pt.v, &pt.clip, &p, px, py);

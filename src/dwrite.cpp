@@ -1957,6 +1957,7 @@ static void fill_logfont_from_face(FaceData *d, int sims, int style, const ws &f
     if (d) {
         tt::ScopedLock l(d->lock);
         const TT_OS2 *os2 = (const TT_OS2 *)FT_Get_Sfnt_Table(d->face, FT_SFNT_OS2);
+        if (os2 && os2->version == 0xFFFF) os2 = nullptr;
         const TT_Header *head = (const TT_Header *)FT_Get_Sfnt_Table(d->face, FT_SFNT_HEAD);
         if (os2) {
             UINT16 wc = os2->usWeightClass;

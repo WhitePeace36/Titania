@@ -557,9 +557,9 @@ bool tt_window_set_popup(HWND h, HWND owner, bool on)
     }
     return true;
 }
-static WCHAR input_dead;     /* the dead key typed last, waiting for the next character */
-static bool altgr_ctrl;      /* the left Ctrl that AltGr pressed */
-static bool alt_alone;       /* Alt went down as WM_SYSKEYDOWN and no SYS key came since (post_key) */
+WCHAR tt_user32::input_dead;     /* the dead key typed last, waiting for the next character */
+bool tt_user32::altgr_ctrl;      /* the left Ctrl that AltGr pressed */
+bool tt_user32::alt_alone;       /* Alt went down as WM_SYSKEYDOWN and no SYS key came since (post_key) */
 /* the compositor's focus has made a window active already: WH_CBT hooks are told (on its thread) and cannot refuse */
 static void cbt_focus_note(void *h)
 {
@@ -603,7 +603,8 @@ static void focus_event(tt_window *w, bool focused)
     }
     else {
         for (uint8_t &k : key_state) __atomic_and_fetch(&k, 1, __ATOMIC_RELAXED);   /* avoid stuck keys (Alt+Tab); Caps/Num/Scroll Lock stay toggled */
-        input_dead = 0; alt_alone = false;
+        __atomic_store_n(&input_dead, (WCHAR)0, __ATOMIC_RELAXED);
+        __atomic_store_n(&alt_alone, false, __ATOMIC_RELAXED);
         if (alive(w)) {
             queue_post(w->thread, w->hwnd, WM_KILLFOCUS, 0, 0); queue_post(w->thread, w->hwnd, WM_ACTIVATE, w->minimized ? 0x10000 : 0, 0);   /* HIWORD: fMinimized */
             if (w->minimized) w->restore_on_focus = true;   /* it had the focus minimized: the next focus is the user's */
@@ -636,7 +637,7 @@ static void raw_focus(tt_window *w, bool focused)
 void tt_user_on_focus(tt_window *w, bool focused)
 {
     if (!w) return;
-    if (!focused) altgr_ctrl = false;   /* not with the rest: key_input reads it before the keys queue */
+    if (!focused) __atomic_store_n(&altgr_ctrl, false, __ATOMIC_RELAXED);   /* not with the rest: key_input reads it before the keys queue */
     raw_focus(w, focused);
     if (ll_waits(HOOK_LL_BUSY) && ll_defer({ [](const ll_event &e) { focus_event(e.w, e.a); }, w, focused }, HOOK_LL_BUSY)) return;
     focus_event(w, focused);
@@ -865,16 +866,16 @@ static bool key_would_be_sys(uint8_t vk, bool down)   /* (the key's own state do
 {
     uint8_t g = generic_vk(vk);
     bool ctrl = (__atomic_load_n(&key_state[0x11], __ATOMIC_RELAXED) & 0x80) != 0;
-    if (g == 0x12) return down ? !ctrl : alt_alone;
+    if (g == 0x12) return down ? !ctrl : __atomic_load_n(&alt_alone, __ATOMIC_RELAXED);
     if (g == 0x11) return !down && alt_down();
     return (alt_down() && !ctrl) || g == 0x79 /* F10 */;
 }
 static bool key_is_sys(uint8_t vk, bool down)
 {
     bool sys = key_would_be_sys(vk, down);
-    if (generic_vk(vk) != 0x12) { if (sys) alt_alone = false; }
-    else if (!down) alt_alone = false;
-    else if (sys) alt_alone = true;
+    if (generic_vk(vk) != 0x12) { if (sys) __atomic_store_n(&alt_alone, false, __ATOMIC_RELAXED); }
+    else if (!down) __atomic_store_n(&alt_alone, false, __ATOMIC_RELAXED);
+    else if (sys) __atomic_store_n(&alt_alone, true, __ATOMIC_RELAXED);
     return sys;
 }
 /* WH_KEYBOARD_LL, before the key changes anything */
@@ -914,13 +915,13 @@ static uint64_t key_chars(HANDLE hkl, uint32_t evdev, uint8_t vk, uint32_t utf32
     }
     if (n <= 0) return key_chars_pack(c, 0, false, sys);   /* none: TranslateMessage posts nothing */
     if (dead) {
-        if (input_dead) { WCHAR both[2] = { input_dead, c[0] }; input_dead = 0; return key_chars_pack(both, 2, false, sys); }
-        input_dead = c[0];
+        WCHAR prev = __atomic_exchange_n(&input_dead, (WCHAR)0, __ATOMIC_ACQ_REL);
+        if (prev) { WCHAR both[2] = { prev, c[0] }; return key_chars_pack(both, 2, false, sys); }
+        __atomic_store_n(&input_dead, c[0], __ATOMIC_RELEASE);
         return key_chars_pack(c, 1, true, sys);
     }
-    if (input_dead) {
-        WCHAR d = input_dead, comp = n == 1 ? tt_kbd_compose(d, c[0]) : 0;
-        input_dead = 0;
+    if (WCHAR d = __atomic_exchange_n(&input_dead, (WCHAR)0, __ATOMIC_ACQ_REL)) {
+        WCHAR comp = n == 1 ? tt_kbd_compose(d, c[0]) : 0;
         if (comp) return key_chars_pack(&comp, 1, false, sys);
         WCHAR all[3] = { d, c[0], n > 1 ? c[1] : (WCHAR)0 };
         return key_chars_pack(all, n + 1, false, sys);
@@ -973,7 +974,7 @@ static void hotkeys_prune_locked(void)
     __atomic_store_n(&hotkey_count, (int)hotkeys.size(), __ATOMIC_RELEASE);
 }
 /* a key-down: a registered combination posts WM_HOTKEY and eats the key */
-static bool hotkey_pressed(uint8_t vk, bool repeat)
+bool tt_user32::hotkey_pressed(uint8_t vk, bool repeat)
 {
     if (!__atomic_load_n(&hotkey_count, __ATOMIC_ACQUIRE)) return false;
     UINT mods = current_mods(), g = generic_vk(vk);
@@ -1090,9 +1091,9 @@ void tt_user32::key_input(tt_window *w, uint32_t evdev, bool down, uint32_t utf3
      * left Ctrl before it goes down and before it comes up, so Ctrl and Alt are both down while it
      * is held. That Ctrl is a key event of its own: DirectInput reports DIK_LCONTROL and raw input
      * a WM_INPUT for it, before the right Alt (bug: only the window messages had it) */
-    if (vk == 0xA5 && (down ? tt_kbd_altgr(hkl) : altgr_ctrl)) {
+    if (vk == 0xA5 && (down ? tt_kbd_altgr(hkl) : __atomic_load_n(&altgr_ctrl, __ATOMIC_RELAXED))) {
         if (!repeat) tt_dinput_keyboard(0x1D, down);
-        altgr_ctrl = down;
+        __atomic_store_n(&altgr_ctrl, down, __ATOMIC_RELAXED);
         if (raw_on(raw_kbd_rt)) post_raw_key(0x1D, false, 0x11, down);
         key_deliver(w, { evdev, 0, hkl, ALTGR_CTRL_SCAN, 0xA2, false, down, repeat });
     }

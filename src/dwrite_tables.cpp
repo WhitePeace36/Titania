@@ -119,21 +119,23 @@ HRESULT dwrite_unicode_ranges(FaceData *d, UINT32 max, DWRITE_UNICODE_RANGE_ *ra
                     if (!d->ranges.empty() && d->ranges.back().last < UINT32_MAX && d->ranges.back().last + 1u == first) d->ranges.back().last = last;
                     else d->ranges.push_back({ first, last });
                 };
-                if (sub && (size_t)sub + 2u <= cmap_len) {
+                if (sub && (size_t)sub < cmap_len && cmap_len - (size_t)sub >= 2u) {
                     uint16_t fmt = rd16(sub);
-                    if (fmt == 4 && (size_t)sub + 14u <= cmap_len) {
+                    if (fmt == 4 && cmap_len - (size_t)sub >= 14u) {
                         uint16_t segs = rd16(sub + 6) / 2u;
                         size_t end_off = (size_t)sub + 14u;
-                        size_t start_off = end_off + (size_t)segs * 2u + 2u;
-                        if (start_off + (size_t)segs * 2u <= cmap_len) {
-                            from_cmap = true;
-                            for (uint16_t j = 0; j < segs; j++) {
-                                uint16_t endc = rd16(end_off + (size_t)j * 2u);
-                                if (endc == 0xFFFFu) break;
-                                push_range(rd16(start_off + (size_t)j * 2u), endc);
+                        if ((size_t)segs * 2u + 2u <= cmap_len - end_off) {
+                            size_t start_off = end_off + (size_t)segs * 2u + 2u;
+                            if ((size_t)segs * 2u <= cmap_len - start_off) {
+                                from_cmap = true;
+                                for (uint16_t j = 0; j < segs; j++) {
+                                    uint16_t endc = rd16(end_off + (size_t)j * 2u);
+                                    if (endc == 0xFFFFu) break;
+                                    push_range(rd16(start_off + (size_t)j * 2u), endc);
+                                }
                             }
                         }
-                    } else if (fmt == 12 && (size_t)sub + 16u <= cmap_len) {
+                    } else if (fmt == 12 && cmap_len - (size_t)sub >= 16u) {
                         uint32_t ngroups = rd32(sub + 12);
                         size_t g_off = (size_t)sub + 16u;
                         if (ngroups <= (cmap_len - g_off) / 12u) {

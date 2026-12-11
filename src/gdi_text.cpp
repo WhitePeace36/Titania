@@ -993,8 +993,8 @@ static WINAPI BOOL tt_GetCharWidth32A(HDC h, UINT first, UINT last, int *out)
 {
     UINT cp = font_cp_of(h);
     if (!out || !a_range_ok(first, last, cp)) return FALSE;
-    if (!cp_is_dbcs(cp) && tt_cp_is_utf8(tt_acp)) return tt_GetCharWidth32W(h, first, last, out);
-    for (UINT c = first; c <= last; c++) if (!tt_GetCharWidth32W(h, cp_char_to_u16(cp, c), cp_char_to_u16(cp, c), out + (c - first))) return FALSE;
+    if (tt_cp_is_utf8(cp)) return tt_GetCharWidth32W(h, first, last, out);
+    for (UINT c = first; c <= last; c++) { UINT u = cp_char_to_u16(cp, c); if (!tt_GetCharWidth32W(h, u, u, out + (c - first))) return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_GetCharWidthI(HDC h, UINT first, UINT n, const WORD *gis, int *out)
@@ -1030,8 +1030,8 @@ static WINAPI BOOL tt_GetCharABCWidthsA(HDC h, UINT first, UINT last, ABC_ *out)
 {
     UINT cp = font_cp_of(h);
     if (!out || !a_range_ok(first, last, cp)) return FALSE;
-    if (!cp_is_dbcs(cp) && tt_cp_is_utf8(tt_acp)) return tt_GetCharABCWidthsW(h, first, last, out);
-    for (UINT c = first; c <= last; c++) if (!tt_GetCharABCWidthsW(h, cp_char_to_u16(cp, c), cp_char_to_u16(cp, c), out + (c - first))) return FALSE;
+    if (tt_cp_is_utf8(cp)) return tt_GetCharABCWidthsW(h, first, last, out);
+    for (UINT c = first; c <= last; c++) { UINT u = cp_char_to_u16(cp, c); if (!tt_GetCharABCWidthsW(h, u, u, out + (c - first))) return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_GetCharABCWidthsI(HDC h, UINT first, UINT n, const WORD *gis, ABC_ *out)

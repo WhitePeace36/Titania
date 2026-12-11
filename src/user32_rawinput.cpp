@@ -624,10 +624,7 @@ struct MOUSEINPUT_ { LONG dx, dy; DWORD mouseData, dwFlags, time; ULONG_PTR dwEx
 struct INPUT_ { DWORD type; union { MOUSEINPUT_ mi; KEYBDINPUT_ ki; struct { DWORD uMsg; WORD l, h; } hi; }; };
 static_assert(sizeof(INPUT_) == (TT_64 ? 40 : 28));
 void tt_dinput_keyboard(unsigned dik, bool down);
-static bool send_alt_alone;
-static bool send_altgr_ctrl;
-static WCHAR send_input_dead;
-static void inject_key(const KEYBDINPUT_ &k)
+static void inject_key(const KEYBDINPUT_ &k, bool synth_altgr = false)
 {
     bool up = k.dwFlags & 0x2 /* KEYEVENTF_KEYUP */, ext = k.dwFlags & 0x1 /* EXTENDEDKEY */;
     bool down = !up;
@@ -644,7 +641,7 @@ static void inject_key(const KEYBDINPUT_ &k)
         if (hooked(WH_KEYBOARD_LL_) && ll_key_eaten(0xE7, ch, false, down, sys, sys)) return;
         bool was = (__atomic_load_n(&key_state[0xE7], __ATOMIC_RELAXED) & 0x80) != 0;
         set_key_state(0xE7, down);
-        if (sys) send_alt_alone = false;
+        if (sys) __atomic_store_n(&alt_alone, false, __ATOMIC_RELAXED);
         tt_window *f = tt_window_get(focus_hwnd);
         if (!f) f = w;
         if (!f || raw_nolegacy(raw_kbd_rt)) return;
@@ -704,11 +701,11 @@ static void inject_key(const KEYBDINPUT_ &k)
         return (v == 0xA0 || v == 0xA1) ? 0x10 : (v == 0xA2 || v == 0xA3) ? 0x11 : (v == 0xA4 || v == 0xA5) ? 0x12 : v;
     };
     uint8_t msg_vk = gen_vk(state_vk);
-    if (state_vk == 0xA5 && (down ? tt_kbd_altgr(hkl) : send_altgr_ctrl)) {
-        send_altgr_ctrl = down;
+    if (state_vk == 0xA5 && (down ? tt_kbd_altgr(hkl) : __atomic_load_n(&altgr_ctrl, __ATOMIC_RELAXED))) {
+        __atomic_store_n(&altgr_ctrl, down, __ATOMIC_RELAXED);
         KEYBDINPUT_ ck = {};
         ck.wVk = 0xA2; ck.wScan = 0x1D; ck.dwFlags = down ? 0 : 0x2;
-        inject_key(ck);
+        inject_key(ck, true);
     }
     bool ll_ext = ext || (hook_vk == 0xA1);
     bool msg_ext = (msg_vk == 0x10) ? false : ext;
@@ -726,10 +723,11 @@ static void inject_key(const KEYBDINPUT_ &k)
 
     bool ctrl_now = (__atomic_load_n(&key_state[0x11], __ATOMIC_RELAXED) & 0x80) != 0;
     bool alt_now = (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) != 0;
-    bool hook_sys = (msg_vk == 0x12) ? (down && !ctrl_now)
+    bool hook_alt = (msg_vk == 0x12) ? (down && !ctrl_now)
                   : (msg_vk == 0x11) ? (!down && alt_now)
-                  : ((alt_now && !ctrl_now) || msg_vk == 0x79);
-    if (hooked(WH_KEYBOARD_LL_) && ll_key_eaten(hook_vk, scan, ll_ext, down, hook_sys, hook_sys)) return;
+                  : (alt_now && !ctrl_now);
+    bool hook_sys = hook_alt || msg_vk == 0x79;
+    if (hooked(WH_KEYBOARD_LL_) && ll_key_eaten(hook_vk, scan, ll_ext, down, hook_sys, hook_alt)) return;
 
     bool was = (__atomic_load_n(&key_state[msg_vk], __ATOMIC_RELAXED) & 0x80) != 0;
     set_key_state(state_vk, down);
@@ -737,30 +735,31 @@ static void inject_key(const KEYBDINPUT_ &k)
     if (!down && msg_vk == 0x10 && (__atomic_load_n(&key_state[0x10], __ATOMIC_RELAXED) & 0x80)) return;
     bool alt_after = (__atomic_load_n(&key_state[0x12], __ATOMIC_RELAXED) & 0x80) != 0;
     bool ctrl_after = (__atomic_load_n(&key_state[0x11], __ATOMIC_RELAXED) & 0x80) != 0;
-    bool sys = (msg_vk == 0x12) ? (down ? !ctrl_after : send_alt_alone)
+    bool sys = (msg_vk == 0x12) ? (down ? !ctrl_after : __atomic_load_n(&alt_alone, __ATOMIC_RELAXED))
              : (msg_vk == 0x11) ? (!down && alt_after)
              : ((alt_after && !ctrl_after) || msg_vk == 0x79);
-    if (msg_vk != 0x12) { if (sys) send_alt_alone = false; }
-    else if (!down) send_alt_alone = false;
-    else if (sys) send_alt_alone = true;
+    if (msg_vk != 0x12) { if (sys) __atomic_store_n(&alt_alone, false, __ATOMIC_RELAXED); }
+    else if (!down) __atomic_store_n(&alt_alone, false, __ATOMIC_RELAXED);
+    else if (sys) __atomic_store_n(&alt_alone, true, __ATOMIC_RELAXED);
+    if (down && !synth_altgr && hotkey_pressed(state_vk, was)) return;
 
     tt_window *f = tt_window_get(focus_hwnd);
     if (!f) f = w;
     if (!f || raw_nolegacy(raw_kbd_rt)) return;
 
     uint64_t xc = 0;
-    if (down) {
+    if (down && !synth_altgr) {
         WCHAR c[2]; bool dead = false;
         uint8_t ksnap[256];
         for (int i = 0; i < 256; i++) ksnap[i] = __atomic_load_n(&key_state[i], __ATOMIC_RELAXED);
         int n = evdev >= 0 ? tt_kbd_key_chars(hkl, (uint32_t)evdev, msg_vk, ksnap, c, &dead) : 0;
         if (n > 0) {
             if (dead) {
-                if (send_input_dead) { WCHAR both[2] = { send_input_dead, c[0] }; send_input_dead = 0; xc = key_chars_pack(both, 2, false, sys); }
-                else { send_input_dead = c[0]; xc = key_chars_pack(c, 1, true, sys); }
-            } else if (send_input_dead) {
-                WCHAR d = send_input_dead, comp = (n == 1) ? tt_kbd_compose(d, c[0]) : 0;
-                send_input_dead = 0;
+                WCHAR prev = __atomic_exchange_n(&input_dead, (WCHAR)0, __ATOMIC_ACQ_REL);
+                if (prev) { WCHAR both[2] = { prev, c[0] }; xc = key_chars_pack(both, 2, false, sys); }
+                else { __atomic_store_n(&input_dead, c[0], __ATOMIC_RELEASE); xc = key_chars_pack(c, 1, true, sys); }
+            } else if (WCHAR d = __atomic_exchange_n(&input_dead, (WCHAR)0, __ATOMIC_ACQ_REL)) {
+                WCHAR comp = (n == 1) ? tt_kbd_compose(d, c[0]) : 0;
                 if (comp) xc = key_chars_pack(&comp, 1, false, sys);
                 else { WCHAR all[3] = { d, c[0], n > 1 ? c[1] : (WCHAR)0 }; xc = key_chars_pack(all, n + 1, false, sys); }
             } else {
