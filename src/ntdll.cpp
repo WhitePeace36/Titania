@@ -2524,7 +2524,12 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
             o->TebBaseAddress = t->teb;
             o->UniqueProcess = (ULONG_PTR)getpid(); o->UniqueThread = (ULONG_PTR)tt_thread_id(t);
         }
-        int n = tt_ncpus(); o->AffinityMask = n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
+        extern ULONG_PTR tt_thread_get_affinity(const tt_thread *t);
+        if (remote) {
+            int n = tt_ncpus(); o->AffinityMask = n >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : ((ULONG_PTR)1 << n) - 1;
+        } else {
+            o->AffinityMask = tt_thread_get_affinity(t);
+        }
         o->Priority = 8; o->BasePriority = 8;
         return ST_SUCCESS;
     }
@@ -2637,6 +2642,10 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
     NTSTATUS pst = 0;
     /* Probe non-NULL user buffers (NULL returns ST_INFO_LENGTH_MISMATCH per existing tests/threads.c assertions for cls 12/31/39/40/52). */
     if (probe_guest && buf && len && !tt_probe_read_range(buf, len, &pst)) return (NTSTATUS_)pst;
+    if (cls == 7) {
+        if (len != 1) return ST_INFO_LENGTH_MISMATCH;
+        if (!buf) return ST_ACCESS_VIOLATION;
+    }
     tt::Ref href;
     tt_thread *t = NULL;
     if (h == (HANDLE)(LONG_PTR)-2) {
@@ -2701,7 +2710,15 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
     case 25: case 33: case 36: case 42: case 43: case 50: case 53:
         if (len != 4) return ST_INFO_LENGTH_MISMATCH;
         return buf ? ST_SUCCESS : ST_ACCESS_VIOLATION;
-    case 4: case 15:
+    case 4: {   /* ThreadAffinityMask */
+        if (len != sizeof(ULONG_PTR)) return ST_INFO_LENGTH_MISMATCH;
+        if (!buf) return ST_ACCESS_VIOLATION;
+        ULONG_PTR m = 0;
+        memcpy(&m, buf, sizeof m);
+        extern LONG tt_thread_set_affinity(tt_thread *t, ULONG_PTR m);
+        return (NTSTATUS_)tt_thread_set_affinity(t, m);
+    }
+    case 15:
         if (len != sizeof(ULONG_PTR)) return ST_INFO_LENGTH_MISMATCH;
         return buf ? ST_SUCCESS : ST_ACCESS_VIOLATION;
     case 9: {   /* ThreadQuerySetWin32StartAddress */

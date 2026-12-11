@@ -1216,7 +1216,19 @@ static void pe_show(tt_thread *t, const pe_walk *w, CONTEXT *c)
 static void pe_apply(CONTEXT *live, const CONTEXT *set, const CONTEXT *shown)
 {
     uintptr_t sp = CTX_SP(live);
+#ifdef __x86_64__
+    DWORD64 ret_ax = live->Rax;
+#else
+    DWORD ret_ax = live->Eax, ret_dx = live->Edx;
+#endif
     context_merge(live, set, shown);
+    if (CTX_PC(set) == CTX_PC(shown)) {
+#ifdef __x86_64__
+        live->Rax = ret_ax;
+#else
+        live->Eax = ret_ax; live->Edx = ret_dx;
+#endif
+    }
 #ifdef __x86_64__
     live->Rcx = set->Rcx; live->Rdx = set->Rdx; live->R8 = set->R8; live->R9 = set->R9; live->R10 = set->R10; live->R11 = set->R11;
 #else

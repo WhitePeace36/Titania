@@ -49,6 +49,7 @@
 #define QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX 0x4
 #define QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE 0x8
 #define QUERY_ACTCTX_FLAG_ACTCTX_IS_ADDRESS 0x10
+#define QUERY_ACTCTX_FLAG_NO_ADDREF         0x80000000u
 
 namespace {
 /* a resolved dependency: where its files are and which names it redirects */
@@ -1841,6 +1842,12 @@ static std::vector<COMPAT_ELEM_> manifest_compat_elems(const char *xml, size_t l
 static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, void *buf, SIZE_T size, SIZE_T *written)
 {
     if (written && !tt_mem_writable(written, sizeof(*written))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (written) *written = 0;
+    DWORD src_flags = flags & (QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX | QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE | QUERY_ACTCTX_FLAG_ACTCTX_IS_ADDRESS);
+    if ((src_flags & (src_flags - 1)) != 0 || ((flags & QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX) && h)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     actctx *c = nullptr;   /* a reference of ours, handed to the caller by class 1 */
     if (flags & QUERY_ACTCTX_FLAG_USE_ACTIVE_ACTCTX) {
         c = act_depth ? act_stack[act_depth - 1].ctx : nullptr;
@@ -1876,26 +1883,28 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
         if (!tt_mem_writable(buf, need)) { ctx_release(c); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
         memset(buf, 0, need);
         ACTCTX_DETAILED_INFO_ info = {};
-        info.ulFormatVersion = 1;
-        info.ulAssemblyCount = asm_count;
-        BYTE *tail = (BYTE *)buf + sizeof(ACTCTX_DETAILED_INFO_);
-        if (!w_rm.empty()) {
-            info.ulRootManifestPathType = 2 /* ACTIVATION_CONTEXT_PATH_TYPE_WIN32_FILE */;
-            info.ulRootManifestPathChars = (DWORD)(w_rm.size() - 1);
-            info.lpRootManifestPath = (LPCWSTR)tail;
-            memcpy(tail, w_rm.data(), w_rm.size() * sizeof(WCHAR));
-            tail += w_rm.size() * sizeof(WCHAR);
-        } else {
-            info.ulRootManifestPathType = 1 /* ACTIVATION_CONTEXT_PATH_TYPE_NONE */;
-        }
-        info.ulRootConfigurationPathType = 1 /* NONE */;
-        if (!w_ad.empty()) {
-            info.ulAppDirPathType = 2 /* WIN32_FILE */;
-            info.ulAppDirPathChars = (DWORD)(w_ad.size() - 1);
-            info.lpAppDirPath = (LPCWSTR)tail;
-            memcpy(tail, w_ad.data(), w_ad.size() * sizeof(WCHAR));
-        } else {
-            info.ulAppDirPathType = 1 /* NONE */;
+        if (c || asm_count || !w_rm.empty() || !w_ad.empty()) {
+            info.ulFormatVersion = 1;
+            info.ulAssemblyCount = asm_count;
+            BYTE *tail = (BYTE *)buf + sizeof(ACTCTX_DETAILED_INFO_);
+            if (!w_rm.empty()) {
+                info.ulRootManifestPathType = 2 /* ACTIVATION_CONTEXT_PATH_TYPE_WIN32_FILE */;
+                info.ulRootManifestPathChars = (DWORD)(w_rm.size() - 1);
+                info.lpRootManifestPath = (LPCWSTR)tail;
+                memcpy(tail, w_rm.data(), w_rm.size() * sizeof(WCHAR));
+                tail += w_rm.size() * sizeof(WCHAR);
+            } else {
+                info.ulRootManifestPathType = 1 /* ACTIVATION_CONTEXT_PATH_TYPE_NONE */;
+            }
+            info.ulRootConfigurationPathType = 1 /* NONE */;
+            if (!w_ad.empty()) {
+                info.ulAppDirPathType = 2 /* WIN32_FILE */;
+                info.ulAppDirPathChars = (DWORD)(w_ad.size() - 1);
+                info.lpAppDirPath = (LPCWSTR)tail;
+                memcpy(tail, w_ad.data(), w_ad.size() * sizeof(WCHAR));
+            } else {
+                info.ulAppDirPathType = 1 /* NONE */;
+            }
         }
         memcpy(buf, &info, sizeof info);
         ctx_release(c);
@@ -1987,8 +1996,37 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
     if (!tt_mem_writable(buf, need)) { ctx_release(c); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     memset(buf, 0, need);
     switch (cls) {
-    case 1: ((HANDLE *)buf)[0] = (HANDLE)c; c = nullptr; break;   /* the caller releases it */
-    case 5: ((DWORD *)buf)[1] = 1; break;          /* ACTCTX_RUN_LEVEL_AS_INVOKER */
+    case 1: ((HANDLE *)buf)[0] = (HANDLE)c; if (!(flags & QUERY_ACTCTX_FLAG_NO_ADDREF)) c = nullptr; break;   /* the caller releases it unless NO_ADDREF */
+    case 5: {
+        DWORD rl = 0 /* ACTCTX_RUN_LEVEL_UNSPECIFIED */, uia = 0;
+        const char *xml = c ? c->manifest : nullptr;
+        size_t xlen = c ? c->manifest_len : 0;
+        if (!c && h != INVALID_HANDLE_VALUE &&
+            !(flags & (QUERY_ACTCTX_FLAG_ACTCTX_IS_HMODULE | QUERY_ACTCTX_FLAG_ACTCTX_IS_ADDRESS)))
+            xml = default_manifest(&xlen);
+        if (xml && xlen && xlen <= INT32_MAX) {
+            if (xmlDocPtr d = xmlReadMemory(xml, (int)xlen, nullptr, nullptr, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING)) {
+                auto walk = [&](auto &&self, xmlNode *n) -> void {
+                    for (; n; n = n->next) {
+                        if (n->type != XML_ELEMENT_NODE) continue;
+                        if (!strcmp((const char *)n->name, "requestedExecutionLevel")) {
+                            std::string lv = attr(n, "level"), ua = attr(n, "uiAccess");
+                            if (lv == "asInvoker") rl = 1;
+                            else if (lv == "highestAvailable") rl = 2;
+                            else if (lv == "requireAdministrator") rl = 3;
+                            if (ua == "true" || ua == "1") uia = 1;
+                        }
+                        self(self, n->children);
+                    }
+                };
+                walk(walk, xmlDocGetRootElement(d));
+                xmlFreeDoc(d);
+            }
+        }
+        ((DWORD *)buf)[1] = rl;
+        ((DWORD *)buf)[2] = uia;
+        break;
+    }
     }
     ctx_release(c);
     return TRUE;

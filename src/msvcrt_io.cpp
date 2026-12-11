@@ -1500,6 +1500,7 @@ static CDECL unsigned short tt__fgetwc_nolock(void *fp)
             if (d == EOF_) return WEOF_;
             mb[1] = (char)d;
             l = crt_mb_char(cp, mb, 2, &w);
+            if (l < 0 && cp && tt_mb_to_utf16(cp, mb, 2, &w, 1) == 1) return w;
         }
         if (l < 0) { errno = 42 /* EILSEQ */; return WEOF_; }
         return l ? w : 0;

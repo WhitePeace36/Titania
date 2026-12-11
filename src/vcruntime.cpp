@@ -792,12 +792,13 @@ struct MsvcDemangler {
             return r;
         }
         if (p[0] == '?' && p[1] == '?') {
-            /* local function scope: ??<mangled_func>@ */
+            /* local function scope: ??<mangled_func>@ shares name/type backref tables */
             p++;
-            MsvcDemangler sub{ p, flags & ~UNDF_NO_ARGUMENTS, depth };
-            std::string fn = sub.demangle_symbol_inner();
-            if (!sub.ok) return fail();
-            p = sub.p;
+            unsigned saved_flags = flags;
+            flags &= ~UNDF_NO_ARGUMENTS;
+            std::string fn = demangle_symbol_inner();
+            flags = saved_flags;
+            if (!ok) return fail();
             return "`" + fn + "'";
         }
         if (p[0] == '?' && p[1] >= '0' && p[1] <= '9') {
@@ -906,7 +907,7 @@ struct MsvcDemangler {
             std::string decl = cc + sym;
             if (q.ptr64) add_space(decl, kw("__ptr64"));
             if (outer_c) decl += "const";
-            if (outer_v) add_space(decl, "volatile");
+            if (outer_v && kind != 'R') add_space(decl, "volatile");
             if (q.restrict_) add_space(decl, kw("__restrict"));
             std::string l = ret.left;
             if (!l.empty() && l.back() != ' ') l += ' ';
@@ -982,10 +983,11 @@ struct MsvcDemangler {
             DType elem = parse_datatype();
             if (!ok) return fail_t();
             std::string left = elem.left;
-            if (pc) add_space(left, "const");
-            if (pv) add_space(left, "volatile");
             if (!left.empty() && left.back() != ' ') left += ' ';
-            std::string decl = sym;
+            std::string decl;
+            if (pc) add_space(decl, "const");
+            if (pv) add_space(decl, "volatile");
+            add_space(decl, sym);
             if (q.ptr64) add_space(decl, kw("__ptr64"));
             if (outer_c) add_space(decl, "const");
             if (outer_v) add_space(decl, "volatile");
@@ -1019,6 +1021,8 @@ struct MsvcDemangler {
         if (outer_v) add_space(decl, "volatile");
         if (q.restrict_) add_space(decl, kw("__restrict"));
         if (!base.left.empty() && base.left.back() == '*') {
+            if (base.left.size() >= 2 && base.left[base.left.size() - 2] == '*')
+                return { base.left + " " + decl, base.right };
             return { base.left + decl, base.right };
         }
         return { base.left + "(" + decl, ")" + base.right };
@@ -1267,21 +1271,55 @@ struct MsvcDemangler {
             return prefix + full_name;
         }
 
-        /* Function */
+        /* Function / thunk */
         std::string access, mtype;
-        bool has_this = false;
-        switch (sc) {
-        case 'A': case 'B': access = "private: "; has_this = true; break;
-        case 'C': case 'D': access = "private: "; mtype = "static "; break;
-        case 'E': case 'F': access = "private: "; mtype = "virtual "; has_this = true; break;
-        case 'I': case 'J': access = "protected: "; has_this = true; break;
-        case 'K': case 'L': access = "protected: "; mtype = "static "; break;
-        case 'M': case 'N': access = "protected: "; mtype = "virtual "; has_this = true; break;
-        case 'Q': case 'R': access = "public: "; has_this = true; break;
-        case 'S': case 'T': access = "public: "; mtype = "static "; break;
-        case 'U': case 'V': access = "public: "; mtype = "virtual "; has_this = true; break;
-        case 'Y': case 'Z': break;
-        default: return fail();
+        bool has_this = false, is_thunk = false;
+        if (sc == '$') {
+            is_thunk = true;
+            char tc = *p++;
+            if (tc == 'B') {
+                std::string off = parse_uint();
+                if (!ok) return fail();
+                if (*p == 'A') p++;
+                if (!valid_cc(*p)) return fail();
+                std::string cc = call_conv(*p++);
+                std::string out = "[thunk]: ";
+                if (!cc.empty()) out += cc + " ";
+                out += full_name + "{" + off + ",{flat}}' }'";
+                return out;
+            }
+            if (tc >= '0' && tc <= '5') {
+                access = (tc <= '1') ? "private: " : (tc <= '3') ? "protected: " : "public: ";
+                mtype = "virtual ";
+                has_this = true;
+                std::string n1 = parse_uint(), n2 = parse_uint();
+                if (!ok) return fail();
+                full_name += "`vtordisp{" + n1 + "," + n2 + "}' ";
+            } else if (tc == 'R' && *p >= '0' && *p <= '5') {
+                char tc2 = *p++;
+                access = (tc2 <= '1') ? "private: " : (tc2 <= '3') ? "protected: " : "public: ";
+                mtype = "virtual ";
+                has_this = true;
+                std::string n1 = parse_uint(), n2 = parse_uint(), n3 = parse_uint(), n4 = parse_uint();
+                if (!ok) return fail();
+                full_name += "`vtordispex{" + n1 + "," + n2 + "," + n3 + "," + n4 + "}' ";
+            } else {
+                return fail();
+            }
+        } else {
+            switch (sc) {
+            case 'A': case 'B': access = "private: "; has_this = true; break;
+            case 'C': case 'D': access = "private: "; mtype = "static "; break;
+            case 'E': case 'F': access = "private: "; mtype = "virtual "; has_this = true; break;
+            case 'I': case 'J': access = "protected: "; has_this = true; break;
+            case 'K': case 'L': access = "protected: "; mtype = "static "; break;
+            case 'M': case 'N': access = "protected: "; mtype = "virtual "; has_this = true; break;
+            case 'Q': case 'R': access = "public: "; has_this = true; break;
+            case 'S': case 'T': access = "public: "; mtype = "static "; break;
+            case 'U': case 'V': access = "public: "; mtype = "virtual "; has_this = true; break;
+            case 'Y': case 'Z': break;
+            default: return fail();
+            }
         }
 
         Quals tq;
@@ -1312,7 +1350,7 @@ struct MsvcDemangler {
             has_ret = false;
         }
 
-        std::string out;
+        std::string out = is_thunk ? "[thunk]:" : "";
         if (!(flags & UNDF_NO_ACCESS_SPECIFIERS)) out += access;
         if (!(flags & UNDF_NO_MEMBER_TYPE)) out += mtype;
         if (has_ret && !(flags & UNDF_NO_FUNCTION_RETURNS)) {

@@ -1577,7 +1577,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     DWORD err = spawn_child(opt, pi);
     if (err) { tt_set_last_error(err); return FALSE; }
     if (NTSTATUS jst = spawn_assign_jobs(pi->hProcess, job_list, breakaway)) {
-        tt_spawn_terminate(pi->hProcess, (UINT)jst);
+        tt_spawn_terminate(pi->hProcess, 0);
         tt_handle_close(pi->hThread);
         tt_handle_close(pi->hProcess);
         memset(pi, 0, sizeof *pi);
@@ -2155,7 +2155,7 @@ HANDLE tt_spawn_open(DWORD pid) { return tt_spawn_open_access(pid, 0); }
 namespace {
 /* procs: the running members (one reference each); a member that ends leaves the list but keeps the
  * job's id, so IsProcessInJob still names the job (Windows: the process object points at its job) */
-struct job { std::vector<tt_object *> procs; std::vector<pid_t> member_pids; bool has_self = false; DWORD limit_flags = 0, ui = 0; tt_object *port = NULL; ULONG_PTR key = 0; uint32_t id = 0; DWORD total = 0; };
+struct job { std::vector<tt_object *> procs; std::vector<pid_t> member_pids; bool has_self = false, bound = false; DWORD limit_flags = 0, ui = 0; tt_object *port = NULL; ULONG_PTR key = 0; uint32_t id = 0, parent_id = 0; DWORD total = 0; };
 std::vector<job *> all_jobs;   /* under job_lock */
 std::vector<job *> self_jobs;  /* parent jobs this process belongs to, outer -> inner; under job_lock */
 uint32_t job_serial;           /* under job_lock */
@@ -2403,6 +2403,49 @@ NTSTATUS job_open(HANDLE *out, const char *name, bool inherit, DWORD access)
 }
 /* this process is in a job (no process object stands for it: the jobs remember it) */
 bool self_in_any_job(void) { for (job *j : all_jobs) if (j->has_self) return true; return false; }
+job *job_find_locked(uint32_t id)
+{
+    if (!id) return nullptr;
+    for (job *j : all_jobs) if (j->id == id) return j;
+    return nullptr;
+}
+bool job_is_ancestor_locked(uint32_t anc, uint32_t cur)
+{
+    for (int depth = 0; cur && depth < 64; depth++) {
+        if (cur == anc) return true;
+        job *j = job_find_locked(cur);
+        if (!j) break;
+        cur = j->parent_id;
+    }
+    return false;
+}
+NTSTATUS job_plan_assign_locked(job *j, uint32_t cur, std::vector<job *> &attach)
+{
+    attach.clear();
+    if (!j->bound) {
+        j->parent_id = cur;
+        j->bound = true;
+        attach.push_back(j);
+        return J_SUCCESS;
+    }
+    std::vector<job *> chain;
+    uint32_t p = j->parent_id;
+    bool matched = (p == cur);
+    for (int depth = 0; !matched && p && depth < 64; depth++) {
+        job *pj = job_find_locked(p);
+        if (!pj) { if (!cur) matched = true; break; }
+        chain.push_back(pj);
+        p = pj->parent_id;
+        if (p == cur) matched = true;
+    }
+    if (matched) {
+        for (size_t i = chain.size(); i-- > 0;) attach.push_back(chain[i]);
+        attach.push_back(j);
+        return J_SUCCESS;
+    }
+    if (cur && job_is_ancestor_locked(j->id, cur)) return J_SUCCESS;
+    return J_ACCESS_DENIED;
+}
 /* attach child process object `o` to job `j` (job_lock held) */
 void job_attach_locked(job *j, tt_object *o)
 {
@@ -2410,7 +2453,7 @@ void job_attach_locked(job *j, tt_object *o)
     if (!already && o->u.process.job_id != 0) for (pid_t mp : j->member_pids) if (mp == o->u.process.pid) { already = true; break; }
     if (already) return;
     __atomic_add_fetch(&o->refs, 1, __ATOMIC_ACQ_REL);    /* the job keeps this reference while it runs */
-    if (!o->u.process.job_id) o->u.process.job_id = j->id;
+    o->u.process.job_id = j->id;
     j->member_pids.push_back(o->u.process.pid);
     j->total++;
     job_post(j, JOB_MSG_NEW_PROCESS, (ULONG_PTR)o->u.process.pid);
@@ -2444,21 +2487,28 @@ NTSTATUS job_assign(HANDLE jh, HANDLE ph, bool check_proc_access = true)
     if (ph != (HANDLE)(LONG_PTR)-1) tt_spawn_sync_obj(proc_ref.get());
     tt::ScopedLock l(job_lock);
     if (ph == (HANDLE)(LONG_PTR)-1 || tt_process_is_self(proc_ref.get())) {
-        if (!j->has_self) { j->has_self = true; self_jobs.push_back(j); j->total++; job_post(j, JOB_MSG_NEW_PROCESS, (ULONG_PTR)getpid()); }
+        if (j->has_self) return J_SUCCESS;
+        uint32_t cur = self_jobs.empty() ? 0 : self_jobs.back()->id;
+        std::vector<job *> attach;
+        if (NTSTATUS st = job_plan_assign_locked(j, cur, attach)) return st;
+        for (job *aj : attach)
+            if (!aj->has_self) { aj->has_self = true; self_jobs.push_back(aj); aj->total++; job_post(aj, JOB_MSG_NEW_PROCESS, (ULONG_PTR)getpid()); }
         return J_SUCCESS;
     }
     tt_object *o = proc_ref.get();
     if (o->u.process.host) return J_ACCESS_DENIED;
+    bool already = (o->u.process.job_id == j->id);
+    if (!already && o->u.process.job_id != 0) for (pid_t mp : j->member_pids) if (mp == o->u.process.pid) { already = true; break; }
+    if (already) return J_SUCCESS;
     if (check_proc_access) {
-        bool already = (o->u.process.job_id == j->id);
-        if (!already && o->u.process.job_id != 0) for (pid_t mp : j->member_pids) if (mp == o->u.process.pid) { already = true; break; }
-        if (already) return J_SUCCESS;
         tt_obj_lock(o);
         bool ended = o->u.process.exited;
         tt_obj_unlock(o);
         if (ended) return (NTSTATUS)0xC000010Au;   /* STATUS_PROCESS_IS_TERMINATING */
     }
-    job_attach_locked(j, o);
+    std::vector<job *> attach;
+    if (NTSTATUS st = job_plan_assign_locked(j, o->u.process.job_id, attach)) return st;
+    for (job *aj : attach) job_attach_locked(aj, o);
     return J_SUCCESS;
 }
 /* jh NULL: any job */
@@ -2676,14 +2726,16 @@ static NTSTATUS spawn_assign_jobs(HANDLE hproc, const std::vector<HANDLE> &job_l
     if (proc_ref) {
         tt_object *o = proc_ref.get();
         tt::ScopedLock l(job_lock);
+        size_t keep = self_jobs.size();
         bool breaking = breakaway;
-        for (size_t idx = self_jobs.size(); idx-- > 0;) {
-            job *j = self_jobs[idx];
-            if (j->limit_flags & 0x1000u /* SILENT_BREAKAWAY_OK */) continue;
-            if (breaking && (j->limit_flags & 0x0800u /* BREAKAWAY_OK */)) continue;
-            breaking = false;
-            job_attach_locked(j, o);
+        while (keep > 0) {
+            job *j = self_jobs[keep - 1];
+            if (j->limit_flags & 0x1000u /* SILENT_BREAKAWAY_OK */) { keep--; continue; }
+            if (breaking && (j->limit_flags & 0x0800u /* BREAKAWAY_OK */)) { keep--; continue; }
+            break;
         }
+        for (size_t idx = 0; idx < keep; idx++)
+            job_attach_locked(self_jobs[idx], o);
     }
     for (HANDLE jh : job_list) {
         if (NTSTATUS st = job_assign(jh, hproc, false)) return st;
@@ -3693,7 +3745,7 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
 
     /* Inherit parent jobs and assign any requested job objects */
     if (NTSTATUS st = spawn_assign_jobs(pi.hProcess, job_list, breakaway)) {
-        tt_spawn_terminate(pi.hProcess, (UINT)st);
+        tt_spawn_terminate(pi.hProcess, 0);
         tt_handle_close(pi.hThread);
         tt_handle_close(pi.hProcess);
         return st;

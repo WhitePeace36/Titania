@@ -413,7 +413,8 @@ static CDECL WCHAR *tt__wtempnam(const WCHAR *dir, const WCHAR *prefix)
 
 template <class C> static bool templ_free(const C *t)
 {
-    if constexpr (sizeof(C) == 1) return name_free(tt::AU((const char *)t).c_str());   /* the ANSI code page */
+    if constexpr (sizeof(C) == 1)
+        return name_free(crt_ctype_cp(nullptr) == 65001 ? (const char *)t : tt::AU((const char *)t).c_str());
     else return name_free(u8((const WCHAR *)t));
 }
 static unsigned mktemp_id(void) { return k32<DWORD (WINAPI *)(void)>("GetCurrentThreadId")(); }
@@ -679,6 +680,7 @@ static CDECL size_t tt__mbstrlen_l(const char *s, void *loc)
     return n;
 }
 static CDECL size_t tt__mbstrlen(const char *s) { return tt__mbstrlen_l(s, nullptr); }
+static CDECL intptr_t ucrt__get_heap_handle(void) { return (intptr_t)k32<HANDLE (WINAPI *)(void)>("GetProcessHeap")(); }
 /* CRT private heap handle (distinct from GetProcessHeap() as on Windows) */
 static CDECL intptr_t tt__get_heap_handle(void)
 {
@@ -926,6 +928,7 @@ TT_EXPORTS("ucrtbase", ucrt_stat,
     { "tmpnam", (void *)ucrt_tmpnam }, { "_wtmpnam", (void *)ucrt__wtmpnam }, { "tmpnam_s", (void *)ucrt_tmpnam_s },
     { "_wtmpnam_s", (void *)ucrt__wtmpnam_s }, { "_mktemp", (void *)ucrt__mktemp }, { "_wmktemp", (void *)ucrt__wmktemp },
     { "_wcserror", (void *)ucrt__wcserror }, { "__wcserror", (void *)ucrt___wcserror },
+    { "_get_heap_handle", (void *)ucrt__get_heap_handle },
     TT_X(_GetImageBase), TT_X(_SetImageBase), TT_X(_GetThrowImageBase), TT_X(_SetThrowImageBase),
     TT_X(__report_gsfailure), TT_X(_query_app_type),
     TT_X(__dcrt_get_wide_environment_from_os),

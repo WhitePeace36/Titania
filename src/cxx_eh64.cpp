@@ -100,10 +100,16 @@ bool catch_room()
     pthread_setspecific(cstack_key, p);
     return true;
 }
-__thread int processing_throw;
-__thread EXCEPTION_RECORD *cur_rec;
-__thread CONTEXT *cur_ctx;
-__thread void *se_translator;
+struct CrtEhTls64 {
+    void *se_translator;
+    void *unused_pad;
+    EXCEPTION_RECORD *cur_rec;
+    CONTEXT *cur_ctx;
+    int processing_throw;
+};
+static_assert(offsetof(CrtEhTls64, cur_rec) == 2 * sizeof(void *), "CrtEhTls64 cur_rec offset");
+static_assert(offsetof(CrtEhTls64, processing_throw) == 4 * sizeof(void *), "CrtEhTls64 processing_throw offset");
+__thread CrtEhTls64 eh_tls;
 /* _set_se_translator: a structured exception reaching a frame with try blocks goes to the translator
  * first (as vcruntime's FindHandlerForForeignException; not breakpoints, not managed exceptions). A throw
  * from it is dispatched as a nested exception: the walk reaches this handler's host frame, resumes at the
@@ -119,7 +125,7 @@ __thread translator_mark tmark;
 bool is_managed(DWORD code) { return code == 0xE0434F4D || code == 0xE0434352; }
 void call_se_translator(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame)
 {
-    void *t = se_translator;
+    void *t = eh_tls.se_translator;
     if (!t || rec->ExceptionCode == CXX_EXCEPTION || rec->ExceptionCode == 0x80000003 /* STATUS_BREAKPOINT */ ||
         rec->ExceptionCode == STATUS_UNWIND_CONSOLIDATE || rec->ExceptionCode == STATUS_LONGJUMP || is_managed(rec->ExceptionCode))
         return;
@@ -174,8 +180,8 @@ unsigned push_unwind_mark(ULONG64 lo, ULONG64 frame)
 
 void set_current()
 {
-    cur_rec = cdepth ? &cstack[cdepth - 1].rec : nullptr;
-    cur_ctx = cdepth ? &cstack[cdepth - 1].ctx : nullptr;
+    eh_tls.cur_rec = cdepth ? &cstack[cdepth - 1].rec : nullptr;
+    eh_tls.cur_ctx = cdepth ? &cstack[cdepth - 1].ctx : nullptr;
 }
 bool is_cxx(const EXCEPTION_RECORD *r)
 {
@@ -290,7 +296,7 @@ void *WINAPI call_catch_block(EXCEPTION_RECORD *rec)
     e.rethrown = false; e.fh4 = fh4;
     int mine = cdepth - 1;
     set_current();
-    processing_throw--;
+    eh_tls.processing_throw--;
     void *ret = tt_cxx_call_funclet((void *)rec->ExceptionInformation[5], frame, 0x100);
     /* the catch completed: entries above ours (inner catches left by exceptions) and ours are done */
     while (cdepth > mine) drop_entry(cdepth - 1);
@@ -354,7 +360,7 @@ void find_catch3(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_
         if (level > tb[i - 1].end_level && level <= tb[i - 1].catch_level) { in_catch = &tb[i - 1]; break; }
     int *help = (int *)(orig_frame + d->unwind_help);
     if (level > help[1]) help[0] = help[1] = level; else level = help[1];
-    processing_throw++;
+    eh_tls.processing_throw++;
     for (UINT i = 0; i < d->tryblock_count; i++) {
         const tryblock_info &t = tb[i];
         if (level < t.start_level || level > t.end_level) continue;
@@ -384,7 +390,7 @@ void find_catch3(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_
             unwind_ex()((void *)frame, (void *)dc->ControlPc, &cr, nullptr, &scratch, nullptr);
         }
     }
-    processing_throw--;
+    eh_tls.processing_throw--;
 }
 EXCEPTION_DISPOSITION frame_handler3(EXCEPTION_RECORD *rec, ULONG64 frame, CONTEXT *ctx, DISPATCHER_CONTEXT *dc)
 {
@@ -416,13 +422,13 @@ EXCEPTION_DISPOSITION frame_handler3(EXCEPTION_RECORD *rec, ULONG64 frame, CONTE
         /* destructors run by an unwind see __uncaught_exception TRUE, also for __except and longjmp unwinds
          * (bug: only a C++ catch counted); find_catch3 counts the throw of its own consolidated unwind */
         bool count = !is_consolidate(rec, CB_FH3);
-        if (count) processing_throw++;
+        if (count) eh_tls.processing_throw++;
         unsigned prev = push_unwind_mark((ULONG64)__builtin_frame_address(0), frame);
         if (rec->ExceptionFlags & EXCEPTION_TARGET_UNWIND)
             local_unwind3(orig_frame, dc, d, is_consolidate(rec, CB_FH3) ? (int)rec->ExceptionInformation[3] : level);
         else local_unwind3(orig_frame, dc, d, unwind_level);
         umark_n = prev;
-        if (count) processing_throw--;
+        if (count) eh_tls.processing_throw--;
         return ExceptionContinueSearch;
     }
     if (!d->tryblock_count) {
@@ -538,7 +544,7 @@ void find_catch4(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_
 {
     ULONG64 exc_base = rec->NumberParameters >= 4 ? rec->ExceptionInformation[3] : 0, base = dc->ImageBase;
     if (level == -2) level = ip_to_state4(d, dc, dc->ControlPc);
-    processing_throw++;
+    eh_tls.processing_throw++;
     const BYTE *tm = rva<BYTE>(base, d->tryblock_map);
     for (UINT i = 0; i < d->tryblock_count; i++) {
         try4 t;
@@ -573,7 +579,7 @@ void find_catch4(EXCEPTION_RECORD *rec, CONTEXT *ctx, ULONG64 frame, DISPATCHER_
             unwind_ex()((void *)frame, (void *)dc->ControlPc, &cr, nullptr, &scratch, nullptr);
         }
     }
-    processing_throw--;
+    eh_tls.processing_throw--;
 }
 bool parse_descr4(DISPATCHER_CONTEXT *dc, descr4 *d)
 {
@@ -632,11 +638,11 @@ EXCEPTION_DISPOSITION frame_handler4(EXCEPTION_RECORD *rec, ULONG64 frame, CONTE
             DISPATCHER_CONTEXT t = *dc; t.ControlPc = dc->TargetIp;
             last = ip_to_state4(&d, &t, dc->TargetIp);
         }
-        if (count) processing_throw++;
+        if (count) eh_tls.processing_throw++;
         unsigned prev = push_unwind_mark((ULONG64)__builtin_frame_address(0), frame);
         local_unwind4(orig_frame, dc, &d, level, last, rec->ExceptionFlags & EXCEPTION_COLLIDED_UNWIND);
         umark_n = prev;
-        if (count) processing_throw--;
+        if (count) eh_tls.processing_throw--;
         return ExceptionContinueSearch;
     }
     if (!d.tryblock_map) {
@@ -681,11 +687,11 @@ static CDECL EXCEPTION_DISPOSITION tt___CxxFrameHandler4(EXCEPTION_RECORD *rec, 
 extern "C" void tt_cxx_check_marks(const EXCEPTION_RECORD *rec, ULONG64 frame) { check_translator_mark(rec, frame); check_unwind_mark(rec, frame); }
 
 /* the current exception, for exception_ptr (Microsoft's msvcp140) and the CRT */
-static CDECL void **tt___current_exception(void) { set_current(); return (void **)&cur_rec; }
-static CDECL void **tt___current_exception_context(void) { set_current(); return (void **)&cur_ctx; }
-static CDECL int *tt___processing_throw(void) { return &processing_throw; }
-static CDECL BOOL tt___uncaught_exception(void) { return processing_throw > 0; }
-static CDECL int tt___uncaught_exceptions(void) { return processing_throw; }
+static CDECL void **tt___current_exception(void) { set_current(); return (void **)&eh_tls.cur_rec; }
+static CDECL void **tt___current_exception_context(void) { set_current(); return (void **)&eh_tls.cur_ctx; }
+static CDECL int *tt___processing_throw(void) { return &eh_tls.processing_throw; }
+static CDECL BOOL tt___uncaught_exception(void) { return eh_tls.processing_throw > 0; }
+static CDECL int tt___uncaught_exceptions(void) { return eh_tls.processing_throw; }
 /* a filter that tells whether ptrs is a C++ exception "type" catches (__CxxExceptionFilter) */
 static CDECL int tt___CxxExceptionFilter(EXCEPTION_POINTERS *ptrs, const type_info_ *ti, int flags, void **copy)
 {
@@ -755,7 +761,7 @@ static CDECL void tt___CxxUnregisterExceptionObject(void *frame_info, BOOL in_us
     while (cdepth > idx) drop_entry(cdepth - 1);
     set_current();
 }
-static CDECL void *tt__set_se_translator(void *f) { void *o = se_translator; se_translator = f; return o; }
+static CDECL void *tt__set_se_translator(void *f) { void *o = eh_tls.se_translator; eh_tls.se_translator = f; return o; }
 static CDECL BOOL tt__is_exception_typeof(const type_info_ *ti, EXCEPTION_POINTERS *ep)
 {
     if (!ep || !ep->ExceptionRecord || !is_cxx(ep->ExceptionRecord)) return FALSE;
@@ -774,8 +780,8 @@ static CDECL EXCEPTION_DISPOSITION tt___C_specific_handler_noexcept(EXCEPTION_RE
 static CDECL int tt___FrameUnwindFilter(EXCEPTION_POINTERS *ep)
 {
     DWORD code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0;
-    if (code == CXX_EXCEPTION) { processing_throw = 0; terminate_now(); }
-    if ((code == 0xE0434F4D || code == 0xE0434352) && processing_throw > 0) processing_throw--;
+    if (code == CXX_EXCEPTION) { eh_tls.processing_throw = 0; terminate_now(); }
+    if ((code == 0xE0434F4D || code == 0xE0434352) && eh_tls.processing_throw > 0) eh_tls.processing_throw--;
     return 0;   /* EXCEPTION_CONTINUE_SEARCH */
 }
 /* C++/CX's platform exception of the current exception; Titania throws no WinRT exceptions, so NULL, with

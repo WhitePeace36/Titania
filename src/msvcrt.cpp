@@ -869,6 +869,7 @@ static double math_check1(const char *name, double x, double r, int saved)
     if (isnan(r) && !isnan(x)) return crt_math_error(1 /* _DOMAIN */, name, x, 0.0, r, saved);
     if (isinf(r) && isfinite(x)) return crt_math_error(x == 0.0 ? 2 /* _SING */ : 3 /* _OVERFLOW */, name, x, 0.0, r, saved);
     if (r == 0.0 && isfinite(x) && errno == ERANGE && saved != ERANGE) return crt_math_error(4 /* _UNDERFLOW */, name, x, 0.0, r, saved);
+    if (r != 0.0 && isfinite(r) && errno == ERANGE && saved != ERANGE) errno = saved;
     return r;
 }
 static double math_check2(const char *name, double x, double y, double r, int saved)
@@ -876,6 +877,7 @@ static double math_check2(const char *name, double x, double y, double r, int sa
     if (isnan(r) && !isnan(x) && !isnan(y)) return crt_math_error(1 /* _DOMAIN */, name, x, y, r, saved);
     if (isinf(r) && isfinite(x) && isfinite(y)) return crt_math_error(x == 0.0 ? 2 /* _SING */ : 3 /* _OVERFLOW */, name, x, y, r, saved);
     if (r == 0.0 && isfinite(x) && isfinite(y) && errno == ERANGE && saved != ERANGE) return crt_math_error(4 /* _UNDERFLOW */, name, x, y, r, saved);
+    if (r != 0.0 && isfinite(r) && errno == ERANGE && saved != ERANGE) errno = saved;
     return r;
 }
 #define M1(n) static CDECL double tt_m_##n(double x) { int s = errno; double r = n(x); return math_check1(#n, x, r, s); }
@@ -887,6 +889,7 @@ static double math_check2(const char *name, double x, double y, double r, int sa
 #define M2F(n) static CDECL float tt_m_##n(float x, float y) { int s = errno; float r = n(x, y); return (float)math_check2(#n, (double)x, (double)y, (double)r, s); }
 M1(sin) M1(cos) M1(tan) M1(asin) M1(acos) M1_NAN_EDOM(atan) M1(sinh) M1(cosh) M1_NAN_EDOM(tanh) M1(asinh) MC1(acosh) MC1(atanh)
 M1_NAN_EDOM(exp) MC1(exp2) M1(expm1) M1(log) M1(log10) M1(log2) MC1(log1p) M1(sqrt) M1(cbrt) M1(floor) M1(ceil) M1(round) M1(trunc)
+static CDECL double ucrt_m_exp(double x) { int s = errno; double r = exp(x); return math_check1("exp", x, r, s); }
 M1(fabs) M1(nearbyint) M1(erf) M1(erfc) M1(tgamma) M1(lgamma) M1(logb)
 /* Signed two52/two23 with volatile barrier avoids GCC's -fno-rounding-math fabs+copysign rewrite */
 static CDECL double tt_m_rint(double x)
@@ -1069,7 +1072,17 @@ static CDECL unsigned short tt__byteswap_ushort(unsigned short v) { return __bui
 static CDECL ULONG tt__byteswap_ulong(ULONG v) { return __builtin_bswap32(v); }
 static CDECL uint64_t tt__byteswap_uint64(uint64_t v) { return __builtin_bswap64(v); }
 static CDECL int tt__getpid(void) { return getpid(); }
-CDECL unsigned tt_crt::tt__getdrive(void) { return 3; }
+CDECL unsigned tt_crt::tt__getdrive(void)
+{
+    char *w = tt_cwd_get();
+    unsigned d = 3;
+    if (w) {
+        if (((w[0] >= 'A' && w[0] <= 'Z') || (w[0] >= 'a' && w[0] <= 'z')) && w[1] == ':')
+            d = (unsigned)((w[0] | 0x20) - 'a' + 1);
+        free(w);
+    }
+    return d;
+}
 static CDECL uintptr_t tt___threadhandle(void) { return (uintptr_t)k32f<HANDLE (WINAPI *)(void)>("GetCurrentThread")(); }
 static CDECL ULONG tt___threadid(void) { return k32f<DWORD (WINAPI *)(void)>("GetCurrentThreadId")(); }
 static CDECL ULONG tt__getdrives(void) { return k32f<DWORD (WINAPI *)(void)>("GetLogicalDrives")(); }
@@ -1079,13 +1092,13 @@ static CDECL WCHAR *tt__wfullpath(WCHAR *buf, const WCHAR *path, size_t n);
  * "size needed" read as success); now NULL with ERANGE, as _wfullpath */
 static CDECL char *tt__fullpath(char *b, const char *p, size_t n)
 {
-    WCHAR *wp = p ? tt_acp2w(p, -1) : NULL, *w = tt__wfullpath(NULL, wp, 0);
+    WCHAR *wp = p ? crt_path_to_w(p) : NULL, *w = tt__wfullpath(NULL, wp, 0);
     free(wp);
     if (!w) return NULL;
-    int need = tt_utf16_to_acp(w, -1, NULL, 0);
+    int need = crt_w_to_path(w, NULL, 0);
     if (!b) { b = (char *)tt_heap_alloc((size_t)need, false); n = (size_t)need; }   /* freed with free() */
     else if (n < (size_t)need) { tt_heap_free(w); errno = ERANGE; return NULL; }
-    tt_utf16_to_acp(w, -1, b, need);
+    if (b) crt_w_to_path(w, b, need);
     tt_heap_free(w);
     return b;
 }
@@ -1313,7 +1326,17 @@ static void find_store(void *out, find_layout L, bool wide, const find_fields &f
     default: *(int64_t *)(p + 8) = f.tc; *(int64_t *)(p + 16) = f.ta; *(int64_t *)(p + 24) = f.tw; *(uint64_t *)(p + 32) = f.size; name_off = 40; break;
     }
     if (wide) { size_t n = tt_wcslen(f.name); if (n > 259) n = 259; memcpy(p + name_off, f.name, n * 2); ((WCHAR *)(p + name_off))[n] = 0; }
-    else { char *u = tt_w2acp(f.name, -1); snprintf((char *)(p + name_off), 260, "%s", u); free(u); }
+    else {
+        int n = crt_w_to_path(f.name, (char *)(p + name_off), 260);
+        if (n <= 0) {
+            int need = crt_w_to_path(f.name, NULL, 0);
+            if (need > 0) {
+                char *tmp = (char *)malloc((size_t)need);
+                if (tmp) { crt_w_to_path(f.name, tmp, need); memcpy(p + name_off, tmp, 259); ((char *)(p + name_off))[259] = 0; free(tmp); }
+                else ((char *)(p + name_off))[0] = 0;
+            } else ((char *)(p + name_off))[0] = 0;
+        }
+    }
 }
 static void find_fill(void *out, find_layout L, bool wide, const crt_wfd &w)
 {
@@ -1348,7 +1371,7 @@ static CDECL int tt__findclose(intptr_t h)
     return 0;
 }
 #define FIND_PAIR(suffix, layout)                                                                                         \
-    static CDECL intptr_t tt__findfirst##suffix(const char *s, void *o) { WCHAR *w = tt_acp2w(s, -1); intptr_t r = find_first(w, o, layout, false); free(w); return r; } \
+    static CDECL intptr_t tt__findfirst##suffix(const char *s, void *o) { WCHAR *w = s ? crt_path_to_w(s) : NULL; intptr_t r = find_first(w, o, layout, false); free(w); return r; } \
     static CDECL int tt__findnext##suffix(intptr_t h, void *o) { return find_next(h, o, layout, false); }               \
     static CDECL intptr_t tt__wfindfirst##suffix(const WCHAR *s, void *o) { return find_first(s, o, layout, true); }    \
     static CDECL int tt__wfindnext##suffix(intptr_t h, void *o) { return find_next(h, o, layout, true); }
@@ -1446,7 +1469,8 @@ static CDECL int tt___fpe_flt_rounds(void)
 }
 TT_EXPORTS("ucrtbase", ucrt_asctime_exp,
     { "asctime", (void *)ucrt_asctime }, { "_wasctime", (void *)ucrt__wasctime },
-    { "asctime_s", (void *)ucrt_asctime_s }, { "_wasctime_s", (void *)ucrt__wasctime_s })
+    { "asctime_s", (void *)ucrt_asctime_s }, { "_wasctime_s", (void *)ucrt__wasctime_s },
+    { "exp", (void *)ucrt_m_exp })
 
 TT_EXPORTS("msvcrt", crt_find,
     TT_X(_findfirst32), TT_X(_findnext32), TT_X(_wfindfirst32), TT_X(_wfindnext32), TT_X(_findfirst32i64), TT_X(_findnext32i64),

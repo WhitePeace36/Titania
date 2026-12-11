@@ -215,11 +215,19 @@ typedef void (__attribute__((thiscall)) *copy_ctor_t)(void *dst, const void *src
 typedef void (__attribute__((thiscall)) *copy_ctor_vb_t)(void *dst, const void *src, int vbase);
 typedef void (__attribute__((thiscall)) *dtor_t)(void *obj);
 
-/* C++ exceptions between their throw and their catch block (__uncaught_exception) */
-static __thread int processing_throw;
 /* _set_se_translator: called for non-C++ exceptions in frames with try blocks (/EHa) */
 typedef void (CDECL *se_translator_t)(unsigned, EXCEPTION_POINTERS *);
-static __thread se_translator_t se_translator;
+/* UCRT thread storage layout: __current_exception()[-2] == se_translator, +2 == __processing_throw() */
+struct CrtEhTls32 {
+    se_translator_t se_translator;
+    void *unused_pad;
+    EXCEPTION_RECORD *cur_rec;
+    CONTEXT *cur_ctx;
+    int processing_throw;
+};
+static_assert(offsetof(CrtEhTls32, cur_rec) == 2 * sizeof(void *), "CrtEhTls32 cur_rec offset");
+static_assert(offsetof(CrtEhTls32, processing_throw) == 4 * sizeof(void *), "CrtEhTls32 processing_throw offset");
+static __thread CrtEhTls32 eh_tls;
 
 static void *get_this_pointer(const this_ptr_offsets *off, void *object)
 {
@@ -329,7 +337,7 @@ static void cxx_local_unwind(cxx_frame *f, const cxx_function_descr *d, int last
 {
     /* destructors run by any unwind (C++ catch, catch(...) of a structured exception, __except, longjmp)
      * see __uncaught_exception TRUE, as Windows counts in __FrameUnwindToState (bug: only C++ catches) */
-    processing_throw++;
+    eh_tls.processing_throw++;
     int level = f->trylevel;
     while (level != last && level >= 0 && (UINT)level < d->unwind_count) {
         const unwind_info *u = &d->unwind_table[level];
@@ -338,7 +346,7 @@ static void cxx_local_unwind(cxx_frame *f, const cxx_function_descr *d, int last
         if (u->handler) call_ebp_func(u->handler, &f->ebp);
     }
     f->trylevel = last;
-    processing_throw--;
+    eh_tls.processing_throw--;
 }
 /* the translator's mark (see src/cxx_eh64.cpp): registration frames from the host stack pointer of the
  * translator call up to the frame whose handler called it */
@@ -418,12 +426,12 @@ extern "C" EXCEPTION_DISPOSITION cxx_frame_handler(EXCEPTION_RECORD *rec, cxx_fr
     /* a structured exception: the translator may turn it into a C++ exception. Its throw is dispatched
      * from the original registration chain, which reaches this frame again with the C++ exception. Not
      * for breakpoints and managed exceptions, as Windows. */
-    if (!cxx && se_translator && rec->ExceptionCode != 0x80000003 /* STATUS_BREAKPOINT */ &&
+    if (!cxx && eh_tls.se_translator && rec->ExceptionCode != 0x80000003 /* STATUS_BREAKPOINT */ &&
         rec->ExceptionCode != 0xE0434F4Du && rec->ExceptionCode != 0xE0434352u) {
         EXCEPTION_POINTERS ep = { rec, ctx };
         uintptr_t plo = tmark_lo, phi = tmark_hi;
         tmark_lo = (uintptr_t)__builtin_frame_address(0); tmark_hi = (uintptr_t)f;
-        se_translator(rec->ExceptionCode, &ep);
+        eh_tls.se_translator(rec->ExceptionCode, &ep);
         tmark_lo = plo; tmark_hi = phi;
     }
     int trylevel = f->trylevel;
@@ -505,20 +513,20 @@ static CDECL int tt___CxxExceptionFilter(EXCEPTION_POINTERS *ep, const type_info
 }
 static CDECL unsigned tt___CxxQueryExceptionSize(void) { return sizeof(EXCEPTION_RECORD) + sizeof(void *); }
 /* exceptions thrown and not yet caught: true while destructors run during unwinding (bug: always FALSE) */
-static CDECL BOOL tt___uncaught_exception(void) { return processing_throw > 0; }
-static CDECL int tt___uncaught_exceptions(void) { return processing_throw; }
-static CDECL int *tt___processing_throw(void) { return &processing_throw; }
+static CDECL BOOL tt___uncaught_exception(void) { return eh_tls.processing_throw > 0; }
+static CDECL int tt___uncaught_exceptions(void) { return eh_tls.processing_throw; }
+static CDECL int *tt___processing_throw(void) { return &eh_tls.processing_throw; }
 /* the current exception, for exception_ptr and the CRT (programs may write the slots) */
-static CDECL void **tt___current_exception(void) { static __thread EXCEPTION_RECORD *cur; cur = current_rec(); return (void **)&cur; }
-static CDECL void **tt___current_exception_context(void) { static __thread CONTEXT *cur; cur = cdepth ? cstack[cdepth - 1].ctx : NULL; return (void **)&cur; }
+static CDECL void **tt___current_exception(void) { eh_tls.cur_rec = current_rec(); return (void **)&eh_tls.cur_rec; }
+static CDECL void **tt___current_exception_context(void) { eh_tls.cur_ctx = cdepth ? cstack[cdepth - 1].ctx : NULL; return (void **)&eh_tls.cur_ctx; }
 static CDECL void tt___DestructExceptionObject(EXCEPTION_RECORD *rec) { if (rec) destroy_object(rec); }
-static CDECL se_translator_t tt__set_se_translator(se_translator_t f) { se_translator_t o = se_translator; se_translator = f; return o; }
+static CDECL se_translator_t tt__set_se_translator(se_translator_t f) { se_translator_t o = eh_tls.se_translator; eh_tls.se_translator = f; return o; }
 /* see src/cxx_eh64.cpp */
 static CDECL int tt___FrameUnwindFilter(EXCEPTION_POINTERS *ep)
 {
     DWORD code = ep && ep->ExceptionRecord ? ep->ExceptionRecord->ExceptionCode : 0;
-    if (code == CXX_EXCEPTION) { processing_throw = 0; tt_log("C++ exception thrown during unwinding: terminate\n"); tt_exit_process(3); }
-    if ((code == 0xE0434F4Du || code == 0xE0434352u) && processing_throw > 0) processing_throw--;
+    if (code == CXX_EXCEPTION) { eh_tls.processing_throw = 0; tt_log("C++ exception thrown during unwinding: terminate\n"); tt_exit_process(3); }
+    if ((code == 0xE0434F4Du || code == 0xE0434352u) && eh_tls.processing_throw > 0) eh_tls.processing_throw--;
     return 0;
 }
 static CDECL void *tt___GetPlatformExceptionInfo(int *bad_alloc)

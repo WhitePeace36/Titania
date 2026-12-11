@@ -207,6 +207,17 @@ static WINAPI DWORD tt_GetPriorityClass(HANDLE h)
     if (!tt_process_access_ok(h, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
     return remote_class(h);
 }
+LONG tt_thread_set_affinity(tt_thread *t, ULONG_PTR m)
+{
+    if (!m || (m & ~process_mask())) return (LONG)0xC000000D; /* STATUS_INVALID_PARAMETER */
+    t->affinity = m;
+    apply_thread(t);
+    return 0;
+}
+ULONG_PTR tt_thread_get_affinity(const tt_thread *t)
+{
+    return (t && t->affinity) ? t->affinity : process_mask();
+}
 static WINAPI DWORD_PTR tt_SetThreadAffinityMask(HANDLE h, DWORD_PTR m)
 {
     tt::Ref href; tt_thread *t = thread_of(h, href);

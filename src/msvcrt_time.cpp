@@ -290,7 +290,21 @@ static CDECL int tt__gmtime32_s(ms_tm *o, const int32_t *t) { int64_t v = t ? *t
 static CDECL ms_tm *ucrt__gmtime64(const int64_t *t) { if (!t) { crt_einval(); return NULL; } return crt_gmtime_range(*t, UCRT_GMTIME_MIN, UCRT_GMTIME64_MAX, &tm_buf); }
 static CDECL int ucrt__gmtime64_s(ms_tm *o, const int64_t *t) { return crt_time_conv_s(o, t, UCRT_GMTIME_MIN, UCRT_GMTIME64_MAX, false); }
 static CDECL ms_tm *ucrt__gmtime32(const int32_t *t) { if (!t) { crt_einval(); return NULL; } return crt_gmtime_range(*t, UCRT_GMTIME_MIN, MAX_TIME32, &tm_buf); }
-static CDECL int ucrt__gmtime32_s(ms_tm *o, const int32_t *t) { int64_t v = t ? *t : -1; return crt_time_conv_s(o, t ? &v : NULL, UCRT_GMTIME_MIN, MAX_TIME32, false); }
+static CDECL int ucrt__gmtime32_s(ms_tm *o, const int32_t *t)
+{
+    if (!o) return crt_einval();
+    if (!t) { memset(o, 0xFF, sizeof *o); return crt_einval(); }
+    int64_t v = *t;
+    if (v < UCRT_GMTIME_MIN || v > MAX_TIME32) { memset(o, 0xFF, sizeof *o); errno = EINVAL; return CRT_EINVAL; }
+    if (v < 0) {
+        /* Windows UCRT _gmtime32_s uses C truncating division on negative t in [-43200, -1] */
+        o->tm_year = 70; o->tm_mon = 0; o->tm_mday = 1; o->tm_yday = 0; o->tm_wday = 4; o->tm_isdst = 0;
+        o->tm_hour = (int)(v / 3600); o->tm_min = (int)((v % 3600) / 60); o->tm_sec = (int)(v % 60);
+        return 0;
+    }
+    gm_breakdown(v, o);
+    return 0;
+}
 /* the fields as a count of seconds from 1970 (any out-of-range field carries over), normalised back */
 static int64_t fields_to_utc(const ms_tm *t)
 {
