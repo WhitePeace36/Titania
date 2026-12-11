@@ -14,6 +14,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdint.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6115,6 +6116,1701 @@ static void probe_pass5_media_sec_net_shell(void)
     #undef P5_VTBL
 }
 
+/* =========================================================================
+ * Pass 6: CRT/UCRT/VCRuntime, OLE/COM/Scripting/XML/WinRT,
+ *         UI/Controls/Dialogs/Input, System/Hardware/Admin,
+ *         WASAPI/XAudio2/MFReadWrite/DShow/Avrt (~260 probes, p6.*)
+ * ========================================================================= */
+static int p6_call_vsnprintf(int (__cdecl *fn)(char *, size_t, const char *, va_list),
+                             char *buf, size_t n, const char *fmt, ...)
+{
+    va_list ap;
+    int r;
+    va_start(ap, fmt);
+    r = fn(buf, n, fmt, ap);
+    va_end(ap);
+    return r;
+}
+
+static void __cdecl p6_noop_iph(const WCHAR *e, const WCHAR *fn, const WCHAR *f, unsigned l, uintptr_t r)
+{
+    (void)e; (void)fn; (void)f; (void)l; (void)r;
+}
+
+static void probe_pass6_crt_com_ui_sys_media(void)
+{
+    #define P6_VTBL(p) (*(void ** const *)(p))
+    #define P6_REL(p)  do { if (p) { ((ULONG (WINAPI *)(void *))P6_VTBL(p)[2])(p); (p) = NULL; } } while (0)
+
+    typedef HRESULT (WINAPI *fn_CoCreateInstance)(const GUID *, void *, DWORD, const GUID *, void **);
+    typedef void    (WINAPI *fn_CoTaskMemFree)(void *);
+    typedef WCHAR * (WINAPI *fn_SysAllocString)(LPCWSTR);
+    typedef void    (WINAPI *fn_SysFreeString)(WCHAR *);
+
+    fn_CoCreateInstance pCoCI    = (fn_CoCreateInstance)gpa("ole32.dll", "CoCreateInstance");
+    fn_CoTaskMemFree    pCoFree  = (fn_CoTaskMemFree)gpa("ole32.dll", "CoTaskMemFree");
+    fn_SysAllocString   pSysAlloc = (fn_SysAllocString)gpa("oleaut32.dll", "SysAllocString");
+    fn_SysFreeString    pSysFree  = (fn_SysFreeString)gpa("oleaut32.dll", "SysFreeString");
+
+    /* ---------------------------------------------------------------------
+     * 1. CRT / UCRT / VCRuntime: ucrtbase.dll, msvcrt.dll, vcruntime140.dll
+     * --------------------------------------------------------------------- */
+    {
+        typedef int    (__cdecl *fn_wopen)(const WCHAR *, int, int);
+        typedef int    (__cdecl *fn_close)(int);
+        typedef int    (__cdecl *fn_wfopen_s)(void **, const WCHAR *, const WCHAR *);
+        typedef int    (__cdecl *fn_fopen_s)(void **, const char *, const char *);
+        typedef int    (__cdecl *fn_fclose)(void *);
+        typedef int    (__cdecl *fn_memcpy_s)(void *, size_t, const void *, size_t);
+        typedef int    (__cdecl *fn_strcpy_s)(char *, size_t, const char *);
+        typedef int    (__cdecl *fn_wcscpy_s)(WCHAR *, size_t, const WCHAR *);
+        typedef int    (__cdecl *fn_strncpy_s)(char *, size_t, const char *, size_t);
+        typedef long   (__cdecl *fn_strtol)(const char *, char **, int);
+        typedef long   (__cdecl *fn_wcstol)(const WCHAR *, WCHAR **, int);
+        typedef double (__cdecl *fn_strtod)(const char *, char **);
+        typedef int    (__cdecl *fn_waccess_s)(const WCHAR *, int);
+        typedef int    (__cdecl *fn_wstat64)(const WCHAR *, void *);
+        typedef int    (__cdecl *fn_mkdir)(const char *);
+        typedef int    (__cdecl *fn_rmdir)(const char *);
+        typedef int    (__cdecl *fn_strerror_s)(char *, size_t, int);
+        typedef int    (__cdecl *fn_set_errno)(int);
+        typedef int    (__cdecl *fn_get_errno)(int *);
+        typedef char * (__cdecl *fn_setlocale)(int, const char *);
+        typedef int    (__cdecl *fn_dbl_pred)(double);
+        typedef int64_t (__cdecl *fn_mktime64)(void *);
+        typedef int    (__cdecl *fn_gmtime64_s)(void *, const int64_t *);
+        typedef void   (__cdecl *fn_iph)(const WCHAR *, const WCHAR *, const WCHAR *, unsigned, uintptr_t);
+        typedef fn_iph (__cdecl *fn_set_iph)(fn_iph);
+
+        fn_set_iph    pSetIph = (fn_set_iph)gpa("ucrtbase.dll", "_set_invalid_parameter_handler");
+        fn_iph volatile prev_iph = pSetIph ? pSetIph(p6_noop_iph) : NULL;
+
+        fn_wopen      pWopen  = (fn_wopen)gpa("ucrtbase.dll", "_wopen");
+        fn_close      pClose  = (fn_close)gpa("ucrtbase.dll", "_close");
+        fn_wfopen_s   pWfopen = (fn_wfopen_s)gpa("ucrtbase.dll", "_wfopen_s");
+        fn_fopen_s    pFopen  = (fn_fopen_s)gpa("ucrtbase.dll", "fopen_s");
+        fn_fclose     pFclose = (fn_fclose)gpa("ucrtbase.dll", "fclose");
+        fn_memcpy_s   pMcpys  = (fn_memcpy_s)gpa("ucrtbase.dll", "memcpy_s");
+        fn_strcpy_s   pScpys  = (fn_strcpy_s)gpa("ucrtbase.dll", "strcpy_s");
+        fn_wcscpy_s   pWcpys  = (fn_wcscpy_s)gpa("ucrtbase.dll", "wcscpy_s");
+        fn_strncpy_s  pSncpys = (fn_strncpy_s)gpa("ucrtbase.dll", "strncpy_s");
+        fn_strtol     pStrtol = (fn_strtol)gpa("ucrtbase.dll", "strtol");
+        fn_wcstol     pWcstol = (fn_wcstol)gpa("ucrtbase.dll", "wcstol");
+        fn_strtod     pStrtod = (fn_strtod)gpa("ucrtbase.dll", "strtod");
+        fn_waccess_s  pWacc   = (fn_waccess_s)gpa("ucrtbase.dll", "_waccess_s");
+        fn_wstat64    pWstat  = (fn_wstat64)gpa("ucrtbase.dll", "_wstat64");
+        fn_mkdir      pMkdir  = (fn_mkdir)gpa("ucrtbase.dll", "_mkdir");
+        fn_rmdir      pRmdir  = (fn_rmdir)gpa("ucrtbase.dll", "_rmdir");
+        fn_strerror_s pSterr  = (fn_strerror_s)gpa("ucrtbase.dll", "strerror_s");
+        fn_set_errno  pSetE   = (fn_set_errno)gpa("ucrtbase.dll", "_set_errno");
+        fn_get_errno  pGetE   = (fn_get_errno)gpa("ucrtbase.dll", "_get_errno");
+        fn_setlocale  pSetLoc = (fn_setlocale)gpa("ucrtbase.dll", "setlocale");
+        fn_dbl_pred   pIsnan  = (fn_dbl_pred)gpa("ucrtbase.dll", "_isnan");
+        fn_dbl_pred   pFinite = (fn_dbl_pred)gpa("ucrtbase.dll", "_finite");
+        fn_mktime64   pMktime = (fn_mktime64)gpa("ucrtbase.dll", "_mktime64");
+        fn_gmtime64_s pGmtime = (fn_gmtime64_s)gpa("ucrtbase.dll", "_gmtime64_s");
+
+        if (pWopen && pGetE && pSetE) {
+            PROBE_BEGIN("p6.crt.ucrt._wopen.not_found");
+                pSetE(0); int fd = pWopen(L"C:\\__no_such_tt_file_6__.dat", 0, 0);
+                int e = 0; pGetE(&e); _ret = (uint32_t)fd;
+                snprintf(_extra, sizeof _extra, "errno=%d", e);
+                if (fd >= 0 && pClose) pClose(fd);
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt._wopen.empty");
+                pSetE(0); int fd = pWopen(L"", 0, 0);
+                int e = 0; pGetE(&e); _ret = (uint32_t)fd;
+                snprintf(_extra, sizeof _extra, "errno=%d", e);
+                if (fd >= 0 && pClose) pClose(fd);
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt._wopen.null");
+                pSetE(0); int fd = pWopen(NULL, 0, 0);
+                int e = 0; pGetE(&e); _ret = (uint32_t)fd;
+                snprintf(_extra, sizeof _extra, "errno=%d", e);
+                if (fd >= 0 && pClose) pClose(fd);
+            PROBE_END();
+        }
+        if (pWfopen && pFclose) {
+            PROBE_BEGIN("p6.crt.ucrt._wfopen_s.not_found");
+                void *f = NULL; _ret = (uint32_t)pWfopen(&f, L"C:\\__no_such_tt_6__.dat", L"rb");
+                if (f) pFclose(f);
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt._wfopen_s.empty");
+                void *f = NULL; _ret = (uint32_t)pWfopen(&f, L"", L"rb");
+                if (f) pFclose(f);
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt._wfopen_s.bad_mode");
+                void *f = NULL; _ret = (uint32_t)pWfopen(&f, g_tmp_file, L"z");
+                if (f) pFclose(f);
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt._wfopen_s.null_out");
+                _ret = (uint32_t)pWfopen(NULL, g_tmp_file, L"rb");
+            PROBE_END();
+        }
+        if (pFopen && pFclose) {
+            PROBE_BEGIN("p6.crt.ucrt.fopen_s.null_out");
+                _ret = (uint32_t)pFopen(NULL, "C:\\__no_such_tt_6__.dat", "rb");
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt.fopen_s.null_name");
+                void *f = NULL; _ret = (uint32_t)pFopen(&f, NULL, "rb");
+                if (f) pFclose(f);
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt.fopen_s.not_found");
+                void *f = NULL; _ret = (uint32_t)pFopen(&f, "C:\\__no_such_tt_6__.dat", "rb");
+                if (f) pFclose(f);
+            PROBE_END();
+        }
+        if (pMcpys) {
+            char dst[4] = {0}, src[8] = "abcdefg";
+            PROBE_BEGIN("p6.crt.ucrt.memcpy_s.too_small");
+                _ret = (uint32_t)pMcpys(dst, 4, src, 6);
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt.memcpy_s.null_dst");
+                _ret = (uint32_t)pMcpys(NULL, 4, src, 4);
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt.memcpy_s.null_src");
+                _ret = (uint32_t)pMcpys(dst, 4, NULL, 4);
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt.memcpy_s.ok");
+                _ret = (uint32_t)pMcpys(dst, 4, src, 4);
+                snprintf(_extra, sizeof _extra, "eq=%d", memcmp(dst, "abcd", 4) == 0 ? 1 : 0);
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt.memcpy_s.zero_cnt");
+                _ret = (uint32_t)pMcpys(dst, 4, NULL, 0);
+            PROBE_END();
+        }
+        if (pScpys) {
+            char dst[4] = {0};
+            PROBE_BEGIN("p6.crt.ucrt.strcpy_s.too_small");
+                _ret = (uint32_t)pScpys(dst, 4, "abcdef");
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt.strcpy_s.null_dst");
+                _ret = (uint32_t)pScpys(NULL, 4, "ab");
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt.strcpy_s.null_src");
+                _ret = (uint32_t)pScpys(dst, 4, NULL);
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt.strcpy_s.ok");
+                _ret = (uint32_t)pScpys(dst, 4, "abc");
+                snprintf(_extra, sizeof _extra, "eq=%d", strcmp(dst, "abc") == 0 ? 1 : 0);
+            PROBE_END();
+        }
+        if (pWcpys) {
+            WCHAR dst[4] = {0};
+            PROBE_BEGIN("p6.crt.ucrt.wcscpy_s.too_small");
+                _ret = (uint32_t)pWcpys(dst, 4, L"abcdef");
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt.wcscpy_s.null_dst");
+                _ret = (uint32_t)pWcpys(NULL, 4, L"ab");
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt.wcscpy_s.ok");
+                _ret = (uint32_t)pWcpys(dst, 4, L"abc");
+                snprintf(_extra, sizeof _extra, "eq=%d", wcscmp(dst, L"abc") == 0 ? 1 : 0);
+            PROBE_END();
+        }
+        if (pSncpys) {
+            char dst[4] = {0};
+            PROBE_BEGIN("p6.crt.ucrt.strncpy_s.too_small");
+                _ret = (uint32_t)pSncpys(dst, 4, "abcdef", 5);
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt.strncpy_s.ok");
+                _ret = (uint32_t)pSncpys(dst, 4, "abcdef", 3);
+                snprintf(_extra, sizeof _extra, "eq=%d", strcmp(dst, "abc") == 0 ? 1 : 0);
+            PROBE_END();
+        }
+        if (pStrtol && pGetE && pSetE) {
+            PROBE_BEGIN("p6.crt.ucrt.strtol.overflow");
+                pSetE(0); char *ep = NULL; long v = pStrtol("99999999999999999999", &ep, 10);
+                int e = 0; pGetE(&e); _ret = (uint32_t)v;
+                snprintf(_extra, sizeof _extra, "errno=%d", e);
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt.strtol.bad_base");
+                pSetE(0); char *ep = NULL; long v = pStrtol("123", &ep, 99);
+                int e = 0; pGetE(&e); _ret = (uint32_t)v;
+                snprintf(_extra, sizeof _extra, "errno=%d", e);
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt.strtol.hex_ok");
+                pSetE(0); char *ep = NULL; long v = pStrtol("0x1aF", &ep, 0);
+                int e = 0; pGetE(&e); _ret = (uint32_t)v;
+                snprintf(_extra, sizeof _extra, "errno=%d", e);
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt.strtol.oct_ok");
+                pSetE(0); char *ep = NULL; long v = pStrtol("0755", &ep, 0);
+                int e = 0; pGetE(&e); _ret = (uint32_t)v;
+                snprintf(_extra, sizeof _extra, "errno=%d", e);
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt.strtol.trailing");
+                pSetE(0); char *ep = NULL; long v = pStrtol("42xyz", &ep, 10);
+                int e = 0; pGetE(&e); _ret = (uint32_t)v;
+                snprintf(_extra, sizeof _extra, "errno=%d ch=%c", e, ep ? *ep : '?');
+            PROBE_END();
+        }
+        if (pWcstol && pGetE && pSetE) {
+            PROBE_BEGIN("p6.crt.ucrt.wcstol.overflow");
+                pSetE(0); WCHAR *ep = NULL; long v = pWcstol(L"99999999999999999999", &ep, 10);
+                int e = 0; pGetE(&e); _ret = (uint32_t)v;
+                snprintf(_extra, sizeof _extra, "errno=%d", e);
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt.wcstol.bad_base");
+                pSetE(0); WCHAR *ep = NULL; long v = pWcstol(L"123", &ep, 1);
+                int e = 0; pGetE(&e); _ret = (uint32_t)v;
+                snprintf(_extra, sizeof _extra, "errno=%d", e);
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt.wcstol.hex_ok");
+                pSetE(0); WCHAR *ep = NULL; long v = pWcstol(L"0x2b", &ep, 0);
+                int e = 0; pGetE(&e); _ret = (uint32_t)v;
+                snprintf(_extra, sizeof _extra, "errno=%d", e);
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt.wcstol.neg_dec");
+                pSetE(0); WCHAR *ep = NULL; long v = pWcstol(L"-17", &ep, 10);
+                int e = 0; pGetE(&e); _ret = (uint32_t)v;
+                snprintf(_extra, sizeof _extra, "errno=%d", e);
+            PROBE_END();
+        }
+        if (pStrtod && pGetE && pSetE) {
+            PROBE_BEGIN("p6.crt.ucrt.strtod.overflow");
+                pSetE(0); char *ep = NULL; double v = pStrtod("1e9999", &ep);
+                int e = 0; pGetE(&e); _ret = (v > 1e300) ? 1u : 0u;
+                snprintf(_extra, sizeof _extra, "errno=%d", e);
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt.strtod.ok");
+                pSetE(0); char *ep = NULL; double v = pStrtod("3.25", &ep);
+                int e = 0; pGetE(&e); _ret = (v == 3.25) ? 1u : 0u;
+                snprintf(_extra, sizeof _extra, "errno=%d", e);
+            PROBE_END();
+        }
+        if (pWacc) {
+            PROBE_BEGIN("p6.crt.ucrt._waccess_s.not_found");
+                _ret = (uint32_t)pWacc(L"C:\\__no_such_tt_acc_6__", 0);
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt._waccess_s.bad_mode");
+                _ret = (uint32_t)pWacc(g_tmp_file, 0xFF);
+            PROBE_END();
+        }
+        if (pWstat && pGetE && pSetE) {
+            PROBE_BEGIN("p6.crt.ucrt._wstat64.not_found");
+                BYTE st[128]; memset(st, 0, sizeof st); pSetE(0);
+                _ret = (uint32_t)pWstat(L"C:\\__no_such_tt_stat_6__", st);
+                int e = 0; pGetE(&e); snprintf(_extra, sizeof _extra, "errno=%d", e);
+            PROBE_END();
+        }
+        if (pMkdir && pGetE && pSetE) {
+            PROBE_BEGIN("p6.crt.ucrt._mkdir.empty");
+                pSetE(0); _ret = (uint32_t)pMkdir("");
+                int e = 0; pGetE(&e); snprintf(_extra, sizeof _extra, "errno=%d", e);
+            PROBE_END();
+        }
+        if (pRmdir && pGetE && pSetE) {
+            PROBE_BEGIN("p6.crt.ucrt._rmdir.missing");
+                pSetE(0); _ret = (uint32_t)pRmdir("C:\\__no_such_tt_dir_6__");
+                int e = 0; pGetE(&e); snprintf(_extra, sizeof _extra, "errno=%d", e);
+            PROBE_END();
+        }
+        if (pSterr) {
+            PROBE_BEGIN("p6.crt.ucrt.strerror_s.small_buf");
+                char b[2] = {0}; _ret = (uint32_t)pSterr(b, 2, 2 /*ENOENT*/);
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt.strerror_s.ok");
+                char b[64] = {0}; _ret = (uint32_t)pSterr(b, sizeof b, 2);
+                snprintf(_extra, sizeof _extra, "nonempty=%d", b[0] != 0 ? 1 : 0);
+            PROBE_END();
+        }
+        if (pSetE && pGetE) {
+            PROBE_BEGIN("p6.crt.ucrt.errno.roundtrip");
+                pSetE(22); int e = 0; _ret = (uint32_t)pGetE(&e);
+                snprintf(_extra, sizeof _extra, "e=%d", e);
+                pSetE(0);
+            PROBE_END();
+        }
+        if (pSetLoc) {
+            PROBE_BEGIN("p6.crt.ucrt.setlocale.bad");
+                char *r = pSetLoc(0, "__no_such_locale_tt__"); _ret = r != NULL ? 1u : 0u;
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt.setlocale.c");
+                char *r = pSetLoc(0, "C"); _ret = (r && strcmp(r, "C") == 0) ? 1u : 0u;
+            PROBE_END();
+        }
+        if (pIsnan && pFinite) {
+            union { uint64_t u; double d; } u_nan = { 0x7FF8000000000000ULL };
+            union { uint64_t u; double d; } u_inf = { 0x7FF0000000000000ULL };
+            PROBE_BEGIN("p6.crt.ucrt._isnan.nan");
+                _ret = pIsnan(u_nan.d) != 0 ? 1u : 0u;
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt._isnan.inf");
+                _ret = pIsnan(u_inf.d) != 0 ? 1u : 0u;
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt._finite.inf");
+                _ret = pFinite(u_inf.d) != 0 ? 1u : 0u;
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt._finite.normal");
+                _ret = pFinite(1.5) != 0 ? 1u : 0u;
+            PROBE_END();
+        }
+        if (pMktime) {
+            int tm_bad[9] = { 0, 0, 0, 1, 0, 10, 0, 0, 0 }; /* year 1910 -> before 1970 */
+            PROBE_BEGIN("p6.crt.ucrt._mktime64.before_1970");
+                int64_t t = pMktime(tm_bad); _ret = (t == -1) ? 0xFFFFFFFFu : 0u;
+            PROBE_END();
+        }
+        if (pGmtime) {
+            int tm_out[9] = {0};
+            PROBE_BEGIN("p6.crt.ucrt._gmtime64_s.negative");
+                int64_t t = -1; _ret = (uint32_t)pGmtime(tm_out, &t);
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt._gmtime64_s.epoch_0");
+                int64_t t = 0; _ret = (uint32_t)pGmtime(tm_out, &t);
+                snprintf(_extra, sizeof _extra, "yr=%d m=%d d=%d", tm_out[5], tm_out[4], tm_out[3]);
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.ucrt._gmtime64_s.null_out");
+                int64_t t = 0; _ret = (uint32_t)pGmtime(NULL, &t);
+            PROBE_END();
+        }
+        if (pSetIph) pSetIph(prev_iph);
+
+        /* msvcrt.dll */
+        typedef int (__cdecl *fn_vsnprintf)(char *, size_t, const char *, va_list);
+        typedef int (__cdecl *fn_snprintf)(char *, size_t, const char *, ...);
+        typedef int (__cdecl *fn_snwprintf)(WCHAR *, size_t, const WCHAR *, ...);
+        typedef int (__cdecl *fn_swprintf_old)(WCHAR *, const WCHAR *, ...);
+
+        fn_vsnprintf   pVsn   = (fn_vsnprintf)gpa("msvcrt.dll", "_vsnprintf");
+        fn_snprintf    pSn    = (fn_snprintf)gpa("msvcrt.dll", "_snprintf");
+        fn_snwprintf   pSnw   = (fn_snwprintf)gpa("msvcrt.dll", "_snwprintf");
+        fn_swprintf_old pSwp  = (fn_swprintf_old)gpa("msvcrt.dll", "swprintf");
+
+        if (pVsn) {
+            PROBE_BEGIN("p6.crt.msvcrt._vsnprintf.trunc");
+                char b[4] = {0}; _ret = (uint32_t)p6_call_vsnprintf(pVsn, b, 4, "%s", "abcdef");
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.msvcrt._vsnprintf.ok");
+                char b[16] = {0}; _ret = (uint32_t)p6_call_vsnprintf(pVsn, b, 16, "%d", 42);
+                snprintf(_extra, sizeof _extra, "eq=%d", strcmp(b, "42") == 0 ? 1 : 0);
+            PROBE_END();
+        }
+        if (pSn) {
+            PROBE_BEGIN("p6.crt.msvcrt._snprintf.trunc");
+                char b[4] = {0}; _ret = (uint32_t)pSn(b, 4, "%s", "abcdef");
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.msvcrt._snprintf.ok");
+                char b[16] = {0}; _ret = (uint32_t)pSn(b, 16, "%x", 0xab);
+                snprintf(_extra, sizeof _extra, "eq=%d", strcmp(b, "ab") == 0 ? 1 : 0);
+            PROBE_END();
+        }
+        if (pSnw) {
+            PROBE_BEGIN("p6.crt.msvcrt._snwprintf.trunc");
+                WCHAR b[4] = {0}; _ret = (uint32_t)pSnw(b, 4, L"%ls", L"abcdef");
+            PROBE_END();
+            PROBE_BEGIN("p6.crt.msvcrt._snwprintf.ok");
+                WCHAR b[16] = {0}; _ret = (uint32_t)pSnw(b, 16, L"%d", 7);
+                snprintf(_extra, sizeof _extra, "eq=%d", wcscmp(b, L"7") == 0 ? 1 : 0);
+            PROBE_END();
+        }
+        if (pSwp) {
+            PROBE_BEGIN("p6.crt.msvcrt.swprintf.ok");
+                WCHAR b[16] = {0}; _ret = (uint32_t)pSwp(b, L"%ls", L"hi");
+                snprintf(_extra, sizeof _extra, "eq=%d", wcscmp(b, L"hi") == 0 ? 1 : 0);
+            PROBE_END();
+        }
+
+        /* vcruntime140.dll */
+        {
+            typedef struct { void *undecorated; char decorated[16]; } P6_TI_DATA;
+            typedef int    (__cdecl *fn_ti_cmp)(const P6_TI_DATA *, const P6_TI_DATA *);
+            typedef void * (__cdecl *fn_memchr)(const void *, int, size_t);
+            typedef int    (__cdecl *fn_memcmp)(const void *, const void *, size_t);
+            typedef char * (__cdecl *fn_strstr)(const char *, const char *);
+
+            void *pEh = gpa("vcruntime140.dll",
+#ifdef _WIN64
+                            "__C_specific_handler"
+#else
+                            "_except_handler4_common"
+#endif
+                            );
+            fn_ti_cmp pTiCmp = (fn_ti_cmp)gpa("vcruntime140.dll", "__std_type_info_compare");
+            fn_memchr pMchr  = (fn_memchr)gpa("vcruntime140.dll", "memchr");
+            fn_memcmp pMcmp  = (fn_memcmp)gpa("vcruntime140.dll", "memcmp");
+            fn_strstr pSstr  = (fn_strstr)gpa("vcruntime140.dll", "strstr");
+
+            PROBE_BEGIN("p6.crt.vcruntime.eh_export");
+                _ret = pEh != NULL ? 1u : 0u;
+            PROBE_END();
+            if (pTiCmp) {
+                P6_TI_DATA t1 = { NULL, ".H" }, t2 = { NULL, ".H" }, t3 = { NULL, ".N" };
+                PROBE_BEGIN("p6.crt.vcruntime.ti_compare.eq");
+                    _ret = (uint32_t)pTiCmp(&t1, &t2);
+                PROBE_END();
+                PROBE_BEGIN("p6.crt.vcruntime.ti_compare.ne");
+                    int r = pTiCmp(&t1, &t3); _ret = (uint32_t)(r < 0 ? -1 : (r > 0 ? 1 : 0));
+                PROBE_END();
+            }
+            if (pMchr) {
+                static const char s[] = "abc\0def";
+                PROBE_BEGIN("p6.crt.vcruntime.memchr.past_nul");
+                    void *p = pMchr(s, 'd', 7); _ret = p ? (uint32_t)((const char *)p - s) : 0xFFFFFFFFu;
+                PROBE_END();
+                PROBE_BEGIN("p6.crt.vcruntime.memchr.zero_len");
+                    _ret = pMchr(s, 'a', 0) != NULL ? 1u : 0u;
+                PROBE_END();
+            }
+            if (pMcmp) {
+                PROBE_BEGIN("p6.crt.vcruntime.memcmp.unsigned");
+                    static const BYTE a[2] = { 0x01, 0x80 }, b[2] = { 0x01, 0x7F };
+                    int r = pMcmp(a, b, 2); _ret = (uint32_t)(r > 0 ? 1 : (r < 0 ? -1 : 0));
+                PROBE_END();
+            }
+            if (pSstr) {
+                PROBE_BEGIN("p6.crt.vcruntime.strstr.empty_needle");
+                    const char *h = "abc"; char *p = pSstr(h, "");
+                    _ret = (p == h) ? 1u : 0u;
+                PROBE_END();
+                PROBE_BEGIN("p6.crt.vcruntime.strstr.miss");
+                    _ret = pSstr("abcdef", "xyz") != NULL ? 1u : 0u;
+                PROBE_END();
+            }
+        }
+    }
+
+    /* ---------------------------------------------------------------------
+     * 2. OLE / COM / Scripting / XML / WinRT: ole32, oleaut32, msxml6, vbscript, combase
+     * --------------------------------------------------------------------- */
+    {
+        /* ole32.dll: Storage / Moniker / BindCtx / Marshal */
+        typedef HRESULT (WINAPI *fn_StgCreateDocfile)(LPCWSTR, DWORD, DWORD, void **);
+        typedef HRESULT (WINAPI *fn_StgOpenStorage)(LPCWSTR, void *, DWORD, void *, DWORD, void **);
+        typedef HRESULT (WINAPI *fn_CreateFileMoniker)(LPCWSTR, void **);
+        typedef HRESULT (WINAPI *fn_CreateItemMoniker)(LPCWSTR, LPCWSTR, void **);
+        typedef HRESULT (WINAPI *fn_CreateBindCtx)(DWORD, void **);
+        typedef HRESULT (WINAPI *fn_CoMarshalIT)(const GUID *, void *, void **);
+
+        fn_StgCreateDocfile pStgCrt = (fn_StgCreateDocfile)gpa("ole32.dll", "StgCreateDocfile");
+        fn_StgOpenStorage   pStgOpn = (fn_StgOpenStorage)gpa("ole32.dll", "StgOpenStorage");
+        fn_CreateFileMoniker pCfm   = (fn_CreateFileMoniker)gpa("ole32.dll", "CreateFileMoniker");
+        fn_CreateItemMoniker pCim   = (fn_CreateItemMoniker)gpa("ole32.dll", "CreateItemMoniker");
+        fn_CreateBindCtx     pCbc   = (fn_CreateBindCtx)gpa("ole32.dll", "CreateBindCtx");
+        fn_CoMarshalIT       pCmit  = (fn_CoMarshalIT)gpa("ole32.dll", "CoMarshalInterThreadInterfaceInStream");
+
+        WCHAR stg_path[MAX_PATH];
+        swprintf(stg_path, MAX_PATH, L"%ls\\tt_oracle_stg_%lu.stg", g_tmp_dir, (unsigned long)GetCurrentProcessId());
+        DeleteFileW(stg_path);
+
+        if (pStgCrt) {
+            PROBE_BEGIN("p6.com.ole32.StgCreateDocfile.null_out");
+                _ret = (uint32_t)pStgCrt(stg_path, 0x00001012u /*CREATE|READWRITE|SHARE_EXCLUSIVE*/, 0, NULL);
+            PROBE_END();
+            PROBE_BEGIN("p6.com.ole32.StgCreateDocfile.bad_flag");
+                void *s = NULL; _ret = (uint32_t)pStgCrt(stg_path, 0xFFFFFFFFu, 0, &s); P6_REL(s);
+            PROBE_END();
+            PROBE_BEGIN("p6.com.ole32.StgCreateDocfile.null_name_del");
+                void *s = NULL; _ret = (uint32_t)pStgCrt(NULL, 0x04001012u /*DELONREL|CREATE|RW|EXCL*/, 0, &s); P6_REL(s);
+            PROBE_END();
+            void * volatile stg = NULL;
+            PROBE_BEGIN("p6.com.ole32.StgCreateDocfile.valid");
+                void *s = NULL; _ret = (uint32_t)pStgCrt(stg_path, 0x00001012u, 0, &s); stg = s;
+            PROBE_END();
+            if (stg) {
+                /* IStorage vtbl: [3]=CreateStream [4]=OpenStream [12]=DestroyElement [17]=Stat */
+                typedef HRESULT (WINAPI *fn_CrtStm)(void *, LPCWSTR, DWORD, DWORD, DWORD, void **);
+                typedef HRESULT (WINAPI *fn_OpnStm)(void *, LPCWSTR, void *, DWORD, DWORD, void **);
+                typedef HRESULT (WINAPI *fn_DelEl)(void *, LPCWSTR);
+                typedef HRESULT (WINAPI *fn_StgStat)(void *, void *, DWORD);
+                PROBE_BEGIN("p6.com.ole32.IStorage.CreateStream.valid");
+                    void *stm = NULL; _ret = (uint32_t)((fn_CrtStm)P6_VTBL(stg)[3])(stg, L"S1", 0x1012u, 0, 0, &stm); P6_REL(stm);
+                PROBE_END();
+                PROBE_BEGIN("p6.com.ole32.IStorage.CreateStream.bad_flag");
+                    void *stm = NULL; _ret = (uint32_t)((fn_CrtStm)P6_VTBL(stg)[3])(stg, L"S2", 0xFFFFFFFFu, 0, 0, &stm); P6_REL(stm);
+                PROBE_END();
+                PROBE_BEGIN("p6.com.ole32.IStorage.OpenStream.missing");
+                    void *stm = NULL; _ret = (uint32_t)((fn_OpnStm)P6_VTBL(stg)[4])(stg, L"NoSuch", NULL, 0x10u, 0, &stm); P6_REL(stm);
+                PROBE_END();
+                PROBE_BEGIN("p6.com.ole32.IStorage.DestroyElement.missing");
+                    _ret = (uint32_t)((fn_DelEl)P6_VTBL(stg)[12])(stg, L"NoSuch");
+                PROBE_END();
+                PROBE_BEGIN("p6.com.ole32.IStorage.Stat.noname");
+                    BYTE stbuf[96]; memset(stbuf, 0, sizeof stbuf);
+                    _ret = (uint32_t)((fn_StgStat)P6_VTBL(stg)[17])(stg, stbuf, 1 /*STATFLAG_NONAME*/);
+                PROBE_END();
+                void *s = stg; P6_REL(s); stg = NULL;
+            }
+            DeleteFileW(stg_path);
+        }
+        if (pStgOpn) {
+            PROBE_BEGIN("p6.com.ole32.StgOpenStorage.missing");
+                void *s = NULL; _ret = (uint32_t)pStgOpn(L"C:\\__no_such_tt_6__.stg", NULL, 0x10u, NULL, 0, &s); P6_REL(s);
+            PROBE_END();
+            PROBE_BEGIN("p6.com.ole32.StgOpenStorage.bad_flag");
+                void *s = NULL; _ret = (uint32_t)pStgOpn(L"C:\\__no_such_tt_6__.stg", NULL, 0xFFFFFFFFu, NULL, 0, &s); P6_REL(s);
+            PROBE_END();
+        }
+        void * volatile bc = NULL;
+        if (pCbc) {
+            PROBE_BEGIN("p6.com.ole32.CreateBindCtx.bad_rsvd");
+                void *b = NULL; _ret = (uint32_t)pCbc(1, &b); P6_REL(b);
+            PROBE_END();
+            PROBE_BEGIN("p6.com.ole32.CreateBindCtx.null_out");
+                _ret = (uint32_t)pCbc(0, NULL);
+            PROBE_END();
+            PROBE_BEGIN("p6.com.ole32.CreateBindCtx.valid");
+                void *b = NULL; _ret = (uint32_t)pCbc(0, &b); bc = b;
+            PROBE_END();
+        }
+        if (pCfm) {
+            PROBE_BEGIN("p6.com.ole32.CreateFileMoniker.empty");
+                void *m = NULL; _ret = (uint32_t)pCfm(L"", &m); P6_REL(m);
+            PROBE_END();
+            void * volatile mk = NULL;
+            PROBE_BEGIN("p6.com.ole32.CreateFileMoniker.valid");
+                void *m = NULL; _ret = (uint32_t)pCfm(L"C:\\tt_moniker_test.txt", &m); mk = m;
+            PROBE_END();
+            if (mk && bc) {
+                /* IMoniker vtbl: [20]=GetDisplayName */
+                typedef HRESULT (WINAPI *fn_GetDisp)(void *, void *, void *, LPWSTR *);
+                PROBE_BEGIN("p6.com.ole32.IMoniker.GetDisplayName");
+                    LPWSTR dn = NULL;
+                    _ret = (uint32_t)((fn_GetDisp)P6_VTBL(mk)[20])(mk, bc, NULL, &dn);
+                    snprintf(_extra, sizeof _extra, "eq=%d", (dn && wcscmp(dn, L"C:\\tt_moniker_test.txt") == 0) ? 1 : 0);
+                    if (dn && pCoFree) pCoFree(dn);
+                PROBE_END();
+            }
+            if (mk) { void *m = mk; P6_REL(m); mk = NULL; }
+        }
+        if (pCim) {
+            PROBE_BEGIN("p6.com.ole32.CreateItemMoniker.null_out");
+                _ret = (uint32_t)pCim(L"!", L"item", NULL);
+            PROBE_END();
+            PROBE_BEGIN("p6.com.ole32.CreateItemMoniker.null_delim");
+                void *m = NULL; _ret = (uint32_t)pCim(NULL, L"item", &m); P6_REL(m);
+            PROBE_END();
+            PROBE_BEGIN("p6.com.ole32.CreateItemMoniker.valid");
+                void *m = NULL; _ret = (uint32_t)pCim(L"!", L"item", &m); P6_REL(m);
+            PROBE_END();
+        }
+        if (pCmit) {
+            static const GUID k_iunk = { 0, 0, 0, {0xc0,0,0,0,0,0,0,0x46} };
+            PROBE_BEGIN("p6.com.ole32.CoMarshalIT.null_unk");
+                void *s = NULL; _ret = (uint32_t)pCmit(&k_iunk, NULL, &s); P6_REL(s);
+            PROBE_END();
+            PROBE_BEGIN("p6.com.ole32.CoMarshalIT.null_out");
+                _ret = (uint32_t)pCmit(&k_iunk, bc, NULL);
+            PROBE_END();
+        }
+        if (bc) { void *b = bc; P6_REL(b); bc = NULL; }
+
+        /* oleaut32.dll: DECIMAL, CY, VariantTime, TypeLib, SysAllocStringByteLen */
+        typedef struct { USHORT wReserved; BYTE scale; BYTE sign; ULONG Hi32; ULONG Lo32; ULONG Mid32; } P6_DECIMAL;
+        typedef HRESULT (WINAPI *fn_VarDecFromI4)(LONG, P6_DECIMAL *);
+        typedef HRESULT (WINAPI *fn_VarDecBin)(P6_DECIMAL *, P6_DECIMAL *, P6_DECIMAL *);
+        typedef HRESULT (WINAPI *fn_VarCyFromR8)(double, LONGLONG *);
+        typedef INT     (WINAPI *fn_StToVt)(SYSTEMTIME *, double *);
+        typedef INT     (WINAPI *fn_VtToSt)(double, SYSTEMTIME *);
+        typedef HRESULT (WINAPI *fn_LoadTypeLib)(LPCWSTR, void **);
+        typedef HRESULT (WINAPI *fn_CreateDispTI)(void *, LCID, void **);
+        typedef WCHAR * (WINAPI *fn_SysAllocByteLen)(LPCSTR, UINT);
+        typedef UINT    (WINAPI *fn_SysStrByteLen)(WCHAR *);
+
+        fn_VarDecFromI4   pDecI4  = (fn_VarDecFromI4)gpa("oleaut32.dll", "VarDecFromI4");
+        fn_VarDecBin      pDecAdd = (fn_VarDecBin)gpa("oleaut32.dll", "VarDecAdd");
+        fn_VarDecBin      pDecDiv = (fn_VarDecBin)gpa("oleaut32.dll", "VarDecDiv");
+        fn_VarCyFromR8    pCyR8   = (fn_VarCyFromR8)gpa("oleaut32.dll", "VarCyFromR8");
+        fn_StToVt         pStVt   = (fn_StToVt)gpa("oleaut32.dll", "SystemTimeToVariantTime");
+        fn_VtToSt         pVtSt   = (fn_VtToSt)gpa("oleaut32.dll", "VariantTimeToSystemTime");
+        fn_LoadTypeLib    pLtl    = (fn_LoadTypeLib)gpa("oleaut32.dll", "LoadTypeLib");
+        fn_CreateDispTI   pCdti   = (fn_CreateDispTI)gpa("oleaut32.dll", "CreateDispTypeInfo");
+        fn_SysAllocByteLen pSabl  = (fn_SysAllocByteLen)gpa("oleaut32.dll", "SysAllocStringByteLen");
+        fn_SysStrByteLen  pSsbl   = (fn_SysStrByteLen)gpa("oleaut32.dll", "SysStringByteLen");
+
+        if (pDecI4 && pDecAdd && pDecDiv) {
+            P6_DECIMAL d10, d2, d0, dr;
+            memset(&d10, 0, sizeof d10); memset(&d2, 0, sizeof d2);
+            memset(&d0, 0, sizeof d0);  memset(&dr, 0, sizeof dr);
+            PROBE_BEGIN("p6.com.oleaut32.VarDecFromI4.ok");
+                _ret = (uint32_t)pDecI4(10, &d10);
+                pDecI4(2, &d2); pDecI4(0, &d0);
+                snprintf(_extra, sizeof _extra, "lo=%lu", (unsigned long)d10.Lo32);
+            PROBE_END();
+            PROBE_BEGIN("p6.com.oleaut32.VarDecAdd.ok");
+                _ret = (uint32_t)pDecAdd(&d10, &d2, &dr);
+                snprintf(_extra, sizeof _extra, "lo=%lu", (unsigned long)dr.Lo32);
+            PROBE_END();
+            PROBE_BEGIN("p6.com.oleaut32.VarDecDiv.ok");
+                _ret = (uint32_t)pDecDiv(&d10, &d2, &dr);
+                snprintf(_extra, sizeof _extra, "lo=%lu", (unsigned long)dr.Lo32);
+            PROBE_END();
+            PROBE_BEGIN("p6.com.oleaut32.VarDecDiv.div_zero");
+                _ret = (uint32_t)pDecDiv(&d10, &d0, &dr);
+            PROBE_END();
+        }
+        if (pCyR8) {
+            PROBE_BEGIN("p6.com.oleaut32.VarCyFromR8.overflow");
+                LONGLONG cy = 0; _ret = (uint32_t)pCyR8(1e20, &cy);
+            PROBE_END();
+            PROBE_BEGIN("p6.com.oleaut32.VarCyFromR8.ok");
+                LONGLONG cy = 0; _ret = (uint32_t)pCyR8(12.34, &cy);
+                snprintf(_extra, sizeof _extra, "cy=%lld", (long long)cy);
+            PROBE_END();
+        }
+        if (pStVt && pVtSt) {
+            SYSTEMTIME st_bad; memset(&st_bad, 0, sizeof st_bad);
+            st_bad.wYear = 2020; st_bad.wMonth = 13; st_bad.wDay = 40;
+            SYSTEMTIME st_ok; memset(&st_ok, 0, sizeof st_ok);
+            st_ok.wYear = 2000; st_ok.wMonth = 1; st_ok.wDay = 1;
+            PROBE_BEGIN("p6.com.oleaut32.SysTimeToVarTime.invalid");
+                double vt = 0; _ret = (uint32_t)pStVt(&st_bad, &vt);
+            PROBE_END();
+            PROBE_BEGIN("p6.com.oleaut32.SysTimeToVarTime.valid");
+                double vt = 0; _ret = (uint32_t)pStVt(&st_ok, &vt);
+                snprintf(_extra, sizeof _extra, "day=%d", (int)vt);
+            PROBE_END();
+            PROBE_BEGIN("p6.com.oleaut32.VarTimeToSysTime.invalid");
+                SYSTEMTIME o; memset(&o, 0, sizeof o); _ret = (uint32_t)pVtSt(99999999.0, &o);
+            PROBE_END();
+            PROBE_BEGIN("p6.com.oleaut32.VarTimeToSysTime.valid");
+                SYSTEMTIME o; memset(&o, 0, sizeof o); _ret = (uint32_t)pVtSt(36526.0, &o);
+                snprintf(_extra, sizeof _extra, "y=%u m=%u d=%u", (unsigned)o.wYear, (unsigned)o.wMonth, (unsigned)o.wDay);
+            PROBE_END();
+        }
+        if (pLtl) {
+            PROBE_BEGIN("p6.com.oleaut32.LoadTypeLib.not_found");
+                void *tl = NULL; _ret = (uint32_t)pLtl(L"C:\\__no_such_tt_6__.tlb", &tl); P6_REL(tl);
+            PROBE_END();
+            PROBE_BEGIN("p6.com.oleaut32.LoadTypeLib.null");
+                void *tl = NULL; _ret = (uint32_t)pLtl(NULL, &tl); P6_REL(tl);
+            PROBE_END();
+        }
+        if (pCdti) {
+            PROBE_BEGIN("p6.com.oleaut32.CreateDispTypeInfo.null_idata");
+                void *ti = NULL; _ret = (uint32_t)pCdti(NULL, 0, &ti); P6_REL(ti);
+            PROBE_END();
+            PROBE_BEGIN("p6.com.oleaut32.CreateDispTypeInfo.null_out");
+                _ret = (uint32_t)pCdti(NULL, 0, NULL);
+            PROBE_END();
+        }
+        if (pSabl && pSsbl && pSysFree) {
+            PROBE_BEGIN("p6.com.oleaut32.SysAllocStringByteLen.odd_5");
+                WCHAR *b = pSabl("abcde", 5);
+                _ret = b ? pSsbl(b) : 0xFFFFFFFFu;
+                if (b) pSysFree(b);
+            PROBE_END();
+            PROBE_BEGIN("p6.com.oleaut32.SysStringByteLen.null");
+                _ret = pSsbl(NULL);
+            PROBE_END();
+        }
+
+        /* msxml6: CLSID_DOMDocument60 + IID_IXMLDOMDocument2 */
+        if (pCoCI && pSysAlloc && pSysFree) {
+            static const GUID k_clsid_dom60 = { 0x88d96a05, 0xf192, 0x11d4, {0xa6,0x5f,0x00,0x40,0x96,0x32,0x51,0xe5} };
+            static const GUID k_iid_dom2    = { 0x2933bf95, 0x7b36, 0x11d2, {0xb2,0x0e,0x00,0xc0,0x4f,0x98,0x3e,0x60} };
+            void * volatile doc = NULL;
+            PROBE_BEGIN("p6.com.msxml6.CoCreate.DOMDocument60");
+                void *d = NULL; _ret = (uint32_t)pCoCI(&k_clsid_dom60, NULL, 1 /*INPROC*/, &k_iid_dom2, &d); doc = d;
+            PROBE_END();
+            if (doc) {
+                /* IXMLDOMDocument2 vtbl: [37]=selectSingleNode [65]=loadXML */
+                typedef HRESULT (WINAPI *fn_LoadXml)(void *, WCHAR *, SHORT *);
+                typedef HRESULT (WINAPI *fn_SelNode)(void *, WCHAR *, void **);
+                WCHAR *xml_bad = pSysAlloc(L"<a");
+                WCHAR *xml_ok  = pSysAlloc(L"<a x=\"1\"/>");
+                WCHAR *q_hit   = pSysAlloc(L"//a");
+                WCHAR *q_miss  = pSysAlloc(L"//nope");
+                PROBE_BEGIN("p6.com.msxml6.loadXML.malformed");
+                    SHORT ok = -1; _ret = (uint32_t)((fn_LoadXml)P6_VTBL(doc)[65])(doc, xml_bad, &ok);
+                    snprintf(_extra, sizeof _extra, "ok=%d", (int)ok);
+                PROBE_END();
+                PROBE_BEGIN("p6.com.msxml6.loadXML.valid");
+                    SHORT ok = 0; _ret = (uint32_t)((fn_LoadXml)P6_VTBL(doc)[65])(doc, xml_ok, &ok);
+                    snprintf(_extra, sizeof _extra, "ok=%d", (int)ok);
+                PROBE_END();
+                PROBE_BEGIN("p6.com.msxml6.selectSingleNode.hit");
+                    void *n = NULL; _ret = (uint32_t)((fn_SelNode)P6_VTBL(doc)[37])(doc, q_hit, &n);
+                    snprintf(_extra, sizeof _extra, "nonnull=%d", n != NULL ? 1 : 0);
+                    P6_REL(n);
+                PROBE_END();
+                PROBE_BEGIN("p6.com.msxml6.selectSingleNode.miss");
+                    void *n = NULL; _ret = (uint32_t)((fn_SelNode)P6_VTBL(doc)[37])(doc, q_miss, &n);
+                    snprintf(_extra, sizeof _extra, "nonnull=%d", n != NULL ? 1 : 0);
+                    P6_REL(n);
+                PROBE_END();
+                if (xml_bad) pSysFree(xml_bad);
+                if (xml_ok)  pSysFree(xml_ok);
+                if (q_hit)   pSysFree(q_hit);
+                if (q_miss)  pSysFree(q_miss);
+                void *d = doc; P6_REL(d); doc = NULL;
+            }
+        }
+
+        /* vbscript: CLSID_VBScript + IID_IActiveScript */
+        if (pCoCI) {
+            static const GUID k_clsid_vbs = { 0xb54f3741, 0x5b07, 0x11cf, {0xa4,0xb0,0x00,0xaa,0x00,0x4a,0x55,0xe8} };
+            static const GUID k_iid_as    = { 0xbb1a2ae1, 0xa4f9, 0x11cf, {0x8f,0x20,0x00,0x80,0x5f,0x2c,0xd0,0x64} };
+            void * volatile scr = NULL;
+            PROBE_BEGIN("p6.com.vbscript.CoCreate.VBScript");
+                void *s = NULL; _ret = (uint32_t)pCoCI(&k_clsid_vbs, NULL, 1, &k_iid_as, &s); scr = s;
+            PROBE_END();
+            if (scr) {
+                /* IActiveScript vtbl: [5]=SetScriptState [6]=GetScriptState [7]=Close */
+                typedef HRESULT (WINAPI *fn_SetSS)(void *, DWORD);
+                typedef HRESULT (WINAPI *fn_GetSS)(void *, DWORD *);
+                typedef HRESULT (WINAPI *fn_Close)(void *);
+                PROBE_BEGIN("p6.com.vbscript.GetScriptState.init");
+                    DWORD st = 99; _ret = (uint32_t)((fn_GetSS)P6_VTBL(scr)[6])(scr, &st);
+                    snprintf(_extra, sizeof _extra, "st=%lu", (unsigned long)st);
+                PROBE_END();
+                PROBE_BEGIN("p6.com.vbscript.SetScriptState.no_site");
+                    _ret = (uint32_t)((fn_SetSS)P6_VTBL(scr)[5])(scr, 1 /*SCRIPTSTATE_STARTED*/);
+                PROBE_END();
+                PROBE_BEGIN("p6.com.vbscript.Close");
+                    _ret = (uint32_t)((fn_Close)P6_VTBL(scr)[7])(scr);
+                PROBE_END();
+                void *s = scr; P6_REL(s); scr = NULL;
+            }
+        }
+
+        /* combase.dll: WinRT HSTRING + Ro* */
+        typedef HRESULT (WINAPI *fn_WinCrtStr)(LPCWSTR, UINT32, void **);
+        typedef LPCWSTR (WINAPI *fn_WinGetBuf)(void *, UINT32 *);
+        typedef HRESULT (WINAPI *fn_WinDelStr)(void *);
+        typedef HRESULT (WINAPI *fn_RoInit)(int);
+        typedef void    (WINAPI *fn_RoUninit)(void);
+        typedef HRESULT (WINAPI *fn_RoGetAF)(void *, const GUID *, void **);
+
+        fn_WinCrtStr pWcs  = (fn_WinCrtStr)gpa("combase.dll", "WindowsCreateString");
+        fn_WinGetBuf pWgb  = (fn_WinGetBuf)gpa("combase.dll", "WindowsGetStringRawBuffer");
+        fn_WinDelStr pWds  = (fn_WinDelStr)gpa("combase.dll", "WindowsDeleteString");
+        fn_RoInit    pRoI  = (fn_RoInit)gpa("combase.dll", "RoInitialize");
+        fn_RoUninit  pRoU  = (fn_RoUninit)gpa("combase.dll", "RoUninitialize");
+        fn_RoGetAF   pRoAf = (fn_RoGetAF)gpa("combase.dll", "RoGetActivationFactory");
+
+        if (pWcs && pWgb && pWds) {
+            PROBE_BEGIN("p6.com.combase.WinCreateString.null_len5");
+                void *hs = NULL; _ret = (uint32_t)pWcs(NULL, 5, &hs);
+                if (hs) pWds(hs);
+            PROBE_END();
+            PROBE_BEGIN("p6.com.combase.WinCreateString.len0");
+                void *hs = (void *)0x1; _ret = (uint32_t)pWcs(L"", 0, &hs);
+                snprintf(_extra, sizeof _extra, "null=%d", hs == NULL ? 1 : 0);
+                if (hs) pWds(hs);
+            PROBE_END();
+            PROBE_BEGIN("p6.com.combase.WinCreateString.valid");
+                void *hs = NULL; _ret = (uint32_t)pWcs(L"hello", 5, &hs);
+                UINT32 len = 99; LPCWSTR p = pWgb(hs, &len);
+                snprintf(_extra, sizeof _extra, "len=%u eq=%d", (unsigned)len, (p && wcscmp(p, L"hello") == 0) ? 1 : 0);
+                if (hs) pWds(hs);
+            PROBE_END();
+            PROBE_BEGIN("p6.com.combase.WinGetStringRawBuf.null");
+                UINT32 len = 99; LPCWSTR p = pWgb(NULL, &len);
+                _ret = (p && p[0] == 0) ? 1u : 0u;
+                snprintf(_extra, sizeof _extra, "len=%u", (unsigned)len);
+            PROBE_END();
+            PROBE_BEGIN("p6.com.combase.WinDeleteString.null");
+                _ret = (uint32_t)pWds(NULL);
+            PROBE_END();
+        }
+        if (pRoI && pRoU) {
+            PROBE_BEGIN("p6.com.combase.RoInitialize.sta_on_mta");
+                _ret = (uint32_t)pRoI(0 /*RO_INIT_SINGLETHREADED*/);
+            PROBE_END();
+            PROBE_BEGIN("p6.com.combase.RoInitialize.mta");
+                HRESULT hr = pRoI(1 /*RO_INIT_MULTITHREADED*/);
+                _ret = (uint32_t)hr;
+                if (SUCCEEDED(hr)) pRoU();
+            PROBE_END();
+        }
+        if (pRoAf && pWcs && pWds) {
+            static const GUID k_iunk = { 0, 0, 0, {0xc0,0,0,0,0,0,0,0x46} };
+            void *hs = NULL;
+            if (SUCCEEDED(pWcs(L"Windows.NoSuch.FakeClass6", 25, &hs)) && hs) {
+                PROBE_BEGIN("p6.com.combase.RoGetActFactory.unknown");
+                    void *f = NULL; _ret = (uint32_t)pRoAf(hs, &k_iunk, &f); P6_REL(f);
+                PROBE_END();
+                PROBE_BEGIN("p6.com.combase.RoGetActFactory.null_out");
+                    _ret = (uint32_t)pRoAf(hs, &k_iunk, NULL);
+                PROBE_END();
+                pWds(hs);
+            }
+        }
+    }
+
+    /* ---------------------------------------------------------------------
+     * 3. UI / Controls / Dialogs / Input: user32, imm32, comctl32, comdlg32, uxtheme, riched20
+     * --------------------------------------------------------------------- */
+    {
+        /* user32: Menu, ScrollInfo, RawInput, Keyboard, SystemMetrics */
+        HMENU hm = CreateMenu();
+        if (hm) {
+            PROBE_BEGIN("p6.ui.user32.AppendMenuW.valid");
+                _ret = (uint32_t)AppendMenuW(hm, MF_STRING, 101, L"Item1");
+            PROBE_END();
+            PROBE_BEGIN("p6.ui.user32.GetMenuItemCount.1");
+                _ret = (uint32_t)GetMenuItemCount(hm);
+            PROBE_END();
+            PROBE_BEGIN("p6.ui.user32.GetMenuItemInfoW.missing_pos");
+                MENUITEMINFOW mi; memset(&mi, 0, sizeof mi); mi.cbSize = sizeof mi; mi.fMask = MIIM_ID;
+                _ret = (uint32_t)GetMenuItemInfoW(hm, 99, TRUE, &mi);
+            PROBE_END();
+            PROBE_BEGIN("p6.ui.user32.GetMenuItemInfoW.bad_cbSize");
+                MENUITEMINFOW mi; memset(&mi, 0, sizeof mi); mi.cbSize = 4; mi.fMask = MIIM_ID;
+                _ret = (uint32_t)GetMenuItemInfoW(hm, 0, TRUE, &mi);
+            PROBE_END();
+            PROBE_BEGIN("p6.ui.user32.GetMenuItemInfoW.valid");
+                MENUITEMINFOW mi; memset(&mi, 0, sizeof mi); mi.cbSize = sizeof mi; mi.fMask = MIIM_ID;
+                _ret = (uint32_t)GetMenuItemInfoW(hm, 0, TRUE, &mi);
+                snprintf(_extra, sizeof _extra, "id=%u", (unsigned)mi.wID);
+            PROBE_END();
+            PROBE_BEGIN("p6.ui.user32.DestroyMenu.valid");
+                _ret = (uint32_t)DestroyMenu(hm);
+            PROBE_END();
+        }
+        PROBE_BEGIN("p6.ui.user32.DestroyMenu.bogus");
+            _ret = (uint32_t)DestroyMenu((HMENU)g_bogus_h);
+        PROBE_END();
+        PROBE_BEGIN("p6.ui.user32.GetMenuItemCount.null");
+            _ret = (uint32_t)GetMenuItemCount(NULL);
+        PROBE_END();
+        PROBE_BEGIN("p6.ui.user32.GetScrollInfo.bogus_hwnd");
+            SCROLLINFO si; memset(&si, 0, sizeof si); si.cbSize = sizeof si; si.fMask = SIF_ALL;
+            _ret = (uint32_t)GetScrollInfo((HWND)g_bogus_h, SB_VERT, &si);
+        PROBE_END();
+        PROBE_BEGIN("p6.ui.user32.GetScrollInfo.bad_cbSize");
+            SCROLLINFO si; memset(&si, 0, sizeof si); si.cbSize = 4; si.fMask = SIF_ALL;
+            _ret = (uint32_t)GetScrollInfo(GetDesktopWindow(), SB_VERT, &si);
+        PROBE_END();
+        PROBE_BEGIN("p6.ui.user32.SetScrollInfo.bogus_hwnd");
+            SCROLLINFO si; memset(&si, 0, sizeof si); si.cbSize = sizeof si; si.fMask = SIF_POS;
+            _ret = (uint32_t)SetScrollInfo((HWND)g_bogus_h, SB_VERT, &si, FALSE);
+        PROBE_END();
+        PROBE_BEGIN("p6.ui.user32.SetScrollInfo.bad_cbSize");
+            SCROLLINFO si; memset(&si, 0, sizeof si); si.cbSize = 4; si.fMask = SIF_POS;
+            _ret = (uint32_t)SetScrollInfo(GetDesktopWindow(), SB_VERT, &si, FALSE);
+        PROBE_END();
+
+        typedef UINT (WINAPI *fn_GetRawDevList)(void *, UINT *, UINT);
+        typedef UINT (WINAPI *fn_GetRawData)(void *, UINT, void *, UINT *, UINT);
+        typedef BOOL (WINAPI *fn_RegRawDevs)(const void *, UINT, UINT);
+        fn_GetRawDevList pRdl = (fn_GetRawDevList)gpa("user32.dll", "GetRawInputDeviceList");
+        fn_GetRawData    pRdt = (fn_GetRawData)gpa("user32.dll", "GetRawInputData");
+        fn_RegRawDevs    pRrg = (fn_RegRawDevs)gpa("user32.dll", "RegisterRawInputDevices");
+        if (pRdl) {
+            PROBE_BEGIN("p6.ui.user32.GetRawInputDevList.bad_cbSize");
+                UINT n = 0; _ret = pRdl(NULL, &n, 4);
+            PROBE_END();
+            PROBE_BEGIN("p6.ui.user32.GetRawInputDevList.null_cnt");
+                _ret = pRdl(NULL, NULL, sizeof(RAWINPUTDEVICELIST));
+            PROBE_END();
+        }
+        if (pRdt) {
+            PROBE_BEGIN("p6.ui.user32.GetRawInputData.null_h");
+                UINT sz = 0; _ret = pRdt(NULL, RID_INPUT, NULL, &sz, sizeof(RAWINPUTHEADER));
+            PROBE_END();
+            PROBE_BEGIN("p6.ui.user32.GetRawInputData.bad_cbSize");
+                UINT sz = 0; _ret = pRdt(NULL, RID_INPUT, NULL, &sz, 4);
+            PROBE_END();
+        }
+        if (pRrg) {
+            PROBE_BEGIN("p6.ui.user32.RegRawInputDevs.null");
+                _ret = (uint32_t)pRrg(NULL, 1, sizeof(RAWINPUTDEVICE));
+            PROBE_END();
+            PROBE_BEGIN("p6.ui.user32.RegRawInputDevs.bad_cbSize");
+                RAWINPUTDEVICE d; memset(&d, 0, sizeof d);
+                _ret = (uint32_t)pRrg(&d, 1, 4);
+            PROBE_END();
+        }
+        PROBE_BEGIN("p6.ui.user32.GetKeyboardLayoutNameW");
+            WCHAR kln[16] = {0}; _ret = (uint32_t)GetKeyboardLayoutNameW(kln);
+            snprintf(_extra, sizeof _extra, "len=%u", (unsigned)wcslen(kln));
+        PROBE_END();
+        PROBE_BEGIN("p6.ui.user32.MapVirtualKeyW.vk_a");
+            _ret = MapVirtualKeyW('A', 0 /*MAPVK_VK_TO_VSC*/);
+        PROBE_END();
+        PROBE_BEGIN("p6.ui.user32.MapVirtualKeyW.bad_type");
+            _ret = MapVirtualKeyW('A', 99u);
+        PROBE_END();
+        PROBE_BEGIN("p6.ui.user32.GetSystemMetrics.neg_999");
+            _ret = (uint32_t)GetSystemMetrics(-999);
+        PROBE_END();
+        PROBE_BEGIN("p6.ui.user32.GetSystemMetrics.pos_9999");
+            _ret = (uint32_t)GetSystemMetrics(9999);
+        PROBE_END();
+
+        /* imm32.dll */
+        typedef void * (WINAPI *fn_ImmGetContext)(HWND);
+        typedef BOOL   (WINAPI *fn_ImmReleaseContext)(HWND, void *);
+        typedef void * (WINAPI *fn_ImmCreateContext)(void);
+        typedef BOOL   (WINAPI *fn_ImmGetOpenStatus)(void *);
+        typedef BOOL   (WINAPI *fn_ImmDestroyContext)(void *);
+        typedef LONG   (WINAPI *fn_ImmGetCompStrW)(void *, DWORD, void *, DWORD);
+
+        fn_ImmGetContext     pImmG = (fn_ImmGetContext)gpa("imm32.dll", "ImmGetContext");
+        fn_ImmReleaseContext pImmR = (fn_ImmReleaseContext)gpa("imm32.dll", "ImmReleaseContext");
+        fn_ImmCreateContext  pImmC = (fn_ImmCreateContext)gpa("imm32.dll", "ImmCreateContext");
+        fn_ImmGetOpenStatus  pImmO = (fn_ImmGetOpenStatus)gpa("imm32.dll", "ImmGetOpenStatus");
+        fn_ImmDestroyContext pImmD = (fn_ImmDestroyContext)gpa("imm32.dll", "ImmDestroyContext");
+        fn_ImmGetCompStrW    pImmS = (fn_ImmGetCompStrW)gpa("imm32.dll", "ImmGetCompositionStringW");
+
+        if (pImmG) {
+            PROBE_BEGIN("p6.ui.imm32.GetContext.null");
+                _ret = pImmG(NULL) != NULL ? 1u : 0u;
+            PROBE_END();
+            PROBE_BEGIN("p6.ui.imm32.GetContext.bogus");
+                _ret = pImmG((HWND)g_bogus_h) != NULL ? 1u : 0u;
+            PROBE_END();
+        }
+        if (pImmR) {
+            PROBE_BEGIN("p6.ui.imm32.ReleaseContext.null_null");
+                _ret = (uint32_t)pImmR(NULL, NULL);
+            PROBE_END();
+        }
+        if (pImmC && pImmO && pImmD) {
+            void * volatile himc = NULL;
+            PROBE_BEGIN("p6.ui.imm32.CreateContext");
+                void *h = pImmC(); himc = h; _ret = h != NULL ? 1u : 0u;
+            PROBE_END();
+            if (himc) {
+                PROBE_BEGIN("p6.ui.imm32.GetOpenStatus.fresh");
+                    _ret = (uint32_t)pImmO(himc);
+                PROBE_END();
+                PROBE_BEGIN("p6.ui.imm32.DestroyContext.valid");
+                    _ret = (uint32_t)pImmD(himc);
+                PROBE_END();
+            }
+            PROBE_BEGIN("p6.ui.imm32.DestroyContext.null");
+                _ret = (uint32_t)pImmD(NULL);
+            PROBE_END();
+        }
+        if (pImmS) {
+            PROBE_BEGIN("p6.ui.imm32.GetCompStringW.null");
+                WCHAR b[16]; _ret = (uint32_t)pImmS(NULL, 8 /*GCS_COMPSTR*/, b, sizeof b);
+            PROBE_END();
+        }
+
+        /* comctl32.dll controls: SysListView32, SysTreeView32, SysTabControl32 */
+        {
+            typedef struct { DWORD dwSize; DWORD dwICC; } P6_ICC;
+            typedef BOOL (WINAPI *fn_Icc)(const P6_ICC *);
+            fn_Icc pIcc = (fn_Icc)gpa("comctl32.dll", "InitCommonControlsEx");
+            if (pIcc) { P6_ICC icc = { sizeof icc, 0x0000000Bu /*LV|TV|TAB*/ }; pIcc(&icc); }
+
+            HWND hlv = CreateWindowExW(0, L"SysListView32", L"", WS_POPUP, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+            PROBE_BEGIN("p6.ui.comctl32.ListView.create");
+                _ret = hlv != NULL ? 1u : 0u;
+            PROBE_END();
+            if (hlv) {
+                BYTE lvi[96]; memset(lvi, 0, sizeof lvi);
+                PROBE_BEGIN("p6.ui.comctl32.ListView.get_count");
+                    _ret = (uint32_t)SendMessageW(hlv, 0x1004 /*LVM_GETITEMCOUNT*/, 0, 0);
+                PROBE_END();
+                PROBE_BEGIN("p6.ui.comctl32.ListView.get_item_oob");
+                    _ret = (uint32_t)SendMessageW(hlv, 0x104B /*LVM_GETITEMW*/, 0, (LPARAM)lvi);
+                PROBE_END();
+                PROBE_BEGIN("p6.ui.comctl32.ListView.del_item_oob");
+                    _ret = (uint32_t)SendMessageW(hlv, 0x1008 /*LVM_DELETEITEM*/, 5, 0);
+                PROBE_END();
+                DestroyWindow(hlv);
+            }
+            HWND htv = CreateWindowExW(0, L"SysTreeView32", L"", WS_POPUP, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+            PROBE_BEGIN("p6.ui.comctl32.TreeView.get_count");
+                _ret = htv ? (uint32_t)SendMessageW(htv, 0x1105 /*TVM_GETCOUNT*/, 0, 0) : 0xFFFFFFFFu;
+                if (htv) DestroyWindow(htv);
+            PROBE_END();
+            HWND htb = CreateWindowExW(0, L"SysTabControl32", L"", WS_POPUP, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+            PROBE_BEGIN("p6.ui.comctl32.TabControl.get_count");
+                _ret = htb ? (uint32_t)SendMessageW(htb, 0x1304 /*TCM_GETITEMCOUNT*/, 0, 0) : 0xFFFFFFFFu;
+                if (htb) DestroyWindow(htb);
+            PROBE_END();
+        }
+
+        /* comdlg32.dll (non-interactive NULL-arg probes only!) */
+        typedef BOOL  (WINAPI *fn_DlgPtr)(void *);
+        typedef DWORD (WINAPI *fn_CommDlgErr)(void);
+        fn_DlgPtr    pOfn = (fn_DlgPtr)gpa("comdlg32.dll", "GetOpenFileNameW");
+        fn_DlgPtr    pChc = (fn_DlgPtr)gpa("comdlg32.dll", "ChooseColorW");
+        fn_DlgPtr    pChf = (fn_DlgPtr)gpa("comdlg32.dll", "ChooseFontW");
+        fn_CommDlgErr pCde = (fn_CommDlgErr)gpa("comdlg32.dll", "CommDlgExtendedError");
+        if (pOfn && pCde) {
+            PROBE_BEGIN("p6.ui.comdlg32.GetOpenFileNameW.null");
+                _ret = (uint32_t)pOfn(NULL);
+                snprintf(_extra, sizeof _extra, "cderr=0x%lx", (unsigned long)pCde());
+            PROBE_END();
+        }
+        if (pChc && pCde) {
+            PROBE_BEGIN("p6.ui.comdlg32.ChooseColorW.null");
+                _ret = (uint32_t)pChc(NULL);
+                snprintf(_extra, sizeof _extra, "cderr=0x%lx", (unsigned long)pCde());
+            PROBE_END();
+        }
+        if (pChf && pCde) {
+            PROBE_BEGIN("p6.ui.comdlg32.ChooseFontW.null");
+                _ret = (uint32_t)pChf(NULL);
+                snprintf(_extra, sizeof _extra, "cderr=0x%lx", (unsigned long)pCde());
+            PROBE_END();
+        }
+
+        /* uxtheme.dll */
+        typedef void *  (WINAPI *fn_OpenTheme)(HWND, LPCWSTR);
+        typedef HRESULT (WINAPI *fn_CloseTheme)(void *);
+        typedef HRESULT (WINAPI *fn_GetThemePartSz)(void *, HDC, int, int, RECT *, int, SIZE *);
+        typedef BOOL    (WINAPI *fn_ThemeBool)(void);
+        fn_OpenTheme     pOpTh = (fn_OpenTheme)gpa("uxtheme.dll", "OpenThemeData");
+        fn_CloseTheme    pClTh = (fn_CloseTheme)gpa("uxtheme.dll", "CloseThemeData");
+        fn_GetThemePartSz pGtps = (fn_GetThemePartSz)gpa("uxtheme.dll", "GetThemePartSize");
+        fn_ThemeBool     pIsTa = (fn_ThemeBool)gpa("uxtheme.dll", "IsThemeActive");
+        fn_ThemeBool     pIsAt = (fn_ThemeBool)gpa("uxtheme.dll", "IsAppThemed");
+        if (pOpTh) {
+            PROBE_BEGIN("p6.ui.uxtheme.OpenThemeData.null_hwnd");
+                void *t = pOpTh(NULL, L"Button"); _ret = t != NULL ? 1u : 0u;
+                if (t && pClTh) pClTh(t);
+            PROBE_END();
+        }
+        if (pClTh) {
+            PROBE_BEGIN("p6.ui.uxtheme.CloseThemeData.null");
+                _ret = (uint32_t)pClTh(NULL);
+            PROBE_END();
+        }
+        if (pGtps) {
+            PROBE_BEGIN("p6.ui.uxtheme.GetThemePartSize.null");
+                SIZE sz = {0, 0}; _ret = (uint32_t)pGtps(NULL, NULL, 1, 1, NULL, 1, &sz);
+            PROBE_END();
+        }
+        if (pIsTa) {
+            PROBE_BEGIN("p6.ui.uxtheme.IsThemeActive");
+                _ret = (uint32_t)pIsTa();
+            PROBE_END();
+        }
+        if (pIsAt) {
+            PROBE_BEGIN("p6.ui.uxtheme.IsAppThemed");
+                _ret = (uint32_t)pIsAt();
+            PROBE_END();
+        }
+
+        /* riched20.dll */
+        {
+            void *pCts = gpa("riched20.dll", "CreateTextServices");
+            PROBE_BEGIN("p6.ui.riched20.CreateTextServices.export");
+                _ret = pCts != NULL ? 1u : 0u;
+            PROBE_END();
+            HWND hre = CreateWindowExW(0, L"RichEdit20W", L"", WS_POPUP, 0, 0, 100, 100, NULL, NULL, NULL, NULL);
+            PROBE_BEGIN("p6.ui.riched20.RichEdit20W.create");
+                _ret = hre != NULL ? 1u : 0u;
+            PROBE_END();
+            if (hre) {
+                PROBE_BEGIN("p6.ui.riched20.RichEdit20W.gettextlen");
+                    _ret = (uint32_t)SendMessageW(hre, WM_GETTEXTLENGTH, 0, 0);
+                PROBE_END();
+                DestroyWindow(hre);
+            }
+        }
+    }
+
+    /* ---------------------------------------------------------------------
+     * 4. System / Hardware / Crypto / Admin:
+     *    setupapi, cfgmgr32, hid, powrprof, wtsapi32, netapi32, wintrust,
+     *    ncrypt, dbghelp, psapi, wevtapi, wbemprox, msi, cabinet, propsys
+     * --------------------------------------------------------------------- */
+    {
+        /* setupapi.dll */
+        typedef struct { DWORD cbSize; GUID ClassGuid; DWORD DevInst; ULONG_PTR Reserved; } P6_SP_DEVINFO;
+        typedef HANDLE (WINAPI *fn_SdCrtList)(const GUID *, HWND);
+        typedef BOOL   (WINAPI *fn_SdEnum)(HANDLE, DWORD, P6_SP_DEVINFO *);
+        typedef BOOL   (WINAPI *fn_SdDest)(HANDLE);
+        typedef HANDLE (WINAPI *fn_SdClassDevsW)(const GUID *, LPCWSTR, HWND, DWORD);
+
+        fn_SdCrtList   pSdCrt = (fn_SdCrtList)gpa("setupapi.dll", "SetupDiCreateDeviceInfoList");
+        fn_SdEnum      pSdEnm = (fn_SdEnum)gpa("setupapi.dll", "SetupDiEnumDeviceInfo");
+        fn_SdDest      pSdDes = (fn_SdDest)gpa("setupapi.dll", "SetupDiDestroyDeviceInfoList");
+        fn_SdClassDevsW pSdGd = (fn_SdClassDevsW)gpa("setupapi.dll", "SetupDiGetClassDevsW");
+        if (pSdCrt && pSdEnm && pSdDes) {
+            HANDLE volatile hdi = INVALID_HANDLE_VALUE;
+            PROBE_BEGIN("p6.sys.setupapi.CreateDevInfoList");
+                HANDLE h = pSdCrt(NULL, NULL); hdi = h; _ret = (h != INVALID_HANDLE_VALUE) ? 1u : 0u;
+            PROBE_END();
+            if (hdi != INVALID_HANDLE_VALUE) {
+                PROBE_BEGIN("p6.sys.setupapi.EnumDevInfo.empty");
+                    P6_SP_DEVINFO di; memset(&di, 0, sizeof di); di.cbSize = sizeof di;
+                    _ret = (uint32_t)pSdEnm(hdi, 0, &di);
+                PROBE_END();
+                PROBE_BEGIN("p6.sys.setupapi.EnumDevInfo.bad_cbSize");
+                    P6_SP_DEVINFO di; memset(&di, 0, sizeof di); di.cbSize = 4;
+                    _ret = (uint32_t)pSdEnm(hdi, 0, &di);
+                PROBE_END();
+                pSdDes(hdi);
+            }
+            PROBE_BEGIN("p6.sys.setupapi.DestroyDevInfoList.invalid");
+                _ret = (uint32_t)pSdDes(INVALID_HANDLE_VALUE);
+            PROBE_END();
+        }
+        if (pSdGd && pSdDes) {
+            PROBE_BEGIN("p6.sys.setupapi.GetClassDevsW.bad_flags");
+                HANDLE h = pSdGd(NULL, NULL, NULL, 0xFFFF0000u);
+                _ret = (h != INVALID_HANDLE_VALUE) ? 1u : 0u;
+                if (h != INVALID_HANDLE_VALUE) pSdDes(h);
+            PROBE_END();
+        }
+
+        /* cfgmgr32.dll */
+        typedef DWORD (WINAPI *fn_CmLocateW)(DWORD *, LPWSTR, ULONG);
+        typedef DWORD (WINAPI *fn_CmParent)(DWORD *, DWORD, ULONG);
+        fn_CmLocateW pCmLoc = (fn_CmLocateW)gpa("cfgmgr32.dll", "CM_Locate_DevNodeW");
+        fn_CmParent  pCmPar = (fn_CmParent)gpa("cfgmgr32.dll", "CM_Get_Parent");
+        if (pCmLoc) {
+            WCHAR bad_id[] = L"ROOT\\__NO_SUCH_DEV_6__\\0000";
+            PROBE_BEGIN("p6.sys.cfgmgr32.LocateDevNodeW.bad_id");
+                DWORD dn = 0; _ret = pCmLoc(&dn, bad_id, 0);
+            PROBE_END();
+            PROBE_BEGIN("p6.sys.cfgmgr32.LocateDevNodeW.bad_flags");
+                DWORD dn = 0; _ret = pCmLoc(&dn, NULL, 0xFFFFu);
+            PROBE_END();
+        }
+        if (pCmPar) {
+            PROBE_BEGIN("p6.sys.cfgmgr32.GetParent.bad_devinst");
+                DWORD p = 0; _ret = pCmPar(&p, 0xFFFFFFFFu, 0);
+            PROBE_END();
+        }
+
+        /* hid.dll */
+        typedef struct { ULONG Size; USHORT VendorID; USHORT ProductID; USHORT VersionNumber; } P6_HIDD_ATTR;
+        typedef void     (WINAPI *fn_HidGuid)(GUID *);
+        typedef BOOLEAN  (WINAPI *fn_HidAttr)(HANDLE, P6_HIDD_ATTR *);
+        typedef NTSTATUS (WINAPI *fn_HidCaps)(void *, void *);
+        fn_HidGuid pHidG = (fn_HidGuid)gpa("hid.dll", "HidD_GetHidGuid");
+        fn_HidAttr pHidA = (fn_HidAttr)gpa("hid.dll", "HidD_GetAttributes");
+        fn_HidCaps pHidC = (fn_HidCaps)gpa("hid.dll", "HidP_GetCaps");
+        if (pHidG) {
+            PROBE_BEGIN("p6.sys.hid.GetHidGuid");
+                GUID g; memset(&g, 0, sizeof g); pHidG(&g);
+                _ret = (g.Data1 == 0x4d1e55b2u) ? 1u : 0u;
+            PROBE_END();
+        }
+        if (pHidA) {
+            PROBE_BEGIN("p6.sys.hid.GetAttributes.invalid_h");
+                P6_HIDD_ATTR a; memset(&a, 0, sizeof a); a.Size = sizeof a;
+                _ret = (uint32_t)pHidA(INVALID_HANDLE_VALUE, &a);
+            PROBE_END();
+            PROBE_BEGIN("p6.sys.hid.GetAttributes.bad_size");
+                P6_HIDD_ATTR a; memset(&a, 0, sizeof a); a.Size = 2;
+                _ret = (uint32_t)pHidA(INVALID_HANDLE_VALUE, &a);
+            PROBE_END();
+        }
+        if (pHidC) {
+            PROBE_BEGIN("p6.sys.hid.HidP_GetCaps.null_ppd");
+                BYTE caps[128]; memset(caps, 0, sizeof caps);
+                _ret = (uint32_t)pHidC(NULL, caps);
+            PROBE_END();
+        }
+
+        /* powrprof.dll */
+        typedef NTSTATUS (WINAPI *fn_CallNtPow)(int, void *, ULONG, void *, ULONG);
+        typedef DWORD    (WINAPI *fn_PowActive)(HKEY, GUID **);
+        fn_CallNtPow pNtPow = (fn_CallNtPow)gpa("powrprof.dll", "CallNtPowerInformation");
+        fn_PowActive pPowAc = (fn_PowActive)gpa("powrprof.dll", "PowerGetActiveScheme");
+        if (pNtPow) {
+            PROBE_BEGIN("p6.sys.powrprof.CallNtPowerInfo.bad_level");
+                BYTE b[64]; _ret = (uint32_t)pNtPow(99, NULL, 0, b, sizeof b);
+            PROBE_END();
+            PROBE_BEGIN("p6.sys.powrprof.CallNtPowerInfo.small_buf");
+                BYTE b[1]; _ret = (uint32_t)pNtPow(4 /*SystemPowerCapabilities*/, NULL, 0, b, 1);
+            PROBE_END();
+        }
+        if (pPowAc) {
+            PROBE_BEGIN("p6.sys.powrprof.PowerGetActiveScheme.null_out");
+                _ret = pPowAc(NULL, NULL);
+            PROBE_END();
+            PROBE_BEGIN("p6.sys.powrprof.PowerGetActiveScheme.valid");
+                GUID *g = NULL; _ret = pPowAc(NULL, &g);
+                snprintf(_extra, sizeof _extra, "nonnull=%d", g != NULL ? 1 : 0);
+                if (g) LocalFree(g);
+            PROBE_END();
+        }
+
+        /* wtsapi32.dll */
+        typedef BOOL (WINAPI *fn_WtsQueryW)(HANDLE, DWORD, int, LPWSTR *, DWORD *);
+        typedef void (WINAPI *fn_WtsFree)(void *);
+        fn_WtsQueryW pWtsQ = (fn_WtsQueryW)gpa("wtsapi32.dll", "WTSQuerySessionInformationW");
+        fn_WtsFree   pWtsF = (fn_WtsFree)gpa("wtsapi32.dll", "WTSFreeMemory");
+        if (pWtsQ && pWtsF) {
+            PROBE_BEGIN("p6.sys.wtsapi32.QuerySessionW.bad_sess");
+                LPWSTR p = NULL; DWORD nb = 0;
+                _ret = (uint32_t)pWtsQ(NULL, 999999u, 5 /*WTSUserName*/, &p, &nb);
+                if (p) pWtsF(p);
+            PROBE_END();
+            PROBE_BEGIN("p6.sys.wtsapi32.QuerySessionW.bad_class");
+                LPWSTR p = NULL; DWORD nb = 0;
+                _ret = (uint32_t)pWtsQ(NULL, (DWORD)-1, 999, &p, &nb);
+                if (p) pWtsF(p);
+            PROBE_END();
+        }
+        if (pWtsF) {
+            PROBE_BEGIN("p6.sys.wtsapi32.WTSFreeMemory.null");
+                pWtsF(NULL); _ret = 1u;
+            PROBE_END();
+        }
+
+        /* netapi32.dll */
+        typedef DWORD (WINAPI *fn_NetAlloc)(DWORD, void **);
+        typedef DWORD (WINAPI *fn_NetSize)(void *, DWORD *);
+        typedef DWORD (WINAPI *fn_NetFree)(void *);
+        fn_NetAlloc pNetA = (fn_NetAlloc)gpa("netapi32.dll", "NetApiBufferAllocate");
+        fn_NetSize  pNetS = (fn_NetSize)gpa("netapi32.dll", "NetApiBufferSize");
+        fn_NetFree  pNetF = (fn_NetFree)gpa("netapi32.dll", "NetApiBufferFree");
+        if (pNetA && pNetS && pNetF) {
+            void * volatile nb = NULL;
+            PROBE_BEGIN("p6.sys.netapi32.BufferAllocate.64");
+                void *p = NULL; _ret = pNetA(64, &p); nb = p;
+            PROBE_END();
+            if (nb) {
+                PROBE_BEGIN("p6.sys.netapi32.BufferSize.64");
+                    DWORD sz = 0; _ret = pNetS(nb, &sz);
+                    snprintf(_extra, sizeof _extra, "sz=%lu", (unsigned long)sz);
+                PROBE_END();
+                PROBE_BEGIN("p6.sys.netapi32.BufferFree.valid");
+                    _ret = pNetF(nb);
+                PROBE_END();
+            }
+            PROBE_BEGIN("p6.sys.netapi32.BufferAllocate.null_out");
+                _ret = pNetA(64, NULL);
+            PROBE_END();
+            PROBE_BEGIN("p6.sys.netapi32.BufferFree.null");
+                _ret = pNetF(NULL);
+            PROBE_END();
+        }
+
+        /* wintrust.dll */
+        typedef LONG (WINAPI *fn_WinVerifyTrust)(HWND, GUID *, void *);
+        fn_WinVerifyTrust pWvt = (fn_WinVerifyTrust)gpa("wintrust.dll", "WinVerifyTrust");
+        if (pWvt) {
+            GUID bogus_act = { 0x11112222, 0x3333, 0x4444, {0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc} };
+            PROBE_BEGIN("p6.sys.wintrust.WinVerifyTrust.null_both");
+                _ret = (uint32_t)pWvt(NULL, NULL, NULL);
+            PROBE_END();
+            PROBE_BEGIN("p6.sys.wintrust.WinVerifyTrust.bogus_action");
+                _ret = (uint32_t)pWvt(NULL, &bogus_act, NULL);
+            PROBE_END();
+        }
+
+        /* ncrypt.dll */
+        typedef LONG (WINAPI *fn_NcOpenProv)(ULONG_PTR *, LPCWSTR, DWORD);
+        typedef LONG (WINAPI *fn_NcOpenKey)(ULONG_PTR, ULONG_PTR *, LPCWSTR, DWORD, DWORD);
+        typedef LONG (WINAPI *fn_NcFreeObj)(ULONG_PTR);
+        fn_NcOpenProv pNcOp = (fn_NcOpenProv)gpa("ncrypt.dll", "NCryptOpenStorageProvider");
+        fn_NcOpenKey  pNcOk = (fn_NcOpenKey)gpa("ncrypt.dll", "NCryptOpenKey");
+        fn_NcFreeObj  pNcFr = (fn_NcFreeObj)gpa("ncrypt.dll", "NCryptFreeObject");
+        if (pNcOp && pNcOk && pNcFr) {
+            volatile ULONG_PTR prov = 0;
+            PROBE_BEGIN("p6.sys.ncrypt.OpenStorageProv.ms_ksp");
+                ULONG_PTR h = 0; _ret = (uint32_t)pNcOp(&h, L"Microsoft Software Key Storage Provider", 0);
+                prov = h;
+            PROBE_END();
+            if (prov) {
+                PROBE_BEGIN("p6.sys.ncrypt.OpenKey.missing");
+                    ULONG_PTR kh = 0; _ret = (uint32_t)pNcOk(prov, &kh, L"__NoSuchTTKey6__", 0, 0);
+                    if (kh) pNcFr(kh);
+                PROBE_END();
+                PROBE_BEGIN("p6.sys.ncrypt.FreeObject.valid");
+                    _ret = (uint32_t)pNcFr(prov);
+                PROBE_END();
+            }
+            PROBE_BEGIN("p6.sys.ncrypt.FreeObject.zero");
+                _ret = (uint32_t)pNcFr(0);
+            PROBE_END();
+        }
+
+        /* dbghelp.dll */
+        typedef BOOL   (WINAPI *fn_SymInit)(HANDLE, LPCSTR, BOOL);
+        typedef BOOL   (WINAPI *fn_SymClean)(HANDLE);
+        typedef BOOL   (WINAPI *fn_SymFromAddr)(HANDLE, uint64_t, uint64_t *, void *);
+        typedef void * (WINAPI *fn_ImgNtHdr)(void *);
+        typedef void * (WINAPI *fn_ImgRva)(void *, void *, ULONG, void **);
+        fn_SymInit     pSymI = (fn_SymInit)gpa("dbghelp.dll", "SymInitialize");
+        fn_SymClean    pSymC = (fn_SymClean)gpa("dbghelp.dll", "SymCleanup");
+        fn_SymFromAddr pSymA = (fn_SymFromAddr)gpa("dbghelp.dll", "SymFromAddr");
+        fn_ImgNtHdr    pImgN = (fn_ImgNtHdr)gpa("dbghelp.dll", "ImageNtHeader");
+        fn_ImgRva      pImgR = (fn_ImgRva)gpa("dbghelp.dll", "ImageRvaToVa");
+        if (pSymI && pSymC) {
+            PROBE_BEGIN("p6.sys.dbghelp.SymInitialize.bogus");
+                _ret = (uint32_t)pSymI(g_bogus_h, NULL, TRUE);
+                if (_ret) pSymC(g_bogus_h);
+            PROBE_END();
+            PROBE_BEGIN("p6.sys.dbghelp.SymCleanup.bogus");
+                _ret = (uint32_t)pSymC(g_bogus_h);
+            PROBE_END();
+        }
+        if (pSymA) {
+            PROBE_BEGIN("p6.sys.dbghelp.SymFromAddr.uninit");
+                struct { ULONG sz; BYTE pad[128]; } si; memset(&si, 0, sizeof si); si.sz = 88;
+                uint64_t disp = 0;
+                _ret = (uint32_t)pSymA(g_bogus_h, 0x1000, &disp, &si);
+            PROBE_END();
+        }
+        if (pImgN) {
+            PROBE_BEGIN("p6.sys.dbghelp.ImageNtHeader.null");
+                _ret = pImgN(NULL) != NULL ? 1u : 0u;
+            PROBE_END();
+            PROBE_BEGIN("p6.sys.dbghelp.ImageNtHeader.self");
+                _ret = pImgN(GetModuleHandleA(NULL)) != NULL ? 1u : 0u;
+            PROBE_END();
+        }
+        if (pImgR) {
+            PROBE_BEGIN("p6.sys.dbghelp.ImageRvaToVa.null");
+                _ret = pImgR(NULL, NULL, 0, NULL) != NULL ? 1u : 0u;
+            PROBE_END();
+        }
+
+        /* psapi.dll */
+        typedef struct {
+            DWORD cb, PageFaultCount;
+            SIZE_T PeakWS, WS, QuotaPeakPP, QuotaPP, QuotaPeakNPP, QuotaNPP, Pagefile, PeakPagefile;
+        } P6_PMC;
+        typedef struct { void *Base; DWORD Size; void *Entry; } P6_MODINFO;
+        typedef BOOL (WINAPI *fn_GetPmi)(HANDLE, P6_PMC *, DWORD);
+        typedef BOOL (WINAPI *fn_GetModI)(HANDLE, HMODULE, P6_MODINFO *, DWORD);
+        typedef BOOL (WINAPI *fn_EnumMod)(HANDLE, HMODULE *, DWORD, DWORD *);
+        fn_GetPmi  pPmi  = (fn_GetPmi)gpa("psapi.dll", "GetProcessMemoryInfo");
+        fn_GetModI pModI = (fn_GetModI)gpa("psapi.dll", "GetModuleInformation");
+        fn_EnumMod pEnmM = (fn_EnumMod)gpa("psapi.dll", "EnumProcessModules");
+        if (pPmi) {
+            PROBE_BEGIN("p6.sys.psapi.GetProcMemInfo.bogus_h");
+                P6_PMC pmc; memset(&pmc, 0, sizeof pmc); pmc.cb = sizeof pmc;
+                _ret = (uint32_t)pPmi(g_bogus_h, &pmc, sizeof pmc);
+            PROBE_END();
+            PROBE_BEGIN("p6.sys.psapi.GetProcMemInfo.bad_cb");
+                P6_PMC pmc; memset(&pmc, 0, sizeof pmc); pmc.cb = 4;
+                _ret = (uint32_t)pPmi(GetCurrentProcess(), &pmc, 4);
+            PROBE_END();
+        }
+        if (pModI) {
+            PROBE_BEGIN("p6.sys.psapi.GetModInfo.bogus_h");
+                P6_MODINFO mi; memset(&mi, 0, sizeof mi);
+                _ret = (uint32_t)pModI(g_bogus_h, GetModuleHandleA(NULL), &mi, sizeof mi);
+            PROBE_END();
+            PROBE_BEGIN("p6.sys.psapi.GetModInfo.bad_cb");
+                P6_MODINFO mi; memset(&mi, 0, sizeof mi);
+                _ret = (uint32_t)pModI(GetCurrentProcess(), GetModuleHandleA(NULL), &mi, 4);
+            PROBE_END();
+        }
+        if (pEnmM) {
+            PROBE_BEGIN("p6.sys.psapi.EnumProcModules.bogus_h");
+                HMODULE ms[4]; DWORD need = 0;
+                _ret = (uint32_t)pEnmM(g_bogus_h, ms, sizeof ms, &need);
+            PROBE_END();
+            PROBE_BEGIN("p6.sys.psapi.EnumProcModules.null_needed");
+                HMODULE ms[4];
+                _ret = (uint32_t)pEnmM(GetCurrentProcess(), ms, sizeof ms, NULL);
+            PROBE_END();
+        }
+
+        /* wevtapi.dll */
+        typedef HANDLE (WINAPI *fn_EvtOpenCh)(HANDLE, LPCWSTR, DWORD);
+        typedef BOOL   (WINAPI *fn_EvtClose)(HANDLE);
+        fn_EvtOpenCh pEvtO = (fn_EvtOpenCh)gpa("wevtapi.dll", "EvtOpenChannelConfig");
+        fn_EvtClose  pEvtC = (fn_EvtClose)gpa("wevtapi.dll", "EvtClose");
+        if (pEvtO && pEvtC) {
+            PROBE_BEGIN("p6.sys.wevtapi.OpenChannelCfg.missing");
+                HANDLE h = pEvtO(NULL, L"__NoSuchTTChannel6__", 0); _ret = h != NULL ? 1u : 0u;
+                if (h) pEvtC(h);
+            PROBE_END();
+            PROBE_BEGIN("p6.sys.wevtapi.OpenChannelCfg.null");
+                HANDLE h = pEvtO(NULL, NULL, 0); _ret = h != NULL ? 1u : 0u;
+                if (h) pEvtC(h);
+            PROBE_END();
+            PROBE_BEGIN("p6.sys.wevtapi.EvtClose.null");
+                _ret = (uint32_t)pEvtC(NULL);
+            PROBE_END();
+        }
+
+        /* wbemprox.dll: CLSID_WbemLocator + IID_IWbemLocator */
+        if (pCoCI && pSysAlloc && pSysFree) {
+            static const GUID k_clsid_wbem = { 0x4590f811, 0x1d3a, 0x11d0, {0x89,0x1f,0x00,0xaa,0x00,0x4b,0x2e,0x24} };
+            static const GUID k_iid_wbem   = { 0xdc12a687, 0x737f, 0x11cf, {0x88,0x4d,0x00,0xaa,0x00,0x4b,0x2e,0x24} };
+            void * volatile loc = NULL;
+            PROBE_BEGIN("p6.sys.wbemprox.CoCreate.WbemLocator");
+                void *l = NULL; _ret = (uint32_t)pCoCI(&k_clsid_wbem, NULL, 1, &k_iid_wbem, &l); loc = l;
+            PROBE_END();
+            if (loc) {
+                /* IWbemLocator vtbl: [3]=ConnectServer */
+                typedef HRESULT (WINAPI *fn_ConnSrv)(void *, WCHAR *, WCHAR *, WCHAR *, WCHAR *, LONG, WCHAR *, void *, void **);
+                WCHAR *ns = pSysAlloc(L"ROOT\\__NoSuchTTNS6__");
+                PROBE_BEGIN("p6.sys.wbemprox.ConnectServer.bad_ns");
+                    void *svc = NULL;
+                    _ret = (uint32_t)((fn_ConnSrv)P6_VTBL(loc)[3])(loc, ns, NULL, NULL, NULL, 0, NULL, NULL, &svc);
+                    P6_REL(svc);
+                PROBE_END();
+                if (ns) pSysFree(ns);
+                void *l = loc; P6_REL(l); loc = NULL;
+            }
+        }
+
+        /* msi.dll */
+        typedef UINT (WINAPI *fn_MsiOpenDbW)(LPCWSTR, LPCWSTR, ULONG *);
+        typedef UINT (WINAPI *fn_MsiOpenViewW)(ULONG, LPCWSTR, ULONG *);
+        typedef UINT (WINAPI *fn_MsiViewExec)(ULONG, ULONG);
+        typedef UINT (WINAPI *fn_MsiViewFetch)(ULONG, ULONG *);
+        typedef UINT (WINAPI *fn_MsiClose)(ULONG);
+
+        fn_MsiOpenDbW   pMsiDb  = (fn_MsiOpenDbW)gpa("msi.dll", "MsiOpenDatabaseW");
+        fn_MsiOpenViewW pMsiVw  = (fn_MsiOpenViewW)gpa("msi.dll", "MsiDatabaseOpenViewW");
+        fn_MsiViewExec  pMsiEx  = (fn_MsiViewExec)gpa("msi.dll", "MsiViewExecute");
+        fn_MsiViewFetch pMsiFt  = (fn_MsiViewFetch)gpa("msi.dll", "MsiViewFetch");
+        fn_MsiClose     pMsiCl  = (fn_MsiClose)gpa("msi.dll", "MsiCloseHandle");
+
+        if (pMsiDb && pMsiVw && pMsiEx && pMsiFt && pMsiCl) {
+            WCHAR msi_path[MAX_PATH];
+            swprintf(msi_path, MAX_PATH, L"%ls\\tt_oracle_msi_%lu.msi", g_tmp_dir, (unsigned long)GetCurrentProcessId());
+            DeleteFileW(msi_path);
+
+            PROBE_BEGIN("p6.sys.msi.OpenDatabaseW.not_found");
+                ULONG db = 0; _ret = pMsiDb(L"C:\\__no_such_tt_6__.msi", (LPCWSTR)(uintptr_t)0 /*READONLY*/, &db);
+                if (db) pMsiCl(db);
+            PROBE_END();
+            volatile ULONG hdb = 0;
+            PROBE_BEGIN("p6.sys.msi.OpenDatabaseW.create_direct");
+                ULONG db = 0; _ret = pMsiDb(msi_path, (LPCWSTR)(uintptr_t)4 /*MSIDBOPEN_CREATEDIRECT*/, &db);
+                hdb = db;
+            PROBE_END();
+            if (hdb) {
+                PROBE_BEGIN("p6.sys.msi.OpenViewW.bad_sql");
+                    ULONG vw = 0; _ret = pMsiVw(hdb, L"NOT VALID SQL ???", &vw);
+                    if (vw) pMsiCl(vw);
+                PROBE_END();
+                volatile ULONG hvw_c = 0;
+                PROBE_BEGIN("p6.sys.msi.OpenViewW.create_table");
+                    ULONG vw = 0; _ret = pMsiVw(hdb, L"CREATE TABLE `T1` (`K` CHAR(16) NOT NULL PRIMARY KEY `K`)", &vw);
+                    hvw_c = vw;
+                PROBE_END();
+                if (hvw_c) {
+                    PROBE_BEGIN("p6.sys.msi.ViewExecute.create_table");
+                        _ret = pMsiEx(hvw_c, 0);
+                    PROBE_END();
+                    pMsiCl(hvw_c);
+                }
+                volatile ULONG hvw_s = 0;
+                PROBE_BEGIN("p6.sys.msi.OpenViewW.select");
+                    ULONG vw = 0; _ret = pMsiVw(hdb, L"SELECT `K` FROM `T1`", &vw);
+                    hvw_s = vw;
+                PROBE_END();
+                if (hvw_s) {
+                    PROBE_BEGIN("p6.sys.msi.ViewExecute.select");
+                        _ret = pMsiEx(hvw_s, 0);
+                    PROBE_END();
+                    PROBE_BEGIN("p6.sys.msi.ViewFetch.empty");
+                        ULONG rec = 0; _ret = pMsiFt(hvw_s, &rec);
+                        if (rec) pMsiCl(rec);
+                    PROBE_END();
+                    pMsiCl(hvw_s);
+                }
+                pMsiCl(hdb);
+            }
+            DeleteFileW(msi_path);
+            PROBE_BEGIN("p6.sys.msi.CloseHandle.bogus");
+                _ret = pMsiCl(0xdeadbeefu);
+            PROBE_END();
+        }
+
+        /* cabinet.dll (DIAMONDAPI = __cdecl!) */
+        typedef void * (__cdecl *fn_FdiCreate)(void *, void *, void *, void *, void *, void *, void *, int, void *);
+        typedef BOOL   (__cdecl *fn_FdiDestroy)(void *);
+        fn_FdiCreate  pFdiC = (fn_FdiCreate)gpa("cabinet.dll", "FDICreate");
+        fn_FdiDestroy pFdiD = (fn_FdiDestroy)gpa("cabinet.dll", "FDIDestroy");
+        if (pFdiC) {
+            PROBE_BEGIN("p6.sys.cabinet.FDICreate.null_cbs");
+                int erf[3] = {0, 0, 0};
+                void *h = pFdiC(NULL, NULL, NULL, NULL, NULL, NULL, NULL, -1, erf);
+                _ret = h != NULL ? 1u : 0u;
+                if (h && pFdiD) pFdiD(h);
+            PROBE_END();
+        }
+        if (pFdiD) {
+            PROBE_BEGIN("p6.sys.cabinet.FDIDestroy.null");
+                _ret = (uint32_t)pFdiD(NULL);
+            PROBE_END();
+        }
+
+        /* propsys.dll + ole32!PropVariantClear */
+        typedef struct { GUID fmtid; DWORD pid; } P6_PROPKEY;
+        typedef struct { WORD vt, r1, r2, r3; union { LONGLONG ll; void *p; struct { ULONG c; void *p; } v; } u; } P6_PROPVAR;
+        typedef HRESULT (WINAPI *fn_PsKeyFromName)(LPCWSTR, P6_PROPKEY *);
+        typedef HRESULT (WINAPI *fn_InitPvStrVec)(const LPCWSTR *, ULONG, P6_PROPVAR *);
+        typedef HRESULT (WINAPI *fn_PvClear)(P6_PROPVAR *);
+
+        fn_PsKeyFromName pPsKey = (fn_PsKeyFromName)gpa("propsys.dll", "PSGetPropertyKeyFromName");
+        fn_InitPvStrVec  pPvVec = (fn_InitPvStrVec)gpa("propsys.dll", "InitPropVariantFromStringVector");
+        fn_PvClear       pPvClr = (fn_PvClear)gpa("ole32.dll", "PropVariantClear");
+
+        if (pPsKey) {
+            PROBE_BEGIN("p6.sys.propsys.GetPropKey.title");
+                P6_PROPKEY pk; memset(&pk, 0, sizeof pk);
+                _ret = (uint32_t)pPsKey(L"System.Title", &pk);
+                snprintf(_extra, sizeof _extra, "pid=%lu", (unsigned long)pk.pid);
+            PROBE_END();
+            PROBE_BEGIN("p6.sys.propsys.GetPropKey.unknown");
+                P6_PROPKEY pk; memset(&pk, 0, sizeof pk);
+                _ret = (uint32_t)pPsKey(L"System.__NoSuchProp6__", &pk);
+            PROBE_END();
+            PROBE_BEGIN("p6.sys.propsys.GetPropKey.null_out");
+                _ret = (uint32_t)pPsKey(L"System.Title", NULL);
+            PROBE_END();
+            PROBE_BEGIN("p6.sys.propsys.GetPropKey.null_name");
+                P6_PROPKEY pk; memset(&pk, 0, sizeof pk);
+                _ret = (uint32_t)pPsKey(NULL, &pk);
+            PROBE_END();
+        }
+        if (pPvClr) {
+            PROBE_BEGIN("p6.sys.propsys.PropVariantClear.empty");
+                P6_PROPVAR pv; memset(&pv, 0, sizeof pv);
+                _ret = (uint32_t)pPvClr(&pv);
+            PROBE_END();
+            PROBE_BEGIN("p6.sys.propsys.PropVariantClear.null");
+                _ret = (uint32_t)pPvClr(NULL);
+            PROBE_END();
+            if (pPvVec) {
+                PROBE_BEGIN("p6.sys.propsys.InitPropVarStrVec.valid");
+                    LPCWSTR arr[1] = { L"hello" };
+                    P6_PROPVAR pv; memset(&pv, 0, sizeof pv);
+                    _ret = (uint32_t)pPvVec(arr, 1, &pv);
+                    snprintf(_extra, sizeof _extra, "vt=0x%x", (unsigned)pv.vt);
+                    pPvClr(&pv);
+                PROBE_END();
+            }
+        }
+    }
+
+    /* ---------------------------------------------------------------------
+     * 5. Audio / Media Deeper Runtime: WASAPI, xaudio2_9, mfreadwrite, dshow, avrt
+     * --------------------------------------------------------------------- */
+    {
+        /* WASAPI: CLSID_MMDeviceEnumerator + IID_IMMDeviceEnumerator */
+        if (pCoCI) {
+            static const GUID k_clsid_mmdev = { 0xbcde0395, 0xe52f, 0x467c, {0x8e,0x3d,0xc4,0x57,0x92,0x91,0x69,0x2e} };
+            static const GUID k_iid_mmdev   = { 0xa95664d2, 0x9614, 0x4f35, {0xa7,0x46,0xde,0x8d,0xb6,0x36,0x17,0xe6} };
+            void * volatile mmde = NULL;
+            PROBE_BEGIN("p6.media.wasapi.CoCreate.MMDevEnum");
+                void *m = NULL; _ret = (uint32_t)pCoCI(&k_clsid_mmdev, NULL, 1, &k_iid_mmdev, &m); mmde = m;
+            PROBE_END();
+            if (mmde) {
+                /* IMMDeviceEnumerator vtbl: [4]=GetDefaultAudioEndpoint [5]=GetDevice */
+                typedef HRESULT (WINAPI *fn_GetDefEp)(void *, int, int, void **);
+                typedef HRESULT (WINAPI *fn_GetDev)(void *, LPCWSTR, void **);
+                PROBE_BEGIN("p6.media.wasapi.GetDevice.missing");
+                    void *d = NULL; _ret = (uint32_t)((fn_GetDev)P6_VTBL(mmde)[5])(mmde, L"__no_such_dev_6__", &d); P6_REL(d);
+                PROBE_END();
+                PROBE_BEGIN("p6.media.wasapi.GetDevice.null_id");
+                    void *d = NULL; _ret = (uint32_t)((fn_GetDev)P6_VTBL(mmde)[5])(mmde, NULL, &d); P6_REL(d);
+                PROBE_END();
+                PROBE_BEGIN("p6.media.wasapi.GetDefaultEndpoint.bad_flow");
+                    void *d = NULL; _ret = (uint32_t)((fn_GetDefEp)P6_VTBL(mmde)[4])(mmde, 99, 0, &d); P6_REL(d);
+                PROBE_END();
+                PROBE_BEGIN("p6.media.wasapi.GetDefaultEndpoint.bad_role");
+                    void *d = NULL; _ret = (uint32_t)((fn_GetDefEp)P6_VTBL(mmde)[4])(mmde, 0, 99, &d); P6_REL(d);
+                PROBE_END();
+                void *m = mmde; P6_REL(m); mmde = NULL;
+            }
+        }
+
+        /* xaudio2_9.dll */
+        typedef HRESULT (WINAPI *fn_XAudio2Create)(void **, UINT32, UINT32);
+        fn_XAudio2Create pXa2 = (fn_XAudio2Create)gpa("xaudio2_9.dll", "XAudio2Create");
+        if (pXa2) {
+            PROBE_BEGIN("p6.media.xaudio2.Create.null_out");
+                _ret = (uint32_t)pXa2(NULL, 0, 1u);
+            PROBE_END();
+            PROBE_BEGIN("p6.media.xaudio2.Create.bad_flags");
+                void *x = NULL; _ret = (uint32_t)pXa2(&x, 0xFFFFu, 1u); P6_REL(x);
+            PROBE_END();
+            PROBE_BEGIN("p6.media.xaudio2.Create.bad_proc_0");
+                void *x = NULL; _ret = (uint32_t)pXa2(&x, 0, 0u); P6_REL(x);
+            PROBE_END();
+            void * volatile xa = NULL;
+            PROBE_BEGIN("p6.media.xaudio2.Create.valid");
+                void *x = NULL; _ret = (uint32_t)pXa2(&x, 0, 1u); xa = x;
+            PROBE_END();
+            if (xa) {
+                /* IXAudio2 vtbl: [5]=CreateSourceVoice */
+                typedef HRESULT (WINAPI *fn_CrtSrcV)(void *, void **, const void *, UINT32, float, void *, const void *, const void *);
+                PROBE_BEGIN("p6.media.xaudio2.CreateSourceVoice.null_fmt");
+                    void *sv = NULL;
+                    _ret = (uint32_t)((fn_CrtSrcV)P6_VTBL(xa)[5])(xa, &sv, NULL, 0, 2.0f, NULL, NULL, NULL);
+                PROBE_END();
+                void *x = xa; P6_REL(x); xa = NULL;
+            }
+        }
+
+        /* mfreadwrite.dll */
+        typedef HRESULT (WINAPI *fn_MfStart6)(ULONG, DWORD);
+        typedef HRESULT (WINAPI *fn_MfShut6)(void);
+        typedef HRESULT (WINAPI *fn_MfReaderUrl)(LPCWSTR, void *, void **);
+        fn_MfStart6    pMfS6 = (fn_MfStart6)gpa("mfplat.dll", "MFStartup");
+        fn_MfShut6     pMfE6 = (fn_MfShut6)gpa("mfplat.dll", "MFShutdown");
+        fn_MfReaderUrl pMfRd = (fn_MfReaderUrl)gpa("mfreadwrite.dll", "MFCreateSourceReaderFromURL");
+        if (pMfRd) {
+            volatile int mf6_up = (pMfS6 && SUCCEEDED(pMfS6(0x00020070u, 0))) ? 1 : 0;
+            PROBE_BEGIN("p6.media.mfreadwrite.FromURL.missing");
+                void *r = NULL; _ret = (uint32_t)pMfRd(L"C:\\__no_such_media_6__.mp4", NULL, &r); P6_REL(r);
+            PROBE_END();
+            PROBE_BEGIN("p6.media.mfreadwrite.FromURL.null_out");
+                _ret = (uint32_t)pMfRd(L"C:\\__no_such_media_6__.mp4", NULL, NULL);
+            PROBE_END();
+            PROBE_BEGIN("p6.media.mfreadwrite.FromURL.null_url");
+                void *r = NULL; _ret = (uint32_t)pMfRd(NULL, NULL, &r); P6_REL(r);
+            PROBE_END();
+            if (mf6_up && pMfE6) pMfE6();
+        }
+
+        /* dshow (quartz.dll): CLSID_FilterGraph + IID_IGraphBuilder */
+        if (pCoCI) {
+            static const GUID k_clsid_fg = { 0xe436ebb3, 0x524f, 0x11ce, {0x9f,0x53,0x00,0x20,0xaf,0x0b,0xa7,0x70} };
+            static const GUID k_iid_gb   = { 0x56a868a9, 0x0ad4, 0x11ce, {0xb0,0x3a,0x00,0x20,0xaf,0x0b,0xa7,0x70} };
+            void * volatile gb = NULL;
+            PROBE_BEGIN("p6.media.dshow.CoCreate.FilterGraph");
+                void *g = NULL; _ret = (uint32_t)pCoCI(&k_clsid_fg, NULL, 1, &k_iid_gb, &g); gb = g;
+            PROBE_END();
+            if (gb) {
+                /* IGraphBuilder vtbl: [6]=FindFilterByName [13]=RenderFile */
+                typedef HRESULT (WINAPI *fn_FindFlt)(void *, LPCWSTR, void **);
+                typedef HRESULT (WINAPI *fn_RenderF)(void *, LPCWSTR, LPCWSTR);
+                PROBE_BEGIN("p6.media.dshow.RenderFile.missing");
+                    _ret = (uint32_t)((fn_RenderF)P6_VTBL(gb)[13])(gb, L"C:\\__no_such_media_6__.mp4", NULL);
+                PROBE_END();
+                PROBE_BEGIN("p6.media.dshow.RenderFile.null");
+                    _ret = (uint32_t)((fn_RenderF)P6_VTBL(gb)[13])(gb, NULL, NULL);
+                PROBE_END();
+                PROBE_BEGIN("p6.media.dshow.FindFilterByName.missing");
+                    void *f = NULL; _ret = (uint32_t)((fn_FindFlt)P6_VTBL(gb)[6])(gb, L"__none_6__", &f); P6_REL(f);
+                PROBE_END();
+                PROBE_BEGIN("p6.media.dshow.FindFilterByName.null_out");
+                    _ret = (uint32_t)((fn_FindFlt)P6_VTBL(gb)[6])(gb, L"__none_6__", NULL);
+                PROBE_END();
+                void *g = gb; P6_REL(g); gb = NULL;
+            }
+        }
+
+        /* avrt.dll */
+        typedef HANDLE (WINAPI *fn_AvSetMmW)(LPCWSTR, DWORD *);
+        typedef BOOL   (WINAPI *fn_AvRevMm)(HANDLE);
+        fn_AvSetMmW pAvS = (fn_AvSetMmW)gpa("avrt.dll", "AvSetMmThreadCharacteristicsW");
+        fn_AvRevMm  pAvR = (fn_AvRevMm)gpa("avrt.dll", "AvRevertMmThreadCharacteristics");
+        if (pAvS && pAvR) {
+            PROBE_BEGIN("p6.media.avrt.SetMmThreadW.unknown_task");
+                DWORD idx = 0; HANDLE h = pAvS(L"__NoSuchTTTask6__", &idx);
+                _ret = h != NULL ? 1u : 0u;
+                if (h) pAvR(h);
+            PROBE_END();
+            PROBE_BEGIN("p6.media.avrt.SetMmThreadW.null_task");
+                DWORD idx = 0; HANDLE h = pAvS(NULL, &idx);
+                _ret = h != NULL ? 1u : 0u;
+                if (h) pAvR(h);
+            PROBE_END();
+            PROBE_BEGIN("p6.media.avrt.SetMmThreadW.null_idx");
+                HANDLE h = pAvS(L"Audio", NULL);
+                _ret = h != NULL ? 1u : 0u;
+                if (h) pAvR(h);
+            PROBE_END();
+            PROBE_BEGIN("p6.media.avrt.RevertMmThread.null");
+                _ret = (uint32_t)pAvR(NULL);
+            PROBE_END();
+        }
+    }
+
+    #undef P6_REL
+    #undef P6_VTBL
+}
+
 int main(void)
 {
 #ifndef _MSC_VER
@@ -6159,6 +7855,7 @@ int main(void)
     probe_pass3_com_shell_net_dx();
     probe_pass4_graphics();
     probe_pass5_media_sec_net_shell();
+    probe_pass6_crt_com_ui_sys_media();
 
     DeleteFileW(g_tmp_file);
     return 0;

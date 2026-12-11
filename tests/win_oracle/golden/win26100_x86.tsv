@@ -1169,3 +1169,262 @@ p5.shell.comctl32.InitCommonControlsEx.valid	OK	0x1	UNCHANGED
 p5.shell.comctl32.ImageList_GetImageCount.null	OK	0x0	UNCHANGED	
 p5.shell.comctl32.ImageList_Destroy.null	OK	0x0	UNCHANGED	
 p5.shell.comctl32.ImageList_Add.null	OK	0xffffffff	UNCHANGED	
+p6.crt.ucrt._wopen.not_found	OK	0xffffffff	0x2	errno=2
+p6.crt.ucrt._wopen.empty	OK	0xffffffff	0x3	errno=2
+p6.crt.ucrt._wopen.null	OK	0xffffffff	UNCHANGED	errno=22
+p6.crt.ucrt._wfopen_s.not_found	OK	0x2	0x2	
+p6.crt.ucrt._wfopen_s.empty	OK	0x16	UNCHANGED	
+p6.crt.ucrt._wfopen_s.bad_mode	OK	0x16	UNCHANGED	
+p6.crt.ucrt._wfopen_s.null_out	OK	0x16	UNCHANGED	
+p6.crt.ucrt.fopen_s.null_out	OK	0x16	UNCHANGED	
+p6.crt.ucrt.fopen_s.null_name	OK	0x16	UNCHANGED	
+p6.crt.ucrt.fopen_s.not_found	OK	0x2	0x2	
+p6.crt.ucrt.memcpy_s.too_small	OK	0x22	UNCHANGED	
+p6.crt.ucrt.memcpy_s.null_dst	OK	0x16	UNCHANGED	
+p6.crt.ucrt.memcpy_s.null_src	OK	0x16	UNCHANGED	
+p6.crt.ucrt.memcpy_s.ok	OK	0x0	UNCHANGED	eq=1
+p6.crt.ucrt.memcpy_s.zero_cnt	OK	0x0	UNCHANGED	
+p6.crt.ucrt.strcpy_s.too_small	OK	0x22	UNCHANGED	
+p6.crt.ucrt.strcpy_s.null_dst	OK	0x16	UNCHANGED	
+p6.crt.ucrt.strcpy_s.null_src	OK	0x16	UNCHANGED	
+p6.crt.ucrt.strcpy_s.ok	OK	0x0	UNCHANGED	eq=1
+p6.crt.ucrt.wcscpy_s.too_small	OK	0x22	UNCHANGED	
+p6.crt.ucrt.wcscpy_s.null_dst	OK	0x16	UNCHANGED	
+p6.crt.ucrt.wcscpy_s.ok	OK	0x0	UNCHANGED	eq=1
+p6.crt.ucrt.strncpy_s.too_small	OK	0x22	UNCHANGED	
+p6.crt.ucrt.strncpy_s.ok	OK	0x0	UNCHANGED	eq=1
+p6.crt.ucrt.strtol.overflow	OK	0x7fffffff	UNCHANGED	errno=34
+p6.crt.ucrt.strtol.bad_base	OK	0x0	UNCHANGED	errno=22
+p6.crt.ucrt.strtol.hex_ok	OK	0x1af	UNCHANGED	errno=0
+p6.crt.ucrt.strtol.oct_ok	OK	0x1ed	UNCHANGED	errno=0
+p6.crt.ucrt.strtol.trailing	OK	0x2a	UNCHANGED	errno=0 ch=x
+p6.crt.ucrt.wcstol.overflow	OK	0x7fffffff	UNCHANGED	errno=34
+p6.crt.ucrt.wcstol.bad_base	OK	0x0	UNCHANGED	errno=22
+p6.crt.ucrt.wcstol.hex_ok	OK	0x2b	UNCHANGED	errno=0
+p6.crt.ucrt.wcstol.neg_dec	OK	0xffffffef	UNCHANGED	errno=0
+p6.crt.ucrt.strtod.overflow	OK	0x1	UNCHANGED	errno=34
+p6.crt.ucrt.strtod.ok	OK	0x1	UNCHANGED	errno=0
+p6.crt.ucrt._waccess_s.not_found	OK	0x2	0x2	
+p6.crt.ucrt._waccess_s.bad_mode	OK	0x16	UNCHANGED	
+p6.crt.ucrt._wstat64.not_found	OK	0xffffffff	0x2	errno=2
+p6.crt.ucrt._mkdir.empty	OK	0xffffffff	0x3	errno=2
+p6.crt.ucrt._rmdir.missing	OK	0xffffffff	0x2	errno=2
+p6.crt.ucrt.strerror_s.small_buf	OK	0x0	UNCHANGED	
+p6.crt.ucrt.strerror_s.ok	OK	0x0	UNCHANGED	nonempty=1
+p6.crt.ucrt.errno.roundtrip	OK	0x0	UNCHANGED	e=22
+p6.crt.ucrt.setlocale.bad	OK	0x0	UNCHANGED	
+p6.crt.ucrt.setlocale.c	OK	0x1	UNCHANGED	
+p6.crt.ucrt._isnan.nan	OK	0x1	UNCHANGED	
+p6.crt.ucrt._isnan.inf	OK	0x0	UNCHANGED	
+p6.crt.ucrt._finite.inf	OK	0x0	UNCHANGED	
+p6.crt.ucrt._finite.normal	OK	0x1	UNCHANGED	
+p6.crt.ucrt._mktime64.before_1970	OK	0xffffffff	UNCHANGED	
+p6.crt.ucrt._gmtime64_s.negative	OK	0x0	UNCHANGED	
+p6.crt.ucrt._gmtime64_s.epoch_0	OK	0x0	UNCHANGED	yr=70 m=0 d=1
+p6.crt.ucrt._gmtime64_s.null_out	OK	0x16	UNCHANGED	
+p6.crt.msvcrt._vsnprintf.trunc	OK	0xffffffff	UNCHANGED	
+p6.crt.msvcrt._vsnprintf.ok	OK	0x2	UNCHANGED	eq=1
+p6.crt.msvcrt._snprintf.trunc	OK	0xffffffff	UNCHANGED	
+p6.crt.msvcrt._snprintf.ok	OK	0x2	UNCHANGED	eq=1
+p6.crt.msvcrt._snwprintf.trunc	OK	0xffffffff	UNCHANGED	
+p6.crt.msvcrt._snwprintf.ok	OK	0x1	UNCHANGED	eq=1
+p6.crt.msvcrt.swprintf.ok	OK	0x2	UNCHANGED	eq=1
+p6.crt.vcruntime.eh_export	OK	0x1	UNCHANGED	
+p6.crt.vcruntime.ti_compare.eq	OK	0x0	UNCHANGED	
+p6.crt.vcruntime.ti_compare.ne	OK	0xffffffff	UNCHANGED	
+p6.crt.vcruntime.memchr.past_nul	OK	0x4	UNCHANGED	
+p6.crt.vcruntime.memchr.zero_len	OK	0x0	UNCHANGED	
+p6.crt.vcruntime.memcmp.unsigned	OK	0x1	UNCHANGED	
+p6.crt.vcruntime.strstr.empty_needle	OK	0x1	UNCHANGED	
+p6.crt.vcruntime.strstr.miss	OK	0x0	UNCHANGED	
+p6.com.ole32.StgCreateDocfile.null_out	OK	0x80030009	UNCHANGED	
+p6.com.ole32.StgCreateDocfile.bad_flag	OK	0x800300ff	UNCHANGED	
+p6.com.ole32.StgCreateDocfile.null_name_del	OK	0x0	0x0	
+p6.com.ole32.StgCreateDocfile.valid	OK	0x0	0x0	
+p6.com.ole32.IStorage.CreateStream.valid	OK	0x0	UNCHANGED	
+p6.com.ole32.IStorage.CreateStream.bad_flag	OK	0x800300ff	UNCHANGED	
+p6.com.ole32.IStorage.OpenStream.missing	OK	0x80030002	UNCHANGED	
+p6.com.ole32.IStorage.DestroyElement.missing	OK	0x80030002	UNCHANGED	
+p6.com.ole32.IStorage.Stat.noname	OK	0x0	UNCHANGED	
+p6.com.ole32.StgOpenStorage.missing	OK	0x80030002	0x2	
+p6.com.ole32.StgOpenStorage.bad_flag	OK	0x800300ff	UNCHANGED	
+p6.com.ole32.CreateBindCtx.bad_rsvd	OK	0x0	UNCHANGED	
+p6.com.ole32.CreateBindCtx.null_out	OK	0x80070057	UNCHANGED	
+p6.com.ole32.CreateBindCtx.valid	OK	0x0	UNCHANGED	
+p6.com.ole32.CreateFileMoniker.empty	OK	0x0	UNCHANGED	
+p6.com.ole32.CreateFileMoniker.valid	OK	0x0	UNCHANGED	
+p6.com.ole32.IMoniker.GetDisplayName	OK	0x0	UNCHANGED	eq=1
+p6.com.ole32.CreateItemMoniker.null_out	OK	0x80070057	UNCHANGED	
+p6.com.ole32.CreateItemMoniker.null_delim	OK	0x0	UNCHANGED	
+p6.com.ole32.CreateItemMoniker.valid	OK	0x0	UNCHANGED	
+p6.com.ole32.CoMarshalIT.null_unk	OK	0x80070057	UNCHANGED	
+p6.com.ole32.CoMarshalIT.null_out	OK	0x80070057	UNCHANGED	
+p6.com.oleaut32.VarDecFromI4.ok	OK	0x0	UNCHANGED	lo=10
+p6.com.oleaut32.VarDecAdd.ok	OK	0x0	UNCHANGED	lo=12
+p6.com.oleaut32.VarDecDiv.ok	OK	0x0	UNCHANGED	lo=5
+p6.com.oleaut32.VarDecDiv.div_zero	OK	0x80020012	UNCHANGED	
+p6.com.oleaut32.VarCyFromR8.overflow	OK	0x8002000a	UNCHANGED	
+p6.com.oleaut32.VarCyFromR8.ok	OK	0x0	UNCHANGED	cy=123400
+p6.com.oleaut32.SysTimeToVarTime.invalid	OK	0x0	UNCHANGED	
+p6.com.oleaut32.SysTimeToVarTime.valid	OK	0x1	UNCHANGED	day=36526
+p6.com.oleaut32.VarTimeToSysTime.invalid	OK	0x0	UNCHANGED	
+p6.com.oleaut32.VarTimeToSysTime.valid	OK	0x1	UNCHANGED	y=2000 m=1 d=1
+p6.com.oleaut32.LoadTypeLib.not_found	OK	0x80029c4a	0x0	
+p6.com.oleaut32.LoadTypeLib.null	OK	0x80070057	UNCHANGED	
+p6.com.oleaut32.CreateDispTypeInfo.null_idata	OK	0x0	0x0	
+p6.com.oleaut32.CreateDispTypeInfo.null_out	EXC	0xc0000005	-	
+p6.com.oleaut32.SysAllocStringByteLen.odd_5	OK	0x5	0x0	
+p6.com.oleaut32.SysStringByteLen.null	OK	0x0	UNCHANGED	
+p6.com.msxml6.CoCreate.DOMDocument60	OK	0x0	0x36b7	
+p6.com.msxml6.loadXML.malformed	OK	0x1	0x0	ok=0
+p6.com.msxml6.loadXML.valid	OK	0x0	0x0	ok=-1
+p6.com.msxml6.selectSingleNode.hit	OK	0x0	0x0	nonnull=1
+p6.com.msxml6.selectSingleNode.miss	OK	0x1	0x0	nonnull=0
+p6.com.vbscript.CoCreate.VBScript	OK	0x0	0x36b7	
+p6.com.vbscript.GetScriptState.init	OK	0x0	UNCHANGED	st=0
+p6.com.vbscript.SetScriptState.no_site	OK	0x8000ffff	UNCHANGED	
+p6.com.vbscript.Close	OK	0x0	UNCHANGED	
+p6.com.combase.WinCreateString.null_len5	OK	0x80004003	0x0	
+p6.com.combase.WinCreateString.len0	OK	0x0	UNCHANGED	null=1
+p6.com.combase.WinCreateString.valid	OK	0x0	UNCHANGED	len=5 eq=1
+p6.com.combase.WinGetStringRawBuf.null	OK	0x1	UNCHANGED	len=0
+p6.com.combase.WinDeleteString.null	OK	0x0	UNCHANGED	
+p6.com.combase.RoInitialize.sta_on_mta	OK	0x1	UNCHANGED	
+p6.com.combase.RoInitialize.mta	OK	0x80010106	UNCHANGED	
+p6.com.combase.RoGetActFactory.unknown	OK	0x80040154	0x36b0	
+p6.com.combase.RoGetActFactory.null_out	EXC	0xc0000005	-	
+p6.ui.user32.AppendMenuW.valid	OK	0x1	UNCHANGED	
+p6.ui.user32.GetMenuItemCount.1	OK	0x1	UNCHANGED	
+p6.ui.user32.GetMenuItemInfoW.missing_pos	OK	0x0	0x5b0	
+p6.ui.user32.GetMenuItemInfoW.bad_cbSize	OK	0x0	0x57	
+p6.ui.user32.GetMenuItemInfoW.valid	OK	0x1	UNCHANGED	id=101
+p6.ui.user32.DestroyMenu.valid	OK	0x1	UNCHANGED	
+p6.ui.user32.DestroyMenu.bogus	OK	0x0	0x579	
+p6.ui.user32.GetMenuItemCount.null	OK	0xffffffff	0x579	
+p6.ui.user32.GetScrollInfo.bogus_hwnd	OK	0x0	0x578	
+p6.ui.user32.GetScrollInfo.bad_cbSize	OK	0x0	UNCHANGED	
+p6.ui.user32.SetScrollInfo.bogus_hwnd	OK	0x0	0x578	
+p6.ui.user32.SetScrollInfo.bad_cbSize	OK	0x0	UNCHANGED	
+p6.ui.user32.GetRawInputDevList.bad_cbSize	OK	0xffffffff	0x57	
+p6.ui.user32.GetRawInputDevList.null_cnt	OK	0xffffffff	0x3e6	
+p6.ui.user32.GetRawInputData.null_h	OK	0xffffffff	0x6	
+p6.ui.user32.GetRawInputData.bad_cbSize	OK	0xffffffff	0x57	
+p6.ui.user32.RegRawInputDevs.null	OK	0x0	0x57	
+p6.ui.user32.RegRawInputDevs.bad_cbSize	OK	0x0	0x57	
+p6.ui.user32.GetKeyboardLayoutNameW	OK	0x1	UNCHANGED	len=8
+p6.ui.user32.MapVirtualKeyW.vk_a	OK	0x1e	UNCHANGED	
+p6.ui.user32.MapVirtualKeyW.bad_type	OK	0x0	0x57	
+p6.ui.user32.GetSystemMetrics.neg_999	OK	0x0	0x57	
+p6.ui.user32.GetSystemMetrics.pos_9999	OK	0x0	0x57	
+p6.ui.imm32.GetContext.null	OK	0x0	UNCHANGED	
+p6.ui.imm32.GetContext.bogus	OK	0x0	0x578	
+p6.ui.imm32.ReleaseContext.null_null	OK	0x1	UNCHANGED	
+p6.ui.imm32.CreateContext	OK	0x1	UNCHANGED	
+p6.ui.imm32.GetOpenStatus.fresh	OK	0x0	0x0	
+p6.ui.imm32.DestroyContext.valid	OK	0x1	UNCHANGED	
+p6.ui.imm32.DestroyContext.null	OK	0x0	0x6	
+p6.ui.imm32.GetCompStringW.null	OK	0x0	UNCHANGED	
+p6.ui.comctl32.ListView.create	OK	0x1	UNCHANGED	
+p6.ui.comctl32.ListView.get_count	OK	0x0	UNCHANGED	
+p6.ui.comctl32.ListView.get_item_oob	OK	0x0	UNCHANGED	
+p6.ui.comctl32.ListView.del_item_oob	OK	0x0	UNCHANGED	
+p6.ui.comctl32.TreeView.get_count	OK	0x0	0x0	
+p6.ui.comctl32.TabControl.get_count	OK	0x0	0x0	
+p6.ui.comdlg32.GetOpenFileNameW.null	OK	0x0	0x0	cderr=0x2
+p6.ui.comdlg32.ChooseColorW.null	OK	0x0	0x0	cderr=0x2
+p6.ui.comdlg32.ChooseFontW.null	OK	0x0	0x0	cderr=0x2
+p6.ui.uxtheme.OpenThemeData.null_hwnd	OK	0x1	0x0	
+p6.ui.uxtheme.CloseThemeData.null	OK	0x80070006	UNCHANGED	
+p6.ui.uxtheme.GetThemePartSize.null	OK	0x80070006	UNCHANGED	
+p6.ui.uxtheme.IsThemeActive	OK	0x1	0x0	
+p6.ui.uxtheme.IsAppThemed	OK	0x1	0x0	
+p6.ui.riched20.CreateTextServices.export	OK	0x1	UNCHANGED	
+p6.ui.riched20.RichEdit20W.create	OK	0x1	UNCHANGED	
+p6.ui.riched20.RichEdit20W.gettextlen	OK	0x0	UNCHANGED	
+p6.sys.setupapi.CreateDevInfoList	OK	0x1	0x0	
+p6.sys.setupapi.EnumDevInfo.empty	OK	0x0	0x103	
+p6.sys.setupapi.EnumDevInfo.bad_cbSize	OK	0x0	0x103	
+p6.sys.setupapi.DestroyDevInfoList.invalid	OK	0x0	0x6	
+p6.sys.setupapi.GetClassDevsW.bad_flags	OK	0x0	0x57	
+p6.sys.cfgmgr32.LocateDevNodeW.bad_id	OK	0xd	UNCHANGED	
+p6.sys.cfgmgr32.LocateDevNodeW.bad_flags	OK	0x4	UNCHANGED	
+p6.sys.cfgmgr32.GetParent.bad_devinst	OK	0x5	UNCHANGED	
+p6.sys.hid.GetHidGuid	OK	0x1	UNCHANGED	
+p6.sys.hid.GetAttributes.invalid_h	OK	0x0	0x6	
+p6.sys.hid.GetAttributes.bad_size	OK	0x0	0x6	
+p6.sys.hid.HidP_GetCaps.null_ppd	OK	0xc0110001	UNCHANGED	
+p6.sys.powrprof.CallNtPowerInfo.bad_level	OK	0xc000000d	UNCHANGED	
+p6.sys.powrprof.CallNtPowerInfo.small_buf	OK	0xc0000023	0x0	
+p6.sys.powrprof.PowerGetActiveScheme.null_out	EXC	0xc0000005	-	
+p6.sys.powrprof.PowerGetActiveScheme.valid	OK	0x0	UNCHANGED	nonnull=1
+p6.sys.wtsapi32.QuerySessionW.bad_sess	OK	0x0	0x1b6e	
+p6.sys.wtsapi32.QuerySessionW.bad_class	OK	0x0	0x57	
+p6.sys.wtsapi32.WTSFreeMemory.null	OK	0x1	UNCHANGED	
+p6.sys.netapi32.BufferAllocate.64	OK	0x0	UNCHANGED	
+p6.sys.netapi32.BufferSize.64	OK	0x0	UNCHANGED	sz=64
+p6.sys.netapi32.BufferFree.valid	OK	0x0	UNCHANGED	
+p6.sys.netapi32.BufferAllocate.null_out	OK	0x57	UNCHANGED	
+p6.sys.netapi32.BufferFree.null	OK	0x0	UNCHANGED	
+p6.sys.wintrust.WinVerifyTrust.null_both	EXC	0xc0000005	-	
+p6.sys.wintrust.WinVerifyTrust.bogus_action	EXC	0xc0000005	-	
+p6.sys.ncrypt.OpenStorageProv.ms_ksp	OK	0x0	0x0	
+p6.sys.ncrypt.OpenKey.missing	OK	0x80090016	UNCHANGED	
+p6.sys.ncrypt.FreeObject.valid	OK	0x0	UNCHANGED	
+p6.sys.ncrypt.FreeObject.zero	OK	0x80090026	UNCHANGED	
+p6.sys.dbghelp.SymInitialize.bogus	OK	0x0	0xc000000b	
+p6.sys.dbghelp.SymCleanup.bogus	OK	0x0	0x6	
+p6.sys.dbghelp.SymFromAddr.uninit	OK	0x0	0x6	
+p6.sys.dbghelp.ImageNtHeader.null	OK	0x0	0xc1	
+p6.sys.dbghelp.ImageNtHeader.self	OK	0x1	UNCHANGED	
+p6.sys.dbghelp.ImageRvaToVa.null	OK	0x0	0x57	
+p6.sys.psapi.GetProcMemInfo.bogus_h	OK	0x0	0x6	
+p6.sys.psapi.GetProcMemInfo.bad_cb	OK	0x0	0x7a	
+p6.sys.psapi.GetModInfo.bogus_h	OK	0x0	0x6	
+p6.sys.psapi.GetModInfo.bad_cb	OK	0x0	0x7a	
+p6.sys.psapi.EnumProcModules.bogus_h	OK	0x0	0x6	
+p6.sys.psapi.EnumProcModules.null_needed	OK	0x0	0x3e6	
+p6.sys.wevtapi.OpenChannelCfg.missing	OK	0x0	0x3a9f	
+p6.sys.wevtapi.OpenChannelCfg.null	OK	0x0	0x57	
+p6.sys.wevtapi.EvtClose.null	OK	0x0	0x6	
+p6.sys.wbemprox.CoCreate.WbemLocator	OK	0x0	0x36b7	
+p6.sys.wbemprox.ConnectServer.bad_ns	OK	0x8004100e	0x0	
+p6.sys.msi.OpenDatabaseW.not_found	OK	0x6e	0x0	
+p6.sys.msi.OpenDatabaseW.create_direct	OK	0x0	0x0	
+p6.sys.msi.OpenViewW.bad_sql	OK	0x64f	0x0	
+p6.sys.msi.OpenViewW.create_table	OK	0x0	0x0	
+p6.sys.msi.ViewExecute.create_table	OK	0x0	0x0	
+p6.sys.msi.OpenViewW.select	OK	0x0	0x0	
+p6.sys.msi.ViewExecute.select	OK	0x0	0x0	
+p6.sys.msi.ViewFetch.empty	OK	0x103	UNCHANGED	
+p6.sys.msi.CloseHandle.bogus	OK	0x6	UNCHANGED	
+p6.sys.cabinet.FDICreate.null_cbs	EXC	0xc0000005	-	
+p6.sys.cabinet.FDIDestroy.null	OK	0x0	UNCHANGED	
+p6.sys.propsys.GetPropKey.title	OK	0x0	0x2	pid=2
+p6.sys.propsys.GetPropKey.unknown	OK	0x8002802b	0x0	
+p6.sys.propsys.GetPropKey.null_out	EXC	0xc0000005	-	
+p6.sys.propsys.GetPropKey.null_name	EXC	0xc0000005	-	
+p6.sys.propsys.PropVariantClear.empty	OK	0x0	UNCHANGED	
+p6.sys.propsys.PropVariantClear.null	OK	0x0	UNCHANGED	
+p6.sys.propsys.InitPropVarStrVec.valid	OK	0x0	UNCHANGED	vt=0x101f
+p6.media.wasapi.CoCreate.MMDevEnum	OK	0x0	0x36b7	
+p6.media.wasapi.GetDevice.missing	OK	0x80070057	UNCHANGED	
+p6.media.wasapi.GetDevice.null_id	OK	0x80004003	UNCHANGED	
+p6.media.wasapi.GetDefaultEndpoint.bad_flow	OK	0x80070057	0x12a	
+p6.media.wasapi.GetDefaultEndpoint.bad_role	OK	0x80070057	UNCHANGED	
+p6.media.xaudio2.Create.null_out	OK	0x88960001	UNCHANGED	
+p6.media.xaudio2.Create.bad_flags	OK	0x88960001	UNCHANGED	
+p6.media.xaudio2.Create.bad_proc_0	OK	0x0	0x0	
+p6.media.xaudio2.Create.valid	OK	0x0	0x0	
+p6.media.xaudio2.CreateSourceVoice.null_fmt	OK	0x88960001	UNCHANGED	
+p6.media.mfreadwrite.FromURL.missing	OK	0x80070002	0x0	
+p6.media.mfreadwrite.FromURL.null_out	OK	0x80004003	UNCHANGED	
+p6.media.mfreadwrite.FromURL.null_url	OK	0x80070057	UNCHANGED	
+p6.media.dshow.CoCreate.FilterGraph	OK	0x0	0x36b7	
+p6.media.dshow.RenderFile.missing	OK	0x80040216	0x2	
+p6.media.dshow.RenderFile.null	OK	0x80004003	UNCHANGED	
+p6.media.dshow.FindFilterByName.missing	OK	0x80040216	UNCHANGED	
+p6.media.dshow.FindFilterByName.null_out	OK	0x80004003	UNCHANGED	
+p6.media.avrt.SetMmThreadW.unknown_task	OK	0x0	0x60e	
+p6.media.avrt.SetMmThreadW.null_task	EXC	0xc0000005	-	
+p6.media.avrt.SetMmThreadW.null_idx	EXC	0xc0000005	-	
+p6.media.avrt.RevertMmThread.null	OK	0x0	0x6	

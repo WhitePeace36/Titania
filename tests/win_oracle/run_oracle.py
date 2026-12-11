@@ -63,6 +63,12 @@ NON_GLE_PREFIXES = (
     "p5.shell.oleaut32.",
     "p5.shell.shell32.GetFolderPathW.", "p5.shell.shell32.ParseDisplayName.", "p5.shell.shell32.SHFileOperationW.",
     "p5.shell.shlwapi.UrlCanonicalizeW.", "p5.shell.shlwapi.MemStream.",
+    "p6.crt.ucrt.", "p6.crt.msvcrt.", "p6.crt.vcruntime.",
+    "p6.com.ole32.", "p6.com.oleaut32.", "p6.com.msxml6.", "p6.com.vbscript.", "p6.com.combase.",
+    "p6.ui.uxtheme.CloseThemeData.", "p6.ui.uxtheme.GetThemePartSize.",
+    "p6.sys.cfgmgr32.", "p6.sys.powrprof.", "p6.sys.netapi32.", "p6.sys.wintrust.",
+    "p6.sys.ncrypt.", "p6.sys.msi.", "p6.sys.propsys.", "p6.sys.wbemprox.", "p6.sys.cabinet.",
+    "p6.media.wasapi.", "p6.media.xaudio2.", "p6.media.mfreadwrite.", "p6.media.dshow.",
 )
 
 
