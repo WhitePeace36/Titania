@@ -4467,7 +4467,7 @@ static void test_known_dlls(void)
                 if (m_ed_rva) {
                     const IMAGE_EXPORT_DIRECTORY *led = (const IMAGE_EXPORT_DIRECTORY *)((const unsigned char *)loaded + l_ed_rva);
                     const IMAGE_EXPORT_DIRECTORY *med = (const IMAGE_EXPORT_DIRECTORY *)(b + m_ed_rva);
-                    CHECK(med->NumberOfNames > 0 && med->NumberOfNames == led->NumberOfNames && med->NumberOfFunctions == med->NumberOfNames);
+                    CHECK(med->NumberOfNames > 0 && med->NumberOfNames == led->NumberOfNames && med->NumberOfFunctions == led->NumberOfFunctions && med->NumberOfFunctions >= med->NumberOfNames);
                     const DWORD *mnames = (const DWORD *)(b + med->AddressOfNames);
                     const DWORD *mfuncs = (const DWORD *)(b + med->AddressOfFunctions);
                     const WORD *mords = (const WORD *)(b + med->AddressOfNameOrdinals);

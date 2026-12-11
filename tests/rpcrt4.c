@@ -76,7 +76,7 @@ int main(void)
             IMAGE_DATA_DIRECTORY *dd = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
             CHECK(nt->Signature == IMAGE_NT_SIGNATURE && dd->VirtualAddress != 0 && dd->Size > 0);
             IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)(rb + dd->VirtualAddress);
-            CHECK(ed->NumberOfNames >= 50 && ed->NumberOfNames == ed->NumberOfFunctions);
+            CHECK(ed->NumberOfNames >= 50 && ed->NumberOfFunctions >= ed->NumberOfNames);
             DWORD *names = (DWORD *)(rb + ed->AddressOfNames);
             DWORD *funcs = (DWORD *)(rb + ed->AddressOfFunctions);
             WORD *ords = (WORD *)(rb + ed->AddressOfNameOrdinals);

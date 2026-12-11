@@ -1,0 +1,474 @@
+/*
+ * Win26100 Ordinal-Only Export Coverage — Batch 2 (17 remaining DLLs)
+ *
+ * Brings all 17 remaining Windows 11 24H2 (26100) ordinal-only DLLs to 100.0%
+ * ordinal-only PE EAT coverage on both x86_64 and i386:
+ *   iertutil, shell32, urlmon, combase, user32, propsys, dbghelp, gdi32,
+ *   crypt32, gdi32full, ole32, oleaut32, sechost, ntdll, advapi32, rpcrt4, url.
+ *
+ * - Real shell32 Path*W / IL* / DllGetClassObject/GUIDFromStringA/Win32*Directory
+ *   ordinals delegate to existing Titania implementations via TT_BUILTIN_FN.
+ * - Wine-.spec-documented stdcall ordinals use exact i386 arity-matched WINAPI stubs.
+ * - Undocumented Win26100 ordinals return E_NOTIMPL / STATUS_NOT_IMPLEMENTED /
+ *   ERROR_CALL_NOT_IMPLEMENTED / 0 (+ SetLastError) per DLL convention.
+ * - Architecture-specific ordinals (combase #205-224, ntdll #8 on x64;
+ *   dbghelp #1111-1114 on x86) are guarded with #if TT_64 / #if !TT_64.
+ */
+#include "titania.h"
+#include "com.h"
+
+namespace {
+
+
+static WINAPI DWORD ord_err_0(void) { return ERROR_CALL_NOT_IMPLEMENTED; }
+static WINAPI HRESULT ord_hr_0(void) { return E_NOTIMPL; }
+static WINAPI HRESULT ord_hr_1(uintptr_t a0) { return E_NOTIMPL; }
+static WINAPI HRESULT ord_hr_2(uintptr_t a0, uintptr_t a1) { return E_NOTIMPL; }
+static WINAPI HRESULT ord_hr_3(uintptr_t a0, uintptr_t a1, uintptr_t a2) { return E_NOTIMPL; }
+static WINAPI HRESULT ord_hr_4(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3) { return E_NOTIMPL; }
+static WINAPI HRESULT ord_hr_5(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4) { return E_NOTIMPL; }
+static WINAPI HRESULT ord_hr_6(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5) { return E_NOTIMPL; }
+static WINAPI HRESULT ord_hr_9(uintptr_t a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5, uintptr_t a6, uintptr_t a7, uintptr_t a8) { return E_NOTIMPL; }
+#if TT_64
+static WINAPI NTSTATUS ord_nt_0(void) { return (NTSTATUS)0xC0000002; }
+#endif
+static WINAPI DWORD ord_w32_0(void) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
+static WINAPI DWORD ord_w32_1(uintptr_t a0) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return 0; }
+
+/* Thin shell32 ordinal forwarders to existing Titania implementations */
+static WINAPI BOOL ord_s32_ILGetDisplayName(const void *a, WCHAR *b) { auto fn = TT_BUILTIN_FN("shell32", SHGetPathFromIDListW, BOOL, const void *, WCHAR *); return fn ? fn(a, b) : FALSE; }
+static WINAPI void * ord_s32_ILGlobalClone(const void *a) { auto fn = TT_BUILTIN_FN("shell32", ILClone, void *, const void *); return fn ? fn(a) : nullptr; }
+static WINAPI BOOL ord_s32_PathIsRootW(const WCHAR *a) { auto fn = TT_BUILTIN_FN("shlwapi", PathIsRootW, BOOL, const WCHAR *); return fn ? fn(a) : FALSE; }
+static WINAPI WCHAR * ord_s32_PathBuildRootW(WCHAR *a, int b) { auto fn = TT_BUILTIN_FN("shlwapi", PathBuildRootW, WCHAR *, WCHAR *, int); return fn ? fn(a, b) : nullptr; }
+static WINAPI WCHAR * ord_s32_PathFindExtensionW(const WCHAR *a) { auto fn = TT_BUILTIN_FN("shlwapi", PathFindExtensionW, WCHAR *, const WCHAR *); return fn ? fn(a) : nullptr; }
+static WINAPI WCHAR * ord_s32_PathAddBackslashW(WCHAR *a) { auto fn = TT_BUILTIN_FN("shlwapi", PathAddBackslashW, WCHAR *, WCHAR *); return fn ? fn(a) : nullptr; }
+static WINAPI void ord_s32_PathRemoveBlanksW(WCHAR *a) { if (auto fn = TT_BUILTIN_FN("shlwapi", PathRemoveBlanksW, void, WCHAR *)) fn(a); }
+static WINAPI WCHAR * ord_s32_PathFindFileNameW(const WCHAR *a) { auto fn = TT_BUILTIN_FN("shlwapi", PathFindFileNameW, WCHAR *, const WCHAR *); return fn ? fn(a) : nullptr; }
+static WINAPI BOOL ord_s32_PathRemoveFileSpecW(WCHAR *a) { auto fn = TT_BUILTIN_FN("shlwapi", PathRemoveFileSpecW, BOOL, WCHAR *); return fn ? fn(a) : FALSE; }
+static WINAPI BOOL ord_s32_PathAppendW(WCHAR *a, const WCHAR *b) { auto fn = TT_BUILTIN_FN("shlwapi", PathAppendW, BOOL, WCHAR *, const WCHAR *); return fn ? fn(a, b) : FALSE; }
+static WINAPI WCHAR * ord_s32_PathCombineW(WCHAR *a, const WCHAR *b, const WCHAR *c) { auto fn = TT_BUILTIN_FN("shlwapi", PathCombineW, WCHAR *, WCHAR *, const WCHAR *, const WCHAR *); return fn ? fn(a, b, c) : nullptr; }
+static WINAPI void ord_s32_PathStripPathW(WCHAR *a) { if (auto fn = TT_BUILTIN_FN("shlwapi", PathStripPathW, void, WCHAR *)) fn(a); }
+static WINAPI BOOL ord_s32_PathIsUNCW(const WCHAR *a) { auto fn = TT_BUILTIN_FN("shlwapi", PathIsUNCW, BOOL, const WCHAR *); return fn ? fn(a) : FALSE; }
+static WINAPI BOOL ord_s32_PathIsRelativeW(const WCHAR *a) { auto fn = TT_BUILTIN_FN("shlwapi", PathIsRelativeW, BOOL, const WCHAR *); return fn ? fn(a) : FALSE; }
+static WINAPI BOOL ord_s32_PathFileExistsW(const WCHAR *a) { auto fn = TT_BUILTIN_FN("shlwapi", PathFileExistsW, BOOL, const WCHAR *); return fn ? fn(a) : FALSE; }
+static WINAPI BOOL ord_s32_PathMatchSpecW(const WCHAR *a, const WCHAR *b) { auto fn = TT_BUILTIN_FN("shlwapi", PathMatchSpecW, BOOL, const WCHAR *, const WCHAR *); return fn ? fn(a, b) : FALSE; }
+static WINAPI void ord_s32_PathSetDlgItemPathW(HWND a, int b, const WCHAR *c) { if (auto fn = TT_BUILTIN_FN("shlwapi", PathSetDlgItemPathW, void, HWND, int, const WCHAR *)) fn(a, b, c); }
+static WINAPI BOOL ord_s32_PathStripToRootW(WCHAR *a) { auto fn = TT_BUILTIN_FN("shlwapi", PathStripToRootW, BOOL, WCHAR *); return fn ? fn(a) : FALSE; }
+static WINAPI WCHAR * ord_s32_PathGetArgsW(const WCHAR *a) { auto fn = TT_BUILTIN_FN("shlwapi", PathGetArgsW, WCHAR *, const WCHAR *); return fn ? fn(a) : nullptr; }
+static WINAPI BOOL ord_s32_PathQuoteSpacesW(WCHAR *a) { auto fn = TT_BUILTIN_FN("shlwapi", PathQuoteSpacesW, BOOL, WCHAR *); return fn ? fn(a) : FALSE; }
+static WINAPI void ord_s32_PathUnquoteSpacesW(WCHAR *a) { if (auto fn = TT_BUILTIN_FN("shlwapi", PathUnquoteSpacesW, void, WCHAR *)) fn(a); }
+static WINAPI int ord_s32_PathGetDriveNumberW(const WCHAR *a) { auto fn = TT_BUILTIN_FN("shlwapi", PathGetDriveNumberW, int, const WCHAR *); return fn ? fn(a) : -1; }
+static WINAPI BOOL ord_s32_Win32CreateDirectory(const WCHAR *a, void *b) { auto fn = TT_BUILTIN_FN("kernel32", CreateDirectoryW, BOOL, const WCHAR *, void *); return fn ? fn(a, b) : FALSE; }
+static WINAPI BOOL ord_s32_Win32RemoveDirectory(const WCHAR *a) { auto fn = TT_BUILTIN_FN("kernel32", RemoveDirectoryW, BOOL, const WCHAR *); return fn ? fn(a) : FALSE; }
+static WINAPI HRESULT ord_s32_DllGetClassObject(const GUID *a, const GUID *b, void **c) { auto fn = TT_BUILTIN_FN("shell32", DllGetClassObject, HRESULT, const GUID *, const GUID *, void **); return fn ? fn(a, b, c) : (HRESULT)0x80040111; }
+static WINAPI BOOL ord_s32_PathFindOnPathW(WCHAR *a, const WCHAR **b) { auto fn = TT_BUILTIN_FN("shlwapi", PathFindOnPathW, BOOL, WCHAR *, const WCHAR **); return fn ? fn(a, b) : FALSE; }
+static WINAPI void ord_s32_ILGlobalFree(void *a) { if (auto fn = TT_BUILTIN_FN("shell32", ILFree, void, void *)) fn(a); }
+static WINAPI BOOL ord_s32_PathIsDirectoryW(const WCHAR *a) { auto fn = TT_BUILTIN_FN("shlwapi", PathIsDirectoryW, BOOL, const WCHAR *); return fn ? fn(a) : FALSE; }
+static WINAPI BOOL ord_s32_SHGetSpecialFolderPathW(HWND a, WCHAR *b, int c, BOOL d) { auto fn = TT_BUILTIN_FN("shell32", SHGetSpecialFolderPathW, BOOL, HWND, WCHAR *, int, BOOL); return fn ? fn(a, b, c, d) : FALSE; }
+static WINAPI int ord_s32_PathParseIconLocationW(WCHAR *a) { auto fn = TT_BUILTIN_FN("shlwapi", PathParseIconLocationW, int, WCHAR *); return fn ? fn(a) : 0; }
+static WINAPI void ord_s32_PathRemoveExtensionW(WCHAR *a) { if (auto fn = TT_BUILTIN_FN("shlwapi", PathRemoveExtensionW, void, WCHAR *)) fn(a); }
+static WINAPI void ord_s32_PathRemoveArgsW(WCHAR *a) { if (auto fn = TT_BUILTIN_FN("shlwapi", PathRemoveArgsW, void, WCHAR *)) fn(a); }
+static WINAPI BOOL ord_s32_PathIsURLW(const WCHAR *a) { auto fn = TT_BUILTIN_FN("shlwapi", PathIsURLW, BOOL, const WCHAR *); return fn ? fn(a) : FALSE; }
+static WINAPI BOOL ord_s32_PathIsSameRootW(const WCHAR *a, const WCHAR *b) { auto fn = TT_BUILTIN_FN("shlwapi", PathIsSameRootW, BOOL, const WCHAR *, const WCHAR *); return fn ? fn(a, b) : FALSE; }
+static WINAPI BOOL ord_s32_GUIDFromStringA(const char *a, GUID *b) { auto fn = TT_BUILTIN_FN("shlwapi", GUIDFromStringA, BOOL, const char *, GUID *); return fn ? fn(a, b) : FALSE; }
+
+} /* namespace */
+
+#define ORD_X(n, fn) { "#" #n, (void *)(fn) }
+
+/* iertutil.dll: +278 x64 / +278 x86 ordinal-only exports */
+TT_EXPORTS("iertutil", ord26100_iertutil,
+    ORD_X(16, ord_hr_0), ORD_X(17, ord_hr_0), ORD_X(18, ord_hr_0), ORD_X(19, ord_hr_0),
+    ORD_X(20, ord_hr_0), ORD_X(21, ord_hr_0), ORD_X(24, ord_hr_0), ORD_X(25, ord_hr_0),
+    ORD_X(26, ord_hr_0), ORD_X(28, ord_hr_0), ORD_X(29, ord_hr_0), ORD_X(30, ord_hr_0),
+    ORD_X(32, ord_hr_0), ORD_X(33, ord_hr_0), ORD_X(34, ord_hr_0), ORD_X(35, ord_hr_0),
+    ORD_X(36, ord_hr_0), ORD_X(37, ord_hr_0), ORD_X(38, ord_hr_0), ORD_X(39, ord_hr_0),
+    ORD_X(40, ord_hr_0), ORD_X(41, ord_hr_0), ORD_X(42, ord_hr_0), ORD_X(43, ord_hr_0),
+    ORD_X(44, ord_hr_0), ORD_X(45, ord_hr_0), ORD_X(46, ord_hr_0), ORD_X(48, ord_hr_0),
+    ORD_X(49, ord_hr_0), ORD_X(50, ord_hr_0), ORD_X(51, ord_hr_0), ORD_X(52, ord_hr_0),
+    ORD_X(53, ord_hr_0), ORD_X(54, ord_hr_0), ORD_X(55, ord_hr_0), ORD_X(56, ord_hr_0),
+    ORD_X(57, ord_hr_0), ORD_X(58, ord_hr_0), ORD_X(59, ord_hr_0), ORD_X(60, ord_hr_0),
+    ORD_X(61, ord_hr_0), ORD_X(62, ord_hr_0), ORD_X(63, ord_hr_0), ORD_X(64, ord_hr_0),
+    ORD_X(65, ord_hr_0), ORD_X(66, ord_hr_0), ORD_X(67, ord_hr_0), ORD_X(68, ord_hr_0),
+    ORD_X(69, ord_hr_0), ORD_X(70, ord_hr_0), ORD_X(71, ord_hr_0), ORD_X(72, ord_hr_0),
+    ORD_X(73, ord_hr_0), ORD_X(74, ord_hr_0), ORD_X(75, ord_hr_0), ORD_X(76, ord_hr_0),
+    ORD_X(77, ord_hr_0), ORD_X(78, ord_hr_0), ORD_X(79, ord_hr_0), ORD_X(80, ord_hr_0),
+    ORD_X(81, ord_hr_0), ORD_X(82, ord_hr_0), ORD_X(83, ord_hr_0), ORD_X(84, ord_hr_0),
+    ORD_X(85, ord_hr_0), ORD_X(86, ord_hr_0), ORD_X(87, ord_hr_0), ORD_X(88, ord_hr_0),
+    ORD_X(89, ord_hr_0), ORD_X(90, ord_hr_0), ORD_X(91, ord_hr_0), ORD_X(92, ord_hr_0),
+    ORD_X(93, ord_hr_0), ORD_X(94, ord_hr_0), ORD_X(95, ord_hr_0), ORD_X(96, ord_hr_0),
+    ORD_X(97, ord_hr_0), ORD_X(98, ord_hr_0), ORD_X(99, ord_hr_0), ORD_X(100, ord_hr_0),
+    ORD_X(101, ord_hr_0), ORD_X(102, ord_hr_0), ORD_X(110, ord_hr_0), ORD_X(111, ord_hr_0),
+    ORD_X(112, ord_hr_0), ORD_X(122, ord_hr_0), ORD_X(123, ord_hr_0), ORD_X(124, ord_hr_0),
+    ORD_X(125, ord_hr_0), ORD_X(126, ord_hr_0), ORD_X(127, ord_hr_0), ORD_X(128, ord_hr_0),
+    ORD_X(129, ord_hr_0), ORD_X(130, ord_hr_0), ORD_X(134, ord_hr_0), ORD_X(135, ord_hr_0),
+    ORD_X(137, ord_hr_0), ORD_X(138, ord_hr_0), ORD_X(139, ord_hr_0), ORD_X(140, ord_hr_0),
+    ORD_X(141, ord_hr_0), ORD_X(142, ord_hr_0), ORD_X(143, ord_hr_0), ORD_X(144, ord_hr_0),
+    ORD_X(146, ord_hr_0), ORD_X(147, ord_hr_0), ORD_X(148, ord_hr_0), ORD_X(149, ord_hr_0),
+    ORD_X(150, ord_hr_0), ORD_X(151, ord_hr_0), ORD_X(152, ord_hr_0), ORD_X(153, ord_hr_0),
+    ORD_X(154, ord_hr_0), ORD_X(155, ord_hr_0), ORD_X(156, ord_hr_0), ORD_X(157, ord_hr_0),
+    ORD_X(158, ord_hr_0), ORD_X(159, ord_hr_0), ORD_X(160, ord_hr_0), ORD_X(161, ord_hr_0),
+    ORD_X(162, ord_hr_0), ORD_X(163, ord_hr_0), ORD_X(164, ord_hr_0), ORD_X(165, ord_hr_0),
+    ORD_X(166, ord_hr_0), ORD_X(167, ord_hr_0), ORD_X(168, ord_hr_0), ORD_X(169, ord_hr_0),
+    ORD_X(170, ord_hr_0), ORD_X(171, ord_hr_0), ORD_X(172, ord_hr_0), ORD_X(173, ord_hr_0),
+    ORD_X(174, ord_hr_0), ORD_X(175, ord_hr_0), ORD_X(176, ord_hr_0), ORD_X(177, ord_hr_0),
+    ORD_X(178, ord_hr_0), ORD_X(200, ord_hr_0), ORD_X(201, ord_hr_0), ORD_X(202, ord_hr_0),
+    ORD_X(203, ord_hr_0), ORD_X(204, ord_hr_0), ORD_X(205, ord_hr_0), ORD_X(206, ord_hr_0),
+    ORD_X(207, ord_hr_0), ORD_X(208, ord_hr_0), ORD_X(209, ord_hr_0), ORD_X(210, ord_hr_0),
+    ORD_X(211, ord_hr_0), ORD_X(230, ord_hr_0), ORD_X(231, ord_hr_0), ORD_X(232, ord_hr_0),
+    ORD_X(280, ord_hr_0), ORD_X(281, ord_hr_0), ORD_X(282, ord_hr_0), ORD_X(300, ord_hr_0),
+    ORD_X(301, ord_hr_0), ORD_X(302, ord_hr_0), ORD_X(303, ord_hr_0), ORD_X(304, ord_hr_0),
+    ORD_X(305, ord_hr_0), ORD_X(311, ord_hr_0), ORD_X(312, ord_hr_0), ORD_X(314, ord_hr_0),
+    ORD_X(325, ord_hr_0), ORD_X(397, ord_hr_0), ORD_X(398, ord_hr_0), ORD_X(466, ord_hr_0),
+    ORD_X(563, ord_hr_0), ORD_X(564, ord_hr_0), ORD_X(594, ord_hr_0), ORD_X(595, ord_hr_0),
+    ORD_X(596, ord_hr_0), ORD_X(597, ord_hr_0), ORD_X(600, ord_hr_0), ORD_X(601, ord_hr_0),
+    ORD_X(602, ord_hr_0), ORD_X(603, ord_hr_0), ORD_X(604, ord_hr_0), ORD_X(605, ord_hr_0),
+    ORD_X(606, ord_hr_0), ORD_X(607, ord_hr_0), ORD_X(608, ord_hr_0), ORD_X(609, ord_hr_0),
+    ORD_X(650, ord_hr_0), ORD_X(651, ord_hr_0), ORD_X(652, ord_hr_0), ORD_X(653, ord_hr_0),
+    ORD_X(654, ord_hr_0), ORD_X(655, ord_hr_0), ORD_X(656, ord_hr_0), ORD_X(657, ord_hr_0),
+    ORD_X(658, ord_hr_0), ORD_X(659, ord_hr_0), ORD_X(660, ord_hr_0), ORD_X(661, ord_hr_0),
+    ORD_X(662, ord_hr_0), ORD_X(663, ord_hr_0), ORD_X(664, ord_hr_0), ORD_X(665, ord_hr_0),
+    ORD_X(666, ord_hr_0), ORD_X(667, ord_hr_0), ORD_X(668, ord_hr_0), ORD_X(669, ord_hr_0),
+    ORD_X(670, ord_hr_0), ORD_X(671, ord_hr_0), ORD_X(672, ord_hr_0), ORD_X(673, ord_hr_0),
+    ORD_X(674, ord_hr_0), ORD_X(675, ord_hr_0), ORD_X(676, ord_hr_0), ORD_X(677, ord_hr_0),
+    ORD_X(678, ord_hr_0), ORD_X(679, ord_hr_0), ORD_X(680, ord_hr_0), ORD_X(681, ord_hr_0),
+    ORD_X(682, ord_hr_0), ORD_X(683, ord_hr_0), ORD_X(684, ord_hr_0), ORD_X(685, ord_hr_0),
+    ORD_X(686, ord_hr_0), ORD_X(687, ord_hr_0), ORD_X(688, ord_hr_0), ORD_X(689, ord_hr_0),
+    ORD_X(690, ord_hr_0), ORD_X(691, ord_hr_0), ORD_X(692, ord_hr_0), ORD_X(693, ord_hr_0),
+    ORD_X(700, ord_hr_0), ORD_X(701, ord_hr_0), ORD_X(702, ord_hr_0), ORD_X(703, ord_hr_0),
+    ORD_X(705, ord_hr_0), ORD_X(706, ord_hr_0), ORD_X(707, ord_hr_0), ORD_X(708, ord_hr_0),
+    ORD_X(763, ord_hr_0), ORD_X(764, ord_hr_0), ORD_X(765, ord_hr_0), ORD_X(771, ord_hr_0),
+    ORD_X(772, ord_hr_0), ORD_X(774, ord_hr_0), ORD_X(775, ord_hr_0), ORD_X(776, ord_hr_0),
+    ORD_X(779, ord_hr_0), ORD_X(780, ord_hr_0), ORD_X(781, ord_hr_0), ORD_X(782, ord_hr_0),
+    ORD_X(783, ord_hr_0), ORD_X(790, ord_hr_0), ORD_X(791, ord_hr_0), ORD_X(792, ord_hr_0),
+    ORD_X(793, ord_hr_0), ORD_X(794, ord_hr_0), ORD_X(795, ord_hr_0), ORD_X(796, ord_hr_0),
+    ORD_X(797, ord_hr_0), ORD_X(798, ord_hr_0), ORD_X(799, ord_hr_0), ORD_X(810, ord_hr_0),
+    ORD_X(811, ord_hr_0), ORD_X(820, ord_hr_0), ORD_X(830, ord_hr_0), ORD_X(850, ord_hr_0),
+    ORD_X(851, ord_hr_0), ORD_X(852, ord_hr_0), ORD_X(854, ord_hr_0), ORD_X(855, ord_hr_0),
+    ORD_X(870, ord_hr_0), ORD_X(901, ord_hr_0), ORD_X(902, ord_hr_0), ORD_X(903, ord_hr_0),
+    ORD_X(910, ord_hr_0), ORD_X(911, ord_hr_0), ORD_X(913, ord_hr_0), ORD_X(914, ord_hr_0),
+    ORD_X(915, ord_hr_0), ORD_X(916, ord_hr_0),
+)
+
+/* shell32.dll: +353 x64 / +353 x86 ordinal-only exports */
+TT_EXPORTS("shell32", ord26100_shell32,
+    ORD_X(5, ord_hr_4), ORD_X(7, ord_hr_0), ORD_X(8, ord_hr_0), ORD_X(12, ord_hr_0),
+    ORD_X(15, ord_s32_ILGetDisplayName), ORD_X(20, ord_s32_ILGlobalClone), ORD_X(29, ord_s32_PathIsRootW), ORD_X(30, ord_s32_PathBuildRootW),
+    ORD_X(31, ord_s32_PathFindExtensionW), ORD_X(32, ord_s32_PathAddBackslashW), ORD_X(33, ord_s32_PathRemoveBlanksW), ORD_X(34, ord_s32_PathFindFileNameW),
+    ORD_X(35, ord_s32_PathRemoveFileSpecW), ORD_X(36, ord_s32_PathAppendW), ORD_X(37, ord_s32_PathCombineW), ORD_X(38, ord_s32_PathStripPathW),
+    ORD_X(39, ord_s32_PathIsUNCW), ORD_X(40, ord_s32_PathIsRelativeW), ORD_X(44, ord_hr_0), ORD_X(45, ord_s32_PathFileExistsW),
+    ORD_X(46, ord_s32_PathMatchSpecW), ORD_X(48, ord_s32_PathSetDlgItemPathW), ORD_X(50, ord_s32_PathStripToRootW), ORD_X(52, ord_s32_PathGetArgsW),
+    ORD_X(54, ord_hr_0), ORD_X(55, ord_s32_PathQuoteSpacesW), ORD_X(56, ord_s32_PathUnquoteSpacesW), ORD_X(57, ord_s32_PathGetDriveNumberW),
+    ORD_X(58, ord_hr_4), ORD_X(60, ord_hr_1), ORD_X(61, ord_hr_6), ORD_X(65, ord_hr_1),
+    ORD_X(69, ord_hr_0), ORD_X(70, ord_hr_5), ORD_X(76, ord_hr_0), ORD_X(78, ord_hr_4),
+    ORD_X(79, ord_hr_4), ORD_X(82, ord_hr_0), ORD_X(84, ord_hr_0), ORD_X(86, ord_hr_2),
+    ORD_X(87, ord_hr_1), ORD_X(91, ord_hr_0), ORD_X(93, ord_s32_Win32CreateDirectory), ORD_X(94, ord_s32_Win32RemoveDirectory),
+    ORD_X(95, ord_hr_1), ORD_X(96, ord_hr_4), ORD_X(97, ord_hr_3), ORD_X(99, ord_hr_2),
+    ORD_X(101, ord_hr_0), ORD_X(104, ord_hr_1), ORD_X(105, ord_hr_2), ORD_X(106, ord_hr_2),
+    ORD_X(107, ord_hr_3), ORD_X(108, ord_hr_2), ORD_X(109, ord_hr_1), ORD_X(110, ord_hr_6),
+    ORD_X(111, ord_hr_1), ORD_X(112, ord_hr_2), ORD_X(113, ord_hr_5), ORD_X(114, ord_hr_5),
+    ORD_X(115, ord_hr_6), ORD_X(116, ord_hr_6), ORD_X(117, ord_hr_2), ORD_X(118, ord_hr_1),
+    ORD_X(120, ord_hr_0), ORD_X(121, ord_hr_0), ORD_X(122, ord_hr_5), ORD_X(123, ord_hr_0),
+    ORD_X(124, ord_hr_3), ORD_X(126, ord_hr_3), ORD_X(127, ord_hr_4), ORD_X(128, ord_s32_DllGetClassObject),
+    ORD_X(130, ord_hr_1), ORD_X(140, ord_hr_2), ORD_X(141, ord_hr_2), ORD_X(142, ord_hr_1),
+    ORD_X(143, ord_hr_3), ORD_X(144, ord_hr_2), ORD_X(145, ord_s32_PathFindOnPathW), ORD_X(146, ord_hr_0),
+    ORD_X(148, ord_hr_9), ORD_X(151, ord_hr_1), ORD_X(156, ord_s32_ILGlobalFree), ORD_X(158, ord_hr_3),
+    ORD_X(159, ord_s32_PathIsDirectoryW), ORD_X(160, ord_hr_0), ORD_X(161, ord_hr_2), ORD_X(163, ord_hr_2),
+    ORD_X(166, ord_hr_6), ORD_X(172, ord_hr_5), ORD_X(175, ord_s32_SHGetSpecialFolderPathW), ORD_X(177, ord_hr_0),
+    ORD_X(181, ord_hr_2), ORD_X(184, ord_hr_5), ORD_X(185, ord_hr_0), ORD_X(186, ord_hr_4),
+    ORD_X(187, ord_hr_0), ORD_X(188, ord_hr_1), ORD_X(194, ord_hr_4), ORD_X(197, ord_hr_0),
+    ORD_X(198, ord_hr_0), ORD_X(200, ord_hr_0), ORD_X(201, ord_hr_0), ORD_X(202, ord_hr_0),
+    ORD_X(203, ord_hr_0), ORD_X(204, ord_hr_0), ORD_X(206, ord_hr_0), ORD_X(209, ord_hr_0),
+    ORD_X(210, ord_hr_0), ORD_X(211, ord_hr_0), ORD_X(212, ord_hr_0), ORD_X(215, ord_hr_3),
+    ORD_X(216, ord_hr_0), ORD_X(217, ord_hr_0), ORD_X(218, ord_hr_0), ORD_X(219, ord_hr_0),
+    ORD_X(220, ord_hr_0), ORD_X(221, ord_hr_0), ORD_X(222, ord_hr_0), ORD_X(223, ord_hr_0),
+    ORD_X(224, ord_hr_0), ORD_X(225, ord_hr_0), ORD_X(227, ord_hr_0), ORD_X(230, ord_hr_0),
+    ORD_X(233, ord_hr_0), ORD_X(234, ord_hr_0), ORD_X(235, ord_hr_0), ORD_X(236, ord_hr_0),
+    ORD_X(237, ord_hr_0), ORD_X(241, ord_hr_0), ORD_X(242, ord_hr_0), ORD_X(243, ord_hr_2),
+    ORD_X(244, ord_hr_2), ORD_X(246, ord_hr_0), ORD_X(247, ord_hr_0), ORD_X(248, ord_hr_0),
+    ORD_X(249, ord_s32_PathParseIconLocationW), ORD_X(250, ord_s32_PathRemoveExtensionW), ORD_X(251, ord_s32_PathRemoveArgsW), ORD_X(252, ord_s32_PathIsURLW),
+    ORD_X(253, ord_hr_0), ORD_X(254, ord_hr_0), ORD_X(257, ord_hr_0), ORD_X(258, ord_hr_0),
+    ORD_X(259, ord_hr_0), ORD_X(260, ord_hr_0), ORD_X(261, ord_hr_0), ORD_X(262, ord_hr_0),
+    ORD_X(264, ord_hr_0), ORD_X(265, ord_hr_0), ORD_X(266, ord_hr_0), ORD_X(270, ord_hr_0),
+    ORD_X(271, ord_hr_0), ORD_X(525, ord_hr_0), ORD_X(640, ord_hr_6), ORD_X(641, ord_hr_1),
+    ORD_X(643, ord_hr_0), ORD_X(646, ord_hr_0), ORD_X(648, ord_hr_0), ORD_X(650, ord_s32_PathIsSameRootW),
+    ORD_X(653, ord_hr_4), ORD_X(660, ord_hr_1), ORD_X(681, ord_hr_0), ORD_X(683, ord_hr_0),
+    ORD_X(684, ord_hr_0), ORD_X(690, ord_hr_0), ORD_X(691, ord_hr_0), ORD_X(700, ord_hr_0),
+    ORD_X(702, ord_hr_0), ORD_X(703, ord_s32_GUIDFromStringA), ORD_X(707, ord_hr_0), ORD_X(708, ord_hr_0),
+    ORD_X(711, ord_hr_0), ORD_X(712, ord_hr_0), ORD_X(713, ord_hr_0), ORD_X(714, ord_hr_1),
+    ORD_X(715, ord_hr_0), ORD_X(719, ord_hr_0), ORD_X(720, ord_hr_0), ORD_X(721, ord_hr_0),
+    ORD_X(722, ord_hr_0), ORD_X(723, ord_hr_2), ORD_X(724, ord_hr_0), ORD_X(725, ord_hr_0),
+    ORD_X(726, ord_hr_0), ORD_X(731, ord_hr_0), ORD_X(732, ord_hr_0), ORD_X(733, ord_hr_0),
+    ORD_X(740, ord_hr_0), ORD_X(744, ord_hr_0), ORD_X(745, ord_hr_0), ORD_X(748, ord_hr_0),
+    ORD_X(749, ord_hr_0), ORD_X(751, ord_hr_0), ORD_X(752, ord_hr_0), ORD_X(753, ord_hr_0),
+    ORD_X(754, ord_hr_0), ORD_X(755, ord_hr_0), ORD_X(756, ord_hr_0), ORD_X(757, ord_hr_0),
+    ORD_X(758, ord_hr_0), ORD_X(759, ord_hr_0), ORD_X(760, ord_hr_0), ORD_X(761, ord_hr_0),
+    ORD_X(762, ord_hr_0), ORD_X(763, ord_hr_0), ORD_X(764, ord_hr_0), ORD_X(765, ord_hr_0),
+    ORD_X(766, ord_hr_0), ORD_X(767, ord_hr_0), ORD_X(777, ord_hr_0), ORD_X(778, ord_hr_0),
+    ORD_X(779, ord_hr_0), ORD_X(781, ord_hr_0), ORD_X(782, ord_hr_0), ORD_X(786, ord_hr_0),
+    ORD_X(787, ord_hr_0), ORD_X(788, ord_hr_0), ORD_X(789, ord_hr_0), ORD_X(790, ord_hr_0),
+    ORD_X(791, ord_hr_0), ORD_X(792, ord_hr_0), ORD_X(810, ord_hr_0), ORD_X(811, ord_hr_0),
+    ORD_X(812, ord_hr_0), ORD_X(813, ord_hr_0), ORD_X(814, ord_hr_0), ORD_X(815, ord_hr_0),
+    ORD_X(816, ord_hr_0), ORD_X(817, ord_hr_0), ORD_X(818, ord_hr_0), ORD_X(819, ord_hr_0),
+    ORD_X(820, ord_hr_0), ORD_X(821, ord_hr_0), ORD_X(822, ord_hr_0), ORD_X(823, ord_hr_0),
+    ORD_X(824, ord_hr_0), ORD_X(825, ord_hr_0), ORD_X(826, ord_hr_0), ORD_X(827, ord_hr_0),
+    ORD_X(828, ord_hr_0), ORD_X(829, ord_hr_0), ORD_X(830, ord_hr_0), ORD_X(831, ord_hr_0),
+    ORD_X(832, ord_hr_0), ORD_X(833, ord_hr_0), ORD_X(834, ord_hr_0), ORD_X(835, ord_hr_0),
+    ORD_X(836, ord_hr_0), ORD_X(837, ord_hr_0), ORD_X(838, ord_hr_0), ORD_X(839, ord_hr_0),
+    ORD_X(840, ord_hr_0), ORD_X(841, ord_hr_0), ORD_X(842, ord_hr_0), ORD_X(843, ord_hr_0),
+    ORD_X(844, ord_hr_0), ORD_X(845, ord_hr_0), ORD_X(847, ord_hr_0), ORD_X(848, ord_hr_0),
+    ORD_X(849, ord_hr_0), ORD_X(850, ord_hr_0), ORD_X(851, ord_hr_0), ORD_X(852, ord_hr_0),
+    ORD_X(853, ord_hr_0), ORD_X(854, ord_hr_0), ORD_X(856, ord_hr_0), ORD_X(857, ord_hr_0),
+    ORD_X(858, ord_hr_0), ORD_X(859, ord_hr_0), ORD_X(860, ord_hr_0), ORD_X(861, ord_hr_0),
+    ORD_X(862, ord_hr_0), ORD_X(863, ord_hr_0), ORD_X(864, ord_hr_0), ORD_X(865, ord_hr_0),
+    ORD_X(866, ord_hr_0), ORD_X(867, ord_hr_0), ORD_X(868, ord_hr_0), ORD_X(869, ord_hr_0),
+    ORD_X(870, ord_hr_0), ORD_X(871, ord_hr_0), ORD_X(872, ord_hr_0), ORD_X(873, ord_hr_0),
+    ORD_X(874, ord_hr_0), ORD_X(875, ord_hr_0), ORD_X(876, ord_hr_0), ORD_X(877, ord_hr_0),
+    ORD_X(878, ord_hr_0), ORD_X(880, ord_hr_0), ORD_X(881, ord_hr_0), ORD_X(882, ord_hr_0),
+    ORD_X(883, ord_hr_0), ORD_X(884, ord_hr_0), ORD_X(885, ord_hr_0), ORD_X(886, ord_hr_0),
+    ORD_X(887, ord_hr_0), ORD_X(888, ord_hr_0), ORD_X(889, ord_hr_0), ORD_X(890, ord_hr_0),
+    ORD_X(891, ord_hr_0), ORD_X(892, ord_hr_0), ORD_X(893, ord_hr_0), ORD_X(894, ord_hr_0),
+    ORD_X(895, ord_hr_0), ORD_X(896, ord_hr_0), ORD_X(897, ord_hr_0), ORD_X(898, ord_hr_0),
+    ORD_X(899, ord_hr_0), ORD_X(900, ord_hr_0), ORD_X(901, ord_hr_0), ORD_X(902, ord_hr_0),
+    ORD_X(903, ord_hr_0), ORD_X(904, ord_hr_0), ORD_X(905, ord_hr_0), ORD_X(906, ord_hr_0),
+    ORD_X(907, ord_hr_0), ORD_X(909, ord_hr_0), ORD_X(910, ord_hr_0), ORD_X(911, ord_hr_0),
+    ORD_X(912, ord_hr_0), ORD_X(913, ord_hr_0), ORD_X(914, ord_hr_0), ORD_X(915, ord_hr_0),
+    ORD_X(916, ord_hr_0), ORD_X(922, ord_hr_0), ORD_X(923, ord_hr_0), ORD_X(924, ord_hr_0),
+    ORD_X(927, ord_hr_0), ORD_X(928, ord_hr_0), ORD_X(930, ord_hr_0), ORD_X(932, ord_hr_0),
+    ORD_X(933, ord_hr_0), ORD_X(938, ord_hr_0), ORD_X(939, ord_hr_0), ORD_X(940, ord_hr_0),
+    ORD_X(943, ord_hr_0), ORD_X(944, ord_hr_0), ORD_X(945, ord_hr_0), ORD_X(946, ord_hr_0),
+    ORD_X(947, ord_hr_0), ORD_X(948, ord_hr_0), ORD_X(949, ord_hr_0), ORD_X(950, ord_hr_0),
+    ORD_X(951, ord_hr_0), ORD_X(952, ord_hr_0), ORD_X(953, ord_hr_0), ORD_X(970, ord_hr_0),
+    ORD_X(971, ord_hr_0), ORD_X(972, ord_hr_0), ORD_X(2000, ord_hr_0), ORD_X(2001, ord_hr_0),
+    ORD_X(2002, ord_hr_0),
+)
+
+/* urlmon.dll: +187 x64 / +187 x86 ordinal-only exports */
+TT_EXPORTS("urlmon", ord26100_urlmon,
+    ORD_X(100, ord_hr_0), ORD_X(101, ord_hr_0), ORD_X(102, ord_hr_0), ORD_X(103, ord_hr_0),
+    ORD_X(104, ord_hr_0), ORD_X(105, ord_hr_0), ORD_X(106, ord_hr_0), ORD_X(107, ord_hr_0),
+    ORD_X(108, ord_hr_0), ORD_X(111, ord_hr_1), ORD_X(112, ord_hr_0), ORD_X(113, ord_hr_0),
+    ORD_X(114, ord_hr_0), ORD_X(115, ord_hr_0), ORD_X(116, ord_hr_0), ORD_X(304, ord_hr_0),
+    ORD_X(305, ord_hr_0), ORD_X(306, ord_hr_0), ORD_X(307, ord_hr_0), ORD_X(308, ord_hr_0),
+    ORD_X(309, ord_hr_0), ORD_X(310, ord_hr_0), ORD_X(311, ord_hr_0), ORD_X(312, ord_hr_0),
+    ORD_X(313, ord_hr_0), ORD_X(314, ord_hr_0), ORD_X(315, ord_hr_0), ORD_X(316, ord_hr_0),
+    ORD_X(318, ord_hr_0), ORD_X(319, ord_hr_0), ORD_X(320, ord_hr_0), ORD_X(321, ord_hr_0),
+    ORD_X(323, ord_hr_0), ORD_X(324, ord_hr_0), ORD_X(395, ord_hr_0), ORD_X(403, ord_hr_0),
+    ORD_X(404, ord_hr_0), ORD_X(406, ord_hr_0), ORD_X(408, ord_hr_0), ORD_X(409, ord_hr_0),
+    ORD_X(410, ord_hr_2), ORD_X(411, ord_hr_0), ORD_X(412, ord_hr_0), ORD_X(413, ord_hr_0),
+    ORD_X(414, ord_hr_2), ORD_X(415, ord_hr_0), ORD_X(416, ord_hr_0), ORD_X(417, ord_hr_0),
+    ORD_X(421, ord_hr_0), ORD_X(422, ord_hr_0), ORD_X(434, ord_hr_0), ORD_X(435, ord_hr_0),
+    ORD_X(436, ord_hr_0), ORD_X(437, ord_hr_0), ORD_X(438, ord_hr_0), ORD_X(439, ord_hr_0),
+    ORD_X(441, ord_hr_0), ORD_X(442, ord_hr_0), ORD_X(443, ord_hr_0), ORD_X(444, ord_hr_3),
+    ORD_X(445, ord_hr_2), ORD_X(446, ord_hr_1), ORD_X(447, ord_hr_0), ORD_X(448, ord_hr_0),
+    ORD_X(449, ord_hr_0), ORD_X(450, ord_hr_0), ORD_X(451, ord_hr_0), ORD_X(452, ord_hr_0),
+    ORD_X(453, ord_hr_0), ORD_X(454, ord_hr_0), ORD_X(455, ord_hr_0), ORD_X(456, ord_hr_0),
+    ORD_X(457, ord_hr_0), ORD_X(458, ord_hr_0), ORD_X(460, ord_hr_0), ORD_X(461, ord_hr_0),
+    ORD_X(462, ord_hr_0), ORD_X(463, ord_hr_0), ORD_X(470, ord_hr_0), ORD_X(471, ord_hr_0),
+    ORD_X(473, ord_hr_0), ORD_X(474, ord_hr_0), ORD_X(475, ord_hr_0), ORD_X(476, ord_hr_0),
+    ORD_X(477, ord_hr_0), ORD_X(478, ord_hr_0), ORD_X(479, ord_hr_0), ORD_X(480, ord_hr_0),
+    ORD_X(481, ord_hr_0), ORD_X(482, ord_hr_0), ORD_X(483, ord_hr_0), ORD_X(484, ord_hr_0),
+    ORD_X(485, ord_hr_0), ORD_X(486, ord_hr_0), ORD_X(487, ord_hr_0), ORD_X(488, ord_hr_0),
+    ORD_X(489, ord_hr_0), ORD_X(490, ord_hr_0), ORD_X(491, ord_hr_0), ORD_X(492, ord_hr_0),
+    ORD_X(493, ord_hr_0), ORD_X(494, ord_hr_0), ORD_X(495, ord_hr_0), ORD_X(496, ord_hr_0),
+    ORD_X(497, ord_hr_0), ORD_X(498, ord_hr_0), ORD_X(499, ord_hr_0), ORD_X(500, ord_hr_0),
+    ORD_X(501, ord_hr_0), ORD_X(502, ord_hr_0), ORD_X(503, ord_hr_0), ORD_X(504, ord_hr_0),
+    ORD_X(505, ord_hr_0), ORD_X(506, ord_hr_0), ORD_X(507, ord_hr_0), ORD_X(508, ord_hr_0),
+    ORD_X(509, ord_hr_0), ORD_X(510, ord_hr_0), ORD_X(511, ord_hr_0), ORD_X(512, ord_hr_0),
+    ORD_X(513, ord_hr_0), ORD_X(514, ord_hr_0), ORD_X(515, ord_hr_0), ORD_X(516, ord_hr_0),
+    ORD_X(517, ord_hr_0), ORD_X(518, ord_hr_0), ORD_X(519, ord_hr_0), ORD_X(520, ord_hr_0),
+    ORD_X(521, ord_hr_0), ORD_X(522, ord_hr_0), ORD_X(523, ord_hr_0), ORD_X(524, ord_hr_0),
+    ORD_X(525, ord_hr_0), ORD_X(526, ord_hr_0), ORD_X(527, ord_hr_0), ORD_X(528, ord_hr_0),
+    ORD_X(529, ord_hr_0), ORD_X(530, ord_hr_0), ORD_X(531, ord_hr_0), ORD_X(532, ord_hr_0),
+    ORD_X(533, ord_hr_0), ORD_X(534, ord_hr_0), ORD_X(535, ord_hr_0), ORD_X(536, ord_hr_0),
+    ORD_X(537, ord_hr_0), ORD_X(538, ord_hr_0), ORD_X(539, ord_hr_0), ORD_X(540, ord_hr_0),
+    ORD_X(543, ord_hr_0), ORD_X(544, ord_hr_0), ORD_X(545, ord_hr_0), ORD_X(546, ord_hr_0),
+    ORD_X(547, ord_hr_0), ORD_X(548, ord_hr_0), ORD_X(553, ord_hr_0), ORD_X(555, ord_hr_0),
+    ORD_X(557, ord_hr_0), ORD_X(558, ord_hr_0), ORD_X(559, ord_hr_0), ORD_X(560, ord_hr_0),
+    ORD_X(561, ord_hr_0), ORD_X(562, ord_hr_0), ORD_X(563, ord_hr_0), ORD_X(564, ord_hr_0),
+    ORD_X(565, ord_hr_0), ORD_X(566, ord_hr_0), ORD_X(567, ord_hr_0), ORD_X(568, ord_hr_0),
+    ORD_X(569, ord_hr_0), ORD_X(570, ord_hr_0), ORD_X(571, ord_hr_0), ORD_X(572, ord_hr_0),
+    ORD_X(573, ord_hr_0), ORD_X(574, ord_hr_0), ORD_X(575, ord_hr_0), ORD_X(576, ord_hr_0),
+    ORD_X(577, ord_hr_0), ORD_X(578, ord_hr_0), ORD_X(579, ord_hr_0), ORD_X(580, ord_hr_0),
+    ORD_X(601, ord_hr_0), ORD_X(602, ord_hr_0), ORD_X(603, ord_hr_0), ORD_X(604, ord_hr_0),
+    ORD_X(605, ord_hr_0), ORD_X(606, ord_hr_0), ORD_X(607, ord_hr_0),
+)
+
+/* combase.dll: +142 x64 / +122 x86 ordinal-only exports */
+TT_EXPORTS("combase", ord26100_combase,
+    ORD_X(1, ord_hr_0), ORD_X(63, ord_hr_0), ORD_X(64, ord_hr_0), ORD_X(65, ord_hr_0),
+    ORD_X(66, ord_hr_0), ORD_X(67, ord_hr_0), ORD_X(68, ord_hr_0), ORD_X(69, ord_hr_0),
+    ORD_X(70, ord_hr_0), ORD_X(71, ord_hr_0), ORD_X(79, ord_hr_0), ORD_X(80, ord_hr_0),
+    ORD_X(81, ord_hr_0), ORD_X(86, ord_hr_0), ORD_X(87, ord_hr_0), ORD_X(88, ord_hr_0),
+    ORD_X(90, ord_hr_0), ORD_X(92, ord_hr_0), ORD_X(93, ord_hr_0), ORD_X(95, ord_hr_0),
+    ORD_X(96, ord_hr_0), ORD_X(97, ord_hr_0), ORD_X(98, ord_hr_0), ORD_X(99, ord_hr_0),
+    ORD_X(100, ord_hr_0), ORD_X(101, ord_hr_0), ORD_X(102, ord_hr_0), ORD_X(103, ord_hr_0),
+    ORD_X(104, ord_hr_0), ORD_X(110, ord_hr_0), ORD_X(111, ord_hr_0), ORD_X(112, ord_hr_0),
+    ORD_X(120, ord_hr_0), ORD_X(121, ord_hr_0), ORD_X(122, ord_hr_0), ORD_X(123, ord_hr_0),
+    ORD_X(124, ord_hr_0), ORD_X(125, ord_hr_0), ORD_X(126, ord_hr_0), ORD_X(127, ord_hr_0),
+    ORD_X(128, ord_hr_0), ORD_X(129, ord_hr_0), ORD_X(130, ord_hr_0), ORD_X(133, ord_hr_0),
+    ORD_X(134, ord_hr_0), ORD_X(135, ord_hr_0), ORD_X(136, ord_hr_0), ORD_X(137, ord_hr_0),
+    ORD_X(138, ord_hr_0), ORD_X(139, ord_hr_0), ORD_X(140, ord_hr_0), ORD_X(141, ord_hr_0),
+    ORD_X(142, ord_hr_0), ORD_X(143, ord_hr_0), ORD_X(145, ord_hr_0), ORD_X(146, ord_hr_0),
+    ORD_X(147, ord_hr_0), ORD_X(148, ord_hr_0), ORD_X(149, ord_hr_0), ORD_X(150, ord_hr_0),
+    ORD_X(151, ord_hr_0), ORD_X(152, ord_hr_0), ORD_X(153, ord_hr_0), ORD_X(154, ord_hr_0),
+    ORD_X(155, ord_hr_0), ORD_X(156, ord_hr_0), ORD_X(157, ord_hr_0), ORD_X(158, ord_hr_0),
+    ORD_X(159, ord_hr_0), ORD_X(160, ord_hr_0), ORD_X(161, ord_hr_0), ORD_X(162, ord_hr_0),
+    ORD_X(163, ord_hr_0), ORD_X(164, ord_hr_0), ORD_X(165, ord_hr_0), ORD_X(166, ord_hr_0),
+    ORD_X(167, ord_hr_0), ORD_X(168, ord_hr_0), ORD_X(169, ord_hr_0), ORD_X(170, ord_hr_0),
+    ORD_X(171, ord_hr_0), ORD_X(172, ord_hr_0), ORD_X(173, ord_hr_0), ORD_X(174, ord_hr_0),
+    ORD_X(175, ord_hr_0), ORD_X(176, ord_hr_0), ORD_X(177, ord_hr_0), ORD_X(178, ord_hr_0),
+    ORD_X(179, ord_hr_0), ORD_X(180, ord_hr_0), ORD_X(181, ord_hr_0), ORD_X(182, ord_hr_0),
+    ORD_X(183, ord_hr_0), ORD_X(184, ord_hr_0), ORD_X(185, ord_hr_0), ORD_X(186, ord_hr_0),
+    ORD_X(187, ord_hr_0), ORD_X(188, ord_hr_0), ORD_X(189, ord_hr_0), ORD_X(190, ord_hr_0),
+    ORD_X(191, ord_hr_0), ORD_X(192, ord_hr_0), ORD_X(193, ord_hr_0), ORD_X(194, ord_hr_0),
+    ORD_X(195, ord_hr_0), ORD_X(196, ord_hr_0), ORD_X(197, ord_hr_0), ORD_X(198, ord_hr_0),
+    ORD_X(199, ord_hr_0), ORD_X(200, ord_hr_0), ORD_X(201, ord_hr_0), ORD_X(202, ord_hr_0),
+    ORD_X(203, ord_hr_0), ORD_X(204, ord_hr_0), ORD_X(225, ord_hr_0), ORD_X(226, ord_hr_0),
+    ORD_X(227, ord_hr_0), ORD_X(228, ord_hr_0), ORD_X(229, ord_hr_0), ORD_X(230, ord_hr_0),
+    ORD_X(231, ord_hr_0), ORD_X(232, ord_hr_0),
+)
+#if TT_64
+TT_EXPORTS("combase", ord26100_combase_64,
+    ORD_X(205, ord_hr_0), ORD_X(206, ord_hr_0), ORD_X(207, ord_hr_0), ORD_X(208, ord_hr_0),
+    ORD_X(209, ord_hr_0), ORD_X(210, ord_hr_0), ORD_X(211, ord_hr_0), ORD_X(212, ord_hr_0),
+    ORD_X(213, ord_hr_0), ORD_X(214, ord_hr_0), ORD_X(215, ord_hr_0), ORD_X(216, ord_hr_0),
+    ORD_X(217, ord_hr_0), ORD_X(218, ord_hr_0), ORD_X(219, ord_hr_0), ORD_X(220, ord_hr_0),
+    ORD_X(221, ord_hr_0), ORD_X(222, ord_hr_0), ORD_X(223, ord_hr_0), ORD_X(224, ord_hr_0),
+)
+#endif
+
+/* user32.dll: +162 x64 / +162 x86 ordinal-only exports */
+TT_EXPORTS("user32", ord26100_user32,
+    ORD_X(1502, ord_w32_0), ORD_X(1550, ord_w32_0), ORD_X(1551, ord_w32_0), ORD_X(1552, ord_w32_0),
+    ORD_X(1554, ord_w32_0), ORD_X(2001, ord_w32_0), ORD_X(2002, ord_w32_0), ORD_X(2005, ord_w32_0),
+    ORD_X(2010, ord_w32_0), ORD_X(2506, ord_w32_0), ORD_X(2507, ord_w32_0), ORD_X(2508, ord_w32_0),
+    ORD_X(2509, ord_w32_0), ORD_X(2510, ord_w32_0), ORD_X(2511, ord_w32_0), ORD_X(2512, ord_w32_0),
+    ORD_X(2513, ord_w32_0), ORD_X(2514, ord_w32_0), ORD_X(2515, ord_w32_0), ORD_X(2516, ord_w32_0),
+    ORD_X(2517, ord_w32_0), ORD_X(2518, ord_w32_0), ORD_X(2519, ord_w32_0), ORD_X(2520, ord_w32_0),
+    ORD_X(2522, ord_w32_0), ORD_X(2523, ord_w32_0), ORD_X(2524, ord_w32_0), ORD_X(2525, ord_w32_0),
+    ORD_X(2526, ord_w32_0), ORD_X(2527, ord_w32_0), ORD_X(2529, ord_w32_0), ORD_X(2530, ord_w32_0),
+    ORD_X(2531, ord_w32_0), ORD_X(2532, ord_w32_0), ORD_X(2533, ord_w32_0), ORD_X(2534, ord_w32_0),
+    ORD_X(2535, ord_w32_0), ORD_X(2536, ord_w32_0), ORD_X(2537, ord_w32_0), ORD_X(2538, ord_w32_0),
+    ORD_X(2539, ord_w32_0), ORD_X(2540, ord_w32_0), ORD_X(2541, ord_w32_0), ORD_X(2544, ord_w32_0),
+    ORD_X(2545, ord_w32_0), ORD_X(2546, ord_w32_1), ORD_X(2548, ord_w32_0), ORD_X(2549, ord_w32_0),
+    ORD_X(2550, ord_w32_0), ORD_X(2552, ord_w32_0), ORD_X(2553, ord_w32_0), ORD_X(2554, ord_w32_0),
+    ORD_X(2555, ord_w32_0), ORD_X(2556, ord_w32_0), ORD_X(2557, ord_w32_0), ORD_X(2558, ord_w32_0),
+    ORD_X(2559, ord_w32_0), ORD_X(2560, ord_w32_0), ORD_X(2561, ord_w32_0), ORD_X(2563, ord_w32_0),
+    ORD_X(2564, ord_w32_0), ORD_X(2565, ord_w32_0), ORD_X(2566, ord_w32_0), ORD_X(2567, ord_w32_0),
+    ORD_X(2568, ord_w32_0), ORD_X(2569, ord_w32_0), ORD_X(2570, ord_w32_0), ORD_X(2572, ord_w32_0),
+    ORD_X(2573, ord_w32_0), ORD_X(2574, ord_w32_0), ORD_X(2575, ord_w32_0), ORD_X(2576, ord_w32_0),
+    ORD_X(2578, ord_w32_0), ORD_X(2579, ord_w32_0), ORD_X(2581, ord_w32_0), ORD_X(2582, ord_w32_1),
+    ORD_X(2584, ord_w32_0), ORD_X(2585, ord_w32_0), ORD_X(2586, ord_w32_0), ORD_X(2587, ord_w32_0),
+    ORD_X(2588, ord_w32_0), ORD_X(2589, ord_w32_0), ORD_X(2590, ord_w32_0), ORD_X(2591, ord_w32_0),
+    ORD_X(2592, ord_w32_0), ORD_X(2593, ord_w32_0), ORD_X(2594, ord_w32_0), ORD_X(2595, ord_w32_0),
+    ORD_X(2597, ord_w32_0), ORD_X(2598, ord_w32_0), ORD_X(2599, ord_w32_0), ORD_X(2600, ord_w32_0),
+    ORD_X(2606, ord_w32_0), ORD_X(2608, ord_w32_0), ORD_X(2609, ord_w32_0), ORD_X(2610, ord_w32_0),
+    ORD_X(2611, ord_w32_0), ORD_X(2612, ord_w32_0), ORD_X(2613, ord_w32_0), ORD_X(2614, ord_w32_0),
+    ORD_X(2615, ord_w32_0), ORD_X(2616, ord_w32_0), ORD_X(2617, ord_w32_0), ORD_X(2618, ord_w32_0),
+    ORD_X(2619, ord_w32_0), ORD_X(2620, ord_w32_0), ORD_X(2621, ord_w32_0), ORD_X(2622, ord_w32_0),
+    ORD_X(2627, ord_w32_0), ORD_X(2633, ord_w32_0), ORD_X(2634, ord_w32_0), ORD_X(2635, ord_w32_0),
+    ORD_X(2636, ord_w32_0), ORD_X(2637, ord_w32_0), ORD_X(2638, ord_w32_0), ORD_X(2639, ord_w32_0),
+    ORD_X(2640, ord_w32_0), ORD_X(2641, ord_w32_0), ORD_X(2642, ord_w32_0), ORD_X(2643, ord_w32_0),
+    ORD_X(2644, ord_w32_0), ORD_X(2645, ord_w32_0), ORD_X(2647, ord_w32_0), ORD_X(2648, ord_w32_0),
+    ORD_X(2649, ord_w32_0), ORD_X(2650, ord_w32_0), ORD_X(2651, ord_w32_0), ORD_X(2652, ord_w32_0),
+    ORD_X(2653, ord_w32_0), ORD_X(2656, ord_w32_0), ORD_X(2657, ord_w32_0), ORD_X(2658, ord_w32_0),
+    ORD_X(2659, ord_w32_0), ORD_X(2661, ord_w32_0), ORD_X(2669, ord_w32_0), ORD_X(2670, ord_w32_0),
+    ORD_X(2700, ord_w32_0), ORD_X(2703, ord_w32_0), ORD_X(2704, ord_w32_0), ORD_X(2705, ord_w32_1),
+    ORD_X(2706, ord_w32_0), ORD_X(2707, ord_w32_0), ORD_X(2708, ord_w32_0), ORD_X(2709, ord_w32_0),
+    ORD_X(2710, ord_w32_0), ORD_X(2711, ord_w32_0), ORD_X(2712, ord_w32_0), ORD_X(2713, ord_w32_0),
+    ORD_X(2714, ord_w32_0), ORD_X(2715, ord_w32_0), ORD_X(2716, ord_w32_0), ORD_X(2803, ord_w32_0),
+    ORD_X(2805, ord_w32_0), ORD_X(2807, ord_w32_0), ORD_X(2808, ord_w32_0), ORD_X(2809, ord_w32_0),
+    ORD_X(2810, ord_w32_0), ORD_X(2811, ord_w32_0), ORD_X(2812, ord_w32_0), ORD_X(2813, ord_w32_0),
+    ORD_X(2814, ord_w32_0), ORD_X(2815, ord_w32_0),
+)
+
+/* propsys.dll: +44 x64 / +44 x86 ordinal-only exports */
+TT_EXPORTS("propsys", ord26100_propsys,
+    ORD_X(400, ord_hr_0), ORD_X(402, ord_hr_0), ORD_X(403, ord_hr_0), ORD_X(404, ord_hr_0),
+    ORD_X(405, ord_hr_0), ORD_X(406, ord_hr_0), ORD_X(407, ord_hr_0), ORD_X(408, ord_hr_0),
+    ORD_X(409, ord_hr_0), ORD_X(410, ord_hr_0), ORD_X(411, ord_hr_0), ORD_X(412, ord_hr_0),
+    ORD_X(413, ord_hr_0), ORD_X(414, ord_hr_0), ORD_X(415, ord_hr_0), ORD_X(416, ord_hr_0),
+    ORD_X(417, ord_hr_0), ORD_X(418, ord_hr_0), ORD_X(420, ord_hr_0), ORD_X(421, ord_hr_0),
+    ORD_X(422, ord_hr_0), ORD_X(423, ord_hr_0), ORD_X(424, ord_hr_0), ORD_X(425, ord_hr_0),
+    ORD_X(426, ord_hr_0), ORD_X(427, ord_hr_0), ORD_X(428, ord_hr_0), ORD_X(429, ord_hr_0),
+    ORD_X(430, ord_hr_0), ORD_X(431, ord_hr_0), ORD_X(432, ord_hr_0), ORD_X(433, ord_hr_0),
+    ORD_X(434, ord_hr_0), ORD_X(437, ord_hr_0), ORD_X(438, ord_hr_0), ORD_X(439, ord_hr_0),
+    ORD_X(440, ord_hr_0), ORD_X(441, ord_hr_0), ORD_X(442, ord_hr_0), ORD_X(443, ord_hr_0),
+    ORD_X(444, ord_hr_0), ORD_X(445, ord_hr_0), ORD_X(446, ord_hr_0), ORD_X(447, ord_hr_0),
+)
+
+/* dbghelp.dll: +16 x64 / +20 x86 ordinal-only exports */
+TT_EXPORTS("dbghelp", ord26100_dbghelp,
+    ORD_X(1101, ord_w32_0), ORD_X(1102, ord_w32_0), ORD_X(1103, ord_w32_0), ORD_X(1104, ord_w32_0),
+    ORD_X(1105, ord_w32_0), ORD_X(1106, ord_w32_0), ORD_X(1107, ord_w32_0), ORD_X(1108, ord_w32_0),
+    ORD_X(1109, ord_w32_0), ORD_X(1110, ord_w32_0), ORD_X(1115, ord_w32_0), ORD_X(1116, ord_w32_0),
+    ORD_X(1117, ord_w32_0), ORD_X(1118, ord_w32_0), ORD_X(1119, ord_w32_0), ORD_X(1120, ord_w32_0),
+)
+#if !TT_64
+TT_EXPORTS("dbghelp", ord26100_dbghelp_86,
+    ORD_X(1111, ord_w32_0), ORD_X(1112, ord_w32_0), ORD_X(1113, ord_w32_0), ORD_X(1114, ord_w32_0),
+)
+#endif
+
+/* gdi32.dll: +14 x64 / +14 x86 ordinal-only exports */
+TT_EXPORTS("gdi32", ord26100_gdi32,
+    ORD_X(1000, ord_w32_0), ORD_X(1001, ord_w32_0), ORD_X(1002, ord_w32_0), ORD_X(1003, ord_w32_0),
+    ORD_X(1004, ord_w32_0), ORD_X(1005, ord_w32_0), ORD_X(1006, ord_w32_0), ORD_X(1007, ord_w32_0),
+    ORD_X(1008, ord_w32_0), ORD_X(1009, ord_w32_0), ORD_X(1010, ord_w32_0), ORD_X(1013, ord_w32_0),
+    ORD_X(1015, ord_w32_0), ORD_X(1016, ord_w32_0),
+)
+
+/* crypt32.dll: +12 x64 / +12 x86 ordinal-only exports */
+TT_EXPORTS("crypt32", ord26100_crypt32,
+    ORD_X(1001, ord_w32_0), ORD_X(1002, ord_w32_0), ORD_X(1003, ord_w32_0), ORD_X(1004, ord_w32_0),
+    ORD_X(1005, ord_w32_0), ORD_X(1006, ord_w32_0), ORD_X(1007, ord_w32_0), ORD_X(1008, ord_w32_0),
+    ORD_X(1009, ord_w32_0), ORD_X(1010, ord_w32_0), ORD_X(1011, ord_w32_0), ORD_X(2000, ord_w32_0),
+)
+
+/* gdi32full.dll: +10 x64 / +10 x86 ordinal-only exports */
+TT_EXPORTS("gdi32full", ord26100_gdi32full,
+    ORD_X(1000, ord_w32_0), ORD_X(1001, ord_w32_0), ORD_X(1002, ord_w32_0), ORD_X(1003, ord_w32_0),
+    ORD_X(1005, ord_w32_0), ORD_X(1006, ord_w32_0), ORD_X(1007, ord_w32_0), ORD_X(1009, ord_w32_0),
+    ORD_X(1010, ord_w32_0), ORD_X(1013, ord_w32_0),
+)
+
+/* ole32.dll: +8 x64 / +8 x86 ordinal-only exports */
+TT_EXPORTS("ole32", ord26100_ole32,
+    ORD_X(800, ord_hr_0), ORD_X(801, ord_hr_0), ORD_X(803, ord_hr_0), ORD_X(804, ord_hr_0),
+    ORD_X(820, ord_hr_0), ORD_X(821, ord_hr_0), ORD_X(822, ord_hr_0), ORD_X(823, ord_hr_0),
+)
+
+/* oleaut32.dll: +4 x64 / +4 x86 ordinal-only exports */
+TT_EXPORTS("oleaut32", ord26100_oleaut32,
+    ORD_X(501, ord_hr_0), ORD_X(502, ord_hr_0), ORD_X(503, ord_hr_0), ORD_X(504, ord_hr_0),
+)
+
+/* sechost.dll: +3 x64 / +3 x86 ordinal-only exports */
+TT_EXPORTS("sechost", ord26100_sechost,
+    ORD_X(1000, ord_err_0), ORD_X(1001, ord_err_0), ORD_X(1002, ord_err_0),
+)
+
+/* ntdll.dll: 1 x64-only ordinal (#8) */
+#if TT_64
+TT_EXPORTS("ntdll", ord26100_ntdll,
+    ORD_X(8, ord_nt_0),
+)
+#endif
+
+/* advapi32.dll: +1 x64 / +1 x86 ordinal-only exports */
+TT_EXPORTS("advapi32", ord26100_advapi32,
+    ORD_X(1000, ord_err_0),
+)
+
+/* rpcrt4.dll: +1 x64 / +1 x86 ordinal-only exports */
+TT_EXPORTS("rpcrt4", ord26100_rpcrt4,
+    ORD_X(1000, ord_err_0),
+)
+
+/* url.dll: +1 x64 / +1 x86 ordinal-only exports */
+TT_EXPORTS("url", ord26100_url,
+    ORD_X(101, ord_hr_0),
+)
+
+#undef ORD_X
