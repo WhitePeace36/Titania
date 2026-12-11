@@ -1435,12 +1435,12 @@ public:
 HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQueueController_CM **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
-    *out = nullptr;
     if (options.dwSize != sizeof(DispatcherQueueOptions_)) return E_INVALIDARG;
     if (options.threadType != DQTYPE_DEDICATED_ && options.threadType != DQTYPE_CURRENT_) return E_INVALIDARG;
     if (options.threadType == DQTYPE_DEDICATED_ &&
         (options.apartmentType < DQTAT_NONE_ || options.apartmentType > DQTAT_STA_))
         return E_INVALIDARG;
+    *out = nullptr;
 
     if (options.threadType == DQTYPE_CURRENT_) {
         DWORD tid = cm_current_tid();

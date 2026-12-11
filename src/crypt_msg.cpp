@@ -128,8 +128,8 @@ BOOL encode_string(const BYTE *d, DWORD n, DWORD flags, std::string &o)
         bool has_ascii = (type == 5 || type == 0xb);
         const char *leol = nocr ? "\n" : (nocrlf ? "" : "\r\n");
         char b[16];
-        for (DWORD row = 0; row < n; row += 16) {
-            DWORD cnt = std::min<DWORD>(16u, n - row);
+        for (size_t row = 0; row < n; row += 16) {
+            DWORD cnt = (DWORD)std::min<size_t>(16u, (size_t)n - row);
             if (has_addr) { snprintf(b, sizeof b, "%04x\t", (unsigned)row); o += b; }
             for (DWORD j = 0; j < cnt; j++) {
                 snprintf(b, sizeof b, "%02x", d[row + j]); o += b;

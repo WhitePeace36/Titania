@@ -4598,7 +4598,8 @@ public:
             size_t s = ns.find('\\', 2);
             std::string host = (s == std::string::npos) ? ns.substr(2) : ns.substr(2, s - 2);
             if (host.empty()) return WBEM_E_INVALID_NAMESPACE;
-            if (host != "." && !ieq(host, "localhost")) {
+            if (host != "." && !ieq(host, "localhost") &&
+                !ieq(host, tt_fp::computer_name()) && !ieq(host, tt_fp::dns_host_name())) {
                 char hn[256] = {};
                 if (gethostname(hn, sizeof(hn) - 1) != 0 || !ieq(host, hn))
                     return (HRESULT)0x800706BAu /* HRESULT_FROM_WIN32(RPC_S_SERVER_UNAVAILABLE) */;

@@ -647,7 +647,8 @@ static const CharsetEntry *find_charset_by_name(const char *name)
 }
 static const CharsetEntry *find_charset_by_cp(UINT cp)
 {
-    for (const auto &c : kCharsets) if (c.cpiInet == cp || c.cpiWin == cp) return &c;
+    for (const auto &c : kCharsets) if (c.cpiInet == cp) return &c;
+    for (const auto &c : kCharsets) if (c.cpiWin == cp) return &c;
     return nullptr;
 }
 
