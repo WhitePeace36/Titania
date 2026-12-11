@@ -5291,6 +5291,33 @@ static bool field_in_bounds(ULONG structSize, ULONG offset, ULONG len) {
     return tt::checked_add((size_t)offset, (size_t)len, &endOff) && endOff <= (size_t)structSize;
 }
 
+static HRESULT read_union_content(WS_XML_READER *reader, const WS_UNION_DESCRIPTION *ud, bool optional,
+                                  WS_HEAP *heap, void *dst, WS_ERROR *error, int recDepth) {
+    if (recDepth >= kMaxStructRecDepth) return WS_E_QUOTA_EXCEEDED;
+    if (!ud || !probe_read_t(ud) || !field_in_bounds(ud->size, ud->enumOffset, sizeof(int))) return E_INVALIDARG;
+    if (ud->fieldCount > 0 && (!ud->fields || !probe_read_t(ud->fields, ud->fieldCount))) return E_INVALIDARG;
+    memcpy((BYTE *)dst + ud->enumOffset, &ud->noneEnumValue, sizeof(int));
+    for (ULONG i = 0; i < ud->fieldCount; ++i) {
+        const auto *uf = ud->fields[i];
+        if (!probe_read_t(uf)) return E_INVALIDARG;
+        BOOL found = FALSE;
+        HRESULT hr = WsReadToStartElement(reader, uf->field.localName, uf->field.ns, &found, error);
+        if (FAILED(hr)) return hr;
+        if (found) {
+            bool isPtr = ((uf->field.options & WS_FIELD_POINTER) != 0) || uf->field.type == WS_WSZ_TYPE;
+            ULONG fsz = isPtr ? (ULONG)sizeof(void *) : ws_type_size(uf->field.type, uf->field.typeDescription);
+            if (!field_in_bounds(ud->size, uf->field.offset, fsz)) return E_INVALIDARG;
+            memcpy((BYTE *)dst + ud->enumOffset, &uf->value, sizeof(int));
+            WS_ELEMENT_DESCRIPTION ed{ uf->field.localName, uf->field.ns, uf->field.type, uf->field.typeDescription };
+            WS_READ_OPTION ropt = isPtr
+                ? ((uf->field.options & WS_FIELD_NILLABLE) ? WS_READ_NILLABLE_POINTER : WS_READ_REQUIRED_POINTER)
+                : ((uf->field.options & WS_FIELD_NILLABLE) ? WS_READ_NILLABLE_VALUE : WS_READ_REQUIRED_VALUE);
+            return read_element_internal(reader, &ed, ropt, heap, (BYTE *)dst + uf->field.offset, fsz, error, recDepth + 1);
+        }
+    }
+    return optional ? S_OK : WS_E_INVALID_FORMAT;
+}
+
 static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRIPTION *sd,
                                    WS_HEAP *heap, void *dst, WS_ERROR *error, int recDepth, bool readStartElem = true) {
     if (recDepth >= kMaxStructRecDepth) return WS_E_QUOTA_EXCEEDED;
@@ -5503,6 +5530,13 @@ static HRESULT read_struct_content(WS_XML_READER *reader, const WS_STRUCT_DESCRI
                 if (FAILED(hr)) return hr;
                 memcpy((BYTE *)dst + f->offset, &buf, sizeof(buf));
             }
+        } else if (f->mapping == WS_ELEMENT_CHOICE_FIELD_MAPPING) {
+            if (f->type != WS_UNION_TYPE || (f->options & (WS_FIELD_NILLABLE | WS_FIELD_POINTER))) return E_INVALIDARG;
+            const auto *ud = (const WS_UNION_DESCRIPTION *)f->typeDescription;
+            if (!ud || !probe_read_t(ud) || !field_in_bounds(sd->size, f->offset, ud->size)) return E_INVALIDARG;
+            HRESULT hr = read_union_content(reader, ud, (f->options & WS_FIELD_OPTIONAL) != 0, heap,
+                                            (BYTE *)dst + f->offset, error, recDepth + 1);
+            if (FAILED(hr)) return hr;
         }
     }
 
@@ -5689,31 +5723,9 @@ static HRESULT read_content_value(WS_XML_READER *reader, WS_TYPE type, const voi
         }
         case WS_UNION_TYPE: {
             const auto *ud = (const WS_UNION_DESCRIPTION *)typeDesc;
-            if (!ud || !probe_read_t(ud) || dstSize != ud->size ||
-                !field_in_bounds(ud->size, ud->enumOffset, sizeof(int))) return E_INVALIDARG;
-            if (ud->fieldCount > 0 && (!ud->fields || !probe_read_t(ud->fields, ud->fieldCount)))
-                return E_INVALIDARG;
+            if (!ud || !probe_read_t(ud) || dstSize != ud->size) return E_INVALIDARG;
             memset(dst, 0, ud->size);
-            memcpy((BYTE *)dst + ud->enumOffset, &ud->noneEnumValue, sizeof(int));
-            for (ULONG i = 0; i < ud->fieldCount; ++i) {
-                const auto *uf = ud->fields[i];
-                if (!probe_read_t(uf)) return E_INVALIDARG;
-                BOOL found = FALSE;
-                HRESULT hr = WsReadToStartElement(reader, uf->field.localName, uf->field.ns, &found, error);
-                if (FAILED(hr)) return hr;
-                if (found) {
-                    ULONG fsz = (uf->field.options & WS_FIELD_POINTER) ? (ULONG)sizeof(void *) : ws_type_size(uf->field.type, uf->field.typeDescription);
-                    if (!field_in_bounds(ud->size, uf->field.offset, fsz)) return E_INVALIDARG;
-                    memcpy((BYTE *)dst + ud->enumOffset, &uf->value, sizeof(int));
-                    WS_ELEMENT_DESCRIPTION ed{ uf->field.localName, uf->field.ns, uf->field.type, uf->field.typeDescription };
-                    bool isPtr = ((uf->field.options & WS_FIELD_POINTER) != 0) || uf->field.type == WS_WSZ_TYPE;
-                    WS_READ_OPTION ropt = isPtr
-                        ? ((uf->field.options & WS_FIELD_NILLABLE) ? WS_READ_NILLABLE_POINTER : WS_READ_REQUIRED_POINTER)
-                        : ((uf->field.options & WS_FIELD_NILLABLE) ? WS_READ_NILLABLE_VALUE : WS_READ_REQUIRED_VALUE);
-                    return read_element_internal(reader, &ed, ropt, heap, (BYTE *)dst + uf->field.offset, fsz, error, recDepth + 1);
-                }
-            }
-            return S_OK;
+            return read_union_content(reader, ud, true, heap, dst, error, recDepth + 1);
         }
         case WS_CUSTOM_TYPE: {
             const auto *cd = (const WS_CUSTOM_TYPE_DESCRIPTION *)typeDesc;
@@ -5856,6 +5868,34 @@ static HRESULT write_struct_content(WS_XML_WRITER *writer, const WS_STRUCT_DESCR
                 HRESULT hr = WsWriteXmlBuffer(writer, buf, error);
                 if (FAILED(hr)) return hr;
             }
+        } else if (f->mapping == WS_ELEMENT_CHOICE_FIELD_MAPPING) {
+            if (f->type != WS_UNION_TYPE || (f->options & (WS_FIELD_NILLABLE | WS_FIELD_POINTER))) return E_INVALIDARG;
+            const auto *ud = (const WS_UNION_DESCRIPTION *)f->typeDescription;
+            if (!ud || !probe_read_t(ud) || !field_in_bounds(sd->size, f->offset, ud->size) ||
+                !field_in_bounds(ud->size, ud->enumOffset, sizeof(int))) return E_INVALIDARG;
+            if (ud->fieldCount > 0 && (!ud->fields || !probe_read_t(ud->fields, ud->fieldCount))) return E_INVALIDARG;
+            const BYTE *ubase = (const BYTE *)src + f->offset;
+            int chosen = 0;
+            memcpy(&chosen, ubase + ud->enumOffset, sizeof(int));
+            if ((f->options & WS_FIELD_OPTIONAL) && chosen == ud->noneEnumValue) continue;
+            bool matched = false;
+            for (ULONG k = 0; k < ud->fieldCount; ++k) {
+                const auto *uf = ud->fields[k];
+                if (!probe_read_t(uf)) return E_INVALIDARG;
+                if (uf->value != chosen) continue;
+                matched = true;
+                bool isPtr = ((uf->field.options & WS_FIELD_POINTER) != 0) || uf->field.type == WS_WSZ_TYPE;
+                ULONG fsz = isPtr ? (ULONG)sizeof(void *) : ws_type_size(uf->field.type, uf->field.typeDescription);
+                if (!field_in_bounds(ud->size, uf->field.offset, fsz)) return E_INVALIDARG;
+                WS_WRITE_OPTION wopt = isPtr
+                    ? ((uf->field.options & WS_FIELD_NILLABLE) ? WS_WRITE_NILLABLE_POINTER : WS_WRITE_REQUIRED_POINTER)
+                    : ((uf->field.options & WS_FIELD_NILLABLE) ? WS_WRITE_NILLABLE_VALUE : WS_WRITE_REQUIRED_VALUE);
+                WS_ELEMENT_DESCRIPTION ed{ uf->field.localName, uf->field.ns, uf->field.type, uf->field.typeDescription };
+                HRESULT hr = write_element_internal(writer, &ed, wopt, ubase + uf->field.offset, fsz, error, recDepth + 1);
+                if (FAILED(hr)) return hr;
+                break;
+            }
+            if (!matched) return WS_E_INVALID_FORMAT;
         }
     }
     return S_OK;

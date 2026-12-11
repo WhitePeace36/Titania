@@ -1100,6 +1100,16 @@ static ULONG start_trace_impl(ULONG64 *h, const std::string &name_u8, void *prop
         return ERROR_INVALID_PARAMETER;
     if (p.LogFileNameOffset && (p.LogFileNameOffset < ETP_SIZE || p.LogFileNameOffset >= total_sz))
         return ERROR_INVALID_PARAMETER;
+    /* SEQUENTIAL (0x1) and CIRCULAR (0x2) are mutually exclusive */
+    if ((p.LogFileMode & 0x3u) == 0x3u)
+        return ERROR_INVALID_PARAMETER;
+    /* SystemTraceControlGuid is reserved exclusively for "NT Kernel Logger" */
+    static const GUID kSystemTraceControlGuid = {
+        0x9e814aad, 0x3204, 0x11d2, { 0x9a, 0x82, 0x00, 0x60, 0x08, 0xa8, 0x69, 0x39 }
+    };
+    if (memcmp(&p.Wnode.Guid, &kSystemTraceControlGuid, sizeof kSystemTraceControlGuid) == 0 &&
+        strcasecmp(name_u8.c_str(), "NT Kernel Logger") != 0)
+        return ERROR_INVALID_PARAMETER;
 
     bool lf_ok = true;
     std::string log_file = read_prop_string(props_ptr, total_sz, p.LogFileNameOffset, wide, &lf_ok);
@@ -1120,6 +1130,9 @@ static ULONG start_trace_impl(ULONG64 *h, const std::string &name_u8, void *prop
          (!props_range_valid(props_ptr, chk_log_off, log_buf.size()) ||
           !tt_mem_writable((BYTE *)props_ptr + chk_log_off, log_buf.size()))))
         return ERROR_BAD_LENGTH;
+    /* File-backed trace (not REAL_TIME / BUFFERING / PRIVATE_LOGGER) requires a log file path */
+    if (log_file.empty() && !(p.LogFileMode & (0x100u | 0x400u | 0x800u)))
+        return 161 /* ERROR_BAD_PATHNAME */;
 
     tt::ScopedLock lock(etw_lock);
     if (find_session_by_name_locked(name_u8)) {

@@ -794,16 +794,7 @@ template <class I> struct NodeImpl : I {
         int t; get_nodeType(&t);
         return str_out(out, bstr8((const xmlChar *)(t > 0 && t <= 12 ? n[t] : "")));
     }
-    HRESULT WINAPI get_text(BSTR *out) override
-    {
-        LOCK;
-        std::string s = content(node);
-        if (node->type == XML_ELEMENT_NODE || node->type == XML_DOCUMENT_NODE || node->type == XML_DOCUMENT_FRAG_NODE) {
-            size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");   /* MSXML trims element text */
-            s = a == std::string::npos ? "" : s.substr(a, b - a + 1);
-        }
-        return str_out(out, bstr8n(s));
-    }
+    HRESULT WINAPI get_text(BSTR *out) override;
     HRESULT WINAPI put_text(BSTR t) override
     {
         LOCK;
@@ -2642,14 +2633,42 @@ template <class I> HRESULT NodeImpl<I>::insert_locked(IXMLDOMNode *child_probed,
     return S_OK;
 }
 
+template <class I> HRESULT WINAPI NodeImpl<I>::get_text(BSTR *out)
+{
+    LOCK;
+    std::string s = content(node);
+    if (!doc->preserve_ws && (node->type == XML_ELEMENT_NODE || node->type == XML_DOCUMENT_NODE || node->type == XML_DOCUMENT_FRAG_NODE)) {
+        size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");   /* MSXML trims element text */
+        s = a == std::string::npos ? "" : s.substr(a, b - a + 1);
+    }
+    return str_out(out, bstr8n(s));
+}
 /* typed values: dt:dt="bin.base64" etc. (urn:schemas-microsoft-com:datatypes) */
 static const char b64c[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 template <class I> HRESULT WINAPI NodeImpl<I>::get_nodeTypedValue(VARIANT *v)
 {
     if (!v) return E_INVALIDARG;
     std::string dt, s;
-    { LOCK; dt = datatype(); s = content(node); }
+    bool no_val = false;
+    bool trim_ws = false;
+    {
+        LOCK;
+        if (node->type == XML_DOCUMENT_NODE || node->type == XML_DOCUMENT_FRAG_NODE ||
+            node->type == XML_DTD_NODE || node->type == XML_ENTITY_REF_NODE ||
+            node->type == XML_ENTITY_DECL || node->type == XML_NOTATION_NODE) {
+            no_val = true;
+        } else {
+            dt = datatype();
+            s = content(node);
+            trim_ws = dt.empty() && !doc->preserve_ws && node->type == XML_ELEMENT_NODE;
+        }
+    }
     tt_VariantInit(v);
+    if (no_val) { v->vt = VT_NULL; return S_FALSE; }
+    if (trim_ws) {
+        size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
+        s = a == std::string::npos ? "" : s.substr(a, b - a + 1);
+    }
     if (dt == "bin.base64" || dt == "bin.hex") {
         std::vector<unsigned char> bytes;
         if (dt == "bin.base64") { uint32_t acc = 0; int bits = 0; for (char c : s) { const char *p = strchr(b64c, c); if (!p || !c) continue; acc = (acc << 6) | (uint32_t)(p - b64c); bits += 6; if (bits >= 8) { bits -= 8; bytes.push_back((unsigned char)(acc >> bits)); } } }
@@ -2664,8 +2683,10 @@ template <class I> HRESULT WINAPI NodeImpl<I>::get_nodeTypedValue(VARIANT *v)
         return S_OK;
     }
     VARIANT str; tt_VariantInit(&str); str.vt = VT_BSTR; str.bstrVal = bstr8n(s);
-    VARTYPE to = dt == "int" || dt == "i4" ? VT_I4 : dt == "i8" ? VT_I8 : dt == "ui4" ? VT_UI4 : dt == "boolean" ? VT_BOOL :
-                 dt == "r8" || dt == "float" || dt == "number" ? VT_R8 : dt == "r4" ? VT_R4 : VT_BSTR;
+    /* Note: MSXML dt:dt="number" is returned as VT_BSTR, NOT VT_R8 (Wine msxml3:domdoc.c:7124). */
+    VARTYPE to = dt == "int" || dt == "i4" ? VT_I4 : dt == "i1" ? VT_I1 : dt == "i2" ? VT_I2 : dt == "i8" ? VT_I8 :
+                 dt == "ui1" ? VT_UI1 : dt == "ui2" ? VT_UI2 : dt == "ui4" ? VT_UI4 : dt == "boolean" ? VT_BOOL :
+                 dt == "fixed.14.4" ? VT_CY : dt == "r8" || dt == "float" ? VT_R8 : dt == "r4" ? VT_R4 : VT_BSTR;
     if (to == VT_BOOL) { bool b = s == "1" || s == "true"; tt_VariantClear(&str); v->vt = VT_BOOL; v->boolVal = b ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
     if (to == VT_BSTR) { *v = str; return S_OK; }
     HRESULT hr = tt_VariantChangeType(v, &str, 0, to);
@@ -4396,7 +4417,26 @@ static WINAPI HRESULT tt_msxml_DllGetClassObject(const GUID *clsid, const GUID *
 }
 static WINAPI HRESULT tt_msxml_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_msxml_DllRegisterServer(void) { return S_OK; }
+static WINAPI BOOL tt_msxml_DllMain(HMODULE hinst, DWORD reason, void *reserved)
+{
+    (void)hinst; (void)reason; (void)reserved;
+    return TRUE;
+}
+static WINAPI HRESULT tt_msxml_DllGetActivationFactory(void *activatableClassId, void **factory)
+{
+    (void)activatableClassId;
+    if (!factory || !tt_mem_writable(factory, sizeof(*factory))) return E_POINTER;
+    *factory = nullptr;
+    return (HRESULT)0x80040111u /* CLASS_E_CLASSNOTAVAILABLE */;
+}
+static WINAPI HRESULT tt_msxml_DllSetProperty(const GUID *prop, const void *val)
+{
+    (void)prop; (void)val;
+    return E_NOTIMPL;
+}
 TT_EXPORTS("msxml3", msxml3, { "DllGetClassObject", (void *)tt_msxml_DllGetClassObject }, { "DllCanUnloadNow", (void *)tt_msxml_DllCanUnloadNow },
+    { "DllMain", (void *)tt_msxml_DllMain },
     { "DllRegisterServer", (void *)tt_msxml_DllRegisterServer }, { "DllUnregisterServer", (void *)tt_msxml_DllRegisterServer })
 TT_EXPORTS("msxml6", msxml6, { "DllGetClassObject", (void *)tt_msxml_DllGetClassObject }, { "DllCanUnloadNow", (void *)tt_msxml_DllCanUnloadNow },
+    { "DllGetActivationFactory", (void *)tt_msxml_DllGetActivationFactory }, { "DllSetProperty", (void *)tt_msxml_DllSetProperty },
     { "DllRegisterServer", (void *)tt_msxml_DllRegisterServer }, { "DllUnregisterServer", (void *)tt_msxml_DllRegisterServer })
