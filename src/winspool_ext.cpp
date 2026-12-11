@@ -2646,12 +2646,18 @@ static WINAPI HMODULE spl_load_driver(LPCWSTR file)
     UI("kernel32", LoadLibraryW, HMODULE (WINAPI *)(const WCHAR *));
     return (file && LoadLibraryW_) ? LoadLibraryW_(file) : nullptr;
 }
+static WINAPI HMODULE spl_refcnt_load_driver(LPCWSTR file, DWORD flags, DWORD ver, BOOL b)
+{
+    (void)flags; (void)ver; (void)b;
+    return spl_load_driver(file);
+}
 static WINAPI BOOL spl_refcnt_unload_driver(HMODULE hm, BOOL b)
 {
     (void)b;
     UI("kernel32", FreeLibrary, BOOL (WINAPI *)(HMODULE));
     return (hm && FreeLibrary_) ? FreeLibrary_(hm) : TRUE;
 }
+static WINAPI BOOL spl_force_unload_driver(LPCWSTR file) { (void)file; return TRUE; }
 
 static WINAPI BOOL tt_SplInitializeWinSpoolDrv(void **table)
 {
@@ -2661,7 +2667,21 @@ static WINAPI BOOL tt_SplInitializeWinSpoolDrv(void **table)
     }
     UI("kernel32", LoadLibraryW, HMODULE (WINAPI *)(const WCHAR *));
     UI("kernel32", GetProcAddress, void *(WINAPI *)(HMODULE, const char *));
-    HMODULE hm = LoadLibraryW_ ? LoadLibraryW_((const WCHAR *)u"winspool.drv") : nullptr;
+    static HMODULE s_winspool = nullptr;
+    HMODULE hm = __atomic_load_n(&s_winspool, __ATOMIC_ACQUIRE);
+    if (!hm && LoadLibraryW_) {
+        HMODULE loaded = LoadLibraryW_((const WCHAR *)u"winspool.drv");
+        if (loaded) {
+            HMODULE expected = nullptr;
+            if (__atomic_compare_exchange_n(&s_winspool, &expected, loaded, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+                hm = loaded;
+            } else {
+                UI("kernel32", FreeLibrary, BOOL (WINAPI *)(HMODULE));
+                if (FreeLibrary_) FreeLibrary_(loaded);
+                hm = expected;
+            }
+        }
+    }
     if (!hm || !GetProcAddress_) return FALSE;
     static const char *const kNames[9] = {
         "OpenPrinterW",
@@ -4488,8 +4508,8 @@ TT_EXPORTS("winspool.drv", winspool_ext,
     { "#205", (void *)spl_SplReadPrinter }, { "#206", (void *)tt_winspool_ord_stub },
     { "#207", (void *)spl_AddPerMachineConnectionW }, { "#208", (void *)tt_winspool_ord_stub },
     { "#209", (void *)spl_DeletePerMachineConnectionW }, { "#210", (void *)tt_winspool_ord_stub },
-    { "#211", (void *)spl_EnumPerMachineConnectionsW }, { "#212", (void *)tt_winspool_ord_stub },
-    { "#213", (void *)tt_winspool_ord_stub }, { "#214", (void *)tt_winspool_ord_stub }, { "#215", (void *)tt_winspool_ord_stub },
+    { "#211", (void *)spl_EnumPerMachineConnectionsW }, { "#212", (void *)spl_load_driver },
+    { "#213", (void *)spl_refcnt_load_driver }, { "#214", (void *)spl_refcnt_unload_driver }, { "#215", (void *)spl_force_unload_driver },
     { "#216", (void *)tt_winspool_ord_stub }, { "#217", (void *)tt_winspool_ord_stub }, { "#218", (void *)tt_winspool_ord_stub },
     { "#219", (void *)tt_winspool_ord_stub }, { "#220", (void *)tt_winspool_ord_stub }, { "#221", (void *)tt_winspool_ord_stub },
     { "#222", (void *)tt_winspool_ord_stub }, { "#223", (void *)tt_winspool_ord_stub }, { "#224", (void *)tt_winspool_ord_stub },

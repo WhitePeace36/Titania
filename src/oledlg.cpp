@@ -111,9 +111,8 @@ static WINAPI BOOL tt_OleUIAddVerbMenuW(void *lpOleObj, LPCWSTR lpszShortType, H
             auto pNext = (next_t)evt[3];
             for (int guard = 0; guard < 256; guard++) {
                 OLEVERB_ v{};
-                ULONG fetched = 0;
-                HRESULT nhr = pNext(enum_v, 1, &v, &fetched);
-                if (nhr != S_OK || fetched == 0) break;
+                HRESULT nhr = pNext(enum_v, 1, &v, nullptr);
+                if (nhr != S_OK) break;
                 if (v.lVerb >= 0 && (v.grfAttribs & 2u /* OLEVERBATTRIB_ONCONTAINERMENU */) && v.lpszVerbName) {
                     size_t n = 0;
                     if (tt_safe_strnlen(v.lpszVerbName, 2, 256, &n) && n > 0) {
@@ -131,15 +130,19 @@ static WINAPI BOOL tt_OleUIAddVerbMenuW(void *lpOleObj, LPCWSTR lpszShortType, H
         free_ut();
         return insert_disabled(lbl);
     }
+    auto clamp_cmd = [&](LONG vid) -> UINT {
+        uint64_t c = (uint64_t)uIDVerbMin + (uint64_t)(uint32_t)vid;
+        if (uIDVerbMax && c > (uint64_t)uIDVerbMax) return uIDVerbMax;
+        return (UINT)c;
+    };
     if (verbs.size() == 1 && !bAddConvert) {
         std::u16string lbl = verbs[0].name;
         if (!short_type.empty()) { lbl += u" "; lbl += short_type; }
         lbl += u" Object";
-        UINT cmd = uIDVerbMin + (UINT)verbs[0].id;
-        if (uIDVerbMax && cmd > uIDVerbMax) cmd = uIDVerbMax;
-        pInsertMenuW(hMenu, uPos, MF_BYPOS_ | MF_STR_ | (verbs[0].flags & ~MF_POP_), (UINT_PTR)cmd, (LPCWSTR)lbl.c_str());
+        UINT cmd = clamp_cmd(verbs[0].id);
+        BOOL ok = pInsertMenuW(hMenu, uPos, MF_BYPOS_ | MF_STR_ | (verbs[0].flags & ~MF_POP_), (UINT_PTR)cmd, (LPCWSTR)lbl.c_str());
         free_ut();
-        return TRUE;
+        return ok;
     }
     HANDLE sub = pCreatePopupMenu ? pCreatePopupMenu() : NULL;
     if (!sub || !pAppendMenuW) {
@@ -148,8 +151,7 @@ static WINAPI BOOL tt_OleUIAddVerbMenuW(void *lpOleObj, LPCWSTR lpszShortType, H
         return FALSE;
     }
     for (const auto &v : verbs) {
-        UINT cmd = uIDVerbMin + (UINT)v.id;
-        if (uIDVerbMax && cmd > uIDVerbMax) cmd = uIDVerbMax;
+        UINT cmd = clamp_cmd(v.id);
         pAppendMenuW(sub, MF_STR_ | (v.flags & ~MF_POP_), (UINT_PTR)cmd, (LPCWSTR)v.name.c_str());
     }
     if (bAddConvert) {
@@ -157,7 +159,11 @@ static WINAPI BOOL tt_OleUIAddVerbMenuW(void *lpOleObj, LPCWSTR lpszShortType, H
         pAppendMenuW(sub, MF_STR_, (UINT_PTR)idConvert, (LPCWSTR)u"Convert...");
     }
     std::u16string lbl = short_type.empty() ? std::u16string(u"Object") : (short_type + u" Object");
-    pInsertMenuW(hMenu, uPos, MF_BYPOS_ | MF_POP_ | MF_STR_, (UINT_PTR)sub, (LPCWSTR)lbl.c_str());
+    if (!pInsertMenuW(hMenu, uPos, MF_BYPOS_ | MF_POP_ | MF_STR_, (UINT_PTR)sub, (LPCWSTR)lbl.c_str())) {
+        if (pDestroyMenu) pDestroyMenu(sub);
+        free_ut();
+        return FALSE;
+    }
     *lphMenu = sub;
     free_ut();
     return TRUE;
