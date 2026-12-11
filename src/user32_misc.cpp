@@ -7,6 +7,7 @@
 #include <math.h>
 #include <signal.h>
 #include <new>
+#include <unordered_map>
 
 /* ------------------------------------------------------------------ misc user32 */
 
@@ -1388,8 +1389,75 @@ static WINAPI int tt_GetKeyboardType(int what)
     switch (what) { case 0: return 4; /* IBM enhanced 101/102-key */ case 1: return 0; case 2: return 12; /* function keys */ }
     return 0;
 }
-static WINAPI UINT tt_RealGetWindowClassW(HWND h, LPWSTR buf, UINT n) { return (UINT)tt_GetClassNameW(h, buf, (int)n); }
-static WINAPI UINT tt_RealGetWindowClassA(HWND h, LPSTR buf, UINT n) { return (UINT)tt_GetClassNameA(h, buf, (int)n); }
+static pthread_mutex_t g_real_cls_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<HWND, const char *> g_real_cls_map;
+
+extern "C" void tt_set_real_class(HWND h, const char *cls)
+{
+    if (!h || !cls) return;
+    pthread_mutex_lock(&g_real_cls_lock);
+    if (g_real_cls_map.find(h) == g_real_cls_map.end()) g_real_cls_map[h] = cls;
+    pthread_mutex_unlock(&g_real_cls_lock);
+}
+
+extern "C" void tt_clear_real_class(HWND h)
+{
+    if (!h) return;
+    pthread_mutex_lock(&g_real_cls_lock);
+    g_real_cls_map.erase(h);
+    pthread_mutex_unlock(&g_real_cls_lock);
+}
+
+static const char *lookup_real_class(HWND h)
+{
+    pthread_mutex_lock(&g_real_cls_lock);
+    auto it = g_real_cls_map.find(h);
+    const char *r = (it != g_real_cls_map.end()) ? it->second : nullptr;
+    pthread_mutex_unlock(&g_real_cls_lock);
+    return r;
+}
+
+static WINAPI UINT tt_RealGetWindowClassW(HWND h, LPWSTR buf, UINT n)
+{
+    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (!n) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (!buf || !tt_mem_writable(buf, (size_t)n * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (const char *rc = lookup_real_class(h)) {
+        UINT i = 0;
+        for (; rc[i] && i + 1 < n; i++) buf[i] = (WCHAR)(unsigned char)rc[i];
+        buf[i] = 0;
+        return i;
+    }
+    WCHAR tmp[256] = {};
+    int len = tt_GetClassNameW(h, tmp, 256);
+    if (len <= 0) return 0;
+    const WCHAR *src = tmp;
+    static const WCHAR kListBox[] = { 'L','i','s','t','B','o','x',0 };
+    if (len == 9) {
+        static const char clb[] = "combolbox";
+        bool match = true;
+        for (int k = 0; k < 9; k++) if ((tmp[k] | 0x20) != (WCHAR)clb[k]) { match = false; break; }
+        if (match) { src = kListBox; len = 7; }
+    }
+    UINT cp = (UINT)len < n - 1 ? (UINT)len : n - 1;
+    memcpy(buf, src, cp * sizeof(WCHAR));
+    buf[cp] = 0;
+    return cp;
+}
+
+static WINAPI UINT tt_RealGetWindowClassA(HWND h, LPSTR buf, UINT n)
+{
+    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (!n) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (!buf || !tt_mem_writable(buf, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    WCHAR w[256] = {};
+    UINT wl = tt_RealGetWindowClassW(h, w, 256);
+    if (!wl) return 0;
+    UINT cp = wl < n - 1 ? wl : n - 1;
+    for (UINT i = 0; i < cp; i++) buf[i] = w[i] < 0x80 ? (char)w[i] : '?';
+    buf[cp] = 0;
+    return cp;
+}
 /* ToAscii: the characters ToUnicode makes, in the ANSI code page (one byte each when they fit) */
 static WINAPI int tt_ToAsciiEx(UINT vk, UINT scan, const BYTE *state, WORD *out, UINT flags, HANDLE layout)
 {

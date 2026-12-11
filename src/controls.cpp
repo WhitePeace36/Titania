@@ -512,6 +512,7 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
 }
 
 typedef LRESULT (WINAPI *defproc_t)(HWND, UINT, WPARAM, LPARAM);
+extern "C" void tt_set_real_class(HWND h, const char *cls);
 static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     U32(defproc_t, DefWindowProcW);
@@ -519,6 +520,7 @@ static LRESULT WINAPI listbox_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     listbox *b = br.get();
     if (!b) {
         if (m != 0x0081 /* WM_NCCREATE */ && m != 0x0001 /* WM_CREATE */) return DefWindowProcW_ ? DefWindowProcW_(h, m, wp, lp) : 0;
+        tt_set_real_class(h, "ListBox");
         tt_window *w = tt_window_get(h);
         b = new (std::nothrow) listbox();
         if (!b) return m == 0x0081 ? FALSE : -1;
@@ -625,7 +627,8 @@ WNDPROC tt_system_class_proc(const WCHAR *name, int *wnd_extra, UINT *style, int
         for (; s[i] && name[i]; i++) if (tt_downcase16_hot(name[i]) != (wint_t)s[i]) return false;
         return !s[i] && !name[i];
     };
-    if (is("listbox") || is("combolbox")) { *wnd_extra = (int)sizeof(void *); *style = 0x8 /* CS_DBLCLKS */ | 0x80 /* CS_PARENTDC */; return (WNDPROC)listbox_proc; }
+    if (is("listbox"))   { *wnd_extra = (int)sizeof(void *); *style = 0x8 /* CS_DBLCLKS */ | 0x80 /* CS_PARENTDC */; return (WNDPROC)listbox_proc; }
+    if (is("combolbox")) { *wnd_extra = (int)sizeof(void *); *style = 0x8 /* CS_DBLCLKS */ | 0x800 /* CS_SAVEBITS */; return (WNDPROC)listbox_proc; }
     extern WNDPROC tt_stdctrl_class_proc(const WCHAR *, int *, UINT *);   /* stdctrls.cpp */
     extern WNDPROC tt_dialog_class_proc(const WCHAR *, int *, UINT *);    /* dialog.cpp */
     extern WNDPROC tt_combobox_class_proc(const WCHAR *, int *, UINT *);  /* combobox.cpp */

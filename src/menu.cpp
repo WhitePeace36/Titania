@@ -64,6 +64,8 @@ struct menu {
     UINT def = (UINT)-1; bool def_bypos = false;
     int width = 0, height = 0;         /* a popup's size from its layout */
     HWND wnd = nullptr;                /* its window while open */
+    RECT last_rect = {};               /* last popup screen rect (persists after TrackPopupMenu) */
+    bool laid_out = false;
 };
 constexpr uint32_t MENU_HANDLE_TAG = 0x00A00000u;
 constexpr size_t MAX_MENU_HANDLES = 65536;
@@ -280,16 +282,33 @@ static WINAPI BOOL tt_EnableMenuItem(HMENU h, UINT pos, UINT flags)
 }
 static WINAPI BOOL tt_CheckMenuRadioItem(HMENU h, UINT first, UINT last, UINT check, UINT flags)
 {
-    menu *m = get_menu(h), *o = nullptr; int kf, kl;
-    if (!m) return FALSE;
-    bool bypos = flags & MF_BYPOSITION_;
-    if (!find_item(m, first, bypos, &o, &kf)) return FALSE;
-    menu *o2 = nullptr;
-    if (!find_item(m, last, bypos, &o2, &kl) || o2 != o) return FALSE;
-    menu *oc = nullptr; int kc;
-    if (!find_item(m, check, bypos, &oc, &kc) || oc != o) return FALSE;
-    for (int k = kf; k <= kl; k++) { item &i = o->items[k]; if (k == kc) { i.state |= 8; i.type |= 0x200; /* MFT_RADIOCHECK */ } else i.state &= ~8u; }
-    return TRUE;
+    menu *m = get_menu(h), *o = nullptr; int kf = 0;
+    if (!m) { tt_set_last_error(1401); return FALSE; }
+    bool bypos = (flags & MF_BYPOSITION_) != 0;
+    if (bypos) {
+        if (first > last || first >= m->items.size()) return FALSE;
+        size_t end = std::min((size_t)last, m->items.size() - 1);
+        bool checked = false;
+        for (size_t k = first; k <= end; k++) {
+            item &i = m->items[k];
+            if (k == check) { i.state |= 8; i.type |= 0x200; /* MFT_RADIOCHECK */ checked = true; }
+            else i.state &= ~8u;
+        }
+        return checked ? TRUE : FALSE;
+    }
+    if (first > last) return FALSE;
+    /* MF_BYCOMMAND: locate the menu containing first (or any item in [first, last] if first isn't exact) */
+    if (!find_item(m, first, false, &o, &kf)) {
+        if (!find_item(m, check, false, &o, &kf)) return FALSE;
+    }
+    bool checked = false;
+    for (item &i : o->items) {
+        if (i.id >= first && i.id <= last) {
+            if (i.id == check) { i.state |= 8; i.type |= 0x200; checked = true; }
+            else i.state &= ~8u;
+        }
+    }
+    return checked ? TRUE : FALSE;
 }
 static WINAPI int tt_GetMenuStringW(HMENU h, UINT pos, LPWSTR buf, int n, UINT flags)
 {
@@ -339,7 +358,10 @@ static bool set_info(menu *owner, item *i, const MII *mi, bool ansi)
     UINT f = mi->fMask;
     if (f & MIIM_TYPE_) {   /* the old combined form: type plus string or bitmap */
         f |= MIIM_FTYPE_;
-        if (mi->fType & MF_BITMAP_) i->bmp = (HANDLE)mi->dwTypeData;
+        if (mi->fType & MF_BITMAP_) {
+            int16_t lo = (int16_t)(UINT_PTR)mi->dwTypeData;
+            i->bmp = (lo >= -1 && lo < 12) ? (HANDLE)(INT_PTR)lo : (HANDLE)mi->dwTypeData;
+        }
         else if (!(mi->fType & (MF_SEPARATOR_ | MF_OWNERDRAW_))) f |= MIIM_STRING_;
     }
     if (f & MIIM_FTYPE_) i->type = mi->fType & MF_TYPEMASK_;
@@ -418,15 +440,26 @@ static WINAPI BOOL tt_ModifyMenuW(HMENU h, UINT pos, UINT flags, UINT_PTR id, LP
 static void get_info(const item *i, MII *mi, bool ansi)
 {
     UINT f = mi->fMask;
+    bool skip_str_copy = false;
     if (f & MIIM_TYPE_) {
         mi->fType = i->type & MF_TYPEMASK_;
         INT_PTR magic = (INT_PTR)i->bmp;   /* HBMMENU_*: -1 and 1..11 are no real bitmaps */
         if (i->bmp && !(magic >= -1 && magic < 12)) mi->fType |= MF_BITMAP_;
         mi->hbmpItem = i->bmp;
-        if (mi->fType & MF_BITMAP_) { mi->dwTypeData = (LPWSTR)i->bmp; mi->cch = 0; }
-        else if (mi->fType & (MF_OWNERDRAW_ | MF_SEPARATOR_)) { mi->dwTypeData = nullptr; mi->cch = 0; }
+        mi->hSubMenu = i->sub;
+        if (mi->fType & MF_BITMAP_) {
+            mi->dwTypeData = (LPWSTR)i->bmp;
+            if (!i->has_text) mi->cch = 0;
+            else if (ansi) { tt::A8 s((const WCHAR *)i->text.c_str()); mi->cch = (UINT)strlen(s.c_str()); }
+            else mi->cch = (UINT)i->text.size();
+            skip_str_copy = true;
+        } else if (mi->fType & (MF_OWNERDRAW_ | MF_SEPARATOR_)) {
+            mi->dwTypeData = nullptr;
+            mi->cch = 0;
+            skip_str_copy = true;
+        }
     }
-    if (f & (MIIM_TYPE_ | MIIM_STRING_)) {
+    if ((f & MIIM_STRING_) || ((f & MIIM_TYPE_) && !skip_str_copy)) {
         bool buf = mi->dwTypeData && mi->cch;
         if (!i->has_text) {
             if (buf) { if (ansi) *(char *)mi->dwTypeData = 0; else *mi->dwTypeData = 0; }
@@ -1045,6 +1078,8 @@ bool open_popup(tracker *t, menu *m, int x, int y, const RECT *anchor, int paren
                                 x, y, w, h, t->owner, nullptr, nullptr, nullptr);
     if (!wnd) return false;
     m->wnd = wnd;
+    m->last_rect = { x, y, x + w, y + h };
+    m->laid_out = true;
     t->pops.push_back({ m, wnd, -1 });
     ShowWindow_(wnd, 4 /* SW_SHOWNOACTIVATE */);
     redraw_popup(t, t->pops.back());
@@ -1351,8 +1386,10 @@ DWORD tt_menu_gui_flags(DWORD tid)
 }
 
 /* popup menu windows (class #32768): drawn by the tracking code */
+extern "C" void tt_set_real_class(HWND h, const char *cls);
 static LRESULT WINAPI menu_wndproc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
+    if (m == 0x0081 || m == 0x0001) tt_set_real_class(h, "#32768");
     switch (m) {
     case 0x0081: return TRUE;                  /* WM_NCCREATE */
     case 0x0014: return 1;                     /* WM_ERASEBKGND */
@@ -1481,17 +1518,36 @@ static bool item_screen_rect(HWND h, menu *m, int pos, RECT *r)
     tt_window *w = tt_window_get(h);
     if (w && get_menu(w->menu) == m) {
         RECT br = bar_screen_rect(h);
-        if (rect_empty(br)) return false;
+        if (rect_empty(br)) {
+            RECT wr{};
+            window_rect(h, &wr);
+            int bw = wr.right - wr.left;
+            layout_bar(m, h, bw > 0 ? bw : 200);
+            if (!at(m, pos)) return false;
+            const RECT &i = m->items[pos].rect;
+            *r = { wr.left + i.left, wr.top + i.top, wr.left + i.right, wr.top + i.bottom };
+            return true;
+        }
         layout_bar(m, h, br.right - br.left);
         if (!at(m, pos)) return false;
         const RECT &i = m->items[pos].rect;
         *r = { br.left + i.left, br.top + i.top, br.left + i.right, br.top + i.bottom };
         return true;
     }
-    if (!m->wnd) return false;
-    RECT wr; window_rect(m->wnd, &wr);
+    if (m->wnd) {
+        RECT wr; window_rect(m->wnd, &wr);
+        const RECT &i = m->items[pos].rect;
+        *r = { wr.left + i.left, wr.top + i.top, wr.left + i.right, wr.top + i.bottom };
+        return true;
+    }
+    if (!m->laid_out) {
+        layout_popup(m, h);
+        m->laid_out = true;
+    }
+    if (!at(m, pos)) return false;
     const RECT &i = m->items[pos].rect;
-    *r = { wr.left + i.left, wr.top + i.top, wr.left + i.right, wr.top + i.bottom };
+    *r = { m->last_rect.left + i.left, m->last_rect.top + i.top,
+           m->last_rect.left + i.right, m->last_rect.top + i.bottom };
     return true;
 }
 static WINAPI BOOL tt_GetMenuItemRect(HWND h, HMENU hm, UINT pos, RECT *r)
@@ -1532,7 +1588,9 @@ static WINAPI BOOL tt_GetMenuBarInfo(HWND h, LONG obj, LONG id, MENUBARINFO_ *mb
     int sel = -1;
     if (cur && obj == -3 && cur->barwnd == h) sel = cur->bar_sel;
     if (cur && obj == -4) for (level &l : cur->pops) if (l.wnd == h) sel = l.sel;
-    mbi->fFocused = (bar_focus ? 1 : 0) | (id > 0 && sel == id - 1 ? 2 : 0);
+    bool item_focus = (id == 0) ? bar_focus
+                                : (bar_focus && (sel == id - 1 || (m->items[id - 1].state & MFS_HILITE_)));
+    mbi->fFocused = (bar_focus ? 1 : 0) | (item_focus ? 2 : 0);
     return TRUE;
 }
 static WINAPI BOOL tt_HiliteMenuItem(HWND h, HMENU hm, UINT pos, UINT flags)

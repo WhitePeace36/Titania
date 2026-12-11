@@ -1,5 +1,6 @@
 /* user32_window.cpp: WinEvent hooks, CreateWindow, update regions, DestroyWindow, ShowWindow, the window tree, FindWindow and EnumWindows (split from user32.cpp) */
 #include "user32_internal.h"
+extern "C" void tt_clear_real_class(HWND);
 #include "nls.h"
 
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
@@ -662,6 +663,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     else FOR_WINDOWS(c) if (!c->destroyed && c->thread != w->thread && (c->parent == h || c->owner == h)) destroy_on_thread(c->thread, c->hwnd);
     if (how == DESTROY_CALL && hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_DESTROYWND_, (WPARAM)h, 0)) { w->destroying = false; return FALSE; }
     w->in_create = false;
+    tt_clear_real_class(h);
     if (how == DESTROY_CALL) {   /* (a creation that failed was never announced) */
         if (w->visible) window_event(EVENT_OBJECT_HIDE_, w);
         window_event(EVENT_OBJECT_DESTROY_, w);
@@ -882,7 +884,17 @@ WINAPI BOOL tt_user32::tt_EnableWindow(HWND h, BOOL e)
     if (!w && tt_xwin_owner(h, NULL)) { LRESULT r = 0; xcall(h, XC_ENABLE, (uint64_t)(e != FALSE), 0, 0, 0, &r, false); return (BOOL)r; }
     if (!w) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
     bool was = w->enabled, now = e != FALSE;
-    if (was && !now) tt_SendMessageW(h, 0x001F /* WM_CANCELMODE */, 0, 0);
+    if (was && !now) {
+        tt_SendMessageW(h, 0x001F /* WM_CANCELMODE */, 0, 0);
+        HWND cur_focus = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+        if (cur_focus) {
+            bool inside = (cur_focus == h);
+            for (tt_window *fw = inside ? nullptr : tt_window_get(cur_focus); fw && tt_is_child(fw); fw = tt_window_get(fw->parent)) {
+                if (fw->parent == h) { inside = true; break; }
+            }
+            if (inside) tt_SetFocus(nullptr);
+        }
+    }
     if (!(w = tt_window_get(h))) return !was;
     w->enabled = now;
     if (now) w->style &= ~WS_DISABLED; else w->style |= WS_DISABLED;

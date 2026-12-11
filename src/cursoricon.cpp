@@ -61,6 +61,7 @@ struct icon_obj {
     wstring16 res_name; WORD res_id = 0;
     std::vector<icon_obj> frames;             /* animated cursors: the frames, */
     std::vector<int> seq, rate_ms, rate_jiffies;   /* and per step the frame and its time (ms, 1/60 s) */
+    std::vector<HICON> frame_handles;         /* lazily materialized per-frame HCURSORs for GetCursorFrameInfo */
 };
 pthread_mutex_t icons_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<icon_obj *> icons;                /* handle = BASE + 4 * index */
@@ -83,9 +84,25 @@ void icon_unref(icon_obj *o)
 {
     if (!o) return;
     icon_obj *del = nullptr;
+    std::vector<icon_obj *> del_frames;
     pthread_mutex_lock(&icons_lock);
-    if (--o->refs == 0) del = o;
+    if (--o->refs == 0) {
+        del = o;
+        for (HICON fh : o->frame_handles) {
+            uintptr_t fv = (uintptr_t)fh;
+            if (fv >= ICON_BASE && (fv - ICON_BASE) % 4 == 0) {
+                size_t fi = (fv - ICON_BASE) / 4;
+                if (fi < icons.size() && icons[fi]) {
+                    icon_obj *fo = icons[fi];
+                    icons[fi] = nullptr;
+                    if (--fo->refs == 0) del_frames.push_back(fo);
+                }
+            }
+        }
+        o->frame_handles.clear();
+    }
     pthread_mutex_unlock(&icons_lock);
+    for (icon_obj *fo : del_frames) delete fo;
     delete del;
 }
 struct icon_ref {
@@ -662,7 +679,7 @@ static WINAPI HICON tt_CreateIconIndirect(ICONINFO_ *ii)
     o->is_icon = ii->fIcon;
     int w = mw, h = ii->hbmColor ? mh : mh / 2;
     if (ii->hbmColor) { w = cw; h = ch; }
-    if (mw <= 0 || mh <= 0 || mw > 1024 || mh > 2048 || w <= 0 || h <= 0 || w > 1024 || h > 1024) {
+    if (mw <= 0 || mh <= 0 || mw > 1024 || mh > 2048 || w <= 0 || h < 0 || w > 1024 || h > 1024 || (ii->hbmColor && h <= 0)) {
         delete o;
         if (__builtin_expect(tt_debug, 0)) log_cursor_create("CreateIconIndirect", nullptr, ii->fIcon != 0, w, h, (int)ii->xHotspot, (int)ii->yHotspot, "bad-dim");
         tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr;
@@ -670,9 +687,11 @@ static WINAPI HICON tt_CreateIconIndirect(ICONINFO_ *ii)
     std::vector<uint32_t> mask, color;
     bitmap_pixels(ii->hbmMask, mw, mh, mask);
     o->w = w; o->h = h;
-    o->argb.assign((size_t)w * h, 0);
-    o->and_mask.assign((size_t)w * h, 0);
-    for (int y = 0; y < h && y < mh; y++) for (int x = 0; x < w && x < mw; x++) o->and_mask[(size_t)y * w + x] = (mask[(size_t)y * mw + x] & 0xFFFFFF) != 0;
+    if (h > 0) {
+        o->argb.assign((size_t)w * h, 0);
+        o->and_mask.assign((size_t)w * h, 0);
+        for (int y = 0; y < h && y < mh; y++) for (int x = 0; x < w && x < mw; x++) o->and_mask[(size_t)y * w + x] = (mask[(size_t)y * mw + x] & 0xFFFFFF) != 0;
+    }
     if (ii->hbmColor) {
         bitmap_pixels(ii->hbmColor, cw, ch, color);
         bool any_alpha = false;
@@ -793,6 +812,7 @@ static WINAPI BOOL destroy(HICON h)
         return FALSE;   /* in use (or invalid) */
     }
     icon_obj *del = nullptr;
+    std::vector<icon_obj *> del_frames;
     uint64_t gone_gen = 0;
     pthread_mutex_lock(&icons_lock);
     if (idx >= icons.size() || !icons[idx]) {
@@ -804,10 +824,23 @@ static WINAPI BOOL destroy(HICON h)
         icon_obj *o = icons[idx];
         gone_gen = o->gen;
         icons[idx] = nullptr;
+        for (HICON fh : o->frame_handles) {
+            uintptr_t fv = (uintptr_t)fh;
+            if (fv >= ICON_BASE && (fv - ICON_BASE) % 4 == 0) {
+                size_t fi = (fv - ICON_BASE) / 4;
+                if (fi < icons.size() && icons[fi]) {
+                    icon_obj *fo = icons[fi];
+                    icons[fi] = nullptr;
+                    if (--fo->refs == 0) del_frames.push_back(fo);
+                }
+            }
+        }
+        o->frame_handles.clear();
         icon_epoch.fetch_add(1, std::memory_order_release);
         if (--o->refs == 0) del = o;
     }
     pthread_mutex_unlock(&icons_lock);
+    for (icon_obj *fo : del_frames) delete fo;
     delete del;
     if (gone_gen) tt_wl_invalidate_cursor_cache(v, gone_gen);
     return TRUE;
@@ -858,7 +891,12 @@ static WINAPI BOOL tt_GetIconInfo(HICON h, ICONINFO_ *ii)
         return TRUE;
     }
     ii->fIcon = o->is_icon; ii->xHotspot = (DWORD)o->hx; ii->yHotspot = (DWORD)o->hy;
-    if (!o->xor_mono.empty()) { ii->hbmMask = make_mono(o->w, o->h, o->and_mask.data(), o->xor_mono.data()); ii->hbmColor = nullptr; }
+    if (o->h == 0) {
+        /* 1x1 monochrome mask (from CreateBitmap(1, 0 or 1, 1, 1, ...)) */
+        uint8_t z = 0;
+        ii->hbmMask = make_mono(o->w > 0 ? o->w : 1, 1, &z, nullptr);
+        ii->hbmColor = nullptr;
+    } else if (!o->xor_mono.empty()) { ii->hbmMask = make_mono(o->w, o->h, o->and_mask.data(), o->xor_mono.data()); ii->hbmColor = nullptr; }
     else {
         ii->hbmMask = make_mono(o->w, o->h, o->and_mask.data(), nullptr);
         std::vector<uint32_t> c(o->argb);
@@ -1130,8 +1168,34 @@ static WINAPI HCURSOR tt_GetCursorFrameInfo(HCURSOR c, DWORD reserved, DWORD ste
     if (!o || !rate || !steps) return nullptr;
     if (o->seq.empty()) { *rate = 0; *steps = 1; return c; }
     if (step >= o->seq.size()) return nullptr;
+    int fi = o->seq[step];
+    HICON fh = nullptr;
+    if (fi >= 0 && (size_t)fi < o->frames.size()) {
+        pthread_mutex_lock(&icons_lock);
+        if (o->frame_handles.size() < o->frames.size())
+            o->frame_handles.resize(o->frames.size(), nullptr);
+        fh = o->frame_handles[fi];
+        if (!fh) {
+            icon_obj *fo = new (std::nothrow) icon_obj();
+            if (fo) {
+                const icon_obj &src = o->frames[fi];
+                fo->is_icon = src.is_icon;
+                fo->w = src.w; fo->h = src.h; fo->hx = src.hx; fo->hy = src.hy;
+                fo->argb = src.argb; fo->and_mask = src.and_mask; fo->xor_mono = src.xor_mono;
+                fo->alpha = src.alpha;
+                fo->shared = true;
+                fo->gen = ++icon_next_gen;
+                size_t slot = 0;
+                while (slot < icons.size() && icons[slot]) slot++;
+                if (slot == icons.size()) icons.push_back(fo); else icons[slot] = fo;
+                fh = (HICON)(ICON_BASE + 4 * slot);
+                o->frame_handles[fi] = fh;
+            }
+        }
+        pthread_mutex_unlock(&icons_lock);
+    }
     *rate = (DWORD)o->rate_jiffies[step]; *steps = (DWORD)o->seq.size();
-    return c;
+    return (HCURSOR)(fh ? fh : (HICON)c);
 }
 int tt_cursor_anim_steps(void) { return anim_steps.load(); }
 
