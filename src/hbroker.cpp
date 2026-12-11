@@ -277,21 +277,21 @@ bool peer_is_titania(pid_t pid, int pidfd, bool need_pidfd)
 /* embed requests that ask a third process (topic 107), each on a worker thread of its own so the one listener never
  * waits for another process (review 107 L4, R-M1): a redirected one (the composing process asks us and the child's
  * process back) and a nested one (the child's process is asked whether it asked). At most JOB_MAX at once, and per
- * sender 2 redirected / 1 nested (review 107 R-L3: one process cannot take the slots of others); the rest are
- * refused at once (1816). */
-enum { JOB_MAX = 8 };
+ * sender 2 redirected / 1 nested / 4 thread operations (review 107 R-L3: one process cannot take the slots of others);
+ * the rest are refused at once (1816; thread operations run on the listener then). */
+enum { JOB_MAX = 16 };
 pthread_mutex_t jobs_lock = PTHREAD_MUTEX_INITIALIZER;
-struct job_peer { pid_t pid; int n[2]; } job_peers[JOB_MAX];
+struct job_peer { pid_t pid; int n[3]; } job_peers[JOB_MAX];
 int jobs;
 bool job_admit(pid_t peer, int kind)
 {
-    static const int cap[2] = { 2, 1 };
+    static const int cap[3] = { 2, 1, 4 };
     tt::ScopedLock l(jobs_lock);
     if (jobs >= JOB_MAX) return false;
     job_peer *p = NULL, *free_ = NULL;
     for (job_peer &x : job_peers) {
-        if (x.n[0] + x.n[1] && x.pid == peer) p = &x;
-        else if (!(x.n[0] + x.n[1]) && !free_) free_ = &x;
+        if (x.n[0] + x.n[1] + x.n[2] && x.pid == peer) p = &x;
+        else if (!(x.n[0] + x.n[1] + x.n[2]) && !free_) free_ = &x;
     }
     if (!p) { p = free_; p->pid = peer; }   /* (jobs < JOB_MAX: one is free) */
     if (p->n[kind] >= cap[kind]) return false;
@@ -342,6 +342,57 @@ bool embed_job_start(int c, const hb_msg &m, pid_t peer, uint32_t via)
     bool ok = !pthread_create(&t, &at, embed_worker, j);
     pthread_attr_destroy(&at);
     if (!ok) { delete j; job_done(peer, kind); }
+    return ok;
+}
+/* HB_THREAD (our main thread) and HB_TTHREAD (any thread of ours by its id: another process's OpenThread handle, a
+ * debugger's thread handles): the operation and its answer on c. HB_TTHREAD's rights were checked on its side, by its
+ * handle, as Windows checks the handle; never for a process of a lower integrity level (as HB_VM). */
+void thread_op(int c, const hb_msg &m, CONTEXT *ctx, size_t ctx_got, pid_t sender)
+{
+    hb_msg r = {}; r.op = m.op;
+    int op = (int)m.handle;
+    bool has_ctx = op == TT_MT_GETCTX || op == TT_MT_SETCTX;
+    hb_tt q; memcpy(&q, m.path, sizeof q);
+    if (m.op == HB_THREAD ? !tt_spawn_thread_caller_ok(sender) : q.il < tt_process_il()) r.status = ERROR_ACCESS_DENIED;
+    else if (has_ctx && m.access != (TT_64 ? 0x8664u : 0x14Cu)) r.status = ERROR_NOT_SUPPORTED;   /* the other runtime's CONTEXT */
+    else if (ctx_got != (has_ctx ? sizeof *ctx : 0)) r.status = ERROR_INVALID_PARAMETER;
+    else if (m.op == HB_THREAD) {
+        DWORD out = 0;
+        r.status = (int32_t)tt_main_thread_op(op, m.flags, has_ctx ? ctx : NULL, &out);
+        r.handle = out;
+    } else if (op == TT_MT_LIST) {
+        r.handle = tt_thread_list_ids((tt_rthread_ent *)(void *)r.path, (uint32_t)((sizeof r.path - 1) / sizeof(tt_rthread_ent)), q.arg);
+    } else {
+        DWORD out = 0; tt_rthread_info info = {};
+        r.status = (int32_t)tt_thread_op_by_id(m.flags, op, q.arg, has_ctx ? ctx : NULL, &out, &info);
+        r.handle = out;
+        if (op == TT_MT_INFO) memcpy(r.path, &info, sizeof info);
+    }
+    if (send_msg(c, r, -1) && !r.status && op == TT_MT_GETCTX) send(c, ctx, sizeof *ctx, MSG_NOSIGNAL);
+}
+/* thread operations on a worker of their own (kind 2, at most 4 per sender): SuspendThread and GetThreadContext wait
+ * for the thread to stop, and the one listener never waits (bug: another process's SuspendThread of a busy thread
+ * held every broker request of this process meanwhile) */
+struct thread_job { int c; hb_msg m; alignas(16) CONTEXT ctx; size_t ctx_got; pid_t peer; };
+void *thread_worker(void *arg)
+{
+    thread_job *j = (thread_job *)arg;
+    set_timeouts(j->c, 250);
+    thread_op(j->c, j->m, &j->ctx, j->ctx_got, j->peer);
+    close(j->c);
+    job_done(j->peer, 2);
+    delete j;
+    return NULL;
+}
+bool thread_job_start(int c, const hb_msg &m, const CONTEXT &ctx, size_t ctx_got, pid_t peer)
+{
+    if (!job_admit(peer, 2)) return false;
+    thread_job *j = new (std::nothrow) thread_job{ c, m, ctx, ctx_got, peer };
+    pthread_t t; pthread_attr_t at; pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&at, 256 << 10);
+    bool ok = j && !pthread_create(&t, &at, thread_worker, j);
+    pthread_attr_destroy(&at);
+    if (!ok) { delete j; job_done(peer, 2); }
     return ok;
 }
 /* the process that connected (a first filter, so silent non-Titania clients go at once; every request is checked again
@@ -454,42 +505,12 @@ bool serve(int c, bool need_pidfd)
         if (!send_msg(c, r, -1)) { tt_xwin_msg_unadmit(c); return false; }
         set_timeouts(c, 0);
         return tt_xwin_serve_messages(c);
-    case HB_THREAD: {
-        if (!tt_spawn_thread_caller_ok(sender)) { r.status = ERROR_ACCESS_DENIED; break; }
-        bool has_ctx = m.handle == TT_MT_GETCTX || m.handle == TT_MT_SETCTX;
-        if (has_ctx && m.access != (TT_64 ? 0x8664u : 0x14Cu)) { r.status = ERROR_NOT_SUPPORTED; break; }   /* the other runtime's CONTEXT */
-        if (ctx_got != (has_ctx ? sizeof ctx : 0)) { r.status = ERROR_INVALID_PARAMETER; break; }
-        DWORD out = 0;
-        r.status = (int32_t)tt_main_thread_op((int)m.handle, m.flags, has_ctx ? &ctx : NULL, &out);
-        r.handle = out;
+    case HB_THREAD:
+    case HB_TTHREAD:
         if (fd >= 0) close(fd);
-        if (!send_msg(c, r, -1)) return false;
-        if (!r.status && m.handle == TT_MT_GETCTX) send(c, &ctx, sizeof ctx, MSG_NOSIGNAL);
+        if (thread_job_start(c, m, ctx, ctx_got, sender)) return true;   /* (the worker answers and closes c) */
+        thread_op(c, m, &ctx, ctx_got, sender);   /* no worker free: here, as before */
         return false;
-    }
-    case HB_TTHREAD: {
-        /* any thread of ours by its id (another process's OpenThread handle, a debugger's thread handles): its rights
-         * were checked on its side, by its handle, as Windows checks the handle; never for a process of a lower
-         * integrity level (as HB_VM) */
-        hb_tt q; memcpy(&q, m.path, sizeof q);
-        int op = (int)m.handle;
-        bool has_ctx = op == TT_MT_GETCTX || op == TT_MT_SETCTX;
-        if (q.il < tt_process_il()) r.status = ERROR_ACCESS_DENIED;
-        else if (has_ctx && m.access != (TT_64 ? 0x8664u : 0x14Cu)) r.status = ERROR_NOT_SUPPORTED;   /* the other runtime's CONTEXT */
-        else if (ctx_got != (has_ctx ? sizeof ctx : 0)) r.status = ERROR_INVALID_PARAMETER;
-        else if (op == TT_MT_LIST) {
-            r.handle = tt_thread_list_ids((tt_rthread_ent *)(void *)r.path, (uint32_t)((sizeof r.path - 1) / sizeof(tt_rthread_ent)), q.arg);
-        } else {
-            DWORD out = 0; tt_rthread_info info = {};
-            r.status = (int32_t)tt_thread_op_by_id(m.flags, op, q.arg, has_ctx ? &ctx : NULL, &out, &info);
-            r.handle = out;
-            if (op == TT_MT_INFO) memcpy(r.path, &info, sizeof info);
-        }
-        if (fd >= 0) close(fd);
-        if (!send_msg(c, r, -1)) return false;
-        if (!r.status && op == TT_MT_GETCTX) send(c, &ctx, sizeof ctx, MSG_NOSIGNAL);
-        return false;
-    }
     case HB_DEBUG: {
         /* a debugger (debugapi.cpp): attach (the port in fd), query, break in; never for a process of a lower integrity
          * level, as HB_VM. The answer in r.handle. */

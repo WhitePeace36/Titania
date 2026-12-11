@@ -2028,7 +2028,7 @@ namespace {
  * bucket lock via ref-pinned tt_thread::wake_seq/wake_sleeping (no lock convoy, no use-after-return,
  * and no FUTEX_WAKE syscall when the peer is awake). */
 constexpr size_t KEYED_SHARDS = 64;
-struct keyed_entry { keyed_entry *next; const void *key; tt_thread *t; bool releaser; uint32_t done; };
+struct keyed_entry { keyed_entry *next; const void *key; tt_thread *t; bool releaser; uint32_t done; uint64_t serial; };
 struct alignas(64) keyed_bucket {
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     keyed_entry *head = nullptr, *tail = nullptr;
@@ -2100,6 +2100,14 @@ NTSTATUS keyed_op(HANDLE h, const void *key, const LONGLONG *timeout, bool relea
     keyed_entry *prev = nullptr;
     for (keyed_entry **pp = &b->head; *pp; ) {
         keyed_entry *e = *pp;
+        if (e->t && (__atomic_load_n(&e->t->finished, __ATOMIC_ACQUIRE) || e->t->serial != e->serial)) {
+            /* a terminated waiter (TerminateThread; its tt_thread may be recycled already, process.cpp thread_pool): its
+             * entry is never matched (bug: it took the partner of a live thread, which then waited for good); its
+             * parked stack stays mapped and tt_threads are never freed, so both are safe to read */
+            *pp = e->next;
+            if (b->tail == e) b->tail = prev;
+            continue;
+        }
         if (e->key == key && e->releaser != release) {
             *pp = e->next;
             if (b->tail == e) b->tail = prev;
@@ -2124,7 +2132,7 @@ NTSTATUS keyed_op(HANDLE h, const void *key, const LONGLONG *timeout, bool relea
         pthread_mutex_unlock(&b->lock);
         return ST_TIMEOUT;
     }
-    keyed_entry me = { nullptr, key, me_t, release, 0 };
+    keyed_entry me = { nullptr, key, me_t, release, 0, me_t ? me_t->serial : 0 };
     if (b->tail) b->tail->next = &me; else b->head = &me;
     b->tail = &me;   /* O(1) FIFO append */
     pthread_mutex_unlock(&b->lock);

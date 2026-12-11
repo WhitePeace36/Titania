@@ -13,6 +13,7 @@ unsigned tt_tls_trust_generation(void);                                         
 unsigned tt_tls_get_trust_ders(std::vector<std::string> &roots, std::vector<std::string> &disallowed);   /* src/crypt32.cpp */
 #include <curl/curl.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -605,7 +606,11 @@ int on_prereq(void *u, char *, char *, int, int)
         else TT_FIXME("HTTP: TLS peer certificates need libcurl on OpenSSL (backend %d)\n", (int)ti->backend);
         if (!t.certs.empty() && x->sh) share_chain(x->sh, t.certs);
     }
+    curl_socket_t fd = CURL_SOCKET_BAD;   /* (a dup: libcurl may close its own fd before the transfer ends, a redirect) */
+    int dupfd = cu.easy_getinfo(x->h, CURLINFO_ACTIVESOCKET, &fd) == CURLE_OK && fd != CURL_SOCKET_BAD ? fcntl(fd, F_DUPFD_CLOEXEC, 0) : -1;
     pthread_mutex_lock(&r->mu);
+    if (r->sock >= 0) close(r->sock);
+    r->sock = dupfd;
     r->tls = std::move(t);   /* per request sent: after a redirect, the final server's */
     r->sent = true;   /* connected; the request goes out now */
     pthread_cond_broadcast(&r->cv);
@@ -862,6 +867,7 @@ void transfer_one(tt_http_req *r)
     if (r->websocket && r->err != TT_HTTP_OK && r->status && r->status != 101 && r->headers_done) r->err = TT_HTTP_OK;   /* upgrade refused: an ordinary response */
     if (r->err != TT_HTTP_OK) r->errtext = errbuf[0] ? errbuf : cu.easy_strerror(c);
     if (r->err == TT_HTTP_OK && !r->headers_done) { r->headers_done = true; }   /* e.g. a redirect without a body we stopped following */
+    if (r->sock >= 0) { close(r->sock); r->sock = -1; }
     r->done = true; r->sent = true;
     pthread_cond_broadcast(&r->cv);
     pthread_mutex_unlock(&r->mu);
@@ -1139,10 +1145,16 @@ long tt_http_read(tt_http_req *r, void *p, size_t n, bool fill)
     pthread_mutex_unlock(&r->mu);
     return failed ? -1 : (long)got;
 }
+/* (r->mu) libcurl sees the cancel at its next callback; the shutdown makes that now, not after its idle poll */
+static void cancel_locked(tt_http_req *r)
+{
+    r->cancel = true;
+    if (r->sock >= 0) shutdown(r->sock, SHUT_RDWR);
+}
 void tt_http_cancel(tt_http_req *r)
 {
     pthread_mutex_lock(&r->mu);
-    if (r->started && !r->done) r->cancel = true;
+    if (r->started && !r->done) cancel_locked(r);
     pthread_cond_broadcast(&r->cv);
     pthread_mutex_unlock(&r->mu);
 }
@@ -1150,7 +1162,7 @@ void tt_http_stop(tt_http_req *r)
 {
     pthread_mutex_lock(&r->mu);
     if (!r->started || r->joined) { pthread_mutex_unlock(&r->mu); return; }
-    if (!r->done) r->cancel = true;
+    if (!r->done) cancel_locked(r);
     pthread_cond_broadcast(&r->cv);
     while (!r->joined) pthread_cond_wait(&r->cv, &r->mu);
     pthread_mutex_unlock(&r->mu);

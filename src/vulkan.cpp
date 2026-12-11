@@ -903,7 +903,8 @@ static VKT_WINAPI void tt_vk_special_vkDestroySurfaceKHR(VkInstance i, VkSurface
     tt_window *w = wls ? tt_window_get(surface_hwnd(s)) : NULL;
     surface_unmap(s);
     if (PFN_vkDestroySurfaceKHR fn = __atomic_load_n(&tt_real_vkDestroySurfaceKHR, __ATOMIC_ACQUIRE)) fn(i, s, NULL);
-    if (w && w->wl) tt_wl_vulkan_surface_gone(w->wl, wls);   /* its wl_surface has no presenter of ours any more */
+    if (wls && tt_wl_vulkan_surface_reap(wls)) {}   /* its window was destroyed first: the kept wl_surface goes now */
+    else if (w && w->wl) tt_wl_vulkan_surface_gone(w->wl, wls);   /* its wl_surface has no presenter of ours any more */
     if (wls) wsi_top_changed();
 }
 
@@ -3195,8 +3196,12 @@ static VkResult wsi_create_swapchain(VkDevice dev, const VkSwapchainCreateInfoKH
         /* the old swapchain is retired whether or not the new one is made (Vulkan spec) */
         if (ci->oldSwapchain)
             for (auto &c : wsi_chains) if (c.sc == ci->oldSwapchain && c.dev == dev) c.retired = true;
-        /* (a leaked swapchain's slot is reused once its window goes) */
-        for (auto &c : wsi_chains) if (!c.sc || (c.sc != WSI_PENDING && !tt_window_get(c.hwnd))) { slot = &c; break; }
+        /* (a leaked swapchain's slot is reused once its window goes, unless it presents to a kept
+         * surface of that window: wsi_window_gone must still find it) */
+        for (auto &c : wsi_chains) if (!c.sc) { slot = &c; break; }
+        if (!slot)
+            for (auto &c : wsi_chains)
+                if (c.sc != WSI_PENDING && !tt_window_get(c.hwnd) && !tt_wl_vulkan_surface_dead(c.wls)) { slot = &c; break; }
         if (slot) *slot = { WSI_PENDING, dev, ci->surface, hwnd, wls, false };
         else tt_log("vulkan: more than %zu Wayland swapchains: not tracked (no stacking on present)\n", sizeof wsi_chains / sizeof wsi_chains[0]);
     }
@@ -3245,6 +3250,37 @@ static inline void wsi_present_check(const VkPresentInfoKHR *pi)
 {
     if (__builtin_expect(tt_wl_vulkan_stacked(), 0) &&
         !(pi->swapchainCount == 1 && pi->pSwapchains[0] == __atomic_load_n(&wsi_top_sc, __ATOMIC_RELAXED))) wsi_presenting(pi);
+}
+/* a swapchain whose window was destroyed under it (DestroyWindow before the swapchain, see
+ * tt_wl_vulkan_surface_dead): Windows drivers report the surface lost; Mesa, given the present, would
+ * wait for frame callbacks of an unmapped surface */
+static __attribute__((noinline, cold)) bool wsi_window_gone(const VkSwapchainKHR *scs, uint32_t n)
+{
+    tt::ScopedLock l(wsi_lock);   /* (lock order wsi_lock -> wl.lock, as in wsi_presenting) */
+    for (uint32_t i = 0; i < n; i++)
+        for (auto &c : wsi_chains)
+            if (c.sc == scs[i]) { if (c.wls && tt_wl_vulkan_surface_dead(c.wls)) return true; break; }
+    return false;
+}
+/* the present of such a swapchain: its waits still run and its present fences still signal (Vulkan
+ * spec: a present that fails with VK_ERROR_SURFACE_LOST_KHR is still enqueued). shortcut: a present
+ * of several swapchains with one dead loses them all; DXVK and VKD3D-Proton present one at a time. */
+static __attribute__((noinline, cold)) VkResult wsi_lost_present(VkQueue q, const VkPresentInfoKHR *pi)
+{
+    const VkSwapchainPresentFenceInfoKHR *pf = NULL;
+    for (const VkBaseInStructure *x = (const VkBaseInStructure *)pi->pNext; x; x = x->pNext)
+        if (x->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_PRESENT_FENCE_INFO_KHR) pf = (const VkSwapchainPresentFenceInfoKHR *)x;
+    std::vector<VkPipelineStageFlags> stages(pi->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+    PFN_vkQueueSubmit submit = __atomic_load_n(&tt_real_vkQueueSubmit, __ATOMIC_ACQUIRE);
+    uint32_t nf = pf && pf->pFences ? pf->swapchainCount : 0;
+    for (uint32_t j = 0; j == 0 || j < nf; j++) {
+        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, j ? 0 : pi->waitSemaphoreCount, j ? NULL : pi->pWaitSemaphores, j ? NULL : stages.data() };
+        if (submit) submit(q, 1, &si, j < nf ? pf->pFences[j] : VK_NULL_HANDLE);
+    }
+    if (pi->pResults) for (uint32_t i = 0; i < pi->swapchainCount; i++) pi->pResults[i] = VK_ERROR_SURFACE_LOST_KHR;
+    TT_TRACE("vkQueuePresentKHR: the window of swapchain %#llx was destroyed -> VK_ERROR_SURFACE_LOST_KHR\n",
+             pi->swapchainCount ? (unsigned long long)pi->pSwapchains[0] : 0ull);
+    return VK_ERROR_SURFACE_LOST_KHR;
 }
 /* TITANIA_DEBUG: the first VK_SUBOPTIMAL_KHR and error results of presents (and acquires) on this process's windows: VK_SUBOPTIMAL_KHR
  * or VK_ERROR_OUT_OF_DATE_KHR is Mesa's WSI asking for a new swapchain, so a recreation loop shows whether it starts there */
@@ -4080,12 +4116,14 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
 }
 static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImageKHR(VkDevice dev, VkSwapchainKHR s, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t *idx)
 {
+    if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&s, 1)) return VK_ERROR_SURFACE_LOST_KHR;
     rswap *r = rswap_of(s);
     if (!r) return wsi_acquire_result("vkAcquireNextImageKHR", __atomic_load_n(&tt_real_vkAcquireNextImageKHR, __ATOMIC_ACQUIRE)(dev, s, timeout, sem, fence, idx));
     return remote_acquire(r, dev, timeout, sem, fence, idx);
 }
 static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImage2KHR(VkDevice dev, const VkAcquireNextImageInfoKHR *ai, uint32_t *idx)
 {
+    if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&ai->swapchain, 1)) return VK_ERROR_SURFACE_LOST_KHR;
     rswap *r = rswap_of(ai->swapchain);
     if (!r) return wsi_acquire_result("vkAcquireNextImage2KHR", __atomic_load_n(&tt_real_vkAcquireNextImage2KHR, __ATOMIC_ACQUIRE)(dev, ai, idx));
     return remote_acquire(r, dev, ai->timeout, ai->semaphore, ai->fence, idx);
@@ -4287,6 +4325,7 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
 }
 static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPresentInfoKHR *pi)
 {
+    if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(pi->pSwapchains, pi->swapchainCount)) return wsi_lost_present(q, pi);
     wsi_present_check(pi);
     if (__builtin_expect(!__atomic_load_n(&nremote, __ATOMIC_ACQUIRE), 1))
         return wsi_present_result(pi, __atomic_load_n(&tt_real_vkQueuePresentKHR, __ATOMIC_ACQUIRE)(q, pi));

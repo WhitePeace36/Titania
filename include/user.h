@@ -210,6 +210,10 @@ void *tt_wl_vulkan_surface(struct tt_wl_window *ww, void **display);   /* return
 void  tt_wl_vulkan_surface_gone(struct tt_wl_window *ww, void *wls);  /* that Vulkan surface (its wl_surface) is destroyed */
 extern int tt_wl_wsi_extras;   /* wayland_popup.cpp: further Vulkan surfaces on windows of the process */
 static inline bool tt_wl_vulkan_stacked(void) { return __atomic_load_n(&tt_wl_wsi_extras, __ATOMIC_RELAXED) != 0; }   /* present hot path: inline */
+extern int tt_wl_wsi_dead;   /* wayland_popup.cpp: Vulkan surfaces kept alive past their window's DestroyWindow */
+static inline bool tt_wl_vulkan_any_dead(void) { return __atomic_load_n(&tt_wl_wsi_dead, __ATOMIC_RELAXED) != 0; }   /* present hot path: inline */
+bool  tt_wl_vulkan_surface_dead(void *wls);   /* wls is such a surface: presents to it are VK_ERROR_SURFACE_LOST_KHR */
+bool  tt_wl_vulkan_surface_reap(void *wls);   /* vkDestroySurfaceKHR: destroys wls if it is such a surface (true) */
 void  tt_wl_vulkan_presented(struct tt_wl_window *ww, void *wls);     /* a swapchain on wls presents: it goes on top */
 void  tt_wl_vulkan_set_opaque(struct tt_wl_window *ww, void *wls, bool opaque);   /* opaque region for direct scanout */
 void *tt_wl_content_surface(struct tt_wl_window *ww, void **display);  /* the same surface for Titania's own presenters (EGL, other processes' frames) */
@@ -309,6 +313,7 @@ void tt_user_on_pointer_enter(tt_window *w, bool entered);
 void tt_user_on_grab_end(tt_window *w);           /* the compositor's move/resize of w ended */
 void tt_user_on_pointer_buttons_lost(void);       /* the pointer left with buttons held: their releases go elsewhere */
 void tt_user_on_monitors_changed(void);
+uint32_t tt_user_monitor_topology(void);   /* bumped by every monitor change: caches of the display topology key on it */
 void tt_user_on_popup_configure(tt_window *w, int x, int y, int width, int height);   /* where the compositor put a popup (screen) */
 void tt_user_on_popup_done(tt_window *w);   /* the compositor dismissed a popup */
 /* the clipboard as the Wayland selection (wayland.cpp) and its user32 side (clipboard.cpp) */

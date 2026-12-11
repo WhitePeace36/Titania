@@ -2801,6 +2801,37 @@ static void CALLBACK tpp_short_cb(PTP_CALLBACK_INSTANCE i, void *c, PTP_WORK w)
 }
 static volatile LONG tpp_mayrun = -1;
 static void CALLBACK tpp_mayrun_cb(PTP_CALLBACK_INSTANCE i, void *c, PTP_WORK w) { (void)c; (void)w; tpp_mayrun = CallbackMayRunLong(i); }
+/* the default pool runs more blocking callbacks than there are CPUs at once when they say so (CallbackMayRunLong,
+ * WT_EXECUTELONGFUNCTION): each waits for all the others (bug: the default pool kept to about one worker per CPU and
+ * ignored both, so callbacks waiting for each other deadlocked) */
+static volatile LONG tpl_arrived, tpl_ok, tpl_done, tpl_n;
+static HANDLE tpl_all;
+static void tpl_meet(void)
+{
+    if (InterlockedIncrement(&tpl_arrived) == tpl_n) SetEvent(tpl_all);
+    if (WaitForSingleObject(tpl_all, 15000) == WAIT_OBJECT_0) InterlockedIncrement(&tpl_ok);
+    InterlockedIncrement(&tpl_done);
+}
+static void CALLBACK tpl_simple_cb(PTP_CALLBACK_INSTANCE i, void *c) { (void)c; CallbackMayRunLong(i); tpl_meet(); }
+static DWORD WINAPI tpl_legacy_cb(void *c) { (void)c; tpl_meet(); return 0; }
+static void test_tp_default_long_callbacks(void)
+{
+    SYSTEM_INFO si; GetSystemInfo(&si);
+    tpl_n = (LONG)si.dwNumberOfProcessors * 2 + 4;
+    tpl_all = CreateEventW(NULL, TRUE, FALSE, NULL);
+    for (int kind = 0; kind < 2; kind++) {
+        tpl_arrived = tpl_ok = tpl_done = 0; ResetEvent(tpl_all);
+        DWORD t0 = GetTickCount();
+        for (LONG k = 0; k < tpl_n; k++)
+            CHECK(kind ? QueueUserWorkItem(tpl_legacy_cb, NULL, 0x10 /* WT_EXECUTELONGFUNCTION */) : TrySubmitThreadpoolCallback(tpl_simple_cb, NULL, NULL));
+        while (tpl_done < tpl_n && GetTickCount() - t0 < 20000) Sleep(10);
+        if (tpl_ok != tpl_n) printf("default pool, %s: %ld of %ld callbacks met\n", kind ? "WT_EXECUTELONGFUNCTION" : "CallbackMayRunLong", (long)tpl_ok, (long)tpl_n);
+        CHECK(tpl_ok == tpl_n);
+        CHECK(GetTickCount() - t0 < 5000);   /* at once, not one starved worker after another */
+    }
+    while (tpl_done < tpl_n) Sleep(10);
+    CloseHandle(tpl_all);
+}
 static void test_tp_private_pools(void)
 {
     /* a maximum of 1: the callbacks run one after another */
@@ -6532,6 +6563,7 @@ int main(int argc, char **argv)
     test_tp_close_from_callback();
     test_tp_close_async();
     test_tp_private_pools();
+    test_tp_default_long_callbacks();
     test_tp_worker_per_job();
     test_tp_stack_information();
     test_tp_ntdll();

@@ -928,6 +928,24 @@ static void test_host_query(void)
         /* failing calls: no place for the old protection, PAGE_GUARD with PAGE_NOACCESS */
         SetLastError(0xdeadbeef);
         CHECK(!VirtualProtect(pg, 0x1000, PAGE_READWRITE, NULL) && GetLastError() == ERROR_NOACCESS);
+        /* an old-protection pointer that faults (read-only, unmapped): ERROR_NOACCESS and nothing changed, on host and
+         * VirtualAlloc memory (bug: the region path wrote it under the VM lock, a fault there ended the process) */
+        {
+            DWORD *ro = (DWORD *)VirtualAlloc(NULL, 0x2000, MEM_RESERVE | MEM_COMMIT, PAGE_READONLY);
+            BYTE *va = (BYTE *)ro + 0x1000;
+            CHECK(ro && VirtualProtect(va, 0x1000, PAGE_READWRITE, &old) && old == PAGE_READONLY);
+            DWORD *bad_old[] = { ro, (DWORD *)(ULONG_PTR)0x10 };
+            for (int i = 0; i < 2; i++) {
+                SetLastError(0xdeadbeef);
+                CHECK(!VirtualProtect(pg, 0x1000, PAGE_READONLY, bad_old[i]) && GetLastError() == ERROR_NOACCESS);
+                SetLastError(0xdeadbeef);
+                CHECK(!VirtualProtect(va, 0x1000, PAGE_READONLY, bad_old[i]) && GetLastError() == ERROR_NOACCESS);
+            }
+            CHECK(VirtualQuery(pg, &m2, sizeof m2) == sizeof m2 && m2.Protect == PAGE_READWRITE);
+            CHECK(VirtualQuery(va, &m2, sizeof m2) == sizeof m2 && m2.Protect == PAGE_READWRITE);
+            va[0] = 1;   /* still writable */
+            CHECK(VirtualFree(ro, 0, MEM_RELEASE));
+        }
         old = 0xdeadbeef; SetLastError(0xdeadbeef);
         CHECK(!VirtualProtect(pg, 0x1000, PAGE_NOACCESS | PAGE_GUARD, &old) && GetLastError() == ERROR_INVALID_PARAMETER && old == 0xdeadbeef);
         /* an invalid protection value (bug: taken on host memory, the page was changed) */

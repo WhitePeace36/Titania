@@ -210,7 +210,7 @@ struct tt_pipe {
     uint32_t accepts = 0;            /* server: overlapped ConnectNamedPipe operations not completed yet (futex) */
     uint32_t sync_connects = 0;      /* server: threads waiting in a synchronous ConnectNamedPipe (atomic) */
     uint32_t transfer_busy = 0;      /* an overlapped transfer pends since the last operation that completed (atomic) */
-    uint32_t slot_accepts = 0;       /* server: what this end added to its slot's `accepting` (under the guard) */
+    uint32_t slot_accepts = 0;       /* atomic, server: what this end added to its slot's `accepting` */
     std::map<std::pair<DWORD, std::string>, std::vector<uint8_t>> attrs; /* Set/GetNamedPipeAttribute, guarded by rl */
 };
 
@@ -533,30 +533,34 @@ static void pipe_idle_wake(tt_object *o, uint32_t *count)
     tt_obj_unlock(o);
 }
 /* `accepting` of a slot counts the overlapped ConnectNamedPipe calls of its owner that may still complete; each
- * end remembers what it added (slot_accepts), all under the guard, so that an end that has given up its slot
- * never takes from the slot's next owner. (Bug: it did; the count wrapped and every client open waited 2 s.) */
+ * end remembers what it added (slot_accepts), so that an end that has given up its slot (all it added taken back
+ * under the guard) never takes from the slot's next owner. (Bug: it did; the count wrapped and every client open
+ * waited 2 s.) Both counts never go below 0. */
+static uint32_t sub_floor(uint32_t *v, uint32_t count)   /* what it took */
+{
+    uint32_t have = __atomic_load_n(v, __ATOMIC_ACQUIRE);
+    while (have && !__atomic_compare_exchange_n(v, &have, have > count ? have - count : 0, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+    return have < count ? have : count;
+}
 static void slot_accept_add(tt_pipe *p, ns_slot *s)   /* guard held */
 {
     if (p->released) return;
-    p->slot_accepts++;
+    __atomic_add_fetch(&p->slot_accepts, 1, __ATOMIC_ACQ_REL);
     __atomic_add_fetch(&s->accepting, 1, __ATOMIC_ACQ_REL);
 }
-static void slot_accept_drop_locked(tt_pipe *p, uint32_t count)   /* guard held */
+static void slot_accept_drop_locked(tt_pipe *p, uint32_t count)
 {
-    if (count > p->slot_accepts) count = p->slot_accepts;
-    if (!count) return;
-    p->slot_accepts -= count;
-    ns_slot *s = slot_of(p);
-    uint32_t have = __atomic_load_n(&s->accepting, __ATOMIC_ACQUIRE);
-    __atomic_store_n(&s->accepting, have > count ? have - count : 0, __ATOMIC_RELEASE);   /* never below 0 */
+    if (!(count = sub_floor(&p->slot_accepts, count))) return;
+    sub_floor(&slot_of(p)->accepting, count);
     bump(p->n);
 }
+/* without the guard: the io_uring reaper calls it, and the guard (shared with other processes) could hold it while
+ * DisconnectNamedPipe waits for the reaper (bug: a deadlock with a full completion queue). shortcut: a completion that
+ * races release_instance between the two subtractions can take 1 from the slot's next owner; that owner's client
+ * then only skips its wait for the accept (wait_accepted), it never hangs */
 static void slot_accept_drop(tt_pipe *p)
 {
-    if (!p->n) return;
-    guard(p->n);
-    slot_accept_drop_locked(p, 1);
-    unguard(p->n);
+    if (p->n) slot_accept_drop_locked(p, 1);
 }
 /* iocp.cpp: an overlapped ConnectNamedPipe accepted its client and is about to complete */
 void tt_pipe_accepted(tt_object *o)
@@ -617,7 +621,7 @@ static void release_instance(tt_pipe *p)
     if (!p->server || !p->n || p->released) return;
     p->released = true;
     guard(p->n);
-    if (p->slot >= 0) slot_accept_drop_locked(p, p->slot_accepts);   /* its pending connects no longer count (they complete or are cancelled later) */
+    if (p->slot >= 0) slot_accept_drop_locked(p, UINT32_MAX);   /* its pending connects no longer count (they complete or are cancelled later) */
     if (p->inst_fd >= 0) { close(p->inst_fd); p->inst_fd = -1; }   /* drops this process' hold on the slot */
     if (p->listen_fd >= 0 && p->slot >= 0) unlink(sock_path(p->n, p->slot, p->sock_id).c_str());
     if (p->slot >= 0 && !slot_alive(p->n, p->slot)) {   /* (an inheriting process may hold it too) */
@@ -917,16 +921,14 @@ static WINAPI BOOL tt_DisconnectNamedPipe(HANDLE h)
     guard(p->n);
     ns_slot *s = slot_of(p);
     if (s->state == S_DISCONNECTED) { unguard(p->n); tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }
+    /* a pending ConnectNamedPipe has completed (cancelled, or with the client it took) when this returns, as on
+     * Windows. Not under the guard: the io_uring reaper that completes it may be releasing another pipe end, which
+     * takes the guard, and the cancel can wait for the reaper (bug: both waited for each other) */
+    unguard(p->n);
     tt_async_cancel_all(h, ref.get());
-    if (__atomic_load_n(&p->accepts, __ATOMIC_ACQUIRE)) {
-        /* a pending ConnectNamedPipe has completed (cancelled, or with the client it took) when this
-         * returns, as on Windows. Not under the guard: the io_uring reaper that completes it may be
-         * releasing another pipe end, which takes the guard. */
-        unguard(p->n);
-        wait_accepts(p, NULL);
-        guard(p->n);
-        if (s->state == S_DISCONNECTED) { unguard(p->n); tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }   /* another thread's DisconnectNamedPipe */
-    }
+    if (__atomic_load_n(&p->accepts, __ATOMIC_ACQUIRE)) wait_accepts(p, NULL);
+    guard(p->n);
+    if (s->state == S_DISCONNECTED) { unguard(p->n); tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }   /* another thread's DisconnectNamedPipe */
     int fd = __atomic_exchange_n(&ref->u.file.fd, -1, __ATOMIC_ACQ_REL);
     if (fd < 0 && s->state == S_CONNECTED && p->listen_fd >= 0) do { fd = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC); } while (fd < 0 && errno == EINTR);   /* queued, never accepted */
     /* the client is marked dropped before its connection closes: a read it has waiting wakes to

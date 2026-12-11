@@ -107,6 +107,10 @@ std::vector<ifc> ifc_cache_list;
 uint64_t ifc_cache_ms = 0;
 uint32_t ifc_dirty_gen = 1, ifc_clean_gen = 0;
 void ifc_cache_invalidate() { __atomic_add_fetch(&ifc_dirty_gen, 1, __ATOMIC_RELEASE); }
+/* atomic: the netlink monitor is bound, so every link, address and route change bumps ifc_dirty_gen: the snapshot
+ * and the route lookups stay valid until then, without the TTL (bug: rebuilt every 250 ms, 0.15-3 ms each) */
+int ifc_monitor_live;
+void start_monitor();
 }
 std::vector<ifc> tt_net::interfaces()
 {
@@ -114,7 +118,7 @@ std::vector<ifc> tt_net::interfaces()
     {
         tt::ScopedLock l(ifc_cache_lock);
         uint32_t dg = __atomic_load_n(&ifc_dirty_gen, __ATOMIC_ACQUIRE);
-        if (ifc_cache_ms && ifc_clean_gen == dg && ifc_now_ms() - ifc_cache_ms < IFC_TTL_MS)
+        if (ifc_cache_ms && ifc_clean_gen == dg && (__atomic_load_n(&ifc_monitor_live, __ATOMIC_ACQUIRE) || ifc_now_ms() - ifc_cache_ms < IFC_TTL_MS))
             return ifc_cache_list;
     }
     uint32_t target = __atomic_load_n(&ifc_dirty_gen, __ATOMIC_ACQUIRE);
@@ -394,6 +398,7 @@ static WINAPI ULONG tt_GetAdaptersAddresses(ULONG family, ULONG flags, void *res
 {
     (void)reserved;
     if (!size || (family && family != AF_INET && family != WS_AF_INET6)) return ERR_INVALID_PARAMETER;
+    start_monitor();   /* (adapters are usually polled: the monitor keeps the snapshot valid between changes) */
     std::vector<ifc> list = interfaces();
     if (family) {   /* adapters without that protocol are left out */
         std::vector<ifc> keep;
@@ -430,6 +435,7 @@ static void maskstr(char out[16], int prefix) { in_addr m; m.s_addr = prefix ? h
 static WINAPI DWORD tt_GetAdaptersInfo(ADAPTER_INFO *buf, ULONG *size)
 {
     if (!size) return ERR_INVALID_PARAMETER;
+    start_monitor();
     std::vector<ifc> list, all = interfaces();
     for (ifc &i : all) if (i.iftype != 24) list.push_back(i);
     if (list.empty()) return ERR_NO_DATA;
@@ -511,6 +517,7 @@ static void fill_row(IF_ROW2 *r, const ifc &i)
 static WINAPI DWORD tt_GetIfTable2(void **table)
 {
     if (!table) return ERR_INVALID_PARAMETER;
+    start_monitor();
     std::vector<ifc> list = interfaces();
     char *t = (char *)calloc(1, 8 + list.size() * sizeof(IF_ROW2));
     if (!t) return 8;
@@ -769,8 +776,19 @@ route_info route_get(int fam, const uint8_t *dst, const uint8_t *src, unsigned o
 unsigned internet_oif(int fam)
 {
     static const uint8_t v4[4] = { 1, 1, 1, 1 }, v6[16] = { 0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11 };
+    /* (ifc_dirty_gen << 32) | oif, kept while the monitor runs. shortcut: a policy-rule change without a route,
+     * address or link change (ip rule) is not seen until one of those; subscribe RTNLGRP_IPV4/6_RULE if VPNs need it */
+    static uint64_t cached[2];   /* atomic */
+    uint64_t &c = cached[fam == AF_INET6];
+    uint32_t gen = __atomic_load_n(&ifc_dirty_gen, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&ifc_monitor_live, __ATOMIC_ACQUIRE)) {
+        uint64_t v = __atomic_load_n(&c, __ATOMIC_RELAXED);
+        if (v && (uint32_t)(v >> 32) == gen) return (unsigned)v;
+    }
     route_info r = route_get(fam, fam == AF_INET ? v4 : v6, nullptr, 0, false);
-    return r.ok && r.type == RTN_UNICAST ? r.oif : 0;
+    unsigned oif = r.ok && r.type == RTN_UNICAST ? r.oif : 0;
+    __atomic_store_n(&c, (uint64_t)gen << 32 | oif, __ATOMIC_RELAXED);
+    return oif;
 }
 struct IPFORWARD_ROW2 {
     ULONG64 InterfaceLuid; DWORD InterfaceIndex;
@@ -952,6 +970,7 @@ WINAPI DWORD monitor(void *)
     if (fd < 0 || bind(fd, (sockaddr *)&sa, sizeof sa)) { if (fd >= 0) close(fd); return 1; }
     const unsigned mask = IFF_UP | IFF_RUNNING;
     ifc_cache_invalidate();                 /* not a snapshot from before the bind */
+    __atomic_store_n(&ifc_monitor_live, 1, __ATOMIC_RELEASE);
     std::vector<ifc> prev = interfaces();   /* after bind: no change is lost between the two */
     std::map<unsigned, unsigned> state;     /* ifindex -> IFF_UP | IFF_RUNNING */
     for (const ifc &i : prev) state[i.index] = i.flags & mask;
@@ -1078,6 +1097,7 @@ WINAPI DWORD monitor(void *)
         if (route) call_subs(2, 0, any);
         prev.swap(list);
     }
+    __atomic_store_n(&ifc_monitor_live, 0, __ATOMIC_RELEASE);
     close(fd);
     tt::ScopedLock l(note_lock);
     monitor_started = false;   /* the next caller starts another (bug: notifications stopped for good) */
@@ -1131,6 +1151,7 @@ void tt_iphlp_listen(void (*fn)(void *), void *ctx)
 std::vector<tt_netlist_if> tt_netlist_connected()
 {
     std::vector<tt_netlist_if> out;
+    start_monitor();
     unsigned oif4 = internet_oif(AF_INET), oif6 = internet_oif(AF_INET6);
     for (const ifc &i : interfaces()) {
         unsigned c = connectivity_of(i, oif4, oif6);
@@ -1296,46 +1317,53 @@ void socket_inodes(DWORD pid, std::vector<std::pair<unsigned long, DWORD>> &out)
     }
     closedir(fd);
 }
-/* socket inode -> owning pid. Owners are Titania processes only: this one, read every call, and the prefix's others
- * (tt_proclist, as EnumProcesses/toolhelp know them), cached for a second. Bug (audit2 3.6): every /proc/<pid>/fd
- * on the host was read per call (launchers and anti-cheat poll GetExtendedTcpTable every second) and host PIDs that
- * OpenProcess does not know were reported. */
+/* socket inode -> owning pid. Owners are Titania processes only (tt_proclist, as EnumProcesses/toolhelp know them;
+ * this one included), their /proc/<pid>/fd read at most once a second. Bug (audit2 3.6): every /proc/<pid>/fd on the
+ * host was read per call (launchers and anti-cheat poll GetExtendedTcpTable every second) and host PIDs that
+ * OpenProcess does not know were reported. A socket of no Titania process makes an early refresh (review 237 L3: a
+ * helper's listener opened just after a refresh had owner 0 for up to a second): only this process's fds when the
+ * cache is younger than 100 ms, and never again for a socket that was ownerless at a full refresh (a host
+ * program's: browsers, the native Steam client) or for TIME_WAIT rows (inode 0: no process holds them, Windows
+ * reports PID 0 too). Bug: this process's fds were read on every call (6.5 ms at 1,500 fds). */
 void find_owners(std::vector<conn> &v)
 {
     if (v.empty()) return;
     static pthread_mutex_t lk = PTHREAD_MUTEX_INITIALIZER;
-    static std::vector<std::pair<unsigned long, DWORD>> *others;   /* lk */
-    static int64_t others_at; static bool have_others;   /* lk */
+    static std::vector<std::pair<unsigned long, DWORD>> *owned;   /* lk: (inode, pid), sorted */
+    static std::vector<unsigned long> *unowned;                   /* lk: ownerless at a full refresh, sorted */
+    static int64_t owned_at; static bool have;                    /* lk: the last full refresh */
     timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     int64_t now = (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
-    std::vector<std::pair<unsigned long, DWORD>> mine;
     DWORD self = (DWORD)getpid();
-    socket_inodes(self, mine);
     tt::ScopedLock l(lk);
-    if (!others) others = new std::vector<std::pair<unsigned long, DWORD>>();
-    auto refresh = [&]() {
-        others->clear();
-        for (const tt_procinfo &p : tt_proclist()) if (p.pid != self) socket_inodes(p.pid, *others);
-        std::sort(others->begin(), others->end());
-        others_at = now; have_others = true;
+    if (!owned) { owned = new std::vector<std::pair<unsigned long, DWORD>>(); unowned = new std::vector<unsigned long>(); }
+    auto refresh = [&](bool full) {
+        if (full) {
+            owned->clear(); unowned->clear();
+            socket_inodes(self, *owned);
+            for (const tt_procinfo &p : tt_proclist()) if (p.pid != self) socket_inodes(p.pid, *owned);
+            owned_at = now; have = true;
+        } else socket_inodes(self, *owned);   /* (duplicates are harmless: lookup takes the first) */
+        std::sort(owned->begin(), owned->end());
     };
-    auto lookup = [&]() {   /* the connections still without an owner: whether there are any */
-        bool missing = false;
+    auto lookup = [&](bool remember) {   /* whether a socket without owner is new since the last full refresh */
+        bool fresh_missing = false;
         for (conn &c : v) {
-            if (c.pid) continue;
-            for (auto &m : mine) if (m.first == c.inode) { c.pid = self; break; }
-            if (c.pid) continue;
-            auto it = std::lower_bound(others->begin(), others->end(), std::make_pair(c.inode, (DWORD)0));
-            if (it != others->end() && it->first == c.inode) c.pid = it->second;
-            else missing = true;
+            if (c.pid || !c.inode) continue;
+            auto it = std::lower_bound(owned->begin(), owned->end(), std::make_pair(c.inode, (DWORD)0));
+            if (it != owned->end() && it->first == c.inode) { c.pid = it->second; continue; }
+            auto u = std::lower_bound(unowned->begin(), unowned->end(), c.inode);
+            if (u != unowned->end() && *u == c.inode) continue;
+            if (remember) unowned->insert(u, c.inode);
+            else fresh_missing = true;
         }
-        return missing;
+        return fresh_missing;
     };
-    bool fresh = !have_others || now - others_at >= 1000000000 || now < others_at;
-    if (fresh) refresh();
-    /* a socket in no process of the cache: refreshed at once if the cache is older than 100 ms (review 237 L3: a helper's
-     * listener opened just after a refresh had owner 0 for up to a second; host-owned sockets stay 0, rate-limited) */
-    if (lookup() && !fresh && now - others_at >= 100000000) { refresh(); lookup(); }
+    if (!have || now - owned_at >= 1000000000 || now < owned_at) { refresh(true); lookup(true); return; }
+    if (!lookup(false)) return;
+    bool full = now - owned_at >= 100000000;
+    refresh(full);
+    lookup(full);
 }
 bool by_local(const conn &a, const conn &b)
 {

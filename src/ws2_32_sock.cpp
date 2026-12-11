@@ -916,6 +916,7 @@ WINAPI int tt_ws2::tt_ioctlsocket(SOCKET h, LONG cmd, ULONG *arg)
     case FIONREAD_W: { int n = 0; if (ioctl(r.fd, FIONREAD, &n)) return fail(); *arg = (ULONG)n; return 0; }
     case SIOCATMARK_W: {   /* TRUE: no OOB data waiting (bug: it returned Linux's "at the mark", FALSE without any OOB data) */
         if (r.s->type != SOCK_STREAM) { *arg = 1; return 0; }
+        __atomic_store_n(&r.s->oob_used, true, __ATOMIC_RELAXED);
         int inl = 0; socklen_t n = sizeof inl; getsockopt(r.fd, SOL_SOCKET, SO_OOBINLINE, &inl, &n);
         /* inline: FALSE while urgent data is anywhere ahead in the stream (bug: Linux's "at the mark" said
            TRUE before the mark); the kernel reports pending urgent data as POLLPRI until it is read past */

@@ -387,6 +387,7 @@ bool tt_user32::send_message_ex(HWND h, UINT m, WPARAM wp, LPARAM lp, uint8_t fr
     }
     if ((flags & SMTO_ABORTIFHUNG_) && thread_hung(w->thread)) { tt_set_last_error(1460 /* ERROR_TIMEOUT */); return false; }
     tt_sent *s = ((tt_sent*)calloc(1, sizeof *s));
+    if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return false; }
     s->hwnd = h; s->msg = m; s->w = wp; s->l = lp; s->sender = me; s->kind = SENT_WAIT; s->from = from;
     if (!queue_sent(w->thread, s)) { free(s); tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
     uint64_t start = timeout != XM_NO_TIMEOUT ? tt_tick_ms() : 0;

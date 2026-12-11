@@ -27,6 +27,7 @@
 #include <pthread.h>
 #include <math.h>
 #include <string>
+#include <deque>
 #include <vector>
 #include <new>
 #ifndef FAILED
@@ -385,7 +386,7 @@ struct Device {
     bool relative = false;                    /* DIPROP_AXISMODE */
     bool raw_cal = false;                     /* DIPROP_CALIBRATIONMODE */
     DWORD buffer_size = 0;
-    std::vector<DIDEVICEOBJECTDATA_> queue;
+    std::deque<DIDEVICEOBJECTDATA_> queue;   /* (full: the oldest goes, O(1)) */
     bool overflow = false;
     bool is_acquired = false, lost = false;
     DWORD coop = DISCL_NONEXCLUSIVE | DISCL_BACKGROUND;
@@ -509,7 +510,7 @@ void Device::signal_locked()
 }
 void Device::queue_put(const dobj &o, DWORD value)
 {
-    if (queue.size() >= buffer_size) { queue.erase(queue.begin()); overflow = true; }
+    if (queue.size() >= buffer_size) { queue.pop_front(); overflow = true; }
     queue.push_back({ (DWORD)o.ofs, value, now_ms(), g_seq++, o.appdata });
 }
 /* the overlay closed: queue the current value of the axes and POVs that moved while it held their events back, so a

@@ -254,6 +254,34 @@ static void CALLBACK burst_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID i
     }
 }
 
+/* closing a request that waits for its response ends it at once: HANDLE_CLOSING within 250 ms (bug: the transfer
+ * noticed the cancel only at libcurl's next 1 s poll timeout, so every close of a busy request stalled up to 1 s) */
+static HANDLE cl_sent, cl_closed;
+static void CALLBACK cl_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID info, DWORD len)
+{
+    (void)ctx; (void)info; (void)len;
+    if (status == WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE) { WinHttpReceiveResponse(h, NULL); SetEvent(cl_sent); }
+    else if (status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) SetEvent(cl_closed);
+}
+static void close_latency_test(void)
+{
+    cl_sent = CreateEventA(NULL, TRUE, FALSE, NULL); cl_closed = CreateEventA(NULL, TRUE, FALSE, NULL);
+    HINTERNET s = WinHttpOpen(L"TitaniaTest/1.0", WINHTTP_ACCESS_TYPE_NO_PROXY, NULL, NULL, WINHTTP_FLAG_ASYNC);
+    HINTERNET c = WinHttpConnect(s, L"127.0.0.1", port, 0);
+    HINTERNET r = get(c, L"GET", L"/slow?5");
+    WinHttpSetStatusCallback(r, cl_cb, WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS | WINHTTP_CALLBACK_FLAG_HANDLES, 0);
+    CHECK(WinHttpSendRequest(r, NULL, 0, NULL, 0, 0, 8), "close latency send");
+    CHECK(WaitForSingleObject(cl_sent, 5000) == WAIT_OBJECT_0, "close latency: request sent");
+    Sleep(300);   /* waiting for the response now */
+    LARGE_INTEGER f, t0, t1; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
+    CHECK(WinHttpCloseHandle(r), "close latency close");
+    DWORD w = WaitForSingleObject(cl_closed, 5000);
+    QueryPerformanceCounter(&t1);
+    double ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart;
+    CHECK(w == WAIT_OBJECT_0 && ms < 250.0, "close of a waiting request: HANDLE_CLOSING after %.0f ms", ms);
+    WinHttpCloseHandle(c); WinHttpCloseHandle(s);
+    CloseHandle(cl_sent); CloseHandle(cl_closed);
+}
 static void async_tests(void)
 {
     done_ev = CreateEventA(NULL, FALSE, FALSE, NULL);
@@ -1610,6 +1638,7 @@ int main(int argc, char **argv)
     port = (INTERNET_PORT)atoi(argv[1]);
     sync_tests();
     async_tests();
+    close_latency_test();
     url_tests();
     proxy_tests();
     reset_autoproxy_tests();

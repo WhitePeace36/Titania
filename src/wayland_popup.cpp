@@ -754,7 +754,8 @@ void tt_wl_show(struct tt_wl_window *ww, bool show)
     if (w && (lost & 2)) tt_user_on_focus(w, false);
 }
 
-static void destroy_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra *x);
+static void destroy_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra *x, bool keep = false);
+static void keep_dead_wsi(struct wl_surface *s);
 void tt_wl_destroy(struct tt_wl_window *ww)
 {
     if (!ww) return;
@@ -805,10 +806,14 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     dmabuf_fb_end(ww->content_fb);
     if (ww->vk_viewport) wp_viewport_destroy(ww->vk_viewport);
     if (ww->vk_sub) wl_subsurface_destroy(ww->vk_sub);
-    while (ww->vk_extras) destroy_extra(ww, ww->vk_extras);
+    /* a Vulkan surface's wl_surface outlives the window until vkDestroySurfaceKHR: Mesa's WSI still names it */
+    while (ww->vk_extras) destroy_extra(ww, ww->vk_extras, true);
     detach_gl_children(ww);
-    /* vk_surface belongs to the Vulkan swapchain's lifetime; destroyed with the window */
-    if (ww->vk_surface) wl_surface_destroy(ww->vk_surface);
+    if (ww->vk_surface) {
+        if (ww->wsi_surfaces > 0) keep_dead_wsi(ww->vk_surface);
+        else wl_surface_destroy(ww->vk_surface);
+    }
+    ww->wsi_surfaces = 0;
     if (ww->deco) zxdg_toplevel_decoration_v1_destroy(ww->deco);
     grab_remove(ww);
     if (ww->popup) xdg_popup_destroy(ww->popup);
@@ -1231,13 +1236,47 @@ static struct wl_surface *create_extra(struct tt_wl_window *ww)
     TT_TRACE("wayland: Vulkan surface %u on window %p: sibling content subsurface wl_surface@%u\n", ww->vk_z_next, ww->win ? ww->win->hwnd : NULL, wl_proxy_get_id((struct wl_proxy *)x->s));
     return x->s;
 }
-static void destroy_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra *x)
+/* DestroyWindow under a live Vulkan swapchain: the window's WSI wl_surfaces lose every role and object
+ * of ours but stay alive until vkDestroySurfaceKHR (tt_wl_vulkan_surface_reap), since Mesa's swapchain
+ * still names them (destroyed, its next commit was a protocol error that ended the process). Presents
+ * to them report VK_ERROR_SURFACE_LOST_KHR, as Windows drivers do for a destroyed HWND. Under the lock. */
+int tt_wl_wsi_dead;   /* kept surfaces in the process: vulkan.cpp's present path asks nothing while 0 */
+static std::vector<struct wl_surface *> wsi_dead;
+static void keep_dead_wsi(struct wl_surface *s)
+{
+    wl_surface_set_user_data(s, NULL);   /* late events on it find no window */
+    wsi_dead.push_back(s);
+    __atomic_add_fetch(&tt_wl_wsi_dead, 1, __ATOMIC_RELAXED);
+}
+bool tt_wl_vulkan_surface_dead(void *wls)
+{
+    tt_wl_lock();
+    bool r = std::find(wsi_dead.begin(), wsi_dead.end(), (struct wl_surface *)wls) != wsi_dead.end();
+    tt_wl_unlock();
+    return r;
+}
+bool tt_wl_vulkan_surface_reap(void *wls)
+{
+    tt_wl_lock();
+    auto it = std::find(wsi_dead.begin(), wsi_dead.end(), (struct wl_surface *)wls);
+    bool r = it != wsi_dead.end();
+    if (r) {
+        wsi_dead.erase(it);
+        wl_surface_destroy((struct wl_surface *)wls);
+        __atomic_sub_fetch(&tt_wl_wsi_dead, 1, __ATOMIC_RELAXED);
+    }
+    tt_wl_unlock();
+    if (r) flush();
+    return r;
+}
+static void destroy_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra *x, bool keep)
 {
     for (auto **p = &ww->vk_extras; *p; p = &(*p)->next) if (*p == x) { *p = x->next; break; }
     if (x->ctype) wp_content_type_v1_destroy(x->ctype);
     if (x->vp) wp_viewport_destroy(x->vp);
     if (x->sub) wl_subsurface_destroy(x->sub);
-    wl_surface_destroy(x->s);
+    if (keep) keep_dead_wsi(x->s);   /* every extra is a Vulkan WSI surface */
+    else wl_surface_destroy(x->s);
     delete x;
     if (ww->local_presenters > 0) ww->local_presenters--;
     __atomic_sub_fetch(&tt_wl_wsi_extras, 1, __ATOMIC_RELAXED);

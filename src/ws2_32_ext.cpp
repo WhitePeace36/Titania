@@ -928,7 +928,8 @@ void tt_ws2::notify_drain()
         tt_object *port = nullptr; ULONG_PTR key = 0;
         pthread_mutex_lock(&s->m);
         if (sock_notify *n = s->notify; n && n->enabled && !s->closed) {
-            if (s->type != SOCK_STREAM || s->state != ST_FRESH)   /* (an unconnected stream socket reports a hangup) */
+            /* (an unconnected stream socket reports a hangup; one whose connect failed has its hangup to report) */
+            if (s->type != SOCK_STREAM || s->state != ST_FRESH || s->errs[4])
                 ev = (((e & EPOLLIN) ? SN_IN : 0) | ((e & EPOLLOUT) ? SN_OUT : 0) | ((e & (EPOLLRDHUP | EPOLLHUP)) ? SN_HANGUP : 0)) & n->filter;
             if (e & EPOLLERR) ev |= SN_ERR;
             if (ev) {

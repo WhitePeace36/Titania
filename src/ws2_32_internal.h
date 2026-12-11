@@ -158,6 +158,7 @@ struct alignas(64) tt_sock {
     int state = ST_FRESH;
     bool rd_eof = false;                       /* the peer's FIN was seen */
     bool eof_empty = false;                    /* ... and read to the end: no data can follow, EPOLLIN would fire for good */
+    bool oob_used = false;                     /* atomic: MSG_OOB or SIOCATMARK seen: receives keep the urgent byte (stash_oob_locked) */
     bool dead = false;                         /* reset or error: no more readiness events */
     bool quiet = false;                        /* the last event changed nothing: wait for the app */
     bool closed = false;

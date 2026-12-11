@@ -155,6 +155,60 @@ static int remote_chain(CtxtHandle *ctx, int *inter)
     return n;
 }
 
+/* full duplex: one thread encrypts and sends while another decrypts the echoes on the same context, as every
+ * HTTP/2 or WebSocket client does (bug: both ran on the one OpenSSL connection unlocked and corrupted it) */
+enum { FD_MSGS = 300, FD_LEN = 500 };
+static CtxtHandle *fd_ctx;
+static SOCKET fd_sock;
+static volatile LONG fd_wfail;
+static DWORD WINAPI fd_writer(void *arg)
+{
+    (void)arg;
+    SecPkgContext_StreamSizes sz;
+    if (QueryContextAttributesA(fd_ctx, SECPKG_ATTR_STREAM_SIZES, &sz) != SEC_E_OK) { fd_wfail = 1; return 0; }
+    static char out[FD_LEN + 512];
+    for (int m = 0; m < FD_MSGS; m++) {
+        for (int i = 0; i < FD_LEN; i++) out[sz.cbHeader + i] = (char)('a' + (m * FD_LEN + i) % 26);
+        SecBuffer b[4] = { { sz.cbHeader, SECBUFFER_STREAM_HEADER, out }, { FD_LEN, SECBUFFER_DATA, out + sz.cbHeader },
+                           { sz.cbTrailer, SECBUFFER_STREAM_TRAILER, out + sz.cbHeader + FD_LEN }, { 0, SECBUFFER_EMPTY, NULL } };
+        SecBufferDesc d = { SECBUFFER_VERSION, 4, b };
+        if (EncryptMessage(fd_ctx, 0, &d, 0) != SEC_E_OK || !send_all(fd_sock, out, (int)(b[0].cbBuffer + b[1].cbBuffer + b[2].cbBuffer))) { fd_wfail = 1; return 0; }
+    }
+    return 0;
+}
+static void full_duplex(CredHandle *cred)
+{
+    SOCKET s = dial();
+    CtxtHandle ctx;
+    if (handshake(s, cred, &ctx, "localhost") != SEC_E_OK) { CHECK(0, "full duplex handshake"); closesocket(s); return; }
+    DWORD tmo = 10000; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tmo, sizeof tmo);   /* never hangs */
+    fd_ctx = &ctx; fd_sock = s; fd_wfail = 0;
+    HANDLE th = CreateThread(NULL, 0, fd_writer, NULL, 0, NULL);
+    int have = 0, bad = -1;
+    while (have < FD_MSGS * FD_LEN) {
+        if (!rlen && recv_more(s) <= 0) break;
+        SecBuffer b[4] = { { (ULONG)rlen, SECBUFFER_DATA, rbuf }, { 0, SECBUFFER_EMPTY, NULL }, { 0, SECBUFFER_EMPTY, NULL }, { 0, SECBUFFER_EMPTY, NULL } };
+        SecBufferDesc d = { SECBUFFER_VERSION, 4, b };
+        SECURITY_STATUS st = DecryptMessage(&ctx, &d, 0, NULL);
+        if (st == SEC_E_INCOMPLETE_MESSAGE) { if (recv_more(s) <= 0) break; continue; }
+        if (st != SEC_E_OK) { printf("full duplex DecryptMessage %#lx\n", st); break; }
+        for (int i = 0; i < 4; i++)
+            if (b[i].BufferType == SECBUFFER_DATA)
+                for (ULONG k = 0; k < b[i].cbBuffer; k++, have++)
+                    if (bad < 0 && ((char *)b[i].pvBuffer)[k] != (char)('A' + have % 26)) bad = have;
+        int extra = 0;
+        for (int i = 0; i < 4; i++) if (b[i].BufferType == SECBUFFER_EXTRA) extra = (int)b[i].cbBuffer;
+        memmove(rbuf, rbuf + rlen - extra, extra); rlen = extra;
+    }
+    CHECK(th && WaitForSingleObject(th, 15000) == WAIT_OBJECT_0, "full duplex writer finished");
+    CHECK(!fd_wfail, "full duplex EncryptMessage and send");
+    CHECK(have == FD_MSGS * FD_LEN && bad < 0, "full duplex echo: %d of %d bytes, first wrong at %d", have, FD_MSGS * FD_LEN, bad);
+    if (th) CloseHandle(th);
+    DeleteSecurityContext(&ctx);
+    closesocket(s);
+    rlen = 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) { printf("usage: schannel PORT\n"); return 2; }
@@ -295,6 +349,7 @@ int main(int argc, char **argv)
         DeleteSecurityContext(&ctx);
     }
     closesocket(s);
+    full_duplex(&cred);
     FreeCredentialsHandle(&cred);
 
     /* M4 regression: unaligned SCHANNEL_CRED & QueryCredentialsAttributesA */

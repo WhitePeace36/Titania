@@ -88,6 +88,9 @@ constexpr ULONG_PTR CRED_MAGIC = 0x53434352, CTX_MAGIC = 0x53435458, NTLM_CTX_MA
 struct sch_cred { SSL_CTX *ssl_ctx; unsigned raw_gen = 0, eff_gen = 0; bool manual, no_reconnect; int min_ver, max_ver; bool ntlm = false; };
 struct sch_ctx {
     sch_cred *cred; SSL *ssl; BIO *rb, *wb;
+    /* one call on the connection at a time: OpenSSL forbids concurrent use of one SSL, and .NET's SslStream
+     * encrypts and decrypts on two threads at once (bug: dropped HTTP/2 and WebSocket connections) */
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     unsigned trust_gen = 0;
     bool done = false, manual = false, no_reconnect = false, shutdown = false, closed = false, tried_resume = false;
     bool pending_out = false;
@@ -606,6 +609,7 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
         if (newctx) { newctx->dwLower = (ULONG_PTR)c; newctx->dwUpper = CTX_MAGIC; }
         TT_TRACE("Schannel: handshake with %s\n", target.c_str());
     } else if (newctx && newctx != ctx) *newctx = *ctx;
+    tt::ScopedLock l(c->lock);
 
     SecBuffer *tin = find(in, SECBUFFER_TOKEN);
     size_t extra = 0;
@@ -702,7 +706,9 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
 SECURITY_STATUS encrypt(SecHandle *h, SecBufferDesc *d)
 {
     sch_ctx *c = get_ctx(h);
-    if (!c || !c->done) return SEC_E_INVALID_HANDLE;
+    if (!c) return SEC_E_INVALID_HANDLE;
+    tt::ScopedLock l(c->lock);
+    if (!c->done) return SEC_E_INVALID_HANDLE;
     if (c->manual) accept_peer(c);
     SecBuffer *hb = find(d, SECBUFFER_STREAM_HEADER), *db = find(d, SECBUFFER_DATA), *tb = find(d, SECBUFFER_STREAM_TRAILER);
     if (!hb || !db || !tb) return SEC_E_INVALID_TOKEN;
@@ -739,6 +745,7 @@ SECURITY_STATUS decrypt(SecHandle *h, SecBufferDesc *d)
 {
     sch_ctx *c = get_ctx(h);
     if (!c || !d) return SEC_E_INVALID_HANDLE;
+    tt::ScopedLock l(c->lock);
     SecBuffer *db = find(d, SECBUFFER_DATA);
     if (!db || !db->pvBuffer) return SEC_E_INVALID_TOKEN;
     uint8_t *p = (uint8_t *)db->pvBuffer;
@@ -820,6 +827,7 @@ SECURITY_STATUS query_attr(SecHandle *h, ULONG attr, void *buf, bool wide)
     sch_ctx *c = get_ctx(h);
     if (!c) return SEC_E_INVALID_HANDLE;
     if (!buf) return SEC_E_INVALID_PARAMETER;
+    tt::ScopedLock l(c->lock);
     switch (attr) {
     case 4: {   /* SECPKG_ATTR_STREAM_SIZES */
         if (!c->done) return SEC_E_INVALID_HANDLE;
@@ -1025,7 +1033,7 @@ static WINAPI SECURITY_STATUS tt_ApplyControlToken(SecHandle *h, SecBufferDesc *
     DWORD tok = 0;
     if (t && t->pvBuffer && t->cbBuffer >= 4 && tt_mem_readable(t->pvBuffer, 4)) {
         memcpy(&tok, t->pvBuffer, sizeof tok);
-        if (tok == 1 /* SCHANNEL_SHUTDOWN */) { c->shutdown = true; return SEC_E_OK; }
+        if (tok == 1 /* SCHANNEL_SHUTDOWN */) { tt::ScopedLock l(c->lock); c->shutdown = true; return SEC_E_OK; }
     }
     TT_TRACE("Schannel: ApplyControlToken(%u, len=%u) not supported\n",
              (unsigned)tok, t ? (unsigned)t->cbBuffer : 0u);

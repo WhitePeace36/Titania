@@ -64,7 +64,24 @@ static bool is_drm_card_name(const char *s)
 }
 /* Ask the amdgpu kernel driver whether a real AMD card is an integrated APU (AMDGPU_IDS_FLAGS_FUSION).
  * Returns 1 (APU), 0 (dGPU), or -1 (unavailable / synthetic TITANIA_DRM_ROOT). */
+static int amdgpu_is_fusion_uncached(const std::string &dev_dir);
+/* memoized per device: the open wakes a runtime-suspended dGPU (100-500 ms on hybrid laptops), and an APU
+ * stays one while the machine runs */
 static int amdgpu_is_fusion(const std::string &dev_dir)
+{
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static std::vector<std::pair<std::string, int>> *memo;
+    {
+        tt::ScopedLock l(mu);
+        if (memo) for (auto &e : *memo) if (e.first == dev_dir) return e.second;
+    }
+    int r = amdgpu_is_fusion_uncached(dev_dir);
+    tt::ScopedLock l(mu);
+    if (!memo) memo = new std::vector<std::pair<std::string, int>>();
+    memo->emplace_back(dev_dir, r);
+    return r;
+}
+static int amdgpu_is_fusion_uncached(const std::string &dev_dir)
 {
     const char *override_root = getenv("TITANIA_DRM_ROOT");
     if (override_root && *override_root) return -1;
@@ -320,7 +337,33 @@ static bool drm_card_reachable(const std::string &card, const std::string &dev_d
     return r;
 }
 
+static void scan_adapters(std::vector<tt_display_adapter> &out);
+/* The list is rebuilt only when the monitor topology changes (bug: a full DRM/sysfs/EDID scan per call, and
+ * D3DKMTQueryStatistics, EnumDisplayDevices & co. are polled by overlays); vram_used stays live. shortcut: a GPU
+ * hotplugged without a monitor change (an eGPU without a display) shows after the next monitor change. */
 void tt_display_adapters(std::vector<tt_display_adapter> &out)
+{
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static std::vector<tt_display_adapter> *cache;
+    static uint32_t cache_topo;
+    uint32_t topo = tt_user_monitor_topology();
+    bool hit;
+    {
+        tt::ScopedLock l(mu);
+        hit = cache && cache_topo == topo;
+        if (hit) out = *cache;
+    }
+    if (hit) {
+        for (auto &a : out) if (a.pci && a.sysfs_dev[0]) a.vram_used = tt_display_adapter_vram_used(a);
+        return;
+    }
+    scan_adapters(out);
+    tt::ScopedLock l(mu);
+    if (!cache) cache = new std::vector<tt_display_adapter>();
+    *cache = out;
+    cache_topo = topo;
+}
+static void scan_adapters(std::vector<tt_display_adapter> &out)
 {
     out.clear();
     uint64_t phys = tt_phys_total();

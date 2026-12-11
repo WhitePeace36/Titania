@@ -773,6 +773,7 @@ void tt_user_on_monitors_changed(void)
     if (id == 0) __atomic_compare_exchange_n(&monitor_topology_id, &id, 1, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     tt_devenum_kick();   /* monitor device notifications */
 }
+uint32_t tt_user_monitor_topology(void) { return __atomic_load_n(&monitor_topology_id, __ATOMIC_ACQUIRE); }
 
 /* ------------------------------------------------------------------ geometry helpers */
 

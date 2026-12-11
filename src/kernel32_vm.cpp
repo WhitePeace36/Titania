@@ -31,8 +31,35 @@ static region_node *region_free_head;
 static int region_free_count;
 static pthread_mutex_t mem_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_t mem_owner;   /* atomic: who holds mem_lock (the fault handlers must not wait for their own thread) */
-static inline void mem_lock_enter(void) { tt_nosuspend_enter(); pthread_mutex_lock(&mem_lock); __atomic_store_n(&mem_owner, pthread_self(), __ATOMIC_RELAXED); }
-static inline void mem_lock_leave(void) { __atomic_store_n(&mem_owner, (pthread_t)0, __ATOMIC_RELAXED); pthread_mutex_unlock(&mem_lock); tt_nosuspend_leave(); }
+/* seqlock over everything mem_lock guards (the region tree, hguard, hnoacc): odd while mem_lock is held, and every
+ * change is made under it. vm_read lets the fault handlers and VirtualQuery read without the lock (audit: every
+ * fault on every thread waited for VirtualAlloc & co. inside the signal handler once a program used PAGE_GUARD). */
+static unsigned vm_seq;
+static inline void mem_lock_enter(void)
+{
+    tt_nosuspend_enter(); pthread_mutex_lock(&mem_lock); __atomic_store_n(&mem_owner, pthread_self(), __ATOMIC_RELAXED);
+    __atomic_store_n(&vm_seq, vm_seq + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+}
+static inline void mem_lock_leave(void)
+{
+    __atomic_store_n(&vm_seq, vm_seq + 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&mem_owner, (pthread_t)0, __ATOMIC_RELAXED); pthread_mutex_unlock(&mem_lock); tt_nosuspend_leave();
+}
+/* Runs the read-only f over the tables mem_lock guards without taking it (async-signal-safe). A read that races a
+ * change may see stale nodes, but nodes live in slabs that are never unmapped (and the walks are bounded), and the
+ * result is thrown away. false: the tables were being changed throughout (or f gave up): take mem_lock. */
+template <class F> static bool vm_read(F &&f)
+{
+    for (int i = 0; i < 4; i++) {
+        unsigned s0 = __atomic_load_n(&vm_seq, __ATOMIC_ACQUIRE);
+        if (s0 & 1) continue;
+        bool ok = f();
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&vm_seq, __ATOMIC_RELAXED) == s0) return ok;
+    }
+    return false;
+}
 static int vm_guards;         /* atomic, stays set: PAGE_GUARD was used, the fault handlers ask tt_vm_fault */
 /* the VM generation other processes see (WriteProcessMemory's cache of our writable ranges, kernel32_ext.cpp): a shared
  * page made when a process first asks (tt_vm_gen_fd, through the broker), bumped after every change that may take
@@ -323,8 +350,9 @@ static void avl_rebalance(region_node *n)
 static region_node *region_next(region_node *n)
 {
     if (!n) return NULL;
-    if (n->right) { n = n->right; while (n->left) n = n->left; return n; }
-    while (n->parent && n == n->parent->right) n = n->parent;
+    int steps = 0;   /* (bounded walks: the tree's height stays far below 128; the bound only ends a racing vm_read) */
+    if (n->right) { n = n->right; while (n->left && ++steps < 128) n = n->left; return n; }
+    while (n->parent && n == n->parent->right && ++steps < 128) n = n->parent;
     return n->parent;
 }
 static region_node *region_prev(region_node *n)
@@ -415,7 +443,7 @@ static region_node *region_find(const void *a)
 {
     const uint8_t *p = (const uint8_t *)a;
     region_node *n = region_root;
-    while (n) {
+    for (int steps = 0; n && steps < 128; steps++) {
         if (p < n->r.base) n = n->left;
         else if (p >= n->r.base + n->r.size) n = n->right;
         else return n;
@@ -434,7 +462,7 @@ static region_node *region_lower_bound(const uint8_t *a)
 static region_node *region_upper_bound(uintptr_t a)
 {
     region_node *n = region_root, *res = NULL;
-    while (n) {
+    for (int steps = 0; n && steps < 128; steps++) {
         if ((uintptr_t)n->r.base > a) { res = n; n = n->left; }
         else n = n->right;
     }
@@ -681,12 +709,16 @@ extern "C" int tt_vm_stack_host(tt_thread *t, void *addr, uintptr_t sp)
     uintptr_t page = (uintptr_t)addr & ~(uintptr_t)0xFFF, limit = *(uintptr_t *)(t->teb + TEB_StackLimit) & ~(uintptr_t)0xFFF;
     uintptr_t lo = *(uintptr_t *)(t->teb + TEB_DeallocationStack), hi = *(uintptr_t *)(t->teb + TEB_StackBase);
     if (page < lo + 0x1000 || page >= limit || limit > hi) return 0;
+    auto below_guard = [&](region_node *n, region_node *g) {
+        return n && g && n->r.state == MEM_RESERVE && g->r.state == MEM_COMMIT && (g->r.prot & 0x100) && n->r.alloc_base == g->r.alloc_base;
+    };
+    bool maybe = true;   /* mem_lock only when there is something to commit */
+    if (vm_read([&] { maybe = below_guard(region_find((void *)page), region_find((void *)(limit - 1))); return true; }) && !maybe) return 0;
     int done = 0;
     mem_lock_enter();
     region_in_fault = true;
     region_node *n = region_find((void *)page), *g = region_find((void *)(limit - 1));
-    if (n && g && n->r.state == MEM_RESERVE && g->r.state == MEM_COMMIT && (g->r.prot & 0x100) && n->r.alloc_base == g->r.alloc_base
-        && mprotect((void *)page, limit - page, PROT_READ | PROT_WRITE) == 0) {
+    if (below_guard(n, g) && mprotect((void *)page, limit - page, PROT_READ | PROT_WRITE) == 0) {
         region_set((uint8_t *)page, limit - page, 0x04 /* PAGE_READWRITE */, MEM_COMMIT);
         done = stack_grow_locked(t, page, sp) == 2 ? 2 : 1;
     }
@@ -894,13 +926,16 @@ extern "C" void *tt_stack_zone_return(tt_thread *t, void **addr)
 /* Copy-on-write write fault on a MEM_MAPPED / MEM_IMAGE PAGE_WRITECOPY or PAGE_EXECUTE_WRITECOPY
  * page (mem_lock held, async-signal-safe): privatizes the single 4 KiB page via MAP_PRIVATE|MAP_ANONYMOUS
  * and transitions its Windows protection to PAGE_READWRITE / PAGE_EXECUTE_READWRITE with COW_DIRTY (flag 64). */
+static bool cow_candidate(const region &r)
+{
+    DWORD acc = r.prot & 0xFF;
+    return r.state == MEM_COMMIT && !(r.prot & 0x100) && (acc == 0x08 || acc == 0x80) && (r.type == 0x40000 /* MEM_MAPPED */ || r.type == MEM_IMAGE);
+}
 static bool cow_fault_locked(void *addr)
 {
     region_node *n = region_find(addr);
-    if (!n || n->r.state != MEM_COMMIT || (n->r.prot & 0x100)) return false;
+    if (!n || !cow_candidate(n->r)) return false;
     DWORD acc = n->r.prot & 0xFF;
-    if (acc != 0x08 && acc != 0x80) return false;
-    if (n->r.type != 0x40000 /* MEM_MAPPED */ && n->r.type != MEM_IMAGE) return false;
     uint8_t *page = (uint8_t *)((uintptr_t)addr & ~(uintptr_t)0xFFF);
     DWORD np = (n->r.prot & ~0xFFu) | (acc == 0x80 ? 0x40u : 0x04u);
     bool already_private = (n->r.type == MEM_IMAGE) ||
@@ -916,25 +951,42 @@ static bool cow_fault_locked(void *addr)
     region_set(page, 4096, np, 0, 64 /* COW_DIRTY */);
     return true;
 }
+/* (mem_lock or vm_read) the access is allowed by now: another thread took the guard off (its fault, VirtualProtect)
+ * between this fault and now */
+static bool fault_now_ok(void *addr, int write)
+{
+    region_node *n = region_find(addr);
+    DWORD acc = n && n->r.state == MEM_COMMIT && !(n->r.prot & 0x100) ? n->r.prot & 0xFF : 0x01;
+    bool ok = acc != 0x01 && (!write || acc == 0x04 || acc == 0x40);
+    if (!n) for (uintptr_t p : hguard_lifted) if (p && p == ((uintptr_t)addr & ~(uintptr_t)0xFFF)) ok = true;
+    return ok;
+}
 static bool rview_fault(void *addr, int write);
 extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write, uintptr_t sp)
 {
-    if ((__atomic_load_n(&vm_guards, __ATOMIC_RELAXED) || (write && __atomic_load_n(&vm_cow_armed, __ATOMIC_RELAXED)))
-        && __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) != pthread_self()) {
-        mem_lock_enter();
-        region_in_fault = true;
-        bool g = __atomic_load_n(&vm_guards, __ATOMIC_RELAXED) ? guard_consume_locked((uintptr_t)addr) : false;
-        int grown = g ? stack_grow_locked(t, (uintptr_t)addr, sp) : 0;
-        bool cow = (!g && write && __atomic_load_n(&vm_cow_armed, __ATOMIC_RELAXED)) ? cow_fault_locked(addr) : false;
-        region_in_fault = false;
-        bool now_ok = false;
-        if (!g && !cow) {   /* another thread took the guard off (its fault, VirtualProtect) between this fault and now */
+    bool guards = __atomic_load_n(&vm_guards, __ATOMIC_RELAXED), cow_on = write && __atomic_load_n(&vm_cow_armed, __ATOMIC_RELAXED);
+    if ((guards || cow_on) && __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) != pthread_self()) {
+        bool g = false, cow = false, now_ok = false;
+        int grown = 0;
+        /* mem_lock only for a page that changes (a guard to lift, a copy-on-write page): any other fault, the
+         * program's access violation, is answered without it */
+        bool quick = vm_read([&] {
             region_node *n = region_find(addr);
-            DWORD acc = n && n->r.state == MEM_COMMIT && !(n->r.prot & 0x100) ? n->r.prot & 0xFF : 0x01;
-            now_ok = acc != 0x01 && (!write || acc == 0x04 || acc == 0x40);
-            if (!n) for (uintptr_t p : hguard_lifted) if (p && p == ((uintptr_t)addr & ~(uintptr_t)0xFFF)) now_ok = true;
+            if (n ? (guards && n->r.state == MEM_COMMIT && (n->r.prot & 0x100)) || (cow_on && cow_candidate(n->r))
+                  : guards && hguard_find((uintptr_t)addr) >= 0) return false;
+            now_ok = fault_now_ok(addr, write);
+            return true;
+        });
+        if (!quick) {
+            mem_lock_enter();
+            region_in_fault = true;
+            g = guards ? guard_consume_locked((uintptr_t)addr) : false;
+            grown = g ? stack_grow_locked(t, (uintptr_t)addr, sp) : 0;
+            cow = !g && cow_on ? cow_fault_locked(addr) : false;
+            region_in_fault = false;
+            now_ok = !g && !cow && fault_now_ok(addr, write);
+            mem_lock_leave();
         }
-        mem_lock_leave();
         if (cow || grown == 1) return 3;
         if (g) return grown == 2 ? 4 : 1;
         if (now_ok) {   /* the access is retried; not forever, should the pages not be what the table says */
@@ -959,10 +1011,9 @@ extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write, uintptr_t sp)
 extern "C" int tt_vm_program_prot(const void *addr)
 {
     if (__atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self()) return -1;
-    mem_lock_enter();
-    region_node *n = region_find(addr);
-    int prot = n && n->r.state == MEM_COMMIT ? (int)n->r.prot : n ? 0x01 : -1;
-    mem_lock_leave();
+    int prot = -1;
+    auto look = [&] { region_node *n = region_find(addr); prot = n && n->r.state == MEM_COMMIT ? (int)n->r.prot : n ? 0x01 : -1; return true; };
+    if (!vm_read(look)) { mem_lock_enter(); look(); mem_lock_leave(); }
     return prot;
 }
 
@@ -1223,8 +1274,15 @@ void tt_memory_section_shared(void *sec)
 static bool rview_fault(void *addr, int write)
 {
     if (!__atomic_load_n(&nrviews, __ATOMIC_ACQUIRE) || __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) == pthread_self()) return false;
-    mem_lock_enter();
     uint8_t *pg = (uint8_t *)((uintptr_t)addr & ~(uintptr_t)0xFFF);
+    /* mem_lock only for a reserved page (a pick-up) or one that allows the access by now: anything else is no */
+    bool no = false;
+    if (vm_read([&] {
+            region_node *n = region_find(pg);
+            DWORD acc = n && n->r.state == MEM_COMMIT && !(n->r.prot & 0x100) ? n->r.prot & 0xFF : 0x01;
+            no = !n || (n->r.state != MEM_RESERVE && (acc == 0x01 || (write && acc != 0x04 && acc != 0x08 && acc != 0x40 && acc != 0x80)));
+            return true; }) && no) return false;
+    mem_lock_enter();
     int k = rview_find(pg);
     region_node *n = k >= 0 ? region_find(pg) : NULL;
     if (n && n->r.state == MEM_RESERVE) {
@@ -2403,6 +2461,10 @@ NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
     if (!size || beyond_limit(addr, size) || (uintptr_t)addr + size < (uintptr_t)addr || (uintptr_t)addr + size > ~(uintptr_t)0 - 0xFFFul)
         return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
     tt_lazy_export_dir(addr, size);   /* a builtin's export directory not built yet: its real contents first */
+    /* lpflOldProtect is probed before anything changes and written after mem_lock is dropped (bug: written under
+     * it, an invalid or guard-page pointer was a fatal fault in the runtime; Windows: ERROR_NOACCESS) */
+    NTSTATUS old_st = 0;
+    if (old && !tt_probe_write_range(old, sizeof *old, &old_st)) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION (a guard page too) */
     uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
     size_t len = (((uintptr_t)addr + size + 0xFFF) & ~0xFFFul) - (uintptr_t)a;
     mem_lock_enter();
@@ -2487,7 +2549,7 @@ NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
             hnoacc_add_locked(lo_a, hi_a);
         }
         mem_lock_leave();
-        if (old) *old = cur;
+        if (!tt_probe_write_val(old, cur, &old_st)) return (NTSTATUS)0xC0000005;
         TT_TRACE("VirtualProtect(%p, %#zx) on host memory: %#x -> %#x%s\n", addr, size, cur, np, guard ? " guard" : "");
         return 0;
     }
@@ -2514,7 +2576,7 @@ NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
         mem_lock_leave();
         return (NTSTATUS)0xC000004E;   /* STATUS_SECTION_PROTECTION: exceeds view's maximum protection */
     }
-    if (old) *old = n->r.prot;
+    DWORD old_prot = n->r.prot;   /* (written to the caller's pointer once mem_lock is dropped) */
     if (tt_debug && n->r.prot != 0x04 && n->r.prot != 0x08)
         TT_TRACE("VirtualProtect(%p, %#zx, %#x): old %#x from region %p+%#zx state %#x type %#x\n", addr, size, prot, n->r.prot, n->r.base, n->r.size, n->r.state, n->r.type);
     /* under the lock: apply per sub-region so spanning COW-dirty + clean pages uses each slice's own flags */
@@ -2567,6 +2629,7 @@ NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
     }
     region_ensure_slack_locked();
     mem_lock_leave();
+    if (!tt_probe_write_val(old, old_prot, &old_st)) return (NTSTATUS)0xC0000005;
     return 0;
 }
 DWORD tt_protect_nt_to_win(NTSTATUS st)
@@ -2946,45 +3009,59 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
     if (len < sizeof *mbi) { *err = (24 /* ERROR_BAD_LENGTH: STATUS_INFO_LENGTH_MISMATCH (bug: ERROR_INSUFFICIENT_BUFFER) */); return 0; }
     memset(mbi, 0, sizeof *mbi);
     tt_lazy_export_dir(addr, 1);   /* not "no access" for a builtin's export directory that was never read */
-    mem_lock_enter();
-    region_node *n = region_find(addr);
-    n = rview_sync_at(addr, n);   /* pages of a SEC_RESERVE view that another view committed since: committed here too */
-    if (n) {
-        /* Windows: from the page asked about to the end of the run of pages with the same attributes in this
-         * allocation. Bug: the table's entry was reported: its start as BaseAddress, and one piece of a run
-         * that VirtualProtect or a guard fault had split. */
-        region *r = &n->r;
-        uint8_t *page = (uint8_t *)((uintptr_t)addr & ~(uintptr_t)0xFFF), *end = r->base + r->size;
-        if (r->flags & 16) {   /* freed range whose re-reservation failed (poisoned tombstone): free to the program */
-            mem_lock_leave();
-            mbi->BaseAddress = page; mbi->RegionSize = (SIZE_T)(end - page); mbi->State = MEM_FREE; mbi->Protect = 0x01;
-            return sizeof *mbi;
-        }
-        for (region_node *k = region_next(n); k && k->r.base == end && k->r.alloc_base == r->alloc_base && k->r.state == r->state &&
-                            k->r.type == r->type && (r->state != MEM_COMMIT || k->r.prot == r->prot); k = region_next(k)) end = k->r.base + k->r.size;
-        mbi->BaseAddress = page; mbi->AllocationBase = r->alloc_base; mbi->AllocationProtect = r->alloc_prot;
-        mbi->RegionSize = (SIZE_T)(end - page); mbi->State = r->state; mbi->Protect = r->state == MEM_COMMIT ? r->prot : 0; mbi->Type = r->type;
-        mem_lock_leave();
-        query_from_page(addr, mbi);
-        return sizeof *mbi;
-    }
-    /* inside a pool and no region: free, up to the next region or the pool's end (coalesced with any adjacent
-     * MEM_FREE span across the pool boundary). */
-    if (int pi = vm_npool ? vm_pool_of((uintptr_t)addr, (uintptr_t)addr + 1) : -1; pi >= 0) {
-        uintptr_t a = (uintptr_t)addr & ~(uintptr_t)0xFFF, e = vm_pool[pi].hi;
-        uintptr_t top = tt_max_app_address() + 1;
-        if (e > top) e = top;
-        bool hit_reg = false;
-        if (region_node *ub = region_upper_bound(a); ub && (uintptr_t)ub->r.base < e) { e = (uintptr_t)ub->r.base; hit_reg = true; }
-        mem_lock_leave();
-        if (!hit_reg && e < top) e = extend_free_end(e, top);
-        mbi->BaseAddress = (void *)a; mbi->RegionSize = e - a; mbi->State = MEM_FREE; mbi->Protect = 0x01;
-        return sizeof *mbi;
-    }
     uintptr_t page = (uintptr_t)addr & ~(uintptr_t)0xFFF;
-    uintptr_t next_reg = ~(uintptr_t)0;
-    if (region_node *ub = region_upper_bound(page)) next_reg = (uintptr_t)ub->r.base;
-    mem_lock_leave();
+    /* the table's answer, without mem_lock unless a reserve view must catch up: 1 a region, 2 a freed tombstone,
+     * 3 a pool's free range (pool_e: its end, hit_reg: a region ends it), 0 none (next_reg: the next region above) */
+    int kind = 0; uintptr_t next_reg = ~(uintptr_t)0, pool_e = 0; bool hit_reg = false;
+    auto look = [&](bool locked) -> bool {
+        memset(mbi, 0, sizeof *mbi);   /* (a retried vm_read may have filled it) */
+        region_node *n = region_find(addr);
+        if (n && !locked && n->r.type == 0x40000 /* MEM_MAPPED */ && __atomic_load_n(&nrviews, __ATOMIC_ACQUIRE)) return false;
+        if (locked) n = rview_sync_at(addr, n);   /* pages of a SEC_RESERVE view that another view committed since: committed here too */
+        if (n) {
+            /* Windows: from the page asked about to the end of the run of pages with the same attributes in this
+             * allocation. Bug: the table's entry was reported: its start as BaseAddress, and one piece of a run
+             * that VirtualProtect or a guard fault had split. */
+            region r = n->r;
+            uint8_t *end = r.base + r.size;
+            mbi->BaseAddress = (void *)page;
+            if (r.flags & 16) {   /* freed range whose re-reservation failed (poisoned tombstone): free to the program */
+                mbi->RegionSize = (SIZE_T)(end - (uint8_t *)page); mbi->State = MEM_FREE; mbi->Protect = 0x01;
+                kind = 2;
+                return true;
+            }
+            int steps = 0;   /* (bounded for a racing vm_read; a run this long is reported in parts) */
+            for (region_node *k = region_next(n); k && ++steps < 4096 && k->r.base == end && k->r.alloc_base == r.alloc_base && k->r.state == r.state &&
+                                k->r.type == r.type && (r.state != MEM_COMMIT || k->r.prot == r.prot); k = region_next(k)) end = k->r.base + k->r.size;
+            mbi->AllocationBase = r.alloc_base; mbi->AllocationProtect = r.alloc_prot;
+            mbi->RegionSize = (SIZE_T)(end - (uint8_t *)page); mbi->State = r.state; mbi->Protect = r.state == MEM_COMMIT ? r.prot : 0; mbi->Type = r.type;
+            kind = 1;
+            return true;
+        }
+        /* inside a pool and no region: free, up to the next region or the pool's end (coalesced with any adjacent
+         * MEM_FREE span across the pool boundary). */
+        hit_reg = false; next_reg = ~(uintptr_t)0;
+        if (int pi = vm_npool ? vm_pool_of((uintptr_t)addr, (uintptr_t)addr + 1) : -1; pi >= 0) {
+            uintptr_t top = tt_max_app_address() + 1;
+            pool_e = vm_pool[pi].hi;
+            if (pool_e > top) pool_e = top;
+            if (region_node *ub = region_upper_bound(page); ub && (uintptr_t)ub->r.base < pool_e) { pool_e = (uintptr_t)ub->r.base; hit_reg = true; }
+            kind = 3;
+            return true;
+        }
+        if (region_node *ub = region_upper_bound(page)) next_reg = (uintptr_t)ub->r.base;
+        kind = 0;
+        return true;
+    };
+    if (!vm_read([&] { return look(false); })) { mem_lock_enter(); look(true); mem_lock_leave(); }
+    if (kind == 1) query_from_page(addr, mbi);
+    if (kind == 1 || kind == 2) return sizeof *mbi;
+    if (kind == 3) {
+        uintptr_t top = tt_max_app_address() + 1;
+        if (!hit_reg && pool_e < top) pool_e = extend_free_end(pool_e, top);
+        mbi->BaseAddress = (void *)page; mbi->RegionSize = pool_e - page; mbi->State = MEM_FREE; mbi->Protect = 0x01;
+        return sizeof *mbi;
+    }
     /* Bug: addresses beyond user space were answered from the host's mappings (the reservation that keeps a
      * 32-bit program below 2 GiB showed as committed memory); Windows fails with ERROR_INVALID_PARAMETER, which
      * is how programs that walk their address space with VirtualQuery find its end. */
@@ -3015,19 +3092,24 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
     if (mbi->State != MEM_FREE && (__atomic_load_n(&vm_guards, __ATOMIC_RELAXED) || __atomic_load_n(&vm_host_noacc, __ATOMIC_ACQUIRE))) {
         /* PAGE_GUARD or guest-applied PAGE_NOACCESS on host memory (heap block, stack): committed with
          * its tracked protection to the end of the range. */
-        mem_lock_enter();
-        uintptr_t b = (uintptr_t)mbi->BaseAddress, e = b + mbi->RegionSize;
-        if (int k = hguard_find(b); k >= 0) {
-            if (hguard[k].hi < e) e = hguard[k].hi;
-            mbi->State = MEM_COMMIT; mbi->Protect = hguard[k].prot | 0x100; mbi->RegionSize = e - b;
-        } else if (int na = hnoacc_find(b); na >= 0) {
-            if (hnoacc[na].hi < e) e = hnoacc[na].hi;
-            mbi->State = MEM_COMMIT; mbi->Protect = 0x01; mbi->RegionSize = e - b;
-        } else {
-            for (int j = 0; j < nhguard; j++) if (hguard[j].lo > b && hguard[j].lo < e) { e = hguard[j].lo; mbi->RegionSize = e - b; }
-            for (int j = 0; j < nhnoacc; j++) if (hnoacc[j].lo > b && hnoacc[j].lo < e) { e = hnoacc[j].lo; mbi->RegionSize = e - b; }
-        }
-        mem_lock_leave();
+        const uintptr_t b = (uintptr_t)mbi->BaseAddress, e0 = b + mbi->RegionSize;
+        uintptr_t e; DWORD state, prot;
+        auto look_host = [&] {
+            e = e0; state = mbi->State; prot = mbi->Protect;
+            if (int k = hguard_find(b); k >= 0) {
+                if (hguard[k].hi < e) e = hguard[k].hi;
+                state = MEM_COMMIT; prot = hguard[k].prot | 0x100;
+            } else if (int na = hnoacc_find(b); na >= 0) {
+                if (hnoacc[na].hi < e) e = hnoacc[na].hi;
+                state = MEM_COMMIT; prot = 0x01;
+            } else {
+                for (int j = 0; j < nhguard && j < 128; j++) if (hguard[j].lo > b && hguard[j].lo < e) e = hguard[j].lo;
+                for (int j = 0; j < nhnoacc && j < 256; j++) if (hnoacc[j].lo > b && hnoacc[j].lo < e) e = hnoacc[j].lo;
+            }
+            return true;
+        };
+        if (!vm_read(look_host)) { mem_lock_enter(); look_host(); mem_lock_leave(); }
+        mbi->State = state; mbi->Protect = prot; mbi->RegionSize = e - b;
     }
     return sizeof *mbi;
 }

@@ -333,6 +333,7 @@ void tt_ws2::wait_reactor_finishing() { wait_finishing(); }
 static void *reactor(void *)
 {
     on_reactor_thread = true;
+    pthread_setname_np(pthread_self(), "tt-sockets");   /* (scheduler rules such as ananicy's can find it, as tt-io_uring) */
     epoll_event evs[64];
     std::vector<done_op> done;
     std::vector<afd_poll *> pdone;
@@ -884,7 +885,8 @@ static int send_epipe_errno(tt_sock *s, int fd, int e)
 static constexpr uint32_t EMU_OOB_STASH = 0x7FFF5555u;
 static void stash_oob_locked(tt_sock *s, int fd)
 {
-    if (s->type != SOCK_STREAM) return;
+    /* only on a socket that deals with urgent data at all: an extra poll per TCP receive otherwise */
+    if (s->type != SOCK_STREAM || (!__atomic_load_n(&s->oob_used, __ATOMIC_RELAXED) && !(s->mask & WS_FD_OOB))) return;
     for (auto &kv : s->emu) if (kv.first == EMU_OOB_STASH && kv.second) return;
     pollfd pf = { fd, POLLPRI, 0 };
     if (poll(&pf, 1, 0) <= 0 || !(pf.revents & POLLPRI)) return;
@@ -939,6 +941,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
             return 1;
         }
         if ((op->flags & MSG_OOB) && s->type == SOCK_STREAM) {
+            __atomic_store_n(&s->oob_used, true, __ATOMIC_RELAXED);
             ssize_t ob = take_oob_locked(s, op->iov_data(), op->iov_size(), (op->flags & MSG_PEEK) != 0);
             if (ob >= 0) {
                 reenable_locked(s, WS_FD_READ | WS_FD_OOB, !(op->flags & MSG_PEEK), false);
@@ -1524,6 +1527,7 @@ int tt_ws2::submit_recv_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             }
         } else {
             if ((flags & MSG_OOB) && s->type == SOCK_STREAM) {
+                __atomic_store_n(&s->oob_used, true, __ATOMIC_RELAXED);
                 ssize_t ob = take_oob_locked(s, iov_stk, n, (flags & MSG_PEEK) != 0);
                 if (ob >= 0) {
                     if (msg) msg->dwFlags = 0;

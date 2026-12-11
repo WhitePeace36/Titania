@@ -450,6 +450,37 @@ int main(int argc, char **argv)
     b.DestroySurfaceKHR(b.inst, s3, NULL);
     dv_done(&b);
     EXPECT(present(&a, c1, 5, 0.8f), "frames of the first device once the second is gone");
+    {   /* DestroyWindow under live swapchains (one on the content surface, one on a sibling): the next
+         * present and acquire are VK_ERROR_SURFACE_LOST_KHR, the process lives (was a protocol error, exit 1) */
+        HWND dead = make_window(L"vkwsi dead", 800);
+        VkSurfaceKHR sd1 = make_surface(&a, dead), sd2 = make_surface(&a, dead);
+        VkSwapchainKHR cd1 = VK_NULL_HANDLE, cd2 = VK_NULL_HANDLE;
+        VkResult r1 = make_chain(&a, sd1, VK_NULL_HANDLE, VK_PRESENT_MODE_FIFO_KHR, &cd1);
+        VkResult r2 = make_chain(&a, sd2, VK_NULL_HANDLE, VK_PRESENT_MODE_FIFO_KHR, &cd2);
+        EXPECT(r1 == VK_SUCCESS && r2 == VK_SUCCESS, "swapchains on the window to destroy: %d %d", r1, r2);
+        if (r1 == VK_SUCCESS && r2 == VK_SUCCESS) {
+            EXPECT(present(&a, cd1, 2, 0.1f) && present(&a, cd2, 2, 0.2f), "frames before DestroyWindow");
+            uint32_t idx = 0;
+            VkResult ra = a.AcquireNextImageKHR(a.dev, cd1, 2000000000ull, VK_NULL_HANDLE, a.fence, &idx);
+            EXPECT(ra == VK_SUCCESS || ra == VK_SUBOPTIMAL_KHR, "acquire before DestroyWindow: %d", ra);
+            if (ra >= 0) { a.WaitForFences(a.dev, 1, &a.fence, VK_TRUE, 2000000000ull); a.ResetFences(a.dev, 1, &a.fence); }
+            EXPECT(DestroyWindow(dead), "DestroyWindow under live swapchains");
+            for (int i = 0; i < 10; i++) { pump(); Sleep(10); }
+            VkResult res = VK_SUCCESS;
+            VkPresentInfoKHR pi = { VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, NULL, 0, NULL, 1, &cd1, &idx, &res };
+            VkResult rp = ra >= 0 ? a.QueuePresentKHR(a.q, &pi) : VK_ERROR_SURFACE_LOST_KHR;
+            EXPECT(rp == VK_ERROR_SURFACE_LOST_KHR && (ra < 0 || res == VK_ERROR_SURFACE_LOST_KHR), "present after DestroyWindow: %d (pResults %d)", rp, res);
+            uint32_t idx2;
+            ra = a.AcquireNextImageKHR(a.dev, cd2, 0, VK_NULL_HANDLE, a.fence, &idx2);
+            EXPECT(ra == VK_ERROR_SURFACE_LOST_KHR, "acquire on the sibling after DestroyWindow: %d", ra);
+            printf("DestroyWindow under live swapchains: present %d, acquire %d\n", rp, ra);
+        }
+        if (cd1) a.DestroySwapchainKHR(a.dev, cd1, NULL);
+        if (cd2) a.DestroySwapchainKHR(a.dev, cd2, NULL);
+        a.DestroySurfaceKHR(a.inst, sd1, NULL); a.DestroySurfaceKHR(a.inst, sd2, NULL);
+        for (int i = 0; i < 10; i++) { pump(); Sleep(10); }
+        EXPECT(present(&a, c1, 3, 0.8f), "frames on another window after the destroyed one's swapchains went");
+    }
     a.DestroySwapchainKHR(a.dev, c1, NULL);
     a.DestroySurfaceKHR(a.inst, s1, NULL); a.DestroySurfaceKHR(a.inst, s2, NULL); a.DestroySurfaceKHR(a.inst, so, NULL);
     dv_done(&a);

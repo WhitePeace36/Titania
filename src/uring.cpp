@@ -36,6 +36,7 @@
 #include <sys/uio.h>
 #include <unistd.h>
 #include <deque>
+#include <unordered_map>
 #include <vector>
 
 typedef struct { ULONG_PTR Internal, InternalHigh; union { struct { DWORD Offset, OffsetHigh; }; void *Pointer; }; HANDLE hEvent; } OVERLAPPED_;
@@ -74,19 +75,16 @@ bool short_hook;           /* TITANIA_IO_URING=short + TITANIA_TEST_HOOKS=1: 64 
 bool wfail_hook;           /* TITANIA_IO_URING=wfail + TITANIA_TEST_HOOKS=1: a write stops halfway, its rest fails with ENOSPC */
 uint64_t page_size = 4096;
 pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;   /* submissions, setup, the pending list */
-std::vector<op *> pending;
+std::unordered_map<uint64_t, op *> pending;   /* by op id: each completion finds its op in O(1) (bug: a linear scan under
+                                                 `lock` per completion, O(n^2) with thousands of streaming reads in flight) */
 uint64_t next_op_id;
 
 uint64_t alloc_op_id_locked(void) { if (!++next_op_id) ++next_op_id; return next_op_id; }
-void erase_pending_locked(op *x)
-{
-    for (size_t i = 0; i < pending.size(); i++)
-        if (pending[i] == x) { pending[i] = pending.back(); pending.pop_back(); break; }
-}
+void erase_pending_locked(op *x) { pending.erase(x->id); }
 op *find_pending_locked(uint64_t id)
 {
-    for (op *x : pending) if (x->id == id) return x;
-    return nullptr;
+    auto it = pending.find(id);
+    return it != pending.end() ? it->second : nullptr;
 }
 void drain_cqes(std::deque<io_uring_cqe> &out)
 {
@@ -234,7 +232,10 @@ void finish(op *x, DWORD status, DWORD bytes)
     if (x->apc && x->thread) {   /* ReadFileEx/WriteFileEx: the OVERLAPPED and an APC; hEvent belongs to the program */
         tt_ov_store(x->ov, status, bytes);
         tt_ov_wake_if_needed(x->ov);
+        /* a thread that ended runs no APC (and a terminated one may have left its APC lock held) */
+        if (__atomic_load_n(&x->thread->finished, __ATOMIC_ACQUIRE)) return;
         apc_data *a = (apc_data *)malloc(sizeof *a);
+        if (!a) return;   /* (the OVERLAPPED has the result) */
         a->fn = x->apc; a->err = status == ST_END_OF_FILE ? 38 /* ERROR_HANDLE_EOF */ : status ? status_to_error(status) : 0; a->bytes = bytes; a->ov = x->ov;
         tt_queue_apc(x->thread, apc_thunk, (ULONG_PTR)a);
     } else tt_overlapped_complete(x->o, x->ov, status, bytes, false);
@@ -411,7 +412,7 @@ int tt_uring_file_io(HANDLE h, tt_object *o, void *ovp, void *buf, DWORD n, bool
     {
         tt::ScopedLock l(lock);
         x->id = alloc_op_id_locked();
-        pending.push_back(x);
+        pending.emplace(x->id, x);
         sr = submit_locked(write ? IORING_OP_WRITE : IORING_OP_READ, fd, (uint64_t)(uintptr_t)((char *)buf + got),
                            part(n - got), off + got, x->id, 0, x);
         if (sr != SUBMIT_OK) erase_pending_locked(x);
@@ -454,7 +455,7 @@ bool tt_uring_poll(HANDLE h, tt_object *o, void *ovp, int fd, short events, comp
     {
         tt::ScopedLock l(lock);
         x->id = alloc_op_id_locked();
-        pending.push_back(x);
+        pending.emplace(x->id, x);
         sr = submit_locked(IORING_OP_POLL_ADD, fd, 0, 0, 0, x->id, (unsigned)events, x);
         if (sr != SUBMIT_OK) erase_pending_locked(x);
     }
@@ -482,8 +483,8 @@ bool tt_uring_cancel(HANDLE h, tt_object *o, void *ov, tt_thread *only)
     if (__atomic_load_n(&state, __ATOMIC_ACQUIRE) <= 0) return false;
     std::vector<uint64_t> ids;
     tt::ScopedLock l(lock);
-    for (op *x : pending)
-        if (x->o == o && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)) {
+    for (auto &kv : pending)
+        if (op *x = kv.second; x->o == o && (!ov || x->ov == ov) && (!only || x->issuer == only->serial) && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&x->cancelled, true, __ATOMIC_RELEASE);   /* a second CancelIoEx of it finds nothing (ERROR_NOT_FOUND), as on Windows */
             ids.push_back(x->id);
         }

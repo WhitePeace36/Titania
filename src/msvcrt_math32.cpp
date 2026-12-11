@@ -26,6 +26,13 @@ extern "C" {
     "andl $-16, %esp\n\tsubl $16, %esp\n\t"
 #define MATH_HELPER_END(name) \
     "leave\n\t.cfi_def_cfa %esp, 4\n\tret\n\t.cfi_endproc\n.size " #name ",.-" #name "\n"
+/* libm through local cdecl wrappers: a direct `call acos` from asm is a text relocation against libm in the
+ * position-independent binary (27 of them made build32/titania TEXTREL: refused by SELinux execmod, PaX and
+ * -z text hosts); the compiler calls libm from the wrappers through the PLT */
+#define M_UNARY(fn) static __attribute__((used, noinline)) double tt_m_##fn(double x) { return fn(x); }
+#define M_BINARY(fn) static __attribute__((used, noinline)) double tt_m_##fn(double x, double y) { return fn(x, y); }
+M_UNARY(acos) M_UNARY(asin) M_UNARY(atan) M_UNARY(cos) M_UNARY(cosh) M_UNARY(exp) M_UNARY(log) M_UNARY(log10)
+M_UNARY(sin) M_UNARY(sinh) M_UNARY(sqrt) M_UNARY(tan) M_UNARY(tanh) M_BINARY(atan2) M_BINARY(fmod) M_BINARY(pow)
 /* x87: pop the operands into a cdecl frame, call libm, the result is already in ST(0) */
 #define CI_UNARY(name, fn) \
     void name(void); \
@@ -33,10 +40,10 @@ extern "C" {
 #define CI_BINARY(name, fn) \
     void name(void); \
     __asm__(MATH_HELPER_BEGIN(name) "fstpl 8(%esp)\n\tfstpl (%esp)\n\tcall " #fn "\n\t" MATH_HELPER_END(name));
-CI_UNARY(tt__CIacos, acos) CI_UNARY(tt__CIasin, asin) CI_UNARY(tt__CIatan, atan) CI_UNARY(tt__CIcos, cos) CI_UNARY(tt__CIcosh, cosh)
-CI_UNARY(tt__CIexp, exp) CI_UNARY(tt__CIlog, log) CI_UNARY(tt__CIlog10, log10) CI_UNARY(tt__CIsin, sin) CI_UNARY(tt__CIsinh, sinh)
-CI_UNARY(tt__CIsqrt, sqrt) CI_UNARY(tt__CItan, tan) CI_UNARY(tt__CItanh, tanh)
-CI_BINARY(tt__CIatan2, atan2) CI_BINARY(tt__CIfmod, fmod) CI_BINARY(tt__CIpow, pow)
+CI_UNARY(tt__CIacos, tt_m_acos) CI_UNARY(tt__CIasin, tt_m_asin) CI_UNARY(tt__CIatan, tt_m_atan) CI_UNARY(tt__CIcos, tt_m_cos)
+CI_UNARY(tt__CIcosh, tt_m_cosh) CI_UNARY(tt__CIexp, tt_m_exp) CI_UNARY(tt__CIlog, tt_m_log) CI_UNARY(tt__CIlog10, tt_m_log10)
+CI_UNARY(tt__CIsin, tt_m_sin) CI_UNARY(tt__CIsinh, tt_m_sinh) CI_UNARY(tt__CIsqrt, tt_m_sqrt) CI_UNARY(tt__CItan, tt_m_tan)
+CI_UNARY(tt__CItanh, tt_m_tanh) CI_BINARY(tt__CIatan2, tt_m_atan2) CI_BINARY(tt__CIfmod, tt_m_fmod) CI_BINARY(tt__CIpow, tt_m_pow)
 
 /* SSE2: XMM0 (and XMM1) in, XMM0 out; libm returns in ST(0) */
 #define SSE_UNARY(name, fn) \
@@ -46,10 +53,10 @@ CI_BINARY(tt__CIatan2, atan2) CI_BINARY(tt__CIfmod, fmod) CI_BINARY(tt__CIpow, p
     void name(void); \
     __asm__(MATH_HELPER_BEGIN(name) "movsd %xmm0, (%esp)\n\tmovsd %xmm1, 8(%esp)\n\tcall " #fn "\n\t" \
             "fstpl 8(%esp)\n\tmovsd 8(%esp), %xmm0\n\t" MATH_HELPER_END(name));
-SSE_UNARY(tt__libm_sse2_acos_precise, acos) SSE_UNARY(tt__libm_sse2_asin_precise, asin) SSE_UNARY(tt__libm_sse2_atan_precise, atan)
-SSE_UNARY(tt__libm_sse2_cos_precise, cos) SSE_UNARY(tt__libm_sse2_exp_precise, exp) SSE_UNARY(tt__libm_sse2_log_precise, log)
-SSE_UNARY(tt__libm_sse2_log10_precise, log10) SSE_UNARY(tt__libm_sse2_sin_precise, sin) SSE_UNARY(tt__libm_sse2_tan_precise, tan)
-SSE_BINARY(tt__libm_sse2_pow_precise, pow)
+SSE_UNARY(tt__libm_sse2_acos_precise, tt_m_acos) SSE_UNARY(tt__libm_sse2_asin_precise, tt_m_asin) SSE_UNARY(tt__libm_sse2_atan_precise, tt_m_atan)
+SSE_UNARY(tt__libm_sse2_cos_precise, tt_m_cos) SSE_UNARY(tt__libm_sse2_exp_precise, tt_m_exp) SSE_UNARY(tt__libm_sse2_log_precise, tt_m_log)
+SSE_UNARY(tt__libm_sse2_log10_precise, tt_m_log10) SSE_UNARY(tt__libm_sse2_sin_precise, tt_m_sin) SSE_UNARY(tt__libm_sse2_tan_precise, tt_m_tan)
+SSE_BINARY(tt__libm_sse2_pow_precise, tt_m_pow)
 void tt__libm_sse2_sqrt_precise(void);
 __asm__(".text\n.globl tt__libm_sse2_sqrt_precise\ntt__libm_sse2_sqrt_precise:\n\tsqrtsd %xmm0, %xmm0\n\tret\n");
 /* test hooks (TITANIA_TEST_HOOKS=1, tests/crt.c): the four helper shapes around a stand-in for libm that returns
@@ -78,8 +85,8 @@ void tt__ftol(void); void tt__ftol2_sse(void); void tt__ftol2_sse_excpt(void);
 __asm__(".pushsection .text.tt_fpconv,\"ax\",@progbits\n"
         ".globl tt_fpconv_begin\n.globl tt_fpconv_end\n.globl tt__ftol\n.globl tt__ftol2_sse\n.globl tt__ftol2_sse_excpt\n"
         ".p2align 4\ntt_fpconv_begin:\n"
-        "tt__ftol:\n\t"
-        "testb $1, tt_fpconv_sse3\n\tjz 1f\n\t"
+        "tt__ftol:\n\t"   /* (the flag PC-relative through EAX, which the result overwrites: no text relocation) */
+        "call 2f\n2:\n\tpopl %eax\n\ttestb $1, tt_fpconv_sse3-2b(%eax)\n\tjz 1f\n\t"
         "subl $12, %esp\n\tfisttpll (%esp)\n\tfwait\n\t"
         "movl (%esp), %eax\n\tmovl 4(%esp), %edx\n\taddl $12, %esp\n\tret\n"
         "1:\n\t"

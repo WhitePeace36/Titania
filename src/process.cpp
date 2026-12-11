@@ -2018,6 +2018,12 @@ static void run_in_other_runtime(char **argv, const char *exe)
 int main(int argc, char **argv)
 {
     argc = wine_cli_drop_loader(argc, argv);
+    /* host environment defaults, set before any thread runs (before glibc 2.40 a setenv of a new name could free the
+     * array another thread's getenv walks); the user's environment wins:
+     * - the resolver gives up on a silent server after 1 s, as Windows does, instead of glibc's 5 s per try
+     * - Mesa accepts "#extension" after code in a GLSL shader as Windows drivers do (Unigine Heaven/Valley) */
+    setenv("RES_OPTIONS", "timeout:1 attempts:3", 0);
+    setenv("allow_glsl_extension_directive_midshader", "true", 0);
     /* descriptors up to the hard limit, as Wine and Proton do: a Windows process has thousands of handles, and systemd's
      * soft limit of 1024 is far below that (host programs Titania starts inherit the raised limit) */
     if (struct rlimit rl; !getrlimit(RLIMIT_NOFILE, &rl) && rl.rlim_cur < rl.rlim_max) { rl.rlim_cur = rl.rlim_max; setrlimit(RLIMIT_NOFILE, &rl); }
@@ -2356,7 +2362,9 @@ int main(int argc, char **argv)
     pthread_join(th, NULL);
     if (main_stk) munmap(main_stk, main_ss + 0x1000u);
     if (tt_spawn_info) tt_spawn_claim_exit(tt_spawn_info, (uint32_t)exit_status);
-    return exit_status;
+    /* (the exe did not load) the process ends as ExitProcess ends it: proclist entry, broker socket and share locks
+     * cleaned up, never libc's exit, whose static destructors run under the still running broker and KUSER threads */
+    tt_exit_process(exit_status);
 }
 
 TT_EXPORTS("kernel32", process, TT_X(CreateThread))

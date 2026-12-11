@@ -292,8 +292,10 @@ void Engine::destroy(Voice *v, bool force)
 {
     EngineHold l(lock);
     if (v->dead) return;
-    if (!force && used_as_output(v)) { tt_log("xaudio2: DestroyVoice on a voice other voices still send to; ignored\n"); return; }
-    if (!force && v->kind == MASTER) for (Voice *o : voices) if (o != v) { tt_log("xaudio2: DestroyVoice on the mastering voice while other voices exist; ignored\n"); return; }
+    /* (traces only: a log line per misuse under the lock the mixer takes every period stalled the audio thread
+     * behind a full stderr pipe) */
+    if (!force && used_as_output(v)) { TT_TRACE("xaudio2: DestroyVoice on a voice other voices still send to; ignored\n"); return; }
+    if (!force && v->kind == MASTER) for (Voice *o : voices) if (o != v) { TT_TRACE("xaudio2: DestroyVoice on the mastering voice while other voices exist; ignored\n"); return; }
     for (size_t i = 0; i < voices.size(); i++) if (voices[i] == v) { voices.erase(voices.begin() + i); break; }
     for (Voice *o : voices)   /* forced: nobody sends to it any more */
         for (size_t i = 0; i < o->sends.size(); i++) if (o->sends[i].dst == v) { o->sends.erase(o->sends.begin() + i); i--; }

@@ -71,7 +71,7 @@ void tt_wl::buf_retire(struct tt_wl_buf *mb)
 }
 
 static void apply_alpha_modifier(struct tt_wl_window *ww);
-static int pick_free_gdi_locked(struct tt_wl_window *ww, int w, int h, bool want_alpha);
+static int pick_free_gdi_locked(struct tt_wl_window *ww, int w, int h, bool want_alpha, bool may_unlock = false);
 static void send_full_damage(struct wl_surface *s)
 {
     if (wl_surface_get_version(s) >= 4) wl_surface_damage_buffer(s, 0, 0, INT32_MAX, INT32_MAX);
@@ -167,6 +167,7 @@ void tt_wl::gdi_buf_free(tt_wl_window::gdi_buf *g)
     g->owner = owner;
 }
 static bool gdi_buf_create(tt_wl_window::gdi_buf *g, int w, int h, bool alpha);
+static bool gdi_buf_remake_locked(tt_wl_window::gdi_buf *g, int w, int h, bool alpha);
 /* commit a buffer holding a frame with its damage (NULL: all of it) */
 /* a frame as a layered window or a window with a region shows it: colour key and region outside become
  * transparent, the constant alpha is multiplied in when the compositor cannot do it (premultiplied ARGB,
@@ -424,8 +425,8 @@ static bool drain_pend_unlock(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g)
         int slot = (int)(g - ww->gdi);
         if (g->w != ww->pend_w || g->h != ww->pend_h || g->alpha != ww->pend_alpha) {
             if (ww->gdi_last == slot) ww->gdi_last = -1;
-            gdi_buf_free(g);
-            if (!gdi_buf_create(g, ww->pend_w, ww->pend_h, ww->pend_alpha)) break;
+            if (!gdi_buf_remake_locked(g, ww->pend_w, ww->pend_h, ww->pend_alpha)) break;
+            continue;   /* (the lock was dropped: the held frame is looked at again) */
         }
         if (!g->b) break;
         uint32_t *pend_px = ww->pend;
@@ -497,13 +498,43 @@ static void gdi_buf_release(void *d, struct wl_buffer *b)
     if (sent) flush();
 }
 static const struct wl_buffer_listener gdi_buf_listener = { gdi_buf_release };
+/* a GDI buffer's memory: a memfd, filled (no SIGBUS on a full tmpfs) and mapped; no lock needed. NULL: failed */
+static void *gdi_mem_create(size_t size, int *fd_out)
+{
+    int fd = memfd_create("titania-gdi", MFD_CLOEXEC);
+    if (fd < 0 || !tt_fd_fill(fd, size)) { if (fd >= 0) close(fd); return NULL; }
+    void *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (px == MAP_FAILED) { close(fd); return NULL; }
+    *fd_out = fd;
+    return px;
+}
+static bool gdi_buf_wrap(tt_wl_window::gdi_buf *g, int fd, void *px, int w, int h, bool alpha);
 static bool gdi_buf_create(tt_wl_window::gdi_buf *g, int w, int h, bool alpha)
 {
+    int fd = -1;
+    void *px = gdi_mem_create((size_t)w * h * 4, &fd);
+    return px && gdi_buf_wrap(g, fd, px, w, h, alpha);
+}
+/* (lock held, and held again on return) g remade at w x h with the lock dropped for the memfd, its fill (33 MB
+ * at 4K) and the mapping (bug: every input and configure event waited for them during a resize); g is
+ * `writing` meanwhile, so nothing takes or frees it. false: failed, or its window went meanwhile (retired). */
+static bool gdi_buf_remake_locked(tt_wl_window::gdi_buf *g, int w, int h, bool alpha)
+{
+    gdi_buf_free(g);
+    g->writing = true;
+    tt_wl_unlock();
     size_t size = (size_t)w * h * 4;
-    int fd = memfd_create("titania-gdi", MFD_CLOEXEC);
-    if (fd < 0 || !tt_fd_fill(fd, size)) { if (fd >= 0) close(fd); return false; }
-    void *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    if (px == MAP_FAILED) { close(fd); return false; }
+    int fd = -1;
+    void *px = gdi_mem_create(size, &fd);
+    tt_wl_lock();
+    g->writing = false;
+    if (px && g->retired) { munmap(px, size); close(fd); return false; }
+    return px && gdi_buf_wrap(g, fd, px, w, h, alpha);
+}
+/* (lock held) g's wl_buffer on the memory of gdi_mem_create; takes fd and px either way */
+static bool gdi_buf_wrap(tt_wl_window::gdi_buf *g, int fd, void *px, int w, int h, bool alpha)
+{
+    size_t size = (size_t)w * h * 4;
     struct wl_shm_pool *pool = wl_shm_create_pool(wl.shm, fd, (int32_t)size);
     g->b = pool ? wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, alpha ? WL_SHM_FORMAT_ARGB8888 : WL_SHM_FORMAT_XRGB8888) : NULL;
     if (pool) { wl_shm_pool_destroy(pool); wl_mark_flush(); }
@@ -703,7 +734,8 @@ void tt_wl_set_gdi_min_seq(struct tt_wl_window *ww, uint64_t seq)
     uint64_t cur = __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_RELAXED);
     while (seq > cur && !__atomic_compare_exchange_n(&ww->gdi_min_seq, &cur, seq, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
 }
-static int pick_free_gdi_locked(struct tt_wl_window *ww, int w, int h, bool want_alpha)
+/* may_unlock: a new buffer is made with the lock dropped (gdi_buf_remake_locked) */
+static int pick_free_gdi_locked(struct tt_wl_window *ww, int w, int h, bool want_alpha, bool may_unlock)
 {
     int pick = -1;
     /* Pass 0 avoids ww->gdi_last so attach_background() keeps a stable last frame while we write.
@@ -729,8 +761,8 @@ static int pick_free_gdi_locked(struct tt_wl_window *ww, int w, int h, bool want
             if (pass == 0 && i == ww->gdi_last) continue;
             if (ww->gdi[i].busy == 0 && !ww->gdi[i].writing && !ww->gdi[i].retired) {
                 if (i == ww->gdi_last) ww->gdi_last = -1;
-                gdi_buf_free(&ww->gdi[i]);
-                if (gdi_buf_create(&ww->gdi[i], w, h, want_alpha)) pick = i;
+                if (may_unlock ? gdi_buf_remake_locked(&ww->gdi[i], w, h, want_alpha)
+                               : (gdi_buf_free(&ww->gdi[i]), gdi_buf_create(&ww->gdi[i], w, h, want_alpha))) pick = i;
             }
         }
     return pick;
@@ -747,7 +779,13 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
         return;
     }
     bool want_alpha = ww->alpha;
-    int pick = pick_free_gdi_locked(ww, w, h, want_alpha);
+    int pick = pick_free_gdi_locked(ww, w, h, want_alpha, true);   /* (later checks run after it: it may drop the lock) */
+    if (!ww->surface && !ww->win) {   /* destroyed while the lock was dropped: the new buffer goes with it */
+        if (pick >= 0) gdi_buf_free(&ww->gdi[pick]);
+        tt_wl_unlock();
+        if (pick >= 0) flush();
+        return;
+    }
     compose_snap cs;
     snap_compose_locked(ww, cs);
     uint64_t expected_seq = (ww->pend && ww->pend_seq > ww->gdi_committed_seq) ? ww->pend_seq + 1 : ww->gdi_committed_seq + 1;

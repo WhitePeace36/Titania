@@ -72,6 +72,10 @@ CXXFLAGS += -std=gnu++20 -fno-exceptions -fno-rtti $(COMMON) $(SANFLAGS)
 # generated stubs (gen/gen_hostlibs.py, src/hostlibs.cpp): no libstdc++ in the process's global symbol scope, as under
 # Wine (EOS Easy Anti-Cheat's module binds its call_once there, docs/ANTICHEAT.md)
 LDLIBS  += $(ARCHFLAGS) $(SANFLAGS) -static-libstdc++ -lpthread -lm -ldl $(shell $(PKGLIBS) --libs wayland-client xkbcommon libcrypto libssl freetype2 fontconfig pixman-1 libpng zlib)
+# no text relocations (hosts with SELinux execmod denied or PaX refuse them; build32 had 27, src/msvcrt_math32.cpp), and
+# DT_RELR packed relative relocations where the linker has them (binutils >= 2.38: ~70% of ld.so's start-up work)
+LD_RELR := $(shell printf 'int main(void){return 0;}' | $(CC) $(ARCHFLAGS) -x c - -o /dev/null -Wl,-z,pack-relative-relocs -Wl,--fatal-warnings 2>/dev/null && echo -Wl,-z,pack-relative-relocs)
+LDLIBS  += -Wl,-z,text $(LD_RELR)
 HOSTLIB_FILES = $(addprefix $(shell $(PKGLIBS) --variable=libdir icu-uc)/,libicuuc.so libicui18n.so) $(shell $(PKGLIBS) --variable=libdir libxml-2.0)/libxml2.so
 # PipeWire, the only audio backend (src/audio_pw.cpp): headers required, libpipewire is loaded with
 # dlopen (without it at run time audio uses the null endpoint)
