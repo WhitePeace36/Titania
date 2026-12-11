@@ -825,6 +825,7 @@ static inline int ndigit(char c)
 }
 static inline bool is_space(WCHAR c) { return tt_iswspace(c); }
 static inline bool is_space(char c) { return ndigit_space(c); }
+static inline bool ntdll_wspace(WCHAR c) { return c == ' ' || (c >= 0x09 && c <= 0x0d) || c == 0xa0; }
 static inline int digit_of(WCHAR c) { return wdigit(c); }
 static inline int digit_of(char c) { return ndigit(c); }
 struct wparse { uint64_t mag; bool neg, over; };
@@ -832,13 +833,14 @@ struct wparse { uint64_t mag; bool neg, over; };
  * "-0x" ends at '-'). NULL string or a base other than 0 and 2..36: the invalid-parameter handler and
  * EINVAL (bug: the narrow ones used glibc's strtoll: "-0x" ended after the 0, NULL crashed, and the
  * unsigned forms did not wrap negative overflow to 1) */
-template <class C> static wparse wparse_int(const C *s, C **end, int base)
+template <bool Ntdll = false, class C> static wparse wparse_int(const C *s, C **end, int base)
 {
     wparse r = { 0, false, false };
     if (end) *end = (C *)s;
     if (!s || base < 0 || base == 1 || base > 36) { tt_crt_invalid_parameter(); errno = EINVAL; return r; }
     const C *p = s;
-    while (is_space(rd_ch(p))) p++;
+    if constexpr (Ntdll && sizeof(C) == 2) { while (ntdll_wspace(rd_ch(p))) p++; }
+    else { while (is_space(rd_ch(p))) p++; }
     C sign = rd_ch(p);
     if (sign == '-') { r.neg = true; p++; } else if (sign == '+') p++;
     if ((base == 0 || base == 16) && digit_of(rd_ch(p)) == 0 && (rd_ch(p + 1) == 'x' || rd_ch(p + 1) == 'X')) { base = 16; p += 2; }
@@ -852,16 +854,16 @@ template <class C> static wparse wparse_int(const C *s, C **end, int base)
 }
 /* signed results clamp to the type's range; unsigned ones to its maximum, then the sign applies (msvcrt.dll:
  * wcstoul("-4294967296") is 1); ERANGE on overflow */
-template <class T, class C> static T wto_signed(const C *s, std::type_identity_t<C> **e, int b)
+template <class T, bool Ntdll = false, class C> static T wto_signed(const C *s, std::type_identity_t<C> **e, int b)
 {
-    wparse r = wparse_int(s, e, b);
+    wparse r = wparse_int<Ntdll>(s, e, b);
     uint64_t lim = r.neg ? (uint64_t)std::numeric_limits<T>::max() + 1 : (uint64_t)std::numeric_limits<T>::max();
     if (r.over || r.mag > lim) { errno = ERANGE; return r.neg ? std::numeric_limits<T>::min() : std::numeric_limits<T>::max(); }
     return r.neg ? (T)(0 - r.mag) : (T)r.mag;
 }
-template <class T, class C> static T wto_unsigned(const C *s, std::type_identity_t<C> **e, int b)
+template <class T, bool Ntdll = false, class C> static T wto_unsigned(const C *s, std::type_identity_t<C> **e, int b)
 {
-    wparse r = wparse_int(s, e, b);
+    wparse r = wparse_int<Ntdll>(s, e, b);
     T v = (T)r.mag;
     if (r.over || r.mag > std::numeric_limits<T>::max()) { errno = ERANGE; v = std::numeric_limits<T>::max(); }
     return r.neg ? (T)(0 - v) : v;
@@ -895,10 +897,11 @@ CDECL ULONG tt_crt::ucrt_wcstoul_l(const WCHAR *s, WCHAR **e, int b, void *) { r
 CDECL uint64_t tt_crt::ucrt_wcstoull_l(const WCHAR *s, WCHAR **e, int b, void *) { return ucrt_unsigned<uint64_t>(s, e, b); }
 /* msvcrt.dll's _wtoi/_wtol/_wtoi64 (and atoi/atol): no range check, the value wraps, errno is not touched;
  * the UCRT's (and the _l forms) clamp with ERANGE */
-template <class T> static T wto_wrap(const WCHAR *s)
+template <class T, bool Ntdll = false> static T wto_wrap(const WCHAR *s)
 {
     if (!s) { crt_einval(); return 0; }
-    while (tt_iswspace(rd16(s))) s++;
+    if constexpr (Ntdll) { while (ntdll_wspace(rd16(s))) s++; }
+    else { while (tt_iswspace(rd16(s))) s++; }
     WCHAR ch = rd16(s);
     bool neg = ch == '-';
     if (ch == '-' || ch == '+') s++;
@@ -909,6 +912,14 @@ template <class T> static T wto_wrap(const WCHAR *s)
 static CDECL int tt__wtoi(const WCHAR *s) { return wto_wrap<int32_t>(s); }
 static CDECL LONG tt__wtol(const WCHAR *s) { return wto_wrap<int32_t>(s); }
 static CDECL int64_t tt__wtoi64(const WCHAR *s) { return wto_wrap<int64_t>(s); }
+/* ntdll wide-integer parsers: same Unicode digits as msvcrt, but Latin-1 whitespace only (matching ntdll!iswspace) */
+static CDECL LONG ntdll_wcstol(const WCHAR *s, WCHAR **e, int b) { return wto_signed<int32_t, true>(s, e, b); }
+static CDECL ULONG ntdll_wcstoul(const WCHAR *s, WCHAR **e, int b) { return wto_unsigned<uint32_t, true>(s, e, b); }
+static CDECL int64_t ntdll__wcstoi64(const WCHAR *s, WCHAR **e, int b) { return wto_signed<int64_t, true>(s, e, b); }
+static CDECL uint64_t ntdll__wcstoui64(const WCHAR *s, WCHAR **e, int b) { return wto_unsigned<uint64_t, true>(s, e, b); }
+static CDECL int ntdll__wtoi(const WCHAR *s) { return wto_wrap<int32_t, true>(s); }
+static CDECL LONG ntdll__wtol(const WCHAR *s) { return wto_wrap<int32_t, true>(s); }
+static CDECL int64_t ntdll__wtoi64(const WCHAR *s) { return wto_wrap<int64_t, true>(s); }
 static CDECL int64_t tt__wtoi64_l(const WCHAR *s, void *l) { (void)l; return wto_wrap<int64_t>(s); }
 static CDECL int tt__wtoi_l(const WCHAR *s, void *l) { (void)l; return wto_signed<int32_t>(s, nullptr, 10); }
 static CDECL LONG tt__wtol_l(const WCHAR *s, void *l) { (void)l; return wto_signed<int32_t>(s, nullptr, 10); }
@@ -1317,3 +1328,7 @@ TT_EXPORTS("msvcrt", crt_conv_more_str, TT_X(_wcstoui64), { "wcstoull", (void *)
     TT_X(_wtoi64_l), TT_X(_wtoi_l), TT_X(_wtol_l), TT_X(_wtoll), TT_X(_wtoll_l), TT_X(_atoi_l), { "_atol_l", (void *)tt__atoi_l })
 TT_EXPORTS("ucrtbase", ucrt_str, { "strerror", (void *)ucrt_strerror }, { "strerror_s", (void *)ucrt_strerror_s },
     { "_strerror", (void *)ucrt__strerror }, { "wcstok", (void *)ucrt_wcstok })
+TT_EXPORTS("ntdll", ntdll_str_conv,
+    { "wcstol", (void *)ntdll_wcstol }, { "wcstoul", (void *)ntdll_wcstoul },
+    { "_wcstoi64", (void *)ntdll__wcstoi64 }, { "_wcstoui64", (void *)ntdll__wcstoui64 },
+    { "_wtoi", (void *)ntdll__wtoi }, { "_wtol", (void *)ntdll__wtol }, { "_wtoi64", (void *)ntdll__wtoi64 })

@@ -102,7 +102,8 @@ WINAPI DWORD tt_EnumDynamicTimeZoneInformation(DWORD index, DTZI *out)
 const char *const tt_tz_tzdata = tz_zones_tzdata;
 const tt_tz_zone *tt_tz_zones(size_t *n, uint64_t *hash)
 {
-    *n = sizeof tz_zones / sizeof *tz_zones; *hash = tz_zones_hash;
+    if (n) *n = sizeof tz_zones / sizeof *tz_zones;
+    if (hash) *hash = tz_zones_hash;
     return tz_zones;
 }
 bool tt_tz_registry_year(const WCHAR *key, int year, uint8_t tzi[44], WCHAR std_name[32], WCHAR dlt_name[32])

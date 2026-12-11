@@ -22,6 +22,7 @@
 #include "titania.h"
 #include "nt_internal.h"
 #include "nls.h"
+#include "timezones.h"
 #include <algorithm>
 #include <atomic>
 #include <map>
@@ -1439,14 +1440,51 @@ static WINAPI void tt_RtlTimeToElapsedTimeFields(const LONGLONG *time_in, TIME_F
     tf->Weekday = 0;
 }
 
+/* ntdll's view of the zone (DYNAMIC_TIME_ZONE_INFORMATION, 432 bytes): kernel32's data, but with the Std/Dlt names as
+ * the indirect MUI strings the Time Zones key holds ("@tzres.dll,-NNN"), as Windows' Rtl* return them */
+static NTSTATUS rtl_query_dtz(BYTE out[432])
+{
+    memset(out, 0, 432);
+    LOOKUP_API(gdtz, "kernel32", GetDynamicTimeZoneInformation, DWORD (WINAPI *)(void *));
+    if (!gdtz) return ST_NOT_IMPLEMENTED;
+    if (gdtz(out) == 0xFFFFFFFFu) return ST_UNSUCCESSFUL;
+    const WCHAR *key = (const WCHAR *)(out + 172);
+    size_t n = 0;
+    const tt_tz_zone *z = tt_tz_zones(&n, nullptr);
+    for (size_t i = 0; key[0] && i < n; i++) {
+        size_t k = 0;
+        while (k < 127 && key[k] && key[k] == (WCHAR)z[i].key[k]) k++;
+        if (key[k] != (WCHAR)z[i].key[k]) continue;
+        auto put = [&](size_t off, int which) {
+            char s[32];
+            int len = snprintf(s, sizeof s, "@tzres.dll,-%u", tt_tzres_id(i, which));
+            WCHAR *d = (WCHAR *)(out + off);
+            memset(d, 0, 64);
+            if (len > 0 && len < 32)
+                for (int c = 0; c <= len; c++) d[c] = (WCHAR)(unsigned char)s[c];
+        };
+        put(4, TT_TZRES_STD);    /* StandardName */
+        put(88, TT_TZRES_DLT);   /* DaylightName */
+        break;
+    }
+    return ST_SUCCESS;
+}
+
+NTSTATUS tt_rtl_query_tz_info(void *out, bool dynamic)
+{
+    BYTE tmp[432];
+    NTSTATUS st = rtl_query_dtz(tmp);
+    if (st) return st;
+    memcpy(out, tmp, dynamic ? 432 : 172);
+    return ST_SUCCESS;
+}
+
 static WINAPI NTSTATUS tt_RtlQueryTimeZoneInformation(void *tz)
 {
     NTSTATUS st = ST_SUCCESS;
     if (!tz) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(tz, 172, &st)) return st;
-    LOOKUP_API(gtz, "kernel32", GetTimeZoneInformation, DWORD (WINAPI *)(void *));
-    if (!gtz) return ST_NOT_IMPLEMENTED;
-    return (gtz(tz) == 0xFFFFFFFFu) ? ST_UNSUCCESSFUL : ST_SUCCESS;
+    return tt_rtl_query_tz_info(tz, false);
 }
 
 static WINAPI NTSTATUS tt_RtlQueryDynamicTimeZoneInformation(void *dtz)
@@ -1454,9 +1492,7 @@ static WINAPI NTSTATUS tt_RtlQueryDynamicTimeZoneInformation(void *dtz)
     NTSTATUS st = ST_SUCCESS;
     if (!dtz) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(dtz, 432, &st)) return st;
-    LOOKUP_API(gdtz, "kernel32", GetDynamicTimeZoneInformation, DWORD (WINAPI *)(void *));
-    if (!gdtz) return ST_NOT_IMPLEMENTED;
-    return (gdtz(dtz) == 0xFFFFFFFFu) ? ST_UNSUCCESSFUL : ST_SUCCESS;
+    return tt_rtl_query_tz_info(dtz, true);
 }
 
 static WINAPI NTSTATUS tt_RtlSetTimeZoneInformation(const void *tz)

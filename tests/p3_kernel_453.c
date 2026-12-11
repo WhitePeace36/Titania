@@ -269,9 +269,9 @@ int main(void)
         gdf_fn pGDF = (gdf_fn)GetProcAddress(k32, "GetDaylightFlag");
         CHECK(pA2P && pP2A && pSSTA && pSTZI && pS2L && pL2S && pGDF, "time/tz exports missing");
 
-        ULONGLONG out = 0, err = 99;
-        CHECK(pA2P(123456789ULL, &out, &err) == S_OK && out == 123456789ULL && err == 0, "Aux->Perf failed");
-        CHECK(pP2A(987654321ULL, &out, &err) == S_OK && out == 987654321ULL && err == 0, "Perf->Aux failed");
+        ULONGLONG out = 77, err = 99;
+        CHECK(pA2P(123456789ULL, &out, &err) == E_NOTIMPL && out == 77 && err == 99, "Aux->Perf should return E_NOTIMPL");
+        CHECK(pP2A(987654321ULL, &out, &err) == E_NOTIMPL && out == 77 && err == 99, "Perf->Aux should return E_NOTIMPL");
         CHECK(pSSTA(150000, FALSE), "SetSystemTimeAdjustment enable failed");
         DWORD g_adj = 0, g_inc = 0; BOOL g_dis = TRUE;
         CHECK(GetSystemTimeAdjustment(&g_adj, &g_inc, &g_dis) && g_adj == 150000 && g_dis == FALSE,

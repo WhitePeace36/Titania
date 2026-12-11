@@ -1713,7 +1713,17 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
     case 16: return sysinfo_handles(false, buf, len, ret);   /* SystemHandleInformation */
     case 64: return sysinfo_handles(true, buf, len, ret);    /* SystemExtendedHandleInformation */
     case 35: { if (!need(2)) return ST_INFO_LENGTH_MISMATCH; b[0] = 0; b[1] = 1; return ST_SUCCESS; }            /* SystemKernelDebuggerInformation: none */
+    case 44: {   /* SystemCurrentTimeZoneInformation (172 bytes) */
+        if (!need(172)) return ST_INFO_LENGTH_MISMATCH;
+        extern NTSTATUS tt_rtl_query_tz_info(void *out, bool dynamic);
+        return (NTSTATUS_)tt_rtl_query_tz_info(b, false);
+    }
     case 50: { if (!exact(sizeof(ULONG_PTR))) return ST_INFO_LENGTH_MISMATCH; *(ULONG_PTR *)b = TT_64 ? (ULONG_PTR)0xFFFF800000000000ull : (ULONG_PTR)0x80000000u; return ST_SUCCESS; }   /* SystemRangeStartInformation */
+    case 102: {  /* SystemDynamicTimeZoneInformation (432 bytes) */
+        if (!need(432)) return ST_INFO_LENGTH_MISMATCH;
+        extern NTSTATUS tt_rtl_query_tz_info(void *out, bool dynamic);
+        return (NTSTATUS_)tt_rtl_query_tz_info(b, true);
+    }
     case 103: {   /* SystemCodeIntegrityInformation: enabled; caller must initialize Length == 8 */
         if (!exact(8)) return ST_INFO_LENGTH_MISMATCH;
         ULONG in_len = 0;

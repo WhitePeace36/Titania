@@ -491,18 +491,16 @@ static WINAPI HRESULT tt_ConvertAuxiliaryCounterToPerformanceCounter(ULONGLONG a
 {
     if (!perf || !probe_write(perf, sizeof(*perf))) return (HRESULT)0x80070057; /* E_INVALIDARG */
     if (err && !probe_write(err, sizeof(*err))) return (HRESULT)0x80070057;
-    *perf = aux;
-    if (err) *err = 0;
-    return S_OK;
+    (void)aux;
+    return (HRESULT)0x80004001; /* E_NOTIMPL: matches NtConvertBetweenAuxiliaryCounterAndPerformanceCounter */
 }
 
 static WINAPI HRESULT tt_ConvertPerformanceCounterToAuxiliaryCounter(ULONGLONG perf, ULONGLONG *aux, ULONGLONG *err)
 {
     if (!aux || !probe_write(aux, sizeof(*aux))) return (HRESULT)0x80070057;
     if (err && !probe_write(err, sizeof(*err))) return (HRESULT)0x80070057;
-    *aux = perf;
-    if (err) *err = 0;
-    return S_OK;
+    (void)perf;
+    return (HRESULT)0x80004001; /* E_NOTIMPL: matches NtConvertBetweenAuxiliaryCounterAndPerformanceCounter */
 }
 
 static pthread_mutex_t g_time_adj_lock = PTHREAD_MUTEX_INITIALIZER;

@@ -3760,6 +3760,65 @@ static WINAPI DWORD tt_NetpMergeFtinfo(const void *local_dom, void *old_fti, voi
     return ERROR_NOT_SUPPORTED;
 }
 
+/* logoncli: AuthzrExt* are the authz remote-resource-manager client backends (ext-ms-win-authz-remote-l1-1-0); their
+ * signatures mirror the Authz* counterparts. No remote RM exists here: every call fails with ERROR_NOT_SUPPORTED. */
+struct LUID_ARG_ { DWORD LowPart; LONG HighPart; };
+static BOOL authzr_fail(HANDLE *out)
+{
+    if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
+}
+static WINAPI BOOL tt_AuthzrExtAccessCheck(DWORD flags, HANDLE ctx, void *request, HANDLE audit, void *sd, void **opt_sd,
+                                           DWORD opt_cnt, void *reply, HANDLE *results)
+{ (void)flags; (void)ctx; (void)request; (void)audit; (void)sd; (void)opt_sd; (void)opt_cnt; (void)reply; return authzr_fail(results); }
+static WINAPI BOOL tt_AuthzrExtFreeContext(HANDLE ctx) { (void)ctx; return authzr_fail(nullptr); }
+static WINAPI BOOL tt_AuthzrExtFreeResourceManager(HANDLE rm) { (void)rm; return authzr_fail(nullptr); }
+static WINAPI BOOL tt_AuthzrExtGetInformationFromContext(HANDLE ctx, DWORD cls, DWORD cb, DWORD *needed, void *buf)
+{
+    (void)ctx; (void)cls; (void)cb; (void)buf;
+    if (needed && tt_mem_writable(needed, sizeof(*needed))) *needed = 0;
+    return authzr_fail(nullptr);
+}
+static WINAPI BOOL tt_AuthzrExtInitializeCompoundContext(HANDLE user, HANDLE device, HANDLE *compound)
+{ (void)user; (void)device; return authzr_fail(compound); }
+static WINAPI BOOL tt_AuthzrExtInitializeContextFromSid(DWORD flags, void *sid, HANDLE rm, int64_t *expire, LUID_ARG_ id,
+                                                        void *dyn, HANDLE *ctx)
+{ (void)flags; (void)sid; (void)rm; (void)expire; (void)id; (void)dyn; return authzr_fail(ctx); }
+static WINAPI BOOL tt_AuthzrExtInitializeRemoteResourceManager(void *rpc_init, HANDLE *rm) { (void)rpc_init; return authzr_fail(rm); }
+static WINAPI BOOL tt_AuthzrExtModifyClaims(HANDLE ctx, int cls, void *ops, void *claims)
+{ (void)ctx; (void)cls; (void)ops; (void)claims; return authzr_fail(nullptr); }
+
+/* logoncli Netlogon internals: no domain secure channel exists (STATUS_NOT_SUPPORTED, out-params zeroed) */
+static WINAPI LONG tt_I_NetLogonGetCapabilities(LPCWSTR srv, LPCWSTR comp, void *auth, void *rauth, DWORD level, void *caps)
+{ (void)srv; (void)comp; (void)auth; (void)rauth; (void)level; (void)caps; return (LONG)0xC00000BBu; }
+static WINAPI LONG tt_I_NetlogonGetTrustRid(LPCWSTR srv, LPCWSTR dom, ULONG *rid)
+{
+    (void)srv; (void)dom;
+    if (rid && tt_mem_writable(rid, sizeof(*rid))) *rid = 0;
+    return (LONG)0xC00000BBu;
+}
+static WINAPI LONG tt_I_NetlogonComputeClientSignature(LPCWSTR dom, BYTE *msg, ULONG cb, BYTE *new_sig, BYTE *old_sig, void *a6)
+{ (void)dom; (void)msg; (void)cb; (void)new_sig; (void)old_sig; (void)a6; return (LONG)0xC00000BBu; }
+static WINAPI LONG tt_I_NetlogonComputeServerSignature(LPCWSTR dom, DWORD rid, BYTE *msg, ULONG cb, BYTE *new_sig, BYTE *old_sig)
+{ (void)dom; (void)rid; (void)msg; (void)cb; (void)new_sig; (void)old_sig; return (LONG)0xC00000BBu; }
+static WINAPI LONG tt_I_NetQuerySecureChannelDCInfo(LPCWSTR dom, DWORD flags, void **info)
+{
+    (void)dom; (void)flags;
+    if (info && tt_mem_writable(info, sizeof(*info))) *info = nullptr;
+    return (LONG)0xC00000BBu;
+}
+static WINAPI LONG tt_I_NetQueryLocatorNameMappings(LPCWSTR srv, void **mappings)
+{
+    (void)srv;
+    if (mappings && tt_mem_writable(mappings, sizeof(*mappings))) *mappings = nullptr;
+    return (LONG)0xC00000BBu;
+}
+static WINAPI LONG tt_I_NetRequestLocatorNameMappingsUpdate(LPCWSTR srv) { (void)srv; return (LONG)0xC00000BBu; }
+static WINAPI LONG tt_I_NetExtendMachinePasswordExpirationTimeout(LPCWSTR srv) { (void)srv; return (LONG)0xC00000BBu; }
+static WINAPI LONG tt_NlSetDsIsCloningPDC(BOOL cloning) { (void)cloning; return (LONG)0xC00000BBu; }
+static WINAPI DWORD tt_I_RpcExtInitializeExtensionPoint(void *a1, void *a2) { (void)a1; (void)a2; return ERROR_NOT_SUPPORTED; }
+
 } // anonymous namespace
 
 /* ============================================================================
@@ -4041,4 +4100,87 @@ TT_EXPORTS("netapi32", netapi32_ext_api,
     TT_X(NetRegisterDomainNameChangeNotification), TT_X(NetUnregisterDomainNameChangeNotification),
     TT_X(NetpAddTlnFtinfoEntry), TT_X(NetpAllocFtinfoEntry), TT_X(NetpCleanFtinfoContext),
     TT_X(NetpCopyFtinfoContext), TT_X(NetpInitFtinfoContext), TT_X(NetpMergeFtinfo)
+)
+
+TT_EXPORTS("logoncli", logoncli_ext_api,
+    TT_X(DsAddressToSiteNamesA),
+    TT_X(DsAddressToSiteNamesExA),
+    { "DsAddressToSiteNamesExW", (void *)tt_DsAddressToSiteNamesEx },
+    { "DsAddressToSiteNamesW", (void *)tt_DsAddressToSiteNames },
+    TT_X(DsDeregisterDnsHostRecordsA),
+    { "DsDeregisterDnsHostRecordsW", (void *)tt_DsDeregisterDnsHostRecords },
+    { "DsGetDcCloseW", (void *)tt_DsGetDcClose },
+    TT_X(DsGetDcNameWithAccountA),
+    TT_X(DsGetDcNameWithAccountW),
+    TT_X(DsGetDcNextA),
+    { "DsGetDcNextW", (void *)tt_DsGetDcNext },
+    TT_X(DsGetDcSiteCoverageA),
+    { "DsGetDcSiteCoverageW", (void *)tt_DsGetDcSiteCoverage },
+    TT_X(DsGetForestTrustInformationW),
+    TT_X(DsMergeForestTrustInformationW),
+    TT_X(DsValidateSubnetNameA),
+    { "DsValidateSubnetNameW", (void *)tt_DsValidateSubnetName },
+    TT_X(I_DsUpdateReadOnlyServerDnsRecords),
+    TT_X(I_NetAccountDeltas),
+    TT_X(I_NetAccountSync),
+    TT_X(I_NetChainSetClientAttributes),
+    TT_X(I_NetChainSetClientAttributes2),
+    TT_X(I_NetDatabaseDeltas),
+    TT_X(I_NetDatabaseRedo),
+    TT_X(I_NetDatabaseSync),
+    TT_X(I_NetDatabaseSync2),
+    TT_X(I_NetGetDCList),
+    TT_X(I_NetGetForestTrustInformation),
+    TT_X(I_NetLogonControl),
+    TT_X(I_NetLogonControl2),
+    TT_X(I_NetLogonGetDomainInfo),
+    TT_X(I_NetLogonSamLogoff),
+    TT_X(I_NetLogonSamLogon),
+    TT_X(I_NetLogonSamLogonEx),
+    TT_X(I_NetLogonSamLogonWithFlags),
+    TT_X(I_NetLogonSendToSam),
+    TT_X(I_NetLogonUasLogoff),
+    TT_X(I_NetLogonUasLogon),
+    TT_X(I_NetServerAuthenticate),
+    TT_X(I_NetServerAuthenticate2),
+    TT_X(I_NetServerAuthenticate3),
+    TT_X(I_NetServerAuthenticateKerberos),
+    TT_X(I_NetServerGetTrustInfo),
+    TT_X(I_NetServerPasswordGet),
+    TT_X(I_NetServerPasswordSet),
+    TT_X(I_NetServerPasswordSet2),
+    TT_X(I_NetServerReqChallenge),
+    TT_X(I_NetServerTrustPasswordsGet),
+    TT_X(I_NetlogonComputeClientDigest),
+    TT_X(I_NetlogonComputeServerDigest),
+    TT_X(NetAddServiceAccount),
+    TT_X(NetEnumerateServiceAccounts),
+    TT_X(NetEnumerateTrustedDomains),
+    TT_X(NetIsServiceAccount),
+    TT_X(NetIsServiceAccount2),
+    TT_X(NetLogonGetTimeServiceParentDomain),
+    TT_X(NetLogonSetServiceBits),
+    TT_X(NetQueryServiceAccount),
+    TT_X(NetRemoveServiceAccount),
+    TT_X(NlBindingAddServerToCache),
+    TT_X(NlBindingRemoveServerFromCache),
+    TT_X(NlBindingSetAuthInfo),
+    TT_X(AuthzrExtAccessCheck),
+    TT_X(AuthzrExtFreeContext),
+    TT_X(AuthzrExtFreeResourceManager),
+    TT_X(AuthzrExtGetInformationFromContext),
+    TT_X(AuthzrExtInitializeCompoundContext),
+    TT_X(AuthzrExtInitializeContextFromSid),
+    TT_X(AuthzrExtInitializeRemoteResourceManager),
+    TT_X(AuthzrExtModifyClaims),
+    TT_X(I_NetExtendMachinePasswordExpirationTimeout),
+    TT_X(I_NetLogonGetCapabilities),
+    TT_X(I_NetQueryLocatorNameMappings),
+    TT_X(I_NetQuerySecureChannelDCInfo),
+    TT_X(I_NetRequestLocatorNameMappingsUpdate),
+    TT_X(I_NetlogonComputeClientSignature),
+    TT_X(I_NetlogonComputeServerSignature),
+    TT_X(I_NetlogonGetTrustRid),
+    TT_X(I_RpcExtInitializeExtensionPoint),
+    TT_X(NlSetDsIsCloningPDC)
 )

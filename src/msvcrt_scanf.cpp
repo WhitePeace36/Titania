@@ -21,6 +21,7 @@ namespace {
 constexpr int EOF_ = -1;
 constexpr uint64_t SCANF_SECURECRT = 1, SCANF_LEGACY_WIDE = 2;
 constexpr uint64_t SCANF_MSVCRT = 1ull << 40;   /* Titania's: msvcrt.dll's own exports (hh is int, %p takes no 0x) */
+constexpr uint64_t SCANF_NO_FLOAT = 1ull << 41; /* Titania's: ntdll.dll's sscanf rejects floating-point specifiers */
 
 template <class F> F crt(const char *n) { return (F)tt_builtin_lookup("msvcrt", n); }
 
@@ -127,6 +128,7 @@ int scan(Src &in, const C *fmt, args_cursor &ap, bool wide_fn, uint64_t opt)
             if (!suppress) { int *p = (int *)ap.ptr(); *p = (int)in.pos; }
             continue;
         }
+        if ((opt & SCANF_NO_FLOAT) && strchr("eEfFgGaA", type)) return assigned;
         /* text conversions */
         if (type == 's' || type == 'c' || type == '[' || type == 'S' || type == 'C') {
             bool wide_store;
@@ -283,6 +285,7 @@ static CDECL int tt___stdio_common_vfwscanf(uint64_t opt, void *f, const WCHAR *
 #define VARIADIC(name, C, wide, opt, srcparams, call) \
     static CDECL int tt_##name srcparams { tt_va_list ap; tt_va_start(ap, fmt); int r = call; tt_va_end(ap); return r; }
 VARIADIC(sscanf, char, false, 0, (const char *s, const char *fmt, ...), scan_string(s, (size_t)-1, fmt, (const void *)ap, false, SCANF_MSVCRT))
+static CDECL int ntdll_sscanf(const char *s, const char *fmt, ...) { tt_va_list ap; tt_va_start(ap, fmt); int r = scan_string(s, (size_t)-1, fmt, (const void *)ap, false, SCANF_MSVCRT | SCANF_NO_FLOAT); tt_va_end(ap); return r; }
 VARIADIC(sscanf_s, char, false, 1, (const char *s, const char *fmt, ...), scan_string(s, (size_t)-1, fmt, (const void *)ap, false, SCANF_SECURECRT | SCANF_MSVCRT))
 VARIADIC(swscanf, WCHAR, true, 2, (const WCHAR *s, const WCHAR *fmt, ...), scan_string(s, (size_t)-1, fmt, (const void *)ap, true, SCANF_LEGACY_WIDE | SCANF_MSVCRT))
 VARIADIC(swscanf_s, WCHAR, true, 3, (const WCHAR *s, const WCHAR *fmt, ...), scan_string(s, (size_t)-1, fmt, (const void *)ap, true, SCANF_LEGACY_WIDE | SCANF_SECURECRT | SCANF_MSVCRT))
@@ -368,3 +371,5 @@ TT_EXPORTS("msvcrt", msvcrt_scanf,
     TT_X(fwscanf), TT_X(_fwscanf_l), TT_X(fwscanf_s), TT_X(_fwscanf_s_l), TT_X(vfscanf),
     TT_X(scanf), TT_X(scanf_s), TT_X(_scanf_l), TT_X(_scanf_s_l), TT_X(wscanf), TT_X(wscanf_s), TT_X(_wscanf_l), TT_X(_wscanf_s_l),
     TT_X(_cscanf), TT_X(_cscanf_l), TT_X(_cscanf_s), TT_X(_cscanf_s_l), TT_X(_cwscanf), TT_X(_cwscanf_l), TT_X(_cwscanf_s), TT_X(_cwscanf_s_l))
+
+TT_EXPORTS("ntdll", ntdll_scanf, { "sscanf", (void *)ntdll_sscanf })

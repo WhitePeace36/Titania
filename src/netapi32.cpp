@@ -5637,6 +5637,61 @@ static WINAPI DWORD tt_LocalShareSetInfo(LPCWSTR server, LPCWSTR netname, DWORD 
     return tt_NetShareSetInfo(server, netname, level, buf, parm_err);
 }
 
+/* srvcli Win10+ server configuration helpers: alternative ports, certificate-mapping ACEs and SMB Direct have no state
+ * here (same contract as LocalServerCertificateMapping*: local server only, level 0) */
+static DWORD local_server_buf_op(LPCWSTR server, DWORD level, LPBYTE buf, DWORD ok)
+{
+    DWORD err = 0;
+    if (!is_local_server(server, &err)) return err;
+    if (level != 0) return ERR_INVALID_LEVEL_;
+    if (!buf || !tt_mem_readable(buf, sizeof(DWORD))) return buf ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER;
+    return ok;
+}
+static WINAPI DWORD tt_LocalServerAlternativePortEnum(LPCWSTR server, DWORD level, LPBYTE *bufptr,
+    DWORD prefmaxlen, LPDWORD entriesread, LPDWORD totalentries, LPDWORD resumehandle)
+{
+    return tt_LocalServerCertificateMappingEnum(server, level, bufptr, prefmaxlen, entriesread, totalentries, resumehandle);
+}
+static WINAPI DWORD tt_LocalServerAlternativePortUpdate(LPCWSTR server, DWORD level, LPBYTE buf)
+{ return local_server_buf_op(server, level, buf, ERROR_NOT_SUPPORTED); }
+static WINAPI DWORD tt_LocalServerCertificateMappingAceAdd(LPCWSTR server, DWORD level, LPBYTE buf)
+{ return local_server_buf_op(server, level, buf, ERR_NOT_FOUND_srv_); }
+static WINAPI DWORD tt_LocalServerCertificateMappingAceRemove(LPCWSTR server, DWORD level, LPBYTE buf)
+{ return local_server_buf_op(server, level, buf, ERR_NOT_FOUND_srv_); }
+static WINAPI DWORD tt_LocalServerCertificateMappingModify(LPCWSTR server, DWORD level, LPBYTE buf)
+{ return local_server_buf_op(server, level, buf, ERR_NOT_FOUND_srv_); }
+static WINAPI DWORD tt_LocalServerSmbDirectModuleControl(LPCWSTR server, DWORD level, LPBYTE buf)
+{ return local_server_buf_op(server, level, buf, ERROR_NOT_SUPPORTED); }
+
+/* wkscli SMB client certificate mappings: none are stored (same contract as the srvcli ones) */
+static WINAPI DWORD tt_NetpWkstaClientCertificateMappingAdd(LPCWSTR server, DWORD level, LPBYTE buf)
+{ return local_server_buf_op(server, level, buf, ERROR_NOT_SUPPORTED); }
+static WINAPI DWORD tt_NetpWkstaClientCertificateMappingEnum(LPCWSTR server, DWORD level, LPBYTE *bufptr,
+    DWORD prefmaxlen, LPDWORD entriesread, LPDWORD totalentries, LPDWORD resumehandle)
+{
+    return tt_LocalServerCertificateMappingEnum(server, level, bufptr, prefmaxlen, entriesread, totalentries, resumehandle);
+}
+static WINAPI DWORD tt_NetpWkstaClientCertificateMappingGet(LPCWSTR server, LPCWSTR name, DWORD level, LPBYTE *bufptr)
+{ return tt_LocalServerCertificateMappingGet(server, name, level, bufptr); }
+static WINAPI DWORD tt_NetpWkstaClientCertificateMappingModify(LPCWSTR server, DWORD level, LPBYTE buf)
+{ return local_server_buf_op(server, level, buf, ERR_NOT_FOUND_srv_); }
+static WINAPI DWORD tt_NetpWkstaClientCertificateMappingRemove(LPCWSTR server, DWORD level, LPBYTE buf)
+{ return local_server_buf_op(server, level, buf, ERR_NOT_FOUND_srv_); }
+static WINAPI DWORD tt_NetpWkstaClientSmbDirectModuleControl(LPCWSTR server, DWORD level, LPBYTE buf)
+{ return local_server_buf_op(server, level, buf, ERROR_NOT_SUPPORTED); }
+
+/* samcli: local accounts carry no Microsoft-account (internet) identity */
+static WINAPI DWORD tt_NetUserGetInternetIdentityInfo(LPCWSTR user, DWORD *flags, LPWSTR *provider, LPWSTR *principal, void **sid)
+{
+    (void)user;
+    if (flags && tt_mem_writable(flags, sizeof(*flags))) *flags = 0;
+    if (provider && tt_mem_writable(provider, sizeof(*provider))) *provider = nullptr;
+    if (principal && tt_mem_writable(principal, sizeof(*principal))) *principal = nullptr;
+    if (sid && tt_mem_writable(sid, sizeof(*sid))) *sid = nullptr;
+    return ERROR_NOT_SUPPORTED;
+}
+
+
 } // anonymous namespace
 
 namespace tt_netapi {
@@ -5875,7 +5930,13 @@ TT_EXPORTS("wkscli", wkscli_api,
     TT_X(NetWkstaUserEnum),
     TT_X(NetWkstaUserGetInfo),
     TT_X(NetWkstaUserSetInfo),
-    TT_X(NetWkstaTransportEnum)
+    TT_X(NetWkstaTransportEnum),
+    TT_X(NetpWkstaClientCertificateMappingAdd),
+    TT_X(NetpWkstaClientCertificateMappingEnum),
+    TT_X(NetpWkstaClientCertificateMappingGet),
+    TT_X(NetpWkstaClientCertificateMappingModify),
+    TT_X(NetpWkstaClientCertificateMappingRemove),
+    TT_X(NetpWkstaClientSmbDirectModuleControl)
 )
 
 TT_EXPORTS("srvcli", srvcli_api,
@@ -5939,5 +6000,63 @@ TT_EXPORTS("srvcli", srvcli_api,
     TT_X(NetpsNameValidate),
     TT_X(NetpsPathCanonicalize),
     TT_X(NetpsPathCompare),
-    TT_X(NetpsPathType)
+    TT_X(NetpsPathType),
+    TT_X(LocalServerAlternativePortEnum),
+    TT_X(LocalServerAlternativePortUpdate),
+    TT_X(LocalServerCertificateMappingAceAdd),
+    TT_X(LocalServerCertificateMappingAceRemove),
+    TT_X(LocalServerCertificateMappingModify),
+    TT_X(LocalServerSmbDirectModuleControl)
+)
+
+TT_EXPORTS("logoncli", logoncli_api,
+    TT_X(DsEnumerateDomainTrustsA),
+    TT_X(DsEnumerateDomainTrustsW),
+    TT_X(DsGetDcNameA),
+    TT_X(DsGetDcNameW),
+    TT_X(DsGetDcOpenA),
+    TT_X(DsGetDcOpenW),
+    TT_X(DsGetSiteNameA),
+    TT_X(DsGetSiteNameW),
+    TT_X(NetGetAnyDCName),
+    TT_X(NetGetDCName)
+)
+
+TT_EXPORTS("samcli", samcli_api,
+    TT_X(NetGetDisplayInformationIndex),
+    TT_X(NetGroupAdd),
+    TT_X(NetGroupAddUser),
+    TT_X(NetGroupDel),
+    TT_X(NetGroupDelUser),
+    TT_X(NetGroupEnum),
+    TT_X(NetGroupGetInfo),
+    TT_X(NetGroupGetUsers),
+    TT_X(NetGroupSetInfo),
+    TT_X(NetGroupSetUsers),
+    TT_X(NetLocalGroupAdd),
+    TT_X(NetLocalGroupAddMember),
+    TT_X(NetLocalGroupAddMembers),
+    TT_X(NetLocalGroupDel),
+    TT_X(NetLocalGroupDelMember),
+    TT_X(NetLocalGroupDelMembers),
+    TT_X(NetLocalGroupEnum),
+    TT_X(NetLocalGroupGetInfo),
+    TT_X(NetLocalGroupGetMembers),
+    TT_X(NetLocalGroupSetInfo),
+    TT_X(NetLocalGroupSetMembers),
+    TT_X(NetQueryDisplayInformation),
+    TT_X(NetUserAdd),
+    TT_X(NetUserChangePassword),
+    TT_X(NetUserDel),
+    TT_X(NetUserEnum),
+    TT_X(NetUserGetGroups),
+    TT_X(NetUserGetInfo),
+    TT_X(NetUserGetLocalGroups),
+    TT_X(NetUserModalsGet),
+    TT_X(NetUserModalsSet),
+    TT_X(NetUserSetGroups),
+    TT_X(NetUserSetInfo),
+    TT_X(NetValidatePasswordPolicy),
+    TT_X(NetValidatePasswordPolicyFree),
+    TT_X(NetUserGetInternetIdentityInfo)
 )

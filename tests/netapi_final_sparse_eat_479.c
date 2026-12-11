@@ -175,9 +175,9 @@ static void test_eat_isolation(void)
     HMODULE hNu  = LoadLibraryA("netutils.dll");
     HMODULE hNa  = LoadLibraryA("netapi32.dll");
 
-    check_eat_list(hWks, "wkscli.dll", wkscli_all, 23, 23, 23);
+    check_eat_list(hWks, "wkscli.dll", wkscli_all, 23, 29, 29);
     check_eat_list(hNu,  "netutils.dll", netutils_all, 22, 22, 22);
-    check_eat_list(hNa,  "netapi32.dll", netapi_sample, sizeof(netapi_sample) / sizeof(netapi_sample[0]), 300, 320);
+    check_eat_list(hNa,  "netapi32.dll", netapi_sample, sizeof(netapi_sample) / sizeof(netapi_sample[0]), 300, 410);
 
     /* Ensure wkscli and netutils are NOT polluted with netapi32 exports */
     CHECK(!eat_has(hWks, "NetUserEnum", NULL) && !GetProcAddress(hWks, "NetUserEnum"),
