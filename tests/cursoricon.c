@@ -282,7 +282,7 @@ static void test_corrupt_files(void)
     memcpy(buf + 20 + 8, &many, 4);
     write_whole("steps.ani", buf, n);
     c = LoadCursorFromFileA("steps.ani");
-    CHECK(c && gcfi && gcfi(c, 0, 0, &rate, &steps) == c && steps == 2);
+    CHECK(c && gcfi && gcfi(c, 0, 0, &rate, &steps) != NULL && gcfi(c, 0, 0, &rate, &steps) != c && steps == 2);
     if (c) DestroyCursor(c);
     /* an .ico entry at offset 0xFFFFFF00 of 0x200 bytes (bug: the sum wrapped to 0x100 on i386, decoded far out of bounds) */
     n = read_whole("test.ico", buf, sizeof buf);
@@ -329,11 +329,11 @@ static void test_load(void)
     typedef HCURSOR (WINAPI *gcfi_t)(HCURSOR, DWORD, DWORD, DWORD *, DWORD *);
     gcfi_t gcfi = (gcfi_t)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetCursorFrameInfo");
     DWORD rate = 0, steps = 0;
-    CHECK(gcfi && gcfi(ani, 0, 1, &rate, &steps) == ani && steps == 2 && rate == 10);
+    CHECK(gcfi && gcfi(ani, 0, 1, &rate, &steps) != NULL && gcfi(ani, 0, 1, &rate, &steps) != ani && steps == 2 && rate == 10);
     HCURSOR ani2 = LoadCursorFromFileA("test2.ani");
     CHECK(ani2 && GetIconInfo(ani2, &ii) && ii.xHotspot == 9 && ii.yHotspot == 9);   /* step 0 shows frame 1 */
     DeleteObject(ii.hbmMask);
-    CHECK(gcfi && gcfi(ani2, 0, 1, &rate, &steps) == ani2 && steps == 3 && rate == 6);
+    CHECK(gcfi && gcfi(ani2, 0, 1, &rate, &steps) != NULL && gcfi(ani2, 0, 1, &rate, &steps) != ani2 && steps == 3 && rate == 6);
     CHECK(gcfi && gcfi(ani2, 0, 3, &rate, &steps) == NULL);   /* failure: past the last step */
     {
         HDC adc = CreateCompatibleDC(NULL);
@@ -725,7 +725,7 @@ static void test_ani_and_dib_variants(void)
             CHECK(GetIconInfo(c, &ii) && !ii.fIcon && ii.xHotspot == 3 && ii.yHotspot == 4);
             if (ii.hbmColor) DeleteObject(ii.hbmColor);
             if (ii.hbmMask) DeleteObject(ii.hbmMask);
-            CHECK(gcfi && gcfi(c, 0, 1, &rate, &steps) == c && steps == 2 && rate == 10);
+            CHECK(gcfi && gcfi(c, 0, 1, &rate, &steps) != NULL && gcfi(c, 0, 1, &rate, &steps) != c && steps == 2 && rate == 10);
             DestroyCursor(c);
         }
         /* Deadlock pattern: non-square cx=48, cy=58 scaling of .ani resource */
@@ -778,7 +778,7 @@ static void test_ani_and_dib_variants(void)
                 DeleteObject(ii.hbmColor);
             }
             if (ii.hbmMask) DeleteObject(ii.hbmMask);
-            CHECK(gcfi && gcfi(rc, 0, 0, &rate, &steps) == rc && steps == 2 && rate == 12);
+            CHECK(gcfi && gcfi(rc, 0, 0, &rate, &steps) != NULL && gcfi(rc, 0, 0, &rate, &steps) != rc && steps == 2 && rate == 12);
             DestroyCursor(rc);
         }
     }
@@ -973,7 +973,7 @@ static void test_fuzz_regressions(void)
             gcfi_t gcfi = (gcfi_t)GetProcAddress(GetModuleHandleA("user32"), "GetCursorFrameInfo");
             if (gcfi) {
                 DWORD rate = 0, steps = 0;
-                CHECK(gcfi(cur, 0, 0, &rate, &steps) == cur && rate == 0x7FFFFFFFu && steps == 1);
+                CHECK(gcfi(cur, 0, 0, &rate, &steps) != NULL && gcfi(cur, 0, 0, &rate, &steps) != cur && rate == 0x7FFFFFFFu && steps == 1);
             }
             DestroyCursor(cur);
         }

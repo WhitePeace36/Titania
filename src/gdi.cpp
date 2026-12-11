@@ -792,7 +792,7 @@ bool tt_gdi::dib_parse(const BIH *bi, UINT usage, gdi_dc *dc, bool allow_rle, di
     } else {
         if (!planes || !bpp) return false;
         if (bpp == 1 || bpp == 4 || bpp == 8 || bpp == 24) { if (d->compression != 0) return false; }
-        else if (bpp == 16 || bpp == 32) { if (d->compression != 0 && d->compression != 3) return false; }
+        else if (bpp == 16 || bpp == 32) { if (d->compression != 0 && d->compression != 3 && (allow_rle || d->compression != 6)) return false; }
         else return false;
     }
     unsigned long long stride = ((unsigned long long)w * bpp + 31) / 32 * 4;
