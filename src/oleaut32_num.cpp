@@ -140,7 +140,7 @@ dec from_decimal(const DECIMAL_ &x) { dec d; d.m = u128::make(x.Hi32, x.Lo64); d
 HRESULT to_decimal(const dec &d, DECIMAL_ *x)
 {
     if (d.m > MAX96 || d.scale > 28) return DISP_E_OVERFLOW;
-    x->wReserved = 0; x->scale = (BYTE)d.scale; x->sign = d.neg ? 0x80 : 0;
+    x->scale = (BYTE)d.scale; x->sign = d.neg ? 0x80 : 0;
     x->Hi32 = (ULONG)d.m.hi; x->Lo64 = d.m.lo;
     return S_OK;
 }

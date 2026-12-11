@@ -237,8 +237,8 @@ struct ID3D3 : tt::IUnknown {   /* IDirect3D3 */
     virtual HRESULT WINAPI CreateMaterial(A, A) = 0;
     virtual HRESULT WINAPI CreateViewport(A, A) = 0;
     virtual HRESULT WINAPI FindDevice(A, A) = 0;
-    virtual HRESULT WINAPI CreateDevice(A, A, A, A) = 0;
-    virtual HRESULT WINAPI CreateVertexBuffer(A, A, A, A) = 0;
+    virtual HRESULT WINAPI CreateDevice(A, A, void **out, A) = 0;
+    virtual HRESULT WINAPI CreateVertexBuffer(A, void **out, A, A) = 0;
     virtual HRESULT WINAPI EnumZBufferFormats(A, A, A) = 0;
     virtual HRESULT WINAPI EvictManagedTextures() = 0;
 };
@@ -921,8 +921,8 @@ public:
     HRESULT WINAPI CreateMaterial(A, A) override { return DDERR_UNSUPPORTED; }
     HRESULT WINAPI CreateViewport(A, A) override { return DDERR_UNSUPPORTED; }
     HRESULT WINAPI FindDevice(A, A) override { return DDERR_UNSUPPORTED; }
-    HRESULT WINAPI CreateDevice(A, A, A, A) override { return DDERR_UNSUPPORTED; }
-    HRESULT WINAPI CreateVertexBuffer(A, A, A, A) override { return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI CreateDevice(A, A, void **out, A) override { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI CreateVertexBuffer(A, void **out, A, A) override { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return DDERR_UNSUPPORTED; }
     HRESULT WINAPI EnumZBufferFormats(A, A, A) override { return DDERR_UNSUPPORTED; }
     HRESULT WINAPI EvictManagedTextures() override { return DD_OK; }   /* nothing is managed here */
 };
@@ -2803,7 +2803,8 @@ template <class B> HRESULT DDImpl<B>::QueryInterface(const GUID &iid, void **out
     else if (iid == IID_IDirectDraw4) v = 4;
     else if (iid == IID_IDirectDraw7) v = 7;
     if (!v) {
-        if (!d->is_dd7 && (iid == IID_IDirect3D || iid == IID_IDirect3D2 || iid == IID_IDirect3D3)) {
+        if (!d->is_dd7 && (iid == IID_IDirect3D || iid == IID_IDirect3D2 ||
+                           (iid == IID_IDirect3D3 && __atomic_load_n(&d->d3d_ref_ver, __ATOMIC_ACQUIRE) != 0))) {
             int expected = 0;
             __atomic_compare_exchange_n(&d->d3d_ref_ver, &expected, ver, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
             if (iid == IID_IDirect3D) { d->d3d1.AddRef(); *out = static_cast<ID3D1 *>(&d->d3d1); }

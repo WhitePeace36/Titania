@@ -2042,6 +2042,23 @@ public:
             wrap->Release();
             return hr;
         }
+        if (target_clsid_ == CLSID_AVICo) {
+            tt::IUnknown *obj = nullptr;
+            HRESULT hr = co_create_helper(target_clsid_, IID_IUnknown, (void **)&obj);
+            if (hr < 0 || !obj) return hr < 0 ? hr : E_FAIL;
+            IPersistPropertyBag_ *ppb = nullptr;
+            if (obj->QueryInterface(IID_IPersistPropertyBag_, (void **)&ppb) >= 0 && ppb) {
+                IPropertyBag_ *bag = nullptr;
+                if (BindToStorage(nullptr, nullptr, IID_IPropertyBag_, (void **)&bag) >= 0 && bag) {
+                    (void)ppb->Load(bag, nullptr);
+                    bag->Release();
+                }
+                ppb->Release();
+            }
+            hr = obj->QueryInterface(g, out);
+            obj->Release();
+            return hr;
+        }
         return co_create_helper(target_clsid_, g, out);
     }
     HRESULT WINAPI BindToStorage(ttcom::IBindCtx *, ttcom::IMoniker *, const GUID &riid, void **out) override
@@ -6494,8 +6511,24 @@ public:
         memcpy(&next_fmt, pDesc, copy_sz);
         std::shared_ptr<tt::IUnknown> np = make_com_shared(pPal), old;
         pthread_mutex_lock(&lock_);
-        fmt_ = next_fmt;
-        has_fmt_ = true;
+        if (!has_fmt_) {
+            fmt_ = next_fmt;
+            has_fmt_ = true;
+        } else if (next_fmt.dwFlags) {
+            if (next_fmt.dwFlags & 0x6u /* DDSD_HEIGHT | DDSD_WIDTH */) {
+                if (next_fmt.dwWidth) fmt_.dwWidth = next_fmt.dwWidth;
+                if (next_fmt.dwHeight) fmt_.dwHeight = next_fmt.dwHeight;
+                fmt_.dwFlags |= next_fmt.dwFlags & 0x6u;
+            }
+            if (next_fmt.dwFlags & 0x1000u /* DDSD_PIXELFORMAT */) {
+                fmt_.pf = next_fmt.pf;
+                fmt_.dwFlags |= 0x1000u;
+            }
+            if (next_fmt.dwFlags & 0x1u /* DDSD_CAPS */) {
+                fmt_.caps = next_fmt.caps;
+                fmt_.dwFlags |= 0x1u;
+            }
+        }
         old.swap(palette_);
         palette_.swap(np);
         pthread_mutex_unlock(&lock_);
@@ -6541,24 +6574,30 @@ public:
             std::shared_ptr<tt::IUnknown> dd;
             DDSD2_VMR cur_fmt{};
             bool cur_has_fmt = false;
+            LONG pin_w = 0, pin_h = 0;
             pthread_mutex_lock(&lock_);
             dd = ddraw_;
             cur_fmt = fmt_;
             cur_has_fmt = has_fmt_;
+            pin_w = pin_.pref_w_;
+            pin_h = pin_.pref_h_;
             pthread_mutex_unlock(&lock_);
             if (!dd) {
                 typedef HRESULT (WINAPI *ddc_t)(const GUID *, tt::IUnknown **, tt::IUnknown *);
                 auto fn = (ddc_t)tt_builtin_lookup("ddraw", "DirectDrawCreate");
                 tt::IUnknown *raw_dd = nullptr;
                 if (fn && fn(nullptr, &raw_dd, nullptr) >= 0 && raw_dd) {
+                    reinterpret_cast<IDD7_VMR *>(raw_dd)->SetCooperativeLevel(nullptr, 0x8u /* DDSCL_NORMAL */);
                     dd = make_com_shared(raw_dd, false);
                     pthread_mutex_lock(&lock_);
                     if (!ddraw_) ddraw_ = dd;
                     pthread_mutex_unlock(&lock_);
                 }
             }
-            DWORD w = (cur_has_fmt && (cur_fmt.dwFlags & 0x4u /* DDSD_WIDTH */) && cur_fmt.dwWidth) ? cur_fmt.dwWidth : 100u;
-            DWORD h = (cur_has_fmt && (cur_fmt.dwFlags & 0x2u /* DDSD_HEIGHT */) && cur_fmt.dwHeight) ? cur_fmt.dwHeight : 100u;
+            DWORD w = (cur_has_fmt && (cur_fmt.dwFlags & 0x6u /* DDSD_HEIGHT | DDSD_WIDTH */) && cur_fmt.dwWidth)
+                          ? cur_fmt.dwWidth : (pin_w > 0 ? (DWORD)pin_w : 100u);
+            DWORD h = (cur_has_fmt && (cur_fmt.dwFlags & 0x6u /* DDSD_HEIGHT | DDSD_WIDTH */) && cur_fmt.dwHeight)
+                          ? cur_fmt.dwHeight : (pin_h > 0 ? (DWORD)pin_h : 100u);
             if (dd) {
                 DDSD2_VMR desc{};
                 desc.dwSize = (TT_64 ? 120 : 108); /* sizeof(DDSURFACEDESC) */

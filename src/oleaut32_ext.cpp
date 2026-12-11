@@ -4235,8 +4235,7 @@ HRESULT WINAPI CreateTypeInfoView::GetRefTypeInfo(HREFTYPE href, ITypeInfo **out
 }
 HRESULT WINAPI CreateTypeInfoView::GetContainingTypeLib(ITypeLib **out, UINT *idx)
 {
-    if (!out) return E_INVALIDARG;
-    *out = nullptr;
+    if (out) *out = nullptr;
     if (idx) *idx = 0;
     CreateTypeLib2Impl *lib = nullptr;
     {
@@ -4251,7 +4250,7 @@ HRESULT WINAPI CreateTypeInfoView::GetContainingTypeLib(ITypeLib **out, UINT *id
             if (lib->types[i] == parent) { *idx = (UINT)i; break; }
         }
     }
-    HRESULT hr = lib->QueryInterface(IID_ITypeLib_ext, (void **)out);
+    HRESULT hr = out ? lib->QueryInterface(IID_ITypeLib_ext, (void **)out) : S_OK;
     lib->Release();
     return hr;
 }

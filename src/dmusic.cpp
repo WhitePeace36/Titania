@@ -3174,6 +3174,32 @@ struct DMUS_BAND_PARAM_ {
 };
 static_assert(sizeof(DMUS_BAND_PARAM_) == (TT_64 ? 16 : 8));
 
+struct MidiSegEvent {
+    enum Kind : uint8_t { Patch = 0, Note = 1, Midi = 2 } kind = Midi;
+    MUSIC_TIME_ mt = 0;
+    MUSIC_TIME_ dur = 0;
+    DWORD pchannel = 0;
+    BYTE status = 0;
+    BYTE b1 = 0;
+    BYTE b2 = 0;
+};
+
+struct DMUS_IO_SEQ_ITEM_ {
+    MUSIC_TIME_ mtTime;
+    MUSIC_TIME_ mtDuration;
+    DWORD dwPChannel;
+    int16_t nOffset;
+    BYTE bStatus;
+    BYTE bByte1;
+    BYTE bByte2;
+    BYTE pad;
+};
+static_assert(sizeof(DMUS_IO_SEQ_ITEM_) == 20, "DMUS_IO_SEQ_ITEM ABI");
+
+class DirectMusicTrackObj;
+static std::mutex g_dm_track_mu;
+static std::map<IDirectMusicTrack8_ *, DirectMusicTrackObj *> g_dm_tracks;
+
 class DirectMusicTrackObj final : public DMComBase<DirectMusicTrackObj, IDirectMusicTrack8_> {
     DmTrackKind kind_;
     DmObjectCore core_;
@@ -3191,6 +3217,56 @@ class DirectMusicTrackObj final : public DMComBase<DirectMusicTrackObj, IDirectM
         ComRef<IDirectMusicBand_> band;
     };
     std::vector<BandEntry> bands_;
+    std::vector<MidiSegEvent> seq_events_;
+
+    static void on_track_loaded(void *ctx, const std::vector<uint8_t> &bytes)
+    {
+        auto *self = static_cast<DirectMusicTrackObj *>(ctx);
+        if (self->kind_ != DmTrackKind::Seq) return;
+        std::vector<MidiSegEvent> evs;
+        auto parse_chunks = [&](size_t pos, size_t end) {
+            while (pos + 8 <= end) {
+                uint32_t csz = 0;
+                memcpy(&csz, bytes.data() + pos + 4, 4);
+                size_t data = pos + 8;
+                if (csz > end - data) csz = (uint32_t)(end - data);
+                if (memcmp(bytes.data() + pos, "evtl", 4) == 0 && csz >= 4) {
+                    uint32_t item_sz = 0;
+                    memcpy(&item_sz, bytes.data() + data, 4);
+                    if (item_sz >= 17 && item_sz <= 4096) {
+                        for (size_t off = 4; off + item_sz <= csz && evs.size() < 65536; off += item_sz) {
+                            DMUS_IO_SEQ_ITEM_ it = {};
+                            memcpy(&it, bytes.data() + data + off, item_sz < sizeof(it) ? item_sz : sizeof(it));
+                            MidiSegEvent ev;
+                            BYTE hi = it.bStatus & 0xF0u;
+                            ev.mt = it.mtTime;
+                            ev.pchannel = it.dwPChannel;
+                            ev.status = it.bStatus;
+                            ev.b1 = it.bByte1;
+                            ev.b2 = it.bByte2;
+                            if (hi == 0x90u) { ev.kind = MidiSegEvent::Note; ev.dur = it.mtDuration; }
+                            else if (hi == 0xC0u) { ev.kind = MidiSegEvent::Patch; }
+                            else { ev.kind = MidiSegEvent::Midi; }
+                            evs.push_back(ev);
+                        }
+                    }
+                }
+                size_t step = 8 + (size_t)csz + (csz & 1u);
+                if (step > end - pos) break;
+                pos += step;
+            }
+        };
+        if (bytes.size() >= 8 && memcmp(bytes.data(), "seqt", 4) == 0) {
+            uint32_t sz = 0;
+            memcpy(&sz, bytes.data() + 4, 4);
+            size_t end = (sz <= bytes.size() - 8) ? (8 + (size_t)sz) : bytes.size();
+            parse_chunks(8, end);
+        } else {
+            parse_chunks(0, bytes.size());
+        }
+        std::lock_guard<std::mutex> l(self->mtx_);
+        self->seq_events_.swap(evs);
+    }
 
     bool param_supported(const GUID &g) const
     {
@@ -3226,11 +3302,27 @@ class DirectMusicTrackObj final : public DMComBase<DirectMusicTrackObj, IDirectM
 
 public:
     explicit DirectMusicTrackObj(DmTrackKind k)
-        : kind_(k), core_(track_clsid_for(k)), persist_(this, &core_, nullptr, nullptr, k == DmTrackKind::Script, false) {}
+        : kind_(k), core_(track_clsid_for(k)), persist_(this, &core_, &on_track_loaded, this, k == DmTrackKind::Script, false)
+    {
+        std::lock_guard<std::mutex> l(g_dm_track_mu);
+        g_dm_tracks[static_cast<IDirectMusicTrack8_ *>(this)] = this;
+    }
     ~DirectMusicTrackObj()
     {
+        {
+            std::lock_guard<std::mutex> l(g_dm_track_mu);
+            g_dm_tracks.erase(static_cast<IDirectMusicTrack8_ *>(this));
+        }
         std::vector<BandEntry> old;
         { std::lock_guard<std::mutex> l(mtx_); old.swap(bands_); }
+    }
+    static void append_seq_events(IDirectMusicTrack8_ *trk, std::vector<MidiSegEvent> &out)
+    {
+        std::lock_guard<std::mutex> gl(g_dm_track_mu);
+        auto it = g_dm_tracks.find(trk);
+        if (it == g_dm_tracks.end()) return;
+        std::lock_guard<std::mutex> sl(it->second->mtx_);
+        out.insert(out.end(), it->second->seq_events_.begin(), it->second->seq_events_.end());
     }
 
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
@@ -3459,6 +3551,7 @@ public:
             c->timesig_ = timesig_;
             c->auto_download_ = auto_download_;
             c->bands_ = bands_;
+            c->seq_events_ = seq_events_;
         }
         *ppTrack = c;
         return S_OK;
@@ -3797,16 +3890,6 @@ public:
     }
 };
 
-struct MidiSegEvent {
-    enum Kind : uint8_t { Patch = 0, Note = 1, Midi = 2 } kind = Midi;
-    MUSIC_TIME_ mt = 0;
-    MUSIC_TIME_ dur = 0;
-    DWORD pchannel = 0;
-    BYTE status = 0;
-    BYTE b1 = 0;
-    BYTE b2 = 0;
-};
-
 static uint16_t dm_be16(const uint8_t *p) { return (uint16_t)(((uint16_t)p[0] << 8) | p[1]); }
 static uint32_t dm_be32(const uint8_t *p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
 
@@ -4019,13 +4102,30 @@ public:
     static std::vector<MidiSegEvent> copy_midi_events(IDirectMusicSegment8_ *seg, bool *std_midi = nullptr)
     {
         std::vector<MidiSegEvent> out;
+        std::vector<IDirectMusicTrack8_ *> raw_trks;
         if (std_midi) *std_midi = false;
-        std::lock_guard<std::mutex> gl(g_dm_seg_mu);
-        auto it = g_dm_segs.find(seg);
-        if (it != g_dm_segs.end()) {
-            std::lock_guard<std::mutex> sl(it->second->mtx_);
-            out = it->second->midi_events_;
-            if (std_midi) *std_midi = it->second->std_midi_file_;
+        {
+            std::lock_guard<std::mutex> gl(g_dm_seg_mu);
+            auto it = g_dm_segs.find(seg);
+            if (it != g_dm_segs.end()) {
+                std::lock_guard<std::mutex> sl(it->second->mtx_);
+                out = it->second->midi_events_;
+                if (std_midi) *std_midi = it->second->std_midi_file_;
+                for (const auto &te : it->second->tracks_)
+                    if (te.track) raw_trks.push_back(te.track.get());
+            }
+        }
+        bool added_track = false;
+        for (IDirectMusicTrack8_ *t : raw_trks) {
+            size_t before = out.size();
+            DirectMusicTrackObj::append_seq_events(t, out);
+            if (out.size() > before) added_track = true;
+        }
+        if (added_track) {
+            std::stable_sort(out.begin(), out.end(), [](const MidiSegEvent &a, const MidiSegEvent &b) {
+                if (a.mt != b.mt) return a.mt < b.mt;
+                return (uint8_t)a.kind < (uint8_t)b.kind;
+            });
         }
         return out;
     }
@@ -4809,9 +4909,12 @@ public:
                     DMUS_PMSG_ *raw = nullptr;
                     if (AllocPMsg(sizeof(DMUS_PATCH_PMSG_), &raw) == S_OK && raw) {
                         auto *pm = (DMUS_PATCH_PMSG_ *)raw;
+                        pm->hdr.rtTime = now_rt;
                         pm->hdr.mtTime = start_mt + ev.mt;
-                        pm->hdr.dwFlags = DMUS_PMSGF_MUSICTIME_;
+                        pm->hdr.dwFlags = DMUS_PMSGF_MUSICTIME_ | DMUS_PMSGF_REFTIME_;
                         pm->hdr.dwPChannel = ev.pchannel;
+                        pm->hdr.dwVirtualTrackID = 1;
+                        pm->hdr.dwGroupID = 1;
                         pm->hdr.dwType = DMUS_PMSGT_PATCH_;
                         pm->byInstrument = ev.b1;
                         dispatch_pmsg_through_graph(raw);
@@ -4820,11 +4923,15 @@ public:
                     DMUS_PMSG_ *raw = nullptr;
                     if (AllocPMsg(sizeof(DMUS_NOTE_PMSG_), &raw) == S_OK && raw) {
                         auto *nm = (DMUS_NOTE_PMSG_ *)raw;
+                        nm->hdr.rtTime = now_rt;
                         nm->hdr.mtTime = start_mt + ev.mt;
-                        nm->hdr.dwFlags = DMUS_PMSGF_MUSICTIME_;
+                        nm->hdr.dwFlags = DMUS_PMSGF_MUSICTIME_ | DMUS_PMSGF_REFTIME_;
                         nm->hdr.dwPChannel = ev.pchannel;
+                        nm->hdr.dwVirtualTrackID = 1;
+                        nm->hdr.dwGroupID = 1;
                         nm->hdr.dwType = DMUS_PMSGT_NOTE_;
                         nm->mtDuration = ev.dur;
+                        nm->wMusicValue = ev.b1;
                         nm->bMidiValue = ev.b1;
                         nm->bVelocity = ev.b2;
                         nm->bFlags = 1 /* DMUS_NOTEF_NOTEON */;
@@ -4834,9 +4941,12 @@ public:
                     DMUS_PMSG_ *raw = nullptr;
                     if (AllocPMsg(sizeof(DMUS_MIDI_PMSG_), &raw) == S_OK && raw) {
                         auto *mm = (DMUS_MIDI_PMSG_ *)raw;
+                        mm->hdr.rtTime = now_rt;
                         mm->hdr.mtTime = start_mt + ev.mt;
-                        mm->hdr.dwFlags = DMUS_PMSGF_MUSICTIME_;
+                        mm->hdr.dwFlags = DMUS_PMSGF_MUSICTIME_ | DMUS_PMSGF_REFTIME_;
                         mm->hdr.dwPChannel = ev.pchannel;
+                        mm->hdr.dwVirtualTrackID = 1;
+                        mm->hdr.dwGroupID = 1;
                         mm->hdr.dwType = DMUS_PMSGT_MIDI_;
                         mm->bStatus = ev.status;
                         mm->bByte1 = ev.b1;

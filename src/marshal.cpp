@@ -1030,6 +1030,9 @@ struct IPSFactoryBuffer_m : tt::IUnknown {
 struct IPersist_m : tt::IUnknown {
     virtual HRESULT WINAPI GetClassID(GUID *clsid) = 0;
 };
+struct ITypeLib_m : tt::IUnknown {
+    virtual UINT WINAPI GetTypeInfoCount() = 0;
+};
 } // namespace tt_marshal_ps
 
 namespace {
@@ -1040,6 +1043,7 @@ TT_GUID(IID_IRpcStubBuffer_m,   0xD5F56AFC, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x
 TT_GUID(IID_IRpcProxyBuffer_m,  0xD5F56A34, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
 TT_GUID(IID_IRpcChannelBuffer_m,0xD5F56B60, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
 TT_GUID(IID_IPersist_m,         0x0000010C, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_ITypeLib_m,         0x00020402, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_ISequentialStream_m, 0x0C733A30, 0x2A1C, 0x11CE, 0xAD, 0xE5, 0x00, 0xAA, 0x00, 0x44, 0x77, 0x3D);
 
 class Ole32ProxyBuffer;
@@ -1131,6 +1135,7 @@ void *const *ole32_std_iid_vtbl(const GUID &g)
     case 0x00000127: return STD_VTBL(10, 6, 4, 1, 3, 3, 4); /* IViewObject2 */
     case 0x00000131: return STD_VTBL(5, 3, 2); /* IRemUnknown */
     case 0x00000143: return STD_VTBL(5, 3, 2, 5); /* IRemUnknown2 */
+    case 0x00020402: return STD_VTBL(0, 2, 2, 1, 2, 1, 5, 2, 1, 1); /* ITypeLib */
     default:
         return nullptr;
     }
@@ -1211,6 +1216,28 @@ public:
                 if (msg->Buffer && msg->BufferLength >= sizeof(GUID) + sizeof(HRESULT)) {
                     memcpy(msg->Buffer, &clsid, sizeof(GUID));
                     memcpy((BYTE *)msg->Buffer + sizeof(GUID), &mhr, sizeof(HRESULT));
+                } else {
+                    hr = E_OUTOFMEMORY;
+                }
+            }
+            ch->Release();
+            return hr;
+        }
+        if (iid_ == IID_ITypeLib_m && (msg->ProcNum & ~0x8000u) == 3) {
+            std::shared_ptr<tt::IUnknown> srv = snap_server();
+            if (!srv) return (HRESULT)0x8000FFFF;
+            DWORD count = (DWORD)static_cast<ITypeLib_m *>(srv.get())->GetTypeInfoCount();
+            srv.reset();
+            IRpcChannelBuffer_ *ch = nullptr;
+            HRESULT hr = pchan->QueryInterface(IID_IRpcChannelBuffer_m, (void **)&ch);
+            if (hr < 0 || !ch) return hr < 0 ? hr : E_NOINTERFACE;
+            msg->BufferLength = sizeof(DWORD) + sizeof(HRESULT);
+            hr = ch->GetBuffer(msg, iid_);
+            if (hr >= 0) {
+                if (msg->Buffer && msg->BufferLength >= sizeof(DWORD) + sizeof(HRESULT)) {
+                    HRESULT mhr = S_OK;
+                    memcpy(msg->Buffer, &count, sizeof(DWORD));
+                    memcpy((BYTE *)msg->Buffer + sizeof(DWORD), &mhr, sizeof(HRESULT));
                 } else {
                     hr = E_OUTOFMEMORY;
                 }
@@ -1585,8 +1612,14 @@ static WINAPI HRESULT tt_CoGetPSClsid(const GUID *iid, GUID *clsid)
     typedef LONG (WINAPI *getv_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
     getv_t getv = (getv_t)tt_builtin_lookup("advapi32", "RegGetValueW");
     DWORD size = sizeof value;
-    if (!getv || getv((HANDLE)(LONG_PTR)(LONG)0x80000000 /* HKEY_CLASSES_ROOT */, wpath, nullptr, 0x2 /* RRF_RT_REG_SZ */, nullptr, value, &size)
-        || !parse_guid(value, clsid)) {
+    HANDLE hkcr = (HANDLE)(LONG_PTR)(LONG)0x80000000 /* HKEY_CLASSES_ROOT */;
+    LONG rc = getv ? getv(hkcr, wpath, nullptr, 0x2 /* RRF_RT_REG_SZ */, nullptr, value, &size) : 1;
+    if (rc && getv) {
+        size = sizeof value;
+        rc = getv(hkcr, wpath, nullptr, 0x2u | (TT_64 ? 0x00020000u /* RRF_SUBKEY_WOW6432KEY */ : 0x00010000u /* RRF_SUBKEY_WOW6464KEY */),
+                  nullptr, value, &size);
+    }
+    if (rc || !parse_guid(value, clsid)) {
         if (is_ole32_std_iid(local_iid)) { *clsid = CLSID_PSFactoryBuffer_; return S_OK; }
         return REGDB_E_IIDNOTREG;
     }

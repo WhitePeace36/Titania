@@ -112,7 +112,7 @@ public:
         }
         HRESULT WINAPI Skip(ULONG n) override
         {
-            if ((size_t)n > snap_.size() - pos_) { pos_ = snap_.size(); return S_FALSE; }
+            if ((size_t)n > snap_.size() - pos_) return S_FALSE;
             pos_ += n;
             return S_OK;
         }
