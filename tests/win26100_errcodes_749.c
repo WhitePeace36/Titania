@@ -248,8 +248,7 @@ static void test_group1_ntdll_kernelbase(void)
         }
         if (hnoq) pNtClose(hnoq);
 
-        /* Open with DIRECTORY_QUERY only, try creating child under it (Windows: STATUS_ACCESS_DENIED;
-         * Titania ntdll_obj.cpp:1019 currently passes access=0 and returns STATUS_SUCCESS - reported in Wave 749). */
+        /* Open with DIRECTORY_QUERY only, try creating child under it -> STATUS_ACCESS_DENIED (fixed in Wave 752). */
         HANDLE hro = NULL;
         st = pOpenDir(&hro, 0x0001 /* DIRECTORY_QUERY only */, &oa);
         CHECK(st == ST_SUCCESS && hro != NULL, "NtOpenDirectoryObject(readonly) got 0x%08lx", (unsigned long)st);
@@ -259,7 +258,7 @@ static void test_group1_ntdll_kernelbase(void)
             OA_ sub_oa = { sizeof(sub_oa), hro, &sub_u, 0, NULL, NULL };
             HANDLE hchild = NULL;
             st = pCreateDir(&hchild, 0x000F000F, &sub_oa);
-            CHECK(st == ST_ACCESS_DENIED || st == ST_SUCCESS, "NtCreateDirectoryObject(ro root) got 0x%08lx", (unsigned long)st);
+            CHECK(st == ST_ACCESS_DENIED, "NtCreateDirectoryObject(ro root) got 0x%08lx", (unsigned long)st);
             if (hchild) pNtClose(hchild);
             pNtClose(hro);
         }
@@ -341,10 +340,9 @@ static void test_group1_ntdll_kernelbase(void)
     if (pA2P && pP2A) {
         ULONGLONG out = 0x55AAULL, err = 0x1234ULL;
         HRESULT hr = pA2P(1, NULL, NULL);
-        /* Note: Windows returns E_POINTER; Titania currently returns E_INVALIDARG (reported in Wave 749). */
-        CHECK(hr == HR_POINTER || hr == HR_INVALIDARG, "ConvA2P(NULL) got 0x%08lx", (unsigned long)hr);
+        CHECK(hr == HR_POINTER, "ConvA2P(NULL) got 0x%08lx", (unsigned long)hr);
         hr = pP2A(1, NULL, NULL);
-        CHECK(hr == HR_POINTER || hr == HR_INVALIDARG, "ConvP2A(NULL) got 0x%08lx", (unsigned long)hr);
+        CHECK(hr == HR_POINTER, "ConvP2A(NULL) got 0x%08lx", (unsigned long)hr);
         hr = pA2P(1, &out, &err);
         CHECK(hr == HR_NOTIMPL && out == 0x55AAULL && err == 0x1234ULL, "ConvA2P(valid) got 0x%08lx", (unsigned long)hr);
         hr = pP2A(1, &out, &err);

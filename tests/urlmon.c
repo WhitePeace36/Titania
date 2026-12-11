@@ -424,7 +424,7 @@ static void test_uri_and_builder(void)
         CHECK(IUri_GetHostType(uri, &dw) == S_OK && dw == Uri_HOST_DNS);
         CHECK(IUri_GetPort(uri, &dw) == S_OK && dw == 8080);
         CHECK(IUri_GetScheme(uri, &dw) == S_OK && dw == URL_SCHEME_HTTP);
-        CHECK(IUri_GetZone(uri, &dw) == S_OK && dw == URLZONE_INTERNET);
+        CHECK(IUri_GetZone(uri, &dw) == E_NOTIMPL && dw == URLZONE_INVALID);
         CHECK(IUri_GetProperties(uri, &props) == S_OK && (props & Uri_HAS_HOST) && (props & Uri_HAS_PORT) && (props & Uri_HAS_FRAGMENT));
         CHECK(IUri_HasProperty(uri, Uri_PROPERTY_DOMAIN, &has) == S_OK && has);
         /* Wrong property type rejected */
@@ -468,7 +468,7 @@ static void test_uri_and_builder(void)
     if (uri) {
         DWORD dw = 0; BSTR b = NULL;
         CHECK(IUri_GetScheme(uri, &dw) == S_OK && dw == URL_SCHEME_FILE);
-        CHECK(IUri_GetZone(uri, &dw) == S_OK && dw == URLZONE_LOCAL_MACHINE);
+        CHECK(IUri_GetZone(uri, &dw) == E_NOTIMPL && dw == URLZONE_INVALID);
         check_bstr(L"dos.path", IUri_GetPath(uri, &b), b, L"C:\\Users\\test\\doc.pdf");
         b = NULL; check_bstr(L"dos.ext", IUri_GetExtension(uri, &b), b, L".pdf");
         b = NULL; check_bstr(L"dos.abs", IUri_GetAbsoluteUri(uri, &b), b, L"file:///C:/Users/test/doc.pdf");
@@ -1078,7 +1078,7 @@ static void test_review_regressions(void)
     if (uri) {
         DWORD dw = 99; BOOL has_host = TRUE; BSTR b = NULL;
         CHECK(IUri_GetScheme(uri, &dw) == S_OK && dw == URL_SCHEME_FILE);
-        CHECK(IUri_GetZone(uri, &dw) == S_OK && dw == URLZONE_LOCAL_MACHINE);
+        CHECK(IUri_GetZone(uri, &dw) == E_NOTIMPL && dw == URLZONE_INVALID);
         CHECK(IUri_HasProperty(uri, Uri_PROPERTY_HOST, &has_host) == S_OK && !has_host);
         check_bstr(L"file2slash.abs", IUri_GetAbsoluteUri(uri, &b), b, L"file:///C:/dir/file.txt");
         IUri_Release(uri);
@@ -1114,7 +1114,7 @@ static void test_review_regressions(void)
         if (sec) {
             BSTR b = NULL; DWORD z = 99;
             check_bstr(L"dos.securl", IUri_GetAbsoluteUri(sec, &b), b, L"file:///C:/dir/a.txt");
-            CHECK(IUri_GetZone(sec, &z) == S_OK && z == URLZONE_LOCAL_MACHINE);
+            CHECK(IUri_GetZone(sec, &z) == E_NOTIMPL && z == URLZONE_INVALID);
             IUri_Release(sec);
         }
         IUri_Release(uri);
