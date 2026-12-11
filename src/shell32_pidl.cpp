@@ -506,6 +506,8 @@ public:
     HRESULT WINAPI GetIDList(void **ppidl) override;
 };
 
+static IEnumShellItems_s32 *new_enum_shell_items(const std::vector<IShellItem_s32 *> &items);
+
 class ShellItem2Impl final : public tt::Com<ShellItem2Impl, IShellItem2_s32> {
 public:
     tt_shell::Place place_;
@@ -563,7 +565,78 @@ public:
             parent->Release();
             return hr;
         }
+        static const GUID BHID_SFViewObject_s32 = { 0x3981e225, 0xf559, 0x11d3, { 0x8e, 0x3a, 0x00, 0xc0, 0x4f, 0x68, 0x37, 0xd5 } };
+        if (bhid == BHID_SFViewObject_s32) {
+            IShellFolder_s32 *sf = nullptr;
+            HRESULT hr = BindToHandler(pbc, BHID_SFObject_s32, IID_IShellFolder_s32, (void **)&sf);
+            if (hr < 0 || !sf) return hr < 0 ? hr : E_FAIL;
+            hr = sf->CreateViewObject(nullptr, riid, ppv);
+            sf->Release();
+            return hr;
+        }
+        static const GUID BHID_Storage_s32 = { 0x3981e226, 0xf559, 0x11d3, { 0x8e, 0x3a, 0x00, 0xc0, 0x4f, 0x68, 0x37, 0xd5 } };
+        static const GUID BHID_Stream_s32 = { 0x1cebb3ab, 0x7c10, 0x499a, { 0xa4, 0x17, 0x92, 0xca, 0x16, 0xc4, 0xcb, 0x83 } };
+        static const GUID BHID_StorageEnum_s32 = { 0x4621a4e3, 0xf0d6, 0x4773, { 0x8a, 0x9c, 0x46, 0xe7, 0x7b, 0x17, 0x48, 0x40 } };
+        static const GUID BHID_EnumItems_s32 = { 0x94f60519, 0x2850, 0x4924, { 0xaa, 0x5a, 0xd1, 0x5e, 0x84, 0x86, 0x80, 0x39 } };
+        static const GUID BHID_LinkTargetItem_s32 = { 0x3981e228, 0xf559, 0x11d3, { 0x8e, 0x3a, 0x00, 0xc0, 0x4f, 0x68, 0x37, 0xd5 } };
+        static const GUID BHID_ThumbnailHandler_s32 = { 0x7b2e650a, 0x8e20, 0x4f4a, { 0xb0, 0x9e, 0x65, 0x97, 0xaf, 0xc7, 0x2f, 0xb0 } };
+        static const GUID BHID_AssociationArray_s32 = { 0xbea9ef17, 0x82f1, 0x4f60, { 0x92, 0x84, 0x4f, 0x8d, 0xb7, 0x5c, 0x3b, 0xe9 } };
+        static const GUID BHID_EnumAssocHandlers_s32 = { 0xb8ab0b9c, 0xc2ec, 0x4f7a, { 0x91, 0x8d, 0x31, 0x49, 0x00, 0xe6, 0x28, 0x0a } };
+        if (bhid == BHID_Stream_s32 && !eff_path().empty()) {
+            auto gfa = TT_BUILTIN_FN("kernel32", GetFileAttributesW, DWORD, const WCHAR *);
+            DWORD a = gfa ? gfa(eff_path().c_str()) : 0xFFFFFFFFu;
+            if (a != 0xFFFFFFFFu && !(a & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */)) {
+                auto scs = TT_BUILTIN_FN("shlwapi", SHCreateStreamOnFileW, HRESULT, const WCHAR *, DWORD, void **);
+                tt::IUnknown *stm = nullptr;
+                if (scs && scs(eff_path().c_str(), 0 /* STGM_READ */, (void **)&stm) == S_OK && stm) {
+                    HRESULT hr = stm->QueryInterface(riid, ppv);
+                    stm->Release();
+                    return hr;
+                }
+            }
+        }
+        if (bhid == BHID_Storage_s32 || bhid == BHID_Stream_s32) {
+            IShellFolder_s32 *sf = nullptr;
+            HRESULT hr = BindToHandler(pbc, BHID_SFObject_s32, IID_IShellFolder_s32, (void **)&sf);
+            if (hr < 0 || !sf) return hr < 0 ? hr : E_NOINTERFACE;
+            hr = sf->QueryInterface(riid, ppv);
+            sf->Release();
+            return hr;
+        }
+        if (bhid == BHID_StorageEnum_s32 || bhid == BHID_EnumItems_s32) {
+            std::vector<IShellItem_s32 *> children;
+            IShellFolder_s32 *sf = nullptr;
+            if (BindToHandler(pbc, BHID_SFObject_s32, IID_IShellFolder_s32, (void **)&sf) == S_OK && sf) {
+                IEnumIDList_s32 *eidl = nullptr;
+                if (sf->EnumObjects(nullptr, 0x60 /* SHCONTF_FOLDERS|SHCONTF_NONFOLDERS */, &eidl) == S_OK && eidl) {
+                    void *child_pidl = nullptr;
+                    ULONG got = 0;
+                    while (eidl->Next(1, &child_pidl, &got) == S_OK && got == 1 && child_pidl) {
+                        tt_shell::Pidl full = tt_shell::pidl_concat(abs(), child_pidl);
+                        sh_free_mem(child_pidl);
+                        child_pidl = nullptr;
+                        if (auto *ci = new (std::nothrow) ShellItem2Impl(std::move(full))) children.push_back(ci);
+                    }
+                    eidl->Release();
+                }
+                sf->Release();
+            }
+            IEnumShellItems_s32 *en = new_enum_shell_items(children);
+            for (auto *ci : children) ci->Release();
+            if (!en) return E_OUTOFMEMORY;
+            HRESULT hr = en->QueryInterface(riid, ppv);
+            en->Release();
+            return hr;
+        }
+        if (bhid == BHID_AssociationArray_s32) {
+            auto ac = TT_BUILTIN_FN("shlwapi", AssocCreate, HRESULT, GUID, const GUID *, void **);
+            static const GUID CLSID_QueryAssociations_s32 = { 0xa07034fd, 0x6caa, 0x4954, { 0xac, 0x3f, 0x97, 0xa2, 0x72, 0x16, 0xf9, 0x8a } };
+            return ac ? ac(CLSID_QueryAssociations_s32, &riid, ppv) : E_NOTIMPL;
+        }
+        if (bhid == BHID_LinkTargetItem_s32 || bhid == BHID_EnumAssocHandlers_s32) return E_NOINTERFACE;
+        if (bhid == BHID_ThumbnailHandler_s32) return E_INVALIDARG;
         if (bhid == BHID_PropertyStore_s32) {
+            if (loc().kind == tt_shell::Ns::Desktop) return E_NOINTERFACE;
             return GetPropertyStore(0, riid, ppv);
         }
         return E_NOTIMPL;
@@ -817,6 +890,10 @@ public:
         return E_NOTIMPL;
     }
 };
+static IEnumShellItems_s32 *new_enum_shell_items(const std::vector<IShellItem_s32 *> &items)
+{
+    return new (std::nothrow) EnumShellItemsImpl(items);
+}
 
 class ShellItemArrayImpl final : public tt::Com<ShellItemArrayImpl, IShellItemArray_s32> {
     std::vector<IShellItem_s32 *> items_;

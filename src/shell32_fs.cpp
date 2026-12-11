@@ -1104,10 +1104,29 @@ static WINAPI HINSTANCE tt_FindExecutableW(const WCHAR *lpFile, const WCHAR *lpD
     }
 
     if (!file_exists_w(cand)) {
-        /* Try SearchPathW */
+        /* Search lpDirectory, CWD, System32, Windows, and PATH — NOT the calling EXE's directory (Windows FindExecutable) */
         auto sp = TT_BUILTIN_FN("kernel32", SearchPathW, DWORD, const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **);
+        auto gcd = TT_BUILTIN_FN("kernel32", GetCurrentDirectoryW, DWORD, DWORD, WCHAR *);
+        auto gsd = TT_BUILTIN_FN("kernel32", GetSystemDirectoryW, UINT, WCHAR *, UINT);
+        auto gwd = TT_BUILTIN_FN("kernel32", GetWindowsDirectoryW, UINT, WCHAR *, UINT);
+        auto gev = TT_BUILTIN_FN("kernel32", GetEnvironmentVariableW, DWORD, const WCHAR *, WCHAR *, DWORD);
+        wstr spath;
+        auto add_dir = [&](const wstr &d) { if (!d.empty()) { if (!spath.empty()) spath.push_back(u';'); spath += d; } };
+        if (lpDirectory) { wstr d; if (safe_read_w(lpDirectory, d)) add_dir(d); }
+        WCHAR tmp[512];
+        if (gcd) { DWORD n = gcd(512, tmp); if (n > 0 && n < 512) add_dir(wstr(tmp, n)); }
+        if (gsd) { UINT n = gsd(tmp, 512); if (n > 0 && n < 512) add_dir(wstr(tmp, n)); }
+        if (gwd) { UINT n = gwd(tmp, 512); if (n > 0 && n < 512) add_dir(wstr(tmp, n)); }
+        if (gev) {
+            DWORD pn = gev((const WCHAR *)u"PATH", nullptr, 0);
+            if (pn > 0 && pn < 32768) {
+                wstr pv(pn, 0);
+                DWORD got = gev((const WCHAR *)u"PATH", pv.data(), pn);
+                if (got > 0 && got < pn) { pv.resize(got); add_dir(pv); }
+            }
+        }
         WCHAR found[260] = { 0 };
-        DWORD n = sp ? sp(nullptr, file.c_str(), (const WCHAR *)u".exe", 260, found, nullptr) : 0;
+        DWORD n = (sp && !spath.empty()) ? sp(spath.c_str(), file.c_str(), (const WCHAR *)u".exe", 260, found, nullptr) : 0;
         if (n > 0 && n < 260) {
             cand.assign(found, n);
         } else {
@@ -1130,6 +1149,9 @@ static WINAPI HINSTANCE tt_FindExecutableW(const WCHAR *lpFile, const WCHAR *lpD
         if (aqs) {
             DWORD len = 260;
             if (aqs(0, 2 /* ASSOCSTR_EXECUTABLE */, ext.c_str(), (const WCHAR *)u"open", lpResult, &len) == S_OK && lpResult[0])
+                return (HINSTANCE)(uintptr_t)42;
+            len = 260;
+            if (aqs(0, 2 /* ASSOCSTR_EXECUTABLE */, ext.c_str(), nullptr, lpResult, &len) == S_OK && lpResult[0])
                 return (HINSTANCE)(uintptr_t)42;
         }
     }

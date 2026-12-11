@@ -294,7 +294,42 @@ static WINAPI int tt_wvnsprintfA(char *buf, int cap, const char *fmt, uint64_t *
     if (!buf || !fmt) return -1;
     if (cap < 0) { if (tt_mem_writable(buf, 1)) buf[0] = 0; return -1; }
     if (cap == 0) return -1;
-    int r = f(buf, (size_t)cap, fmt, ap);
+    std::string norm;
+    const char *use_fmt = fmt;
+    if (strstr(fmt, "ll")) {
+        /* Windows wnsprintfA/ntdll _snprintf treat pairs of 'l' before %s/%S as 64-bit length modifiers (ignored for strings),
+         * so %lls/%lllls stay narrow while %ls/%llls are wide. Strip 'll' pairs on %s/%S when no h/w overrides them. */
+        bool changed = false;
+        for (const char *p = fmt; *p; ) {
+            if (*p != '%') { norm.push_back(*p++); continue; }
+            if (p[1] == '%') { norm.append("%%"); p += 2; continue; }
+            const char *spec = p++;
+            while (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0') p++;
+            if (*p == '*') p++; else while (*p >= '0' && *p <= '9') p++;
+            if (*p == '.') { p++; if (*p == '*') p++; else while (*p >= '0' && *p <= '9') p++; }
+            const char *len_start = p;
+            bool has_hw = false;
+            int lcount = 0;
+            for (;;) {
+                if (*p == 'l') { lcount++; p++; }
+                else if (*p == 'h' || *p == 'w') { has_hw = true; p++; }
+                else if (*p == 'I') { p++; if ((p[0] == '3' && p[1] == '2') || (p[0] == '6' && p[1] == '4')) p += 2; }
+                else if (*p == 'j' || *p == 'z' || *p == 't' || *p == 'L' || *p == 'T') p++;
+                else break;
+            }
+            if ((*p == 's' || *p == 'S') && !has_hw && lcount >= 2) {
+                norm.append(spec, len_start);
+                if (lcount & 1) norm.push_back('l');
+                norm.push_back(*p++);
+                changed = true;
+            } else {
+                if (*p) p++;
+                norm.append(spec, p);
+            }
+        }
+        if (changed) use_fmt = norm.c_str();
+    }
+    int r = f(buf, (size_t)cap, use_fmt, ap);
     if (r < 0 || r >= cap) { buf[cap - 1] = 0; return -1; }
     return r;
 }

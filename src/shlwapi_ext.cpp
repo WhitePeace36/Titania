@@ -877,13 +877,13 @@ static WINAPI HRESULT tt_MLBuildResURLA(const char *lib_name, HMODULE mod, DWORD
 static WINAPI LRESULT tt_SHSendMessageBroadcastW(UINT msg, WPARAM wp, LPARAM lp)
 {
     return U32(SendMessageTimeoutW, LRESULT, HWND, UINT, WPARAM, LPARAM, UINT, UINT, DWORD_PTR *)(
-        (HWND)(intptr_t)-1 /* HWND_BROADCAST */, msg, wp, lp, 0x0002 /* SMTO_ABORTIFHUNG */, 2000, nullptr);
+        (HWND)(ULONG_PTR)0xFFFF /* HWND_BROADCAST */, msg, wp, lp, 0x0002 /* SMTO_ABORTIFHUNG */, 2000, nullptr);
 }
 
 static WINAPI LRESULT tt_SHSendMessageBroadcastA(UINT msg, WPARAM wp, LPARAM lp)
 {
     return U32(SendMessageTimeoutA, LRESULT, HWND, UINT, WPARAM, LPARAM, UINT, UINT, DWORD_PTR *)(
-        (HWND)(intptr_t)-1 /* HWND_BROADCAST */, msg, wp, lp, 0x0002 /* SMTO_ABORTIFHUNG */, 2000, nullptr);
+        (HWND)(ULONG_PTR)0xFFFF /* HWND_BROADCAST */, msg, wp, lp, 0x0002 /* SMTO_ABORTIFHUNG */, 2000, nullptr);
 }
 
 static WINAPI HGDIOBJ tt_SHCreateShellPalette(HDC hdc)

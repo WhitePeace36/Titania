@@ -92,6 +92,7 @@ enum : DWORD {
     CDERR_INITIALIZATION_ = 2,
     CDERR_NOHOOK_ = 0x000B,
     CDERR_NOHINSTANCE_ = 0x0004,
+    CDERR_FINDRESFAILURE_ = 0x0006,
     CFERR_NOFONTS_ = 0x2001,
     CFERR_MAXLESSTHANMIN_ = 0x2002,
     FRERR_BUFFERLENGTHZERO_ = 0x4001,
@@ -107,9 +108,11 @@ enum : DWORD {
     FR_REPLACEALL_ = 0x00000020,
     FR_DIALOGTERM_ = 0x00000040,
     FR_ENABLEHOOK_ = 0x00000100,
+    FR_ENABLETEMPLATE_ = 0x00000200,
     FR_NOUPDOWN_ = 0x00000400,
     FR_NOMATCHCASE_ = 0x00000800,
     FR_NOWHOLEWORD_ = 0x00001000,
+    FR_ENABLETEMPLATEHANDLE_ = 0x00002000,
     FR_HIDEUPDOWN_ = 0x00004000,
     FR_HIDEMATCHCASE_ = 0x00008000,
     FR_HIDEWHOLEWORD_ = 0x00010000,
@@ -129,6 +132,7 @@ enum : DWORD {
     CF_INITTOLOGFONTSTRUCT_ = 0x00000040,
     CF_EFFECTS_ = 0x00000100,
     CF_LIMITSIZE_ = 0x00002000,
+    CF_NOSCRIPTSEL_ = 0x00800000,
 };
 
 /* Standard dlgs.h control IDs */
@@ -416,13 +420,18 @@ HWND find_replace_common(FINDREPLACE_ *fr, bool replace, bool wide)
         tt_comdlg_set_error(FRERR_BUFFERLENGTHZERO_);
         return nullptr;
     }
-    if (replace && (!fr->lpstrReplaceWith || fr->wReplaceWithLen == 0 || !tt_probe_write_range(fr->lpstrReplaceWith, (size_t)fr->wReplaceWithLen * csz, &st))) {
+    if (replace && (!fr->lpstrReplaceWith || (fr->wReplaceWithLen && !tt_probe_write_range(fr->lpstrReplaceWith, (size_t)fr->wReplaceWithLen * csz, &st)))) {
         tt_comdlg_set_error(FRERR_BUFFERLENGTHZERO_);
         return nullptr;
     }
     if ((fr->Flags & FR_ENABLEHOOK_) && !fr->lpfnHook) {
         tt_comdlg_set_error(CDERR_NOHOOK_);
         return nullptr;
+    }
+    if (fr->Flags & FR_ENABLETEMPLATEHANDLE_) {
+        if (!fr->hInstance) { tt_comdlg_set_error(CDERR_NOHINSTANCE_); return nullptr; }
+    } else if (fr->Flags & FR_ENABLETEMPLATE_) {
+        if (!fr->hInstance || !fr->lpTemplateName) { tt_comdlg_set_error(CDERR_FINDRESFAILURE_); return nullptr; }
     }
 
     UI("user32", RegisterWindowMessageW, UINT (WINAPI *)(const WCHAR *));
@@ -588,7 +597,19 @@ struct cf_state {
     bool wide = true;
     LOGFONTW_ lf = {};
     INT point_size = 100;
+    std::vector<std::pair<cd_wstr, BYTE>> face_charsets;
 };
+
+static bool cf_ieq(const WCHAR *a, const char *b)
+{
+    while (*a && *b) {
+        WCHAR ca = *a++, cb = (WCHAR)(unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'Z') ca += 32;
+        if (cb >= 'A' && cb <= 'Z') cb += 32;
+        if (ca != cb) return false;
+    }
+    return *a == 0 && *b == 0;
+}
 
 static int WINAPI enum_font_cb(const void *elf, const void *ntm, DWORD font_type, LPARAM lp)
 {
@@ -596,6 +617,14 @@ static int WINAPI enum_font_cb(const void *elf, const void *ntm, DWORD font_type
     HWND d = (HWND)lp;
     const LOGFONTW_ *lf = (const LOGFONTW_ *)elf;
     if (lf && lf->lfFaceName[0]) {
+        if (cf_state *s = (cf_state *)get_dlg_state(d)) {
+            cd_wstr fn(lf->lfFaceName);
+            bool seen = false;
+            for (const auto &fc : s->face_charsets) {
+                if (fc.first == fn) { seen = true; break; }
+            }
+            if (!seen) s->face_charsets.push_back({ std::move(fn), lf->lfCharSet });
+        }
         if (dlg_send(d, cmb1, 0x0158 /* CB_FINDSTRINGEXACT */, (WPARAM)-1, (LPARAM)lf->lfFaceName) == -1)
             dlg_send(d, cmb1, 0x0143 /* CB_ADDSTRING */, 0, (LPARAM)lf->lfFaceName);
     }
@@ -680,6 +709,19 @@ INT_PTR WINAPI cf_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp)
             }
             s->lf.lfStrikeOut = is_checked(d, chx1) ? 1 : 0;
             s->lf.lfUnderline = is_checked(d, chx2) ? 1 : 0;
+            if (s->cf->Flags & CF_NOSCRIPTSEL_) {
+                s->lf.lfCharSet = 1 /* DEFAULT_CHARSET */;
+            } else {
+                bool found_sym = cf_ieq(s->lf.lfFaceName, "Symbol") || cf_ieq(s->lf.lfFaceName, "Wingdings") ||
+                                 cf_ieq(s->lf.lfFaceName, "Webdings") || cf_ieq(s->lf.lfFaceName, "Marlett");
+                for (const auto &fc : s->face_charsets) {
+                    if (fc.first == s->lf.lfFaceName) {
+                        if (fc.second == 2 /* SYMBOL_CHARSET */) found_sym = true;
+                        break;
+                    }
+                }
+                if (found_sym) s->lf.lfCharSet = 2 /* SYMBOL_CHARSET */;
+            }
             end_dlg(d, IDOK_);
             return TRUE;
         }

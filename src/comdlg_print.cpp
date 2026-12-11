@@ -742,16 +742,24 @@ HRESULT print_dlg_ex(PRINTDLGEX_ *pd, bool wide)
     tt_comdlg_set_error(0);
     if (!pd || pd->lStructSize != sizeof(PRINTDLGEX_)) return E_INVALIDARG_;
     DWORD f = pd->Flags;
+    UI("user32", IsWindow, BOOL (WINAPI *)(HWND));
     if (f & PD_RETURNDEFAULT) {
         if (pd->hDevMode || pd->hDevNames) { tt_comdlg_set_error(PDERR_RETDEFFAILURE); return E_INVALIDARG_; }
+        if (pd->hwndOwner) {
+            if (!IsWindow_(pd->hwndOwner)) return E_HANDLE_;
+            if (pd->nStartPage != 0xFFFFFFFFu /* START_PAGE_GENERAL */ && pd->nStartPage >= pd->nPropertyPages)
+                return E_INVALIDARG_;
+            if (!(f & PD_NOPAGENUMS) && (pd->nPageRanges > pd->nMaxPageRanges || !pd->nMaxPageRanges || !pd->lpPageRanges))
+                return E_INVALIDARG_;
+        }
         choice c;
         if (!choice_from_handles(&c, nullptr, nullptr, wide)) return E_INVALIDARG_;
         if (!choice_to_handles(c, &pd->hDevMode, &pd->hDevNames)) return E_OUTOFMEMORY_;
         if (f & (PD_RETURNDC | PD_RETURNIC)) pd->hDC = choice_dc(c, !(f & PD_RETURNDC));
         return S_OK;
     }
-    UI("user32", IsWindow, BOOL (WINAPI *)(HWND));
     if (!pd->hwndOwner || !IsWindow_(pd->hwndOwner)) return E_HANDLE_;
+    if (pd->nStartPage != 0xFFFFFFFFu /* START_PAGE_GENERAL */ && pd->nStartPage >= pd->nPropertyPages) return E_INVALIDARG_;
     if (!(f & PD_NOPAGENUMS) && (pd->nPageRanges > pd->nMaxPageRanges || (pd->nMaxPageRanges && !pd->lpPageRanges) || !pd->nMaxPageRanges)) return E_INVALIDARG_;
     if (pd->lpCallback || pd->nPropertyPages || f & (PD_ENABLEPRINTTEMPLATE | PD_ENABLEPRINTTEMPLATEHANDLE))
         TT_FIXME("PrintDlgEx callbacks/property pages/templates are not supported: the builtin dialog shows without them\n");

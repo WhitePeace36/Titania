@@ -1139,6 +1139,52 @@ std::u16string pv_to_u16(const PV &v, bool *ok)
         }
         return out;
     }
+    case VT_VECTOR | VT_I1: case VT_VECTOR | VT_UI1:
+    case VT_VECTOR | VT_I2: case VT_VECTOR | VT_UI2:
+    case VT_VECTOR | VT_I4: case VT_VECTOR | VT_UI4:
+    case VT_VECTOR | VT_I8: case VT_VECTOR | VT_UI8:
+    case VT_VECTOR | VT_R4: case VT_VECTOR | VT_R8: {
+        std::u16string out;
+        USHORT elem_vt = v.vt & VT_TYPEMASK;
+        const BYTE *p = (const BYTE *)v.ca.pElems;
+        for (ULONG i = 0; i < v.ca.cElems; i++) {
+            if (i) out += u"; ";
+            if (!p) continue;
+            char b2[64] = {};
+            switch (elem_vt) {
+            case VT_I1: snprintf(b2, sizeof b2, "%d", (int)((const signed char *)p)[i]); break;
+            case VT_UI1: snprintf(b2, sizeof b2, "%u", (unsigned)p[i]); break;
+            case VT_I2: snprintf(b2, sizeof b2, "%d", (int)((const short *)p)[i]); break;
+            case VT_UI2: snprintf(b2, sizeof b2, "%u", (unsigned)((const USHORT *)p)[i]); break;
+            case VT_I4: snprintf(b2, sizeof b2, "%d", (int)((const LONG *)p)[i]); break;
+            case VT_UI4: snprintf(b2, sizeof b2, "%u", (unsigned)((const ULONG *)p)[i]); break;
+            case VT_I8: snprintf(b2, sizeof b2, "%lld", (long long)((const int64_t *)p)[i]); break;
+            case VT_UI8: snprintf(b2, sizeof b2, "%llu", (unsigned long long)((const uint64_t *)p)[i]); break;
+            case VT_R4: snprintf(b2, sizeof b2, "%g", (double)((const float *)p)[i]); break;
+            case VT_R8: snprintf(b2, sizeof b2, "%g", ((const double *)p)[i]); break;
+            }
+            for (const char *c = b2; *c; c++) out.push_back((char16_t)(unsigned char)*c);
+        }
+        return out;
+    }
+    case VT_FILETIME_: {
+        struct SYSTIME_ { WORD y, m, dow, d, hh, mm, ss, ms; } st = {};
+        typedef BOOL (WINAPI *ft2st_t)(const void *, void *);
+        static const ft2st_t fn = lookup_api<ft2st_t>("kernel32", "FileTimeToSystemTime");
+        if (!fn || !fn(&v.uhVal, &st)) { *ok = false; return {}; }
+        snprintf(buf, sizeof buf, "%04u/%02u/%02u:%02u:%02u:%02u.%03u",
+                 st.y, st.m, st.d, st.hh, st.mm, st.ss, st.ms);
+        break;
+    }
+    case VT_DATE: {
+        struct SYSTIME_ { WORD y, m, dow, d, hh, mm, ss, ms; } st = {};
+        typedef INT (WINAPI *vt2st_t)(double, void *);
+        static const vt2st_t fn = lookup_api<vt2st_t>("oleaut32", "VariantTimeToSystemTime");
+        if (!fn || !fn(v.dblVal, &st)) { *ok = false; return {}; }
+        snprintf(buf, sizeof buf, "%04u/%02u/%02u:%02u:%02u:%02u.%03u",
+                 st.y, st.m, st.d, st.hh, st.mm, st.ss, st.ms);
+        break;
+    }
     default: *ok = false; return {};
     }
     std::u16string out;
@@ -1151,6 +1197,12 @@ bool pv_is_empty(const PV &v)
     if (v.vt == VT_EMPTY || v.vt == VT_NULL) return true;
     if (v.vt == VT_CLSID && !v.puuid) return true;
     if ((v.vt & VT_VECTOR) && v.ca.cElems == 0) return true;
+    if ((v.vt & (VT_ARRAY | VT_BYREF)) == VT_ARRAY) {
+        void *psa = v.punkVal;
+        if (!psa || sa_get_dim(psa) != 1) return true;
+        LONG lb = 0, ub = -1;
+        if (sa_get_lbound(psa, 1, &lb) < 0 || sa_get_ubound(psa, 1, &ub) < 0 || ub < lb) return true;
+    }
     return false;
 }
 
@@ -1379,7 +1431,32 @@ static WINAPI INT tt_PropVariantCompareEx(const PROPVARIANT *p1, const PROPVARIA
     /* Numeric (and numeric vs string conversion) */
     NumVal n1 = pv_as_num(v1), n2 = pv_as_num(v2);
     if (n1.kind != NumKind::None) {
-        if (n2.kind != NumKind::None) return cmp_num(n1, n2);
+        if (n2.kind != NumKind::None) {
+            /* Windows coerces rhs to lhs's type first; out-of-range rhs fails conversion -> -1 */
+            auto fits_vt = [](USHORT dst_vt, const NumVal &n) -> bool {
+                auto in_s = [&](int64_t lo, int64_t hi) {
+                    if (n.kind == NumKind::Signed) return n.s >= lo && n.s <= hi;
+                    if (n.kind == NumKind::Unsigned) return n.u <= (uint64_t)hi;
+                    return n.d >= (double)lo && n.d <= (double)hi;
+                };
+                auto in_u = [&](uint64_t hi) {
+                    if (n.kind == NumKind::Signed) return n.s >= 0 && (uint64_t)n.s <= hi;
+                    if (n.kind == NumKind::Unsigned) return n.u <= hi;
+                    return n.d >= 0.0 && n.d <= (double)hi;
+                };
+                switch (dst_vt) {
+                case VT_I1: return in_s(-128, 127);
+                case VT_I2: return in_s(-32768, 32767);
+                case VT_I4: case VT_INT: return in_s(-2147483648LL, 2147483647LL);
+                case VT_UI1: return in_u(0xFFu);
+                case VT_UI2: return in_u(0xFFFFu);
+                case VT_UI4: case VT_UINT: return in_u(0xFFFFFFFFu);
+                default: return true;
+                }
+            };
+            if (!fits_vt(v1.vt, n2)) return -1;
+            return cmp_num(n1, n2);
+        }
         if (v2.vt == VT_LPWSTR || v2.vt == VT_BSTR) {
             NumVal parsed;
             if (parse_wstr_num(v2.pwszVal, n1.kind, &parsed)) return cmp_num(n1, parsed);
@@ -1413,6 +1490,8 @@ static WINAPI INT tt_VariantCompare(const void *p1, const void *p2)
     if (e1 && e2) return 0;
     if (e1) return -1;
     if (e2) return 1;
+    if (v1.vt == VT_INT || v1.vt == VT_UINT || v1.vt == VT_I1 ||
+        v2.vt == VT_INT || v2.vt == VT_UINT || v2.vt == VT_I1) return 0;
 
     NumVal n1 = var_as_num(v1), n2 = var_as_num(v2);
     if (n1.kind != NumKind::None && n2.kind != NumKind::None) return cmp_num(n1, n2);
@@ -1423,18 +1502,7 @@ static WINAPI INT tt_VariantCompare(const void *p1, const void *p2)
         return wcscmp_w(a, b);
     }
 
-    if (v1.vt == VT_BSTR && n2.kind != NumKind::None) {
-        NumVal parsed;
-        if (parse_wstr_num(v1.bstrVal, n2.kind, &parsed)) return cmp_num(parsed, n2);
-        return 1;
-    }
-    if (n1.kind != NumKind::None && v2.vt == VT_BSTR) {
-        NumVal parsed;
-        if (parse_wstr_num(v2.bstrVal, n1.kind, &parsed)) return cmp_num(n1, parsed);
-        return -1;
-    }
-
-    return -1;
+    return 0;
 }
 
 static WINAPI HRESULT tt_PSGetPropertyKeyFromName(const WCHAR *name, PROPERTYKEY *pkey)
@@ -1479,7 +1547,13 @@ static WINAPI HRESULT tt_PSStringFromPropertyKey(const PROPERTYKEY *pkey, WCHAR 
     char pid_s[16];
     int pid_n = snprintf(pid_s, sizeof pid_s, "%u", (unsigned)k.pid);
     UINT total = 38 + 1 + (UINT)pid_n;   /* "{...} <pid>" */
+    if (cch <= 40 /* GUIDSTRING_MAX + 1 */) return HRESULT_INSUFFICIENT_BUFFER_;
     if (cch < total + 1) {
+        memcpy(psz, gw, 38 * sizeof(WCHAR));
+        psz[38] = ' ';
+        psz[39] = 0;
+        for (UINT i = 0; i < cch - 40 && i + 1 < (UINT)pid_n; i++)
+            psz[40 + i] = (WCHAR)(unsigned char)pid_s[pid_n - 2 - (int)i];
         psz[0] = 0;
         return HRESULT_INSUFFICIENT_BUFFER_;
     }
@@ -1494,27 +1568,41 @@ static WINAPI HRESULT tt_PSPropertyKeyFromString(const WCHAR *psz, PROPERTYKEY *
     if (!psz || !pkey) return E_POINTER_;
     PROPERTYKEY k = {};
     memcpy(pkey, &k, sizeof k);
-    if (!parse_braced_guid(psz, &k.fmtid)) return E_INVALIDARG_;
+    /* Incremental GUID parse: Windows writes each completed field into pkey->fmtid even on failure */
+    uint32_t tmp = 0;
+    if (psz[0] != '{') return E_INVALIDARG_;
+    if (!parse_hex_u32(psz + 1, 8, &tmp)) return E_INVALIDARG_;
+    k.fmtid.d1 = tmp;
+    if (psz[9] != '-' || !parse_hex_u32(psz + 10, 4, &tmp)) { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
+    k.fmtid.d2 = (WORD)tmp;
+    if (psz[14] != '-' || !parse_hex_u32(psz + 15, 4, &tmp)) { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
+    k.fmtid.d3 = (WORD)tmp;
+    if (psz[19] != '-' || !parse_hex_u32(psz + 20, 2, &tmp)) { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
+    k.fmtid.d4[0] = (BYTE)tmp;
+    if (!parse_hex_u32(psz + 22, 2, &tmp)) { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
+    k.fmtid.d4[1] = (BYTE)tmp;
+    if (psz[24] != '-') { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
+    for (int i = 0; i < 5; i++) {
+        if (!parse_hex_u32(psz + 25 + i * 2, 2, &tmp)) { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
+        k.fmtid.d4[2 + i] = (BYTE)tmp;
+    }
+    if (!parse_hex_u32(psz + 35, 2, &tmp) || psz[37] != '}') { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
+    k.fmtid.d4[7] = (BYTE)tmp;
+
     const WCHAR *p = psz + 38;
-    if (!*p) return E_INVALIDARG_;
-    bool has_comma = false, has_minus = false;
-    while (*p == ' ' || *p == ',') {
-        if (*p == ',') {
-            if (has_comma) { memcpy(pkey, &k, sizeof k); return S_OK; }
-            has_comma = true;
-        }
+    while (*p == ' ') p++;
+    if (!*p) { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
+
+    bool has_minus = false;
+    if (*p == ',') {
         p++;
-    }
-    if (!*p) return E_INVALIDARG_;
-    if (has_comma) {
-        if (*p == '-') { has_minus = true; p++; }
-    } else {
-        if (*p == '-') p++;
         while (*p == ' ') p++;
         if (*p == '-') { has_minus = true; p++; }
+    } else if (*p == '-') {
+        p++;
         while (*p == ' ') p++;
+        if (*p == '-') { has_minus = true; p++; }
     }
-    if (*p < '0' || *p > '9') return E_INVALIDARG_;
     DWORD pid = 0;
     while (*p >= '0' && *p <= '9') {
         pid = pid * 10u + (DWORD)(*p - '0');
@@ -1620,6 +1708,22 @@ static WINAPI HRESULT tt_PropVariantToBuffer(const PROPVARIANT *ppropvar, void *
 {
     if (!ppropvar || (!pv && cb)) return E_INVALIDARG_;
     PV v = read_pv(ppropvar);
+    if (v.vt == (VT_ARRAY | VT_UI1)) {
+        void *psa = v.punkVal;
+        if (!psa || sa_get_dim(psa) != 1 || sa_get_elemsize(psa) != 1) return E_INVALIDARG_;
+        LONG lb = 0, ub = -1;
+        if (sa_get_lbound(psa, 1, &lb) < 0 || sa_get_ubound(psa, 1, &ub) < 0) return E_FAIL_;
+        int64_t diff = (int64_t)ub - (int64_t)lb + 1;
+        if (diff < (int64_t)cb) return E_FAIL_;
+        if (cb > 0) {
+            void *data = nullptr;
+            HRESULT hr = sa_access(psa, &data);
+            if (hr < 0) return hr;
+            memcpy(pv, data, cb);
+            sa_unaccess(psa);
+        }
+        return S_OK;
+    }
     if (v.vt != (VT_VECTOR | VT_UI1) && v.vt != VT_BLOB) return E_INVALIDARG_;
     if (v.ca.cElems < cb) return E_FAIL_;
     if (cb > 0) {
@@ -1851,9 +1955,10 @@ static WINAPI HRESULT tt_PropVariantToFileTime(const PROPVARIANT *p, DWORD flags
 {
     (void)flags;
     if (!p || !ftOut) return E_INVALIDARG_;
+    PV v = read_pv(p);
+    if (v.vt == VT_EMPTY) return E_INVALIDARG_;
     uint64_t zero = 0;
     memcpy(ftOut, &zero, sizeof zero);
-    PV v = read_pv(p);
     if (v.vt == VT_FILETIME_) {
         memcpy(ftOut, &v.uhVal, sizeof v.uhVal);
         return S_OK;
@@ -1878,8 +1983,13 @@ static WINAPI HRESULT tt_PropVariantToBSTR(const PROPVARIANT *ppropvar, WCHAR **
         return *pbstrOut ? S_OK : E_OUTOFMEMORY_;
     }
     if (v.vt == VT_BSTR) {
-        UINT len = bstr_len(v.pwszVal);
-        *pbstrOut = bstr_alloc_len(v.pwszVal ? v.pwszVal : (const WCHAR *)u"", len);
+        const WCHAR *s = v.pwszVal ? v.pwszVal : (const WCHAR *)u"";
+        *pbstrOut = bstr_alloc_len(s, (UINT)tt_wcslen(s));
+        return *pbstrOut ? S_OK : E_OUTOFMEMORY_;
+    }
+    if (v.vt == VT_BOOL) {
+        const WCHAR *s = v.boolVal ? (const WCHAR *)u"1" : (const WCHAR *)u"0";
+        *pbstrOut = bstr_alloc_len(s, 1);
         return *pbstrOut ? S_OK : E_OUTOFMEMORY_;
     }
     bool ok = false;
@@ -2103,6 +2213,7 @@ static WINAPI HRESULT tt_PropVariantToVariant(const PROPVARIANT *pPropVar, void 
             return S_OK;
         }
     }
+    if (v.vt == 0xFFFF /* VT_ILLEGAL */ || (v.vt & VT_TYPEMASK) > 73) return E_OUTOFMEMORY_;
     return E_INVALIDARG_;
 }
 
@@ -2217,7 +2328,8 @@ static WINAPI HRESULT tt_VariantToPropVariant(const void *pVar, PROPVARIANT *pPr
                 hr = E_INVALIDARG_;
             }
         } else {
-            hr = E_INVALIDARG_;
+            hr = (src.vt == 0xFFFF /* VT_ILLEGAL */) ? (HRESULT)0x80028CA0 /* TYPE_E_TYPEMISMATCH */
+                                                     : (HRESULT)0x80020008 /* DISP_E_BADVARTYPE */;
         }
         break;
     }
@@ -2318,11 +2430,41 @@ static HRESULT pv_change_type_staged(PROPVARIANT *dst, const PROPVARIANT *ppropv
         return S_OK;
     }
     if (vt == VT_UI1 || vt == VT_UI2 || vt == VT_UI4 || vt == VT_UINT || vt == VT_UI8) {
-        typedef HRESULT (WINAPI *fn_t)(const PROPVARIANT *, ULONGLONG *);
-        static const fn_t to64 = lookup_api<fn_t>("propsys", "PropVariantToUInt64");
         ULONGLONG v = 0;
-        HRESULT hr = to64(ppropvarSrc, &v);
-        if (hr < 0) return hr;
+        if (src.vt == VT_EMPTY || src.vt == VT_NULL) {
+            v = 0;
+        } else if (src.vt == VT_LPSTR || src.vt == VT_LPWSTR || src.vt == VT_BSTR) {
+            std::string s8;
+            if (src.vt == VT_LPSTR) {
+                if (!src.pszVal) return (HRESULT)0x80028CA0 /* TYPE_E_TYPEMISMATCH */;
+                s8 = src.pszVal;
+            } else {
+                if (!src.pwszVal) return (HRESULT)0x80028CA0 /* TYPE_E_TYPEMISMATCH */;
+                char *u = tt_w2u(src.pwszVal, -1);
+                if (!u) return E_OUTOFMEMORY_;
+                s8 = u; free(u);
+            }
+            const char *p = s8.c_str();
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p == '-') return (HRESULT)0x80028CA0 /* TYPE_E_TYPEMISMATCH */;
+            if (*p == '+') p++;
+            if (!*p) return (HRESULT)0x80028CA0 /* TYPE_E_TYPEMISMATCH */;
+            int base = 10;
+            if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) { base = 16; p += 2; }
+            char *end = nullptr;
+            errno = 0;
+            unsigned long long uv = strtoull(p, &end, base);
+            if (end == p) return (HRESULT)0x80028CA0 /* TYPE_E_TYPEMISMATCH */;
+            while (*end == ' ' || *end == '\t') end++;
+            if (*end) return (HRESULT)0x80028CA0 /* TYPE_E_TYPEMISMATCH */;
+            if (errno == ERANGE) return HRESULT_ARITH_OVERFLOW_;
+            v = (ULONGLONG)uv;
+        } else {
+            typedef HRESULT (WINAPI *fn_t)(const PROPVARIANT *, ULONGLONG *);
+            static const fn_t to64 = lookup_api<fn_t>("propsys", "PropVariantToUInt64");
+            HRESULT hr = to64(ppropvarSrc, &v);
+            if (hr < 0) return hr;
+        }
         PV d = {}; d.vt = vt;
         if (vt == VT_UI1) { if (v > 0xFFull) return HRESULT_ARITH_OVERFLOW_; d.bVal = (BYTE)v; }
         else if (vt == VT_UI2) { if (v > 0xFFFFull) return HRESULT_ARITH_OVERFLOW_; d.uiVal = (USHORT)v; }

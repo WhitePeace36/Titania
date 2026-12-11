@@ -639,7 +639,7 @@ HRESULT WINAPI PersistFile::Save(const WCHAR *name, BOOL remember)
     auto create = k32<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("CreateFileW");
     auto write = k32<BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *)>("WriteFile");
     auto close = k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle");
-    HANDLE h = create(target.c_str(), 0x40000000 /* GENERIC_WRITE */, 0, nullptr, 2 /* CREATE_ALWAYS */, 0x80 /* NORMAL */, nullptr);
+    HANDLE h = create(target.c_str(), 0x40000000 /* GENERIC_WRITE */, 1 /* FILE_SHARE_READ */, nullptr, 2 /* CREATE_ALWAYS */, 0x80 /* NORMAL */, nullptr);
     if (h == (HANDLE)(LONG_PTR)-1) return HR_WIN32(last_error());
     DWORD put = 0;
     BOOL ok = write(h, img.data(), (DWORD)img.size(), &put, nullptr) && put == img.size();

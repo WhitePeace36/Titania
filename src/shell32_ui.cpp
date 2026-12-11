@@ -317,6 +317,14 @@ struct IOleCommandTarget_u32 : tt::IUnknown {
     virtual HRESULT WINAPI Exec(const GUID *pguidCmdGroup, DWORD nCmdID, DWORD nCmdexecopt, void *pvaIn, void *pvaOut) = 0;
 };
 
+struct IPersistHistory_u32 : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *g) = 0;
+    virtual HRESULT WINAPI LoadHistory(void *pStream, void *pbc) = 0;
+    virtual HRESULT WINAPI SaveHistory(void *pStream) = 0;
+    virtual HRESULT WINAPI SetPositionCookie(DWORD dwPositioncookie) = 0;
+    virtual HRESULT WINAPI GetPositionCookie(DWORD *pdwPositioncookie) = 0;
+};
+
 struct IFolderView_u32 : tt::IUnknown {
     virtual HRESULT WINAPI GetCurrentViewMode(UINT *mode) = 0;
     virtual HRESULT WINAPI SetCurrentViewMode(UINT mode) = 0;
@@ -938,6 +946,32 @@ public:
                 if (view_dual_) { view_dual_->AddRef(); *ppv = view_dual_; return S_OK; }
                 return E_FAIL;
             }
+            static const GUID IID_IPersistHistory_u32 = { 0x91a565c1, 0xe38f, 0x11d0, { 0x94, 0xbf, 0x00, 0xa0, 0xc9, 0x05, 0x5c, 0xbf } };
+            if (*p == IID_IPersistHistory_u32) {
+                struct ViewPersistHistory final : public IPersistHistory_u32 {
+                    LONG refs = 1;
+                    HRESULT WINAPI QueryInterface(const GUID &riid, void **out) override {
+                        if (!out) return E_POINTER;
+                        *out = nullptr;
+                        const GUID *q = tt_refiid_ptr(riid);
+                        if (!q) return E_POINTER;
+                        static const GUID IID_IPersist_u32 = { 0x0000010c, 0x0000, 0x0000, { 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+                        if (*q == IID_IUnknown_u32 || *q == IID_IPersist_u32 || *q == IID_IPersistHistory_u32) { AddRef(); *out = this; return S_OK; }
+                        return E_NOINTERFACE;
+                    }
+                    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+                    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+                    HRESULT WINAPI GetClassID(GUID *g) override { if (!g) return E_POINTER; memset(g, 0, sizeof *g); return S_OK; }
+                    HRESULT WINAPI LoadHistory(void *, void *) override { return S_OK; }
+                    HRESULT WINAPI SaveHistory(void *) override { return S_OK; }
+                    HRESULT WINAPI SetPositionCookie(DWORD) override { return S_OK; }
+                    HRESULT WINAPI GetPositionCookie(DWORD *c) override { if (!c) return E_POINTER; *c = 0; return S_OK; }
+                };
+                ViewPersistHistory *ph = new (std::nothrow) ViewPersistHistory();
+                if (!ph) return E_OUTOFMEMORY;
+                *ppv = ph;
+                return S_OK;
+            }
             return E_NOINTERFACE;
         }
         return E_NOTIMPL;
@@ -985,6 +1019,12 @@ public:
         if (mode == (UINT)-1) mode = 1 /* FVM_ICON */;
         else if (mode < 1 /* FVM_FIRST */ || mode > 8 /* FVM_LAST */) return S_OK;
         fs_.ViewMode = mode;
+        if (list_hwnd_) {
+            if (auto sm = TT_BUILTIN_FN("user32", SendMessageW, LRESULT, HWND, UINT, WPARAM, LPARAM)) {
+                sm(list_hwnd_, 0x000B /* WM_SETREDRAW */, 0, 0);
+                sm(list_hwnd_, 0x000B /* WM_SETREDRAW */, 1, 0);
+            }
+        }
         return S_OK;
     }
     HRESULT WINAPI GetFolder(const GUID &riid, void **ppv) override
@@ -1016,8 +1056,13 @@ public:
     HRESULT WINAPI GetSelectionMarkedItem(int *item) override
     {
         if (!item || !tt_mem_writable(item, sizeof(*item))) return E_POINTER;
-        *item = -1;
-        return S_FALSE;
+        int idx = -1;
+        if (list_hwnd_) {
+            if (auto sm = TT_BUILTIN_FN("user32", SendMessageW, LRESULT, HWND, UINT, WPARAM, LPARAM))
+                idx = (int)sm(list_hwnd_, 0x1042 /* LVM_GETSELECTIONMARK */, 0, 0);
+        }
+        *item = idx;
+        return idx >= 0 ? S_OK : S_FALSE;
     }
     HRESULT WINAPI GetFocusedItem(int *item) override
     {
@@ -1033,7 +1078,7 @@ public:
     }
     HRESULT WINAPI GetSpacing(POINT_u32 *pt) override
     {
-        if (!pt) return S_FALSE;
+        if (!pt) return S_OK;
         if (!tt_mem_writable(pt, sizeof(*pt))) return E_POINTER;
         *pt = { 75, 75 };
         return S_OK;
@@ -1316,6 +1361,15 @@ static WINAPI HANDLE tt_ExtractAssociatedIconExW(HINSTANCE hInst, WCHAR *lpIconP
         auto li = TT_BUILTIN_FN("user32", LoadIconW, HANDLE, HMODULE, const WCHAR *);
         auto ci = TT_BUILTIN_FN("user32", CopyImage, HANDLE, HANDLE, UINT, int, int, UINT);
         if (li && ci) hIcon = ci(li(nullptr, (const WCHAR *)(uintptr_t)32512 /* IDI_APPLICATION */), 1, sz, sz, 0);
+        if (hIcon) {
+            WCHAR sys[260] = { 0 };
+            auto gsd = TT_BUILTIN_FN("kernel32", GetSystemDirectoryW, UINT, WCHAR *, UINT);
+            UINT sn = gsd ? gsd(sys, 240) : 0;
+            wstr fb = sn ? (wstr(sys, sn) + W(u"\\shell32.dll")) : wstr(W(u"C:\\Windows\\System32\\shell32.dll"));
+            if (fb.size() < 260 && tt_mem_writable(lpIconPath, (fb.size() + 1) * sizeof(WCHAR)))
+                memcpy(lpIconPath, fb.c_str(), (fb.size() + 1) * sizeof(WCHAR));
+            *lpiIconIdx = 0;
+        }
     }
     if (lpiIconId) *lpiIconId = *lpiIconIdx;
     return hIcon;

@@ -539,6 +539,8 @@ protected:
     std::map<DWORD, CustomCtrl> ctrls_;
     bool has_open_dropdown_ = false;
     bool in_visual_group_ = false;
+    bool has_name_ = false;
+    bool has_client_guid_ = false;
 
     /* Embedded IFileDialog2 tear-off forwarding all IFileDialog methods to DialogBase */
     struct FileDialog2View final : public IFileDialog2_ {
@@ -705,6 +707,7 @@ protected:
             }
             if (st.done) {
                 if (st.ok) {
+                    if (!type_index_ && !types_.empty()) type_index_ = 1;
                     wstr base_dir = !folder_.empty() ? folder_ : default_folder_;
                     wstr fname = name_;
                     if (save_ && !(options_ & FOS_PICKFOLDERS) && !fname.empty() && !has_extension(name_part(fname))) {
@@ -720,7 +723,7 @@ protected:
                         full += fname;
                     } else full = fname;
                     results_.clear();
-                    if (!full.empty()) results_.push_back(full);
+                    if (!full.empty()) { results_.push_back(full); name_ = name_part(full); has_name_ = true; }
                     shown_ok_ = !results_.empty();
                     /* Clear st.done/st.ok before OnFileOk so Close() called inside OnFileOk is preserved. */
                     st.done = false;
@@ -753,8 +756,8 @@ protected:
     }
 
 public:
-    explicit DialogBase(bool save) : save_(save), options_(save ? FOS_OVERWRITEPROMPT | FOS_NOREADONLYRETURN | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR | FOS_FORCEFILESYSTEM
-                                                                 : FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR | FOS_FORCEFILESYSTEM) {}
+    explicit DialogBase(bool save) : save_(save), options_(save ? FOS_OVERWRITEPROMPT | FOS_NOREADONLYRETURN | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR
+                                                                 : FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR) {}
     virtual ~DialogBase() { for (auto &e : events_) e.second->Release(); }
 
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
@@ -799,6 +802,7 @@ public:
                 break;
             }
             if (chosen >= 0) type_index_ = (UINT)chosen + 1;
+            else if (!type_index_ && !types_.empty()) type_index_ = 1;
             results_.clear();
             for (auto &p : paths) results_.push_back(win_of(p));
             if (save_ && !(options_ & FOS_PICKFOLDERS) && !has_extension(name_part(results_[0]))) {
@@ -807,6 +811,7 @@ public:
                 if (!ext.empty() && !default_ext_.empty()) results_[0] += (const WCHAR *)u"." + ext;
             }
             name_ = name_part(results_[0]);
+            has_name_ = true;
             folder_ = dir_part(results_[0]);
             shown_ok_ = true;
             /* OnFileOk may refuse the choice (S_FALSE): ask again */
@@ -825,13 +830,20 @@ public:
     }
     HRESULT WINAPI SetFileTypes(UINT n, const COMDLG_FILTERSPEC_ *specs) override
     {
-        if (!specs || !n) return E_INVALIDARG;
+        if (!specs) return E_INVALIDARG;
         if (!types_.empty()) return E_UNEXPECTED;
+        if (!n) return S_OK;
         for (UINT i = 0; i < n; i++) types_.push_back({ specs[i].pszName ? specs[i].pszName : (const WCHAR *)u"", specs[i].pszSpec ? specs[i].pszSpec : (const WCHAR *)u"" });
-        if (!type_index_) type_index_ = 1;
         return S_OK;
     }
-    HRESULT WINAPI SetFileTypeIndex(UINT i) override { type_index_ = i ? i : 1; return S_OK; }
+    HRESULT WINAPI SetFileTypeIndex(UINT i) override
+    {
+        if (types_.empty()) return E_FAIL;
+        if (i == 0) i = 1;
+        else if (i > types_.size()) i = (UINT)types_.size();
+        type_index_ = i;
+        return S_OK;
+    }
     HRESULT WINAPI GetFileTypeIndex(UINT *i) override { if (!i) return E_INVALIDARG; *i = type_index_; return S_OK; }
     HRESULT WINAPI Advise(IFileDialogEvents_ *ev, DWORD *cookie) override
     {
@@ -847,9 +859,20 @@ public:
             if (events_[i].first == cookie) { events_[i].second->Release(); events_.erase(events_.begin() + (long)i); return S_OK; }
         return E_INVALIDARG;
     }
-    HRESULT WINAPI SetOptions(DWORD fos) override { options_ = fos; return S_OK; }
+    HRESULT WINAPI SetOptions(DWORD fos) override
+    {
+        /* Undefined/reserved FILEOPENDIALOGOPTIONS bits rejected by Windows */
+        if (fos & 0x0DC80411u) return E_INVALIDARG;
+        options_ = fos;
+        return S_OK;
+    }
     HRESULT WINAPI GetOptions(DWORD *fos) override { if (!fos) return E_INVALIDARG; *fos = options_; return S_OK; }
-    HRESULT WINAPI SetDefaultFolder(IShellItem_ *si) override { if (!si) return E_INVALIDARG; default_folder_ = item_path(si); return S_OK; }
+    HRESULT WINAPI SetDefaultFolder(IShellItem_ *si) override
+    {
+        if (!si) { default_folder_.clear(); return S_OK; }
+        default_folder_ = item_path(si);
+        return S_OK;
+    }
     HRESULT WINAPI SetFolder(IShellItem_ *si) override { if (!si) return E_INVALIDARG; folder_ = item_path(si); return S_OK; }
     HRESULT WINAPI GetFolder(IShellItem_ **si) override
     {
@@ -866,8 +889,21 @@ public:
         if (results_.empty()) return E_FAIL;
         return item_out(results_[0], IID_IShellItem, (void **)si);
     }
-    HRESULT WINAPI SetFileName(const WCHAR *name) override { name_ = name ? name : (const WCHAR *)u""; return S_OK; }
-    HRESULT WINAPI GetFileName(WCHAR **name) override { if (!name) return E_INVALIDARG; *name = co_str(name_); return S_OK; }
+    HRESULT WINAPI SetFileName(const WCHAR *name) override
+    {
+        if (!name) { name_.clear(); has_name_ = false; return S_OK; }
+        name_ = name;
+        has_name_ = true;
+        return S_OK;
+    }
+    HRESULT WINAPI GetFileName(WCHAR **name) override
+    {
+        if (!name) return E_INVALIDARG;
+        *name = nullptr;
+        if (!has_name_) return E_FAIL;
+        *name = co_str(name_);
+        return S_OK;
+    }
     HRESULT WINAPI SetTitle(const WCHAR *title) override { title_ = title ? title : (const WCHAR *)u""; return S_OK; }
     HRESULT WINAPI SetOkButtonLabel(const WCHAR *text) override { ok_label_ = text ? text : (const WCHAR *)u""; return S_OK; }
     HRESULT WINAPI SetFileNameLabel(const WCHAR *) override { return S_OK; }
@@ -878,15 +914,19 @@ public:
         if (!shown_ok_ || results_.empty()) return E_UNEXPECTED;
         return item_out(results_[0], IID_IShellItem, (void **)si);
     }
-    HRESULT WINAPI AddPlace(IShellItem_ *si, int) override { return si ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI AddPlace(IShellItem_ *si, int fdap) override
+    {
+        if (!si || (fdap != 0 && fdap != 1)) return E_INVALIDARG;
+        return S_OK;
+    }
     HRESULT WINAPI SetDefaultExtension(const WCHAR *ext) override { default_ext_ = ext ? ext : (const WCHAR *)u""; if (!default_ext_.empty() && default_ext_[0] == '.') default_ext_.erase(0, 1); return S_OK; }
     HRESULT WINAPI Close(HRESULT hr) override
     {
         if (active_state_) { active_state_->done = true; active_state_->ok = (hr == S_OK); active_state_->hr = hr; }
         return S_OK;
     }
-    HRESULT WINAPI SetClientGuid(const GUID &) override { return S_OK; }
-    HRESULT WINAPI ClearClientData() override { return S_OK; }
+    HRESULT WINAPI SetClientGuid(const GUID &) override { has_client_guid_ = true; return S_OK; }
+    HRESULT WINAPI ClearClientData() override { return has_client_guid_ ? S_OK : E_FAIL; }
     HRESULT WINAPI SetFilter(void *) override { return S_OK; }
 
     /* IFileDialogCustomize */
@@ -1103,7 +1143,7 @@ public:
     {
         if (!out) return E_INVALIDARG;
         *out = nullptr;
-        if (!shown_ok_) return E_UNEXPECTED;
+        if (!shown_ok_) return E_FAIL;
         *out = (IShellItemArray_ *)::tt_shell32_array_for_paths(results_);
         return S_OK;
     }
@@ -1115,10 +1155,15 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi_common(iid, out, IID_IFileSaveDialog); }
     HRESULT WINAPI SetSaveAsItem(IShellItem_ *si) override
     {
-        if (!si) return E_INVALIDARG;
+        if (!si) { name_.clear(); has_name_ = false; return S_OK; }
         wstr p = item_path(si);
-        if (p.empty()) return E_INVALIDARG;
-        folder_ = dir_part(p); name_ = name_part(p);
+        if (p.empty()) return (HRESULT)0x800401E5 /* MK_E_NOOBJECT */;
+        typedef DWORD (WINAPI *gfa_t)(const WCHAR *);
+        auto gfa = (gfa_t)tt_builtin_lookup("kernel32", "GetFileAttributesW");
+        DWORD attr = gfa ? gfa(p.c_str()) : 0xFFFFFFFFu;
+        if (attr == 0xFFFFFFFFu || (attr & 0x10 /* FILE_ATTRIBUTE_DIRECTORY */))
+            return (HRESULT)0x800401E5 /* MK_E_NOOBJECT */;
+        folder_ = dir_part(p); name_ = name_part(p); has_name_ = true;
         return S_OK;
     }
     HRESULT WINAPI SetProperties(void *) override { return S_OK; }
