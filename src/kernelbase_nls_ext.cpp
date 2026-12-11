@@ -2881,7 +2881,7 @@ struct IoRingSqe {
 
 struct IoRingObj {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    DWORD version = 3;
+    DWORD version = 300;
     IORING_CREATE_FLAGS_W flags{};
     UINT32 sq_cap = 64;
     UINT32 cq_cap = 128;
@@ -2894,6 +2894,7 @@ struct IoRingObj {
 
 static pthread_mutex_t g_ioring_lock = PTHREAD_MUTEX_INITIALIZER;
 static std::unordered_map<uintptr_t, std::shared_ptr<IoRingObj>> g_ioring_map;
+static uintptr_t g_ioring_next_id = 0x1002u; /* monotonic opaque IDs with bit 1 set */
 
 static std::shared_ptr<IoRingObj> ioring_get(HANDLE h)
 {
@@ -2935,19 +2936,19 @@ static WINAPI HRESULT_W705 tt_CreateIoRing(DWORD version, IORING_CREATE_FLAGS_W 
 {
     if (!out || !tt_mem_writable(out, sizeof(HANDLE))) return (HRESULT_W705)0x80070057;
     *out = nullptr;
-    if (version == 0 || version > 4) return (HRESULT_W705)0x80460004; /* IORING_E_UNKNOWN_VERSION */
+    if (version != 1 && version != 2 && version != 3 && version != 4 && version != 300 && version != 400)
+        return (HRESULT_W705)0x80460004; /* IORING_E_UNKNOWN_VERSION */
     if (flags.Required != 0) return (HRESULT_W705)0x80460002; /* IORING_E_UNKNOWN_REQUIRED_FLAG */
-    IoRingObj *raw = new (std::nothrow) IoRingObj();
-    if (!raw) return (HRESULT_W705)0x8007000E;
-    std::shared_ptr<IoRingObj> o(raw);
+    auto o = std::make_shared<IoRingObj>();
     o->version = version;
     o->flags = flags;
     o->sq_cap = sqSize ? std::min<UINT32>(sqSize, 65536u) : 64u;
     o->cq_cap = cqSize ? std::min<UINT32>(cqSize, 65536u) : std::max<UINT32>(o->sq_cap * 2u, 128u);
     pthread_mutex_lock(&g_ioring_lock);
-    g_ioring_map[(uintptr_t)raw] = std::move(o);
+    uintptr_t id = (g_ioring_next_id += 4u) | 2u;
+    g_ioring_map[id] = std::move(o);
     pthread_mutex_unlock(&g_ioring_lock);
-    *out = (HANDLE)raw;
+    *out = (HANDLE)id;
     return 0;
 }
 
@@ -3097,11 +3098,12 @@ static WINAPI HRESULT_W705 tt_SubmitIoRing(HANDLE h, UINT32 waitOps, UINT32 msTi
     ev = o->comp_event;
     pthread_mutex_unlock(&o->mu);
 
-    static void *rf_s_, *wf_s_, *ff_s_, *se_s_;
+    static void *rf_s_, *wf_s_, *ff_s_, *se_s_, *gor_s_;
     auto pRF = (BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *))tt_cached_builtin(&rf_s_, "kernel32", "ReadFile");
     auto pWF = (BOOL (WINAPI *)(HANDLE, const void *, DWORD, DWORD *, void *))tt_cached_builtin(&wf_s_, "kernel32", "WriteFile");
     auto pFF = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&ff_s_, "kernel32", "FlushFileBuffers");
     auto pSE = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&se_s_, "kernel32", "SetEvent");
+    auto pGOR = (BOOL (WINAPI *)(HANDLE, void *, DWORD *, BOOL))tt_cached_builtin(&gor_s_, "kernel32", "GetOverlappedResult");
 
     UINT32 count = 0;
     std::vector<IORING_CQE_W> done;
@@ -3142,6 +3144,8 @@ static WINAPI HRESULT_W705 tt_SubmitIoRing(HANDLE h, UINT32 waitOps, UINT32 msTi
                 DWORD xfer = 0;
                 BOOL ok = (s.op == IoRingSqe::OP_READ) ? (pRF && pRF(fh, buf, s.nbytes, &xfer, &ov))
                                                        : (pWF && pWF(fh, buf, s.nbytes, &xfer, &ov));
+                if (!ok && tt_get_last_error() == 997 /* ERROR_IO_PENDING */ && pGOR)
+                    ok = pGOR(fh, &ov, &xfer, TRUE);
                 if (ok) {
                     cqe.Information = xfer;
                 } else {
@@ -3170,6 +3174,8 @@ static WINAPI HRESULT_W705 tt_SubmitIoRing(HANDLE h, UINT32 waitOps, UINT32 msTi
                     DWORD xfer = 0;
                     BOOL ok = (s.op == IoRingSqe::OP_READ_SCATTER) ? (pRF && pRF(fh, segp, chunk, &xfer, &ov))
                                                                    : (pWF && pWF(fh, segp, chunk, &xfer, &ov));
+                    if (!ok && tt_get_last_error() == 997 /* ERROR_IO_PENDING */ && pGOR)
+                        ok = pGOR(fh, &ov, &xfer, TRUE);
                     if (!ok) {
                         DWORD e = tt_get_last_error();
                         cqe.ResultCode = (HRESULT_W705)(0x80070000u | (e ? e : ERR_GEN_FAILURE_W705));
@@ -3185,9 +3191,7 @@ static WINAPI HRESULT_W705 tt_SubmitIoRing(HANDLE h, UINT32 waitOps, UINT32 msTi
     }
 
     pthread_mutex_lock(&o->mu);
-    for (const auto &c : done) {
-        if (o->cq.size() < o->cq_cap) o->cq.push_back(c);
-    }
+    for (const auto &c : done) o->cq.push_back(c);
     pthread_mutex_unlock(&o->mu);
     if (!done.empty() && ev && pSE) pSE(ev);
     if (submitted) *submitted = count;
@@ -3225,18 +3229,26 @@ static WINAPI BOOL tt_AreShortNamesEnabled(HANDLE hFile, BOOL *enabled)
     return TRUE;
 }
 
-static WINAPI BOOL tt_CreateDirectory2A(const char *path, DWORD attr, DWORD sharing, void *sa)
+static WINAPI HANDLE tt_CreateDirectory2A(const char *path, DWORD desiredAccess, DWORD shareMode, DWORD dirFlags, void *sa)
 {
-    (void)attr; (void)sharing;
-    static void *s_; auto fn = (BOOL (WINAPI *)(const char *, void *))tt_cached_builtin(&s_, "kernel32", "CreateDirectoryA");
-    return fn ? fn(path, sa) : FALSE;
+    (void)dirFlags;
+    static void *cd_s_, *cf_s_;
+    auto pCD = (BOOL (WINAPI *)(const char *, void *))tt_cached_builtin(&cd_s_, "kernel32", "CreateDirectoryA");
+    auto pCF = (HANDLE (WINAPI *)(const char *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))tt_cached_builtin(&cf_s_, "kernel32", "CreateFileA");
+    if (!pCD || !pCF) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return (HANDLE)(uintptr_t)-1; }
+    if (!pCD(path, sa)) return (HANDLE)(uintptr_t)-1;
+    return pCF(path, desiredAccess, shareMode, sa, 3 /* OPEN_EXISTING */, 0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS */, nullptr);
 }
 
-static WINAPI BOOL tt_CreateDirectory2W(const WCHAR *path, DWORD attr, DWORD sharing, void *sa)
+static WINAPI HANDLE tt_CreateDirectory2W(const WCHAR *path, DWORD desiredAccess, DWORD shareMode, DWORD dirFlags, void *sa)
 {
-    (void)attr; (void)sharing;
-    static void *s_; auto fn = (BOOL (WINAPI *)(const WCHAR *, void *))tt_cached_builtin(&s_, "kernel32", "CreateDirectoryW");
-    return fn ? fn(path, sa) : FALSE;
+    (void)dirFlags;
+    static void *cd_s_, *cf_s_;
+    auto pCD = (BOOL (WINAPI *)(const WCHAR *, void *))tt_cached_builtin(&cd_s_, "kernel32", "CreateDirectoryW");
+    auto pCF = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))tt_cached_builtin(&cf_s_, "kernel32", "CreateFileW");
+    if (!pCD || !pCF) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return (HANDLE)(uintptr_t)-1; }
+    if (!pCD(path, sa)) return (HANDLE)(uintptr_t)-1;
+    return pCF(path, desiredAccess, shareMode, sa, 3 /* OPEN_EXISTING */, 0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS */, nullptr);
 }
 
 static WINAPI HANDLE tt_CreateFile3(const WCHAR *name, DWORD access, DWORD share, DWORD disp, void *extParams)
@@ -3276,6 +3288,49 @@ static WINAPI BOOL tt_RemoveDirectory2W(const WCHAR *path, DWORD flags)
     return fn ? fn(path) : FALSE;
 }
 
+struct FILE_STAT_INFO_W705 {
+    int64_t FileId;
+    int64_t CreationTime;
+    int64_t LastAccessTime;
+    int64_t LastWriteTime;
+    int64_t ChangeTime;
+    int64_t AllocationSize;
+    int64_t EndOfFile;
+    DWORD FileAttributes;
+    DWORD ReparseTag;
+    DWORD NumberOfLinks;
+    DWORD EffectiveAccess;
+};
+static_assert(sizeof(FILE_STAT_INFO_W705) == 72, "FILE_STAT_INFORMATION size");
+
+struct FILE_STAT_LX_INFO_W705 {
+    FILE_STAT_INFO_W705 Base;
+    DWORD LxFlags;
+    DWORD LxUid;
+    DWORD LxGid;
+    DWORD LxMode;
+    DWORD LxDeviceIdMajor;
+    DWORD LxDeviceIdMinor;
+};
+static_assert(sizeof(FILE_STAT_LX_INFO_W705) == 96, "FILE_STAT_LX_INFORMATION size");
+
+struct FILE_STAT_BASIC_INFO_W705 {
+    int64_t FileId;
+    int64_t CreationTime;
+    int64_t LastAccessTime;
+    int64_t LastWriteTime;
+    int64_t ChangeTime;
+    int64_t AllocationSize;
+    int64_t EndOfFile;
+    DWORD FileAttributes;
+    DWORD ReparseTag;
+    DWORD NumberOfLinks;
+    DWORD DeviceType;
+    DWORD DeviceCharacteristics;
+    DWORD Reserved;
+};
+static_assert(sizeof(FILE_STAT_BASIC_INFO_W705) == 80, "FILE_STAT_BASIC_INFORMATION size");
+
 static WINAPI BOOL tt_GetFileInformationByName(const WCHAR *fileName, int infoClass, void *buf, DWORD bufSize)
 {
     std::u16string p;
@@ -3283,18 +3338,75 @@ static WINAPI BOOL tt_GetFileInformationByName(const WCHAR *fileName, int infoCl
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    static void *cf_s_, *gfi_s_, *ch_s_;
+    DWORD need = 0;
+    switch (infoClass) {
+    case 0: need = sizeof(FILE_STAT_INFO_W705); break;       /* FileStatByNameInfo */
+    case 1: need = sizeof(FILE_STAT_LX_INFO_W705); break;    /* FileStatLxByNameInfo */
+    case 2: need = sizeof(DWORD); break;                     /* FileCaseSensitiveByNameInfo */
+    case 3: need = sizeof(FILE_STAT_BASIC_INFO_W705); break; /* FileStatBasicByNameInfo */
+    default: tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    if (bufSize < need) {
+        tt_set_last_error(ERROR_BAD_LENGTH);
+        return FALSE;
+    }
+    static void *cf_s_, *gfi_s_, *gfbh_s_, *ch_s_;
     auto pCF = (HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE))tt_cached_builtin(&cf_s_, "kernel32", "CreateFileW");
     auto pGFI = (BOOL (WINAPI *)(HANDLE, int, void *, DWORD))tt_cached_builtin(&gfi_s_, "kernel32", "GetFileInformationByHandleEx");
+    auto pGFBH = (BOOL (WINAPI *)(HANDLE, void *))tt_cached_builtin(&gfbh_s_, "kernel32", "GetFileInformationByHandle");
     auto pCH = (BOOL (WINAPI *)(HANDLE))tt_cached_builtin(&ch_s_, "kernel32", "CloseHandle");
     if (!pCF || !pGFI || !pCH) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
     HANDLE h = pCF(fileName, 0x80 /* FILE_READ_ATTRIBUTES */, 7 /* R|W|D */, nullptr, 3 /* OPEN_EXISTING */, 0x02000000 /* BACKUP_SEMANTICS */, nullptr);
     if (h == (HANDLE)(uintptr_t)-1) return FALSE;
-    BOOL ok = pGFI(h, infoClass, buf, bufSize);
-    DWORD err = ok ? 0 : tt_get_last_error();
+
+    if (infoClass == 2) {
+        DWORD flags = 0;
+        memcpy(buf, &flags, sizeof flags);
+        pCH(h);
+        return TRUE;
+    }
+    struct { int64_t ct, at, wt, ch; DWORD attr; DWORD pad; } basic{};
+    struct { int64_t alloc, eof; DWORD links; BYTE del, dir, pad[2]; } stdi{};
+    struct { DWORD attr; uint64_t ct, at, wt; DWORD vol, szh, szl, links, idh, idl; } byh{};
+    BOOL ok1 = pGFI(h, 0 /* FileBasicInfo */, &basic, sizeof basic);
+    BOOL ok2 = pGFI(h, 1 /* FileStandardInfo */, &stdi, sizeof stdi);
+    if (pGFBH) pGFBH(h, &byh);
+    DWORD err = (!ok1 || !ok2) ? tt_get_last_error() : 0;
     pCH(h);
-    if (!ok) tt_set_last_error(err);
-    return ok;
+    if (!ok1 || !ok2) { tt_set_last_error(err ? err : ERROR_INVALID_FUNCTION); return FALSE; }
+
+    FILE_STAT_INFO_W705 st{};
+    st.FileId = ((int64_t)byh.idh << 32) | (int64_t)byh.idl;
+    st.CreationTime = basic.ct;
+    st.LastAccessTime = basic.at;
+    st.LastWriteTime = basic.wt;
+    st.ChangeTime = basic.ch;
+    st.AllocationSize = stdi.alloc;
+    st.EndOfFile = stdi.eof;
+    st.FileAttributes = basic.attr;
+    st.NumberOfLinks = stdi.links ? stdi.links : 1;
+    st.EffectiveAccess = 0x001F01FFu;
+    if (infoClass == 0) {
+        memcpy(buf, &st, sizeof st);
+    } else if (infoClass == 1) {
+        FILE_STAT_LX_INFO_W705 lx{};
+        lx.Base = st;
+        memcpy(buf, &lx, sizeof lx);
+    } else {
+        FILE_STAT_BASIC_INFO_W705 sb{};
+        sb.FileId = st.FileId;
+        sb.CreationTime = st.CreationTime;
+        sb.LastAccessTime = st.LastAccessTime;
+        sb.LastWriteTime = st.LastWriteTime;
+        sb.ChangeTime = st.ChangeTime;
+        sb.AllocationSize = st.AllocationSize;
+        sb.EndOfFile = st.EndOfFile;
+        sb.FileAttributes = st.FileAttributes;
+        sb.NumberOfLinks = st.NumberOfLinks;
+        sb.DeviceType = 7; /* FILE_DEVICE_DISK */
+        memcpy(buf, &sb, sizeof sb);
+    }
+    return TRUE;
 }
 
 /* ---- 3. Console / TlsGetValue2 / Geo / LocalFileTime<->LocalSystemTime (6 shared APIs) ---- */
@@ -3582,8 +3694,8 @@ static WINAPI BOOL tt_GetSystemTimeAdjustmentPrecise(DWORD64 *adj, DWORD64 *inc,
     static void *s_;
     auto fn = (BOOL (WINAPI *)(DWORD *, DWORD *, BOOL *))tt_cached_builtin(&s_, "kernel32", "GetSystemTimeAdjustment");
     if (fn) fn(&a32, &i32, &dis);
-    *adj = (DWORD64)a32 * 100ull;
-    *inc = (DWORD64)i32 * 100ull;
+    *adj = (DWORD64)a32;
+    *inc = (DWORD64)i32;
     *disabled = dis;
     return TRUE;
 }
@@ -3592,7 +3704,7 @@ static WINAPI BOOL tt_SetSystemTimeAdjustmentPrecise(DWORD64 adj, BOOL disable)
 {
     static void *s_;
     auto fn = (BOOL (WINAPI *)(DWORD, BOOL))tt_cached_builtin(&s_, "kernel32", "SetSystemTimeAdjustment");
-    return fn ? fn((DWORD)(adj / 100ull), disable) : TRUE;
+    return fn ? fn((DWORD)adj, disable) : TRUE;
 }
 
 static WINAPI HRESULT_W705 tt_QueryAuxiliaryCounterFrequency(ULONG64 *freq)

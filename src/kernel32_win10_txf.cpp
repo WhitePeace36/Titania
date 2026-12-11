@@ -1692,26 +1692,23 @@ static WINAPI HRESULT tt_ActivatePackageVirtualizationContext(HANDLE context, UL
     return 0;
 }
 
-static WINAPI HRESULT tt_DeactivatePackageVirtualizationContext(ULONG_PTR cookie)
+static WINAPI void tt_DeactivatePackageVirtualizationContext(ULONG_PTR cookie)
 {
-    if (!cookie || g_pvc_stack.empty()) return (HRESULT)0x80070057;
+    if (!cookie || g_pvc_stack.empty()) return;
     for (auto it = g_pvc_stack.rbegin(); it != g_pvc_stack.rend(); ++it) {
         if (it->cookie == cookie) {
             uintptr_t key = it->handle_key;
             g_pvc_stack.erase(std::next(it).base());
             tt_ReleasePackageVirtualizationContext((HANDLE)key);
-            return 0;
+            return;
         }
     }
-    return (HRESULT)0x80070057;
 }
 
-static WINAPI HRESULT tt_GetCurrentPackageVirtualizationContext(HANDLE *context)
+static WINAPI HANDLE tt_GetCurrentPackageVirtualizationContext(void)
 {
-    if (!context || !tt_mem_writable(context, sizeof(*context))) return (HRESULT)0x80070057;
-    *context = nullptr;
-    if (g_pvc_stack.empty()) return 0;
-    return tt_DuplicatePackageVirtualizationContext((HANDLE)g_pvc_stack.back().handle_key, context);
+    if (g_pvc_stack.empty()) return nullptr;
+    return (HANDLE)g_pvc_stack.back().handle_key;
 }
 
 static WINAPI HRESULT tt_GetProcessesInVirtualizationContext(const WCHAR *packageFamilyName, UINT32 *count, HANDLE **processes)
@@ -1772,28 +1769,46 @@ static bool validate_job_handle_w705(HANDLE hJob)
 
 static WINAPI DWORD tt_SetIoRateControlInformationJobObject(HANDLE hJob, const void *ioRateControlInfo)
 {
-    if (!ioRateControlInfo || !tt_mem_readable(ioRateControlInfo, sizeof(JobIoRateInfo))) return ERROR_INVALID_PARAMETER;
-    if (!validate_job_handle_w705(hJob)) return ERROR_INVALID_HANDLE;
+    if (!ioRateControlInfo || !tt_mem_readable(ioRateControlInfo, sizeof(JobIoRateInfo))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
+    if (!validate_job_handle_w705(hJob)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
     JobIoRateInfo info{};
     memcpy(&info, ioRateControlInfo, sizeof(info));
     info.VolumeName = nullptr;
     pthread_mutex_lock(&g_job_iorate_lock);
     if (g_job_iorate_map.size() < 256) g_job_iorate_map[(uintptr_t)hJob] = info;
     pthread_mutex_unlock(&g_job_iorate_lock);
-    return ERROR_SUCCESS;
+    return 1;
 }
 
 static WINAPI DWORD tt_QueryIoRateControlInformationJobObject(HANDLE hJob, const WCHAR *volumeName, void **infoBlocks, ULONG *infoBlockCount)
 {
-    if (!infoBlocks || !tt_mem_writable(infoBlocks, sizeof(*infoBlocks))) return ERROR_INVALID_PARAMETER;
+    if (!infoBlocks || !tt_mem_writable(infoBlocks, sizeof(*infoBlocks))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     *infoBlocks = nullptr;
-    if (!infoBlockCount || !tt_mem_writable(infoBlockCount, sizeof(*infoBlockCount))) return ERROR_INVALID_PARAMETER;
+    if (!infoBlockCount || !tt_mem_writable(infoBlockCount, sizeof(*infoBlockCount))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     *infoBlockCount = 0;
     if (volumeName) {
         std::u16string tmp;
-        if (!pvc_read_wstr(volumeName, tmp)) return ERROR_INVALID_PARAMETER;
+        if (!pvc_read_wstr(volumeName, tmp)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return 0;
+        }
     }
-    if (hJob && !validate_job_handle_w705(hJob)) return ERROR_INVALID_HANDLE;
+    if (hJob && !validate_job_handle_w705(hJob)) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return 0;
+    }
     JobIoRateInfo found{};
     bool has = false;
     if (hJob) {
@@ -1802,17 +1817,17 @@ static WINAPI DWORD tt_QueryIoRateControlInformationJobObject(HANDLE hJob, const
         if (it != g_job_iorate_map.end()) { found = it->second; has = true; }
         pthread_mutex_unlock(&g_job_iorate_lock);
     }
-    if (!has) return ERROR_SUCCESS;
+    if (!has) return 1;
     static void *gph_slot_, *ha_slot_;
     auto gph = (HANDLE (WINAPI *)(void))tt_cached_builtin(&gph_slot_, "kernel32", "GetProcessHeap");
     auto ha = (void *(WINAPI *)(HANDLE, DWORD, SIZE_T))tt_cached_builtin(&ha_slot_, "kernel32", "HeapAlloc");
-    if (!gph || !ha) return ERROR_NOT_ENOUGH_MEMORY;
+    if (!gph || !ha) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     void *mem = ha(gph(), 8 /* HEAP_ZERO_MEMORY */, sizeof(JobIoRateInfo));
-    if (!mem) return ERROR_NOT_ENOUGH_MEMORY;
+    if (!mem) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     memcpy(mem, &found, sizeof(found));
     *infoBlocks = mem;
     *infoBlockCount = 1;
-    return ERROR_SUCCESS;
+    return 1;
 }
 
 static WINAPI void tt_FreeMemoryJobObject(void *buffer)
