@@ -225,7 +225,6 @@ constexpr HRESULT NC_E_UNDECLAREDPREFIX_    = (HRESULT)0xC00CEE65;
 constexpr HRESULT SC_E_MAXELEMENTDEPTH_     = (HRESULT)0xC00CEE81;
 constexpr HRESULT WR_E_NONWHITESPACE_          = (HRESULT)0xC00CEF01;
 constexpr HRESULT WR_E_NSPREFIXDECLARED_       = (HRESULT)0xC00CEF02;
-constexpr HRESULT WR_E_NSPREFIXWITHEMPTYNSURI_ = (HRESULT)0xC00CEF03;
 constexpr HRESULT WR_E_DUPLICATEATTRIBUTE_     = (HRESULT)0xC00CEF04;
 constexpr HRESULT WR_E_XMLNSPREFIXDECLARATION_ = (HRESULT)0xC00CEF05;
 constexpr HRESULT WR_E_XMLPREFIXDECLARATION_   = (HRESULT)0xC00CEF06;
@@ -1915,14 +1914,8 @@ public:
 
         if (pref == u"xmlns") {
             if (!ns.empty() && ns != kXmlnsUri) return WR_E_XMLNSPREFIXDECLARATION_;
-            if (loc.empty()) {
-                if (ns_in_scope(std::u16string(), std::u16string()) || !ns_stack_.empty())
-                    return WR_E_NSPREFIXDECLARED_;
-                pref.clear();
-                loc = u"xmlns";
-            } else {
-                if (!is_valid_ncname(loc)) return WC_E_NAMECHARACTER_;
-            }
+            if (loc.empty()) return WR_E_NSPREFIXDECLARED_;
+            if (!is_valid_ncname(loc)) return WC_E_NAMECHARACTER_;
         } else if (ns == kXmlnsUri) {
             if (!pwszLocalName || loc.empty()) return E_INVALIDARG_;
             if (pwszPrefix && pref.empty()) return WR_E_XMLNSPREFIXDECLARATION_;

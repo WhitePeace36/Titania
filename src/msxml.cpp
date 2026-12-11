@@ -912,6 +912,8 @@ template <class Owner> struct MsxSupportErrorInfoTearOff final : ISupportErrorIn
     ULONG WINAPI Release() override { return owner->Release(); }
     HRESULT WINAPI InterfaceSupportsErrorInfo(const GUID &riid) override { return dom_interface_supports_error_info(riid); }
 };
+/* Windows MSXML returns a detached ISupportErrorInfo per NodeImpl::QI (domdoc.c:13157-13175):
+ * EXPECT_REF(doc, 1), distinct pointers on repeated QI, and E_NOINTERFACE back to DOM interfaces. */
 struct DomSupportErrorInfo final : ISupportErrorInfo_ {
     LONG refs = 1;
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1216,9 +1218,8 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
             *out = nullptr;
             const GUID *p = tt_refiid_ptr(riid);
             if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_POINTER;
-            if (same(*p, IID_IUnknown_)) return owner->QueryInterface(IID_IUnknown_, out);
             if (same(*p, IID_ISequentialStream_) || same(*p, IID_IStream_)) { AddRef(); *out = this; return S_OK; }
-            return E_NOINTERFACE;
+            return owner->QueryInterface(*p, out);
         }
         ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
         ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
@@ -1294,7 +1295,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         if (same(iid, IID_IConnectionPointContainer_)) {
             AddRef(); *out = static_cast<IConnectionPointContainer_ *>(&cpc_to); return true;
         }
-        if (ver < 6 && same(iid, IID_IStream_)) {
+        if (ver < 6 && (same(iid, IID_IStream_) || same(iid, IID_ISequentialStream_))) {
             auto *s = new (std::nothrow) DocStream(this);
             if (!s) return false;
             *out = static_cast<::IStream_ *>(s);
@@ -1346,6 +1347,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         /* the old tree stays allocated until destruction: wrappers may still point into it */
         xdoc->_private = NULL;
         retired.push_back(xdoc);
+        dtd_order.clear();
         xdoc = d; node = (xmlNodePtr)d; d->_private = this;
     }
     HRESULT parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL *ok);
@@ -2176,6 +2178,8 @@ static xmlAttrPtr make_cached_attr_raw_locked(Document *d, xmlNodePtr owner_key,
     return a;
 }
 
+/* Windows MSXML NamedNodeMap::QI(IEnumVARIANT) caches a weak-owned enumerator (domdoc.c:14095-14115):
+ * EXPECT_REF(map, 1), EXPECT_REF(enum1, 2), same pointer on repeat QI; _newEnum holds a strong ref. */
 template <class Map> struct NamedMapEnum final : IEnumVARIANT_ {
     LONG refs = 1;
     Map *owner = nullptr;

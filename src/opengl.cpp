@@ -972,7 +972,7 @@ static WINAPI BOOL tt_wglChoosePixelFormatARB(HDC dc, const int *ia, const float
                 if (a == WGL_ACCELERATION_ARB && v != WGL_FULL_ACCELERATION_ARB) fits = false;
                 else if (a != WGL_ACCELERATION_ARB && (have != 0) != (v != 0)) fits = false;
                 break;
-            case WGL_SWAP_METHOD_ARB: if (have != v) fits = false; break;
+            case WGL_SWAP_METHOD_ARB: if (v != WGL_SWAP_UNDEFINED_ARB && have != v) fits = false; break;
             case WGL_COLORSPACE_EXT: break;
             case WGL_FRAMEBUFFER_SRGB_CAPABLE_ARB: if (v && !have) fits = false; break;
             default:
@@ -1364,7 +1364,10 @@ static const char *required_gl_ext(const char *name)
 {
     /* Mesa/libglvnd's eglGetProcAddress returns a non-NULL generic stub for any gl* name,
      * even for unsupported vendor extensions; gate known vendor-extension families against GL_EXTENSIONS. */
-    static const struct { const char *sub, *ext; } rules[] = {
+    if (!strcmp(name, "glSignalVkFenceNV")) return "GL_NV_draw_vulkan_image";
+    if (!strcmp(name, "glBeginTransformFeedbackNV") || !strcmp(name, "glEndTransformFeedbackNV"))
+        return "GL_NV_transform_feedback";
+    static const struct { const char *suf, *ext; } rules[] = {
         { "PathNV",               "GL_NV_path_rendering" },
         { "PathsNV",              "GL_NV_path_rendering" },
         { "ObjectBufferATI",      "GL_ATI_vertex_array_object" },
@@ -1387,8 +1390,11 @@ static const char *required_gl_ext(const char *name)
         { "ProgramsNV",           "GL_NV_vertex_program" },
         { "ShaderProgramEXT",     "GL_EXT_separate_shader_objects" },
     };
-    for (const auto &r : rules)
-        if (strstr(name, r.sub)) return r.ext;
+    size_t nlen = strlen(name);
+    for (const auto &r : rules) {
+        size_t slen = strlen(r.suf);
+        if (nlen >= slen && memcmp(name + nlen - slen, r.suf, slen) == 0) return r.ext;
+    }
     return nullptr;
 }
 static WINAPI void *tt_wglGetProcAddress(const char *name)

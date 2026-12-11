@@ -1819,6 +1819,7 @@ UINT view_modify(View *v, int mode, Record *rec)
     /* the record's fields map to the selected columns */
     auto to_row = [&](Row &r) -> UINT {
         for (size_t i = 0; i < q.sel.size() && i + 1 < rec->f.size(); i++) {
+            if (q.sel[i].literal || q.sel[i].ci < 0) continue;
             const Field &f = rec->f[i + 1];
             Field ff = f;
             if (f.k == Field::STREAM && !f.blob) {
@@ -1840,7 +1841,8 @@ UINT view_modify(View *v, int mode, Record *rec)
     switch (mode) {
     case 0: {   /* MSIMODIFY_REFRESH */
         if (!rec->row) return E_FUNCTION_FAILED;
-        for (size_t i = 0; i < q.sel.size() && i + 1 < rec->f.size(); i++) rec->f[i + 1] = to_rec_field(q.sel[i].ci, rec->row->v[q.sel[i].ci]);
+        for (size_t i = 0; i < q.sel.size() && i + 1 < rec->f.size(); i++)
+            rec->f[i + 1] = q.sel[i].literal ? Field::of(q.sel[i].name) : to_rec_field(q.sel[i].ci, rec->row->v[q.sel[i].ci]);
         return ERROR_SUCCESS;
     }
     case 1: case 7: case 3: case 4: case 5: {   /* INSERT, INSERT_TEMPORARY, ASSIGN, REPLACE, MERGE */
@@ -1895,7 +1897,8 @@ UINT view_modify(View *v, int mode, Record *rec)
         if (!keys_selected() || to_row(probe)) return E_FUNCTION_FAILED;
         auto r = t->find(keys_of(probe));
         if (!r) return E_FUNCTION_FAILED;
-        for (size_t i = 0; i < q.sel.size() && i + 1 < rec->f.size(); i++) rec->f[i + 1] = to_rec_field(q.sel[i].ci, r->v[q.sel[i].ci]);
+        for (size_t i = 0; i < q.sel.size() && i + 1 < rec->f.size(); i++)
+            rec->f[i + 1] = q.sel[i].literal ? Field::of(q.sel[i].name) : to_rec_field(q.sel[i].ci, r->v[q.sel[i].ci]);
         rec->row = r.get(); rec->row_keep = r; rec->table = t;
         return ERROR_SUCCESS;
     }

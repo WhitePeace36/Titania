@@ -5982,6 +5982,7 @@ static HRESULT write_struct_content(WS_XML_WRITER *writer, const WS_STRUCT_DESCR
             size_t totalBytes = 0;
             if (!tt::checked_mul((size_t)count, (size_t)ud->size, &totalBytes)) return E_INVALIDARG;
             if (count > 0 && (!arrPtr || (totalBytes > 0 && !probe_read(arrPtr, totalBytes)))) return E_INVALIDARG;
+            if (count == 0 && (f->options & WS_FIELD_OPTIONAL)) continue;
             bool wrapped = (f->localName != nullptr);
             WS_XML_STRING emptyNs{ 0, nullptr, nullptr, 0 };
             if (wrapped) {
