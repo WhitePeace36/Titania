@@ -879,6 +879,8 @@ static WINAPI BOOL tt_Ssync_ANSI_UNICODE_Struct_For_WOW(HWND hDlg, BOOL fAnsiToU
     return FALSE;
 }
 
+static WINAPI BOOL tt_comdlg32_ord_stub(void) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+
 TT_EXPORTS("comdlg32", comdlg32_extra,
     TT_X(FindTextA), TT_X(FindTextW),
     TT_X(ReplaceTextA), TT_X(ReplaceTextW),
@@ -887,4 +889,5 @@ TT_EXPORTS("comdlg32", comdlg32_extra,
     TT_X(LoadAlterBitmap), TT_X(WantArrows),
     TT_X(dwLBSubclass), TT_X(dwOKSubclass),
     TT_X(DllCanUnloadNow), TT_X(DllGetClassObject),
-    TT_X(Ssync_ANSI_UNICODE_Struct_For_WOW))
+    TT_X(Ssync_ANSI_UNICODE_Struct_For_WOW),
+    { "#100", (void *)tt_comdlg32_ord_stub }, { "#101", (void *)tt_comdlg32_ord_stub })

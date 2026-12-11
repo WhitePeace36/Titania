@@ -383,6 +383,8 @@ static WINAPI LONG tt_SHSetWindowBits(HWND h, int index, DWORD mask, DWORD flags
 /* Internet Explorer Enhanced Security Configuration: there is no Internet Explorer */
 static WINAPI BOOL tt_IsInternetESCEnabled(void) { return FALSE; }
 
+static WINAPI HRESULT tt_shlwapi_ord_stub(void) { return E_NOTIMPL; }
+
 TT_EXPORTS("shlwapi", shlwapi_misc,
     TT_X(SHAllocShared), TT_X(SHLockShared), TT_X(SHUnlockShared), TT_X(SHFreeShared), TT_X(SHMapHandle), TT_X(SHInterlockedCompareExchange),
     TT_X(SHGlobalCounterCreate), TT_X(SHGlobalCounterCreateNamedA), TT_X(SHGlobalCounterCreateNamedW), TT_X(SHGlobalCounterGetValue),
@@ -391,6 +393,34 @@ TT_EXPORTS("shlwapi", shlwapi_misc,
     TT_X(SHExpandEnvironmentStringsForUserA), TT_X(SHExpandEnvironmentStringsForUserW), TT_X(GetAcceptLanguagesA), TT_X(GetAcceptLanguagesW),
     TT_X(IsInternetESCEnabled), TT_X(FDSA_Initialize), TT_X(FDSA_Destroy), TT_X(FDSA_InsertItem), TT_X(FDSA_DeleteItem), TT_X(SHSetWindowBits),
     TT_X(SHCreateThreadRef), TT_X(SHGetThreadRef), TT_X(SHSetThreadRef), TT_X(SHReleaseThreadRef),
-    { "_SHGetInstanceExplorer", (void *)tt_GetProcessReference })
+    { "_SHGetInstanceExplorer", (void *)tt_GetProcessReference },
+    { "#420", (void *)tt_shlwapi_ord_stub }, { "#547", (void *)tt_shlwapi_ord_stub },
+    { "#552", (void *)tt_shlwapi_ord_stub }, { "#554", (void *)tt_shlwapi_ord_stub }, { "#555", (void *)tt_shlwapi_ord_stub },
+    { "#556", (void *)tt_shlwapi_ord_stub }, { "#557", (void *)tt_shlwapi_ord_stub }, { "#558", (void *)tt_shlwapi_ord_stub },
+    { "#559", (void *)tt_shlwapi_ord_stub }, { "#560", (void *)tt_shlwapi_ord_stub }, { "#561", (void *)tt_shlwapi_ord_stub },
+    { "#562", (void *)tt_shlwapi_ord_stub }, { "#563", (void *)tt_shlwapi_ord_stub }, { "#564", (void *)tt_shlwapi_ord_stub },
+    { "#565", (void *)tt_shlwapi_ord_stub }, { "#566", (void *)tt_shlwapi_ord_stub }, { "#571", (void *)tt_shlwapi_ord_stub },
+    { "#572", (void *)tt_shlwapi_ord_stub }, { "#573", (void *)tt_shlwapi_ord_stub }, { "#574", (void *)tt_shlwapi_ord_stub },
+    { "#575", (void *)tt_shlwapi_ord_stub }, { "#576", (void *)tt_shlwapi_ord_stub }, { "#577", (void *)tt_shlwapi_ord_stub },
+    { "#578", (void *)tt_shlwapi_ord_stub }, { "#580", (void *)tt_shlwapi_ord_stub }, { "#581", (void *)tt_shlwapi_ord_stub },
+    { "#582", (void *)tt_shlwapi_ord_stub }, { "#583", (void *)tt_shlwapi_ord_stub }, { "#598", (void *)tt_shlwapi_ord_stub },
+    { "#599", (void *)tt_shlwapi_ord_stub }, { "#600", (void *)tt_shlwapi_ord_stub }, { "#601", (void *)tt_shlwapi_ord_stub },
+    { "#602", (void *)tt_shlwapi_ord_stub }, { "#603", (void *)tt_shlwapi_ord_stub }, { "#604", (void *)tt_shlwapi_ord_stub },
+    { "#605", (void *)tt_shlwapi_ord_stub }, { "#606", (void *)tt_shlwapi_ord_stub }, { "#611", (void *)tt_shlwapi_ord_stub },
+    { "#613", (void *)tt_shlwapi_ord_stub }, { "#614", (void *)tt_shlwapi_ord_stub }, { "#616", (void *)tt_shlwapi_ord_stub },
+    { "#617", (void *)tt_shlwapi_ord_stub }, { "#618", (void *)tt_shlwapi_ord_stub }, { "#619", (void *)tt_shlwapi_ord_stub },
+    { "#621", (void *)tt_shlwapi_ord_stub }, { "#626", (void *)tt_shlwapi_ord_stub }, { "#627", (void *)tt_shlwapi_ord_stub },
+    { "#628", (void *)tt_shlwapi_ord_stub }, { "#631", (void *)tt_shlwapi_ord_stub }, { "#632", (void *)tt_shlwapi_ord_stub },
+    { "#633", (void *)tt_shlwapi_ord_stub }, { "#634", (void *)tt_shlwapi_ord_stub }, { "#635", (void *)tt_shlwapi_ord_stub },
+    { "#636", (void *)tt_shlwapi_ord_stub }, { "#637", (void *)tt_shlwapi_ord_stub }, { "#638", (void *)tt_shlwapi_ord_stub },
+    { "#639", (void *)tt_shlwapi_ord_stub }, { "#640", (void *)tt_shlwapi_ord_stub }, { "#641", (void *)tt_shlwapi_ord_stub },
+    { "#642", (void *)tt_shlwapi_ord_stub }, { "#643", (void *)tt_shlwapi_ord_stub }, { "#644", (void *)tt_shlwapi_ord_stub },
+    { "#645", (void *)tt_shlwapi_ord_stub }, { "#646", (void *)tt_shlwapi_ord_stub }, { "#647", (void *)tt_shlwapi_ord_stub },
+    { "#648", (void *)tt_shlwapi_ord_stub })
+#if TT_64
+TT_EXPORTS("shlwapi", shlwapi_ord64,
+    { "#500", (void *)tt_shlwapi_ord_stub }, { "#501", (void *)tt_shlwapi_ord_stub }, { "#502", (void *)tt_shlwapi_ord_stub },
+    { "#503", (void *)tt_shlwapi_ord_stub }, { "#504", (void *)tt_shlwapi_ord_stub })
+#endif
 TT_EXPORTS("shcore", shcore_refs, TT_X(GetProcessReference), TT_X(SetProcessReference))
 TT_EXPORTS("shell32", shell32_refs, { "SHGetInstanceExplorer", (void *)tt_GetProcessReference }, { "SHSetInstanceExplorer", (void *)tt_SetProcessReference })

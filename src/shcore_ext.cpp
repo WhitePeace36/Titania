@@ -2101,6 +2101,8 @@ static WINAPI BOOL tt_SHCreateThreadWithHandle(DWORD (WINAPI *proc)(void *), voi
     return TRUE;
 }
 
+static WINAPI HRESULT tt_shcore_ord_stub(void) { return E_NOTIMPL; }
+
 TT_EXPORTS("shcore", shcore_ext,
     TT_X(GetScaleFactorForDevice),
     TT_X(GetDpiForShellUIComponent),
@@ -2132,4 +2134,11 @@ TT_EXPORTS("shcore", shcore_ext,
     TT_X(IStream_Copy),
     TT_X(IStream_ReadStr),
     TT_X(IStream_WriteStr),
-    TT_X(SHCreateThreadWithHandle))
+    TT_X(SHCreateThreadWithHandle),
+    { "#262", (void *)tt_shcore_ord_stub }, { "#263", (void *)tt_shcore_ord_stub },
+    { "#264", (void *)tt_shcore_ord_stub }, { "#265", (void *)tt_shcore_ord_stub })
+#if TT_64
+TT_EXPORTS("shcore", shcore_ord64,
+    { "#210", (void *)tt_shcore_ord_stub }, { "#211", (void *)tt_shcore_ord_stub },
+    { "#212", (void *)tt_shcore_ord_stub }, { "#213", (void *)tt_shcore_ord_stub })
+#endif

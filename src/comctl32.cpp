@@ -4437,6 +4437,8 @@ static WINAPI BOOL tt_RegisterClassNameW(LPCWSTR lpClassName)
     return pGci && pGci(NULL, lpClassName, &wc) ? TRUE : FALSE;
 }
 
+static WINAPI BOOL tt_comctl32_ord_stub(void) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+
 TT_EXPORTS("comctl32", comctl32,
     TT_X(InitCommonControls), { "#17", (void *)tt_InitCommonControls }, TT_X(InitCommonControlsEx), TT_X(InitMUILanguage), TT_X(GetMUILanguage),
     TT_X(SetWindowSubclass), TT_X(GetWindowSubclass), TT_X(RemoveWindowSubclass), TT_X(DefSubclassProc),
@@ -4474,4 +4476,5 @@ TT_EXPORTS("comctl32", comctl32,
     { "#404", (void *)tt_CreateMRUListLazyW },
     TT_X(RegisterClassNameW),
     TT_X(_TrackMouseEvent), TT_X(LoadIconWithScaleDown), TT_X(LoadIconMetric), { "#380", (void *)tt_LoadIconMetric }, { "#381", (void *)tt_LoadIconWithScaleDown },
-    TT_X(TaskDialogIndirect), TT_X(TaskDialog), { "#344", (void *)tt_TaskDialog }, { "#345", (void *)tt_TaskDialogIndirect })
+    TT_X(TaskDialogIndirect), TT_X(TaskDialog), { "#344", (void *)tt_TaskDialog }, { "#345", (void *)tt_TaskDialogIndirect },
+    { "#422", (void *)tt_comctl32_ord_stub })

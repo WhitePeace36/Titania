@@ -7031,6 +7031,8 @@ static WINAPI const char *tt__GetFileExtensionFromUrl(const char *url, DWORD url
     return ext;
 }
 
+static WINAPI BOOL tt_wininet_ord_stub(void) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+
 TT_EXPORTS("wininet", wininet,
     TT_X(FtpGetFileEx), TT_X(FtpPutFileEx), TT_X(GetUrlCacheHeaderData), TT_X(SetUrlCacheHeaderData), TT_X(InternetWriteFileExA),
     TT_X(InternetWriteFileExW), TT_X(InternetAlgIdToStringA), TT_X(InternetAlgIdToStringW), TT_X(InternetSecurityProtocolToStringA), TT_X(InternetSecurityProtocolToStringW),
@@ -7138,4 +7140,9 @@ TT_EXPORTS("wininet", wininet,
     TT_X(UrlCacheFreeGlobalSpace), TT_X(UrlCacheGetContentPaths), TT_X(UrlCacheGetEntryInfo), TT_X(UrlCacheGetGlobalCacheSize),
     TT_X(UrlCacheGetGlobalLimit), TT_X(UrlCacheReadEntryStream), TT_X(UrlCacheReloadSettings), TT_X(UrlCacheRetrieveEntryFile),
     TT_X(UrlCacheRetrieveEntryStream), TT_X(UrlCacheServer), TT_X(UrlCacheSetGlobalLimit), TT_X(UrlCacheUpdateEntryExtraData),
-    TT_X(_GetFileExtensionFromUrl))
+    TT_X(_GetFileExtensionFromUrl),
+    { "#346", (void *)tt_wininet_ord_stub },
+    { "#401", (void *)tt_wininet_ord_stub }, { "#402", (void *)tt_wininet_ord_stub }, { "#403", (void *)tt_wininet_ord_stub },
+    { "#410", (void *)tt_wininet_ord_stub }, { "#411", (void *)tt_wininet_ord_stub }, { "#413", (void *)tt_wininet_ord_stub },
+    { "#420", (void *)tt_wininet_ord_stub }, { "#421", (void *)tt_wininet_ord_stub }, { "#422", (void *)tt_wininet_ord_stub },
+    { "#423", (void *)tt_wininet_ord_stub })

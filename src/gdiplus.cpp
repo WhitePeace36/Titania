@@ -948,6 +948,8 @@ static WINAPI GpStatus tt_GdipSaveImageToFile(GpImage *img, const WCHAR *name, c
     return st;
 }
 
+static WINAPI GpStatus tt_gdiplus_ord_stub(void) { return NotImplemented; }
+
 TT_EXPORTS("gdiplus", gdiplus_image,
     TT_X(GdiplusStartup), TT_X(GdiplusShutdown), TT_X(GdiplusNotificationHook), TT_X(GdiplusNotificationUnhook),
     TT_X(GdipAlloc), TT_X(GdipFree),
@@ -964,4 +966,5 @@ TT_EXPORTS("gdiplus", gdiplus_image,
     TT_X(GdipBitmapGetPixel), TT_X(GdipBitmapSetPixel), TT_X(GdipBitmapLockBits), TT_X(GdipBitmapUnlockBits),
     TT_X(GdipCreateHBITMAPFromBitmap), TT_X(GdipCreateBitmapFromHBITMAP), TT_X(GdipCreateHICONFromBitmap), TT_X(GdipCreateBitmapFromHICON),
     TT_X(GdipGetImageEncodersSize), TT_X(GdipGetImageEncoders), TT_X(GdipGetImageDecodersSize), TT_X(GdipGetImageDecoders),
-    TT_X(GdipSaveImageToStream), TT_X(GdipSaveImageToFile))
+    TT_X(GdipSaveImageToStream), TT_X(GdipSaveImageToFile),
+    { "#631", (void *)tt_gdiplus_ord_stub })

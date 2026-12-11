@@ -762,6 +762,53 @@ static WINAPI int tt_SetPreferredAppMode(int appMode)
     return (int)__atomic_load_n(&g_preferred_app_mode, __ATOMIC_ACQUIRE);
 }
 
+static BOOL read_personalize_dark(const char16_t *value_name)
+{
+    typedef LONG (WINAPI *rgv_t)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *);
+    static void *slot_;
+    auto pRgv = (rgv_t)tt_cached_builtin(&slot_, "advapi32", "RegGetValueW");
+    DWORD val = 1, cb = sizeof(val);
+    if (pRgv && pRgv((HANDLE)(ULONG_PTR)0x80000001u /* HKEY_CURRENT_USER */,
+                     (const WCHAR *)u"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                     (const WCHAR *)value_name,
+                     0x00000010u /* RRF_RT_REG_DWORD */, nullptr, &val, &cb) == 0 && cb == sizeof(val))
+        return val == 0 ? TRUE : FALSE;
+    return FALSE;
+}
+
+static WINAPI BOOL tt_ShouldAppsUseDarkMode(void)
+{
+    int32_t m = __atomic_load_n(&g_preferred_app_mode, __ATOMIC_ACQUIRE);
+    if (m == 2) return TRUE;
+    if (m == 3) return FALSE;
+    return read_personalize_dark(u"AppsUseLightTheme");
+}
+
+static WINAPI void tt_FlushMenuThemes(void) {}
+
+static WINAPI BOOL tt_IsDarkModeAllowedForWindow(HWND hWnd)
+{
+    if (!hWnd || !tt_window_get(hWnd)) return FALSE;
+    pthread_mutex_lock(&g_dark_hwnd_mu);
+    BOOL allowed = g_dark_hwnds.find(hWnd) != g_dark_hwnds.end() ? TRUE : FALSE;
+    pthread_mutex_unlock(&g_dark_hwnd_mu);
+    return allowed;
+}
+
+static WINAPI BOOL tt_ShouldSystemUseDarkMode(void)
+{
+    return read_personalize_dark(u"SystemUsesLightTheme");
+}
+
+static WINAPI BOOL tt_IsDarkModeAllowedForApp(void)
+{
+    int32_t m = __atomic_load_n(&g_preferred_app_mode, __ATOMIC_ACQUIRE);
+    return (m == 1 || m == 2) ? TRUE : FALSE;
+}
+
+static WINAPI DWORD tt_uxtheme_ord94_GetImmersiveColorSetCount(void) { return 50u; }
+static WINAPI HRESULT tt_uxtheme_ord_stub(void) { return E_NOTIMPL; }
+
 static pthread_mutex_t g_pan_mu = PTHREAD_MUTEX_INITIALIZER;
 struct PanState_ { LONG dx; LONG dy; BOOL inertia; };
 static std::unordered_map<HWND, PanState_> g_pan_hwnds;
@@ -947,10 +994,15 @@ TT_EXPORTS("uxtheme", uxtheme_ext,
     { "#95", (void *)tt_GetImmersiveColorFromColorSetEx },
     TT_X(GetImmersiveUserColorSetPreference),
     { "#98", (void *)tt_GetImmersiveUserColorSetPreference },
+    TT_X(ShouldAppsUseDarkMode),
     TT_X(AllowDarkModeForWindow),
     { "#133", (void *)tt_AllowDarkModeForWindow },
     TT_X(SetPreferredAppMode),
     { "#135", (void *)tt_SetPreferredAppMode },
+    TT_X(FlushMenuThemes),
+    TT_X(IsDarkModeAllowedForWindow),
+    TT_X(ShouldSystemUseDarkMode),
+    TT_X(IsDarkModeAllowedForApp),
     TT_X(BeginPanningFeedback),
     TT_X(UpdatePanningFeedback),
     TT_X(EndPanningFeedback),
@@ -963,4 +1015,26 @@ TT_EXPORTS("uxtheme", uxtheme_ext,
     TT_X(ThemeInitApiHook),
     TT_X(DllCanUnloadNow),
     TT_X(DllGetClassObject),
-    TT_X(DllGetActivationFactory))
+    TT_X(DllGetActivationFactory),
+    { "#49", (void *)tt_uxtheme_ord_stub }, { "#50", (void *)tt_uxtheme_ord_stub },
+    { "#64", (void *)tt_uxtheme_ord_stub }, { "#65", (void *)tt_uxtheme_ord_stub }, { "#66", (void *)tt_uxtheme_ord_stub },
+    { "#67", (void *)tt_uxtheme_ord_stub }, { "#68", (void *)tt_uxtheme_ord_stub }, { "#69", (void *)tt_uxtheme_ord_stub },
+    { "#72", (void *)tt_uxtheme_ord_stub }, { "#73", (void *)tt_uxtheme_ord_stub }, { "#74", (void *)tt_uxtheme_ord_stub },
+    { "#75", (void *)tt_uxtheme_ord_stub }, { "#76", (void *)tt_uxtheme_ord_stub }, { "#77", (void *)tt_uxtheme_ord_stub },
+    { "#78", (void *)tt_uxtheme_ord_stub }, { "#79", (void *)tt_uxtheme_ord_stub }, { "#80", (void *)tt_uxtheme_ord_stub },
+    { "#81", (void *)tt_uxtheme_ord_stub }, { "#82", (void *)tt_uxtheme_ord_stub }, { "#83", (void *)tt_uxtheme_ord_stub },
+    { "#84", (void *)tt_uxtheme_ord_stub }, { "#85", (void *)tt_uxtheme_ord_stub }, { "#86", (void *)tt_uxtheme_ord_stub },
+    { "#87", (void *)tt_uxtheme_ord_stub }, { "#88", (void *)tt_uxtheme_ord_stub }, { "#90", (void *)tt_uxtheme_ord_stub },
+    { "#91", (void *)tt_uxtheme_ord_stub }, { "#92", (void *)tt_uxtheme_ord_stub }, { "#93", (void *)tt_uxtheme_ord_stub },
+    { "#94", (void *)tt_uxtheme_ord94_GetImmersiveColorSetCount },
+    { "#97", (void *)tt_uxtheme_ord_stub }, { "#99", (void *)tt_uxtheme_ord_stub }, { "#101", (void *)tt_uxtheme_ord_stub },
+    { "#102", (void *)tt_uxtheme_ord_stub }, { "#105", (void *)tt_uxtheme_ord_stub }, { "#106", (void *)tt_uxtheme_ord_stub },
+    { "#107", (void *)tt_uxtheme_ord_stub }, { "#108", (void *)tt_uxtheme_ord_stub }, { "#109", (void *)tt_uxtheme_ord_stub },
+    { "#110", (void *)tt_uxtheme_ord_stub }, { "#111", (void *)tt_uxtheme_ord_stub }, { "#112", (void *)tt_uxtheme_ord_stub },
+    { "#113", (void *)tt_uxtheme_ord_stub }, { "#115", (void *)tt_uxtheme_ord_stub }, { "#116", (void *)tt_uxtheme_ord_stub },
+    { "#117", (void *)tt_uxtheme_ord_stub }, { "#118", (void *)tt_uxtheme_ord_stub }, { "#119", (void *)tt_uxtheme_ord_stub },
+    { "#122", (void *)tt_uxtheme_ord_stub }, { "#123", (void *)tt_uxtheme_ord_stub }, { "#124", (void *)tt_uxtheme_ord_stub },
+    { "#125", (void *)tt_uxtheme_ord_stub }, { "#126", (void *)tt_uxtheme_ord_stub }, { "#127", (void *)tt_uxtheme_ord_stub },
+    { "#128", (void *)tt_uxtheme_ord_stub }, { "#130", (void *)tt_uxtheme_ord_stub }, { "#131", (void *)tt_uxtheme_ord_stub },
+    { "#140", (void *)tt_uxtheme_ord_stub }, { "#141", (void *)tt_uxtheme_ord_stub }, { "#142", (void *)tt_uxtheme_ord_stub },
+    { "#143", (void *)tt_uxtheme_ord_stub }, { "#144", (void *)tt_uxtheme_ord_stub }, { "#145", (void *)tt_uxtheme_ord_stub })

@@ -3665,6 +3665,25 @@ TT_EXPORTS("sechost", sechost_p3_ext,
     TT_X(I_ScRegisterDeviceNotification),
     TT_X(I_ScUnregisterDeviceNotification))
 
+static WINAPI HRESULT tt_userenv_ord_stub(void) { return (HRESULT)0x80004001u; /* E_NOTIMPL */ }
+TT_EXPORTS("userenv", userenv_win26100_ord,
+    { "#104", (void *)tt_userenv_ord_stub }, { "#122", (void *)tt_userenv_ord_stub }, { "#135", (void *)tt_userenv_ord_stub },
+    { "#137", (void *)tt_userenv_ord_stub }, { "#139", (void *)tt_userenv_ord_stub }, { "#175", (void *)tt_userenv_ord_stub },
+    { "#202", (void *)tt_userenv_ord_stub }, { "#203", (void *)tt_userenv_ord_stub }, { "#206", (void *)tt_userenv_ord_stub },
+    { "#207", (void *)tt_userenv_ord_stub }, { "#208", (void *)tt_userenv_ord_stub }, { "#209", (void *)tt_userenv_ord_stub },
+    { "#210", (void *)tt_userenv_ord_stub }, { "#211", (void *)tt_userenv_ord_stub }, { "#212", (void *)tt_userenv_ord_stub },
+    { "#213", (void *)tt_userenv_ord_stub }, { "#214", (void *)tt_userenv_ord_stub }, { "#217", (void *)tt_userenv_ord_stub },
+    { "#218", (void *)tt_userenv_ord_stub }, { "#219", (void *)tt_userenv_ord_stub })
+
+static WINAPI HRESULT tt_profapi_ord_stub(void) { return (HRESULT)0x80004001u; /* E_NOTIMPL */ }
+TT_EXPORTS("profapi", profapi_win26100_ord,
+    { "#101", (void *)tt_profapi_ord_stub }, { "#102", (void *)tt_profapi_ord_stub }, { "#103", (void *)tt_profapi_ord_stub },
+    { "#104", (void *)tt_profapi_ord_stub }, { "#105", (void *)tt_profapi_ord_stub }, { "#106", (void *)tt_profapi_ord_stub },
+    { "#107", (void *)tt_profapi_ord_stub }, { "#108", (void *)tt_profapi_ord_stub }, { "#109", (void *)tt_profapi_ord_stub },
+    { "#110", (void *)tt_profapi_ord_stub }, { "#111", (void *)tt_profapi_ord_stub }, { "#112", (void *)tt_profapi_ord_stub },
+    { "#113", (void *)tt_profapi_ord_stub }, { "#114", (void *)tt_profapi_ord_stub }, { "#115", (void *)tt_profapi_ord_stub },
+    { "#116", (void *)tt_profapi_ord_stub }, { "#117", (void *)tt_profapi_ord_stub })
+
 void tt_con_snapshot_alias_exes(std::vector<std::u16string> &out)
 {
     out.clear();

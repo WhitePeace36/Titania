@@ -1064,6 +1064,7 @@ static WINAPI DWORD tt_XInputPowerOffController(DWORD i)
     return p ? ERROR_SUCCESS : ERROR_DEVICE_NOT_CONNECTED;
 }
 static WINAPI DWORD tt_XInputGetBaseBusInformation(DWORD i, void *info) { (void)i; (void)info; return 50; /* ERROR_NOT_SUPPORTED */ }
+static WINAPI DWORD tt_xinput14_ord109_stub(void) { return 50; /* ERROR_NOT_SUPPORTED */ }
 
 /* ------------------------------------------------------------------ joystick API (src/joystick.h) */
 
@@ -1245,4 +1246,5 @@ TT_EXPORTS("xinput1_4", xinput1_4,
     TT_X(XInputGetStateEx), TT_X(XInputGetCapabilitiesEx),
     { "#100", (void *)tt_XInputGetStateEx }, { "#101", (void *)tt_XInputWaitForGuideButton },
     { "#102", (void *)tt_XInputCancelGuideButtonWait }, { "#103", (void *)tt_XInputPowerOffController },
-    { "#104", (void *)tt_XInputGetBaseBusInformation }, { "#108", (void *)tt_XInputGetCapabilitiesEx })
+    { "#104", (void *)tt_XInputGetBaseBusInformation }, { "#108", (void *)tt_XInputGetCapabilitiesEx },
+    { "#109", (void *)tt_xinput14_ord109_stub })

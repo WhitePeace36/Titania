@@ -524,6 +524,8 @@ static WINAPI HRESULT tt_DwmpUpdateProxyWindowForCapture(HWND hWnd, BOOL fEnable
     return S_OK;
 }
 
+static WINAPI HRESULT tt_dwmapi_ord_stub(void) { return E_NOTIMPL; }
+
 TT_EXPORTS("dwmapi", dwmapi_ext,
     TT_X(DwmAttachMilContent),
     TT_X(DwmDetachMilContent),
@@ -581,4 +583,23 @@ TT_EXPORTS("dwmapi", dwmapi_ext,
     TT_X(DllCanUnloadNow),
     TT_X(DllGetClassObject),
     TT_X(DwmGetUnmetTabRequirements),
-    TT_X(DwmpUpdateProxyWindowForCapture))
+    TT_X(DwmpUpdateProxyWindowForCapture),
+    { "#138", (void *)tt_dwmapi_ord_stub }, { "#139", (void *)tt_dwmapi_ord_stub }, { "#140", (void *)tt_dwmapi_ord_stub },
+    { "#141", (void *)tt_dwmapi_ord_stub }, { "#142", (void *)tt_dwmapi_ord_stub }, { "#144", (void *)tt_dwmapi_ord_stub },
+    { "#145", (void *)tt_dwmapi_ord_stub }, { "#147", (void *)tt_dwmapi_ord_stub }, { "#148", (void *)tt_dwmapi_ord_stub },
+    { "#150", (void *)tt_dwmapi_ord_stub }, { "#151", (void *)tt_dwmapi_ord_stub }, { "#152", (void *)tt_dwmapi_ord_stub },
+    { "#153", (void *)tt_dwmapi_ord_stub }, { "#154", (void *)tt_dwmapi_ord_stub }, { "#155", (void *)tt_dwmapi_ord_stub },
+    { "#157", (void *)tt_dwmapi_ord_stub }, { "#158", (void *)tt_dwmapi_ord_stub }, { "#159", (void *)tt_dwmapi_ord_stub },
+    { "#160", (void *)tt_dwmapi_ord_stub }, { "#161", (void *)tt_dwmapi_ord_stub }, { "#162", (void *)tt_dwmapi_ord_stub },
+    { "#163", (void *)tt_dwmapi_ord_stub }, { "#164", (void *)tt_dwmapi_ord_stub }, { "#165", (void *)tt_dwmapi_ord_stub },
+    { "#166", (void *)tt_dwmapi_ord_stub }, { "#167", (void *)tt_dwmapi_ord_stub }, { "#168", (void *)tt_dwmapi_ord_stub },
+    { "#169", (void *)tt_dwmapi_ord_stub }, { "#170", (void *)tt_dwmapi_ord_stub }, { "#171", (void *)tt_dwmapi_ord_stub },
+    { "#172", (void *)tt_dwmapi_ord_stub }, { "#173", (void *)tt_dwmapi_ord_stub }, { "#174", (void *)tt_dwmapi_ord_stub },
+    { "#175", (void *)tt_dwmapi_ord_stub }, { "#176", (void *)tt_dwmapi_ord_stub }, { "#177", (void *)tt_dwmapi_ord_stub },
+    { "#178", (void *)tt_dwmapi_ord_stub }, { "#179", (void *)tt_dwmapi_ord_stub }, { "#180", (void *)tt_dwmapi_ord_stub },
+    { "#181", (void *)tt_dwmapi_ord_stub }, { "#182", (void *)tt_dwmapi_ord_stub }, { "#184", (void *)tt_dwmapi_ord_stub },
+    { "#185", (void *)tt_dwmapi_ord_stub }, { "#186", (void *)tt_dwmapi_ord_stub }, { "#187", (void *)tt_dwmapi_ord_stub },
+    { "#188", (void *)tt_dwmapi_ord_stub }, { "#189", (void *)tt_dwmapi_ord_stub }, { "#190", (void *)tt_dwmapi_ord_stub },
+    { "#191", (void *)tt_dwmapi_ord_stub }, { "#192", (void *)tt_dwmapi_ord_stub }, { "#193", (void *)tt_dwmapi_ord_stub },
+    { "#194", (void *)tt_dwmapi_ord_stub }, { "#195", (void *)tt_dwmapi_ord_stub }, { "#196", (void *)tt_dwmapi_ord_stub },
+    { "#197", (void *)tt_dwmapi_ord_stub })

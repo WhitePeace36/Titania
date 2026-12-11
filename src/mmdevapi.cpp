@@ -425,10 +425,23 @@ static WINAPI DWORD tt_modMessage(UINT dev, UINT msg, DWORD_PTR user, DWORD_PTR 
     }
 }
 
+static WINAPI HRESULT tt_mmdevapi_ord_stub(void) { return E_NOTIMPL; }
+
 WINAPI int64_t tt_TitaniaAudioTest(int what);   /* audio.cpp: test hook */
 TT_EXPORTS("mmdevapi", mmdevapi, TT_X(ActivateAudioInterfaceAsync), TT_X(DriverProc), TT_X(auxMessage), TT_X(midMessage), TT_X(modMessage), TT_X(TitaniaAudioTest),
     { "DllGetClassObject", (void *)tt_mmdevapi_DllGetClassObject }, { "DllCanUnloadNow", (void *)tt_mmdevapi_DllCanUnloadNow },
-    { "DllRegisterServer", (void *)tt_mmdevapi_DllRegisterServer }, { "DllUnregisterServer", (void *)tt_mmdevapi_DllRegisterServer })
+    { "DllRegisterServer", (void *)tt_mmdevapi_DllRegisterServer }, { "DllUnregisterServer", (void *)tt_mmdevapi_DllRegisterServer },
+    { "#2", (void *)tt_mmdevapi_ord_stub }, { "#3", (void *)tt_mmdevapi_ord_stub }, { "#4", (void *)tt_mmdevapi_ord_stub },
+    { "#5", (void *)tt_mmdevapi_ord_stub }, { "#6", (void *)tt_mmdevapi_ord_stub }, { "#7", (void *)tt_mmdevapi_ord_stub },
+    { "#8", (void *)tt_mmdevapi_ord_stub }, { "#9", (void *)tt_mmdevapi_ord_stub }, { "#10", (void *)tt_mmdevapi_ord_stub },
+    { "#11", (void *)tt_mmdevapi_ord_stub }, { "#12", (void *)tt_mmdevapi_ord_stub }, { "#13", (void *)tt_mmdevapi_ord_stub },
+    { "#14", (void *)tt_mmdevapi_ord_stub }, { "#15", (void *)tt_mmdevapi_ord_stub }, { "#16", (void *)tt_mmdevapi_ord_stub },
+    { "#18", (void *)tt_mmdevapi_ord_stub }, { "#19", (void *)tt_mmdevapi_ord_stub }, { "#20", (void *)tt_mmdevapi_ord_stub },
+    { "#21", (void *)tt_mmdevapi_ord_stub }, { "#22", (void *)tt_mmdevapi_ord_stub }, { "#23", (void *)tt_mmdevapi_ord_stub },
+    { "#24", (void *)tt_mmdevapi_ord_stub }, { "#25", (void *)tt_mmdevapi_ord_stub }, { "#26", (void *)tt_mmdevapi_ord_stub },
+    { "#27", (void *)tt_mmdevapi_ord_stub }, { "#28", (void *)tt_mmdevapi_ord_stub }, { "#29", (void *)tt_mmdevapi_ord_stub },
+    { "#30", (void *)tt_mmdevapi_ord_stub }, { "#31", (void *)tt_mmdevapi_ord_stub }, { "#32", (void *)tt_mmdevapi_ord_stub },
+    { "#33", (void *)tt_mmdevapi_ord_stub }, { "#34", (void *)tt_mmdevapi_ord_stub })
 TT_EXPORTS("audioses", audioses,
     { "DllGetClassObject", (void *)tt_audioses_DllGetClassObject }, { "DllCanUnloadNow", (void *)tt_audioses_DllCanUnloadNow },
     { "DllRegisterServer", (void *)tt_audioses_DllRegisterServer }, { "DllUnregisterServer", (void *)tt_audioses_DllRegisterServer })

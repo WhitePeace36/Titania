@@ -4397,6 +4397,8 @@ static WINAPI LONG tt_UnRegisterForPrintAsyncNotifications(HANDLE hreg)
 
 /* ================================================================== Export tables */
 
+static WINAPI BOOL tt_winspool_ord_stub(void) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+
 TT_EXPORTS("winspool.drv", winspool_ext,
     { "ADVANCEDSETUPDIALOG", (void *)tt_AdvancedSetupDialog },
     TT_X(AddFormA), TT_X(AddFormW),
@@ -4480,7 +4482,20 @@ TT_EXPORTS("winspool.drv", winspool_ext,
     TT_X(UnRegisterForPrintAsyncNotifications),
     TT_X(UploadPrinterDriverPackageA), TT_X(UploadPrinterDriverPackageW),
     { "WaitForPrinterChange", (void *)spl_WaitForPrinterChange },
-    TT_X(XcvDataW))
+    TT_X(XcvDataW),
+    { "#233", (void *)tt_winspool_ord_stub }, { "#234", (void *)tt_winspool_ord_stub },
+    { "#250", (void *)tt_winspool_ord_stub }, { "#251", (void *)tt_winspool_ord_stub }, { "#252", (void *)tt_winspool_ord_stub },
+    { "#253", (void *)tt_winspool_ord_stub }, { "#254", (void *)tt_winspool_ord_stub }, { "#255", (void *)tt_winspool_ord_stub },
+    { "#256", (void *)tt_winspool_ord_stub }, { "#257", (void *)tt_winspool_ord_stub }, { "#258", (void *)tt_winspool_ord_stub },
+    { "#259", (void *)tt_winspool_ord_stub }, { "#260", (void *)tt_winspool_ord_stub }, { "#261", (void *)tt_winspool_ord_stub },
+    { "#262", (void *)tt_winspool_ord_stub },
+    { "#338", (void *)tt_winspool_ord_stub }, { "#339", (void *)tt_winspool_ord_stub }, { "#340", (void *)tt_winspool_ord_stub },
+    { "#361", (void *)tt_winspool_ord_stub }, { "#362", (void *)tt_winspool_ord_stub }, { "#363", (void *)tt_winspool_ord_stub },
+    { "#364", (void *)tt_winspool_ord_stub }, { "#365", (void *)tt_winspool_ord_stub }, { "#367", (void *)tt_winspool_ord_stub },
+    { "#368", (void *)tt_winspool_ord_stub },
+    { "#400", (void *)tt_winspool_ord_stub }, { "#401", (void *)tt_winspool_ord_stub }, { "#402", (void *)tt_winspool_ord_stub },
+    { "#403", (void *)tt_winspool_ord_stub }, { "#404", (void *)tt_winspool_ord_stub }, { "#405", (void *)tt_winspool_ord_stub },
+    { "#406", (void *)tt_winspool_ord_stub })
 
 TT_EXPORTS("spoolss", spoolss_mod,
     { "AbortPrinter", (void *)spl_AbortPrinter },
