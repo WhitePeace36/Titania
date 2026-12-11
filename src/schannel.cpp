@@ -2200,13 +2200,20 @@ static WINAPI void tt_SslFreeCustomBuffer(void *pvBuffer)
     if (pvBuffer) ctx_buf_free(pvBuffer);
 }
 
-static WINAPI SECURITY_STATUS tt_SslGetExtensions(const BYTE *pbInput, DWORD cbInput, void *pOutput, DWORD *pcbOutput, DWORD dwFlags)
+static WINAPI SECURITY_STATUS tt_SslGetExtensions(const BYTE *clientHello, DWORD clientHelloByteSize,
+                                                  void *genericExtensions, BYTE genericExtensionsCount,
+                                                  DWORD *bytesToRead, DWORD flags)
 {
-    (void)pOutput; (void)dwFlags;
-    if (pcbOutput && tt_mem_writable(pcbOutput, sizeof(DWORD))) *pcbOutput = 0;
-    if (!pbInput || !pcbOutput || !tt_mem_writable(pcbOutput, sizeof(DWORD))) return SEC_E_INVALID_TOKEN;
-    if (cbInput < 5u) return SEC_E_INCOMPLETE_MESSAGE;
-    if (!tt_mem_readable(pbInput, cbInput)) return SEC_E_INVALID_TOKEN;
+    (void)flags;
+    if (bytesToRead) {
+        if (!tt_mem_writable(bytesToRead, sizeof(DWORD))) return SEC_E_INVALID_TOKEN;
+        *bytesToRead = 0;
+    }
+    if (!clientHello) return SEC_E_INVALID_TOKEN;
+    if (genericExtensionsCount > 0 && (!genericExtensions || !tt_mem_readable(genericExtensions, sizeof(WORD))))
+        return SEC_E_INVALID_TOKEN;
+    if (clientHelloByteSize < 5u) return SEC_E_INCOMPLETE_MESSAGE;
+    if (!tt_mem_readable(clientHello, clientHelloByteSize)) return SEC_E_INVALID_TOKEN;
     return SEC_E_OK;
 }
 
@@ -2256,11 +2263,7 @@ static WINAPI SECURITY_STATUS tt_SslGetServerIdentity(const BYTE *ClientHello, D
             if (sp_end <= pos + elen && sp + 3u <= sp_end && ClientHello[sp] == 0x00u) {
                 uint16_t nlen = (uint16_t)((ClientHello[sp + 1] << 8) | ClientHello[sp + 2]);
                 if (sp + 3u + nlen <= sp_end) {
-                    BYTE *out = (BYTE *)tt_schannel_ctx_buf_alloc((size_t)nlen + 1u);
-                    if (!out) return SEC_E_INSUFFICIENT_MEMORY;
-                    memcpy(out, ClientHello + sp + 3u, nlen);
-                    out[nlen] = 0;
-                    *ServerIdentity = out;
+                    *ServerIdentity = (BYTE *)(ClientHello + sp + 3u);
                     *ServerIdentitySize = nlen;
                     return SEC_E_OK;
                 }

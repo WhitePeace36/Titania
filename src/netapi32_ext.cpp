@@ -3632,12 +3632,13 @@ static pthread_mutex_t g_srv_alias_lock = PTHREAD_MUTEX_INITIALIZER;
 struct SrvAliasRec { std::u16string name; std::u16string target; bool def_target = false; };
 static std::vector<SrvAliasRec> g_srv_aliases;
 
+struct SrvAlias0_ { LPWSTR alias; LPWSTR target; BYTE def; ULONG reserved; };
 static WINAPI DWORD tt_NetServerAliasAdd(LPCWSTR srv, DWORD level, BYTE *buf)
 {
     DWORD err = 0;
     if (!is_local_server(srv, &err)) return err;
-    if (level != 0 || !buf || !tt_mem_readable(buf, sizeof(void *) * 2 + sizeof(BOOL))) return ERROR_INVALID_PARAMETER;
-    struct SrvAlias0_ { LPWSTR alias; LPWSTR target; BOOL def; } a{};
+    if (level != 0 || !buf || !tt_mem_readable(buf, sizeof(SrvAlias0_))) return ERROR_INVALID_PARAMETER;
+    SrvAlias0_ a{};
     memcpy(&a, buf, sizeof a);
     std::u16string na, nt;
     if (!a.alias || !read_guest_wstr(a.alias, na, 256) || na.empty()) return ERROR_INVALID_PARAMETER;
@@ -3672,11 +3673,50 @@ static WINAPI DWORD tt_NetServerAliasEnum(LPCWSTR srv, DWORD level, BYTE **bufpt
     DWORD err = 0;
     if (!is_local_server(srv, &err)) return err;
     if (level != 0) return 124u /* ERROR_INVALID_LEVEL */;
+    std::vector<SrvAliasRec> snap;
+    {
+        tt::ScopedLock lk(g_srv_alias_lock);
+        snap = g_srv_aliases;
+    }
+    if (snap.empty()) return NERR_Success_;
+    size_t hdr_bytes = 0, str_bytes = 0, total_bytes = 0;
+    if (!tt::checked_mul(snap.size(), sizeof(SrvAlias0_), &hdr_bytes)) return ERROR_NOT_ENOUGH_MEMORY;
+    for (const auto &rec : snap) {
+        size_t nb = (rec.name.size() + 1u) * sizeof(WCHAR);
+        size_t tb = rec.target.empty() ? 0 : (rec.target.size() + 1u) * sizeof(WCHAR);
+        if (!tt::checked_add(str_bytes, nb, &str_bytes) || !tt::checked_add(str_bytes, tb, &str_bytes))
+            return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    if (!tt::checked_add(hdr_bytes, str_bytes, &total_bytes) || total_bytes > 0xFFFFFFFFu)
+        return ERROR_NOT_ENOUGH_MEMORY;
+    LPVOID p = nullptr;
+    DWORD r = buf_alloc((DWORD)total_bytes, &p);
+    if (r != NERR_Success_) return r;
+    auto *arr = static_cast<SrvAlias0_ *>(p);
+    BYTE *sp = static_cast<BYTE *>(p) + hdr_bytes;
+    for (size_t i = 0; i < snap.size(); ++i) {
+        arr[i] = {};
+        arr[i].alias = reinterpret_cast<LPWSTR>(sp);
+        size_t nb = (snap[i].name.size() + 1u) * sizeof(WCHAR);
+        memcpy(sp, snap[i].name.c_str(), nb);
+        sp += nb;
+        if (!snap[i].target.empty()) {
+            arr[i].target = reinterpret_cast<LPWSTR>(sp);
+            size_t tb = (snap[i].target.size() + 1u) * sizeof(WCHAR);
+            memcpy(sp, snap[i].target.c_str(), tb);
+            sp += tb;
+        }
+        arr[i].def = snap[i].def_target ? 1u : 0u;
+    }
+    *bufptr = static_cast<BYTE *>(p);
+    *read_out = (DWORD)snap.size();
+    *total_out = (DWORD)snap.size();
     return NERR_Success_;
 }
 static WINAPI DWORD tt_NetShareDelEx(LPWSTR srv, DWORD level, BYTE *buf)
 {
-    if (!buf || (level != 0 && level != 2 && level != 502 && level != 503)) return 124u /* ERROR_INVALID_LEVEL */;
+    if (level != 0 && level != 2 && level != 502 && level != 503) return 124u /* ERROR_INVALID_LEVEL */;
+    if (!buf) return ERROR_INVALID_PARAMETER;
     if (!tt_mem_readable(buf, sizeof(LPWSTR))) return ERROR_NOACCESS;
     LPWSTR share_name = nullptr;
     memcpy(&share_name, buf, sizeof share_name);

@@ -7426,12 +7426,17 @@ static WINAPI BOOL tt_SetupDiSetClassPropertyExW(const GUID *cls, const void *pr
 {
     (void)reserved;
     if (!cls || !prop_key || !tt_mem_readable(cls, sizeof(GUID))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (flags != 1u /* DICLASSPROP_INSTALLER */ && flags != 2u /* DICLASSPROP_INTERFACE */) {
+        set_error(1004u /* ERROR_INVALID_FLAGS */);
+        return FALSE;
+    }
     static void *s_fn;
     auto fn = (DWORD (WINAPI *)(const GUID *, const void *, DWORD, const BYTE *, DWORD, DWORD, HANDLE))
         tt_cached_builtin(&s_fn, "cfgmgr32", "CM_Set_Class_Property_ExW");
     (void)machine;
     if (!fn) { set_error(ERROR_NOT_SUPPORTED); return FALSE; }
-    DWORD cr = fn(cls, prop_key, prop_type, buf, sz, flags, nullptr);
+    DWORD cm_flags = (flags == 2u) ? 1u /* CM_CLASS_PROPERTY_INTERFACE */ : 0u /* CM_CLASS_PROPERTY_INSTALLER */;
+    DWORD cr = fn(cls, prop_key, prop_type, buf, sz, cm_flags, nullptr);
     if (cr != 0) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     set_error(0);
     return TRUE;
