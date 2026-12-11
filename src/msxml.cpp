@@ -3369,14 +3369,15 @@ static bool is_xml_blank_text(const xmlChar *s)
     return true;
 }
 
-static void strip_blank_text_rec(xmlNodePtr parent, bool in_preserve, std::unordered_set<xmlNodePtr> &ws_after)
+static void strip_blank_text_rec(xmlNodePtr parent, bool in_preserve, std::unordered_set<xmlNodePtr> &ws_after, int depth = 0)
 {
+    if (depth > 2048) return;
     for (xmlNodePtr c = parent->children; c; ) {
         xmlNodePtr next = c->next;
         if (c->type == XML_ELEMENT_NODE) {
             int sp = xmlNodeGetSpacePreserve(c);
             bool child_pres = (sp == 1) ? true : (sp == 0 ? false : in_preserve);
-            strip_blank_text_rec(c, child_pres, ws_after);
+            strip_blank_text_rec(c, child_pres, ws_after, depth + 1);
         } else if (!in_preserve && c->type == XML_TEXT_NODE && is_xml_blank_text(c->content)) {
             if (c->prev && c->next && c->prev->type == XML_ELEMENT_NODE && c->next->type == XML_ELEMENT_NODE)
                 ws_after.insert(c->prev);
@@ -3388,8 +3389,9 @@ static void strip_blank_text_rec(xmlNodePtr parent, bool in_preserve, std::unord
 }
 
 static void collect_dom_text(xmlNodePtr n, bool preserve, const std::unordered_set<xmlNodePtr> &ws_after,
-                             std::string &out, bool &lead_locked, bool &trail_locked)
+                             std::string &out, bool &lead_locked, bool &trail_locked, int depth = 0)
 {
+    if (depth > 2048) return;
     if (n->type == XML_ELEMENT_NODE) {
         int sp = xmlNodeGetSpacePreserve(n);
         if (sp == 1) preserve = true;
@@ -3412,7 +3414,7 @@ static void collect_dom_text(xmlNodePtr n, bool preserve, const std::unordered_s
                 trail_locked = false;
             }
         } else if (c->type == XML_ELEMENT_NODE) {
-            collect_dom_text(c, preserve, ws_after, out, lead_locked, trail_locked);
+            collect_dom_text(c, preserve, ws_after, out, lead_locked, trail_locked, depth + 1);
             if (c->next && ws_after.count(c)) {
                 out += ' ';
                 trail_locked = false;
@@ -4304,7 +4306,6 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
         }
         if (d) xmlFreeDoc(d);
         xmlFreeParserCtxt(ctx);
-    if (!preserve_ws) strip_blank_text_rec((xmlNodePtr)d, false, ws_after);
         replace(xmlNewDoc((const xmlChar *)"1.0"));   /* a failed load leaves an empty document, as in MSXML */
         url.clear();   /* get_url is S_FALSE after a failed load */
         return S_FALSE;
@@ -4322,7 +4323,8 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
         if (xmlNodePtr n = xmlNewDocPI(d, (const xmlChar *)"xml", X(pi))) link_before((xmlNodePtr)d, n, d->children);
     }
     xmlFreeParserCtxt(ctx);
-    if (!preserve_ws) strip_blank_text_rec((xmlNodePtr)d, false, ws_after);
+    std::unordered_set<xmlNodePtr> parsed_ws;
+    if (!preserve_ws) strip_blank_text_rec((xmlNodePtr)d, false, parsed_ws);
     /* validateOnParse: a document with a DTD must be valid against it (schemas: see validate) */
     /* a DOCTYPE whose external DTD could not be read (a network URL: loads are local only) has
      * nothing to validate against: the document loads as if MSXML had fetched the DTD */
@@ -4347,6 +4349,7 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
             return S_FALSE;
         }
     }
+    ws_after.insert(parsed_ws.begin(), parsed_ws.end());
     replace(d);
     dtd_order = std::move(g.dtd_order);
     if (ok) *ok = VARIANT_TRUE;

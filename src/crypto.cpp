@@ -188,12 +188,14 @@ struct hasher {
     {
         if (done) return false;
         if (is_md2) { md2.update(d, n); return true; }
+        if (!md && !mac) return false;
         return md ? EVP_DigestUpdate(md, d, n) : EVP_MAC_update(mac, (const unsigned char *)d, n);
     }
     bool finish()
     {
         if (done) return true;
         if (is_md2) { md2.finish(value); vlen = 16; done = true; return true; }
+        if (!md && !mac) return false;
         if (md) { if (!EVP_DigestFinal_ex(md, value, &vlen)) return false; }
         else { size_t l = 0; if (!EVP_MAC_final(mac, value, &l, sizeof value)) return false; vlen = (unsigned)l; }
         done = true;
@@ -838,6 +840,7 @@ static unsigned capi_hash_size(const capi_hash *h)
 }
 static bool capi_hash_update(capi_hash *h, const void *data, size_t n)
 {
+    if (h->algid == 0x8008) return false;
     if (h->algid != 0x8005) return h->h.update(data, n);
     if (!h->mac_key || h->h.done) return false;
     unsigned bl = sym_block(h->mac_key->algid);
@@ -1010,6 +1013,7 @@ static WINAPI BOOL tt_CryptHashSessionKey(ULONG_PTR hh, ULONG_PTR hk, DWORD flag
     if (k->pk || k->key.empty() || (k->algid & 0xE000u) != 0x6000u /* ALG_CLASS_DATA_ENCRYPT */)
         return fail(NTE_BAD_KEY);
     if (flags & ~1u /* CRYPT_LITTLE_ENDIAN */) return fail(NTE_BAD_FLAGS);
+    if (h->algid == 0x8008) return fail(NTE_BAD_ALGID);
     if (!capi_start(h.get())) return fail(NTE_BAD_HASH);
     if (h->h.done) return fail(0x8009000C /* NTE_BAD_HASH_STATE */);
     if (flags & 1u /* CRYPT_LITTLE_ENDIAN */)
