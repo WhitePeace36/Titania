@@ -818,7 +818,8 @@ static WINAPI DWORD tt_PssCaptureSnapshot(HANDLE hp, DWORD flags, DWORD ctx_flag
                 if (flags & PSS_CAPTURE_HANDLE_BASIC_) e.Flags |= 0x04;
                 e.CaptureTime = now;
                 e.Attributes = tt_handle_flags(h);
-                e.GrantedAccess = tt_handle_access(h);
+                e.GrantedAccess = tt_handle_access(h) & ~0x00800000u;
+                if (o->type == TT_OBJ_KEY) e.GrantedAccess &= ~0x08000000u;
                 e.HandleCount = (DWORD)(o->handles > 0 ? o->handles : 1);
                 e.PointerCount = (DWORD)(o->refs > 0 ? o->refs : 1);
                 const char16_t *tname = u"Unknown";

@@ -2706,7 +2706,6 @@ LONG need(HANDLE h, Key *k, DWORD rights)
 {
     if (!rights) return 0;
     if (is_predefined(h)) {
-        if (!checks_on()) return 0;
         DWORD g;
         return app_checks() && key_check(k, rights, &g) ? ERROR_ACCESS_DENIED : 0;
     }

@@ -141,6 +141,7 @@ void tt_user32::client_origin(tt_window *w, LONG *x, LONG *y)
 static WINAPI BOOL tt_ClientToScreen(HWND h, POINT *p)
 {
     if (!p || !tt_mem_writable(p, sizeof *p)) { if (p) tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (h == tt_GetDesktopWindow()) return TRUE;
     tt_window *w = tt_window_get(h); tt_xwin_info xi;
     if (!w) {
         if (!foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
@@ -178,8 +179,14 @@ bool tt_xwin_local_info(HWND h, tt_xwin_info *i)
 static WINAPI BOOL tt_ScreenToClient(HWND h, POINT *p)
 {
     if (!p || !tt_mem_writable(p, sizeof *p)) { if (p) tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (h == tt_GetDesktopWindow()) return TRUE;
+    tt_window *w = tt_window_get(h); tt_xwin_info xi;
+    if (!w) {
+        if (!foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+        p->x = (xi.exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) ? (xi.client.right - p->x) : (p->x - xi.client.left);
+        p->y -= xi.client.top;
+        return TRUE;
+    }
     LONG x, y; client_origin(w, &x, &y);
     if (w->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) p->x = x + (w->client.right - w->client.left) - p->x;
     else p->x -= x;
@@ -349,7 +356,7 @@ static bool foreground(tt_window *w, bool flash)
 static WINAPI BOOL tt_SetForegroundWindow(HWND h)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!w) { if (h != tt_GetDesktopWindow() && !tt_xwin_owner(h, NULL)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     return foreground(w, true);
 }
 /* SetWindowPos(HWND_TOP, SWP_NOMOVE | SWP_NOSIZE): the top of its siblings, and activated (a child gets

@@ -3038,6 +3038,7 @@ static ULONG handle_granted_access(HANDLE h, const tt_object *o)
 {
     ULONG raw = tt_handle_access(h);
     ULONG granted = raw & ~0x00800000u;   /* TT_ACCESS_NONE (ntdll_obj.cpp keyed_rights) */
+    if (o->type == TT_OBJ_KEY) granted &= ~0x08000000u;   /* KEY_TRACKED (registry.cpp) */
     if (o->type == TT_OBJ_PROCESS || o->type == TT_OBJ_THREAD)
         return (raw & TT_PROCESS_ACCESS_TRACKED) ? raw & ~TT_PROCESS_ACCESS_TRACKED : 0x1FFFFFu;
     if (!raw && o->type == TT_OBJ_FILE && o->u.file.fd >= 0) {
