@@ -69,7 +69,14 @@ DWORD next_cookie;
 bool local_suspended;                                       /* CoSuspendClassObjects */
 
 static bool com_av_filter(const EXCEPTION_RECORD *rec, void *) { return rec && rec->ExceptionCode == 0xC0000005u; }
-static void com_release_thunk(void *arg) { static_cast<tt::IUnknown *>(arg)->Release(); }
+static void com_release_thunk(void *arg)
+{
+    if (!tt_mem_readable(arg, sizeof(void *))) return;
+    void *vtbl = nullptr;
+    memcpy(&vtbl, arg, sizeof(void *));
+    if (!vtbl || !tt_mem_readable(vtbl, sizeof(void *) * 3)) return;
+    static_cast<tt::IUnknown *>(arg)->Release();
+}
 static void com_disconnect_obj_thunk(void *arg)
 {
     typedef HRESULT (WINAPI *disc_t)(tt::IUnknown *, DWORD);
@@ -84,7 +91,10 @@ struct ComStubObj { const ComStubVtbl *lpVtbl; };
 static void com_stub_disconnect_thunk(void *arg)
 {
     auto *s = static_cast<ComStubObj *>(arg);
-    if (s && s->lpVtbl && s->lpVtbl->disconnect) s->lpVtbl->disconnect(s);
+    if (!s || !tt_mem_readable(s, sizeof(*s))) return;
+    const ComStubVtbl *vtbl = s->lpVtbl;
+    if (!vtbl || !tt_mem_readable(vtbl, sizeof(ComStubVtbl)) || !vtbl->disconnect) return;
+    vtbl->disconnect(s);
 }
 }
 extern "C" void tt_com_safe_release(void *unk)

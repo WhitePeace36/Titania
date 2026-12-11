@@ -1857,8 +1857,6 @@ struct DP_ReqPlayerReply_ {
     uint32_t sspiProviderOffset;
     uint32_t capiProviderOffset;
     HRESULT result;
-    WCHAR sspiProvider[16];
-    WCHAR capiProvider[16];
 };
 #pragma pack(pop)
 static_assert(sizeof(DP_EnumReq_) == 32, "DP_EnumReq ABI");
