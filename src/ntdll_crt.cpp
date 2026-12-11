@@ -187,6 +187,93 @@ static CDECL int tt__strupr_s(char *s, size_t len)
     return 0;
 }
 
+template <class C>
+static int nt_strnset_s(C *s, size_t size, C c, size_t n)
+{
+    if (!s && !size && !n) return 0;
+    if (!s || !size) return 22;
+    auto get = [s](size_t k) { C v; memcpy(&v, s + k, sizeof v); return v; };
+    size_t i = 0;
+    for (; i < size - 1 && i < n; i++) {
+        if (!get(i)) return 0;
+        memcpy(s + i, &c, sizeof c);
+    }
+    for (; i < size; i++) if (!get(i)) return 0;
+    memset(s, 0, sizeof(C));
+    return 22;
+}
+
+static CDECL int tt__strnset_s(char *s, size_t size, int c, size_t n)
+{
+    return nt_strnset_s<char>(s, size, (char)c, n);
+}
+static CDECL int tt__strset_s(char *s, size_t size, int c)
+{
+    return nt_strnset_s<char>(s, size, (char)c, (size_t)-1);
+}
+static CDECL int tt__wcsnset_s(WCHAR *s, size_t size, WCHAR c, size_t n)
+{
+    return nt_strnset_s<WCHAR>(s, size, c, n);
+}
+static CDECL int tt__wcsset_s(WCHAR *s, size_t size, WCHAR c)
+{
+    return nt_strnset_s<WCHAR>(s, size, c, (size_t)-1);
+}
+
+typedef int (CDECL *vsscanf_common_fn)(uint64_t, const char *, size_t, const char *, void *, const void *);
+typedef int (CDECL *vswscanf_common_fn)(uint64_t, const WCHAR *, size_t, const WCHAR *, void *, const void *);
+static constexpr uint64_t NT_SCANF_SECURECRT = 1;
+static constexpr uint64_t NT_SCANF_LEGACY_WIDE = 2;
+static constexpr uint64_t NT_SCANF_MSVCRT = 1ull << 40;
+
+static CDECL int tt_sscanf_s(const char *s, const char *fmt, ...)
+{
+    static void *s_fn;
+    auto fn = (vsscanf_common_fn)tt_cached_builtin(&s_fn, "msvcrt", "__stdio_common_vsscanf");
+    if (!fn || !s || !fmt) return -1;
+    tt_va_list ap;
+    tt_va_start(ap, fmt);
+    int r = fn(NT_SCANF_SECURECRT | NT_SCANF_MSVCRT, s, (size_t)-1, fmt, nullptr, (const void *)ap);
+    tt_va_end(ap);
+    return r;
+}
+
+static CDECL int tt__snscanf_s(const char *s, size_t n, const char *fmt, ...)
+{
+    static void *s_fn;
+    auto fn = (vsscanf_common_fn)tt_cached_builtin(&s_fn, "msvcrt", "__stdio_common_vsscanf");
+    if (!fn || !s || !fmt) return -1;
+    tt_va_list ap;
+    tt_va_start(ap, fmt);
+    int r = fn(NT_SCANF_SECURECRT | NT_SCANF_MSVCRT, s, n, fmt, nullptr, (const void *)ap);
+    tt_va_end(ap);
+    return r;
+}
+
+static CDECL int tt_swscanf_s(const WCHAR *s, const WCHAR *fmt, ...)
+{
+    static void *s_fn;
+    auto fn = (vswscanf_common_fn)tt_cached_builtin(&s_fn, "msvcrt", "__stdio_common_vswscanf");
+    if (!fn || !s || !fmt) return -1;
+    tt_va_list ap;
+    tt_va_start(ap, fmt);
+    int r = fn(NT_SCANF_LEGACY_WIDE | NT_SCANF_SECURECRT | NT_SCANF_MSVCRT, s, (size_t)-1, fmt, nullptr, (const void *)ap);
+    tt_va_end(ap);
+    return r;
+}
+
+static CDECL int tt__snwscanf_s(const WCHAR *s, size_t n, const WCHAR *fmt, ...)
+{
+    static void *s_fn;
+    auto fn = (vswscanf_common_fn)tt_cached_builtin(&s_fn, "msvcrt", "__stdio_common_vswscanf");
+    if (!fn || !s || !fmt) return -1;
+    tt_va_list ap;
+    tt_va_start(ap, fmt);
+    int r = fn(NT_SCANF_LEGACY_WIDE | NT_SCANF_SECURECRT | NT_SCANF_MSVCRT, s, n, fmt, nullptr, (const void *)ap);
+    tt_va_end(ap);
+    return r;
+}
+
 TT_EXPORTS("ntdll", ntdll_crt,
     TT_X(iswctype), TT_X(iswalpha), TT_X(iswdigit), TT_X(iswlower), TT_X(iswspace), TT_X(iswxdigit),
     TT_X(isalnum), TT_X(isalpha), TT_X(iscntrl), TT_X(isdigit), TT_X(isgraph), TT_X(islower), TT_X(isprint),
@@ -194,4 +281,6 @@ TT_EXPORTS("ntdll", ntdll_crt,
     TT_X(towlower), TT_X(towupper), TT_X(_wcsicmp), TT_X(_wcsnicmp), TT_X(_wcslwr), TT_X(_wcsupr),
     TT_X(iswalnum), TT_X(iswgraph), TT_X(iswprint), TT_X(_wcslwr_s), TT_X(_wcsupr_s),
     TT_X(_stricmp), TT_X(_strcmpi), TT_X(_strnicmp), TT_X(_memicmp), TT_X(_strlwr), TT_X(_strupr),
-    TT_X(_strlwr_s), TT_X(_strupr_s))
+    TT_X(_strlwr_s), TT_X(_strupr_s),
+    TT_X(_strset_s), TT_X(_strnset_s), TT_X(_wcsset_s), TT_X(_wcsnset_s),
+    TT_X(sscanf_s), TT_X(_snscanf_s), TT_X(swscanf_s), TT_X(_snwscanf_s))

@@ -29,6 +29,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <memory>
 #include <pthread.h>
 #include <string>
 #include <sys/stat.h>
@@ -1188,8 +1189,437 @@ static WINAPI NTSTATUS tt_NtVdmControl(ULONG service, void *data)
  * module's .mui / .mun beside it), so alternate resources are always enabled */
 static WINAPI BOOLEAN tt_LdrAlternateResourcesEnabled(void) { return TRUE; }
 
+/* ================================================================== Win11 / Server 2025 syscalls (15 Nt/Zw pairs) */
+
+namespace {
+
+constexpr int KIND_PROC_STATE_CHANGE = 0x50534348;
+constexpr int KIND_THR_STATE_CHANGE  = 0x54534348;
+constexpr int KIND_CPU_PARTITION     = 0x43505550;
+constexpr int KIND_IORING            = 0x494F5247;
+
+struct OA_MIN_ {
+    ULONG Length;
+    HANDLE RootDirectory;
+    const US_ *ObjectName;
+    ULONG Attributes;
+    void *SecurityDescriptor;
+    void *SecurityQualityOfService;
+};
+static_assert(sizeof(OA_MIN_) == (IS64 ? 48 : 24), "OBJECT_ATTRIBUTES ABI size");
+
+bool probe_opt_oa_name(const void *oa, std::u16string *name_out, NTSTATUS *st)
+{
+    if (name_out) name_out->clear();
+    if (!oa) return true;
+    if (!rd(oa, sizeof(OA_MIN_), sizeof(void *), st)) return false;
+    OA_MIN_ a;
+    memcpy(&a, oa, sizeof a);
+    if (a.Length != sizeof(OA_MIN_)) {
+        if (st) *st = ST_INVALID_PARAMETER;
+        return false;
+    }
+    if (a.ObjectName) {
+        std::u16string tmp;
+        if (!read_us(a.ObjectName, tmp, st)) return false;
+        if (name_out) *name_out = std::move(tmp);
+    }
+    return true;
+}
+
+bool is_curr_proc_pseudo(HANDLE h) { return h == (HANDLE)(intptr_t)-1; }
+bool is_curr_thr_pseudo(HANDLE h)  { return h == (HANDLE)(intptr_t)-2; }
+
+NTSTATUS check_proc_handle(HANDLE h)
+{
+    if (is_curr_proc_pseudo(h)) return ST_OK;
+    if (is_curr_thr_pseudo(h)) return ST_OBJECT_TYPE_MISMATCH;
+    tt::Ref r = tt::handle(h, 0);
+    if (!r) return ST_INVALID_HANDLE;
+    return r->type == TT_OBJ_PROCESS ? ST_OK : ST_OBJECT_TYPE_MISMATCH;
+}
+
+NTSTATUS check_thr_handle(HANDLE h)
+{
+    if (is_curr_thr_pseudo(h)) return ST_OK;
+    if (is_curr_proc_pseudo(h)) return ST_OBJECT_TYPE_MISMATCH;
+    tt::Ref r = tt::handle(h, 0);
+    if (!r) return ST_INVALID_HANDLE;
+    return r->type == TT_OBJ_THREAD ? ST_OK : ST_OBJECT_TYPE_MISMATCH;
+}
+
+struct StateChangeObj {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    bool is_thread = false;
+    int suspend_depth = 0;
+    ~StateChangeObj() { pthread_mutex_destroy(&mu); }
+};
+void state_change_destroy(void *p) { delete (StateChangeObj *)p; }
+
+struct CpuPartitionObj {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    ULONG id = 0;
+    ULONG flags = 0;
+    ULONG64 affinity = 0;
+    std::u16string name;
+    ~CpuPartitionObj() { pthread_mutex_destroy(&mu); }
+};
+void cpu_part_destroy(void *p) { delete (std::shared_ptr<CpuPartitionObj> *)p; }
+
+pthread_mutex_t g_cpu_part_mu = PTHREAD_MUTEX_INITIALIZER;
+ULONG g_cpu_part_next_id = 1;
+struct CpuPartEntry { std::u16string name; std::shared_ptr<CpuPartitionObj> obj; };
+std::vector<CpuPartEntry> g_cpu_parts;
+
+struct IoRingObj {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    ULONG version = 0;
+    ULONG flags = 0;
+    ULONG sq_entries = 0;
+    ULONG cq_entries = 0;
+    HANDLE user_event = nullptr;
+    ULONG reg_files = 0;
+    ULONG reg_buffers = 0;
+    ~IoRingObj() { pthread_mutex_destroy(&mu); }
+};
+void ioring_destroy(void *p) { delete (IoRingObj *)p; }
+
+struct IORING_CAPS_ {
+    ULONG MaxVersion;
+    ULONG MaxSubmissionQueueSize;
+    ULONG MaxCompletionQueueSize;
+    ULONG FeatureFlags;
+};
+
+} // namespace
+
+static WINAPI NTSTATUS tt_NtAlertThreadByThreadIdEx(HANDLE tid, void *lock)
+{
+    NTSTATUS st = 0;
+    if (lock && !wr(lock, sizeof(void *), sizeof(void *), &st)) return st;
+    static void *s_fn;
+    using fn_t = WINAPI NTSTATUS (*)(HANDLE);
+    auto fn = (fn_t)tt_cached_builtin(&s_fn, "ntdll", "NtAlertThreadByThreadId");
+    return fn ? fn(tid) : ST_NOT_IMPLEMENTED;
+}
+
+static WINAPI NTSTATUS tt_NtSetEventEx(HANDLE h, LONG *prev, ULONG flags)
+{
+    NTSTATUS st = 0;
+    if (prev && !wr(prev, sizeof(LONG), sizeof(LONG), &st)) return st;
+    if (flags & ~1u) return ST_INVALID_PARAMETER;
+    static void *s_fn;
+    using fn_t = WINAPI NTSTATUS (*)(HANDLE, LONG *);
+    auto fn = (fn_t)tt_cached_builtin(&s_fn, "ntdll", "NtSetEvent");
+    return fn ? fn(h, prev) : ST_NOT_IMPLEMENTED;
+}
+
+static WINAPI NTSTATUS tt_NtReadVirtualMemoryEx(HANDLE proc, const void *base, void *buf,
+                                                SIZE_T len, SIZE_T *ret, ULONG flags)
+{
+    NTSTATUS st = 0;
+    if (ret && !wr(ret, sizeof(SIZE_T), sizeof(SIZE_T), &st)) return st;
+    if (len && !wr(buf, len, 1, &st)) return st;
+    if (flags & ~1u) return ST_INVALID_PARAMETER;
+    static void *s_fn;
+    using fn_t = WINAPI NTSTATUS (*)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
+    auto fn = (fn_t)tt_cached_builtin(&s_fn, "ntdll", "NtReadVirtualMemory");
+    return fn ? fn(proc, base, buf, len, ret) : ST_NOT_IMPLEMENTED;
+}
+
+static WINAPI NTSTATUS tt_NtCreateProcessStateChange(HANDLE *out, DWORD access, const void *oa,
+                                                     HANDLE proc, ULONG64 flags)
+{
+    NTSTATUS st = 0;
+    if (!wr(out, sizeof *out, sizeof(void *), &st)) return st;
+    if (!probe_opt_oa_name(oa, nullptr, &st)) return st;
+    if (flags != 0) return ST_INVALID_PARAMETER;
+    if ((st = check_proc_handle(proc))) return st;
+
+    auto *sc = new (std::nothrow) StateChangeObj();
+    if (!sc) return ST_NO_MEMORY;
+    sc->is_thread = false;
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) { delete sc; return ST_NO_MEMORY; }
+    o->u.custom.kind = KIND_PROC_STATE_CHANGE;
+    o->u.custom.data = sc;
+    o->u.custom.destroy = state_change_destroy;
+    HANDLE h = tt_handle_alloc_access(o, access ? access : 0x001F0003u);
+    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
+    memcpy(out, &h, sizeof h);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtChangeProcessState(HANDLE state_h, HANDLE proc, ULONG change_type,
+                                               void *ext_info, SIZE_T ext_len, ULONG64 flags)
+{
+    NTSTATUS st = 0;
+    if (ext_len && !rd(ext_info, ext_len, 1, &st)) return st;
+    if (flags != 0 || change_type > 1u) return ST_INVALID_PARAMETER;
+    tt::Ref sr = tt::handle(state_h, 0);
+    if (!sr) return ST_INVALID_HANDLE;
+    if (sr->type != TT_OBJ_CUSTOM || sr->u.custom.kind != KIND_PROC_STATE_CHANGE || !sr->u.custom.data)
+        return ST_OBJECT_TYPE_MISMATCH;
+    if ((st = check_proc_handle(proc))) return st;
+    auto *sc = (StateChangeObj *)sr->u.custom.data;
+    pthread_mutex_lock(&sc->mu);
+    if (change_type == 0) sc->suspend_depth++;
+    else if (sc->suspend_depth > 0) sc->suspend_depth--;
+    pthread_mutex_unlock(&sc->mu);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtCreateThreadStateChange(HANDLE *out, DWORD access, const void *oa,
+                                                    HANDLE thr, ULONG64 flags)
+{
+    NTSTATUS st = 0;
+    if (!wr(out, sizeof *out, sizeof(void *), &st)) return st;
+    if (!probe_opt_oa_name(oa, nullptr, &st)) return st;
+    if (flags != 0) return ST_INVALID_PARAMETER;
+    if ((st = check_thr_handle(thr))) return st;
+
+    auto *sc = new (std::nothrow) StateChangeObj();
+    if (!sc) return ST_NO_MEMORY;
+    sc->is_thread = true;
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) { delete sc; return ST_NO_MEMORY; }
+    o->u.custom.kind = KIND_THR_STATE_CHANGE;
+    o->u.custom.data = sc;
+    o->u.custom.destroy = state_change_destroy;
+    HANDLE h = tt_handle_alloc_access(o, access ? access : 0x001F0003u);
+    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
+    memcpy(out, &h, sizeof h);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtChangeThreadState(HANDLE state_h, HANDLE thr, ULONG change_type,
+                                              void *ext_info, SIZE_T ext_len, ULONG64 flags)
+{
+    NTSTATUS st = 0;
+    if (ext_len && !rd(ext_info, ext_len, 1, &st)) return st;
+    if (flags != 0 || change_type > 1u) return ST_INVALID_PARAMETER;
+    tt::Ref sr = tt::handle(state_h, 0);
+    if (!sr) return ST_INVALID_HANDLE;
+    if (sr->type != TT_OBJ_CUSTOM || sr->u.custom.kind != KIND_THR_STATE_CHANGE || !sr->u.custom.data)
+        return ST_OBJECT_TYPE_MISMATCH;
+    if ((st = check_thr_handle(thr))) return st;
+    auto *sc = (StateChangeObj *)sr->u.custom.data;
+    pthread_mutex_lock(&sc->mu);
+    if (change_type == 0) sc->suspend_depth++;
+    else if (sc->suspend_depth > 0) sc->suspend_depth--;
+    pthread_mutex_unlock(&sc->mu);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtCreateCpuPartition(HANDLE *out, DWORD access, const void *oa)
+{
+    NTSTATUS st = 0;
+    if (!wr(out, sizeof *out, sizeof(void *), &st)) return st;
+    std::u16string name;
+    if (!probe_opt_oa_name(oa, &name, &st)) return st;
+
+    pthread_mutex_lock(&g_cpu_part_mu);
+    if (!name.empty()) {
+        for (const auto &e : g_cpu_parts) {
+            if (e.name == name) {
+                pthread_mutex_unlock(&g_cpu_part_mu);
+                return ST_OBJECT_NAME_COLLISION;
+            }
+        }
+    }
+    auto cp = std::make_shared<CpuPartitionObj>();
+    cp->id = g_cpu_part_next_id++;
+    cp->name = name;
+    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    int n = (ncpu > 0 && ncpu < 64) ? (int)ncpu : 64;
+    cp->affinity = (n >= 64) ? ~0ULL : ((1ULL << n) - 1ULL);
+
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) { pthread_mutex_unlock(&g_cpu_part_mu); return ST_NO_MEMORY; }
+    o->u.custom.kind = KIND_CPU_PARTITION;
+    auto *holder = new (std::nothrow) std::shared_ptr<CpuPartitionObj>(cp);
+    if (!holder) { tt_object_release(o); pthread_mutex_unlock(&g_cpu_part_mu); return ST_NO_MEMORY; }
+    o->u.custom.data = holder;
+    o->u.custom.destroy = cpu_part_destroy;
+    HANDLE h = tt_handle_alloc_access(o, access ? access : 0x001F0003u);
+    if (!h) { tt_object_release(o); pthread_mutex_unlock(&g_cpu_part_mu); return ST_NO_MEMORY; }
+    if (!name.empty()) g_cpu_parts.push_back({ name, cp });
+    pthread_mutex_unlock(&g_cpu_part_mu);
+    memcpy(out, &h, sizeof h);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtOpenCpuPartition(HANDLE *out, DWORD access, const void *oa)
+{
+    NTSTATUS st = 0;
+    if (!wr(out, sizeof *out, sizeof(void *), &st)) return st;
+    std::u16string name;
+    if (!probe_opt_oa_name(oa, &name, &st)) return st;
+    if (name.empty()) return ST_INVALID_PARAMETER;
+
+    pthread_mutex_lock(&g_cpu_part_mu);
+    std::shared_ptr<CpuPartitionObj> found;
+    for (const auto &e : g_cpu_parts) {
+        if (e.name == name) { found = e.obj; break; }
+    }
+    pthread_mutex_unlock(&g_cpu_part_mu);
+    if (!found) return ST_OBJECT_PATH_NOT_FOUND;
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) return ST_NO_MEMORY;
+    o->u.custom.kind = KIND_CPU_PARTITION;
+    auto *holder = new (std::nothrow) std::shared_ptr<CpuPartitionObj>(found);
+    if (!holder) { tt_object_release(o); return ST_NO_MEMORY; }
+    o->u.custom.data = holder;
+    o->u.custom.destroy = cpu_part_destroy;
+    HANDLE h = tt_handle_alloc_access(o, access ? access : 0x001F0003u);
+    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
+    memcpy(out, &h, sizeof h);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtQueryInformationCpuPartition(HANDLE h, ULONG cls, void *buf,
+                                                          ULONG len, ULONG *ret_len)
+{
+    NTSTATUS st = 0;
+    if (ret_len && !wr(ret_len, sizeof(ULONG), sizeof(ULONG), &st)) return st;
+    if (len && !wr(buf, len, 1, &st)) return st;
+    tt::Ref r = tt::handle(h, 0);
+    if (!r) return ST_INVALID_HANDLE;
+    if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != KIND_CPU_PARTITION || !r->u.custom.data)
+        return ST_OBJECT_TYPE_MISMATCH;
+    auto cp = *(std::shared_ptr<CpuPartitionObj> *)r->u.custom.data;
+    if (cls > 4u) return ST_INVALID_INFO_CLASS;
+
+    ULONG need = (cls == 0) ? (ULONG)sizeof(ULONG64) : (ULONG)(sizeof(ULONG) * 2);
+    if (ret_len) put_ulong(ret_len, need);
+    if (!buf || len < need) return ST_BUFFER_TOO_SMALL;
+
+    pthread_mutex_lock(&cp->mu);
+    if (cls == 0) {
+        memcpy(buf, &cp->affinity, sizeof(ULONG64));
+    } else {
+        ULONG pair[2] = { cp->id, cp->flags };
+        memcpy(buf, pair, sizeof pair);
+    }
+    pthread_mutex_unlock(&cp->mu);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtSetInformationCpuPartition(HANDLE h, ULONG cls, void *buf, ULONG len,
+                                                        void *r1, ULONG r2, ULONG r3)
+{
+    (void)r1; (void)r2; (void)r3;
+    NTSTATUS st = 0;
+    if (len && !rd(buf, len, 1, &st)) return st;
+    tt::Ref r = tt::handle(h, 0);
+    if (!r) return ST_INVALID_HANDLE;
+    if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != KIND_CPU_PARTITION || !r->u.custom.data)
+        return ST_OBJECT_TYPE_MISMATCH;
+    if (cls > 4u) return ST_INVALID_INFO_CLASS;
+    auto cp = *(std::shared_ptr<CpuPartitionObj> *)r->u.custom.data;
+    pthread_mutex_lock(&cp->mu);
+    if (cls == 0 && buf && len >= sizeof(ULONG64)) memcpy(&cp->affinity, buf, sizeof(ULONG64));
+    else if (buf && len >= sizeof(ULONG)) memcpy(&cp->flags, buf, sizeof(ULONG));
+    pthread_mutex_unlock(&cp->mu);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtQueryIoRingCapabilities(SIZE_T len, void *caps)
+{
+    NTSTATUS st = 0;
+    if (len && !wr(caps, len, sizeof(ULONG), &st)) return st;
+    if (!caps || len < sizeof(IORING_CAPS_)) return ST_BUFFER_TOO_SMALL;
+    IORING_CAPS_ c{ 300u, 0x10000u, 0x20000u, 0u };
+    memcpy(caps, &c, sizeof c);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtCreateIoRing(HANDLE *out, ULONG ver, ULONG flags, ULONG sq_entries,
+                                         ULONG cq_entries, void *user_info)
+{
+    NTSTATUS st = 0;
+    if (!wr(out, sizeof *out, sizeof(void *), &st)) return st;
+    if (user_info && !wr(user_info, sizeof(ULONG) * 4, sizeof(ULONG), &st)) return st;
+    bool ok_ver = (ver >= 1u && ver <= 4u) || ver == 300u || ver == 400u;
+    if (!ok_ver || sq_entries == 0 || sq_entries > 0x10000u ||
+        cq_entries == 0 || cq_entries > 0x20000u)
+        return ST_INVALID_PARAMETER;
+
+    auto *io = new (std::nothrow) IoRingObj();
+    if (!io) return ST_NO_MEMORY;
+    io->version = ver;
+    io->flags = flags;
+    io->sq_entries = sq_entries;
+    io->cq_entries = cq_entries;
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) { delete io; return ST_NO_MEMORY; }
+    o->u.custom.kind = KIND_IORING;
+    o->u.custom.data = io;
+    o->u.custom.destroy = ioring_destroy;
+    HANDLE h = tt_handle_alloc_access(o, 0x001F0003u);
+    if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
+    memcpy(out, &h, sizeof h);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtSetInformationIoRing(HANDLE h, ULONG cls, ULONG len, void *info)
+{
+    NTSTATUS st = 0;
+    if (len && !rd(info, len, 1, &st)) return st;
+    tt::Ref r = tt::handle(h, 0);
+    if (!r) return ST_INVALID_HANDLE;
+    if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != KIND_IORING || !r->u.custom.data)
+        return ST_OBJECT_TYPE_MISMATCH;
+    if (cls == 0 || cls > 3u) return ST_INVALID_INFO_CLASS;
+    auto *io = (IoRingObj *)r->u.custom.data;
+    pthread_mutex_lock(&io->mu);
+    if (cls == 1 && info && len >= sizeof(ULONG)) memcpy(&io->reg_buffers, info, sizeof(ULONG));
+    else if (cls == 2 && info && len >= sizeof(ULONG)) memcpy(&io->reg_files, info, sizeof(ULONG));
+    else if (cls == 3 && info && len >= sizeof(HANDLE)) memcpy(&io->user_event, info, sizeof(HANDLE));
+    pthread_mutex_unlock(&io->mu);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_NtSubmitIoRing(HANDLE h, ULONG flags, ULONG wait_ops, const int64_t *timeout)
+{
+    (void)wait_ops;
+    NTSTATUS st = 0;
+    if (timeout && !rd(timeout, sizeof(int64_t), sizeof(ULONG), &st)) return st;
+    if (flags & ~1u) return ST_INVALID_PARAMETER;
+    tt::Ref r = tt::handle(h, 0);
+    if (!r) return ST_INVALID_HANDLE;
+    if (r->type != TT_OBJ_CUSTOM || r->u.custom.kind != KIND_IORING || !r->u.custom.data)
+        return ST_OBJECT_TYPE_MISMATCH;
+    auto *io = (IoRingObj *)r->u.custom.data;
+    pthread_mutex_lock(&io->mu);
+    HANDLE ev = io->user_event;
+    pthread_mutex_unlock(&io->mu);
+    if (ev) {
+        static void *s_set_ev;
+        using fn_t = WINAPI NTSTATUS (*)(HANDLE, LONG *);
+        if (auto fn = (fn_t)tt_cached_builtin(&s_set_ev, "ntdll", "NtSetEvent")) fn(ev, nullptr);
+    }
+    return ST_OK;
+}
+
 #define TT_NTZW(name) TT_X(Nt##name), { "Zw" #name, (void *)tt_Nt##name }
 TT_EXPORTS("ntdll", ntdll_sysadmin_syscalls,
+    /* Win11 / Server 2025 syscalls (15) */
+    TT_NTZW(AlertThreadByThreadIdEx),
+    TT_NTZW(ChangeProcessState),
+    TT_NTZW(ChangeThreadState),
+    TT_NTZW(CreateCpuPartition),
+    TT_NTZW(CreateIoRing),
+    TT_NTZW(CreateProcessStateChange),
+    TT_NTZW(CreateThreadStateChange),
+    TT_NTZW(OpenCpuPartition),
+    TT_NTZW(QueryInformationCpuPartition),
+    TT_NTZW(QueryIoRingCapabilities),
+    TT_NTZW(ReadVirtualMemoryEx),
+    TT_NTZW(SetEventEx),
+    TT_NTZW(SetInformationCpuPartition),
+    TT_NTZW(SetInformationIoRing),
+    TT_NTZW(SubmitIoRing),
     /* Registry (10) */
     TT_NTZW(CompactKeys),
     TT_NTZW(CompressKey),

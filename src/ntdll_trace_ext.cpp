@@ -12,11 +12,13 @@
  *              RtlTraceDatabaseUnlock, RtlTraceDatabaseValidate
  */
 #include "titania.h"
+#include <memory>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <unordered_map>
 #include <vector>
 
 extern "C" WINAPI USHORT tt_backtrace_from(void *ctxp, ULONG skip, ULONG n, void **frames, ULONG *hash);
@@ -707,6 +709,578 @@ static WINAPI BOOLEAN tt_RtlTraceDatabaseValidate(RTL_TRACE_DATABASE_ *db)
     return ok ? TRUE : FALSE;
 }
 
+/* ================================================================== Etw* (19) + EvtInt* (2) */
+
+namespace {
+
+constexpr NTSTATUS ST_INVALID_HANDLE_   = (NTSTATUS)0xC0000008;
+constexpr NTSTATUS ST_NOT_FOUND_        = (NTSTATUS)0xC0000225;
+
+struct EtwNotifReg {
+    void *callback = nullptr;
+    void *context = nullptr;
+    ULONG type = 0;
+};
+pthread_mutex_t g_etw_mu = PTHREAD_MUTEX_INITIALIZER;
+ULONG64 g_etw_next_handle = 0xE7000001ULL;
+ULONG64 g_etw_next_inst = 1;
+std::unordered_map<uint64_t, EtwNotifReg> g_etw_notifs;
+
+ULONG query_cpu_mhz()
+{
+    static ULONG cached = 0;
+    if (cached) return cached;
+    ULONG mhz = 2400;
+    if (FILE *f = fopen("/proc/cpuinfo", "r")) {
+        char line[256];
+        while (fgets(line, sizeof line, f)) {
+            double v = 0;
+            if (sscanf(line, "cpu MHz : %lf", &v) == 1 && v >= 100.0 && v < 100000.0) {
+                mhz = (ULONG)(v + 0.5);
+                break;
+            }
+        }
+        fclose(f);
+    }
+    cached = mhz;
+    return mhz;
+}
+
+} // namespace
+
+static WINAPI ULONG tt_EtwEventWriteFull(ULONG64 reg_h, const void *desc, USHORT prop,
+                                         const void *act_id, const void *rel_id,
+                                         ULONG count, const void *data)
+{
+    (void)prop;
+    API(fn, "ntdll", EtwEventWriteTransfer,
+        WINAPI ULONG (*EtwEventWriteTransfer_t)(ULONG64, const void *, const void *, const void *, ULONG, const void *));
+    return fn ? fn(reg_h, desc, act_id, rel_id, count, data) : 0;
+}
+
+static WINAPI ULONG tt_EtwEventWriteStartScenario(ULONG64 reg_h, const void *desc, ULONG count, const void *data)
+{
+    return tt_EtwEventWriteFull(reg_h, desc, 0, nullptr, nullptr, count, data);
+}
+
+static WINAPI ULONG tt_EtwEventWriteEndScenario(ULONG64 reg_h, const void *desc, ULONG count, const void *data)
+{
+    return tt_EtwEventWriteFull(reg_h, desc, 0, nullptr, nullptr, count, data);
+}
+
+static WINAPI ULONG tt_EtwEventWriteNoRegistration(const void *prov_id, const void *desc,
+                                                   ULONG count, const void *data)
+{
+    (void)count; (void)data;
+    if (!prov_id || !desc) return 87 /* ERROR_INVALID_PARAMETER */;
+    return 0;
+}
+
+static WINAPI ULONG tt_EtwWriteUMSecurityEvent(const void *desc, USHORT prop, ULONG count, const void *data)
+{
+    (void)prop; (void)count; (void)data;
+    if (!desc) return 87;
+    return 0;
+}
+
+static WINAPI NTSTATUS tt_EtwRegisterSecurityProvider(void) { return ST_SUCCESS; }
+
+static WINAPI ULONG tt_EtwCreateTraceInstanceId(HANDLE reg_h, void *inst_info)
+{
+    NTSTATUS pst = 0;
+    if (!inst_info || !tt_probe_write_range(inst_info, sizeof(HANDLE) + 16, &pst)) return 87;
+    pthread_mutex_lock(&g_etw_mu);
+    ULONG64 seq = g_etw_next_inst++;
+    pthread_mutex_unlock(&g_etw_mu);
+    uint8_t out[sizeof(HANDLE) + 16] = {};
+    memcpy(out, &reg_h, sizeof reg_h);
+    memcpy(out + sizeof(HANDLE), &seq, sizeof seq);
+    memcpy(inst_info, out, sizeof out);
+    return 0;
+}
+
+static WINAPI ULONG tt_EtwTraceEventInstance(ULONG64 trace_h, const void *ev_hdr,
+                                             const void *inst_info, const void *parent_info)
+{
+    (void)trace_h; (void)parent_info;
+    NTSTATUS pst = 0;
+    if (!ev_hdr || !inst_info) return 87;
+    if (!tt_probe_read_range(ev_hdr, 8, &pst) || !tt_probe_read_range(inst_info, 16, &pst)) return 87;
+    return 0;
+}
+
+static WINAPI NTSTATUS tt_EtwEnumerateProcessRegGuids(void *buf, ULONG size, ULONG *ret_len)
+{
+    NTSTATUS pst = 0;
+    if (ret_len && !tt_probe_write_range(ret_len, sizeof *ret_len, &pst)) return pst;
+    if (size && !tt_probe_write_range(buf, size, &pst)) return pst;
+    if (ret_len) *ret_len = 0;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_EtwCheckCoverage(const void *guid)
+{
+    (void)guid;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_EtwDeliverDataBlock(void *block)
+{
+    NTSTATUS pst = 0;
+    if (block && !tt_probe_read_range(block, sizeof(ULONG), &pst)) return pst;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_EtwProcessPrivateLoggerRequest(void *req)
+{
+    NTSTATUS pst = 0;
+    if (!req) return ST_INVALID_PARAMETER;
+    if (!tt_probe_read_range(req, sizeof(ULONG), &pst)) return pst;
+    return ST_SUCCESS;
+}
+
+static WINAPI ULONG tt_EtwSetMark(ULONG64 trace_h, const void *mark_info, ULONG size)
+{
+    (void)trace_h;
+    NTSTATUS pst = 0;
+    if (!mark_info || !size || !tt_probe_read_range(mark_info, size, &pst)) return 87;
+    return 0;
+}
+
+static WINAPI NTSTATUS tt_EtwNotificationRegister(const void *guid, ULONG type, void *cb,
+                                                  void *ctx, ULONG64 *reg_h)
+{
+    (void)guid;
+    NTSTATUS pst = 0;
+    if (!reg_h) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(reg_h, sizeof *reg_h, &pst)) return pst;
+    pthread_mutex_lock(&g_etw_mu);
+    ULONG64 h = g_etw_next_handle++;
+    g_etw_notifs[h] = { cb, ctx, type };
+    pthread_mutex_unlock(&g_etw_mu);
+    *reg_h = h;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_EtwNotificationUnregister(ULONG64 reg_h, void **ctx_out)
+{
+    NTSTATUS pst = 0;
+    if (ctx_out && !tt_probe_write_range(ctx_out, sizeof *ctx_out, &pst)) return pst;
+    if (ctx_out) *ctx_out = nullptr;
+    pthread_mutex_lock(&g_etw_mu);
+    auto it = g_etw_notifs.find(reg_h);
+    if (it == g_etw_notifs.end()) {
+        pthread_mutex_unlock(&g_etw_mu);
+        return ST_INVALID_HANDLE_;
+    }
+    void *ctx = it->second.context;
+    g_etw_notifs.erase(it);
+    pthread_mutex_unlock(&g_etw_mu);
+    if (ctx_out) *ctx_out = ctx;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_EtwSendNotification(void *hdr, ULONG flags, void *data, void *reply, ULONG *reply_len)
+{
+    (void)flags; (void)data; (void)reply;
+    NTSTATUS pst = 0;
+    if (!hdr || !tt_probe_read_range(hdr, sizeof(ULONG), &pst)) return pst ? pst : ST_INVALID_PARAMETER;
+    if (reply_len) {
+        if (!tt_probe_write_range(reply_len, sizeof *reply_len, &pst)) return pst;
+        *reply_len = 0;
+    }
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_EtwReplyNotification(void *hdr)
+{
+    NTSTATUS pst = 0;
+    if (!hdr || !tt_probe_read_range(hdr, sizeof(ULONG), &pst)) return pst ? pst : ST_INVALID_PARAMETER;
+    return ST_SUCCESS;
+}
+
+static WINAPI HANDLE tt_EtwpCreateEtwThread(void *start_routine, void *param)
+{
+    if (!start_routine) return nullptr;
+    API(ct, "kernel32", CreateThread, WINAPI HANDLE (*CreateThread_t)(void *, SIZE_T, void *, void *, DWORD, DWORD *));
+    DWORD tid = 0;
+    return ct ? ct(nullptr, 0, start_routine, param, 0, &tid) : nullptr;
+}
+
+static WINAPI NTSTATUS tt_EtwpGetCpuSpeed(ULONG *drive_num, ULONG *speed_mhz)
+{
+    (void)drive_num;
+    NTSTATUS pst = 0;
+    if (!speed_mhz) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(speed_mhz, sizeof *speed_mhz, &pst)) return pst;
+    *speed_mhz = query_cpu_mhz();
+    return ST_SUCCESS;
+}
+
+static WINAPI ULONG tt_EvtIntReportEventAndSourceAsync(ULONG64 handle, const void *src, ULONG flags,
+                                                       ULONG level, ULONG64 keyword, ULONG event_id,
+                                                       ULONG param_count, const void *params)
+{
+    (void)handle; (void)src; (void)flags; (void)level; (void)keyword; (void)event_id; (void)param_count; (void)params;
+    return 0;
+}
+
+static WINAPI ULONG tt_EvtIntReportAuthzEventAndSourceAsync(ULONG64 handle, const void *src, ULONG flags,
+                                                            ULONG level, ULONG64 keyword, ULONG event_id,
+                                                            ULONG param_count, const void *params)
+{
+    (void)handle; (void)src; (void)flags; (void)level; (void)keyword; (void)event_id; (void)param_count; (void)params;
+    return 0;
+}
+
+/* ================================================================== Alpc* (12) */
+
+namespace {
+
+struct AlpcCompletionListObj {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    HANDLE port = nullptr;
+    void *buffer = nullptr;
+    ULONG size = 0;
+    ULONG concurrency = 0;
+    ULONG attr_flags = 0;
+    ULONG worker_threads = 0;
+    ULONG last_msg_id = 0;
+    ULONG last_cb_id = 0;
+    bool rundown = false;
+    ~AlpcCompletionListObj() { pthread_mutex_destroy(&mu); }
+};
+pthread_mutex_t g_alpc_cl_mu = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<uintptr_t, std::shared_ptr<AlpcCompletionListObj>> g_alpc_cl_by_port;
+std::unordered_map<uintptr_t, std::shared_ptr<AlpcCompletionListObj>> g_alpc_cl_by_buf;
+
+} // namespace
+
+static WINAPI SIZE_T tt_AlpcMaxAllowedMessageLength(void) { return 0xFFEFu; }
+
+static WINAPI NTSTATUS tt_AlpcRegisterCompletionList(HANDLE port, void *buf, ULONG size,
+                                                     ULONG concurrency, ULONG attr_flags)
+{
+    NTSTATUS pst = 0;
+    if (!port) return ST_INVALID_HANDLE_;
+    if (!buf || size < 64u) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(buf, size, &pst)) return pst;
+    auto cl = std::make_shared<AlpcCompletionListObj>();
+    cl->port = port;
+    cl->buffer = buf;
+    cl->size = size;
+    cl->concurrency = concurrency;
+    cl->attr_flags = attr_flags;
+    pthread_mutex_lock(&g_alpc_cl_mu);
+    g_alpc_cl_by_port[(uintptr_t)port] = cl;
+    g_alpc_cl_by_buf[(uintptr_t)buf] = cl;
+    pthread_mutex_unlock(&g_alpc_cl_mu);
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_AlpcUnregisterCompletionList(HANDLE port)
+{
+    if (!port) return ST_INVALID_HANDLE_;
+    std::shared_ptr<AlpcCompletionListObj> cl;
+    pthread_mutex_lock(&g_alpc_cl_mu);
+    auto it = g_alpc_cl_by_port.find((uintptr_t)port);
+    if (it != g_alpc_cl_by_port.end()) {
+        cl = it->second;
+        g_alpc_cl_by_buf.erase((uintptr_t)cl->buffer);
+        g_alpc_cl_by_port.erase(it);
+    }
+    pthread_mutex_unlock(&g_alpc_cl_mu);
+    return cl ? ST_SUCCESS : ST_NOT_FOUND_;
+}
+
+static WINAPI NTSTATUS tt_AlpcRundownCompletionList(HANDLE port)
+{
+    if (!port) return ST_INVALID_HANDLE_;
+    std::shared_ptr<AlpcCompletionListObj> cl;
+    pthread_mutex_lock(&g_alpc_cl_mu);
+    auto it = g_alpc_cl_by_port.find((uintptr_t)port);
+    if (it != g_alpc_cl_by_port.end()) cl = it->second;
+    pthread_mutex_unlock(&g_alpc_cl_mu);
+    if (!cl) return ST_NOT_FOUND_;
+    pthread_mutex_lock(&cl->mu);
+    cl->rundown = true;
+    pthread_mutex_unlock(&cl->mu);
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_AlpcAdjustCompletionListConcurrencyCount(HANDLE port, ULONG count)
+{
+    if (!port) return ST_INVALID_HANDLE_;
+    std::shared_ptr<AlpcCompletionListObj> cl;
+    pthread_mutex_lock(&g_alpc_cl_mu);
+    auto it = g_alpc_cl_by_port.find((uintptr_t)port);
+    if (it != g_alpc_cl_by_port.end()) cl = it->second;
+    pthread_mutex_unlock(&g_alpc_cl_mu);
+    if (!cl) return ST_NOT_FOUND_;
+    pthread_mutex_lock(&cl->mu);
+    cl->concurrency = count;
+    pthread_mutex_unlock(&cl->mu);
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_AlpcRegisterCompletionListWorkerThread(void *cl_buf)
+{
+    if (!cl_buf) return ST_INVALID_PARAMETER;
+    std::shared_ptr<AlpcCompletionListObj> cl;
+    pthread_mutex_lock(&g_alpc_cl_mu);
+    auto it = g_alpc_cl_by_buf.find((uintptr_t)cl_buf);
+    if (it != g_alpc_cl_by_buf.end()) cl = it->second;
+    pthread_mutex_unlock(&g_alpc_cl_mu);
+    if (cl) {
+        pthread_mutex_lock(&cl->mu);
+        cl->worker_threads++;
+        pthread_mutex_unlock(&cl->mu);
+    }
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_AlpcUnregisterCompletionListWorkerThread(void *cl_buf)
+{
+    if (!cl_buf) return ST_INVALID_PARAMETER;
+    std::shared_ptr<AlpcCompletionListObj> cl;
+    pthread_mutex_lock(&g_alpc_cl_mu);
+    auto it = g_alpc_cl_by_buf.find((uintptr_t)cl_buf);
+    if (it != g_alpc_cl_by_buf.end()) cl = it->second;
+    pthread_mutex_unlock(&g_alpc_cl_mu);
+    if (cl) {
+        pthread_mutex_lock(&cl->mu);
+        if (cl->worker_threads) cl->worker_threads--;
+        pthread_mutex_unlock(&cl->mu);
+    }
+    return ST_SUCCESS;
+}
+
+static WINAPI BOOLEAN tt_AlpcGetCompletionListLastMessageInformation(void *cl_buf, ULONG *last_msg, ULONG *last_cb)
+{
+    NTSTATUS pst = 0;
+    if (last_msg && !tt_probe_write_range(last_msg, sizeof *last_msg, &pst)) return FALSE;
+    if (last_cb && !tt_probe_write_range(last_cb, sizeof *last_cb, &pst)) return FALSE;
+    if (last_msg) *last_msg = 0;
+    if (last_cb) *last_cb = 0;
+    if (!cl_buf) return FALSE;
+    std::shared_ptr<AlpcCompletionListObj> cl;
+    pthread_mutex_lock(&g_alpc_cl_mu);
+    auto it = g_alpc_cl_by_buf.find((uintptr_t)cl_buf);
+    if (it != g_alpc_cl_by_buf.end()) cl = it->second;
+    pthread_mutex_unlock(&g_alpc_cl_mu);
+    if (!cl) return FALSE;
+    pthread_mutex_lock(&cl->mu);
+    if (last_msg) *last_msg = cl->last_msg_id;
+    if (last_cb) *last_cb = cl->last_cb_id;
+    pthread_mutex_unlock(&cl->mu);
+    return TRUE;
+}
+
+static WINAPI ULONG tt_AlpcGetOutstandingCompletionListMessageCount(void *cl_buf)
+{
+    (void)cl_buf;
+    return 0;
+}
+
+static WINAPI void *tt_AlpcGetMessageFromCompletionList(void *cl_buf, void **msg_attrs)
+{
+    (void)cl_buf;
+    NTSTATUS pst = 0;
+    if (msg_attrs && tt_probe_write_range(msg_attrs, sizeof *msg_attrs, &pst)) *msg_attrs = nullptr;
+    return nullptr;
+}
+
+static WINAPI void tt_AlpcFreeCompletionListMessage(void *cl_buf, void *msg)
+{
+    (void)cl_buf; (void)msg;
+}
+
+static WINAPI void *tt_AlpcGetCompletionListMessageAttributes(void *cl_buf, void *msg)
+{
+    (void)cl_buf; (void)msg;
+    return nullptr;
+}
+
+/* ================================================================== Tp* (28) */
+
+namespace {
+
+struct TpExtObj {
+    int kind = 0; /* 1=alpc, 2=job */
+    HANDLE handle = nullptr;
+    void *callback = nullptr;
+    void *context = nullptr;
+    bool cl_registered = false;
+};
+pthread_mutex_t g_tp_ext_mu = PTHREAD_MUTEX_INITIALIZER;
+uintptr_t g_tp_ext_next_id = 0x7A000002u;
+std::unordered_map<uintptr_t, std::shared_ptr<TpExtObj>> g_tp_ext_map;
+
+ULONG g_tp_default_max_threads = 500;
+SIZE_T g_tp_default_stack_reserve = 0;
+SIZE_T g_tp_default_stack_commit = 0;
+void *g_tp_dbg_log_routine = nullptr;
+thread_local ULONG64 g_tp_wob_ticket = 0;
+
+} // namespace
+
+static WINAPI NTSTATUS tt_TpAllocAlpcCompletionEx(void **out, HANDLE port, void *cb, void *ctx, void *env)
+{
+    (void)env;
+    NTSTATUS pst = 0;
+    if (!out || !cb) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(out, sizeof *out, &pst)) return pst;
+    *out = nullptr;
+    if (!port) return ST_INVALID_HANDLE_;
+    auto o = std::make_shared<TpExtObj>();
+    o->kind = 1;
+    o->handle = port;
+    o->callback = cb;
+    o->context = ctx;
+    pthread_mutex_lock(&g_tp_ext_mu);
+    uintptr_t id = (g_tp_ext_next_id += 4u) | 2u;
+    g_tp_ext_map[id] = std::move(o);
+    pthread_mutex_unlock(&g_tp_ext_mu);
+    *out = (void *)id;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_TpAllocAlpcCompletion(void **out, HANDLE port, void *cb, void *ctx, void *env)
+{
+    return tt_TpAllocAlpcCompletionEx(out, port, cb, ctx, env);
+}
+
+static WINAPI void tt_TpReleaseAlpcCompletion(void *alpc)
+{
+    if (!alpc) return;
+    std::shared_ptr<TpExtObj> o;
+    pthread_mutex_lock(&g_tp_ext_mu);
+    auto it = g_tp_ext_map.find((uintptr_t)alpc);
+    if (it != g_tp_ext_map.end() && it->second->kind == 1) { o = std::move(it->second); g_tp_ext_map.erase(it); }
+    pthread_mutex_unlock(&g_tp_ext_mu);
+}
+
+static WINAPI void tt_TpWaitForAlpcCompletion(void *alpc) { (void)alpc; }
+
+static WINAPI void tt_TpAlpcRegisterCompletionList(void *alpc)
+{
+    if (!alpc) return;
+    pthread_mutex_lock(&g_tp_ext_mu);
+    auto it = g_tp_ext_map.find((uintptr_t)alpc);
+    if (it != g_tp_ext_map.end() && it->second->kind == 1) it->second->cl_registered = true;
+    pthread_mutex_unlock(&g_tp_ext_mu);
+}
+
+static WINAPI void tt_TpAlpcUnregisterCompletionList(void *alpc)
+{
+    if (!alpc) return;
+    pthread_mutex_lock(&g_tp_ext_mu);
+    auto it = g_tp_ext_map.find((uintptr_t)alpc);
+    if (it != g_tp_ext_map.end() && it->second->kind == 1) it->second->cl_registered = false;
+    pthread_mutex_unlock(&g_tp_ext_mu);
+}
+
+static WINAPI NTSTATUS tt_TpAllocJobNotification(void **out, HANDLE job, void *cb, void *ctx, void *env)
+{
+    (void)env;
+    NTSTATUS pst = 0;
+    if (!out || !cb) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(out, sizeof *out, &pst)) return pst;
+    *out = nullptr;
+    if (!job) return ST_INVALID_HANDLE_;
+    auto o = std::make_shared<TpExtObj>();
+    o->kind = 2;
+    o->handle = job;
+    o->callback = cb;
+    o->context = ctx;
+    pthread_mutex_lock(&g_tp_ext_mu);
+    uintptr_t id = (g_tp_ext_next_id += 4u) | 2u;
+    g_tp_ext_map[id] = std::move(o);
+    pthread_mutex_unlock(&g_tp_ext_mu);
+    *out = (void *)id;
+    return ST_SUCCESS;
+}
+
+static WINAPI void tt_TpReleaseJobNotification(void *job_notif)
+{
+    if (!job_notif) return;
+    std::shared_ptr<TpExtObj> o;
+    pthread_mutex_lock(&g_tp_ext_mu);
+    auto it = g_tp_ext_map.find((uintptr_t)job_notif);
+    if (it != g_tp_ext_map.end() && it->second->kind == 2) { o = std::move(it->second); g_tp_ext_map.erase(it); }
+    pthread_mutex_unlock(&g_tp_ext_mu);
+}
+
+static WINAPI void tt_TpWaitForJobNotification(void *job_notif) { (void)job_notif; }
+
+static WINAPI void tt_TpCallbackDetectedUnrecoverableError(void *inst) { (void)inst; }
+static WINAPI void tt_TpCallbackIndependent(void *inst) { (void)inst; }
+static WINAPI NTSTATUS tt_TpCallbackSendAlpcMessageOnCompletion(void *inst, HANDLE port, ULONG flags, void *msg)
+{
+    (void)inst; (void)port; (void)flags; (void)msg;
+    return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_TpCallbackSendPendingAlpcMessage(void *inst) { (void)inst; return ST_SUCCESS; }
+static WINAPI void *tt_TpCaptureCaller(ULONG type) { (void)type; return __builtin_return_address(0); }
+static WINAPI void tt_TpCheckTerminateWorker(HANDLE thr) { (void)thr; }
+static WINAPI void tt_TpDbgDumpHeapUsage(void *ctx, ULONG flags) { (void)ctx; (void)flags; }
+static WINAPI void tt_TpDbgSetLogRoutine(void *fn)
+{
+    pthread_mutex_lock(&g_tp_ext_mu);
+    g_tp_dbg_log_routine = fn;
+    pthread_mutex_unlock(&g_tp_ext_mu);
+}
+static WINAPI void tt_TpDisablePoolCallbackChecks(void *pool) { (void)pool; }
+
+static WINAPI void tt_TpSetDefaultPoolMaxThreads(ULONG max_threads)
+{
+    pthread_mutex_lock(&g_tp_ext_mu);
+    g_tp_default_max_threads = max_threads ? max_threads : 1u;
+    pthread_mutex_unlock(&g_tp_ext_mu);
+}
+
+static WINAPI NTSTATUS tt_TpSetDefaultPoolStackInformation(const void *stack_info)
+{
+    NTSTATUS pst = 0;
+    if (!stack_info) return ST_INVALID_PARAMETER;
+    SIZE_T pair[2] = {};
+    if (!tt_probe_read_range(stack_info, sizeof pair, &pst)) return pst;
+    memcpy(pair, stack_info, sizeof pair);
+    pthread_mutex_lock(&g_tp_ext_mu);
+    g_tp_default_stack_reserve = pair[0];
+    g_tp_default_stack_commit = pair[1];
+    pthread_mutex_unlock(&g_tp_ext_mu);
+    return ST_SUCCESS;
+}
+
+static WINAPI void tt_TpSetPoolMaxThreadsSoftLimit(void *pool, ULONG limit) { (void)pool; (void)limit; }
+static WINAPI NTSTATUS tt_TpSetPoolThreadBasePriority(void *pool, ULONG prio) { (void)pool; (void)prio; return ST_SUCCESS; }
+static WINAPI NTSTATUS tt_TpSetPoolThreadCpuSets(void *pool, const ULONG *cpu_sets, ULONG count)
+{
+    (void)pool;
+    NTSTATUS pst = 0;
+    size_t bytes = 0;
+    if (count && (!cpu_sets || !tt::checked_mul((size_t)count, sizeof(ULONG), &bytes) ||
+                  !tt_probe_read_range(cpu_sets, bytes, &pst)))
+        return pst ? pst : ST_INVALID_PARAMETER;
+    return ST_SUCCESS;
+}
+static WINAPI void tt_TpSetPoolWorkerThreadIdleTimeout(void *pool, const int64_t *timeout) { (void)pool; (void)timeout; }
+static WINAPI ULONG tt_TpTimerOutstandingCallbackCount(void *timer) { (void)timer; return 0; }
+static WINAPI void tt_TpTrimPools(void) {}
+static WINAPI NTSTATUS tt_TpWorkOnBehalfSetTicket(void *inst, ULONG64 ticket)
+{
+    (void)inst;
+    g_tp_wob_ticket = ticket;
+    return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_TpWorkOnBehalfClearTicket(void *inst)
+{
+    (void)inst;
+    g_tp_wob_ticket = 0;
+    return ST_SUCCESS;
+}
+
 TT_EXPORTS("ntdll", ntdll_trace_ext,
     TT_X(DbgQueryDebugFilterState), TT_X(DbgSetDebugFilterState), TT_X(DbgPrintReturnControlC),
     TT_X(RtlUnhandledExceptionFilter), TT_X(RtlUnhandledExceptionFilter2), TT_X(RtlCaptureStackContext),
@@ -714,4 +1288,31 @@ TT_EXPORTS("ntdll", ntdll_trace_ext,
     TT_X(RtlInitializeStackTraceDataBase), TT_X(RtlLogStackBackTrace), TT_X(RtlQueryProcessBackTraceInformation),
     TT_X(RtlTraceDatabaseCreate), TT_X(RtlTraceDatabaseDestroy), TT_X(RtlTraceDatabaseAdd),
     TT_X(RtlTraceDatabaseFind), TT_X(RtlTraceDatabaseEnumerate), TT_X(RtlTraceDatabaseLock),
-    TT_X(RtlTraceDatabaseUnlock), TT_X(RtlTraceDatabaseValidate))
+    TT_X(RtlTraceDatabaseUnlock), TT_X(RtlTraceDatabaseValidate),
+    /* Etw / EvtInt (21) */
+    TT_X(EtwCheckCoverage), TT_X(EtwCreateTraceInstanceId), TT_X(EtwDeliverDataBlock),
+    TT_X(EtwEnumerateProcessRegGuids), TT_X(EtwEventWriteEndScenario), TT_X(EtwEventWriteFull),
+    TT_X(EtwEventWriteNoRegistration), TT_X(EtwEventWriteStartScenario), TT_X(EtwNotificationRegister),
+    TT_X(EtwNotificationUnregister), TT_X(EtwProcessPrivateLoggerRequest), TT_X(EtwRegisterSecurityProvider),
+    TT_X(EtwReplyNotification), TT_X(EtwSendNotification), TT_X(EtwSetMark),
+    TT_X(EtwTraceEventInstance), TT_X(EtwWriteUMSecurityEvent), TT_X(EtwpCreateEtwThread),
+    TT_X(EtwpGetCpuSpeed), TT_X(EvtIntReportAuthzEventAndSourceAsync), TT_X(EvtIntReportEventAndSourceAsync),
+    /* Alpc (12) */
+    TT_X(AlpcAdjustCompletionListConcurrencyCount), TT_X(AlpcFreeCompletionListMessage),
+    TT_X(AlpcGetCompletionListLastMessageInformation), TT_X(AlpcGetCompletionListMessageAttributes),
+    TT_X(AlpcGetMessageFromCompletionList), TT_X(AlpcGetOutstandingCompletionListMessageCount),
+    TT_X(AlpcMaxAllowedMessageLength), TT_X(AlpcRegisterCompletionList),
+    TT_X(AlpcRegisterCompletionListWorkerThread), TT_X(AlpcRundownCompletionList),
+    TT_X(AlpcUnregisterCompletionList), TT_X(AlpcUnregisterCompletionListWorkerThread),
+    /* Tp (28) */
+    TT_X(TpAllocAlpcCompletion), TT_X(TpAllocAlpcCompletionEx), TT_X(TpAllocJobNotification),
+    TT_X(TpAlpcRegisterCompletionList), TT_X(TpAlpcUnregisterCompletionList),
+    TT_X(TpCallbackDetectedUnrecoverableError), TT_X(TpCallbackIndependent),
+    TT_X(TpCallbackSendAlpcMessageOnCompletion), TT_X(TpCallbackSendPendingAlpcMessage),
+    TT_X(TpCaptureCaller), TT_X(TpCheckTerminateWorker), TT_X(TpDbgDumpHeapUsage),
+    TT_X(TpDbgSetLogRoutine), TT_X(TpDisablePoolCallbackChecks), TT_X(TpReleaseAlpcCompletion),
+    TT_X(TpReleaseJobNotification), TT_X(TpSetDefaultPoolMaxThreads), TT_X(TpSetDefaultPoolStackInformation),
+    TT_X(TpSetPoolMaxThreadsSoftLimit), TT_X(TpSetPoolThreadBasePriority), TT_X(TpSetPoolThreadCpuSets),
+    TT_X(TpSetPoolWorkerThreadIdleTimeout), TT_X(TpTimerOutstandingCallbackCount), TT_X(TpTrimPools),
+    TT_X(TpWaitForAlpcCompletion), TT_X(TpWaitForJobNotification),
+    TT_X(TpWorkOnBehalfClearTicket), TT_X(TpWorkOnBehalfSetTicket))

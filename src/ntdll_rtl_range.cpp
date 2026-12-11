@@ -6,8 +6,15 @@
  * Entries are kept sorted by (Start, End) in RTL_RANGE_LIST::ListHead.
  */
 #include "titania.h"
+#include <algorithm>
+#include <memory>
+#include <pthread.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unordered_map>
+#include <vector>
 
 namespace {
 
@@ -519,8 +526,1305 @@ static WINAPI NTSTATUS tt_RtlInvertRangeList(RTL_RANGE_LIST_ *inverted, RTL_RANG
     return ST_SUCCESS;
 }
 
+/* ================================================================== BitMap (10) & BitMapEx (18) */
+
+namespace {
+
+struct RTL_BITMAP_ {
+    ULONG SizeOfBitMap;
+    ULONG *Buffer;
+};
+struct RTL_BITMAP_EX_ {
+    ULONG64 SizeOfBitMap;
+    ULONG64 *Buffer;
+};
+
+inline bool bm_test32(const RTL_BITMAP_ *b, ULONG idx)
+{
+    return (b->Buffer[idx >> 5] >> (idx & 31u)) & 1u;
+}
+inline void bm_set32(RTL_BITMAP_ *b, ULONG idx)
+{
+    b->Buffer[idx >> 5] |= (1u << (idx & 31u));
+}
+inline void bm_clr32(RTL_BITMAP_ *b, ULONG idx)
+{
+    b->Buffer[idx >> 5] &= ~(1u << (idx & 31u));
+}
+
+inline bool bm_test64(const RTL_BITMAP_EX_ *b, ULONG64 idx)
+{
+    return (b->Buffer[idx >> 6] >> (idx & 63u)) & 1ULL;
+}
+inline void bm_set64(RTL_BITMAP_EX_ *b, ULONG64 idx)
+{
+    b->Buffer[idx >> 6] |= (1ULL << (idx & 63u));
+}
+inline void bm_clr64(RTL_BITMAP_EX_ *b, ULONG64 idx)
+{
+    b->Buffer[idx >> 6] &= ~(1ULL << (idx & 63u));
+}
+
+} // namespace
+
+static WINAPI void tt_RtlSetBit(RTL_BITMAP_ *b, ULONG bit)
+{
+    if (b && b->Buffer && bit < b->SizeOfBitMap) bm_set32(b, bit);
+}
+
+static WINAPI void tt_RtlClearBit(RTL_BITMAP_ *b, ULONG bit)
+{
+    if (b && b->Buffer && bit < b->SizeOfBitMap) bm_clr32(b, bit);
+}
+
+static WINAPI BOOLEAN tt_RtlTestBit(const RTL_BITMAP_ *b, ULONG bit)
+{
+    if (!b || !b->Buffer || bit >= b->SizeOfBitMap) return FALSE;
+    return bm_test32(b, bit) ? TRUE : FALSE;
+}
+
+static WINAPI void tt_RtlCopyBitMap(const RTL_BITMAP_ *src, RTL_BITMAP_ *dst, ULONG start_bit)
+{
+    if (!src || !dst || !src->Buffer || !dst->Buffer || start_bit >= dst->SizeOfBitMap) return;
+    ULONG count = std::min(src->SizeOfBitMap, dst->SizeOfBitMap - start_bit);
+    for (ULONG i = 0; i < count; i++) {
+        if (bm_test32(src, i)) bm_set32(dst, start_bit + i);
+        else bm_clr32(dst, start_bit + i);
+    }
+}
+
+static WINAPI void tt_RtlExtractBitMap(const RTL_BITMAP_ *src, RTL_BITMAP_ *dst, ULONG start_bit, ULONG count)
+{
+    if (!src || !dst || !src->Buffer || !dst->Buffer || start_bit >= src->SizeOfBitMap) return;
+    ULONG n = std::min({ count, src->SizeOfBitMap - start_bit, dst->SizeOfBitMap });
+    for (ULONG i = 0; i < n; i++) {
+        if (bm_test32(src, start_bit + i)) bm_set32(dst, i);
+        else bm_clr32(dst, i);
+    }
+}
+
+static WINAPI void tt_RtlInterlockedSetBitRun(RTL_BITMAP_ *b, ULONG start, ULONG count)
+{
+    if (!b || !b->Buffer || start >= b->SizeOfBitMap) return;
+    ULONG end = (count > b->SizeOfBitMap - start) ? b->SizeOfBitMap : start + count;
+    for (ULONG i = start; i < end; i++)
+        __atomic_fetch_or(&b->Buffer[i >> 5], (ULONG)(1u << (i & 31u)), __ATOMIC_SEQ_CST);
+}
+
+static WINAPI void tt_RtlInterlockedClearBitRun(RTL_BITMAP_ *b, ULONG start, ULONG count)
+{
+    if (!b || !b->Buffer || start >= b->SizeOfBitMap) return;
+    ULONG end = (count > b->SizeOfBitMap - start) ? b->SizeOfBitMap : start + count;
+    for (ULONG i = start; i < end; i++)
+        __atomic_fetch_and(&b->Buffer[i >> 5], ~(ULONG)(1u << (i & 31u)), __ATOMIC_SEQ_CST);
+}
+
+static WINAPI ULONG tt_RtlNumberOfSetBitsInRange(const RTL_BITMAP_ *b, ULONG start, ULONG len)
+{
+    if (!b || !b->Buffer || start >= b->SizeOfBitMap) return 0;
+    ULONG end = (len > b->SizeOfBitMap - start) ? b->SizeOfBitMap : start + len;
+    ULONG cnt = 0;
+    for (ULONG i = start; i < end; i++) if (bm_test32(b, i)) cnt++;
+    return cnt;
+}
+
+static WINAPI ULONG tt_RtlNumberOfClearBitsInRange(const RTL_BITMAP_ *b, ULONG start, ULONG len)
+{
+    if (!b || !b->Buffer || start >= b->SizeOfBitMap) return 0;
+    ULONG end = (len > b->SizeOfBitMap - start) ? b->SizeOfBitMap : start + len;
+    return (end - start) - tt_RtlNumberOfSetBitsInRange(b, start, end - start);
+}
+
+static WINAPI SIZE_T tt_RtlNumberOfSetBitsUlongPtr(ULONG_PTR target)
+{
+    return (SIZE_T)__builtin_popcountll((unsigned long long)target);
+}
+
+static WINAPI void tt_RtlInitializeBitMapEx(RTL_BITMAP_EX_ *b, ULONG64 *buf, ULONG64 size)
+{
+    if (!b) return;
+    b->SizeOfBitMap = size;
+    b->Buffer = buf;
+}
+
+static WINAPI void tt_RtlSetBitEx(RTL_BITMAP_EX_ *b, ULONG64 bit)
+{
+    if (b && b->Buffer && bit < b->SizeOfBitMap) bm_set64(b, bit);
+}
+
+static WINAPI void tt_RtlClearBitEx(RTL_BITMAP_EX_ *b, ULONG64 bit)
+{
+    if (b && b->Buffer && bit < b->SizeOfBitMap) bm_clr64(b, bit);
+}
+
+static WINAPI BOOLEAN tt_RtlTestBitEx(const RTL_BITMAP_EX_ *b, ULONG64 bit)
+{
+    if (!b || !b->Buffer || bit >= b->SizeOfBitMap) return FALSE;
+    return bm_test64(b, bit) ? TRUE : FALSE;
+}
+
+static WINAPI void tt_RtlSetAllBitsEx(RTL_BITMAP_EX_ *b)
+{
+    if (!b || !b->Buffer || !b->SizeOfBitMap) return;
+    ULONG64 words = (b->SizeOfBitMap + 63ULL) >> 6;
+    memset(b->Buffer, 0xFF, (size_t)(words * 8ULL));
+}
+
+static WINAPI void tt_RtlClearAllBitsEx(RTL_BITMAP_EX_ *b)
+{
+    if (!b || !b->Buffer || !b->SizeOfBitMap) return;
+    ULONG64 words = (b->SizeOfBitMap + 63ULL) >> 6;
+    memset(b->Buffer, 0, (size_t)(words * 8ULL));
+}
+
+static WINAPI void tt_RtlSetBitsEx(RTL_BITMAP_EX_ *b, ULONG64 start, ULONG64 count)
+{
+    if (!b || !b->Buffer || start >= b->SizeOfBitMap) return;
+    ULONG64 end = (count > b->SizeOfBitMap - start) ? b->SizeOfBitMap : start + count;
+    for (ULONG64 i = start; i < end; i++) bm_set64(b, i);
+}
+
+static WINAPI void tt_RtlClearBitsEx(RTL_BITMAP_EX_ *b, ULONG64 start, ULONG64 count)
+{
+    if (!b || !b->Buffer || start >= b->SizeOfBitMap) return;
+    ULONG64 end = (count > b->SizeOfBitMap - start) ? b->SizeOfBitMap : start + count;
+    for (ULONG64 i = start; i < end; i++) bm_clr64(b, i);
+}
+
+static WINAPI BOOLEAN tt_RtlAreBitsClearEx(const RTL_BITMAP_EX_ *b, ULONG64 start, ULONG64 len)
+{
+    if (!b || !b->Buffer || !len || start >= b->SizeOfBitMap || len > b->SizeOfBitMap - start) return FALSE;
+    for (ULONG64 i = start; i < start + len; i++) if (bm_test64(b, i)) return FALSE;
+    return TRUE;
+}
+
+static WINAPI ULONG64 tt_RtlFindClearBitsEx(const RTL_BITMAP_EX_ *b, ULONG64 needed, ULONG64 hint)
+{
+    if (!b || !b->Buffer || needed > b->SizeOfBitMap) return ~0ULL;
+    if (needed == 0) return hint < b->SizeOfBitMap ? hint : 0;
+    if (hint >= b->SizeOfBitMap) hint = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        ULONG64 lo = (pass == 0) ? hint : 0;
+        ULONG64 hi = (pass == 0) ? b->SizeOfBitMap : std::min(b->SizeOfBitMap, hint + needed - 1);
+        ULONG64 run = 0;
+        for (ULONG64 i = lo; i < hi; i++) {
+            if (!bm_test64(b, i)) {
+                if (++run == needed) return i + 1 - needed;
+            } else {
+                run = 0;
+            }
+        }
+    }
+    return ~0ULL;
+}
+
+static WINAPI ULONG64 tt_RtlFindClearBitsAndSetEx(RTL_BITMAP_EX_ *b, ULONG64 needed, ULONG64 hint)
+{
+    ULONG64 pos = tt_RtlFindClearBitsEx(b, needed, hint);
+    if (pos != ~0ULL) tt_RtlSetBitsEx(b, pos, needed);
+    return pos;
+}
+
+static WINAPI ULONG64 tt_RtlFindSetBitsEx(const RTL_BITMAP_EX_ *b, ULONG64 needed, ULONG64 hint)
+{
+    if (!b || !b->Buffer || needed > b->SizeOfBitMap) return ~0ULL;
+    if (needed == 0) return hint < b->SizeOfBitMap ? hint : 0;
+    if (hint >= b->SizeOfBitMap) hint = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        ULONG64 lo = (pass == 0) ? hint : 0;
+        ULONG64 hi = (pass == 0) ? b->SizeOfBitMap : std::min(b->SizeOfBitMap, hint + needed - 1);
+        ULONG64 run = 0;
+        for (ULONG64 i = lo; i < hi; i++) {
+            if (bm_test64(b, i)) {
+                if (++run == needed) return i + 1 - needed;
+            } else {
+                run = 0;
+            }
+        }
+    }
+    return ~0ULL;
+}
+
+static WINAPI ULONG64 tt_RtlFindSetBitsAndClearEx(RTL_BITMAP_EX_ *b, ULONG64 needed, ULONG64 hint)
+{
+    ULONG64 pos = tt_RtlFindSetBitsEx(b, needed, hint);
+    if (pos != ~0ULL) tt_RtlClearBitsEx(b, pos, needed);
+    return pos;
+}
+
+static WINAPI ULONG64 tt_RtlNumberOfSetBitsEx(const RTL_BITMAP_EX_ *b)
+{
+    if (!b || !b->Buffer || !b->SizeOfBitMap) return 0;
+    ULONG64 full = b->SizeOfBitMap >> 6;
+    ULONG64 cnt = 0;
+    for (ULONG64 i = 0; i < full; i++) cnt += (ULONG64)__builtin_popcountll(b->Buffer[i]);
+    ULONG64 rem = b->SizeOfBitMap & 63ULL;
+    if (rem) cnt += (ULONG64)__builtin_popcountll(b->Buffer[full] & ((1ULL << rem) - 1ULL));
+    return cnt;
+}
+
+static WINAPI ULONG64 tt_RtlNumberOfClearBitsEx(const RTL_BITMAP_EX_ *b)
+{
+    if (!b || !b->Buffer) return 0;
+    return b->SizeOfBitMap - tt_RtlNumberOfSetBitsEx(b);
+}
+
+static WINAPI void tt_RtlInterlockedClearBitRunEx(RTL_BITMAP_EX_ *b, ULONG64 start, ULONG64 count)
+{
+    if (!b || !b->Buffer || start >= b->SizeOfBitMap) return;
+    ULONG64 end = (count > b->SizeOfBitMap - start) ? b->SizeOfBitMap : start + count;
+    for (ULONG64 i = start; i < end; i++)
+        __atomic_fetch_and(&b->Buffer[i >> 6], ~(1ULL << (i & 63u)), __ATOMIC_SEQ_CST);
+}
+
+static WINAPI ULONG64 tt_RtlLengthCurrentClearRunForwardEx(const RTL_BITMAP_EX_ *b, ULONG64 start)
+{
+    if (!b || !b->Buffer || start >= b->SizeOfBitMap) return 0;
+    ULONG64 len = 0;
+    while (start + len < b->SizeOfBitMap && !bm_test64(b, start + len)) len++;
+    return len;
+}
+
+static WINAPI ULONG64 tt_RtlLengthCurrentClearRunBackwardEx(const RTL_BITMAP_EX_ *b, ULONG64 start)
+{
+    if (!b || !b->Buffer || start >= b->SizeOfBitMap) return 0;
+    ULONG64 len = 0;
+    while (len <= start && !bm_test64(b, start - len)) len++;
+    return len;
+}
+
+/* ================================================================== Dynamic HashTable (18) */
+
+namespace {
+
+struct HT_ENTRY_ {
+    LIST_ENTRY_ Linkage;
+    ULONG_PTR Signature;
+};
+struct HT_CONTEXT_ {
+    LIST_ENTRY_ *ChainHead;
+    LIST_ENTRY_ *PrevLinkage;
+    ULONG_PTR Signature;
+};
+struct HT_ENUM_ {
+    HT_ENTRY_ HashEntry;
+    LIST_ENTRY_ *ChainHead;
+    ULONG BucketIndex;
+};
+struct HT_TABLE_ {
+    ULONG Flags;
+    ULONG Shift;
+    ULONG TableSize;
+    ULONG Pivot;
+    ULONG DivisorMask;
+    ULONG NumEntries;
+    ULONG NonEmptyBuckets;
+    ULONG NumEnumerators;
+    void *Directory; /* LIST_ENTRY_ *buckets */
+};
+
+inline LIST_ENTRY_ *ht_bucket(HT_TABLE_ *ht, ULONG idx)
+{
+    return (LIST_ENTRY_ *)ht->Directory + (idx % ht->TableSize);
+}
+inline ULONG ht_idx(HT_TABLE_ *ht, ULONG_PTR sig)
+{
+    return (ULONG)((sig ^ (sig >> 16)) & (ht->TableSize - 1u));
+}
+
+} // namespace
+
+static WINAPI BOOLEAN tt_RtlCreateHashTableEx(HT_TABLE_ **out_ht, ULONG init_size, ULONG shift, ULONG flags)
+{
+    if (!out_ht) return FALSE;
+    ULONG sz = 128u;
+    if (init_size > sz) {
+        sz = 1u;
+        while (sz < init_size && sz < (1u << 20)) sz <<= 1;
+    }
+    HT_TABLE_ *ht = *out_ht;
+    bool owned = false;
+    if (!ht) {
+        ht = (HT_TABLE_ *)calloc(1, sizeof(HT_TABLE_));
+        if (!ht) return FALSE;
+        owned = true;
+    } else {
+        memset(ht, 0, sizeof(HT_TABLE_));
+    }
+    LIST_ENTRY_ *buckets = (LIST_ENTRY_ *)calloc(sz, sizeof(LIST_ENTRY_));
+    if (!buckets) { if (owned) free(ht); return FALSE; }
+    for (ULONG i = 0; i < sz; i++) { buckets[i].Flink = &buckets[i]; buckets[i].Blink = &buckets[i]; }
+    ht->Flags = (flags & ~1u) | (owned ? 1u : 0u);
+    ht->Shift = shift;
+    ht->TableSize = sz;
+    ht->DivisorMask = sz - 1u;
+    ht->Directory = buckets;
+    *out_ht = ht;
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_RtlCreateHashTable(HT_TABLE_ **out_ht, ULONG shift, ULONG flags)
+{
+    return tt_RtlCreateHashTableEx(out_ht, 128u, shift, flags);
+}
+
+static WINAPI void tt_RtlDeleteHashTable(HT_TABLE_ *ht)
+{
+    if (!ht) return;
+    free(ht->Directory);
+    ht->Directory = nullptr;
+    if (ht->Flags & 1u) free(ht);
+}
+
+static WINAPI BOOLEAN tt_RtlInsertEntryHashTable(HT_TABLE_ *ht, HT_ENTRY_ *entry, ULONG_PTR sig, HT_CONTEXT_ *ctx)
+{
+    if (!ht || !entry || !ht->Directory) return FALSE;
+    entry->Signature = sig;
+    LIST_ENTRY_ *head = (ctx && ctx->ChainHead) ? ctx->ChainHead : ht_bucket(ht, ht_idx(ht, sig));
+    bool was_empty = (head->Flink == head);
+    list_insert_before(head, &entry->Linkage);
+    ht->NumEntries++;
+    if (was_empty) ht->NonEmptyBuckets++;
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_RtlRemoveEntryHashTable(HT_TABLE_ *ht, HT_ENTRY_ *entry, HT_CONTEXT_ *ctx)
+{
+    (void)ctx;
+    if (!ht || !entry || !entry->Linkage.Flink || !entry->Linkage.Blink) return FALSE;
+    LIST_ENTRY_ *prev = entry->Linkage.Blink;
+    LIST_ENTRY_ *next = entry->Linkage.Flink;
+    list_remove(&entry->Linkage);
+    if (ht->NumEntries) ht->NumEntries--;
+    if (prev == next && ht->NonEmptyBuckets) ht->NonEmptyBuckets--;
+    return TRUE;
+}
+
+static WINAPI HT_ENTRY_ *tt_RtlLookupEntryHashTable(HT_TABLE_ *ht, ULONG_PTR sig, HT_CONTEXT_ *ctx)
+{
+    if (!ht || !ht->Directory) return nullptr;
+    LIST_ENTRY_ *head = ht_bucket(ht, ht_idx(ht, sig));
+    if (ctx) { ctx->ChainHead = head; ctx->PrevLinkage = head; ctx->Signature = sig; }
+    for (LIST_ENTRY_ *p = head->Flink; p != head; p = p->Flink) {
+        HT_ENTRY_ *e = (HT_ENTRY_ *)p;
+        if (e->Signature == sig) {
+            if (ctx) ctx->PrevLinkage = p->Blink;
+            return e;
+        }
+    }
+    return nullptr;
+}
+
+static WINAPI HT_ENTRY_ *tt_RtlGetNextEntryHashTable(HT_TABLE_ *ht, HT_CONTEXT_ *ctx)
+{
+    if (!ht || !ctx || !ctx->ChainHead || !ctx->PrevLinkage) return nullptr;
+    LIST_ENTRY_ *start = ctx->PrevLinkage->Flink;
+    if (start == ctx->ChainHead) return nullptr;
+    for (LIST_ENTRY_ *p = start->Flink; p != ctx->ChainHead; p = p->Flink) {
+        HT_ENTRY_ *e = (HT_ENTRY_ *)p;
+        if (e->Signature == ctx->Signature) {
+            ctx->PrevLinkage = p->Blink;
+            return e;
+        }
+    }
+    return nullptr;
+}
+
+static WINAPI BOOLEAN tt_RtlExpandHashTable(HT_TABLE_ *ht)
+{
+    if (!ht || !ht->Directory || ht->NumEnumerators || ht->TableSize >= (1u << 20)) return FALSE;
+    ULONG new_sz = ht->TableSize << 1;
+    LIST_ENTRY_ *nb = (LIST_ENTRY_ *)calloc(new_sz, sizeof(LIST_ENTRY_));
+    if (!nb) return FALSE;
+    for (ULONG i = 0; i < new_sz; i++) { nb[i].Flink = &nb[i]; nb[i].Blink = &nb[i]; }
+    LIST_ENTRY_ *ob = (LIST_ENTRY_ *)ht->Directory;
+    ULONG old_sz = ht->TableSize;
+    ht->Directory = nb;
+    ht->TableSize = new_sz;
+    ht->DivisorMask = new_sz - 1u;
+    ht->NonEmptyBuckets = 0;
+    for (ULONG i = 0; i < old_sz; i++) {
+        while (ob[i].Flink != &ob[i]) {
+            LIST_ENTRY_ *node = ob[i].Flink;
+            list_remove(node);
+            HT_ENTRY_ *e = (HT_ENTRY_ *)node;
+            LIST_ENTRY_ *head = ht_bucket(ht, ht_idx(ht, e->Signature));
+            if (head->Flink == head) ht->NonEmptyBuckets++;
+            list_insert_before(head, node);
+        }
+    }
+    free(ob);
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_RtlContractHashTable(HT_TABLE_ *ht)
+{
+    if (!ht || !ht->Directory || ht->NumEnumerators || ht->TableSize <= 128u) return FALSE;
+    return TRUE;
+}
+
+static WINAPI BOOLEAN tt_RtlInitEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
+{
+    if (!ht || !en || !ht->Directory) return FALSE;
+    memset(en, 0, sizeof *en);
+    ht->NumEnumerators++;
+    en->BucketIndex = 0;
+    en->ChainHead = ht_bucket(ht, 0);
+    en->HashEntry.Linkage.Flink = en->ChainHead->Flink;
+    return TRUE;
+}
+
+static WINAPI HT_ENTRY_ *tt_RtlEnumerateEntryHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
+{
+    if (!ht || !en || !ht->Directory) return nullptr;
+    while (en->BucketIndex < ht->TableSize) {
+        LIST_ENTRY_ *cur = en->HashEntry.Linkage.Flink;
+        if (cur && cur != en->ChainHead) {
+            en->HashEntry.Linkage.Flink = cur->Flink;
+            return (HT_ENTRY_ *)cur;
+        }
+        en->BucketIndex++;
+        if (en->BucketIndex < ht->TableSize) {
+            en->ChainHead = ht_bucket(ht, en->BucketIndex);
+            en->HashEntry.Linkage.Flink = en->ChainHead->Flink;
+        }
+    }
+    return nullptr;
+}
+
+static WINAPI void tt_RtlEndEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
+{
+    if (ht && ht->NumEnumerators) ht->NumEnumerators--;
+    if (en) memset(en, 0, sizeof *en);
+}
+
+static WINAPI BOOLEAN tt_RtlInitStrongEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
+{ return tt_RtlInitEnumerationHashTable(ht, en); }
+static WINAPI HT_ENTRY_ *tt_RtlStronglyEnumerateEntryHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
+{ return tt_RtlEnumerateEntryHashTable(ht, en); }
+static WINAPI void tt_RtlEndStrongEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
+{ tt_RtlEndEnumerationHashTable(ht, en); }
+static WINAPI BOOLEAN tt_RtlInitWeakEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
+{ return tt_RtlInitEnumerationHashTable(ht, en); }
+static WINAPI HT_ENTRY_ *tt_RtlWeaklyEnumerateEntryHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
+{ return tt_RtlEnumerateEntryHashTable(ht, en); }
+static WINAPI void tt_RtlEndWeakEnumerationHashTable(HT_TABLE_ *ht, HT_ENUM_ *en)
+{ tt_RtlEndEnumerationHashTable(ht, en); }
+
+/* ================================================================== AVL Tree (2) */
+
+namespace {
+
+struct AVL_NODE_ {
+    AVL_NODE_ *Children[2];
+    ULONG_PTR ParentValue;
+};
+struct AVL_TREE_ {
+    AVL_NODE_ *Root;
+};
+inline AVL_NODE_ *avl_parent(const AVL_NODE_ *n) { return (AVL_NODE_ *)(n->ParentValue & ~(ULONG_PTR)3u); }
+inline void avl_set_parent(AVL_NODE_ *n, AVL_NODE_ *p) { n->ParentValue = (ULONG_PTR)p | (n->ParentValue & 3u); }
+
+} // namespace
+
+static WINAPI void tt_RtlAvlInsertNodeEx(AVL_TREE_ *tree, AVL_NODE_ *parent, BOOLEAN right, AVL_NODE_ *node)
+{
+    if (!tree || !node) return;
+    node->Children[0] = nullptr;
+    node->Children[1] = nullptr;
+    node->ParentValue = (ULONG_PTR)parent;
+    if (!parent) {
+        tree->Root = node;
+    } else {
+        parent->Children[right ? 1 : 0] = node;
+    }
+}
+
+static WINAPI void tt_RtlAvlRemoveNode(AVL_TREE_ *tree, AVL_NODE_ *node)
+{
+    if (!tree || !node) return;
+    auto transplant = [&](AVL_NODE_ *u, AVL_NODE_ *v) {
+        AVL_NODE_ *p = avl_parent(u);
+        if (!p) tree->Root = v;
+        else if (p->Children[0] == u) p->Children[0] = v;
+        else p->Children[1] = v;
+        if (v) avl_set_parent(v, p);
+    };
+    if (!node->Children[0]) {
+        transplant(node, node->Children[1]);
+    } else if (!node->Children[1]) {
+        transplant(node, node->Children[0]);
+    } else {
+        AVL_NODE_ *y = node->Children[1];
+        while (y->Children[0]) y = y->Children[0];
+        if (avl_parent(y) != node) {
+            transplant(y, y->Children[1]);
+            y->Children[1] = node->Children[1];
+            if (y->Children[1]) avl_set_parent(y->Children[1], y);
+        }
+        transplant(node, y);
+        y->Children[0] = node->Children[0];
+        if (y->Children[0]) avl_set_parent(y->Children[0], y);
+    }
+    node->Children[0] = node->Children[1] = nullptr;
+    node->ParentValue = 0;
+}
+
+/* ================================================================== CRC / DecompressEx / Mem / Udiv128 (6) */
+
+static WINAPI ULONG tt_RtlCrc32(const void *data, SIZE_T len, ULONG init)
+{
+    if (!data || !len) return init;
+    ULONG crc = ~init;
+    const uint8_t *p = (const uint8_t *)data;
+    for (SIZE_T i = 0; i < len; i++) {
+        crc ^= p[i];
+        for (int b = 0; b < 8; b++) crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    return ~crc;
+}
+
+static WINAPI ULONG64 tt_RtlCrc64(const void *data, SIZE_T len, ULONG64 init)
+{
+    if (!data || !len) return init;
+    ULONG64 crc = ~init;
+    const uint8_t *p = (const uint8_t *)data;
+    for (SIZE_T i = 0; i < len; i++) {
+        crc ^= p[i];
+        for (int b = 0; b < 8; b++) crc = (crc >> 1) ^ (0xC96C5795D7870F42ULL & (0ULL - (crc & 1ULL)));
+    }
+    return ~crc;
+}
+
+static WINAPI NTSTATUS tt_RtlDecompressBufferEx(USHORT fmt, BYTE *uncomp, ULONG uncomp_sz,
+                                                const BYTE *comp, ULONG comp_sz,
+                                                ULONG *final_sz, void *workspace)
+{
+    (void)workspace;
+    static void *s_fn;
+    using fn_t = WINAPI NTSTATUS (*)(USHORT, BYTE *, ULONG, const BYTE *, ULONG, ULONG *);
+    auto fn = (fn_t)tt_cached_builtin(&s_fn, "ntdll", "RtlDecompressBuffer");
+    return fn ? fn(fmt, uncomp, uncomp_sz, comp, comp_sz, final_sz) : (NTSTATUS)0xC00000BB;
+}
+
+static WINAPI BOOLEAN tt_RtlIsZeroMemory(const void *buf, SIZE_T len)
+{
+    if (!buf) return len == 0 ? TRUE : FALSE;
+    const uint8_t *p = (const uint8_t *)buf;
+    for (SIZE_T i = 0; i < len; i++) if (p[i]) return FALSE;
+    return TRUE;
+}
+
+static WINAPI NTSTATUS tt_RtlCopyMappedMemory(void *dst, const void *src, SIZE_T len)
+{
+    NTSTATUS pst = 0;
+    if (len == 0) return ST_SUCCESS;
+    if (!tt_probe_read_range(src, len, &pst)) return pst;
+    if (!tt_probe_write_range(dst, len, &pst)) return pst;
+    memcpy(dst, src, len);
+    return ST_SUCCESS;
+}
+
+static WINAPI ULONG64 tt_RtlUdiv128(ULONG64 high, ULONG64 low, ULONG64 divisor, ULONG64 *rem_out)
+{
+    if (divisor == 0) {
+        if (rem_out) *rem_out = 0;
+        return 0;
+    }
+    ULONG64 q = 0, r = high % divisor;
+    for (int i = 63; i >= 0; i--) {
+        int carry = (int)(r >> 63);
+        r = (r << 1) | ((low >> i) & 1ULL);
+        if (carry || r >= divisor) {
+            r -= divisor;
+            q |= (1ULL << i);
+        }
+    }
+    if (rem_out) *rem_out = r;
+    return q;
+}
+
+/* ================================================================== Ethernet (4) */
+
+namespace {
+inline int hex_val(unsigned c)
+{
+    if (c >= '0' && c <= '9') return (int)(c - '0');
+    if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
+    if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
+    return -1;
+}
+} // namespace
+
+static WINAPI char *tt_RtlEthernetAddressToStringA(const BYTE *addr, char *s)
+{
+    if (!addr || !s) return s;
+    static const char H[] = "0123456789ABCDEF";
+    char *p = s;
+    for (int i = 0; i < 6; i++) {
+        if (i) *p++ = '-';
+        *p++ = H[addr[i] >> 4];
+        *p++ = H[addr[i] & 0xF];
+    }
+    *p = '\0';
+    return p;
+}
+
+static WINAPI WCHAR *tt_RtlEthernetAddressToStringW(const BYTE *addr, WCHAR *s)
+{
+    if (!addr || !s) return s;
+    char tmp[24];
+    tt_RtlEthernetAddressToStringA(addr, tmp);
+    for (int i = 0; i < 18; i++) s[i] = (WCHAR)(unsigned char)tmp[i];
+    return s + 17;
+}
+
+static WINAPI NTSTATUS tt_RtlEthernetStringToAddressA(const char *s, const char **term, BYTE *addr)
+{
+    if (!s || !addr) return ST_INVALID_PARAMETER;
+    const char *p = s;
+    BYTE out[6] = {};
+    char sep = 0;
+    for (int i = 0; i < 6; i++) {
+        int h1 = hex_val((unsigned char)p[0]);
+        int h2 = (h1 >= 0) ? hex_val((unsigned char)p[1]) : -1;
+        if (h1 < 0 || h2 < 0) { if (term) *term = p; return ST_INVALID_PARAMETER; }
+        out[i] = (BYTE)((h1 << 4) | h2);
+        p += 2;
+        if (i < 5) {
+            if (*p != '-' && *p != ':') { if (term) *term = p; return ST_INVALID_PARAMETER; }
+            if (!sep) sep = *p;
+            else if (*p != sep) { if (term) *term = p; return ST_INVALID_PARAMETER; }
+            p++;
+        }
+    }
+    memcpy(addr, out, 6);
+    if (term) *term = p;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlEthernetStringToAddressW(const WCHAR *s, const WCHAR **term, BYTE *addr)
+{
+    if (!s || !addr) return ST_INVALID_PARAMETER;
+    const WCHAR *p = s;
+    BYTE out[6] = {};
+    WCHAR sep = 0;
+    for (int i = 0; i < 6; i++) {
+        int h1 = hex_val(p[0]);
+        int h2 = (h1 >= 0) ? hex_val(p[1]) : -1;
+        if (h1 < 0 || h2 < 0) { if (term) *term = p; return ST_INVALID_PARAMETER; }
+        out[i] = (BYTE)((h1 << 4) | h2);
+        p += 2;
+        if (i < 5) {
+            if (*p != u'-' && *p != u':') { if (term) *term = p; return ST_INVALID_PARAMETER; }
+            if (!sep) sep = *p;
+            else if (*p != sep) { if (term) *term = p; return ST_INVALID_PARAMETER; }
+            p++;
+        }
+    }
+    memcpy(addr, out, 6);
+    if (term) *term = p;
+    return ST_SUCCESS;
+}
+
+/* ================================================================== Correlation Vector (4) */
+
+namespace {
+struct CORR_VEC_ {
+    char Version;
+    char Vector[129];
+};
+} // namespace
+
+static WINAPI NTSTATUS tt_RtlInitializeCorrelationVector(CORR_VEC_ *cv, int version, const void *guid)
+{
+    if (!cv || (version != 1 && version != 2)) return ST_INVALID_PARAMETER;
+    memset(cv, 0, sizeof *cv);
+    cv->Version = (char)version;
+    static const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    uint8_t bytes[16] = {};
+    if (guid) memcpy(bytes, guid, 16);
+    else {
+        static ULONG64 seq = 0x123456789ABCDEF0ULL;
+        ULONG64 v = __atomic_fetch_add(&seq, 1, __ATOMIC_RELAXED);
+        memcpy(bytes, &v, 8);
+    }
+    int base_len = (version == 1) ? 16 : 22;
+    for (int i = 0; i < base_len; i++) cv->Vector[i] = B64[bytes[i & 15] & 63];
+    cv->Vector[base_len] = '.';
+    cv->Vector[base_len + 1] = '0';
+    cv->Vector[base_len + 2] = '\0';
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlValidateCorrelationVector(const CORR_VEC_ *cv)
+{
+    if (!cv || (cv->Version != 1 && cv->Version != 2)) return ST_INVALID_PARAMETER;
+    size_t max_len = (cv->Version == 1) ? 63u : 127u;
+    size_t n = strnlen(cv->Vector, sizeof(cv->Vector));
+    if (n == 0 || n > max_len || n >= sizeof(cv->Vector)) return ST_INVALID_PARAMETER;
+    if (!strchr(cv->Vector, '.')) return ST_INVALID_PARAMETER;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlIncrementCorrelationVector(CORR_VEC_ *cv)
+{
+    if (!cv) return ST_INVALID_PARAMETER;
+    NTSTATUS st = tt_RtlValidateCorrelationVector(cv);
+    if (st) return st;
+    char *dot = strrchr(cv->Vector, '.');
+    if (!dot) return ST_INVALID_PARAMETER;
+    unsigned long long v = strtoull(dot + 1, nullptr, 10) + 1ULL;
+    size_t max_len = (cv->Version == 1) ? 63u : 127u;
+    char num[32];
+    int nlen = snprintf(num, sizeof num, "%llu", v);
+    if (nlen <= 0 || (size_t)(dot + 1 - cv->Vector) + (size_t)nlen > max_len) return (NTSTATUS)0x80000005;
+    memcpy(dot + 1, num, (size_t)nlen + 1);
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlExtendCorrelationVector(CORR_VEC_ *cv)
+{
+    if (!cv) return ST_INVALID_PARAMETER;
+    NTSTATUS st = tt_RtlValidateCorrelationVector(cv);
+    if (st) return st;
+    size_t max_len = (cv->Version == 1) ? 63u : 127u;
+    size_t n = strlen(cv->Vector);
+    if (n + 2 > max_len) return (NTSTATUS)0x80000005;
+    cv->Vector[n] = '.';
+    cv->Vector[n + 1] = '0';
+    cv->Vector[n + 2] = '\0';
+    return ST_SUCCESS;
+}
+
+/* ================================================================== Non-Volatile Memory (8) */
+
+static WINAPI NTSTATUS tt_RtlGetNonVolatileToken(void *nv_buf, SIZE_T size, void **nv_token)
+{
+    NTSTATUS pst = 0;
+    if (!nv_buf || !size || !nv_token) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(nv_token, sizeof *nv_token, &pst)) return pst;
+    *nv_token = (void *)(uintptr_t)1;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlFreeNonVolatileToken(void *nv_token)
+{
+    return nv_token ? ST_SUCCESS : ST_INVALID_PARAMETER;
+}
+
+static WINAPI NTSTATUS tt_RtlFlushNonVolatileMemory(void *nv_token, void *nv_buf, SIZE_T size, ULONG flags)
+{
+    (void)nv_buf; (void)size; (void)flags;
+    if (!nv_token) return ST_INVALID_PARAMETER;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlDrainNonVolatileFlush(void *nv_token)
+{
+    if (!nv_token) return ST_INVALID_PARAMETER;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlWriteNonVolatileMemory(void *nv_token, void *dst, const void *src, SIZE_T size, ULONG flags)
+{
+    if (!nv_token) return ST_INVALID_PARAMETER;
+    if (size) {
+        if (!dst || !src) return ST_INVALID_PARAMETER;
+        memmove(dst, src, size);
+    }
+    if (!(flags & 1u)) __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlFillNonVolatileMemory(void *nv_token, void *dst, SIZE_T size, BYTE val, ULONG flags)
+{
+    if (!nv_token) return ST_INVALID_PARAMETER;
+    if (size) {
+        if (!dst) return ST_INVALID_PARAMETER;
+        memset(dst, val, size);
+    }
+    if (!(flags & 1u)) __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlFlushNonVolatileMemoryRanges(void *nv_token, const void *ranges, SIZE_T num_ranges, ULONG flags)
+{
+    (void)ranges; (void)num_ranges; (void)flags;
+    if (!nv_token) return ST_INVALID_PARAMETER;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return ST_SUCCESS;
+}
+
+static WINAPI void tt_RtlFillMemoryNonTemporal(void *dst, SIZE_T len, BYTE val)
+{
+    if (dst && len) memset(dst, val, len);
+}
+
+/* ================================================================== MemoryBlockLookaside (8) & MemoryZone (7) */
+
+namespace {
+
+struct MemLookasideObj {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    SIZE_T block_size = 64;
+    std::vector<void *> free_list;
+    std::vector<void *> all_blocks;
+    ~MemLookasideObj() {
+        for (void *p : all_blocks) free(p);
+        pthread_mutex_destroy(&mu);
+    }
+};
+pthread_mutex_t g_mla_mu = PTHREAD_MUTEX_INITIALIZER;
+uintptr_t g_mla_next = 0x5A000002u;
+std::unordered_map<uintptr_t, std::shared_ptr<MemLookasideObj>> g_mla_map;
+
+struct MemZoneObj {
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    SIZE_T seg_size = 4096;
+    struct Seg { uint8_t *base; SIZE_T cap; SIZE_T used; };
+    std::vector<Seg> segs;
+    ~MemZoneObj() {
+        for (auto &s : segs) free(s.base);
+        pthread_mutex_destroy(&mu);
+    }
+};
+pthread_mutex_t g_mzone_mu = PTHREAD_MUTEX_INITIALIZER;
+uintptr_t g_mzone_next = 0x5B000002u;
+std::unordered_map<uintptr_t, std::shared_ptr<MemZoneObj>> g_mzone_map;
+
+} // namespace
+
+static WINAPI NTSTATUS tt_RtlCreateMemoryBlockLookaside(void **out, ULONG flags, ULONG init_size,
+                                                         ULONG min_block, ULONG max_block)
+{
+    (void)flags; (void)init_size; (void)min_block;
+    NTSTATUS pst = 0;
+    if (!out) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(out, sizeof *out, &pst)) return pst;
+    *out = nullptr;
+    auto o = std::make_shared<MemLookasideObj>();
+    o->block_size = max_block ? (SIZE_T)max_block : 64u;
+    pthread_mutex_lock(&g_mla_mu);
+    uintptr_t id = (g_mla_next += 4u) | 2u;
+    g_mla_map[id] = std::move(o);
+    pthread_mutex_unlock(&g_mla_mu);
+    *out = (void *)id;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlDestroyMemoryBlockLookaside(void *h)
+{
+    std::shared_ptr<MemLookasideObj> o;
+    pthread_mutex_lock(&g_mla_mu);
+    auto it = g_mla_map.find((uintptr_t)h);
+    if (it != g_mla_map.end()) { o = std::move(it->second); g_mla_map.erase(it); }
+    pthread_mutex_unlock(&g_mla_mu);
+    return o ? ST_SUCCESS : ST_INVALID_PARAMETER;
+}
+
+static WINAPI NTSTATUS tt_RtlAllocateMemoryBlockLookaside(void *h, ULONG size, void **block)
+{
+    NTSTATUS pst = 0;
+    if (!block) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(block, sizeof *block, &pst)) return pst;
+    *block = nullptr;
+    std::shared_ptr<MemLookasideObj> o;
+    pthread_mutex_lock(&g_mla_mu);
+    auto it = g_mla_map.find((uintptr_t)h);
+    if (it != g_mla_map.end()) o = it->second;
+    pthread_mutex_unlock(&g_mla_mu);
+    if (!o) return ST_INVALID_PARAMETER;
+    pthread_mutex_lock(&o->mu);
+    SIZE_T sz = std::max<SIZE_T>(size ? size : 1u, o->block_size);
+    void *p = nullptr;
+    if (sz <= o->block_size && !o->free_list.empty()) {
+        p = o->free_list.back();
+        o->free_list.pop_back();
+    } else {
+        p = calloc(1, sz);
+        if (p) o->all_blocks.push_back(p);
+    }
+    pthread_mutex_unlock(&o->mu);
+    if (!p) return ST_INSUFFICIENT_RESOURCES;
+    *block = p;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlFreeMemoryBlockLookaside(void *h, void *block)
+{
+    if (!block) return ST_INVALID_PARAMETER;
+    std::shared_ptr<MemLookasideObj> o;
+    pthread_mutex_lock(&g_mla_mu);
+    auto it = g_mla_map.find((uintptr_t)h);
+    if (it != g_mla_map.end()) o = it->second;
+    pthread_mutex_unlock(&g_mla_mu);
+    if (!o) return ST_INVALID_PARAMETER;
+    pthread_mutex_lock(&o->mu);
+    o->free_list.push_back(block);
+    pthread_mutex_unlock(&o->mu);
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlExtendMemoryBlockLookaside(void *h, ULONG inc) { (void)inc; return h ? ST_SUCCESS : ST_INVALID_PARAMETER; }
+static WINAPI NTSTATUS tt_RtlResetMemoryBlockLookaside(void *h)
+{
+    std::shared_ptr<MemLookasideObj> o;
+    pthread_mutex_lock(&g_mla_mu);
+    auto it = g_mla_map.find((uintptr_t)h);
+    if (it != g_mla_map.end()) o = it->second;
+    pthread_mutex_unlock(&g_mla_mu);
+    if (!o) return ST_INVALID_PARAMETER;
+    pthread_mutex_lock(&o->mu);
+    o->free_list = o->all_blocks;
+    pthread_mutex_unlock(&o->mu);
+    return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_RtlLockMemoryBlockLookaside(void *h) { return h ? ST_SUCCESS : ST_INVALID_PARAMETER; }
+static WINAPI NTSTATUS tt_RtlUnlockMemoryBlockLookaside(void *h) { return h ? ST_SUCCESS : ST_INVALID_PARAMETER; }
+
+static WINAPI NTSTATUS tt_RtlCreateMemoryZone(void **out, SIZE_T init_size, ULONG flags)
+{
+    (void)flags;
+    NTSTATUS pst = 0;
+    if (!out) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(out, sizeof *out, &pst)) return pst;
+    *out = nullptr;
+    auto o = std::make_shared<MemZoneObj>();
+    o->seg_size = std::max<SIZE_T>(init_size, 4096u);
+    pthread_mutex_lock(&g_mzone_mu);
+    uintptr_t id = (g_mzone_next += 4u) | 2u;
+    g_mzone_map[id] = std::move(o);
+    pthread_mutex_unlock(&g_mzone_mu);
+    *out = (void *)id;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlDestroyMemoryZone(void *h)
+{
+    std::shared_ptr<MemZoneObj> o;
+    pthread_mutex_lock(&g_mzone_mu);
+    auto it = g_mzone_map.find((uintptr_t)h);
+    if (it != g_mzone_map.end()) { o = std::move(it->second); g_mzone_map.erase(it); }
+    pthread_mutex_unlock(&g_mzone_mu);
+    return o ? ST_SUCCESS : ST_INVALID_PARAMETER;
+}
+
+static WINAPI NTSTATUS tt_RtlAllocateMemoryZone(void *h, SIZE_T size, void **block)
+{
+    NTSTATUS pst = 0;
+    if (!block) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(block, sizeof *block, &pst)) return pst;
+    *block = nullptr;
+    std::shared_ptr<MemZoneObj> o;
+    pthread_mutex_lock(&g_mzone_mu);
+    auto it = g_mzone_map.find((uintptr_t)h);
+    if (it != g_mzone_map.end()) o = it->second;
+    pthread_mutex_unlock(&g_mzone_mu);
+    if (!o) return ST_INVALID_PARAMETER;
+    SIZE_T need = (size + 15u) & ~(SIZE_T)15u;
+    if (!need) need = 16u;
+    pthread_mutex_lock(&o->mu);
+    if (o->segs.empty() || o->segs.back().cap - o->segs.back().used < need) {
+        SIZE_T cap = std::max(o->seg_size, need);
+        uint8_t *base = (uint8_t *)calloc(1, cap);
+        if (!base) { pthread_mutex_unlock(&o->mu); return ST_INSUFFICIENT_RESOURCES; }
+        o->segs.push_back({ base, cap, 0 });
+    }
+    auto &seg = o->segs.back();
+    void *p = seg.base + seg.used;
+    seg.used += need;
+    pthread_mutex_unlock(&o->mu);
+    *block = p;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlExtendMemoryZone(void *h, SIZE_T inc) { (void)inc; return h ? ST_SUCCESS : ST_INVALID_PARAMETER; }
+static WINAPI NTSTATUS tt_RtlResetMemoryZone(void *h)
+{
+    std::shared_ptr<MemZoneObj> o;
+    pthread_mutex_lock(&g_mzone_mu);
+    auto it = g_mzone_map.find((uintptr_t)h);
+    if (it != g_mzone_map.end()) o = it->second;
+    pthread_mutex_unlock(&g_mzone_mu);
+    if (!o) return ST_INVALID_PARAMETER;
+    pthread_mutex_lock(&o->mu);
+    for (auto &s : o->segs) s.used = 0;
+    pthread_mutex_unlock(&o->mu);
+    return ST_SUCCESS;
+}
+static WINAPI NTSTATUS tt_RtlLockMemoryZone(void *h) { return h ? ST_SUCCESS : ST_INVALID_PARAMETER; }
+static WINAPI NTSTATUS tt_RtlUnlockMemoryZone(void *h) { return h ? ST_SUCCESS : ST_INVALID_PARAMETER; }
+
+/* ================================================================== PointerMapping (3) & PropertyStore (3) */
+
+namespace {
+pthread_mutex_t g_pmap_mu = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<uintptr_t, void *> g_pmap;
+pthread_mutex_t g_pstore_mu = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<ULONG, void *> g_pstore;
+constexpr NTSTATUS ST_NOT_FOUND_R = (NTSTATUS)0xC0000225;
+} // namespace
+
+static WINAPI NTSTATUS tt_RtlCompareExchangePointerMapping(void *key, void *new_val, void **old_val)
+{
+    NTSTATUS pst = 0;
+    if (old_val && !tt_probe_write_range(old_val, sizeof *old_val, &pst)) return pst;
+    pthread_mutex_lock(&g_pmap_mu);
+    void *prev = nullptr;
+    auto it = g_pmap.find((uintptr_t)key);
+    if (it != g_pmap.end()) prev = it->second;
+    else g_pmap[(uintptr_t)key] = new_val;
+    pthread_mutex_unlock(&g_pmap_mu);
+    if (old_val) *old_val = prev;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlQueryPointerMapping(void *key, void **val)
+{
+    NTSTATUS pst = 0;
+    if (!val) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(val, sizeof *val, &pst)) return pst;
+    *val = nullptr;
+    pthread_mutex_lock(&g_pmap_mu);
+    auto it = g_pmap.find((uintptr_t)key);
+    bool found = (it != g_pmap.end());
+    if (found) *val = it->second;
+    pthread_mutex_unlock(&g_pmap_mu);
+    return found ? ST_SUCCESS : ST_NOT_FOUND_R;
+}
+
+static WINAPI NTSTATUS tt_RtlRemovePointerMapping(void *key, void **val)
+{
+    NTSTATUS pst = 0;
+    if (val && !tt_probe_write_range(val, sizeof *val, &pst)) return pst;
+    if (val) *val = nullptr;
+    pthread_mutex_lock(&g_pmap_mu);
+    auto it = g_pmap.find((uintptr_t)key);
+    bool found = (it != g_pmap.end());
+    if (found) {
+        if (val) *val = it->second;
+        g_pmap.erase(it);
+    }
+    pthread_mutex_unlock(&g_pmap_mu);
+    return found ? ST_SUCCESS : ST_NOT_FOUND_R;
+}
+
+static WINAPI NTSTATUS tt_RtlCompareExchangePropertyStore(const ULONG *key, void *new_val, void **old_val)
+{
+    NTSTATUS pst = 0;
+    if (!key) return ST_INVALID_PARAMETER;
+    ULONG k = 0;
+    if (!tt_probe_read_val(key, &k, &pst)) return pst;
+    if (old_val && !tt_probe_write_range(old_val, sizeof *old_val, &pst)) return pst;
+    pthread_mutex_lock(&g_pstore_mu);
+    void *prev = nullptr;
+    auto it = g_pstore.find(k);
+    if (it != g_pstore.end()) prev = it->second;
+    else g_pstore[k] = new_val;
+    pthread_mutex_unlock(&g_pstore_mu);
+    if (old_val) *old_val = prev;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_RtlQueryPropertyStore(const ULONG *key, void **val)
+{
+    NTSTATUS pst = 0;
+    if (!key || !val) return ST_INVALID_PARAMETER;
+    ULONG k = 0;
+    if (!tt_probe_read_val(key, &k, &pst)) return pst;
+    if (!tt_probe_write_range(val, sizeof *val, &pst)) return pst;
+    *val = nullptr;
+    pthread_mutex_lock(&g_pstore_mu);
+    auto it = g_pstore.find(k);
+    bool found = (it != g_pstore.end());
+    if (found) *val = it->second;
+    pthread_mutex_unlock(&g_pstore_mu);
+    return found ? ST_SUCCESS : ST_NOT_FOUND_R;
+}
+
+static WINAPI NTSTATUS tt_RtlRemovePropertyStore(const ULONG *key, void **val)
+{
+    NTSTATUS pst = 0;
+    if (!key) return ST_INVALID_PARAMETER;
+    ULONG k = 0;
+    if (!tt_probe_read_val(key, &k, &pst)) return pst;
+    if (val && !tt_probe_write_range(val, sizeof *val, &pst)) return pst;
+    if (val) *val = nullptr;
+    pthread_mutex_lock(&g_pstore_mu);
+    auto it = g_pstore.find(k);
+    bool found = (it != g_pstore.end());
+    if (found) {
+        if (val) *val = it->second;
+        g_pstore.erase(it);
+    }
+    pthread_mutex_unlock(&g_pstore_mu);
+    return found ? ST_SUCCESS : ST_NOT_FOUND_R;
+}
+
+/* ================================================================== Cm / Io MemIoResource (5) */
+
+namespace {
+#pragma pack(push, 4)
+struct CM_PART_RES_ {
+    UCHAR Type;
+    UCHAR ShareDisposition;
+    USHORT Flags;
+    ULONG64 Start;
+    ULONG Length;
+};
+struct IO_RES_DESC_ {
+    UCHAR Option;
+    UCHAR Type;
+    UCHAR ShareDisposition;
+    UCHAR Spare1;
+    USHORT Flags;
+    USHORT Spare2;
+    ULONG Length;
+    ULONG Alignment;
+    ULONG64 MinAddress;
+    ULONG64 MaxAddress;
+};
+#pragma pack(pop)
+} // namespace
+
+static WINAPI ULONG64 tt_RtlCmDecodeMemIoResource(const CM_PART_RES_ *desc, ULONG64 *start)
+{
+    if (!desc) return 0;
+    if (start) *start = desc->Start;
+    if (desc->Type == 7 /* CmResourceTypeMemoryLarge */) {
+        if (desc->Flags & 0x0200u) return (ULONG64)desc->Length << 8;
+        if (desc->Flags & 0x0400u) return (ULONG64)desc->Length << 16;
+        if (desc->Flags & 0x0800u) return (ULONG64)desc->Length << 32;
+    }
+    return desc->Length;
+}
+
+static WINAPI NTSTATUS tt_RtlCmEncodeMemIoResource(CM_PART_RES_ *desc, UCHAR type, ULONG64 len, ULONG64 start)
+{
+    if (!desc) return ST_INVALID_PARAMETER;
+    desc->Type = type;
+    desc->Start = start;
+    if (type == 7 /* CmResourceTypeMemoryLarge */) {
+        desc->Flags &= ~(USHORT)0x0E00u;
+        if ((len & 0xFFULL) == 0 && (len >> 8) <= 0xFFFFFFFFULL) {
+            desc->Flags |= 0x0200u; desc->Length = (ULONG)(len >> 8);
+        } else if ((len & 0xFFFFULL) == 0 && (len >> 16) <= 0xFFFFFFFFULL) {
+            desc->Flags |= 0x0400u; desc->Length = (ULONG)(len >> 16);
+        } else if ((len & 0xFFFFFFFFULL) == 0) {
+            desc->Flags |= 0x0800u; desc->Length = (ULONG)(len >> 32);
+        } else {
+            return ST_UNSUCCESSFUL;
+        }
+        return ST_SUCCESS;
+    }
+    if (len > 0xFFFFFFFFULL) return ST_UNSUCCESSFUL;
+    desc->Length = (ULONG)len;
+    return ST_SUCCESS;
+}
+
+static WINAPI ULONG64 tt_RtlIoDecodeMemIoResource(const IO_RES_DESC_ *desc, ULONG64 *align, ULONG64 *min_a, ULONG64 *max_a)
+{
+    if (!desc) return 0;
+    if (min_a) *min_a = desc->MinAddress;
+    if (max_a) *max_a = desc->MaxAddress;
+    ULONG shift = 0;
+    if (desc->Type == 7) {
+        if (desc->Flags & 0x0200u) shift = 8;
+        else if (desc->Flags & 0x0400u) shift = 16;
+        else if (desc->Flags & 0x0800u) shift = 32;
+    }
+    if (align) *align = (ULONG64)desc->Alignment << shift;
+    return (ULONG64)desc->Length << shift;
+}
+
+static WINAPI NTSTATUS tt_RtlIoEncodeMemIoResource(IO_RES_DESC_ *desc, UCHAR type, ULONG64 len, ULONG64 align,
+                                                   ULONG64 min_a, ULONG64 max_a)
+{
+    if (!desc) return ST_INVALID_PARAMETER;
+    desc->Type = type;
+    desc->MinAddress = min_a;
+    desc->MaxAddress = max_a;
+    if (type == 7) {
+        desc->Flags &= ~(USHORT)0x0E00u;
+        ULONG shift = 8;
+        if ((len >> 8) > 0xFFFFFFFFULL || (align >> 8) > 0xFFFFFFFFULL) shift = 16;
+        if ((len >> shift) > 0xFFFFFFFFULL || (align >> shift) > 0xFFFFFFFFULL) shift = 32;
+        desc->Flags |= (shift == 8) ? 0x0200u : (shift == 16 ? 0x0400u : 0x0800u);
+        desc->Length = (ULONG)(len >> shift);
+        desc->Alignment = (ULONG)(align >> shift);
+        return ST_SUCCESS;
+    }
+    if (len > 0xFFFFFFFFULL || align > 0xFFFFFFFFULL) return ST_UNSUCCESSFUL;
+    desc->Length = (ULONG)len;
+    desc->Alignment = (ULONG)align;
+    return ST_SUCCESS;
+}
+
+static WINAPI ULONG64 tt_RtlFindClosestEncodableLength(ULONG64 src_len, ULONG *bits_to_shift)
+{
+    if (src_len <= 0xFFFFFFFFULL) { if (bits_to_shift) *bits_to_shift = 0; return src_len; }
+    for (ULONG sh : { 8u, 16u, 32u }) {
+        ULONG64 mask = (1ULL << sh) - 1ULL;
+        ULONG64 rounded = (src_len + mask) & ~mask;
+        if ((rounded >> sh) <= 0xFFFFFFFFULL) {
+            if (bits_to_shift) *bits_to_shift = sh;
+            return rounded;
+        }
+    }
+    if (bits_to_shift) *bits_to_shift = 0;
+    return 0;
+}
+
 TT_EXPORTS("ntdll", ntdll_rtl_range,
     TT_X(RtlInitializeRangeList), TT_X(RtlFreeRangeList), TT_X(RtlCopyRangeList),
     TT_X(RtlAddRange), TT_X(RtlDeleteRange), TT_X(RtlDeleteOwnersRanges),
     TT_X(RtlFindRange), TT_X(RtlGetFirstRange), TT_X(RtlGetNextRange),
-    TT_X(RtlIsRangeAvailable), TT_X(RtlMergeRangeLists), TT_X(RtlInvertRangeList))
+    TT_X(RtlIsRangeAvailable), TT_X(RtlMergeRangeLists), TT_X(RtlInvertRangeList),
+    /* BitMap / BitMapEx (28) */
+    TT_X(RtlSetBit), TT_X(RtlClearBit), TT_X(RtlTestBit), TT_X(RtlCopyBitMap), TT_X(RtlExtractBitMap),
+    TT_X(RtlInterlockedSetBitRun), TT_X(RtlInterlockedClearBitRun),
+    TT_X(RtlNumberOfClearBitsInRange), TT_X(RtlNumberOfSetBitsInRange), TT_X(RtlNumberOfSetBitsUlongPtr),
+    TT_X(RtlInitializeBitMapEx), TT_X(RtlSetBitEx), TT_X(RtlClearBitEx), TT_X(RtlTestBitEx),
+    TT_X(RtlSetAllBitsEx), TT_X(RtlClearAllBitsEx), TT_X(RtlSetBitsEx), TT_X(RtlClearBitsEx),
+    TT_X(RtlAreBitsClearEx), TT_X(RtlFindClearBitsEx), TT_X(RtlFindClearBitsAndSetEx),
+    TT_X(RtlFindSetBitsEx), TT_X(RtlFindSetBitsAndClearEx), TT_X(RtlNumberOfClearBitsEx),
+    TT_X(RtlNumberOfSetBitsEx), TT_X(RtlInterlockedClearBitRunEx),
+    TT_X(RtlLengthCurrentClearRunForwardEx), TT_X(RtlLengthCurrentClearRunBackwardEx),
+    /* HashTable (18) */
+    TT_X(RtlCreateHashTable), TT_X(RtlCreateHashTableEx), TT_X(RtlDeleteHashTable),
+    TT_X(RtlInsertEntryHashTable), TT_X(RtlRemoveEntryHashTable), TT_X(RtlLookupEntryHashTable),
+    TT_X(RtlGetNextEntryHashTable), TT_X(RtlExpandHashTable), TT_X(RtlContractHashTable),
+    TT_X(RtlInitEnumerationHashTable), TT_X(RtlEnumerateEntryHashTable), TT_X(RtlEndEnumerationHashTable),
+    TT_X(RtlInitStrongEnumerationHashTable), TT_X(RtlStronglyEnumerateEntryHashTable), TT_X(RtlEndStrongEnumerationHashTable),
+    TT_X(RtlInitWeakEnumerationHashTable), TT_X(RtlWeaklyEnumerateEntryHashTable), TT_X(RtlEndWeakEnumerationHashTable),
+    /* AVL (2) */
+    TT_X(RtlAvlInsertNodeEx), TT_X(RtlAvlRemoveNode),
+    /* CRC / DecompressEx / Mem / Udiv128 (6) */
+    TT_X(RtlCrc32), TT_X(RtlCrc64), TT_X(RtlDecompressBufferEx),
+    TT_X(RtlIsZeroMemory), TT_X(RtlCopyMappedMemory), TT_X(RtlUdiv128),
+    /* Ethernet (4) */
+    TT_X(RtlEthernetAddressToStringA), TT_X(RtlEthernetAddressToStringW),
+    TT_X(RtlEthernetStringToAddressA), TT_X(RtlEthernetStringToAddressW),
+    /* CorrelationVector (4) */
+    TT_X(RtlInitializeCorrelationVector), TT_X(RtlValidateCorrelationVector),
+    TT_X(RtlIncrementCorrelationVector), TT_X(RtlExtendCorrelationVector),
+    /* NonVolatile Memory (8) */
+    TT_X(RtlGetNonVolatileToken), TT_X(RtlFreeNonVolatileToken), TT_X(RtlFlushNonVolatileMemory),
+    TT_X(RtlDrainNonVolatileFlush), TT_X(RtlWriteNonVolatileMemory), TT_X(RtlFillNonVolatileMemory),
+    TT_X(RtlFlushNonVolatileMemoryRanges), TT_X(RtlFillMemoryNonTemporal),
+    /* MemoryBlockLookaside (8) & MemoryZone (7) */
+    TT_X(RtlCreateMemoryBlockLookaside), TT_X(RtlDestroyMemoryBlockLookaside),
+    TT_X(RtlAllocateMemoryBlockLookaside), TT_X(RtlFreeMemoryBlockLookaside),
+    TT_X(RtlExtendMemoryBlockLookaside), TT_X(RtlResetMemoryBlockLookaside),
+    TT_X(RtlLockMemoryBlockLookaside), TT_X(RtlUnlockMemoryBlockLookaside),
+    TT_X(RtlCreateMemoryZone), TT_X(RtlDestroyMemoryZone), TT_X(RtlAllocateMemoryZone),
+    TT_X(RtlExtendMemoryZone), TT_X(RtlResetMemoryZone), TT_X(RtlLockMemoryZone), TT_X(RtlUnlockMemoryZone),
+    /* PointerMapping (3) & PropertyStore (3) */
+    TT_X(RtlCompareExchangePointerMapping), TT_X(RtlQueryPointerMapping), TT_X(RtlRemovePointerMapping),
+    TT_X(RtlCompareExchangePropertyStore), TT_X(RtlQueryPropertyStore), TT_X(RtlRemovePropertyStore),
+    /* Cm / Io MemIoResource (5) */
+    TT_X(RtlCmDecodeMemIoResource), TT_X(RtlCmEncodeMemIoResource),
+    TT_X(RtlIoDecodeMemIoResource), TT_X(RtlIoEncodeMemIoResource), TT_X(RtlFindClosestEncodableLength))

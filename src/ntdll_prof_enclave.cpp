@@ -13,7 +13,9 @@
 #include <cstring>
 #include <errno.h>
 #include <pthread.h>
+#include <string>
 #include <unistd.h>
+#include <unordered_map>
 #include <vector>
 
 extern bool tt_privilege_enabled(DWORD luid);
@@ -447,6 +449,391 @@ static WINAPI NTSTATUS tt_NtSetQuotaInformationFile(HANDLE file_h, IOSB_ *iosb, 
     return ST_NOT_SUPPORTED;
 }
 
+/* ================================================================== PssNt* (8) */
+
+namespace {
+
+NTSTATUS pss_win32_to_nt(DWORD err)
+{
+    switch (err) {
+    case 0:   return ST_OK;
+    case 5:   return ST_ACCESS_DENIED;
+    case 6:   return ST_INVALID_HANDLE;
+    case 8:
+    case 14:  return ST_NO_MEMORY;
+    case 50:  return ST_NOT_SUPPORTED;
+    case 87:  return ST_INVALID_PARAMETER;
+    case 122: return ST_BUFFER_TOO_SMALL;
+    case 259: return ST_NO_MORE_ENTRIES;
+    default:  return (NTSTATUS)0xC0000001;
+    }
+}
+
+struct PSSNT_CAPTURE_DESC_ {
+    ULONG Size;
+    ULONG Flags;
+    ULONG ContextFlags;
+};
+
+} // namespace
+
+static WINAPI NTSTATUS tt_PssNtCaptureSnapshot(HANDLE *out, HANDLE proc, ULONG flags, ULONG ctx_flags)
+{
+    NTSTATUS st = 0;
+    if (!probe_wr(out, sizeof *out, &st)) return st;
+    static void *s_fn;
+    using fn_t = WINAPI DWORD (*)(HANDLE, DWORD, DWORD, HANDLE *);
+    auto fn = (fn_t)tt_cached_builtin(&s_fn, "kernel32", "PssCaptureSnapshot");
+    if (!fn) return ST_NOT_SUPPORTED;
+    return pss_win32_to_nt(fn(proc, flags, ctx_flags, out));
+}
+
+static WINAPI NTSTATUS tt_PssNtDuplicateSnapshot(HANDLE src_proc, HANDLE snap, HANDLE dst_proc,
+                                                 HANDLE *out, ULONG flags)
+{
+    NTSTATUS st = 0;
+    if (!probe_wr(out, sizeof *out, &st)) return st;
+    static void *s_fn;
+    using fn_t = WINAPI DWORD (*)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD);
+    auto fn = (fn_t)tt_cached_builtin(&s_fn, "kernel32", "PssDuplicateSnapshot");
+    if (!fn) return ST_NOT_SUPPORTED;
+    return pss_win32_to_nt(fn(src_proc, snap, dst_proc, out, flags));
+}
+
+static WINAPI NTSTATUS tt_PssNtFreeSnapshot(HANDLE snap)
+{
+    static void *s_fn;
+    using fn_t = WINAPI DWORD (*)(HANDLE, HANDLE);
+    auto fn = (fn_t)tt_cached_builtin(&s_fn, "kernel32", "PssFreeSnapshot");
+    if (!fn) return ST_NOT_SUPPORTED;
+    return pss_win32_to_nt(fn((HANDLE)(intptr_t)-1, snap));
+}
+
+static WINAPI NTSTATUS tt_PssNtFreeRemoteSnapshot(HANDLE proc, HANDLE snap)
+{
+    NTSTATUS st = validate_process_handle(proc, 0);
+    if (st) return st;
+    static void *s_fn;
+    using fn_t = WINAPI DWORD (*)(HANDLE, HANDLE);
+    auto fn = (fn_t)tt_cached_builtin(&s_fn, "kernel32", "PssFreeSnapshot");
+    if (!fn) return ST_NOT_SUPPORTED;
+    return pss_win32_to_nt(fn(proc, snap));
+}
+
+static WINAPI NTSTATUS tt_PssNtFreeWalkMarker(HANDLE marker)
+{
+    static void *s_fn;
+    using fn_t = WINAPI DWORD (*)(HANDLE);
+    auto fn = (fn_t)tt_cached_builtin(&s_fn, "kernel32", "PssWalkMarkerFree");
+    if (!fn) return ST_NOT_SUPPORTED;
+    return pss_win32_to_nt(fn(marker));
+}
+
+static WINAPI NTSTATUS tt_PssNtQuerySnapshot(HANDLE snap, ULONG info_cls, void *buf, ULONG buf_len)
+{
+    NTSTATUS st = 0;
+    if (buf_len && !probe_wr(buf, buf_len, &st)) return st;
+    static void *s_fn;
+    using fn_t = WINAPI DWORD (*)(HANDLE, DWORD, void *, DWORD);
+    auto fn = (fn_t)tt_cached_builtin(&s_fn, "kernel32", "PssQuerySnapshot");
+    if (!fn) return ST_NOT_SUPPORTED;
+    return pss_win32_to_nt(fn(snap, info_cls, buf, buf_len));
+}
+
+static WINAPI NTSTATUS tt_PssNtWalkSnapshot(HANDLE snap, ULONG info_cls, HANDLE marker, void *buf, ULONG buf_len)
+{
+    NTSTATUS st = 0;
+    if (buf_len && !probe_wr(buf, buf_len, &st)) return st;
+    static void *s_fn;
+    using fn_t = WINAPI DWORD (*)(HANDLE, DWORD, HANDLE, void *, DWORD);
+    auto fn = (fn_t)tt_cached_builtin(&s_fn, "kernel32", "PssWalkSnapshot");
+    if (!fn) return ST_NOT_SUPPORTED;
+    return pss_win32_to_nt(fn(snap, info_cls, marker, buf, buf_len));
+}
+
+static WINAPI NTSTATUS tt_PssNtValidateDescriptor(const void *desc, ULONG desc_size)
+{
+    NTSTATUS st = 0;
+    if (!desc || desc_size < sizeof(PSSNT_CAPTURE_DESC_)) return ST_INVALID_PARAMETER;
+    if (!probe_rd(desc, desc_size, &st)) return st;
+    PSSNT_CAPTURE_DESC_ d{};
+    memcpy(&d, desc, sizeof d);
+    if (d.Size < sizeof(PSSNT_CAPTURE_DESC_) || d.Size > desc_size) return ST_INVALID_PARAMETER;
+    return ST_OK;
+}
+
+/* ================================================================== Wer* (2) + ShipAssert / Telemetry (5) */
+
+static WINAPI NTSTATUS tt_WerReportExceptionWorker(void *ex_info, void *ctx)
+{
+    NTSTATUS st = 0;
+    if (ex_info && !probe_rd(ex_info, sizeof(void *), &st)) return st;
+    if (ctx && !probe_rd(ctx, sizeof(void *), &st)) return st;
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_WerReportSQMEvent(ULONG dp_id, ULONG val, const WCHAR *str)
+{
+    (void)dp_id; (void)val; (void)str;
+    return ST_OK;
+}
+
+static WINAPI void tt_MicrosoftTelemetryAssertTriggeredUM(void *args)
+{
+    (void)args;
+}
+
+static WINAPI void tt_ShipAssert(ULONG code, ULONG param)
+{
+    (void)code; (void)param;
+}
+
+static WINAPI NTSTATUS tt_ShipAssertGetBufferInfo(void **buf, ULONG *size)
+{
+    NTSTATUS st = 0;
+    if (buf && !probe_wr(buf, sizeof *buf, &st)) return st;
+    if (size && !probe_wr(size, sizeof *size, &st)) return st;
+    if (buf) *buf = nullptr;
+    if (size) *size = 0;
+    return ST_OK;
+}
+
+static WINAPI void tt_ShipAssertMsgA(ULONG code, ULONG param, const char *msg)
+{
+    (void)code; (void)param; (void)msg;
+}
+
+static WINAPI void tt_ShipAssertMsgW(ULONG code, ULONG param, const WCHAR *msg)
+{
+    (void)code; (void)param; (void)msg;
+}
+
+/* ================================================================== WinSqm* (24) */
+
+namespace {
+
+struct SqmDpVal {
+    ULONG type = 0; /* 1=dword, 2=dword64, 3=string, 4=avg */
+    ULONG64 num = 0;
+    ULONG count = 0;
+    std::u16string str;
+};
+
+pthread_mutex_t g_sqm_mu = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_map<ULONG, SqmDpVal> g_sqm_common;
+ULONG64 g_sqm_next_session = 0x514D0001ULL;
+
+void sqm_copy_wstr(const WCHAR *s, std::u16string &out)
+{
+    out.clear();
+    if (!s) return;
+    for (size_t i = 0; i < 4096; i++) {
+        WCHAR c = 0;
+        memcpy(&c, s + i, sizeof c);
+        if (!c) break;
+        out.push_back(c);
+    }
+}
+
+} // namespace
+
+static WINAPI void tt_WinSqmAddToAverageDWORD(HANDLE sess, ULONG dp_id, ULONG val)
+{
+    (void)sess;
+    pthread_mutex_lock(&g_sqm_mu);
+    auto &v = g_sqm_common[dp_id];
+    v.type = 4;
+    v.num += val;
+    v.count++;
+    pthread_mutex_unlock(&g_sqm_mu);
+}
+
+static WINAPI void tt_WinSqmAddToStream(HANDLE sess, ULONG dp_id, ULONG n_entries, const void *entries)
+{
+    (void)sess; (void)dp_id; (void)n_entries; (void)entries;
+}
+
+static WINAPI void tt_WinSqmAddToStreamEx(HANDLE sess, ULONG dp_id, ULONG n_entries, const void *entries, ULONG flags)
+{
+    (void)sess; (void)dp_id; (void)n_entries; (void)entries; (void)flags;
+}
+
+static WINAPI void tt_WinSqmCheckEscalationAddToStreamEx(HANDLE sess, ULONG dp_id, ULONG n_entries,
+                                                         const void *entries, ULONG flags)
+{
+    (void)sess; (void)dp_id; (void)n_entries; (void)entries; (void)flags;
+}
+
+static WINAPI void tt_WinSqmCheckEscalationSetDWORD(HANDLE sess, ULONG dp_id, ULONG val)
+{
+    (void)sess;
+    pthread_mutex_lock(&g_sqm_mu);
+    auto &v = g_sqm_common[dp_id];
+    v.type = 1;
+    v.num = val;
+    pthread_mutex_unlock(&g_sqm_mu);
+}
+
+static WINAPI void tt_WinSqmCheckEscalationSetDWORD64(HANDLE sess, ULONG dp_id, ULONG64 val)
+{
+    (void)sess;
+    pthread_mutex_lock(&g_sqm_mu);
+    auto &v = g_sqm_common[dp_id];
+    v.type = 2;
+    v.num = val;
+    pthread_mutex_unlock(&g_sqm_mu);
+}
+
+static WINAPI void tt_WinSqmCheckEscalationSetString(HANDLE sess, ULONG dp_id, const WCHAR *val)
+{
+    (void)sess;
+    std::u16string s;
+    sqm_copy_wstr(val, s);
+    pthread_mutex_lock(&g_sqm_mu);
+    auto &v = g_sqm_common[dp_id];
+    v.type = 3;
+    v.str = std::move(s);
+    pthread_mutex_unlock(&g_sqm_mu);
+}
+
+static WINAPI NTSTATUS tt_WinSqmCommonDatapointDelete(ULONG dp_id)
+{
+    pthread_mutex_lock(&g_sqm_mu);
+    g_sqm_common.erase(dp_id);
+    pthread_mutex_unlock(&g_sqm_mu);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_WinSqmCommonDatapointSetDWORD(ULONG dp_id, ULONG val, ULONG flags)
+{
+    (void)flags;
+    pthread_mutex_lock(&g_sqm_mu);
+    auto &v = g_sqm_common[dp_id];
+    v.type = 1;
+    v.num = val;
+    pthread_mutex_unlock(&g_sqm_mu);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_WinSqmCommonDatapointSetDWORD64(ULONG dp_id, ULONG64 val, ULONG flags)
+{
+    (void)flags;
+    pthread_mutex_lock(&g_sqm_mu);
+    auto &v = g_sqm_common[dp_id];
+    v.type = 2;
+    v.num = val;
+    pthread_mutex_unlock(&g_sqm_mu);
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_WinSqmCommonDatapointSetStreamEx(ULONG dp_id, ULONG n_entries,
+                                                           const void *entries, ULONG flags)
+{
+    (void)dp_id; (void)n_entries; (void)entries; (void)flags;
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_WinSqmCommonDatapointSetString(ULONG dp_id, const WCHAR *val, ULONG flags)
+{
+    (void)flags;
+    std::u16string s;
+    sqm_copy_wstr(val, s);
+    pthread_mutex_lock(&g_sqm_mu);
+    auto &v = g_sqm_common[dp_id];
+    v.type = 3;
+    v.str = std::move(s);
+    pthread_mutex_unlock(&g_sqm_mu);
+    return ST_OK;
+}
+
+static WINAPI BOOLEAN tt_WinSqmEventEnabled(const void *desc, const void *guid)
+{
+    (void)desc; (void)guid;
+    return FALSE;
+}
+
+static WINAPI ULONG tt_WinSqmEventWrite(const void *desc, ULONG count, const void *data)
+{
+    (void)desc; (void)count; (void)data;
+    return 0;
+}
+
+static WINAPI NTSTATUS tt_WinSqmGetEscalationRuleStatus(const void *guid, ULONG *status)
+{
+    (void)guid;
+    NTSTATUS st = 0;
+    if (!status) return ST_INVALID_PARAMETER;
+    if (!probe_wr(status, sizeof *status, &st)) return st;
+    *status = 0;
+    return ST_OK;
+}
+
+static WINAPI NTSTATUS tt_WinSqmGetInstrumentationProperty(ULONG prop, void *buf, ULONG *size)
+{
+    (void)prop;
+    NTSTATUS st = 0;
+    if (!size) return ST_INVALID_PARAMETER;
+    if (!probe_wr(size, sizeof *size, &st)) return st;
+    if (buf && *size && !probe_wr(buf, *size, &st)) return st;
+    *size = 0;
+    return ST_OK;
+}
+
+static WINAPI BOOLEAN tt_WinSqmIsOptedInEx(ULONG flags)
+{
+    (void)flags;
+    return FALSE;
+}
+
+static WINAPI BOOLEAN tt_WinSqmIsSessionDisabled(const void *guid)
+{
+    (void)guid;
+    return TRUE;
+}
+
+static WINAPI void tt_WinSqmSetDWORD64(HANDLE sess, ULONG dp_id, ULONG64 val)
+{
+    tt_WinSqmCheckEscalationSetDWORD64(sess, dp_id, val);
+}
+
+static WINAPI NTSTATUS tt_WinSqmSetEscalationInfo(HANDLE sess, const void *guid, ULONG flags)
+{
+    (void)sess; (void)guid; (void)flags;
+    return ST_OK;
+}
+
+static WINAPI void tt_WinSqmSetIfMinDWORD(HANDLE sess, ULONG dp_id, ULONG val)
+{
+    (void)sess;
+    pthread_mutex_lock(&g_sqm_mu);
+    auto it = g_sqm_common.find(dp_id);
+    if (it == g_sqm_common.end() || val < it->second.num) {
+        auto &v = g_sqm_common[dp_id];
+        v.type = 1;
+        v.num = val;
+    }
+    pthread_mutex_unlock(&g_sqm_mu);
+}
+
+static WINAPI void tt_WinSqmSetString(HANDLE sess, ULONG dp_id, const WCHAR *val)
+{
+    tt_WinSqmCheckEscalationSetString(sess, dp_id, val);
+}
+
+static WINAPI HANDLE tt_WinSqmStartSessionForPartner(const void *guid, ULONG sess_id, ULONG flags, const WCHAR *partner)
+{
+    (void)guid; (void)sess_id; (void)flags; (void)partner;
+    pthread_mutex_lock(&g_sqm_mu);
+    HANDLE h = (HANDLE)(uintptr_t)(g_sqm_next_session++);
+    pthread_mutex_unlock(&g_sqm_mu);
+    return h;
+}
+
+static WINAPI NTSTATUS tt_WinSqmStartSqmOptinListener(void)
+{
+    return ST_OK;
+}
+
 #define TT_NTZW(name) TT_X(Nt##name), { "Zw" #name, (void *)tt_Nt##name }
 
 TT_EXPORTS("ntdll", ntdll_prof_enclave,
@@ -465,4 +852,46 @@ TT_EXPORTS("ntdll", ntdll_prof_enclave,
     /* File / Quota / Copy (3) */
     TT_NTZW(CopyFileChunk),
     TT_NTZW(QueryQuotaInformationFile),
-    TT_NTZW(SetQuotaInformationFile))
+    TT_NTZW(SetQuotaInformationFile),
+    /* PssNt (8) */
+    TT_X(PssNtCaptureSnapshot),
+    TT_X(PssNtDuplicateSnapshot),
+    TT_X(PssNtFreeRemoteSnapshot),
+    TT_X(PssNtFreeSnapshot),
+    TT_X(PssNtFreeWalkMarker),
+    TT_X(PssNtQuerySnapshot),
+    TT_X(PssNtValidateDescriptor),
+    TT_X(PssNtWalkSnapshot),
+    /* Wer / ShipAssert / Telemetry (7) */
+    TT_X(WerReportExceptionWorker),
+    TT_X(WerReportSQMEvent),
+    TT_X(MicrosoftTelemetryAssertTriggeredUM),
+    TT_X(ShipAssert),
+    TT_X(ShipAssertGetBufferInfo),
+    TT_X(ShipAssertMsgA),
+    TT_X(ShipAssertMsgW),
+    /* WinSqm (24) */
+    TT_X(WinSqmAddToAverageDWORD),
+    TT_X(WinSqmAddToStream),
+    TT_X(WinSqmAddToStreamEx),
+    TT_X(WinSqmCheckEscalationAddToStreamEx),
+    TT_X(WinSqmCheckEscalationSetDWORD),
+    TT_X(WinSqmCheckEscalationSetDWORD64),
+    TT_X(WinSqmCheckEscalationSetString),
+    TT_X(WinSqmCommonDatapointDelete),
+    TT_X(WinSqmCommonDatapointSetDWORD),
+    TT_X(WinSqmCommonDatapointSetDWORD64),
+    TT_X(WinSqmCommonDatapointSetStreamEx),
+    TT_X(WinSqmCommonDatapointSetString),
+    TT_X(WinSqmEventEnabled),
+    TT_X(WinSqmEventWrite),
+    TT_X(WinSqmGetEscalationRuleStatus),
+    TT_X(WinSqmGetInstrumentationProperty),
+    TT_X(WinSqmIsOptedInEx),
+    TT_X(WinSqmIsSessionDisabled),
+    TT_X(WinSqmSetDWORD64),
+    TT_X(WinSqmSetEscalationInfo),
+    TT_X(WinSqmSetIfMinDWORD),
+    TT_X(WinSqmSetString),
+    TT_X(WinSqmStartSessionForPartner),
+    TT_X(WinSqmStartSqmOptinListener))

@@ -583,6 +583,116 @@ static WINAPI NTSTATUS tt_CsrpProcessCallbackRequest(void *ApiMessage)
     return ST_NOT_SUPPORTED;
 }
 
+/* ================================================================== ApiSet / SwitchBranch / KiUserInvertedFunctionTable */
+
+namespace tt_loader {
+const char *apiset_resolve_host_dll(const char *lname);
+}
+
+namespace {
+
+struct US_CSR_ { USHORT Length, MaximumLength; WCHAR *Buffer; };
+
+bool apiset_lookup_host_u16(const US_CSR_ *name, std::u16string &host_out, NTSTATUS *pst)
+{
+    host_out.clear();
+    if (!name) { if (pst) *pst = ST_INVALID_PARAMETER; return false; }
+    US_CSR_ u{};
+    if (!tt_probe_read_val(name, &u, pst)) return false;
+    if ((u.Length & 1u) || (u.Length && !u.Buffer)) {
+        if (pst) *pst = ST_INVALID_PARAMETER;
+        return false;
+    }
+    if (!u.Length) return false;
+    if (!tt_probe_read_range(u.Buffer, u.Length, pst)) return false;
+    std::string lname;
+    size_t nchars = u.Length / 2;
+    lname.reserve(nchars);
+    for (size_t i = 0; i < nchars; i++) {
+        WCHAR c = 0;
+        memcpy(&c, u.Buffer + i, sizeof c);
+        if (c >= 'A' && c <= 'Z') c += 32;
+        lname.push_back(c < 128 ? (char)c : '?');
+    }
+    if (lname.size() > 4 && lname.compare(lname.size() - 4, 4, ".dll") == 0)
+        lname.resize(lname.size() - 4);
+    const char *host = tt_loader::apiset_resolve_host_dll(lname.c_str());
+    if (!host) return false;
+    for (const char *p = host; *p; ++p) host_out.push_back((char16_t)(unsigned char)*p);
+    return true;
+}
+
+struct INVERTED_FUNCTION_TABLE_DATA_ {
+    ULONG CurrentSize;
+    ULONG MaximumSize;
+    ULONG Epoch;
+    BOOLEAN Overflow;
+    BYTE Pad[3];
+    BYTE Entries[64];
+};
+static INVERTED_FUNCTION_TABLE_DATA_ g_KiUserInvertedFunctionTable = { 0, 512, 0, FALSE, {}, {} };
+
+} // namespace
+
+static WINAPI NTSTATUS tt_ApiSetQuerySchema(const void *schema, const US_CSR_ *api_set_name,
+                                            BOOLEAN *is_present, US_CSR_ *host_name)
+{
+    (void)schema;
+    NTSTATUS pst = 0;
+    if (!api_set_name) return ST_INVALID_PARAMETER;
+    if (is_present && !tt_probe_write_range(is_present, sizeof(BOOLEAN), &pst)) return pst;
+    if (host_name && !tt_probe_write_range(host_name, sizeof(US_CSR_), &pst)) return pst;
+    std::u16string host;
+    bool found = apiset_lookup_host_u16(api_set_name, host, &pst);
+    if (pst) return pst;
+    if (is_present) *is_present = found ? TRUE : FALSE;
+    if (host_name) {
+        US_CSR_ out{};
+        memcpy(&out, host_name, sizeof out);
+        if (found) {
+            size_t bytes = host.size() * 2;
+            if (out.Buffer && out.MaximumLength >= bytes) {
+                if (!tt_probe_write_range(out.Buffer, bytes, &pst)) return pst;
+                memcpy(out.Buffer, host.data(), bytes);
+                out.Length = (USHORT)bytes;
+                if (out.MaximumLength >= bytes + 2) {
+                    WCHAR z = 0;
+                    memcpy((uint8_t *)out.Buffer + bytes, &z, 2);
+                }
+                memcpy(host_name, &out, sizeof out);
+            } else {
+                out.Length = 0;
+                memcpy(host_name, &out, sizeof out);
+            }
+        } else {
+            out.Length = 0;
+            memcpy(host_name, &out, sizeof out);
+        }
+    }
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_ApiSetGetImplementationHost(const void *schema, const US_CSR_ *api_set_name,
+                                                      const US_CSR_ *parent_name, BOOLEAN *resolved,
+                                                      US_CSR_ *host_name)
+{
+    (void)parent_name;
+    return tt_ApiSetQuerySchema(schema, api_set_name, resolved, host_name);
+}
+
+static WINAPI void *tt_SbSelectProcedure(ULONG sb_id, ULONG flags, void *ctx, ULONG ctx_size)
+{
+    (void)sb_id; (void)flags; (void)ctx; (void)ctx_size;
+    return nullptr;
+}
+
+static WINAPI NTSTATUS tt_SbExecuteProcedure(void *proc, void *arg)
+{
+    if (!proc) return ST_INVALID_PARAMETER;
+    (void)arg;
+    return ST_SUCCESS;
+}
+
 TT_EXPORTS("ntdll", ntdll_csr,
     TT_X(CsrAllocateCaptureBuffer),
     TT_X(CsrAllocateCapturePointer),
@@ -603,4 +713,9 @@ TT_EXPORTS("ntdll", ntdll_csr,
     TT_X(CsrProbeForWrite),
     TT_X(CsrSetPriorityClass),
     TT_X(CsrVerifyRegion),
-    TT_X(CsrpProcessCallbackRequest))
+    TT_X(CsrpProcessCallbackRequest),
+    TT_X(ApiSetGetImplementationHost),
+    TT_X(ApiSetQuerySchema),
+    TT_X(SbExecuteProcedure),
+    TT_X(SbSelectProcedure),
+    { "KiUserInvertedFunctionTable", (void *)&g_KiUserInvertedFunctionTable })

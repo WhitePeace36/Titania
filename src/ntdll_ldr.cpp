@@ -1717,6 +1717,539 @@ static WINAPI NTSTATUS tt_RtlDosApplyFileIsolationRedirection_Ustr(
     return ST_SUCCESS;
 }
 
+/* ================================================================== Win11 / Server 2025 Ldr* / Ldrp* (37 exports) */
+
+namespace {
+
+struct LoadAsDataEntry {
+    void *module = nullptr;
+    std::u16string path;
+    SIZE_T size = 0;
+    HANDLE handle = nullptr;
+    ULONG flags = 0;
+};
+pthread_mutex_t g_ladt_mu = PTHREAD_MUTEX_INITIALIZER;
+std::vector<LoadAsDataEntry> g_ladt;
+
+struct LDR_FAILURE_DATA_ {
+    NTSTATUS Status;
+    WCHAR DllName[32];
+    WCHAR AdditionalInfo[32];
+};
+LDR_FAILURE_DATA_ g_ldr_failure_data = {};
+ULONG g_implicit_path_options = 0;
+ULONG g_mui_cache_type = 0;
+std::u16string g_pkg_search_path;
+pthread_mutex_t g_ldr_opt_mu = PTHREAD_MUTEX_INITIALIZER;
+
+constexpr NTSTATUS ST_OBJECT_NAME_NOT_FOUND_ = (NTSTATUS)0xC0000034;
+constexpr NTSTATUS ST_PROCEDURE_NOT_FOUND_   = (NTSTATUS)0xC000007A;
+
+bool pe_get_image_info(HMODULE h, SIZE_T *img_size, void **res_dir, ULONG *res_size)
+{
+    if (img_size) *img_size = 0;
+    if (res_dir) *res_dir = nullptr;
+    if (res_size) *res_size = 0;
+    uintptr_t raw = (uintptr_t)h & ~(uintptr_t)3u;
+    if (!raw) return false;
+    const uint8_t *base = (const uint8_t *)raw;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(base, 64, &pst)) return false;
+    USHORT mz = 0;
+    memcpy(&mz, base, 2);
+    if (mz != 0x5A4D) return false;
+    ULONG lfanew = 0;
+    memcpy(&lfanew, base + 60, 4);
+    if (lfanew > 0x100000u || !tt_probe_read_range(base + lfanew, 24 + 240, &pst)) return false;
+    ULONG pe_sig = 0;
+    memcpy(&pe_sig, base + lfanew, 4);
+    if (pe_sig != 0x00004550u) return false;
+    const uint8_t *opt = base + lfanew + 24;
+    USHORT magic = 0;
+    memcpy(&magic, opt, 2);
+    ULONG sz_img = 0;
+    memcpy(&sz_img, opt + 56, 4);
+    if (img_size) *img_size = sz_img;
+    size_t dd_off = (magic == 0x20B) ? 112 : 96; /* DataDirectory[0] */
+    ULONG num_rva = 0;
+    memcpy(&num_rva, opt + dd_off - 4, 4);
+    if (num_rva > 2) {
+        ULONG rva = 0, sz = 0;
+        memcpy(&rva, opt + dd_off + 2 * 8, 4);
+        memcpy(&sz, opt + dd_off + 2 * 8 + 4, 4);
+        if (rva && sz && rva < sz_img) {
+            if (res_dir) *res_dir = (void *)(base + rva);
+            if (res_size) *res_size = sz;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+static WINAPI NTSTATUS tt_LdrAddLoadAsDataTable(void *module, const WCHAR *file_path, SIZE_T size,
+                                                HANDLE handle, ULONG flags)
+{
+    NTSTATUS pst = 0;
+    if (!module || !file_path) return ST_INVALID_PARAMETER;
+    std::u16string path;
+    for (size_t i = 0; i < 32768; i++) {
+        WCHAR c = 0;
+        if (!tt_probe_read_val(file_path + i, &c, &pst)) return pst;
+        if (!c) break;
+        path.push_back(c);
+    }
+    pthread_mutex_lock(&g_ladt_mu);
+    for (auto &e : g_ladt) {
+        if (e.module == module) {
+            e.path = std::move(path);
+            e.size = size;
+            e.handle = handle;
+            e.flags = flags;
+            pthread_mutex_unlock(&g_ladt_mu);
+            return ST_SUCCESS;
+        }
+    }
+    g_ladt.push_back({ module, std::move(path), size, handle, flags });
+    pthread_mutex_unlock(&g_ladt_mu);
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_LdrRemoveLoadAsDataTable(void *init_module, void **base_module,
+                                                   SIZE_T *size, ULONG flags)
+{
+    (void)flags;
+    NTSTATUS pst = 0;
+    if (base_module && !tt_probe_write_range(base_module, sizeof *base_module, &pst)) return pst;
+    if (size && !tt_probe_write_range(size, sizeof *size, &pst)) return pst;
+    if (!init_module) return ST_INVALID_PARAMETER;
+    pthread_mutex_lock(&g_ladt_mu);
+    for (auto it = g_ladt.begin(); it != g_ladt.end(); ++it) {
+        if (it->module == init_module) {
+            if (base_module) *base_module = it->module;
+            if (size) *size = it->size;
+            g_ladt.erase(it);
+            pthread_mutex_unlock(&g_ladt_mu);
+            return ST_SUCCESS;
+        }
+    }
+    pthread_mutex_unlock(&g_ladt_mu);
+    return ST_DLL_NOT_FOUND;
+}
+
+static WINAPI NTSTATUS tt_LdrGetFileNameFromLoadAsDataTable(void *module, WCHAR **file_name)
+{
+    NTSTATUS pst = 0;
+    if (!module || !file_name) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(file_name, sizeof *file_name, &pst)) return pst;
+    *file_name = nullptr;
+    std::u16string found;
+    pthread_mutex_lock(&g_ladt_mu);
+    for (const auto &e : g_ladt) {
+        if (e.module == module) { found = e.path; break; }
+    }
+    pthread_mutex_unlock(&g_ladt_mu);
+    if (found.empty()) return ST_DLL_NOT_FOUND;
+    API(halloc, "kernel32", HeapAlloc, WINAPI void *(*HeapAlloc_t)(HANDLE, DWORD, SIZE_T));
+    API(gph, "kernel32", GetProcessHeap, WINAPI HANDLE (*GetProcessHeap_t)(void));
+    if (!halloc || !gph) return ST_NO_MEMORY;
+    size_t bytes = (found.size() + 1) * sizeof(WCHAR);
+    WCHAR *buf = (WCHAR *)halloc(gph(), 0, bytes);
+    if (!buf) return ST_NO_MEMORY;
+    memcpy(buf, found.data(), found.size() * sizeof(WCHAR));
+    buf[found.size()] = 0;
+    *file_name = buf;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_LdrAppxHandleIntegrityFailure(NTSTATUS status) { return status; }
+
+static WINAPI NTSTATUS tt_LdrCreateEnclave(HANDLE proc, void **base, ULONG enclave_type,
+                                           SIZE_T size, SIZE_T commit, const void *info,
+                                           ULONG info_len, ULONG *enclave_err)
+{
+    API(fn, "ntdll", NtCreateEnclave, WINAPI NTSTATUS (*NtCreateEnclave_t)(HANDLE, void **, ULONG_PTR, SIZE_T, SIZE_T, ULONG, void *, ULONG, ULONG *));
+    return fn ? fn(proc, base, 0, size, commit, enclave_type, (void *)info, info_len, enclave_err) : ST_NOT_SUPPORTED;
+}
+
+static WINAPI NTSTATUS tt_LdrLoadEnclaveModule(void *base_addr, ULONG *flags, const UNICODE_STRING *path,
+                                               const UNICODE_STRING *name)
+{
+    (void)flags; (void)path; (void)name;
+    if (!base_addr) return ST_INVALID_PARAMETER;
+    return ST_NOT_SUPPORTED;
+}
+
+static WINAPI NTSTATUS tt_LdrInitializeEnclave(HANDLE proc, void *base, const void *info,
+                                               ULONG info_len, ULONG *enclave_err)
+{
+    API(fn, "ntdll", NtInitializeEnclave, WINAPI NTSTATUS (*NtInitializeEnclave_t)(HANDLE, void *, void *, ULONG, ULONG *));
+    return fn ? fn(proc, base, (void *)info, info_len, enclave_err) : ST_NOT_SUPPORTED;
+}
+
+static WINAPI NTSTATUS tt_LdrCallEnclave(void *routine, void *param, ULONG flags, void **ret_val)
+{
+    API(fn, "ntdll", NtCallEnclave, WINAPI NTSTATUS (*NtCallEnclave_t)(void *, void *, BOOLEAN, void **));
+    return fn ? fn(routine, param, (BOOLEAN)(flags != 0), ret_val) : ST_NOT_SUPPORTED;
+}
+
+static WINAPI NTSTATUS tt_LdrDeleteEnclave(void *base)
+{
+    API(fn, "ntdll", NtTerminateEnclave, WINAPI NTSTATUS (*NtTerminateEnclave_t)(void *, ULONG));
+    return fn ? fn(base, 0) : ST_NOT_SUPPORTED;
+}
+
+static WINAPI BOOLEAN tt_LdrControlFlowGuardEnforced(void) { return FALSE; }
+
+static WINAPI void tt_LdrFastFailInLoaderCallout(void) { _exit((int)0xC0000409); }
+
+static WINAPI NTSTATUS tt_LdrGetDllHandleByMapping(void *base_addr, HMODULE *dll_handle)
+{
+    NTSTATUS pst = 0;
+    if (!dll_handle) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(dll_handle, sizeof *dll_handle, &pst)) return pst;
+    *dll_handle = nullptr;
+    if (!base_addr) return ST_DLL_NOT_FOUND;
+    LDR_DATA_TABLE_ENTRY *ent = nullptr;
+    NTSTATUS st = tt_LdrFindEntryForAddress(base_addr, &ent);
+    if (st) return st;
+    if (ent && ent->DllBase) {
+        *dll_handle = (HMODULE)ent->DllBase;
+        return ST_SUCCESS;
+    }
+    return ST_DLL_NOT_FOUND;
+}
+
+static WINAPI NTSTATUS tt_LdrGetDllHandleByName(const UNICODE_STRING *base_name,
+                                                const UNICODE_STRING *full_name, HMODULE *dll_handle)
+{
+    NTSTATUS pst = 0;
+    if (!dll_handle) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(dll_handle, sizeof *dll_handle, &pst)) return pst;
+    *dll_handle = nullptr;
+    const UNICODE_STRING *q = (full_name && full_name->Length) ? full_name : base_name;
+    if (!q) return ST_INVALID_PARAMETER;
+    API(fn, "ntdll", LdrGetDllHandleEx, WINAPI NTSTATUS (*LdrGetDllHandleEx_t)(ULONG, const WCHAR *, ULONG *, const UNICODE_STRING *, HMODULE *));
+    return fn ? fn(2 /* LDR_GET_DLL_HANDLE_EX_UNCHANGED_REFCOUNT */, nullptr, nullptr, q, dll_handle) : ST_DLL_NOT_FOUND;
+}
+
+static WINAPI void *tt_LdrGetFailureData(void) { return &g_ldr_failure_data; }
+
+static WINAPI NTSTATUS tt_LdrGetKnownDllSectionHandle(const WCHAR *dll_name, BOOLEAN known32, HANDLE *section)
+{
+    (void)known32;
+    NTSTATUS pst = 0;
+    if (!section) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(section, sizeof *section, &pst)) return pst;
+    *section = nullptr;
+    if (!dll_name) return ST_INVALID_PARAMETER;
+    return ST_OBJECT_NAME_NOT_FOUND_;
+}
+
+static WINAPI NTSTATUS tt_LdrHotPatchNotify(ULONG flags, void *info)
+{
+    (void)flags; (void)info;
+    return ST_SUCCESS;
+}
+
+static WINAPI BOOLEAN tt_LdrIsModuleSxsRedirected(HMODULE dll_handle)
+{
+    LDR_DATA_TABLE_ENTRY *ent = nullptr;
+    if (!dll_handle || tt_LdrFindEntryForAddress(dll_handle, &ent) != ST_SUCCESS) return FALSE;
+    return FALSE;
+}
+
+static WINAPI NTSTATUS tt_LdrOpenImageFileOptionsKey(const UNICODE_STRING *sub_key, BOOLEAN wow64, HANDLE *out_key)
+{
+    (void)wow64;
+    NTSTATUS pst = 0;
+    if (!sub_key || !out_key) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(out_key, sizeof *out_key, &pst)) return pst;
+    *out_key = nullptr;
+    std::u16string sub;
+    if (!tt_probe_unicode_string(sub_key, sub, &pst)) return pst;
+    size_t sl = sub.find_last_of(u"\\/");
+    std::u16string leaf = (sl != std::u16string::npos) ? sub.substr(sl + 1) : sub;
+    if (leaf.empty()) return ST_INVALID_PARAMETER;
+    std::u16string full = u"\\Registry\\Machine\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\" + leaf;
+    UNICODE_STRING us = {};
+    us.Length = (USHORT)(full.size() * 2);
+    us.MaximumLength = (USHORT)((full.size() + 1) * 2);
+    us.Buffer = (WCHAR *)full.c_str();
+    struct { ULONG Length; HANDLE Root; UNICODE_STRING *Name; ULONG Attr; void *Sd; void *Sqos; } oa = {
+        (ULONG)sizeof(oa), nullptr, &us, 0x40 /* OBJ_CASE_INSENSITIVE */, nullptr, nullptr
+    };
+    return tt_nt_open_key_ex_internal(out_key, 0x00020019 /* KEY_READ */, &oa, 0, false);
+}
+
+static WINAPI NTSTATUS tt_LdrProcessInitializationComplete(void) { return ST_SUCCESS; }
+
+static WINAPI void *tt_LdrProcessRelocationBlockEx(ULONG machine, void *va, ULONG size_of_block,
+                                                   USHORT *next_offset, LONG_PTR diff)
+{
+    (void)machine;
+    return tt_LdrProcessRelocationBlock(va, size_of_block, next_offset, diff);
+}
+
+static WINAPI NTSTATUS tt_LdrQueryImageFileExecutionOptionsEx(const UNICODE_STRING *sub_key, const WCHAR *val_name,
+                                                              ULONG type, void *buf, ULONG buf_size,
+                                                              ULONG *ret_len, BOOLEAN wow64)
+{
+    (void)wow64;
+    return tt_LdrQueryImageFileExecutionOptions(sub_key, val_name, type, buf, buf_size, ret_len);
+}
+
+static WINAPI NTSTATUS tt_LdrQueryImageFileKeyOption(HANDLE key, const WCHAR *val_name, ULONG type,
+                                                     void *buf, ULONG buf_size, ULONG *ret_len)
+{
+    NTSTATUS pst = 0;
+    if (!key || !val_name) return ST_INVALID_PARAMETER;
+    if (ret_len && !tt_probe_write_range(ret_len, sizeof *ret_len, &pst)) return pst;
+    if (buf_size && !tt_probe_write_range(buf, buf_size, &pst)) return pst;
+    std::u16string vn;
+    for (size_t i = 0; i < 1024; i++) {
+        WCHAR c = 0;
+        if (!tt_probe_read_val(val_name + i, &c, &pst)) return pst;
+        if (!c) break;
+        vn.push_back(c);
+    }
+    UNICODE_STRING vus = {};
+    vus.Length = (USHORT)(vn.size() * 2);
+    vus.MaximumLength = (USHORT)((vn.size() + 1) * 2);
+    vus.Buffer = (WCHAR *)vn.c_str();
+    std::vector<uint8_t> kvi(sizeof(ULONG) * 3 + buf_size + 64);
+    ULONG need = 0;
+    NTSTATUS st = tt_nt_query_value_key_internal(key, &vus, 2 /* KeyValuePartialInformation */,
+                                                 kvi.data(), (ULONG)kvi.size(), &need);
+    if (st) return st;
+    ULONG vtype = 0, dlen = 0;
+    memcpy(&vtype, kvi.data() + 4, 4);
+    memcpy(&dlen, kvi.data() + 8, 4);
+    if (type != 0 && vtype != type) return ST_OBJECT_TYPE_MISMATCH;
+    if (ret_len) *ret_len = dlen;
+    if (!buf || buf_size < dlen) return ST_BUFFER_OVERFLOW;
+    if (dlen && 12u + dlen <= kvi.size()) memcpy(buf, kvi.data() + 12, dlen);
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_LdrQueryModuleServiceTags(HMODULE dll_handle, ULONG *tags, ULONG *buf_size)
+{
+    NTSTATUS pst = 0;
+    if (!dll_handle || !buf_size) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(buf_size, sizeof *buf_size, &pst)) return pst;
+    if (tags && *buf_size && !tt_probe_write_range(tags, *buf_size, &pst)) return pst;
+    *buf_size = 0;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_LdrQueryOptionalDelayLoadedAPI(HMODULE parent, const char *dll_name,
+                                                         const char *proc_name, ULONG flags)
+{
+    (void)parent; (void)flags;
+    if (!dll_name || !proc_name) return ST_INVALID_PARAMETER;
+    API(gmh, "kernel32", GetModuleHandleA, WINAPI HMODULE (*GetModuleHandleA_t)(const char *));
+    API(gpa, "kernel32", GetProcAddress, WINAPI void *(*GetProcAddress_t)(HMODULE, const char *));
+    if (gmh && gpa) {
+        if (HMODULE m = gmh(dll_name)) {
+            if (gpa(m, proc_name)) return ST_SUCCESS;
+        }
+    }
+    return ST_PROCEDURE_NOT_FOUND_;
+}
+
+static WINAPI NTSTATUS tt_LdrResolveDelayLoadsFromDll(HMODULE parent_base, const char *target_dll, ULONG flags)
+{
+    (void)target_dll; (void)flags;
+    if (!parent_base) return ST_INVALID_PARAMETER;
+    SIZE_T sz = 0;
+    if (!pe_get_image_info(parent_base, &sz, nullptr, nullptr)) return ST_INVALID_IMAGE_FORMAT;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_LdrResFindResource(HMODULE dll, ULONG_PTR type, ULONG_PTR name, ULONG_PTR lang,
+                                             void **res_buf, SIZE_T *res_len, void *culture, ULONG *culture_len,
+                                             ULONG flags)
+{
+    (void)culture;
+    NTSTATUS pst = 0;
+    if (res_buf && !tt_probe_write_range(res_buf, sizeof *res_buf, &pst)) return pst;
+    if (res_len && !tt_probe_write_range(res_len, sizeof *res_len, &pst)) return pst;
+    if (culture_len && !tt_probe_write_range(culture_len, sizeof *culture_len, &pst)) return pst;
+    if (res_buf) *res_buf = nullptr;
+    if (res_len) *res_len = 0;
+    if (culture_len) *culture_len = 0;
+    if (!dll) return ST_INVALID_PARAMETER;
+    ULONG_PTR path[3] = { type, name, lang };
+    void *entry = nullptr;
+    NTSTATUS st = tt_LdrFindResourceEx_U(flags, dll, path, 3, &entry);
+    if (st) return st;
+    API(acc, "ntdll", LdrAccessResource, WINAPI NTSTATUS (*LdrAccessResource_t)(HMODULE, const void *, void **, ULONG *));
+    if (!acc) return ST_NOT_SUPPORTED;
+    void *ptr = nullptr;
+    ULONG len = 0;
+    st = acc(dll, entry, &ptr, &len);
+    if (st) return st;
+    if (res_buf) *res_buf = ptr;
+    if (res_len) *res_len = len;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_LdrResFindResourceDirectory(HMODULE dll, ULONG_PTR type, ULONG_PTR name,
+                                                      void **res_dir, SIZE_T *res_dir_len, void *culture,
+                                                      ULONG *culture_len, ULONG flags)
+{
+    (void)culture; (void)flags;
+    NTSTATUS pst = 0;
+    if (res_dir && !tt_probe_write_range(res_dir, sizeof *res_dir, &pst)) return pst;
+    if (res_dir_len && !tt_probe_write_range(res_dir_len, sizeof *res_dir_len, &pst)) return pst;
+    if (culture_len && !tt_probe_write_range(culture_len, sizeof *culture_len, &pst)) return pst;
+    if (res_dir) *res_dir = nullptr;
+    if (res_dir_len) *res_dir_len = 0;
+    if (culture_len) *culture_len = 0;
+    if (!dll) return ST_INVALID_PARAMETER;
+    ULONG_PTR path[2] = { type, name };
+    ULONG level = name ? 2u : (type ? 1u : 0u);
+    API(find_dir, "ntdll", LdrFindResourceDirectory_U, WINAPI NTSTATUS (*LdrFindResourceDirectory_U_t)(HMODULE, const ULONG_PTR *, ULONG, void **));
+    if (!find_dir) return ST_NOT_SUPPORTED;
+    void *dir = nullptr;
+    NTSTATUS st = find_dir(dll, path, level, &dir);
+    if (st) return st;
+    if (res_dir) *res_dir = dir;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_LdrResSearchResource(HMODULE dll, const ULONG_PTR *path, ULONG level, ULONG flags,
+                                               void **res_buf, SIZE_T *res_len, void *culture, ULONG *culture_len)
+{
+    (void)culture;
+    NTSTATUS pst = 0;
+    if (res_buf && !tt_probe_write_range(res_buf, sizeof *res_buf, &pst)) return pst;
+    if (res_len && !tt_probe_write_range(res_len, sizeof *res_len, &pst)) return pst;
+    if (culture_len && !tt_probe_write_range(culture_len, sizeof *culture_len, &pst)) return pst;
+    if (res_buf) *res_buf = nullptr;
+    if (res_len) *res_len = 0;
+    if (culture_len) *culture_len = 0;
+    if (!dll || !path || level == 0 || level > 3) return ST_INVALID_PARAMETER;
+    void *entry = nullptr;
+    NTSTATUS st = tt_LdrFindResourceEx_U(flags, dll, path, level, &entry);
+    if (st) return st;
+    API(acc, "ntdll", LdrAccessResource, WINAPI NTSTATUS (*LdrAccessResource_t)(HMODULE, const void *, void **, ULONG *));
+    if (!acc) return ST_NOT_SUPPORTED;
+    void *ptr = nullptr;
+    ULONG len = 0;
+    st = acc(dll, entry, &ptr, &len);
+    if (st) return st;
+    if (res_buf) *res_buf = ptr;
+    if (res_len) *res_len = len;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_LdrResGetRCConfig(HMODULE dll, SIZE_T length, void *config, ULONG flags, ULONG alt_flag)
+{
+    (void)length; (void)flags; (void)alt_flag;
+    NTSTATUS pst = 0;
+    if (!dll || !config) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(config, sizeof(void *), &pst)) return pst;
+    return ST_RESOURCE_TYPE_NOT_FOUND;
+}
+
+static WINAPI NTSTATUS tt_LdrResRelease(HMODULE dll, ULONG culture_id, ULONG flags)
+{
+    (void)culture_id; (void)flags;
+    return dll ? ST_SUCCESS : ST_INVALID_PARAMETER;
+}
+
+static WINAPI BOOLEAN tt_LdrRscIsTypeExist(HMODULE dll, ULONG_PTR type, ULONG flags)
+{
+    (void)flags;
+    if (!dll) return FALSE;
+    API(find_dir, "ntdll", LdrFindResourceDirectory_U, WINAPI NTSTATUS (*LdrFindResourceDirectory_U_t)(HMODULE, const ULONG_PTR *, ULONG, void **));
+    if (!find_dir) return FALSE;
+    ULONG_PTR path[1] = { type };
+    void *dir = nullptr;
+    return find_dir(dll, path, 1, &dir) == ST_SUCCESS ? TRUE : FALSE;
+}
+
+static WINAPI NTSTATUS tt_LdrpResGetMappingSize(HMODULE dll, SIZE_T *size, ULONG flags, BOOLEAN is_datafile)
+{
+    (void)flags; (void)is_datafile;
+    NTSTATUS pst = 0;
+    if (!dll || !size) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(size, sizeof *size, &pst)) return pst;
+    SIZE_T sz = 0;
+    if (!pe_get_image_info(dll, &sz, nullptr, nullptr)) return ST_INVALID_IMAGE_FORMAT;
+    *size = sz;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_LdrpResGetResourceDirectory(HMODULE dll, SIZE_T size, ULONG flags,
+                                                      void **res_dir, void **out_header)
+{
+    (void)size; (void)flags;
+    NTSTATUS pst = 0;
+    if (!dll || !res_dir) return ST_INVALID_PARAMETER;
+    if (!tt_probe_write_range(res_dir, sizeof *res_dir, &pst)) return pst;
+    if (out_header && !tt_probe_write_range(out_header, sizeof *out_header, &pst)) return pst;
+    *res_dir = nullptr;
+    if (out_header) *out_header = nullptr;
+    void *dir = nullptr;
+    ULONG dir_sz = 0;
+    if (!pe_get_image_info(dll, nullptr, &dir, &dir_sz)) return ST_INVALID_IMAGE_FORMAT;
+    if (!dir) return ST_RESOURCE_DATA_NOT_FOUND;
+    *res_dir = dir;
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_LdrSetImplicitPathOptions(ULONG options)
+{
+    pthread_mutex_lock(&g_ldr_opt_mu);
+    g_implicit_path_options = options;
+    pthread_mutex_unlock(&g_ldr_opt_mu);
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_LdrSetMUICacheType(ULONG type)
+{
+    pthread_mutex_lock(&g_ldr_opt_mu);
+    g_mui_cache_type = type;
+    pthread_mutex_unlock(&g_ldr_opt_mu);
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_LdrStandardizeSystemPath(UNICODE_STRING *path)
+{
+    NTSTATUS pst = 0;
+    if (!path) return ST_INVALID_PARAMETER;
+    UNICODE_STRING u{};
+    if (!tt_probe_read_val(path, &u, &pst)) return pst;
+    if (u.Length && u.Buffer) {
+        if (!tt_probe_write_range(u.Buffer, u.Length, &pst)) return pst;
+        size_t n = u.Length / 2;
+        for (size_t i = 0; i < n; i++) {
+            if (u.Buffer[i] == u'/') u.Buffer[i] = u'\\';
+        }
+    }
+    return ST_SUCCESS;
+}
+
+static WINAPI NTSTATUS tt_LdrUpdatePackageSearchPath(const WCHAR *path)
+{
+    NTSTATUS pst = 0;
+    std::u16string s;
+    if (path) {
+        for (size_t i = 0; i < 32768; i++) {
+            WCHAR c = 0;
+            if (!tt_probe_read_val(path + i, &c, &pst)) return pst;
+            if (!c) break;
+            s.push_back(c);
+        }
+    }
+    pthread_mutex_lock(&g_ldr_opt_mu);
+    g_pkg_search_path = std::move(s);
+    pthread_mutex_unlock(&g_ldr_opt_mu);
+    return ST_SUCCESS;
+}
+
 TT_EXPORTS("ntdll", ntdll_ldr,
     TT_X(LdrAddRefDll), TT_X(LdrFindEntryForAddress), TT_X(LdrEnumerateLoadedModules), TT_X(LdrQueryProcessModuleInformation),
     TT_X(LdrAddDllDirectory), TT_X(LdrRemoveDllDirectory), TT_X(LdrSetDefaultDllDirectories), TT_X(LdrSetDllDirectory), TT_X(LdrGetDllDirectory),
@@ -1729,4 +2262,17 @@ TT_EXPORTS("ntdll", ntdll_ldr,
     TT_X(LdrUnloadAlternateResourceModule), TT_X(LdrUnloadAlternateResourceModuleEx),
     TT_X(LdrHotPatchRoutine), TT_X(LdrInitShimEngineDynamic), TT_X(LdrSetAppCompatDllRedirectionCallback), TT_X(LdrSetDllManifestProber),
     TT_X(RtlIsThreadWithinLoaderCallout), TT_X(RtlComputeImportTableHash),
-    TT_X(RtlComputePrivatizedDllName_U), TT_X(RtlDosApplyFileIsolationRedirection_Ustr))
+    TT_X(RtlComputePrivatizedDllName_U), TT_X(RtlDosApplyFileIsolationRedirection_Ustr),
+    TT_X(LdrAddLoadAsDataTable), TT_X(LdrAppxHandleIntegrityFailure), TT_X(LdrCallEnclave),
+    TT_X(LdrControlFlowGuardEnforced), TT_X(LdrCreateEnclave), TT_X(LdrDeleteEnclave),
+    TT_X(LdrFastFailInLoaderCallout), TT_X(LdrGetDllHandleByMapping), TT_X(LdrGetDllHandleByName),
+    TT_X(LdrGetFailureData), TT_X(LdrGetFileNameFromLoadAsDataTable), TT_X(LdrGetKnownDllSectionHandle),
+    TT_X(LdrHotPatchNotify), TT_X(LdrInitializeEnclave), TT_X(LdrIsModuleSxsRedirected),
+    TT_X(LdrLoadEnclaveModule), TT_X(LdrOpenImageFileOptionsKey), TT_X(LdrProcessInitializationComplete),
+    TT_X(LdrProcessRelocationBlockEx), TT_X(LdrQueryImageFileExecutionOptionsEx), TT_X(LdrQueryImageFileKeyOption),
+    TT_X(LdrQueryModuleServiceTags), TT_X(LdrQueryOptionalDelayLoadedAPI), TT_X(LdrRemoveLoadAsDataTable),
+    TT_X(LdrResFindResource), TT_X(LdrResFindResourceDirectory), TT_X(LdrResGetRCConfig),
+    TT_X(LdrResRelease), TT_X(LdrResSearchResource), TT_X(LdrResolveDelayLoadsFromDll),
+    TT_X(LdrRscIsTypeExist), TT_X(LdrSetImplicitPathOptions), TT_X(LdrSetMUICacheType),
+    TT_X(LdrStandardizeSystemPath), TT_X(LdrUpdatePackageSearchPath),
+    TT_X(LdrpResGetMappingSize), TT_X(LdrpResGetResourceDirectory))
