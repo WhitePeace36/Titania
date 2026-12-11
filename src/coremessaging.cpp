@@ -344,11 +344,11 @@ public:
             return E_ILLEGAL_DELEGATE_ASSIGNMENT_;
         }
         handler_assigned_ = true;
-        handler_node_ = node;
-        if (status_ == ASYNC_COMPLETED_ && handler_node_ && !handler_invoked_) {
+        if (status_ == ASYNC_COMPLETED_ && !handler_invoked_) {
             handler_invoked_ = true;
-            to_invoke = handler_node_;
-            to_invoke->addref();
+            to_invoke = node;
+        } else {
+            handler_node_ = node;
         }
         pthread_mutex_unlock(&lock_);
         if (to_invoke) {
@@ -392,6 +392,16 @@ public:
     }
     HRESULT info_get_error(HRESULT *err) { if (!err) return E_POINTER; *err = S_OK; return S_OK; }
 
+    void close()
+    {
+        AsyncHandlerNode *drop = nullptr;
+        pthread_mutex_lock(&lock_);
+        drop = handler_node_;
+        handler_node_ = nullptr;
+        pthread_mutex_unlock(&lock_);
+        if (drop) drop->release();
+    }
+
     void mark_completed()
     {
         AsyncHandlerNode *to_invoke = nullptr;
@@ -400,7 +410,7 @@ public:
         if (handler_node_ && !handler_invoked_) {
             handler_invoked_ = true;
             to_invoke = handler_node_;
-            to_invoke->addref();
+            handler_node_ = nullptr;
         }
         pthread_mutex_unlock(&lock_);
         if (to_invoke) {
@@ -422,7 +432,7 @@ HRESULT WINAPI AsyncInfoTearOff::get_Id(UINT32 *id) { return owner->info_get_id(
 HRESULT WINAPI AsyncInfoTearOff::get_Status(int32_t *status) { return owner->info_get_status(status); }
 HRESULT WINAPI AsyncInfoTearOff::get_ErrorCode(HRESULT *errorCode) { return owner->info_get_error(errorCode); }
 HRESULT WINAPI AsyncInfoTearOff::Cancel() { return S_OK; }
-HRESULT WINAPI AsyncInfoTearOff::Close() { return S_OK; }
+HRESULT WINAPI AsyncInfoTearOff::Close() { owner->close(); return S_OK; }
 
 /* ---- Forward declarations & global HWND/TID tables */
 
@@ -1457,9 +1467,22 @@ struct DqStaticsTearOff final : IDispatcherQueueStatics_CM {
     HRESULT WINAPI GetForCurrentThread(IDispatcherQueue_CM **result) override;
 };
 
-class DispatcherQueueFactory final : public tt::Com<DispatcherQueueFactory, tt::IActivationFactory> {
+static ULONG cm_singleton_release(LONG *refs)
+{
+    LONG cur = __atomic_load_n(refs, __ATOMIC_ACQUIRE);
+    while (cur > 1) {
+        if (__atomic_compare_exchange_n(refs, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            return (ULONG)(cur - 1);
+    }
+    return 1;
+}
+
+class DispatcherQueueFactory final : public tt::IActivationFactory {
+    LONG refs_ = 1;
     DqStaticsTearOff statics_{ this };
 public:
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { return cm_singleton_release(&refs_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
@@ -1528,9 +1551,12 @@ struct DqcStaticsTearOff final : IDispatcherQueueControllerStatics_CM {
     HRESULT WINAPI CreateOnDedicatedThread(IDispatcherQueueController_CM **result) override;
 };
 
-class DispatcherQueueControllerFactory final : public tt::Com<DispatcherQueueControllerFactory, tt::IActivationFactory> {
+class DispatcherQueueControllerFactory final : public tt::IActivationFactory {
+    LONG refs_ = 1;
     DqcStaticsTearOff statics_{ this };
 public:
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { return cm_singleton_release(&refs_); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
@@ -1579,6 +1605,7 @@ HRESULT WINAPI DqcStaticsTearOff::CreateOnDedicatedThread(IDispatcherQueueContro
 
 HRESULT dq_factory(const GUID &iid, void **out)
 {
+    if (!out) return E_POINTER;
     static DispatcherQueueFactory *cached = nullptr;
     DispatcherQueueFactory *s = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
     if (!s) {
@@ -1586,13 +1613,14 @@ HRESULT dq_factory(const GUID &iid, void **out)
         if (!fresh) return E_OUTOFMEMORY;
         DispatcherQueueFactory *exp = nullptr;
         if (__atomic_compare_exchange_n(&cached, &exp, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) s = fresh;
-        else { fresh->Release(); s = exp; }
+        else { delete fresh; s = exp; }
     }
     return s->QueryInterface(iid, out);
 }
 
 HRESULT dqc_factory(const GUID &iid, void **out)
 {
+    if (!out) return E_POINTER;
     static DispatcherQueueControllerFactory *cached = nullptr;
     DispatcherQueueControllerFactory *s = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
     if (!s) {
@@ -1600,7 +1628,7 @@ HRESULT dqc_factory(const GUID &iid, void **out)
         if (!fresh) return E_OUTOFMEMORY;
         DispatcherQueueControllerFactory *exp = nullptr;
         if (__atomic_compare_exchange_n(&cached, &exp, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) s = fresh;
-        else { fresh->Release(); s = exp; }
+        else { delete fresh; s = exp; }
     }
     return s->QueryInterface(iid, out);
 }

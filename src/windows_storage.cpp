@@ -197,11 +197,6 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
         HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
         HRESULT WINAPI Close() override
         {
-            if (p->inner && !p->closed) {
-                uint64_t pos = 0;
-                if (SUCCEEDED(p->inner->get_Position(&pos))) p->last_pos = pos;
-                p->closed = true;
-            }
             return p->inner_close ? p->inner_close->Close() : S_OK;
         }
     };
@@ -211,8 +206,6 @@ struct RasWithContentTypeObj final : IRandomAccessStreamWithContentType_ {
     IInputStream_ *inner_in = nullptr;
     IOutputStream_ *inner_out = nullptr;
     IClosable_ *inner_close = nullptr;
-    bool closed = false;
-    uint64_t last_pos = 0;
     std::u16string content_type;
     ContentTypeTearOff ct_iface;
     RasTearOff ras_iface;
@@ -350,10 +343,10 @@ struct InMemoryRasObj final : IRandomAccessStream_ {
         HRESULT WINAPI GetTrustLevel(int *l) override { return p->GetTrustLevel(l); }
         HRESULT WINAPI Close() override
         {
-            if (p->inner && !p->closed) {
+            if (p->inner && !p->closed.load(std::memory_order_acquire)) {
                 uint64_t pos = 0;
-                if (SUCCEEDED(p->inner->get_Position(&pos))) p->last_pos = pos;
-                p->closed = true;
+                if (SUCCEEDED(p->inner->get_Position(&pos))) p->last_pos.store(pos, std::memory_order_relaxed);
+                p->closed.store(true, std::memory_order_release);
             }
             return p->inner_close ? p->inner_close->Close() : S_OK;
         }
@@ -364,8 +357,8 @@ struct InMemoryRasObj final : IRandomAccessStream_ {
     IInputStream_ *inner_in = nullptr;
     IOutputStream_ *inner_out = nullptr;
     IClosable_ *inner_close = nullptr;
-    bool closed = false;
-    uint64_t last_pos = 0;
+    std::atomic<bool> closed{false};
+    std::atomic<uint64_t> last_pos{0};
     InputTearOff in_iface;
     OutputTearOff out_iface;
     ClosableTearOff close_iface;
@@ -426,7 +419,7 @@ struct InMemoryRasObj final : IRandomAccessStream_ {
     }
     HRESULT WINAPI get_Size(uint64_t *v) override
     {
-        if (closed) {
+        if (closed.load(std::memory_order_acquire)) {
             if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
             *v = 0;
             return (HRESULT)0x80000013 /* RO_E_CLOSED */;
@@ -438,9 +431,9 @@ struct InMemoryRasObj final : IRandomAccessStream_ {
     HRESULT WINAPI GetOutputStreamAt(uint64_t pos, tt::IInspectable **s) override { return inner ? inner->GetOutputStreamAt(pos, s) : E_FAIL; }
     HRESULT WINAPI get_Position(uint64_t *v) override
     {
-        if (closed) {
+        if (closed.load(std::memory_order_acquire)) {
             if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
-            *v = last_pos;
+            *v = last_pos.load(std::memory_order_relaxed);
             return (HRESULT)0x80000013 /* RO_E_CLOSED */;
         }
         return inner ? inner->get_Position(v) : E_FAIL;
@@ -449,7 +442,7 @@ struct InMemoryRasObj final : IRandomAccessStream_ {
     HRESULT WINAPI CloneStream(IRandomAccessStream_ **s) override { return inner ? inner->CloneStream(s) : E_FAIL; }
     HRESULT WINAPI get_CanRead(uint8_t *v) override
     {
-        if (closed) {
+        if (closed.load(std::memory_order_acquire)) {
             if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
             *v = 1;
             return S_OK;
@@ -458,7 +451,7 @@ struct InMemoryRasObj final : IRandomAccessStream_ {
     }
     HRESULT WINAPI get_CanWrite(uint8_t *v) override
     {
-        if (closed) {
+        if (closed.load(std::memory_order_acquire)) {
             if (!v || !tt_mem_writable(v, sizeof(*v))) return E_POINTER;
             *v = 1;
             return S_OK;
