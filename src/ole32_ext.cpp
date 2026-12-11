@@ -599,19 +599,23 @@ class ObjrefMoniker final : public IMoniker {
             *clsid = CLSID_ObjrefMoniker_;
             return S_OK;
         }
-        HRESULT WINAPI GetMarshalSizeMax(const GUID &, void *, DWORD, void *, DWORD, DWORD *size) override
+        HRESULT WINAPI GetMarshalSizeMax(const GUID &, void *, DWORD dest, void *, DWORD flags, DWORD *size) override
         {
             if (!size) return E_INVALIDARG;
             if (!tt_mem_writable(size, sizeof *size)) return E_POINTER;
-            ULONGLONG sz = 0;
-            HRESULT hr = owner_->GetSizeMax(&sz);
+            if (!owner_->obj_) return E_INVALIDARG;
+            ULONG s = 256;
+            HRESULT hr = api<HRESULT (WINAPI *)(ULONG *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD)>("ole32", "CoGetMarshalSizeMax")(
+                &s, &IID_IUnknown_e, owner_->obj_, dest, nullptr, flags);
             if (hr < 0) return hr;
-            *size = sz > 0xFFFFFFFFULL ? 0xFFFFFFFFu : (DWORD)sz;
+            *size = s;
             return S_OK;
         }
-        HRESULT WINAPI MarshalInterface(void *pstm, const GUID &, void *, DWORD, void *, DWORD) override
+        HRESULT WINAPI MarshalInterface(void *pstm, const GUID &, void *, DWORD dest, void *, DWORD flags) override
         {
-            return owner_->Save(pstm, FALSE);
+            if (!pstm || !owner_->obj_) return E_INVALIDARG;
+            return api<HRESULT (WINAPI *)(IStream *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD)>("ole32", "CoMarshalInterface")(
+                (IStream *)pstm, &IID_IUnknown_e, owner_->obj_, dest, nullptr, flags);
         }
         HRESULT WINAPI UnmarshalInterface(void *pstm, const GUID &iid, void **out) override
         {
@@ -676,8 +680,11 @@ public:
     HRESULT WINAPI Save(void *pstm, BOOL) override
     {
         if (!pstm || !obj_) return E_INVALIDARG;
-        return api<HRESULT (WINAPI *)(IStream *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD)>("ole32", "CoMarshalInterface")(
-            (IStream *)pstm, &IID_IUnknown_e, obj_, 0 /* MSHCTX_LOCAL */, nullptr, 0 /* MSHLFLAGS_NORMAL */);
+        auto cm = api<HRESULT (WINAPI *)(IStream *, const GUID *, tt::IUnknown *, DWORD, void *, DWORD)>("ole32", "CoMarshalInterface");
+        HRESULT hr = cm((IStream *)pstm, &IID_IUnknown_e, obj_, 0 /* MSHCTX_LOCAL */, nullptr, 0 /* MSHLFLAGS_NORMAL */);
+        if (hr == (HRESULT)0x8007000E /* E_OUTOFMEMORY */)
+            hr = cm((IStream *)pstm, &IID_IUnknown_e, obj_, 3 /* MSHCTX_INPROC */, nullptr, 0 /* MSHLFLAGS_NORMAL */);
+        return hr;
     }
     HRESULT WINAPI GetSizeMax(ULONGLONG *sz) override
     {

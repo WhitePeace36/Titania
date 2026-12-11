@@ -337,6 +337,15 @@ struct IClassFactory_um : tt::IUnknown {
     virtual HRESULT WINAPI LockServer(BOOL fLock) = 0;
 };
 
+struct IPersistMoniker_um : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *pClassID) = 0;
+    virtual HRESULT WINAPI IsDirty() = 0;
+    virtual HRESULT WINAPI Load(BOOL fFullyAvailable, ttcom::IMoniker *pimkName, ttcom::IBindCtx *pibc, DWORD grfMode) = 0;
+    virtual HRESULT WINAPI Save(ttcom::IMoniker *pimkName, ttcom::IBindCtx *pbc, BOOL fRemember) = 0;
+    virtual HRESULT WINAPI SaveCompleted(ttcom::IMoniker *pimkName, ttcom::IBindCtx *pibc) = 0;
+    virtual HRESULT WINAPI GetCurMoniker(ttcom::IMoniker **ppimkName) = 0;
+};
+
 struct IInternetSecurityManager_ : tt::IUnknown {
     virtual HRESULT WINAPI SetSecuritySite(tt::IUnknown *pSite) = 0;
     virtual HRESULT WINAPI GetSecuritySite(tt::IUnknown **ppSite) = 0;
@@ -3261,6 +3270,40 @@ class BindProtocolObj final : public tt::Com<BindProtocolObj, IInternetProtocol_
         }
     } prio_to_{ this };
 
+    struct ServiceProvTearOff final : IServiceProvider_um {
+        BindProtocolObj *p;
+        explicit ServiceProvTearOff(BindProtocolObj *o) : p(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p->AddRef(); }
+        ULONG WINAPI Release() override { return p->Release(); }
+        HRESULT WINAPI QueryService(const GUID *guidService, const GUID *riid, void **ppv) override
+        {
+            if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+            *ppv = nullptr;
+            if (!guidService || !riid || !tt_mem_readable(guidService, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+                return E_POINTER;
+            pthread_mutex_lock(&p->mu_);
+            auto sink = p->outer_sink_;
+            auto bi = p->outer_bi_;
+            pthread_mutex_unlock(&p->mu_);
+            auto try_sp = [&](tt::IUnknown *u) -> HRESULT {
+                if (!u) return E_NOINTERFACE;
+                IServiceProvider_um *sp = nullptr;
+                if (SUCCEEDED(u->QueryInterface(IID_IServiceProvider_um, (void **)&sp)) && sp) {
+                    HRESULT hr = sp->QueryService(guidService, riid, ppv);
+                    sp->Release();
+                    return hr;
+                }
+                return E_NOINTERFACE;
+            };
+            HRESULT hr = try_sp(sink.get());
+            if (SUCCEEDED(hr) && *ppv) return hr;
+            hr = try_sp(bi.get());
+            if (SUCCEEDED(hr) && *ppv) return hr;
+            return E_NOINTERFACE;
+        }
+    } sp_to_{ this };
+
     std::shared_ptr<IInternetProtocol_um> get_inner()
     {
         pthread_mutex_lock(&mu_);
@@ -3301,6 +3344,7 @@ public:
         if (*piid == IID_IInternetBindInfo_um) { AddRef(); *out = static_cast<IInternetBindInfo_um *>(&bi_to_); return S_OK; }
         if (*piid == IID_IInternetProtocolSink_um) { AddRef(); *out = static_cast<IInternetProtocolSink_um *>(&sink_to_); return S_OK; }
         if (*piid == IID_IInternetPriority_um) { AddRef(); *out = static_cast<IInternetPriority_um *>(&prio_to_); return S_OK; }
+        if (*piid == IID_IServiceProvider_um) { AddRef(); *out = static_cast<IServiceProvider_um *>(&sp_to_); return S_OK; }
         auto iu = get_inner_unk();
         if (iu) return iu->QueryInterface(iid, out);
         auto in = get_inner();
@@ -3780,18 +3824,33 @@ public:
     }
 };
 
+TT_GUID(IID_SimpleBindingInternal_um, 0x91B2C3D4, 0xE5F6, 0x47A8, 0x9B, 0x0C, 0x1D, 0x2E, 0x3F, 0x40, 0x51, 0x62);
+TT_GUID(IID_IPersistMoniker_um, 0x79EAC9C9, 0xBAF9, 0x11CE, 0x8C, 0x82, 0x00, 0xAA, 0x00, 0x4B, 0xA9, 0x0B);
+TT_GUID(CLSID_HTMLDocument_um, 0x25336920, 0x03F9, 0x11CF, 0x8F, 0xD0, 0x00, 0xAA, 0x00, 0x68, 0x6F, 0x13);
+
 class SimpleBinding final : public tt::Com<SimpleBinding, IBinding_> {
     LONG prio_ = 0;
     int aborted_ = 0;
     int allow_http_info_ = 0;
     GUID proto_clsid_ = {};
     DWORD result_ = 0;
+    bool has_cached_body_ = false;
+    std::vector<BYTE> cached_body_;
 public:
     bool is_aborted() const { return __atomic_load_n(&aborted_, __ATOMIC_ACQUIRE) != 0; }
     void enable_http_info() { __atomic_store_n(&allow_http_info_, 1, __ATOMIC_RELEASE); }
     void set_result(const GUID &clsid, DWORD res) { proto_clsid_ = clsid; result_ = res; }
+    void set_cached_body(std::vector<BYTE> &&b) { cached_body_ = std::move(b); has_cached_body_ = true; }
+    bool has_cached_body() const { return has_cached_body_; }
+    const std::vector<BYTE> &cached_body() const { return cached_body_; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
+        if (out && tt_mem_writable(out, sizeof(void *))) {
+            const GUID *piid = tt_refiid_ptr(iid);
+            if (piid && tt_mem_readable(piid, sizeof(GUID)) && *piid == IID_SimpleBindingInternal_um) {
+                AddRef(); *out = this; return S_OK;
+            }
+        }
         HRESULT hr = qi(iid, out, { &IID_IBinding_ });
         if (hr == E_NOINTERFACE && __atomic_load_n(&allow_http_info_, __ATOMIC_ACQUIRE) != 0 &&
             out && tt_mem_writable(out, sizeof(void *)) && tt_mem_readable(&iid, sizeof(GUID)))
@@ -3875,7 +3934,9 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
     bool stopped_ = false;
     bool aborted_ = false;
     bool done_ = false;
+    bool obj_mode_ = false;
     HRESULT result_hr_ = S_OK;
+    std::u16string mime_;
     std::vector<BYTE> body_;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     pthread_cond_t cv_ = PTHREAD_COND_INITIALIZER;
@@ -4006,7 +4067,10 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
 
     void exec_progress(ULONG code, const std::u16string &text)
     {
-        if (stopped_ || !bsc_) return;
+        if (stopped_) return;
+        if ((code == 13 /* BINDSTATUS_MIMETYPEAVAILABLE */ || code == 22 /* BINDSTATUS_VERIFIEDMIMETYPEAVAILABLE */) && !text.empty())
+            mime_ = text;
+        if (!bsc_) return;
         ULONG out_code = (code == 22 /* BINDSTATUS_VERIFIEDMIMETYPEAVAILABLE */) ? 13 /* BINDSTATUS_MIMETYPEAVAILABLE */ : code;
         bsc_->OnProgress(0, 0, out_code, text.empty() ? (const WCHAR *)u"" : (const WCHAR *)text.c_str());
         if (bind_->is_aborted() && !aborted_ && proto_) {
@@ -4021,7 +4085,7 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
         if (stopped_ || !proto_) return;
         if (!began_) {
             began_ = true;
-            if (bsc_) bsc_->OnProgress(0, maxp, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_.c_str());
+            if (bsc_ && !obj_mode_) bsc_->OnProgress(0, maxp, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_.c_str());
             proto_->LockRequest(0);
         }
         BYTE chunk[4096];
@@ -4034,7 +4098,7 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
             if (rhr == (HRESULT)0x8000000A /* E_PENDING */ || rhr == S_FALSE || FAILED(rhr) || got == 0 || got > sizeof(chunk))
                 break;
         }
-        if (stopped_) return;
+        if (stopped_ || obj_mode_) return;
         bool is_last = (rhr == S_FALSE) || ((bscf & 0x4u) != 0);
         if (bsc_) {
             if (is_last)
@@ -4064,10 +4128,11 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
         stopped_ = true;
         result_hr_ = hr;
         bind_->set_result(hr == S_OK ? GUID{} : clsid_, (DWORD)hr);
-        if (bsc_) bsc_->OnStopBinding(hr, res.empty() ? nullptr : (const WCHAR *)res.c_str());
+        if (bsc_ && !obj_mode_) bsc_->OnStopBinding(hr, res.empty() ? nullptr : (const WCHAR *)res.c_str());
         IInternetProtocol_um *drop_proto = proto_;
         proto_ = nullptr;
         if (drop_proto) {
+            if (began_) drop_proto->UnlockRequest();
             drop_proto->Terminate(0);
             drop_proto->Release();
         }
@@ -4079,14 +4144,16 @@ class NsBindSink final : public tt::Com<NsBindSink, IInternetProtocolSink_um> {
 
 public:
     NsBindSink(IBindStatusCallback_ *bsc, SimpleBinding *bind, IInternetProtocol_um *proto,
-               const GUID &clsid, const std::u16string &url, DWORD bindf)
+               const GUID &clsid, const std::u16string &url, DWORD bindf, bool obj_mode = false)
         : bsc_(bsc), bind_(bind), proto_(proto), clsid_(clsid), url_(url), bindf_(bindf),
-          main_tid_(pthread_self())
+          main_tid_(pthread_self()), obj_mode_(obj_mode)
     {
         if (bsc_) bsc_->AddRef();
         if (bind_) bind_->AddRef();
         if (proto_) proto_->AddRef();
     }
+    const std::u16string &mime() const { return mime_; }
+    std::vector<BYTE> take_body() { return std::move(body_); }
     ~NsBindSink()
     {
         if (proto_) proto_->Release();
@@ -4309,6 +4376,150 @@ static HRESULT bind_via_protocol(const std::u16string &url_str, IBindStatusCallb
     return S_OK;
 }
 
+static IStream_um *build_stream_from_bytes(const std::vector<BYTE> &body)
+{
+    auto ga = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc");
+    auto gl = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock");
+    auto gu = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock");
+    auto gf = api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree");
+    auto csh = api<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_um **)>("ole32", "CreateStreamOnHGlobal");
+    if (!ga || !gl || !gu || !gf || !csh) return nullptr;
+    HANDLE hMem = ga(0x0002 /* GMEM_MOVEABLE */, body.empty() ? 1 : body.size());
+    if (!hMem) return nullptr;
+    if (!body.empty()) {
+        void *ptr = gl(hMem);
+        if (!ptr) { gf(hMem); return nullptr; }
+        memcpy(ptr, body.data(), body.size());
+        gu(hMem);
+    }
+    IStream_um *raw = nullptr;
+    if (FAILED(csh(hMem, TRUE, &raw)) || !raw) { gf(hMem); return nullptr; }
+    if (body.empty()) raw->SetSize(0);
+    IStream_um *stm = new (std::nothrow) UrlBindStream(raw);
+    if (!stm) { raw->Release(); return nullptr; }
+    return stm;
+}
+
+static bool clsid_from_mime(const std::u16string &mime, GUID *out)
+{
+    if (!mime.empty()) {
+        std::u16string key = u"MIME\\Database\\Content Type\\" + mime;
+        auto rgv = api<LONG (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD *, void *, DWORD *)>("advapi32", "RegGetValueW");
+        auto cfs = api<HRESULT (WINAPI *)(const WCHAR *, GUID *)>("ole32", "CLSIDFromString");
+        if (rgv && cfs) {
+            WCHAR val[64] = {};
+            DWORD cb = sizeof val;
+            if (rgv((HANDLE)(ULONG_PTR)0x80000000u /* HKCR */, (const WCHAR *)key.c_str(), (const WCHAR *)u"CLSID", 2 /* RRF_RT_REG_SZ */, nullptr, val, &cb) == 0 && val[0]) {
+                if (SUCCEEDED(cfs(val, out))) return true;
+            }
+        }
+        std::string lo = ascii_lower((const WCHAR *)mime.c_str(), mime.size());
+        if (lo == "text/html" || lo == "test/mime") { *out = CLSID_HTMLDocument_um; return true; }
+    } else {
+        *out = CLSID_HTMLDocument_um;
+        return true;
+    }
+    return false;
+}
+
+static HRESULT bind_object_via_protocol(ttcom::IMoniker *moniker, ttcom::IBindCtx *pbc, DWORD scheme,
+                                        const std::u16string &url_str, IBindStatusCallback_ *bsc,
+                                        DWORD bindf, IInternetProtocol_um *proto, const GUID &proto_clsid,
+                                        const GUID &riid, void **ppvResult)
+{
+    SimpleBinding *bind = new (std::nothrow) SimpleBinding();
+    if (!bind) {
+        if (bsc) bsc->Release();
+        proto->Release();
+        return E_OUTOFMEMORY_;
+    }
+    if (bsc) {
+        HRESULT sh = bsc->OnStartBinding(0xff, bind);
+        if (FAILED(sh) || bind->is_aborted()) {
+            HRESULT err = FAILED(sh) ? sh : (HRESULT)0x80004004;
+            bind->set_result(GUID{}, (DWORD)err);
+            bsc->OnStopBinding(err, nullptr);
+            bind->Release();
+            bsc->Release();
+            proto->Release();
+            return err;
+        }
+    }
+    auto *sink = new (std::nothrow) NsBindSink(bsc, bind, proto, proto_clsid, url_str, bindf, true);
+    if (!sink) {
+        if (bsc) { bsc->OnStopBinding(E_OUTOFMEMORY_, nullptr); bsc->Release(); }
+        bind->Release();
+        proto->Release();
+        return E_OUTOFMEMORY_;
+    }
+
+    HRESULT shr = proto->Start((const WCHAR *)url_str.c_str(), sink, sink->bind_info(), 0, 0);
+    if (FAILED(shr) && shr != (HRESULT)0x8000000A /* E_PENDING */) {
+        if (!sink->is_done()) sink->force_stop(shr);
+    } else {
+        while (!sink->is_done()) {
+            if (!sink->pump_once(5000)) {
+                sink->force_stop(INET_E_DOWNLOAD_FAILURE_);
+                break;
+            }
+        }
+    }
+
+    HRESULT hr = sink->result_hr();
+    std::u16string mime = sink->mime();
+    std::vector<BYTE> body = sink->take_body();
+    sink->Release();
+    proto->Release();
+
+    tt::IUnknown *obj = nullptr;
+    if (SUCCEEDED(hr)) {
+        GUID clsid = {};
+        if (!clsid_from_mime(mime, &clsid)) {
+            hr = (HRESULT)0x80040154 /* REGDB_E_CLASSNOTREG */;
+        } else {
+            auto cci = api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
+            IPersistMoniker_um *pm = nullptr;
+            hr = cci ? cci(&clsid, nullptr, 5 /* CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER */, &IID_IPersistMoniker_um, (void **)&pm)
+                     : (HRESULT)0x80040154;
+            if (SUCCEEDED(hr) && pm) {
+                bind->set_cached_body(std::move(body));
+                char16_t cb_key[] = u"CBinding Context";
+                pbc->RegisterObjectParam((WCHAR *)cb_key, bind);
+                BOOL fully_avail = (scheme != URL_SCHEME_HTTP_ && scheme != URL_SCHEME_HTTPS_) ? TRUE : FALSE;
+                hr = pm->Load(fully_avail, moniker, pbc, 0x12 /* STGM_READWRITE | STGM_SHARE_EXCLUSIVE */);
+                pbc->RevokeObjectParam((WCHAR *)cb_key);
+                if (SUCCEEDED(hr)) {
+                    hr = pm->QueryInterface(riid, (void **)&obj);
+                }
+                pm->Release();
+            }
+        }
+    }
+
+    HRESULT ret_hr = hr;
+    if (SUCCEEDED(hr) && obj) {
+        if (bindf & 1u /* BINDF_ASYNCHRONOUS */) {
+            if (bsc) {
+                bsc->OnObjectAvailable(&riid, obj);
+                bsc->OnStopBinding(S_OK, nullptr);
+            }
+            obj->Release();
+            *ppvResult = nullptr;
+            ret_hr = (HRESULT)0x000401E8 /* MK_S_ASYNCHRONOUS */;
+        } else {
+            *ppvResult = obj;
+            if (bsc) bsc->OnStopBinding(S_OK, nullptr);
+            ret_hr = S_OK;
+        }
+    } else {
+        if (obj) obj->Release();
+        if (bsc) bsc->OnStopBinding(hr, nullptr);
+    }
+    bind->Release();
+    if (bsc) bsc->Release();
+    return ret_hr;
+}
+
 static HRESULT bind_via_namespace(IBindStatusCallback_ *bsc, DWORD bindf, bool have_bindinfo,
                                   const std::u16string &url_str,
                                   tt::IUnknown *ns_cf_unk, const GUID &ns_clsid, void **ppvObj)
@@ -4457,6 +4668,8 @@ public:
         u->GetScheme(&scheme);
         std::u16string url_str;
         if (!iuri_get_str(u, Uri_PROPERTY_ABSOLUTE_URI_, url_str)) iuri_get_str(u, Uri_PROPERTY_DISPLAY_URI_, url_str);
+        std::u16string scheme_u16;
+        iuri_get_str(u, Uri_PROPERTY_SCHEME_NAME_, scheme_u16);
         u->Release();
 
         IBindStatusCallback_ *bsc = get_bsc_from_bc(pbc);
@@ -4466,6 +4679,37 @@ public:
             bi.cbSize = sizeof(bi);
             bsc->GetBindInfo(&pre_bindf, &bi);
             tt_ReleaseBindInfo(&bi);
+
+            IInternetProtocol_um *custom_proto = nullptr;
+            if (FAILED(bsc->QueryInterface(IID_IInternetProtocol_um, (void **)&custom_proto)))
+                custom_proto = nullptr;
+            if (!custom_proto) {
+                IServiceProvider_um *sp = nullptr;
+                if (SUCCEEDED(bsc->QueryInterface(IID_IServiceProvider_um, (void **)&sp)) && sp) {
+                    if (FAILED(sp->QueryService(&IID_IInternetProtocol_um, &IID_IInternetProtocol_um, (void **)&custom_proto)))
+                        custom_proto = nullptr;
+                    sp->Release();
+                }
+            }
+            if (custom_proto) {
+                return bind_object_via_protocol(this, pbc, scheme, url_str, bsc, pre_bindf, custom_proto, GUID{}, riid, ppvResult);
+            }
+        }
+
+        if (!scheme_u16.empty()) {
+            std::string scheme_lo = ascii_lower((const WCHAR *)scheme_u16.c_str(), scheme_u16.size());
+            tt::IUnknown *ns_cf = nullptr;
+            GUID ns_clsid = {};
+            if (g_session.find_namespace(scheme_lo, &ns_cf, &ns_clsid)) {
+                auto *cf = reinterpret_cast<IClassFactory_um *>(ns_cf);
+                IInternetProtocol_um *proto = nullptr;
+                HRESULT hr = cf->CreateInstance(nullptr, IID_IInternetProtocol_um, (void **)&proto);
+                cf->Release();
+                if (SUCCEEDED(hr) && proto)
+                    return bind_object_via_protocol(this, pbc, scheme, url_str, bsc, pre_bindf, proto, ns_clsid, riid, ppvResult);
+                if (bsc) { bsc->OnStopBinding(FAILED(hr) ? hr : E_FAIL_, nullptr); bsc->Release(); }
+                return FAILED(hr) ? hr : E_FAIL_;
+            }
         }
 
         HRESULT err = MK_E_UNAVAILABLE_;
@@ -4529,6 +4773,37 @@ public:
             bsc->GetBindInfo(&pre_bindf, &bi);
             tt_ReleaseBindInfo(&bi);
             have_bindinfo = true;
+
+            char16_t cb_key[] = u"CBinding Context";
+            tt::IUnknown *cb_unk = nullptr;
+            if (SUCCEEDED(pbc->GetObjectParam((WCHAR *)cb_key, &cb_unk)) && cb_unk) {
+                SimpleBinding *cb_bind = nullptr;
+                if (SUCCEEDED(cb_unk->QueryInterface(IID_SimpleBindingInternal_um, (void **)&cb_bind)) && cb_bind && cb_bind->has_cached_body()) {
+                    cb_unk->Release();
+                    u->Release();
+                    IStream_um *stm = build_stream_from_bytes(cb_bind->cached_body());
+                    DWORD sz = (DWORD)cb_bind->cached_body().size();
+                    bsc->OnStartBinding(0xff, cb_bind);
+                    bsc->OnProgress(0, sz, 4 /* BINDSTATUS_BEGINDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                    bsc->OnProgress(sz, sz, 6 /* BINDSTATUS_ENDDOWNLOADDATA */, (const WCHAR *)url_str.c_str());
+                    if (stm) {
+                        FORMATETC_ fe = {};
+                        fe.dwAspect = 1; fe.lindex = -1; fe.tymed = TYMED_ISTREAM_;
+                        STGMEDIUM_ stg = {};
+                        stg.tymed = TYMED_ISTREAM_;
+                        stg.h = stm;
+                        bsc->OnDataAvailable(0x5 /* BSCF_FIRSTDATANOTIFICATION | BSCF_LASTDATANOTIFICATION */, sz, &fe, &stg);
+                    }
+                    bsc->OnStopBinding(stm ? S_OK : E_OUTOFMEMORY_, nullptr);
+                    cb_bind->Release();
+                    bsc->Release();
+                    if (!stm) return E_OUTOFMEMORY_;
+                    *ppvObj = stm;
+                    return S_OK;
+                }
+                if (cb_bind) cb_bind->Release();
+                cb_unk->Release();
+            }
 
             IInternetProtocol_um *custom_proto = nullptr;
             if (FAILED(bsc->QueryInterface(IID_IInternetProtocol_um, (void **)&custom_proto)))

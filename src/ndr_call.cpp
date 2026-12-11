@@ -155,6 +155,16 @@ void ctx_param(Eng &e, Call &c, const Param &p, uint8_t *slot)
     e.align(4); e.put(wire, 20);
 }
 
+/* top-level array/string params without P_BYVALUE decay to a reference pointer on the stack */
+static bool is_ref_array_or_str(const Param &p)
+{
+    if ((p.attr & P_BYVALUE) || !p.type) return false;
+    uint8_t fc = *p.type;
+    return fc == FC_SMFARRAY || fc == FC_LGFARRAY || fc == FC_CARRAY || fc == FC_CVARRAY ||
+           fc == FC_SMVARRAY || fc == FC_LGVARRAY || fc == FC_BOGUS_ARRAY ||
+           fc == FC_C_CSTRING || fc == FC_C_WSTRING || fc == FC_CSTRING || fc == FC_WSTRING;
+}
+
 /* marshal (client [in], server [out]) or unmarshal (client [out], server [in]) one parameter; free (server) */
 void do_param(Eng &e, Call &c, Param &p)
 {
@@ -189,7 +199,7 @@ void do_param(Eng &e, Call &c, Param &p)
     }
     const uint8_t *t = p.type;
     if (*t == FC_BIND_CONTEXT) { ctx_param(e, c, p, slot); return; }
-    if (p.attr & P_SIMPLEREF) {
+    if ((p.attr & P_SIMPLEREF) || is_ref_array_or_str(p)) {
         /* a reference pointer to the type: the slot holds the pointer, the type is the referent's */
         uint8_t *ptr = *(uint8_t **)slot;
         if (e.mode == M_FREE) {
@@ -280,7 +290,7 @@ void alloc_out(Eng &e, Call &c, Param &p)
     const uint8_t *t = p.type;
     if (*t == FC_BIND_CONTEXT) { Eng u(e.m, M_UNMARSHAL); ctx_param(u, c, p, slot); if (u.err) e.fail(u.err); return; }
     size_t n;
-    if (p.attr & P_SIMPLEREF) {
+    if ((p.attr & P_SIMPLEREF) || is_ref_array_or_str(p)) {
         uint8_t fc = *t;
         if (fc == FC_CARRAY || fc == FC_CVARRAY || fc == FC_BOGUS_ARRAY || fc == FC_C_CSTRING || fc == FC_C_WSTRING) {
             /* sized by the [in] values that are in the frame now */
@@ -395,7 +405,7 @@ void snap_out(Eng &e, Call &c, const Param &p)
     const uint8_t *t = p.type;
     uint8_t *mem = *(uint8_t **)(c.frame + p.off);
     if (!mem) return;
-    if (!(p.attr & P_SIMPLEREF)) {
+    if (!(p.attr & P_SIMPLEREF) && !is_ref_array_or_str(p)) {
         if (*t != FC_RP || (t[1] & FC_SIMPLE_POINTER)) return;
         t = t + 2 + (int16_t)u16(t + 2);
     }
@@ -425,7 +435,7 @@ void clear_outs(Call &c)
         if (!ptr) continue;
         uint32_t n;
         if (p.attr & P_BASE) n = base_mem_size(p.fc);
-        else if (p.attr & P_SIMPLEREF) { if (*p.type == FC_BIND_CONTEXT) continue; n = e.memsize(p.type); }
+        else if ((p.attr & P_SIMPLEREF) || is_ref_array_or_str(p)) { if (*p.type == FC_BIND_CONTEXT) continue; n = e.memsize(p.type); }
         else if (*p.type >= FC_RP && *p.type <= FC_FP) {
             const uint8_t *t = p.type;
             const uint8_t *target = (t[1] & FC_SIMPLE_POINTER) ? t + 2 : t + 2 + (int16_t)u16(t + 2);

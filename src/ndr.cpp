@@ -299,7 +299,10 @@ void Eng::check_corr(const uint8_t *d, uint8_t *cbase, uint8_t *sbase, uint64_t 
 {
     if (err || mode != M_UNMARSHAL) return;
     uint8_t kind = d[0] & 0xF0;
-    if (kind == 0x20 || kind == 0x80) { if (checks) checks->push_back({ d, cbase, sbase, wire, sw }); return; }
+    if (kind == 0x20 || kind == 0x80 || (checks && (kind == 0x00 || kind == 0x10))) {
+        if (checks) checks->push_back({ d, cbase, sbase, wire, sw });
+        return;
+    }
     bool none, known;
     uint64_t v = eval(d, cbase, sbase, &none, &known, sw);
     if (err || none || !known) return;

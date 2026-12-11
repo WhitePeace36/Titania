@@ -1471,7 +1471,33 @@ HRESULT resolve(ITypeInfo *owner, const TYPEDESC &td, RType &r, int depth = 0, I
     case TKIND_ENUM: r.vt = VT_I4; break;
     case TKIND_INTERFACE: r.vt = (a->wTypeFlags & TYPEFLAG_FDISPATCHABLE) ? VT_DISPATCH : VT_UNKNOWN; r.iface = true; r.iid = a->guid; break;
     case TKIND_DISPATCH: r.vt = VT_DISPATCH; r.iface = true; r.iid = a->guid; break;
-    case TKIND_COCLASS: r.vt = VT_UNKNOWN; r.iface = true; break;
+    case TKIND_COCLASS: {
+        r.vt = VT_UNKNOWN; r.iface = true;
+        HREFTYPE def_hr = 0, first_hr = 0;
+        bool has_def = false, has_first = false;
+        for (UINT i = 0; i < a->cImplTypes; i++) {
+            INT fl = 0;
+            if (ref->GetImplTypeFlags(i, &fl) < 0) continue;
+            if (fl & 2 /* IMPLTYPEFLAG_FSOURCE */) continue;
+            HREFTYPE ih = 0;
+            if (ref->GetRefTypeOfImplType(i, &ih) < 0) continue;
+            if (!has_first) { first_hr = ih; has_first = true; }
+            if (fl & 1 /* IMPLTYPEFLAG_FDEFAULT */) { def_hr = ih; has_def = true; break; }
+        }
+        if (has_def || has_first) {
+            ITypeInfo *iti = nullptr;
+            if (ref->GetRefTypeInfo(has_def ? def_hr : first_hr, &iti) >= 0 && iti) {
+                TYPEATTR *ia = nullptr;
+                if (iti->GetTypeAttr(&ia) >= 0 && ia) {
+                    r.iid = ia->guid;
+                    r.vt = (ia->typekind == TKIND_DISPATCH || (ia->wTypeFlags & TYPEFLAG_FDISPATCHABLE)) ? VT_DISPATCH : VT_UNKNOWN;
+                    iti->ReleaseTypeAttr(ia);
+                }
+                iti->Release();
+            }
+        }
+        break;
+    }
     case TKIND_RECORD: case TKIND_UNION:
         r.vt = VT_RECORD;
         if (rec && a->typekind == TKIND_RECORD && !*rec) { ref->AddRef(); *rec = ref; }   /* the record's type, for IRecordInfo */
@@ -2141,20 +2167,109 @@ static HRESULT typelib_path(const GUID *g, WORD ma, WORD mi, LCID lcid, const ch
     fn<close_t>("advapi32", "RegCloseKey")(hk);
     return hr;
 }
+struct ActCtxKeyedDataAsmMeta_ {
+    void *lpInformation;
+    void *lpSectionBase;
+    ULONG ulSectionLength;
+    void *lpSectionGlobalDataBase;
+    ULONG ulSectionGlobalDataLength;
+};
+struct ActCtxKeyedData_ {
+    ULONG cbSize, ulDataFormatVersion;
+    void *lpData; ULONG ulLength;
+    void *lpSectionGlobalData; ULONG ulSectionGlobalDataLength;
+    void *lpSectionBase; ULONG ulSectionTotalLength;
+    HANDLE hActCtx;
+    ULONG ulAssemblyRosterIndex;
+    ULONG ulFlags;
+    ActCtxKeyedDataAsmMeta_ AssemblyMetadata;
+};
+struct ActCtxTlibRedirect_ {
+    ULONG size;
+    DWORD res;
+    ULONG name_len;
+    ULONG name_offset;
+    WORD langid;
+    WORD flags;
+    ULONG help_len;
+    ULONG help_offset;
+    WORD major_version;
+    WORD minor_version;
+};
+static_assert(sizeof(ActCtxKeyedData_) == (TT_64 ? 112 : 64), "ACTCTX_SECTION_KEYED_DATA ABI");
+static_assert(sizeof(ActCtxTlibRedirect_) == 32, "tlibredirect_data ABI");
+
+/* S_OK: found in active SxS manifest; S_FALSE: not in ActCtx; negative: version/path failure */
+static HRESULT typelib_path_actctx(const GUID *g, WORD ma, WORD mi, BSTR *p)
+{
+    typedef BOOL (WINAPI *find_guid_t)(DWORD, const void *, ULONG, const void *, void *);
+    auto find_guid = fn<find_guid_t>("kernel32", "FindActCtxSectionGuid");
+    if (!find_guid) return S_FALSE;
+    ActCtxKeyedData_ kd = {};
+    kd.cbSize = sizeof kd;
+    if (!find_guid(0, nullptr, 6 /* ACTIVATION_CONTEXT_SECTION_COM_TYPE_LIBRARY_REDIRECTION */, g, &kd))
+        return S_FALSE;
+    if (!kd.lpData || kd.ulLength < sizeof(ActCtxTlibRedirect_) || !kd.lpSectionBase)
+        return TYPE_E_LIBNOTREGISTERED;
+    ActCtxTlibRedirect_ rec = {};
+    memcpy(&rec, kd.lpData, sizeof rec);
+    bool any_ver = (ma == 0xFFFF && mi == 0xFFFF);
+    if (!any_ver && (rec.major_version != ma || rec.minor_version < mi))
+        return TYPE_E_LIBNOTREGISTERED;
+    if (!rec.name_len || (rec.name_len & 1u) ||
+        (uint64_t)rec.name_offset + rec.name_len > kd.ulSectionTotalLength)
+        return TYPE_E_LIBNOTREGISTERED;
+    size_t wlen = rec.name_len / sizeof(WCHAR);
+    std::u16string name(wlen, 0);
+    memcpy(name.data(), (const BYTE *)kd.lpSectionBase + rec.name_offset, rec.name_len);
+    WCHAR full[1024] = {};
+    typedef DWORD (WINAPI *search_t)(const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **);
+    auto sp = fn<search_t>("kernel32", "SearchPathW");
+    const WCHAR *use = (const WCHAR *)name.c_str();
+    if (sp) {
+        DWORD n = sp(nullptr, use, nullptr, 1024, full, nullptr);
+        if (n > 0 && n < 1024) use = full;
+    }
+    *p = tt_SysAllocString(use);
+    return *p ? S_OK : E_OUTOFMEMORY;
+}
 static WINAPI HRESULT tt_QueryPathOfRegTypeLib(const GUID *g, WORD ma, WORD mi, LCID l, BSTR *p)
 {
     if (!g || !p) return E_INVALIDARG;
+    if (!tt_mem_readable(g, sizeof *g) || !tt_mem_writable(p, sizeof *p)) return E_POINTER;
     *p = NULL;
+    HRESULT ahr = typelib_path_actctx(g, ma, mi, p);
+    if (ahr != S_FALSE) return ahr;
     HRESULT hr = typelib_path(g, ma, mi, l, TT_64 ? "win64" : "win32", p);
     return hr == TYPE_E_LIBNOTREGISTERED ? typelib_path(g, ma, mi, l, TT_64 ? "win32" : "win64", p) : hr;
 }
 static HRESULT load_reg_typelib(const GUID &g, WORD ma, WORD mi, LCID lcid, ITypeLib **out)
 {
     BSTR path = nullptr;
-    HRESULT hr = tt_QueryPathOfRegTypeLib(&g, ma, mi, lcid, &path);
+    bool from_actctx = false;
+    HRESULT hr = typelib_path_actctx(&g, ma, mi, &path);
+    if (hr == S_OK) {
+        from_actctx = true;
+    } else if (hr == S_FALSE) {
+        hr = typelib_path(&g, ma, mi, lcid, TT_64 ? "win64" : "win32", &path);
+        if (hr == TYPE_E_LIBNOTREGISTERED)
+            hr = typelib_path(&g, ma, mi, lcid, TT_64 ? "win32" : "win64", &path);
+    }
     if (hr < 0) return hr;
     hr = tt_load_typelib(path, REGKIND_NONE, out);
     tt_SysFreeString(path);
+    if (from_actctx && hr >= 0 && *out && !(ma == 0xFFFF && mi == 0xFFFF)) {
+        TLIBATTR *la = nullptr;
+        if ((*out)->GetLibAttr(&la) >= 0 && la) {
+            bool match = (la->wMajorVerNum == ma && la->wMinorVerNum >= mi);
+            (*out)->ReleaseTLibAttr(la);
+            if (!match) {
+                (*out)->Release();
+                *out = nullptr;
+                return TYPE_E_LIBNOTREGISTERED;
+            }
+        }
+    }
     return hr;
 }
 

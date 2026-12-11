@@ -1079,7 +1079,7 @@ const Type *tlb_type(Tlb &t, int32_t td, bool byptr, int depth, bool is_param)
         if (!sub) return nullptr;
         /* IFoo* (VT_PTR to a user-defined interface) is the interface pointer itself */
         if (inner >= 0 && tlb_vt(t, inner) == VT_USERDEFINED && sub->kind == K_IFACE) return sub;
-        return ptr_to(sub, true);
+        return ptr_to(sub, !is_param);
     }
     }
     return nullptr;

@@ -1037,6 +1037,16 @@ static WINAPI BOOL tt_WinHttpSendRequest(void *r, const WCHAR *hd, DWORD hlen, v
         }
         /* as async: SENDING_REQUEST once connected (pinning may close the handle), REQUEST_SENT after the send */
         if (!tt_http_wait_sent(h->req, 0)) { tt_set_last_error(map_err(tt_http_get_err(h->req))); return FALSE; }
+        if (h->parent && !h->parent->host.empty()) {
+            tt::U16 wh(h->parent->host.c_str());
+            DWORD wlen = (DWORD)(tt_wcslen(wh.c_str()) + 1);
+            notify(h.get(), 0x2 /* NAME_RESOLVED */, (void *)wh.c_str(), wlen);
+            if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_WINHTTP(17) /* OPERATION_CANCELLED */); return FALSE; }
+            notify(h.get(), 0x4 /* CONNECTING_TO_SERVER */, (void *)wh.c_str(), wlen);
+            if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_WINHTTP(17) /* OPERATION_CANCELLED */); return FALSE; }
+            notify(h.get(), 0x8 /* CONNECTED_TO_SERVER */, (void *)wh.c_str(), wlen);
+            if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_WINHTTP(17) /* OPERATION_CANCELLED */); return FALSE; }
+        }
         notify(h.get(), 0x10 /* SENDING_REQUEST */, nullptr, 0);
         if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_WINHTTP(17) /* OPERATION_CANCELLED */); return FALSE; }
         tt_http_send_go(h->req);
@@ -1057,6 +1067,16 @@ static WINAPI BOOL tt_WinHttpSendRequest(void *r, const WCHAR *hd, DWORD hlen, v
          * sent (hold_send): the callback may check the server certificate (SERVER_CERT_CONTEXT, pinning) and close
          * the handle, whose cancel then aborts the transfer */
         if (!tt_http_wait_sent(hp->req, 0)) { fail_async(hp, 5 /* API_SEND_REQUEST */, map_err(tt_http_get_err(hp->req))); return; }
+        if (hp->parent && !hp->parent->host.empty()) {
+            tt::U16 wh(hp->parent->host.c_str());
+            DWORD wlen = (DWORD)(tt_wcslen(wh.c_str()) + 1);
+            notify(hp, 0x2 /* NAME_RESOLVED */, (void *)wh.c_str(), wlen);
+            if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) return;
+            notify(hp, 0x4 /* CONNECTING_TO_SERVER */, (void *)wh.c_str(), wlen);
+            if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) return;
+            notify(hp, 0x8 /* CONNECTED_TO_SERVER */, (void *)wh.c_str(), wlen);
+            if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) return;
+        }
         notify(hp, 0x10 /* SENDING_REQUEST */, nullptr, 0);
         if (__atomic_load_n(&hp->closed, __ATOMIC_ACQUIRE)) return;
         tt_http_send_go(hp->req);

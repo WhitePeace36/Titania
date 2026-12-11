@@ -248,6 +248,7 @@ struct inet {
     struct { DWORD lo = 0, hi = 0; } autoconfig_last_detect_time;
     std::string host, user, pass; WORD port = 0; DWORD service = 3; /* connect */
     std::string verb, url; bool secure = false;                     /* request */
+    std::atomic<bool> send_ex_failed{false};
     std::vector<std::pair<std::string, std::string>> headers;
     tt_http_req *req = nullptr;
     tt_http_worker *worker = nullptr;
@@ -419,7 +420,7 @@ void created(inet *h)
 {
     if (!h->async) return;
     async_result r{ (DWORD_PTR)h->self, 0 };
-    notify(h, 60 /* INTERNET_STATUS_HANDLE_CREATED */, &r, sizeof r);
+    notify(h, 60 /* INTERNET_STATUS_HANDLE_CREATED */, &r, (DWORD)sizeof(void *));
 }
 inet *session_of(inet *h) { while (h && h->kind != K_SESSION) h = h->parent; return h; }
 
@@ -980,11 +981,35 @@ template <class C> static BOOL send_ex(void *r, inet_buffers<C> *in)
     DWORD total = in ? in->dwBufferTotal : 0, first = in && in->lpvBuffer ? in->dwBufferLength : 0;
     if (total < first) total = first;
     if (!start(h.get(), hd, in ? in->lpvBuffer : nullptr, first, total)) return FALSE;
+    h->send_ex_failed.store(false, std::memory_order_release);
     inet *hp = h.get();
-    return run(hp, [hp] { notify(hp, 30, nullptr, 0); return (DWORD)0; });
+    return run(hp, [hp] {
+        if (hp->parent && !hp->parent->host.empty()) {
+            std::string host = hp->parent->host;
+            notify(hp, 10 /* RESOLVING_NAME */, (void *)host.c_str(), (DWORD)(host.size() + 1));
+        }
+        if (!tt_http_wait_sent(hp->req, 0)) {
+            hp->send_ex_failed.store(true, std::memory_order_release);
+            return map_err(tt_http_get_err(hp->req));
+        }
+        notify(hp, 20 /* CONNECTING_TO_SERVER */, nullptr, 0);
+        notify(hp, 21 /* CONNECTED_TO_SERVER */, nullptr, 0);
+        notify(hp, 30 /* SENDING_REQUEST */, nullptr, 0);
+        DWORD n = (DWORD)tt_http_up_sent(hp->req);
+        notify(hp, 31 /* REQUEST_SENT */, &n, sizeof n);
+        return (DWORD)0;
+    });
 }
-static WINAPI BOOL tt_HttpSendRequestExW(HANDLE r, inet_buffers<WCHAR> *in, void *out, DWORD f, DWORD_PTR c) { (void)out; (void)f; (void)c; return send_ex(r, in); }
-static WINAPI BOOL tt_HttpSendRequestExA(HANDLE r, inet_buffers<char> *in, void *out, DWORD f, DWORD_PTR c) { (void)out; (void)f; (void)c; return send_ex(r, in); }
+static WINAPI BOOL tt_HttpSendRequestExW(HANDLE r, inet_buffers<WCHAR> *in, void *out, DWORD f, DWORD_PTR c)
+{
+    if (out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    (void)f; (void)c; return send_ex(r, in);
+}
+static WINAPI BOOL tt_HttpSendRequestExA(HANDLE r, inet_buffers<char> *in, void *out, DWORD f, DWORD_PTR c)
+{
+    if (out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    (void)f; (void)c; return send_ex(r, in);
+}
 static WINAPI BOOL tt_InternetWriteFile(HANDLE r, const void *buf, DWORD n, DWORD *written)
 {
     if (!written || !tt_mem_writable(written, sizeof *written)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1023,10 +1048,26 @@ static BOOL end_request(void *r)
     if (!h) return FALSE;
     if (!h->req || !h->req->started) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE); return FALSE; }
     inet *hp = h.get();
-    return run(hp, [hp] { return finish_send(hp); });
+    return run(hp, [hp] {
+        if (hp->send_ex_failed.load(std::memory_order_acquire)) return (DWORD)ERR(17) /* ERROR_INTERNET_OPERATION_CANCELLED */;
+        if (!tt_http_wait_sent(hp->req, hp->req->upload_total)) return map_err(tt_http_get_err(hp->req));
+        notify(hp, 40 /* RECEIVING_RESPONSE */, nullptr, 0);
+        if (!tt_http_wait_headers(hp->req)) return map_err(tt_http_get_err(hp->req));
+        DWORD n = (DWORD)tt_http_raw_size(hp->req);
+        notify(hp, 41 /* RESPONSE_RECEIVED */, &n, sizeof n);
+        return (DWORD)0;
+    });
 }
-static WINAPI BOOL tt_HttpEndRequestW(HANDLE r, void *out, DWORD f, DWORD_PTR c) { (void)out; (void)f; (void)c; return end_request(r); }
-static WINAPI BOOL tt_HttpEndRequestA(HANDLE r, void *out, DWORD f, DWORD_PTR c) { (void)out; (void)f; (void)c; return end_request(r); }
+static WINAPI BOOL tt_HttpEndRequestW(HANDLE r, void *out, DWORD f, DWORD_PTR c)
+{
+    if (out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    (void)f; (void)c; return end_request(r);
+}
+static WINAPI BOOL tt_HttpEndRequestA(HANDLE r, void *out, DWORD f, DWORD_PTR c)
+{
+    if (out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    (void)f; (void)c; return end_request(r);
+}
 
 /* ---- reading ---- */
 static bool ready(inet *h) { if (!h->req || !h->req->started) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_STATE); return false; } return true; }
