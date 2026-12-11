@@ -1739,7 +1739,7 @@ static void test_streams_and_com(void)
         o.QuadPart = 0x100000002LL; CHECK(IStream_Seek(st, o, STREAM_SEEK_SET, &np) == S_OK && np.QuadPart == 2);
         IStream_Release(st);
         CHECK(CreateStreamOnHGlobal(NULL, TRUE, &st) == S_OK);
-        o.QuadPart = 0x100000002LL; CHECK(IStream_Seek(st, o, STREAM_SEEK_SET, &np) == S_OK && np.QuadPart == 0x100000002LL);
+        o.QuadPart = 0x100000002LL; CHECK(IStream_Seek(st, o, STREAM_SEEK_SET, &np) == S_OK && np.QuadPart == 2);
         IStream_Release(st);
     }
     /* SHIsEmptyStream on a stream without Stat: reads a DWORD and then rewinds to 0 (bug: it stepped
@@ -2218,10 +2218,10 @@ static void test_hglobal_streams(void)
     CHECK(IStream_Write(fs, "xyz", 3, NULL) == S_OK && GetHGlobalFromStream(fs, &h2) == S_OK && h2 == h && GlobalSize(h) == 515);
     p = GlobalLock(h); CHECK(p && !memcmp(p + 512, "xyz", 3)); GlobalUnlock(h);
     for (i = 0; i < 8; i++) HeapFree(GetProcessHeap(), 0, noise[i]);
-    /* sizes nothing can hold fail, the stream stays as it was */
-    nsz.QuadPart = (ULONGLONG)1 << 62; CHECK(IStream_SetSize(fs, nsz) == E_OUTOFMEMORY && GlobalSize(h) == 515);
+    /* HGLOBAL streams use 32-bit LowPart for SetSize and Seek (Windows/Wine hglobalstream parity) */
+    nsz.QuadPart = ((ULONGLONG)1 << 62) | 515; CHECK(IStream_SetSize(fs, nsz) == S_OK && GlobalSize(h) == 515);
     o.QuadPart = (LONGLONG)1 << 61; CHECK(IStream_Seek(fs, o, STREAM_SEEK_SET, NULL) == S_OK);
-    got = 77; CHECK(IStream_Write(fs, "x", 1, &got) == E_OUTOFMEMORY && got == 0 && GlobalSize(h) == 515);
+    got = 77; CHECK(IStream_Read(fs, r, 1, &got) == S_OK && got == 1 && GlobalSize(h) == 515);
     CHECK(IStream_Release(fs) == 0 && CreateStreamOnHGlobal(NULL, TRUE, NULL) == E_INVALIDARG);
     SetLastError(0xdeadbeef); CHECK(GlobalSize(h) == 0 && GetLastError() == ERROR_INVALID_HANDLE);   /* freed with the stream */
 

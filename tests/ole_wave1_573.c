@@ -359,7 +359,7 @@ static void test_create_ex(void)
     CHECK_HR(pOleCreateEx(&nobody, &IID_IOleObject, 0x80000000u, OLERENDER_NONE, 0, NULL, NULL, NULL, NULL, NULL, stg, &obj), E_INVALIDARG, "OleCreateEx: unknown flag");
     /* a registered class */
     DWORD reg = 0;
-    CHECK_HR(CoRegisterClassObject(&CLSID_Wave573, (IUnknown *)&g_cf, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &reg), S_OK, "CoRegisterClassObject");
+    CHECK_HR(CoRegisterClassObject(&CLSID_Wave573, (IUnknown *)&g_cf, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE, &reg), S_OK, "CoRegisterClassObject");
     obj = NULL;
     CHECK_HR(pOleCreateEx(&CLSID_Wave573, &IID_IOleObject, 0, OLERENDER_NONE, 0, NULL, NULL, NULL, NULL, NULL, stg, &obj), S_OK, "OleCreateEx: no formats");
     if (obj) { CHECK(cache_count(obj, CF_DIB) == 0, "OleCreateEx: nothing cached without formats"); IUnknown_Release((IUnknown *)obj); }
@@ -477,7 +477,7 @@ static void test_handler_advise(void)
     live_sink_vtbl[3] = (void *)sink_changed;
     Obj sink = { live_sink_vtbl, 1, &IID_IAdviseSink, NULL, 0 };
 
-    CHECK_HR(CoRegisterClassObject(&CLSID_Srv573, (IUnknown *)&g_srvcf, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &reg), S_OK, "handler advise: CoRegisterClassObject");
+    CHECK_HR(CoRegisterClassObject(&CLSID_Srv573, (IUnknown *)&g_srvcf, CLSCTX_LOCAL_SERVER, REGCLS_MULTIPLEUSE, &reg), S_OK, "handler advise: CoRegisterClassObject");
     CHECK_HR(OleCreateDefaultHandler(&CLSID_Srv573, NULL, &IID_IDataObject, (void **)&h), S_OK, "handler advise: OleCreateDefaultHandler");
     if (!h) { if (reg) CoRevokeClassObject(reg); return; }
     IDataObject_QueryInterface(h, &IID_IOleObject, (void **)&oo);

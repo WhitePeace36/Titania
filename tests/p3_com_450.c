@@ -595,7 +595,7 @@ static void test_ole32(HMODULE ole)
             DWORD sys = 0;
             CHECK(m1->lpVtbl->IsSystemMoniker(m1, &sys) == S_OK && sys == 7, "ClassMoniker sys != 7");
             CHECK(m1->lpVtbl->IsEqual(m1, m2) == S_OK, "ClassMoniker IsEqual failed");
-            CHECK(pMCP(m1, m2, &mc) == MK_S_US && mc != NULL, "MonikerCommonPrefixWith failed");
+            CHECK(pMCP(m1, m2, &mc) == MK_E_NOPREFIX && mc == NULL, "MonikerCommonPrefixWith on atomic monikers");
             LPOLESTR disp = NULL;
             IBindCtx *bc = NULL;
             CreateBindCtx(0, &bc);

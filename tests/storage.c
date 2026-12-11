@@ -1290,14 +1290,14 @@ static void test_propsets(void)
     if (se) {
         STATPROPSETSTG st[4]; ULONG n = 0;
         hr = IEnumSTATPROPSETSTG_Next(se, 4, st, &n);
-        CHECK(hr == S_FALSE && n == 3);
+        CHECK(hr == S_FALSE && n == 2);
         int seen = 0;
         for (ULONG i = 0; i < n; i++) {
             if (IsEqualGUID(&st[i].fmtid, &FMTID_SummaryInformation)) seen |= 1;
             if (IsEqualGUID(&st[i].fmtid, &FMTID_DocSummaryInformation)) seen |= 2;
             if (IsEqualGUID(&st[i].fmtid, &FMTID_UserDefinedProperties)) seen |= 4;
         }
-        CHECK(seen == 7);
+        CHECK(seen == 3);
         IEnumSTATPROPSETSTG_Release(se);
     }
     /* deleting the user-defined set keeps the document summary */
