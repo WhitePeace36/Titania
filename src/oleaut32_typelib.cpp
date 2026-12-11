@@ -1899,9 +1899,8 @@ static bool per_user_registration;
 
 HRESULT tt_load_typelib(const WCHAR *file, DWORD regkind, ITypeLib **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!file || !out || regkind > REGKIND_NONE) return E_INVALIDARG;
     *out = nullptr;
-    if (!file || regkind > REGKIND_NONE) return E_INVALIDARG;
     size_t n = tt_wcslen(file);
     if (!n || n >= 1024) return TYPE_E_CANTLOADLIBRARY;
     WCHAR name[1024], full[1024];
@@ -1939,6 +1938,7 @@ HRESULT tt_load_typelib(const WCHAR *file, DWORD regkind, ITypeLib **out)
             TT_TRACE("oleaut32: %s is no type library Titania can read\n", tt::U8(full).c_str());
         }
         if (hr < 0) { delete tl; return hr; }
+        tl->L.flags |= 0x8 /* LIBFLAG_FHASDISKIMAGE */;
         tl->finish();
         tl->key = key;
         tt::ScopedLock l(cache_lock);

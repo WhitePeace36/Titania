@@ -341,7 +341,7 @@ enum : DWORD {
     DDSCAPS_VISIBLE = 0x8000, DDSCAPS_WRITEONLY = 0x10000, DDSCAPS_ZBUFFER = 0x20000, DDSCAPS_OWNDC = 0x40000,
     DDSCAPS_MIPMAP = 0x400000, DDSCAPS_LOCALVIDMEM = 0x10000000, DDSCAPS_NONLOCALVIDMEM = 0x20000000,
     DDSCAPS2_TEXTUREMANAGE = 0x10, DDSCAPS2_CUBEMAP = 0x200, DDSCAPS2_MIPMAPSUBLEVEL = 0x10000, DDSCAPS2_D3DTEXTUREMANAGE = 0x20000,
-    DDPF_ALPHAPIXELS = 0x1, DDPF_ALPHA = 0x2, DDPF_FOURCC = 0x4, DDPF_PALETTEINDEXED8 = 0x20, DDPF_RGB = 0x40, DDPF_ZBUFFER = 0x400,
+    DDPF_ALPHAPIXELS = 0x1, DDPF_ALPHA = 0x2, DDPF_FOURCC = 0x4, DDPF_PALETTEINDEXED4 = 0x8, DDPF_PALETTEINDEXED8 = 0x20, DDPF_RGB = 0x40, DDPF_ZBUFFER = 0x400,
     DDPF_LUMINANCE = 0x20000, DDPF_BUMPLUMINANCE = 0x40000, DDPF_BUMPDUDV = 0x80000,
     DDBLT_ASYNC = 0x200, DDBLT_COLORFILL = 0x400, DDBLT_DDFX = 0x800, DDBLT_KEYDEST = 0x2000, DDBLT_KEYDESTOVERRIDE = 0x4000,
     DDBLT_KEYSRC = 0x8000, DDBLT_KEYSRCOVERRIDE = 0x10000, DDBLT_ROP = 0x20000, DDBLT_WAIT = 0x1000000, DDBLT_DEPTHFILL = 0x2000000,
@@ -480,7 +480,7 @@ RECT rect_or(const RECT &a, const RECT &b)
 
 /* ------------------------------------------------------------------ pixel formats */
 
-enum Kind { K_PAL8, K_RGB, K_RAW /* opaque per-pixel data: luminance, bump, z, YUV */, K_BLOCK /* DXTn */ };
+enum Kind { K_PAL4, K_PAL8, K_RGB, K_RAW /* opaque per-pixel data: luminance, bump, z, YUV */, K_BLOCK /* DXTn */ };
 struct Fmt {
     Kind kind;
     int bpp;                 /* bits per pixel (K_BLOCK: per 4x4 block / 16) */
@@ -519,8 +519,10 @@ bool fmt_from_pf(const DDPIXELFORMAT &p, Fmt *f)
         }
     }
     DWORD bpp = p.dwRGBBitCount;
-    if (bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return false;
+    if (bpp != 4 && bpp != 8 && bpp != 16 && bpp != 24 && bpp != 32) return false;
     f->bpp = (int)bpp;
+    if (p.dwFlags & DDPF_PALETTEINDEXED4) { if (bpp != 4) return false; f->kind = K_PAL4; f->dib = true; return true; }
+    if (bpp == 4) return false;
     if (p.dwFlags & DDPF_ZBUFFER) {   /* depth (+ stencil): 16, 24 or 32 bits, the depth mask inside them (0: all) */
         if (bpp == 8 || (bpp < 32 && (p.dwGBitMask /* dwZBitMask */ >> bpp))) return false;
         if (bpp == 24) f->bpp = 32;   /* X8D24: 4 bytes per pixel as on Windows (the format still says 24 bits) */
@@ -552,6 +554,12 @@ LONG fmt_pitch(const Fmt &f, DWORD w)
 }
 DWORD fmt_rows(const Fmt &f, DWORD h) { return f.kind == K_BLOCK ? (h + 3) / 4 : h; }
 
+inline uint32_t rd_pal4(const uint8_t *row, LONG x) { return (row[(size_t)x >> 1] >> ((x & 1) ? 0 : 4)) & 0xFu; }
+inline void wr_pal4(uint8_t *row, LONG x, uint32_t v)
+{
+    uint8_t &b = row[(size_t)x >> 1];
+    b = (x & 1) ? (uint8_t)((b & 0xF0u) | (v & 0xFu)) : (uint8_t)((b & 0x0Fu) | ((v & 0xFu) << 4));
+}
 inline uint32_t rd_px(const uint8_t *p, int B)
 {
     switch (B) {
@@ -621,9 +629,10 @@ Storage *storage_new(const Fmt &f, DWORD w, DWORD h)
         if (f.kind == K_RGB && (f.bpp == 16 || f.bpp == 32)) {
             bi.h.biCompression = 3 /* BI_BITFIELDS */;
             bi.colors[0] = f.masks[0]; bi.colors[1] = f.masks[1]; bi.colors[2] = f.masks[2];
-        } else if (f.kind == K_PAL8) {
-            bi.h.clrUsed = 256;
-            for (int i = 0; i < 256; i++) bi.colors[i] = 0;
+        } else if (f.kind == K_PAL8 || f.kind == K_PAL4) {
+            int n = f.kind == K_PAL4 ? 16 : 256;
+            bi.h.clrUsed = (DWORD)n;
+            for (int i = 0; i < n; i++) bi.colors[i] = 0;
         }
         void *bits = nullptr;
         s->bmp = w32.CreateDIBSection(nullptr, &bi, 0, &bits, nullptr, 0);
@@ -898,7 +907,7 @@ public:
     HRESULT WINAPI CreateMaterial(A, A) override { return DDERR_UNSUPPORTED; }
     HRESULT WINAPI CreateViewport(A, A) override { return DDERR_UNSUPPORTED; }
     HRESULT WINAPI FindDevice(A, A) override { return DDERR_UNSUPPORTED; }
-    HRESULT WINAPI CreateDevice(A, A, void **out) override { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return DDERR_UNSUPPORTED; }
+    HRESULT WINAPI CreateDevice(A, A, void **out) override { if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr; return E_NOINTERFACE; }
 };
 /* both share the DirectDraw object's reference count (as Windows' IDirect3D7 shares IDirectDraw7's) */
 class D3D3Iface final : public ID3D3 {
@@ -942,6 +951,8 @@ struct DirectDraw {
     LONG internal = 1;              /* + objects that point here; the application's references count as one */
     bool initialized = true;
     bool ex = false;                /* made by ddrawex's IDirectDrawFactory: answers IDirectDraw3 */
+    bool is_dd7 = false;            /* created via DirectDrawCreateEx / CLSID_DirectDraw7 */
+    int d3d_ref_ver = 0;            /* DD interface version whose refcount D3D1-3 share */
     HWND hwnd = nullptr;            /* SetCooperativeLevel's window */
     DWORD coop = 0;
     bool mode_set = false;          /* this object's SetDisplayMode set the process's mode (g_mode) */
@@ -1091,13 +1102,14 @@ bool is_primary_chain(Surface *s) { return s->dd->primary && s->root == s->dd->p
 /* 8-bit: the DIB's colour table follows the surface's palette (else the primary's) */
 void sync_palette(Surface *s, Storage *st)
 {
-    if (s->fmt.kind != K_PAL8 || !st->bmp) return;
+    if ((s->fmt.kind != K_PAL8 && s->fmt.kind != K_PAL4) || !st->bmp) return;
     Palette *p = s->pal ? s->pal : (s->root->pal ? s->root->pal : (s->dd->primary ? s->dd->primary->pal : nullptr));
     unsigned v = p ? p->version : 0;
     if (st->pal_applied == v && v) return;
+    int n = s->fmt.kind == K_PAL4 ? 16 : 256;
     DWORD t[256];
-    for (int i = 0; i < 256; i++) t[i] = p && i < p->count ? (DWORD)p->e[i].r << 16 | (DWORD)p->e[i].g << 8 | p->e[i].b : 0;
-    if (HDC dc = storage_dc(st)) { w32.SetDIBColorTable(dc, 0, 256, t); st->pal_applied = v; }
+    for (int i = 0; i < n; i++) t[i] = p && i < p->count ? (DWORD)p->e[i].r << 16 | (DWORD)p->e[i].g << 8 | p->e[i].b : 0;
+    if (HDC dc = storage_dc(st)) { w32.SetDIBColorTable(dc, 0, (UINT)n, t); st->pal_applied = v; }
 }
 /* the window the primary is shown in, and its client area in screen (= primary) coordinates */
 HWND present_window(DirectDraw *d, RECT *client)
@@ -1505,7 +1517,7 @@ HRESULT create_surface(DirectDraw *d, int ver, DDSD2 *in, void **out, void *oute
     if (caps & DDSCAPS_VIDEOMEMORY) caps |= DDSCAPS_LOCALVIDMEM;
     if (!(caps & (DDSCAPS_PRIMARYSURFACE | DDSCAPS_TEXTURE | DDSCAPS_ZBUFFER | DDSCAPS_3DDEVICE | DDSCAPS_FLIP | DDSCAPS_BACKBUFFER | DDSCAPS_FRONTBUFFER))) caps |= DDSCAPS_OFFSCREENPLAIN;
     if (primary) caps |= DDSCAPS_VISIBLE;
-    if (f.kind == K_PAL8 && primary) caps |= DDSCAPS_PALETTE;
+    if ((f.kind == K_PAL8 || f.kind == K_PAL4) && primary) caps |= DDSCAPS_PALETTE;
 
     /* mipmap levels: down to 1x1 for IDirectDraw7, until the smaller side is 1 for older interfaces; at most as many
      * as halving the larger side to 1 gives */
@@ -1580,7 +1592,7 @@ inline bool key_hit(const Key &k, uint32_t v) { return v >= k.lo && v <= k.hi; }
 /* a pixel of src as XRGB (for blits between formats) */
 inline uint32_t to_xrgb(const Fmt &f, const PALETTEENTRY *pal, uint32_t v)
 {
-    if (f.kind == K_PAL8) { const PALETTEENTRY &e = pal[v & 0xFF]; return (uint32_t)e.r << 16 | (uint32_t)e.g << 8 | e.b; }
+    if (f.kind == K_PAL8 || f.kind == K_PAL4) { const PALETTEENTRY &e = pal[v & (f.kind == K_PAL4 ? 0xFu : 0xFFu)]; return (uint32_t)e.r << 16 | (uint32_t)e.g << 8 | e.b; }
     return chan_get(v, f.masks[0]) << 16 | chan_get(v, f.masks[1]) << 8 | chan_get(v, f.masks[2]) | (f.masks[3] ? chan_get(v, f.masks[3]) << 24 : 0xFF000000u);
 }
 inline uint32_t from_xrgb(const Fmt &f, uint32_t c)
@@ -1616,7 +1628,8 @@ void blit(Surface *dst, const RECT &dr, Surface *src, const RECT &sr, const RECT
         col[(size_t)(x - clip.left)] = sr.left + (LONG)((i * 2 + 1) * sw / (2 * dw));
     }
     LONG spitch = src->st->pitch;
-    const bool plain = !convert && !sk.on && !dk.on && !mirror_x && sw == dw;
+    const bool pal4_s = src->fmt.kind == K_PAL4, pal4_d = dst->fmt.kind == K_PAL4;
+    const bool plain = !convert && !sk.on && !dk.on && !mirror_x && sw == dw && !pal4_s && !pal4_d;
     for (LONG y = clip.top; y < clip.bottom; y++) {
         int64_t j = (int64_t)y - dr.top;
         if (mirror_y) j = dh - 1 - j;
@@ -1625,18 +1638,33 @@ void blit(Surface *dst, const RECT &dr, Surface *src, const RECT &sr, const RECT
         uint8_t *drow = dst->st->bits + (ptrdiff_t)y * dst->st->pitch;
         if (plain) { memcpy(drow + (size_t)clip.left * dB, srow + (size_t)col[0] * sB, (size_t)(clip.right - clip.left) * dB); continue; }
         for (LONG x = clip.left; x < clip.right; x++) {
-            uint32_t v = rd_px(srow + (size_t)col[(size_t)(x - clip.left)] * sB, sB) & vmask;
+            LONG sx = col[(size_t)(x - clip.left)];
+            uint32_t v = pal4_s ? rd_pal4(srow, sx) : (rd_px(srow + (size_t)sx * sB, sB) & vmask);
             if (sk.on && key_hit(sk, v)) continue;
-            uint8_t *dp = drow + (size_t)x * dB;
-            if (dk.on && !key_hit(dk, rd_px(dp, dB) & dmask)) continue;
-            if (convert) v = from_xrgb(dst->fmt, to_xrgb(src->fmt, spal, v));
-            wr_px(dp, dB, v);
+            if (pal4_d) {
+                if (dk.on && !key_hit(dk, rd_pal4(drow, x))) continue;
+                if (convert) v = from_xrgb(dst->fmt, to_xrgb(src->fmt, spal, v));
+                wr_pal4(drow, x, v);
+            } else {
+                uint8_t *dp = drow + (size_t)x * dB;
+                if (dk.on && !key_hit(dk, rd_px(dp, dB) & dmask)) continue;
+                if (convert) v = from_xrgb(dst->fmt, to_xrgb(src->fmt, spal, v));
+                wr_px(dp, dB, v);
+            }
         }
     }
 }
 /* keep: bits of each pixel the fill leaves alone (a depth fill keeps the stencil) */
 void fill(Surface *dst, const RECT &r, DWORD value, DWORD keep = 0)
 {
+    if (dst->fmt.kind == K_PAL4) {
+        for (LONG y = r.top; y < r.bottom; y++) {
+            uint8_t *row = dst->st->bits + (ptrdiff_t)y * dst->st->pitch;
+            for (LONG x = r.left; x < r.right; x++)
+                wr_pal4(row, x, keep ? ((rd_pal4(row, x) & keep) | value) : value);
+        }
+        return;
+    }
     const int B = fmt_bytes(dst->fmt);
     for (LONG y = r.top; y < r.bottom; y++) {
         uint8_t *row = dst->st->bits + (ptrdiff_t)y * dst->st->pitch + (size_t)r.left * B;
@@ -1714,7 +1742,7 @@ HRESULT do_blt(Surface *dst, RECT *pdr, Surface *src, RECT *psr, DWORD flags, DD
         fillv = (fillv << __builtin_ctz(zmask)) & zmask;
         for (const RECT &c : clips) { RECT r = rect_and(c, dr); if (!rect_empty(r)) fill(dst, r, fillv, ~zmask & fmt_value_mask(dst->fmt)); }
     } else if (is_fill) {
-        if (dst->fmt.kind == K_PAL8 && (flags & DDBLT_ROP) && fillv) fillv = 0xFF;
+        if ((dst->fmt.kind == K_PAL8 || dst->fmt.kind == K_PAL4) && (flags & DDBLT_ROP) && fillv) fillv = fmt_value_mask(dst->fmt);
         fillv &= fmt_value_mask(dst->fmt);
         for (const RECT &c : clips) { RECT r = rect_and(c, dr); if (!rect_empty(r)) fill(dst, r, fillv); }
     } else {
@@ -1723,7 +1751,7 @@ HRESULT do_blt(Surface *dst, RECT *pdr, Surface *src, RECT *psr, DWORD flags, DD
         RECT sfull = full_rect(src);
         if (sr.left < 0 || sr.top < 0 || sr.right > sfull.right || sr.bottom > sfull.bottom || sr.left > sr.right || sr.top > sr.bottom) return DDERR_INVALIDRECT;
         if (rect_empty(sr)) return DD_OK;
-        if (dst->fmt.kind == K_PAL8 && src->fmt.kind != K_PAL8) return DDERR_UNSUPPORTED;   /* no colour-to-index conversion */
+        if ((dst->fmt.kind == K_PAL8 || dst->fmt.kind == K_PAL4) && src->fmt.kind != dst->fmt.kind) return DDERR_UNSUPPORTED;   /* no colour-to-index conversion */
         if ((dst->fmt.kind == K_RAW || src->fmt.kind == K_RAW) && (dst->fmt.kind != src->fmt.kind || dst->fmt.bpp != src->fmt.bpp)) return DDERR_UNSUPPORTED;
         Key sk = {}, dk = {};
         if (flags & DDBLT_KEYSRC) {
@@ -1779,6 +1807,8 @@ HRESULT SurfIface::QueryInterface(const GUID &iid, void **out)
             *out = *piid == IID_IDirect3DTexture ? (void *)static_cast<ITex1 *>(&s->tex1) : (void *)static_cast<ITex2 *>(&s->tex2);
             return S_OK;
         }
+        if (*piid == IID_IDirect3DRGBDevice && (s->desc.caps.dwCaps & DDSCAPS_3DDEVICE) && !s->dd->is_dd7)
+            return E_OUTOFMEMORY;
         return E_NOINTERFACE;
     }
     if (this == &s->ex_inner_ifs[0] || this == &s->ex_inner_ifs[1]) {
@@ -2185,7 +2215,7 @@ HRESULT SurfIface::SetPalette(void *pp)
         if (pp && !p) return DDERR_INVALIDPARAMS;
         if (ver == 7 && (s->desc.caps.dwCaps2 & DDSCAPS2_MIPMAPSUBLEVEL)) return DDERR_NOTONMIPMAPSUBLEVEL;   /* DD7: top level only */
         if (s->lost) return DDERR_SURFACELOST;
-        if (p && s->fmt.kind != K_PAL8) return DDERR_NOTPALETTIZED;
+        if (p && s->fmt.kind != K_PAL8 && s->fmt.kind != K_PAL4) return DDERR_NOTPALETTIZED;
         if (p) p->AddRef();
         old_pal = s->pal;
         s->pal = p;
@@ -2245,6 +2275,7 @@ HRESULT SurfIface::Lock(RECT *pr, DDSD2 *d, DWORD flags, HANDLE ev)
     desc_out(s, d);
     d->dwFlags |= DDSD_LPSURFACE;
     if (s->fmt.kind == K_BLOCK) d->lpSurface = s->st->bits + (size_t)(r.top / 4) * s->st->pitch + (size_t)(r.left / 4) * (s->fmt.bpp == 4 ? 8 : 16);
+    else if (s->fmt.kind == K_PAL4) d->lpSurface = s->st->bits + (size_t)r.top * s->st->pitch + (size_t)r.left / 2;
     else d->lpSurface = s->st->bits + (size_t)r.top * s->st->pitch + (size_t)r.left * (size_t)fmt_bytes(s->fmt);
     return DD_OK;
 }
@@ -2386,6 +2417,15 @@ void halve(RECT &r, POINT &p) { p.x /= 2; p.y /= 2; r.left /= 2; r.top /= 2; r.r
 void copy_rect(Surface *dst, POINT p, Surface *src, const RECT &r)
 {
     LONG sx = r.left, sy = r.top, w = r.right - r.left, h = r.bottom - r.top, dx = p.x, dy = p.y;
+    if (src->fmt.kind == K_PAL4) {
+        for (LONG y = 0; y < h; y++) {
+            const uint8_t *srow = src->st->bits + (size_t)(sy + y) * src->st->pitch;
+            uint8_t *drow = dst->st->bits + (size_t)(dy + y) * dst->st->pitch;
+            for (LONG x = 0; x < w; x++) wr_pal4(drow, dx + x, rd_pal4(srow, sx + x));
+        }
+        dst->uniq++;
+        return;
+    }
     size_t bpx;
     if (src->fmt.kind == K_BLOCK) { bpx = src->fmt.bpp == 4 ? 8 : 16; sx /= 4; sy /= 4; dx /= 4; dy /= 4; w = (w + 3) / 4; h = (h + 3) / 4; }
     else bpx = (size_t)fmt_bytes(src->fmt);
@@ -2516,6 +2556,11 @@ public:
     }
 };
 
+static int dd_d3d_ref_ver(DirectDraw *d, int fallback)
+{
+    int v = __atomic_load_n(&d->d3d_ref_ver, __ATOMIC_ACQUIRE);
+    return v ? v : fallback;
+}
 HRESULT D3D1Iface::QueryInterface(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
@@ -2524,8 +2569,8 @@ HRESULT D3D1Iface::QueryInterface(const GUID &iid, void **out)
     if (*piid == IID_IDirect3D || *piid == IID_IUnknown) { AddRef(); *out = static_cast<ID3D1 *>(this); return S_OK; }
     return d->i1.QueryInterface(*piid, out);
 }
-ULONG D3D1Iface::AddRef() { return d->i1.AddRef(); }
-ULONG D3D1Iface::Release() { return d->i1.Release(); }
+ULONG D3D1Iface::AddRef() { return dd_iface_addref(d, dd_d3d_ref_ver(d, 1)); }
+ULONG D3D1Iface::Release() { return dd_iface_release(d, dd_d3d_ref_ver(d, 1)); }
 HRESULT D3D2Iface::QueryInterface(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
@@ -2534,8 +2579,8 @@ HRESULT D3D2Iface::QueryInterface(const GUID &iid, void **out)
     if (*piid == IID_IDirect3D2 || *piid == IID_IUnknown) { AddRef(); *out = static_cast<ID3D2 *>(this); return S_OK; }
     return d->i2.QueryInterface(*piid, out);
 }
-ULONG D3D2Iface::AddRef() { return d->i2.AddRef(); }
-ULONG D3D2Iface::Release() { return d->i2.Release(); }
+ULONG D3D2Iface::AddRef() { return dd_iface_addref(d, dd_d3d_ref_ver(d, 2)); }
+ULONG D3D2Iface::Release() { return dd_iface_release(d, dd_d3d_ref_ver(d, 2)); }
 HRESULT D3D3Iface::QueryInterface(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
@@ -2544,8 +2589,8 @@ HRESULT D3D3Iface::QueryInterface(const GUID &iid, void **out)
     if (*piid == IID_IDirect3D3 || *piid == IID_IUnknown) { AddRef(); *out = static_cast<ID3D3 *>(this); return S_OK; }
     return d->i4.QueryInterface(*piid, out);
 }
-ULONG D3D3Iface::AddRef() { return d->i4.AddRef(); }
-ULONG D3D3Iface::Release() { return d->i4.Release(); }
+ULONG D3D3Iface::AddRef() { return dd_iface_addref(d, dd_d3d_ref_ver(d, 4)); }
+ULONG D3D3Iface::Release() { return dd_iface_release(d, dd_d3d_ref_ver(d, 4)); }
 HRESULT D3D7Iface::QueryInterface(const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
@@ -2758,8 +2803,14 @@ template <class B> HRESULT DDImpl<B>::QueryInterface(const GUID &iid, void **out
     else if (iid == IID_IDirectDraw4) v = 4;
     else if (iid == IID_IDirectDraw7) v = 7;
     if (!v) {
-        if (iid == IID_IDirect3D) { d->d3d1.AddRef(); *out = static_cast<ID3D1 *>(&d->d3d1); return S_OK; }
-        if (iid == IID_IDirect3D2) { d->d3d2.AddRef(); *out = static_cast<ID3D2 *>(&d->d3d2); return S_OK; }
+        if (!d->is_dd7 && (iid == IID_IDirect3D || iid == IID_IDirect3D2 || iid == IID_IDirect3D3)) {
+            int expected = 0;
+            __atomic_compare_exchange_n(&d->d3d_ref_ver, &expected, ver, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+            if (iid == IID_IDirect3D) { d->d3d1.AddRef(); *out = static_cast<ID3D1 *>(&d->d3d1); }
+            else if (iid == IID_IDirect3D2) { d->d3d2.AddRef(); *out = static_cast<ID3D2 *>(&d->d3d2); }
+            else { d->d3d3.AddRef(); *out = static_cast<ID3D3 *>(&d->d3d3); }
+            return S_OK;
+        }
         /* Direct3D 3-7 is d7vk's, which sits on top of this DirectDraw: the shells it needs, only for it */
         if ((iid == IID_IDirect3D3 || iid == IID_IDirect3D7) && from_wrapper(__builtin_return_address(0))) {
             if (iid == IID_IDirect3D3) { d->d3d3.AddRef(); *out = static_cast<ID3D3 *>(&d->d3d3); }
@@ -3215,6 +3266,7 @@ DirectDraw *dd_new(int init_ver = 1)
     d->i7.d = d; d->i7.ver = 7;
     d->d3d1.d = d; d->d3d2.d = d;
     d->d3d3.d = d; d->d3d7.d = d;
+    d->is_dd7 = (init_ver == 7);
     *dd_ref_ptr(d, init_ver) = 1;
     Guard g;
     g_ddraws.push_back(d);

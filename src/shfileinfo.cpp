@@ -138,6 +138,27 @@ struct LoadedMod {
         return names;
     }
 };
+/* Stock fallback icons for synthetic system modules that have no PE RT_GROUP_ICON resources */
+UINT builtin_stock_icons(const ustr &file, const UINT **out_ids)
+{
+    static const UINT kShell32[] = { 32512, 32513, 32514, 32515, 32516, 32518 };
+    static const UINT kNotepad[] = { 32512 };
+    ustr lf = lower(file);
+    size_t slash = lf.find_last_of(u"\\/");
+    ustr base = slash == ustr::npos ? lf : lf.substr(slash + 1);
+    if (slash != ustr::npos) {
+        ustr dir = lf.substr(0, slash);
+        for (auto &c : dir) if (c == u'/') c = u'\\';
+        auto ends_with = [&](const char16_t *sfx, size_t n) {
+            return dir.size() >= n && dir.compare(dir.size() - n, n, sfx) == 0;
+        };
+        if (!ends_with(u"\\system32", 9) && !ends_with(u"\\syswow64", 9) && !ends_with(u"\\windows", 8))
+            return 0;
+    }
+    if (base == u"shell32.dll") { if (out_ids) *out_ids = kShell32; return (UINT)(sizeof(kShell32) / sizeof(kShell32[0])); }
+    if (base == u"notepad.exe") { if (out_ids) *out_ids = kNotepad; return (UINT)(sizeof(kNotepad) / sizeof(kNotepad[0])); }
+    return 0;
+}
 /* one icon of a file at the given size: index >= 0 counts icon groups, < 0 is a resource id */
 HANDLE load_icon_mod(const ustr &file, int index, int size, LoadedMod *mod)
 {
@@ -145,18 +166,32 @@ HANDLE load_icon_mod(const ustr &file, int index, int size, LoadedMod *mod)
     if (is_ico(file)) return index == 0 || index == -1 ? LoadImageW_(nullptr, W(file), 1 /* IMAGE_ICON */, size, size, 0x10 /* LR_LOADFROMFILE */) : nullptr;
     LoadedMod local;
     LoadedMod &m = mod ? *mod : local;
-    if (!m.open(file)) return nullptr;
-    const WCHAR *name = nullptr; ustr n;
-    if (index < 0) {
-        if (index < -65535) return nullptr;   /* rejects INT_MIN UB and non-IS_INTRESOURCE ordinals > 0xFFFF */
-        name = (const WCHAR *)(uintptr_t)(-index);
-    } else {
-        const auto &names = m.groups();
-        if ((size_t)index >= names.size()) return nullptr;
-        n = names[(size_t)index];
-        name = n[0] == u'#' ? (const WCHAR *)(uintptr_t)atoi(std::string(n.begin() + 1, n.end()).c_str()) : W(n);
+    if (m.open(file)) {
+        const WCHAR *name = nullptr; ustr n;
+        if (index < 0) {
+            if (index >= -65535) name = (const WCHAR *)(uintptr_t)(-index);
+        } else {
+            const auto &names = m.groups();
+            if ((size_t)index < names.size()) {
+                n = names[(size_t)index];
+                name = n[0] == u'#' ? (const WCHAR *)(uintptr_t)atoi(std::string(n.begin() + 1, n.end()).c_str()) : W(n);
+            }
+        }
+        if (name) {
+            HANDLE h = LoadImageW_(m.h, name, 1, size, size, 0);
+            if (h) return h;
+        }
+        if (!m.groups().empty()) return nullptr;
     }
-    return LoadImageW_(m.h, name, 1, size, size, 0);
+    const UINT *ids = nullptr;
+    UINT nstock = builtin_stock_icons(file, &ids);
+    if (nstock && index >= 0 && (UINT)index < nstock) {
+        FN("user32", LoadIconW, HANDLE (WINAPI *)(HMODULE, const WCHAR *));
+        FN("user32", CopyImage, HANDLE (WINAPI *)(HANDLE, UINT, int, int, UINT));
+        HANDLE stock = LoadIconW_ ? LoadIconW_(nullptr, (const WCHAR *)(uintptr_t)ids[index]) : nullptr;
+        return stock && CopyImage_ ? CopyImage_(stock, 1 /* IMAGE_ICON */, size, size, 0) : nullptr;
+    }
+    return nullptr;
 }
 /* where the item's icon comes from: "file", index */
 void icon_location(const item &it, ustr *file, int *index, LoadedMod *mod)
@@ -306,7 +341,15 @@ int tt_shfileinfo_stock_index(UINT res)
 
 /* ExtractIcon(Ex): real icons. ExtractIcon: one large icon; index -1 counts the icons; 1 (as a
  * HICON) when the file is not an icon source */
-static UINT icon_count_mod(const ustr &f, LoadedMod *mod) { return is_ico(f) ? 1u : (mod->open(f) ? (UINT)mod->groups().size() : 0u); }
+static UINT icon_count_mod(const ustr &f, LoadedMod *mod)
+{
+    if (is_ico(f)) return 1u;
+    if (mod->open(f)) {
+        UINT n = (UINT)mod->groups().size();
+        if (n) return n;
+    }
+    return builtin_stock_icons(f, nullptr);
+}
 static WINAPI HANDLE tt_ExtractIconW(HINSTANCE inst, const WCHAR *file, UINT index)
 {
     (void)inst;
@@ -358,7 +401,8 @@ static WINAPI UINT tt_SHExtractIconsW(const WCHAR *file, int index, int cx, int 
 {
     (void)flags;
     size_t flen = 0;
-    if (!file || !tt_safe_wcsnlen(file, 32768, &flen) || flen == 0) return 0;
+    if (!file || !tt_safe_wcsnlen(file, 32768, &flen)) return 0;
+    if (flen == 0) return 0xFFFFFFFFu;
     ustr f((const char16_t *)file, flen);
     LoadedMod mod;
     UINT total = icon_count_mod(f, &mod);
@@ -382,6 +426,7 @@ static WINAPI UINT tt_SHExtractIconsW(const WCHAR *file, int index, int cx, int 
     uint32_t cx_hi = ((uint32_t)cx >> 16) & 0xFFFFu, cy_hi = ((uint32_t)cy >> 16) & 0xFFFFu;
     int sz_lo = (int)(cx_lo ? cx_lo : (cy_lo ? cy_lo : 32u));
     int sz_hi = (int)(cx_hi ? cx_hi : (cy_hi ? cy_hi : 0u));
+    if (sz_hi > 0 && (count & 1u)) return 0;
     UINT got = 0;
     if (sz_hi > 0 && count >= 2) {
         for (UINT i = 0; i + 1 < count; i += 2) {

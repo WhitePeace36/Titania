@@ -669,6 +669,26 @@ static bool class_registered(const GUID &g)
     return true;
 }
 
+static bool in_desktop_namespace(const GUID &g)
+{
+    auto open = TT_BUILTIN_FN("advapi32", RegOpenKeyExW, LONG, HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    auto close = TT_BUILTIN_FN("advapi32", RegCloseKey, LONG, HANDLE);
+    if (!open) return false;
+    wstr sub = wstr(W(u"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Desktop\\NameSpace\\")) + guid_text(g).substr(2);
+    static const HANDLE roots[2] = {
+        (HANDLE)(intptr_t)(int32_t)0x80000002 /* HKEY_LOCAL_MACHINE */,
+        (HANDLE)(intptr_t)(int32_t)0x80000001 /* HKEY_CURRENT_USER */,
+    };
+    for (HANDLE root : roots) {
+        HANDLE k = nullptr;
+        if (!open(root, sub.c_str(), 0, 0x20019 /* KEY_READ */, &k)) {
+            if (close) close(k);
+            return true;
+        }
+    }
+    return false;
+}
+
 /* a name below `base` -> the items that lead there from it: "::{GUID}\::{GUID}\rest", in My Computer also "C:\rest" */
 static HRESULT parse_below(const Loc &base, const wstr &name, void *pbc, Pidl &out)
 {
@@ -696,7 +716,10 @@ static HRESULT parse_below(const Loc &base, const wstr &name, void *pbc, Pidl &o
         GUID g;
         if (!from || from(part.c_str() + 2, &g) < 0) return E_INVALIDARG;
         const Virtual *v = find_virtual(g);
-        if (!v && !class_registered(g)) return HR_FILE_NOT_FOUND;
+        if (!v) {
+            if (!class_registered(g)) return HR_FILE_NOT_FOUND;
+            if (l.kind == Ns::Desktop && !in_desktop_namespace(g)) return E_INVALIDARG;
+        }
         out.resize(out.size() - 2);
         if (l.kind == Ns::Desktop && v) put_virtual(out, *v);
         else put_reg(out, g, l.kind == Ns::Desktop ? 0x1F : l.kind == Ns::Computer ? 0x2E : 0x71);
