@@ -1098,12 +1098,6 @@ static WINAPI void *tt_EncodeSystemPointer(void *p) { return p; }
 static WINAPI void *tt_DecodeSystemPointer(void *p) { return p; }
 static WINAPI void *tt_RtlEncodePointer(void *p) { return p; }
 static WINAPI void *tt_RtlDecodePointer(void *p) { return p; }
-/* Active exception frames pushed by seh.cpp/seh32.cpp dispatch_exception so RtlCaptureStackBackTrace
- * called from a VEH/VCH/SEH handler bridges cleanly across host dispatch frames into KiUserExceptionDispatcher
- * and the faulting guest context. Stored in static TLS (never stack-linked) so RtlUnwind/restore_context
- * jumps can never leave a dangling node pointer. */
-struct tt_exc_bt_slot { const CONTEXT *ctx; uintptr_t sp; };
-struct tt_exc_bt_stack { tt_exc_bt_slot slots[8]; int n; };
 __thread tt_exc_bt_stack tt_exc_bt = {};
 
 /* RtlCaptureStackBackTrace: seh_asm.S captures the caller's registers and calls this. x86-64 unwinds

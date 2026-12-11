@@ -2429,11 +2429,16 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         }
         if (cls == 27 && p.size() > 2) p = tt_fp::nt_path(p);   /* the drive's own device (bug: HarddiskVolume1 for every drive) */
         ULONG total = (ULONG)sizeof(UNICODE_STRING) + (ULONG)(p.size() + 1) * 2;
-        if (!need(total)) return ST_INFO_LENGTH_MISMATCH;
+        if (len < total) {
+            if (ret) memcpy(ret, &total, sizeof total);
+            return ST_INFO_LENGTH_MISMATCH;
+        }
+        if (!b) return ST_ACCESS_VIOLATION;
         if (probe_guest) {
             NTSTATUS pst = 0;
             if (!tt_probe_write_range(b, len, &pst)) return (NTSTATUS_)pst;
         }
+        if (ret) memcpy(ret, &total, sizeof total);
         UNICODE_STRING *u = (UNICODE_STRING *)b; WCHAR *s = (WCHAR *)(b + sizeof(UNICODE_STRING));
         memcpy(s, p.c_str(), (p.size() + 1) * 2);
         u->Length = (USHORT)(p.size() * 2); u->MaximumLength = (USHORT)(p.size() * 2 + 2); u->Buffer = s;

@@ -1700,16 +1700,18 @@ static TT_AI HANDLE std_translate(HANDLE h)
 }
 static TT_AI void drop_all(tt_object **objs, DWORD n) { for (DWORD i = 0; i < n; i++) oref_drop(objs[i]); }
 
-/* Win32 WaitFor{Single,Multiple}Object(s)Ex retries on STATUS_ALERTED (0x101), which is NT-only. */
-static WINAPI __attribute__((noinline, cold)) DWORD wait_retry_alerted(tt_object **objs, DWORD count, bool all, DWORD timeout, bool alertable, bool (*extra)(void), DWORD *err)
+static TT_AI void wait_deadline(DWORD timeout, struct timespec *end)
 {
-    struct timespec end = {}, rel = {};
-    if (timeout != INFINITE && timeout != 0) {
-        ms_now(&end);
-        end.tv_sec += (time_t)(timeout / 1000);
-        end.tv_nsec += (long)(timeout % 1000) * 1000000L;
-        if (end.tv_nsec >= 1000000000L) { end.tv_sec++; end.tv_nsec -= 1000000000L; }
-    }
+    ms_now(end);
+    end->tv_sec += (time_t)(timeout / 1000);
+    end->tv_nsec += (long)(timeout % 1000) * 1000000L;
+    if (end->tv_nsec >= 1000000000L) { end->tv_sec++; end->tv_nsec -= 1000000000L; }
+}
+
+/* Win32 WaitFor{Single,Multiple}Object(s)Ex retries on STATUS_ALERTED (0x101), which is NT-only. */
+static WINAPI __attribute__((noinline, cold)) DWORD wait_retry_alerted(tt_object **objs, DWORD count, bool all, DWORD timeout, const struct timespec *end, bool alertable, bool (*extra)(void), DWORD *err)
+{
+    struct timespec rel = {};
     DWORD r;
     do {
         const struct timespec *prel = NULL;
@@ -1719,8 +1721,8 @@ static WINAPI __attribute__((noinline, cold)) DWORD wait_retry_alerted(tt_object
         } else if (timeout != INFINITE) {
             struct timespec now;
             ms_now(&now);
-            time_t ds = end.tv_sec - now.tv_sec;
-            long dn = end.tv_nsec - now.tv_nsec;
+            time_t ds = end->tv_sec - now.tv_sec;
+            long dn = end->tv_nsec - now.tv_nsec;
             if (dn < 0) { ds--; dn += 1000000000L; }
             if (ds < 0) { rel = { 0, 0 }; } else { rel = { ds, dn }; }
             prel = &rel;
@@ -1752,10 +1754,11 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_multi(DWORD count, co
             ms_proc_sync(objs[i]);
     }
     DWORD err = 0;
-    struct timespec ts;
+    struct timespec ts, end = {};
+    if (kernel32 && alertable && timeout != INFINITE && timeout != 0) wait_deadline(timeout, &end);
     DWORD r = wait_core(objs, count, all, ms_to_rel(timeout, &ts), alertable, extra, NULL, &err);
-    if (__builtin_expect(kernel32 && r == 0x101, 0))
-        r = wait_retry_alerted(objs, count, all, timeout, alertable, extra, &err);
+    if (__builtin_expect(kernel32 && alertable && r == 0x101, 0))
+        r = wait_retry_alerted(objs, count, all, timeout, &end, alertable, extra, &err);
     drop_all(objs, count);
     if (r == WAIT_FAILED) tt_set_last_error(err);
     return r;
@@ -1770,10 +1773,11 @@ static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool ker
         if (!o) {
             if (h == (HANDLE)(LONG_PTR)-1) {   /* the current process: never signaled while we run */
                 DWORD err;
-                struct timespec ts;
+                struct timespec ts, end = {};
+                if (kernel32 && alertable && timeout != INFINITE && timeout != 0) wait_deadline(timeout, &end);
                 DWORD r = wait_core(NULL, 0, false, ms_to_rel(timeout, &ts), alertable, NULL, NULL, &err);
-                if (__builtin_expect(kernel32 && r == 0x101, 0))
-                    r = wait_retry_alerted(NULL, 0, false, timeout, alertable, NULL, &err);
+                if (__builtin_expect(kernel32 && alertable && r == 0x101, 0))
+                    r = wait_retry_alerted(NULL, 0, false, timeout, &end, alertable, NULL, &err);
                 return r;
             }
             tt_set_last_error(ERROR_INVALID_HANDLE);
@@ -1803,10 +1807,11 @@ static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool ker
         tried = timeout != 0;   /* wait_core queues and checks under one lock */
     }
     DWORD err = 0;
-    struct timespec ts;
+    struct timespec ts, end = {};
+    if (kernel32 && alertable && timeout != INFINITE && timeout != 0) wait_deadline(timeout, &end);
     DWORD r = wait_core(&o, 1, false, ms_to_rel(timeout, &ts), alertable, NULL, NULL, &err, tried);
-    if (__builtin_expect(kernel32 && r == 0x101, 0))
-        r = wait_retry_alerted(&o, 1, false, timeout, alertable, NULL, &err);
+    if (__builtin_expect(kernel32 && alertable && r == 0x101, 0))
+        r = wait_retry_alerted(&o, 1, false, timeout, &end, alertable, NULL, &err);
     oref_drop(o);
     if (r == WAIT_FAILED) tt_set_last_error(err);
     return r;

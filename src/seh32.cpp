@@ -336,6 +336,12 @@ static bool float_save_nonempty(const FLOATING_SAVE_AREA *fpu)
 static void __attribute__((noreturn)) restore_context(CONTEXT *c, const FLOATING_SAVE_AREA *orig_fp = nullptr)
 {
     tt_seh_frames_left(c->Esp);
+    {
+        uint8_t *teb = tt_teb();
+        uintptr_t lo = *(uintptr_t *)(teb + TEB_DeallocationStack), hi = *(uintptr_t *)(teb + TEB_StackBase);
+        if (!lo) lo = *(uintptr_t *)(teb + TEB_StackLimit);
+        tt_exc_bt_trim((uintptr_t)c->Esp, lo, hi);
+    }
     const bool has_ext = (c->ContextFlags & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS;
     const bool has_fp  = (c->ContextFlags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT;
     if (has_ext || has_fp) {
@@ -493,29 +499,10 @@ static EXCEPTION_DISPOSITION call_handler(EXCEPTION_REGISTRATION_RECORD *f, cons
     return r;
 }
 
-struct tt_exc_bt_slot { const CONTEXT *ctx; uintptr_t sp; };
-struct tt_exc_bt_stack { tt_exc_bt_slot slots[8]; int n; };
-extern __thread tt_exc_bt_stack tt_exc_bt;
-struct exc_bt_guard {
-    int idx = -1;
-    exc_bt_guard(const CONTEXT *c, uintptr_t sp) {
-        ULONG_PTR lo = TEB_FIELD(ULONG_PTR, TEB_StackLimit), hi = TEB_FIELD(ULONG_PTR, TEB_StackBase);
-        while (tt_exc_bt.n > 0) {
-            uintptr_t top = tt_exc_bt.slots[tt_exc_bt.n - 1].sp;
-            if (top >= lo && top <= hi && top > sp) break;
-            tt_exc_bt.n--;
-        }
-        if (sp >= lo && sp <= hi && tt_exc_bt.n < 8) {
-            idx = tt_exc_bt.n++;
-            tt_exc_bt.slots[idx] = { c, sp };
-        }
-    }
-    ~exc_bt_guard() { if (idx >= 0 && tt_exc_bt.n > idx) tt_exc_bt.n = idx; }
-};
-
 static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *ctx, bool int3 = false)
 {
-    exc_bt_guard bt_guard(ctx, (uintptr_t)__builtin_frame_address(0));
+    tt_exc_bt_guard bt_guard(ctx, (uintptr_t)__builtin_frame_address(0),
+                             TEB_FIELD(ULONG_PTR, TEB_StackLimit), TEB_FIELD(ULONG_PTR, TEB_StackBase));
     const FLOATING_SAVE_AREA orig_fp = ctx->FloatSave;
     /* The program's handlers run from here. A fault inside one of Titania's no-suspend regions (a bad pointer
      * handed to an API) must not leave the counter raised while they run, or for the life of the thread when
@@ -542,8 +529,8 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
         if (rec->ExceptionCode != 0x406d1388u && getenv("TITANIA_RELAY") && __atomic_fetch_add(&dumps, 1, __ATOMIC_RELAXED) < 2) { extern void tt_relay_dump(int n); tt_relay_dump(80); }
     }
     /* the debugger's first chance, before the vectored handlers (seh.cpp) */
-    if (tt_dbg_on && tt_dbg_exception(rec, ctx, true, int3)) { tt_nosuspend = region.count; tt_ns_blocked = region.blocked; restore_context(ctx, &orig_fp); }
-    if (call_veh(&veh_list, rec, ctx) == -1) { call_veh(&vch_list, rec, ctx); tt_nosuspend = region.count; tt_ns_blocked = region.blocked; restore_context(ctx, &orig_fp); }
+    if (tt_dbg_on && tt_dbg_exception(rec, ctx, true, int3)) { tt_nosuspend = region.count; tt_ns_blocked = region.blocked; bt_guard.pop(); restore_context(ctx, &orig_fp); }
+    if (call_veh(&veh_list, rec, ctx) == -1) { call_veh(&vch_list, rec, ctx); tt_nosuspend = region.count; tt_ns_blocked = region.blocked; bt_guard.pop(); restore_context(ctx, &orig_fp); }
     EXCEPTION_REGISTRATION_RECORD *nested = nullptr;   /* frame of the handler a nested exception came from */
     EXCEPTION_REGISTRATION_RECORD *f = chain_head();
     for (size_t steps = walk_limit(); f && f != REG_END && steps; steps--) {
@@ -569,6 +556,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
                 tt_RtlRaiseException(&nr);
             }
             call_veh(&vch_list, rec, ctx);
+            bt_guard.pop();
             restore_context(ctx, &orig_fp);
         }
         if (r != ExceptionContinueSearch && r != ExceptionNestedException)

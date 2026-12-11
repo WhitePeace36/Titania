@@ -5556,9 +5556,9 @@ tt_module *tt_load_exe(const char *unix_path)
     { extern void tt_spawn_publish_peb(void); tt_spawn_publish_peb(); }   /* the parent may read our PEB now (spawn.cpp) */
     module_link(m);
     /* kernel32, kernelbase & ntdll are always "loaded", as on Windows */
-    tt_load_library("ntdll.dll", NULL);
-    tt_load_library("kernel32.dll", NULL);
-    tt_load_library("kernelbase.dll", NULL);   /* in every process since Windows 7 (and where RaiseException raises from) */
+    if (tt_module *c = tt_load_library("ntdll.dll", NULL))      c->pinned = true;
+    if (tt_module *c = tt_load_library("kernel32.dll", NULL))   c->pinned = true;
+    if (tt_module *c = tt_load_library("kernelbase.dll", NULL)) c->pinned = true;   /* in every process since Windows 7 (and where RaiseException raises from) */
     redist_start_scan(m);
     loading_exe_imports = true;
     DWORD ierr = ERROR_MOD_NOT_FOUND;

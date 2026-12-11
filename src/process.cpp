@@ -992,18 +992,17 @@ void tt_thread_initial_context(tt_thread *t, CONTEXT *c) { initial_context(t, c)
 /* the thread goes on at the context's instruction pointer with its registers (the general ones; the rest is as
  * new threads have it) */
 #ifdef __x86_64__
-extern "C" void __attribute__((noreturn)) tt_restore_context_iret(CONTEXT *, bool step_at_rip);
+extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *, EXCEPTION_RECORD *);
 #else
 extern "C" void __attribute__((noreturn)) tt_restore_context32_iret(CONTEXT *);
 #endif
 static void __attribute__((noreturn)) thread_start_at(const CONTEXT *c)
 {
     if (c->EFlags & 0x10100u) {
+        alignas(16) CONTEXT sc = *c;
 #ifdef __x86_64__
-        alignas(16) CONTEXT sc = *c;
-        tt_restore_context_iret(&sc, false);
+        tt_RtlRestoreContext(&sc, NULL);
 #else
-        alignas(16) CONTEXT sc = *c;
         tt_restore_context32_iret(&sc);
 #endif
     }
@@ -1228,7 +1227,7 @@ static void *thread_trampoline(void *p)
                         sc.Rsp = (DWORD64)t->init_sp;
                         sc.Rcx = (DWORD64)(uintptr_t)arg;
 #else
-                        uintptr_t sp = t->init_sp - 8;
+                        uintptr_t sp = t->init_sp - 16;
                         ((void **)sp)[0] = (void *)tt_thread_start_ret;
                         ((void **)sp)[1] = arg;
                         sc.Eip = (DWORD)(uintptr_t)start;
@@ -1795,7 +1794,7 @@ static void *win_main_thread(void *p)
             sc.Rsp = (DWORD64)init_sp;
             sc.Rcx = (DWORD64)(uintptr_t)entry_arg;
 #else
-            uintptr_t sp = init_sp - 8;
+            uintptr_t sp = init_sp - 16;
             ((void **)sp)[0] = (void *)tt_thread_start_ret;
             ((void **)sp)[1] = entry_arg;
             sc.Eip = (DWORD)(uintptr_t)entry;

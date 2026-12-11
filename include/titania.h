@@ -2138,6 +2138,32 @@ int  tt_futex_wake(uint32_t *addr, int n);
 
 /* SEH entry points used from host code */
 void tt_raise_status(NTSTATUS code, DWORD flags);
+/* Active exception frames pushed by seh.cpp/seh32.cpp dispatch_exception so RtlCaptureStackBackTrace
+ * bridges across host dispatch frames into KiUserExceptionDispatcher + faulting guest context. */
+struct tt_exc_bt_slot { const CONTEXT *ctx; uintptr_t sp; };
+struct tt_exc_bt_stack { tt_exc_bt_slot slots[8]; int n; };
+extern __thread tt_exc_bt_stack tt_exc_bt;
+static inline void tt_exc_bt_trim(uintptr_t sp, uintptr_t lo, uintptr_t hi)
+{
+    if (!lo || !hi || sp < lo || sp > hi) return;
+    while (tt_exc_bt.n > 0) {
+        uintptr_t top = tt_exc_bt.slots[tt_exc_bt.n - 1].sp;
+        if (top >= lo && top <= hi && top > sp) break;
+        tt_exc_bt.n--;
+    }
+}
+struct tt_exc_bt_guard {
+    int idx = -1;
+    tt_exc_bt_guard(const CONTEXT *c, uintptr_t sp, uintptr_t lo, uintptr_t hi) {
+        tt_exc_bt_trim(sp, lo, hi);
+        if (lo && hi && sp >= lo && sp <= hi && tt_exc_bt.n < 8) {
+            idx = tt_exc_bt.n++;
+            tt_exc_bt.slots[idx] = { c, sp };
+        }
+    }
+    void pop() { if (idx >= 0 && tt_exc_bt.n > idx) tt_exc_bt.n = idx; idx = -1; }
+    ~tt_exc_bt_guard() { pop(); }
+};
 bool tt_msgbox_auto(void);                     /* user32: message boxes answer themselves (TITANIA_MSGBOX, headless) */
 void tt_registry_save(void);                  /* flush dirty hives (called at exit) */
 UINT tt_user_atom_add(const WCHAR *name);        /* atom.cpp: the session's user atom table (RegisterWindowMessage, clipboard formats) */

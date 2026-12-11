@@ -959,6 +959,7 @@ static void __attribute__((noreturn)) restore_context(CONTEXT *ctx, EXCEPTION_RE
                 else break;
             }
         }
+        tt_exc_bt_trim(sp, lo, hi);
         if (__builtin_expect(tt_ldr_init_host != nullptr, 0))
             tt_instr_ldr_restore_check(ctx, sp, (uintptr_t)__builtin_frame_address(0), lo, hi);
     }
@@ -1583,31 +1584,12 @@ bool __attribute__((noinline)) tt_seh_guard(void (*fn)(void *), void *arg, tt_se
     return true;
 }
 
-struct tt_exc_bt_slot { const CONTEXT *ctx; uintptr_t sp; };
-struct tt_exc_bt_stack { tt_exc_bt_slot slots[8]; int n; };
-extern __thread tt_exc_bt_stack tt_exc_bt;
-struct exc_bt_guard {
-    int idx = -1;
-    exc_bt_guard(const CONTEXT *c, uintptr_t sp) {
-        ULONG_PTR lo = TEB_FIELD(ULONG_PTR, TEB_StackLimit), hi = TEB_FIELD(ULONG_PTR, TEB_StackBase);
-        while (tt_exc_bt.n > 0) {
-            uintptr_t top = tt_exc_bt.slots[tt_exc_bt.n - 1].sp;
-            if (top >= lo && top <= hi && top > sp) break;
-            tt_exc_bt.n--;
-        }
-        if (sp >= lo && sp <= hi && tt_exc_bt.n < 8) {
-            idx = tt_exc_bt.n++;
-            tt_exc_bt.slots[idx] = { c, sp };
-        }
-    }
-    ~exc_bt_guard() { if (idx >= 0 && tt_exc_bt.n > idx) tt_exc_bt.n = idx; }
-};
-
 static void pe_frames(CONTEXT ctx, char *line, int *len, int cap);
 /* host_resume: the program frame above the host code that raises (host_raise_caller) */
 static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 = false, bool retriable = false, CONTEXT *host_resume = NULL)
 {
-    exc_bt_guard bt_guard(orig, (uintptr_t)__builtin_frame_address(0));
+    tt_exc_bt_guard bt_guard(orig, (uintptr_t)__builtin_frame_address(0),
+                             TEB_FIELD(ULONG_PTR, TEB_StackLimit), TEB_FIELD(ULONG_PTR, TEB_StackBase));
     /* The program's handlers run from here. A fault inside one of Titania's no-suspend regions (a bad pointer
      * handed to an API) must not leave the counter raised while they run, or for the life of the thread when
      * one of them unwinds: SuspendThread then never really stopped this thread again. It goes back up only
@@ -1690,11 +1672,13 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
     if (tt_dbg_on && tt_dbg_exception(rec, orig, true, int3)) {
         tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
         if (retriable_continue(orig, retriable, orig_rip, orig_rsp)) return;
+        bt_guard.pop();
         tt_RtlRestoreContext(orig, NULL);
     }
     if (call_veh(&veh_list, rec, orig) == -1) {
         call_veh(&vch_list, rec, orig); tt_nosuspend = region.count; tt_ns_blocked = region.blocked;
         if (retriable_continue(orig, retriable, orig_rip, orig_rsp)) return;
+        bt_guard.pop();
         continue_execution(orig, rec);
     }
     int level = ddepth;
@@ -1760,6 +1744,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
                 ddepth = level;
                 call_veh(&vch_list, rec, orig);
                 if (retriable_continue(orig, retriable, orig_rip, orig_rsp)) return;
+                bt_guard.pop();
                 continue_execution(orig, rec);
             }
             if (r == ExceptionCollidedUnwind) {
