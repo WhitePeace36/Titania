@@ -2734,8 +2734,8 @@ HRESULT WINAPI AviStreamImpl::WriteData(DWORD fcc, void *lp, LONG cb)
 
 HRESULT WINAPI AviStreamImpl::SetInfo(AVISTREAMINFOW_ *lpInfo, LONG cbInfo)
 {
-    if (!lpInfo) return AVIERR_BADPARAM_;
     if (cbInfo < (LONG)sizeof(AVISTREAMINFOW_)) return AVIERR_BADSIZE_;
+    if (!lpInfo || !tt_mem_readable(lpInfo, sizeof(*lpInfo))) return AVIERR_BADPARAM_;
     MutexGuard lk(&file_->mutex_);
     if (!file_->writable_) return AVIERR_READONLY_;
     if (detached_ || stream_idx_ >= file_->streams_.size() || file_->streams_[stream_idx_].deleted)
@@ -3581,8 +3581,8 @@ public:
     HRESULT WINAPI WriteData(DWORD, void *, LONG) override { return AVIERR_UNSUPPORTED_; }
     HRESULT WINAPI SetInfo(AVISTREAMINFOW_ *lpInfo, LONG cbInfo) override
     {
-        if (!lpInfo) return AVIERR_BADPARAM_;
         if (cbInfo < (LONG)sizeof(AVISTREAMINFOW_)) return AVIERR_BADSIZE_;
+        if (!lpInfo || !tt_mem_readable(lpInfo, sizeof(*lpInfo))) return AVIERR_BADPARAM_;
         MutexGuard lk(&mutex_);
         info_.dwFlags   = lpInfo->dwFlags;
         info_.wPriority = lpInfo->wPriority;
@@ -5624,7 +5624,7 @@ static HRESULT WINAPI tt_EditStreamSetInfoW(IAVIStream_ *pavi, AVISTREAMINFOW_ *
 {
     if (!avi_vtable_ok(pavi)) return AVIERR_BADHANDLE_;
     if (cbInfo < (LONG)sizeof(AVISTREAMINFOW_)) return AVIERR_BADSIZE_;
-    if (!lpInfo) return AVIERR_BADPARAM_;
+    if (!lpInfo || !tt_mem_readable(lpInfo, sizeof(*lpInfo))) return AVIERR_BADPARAM_;
     IAVIEditStream_ *ed = nullptr;
     if (pavi->QueryInterface(IID_IAVIEditStream_, (void **)&ed) == S_OK && ed) {
         HRESULT hr = ed->SetInfo(lpInfo, cbInfo);
@@ -5638,7 +5638,7 @@ static HRESULT WINAPI tt_EditStreamSetInfoA(IAVIStream_ *pavi, AVISTREAMINFOA_ *
 {
     if (!avi_vtable_ok(pavi)) return AVIERR_BADHANDLE_;
     if (cbInfo < (LONG)sizeof(AVISTREAMINFOA_)) return AVIERR_BADSIZE_;
-    if (!lpInfo) return AVIERR_BADPARAM_;
+    if (!lpInfo || !tt_mem_readable(lpInfo, sizeof(*lpInfo))) return AVIERR_BADPARAM_;
     AVISTREAMINFOW_ w{};
     stream_info_a_to_w(*lpInfo, w);
     return tt_EditStreamSetInfoW(pavi, &w, sizeof w);

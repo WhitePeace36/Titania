@@ -836,11 +836,16 @@ static WINAPI LRESULT mrle_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp
         bool in_td = false;
         if (!dib_dims(biIn, &iw, &ih, &in_td)) return ICERR_BADFORMAT_;
         if (biIn->biCompression == BI_RGB_) {
+            size_t in_bytes = 0;
+            if (!dib_image_bytes(biIn, &in_bytes)) return ICERR_BADFORMAT_;
             if (!biOut) return ICERR_OK_;
             uint32_t ow = 0, oh = 0;
-            if (!dib_dims(biOut, &ow, &oh)) return ICERR_BADFORMAT_;
+            bool out_td = false;
+            size_t out_bytes = 0;
+            if (!dib_dims(biOut, &ow, &oh, &out_td) || !dib_image_bytes(biOut, &out_bytes)) return ICERR_BADFORMAT_;
             if (ow != iw || oh != ih || biOut->biCompression != BI_RGB_ || biOut->biBitCount != biIn->biBitCount)
                 return ICERR_BADFORMAT_;
+            if (biIn->biBitCount < 8 && in_td != out_td) return ICERR_BADFORMAT_;
             return ICERR_OK_;
         }
         if (in_td) return ICERR_BADFORMAT_;
@@ -862,6 +867,16 @@ static WINAPI LRESULT mrle_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp
         auto *biOut = (BITMAPINFOHEADER_ *)lp2;
         uint32_t iw = 0, ih = 0;
         if (!dib_dims(biIn, &iw, &ih)) return ICERR_BADFORMAT_;
+        if (biIn->biCompression == BI_RGB_) {
+            size_t img_sz = 0;
+            if (!dib_image_bytes(biIn, &img_sz)) return ICERR_BADFORMAT_;
+            size_t hdr_sz = dib_header_bytes(biIn);
+            if (!biOut) return (LRESULT)hdr_sz;
+            memcpy(biOut, biIn, hdr_sz);
+            if (biIn->biBitCount >= 8) biOut->biHeight = (LONG)ih;
+            biOut->biSizeImage = (DWORD)img_sz;
+            return ICERR_OK_;
+        }
         if (biIn->biCompression != BI_RLE8_ && biIn->biCompression != BI_RLE4_) return ICERR_BADFORMAT_;
         if (!biOut) return (LRESULT)sizeof(BITMAPINFOHEADER_);
         size_t stride = 0;
@@ -889,11 +904,10 @@ static WINAPI LRESULT mrle_driver_proc(DWORD_PTR id, HANDLE, UINT msg, LPARAM lp
         if (mrle_driver_proc(id, nullptr, ICM_DECOMPRESS_QUERY_, (LPARAM)icd->lpbiInput, (LPARAM)icd->lpbiOutput) != ICERR_OK_)
             return ICERR_BADFORMAT_;
         if (icd->lpbiInput->biCompression == BI_RGB_) {
-            size_t src_bytes = 0, dst_bytes = 0;
-            if (!dib_image_bytes(icd->lpbiInput, &src_bytes) || !dib_image_bytes(icd->lpbiOutput, &dst_bytes))
+            size_t dst_bytes = 0;
+            if (!dib_image_bytes(icd->lpbiOutput, &dst_bytes)) return ICERR_BADFORMAT_;
+            if (!convert_uncompressed_dib(icd->lpbiInput, icd->lpInput, icd->lpbiOutput, icd->lpOutput))
                 return ICERR_BADFORMAT_;
-            size_t n = std::min(src_bytes, dst_bytes);
-            if (n) memcpy(icd->lpOutput, icd->lpInput, n);
             icd->lpbiOutput->biSizeImage = (DWORD)dst_bytes;
             return ICERR_OK_;
         }
@@ -2357,8 +2371,12 @@ static WINAPI HANDLE tt_ICLocate(DWORD fccType, DWORD fccHandler, BITMAPINFOHEAD
     DWORD ft = fourcc_lower(fccType);
     if (!ft) ft = ICTYPE_VIDEO_;
 
-    /* 1. Direct handler request */
-    if (fccHandler) {
+    /* 1. Direct handler request (for BI_RGB decompress with FCC_DIB, let step 2 try FCC_MRLE first per msrle.c:146) */
+    bool defer_dib_rgb = (wFlags != ICMODE_COMPRESS_ && wFlags != ICMODE_FASTCOMPRESS_) &&
+                         fourcc_lower(fccHandler) == FCC_DIB &&
+                         lpbiIn && lpbiIn->biSize >= sizeof(BITMAPINFOHEADER_) &&
+                         lpbiIn->biCompression == BI_RGB_;
+    if (fccHandler && !defer_dib_rgb) {
         if (HANDLE h = try_locate_handler(ft, fccHandler, wFlags, lpbiIn, lpbiOut)) return h;
     }
 

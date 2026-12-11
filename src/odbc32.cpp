@@ -3756,8 +3756,12 @@ static WINAPI BOOL tt_SQLConfigDriverW(HWND hwndParent, WORD fRequest, LPCWSTR l
         }
         std::u16string key = args.substr(0, eq);
         std::u16string val = args.substr(eq + 1);
-        reg_set_sz_w(hk, key.c_str(), val);
+        LONG rc = reg_set_sz_w(hk, key.c_str(), val);
         reg_close(hk);
+        if (rc != ERROR_SUCCESS) {
+            inst_push_error(ODBC_ERROR_WRITING_SYSINFO_FAILED_, u"Failed to write system info");
+            return FALSE;
+        }
         return TRUE;
     }
     reg_close(hk);
