@@ -1422,6 +1422,277 @@ static WINAPI HRESULT tt_MsiGetFileSignatureInformationA(const char *path, DWORD
     return get_file_sig_info_impl(ansi_to_u16(pa.c_str()), flags, pp_cert, hash_buf, hash_len);
 }
 
+/* ================================================================== Win11 / Server 2025 MSI exports (29) */
+
+namespace {
+constexpr UINT MSI_ERR_UNKNOWN_PRODUCT = 1605;
+constexpr UINT MSI_ERR_UNKNOWN_FEATURE = 1606;
+constexpr UINT MSI_ERR_BAD_CONFIG      = 1610;
+constexpr UINT MSI_ERR_PATCH_FMT       = 1636;
+constexpr int  MSI_INSTALLSTATE_INVALIDARG = -2;
+constexpr int  MSI_INSTALLSTATE_UNKNOWN    = -1;
+
+bool msi_decompose_w(const WCHAR *desc, WCHAR prod[39], WCHAR feat[39])
+{
+    static void *s_fn;
+    auto fn = (UINT (WINAPI *)(const WCHAR *, WCHAR *, WCHAR *, WCHAR *, DWORD *))
+        tt_cached_builtin(&s_fn, "msi", "MsiDecomposeDescriptorW");
+    if (!fn) return false;
+    WCHAR comp[39] = {};
+    DWORD args_off = 0;
+    return fn(desc, prod, feat, comp, &args_off) == ERROR_SUCCESS;
+}
+} // namespace
+
+static WINAPI UINT tt_Migrate10CachedPackagesA(const char *prod_code, const char *user, const char *path, DWORD flags)
+{
+    (void)prod_code; (void)user; (void)path; (void)flags;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI UINT tt_MsiConfigureFeatureFromDescriptorW(const WCHAR *desc, int install_state)
+{
+    ustr d;
+    if (!probe_wstr(desc, d) || d.empty()) return ERROR_INVALID_PARAMETER;
+    WCHAR prod[39] = {}, feat[39] = {};
+    if (!msi_decompose_w((const WCHAR *)d.c_str(), prod, feat)) return ERROR_INVALID_PARAMETER;
+    static void *s_fn;
+    auto fn = (UINT (WINAPI *)(const WCHAR *, const WCHAR *, int))tt_cached_builtin(&s_fn, "msi", "MsiConfigureFeatureW");
+    return fn ? fn(prod, feat, install_state) : MSI_ERR_UNKNOWN_PRODUCT;
+}
+
+static WINAPI UINT tt_MsiConfigureFeatureFromDescriptorA(const char *desc, int install_state)
+{
+    std::string da;
+    if (!probe_astr(desc, da) || da.empty()) return ERROR_INVALID_PARAMETER;
+    ustr dw = ansi_to_u16(da.c_str());
+    return tt_MsiConfigureFeatureFromDescriptorW((const WCHAR *)dw.c_str(), install_state);
+}
+
+static WINAPI int tt_MsiQueryFeatureStateFromDescriptorW(const WCHAR *desc)
+{
+    ustr d;
+    if (!probe_wstr(desc, d) || d.empty()) return MSI_INSTALLSTATE_INVALIDARG;
+    WCHAR prod[39] = {}, feat[39] = {};
+    if (!msi_decompose_w((const WCHAR *)d.c_str(), prod, feat)) return MSI_INSTALLSTATE_INVALIDARG;
+    static void *s_fn;
+    auto fn = (int (WINAPI *)(const WCHAR *, const WCHAR *))tt_cached_builtin(&s_fn, "msi", "MsiQueryFeatureStateW");
+    return fn ? fn(prod, feat) : MSI_INSTALLSTATE_UNKNOWN;
+}
+
+static WINAPI int tt_MsiQueryFeatureStateFromDescriptorA(const char *desc)
+{
+    std::string da;
+    if (!probe_astr(desc, da) || da.empty()) return MSI_INSTALLSTATE_INVALIDARG;
+    ustr dw = ansi_to_u16(da.c_str());
+    return tt_MsiQueryFeatureStateFromDescriptorW((const WCHAR *)dw.c_str());
+}
+
+static WINAPI UINT tt_MsiReinstallFeatureFromDescriptorW(const WCHAR *desc, DWORD mode)
+{
+    ustr d;
+    if (!probe_wstr(desc, d) || d.empty()) return ERROR_INVALID_PARAMETER;
+    WCHAR prod[39] = {}, feat[39] = {};
+    if (!msi_decompose_w((const WCHAR *)d.c_str(), prod, feat)) return ERROR_INVALID_PARAMETER;
+    static void *s_fn;
+    auto fn = (UINT (WINAPI *)(const WCHAR *, const WCHAR *, DWORD))tt_cached_builtin(&s_fn, "msi", "MsiReinstallFeatureW");
+    return fn ? fn(prod, feat, mode) : MSI_ERR_UNKNOWN_PRODUCT;
+}
+
+static WINAPI UINT tt_MsiReinstallFeatureFromDescriptorA(const char *desc, DWORD mode)
+{
+    std::string da;
+    if (!probe_astr(desc, da) || da.empty()) return ERROR_INVALID_PARAMETER;
+    ustr dw = ansi_to_u16(da.c_str());
+    return tt_MsiReinstallFeatureFromDescriptorW((const WCHAR *)dw.c_str(), mode);
+}
+
+static WINAPI UINT tt_MsiDeleteUserDataW(const WCHAR *prod_code, const WCHAR *user_sid, DWORD ctx)
+{
+    (void)user_sid; (void)ctx;
+    ustr p;
+    if (!probe_wstr(prod_code, p) || p.empty()) return ERROR_INVALID_PARAMETER;
+    return MSI_ERR_UNKNOWN_PRODUCT;
+}
+
+static WINAPI UINT tt_MsiDeleteUserDataA(const char *prod_code, const char *user_sid, DWORD ctx)
+{
+    (void)user_sid; (void)ctx;
+    std::string p;
+    if (!probe_astr(prod_code, p) || p.empty()) return ERROR_INVALID_PARAMETER;
+    return MSI_ERR_UNKNOWN_PRODUCT;
+}
+
+static WINAPI UINT tt_MsiExtractPatchXMLDataW(const WCHAR *patch_path, DWORD reserved, WCHAR *xml_buf, DWORD *xml_cch)
+{
+    if (reserved != 0 || !xml_cch || !tt_mem_writable(xml_cch, sizeof *xml_cch)) return ERROR_INVALID_PARAMETER;
+    ustr p;
+    if (!probe_wstr(patch_path, p) || p.empty()) return ERROR_INVALID_PARAMETER;
+    if (xml_buf && *xml_cch) {
+        size_t bytes = 0;
+        if (!tt::checked_mul((size_t)*xml_cch, sizeof(WCHAR), &bytes) || !tt_mem_writable(xml_buf, bytes))
+            return ERROR_INVALID_PARAMETER;
+    }
+    *xml_cch = 0;
+    return MSI_ERR_PATCH_FMT;
+}
+
+static WINAPI UINT tt_MsiExtractPatchXMLDataA(const char *patch_path, DWORD reserved, char *xml_buf, DWORD *xml_cch)
+{
+    if (reserved != 0 || !xml_cch || !tt_mem_writable(xml_cch, sizeof *xml_cch)) return ERROR_INVALID_PARAMETER;
+    std::string p;
+    if (!probe_astr(patch_path, p) || p.empty()) return ERROR_INVALID_PARAMETER;
+    if (xml_buf && *xml_cch && !tt_mem_writable(xml_buf, *xml_cch)) return ERROR_INVALID_PARAMETER;
+    *xml_cch = 0;
+    return MSI_ERR_PATCH_FMT;
+}
+
+static WINAPI UINT tt_MsiGetProductCodeFromPackageCodeW(const WCHAR *pkg_code, WCHAR *prod_buf)
+{
+    ustr pk;
+    if (!probe_wstr(pkg_code, pk) || pk.empty() || !prod_buf || !tt_mem_writable(prod_buf, 39 * sizeof(WCHAR)))
+        return ERROR_INVALID_PARAMETER;
+    prod_buf[0] = 0;
+    return MSI_ERR_UNKNOWN_PRODUCT;
+}
+
+static WINAPI UINT tt_MsiGetProductCodeFromPackageCodeA(const char *pkg_code, char *prod_buf)
+{
+    std::string pk;
+    if (!probe_astr(pkg_code, pk) || pk.empty() || !prod_buf || !tt_mem_writable(prod_buf, 39))
+        return ERROR_INVALID_PARAMETER;
+    prod_buf[0] = 0;
+    return MSI_ERR_UNKNOWN_PRODUCT;
+}
+
+static WINAPI UINT tt_MsiGetProductInfoFromScriptW(const WCHAR *script_file, WCHAR *prod_buf, WORD *lang,
+                                                    DWORD *ver, WCHAR *name_buf, DWORD *name_cch,
+                                                    WCHAR *pkg_buf, DWORD *pkg_cch)
+{
+    (void)prod_buf; (void)lang; (void)ver; (void)name_buf; (void)name_cch; (void)pkg_buf; (void)pkg_cch;
+    ustr sf;
+    if (!probe_wstr(script_file, sf) || sf.empty()) return ERROR_INVALID_PARAMETER;
+    return ERROR_FILE_NOT_FOUND;
+}
+
+static WINAPI UINT tt_MsiGetProductInfoFromScriptA(const char *script_file, char *prod_buf, WORD *lang,
+                                                    DWORD *ver, char *name_buf, DWORD *name_cch,
+                                                    char *pkg_buf, DWORD *pkg_cch)
+{
+    (void)prod_buf; (void)lang; (void)ver; (void)name_buf; (void)name_cch; (void)pkg_buf; (void)pkg_cch;
+    std::string sf;
+    if (!probe_astr(script_file, sf) || sf.empty()) return ERROR_INVALID_PARAMETER;
+    return ERROR_FILE_NOT_FOUND;
+}
+
+static WINAPI UINT tt_MsiInstallMissingFileW(const WCHAR *prod_code, const WCHAR *file)
+{
+    ustr p, f;
+    if (!probe_wstr(prod_code, p) || p.empty() || !probe_wstr(file, f) || f.empty())
+        return ERROR_INVALID_PARAMETER;
+    return MSI_ERR_UNKNOWN_PRODUCT;
+}
+
+static WINAPI UINT tt_MsiInstallMissingFileA(const char *prod_code, const char *file)
+{
+    std::string p, f;
+    if (!probe_astr(prod_code, p) || p.empty() || !probe_astr(file, f) || f.empty())
+        return ERROR_INVALID_PARAMETER;
+    return MSI_ERR_UNKNOWN_PRODUCT;
+}
+
+static WINAPI UINT tt_MsiInvalidateFeatureCache(void) { return ERROR_SUCCESS; }
+
+static WINAPI UINT tt_MsiNotifySidChangeW(const WCHAR *old_sid, const WCHAR *new_sid)
+{
+    ustr o, n;
+    if (!probe_wstr(old_sid, o) || o.empty() || !probe_wstr(new_sid, n) || n.empty())
+        return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI UINT tt_MsiNotifySidChangeA(const char *old_sid, const char *new_sid)
+{
+    std::string o, n;
+    if (!probe_astr(old_sid, o) || o.empty() || !probe_astr(new_sid, n) || n.empty())
+        return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI UINT tt_MsiProcessAdvertiseScriptW(const WCHAR *script_file, const WCHAR *icon_folder,
+                                                  HANDLE reg_data, BOOL shortcuts, BOOL remove_items)
+{
+    (void)icon_folder; (void)reg_data; (void)shortcuts; (void)remove_items;
+    ustr sf;
+    if (!probe_wstr(script_file, sf) || sf.empty()) return ERROR_INVALID_PARAMETER;
+    return ERROR_FILE_NOT_FOUND;
+}
+
+static WINAPI UINT tt_MsiProcessAdvertiseScriptA(const char *script_file, const char *icon_folder,
+                                                  HANDLE reg_data, BOOL shortcuts, BOOL remove_items)
+{
+    (void)icon_folder; (void)reg_data; (void)shortcuts; (void)remove_items;
+    std::string sf;
+    if (!probe_astr(script_file, sf) || sf.empty()) return ERROR_INVALID_PARAMETER;
+    return ERROR_FILE_NOT_FOUND;
+}
+
+static WINAPI UINT tt_MsiSetOfflineContextW(ULONG64 flags)
+{
+    (void)flags;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI UINT tt_MsiSourceListClearMediaDiskW(const WCHAR *prod_code, const WCHAR *user_sid,
+                                                    DWORD ctx, DWORD options, DWORD disk_id)
+{
+    (void)user_sid; (void)ctx; (void)options; (void)disk_id;
+    ustr p;
+    if (!probe_wstr(prod_code, p) || p.empty()) return ERROR_INVALID_PARAMETER;
+    return MSI_ERR_UNKNOWN_PRODUCT;
+}
+
+static WINAPI UINT tt_MsiSourceListClearMediaDiskA(const char *prod_code, const char *user_sid,
+                                                    DWORD ctx, DWORD options, DWORD disk_id)
+{
+    (void)user_sid; (void)ctx; (void)options; (void)disk_id;
+    std::string p;
+    if (!probe_astr(prod_code, p) || p.empty()) return ERROR_INVALID_PARAMETER;
+    return MSI_ERR_UNKNOWN_PRODUCT;
+}
+
+static WINAPI UINT tt_MsiSourceListForceResolutionExW(const WCHAR *prod_code, const WCHAR *user_sid,
+                                                       DWORD ctx, DWORD options)
+{
+    (void)user_sid; (void)ctx; (void)options;
+    ustr p;
+    if (!probe_wstr(prod_code, p) || p.empty()) return ERROR_INVALID_PARAMETER;
+    return MSI_ERR_UNKNOWN_PRODUCT;
+}
+
+static WINAPI UINT tt_MsiSourceListForceResolutionExA(const char *prod_code, const char *user_sid,
+                                                       DWORD ctx, DWORD options)
+{
+    (void)user_sid; (void)ctx; (void)options;
+    std::string p;
+    if (!probe_astr(prod_code, p) || p.empty()) return ERROR_INVALID_PARAMETER;
+    return MSI_ERR_UNKNOWN_PRODUCT;
+}
+
+static WINAPI UINT tt_MsiVerifyDiskSpace(DWORD hInstall)
+{
+    return hInstall ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
+}
+
+static WINAPI UINT tt_QueryInstanceCount(const WCHAR *prod_code, DWORD *count)
+{
+    if (!count || !tt_mem_writable(count, sizeof *count)) return ERROR_INVALID_PARAMETER;
+    *count = 0;
+    ustr p;
+    if (!probe_wstr(prod_code, p) || p.empty()) return ERROR_INVALID_PARAMETER;
+    return ERROR_SUCCESS;
+}
+
 TT_EXPORTS("msi", msi_ext,
     TT_X(MsiDatabaseExportW), TT_X(MsiDatabaseExportA),
     TT_X(MsiDatabaseImportW), TT_X(MsiDatabaseImportA),
@@ -1433,4 +1704,20 @@ TT_EXPORTS("msi", msi_ext,
     TT_X(MsiPreviewBillboardW), TT_X(MsiPreviewBillboardA),
     TT_X(MsiBeginTransactionW), TT_X(MsiBeginTransactionA),
     TT_X(MsiJoinTransaction), TT_X(MsiEndTransaction),
-    TT_X(MsiGetFileSignatureInformationW), TT_X(MsiGetFileSignatureInformationA))
+    TT_X(MsiGetFileSignatureInformationW), TT_X(MsiGetFileSignatureInformationA),
+    TT_X(Migrate10CachedPackagesA),
+    TT_X(MsiConfigureFeatureFromDescriptorA), TT_X(MsiConfigureFeatureFromDescriptorW),
+    TT_X(MsiDeleteUserDataA), TT_X(MsiDeleteUserDataW),
+    TT_X(MsiExtractPatchXMLDataA), TT_X(MsiExtractPatchXMLDataW),
+    TT_X(MsiGetProductCodeFromPackageCodeA), TT_X(MsiGetProductCodeFromPackageCodeW),
+    TT_X(MsiGetProductInfoFromScriptA), TT_X(MsiGetProductInfoFromScriptW),
+    TT_X(MsiInstallMissingFileA), TT_X(MsiInstallMissingFileW),
+    TT_X(MsiInvalidateFeatureCache),
+    TT_X(MsiNotifySidChangeA), TT_X(MsiNotifySidChangeW),
+    TT_X(MsiProcessAdvertiseScriptA), TT_X(MsiProcessAdvertiseScriptW),
+    TT_X(MsiQueryFeatureStateFromDescriptorA), TT_X(MsiQueryFeatureStateFromDescriptorW),
+    TT_X(MsiReinstallFeatureFromDescriptorA), TT_X(MsiReinstallFeatureFromDescriptorW),
+    TT_X(MsiSetOfflineContextW),
+    TT_X(MsiSourceListClearMediaDiskA), TT_X(MsiSourceListClearMediaDiskW),
+    TT_X(MsiSourceListForceResolutionExA), TT_X(MsiSourceListForceResolutionExW),
+    TT_X(MsiVerifyDiskSpace), TT_X(QueryInstanceCount))

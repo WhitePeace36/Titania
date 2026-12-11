@@ -4034,10 +4034,142 @@ static WINAPI BOOL tt_SQLReadFileDSN(LPCSTR lpszFileName, LPCSTR lpszAppName, LP
 }
 
 /* ==========================================================================
- * Export Tables: odbc32 (118) + odbccp32 (52) + odbccu32 (36) = 206 REAL-Wine
+ * Win11 / Server 2025 odbc32.dll additional exports (24 new + 34 *A aliases)
+ * ========================================================================== */
+
+static HANDLE g_odbc_heap_malloc = nullptr;
+static DWORD g_odbc_try_wait_val = 60;
+static BYTE g_odbc_shared_data[64] = {};
+
+static WINAPI SQLRETURN tt_SQLCancelHandle(SQLSMALLINT handle_type, SQLHANDLE handle)
+{
+    if (!handle) return SQL_INVALID_HANDLE_;
+    if (handle_type == SQL_HANDLE_STMT_) return tt_SQLCancel(handle);
+    if (handle_type == SQL_HANDLE_DBC_) {
+        pthread_mutex_lock(&g_odbc_mutex);
+        bool ok = find_handle_locked(SQL_HANDLE_DBC_, handle) != nullptr;
+        pthread_mutex_unlock(&g_odbc_mutex);
+        return ok ? SQL_SUCCESS_ : SQL_INVALID_HANDLE_;
+    }
+    return SQL_INVALID_HANDLE_;
+}
+
+static WINAPI SQLRETURN tt_SQLCompleteAsync(SQLSMALLINT handle_type, SQLHANDLE handle, SQLRETURN *async_ret)
+{
+    if (!async_ret || !tt_mem_writable(async_ret, sizeof *async_ret)) return SQL_ERROR_;
+    *async_ret = SQL_SUCCESS_;
+    if (!handle || (handle_type != SQL_HANDLE_DBC_ && handle_type != SQL_HANDLE_STMT_))
+        return SQL_INVALID_HANDLE_;
+    pthread_mutex_lock(&g_odbc_mutex);
+    bool ok = find_handle_locked(handle_type, handle) != nullptr;
+    pthread_mutex_unlock(&g_odbc_mutex);
+    return ok ? SQL_SUCCESS_ : SQL_INVALID_HANDLE_;
+}
+
+static WINAPI DWORD tt_ODBCGetTryWaitValue(void)
+{
+    return __atomic_load_n(&g_odbc_try_wait_val, __ATOMIC_RELAXED);
+}
+
+static WINAPI BOOL tt_ODBCSetTryWaitValue(DWORD val)
+{
+    __atomic_store_n(&g_odbc_try_wait_val, val, __ATOMIC_RELAXED);
+    return TRUE;
+}
+
+static WINAPI SQLRETURN tt_ODBCInternalConnectW(SQLHDBC hdbc, SQLWCHAR *dsn, SQLSMALLINT dsn_len,
+                                                SQLWCHAR *uid, SQLSMALLINT uid_len,
+                                                SQLWCHAR *pwd, SQLSMALLINT pwd_len,
+                                                DWORD a8, DWORD a9)
+{
+    (void)a8; (void)a9;
+    return tt_SQLConnectW(hdbc, dsn, dsn_len, uid, uid_len, pwd, pwd_len);
+}
+
+static WINAPI BOOL tt_ODBCQualifyFileDSNW(WCHAR *fname)
+{
+    if (!fname || !tt_mem_readable(fname, sizeof(WCHAR))) return FALSE;
+    return TRUE;
+}
+
+static WINAPI DWORD tt_OpenODBCPerfData(const WCHAR *dev_names) { (void)dev_names; return ERROR_SUCCESS; }
+static WINAPI DWORD tt_CloseODBCPerfData(void) { return ERROR_SUCCESS; }
+static WINAPI DWORD tt_CollectODBCPerfData(const WCHAR *val_name, void **data, DWORD *total_bytes, DWORD *num_types)
+{
+    (void)val_name; (void)data;
+    if (total_bytes && tt_mem_writable(total_bytes, sizeof *total_bytes)) *total_bytes = 0;
+    if (num_types && tt_mem_writable(num_types, sizeof *num_types)) *num_types = 0;
+    return ERROR_SUCCESS;
+}
+
+static WINAPI SQLRETURN tt_CursorLibLockDbc(SQLHDBC h, DWORD flags) { (void)flags; return h ? SQL_SUCCESS_ : SQL_INVALID_HANDLE_; }
+static WINAPI SQLRETURN tt_CursorLibLockDesc(SQLHDESC h, DWORD flags) { (void)flags; return h ? SQL_SUCCESS_ : SQL_INVALID_HANDLE_; }
+static WINAPI SQLRETURN tt_CursorLibLockStmt(SQLHSTMT h, DWORD flags) { (void)flags; return h ? SQL_SUCCESS_ : SQL_INVALID_HANDLE_; }
+static WINAPI SQLRETURN tt_CursorLibTransact(SQLHENV henv, SQLHDBC hdbc, SQLUSMALLINT ftype)
+{ return tt_SQLTransact(henv, hdbc, ftype); }
+static WINAPI BOOL tt_LockHandle(SQLSMALLINT type, SQLHANDLE h, void **out)
+{ (void)type; if (out && tt_mem_writable(out, sizeof *out)) *out = h; return h != nullptr ? TRUE : FALSE; }
+static WINAPI void *tt_GetODBCSharedData(void) { return g_odbc_shared_data; }
+static WINAPI void tt_PostComponentError(void *err) { (void)err; }
+static WINAPI void tt_PostODBCComponentError(void *err) { (void)err; }
+static WINAPI void tt_PostODBCError(SQLSMALLINT type, SQLHANDLE h, const char *sqlstate, const char *msg)
+{ (void)type; (void)h; (void)sqlstate; (void)msg; }
+static WINAPI SQLRETURN tt_SearchStatusCode(void *err, const char *sqlstate)
+{ (void)err; (void)sqlstate; return SQL_NO_DATA_; }
+static WINAPI void tt_VFreeErrors(void *err_queue) { (void)err_queue; }
+static WINAPI SQLRETURN tt_VRetrieveDriverErrorsRowCol(SQLSMALLINT type, SQLHANDLE h, void *a3, void *a4, void *a5, void *a6)
+{ (void)type; (void)h; (void)a3; (void)a4; (void)a5; (void)a6; return SQL_NO_DATA_; }
+static WINAPI BOOL tt_ValidateErrorQueue(void *err_queue, DWORD flags) { (void)err_queue; (void)flags; return TRUE; }
+static WINAPI LONG tt_DllBidEntryPoint(void *a1, ULONG a2, const char *a3, ULONG a4, void *a5, void *a6, void *a7, void *a8, void *a9)
+{ (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; (void)a9; return 0; }
+
+/* ==========================================================================
+ * Export Tables: odbc32 (176) + odbccp32 (52) + odbccu32 (36) = 264 REAL-Wine
  * ========================================================================== */
 
 TT_EXPORTS("odbc32", odbc32,
+    { "g_hHeapMalloc", (void *)&g_odbc_heap_malloc },
+    TT_X(CloseODBCPerfData), TT_X(CollectODBCPerfData), TT_X(OpenODBCPerfData),
+    TT_X(CursorLibLockDbc), TT_X(CursorLibLockDesc), TT_X(CursorLibLockStmt), TT_X(CursorLibTransact),
+    TT_X(DllBidEntryPoint), TT_X(GetODBCSharedData), TT_X(LockHandle),
+    TT_X(ODBCGetTryWaitValue), TT_X(ODBCSetTryWaitValue), TT_X(ODBCInternalConnectW), TT_X(ODBCQualifyFileDSNW),
+    TT_X(PostComponentError), TT_X(PostODBCComponentError), TT_X(PostODBCError),
+    TT_X(SQLCancelHandle), TT_X(SQLCompleteAsync),
+    TT_X(SearchStatusCode), TT_X(VFreeErrors), TT_X(VRetrieveDriverErrorsRowCol), TT_X(ValidateErrorQueue),
+    { "SQLBrowseConnectA", (void *)tt_SQLBrowseConnect },
+    { "SQLColAttributeA", (void *)tt_SQLColAttribute },
+    { "SQLColAttributesA", (void *)tt_SQLColAttributes },
+    { "SQLColumnPrivilegesA", (void *)tt_SQLColumnPrivileges },
+    { "SQLColumnsA", (void *)tt_SQLColumns },
+    { "SQLConnectA", (void *)tt_SQLConnect },
+    { "SQLDescribeColA", (void *)tt_SQLDescribeCol },
+    { "SQLDriversA", (void *)tt_SQLDrivers },
+    { "SQLErrorA", (void *)tt_SQLError },
+    { "SQLExecDirectA", (void *)tt_SQLExecDirect },
+    { "SQLForeignKeysA", (void *)tt_SQLForeignKeys },
+    { "SQLGetConnectAttrA", (void *)tt_SQLGetConnectAttr },
+    { "SQLGetConnectOptionA", (void *)tt_SQLGetConnectOption },
+    { "SQLGetCursorNameA", (void *)tt_SQLGetCursorName },
+    { "SQLGetDescFieldA", (void *)tt_SQLGetDescField },
+    { "SQLGetDescRecA", (void *)tt_SQLGetDescRec },
+    { "SQLGetDiagFieldA", (void *)tt_SQLGetDiagField },
+    { "SQLGetInfoA", (void *)tt_SQLGetInfo },
+    { "SQLGetStmtAttrA", (void *)tt_SQLGetStmtAttr },
+    { "SQLGetTypeInfoA", (void *)tt_SQLGetTypeInfo },
+    { "SQLNativeSqlA", (void *)tt_SQLNativeSql },
+    { "SQLPrepareA", (void *)tt_SQLPrepare },
+    { "SQLPrimaryKeysA", (void *)tt_SQLPrimaryKeys },
+    { "SQLProcedureColumnsA", (void *)tt_SQLProcedureColumns },
+    { "SQLProceduresA", (void *)tt_SQLProcedures },
+    { "SQLSetConnectAttrA", (void *)tt_SQLSetConnectAttr },
+    { "SQLSetConnectOptionA", (void *)tt_SQLSetConnectOption },
+    { "SQLSetCursorNameA", (void *)tt_SQLSetCursorName },
+    { "SQLSetDescFieldA", (void *)tt_SQLSetDescField },
+    { "SQLSetStmtAttrA", (void *)tt_SQLSetStmtAttr },
+    { "SQLSpecialColumnsA", (void *)tt_SQLSpecialColumns },
+    { "SQLStatisticsA", (void *)tt_SQLStatistics },
+    { "SQLTablePrivilegesA", (void *)tt_SQLTablePrivileges },
+    { "SQLTablesA", (void *)tt_SQLTables },
     TT_X(SQLAllocConnect),
     TT_X(SQLAllocEnv),
     TT_X(SQLAllocHandle),

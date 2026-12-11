@@ -2172,7 +2172,176 @@ static WINAPI DWORD tt_RnaTerminate(HANDLE h) { (void)h; return ERROR_INVALID_HA
 static WINAPI DWORD tt_RnaUICallbackDialog(HWND hwnd, char *num, DWORD cb) { (void)hwnd; (void)num; (void)cb; return ERROR_NOT_SUPPORTED; }
 static WINAPI DWORD tt_RnaUIUsernamePassword(HWND hwnd, void *cred) { (void)hwnd; (void)cred; return ERROR_NOT_SUPPORTED; }
 
+/* ================================================================== Win11 / Server 2025 rasapi32 internal/pbk exports (51) */
+
+namespace {
+struct RasPbNode {
+    DWORD kind; /* 1=entry, 2=link, 3=phone, 4=port */
+    DWORD type;
+    std::u16string name;
+    std::u16string phone;
+};
+} // namespace
+
+static WINAPI void *tt_CreateEntryNode(BOOL fEmpty)
+{
+    auto *n = new (std::nothrow) RasPbNode{ 1, fEmpty ? 0u : 1u, {}, {} };
+    return n;
+}
+static WINAPI void tt_DestroyEntryNode(void *node) { delete (RasPbNode *)node; }
+static WINAPI void *tt_DuplicateEntryNode(void *node)
+{
+    if (!node) return nullptr;
+    auto *src = (RasPbNode *)node;
+    return new (std::nothrow) RasPbNode(*src);
+}
+static WINAPI void *tt_CreateLinkNode(void) { return new (std::nothrow) RasPbNode{ 2, 0, {}, {} }; }
+static WINAPI void tt_DestroyLinkNode(void *node) { delete (RasPbNode *)node; }
+static WINAPI void *tt_CreatePhoneNode(void) { return new (std::nothrow) RasPbNode{ 3, 0, {}, {} }; }
+static WINAPI void tt_DestroyPhoneNode(void *node) { delete (RasPbNode *)node; }
+static WINAPI void *tt_DuplicatePhoneNode(void *node)
+{
+    if (!node) return nullptr;
+    return new (std::nothrow) RasPbNode(*(RasPbNode *)node);
+}
+static WINAPI void *tt_CreatePortNode(void) { return new (std::nothrow) RasPbNode{ 4, 0, {}, {} }; }
+static WINAPI void tt_DestroyPortNode(void *node) { delete (RasPbNode *)node; }
+
+static WINAPI DWORD tt_ChangeEntryType(void *pbk, void *node, DWORD new_type)
+{
+    (void)pbk;
+    if (!node) return ERROR_INVALID_PARAMETER;
+    ((RasPbNode *)node)->type = new_type;
+    return 0;
+}
+
+static WINAPI DWORD tt_ComputeHashFromEntryName(const WCHAR *name)
+{
+    if (!name || !tt_mem_readable(name, sizeof(WCHAR))) return 0;
+    DWORD h = 2166136261u;
+    for (size_t i = 0; i < 256; i++) {
+        WCHAR c = 0;
+        if (!tt_mem_readable(name + i, sizeof c)) break;
+        memcpy(&c, name + i, sizeof c);
+        if (!c) break;
+        if (c >= u'A' && c <= u'Z') c += 32;
+        h = (h ^ (DWORD)c) * 16777619u;
+    }
+    return h;
+}
+
+static WINAPI DWORD tt_CopyToPbport(void *dst, const void *src) { (void)dst; (void)src; return 0; }
+static WINAPI BOOL tt_DoesProtocolListInfoContain(const void *list, DWORD proto) { (void)list; (void)proto; return FALSE; }
+static WINAPI BOOL tt_IsProtocolListInfoEmpty(const void *list) { return list == nullptr ? TRUE : FALSE; }
+static WINAPI BOOL tt_IsProtocolListInfoValid(const void *list) { return list != nullptr ? TRUE : FALSE; }
+
+static WINAPI DWORD tt_DwGetCustomAuthData(const WCHAR *pbk, const WCHAR *entry, BYTE *data, DWORD *cb)
+{ return tt_RasGetCustomAuthDataW(pbk, entry, data, cb); }
+static WINAPI DWORD tt_DwSetCustomAuthData(const WCHAR *pbk, const WCHAR *entry, BYTE *data, DWORD cb)
+{ return tt_RasSetCustomAuthDataW(pbk, entry, data, cb); }
+static WINAPI DWORD tt_DwGetCustomDllEntryPoint(const WCHAR *dll, BOOL fAdmin, void **fn)
+{ (void)dll; (void)fAdmin; if (fn && tt_mem_writable(fn, sizeof *fn)) *fn = nullptr; return ERROR_FILE_NOT_FOUND; }
+static WINAPI DWORD tt_DwGetEntryMode(const WCHAR *pbk, const WCHAR *entry, DWORD *mode)
+{
+    (void)pbk; (void)entry;
+    if (!mode || !tt_mem_writable(mode, sizeof *mode)) return ERROR_INVALID_PARAMETER;
+    *mode = 0;
+    return 0;
+}
+
+static WINAPI DWORD tt_EnableOrDisableNetComponent(const WCHAR *comp, BOOL enable)
+{ (void)comp; (void)enable; return 0; }
+static WINAPI BOOL tt_FIsNetComponentListed(const WCHAR *comp, void *list)
+{ (void)comp; (void)list; return FALSE; }
+static WINAPI void *tt_EntryNodeFromName(void *list, const WCHAR *name) { (void)list; (void)name; return nullptr; }
+static WINAPI void *tt_GetFirstPhoneNode(void *link) { (void)link; return nullptr; }
+static WINAPI DWORD tt_GetCountryCodeAndID(DWORD *country_id, DWORD *country_code)
+{
+    if (country_id && tt_mem_writable(country_id, sizeof *country_id)) *country_id = 1;
+    if (country_code && tt_mem_writable(country_code, sizeof *country_code)) *country_code = 1;
+    return 0;
+}
+static WINAPI DWORD tt_GetOverridableParam(const WCHAR *pbk, const WCHAR *entry, DWORD param, void *val)
+{ (void)pbk; (void)entry; (void)param; (void)val; return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY; }
+static WINAPI DWORD tt_GetPbkAndEntryName(const WCHAR *pbk, const WCHAR *entry, DWORD flags, WCHAR *out_pbk, WCHAR *out_entry)
+{
+    (void)pbk; (void)entry; (void)flags;
+    if (out_pbk && tt_mem_writable(out_pbk, sizeof(WCHAR))) out_pbk[0] = 0;
+    if (out_entry && tt_mem_writable(out_entry, sizeof(WCHAR))) out_entry[0] = 0;
+    return 0;
+}
+static WINAPI BOOL tt_GetPhonebookDirectory(DWORD mode, WCHAR *buf)
+{
+    (void)mode;
+    if (!buf || !tt_mem_writable(buf, 32 * sizeof(WCHAR))) return FALSE;
+    static const char16_t kDir[] = u"C:\\ProgramData\\Microsoft\\Network\\Connections\\Pbk\\";
+    memcpy(buf, kDir, sizeof kDir);
+    return TRUE;
+}
+static WINAPI BOOL tt_GetPersonalPhonebookPath(const WCHAR *dir, WCHAR *buf)
+{
+    (void)dir;
+    if (!buf || !tt_mem_writable(buf, 64 * sizeof(WCHAR))) return FALSE;
+    static const char16_t kP[] = u"C:\\ProgramData\\Microsoft\\Network\\Connections\\Pbk\\rasphone.pbk";
+    memcpy(buf, kP, sizeof kP);
+    return TRUE;
+}
+static WINAPI BOOL tt_GetPublicPhonebookPath(WCHAR *buf)
+{
+    return tt_GetPersonalPhonebookPath(nullptr, buf);
+}
+static WINAPI DWORD tt_GetPreferredDestinationForEntry(const WCHAR *pbk, const WCHAR *entry, WCHAR *dest, DWORD *cch)
+{
+    (void)pbk; (void)entry; (void)dest;
+    if (cch && tt_mem_writable(cch, sizeof *cch)) *cch = 0;
+    return ERROR_CANNOT_FIND_PHONEBOOK_ENTRY;
+}
+static WINAPI BOOL tt_IsCredentialIsolationEnabled(void) { return FALSE; }
+static WINAPI BOOL tt_IsPublicPhonebook(const WCHAR *pbk) { return tt_RasIsPublicPhonebook(pbk); }
+static WINAPI BOOL tt_IsRouterPhonebook(const WCHAR *pbk) { (void)pbk; return FALSE; }
+static WINAPI BOOL tt_IsValidPbportForVPNStrategy(const void *port, DWORD strategy)
+{ (void)port; (void)strategy; return FALSE; }
+static WINAPI DWORD tt_LoadPortsList2(HANDLE h, void *list, BOOL fRouter)
+{ (void)h; (void)list; (void)fRouter; return 0; }
+static WINAPI DWORD tt_PbdevicetypeFromPszType(const WCHAR *psz_type) { (void)psz_type; return 0; }
+static WINAPI DWORD tt_RdtFromPbdt(DWORD pbdt, DWORD flags) { (void)pbdt; (void)flags; return 0; }
+static WINAPI DWORD tt_ReadPhonebookFile(const WCHAR *path, void *user, const WCHAR *entry, DWORD flags, void *out)
+{ (void)path; (void)user; (void)entry; (void)flags; (void)out; return ERROR_FILE_NOT_FOUND; }
+static WINAPI void tt_ClosePhonebookFile(void *file) { (void)file; }
+static WINAPI DWORD tt_WritePhonebookFile(void *file, const WCHAR *section) { (void)file; (void)section; return 0; }
+static WINAPI DWORD tt_RasGetErrorStringEx(UINT err, WCHAR *buf, DWORD cch, DWORD flags)
+{ (void)flags; return tt_RasGetErrorStringW(err, buf, cch); }
+static WINAPI BOOL tt_RasMobileCore(void) { return FALSE; }
+static WINAPI void tt_RasParserSetThreadHandle(HANDLE h) { (void)h; }
+static WINAPI DWORD tt_RasRemoveToastNotification(const WCHAR *entry) { (void)entry; return 0; }
+static WINAPI DWORD tt_RasShowToastNotificationEx(const WCHAR *entry, const WCHAR *title, const WCHAR *body, DWORD flags)
+{ (void)entry; (void)title; (void)body; (void)flags; return 0; }
+static WINAPI DWORD tt_RasWriteSharedPbkOptions(const WCHAR *pbk, DWORD flags) { (void)pbk; (void)flags; return 0; }
+static WINAPI void tt_SetDefaultModemSettings(void *link) { (void)link; }
+static WINAPI DWORD tt_UnInitializeRAS(void) { tt_DwRasUninitialize(); return 0; }
+static WINAPI DWORD tt_UpdatePreferredVPNDestinationInRegistry(const WCHAR *entry, const WCHAR *dest)
+{ (void)entry; (void)dest; return 0; }
+static WINAPI BOOL tt_ValidateEntryName(const WCHAR *entry)
+{ return tt_RasValidateEntryNameW(nullptr, entry) == 0 ? TRUE : FALSE; }
+
 TT_EXPORTS("rasapi32", rasapi32,
+    /* Win11 / Server 2025 internal/pbk completion (51) */
+    TT_X(ChangeEntryType), TT_X(ClosePhonebookFile), TT_X(ComputeHashFromEntryName), TT_X(CopyToPbport),
+    TT_X(CreateEntryNode), TT_X(CreateLinkNode), TT_X(CreatePhoneNode), TT_X(CreatePortNode),
+    TT_X(DestroyEntryNode), TT_X(DestroyLinkNode), TT_X(DestroyPhoneNode), TT_X(DestroyPortNode),
+    TT_X(DoesProtocolListInfoContain), TT_X(DuplicateEntryNode), TT_X(DuplicatePhoneNode),
+    TT_X(DwGetCustomAuthData), TT_X(DwGetCustomDllEntryPoint), TT_X(DwGetEntryMode), TT_X(DwSetCustomAuthData),
+    TT_X(EnableOrDisableNetComponent), TT_X(EntryNodeFromName), TT_X(FIsNetComponentListed),
+    TT_X(GetCountryCodeAndID), TT_X(GetFirstPhoneNode), TT_X(GetOverridableParam), TT_X(GetPbkAndEntryName),
+    TT_X(GetPersonalPhonebookPath), TT_X(GetPhonebookDirectory), TT_X(GetPreferredDestinationForEntry),
+    TT_X(GetPublicPhonebookPath), TT_X(IsCredentialIsolationEnabled), TT_X(IsProtocolListInfoEmpty),
+    TT_X(IsProtocolListInfoValid), TT_X(IsPublicPhonebook), TT_X(IsRouterPhonebook),
+    TT_X(IsValidPbportForVPNStrategy), TT_X(LoadPortsList2), TT_X(PbdevicetypeFromPszType),
+    TT_X(RasGetErrorStringEx), TT_X(RasMobileCore), TT_X(RasParserSetThreadHandle),
+    TT_X(RasRemoveToastNotification), TT_X(RasShowToastNotificationEx), TT_X(RasWriteSharedPbkOptions),
+    TT_X(RdtFromPbdt), TT_X(ReadPhonebookFile), TT_X(SetDefaultModemSettings),
+    TT_X(UnInitializeRAS), TT_X(UpdatePreferredVPNDestinationInRegistry), TT_X(ValidateEntryName),
+    TT_X(WritePhonebookFile),
     TT_X(RasEnumConnectionsW), TT_X(RasEnumConnectionsA), TT_X(RasEnumEntriesW), TT_X(RasEnumEntriesA),
     TT_X(RasEnumDevicesW), TT_X(RasEnumDevicesA),
     TT_X(RasGetConnectStatusW), TT_X(RasGetConnectStatusA), TT_X(RasHangUpW), TT_X(RasHangUpA),

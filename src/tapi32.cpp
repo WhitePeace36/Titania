@@ -1057,7 +1057,269 @@ static WINAPI LONG tt_tapiRequestMediaCall(void *hwnd, WPARAM wparam, const char
     return TAPIERR_NOREQUESTRECIPIENT_;
 }
 
+/* ================================================================== Win11 / Server 2025 tapi32 completion (95 exports) */
+
+namespace {
+
+pthread_mutex_t g_mmc_mu = PTHREAD_MUTEX_INITIALIZER;
+DWORD g_mmc_next = 0x4D4D0001u;
+std::unordered_map<DWORD, bool> g_mmc_apps;
+
+bool mmc_valid(DWORD h)
+{
+    tt::ScopedLock lk(g_mmc_mu);
+    return g_mmc_apps.find(h) != g_mmc_apps.end();
+}
+
+} // namespace
+
+/* ---- 1. Wide counterparts (31 new + tapiRequestMediaCallA alias = 32) ---- */
+static WINAPI LONG tt_lineBlindTransferW(HCALL_ hc, const WCHAR *dest, DWORD cc)
+{ (void)hc; (void)dest; (void)cc; return LINEERR_INVALCALLHANDLE_; }
+static WINAPI LONG tt_lineConfigDialogEditW(DWORD dev, void *hwnd, const WCHAR *cls, const void *in, DWORD insz, void *out)
+{ (void)dev; (void)hwnd; (void)cls; (void)in; (void)insz; (void)out; return LINEERR_BADDEVICEID_; }
+static WINAPI LONG tt_lineForwardW(HLINE_ hl, DWORD all, DWORD addr, const void *list, DWORD rings, HCALL_ *cc, const void *cp)
+{ (void)hl; (void)all; (void)addr; (void)list; (void)rings; (void)cc; (void)cp; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineGatherDigitsW(HCALL_ hc, DWORD modes, WCHAR *buf, DWORD num, const WCHAR *term, DWORD ft, DWORD idt)
+{ (void)hc; (void)modes; (void)buf; (void)num; (void)term; (void)ft; (void)idt; return LINEERR_INVALCALLHANDLE_; }
+static WINAPI LONG tt_lineGenerateDigitsW(HCALL_ hc, DWORD mode, const WCHAR *digs, DWORD dur)
+{ (void)hc; (void)mode; (void)digs; (void)dur; return LINEERR_INVALCALLHANDLE_; }
+static WINAPI LONG tt_lineGetAddressCapsW(HLINEAPP_ app, DWORD dev, DWORD addr, DWORD ver, DWORD ext, void *caps)
+{
+    (void)dev; (void)addr; (void)ver; (void)ext; (void)caps;
+    return valid_line_app(app) ? LINEERR_BADDEVICEID_ : LINEERR_INVALAPPHANDLE_;
+}
+static WINAPI LONG tt_lineGetAddressIDW(HLINE_ hl, DWORD *id, DWORD mode, const WCHAR *addr, DWORD sz)
+{ (void)hl; (void)id; (void)mode; (void)addr; (void)sz; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineGetAddressStatusW(HLINE_ hl, DWORD addr, void *st)
+{ (void)hl; (void)addr; (void)st; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineGetAppPriorityW(const WCHAR *app, DWORD media, const void *ext, DWORD req, void *ext_name, DWORD *prio)
+{ (void)app; (void)media; (void)ext; (void)req; (void)ext_name; (void)prio; return LINEERR_OPERATIONUNAVAIL_; }
+static WINAPI LONG tt_lineGetLineDevStatusW(HLINE_ hl, void *st)
+{ (void)hl; (void)st; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineGetRequestW(HLINEAPP_ app, DWORD mode, void *buf)
+{ (void)mode; (void)buf; return valid_line_app(app) ? LINEERR_NOREQUEST_ : LINEERR_INVALAPPHANDLE_; }
+static WINAPI LONG tt_lineHandoffW(HCALL_ hc, const WCHAR *file, DWORD media)
+{ (void)hc; (void)file; (void)media; return LINEERR_INVALCALLHANDLE_; }
+static WINAPI LONG tt_lineParkW(HCALL_ hc, DWORD mode, const WCHAR *dir, void *non_dir)
+{ (void)hc; (void)mode; (void)dir; (void)non_dir; return LINEERR_INVALCALLHANDLE_; }
+static WINAPI LONG tt_linePickupW(HLINE_ hl, DWORD addr, HCALL_ *hc, const WCHAR *dest, const WCHAR *grp)
+{ (void)hl; (void)addr; (void)hc; (void)dest; (void)grp; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_linePrepareAddToConferenceW(HCALL_ hconf, HCALL_ *hcons, const void *cp)
+{ (void)hconf; (void)hcons; (void)cp; return LINEERR_INVALCALLHANDLE_; }
+static WINAPI LONG tt_lineRedirectW(HCALL_ hc, const WCHAR *dest, DWORD cc)
+{ (void)hc; (void)dest; (void)cc; return LINEERR_INVALCALLHANDLE_; }
+static WINAPI LONG tt_lineSetAppPriorityW(const WCHAR *app, DWORD media, const void *ext, DWORD req, const WCHAR *name, DWORD prio)
+{ (void)app; (void)media; (void)ext; (void)req; (void)name; (void)prio; return LINEERR_OPERATIONUNAVAIL_; }
+static WINAPI LONG tt_lineSetTollListW(HLINEAPP_ app, DWORD dev, const WCHAR *addr, DWORD opt)
+{
+    std::string a;
+    if (addr) {
+        size_t n = 0;
+        if (!tt_safe_strnlen(addr, sizeof(WCHAR), 512, &n)) return LINEERR_INVALPOINTER_;
+        for (size_t i = 0; i < n; i++) a.push_back(addr[i] < 128 ? (char)addr[i] : '?');
+    }
+    return tt_lineSetTollListA(app, dev, addr ? a.c_str() : nullptr, opt);
+}
+static WINAPI LONG tt_lineSetupConferenceW(HCALL_ hc, HLINE_ hl, HCALL_ *hconf, HCALL_ *hcons, DWORD np, const void *cp)
+{ (void)hc; (void)hl; (void)hconf; (void)hcons; (void)np; (void)cp; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineSetupTransferW(HCALL_ hc, HCALL_ *hcons, const void *cp)
+{ (void)hc; (void)hcons; (void)cp; return LINEERR_INVALCALLHANDLE_; }
+static WINAPI LONG tt_lineUnparkW(HLINE_ hl, DWORD addr, HCALL_ *hc, const WCHAR *dest)
+{ (void)hl; (void)addr; (void)hc; (void)dest; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_phoneConfigDialogW(DWORD dev, void *hwnd, const WCHAR *cls)
+{ (void)dev; (void)hwnd; (void)cls; return PHONEERR_BADDEVICEID_; }
+static WINAPI LONG tt_phoneGetButtonInfoW(HPHONE_ hp, DWORD id, void *info)
+{ (void)hp; (void)id; (void)info; return PHONEERR_INVALPHONEHANDLE_; }
+static WINAPI LONG tt_phoneGetDevCapsW(HPHONEAPP_ app, DWORD dev, DWORD ver, DWORD ext, void *caps)
+{
+    (void)dev; (void)ver; (void)ext; (void)caps;
+    return valid_phone_app(app) ? PHONEERR_BADDEVICEID_ : PHONEERR_INVALAPPHANDLE_;
+}
+static WINAPI LONG tt_phoneGetIDW(HPHONE_ hp, void *id, const WCHAR *cls)
+{ (void)hp; (void)id; (void)cls; return PHONEERR_INVALPHONEHANDLE_; }
+static WINAPI LONG tt_phoneGetIconW(DWORD dev, const WCHAR *cls, void **hicon)
+{ (void)dev; (void)cls; (void)hicon; return PHONEERR_BADDEVICEID_; }
+static WINAPI LONG tt_phoneGetStatusW(HPHONE_ hp, void *st)
+{ (void)hp; (void)st; return PHONEERR_INVALPHONEHANDLE_; }
+static WINAPI LONG tt_phoneSetButtonInfoW(HPHONE_ hp, DWORD id, const void *info)
+{ (void)hp; (void)id; (void)info; return PHONEERR_INVALPHONEHANDLE_; }
+static WINAPI LONG tt_tapiRequestMakeCallW(const WCHAR *dest, const WCHAR *app, const WCHAR *party, const WCHAR *cmt)
+{
+    (void)app; (void)party; (void)cmt;
+    size_t n = 0;
+    if (!dest || !tt_safe_strnlen(dest, sizeof(WCHAR), 512, &n) || n == 0) return TAPIERR_INVALDESTADDRESS_;
+    return TAPIERR_NOREQUESTRECIPIENT_;
+}
+static WINAPI LONG tt_tapiRequestMediaCallW(void *hwnd, WPARAM wp, const WCHAR *cls, const WCHAR *id,
+                                            DWORD id_sz, DWORD sec, const WCHAR *dest, const WCHAR *app,
+                                            const WCHAR *party, const WCHAR *cmt)
+{
+    (void)hwnd; (void)wp; (void)cls; (void)id; (void)id_sz; (void)sec;
+    (void)dest; (void)app; (void)party; (void)cmt;
+    return TAPIERR_NOREQUESTRECIPIENT_;
+}
+
+/* ---- 2. TAPI 2.x ACD / Agent / Queue / Proxy / CallQoS (34) ---- */
+static WINAPI LONG tt_lineAgentSpecific(HLINE_ hl, DWORD addr, DWORD ext_id, void *params, DWORD sz)
+{ (void)hl; (void)addr; (void)ext_id; (void)params; (void)sz; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineCreateAgentA(HLINE_ hl, const char *agent_id, const char *pin, DWORD *hagent)
+{ (void)hl; (void)agent_id; (void)pin; (void)hagent; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineCreateAgentW(HLINE_ hl, const WCHAR *agent_id, const WCHAR *pin, DWORD *hagent)
+{ (void)hl; (void)agent_id; (void)pin; (void)hagent; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineCreateAgentSessionA(HLINE_ hl, DWORD hagent, const char *pin, DWORD addr, const void *gid, DWORD *hsess)
+{ (void)hl; (void)hagent; (void)pin; (void)addr; (void)gid; (void)hsess; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineCreateAgentSessionW(HLINE_ hl, DWORD hagent, const WCHAR *pin, DWORD addr, const void *gid, DWORD *hsess)
+{ (void)hl; (void)hagent; (void)pin; (void)addr; (void)gid; (void)hsess; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineGetAgentActivityListA(HLINE_ hl, DWORD addr, void *list)
+{ (void)hl; (void)addr; (void)list; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineGetAgentActivityListW(HLINE_ hl, DWORD addr, void *list)
+{ (void)hl; (void)addr; (void)list; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineGetAgentCapsA(HLINEAPP_ app, DWORD dev, DWORD addr, DWORD ver, void *caps)
+{ (void)dev; (void)addr; (void)ver; (void)caps; return valid_line_app(app) ? LINEERR_BADDEVICEID_ : LINEERR_INVALAPPHANDLE_; }
+static WINAPI LONG tt_lineGetAgentCapsW(HLINEAPP_ app, DWORD dev, DWORD addr, DWORD ver, void *caps)
+{ (void)dev; (void)addr; (void)ver; (void)caps; return valid_line_app(app) ? LINEERR_BADDEVICEID_ : LINEERR_INVALAPPHANDLE_; }
+static WINAPI LONG tt_lineGetAgentGroupListA(HLINE_ hl, DWORD addr, void *list)
+{ (void)hl; (void)addr; (void)list; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineGetAgentGroupListW(HLINE_ hl, DWORD addr, void *list)
+{ (void)hl; (void)addr; (void)list; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineGetAgentInfo(HLINE_ hl, DWORD hagent, void *info)
+{ (void)hl; (void)hagent; (void)info; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineGetAgentSessionInfo(HLINE_ hl, DWORD hsess, void *info)
+{ (void)hl; (void)hsess; (void)info; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineGetAgentSessionList(HLINE_ hl, DWORD hagent, void *list)
+{ (void)hl; (void)hagent; (void)list; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineGetAgentStatusA(HLINE_ hl, DWORD addr, void *st)
+{ (void)hl; (void)addr; (void)st; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineGetAgentStatusW(HLINE_ hl, DWORD addr, void *st)
+{ (void)hl; (void)addr; (void)st; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineGetGroupListA(HLINE_ hl, void *list) { (void)hl; (void)list; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineGetGroupListW(HLINE_ hl, void *list) { (void)hl; (void)list; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineGetProxyStatus(HLINEAPP_ app, DWORD dev, DWORD ver, void *st)
+{ (void)dev; (void)ver; (void)st; return valid_line_app(app) ? LINEERR_BADDEVICEID_ : LINEERR_INVALAPPHANDLE_; }
+static WINAPI LONG tt_lineGetQueueInfo(HLINE_ hl, DWORD qid, void *info)
+{ (void)hl; (void)qid; (void)info; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineGetQueueListA(HLINE_ hl, const void *gid, void *list)
+{ (void)hl; (void)gid; (void)list; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineGetQueueListW(HLINE_ hl, const void *gid, void *list)
+{ (void)hl; (void)gid; (void)list; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineProxyMessage(HLINE_ hl, HCALL_ hc, DWORD msg, DWORD p1, DWORD p2, DWORD p3)
+{ (void)hl; (void)hc; (void)msg; (void)p1; (void)p2; (void)p3; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineProxyResponse(HLINE_ hl, void *req, DWORD res)
+{ (void)hl; (void)req; (void)res; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineSetAgentActivity(HLINE_ hl, DWORD addr, DWORD act_id)
+{ (void)hl; (void)addr; (void)act_id; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineSetAgentGroup(HLINE_ hl, DWORD addr, const void *list)
+{ (void)hl; (void)addr; (void)list; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineSetAgentMeasurementPeriod(HLINE_ hl, DWORD hagent, DWORD period)
+{ (void)hl; (void)hagent; (void)period; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineSetAgentSessionState(HLINE_ hl, DWORD hsess, DWORD state, DWORD next)
+{ (void)hl; (void)hsess; (void)state; (void)next; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineSetAgentState(HLINE_ hl, DWORD addr, DWORD state, DWORD next)
+{ (void)hl; (void)addr; (void)state; (void)next; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineSetAgentStateEx(HLINE_ hl, DWORD hagent, DWORD state, DWORD next)
+{ (void)hl; (void)hagent; (void)state; (void)next; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineSetCallData(HCALL_ hc, const void *data, DWORD sz)
+{ (void)hc; (void)data; (void)sz; return LINEERR_INVALCALLHANDLE_; }
+static WINAPI LONG tt_lineSetCallQualityOfService(HCALL_ hc, const void *send_fs, DWORD send_sz, const void *recv_fs, DWORD recv_sz)
+{ (void)hc; (void)send_fs; (void)send_sz; (void)recv_fs; (void)recv_sz; return LINEERR_INVALCALLHANDLE_; }
+static WINAPI LONG tt_lineSetCallTreatment(HCALL_ hc, DWORD treat)
+{ (void)hc; (void)treat; return LINEERR_INVALCALLHANDLE_; }
+static WINAPI LONG tt_lineSetLineDevStatus(HLINE_ hl, DWORD bits, DWORD set)
+{ (void)hl; (void)bits; (void)set; return LINEERR_INVALLINEHANDLE_; }
+static WINAPI LONG tt_lineSetQueueMeasurementPeriod(HLINE_ hl, DWORD qid, DWORD period)
+{ (void)hl; (void)qid; (void)period; return LINEERR_INVALLINEHANDLE_; }
+
+/* ---- 3. MMC Management Console APIs (16) ---- */
+static WINAPI LONG tt_MMCInitialize(const WCHAR *server, DWORD *hmmc, void *cb, void *param)
+{
+    (void)server; (void)cb; (void)param;
+    if (!hmmc || !tt_mem_writable(hmmc, sizeof *hmmc)) return LINEERR_INVALPOINTER_;
+    tt::ScopedLock lk(g_mmc_mu);
+    DWORD h = g_mmc_next++;
+    g_mmc_apps[h] = true;
+    *hmmc = h;
+    return 0;
+}
+static WINAPI LONG tt_MMCShutdown(DWORD hmmc)
+{
+    tt::ScopedLock lk(g_mmc_mu);
+    return g_mmc_apps.erase(hmmc) ? 0 : LINEERR_INVALAPPHANDLE_;
+}
+static WINAPI LONG tt_MMCAddProvider(DWORD hmmc, const WCHAR *fname, void *hwnd, DWORD *perm_id)
+{ (void)fname; (void)hwnd; (void)perm_id; return mmc_valid(hmmc) ? LINEERR_OPERATIONUNAVAIL_ : LINEERR_INVALAPPHANDLE_; }
+static WINAPI LONG tt_MMCConfigProvider(DWORD hmmc, void *hwnd, DWORD perm_id)
+{ (void)hwnd; (void)perm_id; return mmc_valid(hmmc) ? LINEERR_OPERATIONUNAVAIL_ : LINEERR_INVALAPPHANDLE_; }
+static WINAPI LONG tt_MMCRemoveProvider(DWORD hmmc, void *hwnd, DWORD perm_id)
+{ (void)hwnd; (void)perm_id; return mmc_valid(hmmc) ? LINEERR_OPERATIONUNAVAIL_ : LINEERR_INVALAPPHANDLE_; }
+static WINAPI LONG tt_MMCGetAvailableProviders(DWORD hmmc, void *list)
+{ (void)list; return mmc_valid(hmmc) ? 0 : LINEERR_INVALAPPHANDLE_; }
+static WINAPI LONG tt_MMCGetProviderList(DWORD hmmc, void *list)
+{ (void)list; return mmc_valid(hmmc) ? 0 : LINEERR_INVALAPPHANDLE_; }
+static WINAPI LONG tt_MMCGetDeviceFlags(DWORD hmmc, BOOL is_line, DWORD pid, DWORD dev, DWORD *flags)
+{ (void)is_line; (void)pid; (void)dev; if (flags && tt_mem_writable(flags, sizeof *flags)) *flags = 0; return mmc_valid(hmmc) ? 0 : LINEERR_INVALAPPHANDLE_; }
+static WINAPI LONG tt_MMCGetLineInfo(DWORD hmmc, void *info) { (void)info; return mmc_valid(hmmc) ? 0 : LINEERR_INVALAPPHANDLE_; }
+static WINAPI LONG tt_MMCSetLineInfo(DWORD hmmc, const void *info) { (void)info; return mmc_valid(hmmc) ? 0 : LINEERR_INVALAPPHANDLE_; }
+static WINAPI LONG tt_MMCGetLineStatus(DWORD hmmc, void *hwnd, DWORD pid, DWORD dev, void *st)
+{ (void)hwnd; (void)pid; (void)dev; (void)st; return mmc_valid(hmmc) ? LINEERR_BADDEVICEID_ : LINEERR_INVALAPPHANDLE_; }
+static WINAPI LONG tt_MMCGetPhoneInfo(DWORD hmmc, void *info) { (void)info; return mmc_valid(hmmc) ? 0 : LINEERR_INVALAPPHANDLE_; }
+static WINAPI LONG tt_MMCSetPhoneInfo(DWORD hmmc, const void *info) { (void)info; return mmc_valid(hmmc) ? 0 : LINEERR_INVALAPPHANDLE_; }
+static WINAPI LONG tt_MMCGetPhoneStatus(DWORD hmmc, void *hwnd, DWORD pid, DWORD dev, void *st)
+{ (void)hwnd; (void)pid; (void)dev; (void)st; return mmc_valid(hmmc) ? PHONEERR_BADDEVICEID_ : PHONEERR_INVALAPPHANDLE_; }
+static WINAPI LONG tt_MMCGetServerConfig(DWORD hmmc, void *cfg) { (void)cfg; return mmc_valid(hmmc) ? 0 : LINEERR_INVALAPPHANDLE_; }
+static WINAPI LONG tt_MMCSetServerConfig(DWORD hmmc, const void *cfg) { (void)cfg; return mmc_valid(hmmc) ? 0 : LINEERR_INVALAPPHANDLE_; }
+
+/* ---- 4. Internal TAPI helpers (13) ---- */
+static WINAPI LONG tt_GetTapi16CallbackMsg(void *msg, DWORD flags) { (void)msg; (void)flags; return 0; }
+static WINAPI LONG tt_LAddrParamsInited(void *params) { (void)params; return 0; }
+static WINAPI LONG tt_LOpenDialAsst(void *hwnd, const WCHAR *addr, const WCHAR *app, const WCHAR *party, const WCHAR *cmt)
+{ (void)hwnd; (void)addr; (void)app; (void)party; (void)cmt; return TAPIERR_NOREQUESTRECIPIENT_; }
+static WINAPI INT_PTR tt_LocWizardDlgProc(void *hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{ (void)hwnd; (void)msg; (void)wp; (void)lp; return 0; }
+static WINAPI DWORD tt_NonAsyncEventThread(void *param) { (void)param; return 0; }
+static WINAPI LRESULT tt_TAPIWndProc(void *hwnd, UINT msg, WPARAM wp, LPARAM lp)
+{ (void)hwnd; (void)msg; (void)wp; (void)lp; return 0; }
+static WINAPI void tt_TUISPIDLLCallback(DWORD obj, DWORD type, void *params, DWORD sz)
+{ (void)obj; (void)type; (void)params; (void)sz; }
+static WINAPI LONG tt_internalConfig(void *hwnd, DWORD dev, DWORD flags) { (void)hwnd; (void)dev; (void)flags; return LINEERR_OPERATIONUNAVAIL_; }
+static WINAPI LONG tt_internalCreateDefLocation(void) { return 0; }
+static WINAPI LONG tt_internalNewLocationW(const WCHAR *name) { (void)name; return 0; }
+static WINAPI LONG tt_internalPerformance(void *perf) { (void)perf; return 0; }
+static WINAPI LONG tt_internalRemoveLocation(DWORD loc_id) { (void)loc_id; return 0; }
+static WINAPI LONG tt_internalRenameLocationW(const WCHAR *old_name, const WCHAR *new_name) { (void)old_name; (void)new_name; return 0; }
+
 TT_EXPORTS("tapi32", tapi32_api,
+    /* Win11 / Server 2025 completion (95) */
+    TT_X(GetTapi16CallbackMsg), TT_X(LAddrParamsInited), TT_X(LOpenDialAsst), TT_X(LocWizardDlgProc),
+    TT_X(MMCAddProvider), TT_X(MMCConfigProvider), TT_X(MMCGetAvailableProviders), TT_X(MMCGetDeviceFlags),
+    TT_X(MMCGetLineInfo), TT_X(MMCGetLineStatus), TT_X(MMCGetPhoneInfo), TT_X(MMCGetPhoneStatus),
+    TT_X(MMCGetProviderList), TT_X(MMCGetServerConfig), TT_X(MMCInitialize), TT_X(MMCRemoveProvider),
+    TT_X(MMCSetLineInfo), TT_X(MMCSetPhoneInfo), TT_X(MMCSetServerConfig), TT_X(MMCShutdown),
+    TT_X(NonAsyncEventThread), TT_X(TAPIWndProc), TT_X(TUISPIDLLCallback),
+    TT_X(internalConfig), TT_X(internalCreateDefLocation), TT_X(internalNewLocationW),
+    TT_X(internalPerformance), TT_X(internalRemoveLocation), TT_X(internalRenameLocationW),
+    TT_X(lineAgentSpecific), TT_X(lineBlindTransferW), TT_X(lineConfigDialogEditW),
+    TT_X(lineCreateAgentA), TT_X(lineCreateAgentW), TT_X(lineCreateAgentSessionA), TT_X(lineCreateAgentSessionW),
+    TT_X(lineForwardW), TT_X(lineGatherDigitsW), TT_X(lineGenerateDigitsW),
+    TT_X(lineGetAddressCapsW), TT_X(lineGetAddressIDW), TT_X(lineGetAddressStatusW),
+    TT_X(lineGetAgentActivityListA), TT_X(lineGetAgentActivityListW),
+    TT_X(lineGetAgentCapsA), TT_X(lineGetAgentCapsW), TT_X(lineGetAgentGroupListA), TT_X(lineGetAgentGroupListW),
+    TT_X(lineGetAgentInfo), TT_X(lineGetAgentSessionInfo), TT_X(lineGetAgentSessionList),
+    TT_X(lineGetAgentStatusA), TT_X(lineGetAgentStatusW), TT_X(lineGetAppPriorityW),
+    TT_X(lineGetGroupListA), TT_X(lineGetGroupListW), TT_X(lineGetLineDevStatusW),
+    TT_X(lineGetProxyStatus), TT_X(lineGetQueueInfo), TT_X(lineGetQueueListA), TT_X(lineGetQueueListW),
+    TT_X(lineGetRequestW), TT_X(lineHandoffW), TT_X(lineParkW), TT_X(linePickupW),
+    TT_X(linePrepareAddToConferenceW), TT_X(lineProxyMessage), TT_X(lineProxyResponse),
+    TT_X(lineRedirectW), TT_X(lineSetAgentActivity), TT_X(lineSetAgentGroup),
+    TT_X(lineSetAgentMeasurementPeriod), TT_X(lineSetAgentSessionState), TT_X(lineSetAgentState),
+    TT_X(lineSetAgentStateEx), TT_X(lineSetAppPriorityW), TT_X(lineSetCallData),
+    TT_X(lineSetCallQualityOfService), TT_X(lineSetCallTreatment), TT_X(lineSetLineDevStatus),
+    TT_X(lineSetQueueMeasurementPeriod), TT_X(lineSetTollListW), TT_X(lineSetupConferenceW),
+    TT_X(lineSetupTransferW), TT_X(lineUnparkW),
+    TT_X(phoneConfigDialogW), TT_X(phoneGetButtonInfoW), TT_X(phoneGetDevCapsW),
+    TT_X(phoneGetIDW), TT_X(phoneGetIconW), TT_X(phoneGetStatusW), TT_X(phoneSetButtonInfoW),
+    TT_X(tapiRequestMakeCallW),
+    { "tapiRequestMediaCallA", (void *)tt_tapiRequestMediaCall }, TT_X(tapiRequestMediaCallW),
     TT_X(lineAccept),
     { "lineAddProvider", (void *)tt_lineAddProviderA }, TT_X(lineAddProviderA), TT_X(lineAddProviderW),
     TT_X(lineAddToConference), TT_X(lineAnswer),

@@ -2857,9 +2857,314 @@ static WINAPI HRESULT tt_MFCreatePMPHost(DWORD flags, IMFPMPHost_ **out, IMFActi
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 
+/* ================================================================== Win11 / Server 2025 mfplat.dll exports (61) */
+
+namespace {
+DWORD g_mf_min_mem_align = 16u;
+} // namespace
+
+static WINAPI HRESULT tt_MFCallStackTracingClearSnapshot(void *snap) { (void)snap; return S_OK; }
+static WINAPI HRESULT tt_MFCallStackTracingRestoreSnapshot(void *snap) { (void)snap; return S_OK; }
+static WINAPI HRESULT tt_MFCallStackTracingTakeSnapshot(void **snap)
+{ if (!snap || !tt_mem_writable(snap, sizeof *snap)) return E_POINTER; *snap = nullptr; return E_NOTIMPL; }
+static WINAPI HRESULT tt_MFCallStackTracingLogSessionErrors(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7)
+{ (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; return S_OK; }
+static WINAPI void *tt_MFGetCallStackTracingWeakReference(void) { return nullptr; }
+static WINAPI BOOL tt_MFCanEnableHWDRMByDefault(void) { return FALSE; }
+static WINAPI HRESULT tt_MFCheckEnabledViaAppService(void *a1, void *a2, BOOL *enabled)
+{ (void)a1; (void)a2; if (!enabled || !tt_mem_writable(enabled, sizeof *enabled)) return E_POINTER; *enabled = FALSE; return S_OK; }
+static WINAPI HRESULT tt_MFClearLocalMFTs(void) { return S_OK; }
+static WINAPI HRESULT tt_MFInvalidateMFTEnumCache(void) { return S_OK; }
+static WINAPI DWORD tt_MFGetPlatformFlags(void) { return 0; }
+static WINAPI HRESULT tt_MFSetMinimumMemoryAlignment(DWORD align)
+{
+    if (align && (align & (align - 1u))) return E_INVALIDARG;
+    __atomic_store_n(&g_mf_min_mem_align, align ? align : 16u, __ATOMIC_RELAXED);
+    return S_OK;
+}
+static WINAPI HRESULT tt_MFSetWindowForContentProtection(HWND hwnd) { (void)hwnd; return S_OK; }
+static WINAPI HRESULT tt_MFGetDXGIDeviceManageMode(void *mgr, DWORD *mode)
+{ (void)mgr; if (!mode || !tt_mem_writable(mode, sizeof *mode)) return E_POINTER; *mode = 0; return S_OK; }
+
+static WINAPI HRESULT tt_MFIsBottomUpFormat(DWORD fourcc, BOOL *is_bottom_up)
+{
+    if (!is_bottom_up || !tt_mem_writable(is_bottom_up, sizeof *is_bottom_up)) return E_POINTER;
+    /* Uncompressed RGB D3DFORMATs (20..23: R8G8B8, A8R8G8B8, X8R8G8B8, R5G6B5) are bottom-up by default */
+    *is_bottom_up = (fourcc == 20u || fourcc == 21u || fourcc == 22u || fourcc == 23u) ? TRUE : FALSE;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MFIsContentProtectionDeviceSupported(const GUID *sys_id, BOOL *supported)
+{
+    if (!supported || !tt_mem_writable(supported, sizeof *supported)) return E_POINTER;
+    *supported = FALSE;
+    if (!sys_id || !tt_mem_readable(sys_id, sizeof *sys_id)) return E_POINTER;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MFGetContentProtectionSystemCLSID(const GUID *sys_id, GUID *clsid)
+{
+    if (!clsid || !tt_mem_writable(clsid, sizeof *clsid)) return E_POINTER;
+    memset(clsid, 0, sizeof *clsid);
+    if (!sys_id || !tt_mem_readable(sys_id, sizeof *sys_id)) return E_POINTER;
+    return (HRESULT)0x80040154u; /* REGDB_E_CLASSNOTREG */
+}
+
+static WINAPI HRESULT tt_MFHasLocallyRegisteredByteStreamHandlers(BOOL *has)
+{ if (!has || !tt_mem_writable(has, sizeof *has)) return E_POINTER; *has = FALSE; return S_OK; }
+static WINAPI HRESULT tt_MFHasLocallyRegisteredSchemeHandlers(BOOL *has)
+{ if (!has || !tt_mem_writable(has, sizeof *has)) return E_POINTER; *has = FALSE; return S_OK; }
+static WINAPI HRESULT tt_MFIsLocallyRegisteredMimeType(const WCHAR *mime, BOOL *reg)
+{
+    if (!reg || !tt_mem_writable(reg, sizeof *reg)) return E_POINTER;
+    *reg = FALSE;
+    return mime ? S_OK : E_POINTER;
+}
+static WINAPI HRESULT tt_MFIsLocallyRegisteredSchemeHandler(const WCHAR *scheme, BOOL *reg)
+{
+    if (!reg || !tt_mem_writable(reg, sizeof *reg)) return E_POINTER;
+    *reg = FALSE;
+    return scheme ? S_OK : E_POINTER;
+}
+
+static WINAPI HRESULT tt_MFGetSupportedMimeTypes(void *pv)
+{
+    if (!pv || !tt_mem_writable(pv, 16)) return E_POINTER;
+    memset(pv, 0, 16);
+    return S_OK;
+}
+static WINAPI HRESULT tt_MFGetSupportedSchemes(void *pv)
+{
+    if (!pv || !tt_mem_writable(pv, 16)) return E_POINTER;
+    memset(pv, 0, 16);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MFEnumLocalMFTRegistrations(void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    static void *s_fn;
+    auto fn = (HRESULT (WINAPI *)(void **))tt_cached_builtin(&s_fn, "mfplat", "MFCreateCollection");
+    return fn ? fn(out) : E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_MFCreateMemoryBufferFromRawBuffer(void *raw_buf, DWORD max_len, DWORD cur_len,
+                                                           DWORD flags, void *cb, void **out)
+{
+    (void)flags; (void)cb;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    if (!raw_buf || (cur_len > max_len)) return E_INVALIDARG;
+    static void *s_fn;
+    auto fn = (HRESULT (WINAPI *)(DWORD, void **))tt_cached_builtin(&s_fn, "mfplat", "MFCreateMemoryBuffer");
+    if (!fn) return E_NOTIMPL;
+    void *mb = nullptr;
+    HRESULT hr = fn(max_len, &mb);
+    if (hr < 0 || !mb) return hr;
+    *out = mb;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_MFCreateAlignedSharedMemoryBuffer(HANDLE hsec, DWORD max_len, DWORD align, DWORD flags, void **out)
+{
+    (void)hsec; (void)flags;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    static void *s_fn;
+    auto fn = (HRESULT (WINAPI *)(DWORD, DWORD, void **))tt_cached_builtin(&s_fn, "mfplat", "MFCreateAlignedMemoryBuffer");
+    return fn ? fn(max_len, align ? align : 16u, out) : E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_MFCreate2DMediaBufferOn1DMediaBuffer(void *buf1d, DWORD offset, DWORD width, DWORD height,
+                                                              DWORD fourcc, BOOL bottom_up, void **out)
+{
+    (void)offset; (void)width; (void)height; (void)fourcc; (void)bottom_up;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    return buf1d ? E_NOTIMPL : E_POINTER;
+}
+
+static WINAPI HRESULT tt_MFCreateDXGICrossAdapterBuffer(const GUID *riid, void *surf, DWORD subres, BOOL bottom_up, void **out)
+{ (void)riid; (void)surf; (void)subres; (void)bottom_up; if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+
+static WINAPI HRESULT tt_MFCreateSharedMemoryMediaBufferFromMediaType(void *mt, DWORD a2, DWORD a3, DWORD a4, DWORD a5, DWORD a6, DWORD a7, void **out)
+{ (void)mt; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+
+static WINAPI HRESULT tt_MFCreateWICBitmapBuffer(const GUID *riid, void *bmp, void **out)
+{ (void)riid; (void)bmp; if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+
+static WINAPI HRESULT tt_MFCreateWICDecoderProxy(void *a1, void *a2, void *a3, void *a4, void *a5, void **out)
+{ (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+
+static WINAPI HRESULT tt_MFCreateMuxStreamAttributes(void *a1, void **out)
+{
+    (void)a1;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    static void *s_fn;
+    auto fn = (HRESULT (WINAPI *)(void **, UINT32))tt_cached_builtin(&s_fn, "mfplat", "MFCreateAttributes");
+    return fn ? fn(out, 4) : E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_MFCreateMuxStreamMediaType(void *a1, void **out)
+{
+    (void)a1;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    static void *s_fn;
+    auto fn = (HRESULT (WINAPI *)(void **))tt_cached_builtin(&s_fn, "mfplat", "MFCreateMediaType");
+    return fn ? fn(out) : E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_MFCreateMuxStreamSample(void *a1, void **out)
+{
+    (void)a1;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    static void *s_fn;
+    auto fn = (HRESULT (WINAPI *)(void **))tt_cached_builtin(&s_fn, "mfplat", "MFCreateSample");
+    return fn ? fn(out) : E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_MFCreateMediaTypeFromProperties(void *props, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    if (!props) return E_POINTER;
+    static void *s_fn;
+    auto fn = (HRESULT (WINAPI *)(void **))tt_cached_builtin(&s_fn, "mfplat", "MFCreateMediaType");
+    return fn ? fn(out) : E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_MFCreatePropertiesFromMediaType(void *mt, const GUID *riid, void **out)
+{
+    (void)riid;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    return mt ? E_NOTIMPL : E_POINTER;
+}
+
+static WINAPI HRESULT tt_MFCreateMFByteStreamOnIStreamWithFlags(void *istream, DWORD flags, void **out)
+{
+    (void)flags;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    static void *s_fn;
+    auto fn = (HRESULT (WINAPI *)(void *, void **))tt_cached_builtin(&s_fn, "mfplat", "MFCreateMFByteStreamOnStream");
+    return fn ? fn(istream, out) : E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_MFCreateStreamOnMFByteStream(void *bs, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    return bs ? E_NOTIMPL : E_POINTER;
+}
+
+static WINAPI HRESULT tt_MFCreateStreamOnMFByteStreamEx(void *bs, const GUID *riid, void **out)
+{ (void)riid; return tt_MFCreateStreamOnMFByteStream(bs, out); }
+
+static WINAPI HRESULT tt_MFCreateReusableByteStream(void *bs, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    return bs ? E_NOTIMPL : E_POINTER;
+}
+
+static WINAPI HRESULT tt_MFCreateReusableByteStreamWithSharedLock(void *bs, void *lock, void **out)
+{ (void)lock; return tt_MFCreateReusableByteStream(bs, out); }
+
+static WINAPI HRESULT tt_MFCreateFileFromHandle(DWORD mode, DWORD open_mode, DWORD flags, HANDLE h, void *a5, void **out)
+{ (void)mode; (void)open_mode; (void)flags; (void)h; (void)a5; if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+
+static WINAPI HRESULT tt_MFCreateMediaEventResult(void *ev, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    static void *s_fn;
+    auto fn = (HRESULT (WINAPI *)(void *, void *, void *, void **))tt_cached_builtin(&s_fn, "mfplat", "MFCreateAsyncResult");
+    return fn ? fn(ev, nullptr, nullptr, out) : E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_MFCreateSourceResolverInternal(void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    static void *s_fn;
+    auto fn = (HRESULT (WINAPI *)(void **))tt_cached_builtin(&s_fn, "mfplat", "MFCreateSourceResolver");
+    return fn ? fn(out) : E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_MFCombineSamples(void *dst, void *src, DWORD flags, DWORD *out_flags)
+{ (void)dst; (void)src; (void)flags; if (out_flags && tt_mem_writable(out_flags, sizeof *out_flags)) *out_flags = 0; return E_NOTIMPL; }
+static WINAPI HRESULT tt_MFSplitSample(void *src, void *cb, DWORD flags, void *ctx)
+{ (void)src; (void)cb; (void)flags; (void)ctx; return E_NOTIMPL; }
+
+static WINAPI HRESULT tt_MFCreateByteStreamHandlerAppServiceActivate(void **out)
+{ if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+static WINAPI HRESULT tt_MFCreateByteStreamHandlerInprocActivate(void **out)
+{ if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+static WINAPI HRESULT tt_MFCreateContentDecryptorContext(const GUID *sys_id, void *dev, const void *cfg, void **out)
+{ (void)sys_id; (void)dev; (void)cfg; if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+static WINAPI HRESULT tt_MFCreateContentProtectionDevice(const GUID *sys_id, void **out)
+{ (void)sys_id; if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+static WINAPI HRESULT tt_MFCreateEMEStoreObject(void **out)
+{ if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+static WINAPI HRESULT tt_MFCreateMediaExtensionActivate(const WCHAR *activatable_id, void *cfg, const GUID *riid, void **out)
+{ (void)activatable_id; (void)cfg; (void)riid; if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+static WINAPI HRESULT tt_MFCreateMediaExtensionActivateNoInit(const WCHAR *activatable_id, void **out)
+{ (void)activatable_id; if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+static WINAPI HRESULT tt_MFCreateMediaExtensionAppServiceActivate(void **out)
+{ if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+static WINAPI HRESULT tt_MFCreateMediaExtensionInprocActivate(void **out)
+{ if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+static WINAPI HRESULT tt_MFCreateOOPMFTProxy(void *a1, void *a2, void *a3, void **out)
+{ (void)a1; (void)a2; (void)a3; if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+static WINAPI HRESULT tt_MFCreateOOPMFTRemote(void *a1, void **out)
+{ (void)a1; if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+static WINAPI HRESULT tt_MFCreateSecureBufferAllocator(void **out)
+{ if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+static WINAPI HRESULT tt_MFCreateStagingSurfaceWrapper(void *a1, void *a2, void **out)
+{ (void)a1; (void)a2; if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+static WINAPI HRESULT tt_MFCreateTelemetrySession(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void *a7, void *a8, void **out)
+{ (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8; if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+static WINAPI HRESULT tt_MFCreateVideoDecryptorContext(const GUID *sys_id, void *dev, const void *cfg, void **out)
+{ (void)sys_id; (void)dev; (void)cfg; if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+static WINAPI HRESULT tt_MFWrapSocket(void *a1, void *a2, void *a3, void *a4, void *a5, void *a6, void **out)
+{ (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER; *out = nullptr; return E_NOTIMPL; }
+
 /* ================================================================== exports */
 
 TT_EXPORTS("mfplat", mfplat_ext,
+    /* Win11 / Server 2025 completion (61) */
+    TT_X(MFCallStackTracingClearSnapshot), TT_X(MFCallStackTracingLogSessionErrors),
+    TT_X(MFCallStackTracingRestoreSnapshot), TT_X(MFCallStackTracingTakeSnapshot),
+    TT_X(MFCanEnableHWDRMByDefault), TT_X(MFCheckEnabledViaAppService), TT_X(MFClearLocalMFTs),
+    TT_X(MFCombineSamples), TT_X(MFCreate2DMediaBufferOn1DMediaBuffer), TT_X(MFCreateAlignedSharedMemoryBuffer),
+    TT_X(MFCreateByteStreamHandlerAppServiceActivate), TT_X(MFCreateByteStreamHandlerInprocActivate),
+    TT_X(MFCreateContentDecryptorContext), TT_X(MFCreateContentProtectionDevice),
+    TT_X(MFCreateDXGICrossAdapterBuffer), TT_X(MFCreateEMEStoreObject), TT_X(MFCreateFileFromHandle),
+    TT_X(MFCreateMFByteStreamOnIStreamWithFlags), TT_X(MFCreateMediaEventResult),
+    TT_X(MFCreateMediaExtensionActivate), TT_X(MFCreateMediaExtensionActivateNoInit),
+    TT_X(MFCreateMediaExtensionAppServiceActivate), TT_X(MFCreateMediaExtensionInprocActivate),
+    TT_X(MFCreateMediaTypeFromProperties), TT_X(MFCreateMemoryBufferFromRawBuffer),
+    TT_X(MFCreateMuxStreamAttributes), TT_X(MFCreateMuxStreamMediaType), TT_X(MFCreateMuxStreamSample),
+    TT_X(MFCreateOOPMFTProxy), TT_X(MFCreateOOPMFTRemote), TT_X(MFCreatePropertiesFromMediaType),
+    TT_X(MFCreateReusableByteStream), TT_X(MFCreateReusableByteStreamWithSharedLock),
+    TT_X(MFCreateSecureBufferAllocator), TT_X(MFCreateSharedMemoryMediaBufferFromMediaType),
+    TT_X(MFCreateSourceResolverInternal), TT_X(MFCreateStagingSurfaceWrapper),
+    TT_X(MFCreateStreamOnMFByteStream), TT_X(MFCreateStreamOnMFByteStreamEx),
+    TT_X(MFCreateTelemetrySession), TT_X(MFCreateVideoDecryptorContext),
+    TT_X(MFCreateWICBitmapBuffer), TT_X(MFCreateWICDecoderProxy),
+    TT_X(MFEnumLocalMFTRegistrations), TT_X(MFGetCallStackTracingWeakReference),
+    TT_X(MFGetContentProtectionSystemCLSID), TT_X(MFGetDXGIDeviceManageMode), TT_X(MFGetPlatformFlags),
+    TT_X(MFGetSupportedMimeTypes), TT_X(MFGetSupportedSchemes),
+    TT_X(MFHasLocallyRegisteredByteStreamHandlers), TT_X(MFHasLocallyRegisteredSchemeHandlers),
+    TT_X(MFInvalidateMFTEnumCache), TT_X(MFIsBottomUpFormat), TT_X(MFIsContentProtectionDeviceSupported),
+    TT_X(MFIsLocallyRegisteredMimeType), TT_X(MFIsLocallyRegisteredSchemeHandler),
+    TT_X(MFSetMinimumMemoryAlignment), TT_X(MFSetWindowForContentProtection),
+    TT_X(MFSplitSample), TT_X(MFWrapSocket),
     TT_X(MFSerializePresentationDescriptor), TT_X(MFDeserializePresentationDescriptor),
     TT_X(MFSerializeMediaTypeToStream), TT_X(MFDeserializeMediaTypeFromStream), TT_X(MFSerializeEvent), TT_X(MFDeserializeEvent),
     TT_X(PropVariantToStream), TT_X(PropVariantFromStream), TT_X(CopyPropVariant), TT_X(CreatePropVariant), TT_X(DestroyPropVariant),

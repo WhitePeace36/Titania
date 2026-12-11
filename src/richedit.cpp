@@ -4877,10 +4877,69 @@ static WINAPI LRESULT tt_RichEdit10ANSIWndProc(HWND h, UINT m, WPARAM wp, LPARAM
 static WINAPI LRESULT tt_RichEditWndProc(HWND h, UINT m, WPARAM wp, LPARAM lp) { return re50_proc(h, m, wp, lp); }
 static WINAPI LONG tt_DllGetVersion(DWORD *info)
 {
-    if (!info || info[0] < 20) return (LONG)0x80070057;
+    if (!info || !tt_mem_writable(info, 20) || info[0] < 20) return (LONG)0x80070057;
     info[1] = 5; info[2] = 31; info[3] = 0; info[4] = 2;   /* 5.31, DLLVER_PLATFORM_NT */
     return 0;
 }
+
+/* ---- msftedit Win10/11 exports (17) ---- */
+static const GUID exp_IID_ITextServices2 =
+    { 0x8D33F741u, 0xCF58u, 0x11CEu, { 0xA8, 0x9D, 0x00, 0xAA, 0x00, 0x6C, 0xAD, 0xC5 } };
+static const GUID exp_IID_ITextDocument2 =
+    { 0xC241F5E0u, 0x7206u, 0x11D8u, { 0xA2, 0xC7, 0x00, 0xA0, 0xD1, 0xD6, 0xC6, 0xB3 } };
+static const GUID exp_IID_IRicheditUiaOverrides =
+    { 0xF2FB5CC0u, 0xB5A9u, 0x437Fu, { 0x9B, 0xA2, 0x47, 0x63, 0x20, 0x82, 0x26, 0x9F } };
+static const GUID exp_IID_IRicheditUiaNotificationOverrides =
+    { 0xA2A89F34u, 0x41D8u, 0x4F90u, { 0xAB, 0xCE, 0x26, 0x1A, 0x55, 0x5C, 0x54, 0x1A } };
+static const GUID exp_IID_IRicheditWindowlessAccessibility =
+    { 0xC9E4C5E7u, 0x56C6u, 0x409Cu, { 0x83, 0x53, 0x0D, 0x7F, 0x42, 0x6B, 0x74, 0xE4 } };
+
+static bool g_re_disable_oleinit_check = false;
+static void *g_re_custom_textout = nullptr;
+static DWORD g_re_dpi_override = 0;
+
+static WINAPI LONG tt_ShutdownTextServices(void *pTextServices)
+{
+    if (!pTextServices || !tt_mem_readable(pTextServices, sizeof(void *))) return (LONG)0x80070057;
+    void **vt = *(void ***)pTextServices;
+    if (!vt || !tt_mem_readable(vt, 3 * sizeof(void *))) return (LONG)0x80070057;
+    using rel_t = ULONG (WINAPI *)(void *);
+    if (vt[2]) ((rel_t)vt[2])(pTextServices);
+    return 0;
+}
+
+static WINAPI LONG tt_msftedit_DllGetActivationFactory(void *activatableClassId, void **factory)
+{
+    (void)activatableClassId;
+    if (!factory || !tt_mem_writable(factory, sizeof *factory)) return (LONG)0x80004003;
+    *factory = nullptr;
+    return (LONG)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
+}
+
+static WINAPI void tt_DisableOleinitCheck(void) { g_re_disable_oleinit_check = true; }
+static WINAPI LONG tt_SetCustomTextOutHandlerEx(void *handler, DWORD flags)
+{ (void)flags; g_re_custom_textout = handler; return 0; }
+static WINAPI LONG tt_SetTextServicesDpiCalculationOverride(DWORD mode)
+{ g_re_dpi_override = mode; return 0; }
+
+/* Unicode Mathematical Alphanumeric Symbols mapping (U+1D400..U+1D7FF) */
+static WINAPI DWORD tt_GetMathAlphanumericCode(DWORD ch, DWORD style)
+{
+    if (ch >= 'A' && ch <= 'Z') {
+        DWORD base = (style == 1) ? 0x1D400u : (style == 2 ? 0x1D434u : (style == 3 ? 0x1D468u : 0u));
+        if (base) return base + (ch - 'A');
+    } else if (ch >= 'a' && ch <= 'z') {
+        DWORD base = (style == 1) ? 0x1D41Au : (style == 2 ? 0x1D44Eu : (style == 3 ? 0x1D482u : 0u));
+        if (base) return base + (ch - 'a');
+    } else if (ch >= '0' && ch <= '9' && style == 1) {
+        return 0x1D7CEu + (ch - '0');
+    }
+    return ch;
+}
+static WINAPI DWORD tt_GetMathAlphanumeric(DWORD ch, DWORD style) { return tt_GetMathAlphanumericCode(ch, style); }
+static WINAPI LONG tt_MathBuildUp(void *range, DWORD flags) { (void)flags; return range ? 0 : (LONG)0x80070057; }
+static WINAPI LONG tt_MathBuildDown(void *range, DWORD flags) { (void)flags; return range ? 0 : (LONG)0x80070057; }
+static WINAPI LONG tt_MathTranslate(void *range, DWORD flags) { (void)flags; return range ? 0 : (LONG)0x80070057; }
 
 TT_EXPORTS("riched20", riched20,
     TT_X(CreateTextServices), TT_X(REExtendedRegisterClass), TT_X(RichEditANSIWndProc), TT_X(RichEdit10ANSIWndProc),
@@ -4891,10 +4950,21 @@ TT_EXPORTS("riched20", riched20,
     { "IID_ITextHost2", (void *)&exp_IID_ITextHost2 })
 TT_EXPORTS("msftedit", msftedit,
     TT_X(CreateTextServices), TT_X(REExtendedRegisterClass), TT_X(RichEditANSIWndProc), TT_X(RichEditWndProc),
+    TT_X(RichEdit10ANSIWndProc), TT_X(DllGetVersion),
+    { "DllGetActivationFactory", (void *)tt_msftedit_DllGetActivationFactory },
+    TT_X(ShutdownTextServices), TT_X(DisableOleinitCheck),
+    TT_X(SetCustomTextOutHandlerEx), TT_X(SetTextServicesDpiCalculationOverride),
+    TT_X(GetMathAlphanumeric), TT_X(GetMathAlphanumericCode),
+    TT_X(MathBuildUp), TT_X(MathBuildDown), TT_X(MathTranslate),
     { "IID_IRichEditOle", (void *)&exp_IID_IRichEditOle },
     { "IID_IRichEditOleCallback", (void *)&exp_IID_IRichEditOleCallback },
     { "IID_ITextServices", (void *)&exp_IID_ITextServices },
+    { "IID_ITextServices2", (void *)&exp_IID_ITextServices2 },
+    { "IID_ITextDocument2", (void *)&exp_IID_ITextDocument2 },
     { "IID_ITextHost", (void *)&exp_IID_ITextHost },
-    { "IID_ITextHost2", (void *)&exp_IID_ITextHost2 })
+    { "IID_ITextHost2", (void *)&exp_IID_ITextHost2 },
+    { "IID_IRicheditUiaOverrides", (void *)&exp_IID_IRicheditUiaOverrides },
+    { "IID_IRicheditUiaNotificationOverrides", (void *)&exp_IID_IRicheditUiaNotificationOverrides },
+    { "IID_IRicheditWindowlessAccessibility", (void *)&exp_IID_IRicheditWindowlessAccessibility })
 TT_EXPORTS("riched32", riched32,
     TT_X(DllGetVersion))
