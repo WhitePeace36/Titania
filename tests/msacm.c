@@ -635,7 +635,8 @@ static void test_drivers(void)
         CHECK(acmStreamOpen(NULL, had, &a, &p16, NULL, 0, 0, ACM_STREAMOPENF_QUERY) == ACMERR_NOTPOSSIBLE);   /* G.711 is not IMA's */
         CHECK(acmFormatSuggest(had, &p16, (WAVEFORMATEX *)ima, sizeof ima, 0) == 0 && ((WAVEFORMATEX *)ima)->wFormatTag == WAVE_FORMAT_IMA_ADPCM);
         CHECK(!acmStreamOpen(NULL, had, &p16, (WAVEFORMATEX *)ima, NULL, 0, 0, ACM_STREAMOPENF_QUERY));
-        CHECK(acmFormatSuggest(had, &a, &d, sizeof d, 0) == ACMERR_NOTPOSSIBLE);
+        CHECK(acmFormatSuggest(had, &a, &d, sizeof d, 0) == MMSYSERR_INVALPARAM);
+        CHECK(acmFormatSuggest(had, &a, (WAVEFORMATEX *)ima, sizeof ima, 0) == ACMERR_NOTPOSSIBLE);
         memset(&d, 0, sizeof d); d.wFormatTag = WAVE_FORMAT_PCM;
         CHECK(acmFormatSuggest(had, &p16, &d, sizeof d, ACM_FORMATSUGGESTF_WFORMATTAG) == ACMERR_NOTPOSSIBLE);   /* a codec, not a converter */
         HACMDRIVER pcm;
