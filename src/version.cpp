@@ -289,8 +289,7 @@ std::vector<uint8_t> synth(const std::string &file)
 /* the version block of a file, or false with the error set */
 bool block_of(LPCWSTR file, std::vector<uint8_t> &out)
 {
-    if (!file) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
-    if (!*file) { tt_set_last_error(2 /* ERROR_FILE_NOT_FOUND */); return false; }
+    if (!file || !*file) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return false; }
     tt::U8 name(file);
     std::string n = name.c_str();
     size_t slash = n.find_last_of("\\/");
@@ -507,7 +506,7 @@ static WINAPI BOOL tt_VerQueryValueW(const void *block, LPCWSTR sub, void **out,
     memcpy(&wlen, block, 2);
     if (wlen < 6 || !tt_mem_readable(block, 6)) {
         if (len) *len = 0;
-        tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */);
+        tt_set_last_error(13 /* ERROR_INVALID_DATA */);
         return FALSE;
     }
     const uint8_t *v; UINT n; bool text;
@@ -539,7 +538,7 @@ static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, 
     memcpy(&wlen, block, 2);
     if (wlen < 6 || !tt_mem_readable(block, 6)) {
         if (len) *len = 0;
-        tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */);
+        tt_set_last_error(13 /* ERROR_INVALID_DATA */);
         return FALSE;
     }
     tt::A16 w(sub ? sub : "");

@@ -6407,7 +6407,6 @@ static WINAPI HRESULT tt_CreateUriWithFragment(const WCHAR *pwzURI, const WCHAR 
         std::u16string f;
         if (!read_guest_wstr(pwzFragment, f)) return E_INVALIDARG_;
         if (!f.empty()) {
-            if (dwFlags & Uri_CREATE_NOFRAG_) return E_INVALIDARG_;
             if (u.find('#') != std::u16string::npos) return E_INVALIDARG_;
             if (f[0] != '#') u.push_back('#');
             u += f;
@@ -6629,6 +6628,7 @@ static WINAPI HRESULT tt_CoInternetParseUrl(const WCHAR *pwzUrl, DWORD ParseActi
     if (FAILED(hr) || !uri) return FAILED(hr) ? hr : E_FAIL_;
     hr = tt_CoInternetParseIUri(uri, ParseAction, dwFlags, pszResult, cchResult, pcchResult, 0);
     uri->Release();
+    if (hr == INET_E_DEFAULT_ACTION_) return E_FAIL_;
     if (hr == STRSAFE_E_INSUFFICIENT_BUFFER_) {
         if (*pcchResult < UINT32_MAX) (*pcchResult)++;
         return E_POINTER;

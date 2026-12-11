@@ -372,6 +372,7 @@ bool is_schannel(const std::string &n)
            !strcasecmp(n.c_str(), "Default TLS SSP") || !strcasecmp(n.c_str(), "Microsoft TLS 1.0");
 }
 bool is_kerberos(const std::string &n) { return !strcasecmp(n.c_str(), "Kerberos"); }
+bool is_negotiate(const std::string &n) { return !strcasecmp(n.c_str(), "Negotiate"); }
 std::string u8(const WCHAR *w) { if (!w) return ""; tt::U8 s(w); return s.c_str() ? s.c_str() : ""; }
 /* bytes of complete TLS records at the start of p; *need: bytes still missing for the next one */
 size_t complete_records(const uint8_t *p, size_t n, size_t *need)
@@ -873,11 +874,25 @@ template <class P, class C> static P *kerberos_pkg_info()
     p->Comment = s; for (const char *q = kComment; *q; q++) *s++ = (C)*q; *s++ = 0;
     return p;
 }
+template <class P, class C> static P *negotiate_pkg_info()
+{
+    static const char *const kName = "Negotiate";
+    static const char *const kComment = "Microsoft Package Negotiator";
+    size_t sz = sizeof(P) + (strlen(kName) + strlen(kComment) + 2) * sizeof(C);
+    P *p = (P *)out_alloc(sz);
+    if (!p) return nullptr;
+    C *s = (C *)(p + 1);
+    p->fCapabilities = 0x00083BB3u; p->wVersion = 1; p->wRPCID = 9; p->cbMaxToken = 12288;
+    p->Name = s; for (const char *q = kName; *q; q++) *s++ = (C)*q; *s++ = 0;
+    p->Comment = s; for (const char *q = kComment; *q; q++) *s++ = (C)*q; *s++ = 0;
+    return p;
+}
 static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoW(const WCHAR *name, SecPkgInfoW **info)
 {
     if (!info) return SEC_E_INVALID_PARAMETER;
     std::string n = u8(name);
     if (is_kerberos(n)) { *info = kerberos_pkg_info<SecPkgInfoW, WCHAR>(); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
+    if (is_negotiate(n)) { *info = negotiate_pkg_info<SecPkgInfoW, WCHAR>(); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
     if (!is_schannel(n)) return SEC_E_SECPKG_NOT_FOUND;
     *info = pkg_info<SecPkgInfoW, WCHAR>(1);
     return SEC_E_OK;
@@ -887,6 +902,7 @@ static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoA(const char *name, Sec
     if (!info) return SEC_E_INVALID_PARAMETER;
     if (!name) return SEC_E_SECPKG_NOT_FOUND;
     if (is_kerberos(name)) { *info = kerberos_pkg_info<SecPkgInfoA, char>(); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
+    if (is_negotiate(name)) { *info = negotiate_pkg_info<SecPkgInfoA, char>(); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
     if (!is_schannel(name)) return SEC_E_SECPKG_NOT_FOUND;
     *info = pkg_info<SecPkgInfoA, char>(1);
     return SEC_E_OK;

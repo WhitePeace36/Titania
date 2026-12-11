@@ -450,7 +450,7 @@ static void test_create(void)
     CHECK_HR(DirectSoundCreate8(&DSDEVID_DefaultVoiceCapture, &ds8, NULL), DSERR_NODRIVER);
     CHECK_HR(DirectSoundCreate8(&DSDEVID_DefaultCapture, &ds8, NULL), DSERR_NODRIVER);
     GUID bogus = { 0xDEADBEEF, 1, 2, { 3, 4, 5, 6, 7, 8, 9, 10 } };
-    CHECK_HR(DirectSoundCreate8(&bogus, &ds8, NULL), DSERR_INVALIDPARAM);   /* no such device */
+    CHECK_HR(DirectSoundCreate8(&bogus, &ds8, NULL), DSERR_NODRIVER);   /* no such device */
     CHECK(ds8 == NULL);
     CHECK_HR(DirectSoundCreate8(&first_guid, &ds8, NULL), DS_OK);
     if (ds8) IDirectSound8_Release(ds8);
@@ -479,7 +479,7 @@ static void test_create(void)
         CHECK_HR(IDirectSound8_GetSpeakerConfig(ds8, &cfg), DSERR_UNINITIALIZED);
         CHECK_HR(IDirectSound8_SetCooperativeLevel(ds8, hwnd, DSSCL_PRIORITY), DSERR_UNINITIALIZED);
         CHECK_HR(IDirectSound8_VerifyCertification(ds8, &cfg), DSERR_UNINITIALIZED);
-        CHECK_HR(IDirectSound8_Initialize(ds8, &bogus), DSERR_INVALIDPARAM);
+        CHECK_HR(IDirectSound8_Initialize(ds8, &bogus), DSERR_NODRIVER);
         CHECK_HR(IDirectSound8_Initialize(ds8, NULL), DS_OK);
         CHECK_HR(IDirectSound8_Initialize(ds8, NULL), DSERR_ALREADYINITIALIZED);
         CHECK_HR(IDirectSound8_GetCaps(ds8, &caps), DS_OK);

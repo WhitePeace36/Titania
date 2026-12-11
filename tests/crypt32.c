@@ -4424,10 +4424,10 @@ static void test_optional_null_stores(void)
         }
     }
 
-    CHECKERR(CertFindCertificateInStore(NULL, X509_ASN_ENCODING, 0, CERT_FIND_ANY, NULL, NULL), CRYPT_E_NOT_FOUND);
-    CHECKERR(CertFindCertificateInStore(NULL, X509_ASN_ENCODING, 0, CERT_FIND_ANY, NULL, CertDuplicateCertificateContext(leaf)), CRYPT_E_NOT_FOUND);
+    CHECKERR(CertFindCertificateInStore(NULL, X509_ASN_ENCODING, 0, CERT_FIND_ANY, NULL, NULL), E_INVALIDARG);
+    CHECKERR(CertFindCertificateInStore(NULL, X509_ASN_ENCODING, 0, CERT_FIND_ANY, NULL, CertDuplicateCertificateContext(leaf)), E_INVALIDARG);
     CHECKERR(CertFindCertificateInStore(bad, X509_ASN_ENCODING, 0, CERT_FIND_ANY, NULL, NULL), E_INVALIDARG);
-    CHECKERR(CertGetSubjectCertificateFromStore(NULL, X509_ASN_ENCODING, leaf->pCertInfo), CRYPT_E_NOT_FOUND);
+    CHECKERR(CertGetSubjectCertificateFromStore(NULL, X509_ASN_ENCODING, leaf->pCertInfo), E_INVALIDARG);
     CHECKERR(CertGetSubjectCertificateFromStore(bad, X509_ASN_ENCODING, leaf->pCertInfo), E_INVALIDARG);
 
     DWORD flags = CERT_STORE_SIGNATURE_FLAG;

@@ -582,7 +582,7 @@ struct Stream final : IStream_ {
             mb->unlock(p);
         }
         pos += r; if (got) *got = r;
-        return r < n && !is_hg ? S_FALSE : S_OK;
+        return r == 0 && n > 0 && !is_hg ? S_FALSE : S_OK;
     }
     /* nothing is written, and the stream does not grow, for a zero-length write; a stream that
      * cannot grow (no memory, HGLOBAL freed by its owner) is E_OUTOFMEMORY with nothing written */
@@ -629,7 +629,8 @@ struct Stream final : IStream_ {
             return hr;
         }
         int64_t base = origin == 0 ? 0 : origin == 1 ? (int64_t)pos : origin == 2 ? (int64_t)size() : -1;
-        if (base < 0 || base + off < 0) return (HRESULT)0x80030019;   /* STG_E_SEEKERROR */
+        if (base < 0) return (HRESULT)0x80030057;   /* STG_E_INVALIDPARAMETER */
+        if (base + off < 0) return (HRESULT)0x80030001;   /* STG_E_INVALIDFUNCTION */
         pos = (uint64_t)(base + off);
         /* SHCreateMemStream positions are 32-bit: the high part is cut off (Windows; a 32-bit caller's
          * "-sizeof(x)" offset arrives as +4G-n and must land n bytes back; bug: it seeked 4 GB ahead) */

@@ -521,6 +521,7 @@ static WINAPI MMRESULT tt_waveOutGetDevCapsA(UINT_PTR id, WAVEOUTCAPSA_ *caps, U
 }
 static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *fmt, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
 {
+    if (!out && !(flags & WAVE_FORMAT_QUERY)) return MMSYSERR_INVALPARAM;
     if (id != WAVE_MAPPER && id >= num_devs(eRender_)) return MMSYSERR_BADDEVICEID;
     if (!fmt) return MMSYSERR_INVALPARAM;
     DWORD type = flags & CALLBACK_TYPEMASK;
@@ -531,7 +532,6 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
     if (out && !(flags & WAVE_FORMAT_QUERY)) *out = nullptr;   /* cleared on failure (bug: left as it was) */
     if (MMRESULT r = check_format(fmt, flags & WAVE_FORMAT_DIRECT)) return r;
     if (flags & WAVE_FORMAT_QUERY) return MMSYSERR_NOERROR;
-    if (!out) return MMSYSERR_INVALPARAM;
     if (type == CALLBACK_WINDOW && cb && !api<BOOL (WINAPI *)(HANDLE)>("user32", "IsWindow")((HANDLE)cb)) return MMSYSERR_INVALPARAM;
     wave_out *w = new (std::nothrow) wave_out();
     if (!w) return MMSYSERR_NOMEM;
@@ -702,10 +702,10 @@ static WINAPI MMRESULT tt_waveOutBreakLoop(HANDLE h)
 }
 static WINAPI MMRESULT tt_waveOutGetPosition(HANDLE h, MMTIME_ *t, UINT size)
 {
+    if (!t) return MMSYSERR_INVALPARAM;
     WaveOutUse u(h);
     wave_out *w = u.get();
     if (!w) return MMSYSERR_INVALHANDLE;
-    if (!t) return MMSYSERR_INVALPARAM;
     if (size < sizeof(MMTIME_)) return MMSYSERR_ERROR;
     uint64_t frames;
     {
@@ -992,6 +992,7 @@ static WINAPI MMRESULT tt_waveInGetDevCapsA(UINT_PTR id, WAVEINCAPSA_ *caps, UIN
 }
 static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *fmt, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
 {
+    if (!out && !(flags & WAVE_FORMAT_QUERY)) return MMSYSERR_INVALPARAM;
     if (out) *out = nullptr;
     UINT n = num_devs(eCapture_);
     if (!fmt) return MMSYSERR_INVALPARAM;
@@ -1005,7 +1006,6 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
     /* recording into ADPCM through the mapper is not available (A-law/u-law are) */
     if (fmt->wFormatTag == tt_acm::TAG_IMA || fmt->wFormatTag == tt_acm::TAG_MSADPCM) return WAVERR_BADFORMAT;
     if (flags & WAVE_FORMAT_QUERY) return MMSYSERR_NOERROR;
-    if (!out) return MMSYSERR_INVALPARAM;
     if (type == CALLBACK_WINDOW && cb && !api<BOOL (WINAPI *)(HANDLE)>("user32", "IsWindow")((HANDLE)cb)) return MMSYSERR_INVALPARAM;
     wave_in *w = new (std::nothrow) wave_in();
     if (!w) return MMSYSERR_NOMEM;
@@ -1171,10 +1171,10 @@ static WINAPI MMRESULT tt_waveInReset(HANDLE h)
 }
 static WINAPI MMRESULT tt_waveInGetPosition(HANDLE h, MMTIME_ *t, UINT size)
 {
+    if (!t) return MMSYSERR_INVALPARAM;
     WaveInUse u(h);
     wave_in *w = u.get();
     if (!w) return MMSYSERR_INVALHANDLE;
-    if (!t) return MMSYSERR_INVALPARAM;
     if (size < sizeof(MMTIME_)) return MMSYSERR_ERROR;
     uint64_t bytes;
     {

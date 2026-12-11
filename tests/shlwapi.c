@@ -1238,7 +1238,8 @@ static void test_reg_streams(void)
     CHECK(st != NULL);
     if (st) {
         memset(buf, 0, sizeof buf);
-        CHECK(IStream_Read(st, buf, 8, &got) == S_FALSE && got == 4 && !memcmp(buf, "abcd", 4));
+        CHECK(IStream_Read(st, buf, 8, &got) == S_OK && got == 4 && !memcmp(buf, "abcd", 4));
+        CHECK(IStream_Read(st, buf, 8, &got) == S_FALSE && got == 0);
         CHECK(IStream_Stat(st, &ss, STATFLAG_NONAME) == S_OK && ss.cbSize.QuadPart == 4 && ss.type == STGTY_STREAM);
         CHECK(IStream_Seek(st, zero, STREAM_SEEK_SET, &pos) == S_OK && pos.QuadPart == 0);
         CHECK(IStream_Write(st, "zz", 2, &got) == S_OK);
@@ -2229,7 +2230,8 @@ static void test_hglobal_streams(void)
     fs = SHCreateMemStream((const BYTE *)"hello", 5);
     nsz.QuadPart = (ULONGLONG)1 << 62; CHECK(fs && IStream_SetSize(fs, nsz) == E_OUTOFMEMORY);
     { ULARGE_INTEGER np; o.QuadPart = (LONGLONG)1 << 61; CHECK(IStream_Seek(fs, o, STREAM_SEEK_SET, &np) == S_OK && np.QuadPart == 0); }   /* 32-bit positions */
-    CHECK(IStream_Read(fs, r, 8, &got) == S_FALSE && got == 5 && !memcmp(r, "hello", 5));   /* unchanged; short read: S_FALSE */
+    CHECK(IStream_Read(fs, r, 8, &got) == S_OK && got == 5 && !memcmp(r, "hello", 5));   /* unchanged; partial read before EOF: S_OK */
+    CHECK(IStream_Read(fs, r, 8, &got) == S_FALSE && got == 0);                          /* at EOF: S_FALSE */
     CHECK(IStream_Stat(fs, &st2, STATFLAG_NONAME) == S_OK && st2.cbSize.QuadPart == 5);
     /* growing in steps keeps the contents and zeroes the gap */
     o.QuadPart = 100000; IStream_Seek(fs, o, STREAM_SEEK_SET, NULL);
@@ -2703,7 +2705,8 @@ int main(int argc, char **argv)
     /* streams */
     IStream *st = SHCreateMemStream((const BYTE *)"hello", 5);
     char rb[8] = { 0 }; ULONG got = 0; LARGE_INTEGER zero = { 0 }; ULARGE_INTEGER pos;
-    CHECK(st && st->lpVtbl->Read(st, rb, 8, &got) == S_FALSE && got == 5 && !memcmp(rb, "hello", 5));
+    CHECK(st && st->lpVtbl->Read(st, rb, 8, &got) == S_OK && got == 5 && !memcmp(rb, "hello", 5));
+    CHECK(st->lpVtbl->Read(st, rb, 8, &got) == S_FALSE && got == 0);
     CHECK(st->lpVtbl->Seek(st, zero, STREAM_SEEK_END, &pos) == S_OK && pos.QuadPart == 5);
     st->lpVtbl->Write(st, "!", 1, NULL);
     STATSTG ss; CHECK(st->lpVtbl->Stat(st, &ss, STATFLAG_NONAME) == S_OK && ss.cbSize.QuadPart == 6);

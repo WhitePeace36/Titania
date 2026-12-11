@@ -1395,6 +1395,7 @@ MCIERROR send_string(const str &cmd, str *result, HWND cb)
     };
     UINT msg = 0;
     for (auto &v : verbs) if (verb == v.v) msg = v.m;
+    if (msg != MCI_SOUND && !ps.more()) return MCIERR_MISSING_DEVICE_NAME;
     if (!msg) return MCIERR_UNRECOGNIZED_COMMAND;
     union { GENERIC_PARMS gen; OPEN_PARMS open; PLAY_PARMS play; SEEK_PARMS seek; STATUS_PARMS status; INFO_PARMS info; GETDEVCAPS_PARMS caps;
             SYSINFO_PARMS sys; SEQ_SET_PARMS set; WAVE_SET_PARMS wset; RECORD_PARMS rec; SETAUDIO_PARMS sa; SOUND_PARMS sound; } pb;

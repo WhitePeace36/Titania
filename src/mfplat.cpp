@@ -25,7 +25,7 @@ bool tt_mf_started(void) { return tt_rtwq_started(); }
 static WINAPI HRESULT tt_MFStartup(ULONG version, DWORD flags)
 {
     (void)flags;
-    if ((version & 0xFFFF) != 0x0070 || ((version >> 16) != 1 && (version >> 16) != 2)) return MF_E_BAD_STARTUP_VERSION;
+    if ((version >> 16) > 2) return MF_E_BAD_STARTUP_VERSION;
     return tt_rtwq_startup();
 }
 static WINAPI HRESULT tt_MFShutdown(void) { return tt_rtwq_shutdown(); }
@@ -266,7 +266,7 @@ public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMFMediaBuffer }); }
     HRESULT WINAPI Lock(BYTE **data, DWORD *max, DWORD *cur) override
     {
-        if (!data) return E_INVALIDARG;
+        if (!data) return E_POINTER;
         *data = data_;
         if (max) *max = max_;
         if (cur) *cur = cur_;

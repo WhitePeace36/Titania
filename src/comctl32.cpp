@@ -866,7 +866,7 @@ bool tt_comctl32_register(const WCHAR *name)
     return false;
 }
 static WINAPI void tt_InitCommonControls(void) { pthread_once(&classes_once, register_classes); }
-static WINAPI BOOL tt_InitCommonControlsEx(const DWORD *icc) { if (icc && icc[0] < 8) return FALSE; pthread_once(&classes_once, register_classes); return TRUE; }
+static WINAPI BOOL tt_InitCommonControlsEx(const DWORD *icc) { if (!icc || icc[0] < 8) return FALSE; pthread_once(&classes_once, register_classes); return TRUE; }
 static WORD mui_lang;
 static WINAPI void tt_InitMUILanguage(WORD lang) { __atomic_store_n(&mui_lang, lang, __ATOMIC_RELEASE); }
 static WINAPI WORD tt_GetMUILanguage(void) { return __atomic_load_n(&mui_lang, __ATOMIC_ACQUIRE); }

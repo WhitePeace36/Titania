@@ -393,11 +393,10 @@ static HANDLE open_impl(WCHAR *name, char *aname, bool wide_call, MMIOINFO_ *in,
                     dos_fh = cfW(found, access, share, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
             }
             if (dos_fh == INVALID_HANDLE_VALUE) return fail((flags & MMIO_CREATE) ? MMIOERR_CANNOTOPEN : MMIOERR_FILENOTFOUND);
-        } else if (in && in->adwInfo[0] && in->adwInfo[0] != (DWORD)-1) {
-            dos_fh = (HANDLE)(intptr_t)(LONG)in->adwInfo[0];
+        } else if (!in || in->adwInfo[0] != (DWORD)-1) {
+            dos_fh = (HANDLE)(intptr_t)(LONG)(in ? in->adwInfo[0] : 0);
             DWORD cur = ((DWORD (WINAPI *)(HANDLE, LONG, LONG *, DWORD))tt_cached_builtin(&k32_SetFilePointer, "kernel32", "SetFilePointer"))(dos_fh, 0, nullptr, 1 /* FILE_CURRENT */);
-            if (cur == INVALID_SET_FILE_POINTER) return fail(MMIOERR_FILENOTFOUND);
-            dos_off = (LONG)cur;
+            if (cur != INVALID_SET_FILE_POINTER) dos_off = (LONG)cur;
         } else {
             return fail(MMIOERR_FILENOTFOUND);
         }

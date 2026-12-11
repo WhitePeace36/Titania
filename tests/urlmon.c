@@ -483,7 +483,8 @@ static void test_uri_and_builder(void)
         IUri_Release(uri);
     }
     CHECK(CreateUriWithFragment(L"https://example.com/p#old", L"new", 0, 0, &uri) == E_INVALIDARG);
-    CHECK(CreateUriWithFragment(L"https://example.com/p", L"frag", Uri_CREATE_NOFRAG, 0, &uri) == E_INVALIDARG);
+    CHECK(CreateUriWithFragment(L"https://example.com/p", L"frag", Uri_CREATE_NOFRAG, 0, &uri) == S_OK && uri != NULL);
+    if (uri) { IUri_Release(uri); uri = NULL; }
 
     CHECK(CreateUriFromMultiByteString("https://example.com/mb?a=1", 0, CP_UTF8, 0, 0, &uri) == S_OK && uri != NULL);
     if (uri) {

@@ -844,7 +844,9 @@ static void *open_session(const std::string &agent, DWORD access, const std::str
     h->async = flags & 0x10000000;   /* INTERNET_FLAG_ASYNC */
     for (char &c : h->bypass) if (c == ';' || c == ' ') c = ',';
     if (!tt_http_available()) TT_FIXME("WinINet: no libcurl; requests will fail\n");
-    return publish(h.get());
+    void *ret = publish(h.get());
+    if (ret) tt_set_last_error(0);
+    return ret;
 }
 static WINAPI HANDLE tt_InternetOpenW(const WCHAR *a, DWORD t, const WCHAR *p, const WCHAR *b, DWORD f) { return open_session(u8(a), t, u8(p), u8(b), f); }
 static WINAPI HANDLE tt_InternetOpenA(const char *a, DWORD t, const char *p, const char *b, DWORD f) { return open_session(a8(a), t, a8(p), a8(b), f); }
@@ -854,10 +856,10 @@ static void *inet_connect(void *s, const std::string &host, WORD port, const std
     href sh = get(s, K_SESSION);
     if (!sh) return nullptr;
     if (service != 1 /* FTP */ && service != 2 /* GOPHER */ && service != 3 /* HTTP */) {
-        tt_set_last_error(ERROR_INTERNET_INVALID_OPTION);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
-    if (host.empty()) { tt_set_last_error(ERROR_INTERNET_INVALID_URL); return nullptr; }
+    if (host.empty()) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return nullptr; }
     href h = create(K_CONNECT, sh.get(), ctx);
     h->host = host; h->port = port; h->user = user; h->pass = pass; h->service = service; h->flags = flags;
     if (service == 1 /* INTERNET_SERVICE_FTP */) {
@@ -909,8 +911,16 @@ static void *inet_connect(void *s, const std::string &host, WORD port, const std
     created(h.get());
     return ret;
 }
-static WINAPI HANDLE tt_InternetConnectW(HANDLE s, const WCHAR *h, WORD p, const WCHAR *u, const WCHAR *pw, DWORD sv, DWORD f, DWORD_PTR c) { return inet_connect(s, u8(h), p, u8(u), u8(pw), sv, f, c); }
-static WINAPI HANDLE tt_InternetConnectA(HANDLE s, const char *h, WORD p, const char *u, const char *pw, DWORD sv, DWORD f, DWORD_PTR c) { return inet_connect(s, a8(h), p, a8(u), a8(pw), sv, f, c); }
+static WINAPI HANDLE tt_InternetConnectW(HANDLE s, const WCHAR *h, WORD p, const WCHAR *u, const WCHAR *pw, DWORD sv, DWORD f, DWORD_PTR c)
+{
+    if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    return inet_connect(s, u8(h), p, u8(u), u8(pw), sv, f, c);
+}
+static WINAPI HANDLE tt_InternetConnectA(HANDLE s, const char *h, WORD p, const char *u, const char *pw, DWORD sv, DWORD f, DWORD_PTR c)
+{
+    if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    return inet_connect(s, a8(h), p, a8(u), a8(pw), sv, f, c);
+}
 
 static href open_request_from(inet *ch, const std::string &verb, const std::string &object, const std::string &referrer, const std::string &accept, DWORD flags, DWORD_PTR ctx)
 {
@@ -1685,7 +1695,7 @@ static bool inet_close_ws_handle(HANDLE hh);
 
 static WINAPI BOOL tt_InternetCloseHandle(HANDLE hh)
 {
-    if (inet_close_ws_handle(hh)) return TRUE;
+    if (inet_close_ws_handle(hh)) { tt_set_last_error(0); return TRUE; }
     inet *h = detach(hh);
     if (!h) return FALSE;
     /* Recursively close child handles first (Windows WinINet closes request/connect children when a parent closes). */
@@ -1743,6 +1753,7 @@ static WINAPI BOOL tt_InternetCloseHandle(HANDLE hh)
         unref(h);
     };
     if (w) w->finish(release); else release();
+    tt_set_last_error(0);
     return TRUE;
 }
 
@@ -1805,7 +1816,7 @@ static int scheme_id(const std::string &s, bool winhttp)
 /* shared with winhttp.cpp: 0 ok, else a Windows error */
 template <class C> DWORD tt_crack_url(const C *url, DWORD n, DWORD flags, tt_url_components<C> *uc, bool winhttp)
 {
-    if (!url || !uc || uc->dwStructSize != sizeof *uc) return ERROR_INVALID_PARAMETER;
+    if (!url || !uc || (winhttp && uc->dwStructSize != sizeof *uc)) return ERROR_INVALID_PARAMETER;
     if (!n) n = (DWORD)clen(url);
     if (winhttp && (flags & 0x10000000 /* ICU_DECODE */) &&
         !uc->lpszScheme && !uc->lpszHostName && !uc->lpszUserName &&
@@ -1871,9 +1882,9 @@ template <class C> DWORD tt_crack_url(const C *url, DWORD n, DWORD flags, tt_url
 template DWORD tt_crack_url<WCHAR>(const WCHAR *, DWORD, DWORD, tt_url_components<WCHAR> *, bool);
 template DWORD tt_crack_url<char>(const char *, DWORD, DWORD, tt_url_components<char> *, bool);
 static WINAPI BOOL tt_InternetCrackUrlW(const WCHAR *url, DWORD n, DWORD flags, url_components<WCHAR> *uc)
-{ DWORD e = tt_crack_url(url, n, flags, uc, false); if (e) { tt_set_last_error(e); return FALSE; } return TRUE; }
+{ DWORD e = tt_crack_url(url, n, flags, uc, false); if (e) { tt_set_last_error(e); return FALSE; } tt_set_last_error(0); return TRUE; }
 static WINAPI BOOL tt_InternetCrackUrlA(const char *url, DWORD n, DWORD flags, url_components<char> *uc)
-{ DWORD e = tt_crack_url(url, n, flags, uc, false); if (e) { tt_set_last_error(e); return FALSE; } return TRUE; }
+{ DWORD e = tt_crack_url(url, n, flags, uc, false); if (e) { tt_set_last_error(e); return FALSE; } tt_set_last_error(0); return TRUE; }
 /* InternetCreateUrl: components back into a URL */
 template <class C> static std::string comp(const C *s, DWORD n) { if (!s) return ""; if (!n) n = (DWORD)clen(s); return sizeof(C) == 1 ? a8((const char *)s, (int)n) : u8((const WCHAR *)s, (int)n); }
 template <class C> static BOOL create_url(url_components<C> *uc, DWORD flags, C *out, DWORD *len)
@@ -2040,6 +2051,7 @@ static WINAPI BOOL tt_InternetCanonicalizeUrlA(const char *in, char *out, DWORD 
     std::string s = (f & 0x20000000u /* ICU_NO_ENCODE */) ? std::string(in) : tt_http_escape_path(in);
     if (!out || *len < s.size() + 1) { *len = (DWORD)s.size() + 1; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     memcpy(out, s.c_str(), s.size() + 1); *len = (DWORD)s.size();
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_InternetCanonicalizeUrlW(const WCHAR *in, WCHAR *out, DWORD *len, DWORD f)
@@ -2052,6 +2064,7 @@ static WINAPI BOOL tt_InternetCanonicalizeUrlW(const WCHAR *in, WCHAR *out, DWOR
     if (wl) memcpy(out, w.c_str(), wl * sizeof(WCHAR));
     out[wl] = 0;
     *len = (DWORD)wl;
+    tt_set_last_error(0);
     return TRUE;
 }
 

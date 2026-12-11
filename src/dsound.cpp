@@ -151,7 +151,7 @@ HRESULT find_endpoint(int flow, const GUID *want, IMMDevice_ **out, GUID *resolv
         return hr;
     }
     IMMDeviceCollection_ *c = nullptr;
-    hr = DSERR_INVALIDPARAM;   /* a GUID that names no active endpoint */
+    hr = DSERR_NODRIVER;   /* a GUID that names no active endpoint */
     UINT n = 0;
     if (en->EnumAudioEndpoints(flow, 1 /* DEVICE_STATE_ACTIVE */, &c) == S_OK && c->GetCount(&n) == S_OK) {
         for (UINT i = 0; i < n && !*out; i++) {

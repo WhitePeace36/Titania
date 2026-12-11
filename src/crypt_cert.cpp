@@ -794,7 +794,7 @@ bool valid_find_type(DWORD type)
 }
 static WINAPI const CERT_CONTEXT *tt_CertFindCertificateInStore(void *s, DWORD enc, DWORD fflags, DWORD type, const void *para, const CERT_CONTEXT *prev)
 {
-    if (!valid_find_type(type)) { if (prev) cert_free(prev); return (const CERT_CONTEXT *)(intptr_t)fail(E_INVALIDARG_); }
+    if (!s || !valid_find_type(type)) { if (prev) cert_free(prev); return (const CERT_CONTEXT *)(intptr_t)fail(E_INVALIDARG_); }
     const CERT_CONTEXT *c = prev;
     while ((c = enum_certs()(s, c))) if (match_cert(c, enc, fflags, type, para)) return c;
     if (tt_get_last_error() != E_INVALIDARG_) tt_set_last_error(E_NOT_FOUND);
