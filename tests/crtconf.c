@@ -706,7 +706,12 @@ static void test_misc(void)
     errno = 0;
     CHECK(_setmbcp(12345) == -1 && errno == EINVAL && _getmbcp() == (int)GetACP());
     CHECK(_setmbcp(cp) == 0 && _getmbcp() == cp);
-    CHECK(_get_heap_handle() != 0 && _get_heap_handle() != (intptr_t)GetProcessHeap());
+    CHECK(_get_heap_handle() == (intptr_t)GetProcessHeap());
+    {
+        HMODULE hm = LoadLibraryA("msvcrt.dll");
+        intptr_t (*p_msvcrt_heap)(void) = hm ? (void *)GetProcAddress(hm, "_get_heap_handle") : NULL;
+        CHECK(p_msvcrt_heap && p_msvcrt_heap() != 0 && p_msvcrt_heap() != (intptr_t)GetProcessHeap());
+    }
     WCHAR d[9], t[9], small[4];
     CHECK(_wstrdate(d) == d && wcslen(d) == 8 && d[2] == '/' && d[5] == '/');
     CHECK(_wstrtime(t) == t && wcslen(t) == 8 && t[2] == ':' && t[5] == ':');
