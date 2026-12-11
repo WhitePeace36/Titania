@@ -3072,11 +3072,6 @@ WINAPI BOOL tt_SetupQueryDrivesInDiskSpaceListW(void *h, WCHAR *buf, DWORD size,
         set_error(0);
         return TRUE;
     }
-    if (size == 0) {
-        if (req) *req = 1;
-        set_error(ERR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
     size_t pos = 0;
     for (const auto &d : drives) {
         size_t need = pos + d.size() + 2;
@@ -3088,6 +3083,11 @@ WINAPI BOOL tt_SetupQueryDrivesInDiskSpaceListW(void *h, WCHAR *buf, DWORD size,
         memcpy(buf + pos, d.data(), d.size() * sizeof(WCHAR));
         pos += d.size();
         buf[pos++] = 0;
+    }
+    if (pos + 1 > size) {
+        if (req) *req = (DWORD)(pos + 1);
+        set_error(ERR_INSUFFICIENT_BUFFER);
+        return FALSE;
     }
     buf[pos++] = 0;
     if (req) *req = (DWORD)pos;
@@ -3113,11 +3113,6 @@ WINAPI BOOL tt_SetupQueryDrivesInDiskSpaceListA(void *h, char *buf, DWORD size, 
         set_error(0);
         return TRUE;
     }
-    if (size == 0) {
-        if (req) *req = 1;
-        set_error(ERR_INSUFFICIENT_BUFFER);
-        return FALSE;
-    }
     size_t pos = 0;
     for (const auto &d : drives) {
         size_t need = pos + d.size() + 2;
@@ -3129,6 +3124,11 @@ WINAPI BOOL tt_SetupQueryDrivesInDiskSpaceListA(void *h, char *buf, DWORD size, 
         memcpy(buf + pos, d.data(), d.size());
         pos += d.size();
         buf[pos++] = '\0';
+    }
+    if (pos + 1 > size) {
+        if (req) *req = (DWORD)(pos + 1);
+        set_error(ERR_INSUFFICIENT_BUFFER);
+        return FALSE;
     }
     buf[pos++] = '\0';
     if (req) *req = (DWORD)pos;

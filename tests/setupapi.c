@@ -2680,28 +2680,30 @@ static void test_topic426_setupapi(void)
         CHECK(SetupAddToDiskSpaceListW(dsl, L"C:\\setupapi_test\\f1.bin", 1024, FILEOP_COPY, NULL, 0));
 
         LONGLONG req_c = 0, req_d = 0, req_z = 0;
-        CHECK(SetupQuerySpaceRequiredOnDriveW(dsl, L"C:", &req_c, NULL, 0) && req_c == 9216);
-        CHECK(SetupQuerySpaceRequiredOnDriveA(dsl, "d:\\", &req_d, NULL, 0) && req_d == 2048);
+        /* File sizes are rounded up to 4096-byte clusters: f1=1024->4096, f2=8192->8192, f3=2048->4096 */
+        CHECK(SetupQuerySpaceRequiredOnDriveW(dsl, L"C:", &req_c, NULL, 0) && req_c == 12288);
+        CHECK(!SetupQuerySpaceRequiredOnDriveA(dsl, "d:\\", &req_d, NULL, 0) && GetLastError() == ERROR_INVALID_DRIVE);
+        CHECK(SetupQuerySpaceRequiredOnDriveA(dsl, "d:", &req_d, NULL, 0) && req_d == 4096);
         CHECK(!SetupQuerySpaceRequiredOnDriveW(dsl, L"Z:", &req_z, NULL, 0) && GetLastError() == ERROR_INVALID_DRIVE);
 
         /* Adjust + negative adjust disallowed check */
         CHECK(SetupAdjustDiskSpaceListW(dsl, L"C:", 500, NULL, 0));
         CHECK(!SetupAdjustDiskSpaceListW(dsl, L"C:", -100, NULL, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
-        CHECK(SetupQuerySpaceRequiredOnDriveW(dsl, L"C:", &req_c, NULL, 0) && req_c == 9716);
+        CHECK(SetupQuerySpaceRequiredOnDriveW(dsl, L"C:", &req_c, NULL, 0) && req_c == 12788);
 
-        /* Query drives MULTI_SZ */
+        /* Query drives MULTI_SZ (Windows lowercases drive specs) */
         WCHAR drvs[64] = { 0 };
         DWORD dreq = 0;
-        CHECK(SetupQueryDrivesInDiskSpaceListW(dsl, NULL, 0, &dreq) && dreq == 7); /* "C:\0D:\0\0" */
+        CHECK(SetupQueryDrivesInDiskSpaceListW(dsl, NULL, 0, &dreq) && dreq == 7); /* "c:\0d:\0\0" */
         CHECK(SetupQueryDrivesInDiskSpaceListW(dsl, drvs, 64, &dreq) &&
-              !wcscmp(drvs, L"C:") && !wcscmp(drvs + 3, L"D:") && drvs[6] == 0);
+              !wcscmp(drvs, L"c:") && !wcscmp(drvs + 3, L"d:") && drvs[6] == 0);
 
         /* Duplicate & independent remove */
         HDSKSPC dup = SetupDuplicateDiskSpaceListW(dsl, NULL, 0, 0);
         CHECK(dup != NULL);
         CHECK(SetupRemoveFromDiskSpaceListW(dsl, L"C:\\setupapi_test\\f2.bin", FILEOP_COPY, NULL, 0));
-        CHECK(SetupQuerySpaceRequiredOnDriveW(dsl, L"C:", &req_c, NULL, 0) && req_c == 1524);
-        CHECK(SetupQuerySpaceRequiredOnDriveW(dup, L"C:", &req_c, NULL, 0) && req_c == 9716);
+        CHECK(SetupQuerySpaceRequiredOnDriveW(dsl, L"C:", &req_c, NULL, 0) && req_c == 4596);
+        CHECK(SetupQuerySpaceRequiredOnDriveW(dup, L"C:", &req_c, NULL, 0) && req_c == 12788);
 
         CHECK(SetupDestroyDiskSpaceList(dup));
         CHECK(SetupDestroyDiskSpaceList(dsl));

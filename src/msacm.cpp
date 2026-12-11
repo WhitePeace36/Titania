@@ -378,16 +378,18 @@ MMRESULT stream_size(const Stream *st, DWORD in, DWORD *out, bool from_source)
         break;
     }
     case K_MP3: {
-        if (!s.avg || !d.align) return ACMERR_NOTPOSSIBLE;
+        if (!in || !s.avg || !d.align) return ACMERR_NOTPOSSIBLE;
+        uint64_t davg = (uint64_t)d.rate * d.align;
+        if (!davg) return ACMERR_NOTPOSSIBLE;
         if (from_source) {
-            uint64_t davg = (uint64_t)d.rate * d.align;
-            r = ((uint64_t)in * davg + s.avg - 1) / s.avg;
+            if ((uint64_t)in > (0xFFFFFFFFull * s.avg) / davg) return ACMERR_NOTPOSSIBLE;
+            uint64_t prod = (uint64_t)in * davg;
+            r = prod / s.avg + ((prod % s.avg) ? 1 : 0);
             r = ((r + d.align - 1) / d.align) * d.align;
             if (!r) r = d.align;
         } else {
-            uint64_t davg = (uint64_t)d.rate * d.align;
-            if (!davg) return ACMERR_NOTPOSSIBLE;
-            r = ((uint64_t)in * s.avg + davg - 1) / davg;
+            uint64_t prod = (uint64_t)in * s.avg;
+            r = prod / davg + ((prod % davg) ? 1 : 0);
             if (!r) r = 1;
         }
         break;
@@ -559,13 +561,12 @@ bool parse_mp3(const void *p, Format *f)
 
 typedef LRESULT (WINAPI *ACMDRVPROC)(DWORD_PTR, HANDLE, UINT, LPARAM, LPARAM);
 struct ACMDRVOPENDESC_ {
-    DWORD cbStruct, fccType, fccAlias;
-    HANDLE hinst;
-    const void *pszSectionName;
-    DWORD dwError;
-    const void *pszAliasName;
-    DWORD dnDevNode, cbSize;
+    DWORD cbStruct, fccType, fccComp, dwVersion, dwFlags, dwError;
+    const void *pszSectionName, *pszAliasName;
+    DWORD dnDevNode;
 };
+static_assert(offsetof(ACMDRVOPENDESC_, dwError) == 20, "ACMDRVOPENDESC_ dwError offset");
+static_assert(offsetof(ACMDRVOPENDESC_, pszSectionName) == 24, "ACMDRVOPENDESC_ pszSectionName offset");
 struct FuncDrv {
     uint32_t magic = 0x4644524D;
     ACMDRVPROC proc = nullptr;
@@ -931,13 +932,7 @@ struct ACMFILTERDETAILS_ { DWORD cbStruct, dwFilterIndex, dwFilterTag, fdwSuppor
 #pragma pack(pop)
 constexpr DWORD ENUM_NOLOCAL = 0x40000000, ENUM_DISABLED = 0x80000000;
 template <class C> void put(C *dst, const char *s, size_t n) { size_t i = 0; for (; s[i] && i + 1 < n; i++) dst[i] = (C)(BYTE)s[i]; dst[i] = 0; }
-template <class C> void copy_dd_str(C *dst, const char *src, size_t n)
-{
-    size_t i = 0;
-    for (; i + 1 < n && src[i]; i++) dst[i] = (C)(BYTE)src[i];
-    dst[i] = 0;
-}
-template <class C> void copy_dd_str(C *dst, const WCHAR *src, size_t n)
+template <class C> void put(C *dst, const WCHAR *src, size_t n)
 {
     size_t i = 0;
     for (; i + 1 < n && src[i]; i++) dst[i] = (sizeof(C) == 1 && src[i] > 0x7F) ? (C)'?' : (C)src[i];
@@ -950,11 +945,11 @@ template <class DstC, class SrcC> void convert_dd(DRIVERDETAILS_<DstC> &dst, con
     dst.vdwACM = src.vdwACM; dst.vdwDriver = src.vdwDriver;
     dst.fdwSupport = src.fdwSupport; dst.cFormatTags = src.cFormatTags;
     dst.cFilterTags = src.cFilterTags; dst.hicon = src.hicon;
-    copy_dd_str(dst.szShortName, src.szShortName, 32);
-    copy_dd_str(dst.szLongName, src.szLongName, 128);
-    copy_dd_str(dst.szCopyright, src.szCopyright, 80);
-    copy_dd_str(dst.szLicensing, src.szLicensing, 128);
-    copy_dd_str(dst.szFeatures, src.szFeatures, 512);
+    put(dst.szShortName, src.szShortName, 32);
+    put(dst.szLongName, src.szLongName, 128);
+    put(dst.szCopyright, src.szCopyright, 80);
+    put(dst.szLicensing, src.szLicensing, 128);
+    put(dst.szFeatures, src.szFeatures, 512);
 }
 template <class C> MMRESULT driver_details(HANDLE hadid, DRIVERDETAILS_<C> *dd, DWORD flags)
 {
@@ -1169,7 +1164,8 @@ static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, D
         ACMDRVOPENDESC_ od = {};
         od.cbStruct = sizeof od;
         od.fccType = 0x63647561; /* 'audc' */
-        od.hinst = inst;
+        od.dwVersion = 0x05000000;
+        od.dwFlags = 0;
         DWORD_PTR did = (DWORD_PTR)proc(0, (HANDLE)fd, 0x0003 /* DRV_OPEN */, 0, (LPARAM)&od);
         if (!did) {
             proc(0, (HANDLE)fd, 0x0005 /* DRV_DISABLE */, 0, 0);
