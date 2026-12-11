@@ -105,11 +105,11 @@ struct PNMHDR_ { HWND hwndFrom; UINT_PTR idFrom; UINT code; };
 struct PNMCALCSIZE_ { PNMHDR_ hdr; DWORD dwFlag; int iWidth, iHeight; };
 constexpr uint32_t PNF_CONV_SEND = 1u, PNF_CONV_RECV = 2u, PNF_ZERO_SEND = 4u, PNF_EMPTY_IF_NULL = 8u, PNF_NULL_NO_MASK = 16u;
 
-std::string pager_w2a(const WCHAR *ws)
+std::string pager_w2a(const WCHAR *ws, size_t max_chars = 65535)
 {
     if (!ws || ((uintptr_t)ws >> 16) == 0) return {};
     size_t n = 0;
-    if (!tt_safe_wcsnlen(ws, 65535, &n)) return {};
+    if (!tt_safe_wcsnlen(ws, max_chars, &n)) return {};
     std::vector<WCHAR> tmp(n + 1, 0);
     if (n) memcpy(tmp.data(), ws, n * sizeof(WCHAR));
     tt::A8 a(tmp.data());
@@ -160,13 +160,13 @@ static const pager_gen_desc kPagerGen[] = {
     /* HDN_GETDISPINFOW */
     { (UINT)-329, (UINT)-309, 56, 36, 28, 16, 2u /* HDI_TEXT */, 32, 20, 40, 24, PNF_EMPTY_IF_NULL | PNF_CONV_SEND | PNF_CONV_RECV },
     /* LVN_INCREMENTALSEARCHW, LVN_ODFINDITEMW */
-    { (UINT)-163, (UINT)-162, 72, 40, 32, 16, 2u /* LVFI_STRING */, 40, 20, -1, -1, PNF_CONV_SEND },
-    { (UINT)-179, (UINT)-152, 72, 40, 32, 16, 4u /* LVFI_SUBSTRING */, 40, 20, -1, -1, PNF_CONV_SEND },
-    /* LVN_BEGINLABELEDITW, LVN_ENDLABELEDITW, LVN_GETDISPINFOW, LVN_SETDISPINFOW */
-    { (UINT)-175, (UINT)-105, 112, 72, 24, 12, 1u /* LVIF_TEXT */, 48, 32, 56, 36, PNF_NULL_NO_MASK | PNF_CONV_SEND | PNF_CONV_RECV },
-    { (UINT)-176, (UINT)-106, 112, 72, 24, 12, 1u, 48, 32, 56, 36, PNF_NULL_NO_MASK | PNF_CONV_SEND | PNF_CONV_RECV },
-    { (UINT)-177, (UINT)-150, 112, 72, 24, 12, 1u, 48, 32, 56, 36, PNF_CONV_RECV },
-    { (UINT)-178, (UINT)-151, 112, 72, 24, 12, 1u, 48, 32, 56, 36, PNF_NULL_NO_MASK | PNF_CONV_SEND | PNF_CONV_RECV },
+    { (UINT)-163, (UINT)-162, 72, 40, 32, 16, 0x0Eu /* LVFI_STRING|SUBSTRING|PARTIAL */, 40, 20, -1, -1, PNF_CONV_SEND },
+    { (UINT)-179, (UINT)-152, 72, 40, 32, 16, 0x0Eu /* LVFI_STRING|SUBSTRING|PARTIAL */, 40, 20, -1, -1, PNF_CONV_SEND },
+    /* LVN_BEGINLABELEDITW, LVN_ENDLABELEDITW, LVN_GETDISPINFOW, LVN_SETDISPINFOW (V1 size 80/52) */
+    { (UINT)-175, (UINT)-105, 80, 52, 24, 12, 1u /* LVIF_TEXT */, 48, 32, 56, 36, PNF_NULL_NO_MASK | PNF_CONV_SEND | PNF_CONV_RECV },
+    { (UINT)-176, (UINT)-106, 80, 52, 24, 12, 1u, 48, 32, 56, 36, PNF_NULL_NO_MASK | PNF_CONV_SEND | PNF_CONV_RECV },
+    { (UINT)-177, (UINT)-150, 80, 52, 24, 12, 1u, 48, 32, 56, 36, PNF_CONV_RECV },
+    { (UINT)-178, (UINT)-151, 80, 52, 24, 12, 1u, 48, 32, 56, 36, PNF_NULL_NO_MASK | PNF_CONV_SEND | PNF_CONV_RECV },
     /* LVN_GETINFOTIPW */
     { (UINT)-158, (UINT)-157, 64, 36, -1, -1, 0, 32, 16, 40, 20, PNF_CONV_SEND | PNF_CONV_RECV },
     /* TBN_GETBUTTONINFOW, TBN_GETINFOTIPW */
@@ -263,8 +263,8 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
         if (replaced) {
             const char *ret_a = (const char *)*ptxt;
             if ((d.flags & PNF_CONV_RECV) && orig_w) {
-                int cap = (pmax && *pmax > 0) ? std::min(*pmax, 65536) : 1;
-                if (ret_a) {
+                int cap = (pmax && *pmax > 0) ? std::min(*pmax, 65536) : 0;
+                if (ret_a && cap > 0) {
                     auto wv = pager_a2w(ret_a);
                     pager_copy_w_trunc(orig_w, cap, wv);
                 }
@@ -283,10 +283,11 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
         std::vector<uint8_t> tmp(asz, 0);
         memcpy(tmp.data(), hdr, off);
         ((PNMHDR_ *)tmp.data())->code = (code == (UINT)-809) ? (UINT)-808 : (UINT)-805;
-        std::string a = pager_w2a((const WCHAR *)((const uint8_t *)hdr + off));
-        size_t max_c = asz - off - 1;
-        size_t n = std::min(a.size(), max_c);
+        std::string a = pager_w2a((const WCHAR *)((const uint8_t *)hdr + off), 260u);
+        size_t n = std::min<size_t>(a.size(), 259u);
         if (n) memcpy(tmp.data() + off, a.data(), n);
+        if (code == (UINT)-806)
+            memcpy(tmp.data() + off + 260u, (const uint8_t *)hdr + off + 260u * sizeof(WCHAR), sizeof(int));
         return pSm(parent, 0x004E, wp, (LPARAM)tmp.data());
     }
 
@@ -321,20 +322,22 @@ LRESULT pager_forward_notify_ansi(HWND self, pager_state *ps, HWND parent, WPARA
     /* 4. HDN_ITEMCHANGINGW..HDN_TRACKW (-320..-328 -> -300..-308) */
     if ((int)code <= -320 && (int)code >= -328 && code != (UINT)-324) {
         size_t nm_sz = is64 ? 40u : 24u, pitem_off = is64 ? 32u : 20u;
-        size_t hdi_sz = is64 ? 72u : 48u, txt_off = 8u, flt_off = is64 ? 56u : 40u;
+        size_t hdi_min = is64 ? 16u : 12u, hdi_flt_sz = is64 ? 64u : 44u;
+        size_t txt_off = 8u, type_off = is64 ? 48u : 36u, flt_off = is64 ? 56u : 40u;
         if (!tt_mem_writable(hdr, nm_sz)) return 0;
         uint8_t *pitem = *(uint8_t **)((uint8_t *)hdr + pitem_off);
         WCHAR *orig_txt = nullptr, *orig_ftxt = nullptr;
         uint8_t *pfilt = nullptr;
         std::string atxt, aftxt;
-        if (pitem && tt_mem_writable(pitem, hdi_sz)) {
+        if (pitem && tt_mem_writable(pitem, hdi_min)) {
             UINT mask = *(UINT *)pitem;
             if ((mask & 2u /* HDI_TEXT */) && *(WCHAR **)(pitem + txt_off)) {
                 orig_txt = *(WCHAR **)(pitem + txt_off);
                 atxt = pager_w2a(orig_txt);
                 *(char **)(pitem + txt_off) = atxt.data();
             }
-            if ((mask & 0x100u /* HDI_FILTER */) && *(uint8_t **)(pitem + flt_off)) {
+            if ((mask & 0x100u /* HDI_FILTER */) && tt_mem_writable(pitem, hdi_flt_sz) &&
+                ((*(UINT *)(pitem + type_off) & 0x8003u) == 0) && *(uint8_t **)(pitem + flt_off)) {
                 pfilt = *(uint8_t **)(pitem + flt_off);
                 if (tt_mem_writable(pfilt, is64 ? 16u : 8u) && *(WCHAR **)pfilt) {
                     orig_ftxt = *(WCHAR **)pfilt;
@@ -870,7 +873,7 @@ int il_effective_bpp(UINT flags)
 }
 int il_grow_aligned(int grow)
 {
-    int g = grow > 0 ? grow : 1;
+    int g = grow > 0 ? std::min(grow, 65532) : 1;
     return (g + 3) & ~3;
 }
 void il_grow_max(imagelist *p, size_t count)
@@ -1009,7 +1012,8 @@ static imagelist *il_alloc_state(int cx, int cy, UINT flags, int initial, int gr
 {
     if (cx < 0 || cy < 0 || cx > 32768 || cy > 32768) return nullptr;
     int init = initial > 0 ? std::min(initial, 65534) : 0;
-    imagelist *p = new (std::nothrow) imagelist{ IL_MAGIC, cx, cy, flags, grow > 0 ? grow : 1, {}, CLR_NONE_, {} };
+    int gr = grow > 0 ? std::min(grow, 65535) : 1;
+    imagelist *p = new (std::nothrow) imagelist{ IL_MAGIC, cx, cy, flags, gr, {}, CLR_NONE_, {} };
     if (!p) return nullptr;
     p->max_images = init + 1;
     for (int &o : p->overlay) o = -1;
@@ -1104,7 +1108,7 @@ static WINAPI BOOL tt_ImageList_Remove(void *h, int i)
     if (i == -1) {
         for (image &im : p->images) destroy_icon(im.icon);
         p->images.clear();
-        p->max_images = il_grow_aligned(p->grow);
+        p->max_images = std::min(il_grow_aligned(p->grow), 65535);
         return TRUE;
     }
     if (i < 0 || (size_t)i >= p->images.size()) return FALSE;
@@ -2362,7 +2366,8 @@ static WINAPI void *tt_ImageList_Merge(void *h1, int i1, void *h2, int i2, int d
 
     UINT c1 = p1->flags & 0xFEu, c2 = p2->flags & 0xFEu;
     UINT merged_col = (c1 == 0x10u && c2 == 0xFEu) ? 0x10u : std::max(c1, c2);
-    HANDLE mask = pCb(w, h, 1, 1, NULL);
+    std::vector<uint8_t> ones((size_t)((w + 15) / 16) * 2u * (size_t)h, 0xFFu);
+    HANDLE mask = pCb(w, h, 1, 1, ones.data());
     void *res = tt_ImageList_Create(w, h, merged_col | ILC_MASK, 1, 1);
     if (res) tt_ImageList_Add(res, bmp, mask);
     if (mask) pDo(mask);
@@ -2896,10 +2901,15 @@ HRESULT WINAPI iml_Initialize(com_IImageList *s, int cx, int cy, UINT flags, int
     if (p->magic != IL_MAGIC) return E_FAIL;
     for (image &im : p->images) destroy_icon(im.icon);
     p->images.clear();
-    p->cx = cx; p->cy = cy; p->flags = flags; p->grow = grow > 0 ? grow : 1;
+    p->cx = cx; p->cy = cy; p->flags = flags; p->grow = grow > 0 ? std::min(grow, 65535) : 1;
     p->bk = CLR_NONE_;
     for (int &o : p->overlay) o = -1;
-    if (initial > 0) p->images.reserve((size_t)std::min(initial, 65535));
+    int init = initial > 0 ? std::min(initial, 65534) : 0;
+    p->max_images = init + 1;
+    p->palette_set = false;
+    memset(p->palette, 0, sizeof(p->palette));
+    il_init_default_palette(p);
+    if (init > 0) p->images.reserve((size_t)init);
     return S_OK;
 }
 HRESULT WINAPI iml_Replace2(com_IImageList *s, int i, HANDLE img, HANDLE mask, void *unk, DWORD flags)
@@ -3253,8 +3263,9 @@ HRESULT il_write_stream(void *h, DWORD dwFlags, void *pstm_ptr)
     hdr.version = (dwFlags == ILP_DOWNLEVEL_) ? IL_STREAM_VER_V5 : IL_STREAM_VER_V6;
     hdr.count = (uint16_t)count;
     hdr.max_count = (uint16_t)max_img;
-    int grow_base = p->grow > 0 ? p->grow : 1;
-    hdr.grow = (uint16_t)std::min(dwFlags == ILP_DOWNLEVEL_ ? il_grow_aligned(grow_base) : ((grow_base + 2 + 3) & ~3), 0xFFFF);
+    int grow_base = p->grow > 0 ? std::min(p->grow, 65535) : 1;
+    int grow_out = (dwFlags == ILP_DOWNLEVEL_) ? il_grow_aligned(grow_base) : ((std::min(grow_base, 65530) + 2 + 3) & ~3);
+    hdr.grow = (uint16_t)std::min(grow_out, 0xFFFF);
     hdr.cx = (uint16_t)p->cx;
     hdr.cy = (uint16_t)p->cy;
     hdr.bk = p->bk;
