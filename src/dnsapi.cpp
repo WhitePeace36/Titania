@@ -5488,7 +5488,7 @@ static WINAPI DNS_RECORD_ *tt_DnsRecordBuild_W(void *rrset, const WCHAR *owner, 
 /* ================================================================== Win26100 dnsapi completeness (+254 -> 100%) */
 namespace {
 struct DnsConnProxyStore {
-    DWORD type = 0, flags = 0, sw = 1;
+    DWORD type = 0, flags = 0, sw = 0;
     WORD port = 0;
     std::string friendly, server, user, pass, excep, extra, script;
 };
@@ -6079,7 +6079,7 @@ struct DnsConnProxyInfo_ {
     DWORD version;
     WCHAR *friendly_name;
     DWORD flags;
-    DWORD sw; /* 1=CONFIG, 2=SCRIPT, 3=WPAD */
+    DWORD sw; /* 0=CONFIG, 1=SCRIPT, 2=WPAD */
     union {
         struct {
             WCHAR *server;
@@ -6122,11 +6122,11 @@ static WINAPI DWORD tt_DnsConnectionSetProxyInfo(const WCHAR *conn, DWORD type, 
     st.type = type; st.flags = info->flags; st.sw = info->sw;
     std::u16string tmp;
     if (info->friendly_name) { if (!dns26_wstr(info->friendly_name, tmp, 1024)) return ERROR_INVALID_PARAMETER; st.friendly = dns26_u16_to_u8(tmp); }
-    if (info->sw == 2u) {
+    if (info->sw == 1u) {
         if (info->script.script) { if (!dns26_wstr(info->script.script, tmp, 4096)) return ERROR_INVALID_PARAMETER; st.script = dns26_u16_to_u8(tmp); }
         if (info->script.user) { if (!dns26_wstr(info->script.user, tmp, 1024)) return ERROR_INVALID_PARAMETER; st.user = dns26_u16_to_u8(tmp); }
         if (info->script.pass) { if (!dns26_wstr(info->script.pass, tmp, 1024)) return ERROR_INVALID_PARAMETER; st.pass = dns26_u16_to_u8(tmp); }
-    } else if (info->sw == 1u) {
+    } else if (info->sw == 0u) {
         st.port = info->config.port;
         if (info->config.server) { if (!dns26_wstr(info->config.server, tmp, 4096)) return ERROR_INVALID_PARAMETER; st.server = dns26_u16_to_u8(tmp); }
         if (info->config.user) { if (!dns26_wstr(info->config.user, tmp, 1024)) return ERROR_INVALID_PARAMETER; st.user = dns26_u16_to_u8(tmp); }
@@ -6159,11 +6159,11 @@ static WINAPI DWORD tt_DnsConnectionGetProxyInfo(const WCHAR *conn, DWORD type, 
     if (!hit) return ERROR_FILE_NOT_FOUND;
     info->version = 1; info->flags = snap.flags; info->sw = snap.sw;
     if (!snap.friendly.empty()) info->friendly_name = dns26_wdup_a(snap.friendly.c_str());
-    if (snap.sw == 2u) {
+    if (snap.sw == 1u) {
         if (!snap.script.empty()) info->script.script = dns26_wdup_a(snap.script.c_str());
         if (!snap.user.empty()) info->script.user = dns26_wdup_a(snap.user.c_str());
         if (!snap.pass.empty()) info->script.pass = dns26_wdup_a(snap.pass.c_str());
-    } else if (snap.sw == 1u) {
+    } else if (snap.sw == 0u) {
         info->config.port = snap.port;
         if (!snap.server.empty()) info->config.server = dns26_wdup_a(snap.server.c_str());
         if (!snap.user.empty()) info->config.user = dns26_wdup_a(snap.user.c_str());
@@ -6187,9 +6187,9 @@ static WINAPI void tt_DnsConnectionFreeProxyInfo(DnsConnProxyInfo_ *info)
 {
     if (!info || !tt_mem_writable(info, sizeof *info)) return;
     tt_DnsApiFree(info->friendly_name);
-    if (info->sw == 2u) {
+    if (info->sw == 1u) {
         tt_DnsApiFree(info->script.script); tt_DnsApiFree(info->script.user); tt_DnsApiFree(info->script.pass);
-    } else if (info->sw == 1u) {
+    } else if (info->sw == 0u) {
         tt_DnsApiFree(info->config.server); tt_DnsApiFree(info->config.user); tt_DnsApiFree(info->config.pass);
         tt_DnsApiFree(info->config.excep); tt_DnsApiFree(info->config.extra);
     }
