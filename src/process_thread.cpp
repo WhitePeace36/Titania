@@ -130,6 +130,17 @@ static bool is_current_process(HANDLE h)
 extern LONG tt_process_info_remote(HANDLE h, bool set, int cls, uint8_t d[24], bool *reached);
 static DWORD nt_error(LONG st) { return !st ? 0 : st == (LONG)0xC000000D ? ERROR_INVALID_PARAMETER : ERROR_ACCESS_DENIED; }
 static bool class_ok(DWORD c) { return c == 0x40 || c == 0x4000 || c == 0x20 || c == 0x8000 || c == 0x80 || c == 0x100; }
+/* Windows kernelbase!SetPriorityClass extracts the first matching priority class bit, ignoring extra bits */
+static DWORD decode_priority_class(DWORD c)
+{
+    if (c & 0x40u) return 0x40u;
+    if (c & 0x4000u) return 0x4000u;
+    if (c & 0x20u) return 0x20u;
+    if (c & 0x8000u) return 0x8000u;
+    if (c & 0x80u) return 0x80u;
+    if (c & 0x100u) return 0x100u;
+    return 0;
+}
 static void set_affinity(DWORD_PTR m)
 {
     pthread_mutex_lock(&tt_threads_lock);
@@ -169,8 +180,11 @@ static WINAPI BOOL tt_SetPriorityClass(HANDLE h, DWORD c)
         tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
         if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         if (!tt_process_access_ok(h, 0x200 /* PROCESS_SET_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
-        if (c == 0x100 && !tt_privilege_held(14)) c = 0x80;
-        if (!class_ok(c)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* (background mode: the current process only) */
+        if (c == 0x100000 || c == 0x200000) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        DWORD dc = decode_priority_class(c);
+        if (!dc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* (background mode: the current process only) */
+        if (dc == 0x100 && !tt_privilege_held(14)) dc = 0x80;
+        c = dc;
         uint8_t d[24] = {}; memcpy(d, &c, 4);
         bool reached; LONG st = tt_process_info_remote(h, true, 18, d, &reached);
         if (reached && st == (LONG)0xC0000061 && c == 0x100) {   /* the target's check (L1 of review 248): HIGH, as without the privilege */
@@ -185,12 +199,14 @@ static WINAPI BOOL tt_SetPriorityClass(HANDLE h, DWORD c)
         bool begin = c == 0x100000;
         if (proc_background == begin) { tt_set_last_error(begin ? 402 /* PROCESS_MODE_ALREADY_BACKGROUND */ : 403 /* PROCESS_MODE_NOT_BACKGROUND */); return FALSE; }
         proc_background = begin;
-    } else if (c == 0x100) {
-        /* REALTIME_PRIORITY_CLASS needs SeIncreaseBasePriorityPrivilege; without it Windows silently gives HIGH and
-         * reports HIGH (kernel32 enables the privilege when the token holds it) */
-        __atomic_store_n(&prio_class, tt_privilege_held(14) ? 0x100u : 0x80u, __ATOMIC_RELAXED);
-    } else if (class_ok(c)) __atomic_store_n(&prio_class, c, __ATOMIC_RELAXED);   /* (the broker's thread sets it too) */
-    else { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    } else if (DWORD dc = decode_priority_class(c)) {
+        if (dc == 0x100) {
+            /* REALTIME_PRIORITY_CLASS needs SeIncreaseBasePriorityPrivilege; without it Windows silently gives HIGH and
+             * reports HIGH (kernel32 enables the privilege when the token holds it) */
+            dc = tt_privilege_held(14) ? 0x100u : 0x80u;
+        }
+        __atomic_store_n(&prio_class, dc, __ATOMIC_RELAXED);   /* (the broker's thread sets it too) */
+    } else { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
 /* another process's priority class (its rights checked); one that does not answer: NORMAL */

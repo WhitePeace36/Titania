@@ -101,7 +101,7 @@ struct item_owner {
     struct cleanup_group *group = nullptr;
     HMODULE race_dll = nullptr;
     void (*run)(item_owner *, instance *, void *) = nullptr;   /* invoke the PE callback */
-    void *cb = nullptr, *ctx = nullptr;
+    void *cb = nullptr, *ctx = nullptr, *cancel_cb = nullptr;
     int kind = 0;                                             /* 'W'ork, 'T'imer, 'A'wait, 'S'imple */
     tp_pool *pool = nullptr;                           /* CallbackEnvironment's pool; null: the default pool */
     void (*destroy)(item_owner *) = nullptr;                  /* frees the object (Close*) */
@@ -452,6 +452,7 @@ void apply_env(item_owner *o, const callback_env *env)
     if (!env) return;
     if (env->Pool) { o->pool = env->Pool; pool_ref(o->pool); }
     o->group = env->CleanupGroup;
+    o->cancel_cb = env->CancelCallback;
     o->race_dll = env->RaceDll;
     group_add(o);
 }
@@ -1333,7 +1334,6 @@ static WINAPI cleanup_group *tt_CreateThreadpoolCleanupGroup(void)
 }
 static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL cancel, void *ctx)
 {
-    (void)ctx;
     if (!g) return;
     for (;;) {
         pthread_mutex_lock(&g->lock);
@@ -1343,6 +1343,8 @@ static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL 
         if (claim == CLAIM_RETRY) { pthread_mutex_unlock(&g->lock); sched_yield(); continue; }
         g->members.pop_front();
         o->group = nullptr;
+        void *cancel_cb = o->cancel_cb;
+        void *obj_ctx = o->ctx;
         pthread_mutex_unlock(&g->lock);
         switch (o->kind) {
         /* this one waits for the callbacks (bug fix kept: only the Close* functions are asynchronous) */
@@ -1354,6 +1356,7 @@ static WINAPI void tt_CloseThreadpoolCleanupGroupMembers(cleanup_group *g, BOOL 
         case 'A': { wait_state *w = (wait_state *)((uint8_t *)o - offsetof(wait_state, owner)); wait_shutdown(w); if (cancel) { owner_drop(o); cancel_queued(o); } close_claimed(o, claim); break; }
         default: break;
         }
+        if (cancel_cb) ((void (WINAPI *)(void *, void *))cancel_cb)(obj_ctx, ctx);
     }
 }
 static WINAPI void tt_CloseThreadpoolCleanupGroup(cleanup_group *g) { delete g; }

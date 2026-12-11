@@ -1253,8 +1253,18 @@ static WINAPI HANDLE tt_FindFirstFileW(LPCWSTR pat, WIN32_FIND_DATAW *fd)
     fill_find_w(fd, name, &st);
     return tt_handle_alloc(o.release());
 }
-static WINAPI HANDLE tt_FindFirstFileExW(LPCWSTR pat, int lvl, WIN32_FIND_DATAW *fd, int op, void *f, DWORD flags) { (void)lvl; (void)op; (void)f; (void)flags; return tt_FindFirstFileW(pat, fd); }
-static WINAPI HANDLE tt_FindFirstFileExA(LPCSTR pat, int lvl, WIN32_FIND_DATAA *fd, int op, void *f, DWORD flags) { (void)lvl; (void)op; (void)f; (void)flags; return tt_FindFirstFileA(pat, fd); }
+static WINAPI HANDLE tt_FindFirstFileExW(LPCWSTR pat, int lvl, WIN32_FIND_DATAW *fd, int op, void *f, DWORD flags)
+{
+    (void)f; (void)flags;
+    if (lvl < 0 || lvl > 1 || op < 0 || op > 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    return tt_FindFirstFileW(pat, fd);
+}
+static WINAPI HANDLE tt_FindFirstFileExA(LPCSTR pat, int lvl, WIN32_FIND_DATAA *fd, int op, void *f, DWORD flags)
+{
+    (void)f; (void)flags;
+    if (lvl < 0 || lvl > 1 || op < 0 || op > 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    return tt_FindFirstFileA(pat, fd);
+}
 static WINAPI BOOL tt_FindNextFileA(HANDLE h, WIN32_FIND_DATAA *fd)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_FIND);

@@ -207,7 +207,8 @@ static int test_priority_affinity(void)
     if (have_nice) PCHECK(read_linux_nice(GetCurrentThreadId(), &cur_nice) && cur_nice == base_nice);
     /* priority classes */
     SetLastError(0);
-    PCHECK(!SetPriorityClass(GetCurrentProcess(), 0x1234) && GetLastError() == ERROR_INVALID_PARAMETER);
+    PCHECK(!SetPriorityClass(GetCurrentProcess(), 0x1200) && GetLastError() == ERROR_INVALID_PARAMETER);
+    PCHECK(SetPriorityClass(GetCurrentProcess(), 0x12345678u) && GetPriorityClass(GetCurrentProcess()) == IDLE_PRIORITY_CLASS);
     PCHECK(SetPriorityClass(GetCurrentProcess(), IDLE_PRIORITY_CLASS) && GetPriorityClass(GetCurrentProcess()) == IDLE_PRIORITY_CLASS);
     if (have_nice) PCHECK(read_linux_nice(GetCurrentThreadId(), &cur_nice) && cur_nice == base_nice);
     PCHECK(SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) && GetPriorityClass(GetCurrentProcess()) == BELOW_NORMAL_PRIORITY_CLASS);
@@ -839,7 +840,7 @@ static int process_info_tests(void)
         PCHECK(GetPriorityClass(self) == ourcls);
         BYTE pc[2] = { 9, 9 }; PCHECK(qip(child, 18, pc, 2, NULL) == 0 && pc[1] == 5 /* PROCESS_PRIORITY_CLASS_BELOW_NORMAL */);
         pc[0] = 0; pc[1] = 1; PCHECK(sip(child, 18, pc, 2) == 0 && GetPriorityClass(child) == IDLE_PRIORITY_CLASS);
-        SetLastError(0); PCHECK(!SetPriorityClass(child, 0x12345) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0); PCHECK(!SetPriorityClass(child, 0x12205) && GetLastError() == ERROR_INVALID_PARAMETER);
         SetLastError(0); PCHECK(!SetPriorityClass(child, PROCESS_MODE_BACKGROUND_BEGIN) && GetLastError() == ERROR_INVALID_PARAMETER);
         PCHECK(GetPriorityClass(child) == IDLE_PRIORITY_CLASS);
         DWORD_PTR cpm = 0, csm = 0, opm, osm;
@@ -924,7 +925,7 @@ static int process_info_tests(void)
         PFAST("ended", SetProcessWorkingSetSize(child, 1 << 20, 4 << 20));
         v = 1; PFAST("ended", sip(child, 33, &v, 4) == 0);
         v = 1; PFAST("ended", sip(child, 39, &v, 4) == 0);
-        SetLastError(0); PFAST("ended", !SetPriorityClass(child, 0x12345) && GetLastError() == ERROR_INVALID_PARAMETER);
+        SetLastError(0); PFAST("ended", !SetPriorityClass(child, 0x12205) && GetLastError() == ERROR_INVALID_PARAMETER);
         SetLastError(0); PFAST("ended", !SetProcessAffinityMask(child, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
         PFAST("ended", GetPriorityClass(child) == NORMAL_PRIORITY_CLASS);
         PFAST("ended", GetProcessPriorityBoost(child, &boost) && !boost);

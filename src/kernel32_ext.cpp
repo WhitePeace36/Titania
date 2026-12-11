@@ -161,8 +161,13 @@ static WINAPI BOOL tt_InitializeProcThreadAttributeList(attr_list *l, DWORD coun
 }
 static WINAPI BOOL tt_UpdateProcThreadAttribute(attr_list *l, DWORD flags, DWORD_PTR attr, void *value, SIZE_T size, void *prev, SIZE_T *ret)
 {
-    (void)flags; (void)prev; (void)ret;
-    if (!l || l->used >= l->count) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!l || flags || prev || ret || !tt_mem_writable(l, sizeof(DWORD) * 2))
+        return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (l->used >= l->count) return set_error_ret(31 /* ERROR_GEN_FAILURE */, FALSE);
+    if (attr == 0x20002u /* PROC_THREAD_ATTRIBUTE_HANDLE_LIST */ || attr == 0x2000Du /* PROC_THREAD_ATTRIBUTE_JOB_LIST */) {
+        if (!size || (size % sizeof(HANDLE)) != 0) return set_error_ret(24 /* ERROR_BAD_LENGTH */, FALSE);
+        if (!value) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    }
     l->a[l->used].attr = attr; l->a[l->used].value = value; l->a[l->used].size = size; l->used++;
     return TRUE;
 }

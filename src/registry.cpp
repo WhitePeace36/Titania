@@ -2893,6 +2893,7 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
                    const std::vector<uint8_t> *init_sd = nullptr, bool init_sd_dyn = false, const u16 *cls = nullptr)
 {
     if (!out) return ERROR_INVALID_PARAMETER;
+    if ((sam & (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) == (KEY_WOW64_64KEY | KEY_WOW64_32KEY)) { *out = nullptr; return ERROR_INVALID_PARAMETER; }
     tt::ScopedLock l(reg.lock);
     int pview;
     Cr cr;
@@ -3331,6 +3332,7 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
     LONG bad = !type_allowed(flags, t) ? ERROR_UNSUPPORTED_TYPE : 0;
     DWORD rt = flags & 0xFFFF;
     if (t == REG_BINARY && ((rt == 0x18 && n != 4) || (rt == 0x48 && n != 8))) bad = 1629 /* ERROR_DATATYPE_MISMATCH */;
+    DWORD raw_stored = n;
     v.resize(n);
     if (is_string_type(t)) {
         size_t unit = ansi ? 1 : 2;
@@ -3361,6 +3363,11 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
     if (ansi && was_expand) {
         if (!data) ret_need = need + 1;   /* RegGetValueA asks for one byte more than it writes (Windows) */
         else if (!(flags & 0x10000000) && raw_need > ret_need) ret_need = raw_need;
+    }
+    /* When data buffer is smaller than raw stored string, Windows cannot inspect NUL termination and adds +unit */
+    if (data && !bad && *len < raw_stored && is_string_type(t)) {
+        DWORD pad_need = raw_stored + (ansi ? 1u : 2u);
+        if (ret_need < pad_need) ret_need = pad_need;
     }
     if (data && *len < ret_need) { *len = ret_need; return done(bad ? bad : ERROR_MORE_DATA); }
     if (data && !mem_out(data, need)) return ERROR_NOACCESS;

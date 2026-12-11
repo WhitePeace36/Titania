@@ -988,7 +988,7 @@ static void drain_internal(struct tt_msgq *q)
 }
 static WINAPI DWORD tt_MsgWaitForMultipleObjectsEx(DWORD n, const HANDLE *hs, DWORD ms, DWORD mask, DWORD flags)
 {
-    if (n > 63 || (n && !hs)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return WAIT_FAILED; }   /* MAXIMUM_WAIT_OBJECTS - 1 */
+    if (n > 63 || (n && !hs) || (flags & ~7u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return WAIT_FAILED; }   /* MAXIMUM_WAIT_OBJECTS - 1 */
     tt_thread *me = tt_ensure_thread();
     struct tt_msgq *q = queue_of(me);
     __atomic_store_n(&q->last_pump_100ns, tt_qpc_fast_100ns(), __ATOMIC_RELEASE);

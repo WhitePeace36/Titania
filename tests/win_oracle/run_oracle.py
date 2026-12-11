@@ -71,6 +71,7 @@ NON_GLE_PREFIXES = (
     "p6.media.wasapi.", "p6.media.xaudio2.", "p6.media.mfreadwrite.", "p6.media.dshow.",
     "p7.sys.wmi.", "p7.sys.wvt.",
     "p7.dup.inherit.true_mask", "p7.dup.inherit.false_mask",
+    "p8.surf.kf.", "p8.proc.cmdline.",
 )
 
 

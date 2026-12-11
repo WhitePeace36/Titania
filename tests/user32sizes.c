@@ -74,7 +74,11 @@ static void test_spi_sizes(void)
                 BOOL ok = spi(ansi, c->get, c->param_is_size ? sz : 0, buf);
                 if (ok) printf("%s %c GET bad size %#x accepted\n", c->name, ansi ? 'A' : 'W', sz);
                 CHECK(!ok);
-                CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
+                if (c->get == SPI_GETNONCLIENTMETRICS || c->get == SPI_GETICONMETRICS ||
+                    c->get == SPI_GETMINIMIZEDMETRICS || c->get == SPI_GETHIGHCONTRAST)
+                    CHECK(GetLastError() == 0xdeadbeef);
+                else
+                    CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
                 CHECK(*(UINT *)buf == sz && untouched_from(4));
                 fill(sz);
                 CHECK(!spi(ansi, c->set, c->param_is_size ? sz : 0, buf));

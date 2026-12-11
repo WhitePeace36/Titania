@@ -1620,6 +1620,10 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     if (!pi || (!app && !cmdline)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(pi, sizeof *pi)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     memset(pi, 0, sizeof *pi);
+    if ((flags & (0x8u /* DETACHED_PROCESS */ | 0x10u /* CREATE_NEW_CONSOLE */)) == (0x8u | 0x10u)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (app) {
         if (!app[0]) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     } else {
@@ -1667,11 +1671,23 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
             DWORD used = al->used;
             if (used <= 64 && (!used || tt_mem_readable(al->a, used * sizeof(attr_entry_)))) {
                 for (DWORD i = 0; i < used; i++) {
-                    if (inherit && al->a[i].attr == 0x20002 /* PROC_THREAD_ATTRIBUTE_HANDLE_LIST */) {
+                    if (al->a[i].attr == 0x20002 /* PROC_THREAD_ATTRIBUTE_HANDLE_LIST */) {
+                        if (!inherit) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
                         opt.has_handle_list = true;
                         SIZE_T cnt = al->a[i].size / sizeof(HANDLE);
-                        if (cnt && al->a[i].value && tt_mem_readable(al->a[i].value, cnt * sizeof(HANDLE))) {
-                            for (SIZE_T k = 0; k < cnt; k++) opt.handle_list.push_back(((HANDLE *)al->a[i].value)[k]);
+                        if (!cnt || (al->a[i].size % sizeof(HANDLE)) != 0 || !al->a[i].value || !tt_mem_readable(al->a[i].value, cnt * sizeof(HANDLE))) {
+                            tt_set_last_error(ERROR_INVALID_PARAMETER);
+                            return FALSE;
+                        }
+                        for (SIZE_T k = 0; k < cnt; k++) {
+                            HANDLE lh = ((HANDLE *)al->a[i].value)[k];
+                            HANDLE uh = tt_handle_untag(lh);
+                            tt::Ref ho = tt::handle(uh, 0);
+                            if (!ho || !(tt_handle_flags(uh) & 1 /* HANDLE_FLAG_INHERIT */)) {
+                                tt_set_last_error(ERROR_INVALID_PARAMETER);
+                                return FALSE;
+                            }
+                            opt.handle_list.push_back(lh);
                         }
                     } else if (al->a[i].attr == 0x2000D /* PROC_THREAD_ATTRIBUTE_JOB_LIST */) {
                         SIZE_T cnt = al->a[i].size / sizeof(HANDLE);
@@ -2318,7 +2334,7 @@ HANDLE tt_spawn_open(DWORD pid) { return tt_spawn_open_access(pid, 0); }
 namespace {
 /* procs: the running members (one reference each); a member that ends leaves the list but keeps the
  * job's id, so IsProcessInJob still names the job (Windows: the process object points at its job) */
-struct job { std::vector<tt_object *> procs; std::vector<pid_t> member_pids; bool has_self = false, bound = false; DWORD limit_flags = 0, ui = 0; tt_object *port = NULL; ULONG_PTR key = 0; uint32_t id = 0, parent_id = 0; DWORD total = 0; };
+struct job { std::vector<tt_object *> procs; std::vector<pid_t> member_pids; bool has_self = false, bound = false; DWORD limit_flags = 0, active_process_limit = 0, ui = 0; tt_object *port = NULL; ULONG_PTR key = 0; uint32_t id = 0, parent_id = 0; DWORD total = 0; };
 std::vector<job *> all_jobs;   /* under job_lock */
 std::vector<job *> self_jobs;  /* parent jobs this process belongs to, outer -> inner; under job_lock */
 uint32_t job_serial;           /* under job_lock */
@@ -2378,7 +2394,7 @@ constexpr DWORD JOB_ACCESS_ASSIGN_PROCESS = 0x0001u,
     JOB_ACCESS_TRACKED = 0x00800000u;
 struct JOA { ULONG Length; HANDLE RootDirectory; void *ObjectName; ULONG Attributes; void *SecurityDescriptor, *SecurityQualityOfService; };
 /* JOBOBJECT_BASIC_LIMIT_INFORMATION / _EXTENDED_: 64 / 144 bytes on x64, 48 / 112 on x86 (LimitFlags at 16 on both) */
-constexpr DWORD JOB_BASIC_LIMIT = TT_64 ? 64 : 48, JOB_EXT_LIMIT = TT_64 ? 144 : 112;
+constexpr DWORD JOB_BASIC_LIMIT = TT_64 ? 64 : 48, JOB_EXT_LIMIT = TT_64 ? 144 : 112, JOB_ACTIVE_LIMIT_OFF = TT_64 ? 40 : 28;
 /* JOB_OBJECT_BASIC_LIMIT_VALID_FLAGS, JOB_OBJECT_EXTENDED_LIMIT_VALID_FLAGS (winnt.h) */
 constexpr DWORD JOB_BASIC_FLAGS = 0xFF, JOB_EXT_FLAGS = 0x7FFF;
 bool is_job(const tt_object *o) { return o->type == TT_OBJ_CUSTOM && o->u.custom.kind == 'J'; }
@@ -2650,11 +2666,22 @@ NTSTATUS job_assign(HANDLE jh, HANDLE ph, bool check_proc_access = true)
     }
     if (ph != (HANDLE)(LONG_PTR)-1) tt_spawn_sync_obj(proc_ref.get());
     tt::ScopedLock l(job_lock);
+    auto active_limit_hit = [](const std::vector<job *> &list) -> bool {
+        for (job *aj : list) {
+            if (!(aj->limit_flags & 0x00000008u /* JOB_OBJECT_LIMIT_ACTIVE_PROCESS */)) continue;
+            DWORD act = aj->has_self ? 1u : 0u;
+            for (tt_object *m : aj->procs) if (!m->u.process.exited) act++;
+            if (act >= aj->active_process_limit) return true;
+        }
+        return false;
+    };
     if (ph == (HANDLE)(LONG_PTR)-1 || tt_process_is_self(proc_ref.get())) {
         if (j->has_self) return J_SUCCESS;
         uint32_t cur = self_jobs.empty() ? 0 : self_jobs.back()->id;
+        bool was_bound = j->bound; uint32_t was_parent = j->parent_id;
         std::vector<job *> attach;
         if (NTSTATUS st = job_plan_assign_locked(j, cur, attach)) return st;
+        if (active_limit_hit(attach)) { j->bound = was_bound; j->parent_id = was_parent; return (NTSTATUS)0xC0000044u /* STATUS_QUOTA_EXCEEDED */; }
         for (job *aj : attach)
             if (!aj->has_self) { aj->has_self = true; self_jobs.push_back(aj); aj->total++; job_post(aj, JOB_MSG_NEW_PROCESS, (ULONG_PTR)getpid()); }
         return J_SUCCESS;
@@ -2670,8 +2697,10 @@ NTSTATUS job_assign(HANDLE jh, HANDLE ph, bool check_proc_access = true)
         tt_obj_unlock(o);
         if (ended) return (NTSTATUS)0xC000010Au;   /* STATUS_PROCESS_IS_TERMINATING */
     }
+    bool was_bound = j->bound; uint32_t was_parent = j->parent_id;
     std::vector<job *> attach;
     if (NTSTATUS st = job_plan_assign_locked(j, o->u.process.job_id, attach)) return st;
+    if (active_limit_hit(attach)) { j->bound = was_bound; j->parent_id = was_parent; return (NTSTATUS)0xC0000044u /* STATUS_QUOTA_EXCEEDED */; }
     for (job *aj : attach) job_attach_locked(aj, o);
     return J_SUCCESS;
 }
@@ -2730,11 +2759,13 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
     case 2: case 9: {   /* basic / extended limits: the flags are kept (KILL_ON_JOB_CLOSE acts) */
         if (len != (cls == 2 ? JOB_BASIC_LIMIT : JOB_EXT_LIMIT)) return J_INFO_LENGTH_MISMATCH;
         if (!tt_probe_read_range(info, len, &pst)) return pst;
-        DWORD f = 0;
+        DWORD f = 0, apl = 0;
         memcpy(&f, (const BYTE *)info + 16, sizeof f);
+        memcpy(&apl, (const BYTE *)info + JOB_ACTIVE_LIMIT_OFF, sizeof apl);
         if (f & ~(cls == 2 ? JOB_BASIC_FLAGS : JOB_EXT_FLAGS)) return J_INVALID_PARAMETER;
         tt::ScopedLock l(job_lock);
         j->limit_flags = f;
+        j->active_process_limit = (f & 0x00000008u /* JOB_OBJECT_LIMIT_ACTIVE_PROCESS */) ? apl : 0;
         return J_SUCCESS;
     }
     case 4: {   /* JobObjectBasicUIRestrictions: { UIRestrictionsClass } */
@@ -2780,8 +2811,8 @@ NTSTATUS job_query(HANDLE jh, ULONG cls, void *info, ULONG len, ULONG *ret, bool
             memcpy(b + 40, &act, sizeof act);
         }
         return J_SUCCESS;
-    case 2: if ((st = exact(JOB_BASIC_LIMIT))) return st; if (j) { DWORD lf = j->limit_flags; memcpy(b + 16, &lf, sizeof lf); } return J_SUCCESS;
-    case 9: if ((st = exact(JOB_EXT_LIMIT))) return st; if (j) { DWORD lf = j->limit_flags; memcpy(b + 16, &lf, sizeof lf); } return J_SUCCESS;
+    case 2: if ((st = exact(JOB_BASIC_LIMIT))) return st; if (j) { DWORD lf = j->limit_flags, apl = j->active_process_limit; memcpy(b + 16, &lf, sizeof lf); memcpy(b + JOB_ACTIVE_LIMIT_OFF, &apl, sizeof apl); } return J_SUCCESS;
+    case 9: if ((st = exact(JOB_EXT_LIMIT))) return st; if (j) { DWORD lf = j->limit_flags, apl = j->active_process_limit; memcpy(b + 16, &lf, sizeof lf); memcpy(b + JOB_ACTIVE_LIMIT_OFF, &apl, sizeof apl); } return J_SUCCESS;
     case 4: if ((st = exact(4))) return st; if (j) { DWORD ui = j->ui; memcpy(b, &ui, sizeof ui); } return J_SUCCESS;
     case 3: {   /* JOBOBJECT_BASIC_PROCESS_ID_LIST: the running members */
         const ULONG E = sizeof(ULONG_PTR), H = 2 * sizeof(DWORD) > E ? 2 * sizeof(DWORD) : E;
@@ -2828,6 +2859,7 @@ DWORD job_error(NTSTATUS st)
     case J_OBJECT_PATH_NOT_FOUND: return ERROR_PATH_NOT_FOUND;
     case J_OBJECT_NAME_INVALID: return ERROR_INVALID_NAME;
     case J_NO_MEMORY: return ERROR_NOT_ENOUGH_MEMORY;
+    case (NTSTATUS)0xC0000044u /* STATUS_QUOTA_EXCEEDED */: return 1816;   /* ERROR_NOT_ENOUGH_QUOTA */
     case (NTSTATUS)0xC0000002: return ERROR_INVALID_FUNCTION;
     default: return ERROR_INVALID_PARAMETER;
     }

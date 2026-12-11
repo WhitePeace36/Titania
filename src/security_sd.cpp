@@ -360,7 +360,12 @@ static WINAPI BOOL tt_LookupAccountNameA(const char *sys, const char *acct, void
 
 /* ------------------------------------------------------------------ security descriptors and ACLs */
 /* absolute SECURITY_DESCRIPTOR (x64): Revision, Sbz1, Control, Owner, Group, Sacl, Dacl */
-WINAPI BOOL tt_sec::tt_InitializeSecurityDescriptor(SD_ *sd, DWORD rev) { if (!sd || rev != 1) return FALSE; memset(sd, 0, sizeof *sd); sd->Revision = 1; return TRUE; }
+WINAPI BOOL tt_sec::tt_InitializeSecurityDescriptor(SD_ *sd, DWORD rev)
+{
+    if (rev != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
+    if (!sd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    memset(sd, 0, sizeof *sd); sd->Revision = 1; return TRUE;
+}
 static WINAPI BOOL tt_IsValidSecurityDescriptor(const SD_ *sd)
 {
     sd_view v;

@@ -1188,6 +1188,7 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
     case 78: case 79: { int mx = 0, my = 0; for (int k = 0; k < tt_wl_monitor_count(); k++) { RECT r = monitor_rect(k); if (r.right > mx) mx = r.right; if (r.bottom > my) my = r.bottom; } return i == 78 ? mx : my; }
     case 80: return tt_wl_monitor_count();             /* SM_CMONITORS */
     case 81: return 1;                                 /* SM_SAMEDISPLAYFORMAT */
+    case 82: return 1;                                 /* SM_IMMENABLED */
     case 92: return 4;                                 /* SM_CXPADDEDBORDER */
     case 0x1000: return 0;                             /* SM_REMOTESESSION */
     default:
@@ -1248,14 +1249,18 @@ static const spi_size spi_sizes[] = {
     { 0x74, 0x75, 12, 0, 12, 0 },                            /* AUDIODESCRIPTION (uiParam = cbSize too) */
 };
 /* false: the call fails (last error set); *size the caller's cbSize when the action takes a struct, else 0 */
-static bool spi_check_size(UINT a, UINT ui, const void *p, bool ansi, UINT *size)
+static bool spi_check_size(UINT a, UINT ui, void *p, bool ansi, UINT *size)
 {
     *size = 0;
     for (const spi_size &e : spi_sizes) {
         if (a != e.get && a != e.set) continue;
-        if (!p) { tt_set_last_error(ERROR_NOACCESS_); return false; }
+        /* Windows 10.0.26100 leaves LastError unchanged on NULL / bad cbSize for these 4 struct GETs */
+        bool no_gle = (a == 0x29 || a == 0x2B || a == 0x2D || a == 0x42);
+        if (!p) { if (!no_gle) tt_set_last_error(ERROR_NOACCESS_); return false; }
+        if (!tt_mem_readable(p, sizeof(UINT))) { tt_set_last_error(ERROR_NOACCESS_); return false; }
         UINT sz = *(const UINT *)p, want = ansi ? e.a : e.w, old = ansi ? e.a_old : e.w_old;
-        if ((sz != want && (!old || sz != old)) || (e.get == 0x74 && ui != sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+        if ((sz != want && (!old || sz != old)) || (e.get == 0x74 && ui != sz)) { if (!no_gle) tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
+        if (a == e.get ? !tt_mem_writable(p, sz) : !tt_mem_readable(p, sz)) { tt_set_last_error(ERROR_NOACCESS_); return false; }
         *size = sz;
         return true;
     }
@@ -1365,6 +1370,7 @@ static void fill_iconmetrics_w(BYTE *o)   /* { cbSize, iHorzSpacing, iVertSpacin
 }
 static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
 {
+    if (a == 0) { tt_set_last_error(1439 /* ERROR_INVALID_SPI_VALUE */); return FALSE; }
     UINT sz;
     if (!spi_check_size(a, b, p, ansi, &sz)) return FALSE;
     auto maybe_broadcast = [&]() {
@@ -1408,7 +1414,10 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         }
         maybe_broadcast();
         return TRUE;
-    case 0x30: /* SPI_GETWORKAREA */ *(RECT *)p = monitor_rect(0); return TRUE;
+    case 0x30: /* SPI_GETWORKAREA */
+        if (!p || !tt_mem_writable(p, sizeof(RECT))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        *(RECT *)p = monitor_rect(0);
+        return TRUE;
     case 0x0A: /* SPI_GETKEYBOARDSPEED */ return spi_get_u32(spi_kbd_speed, true);
     case 0x0B: /* SPI_SETKEYBOARDSPEED */
         pthread_mutex_lock(&access_lock); spi_kbd_speed = b > 31 ? 31 : b; pthread_mutex_unlock(&access_lock);
@@ -1445,7 +1454,10 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         memcpy((BYTE *)p + 4, w + 4, sz - 4);
         return TRUE;
     }
-    case 0x1F: /* SPI_GETICONTITLELOGFONT */ if (!p) return FALSE; default_logfont((LOGFONTW *)p, false); return TRUE;
+    case 0x1F: /* SPI_GETICONTITLELOGFONT */
+        if (!p || !tt_mem_writable(p, sizeof(LOGFONTW))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        default_logfont((LOGFONTW *)p, false);
+        return TRUE;
     case 0x2D: /* SPI_GETICONMETRICS (W) */ fill_iconmetrics_w((BYTE *)p); return TRUE;
     case 0x2B: { /* SPI_GETMINIMIZEDMETRICS { cbSize, iWidth, iHorzGap, iVertGap, iArrange }: GetSystemMetrics' values */
         int *mm = (int *)p; mm[1] = 160; mm[2] = 0; mm[3] = 0; mm[4] = 8 /* ARW_HIDE */;
@@ -1529,8 +1541,15 @@ static BOOL spi_common(UINT a, UINT b, void *p, UINT f, bool ansi)
         pthread_mutex_lock(&access_lock); spi_client_anim = p ? TRUE : FALSE; pthread_mutex_unlock(&access_lock);
         maybe_broadcast();
         return TRUE;
-    case 0x104E: *(BOOL *)p = FALSE; return TRUE;
+    case 0x104E:
+        if (!p || !tt_mem_writable(p, sizeof(BOOL))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        *(BOOL *)p = FALSE;
+        return TRUE;
     default:
+        if (!((a >= 0x0001u && a <= 0x00FFu) || (a >= 0x1000u && a <= 0x1055u) || (a >= 0x2000u && a <= 0x203Fu))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
         /* Other SPI_SET* actions still broadcast WM_SETTINGCHANGE when SPIF_SENDCHANGE is requested */
         if ((f & 2) && (a == 0x06 || a == 0x0F || a == 0x11 || a == 0x13 || a == 0x14 || a == 0x15 || a == 0x18 ||
                         a == 0x1A || a == 0x1D || a == 0x1E || a == 0x20 || a == 0x22 || a == 0x2A || a == 0x2C ||
@@ -1563,7 +1582,10 @@ static WINAPI BOOL tt_SystemParametersInfoA(UINT a, UINT b, void *p, UINT f)
         memcpy((BYTE *)p + 4, o + 4, sz - 4);
         return TRUE;
     }
-    if (a == 0x1F && p) { BYTE w[92]; tt_SystemParametersInfoW(a, b, w, f); logfont_w2a(w, (BYTE *)p); return TRUE; }
+    if (a == 0x1F) {
+        if (!p || !tt_mem_writable(p, 60)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        BYTE w[92]; tt_SystemParametersInfoW(a, b, w, f); logfont_w2a(w, (BYTE *)p); return TRUE;
+    }
     if (a == 0x2D) {   /* ICONMETRICSA: 76 bytes */
         if (!spi_check_size(a, b, p, true, &sz)) return FALSE;
         BYTE w[108]; fill_iconmetrics_w(w);
@@ -1594,7 +1616,7 @@ static WINAPI BOOL tt_SystemParametersInfoForDpi(UINT a, UINT b, void *p, UINT f
         return TRUE;
     }
     case 0x2D: {   /* SPI_GETICONMETRICS */
-        if (!p || *(UINT *)p != 108) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!p || !tt_mem_readable(p, sizeof(UINT)) || *(UINT *)p != 108) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (!tt_SystemParametersInfoW(a, b, p, f)) return FALSE;
         int *im = (int *)p; sc(im + 1); sc(im + 2); sc(im + 4);   /* spacing, lfFont.lfHeight (iTitleWrap is a flag) */
         return TRUE;
