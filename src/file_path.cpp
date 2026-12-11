@@ -167,7 +167,7 @@ static WINAPI DWORD tt_GetFileAttributesW(LPCWSTR p)
  * HIDDEN, SYSTEM, ARCHIVE, ...: user.DOSATTRIB. FILE_ATTRIBUTE_NORMAL clears everything. */
 static WINAPI BOOL u8_SetFileAttributes(LPCSTR p, DWORD a)
 {
-    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!p || !*p) { tt_set_last_error(p ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_PARAMETER); return FALSE; }
     if (device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;
     char *u = tt_win_to_unix(p);
     struct stat st;
@@ -189,7 +189,7 @@ static WINAPI BOOL u8_SetFileAttributes(LPCSTR p, DWORD a)
 }
 static WINAPI BOOL tt_SetFileAttributesW(LPCWSTR p, DWORD a)
 {
-    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!p || !*p) { tt_set_last_error(p ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_PARAMETER); return FALSE; }
     char *s = tt_w2u(p, -1); BOOL r = u8_SetFileAttributes(s, a); free(s); return r;
 }
 typedef struct { DWORD dwFileAttributes; FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime; DWORD nFileSizeHigh, nFileSizeLow; } WIN32_FILE_ATTRIBUTE_DATA;
@@ -322,7 +322,7 @@ static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_progress_t
     struct stat ds;
     bool same = ub && !stat(ub, &ds) && ds.st_dev == ss.st_dev && ds.st_ino == ss.st_ino;
     free(ub);
-    if (same) { tt_handle_close(h1); tt_set_last_error(32 /* ERROR_SHARING_VIOLATION */); return FALSE; }
+    if (same) { tt_handle_close(h1); tt_set_last_error((flags & 1) ? 80 /* ERROR_FILE_EXISTS */ : 32 /* ERROR_SHARING_VIOLATION */); return FALSE; }
     HANDLE h2 = create_file(b, GENERIC_WRITE, 3, (flags & 1 /* COPY_FILE_FAIL_IF_EXISTS */) ? CREATE_NEW : CREATE_ALWAYS, 0);
     if (h2 == INVALID_HANDLE_VALUE) { DWORD e = tt_get_last_error(); tt_handle_close(h1); tt_set_last_error(e); return FALSE; }
     tt::Ref d = tt::handle(h2, TT_OBJ_FILE);
@@ -414,7 +414,7 @@ static void full_path(const char *in, char *out, size_t n);
  * of the moment: tt_win_to_unix) */
 static WINAPI BOOL u8_SetCurrentDirectory(LPCSTR p)
 {
-    if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!p || !*p) { tt_set_last_error(p ? ERROR_PATH_NOT_FOUND : ERROR_INVALID_PARAMETER); return FALSE; }
     char root[4] = {};
     if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && p[2] == '\0') {
         int drv = (p[0] >= 'a' ? p[0] - 'a' : p[0] - 'A');
@@ -813,7 +813,7 @@ static WINAPI BOOL tt_GetDiskFreeSpaceExW(LPCWSTR p, ULONGLONG *avail, ULONGLONG
 {
     char *a = tt_w2u(p ? p : (LPCWSTR)u"C:\\", -1); char *u = tt_win_to_unix(a); free(a);
     struct statvfs s; int r = statvfs(u, &s); free(u);
-    if (r) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    if (r) { tt_set_last_error(errno == ENOENT ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(errno)); return FALSE; }
     if (avail) *avail = (ULONGLONG)s.f_bavail * s.f_frsize;
     if (total) *total = (ULONGLONG)s.f_blocks * s.f_frsize;
     if (free_) *free_ = (ULONGLONG)s.f_bfree * s.f_frsize;

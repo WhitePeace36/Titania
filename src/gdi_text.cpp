@@ -884,6 +884,7 @@ static WINAPI int tt_GetTextFaceA(HDC h, int n, LPSTR out)
 static BOOL extent(HDC h, const WCHAR *s, int n, bool gi, int max_extent, int *fit, int *dx, SIZE *sz)
 {
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
+    if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!dc_font(h, &dc, &font, &f) || n < 0 || (n && !s)) return FALSE;
     std::vector<int> adv; advances(dc, f, s, n, gi, adv);
     int total = 0, fitted = 0;

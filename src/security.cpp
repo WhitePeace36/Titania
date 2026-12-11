@@ -1057,7 +1057,8 @@ WINAPI BOOL tt_sec::tt_PrivilegeCheck(HANDLE t, DWORD *set, BOOL *result)
 
 static WINAPI BOOL tt_AllocateAndInitializeSid(const BYTE *auth, BYTE count, DWORD s0, DWORD s1, DWORD s2, DWORD s3, DWORD s4, DWORD s5, DWORD s6, DWORD s7, void **out)
 {
-    if (!auth || !out || count > 8) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!auth || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (count > 8) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
     BYTE *s = (BYTE *)tt_heap_alloc(8 + 4 * count, true);
     s[0] = 1; s[1] = count; memcpy(s + 2, auth, 6);
     DWORD v[8] = { s0, s1, s2, s3, s4, s5, s6, s7 };
@@ -1069,7 +1070,7 @@ static WINAPI void *tt_FreeSid(void *s) { tt_heap_free(s); return NULL; }
 static WINAPI BOOL tt_InitializeSid(BYTE *s, const BYTE *auth, BYTE count) { if (!s || !auth || count > 15) return FALSE; s[0] = 1; s[1] = count; memcpy(s + 2, auth, 6); memset(s + 8, 0, 4 * count); return TRUE; }
 static WINAPI DWORD tt_GetSidLengthRequired(BYTE count) { return 8 + 4 * count; }
 static WINAPI DWORD tt_GetLengthSid(const void *s) { return sid_valid(s) ? sid_len(s) : 0; }
-static WINAPI BOOL tt_IsValidSid(const void *s) { return sid_valid(s); }
+static WINAPI BOOL tt_IsValidSid(const void *s) { if (!sid_valid(s)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; } return TRUE; }
 static WINAPI BOOL tt_EqualSid(const void *a, const void *b) { tt_set_last_error(0); return sid_eq(a, b); }
 static WINAPI BOOL tt_EqualPrefixSid(const void *a, const void *b)
 {
@@ -1141,7 +1142,7 @@ char *tt_sec::sid_string(const void *s)
 char *tt_user_sid_string(void) { sid_buf u = user_sid(); return sid_string(u.b); }   /* malloc'd */
 static WINAPI BOOL tt_ConvertSidToStringSidW(const void *s, WCHAR **out)
 {
-    if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!s || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!sid_valid(s)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
     char *a = sid_string(s); size_t n = strlen(a);
     WCHAR *w = (WCHAR *)tt_local_alloc((n + 1) * 2, false);
@@ -1151,7 +1152,7 @@ static WINAPI BOOL tt_ConvertSidToStringSidW(const void *s, WCHAR **out)
 }
 static WINAPI BOOL tt_ConvertSidToStringSidA(const void *s, char **out)
 {
-    if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!s || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!sid_valid(s)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
     char *a = sid_string(s); size_t n = strlen(a);
     char *r = (char *)tt_local_alloc(n + 1, false); memcpy(r, a, n + 1); free(a);

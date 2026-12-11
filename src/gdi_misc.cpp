@@ -169,7 +169,7 @@ static WINAPI COLORREF tt_GetPixel(HDC h, int x, int y)
 static WINAPI COLORREF tt_SetPixel(HDC h, int x, int y, COLORREF c)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return 0xFFFFFFFF;
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0xFFFFFFFF; }
     if (dc->mf) { tt_mf_pixel(dc, x, y, c); return c; }
     double dx, dy; gdi_lp_to_dp(dc, x, y, &dx, &dy);
     int px = (int)rnd(dx) + dc->origin.x, py = (int)rnd(dy) + dc->origin.y;

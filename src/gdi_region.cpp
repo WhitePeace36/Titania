@@ -208,7 +208,7 @@ static WINAPI int tt_GetRgnBox(HGDIOBJ h, RECT *out)
     else *out = { e->x1, e->y1, e->x2, e->y2 };
     return region_type(&r->r);
 }
-static WINAPI BOOL tt_PtInRegion(HGDIOBJ h, int x, int y) { gdi_guard g; gdi_region *r = get_region(h); return r && pixman_region32_contains_point(&r->r, x, y, nullptr); }
+static WINAPI BOOL tt_PtInRegion(HGDIOBJ h, int x, int y) { gdi_guard g; gdi_region *r = get_region(h); if (!r) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } return pixman_region32_contains_point(&r->r, x, y, nullptr); }
 static WINAPI BOOL tt_RectInRegion(HGDIOBJ h, const RECT *rc)
 {
     gdi_guard g; gdi_region *r = get_region(h);

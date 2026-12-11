@@ -1317,6 +1317,11 @@ static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID
     return hr;
 }
 
+static WINAPI LONG tt_IIDFromString(LPCWSTR s, GUID *g)
+{
+    LONG hr = tt_CLSIDFromString(s, g);
+    return hr == (LONG)0x800401F3 ? E_INVALIDARG : hr;
+}
 static WINAPI HRESULT tt_CLSIDFromProgID(LPCWSTR progid, GUID *out);
 /* CLSIDFromString (not IIDFromString): a string that is no GUID is a ProgID */
 static WINAPI HRESULT tt_CLSIDFromStringOrProgID(LPCWSTR s, GUID *g)
@@ -1327,7 +1332,7 @@ static WINAPI HRESULT tt_CLSIDFromStringOrProgID(LPCWSTR s, GUID *g)
 TT_EXPORTS("ole32", ole32,
     TT_X(CoInitializeEx), TT_X(CoInitialize), TT_X(CoUninitialize), TT_X(CoRegisterInitializeSpy), TT_X(CoRevokeInitializeSpy), TT_X(OleInitialize), TT_X(OleUninitialize),
     TT_X(CoIncrementMTAUsage), TT_X(CoDecrementMTAUsage), TT_X(CoTaskMemAlloc), TT_X(CoTaskMemRealloc), TT_X(CoTaskMemFree), TT_X(CoCreateGuid),
-    TT_X(StringFromGUID2), { "CLSIDFromString", (void *)tt_CLSIDFromStringOrProgID }, { "IIDFromString", (void *)tt_CLSIDFromString },
+    TT_X(StringFromGUID2), { "CLSIDFromString", (void *)tt_CLSIDFromStringOrProgID }, TT_X(IIDFromString),
     TT_X(CoInitializeSecurity), TT_X(CoSetProxyBlanket), TT_X(CoRegisterMessageFilter), TT_X(CoGetCallContext), TT_X(CoImpersonateClient),
     TT_X(CoRevertToSelf), TT_X(CoAddRefServerProcess), TT_X(CoReleaseServerProcess), TT_X(WriteClassStm), TT_X(ReadClassStm), TT_X(OleSaveToStream),
     TT_X(OleLockRunning), TT_X(CoGetObject))

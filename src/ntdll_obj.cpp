@@ -1754,7 +1754,7 @@ static NTSTATUS nt_NtCreateTimer(HANDLE *out, ACCESS_MASK access, const OA *oa, 
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return pst;
     HANDLE zero_h = nullptr; memcpy(out, &zero_h, sizeof zero_h);
-    if (type != 0 && type != 1) return ST_INVALID_PARAMETER;   /* NotificationTimer, SynchronizationTimer */
+    if (type != 0 && type != 1) return (NTSTATUS)0xC00000F2;   /* STATUS_INVALID_PARAMETER_4: NotificationTimer, SynchronizationTimer */
     std::u16string n; OA oa_copy = {};
     NTSTATUS st = object_name(oa, n, false, &oa_copy);
     if (st) return st;

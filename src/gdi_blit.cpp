@@ -510,7 +510,7 @@ static WINAPI BOOL tt_PatBlt(HDC h, int x, int y, int w, int hh, DWORD rop)
 static WINAPI BOOL tt_StretchBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx, int sy, int sw, int sh, DWORD rop)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(hd);
-    if (!dc) return FALSE;
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (dc->mf) { if (rop_uses_src(rop) && !gdi_get_dc(hs)) return FALSE; tt_mf_blt(dc, x, y, w, h, rop_uses_src(rop) ? hs : nullptr, sx, sy, sw, sh, rop); return TRUE; }
     if (!rop_uses_src(rop)) return blit(dc, x, y, w, h, nullptr, 0, 0, 0, 0, rop, 0);
     gdi_dc *sdc = gdi_get_dc(hs);
@@ -525,7 +525,7 @@ static WINAPI BOOL tt_BitBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx,
     if (rop & 0x40000000 /* CAPTUREBLT */) rop &= ~0x40000000u;
     if (rop & 0x80000000 /* NOMIRRORBITMAP */) rop &= ~0x80000000u;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(hd);
-    if (!dc) return FALSE;
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (dc->mf) { if (rop_uses_src(rop) && !gdi_get_dc(hs)) return FALSE; tt_mf_blt(dc, x, y, w, h, rop_uses_src(rop) ? hs : nullptr, sx, sy, w, h, rop); return TRUE; }
     if (!rop_uses_src(rop)) return blit(dc, x, y, w, h, nullptr, 0, 0, 0, 0, rop, 0);
     gdi_dc *sdc = gdi_get_dc(hs);

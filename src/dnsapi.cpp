@@ -753,7 +753,7 @@ bool spawn(DWORD (WINAPI *fn)(void *), void *arg)
 }
 } // namespace
 
-static WINAPI LONG tt_DnsValidateName_W(const WCHAR *name, int format) { return (LONG)validate((const char16_t *)name, format); }
+static WINAPI LONG tt_DnsValidateName_W(const WCHAR *name, int format) { LONG r = (LONG)validate((const char16_t *)name, format); if (r) tt_set_last_error((DWORD)r); return r; }
 static WINAPI LONG tt_DnsValidateName_A(const char *name, int format) { if (!name) return ERROR_INVALID_NAME_; return (LONG)validate(to16(name, CS_ANSI).c_str(), format); }
 static WINAPI LONG tt_DnsValidateName_UTF8(const char *name, int format) { if (!name) return ERROR_INVALID_NAME_; return (LONG)validate(to16(name, CS_UTF8).c_str(), format); }
 /* case-insensitive, trailing dots ignored; NULL equals only NULL */

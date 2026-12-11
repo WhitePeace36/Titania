@@ -143,7 +143,7 @@ static WINAPI BOOL tt_ClientToScreen(HWND h, POINT *p)
     if (!p || !tt_mem_writable(p, sizeof *p)) { if (p) tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     tt_window *w = tt_window_get(h); tt_xwin_info xi;
     if (!w) {
-        if (!foreign(h, &xi)) return FALSE;
+        if (!foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
         p->x = (xi.exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) ? (xi.client.right - p->x) : (xi.client.left + p->x);
         p->y += xi.client.top;
         return TRUE;
@@ -179,7 +179,7 @@ static WINAPI BOOL tt_ScreenToClient(HWND h, POINT *p)
 {
     if (!p || !tt_mem_writable(p, sizeof *p)) { if (p) tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     tt_window *w = tt_window_get(h);
-    if (!w) return FALSE;
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     LONG x, y; client_origin(w, &x, &y);
     if (w->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) p->x = x + (w->client.right - w->client.left) - p->x;
     else p->x -= x;
@@ -349,7 +349,7 @@ static bool foreground(tt_window *w, bool flash)
 static WINAPI BOOL tt_SetForegroundWindow(HWND h)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) return FALSE;
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     return foreground(w, true);
 }
 /* SetWindowPos(HWND_TOP, SWP_NOMOVE | SWP_NOSIZE): the top of its siblings, and activated (a child gets

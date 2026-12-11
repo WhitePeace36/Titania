@@ -959,6 +959,7 @@ static WINAPI HGDIOBJ tt_GetCurrentObject(HDC h, UINT type)
     case G_BITMAP: return dc->kind == 0 ? dc->s.bitmap : nullptr;
     case 14: return tt_gdi_get_colorspace(dc->handle); /* OBJ_COLORSPACE */
     }
+    tt_set_last_error(ERROR_INVALID_PARAMETER);
     return nullptr;
 }
 static WINAPI HGDIOBJ tt_SelectPalette(HDC h, HGDIOBJ pal, BOOL bg)

@@ -2704,8 +2704,9 @@ DWORD key_check(Key *k, DWORD desired, DWORD *granted)
  * its descriptor for the program's calls (Windows opens it with MAXIMUM_ALLOWED) */
 LONG need(HANDLE h, Key *k, DWORD rights)
 {
-    if (!rights || !checks_on()) return 0;
+    if (!rights) return 0;
     if (is_predefined(h)) {
+        if (!checks_on()) return 0;
         DWORD g;
         return app_checks() && key_check(k, rights, &g) ? ERROR_ACCESS_DENIED : 0;
     }
@@ -2915,6 +2916,7 @@ LONG open_key_impl(HANDLE parent, const char16_t *sub, bool create, HANDLE *out,
         if (!app_checks()) {
             DWORD m = (want & 0x02000000) ? 0xF003Fu : tt_key_map(want);
             *g = m ? m : 0x00800000u;
+            if (tt_reg_depth > 0 && tt_reg_app) *g |= KEY_TRACKED;
             return 0;
         }
         if (made) *g = want & 0x02000000 ? 0xF003F : tt_key_map(want);

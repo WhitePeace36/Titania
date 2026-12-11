@@ -561,7 +561,8 @@ static WINAPI BOOL tt_SetPropW(HWND h, LPCWSTR n, HANDLE d)
 static WINAPI HANDLE tt_GetPropW(HWND h, LPCWSTR n)
 {
     tt_window *w = tt_window_get(h);
-    if (!w || !n) return NULL;
+    if (!w) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return NULL; }
+    if (!n) return NULL;
     prop_name_touch(n);
     tt::ScopedLock l(prop_lock);
     tt_prop *p = *prop_find(w, n);
@@ -570,7 +571,8 @@ static WINAPI HANDLE tt_GetPropW(HWND h, LPCWSTR n)
 static WINAPI HANDLE tt_RemovePropW(HWND h, LPCWSTR n)
 {
     tt_window *w = tt_window_get(h);
-    if (!w || !n) return NULL;
+    if (!w) { tt_set_last_error(2 /* ERROR_FILE_NOT_FOUND */); return NULL; }
+    if (!n) return NULL;
     prop_name_touch(n);
     tt::ScopedLock l(prop_lock);
     tt_prop **pp = prop_find(w, n), *p = *pp;

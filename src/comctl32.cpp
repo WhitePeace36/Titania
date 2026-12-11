@@ -1314,7 +1314,8 @@ void fill_bk(HDC dc, int x, int y, int cx, int cy, COLORREF bk)
 }
 static imagelist *il_alloc_state(int cx, int cy, UINT flags, int initial, int grow)
 {
-    if (cx < 0 || cy < 0 || cx > 32768 || cy > 32768) return nullptr;
+    bool ddb = (flags & 0xFEu) == 0xFEu /* ILC_COLORDDB */;
+    if (cx < 0 || cy < 0 || (!ddb && (cx == 0 || cy == 0)) || cx > 32768 || cy > 32768) return nullptr;
     int init = initial > 0 ? std::min(initial, 65534) : 0;
     int gr = grow > 0 ? std::min(grow, 65535) : 1;
     imagelist *p = new (std::nothrow) imagelist{ IL_MAGIC, cx, cy, flags, gr, {}, CLR_NONE_, {} };

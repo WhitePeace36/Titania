@@ -707,7 +707,8 @@ static WINAPI HGDIOBJ tt_CreateCompatibleBitmap(HDC hdc, int w, int h)
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hdc);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
-    if (w <= 0 || h <= 0) return stock[21];
+    if (w < 0 || h < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (w == 0 || h == 0) return stock[21];
     /* a memory DC with its default bitmap is monochrome; everything else is the 32 bpp display */
     bool mono = dc->kind == 0 && dc->surface && dc->surface->bpp == 1 && !dc->surface->dib;
     gdi_bitmap *b = new_bitmap(w, h, mono ? 1 : 32);
