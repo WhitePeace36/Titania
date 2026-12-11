@@ -6482,7 +6482,6 @@ public:
         if (st == STREAMTYPE_TRANSFORM_) {
             return snap.empty() ? S_OK : (HRESULT)0x80040208u /* VFW_E_INVALID_DIRECTION */;
         }
-        if (snap.empty()) return S_OK;
         for (auto &s : snap) {
             IPin_ *pin = nullptr;
             if (s->QueryInterface(IID_IPin, (void **)&pin) >= 0 && pin) {

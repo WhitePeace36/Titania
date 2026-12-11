@@ -326,7 +326,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
         return hr;
     }
     /* the next converted sample (video): S_OK, or MF_E_TRANSFORM_NEED_MORE_INPUT / STREAM_CHANGE */
-    HRESULT next(IMFSample_ **out)
+    HRESULT next(IMFSample_ **out, std::vector<tt::IUnknown *> &drop)
     {
         *out = nullptr;
         if (!info_->decoder) {
@@ -368,13 +368,24 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
                     geometry_->SetUINT64(MF_MT_PIXEL_ASPECT_RATIO, (ULONGLONG)f->sample_aspect_ratio.num << 32 | (UINT)f->sample_aspect_ratio.den);
                 if (!out_matches) {
                     if (out_) {
-                        TtAvOut o; IMFMediaType_ *full = nullptr;
-                        if (tt_av_output_type(out_, geometry_, &o, &full) >= 0 && full) {
-                            out_->Release();
-                            out_ = full;
-                            conv_.set_format(o);
+                        IMFMediaType_ *req = nullptr;
+                        if (tt_mf_create_media_type(&req) >= 0 && req) {
+                            out_->CopyAllItems(req);
+                            req->DeleteItem(MF_MT_FRAME_SIZE);
+                            req->DeleteItem(MF_MT_DEFAULT_STRIDE);
+                            req->DeleteItem(MF_MT_SAMPLE_SIZE);
+                            drop.push_back(req);
+                            TtAvOut o; IMFMediaType_ *full = nullptr;
+                            if (tt_av_output_type(req, geometry_, &o, &full) >= 0 && full) {
+                                drop.push_back(out_);
+                                out_ = full;
+                                conv_.set_format(o);
+                            } else {
+                                drop.push_back(out_);
+                                out_ = nullptr;
+                            }
                         } else {
-                            out_->Release();
+                            drop.push_back(out_);
                             out_ = nullptr;
                         }
                     }
@@ -760,37 +771,41 @@ public:
             IMFSample_ *dst = bufs[0].pSample;
             if (info_->video) {
                 IMFSample_ *s;
-                HRESULT hr = next(&s);
+                HRESULT hr = next(&s, drop);
                 if (hr == MF_E_TRANSFORM_STREAM_CHANGE) {
                     bufs[0].dwStatus = MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE;
-                    if (dst) *status = 1 /* MFT_PROCESS_OUTPUT_STATUS_NEW_STREAMS */;
-                    return hr;
-                }
-                if (hr < 0) return hr;
-                if (discontinuity_) { s->SetUINT32(MFSampleExtension_Discontinuity, 1); discontinuity_ = false; }
-                if (!dst) { bufs[0].pSample = s; return S_OK; }   /* the transform provides the sample */
-                drop.push_back(s);
-                IMFMediaBuffer_ *src = nullptr, *db = nullptr;
-                if (s->ConvertToContiguousBuffer(&src) < 0) { res = E_FAIL; }
-                else if (dst->ConvertToContiguousBuffer(&db) < 0) { drop.push_back(src); res = E_INVALIDARG; }
-                else {
-                    drop.push_back(db);
-                    drop.push_back(src);
-                    BYTE *sp = nullptr, *dp = nullptr; DWORD slen = 0, dmax = 0;
-                    if (src->Lock(&sp, nullptr, &slen) < 0) { res = E_FAIL; }
-                    else if (db->Lock(&dp, &dmax, nullptr) < 0) { src->Unlock(); res = E_FAIL; }
+                    if (dst) *status = 0x100 /* MFT_PROCESS_OUTPUT_STATUS_NEW_STREAMS */;
+                    res = hr;
+                } else if (hr < 0) {
+                    res = hr;
+                } else {
+                    if (discontinuity_) { s->SetUINT32(MFSampleExtension_Discontinuity, 1); discontinuity_ = false; }
+                    if (!dst) { bufs[0].pSample = s; res = S_OK; }   /* the transform provides the sample */
                     else {
-                        res = dmax < slen ? MF_E_BUFFERTOOSMALL : S_OK;
-                        if (res >= 0 && slen) memcpy(dp, sp, slen);
-                        db->Unlock(); src->Unlock();
-                        if (res >= 0) {
-                            db->SetCurrentLength(slen);
-                            LONGLONG t = 0, d = 0;
-                            s->GetSampleTime(&t); dst->SetSampleTime(t);
-                            if (s->GetSampleDuration(&d) >= 0) dst->SetSampleDuration(d);
-                            dst->SetUINT32(MFSampleExtension_CleanPoint, 1);
-                            UINT32 disc = 0;
-                            if (s->GetUINT32(MFSampleExtension_Discontinuity, &disc) >= 0 && disc) dst->SetUINT32(MFSampleExtension_Discontinuity, 1);
+                        drop.push_back(s);
+                        IMFMediaBuffer_ *src = nullptr, *db = nullptr;
+                        if (s->ConvertToContiguousBuffer(&src) < 0) { res = E_FAIL; }
+                        else if (dst->ConvertToContiguousBuffer(&db) < 0) { drop.push_back(src); res = E_INVALIDARG; }
+                        else {
+                            drop.push_back(db);
+                            drop.push_back(src);
+                            BYTE *sp = nullptr, *dp = nullptr; DWORD slen = 0, dmax = 0;
+                            if (src->Lock(&sp, nullptr, &slen) < 0) { res = E_FAIL; }
+                            else if (db->Lock(&dp, &dmax, nullptr) < 0) { src->Unlock(); res = E_FAIL; }
+                            else {
+                                res = dmax < slen ? MF_E_BUFFERTOOSMALL : S_OK;
+                                if (res >= 0 && slen) memcpy(dp, sp, slen);
+                                db->Unlock(); src->Unlock();
+                                if (res >= 0) {
+                                    db->SetCurrentLength(slen);
+                                    LONGLONG t = 0, d = 0;
+                                    s->GetSampleTime(&t); dst->SetSampleTime(t);
+                                    if (s->GetSampleDuration(&d) >= 0) dst->SetSampleDuration(d);
+                                    dst->SetUINT32(MFSampleExtension_CleanPoint, 1);
+                                    UINT32 disc = 0;
+                                    if (s->GetUINT32(MFSampleExtension_Discontinuity, &disc) >= 0 && disc) dst->SetUINT32(MFSampleExtension_Discontinuity, 1);
+                                }
+                            }
                         }
                     }
                 }

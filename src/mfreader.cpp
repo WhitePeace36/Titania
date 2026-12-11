@@ -1204,56 +1204,75 @@ public:
     {
         if (reserved) return E_INVALIDARG;
         if (!type) return E_POINTER;
-        IMFMediaType_ *native_ref = nullptr, *cur_ref = nullptr;
-        GUID nsub_saved = {};
-        bool want_dec_mft = false;
-        MtBox *next = nullptr;
-        MtBox *old = nullptr;
-        tt_mf_ifaces::ComRef<IMFTransform_> *old_mft = nullptr;
+        IMFMediaType_ *nat = nullptr;
         {
             tt::ScopedLock l(lock_);
             StreamInfo *s = stream_of(index);
             if (!s) return MF_E_INVALIDSTREAMNUMBER;
-            IMFMediaType_ *t = nullptr;
-            if (s->native) {
-                GUID major = {}, sub = {}, nmajor = {}, nsub = {};
-                if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0)
-                    return MF_E_INVALIDMEDIATYPE;
-                s->native->GetGUID(MF_MT_MAJOR_TYPE, &nmajor);
-                s->native->GetGUID(MF_MT_SUBTYPE, &nsub);
-                if (!guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
-                if (guid_eq(sub, nsub)) {
-                    HRESULT hr = tt_mf_create_media_type(&t);
-                    if (hr < 0 || !t) return hr < 0 ? hr : E_OUTOFMEMORY;
-                    type->CopyAllItems(t);
-                } else {
-                    TtAvOut o;
-                    HRESULT hr = tt_av_output_type(type, s->native, &o, &t);
-                    if (hr < 0 || !t) return hr < 0 ? hr : E_OUTOFMEMORY;
-                    want_dec_mft = true;
-                    nsub_saved = nsub;
-                }
-            } else {
+            nat = s->native;   /* immutable after init() */
+        }
+        IMFMediaType_ *t = nullptr;
+        GUID nsub_saved = {};
+        bool want_dec_mft = false;
+        if (nat) {
+            GUID major = {}, sub = {}, nmajor = {}, nsub = {};
+            if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0)
+                return MF_E_INVALIDMEDIATYPE;
+            nat->GetGUID(MF_MT_MAJOR_TYPE, &nmajor);
+            nat->GetGUID(MF_MT_SUBTYPE, &nsub);
+            if (!guid_eq(major, nmajor)) return MF_E_INVALIDMEDIATYPE;
+            if (guid_eq(sub, nsub)) {
                 HRESULT hr = tt_mf_create_media_type(&t);
                 if (hr < 0 || !t) return hr < 0 ? hr : E_OUTOFMEMORY;
                 type->CopyAllItems(t);
+            } else {
+                TtAvOut o;
+                HRESULT hr = tt_av_output_type(type, nat, &o, &t);
+                if (hr < 0 || !t) return hr < 0 ? hr : E_OUTOFMEMORY;
+                want_dec_mft = true;
+                nsub_saved = nsub;
             }
-            next = new (std::nothrow) MtBox(t);
-            if (!next) { l.unlock(); t->Release(); return E_OUTOFMEMORY; }
+        } else {
+            HRESULT hr = tt_mf_create_media_type(&t);
+            if (hr < 0 || !t) return hr < 0 ? hr : E_OUTOFMEMORY;
+            type->CopyAllItems(t);
+        }
+        IMFMediaType_ *native_ref = nullptr, *cur_ref = nullptr;
+        if (want_dec_mft) {
+            if (nat && tt_mf_create_media_type(&native_ref) >= 0 && native_ref)
+                nat->CopyAllItems(native_ref);
+            if (tt_mf_create_media_type(&cur_ref) >= 0 && cur_ref)
+                t->CopyAllItems(cur_ref);
+        }
+        MtBox *next = new (std::nothrow) MtBox(t);
+        if (!next) {
+            t->Release();
+            if (native_ref) native_ref->Release();
+            if (cur_ref) cur_ref->Release();
+            return E_OUTOFMEMORY;
+        }
+        MtBox *old = nullptr;
+        tt_mf_ifaces::ComRef<IMFTransform_> *old_mft = nullptr;
+        bool pinned = false;
+        {
+            tt::ScopedLock l(lock_);
+            StreamInfo *s = stream_of(index);
+            if (!s) {
+                l.unlock();
+                next->unpin();
+                if (native_ref) native_ref->Release();
+                if (cur_ref) cur_ref->Release();
+                return MF_E_INVALIDSTREAMNUMBER;
+            }
             old = s->current;
             s->current = next;
             old_mft = s->dec_mft;
             s->dec_mft = nullptr;
-            if (want_dec_mft) {
-                if (s->native && tt_mf_create_media_type(&native_ref) >= 0 && native_ref)
-                    s->native->CopyAllItems(native_ref);
-                if (t && tt_mf_create_media_type(&cur_ref) >= 0 && cur_ref)
-                    t->CopyAllItems(cur_ref);
-            }
+            if (want_dec_mft && native_ref && cur_ref) { next->pin(); pinned = true; }
         }
         if (old) old->unpin();
         if (old_mft) old_mft->drop();
-        if (want_dec_mft && native_ref && cur_ref) {
+        if (pinned) {
             if (const GUID *clsid = decoder_mft_clsid(nsub_saved)) {
                 IMFTransform_ *mft = nullptr;
                 if (tt_com_create(*clsid, IID_IMFTransform, (void **)&mft) >= 0 && mft) {
@@ -1275,6 +1294,7 @@ public:
                     }
                 }
             }
+            next->unpin();
         }
         if (native_ref) native_ref->Release();
         if (cur_ref) cur_ref->Release();

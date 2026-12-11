@@ -157,7 +157,8 @@ public:
         if (GetUINT32(MF_MT_SAMPLE_SIZE, &u) >= 0) am->lSampleSize = u;
         if (is_audio) {
             am->formattype = FMT_WaveFormatEx;
-            struct WFX_rep { WORD wFormatTag, nChannels; DWORD nSamplesPerSec, nAvgBytesPerSec; WORD nBlockAlign, wBitsPerSample, cbSize; };
+            struct [[gnu::packed]] WFX_rep { WORD wFormatTag, nChannels; DWORD nSamplesPerSec, nAvgBytesPerSec; WORD nBlockAlign, wBitsPerSample, cbSize; };
+            static_assert(sizeof(WFX_rep) == 18);
             WFX_rep *wfx = (WFX_rep *)co_alloc(sizeof(*wfx));
             if (!wfx) { co_free(am); return E_OUTOFMEMORY; }
             memset(wfx, 0, sizeof(*wfx));
