@@ -2,6 +2,10 @@
 #include "ws2_32_internal.h"
 #include "netlist.h"
 #include <new>
+#include <sys/eventfd.h>
+#include <sys/syscall.h>
+#include <unordered_map>
+#include <unordered_set>
 
 /* ------------------------------------------------------------------ extension functions */
 
@@ -811,8 +815,440 @@ WINAPI int tt_ws2::tt_WSADuplicateSocketW(SOCKET h, DWORD pid, WSAPROTOCOL_INFOW
     return 0;
 }
 
+/* ------------------------------------------------------------------ ProcessSocketNotifications (Windows 11 / Server 2025) */
+
+namespace {
+struct SockNotifyReg_ {
+    SOCKET socket;
+    void *completion_key;
+    uint16_t event_filter;
+    uint8_t operation;
+    uint8_t trigger_flags;
+    DWORD registration_result;
+};
+struct OverlappedEntry_ {
+    ULONG_PTR completion_key;
+    WSAOV *overlapped;
+    ULONG_PTR internal;
+    DWORD bytes_transferred;
+};
+struct SockNotifyEntry {
+    HANDLE iocp;
+    SOCKET sock;
+    void *key;
+    uint16_t filter;
+    uint8_t trigger;
+    bool enabled;
+};
+pthread_mutex_t g_snot_mu = PTHREAD_MUTEX_INITIALIZER;
+std::vector<SockNotifyEntry> *g_snot_list;
+} // namespace
+
+static WINAPI DWORD tt_ProcessSocketNotifications(HANDLE iocp, uint32_t reg_cnt, SockNotifyReg_ *regs,
+                                                  uint32_t timeout_ms, ULONG comp_cnt, OverlappedEntry_ *entries,
+                                                  uint32_t *got_cnt)
+{
+    if (got_cnt) {
+        if (!user_writable(got_cnt, sizeof *got_cnt)) return ERROR_INVALID_PARAMETER;
+        *got_cnt = 0;
+    }
+    if (!iocp || !tt::handle(iocp, TT_OBJ_IOCP)) return ERROR_INVALID_HANDLE;
+    if (reg_cnt > 0) {
+        size_t bytes = 0;
+        if (!regs || __builtin_mul_overflow((size_t)reg_cnt, sizeof(SockNotifyReg_), &bytes) || !user_writable(regs, bytes))
+            return ERROR_INVALID_PARAMETER;
+    }
+    if (comp_cnt > 0) {
+        size_t bytes = 0;
+        if (!entries || !got_cnt || __builtin_mul_overflow((size_t)comp_cnt, sizeof(OverlappedEntry_), &bytes) || !user_writable(entries, bytes))
+            return ERROR_INVALID_PARAMETER;
+    }
+    for (uint32_t i = 0; i < reg_cnt; i++) {
+        SockNotifyReg_ &r = regs[i];
+        r.registration_result = 0;
+        if (r.operation == 0 /* SOCK_NOTIFY_OP_NONE */) continue;
+        sref sr;
+        if (!sr.get(r.socket)) { r.registration_result = WSAENOTSOCK; continue; }
+        pthread_mutex_lock(&g_snot_mu);
+        if (!g_snot_list) g_snot_list = new (std::nothrow) std::vector<SockNotifyEntry>;
+        if (!g_snot_list) { pthread_mutex_unlock(&g_snot_mu); r.registration_result = ERROR_NOT_ENOUGH_MEMORY; continue; }
+        if (r.operation == 0x04u /* SOCK_NOTIFY_OP_REMOVE */) {
+            for (size_t k = 0; k < g_snot_list->size(); ) {
+                if ((*g_snot_list)[k].iocp == iocp && (*g_snot_list)[k].sock == r.socket)
+                    g_snot_list->erase(g_snot_list->begin() + (long)k);
+                else k++;
+            }
+        } else if (r.operation == 0x02u /* SOCK_NOTIFY_OP_DISABLE */) {
+            for (auto &e : *g_snot_list) {
+                if (e.iocp == iocp && e.sock == r.socket) { e.enabled = false; break; }
+            }
+        } else if (r.operation == 0x01u /* SOCK_NOTIFY_OP_ENABLE */) {
+            bool updated = false;
+            for (auto &e : *g_snot_list) {
+                if (e.iocp == iocp && e.sock == r.socket) {
+                    e.key = r.completion_key; e.filter = r.event_filter; e.trigger = r.trigger_flags; e.enabled = true;
+                    updated = true; break;
+                }
+            }
+            if (!updated) g_snot_list->push_back({ iocp, r.socket, r.completion_key, r.event_filter, r.trigger_flags, true });
+        } else {
+            r.registration_result = ERROR_INVALID_PARAMETER;
+        }
+        pthread_mutex_unlock(&g_snot_mu);
+    }
+    if (comp_cnt == 0) return 0;
+    std::vector<SockNotifyEntry> snap;
+    pthread_mutex_lock(&g_snot_mu);
+    if (g_snot_list) {
+        for (const auto &e : *g_snot_list) if (e.iocp == iocp && e.enabled) snap.push_back(e);
+    }
+    pthread_mutex_unlock(&g_snot_mu);
+    std::vector<struct pollfd> pfds;
+    std::vector<size_t> map_idx;
+    std::vector<tt::Ref> held_objs;
+    for (size_t i = 0; i < snap.size(); i++) {
+        sref sr;
+        if (!sr.get(snap[i].sock) || sr.o->u.file.fd < 0) continue;
+        short ev = 0;
+        if (snap[i].filter & 0x01u) ev |= POLLIN;
+        if (snap[i].filter & 0x02u) ev |= POLLOUT;
+        if (snap[i].filter & 0x04u) ev |= POLLHUP | POLLRDHUP;
+        if (snap[i].filter & 0x08u) ev |= POLLERR;
+        pfds.push_back({ sr.o->u.file.fd, ev, 0 });
+        held_objs.push_back(std::move(sr.o));
+        map_idx.push_back(i);
+    }
+    if (!pfds.empty()) {
+        int wait_ms = timeout_ms == 0xFFFFFFFFu ? -1 : (int)std::min<uint32_t>(timeout_ms, 0x7FFFFFFFu);
+        int pr;
+        do pr = poll(pfds.data(), pfds.size(), wait_ms); while (pr < 0 && errno == EINTR);
+        held_objs.clear();
+        uint32_t out_n = 0;
+        for (size_t i = 0; i < pfds.size() && out_n < comp_cnt; i++) {
+            if (!pfds[i].revents) continue;
+            uint32_t ev = 0;
+            if (pfds[i].revents & POLLIN) ev |= 0x01u;
+            if (pfds[i].revents & POLLOUT) ev |= 0x02u;
+            if (pfds[i].revents & (POLLHUP | POLLRDHUP)) ev |= 0x04u;
+            if (pfds[i].revents & (POLLERR | POLLNVAL)) ev |= 0x08u;
+            ev &= (snap[map_idx[i]].filter | 0x0Cu);
+            if (!ev) continue;
+            OverlappedEntry_ &oe = entries[out_n++];
+            oe.completion_key = (ULONG_PTR)snap[map_idx[i]].key;
+            oe.overlapped = nullptr;
+            oe.internal = 0;
+            oe.bytes_transferred = ev;
+        }
+        *got_cnt = out_n;
+        if (out_n > 0) return 0;
+        return 258 /* WAIT_TIMEOUT */;
+    }
+    typedef BOOL (WINAPI *gqcse_t)(HANDLE, OverlappedEntry_ *, ULONG, ULONG *, DWORD, BOOL);
+    static void *gqcse_slot;
+    auto gqcse = (gqcse_t)tt_cached_builtin(&gqcse_slot, "kernel32", "GetQueuedCompletionStatusEx");
+    if (gqcse) {
+        ULONG removed = 0;
+        if (gqcse(iocp, entries, comp_cnt, &removed, timeout_ms, FALSE)) { *got_cnt = (uint32_t)removed; return 0; }
+        DWORD le = tt_get_last_error();
+        return le ? le : 258 /* WAIT_TIMEOUT */;
+    }
+    return 258 /* WAIT_TIMEOUT */;
+}
+
+/* ------------------------------------------------------------------ Winsock Async Helpers (Wah*) */
+
+namespace {
+struct WahHandleContext_ {
+    HANDLE Handle;
+    LONG RefCount;
+};
+struct WahThreadId_ {
+    HANDLE ThreadHandle;
+    DWORD_PTR Reserved;
+};
+constexpr uint32_t WAH_TABLE_MAGIC = 0x54484157u;
+constexpr uint32_t WAH_HELPER_MAGIC = 0x48484157u;
+struct WahContextTable {
+    uint32_t magic = WAH_TABLE_MAGIC;
+    int refs = 1;
+    pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    std::unordered_map<HANDLE, WahHandleContext_ *> entries;
+    ~WahContextTable() { pthread_mutex_destroy(&mu); }
+};
+struct WahHelperObj {
+    uint32_t magic = WAH_HELPER_MAGIC;
+    uint32_t kind = 0; /* 1=APC, 2=Handle, 3=Notification */
+};
+pthread_mutex_t g_wah_mu = PTHREAD_MUTEX_INITIALIZER;
+std::unordered_set<void *> *g_wah_tables;
+std::unordered_set<void *> *g_wah_helpers;
+std::atomic<int> g_wah_nonifs_refs{ 0 };
+std::atomic<uint64_t> g_wah_notify_epoch{ 1 };
+
+WahContextTable *wah_table_get(void *t)
+{
+    if (!t) return nullptr;
+    WahContextTable *wt = nullptr;
+    pthread_mutex_lock(&g_wah_mu);
+    if (g_wah_tables && g_wah_tables->count(t)) {
+        auto *cand = (WahContextTable *)t;
+        if (cand->magic == WAH_TABLE_MAGIC) { cand->refs++; wt = cand; }
+    }
+    pthread_mutex_unlock(&g_wah_mu);
+    return wt;
+}
+void wah_table_release(WahContextTable *wt)
+{
+    if (!wt) return;
+    bool destroy = false;
+    pthread_mutex_lock(&g_wah_mu);
+    if (--wt->refs <= 0) destroy = true;
+    pthread_mutex_unlock(&g_wah_mu);
+    if (destroy) { tt::kill_magic(wt->magic); delete wt; }
+}
+bool wah_helper_valid(HANDLE h, uint32_t kind)
+{
+    if (!h) return false;
+    pthread_mutex_lock(&g_wah_mu);
+    bool ok = g_wah_helpers && g_wah_helpers->count(h);
+    pthread_mutex_unlock(&g_wah_mu);
+    if (!ok) return false;
+    auto *obj = (WahHelperObj *)h;
+    return obj->magic == WAH_HELPER_MAGIC && (!kind || obj->kind == kind);
+}
+DWORD wah_open_helper(HANDLE *out, uint32_t kind)
+{
+    if (!out || !user_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
+    auto *obj = new (std::nothrow) WahHelperObj{ WAH_HELPER_MAGIC, kind };
+    if (!obj) return ERROR_NOT_ENOUGH_MEMORY;
+    pthread_mutex_lock(&g_wah_mu);
+    if (!g_wah_helpers) g_wah_helpers = new (std::nothrow) std::unordered_set<void *>;
+    if (!g_wah_helpers) { pthread_mutex_unlock(&g_wah_mu); delete obj; return ERROR_NOT_ENOUGH_MEMORY; }
+    g_wah_helpers->insert(obj);
+    pthread_mutex_unlock(&g_wah_mu);
+    *out = (HANDLE)obj;
+    return 0;
+}
+DWORD wah_close_helper(HANDLE h, uint32_t kind)
+{
+    if (!h) return ERROR_INVALID_PARAMETER;
+    WahHelperObj *obj = nullptr;
+    pthread_mutex_lock(&g_wah_mu);
+    if (g_wah_helpers && g_wah_helpers->count(h)) {
+        auto *cand = (WahHelperObj *)h;
+        if (cand->magic == WAH_HELPER_MAGIC && (!kind || cand->kind == kind)) {
+            g_wah_helpers->erase(h);
+            obj = cand;
+        }
+    }
+    pthread_mutex_unlock(&g_wah_mu);
+    if (!obj) return ERROR_INVALID_PARAMETER;
+    tt::kill_magic(obj->magic);
+    delete obj;
+    return 0;
+}
+} // namespace
+
+static WINAPI DWORD tt_WahCreateHandleContextTable(void **table)
+{
+    if (!table || !user_writable(table, sizeof *table)) return WSAEINVAL;
+    auto *wt = new (std::nothrow) WahContextTable;
+    if (!wt) return ERROR_NOT_ENOUGH_MEMORY;
+    pthread_mutex_lock(&g_wah_mu);
+    if (!g_wah_tables) g_wah_tables = new (std::nothrow) std::unordered_set<void *>;
+    if (!g_wah_tables) { pthread_mutex_unlock(&g_wah_mu); delete wt; return ERROR_NOT_ENOUGH_MEMORY; }
+    g_wah_tables->insert(wt);
+    pthread_mutex_unlock(&g_wah_mu);
+    *table = wt;
+    return 0;
+}
+static WINAPI DWORD tt_WahDestroyHandleContextTable(void *table)
+{
+    if (!table) return WSAEINVAL;
+    WahContextTable *wt = nullptr;
+    pthread_mutex_lock(&g_wah_mu);
+    if (g_wah_tables && g_wah_tables->count(table)) {
+        auto *cand = (WahContextTable *)table;
+        if (cand->magic == WAH_TABLE_MAGIC) { g_wah_tables->erase(table); wt = cand; }
+    }
+    pthread_mutex_unlock(&g_wah_mu);
+    if (!wt) return WSAEINVAL;
+    wah_table_release(wt);
+    return 0;
+}
+static WINAPI WahHandleContext_ *tt_WahInsertHandleContext(void *table, WahHandleContext_ *ctx)
+{
+    if (!ctx || !user_readable(ctx, sizeof *ctx)) return nullptr;
+    WahContextTable *wt = wah_table_get(table);
+    if (!wt) return nullptr;
+    pthread_mutex_lock(&wt->mu);
+    WahHandleContext_ *prev = nullptr;
+    auto it = wt->entries.find(ctx->Handle);
+    if (it != wt->entries.end()) { prev = it->second; it->second = ctx; }
+    else { wt->entries[ctx->Handle] = ctx; prev = ctx; }
+    pthread_mutex_unlock(&wt->mu);
+    wah_table_release(wt);
+    return prev;
+}
+static WINAPI WahHandleContext_ *tt_WahReferenceContextByHandle(void *table, HANDLE h)
+{
+    WahContextTable *wt = wah_table_get(table);
+    if (!wt) return nullptr;
+    pthread_mutex_lock(&wt->mu);
+    auto it = wt->entries.find(h);
+    WahHandleContext_ *ctx = (it != wt->entries.end()) ? it->second : nullptr;
+    if (ctx && user_writable(&ctx->RefCount, sizeof(LONG)))
+        __atomic_add_fetch(&ctx->RefCount, 1, __ATOMIC_ACQ_REL);
+    pthread_mutex_unlock(&wt->mu);
+    wah_table_release(wt);
+    return ctx;
+}
+static WINAPI DWORD tt_WahRemoveHandleContext(void *table, WahHandleContext_ *ctx)
+{
+    if (!ctx || !user_readable(ctx, sizeof *ctx)) return WSAEINVAL;
+    WahContextTable *wt = wah_table_get(table);
+    if (!wt) return WSAEINVAL;
+    pthread_mutex_lock(&wt->mu);
+    auto it = wt->entries.find(ctx->Handle);
+    bool removed = (it != wt->entries.end() && it->second == ctx);
+    if (removed) wt->entries.erase(it);
+    pthread_mutex_unlock(&wt->mu);
+    wah_table_release(wt);
+    return removed ? 0 : WSAEINVAL;
+}
+static WINAPI BOOL tt_WahEnumerateHandleContexts(void *table, BOOL (WINAPI *proc)(void *, WahHandleContext_ *), void *arg)
+{
+    if (!proc) return FALSE;
+    WahContextTable *wt = wah_table_get(table);
+    if (!wt) return FALSE;
+    std::vector<WahHandleContext_ *> snap;
+    pthread_mutex_lock(&wt->mu);
+    snap.reserve(wt->entries.size());
+    for (auto &kv : wt->entries) snap.push_back(kv.second);
+    pthread_mutex_unlock(&wt->mu);
+    wah_table_release(wt);
+    for (WahHandleContext_ *c : snap) if (!proc(arg, c)) return FALSE;
+    return TRUE;
+}
+static WINAPI DWORD tt_WahOpenApcHelper(HANDLE *out) { return wah_open_helper(out, 1); }
+static WINAPI DWORD tt_WahCloseApcHelper(HANDLE h) { return wah_close_helper(h, 1); }
+static WINAPI DWORD tt_WahOpenCurrentThread(HANDLE helper, WahThreadId_ *tid)
+{
+    if (!wah_helper_valid(helper, 1) || !tid || !user_writable(tid, sizeof *tid)) return ERROR_INVALID_PARAMETER;
+    typedef BOOL (WINAPI *dup_t)(HANDLE, HANDLE, HANDLE, HANDLE *, DWORD, BOOL, DWORD);
+    static void *dup_slot;
+    auto dup = (dup_t)tt_cached_builtin(&dup_slot, "kernel32", "DuplicateHandle");
+    HANDLE out = nullptr;
+    if (!dup || !dup((HANDLE)(LONG_PTR)-1, (HANDLE)(LONG_PTR)-2, (HANDLE)(LONG_PTR)-1, &out, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */))
+        return tt_get_last_error() ? tt_get_last_error() : ERROR_INVALID_HANDLE;
+    tid->ThreadHandle = out;
+    tid->Reserved = (DWORD_PTR)syscall(SYS_gettid);
+    return 0;
+}
+static WINAPI DWORD tt_WahCloseThread(HANDLE helper, WahThreadId_ *tid)
+{
+    if (!wah_helper_valid(helper, 1) || !tid || !user_writable(tid, sizeof *tid)) return ERROR_INVALID_PARAMETER;
+    if (tid->ThreadHandle) tt_handle_close(tid->ThreadHandle);
+    tid->ThreadHandle = nullptr;
+    tid->Reserved = 0;
+    return 0;
+}
+static WINAPI DWORD tt_WahQueueUserApc(HANDLE helper, WahThreadId_ *tid, void (WINAPI *apc)(ULONG_PTR), ULONG_PTR arg)
+{
+    if (!wah_helper_valid(helper, 1) || !tid || !user_readable(tid, sizeof *tid) || !apc) return ERROR_INVALID_PARAMETER;
+    typedef DWORD (WINAPI *quapc_t)(void (WINAPI *)(ULONG_PTR), HANDLE, ULONG_PTR);
+    static void *qu_slot;
+    auto qu = (quapc_t)tt_cached_builtin(&qu_slot, "kernel32", "QueueUserAPC");
+    if (!qu || !qu(apc, tid->ThreadHandle, arg)) return tt_get_last_error() ? tt_get_last_error() : ERROR_INVALID_HANDLE;
+    return 0;
+}
+static WINAPI DWORD tt_WahOpenHandleHelper(HANDLE *out) { return wah_open_helper(out, 2); }
+static WINAPI DWORD tt_WahCloseHandleHelper(HANDLE h) { return wah_close_helper(h, 2); }
+static WINAPI DWORD tt_WahCreateSocketHandle(HANDLE helper, SOCKET *out)
+{
+    if (!wah_helper_valid(helper, 2) || !out || !user_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
+    *out = INVALID_SOCKET;
+    int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (efd < 0) return ERROR_NOT_ENOUGH_MEMORY;
+    tt_object *o = tt_object_new(TT_OBJ_FILE);
+    if (!o) { close(efd); return ERROR_NOT_ENOUGH_MEMORY; }
+    o->u.file.fd = efd;
+    o->u.file.overlapped = true;
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) { tt_object_release(o); return ERROR_NOT_ENOUGH_MEMORY; }
+    *out = (SOCKET)h;
+    return 0;
+}
+static WINAPI DWORD tt_WahCloseSocketHandle(HANDLE helper, SOCKET s)
+{
+    if (!wah_helper_valid(helper, 2) || !s || s == INVALID_SOCKET) return ERROR_INVALID_PARAMETER;
+    return tt_handle_close((HANDLE)s) ? 0 : ERROR_INVALID_HANDLE;
+}
+static WINAPI DWORD tt_WahCompleteRequest(HANDLE helper, SOCKET s, WSAOV *ov, DWORD status, DWORD bytes)
+{
+    (void)s;
+    if (!wah_helper_valid(helper, 2) || !ov || !user_writable(ov, sizeof *ov)) return ERROR_INVALID_PARAMETER;
+    ov->InternalHigh = bytes;
+    __atomic_store_n(&ov->Internal, (ULONG_PTR)status, __ATOMIC_RELEASE);
+    if (ov->hEvent) tt_WSASetEvent((HANDLE)((uintptr_t)ov->hEvent & ~(uintptr_t)1));
+    return 0;
+}
+static WINAPI DWORD tt_WahOpenNotificationHandleHelper(HANDLE *out) { return wah_open_helper(out, 3); }
+static WINAPI DWORD tt_WahCloseNotificationHandleHelper(HANDLE h) { return wah_close_helper(h, 3); }
+static WINAPI DWORD tt_WahCreateNotificationHandle(HANDLE helper, HANDLE *out)
+{
+    if (!wah_helper_valid(helper, 3) || !out || !user_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
+    int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (efd < 0) return ERROR_NOT_ENOUGH_MEMORY;
+    tt_object *o = tt_object_new(TT_OBJ_FILE);
+    if (!o) { close(efd); return ERROR_NOT_ENOUGH_MEMORY; }
+    o->u.file.fd = efd;
+    o->u.file.overlapped = true;
+    o->nt_busy = 1;
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) { tt_object_release(o); return ERROR_NOT_ENOUGH_MEMORY; }
+    *out = h;
+    return 0;
+}
+static WINAPI DWORD tt_WahWaitForNotification(HANDLE helper, HANDLE h, WSAOV *ov, void *apc)
+{
+    (void)apc;
+    if (!wah_helper_valid(helper, 3) || !h || !tt::handle(h, TT_OBJ_FILE)) return ERROR_INVALID_PARAMETER;
+    if (ov) {
+        if (!user_writable(ov, sizeof *ov)) return ERROR_INVALID_PARAMETER;
+        __atomic_store_n(&ov->Internal, 0x103u /* STATUS_PENDING */, __ATOMIC_RELEASE);
+        return WSA_IO_PENDING;
+    }
+    return 0;
+}
+static WINAPI DWORD tt_WahNotifyAllProcesses(HANDLE helper)
+{
+    if (!wah_helper_valid(helper, 3)) return ERROR_INVALID_PARAMETER;
+    g_wah_notify_epoch.fetch_add(1, std::memory_order_acq_rel);
+    return 0;
+}
+static WINAPI DWORD tt_WahEnableNonIFSHandleSupport(void) { g_wah_nonifs_refs.fetch_add(1, std::memory_order_acq_rel); return 0; }
+static WINAPI DWORD tt_WahDisableNonIFSHandleSupport(void)
+{
+    int cur = g_wah_nonifs_refs.load(std::memory_order_acquire);
+    while (cur > 0 && !g_wah_nonifs_refs.compare_exchange_weak(cur, cur - 1, std::memory_order_acq_rel)) {}
+    return 0;
+}
+static WINAPI DWORD tt_WahWriteLSPEvent(void *ev, DWORD cat)
+{
+    (void)cat;
+    if (ev && !user_readable(ev, sizeof(DWORD))) return ERROR_INVALID_PARAMETER;
+    return 0;
+}
+
 TT_EXPORTS("ws2_32", ws2_32_ext, TT_X(WSAIoctl), TT_X(WSAEventSelect), TT_X(WSAAsyncSelect), TT_X(WSAEnumNetworkEvents), TT_X(WSACreateEvent),
     TT_X(WSACloseEvent), TT_X(WSASetEvent), TT_X(WSAResetEvent), TT_X(WSAWaitForMultipleEvents), TT_X(WSAEnumProtocolsW), TT_X(WSCEnumProtocols),
-    TT_X(WSCGetProviderPath), TT_X(WSADuplicateSocketW))
-TT_EXPORTS("mswsock", mswsock_ext, TT_X(AcceptEx), TT_X(GetAcceptExSockaddrs), TT_X(TransmitFile), TT_X(WSARecvEx))
+    TT_X(WSCGetProviderPath), TT_X(WSADuplicateSocketW), TT_X(ProcessSocketNotifications),
+    TT_X(WahCloseApcHelper), TT_X(WahCloseHandleHelper), TT_X(WahCloseNotificationHandleHelper), TT_X(WahCloseSocketHandle),
+    TT_X(WahCloseThread), TT_X(WahCompleteRequest), TT_X(WahCreateHandleContextTable), TT_X(WahCreateNotificationHandle),
+    TT_X(WahCreateSocketHandle), TT_X(WahDestroyHandleContextTable), TT_X(WahDisableNonIFSHandleSupport), TT_X(WahEnableNonIFSHandleSupport),
+    TT_X(WahEnumerateHandleContexts), TT_X(WahInsertHandleContext), TT_X(WahNotifyAllProcesses), TT_X(WahOpenApcHelper),
+    TT_X(WahOpenCurrentThread), TT_X(WahOpenHandleHelper), TT_X(WahOpenNotificationHandleHelper), TT_X(WahQueueUserApc),
+    TT_X(WahReferenceContextByHandle), TT_X(WahRemoveHandleContext), TT_X(WahWaitForNotification), TT_X(WahWriteLSPEvent))
+TT_EXPORTS("mswsock", mswsock_ext, TT_X(AcceptEx), TT_X(GetAcceptExSockaddrs), TT_X(TransmitFile), TT_X(WSARecvEx), TT_X(ProcessSocketNotifications))
 TT_EXPORTS("wsock32", wsock32_ext, TT_X(AcceptEx), TT_X(GetAcceptExSockaddrs), TT_X(TransmitFile), TT_X(WSARecvEx))
