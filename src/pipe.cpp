@@ -859,7 +859,11 @@ static WINAPI BOOL tt_ConnectNamedPipe(HANDLE h, void *ov)
     unguard(p->n);
     if (__atomic_load_n(&ref->u.file.fd, __ATOMIC_ACQUIRE) >= 0 || st == S_CONNECTED) {
         int fd = server_fd(ref.get(), p);
-        if (fd >= 0) return trace_ret(came_first(fd));
+        if (fd >= 0) {
+            if (ov && ref->u.file.overlapped && tt_mem_writable(ov, sizeof(ULONG_PTR)))
+                __atomic_store_n((ULONG_PTR *)ov, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE);
+            return trace_ret(came_first(fd));
+        }
     }
     if (ov) tt_overlapped_start(ov);
     int c = accept4(p->listen_fd, NULL, NULL, SOCK_CLOEXEC);

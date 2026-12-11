@@ -69,7 +69,7 @@ struct tt_nls_locale {
     std::atomic<WCHAR *> info[INFO_SLOTS];
     std::atomic<WCHAR *> genitive[13];
     std::atomic<int> ncoll;
-    struct { DWORD key; UCollator *c; } coll[32];
+    struct { DWORD key; UCollator *c; } coll[64];
 };
 
 namespace {
@@ -943,6 +943,8 @@ static const tt_nls_locale *from_crt(const char *s, UINT *cp, bool *ok)
 namespace {
 /* word sort: hyphens and apostrophes only break ties */
 inline bool is_special(WCHAR c) { return c == '-' || c == '\'' || c == 0xFF0D || c == 0xFF07; }
+inline bool is_ctrl_tie(WCHAR c) { return (c > 0 && c <= 0x1F) || (c >= 0x7F && c <= 0x9F); }
+inline bool is_turkic_loc(const tt_nls_locale *l) { return (l->name[0] == 't' && l->name[1] == 'r') || (l->name[0] == 'a' && l->name[1] == 'z'); }
 bool word_sort(DWORD flags) { return !(flags & (SORT_STRINGSORT | NORM_IGNORESYMBOLS)); }
 DWORD coll_key(DWORD flags)
 {
@@ -952,10 +954,11 @@ DWORD coll_key(DWORD flags)
     if (flags & NORM_IGNORESYMBOLS) k |= 4;
     if (flags & SORT_DIGITSASNUMBERS) k |= 8;
     if (word_sort(flags)) k |= 16;
+    if (flags & NORM_LINGUISTIC_CASING) k |= 32;
     return k;
 }
-/* key bit 32 in the cache: the collator itself ignores the word-sort characters */
-constexpr DWORD NATIVE_WS = 32;
+/* key bit 64 in the cache: the collator itself ignores the word-sort characters */
+constexpr DWORD NATIVE_WS = 64;
 pthread_mutex_t coll_lock = PTHREAD_MUTEX_INITIALIZER;
 /* the locale's collator with ASCII punctuation in Windows' order (' and -, the space, then by code, all before + < = >
  * and the digits: ICU has "$" behind "@" and "|"), each with its full-width form behind it, and, for a word sort, its
@@ -991,17 +994,20 @@ UCollator *collator(const tt_nls_locale *Lc, DWORD flags, bool *native_ws)
     n = L->ncoll.load(std::memory_order_relaxed);
     for (int i = 0; i < n; i++) if ((L->coll[i].key & ~NATIVE_WS) == key) { *native_ws = L->coll[i].key & NATIVE_WS; return L->coll[i].c; }
     UErrorCode e = U_ZERO_ERROR;
-    UCollator *c = ucol_open(L->invariant ? "" : L->icu, &e);
+    /* Turkic dotted/dotless-I collation applies on Windows only with NORM_LINGUISTIC_CASING */
+    const char *icu_id = (L->invariant || (is_turkic_loc(L) && !(key & 32))) ? "" : L->icu;
+    UCollator *c = ucol_open(icu_id, &e);
     if (U_FAILURE(e)) return nullptr;
     *native_ws = false;
     if (UCollator *w = windows_collator(c, key & 16)) { ucol_close(c); c = w; *native_ws = key & 16; }
     e = U_ZERO_ERROR;
+    ucol_setAttribute(c, UCOL_NORMALIZATION_MODE, UCOL_ON, &e);
     UColAttributeValue strength = (key & 2) ? UCOL_PRIMARY : (key & 1) ? UCOL_SECONDARY : UCOL_TERTIARY;
     ucol_setAttribute(c, UCOL_STRENGTH, strength, &e);
     if ((key & 3) == 2) ucol_setAttribute(c, UCOL_CASE_LEVEL, UCOL_ON, &e);
     if (key & 4) { ucol_setAttribute(c, UCOL_ALTERNATE_HANDLING, UCOL_SHIFTED, &e); ucol_setMaxVariable(c, UCOL_REORDER_CODE_CURRENCY, &e); }
     if (key & 8) ucol_setAttribute(c, UCOL_NUMERIC_COLLATION, UCOL_ON, &e);
-    if (n >= (int)(sizeof L->coll / sizeof L->coll[0])) return c;     /* cannot happen: 32 keys at most */
+    if (n >= (int)(sizeof L->coll / sizeof L->coll[0])) return c;     /* cannot happen: 64 keys at most */
     L->coll[n].key = key | (*native_ws ? NATIVE_WS : 0); L->coll[n].c = c;
     L->ncoll.store(n + 1, std::memory_order_release);
     return c;
@@ -1017,6 +1023,17 @@ WCHAR fold_char(DWORD flags, WCHAR c)
         else if (c >= 0xFFE0 && c <= 0xFFE6) {
             static const WCHAR ffe[7] = { 0x00A2, 0x00A3, 0x00AC, 0x00AF, 0x00A6, 0x00A5, 0x20A9 };
             c = ffe[c - 0xFFE0];
+        } else if (c >= 0xFF66 && c <= 0xFF9D) {
+            static const WCHAR hwk[56] = {
+                0x30F2, 0x30A1, 0x30A3, 0x30A5, 0x30A7, 0x30A9, 0x30E3, 0x30E5,
+                0x30E7, 0x30C3, 0x30FC, 0x30A2, 0x30A4, 0x30A6, 0x30A8, 0x30AA,
+                0x30AB, 0x30AD, 0x30AF, 0x30B1, 0x30B3, 0x30B5, 0x30B7, 0x30B9,
+                0x30BB, 0x30BD, 0x30BF, 0x30C1, 0x30C4, 0x30C6, 0x30C8, 0x30CA,
+                0x30CB, 0x30CC, 0x30CD, 0x30CE, 0x30CF, 0x30D2, 0x30D5, 0x30D8,
+                0x30DB, 0x30DE, 0x30DF, 0x30E0, 0x30E1, 0x30E2, 0x30E4, 0x30E6,
+                0x30E8, 0x30E9, 0x30EA, 0x30EB, 0x30EC, 0x30ED, 0x30EF, 0x30F3
+            };
+            c = hwk[c - 0xFF66];
         }
     }
     if ((flags & NORM_IGNOREKANATYPE) && c >= 0x30A1 && c <= 0x30F6) c = (WCHAR)(c - 0x60);
@@ -1033,7 +1050,14 @@ struct specials {
         heap.push_back(x); n++;
     }
     /* a character of the word sort: its position in the kept text and which one it is */
-    void add_char(int pos, WCHAR c) { add((BYTE)(pos / 255 % 255 + 1)); add((BYTE)(pos % 255 + 1)); add((BYTE)(c == '-' || c == 0xFF0D ? 3 : 2)); }
+    void add_char(int pos, WCHAR c, bool ign_w) {
+        add((BYTE)(pos / 255 % 255 + 1)); add((BYTE)(pos % 255 + 1));
+        BYTE k = (c == '-' || c == 0xFF0D) ? (c == 0xFF0D && !ign_w ? 5 : 4)
+                                           : (c == 0xFF07 && !ign_w ? 3 : 2);
+        add(k);
+    }
+    /* control char tie-breaker (C0/C1 ignored by ICU primary/secondary/tertiary): non-zero bytes ordered by codepoint */
+    void add_ctrl(int pos, WCHAR c) { add((BYTE)(pos / 255 % 255 + 1)); add((BYTE)(pos % 255 + 1)); add(6); add((BYTE)((c >> 4) + 1)); add((BYTE)((c & 0xF) + 1)); }
     /* a kept character's width (2: the usual one, left out at the end) */
     void add_width(int pos, BYTE w) { if (w == 2) return; while (n < pos) add(2); add(w); }
     int cmp(const specials &o) const { int m = std::min(n, o.n), d = memcmp(data(), o.data(), (size_t)m); return d ? d : n - o.n; }
@@ -1054,7 +1078,8 @@ void collect_specials(DWORD flags, const WCHAR *s, int n, specials &width, speci
     int kept = 0;
     for (int i = 0; n < 0 ? s[i] != 0 : i < n; i++) {
         WCHAR c = fold ? fold_char(flags, s[i]) : s[i];
-        if (word && is_special(c)) { sp.add_char(kept, c); continue; }
+        if (word && is_special(c)) { sp.add_char(kept, c, (flags & NORM_IGNOREWIDTH) != 0); continue; }
+        if (is_ctrl_tie(c)) { sp.add_ctrl(kept, c); continue; }
         if (widths) width.add_width(kept, width_of(flags, c));
         kept++;
     }
@@ -1062,7 +1087,7 @@ void collect_specials(DWORD flags, const WCHAR *s, int n, specials &width, speci
 /* nothing for collect_specials in it, as in nearly every string */
 bool plain(const WCHAR *s, int n)
 {
-    for (int i = 0; n < 0 ? s[i] != 0 : i < n; i++) if (s[i] >= 0x3000 || is_special(s[i])) return false;
+    for (int i = 0; n < 0 ? s[i] != 0 : i < n; i++) if (s[i] >= 0x3000 || is_special(s[i]) || is_ctrl_tie(s[i])) return false;
     return true;
 }
 /* the string the collator sees when it cannot take the original: folded, word-sort characters removed */
@@ -1715,7 +1740,9 @@ static int find_nls(const tt_nls_locale *l, DWORD flags, const WCHAR *src, int s
     if (sl < 0) sl = (int)tt_wcslen(src);
     if (vl < 0) vl = (int)tt_wcslen(val);
     bool native;
-    UCollator *c = collator(l, flags, &native);
+    /* Windows FindNLSString(Ex) treats hyphens/apostrophes as significant (string sort) unless NORM_IGNORESYMBOLS */
+    DWORD cflags = flags | ((flags & NORM_IGNORESYMBOLS) ? 0u : SORT_STRINGSORT);
+    UCollator *c = collator(l, cflags, &native);
     if (!c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
     if (mode == STARTS || mode == ENDS) {
         /* a value that is all ignorable (NORM_IGNORESYMBOLS and "-") matches the empty prefix/suffix:

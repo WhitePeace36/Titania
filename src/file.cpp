@@ -10,8 +10,46 @@
 #include "file_internal.h"
 #include "nt_internal.h"
 #include <sys/uio.h>
+#include <unordered_map>
 #include <vector>
 static HANDLE std_handles[3];
+static bool std_handles_set[3];
+static pthread_mutex_t std_handles_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t mode_extra_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<tt_object *, DWORD> *mode_extra_map;
+static uint32_t mode_extra_count = 0;
+
+static void file_set_mode_extra(tt_object *o, DWORD extra)
+{
+    if (!o || !extra) return;
+    tt::ScopedLock l(mode_extra_lock);
+    if (!mode_extra_map) mode_extra_map = new (std::nothrow) std::unordered_map<tt_object *, DWORD>();
+    if (!mode_extra_map) return;
+    auto ins = mode_extra_map->emplace(o, extra);
+    if (ins.second) __atomic_add_fetch(&mode_extra_count, 1, __ATOMIC_RELEASE);
+    else ins.first->second |= extra;
+}
+static void file_clear_mode_extra(tt_object *o)
+{
+    if (!o || !__atomic_load_n(&mode_extra_count, __ATOMIC_ACQUIRE)) return;
+    tt::ScopedLock l(mode_extra_lock);
+    if (mode_extra_map && mode_extra_map->erase(o)) __atomic_sub_fetch(&mode_extra_count, 1, __ATOMIC_RELEASE);
+}
+extern "C" DWORD tt_file_get_mode_flags(tt_object *o)
+{
+    if (!o) return 0x20u;
+    DWORD m = (o->u.file.overlapped ? 0u : 0x20u /* FILE_SYNCHRONOUS_IO_NONALERT */) |
+              (o->u.file.unbuffered ? 0x08u /* FILE_NO_INTERMEDIATE_BUFFERING */ : 0u) |
+              (o->u.file.delete_on_close ? 0x1000u /* FILE_DELETE_ON_CLOSE */ : 0u);
+    if (__atomic_load_n(&mode_extra_count, __ATOMIC_ACQUIRE)) {
+        tt::ScopedLock l(mode_extra_lock);
+        if (mode_extra_map) {
+            auto it = mode_extra_map->find(o);
+            if (it != mode_extra_map->end()) m |= it->second;
+        }
+    }
+    return m;
+}
 extern bool tt_mailslot_any(void);
 extern void tt_mailslot_destroy_obj(tt_object *o);
 extern HANDLE tt_mailslot_open_client(const char *subname, DWORD acc, DWORD share, DWORD disp, DWORD flags);
@@ -38,6 +76,7 @@ void tt_file_object_destroy(tt_object *o)
         if (o->u.file.locks) tt_flocks_release(o);
         extern void tt_nt_dir_object_destroyed(tt_object *o);
         tt_nt_dir_object_destroyed(o);
+        file_clear_mode_extra(o);
         extern void tt_pipe_anon_object_destroyed(tt_object *o);
         if (!o->u.file.pipe) tt_pipe_anon_object_destroyed(o);
         free(o->u.file.path);
@@ -68,7 +107,12 @@ static tt_object *file_obj(int fd, const char *path)
 
 HANDLE tt_std_handle(int fd)
 {
-    if (!std_handles[fd]) std_handles[fd] = tt_handle_alloc(file_obj(fd, NULL));
+    if (fd < 0 || fd > 2) return INVALID_HANDLE_VALUE;
+    tt::ScopedLock l(std_handles_lock);
+    if (!std_handles_set[fd]) {
+        std_handles[fd] = tt_handle_alloc(file_obj(fd, NULL));
+        std_handles_set[fd] = true;
+    }
     return std_handles[fd];
 }
 
@@ -85,7 +129,9 @@ static WINAPI BOOL tt_SetStdHandle(DWORD n, HANDLE h)
 {
     int i = n == (DWORD)-10 ? 0 : n == (DWORD)-11 ? 1 : n == (DWORD)-12 ? 2 : -1;
     if (i < 0) return FALSE;
+    tt::ScopedLock l(std_handles_lock);
     std_handles[i] = h;
+    std_handles_set[i] = true;
     return TRUE;
 }
 
@@ -275,7 +321,18 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         tt_set_last_error(e);
         return INVALID_HANDLE_VALUE;
     }
-    if (!existed && (flags & FILE_ATTRIBUTE_READONLY)) fchmod(fd, 0444);
+    if (!existed) {
+        if (flags & FILE_ATTRIBUTE_READONLY) fchmod(fd, 0444);
+        DWORD dos = flags & tt_file::DOSATTRIB_STORED;
+        const char *bn = strrchr(up, '/');
+        bn = bn ? bn + 1 : up;
+        bool is_dotfile = bn[0] == '.' && strcmp(bn, ".") != 0 && strcmp(bn, "..") != 0;
+        if (dos || (is_dotfile && (flags & 0x80u /* FILE_ATTRIBUTE_NORMAL */))) {
+            char v[20];
+            int vl = snprintf(v, sizeof v, "0x%x", (unsigned)dos);
+            if (vl > 0) fsetxattr(fd, "user.DOSATTRIB", v, (size_t)vl, 0);
+        }
+    }
     tt_object *o = file_obj(fd, up);
     o->u.file.access = rights;
     if (link == TT_LINK_FILE || link == TT_LINK_DIR) o->u.file.link = TT_FILE_VIA_LINK;   /* (a dangling link the open followed made a new file there) */
@@ -297,6 +354,9 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     struct stat rs;   /* the sector rules apply to regular files (unbuffered_misaligned) */
     o->u.file.unbuffered = (flags & 0x20000000 /* FILE_FLAG_NO_BUFFERING */) && !fstat(fd, &rs) && S_ISREG(rs.st_mode);
     o->u.file.append = (acc & FILE_APPEND_DATA) && !(acc & (GENERIC_WRITE | 2));
+    DWORD extra_mode = ((flags & 0x08000000u /* FILE_FLAG_SEQUENTIAL_SCAN */) ? 0x04u /* FILE_SEQUENTIAL_ONLY */ : 0u) |
+                       ((flags & 0x80000000u /* FILE_FLAG_WRITE_THROUGH */) ? 0x02u /* FILE_WRITE_THROUGH */ : 0u);
+    if (extra_mode) file_set_mode_extra(o, extra_mode);
     free(up);
     tt_set_last_error(existed && (disp == CREATE_ALWAYS || disp == OPEN_ALWAYS) ? ERROR_ALREADY_EXISTS : 0);
     return tt_handle_alloc_access(o, granted);
@@ -1350,12 +1410,19 @@ DWORD tt_file::attrs_from_stat(const struct stat *st, const char *name, const ch
 {
     bool dir = S_ISDIR(st->st_mode);
     DWORD a = dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_ARCHIVE, stored;
-    if (read_dosattrib(full ? full : name, &stored)) a = (dir ? FILE_ATTRIBUTE_DIRECTORY : 0) | stored;
+    bool has_dos = read_dosattrib(full ? full : name, &stored);
+    if (has_dos) a = (dir ? FILE_ATTRIBUTE_DIRECTORY : 0) | stored;
     if (!dir && !(st->st_mode & S_IWUSR)) a |= FILE_ATTRIBUTE_READONLY;
-    const char *b = name ? strrchr(name, '/') : NULL;
-    b = b ? b + 1 : name;
-    if (b && b[0] == '.' && strcmp(b, ".") && strcmp(b, "..")) a |= FILE_ATTRIBUTE_HIDDEN;
+    if (!has_dos) {
+        const char *b = name ? strrchr(name, '/') : NULL;
+        b = b ? b + 1 : name;
+        if (b && b[0] == '.' && strcmp(b, ".") && strcmp(b, "..")) a |= FILE_ATTRIBUTE_HIDDEN;
+    }
     return a ? a : 0x80 /* FILE_ATTRIBUTE_NORMAL */;
+}
+extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path)
+{
+    return tt_file::attrs_from_stat(st, path, path);
 }
 
 typedef struct { DWORD dwFileAttributes; FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime; DWORD dwVolumeSerialNumber, nFileSizeHigh, nFileSizeLow, nNumberOfLinks, nFileIndexHigh, nFileIndexLow; } BY_HANDLE_FILE_INFORMATION;

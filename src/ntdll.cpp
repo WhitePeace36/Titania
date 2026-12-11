@@ -45,6 +45,8 @@
 extern void *tt_ntdll_rtl_user_thread_start(void);   /* loader.cpp */
 int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, struct timespec *birth);   /* file.cpp */
 int64_t tt_unix_ft64(const struct timespec *ts);   /* file.cpp */
+extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path);   /* file.cpp */
+extern "C" DWORD tt_file_get_mode_flags(tt_object *o);   /* file.cpp */
 namespace {
 
 typedef LONG NTSTATUS_;
@@ -232,13 +234,7 @@ static __attribute__((noinline)) uint32_t vol_serial(HANDLE h, const file_info &
 }
 DWORD attrs_of(const struct stat &st, const std::string &path)
 {
-    DWORD a = S_ISDIR(st.st_mode) ? 0x10 : 0x20;   /* DIRECTORY : ARCHIVE */
-    if (!(st.st_mode & S_IWUSR)) a |= 0x1;
-    size_t sl = path.rfind('/');
-    if (sl != std::string::npos && path.size() > sl + 1 && path[sl + 1] == '.' &&
-        strcmp(path.c_str() + sl + 1, ".") != 0 && strcmp(path.c_str() + sl + 1, "..") != 0)
-        a |= 0x2;   /* dot files (not "." or "..") show as hidden */
-    return a;
+    return tt_file_attrs_from_stat(&st, path.c_str());
 }
 std::u16string win_name(const std::string &unix_path)
 {
@@ -262,6 +258,8 @@ bool wild_match(const std::u16string &mask, const std::string &name)
     if (n == 2 && wn[0] == u'.' && wn[1] == u'.') n = 1;
     int last_dot = -1;
     for (size_t i = 0; i < n; i++) if (wn[i] == u'.') last_dot = (int)i;
+    bool leading_dots_only = (last_dot >= 0);
+    for (int k = 0; k < last_dot; k++) if (wn[(size_t)k] != u'.') { leading_dots_only = false; break; }
     /* O(N*M) iterative DP for Windows FsRtlIsNameInExpression DOS wildcards (*, ?, <, >, ") */
     size_t last_non_gt = mask.size();
     while (last_non_gt > 0 && mask[last_non_gt - 1] == u'>') last_non_gt--;
@@ -277,11 +275,14 @@ bool wild_match(const std::u16string &mask, const std::string &name)
                 if (seen) nxt[i] = 1;
             }
         } else if (mc == u'<') {
+            bool trailing_dos_dot = true;
+            for (size_t k = j + 1; k < mask.size(); k++) if (mask[k] != u'"') { trailing_dos_dot = false; break; }
+            bool match_all = leading_dots_only && trailing_dos_dot;
             bool seen = false;
             for (size_t i = 0; i <= n; i++) {
                 if (cur[i]) seen = true;
                 if (seen) nxt[i] = 1;
-                if (last_dot >= 0 && i == (size_t)(last_dot + 1)) seen = cur[i] != 0;
+                if (!match_all && last_dot >= 0 && i == (size_t)(last_dot + 1)) seen = cur[i] != 0;
             }
         } else if (mc == u'?') {
             for (size_t i = 0; i < n; i++) if (cur[i]) nxt[i + 1] = 1;
@@ -627,6 +628,8 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     if ((opts & 0x1 /* FILE_DIRECTORY_FILE */) && exists && !is_dir) return io->Status = ST_NOT_A_DIRECTORY;
     DWORD flags = (attrs & 0x7fff) | 0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS: directories open too */;
     if (opts & 0x1000) flags |= 0x04000000;   /* FILE_DELETE_ON_CLOSE */
+    if (opts & 0x2) flags |= 0x80000000;      /* FILE_WRITE_THROUGH: FILE_FLAG_WRITE_THROUGH */
+    if (opts & 0x4) flags |= 0x08000000;      /* FILE_SEQUENTIAL_ONLY: FILE_FLAG_SEQUENTIAL_SCAN */
     if (opts & 0x8) flags |= 0x20000000;      /* FILE_NO_INTERMEDIATE_BUFFERING: FILE_FLAG_NO_BUFFERING */
     if (opts & 0x200000) flags |= 0x00200000; /* FILE_OPEN_REPARSE_POINT: FILE_FLAG_OPEN_REPARSE_POINT (a link itself) */
     /* ObjectAttributes' security descriptor: what a new file or directory keeps */
@@ -1031,7 +1034,11 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         *(int64_t *)b = p < 0 ? 0 : p;
         break;
     }
-    case 16: if (!need(4)) return io->Status; *(ULONG *)b = 0x20; break;                                /* FileModeInformation: FILE_SYNCHRONOUS_IO_NONALERT */
+    case 16: {
+        if (!need(4)) return io->Status;
+        *(ULONG *)b = tt_file_get_mode_flags(o.get());
+        break;
+    }
     case 17: if (!need(4)) return io->Status; *(ULONG *)b = 0; break;                                   /* FileAlignmentInformation: byte */
     case 18: {                                                                                          /* FileAllInformation */
         const ULONG fixed = 40 + 24 + 8 + 4 + 4 + 8 + 4 + 4 + 4;
@@ -1040,7 +1047,7 @@ static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG le
         fill_basic(fi.st, fi.birth, fi.path, (FBASIC *)b); ((FBASIC *)b)->Attributes |= fi.reparse; fill_standard(fi.st, tt_share_delete_pending(o.get()), (FSTANDARD *)(b + 40));
         *(uint64_t *)(b + 64) = fi.st.st_ino; *(ULONG *)(b + 76) = handle_granted_access(h, o.get());
         off_t p = o->u.file.fd >= 0 ? lseek(o->u.file.fd, 0, SEEK_CUR) : 0; *(int64_t *)(b + 80) = p < 0 ? 0 : p;
-        *(ULONG *)(b + 88) = 0x20;
+        *(ULONG *)(b + 88) = tt_file_get_mode_flags(o.get());
         ULONG w; NTSTATUS_ s = put_name(rel, b + fixed, len - fixed, (ULONG *)(b + 96), &w);
         io->Information = fixed + w;
         return io->Status = s;
@@ -1275,6 +1282,49 @@ static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void
     default: return io->Status = ST_INVALID_INFO_CLASS;
     }
 }
+static std::string make_short_name(const std::string &name)
+{
+    if (name.empty() || name == "." || name == "..") return {};
+    auto is_83_char = [](unsigned char c) -> bool {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) return true;
+        return c == '$' || c == '%' || c == '\'' || c == '-' || c == '_' || c == '@' || c == '~' ||
+               c == '`' || c == '!' || c == '(' || c == ')' || c == '{' || c == '}' || c == '^' || c == '#' || c == '&';
+    };
+    size_t dot = name.rfind('.');
+    size_t first_dot = name.find('.');
+    bool has_dot = (dot != std::string::npos);
+    bool valid_83 = (!has_dot || first_dot == dot) && name[0] != '.' && name.back() != '.';
+    size_t base_len = has_dot ? dot : name.size();
+    size_t ext_len = has_dot ? (name.size() - dot - 1) : 0;
+    if (base_len == 0 || base_len > 8 || ext_len > 3) valid_83 = false;
+    if (valid_83) {
+        for (size_t i = 0; i < name.size(); i++) {
+            if (i != dot && !is_83_char((unsigned char)name[i])) { valid_83 = false; break; }
+        }
+    }
+    if (valid_83) return {};
+    std::string base, ext;
+    for (size_t i = 0; i < base_len && base.size() < 6; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (c == '.' || c == ' ') continue;
+        if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 'a' + 'A');
+        else if (!is_83_char(c)) c = '_';
+        base.push_back((char)c);
+    }
+    if (base.empty()) base = "_";
+    if (has_dot) {
+        for (size_t i = dot + 1; i < name.size() && ext.size() < 3; i++) {
+            unsigned char c = (unsigned char)name[i];
+            if (c == '.' || c == ' ') continue;
+            if (c >= 'a' && c <= 'z') c = (unsigned char)(c - 'a' + 'A');
+            else if (!is_83_char(c)) c = '_';
+            ext.push_back((char)c);
+        }
+    }
+    std::string sn = base + "~1";
+    if (!ext.empty()) { sn.push_back('.'); sn += ext; }
+    return sn;
+}
 /* entries of the classes callers use: Directory(1), FullDirectory(2), BothDirectory(3), Names(12),
  * IdBothDirectory(37), IdFullDirectory(38); 8-byte aligned, linked by NextEntryOffset */
 static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io, void *buf, ULONG len, int cls, BOOLEAN single, UNICODE_STRING *mask, BOOLEAN restart)
@@ -1299,7 +1349,6 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
         if (!file_access_ok(ev, 0x2u /* EVENT_MODIFY_STATE */)) return ST_ACCESS_DENIED;
         tt_event_reset(ev_ref.get());
     }
-    if (len == 0) return ST_INFO_LENGTH_MISMATCH;
     ULONG fixed, min_len;
     switch (cls) {
     case 1: fixed = 64; min_len = 72; break;
@@ -1337,29 +1386,45 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
             DIR *d = opendir(o->u.file.path);
             if (!d) return io->Status = ST_NOT_A_DIRECTORY;
             extern bool tt_dir_case_alias(const char *dir, const struct dirent *e);   /* file_path.cpp: windows/syswow64 */
-            for (struct dirent *e; (e = readdir(d));) if (!strchr(e->d_name, '\\') /* no Windows name */ && wild_match(c.mask, e->d_name) && !tt_dir_case_alias(o->u.file.path, e)) c.names.push_back(e->d_name);
+            for (struct dirent *e; (e = readdir(d));) {
+                if (strchr(e->d_name, '\\') || tt_dir_case_alias(o->u.file.path, e)) continue;
+                bool matched = wild_match(c.mask, e->d_name);
+                if (!matched && !c.mask.empty()) {
+                    std::string sn = make_short_name(e->d_name);
+                    if (!sn.empty()) matched = wild_match(c.mask, sn);
+                }
+                if (matched) c.names.push_back(e->d_name);
+            }
             closedir(d);
         }
         dir_sort(c.names);
         first = true;
     }
     if (c.pos >= c.names.size()) return io->Status = first && c.names.empty() ? ST_NO_SUCH_FILE : ST_NO_MORE_FILES;
-    uint8_t *p = (uint8_t *)buf; ULONG used = 0, prev = (ULONG)-1;
-    auto fill_dir_entry = [&](uint8_t *e, const std::string &name, const std::u16string &wn, ULONG nbytes, ULONG pos_idx) {
+    uint8_t *p = (uint8_t *)buf; ULONG used = 0, last_end = 0, prev = (ULONG)-1;
+    auto fill_dir_entry = [&](uint8_t *e, const std::string &name, const std::u16string &wn, ULONG nbytes) {
         std::string full = std::string(o->u.file.path) + "/" + name;
         struct stat st; struct timespec birth;
         if (tt_stat_birth(AT_FDCWD, full.c_str(), AT_SYMLINK_NOFOLLOW, &st, &birth)) { memset(&st, 0, sizeof st); birth = st.st_ctim; }
         ULONG rp = 0;   /* a directory or dangling symlink: REPARSE_POINT, its tag in EaSize; other links: their target (file_path.cpp) */
         if (S_ISLNK(st.st_mode)) { int k = tt_link_kind(full.c_str(), &st, &birth); rp = k == TT_LINK_DIR || k == TT_LINK_DANGLING ? 0x400 : 0; }
-        if (cls == 12) { *(ULONG *)(e + 4) = pos_idx; *(ULONG *)(e + 8) = nbytes; memcpy(e + 12, wn.data(), nbytes); return; }
+        if (cls == 12) { *(ULONG *)(e + 4) = 0; *(ULONG *)(e + 8) = nbytes; memcpy(e + 12, wn.data(), nbytes); return; }
         FBASIC bi; fill_basic(st, birth, full, &bi);
-        *(ULONG *)(e + 4) = pos_idx;
+        *(ULONG *)(e + 4) = 0;
         memcpy(e + 8, &bi, 32);
         *(int64_t *)(e + 40) = S_ISDIR(st.st_mode) ? 0 : st.st_size;
         *(int64_t *)(e + 48) = (int64_t)st.st_blocks * 512;
         *(ULONG *)(e + 56) = bi.Attributes | rp;
         *(ULONG *)(e + 60) = nbytes;
         if (rp && cls != 1) *(ULONG *)(e + 64) = TT_REPARSE_TAG_SYMLINK;   /* EaSize: the reparse tag */
+        if (cls == 3 || cls == 37) {
+            std::string sn = make_short_name(name);
+            if (!sn.empty() && sn.size() <= 12) {
+                e[68] = (uint8_t)(sn.size() * 2);
+                WCHAR *sw = (WCHAR *)(e + 70);
+                for (size_t k = 0; k < sn.size(); k++) sw[k] = (WCHAR)(unsigned char)sn[k];
+            }
+        }
         if (cls == 37) *(int64_t *)(e + 96) = (int64_t)st.st_ino;    /* FileId after ShortName[12] */
         if (cls == 38) *(int64_t *)(e + 72) = (int64_t)st.st_ino;
         memcpy(e + fixed, wn.data(), nbytes);
@@ -1375,7 +1440,7 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
                 uint8_t *tmp = size <= sizeof stack_buf ? stack_buf : (uint8_t *)calloc(1, size);
                 if (!tmp) return io->Status = ST_NO_MEMORY;
                 if (tmp == stack_buf) memset(tmp, 0, size);
-                fill_dir_entry(tmp, name, wn, nbytes, (ULONG)c.pos);
+                fill_dir_entry(tmp, name, wn, nbytes);
                 memcpy(p, tmp, len);
                 if (tmp != stack_buf) free(tmp);
                 io->Information = len;
@@ -1386,14 +1451,15 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
         }
         uint8_t *e = p + used;
         memset(e, 0, size);
-        fill_dir_entry(e, name, wn, nbytes, (ULONG)c.pos);
+        fill_dir_entry(e, name, wn, nbytes);
         if (prev != (ULONG)-1) *(ULONG *)(p + prev) = used - prev;
         prev = used;
+        last_end = used + size;
         used += aligned > len - used ? size : aligned;
         c.pos++;
         if (single) break;
     }
-    io->Information = used;
+    io->Information = last_end;
     if (ev_ref) tt_event_set(ev_ref.get());
     return io->Status = ST_SUCCESS;
 }
