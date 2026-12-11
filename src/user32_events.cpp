@@ -281,7 +281,24 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
     }
     case 0x0240 /* WM_TOUCH */: pointer_defwndproc_touch(lp); return 0;
     case 0x024B /* WM_POINTERACTIVATE */: return 1 /* PA_ACTIVATE */;
-    case WM_WINDOWPOSCHANGED: return 0;
+    case WM_WINDOWPOSCHANGED: {
+        if (w && lp && tt_mem_readable((const void *)lp, sizeof(WINDOWPOS))) {
+            const WINDOWPOS *wp = (const WINDOWPOS *)lp;
+            LONG cw = w->client.right - w->client.left, ch = w->client.bottom - w->client.top;
+            if (!(wp->flags & SWP_NOMOVE)) {
+                LPARAM mv_lp = (LPARAM)(((w->rect.top + w->client.top) << 16) | ((w->rect.left + w->client.left) & 0xFFFF));
+                send_message(h, WM_MOVE, 0, mv_lp);
+                if (!tt_window_get(h)) return 0;
+            }
+            if (!(wp->flags & SWP_NOSIZE)) {
+                /* a minimized window's client area is empty on Windows: SIZE_MINIMIZED carries 0x0 */
+                WPARAM sz_wp = w->minimized ? 1 : w->maximized ? 2 : 0;
+                LPARAM sz_lp = w->minimized ? 0 : (LPARAM)((ch << 16) | (cw & 0xFFFF));
+                send_message(h, WM_SIZE, sz_wp, sz_lp);
+            }
+        }
+        return 0;
+    }
     }
     return 0;
 }

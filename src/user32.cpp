@@ -351,6 +351,10 @@ static const WCHAR *unversion_class_name(const WCHAR *name)
     }
     return (has_dot && *p == '!' && p[1]) ? (p + 1) : nullptr;
 }
+static const struct { ATOM atom; const char16_t *name; } pinned_sys_classes[] = {
+    { 0xC017, u"Button" }, { 0xC018, u"Edit" }, { 0xC019, u"Static" },
+    { 0xC01A, u"ListBox" }, { 0xC01B, u"ScrollBar" }, { 0xC01C, u"ComboBox" },
+};
 tt_class *tt_user32::find_or_system_class(const class_key &k, bool any, tt_class *copy)
 {
     auto find = [&](bool any_module) {
@@ -361,6 +365,8 @@ tt_class *tt_user32::find_or_system_class(const class_key &k, bool any, tt_class
         return c;
     };
     if (tt_class *c = find(false)) return c;
+    if (k.atom >= 0xC017 && k.atom <= 0xC01C)
+        return find_or_system_class(class_key((const WCHAR *)pinned_sys_classes[k.atom - 0xC017].name, true, k.inst), any, copy);
     if (const WCHAR *base = unversion_class_name(k.name))
         return find_or_system_class(class_key(base, true, k.inst), any, copy);
     const WCHAR *n = k.name;
@@ -420,7 +426,7 @@ static bool class_set_menu(tt_class *c, const void *name, bool unicode)
 /* Unregistered classes, taken again by the next registration (registering and unregistering in a loop leaked them).
  * Their structs stay classes for good: a window being destroyed or a walk without win_lock may still look at one. */
 static tt_class *class_pool;
-static ATOM class_atom_last = 0xBFFF;   /* the last one given, and the last tt_class::serial; win_lock */
+static ATOM class_atom_last = 0xC01C;   /* the last one given (0xC001..0xC01C are Windows pinned user atoms); win_lock */
 static unsigned class_serial;
 /* a struct for a class of that name, its atom set; NULL: no memory or no atom left. A name keeps its atom while
  * anything remembers it (next_atom++ wrapped to 0, "failed", after 16384 registrations). win_lock held */
@@ -429,10 +435,11 @@ static tt_class *class_alloc(const WCHAR *name)
     tt_class **pp = &class_pool;
     while (*pp && wcscmp_ci((*pp)->name, name)) pp = &(*pp)->next;
     ATOM atom = *pp ? (*pp)->atom : 0;
+    for (const auto &p : pinned_sys_classes) if (!atom && !wcscmp_ci((const WCHAR *)p.name, name)) atom = p.atom;
     for (tt_class *c = classes; c && !atom; c = c->next) if (!wcscmp_ci(c->name, name)) atom = c->atom;   /* another module's */
     if (!*pp) pp = &class_pool;
-    for (int tries = 0; !atom && tries < 0x4000; tries++) {
-        class_atom_last = class_atom_last == 0xFFFF ? 0xC000 : (ATOM)(class_atom_last + 1);
+    for (int tries = 0; !atom && tries < 0x3FE4; tries++) {
+        class_atom_last = class_atom_last == 0xFFFF ? 0xC01D : (ATOM)(class_atom_last + 1);
         atom = class_atom_last;
         for (tt_class *list : { classes, class_pool }) for (tt_class *c = list; c; c = c->next) if (c->atom == atom) { atom = 0; break; }
     }
@@ -443,6 +450,23 @@ static tt_class *class_alloc(const WCHAR *name)
     memcpy(c->name, name, sizeof c->name);
     c->atom = atom; c->serial = ++class_serial;
     return c;
+}
+extern "C" BOOL tt_user32_class_atom_name(ATOM atom, WCHAR *buf, size_t cap, size_t *len_out)
+{
+    if (!atom || !buf || !cap) return FALSE;
+    pthread_mutex_lock(&win_lock);
+    for (tt_class *c = classes; c; c = c->next) {
+        if (c->atom == atom) {
+            size_t n = 0;
+            while (n + 1 < cap && n < 255 && c->name[n]) { buf[n] = c->name[n]; n++; }
+            buf[n] = 0;
+            if (len_out) *len_out = n;
+            pthread_mutex_unlock(&win_lock);
+            return TRUE;
+        }
+    }
+    pthread_mutex_unlock(&win_lock);
+    return FALSE;
 }
 #define MAX_CLASS_EXTRA 0x100000   /* bytes of cbClsExtra/cbWndExtra: more is a garbage value */
 /* dual: a system class, both kinds (set before the class can be found: review 99 L5, a window made by
@@ -937,8 +961,9 @@ bool tt_user32::sync_backend(tt_window *w)
 
 /* ------------------------------------------------------------------ CreateWindow */
 
-void tt_user32::send_size_move(tt_window *w)
+extern "C" void tt_user32_send_windowposchanged(tt_window *w, UINT flags)
 {
+    using namespace tt_user32;
     w->frame_dirty = false;
     tt_dcomp_window_changed();
     LONG cw = w->client.right - w->client.left, ch = w->client.bottom - w->client.top;
@@ -949,20 +974,16 @@ void tt_user32::send_size_move(tt_window *w)
                    w->hwnd, (long)w->rect.left, (long)w->rect.top, (long)w->rect.right, (long)w->rect.bottom,
                    (long)cw, (long)ch, (unsigned)w->style, (int)w->minimized, (int)w->maximized);
     }
-    WINDOWPOS wp = { w->hwnd, NULL, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top, 0 };
-    WPARAM sz_wp = w->minimized ? 1 : w->maximized ? 2 : 0;
-    LPARAM sz_lp = w->minimized ? 0 : (LPARAM)((ch << 16) | (cw & 0xFFFF));
-    LPARAM mv_lp = (LPARAM)(((w->rect.top + w->client.top) << 16) | ((w->rect.left + w->client.left) & 0xFFFF));
-    if (!w->thread || w->thread == tt_ensure_thread()) {
+    WINDOWPOS wp = { w->hwnd, NULL, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top, flags };
+    if (!w->thread || w->thread == tt_ensure_thread())
         call_wndproc(w, WM_WINDOWPOSCHANGED, 0, (LPARAM)&wp);
-        /* a minimized window's client area is empty on Windows: SIZE_MINIMIZED carries 0x0 */
-        call_wndproc(w, WM_SIZE, sz_wp, sz_lp);
-        call_wndproc(w, WM_MOVE, 0, mv_lp);
-    } else {
+    else
         send_message(w->hwnd, WM_WINDOWPOSCHANGED, 0, (LPARAM)&wp);
-        send_message(w->hwnd, WM_SIZE, sz_wp, sz_lp);
-        send_message(w->hwnd, WM_MOVE, 0, mv_lp);
-    }
+}
+
+void tt_user32::send_size_move(tt_window *w)
+{
+    tt_user32_send_windowposchanged(w, 0);
 }
 
 

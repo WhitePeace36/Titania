@@ -264,6 +264,9 @@ static int insert(listbox *b, int at, LPARAM lp, bool sorted)
     }
     update_scroll(b);
     redraw(b);
+    HWND hw = b->hwnd;
+    U32(void (WINAPI *)(DWORD, HWND, LONG, LONG), NotifyWinEvent);
+    if (NotifyWinEvent_) NotifyWinEvent_(0x8000 /* EVENT_OBJECT_CREATE */, hw, -4 /* OBJID_CLIENT */, at + 1);
     return at;
 }
 static void select_only(listbox *b, int i)
@@ -406,6 +409,11 @@ static LRESULT listbox_msg(listbox *b, UINT m, WPARAM wp, LPARAM lp)
         if (b->anchor >= (int)b->items.size()) b->anchor = (int)b->items.size() - 1;
         delete_notify_item(hw, par, id, od, idx, data);
         if (!lb_alive(hw, b)) return LB_ERR;
+        U32(void (WINAPI *)(DWORD, HWND, LONG, LONG), NotifyWinEvent);
+        if (NotifyWinEvent_) {
+            NotifyWinEvent_(0x8001 /* EVENT_OBJECT_DESTROY */, hw, -4 /* OBJID_CLIENT */, idx + 1);
+            if (!lb_alive(hw, b)) return LB_ERR;
+        }
         if (b->items.empty()) {
             send(hw, 0x0184 /* LB_RESETCONTENT */, 0, 0);
             if (!lb_alive(hw, b)) return LB_ERR;

@@ -70,8 +70,9 @@ __thread long lock_tag;   /* its address identifies the thread holding a Graphic
 GpMatrix device_matrix(const GpGraphics *g)
 {
     GpMatrix page;
-    REAL sx = (g->st.page_unit == UnitDisplay || g->st.page_unit == UnitPixel ? 1 : unit_px(g->st.page_unit, g->dpix)) * g->st.page_scale;
-    REAL sy = (g->st.page_unit == UnitDisplay || g->st.page_unit == UnitPixel ? 1 : unit_px(g->st.page_unit, g->dpiy)) * g->st.page_scale;
+    REAL ps = g->st.page_unit == UnitDisplay ? 1.0f : g->st.page_scale;
+    REAL sx = (g->st.page_unit == UnitDisplay || g->st.page_unit == UnitPixel ? 1 : unit_px(g->st.page_unit, g->dpix)) * ps;
+    REAL sy = (g->st.page_unit == UnitDisplay || g->st.page_unit == UnitPixel ? 1 : unit_px(g->st.page_unit, g->dpiy)) * ps;
     page.m[0] = sx; page.m[3] = sy;
     return mul(is_identity(g->st.base) ? g->st.world : mul(g->st.world, g->st.base), page);
 }
@@ -2090,10 +2091,11 @@ GpStatus draw_rect(GpGraphics *g, GpImage *img, REAL x, REAL y, REAL w, REAL h, 
 /* an image's size in the Graphics' page units: its physical size (DrawImage at a point honours the DPI) */
 void natural_size(GpGraphics *g, GpBitmap *b, REAL sw, REAL sh, REAL *w, REAL *h)
 {
+    REAL ps = g->st.page_unit == UnitDisplay ? 1.0f : g->st.page_scale;
     REAL ux = g->st.page_unit == UnitDisplay || g->st.page_unit == UnitPixel ? 1 : unit_px(g->st.page_unit, g->dpix);
     REAL uy = g->st.page_unit == UnitDisplay || g->st.page_unit == UnitPixel ? 1 : unit_px(g->st.page_unit, g->dpiy);
-    *w = sw * g->dpix / b->dpix / ux / g->st.page_scale;
-    *h = sh * g->dpiy / b->dpiy / uy / g->st.page_scale;
+    *w = sw * g->dpix / b->dpix / ux / ps;
+    *h = sh * g->dpiy / b->dpiy / uy / ps;
 }
 }
 /* ---------------------------------------------------------------- texture brushes
@@ -2404,9 +2406,10 @@ REAL font_px(const GpGraphics *g, const GpFont *f, REAL *scale)
     GpMatrix dm = device_matrix(g);
     REAL sy = sqrtf(dm.m[2] * dm.m[2] + dm.m[3] * dm.m[3]);
     *scale = sy > 0 ? sy : 1;
-    if (f->unit == UnitWorld) return f->size * *scale;
+    if (f->unit == UnitWorld || f->unit == UnitPixel) return f->size * *scale;
     REAL page = sqrtf(g->st.world.m[2] * g->st.world.m[2] + g->st.world.m[3] * g->st.world.m[3]);
-    return f->size * unit_px(f->unit, g->dpiy) * (page > 0 ? page : 1);
+    REAL dpi = (g->st.page_unit == UnitDisplay || g->st.page_unit == UnitPixel) ? g->dpix : g->dpiy;
+    return f->size * unit_px(f->unit, dpi) * (page > 0 ? page : 1);
 }
 REAL font_px_dc(HDC dc, const GpFont *f)
 {
@@ -2444,7 +2447,7 @@ bool layout_text(HDC dc, const WCHAR *s, INT n, REAL lx, REAL ly, REAL lw, REAL 
     f.GetTextMetricsW(dc, &tm);
     REAL tw = (REAL)(rc.right - rc.left), th = (REAL)(rc.bottom - rc.top);
     out->lines = tm.tmHeight > 0 ? (INT)((th + tm.tmHeight - 1) / tm.tmHeight) : 1;
-    out->w = tw + 2 * pad; out->h = th;
+    out->w = tw + 2 * pad; out->h = th + pad;
     REAL bw = lw > 0 ? lw : out->w;
     INT align = fmt ? fmt->align : 0, lalign = fmt ? fmt->line_align : 0;
     out->x = lw > 0 || align == 0 ? lx : align == 1 ? lx - out->w / 2 : lx - out->w;
@@ -2624,7 +2627,7 @@ static WINAPI GpStatus tt_GdipMeasureString(GpGraphics *g, const WCHAR *s, INT n
     GpMatrix dm = device_matrix(g);
     if (dm.m[1] != 0 || dm.m[2] != 0) return NotImplemented;
     REAL scale, em = font_px(g, font, &scale);
-    REAL sx = fabsf(dm.m[0]) > 0 ? fabsf(dm.m[0]) : 1, sy = fabsf(dm.m[3]) > 0 ? fabsf(dm.m[3]) : 1;
+    REAL sy = fabsf(dm.m[3]) > 0 ? fabsf(dm.m[3]) : 1;
     const Gdi &f = gdi();
     HDC dc = f.CreateCompatibleDC(nullptr);
     if (!dc) return OutOfMemory;
@@ -2632,12 +2635,12 @@ static WINAPI GpStatus tt_GdipMeasureString(GpGraphics *g, const WCHAR *s, INT n
     HANDLE oldf = f.SelectObject(dc, hf);
     TextLayout tl = { 0, 0, 0, 0, 0 };
     UINT dtf;
-    if (n) layout_text(dc, s, n, rect->X * sx, rect->Y * sy, rect->Width * sx, rect->Height * sy, em, fmt, &dtf, &tl);
-    else { tl.x = rect->X * sx; tl.y = rect->Y * sy; }
+    if (n) layout_text(dc, s, n, rect->X * sy, rect->Y * sy, rect->Width * sy, rect->Height * sy, em, fmt, &dtf, &tl);
+    else { tl.x = rect->X * sy; tl.y = rect->Y * sy; }
     f.SelectObject(dc, oldf);
     if (hf) f.DeleteObject(hf);
     f.DeleteDC(dc);
-    *bounds = GpRectF{ tl.x / sx, tl.y / sy, tl.w / sx, tl.h / sy };
+    *bounds = GpRectF{ tl.x / sy, tl.y / sy, tl.w / sy, tl.h / sy };
     if (rect->Height > 0 && bounds->Height > rect->Height) bounds->Height = rect->Height;
     if (fitted) *fitted = n;
     if (lines) *lines = n ? tl.lines : 0;

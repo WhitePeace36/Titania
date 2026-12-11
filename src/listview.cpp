@@ -1770,7 +1770,48 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x102B: {                                                                             /* LVM_SETITEMSTATE (-1: all) */
         const LVITEMW_ *li = (const LVITEMW_ *)lp;
         if (!li) return FALSE;
-        if ((int)wp == -1) { for (int k = 0; k < count(v); k++) { set_state(v, k, li->state, li->stateMask); if (v->dead) return TRUE; } return TRUE; }
+        if ((int)wp == -1) {
+            if (owner_data(v)) {
+                UINT mask = li->stateMask, st = li->state & mask;
+                if ((mask & LVIS_FOCUSED) && (st & LVIS_FOCUSED)) return FALSE;
+                int n = count(v);
+                if (mask & LVIS_SELECTED) {
+                    if (st & LVIS_SELECTED) {
+                        for (int k = 0; k < n; k++) state_ref(v, k) |= LVIS_SELECTED;
+                        NMLISTVIEW_ nm = {};
+                        nm.iItem = -1; nm.uNewState = LVIS_SELECTED; nm.uOldState = 0; nm.uChanged = LVIF_STATE;
+                        lv_notify(v, &nm.hdr, LVN_ITEMCHANGED);
+                        if (v->dead) return TRUE;
+                    } else {
+                        od_deselect_all(v);
+                        if (v->dead) return TRUE;
+                    }
+                }
+                if (mask & LVIS_FOCUSED) {
+                    if (v->focus >= 0 && v->focus < n) {
+                        state_ref(v, v->focus) &= ~LVIS_FOCUSED;
+                        v->focus = -1;
+                        NMLISTVIEW_ nm = {};
+                        nm.iItem = -1; nm.uNewState = 0; nm.uOldState = LVIS_FOCUSED; nm.uChanged = LVIF_STATE;
+                        lv_notify(v, &nm.hdr, LVN_ITEMCHANGED);
+                        if (v->dead) return TRUE;
+                    }
+                }
+                UINT other_mask = mask & ~(UINT)(LVIS_SELECTED | LVIS_FOCUSED);
+                if (other_mask) {
+                    UINT other_st = st & other_mask;
+                    for (int k = 0; k < n; k++) state_ref(v, k) = (state_ref(v, k) & ~other_mask) | other_st;
+                    NMLISTVIEW_ nm = {};
+                    nm.iItem = -1; nm.uNewState = other_st; nm.uOldState = other_st ? 0 : other_mask; nm.uChanged = LVIF_STATE;
+                    lv_notify(v, &nm.hdr, LVN_ITEMCHANGED);
+                    if (v->dead) return TRUE;
+                }
+                redraw(v);
+                return TRUE;
+            }
+            for (int k = 0; k < count(v); k++) { set_state(v, k, li->state, li->stateMask); if (v->dead) return TRUE; }
+            return TRUE;
+        }
         if (!valid(v, (int)wp)) return FALSE;
         set_state(v, (int)wp, li->state, li->stateMask);
         return TRUE;

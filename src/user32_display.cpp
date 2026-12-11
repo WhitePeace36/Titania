@@ -844,9 +844,9 @@ int tt_user32::proc_dpi_aware(void) { return __atomic_load_n(&proc_dpi_api, __AT
 uint32_t tt_user32::current_dpi_ctx(void) { return thread_dpi_ctx ? thread_dpi_ctx : process_dpi_ctx(); }
 /* the program's own choice: from here on geometry and DPI values follow it (system aware contexts
  * carry the output's DPI) */
-static BOOL set_process_dpi_ctx(uint32_t c)
+static BOOL set_process_dpi_ctx_impl(uint32_t c, bool allow_proc_flag)
 {
-    if (!dpi_ctx_valid(c, real_system_dpi()) || (c & DPI_CTX_PROCESS_FLAG)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!dpi_ctx_valid(c, real_system_dpi()) || (!allow_proc_flag && (c & DPI_CTX_PROCESS_FLAG))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     dpi_init();
     uint32_t z = 0;
     if (!__atomic_compare_exchange_n(&proc_dpi_ctx, &z, c, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
@@ -855,6 +855,8 @@ static BOOL set_process_dpi_ctx(uint32_t c)
     if (c & 0xf) __atomic_store_n(&proc_dpi_api, true, __ATOMIC_RELEASE);
     return TRUE;
 }
+static BOOL set_process_dpi_ctx(uint32_t c) { return set_process_dpi_ctx_impl(c, false); }
+extern "C" BOOL tt_user32_set_process_dpi_ctx_nt(uint32_t c) { return set_process_dpi_ctx_impl(c, true); }
 /* the pseudo handle DPI_AWARENESS_CONTEXT_SYSTEM_AWARE as the process sets it: the output's DPI */
 static uint32_t dpi_ctx_value_for_process(HANDLE h) { return (intptr_t)h == -2 ? ctx_system_at(real_system_dpi()) : dpi_ctx_value(h); }
 /* the DPI a context sees: 96 unaware, the system DPI system aware, 0 per monitor (no fixed DPI) */

@@ -2,6 +2,7 @@
 #include "user32_internal.h"
 
 void tt_wl_sync_gl_children(struct tt_wl_window *ww);
+extern "C" void tt_user32_send_windowposchanged(tt_window *w, UINT flags);
 static struct tt_wl_window *gl_ancestor_wl(tt_window *w)
 {
     for (int d = 0; w && !w->wl && w->parent && d < 64; d++) w = tt_window_get(w->parent);
@@ -256,25 +257,41 @@ WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx,
     if (!(flags & SWP_NOMOVE)) { int ww = w->rect.right - w->rect.left, hh = w->rect.bottom - w->rect.top; w->rect = (RECT){ x, y, x + ww, y + hh }; }
     if (!(flags & SWP_NOSIZE)) { w->rect.right = w->rect.left + (cx < 0 ? 0 : cx); w->rect.bottom = w->rect.top + (cy < 0 ? 0 : cy); }
     if (!(flags & SWP_NOMOVE)) __atomic_store_n(&w->inherited_mon1, 0, __ATOMIC_RELEASE);
+    bool resized = old.right - old.left != w->rect.right - w->rect.left || old.bottom - old.top != w->rect.bottom - w->rect.top;
     RECT old_client = w->client;
     bool old_custom = w->custom_frame;
-    WINDOWPOS ncp_wp = { h, wp.hwndInsertAfter, w->rect.left, w->rect.top,
-                         w->rect.right - w->rect.left, w->rect.bottom - w->rect.top, flags };
-    update_client(w, true, true, &old, &old_client, &ncp_wp);
+    if (resized || (flags & SWP_FRAMECHANGED) || w->frame_dirty) {
+        WINDOWPOS ncp_wp = { h, wp.hwndInsertAfter, w->rect.left, w->rect.top,
+                             w->rect.right - w->rect.left, w->rect.bottom - w->rect.top, flags };
+        update_client(w, true, true, &old, &old_client, &ncp_wp);
+    }
     bool custom_changed = w->custom_frame != old_custom;
     bool frame_changed = (flags & SWP_FRAMECHANGED) != 0 || w->frame_dirty || custom_changed;
     w->frame_dirty = false;
     bool changed = memcmp(&old, &w->rect, sizeof old) != 0 || frame_changed || memcmp(&old_client, &w->client, sizeof old_client) != 0;
-    bool resized = old.right - old.left != w->rect.right - w->rect.left || old.bottom - old.top != w->rect.bottom - w->rect.top;
     bool show_size = false;
     if (flags & SWP_SHOWWINDOW) show_window(h, (flags & SWP_NOACTIVATE) ? 8 /* SW_SHOWNA */ : SW_SHOWNORMAL, true, &show_size);
     else if (flags & SWP_HIDEWINDOW) show_window(h, SW_HIDE, true, nullptr);
     if (show_size || w->frame_dirty || memcmp(&old_client, &w->client, sizeof old_client) != 0) changed = true;
-    if (changed) {
-        if (w->visible) sync_backend(w);
-        else if (w->wl && custom_changed) tt_wl_set_decorated(w->wl, tt_window_wants_ssd(w));
-        if (struct tt_wl_window *aww = gl_ancestor_wl(w)) tt_wl_sync_gl_children(aww);
-        send_size_move(w);
+    bool child_activate = tt_is_child(w) && !(flags & SWP_NOACTIVATE);
+    if (child_activate) {
+        send_notify(h, 0x0022 /* WM_CHILDACTIVATE */, 0, 0);
+        if (!tt_window_get(h)) return TRUE;
+    }
+    bool moved = old.left != w->rect.left || old.top != w->rect.top;
+    if (changed || child_activate) {
+        if (changed) {
+            if (w->visible) sync_backend(w);
+            else if (w->wl && custom_changed) tt_wl_set_decorated(w->wl, tt_window_wants_ssd(w));
+            if (struct tt_wl_window *aww = gl_ancestor_wl(w)) tt_wl_sync_gl_children(aww);
+        }
+        bool client_resized = (old_client.right - old_client.left != w->client.right - w->client.left) ||
+                              (old_client.bottom - old_client.top != w->client.bottom - w->client.top);
+        UINT wp_flags = flags;
+        if (!moved) wp_flags |= SWP_NOMOVE; else wp_flags &= ~(UINT)SWP_NOMOVE;
+        if (!resized && !client_resized && !show_size) wp_flags |= SWP_NOSIZE; else wp_flags &= ~(UINT)SWP_NOSIZE;
+        tt_user32_send_windowposchanged(w, wp_flags);
+        if (w->destroyed) return TRUE;
     }
     if (!w->maximized && !w->minimized && !w->fullscreen &&
         (!(flags & SWP_NOSIZE) || (!w->cfg_maximized && !(flags & SWP_NOMOVE)))) {
@@ -282,7 +299,6 @@ WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx,
         w->has_normal_rect = true;
     }
     if (memcmp(&old, &w->rect, sizeof old)) window_event(EVENT_OBJECT_LOCATIONCHANGE_, w);
-    bool moved = old.left != w->rect.left || old.top != w->rect.top;
     if (changed && (tt_is_child(w)) && w->visible && !(flags & SWP_NOREDRAW)) {
         redraw_parent_area(w, old);                                    /* its old place */
         if (moved || resized) redraw_tree(w);                          /* no bits are copied: it paints at the new place */

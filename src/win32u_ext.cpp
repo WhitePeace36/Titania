@@ -19,6 +19,9 @@
 #include <vector>
 
 extern "C" WINAPI BOOL tt_NtUserCallMsgFilter(void *msg, int code);
+extern "C" BOOL tt_user32_class_atom_name(ATOM atom, WCHAR *buf, size_t cap, size_t *len_out);
+extern "C" BOOL tt_user32_set_process_dpi_ctx_nt(uint32_t c);
+extern int tt_user_atom_lookup(UINT atom, WCHAR *buf, int n);
 namespace tt_user32 { tt_class *find_class_of(const void *name, HINSTANCE inst, bool unicode, tt_class *copy); extern uint32_t hook_mask; }
 
 namespace {
@@ -2433,19 +2436,52 @@ static WINAPI HANDLE tt_NtUserFindExistingCursorIcon(UNICODE_STRING *module, UNI
 
 static WINAPI ULONG tt_NtUserGetAtomName(WORD atom, UNICODE_STRING *name)
 {
+    static const char16_t *const pinned_user_atoms[] = {
+        u"USER32", u"ObjectLink", u"OwnerLink", u"Native", u"Binary",
+        u"FileName", u"FileNameW", u"NetworkName", u"DataObject",
+        u"Embedded Object", u"Embed Source", u"Custom Link Source", u"Link Source",
+        u"Object Descriptor", u"Link Source Descriptor", u"OleDraw", u"PBrush",
+        u"MSDraw", u"Ole Private Data", u"Screen Picture",
+        u"OleClipboardPersistOnFlush", u"MoreOlePrivateData",
+        u"Button", u"Edit", u"Static", u"ListBox", u"ScrollBar", u"ComboBox",
+    };
     UNICODE_STRING u{};
     if (!name || !w32_read_val(name, &u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (u.MaximumLength < sizeof(WCHAR)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (!atom) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     WCHAR tmp[256];
-    W32_FN(UINT, "kernel32", GlobalGetAtomNameW, WORD, WCHAR *, INT);
-    UINT n = fn ? fn(atom, tmp, 256) : 0;
-    if (!n) {
-        W32_FN2(UINT, "kernel32", GetAtomNameW, WORD, WCHAR *, INT);
-        n = p_GetAtomNameW ? p_GetAtomNameW(atom, tmp, 256) : 0;
+    size_t n = 0;
+    bool found = false;
+    if (atom < 0xC000u) {
+        char dec[16];
+        int dn = snprintf(dec, sizeof(dec), "#%u", (unsigned)atom);
+        for (int i = 0; i < dn; i++) tmp[i] = (WCHAR)(unsigned char)dec[i];
+        tmp[dn] = 0;
+        n = (size_t)dn;
+        found = true;
+    } else {
+        int ua = tt_user_atom_lookup(atom, tmp, 256);
+        if (ua > 0) {
+            n = (size_t)ua;
+            found = true;
+        } else if (atom >= 0xC001u && atom <= 0xC01Cu) {
+            const char16_t *p = pinned_user_atoms[atom - 0xC001u];
+            while (p[n] && n < 255) { tmp[n] = (WCHAR)p[n]; n++; }
+            tmp[n] = 0;
+            found = true;
+        } else {
+            if (tt_user32_class_atom_name(atom, tmp, 256, &n) && n > 0) found = true;
+        }
     }
-    if (!n) return 0;
-    size_t copied = 0;
-    if (!w32_write_us_n(name, tmp, n, &copied)) return 0;
+    if (!found) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    size_t max_chars = u.MaximumLength / sizeof(WCHAR);
+    if (!u.Buffer || !w32_probe_w(u.Buffer, u.MaximumLength)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
+    size_t copied = (n < max_chars) ? n : (max_chars - 1);
+    if (copied) memcpy(u.Buffer, tmp, copied * sizeof(WCHAR));
+    u.Buffer[copied] = 0;
     return (ULONG)copied;
 }
 
@@ -2676,8 +2712,7 @@ static WINAPI ULONG tt_NtUserGetProcessDpiAwarenessContext(HANDLE process)
 {
     W32_FN(HANDLE, "user32", GetDpiAwarenessContextForProcess, HANDLE);
     if (!fn) return 0;
-    ULONG ctx = (ULONG)(uintptr_t)fn(process);
-    return ctx ? (ctx & ~0x80000000u) : 0;
+    return (ULONG)(uintptr_t)fn(process);
 }
 
 static WINAPI HANDLE tt_NtUserGetProp(HWND hwnd, const WCHAR *str)
@@ -3377,8 +3412,7 @@ static WINAPI BOOL tt_NtUserSetProcessDpiAwarenessContext(ULONG awareness, ULONG
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    W32_FN(BOOL, "user32", SetProcessDpiAwarenessContext, HANDLE);
-    return fn ? fn((HANDLE)(uintptr_t)awareness) : FALSE;
+    return tt_user32_set_process_dpi_ctx_nt(awareness);
 }
 
 static WINAPI BOOL tt_NtUserSetProp(HWND hwnd, const WCHAR *str, HANDLE handle)
