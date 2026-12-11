@@ -1604,7 +1604,7 @@ struct NodeListEnum final : IEnumVARIANT_ {
     NodeList *owner = nullptr;
     IUnknown *outer = nullptr;   /* non-null when cached for QI(IID_IEnumVARIANT); null for _newEnum */
     LONG idx = 0;
-    NodeListEnum(NodeList *o, IUnknown *out_unk);
+    NodeListEnum(NodeList *o, IUnknown *out_unk, bool adopt_owner = false);
     ~NodeListEnum();
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -1653,6 +1653,15 @@ struct NodeList final : IXMLDOMSelection {
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
+    bool try_addref()
+    {
+        LONG r = __atomic_load_n(&refs, __ATOMIC_ACQUIRE);
+        while (r > 0) {
+            if (__atomic_compare_exchange_n(&refs, &r, r + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return true;
+        }
+        return false;
+    }
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override { if (n) *n = 0; return S_OK; }
     HRESULT WINAPI GetTypeInfo(UINT, LCID, ITypeInfo **t) override { if (t) *t = NULL; return E_NOTIMPL; }
@@ -1735,9 +1744,9 @@ struct NodeList final : IXMLDOMSelection {
     HRESULT WINAPI getProperty(BSTR, VARIANT *v) override { if (v) tt_VariantInit(v); return E_NOTIMPL; }
     HRESULT WINAPI setProperty(BSTR, VARIANT) override { return E_NOTIMPL; }
 };
-NodeListEnum::NodeListEnum(NodeList *o, IUnknown *out_unk) : owner(o), outer(out_unk)
+NodeListEnum::NodeListEnum(NodeList *o, IUnknown *out_unk, bool adopt_owner) : owner(o), outer(out_unk)
 {
-    if (owner && !outer) owner->AddRef();
+    if (owner && !outer && !adopt_owner) owner->AddRef();
 }
 NodeListEnum::~NodeListEnum()
 {
@@ -1752,7 +1761,7 @@ HRESULT WINAPI NodeListEnum::QueryInterface(const GUID &iid, void **out)
     GUID g{}; memcpy(&g, piid, sizeof(GUID));
     if (same(g, IID_IEnumVARIANT_)) { AddRef(); *out = static_cast<IEnumVARIANT_ *>(this); return S_OK; }
     IUnknown *u = nullptr;
-    { LOCK; u = outer; if (u) u->AddRef(); }
+    { LOCK; if (outer && owner && owner->try_addref()) u = outer; }
     if (u) { HRESULT hr = u->QueryInterface(g, out); u->Release(); return hr; }
     if (same(g, IID_IUnknown_)) { AddRef(); *out = static_cast<IUnknown *>(this); return S_OK; }
     return E_NOINTERFACE;
@@ -1774,6 +1783,7 @@ HRESULT WINAPI NodeListEnum::Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetche
         rgVar[got].pdispVal = n;
         got++;
     }
+    for (ULONG i = got; i < celt; i++) tt_VariantInit(&rgVar[i]);
     if (pCeltFetched) *pCeltFetched = got;
     return got == celt ? S_OK : S_FALSE;
 }
@@ -1789,11 +1799,17 @@ HRESULT WINAPI NodeListEnum::Clone(IEnumVARIANT_ **ppEnum)
 {
     if (!ppEnum || !tt_mem_writable(ppEnum, sizeof(void *))) return E_POINTER;
     *ppEnum = NULL;
-    LOCK;
-    if (!owner) return (HRESULT)0x8000FFFF;
-    auto *c = new (std::nothrow) NodeListEnum(owner, nullptr);
-    if (!c) return E_OUTOFMEMORY;
-    c->idx = idx;
+    NodeList *o = nullptr;
+    LONG cur_idx = 0;
+    {
+        LOCK;
+        if (!owner || !owner->try_addref()) return (HRESULT)0x8000FFFF;
+        o = owner;
+        cur_idx = idx;
+    }
+    auto *c = new (std::nothrow) NodeListEnum(o, nullptr, true);
+    if (!c) { o->Release(); return E_OUTOFMEMORY; }
+    c->idx = cur_idx;
     *ppEnum = c;
     return S_OK;
 }

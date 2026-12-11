@@ -9194,16 +9194,7 @@ struct ScriptProcStore {
         for (auto &f : found) {
             bool updated = false;
             for (auto &ex : procs) {
-                if (ex.name.size() == f.name.size()) {
-                    bool eq = true;
-                    for (size_t k = 0; k < ex.name.size(); k++) {
-                        char16_t a = ex.name[k], b = f.name[k];
-                        if (a >= 'A' && a <= 'Z') a += 32;
-                        if (b >= 'A' && b <= 'Z') b += 32;
-                        if (a != b) { eq = false; break; }
-                    }
-                    if (eq) { ex = std::move(f); updated = true; break; }
-                }
+                if (ascii_ieq(ex.name, f.name)) { ex = std::move(f); updated = true; break; }
             }
             if (!updated) procs.push_back(std::move(f));
         }
@@ -9273,37 +9264,32 @@ public:
     {
         if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
         *pp = nullptr;
-        constexpr HRESULT CTL_E_SUBSCRIPT_ = (HRESULT)0x800A0009;
-        if (!store_) return CTL_E_SUBSCRIPT_;
-        VARTYPE vt = Index.vt;
+        if (!store_) return CTL_E_SUBSCRIPT_RANGE_;
+        VARIANT v;
+        if (FAILED(unwrap_byref_readonly(&Index, &v))) return E_INVALIDARG;
         bool is_name = false;
         std::u16string nm;
         LONG idx = 0;
-        if (vt == VT_BSTR) {
-            if (!safe_read_wstr(Index.bstrVal, &nm, false)) return E_INVALIDARG;
-            is_name = true;
-        } else if (vt == (VT_BSTR | VT_BYREF)) {
-            if (!Index.pbstrVal || !tt_mem_readable(Index.pbstrVal, sizeof(BSTR))) return E_INVALIDARG;
-            BSTR b = nullptr; memcpy(&b, Index.pbstrVal, sizeof(BSTR));
-            if (!safe_read_wstr(b, &nm, false)) return E_INVALIDARG;
+        if (v.vt == VT_BSTR) {
+            if (!safe_read_wstr(v.bstrVal, &nm, true)) return E_INVALIDARG;
             is_name = true;
         } else {
             double dv = 0.0;
             bool ok = false;
-            switch (vt) {
-            case VT_I4:   dv = (double)Index.lVal; ok = true; break;
-            case VT_I2:   dv = (double)Index.iVal; ok = true; break;
-            case VT_UI4:  dv = (double)Index.ulVal; ok = true; break;
-            case VT_UI2:  dv = (double)Index.uiVal; ok = true; break;
-            case VT_I1:   dv = (double)Index.cVal; ok = true; break;
-            case VT_UI1:  dv = (double)Index.bVal; ok = true; break;
-            case VT_INT:  dv = (double)Index.intVal; ok = true; break;
-            case VT_UINT: dv = (double)Index.uintVal; ok = true; break;
-            case VT_R4:   dv = (double)Index.fltVal; ok = true; break;
-            case VT_R8:   dv = Index.dblVal; ok = true; break;
+            switch (v.vt) {
+            case VT_I4:   dv = (double)v.lVal; ok = true; break;
+            case VT_I2:   dv = (double)v.iVal; ok = true; break;
+            case VT_UI4:  dv = (double)v.ulVal; ok = true; break;
+            case VT_UI2:  dv = (double)v.uiVal; ok = true; break;
+            case VT_I1:   dv = (double)v.cVal; ok = true; break;
+            case VT_UI1:  dv = (double)v.bVal; ok = true; break;
+            case VT_INT:  dv = (double)v.intVal; ok = true; break;
+            case VT_UINT: dv = (double)v.uintVal; ok = true; break;
+            case VT_R4:   dv = (double)v.fltVal; ok = true; break;
+            case VT_R8:   dv = v.dblVal; ok = true; break;
             default: break;
             }
-            if (!ok || !__builtin_isfinite(dv) || dv < 1.0 || dv > (double)INT32_MAX) return CTL_E_SUBSCRIPT_;
+            if (!ok || !__builtin_isfinite(dv) || dv < 1.0 || dv > (double)INT32_MAX) return CTL_E_SUBSCRIPT_RANGE_;
             idx = (LONG)dv;
         }
         ScriptProcInfo hit{};
@@ -9311,23 +9297,14 @@ public:
         pthread_mutex_lock(&store_->mu);
         if (is_name) {
             for (const auto &p : store_->procs) {
-                if (p.name.size() == nm.size()) {
-                    bool eq = true;
-                    for (size_t k = 0; k < nm.size(); k++) {
-                        char16_t a = p.name[k], b = nm[k];
-                        if (a >= 'A' && a <= 'Z') a += 32;
-                        if (b >= 'A' && b <= 'Z') b += 32;
-                        if (a != b) { eq = false; break; }
-                    }
-                    if (eq) { hit = p; found = true; break; }
-                }
+                if (ascii_ieq(p.name, nm)) { hit = p; found = true; break; }
             }
         } else if (idx >= 1 && (size_t)idx <= store_->procs.size()) {
             hit = store_->procs[(size_t)(idx - 1)];
             found = true;
         }
         pthread_mutex_unlock(&store_->mu);
-        if (!found) return CTL_E_SUBSCRIPT_;
+        if (!found) return CTL_E_SUBSCRIPT_RANGE_;
         auto *po = new (std::nothrow) ScriptProcedureObj(hit.name, hit.num_args, hit.has_ret);
         if (!po) return E_OUTOFMEMORY;
         *pp = po;
@@ -10595,6 +10572,7 @@ public:
         old_site = site_; site_ = site;
         language_ = std::move(canon);
         pthread_mutex_unlock(&mu_);
+        if (host_ && host_->global_procs) host_->global_procs->clear();
         for (auto &kv : old_items) if (kv.second) kv.second->drop();
         if (old_hp) old_hp->drop();
         if (old_he) old_he->drop();
