@@ -2948,3 +2948,2891 @@ p9.net.opt.tcp_linger	OK	0x1	0x0
 p9.net.opt.small_optlen	OK	0x0	0x0	wsa=0
 p9.net.opt.null_optval	OK	0xffffffff	0x271e	wsa=10014
 p9.net.opt.getsockopt_acceptconn	OK	0x1	0x0	
+p10.ldr.img.ok.load	OK	0x1	UNCHANGED	tag=0
+p10.ldr.img.ok.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.ok.imgres	OK	0x1	UNCHANGED	tag=2
+p10.ldr.img.ok.noresolve	OK	0x1	UNCHANGED	tag=0
+p10.ldr.img.dllmain_false.load	OK	0x0	0x45a	
+p10.ldr.img.dllmain_false.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.dllmain_false.imgres	OK	0x1	UNCHANGED	tag=2
+p10.ldr.img.dllmain_false.noresolve	OK	0x1	UNCHANGED	tag=0
+p10.ldr.img.dllmain_av.load	OK	0x0	0x45a	
+p10.ldr.img.dllmain_av.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.dllmain_av.imgres	OK	0x1	UNCHANGED	tag=2
+p10.ldr.img.dllmain_av.noresolve	OK	0x1	UNCHANGED	tag=0
+p10.ldr.img.imp_ok.load	OK	0x1	UNCHANGED	tag=0
+p10.ldr.img.imp_ok.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.imp_ok.imgres	OK	0x1	UNCHANGED	tag=2
+p10.ldr.img.imp_ok.noresolve	OK	0x1	UNCHANGED	tag=0
+p10.ldr.img.imp_nodll.load	OK	0x0	0x7e	
+p10.ldr.img.imp_nodll.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.imp_nodll.imgres	OK	0x1	UNCHANGED	tag=2
+p10.ldr.img.imp_nodll.noresolve	OK	0x1	UNCHANGED	tag=0
+p10.ldr.img.imp_nofn.load	OK	0x0	0x7f	
+p10.ldr.img.imp_nofn.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.imp_nofn.imgres	OK	0x1	UNCHANGED	tag=2
+p10.ldr.img.imp_nofn.noresolve	OK	0x1	UNCHANGED	tag=0
+p10.ldr.img.no_entry.load	OK	0x1	UNCHANGED	tag=0
+p10.ldr.img.no_entry.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.no_entry.imgres	OK	0x1	UNCHANGED	tag=2
+p10.ldr.img.no_entry.noresolve	OK	0x1	UNCHANGED	tag=0
+p10.ldr.img.not_dll.load	OK	0x1	UNCHANGED	tag=0
+p10.ldr.img.not_dll.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.not_dll.imgres	OK	0x1	UNCHANGED	tag=2
+p10.ldr.img.not_dll.noresolve	OK	0x1	UNCHANGED	tag=0
+p10.ldr.img.relocs_stripped.load	OK	0x1	UNCHANGED	tag=0
+p10.ldr.img.relocs_stripped.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.relocs_stripped.imgres	OK	0x1	UNCHANGED	tag=2
+p10.ldr.img.relocs_stripped.noresolve	OK	0x1	UNCHANGED	tag=0
+p10.ldr.img.checksum_bad.load	OK	0x1	UNCHANGED	tag=0
+p10.ldr.img.checksum_bad.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.checksum_bad.imgres	OK	0x1	UNCHANGED	tag=2
+p10.ldr.img.checksum_bad.noresolve	OK	0x1	UNCHANGED	tag=0
+p10.ldr.img.force_integrity.load	OK	0x0	0x241	
+p10.ldr.img.force_integrity.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.force_integrity.imgres	OK	0x1	UNCHANGED	tag=2
+p10.ldr.img.force_integrity.noresolve	OK	0x0	0x241	
+p10.ldr.img.dllchar_0.load	OK	0x1	UNCHANGED	tag=0
+p10.ldr.img.dllchar_0.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.dllchar_0.imgres	OK	0x1	UNCHANGED	tag=2
+p10.ldr.img.dllchar_0.noresolve	OK	0x1	UNCHANGED	tag=0
+p10.ldr.img.rva_count_0.load	OK	0x1	UNCHANGED	tag=0
+p10.ldr.img.rva_count_0.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.rva_count_0.imgres	OK	0x1	UNCHANGED	tag=2
+p10.ldr.img.rva_count_0.noresolve	OK	0x1	UNCHANGED	tag=0
+p10.ldr.img.subsys_native.load	OK	0x1	UNCHANGED	tag=0
+p10.ldr.img.subsys_native.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.subsys_native.imgres	OK	0x1	UNCHANGED	tag=2
+p10.ldr.img.subsys_native.noresolve	OK	0x1	UNCHANGED	tag=0
+p10.ldr.img.subsys_unknown.load	OK	0x1	UNCHANGED	tag=0
+p10.ldr.img.subsys_unknown.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.subsys_unknown.imgres	OK	0x1	UNCHANGED	tag=2
+p10.ldr.img.subsys_unknown.noresolve	OK	0x1	UNCHANGED	tag=0
+p10.ldr.img.subsysver_99.load	OK	0x0	0xc1	
+p10.ldr.img.subsysver_99.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.subsysver_99.imgres	OK	0x1	UNCHANGED	tag=2
+p10.ldr.img.subsysver_99.noresolve	OK	0x1	UNCHANGED	tag=0
+p10.ldr.img.bad_mz.load	OK	0x0	0xc1	
+p10.ldr.img.bad_mz.data	OK	0x0	0xc1	
+p10.ldr.img.bad_mz.imgres	OK	0x0	0xc1	
+p10.ldr.img.bad_mz.noresolve	OK	0x0	0xc1	
+p10.ldr.img.lfanew_oob.load	OK	0x0	0xc1	
+p10.ldr.img.lfanew_oob.data	OK	0x0	0xc1	
+p10.ldr.img.lfanew_oob.imgres	OK	0x0	0xc1	
+p10.ldr.img.lfanew_oob.noresolve	OK	0x0	0xc1	
+p10.ldr.img.sig_ne.load	OK	0x0	0xc1	
+p10.ldr.img.sig_ne.data	OK	0x0	0xc1	
+p10.ldr.img.sig_ne.imgres	OK	0x0	0xc1	
+p10.ldr.img.sig_ne.noresolve	OK	0x0	0xc1	
+p10.ldr.img.sig_le.load	OK	0x0	0xc1	
+p10.ldr.img.sig_le.data	OK	0x0	0xc1	
+p10.ldr.img.sig_le.imgres	OK	0x0	0xc1	
+p10.ldr.img.sig_le.noresolve	OK	0x0	0xc1	
+p10.ldr.img.sig_junk.load	OK	0x0	0xc1	
+p10.ldr.img.sig_junk.data	OK	0x0	0xc1	
+p10.ldr.img.sig_junk.imgres	OK	0x0	0xc1	
+p10.ldr.img.sig_junk.noresolve	OK	0x0	0xc1	
+p10.ldr.img.machine_other.load	OK	0x0	0xc1	
+p10.ldr.img.machine_other.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.machine_other.imgres	OK	0x0	0xc1	
+p10.ldr.img.machine_other.noresolve	OK	0x0	0xc1	
+p10.ldr.img.machine_arm64.load	OK	0x0	0xc1	
+p10.ldr.img.machine_arm64.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.machine_arm64.imgres	OK	0x1	UNCHANGED	tag=2
+p10.ldr.img.machine_arm64.noresolve	OK	0x0	0xc1	
+p10.ldr.img.machine_0.load	OK	0x0	0xc1	
+p10.ldr.img.machine_0.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.machine_0.imgres	OK	0x0	0xc1	
+p10.ldr.img.machine_0.noresolve	OK	0x0	0xc1	
+p10.ldr.img.magic_other.load	OK	0x0	0xc1	
+p10.ldr.img.magic_other.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.magic_other.imgres	OK	0x0	0xc1	
+p10.ldr.img.magic_other.noresolve	OK	0x0	0xc1	
+p10.ldr.img.opt_size_0.load	OK	0x0	0xc1	
+p10.ldr.img.opt_size_0.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.opt_size_0.imgres	OK	0x0	0xc1	
+p10.ldr.img.opt_size_0.noresolve	OK	0x0	0xc1	
+p10.ldr.img.sections_0.load	OK	0x0	0xc1	
+p10.ldr.img.sections_0.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.sections_0.imgres	OK	0x0	0xc1	
+p10.ldr.img.sections_0.noresolve	OK	0x0	0xc1	
+p10.ldr.img.salign_odd.load	OK	0x0	0xc1	
+p10.ldr.img.salign_odd.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.salign_odd.imgres	OK	0x0	0xc1	
+p10.ldr.img.salign_odd.noresolve	OK	0x0	0xc1	
+p10.ldr.img.falign_0.load	OK	0x0	0xc1	
+p10.ldr.img.falign_0.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.falign_0.imgres	OK	0x0	0xc1	
+p10.ldr.img.falign_0.noresolve	OK	0x0	0xc1	
+p10.ldr.img.falign_odd.load	OK	0x0	0xc1	
+p10.ldr.img.falign_odd.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.falign_odd.imgres	OK	0x0	0xc1	
+p10.ldr.img.falign_odd.noresolve	OK	0x0	0xc1	
+p10.ldr.img.soi_0.load	OK	0x0	0xc1	
+p10.ldr.img.soi_0.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.soi_0.imgres	OK	0x0	0xc1	
+p10.ldr.img.soi_0.noresolve	OK	0x0	0xc1	
+p10.ldr.img.soi_short.load	OK	0x0	0xc1	
+p10.ldr.img.soi_short.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.soi_short.imgres	OK	0x0	0xc1	
+p10.ldr.img.soi_short.noresolve	OK	0x0	0xc1	
+p10.ldr.img.soh_big.load	OK	0x0	0xc1	
+p10.ldr.img.soh_big.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.soh_big.imgres	OK	0x0	0xc1	
+p10.ldr.img.soh_big.noresolve	OK	0x0	0xc1	
+p10.ldr.img.sect_va_gap.load	OK	0x0	0xc1	
+p10.ldr.img.sect_va_gap.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.sect_va_gap.imgres	OK	0x0	0xc1	
+p10.ldr.img.sect_va_gap.noresolve	OK	0x0	0xc1	
+p10.ldr.img.raw_oob.load	OK	0x0	0xc1	
+p10.ldr.img.raw_oob.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.raw_oob.imgres	OK	0x0	0xc1	
+p10.ldr.img.raw_oob.noresolve	OK	0x0	0xc1	
+p10.ldr.img.len_0.load	OK	0x0	0xc1	
+p10.ldr.img.len_0.data	OK	0x0	0x3ee	
+p10.ldr.img.len_0.imgres	OK	0x0	0xc1	
+p10.ldr.img.len_0.noresolve	OK	0x0	0xc1	
+p10.ldr.img.len_2.load	OK	0x0	0xc1	
+p10.ldr.img.len_2.data	OK	0x0	0xc1	
+p10.ldr.img.len_2.imgres	OK	0x0	0xc1	
+p10.ldr.img.len_2.noresolve	OK	0x0	0xc1	
+p10.ldr.img.len_64.load	OK	0x0	0xc1	
+p10.ldr.img.len_64.data	OK	0x0	0xc1	
+p10.ldr.img.len_64.imgres	OK	0x0	0xc1	
+p10.ldr.img.len_64.noresolve	OK	0x0	0xc1	
+p10.ldr.img.len_headers.load	OK	0x0	0xc1	
+p10.ldr.img.len_headers.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.len_headers.imgres	OK	0x0	0xc1	
+p10.ldr.img.len_headers.noresolve	OK	0x0	0xc1	
+p10.ldr.img.len_half_sect.load	OK	0x0	0xc1	
+p10.ldr.img.len_half_sect.data	OK	0x1	UNCHANGED	tag=1
+p10.ldr.img.len_half_sect.imgres	OK	0x0	0xc1	
+p10.ldr.img.len_half_sect.noresolve	OK	0x0	0xc1	
+p10.ldr.load.full_path	OK	0x1	UNCHANGED	
+p10.ldr.load.upper_same_module	OK	0x1	UNCHANGED	
+p10.ldr.load.nt_prefix	OK	0x1	UNCHANGED	same=1
+p10.ldr.load.fwd_slashes	OK	0x1	UNCHANGED	
+p10.ldr.load.no_ext	OK	0x1	UNCHANGED	
+p10.ldr.load.trailing_dot	OK	0x0	0x7e	
+p10.ldr.load.by_loaded_basename	OK	0x1	UNCHANGED	
+p10.ldr.load.directory	OK	0x0	0x7e	
+p10.ldr.load.text_file	OK	0x0	0xc1	
+p10.ldr.load.bad_drive_path	OK	0x0	0x7e	
+p10.ldr.load.null	OK	0x0	0x57	
+p10.ldr.load.packaged_unpackaged_proc	OK	0x0	0x3d54	
+p10.ldr.gmh.basename	OK	0x1	UNCHANGED	
+p10.ldr.gmh.full_path_upper	OK	0x1	UNCHANGED	
+p10.ldr.gmh.null_is_exe	OK	0x1	UNCHANGED	
+p10.ldr.gmh.missing	OK	0x0	0x7e	
+p10.ldr.gmfn.matches_path	OK	0x1	UNCHANGED	
+p10.ldr.gmfn.bogus	OK	0x0	0x7e	
+p10.ldr.modinfo.image_size	OK	0x1	UNCHANGED	size=0x2000 entry=0x1000 base=1
+p10.ldr.gpa.name	OK	0x1	UNCHANGED	
+p10.ldr.gpa.data	OK	0x1	UNCHANGED	
+p10.ldr.gpa.wrong_case	OK	0x0	0x7f	
+p10.ldr.gpa.missing	OK	0x0	0x7f	
+p10.ldr.gpa.empty	OK	0x0	0x7f	
+p10.ldr.gpa.fwd_bad_fn	OK	0x0	0x7f	
+p10.ldr.gpa.fwd_bad_dll	OK	0x0	0x7f	
+p10.ldr.gpa.ord0	OK	0x0	0x57	
+p10.ldr.gpa.ord4	OK	0x0	0xb6	
+p10.ldr.gpa.ord5	OK	0x1	UNCHANGED	
+p10.ldr.gpa.ord6	OK	0x1	UNCHANGED	
+p10.ldr.gpa.ord7	OK	0x0	0xb6	
+p10.ldr.gpa.ord8	OK	0x0	0xb6	
+p10.ldr.gpa.ord9	OK	0x1	UNCHANGED	
+p10.ldr.gpa.ord10	OK	0x0	0xb6	
+p10.ldr.gpa.ord11	OK	0x0	0xb6	
+p10.ldr.gpa.ord12	OK	0x0	0xb6	
+p10.ldr.gpa.call	OK	0x1234	UNCHANGED	
+p10.ldr.gpa.fwd_same_as_target	OK	0x1	UNCHANGED	
+p10.ldr.gpa.bogus_module	OK	0x0	0x7e	
+p10.ldr.gpa.null_module	OK	0x0	0x7f	
+p10.ldr.main.attach_once	OK	0x1	UNCHANGED	
+p10.ldr.main.no_detach_yet	OK	0x0	UNCHANGED	
+p10.ldr.main.thread_attach_detach	OK	0x1	UNCHANGED	
+p10.ldr.dtlc.ok	OK	0x1	UNCHANGED	
+p10.ldr.dtlc.no_more_calls	OK	0x0	UNCHANGED	
+p10.ldr.dtlc.bogus	OK	0x0	0x7e	
+p10.ldr.dtlc.null	OK	0x0	0x7e	
+p10.ldr.gmhex.unchanged	OK	0x1	UNCHANGED	
+p10.ldr.gmhex.from_addr_unchanged	OK	0x1	UNCHANGED	
+p10.ldr.gmhex.pin_and_unchanged	OK	0x0	0x57	out=0x0
+p10.ldr.gmhex.unknown_flag	OK	0x0	0x57	out=0x0
+p10.ldr.gmhex.missing	OK	0x0	0x7e	out=0x0
+p10.ldr.gmhex.from_addr_bogus	OK	0x0	0x7e	out=0x0
+p10.ldr.gmhex.null_out	OK	0x0	0x57	
+p10.ldr.gmhex.null_name_is_exe	OK	0x1	UNCHANGED	
+p10.ldr.gmhex.pin_kernel32	OK	0x1	UNCHANGED	
+p10.ldr.gmhex.pinned_free	OK	0x1	UNCHANGED	
+p10.ldr.gmhex.pinned_still_loaded	OK	0x1	UNCHANGED	
+p10.ldr.ref.add	OK	0x1	UNCHANGED	
+p10.ldr.ref.free_1	OK	0x1	UNCHANGED	
+p10.ldr.ref.still_loaded	OK	0x1	UNCHANGED	
+p10.ldr.ref.delete_while_loaded	OK	0x0	0x5	
+p10.ldr.ref.open_write_while_loaded	OK	0xffffffff	0x20	
+p10.ldr.ref.free_2	OK	0x1	UNCHANGED	
+p10.ldr.ref.unloaded	OK	0x0	0x7e	
+p10.ldr.ref.free_unloaded	OK	0x0	0x7e	
+p10.ldr.ref.free_null	OK	0x0	0x7e	
+p10.ldr.ref.free_bogus	OK	0x0	0x7e	
+p10.ldr.ref.free_bogus_datafile_tag	OK	0x0	0xc1	
+p10.ldr.ref.gmfn_unloaded	OK	0x0	0x7e	
+p10.ldr.fleat.thread_ends	OK	0x0	UNCHANGED	
+p10.ldr.fleat.exit_code	OK	0x4d	UNCHANGED	
+p10.ldr.fleat.unloaded	OK	0x0	0x7e	
+p10.ldr.noresolve.no_attach	OK	0x0	UNCHANGED	
+p10.ldr.noresolve.later_load_attach	OK	0x0	UNCHANGED	
+p10.ldr.datafile.not_in_list	OK	0x0	0x7e	
+p10.ldr.datafile.gpa	OK	0x0	0x7e	
+p10.ldr.datafile.gmfn	OK	0x0	0x7e	
+p10.ldr.datafile.dtlc	OK	0x0	0x7e	
+p10.ldr.datafile.find_resource	OK	0x0	0x714	
+p10.ldr.datafile.free	OK	0x1	UNCHANGED	
+p10.ldr.imgres.not_in_list	OK	0x0	0x7e	
+p10.ldr.imgres.find_resource	OK	0x0	0x714	
+p10.ldr.imgres.free	OK	0x1	UNCHANGED	
+p10.ldr.loadex.path.0x4	OK	0x0	0x3d54	
+p10.ldr.loadex.path.0x8	OK	0x1	UNCHANGED	
+p10.ldr.loadex.path.0x10	OK	0x1	UNCHANGED	
+p10.ldr.loadex.path.0x22	OK	0x1	UNCHANGED	
+p10.ldr.loadex.path.0x40	OK	0x1	UNCHANGED	
+p10.ldr.loadex.path.0x42	OK	0x0	0x57	
+p10.ldr.loadex.path.0x62	OK	0x0	0x57	
+p10.ldr.loadex.path.0x80	OK	0x0	0x241	
+p10.ldr.loadex.path.0x100	OK	0x1	UNCHANGED	
+p10.ldr.loadex.name.0x100	OK	0x0	0x57	
+p10.ldr.loadex.path.0x108	OK	0x1	UNCHANGED	
+p10.ldr.loadex.name.0x108	OK	0x0	0x57	
+p10.ldr.loadex.path.0x200	OK	0x1	UNCHANGED	
+p10.ldr.loadex.name.0x200	OK	0x0	0x7e	
+p10.ldr.loadex.path.0x400	OK	0x1	UNCHANGED	
+p10.ldr.loadex.name.0x400	OK	0x0	0x7e	
+p10.ldr.loadex.path.0x800	OK	0x1	UNCHANGED	
+p10.ldr.loadex.name.0x800	OK	0x0	0x7e	
+p10.ldr.loadex.path.0x1000	OK	0x1	UNCHANGED	
+p10.ldr.loadex.name.0x1000	OK	0x0	0x7e	
+p10.ldr.loadex.path.0x1100	OK	0x1	UNCHANGED	
+p10.ldr.loadex.name.0x1100	OK	0x0	0x57	
+p10.ldr.loadex.path.0x2000	OK	0x1	UNCHANGED	
+p10.ldr.loadex.path.0x4000	OK	0x1	UNCHANGED	
+p10.ldr.loadex.path.0x8000	OK	0x1	UNCHANGED	
+p10.ldr.loadex.path.0x10000	OK	0x0	0x57	
+p10.ldr.loadex.path.0x80000000	OK	0x0	0x57	
+p10.ldr.loadex.hfile_not_null	OK	0x0	0x57	
+p10.ldr.loadex.system32_version	OK	0x1	UNCHANGED	
+p10.ldr.loadex.null_datafile	OK	0x0	0x57	
+p10.ldr.loadex.missing_datafile	OK	0x0	0x2	
+p10.ldr.dir.name_not_found	OK	0x0	0x7e	
+p10.ldr.dir.get_default	OK	0x0	UNCHANGED	
+p10.ldr.dir.set	OK	0x1	UNCHANGED	
+p10.ldr.dir.get_small_wants_len_plus_1	OK	0x1	UNCHANGED	
+p10.ldr.dir.get_zero_null	OK	0x1	UNCHANGED	
+p10.ldr.dir.get_full	OK	0x1	UNCHANGED	
+p10.ldr.dir.name_found	OK	0x1	UNCHANGED	
+p10.ldr.dir.set_semicolon	OK	0x0	0x57	
+p10.ldr.dir.set_empty	OK	0x1	UNCHANGED	
+p10.ldr.dir.set_null	OK	0x1	UNCHANGED	
+p10.ldr.dir.name_not_found_again	OK	0x0	0x7e	
+p10.ldr.adddir.ok	OK	0x1	UNCHANGED	
+p10.ldr.adddir.user_dirs_found	OK	0x1	UNCHANGED	
+p10.ldr.adddir.default_dirs_found	OK	0x1	UNCHANGED	
+p10.ldr.adddir.plain_load_ignores	OK	0x0	0x7e	
+p10.ldr.adddir.missing	OK	0x0	0x2	
+p10.ldr.adddir.drive_relative	OK	0x0	0x57	
+p10.ldr.adddir.remove_once	OK	0x1	UNCHANGED	
+p10.ldr.adddir.gone	OK	0x0	0x7e	
+p10.ldr.defdirs.zero	OK	0x0	0x57	
+p10.ldr.defdirs.dll_load_dir	OK	0x0	0x57	
+p10.ldr.defdirs.datafile	OK	0x0	0x57	
+p10.ldr.defdirs.mixed_bad	OK	0x0	0x57	
+p10.ldr.cleanup.delete_after_unload	OK	0x1	UNCHANGED	
+p10.heap.create.plain	OK	0x1	UNCHANGED	
+p10.heap.create.no_serialize	OK	0x1	UNCHANGED	
+p10.heap.create.execute	OK	0x1	UNCHANGED	
+p10.heap.create.gen_exc	OK	0x1	UNCHANGED	
+p10.heap.create.fixed_64k	OK	0x1	UNCHANGED	
+p10.heap.create.init_above_max	OK	0x1	UNCHANGED	
+p10.heap.create.huge_initial	OK	0x0	0x8	
+p10.heap.create.aligned_64k	OK	0x1	UNCHANGED	
+p10.heap.list.create_adds_1	OK	0x1	UNCHANGED	
+p10.heap.list.small_array_wants_all	OK	0x1	UNCHANGED	
+p10.heap.list.first_is_process_heap	OK	0x1	UNCHANGED	
+p10.heap.destroy.plain	OK	0x1	UNCHANGED	
+p10.heap.list.destroy_removes_1	OK	0x0	UNCHANGED	
+p10.heap.alloc.size_0x0	OK	0x0	UNCHANGED	aligned=1 zero=1 valid=1
+p10.heap.alloc.size_0x1	OK	0x1	UNCHANGED	aligned=1 zero=1 valid=1
+p10.heap.alloc.size_0x7	OK	0x7	UNCHANGED	aligned=1 zero=1 valid=1
+p10.heap.alloc.size_0x10	OK	0x10	UNCHANGED	aligned=1 zero=1 valid=1
+p10.heap.alloc.size_0x64	OK	0x64	UNCHANGED	aligned=1 zero=1 valid=1
+p10.heap.alloc.size_0x1000	OK	0x1000	UNCHANGED	aligned=1 zero=1 valid=1
+p10.heap.alloc.size_0x7f000	OK	0x7f000	UNCHANGED	aligned=1 zero=1 valid=1
+p10.heap.alloc.size_0x200000	OK	0x200000	UNCHANGED	aligned=1 zero=1 valid=1
+p10.heap.alloc.huge	OK	0x0	0x8	
+p10.heap.alloc.fixed_above_max	OK	0x0	0x8	
+p10.heap.alloc.fixed_exhaust	OK	0x1	0x8	
+p10.heap.alloc.huge_exc_heap_flag	EXC	0xc0000017	-	
+p10.heap.alloc.huge_exc_call_flag	EXC	0xc0000017	-	
+p10.heap.realloc.huge_exc	EXC	0xc0000017	-	
+p10.heap.realloc.in_place_shrink	OK	0x1	UNCHANGED	same=1 size=16
+p10.heap.realloc.in_place_huge_grow	OK	0x0	0x8	
+p10.heap.realloc.in_place_fail_keeps_size	OK	0x10	UNCHANGED	
+p10.heap.realloc.impossible	OK	0x0	0x8	
+p10.heap.realloc.zero_fill	OK	0x1	UNCHANGED	kept=1 zero=1
+p10.heap.realloc.to_zero	OK	0x1	UNCHANGED	size=0
+p10.heap.free.ok	OK	0x1	UNCHANGED	
+p10.heap.realloc.null_ptr	OK	0x0	0x0	
+p10.heap.free.null_ptr	OK	0x1	UNCHANGED	
+p10.heap.validate.whole	OK	0x1	UNCHANGED	
+p10.heap.validate.foreign_ptr	OK	0x0	UNCHANGED	
+p10.heap.lock.ok	OK	0x1	UNCHANGED	
+p10.heap.unlock.ok	OK	0x1	UNCHANGED	
+p10.heap.lock.no_serialize	OK	0x1	UNCHANGED	
+p10.heap.unlock.no_serialize	OK	0x1	UNCHANGED	
+p10.heap.compact.nonzero	OK	0x1	UNCHANGED	
+p10.heap.walk.to_end	OK	0x1	0x103	first_flags=0x1 found=2
+p10.heap.info.default	OK	0x1	UNCHANGED	info=0 len=4
+p10.heap.info.no_serialize	OK	0x1	UNCHANGED	info=0
+p10.heap.info.fixed	OK	0x1	UNCHANGED	info=0
+p10.heap.info.small_buf	OK	0x0	0x7a	len=4
+p10.heap.info.bad_class	OK	0x0	0x57	
+p10.heap.setinfo.compat_0	OK	0x0	0x1f	
+p10.heap.setinfo.compat_1	OK	0x0	0x1f	
+p10.heap.setinfo.compat_2	OK	0x1	UNCHANGED	
+p10.heap.setinfo.compat_3	OK	0x0	0x1f	
+p10.heap.setinfo.lfh_no_serialize	OK	0x0	0x57	
+p10.heap.setinfo.lfh_fixed	OK	0x0	0x57	
+p10.heap.setinfo.lfh_short_len	OK	0x0	0x7a	
+p10.heap.info.after_lfh	OK	0x1	UNCHANGED	info=2
+p10.heap.setinfo.terminate_on_corruption	OK	0x1	UNCHANGED	
+p10.heap.setinfo.terminate_with_len	OK	0x1	UNCHANGED	
+p10.heap.setinfo.bad_class	OK	0x1	UNCHANGED	
+p10.heap.setinfo.optimize_resources	OK	0x1	UNCHANGED	
+p10.heap.setinfo.optimize_bad_version	OK	0x0	0x57	
+p10.heap.setinfo.optimize_short_len	OK	0x0	0x57	
+p10.heap.exec.block_protect	OK	0x40	UNCHANGED	plain=0x4
+p10.heap.summary.cb_zero	OK	0x0	0x57	
+p10.heap.summary.ok	OK	0x1	UNCHANGED	sane=1
+p10.heap.destroy.no_serialize	OK	0x1	UNCHANGED	
+p10.heap.destroy.execute	OK	0x1	UNCHANGED	
+p10.heap.destroy.gen_exc	OK	0x1	UNCHANGED	
+p10.heap.destroy.fixed	OK	0x1	UNCHANGED	
+p10.heap.destroy.lfh	OK	0x1	UNCHANGED	
+p10.heap.destroy.bogus	EXC	0xc0000005	-	
+p10.heap.vm2.exported	OK	0x1	UNCHANGED	
+p10.heap.va2.commit	OK	0x1	UNCHANGED	
+p10.heap.va2.commit_self_handle	OK	0x1	UNCHANGED	
+p10.heap.va2.bad_handle	OK	0x0	0x6	
+p10.heap.va2.size_zero	OK	0x0	0x57	
+p10.heap.va2.type_zero	OK	0x0	0x57	
+p10.heap.va2.prot_zero	OK	0x0	0x57	
+p10.heap.va2.params_null_count_1	OK	0x0	0x57	
+p10.heap.ph.not_noaccess	OK	0x0	0x57	
+p10.heap.ph.with_commit	OK	0x0	0x57	
+p10.heap.ph.without_reserve	OK	0x0	0x57	
+p10.heap.ph.plain_virtualalloc	OK	0x0	0x57	
+p10.heap.va2.req.align_1m	OK	0x1	UNCHANGED	honoured=1
+p10.heap.va2.req.align_zero	OK	0x1	UNCHANGED	honoured=1
+p10.heap.va2.req.align_4k	OK	0x0	0x57	
+p10.heap.va2.req.align_odd	OK	0x0	0x57	
+p10.heap.va2.req.hi_below_16m	OK	0x1	UNCHANGED	honoured=1
+p10.heap.va2.req.hi_unaligned	OK	0x0	0x57	
+p10.heap.va2.req.lo_unaligned	OK	0x0	0x57	
+p10.heap.va2.req.lo_above_hi	OK	0x0	0x57	
+p10.heap.va2.req.duplicate	OK	0x0	0x57	
+p10.heap.va2.req.type_zero	OK	0x0	0x57	
+p10.heap.va2.req.type_bad	OK	0x0	0x57	
+p10.heap.va2.req.with_base	OK	0x0	0x57	
+p10.heap.ph.split_plain_reserve	OK	0x0	0x1e7	
+p10.heap.ph.coalesce_plain_reserve	OK	0x0	0x1e7	
+p10.heap.ph.replace_plain_reserve	OK	0x0	0x1e7	
+p10.heap.ph.reserve	OK	0x1	UNCHANGED	
+p10.heap.ph.query_whole	OK	0x1	UNCHANGED	state=0x2000 type=0x20000 prot=0x0 aprot=0x1 own_alloc=1 size_ok=1
+p10.heap.ph.commit_without_replace	OK	0x0	0x1e7	
+p10.heap.ph.preserve_whole_size_zero	OK	0x0	0x57	
+p10.heap.ph.preserve_and_coalesce	OK	0x0	0x57	
+p10.heap.ph.preserve_with_decommit	OK	0x0	0x57	
+p10.heap.ph.split_past_end	OK	0x0	0x57	
+p10.heap.ph.replace_part_unsplit	OK	0x0	0x1e7	
+p10.heap.ph.split	OK	0x1	UNCHANGED	
+p10.heap.ph.query_low	OK	0x1	UNCHANGED	state=0x2000 type=0x20000 prot=0x0 aprot=0x1 own_alloc=1 size_ok=1
+p10.heap.ph.query_high	OK	0x1	UNCHANGED	state=0x2000 type=0x20000 prot=0x0 aprot=0x1 own_alloc=1 size_ok=1
+p10.heap.ph.coalesce_one	OK	0x0	0x1e7	
+p10.heap.ph.coalesce	OK	0x1	UNCHANGED	
+p10.heap.ph.query_merged	OK	0x1	UNCHANGED	state=0x2000 type=0x20000 prot=0x0 aprot=0x1 own_alloc=1 size_ok=1
+p10.heap.ph.split_4k	OK	0x1	UNCHANGED	
+p10.heap.ph.coalesce_4k	OK	0x1	UNCHANGED	
+p10.heap.ph.split_again	OK	0x1	UNCHANGED	
+p10.heap.ph.replace_wrong_size	OK	0x0	0x1e7	
+p10.heap.ph.replace_across_two	OK	0x0	0x1e7	
+p10.heap.ph.replace_private	OK	0x1	UNCHANGED	
+p10.heap.ph.query_private	OK	0x1	UNCHANGED	state=0x1000 type=0x20000 prot=0x4 aprot=0x4 own_alloc=1 size_ok=1
+p10.heap.ph.private_rw	OK	0x5a	UNCHANGED	
+p10.heap.ph.replace_twice	OK	0x0	0x1e7	
+p10.heap.ph.coalesce_with_private	OK	0x0	0x1e7	
+p10.heap.ph.private_back	OK	0x1	UNCHANGED	
+p10.heap.ph.query_private_back	OK	0x1	UNCHANGED	state=0x2000 type=0x20000 prot=0x0 aprot=0x1 own_alloc=1 size_ok=1
+p10.heap.mv3.plain	OK	0x1	UNCHANGED	
+p10.heap.mv3.plain_unmap_preserve	OK	0x0	0x1e7	
+p10.heap.mv3.plain_vfree_preserve	OK	0x0	0x57	
+p10.heap.mv3.plain_unmap	OK	0x1	UNCHANGED	
+p10.heap.mv3.null_process	OK	0x1	UNCHANGED	
+p10.heap.mv3.bad_section	OK	0x0	0x6	
+p10.heap.mv3.bad_process	OK	0x0	0x6	
+p10.heap.mv3.offset_unaligned	OK	0x0	0x46c	
+p10.heap.mv3.too_big	OK	0x0	0x5	
+p10.heap.mv3.prot_zero	OK	0x0	0x57	
+p10.heap.mv3.over_placeholder_no_replace	OK	0x0	0x1e7	
+p10.heap.mv3.replace_null_base	OK	0x0	0x57	
+p10.heap.mv3.replace_wrong_size	OK	0x0	0x1e7	
+p10.heap.mv3.replace_low	OK	0x1	UNCHANGED	
+p10.heap.mv3.replace_high	OK	0x1	UNCHANGED	
+p10.heap.mv3.query_view	OK	0x1	UNCHANGED	state=0x1000 type=0x40000 prot=0x4 aprot=0x4 own_alloc=1 size_ok=1
+p10.heap.mv3.ring_mirror	OK	0x1	UNCHANGED	
+p10.heap.mv3.vfree_view	OK	0x0	0x57	
+p10.heap.mv3.unmap_bad_flag	OK	0x0	0x57	
+p10.heap.mv3.unmap_bad_process	OK	0x0	0x6	
+p10.heap.mv3.unmap_preserve	OK	0x1	UNCHANGED	
+p10.heap.mv3.query_preserved	OK	0x1	UNCHANGED	state=0x2000 type=0x20000 prot=0x0 aprot=0x1 own_alloc=1 size_ok=1
+p10.heap.mv3.unmap_twice	OK	0x0	0x1e7	
+p10.heap.mv3.unmap_high_plain	OK	0x1	UNCHANGED	
+p10.heap.mv3.query_high_freed	OK	0x10000	UNCHANGED	
+p10.heap.ph.release_low	OK	0x1	UNCHANGED	
+p10.heap.ph.release_low_twice	OK	0x0	0x1e7	
+p10.heap.mitig.get_0	OK	0x1	UNCHANGED	flags=0x3
+p10.heap.mitig.get_1	OK	0x1	UNCHANGED	
+p10.heap.mitig.get_2	OK	0x1	UNCHANGED	flags=0x0
+p10.heap.mitig.get_3	OK	0x1	UNCHANGED	flags=0x0
+p10.heap.mitig.get_4	OK	0x1	UNCHANGED	flags=0x0
+p10.heap.mitig.get_5	OK	0x1	UNCHANGED	
+p10.heap.mitig.get_6	OK	0x1	UNCHANGED	flags=0x0
+p10.heap.mitig.get_7	OK	0x1	UNCHANGED	
+p10.heap.mitig.get_8	OK	0x1	UNCHANGED	flags=0x0
+p10.heap.mitig.get_9	OK	0x1	UNCHANGED	flags=0x0
+p10.heap.mitig.get_10	OK	0x1	UNCHANGED	flags=0x0
+p10.heap.mitig.get_11	OK	0x1	UNCHANGED	flags=0x0
+p10.heap.mitig.get_12	OK	0x1	UNCHANGED	flags=0x0
+p10.heap.mitig.get_13	OK	0x1	UNCHANGED	flags=0x0
+p10.heap.mitig.get_14	OK	0x1	UNCHANGED	
+p10.heap.mitig.get_15	OK	0x1	UNCHANGED	
+p10.heap.mitig.get_16	OK	0x1	UNCHANGED	
+p10.heap.mitig.get_17	OK	0x0	0x32	
+p10.heap.mitig.get_18	OK	0x1	UNCHANGED	flags=0x1
+p10.heap.mitig.get_19	OK	0x0	0x57	
+p10.heap.mitig.get_20	OK	0x0	0x57	
+p10.heap.mitig.get_bad_enum	OK	0x0	0x57	
+p10.heap.mitig.get_short	OK	0x0	0x57	
+p10.heap.mitig.get_long	OK	0x0	0x57	
+p10.heap.mitig.get_null	EXC	0xc0000005	-	
+p10.heap.mitig.get_bad_handle	OK	0x0	0x6	
+p10.heap.mitig.set_bad_enum	OK	0x0	0x57	
+p10.heap.mitig.set_short	OK	0x0	0x57	
+p10.heap.mitig.set_mask_readonly	OK	0x0	0x57	
+p10.heap.mitig.cfg_targets_null	OK	0x0	0x57	
+p10.heap.mitig.dep_policy_set_bad	OK	0x0	0x32	
+p10.heap.mitig.dep_policy_get	OK	0x1	UNCHANGED	
+p10.topo.glpie.core.size	OK	0x0	0x7a	len_gt0=1
+p10.topo.glpie.core.small	OK	0x0	0x7a	same_len=1
+p10.topo.glpie.core.full	OK	0x1	UNCHANGED	recs_gt0=1 bad=0 exact=1
+p10.topo.glpie.numa.size	OK	0x0	0x7a	len_gt0=1
+p10.topo.glpie.numa.small	OK	0x0	0x7a	same_len=1
+p10.topo.glpie.numa.full	OK	0x1	UNCHANGED	recs_gt0=1 bad=0 exact=1
+p10.topo.glpie.cache.size	OK	0x0	0x7a	len_gt0=1
+p10.topo.glpie.cache.small	OK	0x0	0x7a	same_len=1
+p10.topo.glpie.cache.full	OK	0x1	UNCHANGED	recs_gt0=1 bad=0 exact=1
+p10.topo.glpie.package.size	OK	0x0	0x7a	len_gt0=1
+p10.topo.glpie.package.small	OK	0x0	0x7a	same_len=1
+p10.topo.glpie.package.full	OK	0x1	UNCHANGED	recs_gt0=1 bad=0 exact=1
+p10.topo.glpie.group.size	OK	0x0	0x7a	len_gt0=1
+p10.topo.glpie.group.small	OK	0x0	0x7a	same_len=1
+p10.topo.glpie.group.full	OK	0x1	UNCHANGED	recs_gt0=1 bad=0 exact=1
+p10.topo.glpie.die.size	OK	0x0	0x7a	len_gt0=1
+p10.topo.glpie.die.small	OK	0x0	0x7a	same_len=1
+p10.topo.glpie.die.full	OK	0x1	UNCHANGED	recs_gt0=1 bad=0 exact=1
+p10.topo.glpie.numa_ex.size	OK	0x0	0x7a	len_gt0=1
+p10.topo.glpie.numa_ex.small	OK	0x0	0x7a	same_len=1
+p10.topo.glpie.numa_ex.full	OK	0x1	UNCHANGED	recs_gt0=1 bad=0 exact=1
+p10.topo.glpie.module.size	OK	0x0	0x7a	len_gt0=1
+p10.topo.glpie.module.small	OK	0x0	0x7a	same_len=1
+p10.topo.glpie.module.full	OK	0x1	UNCHANGED	recs_gt0=1 bad=0 exact=1
+p10.topo.glpie.bad_8.size	OK	0x0	0x1f	len_gt0=0
+p10.topo.glpie.bad_8.small	OK	0x0	0x1f	same_len=1
+p10.topo.glpie.bad_0x1234.size	OK	0x0	0x1f	len_gt0=0
+p10.topo.glpie.bad_0x1234.small	OK	0x0	0x1f	same_len=1
+p10.topo.glpie.all.size	OK	0x0	0x7a	len_gt0=1
+p10.topo.glpie.all.small	OK	0x0	0x7a	same_len=1
+p10.topo.glpie.all.full	OK	0x1	UNCHANGED	recs_gt0=1 bad=0 exact=1
+p10.topo.glpie.null_len	OK	0x0	0x57	
+p10.topo.glpi.size	OK	0x0	0x7a	rec_multiple=1
+p10.topo.glpi.null_len	OK	0x0	0x57	
+p10.topo.count.active_le_max	OK	0x1	UNCHANGED	
+p10.topo.count.active_bad_group	OK	0x0	0x57	
+p10.topo.count.max_bad_group	OK	0x0	0x57	
+p10.topo.count.groups	OK	0x1	UNCHANGED	
+p10.topo.numa.highest	OK	0x1	UNCHANGED	
+p10.topo.numa.highest_null	EXC	0xc0000005	-	
+p10.topo.numa.mask_node0	OK	0x1	UNCHANGED	
+p10.topo.numa.mask_bad_node	OK	0x0	0x57	
+p10.topo.numa.old_mask_bad_node	OK	0x0	0x57	
+p10.topo.numa.node_bad_cpu	OK	0x0	0x57	node=0xff
+p10.topo.numa.avail_bad_node	OK	0x0	0x57	
+p10.topo.numa.node_ex_bad_group	OK	0x0	0x57	
+p10.topo.numa.valloc_bad_node	OK	0x0	0x57	
+p10.topo.affinity.process_in_system	OK	0x1	UNCHANGED	subset=1
+p10.topo.affinity.thread_zero	OK	0x0	0x57	
+p10.topo.affinity.process_zero	OK	0x0	0x57	
+p10.topo.affinity.group_bad	OK	0x0	0x57	
+p10.topo.ideal.bad	OK	0xffffffff	0x57	
+p10.topo.ideal.query	OK	0x1	UNCHANGED	
+p10.topo.cpusets.system_size	OK	0x0	0x7a	len_gt0=1
+p10.topo.cpusets.default_none	OK	0x1	UNCHANGED	
+p10.topo.cpusets.set_bad_id	OK	0x0	0x32d	
+p10.topo.qdc.sizes_0x0	OK	0x57	UNCHANGED	
+p10.topo.qdc.sizes_0x1	OK	0x0	UNCHANGED	
+p10.topo.qdc.sizes_0x2	OK	0x0	UNCHANGED	
+p10.topo.qdc.sizes_0x3	OK	0x57	UNCHANGED	
+p10.topo.qdc.sizes_0x4	OK	0x0	UNCHANGED	
+p10.topo.qdc.sizes_0x6	OK	0x57	UNCHANGED	
+p10.topo.qdc.sizes_0x80000000	OK	0x57	UNCHANGED	
+p10.topo.qdc.sizes_null_paths	OK	0x57	UNCHANGED	
+p10.topo.qdc.sizes_null_modes	OK	0x57	UNCHANGED	
+p10.topo.qdc.null_all	OK	0x57	UNCHANGED	
+p10.topo.qdc.null_paths	OK	0x57	UNCHANGED	
+p10.topo.qdc.flags_zero	OK	0x57	UNCHANGED	
+p10.topo.qdc.active_with_topology	OK	0x57	UNCHANGED	
+p10.topo.qdc.database_no_topology	OK	0x57	UNCHANGED	
+p10.topo.qdc.counts_zero	OK	0x57	UNCHANGED	
+p10.topo.qdc.active	OK	0x0	UNCHANGED	np_le=1 nm_le=1
+p10.topo.dcgdi.null	OK	0x1f	UNCHANGED	
+p10.topo.dcgdi.zero	OK	0x1f	UNCHANGED	
+p10.topo.dcgdi.short	OK	0x57	UNCHANGED	
+p10.topo.dcgdi.bad_adapter	OK	0x1f	UNCHANGED	
+p10.topo.dcsdi.null	OK	0x1f	UNCHANGED	
+p10.topo.sdc.flags_zero	OK	0x57	UNCHANGED	
+p10.topo.sdc.validate_no_source	OK	0x57	UNCHANGED	
+p10.topo.setup.classdevs_hid	OK	0x1	UNCHANGED	
+p10.topo.setup.enum_end_hid	OK	0x0	0x103	
+p10.topo.setup.destroy_hid	OK	0x1	UNCHANGED	
+p10.topo.setup.classdevs_disk	OK	0x1	UNCHANGED	
+p10.topo.setup.enum_end_disk	OK	0x0	0x103	
+p10.topo.setup.destroy_disk	OK	0x1	UNCHANGED	
+p10.topo.setup.classdevs_bogus_class	OK	0x1	UNCHANGED	
+p10.topo.setup.enum_cb0_bogus_class	OK	0x0	0x103	
+p10.topo.setup.enum_end_bogus_class	OK	0x0	0x103	
+p10.topo.setup.destroy_bogus_class	OK	0x1	UNCHANGED	
+p10.topo.setup.classdevs_null_flags0	OK	0xffffffff	0x57	
+p10.topo.setup.classdevs_all	OK	0x1	UNCHANGED	
+p10.topo.setup.enum_cb0_all	OK	0x0	0x6f8	
+p10.topo.setup.enum_end_all	OK	0x0	0x103	
+p10.topo.setup.destroy_all	OK	0x1	UNCHANGED	
+p10.topo.setup.classdevs_bad_enumerator	OK	0x1	UNCHANGED	
+p10.topo.setup.enum_cb0_bad_enumerator	OK	0x0	0x103	
+p10.topo.setup.enum_end_bad_enumerator	OK	0x0	0x103	
+p10.topo.setup.destroy_bad_enumerator	OK	0x1	UNCHANGED	
+p10.topo.setup.classdevs_setup_class_bogus	OK	0x1	UNCHANGED	
+p10.topo.setup.enum_cb0_setup_class_bogus	OK	0x0	0x103	
+p10.topo.setup.enum_end_setup_class_bogus	OK	0x0	0x103	
+p10.topo.setup.destroy_setup_class_bogus	OK	0x1	UNCHANGED	
+p10.topo.setup.classdevs_all_iface	OK	0x1	UNCHANGED	
+p10.topo.setup.enum_cb0_all_iface	OK	0x0	0x6f8	
+p10.topo.setup.enum_end_all_iface	OK	0x0	0x103	
+p10.topo.setup.destroy_all_iface	OK	0x1	UNCHANGED	
+p10.topo.setup.destroy_invalid	OK	0x0	0x6	
+p10.topo.setup.destroy_null	OK	0x0	0x6	
+p10.topo.setup.enum_bad_set	OK	0x0	0x6	
+p10.topo.setup.iface_bad_set	OK	0x0	0x6	
+p10.topo.setup.class_name_small	OK	0x0	0xe0000206	
+p10.topo.setup.class_guids_none	OK	0x1	UNCHANGED	need=0
+p10.topo.hid.guid	OK	0x1	UNCHANGED	
+p10.topo.hid.attributes_bad_handle	OK	0x0	0x6	
+p10.topo.hid.preparsed_bad_handle	OK	0x0	0x6	
+p10.topo.cm.list_size	OK	0x0	UNCHANGED	len_gt0=1
+p10.topo.cm.list_size_null	OK	0x3	UNCHANGED	
+p10.topo.cm.list_size_bad_flags	OK	0x4	UNCHANGED	
+p10.topo.cm.list_size_bad_enumerator	OK	0x0	UNCHANGED	
+p10.topo.cm.list_small	OK	0x1a	UNCHANGED	
+p10.topo.cm.list_null	OK	0x3	UNCHANGED	
+p10.topo.cm.locate_root	OK	0x0	UNCHANGED	
+p10.topo.cm.locate_missing	OK	0xd	UNCHANGED	
+p10.topo.cm.locate_bad_id	OK	0x1e	UNCHANGED	
+p10.topo.cm.locate_null_out	OK	0x3	UNCHANGED	
+p10.topo.cm.locate_bad_flags	OK	0x4	UNCHANGED	
+p10.topo.cm.status_bad_node	OK	0x5	UNCHANGED	
+p10.topo.cm.child_null_out	OK	0x3	UNCHANGED	
+p10.topo.cm.iface_size_bogus	OK	0x0	UNCHANGED	len=1
+p10.topo.cm.map_cr_to_win32	OK	0x490	UNCHANGED	
+p10.topo.power.es_continuous	OK	0x80000000	UNCHANGED	
+p10.topo.power.es_zero	OK	0x80000000	UNCHANGED	
+p10.topo.power.es_system	OK	0x80000000	UNCHANGED	
+p10.topo.power.es_system_display	OK	0x80000000	UNCHANGED	
+p10.topo.power.es_user_present	OK	0x0	0x57	
+p10.topo.power.es_awaymode_alone	OK	0x0	0x57	
+p10.topo.power.es_awaymode_continuous	OK	0x80000003	UNCHANGED	
+p10.topo.power.es_unknown_bit	OK	0x0	0x57	
+p10.topo.power.es_restore	OK	0x80000041	UNCHANGED	
+p10.topo.power.caps	OK	0x0	UNCHANGED	
+p10.topo.power.caps_short	OK	0xc0000023	UNCHANGED	
+p10.topo.power.caps_null_out	OK	0xc000000d	UNCHANGED	
+p10.topo.power.caps_with_input	OK	0xc000000d	UNCHANGED	
+p10.topo.power.cpu_short	OK	0xc0000023	UNCHANGED	
+p10.topo.power.battery	OK	0x0	UNCHANGED	
+p10.topo.power.level_minus_1	OK	0xc000000d	UNCHANGED	
+p10.topo.power.pwr_caps	OK	0x1	UNCHANGED	
+p10.topo.power.active_scheme	OK	0x0	UNCHANGED	
+p10.topo.power.active_scheme_null	EXC	0xc0000005	-	
+p10.topo.power.status	OK	0x1	UNCHANGED	
+p10.topo.power.status_null	EXC	0xc0000005	-	
+p10.topo.power.device_state_bogus	OK	0x0	0x6	
+p10.topo.power.request_create	OK	0x1	UNCHANGED	
+p10.topo.power.request_set	OK	0x1	UNCHANGED	
+p10.topo.power.request_clear	OK	0x1	UNCHANGED	
+p10.topo.power.request_clear_unset	OK	0x0	0x32	
+p10.topo.power.request_set_bad_type	OK	0x0	0x32	
+p10.topo.power.request_set_bogus	OK	0x0	0x6	
+p10.topo.power.request_bad_version	OK	0xffffffff	0x57	
+p10.topo.power.request_bad_flags	OK	0xffffffff	0x57	
+p10.topo.etw.register_null_guid	OK	0x57	UNCHANGED	
+p10.topo.etw.register_null_handle	OK	0x57	UNCHANGED	
+p10.topo.etw.register	OK	0x0	UNCHANGED	handle=1
+p10.topo.etw.write	OK	0x0	UNCHANGED	
+p10.topo.etw.write_data	OK	0x0	UNCHANGED	
+p10.topo.etw.write_handle_0	OK	0x6	UNCHANGED	
+p10.topo.etw.write_string	OK	0x0	UNCHANGED	
+p10.topo.etw.write_string_null	OK	0x57	UNCHANGED	
+p10.topo.etw.write_string_handle_0	OK	0x6	UNCHANGED	
+p10.topo.etw.write_transfer	OK	0x0	UNCHANGED	
+p10.topo.etw.write_ex	OK	0x0	UNCHANGED	
+p10.topo.etw.enabled	OK	0x0	UNCHANGED	
+p10.topo.etw.provider_enabled	OK	0x0	UNCHANGED	
+p10.topo.etw.set_info_bad_class	OK	0x32	UNCHANGED	
+p10.topo.etw.set_info_short_traits	OK	0x57	UNCHANGED	
+p10.topo.etw.set_info_handle_0	OK	0x57	UNCHANGED	
+p10.topo.etw.activity_0	OK	0x57	UNCHANGED	in=1 zero=0
+p10.topo.etw.activity_1	OK	0x0	UNCHANGED	in=0 zero=1
+p10.topo.etw.activity_2	OK	0x0	UNCHANGED	in=1 zero=0
+p10.topo.etw.activity_3	OK	0x0	UNCHANGED	in=0 zero=0
+p10.topo.etw.activity_4	OK	0x0	UNCHANGED	in=0 zero=1
+p10.topo.etw.activity_5	OK	0x0	UNCHANGED	in=0 zero=1
+p10.topo.etw.activity_6	OK	0x57	UNCHANGED	in=1 zero=0
+p10.topo.etw.activity_null	OK	0x57	UNCHANGED	
+p10.topo.etw.unregister	OK	0x0	UNCHANGED	
+p10.topo.etw.unregister_0	OK	0x6	UNCHANGED	
+p10.topo.etw.start_null	OK	0x57	UNCHANGED	
+p10.topo.etw.start_size_0	OK	0x18	UNCHANGED	
+p10.topo.etw.control_null	OK	0x57	UNCHANGED	
+p10.topo.etw.query_missing_session	OK	0x1069	UNCHANGED	
+p10.topo.etw.control_bad_code	OK	0x57	UNCHANGED	
+p10.topo.etw.query_all_null	OK	0x57	UNCHANGED	
+p10.topo.etw.close_invalid	OK	0x6	UNCHANGED	
+p10.topo.etw.process_null	OK	0x18	UNCHANGED	
+p10.topo.pdh.open_null	OK	0xc0000bbd	UNCHANGED	
+p10.topo.pdh.open	OK	0x0	UNCHANGED	handle=1
+p10.topo.pdh.collect_empty	OK	0x800007d5	UNCHANGED	
+p10.topo.pdh.add_null_out	OK	0xc0000bbd	UNCHANGED	
+p10.topo.pdh.add_null_path	OK	0xc0000bbd	UNCHANGED	
+p10.topo.pdh.close	OK	0x0	UNCHANGED	
+p10.topo.pdh.close_null	OK	0xc0000bbc	UNCHANGED	
+p10.topo.pdh.close_bogus	OK	0xc0000bbc	UNCHANGED	
+p10.topo.pdh.collect_bogus	OK	0xc0000bbc	UNCHANGED	
+p10.topo.pdh.collect_null	OK	0xc0000bbc	UNCHANGED	
+p10.topo.pdh.remove_bogus	OK	0xc0000bbc	UNCHANGED	
+p10.topo.pdh.add_bogus_query	OK	0xc0000bbc	UNCHANGED	
+p10.topo.pdh.format_bogus	OK	0xc0000bbc	UNCHANGED	
+p10.topo.pdh.version_null	OK	0x0	UNCHANGED	
+p10.topo.pdh.version	OK	0x0	UNCHANGED	ver=0x503
+p10.topo.pdh.validate_null	OK	0xc0000bbd	UNCHANGED	
+p10.topo.pdh.validate_empty	OK	0xc0000bbd	UNCHANGED	
+p10.topo.pdh.validate_junk	OK	0xc0000bc0	UNCHANGED	
+p10.topo.pdh.validate_backslash	OK	0xc0000bc0	UNCHANGED	
+p10.topo.pdh.validate_no_counter	OK	0xc0000bc0	UNCHANGED	
+p10.topo.pdh.validate_no_object	OK	0xc0000bb8	UNCHANGED	
+p10.topo.pdh.validate_no_such_counter	OK	0xc0000bb9	UNCHANGED	
+p10.topo.pdh.validate_unclosed_instance	OK	0xc0000bb8	UNCHANGED	
+p10.con.std.in_not_invalid	OK	0x1	UNCHANGED	
+p10.con.std.in_peb_match	OK	0x1	UNCHANGED	
+p10.con.std.in_roundtrip	OK	0x1	UNCHANGED	
+p10.con.std.out_not_invalid	OK	0x1	UNCHANGED	
+p10.con.std.out_peb_match	OK	0x1	UNCHANGED	
+p10.con.std.out_roundtrip	OK	0x1	UNCHANGED	
+p10.con.std.err_not_invalid	OK	0x1	UNCHANGED	
+p10.con.std.err_peb_match	OK	0x1	UNCHANGED	
+p10.con.std.err_roundtrip	OK	0x1	UNCHANGED	
+p10.con.std.get_0	OK	0xffffffff	0x6	
+p10.con.std.get_minus_1	OK	0xffffffff	0x6	
+p10.con.std.get_minus_9	OK	0xffffffff	0x6	
+p10.con.std.get_minus_13	OK	0xffffffff	0x6	
+p10.con.std.set_0	OK	0x0	0x6	
+p10.con.std.set_minus_13	OK	0x0	0x6	
+p10.con.GetConsoleMode.pipe	OK	0x0	0x6	
+p10.con.SetConsoleMode.pipe	OK	0x0	0x6	
+p10.con.GetConsoleScreenBufferInfo.pipe	OK	0x0	0x6	
+p10.con.GetConsoleCursorInfo.pipe	OK	0x0	0x6	
+p10.con.GetNumberOfConsoleInputEvents.pipe	OK	0x0	0x6	
+p10.con.SetConsoleTextAttribute.pipe	OK	0x0	0x6	
+p10.con.WriteConsoleW.pipe	OK	0x0	0x1	
+p10.con.ReadConsoleW.pipe	OK	0x0	0x1	
+p10.con.PeekConsoleInputW.pipe	OK	0x0	0x6	
+p10.con.ReadConsoleInputW.pipe	OK	0x0	0x1	
+p10.con.SetConsoleWindowInfo.pipe	OK	0x0	0x6	
+p10.con.FlushConsoleInputBuffer.pipe	OK	0x0	0x6	
+p10.con.SetConsoleActiveScreenBuffer.pipe	OK	0x0	0x6	
+p10.con.SetConsoleCursorPosition.pipe	OK	0x0	0x6	
+p10.con.FillConsoleOutputCharacterW.pipe	OK	0x0	0x6	
+p10.con.GetConsoleMode.file	OK	0x0	0x6	
+p10.con.SetConsoleMode.file	OK	0x0	0x6	
+p10.con.GetConsoleScreenBufferInfo.file	OK	0x0	0x6	
+p10.con.GetConsoleCursorInfo.file	OK	0x0	0x6	
+p10.con.GetNumberOfConsoleInputEvents.file	OK	0x0	0x6	
+p10.con.SetConsoleTextAttribute.file	OK	0x0	0x6	
+p10.con.WriteConsoleW.file	OK	0x0	0x6	
+p10.con.ReadConsoleW.file	OK	0x0	0x57	
+p10.con.PeekConsoleInputW.file	OK	0x0	0x6	
+p10.con.ReadConsoleInputW.file	OK	0x0	0x57	
+p10.con.SetConsoleWindowInfo.file	OK	0x0	0x6	
+p10.con.FlushConsoleInputBuffer.file	OK	0x0	0x6	
+p10.con.SetConsoleActiveScreenBuffer.file	OK	0x0	0x6	
+p10.con.SetConsoleCursorPosition.file	OK	0x0	0x6	
+p10.con.FillConsoleOutputCharacterW.file	OK	0x0	0x6	
+p10.con.GetConsoleMode.bogus	OK	0x0	0x6	
+p10.con.SetConsoleMode.bogus	OK	0x0	0x6	
+p10.con.GetConsoleScreenBufferInfo.bogus	OK	0x0	0x6	
+p10.con.GetConsoleCursorInfo.bogus	OK	0x0	0x6	
+p10.con.GetNumberOfConsoleInputEvents.bogus	OK	0x0	0x6	
+p10.con.SetConsoleTextAttribute.bogus	OK	0x0	0x6	
+p10.con.WriteConsoleW.bogus	OK	0x0	0x6	
+p10.con.ReadConsoleW.bogus	OK	0x0	0x6	
+p10.con.PeekConsoleInputW.bogus	OK	0x0	0x6	
+p10.con.ReadConsoleInputW.bogus	OK	0x0	0x6	
+p10.con.SetConsoleWindowInfo.bogus	OK	0x0	0x6	
+p10.con.FlushConsoleInputBuffer.bogus	OK	0x0	0x6	
+p10.con.SetConsoleActiveScreenBuffer.bogus	OK	0x0	0x6	
+p10.con.SetConsoleCursorPosition.bogus	OK	0x0	0x6	
+p10.con.FillConsoleOutputCharacterW.bogus	OK	0x0	0x6	
+p10.con.GetConsoleMode.null	OK	0x0	0x6	
+p10.con.SetConsoleMode.null	OK	0x0	0x6	
+p10.con.GetConsoleScreenBufferInfo.null	OK	0x0	0x6	
+p10.con.GetConsoleCursorInfo.null	OK	0x0	0x6	
+p10.con.GetNumberOfConsoleInputEvents.null	OK	0x0	0x6	
+p10.con.SetConsoleTextAttribute.null	OK	0x0	0x6	
+p10.con.WriteConsoleW.null	OK	0x0	0x6	
+p10.con.ReadConsoleW.null	OK	0x0	0x6	
+p10.con.PeekConsoleInputW.null	OK	0x0	0x6	
+p10.con.ReadConsoleInputW.null	OK	0x0	0x6	
+p10.con.SetConsoleWindowInfo.null	OK	0x0	0x6	
+p10.con.FlushConsoleInputBuffer.null	OK	0x0	0x6	
+p10.con.SetConsoleActiveScreenBuffer.null	OK	0x0	0x6	
+p10.con.SetConsoleCursorPosition.null	OK	0x0	0x6	
+p10.con.FillConsoleOutputCharacterW.null	OK	0x0	0x6	
+p10.con.GetFileType.pipe	OK	0x3	UNCHANGED	
+p10.con.GetFileType.file	OK	0x1	UNCHANGED	
+p10.con.GetFileType.bogus	OK	0x0	0x6	
+p10.con.cp.in_nonzero	OK	0x1	UNCHANGED	
+p10.con.cp.out_nonzero	OK	0x1	UNCHANGED	
+p10.con.cp.set_in_bad	OK	0x0	0x57	
+p10.con.cp.set_out_bad	OK	0x0	0x57	
+p10.con.cp.set_out_utf8	OK	0x1	UNCHANGED	now=65001
+p10.con.ctrl.add	OK	0x1	UNCHANGED	
+p10.con.ctrl.add_twice	OK	0x1	UNCHANGED	
+p10.con.ctrl.remove	OK	0x1	UNCHANGED	
+p10.con.ctrl.remove_second	OK	0x1	UNCHANGED	
+p10.con.ctrl.remove_unknown	OK	0x0	0x57	
+p10.con.ctrl.ignore_ctrl_c	OK	0x1	UNCHANGED	
+p10.con.ctrl.restore_ctrl_c	OK	0x1	UNCHANGED	
+p10.con.ctrl.generate_bad_event	OK	0x0	0x57	
+p10.con.proclist.null	OK	0x0	0x57	
+p10.con.proclist.null_count_1	OK	0x0	0x57	
+p10.con.open.conin	OK	0x1	UNCHANGED	own=1
+p10.con.open.conout	OK	0x1	UNCHANGED	own=1
+p10.con.sb.create_bad_flags	OK	0x1	UNCHANGED	
+p10.con.sb.create_with_data	OK	0x1	UNCHANGED	
+p10.con.sb.create	OK	0x1	UNCHANGED	
+p10.con.sb.file_type	OK	0x2	UNCHANGED	
+p10.con.sb.mode_default	OK	0x1	UNCHANGED	mode=0x3
+p10.con.sb.mode_set	OK	0x1	UNCHANGED	
+p10.con.sb.mode_set_bad	OK	0x0	0x57	
+p10.con.sb.input_call	OK	0x0	0x6	
+p10.con.sb.info	OK	0x1	UNCHANGED	size_gt0=1 cur=0,0
+p10.con.sb.fill_char	OK	0x1	UNCHANGED	n=5
+p10.con.sb.read_char	OK	0x1	UNCHANGED	n=6 match=1
+p10.con.sb.fill_attr	OK	0x1	UNCHANGED	n=4
+p10.con.sb.read_attr	OK	0x1	UNCHANGED	n=4 a0=0x1e a3=0x1e
+p10.con.sb.write_console	OK	0x1	UNCHANGED	n=6 cur=1,1
+p10.con.sb.cursor_set	OK	0x1	UNCHANGED	
+p10.con.sb.cursor_oob	OK	0x0	0x57	
+p10.con.sb.cursor_negative	OK	0x0	0x57	
+p10.con.sb.attr_set	OK	0x1	UNCHANGED	
+p10.con.sb.attr_bad	OK	0x0	0x57	
+p10.con.sb.cursor_size_0	OK	0x0	0x57	
+p10.con.sb.cursor_size_101	OK	0x0	0x57	
+p10.con.sb.size_0x0	OK	0x0	0x57	
+p10.con.sb.window_bad_rect	OK	0x0	0x57	
+p10.con.sb.info_null	EXC	0xc0000005	-	
+p10.con.sb.close	OK	0x1	UNCHANGED	
+p10.con.pty.exported	OK	0x1	UNCHANGED	
+p10.con.pty.create_size_0x0	OK	0x80070057	UNCHANGED	out=0
+p10.con.pty.create_size_40x0	OK	0x80070057	UNCHANGED	out=0
+p10.con.pty.create_size_0x25	OK	0x80070057	UNCHANGED	out=0
+p10.con.pty.create_size_negative	OK	0x0	UNCHANGED	out=1
+p10.con.pty.create_null_out	OK	0x80070057	UNCHANGED	out=0
+p10.con.pty.create_both_null	OK	0x80070057	UNCHANGED	out=0
+p10.con.pty.create_both_invalid	OK	0x80070057	UNCHANGED	out=0
+p10.con.pty.create_both_bogus	OK	0x80070006	UNCHANGED	out=0
+p10.con.pty.create_bogus_in	OK	0x80070006	UNCHANGED	out=0
+p10.con.pty.create_bogus_out	OK	0x80070006	UNCHANGED	out=0
+p10.con.pty.create_ok	OK	0x0	UNCHANGED	out=1
+p10.con.pty.resize_ok	OK	0x0	UNCHANGED	
+p10.con.pty.resize_0x0	OK	0x0	UNCHANGED	
+p10.con.pty.resize_negative	OK	0x80070057	UNCHANGED	
+p10.con.pty.resize_null	OK	0x80070057	UNCHANGED	
+p10.con.pty.close	OK	0x1	UNCHANGED	
+p10.con.pty.close_null	OK	0x1	UNCHANGED	
+p10.wow64.self.IsWow64Process	OK	0x1	UNCHANGED	wow=0
+p10.wow64.self.IsWow64Process2	OK	0x1	UNCHANGED	proc=0x0 native=0x8664
+p10.wow64.self.IsWow64Process2_null_native	OK	0x1	UNCHANGED	proc=0x0
+p10.wow64.self.RtlWow64GetProcessMachines	OK	0x0	UNCHANGED	proc=0x0 native=0x8664
+p10.wow64.self.qip26	OK	0x0	UNCHANGED	nonzero=0
+p10.wow64.self.ProcessMachineTypeInfo	OK	0x1	UNCHANGED	machine=0x8664 attr=0x3
+p10.wow64.IsWow64Process.bogus	OK	0x0	0x6	
+p10.wow64.IsWow64Process.null_handle	OK	0x1	UNCHANGED	
+p10.wow64.IsWow64Process.null_out	EXC	0xc0000005	-	
+p10.wow64.IsWow64Process2.bogus	OK	0x0	0x6	
+p10.wow64.IsWow64Process2.null_out	EXC	0xc0000005	-	
+p10.wow64.qip26.bogus	OK	0xc0000008	UNCHANGED	
+p10.wow64.qip26.short	OK	0xc0000004	UNCHANGED	
+p10.wow64.qip26.null	OK	0xc0000005	UNCHANGED	
+p10.wow64.GetProcessInformation.machine_short	OK	0x0	0x18	
+p10.wow64.teb.wow32_reserved	OK	0x1	UNCHANGED	
+p10.wow64.dir.full	OK	0x9	UNCHANGED	match=1
+p10.wow64.dir.size_query	OK	0xa	UNCHANGED	
+p10.wow64.dir.small	OK	0xa	UNCHANGED	
+p10.wow64.dir2.i386	OK	0x9	UNCHANGED	tail=\SysWOW64
+p10.wow64.guest.i386	OK	0x0	UNCHANGED	sup=1
+p10.wow64.machattr.i386	OK	0x0	UNCHANGED	attr=0x5
+p10.wow64.dir2.amd64	OK	0x0	0xa0	
+p10.wow64.guest.amd64	OK	0x0	UNCHANGED	sup=0
+p10.wow64.machattr.amd64	OK	0x0	UNCHANGED	attr=0x3
+p10.wow64.dir2.armnt	OK	0x9	UNCHANGED	tail=\SysArm32
+p10.wow64.guest.armnt	OK	0x0	UNCHANGED	sup=0
+p10.wow64.machattr.armnt	OK	0x0	UNCHANGED	attr=0x0
+p10.wow64.dir2.arm64	OK	0x0	0xa0	
+p10.wow64.guest.arm64	OK	0x0	UNCHANGED	sup=0
+p10.wow64.machattr.arm64	OK	0x0	UNCHANGED	attr=0x0
+p10.wow64.dir2.unknown_0	OK	0x0	0xa0	
+p10.wow64.guest.unknown_0	OK	0x0	UNCHANGED	sup=0
+p10.wow64.machattr.unknown_0	OK	0x0	UNCHANGED	attr=0x0
+p10.wow64.dir2.host_1	OK	0x9	UNCHANGED	tail=\system32
+p10.wow64.guest.host_1	OK	0x0	UNCHANGED	sup=0
+p10.wow64.machattr.host_1	OK	0x0	UNCHANGED	attr=0x0
+p10.wow64.dir2.bad_ffff	OK	0x0	0xa0	
+p10.wow64.guest.bad_ffff	OK	0x0	UNCHANGED	sup=0
+p10.wow64.machattr.bad_ffff	OK	0x0	UNCHANGED	attr=0x0
+p10.wow64.dir2.small	OK	0xa	UNCHANGED	
+p10.wow64.dir.sysnative_visible	OK	0x0	0x2	
+p10.wow64.dir.syswow64_visible	OK	0x1	UNCHANGED	
+p10.wow64.fsredir.disable	OK	0x0	0x1	old=0x5555
+p10.wow64.fsredir.disable_nested	OK	0x0	0x1	old=0x5555
+p10.wow64.fsredir.revert_nested	OK	0x0	0x1	
+p10.wow64.fsredir.revert	OK	0x0	0x1	
+p10.wow64.fsredir.disable_null	OK	0x0	0x1	
+p10.wow64.fsredir.enable_true	OK	0x0	0x1	
+p10.wow64.fsredir.rtl_null_old	OK	0xc0000002	UNCHANGED	
+p10.wow64.fsredir.rtl_enable	OK	0xc0000002	UNCHANGED	
+p10.wow64.sysinfo.arch	OK	0x9	UNCHANGED	native=0x9
+p10.wow64.sysinfo.type	OK	0x21d8	UNCHANGED	native=0x21d8
+p10.wow64.sysinfo.page	OK	0x1000	UNCHANGED	native=0x1000
+p10.wow64.sysinfo.granularity	OK	0x10000	UNCHANGED	native=0x10000
+p10.wow64.sysinfo.min_addr	OK	0x10000	UNCHANGED	native=0x10000
+p10.wow64.sysinfo.max_addr_low32	OK	0xfffeffff	UNCHANGED	native=0xfffeffff
+p10.wow64.sysinfo.same_cpu_count	OK	0x1	UNCHANGED	native=0x0
+p10.wow64.env.arch_is_x86	OK	0x0	UNCHANGED	
+p10.wow64.env.archiW6432_is_amd64	OK	0x0	UNCHANGED	
+p10.wow64.env.program_w6432	OK	0x1	UNCHANGED	
+p10.wow64.ntdll_export.NtWow64ReadVirtualMemory64	OK	0x0	UNCHANGED	
+p10.wow64.ntdll_export.NtWow64QueryInformationProcess64	OK	0x0	UNCHANGED	
+p10.wow64.ntdll_export.NtWow64GetNativeSystemInformation	OK	0x0	UNCHANGED	
+p10.wow64.ntdll_export.Wow64Transition	OK	0x0	UNCHANGED	
+p10.wow64.ntdll_export.RtlWow64GetThreadContext	OK	0x1	UNCHANGED	
+p10.wow64.ntdll_export.RtlWow64SetThreadContext	OK	0x1	UNCHANGED	
+p10.wow64.ntdll_export.RtlWow64GetThreadSelectorEntry	OK	0x1	UNCHANGED	
+p10.wow64.ntdll_export.RtlWow64IsWowGuestMachineSupported	OK	0x1	UNCHANGED	
+p10.wow64.ntdll_export.RtlWow64GetCurrentMachine	OK	0x1	UNCHANGED	
+p10.wow64.ntdll_export.RtlWow64CallFunction64	OK	0x1	UNCHANGED	
+p10.wow64.rtl.current_machine	OK	0x8664	UNCHANGED	
+p10.wow64.ctx.get_suspended	OK	0x0	0x57	
+p10.wow64.ctx.eip_set	OK	0x0	UNCHANGED	
+p10.wow64.ctx.set_suspended	OK	0x0	0x57	
+p10.wow64.ctx.get_null	OK	0x0	0x57	
+p10.wow64.ctx.suspend_again	OK	0x1	UNCHANGED	
+p10.wow64.ctx.thread_ends	OK	0x0	UNCHANGED	
+p10.wow64.ctx.get_bogus	OK	0x0	0x6	
+p10.wow64.ctx.set_bogus	OK	0x0	0x6	
+p10.wow64.ctx.suspend_bogus	OK	0xffffffff	0x6	
+p10.wow64.ctx.selector_bogus	OK	0x1	UNCHANGED	
+p10.wow64.ctx.native_selector_cs	OK	0x0	0x32	
+p10.wow64.bintype.self	OK	0x1	UNCHANGED	type=6
+p10.wow64.bintype.text	OK	0x0	0xc1	
+p10.wow64.bintype.missing	OK	0x0	0x2	
+p10.wow64.child.create	OK	0x1	UNCHANGED	
+p10.wow64.child.IsWow64Process	OK	0x1	UNCHANGED	wow=1
+p10.wow64.child.IsWow64Process2	OK	0x1	UNCHANGED	proc=0x14c native=0x8664
+p10.wow64.child.IsWow64Process2_null_native	OK	0x1	UNCHANGED	proc=0x14c
+p10.wow64.child.RtlWow64GetProcessMachines	OK	0x0	UNCHANGED	proc=0x14c native=0x8664
+p10.wow64.child.qip26	OK	0x0	UNCHANGED	nonzero=1
+p10.wow64.child.ProcessMachineTypeInfo	OK	0x1	UNCHANGED	machine=0x14c attr=0x5
+p10.wow64.child.Wow64GetThreadContext	OK	0x1	UNCHANGED	cs=0x23
+p10.wow64.child.GetThreadContext	OK	0x1	UNCHANGED	cs=0x33
+p10.wow64.child.terminate	OK	0x1	UNCHANGED	
+p10.wow64.child.ended	OK	0x0	UNCHANGED	
+p10.wow64.child.exit_code	OK	0x4d	UNCHANGED	
+p11.shell.canon.00	OK	0x1	UNCHANGED	C:\b
+p11.shell.canon.01	OK	0x1	UNCHANGED	C:\a\b
+p11.shell.canon.02	OK	0x1	UNCHANGED	C:\
+p11.shell.canon.03	OK	0x1	UNCHANGED	C:\b
+p11.shell.canon.04	OK	0x1	UNCHANGED	\
+p11.shell.canon.05	OK	0x1	UNCHANGED	\
+p11.shell.canon.06	OK	0x1	UNCHANGED	\
+p11.shell.canon.07	OK	0x1	UNCHANGED	\\srv\x
+p11.shell.canon.08	OK	0x1	UNCHANGED	C:\a\b
+p11.shell.canon.09	OK	0x1	UNCHANGED	C:\
+p11.shell.canon.10	OK	0x1	UNCHANGED	/a/../b
+p11.shell.canon.11	OK	0x1	UNCHANGED	C:\b
+p11.shell.canon.null_src	OK	0x0	0x57	b0=0
+p11.shell.canon.null_dst	OK	0x0	0x57	
+p11.shell.combine.00	OK	0x1	UNCHANGED	C:\a\b
+p11.shell.combine.01	OK	0x1	UNCHANGED	C:\a\b
+p11.shell.combine.02	OK	0x1	UNCHANGED	C:\b
+p11.shell.combine.03	OK	0x1	UNCHANGED	D:\b
+p11.shell.combine.04	OK	0x1	UNCHANGED	C:\b
+p11.shell.combine.05	OK	0x1	UNCHANGED	C:\a
+p11.shell.combine.06	OK	0x1	UNCHANGED	b
+p11.shell.combine.07	OK	0x1	UNCHANGED	\\srv\sh
+p11.shell.combine.08	OK	0x1	UNCHANGED	\c
+p11.shell.combine.09	OK	0x1	UNCHANGED	C:\a
+p11.shell.combine.10	OK	0x0	UNCHANGED	
+p11.shell.match.00	OK	0x1	UNCHANGED	
+p11.shell.match.01	OK	0x1	UNCHANGED	
+p11.shell.match.02	OK	0x1	UNCHANGED	
+p11.shell.match.03	OK	0x1	UNCHANGED	
+p11.shell.match.04	OK	0x1	UNCHANGED	
+p11.shell.match.05	OK	0x1	UNCHANGED	
+p11.shell.match.06	OK	0x0	UNCHANGED	
+p11.shell.match.07	OK	0x1	UNCHANGED	
+p11.shell.match.08	OK	0x1	UNCHANGED	
+p11.shell.match.09	OK	0x1	UNCHANGED	
+p11.shell.ext.00	OK	0x1	UNCHANGED	.txt
+p11.shell.ext.01	OK	0x1	UNCHANGED	
+p11.shell.ext.02	OK	0x1	UNCHANGED	.gz
+p11.shell.ext.03	OK	0x1	UNCHANGED	.hidden
+p11.shell.ext.04	OK	0x1	UNCHANGED	.
+p11.shell.ext.05	OK	0x1	UNCHANGED	
+p11.shell.ext.06	OK	0x1	UNCHANGED	
+p11.shell.cch.canon.00	OK	0x0	UNCHANGED	C:\b
+p11.shell.cch.canon.01	OK	0x0	UNCHANGED	C:\b
+p11.shell.cch.canon.02	OK	0x0	UNCHANGED	C:\a\b
+p11.shell.cch.canon.03	OK	0x0	UNCHANGED	\\s\x
+p11.shell.cch.canon.04	OK	0x0	UNCHANGED	C:\a
+p11.shell.cch.canon.05	OK	0x0	UNCHANGED	\
+p11.shell.cch.canon.06	OK	0x0	UNCHANGED	\
+p11.shell.cch.canon.07	OK	0x0	UNCHANGED	C:\a\
+p11.shell.cch.canon.08	OK	0x0	UNCHANGED	\\?\C:\a
+p11.shell.cch.canon.09	OK	0x0	UNCHANGED	C:\a
+p11.shell.cch.canon.10	OK	0x8007007a	UNCHANGED	
+p11.shell.cch.canon.11	OK	0x80070057	UNCHANGED	x
+p11.shell.cch.canon.12	EXC	0xc0000005	-	
+p11.shell.cch.canon.13	OK	0x80070057	UNCHANGED	
+p11.shell.cch.canon.14	OK	0x0	UNCHANGED	C:\a
+p11.shell.cch.canon.15	OK	0x0	UNCHANGED	C:\*\x
+p11.shell.cch.combine.00	OK	0x0	UNCHANGED	C:\a\b
+p11.shell.cch.combine.01	OK	0x0	UNCHANGED	C:\b
+p11.shell.cch.combine.02	OK	0x0	UNCHANGED	D:\b
+p11.shell.cch.combine.03	OK	0x0	UNCHANGED	C:\b
+p11.shell.cch.combine.04	OK	0x0	UNCHANGED	b
+p11.shell.cch.combine.05	OK	0x0	UNCHANGED	C:\a
+p11.shell.cch.combine.06	OK	0x80070057	UNCHANGED	
+p11.shell.cch.combine.07	OK	0x8007007a	UNCHANGED	
+p11.shell.cch.combine.08	OK	0x0	UNCHANGED	\\s\h\x
+p11.shell.cch.combine.09	OK	0x0	UNCHANGED	\
+p11.shell.url.UrlCanonicalizeW.00	OK	0x0	UNCHANGED	n=10 http://a/c
+p11.shell.url.UrlCanonicalizeW.01	OK	0x0	UNCHANGED	n=12 http://a/b/c
+p11.shell.url.UrlCanonicalizeW.02	OK	0x0	UNCHANGED	n=27 http://www.example.com/Path
+p11.shell.url.UrlCanonicalizeW.03	OK	0x0	UNCHANGED	n=14 http://a/b%20c
+p11.shell.url.UrlCanonicalizeW.04	OK	0x0	UNCHANGED	n=14 http://a/b%20c
+p11.shell.url.UrlCanonicalizeW.05	OK	0x0	UNCHANGED	n=10 http://a/A
+p11.shell.url.UrlCanonicalizeW.06	OK	0x0	UNCHANGED	n=12 file:///c:/b
+p11.shell.url.UrlCanonicalizeW.07	OK	0x0	UNCHANGED	n=18 file:///c:/a%20b/c
+p11.shell.url.UrlCanonicalizeW.08	OK	0x0	UNCHANGED	n=9 http://a/
+p11.shell.url.UrlCanonicalizeW.09	OK	0x0	UNCHANGED	n=10 mailto:x@y
+p11.shell.url.UrlCanonicalizeW.10	OK	0x0	UNCHANGED	n=16 http://a/b?q=1#f
+p11.shell.url.UrlCanonicalizeW.11	OK	0x0	UNCHANGED	n=9 http://a/
+p11.shell.url.UrlCanonicalizeW.12	OK	0x0	UNCHANGED	n=0 
+p11.shell.url.UrlCanonicalizeW.13	OK	0x0	UNCHANGED	n=15 http://a/b/../c
+p11.shell.url.UrlCanonicalizeW.14	OK	0x0	UNCHANGED	n=13 http://a/%zz%
+p11.shell.url.UrlCanonicalizeW.15	OK	0x0	UNCHANGED	n=12 http://a/%FC
+p11.shell.url.UrlCanonicalizeW.16	OK	0x0	UNCHANGED	n=13 file://c:\a b
+p11.shell.url.UrlCanonicalizeW.17	OK	0x0	UNCHANGED	n=3 a/b
+p11.shell.url.UrlCreateFromPathW.18	OK	0x0	UNCHANGED	n=18 file:///C:/a%20b/c
+p11.shell.url.UrlCreateFromPathW.19	OK	0x0	UNCHANGED	n=18 file://srv/share/x
+p11.shell.url.UrlCreateFromPathW.20	OK	0x0	UNCHANGED	n=8 file:a/b
+p11.shell.url.UrlCreateFromPathW.21	OK	0x0	UNCHANGED	n=10 file:///C:
+p11.shell.url.UrlCreateFromPathW.22	OK	0x0	UNCHANGED	n=5 file:
+p11.shell.url.UrlCreateFromPathW.23	OK	0x1	UNCHANGED	n=8 http://x
+p11.shell.url.UrlCreateFromPathW.24	OK	0x0	UNCHANGED	n=21 file:///C:/a%2520%23b
+p11.shell.url.PathCreateFromUrlW.25	OK	0x0	UNCHANGED	n=6 C:\a b
+p11.shell.url.PathCreateFromUrlW.26	OK	0x0	UNCHANGED	n=4 C:\a
+p11.shell.url.PathCreateFromUrlW.27	OK	0x0	UNCHANGED	n=13 \\srv\share\x
+p11.shell.url.PathCreateFromUrlW.28	OK	0x0	UNCHANGED	n=4 C:\a
+p11.shell.url.PathCreateFromUrlW.29	OK	0x0	UNCHANGED	n=4 C:\a
+p11.shell.url.PathCreateFromUrlW.30	OK	0x80070057	UNCHANGED	n=260 
+p11.shell.url.PathCreateFromUrlW.31	OK	0x80070057	UNCHANGED	n=260 
+p11.shell.url.UrlCanonicalizeW.smallbuf	OK	0x80004003	UNCHANGED	n=19
+p11.shell.url.UrlCanonicalizeW.null	OK	0x80070057	UNCHANGED	
+p11.shell.url.UrlCreateFromPathW.smallbuf	OK	0x80004003	UNCHANGED	n=19
+p11.shell.url.UrlCreateFromPathW.null	OK	0x80070057	UNCHANGED	
+p11.shell.url.combine.00	OK	0x0	UNCHANGED	file:///g:h
+p11.shell.url.combine.01	OK	0x0	UNCHANGED	http://a/b/c/g
+p11.shell.url.combine.02	OK	0x0	UNCHANGED	http://a/b/c/g
+p11.shell.url.combine.03	OK	0x0	UNCHANGED	http://a/b/c/g/
+p11.shell.url.combine.04	OK	0x0	UNCHANGED	http://a/g
+p11.shell.url.combine.05	OK	0x0	UNCHANGED	http://g/
+p11.shell.url.combine.06	OK	0x0	UNCHANGED	http://a/b/c/d;p?y
+p11.shell.url.combine.07	OK	0x0	UNCHANGED	http://a/b/c/g?y
+p11.shell.url.combine.08	OK	0x0	UNCHANGED	http://a/b/c/d;p?q#s
+p11.shell.url.combine.09	OK	0x0	UNCHANGED	http://a/b/c/g#s
+p11.shell.url.combine.10	OK	0x0	UNCHANGED	http://a/b/
+p11.shell.url.combine.11	OK	0x0	UNCHANGED	http://a/b/g
+p11.shell.url.combine.12	OK	0x0	UNCHANGED	http://a/g
+p11.shell.url.combine.13	OK	0x0	UNCHANGED	http://a/b/c/
+p11.shell.url.combine.14	OK	0x0	UNCHANGED	http://a/g
+p11.shell.url.is.00	OK	0x1	UNCHANGED	
+p11.shell.url.is.01	OK	0x0	UNCHANGED	
+p11.shell.url.is.02	OK	0x1	UNCHANGED	
+p11.shell.url.is.03	OK	0x0	UNCHANGED	
+p11.shell.url.is.04	OK	0x1	UNCHANGED	
+p11.shell.url.is.05	OK	0x1	UNCHANGED	
+p11.shell.url.is.06	OK	0x0	UNCHANGED	
+p11.shell.url.is.07	OK	0x1	UNCHANGED	
+p11.shell.url.is.08	OK	0x0	UNCHANGED	
+p11.shell.url.is.09	OK	0x1	UNCHANGED	
+p11.shell.url.is.10	OK	0x0	UNCHANGED	
+p11.shell.folder.windows	OK	0x0	UNCHANGED	set=1 suffix=1
+p11.shell.folder.system	OK	0x0	UNCHANGED	set=1 suffix=1
+p11.shell.folder.systemx86	OK	0x0	UNCHANGED	set=1 suffix=1
+p11.shell.folder.pf	OK	0x0	UNCHANGED	set=1 suffix=1
+p11.shell.folder.pfx86	OK	0x0	UNCHANGED	set=1 suffix=1
+p11.shell.folder.appdata	OK	0x0	UNCHANGED	set=1 suffix=1
+p11.shell.folder.local	OK	0x0	UNCHANGED	set=1 suffix=1
+p11.shell.folder.common_appdata	OK	0x0	UNCHANGED	set=1 suffix=1
+p11.shell.folder.bad_7fff	OK	0x80070057	UNCHANGED	set=0 suffix=1
+p11.shell.folder.bad_ff	OK	0x80070057	UNCHANGED	set=0 suffix=1
+p11.shell.folder.windows_default	OK	0x0	UNCHANGED	set=1 suffix=1
+p11.shell.folder.bad_type	OK	0x0	UNCHANGED	set=1 suffix=1
+p11.shell.item.windir	OK	0x0	UNCHANGED	obj=1
+p11.shell.item.slash	OK	0x80070057	UNCHANGED	obj=0
+p11.shell.item.trailing	OK	0x0	UNCHANGED	obj=1
+p11.shell.item.root	OK	0x0	UNCHANGED	obj=1
+p11.shell.item.missing	OK	0x80070002	UNCHANGED	obj=0
+p11.shell.item.missing_deep	OK	0x80070002	UNCHANGED	obj=0
+p11.shell.item.empty	OK	0x0	UNCHANGED	obj=1
+p11.shell.item.null	OK	0x80070057	UNCHANGED	obj=0
+p11.shell.item.bare	OK	0x80070002	UNCHANGED	obj=0
+p11.shell.item.this_pc	OK	0x0	UNCHANGED	obj=1
+p11.shell.item.bad_clsid	OK	0x80070057	UNCHANGED	obj=0
+p11.shell.item.name.normal	OK	0x0	UNCHANGED	Windows
+p11.shell.item.name.parse_rel	OK	0x0	UNCHANGED	Windows
+p11.shell.item.name.parse_abs	OK	0x0	UNCHANGED	C:\Windows
+p11.shell.item.name.edit_rel	OK	0x0	UNCHANGED	Windows
+p11.shell.item.name.edit_abs	OK	0x0	UNCHANGED	C:\Windows
+p11.shell.item.name.fspath	OK	0x0	UNCHANGED	C:\Windows
+p11.shell.item.name.url	OK	0x0	UNCHANGED	file:///C:/Windows
+p11.shell.item.attr	OK	0x0	UNCHANGED	a=60000000
+p11.shell.item.parent	OK	0x0	UNCHANGED	C:\
+p11.shell.item.compare_equal	OK	0x0	UNCHANGED	order=0
+p11.shell.assoc.txt.2	OK	0x0	UNCHANGED	set=1
+p11.shell.assoc.txt.3	OK	0x0	UNCHANGED	set=1
+p11.shell.assoc.exe.2	OK	0x0	UNCHANGED	%1
+p11.shell.assoc.exe.3	OK	0x0	UNCHANGED	Application
+p11.shell.assoc.none.2	OK	0x0	UNCHANGED	set=1
+p11.shell.assoc.none.3	OK	0x0	UNCHANGED	set=1
+p11.shell.assoc.size_query	OK	0x1	UNCHANGED	n=8
+p11.shell.assoc.smallbuf	OK	0x8007007a	UNCHANGED	n=8
+p11.shell.assoc.bad_str	OK	0x80070057	UNCHANGED	
+p11.shell.assoc.null	OK	0x80070057	UNCHANGED	
+p11.shell.exec.missing_file	OK	0x0	0x2	inst=2
+p11.shell.exec.missing_dir	OK	0x0	0x2	inst=2
+p11.shell.exec.bad_verb	OK	0x0	0x483	inst=31
+p11.shell.exec.bad_size	OK	0x0	0x5	inst=5
+p11.shell.lnk.create.shelllinkw	OK	0x0	UNCHANGED	obj=1
+p11.shell.lnk.create.shelllinka	OK	0x0	UNCHANGED	obj=1
+p11.shell.lnk.create.persistfile	OK	0x0	UNCHANGED	obj=1
+p11.shell.lnk.create.persiststream	OK	0x0	UNCHANGED	obj=1
+p11.shell.lnk.create.datalist	OK	0x0	UNCHANGED	obj=1
+p11.shell.lnk.create.propstore	OK	0x0	UNCHANGED	obj=1
+p11.shell.lnk.create.bogus	OK	0x80004002	UNCHANGED	obj=0
+p11.shell.lnk.fresh.desc	OK	0x0	UNCHANGED	
+p11.shell.lnk.fresh.workdir	OK	0x0	UNCHANGED	
+p11.shell.lnk.fresh.args	OK	0x0	UNCHANGED	
+p11.shell.lnk.fresh.path	OK	0x1	UNCHANGED	
+p11.shell.lnk.fresh.hotkey_show	OK	0x0	UNCHANGED	hk=0 show=1
+p11.shell.lnk.fresh.dirty	OK	0x1	UNCHANGED	
+p11.shell.lnk.set.path	OK	0x0	UNCHANGED	
+p11.shell.lnk.set.desc	OK	0x0	UNCHANGED	
+p11.shell.lnk.set.workdir	OK	0x0	UNCHANGED	
+p11.shell.lnk.set.args	OK	0x0	UNCHANGED	
+p11.shell.lnk.set.hotkey	OK	0x0	UNCHANGED	
+p11.shell.lnk.set.show	OK	0x0	UNCHANGED	
+p11.shell.lnk.mem.desc	OK	0x0	UNCHANGED	Titania P11 link
+p11.shell.lnk.mem.workdir	OK	0x0	UNCHANGED	C:\Windows
+p11.shell.lnk.mem.args	OK	0x0	UNCHANGED	-a "b c"
+p11.shell.lnk.mem.path	OK	0x0	UNCHANGED	C:\Windows\notepad.exe
+p11.shell.lnk.mem.hotkey_show	OK	0x0	UNCHANGED	hk=641 show=7
+p11.shell.lnk.mem.dirty	OK	0x0	UNCHANGED	
+p11.shell.lnk.save	OK	0x0	UNCHANGED	
+p11.shell.lnk.file_header	OK	0x1	UNCHANGED	4c0000000114020000000000c000000000000046
+p11.shell.lnk.saved_dirty	OK	0x1	UNCHANGED	
+p11.shell.lnk.load	OK	0x0	UNCHANGED	
+p11.shell.lnk.loaded.desc	OK	0x0	UNCHANGED	Titania P11 link
+p11.shell.lnk.loaded.workdir	OK	0x0	UNCHANGED	C:\Windows
+p11.shell.lnk.loaded.args	OK	0x0	UNCHANGED	-a "b c"
+p11.shell.lnk.loaded.path	OK	0x0	UNCHANGED	C:\Windows\notepad.exe
+p11.shell.lnk.loaded.hotkey_show	OK	0x0	UNCHANGED	hk=641 show=7
+p11.shell.lnk.loaded.dirty	OK	0x1	UNCHANGED	
+p11.shell.lnk.roundtrip	OK	0x1	UNCHANGED	
+p11.shell.lnk.load_missing	OK	0x80070002	UNCHANGED	
+p11.shell.lnk.load_garbage	OK	0x80004005	UNCHANGED	
+p11.cred.read.missing	OK	0x0	0x490	
+p11.cred.delete.missing	OK	0x0	0x490	
+p11.cred.write.bad_type0	OK	0x0	0x57	
+p11.cred.write.bad_type99	OK	0x0	0x57	
+p11.cred.write.bad_persist0	OK	0x0	0x57	
+p11.cred.write.bad_persist9	OK	0x0	0x57	
+p11.cred.write.big_blob	OK	0x0	0x6f7	
+p11.cred.write.null_target	OK	0x0	0x57	
+p11.cred.write.bad_flags	OK	0x0	0x57	
+p11.cred.write.ok	OK	0x1	UNCHANGED	
+p11.cred.read.ok	OK	0x1	UNCHANGED	f=0 t=1 p=1 a=0 blob=1 user=1 comment=1 TitaniaOracleP11_TestCred
+p11.cred.read.other_case	OK	0x1	UNCHANGED	f=0 t=1 p=1 a=0 blob=1 user=1 comment=1 TitaniaOracleP11_TestCred
+p11.cred.read.bad_type0	OK	0x0	0x57	
+p11.cred.read.bad_type99	OK	0x0	0x57	
+p11.cred.read.other_type	OK	0x0	0x490	
+p11.cred.read.bad_flags	OK	0x1	UNCHANGED	f=0 t=1 p=1 a=0 blob=1 user=1 comment=1 TitaniaOracleP11_TestCred
+p11.cred.read.null_target	OK	0x0	0x57	
+p11.cred.write.overwrite_attr	OK	0x1	UNCHANGED	blob=2 n=1 attr=1
+p11.cred.write.preserve_blob	OK	0x1	UNCHANGED	blob=2
+p11.cred.enum.prefix	OK	0x1	UNCHANGED	n=1
+p11.cred.enum.exact	OK	0x1	UNCHANGED	n=1
+p11.cred.enum.none	OK	0x0	0x490	n=0
+p11.cred.enum.bad_flags	OK	0x0	0x57	n=0
+p11.cred.delete.bad_type	OK	0x0	0x57	
+p11.cred.delete.ok	OK	0x1	UNCHANGED	
+p11.cred.delete.again	OK	0x0	0x490	
+p11.cred.str2bin.b64	OK	0x1	UNCHANGED	n=5 skip=0 fl=1 0102030405
+p11.cred.str2bin.b64_nopad	OK	0x1	UNCHANGED	n=5 skip=0 fl=1 0102030405
+p11.cred.str2bin.b64_bad	OK	0x0	0xd	
+p11.cred.str2bin.b64_strict_ok	OK	0x1	UNCHANGED	n=5 skip=0 fl=1 0102030405
+p11.cred.str2bin.b64_strict_bad	OK	0x0	0xd	
+p11.cred.str2bin.b64_empty	OK	0x0	0x57	
+p11.cred.str2bin.hdr	OK	0x1	UNCHANGED	n=5 skip=0 fl=0 0102030405
+p11.cred.str2bin.hdr_lead	OK	0x1	UNCHANGED	n=5 skip=6 fl=0 0102030405
+p11.cred.str2bin.hdr_none	OK	0x0	0xd	
+p11.cred.str2bin.hdr_noend	OK	0x0	0xd	
+p11.cred.str2bin.hex	OK	0x1	UNCHANGED	n=4 skip=0 fl=4 010203ff
+p11.cred.str2bin.hex_bad	OK	0x0	0xd	
+p11.cred.str2bin.hexraw	OK	0x1	UNCHANGED	n=3 skip=0 fl=c 0102ff
+p11.cred.str2bin.hexraw_bad	OK	0x0	0xd	
+p11.cred.str2bin.hexany	OK	0x1	UNCHANGED	n=3 skip=0 fl=4 0102ff
+p11.cred.str2bin.any_b64	OK	0x1	UNCHANGED	n=5 skip=0 fl=1 0102030405
+p11.cred.str2bin.any_hdr	OK	0x1	UNCHANGED	n=5 skip=0 fl=0 0102030405
+p11.cred.str2bin.bad_flags	OK	0x0	0xd	
+p11.cred.str2bin.size_query	OK	0x1	UNCHANGED	n=5
+p11.cred.str2bin.smallbuf	OK	0x0	0xd	n=2
+p11.cred.str2bin.null	OK	0x0	0x57	
+p11.cred.bin2str.hdr	OK	0x1	UNCHANGED	n=66 -----BEGIN CERTIFICATE-----~~AAECA0E=~~-----END CERTIFICATE-----~~
+p11.cred.bin2str.b64	OK	0x1	UNCHANGED	n=10 AAECA0E=~~
+p11.cred.bin2str.b64_nocrlf	OK	0x1	UNCHANGED	n=8 AAECA0E=
+p11.cred.bin2str.binary	OK	0x1	UNCHANGED	n=4 ??
+p11.cred.bin2str.hex	OK	0x1	UNCHANGED	n=63 00 01 02 03 41 7f 80 ff  fb fe 0a 0b 0c 0d 0e 0f~~10 11 12 13~~
+p11.cred.bin2str.hexascii	OK	0x1	UNCHANGED	n=57 00 01 02 03                                        ....~~
+p11.cred.bin2str.hexraw	OK	0x1	UNCHANGED	n=42 00010203417f80fffbfe0a0b0c0d0e0f10111213~~
+p11.cred.bin2str.hexraw_nocrlf	OK	0x1	UNCHANGED	n=40 00010203417f80fffbfe0a0b0c0d0e0f10111213
+p11.cred.bin2str.b64uri	OK	0x1	UNCHANGED	n=16 AAECA0F_gP_7_g~~
+p11.cred.bin2str.empty	OK	0x0	0x57	
+p11.cred.bin2str.bad	OK	0x0	0x57	
+p11.cred.bin2str.size_query	OK	0x1	UNCHANGED	n=11
+p11.cred.bin2str.smallbuf	OK	0x0	0xea	n=4
+p11.cred.asn1.enc.bc2_false	OK	0x1	UNCHANGED	3000
+p11.cred.asn1.enc.bc2_ca_len	OK	0x1	UNCHANGED	30060101ff020103
+p11.cred.asn1.enc.int0	OK	0x1	UNCHANGED	020100
+p11.cred.asn1.enc.int128	OK	0x1	UNCHANGED	02020080
+p11.cred.asn1.enc.intneg	OK	0x1	UNCHANGED	0202ff7f
+p11.cred.asn1.enc.intmax	OK	0x1	UNCHANGED	02047fffffff
+p11.cred.asn1.enc.octet	OK	0x1	UNCHANGED	0403010203
+p11.cred.asn1.enc.bad_type	OK	0x0	0x2	
+p11.cred.asn1.enc.bad_encoding	OK	0x0	0x2	
+p11.cred.asn1.enc.bad_oid	OK	0x0	0x2	
+p11.cred.asn1.enc.size_query	OK	0x1	UNCHANGED	n=5
+p11.cred.asn1.enc.smallbuf	OK	0x0	0xea	n=5
+p11.cred.asn1.dec.int	OK	0x1	UNCHANGED	v=127 n=4
+p11.cred.asn1.dec.int_neg	OK	0x1	UNCHANGED	v=-129 n=4
+p11.cred.asn1.dec.int_trunc	OK	0x0	0x80093102	
+p11.cred.asn1.dec.int_badtag	OK	0x0	0x8009310b	
+p11.cred.asn1.dec.int_empty	OK	0x0	0x80093102	
+p11.cred.asn1.dec.int_trailing	OK	0x1	UNCHANGED	v=5 n=4
+p11.cred.asn1.dec.bc2_empty	OK	0x1	UNCHANGED	ca=0 has=0 len=0
+p11.cred.asn1.dec.bc2_ca_len	OK	0x1	UNCHANGED	ca=1 has=1 len=3
+p11.cred.asn1.dec.bc2_bad	OK	0x0	0x80093102	
+p11.cred.asn1.dec.octet	OK	0x1	UNCHANGED	cb=3 010203
+p11.cred.asn1.dec.octet_badlen	OK	0x0	0x80093103	
+p11.cred.asn1.dec.bad_type	OK	0x0	0x2	
+p11.cred.asn1.dec.smallbuf	OK	0x0	0xea	n=4
+p11.cred.pfx.is.junk	OK	0x0	UNCHANGED	
+p11.cred.pfx.import.junk	OK	0x0	0x80092002	
+p11.cred.pfx.is.seq	OK	0x0	UNCHANGED	
+p11.cred.pfx.import.seq	OK	0x0	0x80092002	
+p11.cred.pfx.is.header_only	OK	0x1	UNCHANGED	
+p11.cred.pfx.import.header_only	OK	0x0	0x80092002	
+p11.cred.pfx.is.empty	OK	0x0	UNCHANGED	
+p11.cred.pfx.import.empty	OK	0x0	0x80092002	
+p11.cred.pbkdf2.sha256_c1	OK	0x0	UNCHANGED	120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b
+p11.cred.pbkdf2.sha256_c2	OK	0x0	UNCHANGED	ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43
+p11.cred.pbkdf2.sha256_c4096	OK	0x0	UNCHANGED	c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a
+p11.cred.pbkdf2.sha1_c1	OK	0x0	UNCHANGED	0c60c80f961f0e71f3a9b524af6012062fe037a6
+p11.cred.pbkdf2.sha512_c1	OK	0x0	UNCHANGED	867f70cf1ade02cff3752599a3a53dc4af34c7a669815ae5d513554e1c8cf252c02d470a285a0501bad999bfe943c08f
+p11.cred.pbkdf2.empty_pw	OK	0x0	UNCHANGED	f135c27993baf98773c5cdb40a5706ce6a345cde61b000a67858650cd6a324d7
+p11.cred.pbkdf2.iter0	OK	0xc000000d	UNCHANGED	
+p11.cred.pbkdf2.out0	OK	0xc000000d	UNCHANGED	
+p11.cred.pbkdf2.bad_flags	OK	0xc000000d	UNCHANGED	
+p11.cred.pbkdf2.no_hmac	OK	0xc0000008	UNCHANGED	
+p11.cred.pbkdf2.aes_alg	OK	0xc0000008	UNCHANGED	
+p11.cred.pbkdf2.rfc_match	OK	0x1	UNCHANGED	
+p11.cred.pbkdf2.null_handle	OK	0xc0000008	UNCHANGED	
+p11.cred.pbkdf2.pseudo_handle	OK	0x0	UNCHANGED	120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b
+p11.cred.kdf.hkdf	OK	0x0	UNCHANGED	h=0 s=0 n=42 3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865
+p11.cred.kdf.hkdf_noinfo	OK	0x0	UNCHANGED	h=0 s=0 n=42 b2a3d45126d31fb6828ef00d76c6d54e9c2bd4785e49c6ad86e327d89d0de9408eeda1cbef2b03f30e05
+p11.cred.kdf.pbkdf2	OK	0x0	UNCHANGED	h=0 s=0 n=32 bdb50e0db7312eca3e80f1528756630917641eee487b58295f97c03766ada38a
+p11.cred.kdf.sp800_108	OK	0x0	UNCHANGED	h=0 s=0 n=32 fbc46bd84abd5b51688b7b01112916b34580eec2bff6744fbbd718a405159db8
+p11.cred.kdf.bogus_alg	OK	0xc0000225	UNCHANGED	h=0 s=0 n=0 
+p11.cred.kdf.hkdf_unfinalized	OK	0xc000000d	UNCHANGED	
+p11.ipc.slot.create.plain	OK	0x0	0x7b	
+p11.ipc.slot.create.root	OK	0x0	0x7b	
+p11.ipc.slot.create.root_slash	OK	0x0	0x7b	
+p11.ipc.slot.create.empty	OK	0x0	0x3	
+p11.ipc.slot.create.file	OK	0x0	0x7b	
+p11.ipc.slot.open_noserver	OK	0x0	0x2	
+p11.ipc.slot.create.ok	OK	0x1	UNCHANGED	
+p11.ipc.slot.create.dup	OK	0x0	0xb7	
+p11.ipc.slot.info.empty	OK	0x1	UNCHANGED	max=64 next=ffffffff count=0 to=0
+p11.ipc.slot.open.ok	OK	0x1	UNCHANGED	
+p11.ipc.slot.write.hello	OK	0x1	UNCHANGED	n=5
+p11.ipc.slot.write.abc	OK	0x1	UNCHANGED	n=3
+p11.ipc.slot.write.zero	OK	0x1	UNCHANGED	n=0
+p11.ipc.slot.write.max	OK	0x1	UNCHANGED	n=64
+p11.ipc.slot.write.over	OK	0x0	0x57	n=0
+p11.ipc.slot.info.full	OK	0x1	UNCHANGED	max=64 next=5 count=4 to=0
+p11.ipc.slot.read.small	OK	0x0	0x7a	n=0 
+p11.ipc.slot.read.1	OK	0x1	UNCHANGED	n=5 hello
+p11.ipc.slot.read.2	OK	0x1	UNCHANGED	n=3 hel
+p11.ipc.slot.read.3	OK	0x1	UNCHANGED	n=0 
+p11.ipc.slot.read.4	OK	0x1	UNCHANGED	n=64 hello
+p11.ipc.slot.read.empty	OK	0x0	0x79	n=0 
+p11.ipc.slot.set_timeout	OK	0x1	UNCHANGED	
+p11.ipc.slot.info.timeout	OK	0x1	UNCHANGED	max=64 next=ffffffff count=0 to=60
+p11.ipc.slot.read.timeout60	OK	0x0	0x79	n=0 waited=1
+p11.ipc.slot.info.allnull	OK	0x1	UNCHANGED	
+p11.ipc.slot.info.bogus	OK	0x0	0x6	
+p11.ipc.slot.write.server_gone	OK	0x0	0x26	
+p11.ipc.atom.local.add	OK	0x1	UNCHANGED	
+p11.ipc.atom.local.find_case	OK	0x1	UNCHANGED	
+p11.ipc.atom.local.name_case	OK	0x1	UNCHANGED	
+p11.ipc.atom.local.name_small	OK	0x4	UNCHANGED	Tita
+p11.ipc.atom.local.refcount	OK	0x1	UNCHANGED	same=1 d1=0 still=1 d2=0 gone=1
+p11.ipc.atom.local.delete_gone	OK	0x0	0x6	
+p11.ipc.atom.local.find_gone	OK	0x0	0x2	
+p11.ipc.atom.local.add_int42	OK	0x2a	UNCHANGED	
+p11.ipc.atom.local.add_int0	OK	0x0	UNCHANGED	
+p11.ipc.atom.local.add_hash42	OK	0x2a	UNCHANGED	
+p11.ipc.atom.local.add_hash0	OK	0x0	0x57	
+p11.ipc.atom.local.add_hash49152	OK	0x0	0x57	
+p11.ipc.atom.local.add_empty	OK	0x0	0x7b	
+p11.ipc.atom.local.name_int42	OK	0x3	UNCHANGED	#42
+p11.ipc.atom.local.delete_int42	OK	0x0	UNCHANGED	
+p11.ipc.atom.local.add_len255	OK	0x1	UNCHANGED	
+p11.ipc.atom.local.add_len256	OK	0x0	0x57	
+p11.ipc.atom.global.add	OK	0x1	UNCHANGED	
+p11.ipc.atom.global.find_case	OK	0x1	UNCHANGED	
+p11.ipc.atom.global.name_case	OK	0x1	UNCHANGED	
+p11.ipc.atom.global.name_small	OK	0x5	UNCHANGED	Titan
+p11.ipc.atom.global.refcount	OK	0x1	UNCHANGED	same=1 d1=0 still=1 d2=0 gone=1
+p11.ipc.atom.global.delete_gone	OK	0x0	0x6	
+p11.ipc.atom.global.find_gone	OK	0x0	0x2	
+p11.ipc.atom.global.add_int42	OK	0x2a	UNCHANGED	
+p11.ipc.atom.global.add_int0	OK	0x0	UNCHANGED	
+p11.ipc.atom.global.add_hash42	OK	0x2a	UNCHANGED	
+p11.ipc.atom.global.add_hash0	OK	0x0	0x57	
+p11.ipc.atom.global.add_hash49152	OK	0x0	0x57	
+p11.ipc.atom.global.add_empty	OK	0x0	0x7b	
+p11.ipc.atom.global.name_int42	OK	0x3	UNCHANGED	#42
+p11.ipc.atom.global.delete_int42	OK	0x0	UNCHANGED	
+p11.ipc.atom.global.add_len255	OK	0x1	UNCHANGED	
+p11.ipc.atom.global.add_len256	OK	0x0	0x57	
+p11.ipc.regmsg.name	OK	0x1	UNCHANGED	
+p11.ipc.regmsg.case	OK	0x1	UNCHANGED	
+p11.ipc.regmsg.empty	OK	0x0	UNCHANGED	
+p11.ipc.regmsg.len256	OK	0x0	0xea	
+p11.ipc.copydata.own.payload	OK	0x5150	UNCHANGED	sent=1 ok=1
+p11.ipc.copydata.own.empty	OK	0x2121	UNCHANGED	sent=1 ok=1
+p11.ipc.copydata.own.unhandled	OK	0x0	UNCHANGED	sent=1 ok=0
+p11.ipc.copydata.own.post	OK	0x0	0x487	
+p11.ipc.copydata.thread.payload	OK	0x5150	UNCHANGED	sent=1 ok=1
+p11.ipc.copydata.thread.empty	OK	0x2121	UNCHANGED	sent=1 ok=1
+p11.ipc.copydata.thread.unhandled	OK	0x0	UNCHANGED	sent=1 ok=0
+p11.ipc.copydata.thread.post	OK	0x0	0x487	
+p11.ipc.copydata.own.send	OK	0x5150	UNCHANGED	ok=1
+p11.ipc.copydata.bad_hwnd	OK	0x0	0x578	
+p11.ipc.map.ro.read	OK	0x1	UNCHANGED	prot=2
+p11.ipc.map.ro.write	OK	0x0	0x5	
+p11.ipc.map.ro.copy	OK	0x1	UNCHANGED	prot=8
+p11.ipc.map.ro.all	OK	0x0	0x5	
+p11.ipc.map.ro.xread	OK	0x0	0x5	
+p11.ipc.map.ro.xwrite	OK	0x0	0x5	
+p11.ipc.map.rw.read	OK	0x1	UNCHANGED	prot=2
+p11.ipc.map.rw.write	OK	0x1	UNCHANGED	prot=4
+p11.ipc.map.rw.copy	OK	0x1	UNCHANGED	prot=8
+p11.ipc.map.rw.all	OK	0x1	UNCHANGED	prot=4
+p11.ipc.map.rw.xread	OK	0x0	0x5	
+p11.ipc.map.rw.xwrite	OK	0x0	0x5	
+p11.ipc.map.wc.read	OK	0x1	UNCHANGED	prot=2
+p11.ipc.map.wc.write	OK	0x0	0x5	
+p11.ipc.map.wc.copy	OK	0x1	UNCHANGED	prot=8
+p11.ipc.map.wc.all	OK	0x0	0x5	
+p11.ipc.map.wc.xread	OK	0x0	0x5	
+p11.ipc.map.wc.xwrite	OK	0x0	0x5	
+p11.ipc.map.xr.read	OK	0x1	UNCHANGED	prot=2
+p11.ipc.map.xr.write	OK	0x0	0x5	
+p11.ipc.map.xr.copy	OK	0x1	UNCHANGED	prot=8
+p11.ipc.map.xr.all	OK	0x0	0x5	
+p11.ipc.map.xr.xread	OK	0x1	UNCHANGED	prot=20
+p11.ipc.map.xr.xwrite	OK	0x0	0x5	
+p11.ipc.map.xrw.read	OK	0x1	UNCHANGED	prot=2
+p11.ipc.map.xrw.write	OK	0x1	UNCHANGED	prot=4
+p11.ipc.map.xrw.copy	OK	0x1	UNCHANGED	prot=8
+p11.ipc.map.xrw.all	OK	0x1	UNCHANGED	prot=4
+p11.ipc.map.xrw.xread	OK	0x1	UNCHANGED	prot=20
+p11.ipc.map.xrw.xwrite	OK	0x1	UNCHANGED	prot=40
+p11.ipc.map.create.size0	OK	0x0	0x57	
+p11.ipc.map.create.prot0	OK	0x0	0x57	
+p11.ipc.map.create.noaccess	OK	0x0	0x57	
+p11.ipc.map.create.nocache_ro	OK	0x0	0x57	
+p11.ipc.map.create.nocache_commit	OK	0x1	UNCHANGED	
+p11.ipc.map.create.reserve	OK	0x1	UNCHANGED	
+p11.ipc.map.create.reserve_commit	OK	0x0	0x57	
+p11.ipc.map.create.image	OK	0x0	0xc1	
+p11.ipc.map.create.guard	OK	0x0	0x57	
+p11.ipc.map.view.misaligned	OK	0x0	0x46c	
+p11.ipc.map.view.offset64k	OK	0x1	UNCHANGED	
+p11.ipc.map.view.past_end	OK	0x0	0x5	
+p11.ipc.map.view.too_long	OK	0x0	0x5	
+p11.ipc.map.view.acc0	OK	0x1	UNCHANGED	
+p11.ipc.map.view.coherent_copy	OK	0x1	UNCHANGED	shared=1 private=1
+p11.ipc.map.view.ex_occupied	OK	0x0	0x1e7	
+p11.ipc.map.unmap_twice	OK	0x0	0x1e7	first=1
+p11.ipc.map.view.bogus_handle	OK	0x0	0x6	
+p11.ipc.map.name.open_missing	OK	0x0	0x2	
+p11.ipc.map.name.already_exists	OK	0x1	0xb7	
+p11.ipc.map.name.event_clash	OK	0x0	0x6	
+p11.ipc.map.name.open_ro_write	OK	0x0	0x5	
+p11.ipc.map.file.empty	OK	0x0	0x3ee	
+p11.ipc.map.file.ro_grow	OK	0x0	0x8	
+p11.ipc.map.file.rw_denied	OK	0x0	0x5	
+p11.ipc.map.file.x_denied	OK	0x0	0x5	
+p11.ipc.map.file12.ok	OK	0x1	UNCHANGED	
+p11.ipc.map.file12.too_big	OK	0x0	0x8	
+p11.ipc.map.file12.image	OK	0x0	0xc1	
+p11.ipc.map.file12.image_noexec	OK	0x0	0xc1	
+p11.fiber.is.before	OK	0x0	UNCHANGED	
+p11.fiber.tothread.not_fiber	OK	0x0	0x501	
+p11.fiber.create.before_convert	OK	0x1	UNCHANGED	
+p11.fiber.convert.ok	OK	0x1	UNCHANGED	cur=1 data=1
+p11.fiber.is.after	OK	0x1	UNCHANGED	
+p11.fiber.convert.twice	OK	0x0	0x500	
+p11.fiber.create_ex.default	OK	0x1	UNCHANGED	
+p11.fiber.create_ex.sizes	OK	0x1	UNCHANGED	
+p11.fiber.create_ex.float	OK	0x1	UNCHANGED	
+p11.fiber.create_ex.bad_flags	OK	0x0	0x57	
+p11.fiber.create_ex.commit_gt_reserve	OK	0x1	UNCHANGED	
+p11.fiber.pingpong	OK	0x3	UNCHANGED	isfiber=1 cur=1 stack=1 seh=1
+p11.fiber.main_restored	OK	0x1	UNCHANGED	stack=1
+p11.fiber.setjmp_inside	OK	0x192	UNCHANGED	
+p11.fiber.veh_inside	OK	0x1	UNCHANGED	
+p11.fiber.lasterror_shared	OK	0x4d	UNCHANGED	fiber_saw=55
+p11.fiber.tls_shared	OK	0x715	UNCHANGED	
+p11.fiber.fls.per_fiber	OK	0xc3	UNCHANGED	a=a1 b=b2
+p11.fiber.fls.main_value	OK	0xc3	0x0	
+p11.fiber.fls.delete_fiber_cb	OK	0x1	UNCHANGED	v=a1
+p11.fiber.fls.thread_exit_cb.thread	OK	0x1	UNCHANGED	w=0 v=7e57
+p11.fiber.fls.thread_exit_cb.fiber	OK	0x1	UNCHANGED	w=0 v=7e57
+p11.fiber.fls.free_cb	OK	0x1	UNCHANGED	calls=2
+p11.fiber.fls.get_freed	OK	0x0	0x0	
+p11.fiber.fls.free_twice	OK	0x0	0x57	
+p11.fiber.fls.free_bad.max	OK	0x0	0x57	
+p11.fiber.fls.free_bad.over	OK	0x0	0x57	
+p11.fiber.fls.free_bad.none	OK	0x0	0x57	
+p11.fiber.fls.null_value_no_cb	OK	0x1	UNCHANGED	calls=0
+p11.fiber.tothread.ok	OK	0x1	UNCHANGED	
+p11.fiber.is.restored	OK	0x0	UNCHANGED	
+p11.fiber.convert_ex.roundtrip	OK	0x1	UNCHANGED	
+p11.fiber.convert_ex.bad_flags	OK	0x0	0x57	
+p11.fiber.capture_context	OK	0x1	UNCHANGED	flags=10000f sp_in_stack=1 aligned=1
+p11.fiber.setjmp.basic	OK	0x0	UNCHANGED	r=502
+p11.fiber.setjmp.deep	OK	0x0	UNCHANGED	r=702
+p11.fiber.setjmp.zero_is_one	OK	0x0	UNCHANGED	r=102
+p11.fiber.setjmp.negative	OK	0x0	UNCHANGED	r=-298
+p11.fiber.setjmp.nested	OK	0x7b	UNCHANGED	
+p11.fiber.setjmp.out_of_qsort	OK	0x9	UNCHANGED	
+p11.fiber.setjmp.loop100	OK	0x13ba	UNCHANGED	
+p11.fiber.veh.continue	OK	0x1	UNCHANGED	n=2 i0=41
+p11.fiber.veh.remove	OK	0x1	UNCHANGED	
+p11.fiber.veh.remove_twice	OK	0x0	UNCHANGED	
+p11.comp.nt.wsize.000	OK	0xc000000d	UNCHANGED	c=0 f=0
+p11.comp.nt.wsize.001	OK	0xc000000d	UNCHANGED	c=0 f=0
+p11.comp.nt.wsize.002	OK	0x0	UNCHANGED	c=1 f=1
+p11.comp.nt.wsize.003	OK	0x0	UNCHANGED	c=1 f=0
+p11.comp.nt.wsize.004	OK	0x0	UNCHANGED	c=1 f=1
+p11.comp.nt.wsize.005	OK	0x0	UNCHANGED	c=1 f=1
+p11.comp.nt.wsize.0ff	OK	0xc000025f	UNCHANGED	c=0 f=0
+p11.comp.nt.wsize.102	OK	0x0	UNCHANGED	c=1 f=1
+p11.comp.nt.wsize.202	OK	0xc00000bb	UNCHANGED	c=0 f=0
+p11.comp.nt.roundtrip.lznt1.std.text	OK	0x0	UNCHANGED	small=1 d=0 n=4096 match=1
+p11.comp.nt.roundtrip.lznt1.std.zero	OK	0x117	UNCHANGED	small=1 d=0 n=4096 match=1
+p11.comp.nt.roundtrip.lznt1.std.rand	OK	0x0	UNCHANGED	small=0 d=0 n=4096 match=1
+p11.comp.nt.roundtrip.lznt1.max.text	OK	0x0	UNCHANGED	small=1 d=0 n=4096 match=1
+p11.comp.nt.roundtrip.lznt1.max.zero	OK	0x117	UNCHANGED	small=1 d=0 n=4096 match=1
+p11.comp.nt.roundtrip.lznt1.max.rand	OK	0x0	UNCHANGED	small=0 d=0 n=4096 match=1
+p11.comp.nt.plain_decompress.lznt1	OK	0x0	UNCHANGED	n=4096 match=1
+p11.comp.nt.compress_small.lznt1	OK	0xc0000023	UNCHANGED	
+p11.comp.nt.decompress_small.lznt1	OK	0xc0000242	UNCHANGED	match=1
+p11.comp.nt.decompress_trunc.lznt1	OK	0xc0000242	UNCHANGED	
+p11.comp.nt.roundtrip.xpress.std.text	OK	0x0	UNCHANGED	small=1 d=0 n=4096 match=1
+p11.comp.nt.roundtrip.xpress.std.zero	OK	0x0	UNCHANGED	small=1 d=0 n=4096 match=1
+p11.comp.nt.roundtrip.xpress.std.rand	OK	0x0	UNCHANGED	small=0 d=0 n=4096 match=1
+p11.comp.nt.roundtrip.xpress.max.text	OK	0x0	UNCHANGED	small=1 d=0 n=4096 match=1
+p11.comp.nt.roundtrip.xpress.max.zero	OK	0x0	UNCHANGED	small=1 d=0 n=4096 match=1
+p11.comp.nt.roundtrip.xpress.max.rand	OK	0x0	UNCHANGED	small=0 d=0 n=4096 match=1
+p11.comp.nt.plain_decompress.xpress	OK	0x0	UNCHANGED	n=4096 match=1
+p11.comp.nt.compress_small.xpress	OK	0xc0000023	UNCHANGED	
+p11.comp.nt.decompress_small.xpress	OK	0xc0000242	UNCHANGED	match=1
+p11.comp.nt.decompress_trunc.xpress	OK	0xc0000242	UNCHANGED	
+p11.comp.nt.roundtrip.huff.std.text	OK	0x0	UNCHANGED	small=1 d=0 n=4096 match=1
+p11.comp.nt.roundtrip.huff.std.zero	OK	0x0	UNCHANGED	small=1 d=0 n=4096 match=1
+p11.comp.nt.roundtrip.huff.std.rand	OK	0x0	UNCHANGED	small=0 d=0 n=4096 match=1
+p11.comp.nt.roundtrip.huff.max.text	OK	0x0	UNCHANGED	small=1 d=0 n=4096 match=1
+p11.comp.nt.roundtrip.huff.max.zero	OK	0x0	UNCHANGED	small=1 d=0 n=4096 match=1
+p11.comp.nt.roundtrip.huff.max.rand	OK	0x0	UNCHANGED	small=0 d=0 n=4096 match=1
+p11.comp.nt.plain_decompress.huff	OK	0xc00000e8	UNCHANGED	n=0 match=0
+p11.comp.nt.compress_small.huff	OK	0xc0000023	UNCHANGED	
+p11.comp.nt.decompress_small.huff	OK	0xc0000242	UNCHANGED	match=1
+p11.comp.nt.decompress_trunc.huff	OK	0xc0000242	UNCHANGED	
+p11.comp.nt.compress_badfmt.000	OK	0xc000000d	UNCHANGED	
+p11.comp.nt.decompress_badfmt.000	OK	0xc000000d	UNCHANGED	
+p11.comp.nt.compress_badfmt.0ff	OK	0xc000025f	UNCHANGED	
+p11.comp.nt.decompress_badfmt.0ff	OK	0xc000025f	UNCHANGED	
+p11.comp.nt.vector.lznt1_raw	OK	0x0	UNCHANGED	n=4 61626364
+p11.comp.nt.vector.lznt1_literal	OK	0x0	UNCHANGED	n=4 61626364
+p11.comp.nt.vector.lznt1_backref	OK	0x0	UNCHANGED	n=9 616263616263616263
+p11.comp.nt.vector.lznt1_backref_out4	OK	0xc0000242	UNCHANGED	
+p11.comp.nt.vector.lznt1_bad_ref	OK	0xc0000242	UNCHANGED	
+p11.comp.nt.vector.lznt1_trunc_chunk	OK	0xc0000242	UNCHANGED	
+p11.comp.nt.vector.lznt1_one_byte	OK	0xc0000242	UNCHANGED	
+p11.comp.nt.vector.lznt1_terminator	OK	0xc0000242	UNCHANGED	
+p11.comp.nt.vector.lznt1_ff	OK	0xc0000242	UNCHANGED	
+p11.comp.nt.vector.xpress_300abc	OK	0x0	UNCHANGED	n=300 616263616263616263616263
+p11.comp.nt.vector.xpress_ff	OK	0xc0000242	UNCHANGED	
+p11.comp.nt.vector.xpress_short	OK	0xc0000242	UNCHANGED	
+p11.comp.nt.vector.huff_ff	OK	0xc0000242	UNCHANGED	
+p11.comp.nt.fragment	OK	0x0	UNCHANGED	n=100 match=1
+p11.comp.cab.create_bad.cmp.0	OK	0x0	0x57	
+p11.comp.cab.create_bad.dec.0	OK	0x0	0x57	
+p11.comp.cab.create_bad.cmp.1	OK	0x1	UNCHANGED	
+p11.comp.cab.create_bad.dec.1	OK	0x1	UNCHANGED	
+p11.comp.cab.create_bad.cmp.6	OK	0x0	0x57	
+p11.comp.cab.create_bad.dec.6	OK	0x0	0x57	
+p11.comp.cab.create_bad.cmp.ff	OK	0x0	0x57	
+p11.comp.cab.create_bad.dec.ff	OK	0x0	0x57	
+p11.comp.cab.close_null.cmp	OK	0x0	0x6	
+p11.comp.cab.close_null.dec	OK	0x0	0x6	
+p11.comp.cab.create.mszip	OK	0x1	UNCHANGED	
+p11.comp.cab.roundtrip.mszip.text	OK	0x1	UNCHANGED	small=1 n=4096 match=1
+p11.comp.cab.roundtrip.mszip.zero	OK	0x1	UNCHANGED	small=1 n=4096 match=1
+p11.comp.cab.roundtrip.mszip.rand	OK	0x1	UNCHANGED	small=0 n=4096 match=1
+p11.comp.cab.compress_query.mszip	OK	0x0	0x7a	c=1
+p11.comp.cab.decompress_query.mszip	OK	0x0	0x7a	n=4096
+p11.comp.cab.decompress_small.mszip	OK	0x0	0x7a	n=4096
+p11.comp.cab.decompress_wrong_alg.mszip	OK	0x0	0x25d	
+p11.comp.cab.decompress_trunc.mszip	OK	0x0	0x25d	
+p11.comp.cab.decompress_junk.mszip	OK	0x0	0x25d	
+p11.comp.cab.create.xpress	OK	0x1	UNCHANGED	
+p11.comp.cab.roundtrip.xpress.text	OK	0x1	UNCHANGED	small=1 n=4096 match=1
+p11.comp.cab.roundtrip.xpress.zero	OK	0x1	UNCHANGED	small=1 n=4096 match=1
+p11.comp.cab.roundtrip.xpress.rand	OK	0x1	UNCHANGED	small=0 n=4096 match=1
+p11.comp.cab.compress_query.xpress	OK	0x0	0x7a	c=1
+p11.comp.cab.decompress_query.xpress	OK	0x0	0x7a	n=4096
+p11.comp.cab.decompress_small.xpress	OK	0x0	0x7a	n=4096
+p11.comp.cab.decompress_wrong_alg.xpress	OK	0x0	0x25d	
+p11.comp.cab.decompress_trunc.xpress	OK	0x0	0x25d	
+p11.comp.cab.decompress_junk.xpress	OK	0x0	0x25d	
+p11.comp.cab.create.huff	OK	0x1	UNCHANGED	
+p11.comp.cab.roundtrip.huff.text	OK	0x1	UNCHANGED	small=1 n=4096 match=1
+p11.comp.cab.roundtrip.huff.zero	OK	0x1	UNCHANGED	small=1 n=4096 match=1
+p11.comp.cab.roundtrip.huff.rand	OK	0x1	UNCHANGED	small=0 n=4096 match=1
+p11.comp.cab.compress_query.huff	OK	0x0	0x7a	c=1
+p11.comp.cab.decompress_query.huff	OK	0x0	0x7a	n=4096
+p11.comp.cab.decompress_small.huff	OK	0x0	0x7a	n=4096
+p11.comp.cab.decompress_wrong_alg.huff	OK	0x0	0x25d	
+p11.comp.cab.decompress_trunc.huff	OK	0x0	0x25d	
+p11.comp.cab.decompress_junk.huff	OK	0x0	0x25d	
+p11.comp.cab.create.lzms	OK	0x1	UNCHANGED	
+p11.comp.cab.roundtrip.lzms.text	OK	0x1	UNCHANGED	small=1 n=4096 match=1
+p11.comp.cab.roundtrip.lzms.zero	OK	0x1	UNCHANGED	small=1 n=4096 match=1
+p11.comp.cab.roundtrip.lzms.rand	OK	0x1	UNCHANGED	small=0 n=4096 match=1
+p11.comp.cab.compress_query.lzms	OK	0x0	0x7a	c=1
+p11.comp.cab.decompress_query.lzms	OK	0x0	0x7a	n=4096
+p11.comp.cab.decompress_small.lzms	OK	0x0	0x7a	n=4096
+p11.comp.cab.decompress_wrong_alg.lzms	OK	0x0	0x25d	
+p11.comp.cab.decompress_trunc.lzms	OK	0x0	0x25d	
+p11.comp.cab.decompress_junk.lzms	OK	0x0	0x25d	
+p12.dbg.ImageNtHeader.self	OK	0x4550	UNCHANGED	
+p12.dbg.ImageNtHeader.ntdll	OK	0x4550	UNCHANGED	
+p12.dbg.ImageNtHeader.zero_buf	OK	0x0	0xc1	
+p12.dbg.ImageNtHeader.mz_no_pe	OK	0x0	0xc1	off=-1
+p12.dbg.ImageNtHeader.lfanew_huge	OK	0x0	0xc1	off=-1
+p12.dbg.ImageNtHeader.minus1	OK	0x0	0xc1	off=-1
+p12.dbg.ImageNtHeader.pe_buf	OK	0x4550	UNCHANGED	off=128
+p12.dbg.DirEntryEx.pe32.mapped0.dir0	OK	0x200	UNCHANGED	sz=0x28 sec=set
+p12.dbg.DirEntryEx.pe32.mapped0.dir1	OK	0x100	UNCHANGED	sz=0x10 sec=null
+p12.dbg.DirEntryEx.pe32.mapped0.dir3	OK	0xffffffffffffffff	UNCHANGED	sz=0x10 sec=kept
+p12.dbg.DirEntryEx.pe32.mapped0.dir99	OK	0xffffffffffffffff	UNCHANGED	sz=0x0 sec=kept
+p12.dbg.DirEntryEx.pe32.mapped1.dir0	OK	0x1000	UNCHANGED	sz=0x28 sec=null
+p12.dbg.DirEntryEx.pe32.mapped1.dir1	OK	0x100	UNCHANGED	sz=0x10 sec=null
+p12.dbg.DirEntryEx.pe32.mapped1.dir3	OK	0x5000	UNCHANGED	sz=0x10 sec=null
+p12.dbg.DirEntryEx.pe32.mapped1.dir99	OK	0xffffffffffffffff	UNCHANGED	sz=0x0 sec=kept
+p12.dbg.ImageRvaToVa.pe32.rva1000	OK	0x200	UNCHANGED	last=1
+p12.dbg.ImageRvaToVa.pe32.rva1200	OK	0xffffffffffffffff	UNCHANGED	last=0
+p12.dbg.ImageRvaToVa.pe32.rva80	OK	0xffffffffffffffff	UNCHANGED	last=0
+p12.dbg.ImageRvaToVa.pe32.rva5000	OK	0xffffffffffffffff	UNCHANGED	last=0
+p12.dbg.CheckSumMappedFile.pe32.len400	OK	0x80	UNCHANGED	hdr=0x12345678 sum=0xed38
+p12.dbg.CheckSumMappedFile.pe32.len3ff	OK	0x80	UNCHANGED	hdr=0x12345678 sum=0xf436
+p12.dbg.DirEntryEx.pe64.mapped0.dir0	OK	0x200	UNCHANGED	sz=0x28 sec=set
+p12.dbg.DirEntryEx.pe64.mapped0.dir1	OK	0x100	UNCHANGED	sz=0x10 sec=null
+p12.dbg.DirEntryEx.pe64.mapped0.dir3	OK	0xffffffffffffffff	UNCHANGED	sz=0x10 sec=kept
+p12.dbg.DirEntryEx.pe64.mapped0.dir99	OK	0xffffffffffffffff	UNCHANGED	sz=0x0 sec=kept
+p12.dbg.DirEntryEx.pe64.mapped1.dir0	OK	0x1000	UNCHANGED	sz=0x28 sec=null
+p12.dbg.DirEntryEx.pe64.mapped1.dir1	OK	0x100	UNCHANGED	sz=0x10 sec=null
+p12.dbg.DirEntryEx.pe64.mapped1.dir3	OK	0x5000	UNCHANGED	sz=0x10 sec=null
+p12.dbg.DirEntryEx.pe64.mapped1.dir99	OK	0xffffffffffffffff	UNCHANGED	sz=0x0 sec=kept
+p12.dbg.ImageRvaToVa.pe64.rva1000	OK	0x200	UNCHANGED	last=1
+p12.dbg.ImageRvaToVa.pe64.rva1200	OK	0xffffffffffffffff	UNCHANGED	last=0
+p12.dbg.ImageRvaToVa.pe64.rva80	OK	0xffffffffffffffff	UNCHANGED	last=0
+p12.dbg.ImageRvaToVa.pe64.rva5000	OK	0xffffffffffffffff	UNCHANGED	last=0
+p12.dbg.CheckSumMappedFile.pe64.len400	OK	0x80	UNCHANGED	hdr=0x12345678 sum=0x7361
+p12.dbg.CheckSumMappedFile.pe64.len3ff	OK	0x80	UNCHANGED	hdr=0x12345678 sum=0x7a5f
+p12.dbg.DirEntryEx.ntdll.export	OK	0x1	UNCHANGED	sz=1
+p12.dbg.DirEntryEx.ntdll.dir99	OK	0x0	UNCHANGED	sz=0x0
+p12.dbg.CheckSumMappedFile.not_pe	OK	0x0	UNCHANGED	hdr=0x0 sum=0x400
+p12.dbg.UnDecorate.complete	OK	0x29	UNCHANGED	public: int __cdecl Bar::foo(int) __ptr64
+p12.dbg.UnDecorate.name_only	OK	0x8	UNCHANGED	Bar::foo
+p12.dbg.UnDecorate.no_access	OK	0x21	UNCHANGED	int __cdecl Bar::foo(int) __ptr64
+p12.dbg.UnDecorate.x86_thiscall	OK	0x24	UNCHANGED	public: int __thiscall Bar::foo(int)
+p12.dbg.UnDecorate.ctor	OK	0x26	UNCHANGED	public: __cdecl Bar::Bar(void) __ptr64
+p12.dbg.UnDecorate.dtor_virtual	OK	0x2f	UNCHANGED	public: virtual __cdecl Bar::~Bar(void) __ptr64
+p12.dbg.UnDecorate.vftable	OK	0x14	UNCHANGED	const Bar::`vftable'
+p12.dbg.UnDecorate.template	OK	0x17	UNCHANGED	int __cdecl t<int>(int)
+p12.dbg.UnDecorate.undecorated	OK	0x3	UNCHANGED	foo
+p12.dbg.UnDecorate.empty	OK	0x4	UNCHANGED	 ?? 
+p12.dbg.UnDecorate.malformed	OK	0x4	UNCHANGED	?@@@
+p12.dbg.UnDecorate.max0	OK	0x0	0x57	~
+p12.dbg.UnDecorate.max4	OK	0x2	UNCHANGED	in
+p12.dbg.UnDecorateW.complete	OK	0x29	UNCHANGED	public: int __cdecl Bar::foo(int) __ptr64
+p12.dbg.SymGetOptions.default	OK	0x2	UNCHANGED	
+p12.dbg.SymSetOptions.roundtrip	OK	0x16	UNCHANGED	get=0x16
+p12.dbg.SymCleanup.uninit	OK	0x0	0x6	
+p12.dbg.SymLoadModuleExW.uninit	OK	0x0	0x6	
+p12.dbg.SymInitializeW.first	OK	0x1	UNCHANGED	
+p12.dbg.SymInitializeW.double	OK	0x1	0x6	
+p12.dbg.SymInitializeW.null_handle	OK	0x1	UNCHANGED	
+p12.dbg.SymInitializeW.bogus_invade	OK	0x0	0xc000000b	
+p12.dbg.SymFromAddrW.no_module	OK	0x0	0x7e	
+p12.dbg.SymFromAddrW.bad_size	OK	0x0	0x57	
+p12.dbg.SymFromAddrW.bad_handle	OK	0x0	0x6	
+p12.dbg.SymLoadModuleExW.virtual	OK	0x10000000	UNCHANGED	
+p12.dbg.SymLoadModuleExW.virtual_again	OK	0x10000000	0x0	
+p12.dbg.SymLoadModuleExW.missing_file	OK	0x0	0x3	
+p12.dbg.SymLoadModuleExW.bad_handle	OK	0x0	0x6	
+p12.dbg.SymAddSymbolW.valid	OK	0x1	UNCHANGED	
+p12.dbg.SymAddSymbolW.no_module	OK	0x0	0x7e	
+p12.dbg.SymFromAddrW.virtual	OK	0x1	UNCHANGED	disp=0x4 base=1 size=0x10 p12sym
+p12.dbg.SymFromNameW.virtual	OK	0x1	UNCHANGED	addr=0x10000100
+p12.dbg.SymFromNameW.missing	OK	0x0	0x7e	
+p12.dbg.SymDeleteSymbolW.valid	OK	0x1	UNCHANGED	
+p12.dbg.SymGetModuleBase64.inside	OK	0x10000000	UNCHANGED	
+p12.dbg.SymGetModuleBase64.outside	OK	0x0	0x0	
+p12.dbg.SymUnloadModule64.valid	OK	0x1	UNCHANGED	
+p12.dbg.SymUnloadModule64.again	OK	0x0	0x57	
+p12.dbg.SymLoadModuleExW.ntdll	OK	0x1	UNCHANGED	
+p12.dbg.SymFromAddrW.ntdll_export	OK	0x1	UNCHANGED	disp=0 LdrLoadDll
+p12.dbg.StackWalk64.current	OK	0x1	UNCHANGED	
+p12.dbg.StackWalk64.bad_machine	OK	0x0	0x0	
+p12.dbg.StackWalk64.suspended_thread	OK	0x1	UNCHANGED	
+p12.dbg.SymCleanup.valid	OK	0x1	UNCHANGED	
+p12.dbg.SymCleanup.double	OK	0x1	0x0	
+p12.dbg.MiniDumpWriteDump.normal	OK	0x1	UNCHANGED	mdmp=1 ver=0xa793 streams=1 thr=1 mod=1 sys=1
+p12.dbg.MiniDumpWriteDump.thread_info	OK	0x1	UNCHANGED	mdmp=1 ver=0xa793 streams=1 thr=1 mod=1 sys=1
+p12.dbg.MiniDumpWriteDump.bad_file	OK	0x0	0x80070006	
+p12.dbg.MiniDumpWriteDump.bogus_process	OK	0x0	0x80070006	
+p12.winrt.CreateString.abc	OK	0x0	UNCHANGED	null=0 len=3 'abc'
+p12.winrt.CreateString.prefix	OK	0x0	UNCHANGED	null=0 len=3 'abc'
+p12.winrt.CreateString.embedded_nul	OK	0x0	UNCHANGED	null=0 len=3 'a'
+p12.winrt.CreateString.empty	OK	0x0	UNCHANGED	null=1 len=0 ''
+p12.winrt.CreateString.null_0	OK	0x0	UNCHANGED	null=1 len=0 ''
+p12.winrt.CreateString.null_3	OK	0x80004003	UNCHANGED	out=null
+p12.winrt.CreateString.null_out	OK	0x80070057	UNCHANGED	
+p12.winrt.CreateStringReference.abc	OK	0x0	UNCHANGED	null=0 len=3 'abc'
+p12.winrt.CreateStringReference.no_nul	OK	0x80000017	UNCHANGED	out=null
+p12.winrt.CreateStringReference.empty	OK	0x0	UNCHANGED	null=1 len=0 ''
+p12.winrt.CreateStringReference.null_0	OK	0x0	UNCHANGED	null=1 len=0 ''
+p12.winrt.CreateStringReference.null_3	OK	0x80004003	UNCHANGED	out=null
+p12.winrt.CreateStringReference.null_hdr	OK	0x80070057	UNCHANGED	out=kept
+p12.winrt.CreateStringReference.null_out	OK	0x80070057	UNCHANGED	
+p12.winrt.DeleteString.null	OK	0x0	UNCHANGED	
+p12.winrt.DeleteString.reference	OK	0x0	UNCHANGED	
+p12.winrt.GetStringRawBuffer.null	OK	0x1	UNCHANGED	len=0
+p12.winrt.GetStringRawBuffer.null_len	OK	0x1	UNCHANGED	
+p12.winrt.GetStringLen.null	OK	0x0	UNCHANGED	
+p12.winrt.GetStringLen.embedded	OK	0x3	UNCHANGED	
+p12.winrt.IsStringEmpty.null	OK	0x1	UNCHANGED	
+p12.winrt.IsStringEmpty.abc	OK	0x0	UNCHANGED	
+p12.winrt.HasEmbeddedNull.null	OK	0x0	UNCHANGED	b=0
+p12.winrt.HasEmbeddedNull.abc	OK	0x0	UNCHANGED	b=0
+p12.winrt.HasEmbeddedNull.embedded	OK	0x0	UNCHANGED	b=1
+p12.winrt.HasEmbeddedNull.null_out	OK	0x80070057	UNCHANGED	
+p12.winrt.DuplicateString.null	OK	0x0	UNCHANGED	null=1 len=0 ''
+p12.winrt.DuplicateString.abc	OK	0x0	UNCHANGED	null=0 len=3 'abc'
+p12.winrt.DuplicateString.refcounted	OK	0x0	UNCHANGED	same=1
+p12.winrt.DuplicateString.of_reference	OK	0x0	UNCHANGED	same=0
+p12.winrt.DuplicateString.null_out	OK	0x80070057	UNCHANGED	
+p12.winrt.ConcatString.null_null	OK	0x0	UNCHANGED	null=1 len=0 ''
+p12.winrt.ConcatString.abc_null	OK	0x0	UNCHANGED	null=0 len=3 'abc'
+p12.winrt.ConcatString.null_abc	OK	0x0	UNCHANGED	null=0 len=3 'abc'
+p12.winrt.ConcatString.abc_def	OK	0x0	UNCHANGED	null=0 len=6 'abcdef'
+p12.winrt.ConcatString.null_out	OK	0x80070057	UNCHANGED	
+p12.winrt.Substring.start0	OK	0x0	UNCHANGED	null=0 len=3 'abc'
+p12.winrt.Substring.start1	OK	0x0	UNCHANGED	null=0 len=2 'bc'
+p12.winrt.Substring.at_end	OK	0x0	UNCHANGED	null=1 len=0 ''
+p12.winrt.Substring.past_end	OK	0x8000000b	UNCHANGED	out=null
+p12.winrt.Substring.null_0	OK	0x0	UNCHANGED	null=1 len=0 ''
+p12.winrt.Substring.null_1	OK	0x8000000b	UNCHANGED	out=null
+p12.winrt.TrimStringStart.spaces	OK	0x0	UNCHANGED	null=0 len=5 'abc  '
+p12.winrt.TrimStringStart.nomatch	OK	0x0	UNCHANGED	null=0 len=3 'abc'
+p12.winrt.TrimStringStart.all	OK	0x0	UNCHANGED	null=1 len=0 ''
+p12.winrt.TrimStringStart.null_set	OK	0x80070057	UNCHANGED	out=null
+p12.winrt.TrimStringStart.null_str	OK	0x0	UNCHANGED	null=1 len=0 ''
+p12.winrt.TrimStringEnd.spaces	OK	0x0	UNCHANGED	null=0 len=5 '  abc'
+p12.winrt.TrimStringEnd.all	OK	0x0	UNCHANGED	null=1 len=0 ''
+p12.winrt.TrimStringEnd.null_set	OK	0x80070057	UNCHANGED	out=null
+p12.winrt.CompareStringOrdinal.null_null	OK	0x0	UNCHANGED	r=0
+p12.winrt.CompareStringOrdinal.abc_abc	OK	0x0	UNCHANGED	r=0
+p12.winrt.CompareStringOrdinal.abc_def	OK	0x0	UNCHANGED	r=-1
+p12.winrt.CompareStringOrdinal.def_abc	OK	0x0	UNCHANGED	r=1
+p12.winrt.CompareStringOrdinal.abc_null	OK	0x0	UNCHANGED	r=1
+p12.winrt.CompareStringOrdinal.null_abc	OK	0x0	UNCHANGED	r=-1
+p12.winrt.CompareStringOrdinal.abc_ABC	OK	0x0	UNCHANGED	r=1
+p12.winrt.CompareStringOrdinal.embedded_abc	OK	0x0	UNCHANGED	r=-1
+p12.winrt.CompareStringOrdinal.null_out	OK	0x80070057	UNCHANGED	
+p12.winrt.RoInitialize.bad_type	OK	0x80070057	UNCHANGED	
+p12.winrt.RoInitialize.first.mta	OK	0x0	UNCHANGED	
+p12.winrt.RoInitialize.again.mta	OK	0x1	UNCHANGED	
+p12.winrt.RoInitialize.mismatch.mta	OK	0x80010106	UNCHANGED	
+p12.winrt.CoInitializeEx.mismatch.mta	OK	0x80010106	UNCHANGED	
+p12.winrt.RoGetActivationFactory.nonexistent.mta	OK	0x80040154	UNCHANGED	out=0
+p12.winrt.RoGetActivationFactory.null_class.mta	OK	0x80070057	UNCHANGED	out=0
+p12.winrt.RoGetActivationFactory.nonexistent_bogus_iid.mta	OK	0x80040154	UNCHANGED	out=0
+p12.winrt.RoGetActivationFactory.real.mta	OK	0x0	UNCHANGED	out=1
+p12.winrt.RoGetActivationFactory.real_bogus_iid.mta	OK	0x80004002	UNCHANGED	out=0
+p12.winrt.RoGetActivationFactory.null_out.mta	EXC	0xc0000005	-	
+p12.winrt.RoActivateInstance.nonexistent.mta	OK	0x80040154	UNCHANGED	out=0
+p12.winrt.RoActivateInstance.null_class.mta	OK	0x80070057	UNCHANGED	out=0
+p12.winrt.RoInitialize.first.sta	OK	0x0	UNCHANGED	
+p12.winrt.RoInitialize.again.sta	OK	0x1	UNCHANGED	
+p12.winrt.RoInitialize.mismatch.sta	OK	0x80010106	UNCHANGED	
+p12.winrt.CoInitializeEx.mismatch.sta	OK	0x80010106	UNCHANGED	
+p12.winrt.RoGetActivationFactory.nonexistent.sta	OK	0x80040154	UNCHANGED	out=0
+p12.winrt.RoGetActivationFactory.null_class.sta	OK	0x80070057	UNCHANGED	out=0
+p12.winrt.RoGetActivationFactory.nonexistent_bogus_iid.sta	OK	0x80040154	UNCHANGED	out=0
+p12.winrt.RoGetActivationFactory.real.sta	OK	0x0	UNCHANGED	out=1
+p12.winrt.RoGetActivationFactory.real_bogus_iid.sta	OK	0x80004002	UNCHANGED	out=0
+p12.winrt.RoGetActivationFactory.null_out.sta	EXC	0xc0000005	-	
+p12.winrt.RoActivateInstance.nonexistent.sta	OK	0x80040154	UNCHANGED	out=0
+p12.winrt.RoActivateInstance.null_class.sta	OK	0x80070057	UNCHANGED	out=0
+p12.winrt.GetCurrentPackageFullName.query	OK	0x3d54	UNCHANGED	len=0
+p12.winrt.GetCurrentPackageFullName.buf	OK	0x3d54	UNCHANGED	len=256
+p12.winrt.GetCurrentPackageFullName.null_len	OK	0x57	UNCHANGED	len=0
+p12.winrt.GetCurrentPackageFamilyName.query	OK	0x3d54	UNCHANGED	len=0
+p12.winrt.GetCurrentPackageFamilyName.buf	OK	0x3d54	UNCHANGED	len=256
+p12.winrt.GetCurrentPackageFamilyName.null_len	OK	0x57	UNCHANGED	len=0
+p12.winrt.GetCurrentPackageId.query	OK	0x3d54	UNCHANGED	len=0
+p12.winrt.GetCurrentPackageId.buf	OK	0x3d54	UNCHANGED	len=256
+p12.winrt.GetCurrentPackageId.null_len	OK	0x57	UNCHANGED	len=0
+p12.winrt.GetCurrentApplicationUserModelId.query	OK	0x3d57	UNCHANGED	len=0
+p12.winrt.GetCurrentApplicationUserModelId.buf	OK	0x3d57	UNCHANGED	len=256
+p12.winrt.GetCurrentApplicationUserModelId.null_len	OK	0x57	UNCHANGED	len=0
+p12.winrt.GetPackageFullName.self	OK	0x3d54	UNCHANGED	len=0
+p12.winrt.GetPackageFullName.bogus	OK	0x6	UNCHANGED	len=0
+p12.winrt.GetPackageFamilyName.self	OK	0x3d54	UNCHANGED	len=0
+p12.winrt.GetPackageFamilyName.bogus	OK	0x6	UNCHANGED	len=0
+p12.vol.GetDriveTypeW.c_root	OK	0x3	UNCHANGED	
+p12.vol.GetDriveTypeW.c_noslash	OK	0x3	UNCHANGED	
+p12.vol.GetDriveTypeW.q_nonexistent	OK	0x1	UNCHANGED	
+p12.vol.GetDriveTypeW.q_root	OK	0x1	UNCHANGED	
+p12.vol.GetDriveTypeW.subdir	OK	0x3	UNCHANGED	
+p12.vol.GetDriveTypeW.subdir_noslash	OK	0x1	UNCHANGED	
+p12.vol.GetDriveTypeW.win32_prefix	OK	0x3	UNCHANGED	
+p12.vol.GetDriveTypeW.digit	OK	0x1	UNCHANGED	
+p12.vol.GetLogicalDrives.c	OK	0x1	UNCHANGED	
+p12.vol.GetLogicalDriveStringsW.query	OK	0x1	UNCHANGED	
+p12.vol.GetLogicalDriveStringsW.small	OK	0x1	UNCHANGED	
+p12.vol.GetLogicalDriveStringsW.valid	OK	0x1	UNCHANGED	len_ok=1
+p12.vol.GetVolumePathNameW.deep	OK	0x1	UNCHANGED	C:\
+p12.vol.GetVolumePathNameW.root	OK	0x1	UNCHANGED	C:\
+p12.vol.GetVolumePathNameW.nonexistent	OK	0x1	UNCHANGED	C:\
+p12.vol.GetVolumePathNameW.win32_prefix	OK	0x1	UNCHANGED	\\?\C:\
+p12.vol.GetVolumePathNameW.no_drive	OK	0x0	0x2	
+p12.vol.GetVolumePathNameW.small	OK	0x0	0xce	
+p12.vol.GetVolumePathNameW.exact	OK	0x1	UNCHANGED	C:\
+p12.vol.GetVolumePathNameW.zero	OK	0x0	0x57	
+p12.vol.GetVolumeNameForMountPoint.c_root	OK	0x1	UNCHANGED	pfx=1 len=49
+p12.vol.GetVolumeNameForMountPoint.c_noslash	OK	0x0	0x7b	
+p12.vol.GetVolumeNameForMountPoint.no_drive	OK	0x0	0x2	
+p12.vol.GetVolumeNameForMountPoint.not_mount	OK	0x0	0x1126	
+p12.vol.GetVolumeNameForMountPoint.small	OK	0x0	0xce	
+p12.vol.FindFirstVolumeW.enum	OK	0x1	0x12	found=1 pfx=1
+p12.vol.FindFirstVolumeW.small	OK	0x0	0xce	
+p12.vol.GetFileInfoEx.00_Basic.full	OK	0x1	UNCHANGED	
+p12.vol.GetFileInfoEx.00_Basic.small	OK	0x0	0x18	
+p12.vol.GetFileInfoEx.00_Basic.bogus	OK	0x0	0x6	
+p12.vol.GetFileInfoEx.01_Standard.full	OK	0x1	UNCHANGED	eof=4096 links=1 del=0 dir=0
+p12.vol.GetFileInfoEx.01_Standard.small	OK	0x0	0x18	
+p12.vol.GetFileInfoEx.01_Standard.bogus	OK	0x0	0x6	
+p12.vol.GetFileInfoEx.02_Name.full	OK	0x1	UNCHANGED	tail=1
+p12.vol.GetFileInfoEx.02_Name.small	OK	0x0	0x18	
+p12.vol.GetFileInfoEx.02_Name.bogus	OK	0x0	0x6	
+p12.vol.GetFileInfoEx.04_Disposition.full	OK	0x0	0x57	
+p12.vol.GetFileInfoEx.04_Disposition.small	OK	0x0	0x57	
+p12.vol.GetFileInfoEx.04_Disposition.bogus	OK	0x0	0x57	
+p12.vol.GetFileInfoEx.05_Allocation.full	OK	0x0	0x57	
+p12.vol.GetFileInfoEx.05_Allocation.small	OK	0x0	0x57	
+p12.vol.GetFileInfoEx.05_Allocation.bogus	OK	0x0	0x57	
+p12.vol.GetFileInfoEx.06_EndOfFile.full	OK	0x0	0x57	
+p12.vol.GetFileInfoEx.06_EndOfFile.small	OK	0x0	0x57	
+p12.vol.GetFileInfoEx.06_EndOfFile.bogus	OK	0x0	0x57	
+p12.vol.GetFileInfoEx.07_Stream.full	OK	0x1	UNCHANGED	next=0 nlen=14 size=4096 ::$DATA
+p12.vol.GetFileInfoEx.07_Stream.small	OK	0x0	0x18	
+p12.vol.GetFileInfoEx.07_Stream.bogus	OK	0x0	0x6	
+p12.vol.GetFileInfoEx.08_Compression.full	OK	0x1	UNCHANGED	fmt=0
+p12.vol.GetFileInfoEx.08_Compression.small	OK	0x0	0x18	
+p12.vol.GetFileInfoEx.08_Compression.bogus	OK	0x0	0x6	
+p12.vol.GetFileInfoEx.09_AttributeTag.full	OK	0x1	UNCHANGED	tag=0x0 dir=0
+p12.vol.GetFileInfoEx.09_AttributeTag.small	OK	0x0	0x18	
+p12.vol.GetFileInfoEx.09_AttributeTag.bogus	OK	0x0	0x6	
+p12.vol.GetFileInfoEx.10_IdBothDirectory.full	OK	0x1	UNCHANGED	
+p12.vol.GetFileInfoEx.10_IdBothDirectory.small	OK	0x0	0x18	
+p12.vol.GetFileInfoEx.10_IdBothDirectory.bogus	OK	0x0	0x6	
+p12.vol.GetFileInfoEx.13_RemoteProtocol.full	OK	0x0	0x57	
+p12.vol.GetFileInfoEx.13_RemoteProtocol.small	OK	0x0	0x18	
+p12.vol.GetFileInfoEx.13_RemoteProtocol.bogus	OK	0x0	0x6	
+p12.vol.GetFileInfoEx.15_FullDirectoryRestart.full	OK	0x1	UNCHANGED	
+p12.vol.GetFileInfoEx.15_FullDirectoryRestart.small	OK	0x0	0x18	
+p12.vol.GetFileInfoEx.15_FullDirectoryRestart.bogus	OK	0x0	0x6	
+p12.vol.GetFileInfoEx.17_Alignment.full	OK	0x1	UNCHANGED	
+p12.vol.GetFileInfoEx.17_Alignment.small	OK	0x0	0x18	
+p12.vol.GetFileInfoEx.17_Alignment.bogus	OK	0x0	0x6	
+p12.vol.GetFileInfoEx.18_Id.full	OK	0x1	UNCHANGED	nz=1
+p12.vol.GetFileInfoEx.18_Id.small	OK	0x0	0x18	
+p12.vol.GetFileInfoEx.18_Id.bogus	OK	0x0	0x6	
+p12.vol.GetFileInfoEx.20_IdExtdDirectoryRestart.full	OK	0x1	UNCHANGED	
+p12.vol.GetFileInfoEx.20_IdExtdDirectoryRestart.small	OK	0x0	0x18	
+p12.vol.GetFileInfoEx.20_IdExtdDirectoryRestart.bogus	OK	0x0	0x6	
+p12.vol.GetFileInfoEx.99_invalid.full	OK	0x0	0x57	
+p12.vol.GetFileInfoEx.99_invalid.small	OK	0x0	0x57	
+p12.vol.GetFileInfoEx.99_invalid.bogus	OK	0x0	0x57	
+p12.vol.GetFileInfoEx.null_buf	OK	0x0	0x3e6	
+p12.vol.GetFileInfoEx.dir_class_on_file	OK	0x0	0x57	
+p12.vol.FsctlQueryAllocatedRanges.valid	OK	0x1	UNCHANGED	n=16 r0=0+1000 r1=0+0
+p12.vol.FsctlQueryAllocatedRanges.out0	OK	0x0	0x7a	n=170 r0=0+0 r1=0+0
+p12.vol.FsctlQueryAllocatedRanges.out8	OK	0x0	0x7a	n=170 r0=0+0 r1=0+0
+p12.vol.FsctlQueryAllocatedRanges.in0	OK	0x0	0x57	n=170 r0=0+0 r1=0+0
+p12.vol.FsctlQueryAllocatedRanges.neg_off	OK	0x0	0x57	n=170 r0=0+0 r1=0+0
+p12.vol.FsctlQueryAllocatedRanges.past_eof	OK	0x1	UNCHANGED	n=0 r0=0+0 r1=0+0
+p12.vol.FsctlQueryAllocatedRanges.sparse	OK	0x1	UNCHANGED	n=32 r0=0+10000 r1=100000+10000
+p12.vol.FsctlQueryAllocatedRanges.sparse_more	OK	0x0	0xea	n=16 r0=0+10000 r1=0+0
+p12.vol.DeviceIoControl.get_reparse.file	OK	0x0	0x1126	n=170
+p12.vol.DeviceIoControl.get_reparse.dir	OK	0x0	0x1126	n=170
+p12.vol.DeviceIoControl.get_reparse.out0	OK	0x0	0x6f8	n=170
+p12.vol.DeviceIoControl.get_reparse.bogus	OK	0x0	0x6	n=170
+p12.vol.DeviceIoControl.storage_query.file	OK	0x0	0x57	n=170
+p12.vol.DeviceIoControl.storage_query.bogus	OK	0x0	0x6	n=170
+p12.time.CreateWaitableTimerExW.flags0	OK	0x1	0x0	
+p12.time.CreateWaitableTimerExW.flags1	OK	0x1	0x0	
+p12.time.CreateWaitableTimerExW.flags2	OK	0x1	0x0	
+p12.time.CreateWaitableTimerExW.flags3	OK	0x1	0x0	
+p12.time.CreateWaitableTimerExW.flags4	OK	0x0	0x57	
+p12.time.CreateWaitableTimerExW.flagsff	OK	0x0	0x57	
+p12.time.SetWaitableTimerEx.fire_auto	OK	0x1	0x0	w1=0x0 w2=0x102
+p12.time.SetWaitableTimerEx.fire_manual	OK	0x1	0x0	w1=0x0 w2=0x0
+p12.time.SetWaitableTimerEx.fire_highres_auto	OK	0x1	0x0	w1=0x0 w2=0x102
+p12.time.SetWaitableTimerEx.fire_highres_manual	OK	0x1	0x0	w1=0x0 w2=0x0
+p12.time.SetWaitableTimerEx.fire_periodic	OK	0x1	0x0	w1=0x0 w2=0x0
+p12.time.SetWaitableTimerEx.neg_period	OK	0x0	0x57	
+p12.time.SetWaitableTimerEx.bogus	OK	0x0	0x6	
+p12.time.SetWaitableTimerEx.apc	OK	0x1	0x0	sleep=0xc0 hits=1
+p12.time.CancelWaitableTimer.armed	OK	0x1	0x0	w=0x102
+p12.time.CancelWaitableTimer.idle	OK	0x1	UNCHANGED	
+p12.time.CancelWaitableTimer.bogus	OK	0x0	0x6	
+p12.time.ThreadDescription.set	OK	0x10000000	UNCHANGED	get=0x10000000 eq=1
+p12.time.ThreadDescription.unicode	OK	0x10000000	UNCHANGED	get=0x10000000 eq=1
+p12.time.ThreadDescription.clear	OK	0x10000000	UNCHANGED	get=0x10000000 eq=1
+p12.time.SetThreadDescription.bogus	OK	0xd0000008	UNCHANGED	
+p12.time.SetThreadDescription.process_handle	OK	0xd0000024	UNCHANGED	
+p12.time.SetThreadDescription.null	OK	0x10000000	UNCHANGED	
+p12.time.GetThreadDescription.bogus	OK	0xd0000008	UNCHANGED	out=0
+p12.time.SetThreadPriority.1	OK	0x1	UNCHANGED	get=1
+p12.time.SetThreadPriority.-1	OK	0x1	UNCHANGED	get=-1
+p12.time.SetThreadPriority.2	OK	0x1	UNCHANGED	get=2
+p12.time.SetThreadPriority.-2	OK	0x1	UNCHANGED	get=-2
+p12.time.SetThreadPriority.15	OK	0x1	UNCHANGED	get=15
+p12.time.SetThreadPriority.-15	OK	0x1	UNCHANGED	get=-15
+p12.time.SetThreadPriority.3	OK	0x0	0x57	get=-15
+p12.time.SetThreadPriority.99	OK	0x0	0x57	get=-15
+p12.time.SetThreadPriority.0	OK	0x1	UNCHANGED	get=0
+p12.time.SetThreadPriority.bogus	OK	0x0	0x6	
+p12.time.GetThreadPriority.bogus	OK	0x7fffffff	0x6	
+p12.time.GetProcessAffinityMask.self	OK	0x1	UNCHANGED	nz=1 subset=1
+p12.time.GetProcessAffinityMask.bogus	OK	0x0	0x6	
+p12.time.SetThreadAffinityMask.zero	OK	0x0	0x57	
+p12.time.SetThreadAffinityMask.one_restore	OK	0x1	UNCHANGED	back=1
+p12.time.SetThreadIdealProcessor.query	OK	0x1	UNCHANGED	
+p12.time.SetThreadIdealProcessor.invalid	OK	0xffffffff	0x57	
+p12.time.SetThreadIdealProcessorEx.valid	OK	0x1	UNCHANGED	get=0.0
+p12.time.SetThreadIdealProcessorEx.bad_group	OK	0x0	0x57	get=0.0
+p12.time.SetThreadIdealProcessorEx.reserved	OK	0x0	0x57	get=0.0
+p12.time.SetThreadIdealProcessorEx.bogus	OK	0x0	0x6	get=0.0
+p12.time.GetThreadGroupAffinity.self	OK	0x1	UNCHANGED	grp=0 nz=1 rsv=0
+p12.time.GetThreadGroupAffinity.bogus	OK	0x0	0x6	
+p12.time.SetThreadGroupAffinity.same	OK	0x1	UNCHANGED	
+p12.time.SetThreadGroupAffinity.bad_group	OK	0x0	0x57	
+p12.time.SetThreadGroupAffinity.reserved	OK	0x0	0x57	
+p12.time.SetThreadGroupAffinity.zero_mask	OK	0x1	UNCHANGED	
+p12.time.SetThreadGroupAffinity.bogus	OK	0x0	0x6	
+p12.time.SetInformation.thread.mem_low	OK	0x1	UNCHANGED	
+p12.time.SetInformation.thread.mem_normal	OK	0x1	UNCHANGED	
+p12.time.SetInformation.thread.mem_bad	OK	0x0	0x57	
+p12.time.SetInformation.thread.mem_size	OK	0x0	0x18	
+p12.time.SetInformation.thread.mem_bogus	OK	0x0	0x6	
+p12.time.SetInformation.thread.power_on	OK	0x1	UNCHANGED	
+p12.time.SetInformation.thread.power_reset	OK	0x1	UNCHANGED	
+p12.time.SetInformation.thread.power_version	OK	0x0	0x57	
+p12.time.SetInformation.thread.power_mask	OK	0x0	0x57	
+p12.time.SetInformation.thread.power_size	OK	0x0	0x57	
+p12.time.SetInformation.thread.class4	OK	0x0	0x57	
+p12.time.SetInformation.thread.class99	OK	0x0	0x57	
+p12.time.SetInformation.process.mem_normal	OK	0x1	UNCHANGED	
+p12.time.SetInformation.process.mem_bad	OK	0x0	0x57	
+p12.time.SetInformation.process.power_on	OK	0x1	UNCHANGED	
+p12.time.SetInformation.process.power_reset	OK	0x1	UNCHANGED	
+p12.time.SetInformation.process.power_version	OK	0x0	0x57	
+p12.time.SetInformation.process.power_mask	OK	0x0	0x57	
+p12.time.SetInformation.process.class99	OK	0x0	0x57	
+p12.time.SetInformation.process.bogus	OK	0x0	0x6	
+p12.time.GetInformation.thread.mem	OK	0x1	UNCHANGED	v=5,0,0
+p12.time.GetInformation.thread.mem_size	OK	0x0	0x18	v=0,0,0
+p12.time.GetInformation.thread.power	OK	0x1	UNCHANGED	v=1,0,0
+p12.time.GetInformation.thread.class99	OK	0x0	0x57	v=0,0,0
+p12.time.GetInformation.process.mem	OK	0x1	UNCHANGED	v=5,0,0
+p12.time.GetInformation.process.power	OK	0x1	UNCHANGED	v=1,0,0
+p12.time.AvSetMmThreadCharacteristics.games	OK	0x1	UNCHANGED	idx=1 prio=1 revert=1
+p12.time.AvSetMmThreadCharacteristics.pro_audio	OK	0x1	UNCHANGED	idx=1 prio=1 revert=1
+p12.time.AvSetMmThreadCharacteristics.invalid	OK	0x0	0x60e	
+p12.time.AvRevertMmThreadCharacteristics.null	OK	0x0	0x6	
+p12.kbd.GetKeyboardLayout.self	OK	0x1	UNCHANGED	
+p12.kbd.GetKeyboardLayout.bad_tid	OK	0x0	UNCHANGED	
+p12.kbd.GetKeyboardLayoutList.count	OK	0x1	UNCHANGED	
+p12.kbd.GetKeyboardLayoutList.contains_current	OK	0x1	UNCHANGED	
+p12.kbd.GetKeyboardLayoutNameW.self	OK	0x1	UNCHANGED	len=8 hex=1
+p12.kbd.GetKeyboardLayoutNameW.null	OK	0x0	0x3e6	
+p12.kbd.MapVirtualKeyW.A.vsc	OK	0x1e	UNCHANGED	ex_eq=1
+p12.kbd.MapVirtualKeyW.A.char	OK	0x41	UNCHANGED	ex_eq=1
+p12.kbd.MapVirtualKeyW.A.vsc_ex	OK	0x1e	UNCHANGED	ex_eq=1
+p12.kbd.MapVirtualKeyW.RETURN.vsc	OK	0x1c	UNCHANGED	ex_eq=1
+p12.kbd.MapVirtualKeyW.RETURN.char	OK	0xd	UNCHANGED	ex_eq=1
+p12.kbd.MapVirtualKeyW.LSHIFT.vsc	OK	0x2a	UNCHANGED	ex_eq=1
+p12.kbd.MapVirtualKeyW.RSHIFT.vsc	OK	0x36	UNCHANGED	ex_eq=1
+p12.kbd.MapVirtualKeyW.RCONTROL.vsc_ex	OK	0xe01d	UNCHANGED	ex_eq=1
+p12.kbd.MapVirtualKeyW.sc1e.vk	OK	0x41	UNCHANGED	ex_eq=1
+p12.kbd.MapVirtualKeyW.sc1c.vk	OK	0xd	UNCHANGED	ex_eq=1
+p12.kbd.MapVirtualKeyW.sc2a.vk	OK	0x10	UNCHANGED	ex_eq=1
+p12.kbd.MapVirtualKeyW.sc36.vk	OK	0x10	UNCHANGED	ex_eq=1
+p12.kbd.MapVirtualKeyW.sc2a.vk_ex	OK	0xa0	UNCHANGED	ex_eq=1
+p12.kbd.MapVirtualKeyW.sc36.vk_ex	OK	0xa1	UNCHANGED	ex_eq=1
+p12.kbd.MapVirtualKeyW.sce01d.vk_ex	OK	0xa3	UNCHANGED	ex_eq=1
+p12.kbd.MapVirtualKeyW.A.type99	OK	0x0	0x57	ex_eq=1
+p12.kbd.VkKeyScanW.a	OK	0x41	UNCHANGED	ex_eq=1
+p12.kbd.VkKeyScanW.A	OK	0x141	UNCHANGED	ex_eq=1
+p12.kbd.VkKeyScanW.1	OK	0x31	UNCHANGED	ex_eq=1
+p12.kbd.VkKeyScanW.cr	OK	0xd	UNCHANGED	ex_eq=1
+p12.kbd.VkKeyScanW.tab	OK	0x9	UNCHANGED	ex_eq=1
+p12.kbd.VkKeyScanW.space	OK	0x20	UNCHANGED	ex_eq=1
+p12.kbd.VkKeyScanW.cjk	OK	0xffff	UNCHANGED	ex_eq=1
+p12.kbd.GetKeyNameTextW.A	OK	0x1	UNCHANGED	A
+p12.kbd.GetKeyNameTextW.enter	OK	0x5	UNCHANGED	Enter
+p12.kbd.GetKeyNameTextW.buf0	OK	0x0	UNCHANGED	
+p12.kbd.GetKeyNameTextW.enter_buf3	OK	0x2	UNCHANGED	En
+p12.kbd.GetKeyNameTextW.rctrl	OK	0xa	UNCHANGED	Right Ctrl
+p12.kbd.GetKeyNameTextW.rshift_dontcare	OK	0x5	UNCHANGED	Shift
+p12.kbd.ToUnicode.A	OK	0x1	UNCHANGED	0061 0000 ex_eq=1
+p12.kbd.ToUnicode.A_shift	OK	0x1	UNCHANGED	0041 0000 ex_eq=1
+p12.kbd.ToUnicode.A_ctrl	OK	0x1	UNCHANGED	0001 0000 ex_eq=1
+p12.kbd.ToUnicode.A_caps	OK	0x1	UNCHANGED	0041 0000 ex_eq=1
+p12.kbd.ToUnicode.A_caps_shift	OK	0x1	UNCHANGED	0061 0000 ex_eq=1
+p12.kbd.ToUnicode.A_keyup	OK	0x0	UNCHANGED	0000 0000 ex_eq=1
+p12.kbd.ToUnicode.A_nochange	OK	0x1	UNCHANGED	0061 0000 ex_eq=1
+p12.kbd.ToUnicode.return	OK	0x1	UNCHANGED	000d 0000 ex_eq=1
+p12.kbd.ToUnicode.escape	OK	0x1	UNCHANGED	001b 0000 ex_eq=1
+p12.kbd.ToUnicode.space	OK	0x1	UNCHANGED	0020 0000 ex_eq=1
+p12.kbd.ToUnicode.F1	OK	0x0	UNCHANGED	0000 0000 ex_eq=1
+p12.kbd.ToUnicode.A_buf0	OK	0x0	0x57	0000 0000 ex_eq=1
+p12.kbd.ToUnicode.vk1ff	OK	0x0	UNCHANGED	0000 0000 ex_eq=1
+p12.kbd.GetKeyState.vk135	OK	0x0	UNCHANGED	
+p12.kbd.GetAsyncKeyState.vk135	OK	0x0	UNCHANGED	
+p12.kbd.GetKeyState.vk256	OK	0x0	0x57	
+p12.kbd.GetAsyncKeyState.vk256	OK	0x0	0x57	
+p12.kbd.GetKeyState.vk999	OK	0x0	0x57	
+p12.kbd.GetAsyncKeyState.vk999	OK	0x0	0x57	
+p12.kbd.GetKeyState.vk-1	OK	0x0	0x57	
+p12.kbd.GetAsyncKeyState.vk-1	OK	0x0	0x57	
+p12.kbd.GetKeyboardState.null	OK	0x0	0x3e6	
+p12.kbd.SetKeyboardState.roundtrip	OK	0x1	UNCHANGED	set=1 arr=0x81 gks=0xff81
+p12.kbd.de.LoadKeyboardLayoutW	OK	0x407	UNCHANGED	
+p12.kbd.de.MapVirtualKeyExW.oem5_char	OK	0x8000005e	UNCHANGED	
+p12.kbd.de.MapVirtualKeyExW.sc15_vk	OK	0x5a	UNCHANGED	
+p12.kbd.de.VkKeyScanExW.adiaeresis	OK	0xde	UNCHANGED	
+p12.kbd.de.VkKeyScanExW.at	OK	0x651	UNCHANGED	
+p12.kbd.de.ToUnicodeEx.dead	OK	0xffffffff	UNCHANGED	r2=0 005e 0000
+p12.kbd.de.ToUnicodeEx.dead_A	OK	0xffffffff	UNCHANGED	r2=1 00e2 0000
+p12.kbd.de.ToUnicodeEx.dead_space	OK	0xffffffff	UNCHANGED	r2=1 005e 0000
+p12.kbd.de.ToUnicodeEx.dead_X	OK	0xffffffff	UNCHANGED	r2=2 005e 0078
+p12.kbd.de.ToUnicodeEx.dead_dead	OK	0xffffffff	UNCHANGED	r2=2 005e 005e
+p12.kbd.de.ToUnicodeEx.dead_nochange_A	OK	0xffffffff	UNCHANGED	r2=1 0061 0000
+p12.kbd.de.ToUnicodeEx.altgr_q	OK	0x1	UNCHANGED	0040
+p12.kbd.imm.window	OK	0x1	UNCHANGED	
+p12.kbd.imm.CreateContext	OK	0x1	UNCHANGED	
+p12.kbd.imm.GetOpenStatus.fresh	OK	0x0	0x0	
+p12.kbd.imm.SetOpenStatus.open	OK	0x1	0x0	get=1
+p12.kbd.imm.SetOpenStatus.close	OK	0x1	0x0	get=0
+p12.kbd.imm.SetOpenStatus.bogus	OK	0x0	0x6	
+p12.kbd.imm.GetConversionStatus.fresh	OK	0x1	0x0	c=0x1 s=0x8
+p12.kbd.imm.SetConversionStatus.roundtrip	OK	0x1	0x0	c=0x11 s=0x0
+p12.kbd.imm.GetConversionStatus.bogus	OK	0x0	0x6	c=0xaa
+p12.kbd.imm.GetCompositionStringW.compstr	OK	0x0	0x0	
+p12.kbd.imm.GetCompositionStringW.resultstr	OK	0x0	0x0	
+p12.kbd.imm.GetCompositionStringW.bogus	OK	0x0	0x6	
+p12.kbd.imm.GetContext.hwnd	OK	0x1	UNCHANGED	rel=1
+p12.kbd.imm.AssociateContext.new	OK	0x1	0x0	now=1
+p12.kbd.imm.DestroyContext.associated	OK	0x1	0x0	same=0 def=1
+p12.kbd.imm.DestroyContext.double	OK	0x0	0x6	
+p12.kbd.imm.DestroyContext.default	OK	0x0	UNCHANGED	
+p12.kbd.imm.AssociateContext.null	OK	0x0	0x0	
+p12.kbd.imm.IsIME.current	OK	0x1	UNCHANGED	
+p13.res.find.version_1	OK	0x1	UNCHANGED	
+p13.res.find.bad_name	OK	0x0	0x716	
+p13.res.find.bad_type	OK	0x0	0x715	
+p13.res.find.ex_neutral	OK	0x1	UNCHANGED	
+p13.res.find.ex_enus	OK	0x1	UNCHANGED	
+p13.res.find.ex_dede	OK	0x0	0x717	
+p13.res.find.ex_user_default	OK	0x1	UNCHANGED	
+p13.res.find.ex_invariant	OK	0x0	0x717	
+p13.res.find.ex_en_neutral	OK	0x0	0x717	
+p13.res.find.hash_strings	OK	0x1	UNCHANGED	
+p13.res.find.bad_string_type	OK	0x0	0x715	
+p13.res.find.bad_string_name	OK	0x0	0x716	
+p13.res.size_ge_92	OK	0x1	UNCHANGED	
+p13.res.load	OK	0x1	UNCHANGED	
+p13.res.lock_vs_header	OK	0x34	UNCHANGED	key_ok=1 type=0
+p13.res.lock_ffi_signature	OK	0xfeef04bd	UNCHANGED	struc=0x10000
+p13.res.lock_equals_load	OK	0x1	UNCHANGED	
+p13.res.size_null	OK	0x0	0x57	
+p13.res.load_null	OK	0x0	0x57	
+p13.res.lock_null	OK	0x0	UNCHANGED	
+p13.res.enum_types	OK	0x1	UNCHANGED	version=1
+p13.res.enum_names	OK	0x1	UNCHANGED	n=1 one=1
+p13.res.enum_names_stop	OK	0x0	0x3b02	
+p13.res.enum_langs	OK	0x1	0x0	n=1 lang=0x409
+p13.res.datafile_missing	OK	0x0	0x2	
+p13.res.loadstr.ok	OK	0x2	UNCHANGED	OK
+p13.res.loadstr.trunc	OK	0x2	UNCHANGED	Ca
+p13.res.loadstr.cch1	OK	0x0	UNCHANGED	nul=1
+p13.res.loadstr.cch0_ptr	OK	0x2	UNCHANGED	ptr=1
+p13.res.loadstr.cch0_missing	OK	0x0	0x716	ptr=0
+p13.res.loadstr.missing	OK	0x0	0x716	nul=1
+p13.res.loadstr.ansi_ok	OK	0x2	UNCHANGED	OK
+p13.res.mui.user_default	OK	0x409	UNCHANGED	
+p13.res.mui.thread	OK	0x409	UNCHANGED	
+p13.res.mui.user_pref_name	OK	0x1	UNCHANGED	n_ge1=1 first=en-US
+p13.res.mui.user_pref_id	OK	0x1	UNCHANGED	first=0409
+p13.res.mui.user_pref_small	OK	0x0	0x7a	
+p13.res.mui.user_pref_bad_flags	OK	0x0	0x57	
+p13.res.mui.fmtmsg_enus	OK	0x13	UNCHANGED	Access is denied.??
+p13.res.mui.fmtmsg_neutral	OK	0x13	UNCHANGED	Access is denied.??
+p13.res.mui.fmtmsg_zulu	OK	0x0	0x3afc	
+p13.res.mui.fmtmsg_bad_msg	OK	0x0	0x13d	
+p13.res.ver.size_kernel32	OK	0x1	0x0	handle=0
+p13.res.ver.size_missing	OK	0x0	0x2	
+p13.res.ver.size_missing_dir	OK	0x0	0x2	
+p13.res.ver.size_null	OK	0x0	0x714	
+p13.res.ver.size_text_file	OK	0x0	0x714	
+p13.res.ver.size_dir	OK	0x0	0x714	
+p13.res.ver.sizeex_neutral	OK	0x1	0x0	
+p13.res.ver.sizeex_missing	OK	0x0	0x2	
+p13.res.ver.info_missing	OK	0x0	0x2	
+p13.res.ver.info_len64	OK	0x0	0x7a	
+p13.res.ver.query_root	OK	0x1	0x0	len=52 sig=0xfeef04bd ms=0xa0000 build=26100 type=2
+p13.res.ver.query_empty	OK	0x1	0x0	len=52 sig=0xfeef04bd ms=0xa0000 build=26100 type=2
+p13.res.ver.query_translation	OK	0x1	0x0	len=4 lang=0x04b00409
+p13.res.ver.query_translation_lower	OK	0x1	0x0	len=4 lang=0x04b00409
+p13.res.ver.query_no_leading_slash	OK	0x1	0x0	len=4 lang=0x04b00409
+p13.res.ver.query_node_only	OK	0x1	0x0	
+p13.res.ver.query_original_filename	OK	0x1	0x0	len=9 kernel32
+p13.res.ver.query_company	OK	0x1	0x0	len=22 Microsoft Corporation
+p13.res.ver.query_missing_key	OK	0x0	0x715	
+p13.res.ver.query_missing_node	OK	0x0	0x715	
+p13.res.ver.querya_root	OK	0x1	0x0	len=52
+p13.res.ver.query_file_version_prefix	OK	0x1	0x0	
+p13.res.ver.lang_enus	OK	0x1	UNCHANGED	English (United States)
+p13.res.icon.1x1	OK	0x1	UNCHANGED	
+p13.res.icon.1x1.info	OK	0x1	UNCHANGED	icon=1 hot=0,0 color=1 mask=1x1
+p13.res.icon.1x1.destroy	OK	0x1	UNCHANGED	
+p13.res.icon.cursor	OK	0x1	UNCHANGED	
+p13.res.icon.cursor.info	OK	0x1	UNCHANGED	icon=0 hot=0,0 color=1 mask=1x1
+p13.res.icon.cursor.destroy	OK	0x1	UNCHANGED	
+p13.res.icon.truncated	OK	0x0	UNCHANGED	
+p13.res.icon.bad_header	OK	0x0	UNCHANGED	
+p13.res.icon.lookup32	OK	0x2	UNCHANGED	
+p13.res.icon.lookup16	OK	0x1	UNCHANGED	
+p13.res.icon.lookup_bad_type	OK	0x1	UNCHANGED	
+p13.res.icon.destroy_null	OK	0x0	0x57a	
+p13.ole.vct.bstr_42.I2	OK	0x0	UNCHANGED	I2=42
+p13.ole.vct.bstr_42.I4	OK	0x0	UNCHANGED	I4=42
+p13.ole.vct.bstr_42.R8	OK	0x0	UNCHANGED	R8=42
+p13.ole.vct.bstr_42.CY	OK	0x0	UNCHANGED	CY=420000
+p13.ole.vct.bstr_42.BOOL	OK	0x0	UNCHANGED	BOOL=-1
+p13.ole.vct.bstr_42.DECIMAL	OK	0x0	UNCHANGED	DEC=s0,n0,0:42
+p13.ole.vct.bstr_42.UI4	OK	0x0	UNCHANGED	UI4=42
+p13.ole.vct.bstr_42.I8	OK	0x0	UNCHANGED	I8=42
+p13.ole.vct.bstr_3_5.I2	OK	0x0	UNCHANGED	I2=4
+p13.ole.vct.bstr_3_5.I4	OK	0x0	UNCHANGED	I4=4
+p13.ole.vct.bstr_3_5.R8	OK	0x0	UNCHANGED	R8=3.5
+p13.ole.vct.bstr_3_5.CY	OK	0x0	UNCHANGED	CY=35000
+p13.ole.vct.bstr_3_5.BOOL	OK	0x0	UNCHANGED	BOOL=-1
+p13.ole.vct.bstr_3_5.DECIMAL	OK	0x0	UNCHANGED	DEC=s1,n0,0:35
+p13.ole.vct.bstr_3_5.UI4	OK	0x0	UNCHANGED	UI4=4
+p13.ole.vct.bstr_3_5.I8	OK	0x0	UNCHANGED	I8=4
+p13.ole.vct.bstr_2_5.I4	OK	0x0	UNCHANGED	I4=2
+p13.ole.vct.bstr_2_5.I8	OK	0x0	UNCHANGED	I8=2
+p13.ole.vct.bstr_notanumber.I4	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.bstr_notanumber.R8	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.bstr_notanumber.BOOL	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.bstr_notanumber.DECIMAL	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.bstr_99999.I2	OK	0x8002000a	UNCHANGED	vt=0
+p13.ole.vct.bstr_99999.I4	OK	0x0	UNCHANGED	I4=99999
+p13.ole.vct.bstr_empty.I4	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.bstr_empty.R8	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.bstr_empty.BOOL	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.bstr_true.I2	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.bstr_true.R8	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.bstr_true.CY	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.bstr_true.BOOL	OK	0x0	UNCHANGED	BOOL=-1
+p13.ole.vct.bstr_true.UI4	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.bstr_minus1.I4	OK	0x0	UNCHANGED	I4=-1
+p13.ole.vct.bstr_minus1.DECIMAL	OK	0x0	UNCHANGED	DEC=s0,n128,0:1
+p13.ole.vct.bstr_minus1.UI4	OK	0x8002000a	UNCHANGED	vt=0
+p13.ole.vct.str1_false.BOOL	OK	0x0	UNCHANGED	BOOL=0
+p13.ole.vct.str1_True.BOOL	OK	0x0	UNCHANGED	BOOL=-1
+p13.ole.vct.str1_hash_true.BOOL	OK	0x0	UNCHANGED	BOOL=-1
+p13.ole.vct.str1_spaces.I4	OK	0x0	UNCHANGED	I4=42
+p13.ole.vct.str1_exp.I4	OK	0x0	UNCHANGED	I4=1000
+p13.ole.vct.str1_thousands.I4	OK	0x0	UNCHANGED	I4=1234
+p13.ole.vct.str1_c_hex.I4	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.str1_vb_hex.I4	OK	0x0	UNCHANGED	I4=16
+p13.ole.vct.str1_vb_oct.I4	OK	0x0	UNCHANGED	I4=15
+p13.ole.vct.str1_parens.I4	OK	0x0	UNCHANGED	I4=-5
+p13.ole.vct.str1_currency.CY	OK	0x0	UNCHANGED	CY=52500
+p13.ole.vct.str1_m2_5.I4	OK	0x0	UNCHANGED	I4=-2
+p13.ole.vct.str1_huge.R8	OK	0x8002000a	UNCHANGED	vt=0
+p13.ole.vct.str1_iso_date.DATE	OK	0x0	UNCHANGED	DATE=45458
+p13.ole.vct.i4_0.UI1	OK	0x0	UNCHANGED	UI1=0
+p13.ole.vct.i4_0.R8	OK	0x0	UNCHANGED	R8=0
+p13.ole.vct.i4_0.BOOL	OK	0x0	UNCHANGED	BOOL=0
+p13.ole.vct.i4_0.BSTR	OK	0x0	UNCHANGED	BSTR=[0]
+p13.ole.vct.i4_5.UI1	OK	0x0	UNCHANGED	UI1=5
+p13.ole.vct.i4_5.R8	OK	0x0	UNCHANGED	R8=5
+p13.ole.vct.i4_5.BOOL	OK	0x0	UNCHANGED	BOOL=-1
+p13.ole.vct.i4_5.BSTR	OK	0x0	UNCHANGED	BSTR=[5]
+p13.ole.vct.i4_300.UI1	OK	0x8002000a	UNCHANGED	vt=0
+p13.ole.vct.i4_300.R8	OK	0x0	UNCHANGED	R8=300
+p13.ole.vct.i4_300.BOOL	OK	0x0	UNCHANGED	BOOL=-1
+p13.ole.vct.i4_300.BSTR	OK	0x0	UNCHANGED	BSTR=[300]
+p13.ole.vct.r8_2_5.UI1	OK	0x0	UNCHANGED	UI1=2
+p13.ole.vct.r8_2_5.I4	OK	0x0	UNCHANGED	I4=2
+p13.ole.vct.r8_2_5.BOOL	OK	0x0	UNCHANGED	BOOL=-1
+p13.ole.vct.r8_2_5.BSTR	OK	0x0	UNCHANGED	BSTR=[2.5]
+p13.ole.vct.r8_m3_5.UI1	OK	0x8002000a	UNCHANGED	vt=0
+p13.ole.vct.r8_m3_5.I4	OK	0x0	UNCHANGED	I4=-4
+p13.ole.vct.r8_m3_5.BOOL	OK	0x0	UNCHANGED	BOOL=-1
+p13.ole.vct.r8_m3_5.BSTR	OK	0x0	UNCHANGED	BSTR=[-3.5]
+p13.ole.vct.bool_true.UI1	OK	0x0	UNCHANGED	UI1=255
+p13.ole.vct.bool_true.I4	OK	0x0	UNCHANGED	I4=-1
+p13.ole.vct.bool_true.R8	OK	0x0	UNCHANGED	R8=-1
+p13.ole.vct.bool_true.BSTR	OK	0x0	UNCHANGED	BSTR=[-1]
+p13.ole.vct.empty.UI1	OK	0x0	UNCHANGED	UI1=0
+p13.ole.vct.empty.I4	OK	0x0	UNCHANGED	I4=0
+p13.ole.vct.empty.R8	OK	0x0	UNCHANGED	R8=0
+p13.ole.vct.empty.BOOL	OK	0x0	UNCHANGED	BOOL=0
+p13.ole.vct.empty.BSTR	OK	0x0	UNCHANGED	BSTR=[]
+p13.ole.vct.null.UI1	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.null.I4	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.null.R8	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.null.BOOL	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.null.BSTR	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.error.UI1	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.error.I4	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.error.R8	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.error.BOOL	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.error.BSTR	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.date.UI1	OK	0x8002000a	UNCHANGED	vt=0
+p13.ole.vct.date.I4	OK	0x0	UNCHANGED	I4=45458
+p13.ole.vct.date.R8	OK	0x0	UNCHANGED	R8=45458.5
+p13.ole.vct.date.BOOL	OK	0x0	UNCHANGED	BOOL=-1
+p13.ole.vct.date.BSTR	OK	0x0	UNCHANGED	BSTR=[6/15/2024 12:00:00 PM]
+p13.ole.vct.disp_null.UI1	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.disp_null.I4	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.disp_null.R8	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.disp_null.BOOL	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.disp_null.BSTR	OK	0x80020005	UNCHANGED	vt=0
+p13.ole.vct.flag_alphabool	OK	0x0	UNCHANGED	BSTR=[True]
+p13.ole.vct.flag_localbool	OK	0x0	UNCHANGED	BSTR=[True]
+p13.ole.vct.bool_1_bstr	OK	0x0	UNCHANGED	BSTR=[1]
+p13.ole.vct.r8_0_1_bstr	OK	0x0	UNCHANGED	BSTR=[0.1]
+p13.ole.vct.r8_1em7_bstr	OK	0x0	UNCHANGED	BSTR=[0.0000001]
+p13.ole.vct.bad_target	OK	0x80020008	UNCHANGED	vt=0
+p13.ole.vct.bad_source	OK	0x80020008	UNCHANGED	vt=0
+p13.ole.var.init	OK	0x0	UNCHANGED	payload_kept=0
+p13.ole.var.copy_bstr	OK	0x0	UNCHANGED	BSTR=[hi] deep=1 len=2
+p13.ole.var.clear_bstr	OK	0x0	UNCHANGED	vt=0
+p13.ole.var.change_inplace	OK	0x80020005	UNCHANGED	vt=8
+p13.ole.var.copyind_byref	OK	0x0	UNCHANGED	I4=77
+p13.ole.var.vct_byref	OK	0x0	UNCHANGED	R8=77
+p13.ole.var.clear_byref	OK	0x0	UNCHANGED	l=77
+p13.ole.var.clear_bad_vt	OK	0x80020008	UNCHANGED	vt=99
+p13.ole.var.copy_bad_vt	OK	0x80020008	UNCHANGED	
+p13.ole.var.clear_null_array	OK	0x0	UNCHANGED	
+p13.ole.sa.vector_I4	OK	0x1	UNCHANGED	feat=0x2080 cb=4
+p13.ole.sa.vector_BSTR	OK	0x1	UNCHANGED	feat=0x2180 cb=8
+p13.ole.sa.vector_VARIANT	OK	0x1	UNCHANGED	feat=0x2880 cb=24
+p13.ole.sa.vector_UNKNOWN	OK	0x1	UNCHANGED	feat=0x2240 cb=8
+p13.ole.sa.vector_DECIMAL	OK	0x1	UNCHANGED	feat=0x2080 cb=16
+p13.ole.sa.vector_bad_vt	OK	0x0	UNCHANGED	
+p13.ole.sa.vector_len0	OK	0x1	UNCHANGED	ub_hr=0x0
+p13.ole.sa.create_i4	OK	0x1	UNCHANGED	feat=0x80 cb=4
+p13.ole.sa.vartype	OK	0x0	UNCHANGED	vt=3
+p13.ole.sa.lbound	OK	0x0	UNCHANGED	10
+p13.ole.sa.ubound	OK	0x0	UNCHANGED	13
+p13.ole.sa.ubound_dim2	OK	0x8002000b	UNCHANGED	
+p13.ole.sa.put	OK	0x0	UNCHANGED	
+p13.ole.sa.get	OK	0x0	UNCHANGED	42
+p13.ole.sa.get_below	OK	0x8002000b	UNCHANGED	
+p13.ole.sa.put_above	OK	0x8002000b	UNCHANGED	
+p13.ole.sa.unaccess_unlocked	OK	0x8000ffff	UNCHANGED	
+p13.ole.sa.access	OK	0x0	UNCHANGED	locks=1 v1=42
+p13.ole.sa.destroy_locked	OK	0x8002000d	UNCHANGED	
+p13.ole.sa.redim_locked	OK	0x8002000d	UNCHANGED	
+p13.ole.sa.unaccess	OK	0x0	UNCHANGED	locks=0
+p13.ole.sa.copy	OK	0x0	UNCHANGED	deep=1 v1=42
+p13.ole.sa.redim_grow	OK	0x0	UNCHANGED	n=6 v1=42 v5=0
+p13.ole.sa.redim_null	OK	0x80070057	UNCHANGED	
+p13.ole.sa.getiid_i4	OK	0x80070057	UNCHANGED	
+p13.ole.sa.destroy	OK	0x0	UNCHANGED	
+p13.ole.sa.redim_vector	OK	0x0	UNCHANGED	n=4
+p13.ole.sa.2d_put	OK	0x0	UNCHANGED	
+p13.ole.sa.2d_layout	OK	0x2	UNCHANGED	slot1=7 b0=3,1
+p13.ole.sa.2d_bad_index	OK	0x8002000b	UNCHANGED	
+p13.ole.sa.bstr_put	OK	0x0	UNCHANGED	copied=1
+p13.ole.sa.bstr_get	OK	0x0	UNCHANGED	elem copied=1
+p13.ole.sa.null_dim	OK	0x0	UNCHANGED	
+p13.ole.sa.null_access	OK	0x80070057	UNCHANGED	
+p13.ole.date.st2v_2024_06_15	OK	0x1	UNCHANGED	45458.5
+p13.ole.date.st2v_month13	OK	0x0	UNCHANGED	-99
+p13.ole.date.st2v_feb30	OK	0x1	UNCHANGED	45352
+p13.ole.date.st2v_before_epoch	OK	0x1	UNCHANGED	-1.25
+p13.ole.date.st2v_year29	OK	0x1	UNCHANGED	47119
+p13.ole.date.st2v_max	OK	0x1	UNCHANGED	2958466
+p13.ole.date.v2st_2024_06_15	OK	0x1	UNCHANGED	2024-6-15 12:0:0.0 dow=6
+p13.ole.date.v2st_neg_frac	OK	0x1	UNCHANGED	1899-12-29 6:0:0.0 dow=5
+p13.ole.date.v2st_min	OK	0x1	UNCHANGED	100-1-1 0:0:0.0 dow=5
+p13.ole.date.v2st_above_max	OK	0x0	UNCHANGED	0-0-0 0:0:0.0 dow=0
+p13.ole.date.v2st_leap_1900	OK	0x1	UNCHANGED	1900-2-28 0:0:0.0 dow=3
+p13.ole.date.str_iso	OK	0x0	UNCHANGED	45458
+p13.ole.date.str_dmy_swap	OK	0x0	UNCHANGED	45458
+p13.ole.date.str_bad	OK	0x80020005	UNCHANGED	-99
+p13.ole.date.str_empty	OK	0x80020005	UNCHANGED	-99
+p13.ole.date.str_time_only	OK	0x0	UNCHANGED	0.5208333333
+p13.ole.date.str_iso_t	OK	0x80020005	UNCHANGED	-99
+p13.ole.date.str_feb30	OK	0x80020005	UNCHANGED	-99
+p13.ole.tlb.missing	OK	0x80029c4a	UNCHANGED	
+p13.ole.tlb.text_file	OK	0x80029c4a	UNCHANGED	
+p13.ole.tlb.null_path	OK	0x80070057	UNCHANGED	
+p13.ole.tlb.null_out	OK	0x80070057	UNCHANGED	
+p13.ole.tlb.reg_bogus	OK	0x8002801d	UNCHANGED	
+p13.scm.open_bad_db	OK	0x0	0x7b	
+p13.scm.open	OK	0x1	UNCHANGED	
+p13.scm.enum_size0	OK	0x0	0xea	need=1 cnt=0
+p13.scm.enum_all	OK	0x1	UNCHANGED	
+p13.scm.enum_contents	OK	0x1	UNCHANGED	non_win32=0
+p13.scm.enum_bad_level	OK	0x0	0x7c	
+p13.scm.enum_bad_type	OK	0x0	0x57	
+p13.scm.enum_bad_state	OK	0x0	0x57	
+p13.scm.enum_bad_group	OK	0x0	0x424	
+p13.scm.enum_null_handle	OK	0x0	0x6	
+p13.scm.svc_missing	OK	0x0	0x424	
+p13.scm.svc_empty	OK	0x0	0x7b	
+p13.scm.svc_null_name	OK	0x0	0x1e7	
+p13.scm.svc_null_scm	OK	0x0	0x6	
+p13.scm.svc_bad_access	OK	0x0	0x5	
+p13.scm.display_name	OK	0x1	UNCHANGED	Windows Event Log
+p13.scm.display_name_missing	OK	0x0	0x424	
+p13.scm.display_name_small	OK	0x0	0x7a	need=17
+p13.scm.status_null	OK	0x0	0x6	
+p13.scm.status_scm_handle	OK	0x0	0x6	
+p13.scm.config2_null	OK	0x0	0x6	
+p13.scm.evlog_open	OK	0x1	UNCHANGED	
+p13.scm.evlog_status	OK	0x1	UNCHANGED	state=4 type=0x30 pid=1 need=36
+p13.scm.evlog_status_size0	OK	0x0	0x7a	need=36
+p13.scm.evlog_status_bad_level	OK	0x0	0x7c	
+p13.scm.evlog_config	OK	0x1	UNCHANGED	start=2 err=1
+p13.scm.evlog_config_size0	OK	0x0	0x7a	
+p13.scm.evlog_desc	OK	0x1	UNCHANGED	
+p13.scm.evlog_delayed	OK	0x1	UNCHANGED	delayed=0
+p13.scm.evlog_config2_bad_level	OK	0x0	0x7c	
+p13.scm.denied_config	OK	0x0	0x5	
+p13.scm.denied_interrogate	OK	0x0	0x5	
+p13.scm.close_null	OK	0x0	0x6	
+p13.scm.close	OK	0x1	UNCHANGED	
+p13.scm.evt.enum_open	OK	0x1	UNCHANGED	
+p13.scm.evt.next_size0	OK	0x0	0x7a	need=1
+p13.scm.evt.next	OK	0x1	0x0	nonempty=1
+p13.scm.evt.close	OK	0x1	0x0	
+p13.scm.evt.close_null	OK	0x0	0x6	
+p13.scm.evt.enum_bad_flags	OK	0x0	0x57	
+p13.scm.evt.query_no_channel	OK	0x0	0x3a9f	
+p13.scm.evt.query_bad_xpath	OK	0x0	0x3a99	
+p13.scm.evt.query_both_flags	OK	0x0	0x57	
+p13.scm.evt.query_null_path	OK	0x0	0x3a98	
+p13.scm.evt.query_missing_file	OK	0x0	0x2	
+p13.scm.evt.log_no_channel	OK	0x0	0x3a9f	
+p13.scm.evt.cfg_no_channel	OK	0x0	0x3a9f	
+p13.scm.evt.ctx_system	OK	0x1	0x0	
+p13.scm.evt.evnext_null	OK	0x0	0x6	
+p13.scm.net.wksta_100	OK	0x0	UNCHANGED	platform=500 ver=10.0 name=1
+p13.scm.net.buffer_free	OK	0x0	UNCHANGED	
+p13.scm.net.wksta_bad_level	OK	0x7c	UNCHANGED	
+p13.scm.net.server_bad_level	OK	0x7c	UNCHANGED	
+p13.scm.net.user_missing	OK	0x8ad	UNCHANGED	
+p13.scm.net.user_bad_level	OK	0x8ad	UNCHANGED	
+p13.scm.net.share_missing	OK	0x906	UNCHANGED	
+p13.scm.net.share_bad_level	OK	0x7c	UNCHANGED	
+p13.scm.net.localgroup_missing	OK	0x8ac	UNCHANGED	
+p13.scm.net.free_null	OK	0x0	UNCHANGED	
+p13.crt.export._snprintf_s	OK	0x0	UNCHANGED	
+p13.crt.export._snwprintf_s	OK	0x0	UNCHANGED	
+p13.crt.fmt.fits	OK	0x5	UNCHANGED	[hello] errno=0 iph=0
+p13.crt.fmt.exact	OK	0x5	UNCHANGED	[hello] errno=0 iph=0
+p13.crt.fmt.trunc	OK	0xffffffff	UNCHANGED	[hell] errno=0 iph=0
+p13.crt.fmt.trunc_1	OK	0xffffffff	UNCHANGED	[] errno=0 iph=0
+p13.crt.fmt.count_lt_len	OK	0xffffffff	UNCHANGED	[hel] errno=0 iph=0
+p13.crt.fmt.overflow	OK	0xffffffff	UNCHANGED	[] errno=34 iph=1
+p13.crt.fmt.null_fmt	OK	0xffffffff	UNCHANGED	[###############################################################################################] errno=22 iph=1
+p13.crt.fmt.size0	OK	0xffffffff	UNCHANGED	[###############################################################################################] errno=22 iph=1
+p13.crt.fmt.null_buf_size0	OK	0x0	UNCHANGED	errno=0 iph=0
+p13.crt.fmt.I64d	OK	0x14	UNCHANGED	[-9223372036854775808] errno=0 iph=0
+p13.crt.fmt.I64x	OK	0xe	UNCHANGED	[0XDEADBEEFCAFE] errno=0 iph=0
+p13.crt.fmt.alt_hex	OK	0xb	UNCHANGED	[0xff 0XFF 0] errno=0 iph=0
+p13.crt.fmt.int_flags	OK	0x1c	UNCHANGED	[+5| 5|-0005|5    |005|     |] errno=0 iph=0
+p13.crt.fmt.star_neg	OK	0x10	UNCHANGED	[5     |1.500000|] errno=0 iph=0
+p13.crt.fmt.pointer	OK	0x10	UNCHANGED	[0000000000000ABC] errno=0 iph=0
+p13.crt.fmt.inf	OK	0x10	UNCHANGED	[inf INF -inf INF] errno=0 iph=0
+p13.crt.fmt.nan	OK	0xb	UNCHANGED	[nan NAN nan] errno=0 iph=0
+p13.crt.fmt.nan_ind	OK	0x13	UNCHANGED	[-nan(ind) -NAN(IND)] errno=0 iph=0
+p13.crt.fmt.nan_snan_x64	OK	0x9	UNCHANGED	[nan(snan)] errno=0 iph=0
+p13.crt.fmt.inf_width	OK	0x18	UNCHANGED	[       inf|inf     |inf|] errno=0 iph=0
+p13.crt.fmt.inf_legacy_msvcrt	OK	0x16	UNCHANGED	[1.#INF00 1.#QNAN0 1.#J] errno=0 iph=0
+p13.crt.fmt.exp3	OK	0xd	UNCHANGED	[1.234500e+004] errno=0 iph=0
+p13.crt.fmt.exp2	OK	0x27	UNCHANGED	[1.234500e+04 1.000000E-100 5e+00 5.e+00] errno=0 iph=0
+p13.crt.fmt.hexfloat	OK	0x32	UNCHANGED	[0x1.0000000000000p+0 0X1.999999999999AP-4 0x2.0p+0] errno=0 iph=0
+p13.crt.fmt.round_legacy	OK	0x9	UNCHANGED	[1 2 3 0.3] errno=0 iph=0
+p13.crt.fmt.round_standard	OK	0x9	UNCHANGED	[0 2 2 0.2] errno=0 iph=0
+p13.crt.fmt.f17	OK	0x2a	UNCHANGED	[0.10000000000000001 0.10000000000000000555] errno=0 iph=0
+p13.crt.fmt.str_null	OK	0x1d	UNCHANGED	[(null)|abc|         r|l     |] errno=0 iph=0
+p13.crt.fmt.str_wide	OK	0xa	UNCHANGED	[w1|w2|w3|n] errno=0 iph=0
+p13.crt.fmt.char_wide	OK	0x3	UNCHANGED	[abc] errno=0 iph=0
+p13.crt.fmt.bad_spec	OK	0xffffffff	UNCHANGED	[] errno=22 iph=1
+p13.crt.fmt.pct_n	OK	0xffffffff	UNCHANGED	[] errno=22 iph=1
+p13.crt.wfmt.trunc	OK	0xffffffff	UNCHANGED	[hell] errno=0 iph=0
+p13.crt.wfmt.overflow	OK	0xffffffff	UNCHANGED	[] errno=34 iph=1
+p13.crt.wfmt.s_legacy_wide	OK	0xf	UNCHANGED	[wide|narrow|n|w] errno=0 iph=0
+p13.crt.wfmt.s_iso_narrow	OK	0xb	UNCHANGED	[narrow|wide] errno=0 iph=0
+p13.crt.wfmt.inf_nan	OK	0x7	UNCHANGED	[inf nan] errno=0 iph=0
+p13.crt.msvcrt.inf_nan	OK	0x11	UNCHANGED	[1.#INF00 1.#QNAN0]
+p13.crt.msvcrt.trunc	OK	0xffffffff	UNCHANGED	[hell]
+p13.crt.strtod.hex	OK	0x4008000000000000	UNCHANGED	used=8 errno=0
+p13.crt.strtod.over	OK	0x7ff0000000000000	UNCHANGED	used=5 errno=34
+p13.crt.strtod.under	OK	0x0	UNCHANGED	used=6 errno=34
+p13.crt.strtod.inf	OK	0x7ff0000000000000	UNCHANGED	used=3 errno=0
+p13.crt.strtod.infinity	OK	0xfff0000000000000	UNCHANGED	used=9 errno=0
+p13.crt.strtod.nan	OK	0x7fffffffffffffff	UNCHANGED	used=3 errno=0
+p13.crt.strtod.nan_paren	OK	0x7fffffffffffffff	UNCHANGED	used=8 errno=0
+p13.crt.strtod.ws_tail	OK	0x4028000000000000	UNCHANGED	used=4 errno=0
+p13.crt.strtod.empty	OK	0x0	UNCHANGED	used=0 errno=0
+p13.crt.strtod.hex_empty	OK	0x0	UNCHANGED	used=1 errno=0
+p13.crt.strtod.hex_frac	OK	0x3fe0000000000000	UNCHANGED	used=4 errno=0
+p13.crt.strtod.exp_empty	OK	0x3ff0000000000000	UNCHANGED	used=1 errno=0
+p13.crt.strtod.neg_zero	OK	0x8000000000000000	UNCHANGED	used=2 errno=0
+p13.crt.strtod.comma	OK	0x3ff0000000000000	UNCHANGED	used=1 errno=0
+p13.crt.strtod.denorm_min	OK	0x1	UNCHANGED	used=8 errno=0
+p13.crt.strtod.denorm_half	OK	0x0	UNCHANGED	used=23 errno=34
+p13.crt.setlocale.c	OK	0x1	UNCHANGED	C iph=0
+p13.crt.setlocale.utf8	OK	0x1	UNCHANGED	 iph=0
+p13.crt.setlocale.enus	OK	0x1	UNCHANGED	en-US iph=0
+p13.crt.setlocale.enus_utf8	OK	0x1	UNCHANGED	en-US.utf8 iph=0
+p13.crt.setlocale.posix_style	OK	0x1	UNCHANGED	en_US.UTF-8 iph=0
+p13.crt.setlocale.german	OK	0x1	UNCHANGED	German_Germany.1252 iph=0
+p13.crt.setlocale.dede	OK	0x1	UNCHANGED	de-DE iph=0
+p13.crt.setlocale.ctype_dede	OK	0x1	UNCHANGED	de-DE iph=0
+p13.crt.setlocale.invalid	OK	0x0	UNCHANGED	 iph=0
+p13.crt.setlocale.bad_cp	OK	0x0	UNCHANGED	 iph=0
+p13.crt.setlocale.bad_category	OK	0x0	UNCHANGED	 iph=1
+p13.crt.setlocale.composite	OK	0x1	UNCHANGED	LC_COLLATE=C;LC_CTYPE=de-DE;LC_MONETARY=C;LC_NUMERIC=C;LC_TIME=C iph=0
+p13.crt.mb_cur_max.c	OK	0x1	UNCHANGED	
+p13.crt.mb_cur_max.utf8	OK	0x4	UNCHANGED	
+p13.crt.strtod_dede	OK	0x7	UNCHANGED	x2
+p13.crt.wstat64.file	OK	0x0	UNCHANGED	errno=0 iph=0 mode=0100666 size=5
+p13.crt.wstat64.file_slash	OK	0xffffffff	UNCHANGED	errno=2 iph=0 mode=00 size=0
+p13.crt.wstat64.dir	OK	0x0	UNCHANGED	errno=0 iph=0 mode=040777 size=0
+p13.crt.wstat64.dir_slash	OK	0x0	UNCHANGED	errno=0 iph=0 mode=040777 size=0
+p13.crt.wstat64.root	OK	0x0	UNCHANGED	errno=0 iph=0 mode=040777 size=0
+p13.crt.wstat64.drive_only	OK	0xffffffff	UNCHANGED	errno=2 iph=0 mode=00 size=0
+p13.crt.wstat64.missing	OK	0xffffffff	UNCHANGED	errno=2 iph=0 mode=00 size=0
+p13.crt.wstat64.wildcard	OK	0xffffffff	UNCHANGED	errno=2 iph=0 mode=00 size=0
+p13.crt.wstat64.empty	OK	0xffffffff	UNCHANGED	errno=2 iph=0 mode=00 size=0
+p13.crt.wstat64.null	OK	0xffffffff	UNCHANGED	errno=22 iph=1 mode=00 size=0
+p13.crt.wstat64.nul_device	OK	0x0	UNCHANGED	errno=0 iph=0 mode=020000 size=0
+p13.crt.osfhandle.open	OK	0x1	UNCHANGED	
+p13.crt.osfhandle.get_same	OK	0x1	UNCHANGED	
+p13.crt.osfhandle.length	OK	0x5	UNCHANGED	
+p13.crt.osfhandle.isatty	OK	0x0	UNCHANGED	
+p13.crt.osfhandle.close	OK	0x0	UNCHANGED	errno=0 iph=0
+p13.crt.osfhandle.handle_closed	OK	0x0	0x6	
+p13.crt.osfhandle.close_twice	OK	0xffffffff	UNCHANGED	errno=9 iph=1
+p13.crt.osfhandle.open_invalid	OK	0xffffffff	UNCHANGED	errno=9 iph=0
+p13.crt.osfhandle.get_m1	OK	0xffffffff	UNCHANGED	errno=9 iph=1
+p13.crt.osfhandle.get_9999	OK	0xffffffff	UNCHANGED	errno=9 iph=1
+p13.crt.osfhandle.close_m1	OK	0xffffffff	UNCHANGED	errno=9 iph=1
+p13.crt.osfhandle.close_9999	OK	0xffffffff	UNCHANGED	errno=9 iph=1
+p13.crt.osfhandle.open_event	OK	0xffffffff	UNCHANGED	errno=9 iph=0
+p13.crt.controlfp.query	OK	0x0	UNCHANGED	em=0x8001f rc=0x0
+p13.crt.controlfp.rc_up	OK	0x0	UNCHANGED	rc=0x200
+p13.crt.controlfp.rc_down	OK	0x0	UNCHANGED	rc=0x100
+p13.crt.controlfp.restore	OK	0x0	UNCHANGED	rc=0x0
+p13.crt.controlfp.rounding_effective	OK	0x1	UNCHANGED	
+p13.crt.controlfp.null_cur	OK	0x0	UNCHANGED	errno=0 iph=0
+p13.crt.controlfp.bad_mask	OK	0x0	UNCHANGED	errno=0 iph=0
+p13.dbgloop.is_present	OK	0x0	UNCHANGED	
+p13.dbgloop.remote_self	OK	0x1	UNCHANGED	b=0
+p13.dbgloop.remote_bogus	OK	0x0	0x6	
+p13.dbgloop.remote_null_out	OK	0x0	0x57	
+p13.dbgloop.peb_being_debugged	OK	0x0	UNCHANGED	
+p13.dbgloop.peb_ntglobalflag_heap	OK	0x0	UNCHANGED	
+p13.dbgloop.nqip_debug_port	OK	0x0	UNCHANGED	port=0
+p13.dbgloop.nqip_debug_object	OK	0xc0000353	UNCHANGED	obj=0
+p13.dbgloop.nqip_debug_flags	OK	0x0	UNCHANGED	noinherit=1
+p13.dbgloop.wait_no_object	OK	0x0	0x6	
+p13.dbgloop.continue_no_object	OK	0x0	0x6	
+p13.dbgloop.killonexit_no_object	OK	0x0	0x6	
+p13.dbgloop.stop_bad_pid	OK	0x0	0x57	
+p13.dbgloop.break_bogus	OK	0x0	0x6	
+p13.dbgloop.attach_bad_pid	OK	0x0	0x57	
+p13.dbgloop.wait_empty_object	OK	0x0	0x79	
+p13.dbgloop.run.created	OK	0x1	UNCHANGED	gle=0x0
+p13.dbgloop.run.first_event	OK	0x3	UNCHANGED	pids_ok=1
+p13.dbgloop.run.event_mask	OK	0x6a	UNCHANGED	done=1 last=5
+p13.dbgloop.run.image_mz	OK	0x1	UNCHANGED	pe=1 machine=0x8664
+p13.dbgloop.run.create_file	OK	0x1	UNCHANGED	thread=1 unicode=1
+p13.dbgloop.run.child_debugged	OK	0x1	UNCHANGED	peb=1
+p13.dbgloop.run.load_dll	OK	0x1	UNCHANGED	file=1
+p13.dbgloop.run.initial_exception	OK	0x80000003	UNCHANGED	first_chance=1 n=1
+p13.dbgloop.run.continue_bad_pid	OK	0x0	UNCHANGED	gle=0x57
+p13.dbgloop.run.continue_bad_status	OK	0x0	UNCHANGED	gle=0x57
+p13.dbgloop.run.exit_code	OK	0x7	UNCHANGED	event=7 wait=0x0
+p13.dbgloop.run.wait_after_exit	OK	0x79	UNCHANGED	gle
+p13.dbgloop.kill.exit_code	OK	0x2a	UNCHANGED	event=42 done=1
+p13.dbgloop.detach.stop	OK	0x1	UNCHANGED	wait=0x0
+p13.dbgloop.detach.exit_code	OK	0x7	UNCHANGED	n=1
+p14.gfx.gdip.pre_startup.solid_fill	OK	0x12	UNCHANGED	
+p14.gfx.gdip.startup.null_token	OK	0x2	UNCHANGED	
+p14.gfx.gdip.startup.bad_version	OK	0x11	UNCHANGED	
+p14.gfx.gdip.startup.ok	OK	0x0	UNCHANGED	token=1
+p14.gfx.gdip.create_bad.w0	OK	0x2	UNCHANGED	out=0
+p14.gfx.gdip.create_bad.h0	OK	0x2	UNCHANGED	out=0
+p14.gfx.gdip.create_bad.neg_w	OK	0x2	UNCHANGED	out=0
+p14.gfx.gdip.create_bad.fmt_bogus	OK	0x2	UNCHANGED	out=0
+p14.gfx.gdip.create_bad.null_out	OK	0x2	UNCHANGED	
+p14.gfx.gdip.fmt.8idx	OK	0x0	UNCHANGED	fmt_match=1
+p14.gfx.gdip.fmt.16gray	OK	0x0	UNCHANGED	fmt_match=1
+p14.gfx.gdip.fmt.24rgb	OK	0x0	UNCHANGED	fmt_match=1
+p14.gfx.gdip.fmt.32pargb	OK	0x0	UNCHANGED	fmt_match=1
+p14.gfx.gdip.fmt.64argb	OK	0x0	UNCHANGED	fmt_match=1
+p14.gfx.gdip.create_16x16	OK	0x0	UNCHANGED	out=1
+p14.gfx.gdip.width	OK	0x0	UNCHANGED	w=16
+p14.gfx.gdip.height	OK	0x0	UNCHANGED	h=16
+p14.gfx.gdip.rawformat	OK	0x0	UNCHANGED	d1=0xb96b3caa
+p14.gfx.gdip.setpixel	OK	0x0	UNCHANGED	
+p14.gfx.gdip.getpixel	OK	0x0	UNCHANGED	px=0x80123456
+p14.gfx.gdip.getpixel_oob	OK	0x2	UNCHANGED	
+p14.gfx.gdip.lockbits	OK	0x0	UNCHANGED	stride=64 px=0x80123456
+p14.gfx.gdip.lockbits_twice	OK	0x8	UNCHANGED	
+p14.gfx.gdip.unlockbits	OK	0x0	UNCHANGED	
+p14.gfx.gdip.clone	OK	0x0	UNCHANGED	px=0x80123456
+p14.gfx.gdip.graphics_from_image	OK	0x0	UNCHANGED	out=1
+p14.gfx.gdip.solid_fill	OK	0x0	UNCHANGED	out=1
+p14.gfx.gdip.clear	OK	0x0	UNCHANGED	
+p14.gfx.gdip.fillrect	OK	0x0	UNCHANGED	
+p14.gfx.gdip.fillrect_inside	OK	0x0	UNCHANGED	px=0xffff0000
+p14.gfx.gdip.fillrect_outside	OK	0x0	UNCHANGED	px=0xff00ff00
+p14.gfx.gdip.fillrect_null_brush	OK	0x2	UNCHANGED	
+p14.gfx.gdip.delete_brush	OK	0x0	UNCHANGED	
+p14.gfx.gdip.copy_transparent	OK	0x0	UNCHANGED	px=0x00000000
+p14.gfx.gdip.delete_graphics	OK	0x0	UNCHANGED	
+p14.gfx.gdip.save_bogus_encoder	OK	0x7	UNCHANGED	
+p14.gfx.gdip.dispose_image	OK	0x0	UNCHANGED	
+p14.gfx.gdip.from_hdc	OK	0x0	UNCHANGED	out=1
+p14.gfx.gdip.hdc_fill	OK	0x0	UNCHANGED	flush=0 in=0xff0000 out=0x000000
+p14.gfx.gdip.font_family_missing	OK	0xe	UNCHANGED	
+p14.gfx.gdip.load_missing_file	OK	0x3	UNCHANGED	
+p14.gfx.gdip.dispose_null	OK	0x2	UNCHANGED	
+p14.gfx.gdip.shutdown	OK	0x1	UNCHANGED	
+p14.gfx.gdip.post_shutdown.solid_fill	OK	0x12	UNCHANGED	
+p14.gfx.window	OK	0x1	UNCHANGED	
+p14.gfx.gl.imports	OK	0x1	UNCHANGED	
+p14.gfx.gl.describe_index_huge	OK	0x0	0x57	
+p14.gfx.gl.get_pf_initial	OK	0x0	UNCHANGED	
+p14.gfx.gl.create_before_set_pf	OK	0x0	0x7d0	
+p14.gfx.gl.set_pf_bad_index	OK	0x0	0x57	
+p14.gfx.gl.choose	OK	0x1	UNCHANGED	
+p14.gfx.gl.describe_chosen	OK	0x1	UNCHANGED	size=40 ver=1 flags_ok=1 rgba=1
+p14.gfx.gl.set_pf	OK	0x1	UNCHANGED	
+p14.gfx.gl.get_pf_matches	OK	0x1	UNCHANGED	
+p14.gfx.gl.noctx.current_null	OK	0x1	UNCHANGED	
+p14.gfx.gl.noctx.version_null	OK	0x1	UNCHANGED	
+p14.gfx.gl.delete_null	OK	0x0	0x6	
+p14.gfx.gl.create	OK	0x1	UNCHANGED	
+p14.gfx.gl.make_current	OK	0x1	UNCHANGED	
+p14.gfx.gl.current_matches	OK	0x1	UNCHANGED	
+p14.gfx.gl.current_dc_matches	OK	0x1	UNCHANGED	
+p14.gfx.gl.version	OK	0x1	UNCHANGED	
+p14.gfx.gl.error_clean	OK	0x0	UNCHANGED	
+p14.gfx.gl.string_bad_enum	OK	0x1	UNCHANGED	err=0x500
+p14.gfx.gl.viewport_negative	OK	0x501	UNCHANGED	
+p14.gfx.gl.depth_test_default	OK	0x0	UNCHANGED	
+p14.gfx.gl.max_texture_ge_64	OK	0x1	UNCHANGED	
+p14.gfx.gl.getproc_bogus	OK	0x0	0x7f	
+p14.gfx.gl.make_current_none	OK	0x1	UNCHANGED	
+p14.gfx.gl.delete	OK	0x1	UNCHANGED	
+p14.gfx.gl.delete_twice	OK	0x0	0x6	
+p14.gfx.dwm.imports	OK	0x1	UNCHANGED	
+p14.gfx.dwm.get.a0	OK	0x80070057	UNCHANGED	
+p14.gfx.dwm.get.nc_enabled	OK	0x0	UNCHANGED	
+p14.gfx.dwm.get.caption_bounds	OK	0x0	UNCHANGED	
+p14.gfx.dwm.get.frame_bounds	OK	0x0	UNCHANGED	
+p14.gfx.dwm.get.frame_bounds_short	OK	0x8007007a	UNCHANGED	
+p14.gfx.dwm.get.cloaked	OK	0x0	UNCHANGED	
+p14.gfx.dwm.get.cloaked_short	OK	0x80070057	UNCHANGED	
+p14.gfx.dwm.get.dark_mode	OK	0x0	UNCHANGED	
+p14.gfx.dwm.get.a999	OK	0x80070057	UNCHANGED	
+p14.gfx.dwm.cloaked_value	OK	0x0	UNCHANGED	v=0
+p14.gfx.dwm.get_null_hwnd	OK	0x80070006	UNCHANGED	
+p14.gfx.dwm.get_bogus_hwnd	OK	0x80070006	UNCHANGED	
+p14.gfx.dwm.set_dark	OK	0x0	UNCHANGED	
+p14.gfx.dwm.set_cloak	OK	0x0	UNCHANGED	
+p14.gfx.dwm.cloaked_after_cloak	OK	0x0	UNCHANGED	v=1
+p14.gfx.dwm.set_uncloak	OK	0x0	UNCHANGED	
+p14.gfx.dwm.set_bad_attr	OK	0x80070057	UNCHANGED	
+p14.gfx.dwm.set_null_value	OK	0x80070057	UNCHANGED	
+p14.gfx.dwm.composition	OK	0x0	UNCHANGED	on=1
+p14.gfx.dwm.extend_frame	OK	0x0	UNCHANGED	
+p14.gfx.theme.imports	OK	0x1	UNCHANGED	
+p14.gfx.theme.active	OK	0x1	UNCHANGED	
+p14.gfx.theme.app_themed	OK	0x1	UNCHANGED	
+p14.gfx.theme.open_button	OK	0x1	UNCHANGED	
+p14.gfx.theme.window_theme_matches	OK	0x1	UNCHANGED	
+p14.gfx.theme.part_defined	OK	0x1	UNCHANGED	
+p14.gfx.theme.close	OK	0x0	UNCHANGED	
+p14.gfx.theme.open_unknown_class	OK	0x0	0x80070490	
+p14.gfx.theme.close_null	OK	0x80070006	UNCHANGED	
+p14.gfx.theme.color_null_theme	OK	0x80070006	UNCHANGED	
+p14.ctrl.init.imports	OK	0x1	UNCHANGED	
+p14.ctrl.init.ok	OK	0x1	UNCHANGED	
+p14.ctrl.init.bad_size	OK	0x0	UNCHANGED	
+p14.ctrl.init.bad_class	OK	0x1	UNCHANGED	
+p14.ctrl.lv.create	OK	0x1	UNCHANGED	
+p14.ctrl.lv.insert_column	OK	0x0	UNCHANGED	w=77
+p14.ctrl.lv.insert	OK	0x0	UNCHANGED	
+p14.ctrl.lv.count	OK	0x1	UNCHANGED	
+p14.ctrl.lv.insert_past_end	OK	0x1	UNCHANGED	
+p14.ctrl.lv.get_item	OK	0x1	UNCHANGED	text=alpha lp=0x1414
+p14.ctrl.lv.get_text_truncated	OK	0x2	UNCHANGED	text=al
+p14.ctrl.lv.select	OK	0x1	UNCHANGED	
+p14.ctrl.lv.selected_count	OK	0x1	UNCHANGED	next=1
+p14.ctrl.lv.find	OK	0x1	UNCHANGED	
+p14.ctrl.lv.delete_item	OK	0x1	UNCHANGED	n=1
+p14.ctrl.lv.delete_all	OK	0x1	UNCHANGED	n=0
+p14.ctrl.tv.create	OK	0x1	UNCHANGED	
+p14.ctrl.tv.insert	OK	0x1	UNCHANGED	
+p14.ctrl.tv.count	OK	0x1	UNCHANGED	
+p14.ctrl.tv.insert_child_sorted	OK	0x1	UNCHANGED	
+p14.ctrl.tv.root_matches	OK	0x1	UNCHANGED	
+p14.ctrl.tv.first_child_sorted	OK	0x1	UNCHANGED	
+p14.ctrl.tv.get_item	OK	0x1	UNCHANGED	text=alpha lp=0x77
+p14.ctrl.tv.select	OK	0x1	UNCHANGED	caret=1
+p14.ctrl.tv.delete_child	OK	0x1	UNCHANGED	n=2
+p14.ctrl.tv.delete_all	OK	0x1	UNCHANGED	n=0
+p14.ctrl.tab.create	OK	0x1	UNCHANGED	
+p14.ctrl.tab.insert	OK	0x0	UNCHANGED	
+p14.ctrl.tab.count	OK	0x1	UNCHANGED	
+p14.ctrl.tab.cursel	OK	0x0	UNCHANGED	
+p14.ctrl.tab.insert_past_end	OK	0x1	UNCHANGED	
+p14.ctrl.tab.setcursel	OK	0x0	UNCHANGED	cur=1
+p14.ctrl.tab.setcursel_oob	OK	0xffffffff	UNCHANGED	cur=1
+p14.ctrl.tab.get_item	OK	0x1	UNCHANGED	text=two lp=0x33
+p14.ctrl.tab.delete_all	OK	0x1	UNCHANGED	n=0
+p14.ctrl.pb.create	OK	0x1	UNCHANGED	
+p14.ctrl.pb.setrange32	OK	0x1	UNCHANGED	
+p14.ctrl.pb.setpos	OK	0x0	UNCHANGED	pos=42
+p14.ctrl.pb.setpos_over	OK	0x2a	UNCHANGED	pos=60
+p14.ctrl.pb.delta	OK	0x3c	UNCHANGED	pos=30
+p14.ctrl.re.load	OK	0x1	UNCHANGED	
+p14.ctrl.re.create	OK	0x1	UNCHANGED	
+p14.ctrl.re.len_empty	OK	0x0	UNCHANGED	
+p14.ctrl.re.settext	OK	0x1	UNCHANGED	
+p14.ctrl.re.len	OK	0xb	UNCHANGED	
+p14.ctrl.re.gettext	OK	0xb	UNCHANGED	text=Hello World
+p14.ctrl.re.setsel	OK	0x5	UNCHANGED	
+p14.ctrl.re.getsel	OK	0x50002	UNCHANGED	a=2 b=5
+p14.ctrl.re.exgetsel	OK	0x0	UNCHANGED	min=2 max=5
+p14.ctrl.re.getseltext	OK	0x3	UNCHANGED	text=llo
+p14.ctrl.re.exsetsel	OK	0xb	UNCHANGED	
+p14.ctrl.re.replacesel	OK	0x9	UNCHANGED	undo=1 mod=-1
+p14.ctrl.re.undo	OK	0x1	UNCHANGED	len=11 redo=1
+p14.ctrl.re.multiline	OK	0x1	UNCHANGED	lines=3 len=7 line_of_2=1 idx_1=2
+p14.ctrl.re20.create	OK	0x1	UNCHANGED	
+p14.ctrl.acc.imports	OK	0x1	UNCHANGED	
+p14.ctrl.acc.std_client	OK	0x0	UNCHANGED	out=1
+p14.ctrl.acc.child_count	OK	0x0	UNCHANGED	n=0
+p14.ctrl.acc.role	OK	0x0	UNCHANGED	vt=3 role=10
+p14.ctrl.acc.state	OK	0x0	UNCHANGED	vt=3 invisible=1
+p14.ctrl.acc.name	OK	0x0	UNCHANGED	name=p14 window
+p14.ctrl.acc.default_action	OK	0x1	UNCHANGED	
+p14.ctrl.acc.role_bad_child	OK	0x80070057	UNCHANGED	
+p14.ctrl.acc.window_from	OK	0x0	UNCHANGED	match=1
+p14.ctrl.acc.lresult_from_object	OK	0x1	UNCHANGED	
+p14.ctrl.acc.object_from_lresult	OK	0x0	UNCHANGED	out=1
+p14.ctrl.acc.std_bad_iid	OK	0x80004002	UNCHANGED	out=0
+p14.ctrl.acc.std_bad_hwnd	OK	0x80004005	UNCHANGED	out=0
+p14.ctrl.acc.std_bad_objid	OK	0x80004005	UNCHANGED	out=0
+p14.ctrl.acc.from_window	OK	0x0	UNCHANGED	out=1
+p14.ctrl.acc.from_bad_window	OK	0x80004005	UNCHANGED	out=0
+p14.ctrl.acc.lresult_null_object	OK	0x80070057	UNCHANGED	
+p14.ctrl.acc.object_from_0	OK	0x80004005	UNCHANGED	
+p14.ctrl.acc.role_text	OK	0x1	UNCHANGED	text=client
+p14.gfx.print.imports	OK	0x1	UNCHANGED	
+p14.gfx.print.default_null_buf	OK	0x1	UNCHANGED	
+p14.gfx.print.open_missing	OK	0x0	0x709	h=0
+p14.gfx.print.close_null	OK	0x0	0x6	
+p14.gfx.print.enum_bad_level	OK	0x0	0x7c	
+p14.gfx.print.caps_missing	OK	0xffffffff	UNCHANGED	
+p14.gfx.color.imports	OK	0x1	UNCHANGED	
+p14.gfx.color.dir_small	OK	0x0	0x7a	need_more=1
+p14.gfx.color.dir_null_buf	OK	0x0	0x7a	need_more=1
+p14.gfx.color.dir	OK	0x1	UNCHANGED	exists=1
+p14.gfx.color.dir_null_size	OK	0x0	0x57	
+p14.gfx.color.std_srgb_null_buf	OK	0x0	0x7a	need_more=1
+p14.net.dns.imports	OK	0x1	UNCHANGED	
+p14.net.dns.localhost_a	OK	0x0	UNCHANGED	type=1 len=4 loopback=1
+p14.net.dns.record_list_free	OK	0x1	UNCHANGED	
+p14.net.dns.localhost_aaaa	OK	0x0	UNCHANGED	type=28 len=16
+p14.net.dns.null_name	OK	0x57	UNCHANGED	rr=0
+p14.net.dns.null_out	OK	0x0	UNCHANGED	
+p14.net.dns.nowire_dotdot	OK	0x7b	UNCHANGED	
+p14.net.dns.nowire_missing	OK	0x25e5	UNCHANGED	
+p14.net.dns.validate.domain_ok	OK	0x0	UNCHANGED	
+p14.net.dns.validate.domain_under	OK	0x2554	UNCHANGED	
+p14.net.dns.validate.domain_space	OK	0x2558	UNCHANGED	
+p14.net.dns.validate.domain_dotdot	OK	0x7b	UNCHANGED	
+p14.net.dns.validate.domain_star	OK	0x2558	UNCHANGED	
+p14.net.dns.validate.host_full	OK	0x0	UNCHANGED	
+p14.net.dns.validate.label_64	OK	0x7b	UNCHANGED	
+p14.net.dns.validate.hostlabel_numeric	OK	0x0	UNCHANGED	
+p14.net.dns.validate.wild_ok	OK	0x0	UNCHANGED	
+p14.net.dns.compare_case	OK	0x1	UNCHANGED	
+p14.net.dns.compare_trailing_dot	OK	0x1	UNCHANGED	
+p14.net.dns.write_question	OK	0x1	UNCHANGED	cb=22 flags=0100 qd=0001 q=016102626300
+p14.net.dns.write_question_small	OK	0x0	UNCHANGED	cb=1472
+p14.net.winhttp.imports	OK	0x1	UNCHANGED	
+p14.net.winhttp.default_proxy	OK	0x1	UNCHANGED	access_valid=1
+p14.net.winhttp.ie_proxy	OK	0x1	UNCHANGED	
+p14.net.winhttp.ie_proxy_null	OK	0x0	0x57	
+p14.net.winhttp.proxy_for_url_null_session	OK	0x0	0x6	
+p14.net.winhttp.ws_upgrade_null	OK	0x0	0x6	
+p14.net.winhttp.ws_send_null	OK	0x6	UNCHANGED	
+p14.net.winhttp.ws_receive_null	OK	0x6	UNCHANGED	
+p14.net.winhttp.ws_shutdown_null	OK	0x6	UNCHANGED	
+p14.net.winhttp.ws_close_null	OK	0x6	UNCHANGED	
+p14.net.winhttp.ws_query_close_null	OK	0x6	UNCHANGED	
+p14.net.winhttp.open	OK	0x1	UNCHANGED	
+p14.net.winhttp.close_null	OK	0x0	0x6	
+p14.net.winhttp.proxy_for_url_null_url	OK	0x0	0x57	
+p14.net.winhttp.proxy_for_url_null_options	OK	0x0	0x57	
+p14.net.winhttp.proxy_for_url_no_flags	OK	0x0	0x57	
+p14.net.winhttp.proxy_for_url_null_pac	OK	0x0	0x57	
+p14.net.winhttp.ws_upgrade_session	OK	0x0	0x2ef2	
+p14.net.winhttp.connect	OK	0x1	UNCHANGED	
+p14.net.winhttp.request	OK	0x1	UNCHANGED	
+p14.net.winhttp.ws_option	OK	0x1	UNCHANGED	
+p14.net.winhttp.ws_option_on_session	OK	0x0	0x2ef2	
+p14.net.winhttp.ws_upgrade_unsent	OK	0x0	0x10dd	
+p14.net.winhttp.ws_send_on_request	OK	0x2ef2	UNCHANGED	
+p14.net.winhttp.close	OK	0x1	UNCHANGED	
+p14.net.winhttp.crack.plain	OK	0x1	UNCHANGED	s=1 p=80 len=11,0,0,1,0
+p14.net.winhttp.crack.full	OK	0x1	UNCHANGED	s=2 p=8443 len=11,0,0,4,6
+p14.net.winhttp.crack.ipv6	OK	0x1	UNCHANGED	s=1 p=80 len=5,0,0,2,0
+p14.net.winhttp.crack.ftp	OK	0x1	UNCHANGED	s=3 p=0 len=1,0,0,1,0
+p14.net.winhttp.crack.no_host	OK	0x0	0x2ee5	s=0 p=0 len=1,1,1,1,1
+p14.net.wininet.imports	OK	0x1	UNCHANGED	
+p14.net.wininet.close_null	OK	0x0	0x6	
+p14.net.wininet.canonicalize	OK	0x1	UNCHANGED	url=http://h/b%20c cch=14
+p14.net.wininet.crack.plain	OK	0x1	UNCHANGED	s=3 p=80 len=11,0,0,1,0
+p14.net.wininet.crack.full	OK	0x1	UNCHANGED	s=4 p=8443 len=11,0,0,4,6
+p14.net.wininet.crack.ipv6	OK	0x1	UNCHANGED	s=3 p=80 len=5,0,0,2,0
+p14.net.wininet.crack.ftp	OK	0x1	UNCHANGED	s=1 p=21 len=1,0,0,1,0
+p14.net.wininet.crack.no_host	OK	0x0	0x2ee6	s=0 p=0 len=1,1,1,1,1
+p14.net.nlm.create	OK	0x0	UNCHANGED	out=1
+p14.net.nlm.is_connected	OK	0x0	UNCHANGED	bool=1
+p14.net.nlm.is_internet	OK	0x0	UNCHANGED	bool=1
+p14.net.nlm.connectivity	OK	0x0	UNCHANGED	valid=1
+p14.net.nlm.consistent	OK	0x1	UNCHANGED	
+p14.net.nlm.get_networks	OK	0x0	UNCHANGED	out=1
+p14.net.nlm.connectivity_null	OK	0x80004003	UNCHANGED	
+p14.xml.msi.imports	OK	0x1	UNCHANGED	
+p14.xml.msi.record_create	OK	0x1	UNCHANGED	
+p14.xml.msi.record_set_int	OK	0x0	UNCHANGED	
+p14.xml.msi.record_set_string	OK	0x0	UNCHANGED	
+p14.xml.msi.record_get_int	OK	0x2a	UNCHANGED	
+p14.xml.msi.record_int_as_string	OK	0x0	UNCHANGED	s=42 cch=2
+p14.xml.msi.record_string_small	OK	0xea	UNCHANGED	s=abc cch=6
+p14.xml.msi.format_record	OK	0x0	UNCHANGED	s=abcdef=42 cch=9
+p14.xml.msi.record_close	OK	0x0	UNCHANGED	
+p14.xml.msi.record_close_twice	OK	0x6	UNCHANGED	
+p14.xml.msi.open_missing	OK	0x6e	UNCHANGED	
+p14.xml.msi.open_create	OK	0x0	UNCHANGED	out=1
+p14.xml.msi.sql.create_table	OK	0x0	UNCHANGED	exec=0
+p14.xml.msi.sql.insert_1	OK	0x0	UNCHANGED	exec=0
+p14.xml.msi.sql.insert_2	OK	0x0	UNCHANGED	exec=0
+p14.xml.msi.sql.insert_duplicate	OK	0x0	UNCHANGED	exec=1627
+p14.xml.msi.sql.update	OK	0x0	UNCHANGED	exec=0
+p14.xml.msi.sql.select_unknown_column	OK	0x64f	UNCHANGED	exec=65535
+p14.xml.msi.sql.syntax_error	OK	0x64f	UNCHANGED	exec=65535
+p14.xml.msi.select_open	OK	0x0	UNCHANGED	
+p14.xml.msi.fetch_before_execute	OK	0x65b	UNCHANGED	
+p14.xml.msi.select_execute	OK	0x0	UNCHANGED	
+p14.xml.msi.fetch_1	OK	0x0	UNCHANGED	id=1 name_rc=0 name=one num=0x64 null=0
+p14.xml.msi.fetch_2	OK	0x0	UNCHANGED	id=2 name_rc=0 name=deux num=0x80000000 null=1
+p14.xml.msi.fetch_end	OK	0x103	UNCHANGED	rec=0
+p14.xml.msi.column_names	OK	0x0	UNCHANGED	rc=0 c2=Name
+p14.xml.msi.column_types	OK	0x0	UNCHANGED	rc=0 c2=S32
+p14.xml.msi.param_execute	OK	0x0	UNCHANGED	
+p14.xml.msi.param_fetch	OK	0x0	UNCHANGED	rc=0 name=deux
+p14.xml.msi.commit	OK	0x0	UNCHANGED	
+p14.xml.msi.db_close	OK	0x0	UNCHANGED	
+p14.xml.msi.view_on_closed_db	OK	0x6	UNCHANGED	
+p14.xml.msi.reopen_readonly	OK	0x0	UNCHANGED	out=1
+p14.xml.msi.cleanup	OK	0x1	UNCHANGED	
+p14.xml.dom.create	OK	0x0	UNCHANGED	out=1
+p14.xml.dom.empty_root	OK	0x1	UNCHANGED	out=0
+p14.xml.dom.parse.unclosed	OK	0x1	UNCHANGED	ok=0 code=0xc00ce553 line=0 pos=0
+p14.xml.dom.parse.empty	OK	0x1	UNCHANGED	ok=0 code=0xc00ce558 line=0 pos=0
+p14.xml.dom.parse.mismatch	OK	0x1	UNCHANGED	ok=0 code=0xc00ce56d line=1 pos=6
+p14.xml.dom.parse.dup_attr	OK	0x1	UNCHANGED	ok=0 code=0xc00ce554 line=1 pos=17
+p14.xml.dom.parse.text_only	OK	0x1	UNCHANGED	ok=0 code=0xc00ce556 line=1 pos=1
+p14.xml.dom.parse.undef_entity	OK	0x1	UNCHANGED	ok=0 code=0xc00ce002 line=1 pos=5
+p14.xml.dom.parse.two_roots	OK	0x1	UNCHANGED	ok=0 code=0xc00ce555 line=1 pos=6
+p14.xml.dom.parse.doctype	OK	0x1	UNCHANGED	ok=0 code=0xc00ce584 line=1 pos=11
+p14.xml.dom.parse.cdata_ok	OK	0x0	UNCHANGED	ok=-1 code=0x0 line=0 pos=0
+p14.xml.dom.load	OK	0x0	UNCHANGED	ok=-1
+p14.xml.dom.single.attr_pred	OK	0x0	UNCHANGED	text=world
+p14.xml.dom.single.last	OK	0x0	UNCHANGED	text=world
+p14.xml.dom.single.attribute	OK	0x0	UNCHANGED	text=1
+p14.xml.dom.single.missing	OK	0x1	UNCHANGED	text=(nonode)
+p14.xml.dom.single.unbalanced	OK	0x80004005	UNCHANGED	text=(nonode)
+p14.xml.dom.single.not_nodeset	OK	0x80004005	UNCHANGED	text=(nonode)
+p14.xml.dom.nodes.item	OK	0x0	UNCHANGED	rc=0 n=2
+p14.xml.dom.nodes.all	OK	0x0	UNCHANGED	rc=0 n=3
+p14.xml.dom.nodes.none	OK	0x0	UNCHANGED	rc=0 n=0
+p14.xml.dom.nodes.bad	OK	0x80004005	UNCHANGED	rc=-1 n=-1
+p14.xml.dom.single_null_query	OK	0x80070057	UNCHANGED	
+p14.xml.dom.by_tag	OK	0x0	UNCHANGED	out=1
+p14.xml.dom.list_item_0	OK	0x0	UNCHANGED	name=item type=element
+p14.xml.dom.list_item_oob	OK	0x1	UNCHANGED	out=0
+p14.xml.dom.root	OK	0x0	UNCHANGED	name=root
+p14.xml.dom.root_type	OK	0x0	UNCHANGED	type=1 text=helloworld
+p14.xml.dom.create_element	OK	0x0	UNCHANGED	out=1
+p14.xml.dom.append	OK	0x0	UNCHANGED	same=1
+p14.xml.dom.xml_after	OK	0x0	UNCHANGED	xml=<root><item id="1">hello</item><item id="2">world</item><extra/
+p14.xml.dom.failed_load_clears	OK	0x1	UNCHANGED	ok=0 xml=[]
+p14.xml.js.create	OK	0x0	UNCHANGED	out=1
+p14.xml.js.qi_parse	OK	0x0	UNCHANGED	out=1
+p14.xml.js.state_initial	OK	0x0	UNCHANGED	st=0
+p14.xml.js.set_site	OK	0x0	UNCHANGED	
+p14.xml.js.init_new	OK	0x0	UNCHANGED	
+p14.xml.js.set_started	OK	0x0	UNCHANGED	get=0x0 st=1
+p14.xml.js.parse.add	OK	0x0	UNCHANGED	vt=3 v=4 errs=0 sc=0x0
+p14.xml.js.parse.concat	OK	0x0	UNCHANGED	vt=8 v=ab errs=0 sc=0x0
+p14.xml.js.parse.div0	OK	0x0	UNCHANGED	vt=5 bits=0x7ff0000000000000 errs=0 sc=0x0
+p14.xml.js.parse.typeof	OK	0x0	UNCHANGED	vt=8 v=undefined errs=0 sc=0x0
+p14.xml.js.parse.hex	OK	0x0	UNCHANGED	vt=3 v=255 errs=0 sc=0x0
+p14.xml.js.parse.stmt	OK	0x0	UNCHANGED	vt=0 errs=0 sc=0x0
+p14.xml.js.parse.stmt_persist	OK	0x0	UNCHANGED	vt=3 v=42 errs=0 sc=0x0
+p14.xml.js.parse.syntax	OK	0x80020101	UNCHANGED	vt=0 errs=1 sc=0x800a03ea
+p14.xml.js.parse.runtime	OK	0x80020101	UNCHANGED	vt=0 errs=1 sc=0x800a1391
+p14.xml.js.parse.throw	OK	0x80020101	UNCHANGED	vt=0 errs=1 sc=0x800a139e
+p14.xml.js.close	OK	0x0	UNCHANGED	get=0x0 st=4
+p14.xml.js.parse_after_close	EXC	0xc0000005	-	
+p14.xml.vbs.create	OK	0x0	UNCHANGED	out=1
+p14.xml.vbs.qi_parse	OK	0x0	UNCHANGED	out=1
+p14.xml.vbs.state_initial	OK	0x0	UNCHANGED	st=0
+p14.xml.vbs.set_site	OK	0x0	UNCHANGED	
+p14.xml.vbs.init_new	OK	0x0	UNCHANGED	
+p14.xml.vbs.set_started	OK	0x0	UNCHANGED	get=0x0 st=1
+p14.xml.vbs.parse.add	OK	0x0	UNCHANGED	vt=2 v=4 errs=0 sc=0x0
+p14.xml.vbs.parse.concat	OK	0x0	UNCHANGED	vt=8 v=ab errs=0 sc=0x0
+p14.xml.vbs.parse.bankers	OK	0x0	UNCHANGED	vt=2 v=2 errs=0 sc=0x0
+p14.xml.vbs.parse.typename	OK	0x0	UNCHANGED	vt=8 v=Integer errs=0 sc=0x0
+p14.xml.vbs.parse.stmt	OK	0x0	UNCHANGED	vt=0 errs=0 sc=0x0
+p14.xml.vbs.parse.stmt_persist	OK	0x0	UNCHANGED	vt=2 v=42 errs=0 sc=0x0
+p14.xml.vbs.parse.div0	OK	0x80020101	UNCHANGED	vt=0 errs=1 sc=0x800a000b
+p14.xml.vbs.parse.syntax	OK	0x80020101	UNCHANGED	vt=0 errs=1 sc=0x800a03ea
+p14.xml.vbs.close	OK	0x0	UNCHANGED	get=0x0 st=4
+p14.xml.vbs.parse_after_close	OK	0x80020009	UNCHANGED	
+p14.xml.inf.imports	OK	0x1	UNCHANGED	
+p14.xml.inf.open_missing	OK	0x0	0x2	
+p14.xml.inf.open.garbage	OK	0x0	0xe0000100	
+p14.xml.inf.open.empty_file	OK	0x0	0xe0000003	
+p14.xml.inf.open.bad_signature	OK	0x0	0xe0000100	
+p14.xml.inf.open	OK	0x1	UNCHANGED	
+p14.xml.inf.line_count	OK	0x5	UNCHANGED	
+p14.xml.inf.line_count_missing	OK	0xffffffff	0xe0000101	
+p14.xml.inf.find_missing_section	OK	0x0	0xe0000102	
+p14.xml.inf.find_missing_key	OK	0x0	0xe0000102	
+p14.xml.inf.find_key1	OK	0x1	UNCHANGED	
+p14.xml.inf.key1_field0	OK	0x1	UNCHANGED	s=Key1 n=5
+p14.xml.inf.key1_field1	OK	0x1	UNCHANGED	s=ValA n=5
+p14.xml.inf.key1_field2	OK	0x1	UNCHANGED	s=ValB n=5
+p14.xml.inf.key1_field3	OK	0x0	0x57	s= n=0
+p14.xml.inf.field_small	OK	0x0	0x7a	n=5
+p14.xml.inf.find_next	OK	0x1	UNCHANGED	s=Key2
+p14.xml.inf.find_key2	OK	0x1	UNCHANGED	
+p14.xml.inf.int_dec	OK	0x1	UNCHANGED	v=42
+p14.xml.inf.int_hex	OK	0x1	UNCHANGED	v=31
+p14.xml.inf.find_key3	OK	0x1	UNCHANGED	
+p14.xml.inf.key3_field1	OK	0x1	UNCHANGED	s=quoted, text
+p14.xml.inf.key3_field2	OK	0x1	UNCHANGED	s=replaced
+p14.xml.inf.key3_field3	OK	0x1	UNCHANGED	s=%missing%
+p14.xml.inf.line_by_index_lone	OK	0x1	UNCHANGED	f1=1 s=loneval
+p14.xml.inf.close	OK	0x1	UNCHANGED	
+p14.xml.inf.cleanup	OK	0x1	UNCHANGED	
+p14.sys.cpu.mmx	OK	0x1	UNCHANGED	
+p14.sys.cpu.sse	OK	0x1	UNCHANGED	
+p14.sys.cpu.sse2	OK	0x1	UNCHANGED	
+p14.sys.cpu.nx	OK	0x1	UNCHANGED	
+p14.sys.cpu.sse3	OK	0x1	UNCHANGED	
+p14.sys.cpu.cmpxchg16b	OK	0x1	UNCHANGED	
+p14.sys.cpu.xsave	OK	0x1	UNCHANGED	
+p14.sys.cpu.ssse3	OK	0x1	UNCHANGED	
+p14.sys.cpu.sse41	OK	0x1	UNCHANGED	
+p14.sys.cpu.sse42	OK	0x1	UNCHANGED	
+p14.sys.cpu.constant_mask	OK	0x0	UNCHANGED	mask=0x0
+p14.sys.cpu.invalid_63	OK	0x0	UNCHANGED	
+p14.sys.cpu.invalid_99	OK	0x0	UNCHANGED	
+p14.sys.cpu.invalid_255	OK	0x0	UNCHANGED	
+p14.sys.cpu.all_boolean	OK	0x1	UNCHANGED	
+p14.sys.cpu.avx2_implies_avx	OK	0x1	UNCHANGED	
+p14.sys.xstate.imports	OK	0x1	UNCHANGED	
+p14.sys.xstate.x87_sse_avx	OK	0x7	UNCHANGED	
+p14.sys.xstate.rtl_matches	OK	0x1	UNCHANGED	
+p14.sys.xstate.avx_matches_pf	OK	0x1	UNCHANGED	
+p14.sys.xstate.init_context_size	OK	0x0	0x7a	ge_context=1
+p14.sys.info.page_size	OK	0x1000	UNCHANGED	native=4096
+p14.sys.info.granularity	OK	0x10000	UNCHANGED	native=65536
+p14.sys.info.arch	OK	0x9	UNCHANGED	native=9
+p14.sys.info.cpus_match	OK	0x1	UNCHANGED	
+p14.sys.info.min_address	OK	0x10000	UNCHANGED	max=0x7ffffffeffff
+p14.sys.fw.imports	OK	0x1	UNCHANGED	
+p14.sys.fw.enum_rsmb_nonempty	OK	0x1	UNCHANGED	
+p14.sys.fw.enum_acpi_dwords	OK	0x1	UNCHANGED	
+p14.sys.fw.enum_firm_dwords	OK	0x1	UNCHANGED	
+p14.sys.fw.enum_bogus	OK	0x0	0x1	
+p14.sys.fw.get_bogus	OK	0x0	0x1	
+p14.sys.fw.get_acpi_missing	OK	0x0	0x490	
+p14.sys.fw.get_rsmb_size_gt_8	OK	0x1	0x7a	
+p14.sys.fw.get_rsmb_small	OK	0x1	0x7a	
+p14.sys.fw.get_rsmb_full	OK	0x1	UNCHANGED	
+p14.sys.fw.rsmb_version_ge_2	OK	0x1	UNCHANGED	
+p14.sys.fw.rsmb_length_matches	OK	0x1	UNCHANGED	
+p14.sys.env.expand.set	OK	0x6	UNCHANGED	s=[abc]
+p14.sys.env.expand.unset_literal	OK	0x14	UNCHANGED	s=%TITANIA_UNSET_P14%
+p14.sys.env.expand.case	OK	0x4	UNCHANGED	s=abc
+p14.sys.env.expand.double_percent	OK	0x3	UNCHANGED	s=%%
+p14.sys.env.expand.unterminated	OK	0xd	UNCHANGED	s=%TITANIA_P14
+p14.sys.env.expand.not_recursive	OK	0xe	UNCHANGED	s=%TITANIA_P14%
+p14.sys.env.expand.empty	OK	0x1	UNCHANGED	s=
+p14.sys.env.expand.systemroot	OK	0x1	UNCHANGED	
+p14.sys.env.expand.null_dst	OK	0x4	UNCHANGED	
+p14.sys.env.expand.small	OK	0x4	UNCHANGED	
+p14.sys.env.get	OK	0x3	UNCHANGED	
+p14.sys.env.get_unset	OK	0x0	0xcb	
+p14.sys.env.set_eq_in_name	OK	0x0	0x57	
+p14.sys.env.set_empty_value	OK	0x1	UNCHANGED	len=0
+p14.sys.env.delete	OK	0x1	UNCHANGED	
+p14.sys.env.delete_missing	OK	0x1	UNCHANGED	
+p14.sys.userenv.imports	OK	0x1	UNCHANGED	
+p14.sys.userenv.block	OK	0x1	UNCHANGED	nonempty=1
+p14.sys.userenv.block_content	OK	0x1	UNCHANGED	systemroot=1 all_have_eq=1
+p14.sys.userenv.block_destroy	OK	0x1	UNCHANGED	
+p14.sys.userenv.block_bogus_token	OK	0x0	0x6	out=0
+p14.sys.userenv.destroy_null	OK	0x0	0x57	
+p14.sys.userenv.expand_user	OK	0x1	UNCHANGED	is_win=1
+p14.sys.userenv.expand_user_small	OK	0x0	0x7a	
+p14.sys.userenv.profiles_dir_small	OK	0x0	0x7a	more=1
+p14.sys.userenv.user_dir_bogus_token	OK	0x0	0x6	
