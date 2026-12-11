@@ -4607,7 +4607,12 @@ public:
         for (int hops = 0; hops < 64 && msg->pTool; hops++) {
             IDirectMusicTool8_ *tool = (IDirectMusicTool8_ *)msg->pTool;
             if (!tt_mem_readable(tool, sizeof(void *))) break;
+            void *vt = nullptr;
+            memcpy(&vt, tool, sizeof(void *));
+            if (!vt || !tt_mem_readable(vt, 8 * sizeof(void *))) break;
+            tool->AddRef();
             HRESULT thr = tool->ProcessPMsg(this, msg);
+            tool->Release();
             if (thr == DMUS_S_FREE_) break;
             if (thr == DMUS_S_REQUEUE_) {
                 if (msg->pTool == static_cast<void *>(tool)) {
@@ -4861,20 +4866,20 @@ public:
             auto it = live_pmsgs_.find(pPMSG);
             if (it != live_pmsgs_.end()) {
                 if (it->second.sent) return DMUS_E_ALREADY_SENT_;
-                it->second.sent = true;
+                if (!pPMSG->pTool) { it->second.sent = true; return S_OK; }
+            } else if (!pPMSG->pTool) {
+                return S_OK;
             }
-        }
-        if (!pPMSG->pTool) return S_OK;
-        /* Deliver stamped PMsg through tool chain; clear sent flag so tool can FreePMsg if it returns S_OK. */
-        {
-            std::lock_guard<std::mutex> l(mtx_);
-            auto it = live_pmsgs_.find(pPMSG);
-            if (it != live_pmsgs_.end()) it->second.sent = false;
         }
         for (int hops = 0; hops < 64 && pPMSG->pTool; hops++) {
             IDirectMusicTool8_ *tool = (IDirectMusicTool8_ *)pPMSG->pTool;
             if (!tt_mem_readable(tool, sizeof(void *))) break;
+            void *vt = nullptr;
+            memcpy(&vt, tool, sizeof(void *));
+            if (!vt || !tt_mem_readable(vt, 8 * sizeof(void *))) break;
+            tool->AddRef();
             HRESULT thr = tool->ProcessPMsg(this, pPMSG);
+            tool->Release();
             if (thr == DMUS_S_FREE_) {
                 (void)FreePMsg(pPMSG);
                 break;

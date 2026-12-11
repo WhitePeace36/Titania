@@ -375,8 +375,10 @@ public:
             if (!s) return E_INVALIDARG;
             *s = nullptr;
             if (!outer->stream) return WINCODEC_ERR_STREAMNOTAVAILABLE;
-            uint64_t np = 0;
-            (void)outer->stream->Seek((int64_t)outer->load_pos, 0, &np);
+            if (outer->load_pos <= (uint64_t)INT64_MAX) {
+                uint64_t np = 0;
+                (void)outer->stream->Seek((int64_t)outer->load_pos, 0, &np);
+            }
             outer->stream->AddRef(); *s = outer->stream;
             return S_OK;
         }
@@ -541,7 +543,7 @@ public:
                 if (le || be) {
                     uint32_t ifd_off = le ? ((uint32_t)t[4] | ((uint32_t)t[5] << 8) | ((uint32_t)t[6] << 16) | ((uint32_t)t[7] << 24))
                                           : be32(t + 4);
-                    if (ifd_off <= n - 6) {
+                    if (load_pos <= (uint64_t)INT64_MAX - 6 && ifd_off <= n - 6) {
                         IWICStream_ *sub = nullptr;
                         if (SUCCEEDED(wic_create_stream(&sub)) && sub) {
                             if (SUCCEEDED(sub->InitializeFromIStreamRegion(s, load_pos + 6, (uint64_t)(n - 6)))) {

@@ -1423,6 +1423,8 @@ static HRESULT dp4_create_group_impl(DP4Obj *s, DWORD *pid, void *name_ptr, void
     dp_read_name(name_ptr, ansi, g);
     if (sz > 0) g.data.assign((const BYTE *)data, (const BYTE *)data + sz);
     std::lock_guard<std::mutex> l(s->mtx);
+    if (!s->initialized) return DPERR_UNINITIALIZED_;
+    if (!s->session_open) return DPERR_INVALIDPARAMS_;
     DWORD id = s->next_id++;
     g.id = id;
     s->groups[id] = std::move(g);
@@ -1447,6 +1449,8 @@ static HRESULT dp4_create_player_impl(DP4Obj *s, DWORD *pid, void *name_ptr, HAN
     dp_read_name(name_ptr, ansi, p);
     if (sz > 0) p.data.assign((const BYTE *)data, (const BYTE *)data + sz);
     std::lock_guard<std::mutex> l(s->mtx);
+    if (!s->initialized) return DPERR_UNINITIALIZED_;
+    if (!s->session_open) return DPERR_INVALIDPARAMS_;
     DWORD id = s->next_id++;
     p.id = id;
     s->players[id] = std::move(p);
