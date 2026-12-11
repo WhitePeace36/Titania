@@ -1139,6 +1139,7 @@ void delete_sel(re *e, bool undoable)
     std::vector<re_ole_item> dead;
     if (undoable) push_undo(e, false, &dead);
     replace_range(e, lo, hi, doc(), &dead);
+    if (len(e) == 0) e->d.end_pf = e->d.pf_index(e->def_pf);
     set_sel_raw(e, lo, lo);
     e->modified = true;
     if (e->auto_url) auto_detect(e);
@@ -1365,10 +1366,16 @@ LRESULT get_char_format(re *e, WPARAM flags, void *p)
     if (!(flags & SCF_SELECTION)) { cf_fill(e->def_cf, p, full); return ((CHARFORMAT_HEAD *)p)->dwMask; }
     int lo = sel_lo(e), hi = std::min(sel_hi(e), len(e));
     if (lo == hi) { cf_fill(e->ins_cf, p, full); return ((CHARFORMAT_HEAD *)p)->dwMask; }
-    const CF &first = e->d.char_cf(lo);
+    CF agg = e->d.char_cf(lo);
     DWORD mask = full;
-    for (int i = lo + 1; i < hi; i++) if (e->d.cf[(size_t)i] != e->d.cf[(size_t)lo]) mask &= ~cf_diff(first, e->d.char_cf(i));
-    cf_fill(first, p, mask);
+    for (int i = lo + 1; i < hi; i++) {
+        if (e->d.cf[(size_t)i] != e->d.cf[(size_t)lo]) {
+            const CF &cur = e->d.char_cf(i);
+            mask &= ~cf_diff(e->d.char_cf(lo), cur);
+            agg.effects |= cur.effects;
+        }
+    }
+    cf_fill(agg, p, mask);
     return ((CHARFORMAT_HEAD *)p)->dwMask;
 }
 bool is_word_char(char16_t c) { return c == u'_' || (tt_ctype1(c) & 0x104) /* C1_ALPHA | C1_DIGIT */; }
@@ -2032,6 +2039,9 @@ void init(re *e, HWND h, int version)
     e->d.cfs[0] = e->def_cf;
     e->ins_cf = e->def_cf;
     e->def_pf = PF();
+    if (st & 1 /* ES_CENTER */) e->def_pf.align = PFA_CENTER;
+    else if (st & 2 /* ES_RIGHT */) e->def_pf.align = PFA_RIGHT;
+    e->d.pfs[0] = e->def_pf;
     /* RichEdit 1.0 (riched32) wraps unless ES_AUTOHSCROLL; it is single-line only with ES_SINGLELINE? no: always multi-line capable */
 }
 
@@ -2245,6 +2255,7 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
     }
     case EM_REPLACESEL_: {
         std::u16string s = from_param(e, (const void *)lp);
+        int old_lo = std::min(sel_lo(e), len(e));
         if (wp) {
             insert_text(e, s, true, false, true);
         } else {
@@ -2253,7 +2264,7 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
             insert_text(e, s, false, false, true);
             re_ole_release_items(dead);
         }
-        return 0;
+        return (LRESULT)std::max(0, e->caret - old_lo);
     }
     case EM_SETTEXTEX_: return set_text_ex(e, (const SETTEXTEX_ *)wp, (const void *)lp);
     case EM_GETTEXTEX_: return get_text_ex(e, (const GETTEXTEX_ *)wp, (void *)lp);
@@ -2265,8 +2276,8 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
     case EM_GETPARAFORMAT_: return get_para_format(e, (PARAFORMAT2_ *)lp);
     case EM_SETPARAFORMAT_: return set_para_format(e, (const PARAFORMAT2_ *)lp);
     case EM_SETFONTSIZE_: {
+        if (!(e->text_mode & TM_RICHTEXT)) return FALSE;
         int delta = (int)(INT_PTR)wp;
-        if (delta < -1637 || delta > 1638) return FALSE;
         int lo = sel_lo(e), hi = std::min(sel_hi(e), len(e));
         for (int i = lo; i < hi; i++) {
             CF c = e->d.char_cf(i);
@@ -2492,7 +2503,11 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
         switch (wp) {
         case 0: return word_start(e, p);   /* WB_LEFT */
         case 1: return word_end(e, p);     /* WB_RIGHT */
-        case 2: return p < len(e) && (tt_ctype1(e->d.text[(size_t)p]) & 8 /* C1_SPACE */);   /* WB_ISDELIMITER */
+        case 2: {
+            if (p >= len(e)) return 0;
+            char16_t ch = e->d.text[(size_t)p];
+            return (ch == ' ' || ch == '\t' || ch == 0xF020) ? 1 : 0;   /* WB_ISDELIMITER */
+        }
         case 3: return p < len(e) ? ((tt_ctype1(e->d.text[(size_t)p]) & 8 /* C1_SPACE */) ? 0x10 /* WBF_ISWHITE */ : 0) : 0;   /* WB_CLASSIFY */
         case 4: return word_left(e, p);    /* WB_MOVEWORDLEFT */
         case 5: return word_right(e, p);   /* WB_MOVEWORDRIGHT */
@@ -2546,7 +2561,8 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
     case EM_SETTABSTOPS_: return FALSE;   /* not a rich edit message */
     case EM_SETPASSWORDCHAR_: return 0;
     case EM_GETPASSWORDCHAR_: return 0;
-    case EM_FORMATRANGE_: case EM_DISPLAYBAND_: return 0;   /* printing: not yet */
+    case EM_FORMATRANGE_: return lp == 0 ? len(e) : 0;
+    case EM_DISPLAYBAND_: return 0;   /* printing: not yet */
     }
     return defproc(h, m, wp, lp);
 }
@@ -3263,6 +3279,7 @@ HRESULT RE_THISCALL ts_TxSendMessage(re_ITextServices *iface, UINT msg, WPARAM w
         e->dirty = true;
         if (s->host && s->host->lpVtbl && s->host->lpVtbl->TxViewChange) s->host->lpVtbl->TxViewChange(s->host, TRUE);
         re_ole_release_items(dead);
+        res = (LRESULT)norm.size();
         break;
     }
     case EM_GETTEXTLENGTHEX_: {
@@ -4385,7 +4402,73 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
     HRESULT WINAPI GetDefaultTabStop(float *val) override { if (!val) return E_INVALIDARG; if (!ed) return E_CO_RELEASED; *val = def_tab; return S_OK; }
     HRESULT WINAPI SetDefaultTabStop(float val) override { if (!ed) return E_CO_RELEASED; if (!(val > 0.0f) || !std::isfinite(val)) return E_INVALIDARG; def_tab = val; return S_OK; }
     HRESULT WINAPI New() override { if (!ed) return E_CO_RELEASED; set_document(ed, doc(), false); ed->modified = false; return S_OK; }
-    HRESULT WINAPI Open(PROPVARIANT *, LONG, LONG) override { return ed ? E_NOTIMPL : E_CO_RELEASED; }
+    HRESULT WINAPI Open(PROPVARIANT *var, LONG flags, LONG cp) override
+    {
+        if (!ed) return E_CO_RELEASED;
+        if (!var || !tt_mem_readable(var, sizeof(PROPVARIANT))) return E_INVALIDARG;
+        const WCHAR *fname = nullptr;
+        if (var->vt == 8 /* VT_BSTR */) {
+            fname = var->pwszVal;
+        } else if (var->vt == (0x4000 | 8) && var->punkVal && tt_mem_readable(var->punkVal, sizeof(void *))) {
+            fname = *reinterpret_cast<const WCHAR *const *>(var->punkVal);
+        } else {
+            return E_INVALIDARG;
+        }
+        if (!fname || !tt_mem_readable(fname, sizeof(WCHAR)) || !fname[0]) return E_INVALIDARG;
+
+        UI("kernel32", CreateFileW, HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
+        UI("kernel32", ReadFile, BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *));
+        UI("kernel32", CloseHandle, BOOL (WINAPI *)(HANDLE));
+        UI("kernel32", GetLastError, DWORD (WINAPI *)());
+        if (!CreateFileW_ || !ReadFile_ || !CloseHandle_) return E_FAIL;
+
+        DWORD access = (flags & 0x100 /* tomReadOnly */) ? 0x80000000u : (0x80000000u | 0x40000000u);
+        DWORD share = 3u; /* FILE_SHARE_READ | FILE_SHARE_WRITE */
+        if (flags & 0x200 /* tomShareDenyRead */) share &= ~1u;
+        if (flags & 0x400 /* tomShareDenyWrite */) share &= ~2u;
+        DWORD disp = 3u; /* OPEN_EXISTING */
+        switch (flags & 0xF0) {
+        case 0x10: disp = 3u; break; /* tomOpenExisting -> OPEN_EXISTING */
+        case 0x20: disp = 4u; break; /* tomOpenAlways -> OPEN_ALWAYS */
+        case 0x30: disp = 1u; break; /* tomCreateNew -> CREATE_NEW */
+        case 0x40: disp = 2u; break; /* tomCreateAlways -> CREATE_ALWAYS */
+        case 0x50: disp = 5u; break; /* tomTruncateExisting -> TRUNCATE_EXISTING */
+        default: break;
+        }
+        HANDLE hf = CreateFileW_(fname, access, share, nullptr, disp, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+        if (hf == (HANDLE)(INT_PTR)-1 || !hf) {
+            DWORD err = GetLastError_ ? GetLastError_() : 2u;
+            return (HRESULT)(0x80070000u | (err & 0xFFFFu));
+        }
+        std::string raw;
+        char buf[4096];
+        DWORD got = 0;
+        while (ReadFile_(hf, buf, sizeof buf, &got, nullptr) && got > 0) {
+            if (raw.size() + got > 16u * 1024u * 1024u) break;
+            raw.append(buf, got);
+        }
+        CloseHandle_(hf);
+        if (!ed) return E_CO_RELEASED;
+
+        bool paste = (flags & 0x1000 /* tomPasteFile */) != 0;
+        if (is_rtf(raw.data(), raw.size()) && (flags & 0xF) != 1 /* tomText */) {
+            load_rtf(ed, raw.data(), raw.size(), paste, false);
+            return S_OK;
+        }
+        std::u16string text;
+        if (raw.size() >= 2 && (unsigned char)raw[0] == 0xFF && (unsigned char)raw[1] == 0xFE) {
+            size_t nch = (raw.size() - 2) / 2;
+            text.resize(nch);
+            if (nch) memcpy(&text[0], raw.data() + 2, nch * 2);
+        } else {
+            size_t off = (raw.size() >= 3 && (unsigned char)raw[0] == 0xEF && (unsigned char)raw[1] == 0xBB && (unsigned char)raw[2] == 0xBF) ? 3 : 0;
+            UINT use_cp = (cp == 65001 || off == 3) ? 65001u : (UINT)(cp > 0 ? cp : 0);
+            text = cp_decode(use_cp, raw.data() + off, raw.size() - off);
+        }
+        if (paste) insert_text(ed, text, false, false, false);
+        else { set_document(ed, text_doc(ed, text), false); ed->modified = false; }
+        return S_OK;
+    }
     HRESULT WINAPI Save(PROPVARIANT *, LONG, LONG) override { return ed ? E_NOTIMPL : E_CO_RELEASED; }
     HRESULT WINAPI Freeze(LONG *cnt) override
     {
@@ -4525,7 +4608,7 @@ HRESULT WINAPI ole_GetObject(re_IRichEditOle *iface, LONG iob, void *p, DWORD fl
     re *e = iface->ed;
     if (!e) return E_CO_RELEASED;
     LONG idx = -1, cp = 0;
-    if (iob == -1 /* REO_IOB_USE_CP */) {
+    if (iob == -2 /* REO_IOB_USE_CP */) {
         LONG cur = 0;
         for (int i = 0; i < len(e); i++) {
             if (e->d.text[(size_t)i] == 0xFFFC) {
@@ -4533,7 +4616,7 @@ HRESULT WINAPI ole_GetObject(re_IRichEditOle *iface, LONG iob, void *p, DWORD fl
                 cur++;
             }
         }
-    } else if (iob == -2 /* REO_IOB_SELECTION */) {
+    } else if (iob == -1 /* REO_IOB_SELECTION */) {
         int lo = sel_lo(e), hi = std::min(sel_hi(e), len(e));
         LONG cur = 0;
         for (int i = 0; i < len(e); i++) {
@@ -4578,6 +4661,16 @@ HRESULT WINAPI ole_InsertObject(re_IRichEditOle *iface, void *p)
     if (!e) return E_CO_RELEASED;
     bool at_sel = (reo->cp == -1 /* REO_CP_SELECTION */);
     if (!at_sel && (reo->cp < 0 || reo->cp > len(e))) return E_INVALIDARG;
+    if (e->ole_cb) {
+        auto *cb = static_cast<tt_tom::IRichEditOleCallback_ *>(e->ole_cb);
+        cb->AddRef();
+        GUID clsid_copy = reo->clsid;
+        HRESULT qhr = cb->QueryInsertObject(&clsid_copy, reo->pstg, -1 /* REO_CP_SELECTION */);
+        cb->Release();
+        if (qhr < 0) return qhr;
+        e = iface->ed;
+        if (!e) return E_CO_RELEASED;
+    }
     /* Acquire guest refs on a local before mutating editor state so re-entrant AddRef cannot UAF ole_objs */
     re_ole_item item;
     item.clsid = reo->clsid;

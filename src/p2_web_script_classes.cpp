@@ -5602,7 +5602,7 @@ class ScriptTypeInfoObj final : public ITypeInfo {
                 return E_INVALIDARG;
             *ppTInfo = nullptr;
             *ppTComp = nullptr;
-            return E_NOTIMPL;
+            return S_OK;
         }
     };
 
@@ -5826,11 +5826,14 @@ public:
         *pp = nullptr;
         return TYPE_E_BADMODULEKIND_;
     }
-    HRESULT WINAPI GetMops(MEMBERID, BSTR *pp) override
+    HRESULT WINAPI GetMops(MEMBERID memid, BSTR *pp) override
     {
         if (!pp || !tt_mem_writable(pp, sizeof(BSTR))) return E_INVALIDARG;
         *pp = nullptr;
-        return E_NOTIMPL;
+        if (memid == -1 /* MEMBERID_NIL */) return S_OK;
+        for (const auto &v : vars_) if (v.memid == memid) return S_OK;
+        for (const auto &f : funcs_) if (f.memid == memid) return S_OK;
+        return TYPE_E_ELEMENTNOTFOUND_;
     }
     HRESULT WINAPI GetContainingTypeLib(ITypeLib **pp, UINT *idx) override
     {
@@ -5895,19 +5898,23 @@ struct ScriptRuntimeState {
     IVariantChangeType_ *vct = nullptr; /* non-owning, guarded by mu + try_addref_atomic(vct_refs) */
     LONG *vct_refs = nullptr;
     ComBox<ScriptDispatchObj> obj_proto, arr_proto, fn_proto, str_proto, num_proto, bool_proto, err_proto, date_proto, regexp_proto, enum_proto;
+    std::vector<ComBox<ScriptDispatchObj>> sub_protos;
 
     ~ScriptRuntimeState()
     {
         ComBox<IActiveScriptSite_> s;
         std::vector<ScriptNamedItem> items;
         ComBox<ScriptDispatchObj> p0, p1, p2, p3, p4, p5, p6, p7, p8, p9;
+        std::vector<ComBox<ScriptDispatchObj>> sp;
         s.swap(site);
         items.swap(named_items);
         p0.swap(obj_proto); p1.swap(arr_proto); p2.swap(fn_proto);
         p3.swap(str_proto); p4.swap(num_proto); p5.swap(bool_proto);
         p6.swap(err_proto); p7.swap(date_proto); p8.swap(regexp_proto); p9.swap(enum_proto);
+        sp.swap(sub_protos);
         s.reset();
         items.clear();
+        sp.clear();
         p0.reset(); p1.reset(); p2.reset(); p3.reset(); p4.reset();
         p5.reset(); p6.reset(); p7.reset(); p8.reset(); p9.reset();
         pthread_mutex_destroy(&mu);
@@ -6028,9 +6035,23 @@ enum JsBuiltinId {
     JSB_STR_CHARAT, JSB_STR_CHARCODEAT, JSB_STR_INDEXOF, JSB_STR_LASTINDEXOF, JSB_STR_SUBSTRING, JSB_STR_SUBSTR,
     JSB_STR_SLICE, JSB_STR_SPLIT, JSB_STR_TOLOWER, JSB_STR_TOUPPER, JSB_STR_TRIM, JSB_STR_CONCAT,
     JSB_STR_TOSTRING, JSB_STR_VALUEOF, JSB_STR_FROMCHARCODE, JSB_STR_REPLACE, JSB_STR_LOCALECOMPARE,
-    JSB_NUM_TOSTRING, JSB_NUM_VALUEOF, JSB_NUM_TOFIXED,
+    JSB_STR_HTML, JSB_STR_MATCH, JSB_STR_SEARCH,
+    JSB_NUM_TOSTRING, JSB_NUM_VALUEOF, JSB_NUM_TOFIXED, JSB_NUM_TOEXPONENTIAL, JSB_NUM_TOPRECISION, JSB_NUM_TOLOCALESTR,
     JSB_BOOL_TOSTRING, JSB_BOOL_VALUEOF,
     JSB_ERR_TOSTRING,
+    JSB_DATE_GETTIME, JSB_DATE_VALUEOF, JSB_DATE_TOSTRING, JSB_DATE_TOUTCSTRING, JSB_DATE_TODATESTRING,
+    JSB_DATE_TOTIMESTRING, JSB_DATE_TOLOCALESTR, JSB_DATE_TOLOCALEDATESTR, JSB_DATE_TOLOCALETIMESTR,
+    JSB_DATE_GETFULLYEAR, JSB_DATE_GETUTCFULLYEAR, JSB_DATE_GETYEAR,
+    JSB_DATE_GETMONTH, JSB_DATE_GETUTCMONTH, JSB_DATE_GETDATE, JSB_DATE_GETUTCDATE,
+    JSB_DATE_GETDAY, JSB_DATE_GETUTCDAY, JSB_DATE_GETHOURS, JSB_DATE_GETUTCHOURS,
+    JSB_DATE_GETMINUTES, JSB_DATE_GETUTCMINUTES, JSB_DATE_GETSECONDS, JSB_DATE_GETUTCSECONDS,
+    JSB_DATE_GETMS, JSB_DATE_GETUTCMS, JSB_DATE_GETTZOFFSET,
+    JSB_DATE_SETTIME, JSB_DATE_SETMS, JSB_DATE_SETUTCMS, JSB_DATE_SETSEC, JSB_DATE_SETUTCSEC,
+    JSB_DATE_SETMIN, JSB_DATE_SETUTCMIN, JSB_DATE_SETHOURS, JSB_DATE_SETUTCHOURS,
+    JSB_DATE_SETDATE, JSB_DATE_SETUTCDATE, JSB_DATE_SETMONTH, JSB_DATE_SETUTCMONTH,
+    JSB_DATE_SETFULLYEAR, JSB_DATE_SETUTCFULLYEAR, JSB_DATE_SETYEAR,
+    JSB_DATE_UTC, JSB_DATE_PARSE,
+    JSB_RE_EXEC, JSB_RE_TEST, JSB_RE_TOSTRING,
     JSB_VBS_ERR_CLEAR, JSB_VBS_ERR_RAISE
 };
 
@@ -6130,6 +6151,7 @@ class ScriptDispatchObj final : public IDispatchEx_ {
     ComBox<IEnumVARIANT_> enum_var_;
     VarBox enum_cur_;
     bool enum_at_end_ = true;
+    double date_ms_ = NAN;
 
     ~ScriptDispatchObj()
     {
@@ -6255,6 +6277,7 @@ public:
     void set_proc(const std::u16string &body, std::vector<std::u16string> params, bool is_expr,
                   std::u16string proc_name = u"", bool is_sub = false, ScriptDispatchObj *closure = nullptr)
     {
+        size_t arity = params.size();
         ComBox<ScriptDispatchObj> cbox;
         if (closure) { closure->AddRef(); cbox = adopt_com(closure); }
         ComBox<ScriptDispatchObj> old_c;
@@ -6267,9 +6290,30 @@ public:
         old_c.swap(closure_scope_);
         closure_scope_ = std::move(cbox);
         pthread_mutex_unlock(&mu_);
+        if (!is_vbs() && kind_ == u"Function") {
+            VARIANT lv; tt_VariantInit(&lv); lv.vt = VT_I4; lv.lVal = (LONG)arity;
+            set_member(u"length", lv, false, false, false, {}, false);
+        }
     }
 
-    void set_builtin(int bid) { builtin_id_ = bid; is_builtin_native_ = true; }
+    void set_builtin(int bid, int arity = 0, std::u16string name = u"")
+    {
+        builtin_id_ = bid;
+        is_builtin_native_ = true;
+        if (!name.empty()) {
+            pthread_mutex_lock(&mu_);
+            proc_name_ = std::move(name);
+            pthread_mutex_unlock(&mu_);
+        }
+        if (!is_vbs() && kind_ == u"Function") {
+            VARIANT lv; tt_VariantInit(&lv); lv.vt = VT_I4; lv.lVal = (LONG)arity;
+            set_member(u"length", lv, false, false, false, {}, false);
+        }
+    }
+    void set_date_ms(double ms) { pthread_mutex_lock(&mu_); date_ms_ = ms; pthread_mutex_unlock(&mu_); }
+    double date_ms() { pthread_mutex_lock(&mu_); double d = date_ms_; pthread_mutex_unlock(&mu_); return d; }
+    std::u16string proc_name_copy() { pthread_mutex_lock(&mu_); std::u16string s = proc_name_; pthread_mutex_unlock(&mu_); return s; }
+    std::u16string proc_body_copy() { pthread_mutex_lock(&mu_); std::u16string s = proc_body_; pthread_mutex_unlock(&mu_); return s; }
     void set_builtin_math_max() { builtin_id_ = JSB_MATH_MAX; is_builtin_native_ = true; }
     void set_builtin_native() { is_builtin_native_ = true; }
     void set_builtin_eval(ScriptDispatchObj *target = nullptr)
@@ -6666,7 +6710,8 @@ public:
             site_ref = state_->site;
             pthread_mutex_unlock(&state_->mu);
         }
-        if (site_ref) site_ref->ptr->OnEnterScript();
+        bool entered_script = (g_script_call_depth == 1);
+        if (entered_script && site_ref) site_ref->ptr->OnEnterScript();
         HRESULT hr = S_OK;
         if (!body.empty()) {
             auto *frame = new (std::nothrow) ScriptDispatchObj(state_, u"CallFrame");
@@ -6680,10 +6725,12 @@ public:
                     if (aobj) {
                         for (size_t k = 0; k < args.size(); k++) {
                             char ib[32]; snprintf(ib, sizeof ib, "%zu", k);
-                            aobj->set_member(ascii_to_u16(ib), args[k], false);
+                            aobj->set_member(ascii_to_u16(ib), args[k], false, false, false, {}, false);
                         }
                         VARIANT lv; tt_VariantInit(&lv); lv.vt = VT_I4; lv.lVal = (LONG)args.size();
                         aobj->set_member(u"length", lv, false, false, false, {}, false);
+                        VARIANT cv; tt_VariantInit(&cv); cv.vt = VT_DISPATCH; cv.pdispVal = static_cast<IDispatch *>(this);
+                        aobj->set_member(u"callee", cv, false, false, false, {}, false);
                         VARIANT av; tt_VariantInit(&av); av.vt = VT_DISPATCH; av.pdispVal = static_cast<IDispatch *>(aobj);
                         frame->set_member(u"arguments", av, true, false, false, {}, false);
                         aobj->Release();
@@ -6712,13 +6759,15 @@ public:
                     } else if (is_vbs() && !is_sub && !pname.empty() && pvarRes) {
                         tt_VariantClear(pvarRes);
                         frame->get_member(pname, pvarRes);
+                    } else if (!is_expr && pvarRes) {
+                        tt_VariantClear(pvarRes);
                     }
                 }
                 frame->clear_props();
                 frame->Release();
             }
         }
-        if (site_ref) site_ref->ptr->OnLeaveScript();
+        if (entered_script && site_ref) site_ref->ptr->OnLeaveScript();
         return hr;
     }
 
@@ -8078,6 +8127,116 @@ static void script_arr_set_len(ScriptDispatchObj *arr, size_t len)
     arr->set_member(u"length", lv, false, false, false, {}, false);
 }
 
+static double script_time_clip(double ms)
+{
+    if (!std::isfinite(ms) || fabs(ms) > 8.64e15) return NAN;
+    return trunc(ms) + 0.0;
+}
+
+static double script_now_ms()
+{
+    struct timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return (double)ts.tv_sec * 1000.0 + (double)(ts.tv_nsec / 1000000);
+}
+
+static double script_utc_from_parts(double y, double m, double d, double H, double M, double S, double MS)
+{
+    if (!std::isfinite(y) || !std::isfinite(m) || !std::isfinite(d) ||
+        !std::isfinite(H) || !std::isfinite(M) || !std::isfinite(S) || !std::isfinite(MS))
+        return NAN;
+    if (fabs(y) > 1e8 || fabs(m) > 1e8 || fabs(d) > 1e9) return NAN;
+    int64_t yi = (int64_t)trunc(y);
+    int64_t mi = (int64_t)trunc(m);
+    int64_t di = (int64_t)trunc(d);
+    if (mi >= 0) { yi += mi / 12; mi %= 12; }
+    else { int64_t q = (-mi + 11) / 12; yi -= q; mi += q * 12; }
+    int64_t yy = yi - (mi <= 1 ? 1 : 0);
+    int64_t era = (yy >= 0 ? yy : yy - 399) / 400;
+    int64_t yoe = yy - era * 400;
+    int64_t doy = (153 * (mi + (mi > 1 ? -2 : 10)) + 2) / 5 + (di - 1);
+    int64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int64_t days = era * 146097 + doe - 719468;
+    double ms = (double)days * 86400000.0 + trunc(H) * 3600000.0 + trunc(M) * 60000.0 + trunc(S) * 1000.0 + trunc(MS);
+    return script_time_clip(ms);
+}
+
+static double script_local_offset_ms(double utc_ms)
+{
+    if (!std::isfinite(utc_ms)) return 0.0;
+    double sec_d = floor(utc_ms / 1000.0);
+    if (sec_d < 0.0 || sec_d > 2147483647.0) sec_d = 1704067200.0; /* clamp within 32-bit time_t */
+    time_t tt = (time_t)(int64_t)sec_d;
+    struct tm lt{}, gt{};
+    if (!localtime_r(&tt, &lt) || !gmtime_r(&tt, &gt)) return 0.0;
+    double l_utc = script_utc_from_parts(lt.tm_year + 1900, lt.tm_mon, lt.tm_mday, lt.tm_hour, lt.tm_min, lt.tm_sec, 0);
+    double g_utc = script_utc_from_parts(gt.tm_year + 1900, gt.tm_mon, gt.tm_mday, gt.tm_hour, gt.tm_min, gt.tm_sec, 0);
+    return std::isfinite(l_utc) && std::isfinite(g_utc) ? (l_utc - g_utc) : 0.0;
+}
+
+static bool script_date_parts(double ms, bool utc, int *y, int *mon, int *mday, int *wday, int *H, int *M, int *S, int *MS)
+{
+    if (!std::isfinite(ms)) return false;
+    double t = utc ? ms : (ms + script_local_offset_ms(ms));
+    if (!std::isfinite(t)) return false;
+    double fms = floor(t);
+    int64_t days = (int64_t)floor(fms / 86400000.0);
+    int64_t rem = (int64_t)(fms - (double)days * 86400000.0);
+    if (rem < 0) { rem += 86400000; days--; }
+    int64_t z = days + 719468;
+    int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    int64_t doe = z - era * 146097;
+    int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int64_t yi = yoe + era * 400;
+    int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    int64_t mp = (5 * doy + 2) / 153;
+    int64_t dd = doy - (153 * mp + 2) / 5 + 1;
+    int64_t mm = mp + (mp < 10 ? 3 : -9);
+    yi += (mm <= 2 ? 1 : 0);
+    int64_t wd = (days + 4) % 7;
+    if (wd < 0) wd += 7;
+    *y = (int)yi; *mon = (int)(mm - 1); *mday = (int)dd; *wday = (int)wd;
+    *H = (int)(rem / 3600000); rem %= 3600000;
+    *M = (int)(rem / 60000); rem %= 60000;
+    *S = (int)(rem / 1000);
+    *MS = (int)(rem % 1000);
+    return true;
+}
+
+static double script_local_to_utc(double local_ms)
+{
+    if (!std::isfinite(local_ms)) return NAN;
+    return script_time_clip(local_ms - script_local_offset_ms(local_ms));
+}
+
+static const char16_t *script_hresult_err_name(HRESULT hr)
+{
+    DWORD code = (DWORD)hr;
+    switch (code) {
+    case 0x800A13A5u: /* E_INVALID_LENGTH */
+    case 0x800A13A3u: /* E_PRECISION_OUT_OF_RANGE */
+    case 0x800A13A2u: /* E_FRACTION_DIGITS_OUT_OF_RANGE */
+    case 0x800A0009u: /* E_SUBSCRIPT_OUT_OF_RANGE */
+        return u"RangeError";
+    case 0x800A13A0u: /* E_URI_INVALID_CHAR */
+    case 0x800A13A1u: /* E_URI_INVALID_CODING */
+        return u"URIError";
+    case 0x800A1399u: /* E_REGEXP_SYNTAX_ERROR */
+        return u"RegExpError";
+    case 0x800A1390u: /* E_ILLEGAL_ASSIGN */
+        return u"ReferenceError";
+    case 0x800A1389u: case 0x800A138Au: case 0x800A138Du: case 0x800A138Eu:
+    case 0x800A138Fu: case 0x800A1391u: case 0x800A1392u: case 0x800A1394u:
+    case 0x800A1396u: case 0x800A1397u: case 0x800A1398u: case 0x800A13A7u:
+    case 0x800A01B6u: case 0x800A01C1u: case 0x800A01A8u: case 0x800A01BDu:
+    case 0x800A0005u:
+        return u"TypeError";
+    default:
+        if (code >= 0x800A03EAu && code <= 0x800A0415u) return u"SyntaxError";
+        return u"Error";
+    }
+}
+
 static ScriptDispatchObj *script_make_js_obj(const std::shared_ptr<ScriptRuntimeState> &st, const std::u16string &kind)
 {
     auto *obj = new (std::nothrow) ScriptDispatchObj(st, kind);
@@ -8340,6 +8499,10 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         if (!a) return E_OUTOFMEMORY;
         if (args.size() == 1 && script_is_numeric_vt(args[0].vt)) {
             double len = arg_num(0, 0.0);
+            if (!std::isfinite(len) || len < 0.0 || len != floor(len) || len > 4294967295.0) {
+                a->Release();
+                return (HRESULT)0x800A13A5u; /* RangeError: Array length must be a finite positive integer */
+            }
             script_arr_set_len(a, script_clamp_arr_len(len));
         } else {
             for (size_t i = 0; i < args.size(); i++) {
@@ -8365,13 +8528,25 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         auto *e = script_make_js_obj(st, u"Error");
         if (!e) return E_OUTOFMEMORY;
         std::u16string msg = args.empty() ? u"" : arg_str(0);
+        LONG num = 0;
+        if (args.size() >= 2) {
+            num = script_to_int32(arg_num(0, 0.0));
+            msg = arg_str(1);
+        } else if (args.size() == 1 && script_is_numeric_vt(args[0].vt)) {
+            num = script_to_int32(arg_num(0, 0.0));
+            msg.clear();
+        }
+        std::u16string enm = fn ? fn->proc_name_copy() : u"Error";
+        if (enm.empty()) enm = u"Error";
         VARIANT mv; tt_VariantInit(&mv); mv.vt = VT_BSTR; mv.bstrVal = alloc_bstr(msg);
-        e->set_member(u"message", mv, false);
-        e->set_member(u"description", mv, false);
+        e->set_member(u"message", mv, false, false, false, {}, false);
+        e->set_member(u"description", mv, false, false, false, {}, false);
         tt_VariantClear(&mv);
-        VARIANT nv; tt_VariantInit(&nv); nv.vt = VT_BSTR; nv.bstrVal = alloc_bstr(u"Error");
-        e->set_member(u"name", nv, false);
+        VARIANT nv; tt_VariantInit(&nv); nv.vt = VT_BSTR; nv.bstrVal = alloc_bstr(enm);
+        e->set_member(u"name", nv, false, false, false, {}, false);
         tt_VariantClear(&nv);
+        VARIANT numv; tt_VariantInit(&numv); numv.vt = VT_I4; numv.lVal = num;
+        e->set_member(u"number", numv, false, false, false, {}, false);
         out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(e);
         return S_OK;
     }
@@ -8426,14 +8601,34 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         }
         return S_OK;
     case JSB_OBJ_HASOWNPROP: {
+        if (!this_val || this_val->vt == VT_EMPTY || this_val->vt == VT_NULL) return (HRESULT)0x800A1396u;
         if (!out) return S_OK;
         bool has = false;
         std::u16string k = arg_str(0);
-        if (auto *sd = get_this_sd()) { has = sd->has_own_member(k); sd->Release(); }
+        if (auto *sd = get_this_sd()) {
+            has = sd->has_own_member(k);
+            sd->Release();
+        } else if (this_val->vt == VT_DISPATCH && this_val->pdispVal && probe_com_vtable(this_val->pdispVal, 7)) {
+            IDispatchEx_ *dex = nullptr;
+            if (SUCCEEDED(this_val->pdispVal->QueryInterface(IID_IDispatchEx_, (void **)&dex)) && dex) {
+                if (probe_com_vtable(dex, 9)) {
+                    BSTR bn = alloc_bstr(k);
+                    DISPID did = -1;
+                    if (bn && SUCCEEDED(dex->GetDispID(bn, 0, &did))) has = true;
+                    if (bn) tt_SysFreeString(bn);
+                }
+                dex->Release();
+            } else {
+                WCHAR *nm = const_cast<WCHAR *>(reinterpret_cast<const WCHAR *>(k.c_str()));
+                DISPID did = -1;
+                if (SUCCEEDED(this_val->pdispVal->GetIDsOfNames(IID_NULL_, &nm, 1, 0, &did))) has = true;
+            }
+        }
         out->vt = VT_BOOL; out->boolVal = has ? VARIANT_TRUE : VARIANT_FALSE;
         return S_OK;
     }
     case JSB_OBJ_ISPROTOOF: {
+        if (!this_val || this_val->vt == VT_EMPTY || this_val->vt == VT_NULL) return (HRESULT)0x800A1396u;
         if (!out) return S_OK;
         bool ok = false;
         auto *sd = get_this_sd();
@@ -8450,6 +8645,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         return S_OK;
     }
     case JSB_OBJ_PROPISENUM: {
+        if (!this_val || this_val->vt == VT_EMPTY || this_val->vt == VT_NULL) return (HRESULT)0x800A1396u;
         if (!out) return S_OK;
         bool ok = false;
         std::u16string k = arg_str(0);
@@ -8460,10 +8656,11 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
     case JSB_FN_CALL:
     case JSB_FN_APPLY: {
         auto *target = get_this_sd();
+        if (target && target->kind() != u"Function") { target->Release(); return (HRESULT)0x800A138Au; }
         IDispatch *ext_target = (!target && this_val && this_val->vt == VT_DISPATCH &&
                                  this_val->pdispVal && probe_com_vtable(this_val->pdispVal, 7))
                                     ? this_val->pdispVal : nullptr;
-        if (!target && !ext_target) return S_OK;
+        if (!target && !ext_target) return (HRESULT)0x800A138Au;
         const VARIANT *t_arg = !args.empty() ? &args[0] : nullptr;
         std::vector<VARIANT> call_args;
         if (bid == JSB_FN_CALL) {
@@ -8491,9 +8688,28 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         if (target) target->Release();
         return hr;
     }
-    case JSB_FN_TOSTRING:
-        if (out) { out->vt = VT_BSTR; out->bstrVal = alloc_bstr(u"function() { [native code] }"); }
+    case JSB_FN_TOSTRING: {
+        auto *target = get_this_sd();
+        if (!target || target->kind() != u"Function") {
+            if (target) target->Release();
+            return (HRESULT)0x800A138Au;
+        }
+        if (out) {
+            std::u16string nm = target->proc_name_copy();
+            std::u16string r;
+            if (target->is_builtin_native()) {
+                r = u"\nfunction " + nm + u"() {\n    [native code]\n}\n";
+            } else {
+                std::vector<std::u16string> ps = target->proc_params_copy();
+                r = u"function " + (nm.empty() ? u"anonymous" : nm) + u"(";
+                for (size_t i = 0; i < ps.size(); i++) { if (i > 0) r += u", "; r += ps[i]; }
+                r += u") {\n" + target->proc_body_copy() + u"\n}";
+            }
+            out->vt = VT_BSTR; out->bstrVal = alloc_bstr(r);
+        }
+        target->Release();
         return S_OK;
+    }
 
     case JSB_ARR_PUSH: {
         auto *a = get_this_sd();
@@ -8570,8 +8786,12 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
     }
     case JSB_ARR_JOIN:
     case JSB_ARR_TOSTRING: {
-        if (!out) return S_OK;
         auto *a = get_this_sd();
+        if (bid == JSB_ARR_TOSTRING && (!a || a->kind() != u"Array")) {
+            if (a) a->Release();
+            return (HRESULT)0x800A13A7u; /* TypeError: Array object expected */
+        }
+        if (!out) { if (a) a->Release(); return S_OK; }
         if (!a) { out->vt = VT_BSTR; out->bstrVal = alloc_bstr(u""); return S_OK; }
         std::u16string sep = (bid == JSB_ARR_JOIN && !args.empty() && args[0].vt != VT_EMPTY) ? arg_str(0) : u",";
         size_t len = script_arr_len(a);
@@ -8786,10 +9006,62 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
     case JSB_STR_TOSTRING:
     case JSB_STR_VALUEOF:
     case JSB_STR_REPLACE:
-    case JSB_STR_LOCALECOMPARE: {
+    case JSB_STR_LOCALECOMPARE:
+    case JSB_STR_HTML:
+    case JSB_STR_MATCH:
+    case JSB_STR_SEARCH: {
+        if (bid == JSB_STR_TOSTRING || bid == JSB_STR_VALUEOF) {
+            bool is_str = (this_val && this_val->vt == VT_BSTR);
+            if (!is_str) {
+                auto *sd = get_this_sd();
+                if (sd) { is_str = (sd->kind() == u"String"); sd->Release(); }
+            }
+            if (!is_str) return (HRESULT)0x800A138Du; /* TypeError: String expected */
+        }
         if (!out) return S_OK;
         std::u16string s = this_val ? script_to_string(*this_val, false) : u"";
         if (bid == JSB_STR_TOSTRING || bid == JSB_STR_VALUEOF) { out->vt = VT_BSTR; out->bstrVal = alloc_bstr(s); return S_OK; }
+        if (bid == JSB_STR_HTML) {
+            std::u16string m = fn ? fn->proc_name_copy() : u"";
+            std::u16string r;
+            if (m == u"anchor") r = u"<A NAME=\"" + arg_str(0, u"undefined") + u"\">" + s + u"</A>";
+            else if (m == u"link") r = u"<A HREF=\"" + arg_str(0, u"undefined") + u"\">" + s + u"</A>";
+            else if (m == u"fontcolor") r = u"<FONT COLOR=\"" + arg_str(0, u"undefined") + u"\">" + s + u"</FONT>";
+            else if (m == u"fontsize") r = u"<FONT SIZE=\"" + arg_str(0, u"undefined") + u"\">" + s + u"</FONT>";
+            else if (m == u"big") r = u"<BIG>" + s + u"</BIG>";
+            else if (m == u"blink") r = u"<BLINK>" + s + u"</BLINK>";
+            else if (m == u"bold") r = u"<B>" + s + u"</B>";
+            else if (m == u"fixed") r = u"<TT>" + s + u"</TT>";
+            else if (m == u"italics") r = u"<I>" + s + u"</I>";
+            else if (m == u"small") r = u"<SMALL>" + s + u"</SMALL>";
+            else if (m == u"strike") r = u"<STRIKE>" + s + u"</STRIKE>";
+            else if (m == u"sub") r = u"<SUB>" + s + u"</SUB>";
+            else if (m == u"sup") r = u"<SUP>" + s + u"</SUP>";
+            else r = s;
+            out->vt = VT_BSTR; out->bstrVal = alloc_bstr(r);
+            return S_OK;
+        }
+        if (bid == JSB_STR_SEARCH) {
+            std::u16string pat = args.empty() ? u"" : arg_str(0);
+            size_t f = s.find(pat);
+            out->vt = VT_I4; out->lVal = (f == std::u16string::npos) ? -1 : (LONG)f;
+            return S_OK;
+        }
+        if (bid == JSB_STR_MATCH) {
+            std::u16string pat = args.empty() ? u"" : arg_str(0);
+            size_t f = s.find(pat);
+            if (f == std::u16string::npos) { out->vt = VT_NULL; return S_OK; }
+            auto *a = script_make_js_obj(st, u"Array");
+            if (!a) return E_OUTOFMEMORY;
+            VARIANT mv; tt_VariantInit(&mv); mv.vt = VT_BSTR; mv.bstrVal = alloc_bstr(pat);
+            a->set_member(u"0", mv, false);
+            tt_VariantClear(&mv);
+            script_arr_set_len(a, 1);
+            VARIANT iv; tt_VariantInit(&iv); iv.vt = VT_I4; iv.lVal = (LONG)f;
+            a->set_member(u"index", iv, false);
+            out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(a);
+            return S_OK;
+        }
         if (bid == JSB_STR_CHARAT) {
             int32_t idx = !args.empty() ? script_to_int32(arg_num(0, 0.0)) : 0;
             std::u16string r = (idx >= 0 && (size_t)idx < s.size()) ? s.substr((size_t)idx, 1) : u"";
@@ -8905,21 +9177,64 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
 
     case JSB_NUM_TOSTRING:
     case JSB_NUM_VALUEOF:
-    case JSB_NUM_TOFIXED: {
-        if (!out) return S_OK;
+    case JSB_NUM_TOFIXED:
+    case JSB_NUM_TOEXPONENTIAL:
+    case JSB_NUM_TOPRECISION:
+    case JSB_NUM_TOLOCALESTR: {
+        bool is_num = (this_val && script_is_numeric_vt(this_val->vt));
+        if (!is_num) {
+            auto *sd = get_this_sd();
+            if (sd) { is_num = (sd->kind() == u"Number"); sd->Release(); }
+        }
+        if (!is_num) return (HRESULT)0x800A1389u; /* TypeError: Number expected */
         double d = 0.0;
         if (this_val) script_to_number(*this_val, &d, false);
-        if (bid == JSB_NUM_VALUEOF) { script_set_number(out, d); return S_OK; }
+        if (bid == JSB_NUM_VALUEOF) { if (out) script_set_number(out, d); return S_OK; }
         if (bid == JSB_NUM_TOFIXED) {
-            int dig = !args.empty() ? script_to_int32(arg_num(0, 0.0)) : 0;
-            if (dig < 0) dig = 0;
-            if (dig > 20) dig = 20;
-            char buf[64]; snprintf(buf, sizeof buf, "%.*f", dig, d);
+            int dig = (!args.empty() && args[0].vt != VT_EMPTY) ? script_to_int32(arg_num(0, 0.0)) : 0;
+            if (dig < 0 || dig > 20) return (HRESULT)0x800A13A2u; /* RangeError */
+            if (!out) return S_OK;
+            if (!std::isfinite(d)) { VARIANT nv; script_set_number(&nv, d); out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_to_string(nv, false)); return S_OK; }
+            char buf[128]; snprintf(buf, sizeof buf, "%.*f", dig, d);
             out->vt = VT_BSTR; out->bstrVal = alloc_bstr(ascii_to_u16(buf));
             return S_OK;
         }
+        if (bid == JSB_NUM_TOEXPONENTIAL) {
+            int dig = (!args.empty() && args[0].vt != VT_EMPTY) ? script_to_int32(arg_num(0, 0.0)) : -1;
+            if (dig != -1 && (dig < 0 || dig > 20)) return (HRESULT)0x800A13A2u;
+            if (!out) return S_OK;
+            if (!std::isfinite(d)) { VARIANT nv; script_set_number(&nv, d); out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_to_string(nv, false)); return S_OK; }
+            char buf[128];
+            if (dig < 0) snprintf(buf, sizeof buf, "%e", d);
+            else snprintf(buf, sizeof buf, "%.*e", dig, d);
+            out->vt = VT_BSTR; out->bstrVal = alloc_bstr(ascii_to_u16(buf));
+            return S_OK;
+        }
+        if (bid == JSB_NUM_TOPRECISION) {
+            if (!args.empty() && args[0].vt != VT_EMPTY) {
+                int p = script_to_int32(arg_num(0, 0.0));
+                if (p < 1 || p > 21) return (HRESULT)0x800A13A3u; /* RangeError */
+                if (!out) return S_OK;
+                if (!std::isfinite(d)) { VARIANT nv; script_set_number(&nv, d); out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_to_string(nv, false)); return S_OK; }
+                char buf[128]; snprintf(buf, sizeof buf, "%.*g", p, d);
+                out->vt = VT_BSTR; out->bstrVal = alloc_bstr(ascii_to_u16(buf));
+                return S_OK;
+            }
+            if (!out) return S_OK;
+            VARIANT nv; script_set_number(&nv, d);
+            out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_to_string(nv, false));
+            return S_OK;
+        }
+        if (bid == JSB_NUM_TOLOCALESTR) {
+            if (!out) return S_OK;
+            char buf[128]; snprintf(buf, sizeof buf, "%.2f", d);
+            out->vt = VT_BSTR; out->bstrVal = alloc_bstr(ascii_to_u16(buf));
+            return S_OK;
+        }
+        if (!out) return S_OK;
         int radix = (!args.empty() && args[0].vt != VT_EMPTY) ? script_to_int32(arg_num(0, 10.0)) : 10;
-        if (radix == 10 || !std::isfinite(d) || radix < 2 || radix > 36) {
+        if (radix < 2 || radix > 36) return (HRESULT)0x800A13A5u;
+        if (radix == 10 || !std::isfinite(d)) {
             VARIANT nv; script_set_number(&nv, d);
             out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_to_string(nv, false));
             return S_OK;
@@ -8941,11 +9256,20 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         return S_OK;
     }
     case JSB_BOOL_TOSTRING:
-        if (out) { out->vt = VT_BSTR; out->bstrVal = alloc_bstr((this_val && script_to_bool(*this_val, false)) ? u"true" : u"false"); }
+    case JSB_BOOL_VALUEOF: {
+        bool is_b = (this_val && this_val->vt == VT_BOOL);
+        if (!is_b) {
+            auto *sd = get_this_sd();
+            if (sd) { is_b = (sd->kind() == u"Boolean"); sd->Release(); }
+        }
+        if (!is_b) return (HRESULT)0x800A1392u; /* TypeError: Boolean expected */
+        bool bv = script_to_bool(*this_val, false);
+        if (out) {
+            if (bid == JSB_BOOL_TOSTRING) { out->vt = VT_BSTR; out->bstrVal = alloc_bstr(bv ? u"true" : u"false"); }
+            else { out->vt = VT_BOOL; out->boolVal = bv ? VARIANT_TRUE : VARIANT_FALSE; }
+        }
         return S_OK;
-    case JSB_BOOL_VALUEOF:
-        if (out) { out->vt = VT_BOOL; out->boolVal = (this_val && script_to_bool(*this_val, false)) ? VARIANT_TRUE : VARIANT_FALSE; }
-        return S_OK;
+    }
     case JSB_ERR_TOSTRING: {
         if (!out) return S_OK;
         std::u16string nm = u"Error", msg;
@@ -8961,35 +9285,219 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         out->vt = VT_BSTR; out->bstrVal = alloc_bstr(res);
         return S_OK;
     }
+    case JSB_DATE_UTC: {
+        double y = arg_num(0, NAN), m = arg_num(1, NAN);
+        double d = args.size() >= 3 ? arg_num(2, 1.0) : 1.0;
+        double H = args.size() >= 4 ? arg_num(3, 0.0) : 0.0;
+        double M = args.size() >= 5 ? arg_num(4, 0.0) : 0.0;
+        double S = args.size() >= 6 ? arg_num(5, 0.0) : 0.0;
+        double MS = args.size() >= 7 ? arg_num(6, 0.0) : 0.0;
+        if (std::isfinite(y) && trunc(y) >= 0 && trunc(y) <= 99) y = 1900.0 + trunc(y);
+        if (out) script_set_number(out, script_utc_from_parts(y, m, d, H, M, S, MS));
+        return S_OK;
+    }
+    case JSB_DATE_PARSE: {
+        if (out) script_set_number(out, NAN);
+        return S_OK;
+    }
+    case JSB_DATE_GETTIME:
+    case JSB_DATE_VALUEOF:
+    case JSB_DATE_TOSTRING:
+    case JSB_DATE_TOUTCSTRING:
+    case JSB_DATE_TODATESTRING:
+    case JSB_DATE_TOTIMESTRING:
+    case JSB_DATE_TOLOCALESTR:
+    case JSB_DATE_TOLOCALEDATESTR:
+    case JSB_DATE_TOLOCALETIMESTR:
+    case JSB_DATE_GETFULLYEAR:
+    case JSB_DATE_GETUTCFULLYEAR:
+    case JSB_DATE_GETYEAR:
+    case JSB_DATE_GETMONTH:
+    case JSB_DATE_GETUTCMONTH:
+    case JSB_DATE_GETDATE:
+    case JSB_DATE_GETUTCDATE:
+    case JSB_DATE_GETDAY:
+    case JSB_DATE_GETUTCDAY:
+    case JSB_DATE_GETHOURS:
+    case JSB_DATE_GETUTCHOURS:
+    case JSB_DATE_GETMINUTES:
+    case JSB_DATE_GETUTCMINUTES:
+    case JSB_DATE_GETSECONDS:
+    case JSB_DATE_GETUTCSECONDS:
+    case JSB_DATE_GETMS:
+    case JSB_DATE_GETUTCMS:
+    case JSB_DATE_GETTZOFFSET:
+    case JSB_DATE_SETTIME:
+    case JSB_DATE_SETMS:
+    case JSB_DATE_SETUTCMS:
+    case JSB_DATE_SETSEC:
+    case JSB_DATE_SETUTCSEC:
+    case JSB_DATE_SETMIN:
+    case JSB_DATE_SETUTCMIN:
+    case JSB_DATE_SETHOURS:
+    case JSB_DATE_SETUTCHOURS:
+    case JSB_DATE_SETDATE:
+    case JSB_DATE_SETUTCDATE:
+    case JSB_DATE_SETMONTH:
+    case JSB_DATE_SETUTCMONTH:
+    case JSB_DATE_SETFULLYEAR:
+    case JSB_DATE_SETUTCFULLYEAR:
+    case JSB_DATE_SETYEAR: {
+        auto *sd = get_this_sd();
+        if (!sd || sd->kind() != u"Date") {
+            if (sd) sd->Release();
+            return (HRESULT)0x800A138Eu; /* TypeError: Date object expected */
+        }
+        double ms = sd->date_ms();
+        bool is_utc = (bid == JSB_DATE_TOUTCSTRING || bid == JSB_DATE_GETUTCFULLYEAR || bid == JSB_DATE_GETUTCMONTH ||
+                       bid == JSB_DATE_GETUTCDATE || bid == JSB_DATE_GETUTCDAY || bid == JSB_DATE_GETUTCHOURS ||
+                       bid == JSB_DATE_GETUTCMINUTES || bid == JSB_DATE_GETUTCSECONDS || bid == JSB_DATE_GETUTCMS ||
+                       bid == JSB_DATE_SETUTCMS || bid == JSB_DATE_SETUTCSEC || bid == JSB_DATE_SETUTCMIN ||
+                       bid == JSB_DATE_SETUTCHOURS || bid == JSB_DATE_SETUTCDATE || bid == JSB_DATE_SETUTCMONTH ||
+                       bid == JSB_DATE_SETUTCFULLYEAR);
+        if (bid == JSB_DATE_GETTIME || bid == JSB_DATE_VALUEOF) {
+            sd->Release();
+            if (out) script_set_number(out, ms);
+            return S_OK;
+        }
+        if (bid == JSB_DATE_GETTZOFFSET) {
+            sd->Release();
+            if (out) script_set_number(out, std::isfinite(ms) ? (-script_local_offset_ms(ms) / 60000.0) : NAN);
+            return S_OK;
+        }
+        if (bid == JSB_DATE_SETTIME || bid == JSB_DATE_SETYEAR) {
+            if (args.empty()) { sd->Release(); return (HRESULT)0x800A01C1u; /* E_ARG_NOT_OPT */ }
+            if (bid == JSB_DATE_SETTIME) {
+                double nms = script_time_clip(arg_num(0, NAN));
+                sd->set_date_ms(nms);
+                sd->Release();
+                if (out) script_set_number(out, nms);
+                return S_OK;
+            }
+            int y, mon, mday, wday, H, M, S, MS;
+            double ny = arg_num(0, NAN);
+            double nms = NAN;
+            if (std::isfinite(ny)) {
+                double yi = trunc(ny);
+                if (yi >= 0 && yi <= 99) yi += 1900.0;
+                if (!script_date_parts(ms, false, &y, &mon, &mday, &wday, &H, &M, &S, &MS)) {
+                    mon = 0; mday = 1; H = M = S = MS = 0;
+                }
+                nms = script_local_to_utc(script_utc_from_parts(yi, mon, mday, H, M, S, MS));
+            }
+            sd->set_date_ms(nms);
+            sd->Release();
+            if (out) script_set_number(out, nms);
+            return S_OK;
+        }
+        int y = 0, mon = 0, mday = 0, wday = 0, H = 0, M = 0, S = 0, MS = 0;
+        bool valid = script_date_parts(ms, is_utc, &y, &mon, &mday, &wday, &H, &M, &S, &MS);
+        if (bid >= JSB_DATE_SETMS && bid <= JSB_DATE_SETUTCFULLYEAR) {
+            double nms = NAN;
+            if (args.empty()) {
+                nms = NAN;
+            } else if (bid == JSB_DATE_SETFULLYEAR || bid == JSB_DATE_SETUTCFULLYEAR) {
+                if (!valid) { y = 1970; mon = 0; mday = 1; H = M = S = MS = 0; }
+                double ny = arg_num(0, NAN);
+                double nm = args.size() >= 2 ? arg_num(1, NAN) : (double)mon;
+                double nd = args.size() >= 3 ? arg_num(2, NAN) : (double)mday;
+                double u = script_utc_from_parts(ny, nm, nd, H, M, S, MS);
+                nms = is_utc ? u : script_local_to_utc(u);
+            } else if (valid) {
+                double dy = y, dm = mon, dd = mday, dH = H, dM = M, dS = S, dMS = MS;
+                if (bid == JSB_DATE_SETMS || bid == JSB_DATE_SETUTCMS) { dMS = arg_num(0, NAN); }
+                else if (bid == JSB_DATE_SETSEC || bid == JSB_DATE_SETUTCSEC) { dS = arg_num(0, NAN); if (args.size() >= 2) dMS = arg_num(1, NAN); }
+                else if (bid == JSB_DATE_SETMIN || bid == JSB_DATE_SETUTCMIN) { dM = arg_num(0, NAN); if (args.size() >= 2) dS = arg_num(1, NAN); if (args.size() >= 3) dMS = arg_num(2, NAN); }
+                else if (bid == JSB_DATE_SETHOURS || bid == JSB_DATE_SETUTCHOURS) { dH = arg_num(0, NAN); if (args.size() >= 2) dM = arg_num(1, NAN); if (args.size() >= 3) dS = arg_num(2, NAN); if (args.size() >= 4) dMS = arg_num(3, NAN); }
+                else if (bid == JSB_DATE_SETDATE || bid == JSB_DATE_SETUTCDATE) { dd = arg_num(0, NAN); }
+                else if (bid == JSB_DATE_SETMONTH || bid == JSB_DATE_SETUTCMONTH) { dm = arg_num(0, NAN); if (args.size() >= 2) dd = arg_num(1, NAN); }
+                double u = script_utc_from_parts(dy, dm, dd, dH, dM, dS, dMS);
+                nms = is_utc ? u : script_local_to_utc(u);
+            }
+            sd->set_date_ms(nms);
+            sd->Release();
+            if (out) script_set_number(out, nms);
+            return S_OK;
+        }
+        sd->Release();
+        if (!out) return S_OK;
+        if (bid == JSB_DATE_TOSTRING || bid == JSB_DATE_TOUTCSTRING || bid == JSB_DATE_TODATESTRING ||
+            bid == JSB_DATE_TOTIMESTRING || bid == JSB_DATE_TOLOCALESTR || bid == JSB_DATE_TOLOCALEDATESTR || bid == JSB_DATE_TOLOCALETIMESTR) {
+            if (!valid) { out->vt = VT_BSTR; out->bstrVal = alloc_bstr(u"NaN"); return S_OK; }
+            static const char *wdays[7] = { "Sun","Mon","Tue","Wed","Thu","Fri","Sat" };
+            static const char *mons[12] = { "Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec" };
+            char buf[128];
+            if (bid == JSB_DATE_TOUTCSTRING)
+                snprintf(buf, sizeof buf, "%s, %d %s %04d %02d:%02d:%02d UTC", wdays[wday], mday, mons[mon], y, H, M, S);
+            else if (bid == JSB_DATE_TODATESTRING || bid == JSB_DATE_TOLOCALEDATESTR)
+                snprintf(buf, sizeof buf, "%s %s %d %04d", wdays[wday], mons[mon], mday, y);
+            else if (bid == JSB_DATE_TOTIMESTRING || bid == JSB_DATE_TOLOCALETIMESTR)
+                snprintf(buf, sizeof buf, "%02d:%02d:%02d", H, M, S);
+            else
+                snprintf(buf, sizeof buf, "%s %s %d %02d:%02d:%02d UTC %04d", wdays[wday], mons[mon], mday, H, M, S, y);
+            out->vt = VT_BSTR; out->bstrVal = alloc_bstr(ascii_to_u16(buf));
+            return S_OK;
+        }
+        if (!valid) { script_set_number(out, NAN); return S_OK; }
+        double r = NAN;
+        switch (bid) {
+        case JSB_DATE_GETFULLYEAR: case JSB_DATE_GETUTCFULLYEAR: r = (double)y; break;
+        case JSB_DATE_GETYEAR: r = (y >= 1900 && y <= 1999) ? (double)(y - 1900) : (double)y; break;
+        case JSB_DATE_GETMONTH: case JSB_DATE_GETUTCMONTH: r = (double)mon; break;
+        case JSB_DATE_GETDATE: case JSB_DATE_GETUTCDATE: r = (double)mday; break;
+        case JSB_DATE_GETDAY: case JSB_DATE_GETUTCDAY: r = (double)wday; break;
+        case JSB_DATE_GETHOURS: case JSB_DATE_GETUTCHOURS: r = (double)H; break;
+        case JSB_DATE_GETMINUTES: case JSB_DATE_GETUTCMINUTES: r = (double)M; break;
+        case JSB_DATE_GETSECONDS: case JSB_DATE_GETUTCSECONDS: r = (double)S; break;
+        case JSB_DATE_GETMS: case JSB_DATE_GETUTCMS: r = (double)MS; break;
+        default: break;
+        }
+        script_set_number(out, r);
+        return S_OK;
+    }
+    case JSB_RE_EXEC:
+    case JSB_RE_TEST:
+    case JSB_RE_TOSTRING: {
+        auto *sd = get_this_sd();
+        if (!sd || sd->kind() != u"RegExp") {
+            if (sd) sd->Release();
+            return (HRESULT)0x800A1398u; /* TypeError: RegExp expected */
+        }
+        sd->Release();
+        if (out) {
+            if (bid == JSB_RE_TEST) { out->vt = VT_BOOL; out->boolVal = VARIANT_FALSE; }
+            else if (bid == JSB_RE_EXEC) { out->vt = VT_NULL; }
+            else { out->vt = VT_BSTR; out->bstrVal = alloc_bstr(u"//"); }
+        }
+        return S_OK;
+    }
     case JSB_ENUM_ATEND: {
         auto *sd = get_this_sd();
-        bool e = sd ? sd->enum_at_end() : true;
-        if (sd) sd->Release();
+        if (!sd || sd->kind() != u"Enumerator") { if (sd) sd->Release(); return (HRESULT)0x800A1397u; }
+        bool e = sd->enum_at_end();
+        sd->Release();
         if (out) { out->vt = VT_BOOL; out->boolVal = e ? VARIANT_TRUE : VARIANT_FALSE; }
         return S_OK;
     }
     case JSB_ENUM_ITEM: {
         auto *sd = get_this_sd();
-        if (sd) {
-            if (out) (void)sd->enum_get_item(out);
-            sd->Release();
-        }
+        if (!sd || sd->kind() != u"Enumerator") { if (sd) sd->Release(); return (HRESULT)0x800A1397u; }
+        if (out) (void)sd->enum_get_item(out);
+        sd->Release();
         return S_OK;
     }
     case JSB_ENUM_MOVENEXT: {
         auto *sd = get_this_sd();
-        if (sd) {
-            if (!sd->enum_at_end()) sd->enum_step_next(false);
-            sd->Release();
-        }
+        if (!sd || sd->kind() != u"Enumerator") { if (sd) sd->Release(); return (HRESULT)0x800A1397u; }
+        if (!sd->enum_at_end()) sd->enum_step_next(false);
+        sd->Release();
         return S_OK;
     }
     case JSB_ENUM_MOVEFIRST: {
         auto *sd = get_this_sd();
-        if (sd) {
-            sd->enum_step_next(true);
-            sd->Release();
-        }
+        if (!sd || sd->kind() != u"Enumerator") { if (sd) sd->Release(); return (HRESULT)0x800A1397u; }
+        sd->enum_step_next(true);
+        sd->Release();
         return S_OK;
     }
     case JSB_VBS_ERR_CLEAR:
@@ -10793,6 +11301,11 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             if (!a) { for (auto &x : nargs) tt_VariantClear(&x); return E_OUTOFMEMORY; }
             if (nargs.size() == 1 && script_is_numeric_vt(nargs[0].vt)) {
                 double len = 0.0; script_to_number(nargs[0], &len, false);
+                if (!std::isfinite(len) || len < 0.0 || len != floor(len) || len > 4294967295.0) {
+                    a->Release();
+                    for (auto &x : nargs) tt_VariantClear(&x);
+                    return (HRESULT)0x800A13A5u;
+                }
                 script_arr_set_len(a, script_clamp_arr_len(len));
             } else {
                 for (size_t k = 0; k < nargs.size(); k++) {
@@ -10828,17 +11341,55 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             return S_OK;
         }
         if (!vbs && (cexpr == u"Error" || cexpr == u"TypeError" || cexpr == u"RangeError" ||
-                     cexpr == u"SyntaxError" || cexpr == u"ReferenceError" || cexpr == u"URIError" || cexpr == u"EvalError")) {
+                     cexpr == u"SyntaxError" || cexpr == u"ReferenceError" || cexpr == u"URIError" ||
+                     cexpr == u"EvalError" || cexpr == u"RegExpError")) {
             auto *inst = script_make_js_obj(st, u"Error");
             if (!inst) { for (auto &a : nargs) tt_VariantClear(&a); return E_OUTOFMEMORY; }
             std::u16string msg = nargs.empty() ? u"" : script_to_string(nargs[0], false);
+            LONG num = 0;
+            if (nargs.size() >= 2) {
+                double dn = 0.0; script_to_number(nargs[0], &dn, false);
+                num = script_to_int32(dn);
+                msg = script_to_string(nargs[1], false);
+            } else if (nargs.size() == 1 && script_is_numeric_vt(nargs[0].vt)) {
+                double dn = 0.0; script_to_number(nargs[0], &dn, false);
+                num = script_to_int32(dn);
+                msg.clear();
+            }
             VARIANT mv; tt_VariantInit(&mv); mv.vt = VT_BSTR; mv.bstrVal = alloc_bstr(msg);
-            inst->set_member(u"message", mv, false);
-            inst->set_member(u"description", mv, false);
+            inst->set_member(u"message", mv, false, false, false, {}, false);
+            inst->set_member(u"description", mv, false, false, false, {}, false);
             tt_VariantClear(&mv);
             VARIANT nv; tt_VariantInit(&nv); nv.vt = VT_BSTR; nv.bstrVal = alloc_bstr(cexpr);
-            inst->set_member(u"name", nv, false);
+            inst->set_member(u"name", nv, false, false, false, {}, false);
             tt_VariantClear(&nv);
+            VARIANT numv; tt_VariantInit(&numv); numv.vt = VT_I4; numv.lVal = num;
+            inst->set_member(u"number", numv, false, false, false, {}, false);
+            for (auto &a : nargs) tt_VariantClear(&a);
+            out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(inst);
+            return S_OK;
+        }
+        if (!vbs && cexpr == u"Date") {
+            auto *inst = script_make_js_obj(st, u"Date");
+            if (!inst) { for (auto &a : nargs) tt_VariantClear(&a); return E_OUTOFMEMORY; }
+            double ms = NAN;
+            if (nargs.empty()) {
+                ms = script_now_ms();
+            } else if (nargs.size() == 1) {
+                double d = NAN;
+                script_to_number(nargs[0], &d, false);
+                ms = script_time_clip(d);
+            } else {
+                auto narg = [&](size_t i, double def) {
+                    if (i >= nargs.size()) return def;
+                    double d = def; script_to_number(nargs[i], &d, false); return d;
+                };
+                double y = narg(0, NAN), m = narg(1, NAN);
+                double d = narg(2, 1.0), H = narg(3, 0.0), M = narg(4, 0.0), S = narg(5, 0.0), MS = narg(6, 0.0);
+                if (std::isfinite(y) && trunc(y) >= 0 && trunc(y) <= 99) y = 1900.0 + trunc(y);
+                ms = script_local_to_utc(script_utc_from_parts(y, m, d, H, M, S, MS));
+            }
+            inst->set_date_ms(ms);
             for (auto &a : nargs) tt_VariantClear(&a);
             out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(inst);
             return S_OK;
@@ -12602,10 +13153,14 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                             auto *eo = script_make_js_obj(st, u"Error");
                             if (eo) {
                                 VARIANT nv; tt_VariantInit(&nv); nv.vt = VT_I4; nv.lVal = (LONG)hr;
-                                eo->set_member(u"number", nv, false);
-                                VARIANT mv; tt_VariantInit(&mv); mv.vt = VT_BSTR; mv.bstrVal = alloc_bstr(u"Error");
-                                eo->set_member(u"name", mv, false);
+                                eo->set_member(u"number", nv, false, false, false, {}, false);
+                                VARIANT mv; tt_VariantInit(&mv); mv.vt = VT_BSTR; mv.bstrVal = alloc_bstr(script_hresult_err_name(hr));
+                                eo->set_member(u"name", mv, false, false, false, {}, false);
                                 tt_VariantClear(&mv);
+                                VARIANT dsv; tt_VariantInit(&dsv); dsv.vt = VT_BSTR; dsv.bstrVal = alloc_bstr(u"");
+                                eo->set_member(u"message", dsv, false, false, false, {}, false);
+                                eo->set_member(u"description", dsv, false, false, false, {}, false);
+                                tt_VariantClear(&dsv);
                                 VARIANT ev; tt_VariantInit(&ev); ev.vt = VT_DISPATCH; ev.pdispVal = static_cast<IDispatch *>(eo);
                                 scope->set_member(catch_var, ev, true);
                                 eo->Release();
@@ -13096,14 +13651,19 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
     {
         if (!rt_) return;
         ComBox<ScriptDispatchObj> p[10];
+        std::vector<ComBox<ScriptDispatchObj>> sp;
         pthread_mutex_lock(&rt_->mu);
         p[0].swap(rt_->obj_proto); p[1].swap(rt_->arr_proto); p[2].swap(rt_->fn_proto);
         p[3].swap(rt_->str_proto); p[4].swap(rt_->num_proto); p[5].swap(rt_->bool_proto);
         p[6].swap(rt_->err_proto); p[7].swap(rt_->date_proto); p[8].swap(rt_->regexp_proto);
         p[9].swap(rt_->enum_proto);
+        sp.swap(rt_->sub_protos);
         pthread_mutex_unlock(&rt_->mu);
         for (int i = 0; i < 10; i++) {
             if (p[i]) p[i]->ptr->clear_props();
+        }
+        for (auto &s : sp) {
+            if (s) s->ptr->clear_props();
         }
     }
 
@@ -13112,10 +13672,10 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         auto *gd = new (std::nothrow) ScriptDispatchObj(rt_, u"Global");
         if (!gd) return {};
         ComBox<ScriptDispatchObj> next = adopt_com(gd);
-        auto add_fn = [&](ScriptDispatchObj *dst, const std::u16string &nm, int bid, ScriptDispatchObj *fn_proto = nullptr) {
+        auto add_fn = [&](ScriptDispatchObj *dst, const std::u16string &nm, int bid, ScriptDispatchObj *fn_proto = nullptr, int arity = 0) {
             auto *f = new (std::nothrow) ScriptDispatchObj(rt_, u"Function");
             if (!f) return;
-            f->set_builtin(bid);
+            f->set_builtin(bid, arity, nm);
             if (fn_proto) f->set_proto(fn_proto);
             VARIANT v; tt_VariantInit(&v); v.vt = VT_DISPATCH; v.pdispVal = static_cast<IDispatch *>(f);
             dst->set_member(nm, v, false, false, false, {}, false);
@@ -13173,71 +13733,158 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         enum_proto->set_proto(obj_proto);
 
         /* Object.prototype methods */
-        add_fn(obj_proto, u"toString", JSB_OBJ_TOSTRING, fn_proto);
-        add_fn(obj_proto, u"valueOf", JSB_OBJ_VALUEOF, fn_proto);
-        add_fn(obj_proto, u"toLocaleString", JSB_OBJ_TOLOCALESTR, fn_proto);
-        add_fn(obj_proto, u"hasOwnProperty", JSB_OBJ_HASOWNPROP, fn_proto);
-        add_fn(obj_proto, u"isPrototypeOf", JSB_OBJ_ISPROTOOF, fn_proto);
-        add_fn(obj_proto, u"propertyIsEnumerable", JSB_OBJ_PROPISENUM, fn_proto);
+        add_fn(obj_proto, u"toString", JSB_OBJ_TOSTRING, fn_proto, 0);
+        add_fn(obj_proto, u"valueOf", JSB_OBJ_VALUEOF, fn_proto, 0);
+        add_fn(obj_proto, u"toLocaleString", JSB_OBJ_TOLOCALESTR, fn_proto, 0);
+        add_fn(obj_proto, u"hasOwnProperty", JSB_OBJ_HASOWNPROP, fn_proto, 1);
+        add_fn(obj_proto, u"isPrototypeOf", JSB_OBJ_ISPROTOOF, fn_proto, 1);
+        add_fn(obj_proto, u"propertyIsEnumerable", JSB_OBJ_PROPISENUM, fn_proto, 1);
 
         /* Function.prototype methods */
-        add_fn(fn_proto, u"call", JSB_FN_CALL, fn_proto);
-        add_fn(fn_proto, u"apply", JSB_FN_APPLY, fn_proto);
-        add_fn(fn_proto, u"toString", JSB_FN_TOSTRING, fn_proto);
+        add_fn(fn_proto, u"call", JSB_FN_CALL, fn_proto, 1);
+        add_fn(fn_proto, u"apply", JSB_FN_APPLY, fn_proto, 2);
+        add_fn(fn_proto, u"toString", JSB_FN_TOSTRING, fn_proto, 0);
+        { VARIANT zv; tt_VariantInit(&zv); zv.vt = VT_I4; zv.lVal = 0; fn_proto->set_member(u"length", zv, false, false, false, {}, false); }
 
         /* Array.prototype methods */
-        add_fn(arr_proto, u"push", JSB_ARR_PUSH, fn_proto);
-        add_fn(arr_proto, u"pop", JSB_ARR_POP, fn_proto);
-        add_fn(arr_proto, u"shift", JSB_ARR_SHIFT, fn_proto);
-        add_fn(arr_proto, u"unshift", JSB_ARR_UNSHIFT, fn_proto);
-        add_fn(arr_proto, u"join", JSB_ARR_JOIN, fn_proto);
-        add_fn(arr_proto, u"toString", JSB_ARR_TOSTRING, fn_proto);
-        add_fn(arr_proto, u"toLocaleString", JSB_ARR_TOSTRING, fn_proto);
-        add_fn(arr_proto, u"slice", JSB_ARR_SLICE, fn_proto);
-        add_fn(arr_proto, u"splice", JSB_ARR_SPLICE, fn_proto);
-        add_fn(arr_proto, u"concat", JSB_ARR_CONCAT, fn_proto);
-        add_fn(arr_proto, u"reverse", JSB_ARR_REVERSE, fn_proto);
-        add_fn(arr_proto, u"sort", JSB_ARR_SORT, fn_proto);
-        add_fn(arr_proto, u"indexOf", JSB_ARR_INDEXOF, fn_proto);
-        add_fn(arr_proto, u"lastIndexOf", JSB_ARR_LASTINDEXOF, fn_proto);
+        add_fn(arr_proto, u"push", JSB_ARR_PUSH, fn_proto, 1);
+        add_fn(arr_proto, u"pop", JSB_ARR_POP, fn_proto, 0);
+        add_fn(arr_proto, u"shift", JSB_ARR_SHIFT, fn_proto, 0);
+        add_fn(arr_proto, u"unshift", JSB_ARR_UNSHIFT, fn_proto, 1);
+        add_fn(arr_proto, u"join", JSB_ARR_JOIN, fn_proto, 1);
+        add_fn(arr_proto, u"toString", JSB_ARR_TOSTRING, fn_proto, 0);
+        add_fn(arr_proto, u"toLocaleString", JSB_ARR_TOSTRING, fn_proto, 0);
+        add_fn(arr_proto, u"slice", JSB_ARR_SLICE, fn_proto, 2);
+        add_fn(arr_proto, u"splice", JSB_ARR_SPLICE, fn_proto, 2);
+        add_fn(arr_proto, u"concat", JSB_ARR_CONCAT, fn_proto, 1);
+        add_fn(arr_proto, u"reverse", JSB_ARR_REVERSE, fn_proto, 0);
+        add_fn(arr_proto, u"sort", JSB_ARR_SORT, fn_proto, 1);
+        add_fn(arr_proto, u"indexOf", JSB_ARR_INDEXOF, fn_proto, 1);
+        add_fn(arr_proto, u"lastIndexOf", JSB_ARR_LASTINDEXOF, fn_proto, 1);
         script_arr_set_len(arr_proto, 0);
 
         /* String.prototype methods */
-        add_fn(str_proto, u"charAt", JSB_STR_CHARAT, fn_proto);
-        add_fn(str_proto, u"charCodeAt", JSB_STR_CHARCODEAT, fn_proto);
-        add_fn(str_proto, u"indexOf", JSB_STR_INDEXOF, fn_proto);
-        add_fn(str_proto, u"lastIndexOf", JSB_STR_LASTINDEXOF, fn_proto);
-        add_fn(str_proto, u"substring", JSB_STR_SUBSTRING, fn_proto);
-        add_fn(str_proto, u"substr", JSB_STR_SUBSTR, fn_proto);
-        add_fn(str_proto, u"slice", JSB_STR_SLICE, fn_proto);
-        add_fn(str_proto, u"split", JSB_STR_SPLIT, fn_proto);
-        add_fn(str_proto, u"toLowerCase", JSB_STR_TOLOWER, fn_proto);
-        add_fn(str_proto, u"toLocaleLowerCase", JSB_STR_TOLOWER, fn_proto);
-        add_fn(str_proto, u"toUpperCase", JSB_STR_TOUPPER, fn_proto);
-        add_fn(str_proto, u"toLocaleUpperCase", JSB_STR_TOUPPER, fn_proto);
-        add_fn(str_proto, u"trim", JSB_STR_TRIM, fn_proto);
-        add_fn(str_proto, u"concat", JSB_STR_CONCAT, fn_proto);
-        add_fn(str_proto, u"replace", JSB_STR_REPLACE, fn_proto);
-        add_fn(str_proto, u"localeCompare", JSB_STR_LOCALECOMPARE, fn_proto);
-        add_fn(str_proto, u"toString", JSB_STR_TOSTRING, fn_proto);
-        add_fn(str_proto, u"valueOf", JSB_STR_VALUEOF, fn_proto);
+        { VARIANT zv; tt_VariantInit(&zv); zv.vt = VT_I4; zv.lVal = 0; str_proto->set_member(u"length", zv, false, false, false, {}, false); }
+        add_fn(str_proto, u"charAt", JSB_STR_CHARAT, fn_proto, 1);
+        add_fn(str_proto, u"charCodeAt", JSB_STR_CHARCODEAT, fn_proto, 1);
+        add_fn(str_proto, u"indexOf", JSB_STR_INDEXOF, fn_proto, 2);
+        add_fn(str_proto, u"lastIndexOf", JSB_STR_LASTINDEXOF, fn_proto, 2);
+        add_fn(str_proto, u"substring", JSB_STR_SUBSTRING, fn_proto, 2);
+        add_fn(str_proto, u"substr", JSB_STR_SUBSTR, fn_proto, 2);
+        add_fn(str_proto, u"slice", JSB_STR_SLICE, fn_proto, 2);
+        add_fn(str_proto, u"split", JSB_STR_SPLIT, fn_proto, 2);
+        add_fn(str_proto, u"toLowerCase", JSB_STR_TOLOWER, fn_proto, 0);
+        add_fn(str_proto, u"toLocaleLowerCase", JSB_STR_TOLOWER, fn_proto, 0);
+        add_fn(str_proto, u"toUpperCase", JSB_STR_TOUPPER, fn_proto, 0);
+        add_fn(str_proto, u"toLocaleUpperCase", JSB_STR_TOUPPER, fn_proto, 0);
+        add_fn(str_proto, u"trim", JSB_STR_TRIM, fn_proto, 0);
+        add_fn(str_proto, u"concat", JSB_STR_CONCAT, fn_proto, 1);
+        add_fn(str_proto, u"replace", JSB_STR_REPLACE, fn_proto, 2);
+        add_fn(str_proto, u"localeCompare", JSB_STR_LOCALECOMPARE, fn_proto, 1);
+        add_fn(str_proto, u"toString", JSB_STR_TOSTRING, fn_proto, 0);
+        add_fn(str_proto, u"valueOf", JSB_STR_VALUEOF, fn_proto, 0);
+        add_fn(str_proto, u"match", JSB_STR_MATCH, fn_proto, 1);
+        add_fn(str_proto, u"search", JSB_STR_SEARCH, fn_proto, 1);
+        add_fn(str_proto, u"anchor", JSB_STR_HTML, fn_proto, 1);
+        add_fn(str_proto, u"big", JSB_STR_HTML, fn_proto, 0);
+        add_fn(str_proto, u"blink", JSB_STR_HTML, fn_proto, 0);
+        add_fn(str_proto, u"bold", JSB_STR_HTML, fn_proto, 0);
+        add_fn(str_proto, u"fixed", JSB_STR_HTML, fn_proto, 0);
+        add_fn(str_proto, u"fontcolor", JSB_STR_HTML, fn_proto, 1);
+        add_fn(str_proto, u"fontsize", JSB_STR_HTML, fn_proto, 1);
+        add_fn(str_proto, u"italics", JSB_STR_HTML, fn_proto, 0);
+        add_fn(str_proto, u"link", JSB_STR_HTML, fn_proto, 1);
+        add_fn(str_proto, u"small", JSB_STR_HTML, fn_proto, 0);
+        add_fn(str_proto, u"strike", JSB_STR_HTML, fn_proto, 0);
+        add_fn(str_proto, u"sub", JSB_STR_HTML, fn_proto, 0);
+        add_fn(str_proto, u"sup", JSB_STR_HTML, fn_proto, 0);
 
-        /* Number / Boolean / Error prototypes */
-        add_fn(num_proto, u"toString", JSB_NUM_TOSTRING, fn_proto);
-        add_fn(num_proto, u"valueOf", JSB_NUM_VALUEOF, fn_proto);
-        add_fn(num_proto, u"toFixed", JSB_NUM_TOFIXED, fn_proto);
-        add_fn(bool_proto, u"toString", JSB_BOOL_TOSTRING, fn_proto);
-        add_fn(bool_proto, u"valueOf", JSB_BOOL_VALUEOF, fn_proto);
-        add_fn(err_proto, u"toString", JSB_ERR_TOSTRING, fn_proto);
-        add_fn(enum_proto, u"atEnd", JSB_ENUM_ATEND, fn_proto);
-        add_fn(enum_proto, u"item", JSB_ENUM_ITEM, fn_proto);
-        add_fn(enum_proto, u"moveNext", JSB_ENUM_MOVENEXT, fn_proto);
-        add_fn(enum_proto, u"moveFirst", JSB_ENUM_MOVEFIRST, fn_proto);
+        /* Number / Boolean / Error / Date / RegExp / Enumerator prototypes */
+        add_fn(num_proto, u"toString", JSB_NUM_TOSTRING, fn_proto, 1);
+        add_fn(num_proto, u"valueOf", JSB_NUM_VALUEOF, fn_proto, 0);
+        add_fn(num_proto, u"toFixed", JSB_NUM_TOFIXED, fn_proto, 1);
+        add_fn(num_proto, u"toExponential", JSB_NUM_TOEXPONENTIAL, fn_proto, 1);
+        add_fn(num_proto, u"toPrecision", JSB_NUM_TOPRECISION, fn_proto, 1);
+        add_fn(num_proto, u"toLocaleString", JSB_NUM_TOLOCALESTR, fn_proto, 0);
+        add_fn(bool_proto, u"toString", JSB_BOOL_TOSTRING, fn_proto, 0);
+        add_fn(bool_proto, u"valueOf", JSB_BOOL_VALUEOF, fn_proto, 0);
+        add_fn(err_proto, u"toString", JSB_ERR_TOSTRING, fn_proto, 0);
+        {
+            VARIANT es; tt_VariantInit(&es); es.vt = VT_BSTR; es.bstrVal = alloc_bstr(u"Error");
+            err_proto->set_member(u"name", es, false, false, false, {}, false);
+            tt_VariantClear(&es);
+            es.vt = VT_BSTR; es.bstrVal = alloc_bstr(u"");
+            err_proto->set_member(u"message", es, false, false, false, {}, false);
+            err_proto->set_member(u"description", es, false, false, false, {}, false);
+            tt_VariantClear(&es);
+        }
+        add_fn(date_proto, u"getTime", JSB_DATE_GETTIME, fn_proto, 0);
+        add_fn(date_proto, u"valueOf", JSB_DATE_VALUEOF, fn_proto, 0);
+        add_fn(date_proto, u"toString", JSB_DATE_TOSTRING, fn_proto, 0);
+        add_fn(date_proto, u"toUTCString", JSB_DATE_TOUTCSTRING, fn_proto, 0);
+        add_fn(date_proto, u"toGMTString", JSB_DATE_TOUTCSTRING, fn_proto, 0);
+        add_fn(date_proto, u"toDateString", JSB_DATE_TODATESTRING, fn_proto, 0);
+        add_fn(date_proto, u"toTimeString", JSB_DATE_TOTIMESTRING, fn_proto, 0);
+        add_fn(date_proto, u"toLocaleString", JSB_DATE_TOLOCALESTR, fn_proto, 0);
+        add_fn(date_proto, u"toLocaleDateString", JSB_DATE_TOLOCALEDATESTR, fn_proto, 0);
+        add_fn(date_proto, u"toLocaleTimeString", JSB_DATE_TOLOCALETIMESTR, fn_proto, 0);
+        add_fn(date_proto, u"getFullYear", JSB_DATE_GETFULLYEAR, fn_proto, 0);
+        add_fn(date_proto, u"getUTCFullYear", JSB_DATE_GETUTCFULLYEAR, fn_proto, 0);
+        add_fn(date_proto, u"getYear", JSB_DATE_GETYEAR, fn_proto, 0);
+        add_fn(date_proto, u"getMonth", JSB_DATE_GETMONTH, fn_proto, 0);
+        add_fn(date_proto, u"getUTCMonth", JSB_DATE_GETUTCMONTH, fn_proto, 0);
+        add_fn(date_proto, u"getDate", JSB_DATE_GETDATE, fn_proto, 0);
+        add_fn(date_proto, u"getUTCDate", JSB_DATE_GETUTCDATE, fn_proto, 0);
+        add_fn(date_proto, u"getDay", JSB_DATE_GETDAY, fn_proto, 0);
+        add_fn(date_proto, u"getUTCDay", JSB_DATE_GETUTCDAY, fn_proto, 0);
+        add_fn(date_proto, u"getHours", JSB_DATE_GETHOURS, fn_proto, 0);
+        add_fn(date_proto, u"getUTCHours", JSB_DATE_GETUTCHOURS, fn_proto, 0);
+        add_fn(date_proto, u"getMinutes", JSB_DATE_GETMINUTES, fn_proto, 0);
+        add_fn(date_proto, u"getUTCMinutes", JSB_DATE_GETUTCMINUTES, fn_proto, 0);
+        add_fn(date_proto, u"getSeconds", JSB_DATE_GETSECONDS, fn_proto, 0);
+        add_fn(date_proto, u"getUTCSeconds", JSB_DATE_GETUTCSECONDS, fn_proto, 0);
+        add_fn(date_proto, u"getMilliseconds", JSB_DATE_GETMS, fn_proto, 0);
+        add_fn(date_proto, u"getUTCMilliseconds", JSB_DATE_GETUTCMS, fn_proto, 0);
+        add_fn(date_proto, u"getTimezoneOffset", JSB_DATE_GETTZOFFSET, fn_proto, 0);
+        add_fn(date_proto, u"setTime", JSB_DATE_SETTIME, fn_proto, 1);
+        add_fn(date_proto, u"setMilliseconds", JSB_DATE_SETMS, fn_proto, 1);
+        add_fn(date_proto, u"setUTCMilliseconds", JSB_DATE_SETUTCMS, fn_proto, 1);
+        add_fn(date_proto, u"setSeconds", JSB_DATE_SETSEC, fn_proto, 2);
+        add_fn(date_proto, u"setUTCSeconds", JSB_DATE_SETUTCSEC, fn_proto, 2);
+        add_fn(date_proto, u"setMinutes", JSB_DATE_SETMIN, fn_proto, 3);
+        add_fn(date_proto, u"setUTCMinutes", JSB_DATE_SETUTCMIN, fn_proto, 3);
+        add_fn(date_proto, u"setHours", JSB_DATE_SETHOURS, fn_proto, 4);
+        add_fn(date_proto, u"setUTCHours", JSB_DATE_SETUTCHOURS, fn_proto, 4);
+        add_fn(date_proto, u"setDate", JSB_DATE_SETDATE, fn_proto, 1);
+        add_fn(date_proto, u"setUTCDate", JSB_DATE_SETUTCDATE, fn_proto, 1);
+        add_fn(date_proto, u"setMonth", JSB_DATE_SETMONTH, fn_proto, 2);
+        add_fn(date_proto, u"setUTCMonth", JSB_DATE_SETUTCMONTH, fn_proto, 2);
+        add_fn(date_proto, u"setFullYear", JSB_DATE_SETFULLYEAR, fn_proto, 3);
+        add_fn(date_proto, u"setUTCFullYear", JSB_DATE_SETUTCFULLYEAR, fn_proto, 3);
+        add_fn(date_proto, u"setYear", JSB_DATE_SETYEAR, fn_proto, 1);
+        add_fn(re_proto, u"exec", JSB_RE_EXEC, fn_proto, 1);
+        add_fn(re_proto, u"test", JSB_RE_TEST, fn_proto, 1);
+        add_fn(re_proto, u"toString", JSB_RE_TOSTRING, fn_proto, 0);
+        {
+            VARIANT sv; tt_VariantInit(&sv); sv.vt = VT_BSTR; sv.bstrVal = alloc_bstr(u"");
+            re_proto->set_member(u"source", sv, false, false, false, {}, false);
+            tt_VariantClear(&sv);
+            VARIANT fv; tt_VariantInit(&fv); fv.vt = VT_BOOL; fv.boolVal = VARIANT_FALSE;
+            re_proto->set_member(u"global", fv, false, false, false, {}, false);
+            re_proto->set_member(u"ignoreCase", fv, false, false, false, {}, false);
+            re_proto->set_member(u"multiline", fv, false, false, false, {}, false);
+            VARIANT iv; tt_VariantInit(&iv); iv.vt = VT_I4; iv.lVal = 0;
+            re_proto->set_member(u"lastIndex", iv, false, false, false, {}, false);
+        }
+        add_fn(enum_proto, u"atEnd", JSB_ENUM_ATEND, fn_proto, 0);
+        add_fn(enum_proto, u"item", JSB_ENUM_ITEM, fn_proto, 0);
+        add_fn(enum_proto, u"moveNext", JSB_ENUM_MOVENEXT, fn_proto, 0);
+        add_fn(enum_proto, u"moveFirst", JSB_ENUM_MOVEFIRST, fn_proto, 0);
 
-        auto bind_ctor = [&](const std::u16string &nm, int bid, ScriptDispatchObj *proto) -> ScriptDispatchObj * {
+        auto bind_ctor = [&](const std::u16string &nm, int bid, ScriptDispatchObj *proto, int arity = 1) -> ScriptDispatchObj * {
             auto *c = new (std::nothrow) ScriptDispatchObj(rt_, u"Function");
             if (!c) return nullptr;
-            c->set_builtin(bid);
+            c->set_builtin(bid, arity, nm);
             c->set_proto(fn_proto);
             VARIANT pv; tt_VariantInit(&pv); pv.vt = VT_DISPATCH; pv.pdispVal = static_cast<IDispatch *>(proto);
             c->set_member(u"prototype", pv, false, false, false, {}, false);
@@ -13247,14 +13894,14 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
             return c;
         };
 
-        if (auto *c = bind_ctor(u"Object", JSB_OBJ_CTOR, obj_proto)) c->Release();
-        if (auto *c = bind_ctor(u"Function", JSB_FN_CTOR, fn_proto)) c->Release();
-        if (auto *c = bind_ctor(u"Array", JSB_ARR_CTOR, arr_proto)) c->Release();
-        if (auto *c = bind_ctor(u"String", JSB_STR_CTOR, str_proto)) {
-            add_fn(c, u"fromCharCode", JSB_STR_FROMCHARCODE, fn_proto);
+        if (auto *c = bind_ctor(u"Object", JSB_OBJ_CTOR, obj_proto, 1)) c->Release();
+        if (auto *c = bind_ctor(u"Function", JSB_FN_CTOR, fn_proto, 1)) c->Release();
+        if (auto *c = bind_ctor(u"Array", JSB_ARR_CTOR, arr_proto, 1)) c->Release();
+        if (auto *c = bind_ctor(u"String", JSB_STR_CTOR, str_proto, 1)) {
+            add_fn(c, u"fromCharCode", JSB_STR_FROMCHARCODE, fn_proto, 1);
             c->Release();
         }
-        if (auto *c = bind_ctor(u"Number", JSB_NUM_CTOR, num_proto)) {
+        if (auto *c = bind_ctor(u"Number", JSB_NUM_CTOR, num_proto, 1)) {
             add_num(c, u"MAX_VALUE", 1.7976931348623157e+308);
             add_num(c, u"MIN_VALUE", 5e-324);
             add_num(c, u"NaN", NAN);
@@ -13262,39 +13909,55 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
             add_num(c, u"NEGATIVE_INFINITY", -INFINITY);
             c->Release();
         }
-        if (auto *c = bind_ctor(u"Boolean", JSB_BOOL_CTOR, bool_proto)) c->Release();
-        if (auto *c = bind_ctor(u"Error", JSB_ERR_CTOR, err_proto)) c->Release();
-        if (auto *c = bind_ctor(u"TypeError", JSB_ERR_CTOR, err_proto)) c->Release();
-        if (auto *c = bind_ctor(u"RangeError", JSB_ERR_CTOR, err_proto)) c->Release();
-        if (auto *c = bind_ctor(u"SyntaxError", JSB_ERR_CTOR, err_proto)) c->Release();
-        if (auto *c = bind_ctor(u"ReferenceError", JSB_ERR_CTOR, err_proto)) c->Release();
-        if (auto *c = bind_ctor(u"URIError", JSB_ERR_CTOR, err_proto)) c->Release();
-        if (auto *c = bind_ctor(u"EvalError", JSB_ERR_CTOR, err_proto)) c->Release();
-        if (auto *c = bind_ctor(u"Date", JSB_DATE_CTOR, date_proto)) c->Release();
-        if (auto *c = bind_ctor(u"RegExp", JSB_OBJ_CTOR, re_proto)) c->Release();
-        if (auto *c = bind_ctor(u"Enumerator", JSB_ENUM_CTOR, enum_proto)) c->Release();
+        if (auto *c = bind_ctor(u"Boolean", JSB_BOOL_CTOR, bool_proto, 1)) c->Release();
+        if (auto *c = bind_ctor(u"Error", JSB_ERR_CTOR, err_proto, 1)) c->Release();
+        std::vector<ComBox<ScriptDispatchObj>> new_subs;
+        auto bind_sub_err = [&](const std::u16string &nm) {
+            auto *sp = new (std::nothrow) ScriptDispatchObj(rt_, u"Error");
+            if (!sp) return;
+            sp->set_proto(err_proto);
+            VARIANT nv; tt_VariantInit(&nv); nv.vt = VT_BSTR; nv.bstrVal = alloc_bstr(nm);
+            sp->set_member(u"name", nv, false, false, false, {}, false);
+            tt_VariantClear(&nv);
+            if (auto *c = bind_ctor(nm, JSB_ERR_CTOR, sp, 1)) c->Release();
+            new_subs.push_back(adopt_com(sp));
+        };
+        bind_sub_err(u"TypeError");
+        bind_sub_err(u"RangeError");
+        bind_sub_err(u"SyntaxError");
+        bind_sub_err(u"ReferenceError");
+        bind_sub_err(u"URIError");
+        bind_sub_err(u"EvalError");
+        bind_sub_err(u"RegExpError");
+        if (auto *c = bind_ctor(u"Date", JSB_DATE_CTOR, date_proto, 7)) {
+            add_fn(c, u"UTC", JSB_DATE_UTC, fn_proto, 7);
+            add_fn(c, u"parse", JSB_DATE_PARSE, fn_proto, 1);
+            c->Release();
+        }
+        if (auto *c = bind_ctor(u"RegExp", JSB_OBJ_CTOR, re_proto, 2)) c->Release();
+        if (auto *c = bind_ctor(u"Enumerator", JSB_ENUM_CTOR, enum_proto, 1)) c->Release();
 
         /* Math object */
         if (auto *math_obj = new (std::nothrow) ScriptDispatchObj(rt_, u"Math")) {
             math_obj->set_proto(obj_proto);
-            add_fn(math_obj, u"max", JSB_MATH_MAX, fn_proto);
-            add_fn(math_obj, u"min", JSB_MATH_MIN, fn_proto);
-            add_fn(math_obj, u"abs", JSB_MATH_ABS, fn_proto);
-            add_fn(math_obj, u"floor", JSB_MATH_FLOOR, fn_proto);
-            add_fn(math_obj, u"ceil", JSB_MATH_CEIL, fn_proto);
-            add_fn(math_obj, u"round", JSB_MATH_ROUND, fn_proto);
-            add_fn(math_obj, u"pow", JSB_MATH_POW, fn_proto);
-            add_fn(math_obj, u"sqrt", JSB_MATH_SQRT, fn_proto);
-            add_fn(math_obj, u"sin", JSB_MATH_SIN, fn_proto);
-            add_fn(math_obj, u"cos", JSB_MATH_COS, fn_proto);
-            add_fn(math_obj, u"tan", JSB_MATH_TAN, fn_proto);
-            add_fn(math_obj, u"asin", JSB_MATH_ASIN, fn_proto);
-            add_fn(math_obj, u"acos", JSB_MATH_ACOS, fn_proto);
-            add_fn(math_obj, u"atan", JSB_MATH_ATAN, fn_proto);
-            add_fn(math_obj, u"atan2", JSB_MATH_ATAN2, fn_proto);
-            add_fn(math_obj, u"exp", JSB_MATH_EXP, fn_proto);
-            add_fn(math_obj, u"log", JSB_MATH_LOG, fn_proto);
-            add_fn(math_obj, u"random", JSB_MATH_RANDOM, fn_proto);
+            add_fn(math_obj, u"max", JSB_MATH_MAX, fn_proto, 2);
+            add_fn(math_obj, u"min", JSB_MATH_MIN, fn_proto, 2);
+            add_fn(math_obj, u"abs", JSB_MATH_ABS, fn_proto, 1);
+            add_fn(math_obj, u"floor", JSB_MATH_FLOOR, fn_proto, 1);
+            add_fn(math_obj, u"ceil", JSB_MATH_CEIL, fn_proto, 1);
+            add_fn(math_obj, u"round", JSB_MATH_ROUND, fn_proto, 1);
+            add_fn(math_obj, u"pow", JSB_MATH_POW, fn_proto, 2);
+            add_fn(math_obj, u"sqrt", JSB_MATH_SQRT, fn_proto, 1);
+            add_fn(math_obj, u"sin", JSB_MATH_SIN, fn_proto, 1);
+            add_fn(math_obj, u"cos", JSB_MATH_COS, fn_proto, 1);
+            add_fn(math_obj, u"tan", JSB_MATH_TAN, fn_proto, 1);
+            add_fn(math_obj, u"asin", JSB_MATH_ASIN, fn_proto, 1);
+            add_fn(math_obj, u"acos", JSB_MATH_ACOS, fn_proto, 1);
+            add_fn(math_obj, u"atan", JSB_MATH_ATAN, fn_proto, 1);
+            add_fn(math_obj, u"atan2", JSB_MATH_ATAN2, fn_proto, 2);
+            add_fn(math_obj, u"exp", JSB_MATH_EXP, fn_proto, 1);
+            add_fn(math_obj, u"log", JSB_MATH_LOG, fn_proto, 1);
+            add_fn(math_obj, u"random", JSB_MATH_RANDOM, fn_proto, 0);
             add_num(math_obj, u"PI", 3.14159265358979323846);
             add_num(math_obj, u"E", 2.71828182845904523536);
             add_num(math_obj, u"LN2", 0.69314718055994530942);
@@ -13309,24 +13972,25 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         }
 
         /* Global functions */
-        add_fn(gd, u"isNaN", JSB_ISNAN, fn_proto);
-        add_fn(gd, u"isFinite", JSB_ISFINITE, fn_proto);
-        add_fn(gd, u"parseInt", JSB_PARSEINT, fn_proto);
-        add_fn(gd, u"parseFloat", JSB_PARSEFLOAT, fn_proto);
-        add_fn(gd, u"eval", JSB_EVAL, fn_proto);
-        add_fn(gd, u"encodeURI", JSB_ENCODEURI, fn_proto);
-        add_fn(gd, u"decodeURI", JSB_DECODEURI, fn_proto);
-        add_fn(gd, u"encodeURIComponent", JSB_ENCODEURICOMP, fn_proto);
-        add_fn(gd, u"decodeURIComponent", JSB_DECODEURICOMP, fn_proto);
-        add_fn(gd, u"escape", JSB_ESCAPE, fn_proto);
-        add_fn(gd, u"unescape", JSB_UNESCAPE, fn_proto);
-        add_fn(gd, u"ScriptEngine", JSB_SCRIPTENGINE, fn_proto);
-        add_fn(gd, u"ScriptEngineMajorVersion", JSB_SCRIPTENGINE_MAJOR, fn_proto);
-        add_fn(gd, u"ScriptEngineMinorVersion", JSB_SCRIPTENGINE_MINOR, fn_proto);
-        add_fn(gd, u"ScriptEngineBuildVersion", JSB_SCRIPTENGINE_BUILD, fn_proto);
+        add_fn(gd, u"isNaN", JSB_ISNAN, fn_proto, 1);
+        add_fn(gd, u"isFinite", JSB_ISFINITE, fn_proto, 1);
+        add_fn(gd, u"parseInt", JSB_PARSEINT, fn_proto, 2);
+        add_fn(gd, u"parseFloat", JSB_PARSEFLOAT, fn_proto, 1);
+        add_fn(gd, u"eval", JSB_EVAL, fn_proto, 1);
+        add_fn(gd, u"encodeURI", JSB_ENCODEURI, fn_proto, 1);
+        add_fn(gd, u"decodeURI", JSB_DECODEURI, fn_proto, 1);
+        add_fn(gd, u"encodeURIComponent", JSB_ENCODEURICOMP, fn_proto, 1);
+        add_fn(gd, u"decodeURIComponent", JSB_DECODEURICOMP, fn_proto, 1);
+        add_fn(gd, u"escape", JSB_ESCAPE, fn_proto, 1);
+        add_fn(gd, u"unescape", JSB_UNESCAPE, fn_proto, 1);
+        add_fn(gd, u"ScriptEngine", JSB_SCRIPTENGINE, fn_proto, 0);
+        add_fn(gd, u"ScriptEngineMajorVersion", JSB_SCRIPTENGINE_MAJOR, fn_proto, 0);
+        add_fn(gd, u"ScriptEngineMinorVersion", JSB_SCRIPTENGINE_MINOR, fn_proto, 0);
+        add_fn(gd, u"ScriptEngineBuildVersion", JSB_SCRIPTENGINE_BUILD, fn_proto, 0);
 
         /* Save prototypes on runtime state (transferring local refs via adopt_com) */
         ComBox<ScriptDispatchObj> old_p[10];
+        std::vector<ComBox<ScriptDispatchObj>> old_subs;
         pthread_mutex_lock(&rt_->mu);
         old_p[0].swap(rt_->obj_proto); rt_->obj_proto = adopt_com(obj_proto);
         old_p[1].swap(rt_->arr_proto); rt_->arr_proto = adopt_com(arr_proto);
@@ -13338,8 +14002,10 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         old_p[7].swap(rt_->date_proto); rt_->date_proto = adopt_com(date_proto);
         old_p[8].swap(rt_->regexp_proto); rt_->regexp_proto = adopt_com(re_proto);
         old_p[9].swap(rt_->enum_proto); rt_->enum_proto = adopt_com(enum_proto);
+        old_subs.swap(rt_->sub_protos); rt_->sub_protos = std::move(new_subs);
         pthread_mutex_unlock(&rt_->mu);
         for (int i = 0; i < 10; i++) if (old_p[i]) old_p[i]->ptr->clear_props();
+        for (auto &s : old_subs) if (s) s->ptr->clear_props();
         return next;
     }
 
@@ -13422,15 +14088,19 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         pthread_mutex_unlock(&rt_->mu);
 
         AddRef();
-        if (site_ref) site_ref->ptr->OnEnterScript();
+        ScriptDepthGuard dg;
+        bool entered_script = (dg.ok && g_script_call_depth == 1);
+        if (entered_script && site_ref) site_ref->ptr->OnEnterScript();
         HRESULT hr = S_OK;
-        if (gd) {
+        if (gd && dg.ok) {
             ScriptCallerGuard caller_guard(false, nullptr);
             ScriptVbsErrorScope vbs_err_scope(rt_, true);
             hr = script_eval_block(gd->ptr, rt_, c, (flags & 0x20u /* SCRIPTTEXT_ISEXPRESSION */) != 0,
                                    pvarResult, 0);
+        } else if (!dg.ok) {
+            hr = E_FAIL;
         }
-        if (site_ref) site_ref->ptr->OnLeaveScript();
+        if (entered_script && site_ref) site_ref->ptr->OnLeaveScript();
         Release();
         return hr;
     }
@@ -16604,7 +17274,118 @@ public:
     }
 };
 
-/* --- SAXXMLReader (ISAXXMLReader + tear-off IMXReaderControl, backed by libxml2) --- */
+/* --- SAXXMLReader (ISAXXMLReader + tear-off IMXReaderControl, backed by libxml2 SAX2) --- */
+
+struct ISAXLocator_ : IUnknown {
+    virtual HRESULT WINAPI getColumnNumber(int32_t *nColumn) = 0;
+    virtual HRESULT WINAPI getLineNumber(int32_t *nLine) = 0;
+    virtual HRESULT WINAPI getPublicId(const WCHAR **publicId) = 0;
+    virtual HRESULT WINAPI getSystemId(const WCHAR **systemId) = 0;
+};
+
+struct ISAXLexicalHandler_ : IUnknown {
+    virtual HRESULT WINAPI startDTD(const WCHAR *pName, int32_t nName, const WCHAR *pPublicId, int32_t nPublicId,
+                                    const WCHAR *pSystemId, int32_t nSystemId) = 0;
+    virtual HRESULT WINAPI endDTD() = 0;
+    virtual HRESULT WINAPI startEntity(const WCHAR *pName, int32_t nName) = 0;
+    virtual HRESULT WINAPI endEntity(const WCHAR *pName, int32_t nName) = 0;
+    virtual HRESULT WINAPI startCDATA() = 0;
+    virtual HRESULT WINAPI endCDATA() = 0;
+    virtual HRESULT WINAPI comment(const WCHAR *pChars, int32_t nChars) = 0;
+};
+
+class LiveSAXLocatorObj final : public ISAXLocator_ {
+    class AttrsTearOff final : public ISAXAttributes_ {
+        LiveSAXLocatorObj *p_;
+    public:
+        explicit AttrsTearOff(LiveSAXLocatorObj *p) : p_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return p_->AddRef(); }
+        ULONG WINAPI Release() override { return p_->Release(); }
+        HRESULT WINAPI getLength(int32_t *n) override { return p_->attrs_->ptr->sax_iface()->getLength(n); }
+        HRESULT WINAPI getURI(int32_t i, const WCHAR **u, int32_t *l) override { return p_->attrs_->ptr->sax_iface()->getURI(i, u, l); }
+        HRESULT WINAPI getLocalName(int32_t i, const WCHAR **u, int32_t *l) override { return p_->attrs_->ptr->sax_iface()->getLocalName(i, u, l); }
+        HRESULT WINAPI getQName(int32_t i, const WCHAR **u, int32_t *l) override { return p_->attrs_->ptr->sax_iface()->getQName(i, u, l); }
+        HRESULT WINAPI getName(int32_t i, const WCHAR **u, int32_t *ul, const WCHAR **lo, int32_t *ll, const WCHAR **q, int32_t *ql) override {
+            return p_->attrs_->ptr->sax_iface()->getName(i, u, ul, lo, ll, q, ql);
+        }
+        HRESULT WINAPI getIndexFromName(const WCHAR *u, int32_t ul, const WCHAR *lo, int32_t ll, int32_t *idx) override {
+            return p_->attrs_->ptr->sax_iface()->getIndexFromName(u, ul, lo, ll, idx);
+        }
+        HRESULT WINAPI getIndexFromQName(const WCHAR *q, int32_t ql, int32_t *idx) override {
+            return p_->attrs_->ptr->sax_iface()->getIndexFromQName(q, ql, idx);
+        }
+        HRESULT WINAPI getType(int32_t i, const WCHAR **t, int32_t *tl) override { return p_->attrs_->ptr->sax_iface()->getType(i, t, tl); }
+        HRESULT WINAPI getTypeFromName(const WCHAR *u, int32_t ul, const WCHAR *lo, int32_t ll, const WCHAR **t, int32_t *tl) override {
+            return p_->attrs_->ptr->sax_iface()->getTypeFromName(u, ul, lo, ll, t, tl);
+        }
+        HRESULT WINAPI getTypeFromQName(const WCHAR *q, int32_t ql, const WCHAR **t, int32_t *tl) override {
+            return p_->attrs_->ptr->sax_iface()->getTypeFromQName(q, ql, t, tl);
+        }
+        HRESULT WINAPI getValue(int32_t i, const WCHAR **v, int32_t *vl) override { return p_->attrs_->ptr->sax_iface()->getValue(i, v, vl); }
+        HRESULT WINAPI getValueFromName(const WCHAR *u, int32_t ul, const WCHAR *lo, int32_t ll, const WCHAR **v, int32_t *vl) override {
+            return p_->attrs_->ptr->sax_iface()->getValueFromName(u, ul, lo, ll, v, vl);
+        }
+        HRESULT WINAPI getValueFromQName(const WCHAR *q, int32_t ql, const WCHAR **v, int32_t *vl) override {
+            return p_->attrs_->ptr->sax_iface()->getValueFromQName(q, ql, v, vl);
+        }
+    };
+
+    LONG refs_ = 1;
+    int32_t line_ = 0;
+    int32_t col_ = 0;
+    std::u16string pub_id_;
+    std::u16string sys_id_;
+    bool expose_attrs_ = false;
+    ComBox<SAXAttributesObj> attrs_;
+    AttrsTearOff attrs_to_{ this };
+    ~LiveSAXLocatorObj() = default;
+public:
+    LiveSAXLocatorObj(std::u16string sys_id, bool expose_attrs, ComBox<SAXAttributesObj> attrs)
+        : sys_id_(std::move(sys_id)), expose_attrs_(expose_attrs), attrs_(std::move(attrs)) {}
+
+    void set_pos(int32_t line, int32_t col) { line_ = line; col_ = col; }
+    void set_public_id(std::u16string pub_id) { pub_id_ = std::move(pub_id); }
+
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        static const GUID kIID_ISAXLocator = { 0x9B7E472A, 0x0DE4, 0x4640, { 0xBF,0xF3,0x84,0xD3,0x8A,0x05,0x1C,0x31 } };
+        HRESULT hr = S_OK;
+        const GUID *riid = tt_refiid_ptr(iid);
+        if (!probe_qi_args(riid, out, &hr)) return hr;
+        if (*riid == IID_IUnknown || *riid == kIID_ISAXLocator) {
+            AddRef(); *out = static_cast<ISAXLocator_ *>(this); return S_OK;
+        }
+        if (expose_attrs_ && attrs_ && *riid == IID_ISAXAttributes_) {
+            AddRef(); *out = static_cast<ISAXAttributes_ *>(&attrs_to_); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI getColumnNumber(int32_t *n) override
+    {
+        if (!n || !tt_mem_writable(n, sizeof(int32_t))) return E_POINTER;
+        *n = col_; return S_OK;
+    }
+    HRESULT WINAPI getLineNumber(int32_t *n) override
+    {
+        if (!n || !tt_mem_writable(n, sizeof(int32_t))) return E_POINTER;
+        *n = line_; return S_OK;
+    }
+    HRESULT WINAPI getPublicId(const WCHAR **p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
+        *p = pub_id_.empty() ? nullptr : reinterpret_cast<const WCHAR *>(pub_id_.c_str());
+        return S_OK;
+    }
+    HRESULT WINAPI getSystemId(const WCHAR **p) override
+    {
+        if (!p || !tt_mem_writable(p, sizeof(void *))) return E_POINTER;
+        *p = sys_id_.empty() ? nullptr : reinterpret_cast<const WCHAR *>(sys_id_.c_str());
+        return S_OK;
+    }
+};
 
 class SAXXMLReaderObj final : public ISAXXMLReader_ {
     class ControlTearOff final : public IMXReaderControl_ {
@@ -16640,8 +17421,11 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
     std::u16string xmldecl_ver_, xmldecl_enc_, xmldecl_standalone_;
     bool has_xmldecl_ver_ = false, has_xmldecl_enc_ = false, has_xmldecl_standalone_ = false;
     bool feat_namespaces_ = true;
-    bool feat_ns_prefixes_ = false;
+    bool feat_ns_prefixes_ = true;
     bool feat_prohibit_dtd_ = false;
+    bool feat_normalize_lb_ = true;
+    bool feat_exhaustive_errors_ = false;
+    bool is_msxml6_ = false;
     LONG aborted_ = 0;
     ControlTearOff ctrl_{ this };
     ComBox<SAXAttributesObj> reader_attrs_;
@@ -16666,97 +17450,401 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         pthread_mutex_destroy(&mu_);
     }
 
-    HRESULT walk_node(xmlNodePtr node, ISAXContentHandler_ *ch, bool use_ns, bool ns_prefixes, int depth)
-    {
-        if (depth > 512) return E_FAIL;
-        for (xmlNodePtr cur = node; cur; cur = cur->next) {
-            if (__atomic_load_n(&aborted_, __ATOMIC_ACQUIRE)) return E_FAIL;
-            if (cur->type == XML_ELEMENT_NODE) {
-                for (xmlNsPtr ns = cur->nsDef; ns; ns = ns->next) {
-                    if (use_ns) {
-                        std::u16string pfx = ns->prefix ? utf8_to_u16(reinterpret_cast<const char *>(ns->prefix)) : std::u16string();
-                        std::u16string href = ns->href ? utf8_to_u16(reinterpret_cast<const char *>(ns->href)) : std::u16string();
-                        HRESULT hr = ch->startPrefixMapping(reinterpret_cast<const WCHAR *>(pfx.c_str()), (int32_t)pfx.size(),
-                                                            reinterpret_cast<const WCHAR *>(href.c_str()), (int32_t)href.size());
-                        if (hr < 0) return hr;
+    struct SaxParseCtx {
+        const std::string *bytes = nullptr;
+        size_t scan_off = 0;
+        int32_t scan_line = 1;
+        int32_t scan_col = 1;
+        size_t prev_end_off = 0;
+        struct ElemFrame {
+            bool self_close = false;
+            int32_t line = 0;
+            int32_t col = 0;
+            std::vector<std::u16string> prefixes;
+        };
+        std::vector<ElemFrame> stack;
+        ISAXContentHandler_ *ch = nullptr;
+        ISAXErrorHandler_ *eh = nullptr;
+        ISAXLexicalHandler_ *lex = nullptr;
+        LiveSAXLocatorObj *loc = nullptr;
+        SAXAttributesObj *atts = nullptr;
+        bool ns_pfx = true;
+        bool prohibit_dtd = false;
+        bool normalize_lb = true;
+        LONG *aborted = nullptr;
+        HRESULT hr = S_OK;
+        bool err_reported = false;
+        bool dtd_rejected = false;
+        xmlParserCtxtPtr ctxt = nullptr;
+
+        void pos_at(size_t off, int32_t *out_line, int32_t *out_col)
+        {
+            if (off > bytes->size()) off = bytes->size();
+            if (off < scan_off) {
+                scan_off = 0;
+                scan_line = 1;
+                scan_col = 1;
+            }
+            const char *d = bytes->data();
+            while (scan_off < off) {
+                unsigned char c = (unsigned char)d[scan_off];
+                if (c == '\r') {
+                    scan_line++;
+                    scan_col = 1;
+                    scan_off++;
+                    if (scan_off < off && d[scan_off] == '\n') scan_off++;
+                } else if (c == '\n') {
+                    scan_line++;
+                    scan_col = 1;
+                    scan_off++;
+                } else {
+                    if ((c & 0xC0u) != 0x80u) scan_col++;
+                    scan_off++;
+                }
+            }
+            *out_line = scan_line;
+            *out_col = scan_col;
+        }
+
+        size_t cur_offset() const
+        {
+            if (!ctxt || !ctxt->input || !ctxt->input->base || !ctxt->input->cur) return prev_end_off;
+            ptrdiff_t d = ctxt->input->cur - ctxt->input->base;
+            if (d < 0) return 0;
+            return (size_t)d > bytes->size() ? bytes->size() : (size_t)d;
+        }
+
+        void fail_parse(HRESULT fhr, const WCHAR *msg)
+        {
+            if (!err_reported) {
+                err_reported = true;
+                hr = fhr;
+                if (eh && probe_com_vtable(eh, 6))
+                    eh->fatalError(loc, msg, fhr);
+            }
+            if (ctxt) xmlStopParser(ctxt);
+        }
+
+        bool check_abort()
+        {
+            if (err_reported) return true;
+            if (aborted && __atomic_load_n(aborted, __ATOMIC_ACQUIRE)) {
+                static const WCHAR kAbt[] = { 'A','b','o','r','t','e','d',0 };
+                fail_parse((HRESULT)0x80004004u, kAbt);
+                return true;
+            }
+            return false;
+        }
+
+        void emit_chars_with_lb(size_t raw_start, size_t raw_end, const xmlChar *ch_utf8, int len)
+        {
+            if (check_abort() || !ch || len <= 0) return;
+            int32_t sl = 1, sc = 1;
+            pos_at(raw_start, &sl, &sc);
+            static const WCHAR kCb[] = { 'C','a','l','l','b','a','c','k',' ','e','r','r','o','r',0 };
+            if (raw_end > bytes->size()) raw_end = bytes->size();
+            if (raw_start > raw_end) raw_start = raw_end;
+            const char *raw = bytes->data() + raw_start;
+            size_t raw_len = raw_end - raw_start;
+            bool has_crlf = false;
+            for (size_t i = 0; i + 1 < raw_len; i++) {
+                if (raw[i] == '\r' && raw[i + 1] == '\n') { has_crlf = true; break; }
+            }
+            if (!normalize_lb) {
+                /* Deliver raw un-normalized slice if no entity refs, else utf8 */
+                bool has_ent = (memchr(raw, '&', raw_len) != nullptr);
+                std::u16string txt = has_ent
+                    ? utf8_to_u16(std::string(reinterpret_cast<const char *>(ch_utf8), (size_t)len))
+                    : utf8_to_u16(std::string(raw, raw_len));
+                if (!txt.empty()) {
+                    loc->set_pos(sl, sc);
+                    HRESULT r = ch->characters(reinterpret_cast<const WCHAR *>(txt.c_str()), (int32_t)txt.size());
+                    if (r != S_OK) fail_parse(r, kCb);
+                }
+                return;
+            }
+            if (!has_crlf || memchr(raw, '&', raw_len) != nullptr) {
+                std::u16string txt = utf8_to_u16(std::string(reinterpret_cast<const char *>(ch_utf8), (size_t)len));
+                if (!txt.empty()) {
+                    loc->set_pos(sl, sc);
+                    HRESULT r = ch->characters(reinterpret_cast<const WCHAR *>(txt.c_str()), (int32_t)txt.size());
+                    if (r != S_OK) fail_parse(r, kCb);
+                }
+                return;
+            }
+            /* Split on \r\n to match MSXML SAX chunking and column advancement */
+            size_t p = 0;
+            int32_t col = sc;
+            while (p < raw_len) {
+                size_t q = p;
+                int32_t adv = 0;
+                std::string chunk;
+                while (q < raw_len) {
+                    unsigned char b = (unsigned char)raw[q];
+                    if (b == '\r' && q + 1 < raw_len && raw[q + 1] == '\n') {
+                        chunk.push_back('\n');
+                        q += 2;
+                        adv += 2;
+                        break;
+                    }
+                    if (b == '\r') {
+                        chunk.push_back('\n');
+                        q++;
+                        adv++;
+                    } else {
+                        chunk.push_back((char)b);
+                        if ((b & 0xC0u) != 0x80u) adv++;
+                        q++;
                     }
                 }
-                std::u16string uri = (use_ns && cur->ns && cur->ns->href) ? utf8_to_u16(reinterpret_cast<const char *>(cur->ns->href)) : std::u16string();
-                std::u16string local = cur->name ? utf8_to_u16(reinterpret_cast<const char *>(cur->name)) : std::u16string();
-                std::u16string qname = local;
-                if (cur->ns && cur->ns->prefix) {
-                    qname = utf8_to_u16(reinterpret_cast<const char *>(cur->ns->prefix)) + u":" + local;
+                std::u16string txt = utf8_to_u16(chunk);
+                if (!txt.empty()) {
+                    loc->set_pos(sl, col);
+                    HRESULT r = ch->characters(reinterpret_cast<const WCHAR *>(txt.c_str()), (int32_t)txt.size());
+                    if (r != S_OK) { fail_parse(r, kCb); return; }
                 }
-                ComBox<SAXAttributesObj> atts_box;
-                pthread_mutex_lock(&mu_);
-                atts_box = reader_attrs_;
-                pthread_mutex_unlock(&mu_);
-                if (!atts_box) {
-                    auto *na = new (std::nothrow) SAXAttributesObj(true);
-                    if (!na) return E_OUTOFMEMORY;
-                    ComBox<SAXAttributesObj> nb = adopt_com(na);
-                    if (!nb) return E_OUTOFMEMORY;
-                    pthread_mutex_lock(&mu_);
-                    if (!reader_attrs_) reader_attrs_ = nb;
-                    atts_box = reader_attrs_;
-                    pthread_mutex_unlock(&mu_);
-                }
-                SAXAttributesObj *atts = atts_box->ptr;
-                atts->clear();
-                if (ns_prefixes) {
-                    for (xmlNsPtr ns = cur->nsDef; ns; ns = ns->next) {
-                        std::u16string aq = ns->prefix ? (u"xmlns:" + utf8_to_u16(reinterpret_cast<const char *>(ns->prefix))) : u"xmlns";
-                        std::u16string av = ns->href ? utf8_to_u16(reinterpret_cast<const char *>(ns->href)) : std::u16string();
-                        atts->push_attr(std::u16string(), std::u16string(), std::move(aq), u"CDATA", std::move(av));
-                    }
-                }
-                for (xmlAttrPtr a = cur->properties; a; a = a->next) {
-                    std::u16string au = (use_ns && a->ns && a->ns->href) ? utf8_to_u16(reinterpret_cast<const char *>(a->ns->href)) : std::u16string();
-                    std::u16string al = a->name ? utf8_to_u16(reinterpret_cast<const char *>(a->name)) : std::u16string();
-                    std::u16string aq = (a->ns && a->ns->prefix) ? (utf8_to_u16(reinterpret_cast<const char *>(a->ns->prefix)) + u":" + al) : al;
-                    xmlChar *val = xmlNodeListGetString(cur->doc, a->children, 1);
-                    std::u16string av = val ? utf8_to_u16(reinterpret_cast<const char *>(val)) : std::u16string();
-                    if (val) xmlFree(val);
-                    atts->push_attr(std::move(au), std::move(al), std::move(aq), u"CDATA", std::move(av));
-                }
-                HRESULT hr = ch->startElement(reinterpret_cast<const WCHAR *>(uri.c_str()), (int32_t)uri.size(),
-                                              reinterpret_cast<const WCHAR *>(local.c_str()), (int32_t)local.size(),
-                                              reinterpret_cast<const WCHAR *>(qname.c_str()), (int32_t)qname.size(),
-                                              atts->sax_iface());
-                atts_box.reset();
-                if (hr < 0) return hr;
-                if (cur->children) {
-                    hr = walk_node(cur->children, ch, use_ns, ns_prefixes, depth + 1);
-                    if (hr < 0) return hr;
-                }
-                hr = ch->endElement(reinterpret_cast<const WCHAR *>(uri.c_str()), (int32_t)uri.size(),
-                                    reinterpret_cast<const WCHAR *>(local.c_str()), (int32_t)local.size(),
-                                    reinterpret_cast<const WCHAR *>(qname.c_str()), (int32_t)qname.size());
-                if (hr < 0) return hr;
-                for (xmlNsPtr ns = cur->nsDef; ns; ns = ns->next) {
-                    if (use_ns) {
-                        std::u16string pfx = ns->prefix ? utf8_to_u16(reinterpret_cast<const char *>(ns->prefix)) : std::u16string();
-                        hr = ch->endPrefixMapping(reinterpret_cast<const WCHAR *>(pfx.c_str()), (int32_t)pfx.size());
-                        if (hr < 0) return hr;
-                    }
-                }
-            } else if (cur->type == XML_TEXT_NODE || cur->type == XML_CDATA_SECTION_NODE) {
-                if (cur->content) {
-                    std::u16string txt = utf8_to_u16(reinterpret_cast<const char *>(cur->content));
-                    if (!txt.empty()) {
-                        HRESULT hr = ch->characters(reinterpret_cast<const WCHAR *>(txt.c_str()), (int32_t)txt.size());
-                        if (hr < 0) return hr;
-                    }
-                }
-            } else if (cur->type == XML_PI_NODE) {
-                std::u16string tgt = cur->name ? utf8_to_u16(reinterpret_cast<const char *>(cur->name)) : std::u16string();
-                std::u16string dat = cur->content ? utf8_to_u16(reinterpret_cast<const char *>(cur->content)) : std::u16string();
-                HRESULT hr = ch->processingInstruction(reinterpret_cast<const WCHAR *>(tgt.c_str()), (int32_t)tgt.size(),
-                                                       reinterpret_cast<const WCHAR *>(dat.c_str()), (int32_t)dat.size());
-                if (hr < 0) return hr;
+                col += adv;
+                p = q;
             }
         }
-        return S_OK;
+    };
+
+    static void sax_cb_internal_subset(void *vctx, const xmlChar *, const xmlChar *ext_id, const xmlChar *)
+    {
+        auto *ctx = static_cast<SaxParseCtx *>(vctx);
+        if (ext_id && ctx->loc) ctx->loc->set_public_id(utf8_to_u16(reinterpret_cast<const char *>(ext_id)));
+        if (ctx->prohibit_dtd) {
+            ctx->dtd_rejected = true;
+            static const WCHAR kDtd[] = { 'D','T','D',' ','i','s',' ','p','r','o','h','i','b','i','t','e','d',0 };
+            ctx->loc->set_pos(1, 1);
+            ctx->fail_parse((HRESULT)0xC00CE50Bu, kDtd);
+        }
+    }
+
+    static void sax_cb_start_elem_ns(void *vctx, const xmlChar *localname, const xmlChar *prefix, const xmlChar *uri,
+                                     int nb_namespaces, const xmlChar **namespaces,
+                                     int nb_attributes, int /*nb_defaulted*/, const xmlChar **attributes)
+    {
+        auto *ctx = static_cast<SaxParseCtx *>(vctx);
+        if (ctx->check_abort() || !ctx->ch) return;
+        if (ctx->stack.size() > 512) {
+            static const WCHAR kDep[] = { 'M','a','x',' ','d','e','p','t','h',0 };
+            ctx->fail_parse(E_FAIL, kDep);
+            return;
+        }
+        static const WCHAR kCb[] = { 'C','a','l','l','b','a','c','k',' ','e','r','r','o','r',0 };
+        size_t off = ctx->cur_offset();
+        /* For self-closing tags (<a/>), libxml2 fires startElementNs before '>' */
+        if (off == 0 || (*ctx->bytes)[off - 1] != '>') {
+            size_t gt = ctx->bytes->find('>', off);
+            if (gt != std::string::npos) off = gt + 1;
+        }
+        bool self_close = (off >= 2 && (*ctx->bytes)[off - 2] == '/');
+        int32_t line = 1, col = 1;
+        ctx->pos_at(off, &line, &col);
+        ctx->loc->set_pos(line, col);
+
+        SaxParseCtx::ElemFrame frame;
+        frame.self_close = self_close;
+        frame.line = line;
+        frame.col = col;
+        for (int i = 0; i < nb_namespaces; i++) {
+            std::u16string pfx = namespaces[i * 2] ? utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2])) : std::u16string();
+            std::u16string href = namespaces[i * 2 + 1] ? utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2 + 1])) : std::u16string();
+            frame.prefixes.push_back(pfx);
+            HRESULT r = ctx->ch->startPrefixMapping(reinterpret_cast<const WCHAR *>(pfx.c_str()), (int32_t)pfx.size(),
+                                                    reinterpret_cast<const WCHAR *>(href.c_str()), (int32_t)href.size());
+            if (r != S_OK) { ctx->fail_parse(r, kCb); return; }
+        }
+        ctx->stack.push_back(std::move(frame));
+
+        ctx->atts->clear();
+        if (ctx->ns_pfx) {
+            for (int i = 0; i < nb_namespaces; i++) {
+                std::u16string aq = namespaces[i * 2]
+                    ? (u"xmlns:" + utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2])))
+                    : u"xmlns";
+                std::u16string av = namespaces[i * 2 + 1]
+                    ? utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2 + 1]))
+                    : std::u16string();
+                ctx->atts->push_attr(std::u16string(), std::u16string(), std::move(aq), u"CDATA", std::move(av));
+            }
+        }
+        for (int i = 0; i < nb_attributes; i++) {
+            const xmlChar *al_c = attributes[i * 5 + 0];
+            const xmlChar *ap_c = attributes[i * 5 + 1];
+            const xmlChar *au_c = attributes[i * 5 + 2];
+            const xmlChar *vs_c = attributes[i * 5 + 3];
+            const xmlChar *ve_c = attributes[i * 5 + 4];
+            std::u16string al = al_c ? utf8_to_u16(reinterpret_cast<const char *>(al_c)) : std::u16string();
+            std::u16string au = au_c ? utf8_to_u16(reinterpret_cast<const char *>(au_c)) : std::u16string();
+            std::u16string aq = ap_c ? (utf8_to_u16(reinterpret_cast<const char *>(ap_c)) + u":" + al) : al;
+            std::string raw_v = (vs_c && ve_c && ve_c >= vs_c)
+                ? std::string(reinterpret_cast<const char *>(vs_c), (size_t)(ve_c - vs_c))
+                : std::string();
+            /* Resolve XML character/predefined entities & attribute whitespace normalization */
+            std::string norm;
+            norm.reserve(raw_v.size());
+            for (size_t k = 0; k < raw_v.size(); k++) {
+                if (raw_v[k] == '&') {
+                    size_t sc = raw_v.find(';', k + 1);
+                    if (sc != std::string::npos && sc - k <= 12) {
+                        std::string ent = raw_v.substr(k + 1, sc - k - 1);
+                        if (ent == "amp") { norm.push_back('&'); k = sc; continue; }
+                        if (ent == "lt") { norm.push_back('<'); k = sc; continue; }
+                        if (ent == "gt") { norm.push_back('>'); k = sc; continue; }
+                        if (ent == "quot") { norm.push_back('"'); k = sc; continue; }
+                        if (ent == "apos") { norm.push_back('\''); k = sc; continue; }
+                        if (ent.size() >= 2 && ent[0] == '#') {
+                            char *ep = nullptr;
+                            unsigned long cp = (ent[1] == 'x' || ent[1] == 'X')
+                                ? strtoul(ent.c_str() + 2, &ep, 16)
+                                : strtoul(ent.c_str() + 1, &ep, 10);
+                            if (ep && *ep == '\0' && cp > 0 && cp <= 0x10FFFFu) {
+                                if (cp < 0x80u) norm.push_back((char)cp);
+                                else if (cp < 0x800u) { norm.push_back((char)(0xC0u | (cp >> 6))); norm.push_back((char)(0x80u | (cp & 0x3Fu))); }
+                                else if (cp < 0x10000u) { norm.push_back((char)(0xE0u | (cp >> 12))); norm.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu))); norm.push_back((char)(0x80u | (cp & 0x3Fu))); }
+                                else { norm.push_back((char)(0xF0u | (cp >> 18))); norm.push_back((char)(0x80u | ((cp >> 12) & 0x3Fu))); norm.push_back((char)(0x80u | ((cp >> 6) & 0x3Fu))); norm.push_back((char)(0x80u | (cp & 0x3Fu))); }
+                                k = sc; continue;
+                            }
+                        }
+                    }
+                }
+                if (raw_v[k] == '\r') {
+                    norm.push_back(' ');
+                    if (k + 1 < raw_v.size() && raw_v[k + 1] == '\n') k++;
+                } else if (raw_v[k] == '\n' || raw_v[k] == '\t') {
+                    norm.push_back(' ');
+                } else {
+                    norm.push_back(raw_v[k]);
+                }
+            }
+            ctx->atts->push_attr(std::move(au), std::move(al), std::move(aq), u"CDATA", utf8_to_u16(norm));
+        }
+
+        std::u16string eu = uri ? utf8_to_u16(reinterpret_cast<const char *>(uri)) : std::u16string();
+        std::u16string el = localname ? utf8_to_u16(reinterpret_cast<const char *>(localname)) : std::u16string();
+        std::u16string eq = prefix ? (utf8_to_u16(reinterpret_cast<const char *>(prefix)) + u":" + el) : el;
+        HRESULT r = ctx->ch->startElement(reinterpret_cast<const WCHAR *>(eu.c_str()), (int32_t)eu.size(),
+                                          reinterpret_cast<const WCHAR *>(el.c_str()), (int32_t)el.size(),
+                                          reinterpret_cast<const WCHAR *>(eq.c_str()), (int32_t)eq.size(),
+                                          ctx->atts->sax_iface());
+        if (r != S_OK) { ctx->fail_parse(r, kCb); return; }
+        ctx->prev_end_off = off;
+    }
+
+    static void sax_cb_end_elem_ns(void *vctx, const xmlChar *localname, const xmlChar *prefix, const xmlChar *uri)
+    {
+        auto *ctx = static_cast<SaxParseCtx *>(vctx);
+        if (ctx->check_abort() || !ctx->ch) return;
+        static const WCHAR kCb[] = { 'C','a','l','l','b','a','c','k',' ','e','r','r','o','r',0 };
+        SaxParseCtx::ElemFrame frame;
+        if (!ctx->stack.empty()) {
+            frame = std::move(ctx->stack.back());
+            ctx->stack.pop_back();
+        }
+        size_t off = ctx->cur_offset();
+        if (frame.self_close) {
+            ctx->loc->set_pos(frame.line, frame.col);
+        } else {
+            /* MSXML reports endElement position right after "</" */
+            size_t lt = (off > 0) ? ctx->bytes->rfind("</", off - 1) : std::string::npos;
+            int32_t line = 1, col = 1;
+            ctx->pos_at((lt != std::string::npos) ? (lt + 2) : off, &line, &col);
+            ctx->loc->set_pos(line, col);
+        }
+        std::u16string eu = uri ? utf8_to_u16(reinterpret_cast<const char *>(uri)) : std::u16string();
+        std::u16string el = localname ? utf8_to_u16(reinterpret_cast<const char *>(localname)) : std::u16string();
+        std::u16string eq = prefix ? (utf8_to_u16(reinterpret_cast<const char *>(prefix)) + u":" + el) : el;
+        HRESULT r = ctx->ch->endElement(reinterpret_cast<const WCHAR *>(eu.c_str()), (int32_t)eu.size(),
+                                        reinterpret_cast<const WCHAR *>(el.c_str()), (int32_t)el.size(),
+                                        reinterpret_cast<const WCHAR *>(eq.c_str()), (int32_t)eq.size());
+        if (r != S_OK) { ctx->fail_parse(r, kCb); return; }
+        for (size_t i = frame.prefixes.size(); i > 0; i--) {
+            const std::u16string &pfx = frame.prefixes[i - 1];
+            r = ctx->ch->endPrefixMapping(reinterpret_cast<const WCHAR *>(pfx.c_str()), (int32_t)pfx.size());
+            if (r != S_OK) { ctx->fail_parse(r, kCb); return; }
+        }
+        ctx->prev_end_off = off;
+    }
+
+    static void sax_cb_characters(void *vctx, const xmlChar *ch_utf8, int len)
+    {
+        auto *ctx = static_cast<SaxParseCtx *>(vctx);
+        if (ctx->check_abort() || !ctx->ch || len <= 0) return;
+        size_t off = ctx->cur_offset();
+        ctx->emit_chars_with_lb(ctx->prev_end_off, off, ch_utf8, len);
+        ctx->prev_end_off = off;
+    }
+
+    static void sax_cb_cdata(void *vctx, const xmlChar *val, int len)
+    {
+        auto *ctx = static_cast<SaxParseCtx *>(vctx);
+        if (ctx->check_abort()) return;
+        static const WCHAR kCb[] = { 'C','a','l','l','b','a','c','k',' ','e','r','r','o','r',0 };
+        size_t off = ctx->cur_offset();
+        size_t cd_open = ctx->bytes->find("<![CDATA[", ctx->prev_end_off);
+        size_t data_start = (cd_open != std::string::npos && cd_open < off) ? (cd_open + 9) : ctx->prev_end_off;
+        size_t cd_close = (off >= 3) ? ctx->bytes->rfind("]]>", off - 1) : std::string::npos;
+        size_t data_end = (cd_close != std::string::npos && cd_close >= data_start) ? cd_close : off;
+        int32_t sl = 1, sc = 1;
+        ctx->pos_at(data_start, &sl, &sc);
+        ctx->loc->set_pos(sl, sc);
+        if (ctx->lex && probe_com_vtable(ctx->lex, 10)) {
+            HRESULT r = ctx->lex->startCDATA();
+            if (r != S_OK) { ctx->fail_parse(r, kCb); return; }
+        }
+        if (ctx->ch && len > 0) {
+            ctx->emit_chars_with_lb(data_start, data_end, val, len);
+            if (ctx->err_reported) return;
+        }
+        if (ctx->lex && probe_com_vtable(ctx->lex, 10)) {
+            HRESULT r = ctx->lex->endCDATA();
+            if (r != S_OK) { ctx->fail_parse(r, kCb); return; }
+        }
+        ctx->prev_end_off = off;
+    }
+
+    static void sax_cb_pi(void *vctx, const xmlChar *target, const xmlChar *data)
+    {
+        auto *ctx = static_cast<SaxParseCtx *>(vctx);
+        if (ctx->check_abort() || !ctx->ch) return;
+        static const WCHAR kCb[] = { 'C','a','l','l','b','a','c','k',' ','e','r','r','o','r',0 };
+        size_t off = ctx->cur_offset();
+        int32_t line = 1, col = 1;
+        ctx->pos_at(off, &line, &col);
+        ctx->loc->set_pos(line, col);
+        std::u16string tgt = target ? utf8_to_u16(reinterpret_cast<const char *>(target)) : std::u16string();
+        std::u16string dat = data ? utf8_to_u16(reinterpret_cast<const char *>(data)) : std::u16string();
+        if (!ctx->normalize_lb) {
+            size_t pi_open = ctx->bytes->find("<?", ctx->prev_end_off);
+            if (pi_open != std::string::npos && pi_open < off && off >= 2) {
+                size_t ds = pi_open + 2 + (target ? strlen(reinterpret_cast<const char *>(target)) : 0);
+                while (ds < off - 2 && ((*ctx->bytes)[ds] == ' ' || (*ctx->bytes)[ds] == '\t' || (*ctx->bytes)[ds] == '\r' || (*ctx->bytes)[ds] == '\n')) ds++;
+                if (ds <= off - 2) dat = utf8_to_u16(ctx->bytes->substr(ds, (off - 2) - ds));
+            }
+        }
+        HRESULT r = ctx->ch->processingInstruction(reinterpret_cast<const WCHAR *>(tgt.c_str()), (int32_t)tgt.size(),
+                                                   reinterpret_cast<const WCHAR *>(dat.c_str()), (int32_t)dat.size());
+        if (r != S_OK) { ctx->fail_parse(r, kCb); return; }
+        ctx->prev_end_off = off;
+    }
+
+    static void sax_cb_comment(void *vctx, const xmlChar *val)
+    {
+        auto *ctx = static_cast<SaxParseCtx *>(vctx);
+        if (ctx->check_abort()) return;
+        static const WCHAR kCb[] = { 'C','a','l','l','b','a','c','k',' ','e','r','r','o','r',0 };
+        size_t off = ctx->cur_offset();
+        if (ctx->lex && probe_com_vtable(ctx->lex, 10)) {
+            int32_t line = 1, col = 1;
+            ctx->pos_at(ctx->prev_end_off, &line, &col);
+            ctx->loc->set_pos(line, col);
+            std::u16string txt = val ? utf8_to_u16(reinterpret_cast<const char *>(val)) : std::u16string();
+            HRESULT r = ctx->lex->comment(reinterpret_cast<const WCHAR *>(txt.c_str()), (int32_t)txt.size());
+            if (r != S_OK) { ctx->fail_parse(r, kCb); return; }
+        }
+        ctx->prev_end_off = off;
     }
 
     HRESULT parse_bytes(const std::string &bytes)
@@ -16766,8 +17854,9 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         ComBox<ISAXContentHandler_> ch;
         ComBox<ISAXErrorHandler_> eh;
         ComBox<IUnknown> dtd, vb_ch, vb_eh, vb_dtd, sax_lex, vb_lex, sax_decl, vb_decl;
+        ComBox<SAXAttributesObj> atts_box;
         std::u16string sys_id;
-        bool use_ns = true, ns_pfx = false, prohibit_dtd = false;
+        bool use_ns = true, ns_pfx = true, prohibit_dtd = false, normalize_lb = true, is_v6 = false;
         pthread_mutex_lock(&mu_);
         ch = content_;
         eh = error_;
@@ -16783,65 +17872,145 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         use_ns = feat_namespaces_;
         ns_pfx = feat_ns_prefixes_;
         prohibit_dtd = feat_prohibit_dtd_;
+        normalize_lb = feat_normalize_lb_;
+        is_v6 = is_msxml6_;
+        atts_box = reader_attrs_;
         pthread_mutex_unlock(&mu_);
 
-        static const GUID kIID_ISAXLocator = { 0x9B7E472A, 0x0DE4, 0x4640, { 0xBF,0xF3,0x84,0xD3,0x8A,0x05,0x1C,0x31 } };
-        const WCHAR *sys_w = sys_id.empty() ? nullptr : reinterpret_cast<const WCHAR *>(sys_id.c_str());
-        xmlDocPtr doc = xmlReadMemory(bytes.data(), (int)bytes.size(), "sax.xml", nullptr,
-                                      XML_PARSE_NONET | XML_PARSE_COMPACT | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
-        if (!doc) {
-            static const WCHAR kMsg[] = { 'X','M','L',' ','p','a','r','s','e',' ','e','r','r','o','r',0 };
-            if (eh && probe_com_vtable(eh->ptr, 6)) {
-                IUnknown *loc = nullptr;
-                tt_p2_web_create_sax_locator(1, 1, nullptr, sys_w, kIID_ISAXLocator, reinterpret_cast<void **>(&loc));
-                eh->ptr->fatalError(loc, kMsg, E_FAIL);
-                if (loc) loc->Release();
-            }
-            if (vb_eh) tt_p2_web_sax_report_vb_error(vb_eh->ptr, 1, 1, sys_w, kMsg, E_FAIL);
-            return E_FAIL;
-        }
-        if (prohibit_dtd && (doc->intSubset || doc->extSubset)) {
-            xmlFreeDoc(doc);
-            static const WCHAR kDtd[] = { 'D','T','D',' ','i','s',' ','p','r','o','h','i','b','i','t','e','d',0 };
-            if (eh && probe_com_vtable(eh->ptr, 6)) {
-                IUnknown *loc = nullptr;
-                tt_p2_web_create_sax_locator(1, 1, nullptr, sys_w, kIID_ISAXLocator, reinterpret_cast<void **>(&loc));
-                eh->ptr->fatalError(loc, kDtd, (HRESULT)0xC00CE50Bu);
-                if (loc) loc->Release();
-            }
-            if (vb_eh) tt_p2_web_sax_report_vb_error(vb_eh->ptr, 1, 1, sys_w, kDtd, (HRESULT)0xC00CE50Bu);
-            return (HRESULT)0xC00CE50Bu;
+        if (!atts_box) {
+            auto *na = new (std::nothrow) SAXAttributesObj(true);
+            if (!na) return E_OUTOFMEMORY;
+            ComBox<SAXAttributesObj> nb = adopt_com(na);
+            if (!nb) return E_OUTOFMEMORY;
+            pthread_mutex_lock(&mu_);
+            if (!reader_attrs_) reader_attrs_ = nb;
+            atts_box = reader_attrs_;
+            pthread_mutex_unlock(&mu_);
         }
 
+        const WCHAR *sys_w = sys_id.empty() ? nullptr : reinterpret_cast<const WCHAR *>(sys_id.c_str());
         HRESULT hr = S_OK;
+        bool ran_sax_stream = false;
+
         if (ch && probe_com_vtable(ch->ptr, 14)) {
-            IUnknown *loc = nullptr;
-            if (tt_p2_web_create_sax_locator(1, 1, nullptr, sys_w, kIID_ISAXLocator, reinterpret_cast<void **>(&loc)) >= 0 && loc) {
-                ch->ptr->putDocumentLocator(loc);
+            ran_sax_stream = true;
+            auto *loc = new (std::nothrow) LiveSAXLocatorObj(sys_id, is_v6, atts_box);
+            if (!loc) return E_OUTOFMEMORY;
+            loc->set_pos(0, 0);
+            static const WCHAR kCbErr[] = { 'C','a','l','l','b','a','c','k',' ','e','r','r','o','r',0 };
+            static const WCHAR kXmlErr[] = { 'X','M','L',' ','p','a','r','s','e',' ','e','r','r','o','r',0 };
+
+            HRESULT phr = ch->ptr->putDocumentLocator(loc);
+            if (FAILED(phr)) {
+                if (eh && probe_com_vtable(eh->ptr, 6)) eh->ptr->fatalError(loc, kCbErr, phr);
+                if (vb_eh) tt_p2_web_sax_report_vb_error(vb_eh->ptr, 0, 0, sys_w, kCbErr, phr);
+                loc->Release();
+                return phr;
             }
-            /* Keep loc alive for the full parse: SAX handlers store pLocator without AddRef. */
-            hr = ch->ptr->startDocument();
-            if (hr >= 0 && doc->children) hr = walk_node(doc->children, ch->ptr, use_ns, ns_pfx, 0);
-            if (hr >= 0) hr = ch->ptr->endDocument();
-            if (loc) loc->Release();
+            phr = ch->ptr->startDocument();
+            if (phr != S_OK) {
+                if (eh && probe_com_vtable(eh->ptr, 6)) eh->ptr->fatalError(loc, kCbErr, phr);
+                if (vb_eh) tt_p2_web_sax_report_vb_error(vb_eh->ptr, 0, 0, sys_w, kCbErr, phr);
+                loc->Release();
+                return phr;
+            }
+
+            SaxParseCtx ctx;
+            ctx.bytes = &bytes;
+            ctx.ch = ch->ptr;
+            ctx.eh = eh ? eh->ptr : nullptr;
+            ctx.lex = sax_lex ? static_cast<ISAXLexicalHandler_ *>(sax_lex->ptr) : nullptr;
+            ctx.loc = loc;
+            ctx.atts = atts_box->ptr;
+            ctx.ns_pfx = ns_pfx;
+            ctx.prohibit_dtd = prohibit_dtd;
+            ctx.normalize_lb = normalize_lb;
+            ctx.aborted = &aborted_;
+
+            xmlSAXHandler sax{};
+            sax.initialized = XML_SAX2_MAGIC;
+            sax.internalSubset = sax_cb_internal_subset;
+            sax.startElementNs = sax_cb_start_elem_ns;
+            sax.endElementNs = sax_cb_end_elem_ns;
+            sax.characters = sax_cb_characters;
+            sax.cdataBlock = sax_cb_cdata;
+            sax.processingInstruction = sax_cb_pi;
+            sax.comment = sax_cb_comment;
+
+            xmlParserCtxtPtr ctxt = xmlCreatePushParserCtxt(&sax, &ctx, nullptr, 0, "sax.xml");
+            if (!ctxt) { loc->Release(); return E_OUTOFMEMORY; }
+            ctx.ctxt = ctxt;
+            xmlCtxtUseOptions(ctxt, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+            int rc = xmlParseChunk(ctxt, bytes.data(), (int)bytes.size(), 1);
+            bool ok = (rc == 0 && ctxt->wellFormed && !ctx.err_reported);
+            if (!ctx.err_reported && !ok) {
+                int32_t el = ctxt->input ? ctxt->input->line : 1;
+                int32_t ec = ctxt->input ? ctxt->input->col : 1;
+                loc->set_pos(el, ec);
+                ctx.fail_parse(E_FAIL, kXmlErr);
+                if (vb_eh) tt_p2_web_sax_report_vb_error(vb_eh->ptr, el, ec, sys_w, kXmlErr, E_FAIL);
+            } else if (ctx.dtd_rejected && vb_eh) {
+                static const WCHAR kDtd[] = { 'D','T','D',' ','i','s',' ','p','r','o','h','i','b','i','t','e','d',0 };
+                tt_p2_web_sax_report_vb_error(vb_eh->ptr, 1, 1, sys_w, kDtd, (HRESULT)0xC00CE50Bu);
+            }
+            xmlFreeParserCtxt(ctxt);
+            hr = ctx.hr;
+            if (hr == S_OK && !ctx.err_reported) {
+                loc->set_pos(0, 0);
+                hr = ch->ptr->endDocument();
+                if (hr != S_OK && eh && probe_com_vtable(eh->ptr, 6))
+                    eh->ptr->fatalError(loc, kCbErr, hr);
+            }
+            loc->Release();
+            if (hr != S_OK) return hr;
         }
-        if (hr >= 0 && (vb_ch || sax_lex || vb_lex || sax_decl || vb_decl || dtd || vb_dtd)) {
-            hr = tt_p2_web_sax_dispatch_vb(
-                vb_ch ? vb_ch->ptr : nullptr,
-                sax_lex ? sax_lex->ptr : nullptr,
-                vb_lex ? vb_lex->ptr : nullptr,
-                sax_decl ? sax_decl->ptr : nullptr,
-                vb_decl ? vb_decl->ptr : nullptr,
-                dtd ? dtd->ptr : nullptr,
-                vb_dtd ? vb_dtd->ptr : nullptr,
-                doc, sys_w, use_ns, ns_pfx, &aborted_);
+
+        if (!ran_sax_stream || vb_ch || vb_lex || sax_decl || vb_decl || dtd || vb_dtd) {
+            static const GUID kIID_ISAXLocator = { 0x9B7E472A, 0x0DE4, 0x4640, { 0xBF,0xF3,0x84,0xD3,0x8A,0x05,0x1C,0x31 } };
+            xmlDocPtr doc = xmlReadMemory(bytes.data(), (int)bytes.size(), "sax.xml", nullptr,
+                                          XML_PARSE_NONET | XML_PARSE_COMPACT | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+            if (!doc) {
+                static const WCHAR kMsg[] = { 'X','M','L',' ','p','a','r','s','e',' ','e','r','r','o','r',0 };
+                if (eh && probe_com_vtable(eh->ptr, 6)) {
+                    IUnknown *loc = nullptr;
+                    tt_p2_web_create_sax_locator(1, 1, nullptr, sys_w, kIID_ISAXLocator, reinterpret_cast<void **>(&loc));
+                    eh->ptr->fatalError(loc, kMsg, E_FAIL);
+                    if (loc) loc->Release();
+                }
+                if (vb_eh) tt_p2_web_sax_report_vb_error(vb_eh->ptr, 1, 1, sys_w, kMsg, E_FAIL);
+                return E_FAIL;
+            }
+            if (prohibit_dtd && (doc->intSubset || doc->extSubset)) {
+                xmlFreeDoc(doc);
+                static const WCHAR kDtd[] = { 'D','T','D',' ','i','s',' ','p','r','o','h','i','b','i','t','e','d',0 };
+                if (eh && probe_com_vtable(eh->ptr, 6)) {
+                    IUnknown *loc = nullptr;
+                    tt_p2_web_create_sax_locator(1, 1, nullptr, sys_w, kIID_ISAXLocator, reinterpret_cast<void **>(&loc));
+                    eh->ptr->fatalError(loc, kDtd, (HRESULT)0xC00CE50Bu);
+                    if (loc) loc->Release();
+                }
+                if (vb_eh) tt_p2_web_sax_report_vb_error(vb_eh->ptr, 1, 1, sys_w, kDtd, (HRESULT)0xC00CE50Bu);
+                return (HRESULT)0xC00CE50Bu;
+            }
+            if (vb_ch || (!ran_sax_stream && sax_lex) || vb_lex || sax_decl || vb_decl || dtd || vb_dtd) {
+                hr = tt_p2_web_sax_dispatch_vb(
+                    vb_ch ? vb_ch->ptr : nullptr,
+                    (!ran_sax_stream && sax_lex) ? sax_lex->ptr : nullptr,
+                    vb_lex ? vb_lex->ptr : nullptr,
+                    sax_decl ? sax_decl->ptr : nullptr,
+                    vb_decl ? vb_decl->ptr : nullptr,
+                    dtd ? dtd->ptr : nullptr,
+                    vb_dtd ? vb_dtd->ptr : nullptr,
+                    doc, sys_w, use_ns, ns_pfx, &aborted_);
+            }
+            xmlFreeDoc(doc);
         }
-        xmlFreeDoc(doc);
         return hr;
     }
 
 public:
-    explicit SAXXMLReaderObj(bool default_prohibit_dtd = false) : feat_prohibit_dtd_(default_prohibit_dtd) {}
+    explicit SAXXMLReaderObj(bool default_prohibit_dtd = false)
+        : feat_prohibit_dtd_(default_prohibit_dtd), is_msxml6_(default_prohibit_dtd) {}
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         HRESULT hr = S_OK;
@@ -16867,6 +18036,8 @@ public:
         if (ascii_ieq_cstr(f, "http://xml.org/sax/features/namespaces")) *pValue = feat_namespaces_ ? VARIANT_TRUE : VARIANT_FALSE;
         else if (ascii_ieq_cstr(f, "http://xml.org/sax/features/namespace-prefixes")) *pValue = feat_ns_prefixes_ ? VARIANT_TRUE : VARIANT_FALSE;
         else if (ascii_ieq_cstr(f, "prohibit-dtd")) *pValue = feat_prohibit_dtd_ ? VARIANT_TRUE : VARIANT_FALSE;
+        else if (ascii_ieq_cstr(f, "normalize-line-breaks")) *pValue = feat_normalize_lb_ ? VARIANT_TRUE : VARIANT_FALSE;
+        else if (ascii_ieq_cstr(f, "exhaustive-errors")) *pValue = feat_exhaustive_errors_ ? VARIANT_TRUE : VARIANT_FALSE;
         else { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -16876,9 +18047,11 @@ public:
         std::u16string f;
         if (!safe_read_wstr(pFeature, &f, false)) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
-        if (ascii_ieq_cstr(f, "http://xml.org/sax/features/namespaces")) feat_namespaces_ = (vfValue != VARIANT_FALSE);
-        else if (ascii_ieq_cstr(f, "http://xml.org/sax/features/namespace-prefixes")) feat_ns_prefixes_ = (vfValue != VARIANT_FALSE);
-        else if (ascii_ieq_cstr(f, "prohibit-dtd")) feat_prohibit_dtd_ = (vfValue != VARIANT_FALSE);
+        if (ascii_ieq_cstr(f, "http://xml.org/sax/features/namespaces")) feat_namespaces_ = (vfValue == VARIANT_TRUE);
+        else if (ascii_ieq_cstr(f, "http://xml.org/sax/features/namespace-prefixes")) feat_ns_prefixes_ = (vfValue == VARIANT_TRUE);
+        else if (ascii_ieq_cstr(f, "prohibit-dtd")) feat_prohibit_dtd_ = (vfValue == VARIANT_TRUE);
+        else if (ascii_ieq_cstr(f, "normalize-line-breaks")) feat_normalize_lb_ = (vfValue == VARIANT_TRUE);
+        else if (ascii_ieq_cstr(f, "exhaustive-errors")) feat_exhaustive_errors_ = (vfValue == VARIANT_TRUE);
         else { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
         pthread_mutex_unlock(&mu_);
         return S_OK;
@@ -17168,7 +18341,7 @@ public:
         xmldecl_enc_ = std::move(de); has_xmldecl_enc_ = he;
         xmldecl_standalone_ = std::move(ds); has_xmldecl_standalone_ = hs;
         pthread_mutex_unlock(&mu_);
-        if (from_bstr && he && ea1 > ea0) bytes.erase(ea0, ea1 - ea0);
+        if (from_bstr && he && ea1 > ea0) bytes.replace(ea0, ea1 - ea0, ea1 - ea0, ' ');
         return parse_bytes(bytes);
     }
     HRESULT WINAPI parseURL(const WCHAR *url) override
