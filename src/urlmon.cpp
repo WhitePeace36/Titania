@@ -6218,6 +6218,10 @@ static WINAPI HRESULT tt_CoInternetParseUrl(const WCHAR *pwzUrl, DWORD ParseActi
     if (FAILED(hr) || !uri) return FAILED(hr) ? hr : E_FAIL_;
     hr = tt_CoInternetParseIUri(uri, ParseAction, dwFlags, pszResult, cchResult, pcchResult, 0);
     uri->Release();
+    if (hr == STRSAFE_E_INSUFFICIENT_BUFFER_) {
+        if (*pcchResult < UINT32_MAX) (*pcchResult)++;
+        return E_POINTER;
+    }
     return hr;
 }
 
