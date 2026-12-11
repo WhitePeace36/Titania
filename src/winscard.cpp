@@ -1745,7 +1745,7 @@ static LONG WINAPI tt_SCardGetReaderDeviceInstanceIdW(SCARDCONTEXT_ hContext, LP
 
 static LONG WINAPI tt_SCardAudit(SCARDCONTEXT_ hContext, DWORD dwEvent)
 {
-    if (!hContext || dwEvent == 0) return SCARD_E_INVALID_PARAMETER_;
+    if (!hContext || dwEvent > 1u) return SCARD_E_INVALID_PARAMETER_;
     pthread_mutex_lock(&g_scard_lock);
     ensure_db_locked();
     bool ok = context_valid_locked(hContext, false);
@@ -1821,10 +1821,6 @@ static LONG WINAPI tt_SCardListReadersWithDeviceInstanceIdW(SCARDCONTEXT_ hConte
     if (rc != SCARD_S_SUCCESS_) return rc;
     return write_multi_string_w(hContext, readers, mszReaders, pcchReaders);
 }
-
-static const SCARD_IO_REQUEST_ *WINAPI tt_SCardPciRaw(void) { return &g_rgSCardRawPci_data; }
-static const SCARD_IO_REQUEST_ *WINAPI tt_SCardPciT0(void)  { return &g_rgSCardT0Pci_data; }
-static const SCARD_IO_REQUEST_ *WINAPI tt_SCardPciT1(void)  { return &g_rgSCardT1Pci_data; }
 
 static LONG WINAPI tt_SCardGetStatusChangeA(SCARDCONTEXT_ hContext, DWORD dwTimeout,
                                             SCARD_READERSTATEA_ *rgReaderStates, DWORD cReaders)
@@ -2344,9 +2340,9 @@ TT_EXPORTS("winscard", winscard,
     TT_X(SCardGetReaderIconW),
     TT_X(SCardListReadersWithDeviceInstanceIdA),
     TT_X(SCardListReadersWithDeviceInstanceIdW),
-    TT_X(SCardPciRaw),
-    TT_X(SCardPciT0),
-    TT_X(SCardPciT1),
+    { "SCardPciRaw",     (void *)&g_rgSCardRawPci_data },
+    { "SCardPciT0",      (void *)&g_rgSCardT0Pci_data },
+    { "SCardPciT1",      (void *)&g_rgSCardT1Pci_data },
     { "g_rgSCardRawPci", (void *)&g_rgSCardRawPci_data },
     { "g_rgSCardT0Pci",  (void *)&g_rgSCardT0Pci_data },
     { "g_rgSCardT1Pci",  (void *)&g_rgSCardT1Pci_data }

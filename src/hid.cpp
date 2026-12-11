@@ -834,6 +834,8 @@ static WINAPI NTSTATUS tt_HidP_GetButtonArray(int type, USAGE page, USHORT coll,
     USHORT limit = 1;
     USHORT got = 0;
     NTSTATUS st = enum_caps(pd, type, len, f, &limit, [&](const ValueCaps *c) {
+        if ((c->flags & CAPS_RANGE) || c->report_count <= 1 || caps_array(c))
+            return (NTSTATUS)0xC0110021u; /* HIDP_STATUS_NOT_BUTTON_ARRAY */
         uint32_t bit0 = c->start_byte * 8u + c->start_bit;
         for (uint32_t i = 0; i < c->report_count; i++) {
             if (get_bits((const uint8_t *)report, len, bit0 + i * c->bit_size, c->bit_size)) {
@@ -844,7 +846,7 @@ static WINAPI NTSTATUS tt_HidP_GetButtonArray(int type, USAGE page, USHORT coll,
                 got++;
             }
         }
-        return HIDP_SUCCESS;
+        return HIDP_NULL;
     });
     *data_len = got;
     if (st != HIDP_SUCCESS) return st;
@@ -861,13 +863,18 @@ static WINAPI NTSTATUS tt_HidP_SetButtonArray(int type, USAGE page, USHORT coll,
     Filter f; f.buttons = true; f.usage_page = page; f.collection = coll; f.usage = usage; f.report_id = (UCHAR)report[0];
     USHORT limit = 1;
     return enum_caps(pd, type, len, f, &limit, [&](const ValueCaps *c) {
+        if ((c->flags & CAPS_RANGE) || c->report_count <= 1 || caps_array(c))
+            return (NTSTATUS)0xC0110021u; /* HIDP_STATUS_NOT_BUTTON_ARRAY */
+        for (USHORT k = 0; k < data_len; k++) {
+            if (data[k].ArrayIndex >= c->report_count)
+                return (NTSTATUS)0xC011000Eu; /* HIDP_STATUS_DATA_INDEX_OUT_OF_RANGE */
+        }
         uint32_t bit0 = c->start_byte * 8u + c->start_bit;
         for (USHORT k = 0; k < data_len; k++) {
-            if (data[k].ArrayIndex >= c->report_count) return (NTSTATUS)0xC000000D;
             put_bits((uint8_t *)report, len, bit0 + (uint32_t)data[k].ArrayIndex * c->bit_size,
                      c->bit_size, data[k].On ? 1u : 0u);
         }
-        return HIDP_SUCCESS;
+        return HIDP_NULL;
     });
 }
 

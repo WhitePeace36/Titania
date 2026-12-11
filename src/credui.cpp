@@ -802,17 +802,19 @@ static WINAPI ULONG tt_SspiPromptForCredentialsW(const WCHAR *pszTargetName, voi
 static WINAPI BOOL tt_CredPackAuthenticationBufferA(DWORD dwFlags, const char *pszUserName, const char *pszPassword,
                                                     BYTE *pPackedCredentials, DWORD *pcbPackedCredentials)
 {
-    if (!pszUserName || !pszPassword) {
+    if (!pszUserName) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     std::u16string u, p;
-    if (!read_guest_astr_u16(pszUserName, u, 1024) || !read_guest_astr_u16(pszPassword, p, 1024)) {
+    if (!read_guest_astr_u16(pszUserName, u, 1024) ||
+        (pszPassword && !read_guest_astr_u16(pszPassword, p, 1024))) {
         if (!p.empty()) explicit_bzero(&p[0], p.size() * sizeof(char16_t));
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    BOOL r = tt_CredPackAuthenticationBufferW(dwFlags, (WCHAR *)u.c_str(), (WCHAR *)p.c_str(),
+    BOOL r = tt_CredPackAuthenticationBufferW(dwFlags, (WCHAR *)u.c_str(),
+                                              pszPassword ? (WCHAR *)p.c_str() : nullptr,
                                               pPackedCredentials, pcbPackedCredentials);
     if (!p.empty()) explicit_bzero(&p[0], p.size() * sizeof(char16_t));
     return r;
@@ -838,8 +840,8 @@ static WINAPI BOOL tt_CredUnPackAuthenticationBufferA(DWORD dwFlags, void *pAuth
     DWORD need_u = 0, need_d = 0, need_p = 0;
     tt_CredUnPackAuthenticationBufferW(dwFlags, pAuthBuffer, cbAuthBuffer,
                                        nullptr, &need_u,
-                                       pcchMaxDomainName ? nullptr : nullptr, pcchMaxDomainName ? &need_d : nullptr,
-                                       pcchMaxPassword ? nullptr : nullptr, pcchMaxPassword ? &need_p : nullptr);
+                                       nullptr, pcchMaxDomainName ? &need_d : nullptr,
+                                       nullptr, pcchMaxPassword ? &need_p : nullptr);
     if (tt_get_last_error() != ERROR_INSUFFICIENT_BUFFER) return FALSE;
     std::vector<WCHAR> wu(need_u ? need_u : 1, 0);
     std::vector<WCHAR> wd(need_d ? need_d : 1, 0);
@@ -853,19 +855,31 @@ static WINAPI BOOL tt_CredUnPackAuthenticationBufferA(DWORD dwFlags, void *pAuth
         if (!wp.empty()) explicit_bzero(wp.data(), wp.size() * sizeof(WCHAR));
         return FALSE;
     }
-    auto to_ansi = [](const WCHAR *ws, DWORD len) {
-        std::string s;
-        for (DWORD i = 0; i < len && ws[i]; i++) s.push_back(ws[i] < 0x80 ? (char)ws[i] : '?');
-        return s;
+    auto conv_acp = [](const WCHAR *ws, DWORD cch, std::vector<char> &out) -> bool {
+        size_t wlen = 0;
+        while (wlen < cch && ws[wlen]) wlen++;
+        if (wlen == 0) { out.assign(1, '\0'); return true; }
+        int need = tt_utf16_to_acp(ws, (int)wlen, nullptr, 0);
+        if (need < 0) return false;
+        out.resize((size_t)need + 1);
+        if (need > 0) tt_utf16_to_acp(ws, (int)wlen, out.data(), need);
+        out[(size_t)need] = '\0';
+        return true;
     };
-    std::string su = to_ansi(wu.data(), cu);
-    std::string sd = pcchMaxDomainName ? to_ansi(wd.data(), cd) : std::string();
-    std::string sp = pcchMaxPassword ? to_ansi(wp.data(), cp) : std::string();
+    std::vector<char> vu, vd, vp;
+    bool conv_ok = conv_acp(wu.data(), cu, vu) &&
+                   (!pcchMaxDomainName || conv_acp(wd.data(), cd, vd)) &&
+                   (!pcchMaxPassword || conv_acp(wp.data(), cp, vp));
     if (!wp.empty()) explicit_bzero(wp.data(), wp.size() * sizeof(WCHAR));
+    if (!conv_ok) {
+        if (!vp.empty()) explicit_bzero(vp.data(), vp.size());
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
 
-    DWORD ru = (DWORD)(su.size() + 1);
-    DWORD rd = (DWORD)(sd.size() + 1);
-    DWORD rp = (DWORD)(sp.size() + 1);
+    DWORD ru = (DWORD)vu.size();
+    DWORD rd = pcchMaxDomainName ? (DWORD)vd.size() : 0;
+    DWORD rp = pcchMaxPassword ? (DWORD)vp.size() : 0;
     bool small = (!pszUserName || *pcchMaxUserName < ru);
     if (pcchMaxDomainName && (!pszDomainName || *pcchMaxDomainName < rd)) small = true;
     if (pcchMaxPassword && (!pszPassword || *pcchMaxPassword < rp)) small = true;
@@ -873,22 +887,22 @@ static WINAPI BOOL tt_CredUnPackAuthenticationBufferA(DWORD dwFlags, void *pAuth
         *pcchMaxUserName = ru;
         if (pcchMaxDomainName) *pcchMaxDomainName = rd;
         if (pcchMaxPassword) *pcchMaxPassword = rp;
-        if (!sp.empty()) explicit_bzero(&sp[0], sp.size());
+        if (!vp.empty()) explicit_bzero(vp.data(), vp.size());
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
     if (!tt_mem_writable(pszUserName, ru) ||
         (pcchMaxDomainName && !tt_mem_writable(pszDomainName, rd)) ||
         (pcchMaxPassword && !tt_mem_writable(pszPassword, rp))) {
-        if (!sp.empty()) explicit_bzero(&sp[0], sp.size());
+        if (!vp.empty()) explicit_bzero(vp.data(), vp.size());
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    memcpy(pszUserName, su.c_str(), ru);
+    memcpy(pszUserName, vu.data(), ru);
     *pcchMaxUserName = ru;
-    if (pcchMaxDomainName) { memcpy(pszDomainName, sd.c_str(), rd); *pcchMaxDomainName = rd; }
-    if (pcchMaxPassword) { memcpy(pszPassword, sp.c_str(), rp); *pcchMaxPassword = rp; }
-    if (!sp.empty()) explicit_bzero(&sp[0], sp.size());
+    if (pcchMaxDomainName) { memcpy(pszDomainName, vd.data(), rd); *pcchMaxDomainName = rd; }
+    if (pcchMaxPassword) { memcpy(pszPassword, vp.data(), rp); *pcchMaxPassword = rp; }
+    if (!vp.empty()) explicit_bzero(vp.data(), vp.size());
     return TRUE;
 }
 
@@ -946,11 +960,16 @@ static WINAPI ULONG tt_SspiPromptForCredentialsA(const char *pszTargetName, void
 }
 
 static WINAPI ULONG tt_SspiGetCredUIContext(HANDLE ContextHandle, const void *CredType, void *Luid,
-                                            void *CredUIContextHandles, void *Flags)
+                                            void **CredUIContextHandles, HANDLE *TokenHandle)
 {
-    (void)ContextHandle; (void)Luid; (void)Flags;
-    if (!CredType || !tt_mem_readable(CredType, 16)) return 0x80090305u; /* SEC_E_SECPKG_NOT_FOUND / INVALID */
-    if (!CredUIContextHandles || !tt_mem_writable(CredUIContextHandles, sizeof(void *))) return 0x80090302u;
+    (void)ContextHandle; (void)Luid;
+    if (CredUIContextHandles && tt_mem_writable(CredUIContextHandles, sizeof(*CredUIContextHandles)))
+        *CredUIContextHandles = nullptr;
+    if (TokenHandle && tt_mem_writable(TokenHandle, sizeof(*TokenHandle)))
+        *TokenHandle = nullptr;
+    if (!CredType || !tt_mem_readable(CredType, 16)) return 0x80090305u; /* SEC_E_SECPKG_NOT_FOUND */
+    if (!CredUIContextHandles || !tt_mem_writable(CredUIContextHandles, sizeof(*CredUIContextHandles)))
+        return 0x80090302u;
     return 0x80090302u; /* SEC_E_UNSUPPORTED_FUNCTION */
 }
 

@@ -554,7 +554,7 @@ static WINAPI HANDLE tt_AvCreateTaskIndex(LPCWSTR name, DWORD *index, DWORD *pri
     (void)flags;
     if (!name) { tt_set_last_error(ERR_INVALID_TASK_NAME); return nullptr; }
     size_t n = 0;
-    if (!tt_safe_wcsnlen(name, 260, &n) || n == 0) { tt_set_last_error(ERR_INVALID_TASK_NAME); return nullptr; }
+    if (!tt_safe_cwcsnlen(name, 260, &n) || n == 0 || n >= 260) { tt_set_last_error(ERR_INVALID_TASK_NAME); return nullptr; }
     if (!index || !tt_mem_writable(index, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (priority && !tt_mem_writable(priority, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     Task t;

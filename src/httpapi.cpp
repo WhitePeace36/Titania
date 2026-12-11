@@ -2752,7 +2752,7 @@ static WINAPI ULONG tt_HttpTerminate(ULONG flags, void *reserved)
 
 /* ---- Service configuration store ---- */
 
-static WINAPI ULONG tt_HttpSetServiceConfiguration(HANDLE h, ULONG id, void *info, ULONG len, void *ov)
+static ULONG set_or_update_service_config(HANDLE h, ULONG id, void *info, ULONG len, void *ov, bool update)
 {
     if (h || ov) return ERR_INVALID_PARAMETER;
     if (id != HttpServiceConfigUrlAclInfo) return ERR_NOT_SUPPORTED;
@@ -2766,17 +2766,24 @@ static WINAPI ULONG tt_HttpSetServiceConfiguration(HANDLE h, ULONG id, void *inf
     size_t slen = tt_wcslen(s.sddl) + 1;
     if (slen > UINT32_MAX / 2) return ERR_INVALID_PARAMETER;
     HKEY k = nullptr;
-    LONG err = acl_key(true, KEY_QUERY_VALUE_ | KEY_SET_VALUE_, &k);
-    if (err) return (ULONG)err;
+    LONG err = acl_key(!update, KEY_QUERY_VALUE_ | KEY_SET_VALUE_, &k);
+    if (err) return (update && (err == ERR_FILE_NOT_FOUND || err == ERR_PATH_NOT_FOUND)) ? ERR_FILE_NOT_FOUND : (ULONG)err;
     std::vector<WCHAR> have;
+    bool exists = acl_get(k, s.url, have);
     ULONG r = NO_ERROR;
-    if (acl_get(k, s.url, have)) r = ERR_ALREADY_EXISTS;
+    if (!update && exists) r = ERR_ALREADY_EXISTS;
+    else if (update && !exists) r = ERR_FILE_NOT_FOUND;
     else {
         LONG se = adv<setv_t>("RegSetValueExW")(k, s.url, 0, 1, (const BYTE *)s.sddl, (DWORD)(slen * 2));
         if (se) r = (ULONG)se;
     }
     adv<close_t>("RegCloseKey")(k);
     return r;
+}
+
+static WINAPI ULONG tt_HttpSetServiceConfiguration(HANDLE h, ULONG id, void *info, ULONG len, void *ov)
+{
+    return set_or_update_service_config(h, id, info, len, ov, false);
 }
 
 static WINAPI ULONG tt_HttpDeleteServiceConfiguration(HANDLE h, ULONG id, void *info, ULONG len, void *ov)
@@ -4596,7 +4603,7 @@ static WINAPI ULONG tt_HttpDeclarePush(HANDLE queue, uint64_t req_id, ULONG verb
     if (!path || !tt_safe_wcsnlen(path, 32768, &plen) || plen == 0) return ERR_INVALID_PARAMETER;
     if (query) {
         size_t qlen = 0;
-        if (!tt_safe_strnlen(query, 32768, 1, &qlen)) return ERR_INVALID_PARAMETER;
+        if (!tt_safe_cstrnlen(query, 32768, &qlen)) return ERR_INVALID_PARAMETER;
     }
     return ERR_NOT_SUPPORTED;
 }
@@ -4704,7 +4711,7 @@ static WINAPI ULONG tt_HttpSetRequestProperty(HANDLE queue, uint64_t id, ULONG p
 static WINAPI ULONG tt_HttpUpdateServiceConfiguration(HANDLE handle, ULONG config_id, void *config_info,
                                                       ULONG config_len, void *ov)
 {
-    return tt_HttpSetServiceConfiguration(handle, config_id, config_info, config_len, ov);
+    return set_or_update_service_config(handle, config_id, config_info, config_len, ov, true);
 }
 
 TT_EXPORTS("httpapi", httpapi,
