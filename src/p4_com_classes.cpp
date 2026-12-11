@@ -12309,15 +12309,18 @@ public:
                     HRESULT hr = stream_->ptr->Write(out_pcm.data(), (ULONG)(out_pcm.size() * sizeof(int16_t)), &w);
                     if (hr < 0) { if (written) *written = 0; return hr; }
                 }
-                if (written) *written = cb;
-                return S_OK;
-            }
-            ULONG w = 0;
-            HRESULT hr = stream_->ptr->Write(buf, cb, &w);
-            if (hr < 0) { if (written) *written = w; return hr; }
-            if (!pace_audio_) {
-                if (written) *written = w;
-                return hr;
+                if (!pace_audio_) {
+                    if (written) *written = cb;
+                    return S_OK;
+                }
+            } else {
+                ULONG w = 0;
+                HRESULT hr = stream_->ptr->Write(buf, cb, &w);
+                if (hr < 0) { if (written) *written = w; return hr; }
+                if (!pace_audio_) {
+                    if (written) *written = w;
+                    return hr;
+                }
             }
         }
         if (pace_audio_ && cb > 0 && in_bps_ > 0) {
