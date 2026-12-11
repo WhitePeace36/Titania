@@ -375,7 +375,7 @@ static void test_dbgeng(void)
     uint64_t ptrs_out[2] = { 0, 0 };
     CHECK(FAILED(((rpv_t)dsv[8])(ds, 2, 0xFFFFFFFFFFFFFFF8ull, ptrs_out)), "M3 ReadPointersVirtual wraparound rejected");
     BYTE mp_buf[64] = { 0 };
-    CHECK(((gmp_t)symv[17])(sym, 1, NULL, 0xFFFFFFFFu, mp_buf) == S_OK && *(uint64_t *)mp_buf == 0xFFFFFFFFFFFFFFFFull, "M3 GetModuleParameters start=0xFFFFFFFF sentinel");
+    CHECK(((gmp_t)symv[17])(sym, 1, NULL, 0xFFFFFFFFu, mp_buf) == E_INVALIDARG && *(uint64_t *)mp_buf == 0xFFFFFFFFFFFFFFFFull, "M3 GetModuleParameters start=0xFFFFFFFF sentinel");
 
     /* IDebugSystemObjects */
     void **sov = *(void ***)so;

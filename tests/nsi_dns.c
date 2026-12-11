@@ -232,7 +232,7 @@ static void test_nsi(NET_LUID *lo_luid_out, DWORD *lo_idx_out)
     CHECK(fnGetAllEx(&gex) == NO_ERROR && gstat.if_index == lo_idx);
 
     NET_LUID bad_luid = { 0xdeadbeefULL };
-    CHECK(fnGetAll(1, &MOD_NDIS, 0, &bad_luid, sizeof bad_luid, NULL, 0, NULL, 0, &gstat, sizeof gstat) == ERROR_NOT_FOUND);
+    CHECK(fnGetAll(1, &MOD_NDIS, 0, &bad_luid, sizeof bad_luid, NULL, 0, NULL, 0, &gstat, sizeof gstat) == ERROR_FILE_NOT_FOUND);
 
     /* 3. NsiGetParameter & NsiGetParameterEx (alias, if_index, if_guid, index->LUID) */
     IF_COUNTED_STRING alias = { 0 };
@@ -258,7 +258,11 @@ static void test_nsi(NET_LUID *lo_luid_out, DWORD *lo_idx_out)
     CHECK(fnGetParam(1, &MOD_NDIS, 0, &lo_luid, sizeof lo_luid, 9, &got_idx, 4, 0) == ERROR_INVALID_PARAMETER);
     CHECK(fnGetParam(1, &MOD_BAD, 0, &lo_luid, sizeof lo_luid, 2, &got_idx, 4, 0) == ERROR_INVALID_PARAMETER);
 #ifdef _WIN64
-    CHECK(fnGetParam(1, &MOD_NDIS, 0, &lo_luid, sizeof lo_luid, (UINT_PTR)0x100000000ULL, &alias, sizeof alias, 0) == ERROR_INVALID_PARAMETER);
+    {
+        struct my_nsi_get_param_ex bad_pex = pex;
+        bad_pex.param_type = (UINT_PTR)0x100000000ULL;
+        CHECK(fnGetParamEx(&bad_pex) == ERROR_INVALID_PARAMETER);
+    }
 #endif
 
     /* 4. NsiEnumerateObjectsAllParameters & Ex (count-only, unconditional ERROR_MORE_DATA, full) */

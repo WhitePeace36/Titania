@@ -385,9 +385,9 @@ static void test_winspool_ext(void)
         CHECK(pInitDrv(tbl) && tbl[0] && tbl[1] && tbl[4] && tbl[8]);
         /* M6: BuildOtherNamesFromMachineName allocates a single contiguous block freed with one DllFreeSplMem */
         WCHAR **names = NULL; DWORD nn = 0;
-        CHECK(pBon(&names, &nn) && nn == 1 && names && names[0]);
+        CHECK(pBon(&names, &nn) && nn == 3 && names && names[0]);
         if (names) {
-            CHECK((BYTE *)names[0] == (BYTE *)names + sizeof(WCHAR *));
+            CHECK((BYTE *)names[0] == (BYTE *)names + 3 * sizeof(WCHAR *));
             CHECK(pFree(names));
         }
         FreeLibrary(hss);

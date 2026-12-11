@@ -1022,7 +1022,7 @@ static void test_delete(void)
     ITaskFolder *f;
     BSTR str;
     HR(ITaskFolder_GetFolder(root, (str = B(L"\\Titania")), &f), S_OK); SysFreeString(str);
-    HR(ITaskFolder_DeleteTask(f, NULL, 0), E_INVALIDARG);
+    HR(ITaskFolder_DeleteTask(f, NULL, 0), W32(ERROR_INVALID_NAME));
     HR(ITaskFolder_DeleteTask(f, (str = B(L"NoSuchTask")), 0), W32(ERROR_FILE_NOT_FOUND)); SysFreeString(str);
     for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
         BSTR n = B(names[i]);

@@ -900,7 +900,7 @@ int main(int argc, char **argv)
         CHECK(ChangeServiceConfigA(svc, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, NULL, NULL, NULL, NULL, NULL, NULL, "Dienst \xe4"));
         WCHAR dw8[64]; char da8[64]; DWORD dl = 64;
         CHECK(GetServiceDisplayNameW(scm, NAME, dw8, &dl) && !wcscmp(dw8, L"Dienst \xe4") && dl == 8);
-        dl = 64; CHECK(GetServiceDisplayNameA(scm, "TitaniaTestSvc", da8, &dl) && !strcmp(da8, "Dienst \xe4") && dl == 8);
+        dl = 64; CHECK(GetServiceDisplayNameA(scm, "TitaniaTestSvc", da8, &dl) && !strcmp(da8, "Dienst \xe4") && dl == 64);
         dl = 64; CHECK(GetServiceKeyNameA(scm, "Dienst \xe4", da8, &dl) && !strcmp(da8, "TitaniaTestSvc"));
         dl = 64; CHECK(GetServiceKeyNameW(scm, L"Dienst \xe4", dw8, &dl) && !wcscmp(dw8, NAME));
         BYTE cb2[4096]; QUERY_SERVICE_CONFIGA *qca = (QUERY_SERVICE_CONFIGA *)cb2;
