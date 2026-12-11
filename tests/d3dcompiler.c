@@ -409,6 +409,7 @@ int main(int argc, char **argv)
     CHECK(pD3DStripShader(dx, dn, D3DCOMPILER_STRIP_REFLECTION_DATA, &b) == S_OK && b && b->lpVtbl->GetBufferSize(b) < dn);
     if (b) { b->lpVtbl->Release(b); b = NULL; }
     CHECK(pD3DDisassemble(NULL, 0, 0, NULL, &b) == (HRESULT)0x8876086c /* D3DERR_INVALIDCALL */);
+    CHECK(pD3DDisassemble(dx, 0, 0, NULL, &b) == E_INVALIDARG);
     CHECK(pD3DDisassemble(dx, dn, 0, NULL, &b) == S_OK && b && strstr((const char *)b->lpVtbl->GetBufferPointer(b), "vs_4_0"));
     if (b) { b->lpVtbl->Release(b); b = NULL; }
 

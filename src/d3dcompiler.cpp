@@ -672,7 +672,8 @@ HRESULT disassemble_dxbc_impl(const void *data, SIZE_T size, UINT flags, const c
 {
     if (!out) return E_INVALIDARG_;
     *out = nullptr;
-    if (!data || !size) return D3DERR_INVALIDCALL_;
+    if (!data) return D3DERR_INVALIDCALL_;
+    if (!size) return E_INVALIDARG_;
     if (!load() || !vk.disassemble) return MOD_NOT_FOUND;
     return vk.disassemble(data, size, flags, comments, out);
 }
@@ -1007,11 +1008,7 @@ static WINAPI HRESULT tt_D3DStripShader(const void *d, SIZE_T n, UINT flags, ID3
 }
 static WINAPI HRESULT tt_D3DDisassemble(const void *d, SIZE_T n, UINT flags, const char *comments, ID3DBlob_ **out)
 {
-    if (!out) return E_INVALIDARG_;
-    *out = nullptr;
-    if (!d || !n) return D3DERR_INVALIDCALL_;
-    if (!load() || !vk.disassemble) return MOD_NOT_FOUND;
-    return vk.disassemble(d, n, flags, comments, out);
+    return disassemble_dxbc_impl(d, n, flags, comments, out);
 }
 static WINAPI HRESULT tt_D3DReadFileToBlob(const WCHAR *file, ID3DBlob_ **out)
 {
