@@ -2104,13 +2104,18 @@ public:
     {
         if (dwFlags != 0) return DPNERR_INVALIDFLAGS_;
         auto &st = dp8_tp_state();
-        DWORD old_n = 0;
+        std::vector<std::pair<DWORD, DWORD>> to_destroy;
         void *uctx = nullptr;
         HRESULT (WINAPI *h)(void *, DWORD, void *) = nullptr;
         {
             ScopedLock lk(&st.mu);
             if (!st.initialized) return DPNERR_UNINITIALIZED_;
-            old_n = st.default_threads;
+            auto it0 = st.proc_threads.find(0u);
+            DWORD p0 = (it0 != st.proc_threads.end()) ? it0->second : st.default_threads;
+            if (p0 > 0) to_destroy.push_back({ 0u, p0 });
+            for (const auto &kv : st.proc_threads) {
+                if (kv.first != 0u && kv.second > 0) to_destroy.push_back({ kv.first, kv.second });
+            }
             uctx = st.user_ctx;
             h = st.handler;
             st.initialized = false;
@@ -2120,9 +2125,11 @@ public:
             st.proc_threads.clear();
         }
         if (h) {
-            for (DWORD i = 0; i < old_n; i++) {
-                DPNMSG_DESTROY_THREAD_ msg = { sizeof(msg), 0, uctx };
-                h(uctx, 0xFFFF0018u /* DPN_MSGID_DESTROY_THREAD */, &msg);
+            for (const auto &kv : to_destroy) {
+                for (DWORD i = 0; i < kv.second; i++) {
+                    DPNMSG_DESTROY_THREAD_ msg = { sizeof(msg), kv.first, uctx };
+                    h(uctx, 0xFFFF0018u /* DPN_MSGID_DESTROY_THREAD */, &msg);
+                }
             }
         }
         return DPN_OK_;
@@ -2147,35 +2154,43 @@ public:
         if (dwFlags != 0) return DPNERR_INVALIDFLAGS_;
         if (dwNumThreads > kMaxThreadsPerProc) return DPNERR_INVALIDPARAM_;
         auto &st = dp8_tp_state();
-        DWORD old_n = 0;
+        struct Delta { DWORD proc_id; DWORD old_n; DWORD new_n; };
+        std::vector<Delta> deltas;
         void *uctx = nullptr;
         HRESULT (WINAPI *h)(void *, DWORD, void *) = nullptr;
         {
             ScopedLock lk(&st.mu);
             if (!st.initialized) return DPNERR_UNINITIALIZED_;
             if (dwProcessorNum == kAllProcs) {
-                old_n = st.default_threads;
+                auto it0 = st.proc_threads.find(0u);
+                DWORD p0 = (it0 != st.proc_threads.end()) ? it0->second : st.default_threads;
+                deltas.push_back({ 0u, p0, dwNumThreads });
+                for (const auto &kv : st.proc_threads) {
+                    if (kv.first != 0u) deltas.push_back({ kv.first, kv.second, dwNumThreads });
+                }
                 st.default_threads = dwNumThreads;
                 st.proc_threads.clear();
             } else {
                 auto it = st.proc_threads.find(dwProcessorNum);
-                old_n = (it != st.proc_threads.end()) ? it->second : st.default_threads;
+                DWORD old_n = (it != st.proc_threads.end()) ? it->second : st.default_threads;
                 st.proc_threads[dwProcessorNum] = dwNumThreads;
+                deltas.push_back({ dwProcessorNum, old_n, dwNumThreads });
             }
             uctx = st.user_ctx;
             h = st.handler;
         }
         if (h) {
-            DWORD proc_id = (dwProcessorNum == kAllProcs) ? 0u : dwProcessorNum;
-            if (dwNumThreads > old_n) {
-                for (DWORD i = old_n; i < dwNumThreads; i++) {
-                    DPNMSG_CREATE_THREAD_ msg = { sizeof(msg), 0, proc_id, uctx };
-                    h(uctx, 0xFFFF0017u /* DPN_MSGID_CREATE_THREAD */, &msg);
-                }
-            } else if (dwNumThreads < old_n) {
-                for (DWORD i = dwNumThreads; i < old_n; i++) {
-                    DPNMSG_DESTROY_THREAD_ msg = { sizeof(msg), proc_id, uctx };
-                    h(uctx, 0xFFFF0018u /* DPN_MSGID_DESTROY_THREAD */, &msg);
+            for (const auto &d : deltas) {
+                if (d.new_n > d.old_n) {
+                    for (DWORD i = d.old_n; i < d.new_n; i++) {
+                        DPNMSG_CREATE_THREAD_ msg = { sizeof(msg), 0, d.proc_id, uctx };
+                        h(uctx, 0xFFFF0017u /* DPN_MSGID_CREATE_THREAD */, &msg);
+                    }
+                } else if (d.new_n < d.old_n) {
+                    for (DWORD i = d.new_n; i < d.old_n; i++) {
+                        DPNMSG_DESTROY_THREAD_ msg = { sizeof(msg), d.proc_id, uctx };
+                        h(uctx, 0xFFFF0018u /* DPN_MSGID_DESTROY_THREAD */, &msg);
+                    }
                 }
             }
         }

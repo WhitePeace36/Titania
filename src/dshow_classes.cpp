@@ -1801,6 +1801,57 @@ static void reg_write_prop_hkcr(const std::u16string &subkey, const PropEntry &e
     fn_close(hk);
 }
 
+static bool reg_read_prop_hkcr(const std::u16string &subkey, const std::u16string &val_name, PropEntry *out)
+{
+    if (!out) return false;
+    typedef LONG (WINAPI *open_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
+    typedef LONG (WINAPI *query_t)(HANDLE, const WCHAR *, DWORD *, DWORD *, BYTE *, DWORD *);
+    typedef LONG (WINAPI *close_t)(HANDLE);
+    auto fn_open = (open_t)tt_builtin_lookup("advapi32", "RegOpenKeyExW");
+    auto fn_query = (query_t)tt_builtin_lookup("advapi32", "RegQueryValueExW");
+    auto fn_close = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
+    if (!fn_open || !fn_query || !fn_close) return false;
+    HANDLE hk = nullptr;
+    if (fn_open((HANDLE)(uintptr_t)0x80000000u /* HKEY_CLASSES_ROOT */,
+                (const WCHAR *)subkey.c_str(), 0, 0x20019u /* KEY_READ */, &hk) != 0)
+        return false;
+    DWORD type = 0, cb = 0;
+    LONG rc = fn_query(hk, (const WCHAR *)val_name.c_str(), nullptr, &type, nullptr, &cb);
+    if (rc != 0 || cb > 65536u) { fn_close(hk); return false; }
+    std::vector<BYTE> raw(cb ? cb : 2u, 0);
+    if (cb > 0 && fn_query(hk, (const WCHAR *)val_name.c_str(), nullptr, &type, raw.data(), &cb) != 0) {
+        fn_close(hk);
+        return false;
+    }
+    fn_close(hk);
+    out->key = val_name;
+    if (type == 1 /* REG_SZ */ || type == 2 /* REG_EXPAND_SZ */) {
+        out->vt = VT_BSTR;
+        size_t n = cb / sizeof(char16_t);
+        out->sval.clear();
+        for (size_t i = 0; i < n; ++i) {
+            char16_t ch = 0;
+            memcpy(&ch, raw.data() + i * sizeof(char16_t), sizeof(char16_t));
+            if (!ch) break;
+            out->sval.push_back(ch);
+        }
+        return true;
+    }
+    if (type == 4 /* REG_DWORD */ && cb >= sizeof(DWORD)) {
+        DWORD v = 0;
+        memcpy(&v, raw.data(), sizeof(v));
+        out->vt = VT_I4;
+        out->lval = (LONG)v;
+        return true;
+    }
+    if (type == 3 /* REG_BINARY */) {
+        out->vt = (VARTYPE)(VT_ARRAY | VT_UI1);
+        out->bval.assign(raw.begin(), raw.begin() + cb);
+        return true;
+    }
+    return false;
+}
+
 class DeviceMonikerImpl;
 
 class MemPropertyBag final : public IPropertyBag_ {
@@ -2375,35 +2426,46 @@ HRESULT WINAPI MemPropertyBag::Read(const WCHAR *name, VARIANT *var, tt::IUnknow
         }
     }
 
+    auto emit_entry = [&](const PropEntry &hit) -> HRESULT {
+        if (hit.vt == (VT_ARRAY | VT_UI1)) {
+            if (want_vt != VT_EMPTY && want_vt != (VT_ARRAY | VT_UI1)) return E_INVALIDARG;
+            SAFEARRAY *psa = make_byte_safearray(hit.bval);
+            if (!psa) return E_OUTOFMEMORY;
+            memset(var, 0, sizeof(VARIANT));
+            var->vt = VT_ARRAY | VT_UI1;
+            var->parray = psa;
+            return S_OK;
+        }
+        if (want_vt == VT_EMPTY || want_vt == hit.vt) {
+            memset(var, 0, sizeof(VARIANT));
+            var->vt = hit.vt;
+            if (hit.vt == VT_BSTR) {
+                var->bstrVal = alloc_bstr_u16(hit.sval);
+                if (!var->bstrVal) return E_OUTOFMEMORY;
+            } else if (hit.vt == VT_I4) {
+                var->lVal = hit.lval;
+            }
+            return S_OK;
+        }
+        return E_INVALIDARG;
+    };
+
     pthread_mutex_lock(&lock_);
     for (const auto &p : props_) {
         if (u16_ieq(p.key, k.c_str())) {
             PropEntry hit = p;
             pthread_mutex_unlock(&lock_);
-            if (hit.vt == (VT_ARRAY | VT_UI1)) {
-                if (want_vt != VT_EMPTY && want_vt != (VT_ARRAY | VT_UI1)) return E_INVALIDARG;
-                SAFEARRAY *psa = make_byte_safearray(hit.bval);
-                if (!psa) return E_OUTOFMEMORY;
-                memset(var, 0, sizeof(VARIANT));
-                var->vt = VT_ARRAY | VT_UI1;
-                var->parray = psa;
-                return S_OK;
-            }
-            if (want_vt == VT_EMPTY || want_vt == hit.vt) {
-                memset(var, 0, sizeof(VARIANT));
-                var->vt = hit.vt;
-                if (hit.vt == VT_BSTR) {
-                    var->bstrVal = alloc_bstr_u16(hit.sval);
-                    if (!var->bstrVal) return E_OUTOFMEMORY;
-                } else if (hit.vt == VT_I4) {
-                    var->lVal = hit.lval;
-                }
-                return S_OK;
-            }
-            return E_INVALIDARG;
+            return emit_entry(hit);
         }
     }
     pthread_mutex_unlock(&lock_);
+
+    if (owner_) {
+        std::u16string subkey;
+        PropEntry reg_hit{};
+        if (moniker_reg_subkey(owner_->display_name_, &subkey) && reg_read_prop_hkcr(subkey, k, &reg_hit))
+            return emit_entry(reg_hit);
+    }
     return HRESULT(0x80070002); /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
 }
 HRESULT WINAPI MemPropertyBag::Write(const WCHAR *name, VARIANT *var)
@@ -3183,7 +3245,13 @@ public:
                   DWORD *fcc_ptr = nullptr)
         : ds::OutputPin(f, name, id), seeking_(this, in_pin), position_(this, &seeking_),
           in_pin_(in_pin), major_(major), sub_(sub), fmt_kind_(fmt_kind), fcc_ptr_(fcc_ptr) {}
-    ~GenericOutPin() override { rec_alloc_ref_.reset(); rec_input_ref_.reset(); }
+    ~GenericOutPin() override
+    {
+        rec_alloc_ref_.reset();
+        rec_input_ref_.reset();
+        if (alloc_) { alloc_->Decommit(); alloc_->Release(); alloc_ = nullptr; }
+        if (input_) { input_->Release(); input_ = nullptr; }
+    }
     HRESULT WINAPI Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt) override
     {
         HRESULT hr = ds::OutputPin::Connect(receiver, mt);
@@ -3961,7 +4029,9 @@ public:
         for (;;) {
             if (fn_wait && ctx->stop_ev && fn_wait(ctx->stop_ev, 20) == 0) break;
             IMediaSample_ *s = nullptr;
-            if (ctx->alloc->GetBuffer(&s, nullptr, nullptr, 0) < 0 || !s) break;
+            HRESULT ghr = ctx->alloc->GetBuffer(&s, nullptr, nullptr, 4 /* AM_GBF_NOWAIT */);
+            if (ghr == (HRESULT)0x80040211 /* VFW_E_NOT_COMMITTED */) break;
+            if (ghr < 0 || !s) continue;
             BYTE *ptr = nullptr;
             LONG sz = s->GetSize();
             if (s->GetPointer(&ptr) >= 0 && ptr && sz > 0) memset(ptr, 0, (size_t)sz);
@@ -3975,16 +4045,19 @@ public:
         }
         delete ctx;
     }
-    void rec_stop_worker()
+    void rec_stop_worker(bool decommit)
     {
         HANDLE th = nullptr;
         HANDLE ev = nullptr;
+        std::shared_ptr<IMemAllocator_> a;
         {
             tt::ScopedLock l(lock_);
             th = rec_thread_; rec_thread_ = nullptr;
             ev = rec_stop_ev_; rec_stop_ev_ = nullptr;
+            if (decommit && !outs_.empty()) a = outs_[0]->rec_alloc_ref_;
         }
         if (ev && ds::w32.SetEvent) ds::w32.SetEvent(ev);
+        if (a) a->Decommit();
         if (th) ds::thread_join(th);
         if (ev) {
             typedef BOOL (WINAPI *ch_t)(HANDLE);
@@ -4015,13 +4088,10 @@ public:
             if (a->GetBuffer(&s, nullptr, nullptr, 4 /* AM_GBF_NOWAIT */) < 0 || !s) break;
             held.push_back(s);
         }
-        std::vector<IMediaSample_ *> old;
-        {
+        if (!held.empty()) {
             tt::ScopedLock l(lock_);
-            old.swap(rec_held_);
-            rec_held_.swap(held);
+            rec_held_.insert(rec_held_.end(), held.begin(), held.end());
         }
-        for (auto *s : old) if (s) s->Release();
     }
 
     TransformFilter(const GUID &clsid, const GUID &in_major, const GUID &out_major, const GUID &out_sub,
@@ -4072,7 +4142,7 @@ public:
     void destroy() override
     {
         if (clsid_ == CLSID_AudioRecord) {
-            rec_stop_worker();
+            rec_stop_worker(true);
             rec_release_held();
         }
     }
@@ -4085,7 +4155,7 @@ public:
     HRESULT WINAPI Stop() override
     {
         if (clsid_ == CLSID_AudioRecord) {
-            rec_stop_worker();
+            rec_stop_worker(true);
             rec_release_held();
         }
         return SafeBaseFilter::Stop();
@@ -4093,7 +4163,7 @@ public:
     HRESULT WINAPI Pause() override
     {
         if (clsid_ == CLSID_AudioRecord) {
-            rec_stop_worker();
+            rec_stop_worker(false);
             HRESULT hr = SafeBaseFilter::Pause();
             if (hr >= 0) rec_hold_all();
             return hr;
@@ -9077,6 +9147,11 @@ public:
     DWORD stream_idx_;
     DmoOutPin(DmoWrapperFilter *f, const WCHAR *name, ds::BasePin *in_pin, DWORD idx)
         : ds::OutputPin(f, name), wrapper_(f), seeking_(this, in_pin), position_(this, &seeking_), stream_idx_(idx) {}   /* M11: the pin, not the filter */
+    ~DmoOutPin() override
+    {
+        if (alloc_) { alloc_->Decommit(); alloc_->Release(); alloc_ = nullptr; }
+        if (input_) { input_->Release(); input_ = nullptr; }
+    }
     HRESULT check_type(const AM_MEDIA_TYPE *mt) override
     {
         if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
@@ -9450,7 +9525,7 @@ static void asf_parse_header_types(const std::vector<BYTE> &buf,
                         v2->rcTarget = { 0, 0, bih.biWidth, bih.biHeight };
                         v2->dwBitRate = br;
                         v2->dwPictAspectRatioX = (DWORD)(bih.biWidth > 0 ? bih.biWidth : 0);
-                        v2->dwPictAspectRatioY = (DWORD)(bih.biHeight > 0 ? bih.biHeight : -bih.biHeight);
+                        v2->dwPictAspectRatioY = bih.biHeight >= 0 ? (DWORD)bih.biHeight : (DWORD)(0u - (DWORD)bih.biHeight);
                         v2->bmiHeader = bih;
                         if (extra) memcpy(v2buf.data() + sizeof(VIDEOINFOHEADER2_DS), buf.data() + tdata + 11 + sizeof(bih), extra);
                         AM_MEDIA_TYPE mt{};
@@ -9604,7 +9679,6 @@ public:
     std::u16string file_;
     std::shared_ptr<tt::IUnknown> wm_reader_;
     std::vector<HANDLE> workers_;
-    HANDLE stop_ev_ = nullptr;
 
     struct StreamPinTarget {
         std::shared_ptr<IMemAllocator_> alloc;
@@ -9612,7 +9686,6 @@ public:
     };
     struct AsfWorkerCtx {
         std::vector<StreamPinTarget> targets;
-        HANDLE stop_ev;
     };
     static void asf_worker_proc(void *arg)
     {
@@ -9633,29 +9706,29 @@ public:
         }
         delete ctx;
     }
-    void stop_workers()
+    void stop_workers(bool decommit)
     {
         std::vector<HANDLE> ths;
-        HANDLE ev = nullptr;
+        std::vector<std::shared_ptr<IMemAllocator_>> allocs;
         {
             tt::ScopedLock l(lock_);
             ths.swap(workers_);
-            ev = stop_ev_; stop_ev_ = nullptr;
+            if (decommit) {
+                for (ds::BasePin *p : pins_) {
+                    auto *op = static_cast<AsfOutPin *>(p);
+                    if (op->alloc_ref_) allocs.push_back(op->alloc_ref_);
+                }
+            }
         }
-        if (ev && ds::w32.SetEvent) ds::w32.SetEvent(ev);
+        for (auto &a : allocs) a->Decommit();
         for (HANDLE th : ths) if (th) ds::thread_join(th);
-        if (ev) {
-            typedef BOOL (WINAPI *ch_t)(HANDLE);
-            auto fn_ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
-            if (fn_ch) fn_ch(ev);
-        }
     }
 
     WMAsfReaderFilter() : SafeBaseFilter(CLSID_WMAsfReader) {}
     ~WMAsfReaderFilter() = default;
     void destroy() override
     {
-        stop_workers();
+        stop_workers(true);
         std::shared_ptr<tt::IUnknown> drop_r;
         { tt::ScopedLock l(lock_); drop_r.swap(wm_reader_); }
         drop_r.reset();
@@ -9696,14 +9769,14 @@ public:
     HRESULT WINAPI Stop() override
     {
         { tt::ScopedLock l(lock_); if (pins_.empty()) return E_FAIL; }
-        stop_workers();
+        stop_workers(true);
         return SafeBaseFilter::Stop();
     }
     HRESULT WINAPI Run(REFERENCE_TIME start) override
     {
         HRESULT hr = SafeBaseFilter::Run(start);
         if (hr < 0) return hr;
-        stop_workers();
+        stop_workers(false);
         std::vector<StreamPinTarget> targets;
         {
             tt::ScopedLock l(lock_);
@@ -9718,19 +9791,16 @@ public:
             for (auto &t : targets) {
                 if (t.input->ReceiveCanBlock() == S_OK) { separate = true; break; }
             }
-            typedef HANDLE (WINAPI *cev_t)(void *, BOOL, BOOL, const WCHAR *);
-            auto fn_cev = (cev_t)tt_builtin_lookup("kernel32", "CreateEventW");
-            HANDLE ev = fn_cev ? fn_cev(nullptr, TRUE, FALSE, nullptr) : nullptr;
             std::vector<HANDLE> spawned;
             if (separate) {
                 for (auto &t : targets) {
-                    auto *ctx = new (std::nothrow) AsfWorkerCtx{ { std::move(t) }, ev };
+                    auto *ctx = new (std::nothrow) AsfWorkerCtx{ { std::move(t) } };
                     HANDLE th = ctx ? ds::thread_start(asf_worker_proc, ctx) : nullptr;
                     if (th) spawned.push_back(th);
                     else delete ctx;
                 }
             } else {
-                auto *ctx = new (std::nothrow) AsfWorkerCtx{ std::move(targets), ev };
+                auto *ctx = new (std::nothrow) AsfWorkerCtx{ std::move(targets) };
                 HANDLE th = ctx ? ds::thread_start(asf_worker_proc, ctx) : nullptr;
                 if (th) spawned.push_back(th);
                 else delete ctx;
@@ -9739,19 +9809,12 @@ public:
             {
                 tt::ScopedLock l(lock_);
                 if (state_ == State_Running && workers_.empty()) {
-                    stop_ev_ = ev;
                     workers_.swap(spawned);
                     keep = true;
                 }
             }
             if (!keep) {
-                if (ev && ds::w32.SetEvent) ds::w32.SetEvent(ev);
                 for (HANDLE th : spawned) if (th) ds::thread_join(th);
-                if (ev) {
-                    typedef BOOL (WINAPI *ch_t)(HANDLE);
-                    auto fn_ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
-                    if (fn_ch) fn_ch(ev);
-                }
             }
         }
         return hr;
