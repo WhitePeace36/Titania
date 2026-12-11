@@ -186,7 +186,13 @@ static WINAPI BOOL tt_CryptBinaryToStringA(const BYTE *d, DWORD n, DWORD flags, 
     DWORD need = (DWORD)o.size() + 1;
     if (!out) { *cch = need; return TRUE; }
     if (*cch < need) {
-        if (type != 4) {
+        if (type == 0xc /* CRYPT_STRING_HEXRAW */) {
+            if (*cch >= 3) {
+                size_t cp = std::min<size_t>((size_t)((*cch - 1) & ~1u), o.size());
+                memcpy(out, o.c_str(), cp);
+                out[cp] = '\0';
+            }
+        } else if (type != 4) {
             if (*cch > 0) memcpy(out, o.c_str(), std::min<size_t>(*cch, o.size()));
             *cch = need;
         }
@@ -212,11 +218,7 @@ static WINAPI BOOL tt_CryptBinaryToStringW(const BYTE *d, DWORD n, DWORD flags, 
     DWORD need = (DWORD)o.size() + 1;
     if (!out) { *cch = need; return TRUE; }
     if (*cch < need) {
-        if (type != 4) {
-            size_t cp = std::min<size_t>(*cch, o.size());
-            for (size_t i = 0; i < cp; i++) out[i] = (WCHAR)(unsigned char)o[i];
-            *cch = need;
-        }
+        if (type != 4 && type != 0xc) *cch = need;
         tt_set_last_error(ERROR_MORE_DATA);
         return FALSE;
     }

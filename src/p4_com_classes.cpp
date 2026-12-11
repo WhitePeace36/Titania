@@ -6117,6 +6117,14 @@ class DataConvertObj final : public tt::Com<DataConvertObj, IDataConvert_> {
         double frac = ((double)hh * 3600.0 + (double)mm * 60.0 + (double)ss + (double)ns * 1e-9) / 86400.0;
         return days >= 0 ? (double)days + frac : (double)days - frac;
     }
+    static bool is_ptr_type(DBTYPE_ t)
+    {
+        return (t & (0x4000 | 0x2000)) != 0 || t == 8 || t == 9 || t == 13;
+    }
+    static bool ole_date_valid(double d)
+    {
+        return std::isfinite(d) && d > -657435.0 && d < 2958466.0;
+    }
     static void ole_date_to_ts(double d, DbTs_ *ts)
     {
         int64_t days = (int64_t)trunc(d);
@@ -6378,6 +6386,7 @@ class DataConvertObj final : public tt::Com<DataConvertObj, IDataConvert_> {
         case 7: { /* DBTYPE_DATE */
             double d; if (!pSrc || !tt_mem_readable(pSrc, 8)) return E_INVALIDARG;
             memcpy(&d, pSrc, 8);
+            if (!ole_date_valid(d)) return (HRESULT)0x80040E57; /* DB_E_DATAOVERFLOW */
             DbTs_ ts; ole_date_to_ts(d, &ts);
             snprintf(buf, sizeof buf, "%04d-%02u-%02u %02u:%02u:%02u",
                      (int)ts.year, (unsigned)ts.month, (unsigned)ts.day,
@@ -6601,7 +6610,7 @@ public:
         if (!pDst || !tt_mem_writable(pDst, sizeof(BSTR))) return E_INVALIDARG;
         std::u16string w;
         HRESULT hr = format_src_wstr(wSrcType, cbSrcLength, pSrc, dwFlags, &w);
-        if (hr < 0) return hr;
+        if (hr < 0) { if (hr == (HRESULT)0x80040E57 && pdbsDstStatus) *pdbsDstStatus = 6; return hr; }
         BSTR b = tt_SysAllocStringLen((const WCHAR *)w.data(), (UINT)w.size());
         if (!b) return E_OUTOFMEMORY;
         memcpy(pDst, &b, sizeof(BSTR));
@@ -6610,7 +6619,7 @@ public:
         return S_OK;
     }
     static HRESULT convert_to_byref_wstr(DBTYPE_ wSrcType, DBLENGTH_ cbSrcLength, DBLENGTH_ *pcbDstLength,
-                                         void *pSrc, void *pDst, DBSTATUS_ *pdbsDstStatus)
+                                         void *pSrc, void *pDst, DBSTATUS_ *pdbsDstStatus, DWORD dwFlags = 0)
     {
         if (wSrcType == 1 /* DBTYPE_NULL */) {
             if (pdbsDstStatus) *pdbsDstStatus = 1; /* DBSTATUS_E_BADACCESSOR */
@@ -6620,7 +6629,7 @@ public:
         BSTR tmp = nullptr;
         DBLENGTH_ blen = 0;
         DBSTATUS_ bst = 0;
-        HRESULT hr = convert_to_bstr(wSrcType, cbSrcLength, &blen, pSrc, &tmp, sizeof(BSTR), &bst);
+        HRESULT hr = convert_to_bstr(wSrcType, cbSrcLength, &blen, pSrc, &tmp, sizeof(BSTR), &bst, dwFlags);
         if (hr < 0) {
             if (pdbsDstStatus) *pdbsDstStatus = bst ? bst : 1;
             return hr;
@@ -6651,7 +6660,7 @@ public:
         return S_OK;
     }
     static HRESULT convert_to_byref_str(DBTYPE_ wSrcType, DBLENGTH_ cbSrcLength, DBLENGTH_ *pcbDstLength,
-                                        void *pSrc, void *pDst, DBSTATUS_ *pdbsDstStatus)
+                                        void *pSrc, void *pDst, DBSTATUS_ *pdbsDstStatus, DWORD dwFlags = 0)
     {
         if (wSrcType == 1 /* DBTYPE_NULL */) {
             if (pdbsDstStatus) *pdbsDstStatus = 1; /* DBSTATUS_E_BADACCESSOR */
@@ -6661,7 +6670,7 @@ public:
         if (wSrcType == 129 /* DBTYPE_STR */) {
             if (!pSrc) return E_INVALIDARG;
             size_t len = cbSrcLength;
-            if (len == 0) {
+            if ((dwFlags & 1u) /* DBDATACONVERT_LENGTHFROMNTS */ || len == 0) {
                 if (!tt_safe_strnlen((const char *)pSrc, 1, 65536, &len)) return E_INVALIDARG;
             } else {
                 if (len > (size_t)INT_MAX || !tt_mem_readable(pSrc, len)) return E_INVALIDARG;
@@ -6680,7 +6689,7 @@ public:
         BSTR tmp = nullptr;
         DBLENGTH_ blen = 0;
         DBSTATUS_ bst = 0;
-        HRESULT hr = convert_to_bstr(wSrcType, cbSrcLength, &blen, pSrc, &tmp, sizeof(BSTR), &bst);
+        HRESULT hr = convert_to_bstr(wSrcType, cbSrcLength, &blen, pSrc, &tmp, sizeof(BSTR), &bst, dwFlags);
         if (hr < 0) {
             if (pdbsDstStatus) *pdbsDstStatus = bst ? bst : 1;
             return hr;
@@ -6740,7 +6749,7 @@ public:
         return S_OK;
     }
     static HRESULT convert_to_variant(DBTYPE_ wSrcType, DBLENGTH_ cbSrcLength, DBLENGTH_ *pcbDstLength,
-                                      void *pSrc, void *pDst, DBSTATUS_ *pdbsDstStatus)
+                                      void *pSrc, void *pDst, DBSTATUS_ *pdbsDstStatus, DWORD dwFlags = 0)
     {
         if (!pDst || !tt_mem_writable(pDst, sizeof(VARIANT))) return E_INVALIDARG;
         VARIANT v;
@@ -6782,7 +6791,7 @@ public:
         }
         case 8: case 129: case 130: { /* DBTYPE_BSTR / DBTYPE_STR / DBTYPE_WSTR -> VT_BSTR */
             BSTR b = nullptr; DBLENGTH_ bl = 0; DBSTATUS_ bst = 0;
-            HRESULT hr = convert_to_bstr(wSrcType, cbSrcLength, &bl, pSrc, &b, sizeof(BSTR), &bst);
+            HRESULT hr = convert_to_bstr(wSrcType, cbSrcLength, &bl, pSrc, &b, sizeof(BSTR), &bst, dwFlags);
             if (hr < 0) { if (pdbsDstStatus) *pdbsDstStatus = bst ? bst : 1; return hr; }
             v.vt = VT_BSTR; v.bstrVal = b;
             return finish();
@@ -6886,7 +6895,7 @@ public:
                 return S_OK;
             }
             if (wDstType == 12 /* DBTYPE_VARIANT */)
-                return convert_to_variant(wSrcType, cbSrcLength, pcbDstLength, pSrc, pDst, pdbsDstStatus);
+                return convert_to_variant(wSrcType, cbSrcLength, pcbDstLength, pSrc, pDst, pdbsDstStatus, dwFlags);
             if (sv.vt == (VT_ARRAY | VT_UI1) && (wDstType == 128 || wDstType == (0x4000 | 128))) {
                 using fn_lbound = HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *);
                 using fn_ubound = HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *);
@@ -6896,10 +6905,13 @@ public:
                 auto get_ub = lookup_fn<fn_ubound>("oleaut32", "SafeArrayGetUBound");
                 auto access = lookup_fn<fn_access>("oleaut32", "SafeArrayAccessData");
                 auto unaccess = lookup_fn<fn_unaccess>("oleaut32", "SafeArrayUnaccessData");
-                if (!sv.parray || !get_lb || !get_ub || !access || !unaccess) return E_FAIL;
+                if (!sv.parray || !tt_mem_readable(sv.parray, sizeof(SAFEARRAY)) ||
+                    !get_lb || !get_ub || !access || !unaccess) return E_FAIL;
                 LONG lb = 0, ub = -1;
                 if (get_lb(sv.parray, 1, &lb) < 0 || get_ub(sv.parray, 1, &ub) < 0) return E_FAIL;
-                DBLENGTH_ nbytes = (ub >= lb) ? (DBLENGTH_)(ub - lb + 1) : 0;
+                int64_t diff = (ub >= lb) ? ((int64_t)ub - (int64_t)lb + 1) : 0;
+                if (diff < 0 || (uint64_t)diff > (uint64_t)SIZE_MAX) return E_INVALIDARG;
+                DBLENGTH_ nbytes = (DBLENGTH_)diff;
                 void *sdata = nullptr;
                 if (nbytes && (access(sv.parray, &sdata) < 0 || !sdata)) return E_FAIL;
                 HRESULT hr;
@@ -6939,19 +6951,19 @@ public:
         if (wDstType == 8 /* DBTYPE_BSTR */)
             return convert_to_bstr(wSrcType, cbSrcLength, pcbDstLength, pSrc, pDst, cbDstMaxLength, pdbsDstStatus, dwFlags);
         if (wDstType == (0x4000 | 130) /* DBTYPE_BYREF | DBTYPE_WSTR */)
-            return convert_to_byref_wstr(wSrcType, cbSrcLength, pcbDstLength, pSrc, pDst, pdbsDstStatus);
+            return convert_to_byref_wstr(wSrcType, cbSrcLength, pcbDstLength, pSrc, pDst, pdbsDstStatus, dwFlags);
         if (wDstType == (0x4000 | 129) /* DBTYPE_BYREF | DBTYPE_STR */)
-            return convert_to_byref_str(wSrcType, cbSrcLength, pcbDstLength, pSrc, pDst, pdbsDstStatus);
+            return convert_to_byref_str(wSrcType, cbSrcLength, pcbDstLength, pSrc, pDst, pdbsDstStatus, dwFlags);
         if (wDstType == (0x4000 | 128) /* DBTYPE_BYREF | DBTYPE_BYTES */)
             return convert_to_byref_bytes(wSrcType, cbSrcLength, pcbDstLength, pSrc, pDst, pdbsDstStatus);
         if (wDstType == 12 /* DBTYPE_VARIANT */)
-            return convert_to_variant(wSrcType, cbSrcLength, pcbDstLength, pSrc, pDst, pdbsDstStatus);
+            return convert_to_variant(wSrcType, cbSrcLength, pcbDstLength, pSrc, pDst, pdbsDstStatus, dwFlags);
 
         /* DBTYPE_WSTR output */
         if (wDstType == 130 /* DBTYPE_WSTR */) {
             std::u16string w;
             HRESULT hr = format_src_wstr(wSrcType, cbSrcLength, pSrc, dwFlags, &w);
-            if (hr < 0) return hr;
+            if (hr < 0) { if (hr == (HRESULT)0x80040E57 && pdbsDstStatus) *pdbsDstStatus = 6; return hr; }
             DBLENGTH_ full_bytes = (DBLENGTH_)w.size() * sizeof(WCHAR);
             if (pcbDstLength) *pcbDstLength = full_bytes;
             if (!pDst) { if (pdbsDstStatus) *pdbsDstStatus = 0; return S_OK; }
@@ -6984,7 +6996,7 @@ public:
             } else {
                 std::u16string w;
                 HRESULT hr = format_src_wstr(wSrcType, cbSrcLength, pSrc, dwFlags, &w);
-                if (hr < 0) return hr;
+                if (hr < 0) { if (hr == (HRESULT)0x80040E57 && pdbsDstStatus) *pdbsDstStatus = 6; return hr; }
                 if (!w.empty()) {
                     int alen = tt_utf16_to_acp((const WCHAR *)w.data(), (int)w.size(), nullptr, 0);
                     if (alen < 0) return E_INVALIDARG;
@@ -7025,7 +7037,7 @@ public:
                 if (pdbsDstStatus) *pdbsDstStatus = (copy_n < cbSrcLength) ? 4 : 0;
                 return S_OK;
             }
-            DBLENGTH_ fsz = fixed_size(wSrcType);
+            DBLENGTH_ fsz = is_ptr_type(wSrcType) ? 0 : fixed_size(wSrcType);
             if (fsz) {
                 if (!pSrc || !tt_mem_readable(pSrc, fsz)) return E_INVALIDARG;
                 if (pcbDstLength) *pcbDstLength = fsz;
@@ -7107,11 +7119,17 @@ public:
                 double outd = have_date ? ole_d : civil_to_ole_date(ts.year, ts.month, ts.day, ts.hour, ts.minute, ts.second, ts.fraction);
                 memcpy(pDst, &outd, sizeof(outd));
             } else if (wDstType == 133) {
-                if (!have_ts) ole_date_to_ts(ole_d, &ts);
+                if (!have_ts) {
+                    if (!ole_date_valid(ole_d)) { if (pdbsDstStatus) *pdbsDstStatus = 6; return (HRESULT)0x80040E57; }
+                    ole_date_to_ts(ole_d, &ts);
+                }
                 DbDate_ d = { ts.year, ts.month, ts.day };
                 memcpy(pDst, &d, sizeof(d));
             } else {
-                if (!have_ts) ole_date_to_ts(ole_d, &ts);
+                if (!have_ts) {
+                    if (!ole_date_valid(ole_d)) { if (pdbsDstStatus) *pdbsDstStatus = 6; return (HRESULT)0x80040E57; }
+                    ole_date_to_ts(ole_d, &ts);
+                }
                 memcpy(pDst, &ts, sizeof(ts));
             }
             if (pcbDstLength) *pcbDstLength = dsz;
@@ -7121,9 +7139,44 @@ public:
         /* DBTYPE_NUMERIC output */
         if (wDstType == 131 /* DBTYPE_NUMERIC */)
             return convert_to_numeric(wSrcType, cbSrcLength, pcbDstLength, pSrc, pDst, pdbsDstStatus, bPrecision, bScale, dwFlags);
-        /* Same fixed-size type copy (e.g. FILETIME, ERROR, DECIMAL, etc.) */
+        /* Same fixed-size type copy (handle COM/SAFEARRAY ownership explicitly) */
         if (wSrcType == wDstType) {
-            DBLENGTH_ fsz = fixed_size(wSrcType);
+            if (wSrcType == 9 /* DBTYPE_IDISPATCH */ || wSrcType == 13 /* DBTYPE_IUNKNOWN */) {
+                if (!pSrc || !tt_mem_readable(pSrc, sizeof(IUnknown *)) ||
+                    !pDst || !tt_mem_writable(pDst, sizeof(IUnknown *)))
+                    return E_INVALIDARG;
+                IUnknown *u = nullptr;
+                memcpy(&u, pSrc, sizeof(u));
+                if (u) {
+                    if (!probe_com_ptr(u, 3)) return E_INVALIDARG;
+                    u->AddRef();
+                }
+                memcpy(pDst, &u, sizeof(u));
+                if (pcbDstLength) *pcbDstLength = sizeof(IUnknown *);
+                if (pdbsDstStatus) *pdbsDstStatus = 0;
+                return S_OK;
+            }
+            if (wSrcType & 0x2000 /* DBTYPE_ARRAY */) {
+                if (!pSrc || !tt_mem_readable(pSrc, sizeof(SAFEARRAY *)) ||
+                    !pDst || !tt_mem_writable(pDst, sizeof(SAFEARRAY *)))
+                    return E_INVALIDARG;
+                SAFEARRAY *sa = nullptr;
+                memcpy(&sa, pSrc, sizeof(sa));
+                SAFEARRAY *copy = nullptr;
+                if (sa) {
+                    if (!tt_mem_readable(sa, sizeof(SAFEARRAY))) return E_INVALIDARG;
+                    using fn_copy = HRESULT (WINAPI *)(SAFEARRAY *, SAFEARRAY **);
+                    auto sa_copy = lookup_fn<fn_copy>("oleaut32", "SafeArrayCopy");
+                    if (!sa_copy) return E_FAIL;
+                    HRESULT hr = sa_copy(sa, &copy);
+                    if (hr < 0) return hr;
+                }
+                memcpy(pDst, &copy, sizeof(copy));
+                if (pcbDstLength) *pcbDstLength = sizeof(SAFEARRAY *);
+                if (pdbsDstStatus) *pdbsDstStatus = 0;
+                return S_OK;
+            }
+            DBLENGTH_ fsz = is_ptr_type(wSrcType) ? 0 : fixed_size(wSrcType);
             if (fsz) {
                 if (!pSrc || !tt_mem_readable(pSrc, fsz) || !pDst || !tt_mem_writable(pDst, fsz))
                     return E_INVALIDARG;
@@ -7207,6 +7260,15 @@ public:
         if (!can_convert_types(wSrcType, wDstType)) return (HRESULT)0x80040E1D;
         DBLENGTH_ fsz = fixed_size(wDstType);
         if (fsz) { *pcbDstLength = fsz; return S_OK; }
+        if (wSrcType & 0x4000) {
+            if (pSrc) {
+                if (!tt_mem_readable(pSrc, sizeof(void *))) return E_INVALIDARG;
+                void *deref = nullptr;
+                memcpy(&deref, pSrc, sizeof(void *));
+                pSrc = deref;
+            }
+            wSrcType &= ~0x4000;
+        }
         DBTYPE_ sb = wSrcType & 0x0FFFu;
         bool has_slen = pcbSrcLength && tt_mem_readable(pcbSrcLength, sizeof(DBLENGTH_));
         DBLENGTH_ slen = has_slen ? *pcbSrcLength : 0;
@@ -7215,17 +7277,30 @@ public:
             if (v.vt == VT_BSTR && v.bstrVal && (uintptr_t)v.bstrVal >= sizeof(UINT) &&
                 tt_mem_readable((const BYTE *)v.bstrVal - sizeof(UINT), sizeof(UINT))) {
                 UINT blen = tt_SysStringLen(v.bstrVal);
-                if (wDstType == 130) { *pcbDstLength = ((DBLENGTH_)blen + 1) * sizeof(WCHAR); return S_OK; }
-                if (wDstType == 129) { *pcbDstLength = (DBLENGTH_)blen + 1; return S_OK; }
+                size_t c1 = 0, bytes = 0;
+                if (wDstType == 130) {
+                    if (!tt::checked_add((size_t)blen, (size_t)1, &c1) ||
+                        !tt::checked_mul(c1, sizeof(WCHAR), &bytes)) return E_INVALIDARG;
+                    *pcbDstLength = (DBLENGTH_)bytes;
+                    return S_OK;
+                }
+                if (wDstType == 129) {
+                    if (!tt::checked_add((size_t)blen, (size_t)1, &c1)) return E_INVALIDARG;
+                    *pcbDstLength = (DBLENGTH_)c1;
+                    return S_OK;
+                }
                 if (wDstType == 128) { *pcbDstLength = (DBLENGTH_)(blen / 2); return S_OK; }
             }
-            if (v.vt == (VT_ARRAY | VT_UI1) && wDstType == 128 && v.parray) {
+            if (v.vt == (VT_ARRAY | VT_UI1) && wDstType == 128 && v.parray &&
+                tt_mem_readable(v.parray, sizeof(SAFEARRAY))) {
                 using fn_bound = HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *);
                 auto get_lb = lookup_fn<fn_bound>("oleaut32", "SafeArrayGetLBound");
                 auto get_ub = lookup_fn<fn_bound>("oleaut32", "SafeArrayGetUBound");
                 LONG lb = 0, ub = -1;
-                if (get_lb && get_ub && get_lb(v.parray, 1, &lb) >= 0 && get_ub(v.parray, 1, &ub) >= 0 && ub >= lb) {
-                    *pcbDstLength = (DBLENGTH_)(ub - lb + 1);
+                if (get_lb && get_ub && get_lb(v.parray, 1, &lb) >= 0 && get_ub(v.parray, 1, &ub) >= 0) {
+                    int64_t diff = (ub >= lb) ? ((int64_t)ub - (int64_t)lb + 1) : 0;
+                    if (diff < 0 || (uint64_t)diff > (uint64_t)SIZE_MAX) return E_INVALIDARG;
+                    *pcbDstLength = (DBLENGTH_)diff;
                     return S_OK;
                 }
             }
@@ -7233,23 +7308,37 @@ public:
             return S_OK;
         }
         if (sb == 130 /* WSTR */) {
-            size_t chars = 0;
+            size_t chars = 0, c1 = 0, bytes = 0;
             if (has_slen) chars = (size_t)(slen / sizeof(WCHAR));
             else if (pSrc && tt_safe_strnlen((const WCHAR *)pSrc, 2, 65536, &chars)) {}
             else { *pcbDstLength = 110; return S_OK; }
-            if (wDstType == 130) *pcbDstLength = (DBLENGTH_)((chars + 1) * sizeof(WCHAR));
-            else if (wDstType == 129) *pcbDstLength = (DBLENGTH_)(chars + 1);
-            else *pcbDstLength = (DBLENGTH_)(chars / 2);
+            if (wDstType == 130) {
+                if (!tt::checked_add(chars, (size_t)1, &c1) ||
+                    !tt::checked_mul(c1, sizeof(WCHAR), &bytes)) return E_INVALIDARG;
+                *pcbDstLength = (DBLENGTH_)bytes;
+            } else if (wDstType == 129) {
+                if (!tt::checked_add(chars, (size_t)1, &c1)) return E_INVALIDARG;
+                *pcbDstLength = (DBLENGTH_)c1;
+            } else {
+                *pcbDstLength = (DBLENGTH_)(chars / 2);
+            }
             return S_OK;
         }
         if (sb == 129 /* STR */) {
-            size_t chars = 0;
+            size_t chars = 0, c1 = 0, bytes = 0;
             if (has_slen) chars = (size_t)slen;
             else if (pSrc && tt_safe_strnlen((const char *)pSrc, 1, 65536, &chars)) {}
             else { *pcbDstLength = 110; return S_OK; }
-            if (wDstType == 130) *pcbDstLength = (DBLENGTH_)((chars + 1) * sizeof(WCHAR));
-            else if (wDstType == 129) *pcbDstLength = (DBLENGTH_)(chars + 1);
-            else *pcbDstLength = (DBLENGTH_)(chars / 2);
+            if (wDstType == 130) {
+                if (!tt::checked_add(chars, (size_t)1, &c1) ||
+                    !tt::checked_mul(c1, sizeof(WCHAR), &bytes)) return E_INVALIDARG;
+                *pcbDstLength = (DBLENGTH_)bytes;
+            } else if (wDstType == 129) {
+                if (!tt::checked_add(chars, (size_t)1, &c1)) return E_INVALIDARG;
+                *pcbDstLength = (DBLENGTH_)c1;
+            } else {
+                *pcbDstLength = (DBLENGTH_)(chars / 2);
+            }
             return S_OK;
         }
         if (sb == 128 /* BYTES */ && has_slen) {

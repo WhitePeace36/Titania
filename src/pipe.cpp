@@ -351,8 +351,10 @@ NTSTATUS recv_locked(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
 {
     NTSTATUS st = recv_locked_body(p, fd, buf, n, got);
     if (*got) {
-        if (ns_slot *sl = slot_of(p))
-            __atomic_add_fetch(p->server ? &sl->s_rd : &sl->c_rd, (uint64_t)*got, __ATOMIC_RELEASE);
+        if (ns_slot *sl = slot_of(p)) {
+            if (p->server || __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) == p->gen)
+                __atomic_add_fetch(p->server ? &sl->s_rd : &sl->c_rd, (uint64_t)*got, __ATOMIC_RELEASE);
+        }
     }
     return st;
 }
@@ -480,8 +482,10 @@ NTSTATUS pipe_send(tt_pipe *p, int fd, const void *buf, DWORD n, bool block, DWO
         if (r < 0) return errno == EPIPE || errno == ECONNRESET ? (client_dropped(p) ? ST_PIPE_DISCONNECTED : ST_PIPE_CLOSING) : ST_IO_DEVICE_ERROR;
         *done += (DWORD)r;
         if (r > 0) {
-            if (ns_slot *sl = slot_of(p))
-                __atomic_add_fetch(p->server ? &sl->s_wr : &sl->c_wr, (uint64_t)r, __ATOMIC_RELEASE);
+            if (ns_slot *sl = slot_of(p)) {
+                if (p->server || __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) == p->gen)
+                    __atomic_add_fetch(p->server ? &sl->s_wr : &sl->c_wr, (uint64_t)r, __ATOMIC_RELEASE);
+            }
         }
         if (p->message || *done == n || !block) return 0;
     }
@@ -759,8 +763,12 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
     ns_slot *s = &pg->slots[slot];
     if ((uint32_t)slot >= pg->nslots) pg->nslots = (uint32_t)slot + 1;
     s->state = S_LISTENING; s->server_pid = (uint32_t)getpid(); s->client_pid = 0; s->open_mode = access;
-    s->gen = 0; s->out_size = out_size; s->in_size = in_size; s->sock_id = (uint32_t)getpid(); s->accepting = 0;
-    s->s_wr = 0; s->c_rd = 0; s->c_wr = 0; s->s_rd = 0;
+    __atomic_store_n(&s->gen, (uint64_t)0, __ATOMIC_RELEASE);
+    s->out_size = out_size; s->in_size = in_size; s->sock_id = (uint32_t)getpid(); s->accepting = 0;
+    __atomic_store_n(&s->s_wr, (uint64_t)0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->c_rd, (uint64_t)0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->c_wr, (uint64_t)0, __ATOMIC_RELEASE);
+    __atomic_store_n(&s->s_rd, (uint64_t)0, __ATOMIC_RELEASE);
     bump(n);
     unguard(n);
     o->u.file.fd = -1;
@@ -965,8 +973,13 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
         ns_slot *sl = &pg->slots[slot];
         pending = __atomic_load_n(&sl->accepting, __ATOMIC_ACQUIRE);
         gen = ++pg->next_gen;
-        sl->state = S_CONNECTED; sl->gen = gen; sl->client_pid = (uint32_t)getpid();
-        sl->s_wr = 0; sl->c_rd = 0; sl->c_wr = 0; sl->s_rd = 0;
+        sl->state = S_CONNECTED;
+        __atomic_store_n(&sl->gen, gen, __ATOMIC_RELEASE);
+        sl->client_pid = (uint32_t)getpid();
+        __atomic_store_n(&sl->s_wr, (uint64_t)0, __ATOMIC_RELEASE);
+        __atomic_store_n(&sl->c_rd, (uint64_t)0, __ATOMIC_RELEASE);
+        __atomic_store_n(&sl->c_wr, (uint64_t)0, __ATOMIC_RELEASE);
+        __atomic_store_n(&sl->s_rd, (uint64_t)0, __ATOMIC_RELEASE);
         bump(n);
     }
     bool message = pg->pipe_mode & 4;
