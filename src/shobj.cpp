@@ -233,8 +233,7 @@ std::string ns_dir(void)
     char b[64]; snprintf(b, sizeof b, "titania-%08llx-%llx", (unsigned long long)(h & 0xFFFFFFFF), (unsigned long long)tt_pidns_id());
     if (rt && *rt) {
         std::string d = std::string(rt) + "/" + b;
-        mkdir(d.c_str(), 0700);
-        return d;
+        if ((!mkdir(d.c_str(), 0700) || errno == EEXIST) && !access(d.c_str(), W_OK | X_OK)) return d;
     }
     char t[PATH_MAX];
     return tt_tmp_private_dir(b, t, sizeof t) ? t : "/nonexistent/" + std::string(b);

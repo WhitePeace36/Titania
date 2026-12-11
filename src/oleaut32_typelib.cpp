@@ -2435,7 +2435,10 @@ static HRESULT psoa_verify_interface(const GUID &iid)
     gstr(iid, ig);
     snprintf(key, sizeof key, "Interface\\%s\\TypeLib", ig);
     HANDLE hk = nullptr;
-    if (fn<open_t>("advapi32", "RegOpenKeyExW")(HKCR, tt::U16(key).c_str(), 0, 0x20019 /* KEY_READ */, &hk))
+    auto open_k = fn<open_t>("advapi32", "RegOpenKeyExW");
+    tt::U16 key_w(key);
+    if (open_k(HKCR, key_w.c_str(), 0, 0x20019 /* KEY_READ */, &hk) &&
+        open_k(HKCR, key_w.c_str(), 0, 0x20019u | (TT_64 ? 0x200u /* KEY_WOW64_32KEY */ : 0x100u /* KEY_WOW64_64KEY */), &hk))
         return TYPE_E_LIBNOTREGISTERED;
     WCHAR lib_w[64] = {}, ver_w[32] = {};
     DWORD nlib = sizeof lib_w, nver = sizeof ver_w;

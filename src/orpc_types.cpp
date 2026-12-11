@@ -1246,7 +1246,10 @@ bool reg_sz(const char *key, const WCHAR *value, WCHAR *out, DWORD bytes)
     reggetvalue_t rgv = fn<reggetvalue_t>("advapi32", "RegGetValueW");
     WCHAR k[300]; tt_utf8_to_utf16(key, -1, k, 300);
     DWORD n = bytes;   /* HKCR: the merged view, per-user registrations first (src/registry.cpp) */
-    return !rgv((HANDLE)(ULONG_PTR)0x80000000, k, value, 0x2, nullptr, out, &n) && out[0];
+    HANDLE hkcr = (HANDLE)(ULONG_PTR)0x80000000;
+    if (!rgv(hkcr, k, value, 0x2, nullptr, out, &n) && out[0]) return true;
+    n = bytes;
+    return !rgv(hkcr, k, value, 0x2u | (TT_64 ? 0x00020000u /* RRF_SUBKEY_WOW6432KEY */ : 0x00010000u /* RRF_SUBKEY_WOW6464KEY */), nullptr, out, &n) && out[0];
 }
 void guid_str(const GUID &g, char *b)
 {

@@ -322,7 +322,7 @@ std::string persistent_file() { return std::string(tt_prefix) + "/credentials.da
 std::string session_file()
 {
     const char *rt = getenv("XDG_RUNTIME_DIR");
-    std::string dir = rt && *rt ? rt : "";
+    std::string dir = (rt && *rt && !access(rt, W_OK | X_OK)) ? rt : "";
     if (dir.empty()) {
         char t[PATH_MAX];
         dir = tt_tmp_private_dir("titania", t, sizeof t) ? t : "/nonexistent/titania";

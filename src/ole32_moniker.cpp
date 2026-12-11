@@ -314,6 +314,13 @@ public:
     ustr path;
     WORD anti = 0;   /* leading ".." components carried as a count */
     HRESULT WINAPI GetClassID(GUID *c) override { if (!c) return E_POINTER; *c = CLSID_FileMoniker; return S_OK; }
+    HRESULT WINAPI Reduce(IBindCtx *bc, DWORD how, IMoniker **left, IMoniker **out) override
+    {
+        if (!out) return E_INVALIDARG;
+        *out = nullptr;
+        if (!bc) return E_INVALIDARG;
+        return MonikerBase<FileMoniker>::Reduce(bc, how, left, out);
+    }
     HRESULT WINAPI Load(void *stm) override
     {
         IStream *s = (IStream *)stm;

@@ -538,7 +538,7 @@ bool auto_retrieve_issuer(const CERT_CONTEXT *top, const std::vector<const CERT_
             for (DWORD i = 0; i < aia->cAccDescr && tries < 3 && mono_ms() < deadline; i++) {
                 const ACCESS_DESC &ad = aia->rgAccDescr[i];
                 if (!ad.pszAccessMethod || strcmp(ad.pszAccessMethod, "1.3.6.1.5.5.7.48.2")) continue;
-                if (ad.AccessLocation.dwAltNameChoice != 6 /* CERT_ALT_NAME_URL */ || !ad.AccessLocation.pwsz) continue;
+                if (ad.AccessLocation.dwAltNameChoice != 7 /* CERT_ALT_NAME_URL */ || !ad.AccessLocation.pwsz) continue;
                 std::string url = w2u(ad.AccessLocation.pwsz);
                 if (strncasecmp(url.c_str(), "http://", 7) && strncasecmp(url.c_str(), "https://", 8)) continue;
                 {

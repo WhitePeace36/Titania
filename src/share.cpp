@@ -52,16 +52,19 @@ pthread_mutex_t share_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<entry *> entries;
 std::vector<entry *> idle;   /* oldest first */
 char lock_dir[PATH_MAX];
+pthread_once_t lock_dir_once = PTHREAD_ONCE_INIT;
 
-const char *dir_path(void)
+void init_lock_dir(void)
 {
-    if (!lock_dir[0]) {
-        const char *rt = getenv("XDG_RUNTIME_DIR");
-        if (rt && *rt) { snprintf(lock_dir, sizeof lock_dir, "%s/titania-share", rt); mkdir(lock_dir, 0700); }
-        else if (!tt_tmp_private_dir("titania-share", lock_dir, sizeof lock_dir)) snprintf(lock_dir, sizeof lock_dir, "/nonexistent/titania-share");
+    const char *rt = getenv("XDG_RUNTIME_DIR");
+    if (rt && *rt) {
+        snprintf(lock_dir, sizeof lock_dir, "%s/titania-share", rt);
+        if ((mkdir(lock_dir, 0700) && errno != EEXIST) || access(lock_dir, W_OK | X_OK)) lock_dir[0] = 0;
     }
-    return lock_dir;
+    if (!lock_dir[0] && !tt_tmp_private_dir("titania-share", lock_dir, sizeof lock_dir))
+        snprintf(lock_dir, sizeof lock_dir, "/nonexistent/titania-share");
 }
+const char *dir_path(void) { pthread_once(&lock_dir_once, init_lock_dir); return lock_dir; }
 std::string lock_path(dev_t dev, ino_t ino)
 {
     char b[PATH_MAX + 64];

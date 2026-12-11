@@ -78,8 +78,7 @@ std::string pipe_dir(void)
     const char *rt = getenv("XDG_RUNTIME_DIR");
     if (rt && *rt) {
         std::string d = std::string(rt) + "/titania-pipes";
-        mkdir(d.c_str(), 0700);
-        return d;
+        if ((!mkdir(d.c_str(), 0700) || errno == EEXIST) && !access(d.c_str(), W_OK | X_OK)) return d;
     }
     char b[PATH_MAX];
     return tt_tmp_private_dir("titania-pipes", b, sizeof b) ? b : "/nonexistent/titania-pipes";   /* none: no pipe opens */
