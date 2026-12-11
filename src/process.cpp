@@ -488,6 +488,12 @@ static void process_params_fill(void)
     pp->WindowTitle.Buffer = wt;
     pp->WindowTitle.Length = (USHORT)(tt_wcslen(wt) * 2);
     pp->WindowTitle.MaximumLength = pp->WindowTitle.Length + 2;
+    WCHAR *dt = tt_u2w("WinSta0\\Default", -1);
+    pp->DesktopInfo.Buffer = dt;
+    pp->DesktopInfo.Length = (USHORT)(tt_wcslen(dt) * 2);
+    pp->DesktopInfo.MaximumLength = pp->DesktopInfo.Length + 2;
+    pp->ShowWindowFlags = 1;   /* SW_SHOWNORMAL */
+    { extern void tt_spawn_apply_startup(RTL_USER_PROCESS_PARAMETERS *pp); tt_spawn_apply_startup(pp); }
     pp->StdInput = tt_std_handle(0); pp->StdOutput = tt_std_handle(1); pp->StdError = tt_std_handle(2);
     tt_cwd_publish();
     peb_env_sync();

@@ -206,7 +206,15 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
     case 0x0055 /* WM_NOTIFYFORMAT */: return (lp == 3 /* NF_QUERY */ && w) ? (w->proc_unicode ? 2 : 1) : 0;
     case 0x0080 /* WM_SETICON */: return w ? tt_wlhints_set_icon(w, wp, (HICON)lp) : 0;
     case 0x007F /* WM_GETICON */: return w ? tt_wlhints_get_icon(w, wp) : 0;
-    case WM_SETTEXT: if (w) set_title(w, (LPCWSTR)lp); return w != NULL;
+    case WM_SETTEXT: {
+        if (!w) return FALSE;
+        if (lp) {
+            size_t slen = 0;
+            if ((uintptr_t)lp < 0x10000 || !tt_safe_cwcsnlen((const WCHAR *)lp, 65536, &slen)) return FALSE;
+        }
+        set_title(w, (LPCWSTR)lp);
+        return TRUE;
+    }
     case WM_SYSCOMMAND:
         if (hooked(WH_CBT_) && call_hooks(WH_CBT_, HCBT_SYSCOMMAND_, wp, lp == TT_SC_RESTORE_FOCUS ? 0 : lp)) return 0;
         switch (wp & 0xFFF0) {
@@ -283,6 +291,10 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcA(HWND h, UINT m, WPARAM wp, LPARAM lp
     if (m == WM_SETTEXT) {
         tt_window *w = tt_window_get(h);
         if (!w) return FALSE;
+        if (lp) {
+            size_t slen = 0;
+            if ((uintptr_t)lp < 0x10000 || !tt_safe_cstrnlen((const char *)lp, 65536, &slen)) return FALSE;
+        }
         WCHAR *u = tt_acp2w(lp ? (LPCSTR)lp : "", -1); set_title(w, u); free(u);
         return TRUE;
     }

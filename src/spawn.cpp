@@ -933,7 +933,9 @@ bool program_from_cmdline(const ws &cmd, std::string &unix_out)
     size_t i = 0; while (i < cmd.size() && (cmd[i] == u' ' || cmd[i] == u'\t')) i++;
     if (i < cmd.size() && cmd[i] == u'"') {
         size_t e = cmd.find(u'"', i + 1);
-        return find_exe(cmd.substr(i + 1, e == ws::npos ? ws::npos : e - i - 1), unix_out);
+        ws tok = cmd.substr(i + 1, e == ws::npos ? ws::npos : e - i - 1);
+        while (!tok.empty() && tok.back() == u' ') tok.pop_back();
+        return find_exe(tok, unix_out);
     }
     for (size_t e = i; ; ) {
         e = cmd.find_first_of(u" \t", e);
@@ -1042,8 +1044,68 @@ struct spawn_opts {
     DWORD thread_access = 0;
     bool proc_inherit = false;
     bool thread_inherit = false;
+    bool has_startup = false;
+    DWORD si_x = 0, si_y = 0, si_xsize = 0, si_ysize = 0;
+    DWORD si_xchars = 0, si_ychars = 0, si_fill = 0, si_flags = 0;
+    WORD si_show = 0;
+    bool has_desktop = false, has_title = false, has_reserved = false;
+    ws si_desktop, si_title, si_reserved;
 };
+struct tt_spawn_startup_ext {
+    uint32_t magic;        /* 0x54545349 "TTST" */
+    uint32_t total_size;
+    uint32_t dwX, dwY, dwXSize, dwYSize, dwXCountChars, dwYCountChars, dwFillAttribute, dwFlags;
+    uint16_t wShowWindow, str_present;   /* bit 0: desktop, bit 1: title, bit 2: reserved */
+    uint32_t desktop_off, desktop_chars;
+    uint32_t title_off, title_chars;
+    uint32_t reserved_off, reserved_chars;
+};
+struct tt_spawn_startup_footer {
+    uint32_t ext_off;
+    uint32_t magic;        /* 0x49535454 "ISTT" */
+};
+constexpr uint32_t SPAWN_STARTUP_MAGIC = 0x54545349u;
+constexpr uint32_t SPAWN_STARTUP_FOOTER = 0x49535454u;
 } // namespace
+
+void tt_spawn_apply_startup(RTL_USER_PROCESS_PARAMETERS *pp)
+{
+    if (!pp || !tt_spawn_info) return;
+    uint32_t sz = tt_spawn_info->size;
+    if (sz < sizeof(tt_spawn_shared) + sizeof(tt_spawn_startup_footer)) return;
+    const uint8_t *base = (const uint8_t *)tt_spawn_info;
+    uint32_t foot_off = sz - (uint32_t)sizeof(tt_spawn_startup_footer);
+    tt_spawn_startup_footer foot;
+    memcpy(&foot, base + foot_off, sizeof foot);
+    if (foot.magic != SPAWN_STARTUP_FOOTER) return;
+    if (foot.ext_off < sizeof(tt_spawn_shared) || foot.ext_off > foot_off ||
+        foot_off - foot.ext_off < sizeof(tt_spawn_startup_ext)) return;
+    tt_spawn_startup_ext ext;
+    memcpy(&ext, base + foot.ext_off, sizeof ext);
+    if (ext.magic != SPAWN_STARTUP_MAGIC) return;
+    pp->StartingX = ext.dwX; pp->StartingY = ext.dwY;
+    pp->CountX = ext.dwXSize; pp->CountY = ext.dwYSize;
+    pp->CountCharsX = ext.dwXCountChars; pp->CountCharsY = ext.dwYCountChars;
+    pp->FillAttribute = ext.dwFillAttribute;
+    pp->WindowFlags = ext.dwFlags;
+    pp->ShowWindowFlags = ext.wShowWindow;
+    auto apply_str = [&](UNICODE_STRING &dst, uint32_t off, uint32_t chars, bool free_old) {
+        if (chars > 32767u) chars = 32767u;
+        uint64_t bytes = ((uint64_t)chars + 1u) * 2u;
+        if (off < foot.ext_off + sizeof(tt_spawn_startup_ext) || off > foot_off || bytes > foot_off - off) return;
+        WCHAR *buf = (WCHAR *)malloc((size_t)bytes);
+        if (!buf) return;
+        if (chars) memcpy(buf, base + off, (size_t)chars * 2u);
+        buf[chars] = 0;
+        if (free_old && dst.Buffer) free(dst.Buffer);
+        dst.Buffer = buf;
+        dst.Length = (USHORT)(chars * 2u);
+        dst.MaximumLength = (USHORT)((chars + 1u) * 2u);
+    };
+    if (ext.str_present & 1u) apply_str(pp->DesktopInfo, ext.desktop_off, ext.desktop_chars, true);
+    if (ext.str_present & 2u) apply_str(pp->WindowTitle, ext.title_off, ext.title_chars, true);
+    if (ext.str_present & 4u) apply_str(pp->ShellInfo, ext.reserved_off, ext.reserved_chars, false);
+}
 
 static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
 {
@@ -1155,6 +1217,18 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     if (tok_size) size = tok_off + tok_size;
     uint32_t imp_cap = (opt.suspended || opt.proc_suspended) ? TT_TOKEN_BLOB_MAX : 0, imp_off = (size + 7) & ~7u;
     if (imp_cap) size = imp_off + imp_cap;
+    if (size > 0x70000000u) { close_inh_fds(); return ERROR_NOT_ENOUGH_MEMORY; }
+    uint32_t st_off = 0, st_d_off = 0, st_t_off = 0, st_r_off = 0, st_foot_off = 0;
+    uint32_t st_d_len = 0, st_t_len = 0, st_r_len = 0;
+    if (opt.has_startup) {
+        st_off = (size + 7) & ~7u;
+        uint32_t cur = st_off + (uint32_t)sizeof(tt_spawn_startup_ext);
+        if (opt.has_desktop) { st_d_off = cur; st_d_len = (uint32_t)std::min<size_t>(opt.si_desktop.size(), 32767u); cur += (st_d_len + 1u) * 2u; }
+        if (opt.has_title) { st_t_off = cur; st_t_len = (uint32_t)std::min<size_t>(opt.si_title.size(), 32767u); cur += (st_t_len + 1u) * 2u; }
+        if (opt.has_reserved) { st_r_off = cur; st_r_len = (uint32_t)std::min<size_t>(opt.si_reserved.size(), 32767u); cur += (st_r_len + 1u) * 2u; }
+        st_foot_off = (cur + 7) & ~7u;
+        size = st_foot_off + (uint32_t)sizeof(tt_spawn_startup_footer);
+    }
     int mfd = memfd_create("titania-spawn", MFD_CLOEXEC);
     if (mfd < 0 || !tt_fd_fill(mfd, size)) { if (mfd >= 0) close(mfd); close_inh_fds(); return ERROR_NOT_ENOUGH_MEMORY; }
     tt_spawn_shared *sh = (tt_spawn_shared *)mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
@@ -1192,6 +1266,30 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     if (debugged) sh->flags |= TT_SPAWN_DEBUG | (dbg_only_this ? TT_SPAWN_DEBUG_ONLY_THIS : 0);
     if (tok_size) { memcpy((uint8_t *)sh + tok_off, tok_blob.data(), tok_size); sh->token_off = tok_off; sh->token_size = tok_size; }
     if (imp_cap) { sh->imp_off = imp_off; sh->imp_cap = imp_cap; }
+    if (opt.has_startup) {
+        tt_spawn_startup_ext ext = {};
+        ext.magic = SPAWN_STARTUP_MAGIC;
+        ext.total_size = st_foot_off - st_off;
+        ext.dwX = opt.si_x; ext.dwY = opt.si_y;
+        ext.dwXSize = opt.si_xsize; ext.dwYSize = opt.si_ysize;
+        ext.dwXCountChars = opt.si_xchars; ext.dwYCountChars = opt.si_ychars;
+        ext.dwFillAttribute = opt.si_fill; ext.dwFlags = opt.si_flags;
+        ext.wShowWindow = opt.si_show;
+        ext.str_present = (uint16_t)((opt.has_desktop ? 1u : 0u) | (opt.has_title ? 2u : 0u) | (opt.has_reserved ? 4u : 0u));
+        ext.desktop_off = st_d_off; ext.desktop_chars = st_d_len;
+        ext.title_off = st_t_off; ext.title_chars = st_t_len;
+        ext.reserved_off = st_r_off; ext.reserved_chars = st_r_len;
+        memcpy((uint8_t *)sh + st_off, &ext, sizeof ext);
+        auto write_ws = [&](uint32_t off, const ws &s, uint32_t len) {
+            if (len) memcpy((uint8_t *)sh + off, s.data(), (size_t)len * 2u);
+            WCHAR nul = 0; memcpy((uint8_t *)sh + off + (size_t)len * 2u, &nul, 2u);
+        };
+        if (opt.has_desktop) write_ws(st_d_off, opt.si_desktop, st_d_len);
+        if (opt.has_title) write_ws(st_t_off, opt.si_title, st_t_len);
+        if (opt.has_reserved) write_ws(st_r_off, opt.si_reserved, st_r_len);
+        tt_spawn_startup_footer foot = { st_off, SPAWN_STARTUP_FOOTER };
+        memcpy((uint8_t *)sh + st_foot_off, &foot, sizeof foot);
+    }
 
     /* descriptors: 0-2, the shared page at 3, inherited objects at 4.., nothing else */
     posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
@@ -1369,12 +1467,28 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     if (!pi || (!app && !cmdline)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_mem_writable(pi, sizeof *pi)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     memset(pi, 0, sizeof *pi);
+    if (app) {
+        if (!app[0]) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    } else {
+        if (!cmdline[0] || cmdline[0] == u' ' || cmdline[0] == u'\t') { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (cmdline[0] == u'"') {
+            const WCHAR *p = cmdline + 1;
+            while (*p == u' ') p++;
+            if (!*p || *p == u'"') { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        }
+    }
     spawn_opts opt;
     opt.cmd = cmdline ? W(cmdline) : u"\"" + W(app) + u"\"";
     if (tt_debug) {
         char *a = app ? tt_w2u(app, -1) : NULL, *c = tt_w2u((const WCHAR *)opt.cmd.c_str(), -1), *d = dir ? tt_w2u(dir, -1) : NULL;
         tt_log("CreateProcess(app=%s, cmd=%s, dir=%s, flags=%#x)\n", a ? a : "(null)", c, d ? d : "(null)", flags);
         free(a); free(c); free(d);
+    }
+    if (dir) {
+        char *u = tt_w2u(dir, -1), *x = tt_win_to_unix(u); free(u);
+        struct stat st;
+        if (!x || stat(x, &st) || !S_ISDIR(st.st_mode)) { free(x); tt_set_last_error(267 /* ERROR_DIRECTORY */); return FALSE; }
+        opt.cwd = x; free(x);
     }
     if (app ? !find_exe(W(app), opt.exe) : !program_from_cmdline(opt.cmd, opt.exe)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     /* a batch file runs in the command processor, as on Windows: cmd.exe /c "<command line>" */
@@ -1385,12 +1499,6 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         opt.cmd = u"C:\\windows\\system32\\cmd.exe /c \"" + opt.cmd + u"\"";
     }
     if (!is_pe(opt.exe, &opt.subsys)) { tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */); return FALSE; }
-    if (dir) {
-        char *u = tt_w2u(dir, -1), *x = tt_win_to_unix(u); free(u);
-        struct stat st;
-        if (!x || stat(x, &st) || !S_ISDIR(st.st_mode)) { free(x); tt_set_last_error(267 /* ERROR_DIRECTORY */); return FALSE; }
-        opt.cwd = x; free(x);
-    }
     opt.envb = env ? env_block_from(env, (flags & 0x400 /* CREATE_UNICODE_ENVIRONMENT */) != 0) : env_block_of_parent();
     opt.inherit = inherit != 0;
     std::vector<HANDLE> job_list;
@@ -1428,15 +1536,41 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     opt.no_window_or_detached = (flags & (0x08000000 /* CREATE_NO_WINDOW */ | 0x8 /* DETACHED_PROCESS */)) != 0;
     opt.ctrl_console = !(flags & (0x8 /* DETACHED_PROCESS */ | 0x10 /* CREATE_NEW_CONSOLE */));
     opt.debug_flags = flags & 3;
-    if (si && (si->dwFlags & 0x100 /* STARTF_USESTDHANDLES */)) {
-        opt.use_std_handles = true;
-        opt.std_handles[0] = si->hStdInput;
-        opt.std_handles[1] = si->hStdOutput;
-        opt.std_handles[2] = si->hStdError;
-    }
-    if (si && si->cbReserved2 && si->lpReserved2) {
-        opt.reserved2 = si->lpReserved2;
-        opt.reserved2_size = si->cbReserved2;
+    if (si && tt_mem_readable(si, sizeof *si)) {
+        opt.has_startup = true;
+        opt.si_x = si->dwX; opt.si_y = si->dwY;
+        opt.si_xsize = si->dwXSize; opt.si_ysize = si->dwYSize;
+        opt.si_xchars = si->dwXCountChars; opt.si_ychars = si->dwYCountChars;
+        opt.si_fill = si->dwFillAttribute; opt.si_flags = si->dwFlags;
+        opt.si_show = si->wShowWindow;
+        auto read_opt_wstr = [](const WCHAR *p, ws &out, bool &has) {
+            if (!p) return;
+            size_t len = 0;
+            if (tt_safe_cwcsnlen(p, 32767, &len)) {
+                out.assign((const char16_t *)p, len);
+                has = true;
+            }
+        };
+        read_opt_wstr(si->lpDesktop, opt.si_desktop, opt.has_desktop);
+        if (!opt.has_desktop && tt_peb) {
+            RTL_USER_PROCESS_PARAMETERS *pp = *(RTL_USER_PROCESS_PARAMETERS **)(tt_peb + PEB_ProcessParameters);
+            if (pp && pp->DesktopInfo.Buffer) {
+                opt.si_desktop.assign((const char16_t *)pp->DesktopInfo.Buffer, pp->DesktopInfo.Length / 2u);
+                opt.has_desktop = true;
+            }
+        }
+        read_opt_wstr(si->lpTitle, opt.si_title, opt.has_title);
+        read_opt_wstr(si->lpReserved, opt.si_reserved, opt.has_reserved);
+        if (si->dwFlags & 0x100 /* STARTF_USESTDHANDLES */) {
+            opt.use_std_handles = true;
+            opt.std_handles[0] = si->hStdInput;
+            opt.std_handles[1] = si->hStdOutput;
+            opt.std_handles[2] = si->hStdError;
+        }
+        if (si->cbReserved2 && si->lpReserved2) {
+            opt.reserved2 = si->lpReserved2;
+            opt.reserved2_size = si->cbReserved2;
+        }
     }
     DWORD err = spawn_child(opt, pi);
     if (err) { tt_set_last_error(err); return FALSE; }
@@ -1454,7 +1588,31 @@ static WINAPI BOOL tt_CreateProcessA(const char *app, char *cmdline, void *pattr
                                      void *env, const char *dir, STARTUPINFOW_ *si, PROCESS_INFORMATION_ *pi)
 {
     WCHAR *a = app ? tt_acp2w(app, -1) : NULL, *c = cmdline ? tt_acp2w(cmdline, -1) : NULL, *d = dir ? tt_acp2w(dir, -1) : NULL;
-    BOOL r = tt_CreateProcessW(a, c, pattr, tattr, inherit, flags, env, d, si, pi);   /* STARTUPINFOA: same layout for what is read; CREATE_UNICODE_ENVIRONMENT holds for the A variant too */
+    struct STARTUPINFOEXW_local { STARTUPINFOW_ si; void *attr_list; };
+    static_assert(offsetof(STARTUPINFOEXW_local, attr_list) == sizeof(STARTUPINFOW_), "STARTUPINFOEX layout");
+    STARTUPINFOEXW_local siw_ex = {};
+    STARTUPINFOW_ *siw = NULL;
+    WCHAR *si_res = NULL, *si_desk = NULL, *si_title = NULL;
+    if (si && tt_mem_readable(si, sizeof(STARTUPINFOW_))) {
+        siw_ex.si = *si;
+        if ((flags & 0x80000 /* EXTENDED_STARTUPINFO_PRESENT */) && si->cb >= sizeof(STARTUPINFOW_) + sizeof(void *) &&
+            tt_mem_readable((const BYTE *)si + sizeof(STARTUPINFOW_), sizeof(void *)))
+            memcpy(&siw_ex.attr_list, (const BYTE *)si + sizeof(STARTUPINFOW_), sizeof(void *));
+        auto conv_a = [](const char *p) -> WCHAR * {
+            if (!p) return NULL;
+            size_t len = 0;
+            return tt_safe_cstrnlen(p, 32767, &len) ? tt_acp2w(p, -1) : NULL;
+        };
+        si_res = conv_a((const char *)si->lpReserved);
+        si_desk = conv_a((const char *)si->lpDesktop);
+        si_title = conv_a((const char *)si->lpTitle);
+        siw_ex.si.lpReserved = si_res;
+        siw_ex.si.lpDesktop = si_desk;
+        siw_ex.si.lpTitle = si_title;
+        siw = &siw_ex.si;
+    }
+    BOOL r = tt_CreateProcessW(a, c, pattr, tattr, inherit, flags, env, d, siw, pi);
+    free(si_res); free(si_desk); free(si_title);
     free(a); free(c); free(d);
     return r;
 }
@@ -3231,13 +3389,19 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
         }
     }
     bool pp_norm = (pp.Flags & 1u) != 0;
-    ws pp_curdir, pp_image, pp_cmd, pp_title;
+    ws pp_curdir, pp_image, pp_cmd, pp_title, pp_desktop, pp_shell;
     std::vector<BYTE> pp_runtime;
     if (NTSTATUS st = read_pp_ustr(ProcessParameters, pp_norm, pp.CurrentDirectory.DosPath, pp_curdir)) return st;
     if (NTSTATUS st = read_pp_ustr(ProcessParameters, pp_norm, pp.ImagePathName, pp_image)) return st;
     if (NTSTATUS st = read_pp_ustr(ProcessParameters, pp_norm, pp.CommandLine, pp_cmd)) return st;
     if (pp_avail >= offsetof(UP_RUPP_, WindowTitle) + sizeof(UNICODE_STRING)) {
         if (NTSTATUS st = read_pp_ustr(ProcessParameters, pp_norm, pp.WindowTitle, pp_title)) return st;
+    }
+    if (pp_avail >= offsetof(UP_RUPP_, DesktopInfo) + sizeof(UNICODE_STRING)) {
+        if (NTSTATUS st = read_pp_ustr(ProcessParameters, pp_norm, pp.DesktopInfo, pp_desktop)) return st;
+    }
+    if (pp_avail >= offsetof(UP_RUPP_, ShellInfo) + sizeof(UNICODE_STRING)) {
+        if (NTSTATUS st = read_pp_ustr(ProcessParameters, pp_norm, pp.ShellInfo, pp_shell)) return st;
     }
     if (pp_avail >= offsetof(UP_RUPP_, RuntimeData) + sizeof(UNICODE_STRING)) {
         if (NTSTATUS st = read_pp_bytes(ProcessParameters, pp_norm, pp.RuntimeData, pp_runtime)) return st;
@@ -3471,6 +3635,23 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
     opt.proc_inherit = proc_inherit;
     opt.thread_inherit = thread_inherit;
     ULONG win_flags = pp_avail >= offsetof(UP_RUPP_, WindowFlags) + sizeof(ULONG) ? pp.WindowFlags : 0;
+    if (pp_avail >= offsetof(UP_RUPP_, ShowWindowFlags) + sizeof(ULONG)) {
+        opt.has_startup = true;
+        opt.si_x = pp.StartingX; opt.si_y = pp.StartingY;
+        opt.si_xsize = pp.CountX; opt.si_ysize = pp.CountY;
+        opt.si_xchars = pp.CountCharsX; opt.si_ychars = pp.CountCharsY;
+        opt.si_fill = pp.FillAttribute; opt.si_flags = pp.WindowFlags;
+        opt.si_show = (WORD)pp.ShowWindowFlags;
+        if (pp_avail >= offsetof(UP_RUPP_, DesktopInfo) + sizeof(UNICODE_STRING) && pp.DesktopInfo.Buffer) {
+            opt.si_desktop = pp_desktop; opt.has_desktop = true;
+        }
+        if (pp_avail >= offsetof(UP_RUPP_, WindowTitle) + sizeof(UNICODE_STRING) && pp.WindowTitle.Buffer) {
+            opt.si_title = pp_title; opt.has_title = true;
+        }
+        if (pp_avail >= offsetof(UP_RUPP_, ShellInfo) + sizeof(UNICODE_STRING) && pp.ShellInfo.Buffer) {
+            opt.si_reserved = pp_shell; opt.has_reserved = true;
+        }
+    }
     bool explicit_std = (win_flags & 0x100u /* STARTF_USESTDHANDLES */) != 0 ||
         pp.StandardInput != nullptr || pp.StandardOutput != nullptr || pp.StandardError != nullptr;
     if (explicit_std) {

@@ -3,19 +3,32 @@
 
 /* ------------------------------------------------------------------ messages */
 
-/* HWND_BROADCAST: every top-level window of the session (other processes' too, as on Windows: a program
- * announcing itself with a registered message reaches its other instances) */
+/* HWND_BROADCAST (0xFFFF) and HWND_TOPMOST (-1): every top-level window of the session (other processes'
+ * too, as on Windows). Private WM_USER..0xBFFF messages are never broadcast. */
+static inline bool is_broadcast_hwnd(HWND h) { return h == (HWND)(LONG_PTR)0xFFFF || h == (HWND)(LONG_PTR)-1; }
+static inline bool is_broadcast_msg(UINT m) { return m < 0x0400u || m >= 0xC000u; }
+static void broadcast_local_targets(std::vector<HWND> &list)
+{
+    pthread_mutex_lock(&win_lock);
+    sorted_children(NULL, list);
+    FOR_WINDOWS(c) {
+        if (!c->destroyed && !c->message_only && c->parent && (c->style & WS_POPUP))
+            list.push_back(c->hwnd);
+    }
+    pthread_mutex_unlock(&win_lock);
+}
 static void broadcast_send(UINT m, WPARAM w, LPARAM l, uint8_t from, UINT flags, UINT timeout)
 {
+    if (!is_broadcast_msg(m)) return;
     std::vector<HWND> list;
-    pthread_mutex_lock(&win_lock); sorted_children(NULL, list); pthread_mutex_unlock(&win_lock);
+    broadcast_local_targets(list);
     foreign_toplevels(list);
     LRESULT r;
     for (HWND h : list) send_message_ex(h, m, w, l, from, flags, timeout, &r);
 }
 static inline LRESULT send_api(HWND h, UINT m, WPARAM w, LPARAM l, uint8_t from)
 {
-    if (h == (HWND)(LONG_PTR)0xFFFF) { broadcast_send(m, w, l, from, 0, XM_NO_TIMEOUT); return 0; }
+    if (is_broadcast_hwnd(h)) { broadcast_send(m, w, l, from, 0, XM_NO_TIMEOUT); return 0; }
     return send_message_from(h, m, w, l, from);
 }
 /* SendMessageA/W: the parameters translated for the window procedure's kind (bug: A was W) */
@@ -28,7 +41,7 @@ static WINAPI LRESULT tt_SendMessageA(HWND h, UINT m, WPARAM w, LPARAM l) { retu
 static BOOL smto(HWND h, UINT m, WPARAM w, LPARAM l, UINT f, UINT t, DWORD_PTR *r, uint8_t from)
 {
     LRESULT x;
-    if (h == (HWND)(LONG_PTR)0xFFFF) { broadcast_send(m, w, l, from, f, t); if (r) *r = 0; return TRUE; }
+    if (is_broadcast_hwnd(h)) { broadcast_send(m, w, l, from, f, t); if (r) *r = 0; return TRUE; }
     if (!send_message_ex(h, m, w, l, from ? from : 2, f, t == XM_NO_TIMEOUT ? t - 1 : t, &x)) return FALSE;
     if (r) *r = (DWORD_PTR)x;
     return TRUE;
@@ -123,9 +136,10 @@ bool tt_user32::xcall(HWND h, uint32_t op, uint64_t wp, uint64_t lp, uint64_t a0
  * thread's gets it as a sent message without the sender waiting */
 static BOOL send_async(HWND h, UINT m, WPARAM w, LPARAM l, SENDASYNCPROC_ cb, ULONG_PTR data, int kind, uint8_t from)
 {
-    if ((uintptr_t)h == 0xFFFF) {                   /* HWND_BROADCAST: every top-level window, other processes' too */
+    if (is_broadcast_hwnd(h)) {                   /* HWND_BROADCAST / HWND_TOPMOST: every top-level window */
+        if (!is_broadcast_msg(m)) return TRUE;
         std::vector<HWND> list;
-        pthread_mutex_lock(&win_lock); sorted_children(NULL, list); pthread_mutex_unlock(&win_lock);
+        broadcast_local_targets(list);
         foreign_toplevels(list);
         for (HWND t : list) send_async(t, m, w, l, cb, data, kind, from);
         return TRUE;
@@ -249,9 +263,10 @@ WINAPI BOOL tt_user32::tt_PostMessageW(HWND h, UINT m, WPARAM wp, LPARAM lp)
     if (!h) return queue_post(tt_ensure_thread(), NULL, m, wp, lp);
     tt_window *w = tt_window_get(h);
     if (__builtin_expect(w != NULL, 1)) return queue_post(w->thread, h, m, wp, lp);
-    if (h == (HWND)(LONG_PTR)0xFFFF) {   /* HWND_BROADCAST: every top-level window of the session */
+    if (is_broadcast_hwnd(h)) {   /* HWND_BROADCAST / HWND_TOPMOST: every top-level window of the session */
+        if (!is_broadcast_msg(m)) return TRUE;
         std::vector<HWND> list;
-        pthread_mutex_lock(&win_lock); sorted_children(NULL, list); pthread_mutex_unlock(&win_lock);
+        broadcast_local_targets(list);
         for (HWND t : list) if (tt_window *x = tt_window_get(t)) queue_post(x->thread, t, m, wp, lp);
         std::vector<HWND> others; foreign_toplevels(others);
         for (HWND t : others) xproc_post(t, m, wp, lp);
@@ -416,11 +431,14 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
     struct tt_msgq *q = my_queue();
     uint32_t mask = qsmask ? qsmask : 0xFFFF;
     if (mask & QS_POSTMESSAGE_) mask |= QS_ALLPOSTMESSAGE_ | QS_TIMER_ | QS_HOTKEY_;   /* PM_QS_POSTMESSAGE covers timers and hot keys */
+    if (mask & QS_RAWINPUT_) mask |= QS_KEY_ | QS_MOUSEMOVE_ | QS_MOUSEBUTTON_;   /* Windows PeekMessage treats QS_RAWINPUT as covering hardware input */
     /* the "new" bits go before the sent messages are handled: one sent meanwhile keeps its
      * QS_SENDMESSAGE (bug: cleared after, a message sent in between was neither handled nor new, and
      * MsgWaitForMultipleObjects slept while the sender waited) */
     if (__atomic_load_n(&q->changed, __ATOMIC_RELAXED) & mask) __atomic_and_fetch(&q->changed, ~(mask & 0xFFFF), __ATOMIC_ACQ_REL);
+    bool had_sent = __atomic_load_n(&q->sent, __ATOMIC_ACQUIRE) != nullptr;
     process_sent(q);
+    if (had_sent && qsmask) return false;   /* Windows: PeekMessage with PM_QS_* returns FALSE after dispatching sent messages */
     /* a timer is due: the lock is taken only then (games poll PeekMessage every frame, often with
      * a timer set that is not due) */
     uint64_t due = __atomic_load_n(&q->earliest_due, __ATOMIC_RELAXED), tnow = due != ~0ull ? now_ms() : 0;
@@ -1071,7 +1089,7 @@ static bool timer_proc_known(void *proc)
 /* DispatchMessageA/W: the message translated from the retrieving API's kind to the procedure's */
 static LRESULT dispatch_message(const MSG *m, bool unicode)
 {
-    if ((m->message == WM_TIMER || m->message == 0x0118 /* WM_SYSTIMER */) && m->lParam) {
+    if (m->message == WM_TIMER && m->lParam) {
         /* only a procedure a timer of this thread was set with (Windows validates it: a posted WM_TIMER, from
          * another process too, must not make DispatchMessage call any address). Wrap in tt_seh_guard to match
          * Windows user-mode callback dispatch catching exceptions thrown inside TIMERPROC. */
@@ -1092,6 +1110,10 @@ static LRESULT dispatch_message(const MSG *m, bool unicode)
     }
     tt_window *w = tt_window_get(m->hwnd);
     if (!w) return 0;
+    if (w->thread != tt_ensure_thread()) {
+        if (pointer_message(m->message, m->wParam, m->lParam)) tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */);
+        return 0;
+    }
     if (m->message != WM_PAINT) {
         uint16_t src = msg_src_take(m);
         uint32_t prev_dev = cur_input_src_device, prev_org = cur_input_src_origin;

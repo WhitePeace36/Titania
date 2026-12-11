@@ -25,28 +25,31 @@ static WINAPI BOOL tt_CloseWindow(HWND h)
 }
 
 /* DragDetect: with the mouse captured, TRUE once the pointer leaves the SM_CXDRAG x SM_CYDRAG box around
- * pt (screen coordinates), FALSE when the left button comes up first or the capture is lost */
+ * pt, FALSE when the left button comes up first, is not held, or capture is lost. Windows compares raw
+ * WM_MOUSEMOVE lParam coordinates directly against pt (verified by Wine user32:win test_DragDetect). */
 static WINAPI BOOL tt_DragDetect(HWND h, POINT pt)
 {
     if (!tt_window_get(h)) { set_error(ERROR_INVALID_WINDOW_HANDLE_); return FALSE; }
     auto metric = u32<int (WINAPI *)(int)>("GetSystemMetrics");
     int dx = metric(68 /* SM_CXDRAG */), dy = metric(69 /* SM_CYDRAG */);
     auto peek = u32<BOOL (WINAPI *)(MSG *, HWND, UINT, UINT, UINT)>("PeekMessageW");
-    auto to_screen = u32<BOOL (WINAPI *)(HWND, POINT *)>("ClientToScreen");
     auto get_capture = u32<HWND (WINAPI *)(void)>("GetCapture");
+    auto get_ks = u32<SHORT (WINAPI *)(int)>("GetKeyState");
+    auto get_aks = u32<SHORT (WINAPI *)(int)>("GetAsyncKeyState");
+    auto lbutton_down = [&]() { return ((get_ks(0x01 /* VK_LBUTTON */) | get_aks(0x01)) & 0x8000) != 0; };
     u32<HWND (WINAPI *)(HWND)>("SetCapture")(h);
     BOOL result = FALSE;
     for (bool done = false; !done; ) {
         MSG m;
         while (peek(&m, nullptr, 0x0200, 0x020E /* WM_MOUSEFIRST..WM_MOUSELAST */, 1 /* PM_REMOVE */)) {
-            if (m.message == 0x0202 /* WM_LBUTTONUP */) { done = true; break; }
+            if (m.message == 0x0202 /* WM_LBUTTONUP */ || m.message == 0x0205 /* WM_RBUTTONUP */) { done = true; break; }
             if (m.message == 0x0200 /* WM_MOUSEMOVE */) {
                 POINT p = { (short)(m.lParam & 0xFFFF), (short)((m.lParam >> 16) & 0xFFFF) };
-                if (m.hwnd) to_screen(m.hwnd, &p);
-                if (p.x < pt.x - dx || p.x > pt.x + dx || p.y < pt.y - dy || p.y > pt.y + dy) { result = TRUE; done = true; break; }
+                if (p.x <= pt.x - dx || p.x >= pt.x + dx || p.y <= pt.y - dy || p.y >= pt.y + dy) { result = TRUE; done = true; break; }
             }
         }
-        if (done || get_capture() != h) break;
+        if (done || get_capture() != h || !lbutton_down() || peek(&m, nullptr, 0x0012, 0x0012 /* WM_QUIT */, 0 /* PM_NOREMOVE */))
+            break;
         u32<BOOL (WINAPI *)(void)>("WaitMessage")();
     }
     if (get_capture() == h) u32<BOOL (WINAPI *)(void)>("ReleaseCapture")();
