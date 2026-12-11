@@ -865,7 +865,9 @@ public:
         std::vector<ShutdownAsyncAction *> actions;
         pthread_mutex_lock(&lock_);
         state_ = QState::ShutDown;
-        actions.swap(shutdown_actions_);
+        for (auto *a : shutdown_actions_) {
+            if (a) { a->addref_internal(); actions.push_back(a); }
+        }
         pthread_mutex_unlock(&lock_);
 
         for (auto *a : actions) {
@@ -1376,13 +1378,14 @@ public:
 HRESULT create_dq_controller_impl(DispatcherQueueOptions_ options, IDispatcherQueueController_CM **out)
 {
     if (!out) return E_POINTER;
-    *out = nullptr;
     if (options.dwSize != sizeof(DispatcherQueueOptions_)) return E_INVALIDARG;
     if (options.threadType != DQTYPE_DEDICATED_ && options.threadType != DQTYPE_CURRENT_) return E_INVALIDARG;
-    if (options.apartmentType < DQTAT_NONE_ || options.apartmentType > DQTAT_STA_) return E_INVALIDARG;
+    if (options.threadType == DQTYPE_DEDICATED_ &&
+        (options.apartmentType < DQTAT_NONE_ || options.apartmentType > DQTAT_STA_))
+        return E_INVALIDARG;
+    *out = nullptr;
 
     if (options.threadType == DQTYPE_CURRENT_) {
-        if (options.apartmentType != DQTAT_NONE_) return E_INVALIDARG;
         DWORD tid = cm_current_tid();
         pthread_mutex_lock(&g_dq_table_lock);
         for (const auto &p : g_tid_queues) {
@@ -1576,18 +1579,30 @@ HRESULT WINAPI DqcStaticsTearOff::CreateOnDedicatedThread(IDispatcherQueueContro
 
 HRESULT dq_factory(const GUID &iid, void **out)
 {
-    DispatcherQueueFactory *s = new DispatcherQueueFactory();
-    HRESULT hr = s->QueryInterface(iid, out);
-    s->Release();
-    return hr;
+    static DispatcherQueueFactory *cached = nullptr;
+    DispatcherQueueFactory *s = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (!s) {
+        auto *fresh = new (std::nothrow) DispatcherQueueFactory();
+        if (!fresh) return E_OUTOFMEMORY;
+        DispatcherQueueFactory *exp = nullptr;
+        if (__atomic_compare_exchange_n(&cached, &exp, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) s = fresh;
+        else { fresh->Release(); s = exp; }
+    }
+    return s->QueryInterface(iid, out);
 }
 
 HRESULT dqc_factory(const GUID &iid, void **out)
 {
-    DispatcherQueueControllerFactory *s = new DispatcherQueueControllerFactory();
-    HRESULT hr = s->QueryInterface(iid, out);
-    s->Release();
-    return hr;
+    static DispatcherQueueControllerFactory *cached = nullptr;
+    DispatcherQueueControllerFactory *s = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (!s) {
+        auto *fresh = new (std::nothrow) DispatcherQueueControllerFactory();
+        if (!fresh) return E_OUTOFMEMORY;
+        DispatcherQueueControllerFactory *exp = nullptr;
+        if (__atomic_compare_exchange_n(&cached, &exp, fresh, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) s = fresh;
+        else { fresh->Release(); s = exp; }
+    }
+    return s->QueryInterface(iid, out);
 }
 
 /* ---- twinapi.appcore.dll: AppState & AppConstrained change notification registration table */
