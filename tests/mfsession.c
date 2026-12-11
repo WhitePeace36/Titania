@@ -779,10 +779,12 @@ static void test_sinks_basic(void)
     t = video_type(&MFVideoFormat_NV12, 64, 48);
     CHECK(IMFMediaTypeHandler_IsMediaTypeSupported(h, t, NULL) == MF_E_INVALIDMEDIATYPE);
     IMFMediaType_Release(t);
-    CHECK(IMFMediaTypeHandler_GetCurrentMediaType(h, &t) == MF_E_NOT_INITIALIZED);
+    t = NULL;
+    CHECK(IMFMediaTypeHandler_GetCurrentMediaType(h, &t) == S_OK && t != NULL);
+    if (t) IMFMediaType_Release(t);
     {
         IMFSample *smp = make_sample("abcd", 4, 0, 0);
-        CHECK(IMFStreamSink_ProcessSample(ss, smp) == MF_E_INVALIDMEDIATYPE);   /* no current type yet */
+        CHECK(IMFStreamSink_ProcessSample(ss, smp) == MF_E_INVALIDREQUEST);   /* stopped sink */
         IMFSample_Release(smp);
     }
     MFCreatePresentationClock(&clock);

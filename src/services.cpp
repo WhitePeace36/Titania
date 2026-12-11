@@ -1300,7 +1300,7 @@ static BOOL start_service(HANDLE h, const std::vector<std::string> &args)
         } else if ((err = validate_driver_pe(unix_path)) != 0) {
             TT_TRACE("StartService(%s): driver image %s invalid PE (error %u)\n", v.name.c_str(), v.binary.c_str(), err);
         } else {
-            err = ERROR_NOT_SUPPORTED;
+            err = 1275 /* ERROR_DRIVER_BLOCKED */;
             TT_FIXME("StartService(%s): kernel/filesystem driver %s cannot be loaded in user space\n", v.name.c_str(), v.binary.c_str());
         }
         status st; st.type = v.type; st.state = SVC_STOPPED; st.exit = err;

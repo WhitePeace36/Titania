@@ -764,17 +764,21 @@ static void test_kernel_driver(SC_HANDLE scm)
     CHECK(ChangeServiceConfigW(drv, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, x86_pe, NULL, NULL, NULL, NULL, NULL, NULL));
     SetLastError(0xdeadbeef); CHECK(!StartServiceW(drv, 0, NULL) && GetLastError() == ERROR_BAD_EXE_FORMAT);
 
-    /* 4f. Valid native x64 PE32+ driver -> honest ERROR_NOT_SUPPORTED (quoted DOS path, \??\ path, .. + trailing dot normalization) */
+#ifndef ERROR_DRIVER_BLOCKED
+#define ERROR_DRIVER_BLOCKED 1275
+#endif
+
+    /* 4f. Valid native x64 PE32+ driver -> honest ERROR_DRIVER_BLOCKED (quoted DOS path, \??\ path, .. + trailing dot normalization) */
     CHECK(ChangeServiceConfigW(drv, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, quoted_x64, NULL, NULL, NULL, NULL, NULL, NULL));
-    SetLastError(0xdeadbeef); CHECK(!StartServiceW(drv, 0, NULL) && GetLastError() == ERROR_NOT_SUPPORTED);
-    /* SERVICE_FILE_SYSTEM_DRIVER with valid x64 PE -> ERROR_NOT_SUPPORTED too */
-    SetLastError(0xdeadbeef); CHECK(!StartServiceW(fsdrv, 0, NULL) && GetLastError() == ERROR_NOT_SUPPORTED);
+    SetLastError(0xdeadbeef); CHECK(!StartServiceW(drv, 0, NULL) && GetLastError() == ERROR_DRIVER_BLOCKED);
+    /* SERVICE_FILE_SYSTEM_DRIVER with valid x64 PE -> ERROR_DRIVER_BLOCKED too */
+    SetLastError(0xdeadbeef); CHECK(!StartServiceW(fsdrv, 0, NULL) && GetLastError() == ERROR_DRIVER_BLOCKED);
 
     /* DOS ".." and trailing-dot canonicalization */
     WCHAR dot_x64[MAX_PATH + 32];
     swprintf(dot_x64, MAX_PATH + 32, L"%lssub_524\\..\\t524_x64.sys.", tmp);
     CHECK(ChangeServiceConfigW(drv, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, dot_x64, NULL, NULL, NULL, NULL, NULL, NULL));
-    SetLastError(0xdeadbeef); CHECK(!StartServiceW(drv, 0, NULL) && GetLastError() == ERROR_NOT_SUPPORTED);
+    SetLastError(0xdeadbeef); CHECK(!StartServiceW(drv, 0, NULL) && GetLastError() == ERROR_DRIVER_BLOCKED);
 
     /* \SystemRoot\ and relative System32\drivers\ resolution (using Sysnative on i386 so the file lands in real System32\drivers) */
     WCHAR sys_drv_dir[MAX_PATH], sys_drv_file[MAX_PATH];
@@ -792,10 +796,10 @@ static void test_kernel_driver(SC_HANDLE scm)
 
         CHECK(ChangeServiceConfigW(drv, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, L"%SystemRoot%\\System32\\drivers\\t524_sys.sys", NULL, NULL, NULL, NULL, NULL, NULL));
         CHECK(QueryServiceConfigW(drv, (QUERY_SERVICE_CONFIGW *)qbuf, sizeof qbuf, &qneed) && !_wcsicmp(qc->lpBinaryPathName, L"\\SystemRoot\\System32\\drivers\\t524_sys.sys"));
-        SetLastError(0xdeadbeef); CHECK(!StartServiceW(drv, 0, NULL) && GetLastError() == ERROR_NOT_SUPPORTED);
+        SetLastError(0xdeadbeef); CHECK(!StartServiceW(drv, 0, NULL) && GetLastError() == ERROR_DRIVER_BLOCKED);
 
         CHECK(ChangeServiceConfigW(drv, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, SERVICE_NO_CHANGE, L"System32\\drivers\\t524_sys.sys", NULL, NULL, NULL, NULL, NULL, NULL));
-        SetLastError(0xdeadbeef); CHECK(!StartServiceW(drv, 0, NULL) && GetLastError() == ERROR_NOT_SUPPORTED);
+        SetLastError(0xdeadbeef); CHECK(!StartServiceW(drv, 0, NULL) && GetLastError() == ERROR_DRIVER_BLOCKED);
         DeleteFileW(sys_drv_file);
     }
 
@@ -803,7 +807,7 @@ static void test_kernel_driver(SC_HANDLE scm)
     SERVICE_STATUS dst = { 0 };
     SERVICE_STATUS_PROCESS dsp = { 0 }; DWORD dspn = 0;
     CHECK(QueryServiceStatus(drv, &dst) && dst.dwServiceType == SERVICE_KERNEL_DRIVER &&
-          dst.dwCurrentState == SERVICE_STOPPED && dst.dwWin32ExitCode == ERROR_NOT_SUPPORTED);
+          dst.dwCurrentState == SERVICE_STOPPED && dst.dwWin32ExitCode == ERROR_DRIVER_BLOCKED);
     CHECK(QueryServiceStatusEx(drv, SC_STATUS_PROCESS_INFO, (BYTE *)&dsp, sizeof dsp, &dspn) &&
           dsp.dwServiceType == SERVICE_KERNEL_DRIVER && dsp.dwCurrentState == SERVICE_STOPPED && dsp.dwProcessId == 0);
     SetLastError(0xdeadbeef);

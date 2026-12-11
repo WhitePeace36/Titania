@@ -23,8 +23,8 @@
 
 using namespace tt_mfattr;
 
-constexpr HRESULT MF_E_NO_AUDIO_PLAYBACK_DEVICE = (HRESULT)0xC00D4E84, E_ABORT_ = (HRESULT)0x80004004;
-enum : DWORD { MEDIASINK_FIXED_STREAMS = 1, MEDIASINK_RATELESS = 4 };
+constexpr HRESULT MF_E_NO_AUDIO_PLAYBACK_DEVICE = (HRESULT)0xC00D4E84, MF_E_STATE_TRANSITION_PENDING = (HRESULT)0xC00D36DC, E_ABORT_ = (HRESULT)0x80004004;
+enum : DWORD { MEDIASINK_FIXED_STREAMS = 1, MEDIASINK_RATELESS = 4, MEDIASINK_CAN_PREROLL = 16 };
 
 namespace {
 template <class T> struct ComBox {
@@ -133,7 +133,7 @@ constexpr const GUID &IID_IAudioRenderClient_mf = tt_wasapi::IID_IAudioRenderCli
 
 /* ================================================================== the sink framework */
 
-namespace {
+namespace tt_mfsinks {
 class Sink;
 
 /* what differs between the sinks */
@@ -210,6 +210,15 @@ public:
     HRESULT WINAPI OnClockRestart(LONGLONG system) override;
     HRESULT WINAPI OnClockSetRate(LONGLONG system, float rate) override;
 };
+class PrerollSink final : public tt::Com<PrerollSink, tt_mf_ifaces::IMFMediaSinkPreroll_> {
+public:
+    Sink *sink;
+    explicit PrerollSink(Sink *s) : sink(s) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI NotifyPreroll(LONGLONG start_time) override;
+};
 class Services final : public tt::Com<Services, IMFGetService_> {
 public:
     Sink *sink;
@@ -254,6 +263,7 @@ public:
     Renderer *r_;
     StreamSink stream_{ this };
     ClockSink clock_sink_{ this };
+    PrerollSink preroll_{ this };
     Services services_{ this };
     SinkEventGen events_{ this };
     SinkTimerCb timer_cb_{ this };
@@ -265,8 +275,11 @@ public:
     ComRef<IMFPresentationTimeSource_> time_source_;   /* tear-off, made on first use */
     IMFMediaType_ *current_ = nullptr;
     std::deque<Item> items_;
-    enum State { STOPPED, RUNNING, PAUSED } state_ = STOPPED;
+    enum State { STOPPED, PREROLLING, PREROLLED, RUNNING, PAUSED } state_ = STOPPED;
     bool shutdown_ = false, thread_running_ = false, has_presenter_tid_ = false;
+    int preroll_samples_ = 0;
+    LONGLONG preroll_dur_ = 0;
+    bool preroll_has_dur_ = false;
     pthread_t presenter_tid_ = 0;
     std::vector<pthread_t> render_tids_;   /* threads currently inside r_->render() */
     int outstanding_ = 0;   /* sample requests not yet answered */
@@ -298,7 +311,7 @@ public:
     size_t queued_samples() { size_t n = 0; for (auto &i : items_) if (i.sample) n++; return n; }
     void request_more()
     {
-        if (shutdown_ || state_ == STOPPED) return;
+        if (shutdown_ || state_ != RUNNING) return;
         while ((size_t)outstanding_ + queued_samples() < r_->target()) {
             outstanding_++;
             stream_.event(MEStreamSinkRequestSample);
@@ -464,8 +477,10 @@ public:
             *out = ts.export_ref();
             return S_OK;
         }
-        if (*piid == tt_mf_ifaces::IID_IMFMediaSinkPreroll ||
-            *piid == tt_mf_ifaces::IID_IMFStreamingSinkConfig ||
+        if (*piid == tt_mf_ifaces::IID_IMFMediaSinkPreroll) {
+            *out = &preroll_; AddRef(); return S_OK;
+        }
+        if (*piid == tt_mf_ifaces::IID_IMFStreamingSinkConfig ||
             *piid == tt_mf_ifaces::IID_IMFRealTimeClient ||
             *piid == tt_mf_ifaces::IID_IMFRealTimeClientEx ||
             *piid == tt_mf_ifaces::IID_IMFQualityAdvise ||
@@ -488,7 +503,8 @@ public:
         if (!caps) return E_POINTER;
         tt::ScopedLock l(lock_);
         if (shutdown_) return MF_E_SHUTDOWN;
-        *caps = (DWORD)MEDIASINK_FIXED_STREAMS | (r_->rateless() ? (DWORD)MEDIASINK_RATELESS : 0u);
+        *caps = (DWORD)MEDIASINK_FIXED_STREAMS | (r_->rateless() ? (DWORD)MEDIASINK_RATELESS : 0u) |
+                (r_->time_source() ? (DWORD)MEDIASINK_CAN_PREROLL : 0u);
         return S_OK;
     }
     HRESULT WINAPI AddStreamSink(DWORD, IMFMediaType_ *, IMFStreamSink_ **out) override
@@ -528,6 +544,16 @@ public:
     }
     HRESULT WINAPI SetPresentationClock(IMFPresentationClock_ *clock) override
     {
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_) return MF_E_SHUTDOWN;
+        }
+        if (clock && r_->time_source()) {
+            IMFPresentationTimeSource_ *ts = nullptr;
+            HRESULT thr = clock->GetTimeSource(&ts);
+            if (ts) ts->Release();
+            if (thr < 0 || !ts) return MF_E_CLOCK_NO_TIME_SOURCE;
+        }
         ComRef<IMFPresentationClock_> next, old;
         if (!ComRef<IMFPresentationClock_>::retain(clock, next)) return E_OUTOFMEMORY;
         ComRef<IMFTimer_> next_t, old_t;
@@ -724,6 +750,8 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
 {
     if (!sample) return E_POINTER;
     sample->AddRef();
+    LONGLONG sample_dur = 0;
+    bool sample_has_dur = (sample->GetSampleDuration(&sample_dur) >= 0 && sample_dur > 0);
     HRESULT hr = S_OK;
     bool render_sync = false;
     {
@@ -731,7 +759,33 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
         if (sink->shutdown_) hr = MF_E_STREAMSINK_REMOVED;
         else if (!sink->current_ && (sink->state_ == Sink::STOPPED || !sink->r_->has_default_type())) hr = MF_E_INVALIDMEDIATYPE;
         else if (sink->state_ == Sink::STOPPED) hr = MF_E_INVALIDREQUEST;
-        else if (sink->r_->rateless()) {
+        else if (sink->state_ == Sink::PREROLLING || sink->state_ == Sink::PREROLLED) {
+            if (sink->outstanding_) sink->outstanding_--;
+            sink->items_.push_back({ sample, {} });
+            if (sink->state_ == Sink::PREROLLING) {
+                if (sample_has_dur) {
+                    sink->preroll_has_dur_ = true;
+                    sink->preroll_dur_ += sample_dur;
+                }
+                sink->preroll_samples_++;
+                if (!sink->preroll_has_dur_) {
+                    if (sink->preroll_samples_ >= 2) {
+                        sink->outstanding_++;
+                        sink->stream_.event(MEStreamSinkRequestSample);
+                        sink->stream_.event(MEStreamSinkPrerolled);
+                        sink->state_ = Sink::PREROLLED;
+                    }
+                } else if (sink->preroll_samples_ >= 2) {
+                    if (sink->preroll_dur_ >= 2000000LL) {
+                        sink->stream_.event(MEStreamSinkPrerolled);
+                        sink->state_ = Sink::PREROLLED;
+                    } else {
+                        sink->outstanding_++;
+                        sink->stream_.event(MEStreamSinkRequestSample);
+                    }
+                }
+            }
+        } else if (sink->r_->rateless()) {
             /* Rateless sinks (e.g. SampleGrabber with ignore_clock) render synchronously in both
              * RUNNING and PAUSED states (verified: Wine mf.c:6060-6068), while deferring request_more()
              * until RUNNING. Track render_tids_ so Shutdown() waits for any in-flight sync render. */
@@ -810,10 +864,18 @@ HRESULT WINAPI ClockSink::OnClockStart(LONGLONG system, LONGLONG offset)
 {
     ComRef<IMFTimer_> t;
     ComRef<tt::IUnknown> k;
+    ComRef<IMFPresentationTimeSource_> ts;
     std::deque<Item> dropped;
     {
         tt::ScopedLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
+        if (sink->state_ == Sink::PREROLLING) return MF_E_STATE_TRANSITION_PENDING;
+        ts = sink->time_source_;
+        bool was_prerolled = (sink->state_ == Sink::PREROLLED);
+        int preroll_cnt = sink->preroll_samples_;
+        sink->preroll_samples_ = 0;
+        sink->preroll_dur_ = 0;
+        sink->preroll_has_dur_ = false;
         bool is_seek = (sink->state_ == Sink::RUNNING) ||
                        (sink->state_ == Sink::PAUSED && offset != (LONGLONG)0x7fffffffffffffffLL);
         if (is_seek) {
@@ -826,8 +888,16 @@ HRESULT WINAPI ClockSink::OnClockStart(LONGLONG system, LONGLONG offset)
             }
         }
         sink->state_ = Sink::RUNNING;
-        sink->stream_.event(MEStreamSinkStarted);
-        sink->request_more();
+        if (was_prerolled) {
+            for (int i = 0; i < preroll_cnt; ++i) {
+                sink->outstanding_++;
+                sink->stream_.event(MEStreamSinkRequestSample);
+            }
+            sink->stream_.event(MEStreamSinkStarted);
+        } else {
+            sink->stream_.event(MEStreamSinkStarted);
+            sink->request_more();
+        }
         sink->wake();
     }
     if (t && k) t.get()->CancelTimer(k.get());
@@ -835,18 +905,30 @@ HRESULT WINAPI ClockSink::OnClockStart(LONGLONG system, LONGLONG offset)
     t.reset();
     if (!dropped.empty()) sink->drop_items(dropped, E_ABORT_, false);
     sink->schedule_timer();
+    if (ts) {
+        IMFClockStateSink_ *cs = nullptr;
+        if (ts.get()->QueryInterface(IID_IMFClockStateSink, (void **)&cs) >= 0 && cs) {
+            cs->OnClockStart(system, offset);
+            cs->Release();
+        }
+    }
     sink->r_->clock_start(system, offset);
     return S_OK;
 }
-HRESULT WINAPI ClockSink::OnClockStop(LONGLONG)
+HRESULT WINAPI ClockSink::OnClockStop(LONGLONG system)
 {
     ComRef<IMFTimer_> t;
     ComRef<tt::IUnknown> k;
+    ComRef<IMFPresentationTimeSource_> ts;
     std::deque<Item> dropped;
     {
         tt::ScopedLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
+        ts = sink->time_source_;
         sink->state_ = Sink::STOPPED;
+        sink->preroll_samples_ = 0;
+        sink->preroll_dur_ = 0;
+        sink->preroll_has_dur_ = false;
         dropped = std::move(sink->items_);
         sink->outstanding_ = 0;
         if (sink->timer_active_) {
@@ -861,31 +943,56 @@ HRESULT WINAPI ClockSink::OnClockStop(LONGLONG)
     t.reset();
     sink->drop_items(dropped, E_ABORT_);
     sink->stream_.event(MEStreamSinkStopped);
+    if (ts) {
+        IMFClockStateSink_ *cs = nullptr;
+        if (ts.get()->QueryInterface(IID_IMFClockStateSink, (void **)&cs) >= 0 && cs) {
+            cs->OnClockStop(system);
+            cs->Release();
+        }
+    }
     sink->r_->clock_stop();
     return S_OK;
 }
-HRESULT WINAPI ClockSink::OnClockPause(LONGLONG)
+HRESULT WINAPI ClockSink::OnClockPause(LONGLONG system)
 {
+    ComRef<IMFPresentationTimeSource_> ts;
     {
         tt::ScopedLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
+        ts = sink->time_source_;
         sink->state_ = Sink::PAUSED;
         sink->stream_.event(MEStreamSinkPaused);
+    }
+    if (ts) {
+        IMFClockStateSink_ *cs = nullptr;
+        if (ts.get()->QueryInterface(IID_IMFClockStateSink, (void **)&cs) >= 0 && cs) {
+            cs->OnClockPause(system);
+            cs->Release();
+        }
     }
     sink->r_->clock_pause();
     return S_OK;
 }
-HRESULT WINAPI ClockSink::OnClockRestart(LONGLONG)
+HRESULT WINAPI ClockSink::OnClockRestart(LONGLONG system)
 {
+    ComRef<IMFPresentationTimeSource_> ts;
     {
         tt::ScopedLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
+        ts = sink->time_source_;
         sink->state_ = Sink::RUNNING;
         sink->stream_.event(MEStreamSinkStarted);
         sink->request_more();
         sink->wake();
     }
     sink->schedule_timer();
+    if (ts) {
+        IMFClockStateSink_ *cs = nullptr;
+        if (ts.get()->QueryInterface(IID_IMFClockStateSink, (void **)&cs) >= 0 && cs) {
+            cs->OnClockRestart(system);
+            cs->Release();
+        }
+    }
     sink->r_->clock_restart();
     return S_OK;
 }
@@ -899,6 +1006,32 @@ HRESULT WINAPI ClockSink::OnClockSetRate(LONGLONG, float rate)
         sink->stream_.event(MEStreamSinkRateChanged, S_OK, &pv);
     }
     sink->r_->clock_rate(rate);
+    return S_OK;
+}
+
+HRESULT WINAPI PrerollSink::QueryInterface(const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    if (*piid == tt_mf_ifaces::IID_IMFMediaSinkPreroll) { *out = this; AddRef(); return S_OK; }
+    return sink->QueryInterface(*piid, out);
+}
+ULONG WINAPI PrerollSink::AddRef() { return sink->AddRef(); }
+ULONG WINAPI PrerollSink::Release() { return sink->Release(); }
+HRESULT WINAPI PrerollSink::NotifyPreroll(LONGLONG)
+{
+    tt::ScopedLock l(sink->lock_);
+    if (sink->shutdown_) return MF_E_SHUTDOWN;
+    if (sink->state_ != Sink::STOPPED) return MF_E_INVALIDREQUEST;
+    sink->state_ = Sink::PREROLLING;
+    sink->preroll_samples_ = 0;
+    sink->preroll_dur_ = 0;
+    sink->preroll_has_dur_ = false;
+    sink->outstanding_ += 2;
+    sink->stream_.event(MEStreamSinkRequestSample);
+    sink->stream_.event(MEStreamSinkRequestSample);
     return S_OK;
 }
 HRESULT WINAPI Services::QueryInterface(const GUID &iid, void **out)
@@ -1053,7 +1186,8 @@ public:
         return S_OK;
     }
 };
-}   /* namespace */
+}   /* namespace tt_mfsinks */
+using namespace tt_mfsinks;
 
 /* ================================================================== the sample grabber */
 
@@ -1167,7 +1301,13 @@ HRESULT create_grabber(IMFAttributes_ *attrs, IMFMediaSink_ **out)
     attrs->GetUnknown(TT_GRABBER_TYPE, IID_IMFMediaType, (void **)&t);
     attrs->GetUnknown(TT_GRABBER_CALLBACK, IID_IMFSampleGrabberSinkCallback, (void **)&cb);
     if (!t || !cb) { if (t) t->Release(); if (cb) cb->Release(); return E_UNEXPECTED_; }
-    *out = new Sink(new Grabber(t, cb, attrs));
+    Sink *s = new Sink(new Grabber(t, cb, attrs));
+    IMFMediaType_ *copy = nullptr;
+    if (tt_mf_create_media_type(&copy) >= 0 && copy) {
+        t->CopyAllItems(copy);
+        s->current_ = copy;
+    }
+    *out = s;
     t->Release(); cb->Release();
     return S_OK;
 }

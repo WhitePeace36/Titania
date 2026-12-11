@@ -307,6 +307,10 @@ TT_GUID(IID_IRawElementProviderSimple_,       0xd6dd68d1, 0x86fd, 0x4332, 0x86, 
 TT_GUID(IID_IRawElementProviderFragment_,     0xf7063da8, 0x8359, 0x439c, 0x92, 0x97, 0xbb, 0xc5, 0x29, 0x9a, 0x7d, 0x87);
 TT_GUID(IID_IRawElementProviderFragmentRoot_, 0x620ce2a5, 0xab8f, 0x40a9, 0x86, 0xcb, 0xde, 0x3c, 0x75, 0x59, 0x9b, 0x58);
 TT_GUID(IID_IRawElementProviderHwndOverride_, 0x1d5df27c, 0x8947, 0x4425, 0xb8, 0xd9, 0x79, 0x78, 0x7b, 0xb4, 0x60, 0xb8);
+TT_GUID(IID_IRawElementProviderAdviseEvents_, 0xa407b27b, 0x0f6d, 0x4427, 0x92, 0x92, 0x47, 0x3c, 0x7b, 0xf9, 0x32, 0x58);
+TT_GUID(IID_ILegacyIAccessibleProvider_,      0xe44c3566, 0x915d, 0x4070, 0x99, 0xc6, 0x04, 0x7b, 0xff, 0x5a, 0x08, 0xf5);
+TT_GUID(IID_IProxyProviderWinEventSink_,      0x4fd82b78, 0xa43e, 0x46ac, 0x98, 0x03, 0x0a, 0x69, 0x69, 0xc7, 0xc1, 0x83);
+TT_GUID(IID_IProxyProviderWinEventHandler_,   0x89592ad4, 0xf4e0, 0x43d5, 0xa3, 0xb6, 0xba, 0xd7, 0xe1, 0x11, 0xb4, 0x35);
 TT_GUID(IID_IAccessible_,                     0x618736e0, 0x3c3d, 0x11cf, 0x81, 0x0c, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71);
 TT_GUID(IID_IOleWindow_,                      0x00000114, 0x0000, 0x0000, 0xc0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 
@@ -349,6 +353,39 @@ struct IRawElementProviderFragment_ : IUnknown {
     virtual HRESULT WINAPI GetEmbeddedFragmentRoots(SAFEARRAY **pRetVal) = 0;
     virtual HRESULT WINAPI SetFocus() = 0;
     virtual HRESULT WINAPI get_FragmentRoot(IRawElementProviderFragmentRoot_ **pRetVal) = 0;
+};
+
+struct IRawElementProviderAdviseEvents_ : IUnknown {
+    virtual HRESULT WINAPI AdviseEventAdded(int eventId, SAFEARRAY *propertyIDs) = 0;
+    virtual HRESULT WINAPI AdviseEventRemoved(int eventId, SAFEARRAY *propertyIDs) = 0;
+};
+
+struct IAccessible_uia_;
+struct ILegacyIAccessibleProvider_ : IUnknown {
+    virtual HRESULT WINAPI Select(LONG flagsSelect) = 0;
+    virtual HRESULT WINAPI DoDefaultAction() = 0;
+    virtual HRESULT WINAPI SetValue(const WCHAR *szValue) = 0;
+    virtual HRESULT WINAPI GetIAccessible(IAccessible_uia_ **ppAccessible) = 0;
+    virtual HRESULT WINAPI get_ChildId(int *pRetVal) = 0;
+    virtual HRESULT WINAPI get_Name(BSTR *pszName) = 0;
+    virtual HRESULT WINAPI get_Value(BSTR *pszValue) = 0;
+    virtual HRESULT WINAPI get_Description(BSTR *pszDescription) = 0;
+    virtual HRESULT WINAPI get_Role(DWORD *pdwRole) = 0;
+    virtual HRESULT WINAPI get_State(DWORD *pdwState) = 0;
+    virtual HRESULT WINAPI get_Help(BSTR *pszHelp) = 0;
+    virtual HRESULT WINAPI get_KeyboardShortcut(BSTR *pszKeyboardShortcut) = 0;
+    virtual HRESULT WINAPI GetSelection(SAFEARRAY **pvarSelectedChildren) = 0;
+    virtual HRESULT WINAPI get_DefaultAction(BSTR *pszDefaultAction) = 0;
+};
+
+struct IProxyProviderWinEventSink_ : IUnknown {
+    virtual HRESULT WINAPI AddAutomationPropertyChangedEvent(IRawElementProviderSimple_ *pProvider, int id, VARIANT newValue) = 0;
+    virtual HRESULT WINAPI AddAutomationEvent(IRawElementProviderSimple_ *pProvider, int id) = 0;
+    virtual HRESULT WINAPI AddStructureChangedEvent(IRawElementProviderSimple_ *pProvider, int structureChangeType, SAFEARRAY *runtimeId) = 0;
+};
+
+struct IProxyProviderWinEventHandler_ : IUnknown {
+    virtual HRESULT WINAPI RespondToWinEvent(DWORD idWinEvent, HWND hwnd, LONG idObject, LONG idChild, IProxyProviderWinEventSink_ *pSink) = 0;
 };
 
 struct IOleWindow_uia_ : IUnknown {
@@ -680,7 +717,8 @@ static DWORD uia_current_pid()
 }
 
 static BSTR format_provider_description(HWND hwnd, const WCHAR *raw_desc,
-                                 const WCHAR *raw_nc = nullptr, const WCHAR *raw_hwnd = nullptr)
+                                 const WCHAR *raw_nc = nullptr, const WCHAR *raw_hwnd = nullptr,
+                                 bool nested_main = false, bool main_parent_link = false)
 {
     auto clean_desc = [](const WCHAR *raw, const char16_t *fallback) -> std::u16string {
         std::u16string d;
@@ -708,16 +746,29 @@ static BSTR format_provider_description(HWND hwnd, const WCHAR *raw_desc,
     char prefix[96];
     snprintf(prefix, sizeof(prefix), "[pid:%u,providerId:0x%x ",
              (unsigned)pid, (unsigned)(uint32_t)(uintptr_t)hwnd);
-    std::u16string out;
-    for (const char *p = prefix; *p; ++p) out.push_back((char16_t)(unsigned char)*p);
+    std::u16string pfx_u16;
+    for (const char *p = prefix; *p; ++p) pfx_u16.push_back((char16_t)(unsigned char)*p);
+    std::u16string out = pfx_u16;
     if (hwnd) {
-        out += u"Main:";
-        out += desc;
-        out += u" (unmanaged:titania);Nonclient:";
-        out += clean_desc(raw_nc, u"Nonclient");
-        out += u" (unmanaged:titania);Hwnd(parent link):";
-        out += clean_desc(raw_hwnd, u"Hwnd");
-        out += u" (unmanaged:titania)]";
+        if (nested_main) {
+            out += main_parent_link ? u"Main(parent link):Nested " : u"Main:Nested ";
+            out += pfx_u16;
+            out += u"Main(parent link):";
+            out += desc;
+            out += u" (unmanaged:titania)];Nonclient:";
+            out += clean_desc(raw_nc, u"Nonclient");
+            out += main_parent_link ? u" (unmanaged:titania);Hwnd:" : u" (unmanaged:titania);Hwnd(parent link):";
+            out += clean_desc(raw_hwnd, u"Hwnd");
+            out += u" (unmanaged:titania)]";
+        } else {
+            out += u"Main:";
+            out += desc;
+            out += u" (unmanaged:titania);Nonclient:";
+            out += clean_desc(raw_nc, u"Nonclient");
+            out += u" (unmanaged:titania);Hwnd(parent link):";
+            out += clean_desc(raw_hwnd, u"Hwnd");
+            out += u" (unmanaged:titania)]";
+        }
     } else {
         out += u"Main(parent link):";
         out += desc;
@@ -1040,7 +1091,9 @@ struct UiaEventSub {
     int scope = Scope_Element;
     std::vector<int> prop_ids;
     std::vector<int> cache_props;
+    std::vector<int> root_rt_id;
     std::vector<HWND> windows;
+    std::unordered_set<HWND> advised_focus_hwnds;
     HWND root_hwnd = nullptr;
     ProviderHolder *root_prov_holder = nullptr;
     UiaEventCallback_ c_callback = nullptr;
@@ -1560,34 +1613,135 @@ int role_to_control_type(LONG role)
     }
 }
 
+} // anonymous namespace
+namespace tt_uia {
+
+class UiaIAccessibleProvider;
+class LegacyAccTearOff final : public ILegacyIAccessibleProvider_ {
+    UiaIAccessibleProvider *owner_;
+public:
+    explicit LegacyAccTearOff(UiaIAccessibleProvider *o) : owner_(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI Select(LONG flagsSelect) override;
+    HRESULT WINAPI DoDefaultAction() override;
+    HRESULT WINAPI SetValue(const WCHAR *szValue) override;
+    HRESULT WINAPI GetIAccessible(IAccessible_uia_ **ppAccessible) override;
+    HRESULT WINAPI get_ChildId(int *pRetVal) override;
+    HRESULT WINAPI get_Name(BSTR *pszName) override;
+    HRESULT WINAPI get_Value(BSTR *pszValue) override;
+    HRESULT WINAPI get_Description(BSTR *pszDescription) override;
+    HRESULT WINAPI get_Role(DWORD *pdwRole) override;
+    HRESULT WINAPI get_State(DWORD *pdwState) override;
+    HRESULT WINAPI get_Help(BSTR *pszHelp) override;
+    HRESULT WINAPI get_KeyboardShortcut(BSTR *pszKeyboardShortcut) override;
+    HRESULT WINAPI GetSelection(SAFEARRAY **pvarSelectedChildren) override;
+    HRESULT WINAPI get_DefaultAction(BSTR *pszDefaultAction) override;
+};
+
+class AccFragmentTearOff final : public IRawElementProviderFragment_ {
+    UiaIAccessibleProvider *owner_;
+public:
+    explicit AccFragmentTearOff(UiaIAccessibleProvider *o) : owner_(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI Navigate(int direction, IRawElementProviderFragment_ **pRetVal) override;
+    HRESULT WINAPI GetRuntimeId(SAFEARRAY **pRetVal) override;
+    HRESULT WINAPI get_BoundingRectangle(UiaRect_ *pRetVal) override;
+    HRESULT WINAPI GetEmbeddedFragmentRoots(SAFEARRAY **pRetVal) override;
+    HRESULT WINAPI SetFocus() override;
+    HRESULT WINAPI get_FragmentRoot(IRawElementProviderFragmentRoot_ **pRetVal) override;
+};
+
+class AccFragmentRootTearOff final : public IRawElementProviderFragmentRoot_ {
+    UiaIAccessibleProvider *owner_;
+public:
+    explicit AccFragmentRootTearOff(UiaIAccessibleProvider *o) : owner_(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI ElementProviderFromPoint(double x, double y, IRawElementProviderFragment_ **pRetVal) override;
+    HRESULT WINAPI GetFocus(IRawElementProviderFragment_ **pRetVal) override;
+};
+
+class AccWinEventTearOff final : public IProxyProviderWinEventHandler_ {
+    UiaIAccessibleProvider *owner_;
+public:
+    explicit AccWinEventTearOff(UiaIAccessibleProvider *o) : owner_(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI RespondToWinEvent(DWORD idWinEvent, HWND hwnd, LONG idObject, LONG idChild, IProxyProviderWinEventSink_ *pSink) override;
+};
+
 class UiaIAccessibleProvider final : public tt::Com<UiaIAccessibleProvider, IRawElementProviderSimple_> {
+public:
     IAccessible_uia_ *acc_;
     LONG child_id_;
+    IAccessible_uia_ *parent_acc_ = nullptr;
+    LONG child_index_ = 0;
     IUnknown *pattern_ = nullptr;
-public:
-    UiaIAccessibleProvider(IAccessible_uia_ *acc, LONG cid) : acc_(acc), child_id_(cid)
+    LegacyAccTearOff legacy_to_{ this };
+    AccFragmentTearOff frag_to_{ this };
+    AccFragmentRootTearOff froot_to_{ this };
+    AccWinEventTearOff winev_to_{ this };
+    UiaIAccessibleProvider(IAccessible_uia_ *acc, LONG cid, IAccessible_uia_ *pacc = nullptr, LONG cidx = 0)
+        : acc_(acc), child_id_(cid), parent_acc_(pacc), child_index_(cidx)
     {
         if (acc_) acc_->AddRef();
+        if (parent_acc_) parent_acc_->AddRef();
     }
     ~UiaIAccessibleProvider()
     {
         if (pattern_) pattern_->Release();
+        if (parent_acc_) parent_acc_->Release();
         if (acc_) acc_->Release();
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
-        return qi(iid, out, { &IID_IRawElementProviderSimple_ });
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (*piid == IID_ILegacyIAccessibleProvider_) {
+            *out = static_cast<ILegacyIAccessibleProvider_ *>(&legacy_to_);
+            AddRef();
+            return S_OK;
+        }
+        if (*piid == IID_IRawElementProviderFragment_) {
+            *out = static_cast<IRawElementProviderFragment_ *>(&frag_to_);
+            AddRef();
+            return S_OK;
+        }
+        if (*piid == IID_IRawElementProviderFragmentRoot_) {
+            *out = static_cast<IRawElementProviderFragmentRoot_ *>(&froot_to_);
+            AddRef();
+            return S_OK;
+        }
+        if (*piid == IID_IProxyProviderWinEventHandler_) {
+            *out = static_cast<IProxyProviderWinEventHandler_ *>(&winev_to_);
+            AddRef();
+            return S_OK;
+        }
+        return qi(*piid, out, { &IID_IRawElementProviderSimple_ });
     }
     HRESULT WINAPI get_ProviderOptions(int *pRetVal) override
     {
         if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
-        *pRetVal = ProvOpt_ClientSideProvider | ProvOpt_HasNativeIAccessible;
+        *pRetVal = ProvOpt_ServerSideProvider | ProvOpt_UseComThreading;
         return S_OK;
     }
-    HRESULT WINAPI GetPatternProvider(int, IUnknown **pRetVal) override
+    HRESULT WINAPI GetPatternProvider(int patternId, IUnknown **pRetVal) override
     {
         if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
+        *pRetVal = nullptr;
+        if (patternId == 10018 /* UIA_LegacyIAccessiblePatternId */) {
+            *pRetVal = static_cast<IUnknown *>(this);
+            AddRef();
+            return S_OK;
+        }
         if (pattern_) pattern_->AddRef();
         *pRetVal = pattern_;
         return S_OK;
@@ -1683,6 +1837,10 @@ public:
             v.vt = VT_BOOL;
             v.boolVal = VARIANT_TRUE;
             break;
+        case PROP_ProviderDescription:
+            v.vt = VT_BSTR;
+            v.bstrVal = format_provider_description(nullptr, wlit(u"MSAA Proxy"));
+            break;
         default:
             break;
         }
@@ -1705,6 +1863,410 @@ public:
         return S_OK;
     }
 };
+
+HRESULT WINAPI LegacyAccTearOff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
+ULONG WINAPI LegacyAccTearOff::AddRef() { return owner_->AddRef(); }
+ULONG WINAPI LegacyAccTearOff::Release() { return owner_->Release(); }
+HRESULT WINAPI LegacyAccTearOff::Select(LONG flagsSelect)
+{
+    if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
+    VARIANT cid = {}; cid.vt = VT_I4; cid.lVal = owner_->child_id_;
+    return owner_->acc_->accSelect(flagsSelect, cid);
+}
+HRESULT WINAPI LegacyAccTearOff::DoDefaultAction()
+{
+    if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
+    VARIANT cid = {}; cid.vt = VT_I4; cid.lVal = owner_->child_id_;
+    return owner_->acc_->accDoDefaultAction(cid);
+}
+HRESULT WINAPI LegacyAccTearOff::SetValue(const WCHAR *szValue)
+{
+    if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
+    VARIANT cid = {}; cid.vt = VT_I4; cid.lVal = owner_->child_id_;
+    BSTR b = szValue ? tt_SysAllocString(szValue) : nullptr;
+    HRESULT hr = owner_->acc_->put_accValue(cid, b);
+    if (b) tt_SysFreeString(b);
+    return hr;
+}
+HRESULT WINAPI LegacyAccTearOff::GetIAccessible(IAccessible_uia_ **ppAccessible)
+{
+    if (!ppAccessible || !tt_mem_writable(ppAccessible, sizeof *ppAccessible)) return E_POINTER;
+    *ppAccessible = nullptr;
+    if (!owner_->acc_) return S_OK;
+    owner_->acc_->AddRef();
+    *ppAccessible = owner_->acc_;
+    return S_OK;
+}
+HRESULT WINAPI LegacyAccTearOff::get_ChildId(int *pRetVal)
+{
+    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
+    *pRetVal = (int)owner_->child_id_;
+    return S_OK;
+}
+HRESULT WINAPI LegacyAccTearOff::get_Name(BSTR *pszName)
+{
+    if (!pszName || !tt_mem_writable(pszName, sizeof *pszName)) return E_POINTER;
+    *pszName = nullptr;
+    if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
+    VARIANT cid = {}; cid.vt = VT_I4; cid.lVal = owner_->child_id_;
+    return owner_->acc_->get_accName(cid, pszName);
+}
+HRESULT WINAPI LegacyAccTearOff::get_Value(BSTR *pszValue)
+{
+    if (!pszValue || !tt_mem_writable(pszValue, sizeof *pszValue)) return E_POINTER;
+    *pszValue = nullptr;
+    if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
+    VARIANT cid = {}; cid.vt = VT_I4; cid.lVal = owner_->child_id_;
+    return owner_->acc_->get_accValue(cid, pszValue);
+}
+HRESULT WINAPI LegacyAccTearOff::get_Description(BSTR *pszDescription)
+{
+    if (!pszDescription || !tt_mem_writable(pszDescription, sizeof *pszDescription)) return E_POINTER;
+    *pszDescription = nullptr;
+    if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
+    VARIANT cid = {}; cid.vt = VT_I4; cid.lVal = owner_->child_id_;
+    return owner_->acc_->get_accDescription(cid, pszDescription);
+}
+HRESULT WINAPI LegacyAccTearOff::get_Role(DWORD *pdwRole)
+{
+    if (!pdwRole || !tt_mem_writable(pdwRole, sizeof *pdwRole)) return E_POINTER;
+    *pdwRole = 0;
+    if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
+    VARIANT cid = {}; cid.vt = VT_I4; cid.lVal = owner_->child_id_;
+    VARIANT rv = {};
+    HRESULT hr = owner_->acc_->get_accRole(cid, &rv);
+    if (hr == S_OK && rv.vt == VT_I4) *pdwRole = (DWORD)rv.lVal;
+    tt_VariantClear(&rv);
+    return hr;
+}
+HRESULT WINAPI LegacyAccTearOff::get_State(DWORD *pdwState)
+{
+    if (!pdwState || !tt_mem_writable(pdwState, sizeof *pdwState)) return E_POINTER;
+    *pdwState = 0;
+    if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
+    VARIANT cid = {}; cid.vt = VT_I4; cid.lVal = owner_->child_id_;
+    VARIANT sv = {};
+    HRESULT hr = owner_->acc_->get_accState(cid, &sv);
+    if (hr == S_OK && sv.vt == VT_I4) *pdwState = (DWORD)sv.lVal;
+    tt_VariantClear(&sv);
+    return hr;
+}
+HRESULT WINAPI LegacyAccTearOff::get_Help(BSTR *pszHelp)
+{
+    if (!pszHelp || !tt_mem_writable(pszHelp, sizeof *pszHelp)) return E_POINTER;
+    *pszHelp = nullptr;
+    if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
+    VARIANT cid = {}; cid.vt = VT_I4; cid.lVal = owner_->child_id_;
+    return owner_->acc_->get_accHelp(cid, pszHelp);
+}
+HRESULT WINAPI LegacyAccTearOff::get_KeyboardShortcut(BSTR *pszKeyboardShortcut)
+{
+    if (!pszKeyboardShortcut || !tt_mem_writable(pszKeyboardShortcut, sizeof *pszKeyboardShortcut)) return E_POINTER;
+    *pszKeyboardShortcut = nullptr;
+    if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
+    VARIANT cid = {}; cid.vt = VT_I4; cid.lVal = owner_->child_id_;
+    return owner_->acc_->get_accKeyboardShortcut(cid, pszKeyboardShortcut);
+}
+HRESULT WINAPI LegacyAccTearOff::GetSelection(SAFEARRAY **pvarSelectedChildren)
+{
+    if (!pvarSelectedChildren || !tt_mem_writable(pvarSelectedChildren, sizeof *pvarSelectedChildren)) return E_POINTER;
+    *pvarSelectedChildren = nullptr;
+    if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
+    VARIANT sel = {};
+    tt_VariantInit(&sel);
+    HRESULT hr = owner_->acc_->get_accSelection(&sel);
+    if (hr == S_OK && (sel.vt == VT_I4 || (sel.vt == VT_DISPATCH && sel.pdispVal))) {
+        UiaIAccessibleProvider *item = nullptr;
+        if (sel.vt == VT_I4) {
+            item = new (std::nothrow) UiaIAccessibleProvider(owner_->acc_, sel.lVal);
+        } else {
+            IAccessible_uia_ *sa_acc = nullptr;
+            if (sel.pdispVal->QueryInterface(IID_IAccessible_, (void **)&sa_acc) == S_OK && sa_acc) {
+                item = new (std::nothrow) UiaIAccessibleProvider(sa_acc, 0);
+                sa_acc->Release();
+            }
+        }
+        if (item) {
+            SAFEARRAY *sa = sa_create_vec(VT_UNKNOWN, 0, 1);
+            if (sa) {
+                IUnknown **d = nullptr;
+                if (sa_access(sa, (void **)&d) == S_OK && d) {
+                    d[0] = static_cast<IUnknown *>(item);
+                    sa_unaccess(sa);
+                    *pvarSelectedChildren = sa;
+                } else {
+                    if (d) sa_unaccess(sa);
+                    sa_destroy(sa);
+                    item->Release();
+                }
+            } else {
+                item->Release();
+            }
+        }
+    }
+    tt_VariantClear(&sel);
+    return (hr >= 0) ? S_OK : hr;
+}
+HRESULT WINAPI LegacyAccTearOff::get_DefaultAction(BSTR *pszDefaultAction)
+{
+    if (!pszDefaultAction || !tt_mem_writable(pszDefaultAction, sizeof *pszDefaultAction)) return E_POINTER;
+    *pszDefaultAction = nullptr;
+    if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
+    VARIANT cid = {}; cid.vt = VT_I4; cid.lVal = owner_->child_id_;
+    return owner_->acc_->get_accDefaultAction(cid, pszDefaultAction);
+}
+
+static HRESULT wrap_acc_as_frag(IAccessible_uia_ *acc, LONG cid, IRawElementProviderFragment_ **out,
+                                IAccessible_uia_ *pacc = nullptr, LONG cidx = 0)
+{
+    auto *p = new (std::nothrow) UiaIAccessibleProvider(acc, cid, pacc, cidx);
+    if (!p) return E_OUTOFMEMORY;
+    HRESULT hr = p->QueryInterface(IID_IRawElementProviderFragment_, (void **)out);
+    p->Release();
+    return hr;
+}
+
+static bool acc_is_invisible(IAccessible_uia_ *acc, LONG cid)
+{
+    VARIANT vcid = {}; vcid.vt = VT_I4; vcid.lVal = cid;
+    VARIANT sv = {};
+    bool inv = false;
+    if (acc->get_accState(vcid, &sv) == S_OK && sv.vt == VT_I4)
+        inv = (sv.lVal & 0x00008000 /* STATE_SYSTEM_INVISIBLE */) != 0;
+    tt_VariantClear(&sv);
+    return inv;
+}
+
+static HRESULT find_visible_acc_child(IAccessible_uia_ *parent, LONG start, LONG step, IRawElementProviderFragment_ **out)
+{
+    LONG cnt = 0;
+    if (parent->get_accChildCount(&cnt) != S_OK || cnt <= 0) return S_OK;
+    if (cnt > 4096) cnt = 4096;
+    for (LONG i = start; i >= 1 && i <= cnt; i += step) {
+        VARIANT vcid = {}; vcid.vt = VT_I4; vcid.lVal = i;
+        IDispatch *ch = nullptr;
+        HRESULT hr = parent->get_accChild(vcid, &ch);
+        if (hr == S_OK && ch) {
+            IAccessible_uia_ *ca = nullptr;
+            if (ch->QueryInterface(IID_IAccessible_, (void **)&ca) == S_OK && ca) {
+                bool inv = acc_is_invisible(ca, 0);
+                if (!inv) {
+                    HRESULT whr = wrap_acc_as_frag(ca, 0, out, parent, i);
+                    ca->Release();
+                    ch->Release();
+                    return whr;
+                }
+                ca->Release();
+            }
+            ch->Release();
+        } else if (hr == S_FALSE) {
+            if (!acc_is_invisible(parent, i))
+                return wrap_acc_as_frag(parent, i, out, parent, i);
+        }
+    }
+    return S_OK;
+}
+
+HRESULT WINAPI AccFragmentTearOff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
+ULONG WINAPI AccFragmentTearOff::AddRef() { return owner_->AddRef(); }
+ULONG WINAPI AccFragmentTearOff::Release() { return owner_->Release(); }
+HRESULT WINAPI AccFragmentTearOff::Navigate(int direction, IRawElementProviderFragment_ **pRetVal)
+{
+    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
+    *pRetVal = nullptr;
+    if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
+    if (direction == Nav_Parent) {
+        if (owner_->child_id_ != 0)
+            return wrap_acc_as_frag(owner_->acc_, 0, pRetVal);
+        IDispatch *disp = nullptr;
+        if (owner_->acc_->get_accParent(&disp) == S_OK && disp) {
+            IAccessible_uia_ *pa = nullptr;
+            if (disp->QueryInterface(IID_IAccessible_, (void **)&pa) == S_OK && pa) {
+                HRESULT hr = wrap_acc_as_frag(pa, 0, pRetVal);
+                pa->Release();
+                disp->Release();
+                return hr;
+            }
+            disp->Release();
+        }
+        return S_OK;
+    }
+    if ((direction == Nav_FirstChild || direction == Nav_LastChild) && owner_->child_id_ == 0) {
+        LONG cnt = 0;
+        if (owner_->acc_->get_accChildCount(&cnt) == S_OK && cnt > 0) {
+            LONG start = (direction == Nav_FirstChild) ? 1 : cnt;
+            LONG step = (direction == Nav_FirstChild) ? 1 : -1;
+            return find_visible_acc_child(owner_->acc_, start, step, pRetVal);
+        }
+        return S_OK;
+    }
+    if (direction == Nav_NextSibling || direction == Nav_PreviousSibling) {
+        IAccessible_uia_ *parent = (owner_->child_id_ != 0) ? owner_->acc_ : owner_->parent_acc_;
+        LONG idx = (owner_->child_id_ != 0) ? owner_->child_id_ : owner_->child_index_;
+        if (parent && idx >= 1) {
+            LONG step = (direction == Nav_NextSibling) ? 1 : -1;
+            return find_visible_acc_child(parent, idx + step, step, pRetVal);
+        }
+        return S_OK;
+    }
+    return S_OK;
+}
+HRESULT WINAPI AccFragmentTearOff::GetRuntimeId(SAFEARRAY **pRetVal)
+{
+    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
+    *pRetVal = nullptr;
+    int ids[3] = { 42, (int)(uintptr_t)owner_->acc_, (int)owner_->child_id_ };
+    *pRetVal = make_int_safearray(ids, 3);
+    return *pRetVal ? S_OK : E_OUTOFMEMORY;
+}
+HRESULT WINAPI AccFragmentTearOff::get_BoundingRectangle(UiaRect_ *pRetVal)
+{
+    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
+    UiaRect_ r = { 0.0, 0.0, 0.0, 0.0 };
+    if (!owner_->acc_) { memcpy(pRetVal, &r, sizeof r); return UIA_E_ELEMENTNOTAVAILABLE_; }
+    VARIANT cid = {}; cid.vt = VT_I4; cid.lVal = owner_->child_id_;
+    VARIANT sv = {};
+    bool offscreen = false;
+    if (owner_->acc_->get_accState(cid, &sv) == S_OK && sv.vt == VT_I4)
+        offscreen = (sv.lVal & 0x00018000 /* STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN */) != 0;
+    tt_VariantClear(&sv);
+    if (!offscreen) {
+        LONG x = 0, y = 0, w = 0, h = 0;
+        if (owner_->acc_->accLocation(&x, &y, &w, &h, cid) == S_OK) {
+            r.left = (double)x; r.top = (double)y; r.width = (double)w; r.height = (double)h;
+        }
+    }
+    memcpy(pRetVal, &r, sizeof r);
+    return S_OK;
+}
+HRESULT WINAPI AccFragmentTearOff::GetEmbeddedFragmentRoots(SAFEARRAY **pRetVal)
+{
+    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
+    *pRetVal = nullptr;
+    if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
+    return S_OK;
+}
+HRESULT WINAPI AccFragmentTearOff::SetFocus()
+{
+    if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
+    VARIANT cid = {}; cid.vt = VT_I4; cid.lVal = owner_->child_id_;
+    return owner_->acc_->accSelect(1 /* SELFLAG_TAKEFOCUS */, cid);
+}
+HRESULT WINAPI AccFragmentTearOff::get_FragmentRoot(IRawElementProviderFragmentRoot_ **pRetVal)
+{
+    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
+    *pRetVal = nullptr;
+    if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
+    IAccessible_uia_ *root_acc = nullptr;
+    IOleWindow_uia_ *ow = nullptr;
+    if (owner_->acc_->QueryInterface(IID_IOleWindow_, (void **)&ow) == S_OK && ow) {
+        HWND h = nullptr;
+        HRESULT hhr = ow->GetWindow(&h);
+        ow->Release();
+        if (hhr == S_OK && h && is_valid_hwnd(h)) {
+            typedef HRESULT (WINAPI *aofw_t)(HWND, DWORD, const GUID *, void **);
+            static void *s_aofw_;
+            auto pAofw = (aofw_t)tt_cached_builtin(&s_aofw_, "oleacc", "AccessibleObjectFromWindow");
+            if (pAofw) pAofw(h, (DWORD)-4 /* OBJID_CLIENT */, &IID_IAccessible_, (void **)&root_acc);
+        }
+    }
+    auto *rp = new (std::nothrow) UiaIAccessibleProvider(root_acc ? root_acc : owner_->acc_, 0);
+    if (root_acc) root_acc->Release();
+    if (!rp) return E_OUTOFMEMORY;
+    HRESULT hr = rp->QueryInterface(IID_IRawElementProviderFragmentRoot_, (void **)pRetVal);
+    rp->Release();
+    return hr;
+}
+
+HRESULT WINAPI AccFragmentRootTearOff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
+ULONG WINAPI AccFragmentRootTearOff::AddRef() { return owner_->AddRef(); }
+ULONG WINAPI AccFragmentRootTearOff::Release() { return owner_->Release(); }
+HRESULT WINAPI AccFragmentRootTearOff::ElementProviderFromPoint(double x, double y, IRawElementProviderFragment_ **pRetVal)
+{
+    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
+    *pRetVal = nullptr;
+    if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
+    VARIANT v = {};
+    tt_VariantInit(&v);
+    HRESULT hr = owner_->acc_->accHitTest((LONG)x, (LONG)y, &v);
+    if (hr == S_OK) {
+        if (v.vt == VT_DISPATCH && v.pdispVal) {
+            IAccessible_uia_ *a = nullptr;
+            if (v.pdispVal->QueryInterface(IID_IAccessible_, (void **)&a) == S_OK && a) {
+                hr = wrap_acc_as_frag(a, 0, pRetVal);
+                a->Release();
+            }
+        } else if (v.vt == VT_I4) {
+            hr = wrap_acc_as_frag(owner_->acc_, v.lVal, pRetVal);
+        }
+    }
+    tt_VariantClear(&v);
+    return (hr >= 0) ? S_OK : hr;
+}
+HRESULT WINAPI AccFragmentRootTearOff::GetFocus(IRawElementProviderFragment_ **pRetVal)
+{
+    if (!pRetVal || !tt_mem_writable(pRetVal, sizeof *pRetVal)) return E_POINTER;
+    *pRetVal = nullptr;
+    if (!owner_->acc_) return UIA_E_ELEMENTNOTAVAILABLE_;
+    if (owner_->child_id_ != 0) return S_OK;
+    VARIANT v = {};
+    tt_VariantInit(&v);
+    HRESULT hr = owner_->acc_->get_accFocus(&v);
+    if (hr < 0) {
+        tt_VariantClear(&v);
+        return wrap_acc_as_frag(owner_->acc_, 0, pRetVal);
+    }
+    if (hr == S_OK) {
+        if (v.vt == VT_DISPATCH && v.pdispVal) {
+            IAccessible_uia_ *a = nullptr;
+            if (v.pdispVal->QueryInterface(IID_IAccessible_, (void **)&a) == S_OK && a) {
+                if (a != owner_->acc_) hr = wrap_acc_as_frag(a, 0, pRetVal);
+                a->Release();
+            }
+        } else if (v.vt == VT_I4 && v.lVal != 0) {
+            IDispatch *ch = nullptr;
+            HRESULT chr = owner_->acc_->get_accChild(v, &ch);
+            if (chr == S_OK && ch) {
+                IAccessible_uia_ *ca = nullptr;
+                if (ch->QueryInterface(IID_IAccessible_, (void **)&ca) == S_OK && ca) {
+                    if (ca != owner_->acc_) hr = wrap_acc_as_frag(ca, 0, pRetVal);
+                    ca->Release();
+                }
+                ch->Release();
+            } else if (chr == S_FALSE) {
+                hr = wrap_acc_as_frag(owner_->acc_, v.lVal, pRetVal);
+            }
+        }
+    }
+    tt_VariantClear(&v);
+    return (hr >= 0) ? S_OK : hr;
+}
+
+HRESULT WINAPI AccWinEventTearOff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
+ULONG WINAPI AccWinEventTearOff::AddRef() { return owner_->AddRef(); }
+ULONG WINAPI AccWinEventTearOff::Release() { return owner_->Release(); }
+HRESULT WINAPI AccWinEventTearOff::RespondToWinEvent(DWORD idWinEvent, HWND, LONG, LONG idChild, IProxyProviderWinEventSink_ *pSink)
+{
+    if (!pSink) return E_INVALIDARG;
+    if (idWinEvent == 0x0002u /* EVENT_SYSTEM_ALERT */)
+        return pSink->AddAutomationEvent(owner_, 20023 /* UIA_SystemAlertEventId */);
+    if (idWinEvent == 0x800Cu /* EVENT_OBJECT_NAMECHANGE */ && owner_->acc_) {
+        VARIANT cid = {}; cid.vt = VT_I4; cid.lVal = idChild;
+        BSTR b = nullptr;
+        if (owner_->acc_->get_accName(cid, &b) == S_OK && b) {
+            VARIANT nv = {}; nv.vt = VT_BSTR; nv.bstrVal = b;
+            HRESULT hr = pSink->AddAutomationPropertyChangedEvent(owner_, PROP_Name, nv);
+            tt_VariantClear(&nv);
+            return hr;
+        }
+    }
+    if (idWinEvent == 0x8004u /* EVENT_OBJECT_REORDER */)
+        return pSink->AddStructureChangedEvent(owner_, 4 /* StructureChangeType_ChildrenInvalidated */, nullptr);
+    return S_OK;
+}
+
+} // namespace tt_uia
+namespace {
 
 /* ---- LRESULT token redeem helper ---- */
 
@@ -2172,17 +2734,44 @@ HRESULT build_scoped_cache(void *root, int scope, const UiaCondition_ *view_cond
 
 static IUIAutomationElement_ *make_com_element_from_node(void *hnode, bool is_v8 = false);
 
+void query_provider_runtime_id(IRawElementProviderSimple_ *prov, std::vector<int> &out)
+{
+    out.clear();
+    if (!prov) return;
+    IRawElementProviderFragment_ *frag = nullptr;
+    if (prov->QueryInterface(IID_IRawElementProviderFragment_, (void **)&frag) == S_OK && frag) {
+        SAFEARRAY *sa = nullptr;
+        if (frag->GetRuntimeId(&sa) == S_OK && sa) {
+            size_t cnt = 0, bytes = 0;
+            if (sa_validate_1d(sa, sizeof(int), VT_I4, false, 64, &cnt, &bytes) && cnt > 0) {
+                int *d = nullptr;
+                if (sa_access(sa, (void **)&d) == S_OK && d && tt_mem_readable(d, bytes)) {
+                    out.resize(cnt);
+                    memcpy(out.data(), d, bytes);
+                    sa_unaccess(sa);
+                } else if (d) {
+                    sa_unaccess(sa);
+                }
+            }
+            sa_destroy(sa);
+        }
+        frag->Release();
+    }
+}
+
 void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int prop_id,
                         UiaEventArgs_ *args, const VARIANT *new_prop_val,
                         int struct_change_type, const int *rt_ids, int rt_len)
 {
     if (__atomic_load_n(&g_event_listener_count, __ATOMIC_ACQUIRE) <= 0) return;
 
-    /* Precompute provider HWND & ancestor chain OUTSIDE g_uia_lock (never call user32/COM under lock) */
+    /* Precompute provider HWND, RuntimeId & ancestor chain OUTSIDE g_uia_lock (never call user32/COM under lock) */
     HWND desktop_hwnd = get_desktop_hwnd();
     HWND prov_hwnd = nullptr;
     std::vector<HWND> prov_ancestors;
+    std::vector<int> prov_rt_id;
     if (provider) {
+        query_provider_runtime_id(provider, prov_rt_id);
         VARIANT hv = {};
         if (provider->GetPropertyValue(PROP_NativeWindowHandle, &hv) == S_OK) {
             if (hv.vt == VT_I4 && hv.lVal) prov_hwnd = (HWND)(uintptr_t)(uint32_t)hv.lVal;
@@ -2228,7 +2817,7 @@ void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int 
         }
         if ((sub->root_hwnd || sub->root_prov_holder) &&
             !(sub->root_hwnd && sub->root_hwnd == desktop_hwnd && (sub->scope & (Scope_Children | Scope_Descendants)))) {
-            bool is_self = (sub->root_prov_holder && sub->root_prov_holder->prov == provider) ||
+            bool is_self = (!sub->root_rt_id.empty() && !prov_rt_id.empty() && sub->root_rt_id == prov_rt_id) ||
                            (sub->root_hwnd && prov_hwnd && sub->root_hwnd == prov_hwnd);
             bool is_child = (sub->root_hwnd && prov_ancestors.size() >= 2 && prov_ancestors[1] == sub->root_hwnd);
             bool is_desc = false;
@@ -2251,7 +2840,18 @@ void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int 
     if (targets.empty()) return;
 
     void *sender_node = nullptr;
-    if (provider) tt_UiaNodeFromProvider(provider, &sender_node);
+    if (provider) {
+        if (prov_hwnd && is_valid_hwnd(prov_hwnd)) {
+            IRawElementProviderSimple_ *hw_p = invoke_provider_callback(prov_hwnd, 0 /* ProviderType_BaseHwnd */);
+            IRawElementProviderSimple_ *nc_p = invoke_provider_callback(prov_hwnd, 2 /* ProviderType_NonClientArea */);
+            UiaNode *sn = new (std::nothrow) UiaNode(provider, prov_hwnd, nc_p, hw_p, false);
+            if (hw_p) hw_p->Release();
+            if (nc_p) nc_p->Release();
+            sender_node = static_cast<void *>(sn);
+        } else {
+            tt_UiaNodeFromProvider(provider, &sender_node);
+        }
+    }
 
     for (UiaEventSub *sub : targets) {
         if (sub->c_callback) {
@@ -2292,6 +2892,220 @@ void dispatch_uia_event(IRawElementProviderSimple_ *provider, int event_id, int 
     }
 
     if (sender_node) tt_UiaNodeRelease(sender_node);
+}
+
+/* ---- IRawElementProviderAdviseEvents + WinEvent hook for COM event handlers ---- */
+
+HANDLE g_uia_winevent_hook = nullptr;
+int g_uia_com_event_count = 0;
+
+void advise_provider_event(IRawElementProviderSimple_ *prov, int event_id, const std::vector<int> &props, bool added)
+{
+    if (!prov) return;
+    IRawElementProviderAdviseEvents_ *ae = nullptr;
+    if (prov->QueryInterface(IID_IRawElementProviderAdviseEvents_, (void **)&ae) == S_OK && ae) {
+        SAFEARRAY *sa = props.empty() ? nullptr : make_int_safearray(props.data(), props.size());
+        if (added) ae->AdviseEventAdded(event_id, sa);
+        else ae->AdviseEventRemoved(event_id, sa);
+        if (sa) sa_destroy(sa);
+        ae->Release();
+    }
+}
+
+void advise_hwnd_providers(HWND hwnd, int event_id, const std::vector<int> &props, bool added, bool server_only = false)
+{
+    if (!hwnd || !is_valid_hwnd(hwnd)) return;
+    IRawElementProviderSimple_ *main_p = query_hwnd_server_provider(hwnd);
+    IRawElementProviderSimple_ *hwnd_p = nullptr;
+    IRawElementProviderSimple_ *nc_p = nullptr;
+    if (!server_only) {
+        if (!main_p) main_p = invoke_provider_callback(hwnd, 1 /* ProviderType_Proxy */);
+        hwnd_p = invoke_provider_callback(hwnd, 0 /* ProviderType_BaseHwnd */);
+        nc_p = invoke_provider_callback(hwnd, 2 /* ProviderType_NonClientArea */);
+    }
+    advise_provider_event(main_p, event_id, props, added);
+    advise_provider_event(hwnd_p, event_id, props, added);
+    advise_provider_event(nc_p, event_id, props, added);
+    if (main_p) main_p->Release();
+    if (hwnd_p) hwnd_p->Release();
+    if (nc_p) nc_p->Release();
+}
+
+bool hwnd_in_com_sub_scope(HWND hwnd, const UiaEventSub *sub, HWND desk)
+{
+    if (!sub->root_hwnd) return false;
+    if (sub->root_hwnd == desk && (sub->scope & (Scope_Children | Scope_Descendants))) return true;
+    if (sub->root_hwnd == hwnd && (sub->scope & Scope_Element)) return true;
+    if (!(sub->scope & (Scope_Children | Scope_Descendants))) return false;
+    bool is_anc = false;
+    HWND walk = get_parent_hwnd(hwnd);
+    for (int depth = 0; walk && depth < 32; ++depth) {
+        if (walk == sub->root_hwnd) {
+            is_anc = (depth == 0) ? ((sub->scope & (Scope_Children | Scope_Descendants)) != 0)
+                                  : ((sub->scope & Scope_Descendants) != 0);
+            break;
+        }
+        walk = get_parent_hwnd(walk);
+    }
+    if (!is_anc) return false;
+    /* Verify BaseHwnd fragment parent navigation isn't broken (Wine uiautomation.c:15471) */
+    IRawElementProviderSimple_ *base = invoke_provider_callback(hwnd, 0 /* ProviderType_BaseHwnd */);
+    if (base) {
+        IRawElementProviderFragment_ *frag = nullptr;
+        if (base->QueryInterface(IID_IRawElementProviderFragment_, (void **)&frag) == S_OK && frag) {
+            IRawElementProviderFragment_ *parent_frag = nullptr;
+            HRESULT hr = frag->Navigate(Nav_Parent, &parent_frag);
+            if (parent_frag) parent_frag->Release();
+            else if (hr == S_OK) is_anc = false;
+            frag->Release();
+        }
+        base->Release();
+    }
+    return is_anc;
+}
+
+static WINAPI void uia_win_event_proc(HANDLE, DWORD ev, HWND hwnd, LONG obj, LONG child, DWORD, DWORD)
+{
+    static thread_local bool in_hook = false;
+    if (in_hook || !hwnd || !is_valid_hwnd(hwnd)) return;
+    in_hook = true;
+
+    std::vector<UiaEventSub *> subs;
+    pthread_mutex_lock(&g_uia_lock);
+    for (const auto &kv : g_events) {
+        UiaEventSub *s = kv.second;
+        if (!s) continue;
+        if (ev == 0x8001u /* EVENT_OBJECT_DESTROY */ && obj == 0 /* OBJID_WINDOW */ && child == 0) {
+            s->advised_focus_hwnds.erase(hwnd);
+            continue;
+        }
+        if (s->com_ev_handler || s->com_prop_handler || s->com_struct_handler || s->com_focus_handler) {
+            s->add_ref();
+            subs.push_back(s);
+        }
+    }
+    pthread_mutex_unlock(&g_uia_lock);
+
+    HWND desk = get_desktop_hwnd();
+    if (ev == 0x8002u /* EVENT_OBJECT_SHOW */ && obj == 0 /* OBJID_WINDOW */ && child == 0) {
+        if (hwnd == desk || is_window_visible(hwnd)) {
+            for (UiaEventSub *s : subs) {
+                if (s->com_focus_handler) {
+                    if (hwnd == desk) advise_hwnd_providers(hwnd, s->event_id, s->prop_ids, true, false);
+                } else if (hwnd_in_com_sub_scope(hwnd, s, desk)) {
+                    advise_hwnd_providers(hwnd, s->event_id, s->prop_ids, true, false);
+                }
+            }
+        }
+    } else if (ev == 0x8005u /* EVENT_OBJECT_FOCUS */ && obj == -4 /* OBJID_CLIENT */) {
+        bool has_focus = false;
+        bool any_first = false;
+        for (UiaEventSub *s : subs) {
+            if (!s->com_focus_handler) continue;
+            has_focus = true;
+            pthread_mutex_lock(&g_uia_lock);
+            if (s->advised_focus_hwnds.insert(hwnd).second) any_first = true;
+            pthread_mutex_unlock(&g_uia_lock);
+        }
+        if (has_focus) {
+            IRawElementProviderSimple_ *srv = query_hwnd_server_provider(hwnd);
+            if (srv) {
+                if (any_first) {
+                    advise_provider_event(srv, EVT_AutomationFocusChanged, {}, true);
+                    IRawElementProviderFragmentRoot_ *froot = nullptr;
+                    if (srv->QueryInterface(IID_IRawElementProviderFragmentRoot_, (void **)&froot) == S_OK && froot) {
+                        IRawElementProviderFragment_ *ffrag = nullptr;
+                        if (froot->GetFocus(&ffrag) == S_OK && ffrag) {
+                            IRawElementProviderSimple_ *fsimple = nullptr;
+                            if (ffrag->QueryInterface(IID_IRawElementProviderSimple_, (void **)&fsimple) == S_OK && fsimple) {
+                                if (fsimple != srv) {
+                                    UiaEventArgs_ fargs = { EvArgs_Simple, EVT_AutomationFocusChanged };
+                                    dispatch_uia_event(fsimple, EVT_AutomationFocusChanged, 0, &fargs, nullptr, 0, nullptr, 0);
+                                }
+                                fsimple->Release();
+                            }
+                            ffrag->Release();
+                        }
+                        froot->Release();
+                    }
+                }
+                VARIANT kv = {};
+                tt_VariantInit(&kv);
+                HRESULT khr = srv->GetPropertyValue(PROP_HasKeyboardFocus, &kv);
+                bool has_kf = !(khr == S_OK && kv.vt == VT_BOOL && kv.boolVal == 0);
+                tt_VariantClear(&kv);
+                if (has_kf) {
+                    UiaEventArgs_ fargs = { EvArgs_Simple, EVT_AutomationFocusChanged };
+                    dispatch_uia_event(srv, EVT_AutomationFocusChanged, 0, &fargs, nullptr, 0, nullptr, 0);
+                }
+                srv->Release();
+            } else {
+                typedef HRESULT (WINAPI *aofw_t)(HWND, DWORD, const GUID *, void **);
+                static void *s_aofw_;
+                auto pAofw = (aofw_t)tt_cached_builtin(&s_aofw_, "oleacc", "AccessibleObjectFromWindow");
+                IAccessible_uia_ *acc = nullptr;
+                if (pAofw && pAofw(hwnd, (DWORD)-4 /* OBJID_CLIENT */, &IID_IAccessible_, (void **)&acc) == S_OK && acc) {
+                    IRawElementProviderSimple_ *msaa = nullptr;
+                    if (tt_UiaProviderFromIAccessible(acc, 0, 0, &msaa) == S_OK && msaa) {
+                        UiaEventArgs_ fargs = { EvArgs_Simple, EVT_AutomationFocusChanged };
+                        dispatch_uia_event(msaa, EVT_AutomationFocusChanged, 0, &fargs, nullptr, 0, nullptr, 0);
+                        msaa->Release();
+                    }
+                    acc->Release();
+                }
+            }
+        }
+    }
+
+    for (UiaEventSub *s : subs) s->release();
+    in_hook = false;
+}
+
+void uia_com_event_hook_inc()
+{
+    bool need_install = false;
+    pthread_mutex_lock(&g_uia_lock);
+    if (++g_uia_com_event_count == 1 && !g_uia_winevent_hook) need_install = true;
+    pthread_mutex_unlock(&g_uia_lock);
+    if (!need_install) return;
+
+    typedef HANDLE (WINAPI *set_t)(DWORD, DWORD, HMODULE, void *, DWORD, DWORD, DWORD);
+    typedef BOOL (WINAPI *unhook_t)(HANDLE);
+    static void *s_set_, *s_unhook_;
+    auto pSet = (set_t)tt_cached_builtin(&s_set_, "user32", "SetWinEventHook");
+    if (!pSet) return;
+    HANDLE hh = pSet(0x8001u /* EVENT_OBJECT_DESTROY */, 0x8005u /* EVENT_OBJECT_FOCUS */,
+                     nullptr, (void *)uia_win_event_proc, 0, 0, 0 /* WINEVENT_OUTOFCONTEXT */);
+    if (!hh) return;
+    bool discard = false;
+    pthread_mutex_lock(&g_uia_lock);
+    if (g_uia_com_event_count > 0 && !g_uia_winevent_hook) g_uia_winevent_hook = hh;
+    else discard = true;
+    pthread_mutex_unlock(&g_uia_lock);
+    if (discard) {
+        auto pUnhook = (unhook_t)tt_cached_builtin(&s_unhook_, "user32", "UnhookWinEvent");
+        if (pUnhook) pUnhook(hh);
+    }
+}
+
+void uia_com_event_hook_dec(int count)
+{
+    if (count <= 0) return;
+    HANDLE old = nullptr;
+    pthread_mutex_lock(&g_uia_lock);
+    g_uia_com_event_count -= count;
+    if (g_uia_com_event_count <= 0) {
+        g_uia_com_event_count = 0;
+        old = g_uia_winevent_hook;
+        g_uia_winevent_hook = nullptr;
+    }
+    pthread_mutex_unlock(&g_uia_lock);
+    if (old) {
+        typedef BOOL (WINAPI *unhook_t)(HANDLE);
+        static void *s_unhook_;
+        auto pUnhook = (unhook_t)tt_cached_builtin(&s_unhook_, "user32", "UnhookWinEvent");
+        if (pUnhook) pUnhook(old);
+    }
 }
 
 /* ---- COM Client Implementation (CUIAutomation / CUIAutomation8) ---- */
@@ -3108,6 +3922,7 @@ class CUIAutomationImpl final : public tt::Com<CUIAutomationImpl, IUIAutomation2
         snapshot_node_provider(n, &p, &sub->root_hwnd, &disc);
         bool ok = true;
         if (p) {
+            query_provider_runtime_id(p, sub->root_rt_id);
             sub->root_prov_holder = new (std::nothrow) ProviderHolder(p);
             p->Release();
             if (!sub->root_prov_holder) ok = false;
@@ -3404,7 +4219,8 @@ public:
     }
     HRESULT WINAPI AddAutomationEventHandler(int eventId, IUIAutomationElement_ *el, int scope, IUIAutomationCacheRequest_ *, IUIAutomationEventHandler_ *handler) override
     {
-        if (!el || !handler) return E_INVALIDARG;
+        if (!el || !handler) return E_POINTER;
+        if (eventId == EVT_AutomationFocusChanged) return E_INVALIDARG;
         UiaEventSub *sub = new (std::nothrow) UiaEventSub();
         if (!sub) return E_OUTOFMEMORY;
         sub->event_id = eventId;
@@ -3417,11 +4233,12 @@ public:
         g_events[sub->handle] = sub;
         __atomic_add_fetch(&g_event_listener_count, 1, __ATOMIC_ACQ_REL);
         pthread_mutex_unlock(&g_uia_lock);
+        uia_com_event_hook_inc();
         return S_OK;
     }
     HRESULT WINAPI RemoveAutomationEventHandler(int eventId, IUIAutomationElement_ *el, IUIAutomationEventHandler_ *handler) override
     {
-        if (!handler) return E_INVALIDARG;
+        if (!handler) return S_OK;
         HWND el_hwnd = nullptr;
         IRawElementProviderSimple_ *el_prov = nullptr;
         if (el) {
@@ -3434,7 +4251,10 @@ public:
         std::vector<UiaEventSub *> removed;
         pthread_mutex_lock(&g_uia_lock);
         for (auto it = g_events.begin(); it != g_events.end(); ) {
-            if (it->second->event_id == eventId && it->second->com_ev_handler == handler &&
+            bool match_h = (it->second->com_ev_handler == handler) ||
+                           (eventId == EVT_AutomationFocusChanged &&
+                            (void *)it->second->com_focus_handler == (void *)handler);
+            if (it->second->event_id == eventId && match_h &&
                 sub_matches_element(it->second, el_hwnd, el_prov)) {
                 removed.push_back(it->second);
                 it = g_events.erase(it);
@@ -3443,13 +4263,15 @@ public:
         }
         pthread_mutex_unlock(&g_uia_lock);
         if (el_prov) el_prov->Release();
+        uia_com_event_hook_dec((int)removed.size());
         for (auto *s : removed) s->release();
         return S_OK;
     }
     HRESULT WINAPI AddPropertyChangedEventHandlerNativeArray(IUIAutomationElement_ *el, int scope, IUIAutomationCacheRequest_ *, IUIAutomationPropertyChangedEventHandler_ *handler, int *props, int cnt) override
     {
         size_t bytes = 0;
-        if (!el || !handler || cnt < 0 || cnt > 512 ||
+        if (!el || !handler) return E_POINTER;
+        if (cnt < 0 || cnt > 512 ||
             (cnt > 0 && (__builtin_mul_overflow((size_t)cnt, sizeof(int), &bytes) || !props || !tt_mem_readable(props, bytes))))
             return E_INVALIDARG;
         UiaEventSub *sub = new (std::nothrow) UiaEventSub();
@@ -3465,6 +4287,7 @@ public:
         g_events[sub->handle] = sub;
         __atomic_add_fetch(&g_event_listener_count, 1, __ATOMIC_ACQ_REL);
         pthread_mutex_unlock(&g_uia_lock);
+        uia_com_event_hook_inc();
         return S_OK;
     }
     HRESULT WINAPI AddPropertyChangedEventHandler(IUIAutomationElement_ *el, int scope, IUIAutomationCacheRequest_ *cr, IUIAutomationPropertyChangedEventHandler_ *handler, SAFEARRAY *propArr) override
@@ -3511,12 +4334,13 @@ public:
         }
         pthread_mutex_unlock(&g_uia_lock);
         if (el_prov) el_prov->Release();
+        uia_com_event_hook_dec((int)removed.size());
         for (auto *s : removed) s->release();
         return S_OK;
     }
     HRESULT WINAPI AddStructureChangedEventHandler(IUIAutomationElement_ *el, int scope, IUIAutomationCacheRequest_ *, IUIAutomationStructureChangedEventHandler_ *handler) override
     {
-        if (!el || !handler) return E_INVALIDARG;
+        if (!el || !handler) return E_POINTER;
         UiaEventSub *sub = new (std::nothrow) UiaEventSub();
         if (!sub) return E_OUTOFMEMORY;
         sub->event_id = EVT_StructureChanged;
@@ -3529,11 +4353,12 @@ public:
         g_events[sub->handle] = sub;
         __atomic_add_fetch(&g_event_listener_count, 1, __ATOMIC_ACQ_REL);
         pthread_mutex_unlock(&g_uia_lock);
+        uia_com_event_hook_inc();
         return S_OK;
     }
     HRESULT WINAPI RemoveStructureChangedEventHandler(IUIAutomationElement_ *el, IUIAutomationStructureChangedEventHandler_ *handler) override
     {
-        if (!handler) return E_INVALIDARG;
+        if (!handler) return S_OK;
         HWND el_hwnd = nullptr;
         IRawElementProviderSimple_ *el_prov = nullptr;
         if (el) {
@@ -3555,28 +4380,32 @@ public:
         }
         pthread_mutex_unlock(&g_uia_lock);
         if (el_prov) el_prov->Release();
+        uia_com_event_hook_dec((int)removed.size());
         for (auto *s : removed) s->release();
         return S_OK;
     }
     HRESULT WINAPI AddFocusChangedEventHandler(IUIAutomationCacheRequest_ *, IUIAutomationFocusChangedEventHandler_ *handler) override
     {
-        if (!handler) return E_INVALIDARG;
+        if (!handler) return E_POINTER;
         UiaEventSub *sub = new (std::nothrow) UiaEventSub();
         if (!sub) return E_OUTOFMEMORY;
         sub->event_id = EVT_AutomationFocusChanged;
         sub->scope = Scope_Subtree;
         sub->com_focus_handler = handler;
         handler->AddRef();
+        if (HWND fh = get_focus_hwnd()) sub->advised_focus_hwnds.insert(fh);
         pthread_mutex_lock(&g_uia_lock);
         sub->handle = g_next_event_handle++;
         g_events[sub->handle] = sub;
         __atomic_add_fetch(&g_event_listener_count, 1, __ATOMIC_ACQ_REL);
         pthread_mutex_unlock(&g_uia_lock);
+        uia_com_event_hook_inc();
+        advise_hwnd_providers(get_desktop_hwnd(), EVT_AutomationFocusChanged, {}, true, false);
         return S_OK;
     }
     HRESULT WINAPI RemoveFocusChangedEventHandler(IUIAutomationFocusChangedEventHandler_ *handler) override
     {
-        if (!handler) return E_INVALIDARG;
+        if (!handler) return S_OK;
         std::vector<UiaEventSub *> removed;
         pthread_mutex_lock(&g_uia_lock);
         for (auto it = g_events.begin(); it != g_events.end(); ) {
@@ -3587,6 +4416,7 @@ public:
             } else ++it;
         }
         pthread_mutex_unlock(&g_uia_lock);
+        uia_com_event_hook_dec((int)removed.size());
         for (auto *s : removed) s->release();
         return S_OK;
     }
@@ -3603,6 +4433,7 @@ public:
             } else ++it;
         }
         pthread_mutex_unlock(&g_uia_lock);
+        uia_com_event_hook_dec((int)removed.size());
         for (auto *s : removed) s->release();
         return S_OK;
     }
@@ -4133,6 +4964,14 @@ static WINAPI HRESULT tt_UiaHUiaNodeFromVariant(VARIANT *in_val, void **huianode
 
     if (!raw) return S_OK;
     UiaNode *node = acquire_node(raw);
+    if (!node && v.vt == VT_UNKNOWN && v.punkVal) {
+        IRawElementProviderSimple_ *p = nullptr;
+        if (v.punkVal->QueryInterface(IID_IRawElementProviderSimple_, (void **)&p) == S_OK && p) {
+            HRESULT hr = tt_UiaNodeFromProvider(p, huianode);
+            p->Release();
+            return hr;
+        }
+    }
     if (!node) return E_INVALIDARG;
     *huianode = static_cast<void *>(node);
     return S_OK;
@@ -4186,7 +5025,17 @@ static WINAPI HRESULT tt_UiaGetPropertyValue(void *huianode, int prop_id, VARIAN
             static const WCHAR kHwndW[] = { 'H','w','n','d',0 };
             main_raw = kHwndW;
         }
-        BSTR formatted = format_provider_description(hwnd, main_raw, nc_raw, hw_raw);
+        bool nested_main = false;
+        bool main_parent_link = false;
+        if (hwnd && !prov_is_hw && prov) {
+            int opts = 0;
+            if (prov->get_ProviderOptions(&opts) == S_OK && (opts & ProvOpt_ServerSideProvider)) {
+                nested_main = true;
+                HWND par = get_parent_hwnd(hwnd);
+                main_parent_link = (!par || par == get_desktop_hwnd());
+            }
+        }
+        BSTR formatted = format_provider_description(hwnd, main_raw, nc_raw, hw_raw, nested_main, main_parent_link);
         tt_VariantClear(&nc_v);
         tt_VariantClear(&hw_v);
         tt_VariantClear(&res);
@@ -4695,22 +5544,20 @@ static WINAPI void tt_UiaRegisterProviderCallback(UiaProviderCallback_ pCallback
 static WINAPI HRESULT tt_UiaAddEvent(void *huianode, int event_id, UiaEventCallback_ callback, int scope,
                                      int *prop_ids, int prop_ids_count, UiaCacheRequest_ *cache_req, void **huiaevent)
 {
-    if (!callback || !huiaevent || !tt_mem_writable(huiaevent, sizeof *huiaevent))
+    if (!huiaevent || !tt_mem_writable(huiaevent, sizeof *huiaevent))
         return E_INVALIDARG;
     *huiaevent = nullptr;
+    if (!huianode || !callback || !cache_req || !tt_mem_readable(cache_req, sizeof *cache_req))
+        return E_INVALIDARG;
     if (prop_ids_count < 0 || prop_ids_count > 512) return E_INVALIDARG;
     if (prop_ids_count > 0 && (!prop_ids || !tt_mem_readable(prop_ids, (size_t)prop_ids_count * sizeof(int))))
         return E_INVALIDARG;
 
-    /* Validate huianode if provided (FocusChanged may pass NULL on Windows) */
-    UiaNode *node = nullptr;
-    if (huianode) {
-        node = acquire_node(huianode);
-        if (!node) return E_INVALIDARG;
-    }
+    UiaNode *node = acquire_node(huianode);
+    if (!node) return E_INVALIDARG;
 
     UiaEventSub *sub = new (std::nothrow) UiaEventSub();
-    if (!sub) { if (node) node->Release(); return E_OUTOFMEMORY; }
+    if (!sub) { node->Release(); return E_OUTOFMEMORY; }
     sub->event_id = event_id;
     sub->scope = scope;
     sub->c_callback = callback;
@@ -4732,6 +5579,7 @@ static WINAPI HRESULT tt_UiaAddEvent(void *huianode, int event_id, UiaEventCallb
         bool disc = false;
         snapshot_node_provider(node, &p, &sub->root_hwnd, &disc);
         if (p) {
+            query_provider_runtime_id(p, sub->root_rt_id);
             sub->root_prov_holder = new (std::nothrow) ProviderHolder(p);
             p->Release();
             if (!sub->root_prov_holder) {

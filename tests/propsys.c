@@ -2372,9 +2372,10 @@ static void test_uiautomation(void)
     int simple_before_winless = g_uia_ev_simple;
     CHECK(pRaiseEv(&winless_prov.iface, UIA_Invoke_InvokedEventId) == S_OK);
     CHECK(g_uia_ev_simple == simple_before_winless);
-    /* Also verify UiaAddEvent(NULL) + UiaEventAddWindow rejects windowless providers */
+    /* Verify UiaAddEvent rejects NULL node with E_INVALIDARG (Win10/11 parity), and node + UiaEventAddWindow rejects windowless providers */
     HUIAEVENT hev_winonly = NULL;
-    CHECK(pAddEv(NULL, UIA_Invoke_InvokedEventId, test_uia_ev_cb, TreeScope_Subtree, NULL, 0, &creq, &hev_winonly) == S_OK && hev_winonly);
+    CHECK(pAddEv(NULL, UIA_Invoke_InvokedEventId, test_uia_ev_cb, TreeScope_Subtree, NULL, 0, &creq, &hev_winonly) == E_INVALIDARG && !hev_winonly);
+    CHECK(pAddEv(nroot, UIA_Invoke_InvokedEventId, test_uia_ev_cb, TreeScope_Subtree, NULL, 0, &creq, &hev_winonly) == S_OK && hev_winonly);
     CHECK(pEvAddWin(hev_winonly, hparent) == S_OK);
     CHECK(pRaiseEv(&winless_prov.iface, UIA_Invoke_InvokedEventId) == S_OK);
     CHECK(g_uia_ev_simple == simple_before_winless);
@@ -2451,9 +2452,10 @@ static void test_uiautomation(void)
     int simple_before_winless = g_uia_ev_simple;
     CHECK(pRaiseEv(&winless_prov.iface, UIA_Invoke_InvokedEventId) == S_OK);
     CHECK(g_uia_ev_simple == simple_before_winless);
-    /* Also verify UiaAddEvent(NULL) + UiaEventAddWindow rejects windowless providers */
+    /* Verify UiaAddEvent rejects NULL node with E_INVALIDARG (Win10/11 parity), and node + UiaEventAddWindow rejects windowless providers */
     HUIAEVENT hev_winonly = NULL;
-    CHECK(pAddEv(NULL, UIA_Invoke_InvokedEventId, test_uia_ev_cb, TreeScope_Subtree, NULL, 0, &creq, &hev_winonly) == S_OK && hev_winonly);
+    CHECK(pAddEv(NULL, UIA_Invoke_InvokedEventId, test_uia_ev_cb, TreeScope_Subtree, NULL, 0, &creq, &hev_winonly) == E_INVALIDARG && !hev_winonly);
+    CHECK(pAddEv(nroot, UIA_Invoke_InvokedEventId, test_uia_ev_cb, TreeScope_Subtree, NULL, 0, &creq, &hev_winonly) == S_OK && hev_winonly);
     CHECK(pEvAddWin(hev_winonly, hparent) == S_OK);
     CHECK(pRaiseEv(&winless_prov.iface, UIA_Invoke_InvokedEventId) == S_OK);
     CHECK(g_uia_ev_simple == simple_before_winless);
