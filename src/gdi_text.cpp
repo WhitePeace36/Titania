@@ -1501,15 +1501,19 @@ static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR
         RECT tb = { 0, 0, -1, -1 };
         if (dc->kind == 4 && !dc->path.open) {
             if (n > 0) {
+                auto clamp32 = [](int64_t v) -> LONG {
+                    return (LONG)std::max<int64_t>(INT32_MIN, std::min<int64_t>(INT32_MAX, v));
+                };
                 int64_t lh = std::max(1, dev_to_log_y(dc, f->main.ascent + f->main.descent));
                 int64_t cx = x, cy = y, x0 = x, x1 = x, y0 = y, y1 = y + lh;
                 for (int i = 0; i < n; i++) {
-                    cx += edx ? edx[pdy ? i * 2 : i] : 0;
-                    if (pdy && edx) cy -= edx[i * 2 + 1];
+                    size_t idx = pdy ? (size_t)i * 2u : (size_t)i;
+                    cx += edx ? edx[idx] : 0;
+                    if (pdy && edx) cy -= edx[idx + 1u];
                     x0 = std::min(x0, cx); x1 = std::max(x1, cx);
                     y0 = std::min(y0, cy); y1 = std::max(y1, cy + lh);
                 }
-                tb = { (LONG)x0, (LONG)y0, (LONG)std::max(x0, x1 - 1), (LONG)std::max(y0, y1 - 1) };
+                tb = { clamp32(x0), clamp32(y0), clamp32(std::max(x0, x1 - 1)), clamp32(std::max(y0, y1 - 1)) };
             }
             if (rc && (opts & 2 /* ETO_OPAQUE */) && rc->right > rc->left && rc->bottom > rc->top) {
                 RECT ob = { rc->left, rc->top, rc->right - 1, rc->bottom - 1 };
@@ -1520,9 +1524,13 @@ static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR
                 }
             }
             if (rc && (opts & 4 /* ETO_CLIPPED */) && tb.right >= tb.left) {
-                tb.left = std::max(tb.left, rc->left); tb.top = std::max(tb.top, rc->top);
-                tb.right = std::min(tb.right, rc->right - 1); tb.bottom = std::min(tb.bottom, rc->bottom - 1);
-                if (tb.right < tb.left || tb.bottom < tb.top) tb = { 0, 0, -1, -1 };
+                if (rc->right <= rc->left || rc->bottom <= rc->top) {
+                    tb = { 0, 0, -1, -1 };
+                } else {
+                    tb.left = std::max(tb.left, rc->left); tb.top = std::max(tb.top, rc->top);
+                    tb.right = std::min(tb.right, rc->right - 1); tb.bottom = std::min(tb.bottom, rc->bottom - 1);
+                    if (tb.right < tb.left || tb.bottom < tb.top) tb = { 0, 0, -1, -1 };
+                }
             }
         }
         tt_mf_text(dc, x, y, opts, rc, s, n, dx, syn_dx.empty() ? nullptr : syn_dx.data(), dc->kind == 4 ? &tb : nullptr);

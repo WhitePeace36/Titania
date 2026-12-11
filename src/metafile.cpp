@@ -842,11 +842,32 @@ void store(HGDIOBJ *table, UINT n, HGDIOBJ obj)
 /* do the pixels a BITMAPINFOHEADER describes fit in 'have' bytes? */
 bool dib_fits(const void *bih, uint64_t have)
 {
-    const BIH_ *bi = (const BIH_ *)bih;
-    if (bi->biSize < 40 || bi->biWidth <= 0 || !bi->biHeight || !bi->biBitCount) return false;
-    if (bi->biCompression == 1 || bi->biCompression == 2) return bi->biSizeImage <= have;   /* RLE */
-    uint64_t stride = ((uint64_t)bi->biWidth * bi->biBitCount + 31) / 32 * 4;
-    return stride * (uint64_t)llabs((long long)bi->biHeight) <= have;
+    BIH_ bi; memcpy(&bi, bih, sizeof bi);
+    if (bi.biSize < 40 || bi.biWidth <= 0 || !bi.biHeight || !bi.biBitCount || bi.biBitCount > 32) return false;
+    if (bi.biCompression == 1 || bi.biCompression == 2) return bi.biSizeImage <= have;   /* RLE */
+    uint64_t bh = (uint64_t)llabs((long long)bi.biHeight);
+    if ((uint64_t)bi.biWidth > 0x7FFFFFFFull || bh > 0x7FFFFFFFull) return false;
+    uint64_t stride = ((uint64_t)bi.biWidth * bi.biBitCount + 31u) / 32u * 4u;
+    return !bh || stride <= have / bh;
+}
+/* validate an EMF record's embedded BITMAPINFO (header + bitfields + palette) and pixel payload */
+bool dib_record_valid(const uint8_t *rec, uint64_t size, uint64_t offbmi, uint64_t cbbmi, uint64_t offbits, uint64_t cbbits, UINT usage, BIH_ *bi_out = nullptr)
+{
+    if (cbbmi < 40 || offbmi > size || cbbmi > size - offbmi || offbits > size || cbbits > size - offbits || usage > 2) return false;
+    BIH_ bi; memcpy(&bi, rec + offbmi, sizeof bi);
+    if (bi.biSize < 40 || bi.biWidth <= 0 || !bi.biHeight || !bi.biBitCount || bi.biBitCount > 32) return false;
+    uint64_t hdr = std::max<uint64_t>(bi.biSize, bi.biCompression == 6 ? 56u : bi.biCompression == 3 ? 52u : 40u);
+    uint64_t pal = 0;
+    if (bi.biBitCount <= 8) {
+        uint64_t max_c = 1ull << bi.biBitCount;
+        uint64_t colors = bi.biClrUsed ? std::min<uint64_t>(bi.biClrUsed, max_c) : max_c;
+        uint64_t entry = usage == 1 ? 2u : usage == 2 ? 0u : 4u;
+        pal = colors * entry;
+    }
+    if (hdr > cbbmi || pal > cbbmi - hdr) return false;
+    if (!dib_fits(&bi, cbbits)) return false;
+    if (bi_out) *bi_out = bi;
+    return true;
 }
 thread_local XFORM_ emf_init = { 1, 0, 0, 1, 0, 0 };
 thread_local bool emf_playing;
@@ -1136,9 +1157,10 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
     case 76: case 77: case 81: {   /* BITBLT / STRETCHBLT (from a DIB in the record) / STRETCHDIBITS */
         if (type == 81) {
             if (np < 18) return FALSE;
-            uint64_t offbmi = (uint32_t)L(10), offbits = (uint32_t)L(12), cbbits = (uint32_t)L(13);
-            if (offbmi + 40 > size || offbits + cbbits > size || !dib_fits(rec + offbmi, cbbits)) return FALSE;
-            g.StretchDIBits(h, L(4), L(5), L(16), L(17), L(6), L(7), L(8), L(9), rec + offbits, rec + offbmi, (UINT)L(14), (DWORD)L(15));
+            uint64_t offbmi = (uint32_t)L(10), cbbmi = (uint32_t)L(11), offbits = (uint32_t)L(12), cbbits = (uint32_t)L(13);
+            UINT usage = (UINT)L(14);
+            if (!dib_record_valid(rec, size, offbmi, cbbmi, offbits, cbbits, usage)) return FALSE;
+            g.StretchDIBits(h, L(4), L(5), L(16), L(17), L(6), L(7), L(8), L(9), rec + offbits, rec + offbmi, usage, (DWORD)L(15));
             break;
         }
         /* bounds(4) x y cx cy rop xsrc ysrc xform(6) bkcolor usage offbmi cbbmi offbits cbbits [cxsrc cysrc]: L(4)..L(24) */
@@ -1146,10 +1168,11 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
         uint32_t offbmi = np > 21 ? (uint32_t)L(19) : 0, cbbmi = np > 21 ? (uint32_t)L(20) : 0, offbits = np > 21 ? (uint32_t)L(21) : 0;
         if (!cbbmi) { g.PatBlt(h, x, y, cx, cy, rop); break; }
         uint64_t cbbits = np > 22 ? (uint32_t)L(22) : 0;
-        if (offbmi + 40ull > size || offbits + cbbits > size || !dib_fits(rec + offbmi, cbbits)) return FALSE;
+        UINT usage = (UINT)L(18);
+        if (!dib_record_valid(rec, size, offbmi, cbbmi, offbits, cbbits, usage)) return FALSE;
         const BIH_ *bi = (const BIH_ *)(rec + offbmi);
         int sw = type == 77 && np > 24 ? L(23) : cx, sh = type == 77 && np > 24 ? L(24) : cy;
-        g.StretchDIBits(h, x, y, cx, cy, L(9), L(10), sw, sh, rec + offbits, bi, (UINT)L(18), rop);
+        g.StretchDIBits(h, x, y, cx, cy, L(9), L(10), sw, sh, rec + offbits, bi, usage, rop);
         break;
     }
     case 84: {   /* EXTTEXTOUTW: bounds(4) graphicsmode exscale eyscale, EMRTEXT: x y nChars offString options rect(4) offDx */
@@ -1169,17 +1192,19 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
         if (np < 25) return FALSE;
         uint32_t offbmi = (uint32_t)L(19), cbbmi = (uint32_t)L(20), offbits = (uint32_t)L(21);
         uint64_t cbbits = (uint32_t)L(22);
-        if (!cbbmi || offbmi + 40ull > size || offbits + cbbits > size || !dib_fits(rec + offbmi, cbbits)) return FALSE;
-        const BIH_ *bi = (const BIH_ *)(rec + offbmi);
-        int bw = bi->biWidth, bh = bi->biHeight < 0 ? -bi->biHeight : bi->biHeight;
-        if (bw <= 0 || bh <= 0 || bw > 16384 || bh > 16384) return FALSE;
+        UINT usage = (UINT)L(18);
+        BIH_ bi;
+        if (!dib_record_valid(rec, size, offbmi, cbbmi, offbits, cbbits, usage, &bi)) return FALSE;
+        uint64_t bh64 = (uint64_t)llabs((long long)bi.biHeight);
+        if (bi.biWidth > 16384 || bh64 > 16384) return FALSE;
+        int bw = bi.biWidth, bh = (int)bh64;
         BIH_ dbi = { sizeof dbi, bw, -bh, 1, 32, 0, 0, 0, 0, 0, 0 };
         void *bits = nullptr;
         HDC mem = g.CreateCompatibleDC(nullptr);
         HANDLE bmp = g.CreateDIBSection(nullptr, &dbi, 0, &bits, nullptr, 0);
         if (mem && bmp) {
             HGDIOBJ old = g.SelectObject(mem, bmp);
-            g.StretchDIBits(mem, 0, 0, bw, bh, 0, 0, bw, bh, rec + offbits, bi, (UINT)L(18), 0x00CC0020);
+            g.StretchDIBits(mem, 0, 0, bw, bh, 0, 0, bw, bh, rec + offbits, rec + offbmi, usage, 0x00CC0020);
             XFORM_ xf; memcpy(&xf, p + 11 * 4, sizeof xf);
             g.SetGraphicsMode(mem, 2 /* GM_ADVANCED */);
             g.SetWorldTransform(mem, &xf);

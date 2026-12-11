@@ -71,7 +71,7 @@ static WINAPI int tt_StretchDIBits(HDC hd, int x, int y, int w, int h, int sx, i
         dib_info dm;
         if (!dib_parse(bi, usage, dc, true, &dm)) return 0;
         tt_mf_dib(dc, x, y, w, h, sx, sy, sw, sh, bits, bi, usage, rop);
-        return dm.h;
+        return rop == 0x00CC0020u ? (dm.h == INT_MIN ? INT_MAX : abs(dm.h)) : dm.h;
     }
     dib_info d;
     if (!dc || !bits || !dib_parse(bi, usage, dc, true, &d)) return 0;
