@@ -493,8 +493,29 @@ static EXCEPTION_DISPOSITION call_handler(EXCEPTION_REGISTRATION_RECORD *f, cons
     return r;
 }
 
+struct tt_exc_bt_slot { const CONTEXT *ctx; uintptr_t sp; };
+struct tt_exc_bt_stack { tt_exc_bt_slot slots[8]; int n; };
+extern __thread tt_exc_bt_stack tt_exc_bt;
+struct exc_bt_guard {
+    int idx = -1;
+    exc_bt_guard(const CONTEXT *c, uintptr_t sp) {
+        ULONG_PTR lo = TEB_FIELD(ULONG_PTR, TEB_StackLimit), hi = TEB_FIELD(ULONG_PTR, TEB_StackBase);
+        while (tt_exc_bt.n > 0) {
+            uintptr_t top = tt_exc_bt.slots[tt_exc_bt.n - 1].sp;
+            if (top >= lo && top <= hi && top > sp) break;
+            tt_exc_bt.n--;
+        }
+        if (sp >= lo && sp <= hi && tt_exc_bt.n < 8) {
+            idx = tt_exc_bt.n++;
+            tt_exc_bt.slots[idx] = { c, sp };
+        }
+    }
+    ~exc_bt_guard() { if (idx >= 0 && tt_exc_bt.n > idx) tt_exc_bt.n = idx; }
+};
+
 static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *ctx, bool int3 = false)
 {
+    exc_bt_guard bt_guard(ctx, (uintptr_t)__builtin_frame_address(0));
     const FLOATING_SAVE_AREA orig_fp = ctx->FloatSave;
     /* The program's handlers run from here. A fault inside one of Titania's no-suspend regions (a bad pointer
      * handed to an API) must not leave the counter raised while they run, or for the life of the thread when

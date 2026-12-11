@@ -71,11 +71,11 @@ static WINAPI NTSTATUS tt_LdrFindEntryForAddress(const void *addr, LDR_DATA_TABL
     if (!out) return ST_ACCESS_VIOLATION;
     /* Resolve outside ModListRead: module_base_by_addr may take relay_lock for TITANIA_RELAY trampolines. */
     void *base = tt_loader::module_base_by_addr(addr);
-    if (!base) return ST_NO_MORE_ENTRIES;
+    if (!base) return ST_DLL_NOT_FOUND;
     LDR_DATA_TABLE_ENTRY *ldr = tt::with_module_by_addr(base, [](tt_module *m) {
         return m ? m->ldr : nullptr;
     });
-    if (!ldr) return ST_NO_MORE_ENTRIES;
+    if (!ldr) return ST_DLL_NOT_FOUND;
     *out = ldr;
     return ST_SUCCESS;
 }

@@ -1237,8 +1237,7 @@ static NTSTATUS nt_allocate_virtual_memory_impl(HANDLE process, void **base, ULO
     if (!zero_bits_limit(zero_bits, &limit)) return ST_INVALID_PARAMETER_3;
     const ULONG known = MEM_COMMIT_ | MEM_RESERVE_ | 0x80000 /* MEM_RESET */ | 0x1000000 /* MEM_RESET_UNDO */ | 0x100000 /* MEM_TOP_DOWN */ |
                         0x200000 /* MEM_WRITE_WATCH */ | 0x400000 /* MEM_PHYSICAL */ | 0x20000000 /* MEM_LARGE_PAGES */;
-    if (type & (0x40000 /* MEM_RESERVE_PLACEHOLDER */ | 0x4000 /* MEM_REPLACE_PLACEHOLDER */)) return ST_INVALID_PARAMETER;
-    if (!type) return ST_INVALID_PARAMETER;
+    if (!type || (type & (0x40000 /* MEM_RESERVE_PLACEHOLDER */ | 0x4000 /* MEM_REPLACE_PLACEHOLDER */ | 0xFFFu))) return ST_INVALID_PARAMETER;
     if ((type & ~known) || !(type & (MEM_COMMIT_ | MEM_RESERVE_ | 0x80000 | 0x1000000))) return ST_INVALID_PARAMETER_5;   /* AT_ROUND_TO_PAGE: not here */
     if ((type & (MEM_COMMIT_ | MEM_RESERVE_)) && !tt_valid_alloc_prot(prot))
         return (prot & 0xF000u) ? ST_NOT_SUPPORTED : ST_INVALID_PAGE_PROTECTION;

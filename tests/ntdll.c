@@ -206,7 +206,7 @@ static void test_sysinfo(void)
     /* SystemPerformanceInformation */
     /* bug: the structure was taken as 336 bytes (312 failed) with ContextSwitches at 320 and
      * NonPagedPoolUsage in NonPagedPoolFrees' place (winternl.h: 312, ContextSwitches at 296) */
-    CHECK(pNtQuerySystemInformation(2, buf, 100, &ret) == ST_INFO_LENGTH_MISMATCH && ret == 312);
+    CHECK(pNtQuerySystemInformation(2, buf, 100, &ret) == ST_INFO_LENGTH_MISMATCH && ret == 0x178);
     memset(buf, 0, sizeof buf);
     CHECK(pNtQuerySystemInformation(2, buf, 312, &ret) == 0 && ret == 312 && *(ULONG *)(buf + 296) > 0);
     memset(buf, 0, sizeof buf);
@@ -2728,7 +2728,7 @@ static void test_builtin_addr_resolution(void)
             void *ret = pc2hdr(bad_addrs[i], &base);
             CHECK(ret == NULL && base == NULL);
             test_ldr_entry *le = (test_ldr_entry *)(ULONG_PTR)0xdead;
-            CHECK(ldr_find(bad_addrs[i], &le) == (NTSTATUS)0x8000001A);
+            CHECK(ldr_find(bad_addrs[i], &le) == (NTSTATUS)0xC0000135);
             HMODULE out = (HMODULE)(ULONG_PTR)0xdead;
             SetLastError(0);
             CHECK(!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,

@@ -1583,10 +1583,31 @@ bool __attribute__((noinline)) tt_seh_guard(void (*fn)(void *), void *arg, tt_se
     return true;
 }
 
+struct tt_exc_bt_slot { const CONTEXT *ctx; uintptr_t sp; };
+struct tt_exc_bt_stack { tt_exc_bt_slot slots[8]; int n; };
+extern __thread tt_exc_bt_stack tt_exc_bt;
+struct exc_bt_guard {
+    int idx = -1;
+    exc_bt_guard(const CONTEXT *c, uintptr_t sp) {
+        ULONG_PTR lo = TEB_FIELD(ULONG_PTR, TEB_StackLimit), hi = TEB_FIELD(ULONG_PTR, TEB_StackBase);
+        while (tt_exc_bt.n > 0) {
+            uintptr_t top = tt_exc_bt.slots[tt_exc_bt.n - 1].sp;
+            if (top >= lo && top <= hi && top > sp) break;
+            tt_exc_bt.n--;
+        }
+        if (sp >= lo && sp <= hi && tt_exc_bt.n < 8) {
+            idx = tt_exc_bt.n++;
+            tt_exc_bt.slots[idx] = { c, sp };
+        }
+    }
+    ~exc_bt_guard() { if (idx >= 0 && tt_exc_bt.n > idx) tt_exc_bt.n = idx; }
+};
+
 static void pe_frames(CONTEXT ctx, char *line, int *len, int cap);
 /* host_resume: the program frame above the host code that raises (host_raise_caller) */
 static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 = false, bool retriable = false, CONTEXT *host_resume = NULL)
 {
+    exc_bt_guard bt_guard(orig, (uintptr_t)__builtin_frame_address(0));
     /* The program's handlers run from here. A fault inside one of Titania's no-suspend regions (a bad pointer
      * handed to an API) must not leave the counter raised while they run, or for the life of the thread when
      * one of them unwinds: SuspendThread then never really stopped this thread again. It goes back up only

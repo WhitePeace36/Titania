@@ -31,7 +31,7 @@ constexpr NTSTATUS ST_SUCCESS = 0, ST_SOME_NOT_MAPPED = 0x00000107, ST_BUFFER_TO
     ST_OBJECT_NAME_INVALID = (NTSTATUS)0xC0000033, ST_OBJECT_NAME_NOT_FOUND = (NTSTATUS)0xC0000034, ST_OBJECT_PATH_NOT_FOUND = (NTSTATUS)0xC000003A,
     ST_NO_SUCH_FILE = (NTSTATUS)0xC000000F, ST_INVALID_HANDLE = (NTSTATUS)0xC0000008, ST_INVALID_CID = (NTSTATUS)0xC000000B,
     ST_ACCESS_DENIED = (NTSTATUS)0xC0000022, ST_OBJECT_TYPE_MISMATCH = (NTSTATUS)0xC0000024, ST_INFO_LENGTH_MISMATCH = (NTSTATUS)0xC0000004,
-    ST_NO_MEMORY = (NTSTATUS)0xC0000017, ST_NO_TOKEN = (NTSTATUS)0xC000007C;
+    ST_INVALID_INFO_CLASS = (NTSTATUS)0xC0000003, ST_NO_MEMORY = (NTSTATUS)0xC0000017, ST_NO_TOKEN = (NTSTATUS)0xC000007C;
 
 struct OBJECT_ATTRIBUTES_ { ULONG Length; HANDLE RootDirectory; UNICODE_STRING *ObjectName; ULONG Attributes; void *SD, *SQOS; };
 struct CLIENT_ID_ { HANDLE UniqueProcess, UniqueThread; };
@@ -306,6 +306,12 @@ static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *i
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
     if (len && !tt_probe_write_range(info, len, &pst)) return pst;
+    if (cls < 1 || cls > 52) return ST_INVALID_INFO_CLASS;
+    if (cls == 20 /* TokenElevation */ && len < 4) {
+        ULONG need = 4;
+        memcpy(ret, &need, sizeof need);
+        return ST_INFO_LENGTH_MISMATCH;
+    }
     LONG_PTR v = (LONG_PTR)token;
     if (v == -1 || v == -2) return ST_OBJECT_TYPE_MISMATCH;
     if (v != -4 && v != -5 && v != -6) {

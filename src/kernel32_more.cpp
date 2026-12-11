@@ -483,10 +483,11 @@ static WINAPI DWORD tt_GetFinalPathNameByHandleW(HANDLE h, WCHAR *buf, DWORD n, 
     if (!final_path(h, flags, &p)) return 0;
     WCHAR *w = tt_u2w(p.c_str(), -1);
     DWORD l = (DWORD)tt_wcslen(w);
-    if (l >= n || !buf) { free(w); if ((flags & 7) == 1) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return l + 1; }
+    if (l >= n || !buf) { free(w); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return l + 1; }
     if (!tt_mem_writable(buf, ((size_t)l + 1) * sizeof(WCHAR))) { free(w); tt_set_last_error(ERROR_NOACCESS_); return 0; }
     memcpy(buf, w, ((size_t)l + 1) * sizeof(WCHAR));
     free(w);
+    if ((flags & 7) <= 1) tt_set_last_error(0);
     return l;
 }
 static WINAPI DWORD tt_GetFinalPathNameByHandleA(HANDLE h, char *buf, DWORD n, DWORD flags)
@@ -498,10 +499,11 @@ static WINAPI DWORD tt_GetFinalPathNameByHandleA(HANDLE h, char *buf, DWORD n, D
     w2m_t w2m = api<w2m_t>("kernel32", "WideCharToMultiByte");
     int need = w2m(0 /* CP_ACP */, 0, w, -1, nullptr, 0, nullptr, nullptr);   /* with the terminator */
     if (need <= 0) { free(w); return 0; }
-    if ((DWORD)need > n || !buf) { free(w); if ((flags & 7) == 1) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return (DWORD)need; }
+    if ((DWORD)need > n || !buf) { free(w); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY_); return (DWORD)need; }
     if (!tt_mem_writable(buf, (size_t)need)) { free(w); tt_set_last_error(ERROR_NOACCESS_); return 0; }
     w2m(0, 0, w, -1, buf, need, nullptr, nullptr);
     free(w);
+    if ((flags & 7) <= 1) tt_set_last_error(0);
     return (DWORD)need - 1;
 }
 /* ReOpenFile: a new open of the file a handle refers to (a rename since does not matter), with its own access,

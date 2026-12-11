@@ -562,12 +562,12 @@ static void test_proc_cls49_and_longpaths(HMODULE nt)
 
     ret = 0;
     CHECK(pQIP((HANDLE)(INT_PTR)-1, 49, &val, sizeof(val) - 1, &ret) == ST_INFO_LENGTH_MISMATCH &&
-          ret == sizeof(val),
+          ret == 0,
           "NtQueryInformationProcess(cls=49) small len");
 
     ret = 0;
     CHECK(pQIP((HANDLE)(INT_PTR)-1, 49, &val, sizeof(val) + 4, &ret) == ST_INFO_LENGTH_MISMATCH &&
-          ret == sizeof(val),
+          ret == 0,
           "NtQueryInformationProcess(cls=49) oversized len");
 
     CHECK(pQIP((HANDLE)(INT_PTR)-1, 49, pg + 1, sizeof(ULONG_PTR), NULL) == ST_DATATYPE_MISALIGN,

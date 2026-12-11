@@ -991,8 +991,22 @@ void tt_process::initial_context(const tt_thread *t, CONTEXT *c) { initial_conte
 void tt_thread_initial_context(tt_thread *t, CONTEXT *c) { initial_context(t, c); }
 /* the thread goes on at the context's instruction pointer with its registers (the general ones; the rest is as
  * new threads have it) */
+#ifdef __x86_64__
+extern "C" void __attribute__((noreturn)) tt_restore_context_iret(CONTEXT *, bool step_at_rip);
+#else
+extern "C" void __attribute__((noreturn)) tt_restore_context32_iret(CONTEXT *);
+#endif
 static void __attribute__((noreturn)) thread_start_at(const CONTEXT *c)
 {
+    if (c->EFlags & 0x10100u) {
+#ifdef __x86_64__
+        alignas(16) CONTEXT sc = *c;
+        tt_restore_context_iret(&sc, false);
+#else
+        alignas(16) CONTEXT sc = *c;
+        tt_restore_context32_iret(&sc);
+#endif
+    }
 #ifdef __x86_64__
     __asm__ volatile("movq %c[sp](%%rax), %%rsp\n    pushq %c[ip](%%rax)\n"
                      "movq %c[cx](%%rax), %%rcx\n    movq %c[dx](%%rax), %%rdx\n    movq %c[bx](%%rax), %%rbx\n    movq %c[bp](%%rax), %%rbp\n"
@@ -1206,6 +1220,21 @@ static void *thread_trampoline(void *p)
                         /* on the stack this thread was given, a return ends the thread (Windows has no return address there) */
                         if ((uintptr_t)ic->TT_CTX_SP == t->init_sp) *(void **)t->init_sp = (void *)tt_thread_start_ret;
                         thread_start_at(ic);
+                    } else if (ic->EFlags & 0x100u) {
+                        alignas(16) CONTEXT sc = *ic;
+#ifdef __x86_64__
+                        *(void **)t->init_sp = (void *)tt_thread_start_ret;
+                        sc.Rip = (DWORD64)(uintptr_t)start;
+                        sc.Rsp = (DWORD64)t->init_sp;
+                        sc.Rcx = (DWORD64)(uintptr_t)arg;
+#else
+                        uintptr_t sp = t->init_sp - 8;
+                        ((void **)sp)[0] = (void *)tt_thread_start_ret;
+                        ((void **)sp)[1] = arg;
+                        sc.Eip = (DWORD)(uintptr_t)start;
+                        sc.Esp = (DWORD)sp;
+#endif
+                        thread_start_at(&sc);
                     }
                 }
 #ifdef __x86_64__
@@ -1758,6 +1787,21 @@ static void *win_main_thread(void *p)
             /* a return on the stack it was given ends the thread (Windows has no return address there) */
             if ((uintptr_t)ic->TT_CTX_SP == init_sp) *(void **)init_sp = (void *)tt_thread_start_ret;
             thread_start_at(ic);
+        } else if (ic->EFlags & 0x100u) {
+            alignas(16) CONTEXT sc = *ic;
+#ifdef __x86_64__
+            *(void **)init_sp = (void *)tt_thread_start_ret;
+            sc.Rip = (DWORD64)(uintptr_t)entry;
+            sc.Rsp = (DWORD64)init_sp;
+            sc.Rcx = (DWORD64)(uintptr_t)entry_arg;
+#else
+            uintptr_t sp = init_sp - 8;
+            ((void **)sp)[0] = (void *)tt_thread_start_ret;
+            ((void **)sp)[1] = entry_arg;
+            sc.Eip = (DWORD)(uintptr_t)entry;
+            sc.Esp = (DWORD)sp;
+#endif
+            thread_start_at(&sc);
         }
     }
 #ifdef __x86_64__

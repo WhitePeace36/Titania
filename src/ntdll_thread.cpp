@@ -220,7 +220,7 @@ static NTSTATUS nt_create_thread_ex_impl(HANDLE *out, DWORD access, const OA *oa
     } else if (!out) {
         return ST_ACCESS_VIOLATION;
     }
-    if (flags & ~0x7Fu) return ST_INVALID_PARAMETER;
+    if (flags & ~0x7Fu) return (NTSTATUS)0xC00000F5u;   /* STATUS_INVALID_PARAMETER_7 */
     ULONG oa_attrs = 0;
     if (oa) {
         if (probe_oa) {

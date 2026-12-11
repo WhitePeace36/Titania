@@ -982,21 +982,45 @@ static NTSTATUS_ file_ref(HANDLE h, tt::Ref &o)
 }
 static NTSTATUS_ nt_query_info_file_impl(HANDLE h, IOSB *io, void *buf, ULONG len, int cls, bool probe_guest)
 {
-    tt::Ref o;
-    if (NTSTATUS_ st = file_ref(h, o)) return st;
+    NTSTATUS pst = 0;
     if (probe_guest) {
-        NTSTATUS pst = 0;
         if (!tt_probe_write_iosb(io, &pst)) return (NTSTATUS_)pst;
-        if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
-    } else if (!io || (len && !buf)) {
+    } else if (!io) {
         return ST_ACCESS_VIOLATION;
     }
     DWORD need_acc = 0;
+    ULONG min_len = 0;
+    size_t buf_align = 4;
+    constexpr size_t A8 = TT_64 ? 8 : 4;
     switch (cls) {
-    case 4: case 18: case 23: case 24: case 34: case 35: need_acc = 0x80u /* FILE_READ_ATTRIBUTES */; break;
-    case 5: case 6: case 7: case 8: case 9: case 14: case 16: case 17: case 26: case 41: case 48: case 59: need_acc = 0; break;
-    default: io->Information = 0; return io->Status = TT_64 ? ST_INVALID_INFO_CLASS : ST_NOT_IMPLEMENTED;
+    case 4:  need_acc = 0x80u; min_len = 40;  buf_align = A8; break;
+    case 5:  need_acc = 0;     min_len = 24;  buf_align = A8; break;
+    case 6:  need_acc = 0;     min_len = 8;   buf_align = A8; break;
+    case 7:  need_acc = 0;     min_len = 4;   buf_align = 4;  break;
+    case 8:  need_acc = 0;     min_len = 4;   buf_align = 4;  break;
+    case 9:  need_acc = 0;     min_len = 4;   buf_align = 4;  break;
+    case 14: need_acc = 0;     min_len = 8;   buf_align = A8; break;
+    case 16: need_acc = 0;     min_len = 4;   buf_align = 4;  break;
+    case 17: need_acc = 0;     min_len = 4;   buf_align = 4;  break;
+    case 18: need_acc = 0x80u; min_len = 100; buf_align = A8; break;
+    case 23: need_acc = 0x80u; min_len = 8;   buf_align = 4;  break;
+    case 24: need_acc = 0x80u; min_len = 40;  buf_align = 4;  break;
+    case 26: need_acc = 0;     min_len = 24;  buf_align = A8; break;
+    case 34: need_acc = 0x80u; min_len = 56;  buf_align = A8; break;
+    case 35: need_acc = 0x80u; min_len = 8;   buf_align = 4;  break;
+    case 41: need_acc = 0;     min_len = 4;   buf_align = 4;  break;
+    case 48: need_acc = 0;     min_len = 4;   buf_align = 4;  break;
+    case 59: need_acc = 0;     min_len = 24;  buf_align = A8; break;
+    default: return TT_64 ? ST_INVALID_INFO_CLASS : ST_NOT_IMPLEMENTED;
     }
+    if (len < min_len) return ST_INFO_LENGTH_MISMATCH;
+    if (probe_guest) {
+        if (!tt_probe_write_aligned(buf, len, buf_align, &pst)) return (NTSTATUS_)pst;
+    } else if (!buf) {
+        return ST_ACCESS_VIOLATION;
+    }
+    tt::Ref o;
+    if (NTSTATUS_ st = file_ref(h, o)) return st;
     if (!file_access_ok(h, need_acc)) return ST_ACCESS_DENIED;
     io->Information = 0;
     if (cls == 26 && o->u.file.fd < 0) {   /* FileMailslotQueryInformation */
@@ -1077,18 +1101,43 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationFile(HANDLE h, IOSB *io, void *buf,
 }
 static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULONG len, int cls, bool probe_guest)
 {
-    tt::Ref o;
-    if (NTSTATUS_ st = file_ref(h, o)) return st;
+    NTSTATUS pst = 0;
     if (probe_guest) {
-        NTSTATUS pst = 0;
         if (!tt_probe_write_iosb(io, &pst)) return (NTSTATUS_)pst;
-        if (len && !tt_probe_read_range(buf, len, &pst)) return (NTSTATUS_)pst;
-    } else if (!io || (len && !buf)) {
+    } else if (!io) {
         return ST_ACCESS_VIOLATION;
     }
+    DWORD need_acc = 0;
+    ULONG min_len = 0;
+    size_t buf_align = 4;
+    constexpr size_t A8 = TT_64 ? 8 : 4;
+    constexpr ULONG rename_hdr = (ULONG)(2 * sizeof(void *) + 4);
+    switch (cls) {
+    case 4:  need_acc = 0x100u;   min_len = 40;                          buf_align = A8;           break;
+    case 10: need_acc = 0x10000u; min_len = rename_hdr;                  buf_align = sizeof(void *); break;
+    case 13: need_acc = 0x10000u; min_len = 1;                           buf_align = 1;            break;
+    case 14: need_acc = 0;        min_len = 8;                           buf_align = A8;           break;
+    case 19: need_acc = 0x2u;     min_len = 8;                           buf_align = A8;           break;
+    case 20: need_acc = 0x2u;     min_len = 8;                           buf_align = A8;           break;
+    case 23: need_acc = 0x100u;   min_len = 8;                           buf_align = 4;            break;
+    case 27: need_acc = 0;        min_len = (ULONG)sizeof(void *);       buf_align = sizeof(void *); break;
+    case 30: need_acc = 0;        min_len = (ULONG)(sizeof(HANDLE) + sizeof(ULONG_PTR)); buf_align = sizeof(void *); break;
+    case 41: need_acc = 0;        min_len = 4;                           buf_align = 4;            break;
+    case 43: need_acc = 0;        min_len = 4;                           buf_align = 4;            break;
+    case 64: need_acc = 0x10000u; min_len = 4;                           buf_align = 4;            break;
+    case 65: need_acc = 0x10000u; min_len = rename_hdr;                  buf_align = sizeof(void *); break;
+    default: return ST_INVALID_INFO_CLASS;
+    }
+    if (len < min_len) return ST_INFO_LENGTH_MISMATCH;
+    if (probe_guest) {
+        if (!tt_probe_read_aligned(buf, len, buf_align, &pst)) return (NTSTATUS_)pst;
+    } else if (!buf) {
+        return ST_ACCESS_VIOLATION;
+    }
+    tt::Ref o;
+    if (NTSTATUS_ st = file_ref(h, o)) return st;
     if (cls == 30) {   /* FileCompletionInformation { port, key }: what CreateIoCompletionPort does. Only a success writes io */
         struct { HANDLE port; ULONG_PTR key; } ci;
-        if (len < sizeof ci) return ST_INFO_LENGTH_MISMATCH;
         memcpy(&ci, buf, sizeof ci);
         if (o->type == TT_OBJ_FILE && !o->u.file.overlapped) return ST_INVALID_PARAMETER;
         tt::Ref port;
@@ -1100,21 +1149,11 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
     }
     if (cls == 41) {   /* FileIoCompletionNotificationInformation: SetFileCompletionNotificationModes' flags, which only add up */
         ULONG flags;
-        if (len < sizeof flags) return ST_INFO_LENGTH_MISMATCH;
-        if (o->type == TT_OBJ_FILE && !o->u.file.overlapped) return ST_INVALID_PARAMETER;
         memcpy(&flags, buf, sizeof flags);
+        if ((flags & ~3u) || (o->type == TT_OBJ_FILE && !o->u.file.overlapped)) return ST_INVALID_PARAMETER;
         __atomic_or_fetch(&o->port_flags, (uint8_t)(flags & 3u), __ATOMIC_RELEASE);
         io->Information = 0;
         return io->Status = ST_SUCCESS;
-    }
-    DWORD need_acc = 0;
-    switch (cls) {
-    case 4: need_acc = 0x100u /* FILE_WRITE_ATTRIBUTES */; break;
-    case 10: case 13: case 64: case 65: need_acc = 0x10000u /* DELETE */; break;
-    case 19: case 20: need_acc = 0x2u /* FILE_WRITE_DATA */; break;
-    case 23: need_acc = 0x100u /* FILE_WRITE_ATTRIBUTES */; break;
-    case 14: case 27: case 43: need_acc = 0; break;
-    default: io->Information = 0; return io->Status = ST_INVALID_INFO_CLASS;
     }
     if (!file_access_ok(h, need_acc)) return ST_ACCESS_DENIED;
     io->Information = 0;
@@ -1226,13 +1265,26 @@ static WINAPI NTSTATUS_ tt_NtSetInformationFile(HANDLE h, IOSB *io, void *buf, U
 }
 static WINAPI NTSTATUS_ tt_NtQueryVolumeInformationFile(HANDLE h, IOSB *io, void *buf, ULONG len, int cls)
 {
+    NTSTATUS pst = 0;
+    if (!tt_probe_write_iosb(io, &pst)) return (NTSTATUS_)pst;
+    ULONG min_len = 0;
+    size_t buf_align = 4;
+    constexpr size_t A8 = TT_64 ? 8 : 4;
+    switch (cls) {
+    case 1: min_len = 18; buf_align = A8; break;
+    case 3: min_len = 24; buf_align = A8; break;
+    case 4: min_len = 8;  buf_align = 4;  break;
+    case 5: min_len = 12; buf_align = 4;  break;
+    case 6: min_len = 48; buf_align = A8; break;
+    case 7: min_len = 32; buf_align = A8; break;
+    default: return ST_INVALID_INFO_CLASS;
+    }
+    if (len < min_len) return ST_INFO_LENGTH_MISMATCH;
+    if (!tt_probe_write_aligned(buf, len, buf_align, &pst)) return (NTSTATUS_)pst;
     if (tt_is_pseudo_handle(h)) return ST_OBJECT_TYPE_MISMATCH;
     tt::Ref o = tt::handle(h, 0);
     if (!o) return ST_INVALID_HANDLE;
     if (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET) return ST_OBJECT_TYPE_MISMATCH;
-    NTSTATUS pst = 0;
-    if (!tt_probe_write_iosb(io, &pst)) return (NTSTATUS_)pst;
-    if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
     io->Information = 0;
     uint8_t *b = (uint8_t *)buf;
     if (cls == 4) {   /* FileFsDeviceInformation: what kind of object is behind the handle */
@@ -2068,14 +2120,11 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         case 77: if (len != 12u) expect = 12u; break;
         case 88: if (len != 56u) expect = 56u; break;
         case 18: case 22: case 27: case 33: case 43: case 58: case 64: break;
-        default: if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); } return ST_INVALID_INFO_CLASS;
+        default: return ST_INVALID_INFO_CLASS;
         }
-        if (expect) {
-            if (ret) memcpy(ret, &expect, sizeof expect);
-            return ST_INFO_LENGTH_MISMATCH;
-        }
+        if (expect) return ST_INFO_LENGTH_MISMATCH;
     }
-    if (probe_guest) {
+    if (probe_guest && cls != 27 && cls != 43) {
         NTSTATUS pst = 0;
         size_t buf_align = (cls == 30 && len == sizeof(HANDLE)) ? 4u
                          : (cls == 49 && len == sizeof(ULONG_PTR)) ? sizeof(ULONG_PTR) : 1u;
@@ -2381,6 +2430,10 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         if (cls == 27 && p.size() > 2) p = tt_fp::nt_path(p);   /* the drive's own device (bug: HarddiskVolume1 for every drive) */
         ULONG total = (ULONG)sizeof(UNICODE_STRING) + (ULONG)(p.size() + 1) * 2;
         if (!need(total)) return ST_INFO_LENGTH_MISMATCH;
+        if (probe_guest) {
+            NTSTATUS pst = 0;
+            if (!tt_probe_write_range(b, len, &pst)) return (NTSTATUS_)pst;
+        }
         UNICODE_STRING *u = (UNICODE_STRING *)b; WCHAR *s = (WCHAR *)(b + sizeof(UNICODE_STRING));
         memcpy(s, p.c_str(), (p.size() + 1) * 2);
         u->Length = (USHORT)(p.size() * 2); u->MaximumLength = (USHORT)(p.size() * 2 + 2); u->Buffer = s;
@@ -2509,7 +2562,11 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
     case 22: case 33: if (len != 4) return ST_INFO_LENGTH_MISMATCH; if (!buf) return ST_ACCESS_VIOLATION; break;
     case 12: case 29: case 31: case 39: if (!buf || len != 4) return ST_INFO_LENGTH_MISMATCH; break;
     case 34: if (TT_64) return ST_INVALID_PARAMETER; if (!buf || len != 4) return ST_INFO_LENGTH_MISMATCH; break;
-    case 40: if (!buf || len < sizeof(void *)) return ST_INFO_LENGTH_MISMATCH; break;
+    case 40:
+        if (!buf) return ST_INFO_LENGTH_MISMATCH;
+        if (TT_64 && len && ((uintptr_t)buf & 7u)) return (NTSTATUS_)0x80000002u; /* STATUS_DATATYPE_MISALIGNMENT */
+        if (len < sizeof(void *)) return ST_INFO_LENGTH_MISMATCH;
+        break;
     case 52: case 97: if (!buf || len != 8) return ST_INFO_LENGTH_MISMATCH; break;
     case 77: if (!buf || len != 12) return ST_INFO_LENGTH_MISMATCH; break;
     case 0: case 2: case 3: case 4: case 7: case 20: case 24: case 26: case 27: case 30: case 36: case 37: case 38:
@@ -2578,7 +2635,12 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
                   * defines no 32-bit callback, so STATUS_NOT_SUPPORTED stays (docs/IMPORT_GAPS.md). */
         if (!buf || len < sizeof(void *)) return ST_INFO_LENGTH_MISMATCH;
         if (!self_process(h) && !tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
-        if (!TT_64) return ST_NOT_SUPPORTED;
+        if (!TT_64) {
+            void *cb = nullptr;
+            if (len == 4 || len == 12) memcpy(&cb, (uint8_t *)buf + (len == 12 ? 8 : 0), sizeof cb);
+            if ((len == 4 || len == 12) && !cb) return ST_SUCCESS;
+            return ST_NOT_SUPPORTED;
+        }
         void *cb; memcpy(&cb, (uint8_t *)buf + (len >= 2 * sizeof(ULONG) + sizeof(void *) ? 2 * sizeof(ULONG) : 0), sizeof cb);
         extern LONG tt_instr_set(void *cb);
         if (self_process(h)) return tt_instr_set(cb);
@@ -2682,11 +2744,10 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
     case 23: fixed_need = 16u; break;
     case 38: break; /* variable length */
     default:
-        if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); }
         return ST_INVALID_INFO_CLASS;
     }
     if (fixed_need && len != fixed_need) {
-        if (ret && (cls != 0 || !TT_64)) memcpy(ret, &fixed_need, sizeof fixed_need);
+        if (ret && cls == 0 && !TT_64) memcpy(ret, &fixed_need, sizeof fixed_need);
         return ST_INFO_LENGTH_MISMATCH;
     }
     if (probe_guest && len) {
@@ -2808,7 +2869,7 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         memcpy(b, &us, sizeof us);
         return ST_SUCCESS;
     }
-    default: if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); } return ST_INVALID_INFO_CLASS;
+    default: return ST_INVALID_INFO_CLASS;
     }
 }
 static __attribute__((noinline, cold)) void trace_query_info_thread(HANDLE h, int cls, const void *buf, ULONG len, NTSTATUS_ st, const void *ra)
@@ -3463,6 +3524,8 @@ static WINAPI NTSTATUS_ tt_NtDuplicateObject(HANDLE sp, HANDLE src, HANDLE tp, H
     if (tp) {
         tt::Ref tp_ref;
         if (NTSTATUS_ st = tt_nt_ref(tp, TT_OBJ_PROCESS, tp_ref)) return st;
+    } else if (!tt_is_pseudo_token(src) && (dst || !(opts & 1 /* DUPLICATE_CLOSE_SOURCE */))) {
+        return ST_INVALID_PARAMETER;
     }
     extern __thread bool tt_hb_peer_dead;
     auto dup_err_to_nt = [](DWORD e, bool dead) -> NTSTATUS_ {
@@ -4807,9 +4870,30 @@ static WINAPI NTSTATUS_ tt_RtlAppendUnicodeStringToString(UNICODE_STRING *dst, c
 /* SectionBasicInformation (0) and SectionImageInformation (1, for SEC_IMAGE sections) */
 static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T len, SIZE_T *ret)
 {
+    struct SBI { void *BaseAddress; ULONG AllocationAttributes; alignas(8) LONGLONG MaximumSize; };
+    struct SII {
+        void *TransferAddress;
+        ULONG ZeroBits;
+        SIZE_T MaximumStackSize, CommittedStackSize;
+        ULONG SubSystemType;
+        USHORT MinorSubsystemVersion, MajorSubsystemVersion;
+        USHORT MajorOperatingSystemVersion, MinorOperatingSystemVersion;
+        USHORT ImageCharacteristics, DllCharacteristics, Machine;
+        BYTE ImageContainsCode, ImageFlags;
+        ULONG LoaderFlags, ImageFileSize, CheckSum;
+    };
+    static_assert(sizeof(SBI) == (TT_64 ? 24 : 16), "SECTION_BASIC_INFORMATION size");
+    static_assert(sizeof(SII) == (TT_64 ? 64 : 48), "SECTION_IMAGE_INFORMATION size");
+    static_assert(offsetof(SII, MaximumStackSize) == (TT_64 ? 0x10 : 0x08), "SII.MaximumStackSize");
+    static_assert(offsetof(SII, SubSystemType) == (TT_64 ? 0x20 : 0x10), "SII.SubSystemType");
+    static_assert(offsetof(SII, Machine) == (TT_64 ? 0x30 : 0x20), "SII.Machine");
+    static_assert(offsetof(SII, LoaderFlags) == (TT_64 ? 0x34 : 0x24), "SII.LoaderFlags");
     NTSTATUS pst = 0;
     if (ret && !tt_probe_write_range(ret, sizeof *ret, &pst)) return (NTSTATUS_)pst;
     if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
+    if (cls != 0 && cls != 1) return ST_INVALID_INFO_CLASS;
+    SIZE_T need = cls == 0 ? sizeof(SBI) : sizeof(SII);
+    if (!buf || len < need) return ST_INFO_LENGTH_MISMATCH;
     tt::Ref o;
     if (NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_MAPPING, o)) return st;
     DWORD acc = tt_handle_access(h);
@@ -4817,25 +4901,6 @@ static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T l
     if (cls == 1) {
         if (!(o->u.mapping.prot & 0x1000000) || o->u.mapping.fd < 0)
             return (NTSTATUS_)0xC0000049;   /* STATUS_SECTION_NOT_IMAGE */
-        struct SII {
-            void *TransferAddress;
-            ULONG ZeroBits;
-            SIZE_T MaximumStackSize, CommittedStackSize;
-            ULONG SubSystemType;
-            USHORT MinorSubsystemVersion, MajorSubsystemVersion;
-            USHORT MajorOperatingSystemVersion, MinorOperatingSystemVersion;
-            USHORT ImageCharacteristics, DllCharacteristics, Machine;
-            BYTE ImageContainsCode, ImageFlags;
-            ULONG LoaderFlags, ImageFileSize, CheckSum;
-        };
-        static_assert(sizeof(SII) == (TT_64 ? 64 : 48), "SECTION_IMAGE_INFORMATION size");
-        static_assert(offsetof(SII, MaximumStackSize) == (TT_64 ? 0x10 : 0x08), "SII.MaximumStackSize");
-        static_assert(offsetof(SII, SubSystemType) == (TT_64 ? 0x20 : 0x10), "SII.SubSystemType");
-        static_assert(offsetof(SII, Machine) == (TT_64 ? 0x30 : 0x20), "SII.Machine");
-        static_assert(offsetof(SII, LoaderFlags) == (TT_64 ? 0x34 : 0x24), "SII.LoaderFlags");
-        SIZE_T need = sizeof(SII);
-        if (ret) memcpy(ret, &need, sizeof need);
-        if (!buf || len < sizeof(SII)) return ST_INFO_LENGTH_MISMATCH;
         auto pread_full = [](int fd, void *dst, size_t n, off_t off) -> bool {
             size_t got = 0;
             while (got < n) {
@@ -4897,19 +4962,15 @@ static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T l
             sii.ImageFileSize = st.st_size > 0xFFFFFFFFll ? 0xFFFFFFFFu : (ULONG)st.st_size;
         sii.CheckSum = checksum;
         memcpy(buf, &sii, sizeof sii);
+        if (ret) memcpy(ret, &need, sizeof need);
         return ST_SUCCESS;
     }
-    if (cls != 0) return ST_INVALID_INFO_CLASS;
-    struct SBI { void *BaseAddress; ULONG AllocationAttributes; alignas(8) LONGLONG MaximumSize; };
-    static_assert(sizeof(SBI) == (TT_64 ? 24 : 16), "SECTION_BASIC_INFORMATION size");
-    SIZE_T need = sizeof(SBI);
-    if (ret) memcpy(ret, &need, sizeof need);
-    if (!buf || len < sizeof(SBI)) return ST_INFO_LENGTH_MISMATCH;
     SBI sbi = {};
     sbi.BaseAddress = NULL;
     sbi.AllocationAttributes = (o->u.mapping.prot & 0x1000000) ? 0x1000000 /* SEC_IMAGE */ : 0x8000000 /* SEC_COMMIT */;
     sbi.MaximumSize = (LONGLONG)__atomic_load_n(&o->u.mapping.size, __ATOMIC_ACQUIRE);
     memcpy(buf, &sbi, sizeof sbi);
+    if (ret) memcpy(ret, &need, sizeof need);
     return ST_SUCCESS;
 }
 

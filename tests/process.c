@@ -816,7 +816,7 @@ static void test_nt_threads(void)
     CHECK(WaitForSingleObject(h, 5000) == WAIT_OBJECT_0 && GetExitCodeThread(h, &code) && code == 7 && nt_counter == 5);
     CHECK(pNtResumeThread(h, &prev) == 0 && prev == 0);                                   /* not suspended: 0 */
     CloseHandle(h);
-    CHECK(pNtCreateThreadEx(&h, THREAD_ALL_ACCESS, NULL, self, nt_thread_fn, NULL, 0x100, 0, 0, 0, NULL) == (NTSTATUS_)0xC000000D);   /* unknown flag */
+    CHECK(pNtCreateThreadEx(&h, THREAD_ALL_ACCESS, NULL, self, nt_thread_fn, NULL, 0x100, 0, 0, 0, NULL) == (NTSTATUS_)0xC00000F5);   /* unknown flag: STATUS_INVALID_PARAMETER_7 */
     CHECK(pNtCreateThreadEx(NULL, THREAD_ALL_ACCESS, NULL, self, nt_thread_fn, NULL, 0, 0, 0, 0, NULL) == (NTSTATUS_)0xC0000005);
     CHECK(pNtCreateThreadEx(&h, THREAD_ALL_ACCESS, NULL, (HANDLE)0xdead0, nt_thread_fn, NULL, 0, 0, 0, 0, NULL) == (NTSTATUS_)0xC0000008);
     /* RtlCreateUserThread */

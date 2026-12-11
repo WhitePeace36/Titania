@@ -1474,7 +1474,7 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
                 TT_TRACE("CryptQueryObject(FILE, '%s') failed: cannot read file\n", u ? u : "(null)");
                 free(u);
             }
-            tt_set_last_error(2);
+            tt_set_last_error(0x80070002u);   /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
             return FALSE;
         }
     }
@@ -1587,7 +1587,7 @@ static WINAPI BOOL tt_CryptQueryObject(DWORD t, const void *o, DWORD ect, DWORD 
                      (unsigned)t, (unsigned)ect, data.size());
         }
     }
-    tt_set_last_error(E_NO_MATCH);
+    tt_set_last_error((t == 1 && (ect & (1u << 10))) ? 0x80004005u /* E_FAIL */ : E_NO_MATCH);
     return FALSE;
 }
 

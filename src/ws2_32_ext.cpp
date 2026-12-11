@@ -733,7 +733,7 @@ static WINAPI int tt_WSAAsyncSelect(SOCKET h, HWND hwnd, UINT msg, LONG mask)
 static WINAPI int tt_WSAEnumNetworkEvents(SOCKET h, HANDLE ev, WSANETWORKEVENTS_ *ne)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
-    if (!ne) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!ne) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     static BOOL (WINAPI *pResetEvent)(HANDLE);
     auto reset_ev = __atomic_load_n(&pResetEvent, __ATOMIC_ACQUIRE);
     if (!reset_ev) { reset_ev = k32<BOOL (WINAPI *)(HANDLE)>("ResetEvent"); __atomic_store_n(&pResetEvent, reset_ev, __ATOMIC_RELEASE); }

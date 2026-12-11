@@ -233,7 +233,7 @@ static void test_nt_precedence(HMODULE nt)
     BYTE buf[64] = { 0 };
     ULONG ret = 0;
 
-    CHECK(pQIT(bogus, 17, buf, 4, &ret) == ST_INFO_LENGTH_MISMATCH && ret == 1, "QIT(bogus, 17, len=4) -> MISMATCH");
+    CHECK(pQIT(bogus, 17, buf, 4, &ret) == ST_INFO_LENGTH_MISMATCH && ret == 0, "QIT(bogus, 17, len=4) -> MISMATCH");
     CHECK(pQIT(bogus, 999, buf, 4, &ret) == ST_INVALID_INFO_CLASS, "QIT(bogus, 999) -> INVALID_INFO_CLASS");
     CHECK(pQIT(bogus, 17, buf, 1, &ret) == ST_INVALID_HANDLE, "QIT(bogus, 17, len=1) -> INVALID_HANDLE");
 

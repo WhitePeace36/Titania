@@ -69,6 +69,8 @@ NON_GLE_PREFIXES = (
     "p6.sys.cfgmgr32.", "p6.sys.powrprof.", "p6.sys.netapi32.", "p6.sys.wintrust.",
     "p6.sys.ncrypt.", "p6.sys.msi.", "p6.sys.propsys.", "p6.sys.wbemprox.", "p6.sys.cabinet.",
     "p6.media.wasapi.", "p6.media.xaudio2.", "p6.media.mfreadwrite.", "p6.media.dshow.",
+    "p7.sys.wmi.", "p7.sys.wvt.",
+    "p7.dup.inherit.true_mask", "p7.dup.inherit.false_mask",
 )
 
 

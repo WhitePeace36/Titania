@@ -843,11 +843,12 @@ static void test_ntdll_subsystems(void)
         qsi_t pQSI = (qsi_t)GetProcAddress(nt, "NtQuerySystemInformation");
         CHECK(pQSI != NULL, "523 NtQuerySystemInformation exported");
         if (pQSI) {
-            /* Class 140: SystemBootLogoInformation (8 bytes) */
+            /* Class 140: SystemBootLogoInformation (8 bytes on x64; INVALID_INFO_CLASS on WOW64/x86) */
             ULONG rlen = 0;
             ULONG logo[2] = { 0xdeadbeefu, 0xcafebabeu };
-            CHECK(pQSI(140, NULL, 0, &rlen) == (NTSTATUS)0xC0000004 && rlen == 8, "523 QSI(140) size query");
-            CHECK(pQSI(140, logo, 4, &rlen) == (NTSTATUS)0xC0000004 && rlen == 8, "523 QSI(140) short buf");
+#ifdef _WIN64
+            CHECK(pQSI(140, NULL, 0, &rlen) == (NTSTATUS)0xC0000023 && rlen == 8, "523 QSI(140) size query");
+            CHECK(pQSI(140, logo, 4, &rlen) == (NTSTATUS)0xC0000023 && rlen == 8, "523 QSI(140) short buf");
             CHECK(pQSI(140, (void *)(uintptr_t)0x1000, 8, &rlen) == (NTSTATUS)0xC0000005, "523 QSI(140) bad buf");
             CHECK(pQSI(140, logo, 8, (ULONG *)(uintptr_t)0x1000) == (NTSTATUS)0xC0000005, "523 QSI(140) bad ret");
             rlen = 0;
@@ -856,13 +857,18 @@ static void test_ntdll_subsystems(void)
             /* Class 159: SystemHypervisorDetailInformation (112 bytes) */
             BYTE hv[112];
             memset(hv, 0xA5, sizeof hv);
-            rlen = 0;
-            CHECK(pQSI(159, NULL, 0, &rlen) == (NTSTATUS)0xC0000004 && rlen == 112, "523 QSI(159) size query");
-            CHECK(pQSI(159, hv, 64, &rlen) == (NTSTATUS)0xC0000004 && rlen == 112, "523 QSI(159) short buf");
+            rlen = 999;
+            CHECK(pQSI(159, NULL, 0, &rlen) == (NTSTATUS)0xC00000F0 && rlen == 0, "523 QSI(159) size query");
+            rlen = 999;
+            CHECK(pQSI(159, hv, 64, &rlen) == (NTSTATUS)0xC00000F0 && rlen == 0, "523 QSI(159) short buf");
             CHECK(pQSI(159, (void *)(uintptr_t)0x1000, 112, &rlen) == (NTSTATUS)0xC0000005, "523 QSI(159) bad buf");
             CHECK(pQSI(159, hv, 112, (ULONG *)(uintptr_t)0x1000) == (NTSTATUS)0xC0000005, "523 QSI(159) bad ret");
             rlen = 999;
             CHECK(pQSI(159, hv, 112, &rlen) == (NTSTATUS)0xC0000002 && rlen == 0, "523 QSI(159) bare-metal NOT_IMPLEMENTED");
+#else
+            CHECK(pQSI(140, NULL, 0, &rlen) == (NTSTATUS)0xC0000003, "523 QSI(140) x86 INVALID_INFO_CLASS");
+            CHECK(pQSI(159, NULL, 0, &rlen) == (NTSTATUS)0xC0000003, "523 QSI(159) x86 INVALID_INFO_CLASS");
+#endif
         }
     }
 

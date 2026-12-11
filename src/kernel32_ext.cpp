@@ -3054,6 +3054,7 @@ static WINAPI DWORD tt_K32GetMappedFileNameW(HANDLE p, void *addr, WCHAR *buf, D
     DWORD n = len < size ? len : size - 1;
     memcpy(buf, us->Buffer, n * sizeof(WCHAR)); buf[n] = 0;
     if (n < len) tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+    else tt_set_last_error(0);
     return n;
 }
 static WINAPI DWORD tt_K32GetMappedFileNameA(HANDLE p, void *addr, char *buf, DWORD size)

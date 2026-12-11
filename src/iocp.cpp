@@ -559,8 +559,10 @@ static WINAPI TT_NOSP BOOL tt_PostQueuedCompletionStatus(HANDLE h, DWORD bytes, 
 }
 static WINAPI BOOL tt_SetFileCompletionNotificationModes(HANDLE h, UCHAR flags)
 {
+    if (flags & ~3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::Ref o = tt::handle(h, 0);
-    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!o || (o->type != TT_OBJ_FILE && o->type != TT_OBJ_SOCKET)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (o->type == TT_OBJ_FILE && !o->u.file.overlapped) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     __atomic_or_fetch(&o->port_flags, flags, __ATOMIC_RELEASE);
     return TRUE;
 }

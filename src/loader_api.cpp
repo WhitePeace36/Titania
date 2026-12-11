@@ -349,7 +349,16 @@ static void unload_module(tt_module *m)
 }
 void tt_loader::release_module(tt_module *m)
 {
-    if (m->builtin || m == tt_main_module || m->pinned) { if (m->refcount > 1) m->refcount--; tt_module_sync_loadcount(m); return; }
+    if (m == tt_main_module || m->pinned) { if (m->refcount > 1) m->refcount--; tt_module_sync_loadcount(m); return; }
+    if (m->builtin) {
+        if (m->refcount > 0 && --m->refcount == 0) {
+            tt_module_sync_loadcount(m);
+            notify_dll(m, 2 /* LDR_DLL_NOTIFICATION_REASON_UNLOADED */);
+            return;
+        }
+        tt_module_sync_loadcount(m);
+        return;
+    }
     if (--m->refcount > 0) { tt_module_sync_loadcount(m); return; }
     tt_module_sync_loadcount(m);
     unload_module(m);

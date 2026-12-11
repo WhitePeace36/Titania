@@ -119,12 +119,15 @@ NTSTATUS processor_info(void *buf, ULONG len, ULONG *ret, USHORT arch)
     return ST_SUCCESS;
 }
 
-/* SYSTEM_PERFORMANCE_INFORMATION: 312 bytes (344 with the newer tail, zeros, when there is room) */
+/* SYSTEM_PERFORMANCE_INFORMATION: 312 bytes (Win7) .. 376 bytes (0x178, Win10/11); report 0x178 on short buffer */
 NTSTATUS performance_info(void *buf, ULONG len, ULONG *ret)
 {
-    ULONG size = len >= 344 ? 344 : 312;
-    if (ret) *ret = size;
-    if (len < 312) return ST_INFO_LENGTH_MISMATCH;
+    if (len < 312) {
+        if (ret) { ULONG need = 0x178; memcpy(ret, &need, sizeof need); }
+        return ST_INFO_LENGTH_MISMATCH;
+    }
+    ULONG size = len >= 0x178 ? 0x178 : len >= 344 ? 344 : 312;
+    if (ret) memcpy(ret, &size, sizeof size);
     uint8_t *b = (uint8_t *)buf;
     memset(b, 0, size);
     {   /* IdleTime: the sum GetSystemTimes and SystemProcessorPerformanceInformation report */
@@ -669,9 +672,10 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
         return ST_SUCCESS;
     }
     case 140: {   /* SystemBootLogoInformation: SYSTEM_BOOT_LOGO_INFORMATION { ULONG Flags; ULONG BitmapOffset; } */
+        if (!TT_64) return ST_INVALID_INFO_CLASS;
         ULONG sz = 8;
         if (ret) memcpy(ret, &sz, sizeof sz);
-        if (len < 8 || !buf) return ST_INFO_LENGTH_MISMATCH;
+        if (len < 8 || !buf) return ST_BUFFER_TOO_SMALL;
         ULONG o[2] = { 0, 0 };
         memcpy(buf, o, sizeof o);
         return ST_SUCCESS;
@@ -686,10 +690,10 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
         return ST_SUCCESS;
     }
     case 159: {   /* SystemHypervisorDetailInformation: 7 x HV_DETAILS (112 bytes); bare-metal Windows without Hyper-V returns STATUS_NOT_IMPLEMENTED */
-        ULONG sz = 112;
+        if (!TT_64) return ST_INVALID_INFO_CLASS;
         if (len != 112) {
-            if (ret) memcpy(ret, &sz, sizeof sz);
-            return ST_INFO_LENGTH_MISMATCH;
+            if (ret) { ULONG zero = 0; memcpy(ret, &zero, sizeof zero); }
+            return (NTSTATUS)0xC00000F0u;   /* STATUS_INVALID_PARAMETER_2 */
         }
         if (ret) { ULONG zero = 0; memcpy(ret, &zero, sizeof zero); }
         return ST_NOT_IMPLEMENTED;

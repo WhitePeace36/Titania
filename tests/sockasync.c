@@ -173,7 +173,7 @@ static void extensions(void)
         WSAEVENT ue = WSACreateEvent(); WSANETWORKEVENTS ne; memset(&ne, 0xAB, sizeof ne);
         CHECK(!bind(u, (struct sockaddr *)&ub, sizeof ub) && !WSAEventSelect(u, ue, FD_READ | FD_WRITE) && WaitForSingleObject(ue, 3000) == WAIT_OBJECT_0 && !WSAEnumNetworkEvents(u, ue, &ne));
         CHECK(ne.lNetworkEvents == FD_WRITE && ne.iErrorCode[FD_WRITE_BIT] == 0 && ne.iErrorCode[FD_READ_BIT] == (int)0xABABABAB && ne.iErrorCode[FD_CLOSE_BIT] == (int)0xABABABAB);
-        CHECK(WSAEnumNetworkEvents(u, ue, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEFAULT);
+        CHECK(WSAEnumNetworkEvents(u, ue, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL);
         closesocket(u); WSACloseEvent(ue);
     }
     {   /* topic 580: Windows takes any local address size (0 too) and any remote size but 0; a block too small for an

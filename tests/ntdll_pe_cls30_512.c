@@ -334,7 +334,7 @@ static void test_cls30_and_siblings(HMODULE nt)
           "cls=7 exact st=%#lx port=%#Ix ret=%lu", (unsigned long)st, (size_t)port[0], (unsigned long)ret);
     ret = 0;
     st = pQip(self, 7, port, sizeof(ULONG_PTR) + 4, &ret);
-    CHECK(st == ST_INFO_LEN_MISMATCH && ret == sizeof(ULONG_PTR),
+    CHECK(st == ST_INFO_LEN_MISMATCH && ret == 0,
           "cls=7 oversize st=%#lx ret=%lu", (unsigned long)st, (unsigned long)ret);
 
     /* Sibling cls=31 ProcessDebugFlags: exact length parity */
@@ -345,7 +345,7 @@ static void test_cls30_and_siblings(HMODULE nt)
           "cls=31 exact st=%#lx flags=%lu ret=%lu", (unsigned long)st, (unsigned long)flags[0], (unsigned long)ret);
     ret = 0;
     st = pQip(self, 31, flags, 8, &ret);
-    CHECK(st == ST_INFO_LEN_MISMATCH && ret == 4,
+    CHECK(st == ST_INFO_LEN_MISMATCH && ret == 0,
           "cls=31 oversize st=%#lx ret=%lu", (unsigned long)st, (unsigned long)ret);
 
     /* Sibling cls=36 ProcessCookie: exact length + consistency */
@@ -360,7 +360,7 @@ static void test_cls30_and_siblings(HMODULE nt)
           (unsigned long)cookie2, (unsigned long)cookie[0]);
     ret = 0;
     st = pQip(self, 36, cookie, 8, &ret);
-    CHECK(st == ST_INFO_LEN_MISMATCH && ret == 4,
+    CHECK(st == ST_INFO_LEN_MISMATCH && ret == 0,
           "cls=36 oversize st=%#lx ret=%lu", (unsigned long)st, (unsigned long)ret);
 
     /* Sibling cls=52 ProcessMitigationPolicy: invalid policy does not clobber *ret */

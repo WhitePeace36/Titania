@@ -3815,7 +3815,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
     } else if (!by_path) {
         m = tt::find_module_by_name_locked(name);
     }
-    if (m) { m->refcount++; tt_module_sync_loadcount(m); pthread_mutex_unlock(&tt_loader_lock); return m; }
+    if (m) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (m->builtin && prev == 0) notify_dll(m, 1); pthread_mutex_unlock(&tt_loader_lock); return m; }
     if (sxs_redirect) { name = sxs_path; by_path = true; }
 
     char path[4096] = "";
@@ -3879,7 +3879,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
                  * cancel, or another thread's window owns the entry; review 120 R1: looked up only after an install) */
                 if (!by_path) m = tt::find_module_by_name_locked(name);
                 else if (char *rp = have_file ? realpath(path, NULL) : NULL) { m = module_by_file(rp); free(rp); }
-                if (m) { m->refcount++; tt_module_sync_loadcount(m); pthread_mutex_unlock(&tt_loader_lock); return m; }
+                if (m) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (m->builtin && prev == 0) notify_dll(m, 1); pthread_mutex_unlock(&tt_loader_lock); return m; }
                 if (installed && !have_file) have_file = find_dll(name, path, sizeof path) && !(in_system_dir(path) && tt_builtin_stub_file(path));
             }
         }
@@ -3982,7 +3982,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
             notify_dll(m, 1 /* LDR_DLL_NOTIFICATION_REASON_LOADED */);
         }
     } else if ((builtin_group(lname) && ovr != 'n') || (only_builtin && !apiset_newer_than_reported(lname))) {
-        if ((m = builtin_by_lname(lname))) { m->refcount++; tt_module_sync_loadcount(m); }   /* by path: loaded already */
+        if ((m = builtin_by_lname(lname))) { int prev = m->refcount++; tt_module_sync_loadcount(m); if (prev == 0) notify_dll(m, 1); }   /* by path: loaded already */
         else {
             m = builtin_module(lname, ags_file);
             new_builtin = true;
