@@ -15,6 +15,7 @@
 #include "istream.h"
 #include "p2_web_ifaces.h"
 #include "com_server.h"
+#include <cmath>
 #include <libxml/parser.h>
 #include <libxml/tree.h>
 #include <libxml/hash.h>
@@ -3492,8 +3493,9 @@ static void xsl_nodetype_fn(xmlXPathParserContextPtr ctxt, int nargs)
     valuePush(ctxt, xmlXPathNewFloat(nt));
 }
 
-static std::string xsl_pattern_to_xpath(const std::string &e, bool *bad = nullptr)
+static std::string xsl_pattern_to_xpath(const std::string &e, bool *bad = nullptr, int depth = 0)
 {
+    if (depth > 64) { if (bad) *bad = true; return ""; }
     std::string o;
     char prev = 0;   /* last significant character emitted */
     for (size_t i = 0; i < e.size();) {
@@ -3509,19 +3511,19 @@ static std::string xsl_pattern_to_xpath(const std::string &e, bool *bad = nullpt
             if (j != std::string::npos && j > i + 1) {
                 std::string op = e.substr(i + 1, j - i - 1);
                 for (char &ch : op) ch = (char)tolower((unsigned char)ch);
-                i = j + 1;
-                if (op == "eq" || op == "ieq") { o += " = "; prev = '='; continue; }
-                if (op == "ne" || op == "ine") { o += " != "; prev = '='; continue; }
-                if (op == "lt" || op == "ilt") { o += " < "; prev = '<'; continue; }
-                if (op == "le" || op == "ile") { o += " <= "; prev = '<'; continue; }
-                if (op == "gt" || op == "igt") { o += " > "; prev = '>'; continue; }
-                if (op == "ge" || op == "ige") { o += " >= "; prev = '>'; continue; }
-                if (op == "and") { o += " and "; prev = '('; continue; }
-                if (op == "or")  { o += " or "; prev = '('; continue; }
-                if (op == "any" || op == "all") { o += " "; continue; }
+                if (op == "eq" || op == "ieq") { o += " = "; i = j + 1; prev = '='; continue; }
+                if (op == "ne" || op == "ine") { o += " != "; i = j + 1; prev = '='; continue; }
+                if (op == "lt" || op == "ilt") { o += " < "; i = j + 1; prev = '<'; continue; }
+                if (op == "le" || op == "ile") { o += " <= "; i = j + 1; prev = '<'; continue; }
+                if (op == "gt" || op == "igt") { o += " > "; i = j + 1; prev = '>'; continue; }
+                if (op == "ge" || op == "ige") { o += " >= "; i = j + 1; prev = '>'; continue; }
+                if (op == "and") { o += " and "; i = j + 1; prev = '('; continue; }
+                if (op == "or")  { o += " or "; i = j + 1; prev = '('; continue; }
+                if (op == "any" || op == "all") { o += " "; i = j + 1; continue; }
                 if (op == "not") {
+                    i = j + 1;
                     while (i < e.size() && isspace((unsigned char)e[i])) i++;
-                    /* Wrap remainder of current predicate/paren group in not(...) */
+                    /* Wrap remainder of current operand in not(...) up to lower-precedence boolean op */
                     int dep = 0;
                     size_t start = i, end = i;
                     while (end < e.size()) {
@@ -3534,15 +3536,25 @@ static std::string xsl_pattern_to_xpath(const std::string &e, bool *bad = nullpt
                         if (ec == '(' || ec == '[') dep++;
                         else if (ec == ')' || ec == ']') { if (dep == 0) break; dep--; }
                         else if (dep == 0 && (ec == '|' || ec == '&')) break;
+                        else if (dep == 0 && ec == '$') {
+                            size_t nj = e.find('$', end + 1);
+                            if (nj != std::string::npos && nj > end + 1) {
+                                std::string nop = e.substr(end + 1, nj - end - 1);
+                                for (char &ch : nop) ch = (char)tolower((unsigned char)ch);
+                                if (nop == "and" || nop == "or") break;
+                            }
+                        }
                         end++;
                     }
                     bool sub_bad = false;
-                    std::string inner = xsl_pattern_to_xpath(e.substr(start, end - start), &sub_bad);
+                    std::string inner = xsl_pattern_to_xpath(e.substr(start, end - start), &sub_bad, depth + 1);
                     if (sub_bad && bad) *bad = true;
                     o += "not(" + inner + ")";
                     i = end; prev = ')';
                     continue;
                 }
+                if (bad) *bad = true;
+                return "";
             }
         }
         if (c == '|' && i + 1 < e.size() && e[i + 1] == '|') {
@@ -3563,8 +3575,24 @@ static std::string xsl_pattern_to_xpath(const std::string &e, bool *bad = nullpt
             while (k < e.size() && isspace((unsigned char)e[k])) k++;
             if (has_digit && k < e.size() && e[k] == ']') {
                 double nv = strtod(e.substr(num_s, num_e - num_s).c_str(), nullptr);
-                char nb[64];
-                snprintf(nb, sizeof nb, "[position()=%g]", nv + 1.0);
+                double pos = nv + 1.0;
+                if (!std::isfinite(pos)) { if (bad) *bad = true; return ""; }
+                char nb[128];
+                if (pos == floor(pos) && pos >= 0.0 && pos < 1e15) {
+                    snprintf(nb, sizeof nb, "[position()=%.0f]", pos);
+                } else {
+                    snprintf(nb, sizeof nb, "[position()=%.12f]", pos);
+                    char *dot = strchr(nb, '.');
+                    if (dot) {
+                        char *br = strchr(dot, ']');
+                        if (br) {
+                            char *t = br - 1;
+                            while (t > dot && *t == '0') t--;
+                            if (t == dot) t--;
+                            t[1] = ']'; t[2] = '\0';
+                        }
+                    }
+                }
                 o += nb;
                 i = k + 1; prev = ']';
                 continue;
@@ -3582,7 +3610,14 @@ static std::string xsl_pattern_to_xpath(const std::string &e, bool *bad = nullpt
             bool op = (name == "and" || name == "or" || name == "div" || name == "mod") && prev && !strchr("/[(@,|", prev);
             if (func && (name == "attribute" || name == "element" || name == "pi" || name == "textnode" ||
                          name == "index" || name == "end" || name == "nodeName")) {
-                size_t rp = e.find(')', k + 1);
+                size_t rp = std::string::npos;
+                for (size_t s = k + 1; s < e.size(); s++) {
+                    if (e[s] == '\'' || e[s] == '"') {
+                        size_t q = e.find(e[s], s + 1);
+                        if (q == std::string::npos) break;
+                        s = q;
+                    } else if (e[s] == ')') { rp = s; break; }
+                }
                 if (rp != std::string::npos) {
                     std::string arg = e.substr(k + 1, rp - (k + 1));
                     size_t a0 = 0, a1 = arg.size();
@@ -3594,12 +3629,23 @@ static std::string xsl_pattern_to_xpath(const std::string &e, bool *bad = nullpt
                     if (name == "nodeName" && arg.empty()) { o += "name()"; i = rp + 1; prev = ')'; continue; }
                     if (name == "textnode" && arg.empty()) { o += "text()"; i = rp + 1; prev = ')'; continue; }
                     if (name == "attribute" || name == "element" || name == "pi") {
-                        bool quoted = arg.size() >= 2 && ((arg.front() == '\'' && arg.back() == '\'') || (arg.front() == '"' && arg.back() == '"'));
+                        bool quoted = arg.size() >= 2 && (arg.front() == '\'' || arg.front() == '"') &&
+                                      arg.find(arg.front(), 1) == arg.size() - 1;
                         if (!arg.empty() && !quoted) { if (bad) *bad = true; return ""; }
                         std::string inner = quoted ? arg.substr(1, arg.size() - 2) : "";
-                        if (name == "attribute") o += (inner.empty() || inner == "*") ? "@*" : ("@" + inner);
-                        else if (name == "element") o += (inner.empty() || inner == "*") ? "*" : ("*[name()='" + inner + "']");
-                        else o += (inner.empty() || inner == "*") ? "processing-instruction()" : ("processing-instruction('" + inner + "')");
+                        if (inner.find('\'') != std::string::npos || inner.find('"') != std::string::npos) {
+                            if (bad) *bad = true;
+                            return "";
+                        }
+                        if (name == "attribute") {
+                            if (inner.empty() || inner == "*") o += "@*";
+                            else if (inner.find(':') != std::string::npos) o += "@*[name()='" + inner + "']";
+                            else o += "@" + inner;
+                        } else if (name == "element") {
+                            o += (inner.empty() || inner == "*") ? "*" : ("*[name()='" + inner + "']");
+                        } else {
+                            o += (inner.empty() || inner == "*") ? "processing-instruction()" : ("processing-instruction('" + inner + "')");
+                        }
                         i = rp + 1; prev = ')'; continue;
                     }
                 }

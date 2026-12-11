@@ -2403,10 +2403,6 @@ struct IRpcStubBuffer_oa : tt::IUnknown {
     virtual HRESULT WINAPI DebugServerQueryInterface(void **ppv) = 0;
     virtual void WINAPI DebugServerRelease(void *pv) = 0;
 };
-struct IRpcProxyBuffer_oa : tt::IUnknown {
-    virtual HRESULT WINAPI Connect(tt::IUnknown *channel) = 0;
-    virtual void WINAPI Disconnect() = 0;
-};
 struct IPSFactoryBuffer_oa : tt::IUnknown {
     virtual HRESULT WINAPI CreateProxy(tt::IUnknown *outer, const GUID &iid, void **proxy, void **ppv) = 0;
     virtual HRESULT WINAPI CreateStub(const GUID &iid, tt::IUnknown *server, void **stub) = 0;
@@ -2483,13 +2479,22 @@ public:
     {
         return qi(iid, out, { &IID_IRpcStubBuffer_oa });
     }
+    static bool probe_iunk(const void *p)
+    {
+        if (!p || !tt_mem_readable(p, sizeof(void *))) return false;
+        const void *vt = *reinterpret_cast<const void *const *>(p);
+        return vt && tt_mem_readable(vt, 3 * sizeof(void *));
+    }
     HRESULT WINAPI Connect(tt::IUnknown *server) override
     {
         std::shared_ptr<tt::IUnknown> next;
         if (server) {
-            if (!tt_mem_readable(server, sizeof(void *))) return E_INVALIDARG;
-            server->AddRef();
-            next = std::shared_ptr<tt::IUnknown>(server, [](tt::IUnknown *p) { p->Release(); });
+            if (!probe_iunk(server)) return E_INVALIDARG;
+            void *obj = nullptr;
+            HRESULT hr = server->QueryInterface(iid_, &obj);
+            if (hr < 0 || !obj) return hr < 0 ? hr : E_NOINTERFACE;
+            if (!probe_iunk(obj)) return E_NOINTERFACE;
+            next = std::shared_ptr<tt::IUnknown>(static_cast<tt::IUnknown *>(obj), [](tt::IUnknown *p) { p->Release(); });
         }
         std::shared_ptr<tt::IUnknown> old;
         pthread_mutex_lock(&mu_);
@@ -2535,7 +2540,7 @@ public:
     }
     void WINAPI DebugServerRelease(void *pv) override
     {
-        if (pv && tt_mem_readable(pv, sizeof(void *))) static_cast<tt::IUnknown *>(pv)->Release();
+        if (probe_iunk(pv)) static_cast<tt::IUnknown *>(pv)->Release();
     }
 };
 

@@ -1993,7 +1993,7 @@ static WINAPI HRESULT tt_VarCat(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
         if (rv == VT_ERROR && lv < 24 /* VT_VOID */) return DISP_E_TYPEMISMATCH;
         if (lv == VT_ERROR && (rv == VT_DATE || rv == VT_ERROR || rv == VT_DECIMAL)) return DISP_E_TYPEMISMATCH;
         if (rv == VT_DATE || rv == VT_ERROR || rv == VT_DECIMAL) return DISP_E_BADVARTYPE;
-        if (lv == VT_ERROR || rv == VT_ERROR || lv == VT_VARIANT) return DISP_E_TYPEMISMATCH;
+        if (lv == VT_ERROR || lv == VT_VARIANT) return DISP_E_TYPEMISMATCH;
         if (rv == VT_VARIANT && cat_ok(lv)) return DISP_E_TYPEMISMATCH;
         return DISP_E_BADVARTYPE;
     };

@@ -467,25 +467,36 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         std::string base;
         { tt::ScopedLock l(mu); base = site_url; }
         size_t colon = uu.find("://");
-        if (colon == std::string::npos && !base.empty()) {
+        bool has_scheme = false;
+        if (!uu.empty() && isalpha((unsigned char)uu[0])) {
+            size_t sc = 1;
+            while (sc < uu.size() && (isalnum((unsigned char)uu[sc]) || uu[sc] == '+' || uu[sc] == '-' || uu[sc] == '.')) sc++;
+            has_scheme = (sc < uu.size() && uu[sc] == ':');
+        }
+        if (colon == std::string::npos && !has_scheme && !base.empty()) {
             size_t bcol = base.find("://");
             if (bcol != std::string::npos) {
+                size_t bq = base.find_first_of("?#");
+                std::string bpath = (bq == std::string::npos) ? base : base.substr(0, bq);
                 if (uu.size() >= 2 && uu[0] == '/' && uu[1] == '/') {
-                    uu = base.substr(0, bcol + 1) + uu;
+                    uu = bpath.substr(0, bcol + 1) + uu;
                 } else if (!uu.empty() && uu[0] == '/') {
-                    size_t sl = base.find('/', bcol + 3);
-                    uu = (sl == std::string::npos ? base : base.substr(0, sl)) + uu;
+                    size_t sl = bpath.find('/', bcol + 3);
+                    uu = (sl == std::string::npos ? bpath : bpath.substr(0, sl)) + uu;
                 } else {
-                    size_t sl = base.rfind('/');
-                    if (sl != std::string::npos && sl >= bcol + 3) uu = base.substr(0, sl + 1) + uu;
-                    else uu = base + "/" + uu;
+                    size_t sl = bpath.rfind('/');
+                    if (sl != std::string::npos && sl >= bcol + 3) uu = bpath.substr(0, sl + 1) + uu;
+                    else uu = bpath + "/" + uu;
                 }
                 colon = uu.find("://");
             }
         }
         std::string scheme = colon == std::string::npos ? "" : uu.substr(0, colon);
         for (char &c : scheme) c = (char)tolower((unsigned char)c);
-        if (colon == std::string::npos || colon == 0) return from_win32(12005);   /* ERROR_WINHTTP_INVALID_URL */
+        if (colon == std::string::npos || colon == 0) {
+            if (has_scheme) return from_win32(12006);   /* ERROR_WINHTTP_UNRECOGNIZED_SCHEME */
+            return from_win32(12005);                   /* ERROR_WINHTTP_INVALID_URL */
+        }
         if (scheme != "http" && scheme != "https") return from_win32(12006);      /* ERROR_WINHTTP_UNRECOGNIZED_SCHEME */
         {
             tt::ScopedLock l(mu);
@@ -602,7 +613,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             for (const auto &p : r->headers) if (!strcasecmp(p.first.c_str(), nm)) return true;
             return false;
         };
-        if (!site_url.empty() && !has_hdr("Referer"))
+        if (!site_url.empty() && site_url.find_first_of("\r\n") == std::string::npos && !has_hdr("Referer"))
             r->headers.push_back({ "Referer", site_url });
         if (body_is_text && !data.empty() && !has_hdr("Content-Type"))
             r->headers.push_back({ "Content-Type", "text/plain;charset=UTF-8" });
