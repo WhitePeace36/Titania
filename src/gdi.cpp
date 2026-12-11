@@ -132,6 +132,7 @@ gdi_obj *gdi_get(HGDIOBJ h, int type)
 }
 gdi_dc *gdi_get_dc(HDC h) { return static_cast<gdi_dc *>(gdi_get(h, G_DC)); }
 static std::unordered_map<HGDIOBJ, std::vector<uint16_t>> dib_pal_brush_idx;
+static std::unordered_map<HGDIOBJ, ULONG_PTR> brush_orig_hatch;
 
 extern "C" void tt_gdi_icm_mode_erase(HDC h);
 extern "C" void tt_gdi_ext_dc_erase(HDC h);
@@ -139,7 +140,7 @@ void tt_gdi::destroy(gdi_obj *o)
 {
     uint32_t i = (uint32_t)(uintptr_t)o->handle & 0xFFFFu;
     if (i < table.size() && table[i] == o) { table[i] = nullptr; free_slots.push_back(i); }
-    if (o->type == G_BRUSH) dib_pal_brush_idx.erase(o->handle);
+    if (o->type == G_BRUSH) { dib_pal_brush_idx.erase(o->handle); brush_orig_hatch.erase(o->handle); }
     if (type_matches(G_DC, o->type)) {
         tt_gdi_icm_mode_erase((HDC)o->handle);
         tt_gdi_ext_dc_erase((HDC)o->handle);
@@ -298,11 +299,13 @@ static WINAPI HGDIOBJ tt_CreatePatternBrush(HGDIOBJ hb)
     if (br->mono) {   /* keep 0/1 so the DC's text and background colours apply */
         for (int yy = 0; yy < b->h; yy++) for (int xx = 0; xx < b->w; xx++) br->pattern[(size_t)yy * b->w + xx] = (b->top[(long)yy * b->pitch + xx / 8] >> (7 - xx % 8)) & 1;
     } else bitmap_to32(b, 0, 0, b->w, b->h, br->pattern.data(), b->w);
-    return gdi_add(br);
+    HGDIOBJ h = gdi_add(br);
+    if (h) brush_orig_hatch[h] = (ULONG_PTR)hb;
+    return h;
 }
 static bool dib_packed_fits(const void *p, size_t avail, UINT usage)
 {
-    if (!p || usage > 1 || avail < 12) return false;
+    if (!p || usage > 2 || avail < 12) return false;
     DWORD bsz = 0;
     memcpy(&bsz, p, sizeof bsz);
     long long w, h; unsigned planes, bpp, comp = 0, clr = 0;
@@ -323,6 +326,7 @@ static bool dib_packed_fits(const void *p, size_t avail, UINT usage)
     if (bpp == 1 || bpp == 4 || bpp == 8 || bpp == 24) { if (comp != 0) return false; }
     else if (bpp == 16 || bpp == 32) { if (comp != 0 && comp != 3 && comp != 6) return false; }
     else return false;
+    if (usage == 2 && (bpp != 1 || comp != 0)) return false;
     long long ah = h < 0 ? -h : h;
     unsigned long long stride = ((unsigned long long)w * bpp + 31) / 32 * 4;
     if ((unsigned long long)w * bpp > 0xFFFFFFFFull || stride > (unsigned long long)INT32_MAX ||
@@ -333,7 +337,7 @@ static bool dib_packed_fits(const void *p, size_t avail, UINT usage)
     if (bpp <= 8) {
         unsigned max_c = 1u << bpp;
         unsigned colors = clr ? std::min<unsigned>(clr, max_c) : max_c;
-        size_t entry = usage == 1 ? 2 : core ? 3 : 4;
+        size_t entry = usage == 1 ? 2 : usage == 2 ? 0 : core ? 3 : 4;
         pal_bytes = (size_t)colors * entry;
     }
     if (pal_bytes > avail - table) return false;
@@ -360,13 +364,14 @@ static WINAPI HGDIOBJ tt_CreateBrushIndirect(const LOGBRUSH_ *lb)
     if (!lb) return nullptr;
     switch (lb->lbStyle) {
     case 0: return tt_CreateSolidBrush(lb->lbColor);
-    case 1: ensure_stock(); return gdi_add(new_brush(1, 0, 0));
+    case 1: ensure_stock(); return stock[5];                                                   /* BS_NULL -> stock NULL_BRUSH */
     case 2: return tt_CreateHatchBrush((int)lb->lbHatch, lb->lbColor);
-    case 3: return tt_CreatePatternBrush((HGDIOBJ)lb->lbHatch);
-    case 5: return create_dib_pattern_brush_hglobal((void *)lb->lbHatch, lb->lbColor & 0xFFFF);   /* BS_DIBPATTERN */
-    case 6: return tt_CreateDIBPatternBrushPt((const void *)lb->lbHatch, lb->lbColor & 0xFFFF);
+    case 3: case 7: return tt_CreatePatternBrush((HGDIOBJ)lb->lbHatch);                        /* BS_PATTERN, BS_PATTERN8X8 */
+    case 5: return create_dib_pattern_brush_hglobal((void *)lb->lbHatch, lb->lbColor & 0xFFFF); /* BS_DIBPATTERN */
+    case 6: return tt_CreateDIBPatternBrushPt((const void *)lb->lbHatch, lb->lbColor & 0xFFFF); /* BS_DIBPATTERNPT */
     }
-    return tt_CreateSolidBrush(lb->lbColor);
+    tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return nullptr;
 }
 typedef struct { WORD palVersion, palNumEntries; DWORD entries[1]; } LOGPALETTE_;
 static WINAPI HGDIOBJ tt_CreatePalette(const LOGPALETTE_ *lp)
@@ -434,11 +439,11 @@ static WINAPI BOOL tt_LineDDA(int x1, int y1, int x2, int y2, LINEDDAPROC_ cb, L
     long long dy = y2 >= y1 ? (long long)y2 - y1 : (long long)y1 - y2;
     int sx = x1 < x2 ? 1 : -1, sy = y1 < y2 ? 1 : -1;
     if (dx >= dy) {
-        long long err = 2 * dy - dx;
-        for (long long i = 0; i < dx; i++) { cb(x1, y1, lp); if (err > 0 || (err == 0 && sx > 0)) { y1 += sy; err -= 2 * dx; } err += 2 * dy; x1 += sx; }
+        long long err = (dx - 1) / 2;
+        for (long long i = 0; i < dx; i++) { cb(x1, y1, lp); err += dy; if (err >= dx) { y1 += sy; err -= dx; } x1 += sx; }
     } else {
-        long long err = 2 * dx - dy;
-        for (long long i = 0; i < dy; i++) { cb(x1, y1, lp); if (err > 0 || (err == 0 && sy > 0)) { x1 += sx; err -= 2 * dy; } err += 2 * dx; y1 += sy; }
+        long long err = (dy - 1) / 2;
+        for (long long i = 0; i < dy; i++) { cb(x1, y1, lp); err += dx; if (err >= dy) { x1 += sx; err -= dy; } y1 += sy; }
     }
     return TRUE;
 }
@@ -720,13 +725,14 @@ static WINAPI LONG tt_GetBitmapBits(HGDIOBJ h, LONG n, void *out)
     long ws = (long)(((long long)b->w * b->bpp + 15) / 16) * 2;
     LONG total = (LONG)ws * b->h;
     if (!out) return total;
-    LONG done = 0;
-    for (int y = 0; y < b->h && done < n; y++) {
-        LONG c = std::min((LONG)ws, n - done);
+    DWORD want = std::min<DWORD>((DWORD)n, (DWORD)total);
+    DWORD done = 0;
+    for (int y = 0; y < b->h && done < want; y++) {
+        DWORD c = std::min<DWORD>((DWORD)ws, want - done);
         memcpy((uint8_t *)out + done, b->top + (long)y * b->pitch, (size_t)c);
         done += c;
     }
-    return done;
+    return (LONG)done;
 }
 static WINAPI LONG tt_SetBitmapBits(HGDIOBJ h, DWORD n, const void *in)
 {
@@ -1022,15 +1028,22 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
     out.top = nullptr;
     return (int)lines;
 }
-extern "C" bool tt_gdi_rle_decode(const dib_info *d, const void *bits, uint8_t **out_buf)
+extern "C" bool tt_gdi_rle_decode_mask(const dib_info *d, const void *bits, uint8_t **out_buf, uint8_t **out_mask)
 {
     *out_buf = nullptr;
+    if (out_mask) *out_mask = nullptr;
     if (!d || !bits || d->w <= 0 || d->h <= 0 || d->stride <= 0) return false;
     if (!d->size_image || d->size_image > (64u << 20) || !tt_mem_readable(bits, d->size_image)) return false;
     uint64_t total = (uint64_t)d->stride * (uint64_t)d->h;
-    if (total > (64u << 20)) return false;
+    uint64_t npix = (uint64_t)d->w * (uint64_t)d->h;
+    if (total > (64u << 20) || npix > (64u << 20)) return false;
     uint8_t *buf = (uint8_t *)calloc(1, total ? (size_t)total : 1);
     if (!buf) return false;
+    uint8_t *mask = nullptr;
+    if (out_mask) {
+        mask = (uint8_t *)calloc(1, npix ? (size_t)npix : 1);
+        if (!mask) { free(buf); return false; }
+    }
     const uint8_t *src = (const uint8_t *)bits;
     size_t sz = d->size_image, pos = 0;
     int64_t x = 0, y = 0;
@@ -1040,6 +1053,7 @@ extern "C" bool tt_gdi_rle_decode(const dib_info *d, const void *bits, uint8_t *
         if (d->compression == 1) row[px] = v;
         else if ((px & 1) == 0) row[px >> 1] = (uint8_t)((row[px >> 1] & 0x0F) | ((v & 0x0F) << 4));
         else row[px >> 1] = (uint8_t)((row[px >> 1] & 0xF0) | (v & 0x0F));
+        if (mask) mask[(size_t)py * (size_t)d->w + (size_t)px] = 1;
     };
     while (pos + 1 < sz && y < d->h) {
         uint8_t cnt = src[pos], val = src[pos + 1];
@@ -1066,7 +1080,12 @@ extern "C" bool tt_gdi_rle_decode(const dib_info *d, const void *bits, uint8_t *
         }
     }
     *out_buf = buf;
+    if (out_mask) *out_mask = mask;
     return true;
+}
+extern "C" bool tt_gdi_rle_decode(const dib_info *d, const void *bits, uint8_t **out_buf)
+{
+    return tt_gdi_rle_decode_mask(d, bits, out_buf, nullptr);
 }
 /* SetDIBits: the inverse mapping of GetDIBits; lines past the DIB's height are not limited for
  * top-down DIBs, as on Windows */
@@ -1128,7 +1147,7 @@ WINAPI HGDIOBJ tt_gdi::tt_CreateDIBPatternBrushPt(const void *packed, UINT usage
     ensure_stock();
     gdi_guard g;
     dib_info d;
-    if (usage > 1 || !dib_parse((const BIH *)packed, usage, nullptr, false, &d)) return nullptr;
+    if (usage > 2 || !dib_parse((const BIH *)packed, usage, nullptr, false, &d)) return nullptr;
     if (d.w <= 0 || d.h == 0 || (uint64_t)d.w * (uint64_t)(d.h < 0 ? -(int64_t)d.h : (int64_t)d.h) > (64u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     gdi_bitmap view; dib_to_view(d, (const uint8_t *)packed + d.info_size, &view);
     gdi_brush *br = new_brush(5, 0, 0);
@@ -1158,7 +1177,10 @@ WINAPI HGDIOBJ tt_gdi::tt_CreateDIBPatternBrushPt(const void *packed, UINT usage
     }
     view.top = nullptr;
     HGDIOBJ h = gdi_add(br);
-    if (h && !pal_idxs.empty()) dib_pal_brush_idx[h] = std::move(pal_idxs);
+    if (h) {
+        brush_orig_hatch[h] = (ULONG_PTR)packed;
+        if (!pal_idxs.empty()) dib_pal_brush_idx[h] = std::move(pal_idxs);
+    }
     return h;
 }
 
@@ -1200,7 +1222,9 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
         gdi_brush *b = static_cast<gdi_brush *>(o);
         if (!out) return sizeof(LOGBRUSH_);
         if (n < (int)sizeof(LOGBRUSH_)) return 0;
-        LOGBRUSH_ lb = { (UINT)b->style, b->color, (ULONG_PTR)b->hatch }; memcpy(out, &lb, sizeof lb);
+        auto it = brush_orig_hatch.find(b->handle);
+        ULONG_PTR hatch = it != brush_orig_hatch.end() ? it->second : (ULONG_PTR)(intptr_t)b->hatch;
+        LOGBRUSH_ lb = { (UINT)b->style, b->color, hatch }; memcpy(out, &lb, sizeof lb);
         return sizeof lb;
     }
     case G_BITMAP: {

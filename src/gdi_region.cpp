@@ -297,6 +297,17 @@ static int clip_type(gdi_dc *dc)
     pixman_region32_fini(&c);
     return t;
 }
+static void mirror_region_x(pixman_region32_t *dst, const pixman_region32_t *src, int w)
+{
+    int n = 0;
+    pixman_box32_t *boxes = pixman_region32_rectangles((pixman_region32_t *)src, &n);
+    std::vector<pixman_box32_t> out;
+    out.reserve((size_t)n);
+    for (int i = 0; i < n; i++) out.push_back({ w - boxes[i].x2, boxes[i].y1, w - boxes[i].x1, boxes[i].y2 });
+    pixman_region32_fini(dst);
+    if (!out.empty()) pixman_region32_init_rects(dst, out.data(), (int)out.size());
+    else pixman_region32_init(dst);
+}
 static WINAPI int tt_ExtSelectClipRgn(HDC h, HGDIOBJ rgn, int mode)
 {
     gdi_guard g;
@@ -308,23 +319,38 @@ static WINAPI int tt_ExtSelectClipRgn(HDC h, HGDIOBJ rgn, int mode)
         if (dc->s.clip) { delete dc->s.clip; dc->s.clip = nullptr; }
         return clip_type(dc);
     }
+    pixman_region32_t mir;
+    pixman_region32_t *src = &r->r;
+    if (dc->s.layout & 1 /* LAYOUT_RTL */) {
+        pixman_region32_init(&mir);
+        mirror_region_x(&mir, &r->r, dc->vis.right - dc->vis.left);
+        src = &mir;
+    }
     if (!dc->s.clip) {
-        if (mode == 5 || mode == 1 || mode == 2) { dc->s.clip = region_copy(r); if (mode == 1 || mode == 2) {} return clip_type(dc); }
+        if (mode == 5 || mode == 1 || mode == 2) {
+            dc->s.clip = new (std::nothrow) gdi_region();
+            if (!dc->s.clip) { if (src == &mir) pixman_region32_fini(&mir); return 0; }
+            dc->s.clip->type = G_REGION;
+            pixman_region32_copy(&dc->s.clip->r, src);
+            if (src == &mir) pixman_region32_fini(&mir);
+            return clip_type(dc);
+        }
         /* XOR/DIFF against "everything": start from the visible area */
         dc->s.clip = new (std::nothrow) gdi_region();
-        if (!dc->s.clip) return 0;
+        if (!dc->s.clip) { if (src == &mir) pixman_region32_fini(&mir); return 0; }
         dc->s.clip->type = G_REGION;
         pixman_region32_init_rect(&dc->s.clip->r, dc->vis.left, dc->vis.top, (unsigned)(dc->vis.right - dc->vis.left), (unsigned)(dc->vis.bottom - dc->vis.top));
     }
     pixman_region32_t *c = &dc->s.clip->r;
     switch (mode) {
-    case 1: pixman_region32_intersect(c, c, &r->r); break;
-    case 2: pixman_region32_union(c, c, &r->r); break;
-    case 3: { pixman_region32_t u, i; pixman_region32_init(&u); pixman_region32_init(&i); pixman_region32_union(&u, c, &r->r); pixman_region32_intersect(&i, c, &r->r); pixman_region32_subtract(c, &u, &i); pixman_region32_fini(&u); pixman_region32_fini(&i); break; }
-    case 4: pixman_region32_subtract(c, c, &r->r); break;
-    case 5: pixman_region32_copy(c, &r->r); break;
-    default: return 0;
+    case 1: pixman_region32_intersect(c, c, src); break;
+    case 2: pixman_region32_union(c, c, src); break;
+    case 3: { pixman_region32_t u, i; pixman_region32_init(&u); pixman_region32_init(&i); pixman_region32_union(&u, c, src); pixman_region32_intersect(&i, c, src); pixman_region32_subtract(c, &u, &i); pixman_region32_fini(&u); pixman_region32_fini(&i); break; }
+    case 4: pixman_region32_subtract(c, c, src); break;
+    case 5: pixman_region32_copy(c, src); break;
+    default: if (src == &mir) pixman_region32_fini(&mir); return 0;
     }
+    if (src == &mir) pixman_region32_fini(&mir);
     return clip_type(dc);
 }
 WINAPI int tt_gdi::tt_SelectClipRgn(HDC h, HGDIOBJ rgn) { return tt_ExtSelectClipRgn(h, rgn, 5); }
@@ -353,7 +379,12 @@ static WINAPI int tt_OffsetClipRgn(HDC h, int x, int y)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return 0;
-    if (dc->s.clip) { double sx = gdi_scale_x(dc), sy = gdi_scale_y(dc); pixman_region32_translate(&dc->s.clip->r, (int)rnd(x * sx), (int)rnd(y * sy)); }
+    if (dc->s.clip) {
+        double x0, y0, x1, y1;
+        gdi_lp_to_dp(dc, 0, 0, &x0, &y0);
+        gdi_lp_to_dp(dc, x, y, &x1, &y1);
+        pixman_region32_translate(&dc->s.clip->r, (int)rnd(x1 - x0), (int)rnd(y1 - y0));
+    }
     return clip_type(dc);
 }
 static WINAPI int tt_GetClipBox(HDC h, RECT *out)
@@ -366,8 +397,9 @@ static WINAPI int tt_GetClipBox(HDC h, RECT *out)
     if (t == 1) *out = { 0, 0, 0, 0 };
     else {   /* back to logical coordinates */
         double x0, y0, x1, y1;
-        gdi_dp_to_lp(dc, e->x1 - dc->origin.x, e->y1 - dc->origin.y, &x0, &y0);
-        gdi_dp_to_lp(dc, e->x2 - dc->origin.x, e->y2 - dc->origin.y, &x1, &y1);
+        int rtl = (dc->s.layout & 1 /* LAYOUT_RTL */) ? 1 : 0;
+        gdi_dp_to_lp(dc, e->x1 - dc->origin.x - rtl, e->y1 - dc->origin.y, &x0, &y0);
+        gdi_dp_to_lp(dc, e->x2 - dc->origin.x - rtl, e->y2 - dc->origin.y, &x1, &y1);
         *out = { (LONG)rnd(std::min(x0, x1)), (LONG)rnd(std::min(y0, y1)), (LONG)rnd(std::max(x0, x1)), (LONG)rnd(std::max(y0, y1)) };
     }
     pixman_region32_fini(&c);
@@ -404,7 +436,23 @@ static WINAPI int tt_GetRandomRgn(HDC h, HGDIOBJ rgn, INT which)
         return -1;
     }
 }
-static WINAPI int tt_GetClipRgn(HDC h, HGDIOBJ rgn) { return tt_GetRandomRgn(h, rgn, 1); }
+static WINAPI int tt_GetClipRgn(HDC h, HGDIOBJ rgn)
+{
+    gdi_guard g;
+    int ret = tt_GetRandomRgn(h, rgn, 1);
+    if (ret == 1) {
+        gdi_dc *dc = gdi_get_dc(h);
+        gdi_region *r = get_region(rgn);
+        if (dc && r && (dc->s.layout & 1 /* LAYOUT_RTL */)) {
+            pixman_region32_t tmp;
+            pixman_region32_init(&tmp);
+            mirror_region_x(&tmp, &r->r, dc->vis.right - dc->vis.left);
+            pixman_region32_copy(&r->r, &tmp);
+            pixman_region32_fini(&tmp);
+        }
+    }
+    return ret;
+}
 static WINAPI int tt_GetMetaRgn(HDC h, HGDIOBJ rgn) { return tt_GetRandomRgn(h, rgn, 2); }
 static WINAPI int tt_SetMetaRgn(HDC h)
 {
@@ -505,6 +553,12 @@ gdi_bitmap *gdi_window_surface(tt_window *top, bool create)
     for (long i = 0; i < (long)b->w * b->h; i++) px[i] = 0xFFFFFF;   /* a new window is white until painted (the 1x1 fallback too: review 87 R1) */
     surfaces.push_back({ top->hwnd, b, std::move(bk), {}, false, 0 });
     return b;
+}
+extern "C" bool tt_gdi_is_own_dc(HDC h)
+{
+    gdi_guard g;
+    for (const auto &e : own_dcs) if (e.second == h) return true;
+    return false;
 }
 void gdi_window_destroyed(tt_window *w);
 extern "C++" void tt_gdi_window_destroyed(tt_window *w) { gdi_window_destroyed(w); }

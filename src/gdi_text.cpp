@@ -384,6 +384,7 @@ std::vector<std::string> links_for(const std::string &family)
     return out;
 }
 int fc_weight(int weight) { return weight >= 700 ? FC_WEIGHT_BOLD : weight >= 600 ? FC_WEIGHT_DEMIBOLD : weight >= 500 ? FC_WEIGHT_MEDIUM : weight > 0 && weight <= 300 ? FC_WEIGHT_LIGHT : FC_WEIGHT_REGULAR; }
+bool find_enum_fullname(const std::string &l, bool allow_family_match, std::string *path, int *index);
 /* the file for a family, weight and slant (private fonts first) */
 bool find_file_uncached(const std::string &family, int weight, bool italic, int pitch, std::string *path, int *index, mem_font **mem, uint32_t need_char)
 {
@@ -397,12 +398,31 @@ bool find_file_uncached(const std::string &family, int weight, bool italic, int 
             if (!best || score < best_score) { best = &p; best_score = score; }
         }
         if (best) { *path = best->path; *index = best->index; *mem = best->mem; return true; }
+        if (!l.empty() && find_enum_fullname(l, weight == 0 && !italic, path, index)) return true;
+    }
+    std::string req_family = family;
+    if (!need_char && weight == 0 && !italic) {
+        std::string l = lower(req_family);
+        auto strip_suffix = [&](const char *suf, int w, bool it) -> bool {
+            size_t sl = strlen(suf);
+            if (l.size() > sl && l.compare(l.size() - sl, sl, suf) == 0) {
+                req_family.resize(req_family.size() - sl);
+                if (w) weight = w;
+                if (it) italic = true;
+                return true;
+            }
+            return false;
+        };
+        if (!strip_suffix(" bold italic", 700, true) && !strip_suffix(" bold oblique", 700, true)) {
+            if (!strip_suffix(" bold", 700, false) && !strip_suffix(" italic", 0, true))
+                strip_suffix(" oblique", 0, true);
+        }
     }
     FcPattern *pat = FcPatternCreate();
     /* the face itself, else its metric-compatible family, else fontconfig's alias; the generic
      * family of its pitch and family second (an unknown name falls back by FF_ROMAN etc.) */
-    std::string fam = need_char ? family : installed_for(family);
-    if (fam.empty()) fam = family_for(family, pitch);
+    std::string fam = need_char ? req_family : installed_for(req_family);
+    if (fam.empty()) fam = family_for(req_family, pitch);
     FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)fam.c_str());
     if (lower(fam) != generic_for(pitch)) FcPatternAddString(pat, FC_FAMILY, (const FcChar8 *)generic_for(pitch));
     FcPatternAddInteger(pat, FC_WEIGHT, fc_weight(weight));
@@ -451,8 +471,8 @@ void set_size(gdi_face_impl &f, int em, double xscale)
     TT_OS2 *os2 = (TT_OS2 *)FT_Get_Sfnt_Table(f.face, FT_SFNT_OS2);
     double scale = (double)em / f.face->units_per_EM;
     if (os2 && os2->usWinAscent + os2->usWinDescent > 0) {
-        f.ascent = (int)ceil(os2->usWinAscent * scale - 0.01);
-        f.descent = (int)ceil(os2->usWinDescent * scale - 0.01);
+        f.ascent = std::max(1, (int)lround(os2->usWinAscent * scale));
+        f.descent = std::max(0, (int)lround(os2->usWinDescent * scale));
         TT_HoriHeader *hh = (TT_HoriHeader *)FT_Get_Sfnt_Table(f.face, FT_SFNT_HHEA);
         int gap = hh ? (int)lround(std::max(0.0, (hh->Ascender - hh->Descender + hh->Line_Gap - (os2->usWinAscent + os2->usWinDescent)) * scale)) : 0;
         f.ext_leading = std::max(0, gap);
@@ -957,7 +977,7 @@ static WINAPI BOOL tt_GetCharWidthFloatW(HDC h, UINT first, UINT last, float *ou
 {
     std::vector<int> w(last >= first ? last - first + 1 : 0);
     if (w.empty() || !out || !tt_GetCharWidth32W(h, first, last, w.data())) return FALSE;
-    for (size_t i = 0; i < w.size(); i++) out[i] = (float)w[i];
+    for (size_t i = 0; i < w.size(); i++) out[i] = (float)w[i] / 16.0f;
     return TRUE;
 }
 typedef struct { int abcA; UINT abcB; int abcC; } ABC_;
@@ -1307,7 +1327,7 @@ static WINAPI UINT tt_GetOutlineTextMetricsW(HDC h, UINT n, OTM_ *out)
     o.otmpFamilyName = put(family); o.otmpFaceName = put(face_name); o.otmpStyleName = put(style); o.otmpFullName = put(unique_id);
     memcpy(out, &o, std::min<size_t>(n, sizeof o));
     if (n > sizeof o) memcpy((uint8_t *)out + sizeof o, tail.data(), std::min<size_t>(n - sizeof o, tail.size()));
-    return need;
+    return std::min<UINT>(n, need);
 }
 
 /* GetGlyphOutline: metrics, bitmaps (1 bpp and 2/4/8-bit gray) and outlines (TTPOLYGONHEADER) */
@@ -1659,6 +1679,18 @@ void build_enum_list()
     std::sort(enum_families.begin(), enum_families.end(), [](const enum_family &a, const enum_family &b) { return a.lname < b.lname; });
     for (enum_family &f : enum_families)
         std::stable_sort(f.faces.begin(), f.faces.end(), [](const enum_face &a, const enum_face &b) { return style_order(a) < style_order(b); });
+}
+bool find_enum_fullname(const std::string &l, bool allow_family_match, std::string *path, int *index)
+{
+    build_enum_list();
+    for (const enum_family &fam : enum_families) {
+        bool is_fam = (fam.lname == l);
+        if (is_fam && !allow_family_match) continue;
+        for (const enum_face &e : fam.faces) {
+            if (e.lfull == l) { *path = e.path; *index = e.index; return true; }
+        }
+    }
+    return false;
 }
 UINT muldiv_round(long a, long b, long c) { return c ? (UINT)((a * b + c / 2) / c) : 0; }
 /* FF_* from the PANOSE classification (fixed pitch: FF_MODERN) */
@@ -2335,7 +2367,7 @@ static WINAPI UINT tt_GetOutlineTextMetricsA(HDC h, UINT n, void *out)
     }
     memcpy(out, &a, sizeof a);
     if (n > sizeof a) memcpy((uint8_t *)out + sizeof a, tail.data(), std::min<size_t>(n - sizeof a, tail.size()));
-    return need;
+    return std::min<UINT>(n, need);
 }
 static WINAPI DWORD tt_GetCharacterPlacementA(HDC h, LPCSTR s, int n, int max, GCP_RESULTSA_ *r, DWORD flags)
 {

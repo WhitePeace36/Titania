@@ -60,6 +60,7 @@ static WINAPI int tt_EnumObjects(HDC h, int type, int (WINAPI *proc)(void *, LPA
     return ret;
 }
 extern "C" bool tt_gdi_rle_decode(const dib_info *d, const void *bits, uint8_t **out_buf);
+extern "C" bool tt_gdi_rle_decode_mask(const dib_info *d, const void *bits, uint8_t **out_buf, uint8_t **out_mask);
 /* DIB coordinates: bottom-up DIBs count y from the bottom */
 static WINAPI int tt_StretchDIBits(HDC hd, int x, int y, int w, int h, int sx, int sy, int sw, int sh, const void *bits, const BIH *bi, UINT usage, DWORD rop)
 {
@@ -86,28 +87,61 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hd);
     dib_info d;
-    if (!dc || !bits || !dib_parse(bi, usage, dc, true, &d)) return 0;
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (!bits || !dib_parse(bi, usage, dc, true, &d)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (!lines) return 0;
-    /* 'bits' holds scan lines start..start+lines-1 (counted from the bottom for bottom-up DIBs) */
+    bool is_rle = d.compression == 1 || d.compression == 2;
+    if (is_rle) {
+        if (w > 0x7FFFFFFF || h > 0x7FFFFFFF) return d.h;
+        uint8_t *rle_buf = nullptr, *rle_mask = nullptr;
+        if (!tt_gdi_rle_decode_mask(&d, bits, &rle_buf, &rle_mask)) return 0;
+        gdi_bitmap view; dib_to_view(d, rle_buf, &view);
+        double dx0, dy0; gdi_lp_to_dp(dc, x, y, &dx0, &dy0);
+        int ox = (int)rnd(dx0) + dc->origin.x, oy = (int)rnd(dy0) + dc->origin.y;
+        RECT need = { ox, oy, ox + (int)w, oy + (int)h };
+        gdi_view dv;
+        if (gdi_begin(dc, &dv, &need)) {
+            pixman_region32_t clip; gdi_clip_region(dc, &clip);
+            int top_y = d.h - sy - (int)h;
+            int nboxes = 0;
+            pixman_box32_t *boxes = pixman_region32_rectangles(&clip, &nboxes);
+            for (int bi_i = 0; bi_i < nboxes; bi_i++) {
+                int bx0 = std::max(ox, boxes[bi_i].x1), by0 = std::max(oy, boxes[bi_i].y1);
+                int bx1 = std::min(ox + (int)w, boxes[bi_i].x2), by1 = std::min(oy + (int)h, boxes[bi_i].y2);
+                for (int dy = by0; dy < by1; dy++) {
+                    int s_top = top_y + (dy - oy);
+                    if (s_top < 0 || s_top >= d.h) continue;
+                    int py = d.h - 1 - s_top;
+                    const uint8_t *mrow = rle_mask + (size_t)py * (size_t)d.w;
+                    const uint8_t *srow = rle_buf + (size_t)py * (size_t)d.stride;
+                    uint32_t *drow = dv.px + (long)dy * dv.pitch;
+                    for (int dx = bx0; dx < bx1; dx++) {
+                        int px = sx + (dx - ox);
+                        if (px < 0 || px >= d.w || !mrow[px]) continue;
+                        uint8_t idx = d.compression == 1 ? srow[px] : (uint8_t)((px & 1) ? (srow[px >> 1] & 0x0F) : (srow[px >> 1] >> 4));
+                        drow[dx] = d.pal[idx] & 0xFFFFFFu;
+                    }
+                }
+            }
+            pixman_region32_fini(&clip);
+            gdi_end(dc, &need);
+        }
+        view.top = nullptr;
+        free(rle_buf); free(rle_mask);
+        return d.h;
+    }
+    /* 'bits' holds scan lines start..start+lines-1 (counted from the bottom for both bottom-up and top-down DIBs) */
     bool bottom_up = d.h > 0;
     if (bottom_up) { if (start >= (UINT)d.h) return 0; lines = std::min<UINT>(lines, (UINT)d.h - start); }
     if (lines > 0x7FFFFFFF) return 0;
-    uint8_t *rle_buf = nullptr;
-    bool is_rle = d.compression == 1 || d.compression == 2;
-    if (is_rle) {
-        if (!tt_gdi_rle_decode(&d, bits, &rle_buf)) return 0;
-        bits = rle_buf;
-    }
     dib_info part = d;
-    if (!is_rle) part.h = bottom_up ? (int)lines : -(int)lines;
+    part.h = bottom_up ? (int)lines : -(int)lines;
     gdi_bitmap view; dib_to_view(part, bits, &view);
     src_info si = dib_source(dc, &view);
-    /* the source rectangle inside the partial image */
-    double top_y = is_rle ? (double)d.h - sy - (double)h : (bottom_up ? (double)start + lines - sy - (double)h : (double)sy - start);
-    if (w > 0x7FFFFFFF || h > 0x7FFFFFFF) { view.top = nullptr; free(rle_buf); return (int)lines; }
+    double top_y = (double)start + (double)lines - (double)sy - (double)h;
+    if (w > 0x7FFFFFFF || h > 0x7FFFFFFF) { view.top = nullptr; return (int)lines; }
     blit(dc, x, y, (int)w, (int)h, &si, sx, top_y, w, h, 0xCC0020, 1);
     view.top = nullptr;
-    free(rle_buf);
     return (int)lines;
 }
 static WINAPI COLORREF tt_GetPixel(HDC h, int x, int y)
@@ -203,24 +237,59 @@ WINAPI UINT tt_gdi::tt_SetDIBColorTable(HDC h, UINT start, UINT n, const uint8_t
 
 /* ------------------------------------------------------------------ bounds, metafiles, printing, misc */
 
+static inline bool bounds_set(const RECT &r) { return r.left < r.right && r.top < r.bottom; }
 static WINAPI UINT tt_SetBoundsRect(HDC h, const RECT *r, UINT flags)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || dc->type == G_METADC) return 0;
-    UINT old = dc->track_bounds ? 4 /* DCB_ENABLE */ : 8 /* DCB_DISABLE */;
-    if (flags & 1 /* DCB_RESET */) dc->bounds = {};
-    if (flags & 2 /* DCB_ACCUMULATE */ && r) dc->bounds = *r;
-    if (flags & 4) dc->track_bounds = true;
-    if (flags & 8) dc->track_bounds = false;
-    return old | (dc->bounds.right > dc->bounds.left ? 2 /* DCB_SET */ : 1 /* DCB_RESET */);
+    UINT old = (dc->track_bounds ? 4u /* DCB_ENABLE */ : 8u /* DCB_DISABLE */) |
+               (bounds_set(dc->bounds) ? 3u /* DCB_SET */ : 1u /* DCB_RESET */);
+    if (flags & 1u /* DCB_RESET */) dc->bounds = {};
+    if ((flags & 2u /* DCB_ACCUMULATE */) && r) {
+        double x0, y0, x1, y1;
+        gdi_lp_to_dp(dc, r->left, r->top, &x0, &y0);
+        gdi_lp_to_dp(dc, r->right, r->bottom, &x1, &y1);
+        RECT d = { (LONG)rnd(x0), (LONG)rnd(y0), (LONG)rnd(x1), (LONG)rnd(y1) };
+        if (bounds_set(d)) {
+            if (!bounds_set(dc->bounds)) dc->bounds = d;
+            else {
+                dc->bounds.left = std::min(dc->bounds.left, d.left);
+                dc->bounds.top = std::min(dc->bounds.top, d.top);
+                dc->bounds.right = std::max(dc->bounds.right, d.right);
+                dc->bounds.bottom = std::max(dc->bounds.bottom, d.bottom);
+            }
+        }
+    }
+    if ((flags & 12u) == 4u) dc->track_bounds = true;
+    else if ((flags & 12u) == 8u) dc->track_bounds = false;
+    return old;
 }
 static WINAPI UINT tt_GetBoundsRect(HDC h, RECT *r, UINT flags)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !r || dc->type == G_METADC) return 0;
-    *r = dc->bounds;
-    if (flags & 1) dc->bounds = {};
-    return r->right > r->left ? 2 : 1;
+    if (!dc || dc->type == G_METADC) return 0;
+    if (!r) {
+        if (flags & 1u /* DCB_RESET */) dc->bounds = {};
+        return 0;
+    }
+    UINT ret;
+    if (!bounds_set(dc->bounds)) {
+        *r = { 0, 0, 0, 0 };
+        ret = 1u /* DCB_RESET */;
+    } else {
+        RECT d = dc->bounds;
+        if (dc->kind == 0 && dc->surface) {
+            d.right = std::min(d.right, dc->vis.right);
+            d.bottom = std::min(d.bottom, dc->vis.bottom);
+        }
+        double x0, y0, x1, y1;
+        gdi_dp_to_lp(dc, d.left, d.top, &x0, &y0);
+        gdi_dp_to_lp(dc, d.right, d.bottom, &x1, &y1);
+        *r = { (LONG)rnd(x0), (LONG)rnd(y0), (LONG)rnd(x1), (LONG)rnd(y1) };
+        ret = 3u /* DCB_SET */;
+    }
+    if (flags & 1u /* DCB_RESET */) dc->bounds = {};
+    return ret;
 }
 static WINAPI BOOL tt_GdiComment(HDC h, UINT n, const BYTE *data) { (void)n; (void)data; return gdi_get_dc(h) != nullptr; }
 /* ---- printing on a printer DC (the jobs: winspool.cpp) */

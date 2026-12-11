@@ -1,5 +1,11 @@
 /* gdi_dc.cpp: device contexts, attributes, coordinates, device capabilities, drawing views and the span painter, SelectObject (split from gdi.cpp) */
 #include "gdi_internal.h"
+#include <cmath>
+#include <unordered_map>
+
+static std::unordered_map<HDC, tt_page_metrics> dc_ref_print_metrics;
+static std::unordered_map<const gdi_dc *, std::vector<gdi_path>> dc_saved_paths;
+extern "C" bool tt_gdi_is_own_dc(HDC h);
 
 /* ------------------------------------------------------------------ device contexts */
 
@@ -51,11 +57,21 @@ gdi_dc *tt_gdi::new_dc(int kind)
 static WINAPI HDC tt_CreateCompatibleDC(HDC ref)
 {
     gdi_guard g;
-    if (ref && !gdi_get_dc(ref)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+    gdi_dc *rdc = ref ? gdi_get_dc(ref) : nullptr;
+    if (ref && (!rdc || rdc->type == G_METADC)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     gdi_dc *dc = new_dc(0);
+    if (rdc) dc->monitor = rdc->monitor;
     dc->surface = default_bitmap;
     set_vis(dc);
-    return (HDC)gdi_add(dc);
+    HDC h = (HDC)gdi_add(dc);
+    if (h && rdc) {
+        if (rdc->print) dc_ref_print_metrics[h] = rdc->print->m;
+        else {
+            auto it = dc_ref_print_metrics.find(ref);
+            if (it != dc_ref_print_metrics.end()) dc_ref_print_metrics[h] = it->second;
+        }
+    }
+    return h;
 }
 HDC tt_gdi::screen_dc(int kind, int monitor)
 {
@@ -66,9 +82,15 @@ HDC tt_gdi::screen_dc(int kind, int monitor)
     dc->vis = { 0, 0, dc->surface->w, dc->surface->h };
     return (HDC)gdi_add(dc);
 }
+static bool is_display_prefix(LPCWSTR s)
+{
+    if (!s) return false;
+    tt::U8 n(s);
+    return !strncasecmp(n.c_str(), "\\\\.\\DISPLAY", 11);
+}
 static bool display_name(LPCWSTR s)
 {
-    if (!s) return true;
+    if (!s) return false;
     tt::U8 n(s);
     return !strcasecmp(n.c_str(), "DISPLAY") || !strncasecmp(n.c_str(), "\\\\.\\DISPLAY", 11);
 }
@@ -91,10 +113,13 @@ void tt_gdi::print_set_vis(gdi_dc *dc)
 }
 static HDC create_dc(LPCWSTR driver, LPCWSTR device, const void *dm, bool wide)
 {
-    bool display = (!driver && !device) || (driver && display_name(driver)) || (device && display_name(device));
+    if (!driver && !device) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    bool drv_disp = driver && display_name(driver);
+    bool dev_disp_pfx = device && is_display_prefix(device);
+    bool display = drv_disp || (!driver && dev_disp_pfx);
     if (display) {
         /* a named display's DC reports that display's caps (resolution, VREFRESH) */
-        int mon = display_monitor(device && display_name(device) ? device : driver);
+        int mon = display_monitor(dev_disp_pfx ? device : driver);
         if (mon < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
         return screen_dc(2, mon);
     }
@@ -125,6 +150,8 @@ static WINAPI HDC tt_CreateICA(LPCSTR driver, LPCSTR device, LPCSTR out, const v
 void tt_mf_discard(gdi_dc *dc);
 void tt_gdi::dc_free(gdi_dc *dc)
 {
+    if (dc->handle) dc_ref_print_metrics.erase((HDC)dc->handle);
+    dc_saved_paths.erase(dc);
     if (dc->mf) tt_mf_discard(dc);
     for (gdi_dcstate &s : dc->saved) state_release(s);
     dc->saved.clear();
@@ -147,8 +174,37 @@ gdi_dc *gdi_new_metadc(bool emf)
 {
     gdi_dc *dc = new_dc(emf ? 4 : 5);
     dc->surface = default_bitmap;
-    dc->vis = { 0, 0, 1, 1 };
+    if (emf) {
+        tt_monitor *m = tt_wl_monitor(0);
+        int ew = __atomic_load_n(&m->emu_w, __ATOMIC_RELAXED), eh = __atomic_load_n(&m->emu_h, __ATOMIC_RELAXED);
+        int w = ew ? ew : m->logical_w, h = eh ? eh : m->logical_h;
+        dc->vis = { 0, 0, w > 0 ? w : 1920, h > 0 ? h : 1080 };
+    } else {
+        dc->vis = { 0, 0, 1, 1 };
+    }
     return dc;
+}
+extern "C" void tt_gdi_copy_ref_caps(HDC dst, HDC ref)
+{
+    gdi_guard g;
+    gdi_dc *ddc = gdi_get_dc(dst), *rdc = ref ? gdi_get_dc(ref) : nullptr;
+    if (!ddc || !rdc) return;
+    ddc->monitor = rdc->monitor;
+    if (rdc->print) {
+        dc_ref_print_metrics[dst] = rdc->print->m;
+        ddc->vis = { 0, 0, rdc->print->m.res_w, rdc->print->m.res_h };
+    } else {
+        auto it = dc_ref_print_metrics.find(ref);
+        if (it != dc_ref_print_metrics.end()) {
+            dc_ref_print_metrics[dst] = it->second;
+            ddc->vis = { 0, 0, it->second.res_w, it->second.res_h };
+        } else {
+            tt_monitor *m = tt_wl_monitor(rdc->monitor < tt_wl_monitor_count() ? rdc->monitor : 0);
+            int ew = __atomic_load_n(&m->emu_w, __ATOMIC_RELAXED), eh = __atomic_load_n(&m->emu_h, __ATOMIC_RELAXED);
+            int w = ew ? ew : m->logical_w, h = eh ? eh : m->logical_h;
+            ddc->vis = { 0, 0, w > 0 ? w : 1920, h > 0 ? h : 1080 };
+        }
+    }
 }
 void gdi_free_dc(gdi_dc *dc) { dc_free(dc); }
 void gdi_destroy_obj(gdi_obj *o) { destroy(o); }
@@ -157,6 +213,7 @@ static WINAPI BOOL tt_DeleteDC(HDC h)
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (tt_gdi_is_own_dc(h)) return TRUE;
     dc_free(dc);
     return TRUE;
 }
@@ -194,13 +251,14 @@ static WINAPI int tt_SaveDC(HDC h)
 {
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return 0;
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (dc->mf) tt_mf_int(dc, MF_SAVEDC, 0);
     gdi_dcstate c = dc->s;
     c.clip = region_copy(dc->s.clip);
     c.meta = region_copy(dc->s.meta);
     for (HGDIOBJ o : { c.pen, c.brush, c.font, c.palette }) select_ref(o);
     dc->saved.push_back(c);
+    dc_saved_paths[dc].push_back(dc->path);
     return (int)dc->saved.size();
 }
 static void attach_bitmap(gdi_dc *dc, gdi_bitmap *b);
@@ -216,6 +274,11 @@ static WINAPI BOOL tt_RestoreDC(HDC h, int level)
     gdi_dcstate s = dc->saved[target];
     for (int i = n - 1; i > target; i--) state_release(dc->saved[i]);
     dc->saved.resize((size_t)target);
+    auto pit = dc_saved_paths.find(dc);
+    if (pit != dc_saved_paths.end() && (size_t)target < pit->second.size()) {
+        dc->path = std::move(pit->second[target]);
+        pit->second.resize((size_t)target);
+    }
     state_release(dc->s);
     dc->s = s;
     if (dc->kind == 0) {   /* the bitmap of the restored state */
@@ -241,10 +304,32 @@ DC_GETSET(TextColor, text, COLORREF, 0xFFFFFFFF)
 DC_GETSET(BkColor, bk, COLORREF, 0xFFFFFFFF)
 DC_GETSET(DCBrushColor, dc_brush, COLORREF, 0xFFFFFFFF)
 DC_GETSET(DCPenColor, dc_pen, COLORREF, 0xFFFFFFFF)
-DC_GETSET(TextCharacterExtra, charextra, int, 0x80000000)
-DC_GETSET(Layout, layout, DWORD, 0xFFFFFFFF)
+static WINAPI int tt_GetTextCharacterExtra(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? dc->s.charextra : (int)0x80000000; }
+static WINAPI int tt_SetTextCharacterExtra(HDC h, int v)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (int)0x80000000; }
+    int o = dc->s.charextra; dc->s.charextra = v; return o;
+}
+static WINAPI DWORD tt_GetLayout(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? dc->s.layout : 0xFFFFFFFFu; }
+static WINAPI DWORD tt_SetLayout(HDC h, DWORD v)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) return 0xFFFFFFFFu;
+    DWORD o = dc->s.layout;
+    dc->s.layout = v;
+    if (v & 1 /* LAYOUT_RTL */) dc->s.mapmode = 8 /* MM_ANISOTROPIC */;
+    return o;
+}
 static WINAPI int tt_GetBkMode(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? dc->s.bkmode : 0; }
-static WINAPI int tt_SetBkMode(HDC h, int m) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || (m != 1 && m != 2)) return 0; if (dc->mf) tt_mf_int(dc, MF_BKMODE, m); int o = dc->s.bkmode; dc->s.bkmode = m; return o; }
+static WINAPI int tt_SetBkMode(HDC h, int m)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (m != 1 && m != 2) return 0;
+    if (dc->mf) tt_mf_int(dc, MF_BKMODE, m);
+    int o = dc->s.bkmode; dc->s.bkmode = m; return o;
+}
 static WINAPI int tt_GetROP2(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? dc->s.rop2 : 0; }
 static WINAPI int tt_SetROP2(HDC h, int r) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || r < 1 || r > 16) return 0; if (dc->mf) tt_mf_int(dc, MF_ROP2, r); int o = dc->s.rop2; dc->s.rop2 = r; return o; }
 static WINAPI int tt_GetPolyFillMode(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? dc->s.polyfill : 0; }
@@ -266,7 +351,15 @@ static WINAPI int tt_SetGraphicsMode(HDC h, int m)
 }
 static WINAPI int tt_GetRelAbs(HDC h, DWORD f) { (void)f; gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? dc->s.relabs : 0; }
 static WINAPI int tt_SetRelAbs(HDC h, int m) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return 0; int o = dc->s.relabs; dc->s.relabs = m; return o; }
-static WINAPI BOOL tt_SetMiterLimit(HDC h, float l, float *old) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; if (old) *old = dc->s.miter; dc->s.miter = l; return TRUE; }
+static WINAPI BOOL tt_SetMiterLimit(HDC h, float l, float *old)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!(l >= 1.0f) || !std::isfinite(l)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (old) *old = dc->s.miter;
+    dc->s.miter = l;
+    return TRUE;
+}
 static WINAPI BOOL tt_GetMiterLimit(HDC h, float *l) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || !l) return FALSE; *l = dc->s.miter; return TRUE; }
 static WINAPI BOOL tt_GetBrushOrgEx(HDC h, POINT *p) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || !p) return FALSE; *p = dc->s.brush_org; return TRUE; }
 static WINAPI BOOL tt_SetBrushOrgEx(HDC h, int x, int y, POINT *old) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; if (old) *old = dc->s.brush_org; dc->s.brush_org = { x, y }; return TRUE; }
@@ -275,24 +368,35 @@ static WINAPI BOOL tt_GetCurrentPositionEx(HDC h, POINT *p) { gdi_guard g; gdi_d
 static WINAPI BOOL tt_GetDCOrgEx(HDC h, POINT *p) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || !p) return FALSE; *p = dc->origin; return TRUE; }
 
 /* ---- coordinates */
-static void mapping(const gdi_dcstate &s, double *sx, double *sy, double *ox, double *oy)
+static void mapping(const gdi_dc *dc, double *sx, double *sy, double *ox, double *oy)
 {
-    *sx = s.wnd_ext.cx ? (double)s.vp_ext.cx / s.wnd_ext.cx : 1;
-    *sy = s.wnd_ext.cy ? (double)s.vp_ext.cy / s.wnd_ext.cy : 1;
-    *ox = s.vp_org.x - s.wnd_org.x * *sx;
-    *oy = s.vp_org.y - s.wnd_org.y * *sy;
+    const gdi_dcstate &s = dc->s;
+    double sx0 = s.wnd_ext.cx ? (double)s.vp_ext.cx / s.wnd_ext.cx : 1;
+    double sy0 = s.wnd_ext.cy ? (double)s.vp_ext.cy / s.wnd_ext.cy : 1;
+    if (s.layout & 1 /* LAYOUT_RTL */) {
+        int w = dc->vis.right - dc->vis.left;
+        *sx = -sx0;
+        *sy = sy0;
+        *ox = (double)(w - 1) - s.vp_org.x - s.wnd_org.x * *sx;
+        *oy = s.vp_org.y - s.wnd_org.y * sy0;
+    } else {
+        *sx = sx0;
+        *sy = sy0;
+        *ox = s.vp_org.x - s.wnd_org.x * sx0;
+        *oy = s.vp_org.y - s.wnd_org.y * sy0;
+    }
 }
 void gdi_lp_to_dp(const gdi_dc *dc, double x, double y, double *ox, double *oy)
 {
     const gdi_dcstate &s = dc->s;
     { const gdi_xform &w = s.world; double nx = x * w.m11 + y * w.m21 + w.dx; y = x * w.m12 + y * w.m22 + w.dy; x = nx; }
-    double sx, sy, tx, ty; mapping(s, &sx, &sy, &tx, &ty);
+    double sx, sy, tx, ty; mapping(dc, &sx, &sy, &tx, &ty);
     *ox = x * sx + tx; *oy = y * sy + ty;
 }
 void gdi_dp_to_lp(const gdi_dc *dc, double x, double y, double *ox, double *oy)
 {
     const gdi_dcstate &s = dc->s;
-    double sx, sy, tx, ty; mapping(s, &sx, &sy, &tx, &ty);
+    double sx, sy, tx, ty; mapping(dc, &sx, &sy, &tx, &ty);
     x = (x - tx) / sx; y = (y - ty) / sy;
     {
         const gdi_xform &w = s.world;
@@ -302,14 +406,15 @@ void gdi_dp_to_lp(const gdi_dc *dc, double x, double y, double *ox, double *oy)
     *ox = x; *oy = y;
 }
 bool gdi_axis_aligned(const gdi_dc *dc) { return dc->s.world.m12 == 0 && dc->s.world.m21 == 0; }
-double gdi_scale_x(const gdi_dc *dc) { double sx, sy, ox, oy; mapping(dc->s, &sx, &sy, &ox, &oy); return fabs(sx * hypot(dc->s.world.m11, dc->s.world.m12)); }
-double gdi_scale_y(const gdi_dc *dc) { double sx, sy, ox, oy; mapping(dc->s, &sx, &sy, &ox, &oy); return fabs(sy * hypot(dc->s.world.m21, dc->s.world.m22)); }
+double gdi_scale_x(const gdi_dc *dc) { double sx, sy, ox, oy; mapping(dc, &sx, &sy, &ox, &oy); return fabs(sx * hypot(dc->s.world.m11, dc->s.world.m12)); }
+double gdi_scale_y(const gdi_dc *dc) { double sx, sy, ox, oy; mapping(dc, &sx, &sy, &ox, &oy); return fabs(sy * hypot(dc->s.world.m21, dc->s.world.m22)); }
 long tt_gdi::rnd(double v) { return (long)floor(v + 0.5); }
 RECT gdi_rect_to_dev(const gdi_dc *dc, const RECT *lr)
 {
     double x0, y0, x1, y1;
     gdi_lp_to_dp(dc, lr->left, lr->top, &x0, &y0);
     gdi_lp_to_dp(dc, lr->right, lr->bottom, &x1, &y1);
+    if (dc->s.layout & 1 /* LAYOUT_RTL */) { x0 += 1.0; x1 += 1.0; }
     /* saturated to 32 bits: a rectangle scaled far off the surface wrapped back into view (and the
      * out-of-range cast was undefined, i386's gave INT_MIN) */
     auto sat = [](double v) { v = floor(v + 0.5); return v >= (double)INT_MAX ? (LONG)INT_MAX : v <= (double)INT_MIN ? (LONG)INT_MIN : v == v ? (LONG)v : (LONG)0; };
@@ -356,7 +461,7 @@ static WINAPI int tt_SetMapMode(HDC h, int m)
     case 5: s.wnd_ext = { (LONG)rnd(hs * 10000 / 254.0), (LONG)rnd(vs * 10000 / 254.0) }; s.vp_ext = { hr, -vr }; break;
     case 6: s.wnd_ext = { (LONG)rnd(hs * 14400 / 254.0), (LONG)rnd(vs * 14400 / 254.0) }; s.vp_ext = { hr, -vr }; break;
     }
-    s.mapmode = m;
+    s.mapmode = (s.layout & 1 /* LAYOUT_RTL */) ? 8 /* MM_ANISOTROPIC */ : m;
     return o;
 }
 static WINAPI BOOL tt_GetWindowOrgEx(HDC h, POINT *p) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || !p) return FALSE; *p = dc->s.wnd_org; return TRUE; }
@@ -422,8 +527,9 @@ static WINAPI BOOL tt_GetTransform(HDC h, DWORD which, XFORM_ *x)
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !x) return FALSE;
     const gdi_xform &w = dc->s.world;
-    double sx = dc->s.wnd_ext.cx ? (double)dc->s.vp_ext.cx / dc->s.wnd_ext.cx : 1, sy = dc->s.wnd_ext.cy ? (double)dc->s.vp_ext.cy / dc->s.wnd_ext.cy : 1;
-    gdi_xform page = { sx, 0, 0, sy, dc->s.vp_org.x - dc->s.wnd_org.x * sx, dc->s.vp_org.y - dc->s.wnd_org.y * sy };
+    double sx, sy, tx, ty;
+    mapping(dc, &sx, &sy, &tx, &ty);
+    gdi_xform page = { sx, 0, 0, sy, tx, ty };
     gdi_xform both = { w.m11 * page.m11, w.m12 * page.m22, w.m21 * page.m11, w.m22 * page.m22,
                        w.dx * page.m11 + page.dx, w.dy * page.m22 + page.dy };
     gdi_xform r;
@@ -489,9 +595,8 @@ static WINAPI BOOL tt_CombineTransform(XFORM_ *out, const XFORM_ *a, const XFORM
 }
 
 /* ---- device capabilities */
-static int print_caps(const gdi_print *p, int idx)
+static int print_caps(const tt_page_metrics &m, int idx)
 {
-    const tt_page_metrics &m = p->m;
     switch (idx) {
     case 0: return 0x4000;                                 /* DRIVERVERSION */
     case 2: return 2;                                      /* TECHNOLOGY: DT_RASPRINTER */
@@ -517,7 +622,11 @@ static int print_caps(const gdi_print *p, int idx)
 }
 static int caps(gdi_dc *dc, int idx)
 {
-    if (dc && dc->print) return print_caps(dc->print, idx);
+    if (dc && dc->print) return print_caps(dc->print->m, idx);
+    if (dc && dc->handle) {
+        auto it = dc_ref_print_metrics.find((HDC)dc->handle);
+        if (it != dc_ref_print_metrics.end()) return print_caps(it->second, idx);
+    }
     tt_monitor *m = tt_wl_monitor(dc && dc->monitor < tt_wl_monitor_count() ? dc->monitor : 0);
     if (dc && dc->type == G_METADC) return idx == 2 ? 5 : 0;
     int ew = __atomic_load_n(&m->emu_w, __ATOMIC_RELAXED), eh = __atomic_load_n(&m->emu_h, __ATOMIC_RELAXED);
@@ -526,19 +635,19 @@ static int caps(gdi_dc *dc, int idx)
     int bpp = eb ? eb : 32;   /* the emulated mode's depth (DirectDraw), this process only */
     switch (idx) {
     case 0: return 0x4000;                                 /* DRIVERVERSION */
-    case 2: return dc && dc->kind == 4 ? 5 : 1;            /* TECHNOLOGY: DT_RASDISPLAY, DT_METAFILE */
+    case 2: return 1;                                      /* TECHNOLOGY: DT_RASDISPLAY */
     case 4: return 527; case 6: return 296;                /* HORZSIZE/VERTSIZE (mm) */
     case 8: return w; case 10: return h;                   /* HORZRES/VERTRES */
     case 12: return bpp;                                   /* BITSPIXEL */
     case 14: return 1;                                     /* PLANES */
     case 16: return -1; case 18: return 5; case 20: return 7; case 22: return 1;   /* NUMBRUSHES, NUMPENS, NUMMARKERS, NUMFONTS */
     case 24: return bpp == 8 ? 20 : -1;                    /* NUMCOLORS: the static colours of a palette device */
-    case 28: return 0xFF; case 30: return 0x1FF; case 32: return 0xFF; case 34: return 0xFF; case 36: return 0x7;   /* CURVE/LINE/POLYGONAL/TEXT/CLIPCAPS */
+    case 28: return 0x1FF; case 30: return 0xFE; case 32: return 0xFF; case 34: return 0xFF; case 36: return 0x7;   /* CURVE/LINE/POLYGONAL/TEXT/CLIPCAPS */
     case 38: return bpp == 8 ? 0x7F99 : 0x7E99;            /* RASTERCAPS (+ RC_PALETTE at 8 bpp): BITBLT, BITMAP64, GDI20, DI_BITMAP, DIBTODEV, BIGFONT, STRETCHBLT, FLOODFILL, STRETCHDIB */
     case 40: return 36; case 42: return 36; case 44: return 51;   /* ASPECTX/Y/XY */
     case 88: case 90: return 96;                           /* LOGPIXELSX/Y */
     case 104: return bpp == 8 ? 256 : 0; case 106: return 20; case 108: return bpp == 8 ? 18 : 24;   /* SIZEPALETTE, NUMRESERVED, COLORRES */
-    case 116: return (dc && dc->kind == 4) ? 0 : (m->refresh_mhz + 500) / 1000;   /* VREFRESH */
+    case 116: return (m->refresh_mhz + 500) / 1000;        /* VREFRESH */
     case 117: return m->native_h; case 118: return m->native_w;   /* DESKTOPVERTRES/HORZRES */
     case 119: return 1;                                    /* BLTALIGNMENT */
     case 120: return 0x3;                                  /* SHADEBLENDCAPS: SB_CONST_ALPHA | SB_PIXEL_ALPHA */
@@ -547,7 +656,12 @@ static int caps(gdi_dc *dc, int idx)
     return 0;
 }
 /* an invalid or NULL DC answers 0, as on Windows */
-static WINAPI int tt_GetDeviceCaps(HDC h, int idx) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? caps(dc, idx) : 0; }
+static WINAPI int tt_GetDeviceCaps(HDC h, int idx)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    return caps(dc, idx);
+}
 
 /* ------------------------------------------------------------------ drawing views and the span painter */
 
@@ -658,7 +772,9 @@ void gdi_mark_dirty(gdi_dc *dc, int x0, int y0, int x1, int y1)
 }
 void gdi_clip_region(gdi_dc *dc, pixman_region32_t *out)
 {
-    int sw = dc->surface ? dc->surface->w : 0, sh = dc->surface ? dc->surface->h : 0;
+    bool virtual_vis = dc->kind == 4 || (dc->kind == 6 && dc->print && !dc->print->in_page);
+    int sw = virtual_vis ? dc->origin.x + dc->vis.right : (dc->surface ? dc->surface->w : 0);
+    int sh = virtual_vis ? dc->origin.y + dc->vis.bottom : (dc->surface ? dc->surface->h : 0);
     int x0 = std::max<int>(0, dc->origin.x + dc->vis.left), y0 = std::max<int>(0, dc->origin.y + dc->vis.top);
     int x1 = std::min<int>(sw, dc->origin.x + dc->vis.right), y1 = std::min<int>(sh, dc->origin.y + dc->vis.bottom);
     pixman_region32_init_rect(out, x0, y0, (unsigned)std::max(0, x1 - x0), (unsigned)std::max(0, y1 - y0));

@@ -391,12 +391,14 @@ gdi_mf *new_recorder(bool emf, HDC ref)
     if (m->dev_mm.cy <= 0) m->dev_mm.cy = 1;
     return m;
 }
-HDC make_dc(gdi_mf *m)
+extern "C" void tt_gdi_copy_ref_caps(HDC dst, HDC ref);
+HDC make_dc(gdi_mf *m, HDC ref = nullptr)
 {
     gdi_guard g;
     gdi_dc *dc = gdi_new_metadc(m->emf);
     dc->mf = m;
     HDC h = (HDC)gdi_add(dc);
+    if (h && m->emf && ref) tt_gdi_copy_ref_caps(h, ref);
     m->hdc = h;
     live.push_back(m);
     return h;
@@ -510,7 +512,7 @@ static WINAPI HDC tt_CreateEnhMetaFileW(HDC ref, const WCHAR *file, const RECT *
     m->file = w16(file);
     if (r) { m->frame = *r; m->have_frame = true; }
     if (desc) { const WCHAR *p = desc; while (*p || p[1]) p++; m->desc.assign((const char16_t *)desc, (size_t)(p - desc) + 2); }   /* both NULs */
-    return make_dc(m);
+    return make_dc(m, ref);
 }
 static WINAPI HDC tt_CreateEnhMetaFileA(HDC ref, const char *file, const RECT *r, const char *desc)
 {
@@ -674,6 +676,7 @@ struct gdi_fns {
     F(StrokePath, BOOL (WINAPI *)(HDC)); F(StrokeAndFillPath, BOOL (WINAPI *)(HDC)); F(AbortPath, BOOL (WINAPI *)(HDC));
     F(GdiGradientFill, BOOL (WINAPI *)(HDC, void *, ULONG, void *, ULONG, ULONG));
     F(SetBrushOrgEx, BOOL (WINAPI *)(HDC, int, int, POINT *)); F(ExtCreatePen, HGDIOBJ (WINAPI *)(DWORD, DWORD, const void *, DWORD, const DWORD *));
+    F(SetArcDirection, int (WINAPI *)(HDC, int)); F(GetDeviceCaps, int (WINAPI *)(HDC, int));
 #undef F
 };
 const gdi_fns &fns() { static gdi_fns *f; if (!f) f = new gdi_fns(); return *f; }
@@ -1038,6 +1041,13 @@ static BOOL enum_emf(HDC h, HGDIOBJ hemf, emfenumproc_t fn, LPARAM lp, const REC
     int saved = 0; XFORM_ old_init = emf_init; bool old_playing = emf_playing;
     if (h) {
         saved = g.SaveDC(h);
+        g.SetTextAlign(h, 0);
+        g.SetBkColor(h, 0xFFFFFF);
+        g.SetTextColor(h, 0);
+        g.SetROP2(h, 13 /* R2_COPYPEN */);
+        g.SetArcDirection(h, 1 /* AD_COUNTERCLOCKWISE */);
+        g.SetPolyFillMode(h, 1 /* ALTERNATE */);
+        g.SetStretchBltMode(h, 1 /* BLACKONWHITE */);
         g.SetGraphicsMode(h, 2 /* GM_ADVANCED */);
         XFORM_ cur, f = frame_transform(d.data(), r), comb;
         g.GetWorldTransform(h, &cur);
@@ -1076,10 +1086,52 @@ static WINAPI BOOL tt_PlayEnhMetaFile(HDC h, HGDIOBJ hemf, const RECT *r)
 
 /* ---------------------------------------------------------------- conversions */
 /* WMF -> EMF: the WMF played into an EMF recording (METAFILEPICT: mapping mode and extent in .01 mm) */
-namespace { struct METAFILEPICT_ { LONG mm, xExt, yExt; HANDLE hMF; }; }
+namespace {
+struct METAFILEPICT_ { LONG mm, xExt, yExt; HANDLE hMF; };
+int mf_muldiv(int a, int b, int c)
+{
+    if (!c) return 0;
+    int64_t num = (int64_t)a * (int64_t)b;
+    int64_t ac = c < 0 ? -(int64_t)c : (int64_t)c;
+    return (int)((num >= 0 ? num + ac / 2 : num - ac / 2) / c);
+}
+bool extract_wmfc_emf(const BYTE *bits, UINT n, bytes *out)
+{
+    if (n < 18 + 44) return false;
+    uint16_t check = 0;
+    for (UINT i = 0; i + 1 < n; i += 2) check = (uint16_t)(check + get16(bits + i));
+    if (check != 0) return false;
+    size_t off = 18;
+    if (off + 44 > n) return false;
+    if (get16(bits + off + 4) != 0x0626 /* META_ESCAPE */ || get16(bits + off + 6) != 0x000F /* MFCOMMENT */ ||
+        get16(bits + off + 10) != 0x4d57 || get16(bits + off + 12) != 0x4346)
+        return false;
+    uint16_t nchunks = get16(bits + off + 28);
+    uint32_t total = get32(bits + off + 40);
+    if (!nchunks || !total || total > (64u << 20)) return false;
+    out->clear();
+    out->reserve(total);
+    for (uint16_t c = 0; c < nchunks; c++) {
+        if (off + 44 > n) return false;
+        uint32_t rdsize = get32(bits + off);
+        if (rdsize < 22 || off + (size_t)rdsize * 2 > n) return false;
+        if (get16(bits + off + 4) != 0x0626 || get16(bits + off + 6) != 0x000F ||
+            get16(bits + off + 10) != 0x4d57 || get16(bits + off + 12) != 0x4346)
+            return false;
+        uint16_t csz = get16(bits + off + 32);
+        if (44u + csz > (size_t)rdsize * 2) return false;
+        out->insert(out->end(), bits + off + 44, bits + off + 44 + csz);
+        off += (size_t)rdsize * 2;
+    }
+    return out->size() == total;
+}
+}
 static WINAPI HGDIOBJ tt_SetWinMetaFileBits(UINT n, const BYTE *bits, HDC ref, const METAFILEPICT_ *mfp)
 {
     if (!bits || !valid_wmf(bits, n)) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
+    bytes embedded;
+    if (extract_wmfc_emf(bits, n, &embedded))
+        return tt_SetEnhMetaFileBits((UINT)embedded.size(), embedded.data());
     HGDIOBJ wmf = tt_SetMetaFileBitsEx(n, bits);
     if (!wmf) return nullptr;
     RECT frame, *pf = nullptr;
@@ -1090,27 +1142,124 @@ static WINAPI HGDIOBJ tt_SetWinMetaFileBits(UINT n, const BYTE *bits, HDC ref, c
     tt_DeleteMetaFile(wmf);
     return tt_CloseEnhMetaFile(rec);
 }
-/* EMF -> WMF: the EMF played into a WMF recording in the reference DC's device units */
+/* EMF -> WMF: embeds raw EMF in WMFC MFCOMMENT chunks (0x2000 B each) + mapping setup + replayed WMF records */
 static WINAPI UINT tt_GetWinMetaFileBits(HGDIOBJ hemf, UINT n, BYTE *out, int mapmode, HDC ref)
 {
-    (void)mapmode; (void)ref;
-    RECT b;
+    if (mapmode < 1 || mapmode > 8) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    bytes emf_raw;
+    RECT b, fr;
     {
         gdi_guard g;
         mf_obj *m = get_mf(hemf, G_ENHMETAFILE);
-        if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
-        const uint8_t *hdr = m->data.data();
-        b = { s32(hdr + 8), s32(hdr + 12), (LONG)((uint32_t)s32(hdr + 16) + 1), (LONG)((uint32_t)s32(hdr + 20) + 1) };
+        if (!m || m->data.size() < 88) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+        emf_raw = m->data;
+        const uint8_t *hdr = emf_raw.data();
+        b  = { s32(hdr + 8),  s32(hdr + 12), (LONG)((uint32_t)s32(hdr + 16) + 1), (LONG)((uint32_t)s32(hdr + 20) + 1) };
+        fr = { s32(hdr + 24), s32(hdr + 28), s32(hdr + 32), s32(hdr + 36) };
     }
-    /* the header's bounds are the file's: sizes wrap in 32 bits (bug: signed overflow on extreme bounds) */
+    const gdi_fns &gf = fns();
+    HDC rdc = ref;
+    bool own_rdc = false;
+    if (!rdc) { rdc = api<HDC (WINAPI *)(HWND)>("user32", "GetDC")(nullptr); own_rdc = rdc != nullptr; }
+    int horz_res  = rdc ? gf.GetDeviceCaps(rdc, 8)  : 1920;
+    int vert_res  = rdc ? gf.GetDeviceCaps(rdc, 10) : 1080;
+    int horz_size = rdc ? gf.GetDeviceCaps(rdc, 4)  : 527;
+    int vert_size = rdc ? gf.GetDeviceCaps(rdc, 6)  : 296;
+    if (own_rdc) api<int (WINAPI *)(HWND, HDC)>("user32", "ReleaseDC")(nullptr, rdc);
+    if (horz_size <= 0) horz_size = 1;
+    if (vert_size <= 0) vert_size = 1;
+
+    bytes wmf;
+    wmf.resize(18, 0); /* METAHEADER placeholder */
+    const uint32_t chunk_size = 0x2000u;
+    uint32_t emf_size = (uint32_t)emf_raw.size();
+    uint32_t nchunks = (emf_size + chunk_size - 1u) / chunk_size;
+    uint32_t max_rec = 3;
+    for (uint32_t ci = 0; ci < nchunks; ci++) {
+        uint32_t off = ci * chunk_size;
+        uint32_t csz = (ci == nchunks - 1u) ? (emf_size - off) : chunk_size;
+        uint32_t rd_words = (csz + 44u) / 2u;
+        if (rd_words > max_rec) max_rec = rd_words;
+        put32(wmf, rd_words);
+        put16(wmf, 0x0626);                   /* META_ESCAPE */
+        put16(wmf, 0x000F);                   /* MFCOMMENT */
+        put16(wmf, (int)(csz + 34u));
+        put16(wmf, 0x4d57); put16(wmf, 0x4346); /* "WMFC" */
+        put16(wmf, 1); put16(wmf, 0); put16(wmf, 0); put16(wmf, 1);
+        put16(wmf, 0);                        /* checksum slot (filled for chunk 0) */
+        put16(wmf, 0); put16(wmf, 0);
+        put16(wmf, (int)nchunks); put16(wmf, 0);
+        put16(wmf, (int)csz); put16(wmf, 0);
+        put32(wmf, emf_size - csz - off);     /* remaining bytes */
+        put32(wmf, emf_size);                 /* total EMF size */
+        wmf.insert(wmf.end(), emf_raw.begin() + off, emf_raw.begin() + off + csz);
+        if (csz & 1u) wmf.push_back(0);
+    }
+    /* META_SETMAPMODE */
+    put32(wmf, 4); put16(wmf, 0x0103); put16(wmf, mapmode);
+    /* META_SETWINDOWORG */
+    int ox = 0, oy = 0;
+    switch (mapmode) {
+    case 1: case 7: case 8:
+        oy = mf_muldiv(fr.top,  vert_res, vert_size * 100) + 1;
+        ox = mf_muldiv(fr.left, horz_res, horz_size * 100);
+        break;
+    case 2: oy = mf_muldiv(-fr.top, 1, 10) + 1;        ox = mf_muldiv(fr.left, 1, 10); break;
+    case 3: oy = -fr.top + 1;                          ox = fr.left >= 0 ? fr.left : fr.left + 1; break;
+    case 4: oy = mf_muldiv(-fr.top, 10, 254) + 1;      ox = mf_muldiv(fr.left, 10, 254); break;
+    case 5: oy = mf_muldiv(-fr.top, 100, 254) + 1;     ox = mf_muldiv(fr.left, 100, 254); break;
+    case 6: oy = mf_muldiv(-fr.top, 1440, 2540) + 1;   ox = mf_muldiv(fr.left, 1440, 2540); break;
+    }
+    put32(wmf, 5); put16(wmf, 0x020B); put16(wmf, oy); put16(wmf, ox);
+    /* META_SETWINDOWEXT */
+    int ey = mf_muldiv(fr.bottom - fr.top, vert_res, vert_size * 100);
+    int ex = mf_muldiv(fr.right - fr.left, horz_res, horz_size * 100);
+    put32(wmf, 5); put16(wmf, 0x020C); put16(wmf, ey); put16(wmf, ex);
+    /* replay EMF into temporary WMF body and append its non-EOF records */
+    uint16_t nobjs = 0;
     HDC rec = tt_CreateMetaFileW(nullptr);
-    fns().SetWindowOrgEx(rec, b.left, b.top, nullptr);
-    fns().SetWindowExtEx(rec, (int)((uint32_t)b.right - (uint32_t)b.left), (int)((uint32_t)b.bottom - (uint32_t)b.top), nullptr);
-    tt_PlayEnhMetaFile(rec, hemf, &b);
-    HGDIOBJ wmf = tt_CloseMetaFile(rec);
-    UINT r = tt_GetMetaFileBitsEx(wmf, n, out);
-    tt_DeleteMetaFile(wmf);
-    return r;
+    if (rec) {
+        tt_PlayEnhMetaFile(rec, hemf, &b);
+        HGDIOBJ tmp = tt_CloseMetaFile(rec);
+        if (tmp) {
+            UINT tsz = tt_GetMetaFileBitsEx(tmp, 0, nullptr);
+            if (tsz > 18) {
+                bytes tb(tsz);
+                tt_GetMetaFileBitsEx(tmp, tsz, tb.data());
+                nobjs = get16(&tb[10]);
+                uint32_t tmax = get32(&tb[12]);
+                if (tmax > max_rec) max_rec = tmax;
+                size_t toff = 18;
+                while (toff + 6 <= tb.size()) {
+                    uint32_t rsz = get32(&tb[toff]);
+                    uint16_t rfn = get16(&tb[toff + 4]);
+                    if (rsz < 3 || toff + (size_t)rsz * 2 > tb.size()) break;
+                    if (rfn == 0) break;
+                    wmf.insert(wmf.end(), tb.begin() + toff, tb.begin() + toff + (size_t)rsz * 2);
+                    toff += (size_t)rsz * 2;
+                }
+            }
+            tt_DeleteMetaFile(tmp);
+        }
+    }
+    /* META_EOF */
+    put32(wmf, 3); put16(wmf, 0);
+    /* fill METAHEADER */
+    uint32_t total_words = (uint32_t)(wmf.size() / 2);
+    auto set16 = [&](size_t pos, uint16_t v) { wmf[pos] = (uint8_t)v; wmf[pos + 1] = (uint8_t)(v >> 8); };
+    auto set32 = [&](size_t pos, uint32_t v) { for (int k = 0; k < 4; k++) wmf[pos + k] = (uint8_t)(v >> (k * 8)); };
+    set16(0, 1); set16(2, 9); set16(4, 0x300);
+    set32(6, total_words); set16(10, nobjs); set32(12, max_rec); set16(16, 0);
+    /* fill chunk 0 checksum at byte offset 18 + 6 + 8*2 = 40 so sum of all WORDs == 0 */
+    if (nchunks > 0) {
+        uint16_t sum = 0;
+        for (size_t i = 0; i + 1 < wmf.size(); i += 2) sum = (uint16_t)(sum + get16(&wmf[i]));
+        set16(40, (uint16_t)(0u - sum));
+    }
+    if (!out) return (UINT)wmf.size();
+    if (n < wmf.size()) return 0;
+    memcpy(out, wmf.data(), wmf.size());
+    return (UINT)wmf.size();
 }
 
 TT_EXPORTS("gdi32", gdi_metafile,
