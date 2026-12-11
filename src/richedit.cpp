@@ -2123,7 +2123,10 @@ LRESULT WINAPI re_proc_impl(HWND h, UINT m, WPARAM wp, LPARAM lp, int version)
     case 0x0201: case 0x0203: case 0x0202: case 0x0200: case 0x0204: case 0x0205: case 0x0206: case 0x020A: {
         if (msg_filter(e, &m, &wp, &lp)) return 0;
         POINT pt = { (short)UI_LOWORD(lp), (short)UI_HIWORD(lp) };
-        if (m != 0x020A && !(m == 0x0200 && e->dragging) && link_notify(e, m, wp, lp, pt)) return 0;
+        if (m != 0x020A && !(m == 0x0200 && e->dragging) && link_notify(e, m, wp, lp, pt)) {
+            if (m == 0x0202 && e->dragging) { e->dragging = false; if (get_capture() == h) release_capture(); }
+            return 0;
+        }
         switch (m) {
         case 0x0201: mouse_down(e, pt, false); return 0;
         case 0x0203: mouse_down(e, pt, true); return 0;
@@ -4392,7 +4395,6 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
             if (prop) *prop = 0;
             return S_FALSE;
         }
-        if (cnt < 0) { if (prop) *prop = 0; return E_INVALIDARG; }
         LONG done = 0;
         for (LONG i = 0; i < cnt && do_undo(ed, false); i++) done++;
         if (prop) *prop = done;
@@ -4401,7 +4403,6 @@ struct TomDocAdapter final : tt_tom::ITextDocument2Old_ {
     HRESULT WINAPI Redo(LONG cnt, LONG *prop) override
     {
         if (!ed) return E_CO_RELEASED;
-        if (cnt < 0) { if (prop) *prop = 0; return E_INVALIDARG; }
         LONG done = 0;
         for (LONG i = 0; i < cnt && do_undo(ed, true); i++) done++;
         if (prop) *prop = done;

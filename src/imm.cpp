@@ -649,13 +649,13 @@ static bool snapshot_cand_info(void *himc, std::vector<uint8_t> *out)
         h = c->ic.hCandInfo;
     }
     if (!h) return false;
-    DWORD sz = tt_ImmGetIMCCSize(h);
-    if (sz < sizeof(CANDIDATEINFO_IMM_) || sz > kMaxCandImcc) return false;
     void *p = tt_ImmLockIMCC(h);
     if (!p) return false;
-    out->assign((const uint8_t *)p, (const uint8_t *)p + sz);
+    DWORD sz = tt_ImmGetIMCCSize(h);
+    bool ok = (sz >= sizeof(CANDIDATEINFO_IMM_) && sz <= kMaxCandImcc);
+    if (ok) out->assign((const uint8_t *)p, (const uint8_t *)p + sz);
     tt_ImmUnlockIMCC(h);
-    return true;
+    return ok;
 }
 
 static bool build_cand_list(const std::vector<uint8_t> &raw, DWORD index, bool want_wide,
