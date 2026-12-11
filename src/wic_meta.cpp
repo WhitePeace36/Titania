@@ -888,7 +888,6 @@ static HRESULT parse_elem(const char16_t *&p, QElem &e)
     return S_OK;
 }
 
-class QueryWriter;
 static tt::IUnknown *make_nested_query_writer(IWICMetadataReader_ *r, const std::u16string &loc);
 
 class QueryReader final : public tt::Com<QueryReader, IWICMetadataQueryReader_> {
@@ -1235,6 +1234,47 @@ public:
         }
         return nullptr;
     }
+    static HRESULT walk_writer_path(IWICMetadataWriter_ *cur, const char16_t *p, const PROPVARIANT *v)
+    {
+        while (*p == '/') {
+            p++;
+            QElem se;
+            HRESULT hr = parse_elem(p, se);
+            if (FAILED(hr)) { wic_pv_clear(&se.id); cur->Release(); return hr; }
+            if (*p && *p != '/') { wic_pv_clear(&se.id); cur->Release(); return WINCODEC_ERR_INVALIDQUERYREQUEST; }
+            if (*p == '/') {
+                GUID cf = {};
+                IWICMetadataWriter_ *child = nullptr;
+                if (!se.is_id && wic_short_name_to_guid((const WCHAR *)se.name.c_str(), se.name.size(), &cf)) {
+                    child = find_child_writer(cur, cf, se.index);
+                    if (v && !child && se.index == 0) {
+                        hr = wic_create_metadata_writer(&cf, nullptr, 0, &child);
+                        if (SUCCEEDED(hr)) {
+                            PROPVARIANT empty_schema = {};
+                            PROPVARIANT id = wic_pv_wstr((const WCHAR *)se.name.c_str());
+                            PROPVARIANT uv = {}; uv.vt = VT_UNKNOWN; uv.punkVal = child;
+                            hr = cur->SetValue(&empty_schema, &id, &uv);
+                            wic_pv_clear(&id);
+                            if (FAILED(hr)) { child->Release(); child = nullptr; }
+                        }
+                    }
+                }
+                wic_pv_clear(&se.id);
+                if (!child) { cur->Release(); return FAILED(hr) ? hr : WINCODEC_ERR_PROPERTYNOTFOUND; }
+                cur->Release();
+                cur = child;
+                continue;
+            }
+            if (!se.is_id) se.id = wic_pv_wstr((const WCHAR *)se.name.c_str());
+            PROPVARIANT empty_schema = {};
+            hr = v ? cur->SetValue(&empty_schema, &se.id, v) : cur->RemoveValue(&empty_schema, &se.id);
+            wic_pv_clear(&se.id);
+            cur->Release();
+            return hr;
+        }
+        cur->Release();
+        return WINCODEC_ERR_INVALIDQUERYREQUEST;
+    }
     HRESULT WINAPI SetMetadataByName(const WCHAR *name, const PROPVARIANT *v) override
     {
         if (!name || !v) return E_INVALIDARG;
@@ -1294,75 +1334,13 @@ public:
                 hr = block_writer->AddWriter(cur);
                 if (FAILED(hr)) { cur->Release(); return hr; }
             }
-            while (*p == '/') {
-                p++;
-                QElem se;
-                hr = parse_elem(p, se);
-                if (FAILED(hr)) { wic_pv_clear(&se.id); cur->Release(); return hr; }
-                if (*p && *p != '/') { wic_pv_clear(&se.id); cur->Release(); return WINCODEC_ERR_INVALIDQUERYREQUEST; }
-                if (*p == '/') {
-                    GUID cf = {};
-                    IWICMetadataWriter_ *child = nullptr;
-                    if (!se.is_id && wic_short_name_to_guid((const WCHAR *)se.name.c_str(), se.name.size(), &cf)) {
-                        child = find_child_writer(cur, cf, se.index);
-                        if (!child && se.index == 0) {
-                            hr = wic_create_metadata_writer(&cf, nullptr, 0, &child);
-                            if (SUCCEEDED(hr)) {
-                                PROPVARIANT empty_schema = {};
-                                PROPVARIANT id = wic_pv_wstr((const WCHAR *)se.name.c_str());
-                                PROPVARIANT uv = {}; uv.vt = VT_UNKNOWN; uv.punkVal = child;
-                                hr = cur->SetValue(&empty_schema, &id, &uv);
-                                wic_pv_clear(&id);
-                                if (FAILED(hr)) { child->Release(); child = nullptr; }
-                            }
-                        }
-                    }
-                    wic_pv_clear(&se.id);
-                    if (!child) { cur->Release(); return FAILED(hr) ? hr : WINCODEC_ERR_PROPERTYNOTFOUND; }
-                    cur->Release();
-                    cur = child;
-                    continue;
-                }
-                if (!se.is_id) se.id = wic_pv_wstr((const WCHAR *)se.name.c_str());
-                PROPVARIANT empty_schema = {};
-                hr = cur->SetValue(&empty_schema, &se.id, v);
-                wic_pv_clear(&se.id);
-                cur->Release();
-                return hr;
-            }
-            cur->Release();
-            return WINCODEC_ERR_INVALIDQUERYREQUEST;
+            return walk_writer_path(cur, p, v);
         }
         if (nested_reader) {
             IWICMetadataWriter_ *cur = nullptr;
             if (nested_reader->QueryInterface(IID_IWICMetadataWriter, (void **)&cur) != S_OK || !cur)
                 return WINCODEC_ERR_UNSUPPORTEDOPERATION;
-            const char16_t *p = (const char16_t *)name;
-            while (*p == '/') {
-                p++;
-                QElem se;
-                HRESULT hr = parse_elem(p, se);
-                if (FAILED(hr)) { wic_pv_clear(&se.id); cur->Release(); return hr; }
-                if (*p && *p != '/') { wic_pv_clear(&se.id); cur->Release(); return WINCODEC_ERR_INVALIDQUERYREQUEST; }
-                if (*p == '/') {
-                    GUID cf = {};
-                    IWICMetadataWriter_ *child = (!se.is_id && wic_short_name_to_guid((const WCHAR *)se.name.c_str(), se.name.size(), &cf))
-                                                 ? find_child_writer(cur, cf, se.index) : nullptr;
-                    wic_pv_clear(&se.id);
-                    cur->Release();
-                    if (!child) return WINCODEC_ERR_PROPERTYNOTFOUND;
-                    cur = child;
-                    continue;
-                }
-                if (!se.is_id) se.id = wic_pv_wstr((const WCHAR *)se.name.c_str());
-                PROPVARIANT empty_schema = {};
-                hr = cur->SetValue(&empty_schema, &se.id, v);
-                wic_pv_clear(&se.id);
-                cur->Release();
-                return hr;
-            }
-            cur->Release();
-            return WINCODEC_ERR_INVALIDQUERYREQUEST;
+            return walk_writer_path(cur, (const char16_t *)name, v);
         }
         PROPVARIANT c;
         HRESULT hr = wic_pv_copy(&c, v);
@@ -1393,31 +1371,7 @@ public:
             IWICMetadataWriter_ *cur = find_root_writer(root_fmt, e.index, &match_idx);
             if (!cur) return WINCODEC_ERR_PROPERTYNOTFOUND;
             if (!*p) { cur->Release(); return block_writer->RemoveWriterByIndex(match_idx); }
-            while (*p == '/') {
-                p++;
-                QElem se;
-                hr = parse_elem(p, se);
-                if (FAILED(hr)) { wic_pv_clear(&se.id); cur->Release(); return hr; }
-                if (*p && *p != '/') { wic_pv_clear(&se.id); cur->Release(); return WINCODEC_ERR_INVALIDQUERYREQUEST; }
-                if (*p == '/') {
-                    GUID cf = {};
-                    IWICMetadataWriter_ *child = (!se.is_id && wic_short_name_to_guid((const WCHAR *)se.name.c_str(), se.name.size(), &cf))
-                                                 ? find_child_writer(cur, cf, se.index) : nullptr;
-                    wic_pv_clear(&se.id);
-                    cur->Release();
-                    if (!child) return WINCODEC_ERR_PROPERTYNOTFOUND;
-                    cur = child;
-                    continue;
-                }
-                if (!se.is_id) se.id = wic_pv_wstr((const WCHAR *)se.name.c_str());
-                PROPVARIANT empty_schema = {};
-                hr = cur->RemoveValue(&empty_schema, &se.id);
-                wic_pv_clear(&se.id);
-                cur->Release();
-                return hr;
-            }
-            cur->Release();
-            return WINCODEC_ERR_INVALIDQUERYREQUEST;
+            return walk_writer_path(cur, p, nullptr);
         }
         if (nested_reader) {
             const char16_t *p = (const char16_t *)name;
@@ -1425,31 +1379,7 @@ public:
             IWICMetadataWriter_ *cur = nullptr;
             if (nested_reader->QueryInterface(IID_IWICMetadataWriter, (void **)&cur) != S_OK || !cur)
                 return WINCODEC_ERR_UNSUPPORTEDOPERATION;
-            while (*p == '/') {
-                p++;
-                QElem se;
-                HRESULT hr = parse_elem(p, se);
-                if (FAILED(hr)) { wic_pv_clear(&se.id); cur->Release(); return hr; }
-                if (*p && *p != '/') { wic_pv_clear(&se.id); cur->Release(); return WINCODEC_ERR_INVALIDQUERYREQUEST; }
-                if (*p == '/') {
-                    GUID cf = {};
-                    IWICMetadataWriter_ *child = (!se.is_id && wic_short_name_to_guid((const WCHAR *)se.name.c_str(), se.name.size(), &cf))
-                                                 ? find_child_writer(cur, cf, se.index) : nullptr;
-                    wic_pv_clear(&se.id);
-                    cur->Release();
-                    if (!child) return WINCODEC_ERR_PROPERTYNOTFOUND;
-                    cur = child;
-                    continue;
-                }
-                if (!se.is_id) se.id = wic_pv_wstr((const WCHAR *)se.name.c_str());
-                PROPVARIANT empty_schema = {};
-                hr = cur->RemoveValue(&empty_schema, &se.id);
-                wic_pv_clear(&se.id);
-                cur->Release();
-                return hr;
-            }
-            cur->Release();
-            return WINCODEC_ERR_INVALIDQUERYREQUEST;
+            return walk_writer_path(cur, p, nullptr);
         }
         for (size_t k = 0; k < items.size(); k++)
             if (!wcsicmp_((const WCHAR *)items[k].first.c_str(), name)) { wic_pv_clear(&items[k].second); items.erase(items.begin() + k); return S_OK; }

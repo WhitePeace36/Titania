@@ -2045,7 +2045,7 @@ HRESULT register_typelib(ITypeLib *tl, const WCHAR *path, const WCHAR *helpdir, 
     snprintf(key, sizeof key, "TypeLib\\%s\\%s", lib, ver);
     ok &= r.set(key, nullptr, doc && *doc ? doc : name);
     snprintf(key, sizeof key, "TypeLib\\%s\\%s\\FLAGS", lib, ver);
-    char fl[16]; snprintf(fl, sizeof fl, "%u", a->wLibFlags);
+    char fl[16]; snprintf(fl, sizeof fl, "%u", (unsigned)(a->wLibFlags & ~0x8u /* LIBFLAG_FHASDISKIMAGE */));
     ok &= r.set(key, fl);
     snprintf(key, sizeof key, "TypeLib\\%s\\%s\\HELPDIR", lib, ver);
     std::basic_string<WCHAR> dir;
