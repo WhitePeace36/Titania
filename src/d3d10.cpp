@@ -16,6 +16,9 @@
 #include "com.h"
 #include <new>
 #include <vector>
+#include <string>
+#include <cstring>
+#include <algorithm>
 
 #ifndef SUCCEEDED
 #define SUCCEEDED(hr) ((HRESULT)(hr) >= 0)
@@ -331,8 +334,1229 @@ static WINAPI HRESULT tt_D3D10CreateStateBlock(tt::IUnknown *dev, D3D10_STATE_BL
     return S_OK;
 }
 
-/* the effects framework: not implemented, and it says so (validates arguments and zeroes *out first) */
+/* ---- Direct3D 10 Effects 10 (FX10) runtime ---- */
 static constexpr HRESULT D3DERR_INVALIDCALL_ = (HRESULT)0x8876086C;
+
+namespace d3d10_fx {
+
+TT_GUID(IID_ID3D10Effect_,     0x51b0ca8b, 0xec0b, 0x4519, 0x87, 0x0d, 0x8e, 0xe1, 0xcb, 0x50, 0x17, 0xc7);
+TT_GUID(IID_ID3D10EffectPool_, 0x9537ab04, 0x3250, 0x412e, 0x82, 0x13, 0xfc, 0xd2, 0xf8, 0x67, 0x79, 0x33);
+
+struct D3D10_BUFFER_DESC_ { UINT ByteWidth, Usage, BindFlags, CPUAccessFlags, MiscFlags; };
+struct D3D10_EFFECT_TYPE_DESC_ {
+    const char *TypeName;
+    UINT Class, Type, Elements, Members, Rows, Columns, PackedSize, UnpackedSize, Stride;
+};
+struct D3D10_EFFECT_VARIABLE_DESC_ {
+    const char *Name, *Semantic;
+    UINT Flags, Annotations, BufferOffset, ExplicitBindPoint;
+};
+struct D3D10_TECHNIQUE_DESC_ { const char *Name; UINT Passes, Annotations; };
+struct D3D10_EFFECT_DESC_ {
+    BOOL IsChildEffect;
+    UINT ConstantBuffers, SharedConstantBuffers, GlobalVariables, SharedGlobalVariables, Techniques;
+};
+struct D3D10_EFFECT_SHADER_DESC_ {
+    const BYTE *pInputSignature;
+    BOOL IsInline;
+    const BYTE *pBytecode;
+    UINT BytecodeLength;
+    const char *SODecl;
+    UINT NumInputSignatureEntries, NumOutputSignatureEntries;
+};
+struct D3D10_PASS_DESC_ {
+    const char *Name;
+    UINT Annotations;
+    BYTE *pIAInputSignature;
+    SIZE_T IAInputSignatureSize;
+    UINT StencilRef, SampleMask;
+    float BlendFactor[4];
+};
+struct ID3D10EffectShaderVariable_;
+struct D3D10_PASS_SHADER_DESC_ { ID3D10EffectShaderVariable_ *pShaderVariable; UINT ShaderIndex; };
+
+struct ID3D10EffectType_ {
+    virtual BOOL WINAPI IsValid() = 0;
+    virtual HRESULT WINAPI GetDesc(D3D10_EFFECT_TYPE_DESC_ *desc) = 0;
+    virtual ID3D10EffectType_ *WINAPI GetMemberTypeByIndex(UINT index) = 0;
+    virtual ID3D10EffectType_ *WINAPI GetMemberTypeByName(const char *name) = 0;
+    virtual ID3D10EffectType_ *WINAPI GetMemberTypeBySemantic(const char *semantic) = 0;
+    virtual const char *WINAPI GetMemberName(UINT index) = 0;
+    virtual const char *WINAPI GetMemberSemantic(UINT index) = 0;
+};
+struct ID3D10EffectConstantBuffer_;
+struct ID3D10EffectScalarVariable_;
+struct ID3D10EffectVectorVariable_;
+struct ID3D10EffectMatrixVariable_;
+struct ID3D10EffectStringVariable_;
+struct ID3D10EffectShaderResourceVariable_;
+struct ID3D10EffectRenderTargetViewVariable_;
+struct ID3D10EffectDepthStencilViewVariable_;
+struct ID3D10EffectBlendVariable_;
+struct ID3D10EffectDepthStencilVariable_;
+struct ID3D10EffectRasterizerVariable_;
+struct ID3D10EffectSamplerVariable_;
+
+struct ID3D10EffectVariable_ {
+    virtual BOOL WINAPI IsValid() = 0;
+    virtual ID3D10EffectType_ *WINAPI GetType() = 0;
+    virtual HRESULT WINAPI GetDesc(D3D10_EFFECT_VARIABLE_DESC_ *desc) = 0;
+    virtual ID3D10EffectVariable_ *WINAPI GetAnnotationByIndex(UINT index) = 0;
+    virtual ID3D10EffectVariable_ *WINAPI GetAnnotationByName(const char *name) = 0;
+    virtual ID3D10EffectVariable_ *WINAPI GetMemberByIndex(UINT index) = 0;
+    virtual ID3D10EffectVariable_ *WINAPI GetMemberByName(const char *name) = 0;
+    virtual ID3D10EffectVariable_ *WINAPI GetMemberBySemantic(const char *semantic) = 0;
+    virtual ID3D10EffectVariable_ *WINAPI GetElement(UINT index) = 0;
+    virtual ID3D10EffectConstantBuffer_ *WINAPI GetParentConstantBuffer() = 0;
+    virtual ID3D10EffectScalarVariable_ *WINAPI AsScalar() = 0;
+    virtual ID3D10EffectVectorVariable_ *WINAPI AsVector() = 0;
+    virtual ID3D10EffectMatrixVariable_ *WINAPI AsMatrix() = 0;
+    virtual ID3D10EffectStringVariable_ *WINAPI AsString() = 0;
+    virtual ID3D10EffectShaderResourceVariable_ *WINAPI AsShaderResource() = 0;
+    virtual ID3D10EffectRenderTargetViewVariable_ *WINAPI AsRenderTargetView() = 0;
+    virtual ID3D10EffectDepthStencilViewVariable_ *WINAPI AsDepthStencilView() = 0;
+    virtual ID3D10EffectConstantBuffer_ *WINAPI AsConstantBuffer() = 0;
+    virtual ID3D10EffectShaderVariable_ *WINAPI AsShader() = 0;
+    virtual ID3D10EffectBlendVariable_ *WINAPI AsBlend() = 0;
+    virtual ID3D10EffectDepthStencilVariable_ *WINAPI AsDepthStencil() = 0;
+    virtual ID3D10EffectRasterizerVariable_ *WINAPI AsRasterizer() = 0;
+    virtual ID3D10EffectSamplerVariable_ *WINAPI AsSampler() = 0;
+    virtual HRESULT WINAPI SetRawValue(void *data, UINT offset, UINT count) = 0;
+    virtual HRESULT WINAPI GetRawValue(void *data, UINT offset, UINT count) = 0;
+};
+struct ID3D10EffectConstantBuffer_ : ID3D10EffectVariable_ {
+    virtual HRESULT WINAPI SetConstantBuffer(void *buf) = 0;
+    virtual HRESULT WINAPI GetConstantBuffer(void **buf) = 0;
+    virtual HRESULT WINAPI SetTextureBuffer(void *srv) = 0;
+    virtual HRESULT WINAPI GetTextureBuffer(void **srv) = 0;
+};
+struct ID3D10EffectScalarVariable_ : ID3D10EffectVariable_ {
+    virtual HRESULT WINAPI SetFloat(float value) = 0;
+    virtual HRESULT WINAPI GetFloat(float *value) = 0;
+    virtual HRESULT WINAPI SetFloatArray(float *data, UINT offset, UINT count) = 0;
+    virtual HRESULT WINAPI GetFloatArray(float *data, UINT offset, UINT count) = 0;
+    virtual HRESULT WINAPI SetInt(int value) = 0;
+    virtual HRESULT WINAPI GetInt(int *value) = 0;
+    virtual HRESULT WINAPI SetIntArray(int *data, UINT offset, UINT count) = 0;
+    virtual HRESULT WINAPI GetIntArray(int *data, UINT offset, UINT count) = 0;
+    virtual HRESULT WINAPI SetBool(BOOL value) = 0;
+    virtual HRESULT WINAPI GetBool(BOOL *value) = 0;
+    virtual HRESULT WINAPI SetBoolArray(BOOL *data, UINT offset, UINT count) = 0;
+    virtual HRESULT WINAPI GetBoolArray(BOOL *data, UINT offset, UINT count) = 0;
+};
+struct ID3D10EffectVectorVariable_ : ID3D10EffectVariable_ {
+    virtual HRESULT WINAPI SetBoolVector(BOOL *data) = 0;
+    virtual HRESULT WINAPI SetIntVector(int *data) = 0;
+    virtual HRESULT WINAPI SetFloatVector(float *data) = 0;
+    virtual HRESULT WINAPI GetBoolVector(BOOL *data) = 0;
+    virtual HRESULT WINAPI GetIntVector(int *data) = 0;
+    virtual HRESULT WINAPI GetFloatVector(float *data) = 0;
+    virtual HRESULT WINAPI SetBoolVectorArray(BOOL *data, UINT offset, UINT count) = 0;
+    virtual HRESULT WINAPI SetIntVectorArray(int *data, UINT offset, UINT count) = 0;
+    virtual HRESULT WINAPI SetFloatVectorArray(float *data, UINT offset, UINT count) = 0;
+    virtual HRESULT WINAPI GetBoolVectorArray(BOOL *data, UINT offset, UINT count) = 0;
+    virtual HRESULT WINAPI GetIntVectorArray(int *data, UINT offset, UINT count) = 0;
+    virtual HRESULT WINAPI GetFloatVectorArray(float *data, UINT offset, UINT count) = 0;
+};
+struct ID3D10EffectMatrixVariable_ : ID3D10EffectVariable_ {
+    virtual HRESULT WINAPI SetMatrix(float *data) = 0;
+    virtual HRESULT WINAPI GetMatrix(float *data) = 0;
+    virtual HRESULT WINAPI SetMatrixArray(float *data, UINT offset, UINT count) = 0;
+    virtual HRESULT WINAPI GetMatrixArray(float *data, UINT offset, UINT count) = 0;
+    virtual HRESULT WINAPI SetMatrixTranspose(float *data) = 0;
+    virtual HRESULT WINAPI GetMatrixTranspose(float *data) = 0;
+    virtual HRESULT WINAPI SetMatrixTransposeArray(float *data, UINT offset, UINT count) = 0;
+    virtual HRESULT WINAPI GetMatrixTransposeArray(float *data, UINT offset, UINT count) = 0;
+};
+struct ID3D10EffectStringVariable_ : ID3D10EffectVariable_ {
+    virtual HRESULT WINAPI GetString(const char **str) = 0;
+    virtual HRESULT WINAPI GetStringArray(const char **strs, UINT offset, UINT count) = 0;
+};
+struct ID3D10EffectShaderResourceVariable_ : ID3D10EffectVariable_ {
+    virtual HRESULT WINAPI SetResource(void *res) = 0;
+    virtual HRESULT WINAPI GetResource(void **res) = 0;
+    virtual HRESULT WINAPI SetResourceArray(void **res, UINT offset, UINT count) = 0;
+    virtual HRESULT WINAPI GetResourceArray(void **res, UINT offset, UINT count) = 0;
+};
+struct ID3D10EffectRenderTargetViewVariable_ : ID3D10EffectVariable_ {
+    virtual HRESULT WINAPI SetRenderTarget(void *rtv) = 0;
+    virtual HRESULT WINAPI GetRenderTarget(void **rtv) = 0;
+    virtual HRESULT WINAPI SetRenderTargetArray(void **rtv, UINT offset, UINT count) = 0;
+    virtual HRESULT WINAPI GetRenderTargetArray(void **rtv, UINT offset, UINT count) = 0;
+};
+struct ID3D10EffectDepthStencilViewVariable_ : ID3D10EffectVariable_ {
+    virtual HRESULT WINAPI SetDepthStencil(void *dsv) = 0;
+    virtual HRESULT WINAPI GetDepthStencil(void **dsv) = 0;
+    virtual HRESULT WINAPI SetDepthStencilArray(void **dsv, UINT offset, UINT count) = 0;
+    virtual HRESULT WINAPI GetDepthStencilArray(void **dsv, UINT offset, UINT count) = 0;
+};
+struct ID3D10EffectShaderVariable_ : ID3D10EffectVariable_ {
+    virtual HRESULT WINAPI GetShaderDesc(UINT index, D3D10_EFFECT_SHADER_DESC_ *desc) = 0;
+    virtual HRESULT WINAPI GetVertexShader(UINT index, void **vs) = 0;
+    virtual HRESULT WINAPI GetGeometryShader(UINT index, void **gs) = 0;
+    virtual HRESULT WINAPI GetPixelShader(UINT index, void **ps) = 0;
+    virtual HRESULT WINAPI GetInputSignatureElementDesc(UINT sidx, UINT eidx, void *desc) = 0;
+    virtual HRESULT WINAPI GetOutputSignatureElementDesc(UINT sidx, UINT eidx, void *desc) = 0;
+};
+struct ID3D10EffectBlendVariable_ : ID3D10EffectVariable_ {
+    virtual HRESULT WINAPI GetBlendState(UINT index, void **state) = 0;
+    virtual HRESULT WINAPI GetBackingStore(UINT index, void *desc) = 0;
+};
+struct ID3D10EffectDepthStencilVariable_ : ID3D10EffectVariable_ {
+    virtual HRESULT WINAPI GetDepthStencilState(UINT index, void **state) = 0;
+    virtual HRESULT WINAPI GetBackingStore(UINT index, void *desc) = 0;
+};
+struct ID3D10EffectRasterizerVariable_ : ID3D10EffectVariable_ {
+    virtual HRESULT WINAPI GetRasterizerState(UINT index, void **state) = 0;
+    virtual HRESULT WINAPI GetBackingStore(UINT index, void *desc) = 0;
+};
+struct ID3D10EffectSamplerVariable_ : ID3D10EffectVariable_ {
+    virtual HRESULT WINAPI GetSampler(UINT index, void **sampler) = 0;
+    virtual HRESULT WINAPI GetBackingStore(UINT index, void *desc) = 0;
+};
+struct ID3D10EffectPass_ {
+    virtual BOOL WINAPI IsValid() = 0;
+    virtual HRESULT WINAPI GetDesc(D3D10_PASS_DESC_ *desc) = 0;
+    virtual HRESULT WINAPI GetVertexShaderDesc(D3D10_PASS_SHADER_DESC_ *desc) = 0;
+    virtual HRESULT WINAPI GetGeometryShaderDesc(D3D10_PASS_SHADER_DESC_ *desc) = 0;
+    virtual HRESULT WINAPI GetPixelShaderDesc(D3D10_PASS_SHADER_DESC_ *desc) = 0;
+    virtual ID3D10EffectVariable_ *WINAPI GetAnnotationByIndex(UINT index) = 0;
+    virtual ID3D10EffectVariable_ *WINAPI GetAnnotationByName(const char *name) = 0;
+    virtual HRESULT WINAPI Apply(UINT flags) = 0;
+    virtual HRESULT WINAPI ComputeStateBlockMask(void *mask) = 0;
+};
+struct ID3D10EffectTechnique_ {
+    virtual BOOL WINAPI IsValid() = 0;
+    virtual HRESULT WINAPI GetDesc(D3D10_TECHNIQUE_DESC_ *desc) = 0;
+    virtual ID3D10EffectVariable_ *WINAPI GetAnnotationByIndex(UINT index) = 0;
+    virtual ID3D10EffectVariable_ *WINAPI GetAnnotationByName(const char *name) = 0;
+    virtual ID3D10EffectPass_ *WINAPI GetPassByIndex(UINT index) = 0;
+    virtual ID3D10EffectPass_ *WINAPI GetPassByName(const char *name) = 0;
+    virtual HRESULT WINAPI ComputeStateBlockMask(void *mask) = 0;
+};
+struct ID3D10Effect_ : tt::IUnknown {
+    virtual BOOL WINAPI IsValid() = 0;
+    virtual BOOL WINAPI IsPool() = 0;
+    virtual HRESULT WINAPI GetDevice(void **device) = 0;
+    virtual HRESULT WINAPI GetDesc(D3D10_EFFECT_DESC_ *desc) = 0;
+    virtual ID3D10EffectConstantBuffer_ *WINAPI GetConstantBufferByIndex(UINT index) = 0;
+    virtual ID3D10EffectConstantBuffer_ *WINAPI GetConstantBufferByName(const char *name) = 0;
+    virtual ID3D10EffectVariable_ *WINAPI GetVariableByIndex(UINT index) = 0;
+    virtual ID3D10EffectVariable_ *WINAPI GetVariableByName(const char *name) = 0;
+    virtual ID3D10EffectVariable_ *WINAPI GetVariableBySemantic(const char *semantic) = 0;
+    virtual ID3D10EffectTechnique_ *WINAPI GetTechniqueByIndex(UINT index) = 0;
+    virtual ID3D10EffectTechnique_ *WINAPI GetTechniqueByName(const char *name) = 0;
+    virtual HRESULT WINAPI Optimize() = 0;
+    virtual BOOL WINAPI IsOptimized() = 0;
+};
+struct ID3D10EffectPool_ : tt::IUnknown {
+    virtual ID3D10Effect_ *WINAPI AsEffect() = 0;
+};
+
+struct EffectTypeImpl;
+struct EffectVarImpl;
+struct EffectPassImpl;
+struct EffectTechniqueImpl;
+struct EffectImpl;
+
+static EffectTypeImpl *invalid_type();
+static EffectVarImpl *invalid_var();
+static EffectPassImpl *invalid_pass();
+static EffectTechniqueImpl *invalid_technique();
+
+struct TypeMember {
+    std::string name, semantic;
+    UINT offset = 0;
+    EffectTypeImpl *type = nullptr;
+};
+
+struct EffectTypeImpl final : ID3D10EffectType_ {
+    bool valid = false;
+    std::string type_name;
+    UINT cls = 0, ty = 0, elements = 0, rows = 0, cols = 0;
+    UINT packed_size = 0, unpacked_size = 0, stride = 0;
+    std::vector<TypeMember> members;
+
+    BOOL WINAPI IsValid() override { return valid ? TRUE : FALSE; }
+    HRESULT WINAPI GetDesc(D3D10_EFFECT_TYPE_DESC_ *d) override
+    {
+        if (!valid) return E_FAIL;
+        if (!d || !tt_mem_writable(d, sizeof(*d))) return E_INVALIDARG;
+        d->TypeName = type_name.c_str();
+        d->Class = cls;
+        d->Type = ty;
+        d->Elements = elements;
+        d->Members = (UINT)members.size();
+        d->Rows = rows;
+        d->Columns = cols;
+        d->PackedSize = packed_size;
+        d->UnpackedSize = unpacked_size;
+        d->Stride = stride;
+        return S_OK;
+    }
+    ID3D10EffectType_ *WINAPI GetMemberTypeByIndex(UINT i) override
+    {
+        if (!valid || i >= members.size() || !members[i].type) return invalid_type();
+        return members[i].type;
+    }
+    ID3D10EffectType_ *WINAPI GetMemberTypeByName(const char *n) override
+    {
+        if (!valid || !n) return invalid_type();
+        for (auto &m : members) if (m.name == n && m.type) return m.type;
+        return invalid_type();
+    }
+    ID3D10EffectType_ *WINAPI GetMemberTypeBySemantic(const char *s) override
+    {
+        if (!valid || !s) return invalid_type();
+        for (auto &m : members) if (!m.semantic.empty() && strcasecmp(m.semantic.c_str(), s) == 0 && m.type) return m.type;
+        return invalid_type();
+    }
+    const char *WINAPI GetMemberName(UINT i) override { return (valid && i < members.size()) ? members[i].name.c_str() : nullptr; }
+    const char *WINAPI GetMemberSemantic(UINT i) override
+    {
+        return (valid && i < members.size() && !members[i].semantic.empty()) ? members[i].semantic.c_str() : nullptr;
+    }
+};
+
+template <class Base>
+struct VarMixin : Base {
+    EffectVarImpl *v;
+    bool ok;
+    VarMixin(EffectVarImpl *p, bool valid_cast) : v(p), ok(valid_cast) {}
+    BOOL WINAPI IsValid() override;
+    ID3D10EffectType_ *WINAPI GetType() override;
+    HRESULT WINAPI GetDesc(D3D10_EFFECT_VARIABLE_DESC_ *d) override;
+    ID3D10EffectVariable_ *WINAPI GetAnnotationByIndex(UINT i) override;
+    ID3D10EffectVariable_ *WINAPI GetAnnotationByName(const char *n) override;
+    ID3D10EffectVariable_ *WINAPI GetMemberByIndex(UINT i) override;
+    ID3D10EffectVariable_ *WINAPI GetMemberByName(const char *n) override;
+    ID3D10EffectVariable_ *WINAPI GetMemberBySemantic(const char *s) override;
+    ID3D10EffectVariable_ *WINAPI GetElement(UINT i) override;
+    ID3D10EffectConstantBuffer_ *WINAPI GetParentConstantBuffer() override;
+    ID3D10EffectScalarVariable_ *WINAPI AsScalar() override;
+    ID3D10EffectVectorVariable_ *WINAPI AsVector() override;
+    ID3D10EffectMatrixVariable_ *WINAPI AsMatrix() override;
+    ID3D10EffectStringVariable_ *WINAPI AsString() override;
+    ID3D10EffectShaderResourceVariable_ *WINAPI AsShaderResource() override;
+    ID3D10EffectRenderTargetViewVariable_ *WINAPI AsRenderTargetView() override;
+    ID3D10EffectDepthStencilViewVariable_ *WINAPI AsDepthStencilView() override;
+    ID3D10EffectConstantBuffer_ *WINAPI AsConstantBuffer() override;
+    ID3D10EffectShaderVariable_ *WINAPI AsShader() override;
+    ID3D10EffectBlendVariable_ *WINAPI AsBlend() override;
+    ID3D10EffectDepthStencilVariable_ *WINAPI AsDepthStencil() override;
+    ID3D10EffectRasterizerVariable_ *WINAPI AsRasterizer() override;
+    ID3D10EffectSamplerVariable_ *WINAPI AsSampler() override;
+    HRESULT WINAPI SetRawValue(void *data, UINT offset, UINT count) override;
+    HRESULT WINAPI GetRawValue(void *data, UINT offset, UINT count) override;
+};
+
+struct CbView final : VarMixin<ID3D10EffectConstantBuffer_> {
+    CbView(EffectVarImpl *p, bool c) : VarMixin(p, c) {}
+    HRESULT WINAPI SetConstantBuffer(void *buf) override;
+    HRESULT WINAPI GetConstantBuffer(void **buf) override;
+    HRESULT WINAPI SetTextureBuffer(void *srv) override;
+    HRESULT WINAPI GetTextureBuffer(void **srv) override;
+};
+struct ScalarView final : VarMixin<ID3D10EffectScalarVariable_> {
+    ScalarView(EffectVarImpl *p, bool c) : VarMixin(p, c) {}
+    HRESULT WINAPI SetFloat(float value) override;
+    HRESULT WINAPI GetFloat(float *value) override;
+    HRESULT WINAPI SetFloatArray(float *data, UINT offset, UINT count) override;
+    HRESULT WINAPI GetFloatArray(float *data, UINT offset, UINT count) override;
+    HRESULT WINAPI SetInt(int value) override;
+    HRESULT WINAPI GetInt(int *value) override;
+    HRESULT WINAPI SetIntArray(int *data, UINT offset, UINT count) override;
+    HRESULT WINAPI GetIntArray(int *data, UINT offset, UINT count) override;
+    HRESULT WINAPI SetBool(BOOL value) override;
+    HRESULT WINAPI GetBool(BOOL *value) override;
+    HRESULT WINAPI SetBoolArray(BOOL *data, UINT offset, UINT count) override;
+    HRESULT WINAPI GetBoolArray(BOOL *data, UINT offset, UINT count) override;
+};
+struct VectorView final : VarMixin<ID3D10EffectVectorVariable_> {
+    VectorView(EffectVarImpl *p, bool c) : VarMixin(p, c) {}
+    HRESULT WINAPI SetBoolVector(BOOL *data) override;
+    HRESULT WINAPI SetIntVector(int *data) override;
+    HRESULT WINAPI SetFloatVector(float *data) override;
+    HRESULT WINAPI GetBoolVector(BOOL *data) override;
+    HRESULT WINAPI GetIntVector(int *data) override;
+    HRESULT WINAPI GetFloatVector(float *data) override;
+    HRESULT WINAPI SetBoolVectorArray(BOOL *data, UINT offset, UINT count) override;
+    HRESULT WINAPI SetIntVectorArray(int *data, UINT offset, UINT count) override;
+    HRESULT WINAPI SetFloatVectorArray(float *data, UINT offset, UINT count) override;
+    HRESULT WINAPI GetBoolVectorArray(BOOL *data, UINT offset, UINT count) override;
+    HRESULT WINAPI GetIntVectorArray(int *data, UINT offset, UINT count) override;
+    HRESULT WINAPI GetFloatVectorArray(float *data, UINT offset, UINT count) override;
+};
+struct MatrixView final : VarMixin<ID3D10EffectMatrixVariable_> {
+    MatrixView(EffectVarImpl *p, bool c) : VarMixin(p, c) {}
+    HRESULT WINAPI SetMatrix(float *data) override;
+    HRESULT WINAPI GetMatrix(float *data) override;
+    HRESULT WINAPI SetMatrixArray(float *data, UINT offset, UINT count) override;
+    HRESULT WINAPI GetMatrixArray(float *data, UINT offset, UINT count) override;
+    HRESULT WINAPI SetMatrixTranspose(float *data) override;
+    HRESULT WINAPI GetMatrixTranspose(float *data) override;
+    HRESULT WINAPI SetMatrixTransposeArray(float *data, UINT offset, UINT count) override;
+    HRESULT WINAPI GetMatrixTransposeArray(float *data, UINT offset, UINT count) override;
+};
+struct StringView final : VarMixin<ID3D10EffectStringVariable_> {
+    StringView(EffectVarImpl *p, bool c) : VarMixin(p, c) {}
+    HRESULT WINAPI GetString(const char **str) override;
+    HRESULT WINAPI GetStringArray(const char **strs, UINT offset, UINT count) override;
+};
+struct SrvView final : VarMixin<ID3D10EffectShaderResourceVariable_> {
+    SrvView(EffectVarImpl *p, bool c) : VarMixin(p, c) {}
+    HRESULT WINAPI SetResource(void *res) override;
+    HRESULT WINAPI GetResource(void **res) override;
+    HRESULT WINAPI SetResourceArray(void **res, UINT offset, UINT count) override;
+    HRESULT WINAPI GetResourceArray(void **res, UINT offset, UINT count) override;
+};
+struct RtvView final : VarMixin<ID3D10EffectRenderTargetViewVariable_> {
+    RtvView(EffectVarImpl *p, bool c) : VarMixin(p, c) {}
+    HRESULT WINAPI SetRenderTarget(void *rtv) override;
+    HRESULT WINAPI GetRenderTarget(void **rtv) override;
+    HRESULT WINAPI SetRenderTargetArray(void **rtv, UINT offset, UINT count) override;
+    HRESULT WINAPI GetRenderTargetArray(void **rtv, UINT offset, UINT count) override;
+};
+struct DsvView final : VarMixin<ID3D10EffectDepthStencilViewVariable_> {
+    DsvView(EffectVarImpl *p, bool c) : VarMixin(p, c) {}
+    HRESULT WINAPI SetDepthStencil(void *dsv) override;
+    HRESULT WINAPI GetDepthStencil(void **dsv) override;
+    HRESULT WINAPI SetDepthStencilArray(void **dsv, UINT offset, UINT count) override;
+    HRESULT WINAPI GetDepthStencilArray(void **dsv, UINT offset, UINT count) override;
+};
+struct ShaderView final : VarMixin<ID3D10EffectShaderVariable_> {
+    ShaderView(EffectVarImpl *p, bool c) : VarMixin(p, c) {}
+    HRESULT WINAPI GetShaderDesc(UINT index, D3D10_EFFECT_SHADER_DESC_ *desc) override;
+    HRESULT WINAPI GetVertexShader(UINT index, void **vs) override;
+    HRESULT WINAPI GetGeometryShader(UINT index, void **gs) override;
+    HRESULT WINAPI GetPixelShader(UINT index, void **ps) override;
+    HRESULT WINAPI GetInputSignatureElementDesc(UINT, UINT, void *) override { return ok ? E_NOTIMPL : E_FAIL; }
+    HRESULT WINAPI GetOutputSignatureElementDesc(UINT, UINT, void *) override { return ok ? E_NOTIMPL : E_FAIL; }
+};
+struct BlendView final : VarMixin<ID3D10EffectBlendVariable_> {
+    BlendView(EffectVarImpl *p, bool c) : VarMixin(p, c) {}
+    HRESULT WINAPI GetBlendState(UINT, void **s) override { if (s && tt_mem_writable(s, sizeof(*s))) *s = nullptr; return ok ? E_NOTIMPL : E_FAIL; }
+    HRESULT WINAPI GetBackingStore(UINT, void *) override { return ok ? E_NOTIMPL : E_FAIL; }
+};
+struct DsView final : VarMixin<ID3D10EffectDepthStencilVariable_> {
+    DsView(EffectVarImpl *p, bool c) : VarMixin(p, c) {}
+    HRESULT WINAPI GetDepthStencilState(UINT, void **s) override { if (s && tt_mem_writable(s, sizeof(*s))) *s = nullptr; return ok ? E_NOTIMPL : E_FAIL; }
+    HRESULT WINAPI GetBackingStore(UINT, void *) override { return ok ? E_NOTIMPL : E_FAIL; }
+};
+struct RsView final : VarMixin<ID3D10EffectRasterizerVariable_> {
+    RsView(EffectVarImpl *p, bool c) : VarMixin(p, c) {}
+    HRESULT WINAPI GetRasterizerState(UINT, void **s) override { if (s && tt_mem_writable(s, sizeof(*s))) *s = nullptr; return ok ? E_NOTIMPL : E_FAIL; }
+    HRESULT WINAPI GetBackingStore(UINT, void *) override { return ok ? E_NOTIMPL : E_FAIL; }
+};
+struct SamplerView final : VarMixin<ID3D10EffectSamplerVariable_> {
+    SamplerView(EffectVarImpl *p, bool c) : VarMixin(p, c) {}
+    HRESULT WINAPI GetSampler(UINT, void **s) override { if (s && tt_mem_writable(s, sizeof(*s))) *s = nullptr; return ok ? E_NOTIMPL : E_FAIL; }
+    HRESULT WINAPI GetBackingStore(UINT, void *) override { return ok ? E_NOTIMPL : E_FAIL; }
+};
+
+struct EffectVarImpl final : ID3D10EffectVariable_ {
+    bool valid = false;
+    bool is_cb = false, is_tbuffer = false;
+    EffectImpl *owner = nullptr;
+    EffectVarImpl *parent_cb = nullptr;
+    EffectTypeImpl *type = nullptr;
+    std::string name, semantic;
+    UINT flags = 0, buf_offset = 0, bind_point = 0xffffffffu;
+    std::vector<BYTE> data;        /* backing store for cbuffer or standalone annotation */
+    std::vector<std::string> strings;
+    std::vector<std::vector<BYTE>> shader_blobs;
+    std::vector<void *> resources; /* AddRef'd COM objects (SRV/RTV/DSV) */
+    void *d3d_buf = nullptr;       /* AddRef'd ID3D10Buffer for cbuffer */
+    void *d3d_tbuf = nullptr;      /* AddRef'd ID3D10ShaderResourceView for tbuffer */
+    std::vector<EffectVarImpl *> annotations, members, elements;
+
+    CbView cb_v;
+    ScalarView scalar_v;
+    VectorView vector_v;
+    MatrixView matrix_v;
+    StringView string_v;
+    SrvView srv_v;
+    RtvView rtv_v;
+    DsvView dsv_v;
+    ShaderView shader_v;
+    BlendView blend_v;
+    DsView ds_v;
+    RsView rs_v;
+    SamplerView samp_v;
+
+    explicit EffectVarImpl(bool view_ok = true)
+        : cb_v(this, view_ok), scalar_v(this, view_ok), vector_v(this, view_ok), matrix_v(this, view_ok),
+          string_v(this, view_ok), srv_v(this, view_ok), rtv_v(this, view_ok), dsv_v(this, view_ok),
+          shader_v(this, view_ok), blend_v(this, view_ok), ds_v(this, view_ok), rs_v(this, view_ok),
+          samp_v(this, view_ok) {}
+
+    ~EffectVarImpl()
+    {
+        if (d3d_buf) ((tt::IUnknown *)d3d_buf)->Release();
+        if (d3d_tbuf) ((tt::IUnknown *)d3d_tbuf)->Release();
+        for (void *r : resources) if (r) ((tt::IUnknown *)r)->Release();
+    }
+    BYTE *storage(size_t *avail)
+    {
+        if (parent_cb) {
+            if (buf_offset >= parent_cb->data.size()) { *avail = 0; return nullptr; }
+            *avail = parent_cb->data.size() - buf_offset;
+            return parent_cb->data.data() + buf_offset;
+        }
+        *avail = data.size();
+        return data.empty() ? nullptr : data.data();
+    }
+    BOOL WINAPI IsValid() override { return valid ? TRUE : FALSE; }
+    ID3D10EffectType_ *WINAPI GetType() override { return (valid && type) ? type : invalid_type(); }
+    HRESULT WINAPI GetDesc(D3D10_EFFECT_VARIABLE_DESC_ *d) override
+    {
+        if (!valid) return E_FAIL;
+        if (!d || !tt_mem_writable(d, sizeof(*d))) return E_INVALIDARG;
+        d->Name = name.c_str();
+        d->Semantic = semantic.empty() ? nullptr : semantic.c_str();
+        d->Flags = flags;
+        d->Annotations = (UINT)annotations.size();
+        d->BufferOffset = buf_offset;
+        d->ExplicitBindPoint = bind_point;
+        return S_OK;
+    }
+    ID3D10EffectVariable_ *WINAPI GetAnnotationByIndex(UINT i) override { return (valid && i < annotations.size()) ? annotations[i] : invalid_var(); }
+    ID3D10EffectVariable_ *WINAPI GetAnnotationByName(const char *n) override
+    {
+        if (!valid || !n) return invalid_var();
+        for (auto *a : annotations) if (a->name == n) return a;
+        return invalid_var();
+    }
+    ID3D10EffectVariable_ *WINAPI GetMemberByIndex(UINT i) override { return (valid && i < members.size()) ? members[i] : invalid_var(); }
+    ID3D10EffectVariable_ *WINAPI GetMemberByName(const char *n) override
+    {
+        if (!valid || !n) return invalid_var();
+        for (auto *m : members) if (m->name == n) return m;
+        return invalid_var();
+    }
+    ID3D10EffectVariable_ *WINAPI GetMemberBySemantic(const char *s) override
+    {
+        if (!valid || !s) return invalid_var();
+        for (auto *m : members) if (!m->semantic.empty() && strcasecmp(m->semantic.c_str(), s) == 0) return m;
+        return invalid_var();
+    }
+    ID3D10EffectVariable_ *WINAPI GetElement(UINT i) override { return (valid && i < elements.size()) ? elements[i] : invalid_var(); }
+    ID3D10EffectConstantBuffer_ *WINAPI GetParentConstantBuffer() override
+    {
+        return (valid && parent_cb) ? &parent_cb->cb_v : &invalid_var()->cb_v;
+    }
+    ID3D10EffectScalarVariable_ *WINAPI AsScalar() override { return (valid && type && type->cls == 0) ? &scalar_v : &invalid_var()->scalar_v; }
+    ID3D10EffectVectorVariable_ *WINAPI AsVector() override { return (valid && type && type->cls == 1) ? &vector_v : &invalid_var()->vector_v; }
+    ID3D10EffectMatrixVariable_ *WINAPI AsMatrix() override { return (valid && type && (type->cls == 2 || type->cls == 3)) ? &matrix_v : &invalid_var()->matrix_v; }
+    ID3D10EffectStringVariable_ *WINAPI AsString() override { return (valid && type && type->ty == 4) ? &string_v : &invalid_var()->string_v; }
+    ID3D10EffectShaderResourceVariable_ *WINAPI AsShaderResource() override
+    {
+        bool ok = valid && type && (type->ty == 5 || type->ty == 6 || type->ty == 7 || type->ty == 8 || type->ty == 9 ||
+                                    type->ty == 25 || type->ty == 28 || type->ty == 29 || type->ty == 32 || type->ty == 33 || type->ty == 34);
+        return ok ? &srv_v : &invalid_var()->srv_v;
+    }
+    ID3D10EffectRenderTargetViewVariable_ *WINAPI AsRenderTargetView() override { return (valid && type && type->ty == 30) ? &rtv_v : &invalid_var()->rtv_v; }
+    ID3D10EffectDepthStencilViewVariable_ *WINAPI AsDepthStencilView() override { return (valid && type && type->ty == 31) ? &dsv_v : &invalid_var()->dsv_v; }
+    ID3D10EffectConstantBuffer_ *WINAPI AsConstantBuffer() override { return (valid && is_cb) ? &cb_v : &invalid_var()->cb_v; }
+    ID3D10EffectShaderVariable_ *WINAPI AsShader() override { return (valid && type && (type->ty == 15 || type->ty == 16 || type->ty == 21)) ? &shader_v : &invalid_var()->shader_v; }
+    ID3D10EffectBlendVariable_ *WINAPI AsBlend() override { return (valid && type && type->ty == 24) ? &blend_v : &invalid_var()->blend_v; }
+    ID3D10EffectDepthStencilVariable_ *WINAPI AsDepthStencil() override { return (valid && type && type->ty == 23) ? &ds_v : &invalid_var()->ds_v; }
+    ID3D10EffectRasterizerVariable_ *WINAPI AsRasterizer() override { return (valid && type && type->ty == 22) ? &rs_v : &invalid_var()->rs_v; }
+    ID3D10EffectSamplerVariable_ *WINAPI AsSampler() override { return (valid && type && type->ty == 10) ? &samp_v : &invalid_var()->samp_v; }
+    HRESULT WINAPI SetRawValue(void *src, UINT offset, UINT count) override
+    {
+        if (!valid) return E_FAIL;
+        if (!src || (count && !tt_mem_readable(src, count))) return E_INVALIDARG;
+        size_t avail = 0;
+        BYTE *dst = storage(&avail);
+        if (!dst || offset > avail || count > avail - offset) return E_INVALIDARG;
+        if (count) memcpy(dst + offset, src, count);
+        return S_OK;
+    }
+    HRESULT WINAPI GetRawValue(void *dst, UINT offset, UINT count) override
+    {
+        if (!valid) return E_FAIL;
+        if (!dst || (count && !tt_mem_writable(dst, count))) return E_INVALIDARG;
+        size_t avail = 0;
+        BYTE *src = storage(&avail);
+        if (!src || offset > avail || count > avail - offset) return E_INVALIDARG;
+        if (count) memcpy(dst, src + offset, count);
+        return S_OK;
+    }
+};
+
+template <class B> BOOL WINAPI VarMixin<B>::IsValid() { return (ok && v->valid) ? TRUE : FALSE; }
+template <class B> ID3D10EffectType_ *WINAPI VarMixin<B>::GetType() { return ok ? v->GetType() : invalid_type(); }
+template <class B> HRESULT WINAPI VarMixin<B>::GetDesc(D3D10_EFFECT_VARIABLE_DESC_ *d) { return ok ? v->GetDesc(d) : E_FAIL; }
+template <class B> ID3D10EffectVariable_ *WINAPI VarMixin<B>::GetAnnotationByIndex(UINT i) { return ok ? v->GetAnnotationByIndex(i) : invalid_var(); }
+template <class B> ID3D10EffectVariable_ *WINAPI VarMixin<B>::GetAnnotationByName(const char *n) { return ok ? v->GetAnnotationByName(n) : invalid_var(); }
+template <class B> ID3D10EffectVariable_ *WINAPI VarMixin<B>::GetMemberByIndex(UINT i) { return ok ? v->GetMemberByIndex(i) : invalid_var(); }
+template <class B> ID3D10EffectVariable_ *WINAPI VarMixin<B>::GetMemberByName(const char *n) { return ok ? v->GetMemberByName(n) : invalid_var(); }
+template <class B> ID3D10EffectVariable_ *WINAPI VarMixin<B>::GetMemberBySemantic(const char *s) { return ok ? v->GetMemberBySemantic(s) : invalid_var(); }
+template <class B> ID3D10EffectVariable_ *WINAPI VarMixin<B>::GetElement(UINT i) { return ok ? v->GetElement(i) : invalid_var(); }
+template <class B> ID3D10EffectConstantBuffer_ *WINAPI VarMixin<B>::GetParentConstantBuffer() { return ok ? v->GetParentConstantBuffer() : &invalid_var()->cb_v; }
+template <class B> ID3D10EffectScalarVariable_ *WINAPI VarMixin<B>::AsScalar() { return ok ? v->AsScalar() : &invalid_var()->scalar_v; }
+template <class B> ID3D10EffectVectorVariable_ *WINAPI VarMixin<B>::AsVector() { return ok ? v->AsVector() : &invalid_var()->vector_v; }
+template <class B> ID3D10EffectMatrixVariable_ *WINAPI VarMixin<B>::AsMatrix() { return ok ? v->AsMatrix() : &invalid_var()->matrix_v; }
+template <class B> ID3D10EffectStringVariable_ *WINAPI VarMixin<B>::AsString() { return ok ? v->AsString() : &invalid_var()->string_v; }
+template <class B> ID3D10EffectShaderResourceVariable_ *WINAPI VarMixin<B>::AsShaderResource() { return ok ? v->AsShaderResource() : &invalid_var()->srv_v; }
+template <class B> ID3D10EffectRenderTargetViewVariable_ *WINAPI VarMixin<B>::AsRenderTargetView() { return ok ? v->AsRenderTargetView() : &invalid_var()->rtv_v; }
+template <class B> ID3D10EffectDepthStencilViewVariable_ *WINAPI VarMixin<B>::AsDepthStencilView() { return ok ? v->AsDepthStencilView() : &invalid_var()->dsv_v; }
+template <class B> ID3D10EffectConstantBuffer_ *WINAPI VarMixin<B>::AsConstantBuffer() { return ok ? v->AsConstantBuffer() : &invalid_var()->cb_v; }
+template <class B> ID3D10EffectShaderVariable_ *WINAPI VarMixin<B>::AsShader() { return ok ? v->AsShader() : &invalid_var()->shader_v; }
+template <class B> ID3D10EffectBlendVariable_ *WINAPI VarMixin<B>::AsBlend() { return ok ? v->AsBlend() : &invalid_var()->blend_v; }
+template <class B> ID3D10EffectDepthStencilVariable_ *WINAPI VarMixin<B>::AsDepthStencil() { return ok ? v->AsDepthStencil() : &invalid_var()->ds_v; }
+template <class B> ID3D10EffectRasterizerVariable_ *WINAPI VarMixin<B>::AsRasterizer() { return ok ? v->AsRasterizer() : &invalid_var()->rs_v; }
+template <class B> ID3D10EffectSamplerVariable_ *WINAPI VarMixin<B>::AsSampler() { return ok ? v->AsSampler() : &invalid_var()->samp_v; }
+template <class B> HRESULT WINAPI VarMixin<B>::SetRawValue(void *data, UINT offset, UINT count) { return ok ? v->SetRawValue(data, offset, count) : E_FAIL; }
+template <class B> HRESULT WINAPI VarMixin<B>::GetRawValue(void *data, UINT offset, UINT count) { return ok ? v->GetRawValue(data, offset, count) : E_FAIL; }
+
+struct EffectPassImpl final : ID3D10EffectPass_ {
+    bool valid = false;
+    std::string name;
+    std::vector<EffectVarImpl *> annotations;
+    BOOL WINAPI IsValid() override { return valid ? TRUE : FALSE; }
+    HRESULT WINAPI GetDesc(D3D10_PASS_DESC_ *d) override
+    {
+        if (!valid) return E_FAIL;
+        if (!d || !tt_mem_writable(d, sizeof(*d))) return E_INVALIDARG;
+        memset(d, 0, sizeof(*d));
+        d->Name = name.c_str();
+        d->Annotations = (UINT)annotations.size();
+        d->SampleMask = 0xffffffffu;
+        return S_OK;
+    }
+    HRESULT WINAPI GetVertexShaderDesc(D3D10_PASS_SHADER_DESC_ *d) override
+    {
+        if (!valid) return E_FAIL;
+        if (!d || !tt_mem_writable(d, sizeof(*d))) return E_INVALIDARG;
+        d->pShaderVariable = &invalid_var()->shader_v;
+        d->ShaderIndex = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI GetGeometryShaderDesc(D3D10_PASS_SHADER_DESC_ *d) override { return GetVertexShaderDesc(d); }
+    HRESULT WINAPI GetPixelShaderDesc(D3D10_PASS_SHADER_DESC_ *d) override { return GetVertexShaderDesc(d); }
+    ID3D10EffectVariable_ *WINAPI GetAnnotationByIndex(UINT i) override { return (valid && i < annotations.size()) ? annotations[i] : invalid_var(); }
+    ID3D10EffectVariable_ *WINAPI GetAnnotationByName(const char *n) override
+    {
+        if (!valid || !n) return invalid_var();
+        for (auto *a : annotations) if (a->name == n) return a;
+        return invalid_var();
+    }
+    HRESULT WINAPI Apply(UINT) override { return valid ? S_OK : E_FAIL; }
+    HRESULT WINAPI ComputeStateBlockMask(void *m) override { if (!valid) return E_FAIL; if (m && tt_mem_writable(m, sizeof(D3D10_STATE_BLOCK_MASK_))) memset(m, 0, sizeof(D3D10_STATE_BLOCK_MASK_)); return S_OK; }
+};
+
+struct EffectTechniqueImpl final : ID3D10EffectTechnique_ {
+    bool valid = false;
+    std::string name;
+    std::vector<EffectVarImpl *> annotations;
+    std::vector<EffectPassImpl *> passes;
+    BOOL WINAPI IsValid() override { return valid ? TRUE : FALSE; }
+    HRESULT WINAPI GetDesc(D3D10_TECHNIQUE_DESC_ *d) override
+    {
+        if (!valid) return E_FAIL;
+        if (!d || !tt_mem_writable(d, sizeof(*d))) return E_INVALIDARG;
+        d->Name = name.c_str();
+        d->Passes = (UINT)passes.size();
+        d->Annotations = (UINT)annotations.size();
+        return S_OK;
+    }
+    ID3D10EffectVariable_ *WINAPI GetAnnotationByIndex(UINT i) override { return (valid && i < annotations.size()) ? annotations[i] : invalid_var(); }
+    ID3D10EffectVariable_ *WINAPI GetAnnotationByName(const char *n) override
+    {
+        if (!valid || !n) return invalid_var();
+        for (auto *a : annotations) if (a->name == n) return a;
+        return invalid_var();
+    }
+    ID3D10EffectPass_ *WINAPI GetPassByIndex(UINT i) override { return (valid && i < passes.size()) ? passes[i] : invalid_pass(); }
+    ID3D10EffectPass_ *WINAPI GetPassByName(const char *n) override
+    {
+        if (!valid || !n) return invalid_pass();
+        for (auto *p : passes) if (p->name == n) return p;
+        return invalid_pass();
+    }
+    HRESULT WINAPI ComputeStateBlockMask(void *m) override { if (!valid) return E_FAIL; if (m && tt_mem_writable(m, sizeof(D3D10_STATE_BLOCK_MASK_))) memset(m, 0, sizeof(D3D10_STATE_BLOCK_MASK_)); return S_OK; }
+};
+
+static EffectTypeImpl *invalid_type() { static EffectTypeImpl s; return &s; }
+static EffectVarImpl *invalid_var()
+{
+    static EffectVarImpl s(false);
+    return &s;
+}
+static EffectPassImpl *invalid_pass() { static EffectPassImpl s; return &s; }
+static EffectTechniqueImpl *invalid_technique() { static EffectTechniqueImpl s; return &s; }
+
+struct EffectPoolImpl;
+struct EffectImpl final : tt::Com<EffectImpl, ID3D10Effect_> {
+    tt::IUnknown *dev = nullptr;
+    bool is_pool = false, is_child = false, optimized = false;
+    UINT shared_cbs = 0, shared_vars = 0;
+    std::vector<EffectTypeImpl *> all_types;
+    std::vector<EffectVarImpl *> all_vars;
+    std::vector<EffectPassImpl *> all_passes;
+    std::vector<EffectTechniqueImpl *> all_techs;
+    std::vector<EffectVarImpl *> cbuffers, globals;
+
+    explicit EffectImpl(void *d, bool pool) : dev((tt::IUnknown *)d), is_pool(pool)
+    {
+        if (dev) dev->AddRef();
+    }
+    ~EffectImpl()
+    {
+        for (auto *t : all_techs) delete t;
+        for (auto *p : all_passes) delete p;
+        for (auto *v : all_vars) delete v;
+        for (auto *ty : all_types) delete ty;
+        if (dev) dev->Release();
+    }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID3D10Effect_ }); }
+    BOOL WINAPI IsValid() override { return TRUE; }
+    BOOL WINAPI IsPool() override { return is_pool ? TRUE : FALSE; }
+    HRESULT WINAPI GetDevice(void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        *out = dev;
+        if (dev) dev->AddRef();
+        return S_OK;
+    }
+    HRESULT WINAPI GetDesc(D3D10_EFFECT_DESC_ *d) override
+    {
+        if (!d || !tt_mem_writable(d, sizeof(*d))) return E_INVALIDARG;
+        d->IsChildEffect = is_child ? TRUE : FALSE;
+        d->ConstantBuffers = (UINT)cbuffers.size();
+        d->SharedConstantBuffers = shared_cbs;
+        d->GlobalVariables = (UINT)globals.size();
+        d->SharedGlobalVariables = shared_vars;
+        d->Techniques = (UINT)all_techs.size();
+        return S_OK;
+    }
+    ID3D10EffectConstantBuffer_ *WINAPI GetConstantBufferByIndex(UINT i) override { return i < cbuffers.size() ? &cbuffers[i]->cb_v : &invalid_var()->cb_v; }
+    ID3D10EffectConstantBuffer_ *WINAPI GetConstantBufferByName(const char *n) override
+    {
+        if (!n) return &invalid_var()->cb_v;
+        for (auto *c : cbuffers) if (c->name == n) return &c->cb_v;
+        return &invalid_var()->cb_v;
+    }
+    ID3D10EffectVariable_ *WINAPI GetVariableByIndex(UINT i) override { return i < globals.size() ? globals[i] : invalid_var(); }
+    ID3D10EffectVariable_ *WINAPI GetVariableByName(const char *n) override
+    {
+        if (!n) return invalid_var();
+        for (auto *g : globals) if (g->name == n) return g;
+        return invalid_var();
+    }
+    ID3D10EffectVariable_ *WINAPI GetVariableBySemantic(const char *s) override
+    {
+        if (!s) return invalid_var();
+        for (auto *g : globals) if (!g->semantic.empty() && strcasecmp(g->semantic.c_str(), s) == 0) return g;
+        return invalid_var();
+    }
+    ID3D10EffectTechnique_ *WINAPI GetTechniqueByIndex(UINT i) override { return i < all_techs.size() ? all_techs[i] : invalid_technique(); }
+    ID3D10EffectTechnique_ *WINAPI GetTechniqueByName(const char *n) override
+    {
+        if (!n) return invalid_technique();
+        for (auto *t : all_techs) if (t->name == n) return t;
+        return invalid_technique();
+    }
+    HRESULT WINAPI Optimize() override { optimized = true; return S_OK; }
+    BOOL WINAPI IsOptimized() override { return optimized ? TRUE : FALSE; }
+};
+
+struct EffectPoolImpl final : tt::Com<EffectPoolImpl, ID3D10EffectPool_> {
+    EffectImpl *fx = nullptr;
+    explicit EffectPoolImpl(EffectImpl *e) : fx(e) {}
+    ~EffectPoolImpl() { if (fx) fx->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_ID3D10EffectPool_ }); }
+    ID3D10Effect_ *WINAPI AsEffect() override { return fx; }
+};
+
+/* ---- View method implementations ---- */
+HRESULT WINAPI CbView::SetConstantBuffer(void *buf)
+{
+    if (!ok || !v->valid || v->is_tbuffer) return D3DERR_INVALIDCALL_;
+    if (buf) ((tt::IUnknown *)buf)->AddRef();
+    if (v->d3d_buf) ((tt::IUnknown *)v->d3d_buf)->Release();
+    v->d3d_buf = buf;
+    return S_OK;
+}
+HRESULT WINAPI CbView::GetConstantBuffer(void **buf)
+{
+    if (!ok || !v->valid) return E_FAIL;
+    if (!buf || !tt_mem_writable(buf, sizeof(*buf))) return E_INVALIDARG;
+    *buf = nullptr;
+    if (v->is_tbuffer) return D3DERR_INVALIDCALL_;
+    if (!v->d3d_buf && v->owner && v->owner->dev && v->type) {
+        if (v->type->unpacked_size > 0x4000000u) return E_OUTOFMEMORY;
+        D3D10_BUFFER_DESC_ bd{};
+        bd.ByteWidth = std::max<UINT>(16u, (v->type->unpacked_size + 15u) & ~15u);
+        bd.Usage = 0; /* D3D10_USAGE_DEFAULT */
+        bd.BindFlags = 4; /* D3D10_BIND_CONSTANT_BUFFER */
+        void **vt = *(void ***)v->owner->dev;
+        typedef HRESULT (WINAPI *cbuf_t)(void *, const D3D10_BUFFER_DESC_ *, const void *, void **);
+        auto pCreate = (cbuf_t)vt[71];
+        void *nb = nullptr;
+        HRESULT hr = pCreate(v->owner->dev, &bd, nullptr, &nb);
+        if (hr < 0 || !nb) return hr < 0 ? hr : E_FAIL;
+        v->d3d_buf = nb;
+    }
+    if (!v->d3d_buf) return E_FAIL;
+    ((tt::IUnknown *)v->d3d_buf)->AddRef();
+    *buf = v->d3d_buf;
+    return S_OK;
+}
+HRESULT WINAPI CbView::SetTextureBuffer(void *srv)
+{
+    if (!ok || !v->valid || !v->is_tbuffer) return D3DERR_INVALIDCALL_;
+    if (srv) ((tt::IUnknown *)srv)->AddRef();
+    if (v->d3d_tbuf) ((tt::IUnknown *)v->d3d_tbuf)->Release();
+    v->d3d_tbuf = srv;
+    return S_OK;
+}
+HRESULT WINAPI CbView::GetTextureBuffer(void **srv)
+{
+    if (!ok || !v->valid) return E_FAIL;
+    if (!srv || !tt_mem_writable(srv, sizeof(*srv))) return E_INVALIDARG;
+    *srv = nullptr;
+    if (!v->is_tbuffer) return D3DERR_INVALIDCALL_;
+    if (!v->d3d_tbuf) return E_FAIL;
+    ((tt::IUnknown *)v->d3d_tbuf)->AddRef();
+    *srv = v->d3d_tbuf;
+    return S_OK;
+}
+HRESULT WINAPI ScalarView::SetFloat(float val) { return ok ? v->SetRawValue(&val, 0, 4) : E_FAIL; }
+HRESULT WINAPI ScalarView::GetFloat(float *val) { return ok ? v->GetRawValue(val, 0, 4) : E_FAIL; }
+HRESULT WINAPI ScalarView::SetFloatArray(float *d, UINT off, UINT n) { return (ok && off <= 0x10000000u && n <= 0x10000000u) ? v->SetRawValue(d, off * 4, n * 4) : E_FAIL; }
+HRESULT WINAPI ScalarView::GetFloatArray(float *d, UINT off, UINT n) { return (ok && off <= 0x10000000u && n <= 0x10000000u) ? v->GetRawValue(d, off * 4, n * 4) : E_FAIL; }
+HRESULT WINAPI ScalarView::SetInt(int val) { return ok ? v->SetRawValue(&val, 0, 4) : E_FAIL; }
+HRESULT WINAPI ScalarView::GetInt(int *val) { return ok ? v->GetRawValue(val, 0, 4) : E_FAIL; }
+HRESULT WINAPI ScalarView::SetIntArray(int *d, UINT off, UINT n) { return (ok && off <= 0x10000000u && n <= 0x10000000u) ? v->SetRawValue(d, off * 4, n * 4) : E_FAIL; }
+HRESULT WINAPI ScalarView::GetIntArray(int *d, UINT off, UINT n) { return (ok && off <= 0x10000000u && n <= 0x10000000u) ? v->GetRawValue(d, off * 4, n * 4) : E_FAIL; }
+HRESULT WINAPI ScalarView::SetBool(BOOL val) { BOOL b = val ? 1 : 0; return ok ? v->SetRawValue(&b, 0, 4) : E_FAIL; }
+HRESULT WINAPI ScalarView::GetBool(BOOL *val) { return ok ? v->GetRawValue(val, 0, 4) : E_FAIL; }
+HRESULT WINAPI ScalarView::SetBoolArray(BOOL *d, UINT off, UINT n) { return (ok && off <= 0x10000000u && n <= 0x10000000u) ? v->SetRawValue(d, off * 4, n * 4) : E_FAIL; }
+HRESULT WINAPI ScalarView::GetBoolArray(BOOL *d, UINT off, UINT n) { return (ok && off <= 0x10000000u && n <= 0x10000000u) ? v->GetRawValue(d, off * 4, n * 4) : E_FAIL; }
+
+HRESULT WINAPI VectorView::SetBoolVector(BOOL *d) { return (ok && v->type) ? v->SetRawValue(d, 0, v->type->cols * 4) : E_FAIL; }
+HRESULT WINAPI VectorView::SetIntVector(int *d) { return (ok && v->type) ? v->SetRawValue(d, 0, v->type->cols * 4) : E_FAIL; }
+HRESULT WINAPI VectorView::SetFloatVector(float *d) { return (ok && v->type) ? v->SetRawValue(d, 0, v->type->cols * 4) : E_FAIL; }
+HRESULT WINAPI VectorView::GetBoolVector(BOOL *d) { return (ok && v->type) ? v->GetRawValue(d, 0, v->type->cols * 4) : E_FAIL; }
+HRESULT WINAPI VectorView::GetIntVector(int *d) { return (ok && v->type) ? v->GetRawValue(d, 0, v->type->cols * 4) : E_FAIL; }
+HRESULT WINAPI VectorView::GetFloatVector(float *d) { return (ok && v->type) ? v->GetRawValue(d, 0, v->type->cols * 4) : E_FAIL; }
+HRESULT WINAPI VectorView::SetBoolVectorArray(BOOL *d, UINT off, UINT n) { return (ok && off <= 0x04000000u && n <= 0x04000000u) ? v->SetRawValue(d, off * 16, n * 16) : E_FAIL; }
+HRESULT WINAPI VectorView::SetIntVectorArray(int *d, UINT off, UINT n) { return (ok && off <= 0x04000000u && n <= 0x04000000u) ? v->SetRawValue(d, off * 16, n * 16) : E_FAIL; }
+HRESULT WINAPI VectorView::SetFloatVectorArray(float *d, UINT off, UINT n) { return (ok && off <= 0x04000000u && n <= 0x04000000u) ? v->SetRawValue(d, off * 16, n * 16) : E_FAIL; }
+HRESULT WINAPI VectorView::GetBoolVectorArray(BOOL *d, UINT off, UINT n) { return (ok && off <= 0x04000000u && n <= 0x04000000u) ? v->GetRawValue(d, off * 16, n * 16) : E_FAIL; }
+HRESULT WINAPI VectorView::GetIntVectorArray(int *d, UINT off, UINT n) { return (ok && off <= 0x04000000u && n <= 0x04000000u) ? v->GetRawValue(d, off * 16, n * 16) : E_FAIL; }
+HRESULT WINAPI VectorView::GetFloatVectorArray(float *d, UINT off, UINT n) { return (ok && off <= 0x04000000u && n <= 0x04000000u) ? v->GetRawValue(d, off * 16, n * 16) : E_FAIL; }
+
+HRESULT WINAPI MatrixView::SetMatrix(float *d) { return (ok && v->type) ? v->SetRawValue(d, 0, v->type->rows * v->type->cols * 4) : E_FAIL; }
+HRESULT WINAPI MatrixView::GetMatrix(float *d) { return (ok && v->type) ? v->GetRawValue(d, 0, v->type->rows * v->type->cols * 4) : E_FAIL; }
+HRESULT WINAPI MatrixView::SetMatrixArray(float *d, UINT off, UINT n) { return (ok && off <= 0x01000000u && n <= 0x01000000u) ? v->SetRawValue(d, off * 64, n * 64) : E_FAIL; }
+HRESULT WINAPI MatrixView::GetMatrixArray(float *d, UINT off, UINT n) { return (ok && off <= 0x01000000u && n <= 0x01000000u) ? v->GetRawValue(d, off * 64, n * 64) : E_FAIL; }
+HRESULT WINAPI MatrixView::SetMatrixTranspose(float *d) { return SetMatrix(d); }
+HRESULT WINAPI MatrixView::GetMatrixTranspose(float *d) { return GetMatrix(d); }
+HRESULT WINAPI MatrixView::SetMatrixTransposeArray(float *d, UINT off, UINT n) { return SetMatrixArray(d, off, n); }
+HRESULT WINAPI MatrixView::GetMatrixTransposeArray(float *d, UINT off, UINT n) { return GetMatrixArray(d, off, n); }
+
+HRESULT WINAPI StringView::GetString(const char **str)
+{
+    if (!ok || !v->valid) return E_FAIL;
+    if (!str || !tt_mem_writable(str, sizeof(*str))) return E_INVALIDARG;
+    *str = v->strings.empty() ? "" : v->strings[0].c_str();
+    return S_OK;
+}
+HRESULT WINAPI StringView::GetStringArray(const char **strs, UINT off, UINT n)
+{
+    if (!ok || !v->valid) return E_FAIL;
+    if (!strs || (n && (n > SIZE_MAX / sizeof(*strs) || !tt_mem_writable(strs, (size_t)n * sizeof(*strs))))) return E_INVALIDARG;
+    if (off > v->strings.size() || n > v->strings.size() - off) return E_INVALIDARG;
+    for (UINT i = 0; i < n; i++) strs[i] = v->strings[off + i].c_str();
+    return S_OK;
+}
+static HRESULT set_res_arr(EffectVarImpl *v, void **in, UINT off, UINT n)
+{
+    if (n && (!in || n > SIZE_MAX / sizeof(*in) || !tt_mem_readable(in, (size_t)n * sizeof(*in)))) return E_INVALIDARG;
+    if (v->resources.empty()) v->resources.resize(std::min<UINT>(std::max<UINT>(1u, v->type ? v->type->elements : 1u), 4096u), nullptr);
+    if (off > v->resources.size() || n > v->resources.size() - off) return E_INVALIDARG;
+    for (UINT i = 0; i < n; i++) {
+        if (in[i]) ((tt::IUnknown *)in[i])->AddRef();
+        if (v->resources[off + i]) ((tt::IUnknown *)v->resources[off + i])->Release();
+        v->resources[off + i] = in[i];
+    }
+    return S_OK;
+}
+static HRESULT get_res_arr(EffectVarImpl *v, void **out, UINT off, UINT n)
+{
+    if (n && (!out || n > SIZE_MAX / sizeof(*out) || !tt_mem_writable(out, (size_t)n * sizeof(*out)))) return E_INVALIDARG;
+    if (v->resources.empty()) v->resources.resize(std::min<UINT>(std::max<UINT>(1u, v->type ? v->type->elements : 1u), 4096u), nullptr);
+    if (off > v->resources.size() || n > v->resources.size() - off) return E_INVALIDARG;
+    for (UINT i = 0; i < n; i++) {
+        out[i] = v->resources[off + i];
+        if (out[i]) ((tt::IUnknown *)out[i])->AddRef();
+    }
+    return S_OK;
+}
+HRESULT WINAPI SrvView::SetResource(void *r) { return ok ? set_res_arr(v, &r, 0, 1) : E_FAIL; }
+HRESULT WINAPI SrvView::GetResource(void **r) { return ok ? get_res_arr(v, r, 0, 1) : E_FAIL; }
+HRESULT WINAPI SrvView::SetResourceArray(void **r, UINT o, UINT n) { return ok ? set_res_arr(v, r, o, n) : E_FAIL; }
+HRESULT WINAPI SrvView::GetResourceArray(void **r, UINT o, UINT n) { return ok ? get_res_arr(v, r, o, n) : E_FAIL; }
+HRESULT WINAPI RtvView::SetRenderTarget(void *r) { return ok ? set_res_arr(v, &r, 0, 1) : E_FAIL; }
+HRESULT WINAPI RtvView::GetRenderTarget(void **r) { return ok ? get_res_arr(v, r, 0, 1) : E_FAIL; }
+HRESULT WINAPI RtvView::SetRenderTargetArray(void **r, UINT o, UINT n) { return ok ? set_res_arr(v, r, o, n) : E_FAIL; }
+HRESULT WINAPI RtvView::GetRenderTargetArray(void **r, UINT o, UINT n) { return ok ? get_res_arr(v, r, o, n) : E_FAIL; }
+HRESULT WINAPI DsvView::SetDepthStencil(void *r) { return ok ? set_res_arr(v, &r, 0, 1) : E_FAIL; }
+HRESULT WINAPI DsvView::GetDepthStencil(void **r) { return ok ? get_res_arr(v, r, 0, 1) : E_FAIL; }
+HRESULT WINAPI DsvView::SetDepthStencilArray(void **r, UINT o, UINT n) { return ok ? set_res_arr(v, r, o, n) : E_FAIL; }
+HRESULT WINAPI DsvView::GetDepthStencilArray(void **r, UINT o, UINT n) { return ok ? get_res_arr(v, r, o, n) : E_FAIL; }
+
+HRESULT WINAPI ShaderView::GetShaderDesc(UINT idx, D3D10_EFFECT_SHADER_DESC_ *d)
+{
+    if (!ok || !v->valid) return E_FAIL;
+    if (!d || !tt_mem_writable(d, sizeof(*d))) return E_INVALIDARG;
+    memset(d, 0, sizeof(*d));
+    if (idx >= v->shader_blobs.size()) return E_INVALIDARG;
+    if (!v->shader_blobs[idx].empty()) {
+        d->pBytecode = v->shader_blobs[idx].data();
+        d->BytecodeLength = (UINT)v->shader_blobs[idx].size();
+    }
+    return S_OK;
+}
+HRESULT WINAPI ShaderView::GetVertexShader(UINT, void **s) { if (s && tt_mem_writable(s, sizeof(*s))) *s = nullptr; return ok ? E_NOTIMPL : E_FAIL; }
+HRESULT WINAPI ShaderView::GetGeometryShader(UINT, void **s) { if (s && tt_mem_writable(s, sizeof(*s))) *s = nullptr; return ok ? E_NOTIMPL : E_FAIL; }
+HRESULT WINAPI ShaderView::GetPixelShader(UINT, void **s) { if (s && tt_mem_writable(s, sizeof(*s))) *s = nullptr; return ok ? E_NOTIMPL : E_FAIL; }
+
+/* ---- FX10 binary parser ---- */
+struct FxReader {
+    const BYTE *base, *unstruct, *cur, *end;
+    size_t unstruct_len;
+    bool rd32(UINT &v)
+    {
+        if ((size_t)(end - cur) < 4) return false;
+        memcpy(&v, cur, 4);
+        cur += 4;
+        return true;
+    }
+    bool rd32_u(UINT off, UINT &v) const
+    {
+        if (off > unstruct_len || unstruct_len - off < 4) return false;
+        memcpy(&v, unstruct + off, 4);
+        return true;
+    }
+    std::string str_u(UINT off) const
+    {
+        if (!off || off >= unstruct_len) return {};
+        const char *p = (const char *)(unstruct + off);
+        size_t max_l = unstruct_len - off;
+        size_t l = 0;
+        while (l < max_l && p[l]) l++;
+        return std::string(p, l);
+    }
+};
+
+static UINT map_fx10_obj_type(UINT ot)
+{
+    switch (ot) {
+    case 1: return 4;   /* STRING */
+    case 2: return 24;  /* BLEND */
+    case 3: return 23;  /* DEPTHSTENCIL */
+    case 4: return 22;  /* RASTERIZER */
+    case 5: return 15;  /* PIXELSHADER */
+    case 6: return 16;  /* VERTEXSHADER */
+    case 7: case 8: return 21; /* GEOMETRYSHADER */
+    case 9: return 5;   /* TEXTURE */
+    case 10: return 6;  /* TEXTURE1D */
+    case 11: return 28; /* TEXTURE1DARRAY */
+    case 12: return 7;  /* TEXTURE2D */
+    case 13: return 29; /* TEXTURE2DARRAY */
+    case 14: return 32; /* TEXTURE2DMS */
+    case 15: return 33; /* TEXTURE2DMSARRAY */
+    case 16: return 8;  /* TEXTURE3D */
+    case 17: return 9;  /* TEXTURECUBE */
+    case 18: return 26; /* CBUFFER */
+    case 19: return 27; /* TBUFFER */
+    case 20: return 10; /* SAMPLER */
+    case 21: return 30; /* RTV */
+    case 22: return 31; /* DSV */
+    case 23: return 34; /* TEXTURECUBEARRAY */
+    case 24: return 25; /* BUFFER */
+    default: return 0;
+    }
+}
+
+static EffectTypeImpl *parse_type(const FxReader &r, EffectImpl *fx, UINT off, int depth = 0)
+{
+    if (depth > 16 || off > r.unstruct_len || r.unstruct_len - off < 28) return nullptr;
+    UINT name_off = 0, base_ty = 0, elems = 0, total_sz = 0, stride = 0, packed_sz = 0;
+    if (!r.rd32_u(off + 0, name_off) || !r.rd32_u(off + 4, base_ty) || !r.rd32_u(off + 8, elems) ||
+        !r.rd32_u(off + 12, total_sz) || !r.rd32_u(off + 16, stride) || !r.rd32_u(off + 20, packed_sz))
+        return nullptr;
+    auto *ty = new (std::nothrow) EffectTypeImpl();
+    if (!ty) return nullptr;
+    fx->all_types.push_back(ty);
+    ty->valid = true;
+    ty->type_name = r.str_u(name_off);
+    ty->elements = elems;
+    ty->unpacked_size = total_sz;
+    ty->stride = stride;
+    ty->packed_size = packed_sz;
+    if (base_ty == 1) { /* numeric */
+        UINT np = 0;
+        if (!r.rd32_u(off + 24, np)) return nullptr;
+        UINT nt = np & 7u, nc = (np >> 3) & 7u;
+        ty->rows = (np >> 8) & 7u;
+        ty->cols = (np >> 11) & 7u;
+        ty->cls = nc == 1 ? 0u : nc == 2 ? 1u : nc == 3 ? 2u : nc == 4 ? 3u : 0u;
+        ty->ty = nt == 1 ? 3u : nt == 2 ? 2u : nt == 3 ? 19u : nt == 4 ? 1u : 0u;
+    } else if (base_ty == 2) { /* object */
+        UINT ot = 0;
+        if (!r.rd32_u(off + 24, ot)) return nullptr;
+        ty->cls = 4; /* D3D10_SVC_OBJECT */
+        ty->ty = map_fx10_obj_type(ot);
+    } else if (base_ty == 3) { /* struct */
+        UINT nmem = 0;
+        if (!r.rd32_u(off + 24, nmem) || nmem > 4096u || r.unstruct_len - off < 28u + (size_t)nmem * 16u) return nullptr;
+        ty->cls = 5; /* D3D10_SVC_STRUCT */
+        ty->ty = 0;
+        UINT moff = off + 28;
+        for (UINT i = 0; i < nmem; i++, moff += 16) {
+            UINT mno = 0, mso = 0, mbo = 0, mto = 0;
+            if (!r.rd32_u(moff, mno) || !r.rd32_u(moff + 4, mso) || !r.rd32_u(moff + 8, mbo) || !r.rd32_u(moff + 12, mto))
+                return nullptr;
+            TypeMember tm;
+            tm.name = r.str_u(mno);
+            tm.semantic = r.str_u(mso);
+            tm.offset = mbo;
+            tm.type = parse_type(r, fx, mto, depth + 1);
+            ty->members.push_back(std::move(tm));
+        }
+    }
+    return ty;
+}
+
+static bool parse_annotations(FxReader &r, EffectImpl *fx, UINT count, std::vector<EffectVarImpl *> &out)
+{
+    if (count > 4096u) return false;
+    for (UINT i = 0; i < count; i++) {
+        UINT no = 0, to = 0;
+        if (!r.rd32(no) || !r.rd32(to)) return false;
+        EffectTypeImpl *ty = parse_type(r, fx, to);
+        if (!ty) return false;
+        auto *av = new (std::nothrow) EffectVarImpl();
+        if (!av) return false;
+        fx->all_vars.push_back(av);
+        av->valid = true; av->owner = fx; av->type = ty; av->flags = 2 /* D3D10_EFFECT_VARIABLE_ANNOTATION */;
+        av->name = r.str_u(no);
+        if (ty->cls == 4 && ty->ty == 4) { /* string */
+            UINT cnt = std::max<UINT>(1u, ty->elements);
+            if (cnt > 4096u) return false;
+            for (UINT k = 0; k < cnt; k++) {
+                UINT so = 0;
+                if (!r.rd32(so)) return false;
+                av->strings.push_back(r.str_u(so));
+            }
+        } else {
+            UINT vo = 0;
+            if (!r.rd32(vo)) return false;
+            if (ty->unpacked_size && ty->unpacked_size <= 0x100000u && vo <= r.unstruct_len && ty->unpacked_size <= r.unstruct_len - vo) {
+                av->data.assign(r.unstruct + vo, r.unstruct + vo + ty->unpacked_size);
+            }
+        }
+        out.push_back(av);
+    }
+    return true;
+}
+
+static void populate_var_children(EffectImpl *fx, EffectVarImpl *v, int depth = 0)
+{
+    if (depth > 8 || !v || !v->type) return;
+    if (v->type->elements > 0 && v->type->elements <= 256u) {
+        auto *elem_ty = new (std::nothrow) EffectTypeImpl(*v->type);
+        if (elem_ty) {
+            fx->all_types.push_back(elem_ty);
+            elem_ty->elements = 0;
+            if (v->type->stride) elem_ty->unpacked_size = v->type->stride;
+            for (UINT i = 0; i < v->type->elements; i++) {
+                auto *ev = new (std::nothrow) EffectVarImpl();
+                if (!ev) break;
+                fx->all_vars.push_back(ev);
+                ev->valid = true; ev->owner = fx; ev->parent_cb = v->parent_cb; ev->type = elem_ty;
+                ev->name = v->name; ev->semantic = v->semantic;
+                uint64_t eo = (uint64_t)v->buf_offset + (uint64_t)i * v->type->stride;
+                ev->buf_offset = eo <= 0xffffffffu ? (UINT)eo : 0xffffffffu;
+                v->elements.push_back(ev);
+                populate_var_children(fx, ev, depth + 1);
+            }
+        }
+    } else if (v->type->cls == 5) { /* struct */
+        for (const auto &tm : v->type->members) {
+            auto *mv = new (std::nothrow) EffectVarImpl();
+            if (!mv) break;
+            fx->all_vars.push_back(mv);
+            mv->valid = true; mv->owner = fx; mv->parent_cb = v->parent_cb; mv->type = tm.type;
+            mv->name = tm.name; mv->semantic = tm.semantic;
+            mv->buf_offset = v->buf_offset + tm.offset;
+            v->members.push_back(mv);
+            populate_var_children(fx, mv, depth + 1);
+        }
+    }
+}
+
+static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool, EffectImpl **out_fx)
+{
+    *out_fx = nullptr;
+    if (len < 36 || memcmp(data, "DXBC", 4) != 0) return E_FAIL;
+    UINT nchunks = 0;
+    memcpy(&nchunks, data + 28, 4);
+    if (nchunks > 64u || 32u + (SIZE_T)nchunks * 4u > len) return E_FAIL;
+    const BYTE *fx_chunk = nullptr;
+    UINT fx_size = 0;
+    for (UINT i = 0; i < nchunks; i++) {
+        UINT off = 0;
+        memcpy(&off, data + 32 + i * 4, 4);
+        if (off > len || len - off < 8) continue;
+        UINT csz = 0;
+        memcpy(&csz, data + off + 4, 4);
+        if (csz > len - off - 8) continue;
+        if (memcmp(data + off, "FX10", 4) == 0) {
+            fx_chunk = data + off + 8;
+            fx_size = csz;
+            break;
+        }
+    }
+    if (!fx_chunk || fx_size < 76) return E_FAIL;
+    UINT hdr[19];
+    memcpy(hdr, fx_chunk, sizeof hdr);
+    UINT hdr_size = (hdr[0] == 0xfeff1011u) ? 96u : (hdr[0] == 0xfeff1001u ? 76u : 0u);
+    if (!hdr_size || fx_size < hdr_size) return E_FAIL;
+    UINT buf_count = hdr[1], obj_count = hdr[3], tech_count = hdr[7], unstruct_sz = hdr[8];
+    if (unstruct_sz > fx_size - hdr_size || buf_count > 4096u || obj_count > 4096u || tech_count > 4096u) return E_FAIL;
+
+    FxReader r{ fx_chunk, fx_chunk + hdr_size, fx_chunk + hdr_size + unstruct_sz, fx_chunk + fx_size, unstruct_sz };
+    auto *fx = new (std::nothrow) EffectImpl(dev, is_pool);
+    if (!fx) return E_OUTOFMEMORY;
+
+    /* 1. Constant buffers */
+    for (UINT i = 0; i < buf_count; i++) {
+        UINT name_off = 0, cb_sz = 0, cb_flags = 0, var_cnt = 0, bind_pt = 0, ann_cnt = 0;
+        if (!r.rd32(name_off) || !r.rd32(cb_sz) || !r.rd32(cb_flags) || !r.rd32(var_cnt) || !r.rd32(bind_pt) || !r.rd32(ann_cnt)) {
+            fx->Release(); return E_FAIL;
+        }
+        if (var_cnt > 4096u || cb_sz > 0x4000000u) { fx->Release(); return E_FAIL; }
+        auto *cb = new (std::nothrow) EffectVarImpl();
+        auto *cb_ty = new (std::nothrow) EffectTypeImpl();
+        if (!cb || !cb_ty) { delete cb; delete cb_ty; fx->Release(); return E_OUTOFMEMORY; }
+        fx->all_vars.push_back(cb);
+        fx->all_types.push_back(cb_ty);
+        cb->valid = true; cb->is_cb = true; cb->is_tbuffer = (cb_flags & 1u) != 0;
+        cb->owner = fx; cb->type = cb_ty;
+        cb->name = r.str_u(name_off);
+        cb->bind_point = bind_pt;
+        cb->flags = (bind_pt != 0xffffffffu ? 4u /* EXPLICIT_BIND_POINT */ : 0u);
+        cb->data.assign(std::max<UINT>(16u, (cb_sz + 15u) & ~15u), 0);
+        cb_ty->valid = true;
+        cb_ty->type_name = cb->is_tbuffer ? "tbuffer" : "cbuffer";
+        cb_ty->cls = 4; /* D3D10_SVC_OBJECT */
+        cb_ty->ty = cb->is_tbuffer ? 27u : 26u;
+        cb_ty->unpacked_size = cb_sz;
+        cb_ty->stride = cb_sz;
+        if (!parse_annotations(r, fx, ann_cnt, cb->annotations)) { fx->Release(); return E_FAIL; }
+        UINT packed_sum = 0;
+        for (UINT v = 0; v < var_cnt; v++) {
+            UINT vno = 0, vto = 0, vso = 0, vbo = 0, vdo = 0, vfl = 0, vac = 0;
+            if (!r.rd32(vno) || !r.rd32(vto) || !r.rd32(vso) || !r.rd32(vbo) || !r.rd32(vdo) || !r.rd32(vfl) || !r.rd32(vac)) {
+                fx->Release(); return E_FAIL;
+            }
+            EffectTypeImpl *vty = parse_type(r, fx, vto);
+            if (!vty) { fx->Release(); return E_FAIL; }
+            auto *var = new (std::nothrow) EffectVarImpl();
+            if (!var) { fx->Release(); return E_OUTOFMEMORY; }
+            fx->all_vars.push_back(var);
+            var->valid = true; var->owner = fx; var->parent_cb = cb; var->type = vty;
+            var->name = r.str_u(vno);
+            var->semantic = r.str_u(vso);
+            var->buf_offset = vbo;
+            var->flags = (vfl & 1u) ? 4u : 0u;
+            if (vdo && vty->unpacked_size && vbo <= cb->data.size() && vty->unpacked_size <= cb->data.size() - vbo &&
+                vdo <= r.unstruct_len && vty->unpacked_size <= r.unstruct_len - vdo) {
+                memcpy(cb->data.data() + vbo, r.unstruct + vdo, vty->unpacked_size);
+            }
+            if (!parse_annotations(r, fx, vac, var->annotations)) { fx->Release(); return E_FAIL; }
+            populate_var_children(fx, var);
+            packed_sum += vty->packed_size;
+            cb->members.push_back(var);
+            TypeMember tm{ var->name, var->semantic, vbo, vty };
+            cb_ty->members.push_back(std::move(tm));
+            fx->globals.push_back(var);
+        }
+        cb_ty->packed_size = packed_sum;
+        fx->cbuffers.push_back(cb);
+    }
+
+    /* 2. Global object variables */
+    for (UINT i = 0; i < obj_count; i++) {
+        UINT ono = 0, oto = 0, oso = 0, obp = 0;
+        if (!r.rd32(ono) || !r.rd32(oto) || !r.rd32(oso) || !r.rd32(obp)) break;
+        EffectTypeImpl *oty = parse_type(r, fx, oto);
+        if (!oty) break;
+        auto *ov = new (std::nothrow) EffectVarImpl();
+        if (!ov) { fx->Release(); return E_OUTOFMEMORY; }
+        fx->all_vars.push_back(ov);
+        ov->valid = true; ov->owner = fx; ov->type = oty;
+        ov->name = r.str_u(ono); ov->semantic = r.str_u(oso); ov->bind_point = obp;
+        ov->flags = (obp != 0xffffffffu ? 4u : 0u);
+        UINT cnt = std::max<UINT>(1u, oty->elements);
+        if (cnt > 4096u) break;
+        if (oty->ty == 4) { /* string */
+            for (UINT k = 0; k < cnt; k++) { UINT so = 0; if (!r.rd32(so)) break; ov->strings.push_back(r.str_u(so)); }
+        } else if (oty->ty == 15 || oty->ty == 16 || oty->ty == 21) { /* shader */
+            for (UINT k = 0; k < cnt; k++) {
+                UINT bo = 0; if (!r.rd32(bo)) break;
+                UINT blen = 0;
+                std::vector<BYTE> blob;
+                if (bo && r.rd32_u(bo, blen) && blen <= r.unstruct_len - bo - 4)
+                    blob.assign(r.unstruct + bo + 4, r.unstruct + bo + 4 + blen);
+                ov->shader_blobs.push_back(std::move(blob));
+            }
+        } else if (oty->ty == 10 || oty->ty == 22 || oty->ty == 23 || oty->ty == 24) { /* state / sampler */
+            for (UINT k = 0; k < cnt; k++) {
+                UINT nac = 0; if (!r.rd32(nac) || nac > 4096u) break;
+                for (UINT a = 0; a < nac; a++) { UINT tmp; if (!r.rd32(tmp) || !r.rd32(tmp) || !r.rd32(tmp) || !r.rd32(tmp)) break; }
+            }
+        }
+        UINT oac = 0;
+        if (r.rd32(oac)) parse_annotations(r, fx, oac, ov->annotations);
+        fx->globals.push_back(ov);
+    }
+
+    /* 3. Techniques & passes */
+    for (UINT t = 0; t < tech_count; t++) {
+        UINT tno = 0, npass = 0, tac = 0;
+        if (!r.rd32(tno) || !r.rd32(npass) || !r.rd32(tac) || npass > 4096u) break;
+        auto *tech = new (std::nothrow) EffectTechniqueImpl();
+        if (!tech) { fx->Release(); return E_OUTOFMEMORY; }
+        fx->all_techs.push_back(tech);
+        tech->valid = true; tech->name = r.str_u(tno);
+        if (!parse_annotations(r, fx, tac, tech->annotations)) break;
+        for (UINT p = 0; p < npass; p++) {
+            UINT pno = 0, nassign = 0, pac = 0;
+            if (!r.rd32(pno) || !r.rd32(nassign) || !r.rd32(pac) || nassign > 4096u) break;
+            auto *pass = new (std::nothrow) EffectPassImpl();
+            if (!pass) { fx->Release(); return E_OUTOFMEMORY; }
+            fx->all_passes.push_back(pass);
+            pass->valid = true; pass->name = r.str_u(pno);
+            if (!parse_annotations(r, fx, pac, pass->annotations)) break;
+            for (UINT a = 0; a < nassign; a++) { UINT tmp; if (!r.rd32(tmp) || !r.rd32(tmp) || !r.rd32(tmp) || !r.rd32(tmp)) break; }
+            tech->passes.push_back(pass);
+        }
+    }
+
+    *out_fx = fx;
+    return S_OK;
+}
+
+} /* namespace d3d10_fx */
+
 static WINAPI HRESULT tt_D3D10CreateEffectFromMemory(void *data, SIZE_T len, UINT fx_flags, void *dev, void *pool, void **out)
 {
     (void)fx_flags; (void)pool;
@@ -341,8 +1565,13 @@ static WINAPI HRESULT tt_D3D10CreateEffectFromMemory(void *data, SIZE_T len, UIN
         *out = nullptr;
     }
     if (!data || !len || !dev || !out) return D3DERR_INVALIDCALL_;
-    TT_FIXME("D3D10CreateEffectFromMemory is not implemented\n");
-    return E_NOTIMPL;
+    if (!tt_mem_readable(dev, sizeof(void *))) return E_NOTIMPL;
+    if (!tt_mem_readable(data, len)) return E_FAIL;
+    d3d10_fx::EffectImpl *fx = nullptr;
+    HRESULT hr = d3d10_fx::parse_fx10((const BYTE *)data, len, dev, false, &fx);
+    if (hr < 0) return hr;
+    *out = static_cast<d3d10_fx::ID3D10Effect_ *>(fx);
+    return S_OK;
 }
 static WINAPI HRESULT tt_D3D10CreateEffectPoolFromMemory(void *data, SIZE_T len, UINT fx_flags, void *dev, void **out)
 {
@@ -352,8 +1581,15 @@ static WINAPI HRESULT tt_D3D10CreateEffectPoolFromMemory(void *data, SIZE_T len,
         *out = nullptr;
     }
     if (!data || !len || !dev || !out) return D3DERR_INVALIDCALL_;
-    TT_FIXME("D3D10CreateEffectPoolFromMemory is not implemented\n");
-    return E_NOTIMPL;
+    if (!tt_mem_readable(dev, sizeof(void *))) return E_NOTIMPL;
+    if (!tt_mem_readable(data, len)) return E_FAIL;
+    d3d10_fx::EffectImpl *fx = nullptr;
+    HRESULT hr = d3d10_fx::parse_fx10((const BYTE *)data, len, dev, true, &fx);
+    if (hr < 0) return hr;
+    auto *pool = new (std::nothrow) d3d10_fx::EffectPoolImpl(fx);
+    if (!pool) { fx->Release(); return E_OUTOFMEMORY; }
+    *out = static_cast<d3d10_fx::ID3D10EffectPool_ *>(pool);
+    return S_OK;
 }
 
 /* The shader helpers are d3dcompiler's functions under D3D10 names (D3D10_SHADER_* flags are D3DCOMPILE_*,

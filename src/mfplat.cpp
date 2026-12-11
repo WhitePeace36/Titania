@@ -1017,19 +1017,24 @@ static WINAPI HRESULT tt_MFTRegister(GUID clsid, GUID category, const WCHAR *nam
     (void)attrs;
     typedef LONG (WINAPI *create_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
     typedef LONG (WINAPI *set_t)(HANDLE, const WCHAR *, DWORD, DWORD, const BYTE *, DWORD);
+    typedef LONG (WINAPI *delv_t)(HANDLE, const WCHAR *);
     typedef LONG (WINAPI *close_t)(HANDLE);
     create_t create = (create_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
     set_t setv = (set_t)tt_builtin_lookup("advapi32", "RegSetValueExW");
+    delv_t delv = (delv_t)tt_builtin_lookup("advapi32", "RegDeleteValueW");
     close_t closek = (close_t)tt_builtin_lookup("advapi32", "RegCloseKey");
     WCHAR path[512];
     HANDLE k = nullptr;
     reg_path(clsid, path, 512, "Software\\Classes\\MediaFoundation\\Transforms", nullptr);
-    if (create((HANDLE)(ULONG_PTR)0x80000002, path, 0, nullptr, 0, 0x20006, nullptr, &k, nullptr)) return E_FAIL;   /* HKLM, KEY_WRITE */
+    LONG cr = create ? create((HANDLE)(ULONG_PTR)0x80000002, path, 0, nullptr, 0, 0x20006, nullptr, &k, nullptr) : 5;
+    if (cr) return (cr == 5 || cr == 19) ? (HRESULT)0x80070005 : (HRESULT)(0x80070000 | (cr & 0xFFFF));   /* E_ACCESSDENIED on ro/denied HKLM */
     static const WCHAR in_types[] = { 'I', 'n', 'p', 'u', 't', 'T', 'y', 'p', 'e', 's', 0 }, out_types[] = { 'O', 'u', 't', 'p', 'u', 't', 'T', 'y', 'p', 'e', 's', 0 },
                        flagsv[] = { 'M', 'F', 'T', 'F', 'l', 'a', 'g', 's', 0 };
     if (name) setv(k, nullptr, 0, 1 /* REG_SZ */, (const BYTE *)name, (DWORD)(tt_wcslen(name) + 1) * 2);
     if (nin && in) setv(k, in_types, 0, 3 /* REG_BINARY */, (const BYTE *)in, nin * (DWORD)sizeof *in);
+    else if (!nin && delv) delv(k, in_types);
     if (nout && out) setv(k, out_types, 0, 3, (const BYTE *)out, nout * (DWORD)sizeof *out);
+    else if (!nout && delv) delv(k, out_types);
     setv(k, flagsv, 0, 4 /* REG_DWORD */, (const BYTE *)&flags, 4);
     closek(k);
     reg_path(clsid, path, 512, "Software\\Classes\\MediaFoundation\\Transforms\\Categories", &category);

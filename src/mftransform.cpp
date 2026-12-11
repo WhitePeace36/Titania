@@ -165,6 +165,7 @@ class Transform final : public tt::AggCom<Transform, IMFTransform_> {
     bool compressed() const { return info_->decoder; }
     bool is_mp3dec() const { return guid_eq(*info_->clsid, CLSID_CMP3DecMediaObject); }
     bool is_wmadec() const { return guid_eq(*info_->clsid, CLSID_CWMADecMediaObject); }
+    bool is_resampler() const { return guid_eq(*info_->clsid, CLSID_CResamplerMediaObject); }
     bool has_propbag() const
     {
         return guid_eq(*info_->clsid, CLSID_CWMADecMediaObject) ||
@@ -443,7 +444,17 @@ public:
     {
         if (!info) return E_POINTER;
         if (id) return MF_E_INVALIDSTREAMNUMBER;
+        tt::ScopedLock l(lock_);
         memset(info, 0, sizeof *info);
+        if (is_resampler()) {
+            if (!in_ || !out_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+            UINT32 ba = 0;
+            in_->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &ba);
+            info->dwFlags = 0;
+            info->cbSize = ba;
+            info->cbAlignment = 1;
+            return S_OK;
+        }
         info->dwFlags = 1 /* WHOLE_SAMPLES */ | 2 /* SINGLE_SAMPLE_PER_BUFFER */ | (compressed() ? 0 : 4 /* FIXED_SAMPLE_SIZE */);
         UINT32 v = 0;
         if (!compressed() && in_ && in_->GetUINT32(info_->video ? MF_MT_SAMPLE_SIZE : MF_MT_AUDIO_BLOCK_ALIGNMENT, &v) >= 0) info->cbSize = v;
@@ -455,6 +466,15 @@ public:
         if (id) return MF_E_INVALIDSTREAMNUMBER;
         tt::ScopedLock l(lock_);
         memset(info, 0, sizeof *info);
+        if (is_resampler()) {
+            if (!in_ || !out_) return MF_E_TRANSFORM_TYPE_NOT_SET;
+            UINT32 ba = 0;
+            out_->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &ba);
+            info->dwFlags = 0;
+            info->cbSize = ba;
+            info->cbAlignment = 1;
+            return S_OK;
+        }
         info->dwFlags = 1 | 2 | (is_wmadec() ? 0u : 0x200u /* CAN_PROVIDE_SAMPLES */);
         UINT32 v = 0;
         if (info_->video) {
@@ -492,6 +512,7 @@ public:
         tt_mf_create_media_type(type);
         (*type)->SetGUID(MF_MT_MAJOR_TYPE, info_->video ? MFMediaType_Video : MFMediaType_Audio);
         (*type)->SetGUID(MF_MT_SUBTYPE, *info_->in[i]);
+        if (is_resampler()) (*type)->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
         return S_OK;
     }
     HRESULT WINAPI GetOutputAvailableType(DWORD id, DWORD i, IMFMediaType_ **type) override
@@ -565,6 +586,15 @@ public:
                 if (type->GetGUID(MF_MT_MAJOR_TYPE, &major) < 0 || type->GetGUID(MF_MT_SUBTYPE, &sub) < 0) return MF_E_INVALIDMEDIATYPE;
                 if (!guid_eq(major, info_->video ? MFMediaType_Video : MFMediaType_Audio) || !in_list(info_->in, sub)) return MF_E_INVALIDMEDIATYPE;
                 if (!compressed()) {   /* a converter needs the complete input format */
+                    if (is_resampler()) {
+                        UINT32 tmp = 0;
+                        if (type->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &tmp) < 0 || !tmp ||
+                            type->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &tmp) < 0 || !tmp ||
+                            type->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &tmp) < 0 || !tmp ||
+                            type->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &tmp) < 0 || !tmp ||
+                            type->GetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &tmp) < 0 || !tmp)
+                            return MF_E_INVALIDMEDIATYPE;
+                    }
                     TtAvOut o; IMFMediaType_ *full;
                     if (tt_av_output_type(type, type, &o, &full) < 0) return MF_E_INVALIDMEDIATYPE;
                     drop.push_back(full);
@@ -578,12 +608,13 @@ public:
                         IMFMediaType_ *t;
                         tt_mf_create_media_type(&t);
                         type->CopyAllItems(t);
+                        if (is_resampler()) t->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
                         if (in_) drop.push_back(in_);
                         in_ = t;
                         if (geometry_) drop.push_back(geometry_);
                         tt_mf_create_media_type(&geometry_);
                         type->CopyAllItems(geometry_);
-                        if (out_) { drop.push_back(out_); out_ = nullptr; }
+                        if (out_ && !is_resampler()) { drop.push_back(out_); out_ = nullptr; }
                     }
                 }
             }
@@ -611,6 +642,15 @@ public:
                 if (!guid_eq(major, info_->video ? MFMediaType_Video : MFMediaType_Audio)) return MF_E_INVALIDMEDIATYPE;
                 bool swap;
                 if (info_->video ? tt_av_pixel_format(sub, &swap) == AV_PIX_FMT_NONE : !in_list(audio_out, sub)) return MF_E_INVALIDMEDIATYPE;
+                if (is_resampler()) {
+                    UINT32 tmp = 0;
+                    if (type->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &tmp) < 0 || !tmp ||
+                        type->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &tmp) < 0 || !tmp ||
+                        type->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &tmp) < 0 || !tmp ||
+                        type->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, &tmp) < 0 || !tmp ||
+                        type->GetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, &tmp) < 0 || !tmp)
+                        return MF_E_INVALIDMEDIATYPE;
+                }
                 TtAvOut o; IMFMediaType_ *full = nullptr;
                 ULONGLONG fs = 0;
                 bool sized = !info_->video || type->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0 || geometry_->GetUINT64(MF_MT_FRAME_SIZE, &fs) >= 0;
@@ -621,6 +661,11 @@ public:
                 if (flags & MFT_SET_TYPE_TEST_ONLY) { drop = full; }
                 else {
                     if (!full) { tt_mf_create_media_type(&full); type->CopyAllItems(full); }   /* completed when the size is known */
+                    if (is_resampler()) {
+                        static const GUID MF_MT_AUDIO_PREFER_WAVEFORMATEX_ = { 0xa901aaba, 0xe037, 0x458a, { 0xbd, 0xf6, 0x54, 0x5b, 0xe2, 0x07, 0x40, 0x42 } };
+                        full->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1);
+                        full->SetUINT32(MF_MT_AUDIO_PREFER_WAVEFORMATEX_, 1);
+                    }
                     drop = out_;
                     out_ = full;
                     fifo_.clear();

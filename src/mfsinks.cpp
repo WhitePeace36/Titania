@@ -99,6 +99,11 @@ struct IMFFinalizableMediaSink_ : IMFMediaSink_ {
     virtual HRESULT WINAPI BeginFinalize(IMFAsyncCallback_ *cb, tt::IUnknown *state) = 0;
     virtual HRESULT WINAPI EndFinalize(IMFAsyncResult_ *result) = 0;
 };
+TT_GUID(IID_IMFTimer_, 0xe56e4cbd, 0x8f70, 0x49d8, 0xa0, 0xf8, 0xed, 0xb3, 0xd6, 0xab, 0x9b, 0xf2);
+struct IMFTimer_ : tt::IUnknown {
+    virtual HRESULT WINAPI SetTimer(DWORD flags, LONGLONG time, IMFAsyncCallback_ *cb, tt::IUnknown *state, tt::IUnknown **key) = 0;
+    virtual HRESULT WINAPI CancelTimer(tt::IUnknown *key) = 0;
+};
 
 /* Canonical WASAPI / MMDevAPI COM definitions from src/wasapi_com.h */
 using WAVEFORMATEX_ = tt_wasapi::WAVEFORMATEX;
@@ -127,6 +132,9 @@ public:
     virtual void type_at(DWORD i, IMFMediaType_ *t) = 0;
     virtual size_t target() = 0;                       /* samples to keep queued */
     virtual bool rateless() { return false; }
+    virtual bool has_default_type() { return false; }
+    virtual bool use_clock_timer() { return false; }
+    virtual LONGLONG sample_due_time(IMFSample_ *s) { LONGLONG t = 0; s->GetSampleTime(&t); return t; }
     enum Due { RENDER, WAIT, DROP };
     virtual Due due(IMFSample_ *s, LONGLONG now, DWORD *wait_ms) = 0;
     virtual void render(IMFSample_ *s) = 0;            /* called without the sink lock */
@@ -207,6 +215,22 @@ public:
     IMFMediaEventQueue_ *queue() { return queue_; }
 };
 
+class SinkTimerCb final : public IMFAsyncCallback_ {
+public:
+    Sink *sink;
+    explicit SinkTimerCb(Sink *s) : sink(s) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetParameters(DWORD *flags, DWORD *queue) override
+    {
+        if (!flags || !queue) return E_POINTER;
+        *flags = 0; *queue = 0;
+        return S_OK;
+    }
+    HRESULT WINAPI Invoke(IMFAsyncResult_ *result) override;
+};
+
 struct Item { IMFSample_ *sample; PROPVARIANT context; };
 
 class Sink final : public tt::Com<Sink, IMFMediaSink_> {
@@ -218,13 +242,18 @@ public:
     ClockSink clock_sink_{ this };
     Services services_{ this };
     SinkEventGen events_{ this };
+    SinkTimerCb timer_cb_{ this };
     ComRef<IMFPresentationClock_> clock_;
+    ComRef<IMFTimer_> timer_;
+    ComRef<tt::IUnknown> timer_key_;
+    bool timer_active_ = false;
+    uint64_t timer_gen_ = 0;
     ComRef<IMFPresentationTimeSource_> time_source_;   /* tear-off, made on first use */
     IMFMediaType_ *current_ = nullptr;
     std::deque<Item> items_;
     enum State { STOPPED, RUNNING, PAUSED } state_ = STOPPED;
     bool shutdown_ = false, thread_running_ = false, rendering_ = false, has_presenter_tid_ = false;
-    pthread_t presenter_tid_ = 0;
+    pthread_t presenter_tid_ = 0, rendering_tid_ = 0;
     int outstanding_ = 0;   /* sample requests not yet answered */
     tt_mf_ifaces::SinkExtState *ext_ = nullptr;
 
@@ -242,6 +271,8 @@ public:
         std::deque<Item> dropped = std::move(items_);
         drop_items(dropped, S_OK);
         if (current_) current_->Release();
+        timer_key_.reset();
+        timer_.reset();
         clock_.reset();
         time_source_.reset();
         tt_mf_ifaces::delete_sink_ext_state(ext_);
@@ -264,10 +295,50 @@ public:
         stream_.queue()->QueueEventParamVar(MEStreamSinkMarker, null, status, &i.context);
         prop_clear(&i.context);
     }
-    void drop_items(std::deque<Item> &dropped, HRESULT marker_status)
+    void drop_items(std::deque<Item> &dropped, HRESULT marker_status, bool emit_markers = true)
     {
-        for (auto &i : dropped) { if (i.sample) i.sample->Release(); else marker_done(i, marker_status); }
+        for (auto &i : dropped) {
+            if (i.sample) i.sample->Release();
+            else if (emit_markers) marker_done(i, marker_status);
+            else prop_clear(&i.context);
+        }
         dropped.clear();
+    }
+    void schedule_timer()
+    {
+        ComRef<IMFTimer_> t;
+        LONGLONG due_t = 0;
+        uint64_t gen = 0;
+        {
+            tt::ScopedLock l(lock_);
+            if (shutdown_ || (state_ != RUNNING && state_ != PAUSED) || !timer_ || timer_active_) return;
+            while (!items_.empty() && !items_.front().sample) {
+                Item m = items_.front();
+                items_.pop_front();
+                marker_done(m, S_OK);
+            }
+            if (items_.empty()) return;
+            t = timer_;
+            due_t = r_->sample_due_time(items_.front().sample);
+            timer_active_ = true;
+            gen = timer_gen_;
+        }
+        tt::IUnknown *key = nullptr;
+        HRESULT hr = t.get()->SetTimer(0, due_t, &timer_cb_, nullptr, &key);
+        ComRef<tt::IUnknown> adopted;
+        if (hr >= 0 && key) ComRef<tt::IUnknown>::adopt(key, adopted);
+        bool need_cancel = false;
+        {
+            tt::ScopedLock l(lock_);
+            if (hr < 0) {
+                if (gen == timer_gen_) timer_active_ = false;
+            } else if (shutdown_ || gen != timer_gen_ || !timer_active_) {
+                need_cancel = (bool)adopted;
+            } else {
+                timer_key_.swap(adopted);
+            }
+        }
+        if (need_cancel && adopted) t.get()->CancelTimer(adopted.get());
     }
     /* the presenter thread */
     static void presenter(void *p)
@@ -277,7 +348,7 @@ public:
         s->presenter_tid_ = pthread_self();
         s->has_presenter_tid_ = true;
         while (!s->shutdown_) {
-            if (s->items_.empty() || s->state_ != RUNNING) {
+            if (s->items_.empty() || s->state_ != RUNNING || s->timer_) {
                 struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
                 ts.tv_nsec += 50 * 1000000; if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
                 pthread_cond_timedwait(&s->cond_, &s->lock_, &ts);
@@ -314,6 +385,7 @@ public:
             s->items_.pop_front();
             if (d == Renderer::RENDER) {
                 s->rendering_ = true;
+                s->rendering_tid_ = pthread_self();
                 pthread_mutex_unlock(&s->lock_);
                 s->r_->render(smp);
                 smp->Release();
@@ -431,12 +503,27 @@ public:
     {
         ComRef<IMFPresentationClock_> next, old;
         if (!ComRef<IMFPresentationClock_>::retain(clock, next)) return E_OUTOFMEMORY;
+        ComRef<IMFTimer_> next_t, old_t;
+        ComRef<tt::IUnknown> old_k;
+        if (clock && r_->use_clock_timer()) {
+            IMFTimer_ *raw_t = nullptr;
+            if (clock->QueryInterface(IID_IMFTimer_, (void **)&raw_t) >= 0 && raw_t)
+                ComRef<IMFTimer_>::adopt(raw_t, next_t);
+        }
         {
             tt::ScopedLock l(lock_);
             if (shutdown_) return MF_E_SHUTDOWN;
             old.swap(clock_);
             clock_.swap(next);
+            old_t.swap(timer_);
+            timer_.swap(next_t);
+            old_k.swap(timer_key_);
+            timer_active_ = false;
+            timer_gen_++;
         }
+        if (old_t && old_k) old_t.get()->CancelTimer(old_k.get());
+        old_k.reset();
+        old_t.reset();
         if (old) { old.get()->RemoveClockStateSink(&clock_sink_); old.reset(); }
         if (clock) clock->AddClockStateSink(&clock_sink_);
         r_->clock_set(clock);
@@ -459,6 +546,8 @@ public:
     HRESULT WINAPI Shutdown() override
     {
         ComRef<IMFPresentationClock_> clock;
+        ComRef<IMFTimer_> t;
+        ComRef<tt::IUnknown> k;
         std::deque<Item> dropped;
         {
             tt::ScopedLock l(lock_);
@@ -466,12 +555,20 @@ public:
             shutdown_ = true;
             dropped = std::move(items_);
             clock.swap(clock_);
+            t.swap(timer_);
+            k.swap(timer_key_);
+            timer_active_ = false;
+            timer_gen_++;
             wake();
-            bool self = has_presenter_tid_ && pthread_equal(pthread_self(), presenter_tid_);
+            bool self = (has_presenter_tid_ && pthread_equal(pthread_self(), presenter_tid_)) ||
+                        (rendering_ && pthread_equal(pthread_self(), rendering_tid_));
             if (!self) {
                 while (rendering_) pthread_cond_wait(&cond_, &lock_);
             }
         }
+        if (t && k) t.get()->CancelTimer(k.get());
+        k.reset();
+        t.reset();
         drop_items(dropped, E_ABORT_);
         stream_.queue()->Shutdown();
         events_.queue()->Shutdown();
@@ -602,7 +699,7 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
     {
         tt::ScopedLock l(sink->lock_);
         if (sink->shutdown_) hr = MF_E_STREAMSINK_REMOVED;
-        else if (!sink->current_) hr = MF_E_INVALIDMEDIATYPE;
+        else if (!sink->current_ && (sink->state_ == Sink::STOPPED || !sink->r_->has_default_type())) hr = MF_E_INVALIDMEDIATYPE;
         else if (sink->state_ == Sink::STOPPED) hr = MF_E_INVALIDREQUEST;
         else {
             if (sink->outstanding_) sink->outstanding_--;
@@ -611,6 +708,7 @@ HRESULT WINAPI StreamSink::ProcessSample(IMFSample_ *sample)
         }
     }
     if (hr < 0) sample->Release();
+    else sink->schedule_timer();
     return hr;
 }
 HRESULT WINAPI StreamSink::PlaceMarker(DWORD type, const PROPVARIANT *value, const PROPVARIANT *context)
@@ -658,19 +756,40 @@ ULONG WINAPI ClockSink::AddRef() { return sink->AddRef(); }
 ULONG WINAPI ClockSink::Release() { return sink->Release(); }
 HRESULT WINAPI ClockSink::OnClockStart(LONGLONG system, LONGLONG offset)
 {
+    ComRef<IMFTimer_> t;
+    ComRef<tt::IUnknown> k;
+    std::deque<Item> dropped;
     {
         tt::ScopedLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
+        bool is_seek = (sink->state_ == Sink::RUNNING) ||
+                       (sink->state_ == Sink::PAUSED && offset != (LONGLONG)0x7fffffffffffffffLL);
+        if (is_seek) {
+            dropped = std::move(sink->items_);
+            if (sink->timer_active_) {
+                t = sink->timer_;
+                k.swap(sink->timer_key_);
+                sink->timer_active_ = false;
+                sink->timer_gen_++;
+            }
+        }
         sink->state_ = Sink::RUNNING;
-        sink->stream_.event(MEStreamSinkStarted);
         sink->request_more();
+        sink->stream_.event(MEStreamSinkStarted);
         sink->wake();
     }
+    if (t && k) t.get()->CancelTimer(k.get());
+    k.reset();
+    t.reset();
+    if (!dropped.empty()) sink->drop_items(dropped, E_ABORT_, false);
+    sink->schedule_timer();
     sink->r_->clock_start(system, offset);
     return S_OK;
 }
 HRESULT WINAPI ClockSink::OnClockStop(LONGLONG)
 {
+    ComRef<IMFTimer_> t;
+    ComRef<tt::IUnknown> k;
     std::deque<Item> dropped;
     {
         tt::ScopedLock l(sink->lock_);
@@ -678,7 +797,16 @@ HRESULT WINAPI ClockSink::OnClockStop(LONGLONG)
         sink->state_ = Sink::STOPPED;
         dropped = std::move(sink->items_);
         sink->outstanding_ = 0;
+        if (sink->timer_active_) {
+            t = sink->timer_;
+            k.swap(sink->timer_key_);
+            sink->timer_active_ = false;
+            sink->timer_gen_++;
+        }
     }
+    if (t && k) t.get()->CancelTimer(k.get());
+    k.reset();
+    t.reset();
     sink->drop_items(dropped, E_ABORT_);
     sink->stream_.event(MEStreamSinkStopped);
     sink->r_->clock_stop();
@@ -701,10 +829,11 @@ HRESULT WINAPI ClockSink::OnClockRestart(LONGLONG)
         tt::ScopedLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_SHUTDOWN;
         sink->state_ = Sink::RUNNING;
-        sink->stream_.event(MEStreamSinkStarted);
         sink->request_more();
+        sink->stream_.event(MEStreamSinkStarted);
         sink->wake();
     }
+    sink->schedule_timer();
     sink->r_->clock_restart();
     return S_OK;
 }
@@ -743,6 +872,55 @@ HRESULT WINAPI SinkEventGen::QueryInterface(const GUID &iid, void **out)
 }
 ULONG WINAPI SinkEventGen::AddRef() { return sink->AddRef(); }
 ULONG WINAPI SinkEventGen::Release() { return sink->Release(); }
+
+HRESULT WINAPI SinkTimerCb::QueryInterface(const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+    *out = nullptr;
+    const GUID *piid = tt_refiid_ptr(iid);
+    if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+    if (*piid == IID_IUnknown || *piid == IID_IMFAsyncCallback) { *out = this; AddRef(); return S_OK; }
+    return E_NOINTERFACE;
+}
+ULONG WINAPI SinkTimerCb::AddRef() { return sink->AddRef(); }
+ULONG WINAPI SinkTimerCb::Release() { return sink->Release(); }
+HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *)
+{
+    ComRef<tt::IUnknown> old_key;
+    IMFSample_ *smp = nullptr;
+    {
+        tt::ScopedLock l(sink->lock_);
+        sink->timer_active_ = false;
+        old_key.swap(sink->timer_key_);
+        if (sink->shutdown_ || sink->state_ != Sink::RUNNING) {
+            return S_OK;
+        }
+        while (!sink->items_.empty() && !sink->items_.front().sample) {
+            Item m = sink->items_.front();
+            sink->items_.pop_front();
+            sink->marker_done(m, S_OK);
+        }
+        if (!sink->items_.empty()) {
+            smp = sink->items_.front().sample;
+            sink->items_.pop_front();
+            sink->rendering_ = true;
+            sink->rendering_tid_ = pthread_self();
+        }
+    }
+    old_key.reset();
+    if (smp) {
+        sink->r_->render(smp);
+        smp->Release();
+        {
+            tt::ScopedLock l(sink->lock_);
+            sink->rendering_ = false;
+            if (sink->shutdown_) pthread_cond_broadcast(&sink->cond_);
+            sink->request_more();
+        }
+        sink->schedule_timer();
+    }
+    return S_OK;
+}
 HRESULT WINAPI Services::GetService(const GUID &service, const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
@@ -851,6 +1029,9 @@ public:
     void type_at(DWORD, IMFMediaType_ *t) override { type_->CopyAllItems(t); }
     size_t target() override { return ignore_clock_ ? 2 : 4; }
     bool rateless() override { return ignore_clock_; }
+    bool has_default_type() override { return true; }
+    bool use_clock_timer() override { return !ignore_clock_; }
+    LONGLONG sample_due_time(IMFSample_ *s) override { LONGLONG t = 0; s->GetSampleTime(&t); return t + offset_; }
     Due due(IMFSample_ *s, LONGLONG now, DWORD *wait) override
     {
         LONGLONG t = 0;

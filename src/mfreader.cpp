@@ -1212,7 +1212,7 @@ public:
             nat = s->native;   /* immutable after init() */
         }
         IMFMediaType_ *t = nullptr;
-        GUID nsub_saved = {};
+        GUID nmajor_saved = {}, nsub_saved = {}, major_saved = {}, sub_saved = {};
         bool want_dec_mft = false;
         if (nat) {
             GUID major = {}, sub = {}, nmajor = {}, nsub = {};
@@ -1230,7 +1230,10 @@ public:
                 HRESULT hr = tt_av_output_type(type, nat, &o, &t);
                 if (hr < 0 || !t) return hr < 0 ? hr : E_OUTOFMEMORY;
                 want_dec_mft = true;
+                nmajor_saved = nmajor;
                 nsub_saved = nsub;
+                major_saved = major;
+                sub_saved = sub;
             }
         } else {
             HRESULT hr = tt_mf_create_media_type(&t);
@@ -1273,26 +1276,74 @@ public:
         if (old) old->unpin();
         if (old_mft) old_mft->drop();
         if (pinned) {
-            if (const GUID *clsid = decoder_mft_clsid(nsub_saved)) {
-                IMFTransform_ *mft = nullptr;
-                if (tt_com_create(*clsid, IID_IMFTransform, (void **)&mft) >= 0 && mft) {
-                    if (mft->SetInputType(0, native_ref, 0) >= 0 && mft->SetOutputType(0, cur_ref, 0) >= 0) {
-                        auto *ref = tt_mf_ifaces::ComRef<IMFTransform_>::adopt(mft);
-                        tt_mf_ifaces::ComRef<IMFTransform_> *drop_mft = nullptr;
-                        {
-                            tt::ScopedLock l(lock_);
-                            if (StreamInfo *s = stream_of(index); s && s->current == next) {
-                                drop_mft = s->dec_mft;
-                                s->dec_mft = ref;
-                                ref = nullptr;
+            IMFTransform_ *mft = nullptr;
+            /* Prefer registered local/sync decoder MFTs (MFTEnumEx) before built-in CLSID fallback */
+            struct MFT_RTI_ { GUID major, sub; };
+            typedef HRESULT (WINAPI *enum_ex_t)(GUID, UINT32, const MFT_RTI_ *, const MFT_RTI_ *, IMFActivate_ ***, UINT32 *);
+            typedef void (WINAPI *free_t)(void *);
+            auto pEnumEx = (enum_ex_t)tt_builtin_lookup("mfplat", "MFTEnumEx");
+            auto pCoFree = (free_t)tt_builtin_lookup("ole32", "CoTaskMemFree");
+            if (pEnumEx) {
+                GUID cat = guid_eq(nmajor_saved, MFMediaType_Video) ? MFT_CATEGORY_VIDEO_DECODER : MFT_CATEGORY_AUDIO_DECODER;
+                MFT_RTI_ in_info = { nmajor_saved, nsub_saved };
+                MFT_RTI_ out_info = { major_saved, sub_saved };
+                IMFActivate_ **acts = nullptr;
+                UINT32 nacts = 0;
+                if (pEnumEx(cat, 0x10u | 0x01u | 0x40u /* LOCALMFT | SYNCMFT | SORTANDFILTER */, &in_info, &out_info, &acts, &nacts) >= 0 && acts) {
+                    for (UINT32 i = 0; i < nacts; i++) {
+                        if (!mft && acts[i]) {
+                            IMFTransform_ *cand = nullptr;
+                            if (acts[i]->ActivateObject(IID_IMFTransform, (void **)&cand) >= 0 && cand) {
+                                if (cand->SetInputType(0, native_ref, 0) >= 0 && cand->SetOutputType(0, cur_ref, 0) >= 0) {
+                                    mft = cand;
+                                } else {
+                                    cand->Release();
+                                }
                             }
                         }
-                        if (ref) ref->drop();
-                        if (drop_mft) drop_mft->drop();
-                    } else {
-                        mft->Release();
+                        if (acts[i]) acts[i]->Release();
+                    }
+                    if (pCoFree) pCoFree(acts);
+                }
+            }
+            if (!mft) {
+                if (const GUID *clsid = decoder_mft_clsid(nsub_saved)) {
+                    IMFTransform_ *cand = nullptr;
+                    if (tt_com_create(*clsid, IID_IMFTransform, (void **)&cand) >= 0 && cand) {
+                        if (cand->SetInputType(0, native_ref, 0) >= 0 && cand->SetOutputType(0, cur_ref, 0) >= 0)
+                            mft = cand;
+                        else
+                            cand->Release();
                     }
                 }
+            }
+            if (mft) {
+                IMFMediaType_ *actual_out = nullptr;
+                MtBox *updated_cur = nullptr;
+                if (mft->GetOutputCurrentType(0, &actual_out) >= 0 && actual_out) {
+                    updated_cur = new (std::nothrow) MtBox(actual_out);
+                    if (!updated_cur) actual_out->Release();
+                }
+                auto *ref = tt_mf_ifaces::ComRef<IMFTransform_>::adopt(mft);
+                tt_mf_ifaces::ComRef<IMFTransform_> *drop_mft = nullptr;
+                MtBox *drop_cur = nullptr;
+                {
+                    tt::ScopedLock l(lock_);
+                    if (StreamInfo *s = stream_of(index); s && s->current == next) {
+                        drop_mft = s->dec_mft;
+                        s->dec_mft = ref;
+                        ref = nullptr;
+                        if (updated_cur) {
+                            drop_cur = s->current;
+                            s->current = updated_cur;
+                            updated_cur = nullptr;
+                        }
+                    }
+                }
+                if (ref) ref->drop();
+                if (drop_mft) drop_mft->drop();
+                if (updated_cur) updated_cur->unpin();
+                if (drop_cur) drop_cur->unpin();
             }
             next->unpin();
         }
@@ -1431,6 +1482,80 @@ public:
                     }
                 }
                 ev->Release();
+                tt_mf_ifaces::ComRef<IMFTransform_> *mft_ref = nullptr;
+                {
+                    tt::ScopedLock l(lock_);
+                    if (idx < streams_.size() && streams_[idx].dec_mft) {
+                        mft_ref = streams_[idx].dec_mft;
+                        mft_ref->grab();
+                    }
+                }
+                if (mft_ref && smp) {
+                    IMFTransform_ *mft = mft_ref->ptr;
+                    if (mft->ProcessInput(0, smp, 0) >= 0) {
+                        MFT_OUTPUT_STREAM_INFO_ osi{};
+                        mft->GetOutputStreamInfo(0, &osi);
+                        auto make_out_sample = [&]() -> IMFSample_ * {
+                            if (osi.dwFlags & (0x100u | 0x200u)) return nullptr;
+                            IMFSample_ *os = nullptr;
+                            IMFMediaBuffer_ *ob = nullptr;
+                            DWORD cb = osi.cbSize ? osi.cbSize : 65536u;
+                            if (tt_mf_create_sample(&os) >= 0 && os) {
+                                if (tt_mf_create_memory_buffer(cb, &ob) >= 0 && ob) {
+                                    os->AddBuffer(ob);
+                                    ob->Release();
+                                    return os;
+                                }
+                                os->Release();
+                            }
+                            return nullptr;
+                        };
+                        for (int attempt = 0; attempt < 2; attempt++) {
+                            MFT_OUTPUT_DATA_BUFFER_ odb{};
+                            odb.dwStreamID = 0;
+                            odb.pSample = make_out_sample();
+                            DWORD status = 0;
+                            HRESULT ohr = mft->ProcessOutput(0, 1, &odb, &status);
+                            if (odb.pEvents) odb.pEvents->Release();
+                            if (ohr == (HRESULT)0xC00D6D61 /* MF_E_TRANSFORM_STREAM_CHANGE */) {
+                                if (odb.pSample) odb.pSample->Release();
+                                IMFMediaType_ *new_t = nullptr;
+                                if (mft->GetOutputAvailableType(0, 0, &new_t) >= 0 && new_t) {
+                                    if (mft->SetOutputType(0, new_t, 0) >= 0) {
+                                        IMFMediaType_ *cur_t = nullptr;
+                                        if (mft->GetOutputCurrentType(0, &cur_t) < 0 || !cur_t) { cur_t = new_t; cur_t->AddRef(); }
+                                        MtBox *nb = new (std::nothrow) MtBox(cur_t);
+                                        if (nb) {
+                                            MtBox *old_b = nullptr;
+                                            {
+                                                tt::ScopedLock l(lock_);
+                                                if (idx < streams_.size()) { old_b = streams_[idx].current; streams_[idx].current = nb; nb = nullptr; }
+                                            }
+                                            if (nb) nb->unpin();
+                                            if (old_b) old_b->unpin();
+                                        } else {
+                                            cur_t->Release();
+                                        }
+                                        if (stream_flags) *stream_flags |= 0x10u /* MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED */;
+                                        mft->GetOutputStreamInfo(0, &osi);
+                                    }
+                                    new_t->Release();
+                                }
+                                continue;
+                            }
+                            if (ohr >= 0 && odb.pSample) {
+                                smp->Release();
+                                smp = odb.pSample;
+                            } else if (odb.pSample) {
+                                odb.pSample->Release();
+                            }
+                            break;
+                        }
+                    }
+                    mft_ref->drop();
+                } else if (mft_ref) {
+                    mft_ref->drop();
+                }
                 LONGLONG st = 0;
                 if (smp) smp->GetSampleTime(&st);
                 {

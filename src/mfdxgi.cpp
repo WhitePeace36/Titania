@@ -155,11 +155,24 @@ static WINAPI HRESULT tt_MFUnlockDXGIDeviceManager(void)
 bool tt_mf_dxgi_layout(UINT format, UINT w, UINT h, UINT *row_bytes, UINT *rows)
 {
     switch (format) {
+    case 1: case 2: case 3: case 4: /* R32G32B32A32_* */
+        *row_bytes = w * 16; *rows = h; return true;
+    case 9: case DXGI_R16G16B16A16_FLOAT_: case 11: case 12: case 13: case 14: /* R16G16B16A16_* */
+    case 15: case 16: case 17: case 18: /* R32G32_* */
+        *row_bytes = w * 8; *rows = h; return true;
     case DXGI_B8G8R8A8_UNORM_: case DXGI_B8G8R8X8_UNORM_: case DXGI_B8G8R8A8_TYPELESS_: case DXGI_B8G8R8A8_SRGB_:
     case DXGI_B8G8R8X8_TYPELESS_: case DXGI_B8G8R8X8_SRGB_: case DXGI_R8G8B8A8_TYPELESS_: case DXGI_R8G8B8A8_UNORM_:
     case DXGI_R8G8B8A8_SRGB_: case DXGI_R10G10B10A2_UNORM_: case DXGI_AYUV_:
+    case 30: case 31: case 32: /* R8G8B8A8_UINT/SNORM/SINT */
+    case 34: case 35: case 36: case 37: case 38: /* R16G16_* */
+    case 39: case 40: case 41: case 42: case 43: /* R32_* */
         *row_bytes = w * 4; *rows = h; return true;
-    case DXGI_R16G16B16A16_FLOAT_: *row_bytes = w * 8; *rows = h; return true;
+    case 48: case 49: case 50: case 51: case 52: /* R8G8_* */
+    case 53: case 54: case 55: case 56: case 57: case 58: case 59: /* R16_* */
+    case 85: case 86: case 115: /* B5G6R5, B5G5R5A1, B4G4R4A4 */
+        *row_bytes = w * 2; *rows = h; return true;
+    case 60: case 61: case 62: case 63: case 64: case 65: /* R8_*, A8_UNORM */
+        *row_bytes = w; *rows = h; return true;
     case DXGI_YUY2_: *row_bytes = (w + 1) / 2 * 4; *rows = h; return true;
     case DXGI_NV12_: *row_bytes = (w + 1) & ~1u; *rows = h + (h + 1) / 2; return true;
     case DXGI_P010_: *row_bytes = ((w + 1) & ~1u) * 2; *rows = h + (h + 1) / 2; return true;
