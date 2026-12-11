@@ -186,6 +186,16 @@ bool choice_to_handles(const choice &c, HANDLE *devmode, HANDLE *devnames)
     if (!tt_printer_find(c.printer.c_str(), &d)) d.name = c.printer, d.port = wstr_of(u"PORTPROMPT:");
     tt_wstr out = c.to_file ? wstr_of(u"FILE:") : d.port;
     tt_wstr drv = wstr_of(u"winspool");
+    if (!d.name.empty()) {
+        UI("kernel32", GetProfileStringW, DWORD (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *, WCHAR *, DWORD));
+        UI("kernel32", WriteProfileStringW, BOOL (WINAPI *)(const WCHAR *, const WCHAR *, const WCHAR *));
+        WCHAR pbuf[16] = {};
+        if (GetProfileStringW_ && WriteProfileStringW_ &&
+            GetProfileStringW_((const WCHAR *)u"PrinterPorts", d.name.c_str(), (const WCHAR *)u"", pbuf, 16) == 0) {
+            tt_wstr entry = drv + wstr_of(u",") + d.port + wstr_of(u",15,45");
+            WriteProfileStringW_((const WCHAR *)u"PrinterPorts", d.name.c_str(), entry.c_str());
+        }
+    }
     size_t chars = 4 + drv.size() + 1 + d.name.size() + 1 + out.size() + 1;
     std::string a_drv, a_name, a_out;
     if (!c.wide) { a_drv = to_acp(drv); a_name = to_acp(d.name); a_out = to_acp(out); chars = 8 + a_drv.size() + 1 + a_name.size() + 1 + a_out.size() + 1; }

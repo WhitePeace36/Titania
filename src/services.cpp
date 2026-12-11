@@ -1487,19 +1487,22 @@ template <class C> static BOOL name_lookup(HANDLE scm, const C *raw_in, C *out, 
     if constexpr (sizeof(C) == 1) {
         std::string a = ua(r);
         o.assign(a.begin(), a.end());
-        if (display) {
-            /* Windows GetServiceDisplayNameA reports needed size in UTF-16 bytes (2 * wlen) on
-             * insufficient buffer and leaves *len unchanged on success (advapi32:service). */
-            tt::U16 w(r.c_str());
-            DWORD wbytes = (DWORD)(tt_wcslen(w.c_str()) * 2);
-            if (!out || *len < o.size() + 1) { *len = wbytes; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
-            memcpy(out, o.data(), o.size()); out[o.size()] = 0;
-            return TRUE;
-        }
+        /* Windows GetServiceDisplayNameA / GetServiceKeyNameA report needed size in UTF-16 bytes
+         * (2 * wlen) on insufficient buffer and leave *len unchanged on success (advapi32:service). */
+        tt::U16 w(r.c_str());
+        DWORD wbytes = (DWORD)(tt_wcslen(w.c_str()) * 2);
+        if (!out || *len < o.size() + 1) { *len = wbytes; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+        memcpy(out, o.data(), o.size()); out[o.size()] = 0;
+        return TRUE;
     } else {
         tt::U16 w(r.c_str()); o.assign(w.c_str(), w.c_str() + tt_wcslen(w.c_str()));
     }
-    if (!out || *len < o.size() + 1) { *len = (DWORD)o.size(); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    if (!out || *len < o.size() + 1) {
+        if (out && *len > 0 && tt_mem_writable(out, sizeof(C))) out[0] = 0;
+        *len = (DWORD)o.size();
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_);
+        return FALSE;
+    }
     memcpy(out, o.data(), o.size() * sizeof(C)); out[o.size()] = 0;
     *len = (DWORD)o.size();
     return TRUE;

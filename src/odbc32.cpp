@@ -3793,7 +3793,7 @@ static WINAPI BOOL tt_SQLConfigDriverW(HWND hwndParent, WORD fRequest, LPCWSTR l
         inst_push_error(ODBC_ERROR_COMPONENT_NOT_FOUND_, u"Component not found");
         return FALSE;
     }
-    if (fRequest == 4 /* ODBC_CONFIG_DRIVER */) {
+    if (fRequest == 3 /* ODBC_CONFIG_DRIVER */) {
         std::u16string args;
         if (!lpszArgs || !read_guest_wstr(lpszArgs, SQL_NTS_, args) || args.empty()) {
             reg_close(hk);

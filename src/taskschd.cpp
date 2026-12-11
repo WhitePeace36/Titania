@@ -1983,7 +1983,10 @@ HRESULT ts::register_task(const std::string &base, const std::string &name, Node
     }
     if (flags & VALIDATE_ONLY) return S_OK;
     bool dir; std::string h = host_path(p, &dir);
-    if (!h.empty() && dir) return TS_HR_WIN32(5);   /* a folder of that name */
+    if (!h.empty() && dir) {
+        if (rmdir(h.c_str()) == 0) set_folder_sd(join_path(p), "");
+        return TS_HR_WIN32(5);   /* a folder of that name (Win10+ removes an empty colliding folder) */
+    }
     if (!h.empty() && (flags & UPDATE)) if (HRESULT hr = may_change(join_path(p))) return hr;
     bool exists = !h.empty();
     if (exists && !(flags & UPDATE)) return ERR_ALREADY_EXISTS;
@@ -2143,7 +2146,7 @@ HRESULT create_service(const GUID &iid, void **out)
 HRESULT ts::delete_task(const std::string &base, const std::string &name)
 {
     std::vector<std::string> p;
-    if (HRESULT hr = split_path(base, name, &p)) return hr;
+    if (HRESULT hr = split_path(name.empty() ? "\\" : base, name.empty() ? base : name, &p)) return hr;
     if (p.empty()) return E_ACCESSDENIED_;
     bool dir; std::string h = host_path(p, &dir);
     if (h.empty()) return ERR_FILE_NOT_FOUND;
