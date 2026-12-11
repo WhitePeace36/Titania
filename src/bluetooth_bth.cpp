@@ -21,6 +21,7 @@ constexpr DWORD ERR_INSUFFICIENT_BUFFER_ = 122u;
 constexpr DWORD ERR_NO_MORE_ITEMS_       = 259u;
 constexpr DWORD ERR_NOT_FOUND_           = 1168u;
 constexpr DWORD ERR_CANCELLED_           = 1223u;
+constexpr DWORD ERR_REVISION_MISMATCH_   = 1306u;
 constexpr DWORD ERR_NOT_SUPPORTED_       = 50u;
 constexpr HRESULT HR_E_INVALIDARG_       = (HRESULT)0x80070057u;
 constexpr HRESULT HR_E_HANDLE_           = (HRESULT)0x80070006u;
@@ -117,7 +118,7 @@ enum : DWORD {
     SDP_ST_INT64_   = 0x0320,
     SDP_ST_INT128_  = 0x0420,
     SDP_ST_UUID16_  = 0x0130,
-    SDP_ST_UUID32_  = 0x0220,
+    SDP_ST_UUID32_  = 0x0230,
     SDP_ST_UUID128_ = 0x0430,
 };
 
@@ -174,8 +175,9 @@ static uint64_t read_be64(const BYTE *p)
     return ((uint64_t)read_be32(p) << 32) | read_be32(p + 4);
 }
 
-/* Parse a single SDP data element; optionally returns total consumed bytes (header + payload). */
-static DWORD parse_sdp_element(const BYTE *stream, ULONG stream_len, SDP_ELEMENT_DATA_ *out, ULONG *consumed_out)
+/* Parse a single SDP data element; optionally returns total consumed bytes and header length. */
+static DWORD parse_sdp_element(const BYTE *stream, ULONG stream_len, SDP_ELEMENT_DATA_ *out,
+                               ULONG *consumed_out, ULONG *hdr_len_out = nullptr)
 {
     if (!stream || stream_len == 0 || !out) return ERROR_INVALID_PARAMETER;
     if (!tt_mem_readable(stream, 1)) return ERROR_INVALID_PARAMETER;
@@ -270,11 +272,14 @@ static DWORD parse_sdp_element(const BYTE *stream, ULONG stream_len, SDP_ELEMENT
         d.data.booleanVal = val[0] ? 1u : 0u;
         break;
     case SDP_TYPE_STRING_:
-    case SDP_TYPE_SEQUENCE_:
-    case SDP_TYPE_ALTERNATIVE_:
     case SDP_TYPE_URL_:
         d.data.seq.value = (BYTE *)val;
         d.data.seq.length = payload_len;
+        break;
+    case SDP_TYPE_SEQUENCE_:
+    case SDP_TYPE_ALTERNATIVE_:
+        d.data.seq.value = (BYTE *)stream;
+        d.data.seq.length = total;
         break;
     default:
         return ERROR_INVALID_PARAMETER;
@@ -282,6 +287,7 @@ static DWORD parse_sdp_element(const BYTE *stream, ULONG stream_len, SDP_ELEMENT
 
     *out = d;
     if (consumed_out) *consumed_out = total;
+    if (hdr_len_out) *hdr_len_out = hdr_len;
     return ERROR_SUCCESS;
 }
 
@@ -301,15 +307,23 @@ static WINAPI DWORD tt_BluetoothSdpGetContainerElementData(const BYTE *pContaine
         !tt_mem_writable(pElement, sizeof(*pElement)) || !tt_mem_writable(pData, sizeof(*pData)))
         return ERROR_INVALID_PARAMETER;
 
+    SDP_ELEMENT_DATA_ outer{};
+    ULONG outer_total = 0, outer_hdr = 0;
+    DWORD outer_rc = parse_sdp_element(pContainerStream, cbContainerLength, &outer, &outer_total, &outer_hdr);
+    if (outer_rc != ERROR_SUCCESS ||
+        (outer.type != SDP_TYPE_SEQUENCE_ && outer.type != SDP_TYPE_ALTERNATIVE_))
+        return ERROR_INVALID_PARAMETER;
+
     uintptr_t base_u = (uintptr_t)pContainerStream;
-    if ((uintptr_t)cbContainerLength > UINTPTR_MAX - base_u) return ERROR_INVALID_PARAMETER;
-    uintptr_t cur_u = (*pElement == 0) ? base_u : *pElement;
-    if (cur_u < base_u || cur_u - base_u > (uintptr_t)cbContainerLength) return ERROR_INVALID_PARAMETER;
+    if ((uintptr_t)outer_total > UINTPTR_MAX - base_u) return ERROR_INVALID_PARAMETER;
+    uintptr_t cur_u = (*pElement == 0) ? (base_u + (uintptr_t)outer_hdr) : *pElement;
+    if (cur_u < base_u + (uintptr_t)outer_hdr || cur_u - base_u > (uintptr_t)outer_total)
+        return ERROR_INVALID_PARAMETER;
     ULONG off = (ULONG)(cur_u - base_u);
-    if (off == cbContainerLength) return ERR_NO_MORE_ITEMS_;
+    if (off == outer_total) return ERR_NO_MORE_ITEMS_;
 
     ULONG consumed = 0;
-    DWORD rc = parse_sdp_element(pContainerStream + off, cbContainerLength - off, pData, &consumed);
+    DWORD rc = parse_sdp_element(pContainerStream + off, outer_total - off, pData, &consumed);
     if (rc != ERROR_SUCCESS) return rc;
     *pElement = base_u + (uintptr_t)(off + consumed);
     return ERROR_SUCCESS;
@@ -323,12 +337,12 @@ static WINAPI DWORD tt_BluetoothSdpGetAttributeValue(const BYTE *pRecordStream, 
         return ERROR_INVALID_PARAMETER;
 
     SDP_ELEMENT_DATA_ outer{};
-    ULONG outer_consumed = 0;
-    DWORD rc = parse_sdp_element(pRecordStream, cbRecordLength, &outer, &outer_consumed);
+    ULONG outer_consumed = 0, outer_hdr = 0;
+    DWORD rc = parse_sdp_element(pRecordStream, cbRecordLength, &outer, &outer_consumed, &outer_hdr);
     if (rc != ERROR_SUCCESS || outer.type != SDP_TYPE_SEQUENCE_) return ERROR_INVALID_PARAMETER;
 
-    const BYTE *cur = outer.data.seq.value;
-    ULONG rem = outer.data.seq.length;
+    const BYTE *cur = pRecordStream + outer_hdr;
+    ULONG rem = outer_consumed - outer_hdr;
     while (rem > 0) {
         SDP_ELEMENT_DATA_ id_el{}, val_el{};
         ULONG c1 = 0, c2 = 0;
@@ -355,15 +369,15 @@ static WINAPI BOOL tt_BluetoothSdpEnumAttributes(const BYTE *pSDPStream, ULONG c
         return FALSE;
     }
     SDP_ELEMENT_DATA_ outer{};
-    ULONG outer_consumed = 0;
-    if (parse_sdp_element(pSDPStream, cbStreamSize, &outer, &outer_consumed) != ERROR_SUCCESS ||
+    ULONG outer_consumed = 0, outer_hdr = 0;
+    if (parse_sdp_element(pSDPStream, cbStreamSize, &outer, &outer_consumed, &outer_hdr) != ERROR_SUCCESS ||
         outer.type != SDP_TYPE_SEQUENCE_) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
 
-    const BYTE *cur = outer.data.seq.value;
-    ULONG rem = outer.data.seq.length;
+    const BYTE *cur = pSDPStream + outer_hdr;
+    ULONG rem = outer_consumed - outer_hdr;
     while (rem > 0) {
         SDP_ELEMENT_DATA_ id_el{}, val_el{};
         ULONG c1 = 0, c2 = 0;
@@ -425,8 +439,12 @@ static WINAPI DWORD tt_BluetoothSdpGetString(const BYTE *pRecordStream, ULONG cb
 static WINAPI HANDLE tt_BluetoothFindFirstRadio(const BLUETOOTH_FIND_RADIO_PARAMS_ *pbtfrp, HANDLE *phRadio)
 {
     if (!pbtfrp || !phRadio || !tt_mem_readable(pbtfrp, sizeof(*pbtfrp)) ||
-        !tt_mem_writable(phRadio, sizeof(*phRadio)) || pbtfrp->dwSize != sizeof(*pbtfrp)) {
+        !tt_mem_writable(phRadio, sizeof(*phRadio))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    if (pbtfrp->dwSize != sizeof(*pbtfrp)) {
+        tt_set_last_error(ERR_REVISION_MISMATCH_);
         return nullptr;
     }
     *phRadio = nullptr;
@@ -453,9 +471,12 @@ static WINAPI HANDLE tt_BluetoothFindFirstDevice(const BLUETOOTH_DEVICE_SEARCH_P
                                                  BLUETOOTH_DEVICE_INFO_ *pbtdi)
 {
     if (!pbtsp || !pbtdi || !tt_mem_readable(pbtsp, sizeof(*pbtsp)) ||
-        !tt_mem_writable(pbtdi, sizeof(*pbtdi)) ||
-        pbtsp->dwSize != sizeof(*pbtsp) || pbtdi->dwSize != sizeof(*pbtdi)) {
+        !tt_mem_writable(pbtdi, sizeof(*pbtdi))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    if (pbtsp->dwSize != sizeof(*pbtsp) || pbtdi->dwSize != sizeof(*pbtdi)) {
+        tt_set_last_error(ERR_REVISION_MISMATCH_);
         return nullptr;
     }
     tt_set_last_error(ERR_NO_MORE_ITEMS_);
@@ -464,11 +485,14 @@ static WINAPI HANDLE tt_BluetoothFindFirstDevice(const BLUETOOTH_DEVICE_SEARCH_P
 
 static WINAPI BOOL tt_BluetoothFindNextDevice(HANDLE hFind, BLUETOOTH_DEVICE_INFO_ *pbtdi)
 {
+    if (!hFind) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
     if (!pbtdi || !tt_mem_writable(pbtdi, sizeof(*pbtdi)) || pbtdi->dwSize != sizeof(*pbtdi)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    (void)hFind;
     tt_set_last_error(ERROR_INVALID_HANDLE);
     return FALSE;
 }
@@ -625,9 +649,11 @@ static WINAPI DWORD tt_BluetoothSendAuthenticationResponse(HANDLE hRadio, const 
 
 static WINAPI DWORD tt_BluetoothSendAuthenticationResponseEx(HANDLE hRadio, void *pauthResponse)
 {
-    (void)hRadio;
     if (!pauthResponse || !tt_mem_readable(pauthResponse, 16)) return ERROR_INVALID_PARAMETER;
-    return ERR_NOT_FOUND_;
+    uint32_t auth_method = 0;
+    memcpy(&auth_method, (const BYTE *)pauthResponse + 8, sizeof(auth_method));
+    if (auth_method < 1u || auth_method > 4u) return ERROR_INVALID_PARAMETER;
+    return hRadio ? ERR_NOT_FOUND_ : ERR_NO_MORE_ITEMS_;
 }
 
 /* ---- 4. Services, UI, Browse/Class/Profile/Protocol Enumerations ---- */
@@ -776,8 +802,8 @@ static WINAPI HRESULT tt_BluetoothGATTGetServices(HANDLE hDevice, USHORT Service
                                                   USHORT *ServicesBufferActual, ULONG Flags)
 {
     (void)ServicesBufferCount; (void)ServicesBuffer; (void)Flags;
-    if (!ServicesBufferActual || !tt_mem_writable(ServicesBufferActual, sizeof(*ServicesBufferActual)))
-        return HR_E_INVALIDARG_;
+    if (!ServicesBufferActual) return HR_E_POINTER_;
+    if (!tt_mem_writable(ServicesBufferActual, sizeof(*ServicesBufferActual))) return HR_E_INVALIDARG_;
     *ServicesBufferActual = 0;
     if (!hDevice || hDevice == INVALID_HANDLE_VALUE) return HR_E_HANDLE_;
     return HR_E_HANDLE_;
@@ -787,7 +813,8 @@ static WINAPI HRESULT tt_BluetoothGATTGetCharacteristics(HANDLE hDevice, void *S
                                                          USHORT *Actual, ULONG Flags)
 {
     (void)Service; (void)Count; (void)Buffer; (void)Flags;
-    if (!Actual || !tt_mem_writable(Actual, sizeof(*Actual))) return HR_E_INVALIDARG_;
+    if (!Actual) return HR_E_POINTER_;
+    if (!tt_mem_writable(Actual, sizeof(*Actual))) return HR_E_INVALIDARG_;
     *Actual = 0;
     if (!hDevice || hDevice == INVALID_HANDLE_VALUE) return HR_E_HANDLE_;
     return HR_E_HANDLE_;
@@ -797,7 +824,8 @@ static WINAPI HRESULT tt_BluetoothGATTGetCharacteristicValue(HANDLE hDevice, voi
                                                               void *ValueBuffer, USHORT *ValueSizeRequired, ULONG Flags)
 {
     (void)Characteristic; (void)DataSize; (void)ValueBuffer; (void)Flags;
-    if (!ValueSizeRequired || !tt_mem_writable(ValueSizeRequired, sizeof(*ValueSizeRequired))) return HR_E_INVALIDARG_;
+    if (!ValueSizeRequired) return HR_E_POINTER_;
+    if (!tt_mem_writable(ValueSizeRequired, sizeof(*ValueSizeRequired))) return HR_E_INVALIDARG_;
     *ValueSizeRequired = 0;
     if (!hDevice || hDevice == INVALID_HANDLE_VALUE) return HR_E_HANDLE_;
     return HR_E_HANDLE_;
@@ -807,7 +835,8 @@ static WINAPI HRESULT tt_BluetoothGATTGetDescriptors(HANDLE hDevice, void *Chara
                                                      USHORT *Actual, ULONG Flags)
 {
     (void)Characteristic; (void)Count; (void)Buffer; (void)Flags;
-    if (!Actual || !tt_mem_writable(Actual, sizeof(*Actual))) return HR_E_INVALIDARG_;
+    if (!Actual) return HR_E_POINTER_;
+    if (!tt_mem_writable(Actual, sizeof(*Actual))) return HR_E_INVALIDARG_;
     *Actual = 0;
     if (!hDevice || hDevice == INVALID_HANDLE_VALUE) return HR_E_HANDLE_;
     return HR_E_HANDLE_;
@@ -817,7 +846,8 @@ static WINAPI HRESULT tt_BluetoothGATTGetDescriptorValue(HANDLE hDevice, void *D
                                                          void *ValueBuffer, USHORT *ValueSizeRequired, ULONG Flags)
 {
     (void)Descriptor; (void)DataSize; (void)ValueBuffer; (void)Flags;
-    if (!ValueSizeRequired || !tt_mem_writable(ValueSizeRequired, sizeof(*ValueSizeRequired))) return HR_E_INVALIDARG_;
+    if (!ValueSizeRequired) return HR_E_POINTER_;
+    if (!tt_mem_writable(ValueSizeRequired, sizeof(*ValueSizeRequired))) return HR_E_INVALIDARG_;
     *ValueSizeRequired = 0;
     if (!hDevice || hDevice == INVALID_HANDLE_VALUE) return HR_E_HANDLE_;
     return HR_E_HANDLE_;
@@ -827,7 +857,8 @@ static WINAPI HRESULT tt_BluetoothGATTGetIncludedServices(HANDLE hDevice, void *
                                                           USHORT *Actual, ULONG Flags)
 {
     (void)ParentService; (void)Count; (void)Buffer; (void)Flags;
-    if (!Actual || !tt_mem_writable(Actual, sizeof(*Actual))) return HR_E_INVALIDARG_;
+    if (!Actual) return HR_E_POINTER_;
+    if (!tt_mem_writable(Actual, sizeof(*Actual))) return HR_E_INVALIDARG_;
     *Actual = 0;
     if (!hDevice || hDevice == INVALID_HANDLE_VALUE) return HR_E_HANDLE_;
     return HR_E_HANDLE_;

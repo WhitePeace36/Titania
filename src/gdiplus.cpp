@@ -357,6 +357,9 @@ WINAPI GpStatus notification_hook(ULONG_PTR *token)
 WINAPI void notification_unhook(ULONG_PTR) {}
 }
 
+static int startup_refs = 0;
+bool gp_initialized() { return __atomic_load_n(&startup_refs, __ATOMIC_ACQUIRE) > 0; }
+
 static WINAPI GpStatus tt_GdiplusStartup(ULONG_PTR *token, const StartupInput *in, StartupOutput *out)
 {
     if (!token || !in) return InvalidParameter;
@@ -366,10 +369,17 @@ static WINAPI GpStatus tt_GdiplusStartup(ULONG_PTR *token, const StartupInput *i
         out->NotificationHook = in->SuppressBackgroundThread ? (void *)notification_hook : nullptr;
         out->NotificationUnhook = in->SuppressBackgroundThread ? (void *)notification_unhook : nullptr;
     }
+    __atomic_add_fetch(&startup_refs, 1, __ATOMIC_RELEASE);
     *token = __atomic_add_fetch(&startup_tokens, 1, __ATOMIC_RELAXED);
     return Ok;
 }
-static WINAPI void tt_GdiplusShutdown(ULONG_PTR) {}
+static WINAPI void tt_GdiplusShutdown(ULONG_PTR)
+{
+    int cur = __atomic_load_n(&startup_refs, __ATOMIC_ACQUIRE);
+    while (cur > 0) {
+        if (__atomic_compare_exchange_n(&startup_refs, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) break;
+    }
+}
 static WINAPI GpStatus tt_GdiplusNotificationHook(ULONG_PTR *token) { return notification_hook(token); }
 static WINAPI void tt_GdiplusNotificationUnhook(ULONG_PTR) {}
 static WINAPI void *tt_GdipAlloc(SIZE_T n) { return malloc(n ? n : 1); }

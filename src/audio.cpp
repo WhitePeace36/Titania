@@ -3026,6 +3026,7 @@ public:
         else if (riid == IID_IAudioMeterInformation) o = new (std::nothrow) Meter(d_, nullptr);
         else if (riid == IID_IDirectSound_ || riid == IID_IDirectSound8_) {
             if (d_->flow != eRender) return E_NOINTERFACE;
+            if (auto ll = api<void *(WINAPI *)(const char *)>("kernel32", "LoadLibraryA")) ll("dsound.dll");
             GUID dg = {};
             const GUID *pg = parse_guid_str(d_->guid.c_str(), &dg) ? &dg : nullptr;
             typedef HRESULT (WINAPI *dsc_fn)(const GUID *, void **, void *);
@@ -3033,6 +3034,7 @@ public:
             return fn ? fn(pg, out, nullptr) : E_NOINTERFACE;
         } else if (riid == IID_IDirectSoundCapture_) {
             if (d_->flow != eCapture) return E_NOINTERFACE;
+            if (auto ll = api<void *(WINAPI *)(const char *)>("kernel32", "LoadLibraryA")) ll("dsound.dll");
             GUID dg = {};
             const GUID *pg = parse_guid_str(d_->guid.c_str(), &dg) ? &dg : nullptr;
             typedef HRESULT (WINAPI *dscc_fn)(const GUID *, void **, void *);
@@ -3040,6 +3042,7 @@ public:
             return fn ? fn(pg, out, nullptr) : E_NOINTERFACE;
         } else if (riid == IID_IBaseFilter_) {
             if (d_->flow != eRender) return E_NOINTERFACE;
+            if (auto ll = api<void *(WINAPI *)(const char *)>("kernel32", "LoadLibraryA")) ll("quartz.dll");
             return tt_com_create(CLSID_DSoundRender_, riid, out);
         } else {
             TT_TRACE("audio: IMMDevice::Activate({%08x-%04x-...}) not supported\n", riid.d1, riid.d2);
@@ -3082,8 +3085,19 @@ public:
 };
 
 class DeviceEnumerator final : public tt::Com<DeviceEnumerator, IMMDeviceEnumerator> {
+    LONG sref_ = 1;
 public:
     DeviceEnumerator() { backend_init(); }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&sref_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG cur = __atomic_load_n(&sref_, __ATOMIC_ACQUIRE);
+        while (cur > 1) {
+            if (__atomic_compare_exchange_n(&sref_, &cur, cur - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                return (ULONG)(cur - 1);
+        }
+        return 1;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return qi(iid, out, { &IID_IMMDeviceEnumerator }); }
     HRESULT WINAPI EnumAudioEndpoints(int flow, DWORD mask, IMMDeviceCollection **out) override
     {
@@ -3165,11 +3179,10 @@ public:
 
 HRESULT create_enumerator(const GUID &iid, void **out)
 {
-    DeviceEnumerator *e = new (std::nothrow) DeviceEnumerator();
-    if (!e) return E_OUTOFMEMORY;
-    HRESULT hr = e->QueryInterface(iid, out);
-    e->Release();
-    return hr;
+    /* Windows MMDeviceEnumerator is a process-wide static singleton starting at ref 1,
+     * so the first CoCreateInstance returns ref 2 (Wine mmdevapi:mmdevenum). */
+    static DeviceEnumerator singleton;
+    return singleton.QueryInterface(iid, out);
 }
 
 } // namespace

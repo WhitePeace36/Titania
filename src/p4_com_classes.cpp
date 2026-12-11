@@ -30,6 +30,7 @@
 #include "oaidl.h"
 #include <pthread.h>
 #include <sys/sysinfo.h>
+#include <time.h>
 #include <unistd.h>
 #include <ctype.h>
 #include <limits.h>
@@ -46,6 +47,7 @@
 
 extern void tt_com_register_progid(const char *progid, const GUID *clsid);
 extern HRESULT tt_com_builtin_class_object(const GUID &clsid, const GUID &iid, void **out);
+extern "C" volatile int tt_process_exiting;
 
 namespace tt_p4_com {
 
@@ -77,6 +79,8 @@ static constexpr HRESULT SPERR_UNINITIALIZED_        = (HRESULT)0x80045001;
 static constexpr HRESULT SPERR_ALREADY_INITIALIZED_  = (HRESULT)0x80045002;
 static constexpr HRESULT SPERR_UNSUPPORTED_FORMAT_   = (HRESULT)0x80045003;
 static constexpr HRESULT SPERR_INVALID_REGISTRY_KEY_ = (HRESULT)0x80045040;
+static constexpr HRESULT SPERR_DEVICE_BUSY_          = (HRESULT)0x80045006;
+static constexpr HRESULT SP_AUDIO_STOPPED_           = (HRESULT)0x00045065;
 static constexpr HRESULT E_HANDLE_                   = (HRESULT)0x80070006;
 static constexpr HRESULT DISP_E_BADINDEX_            = (HRESULT)0x8002000B;
 static constexpr HRESULT DB_E_BADRECORDNUM_          = (HRESULT)0x80040E74;
@@ -947,6 +951,8 @@ static std::shared_ptr<DxDiagNode> build_dxdiag_tree()
     sys->add_str("szLanguagesEnglish", "English (Regional Setting: English)");
     sys->add_str("szLanguagesLocalized", "English (Regional Setting: English)");
     sys->add_str("szCSDVersion", "");
+    sys->add_str("szTimeLocalized", "1/1/2026, 00:00:00");
+    sys->add_str("szTimeEnglish", "1/1/2026, 00:00:00");
     sys->add_bool("bDebug", false);
     sys->add_bool("bBeta", false);
     sys->add_bool("bIsD3DDebugRuntime", false);
@@ -988,7 +994,9 @@ static std::shared_ptr<DxDiagNode> build_dxdiag_tree()
     gpu0->add_str("szDriverDateLocalized", "1/1/2026 00:00:00");
     gpu0->add_str("szMonitorName", "Generic PnP Monitor");
     gpu0->add_str("szMonitorMaxRes", "1920,1080");
-    gpu0->add_i4("iAdapter", 0);
+    gpu0->add_ui4("iAdapter", 0);
+    gpu0->add_bool("b3DAccelerationExists", true);
+    gpu0->add_bool("b3DAccelerationEnabled", true);
     gpu0->add_bool("bDDAccelerationEnabled", true);
     gpu0->add_bool("bNoHardware", false);
     gpu0->add_bool("bCanRenderWindow", true);
@@ -1006,6 +1014,7 @@ static std::shared_ptr<DxDiagNode> build_dxdiag_tree()
     auto snd0 = snd_devs->add_child("0");
     snd0->add_str("szDescription", "Primary Sound Driver");
     snd0->add_str("szDriverName", "hdaudio.sys");
+    snd0->add_str("szDriverPath", "C:\\Windows\\system32\\drivers\\hdaudio.sys");
     snd0->add_str("szDriverVersion", "10.00.19041.0001");
     snd0->add_str("szGuidDeviceID", "{00000000-0000-0000-0000-000000000000}");
     snd0->add_str("szHardwareID", "HDAUDIO\\FUNC_01");
@@ -1013,7 +1022,12 @@ static std::shared_ptr<DxDiagNode> build_dxdiag_tree()
     auto cap0 = cap_devs->add_child("0");
     cap0->add_str("szDescription", "Primary Sound Capture Driver");
     cap0->add_str("szDriverName", "hdaudio.sys");
+    cap0->add_str("szDriverPath", "C:\\Windows\\system32\\drivers\\hdaudio.sys");
     cap0->add_str("szGuidDeviceID", "{00000000-0000-0000-0000-000000000000}");
+    cap0->add_str("szHardwareID", "HDAUDIO\\FUNC_01");
+
+    /* DxDiag_DirectMusic (must precede DxDiag_DirectInput) */
+    root->add_child("DxDiag_DirectMusic");
 
     /* DxDiag_DirectInput */
     auto dinput = root->add_child("DxDiag_DirectInput");
@@ -1023,12 +1037,11 @@ static std::shared_ptr<DxDiagNode> build_dxdiag_tree()
     auto di1 = di_devs->add_child("1");
     di1->add_str("szInstanceName", "Keyboard");
 
-    /* Standard auxiliary containers */
-    root->add_child("DxDiag_DirectMusic");
+    /* Standard auxiliary containers (exact Windows root child order) */
     root->add_child("DxDiag_DirectPlay");
-    root->add_child("DxDiag_DirectShowFilters");
-    root->add_child("DxDiag_DirectXFiles");
     root->add_child("DxDiag_SystemDevices");
+    root->add_child("DxDiag_DirectXFiles");
+    root->add_child("DxDiag_DirectShowFilters");
     auto disks = root->add_child("DxDiag_LogicalDisks");
     auto disk0 = disks->add_child("0");
     disk0->add_str("szDriveLetter", "C:");
@@ -1065,7 +1078,10 @@ public:
     HRESULT WINAPI EnumChildContainerNames(DWORD dwIndex, WCHAR *pwszContainer, DWORD cchContainer) override
     {
         if (!pwszContainer || cchContainer == 0) return E_INVALIDARG;
-        if (dwIndex >= node_->children.size()) return E_INVALIDARG;
+        if (dwIndex >= node_->children.size()) {
+            if (tt_mem_writable(pwszContainer, sizeof(WCHAR))) pwszContainer[0] = 0;
+            return E_INVALIDARG;
+        }
         return write_wstr_buf(node_->children[dwIndex]->name, pwszContainer, cchContainer, DXDIAG_E_INSUFFICIENT_BUF_);
     }
 
@@ -1187,13 +1203,13 @@ public:
 
     HRESULT WINAPI GetRootContainer(IDxDiagContainer_ **ppInstance) override
     {
-        if (!ppInstance || !tt_mem_writable(ppInstance, sizeof(IDxDiagContainer_ *))) return E_INVALIDARG;
-        *ppInstance = nullptr;
         pthread_mutex_lock(&mu_);
         bool init = initialized_;
         std::shared_ptr<DxDiagNode> r = root_;
         pthread_mutex_unlock(&mu_);
         if (!init || !r) return CO_E_NOTINITIALIZED_;
+        if (!ppInstance || !tt_mem_writable(ppInstance, sizeof(IDxDiagContainer_ *))) return E_INVALIDARG;
+        *ppInstance = nullptr;
         auto *obj = new (std::nothrow) DxDiagContainerObj(std::move(r));
         if (!obj) return E_OUTOFMEMORY;
         *ppInstance = obj;
@@ -9076,6 +9092,14 @@ static std::u16string sp_default_voice_id()
 {
     return utf8_to_u16("HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\Voices\\Tokens\\TitaniaVoice");
 }
+static bool sp_is_spcat_audioout(const std::u16string &s)
+{
+    return ascii_ieq_cstr(s, "HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\AudioOutput");
+}
+static std::u16string sp_default_audioout_id()
+{
+    return utf8_to_u16("HKEY_LOCAL_MACHINE\\SOFTWARE\\Microsoft\\Speech\\AudioOutput\\Tokens\\TitaniaAudioOut");
+}
 static bool sp_parse_guid_str(const std::u16string &s, GUID *out)
 {
     /* Parse {XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX} */
@@ -10011,7 +10035,7 @@ public:
         }
         bool synth = false;
         if (err != 0) {
-            if (sp_is_spcat_voices(u)) {
+            if (sp_is_spcat_voices(u) || sp_is_spcat_audioout(u)) {
                 synth = true;
             } else {
                 return (err == 2 || err == 3) ? SPERR_NOT_FOUND_ : sp_reg_err_to_hr(err);
@@ -10154,6 +10178,12 @@ public:
         if (key_.GetStringValue(kDefDef, out) >= 0) return S_OK;
         if (sp_is_spcat_voices(cid)) {
             WCHAR *p = alloc_cotask_wstr(sp_default_voice_id());
+            if (!p) return E_OUTOFMEMORY;
+            *out = p;
+            return S_OK;
+        }
+        if (sp_is_spcat_audioout(cid)) {
+            WCHAR *p = alloc_cotask_wstr(sp_default_audioout_id());
             if (!p) return E_OUTOFMEMORY;
             *out = p;
             return S_OK;
@@ -10364,9 +10394,12 @@ public:
             err = sp_reg_open(root, reinterpret_cast<const WCHAR *>(sub.c_str()), SP_KEY_READ_, &hk);
         }
         bool synth = false;
+        bool synth_audioout = false;
         if (err != 0) {
             if (ascii_ieq(t, sp_default_voice_id())) {
                 synth = true;
+            } else if (ascii_ieq(t, sp_default_audioout_id())) {
+                synth_audioout = true;
             } else {
                 return (err == 2 || err == 3) ? SPERR_NOT_FOUND_ : sp_reg_err_to_hr(err);
             }
@@ -10382,6 +10415,7 @@ public:
         tok_id_ = std::move(t);
         synthetic_ = synth;
         if (synth) key_.reset_key(nullptr, false, sp_make_synthetic_voice_node());
+        else if (synth_audioout) key_.reset_key(nullptr, false, std::make_shared<SpDataKeyNode>());
         else key_.reset_key(hk, false);
         initialized_ = true;
         pthread_mutex_unlock(&mu_);
@@ -10408,9 +10442,9 @@ public:
         std::u16string c = cat_id_;
         pthread_mutex_unlock(&mu_);
         if (!init) return SPERR_UNINITIALIZED_;
+        if (c.empty()) return pp ? SPERR_INVALID_REGISTRY_KEY_ : E_POINTER;
         if (!pp || !tt_mem_writable(pp, sizeof(ISpObjectTokenCategory_ *))) return E_POINTER;
         *pp = nullptr;
-        if (c.empty()) return SPERR_INVALID_REGISTRY_KEY_;
         auto *cat = new (std::nothrow) SpObjectTokenCategoryObj();
         if (!cat) return E_OUTOFMEMORY;
         HRESULT hr = cat->SetId(reinterpret_cast<const WCHAR *>(c.c_str()), FALSE);
@@ -10502,11 +10536,34 @@ static ISpObjectToken_ *sp_create_token_iface(const std::u16string &cat_id, cons
     return static_cast<ISpObjectToken_ *>(o);
 }
 
+class SpResourceManagerObj;
+static pthread_mutex_t g_sp_rm_mu = PTHREAD_MUTEX_INITIALIZER;
+static SpResourceManagerObj *g_sp_rm = nullptr;
+
 class SpResourceManagerObj final : public tt::Com<SpResourceManagerObj, ISpResourceManager_> {
+    LONG sref_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::vector<std::pair<GUID, ComBox<IUnknown>>> objs_;
 public:
     ~SpResourceManagerObj() { pthread_mutex_destroy(&mu_); }
+
+    void addref_locked() { ++sref_; }
+    ULONG WINAPI AddRef() override
+    {
+        pthread_mutex_lock(&g_sp_rm_mu);
+        ULONG r = (ULONG)(++sref_);
+        pthread_mutex_unlock(&g_sp_rm_mu);
+        return r;
+    }
+    ULONG WINAPI Release() override
+    {
+        pthread_mutex_lock(&g_sp_rm_mu);
+        ULONG r = (ULONG)(--sref_);
+        if (r == 0 && g_sp_rm == this) g_sp_rm = nullptr;
+        pthread_mutex_unlock(&g_sp_rm_mu);
+        if (r == 0) delete this;
+        return r;
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -10840,6 +10897,13 @@ public:
 
 class SpMMAudioObj final : public tt::Com<SpMMAudioObj, ISpMMSysAudio_> {
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    pthread_cond_t cv_ = PTHREAD_COND_INITIALIZER;
+    bool is_in_ = false;
+    bool closing_ = false;
+    bool timer_started_ = false;
+    pthread_t timer_th_{};
+    HANDLE event_ = nullptr;
+    uint64_t play_end_ms_ = 0;
     GUID fmt_id_ = SPDFID_WaveFormatEx_;
     std::vector<uint8_t> wfx_blob_ = default_pcm_wfx_blob();
     SPAUDIOBUFFERINFO_ buf_info_ = { 50, 500, 0 };
@@ -10851,6 +10915,62 @@ class SpMMAudioObj final : public tt::Com<SpMMAudioObj, ISpMMSysAudio_> {
     ULONGLONG interest_ = 0;
     ULONGLONG queued_interest_ = 0;
     ComBox<ISpObjectToken_> token_;
+
+    static uint64_t mono_ms()
+    {
+        struct timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+    }
+    static void signal_ev(HANDLE ev, bool set)
+    {
+        if (!ev) return;
+        typedef BOOL (WINAPI *ev_fn)(HANDLE);
+        if (auto fn = lookup_fn<ev_fn>("kernel32", set ? "SetEvent" : "ResetEvent")) fn(ev);
+    }
+    HANDLE ensure_event_locked()
+    {
+        if (!event_) {
+            typedef HANDLE (WINAPI *ce_fn)(void *, BOOL, BOOL, const WCHAR *);
+            if (auto fn = lookup_fn<ce_fn>("kernel32", "CreateEventW"))
+                event_ = fn(nullptr, TRUE, TRUE, nullptr);
+        }
+        return event_;
+    }
+    static void *timer_main(void *arg)
+    {
+        auto *self = static_cast<SpMMAudioObj *>(arg);
+        pthread_mutex_lock(&self->mu_);
+        while (!self->closing_ && !__atomic_load_n(&tt_process_exiting, __ATOMIC_ACQUIRE)) {
+            if (self->play_end_ms_ == 0) {
+                struct timespec ts{};
+                clock_gettime(CLOCK_REALTIME, &ts);
+                ts.tv_nsec += 50000000L;
+                if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+                pthread_cond_timedwait(&self->cv_, &self->mu_, &ts);
+                continue;
+            }
+            uint64_t now = mono_ms();
+            if (now >= self->play_end_ms_) {
+                self->play_end_ms_ = 0;
+                HANDLE ev = self->event_;
+                pthread_mutex_unlock(&self->mu_);
+                signal_ev(ev, true);
+                pthread_mutex_lock(&self->mu_);
+                continue;
+            }
+            uint64_t rem = self->play_end_ms_ - now;
+            if (rem > 50) rem = 50;
+            struct timespec ts{};
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += (time_t)(rem / 1000ULL);
+            ts.tv_nsec += (long)((rem % 1000ULL) * 1000000ULL);
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+            pthread_cond_timedwait(&self->cv_, &self->mu_, &ts);
+        }
+        pthread_mutex_unlock(&self->mu_);
+        return nullptr;
+    }
 
     class EvSrcTearOff final : public ISpEventSource_ {
         SpMMAudioObj *p_;
@@ -10934,7 +11054,24 @@ class SpMMAudioObj final : public tt::Com<SpMMAudioObj, ISpMMSysAudio_> {
     EvSinkTearOff ev_sink_{ this };
     WithTokTearOff with_tok_{ this };
 public:
-    ~SpMMAudioObj() { pthread_mutex_destroy(&mu_); }
+    explicit SpMMAudioObj(bool is_in = false) : is_in_(is_in) {}
+    ~SpMMAudioObj()
+    {
+        pthread_mutex_lock(&mu_);
+        closing_ = true;
+        bool joined = timer_started_;
+        HANDLE ev = event_;
+        event_ = nullptr;
+        pthread_cond_signal(&cv_);
+        pthread_mutex_unlock(&mu_);
+        if (joined) pthread_join(timer_th_, nullptr);
+        if (ev) {
+            typedef BOOL (WINAPI *ch_fn)(HANDLE);
+            if (auto fn = lookup_fn<ch_fn>("kernel32", "CloseHandle")) fn(ev);
+        }
+        pthread_cond_destroy(&cv_);
+        pthread_mutex_destroy(&mu_);
+    }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -10965,6 +11102,29 @@ public:
     HRESULT WINAPI Write(const void *, ULONG cb, ULONG *w) override
     {
         if (w && !tt_mem_writable(w, sizeof(ULONG))) return STG_E_INVALIDPOINTER_;
+        pthread_mutex_lock(&mu_);
+        if (state_ != 3 /* SPAS_RUN */) {
+            pthread_mutex_unlock(&mu_);
+            if (w) *w = 0;
+            return SP_AUDIO_STOPPED_;
+        }
+        uint32_t avg = 0;
+        if (wfx_blob_.size() >= 12) memcpy(&avg, wfx_blob_.data() + 8, sizeof(avg));
+        uint64_t dur_ms = (avg > 0 && cb > 0) ? (((uint64_t)cb * 1000ULL + avg - 1) / avg) : 0;
+        if (dur_ms > 60000) dur_ms = 60000;
+        if (dur_ms > 0) {
+            HANDLE ev = ensure_event_locked();
+            if (!timer_started_ && !closing_) {
+                if (pthread_create(&timer_th_, nullptr, timer_main, this) == 0) timer_started_ = true;
+            }
+            if (timer_started_) {
+                uint64_t now = mono_ms();
+                play_end_ms_ = (play_end_ms_ > now ? play_end_ms_ : now) + dur_ms;
+                signal_ev(ev, false);
+                pthread_cond_signal(&cv_);
+            }
+        }
+        pthread_mutex_unlock(&mu_);
         if (w) *w = cb;
         return S_OK;
     }
@@ -11003,13 +11163,38 @@ public:
         if (!c) { *wave = nullptr; return E_OUTOFMEMORY; }
         *wave = c; return S_OK;
     }
-    HRESULT WINAPI SetState(DWORD s, ULONGLONG) override { pthread_mutex_lock(&mu_); state_ = s; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI SetState(DWORD s, ULONGLONG) override
+    {
+        HANDLE ev_to_set = nullptr;
+        pthread_mutex_lock(&mu_);
+        state_ = s;
+        if (s == 0 /* SPAS_CLOSED */ || s == 1 /* SPAS_STOP */) {
+            play_end_ms_ = 0;
+            ev_to_set = event_;
+            pthread_cond_signal(&cv_);
+        } else if (s == 3 /* SPAS_RUN */) {
+            play_end_ms_ = 0;
+            ev_to_set = ensure_event_locked();
+        }
+        pthread_mutex_unlock(&mu_);
+        if (ev_to_set) signal_ev(ev_to_set, true);
+        return S_OK;
+    }
     HRESULT WINAPI SetFormat(const GUID &g, const WAVEFORMATEX_ *w) override
     {
         if (!tt_mem_readable(tt_refiid_ptr(g), sizeof(GUID))) return E_INVALIDARG;
         std::vector<uint8_t> blob;
         if (!read_wfx_blob(w, &blob)) return E_INVALIDARG;
-        pthread_mutex_lock(&mu_); fmt_id_ = g; wfx_blob_ = std::move(blob); pthread_mutex_unlock(&mu_); return S_OK;
+        pthread_mutex_lock(&mu_);
+        if (state_ != 0 /* SPAS_CLOSED */) {
+            bool same = (g == fmt_id_) && (blob == wfx_blob_);
+            pthread_mutex_unlock(&mu_);
+            return same ? S_OK : SPERR_DEVICE_BUSY_;
+        }
+        fmt_id_ = g;
+        wfx_blob_ = std::move(blob);
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
     }
     HRESULT WINAPI GetStatus(SPAUDIOSTATUS_ *st) override
     {
@@ -11029,13 +11214,36 @@ public:
         pthread_mutex_lock(&mu_); *b = buf_info_; pthread_mutex_unlock(&mu_); return S_OK;
     }
     HRESULT WINAPI GetDefaultFormat(GUID *g, WAVEFORMATEX_ **w) override { return GetFormat(g, w); }
-    HANDLE  WINAPI EventHandle() override { return nullptr; }
+    HANDLE  WINAPI EventHandle() override
+    {
+        pthread_mutex_lock(&mu_);
+        HANDLE ev = ensure_event_locked();
+        pthread_mutex_unlock(&mu_);
+        return ev;
+    }
     HRESULT WINAPI GetVolumeLevel(ULONG *l) override { if (!l || !tt_mem_writable(l, sizeof(ULONG))) return E_POINTER; pthread_mutex_lock(&mu_); *l = vol_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI SetVolumeLevel(ULONG l) override { if (l > 10000) return E_INVALIDARG; pthread_mutex_lock(&mu_); vol_ = l; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI GetBufferNotifySize(ULONG *s) override { if (!s || !tt_mem_writable(s, sizeof(ULONG))) return E_POINTER; pthread_mutex_lock(&mu_); *s = notify_sz_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI SetBufferNotifySize(ULONG s) override { pthread_mutex_lock(&mu_); notify_sz_ = s; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI GetDeviceId(UINT *id) override { if (!id || !tt_mem_writable(id, sizeof(UINT))) return E_POINTER; pthread_mutex_lock(&mu_); *id = dev_id_; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI SetDeviceId(UINT id) override { pthread_mutex_lock(&mu_); dev_id_ = id; pthread_mutex_unlock(&mu_); return S_OK; }
+    HRESULT WINAPI SetDeviceId(UINT id) override
+    {
+        if (id != (UINT)-1) {
+            typedef UINT (WINAPI *nd_fn)();
+            if (auto fn = lookup_fn<nd_fn>("winmm", is_in_ ? "waveInGetNumDevs" : "waveOutGetNumDevs")) {
+                if (id >= fn()) return E_INVALIDARG;
+            }
+        }
+        pthread_mutex_lock(&mu_);
+        if (state_ != 0 /* SPAS_CLOSED */) {
+            bool same = (id == dev_id_);
+            pthread_mutex_unlock(&mu_);
+            return same ? S_OK : SPERR_DEVICE_BUSY_;
+        }
+        dev_id_ = id;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
     HRESULT WINAPI GetMMHandle(void **h) override { if (!h || !tt_mem_writable(h, sizeof(void *))) return E_POINTER; *h = nullptr; return E_FAIL; }
     HRESULT WINAPI GetLineId(UINT *id) override { if (!id || !tt_mem_writable(id, sizeof(UINT))) return E_POINTER; pthread_mutex_lock(&mu_); *id = line_id_; pthread_mutex_unlock(&mu_); return S_OK; }
     HRESULT WINAPI SetLineId(UINT id) override { pthread_mutex_lock(&mu_); line_id_ = id; pthread_mutex_unlock(&mu_); return S_OK; }
@@ -12516,12 +12724,30 @@ static HRESULT create_mmc_ver(const GUID &i, void **o) { return create_com_obj<M
 static HRESULT create_sp_datakey(const GUID &i, void **o) { return create_com_obj<SpDataKeyObj>(i, o); }
 static HRESULT create_sp_filestream(const GUID &i, void **o) { return create_com_obj<SpStreamObj>(i, o, true); }
 static HRESULT create_sp_mmaudio_enum(const GUID &i, void **o) { return create_com_obj<SpObjectTokenEnumObj>(i, o); }
-static HRESULT create_sp_mmaudio_in(const GUID &i, void **o) { return create_com_obj<SpMMAudioObj>(i, o); }
-static HRESULT create_sp_mmaudio_out(const GUID &i, void **o) { return create_com_obj<SpMMAudioObj>(i, o); }
+static HRESULT create_sp_mmaudio_in(const GUID &i, void **o) { return create_com_obj<SpMMAudioObj>(i, o, true); }
+static HRESULT create_sp_mmaudio_out(const GUID &i, void **o) { return create_com_obj<SpMMAudioObj>(i, o, false); }
 static HRESULT create_sp_obj_token(const GUID &i, void **o) { return create_com_obj<SpObjectTokenObj>(i, o); }
 static HRESULT create_sp_obj_tokcat(const GUID &i, void **o) { return create_com_obj<SpObjectTokenCategoryObj>(i, o); }
 static HRESULT create_sp_obj_tokenum(const GUID &i, void **o) { return create_com_obj<SpObjectTokenEnumObj>(i, o); }
-static HRESULT create_sp_res_mgr(const GUID &i, void **o) { return create_com_obj<SpResourceManagerObj>(i, o); }
+static HRESULT create_sp_res_mgr(const GUID &i, void **o)
+{
+    if (!o || !tt_mem_writable(o, sizeof(void *))) return E_POINTER;
+    *o = nullptr;
+    SpResourceManagerObj *p = nullptr;
+    pthread_mutex_lock(&g_sp_rm_mu);
+    if (g_sp_rm) {
+        p = g_sp_rm;
+        p->addref_locked();
+    } else {
+        p = new (std::nothrow) SpResourceManagerObj();
+        if (p) g_sp_rm = p;
+    }
+    pthread_mutex_unlock(&g_sp_rm_mu);
+    if (!p) return E_OUTOFMEMORY;
+    HRESULT hr = p->QueryInterface(i, o);
+    p->Release();
+    return hr;
+}
 static HRESULT create_sp_shared_reco(const GUID &i, void **o) { return create_com_obj<SpSharedRecognizerObj>(i, o); }
 static HRESULT create_sp_stream(const GUID &i, void **o) { return create_com_obj<SpStreamObj>(i, o, false); }
 static HRESULT create_sp_voice(const GUID &i, void **o) { return create_com_obj<SpVoiceObj>(i, o); }

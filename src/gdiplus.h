@@ -90,6 +90,7 @@ struct GpBitmap : GpImage {
 };
 
 GpStatus gp_status(HRESULT hr);
+bool gp_initialized();
 /* metafiles (src/gdiplus_metafile.cpp) */
 GpMeta *gp_meta_clone(const GpMeta *m);
 void gp_meta_free(GpMeta *m);

@@ -1938,7 +1938,7 @@ public:
     }
     HRESULT WINAPI Initialize(HINSTANCE inst, DWORD ver) override
     {
-        if (!inst) return DIERR_INVALIDPARAM;
+        if (!inst && ver != 0x300) return DIERR_INVALIDPARAM;
         if (!ver) return DIERR_NOTINITIALIZED;
         if (ver > 0x700) return DIERR_OLDDIRECTINPUTVERSION;
         if (ver != 0x300 && ver != 0x500 && ver != 0x50A && ver != 0x5B2 && ver != 0x602 && ver != 0x61A && ver != 0x700) return DIERR_BETADIRECTINPUTVERSION;
@@ -2404,9 +2404,9 @@ static WINAPI HRESULT tt_DirectInput8Create(HINSTANCE inst, DWORD ver, const GUI
         *out = nullptr;
         return new_dinput(IID_IUnknown, out, true, outer);
     }
-    if (!(*iid == IID_IDirectInput8A || *iid == IID_IDirectInput8W)) return DIERR_NOINTERFACE;
     if (!out) return E_POINTER_;
     *out = nullptr;
+    if (!(*iid == IID_IDirectInput8A || *iid == IID_IDirectInput8W)) return DIERR_NOINTERFACE;
     tt::IUnknown *u = nullptr;
     HRESULT hr = new_dinput(*iid, (void **)&u, true);
     if (hr) return hr;

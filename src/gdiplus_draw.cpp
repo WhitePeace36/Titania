@@ -295,6 +295,8 @@ struct Paint {
     mutable size_t pg_hit = 0;
     /* hatch: the pattern from the rendering origin */
     BYTE rows[8] = {};
+    const uint16_t *hatch2 = nullptr;
+    uint32_t hc[4] = {};
     INT ox = 0, oy = 0;
     /* texture: device -> texture space, the premultiplied texels */
     GpMatrix inv;
@@ -307,9 +309,24 @@ struct Paint {
         : b(br), solid(premul(br->color))
     {
         if (b->type == BrushTypeHatchFill) {
-            hatch_rows(b->hatch, rows);
+            static const uint16_t kHatchFwd[8]  = { 0x4006, 0x0019, 0x0064, 0x0190, 0x0640, 0x1900, 0x6400, 0x9001 };
+            static const uint16_t kHatchBwd[8]  = { 0x9001, 0x6400, 0x1900, 0x0640, 0x0190, 0x0064, 0x0019, 0x4006 };
+            static const uint16_t kHatchDiag[8] = { 0x9006, 0x6419, 0x1964, 0x0690, 0x0690, 0x1964, 0x6419, 0x9006 };
             ox = origin_x; oy = origin_y;
             c1 = premul(b->color); c2 = premul(b->color2);
+            if (b->hatch == 2 || b->hatch == 3 || b->hatch == 5) {
+                hatch2 = b->hatch == 2 ? kHatchFwd : b->hatch == 3 ? kHatchBwd : kHatchDiag;
+                static const UINT wts[4] = { 0, 64, 234, 255 };
+                for (int k = 0; k < 4; k++) {
+                    UINT w = wts[k];
+                    auto blend = [&](int sh) {
+                        return ((((b->color2 >> sh) & 0xffu) * (255u - w) + ((b->color >> sh) & 0xffu) * w + 127u) / 255u) << sh;
+                    };
+                    hc[k] = premul(blend(0) | blend(8) | blend(16) | blend(24));
+                }
+            } else {
+                hatch_rows(b->hatch, rows);
+            }
             return;
         }
         if (b->type == BrushTypeTextureFill) {
@@ -421,8 +438,6 @@ struct Paint {
     uint32_t sample(double u, double v) const
     {
         if (!bilinear) return texel(wrap_coord(u, tw, clamp, flipx), wrap_coord(v, th, clamp, flipy));
-        /* bilinear between the four texel centres around (u, v); texels outside a clamped texture are transparent */
-        u -= 0.5; v -= 0.5;
         if (!(u >= -1e15 && u <= 1e15 && v >= -1e15 && v <= 1e15)) return 0;
         double fu = floor(u), fv = floor(v);
         int64_t iu = (int64_t)fu, iv = (int64_t)fv;
@@ -456,6 +471,11 @@ struct Paint {
             for (INT i = 0; i < n; i++) out[i] = path_at(x0 + i + 0.5, y + 0.5);
             return;
         case BrushTypeHatchFill: {
+            if (hatch2) {
+                uint16_t r = hatch2[7 - (((UINT)y - (UINT)oy) & 7)];
+                for (INT i = 0; i < n; i++) out[i] = hc[(r >> (2 * (7 - (((UINT)x0 + (UINT)i - (UINT)ox) & 7)))) & 3];
+                return;
+            }
             BYTE r = rows[((UINT)y - (UINT)oy) & 7];
             for (INT i = 0; i < n; i++) out[i] = r & (0x80 >> (((UINT)x0 + (UINT)i - (UINT)ox) & 7)) ? c1 : c2;
             return;
@@ -486,7 +506,7 @@ struct Paint {
             }
             /* the general transform: the coordinates step by the matrix' x column per pixel */
             const REAL *m = inv.m;
-            double px = x0 + 0.5, py = y + 0.5;
+            double px = bilinear ? (double)x0 : (x0 + 0.5), py = bilinear ? (double)y : (y + 0.5);
             double u = px * m[0] + py * m[2] + m[4], v = px * m[1] + py * m[3] + m[5];
             for (INT i = 0; i < n; i++, u += m[0], v += m[1]) out[i] = sample(u, v);
             return;
@@ -1572,6 +1592,7 @@ static WINAPI GpStatus tt_GdipGetHatchBackgroundColor(GpBrush *b, ARGB *c) { if 
 static bool pen_unit_ok(INT u) { return u >= UnitWorld && u <= UnitMillimeter && u != UnitDisplay; }
 static WINAPI GpStatus tt_GdipCreatePen1(ARGB c, REAL w, INT unit, GpPen **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out || !pen_unit_ok(unit)) return InvalidParameter;
     *out = nullptr;
     GpPen *p = new (std::nothrow) GpPen();

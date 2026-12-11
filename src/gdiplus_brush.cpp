@@ -40,7 +40,8 @@ GpStatus get_blend(const GpBrush *b, REAL *f, REAL *p, INT n)
     if (!f || !p || n <= 0) return InvalidParameter;
     if ((size_t)n < b->blend_f.size()) return InsufficientBuffer;
     memcpy(f, b->blend_f.data(), b->blend_f.size() * sizeof(REAL));
-    memcpy(p, b->blend_p.data(), b->blend_p.size() * sizeof(REAL));
+    if (b->blend_f.size() > 1)
+        memcpy(p, b->blend_p.data(), b->blend_p.size() * sizeof(REAL));
     return Ok;
 }
 /* a bell curve of 33 points peaking at focus (Windows' SetSigmaBellShape) */
@@ -83,12 +84,11 @@ GpStatus set_preset(GpBrush *b, const ARGB *c, const REAL *p, INT n)
 }
 GpStatus get_preset(const GpBrush *b, ARGB *c, REAL *p, INT n)
 {
-    if (n < 0) return OutOfMemory;   /* Windows */
     if (!c || !p || n < 2) return InvalidParameter;
     if (b->preset_c.empty()) return GenericError;
-    if ((size_t)n != b->preset_c.size()) return InvalidParameter;
-    memcpy(c, b->preset_c.data(), n * sizeof(ARGB));
-    memcpy(p, b->preset_p.data(), n * sizeof(REAL));
+    if ((size_t)n < b->preset_c.size()) return InsufficientBuffer;
+    memcpy(c, b->preset_c.data(), b->preset_c.size() * sizeof(ARGB));
+    memcpy(p, b->preset_p.data(), b->preset_p.size() * sizeof(REAL));
     return Ok;
 }
 GpStatus xform_op(GpMatrix &m, const GpMatrix &op, INT order)
@@ -113,7 +113,7 @@ static WINAPI GpStatus tt_GdipGetLineBlendCount(GpBrush *b, INT *n) { if (!is_li
 static WINAPI GpStatus tt_GdipSetLineSigmaBlend(GpBrush *b, REAL focus, REAL scale) { return is_line(b) ? sigma_blend(b, focus, scale) : InvalidParameter; }
 static WINAPI GpStatus tt_GdipSetLineLinearBlend(GpBrush *b, REAL focus, REAL scale) { return is_line(b) ? linear_blend(b, focus, scale) : InvalidParameter; }
 static WINAPI GpStatus tt_GdipSetLinePresetBlend(GpBrush *b, const ARGB *c, const REAL *p, INT n) { return is_line(b) ? set_preset(b, c, p, n) : InvalidParameter; }
-static WINAPI GpStatus tt_GdipGetLinePresetBlend(GpBrush *b, ARGB *c, REAL *p, INT n) { if (n < 0) return OutOfMemory; return is_line(b) ? get_preset(b, c, p, n) : InvalidParameter; }
+static WINAPI GpStatus tt_GdipGetLinePresetBlend(GpBrush *b, ARGB *c, REAL *p, INT n) { return is_line(b) ? get_preset(b, c, p, n) : InvalidParameter; }
 static WINAPI GpStatus tt_GdipGetLinePresetBlendCount(GpBrush *b, INT *n) { if (!is_line(b) || !n) return InvalidParameter; *n = (INT)b->preset_c.size(); return Ok; }
 static WINAPI GpStatus tt_GdipSetLineGammaCorrection(GpBrush *b, BOOL on) { if (!is_line(b)) return InvalidParameter; b->gamma = on != 0; return Ok; }
 static WINAPI GpStatus tt_GdipGetLineGammaCorrection(GpBrush *b, BOOL *on) { if (!is_line(b) || !on) return InvalidParameter; *on = b->gamma; return Ok; }

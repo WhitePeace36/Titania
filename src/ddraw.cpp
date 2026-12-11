@@ -305,7 +305,7 @@ enum : HRESULT {
     DDERR_SURFACEALREADYATTACHED = DDH(410), DDERR_SURFACEBUSY = DDH(430), DDERR_SURFACELOST = DDH(450),
     DDERR_SURFACENOTATTACHED = DDH(460), DDERR_UNSUPPORTED = E_NOTIMPL, DDERR_VERTICALBLANKINPROGRESS = DDH(537),
     DDERR_INVALIDDIRECTDRAWGUID = DDH(561), DDERR_PRIMARYSURFACEALREADYEXISTS = DDH(564), DDERR_REGIONTOOSMALL = DDH(566),
-    DDERR_CLIPPERISUSINGHWND = DDH(567), DDERR_NOCLIPPERATTACHED = DDH(568), DDERR_NOPALETTEATTACHED = DDH(572),
+    DDERR_CLIPPERISUSINGHWND = DDH(567), DDERR_NOCLIPPERATTACHED = DDH(568), DDERR_HWNDALREADYSET = DDH(571), DDERR_NOPALETTEATTACHED = DDH(572),
     DDERR_BLTFASTCANTCLIP = DDH(574), DDERR_NOTAOVERLAYSURFACE = DDH(580), DDERR_EXCLUSIVEMODEALREADYSET = DDH(581),
     DDERR_NOTFLIPPABLE = DDH(582), DDERR_CANTDUPLICATE = DDH(583), DDERR_NOTLOCKED = DDH(584), DDERR_CANTCREATEDC = DDH(585),
     DDERR_NODC = DDH(586), DDERR_NOTPALETTIZED = DDH(589), DDERR_INVALIDSURFACETYPE = DDH(592), DDERR_DCALREADYCREATED = DDH(620), DDERR_MOREDATA = DDH(690),
@@ -407,6 +407,7 @@ struct W32 {
     LONG (WINAPI *SetWindowLongW)(HWND, int, LONG);
     BOOL (WINAPI *GetWindowRect)(HWND, RECT *);
     BOOL (WINAPI *SetWindowPos)(HWND, HWND, int, int, int, int, UINT);
+    BOOL (WINAPI *SetForegroundWindow)(HWND);
     int (WINAPI *GetSystemMetrics)(int);
     LONG (WINAPI *ChangeDisplaySettingsExW)(const WCHAR *, DEVMODEW_ *, HWND, DWORD, void *);
     BOOL (WINAPI *EnumDisplaySettingsW)(const WCHAR *, DWORD, DEVMODEW_ *);
@@ -432,7 +433,7 @@ void w32_load()
 #define G(fn) w32.fn = (decltype(w32.fn))tt_builtin_lookup("gdi32", #fn)
 #define K(fn) w32.fn = (decltype(w32.fn))tt_builtin_lookup("kernel32", #fn)
     U(GetDC); U(ReleaseDC); U(GetClientRect); U(ClientToScreen); U(IsWindow); U(GetWindowLongW); U(SetWindowLongW); U(GetWindowRect);
-    U(SetWindowPos); U(GetSystemMetrics); U(ChangeDisplaySettingsExW); U(EnumDisplaySettingsW);
+    U(SetWindowPos); U(SetForegroundWindow); U(GetSystemMetrics); U(ChangeDisplaySettingsExW); U(EnumDisplaySettingsW);
     G(CreateDIBSection); G(CreateCompatibleDC); G(SelectObject); G(DeleteDC); G(DeleteObject); G(SetDIBColorTable); G(BitBlt);
     K(CreateThread); K(CreateEventW); K(SetEvent); K(WaitForSingleObject); K(CloseHandle);
 #undef U
@@ -722,7 +723,9 @@ public:
 
 struct Surface {
     SurfIface ifs[5];
+    SurfIface ex_inner_ifs[2];              /* inner ddraw tear-offs returned by ddrawex IDirectDraw4::GetSurfaceFromDC */
     DirectDraw *dd;
+    int dd_ref_ver = 0;                     /* 4 or 7: parent interface refcount held by this root surface */
     Surface *root;                  /* complex surfaces count references on the root of their chain */
     LONG refs = 1;
     DDSD2 desc = {};                /* dwSize unused; caps, size, format, colour keys */
@@ -765,6 +768,7 @@ unsigned next_pal_version()
 struct Palette final : public IPal {
     LONG refs = 1;
     DirectDraw *dd = nullptr;
+    int dd_ref_ver = 0;
     DWORD flags = 0;
     int count = 0;
     PALETTEENTRY e[256] = {};
@@ -887,7 +891,8 @@ struct DirectDraw {
     DD7Iface i2, i3, i4, i7;        /* i3: IDirectDraw3 (IDirectDraw2 + GetSurfaceFromDC), ddrawex's objects only */
     D3D3Iface d3d3;
     D3D7Iface d3d7;
-    LONG refs = 1;                  /* the application's references (all interfaces) */
+    LONG refs = 1;                  /* total application references across all interfaces */
+    LONG ref1 = 0, ref2 = 0, ref3 = 0, ref4 = 0, ref7 = 0;
     LONG internal = 1;              /* + objects that point here; the application's references count as one */
     bool initialized = true;
     bool ex = false;                /* made by ddrawex's IDirectDrawFactory: answers IDirectDraw3 */
@@ -984,13 +989,14 @@ enum { GWL_STYLE_ = -16, GWL_EXSTYLE_ = -20, WS_CAPTION_ = 0xC00000, WS_THICKFRA
 /* A window change decided under g_lock and made after it: SetWindowLong/SetWindowPos send messages to the window's
  * thread, which may be in a DirectDraw call waiting for g_lock (a deadlock with the lock held) */
 struct WinOp {
-    HWND h = nullptr; LONG st = 0, ex = 0; HWND after = nullptr; RECT r = {}; UINT swp = 0;
+    HWND h = nullptr; LONG st = 0, ex = 0; HWND after = nullptr; RECT r = {}; UINT swp = 0; bool fg = false;
     void run() const
     {
         if (!h || !w32.IsWindow(h)) return;
         w32.SetWindowLongW(h, GWL_STYLE_, st);
         w32.SetWindowLongW(h, GWL_EXSTYLE_, ex);
         w32.SetWindowPos(h, after, r.left, r.top, r.right - r.left, r.bottom - r.top, swp);
+        if (fg && w32.SetForegroundWindow) w32.SetForegroundWindow(h);
     }
 };
 struct WinOps {
@@ -1015,7 +1021,8 @@ WinOp cover_screen(DirectDraw *d)
     op.ex = d->saved_exstyle & ~(WS_EX_DLGMODALFRAME_ | WS_EX_WINDOWEDGE_ | WS_EX_CLIENTEDGE_);
     op.after = (HWND)(intptr_t)-1 /* HWND_TOPMOST */;
     op.r = { 0, 0, (LONG)w, (LONG)h };
-    op.swp = SWP_FRAMECHANGED_ | SWP_SHOWWINDOW_ | SWP_NOACTIVATE_;
+    op.swp = SWP_FRAMECHANGED_ | SWP_SHOWWINDOW_;
+    op.fg = true;
     return op;
 }
 WinOp uncover_screen(DirectDraw *d)
@@ -1162,6 +1169,28 @@ void dd_last_release(DirectDraw *d)
     ops.run();
     dd_internal_release(d);
 }
+LONG *dd_ref_ptr(DirectDraw *d, int ver)
+{
+    switch (ver) {
+    case 1: return &d->ref1;
+    case 2: return &d->ref2;
+    case 3: return &d->ref3;
+    case 4: return &d->ref4;
+    default: return &d->ref7;
+    }
+}
+ULONG dd_iface_addref(DirectDraw *d, int ver)
+{
+    __atomic_add_fetch(&d->refs, 1, __ATOMIC_ACQ_REL);
+    return (ULONG)__atomic_add_fetch(dd_ref_ptr(d, ver), 1, __ATOMIC_ACQ_REL);
+}
+ULONG dd_iface_release(DirectDraw *d, int ver)
+{
+    LONG ir = __atomic_sub_fetch(dd_ref_ptr(d, ver), 1, __ATOMIC_ACQ_REL);
+    LONG tr = __atomic_sub_fetch(&d->refs, 1, __ATOMIC_ACQ_REL);
+    if (!tr) dd_last_release(d);
+    return (ULONG)(ir < 0 ? 0 : ir);
+}
 
 void surface_destroy(Surface *s);
 /* root and the surfaces of its complex structure (back buffers, mipmap levels), root first */
@@ -1187,7 +1216,18 @@ ULONG surf_release(Surface *s)
 {
     Surface *r = s->root;
     LONG n = __atomic_sub_fetch(&r->refs, 1, __ATOMIC_ACQ_REL);
-    if (!n) { Guard g; surface_destroy(r); }
+    if (!n) {
+        DirectDraw *d = nullptr;
+        int rv = 0;
+        {
+            Guard g;
+            d = r->dd;
+            rv = r->dd_ref_ver;
+            r->dd_ref_ver = 0;
+            surface_destroy(r);
+        }
+        if (d && rv) dd_iface_release(d, rv);
+    }
     return (ULONG)(n < 0 ? 0 : n);
 }
 void palette_release(Palette *p) { if (p) p->Release(); }
@@ -1289,6 +1329,8 @@ Surface *surface_new(DirectDraw *d, int ver)
 {
     Surface *s = new Surface();
     for (int i = 0; i < 5; i++) { s->ifs[i].s = s; s->ifs[i].ver = VERS[i]; }
+    s->ex_inner_ifs[0].s = s; s->ex_inner_ifs[0].ver = 1;
+    s->ex_inner_ifs[1].s = s; s->ex_inner_ifs[1].ver = 4;
     s->tex1.s = s; s->tex2.s = s;
     if (!g_surf_vptr) { g_surf_vptr = *(void **)&s->ifs[0]; g_tex1_vptr = *(void **)&s->tex1; g_tex2_vptr = *(void **)&s->tex2; }
     s->dd = d; s->root = s;
@@ -1460,6 +1502,7 @@ HRESULT create_surface(DirectDraw *d, int ver, DDSD2 *in, void **out, void *oute
             made[i]->attached_ver.push_back(0);
         }
     if (primary) d->primary = root;
+    if (ver == 4 || ver == 7) { root->dd_ref_ver = ver; dd_iface_addref(d, ver); }
     *out = surf_iface(root, ver < 4 ? 1 : ver);
     return DD_OK;
 }
@@ -1672,7 +1715,13 @@ HRESULT SurfIface::QueryInterface(const GUID &iid, void **out)
         }
         return E_NOINTERFACE;
     }
-    *out = surf_iface(s, v);
+    if (this == &s->ex_inner_ifs[0] || this == &s->ex_inner_ifs[1]) {
+        if (v == 1) *out = static_cast<ISurf *>(&s->ex_inner_ifs[0]);
+        else if (v == 4) *out = static_cast<ISurf *>(&s->ex_inner_ifs[1]);
+        else *out = surf_iface(s, v);
+    } else {
+        *out = surf_iface(s, v);
+    }
     surf_addref(s);
     return S_OK;
 }
@@ -2445,7 +2494,15 @@ HRESULT Palette::QueryInterface(const GUID &iid, void **out)
 ULONG Palette::Release()
 {
     LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL);
-    if (!r) { DirectDraw *d = dd; delete this; if (d) dd_internal_release(d); }
+    if (!r) {
+        DirectDraw *d = dd;
+        int rv = dd_ref_ver;
+        delete this;
+        if (d) {
+            if (rv) dd_iface_release(d, rv);
+            dd_internal_release(d);
+        }
+    }
     return (ULONG)r;
 }
 HRESULT Palette::GetCaps(DWORD *caps)
@@ -2620,16 +2677,11 @@ template <class B> HRESULT DDImpl<B>::QueryInterface(const GUID &iid, void **out
         return E_NOINTERFACE;
     }
     *out = dd_iface(d, v);
-    AddRef();
+    dd_iface_addref(d, v);
     return S_OK;
 }
-template <class B> ULONG DDImpl<B>::AddRef() { return (ULONG)__atomic_add_fetch(&d->refs, 1, __ATOMIC_ACQ_REL); }
-template <class B> ULONG DDImpl<B>::Release()
-{
-    LONG r = __atomic_sub_fetch(&d->refs, 1, __ATOMIC_ACQ_REL);
-    if (!r) dd_last_release(d);
-    return (ULONG)(r < 0 ? 0 : r);
-}
+template <class B> ULONG DDImpl<B>::AddRef() { return dd_iface_addref(d, ver); }
+template <class B> ULONG DDImpl<B>::Release() { return dd_iface_release(d, ver); }
 template <class B> HRESULT DDImpl<B>::CreateClipper(DWORD flags, void **out, void *outer)
 {
     if (!out) return DDERR_INVALIDPARAMS;
@@ -2657,6 +2709,7 @@ template <class B> HRESULT DDImpl<B>::CreatePalette(DWORD flags, PALETTEENTRY *e
     Palette *p = new Palette();
     if (!g_pal_vptr) g_pal_vptr = *(void **)p;
     p->dd = d; dd_internal_addref(d);
+    if (ver == 4 || ver == 7) { p->dd_ref_ver = ver; dd_iface_addref(d, ver); }
     p->flags = flags;
     p->count = size == DDPCAPS_8BIT ? 256 : size == DDPCAPS_4BIT ? 16 : size == DDPCAPS_2BIT ? 4 : 2;
     if (flags & DDPCAPS_8BITENTRIES) for (int i = 0; i < p->count; i++) p->e[i] = { ((BYTE *)e)[i], 0, 0, 0 };
@@ -2682,6 +2735,7 @@ template <class B> HRESULT DDImpl<B>::DuplicateSurface(void *sp, void **out)
     if (!s || s->dd != d) return DDERR_INVALIDPARAMS;
     if ((s->desc.caps.dwCaps & (DDSCAPS_PRIMARYSURFACE | DDSCAPS_FLIP | DDSCAPS_COMPLEX)) || s->client_mem) return DDERR_CANTDUPLICATE;
     Surface *n = surface_new(d, ver);
+    if (ver == 4 || ver == 7) { n->dd_ref_ver = ver; dd_iface_addref(d, ver); }
     n->desc = s->desc; n->fmt = s->fmt; n->st = s->st; s->st->refs++;
     n->desc.dwFlags &= ~(DDSD_CKSRCBLT | DDSD_CKDESTBLT);
     *out = surf_iface(n, ver < 4 ? 1 : ver);
@@ -2717,7 +2771,13 @@ template <class B> HRESULT DDImpl<B>::EnumDisplayModes(DWORD flags, DDSD2 *filte
                     if ((filter->dwFlags & DDSD_WIDTH) && filter->dwWidth != m.w) continue;
                     if ((filter->dwFlags & DDSD_HEIGHT) && filter->dwHeight != m.h) continue;
                     if ((filter->dwFlags & DDSD_PIXELFORMAT) && filter->pf.dwRGBBitCount != bpp) continue;
-                    if ((filter->dwFlags & DDSD_REFRESHRATE) && filter->dwMipMapCount && filter->dwMipMapCount != rate) continue;
+                    if ((filter->dwFlags & DDSD_REFRESHRATE) && filter->dwMipMapCount) {
+                        if (flags & DDEDM_REFRESHRATES) {
+                            if (filter->dwMipMapCount != rate) continue;
+                        } else if (filter->dwMipMapCount != 60 && filter->dwMipMapCount != refresh_hz()) {
+                            continue;
+                        }
+                    }
                 }
                 DDSD2 o;
                 fill_mode_desc(&o, size, m.w, m.h, bpp, rate);
@@ -2911,17 +2971,16 @@ template <class B> HRESULT DDImpl<B>::set_coop(HWND h, DWORD flags, WinOps &ops)
     const DWORD known = DDSCL_FULLSCREEN | DDSCL_ALLOWREBOOT | DDSCL_NOWINDOWCHANGES | DDSCL_NORMAL | DDSCL_EXCLUSIVE | DDSCL_ALLOWMODEX |
                         DDSCL_SETFOCUSWINDOW | DDSCL_SETDEVICEWINDOW | DDSCL_CREATEDEVICEWINDOW | DDSCL_MULTITHREADED | DDSCL_FPUSETUP | DDSCL_FPUPRESERVE;
     if (flags & ~known) return DDERR_INVALIDPARAMS;
-    if (flags & (DDSCL_SETFOCUSWINDOW | DDSCL_SETDEVICEWINDOW | DDSCL_CREATEDEVICEWINDOW)) {
-        if (ver != 7) return DDERR_INVALIDPARAMS;
-        if ((flags & DDSCL_SETFOCUSWINDOW) && !(flags & (DDSCL_NORMAL | DDSCL_EXCLUSIVE))) {   /* only names the focus window */
-            if (h && !w32.IsWindow(h)) return DDERR_INVALIDPARAMS;
-            if (!d->hwnd) d->hwnd = h;
-            return DD_OK;
-        }
+    if (flags & DDSCL_SETFOCUSWINDOW) {
+        if (flags & ~(DDSCL_SETFOCUSWINDOW | DDSCL_NOWINDOWCHANGES)) return DDERR_INVALIDPARAMS;
+        if (d->coop & DDSCL_EXCLUSIVE) return DDERR_HWNDALREADYSET;
+        if (h && !w32.IsWindow(h)) return DDERR_INVALIDPARAMS;
+        if (!d->hwnd) d->hwnd = h;
+        return DD_OK;
     }
     bool excl = flags & DDSCL_EXCLUSIVE, norm = flags & DDSCL_NORMAL;
-    if (excl == norm) return DDERR_INVALIDPARAMS;                         /* exactly one of them */
-    if (excl && !(flags & DDSCL_FULLSCREEN)) return DDERR_INVALIDPARAMS;  /* exclusive requires fullscreen (NORMAL|FULLSCREEN is valid) */
+    if (!excl && !norm) return DDERR_INVALIDPARAMS;
+    if (excl && !(flags & DDSCL_FULLSCREEN)) return DDERR_INVALIDPARAMS;  /* exclusive requires fullscreen (NORMAL|FULLSCREEN and FULLSCREEN|EXCLUSIVE|NORMAL are valid) */
     if (excl && !h) return DDERR_INVALIDPARAMS;
     if (h && !w32.IsWindow(h)) return DDERR_INVALIDPARAMS;
     prune_dead_exclusive();
@@ -3005,7 +3064,12 @@ HRESULT DD7Iface::GetSurfaceFromDC(HDC dc, void **out)
     Guard g;
     *out = nullptr;
     for (Surface *s : d->surfaces)
-        if (s->dc_out && s->st->dc && s->st->dc == dc) { *out = surf_iface(s, ver == 3 ? 1 : ver); surf_addref(s); return DD_OK; }   /* IDirectDraw3: an IDirectDrawSurface */
+        if (s->dc_out && s->st->dc && s->st->dc == dc) {
+            if (d->ex && ver == 4) *out = static_cast<ISurf *>(&s->ex_inner_ifs[0]);
+            else *out = surf_iface(s, ver == 3 ? 1 : ver);
+            surf_addref(s);
+            return DD_OK;
+        }
     return DDERR_NOTFOUND;
 }
 HRESULT DD7Iface::RestoreAllSurfaces()
@@ -3049,7 +3113,7 @@ HRESULT DD7Iface::GetDeviceIdentifier(DDDEVICEIDENTIFIER2 *id, DWORD flags)
     return DD_OK;
 }
 
-DirectDraw *dd_new()
+DirectDraw *dd_new(int init_ver = 1)
 {
     DirectDraw *d = new DirectDraw();
     d->i1.d = d; d->i1.ver = 1;
@@ -3058,6 +3122,7 @@ DirectDraw *dd_new()
     d->i4.d = d; d->i4.ver = 4;
     d->i7.d = d; d->i7.ver = 7;
     d->d3d3.d = d; d->d3d7.d = d;
+    *dd_ref_ptr(d, init_ver) = 1;
     Guard g;
     g_ddraws.push_back(d);
     return d;
@@ -3085,7 +3150,7 @@ HRESULT WINAPI tt_DirectDrawCreateEx(GUID *guid, void **out, const GUID *iid, vo
     if (outer) return CLASS_E_NOAGGREGATION;
     if (guid && guid != DDCREATE_HARDWAREONLY && guid != DDCREATE_EMULATIONONLY) return DDERR_INVALIDDIRECTDRAWGUID;
     w32_load();
-    *out = dd_iface(dd_new(), 7);
+    *out = dd_iface(dd_new(7), 7);
     return DD_OK;
 }
 HRESULT WINAPI tt_DirectDrawCreateClipper(DWORD flags, void **out, void *outer)
@@ -3157,7 +3222,7 @@ public:
             c->Release();
             return hr;
         }
-        DirectDraw *d = dd_new();
+        DirectDraw *d = dd_new(kind ? 7 : 1);
         d->initialized = false;
         tt::IUnknown *u = (tt::IUnknown *)dd_iface(d, kind ? 7 : 1);
         HRESULT hr = u->QueryInterface(iid, out);
