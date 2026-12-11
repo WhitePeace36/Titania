@@ -964,6 +964,7 @@ bool tt_user32::sync_backend(tt_window *w)
 extern "C" void tt_user32_send_windowposchanged(tt_window *w, UINT flags)
 {
     using namespace tt_user32;
+    if (!w || w->destroyed) return;
     w->frame_dirty = false;
     tt_dcomp_window_changed();
     LONG cw = w->client.right - w->client.left, ch = w->client.bottom - w->client.top;

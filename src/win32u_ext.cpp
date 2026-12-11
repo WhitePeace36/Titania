@@ -2448,7 +2448,7 @@ static WINAPI ULONG tt_NtUserGetAtomName(WORD atom, UNICODE_STRING *name)
     UNICODE_STRING u{};
     if (!name || !w32_read_val(name, &u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (u.MaximumLength < sizeof(WCHAR)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
-    if (!atom) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (!atom || atom == 0xC000u) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     WCHAR tmp[256];
     size_t n = 0;
     bool found = false;
@@ -2459,18 +2459,18 @@ static WINAPI ULONG tt_NtUserGetAtomName(WORD atom, UNICODE_STRING *name)
         tmp[dn] = 0;
         n = (size_t)dn;
         found = true;
+    } else if (atom >= 0xC001u && atom <= 0xC01Cu) {
+        const char16_t *p = pinned_user_atoms[atom - 0xC001u];
+        while (p[n] && n < 255) { tmp[n] = (WCHAR)p[n]; n++; }
+        tmp[n] = 0;
+        found = true;
+    } else if (atom >= 0xC01Du && tt_user32_class_atom_name(atom, tmp, 256, &n) && n > 0) {
+        found = true;
     } else {
         int ua = tt_user_atom_lookup(atom, tmp, 256);
         if (ua > 0) {
             n = (size_t)ua;
             found = true;
-        } else if (atom >= 0xC001u && atom <= 0xC01Cu) {
-            const char16_t *p = pinned_user_atoms[atom - 0xC001u];
-            while (p[n] && n < 255) { tmp[n] = (WCHAR)p[n]; n++; }
-            tmp[n] = 0;
-            found = true;
-        } else {
-            if (tt_user32_class_atom_name(atom, tmp, 256, &n) && n > 0) found = true;
         }
     }
     if (!found) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }

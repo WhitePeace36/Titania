@@ -431,7 +431,7 @@ static NTST shared_add(int which, const WCHAR *name, size_t len, ATOM_ *atom)
         *atom = (ATOM_)(MAXINTATOM_ + i);
         return ST_SUCCESS;
     }
-    uint32_t used = t->used < MAX_ATOMS ? t->used : MAX_ATOMS, k = 0;
+    uint32_t used = t->used < MAX_ATOMS ? t->used : MAX_ATOMS, k = which == 1 ? 0x1Du : 0u;
     while (k < used && t->e[k].refs) k++;
     if (k >= MAX_ATOMS) return ST_NO_MEMORY;
     shared_entry &e = t->e[k];
@@ -441,7 +441,7 @@ static NTST shared_add(int which, const WCHAR *name, size_t len, ATOM_ *atom)
     e.pinned = which == 1;   /* user atoms (messages, clipboard formats) are never deleted */
     t->hash[k] = h;
     __atomic_store_n(&e.refs, 1, __ATOMIC_RELEASE);
-    if (k == used) __atomic_store_n(&t->used, used + 1, __ATOMIC_RELEASE);
+    if (k >= used) __atomic_store_n(&t->used, k + 1, __ATOMIC_RELEASE);
     *atom = (ATOM_)(MAXINTATOM_ + k);
     return ST_SUCCESS;
 }

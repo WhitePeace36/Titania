@@ -264,6 +264,7 @@ WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx,
         WINDOWPOS ncp_wp = { h, wp.hwndInsertAfter, w->rect.left, w->rect.top,
                              w->rect.right - w->rect.left, w->rect.bottom - w->rect.top, flags };
         update_client(w, true, true, &old, &old_client, &ncp_wp);
+        if (w->destroyed) return TRUE;
     }
     bool custom_changed = w->custom_frame != old_custom;
     bool frame_changed = (flags & SWP_FRAMECHANGED) != 0 || w->frame_dirty || custom_changed;
@@ -272,11 +273,12 @@ WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx,
     bool show_size = false;
     if (flags & SWP_SHOWWINDOW) show_window(h, (flags & SWP_NOACTIVATE) ? 8 /* SW_SHOWNA */ : SW_SHOWNORMAL, true, &show_size);
     else if (flags & SWP_HIDEWINDOW) show_window(h, SW_HIDE, true, nullptr);
+    if (w->destroyed) return TRUE;
     if (show_size || w->frame_dirty || memcmp(&old_client, &w->client, sizeof old_client) != 0) changed = true;
     bool child_activate = tt_is_child(w) && !(flags & SWP_NOACTIVATE);
     if (child_activate) {
         send_notify(h, 0x0022 /* WM_CHILDACTIVATE */, 0, 0);
-        if (!tt_window_get(h)) return TRUE;
+        if (!tt_window_get(h) || w->destroyed) return TRUE;
     }
     bool moved = old.left != w->rect.left || old.top != w->rect.top;
     if (changed || child_activate) {
@@ -291,7 +293,7 @@ WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx,
         if (!moved) wp_flags |= SWP_NOMOVE; else wp_flags &= ~(UINT)SWP_NOMOVE;
         if (!resized && !client_resized && !show_size) wp_flags |= SWP_NOSIZE; else wp_flags &= ~(UINT)SWP_NOSIZE;
         tt_user32_send_windowposchanged(w, wp_flags);
-        if (w->destroyed) return TRUE;
+        if (!tt_window_get(h) || w->destroyed) return TRUE;
     }
     if (!w->maximized && !w->minimized && !w->fullscreen &&
         (!(flags & SWP_NOSIZE) || (!w->cfg_maximized && !(flags & SWP_NOMOVE)))) {
