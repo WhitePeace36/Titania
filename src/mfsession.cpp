@@ -966,12 +966,14 @@ HRESULT WINAPI TimeSourceSink::OnClockSetRate(LONGLONG system, float rate)
     return S_OK;
 }
 
+struct ClockTimerKey;
 class PresentationClock;
 struct IClock : IMFPresentationClock_ { PresentationClock *self; };
 class PresentationClock final : public tt::Com<PresentationClock, IClock> {
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
     ComRef<IMFPresentationTimeSource_> source_;
     std::vector<ComRef<IMFClockStateSink_>> sinks_;
+    std::vector<ClockTimerKey *> timers_;
     DWORD state_ = MFCLOCK_STATE_INVALID;
     bool stopped_ = false;   /* the time source's view: a first Stop leaves the clock itself INVALID */
     float rate_ = 1.0f;
@@ -979,6 +981,10 @@ class PresentationClock final : public tt::Com<PresentationClock, IClock> {
     friend class Rate;
     class Timer;
     friend class Timer;
+    friend struct ClockTimerRelay;
+    void reschedule_timers();
+    void stop_timers(bool clear_list);
+    void untrack_timer(ClockTimerKey *k);
 
     enum Op { START, STOP, PAUSE, RESTART, RATE };
     /* the time source first, then the sinks; no lock held while calling out */
@@ -1012,7 +1018,7 @@ class PresentationClock final : public tt::Com<PresentationClock, IClock> {
 public:
     void grab_ref() { tt::Com<PresentationClock, IClock>::AddRef(); }
     PresentationClock() { self = this; }
-    ~PresentationClock() = default;
+    ~PresentationClock() { stop_timers(true); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
     HRESULT WINAPI GetClockCharacteristics(DWORD *caps) override
     {
@@ -1105,6 +1111,7 @@ public:
         LONGLONG sys = system_time();
         if (was == MFCLOCK_STATE_PAUSED && offset == PRESENTATION_CURRENT_POSITION) notify(RESTART, sys, 0, 0);
         else notify(START, sys, offset == PRESENTATION_CURRENT_POSITION && was != MFCLOCK_STATE_PAUSED ? 0 : offset, 0);
+        reschedule_timers();
         return S_OK;
     }
     HRESULT WINAPI Stop() override
@@ -1116,6 +1123,7 @@ public:
             stopped_ = true;
             if (state_ != MFCLOCK_STATE_INVALID) state_ = MFCLOCK_STATE_STOPPED;
         }
+        stop_timers(true);
         notify(STOP, system_time(), 0, 0);
         return S_OK;
     }
@@ -1128,6 +1136,7 @@ public:
             if (state_ != MFCLOCK_STATE_RUNNING) return MF_E_INVALIDREQUEST;
             state_ = MFCLOCK_STATE_PAUSED;
         }
+        stop_timers(false);
         notify(PAUSE, system_time(), 0, 0);
         return S_OK;
     }
@@ -1135,6 +1144,7 @@ public:
     {
         { tt::ScopedLock l(lock_); if (!source_) return MF_E_CLOCK_NO_TIME_SOURCE; rate_ = rate; }
         notify(RATE, system_time(), 0, rate);
+        reschedule_timers();
         return S_OK;
     }
     float rate() { return rate_; }
@@ -1149,6 +1159,7 @@ public:
             state_ = MFCLOCK_STATE_STOPPED;
             drop_sinks.swap(sinks_);
         }
+        stop_timers(true);
         return S_OK;
     }
     class ShutdownObj;
@@ -1180,7 +1191,14 @@ TT_GUID(IID_IMFTimer_, 0xe56e4cbd, 0x8f70, 0x49d8, 0xa0, 0xf8, 0xed, 0xb3, 0xd6,
 TT_GUID(IID_TtClockTimerKey_, 0x7a34b6c1, 0x42e9, 0x4891, 0x91, 0x5c, 0x20, 0xa1, 0x8e, 0x3b, 0x77, 0x11);
 struct ClockTimerKey final : tt::Com<ClockTimerKey, tt::IUnknown> {
     ULONGLONG wk = 0;
+    LONGLONG target = 0;
+    uint32_t seq = 0;
     bool cancelled = false;
+    bool fired = false;
+    bool relative = false;
+    ComRef<IMFAsyncCallback_> cb;
+    ComRef<tt::IUnknown> state;
+    void grab_ref() { tt::Com<ClockTimerKey, tt::IUnknown>::AddRef(); }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
@@ -1190,6 +1208,138 @@ struct ClockTimerKey final : tt::Com<ClockTimerKey, tt::IUnknown> {
         return qi(*piid, out, { &IID_TtClockTimerKey_ });
     }
 };
+struct ClockTimerRelay final : tt::Com<ClockTimerRelay, IMFAsyncCallback_> {
+    PresentationClock *clock;
+    ClockTimerKey *key;
+    uint32_t seq;
+    ClockTimerRelay(PresentationClock *c, ClockTimerKey *k, uint32_t s) : clock(c), key(k), seq(s)
+    {
+        clock->grab_ref();
+        key->AddRef();
+    }
+    ~ClockTimerRelay() { key->Release(); clock->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        return qi(*piid, out, { &IID_IMFAsyncCallback });
+    }
+    HRESULT WINAPI GetParameters(DWORD *flags, DWORD *queue) override
+    {
+        if (flags) *flags = 0;
+        if (queue) *queue = 1 /* MFASYNC_CALLBACK_QUEUE_STANDARD */;
+        return S_OK;
+    }
+    HRESULT WINAPI Invoke(IMFAsyncResult_ *res) override
+    {
+        if (__atomic_load_n(&key->cancelled, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&key->seq, __ATOMIC_ACQUIRE) != seq)
+            return S_OK;
+        if (__atomic_exchange_n(&key->fired, true, __ATOMIC_ACQ_REL)) return S_OK;
+        __atomic_store_n(&key->wk, (ULONGLONG)0, __ATOMIC_RELEASE);
+        clock->untrack_timer(key);
+        ComRef<IMFAsyncCallback_> cb = key->cb;
+        if (cb) return cb.get()->Invoke(res);
+        return S_OK;
+    }
+};
+static LONGLONG clock_timer_delay_ms(LONGLONG target, LONGLONG now, float rate)
+{
+    if (target <= now) return 0;
+    double r = rate > 0.0f ? (double)rate : 1.0;
+    double ms = (double)((ULONGLONG)target - (ULONGLONG)now) / (10000.0 * r);
+    if (ms <= 0.0) return 0;
+    if (ms > 86400000.0) ms = 86400000.0;
+    return (LONGLONG)(ms + 0.999999);
+}
+void PresentationClock::untrack_timer(ClockTimerKey *k)
+{
+    ClockTimerKey *drop = nullptr;
+    {
+        tt::ScopedLock l(lock_);
+        for (auto it = timers_.begin(); it != timers_.end(); ++it) {
+            if (*it == k) { drop = *it; timers_.erase(it); break; }
+        }
+    }
+    if (drop) drop->Release();
+}
+void PresentationClock::stop_timers(bool clear_list)
+{
+    std::vector<uint64_t> cancel_wks;
+    std::vector<ClockTimerKey *> drops;
+    {
+        tt::ScopedLock l(lock_);
+        for (auto it = timers_.begin(); it != timers_.end(); ) {
+            ClockTimerKey *k = *it;
+            __atomic_add_fetch(&k->seq, 1u, __ATOMIC_ACQ_REL);
+            ULONGLONG wk = __atomic_exchange_n(&k->wk, (ULONGLONG)0, __ATOMIC_ACQ_REL);
+            if (wk) cancel_wks.push_back(wk);
+            if (clear_list || __atomic_load_n(&k->cancelled, __ATOMIC_ACQUIRE) || __atomic_load_n(&k->fired, __ATOMIC_ACQUIRE)) {
+                if (clear_list) __atomic_store_n(&k->cancelled, true, __ATOMIC_RELEASE);
+                drops.push_back(k);
+                it = timers_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (uint64_t wk : cancel_wks) tt_rtwq_cancel_work_item(wk);
+    for (ClockTimerKey *k : drops) k->Release();
+}
+void PresentationClock::reschedule_timers()
+{
+    std::vector<ClockTimerKey *> snap;
+    std::vector<uint64_t> cancel_wks;
+    std::vector<ClockTimerKey *> drops;
+    float rate = 1.0f;
+    bool running = false;
+    {
+        tt::ScopedLock l(lock_);
+        running = !shutdown_ && source_ && state_ == MFCLOCK_STATE_RUNNING;
+        rate = rate_;
+        for (auto it = timers_.begin(); it != timers_.end(); ) {
+            ClockTimerKey *k = *it;
+            if (__atomic_load_n(&k->cancelled, __ATOMIC_ACQUIRE) || __atomic_load_n(&k->fired, __ATOMIC_ACQUIRE)) {
+                drops.push_back(k);
+                it = timers_.erase(it);
+                continue;
+            }
+            if (!k->relative) {
+                __atomic_add_fetch(&k->seq, 1u, __ATOMIC_ACQ_REL);
+                ULONGLONG wk = __atomic_exchange_n(&k->wk, (ULONGLONG)0, __ATOMIC_ACQ_REL);
+                if (wk) cancel_wks.push_back(wk);
+                if (running && rate > 0.0f) { k->grab_ref(); snap.push_back(k); }
+            }
+            ++it;
+        }
+    }
+    for (uint64_t wk : cancel_wks) tt_rtwq_cancel_work_item(wk);
+    for (ClockTimerKey *k : drops) k->Release();
+    if (!snap.empty()) {
+        LONGLONG now = 0, sys = 0;
+        GetCorrelatedTime(0, &now, &sys);
+        for (ClockTimerKey *k : snap) {
+            if (!__atomic_load_n(&k->cancelled, __ATOMIC_ACQUIRE) && !__atomic_load_n(&k->fired, __ATOMIC_ACQUIRE)) {
+                uint32_t seq = __atomic_load_n(&k->seq, __ATOMIC_ACQUIRE);
+                ClockTimerRelay *rel = new (std::nothrow) ClockTimerRelay(this, k, seq);
+                if (rel) {
+                    LONGLONG delay_ms = clock_timer_delay_ms(k->target, now, rate);
+                    ULONGLONG wk = 0;
+                    if (tt_rtwq_schedule_work_item_cb(rel, k->state.get(), -delay_ms, &wk) >= 0) {
+                        if (__atomic_load_n(&k->cancelled, __ATOMIC_ACQUIRE) || __atomic_load_n(&k->seq, __ATOMIC_ACQUIRE) != seq)
+                            tt_rtwq_cancel_work_item(wk);
+                        else
+                            __atomic_store_n(&k->wk, wk, __ATOMIC_RELEASE);
+                    }
+                    rel->Release();
+                }
+            }
+            k->Release();
+        }
+    }
+}
 class PresentationClock::Timer final : public tt::Com<Timer, IMFTimer_> {
 public:
     PresentationClock *c;
@@ -1214,24 +1364,45 @@ public:
         if (flags & ~1u /* MFTIMER_RELATIVE */) return E_INVALIDARG;
         ClockTimerKey *k = new (std::nothrow) ClockTimerKey();
         if (!k) return E_OUTOFMEMORY;
+        k->target = time;
+        k->relative = (flags & 1u) != 0;
+        if (!ComRef<IMFAsyncCallback_>::retain(cb, k->cb) || !ComRef<tt::IUnknown>::retain(state, k->state)) {
+            k->Release();
+            return E_OUTOFMEMORY;
+        }
         bool has_src = false;
         DWORD st = MFCLOCK_STATE_INVALID;
-        { tt::ScopedLock l(c->lock_); has_src = (bool)c->source_; st = c->state_; }
-        if (has_src && (st == MFCLOCK_STATE_RUNNING || (flags & 1u))) {
+        float rate = 1.0f;
+        {
+            tt::ScopedLock l(c->lock_);
+            has_src = (bool)c->source_ && !c->shutdown_;
+            st = c->state_;
+            rate = c->rate_;
+            if (has_src && !k->relative && (st == MFCLOCK_STATE_RUNNING || st == MFCLOCK_STATE_PAUSED)) {
+                k->grab_ref();
+                c->timers_.push_back(k);
+            }
+        }
+        if (has_src && ((st == MFCLOCK_STATE_RUNNING && rate > 0.0f) || k->relative)) {
             LONGLONG delay_ms = 0;
-            if (flags & 1u) {
+            if (k->relative) {
                 delay_ms = time > 0 ? (time / 10000 + (time % 10000 ? 1 : 0)) : 0;
             } else {
                 LONGLONG now = 0, sys = 0;
-                if (c->GetCorrelatedTime(0, &now, &sys) >= 0 && time > now) {
-                    ULONGLONG diff = (ULONGLONG)time - (ULONGLONG)now;
-                    delay_ms = (LONGLONG)(diff / 10000u + (diff % 10000u ? 1u : 0u));
-                }
+                if (c->GetCorrelatedTime(0, &now, &sys) >= 0)
+                    delay_ms = clock_timer_delay_ms(time, now, rate);
             }
+            uint32_t seq = __atomic_load_n(&k->seq, __ATOMIC_ACQUIRE);
+            ClockTimerRelay *rel = new (std::nothrow) ClockTimerRelay(c, k, seq);
+            if (!rel) { c->untrack_timer(k); k->Release(); return E_OUTOFMEMORY; }
             ULONGLONG wk = 0;
-            HRESULT hr = tt_rtwq_schedule_work_item_cb(cb, state, -delay_ms, &wk);
-            if (hr < 0) { k->Release(); return hr; }
-            k->wk = wk;
+            HRESULT hr = tt_rtwq_schedule_work_item_cb(rel, state, -delay_ms, &wk);
+            rel->Release();
+            if (hr < 0) { c->untrack_timer(k); k->Release(); return hr; }
+            if (__atomic_load_n(&k->cancelled, __ATOMIC_ACQUIRE) || __atomic_load_n(&k->seq, __ATOMIC_ACQUIRE) != seq)
+                tt_rtwq_cancel_work_item(wk);
+            else
+                __atomic_store_n(&k->wk, wk, __ATOMIC_RELEASE);
         }
         if (key) *key = k;
         else k->Release();
@@ -1243,8 +1414,10 @@ public:
         tt::IUnknown *raw = nullptr;
         if (key->QueryInterface(IID_TtClockTimerKey_, (void **)&raw) < 0 || !raw) return MF_E_NOT_FOUND;
         ClockTimerKey *k = static_cast<ClockTimerKey *>(raw);
+        __atomic_add_fetch(&k->seq, 1u, __ATOMIC_ACQ_REL);
         ULONGLONG wk = __atomic_exchange_n(&k->wk, (ULONGLONG)0, __ATOMIC_ACQ_REL);
         bool was = __atomic_exchange_n(&k->cancelled, true, __ATOMIC_ACQ_REL);
+        c->untrack_timer(k);
         k->Release();
         if (was) return MF_E_NOT_FOUND;
         if (wk) tt_rtwq_cancel_work_item(wk);
@@ -1586,8 +1759,11 @@ public:
             MFT_OUTPUT_DATA_BUFFER_ buf = {};
             if (!(info.dwFlags & 0x300 /* PROVIDES / CAN_PROVIDE_SAMPLES */)) {
                 IMFMediaBuffer_ *mb;
+                DWORD align = info.cbSize ? info.cbSize : 1u;
+                DWORD cb = info.cbSize >= 65536u ? info.cbSize : (65536u / align * align);
+                if (!cb) cb = align;
                 tt_mf_create_sample(&buf.pSample);
-                tt_mf_create_memory_buffer(info.cbSize ? info.cbSize : 65536, &mb);
+                tt_mf_create_memory_buffer(cb, &mb);
                 buf.pSample->AddBuffer(mb);
                 mb->Release();
             }

@@ -100,9 +100,22 @@ struct IMFFinalizableMediaSink_ : IMFMediaSink_ {
     virtual HRESULT WINAPI EndFinalize(IMFAsyncResult_ *result) = 0;
 };
 TT_GUID(IID_IMFTimer_, 0xe56e4cbd, 0x8f70, 0x49d8, 0xa0, 0xf8, 0xed, 0xb3, 0xd6, 0xab, 0x9b, 0xf2);
+TT_GUID(IID_TtSinkTimerState_, 0x4b18c3d0, 0x91e4, 0x4a7f, 0x8d, 0x2c, 0x71, 0x63, 0xa9, 0x52, 0xe0, 0x19);
 struct IMFTimer_ : tt::IUnknown {
     virtual HRESULT WINAPI SetTimer(DWORD flags, LONGLONG time, IMFAsyncCallback_ *cb, tt::IUnknown *state, tt::IUnknown **key) = 0;
     virtual HRESULT WINAPI CancelTimer(tt::IUnknown *key) = 0;
+};
+struct SinkTimerState final : tt::Com<SinkTimerState, tt::IUnknown> {
+    uint64_t gen;
+    explicit SinkTimerState(uint64_t g) : gen(g) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        return qi(*piid, out, { &IID_TtSinkTimerState_ });
+    }
 };
 
 /* Canonical WASAPI / MMDevAPI COM definitions from src/wasapi_com.h */
@@ -321,10 +334,17 @@ public:
             t = timer_;
             due_t = r_->sample_due_time(items_.front().sample);
             timer_active_ = true;
-            gen = timer_gen_;
+            gen = ++timer_gen_;
+        }
+        SinkTimerState *st = new (std::nothrow) SinkTimerState(gen);
+        if (!st) {
+            tt::ScopedLock l(lock_);
+            if (gen == timer_gen_) timer_active_ = false;
+            return;
         }
         tt::IUnknown *key = nullptr;
-        HRESULT hr = t.get()->SetTimer(0, due_t, &timer_cb_, nullptr, &key);
+        HRESULT hr = t.get()->SetTimer(0, due_t, &timer_cb_, st, &key);
+        st->Release();
         ComRef<tt::IUnknown> adopted;
         if (hr >= 0 && key) ComRef<tt::IUnknown>::adopt(key, adopted);
         bool need_cancel = false;
@@ -716,6 +736,7 @@ HRESULT WINAPI StreamSink::PlaceMarker(DWORD type, const PROPVARIANT *value, con
     (void)value;
     if (type > MFSTREAMSINK_MARKER_EVENT) return E_INVALIDARG;
     IMFMediaEvent_ *e = nullptr;
+    bool need_sched = false;
     {
         tt::ScopedLock l(sink->lock_);
         if (sink->shutdown_) return MF_E_STREAMSINK_REMOVED;
@@ -726,9 +747,10 @@ HRESULT WINAPI StreamSink::PlaceMarker(DWORD type, const PROPVARIANT *value, con
             e->GetValue(&i.context);
         }
         if (sink->state_ == Sink::STOPPED) sink->marker_done(i, S_OK);   /* nothing to wait for */
-        else { sink->items_.push_back(i); sink->wake(); }
+        else { sink->items_.push_back(i); sink->wake(); need_sched = true; }
     }
     if (e) e->Release();
+    if (need_sched) sink->schedule_timer();
     return S_OK;
 }
 HRESULT WINAPI StreamSink::Flush()
@@ -884,12 +906,28 @@ HRESULT WINAPI SinkTimerCb::QueryInterface(const GUID &iid, void **out)
 }
 ULONG WINAPI SinkTimerCb::AddRef() { return sink->AddRef(); }
 ULONG WINAPI SinkTimerCb::Release() { return sink->Release(); }
-HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *)
+HRESULT WINAPI SinkTimerCb::Invoke(IMFAsyncResult_ *res)
 {
+    bool have_gen = false;
+    uint64_t cb_gen = 0;
+    if (res) {
+        tt::IUnknown *st = nullptr;
+        if (res->GetState(&st) >= 0 && st) {
+            tt::IUnknown *raw = nullptr;
+            if (st->QueryInterface(IID_TtSinkTimerState_, (void **)&raw) >= 0 && raw) {
+                cb_gen = static_cast<SinkTimerState *>(raw)->gen;
+                have_gen = true;
+                raw->Release();
+            }
+            st->Release();
+        }
+    }
     ComRef<tt::IUnknown> old_key;
     IMFSample_ *smp = nullptr;
     {
         tt::ScopedLock l(sink->lock_);
+        if (have_gen && cb_gen != sink->timer_gen_) return S_OK;
+        sink->timer_gen_++;
         sink->timer_active_ = false;
         old_key.swap(sink->timer_key_);
         if (sink->shutdown_ || sink->state_ != Sink::RUNNING) {

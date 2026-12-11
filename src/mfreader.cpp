@@ -1499,7 +1499,9 @@ public:
                             if (osi.dwFlags & (0x100u | 0x200u)) return nullptr;
                             IMFSample_ *os = nullptr;
                             IMFMediaBuffer_ *ob = nullptr;
-                            DWORD cb = osi.cbSize ? osi.cbSize : 65536u;
+                            DWORD align = osi.cbSize ? osi.cbSize : 1u;
+                            DWORD cb = osi.cbSize >= 65536u ? osi.cbSize : (65536u / align * align);
+                            if (!cb) cb = align;
                             if (tt_mf_create_sample(&os) >= 0 && os) {
                                 if (tt_mf_create_memory_buffer(cb, &ob) >= 0 && ob) {
                                     os->AddBuffer(ob);
@@ -1510,6 +1512,7 @@ public:
                             }
                             return nullptr;
                         };
+                        bool need_more = false;
                         for (int attempt = 0; attempt < 2; attempt++) {
                             MFT_OUTPUT_DATA_BUFFER_ odb{};
                             odb.dwStreamID = 0;
@@ -1546,10 +1549,29 @@ public:
                             if (ohr >= 0 && odb.pSample) {
                                 smp->Release();
                                 smp = odb.pSample;
-                            } else if (odb.pSample) {
-                                odb.pSample->Release();
+                            } else {
+                                if (odb.pSample) odb.pSample->Release();
+                                if (ohr == (HRESULT)0xC00D6D72 /* MF_E_TRANSFORM_NEED_MORE_INPUT */)
+                                    need_more = true;
                             }
                             break;
+                        }
+                        if (need_more) {
+                            smp->Release();
+                            mft_ref->drop();
+                            HRESULT rhr = sb->p->RequestSample(nullptr);
+                            if (rhr < 0) {
+                                sb->unpin();
+                                if (rhr == (HRESULT)0xC00D3E84 /* MF_E_END_OF_STREAM */) {
+                                    tt::ScopedLock l(lock_);
+                                    if (idx < streams_.size()) streams_[idx].eos = true;
+                                    if (stream_flags) *stream_flags |= RF_ENDOFSTREAM;
+                                    return S_OK;
+                                }
+                                if (stream_flags) *stream_flags |= RF_ERROR;
+                                return rhr;
+                            }
+                            continue;
                         }
                     }
                     mft_ref->drop();

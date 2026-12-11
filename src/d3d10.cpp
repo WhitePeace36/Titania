@@ -1286,7 +1286,7 @@ static UINT map_fx10_obj_type(UINT ot)
 
 static EffectTypeImpl *parse_type(const FxReader &r, EffectImpl *fx, UINT off, int depth = 0)
 {
-    if (depth > 16 || off > r.unstruct_len || r.unstruct_len - off < 28) return nullptr;
+    if (depth > 16 || fx->all_types.size() >= 16384u || off > r.unstruct_len || r.unstruct_len - off < 28) return nullptr;
     UINT name_off = 0, base_ty = 0, elems = 0, total_sz = 0, stride = 0, packed_sz = 0;
     if (!r.rd32_u(off + 0, name_off) || !r.rd32_u(off + 4, base_ty) || !r.rd32_u(off + 8, elems) ||
         !r.rd32_u(off + 12, total_sz) || !r.rd32_u(off + 16, stride) || !r.rd32_u(off + 20, packed_sz))
@@ -1328,6 +1328,7 @@ static EffectTypeImpl *parse_type(const FxReader &r, EffectImpl *fx, UINT off, i
             tm.semantic = r.str_u(mso);
             tm.offset = mbo;
             tm.type = parse_type(r, fx, mto, depth + 1);
+            if (!tm.type) return nullptr;
             ty->members.push_back(std::move(tm));
         }
     }
@@ -1369,14 +1370,15 @@ static bool parse_annotations(FxReader &r, EffectImpl *fx, UINT count, std::vect
 
 static void populate_var_children(EffectImpl *fx, EffectVarImpl *v, int depth = 0)
 {
-    if (depth > 8 || !v || !v->type) return;
+    if (depth > 8 || !v || !v->type || fx->all_vars.size() >= 65536u) return;
     if (v->type->elements > 0 && v->type->elements <= 256u) {
+        if (fx->all_types.size() >= 16384u) return;
         auto *elem_ty = new (std::nothrow) EffectTypeImpl(*v->type);
         if (elem_ty) {
             fx->all_types.push_back(elem_ty);
             elem_ty->elements = 0;
             if (v->type->stride) elem_ty->unpacked_size = v->type->stride;
-            for (UINT i = 0; i < v->type->elements; i++) {
+            for (UINT i = 0; i < v->type->elements && fx->all_vars.size() < 65536u; i++) {
                 auto *ev = new (std::nothrow) EffectVarImpl();
                 if (!ev) break;
                 fx->all_vars.push_back(ev);
@@ -1390,12 +1392,14 @@ static void populate_var_children(EffectImpl *fx, EffectVarImpl *v, int depth = 
         }
     } else if (v->type->cls == 5) { /* struct */
         for (const auto &tm : v->type->members) {
+            if (fx->all_vars.size() >= 65536u) break;
             auto *mv = new (std::nothrow) EffectVarImpl();
             if (!mv) break;
             fx->all_vars.push_back(mv);
             mv->valid = true; mv->owner = fx; mv->parent_cb = v->parent_cb; mv->type = tm.type;
             mv->name = tm.name; mv->semantic = tm.semantic;
-            mv->buf_offset = v->buf_offset + tm.offset;
+            uint64_t mo = (uint64_t)v->buf_offset + (uint64_t)tm.offset;
+            mv->buf_offset = mo <= 0xffffffffu ? (UINT)mo : 0xffffffffu;
             v->members.push_back(mv);
             populate_var_children(fx, mv, depth + 1);
         }
@@ -1437,12 +1441,16 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
     if (!fx) return E_OUTOFMEMORY;
 
     /* 1. Constant buffers */
+    uint64_t total_cb_bytes = 0;
     for (UINT i = 0; i < buf_count; i++) {
         UINT name_off = 0, cb_sz = 0, cb_flags = 0, var_cnt = 0, bind_pt = 0, ann_cnt = 0;
         if (!r.rd32(name_off) || !r.rd32(cb_sz) || !r.rd32(cb_flags) || !r.rd32(var_cnt) || !r.rd32(bind_pt) || !r.rd32(ann_cnt)) {
             fx->Release(); return E_FAIL;
         }
         if (var_cnt > 4096u || cb_sz > 0x4000000u) { fx->Release(); return E_FAIL; }
+        UINT alloc_sz = std::max<UINT>(16u, (cb_sz + 15u) & ~15u);
+        if (total_cb_bytes + alloc_sz > 0x4000000u) { fx->Release(); return E_OUTOFMEMORY; }
+        total_cb_bytes += alloc_sz;
         auto *cb = new (std::nothrow) EffectVarImpl();
         auto *cb_ty = new (std::nothrow) EffectTypeImpl();
         if (!cb || !cb_ty) { delete cb; delete cb_ty; fx->Release(); return E_OUTOFMEMORY; }
@@ -1453,7 +1461,7 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
         cb->name = r.str_u(name_off);
         cb->bind_point = bind_pt;
         cb->flags = (bind_pt != 0xffffffffu ? 4u /* EXPLICIT_BIND_POINT */ : 0u);
-        cb->data.assign(std::max<UINT>(16u, (cb_sz + 15u) & ~15u), 0);
+        cb->data.assign(alloc_sz, 0);
         cb_ty->valid = true;
         cb_ty->type_name = cb->is_tbuffer ? "tbuffer" : "cbuffer";
         cb_ty->cls = 4; /* D3D10_SVC_OBJECT */
