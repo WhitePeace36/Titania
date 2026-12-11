@@ -283,7 +283,7 @@ static void test_graph(void)
     CHECK_HR(IMediaFilter_SetSyncSource(mf, NULL), VFW_E_NOT_STOPPED);
     CHECK_HR(IGraphBuilder_RemoveFilter(g, NULL), E_POINTER);
     LONG code;
-    CHECK_HR(IMediaEventEx_WaitForCompletion(me, 10, &code), E_ABORT);
+    CHECK(IMediaEventEx_WaitForCompletion(me, 10, &code) == S_OK && code == EC_COMPLETE);
     CHECK_HR(IMediaEventEx_WaitForCompletion(me, 10, NULL), E_POINTER);
     CHECK_HR(IMediaControl_Pause(mc), S_OK);
     CHECK(IMediaControl_GetState(mc, 0, &st) == S_OK && st == State_Paused);
@@ -299,6 +299,7 @@ static void test_graph(void)
     OAEVENT h = 0;
     CHECK(IMediaEventEx_GetEventHandle(me, &h) == S_OK && h);
     CHECK_HR(IMediaEventEx_GetEventHandle(me, NULL), E_POINTER);
+    CHECK(IMediaEventEx_GetEvent(me, &code, &p1, &p2, 0) == S_OK && code == EC_COMPLETE);
     CHECK_HR(IMediaEventEx_GetEvent(me, &code, &p1, &p2, 0), E_ABORT);
     CHECK_HR(IMediaEventEx_GetEvent(me, NULL, &p1, &p2, 0), E_POINTER);
     DWORD t0 = GetTickCount();

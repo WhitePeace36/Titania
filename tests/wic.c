@@ -478,7 +478,7 @@ static void test_converter(void)
     IWICImagingFactory_CreateFormatConverter(fac, &c);
     CHECKHR(IWICFormatConverter_GetSize(c, &w, &h), WINCODEC_ERR_NOTINITIALIZED);
     CHECKHR(IWICFormatConverter_CanConvert(c, &GUID_WICPixelFormat32bppBGRA, &GUID_WICPixelFormat24bppBGR, &can), S_OK); CHECK(can);
-    CHECKHR(IWICFormatConverter_CanConvert(c, &GUID_WICPixelFormat32bppBGRA, &GUID_WICPixelFormat24bpp3Channels, &can), S_OK); CHECK(!can);
+    CHECKHR(IWICFormatConverter_CanConvert(c, &GUID_WICPixelFormat32bppBGRA, &GUID_WICPixelFormat24bpp3Channels, &can), WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT); CHECK(!can);
     IWICBitmap *b = bitmap_of(2, 1, &GUID_WICPixelFormat32bppBGRA, 8, bgra);
     CHECKHR(IWICFormatConverter_Initialize(c, NULL, &GUID_WICPixelFormat24bppBGR, WICBitmapDitherTypeNone, NULL, 0, WICBitmapPaletteTypeCustom), E_INVALIDARG);
     CHECKHR(IWICFormatConverter_Initialize(c, (IWICBitmapSource *)b, &GUID_WICPixelFormat24bpp3Channels, WICBitmapDitherTypeNone, NULL, 0, WICBitmapPaletteTypeCustom), WINCODEC_ERR_UNSUPPORTEDOPERATION);
