@@ -804,6 +804,7 @@ typedef struct {
 } TEXTMETRICW_;
 static_assert(sizeof(TEXTMETRICW_) == 60, "TEXTMETRICW layout");
 static BYTE realized_charset(gdi_face *f, BYTE requested);
+namespace { BYTE family_bits(FT_Face face); }
 static void fill_metrics(gdi_dc *dc, gdi_font *font, gdi_face *f, TEXTMETRICW_ *tm)
 {
     memset(tm, 0, sizeof *tm);
@@ -820,8 +821,7 @@ static void fill_metrics(gdi_dc *dc, gdi_font *font, gdi_face *f, TEXTMETRICW_ *
     tm->tmFirstChar = cr.first_w; tm->tmLastChar = cr.last_w; tm->tmDefaultChar = cr.def; tm->tmBreakChar = cr.brk;
     tm->tmItalic = font->lf.lfItalic ? 255 : 0; tm->tmUnderlined = font->lf.lfUnderline ? 255 : 0; tm->tmStruckOut = font->lf.lfStrikeOut ? 255 : 0;
     bool fixed = fixed_pitch(m.face);
-    int family = font->lf.lfPitchAndFamily & 0xF0;
-    if (!family) family = fixed ? 0x30 /* FF_MODERN */ : 0x20 /* FF_SWISS */;
+    BYTE family = family_bits(m.face);
     tm->tmPitchAndFamily = (BYTE)(family | (fixed ? 0 : 1 /* TMPF_FIXED_PITCH means variable */) | 2 /* TMPF_VECTOR */ | 4 /* TMPF_TRUETYPE */);
     tm->tmCharSet = realized_charset(f, font->lf.lfCharSet);
 }
@@ -1483,14 +1483,51 @@ void blend_glyph(gdi_view &v, pixman_region32_t &clip, const glyph &gl, int x, i
     touched.right = std::max<LONG>(touched.right, gx + gl.w); touched.bottom = std::max<LONG>(touched.bottom, gy + gl.h);
 }
 }
-void tt_mf_text(gdi_dc *dc, int x, int y, UINT opts, const RECT *rc, const WCHAR *str, int n, const int *dx);
 static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR *s, int n, const int *dx)
 {
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f)) return FALSE;
     if (n < 0) return FALSE;
-    if (dc->mf) { tt_mf_text(dc, x, y, opts, rc, s, n, dx); return TRUE; }
     bool gi = opts & 0x10 /* ETO_GLYPH_INDEX */, pdy = opts & 0x2000 /* ETO_PDY */;
+    if (pdy && !dx && n > 0) return FALSE;
+    if (dc->mf) {
+        std::vector<int> syn_dx;
+        const int *edx = dx;
+        if (dc->kind == 4 /* EMF */ && n > 0 && !dx) {
+            advances(dc, f, s, n, gi, syn_dx);
+            for (int &a : syn_dx) a = dev_to_log_x(dc, a);
+            edx = syn_dx.data();
+        }
+        RECT tb = { 0, 0, -1, -1 };
+        if (dc->kind == 4 && !dc->path.open) {
+            if (n > 0) {
+                int64_t lh = std::max(1, dev_to_log_y(dc, f->main.ascent + f->main.descent));
+                int64_t cx = x, cy = y, x0 = x, x1 = x, y0 = y, y1 = y + lh;
+                for (int i = 0; i < n; i++) {
+                    cx += edx ? edx[pdy ? i * 2 : i] : 0;
+                    if (pdy && edx) cy -= edx[i * 2 + 1];
+                    x0 = std::min(x0, cx); x1 = std::max(x1, cx);
+                    y0 = std::min(y0, cy); y1 = std::max(y1, cy + lh);
+                }
+                tb = { (LONG)x0, (LONG)y0, (LONG)std::max(x0, x1 - 1), (LONG)std::max(y0, y1 - 1) };
+            }
+            if (rc && (opts & 2 /* ETO_OPAQUE */) && rc->right > rc->left && rc->bottom > rc->top) {
+                RECT ob = { rc->left, rc->top, rc->right - 1, rc->bottom - 1 };
+                if (tb.right < tb.left) tb = ob;
+                else {
+                    tb.left = std::min(tb.left, ob.left); tb.top = std::min(tb.top, ob.top);
+                    tb.right = std::max(tb.right, ob.right); tb.bottom = std::max(tb.bottom, ob.bottom);
+                }
+            }
+            if (rc && (opts & 4 /* ETO_CLIPPED */) && tb.right >= tb.left) {
+                tb.left = std::max(tb.left, rc->left); tb.top = std::max(tb.top, rc->top);
+                tb.right = std::min(tb.right, rc->right - 1); tb.bottom = std::min(tb.bottom, rc->bottom - 1);
+                if (tb.right < tb.left || tb.bottom < tb.top) tb = { 0, 0, -1, -1 };
+            }
+        }
+        tt_mf_text(dc, x, y, opts, rc, s, n, dx, syn_dx.empty() ? nullptr : syn_dx.data(), dc->kind == 4 ? &tb : nullptr);
+        return TRUE;
+    }
     UINT align = dc->s.textalign;
     if (align & 1 /* TA_UPDATECP */) { x = (int)lround(dc->s.cur_x); y = (int)lround(dc->s.cur_y); }
     /* advances in device pixels: the caller's dx (logical) or the font's */

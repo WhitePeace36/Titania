@@ -71,7 +71,7 @@ static WINAPI int tt_StretchDIBits(HDC hd, int x, int y, int w, int h, int sx, i
         dib_info dm;
         if (!dib_parse(bi, usage, dc, true, &dm)) return 0;
         tt_mf_dib(dc, x, y, w, h, sx, sy, sw, sh, bits, bi, usage, rop);
-        return sh == INT_MIN ? INT_MAX : abs(sh);
+        return dm.h;
     }
     dib_info d;
     if (!dc || !bits || !dib_parse(bi, usage, dc, true, &d)) return 0;
@@ -288,6 +288,10 @@ static WINAPI UINT tt_GetBoundsRect(HDC h, RECT *r, UINT flags)
         ret = 1u /* DCB_RESET */;
     } else {
         RECT d = dc->bounds;
+        if (dc->kind == 0 && dc->surface) {
+            d.right = std::min(d.right, (LONG)dc->surface->w);
+            d.bottom = std::min(d.bottom, (LONG)dc->surface->h);
+        }
         double x0, y0, x1, y1;
         gdi_dp_to_lp(dc, d.left, d.top, &x0, &y0);
         gdi_dp_to_lp(dc, d.right, d.bottom, &x1, &y1);

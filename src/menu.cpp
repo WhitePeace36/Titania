@@ -1663,7 +1663,12 @@ static WINAPI BOOL tt_HiliteMenuItem(HWND h, HMENU hm, UINT pos, UINT flags)
     item *i = find_item(m, pos, flags & MF_BYPOSITION_);
     if (!i) return TRUE;
     if (flags & MFS_HILITE_) i->state |= MFS_HILITE_; else i->state &= ~(UINT)MFS_HILITE_;
-    if (get_menu(w->menu) == m) tt_window_redraw_frame(h);
+    if (get_menu(w->menu) == m) {
+        menu_hold hold;
+        RECT br = bar_screen_rect(h);
+        if (br.right > br.left) layout_bar(m, h, br.right - br.left);
+        tt_window_redraw_frame(h);
+    }
     return TRUE;
 }
 static WINAPI LONG tt_GetMenuCheckMarkDimensions(void) { return UI_MAKELONG(metric(71 /* SM_CXMENUCHECK */), metric(72)); }

@@ -156,6 +156,8 @@ void tt_mf_pixel(gdi_dc *dc, int x, int y, COLORREF c);
 void tt_mf_patblt(gdi_dc *dc, int x, int y, int w, int h, DWORD rop);
 void tt_mf_dib(gdi_dc *dc, int x, int y, int w, int h, int sx, int sy, int sw, int sh, const void *bits, const void *bih, UINT usage, DWORD rop);
 void tt_mf_blt(gdi_dc *dc, int x, int y, int w, int h, HDC src, int sx, int sy, int sw, int sh, DWORD rop);
+void tt_mf_text(gdi_dc *dc, int x, int y, UINT opts, const RECT *rc, const WCHAR *str, int n, const int *dx, const int *syn_dx = nullptr, const RECT *bounds = nullptr);
+bool tt_mf_alphablend(gdi_dc *dc, int x, int y, int w, int h, HDC src, int sx, int sy, int sw, int sh, DWORD bf, int dsw, int dsh);
 void tt_mf_select(gdi_dc *dc, HGDIOBJ h, gdi_obj *o);
 void tt_mf_object_deleted(HGDIOBJ h);
 /* EMR_GRADIENTFILL (vert: TRIVERTEX[nvert], idx: 2 or 3 indexes per mesh); false for an old-style metafile */

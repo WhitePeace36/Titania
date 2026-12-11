@@ -570,10 +570,21 @@ static WINAPI BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, 
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hd), *sdc = gdi_get_dc(hs);
     src_info si;
-    if (!dc || !sdc || !source_of(dc, sdc, &si) || w < 0 || h < 0 || sw < 0 || sh < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    double ax, ay; gdi_lp_to_dp(sdc, sx, sy, &ax, &ay);
-    ax += si.ox; ay += si.oy;
-    if (ax < 0 || ay < 0 || ax + sw > si.b->w || ay + sh > si.b->h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!dc || !sdc || sdc->mf || !source_of(dc, sdc, &si) || w < 0 || h < 0 || sw < 0 || sh < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    double ax0, ay0, ax1, ay1;
+    gdi_lp_to_dp(sdc, sx, sy, &ax0, &ay0);
+    gdi_lp_to_dp(sdc, sx + sw, sy + sh, &ax1, &ay1);
+    double ax = std::min(ax0, ax1) + si.ox, ay = std::min(ay0, ay1) + si.oy;
+    double dsw = fabs(ax1 - ax0), dsh = fabs(ay1 - ay0);
+    if (ax < 0 || ay < 0 || ax + dsw > si.b->w || ay + dsh > si.b->h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (dc->mf) {
+        DWORD bfd = (DWORD)bf.BlendOp | ((DWORD)bf.BlendFlags << 8) | ((DWORD)bf.SourceConstantAlpha << 16) | ((DWORD)bf.AlphaFormat << 24);
+        if (!tt_mf_alphablend(dc, x, y, w, h, hs, sx, sy, sw, sh, bfd, (int)lround(dsw), (int)lround(dsh))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        return TRUE;
+    }
     RECT lr = { x, y, x + w, y + h }, d = gdi_rect_to_dev(dc, &lr);
     int dw = d.right - d.left, dh = d.bottom - d.top;
     if (dw <= 0 || dh <= 0) return TRUE;
@@ -584,7 +595,7 @@ static WINAPI BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, 
     if (!gdi_begin(dc, &v, &area)) { pixman_region32_fini(&clip); return TRUE; }
     std::vector<uint32_t> s;
     int aw = area.right - area.left;
-    fetch_scaled(si, ax, ay, sw, sh, dw, dh, area.left - ox, area.top - oy, area.right - ox, area.bottom - oy, s, true);
+    fetch_scaled(si, ax0 + si.ox, ay0 + si.oy, ax1 - ax0, ay1 - ay0, dw, dh, area.left - ox, area.top - oy, area.right - ox, area.bottom - oy, s, true);
     uint32_t ca = bf.SourceConstantAlpha;
     bool per_pixel = bf.AlphaFormat & 1;   /* AC_SRC_ALPHA: premultiplied source */
     if (!per_pixel && si.b->bpp != 32) for (uint32_t &p : s) p |= 0xFF000000;

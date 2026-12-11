@@ -189,9 +189,18 @@ void wide_stroke(painter &pt, const gdi_paint &pen, const pen_info &pi, const fi
     pixman_box32_t *e = pixman_region32_extents(&pt.clip);
     gdi_rasterize(X.data(), Y.data(), counts.data(), (int)counts.size(), true, paint_span_cb, &c, e->y1 - pt.dc->origin.y, e->y2 - pt.dc->origin.y);
 }
-void acc_bounds(gdi_dc *dc, const RECT &d)
+void acc_bounds(gdi_dc *dc, const RECT &in)
 {
-    if (!dc->track_bounds || d.left >= d.right || d.top >= d.bottom) return;
+    if (!dc->track_bounds || in.left >= in.right || in.top >= in.bottom) return;
+    RECT d = in;
+    if (dc->s.clip) {
+        pixman_box32_t *e = pixman_region32_extents(&dc->s.clip->r);
+        d.left = std::max(d.left, (LONG)e->x1);
+        d.top = std::max(d.top, (LONG)e->y1);
+        d.right = std::min(d.right, (LONG)e->x2);
+        d.bottom = std::min(d.bottom, (LONG)e->y2);
+        if (d.left >= d.right || d.top >= d.bottom) return;
+    }
     if (dc->bounds.left >= dc->bounds.right || dc->bounds.top >= dc->bounds.bottom) dc->bounds = d;
     else {
         dc->bounds.left = std::min(dc->bounds.left, d.left);

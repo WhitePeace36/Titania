@@ -123,6 +123,7 @@ GpBitmap::~GpBitmap()
 {
     free(own); free(lock_tmp); free(pbgra);
     if (dec) dec->Release();
+    if (src_stream) src_stream->Release();
     gp_meta_free(meta);
 }
 
@@ -217,6 +218,33 @@ const BYTE *GpBitmap::source_pbgra(INT *out_stride)
     return pbgra;
 }
 
+static void gp_default_palette(PixelFormat fmt, std::vector<ARGB> &pal, UINT &palflags)
+{
+    if (fmt == PF_1bppIndexed) {
+        pal = { 0xff000000u, 0xffffffffu };
+        palflags = 0;
+        return;
+    }
+    static const BYTE ht[6] = { 0x00, 0x33, 0x66, 0x99, 0xcc, 0xff };
+    UINT count = (fmt == PF_4bppIndexed) ? 16u : 256u;
+    pal.resize(count);
+    for (UINT i = 0; i < count; i++) {
+        if (i < 8) {
+            pal[i] = 0xff000000u | ((i & 1) ? 0x800000u : 0u) | ((i & 2) ? 0x8000u : 0u) | ((i & 4) ? 0x80u : 0u);
+        } else if (i == 8) {
+            pal[i] = 0xffc0c0c0u;
+        } else if (i < 16) {
+            pal[i] = 0xff000000u | ((i & 1) ? 0xff0000u : 0u) | ((i & 2) ? 0xff00u : 0u) | ((i & 4) ? 0xffu : 0u);
+        } else if (i < 40) {
+            pal[i] = 0x00000000u;
+        } else {
+            UINT k = i - 40;
+            pal[i] = 0xff000000u | ((UINT)ht[(k / 36) % 6] << 16) | ((UINT)ht[(k / 6) % 6] << 8) | (UINT)ht[k % 6];
+        }
+    }
+    palflags = PaletteFlagsHalftone;
+}
+
 GpStatus gp_bitmap_new(UINT w, UINT h, PixelFormat fmt, GpBitmap **out)
 {
     const wic_pf *pf = gp_wic_format(fmt);
@@ -233,10 +261,8 @@ GpStatus gp_bitmap_new(UINT w, UINT h, PixelFormat fmt, GpBitmap **out)
     b->w = w; b->h = h; b->fmt = fmt; b->pf = pf; b->stride = (INT)stride; b->bits = b->own = p;
     b->flags = has_alpha(fmt) ? ImageFlagsHasAlpha : 0;
     if (is_indexed(fmt)) {
-        /* Windows: a black and white palette for 1 bpp, the halftone palette for 4 and 8 bpp */
-        bool ok;
-        b->pal = wic_predefined_palette(fmt == PF_1bppIndexed ? WICBitmapPaletteTypeFixedBW : fmt == PF_4bppIndexed ? WICBitmapPaletteTypeFixedHalftone8 : WICBitmapPaletteTypeFixedHalftone256, false, &ok);
-        b->palflags = fmt == PF_1bppIndexed ? 0 : PaletteFlagsHalftone;
+        /* Windows: a black and white palette for 1 bpp, GDI+ halftone palette for 4 and 8 bpp */
+        gp_default_palette(fmt, b->pal, b->palflags);
     }
     *out = b;
     return Ok;
@@ -403,9 +429,7 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromScan0(INT w, INT h, INT stride, Pi
     b->w = (UINT)w; b->h = (UINT)h; b->fmt = fmt; b->pf = gp_wic_format(fmt); b->stride = stride; b->bits = scan0;
     b->flags = has_alpha(fmt) ? ImageFlagsHasAlpha : 0;
     if (is_indexed(fmt)) {
-        bool ok;
-        b->pal = wic_predefined_palette(fmt == PF_1bppIndexed ? WICBitmapPaletteTypeFixedBW : fmt == PF_4bppIndexed ? WICBitmapPaletteTypeFixedHalftone8 : WICBitmapPaletteTypeFixedHalftone256, false, &ok);
-        b->palflags = fmt == PF_1bppIndexed ? 0 : PaletteFlagsHalftone;
+        gp_default_palette(fmt, b->pal, b->palflags);
     }
     *out = b;
     return Ok;
@@ -416,7 +440,12 @@ static WINAPI GpStatus tt_GdipLoadImageFromStream(IStream_ *s, GpImage **out)
     if (!s || !out) return InvalidParameter;
     GpBitmap *b = nullptr;
     GpStatus st = load_stream(s, &b);
-    if (st != Ok && ((GpStatus (WINAPI *)(IStream_ *, GpBitmap **))gp_api("gdiplus", "GdipCreateMetafileFromStream"))(s, &b) == Ok) st = Ok;   /* EMF/WMF */
+    if (st == Ok) {
+        s->AddRef();
+        b->src_stream = s;
+    } else if (((GpStatus (WINAPI *)(IStream_ *, GpBitmap **))gp_api("gdiplus", "GdipCreateMetafileFromStream"))(s, &b) == Ok) {
+        st = Ok;   /* EMF/WMF */
+    }
     *out = st == Ok ? b : nullptr;
     return st;
 }
@@ -425,6 +454,10 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromStream(IStream_ *s, GpBitmap **out
     if (!s || !out) return InvalidParameter;
     GpBitmap *b = nullptr;
     GpStatus st = load_stream(s, &b);
+    if (st == Ok) {
+        s->AddRef();
+        b->src_stream = s;
+    }
     *out = st == Ok ? b : nullptr;
     return st;
 }

@@ -727,8 +727,10 @@ bool tt_gdi_region_set(HANDLE rgn, const pixman_region32_t *in)
 }
 static HDC window_dc(HWND hwnd, bool whole, DWORD flags = DCX_USESTYLE_)
 {
+    auto get_desktop = TT_BUILTIN_FN("user32", GetDesktopWindow, HWND);
+    HWND desk = get_desktop ? get_desktop() : nullptr;
     gdi_guard g;
-    if (!hwnd) {
+    if (!hwnd || (desk && hwnd == desk)) {
         HDC h = screen_dc(2);
         if (gdi_dc *dc = gdi_get_dc(h)) dc->desktop = true;
         return h;

@@ -77,6 +77,7 @@ struct GpBitmap : GpImage {
     void *lock_user = nullptr;   /* ImageLockModeUserInputBuf: the caller's buffer */
     /* frames of a multi-frame file (GIF, TIFF, ICO): the decoder stays alive for ImageSelectActiveFrame */
     IWICBitmapDecoder_ *dec = nullptr;
+    IStream_ *src_stream = nullptr;
     UINT frames = 1, active = 0;
     /* drawing source cache: the pixels as premultiplied BGRA (invalid after a write) */
     BYTE *pbgra = nullptr;
