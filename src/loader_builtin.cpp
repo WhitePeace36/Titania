@@ -210,7 +210,8 @@ bool tt_loader::apiset_newer_than_reported(const char *lname)
 bool tt_loader::is_apiset_name(const char *lname)
 {
     return lname && (!strncmp(lname, "api-ms-win-", 11) || !strncmp(lname, "ext-ms-win-", 11) ||
-                     !strncmp(lname, "api-ms-onecore-", 15) || !strncmp(lname, "ext-ms-onecore-", 15));
+                     !strncmp(lname, "api-ms-onecore-", 15) || !strncmp(lname, "ext-ms-onecore-", 15) ||
+                     !strncmp(lname, "api-ms-onecoreuap-", 18) || !strncmp(lname, "ext-ms-net-", 11));
 }
 
 /* a contract name's version suffix "-l<digit>" (not the "-l" of "-libraryloader", "-localization", "-legacy"); bug: the

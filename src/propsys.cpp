@@ -4575,15 +4575,19 @@ static WINAPI HRESULT tt_DllUnregisterServer() { return S_OK; }
 
 static HRESULT pb_read_var(IPropertyBag_ps *bag, const WCHAR *name, USHORT vt, PROPVARIANT *out)
 {
-    if (!bag || !name || !out || !tt_mem_readable(bag, sizeof(void *)) || !tt_mem_readable(name, sizeof(WCHAR)))
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+    memset(out, 0, sizeof(*out));
+    if (!bag || !name || !tt_mem_readable(bag, sizeof(void *)) || !tt_mem_readable(name, sizeof(WCHAR)))
         return E_INVALIDARG;
     void *vtbl = nullptr;
     memcpy(&vtbl, bag, sizeof(vtbl));
     if (!vtbl || !tt_mem_readable(vtbl, sizeof(void *) * 5)) return E_INVALIDARG;
-    memset(out, 0, sizeof(*out));
     out->vt = vt;
     HRESULT hr = bag->Read(name, out, nullptr);
-    if (hr < 0) return hr;
+    if (hr < 0) {
+        memset(out, 0, sizeof(*out));
+        return hr;
+    }
     if (vt != VT_EMPTY && out->vt != vt) {
         PROPVARIANT conv{};
         HRESULT chr = tt_PropVariantChangeType(&conv, out, 0, vt);
@@ -4755,6 +4759,10 @@ static WINAPI HRESULT tt_PSPropertyBag_ReadStrAlloc(IPropertyBag_ps *bag, const 
 }
 static WINAPI HRESULT tt_PSPropertyBag_WriteStr(IPropertyBag_ps *bag, const WCHAR *name, const WCHAR *val)
 {
+    if (val) {
+        size_t len = 0;
+        if (!tt_safe_wcsnlen(val, 65536, &len)) return E_INVALIDARG;
+    }
     auto sa = (WCHAR *(WINAPI *)(const WCHAR *))tt_builtin_lookup("oleaut32", "SysAllocString");
     auto sf = (void (WINAPI *)(WCHAR *))tt_builtin_lookup("oleaut32", "SysFreeString");
     if (!sa || !sf) return E_NOTIMPL;
@@ -4800,62 +4808,74 @@ static WINAPI HRESULT tt_PSPropertyBag_WritePropertyKey(IPropertyBag_ps *bag, co
     if (hr < 0) return hr;
     return tt_PSPropertyBag_WriteStr(bag, name, buf);
 }
-static std::u16string pb_subname(const WCHAR *name, const char *sfx)
+static bool pb_subname(const WCHAR *name, const char *sfx, std::u16string &out)
 {
-    std::u16string s;
-    for (size_t i = 0; i < 256 && tt_mem_readable(name + i, sizeof(WCHAR)) && name[i]; i++)
-        s.push_back((char16_t)name[i]);
-    for (; *sfx; sfx++) s.push_back((char16_t)(unsigned char)*sfx);
-    return s;
+    size_t len = 0;
+    if (!name || !tt_safe_wcsnlen(name, 256, &len)) return false;
+    out.assign((const char16_t *)name, len);
+    for (; *sfx; sfx++) out.push_back((char16_t)(unsigned char)*sfx);
+    return true;
 }
 static WINAPI HRESULT tt_PSPropertyBag_ReadPOINTL(IPropertyBag_ps *bag, const WCHAR *name, POINTL_ps *val)
 {
-    if (!name || !val || !tt_mem_writable(val, sizeof(*val))) return E_INVALIDARG;
-    std::u16string nx = pb_subname(name, ".x"), ny = pb_subname(name, ".y");
+    if (!val || !tt_mem_writable(val, sizeof(*val))) return E_INVALIDARG;
+    *val = {};
+    std::u16string nx, ny;
+    if (!pb_subname(name, ".x", nx) || !pb_subname(name, ".y", ny)) return E_INVALIDARG;
     HRESULT hr = tt_PSPropertyBag_ReadLONG(bag, (const WCHAR *)nx.c_str(), &val->x);
     if (hr >= 0) hr = tt_PSPropertyBag_ReadLONG(bag, (const WCHAR *)ny.c_str(), &val->y);
+    if (hr < 0) *val = {};
     return hr;
 }
 static WINAPI HRESULT tt_PSPropertyBag_WritePOINTL(IPropertyBag_ps *bag, const WCHAR *name, const POINTL_ps *val)
 {
-    if (!name || !val || !tt_mem_readable(val, sizeof(*val))) return E_INVALIDARG;
-    std::u16string nx = pb_subname(name, ".x"), ny = pb_subname(name, ".y");
+    if (!val || !tt_mem_readable(val, sizeof(*val))) return E_INVALIDARG;
+    std::u16string nx, ny;
+    if (!pb_subname(name, ".x", nx) || !pb_subname(name, ".y", ny)) return E_INVALIDARG;
     HRESULT hr = tt_PSPropertyBag_WriteLONG(bag, (const WCHAR *)nx.c_str(), val->x);
     if (hr >= 0) hr = tt_PSPropertyBag_WriteLONG(bag, (const WCHAR *)ny.c_str(), val->y);
     return hr;
 }
 static WINAPI HRESULT tt_PSPropertyBag_ReadPOINTS(IPropertyBag_ps *bag, const WCHAR *name, POINTS_ps *val)
 {
-    if (!name || !val || !tt_mem_writable(val, sizeof(*val))) return E_INVALIDARG;
-    std::u16string nx = pb_subname(name, ".x"), ny = pb_subname(name, ".y");
+    if (!val || !tt_mem_writable(val, sizeof(*val))) return E_INVALIDARG;
+    *val = {};
+    std::u16string nx, ny;
+    if (!pb_subname(name, ".x", nx) || !pb_subname(name, ".y", ny)) return E_INVALIDARG;
     HRESULT hr = tt_PSPropertyBag_ReadSHORT(bag, (const WCHAR *)nx.c_str(), &val->x);
     if (hr >= 0) hr = tt_PSPropertyBag_ReadSHORT(bag, (const WCHAR *)ny.c_str(), &val->y);
+    if (hr < 0) *val = {};
     return hr;
 }
 static WINAPI HRESULT tt_PSPropertyBag_WritePOINTS(IPropertyBag_ps *bag, const WCHAR *name, const POINTS_ps *val)
 {
-    if (!name || !val || !tt_mem_readable(val, sizeof(*val))) return E_INVALIDARG;
-    std::u16string nx = pb_subname(name, ".x"), ny = pb_subname(name, ".y");
+    if (!val || !tt_mem_readable(val, sizeof(*val))) return E_INVALIDARG;
+    std::u16string nx, ny;
+    if (!pb_subname(name, ".x", nx) || !pb_subname(name, ".y", ny)) return E_INVALIDARG;
     HRESULT hr = tt_PSPropertyBag_WriteSHORT(bag, (const WCHAR *)nx.c_str(), val->x);
     if (hr >= 0) hr = tt_PSPropertyBag_WriteSHORT(bag, (const WCHAR *)ny.c_str(), val->y);
     return hr;
 }
 static WINAPI HRESULT tt_PSPropertyBag_ReadRECTL(IPropertyBag_ps *bag, const WCHAR *name, RECTL_ps *val)
 {
-    if (!name || !val || !tt_mem_writable(val, sizeof(*val))) return E_INVALIDARG;
-    std::u16string nl = pb_subname(name, ".left"), nt = pb_subname(name, ".top"),
-                   nr = pb_subname(name, ".right"), nb = pb_subname(name, ".bottom");
+    if (!val || !tt_mem_writable(val, sizeof(*val))) return E_INVALIDARG;
+    *val = {};
+    std::u16string nl, nt, nr, nb;
+    if (!pb_subname(name, ".left", nl) || !pb_subname(name, ".top", nt) ||
+        !pb_subname(name, ".right", nr) || !pb_subname(name, ".bottom", nb)) return E_INVALIDARG;
     HRESULT hr = tt_PSPropertyBag_ReadLONG(bag, (const WCHAR *)nl.c_str(), &val->left);
     if (hr >= 0) hr = tt_PSPropertyBag_ReadLONG(bag, (const WCHAR *)nt.c_str(), &val->top);
     if (hr >= 0) hr = tt_PSPropertyBag_ReadLONG(bag, (const WCHAR *)nr.c_str(), &val->right);
     if (hr >= 0) hr = tt_PSPropertyBag_ReadLONG(bag, (const WCHAR *)nb.c_str(), &val->bottom);
+    if (hr < 0) *val = {};
     return hr;
 }
 static WINAPI HRESULT tt_PSPropertyBag_WriteRECTL(IPropertyBag_ps *bag, const WCHAR *name, const RECTL_ps *val)
 {
-    if (!name || !val || !tt_mem_readable(val, sizeof(*val))) return E_INVALIDARG;
-    std::u16string nl = pb_subname(name, ".left"), nt = pb_subname(name, ".top"),
-                   nr = pb_subname(name, ".right"), nb = pb_subname(name, ".bottom");
+    if (!val || !tt_mem_readable(val, sizeof(*val))) return E_INVALIDARG;
+    std::u16string nl, nt, nr, nb;
+    if (!pb_subname(name, ".left", nl) || !pb_subname(name, ".top", nt) ||
+        !pb_subname(name, ".right", nr) || !pb_subname(name, ".bottom", nb)) return E_INVALIDARG;
     HRESULT hr = tt_PSPropertyBag_WriteLONG(bag, (const WCHAR *)nl.c_str(), val->left);
     if (hr >= 0) hr = tt_PSPropertyBag_WriteLONG(bag, (const WCHAR *)nt.c_str(), val->top);
     if (hr >= 0) hr = tt_PSPropertyBag_WriteLONG(bag, (const WCHAR *)nr.c_str(), val->right);

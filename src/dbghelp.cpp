@@ -6194,10 +6194,10 @@ static WINAPI void tt_RangeMapFree(void *rm)
     tt::ScopedLock l(sym_lock);
     g_rangemaps.erase((uintptr_t)rm);
 }
-static WINAPI BOOL tt_RangeMapWrite(void *rm, ULONG64 offset, void *buf, DWORD size, DWORD flags, ULONG64 *written)
+static WINAPI BOOL tt_RangeMapWrite(void *rm, ULONG64 offset, void *buf, DWORD size, DWORD flags, DWORD *written)
 {
     (void)flags;
-    if (written && tt_mem_writable(written, sizeof(ULONG64))) *written = 0;
+    if (written && tt_mem_writable(written, sizeof(DWORD))) *written = 0;
     if (!rm || (size && (!buf || !tt_mem_readable(buf, size))) || size > (16u << 20)) return FALSE;
     tt::ScopedLock l(sym_lock);
     auto it = g_rangemaps.find((uintptr_t)rm);
@@ -6205,13 +6205,13 @@ static WINAPI BOOL tt_RangeMapWrite(void *rm, ULONG64 offset, void *buf, DWORD s
     RangeEntry_ ent{ offset, std::vector<uint8_t>(size) };
     if (size) memcpy(ent.data.data(), buf, size);
     it->second.ranges.push_back(std::move(ent));
-    if (written && tt_mem_writable(written, sizeof(ULONG64))) *written = size;
+    if (written && tt_mem_writable(written, sizeof(DWORD))) *written = size;
     return TRUE;
 }
-static WINAPI BOOL tt_RangeMapRead(void *rm, ULONG64 offset, void *buf, DWORD size, DWORD flags, ULONG64 *read_out)
+static WINAPI BOOL tt_RangeMapRead(void *rm, ULONG64 offset, void *buf, DWORD size, DWORD flags, DWORD *read_out)
 {
     (void)flags;
-    if (read_out && tt_mem_writable(read_out, sizeof(ULONG64))) *read_out = 0;
+    if (read_out && tt_mem_writable(read_out, sizeof(DWORD))) *read_out = 0;
     if (!rm || (size && (!buf || !tt_mem_writable(buf, size)))) return FALSE;
     tt::ScopedLock l(sym_lock);
     auto it = g_rangemaps.find((uintptr_t)rm);
@@ -6222,7 +6222,7 @@ static WINAPI BOOL tt_RangeMapRead(void *rm, ULONG64 offset, void *buf, DWORD si
             size_t avail = rit->data.size() - off;
             size_t cp = size < avail ? size : avail;
             if (cp) memcpy(buf, rit->data.data() + off, cp);
-            if (read_out && tt_mem_writable(read_out, sizeof(ULONG64))) *read_out = cp;
+            if (read_out && tt_mem_writable(read_out, sizeof(DWORD))) *read_out = (DWORD)cp;
             return TRUE;
         }
     }
@@ -6340,6 +6340,10 @@ TT_EXPORTS("dbghelp", dbghelp,
     { "optdbgdumpaddr", (void *)tt_wdbg_ext_cmd },
 #ifndef __x86_64__
     TT_X(SymGetLineFromAddr), TT_X(SymGetLineFromAddrW), TT_X(SymGetLineFromName), TT_X(SymGetLineNext), TT_X(SymGetLinePrev),
+    { "SymGetLineFromAddrEx", (void *)tt_SymGetLineFromAddr },
+    { "SymGetLineFromNameEx", (void *)tt_SymGetLineFromName },
+    { "SymGetLineNextEx", (void *)tt_SymGetLineNext },
+    { "SymGetLinePrevEx", (void *)tt_SymGetLinePrev },
     TT_X(SymEnumerateModules), TT_X(SymEnumerateSymbols), TT_X(SymEnumerateSymbolsW),
     TT_X(SymRegisterCallback), TT_X(SymRegisterFunctionEntryCallback), TT_X(SymUnDName),
     TT_X(StackWalk),

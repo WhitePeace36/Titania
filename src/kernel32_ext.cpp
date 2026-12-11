@@ -3657,7 +3657,10 @@ static WINAPI LONG tt_DeriveRestrictedAppContainerSidFromAppContainerSidAndRestr
 {
     if (!ppsidRestrictedAppContainerSid || !tt_mem_writable(ppsidRestrictedAppContainerSid, sizeof(void *))) return (LONG)0x80070057u;
     *ppsidRestrictedAppContainerSid = nullptr;
-    if (!psidAppContainerSid || !pszRestrictedAppContainerName) return (LONG)0x80070057u;
+    size_t len = 0;
+    if (!psidAppContainerSid || !pszRestrictedAppContainerName ||
+        !tt_safe_cwcsnlen(pszRestrictedAppContainerName, 256, &len) || !len || len >= 256)
+        return (LONG)0x80070057u;
     return tt_DeriveAppContainerSidFromAppContainerName(pszRestrictedAppContainerName, ppsidRestrictedAppContainerSid);
 }
 static WINAPI LONG tt_GetAppContainerFolderPath(const WCHAR *pszAppContainerSid, WCHAR **ppszPath)

@@ -78,7 +78,6 @@
     AS_ENT("api-ms-win-core-interlocked-l1-1-1", "kernelbase"),
     AS_ENT("api-ms-win-core-interlocked-l1-2-0", "kernelbase"),
     AS_ENT("api-ms-win-core-io-l1-1-1", "kernel32"),
-    AS_ENT("api-ms-win-core-ioring-l1-1-2", "kernelbase"),
     AS_ENT("api-ms-win-core-job-l1-1-0", "kernelbase"),
     AS_ENT("api-ms-win-core-job-l2-1-1", "kernel32"),
     AS_ENT("api-ms-win-core-kernel32-legacy-ansi-l1-1-0", "kernel32"),
