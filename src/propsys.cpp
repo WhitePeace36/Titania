@@ -1448,9 +1448,17 @@ static WINAPI INT tt_PropVariantCompareEx(const PROPVARIANT *p1, const PROPVARIA
                 case VT_I1: return in_s(-128, 127);
                 case VT_I2: return in_s(-32768, 32767);
                 case VT_I4: case VT_INT: return in_s(-2147483648LL, 2147483647LL);
+                case VT_I8:
+                    if (n.kind == NumKind::Signed) return true;
+                    if (n.kind == NumKind::Unsigned) return n.u <= (uint64_t)INT64_MAX;
+                    return n.d >= -9223372036854775808.0 && n.d < 9223372036854775808.0;
                 case VT_UI1: return in_u(0xFFu);
                 case VT_UI2: return in_u(0xFFFFu);
                 case VT_UI4: case VT_UINT: return in_u(0xFFFFFFFFu);
+                case VT_UI8:
+                    if (n.kind == NumKind::Signed) return n.s >= 0;
+                    if (n.kind == NumKind::Unsigned) return true;
+                    return n.d >= 0.0 && n.d < 18446744073709551616.0;
                 default: return true;
                 }
             };
@@ -1490,8 +1498,8 @@ static WINAPI INT tt_VariantCompare(const void *p1, const void *p2)
     if (e1 && e2) return 0;
     if (e1) return -1;
     if (e2) return 1;
-    if (v1.vt == VT_INT || v1.vt == VT_UINT || v1.vt == VT_I1 ||
-        v2.vt == VT_INT || v2.vt == VT_UINT || v2.vt == VT_I1) return 0;
+    if (v1.vt == VT_INT || v1.vt == VT_UINT || v2.vt == VT_INT || v2.vt == VT_UINT) return 0;
+    if ((v1.vt == VT_I1 || v2.vt == VT_I1) && v1.vt != v2.vt) return 0;
 
     NumVal n1 = var_as_num(v1), n2 = var_as_num(v2);
     if (n1.kind != NumKind::None && n2.kind != NumKind::None) return cmp_num(n1, n2);
@@ -1573,15 +1581,14 @@ static WINAPI HRESULT tt_PSPropertyKeyFromString(const WCHAR *psz, PROPERTYKEY *
     if (psz[0] != '{') return E_INVALIDARG_;
     if (!parse_hex_u32(psz + 1, 8, &tmp)) return E_INVALIDARG_;
     k.fmtid.d1 = tmp;
-    if (psz[9] != '-' || !parse_hex_u32(psz + 10, 4, &tmp)) { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
+    if (psz[9] != '-' || !parse_hex_u32(psz + 10, 4, &tmp) || psz[14] != '-') { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
     k.fmtid.d2 = (WORD)tmp;
-    if (psz[14] != '-' || !parse_hex_u32(psz + 15, 4, &tmp)) { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
+    if (!parse_hex_u32(psz + 15, 4, &tmp) || psz[19] != '-') { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
     k.fmtid.d3 = (WORD)tmp;
-    if (psz[19] != '-' || !parse_hex_u32(psz + 20, 2, &tmp)) { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
+    if (!parse_hex_u32(psz + 20, 2, &tmp)) { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
     k.fmtid.d4[0] = (BYTE)tmp;
-    if (!parse_hex_u32(psz + 22, 2, &tmp)) { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
+    if (!parse_hex_u32(psz + 22, 2, &tmp) || psz[24] != '-') { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
     k.fmtid.d4[1] = (BYTE)tmp;
-    if (psz[24] != '-') { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
     for (int i = 0; i < 5; i++) {
         if (!parse_hex_u32(psz + 25 + i * 2, 2, &tmp)) { memcpy(pkey, &k, sizeof k); return E_INVALIDARG_; }
         k.fmtid.d4[2 + i] = (BYTE)tmp;
@@ -1719,6 +1726,7 @@ static WINAPI HRESULT tt_PropVariantToBuffer(const PROPVARIANT *ppropvar, void *
             void *data = nullptr;
             HRESULT hr = sa_access(psa, &data);
             if (hr < 0) return hr;
+            if (!data) { sa_unaccess(psa); return E_FAIL_; }
             memcpy(pv, data, cb);
             sa_unaccess(psa);
         }
@@ -2448,9 +2456,15 @@ static HRESULT pv_change_type_staged(PROPVARIANT *dst, const PROPVARIANT *ppropv
             while (*p == ' ' || *p == '\t') p++;
             if (*p == '-') return (HRESULT)0x80028CA0 /* TYPE_E_TYPEMISMATCH */;
             if (*p == '+') p++;
-            if (!*p) return (HRESULT)0x80028CA0 /* TYPE_E_TYPEMISMATCH */;
             int base = 10;
             if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) { base = 16; p += 2; }
+            auto is_dig = [&](unsigned char c) {
+                if (c >= '0' && c <= '9') return true;
+                return base == 16 && ((c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'));
+            };
+            if (!is_dig((unsigned char)*p)) return (HRESULT)0x80028CA0 /* TYPE_E_TYPEMISMATCH */;
+            if (base == 16 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X'))
+                return (HRESULT)0x80028CA0 /* TYPE_E_TYPEMISMATCH */;
             char *end = nullptr;
             errno = 0;
             unsigned long long uv = strtoull(p, &end, base);

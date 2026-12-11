@@ -1365,7 +1365,7 @@ static WINAPI HANDLE tt_ExtractAssociatedIconExW(HINSTANCE hInst, WCHAR *lpIconP
             WCHAR sys[260] = { 0 };
             auto gsd = TT_BUILTIN_FN("kernel32", GetSystemDirectoryW, UINT, WCHAR *, UINT);
             UINT sn = gsd ? gsd(sys, 240) : 0;
-            wstr fb = sn ? (wstr(sys, sn) + W(u"\\shell32.dll")) : wstr(W(u"C:\\Windows\\System32\\shell32.dll"));
+            wstr fb = (sn > 0 && sn < 240) ? (wstr(sys, sn) + W(u"\\shell32.dll")) : wstr(W(u"C:\\Windows\\System32\\shell32.dll"));
             if (fb.size() < 260 && tt_mem_writable(lpIconPath, (fb.size() + 1) * sizeof(WCHAR)))
                 memcpy(lpIconPath, fb.c_str(), (fb.size() + 1) * sizeof(WCHAR));
             *lpiIconIdx = 0;
