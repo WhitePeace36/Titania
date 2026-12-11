@@ -23,7 +23,7 @@ bool tt_msgbox_auto(void)
     if (!k) if (const char *h = getenv("TITANIA_MSGBOX")) k = strdup(h);
     int v = !k ? -1 : !strcmp(k, "auto") ? 1 : !strcmp(k, "dialog") ? 0 : -1;
     free(k);
-    return v >= 0 ? v == 1 : !tt_wl_available();
+    return v >= 0 ? v == 1 : (!tt_wl_available() && !hooked(WH_CBT_));
 }
 static WINAPI BOOL tt_MessageBeep(UINT uType)
 {

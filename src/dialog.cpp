@@ -446,7 +446,8 @@ void set_default(HWND dlg, dialog *d, UINT id)
 /* the result of messages whose dialog-procedure return value is the message result */
 bool returns_directly(UINT m)
 {
-    return (m >= 0x132 && m <= 0x138) /* WM_CTLCOLOR* */ || m == WM_COMPAREITEM_ || m == WM_VKEYTOITEM_ || m == WM_CHARTOITEM_ ||
+    return (m >= 0x132 && m <= 0x138) /* WM_CTLCOLOR* */ || m == 0x000C /* WM_SETTEXT */ ||
+           m == WM_COMPAREITEM_ || m == WM_VKEYTOITEM_ || m == WM_CHARTOITEM_ ||
            m == WM_QUERYDRAGICON_ || m == WM_INITDIALOG_;
 }
 
@@ -557,7 +558,7 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
     if (d->font) base_units(d->font, &d->xbase, &d->ybase);
     else { FN("user32", LONG (WINAPI *)(void), GetDialogBaseUnits); LONG u = GetDialogBaseUnits_(); d->xbase = LOWORD_(u); d->ybase = HIWORD_(u); }
 
-    DWORD style = t.style, ex = t.exstyle;
+    DWORD style = t.style | 0x0004u /* DS_3DLOOK */, ex = t.exstyle;
     if (style & DS_MODALFRAME) ex |= WS_EX_DLGMODALFRAME;
     if (style & DS_CONTROL) { style &= ~(WS_CAPTION_ | WS_SYSMENU_); ex |= WS_EX_CONTROLPARENT; }
     if (!(style & WS_CHILD_)) style |= WS_CLIPSIBLINGS_;
@@ -608,7 +609,12 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
     }
     /* a builtin dialog's procedure (message box, common dialogs, property sheet) is stored as its image thunk: the
      * program reads these bytes itself (GetWindowLongPtr), and DefDlgProc calls what they hold */
-    set_long(h, DWLP_DLGPROC, (LONG_PTR)tt_image_proc((const void *)proc));
+    if (ansi) {
+        FN("user32", LONG_PTR (WINAPI *)(HWND, int, LONG_PTR), SetWindowLongPtrA);
+        SetWindowLongPtrA_(h, DWLP_DLGPROC, (LONG_PTR)tt_image_proc((const void *)proc));
+    } else {
+        set_long(h, DWLP_DLGPROC, (LONG_PTR)tt_image_proc((const void *)proc));
+    }
     if (d->font) {
         send(h, WM_SETFONT_, (WPARAM)d->font, FALSE);
         if (d->dead || !is_window(h)) return nullptr;
@@ -775,7 +781,8 @@ static LRESULT def_dlg_proc(HWND h, UINT m, WPARAM wp, LPARAM lp, bool ansi)
 {
     if (!is_window(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     dlg_ref dr = info(h);
-    DLGPROC p = (DLGPROC)get_long(h, DWLP_DLGPROC);
+    extern void *tt_dlgproc_raw(HWND h);
+    DLGPROC p = (DLGPROC)tt_dlgproc_raw(h);
     set_long(h, DWLP_MSGRESULT, 0);
     INT_PTR r = call_dlgproc(p, h, m, wp, lp);
     /* Windows frees dialog state on WM_NCDESTROY even when DLGPROC returns non-zero */

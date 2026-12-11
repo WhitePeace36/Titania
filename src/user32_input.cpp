@@ -831,6 +831,9 @@ static HANDLE load_bitmap(HINSTANCE inst, LPCWSTR name, int cx, int cy, UINT fla
         free(buf); fclose(f);
     } else if (!inst && (uintptr_t)name == 32759 /* OBM_CHECKBOXES */) {
         b = oem_checkboxes();
+    } else if (!inst && (uintptr_t)name >= 32734 && (uintptr_t)name <= 32767) {
+        static const uint32_t zeros[16 * 16] = {};
+        b = ((HANDLE (WINAPI *)(int, int, UINT, UINT, const void *))tt_builtin_lookup("gdi32", "CreateBitmap"))(16, 16, 1, 32, zeros);
     } else {
         typedef HANDLE (WINAPI *find_t)(HMODULE, LPCWSTR, LPCWSTR);
         typedef HANDLE (WINAPI *load_t)(HMODULE, HANDLE);

@@ -340,6 +340,7 @@ static HANDLE set_hook(int id, void *fn, HINSTANCE mod, DWORD tid, bool unicode)
     mask_update_locked();
     pthread_mutex_unlock(&hook_lock);
     TT_TRACE("SetWindowsHookEx(%d, %p, tid %u) -> %p\n", id, fn, tid, handle);
+    tt_set_last_error(0);
     return handle;
 }
 static WINAPI HANDLE tt_SetWindowsHookExW(int id, void *fn, HINSTANCE m, DWORD tid) { return set_hook(id, fn, m, tid, true); }

@@ -671,7 +671,42 @@ static bool ptr_only_window_index(int idx)
 {
     return idx == GWL_WNDPROC || idx == GWLP_HINSTANCE || idx == GWLP_HWNDPARENT;
 }
-static LONG_PTR get_window_long(HWND h, int idx, size_t size)
+static pthread_mutex_t dlgproc_kind_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<std::pair<HWND, bool>> dlgproc_kinds;
+static inline bool is_dlgproc_idx(const tt_window *w, int idx, size_t size)
+{
+    return idx == (int)sizeof(LRESULT) && size == sizeof(LONG_PTR) && w && w->cls && w->cls->wnd_extra >= 30 /* DLGWINDOWEXTRA */;
+}
+static bool dlgproc_get_kind(HWND h, bool fallback)
+{
+    pthread_mutex_lock(&dlgproc_kind_lock);
+    for (const auto &e : dlgproc_kinds) if (e.first == h) { bool k = e.second; pthread_mutex_unlock(&dlgproc_kind_lock); return k; }
+    pthread_mutex_unlock(&dlgproc_kind_lock);
+    return fallback;
+}
+static void dlgproc_set_kind(HWND h, bool unicode)
+{
+    pthread_mutex_lock(&dlgproc_kind_lock);
+    for (auto &e : dlgproc_kinds) if (e.first == h) { e.second = unicode; pthread_mutex_unlock(&dlgproc_kind_lock); return; }
+    dlgproc_kinds.push_back({ h, unicode });
+    pthread_mutex_unlock(&dlgproc_kind_lock);
+}
+void tt_dlgproc_window_destroyed(HWND h)
+{
+    pthread_mutex_lock(&dlgproc_kind_lock);
+    for (size_t i = 0; i < dlgproc_kinds.size(); i++)
+        if (dlgproc_kinds[i].first == h) { dlgproc_kinds[i] = dlgproc_kinds.back(); dlgproc_kinds.pop_back(); break; }
+    pthread_mutex_unlock(&dlgproc_kind_lock);
+}
+void *tt_dlgproc_raw(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w || !extra_ok(w, (int)sizeof(LRESULT), sizeof(LONG_PTR))) return nullptr;
+    void *p = nullptr;
+    memcpy(&p, w->extra + sizeof(LRESULT), sizeof p);
+    return p;
+}
+static LONG_PTR get_window_long(HWND h, int idx, size_t size, bool unicode = true)
 {
     tt_window *w = tt_window_get(h);
     if (!w) {   /* another process's window: what can be told without its memory */
@@ -685,14 +720,14 @@ static LONG_PTR get_window_long(HWND h, int idx, size_t size)
             case GWL_ID: return (LONG_PTR)xi.id;
             case GWLP_USERDATA: return (LONG_PTR)xi.userdata;
             case GWLP_HINSTANCE: return (LONG_PTR)xi.instance;
-            default: tt_set_last_error(ERROR_ACCESS_DENIED); return 0;
+            default: tt_set_last_error(idx >= 0 ? ERROR_INVALID_INDEX : ERROR_ACCESS_DENIED); return 0;
             }
         }
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0;
     }
     if (size < sizeof(LONG_PTR) && ptr_only_window_index(idx)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
     switch (idx) {
-    case GWL_WNDPROC: return (LONG_PTR)proc_for(w->proc, w->proc_unicode, true);
+    case GWL_WNDPROC: return (LONG_PTR)proc_for(w->proc, w->proc_unicode, unicode);
     case GWLP_HINSTANCE: return (LONG_PTR)w->inst;
     case GWLP_HWNDPARENT: return (LONG_PTR)(w->parent ? w->parent : w->owner);
     case GWL_ID: return w->id;
@@ -701,6 +736,10 @@ static LONG_PTR get_window_long(HWND h, int idx, size_t size)
     case GWLP_USERDATA: return w->userdata;
     default:
         if (!extra_ok(w, idx, size)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
+        if (is_dlgproc_idx(w, idx, size)) {
+            LONG_PTR v; memcpy(&v, w->extra + idx, sizeof v);
+            return v ? (LONG_PTR)proc_for((WNDPROC)v, dlgproc_get_kind(h, w->unicode), unicode) : 0;
+        }
         if (size == sizeof(LONG)) { LONG v; memcpy(&v, w->extra + idx, sizeof v); return v; }
         LONG_PTR v; memcpy(&v, w->extra + idx, sizeof v);
         return v;
@@ -720,13 +759,12 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, u
          * window procedure or instance (addresses of this process): ERROR_ACCESS_DENIED, as on Windows */
         if (idx == GWL_WNDPROC || idx == GWLP_HINSTANCE) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
         LRESULT r = 0;
-        tt_set_last_error(0);
         xcall(h, XC_SETLONG, (uint64_t)(int64_t)idx, (uint64_t)(int64_t)v, size, 0, &r, false);
         return (LONG_PTR)r;
     }
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     if (size < sizeof(LONG_PTR) && ptr_only_window_index(idx)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
-    LONG_PTR old = get_window_long(h, idx, size);
+    LONG_PTR old = get_window_long(h, idx, size, unicode);
     switch (idx) {
     case GWL_WNDPROC: {   /* the old procedure as the caller's kind sees it; a procedure handle names its own kind */
         old = (LONG_PTR)proc_for(w->proc, w->proc_unicode, unicode);
@@ -835,6 +873,15 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, u
         /* SetWindowLong stores 4 bytes (bug: 8 on x64, the neighbouring LONG was zeroed), SetWindowLongPtr all of
          * a pointer or nothing; a bad index is an error */
         if (!extra_ok(w, idx, size)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
+        if (is_dlgproc_idx(w, idx, size)) {
+            WNDPROC p = (WNDPROC)v; bool k = unicode;
+            if (p && proc_is_handle((const void *)p) && !proc_from_handle((const void *)p, &p, &k)) {
+                tt_set_last_error(ERROR_INVALID_PARAMETER); return 0;
+            }
+            memcpy(w->extra + idx, &p, sizeof p);
+            dlgproc_set_kind(h, k);
+            break;
+        }
         if (size == sizeof(LONG)) { LONG lv = (LONG)v; memcpy(w->extra + idx, &lv, sizeof lv); }
         else memcpy(w->extra + idx, &v, sizeof v);
         break;
@@ -847,12 +894,7 @@ static WINAPI LONG_PTR tt_SetWindowLongPtrW(HWND h, int idx, LONG_PTR v) { retur
  * ANSI parameters although it takes UTF-16, and the other way round) */
 static LONG_PTR get_window_long_a(HWND h, int idx, size_t size)
 {
-    tt_window *w = idx == GWL_WNDPROC ? tt_window_get(h) : nullptr;
-    if (w) {
-        if (size < sizeof(LONG_PTR)) { tt_set_last_error(ERROR_INVALID_INDEX); return 0; }
-        return (LONG_PTR)proc_for(w->proc, w->proc_unicode, false);
-    }
-    return get_window_long(h, idx, size);
+    return get_window_long(h, idx, size, false);
 }
 static WINAPI LONG_PTR tt_GetWindowLongPtrA(HWND h, int idx) { return get_window_long_a(h, idx, sizeof(LONG_PTR)); }
 static WINAPI LONG tt_GetWindowLongA(HWND h, int idx) { return (LONG)get_window_long_a(h, idx, sizeof(LONG)); }

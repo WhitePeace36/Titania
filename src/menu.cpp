@@ -50,6 +50,7 @@ struct menu;
 struct item {
     UINT type = 0, state = 0, id = 0;
     HMENU sub = nullptr;               /* the handle, resolved with sub_of(): the submenu may be destroyed while the item stays */
+    menu *sub_ref = nullptr;           /* locked submenu ref so TrackPopupMenu still opens it after DestroyMenu(sub) */
     HANDLE checked = nullptr, unchecked = nullptr, bmp = nullptr;
     ULONG_PTR data = 0;
     std::u16string text; bool has_text = false;
@@ -66,7 +67,10 @@ struct menu {
     HWND wnd = nullptr;                /* its window while open */
     RECT last_rect = {};               /* last popup screen rect (persists after TrackPopupMenu) */
     bool laid_out = false;
+    int lock_refs = 0;                 /* refs held by parent items or windows (under menu_lock) */
+    bool destroyed = false;            /* DestroyMenu called (removed from menu_slots; freed when lock_refs == 0) */
 };
+std::vector<std::pair<HWND, menu *>> win_menus; /* under menu_lock: menus locked by SetMenu */
 constexpr uint32_t MENU_HANDLE_TAG = 0x00A00000u;
 constexpr size_t MAX_MENU_HANDLES = 65536;
 struct menu_slot { menu *m = nullptr; uint8_t gen = 0; };
@@ -109,6 +113,7 @@ static bool menu_alive(menu *m)
 {
     if (!m) return false;
     tt::ScopedLock l(menu_lock);
+    if (m->lock_refs > 0) return true;
     for (const menu_slot &s : menu_slots) if (s.m == m) return true;
     return false;
 }
@@ -142,18 +147,83 @@ static menu *claim_menu(HMENU h)
     menu_slots[idx].m = nullptr;
     return m;
 }
-/* the submenu an item opens; NULL when it has none or its menu was destroyed (the item keeps the old handle, as on
- * Windows: Wine user32:menu test_subpopup_locked_by_menu) */
-static menu *sub_of(const item &i) { return i.sub ? get_menu(i.sub) : nullptr; }
+/* the submenu an item opens; stays locked by the parent item even after DestroyMenu(sub) */
+static menu *sub_of(const item &i) { return i.sub_ref ? i.sub_ref : (i.sub ? get_menu(i.sub) : nullptr); }
+static void free_menu_claimed(menu *m);
+static void menu_add_lock(menu *m)
+{
+    if (!m) return;
+    tt::ScopedLock l(menu_lock);
+    m->lock_refs++;
+}
+static void menu_release_lock(menu *m)
+{
+    if (!m) return;
+    bool do_free = false;
+    {
+        tt::ScopedLock l(menu_lock);
+        if (m->lock_refs > 0) m->lock_refs--;
+        do_free = (m->lock_refs == 0 && m->destroyed);
+    }
+    if (do_free) free_menu_claimed(m);
+}
+static void menu_destroy_claimed(menu *m)
+{
+    if (!m) return;
+    bool do_free = false;
+    {
+        tt::ScopedLock l(menu_lock);
+        m->destroyed = true;
+        do_free = (m->lock_refs == 0);
+    }
+    if (do_free) free_menu_claimed(m);
+}
 static void free_menu_claimed(menu *m)
 {
-    for (item &i : m->items) if (menu *s = i.sub ? claim_menu(i.sub) : nullptr) free_menu_claimed(s);
+    std::vector<item> items;
+    items.swap(m->items);
+    for (item &i : items) {
+        menu *sr = i.sub_ref;
+        HMENU sh = i.sub;
+        i.sub_ref = nullptr;
+        i.sub = nullptr;
+        if (menu *s = sh ? claim_menu(sh) : nullptr) menu_destroy_claimed(s);
+        if (sr) menu_release_lock(sr);
+    }
     tt::kill_magic(m->magic);
     {   /* an open menu loop may still draw it */
         tt::ScopedLock l(menu_lock);
         if (menu_trackers) { menu_graveyard.push_back(m); return; }
     }
     delete m;
+}
+static void win_menu_set(HWND h, menu *m)
+{
+    menu *old = nullptr;
+    {
+        tt::ScopedLock l(menu_lock);
+        if (m) m->lock_refs++;
+        for (size_t k = 0; k < win_menus.size(); k++) {
+            if (win_menus[k].first == h) {
+                old = win_menus[k].second;
+                if (m) win_menus[k].second = m;
+                else win_menus.erase(win_menus.begin() + (long)k);
+                goto done;
+            }
+        }
+        if (m) win_menus.push_back({ h, m });
+    done:;
+    }
+    if (old) menu_release_lock(old);
+}
+static menu *win_menu_get(HWND h, HMENU hm)
+{
+    if (menu *m = get_menu(hm)) return m;
+    if (!hm) return nullptr;
+    tt::ScopedLock l(menu_lock);
+    for (const auto &p : win_menus)
+        if (p.first == h && p.second && p.second->handle == hm) return p.second;
+    return nullptr;
 }
 constexpr int MAX_MENU_DEPTH = 30;   /* Wine's MAXMENUDEPTH */
 /* may an item of owner open sub: not when sub holds owner (a cycle) or is too deep */
@@ -193,7 +263,7 @@ static WINAPI BOOL tt_DestroyMenu(HMENU h)
 {
     menu *m = claim_menu(h);
     if (!m) { tt_set_last_error(1401 /* ERROR_INVALID_MENU_HANDLE */); return FALSE; }
-    free_menu_claimed(m);
+    menu_destroy_claimed(m);
     return TRUE;
 }
 /* Where a new item really goes: before the system buttons at the end of a bar (bitmaps HBMMENU_SYSTEM 1 to
@@ -233,9 +303,11 @@ static bool remove_item(HMENU h, UINT pos, UINT flags, bool destroy)
     item *i = find_item(m, pos, flags & MF_BYPOSITION_, &o, &k);
     if (!i) { tt_set_last_error(1456); return false; }
     HMENU sub = i->sub;
+    menu *sub_ref = i->sub_ref;
     o->items.erase(o->items.begin() + k);
     o->laid_out = false;
-    if (menu *s = destroy && sub ? claim_menu(sub) : nullptr) free_menu_claimed(s);
+    if (menu *s = destroy && sub ? claim_menu(sub) : nullptr) menu_destroy_claimed(s);
+    if (sub_ref) menu_release_lock(sub_ref);
     return true;
 }
 static WINAPI BOOL tt_RemoveMenu(HMENU h, UINT pos, UINT flags) { return remove_item(h, pos, flags, false); }
@@ -258,7 +330,7 @@ static WINAPI UINT tt_GetMenuState(HMENU h, UINT pos, UINT flags)
     menu *m = get_menu(h);
     item *i = m ? find_item(m, pos, flags & MF_BYPOSITION_) : nullptr;
     if (!i) return (UINT)-1;
-    menu *sub = sub_of(*i);
+    menu *sub = i->sub ? get_menu(i->sub) : nullptr;
     if (i->sub && !sub) return (UINT)-1;   /* destroyed */
     if (sub) return ((UINT)sub->items.size() << 8) | MF_POPUP_ | (i->state & 0xFF) | (i->type & 0xFF);
     return i->state | i->type;
@@ -384,8 +456,11 @@ static bool set_info(menu *owner, item *i, const MII *mi, bool ansi)
         menu *sub = mi->hSubMenu ? get_menu(mi->hSubMenu) : nullptr;
         if (mi->hSubMenu && !sub) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
         if (sub && !submenu_ok(owner, sub)) return false;
+        menu *old_ref = i->sub_ref;
         i->sub = mi->hSubMenu;
-        if (sub) sub->popup = true;
+        i->sub_ref = sub;
+        if (sub) { menu_add_lock(sub); sub->popup = true; }
+        if (old_ref) menu_release_lock(old_ref);
     }
     if (f & MIIM_CHECKMARKS_) { i->checked = mi->hbmpChecked; i->unchecked = mi->hbmpUnchecked; }
     if (f & MIIM_DATA_) i->data = mi->dwItemData;
@@ -446,9 +521,15 @@ static WINAPI BOOL tt_ModifyMenuW(HMENU h, UINT pos, UINT flags, UINT_PTR id, LP
     MII mi = flags_info(flags, id, text);
     item &i = o->items[k];
     HMENU old = i.sub;
-    if (!(mi.fMask & MIIM_SUBMENU_)) i.sub = nullptr;
-    if (!set_info(o, &i, &mi, false)) return FALSE;
+    menu *old_ref = i.sub_ref;
+    bool clear_sub = !(mi.fMask & MIIM_SUBMENU_);
+    if (clear_sub) { i.sub = nullptr; i.sub_ref = nullptr; }
+    if (!set_info(o, &i, &mi, false)) {
+        if (clear_sub) { i.sub = old; i.sub_ref = old_ref; }
+        return FALSE;
+    }
     if (old && old != mi.hSubMenu) tt_DestroyMenu(old);   /* MSDN: the replaced submenu is destroyed */
+    if (clear_sub && old_ref) menu_release_lock(old_ref);
     return TRUE;
 }
 /* What Windows answers (Wine user32:menu test_menu_iteminfo, win32u get_menu_item_info): MIIM_TYPE excludes the
@@ -599,8 +680,10 @@ static WINAPI BOOL tt_SetMenu(HWND h, HMENU m)
 {
     tt_window *w = tt_window_get(h);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
-    if (m && !get_menu(m)) { tt_set_last_error(1401); return FALSE; }
+    menu *mm = m ? get_menu(m) : nullptr;
+    if (m && !mm) { tt_set_last_error(1401); return FALSE; }
     w->menu = m;
+    win_menu_set(h, mm);
     tt_window_frame_changed(h);   /* the menu bar takes (or leaves) its place above the client area */
     return TRUE;
 }
@@ -616,6 +699,7 @@ static std::vector<std::pair<HWND, HMENU>> sys;
 void tt_menu_window_destroyed(HWND h, HMENU menu)
 {
     if (menu) tt_DestroyMenu(menu);
+    win_menu_set(h, nullptr);
     extern void tt_menu_owner_destroyed(HWND h);
     tt_menu_owner_destroyed(h);
     tt::ScopedLock lk(sys_lock);
@@ -1180,8 +1264,9 @@ void select_bar(tracker *t, int idx, bool open, bool first)
 void execute(tracker *t, menu *m, int idx)
 {
     const item *i = at(m, idx);
-    if (!i || is_sep(*i) || grayed(*i) || i->sub) return;
+    if (!i || is_sep(*i) || i->sub) return;
     t->done = true;
+    if (grayed(*i)) return;
     t->execute = true; t->cmd = i->id; t->cmd_menu = m; t->cmd_pos = idx;
 }
 /* where a screen point falls: (level, item) in a popup, (-1, item) on the bar, (-2, -1) nowhere */
@@ -1323,7 +1408,14 @@ void character(tracker *t, WCHAR ch)
         default: { UI("user32", MessageBeep, BOOL (WINAPI *)(UINT)); MessageBeep_(0); return; }    /* MNC_IGNORE */
         }
     }
-    if (t->pops.empty()) { select_bar(t, found, count == 1, true); return; }
+    if (t->pops.empty()) {
+        select_bar(t, found, count == 1, true);
+        if (count == 1) {
+            const item *i = at(t->bar, found);
+            if (i && !i->sub) execute(t, t->bar, found);
+        }
+        return;
+    }
     select_item(t, t->pops.size() - 1, found, false);
     if (count != 1) return;   /* several share the letter: the next one is selected */
     const item *i = at(m, found);
@@ -1408,7 +1500,7 @@ void deliver(tracker *t)
 HWND menu_window(HWND h)
 {
     for (tt_window *w = tt_window_get(h); w; w = tt_window_get(w->parent)) {
-        if (!(w->style & 0x40000000)) { menu *m = get_menu(w->menu); return m && !m->items.empty() ? w->hwnd : nullptr; }
+        if (!(w->style & 0x40000000)) { menu *m = win_menu_get(w->hwnd, w->menu); return m && !m->items.empty() ? w->hwnd : nullptr; }
         if (!w->parent) break;
     }
     return nullptr;
@@ -1507,7 +1599,8 @@ void tt_menu_track_key(HWND h, WCHAR ch)
 {
     HWND mw = menu_window(h);
     if (!mw || cur || ch == ' ') return;
-    menu *m = get_menu(tt_window_get(mw)->menu);
+    menu *m = win_menu_get(mw, tt_window_get(mw)->menu);
+    if (!m) return;
     tracker t; t.owner = mw; t.barwnd = mw; t.bar = m;
     int found = -1;
     if (ch) {

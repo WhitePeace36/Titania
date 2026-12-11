@@ -526,13 +526,25 @@ constexpr DWORD SS_NOPREFIX = 0x80, SS_NOTIFY = 0x100, SS_CENTERIMAGE = 0x200, S
 
 struct stat_ : ctl_base { HANDLE font = nullptr, icon = nullptr, bitmap = nullptr, emf = nullptr; bool bitmap_owned = false; };
 
-/* Windows/comctl32 Static SS_BITMAP: if a 32bpp bitmap has any non-zero alpha byte, create a
- * premultiplied 32bpp DIB section (bmBits != NULL, rounded (c * a + 127) / 255). Otherwise keep
- * the original HBITMAP directly. */
+bool comctl_v6_active()
+{
+    FN("kernel32", BOOL (WINAPI *)(DWORD, const void *, ULONG, LPCWSTR, void *), FindActCtxSectionStringW);
+    if (!FindActCtxSectionStringW_) return false;
+    struct { ULONG cbSize; DWORD pad[31]; } kd = {};
+    kd.cbSize = sizeof kd;
+    DWORD saved = tt_get_last_error();
+    BOOL ok = FindActCtxSectionStringW_(0, nullptr, 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */, (LPCWSTR)u"comctl32.dll", &kd);
+    tt_set_last_error(saved);
+    return ok != 0;
+}
+
+/* comctl32 v6 Static SS_BITMAP: if a 32bpp bitmap has any non-zero alpha byte, create a
+ * premultiplied 32bpp DIB section (bmBits != NULL, rounded (c * a + 127) / 255). Otherwise
+ * (including user32 / comctl32 v5) keep the original HBITMAP directly. */
 HANDLE static_prepare_bitmap(HANDLE bmp, bool *out_created)
 {
     *out_created = false;
-    if (!bmp) return nullptr;
+    if (!bmp || !comctl_v6_active()) return bmp;
     FN("gdi32", int (WINAPI *)(HANDLE, int, void *), GetObjectW);
     FN("gdi32", HDC (WINAPI *)(HDC), CreateCompatibleDC);
     FN("gdi32", BOOL (WINAPI *)(HDC), DeleteDC);
@@ -637,8 +649,8 @@ void static_paint(HWND h, stat_ *s)
         }
         break;
     case SS_BITMAP:
-        g.fill(r, bg);
         if (s->bitmap) {
+            g.fill(r, bg);
             FN("gdi32", HDC (WINAPI *)(HDC), CreateCompatibleDC);
             FN("gdi32", BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, DWORD), BitBlt);
             FN("gdi32", BOOL (WINAPI *)(HDC), DeleteDC);
@@ -676,6 +688,13 @@ void static_paint(HWND h, stat_ *s)
     }
     }
     if (st & SS_SUNKEN) g.edge(r, 0x2 /* BDR_SUNKENOUTER */, 0xF);
+}
+static void static_ctl_brush_clipped(HWND h, HDC dc)
+{
+    RECT r; client(h, &r);
+    FN("gdi32", int (WINAPI *)(HDC, int, int, int, int), IntersectClipRect);
+    if (IntersectClipRect_) IntersectClipRect_(dc, r.left, r.top, r.right, r.bottom);
+    ctl_brush(h, dc, WM_CTLCOLORSTATIC_, COLOR_BTNFACE);
 }
 LRESULT WINAPI static_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
@@ -727,7 +746,7 @@ LRESULT WINAPI static_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
             FN("user32", HDC (WINAPI *)(HWND), GetWindowDC);
             FN("user32", int (WINAPI *)(HWND, HDC), ReleaseDC);
             if (HDC dc = GetWindowDC_ ? GetWindowDC_(h) : nullptr) {
-                ctl_brush(h, dc, WM_CTLCOLORSTATIC_, COLOR_BTNFACE);
+                static_ctl_brush_clipped(h, dc);
                 if (ReleaseDC_) ReleaseDC_(h, dc);
             }
         }
@@ -749,7 +768,7 @@ LRESULT WINAPI static_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (style_of(h) & 0x10000000u /* WS_VISIBLE */) {
             FN("user32", HDC (WINAPI *)(HWND), GetDC);
             FN("user32", int (WINAPI *)(HWND, HDC), ReleaseDC);
-            if (HDC dc = GetDC_ ? GetDC_(h) : nullptr) { ctl_brush(h, dc, WM_CTLCOLORSTATIC_, COLOR_BTNFACE); if (ReleaseDC_) ReleaseDC_(h, dc); }
+            if (HDC dc = GetDC_ ? GetDC_(h) : nullptr) { static_ctl_brush_clipped(h, dc); if (ReleaseDC_) ReleaseDC_(h, dc); }
         }
         return (LRESULT)o;
     }
@@ -771,7 +790,7 @@ LRESULT WINAPI static_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (style_of(h) & 0x10000000u /* WS_VISIBLE */) {
             FN("user32", HDC (WINAPI *)(HWND), GetDC);
             FN("user32", int (WINAPI *)(HWND, HDC), ReleaseDC);
-            if (HDC dc = GetDC_ ? GetDC_(h) : nullptr) { ctl_brush(h, dc, WM_CTLCOLORSTATIC_, COLOR_BTNFACE); if (ReleaseDC_) ReleaseDC_(h, dc); }
+            if (HDC dc = GetDC_ ? GetDC_(h) : nullptr) { static_ctl_brush_clipped(h, dc); if (ReleaseDC_) ReleaseDC_(h, dc); }
         }
         return (LRESULT)o;
     }
@@ -804,17 +823,7 @@ struct edit : ctl_base {
     bool has_fmt_rect = false;
 };
 
-bool edit_comctl_v6_active()
-{
-    FN("kernel32", BOOL (WINAPI *)(DWORD, const void *, ULONG, LPCWSTR, void *), FindActCtxSectionStringW);
-    if (!FindActCtxSectionStringW_) return false;
-    struct { ULONG cbSize; DWORD pad[31]; } kd = {};
-    kd.cbSize = sizeof kd;
-    DWORD saved = tt_get_last_error();
-    BOOL ok = FindActCtxSectionStringW_(0, nullptr, 2 /* ACTIVATION_CONTEXT_SECTION_DLL_REDIRECTION */, (LPCWSTR)u"comctl32.dll", &kd);
-    tt_set_last_error(saved);
-    return ok != 0;
-}
+bool edit_comctl_v6_active() { return comctl_v6_active(); }
 
 void edit_sync_to_hloc(edit *e)
 {
