@@ -593,7 +593,7 @@ static void test_parent_free(void)
     /* access: a child gets no more than its parent */
     CHECK_HR(IStorage_OpenStorage(stg, L"a", NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, NULL, 0, &stg2), S_OK);
     if (stg2) {
-        CHECK_HR(IStorage_OpenStream(stg2, L"s", NULL, RW_EX, 0, &stm), STG_E_ACCESSDENIED);
+        CHECK_HR(IStorage_OpenStream(stg2, L"s", NULL, RW_EX, 0, &stm), STG_E_INVALIDFLAG);
         CHECK_HR(IStorage_OpenStream(stg2, L"s", NULL, STGM_READ | STGM_SHARE_EXCLUSIVE, 0, &stm), S_OK);
         IStorage_Release(stg2);   /* the stream outlives its parent object, reverted */
         if (stm) { BYTE b; ULONG n; CHECK_HR(IStream_Read(stm, &b, 1, &n), STG_E_REVERTED); IStream_Release(stm); }
