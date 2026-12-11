@@ -5814,6 +5814,7 @@ public:
     WCHAR name_[64] = {};
     std::shared_ptr<IPin_> peer_;
     std::shared_ptr<IMemAllocator_> alloc_;
+    IMemAllocator_ *stream_alloc_ = nullptr;
     AM_MEDIA_TYPE mt_{};
     WAVEFORMATEX_DS *audio_fmt_ = nullptr;
     bool has_ddraw_ = false;
@@ -5821,8 +5822,30 @@ public:
     AMStreamMemInput mem_in_{ this };
 
     AMStreamPin(tt::IUnknown *o, pthread_mutex_t *lk, IMediaStreamFilter_ **flt, const GUID &major, const WCHAR *nm,
-                WAVEFORMATEX_DS *afmt = nullptr)
-        : owner_(o), lock_(lk), flt_(flt), major_(major), audio_fmt_(afmt) { ds::wcopy(name_, 64, nm); }
+                WAVEFORMATEX_DS *afmt = nullptr, IMemAllocator_ *salloc = nullptr)
+        : owner_(o), lock_(lk), flt_(flt), major_(major), stream_alloc_(salloc), audio_fmt_(afmt) { ds::wcopy(name_, 64, nm); }
+    HRESULT get_backing_alloc(IMemAllocator_ **out)
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        std::shared_ptr<IMemAllocator_> a;
+        pthread_mutex_lock(lock_);
+        a = alloc_;
+        pthread_mutex_unlock(lock_);
+        if (!a) {
+            IMemAllocator_ *raw = nullptr;
+            HRESULT hr = ds::create_mem_allocator(&raw);
+            if (hr < 0 || !raw) return hr < 0 ? hr : E_OUTOFMEMORY;
+            std::shared_ptr<IMemAllocator_> created = make_com_shared(raw, false);
+            pthread_mutex_lock(lock_);
+            if (!alloc_) alloc_ = created;
+            a = alloc_;
+            pthread_mutex_unlock(lock_);
+        }
+        *out = a.get();
+        if (a) a->AddRef();
+        return S_OK;
+    }
     ~AMStreamPin()
     {
         peer_.reset();
@@ -5848,7 +5871,7 @@ public:
         if (!mt->pbFormat || mt->cbFormat < sizeof(VIDEOINFOHEADER_) || !tt_mem_readable(mt->pbFormat, sizeof(VIDEOINFOHEADER_)))
             return VFW_E_TYPE_NOT_ACCEPTED;
         const VIDEOINFOHEADER_ *vih = (const VIDEOINFOHEADER_ *)mt->pbFormat;
-        if (vih->bmiHeader.biHeight < 0) return VFW_E_TYPE_NOT_ACCEPTED;
+        if (!for_connect && vih->bmiHeader.biHeight < 0) return VFW_E_TYPE_NOT_ACCEPTED;
         pthread_mutex_lock(lock_);
         bool conn = (bool)peer_;
         bool has_dd = has_ddraw_;
@@ -5923,9 +5946,9 @@ public:
         if (major_ == MEDIATYPE_Video && mt->formattype == FORMAT_VideoInfo &&
             mt->pbFormat && mt->cbFormat >= sizeof(VIDEOINFOHEADER_) && tt_mem_readable(mt->pbFormat, sizeof(VIDEOINFOHEADER_))) {
             const VIDEOINFOHEADER_ *vih = (const VIDEOINFOHEADER_ *)mt->pbFormat;
-            if (vih->bmiHeader.biWidth > 0 && vih->bmiHeader.biHeight > 0) {
+            if (vih->bmiHeader.biWidth > 0 && vih->bmiHeader.biHeight != 0 && vih->bmiHeader.biHeight != INT32_MIN) {
                 new_w = vih->bmiHeader.biWidth;
-                new_h = vih->bmiHeader.biHeight;
+                new_h = vih->bmiHeader.biHeight < 0 ? -vih->bmiHeader.biHeight : vih->bmiHeader.biHeight;
             }
         }
         std::shared_ptr<IPin_> next_peer = make_com_shared(conn);
@@ -6049,28 +6072,17 @@ HRESULT WINAPI AMStreamMemInput::GetAllocator(IMemAllocator_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = nullptr;
-    std::shared_ptr<IMemAllocator_> a;
-    pthread_mutex_lock(pin_->lock_);
-    a = pin_->alloc_;
-    pthread_mutex_unlock(pin_->lock_);
-    if (!a) {
-        IMemAllocator_ *raw = nullptr;
-        HRESULT hr = ds::create_mem_allocator(&raw);
-        if (hr < 0 || !raw) return hr < 0 ? hr : E_OUTOFMEMORY;
-        std::shared_ptr<IMemAllocator_> created = make_com_shared(raw, false);
-        pthread_mutex_lock(pin_->lock_);
-        if (!pin_->alloc_) pin_->alloc_ = created;
-        a = pin_->alloc_;
-        pthread_mutex_unlock(pin_->lock_);
+    if (pin_->stream_alloc_) {
+        pin_->stream_alloc_->AddRef();
+        *out = pin_->stream_alloc_;
+        return S_OK;
     }
-    *out = a.get();
-    if (a) a->AddRef();
-    return S_OK;
+    return pin_->get_backing_alloc(out);
 }
 HRESULT WINAPI AMStreamMemInput::NotifyAllocator(IMemAllocator_ *a, BOOL)
 {
     if (!a || !probe_com_ptr(a)) return E_POINTER;
-    std::shared_ptr<IMemAllocator_> next = make_com_shared(a);
+    std::shared_ptr<IMemAllocator_> next = (a == pin_->stream_alloc_) ? std::shared_ptr<IMemAllocator_>() : make_com_shared(a);
     std::shared_ptr<IMemAllocator_> old;
     pthread_mutex_lock(pin_->lock_);
     old.swap(pin_->alloc_);
@@ -6407,7 +6419,115 @@ public:
     FILTER_STATE state_ = State_Stopped;
     STREAM_TIME_ frame_time_ = 333333; /* ~30 fps */
     AMDDStreamAMS ams_{ this };
-    AMStreamPin pin_{ static_cast<IDirectDrawMediaStream_ *>(this), &lock_, &parent_flt_, MEDIATYPE_Video, DSW("I{A35FF56A-9FDA-11D0-8FDF-00C04FD9189D}") };
+    struct AllocTearOff final : IMemAllocator_ {
+        AMDirectDrawStreamImpl *owner_;
+        std::shared_ptr<IMemAllocator_> backing_;
+        ALLOCATOR_PROPERTIES props_{ 1, 10000, 1, 0 };
+        bool committed_ = false;
+        explicit AllocTearOff(AMDirectDrawStreamImpl *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT get_a(IMemAllocator_ **a)
+        {
+            if (!a) return E_POINTER;
+            *a = nullptr;
+            std::shared_ptr<IMemAllocator_> cur;
+            pthread_mutex_lock(&owner_->lock_);
+            cur = backing_;
+            pthread_mutex_unlock(&owner_->lock_);
+            if (!cur) {
+                IMemAllocator_ *raw = nullptr;
+                HRESULT hr = ds::create_mem_allocator(&raw);
+                if (hr < 0 || !raw) return hr < 0 ? hr : E_OUTOFMEMORY;
+                std::shared_ptr<IMemAllocator_> created = make_com_shared(raw, false);
+                pthread_mutex_lock(&owner_->lock_);
+                if (!backing_) backing_ = created;
+                cur = backing_;
+                pthread_mutex_unlock(&owner_->lock_);
+            }
+            *a = cur.get();
+            if (cur) cur->AddRef();
+            return S_OK;
+        }
+        HRESULT WINAPI SetProperties(ALLOCATOR_PROPERTIES *req, ALLOCATOR_PROPERTIES *actual) override
+        {
+            if (!req || !actual || !tt_mem_readable(req, sizeof(*req)) || !tt_mem_writable(actual, sizeof(*actual)))
+                return E_POINTER;
+            if (req->cBuffers <= 0 || req->cbBuffer < 0 || req->cbAlign <= 0 || req->cbPrefix < 0)
+                return E_INVALIDARG;
+            ALLOCATOR_PROPERTIES p{};
+            pthread_mutex_lock(&owner_->lock_);
+            if (committed_) { pthread_mutex_unlock(&owner_->lock_); return (HRESULT)0x80040210u /* VFW_E_ALREADY_COMMITTED */; }
+            props_.cBuffers = req->cBuffers;
+            props_.cbBuffer = req->cbBuffer > 0 ? req->cbBuffer : 10000;
+            props_.cbAlign = 1;
+            props_.cbPrefix = 0;
+            p = props_;
+            pthread_mutex_unlock(&owner_->lock_);
+            *actual = p;
+            return S_OK;
+        }
+        HRESULT WINAPI GetProperties(ALLOCATOR_PROPERTIES *props) override
+        {
+            if (!props || !tt_mem_writable(props, sizeof(*props))) return E_POINTER;
+            pthread_mutex_lock(&owner_->lock_);
+            *props = props_;
+            pthread_mutex_unlock(&owner_->lock_);
+            return S_OK;
+        }
+        HRESULT WINAPI Commit() override
+        {
+            IMemAllocator_ *a = nullptr; HRESULT hr = get_a(&a); if (hr < 0) return hr;
+            ALLOCATOR_PROPERTIES bp{}, act{};
+            pthread_mutex_lock(&owner_->lock_);
+            bp = props_;
+            committed_ = true;
+            pthread_mutex_unlock(&owner_->lock_);
+            if (bp.cBuffers < 8) bp.cBuffers = 8;
+            if (bp.cbBuffer < 10000) bp.cbBuffer = 10000;
+            a->SetProperties(&bp, &act);
+            hr = a->Commit();
+            a->Release();
+            return hr;
+        }
+        HRESULT WINAPI Decommit() override
+        {
+            pthread_mutex_lock(&owner_->lock_);
+            committed_ = false;
+            pthread_mutex_unlock(&owner_->lock_);
+            IMemAllocator_ *a = nullptr; HRESULT hr = get_a(&a); if (hr < 0) return hr;
+            hr = a->Decommit(); a->Release(); return hr;
+        }
+        HRESULT WINAPI GetBuffer(IMediaSample_ **s, REFERENCE_TIME *st, REFERENCE_TIME *en, DWORD f) override
+        {
+            IMemAllocator_ *a = nullptr; HRESULT hr = get_a(&a); if (hr < 0) return hr;
+            hr = a->GetBuffer(s, st, en, f); a->Release();
+            if (hr >= 0 && s && *s) {
+                AM_MEDIA_TYPE *cur = nullptr;
+                if ((*s)->GetMediaType(&cur) == S_OK && cur) {
+                    ds::mt_free(cur); tt_heap_free(cur);
+                } else {
+                    AM_MEDIA_TYPE copy{};
+                    bool has_mt = false;
+                    pthread_mutex_lock(&owner_->lock_);
+                    if (owner_->pin_.peer_) has_mt = safe_mt_copy(&copy, &owner_->pin_.mt_) >= 0;
+                    pthread_mutex_unlock(&owner_->lock_);
+                    if (has_mt) {
+                        (*s)->SetMediaType(&copy);
+                        ds::mt_free(&copy);
+                    }
+                }
+            }
+            return hr;
+        }
+        HRESULT WINAPI ReleaseBuffer(IMediaSample_ *s) override
+        {
+            IMemAllocator_ *a = nullptr; HRESULT hr = get_a(&a); if (hr < 0) return hr;
+            hr = a->ReleaseBuffer(s); a->Release(); return hr;
+        }
+    } alloc_to_{ this };
+    AMStreamPin pin_{ static_cast<IDirectDrawMediaStream_ *>(this), &lock_, &parent_flt_, MEDIATYPE_Video, DSW("I{A35FF56A-9FDA-11D0-8FDF-00C04FD9189D}"), nullptr, &alloc_to_ };
 
     ~AMDirectDrawStreamImpl()
     {
@@ -6439,6 +6559,11 @@ public:
         if (g == IID_IMemInputPin) {
             AddRef();
             *out = static_cast<IMemInputPin_ *>(&pin_.mem_in_);
+            return S_OK;
+        }
+        if (g == IID_IMemAllocator) {
+            AddRef();
+            *out = static_cast<IMemAllocator_ *>(&alloc_to_);
             return S_OK;
         }
         return E_NOINTERFACE;
@@ -6552,7 +6677,13 @@ public:
     HRESULT WINAPI SetDirectDraw(tt::IUnknown *pDD) override
     {
         if (pDD && !probe_com_ptr(pDD)) return E_POINTER;
-        std::shared_ptr<tt::IUnknown> next = make_com_shared(pDD);
+        std::shared_ptr<tt::IUnknown> next;
+        if (pDD) {
+            static const GUID IID_IDirectDraw_l = { 0x6C14DB80, 0xA733, 0x11CE, { 0xA5, 0x21, 0x00, 0x20, 0xAF, 0x0B, 0xE5, 0x60 } };
+            void *dd1 = nullptr;
+            if (pDD->QueryInterface(IID_IDirectDraw_l, &dd1) < 0 || !dd1) return E_NOINTERFACE;
+            next = make_com_shared((tt::IUnknown *)dd1, false);
+        }
         std::shared_ptr<tt::IUnknown> old;
         pthread_mutex_lock(&lock_);
         old.swap(ddraw_);
@@ -6625,8 +6756,13 @@ public:
                 desc.caps.dwCaps = 0x40u /* DDSCAPS_OFFSCREENPLAIN */ | 0x800u /* DDSCAPS_SYSTEMMEMORY */;
                 auto *dd1 = reinterpret_cast<IDD7_VMR *>(dd.get());
                 void *raw_surf = nullptr;
-                if (dd1->CreateSurface(&desc, &raw_surf, nullptr) >= 0 && raw_surf)
+                HRESULT shr = dd1->CreateSurface(&desc, &raw_surf, nullptr);
+                if (shr >= 0 && raw_surf)
                     created_surf = (tt::IUnknown *)raw_surf;
+                else
+                    return shr < 0 ? shr : E_FAIL;
+            } else {
+                return E_FAIL;
             }
             pSurface = created_surf;
             if (!has_rc) { rc = { 0, 0, (LONG)w, (LONG)h }; has_rc = true; }
@@ -6636,7 +6772,7 @@ public:
             desc.dwSize = (TT_64 ? 120 : 108);
             if (reinterpret_cast<IDDSurf_AMS *>(pSurface)->GetSurfaceDesc(&desc) >= 0) {
                 if ((desc.pf.dwFlags & 0x08u /* DDPF_PALETTEINDEXED4 */) || desc.pf.dwRGBBitCount == 4)
-                    return (HRESULT)0x8876024Eu; /* DDERR_INVALIDSURFACETYPE */
+                    return (HRESULT)0x88760250u; /* DDERR_INVALIDSURFACETYPE */
                 if (!has_rc && desc.dwWidth > 0 && desc.dwHeight > 0) {
                     rc = { 0, 0, (LONG)desc.dwWidth, (LONG)desc.dwHeight };
                     has_rc = true;
@@ -6694,12 +6830,16 @@ HRESULT WINAPI AMDDStreamAMS::Initialize(tt::IUnknown *src, DWORD, const GUID &p
         auto fn = (ddc_t)tt_builtin_lookup("ddraw", "DirectDrawCreate");
         tt::IUnknown *dd = nullptr;
         if (fn && fn(nullptr, &dd, nullptr) >= 0 && dd) {
-            std::shared_ptr<tt::IUnknown> next = make_com_shared(dd, false);
-            std::shared_ptr<tt::IUnknown> old;
-            pthread_mutex_lock(&owner_->lock_);
-            old.swap(owner_->ddraw_);
-            owner_->ddraw_.swap(next);
-            pthread_mutex_unlock(&owner_->lock_);
+            if (reinterpret_cast<IDD7_VMR *>(dd)->SetCooperativeLevel(nullptr, 0x8u /* DDSCL_NORMAL */) >= 0) {
+                std::shared_ptr<tt::IUnknown> next = make_com_shared(dd, false);
+                std::shared_ptr<tt::IUnknown> old;
+                pthread_mutex_lock(&owner_->lock_);
+                old.swap(owner_->ddraw_);
+                owner_->ddraw_.swap(next);
+                pthread_mutex_unlock(&owner_->lock_);
+            } else {
+                dd->Release();
+            }
         }
     }
     pthread_mutex_lock(&owner_->lock_);
@@ -6713,6 +6853,8 @@ HRESULT WINAPI AMDDStreamAMS::SetState(FILTER_STATE st)
     pthread_mutex_lock(&owner_->lock_);
     owner_->state_ = st;
     pthread_mutex_unlock(&owner_->lock_);
+    if (st != State_Stopped) owner_->alloc_to_.Commit();
+    else owner_->alloc_to_.Decommit();
     return S_OK;
 }
 HRESULT WINAPI AMDDStreamAMS::JoinAMMultiMediaStream(IAMMultiMediaStream_ *mm)

@@ -3182,6 +3182,8 @@ struct MidiSegEvent {
     BYTE status = 0;
     BYTE b1 = 0;
     BYTE b2 = 0;
+    BYTE msb = 0;
+    BYTE lsb = 0;
 };
 
 struct DMUS_IO_SEQ_ITEM_ {
@@ -3222,6 +3224,113 @@ class DirectMusicTrackObj final : public DMComBase<DirectMusicTrackObj, IDirectM
     static void on_track_loaded(void *ctx, const std::vector<uint8_t> &bytes)
     {
         auto *self = static_cast<DirectMusicTrackObj *>(ctx);
+        if (self->kind_ == DmTrackKind::Band) {
+            std::vector<MidiSegEvent> evs;
+            auto parse_band_inst = [&](size_t pos, size_t end, MUSIC_TIME_ mt, std::vector<MidiSegEvent> &band_evs) {
+                while (pos + 8 <= end) {
+                    uint32_t csz = 0;
+                    memcpy(&csz, bytes.data() + pos + 4, 4);
+                    size_t data = pos + 8;
+                    if (csz > end - data) csz = (uint32_t)(end - data);
+                    if (memcmp(bytes.data() + pos, "LIST", 4) == 0 && csz >= 4 && memcmp(bytes.data() + data, "lbil", 4) == 0) {
+                        size_t p2 = data + 4, e2 = data + csz;
+                        while (p2 + 8 <= e2) {
+                            uint32_t s2 = 0;
+                            memcpy(&s2, bytes.data() + p2 + 4, 4);
+                            size_t d2 = p2 + 8;
+                            if (s2 > e2 - d2) s2 = (uint32_t)(e2 - d2);
+                            if (memcmp(bytes.data() + p2, "LIST", 4) == 0 && s2 >= 4 && memcmp(bytes.data() + d2, "lbin", 4) == 0) {
+                                size_t p3 = d2 + 4, e3 = d2 + s2;
+                                while (p3 + 8 <= e3) {
+                                    uint32_t s3 = 0;
+                                    memcpy(&s3, bytes.data() + p3 + 4, 4);
+                                    size_t d3 = p3 + 8;
+                                    if (s3 > e3 - d3) s3 = (uint32_t)(e3 - d3);
+                                    if (memcmp(bytes.data() + p3, "bins", 4) == 0 && s3 >= 32) {
+                                        DWORD dwPatch = 0, dwPChannel = 0, dwFlags = 0;
+                                        memcpy(&dwPatch, bytes.data() + d3 + 0, 4);
+                                        memcpy(&dwPChannel, bytes.data() + d3 + 24, 4);
+                                        memcpy(&dwFlags, bytes.data() + d3 + 28, 4);
+                                        if (dwFlags & 0x1u /* DMUS_IO_INST_PATCH */) {
+                                            MidiSegEvent ev;
+                                            ev.kind = MidiSegEvent::Patch;
+                                            ev.mt = mt;
+                                            ev.pchannel = dwPChannel;
+                                            ev.b1 = (BYTE)(dwPatch & 0x7Fu);
+                                            if (dwFlags & 0x2u /* DMUS_IO_INST_BANKSELECT */) {
+                                                ev.msb = (BYTE)((dwPatch >> 16) & 0x7Fu);
+                                                ev.lsb = (BYTE)((dwPatch >> 8) & 0x7Fu);
+                                            }
+                                            band_evs.push_back(ev);
+                                        }
+                                    }
+                                    size_t st3 = 8 + (size_t)s3 + (s3 & 1u);
+                                    if (st3 > e3 - p3) break;
+                                    p3 += st3;
+                                }
+                            }
+                            size_t st2 = 8 + (size_t)s2 + (s2 & 1u);
+                            if (st2 > e2 - p2) break;
+                            p2 += st2;
+                        }
+                    }
+                    size_t st = 8 + (size_t)csz + (csz & 1u);
+                    if (st > end - pos) break;
+                    pos += st;
+                }
+            };
+            auto parse_lbdl = [&](size_t pos, size_t end) {
+                while (pos + 8 <= end) {
+                    uint32_t csz = 0;
+                    memcpy(&csz, bytes.data() + pos + 4, 4);
+                    size_t data = pos + 8;
+                    if (csz > end - data) csz = (uint32_t)(end - data);
+                    if (memcmp(bytes.data() + pos, "LIST", 4) == 0 && csz >= 4 && memcmp(bytes.data() + data, "lbnd", 4) == 0) {
+                        MUSIC_TIME_ bmt = 0;
+                        std::vector<MidiSegEvent> band_evs;
+                        size_t p2 = data + 4, e2 = data + csz;
+                        while (p2 + 8 <= e2) {
+                            uint32_t s2 = 0;
+                            memcpy(&s2, bytes.data() + p2 + 4, 4);
+                            size_t d2 = p2 + 8;
+                            if (s2 > e2 - d2) s2 = (uint32_t)(e2 - d2);
+                            if ((memcmp(bytes.data() + p2, "bdih", 4) == 0 || memcmp(bytes.data() + p2, "bd2h", 4) == 0) && s2 >= 4) {
+                                memcpy(&bmt, bytes.data() + d2, 4);
+                            } else if (memcmp(bytes.data() + p2, "RIFF", 4) == 0 && s2 >= 4 && memcmp(bytes.data() + d2, "DMBD", 4) == 0) {
+                                parse_band_inst(d2 + 4, d2 + s2, bmt, band_evs);
+                            }
+                            size_t st2 = 8 + (size_t)s2 + (s2 & 1u);
+                            if (st2 > e2 - p2) break;
+                            p2 += st2;
+                        }
+                        for (auto it = band_evs.rbegin(); it != band_evs.rend(); ++it) {
+                            it->mt = bmt;
+                            evs.push_back(*it);
+                        }
+                    }
+                    size_t st = 8 + (size_t)csz + (csz & 1u);
+                    if (st > end - pos) break;
+                    pos += st;
+                }
+            };
+            if (bytes.size() >= 12 && memcmp(bytes.data(), "RIFF", 4) == 0 && memcmp(bytes.data() + 8, "DMBT", 4) == 0) {
+                size_t pos = 12, end = bytes.size();
+                while (pos + 8 <= end) {
+                    uint32_t csz = 0;
+                    memcpy(&csz, bytes.data() + pos + 4, 4);
+                    size_t data = pos + 8;
+                    if (csz > end - data) csz = (uint32_t)(end - data);
+                    if (memcmp(bytes.data() + pos, "LIST", 4) == 0 && csz >= 4 && memcmp(bytes.data() + data, "lbdl", 4) == 0)
+                        parse_lbdl(data + 4, data + csz);
+                    size_t st = 8 + (size_t)csz + (csz & 1u);
+                    if (st > end - pos) break;
+                    pos += st;
+                }
+            }
+            std::lock_guard<std::mutex> l(self->mtx_);
+            self->seq_events_.swap(evs);
+            return;
+        }
         if (self->kind_ != DmTrackKind::Seq) return;
         std::vector<MidiSegEvent> evs;
         auto parse_chunks = [&](size_t pos, size_t end) {
@@ -4917,6 +5026,8 @@ public:
                         pm->hdr.dwGroupID = 1;
                         pm->hdr.dwType = DMUS_PMSGT_PATCH_;
                         pm->byInstrument = ev.b1;
+                        pm->byMSB = ev.msb;
+                        pm->byLSB = ev.lsb;
                         dispatch_pmsg_through_graph(raw);
                     }
                 } else if (ev.kind == MidiSegEvent::Note) {

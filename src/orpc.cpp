@@ -67,9 +67,9 @@ bool tt_com_class_value(const GUID &clsid, const char *sub, WCHAR *out, DWORD by
 /* a directory that only we can change: no symlink, ours, 0700 (made so when missing) */
 bool tt_private_dir(const char *d)
 {
-    mkdir(d, 0700);
+    if (mkdir(d, 0700) && errno != EEXIST) return false;
     struct stat st;
-    return !lstat(d, &st) && S_ISDIR(st.st_mode) && st.st_uid == getuid() && (st.st_mode & 0777) == 0700;
+    return !lstat(d, &st) && S_ISDIR(st.st_mode) && st.st_uid == getuid() && (st.st_mode & 0777) == 0700 && !access(d, W_OK | X_OK);
 }
 /* a directory others may not rename our entries out of: ours or root's, and sticky when others may write to it
  * (review 103 R5) */
@@ -121,13 +121,21 @@ const char *tt_prefix_run_dir(void)
     const char *rt = getenv("XDG_RUNTIME_DIR");
     uint64_t h = tt_prefix_hash();
     char b[400] = "";
-    bool ok;
-    if (rt && *rt) {
+    bool ok = false;
+    bool use_tmp = !(rt && *rt);
+    if (!use_tmp) {
         /* containers may point XDG_RUNTIME_DIR at a shared directory: the same parent check as for TMPDIR (review 110 R6) */
         ok = tt_safe_parent_dir(rt);
         if (!ok) tt_log("titania: %s is writable by others without the sticky bit: no shared runtime directory\n", rt);
-        ok = ok && (size_t)snprintf(b, sizeof b, "%s/titania-%016llx", rt, (unsigned long long)h) < sizeof b - 8 && tt_private_dir(b);
-    } else {
+        if (ok && (size_t)snprintf(b, sizeof b, "%s/titania-%016llx", rt, (unsigned long long)h) < sizeof b - 8) {
+            errno = 0;
+            ok = tt_private_dir(b);
+            if (!ok && errno == EROFS) { b[0] = 0; use_tmp = true; }
+        } else {
+            ok = false;
+        }
+    }
+    if (use_tmp) {
         const char *tmp = getenv("TMPDIR");
         if (!tmp || *tmp != '/') tmp = "/tmp";
         ok = tt_safe_parent_dir(tmp);
