@@ -10,6 +10,7 @@
  * and returns honest Windows HRESULTs / Win32 error codes.
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include "nt_internal.h"
 #include "com.h"
 #include <pthread.h>
@@ -640,7 +641,10 @@ static WINAPI HRESULT tt_SLGetApplicationInformation(HSLC hSLC, const SLID *pApp
 
     if (ascii_ieq(name, u"Name"))                   return sl_return_sz(u"Windows", peDataType, pcbValue, ppbValue);
     if (ascii_ieq(name, u"Description"))            return sl_return_sz(u"Windows Operating System", peDataType, pcbValue, ppbValue);
-    if (ascii_ieq(name, u"Version"))                return sl_return_sz(u"10.0.19045.3803", peDataType, pcbValue, ppbValue);
+    if (ascii_ieq(name, u"Version")) {
+        std::u16string v; for (char c : std::string("10.0." TT_WIN_BUILD_STR "." TT_FP_STR(TT_WIN_UBR))) v.push_back((char16_t)c);
+        return sl_return_sz(v.c_str(), peDataType, pcbValue, ppbValue);
+    }
     if (ascii_ieq(name, u"RemainingRearmCount") ||
         ascii_ieq(name, u"RemainingAppReArmCount") ||
         ascii_ieq(name, u"RemainingSkuReArmCount")) {
@@ -1126,7 +1130,10 @@ static WINAPI HRESULT tt_SLGetServiceInformation(HSLC hSLC, LPCWSTR pwszValueNam
     if (!read_wstr(pwszValueName, name)) return E_POINTER;
     if (name.empty()) return E_INVALIDARG;
 
-    if (ascii_ieq(name, u"ServiceVersion"))       return sl_return_sz(u"10.0.19045.3803", peDataType, pcbValue, ppbValue);
+    if (ascii_ieq(name, u"ServiceVersion")) {
+        std::u16string v; for (char c : std::string("10.0." TT_WIN_BUILD_STR "." TT_FP_STR(TT_WIN_UBR))) v.push_back((char16_t)c);
+        return sl_return_sz(v.c_str(), peDataType, pcbValue, ppbValue);
+    }
     if (ascii_ieq(name, u"ClientMachineID"))      return sl_return_sz(u"{55c92734-d682-4d71-983e-d6ec3f16059f}", peDataType, pcbValue, ppbValue);
     if (ascii_ieq(name, u"TrustedStoreId"))       return sl_return_sz(u"{4de7cb65-cdf1-4de9-8ae8-e3cce27b9f2c}", peDataType, pcbValue, ppbValue);
     if (ascii_ieq(name, u"VLActivationInterval")) return sl_return_dword(120u, peDataType, pcbValue, ppbValue);

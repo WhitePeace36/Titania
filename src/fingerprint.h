@@ -15,12 +15,12 @@
  * (docs/arch/identity.md), never as a side effect of a release. A feature-release bump changes the strings too. */
 #define TT_WIN_MAJOR 10
 #define TT_WIN_MINOR 0
-#define TT_WIN_BUILD 19045
-#define TT_WIN_UBR 3803
-#define TT_WIN_DISPLAY_VERSION "22H2"      /* CurrentVersion DisplayVersion */
+#define TT_WIN_BUILD 26100
+#define TT_WIN_UBR 3775
+#define TT_WIN_DISPLAY_VERSION "24H2"      /* CurrentVersion DisplayVersion */
 #define TT_WIN_RELEASE_ID "2009"           /* CurrentVersion ReleaseId */
-#define TT_WIN_BUILDLAB "19041.vb_release.191206-1406"
-#define TT_WIN_BUILDLABEX "19041.1.amd64fre.vb_release.191206-1406"
+#define TT_WIN_BUILDLAB "26100.ge_release.240331-1435"
+#define TT_WIN_BUILDLABEX "26100.1.amd64fre.ge_release.240331-1435"
 #define TT_FP_STR_(x) #x
 #define TT_FP_STR(x) TT_FP_STR_(x)
 #define TT_WIN_BUILD_STR TT_FP_STR(TT_WIN_BUILD)

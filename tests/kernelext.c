@@ -6708,6 +6708,10 @@ int main(int argc, char **argv)
         SetLastError(0);
         CHECK(!VerifyVersionInfoW(&v, VER_MAJORVERSION, VerSetConditionMask(0, VER_MAJORVERSION, VER_GREATER_EQUAL)) && GetLastError() == ERROR_OLD_WIN_VERSION);
         v.dwBuildNumber = 22000;                                                          /* "Windows 11 build" */
+        CHECK(VerifyVersionInfoW(&v, VER_BUILDNUMBER, VerSetConditionMask(0, VER_BUILDNUMBER, VER_GREATER_EQUAL)));
+        v.dwBuildNumber = 26100;
+        CHECK(VerifyVersionInfoW(&v, VER_BUILDNUMBER, VerSetConditionMask(0, VER_BUILDNUMBER, VER_EQUAL)));
+        v.dwBuildNumber = 27000;
         CHECK(!VerifyVersionInfoW(&v, VER_BUILDNUMBER, VerSetConditionMask(0, VER_BUILDNUMBER, VER_GREATER_EQUAL)));
         v.dwBuildNumber = 19041;
         CHECK(VerifyVersionInfoW(&v, VER_BUILDNUMBER, VerSetConditionMask(0, VER_BUILDNUMBER, VER_GREATER_EQUAL)));

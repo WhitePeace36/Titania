@@ -1195,7 +1195,7 @@ static void test_satellites(void)
         typedef HRESULT (WINAPI *pPlat)(CF_PLAT *);
         typedef HRESULT (WINAPI *pPh)(HANDLE, DWORD, void *, DWORD, DWORD *);
         CF_PLAT pl = {0};
-        CHECK(((pPlat)must_proc(mcl, "cldapi", "CfGetPlatformInfo"))(&pl) == S_OK && pl.Build == 19045, "CfGetPlatformInfo");
+        CHECK(((pPlat)must_proc(mcl, "cldapi", "CfGetPlatformInfo"))(&pl) == S_OK && pl.Build == 26100, "CfGetPlatformInfo");
         WCHAR tmpdir[MAX_PATH], fpath[MAX_PATH];
         GetTempPathW(MAX_PATH, tmpdir);
         wsprintfW(fpath, L"%scld445.tmp", tmpdir);

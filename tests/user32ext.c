@@ -3279,9 +3279,10 @@ int main(void)
             CHECK(vs > 0);
             vb = calloc(1, vs);
             CHECK(GetFileVersionInfoW(sys[i].file, 0, vs, vb) && VerQueryValueW(vb, L"\\", (void **)&ffi, &fl));
-            CHECK(ffi->dwFileVersionMS == MAKELONG(ov.dwMinorVersion, ov.dwMajorVersion) && HIWORD(ffi->dwFileVersionLS) == 19041 &&
+            CHECK(ffi->dwFileVersionMS == MAKELONG(ov.dwMinorVersion, ov.dwMajorVersion) && HIWORD(ffi->dwFileVersionLS) == ov.dwBuildNumber &&
                   ffi->dwProductVersionMS == ffi->dwFileVersionMS && ffi->dwProductVersionLS == ffi->dwFileVersionLS && ffi->dwFileType == VFT_DLL);
-            WCHAR want[64]; swprintf(want, 64, L"10.0.19041.%u", LOWORD(ffi->dwFileVersionLS));
+            WCHAR want[64]; swprintf(want, 64, L"%lu.%lu.%lu.%u", (unsigned long)ov.dwMajorVersion, (unsigned long)ov.dwMinorVersion,
+                                     (unsigned long)ov.dwBuildNumber, LOWORD(ffi->dwFileVersionLS));
             WCHAR *v = NULL;
             CHECK(VerQueryValueW(vb, L"\\StringFileInfo\\040904B0\\CompanyName", (void **)&v, &pl) && !wcscmp(v, L"Microsoft Corporation"));
             CHECK(VerQueryValueW(vb, L"\\StringFileInfo\\040904B0\\ProductName", (void **)&v, &pl) &&

@@ -10,6 +10,7 @@
  *  - wofutil.dll  (11/11 exports)
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include "com.h"
 #include "proclist.h"
 #include <sys/stat.h>
@@ -2318,7 +2319,7 @@ bool cf_valid_handle(HANDLE h)
 static WINAPI HRESULT tt_CfGetPlatformInfo(CF_PLATFORM_INFO_ *info)
 {
     if (!info || !tt_mem_writable(info, sizeof(*info))) return E_INVALIDARG;
-    info->BuildNumber = 19045;
+    info->BuildNumber = TT_WIN_BUILD;
     info->RevisionNumber = 0;
     info->IntegrationNumber = 1;
     return S_OK;

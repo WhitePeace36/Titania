@@ -1055,7 +1055,7 @@ static void test_wow64(void)
           !strcmp(buf, "C:\\Program Files"), "32-bit ProgramW6432Dir '%s'", buf);
     n = sizeof buf;
     CHECK(!RegGetValueA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\Windows NT\\CurrentVersion", "CurrentBuildNumber", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY, NULL, buf, &n) &&
-          !strcmp(buf, "19045"), "32-bit CurrentBuildNumber '%s'", buf);
+          !strcmp(buf, "26100"), "32-bit CurrentBuildNumber '%s'", buf);
     n = sizeof buf;
     CHECK(!RegGetValueA(HKEY_LOCAL_MACHINE, "Software\\Microsoft\\DirectX", "Version", RRF_RT_REG_SZ | RRF_SUBKEY_WOW6432KEY, NULL, buf, &n), "32-bit DirectX version");
     n = sizeof buf;

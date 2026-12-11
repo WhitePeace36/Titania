@@ -15,6 +15,7 @@
  * Backed by live process/module/PE/version/memory inspection via Win32 kernel32/psapi/version/dbghelp.
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include "com.h"
 #include <algorithm>
 #include <cctype>
@@ -1221,18 +1222,18 @@ static WINAPI HRESULT ctl_GetSystemVersionValues(void *s, ULONG *plat, ULONG *ma
     if (major) { if (!tt_mem_writable(major, 4)) return E_INVALIDARG; *major = 10; }
     if (minor) { if (!tt_mem_writable(minor, 4)) return E_INVALIDARG; *minor = 0; }
     if (kd_major) { if (!tt_mem_writable(kd_major, 4)) return E_INVALIDARG; *kd_major = 15; }
-    if (kd_minor) { if (!tt_mem_writable(kd_minor, 4)) return E_INVALIDARG; *kd_minor = 19045; }
+    if (kd_minor) { if (!tt_mem_writable(kd_minor, 4)) return E_INVALIDARG; *kd_minor = TT_WIN_BUILD; }
     return S_OK;
 }
 static WINAPI HRESULT ctl_GetSystemVersionString(void *s, ULONG which, char *buf, ULONG sz, ULONG *need)
 {
     (void)s; (void)which;
-    return copy_ansi_out("Windows 10 Version 19045", buf, sz, need);
+    return copy_ansi_out("Windows 11 Version " TT_WIN_BUILD_STR, buf, sz, need);
 }
 static WINAPI HRESULT ctl_GetSystemVersionStringWide(void *s, ULONG which, WCHAR *buf, ULONG sz, ULONG *need)
 {
     (void)s; (void)which;
-    return copy_wide_out("Windows 10 Version 19045", buf, sz, need);
+    return copy_wide_out("Windows 11 Version " TT_WIN_BUILD_STR, buf, sz, need);
 }
 
 static const void *const g_control_vtbl[169] = {

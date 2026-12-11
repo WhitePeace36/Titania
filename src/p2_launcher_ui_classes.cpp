@@ -9882,7 +9882,7 @@ public:
     HRESULT WINAPI get_DeviceFamilyVersion(HSTRING *value) override
     {
         uint32_t maj = 10, min = 0, revision = 0;
-        uint16_t build = 19045;
+        uint16_t build = TT_WIN_BUILD;
         if (tt_peb) {
             memcpy(&maj, tt_peb + PEB_OSMajorVersion, sizeof(maj));
             memcpy(&min, tt_peb + PEB_OSMinorVersion, sizeof(min));
@@ -10708,7 +10708,7 @@ static WINAPI HRESULT tt_p2ui_DllGetVersion(DLLVERSIONINFO_ *dvi)
     if (!probe_write(dvi) || dvi->cbSize < sizeof(DLLVERSIONINFO_)) return E_INVALIDARG;
     dvi->dwMajorVersion = 10;
     dvi->dwMinorVersion = 0;
-    dvi->dwBuildNumber = 19045;
+    dvi->dwBuildNumber = TT_WIN_BUILD;
     dvi->dwPlatformID = 2; /* DLLVER_PLATFORM_NT */
     return S_OK;
 }

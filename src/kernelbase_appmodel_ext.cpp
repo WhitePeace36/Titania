@@ -13,6 +13,7 @@
  * TT_EXPORTS("kernelbase", ...), ensuring zero leakage into kernel32.dll.
  */
 #include "titania.h"
+#include "fingerprint.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1946,7 +1947,7 @@ static WINAPI HRESULT tt_AppXGetOSMaxVersionTested(const WCHAR *packageFullName,
 
     std::u16string path;
     if (!reg_get_installed_path(full, path)) return hr_from_win32(ERROR_NOT_FOUND_KB2);
-    *targetOsVersion = 0x000A00004A650000ull; /* 10.0.19045.0 */
+    *targetOsVersion = ((UINT64)TT_WIN_MAJOR << 48) | ((UINT64)TT_WIN_MINOR << 32) | ((UINT64)TT_WIN_BUILD << 16);
     return S_OK;
 }
 
@@ -2519,7 +2520,7 @@ static WINAPI LONG tt_GetPackageTargetPlatformProperty(void *tpContext, UINT32 p
     if (!snapshot_pkg_handle(tpContext, PKGH_CTX_PLATFORM, snap))
         return ERROR_INVALID_PARAMETER;
     if (propertyId == 1) {
-        UINT64 ver = 0x000A00004A650000ull; /* 10.0.19045.0 */
+        UINT64 ver = ((UINT64)TT_WIN_MAJOR << 48) | ((UINT64)TT_WIN_MINOR << 32) | ((UINT64)TT_WIN_BUILD << 16);
         return give_bytes(&ver, sizeof(ver), bufferSize, buffer);
     }
     return ERROR_NOT_FOUND_KB2;
@@ -2749,7 +2750,7 @@ static WINAPI LONG tt_GetPackageOSMaxVersionTested(const WCHAR *packageFullName,
 
     std::u16string path;
     if (!reg_get_installed_path(full, path)) return ERROR_NOT_FOUND_KB2;
-    *targetOsVersion = 0x000A00004A650000ull; /* 10.0.19045.0 */
+    *targetOsVersion = ((UINT64)TT_WIN_MAJOR << 48) | ((UINT64)TT_WIN_MINOR << 32) | ((UINT64)TT_WIN_BUILD << 16);
     return ERROR_SUCCESS;
 }
 

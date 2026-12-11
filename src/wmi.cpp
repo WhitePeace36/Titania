@@ -587,12 +587,12 @@ static void collect(const std::string &cls, std::vector<object> &out)
         out.push_back(o);
     } else if (ieq(cls, "Win32_OperatingSystem")) {
         object o; o.cls = "Win32_OperatingSystem";
-        add_s(o, "Caption", "Microsoft Windows 10 Pro");
+        add_s(o, "Caption", "Microsoft Windows 11 Pro");
         add_s(o, "BootDevice", "\\Device\\HarddiskVolume1");
         add_s(o, "CSDVersion", "");
         add_s(o, "Organization", "");
         add_s(o, "RegisteredUser", "user");
-        add_s(o, "Name", "Microsoft Windows 10 Pro|C:\\WINDOWS|\\Device\\Harddisk0\\Partition1");
+        add_s(o, "Name", "Microsoft Windows 11 Pro|C:\\WINDOWS|\\Device\\Harddisk0\\Partition1");
         add_s(o, "Version", "10.0." TT_WIN_BUILD_STR);
         add_s(o, "BuildNumber", TT_WIN_BUILD_STR);
         add_s(o, "OSArchitecture", "64-bit");

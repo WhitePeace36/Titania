@@ -25,6 +25,7 @@
  * all guest pointers with tt_mem_readable/tt_mem_writable/tt_safe_cstrnlen/tt_safe_cwcsnlen.
  */
 #include "titania.h"
+#include "fingerprint.h"
 #include "com.h"
 #include "oleauto.h"
 #include "oaidl.h"
@@ -923,16 +924,16 @@ static std::shared_ptr<DxDiagNode> build_dxdiag_tree()
     sys->add_str("szDirectXVersionLetter", "");
     sys->add_str("szDirectXVersionEnglish", "DirectX 12");
     sys->add_str("szDirectXVersionLongEnglish", "DirectX 12");
-    sys->add_ui4("dwOSMajorVersion", 10);
-    sys->add_ui4("dwOSMinorVersion", 0);
-    sys->add_ui4("dwOSBuildNumber", 19045);
+    sys->add_ui4("dwOSMajorVersion", TT_WIN_MAJOR);
+    sys->add_ui4("dwOSMinorVersion", TT_WIN_MINOR);
+    sys->add_ui4("dwOSBuildNumber", TT_WIN_BUILD);
     sys->add_ui4("dwOSPlatformID", 2);
-    sys->add_str("szOSEnglish", "Windows 10 Pro 64-bit (10.0, Build 19045)");
-    sys->add_str("szOSLocalized", "Windows 10 Pro 64-bit (10.0, Build 19045)");
-    sys->add_str("szOSExEnglish", "Windows 10 Pro 64-bit");
-    sys->add_str("szOSExLocalized", "Windows 10 Pro 64-bit");
-    sys->add_str("szOSExLongEnglish", "Windows 10 Pro 64-bit (10.0, Build 19045)");
-    sys->add_str("szOSExLongLocalized", "Windows 10 Pro 64-bit (10.0, Build 19045)");
+    sys->add_str("szOSEnglish", "Windows 11 Pro 64-bit (10.0, Build " TT_WIN_BUILD_STR ")");
+    sys->add_str("szOSLocalized", "Windows 11 Pro 64-bit (10.0, Build " TT_WIN_BUILD_STR ")");
+    sys->add_str("szOSExEnglish", "Windows 11 Pro 64-bit");
+    sys->add_str("szOSExLocalized", "Windows 11 Pro 64-bit");
+    sys->add_str("szOSExLongEnglish", "Windows 11 Pro 64-bit (10.0, Build " TT_WIN_BUILD_STR ")");
+    sys->add_str("szOSExLongLocalized", "Windows 11 Pro 64-bit (10.0, Build " TT_WIN_BUILD_STR ")");
     sys->add_str("szMachineNameEnglish", host);
     sys->add_str("szMachineNameLocalized", host);
     sys->add_str("szProcessorEnglish", detect_cpu_brand());

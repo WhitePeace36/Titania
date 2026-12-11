@@ -260,7 +260,7 @@ std::string description(const std::string &lfile)
  * not taken over without a verified 19045 dump to build a per-file table from (review 170 L2). */
 std::vector<uint8_t> synth(const std::string &file)
 {
-    const uint32_t ms = (TT_WIN_MAJOR << 16) | TT_WIN_MINOR, ls = (19041u << 16) | TT_WIN_UBR;   /* 22H2's files are 10.0.19041.UBR */
+    const uint32_t ms = (TT_WIN_MAJOR << 16) | TT_WIN_MINOR, ls = ((uint32_t)TT_WIN_BUILD << 16) | TT_WIN_UBR;
     std::string lfile;
     for (char c : file) lfile += (char)tolower((unsigned char)c);
     bool exe = lfile.size() > 4 && lfile.compare(lfile.size() - 4, 4, ".exe") == 0;
@@ -270,7 +270,7 @@ std::vector<uint8_t> synth(const std::string &file)
     root.value.assign((uint8_t *)fixed, (uint8_t *)fixed + sizeof fixed);
     node sfi; sfi.key = u"StringFileInfo"; sfi.text = true;
     node table; table.key = u"040904B0"; table.text = true;
-    const std::string ver = "10.0.19041." TT_FP_STR(TT_WIN_UBR);
+    const std::string ver = "10.0." TT_WIN_BUILD_STR "." TT_FP_STR(TT_WIN_UBR);
     table.children = { str(u"CompanyName", "Microsoft Corporation"), str(u"FileDescription", description(lfile)),
                        str(u"FileVersion", ver + " (WinBuild.160101.0800)"), str(u"InternalName", lfile),
                        str(u"LegalCopyright", "\u00A9 Microsoft Corporation. All rights reserved."), str(u"OriginalFilename", lfile),
