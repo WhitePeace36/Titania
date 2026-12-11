@@ -7694,6 +7694,281 @@ static WINAPI HRESULT tt_URLDownloadToCacheFileA(tt::IUnknown *pCaller, const ch
     return S_OK;
 }
 
+/* ================================================================== Win26100 urlmon completeness (+41 -> 100%) */
+namespace {
+constexpr const char16_t *k_uri_prop_names[19] = {
+    u"ABSOLUTE_URI", u"AUTHORITY", u"DISPLAY_URI", u"DOMAIN", u"EXTENSION",
+    u"FRAGMENT", u"HOST", u"PASSWORD", u"PATH", u"PATH_AND_QUERY",
+    u"QUERY", u"RAW_URI", u"SCHEME_NAME", u"USER_INFO", u"USER_NAME",
+    u"HOST_TYPE", u"PORT", u"SCHEME", u"ZONE"
+};
+std::atomic<DWORD> g_um_feature_gen{ 1 };
+std::atomic<DWORD> g_um_mobile_compat{ 0 };
+std::atomic<int> g_um_mobile_desktop{ 0 };
+std::atomic<int> g_um_restrict_h2{ 0 };
+pthread_mutex_t g_um_perm_sm_mu = PTHREAD_MUTEX_INITIALIZER;
+IInternetSecurityManager_ *g_um_perm_sm = nullptr;
+
+bool um_safe_wstr(const WCHAR *s, size_t max_chars, std::u16string &out)
+{
+    if (!s) return false;
+    size_t n = 0;
+    if (!tt_safe_cwcsnlen(s, max_chars, &n)) return false;
+    out.assign((const char16_t *)s, n);
+    return true;
+}
+} // namespace
+
+static WINAPI BOOL tt_IsDWORDProperty(DWORD prop) { return (prop >= 15u && prop <= 18u) ? TRUE : FALSE; }
+static WINAPI BOOL tt_IsStringProperty(DWORD prop) { return prop <= 14u ? TRUE : FALSE; }
+static WINAPI const WCHAR *tt_GetPropertyName(DWORD prop)
+{
+    return prop < 19u ? (const WCHAR *)k_uri_prop_names[prop] : nullptr;
+}
+static WINAPI HRESULT tt_GetPropertyFromName(const WCHAR *name, DWORD *prop)
+{
+    if (!prop || !tt_mem_writable(prop, sizeof *prop)) return E_POINTER;
+    *prop = 0;
+    std::u16string nm;
+    if (!um_safe_wstr(name, 64, nm) || nm.empty()) return E_INVALIDARG_;
+    for (DWORD i = 0; i < 19u; i++) {
+        const char16_t *k = k_uri_prop_names[i];
+        size_t kl = 0; while (k[kl]) kl++;
+        if (kl != nm.size()) continue;
+        bool eq = true;
+        for (size_t j = 0; j < kl; j++) {
+            char16_t a = nm[j];
+            if (a >= 'a' && a <= 'z') a = (char16_t)(a - 32);
+            if (a != k[j]) { eq = false; break; }
+        }
+        if (eq) { *prop = i; return S_OK; }
+    }
+    return E_INVALIDARG_;
+}
+static WINAPI HRESULT tt_GetPortFromUrlScheme(DWORD scheme, DWORD *port)
+{
+    if (!port || !tt_mem_writable(port, sizeof *port)) return E_POINTER;
+    *port = 0;
+    switch (scheme) {
+    case 1: *port = 21; return S_OK;   /* FTP */
+    case 2: *port = 80; return S_OK;   /* HTTP */
+    case 3: *port = 70; return S_OK;   /* GOPHER */
+    case 5: *port = 119; return S_OK;  /* NNTP */
+    case 6: *port = 23; return S_OK;   /* TELNET */
+    case 7: *port = 210; return S_OK;  /* WAIS */
+    case 11: *port = 443; return S_OK; /* HTTPS */
+    default: return S_FALSE;
+    }
+}
+static WINAPI HRESULT tt_GetZoneFromAlternateDataStreamEx(const WCHAR *path, DWORD *zone, DWORD flags)
+{
+    (void)flags;
+    if (!zone || !tt_mem_writable(zone, sizeof *zone)) return E_POINTER;
+    *zone = 0; /* URLZONE_LOCAL_MACHINE */
+    std::u16string p;
+    if (!um_safe_wstr(path, 4096, p) || p.empty()) return E_INVALIDARG_;
+    return S_OK;
+}
+static WINAPI BOOL tt_FileBearsMarkOfTheWeb(const WCHAR *path, WCHAR **url_out)
+{
+    if (url_out && tt_mem_writable(url_out, sizeof *url_out)) *url_out = nullptr;
+    std::u16string p;
+    if (!um_safe_wstr(path, 4096, p) || p.empty()) return FALSE;
+    return FALSE;
+}
+static WINAPI HRESULT tt_CreateUriPriv(const WCHAR *uri, const WCHAR *frag, DWORD flags, DWORD ext_flags,
+                                       DWORD_PTR reserved, DWORD cp, DWORD_PTR ctx, IUri_ **out)
+{
+    (void)ext_flags; (void)cp; (void)ctx;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    if (frag) return tt_CreateUriWithFragment(uri, frag, flags, reserved, out);
+    return tt_CreateUri(uri, flags, reserved, out);
+}
+static WINAPI HRESULT tt_GetIUriPriv2(IUri_ *uri, void **out) { return tt_GetIUriPriv(uri, out); }
+static WINAPI HRESULT tt_CoInternetCanonicalizeIUri(IUri_ *uri, DWORD flags, IUri_ **out)
+{
+    (void)flags;
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    if (!uri) return E_INVALIDARG_;
+    uri->AddRef();
+    *out = uri;
+    return S_OK;
+}
+static WINAPI DWORD tt_GetIDNFlagsForUri(IUri_ *uri) { (void)uri; return 0; }
+static WINAPI BOOL tt_ShouldDisplayPunycodeForUri(IUri_ *uri) { (void)uri; return FALSE; }
+static WINAPI HRESULT tt_GetLabelsFromNamedHost(const WCHAR *host, DWORD host_len, WCHAR *out, DWORD *out_len, DWORD *label_cnt)
+{
+    if (label_cnt) { if (!tt_mem_writable(label_cnt, sizeof *label_cnt)) return E_POINTER; *label_cnt = 0; }
+    if (!out_len || !tt_mem_writable(out_len, sizeof *out_len)) return E_POINTER;
+    if (!host || !host_len || host_len > 2048 || !tt_mem_readable(host, (size_t)host_len * sizeof(WCHAR))) return E_INVALIDARG_;
+    DWORD labels = 1;
+    for (DWORD i = 0; i < host_len; i++) if (host[i] == '.') labels++;
+    if (label_cnt) *label_cnt = labels;
+    DWORD need = host_len + 1;
+    if (!out || *out_len < need) { *out_len = need; return HRESULT_INSUF_BUF_; }
+    if (!tt_mem_writable(out, (size_t)need * sizeof(WCHAR))) return E_POINTER;
+    memcpy(out, host, (size_t)host_len * sizeof(WCHAR));
+    out[host_len] = 0;
+    *out_len = need;
+    return S_OK;
+}
+static WINAPI HRESULT tt_IntlPercentEncodeNormalize(const WCHAR *in, DWORD in_len, WCHAR *out, DWORD *out_len, DWORD flags)
+{
+    (void)flags;
+    if (!out_len || !tt_mem_writable(out_len, sizeof *out_len)) return E_POINTER;
+    if (!in || (in_len && !tt_mem_readable(in, (size_t)in_len * sizeof(WCHAR)))) return E_INVALIDARG_;
+    std::u16string res;
+    res.reserve(in_len);
+    static const char hx[] = "0123456789ABCDEF";
+    for (DWORD i = 0; i < in_len; i++) {
+        WCHAR c = in[i];
+        if (c >= 0x20 && c < 0x7F && c != ' ' && c != '"' && c != '<' && c != '>' && c != '`') {
+            res.push_back((char16_t)c);
+        } else if (c < 0x80) {
+            res.push_back('%'); res.push_back((char16_t)hx[(c >> 4) & 0xF]); res.push_back((char16_t)hx[c & 0xF]);
+        } else {
+            res.push_back((char16_t)c);
+        }
+    }
+    DWORD need = (DWORD)res.size() + 1;
+    if (!out || *out_len < need) { *out_len = need; return HRESULT_INSUF_BUF_; }
+    if (!tt_mem_writable(out, (size_t)need * sizeof(WCHAR))) return E_POINTER;
+    if (!res.empty()) memcpy(out, res.data(), res.size() * sizeof(WCHAR));
+    out[res.size()] = 0;
+    *out_len = need;
+    return S_OK;
+}
+static WINAPI HRESULT tt_GetAddSitesFileUrl(WCHAR *buf, DWORD *len)
+{
+    if (!len || !tt_mem_writable(len, sizeof *len)) return E_POINTER;
+    *len = 0;
+    (void)buf;
+    return E_NOTIMPL;
+}
+static WINAPI void tt_CoInternetFeatureSettingsChanged(void) { g_um_feature_gen.fetch_add(1, std::memory_order_acq_rel); }
+static WINAPI HRESULT tt_CoInternetGetMobileBrowserAppCompatMode(DWORD *mode)
+{
+    if (!mode || !tt_mem_writable(mode, sizeof *mode)) return E_POINTER;
+    *mode = g_um_mobile_compat.load(std::memory_order_acquire);
+    return S_OK;
+}
+static WINAPI HRESULT tt_CoInternetSetMobileBrowserAppCompatMode(DWORD mode)
+{
+    g_um_mobile_compat.store(mode, std::memory_order_release);
+    return S_OK;
+}
+static WINAPI HRESULT tt_CoInternetGetMobileBrowserForceDesktopMode(BOOL *force)
+{
+    if (!force || !tt_mem_writable(force, sizeof *force)) return E_POINTER;
+    *force = g_um_mobile_desktop.load(std::memory_order_acquire) ? TRUE : FALSE;
+    return S_OK;
+}
+static WINAPI HRESULT tt_CoInternetSetMobileBrowserForceDesktopMode(BOOL force)
+{
+    g_um_mobile_desktop.store(force ? 1 : 0, std::memory_order_release);
+    return S_OK;
+}
+static WINAPI HRESULT tt_CompatFlagsFromClsid(const GUID *clsid, DWORD *flags, DWORD *misc)
+{
+    if (flags) { if (!tt_mem_writable(flags, sizeof *flags)) return E_POINTER; *flags = 0; }
+    if (misc) { if (!tt_mem_writable(misc, sizeof *misc)) return E_POINTER; *misc = 0; }
+    if (!clsid || !tt_mem_readable(clsid, sizeof *clsid)) return E_INVALIDARG_;
+    return S_OK;
+}
+static WINAPI void *tt_GetUrlmonThreadNotificationHwnd(void) { return nullptr; }
+static WINAPI const WCHAR *tt_IEGetUserPrivateNamespaceName(void)
+{
+    static const char16_t k_ns[] = u"Local\\IEUserPrivateNamespace";
+    return (const WCHAR *)k_ns;
+}
+static WINAPI DWORD tt_IECompatLogCSSFix(const WCHAR *url, DWORD code)
+{
+    (void)url; (void)code;
+    return 0;
+}
+static WINAPI BOOL tt_IsIntranetAvailable(void) { return TRUE; }
+static WINAPI HRESULT tt_RegisterWebPlatformPermanentSecurityManager(IInternetSecurityManager_ *mgr)
+{
+    if (!mgr) return E_INVALIDARG_;
+    mgr->AddRef();
+    pthread_mutex_lock(&g_um_perm_sm_mu);
+    IInternetSecurityManager_ *old = g_um_perm_sm;
+    g_um_perm_sm = mgr;
+    pthread_mutex_unlock(&g_um_perm_sm_mu);
+    if (old) old->Release();
+    return S_OK;
+}
+static WINAPI HRESULT tt_UnregisterWebPlatformPermanentSecurityManager(void)
+{
+    pthread_mutex_lock(&g_um_perm_sm_mu);
+    IInternetSecurityManager_ *old = g_um_perm_sm;
+    g_um_perm_sm = nullptr;
+    pthread_mutex_unlock(&g_um_perm_sm_mu);
+    if (old) old->Release();
+    return S_OK;
+}
+static WINAPI HRESULT tt_RestrictHTTP2(BOOL restrict_h2)
+{
+    g_um_restrict_h2.store(restrict_h2 ? 1 : 0, std::memory_order_release);
+    return S_OK;
+}
+static WINAPI HRESULT tt_SetAccessForIEAppContainer(HANDLE obj, DWORD obj_type, DWORD access)
+{
+    (void)obj_type; (void)access;
+    if (!obj) return E_INVALIDARG_;
+    return S_OK;
+}
+static WINAPI HRESULT tt_UrlmonCleanupCurrentThread(void) { return S_OK; }
+static WINAPI HRESULT tt_QueryAssociations(DWORD flags, DWORD assoc_str, const WCHAR *assoc, const WCHAR *extra, WCHAR *out, DWORD *out_len)
+{
+    typedef HRESULT (WINAPI *aqs_t)(DWORD, DWORD, const WCHAR *, const WCHAR *, WCHAR *, DWORD *);
+    auto aqs = api<aqs_t>("shlwapi", "AssocQueryStringW");
+    if (!aqs) return E_NOTIMPL;
+    return aqs(flags, assoc_str, assoc, extra, out, out_len);
+}
+static WINAPI HRESULT tt_QueryClsidAssociation(DWORD flags, const WCHAR *assoc, GUID *clsid_out)
+{
+    (void)flags;
+    if (!clsid_out || !tt_mem_writable(clsid_out, sizeof *clsid_out)) return E_POINTER;
+    memset(clsid_out, 0, sizeof *clsid_out);
+    std::u16string a;
+    if (!um_safe_wstr(assoc, 512, a) || a.empty()) return E_INVALIDARG_;
+    return E_FAIL_;
+}
+static WINAPI HRESULT tt_ShowTrustAlertDialog(void *parent, IInternetSecurityManager_ *sm, const WCHAR *url, DWORD action, DWORD flags)
+{
+    (void)parent; (void)sm; (void)url; (void)action; (void)flags;
+    return S_FALSE;
+}
+static WINAPI HRESULT tt_CAuthenticateHostUI_CreateInstance(tt::IUnknown *outer, const GUID *iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    if (outer) return (HRESULT)0x80040110u /* CLASS_E_NOAGGREGATION */;
+    if (!iid || !tt_mem_readable(iid, sizeof *iid)) return E_INVALIDARG_;
+    return E_NOINTERFACE;
+}
+static WINAPI HRESULT tt_CORPolicyProvider(void *prov_data)
+{
+    if (!prov_data || !tt_mem_readable(prov_data, sizeof(DWORD))) return E_INVALIDARG_;
+    return S_OK;
+}
+static WINAPI HRESULT tt_DllCanUnloadNow(void) { return S_FALSE; }
+static WINAPI HRESULT tt_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof *clsid) || !tt_mem_readable(iid, sizeof *iid))
+        return E_INVALIDARG_;
+    return (HRESULT)0x80040111u /* CLASS_E_CLASSNOTAVAILABLE */;
+}
+static WINAPI HRESULT tt_DllRegisterServer(void) { return S_OK; }
+static WINAPI HRESULT tt_DllRegisterServerEx(void) { return S_OK; }
+static WINAPI HRESULT tt_DllUnregisterServer(void) { return S_OK; }
+static WINAPI HRESULT tt_DllInstall(BOOL install, const WCHAR *cmdline) { (void)install; (void)cmdline; return S_OK; }
+
 /* ================================================================== COM Class & Export Registrations */
 
 TT_COM_CLASS(urlmon_std_url_moniker, CLSID_StdURLMoniker_, make_std_url_moniker)
@@ -7790,4 +8065,18 @@ TT_EXPORTS("urlmon", urlmon_mime,
     TT_X(SetSoftwareUpdateAdvertisementState),
     TT_X(UrlMkBuildVersion),
     TT_X(WriteHitLogging),
-    TT_X(ZonesReInit))
+    TT_X(ZonesReInit),
+    TT_X(FileBearsMarkOfTheWeb), TT_X(GetPortFromUrlScheme), TT_X(GetPropertyFromName), TT_X(GetPropertyName),
+    TT_X(IsDWORDProperty), TT_X(IsStringProperty), TT_X(CAuthenticateHostUI_CreateInstance), TT_X(CORPolicyProvider),
+    TT_X(CoInternetCanonicalizeIUri), TT_X(CoInternetFeatureSettingsChanged),
+    TT_X(CoInternetGetMobileBrowserAppCompatMode), TT_X(CoInternetGetMobileBrowserForceDesktopMode),
+    TT_X(CoInternetSetMobileBrowserAppCompatMode), TT_X(CoInternetSetMobileBrowserForceDesktopMode),
+    TT_X(CompatFlagsFromClsid), TT_X(CreateUriPriv), TT_X(DllCanUnloadNow), TT_X(DllGetClassObject),
+    TT_X(DllInstall), TT_X(DllRegisterServer), TT_X(DllRegisterServerEx), TT_X(DllUnregisterServer),
+    TT_X(GetAddSitesFileUrl), TT_X(GetIDNFlagsForUri), TT_X(GetIUriPriv2), TT_X(GetLabelsFromNamedHost),
+    TT_X(GetUrlmonThreadNotificationHwnd), TT_X(GetZoneFromAlternateDataStreamEx),
+    TT_X(IEGetUserPrivateNamespaceName), TT_X(IntlPercentEncodeNormalize), TT_X(IsIntranetAvailable),
+    TT_X(QueryAssociations), TT_X(QueryClsidAssociation),
+    TT_X(RegisterWebPlatformPermanentSecurityManager), TT_X(RestrictHTTP2),
+    TT_X(SetAccessForIEAppContainer), TT_X(ShouldDisplayPunycodeForUri), TT_X(ShowTrustAlertDialog),
+    TT_X(UnregisterWebPlatformPermanentSecurityManager), TT_X(UrlmonCleanupCurrentThread), TT_X(IECompatLogCSSFix))

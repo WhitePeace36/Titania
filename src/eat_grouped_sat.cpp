@@ -38,6 +38,7 @@
 #include <set>
 #include <string>
 #include <sys/syscall.h>
+#include <unordered_map>
 #include <unistd.h>
 #include <vector>
 
@@ -3254,6 +3255,495 @@ static WINAPI DWORD tt_ReleaseIdentityProviderEnumContext(void *ctx)
     return ERR_OK_;
 }
 
+/* ---- sechost Win26100 completeness (+36 -> 100%) ---- */
+namespace {
+void *sechost_local_alloc(size_t n)
+{
+    return tt_local_alloc(n, true);
+}
+void sechost_local_free(void *p)
+{
+    if (!p) return;
+    typedef void *(WINAPI *lf_t)(void *);
+    static void *slot;
+    auto lf = (lf_t)tt_cached_builtin(&slot, "kernel32", "LocalFree");
+    if (lf) lf(p);
+}
+
+struct IsoContainerEntry {
+    std::u16string name;
+    std::u16string display;
+    std::u16string desc;
+    DWORD rid = 0;
+};
+std::mutex g_iso_mu;
+std::unordered_map<std::u16string, IsoContainerEntry> g_iso_containers;
+DWORD g_iso_next_rid = 0x1000u;
+
+struct CondOpEntry {
+    const char *token;
+    BYTE opcode;
+    BOOL unary;
+};
+constexpr CondOpEntry k_cond_ops[] = {
+    { "==", 0x80, FALSE }, { "!=", 0x81, FALSE }, { "<", 0x82, FALSE }, { "<=", 0x83, FALSE },
+    { ">", 0x84, FALSE }, { ">=", 0x85, FALSE }, { "Contains", 0x86, FALSE }, { "Any_of", 0x88, FALSE },
+    { "Not_Contains", 0x8E, FALSE }, { "Not_Any_of", 0x8F, FALSE }, { "Exists", 0x87, TRUE },
+    { "Not_Exists", 0x8D, TRUE }, { "Member_of", 0x89, TRUE }, { "Device_Member_of", 0x8A, TRUE },
+    { "Member_of_Any", 0x8B, TRUE }, { "Device_Member_of_Any", 0x8C, TRUE },
+    { "Not_Member_of", 0x90, TRUE }, { "Not_Device_Member_of", 0x91, TRUE },
+    { "Not_Member_of_Any", 0x92, TRUE }, { "Not_Device_Member_of_Any", 0x93, TRUE },
+    { "&&", 0xA0, FALSE }, { "||", 0xA1, FALSE }, { "!", 0xA2, TRUE },
+};
+constexpr DWORD k_cond_op_count = (DWORD)(sizeof(k_cond_ops) / sizeof(k_cond_ops[0]));
+
+bool ieq_u16_ascii(const char16_t *a, size_t n, const char *b)
+{
+    size_t bl = strlen(b);
+    if (n != bl) return false;
+    for (size_t i = 0; i < n; i++) {
+        char16_t ca = a[i];
+        unsigned char cb = (unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (char16_t)(ca + 32);
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + 32);
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+std::mutex g_etw_stream_mu;
+std::unordered_map<uint64_t, uint64_t> g_etw_streams;
+std::unordered_map<uintptr_t, uint32_t> g_etw_buf_refs;
+uint64_t g_etw_stream_next = 0x5E700001ull;
+} // namespace
+
+static WINAPI DWORD tt_CreateIsolationContainer(const WCHAR *name, const WCHAR *display, const WCHAR *desc,
+                                                void *caps, DWORD cap_cnt, void **sid_out)
+{
+    (void)caps; (void)cap_cnt;
+    if (sid_out) {
+        if (!tt_mem_writable(sid_out, sizeof *sid_out)) return ERR_INVALID_PARAM_;
+        *sid_out = nullptr;
+    }
+    std::u16string nm, dp, ds;
+    if (!read_wstr(name, 256, nm) || nm.empty()) return ERR_INVALID_PARAM_;
+    if (display && !read_wstr(display, 512, dp)) return ERR_INVALID_PARAM_;
+    if (desc && !read_wstr(desc, 1024, ds)) return ERR_INVALID_PARAM_;
+    DWORD rid = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_iso_mu);
+        auto it = g_iso_containers.find(nm);
+        if (it != g_iso_containers.end()) rid = it->second.rid;
+        else {
+            rid = g_iso_next_rid++;
+            g_iso_containers[nm] = IsoContainerEntry{ nm, dp, ds, rid };
+        }
+    }
+    if (sid_out) {
+        /* S-1-15-2-<rid> AppContainer/Isolation SID (2 subauthorities) */
+        BYTE *sid = (BYTE *)sechost_local_alloc(16);
+        if (!sid) return ERR_OUTOFMEMORY_;
+        sid[0] = 1; sid[1] = 2; sid[7] = 15;
+        DWORD sa0 = 2u;
+        memcpy(sid + 8, &sa0, 4);
+        memcpy(sid + 12, &rid, 4);
+        *sid_out = sid;
+    }
+    return ERR_OK_;
+}
+
+static WINAPI DWORD tt_DeleteIsolationContainer(const WCHAR *name)
+{
+    std::u16string nm;
+    if (!read_wstr(name, 256, nm) || nm.empty()) return ERR_INVALID_PARAM_;
+    std::lock_guard<std::mutex> lk(g_iso_mu);
+    return g_iso_containers.erase(nm) ? ERR_OK_ : ERR_NOT_FOUND_;
+}
+
+static WINAPI void tt_FreeContainer(void *p) { sechost_local_free(p); }
+
+static WINAPI BOOL tt_CreateIsolatedProcess(const WCHAR *container, const WCHAR *app, WCHAR *cmdline,
+                                            void *proc_attr, void *thr_attr, BOOL inherit, DWORD flags,
+                                            void *env, const WCHAR *cwd, void *si, void *pi)
+{
+    (void)container; (void)app; (void)cmdline; (void)proc_attr; (void)thr_attr;
+    (void)inherit; (void)flags; (void)env; (void)cwd; (void)si;
+    if (pi && tt_mem_writable(pi, 16)) memset(pi, 0, 16);
+    tt_set_last_error(ERR_NOT_SUPPORTED_);
+    return FALSE;
+}
+
+static WINAPI DWORD tt_GetEmbeddedContainerIsolationPolicy(const WCHAR *path, DWORD *policy)
+{
+    if (!policy || !tt_mem_writable(policy, sizeof *policy)) return ERR_INVALID_PARAM_;
+    *policy = 0;
+    std::u16string p;
+    if (!read_wstr(path, 4096, p) || p.empty()) return ERR_INVALID_PARAM_;
+    return ERR_OK_;
+}
+
+static WINAPI DWORD tt_GetEmbeddedImageMitigationPolicy(const WCHAR *path, DWORD *policy)
+{
+    if (!policy || !tt_mem_writable(policy, sizeof *policy)) return ERR_INVALID_PARAM_;
+    *policy = 0;
+    std::u16string p;
+    if (!read_wstr(path, 4096, p) || p.empty()) return ERR_INVALID_PARAM_;
+    return ERR_OK_;
+}
+
+static WINAPI DWORD tt_GetServiceProcessToken(DWORD pid, HANDLE *token_out)
+{
+    if (!token_out || !tt_mem_writable(token_out, sizeof *token_out)) return ERR_INVALID_PARAM_;
+    *token_out = nullptr;
+    if (!pid) return ERR_INVALID_PARAM_;
+    typedef HANDLE (WINAPI *op_t)(DWORD, BOOL, DWORD);
+    typedef BOOL (WINAPI *opt_t)(HANDLE, DWORD, HANDLE *);
+    typedef BOOL (WINAPI *ch_t)(HANDLE);
+    static void *op_s, *opt_s, *ch_s;
+    auto op = (op_t)tt_cached_builtin(&op_s, "kernel32", "OpenProcess");
+    auto opt = (opt_t)tt_cached_builtin(&opt_s, "advapi32", "OpenProcessToken");
+    auto ch = (ch_t)tt_cached_builtin(&ch_s, "kernel32", "CloseHandle");
+    if (!op || !opt) return ERR_NOT_SUPPORTED_;
+    HANDLE hp = op(0x1000u /* PROCESS_QUERY_LIMITED_INFORMATION */, FALSE, pid);
+    if (!hp) return tt_get_last_error() ? tt_get_last_error() : 5u /* ERROR_ACCESS_DENIED */;
+    HANDLE tok = nullptr;
+    BOOL ok = opt(hp, 0x0008u /* TOKEN_QUERY */, &tok);
+    DWORD err = ok ? 0u : (tt_get_last_error() ? tt_get_last_error() : 5u);
+    if (ch) ch(hp);
+    if (!ok) return err;
+    *token_out = tok;
+    return ERR_OK_;
+}
+
+static WINAPI BOOL tt_CredProtectEx(DWORD flags, WCHAR *cred, DWORD cch_cred, WCHAR *out, DWORD *cch_out, DWORD *type)
+{
+    return tt_CredProtectW((flags & 1u) != 0, cred, cch_cred, out, cch_out, type);
+}
+
+static WINAPI BOOL tt_CredUnprotectEx(DWORD flags, WCHAR *in, DWORD cch_in, WCHAR *out, DWORD *cch_out)
+{
+    return tt_CredUnprotectW((flags & 1u) != 0, in, cch_in, out, cch_out);
+}
+
+static WINAPI WCHAR tt_GetCharFromDigit(BYTE digit)
+{
+    if (digit < 10) return (WCHAR)('0' + digit);
+    if (digit < 16) return (WCHAR)('A' + (digit - 10));
+    return 0;
+}
+
+static WINAPI DWORD tt_GetDigitFromChar(WCHAR ch, BYTE *digit)
+{
+    if (!digit || !tt_mem_writable(digit, sizeof *digit)) return ERR_INVALID_PARAM_;
+    if (ch >= '0' && ch <= '9') { *digit = (BYTE)(ch - '0'); return ERR_OK_; }
+    if (ch >= 'A' && ch <= 'F') { *digit = (BYTE)(ch - 'A' + 10); return ERR_OK_; }
+    if (ch >= 'a' && ch <= 'f') { *digit = (BYTE)(ch - 'a' + 10); return ERR_OK_; }
+    return ERR_INVALID_PARAM_;
+}
+
+static WINAPI DWORD tt_EncodeAttributeName(const WCHAR *name, DWORD len, WCHAR **out, DWORD *out_len)
+{
+    if (!out || !tt_mem_writable(out, sizeof *out)) return ERR_INVALID_PARAM_;
+    *out = nullptr;
+    if (out_len) { if (!tt_mem_writable(out_len, sizeof *out_len)) return ERR_INVALID_PARAM_; *out_len = 0; }
+    if (!name || !len || len > 4096 || !tt_mem_readable(name, (size_t)len * sizeof(WCHAR))) return ERR_INVALID_PARAM_;
+    std::u16string res;
+    res.reserve(len);
+    for (DWORD i = 0; i < len; i++) {
+        WCHAR c = name[i];
+        bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+                  c == '_' || c == '.' || c == ':' || c == '/' || c == '@';
+        if (ok) {
+            res.push_back((char16_t)c);
+        } else {
+            res.push_back('%');
+            res.push_back((char16_t)tt_GetCharFromDigit((BYTE)((c >> 12) & 0xF)));
+            res.push_back((char16_t)tt_GetCharFromDigit((BYTE)((c >> 8) & 0xF)));
+            res.push_back((char16_t)tt_GetCharFromDigit((BYTE)((c >> 4) & 0xF)));
+            res.push_back((char16_t)tt_GetCharFromDigit((BYTE)(c & 0xF)));
+        }
+    }
+    WCHAR *p = (WCHAR *)sechost_local_alloc((res.size() + 1) * sizeof(WCHAR));
+    if (!p) return ERR_OUTOFMEMORY_;
+    if (!res.empty()) memcpy(p, res.data(), res.size() * sizeof(WCHAR));
+    p[res.size()] = 0;
+    *out = p;
+    if (out_len) *out_len = (DWORD)res.size();
+    return ERR_OK_;
+}
+
+static WINAPI DWORD tt_DecodeAttributeName(const WCHAR *name, DWORD len, WCHAR **out, DWORD *out_len)
+{
+    if (!out || !tt_mem_writable(out, sizeof *out)) return ERR_INVALID_PARAM_;
+    *out = nullptr;
+    if (out_len) { if (!tt_mem_writable(out_len, sizeof *out_len)) return ERR_INVALID_PARAM_; *out_len = 0; }
+    if (!name || !len || len > 16384 || !tt_mem_readable(name, (size_t)len * sizeof(WCHAR))) return ERR_INVALID_PARAM_;
+    std::u16string res;
+    res.reserve(len);
+    for (DWORD i = 0; i < len; i++) {
+        if (name[i] == '%' && i + 4 < len) {
+            BYTE d0 = 0, d1 = 0, d2 = 0, d3 = 0;
+            if (tt_GetDigitFromChar(name[i + 1], &d0) == 0 && tt_GetDigitFromChar(name[i + 2], &d1) == 0 &&
+                tt_GetDigitFromChar(name[i + 3], &d2) == 0 && tt_GetDigitFromChar(name[i + 4], &d3) == 0) {
+                res.push_back((char16_t)((d0 << 12) | (d1 << 8) | (d2 << 4) | d3));
+                i += 4;
+                continue;
+            }
+        }
+        res.push_back((char16_t)name[i]);
+    }
+    WCHAR *p = (WCHAR *)sechost_local_alloc((res.size() + 1) * sizeof(WCHAR));
+    if (!p) return ERR_OUTOFMEMORY_;
+    if (!res.empty()) memcpy(p, res.data(), res.size() * sizeof(WCHAR));
+    p[res.size()] = 0;
+    *out = p;
+    if (out_len) *out_len = (DWORD)res.size();
+    return ERR_OK_;
+}
+
+static WINAPI BOOL tt_IsArrayType(BYTE type) { return type == 0x50u ? TRUE : FALSE; }
+static WINAPI BOOL tt_IsValueSizeFixed(BYTE type) { return (type >= 0x01u && type <= 0x04u) ? TRUE : FALSE; }
+
+static WINAPI DWORD tt_GetOperatorIndexByToken(const WCHAR *token, DWORD len, DWORD *idx)
+{
+    if (!idx || !tt_mem_writable(idx, sizeof *idx)) return ERR_INVALID_PARAM_;
+    *idx = 0;
+    if (!token || !len || len > 64 || !tt_mem_readable(token, (size_t)len * sizeof(WCHAR))) return ERR_INVALID_PARAM_;
+    for (DWORD i = 0; i < k_cond_op_count; i++) {
+        if (ieq_u16_ascii((const char16_t *)token, len, k_cond_ops[i].token)) {
+            *idx = i;
+            return ERR_OK_;
+        }
+    }
+    return ERR_NOT_FOUND_;
+}
+
+static WINAPI DWORD tt_GetOperatorCodeAtIndex(DWORD idx, BYTE *code)
+{
+    if (!code || !tt_mem_writable(code, sizeof *code) || idx >= k_cond_op_count) return ERR_INVALID_PARAM_;
+    *code = k_cond_ops[idx].opcode;
+    return ERR_OK_;
+}
+
+static WINAPI DWORD tt_GetOperatorUnaryAtIndex(DWORD idx, BOOL *unary)
+{
+    if (!unary || !tt_mem_writable(unary, sizeof *unary) || idx >= k_cond_op_count) return ERR_INVALID_PARAM_;
+    *unary = k_cond_ops[idx].unary;
+    return ERR_OK_;
+}
+
+static WINAPI DWORD tt_GetOperandValue(const BYTE *buf, DWORD len, DWORD *consumed, void **val_out)
+{
+    if (consumed) { if (!tt_mem_writable(consumed, sizeof *consumed)) return ERR_INVALID_PARAM_; *consumed = 0; }
+    if (!val_out || !tt_mem_writable(val_out, sizeof *val_out)) return ERR_INVALID_PARAM_;
+    *val_out = nullptr;
+    if (!buf || len < 2 || !tt_mem_readable(buf, len)) return ERR_INVALID_PARAM_;
+    BYTE t = buf[0];
+    DWORD need = 0;
+    if (t >= 0x01u && t <= 0x04u) {
+        need = 1u + 8u + 2u; /* type + int64 + sign + base */
+    } else if (t == 0x10u || t == 0x18u || t == 0x50u || t == 0x51u) {
+        if (len < 5) return ERR_INVALID_DATA_;
+        DWORD blen = 0;
+        memcpy(&blen, buf + 1, 4);
+        if (blen > len - 5) return ERR_INVALID_DATA_;
+        need = 5u + blen;
+    } else {
+        return ERR_INVALID_DATA_;
+    }
+    if (need > len) return ERR_INVALID_DATA_;
+    BYTE *copy = (BYTE *)sechost_local_alloc(need);
+    if (!copy) return ERR_OUTOFMEMORY_;
+    memcpy(copy, buf, need);
+    *val_out = copy;
+    if (consumed) *consumed = need;
+    return ERR_OK_;
+}
+
+static WINAPI DWORD tt_GetPrintableOperandValue(const BYTE *buf, DWORD len, WCHAR **out, DWORD *out_len)
+{
+    if (!out || !tt_mem_writable(out, sizeof *out)) return ERR_INVALID_PARAM_;
+    *out = nullptr;
+    if (out_len) { if (!tt_mem_writable(out_len, sizeof *out_len)) return ERR_INVALID_PARAM_; *out_len = 0; }
+    if (!buf || len < 2 || !tt_mem_readable(buf, len)) return ERR_INVALID_PARAM_;
+    std::string s;
+    BYTE t = buf[0];
+    if (t >= 0x01u && t <= 0x04u && len >= 9) {
+        int64_t v = 0;
+        memcpy(&v, buf + 1, 8);
+        char nb[32];
+        snprintf(nb, sizeof nb, "%lld", (long long)v);
+        s = nb;
+    } else if (t == 0x10u && len >= 5) {
+        DWORD blen = 0;
+        memcpy(&blen, buf + 1, 4);
+        if (blen > len - 5) return ERR_INVALID_DATA_;
+        DWORD wlen = blen / 2;
+        WCHAR *p = (WCHAR *)sechost_local_alloc((wlen + 3) * sizeof(WCHAR));
+        if (!p) return ERR_OUTOFMEMORY_;
+        p[0] = '"';
+        if (wlen) memcpy(p + 1, buf + 5, wlen * sizeof(WCHAR));
+        p[wlen + 1] = '"';
+        p[wlen + 2] = 0;
+        *out = p;
+        if (out_len) *out_len = wlen + 2;
+        return ERR_OK_;
+    } else {
+        s = "#00";
+    }
+    WCHAR *p = (WCHAR *)sechost_local_alloc((s.size() + 1) * sizeof(WCHAR));
+    if (!p) return ERR_OUTOFMEMORY_;
+    for (size_t i = 0; i < s.size(); i++) p[i] = (WCHAR)(unsigned char)s[i];
+    p[s.size()] = 0;
+    *out = p;
+    if (out_len) *out_len = (DWORD)s.size();
+    return ERR_OK_;
+}
+
+static WINAPI void tt_FreeOperandValue(void *val) { sechost_local_free(val); }
+
+static WINAPI DWORD tt_LocalGetSidForString(const WCHAR *str, void **sid, DWORD *sid_len)
+{
+    if (!sid || !tt_mem_writable(sid, sizeof *sid)) return ERR_INVALID_PARAM_;
+    *sid = nullptr;
+    if (sid_len) { if (!tt_mem_writable(sid_len, sizeof *sid_len)) return ERR_INVALID_PARAM_; *sid_len = 0; }
+    std::u16string s;
+    if (!read_wstr(str, 512, s) || s.empty()) return ERR_INVALID_PARAM_;
+    typedef BOOL (WINAPI *cs_t)(const WCHAR *, void **);
+    typedef DWORD (WINAPI *gls_t)(void *);
+    static void *cs_s, *gls_s;
+    auto cs = (cs_t)tt_cached_builtin(&cs_s, "advapi32", "ConvertStringSidToSidW");
+    auto gls = (gls_t)tt_cached_builtin(&gls_s, "advapi32", "GetLengthSid");
+    if (!cs) return ERR_NOT_SUPPORTED_;
+    if (!cs((const WCHAR *)s.c_str(), sid)) return tt_get_last_error() ? tt_get_last_error() : ERR_INVALID_PARAM_;
+    if (sid_len && gls && *sid) *sid_len = gls(*sid);
+    return ERR_OK_;
+}
+
+static WINAPI DWORD tt_LocalGetStringForRelativeAttribute(const WCHAR *prefix, const WCHAR *attr, WCHAR **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof *out)) return ERR_INVALID_PARAM_;
+    *out = nullptr;
+    std::u16string p, a;
+    if (!read_wstr(attr, 512, a) || a.empty()) return ERR_INVALID_PARAM_;
+    if (prefix && !read_wstr(prefix, 256, p)) return ERR_INVALID_PARAM_;
+    std::u16string full = p.empty() ? a : (p + u"." + a);
+    WCHAR *buf = (WCHAR *)sechost_local_alloc((full.size() + 1) * sizeof(WCHAR));
+    if (!buf) return ERR_OUTOFMEMORY_;
+    memcpy(buf, full.data(), full.size() * sizeof(WCHAR));
+    buf[full.size()] = 0;
+    *out = buf;
+    return ERR_OK_;
+}
+
+static WINAPI DWORD tt_GetSharedServiceDirectory(HANDLE h_status, DWORD dir_type, WCHAR *buf, DWORD cch_buf, DWORD *req_cch)
+{
+    return tt_GetServiceDirectory(h_status, dir_type, buf, cch_buf, req_cch);
+}
+
+static WINAPI DWORD tt_GetSharedServiceRegistryStateKey(HANDLE h_status, DWORD state_type, DWORD access, HANDLE *ph_key)
+{
+    return tt_GetServiceRegistryStateKey(h_status, state_type, access, ph_key);
+}
+
+static WINAPI DWORD tt_ReparseServiceConfig(HANDLE svc, DWORD flags)
+{
+    (void)flags;
+    if (!svc) return ERR_INVALID_HANDLE_;
+    return ERR_OK_;
+}
+
+static WINAPI DWORD tt_ScSendSynchronousPowerMessage(HANDLE svc, DWORD ctrl, DWORD ev_type, void *ev_data)
+{
+    (void)ctrl; (void)ev_type; (void)ev_data;
+    if (!svc) return ERR_INVALID_HANDLE_;
+    return ERR_OK_;
+}
+
+static WINAPI NTSTATUS tt_LsaIOpenPolicyWithCreds(const WCHAR *sys, void *obj_attrs, DWORD access, void *creds, HANDLE *pol_out)
+{
+    (void)sys; (void)creds;
+    return tt_LsaLookupOpenLocalPolicy(obj_attrs, access, pol_out);
+}
+
+static WINAPI uint64_t tt_OpenTraceFromFile(const WCHAR *file, const void *opts, const void *ctx)
+{
+    (void)opts; (void)ctx;
+    std::u16string f;
+    if (!read_wstr(file, 4096, f) || f.empty()) { tt_set_last_error(ERR_INVALID_PARAM_); return ~(uint64_t)0; }
+    std::lock_guard<std::mutex> lk(g_etw_stream_mu);
+    uint64_t id = g_etw_stream_next++;
+    g_etw_streams[id] = 1u;
+    return id;
+}
+
+static WINAPI uint64_t tt_OpenTraceFromRealTimeLogger(const WCHAR *logger, const void *opts, const void *ctx)
+{
+    (void)opts; (void)ctx;
+    std::u16string l;
+    if (!read_wstr(logger, 512, l) || l.empty()) { tt_set_last_error(ERR_INVALID_PARAM_); return ~(uint64_t)0; }
+    std::lock_guard<std::mutex> lk(g_etw_stream_mu);
+    uint64_t id = g_etw_stream_next++;
+    g_etw_streams[id] = 2u;
+    return id;
+}
+
+static WINAPI uint64_t tt_OpenTraceFromRealTimeLoggerWithAllocationOptions(const WCHAR *logger, const void *opts,
+                                                                          ULONG_PTR alloc_sz, HANDLE alloc_h, const void *ctx)
+{
+    (void)alloc_sz; (void)alloc_h;
+    return tt_OpenTraceFromRealTimeLogger(logger, opts, ctx);
+}
+
+static WINAPI uint64_t tt_OpenTraceFromBufferStream(const void *opts, void *free_cb, const void *ctx)
+{
+    (void)opts; (void)free_cb; (void)ctx;
+    std::lock_guard<std::mutex> lk(g_etw_stream_mu);
+    uint64_t id = g_etw_stream_next++;
+    g_etw_streams[id] = 3u;
+    return id;
+}
+
+static WINAPI DWORD tt_ProcessTraceAddBufferToBufferStream(uint64_t handle, const void *buf, ULONG len)
+{
+    if (!buf || !len || !tt_mem_readable(buf, len)) return ERR_INVALID_PARAM_;
+    std::lock_guard<std::mutex> lk(g_etw_stream_mu);
+    auto it = g_etw_streams.find(handle);
+    if (it == g_etw_streams.end() || it->second != 3u) return ERR_INVALID_HANDLE_;
+    return ERR_OK_;
+}
+
+static WINAPI DWORD tt_ProcessTraceBufferIncrementReference(const void *buf, const void *info)
+{
+    (void)info;
+    if (!buf || !tt_mem_readable(buf, sizeof(DWORD))) return ERR_INVALID_PARAM_;
+    std::lock_guard<std::mutex> lk(g_etw_stream_mu);
+    g_etw_buf_refs[(uintptr_t)buf]++;
+    return ERR_OK_;
+}
+
+static WINAPI DWORD tt_ProcessTraceBufferDecrementReference(const void *buf)
+{
+    if (!buf) return ERR_INVALID_PARAM_;
+    std::lock_guard<std::mutex> lk(g_etw_stream_mu);
+    auto it = g_etw_buf_refs.find((uintptr_t)buf);
+    if (it == g_etw_buf_refs.end()) return ERR_INVALID_PARAM_;
+    if (it->second <= 1u) g_etw_buf_refs.erase(it);
+    else it->second--;
+    return ERR_OK_;
+}
+
+static WINAPI DWORD tt_TraceConfigureLastBranchRecord(uint64_t handle, ULONG flags, const void *guids, ULONG count)
+{
+    if (!handle) return ERR_INVALID_HANDLE_;
+    if (count > 0) {
+        size_t bytes = 0;
+        if (!guids || __builtin_mul_overflow((size_t)count, 16u, &bytes) || !tt_mem_readable(guids, bytes))
+            return ERR_INVALID_PARAM_;
+    }
+    return flags == 0 ? ERR_OK_ : ERR_NOT_SUPPORTED_;
+}
+
 TT_EXPORTS("sechost", sechost_eat472,
     TT_X(AuditComputeEffectivePolicyBySid),
     TT_X(AuditEnumerateCategories),
@@ -3363,7 +3853,19 @@ TT_EXPORTS("sechost", sechost_eat472,
     TT_X(SetLocalRpcServerProtseqSecurity),
     TT_X(SubscribeServiceChangeNotifications),
     TT_X(UnsubscribeServiceChangeNotifications),
-    TT_X(WaitServiceState))
+    TT_X(WaitServiceState),
+    TT_X(CreateIsolatedProcess), TT_X(CreateIsolationContainer), TT_X(CredProtectEx), TT_X(CredUnprotectEx),
+    TT_X(DecodeAttributeName), TT_X(DeleteIsolationContainer), TT_X(EncodeAttributeName), TT_X(FreeContainer),
+    TT_X(FreeOperandValue), TT_X(GetCharFromDigit), TT_X(GetDigitFromChar), TT_X(GetEmbeddedContainerIsolationPolicy),
+    TT_X(GetEmbeddedImageMitigationPolicy), TT_X(GetOperandValue), TT_X(GetOperatorCodeAtIndex),
+    TT_X(GetOperatorIndexByToken), TT_X(GetOperatorUnaryAtIndex), TT_X(GetPrintableOperandValue),
+    TT_X(GetServiceProcessToken), TT_X(GetSharedServiceDirectory), TT_X(GetSharedServiceRegistryStateKey),
+    TT_X(IsArrayType), TT_X(IsValueSizeFixed), TT_X(LocalGetSidForString), TT_X(LocalGetStringForRelativeAttribute),
+    TT_X(LsaIOpenPolicyWithCreds), TT_X(OpenTraceFromBufferStream), TT_X(OpenTraceFromFile),
+    TT_X(OpenTraceFromRealTimeLogger), TT_X(OpenTraceFromRealTimeLoggerWithAllocationOptions),
+    TT_X(ProcessTraceAddBufferToBufferStream), TT_X(ProcessTraceBufferDecrementReference),
+    TT_X(ProcessTraceBufferIncrementReference), TT_X(ReparseServiceConfig),
+    TT_X(ScSendSynchronousPowerMessage), TT_X(TraceConfigureLastBranchRecord))
 
 /* ==================================================================
  * 7. url.dll (+11 -> 21/21)
