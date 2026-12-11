@@ -114,7 +114,7 @@ WCHAR get_locale_char(LCID lcid, DWORD lctype, WCHAR fallback)
     return (gli && gli(lcid, lctype, buf, 16) > 1) ? buf[0] : fallback;
 }
 
-bool is_ws(WCHAR c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 0x00A0 || c == 0x202F; }
+bool is_ws(WCHAR c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v' || c == 0x00A0 || c == 0x202F; }
 
 /* Banker's rounding (round half to even) of a finite double */
 double bank_round(double v)
@@ -634,7 +634,10 @@ static WINAPI HRESULT tt_VarParseNumFromStr(const WCHAR *strIn, LCID lcid, ULONG
     /* Optional leading currency before sign/paren */
     if ((inFlags & NUMPRS_CURRENCY) && !have_curr && match_curr()) {
         have_curr = true;
-        if (inFlags & NUMPRS_LEADING_WHITE) while (is_ws(*p)) p++;
+        if ((inFlags & NUMPRS_LEADING_WHITE) && is_ws(*p)) {
+            outFlags |= NUMPRS_LEADING_WHITE;
+            while (is_ws(*p)) p++;
+        }
     }
 
     /* Leading paren or sign */
@@ -642,23 +645,35 @@ static WINAPI HRESULT tt_VarParseNumFromStr(const WCHAR *strIn, LCID lcid, ULONG
         have_paren = true;
         outFlags |= NUMPRS_PARENS | NUMPRS_NEG;
         p++;
-        if (inFlags & NUMPRS_LEADING_WHITE) while (is_ws(*p)) p++;
+        if ((inFlags & NUMPRS_LEADING_WHITE) && is_ws(*p)) {
+            outFlags |= NUMPRS_LEADING_WHITE;
+            while (is_ws(*p)) p++;
+        }
     } else if ((inFlags & NUMPRS_LEADING_MINUS) && *p == '-') {
         have_sign = true;
         outFlags |= NUMPRS_LEADING_MINUS | NUMPRS_NEG;
         p++;
-        if (inFlags & NUMPRS_LEADING_WHITE) while (is_ws(*p)) p++;
+        if ((inFlags & NUMPRS_LEADING_WHITE) && is_ws(*p)) {
+            outFlags |= NUMPRS_LEADING_WHITE;
+            while (is_ws(*p)) p++;
+        }
     } else if ((inFlags & NUMPRS_LEADING_PLUS) && *p == '+') {
         have_sign = true;
         outFlags |= NUMPRS_LEADING_PLUS;
         p++;
-        if (inFlags & NUMPRS_LEADING_WHITE) while (is_ws(*p)) p++;
+        if ((inFlags & NUMPRS_LEADING_WHITE) && is_ws(*p)) {
+            outFlags |= NUMPRS_LEADING_WHITE;
+            while (is_ws(*p)) p++;
+        }
     }
 
     /* Optional currency after sign/paren */
     if ((inFlags & NUMPRS_CURRENCY) && !have_curr && match_curr()) {
         have_curr = true;
-        if (inFlags & NUMPRS_LEADING_WHITE) while (is_ws(*p)) p++;
+        if ((inFlags & NUMPRS_LEADING_WHITE) && is_ws(*p)) {
+            outFlags |= NUMPRS_LEADING_WHITE;
+            while (is_ws(*p)) p++;
+        }
     }
 
     /* Hex (&H / 0x) or Octal (&O) */
@@ -1946,9 +1961,9 @@ bool vt_is_int_type(VARTYPE vt)
 VARTYPE promote_arith_vt(VARTYPE a, VARTYPE b)
 {
     if (a == VT_DECIMAL || b == VT_DECIMAL) return VT_DECIMAL;
-    if (a == VT_R8 || b == VT_R8 || a == VT_BSTR || b == VT_BSTR) return VT_R8;
     if (a == VT_DATE || b == VT_DATE) return VT_DATE;
     if (a == VT_CY || b == VT_CY) return VT_CY;
+    if (a == VT_R8 || b == VT_R8 || a == VT_BSTR || b == VT_BSTR) return VT_R8;
     if (a == VT_R4 || b == VT_R4) {
         VARTYPE o = (a == VT_R4) ? b : a;
         if (o == VT_I4 || o == VT_UI4 || o == VT_INT || o == VT_UINT || o == VT_I8 || o == VT_UI8)
@@ -2057,7 +2072,8 @@ static HRESULT arith_operands(VARTYPE l, VARTYPE r)
 {
     if ((l | r) & ~VT_TYPEMASK) return S_OK;   /* by-ref, arrays: variant_resolve answers */
     auto refused = [](VARTYPE v) {
-        return v == VT_I1 || v == VT_UI2 || v == VT_UI4 || v == VT_UI8 || v == VT_INT || v == VT_UINT || v == VT_UNKNOWN || v == VT_VARIANT || v == VT_RECORD;
+        return v == VT_I1 || v == VT_UI2 || v == VT_UI4 || v == VT_UI8 || v == VT_INT || v == VT_UINT ||
+               v == VT_UNKNOWN || v == VT_VARIANT || v == VT_RECORD || v == 15 || v >= 24;
     };
     if (r == VT_RECORD) return DISP_E_TYPEMISMATCH;
     if (l == VT_RECORD) return r <= VT_UI1 || r == VT_I8 ? DISP_E_TYPEMISMATCH : DISP_E_BADVARTYPE;
@@ -2324,7 +2340,12 @@ static WINAPI HRESULT tt_VarMul(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
     }
 
     VARTYPE pt = promote_arith_vt(l.vt, r.vt);
-    if (pt == VT_DATE) pt = VT_R8;
+    if (l.vt != VT_DECIMAL && r.vt != VT_DECIMAL) {
+        if (l.vt == VT_R8 || r.vt == VT_R8 || l.vt == VT_BSTR || r.vt == VT_BSTR || l.vt == VT_DATE || r.vt == VT_DATE)
+            pt = VT_R8;
+        else if ((l.vt == VT_R4 && r.vt == VT_CY) || (l.vt == VT_CY && r.vt == VT_R4))
+            pt = VT_R8;
+    }
 
     if (pt == VT_DECIMAL) {
         DECIMAL_ dl, dr, do_;
@@ -2402,6 +2423,11 @@ static WINAPI HRESULT tt_VarDiv(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
     if (hr < 0) return hr;
     hr = variant_resolve(pvarRight, &r, true);
     if (hr < 0) { tt_VariantClear(&l); return hr; }
+
+    if ((l.vt == VT_I8 && r.vt == VT_INT) || (l.vt == VT_INT && r.vt == VT_I8)) {
+        tt_VariantClear(&l); tt_VariantClear(&r);
+        return DISP_E_BADVARTYPE;   /* as Windows */
+    }
 
     VARIANT res; tt_VariantInit(&res);
     if (l.vt == VT_ERROR || r.vt == VT_ERROR) {
@@ -2519,6 +2545,11 @@ static WINAPI HRESULT tt_VarIdiv(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT 
     hr = variant_resolve(pvarRight, &r, true);
     if (hr < 0) { tt_VariantClear(&l); return hr; }
 
+    if ((l.vt == VT_I8 && r.vt == VT_INT) || (l.vt == VT_INT && r.vt == VT_I8)) {
+        tt_VariantClear(&l); tt_VariantClear(&r);
+        return DISP_E_BADVARTYPE;   /* as Windows */
+    }
+
     VARIANT res; tt_VariantInit(&res);
     if (l.vt == VT_ERROR || r.vt == VT_ERROR) {
         tt_VariantClear(&l); tt_VariantClear(&r);
@@ -2629,6 +2660,11 @@ static WINAPI HRESULT tt_VarPow(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *
     if (hr < 0) return hr;
     hr = variant_resolve(pvarRight, &r, true);
     if (hr < 0) { tt_VariantClear(&l); return hr; }
+
+    if ((l.vt == VT_I8 && r.vt == VT_INT) || (l.vt == VT_INT && r.vt == VT_I8)) {
+        tt_VariantClear(&l); tt_VariantClear(&r);
+        return DISP_E_BADVARTYPE;   /* as Windows */
+    }
 
     VARIANT res; tt_VariantInit(&res);
     if (l.vt == VT_ERROR || r.vt == VT_ERROR) {
@@ -2946,7 +2982,9 @@ static HRESULT var_bit_op(VARIANT *pvarLeft, VARIANT *pvarRight, VARIANT *pvarRe
             if (hr < 0) { tt_VariantClear(&l); tt_VariantClear(&r); return hr; }
             if (op == BIT_AND && ov == 0) {
                 int_op_store(&res, type, 0);
-            } else if ((op == BIT_OR && ov == -1) || (op == BIT_IMP && !lnull && ov == 0)) {
+            } else if (op == BIT_OR && ov != 0) {
+                int_op_store(&res, type, type == VT_UI1 ? (ov & 0xFF) : ov);
+            } else if (op == BIT_IMP && !lnull && ov == 0) {
                 int_op_store(&res, type, type == VT_UI1 ? 0xFF : -1);
             } else if (op == BIT_IMP && lnull && ov != 0) {
                 int_op_store(&res, type, type == VT_UI1 ? (ov & 0xFF) : ov);

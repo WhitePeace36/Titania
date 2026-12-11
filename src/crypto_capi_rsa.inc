@@ -284,7 +284,7 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
     }
     bool machine = flags & CRYPT_MACHINE_KEYSET_;
     if ((flags & CRYPT_VERIFYCONTEXT_) == CRYPT_VERIFYCONTEXT_) {   /* the common case: no container, no file system */
-        if (flags & (CRYPT_NEWKEYSET_ | CRYPT_DELETEKEYSET_)) return fail(NTE_BAD_FLAGS);
+        if (flags & CRYPT_DELETEKEYSET_) return fail(NTE_BAD_FLAGS);
         if (cont && !cont->empty()) return fail(NTE_BAD_FLAGS);
         capi_prov *p = new capi_prov();
         p->base = name == "Microsoft Base Cryptographic Provider v1.0"; p->name = name; p->type = type; p->machine = machine;

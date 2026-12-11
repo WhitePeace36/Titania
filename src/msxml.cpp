@@ -859,10 +859,24 @@ template <class I> struct NodeImpl : I {
     HRESULT WINAPI selectSingleNode(BSTR expr, IXMLDOMNode **out) override;
     HRESULT WINAPI get_parsed(VARIANT_BOOL *out) override { if (out) *out = VARIANT_TRUE; return S_OK; }
     HRESULT WINAPI get_namespaceURI(BSTR *out) override { LOCK; return str_out(out, bstr8(node->type <= XML_ATTRIBUTE_NODE && node->ns ? node->ns->href : NULL)); }
-    HRESULT WINAPI get_prefix(BSTR *out) override { LOCK; return str_out(out, bstr8(node->type <= XML_ATTRIBUTE_NODE && node->ns ? node->ns->prefix : NULL)); }
+    HRESULT WINAPI get_prefix(BSTR *out) override
+    {
+        LOCK;
+        if (node->type == XML_ATTRIBUTE_NODE && !node->ns && node->name) {
+            const char *nm = (const char *)node->name;
+            if (!strcmp(nm, "xmlns") || !strncmp(nm, "xmlns:", 6))
+                return str_out(out, bstr8n("xmlns"));
+        }
+        return str_out(out, bstr8(node->type <= XML_ATTRIBUTE_NODE && node->ns ? node->ns->prefix : NULL));
+    }
     HRESULT WINAPI get_baseName(BSTR *out) override
     {
         LOCK;
+        if (node->type == XML_ATTRIBUTE_NODE && !node->ns && node->name) {
+            const char *nm = (const char *)node->name;
+            if (!strcmp(nm, "xmlns")) return str_out(out, tt_SysAllocStringLen(NULL, 0));
+            if (!strncmp(nm, "xmlns:", 6)) return str_out(out, bstr8n(nm + 6));
+        }
         if (node->type == XML_ELEMENT_NODE || node->type == XML_ATTRIBUTE_NODE || node->type == XML_PI_NODE) return str_out(out, bstr8(node->name));
         return str_out(out, tt_SysAllocStringLen(NULL, 0));
     }
@@ -942,6 +956,7 @@ static HRESULT create_dom_support_error_info(void **out)
 struct Document : NodeImpl<IXMLDOMDocument3> {
     xmlDocPtr xdoc;
     std::unordered_set<xmlNodePtr> detached;   /* root unlinked subtrees only, freed with the document */
+    std::unordered_set<xmlNodePtr> ws_after;   /* elements followed by stripped inter-element whitespace */
     std::vector<xmlNsPtr> detached_ns;         /* unlinked namespace declarations, freed with the document */
     std::unordered_map<xmlNodePtr, std::vector<std::pair<std::string, xmlAttrPtr>>> pi_attrs; /* cached PI/xmlns pseudo-attributes */
     void erase_detached(xmlNodePtr n)
@@ -3347,14 +3362,95 @@ template <class I> HRESULT NodeImpl<I>::insert_locked(IXMLDOMNode *child_probed,
     return S_OK;
 }
 
+static bool is_xml_blank_text(const xmlChar *s)
+{
+    if (!s) return true;
+    for (; *s; s++) if (*s != ' ' && *s != '\t' && *s != '\r' && *s != '\n') return false;
+    return true;
+}
+
+static void strip_blank_text_rec(xmlNodePtr parent, bool in_preserve, std::unordered_set<xmlNodePtr> &ws_after)
+{
+    for (xmlNodePtr c = parent->children; c; ) {
+        xmlNodePtr next = c->next;
+        if (c->type == XML_ELEMENT_NODE) {
+            int sp = xmlNodeGetSpacePreserve(c);
+            bool child_pres = (sp == 1) ? true : (sp == 0 ? false : in_preserve);
+            strip_blank_text_rec(c, child_pres, ws_after);
+        } else if (!in_preserve && c->type == XML_TEXT_NODE && is_xml_blank_text(c->content)) {
+            if (c->prev && c->next && c->prev->type == XML_ELEMENT_NODE && c->next->type == XML_ELEMENT_NODE)
+                ws_after.insert(c->prev);
+            xmlUnlinkNode(c);
+            xmlFreeNode(c);
+        }
+        c = next;
+    }
+}
+
+static void collect_dom_text(xmlNodePtr n, bool preserve, const std::unordered_set<xmlNodePtr> &ws_after,
+                             std::string &out, bool &lead_locked, bool &trail_locked)
+{
+    if (n->type == XML_ELEMENT_NODE) {
+        int sp = xmlNodeGetSpacePreserve(n);
+        if (sp == 1) preserve = true;
+        else if (sp == 0) preserve = false;
+    }
+    for (xmlNodePtr c = n->children; c; c = c->next) {
+        if (c->type == XML_CDATA_SECTION_NODE) {
+            if (out.empty()) lead_locked = true;
+            if (c->content) out += (const char *)c->content;
+            trail_locked = true;
+        } else if (c->type == XML_TEXT_NODE) {
+            const char *s = c->content ? (const char *)c->content : "";
+            if (!preserve && is_xml_blank_text(c->content)) {
+                if (c->prev && c->next && c->prev->type == XML_ELEMENT_NODE && c->next->type == XML_ELEMENT_NODE) {
+                    out += ' ';
+                    trail_locked = false;
+                }
+            } else if (*s) {
+                out += s;
+                trail_locked = false;
+            }
+        } else if (c->type == XML_ELEMENT_NODE) {
+            collect_dom_text(c, preserve, ws_after, out, lead_locked, trail_locked);
+            if (c->next && ws_after.count(c)) {
+                out += ' ';
+                trail_locked = false;
+            }
+        } else if (c->type == XML_ENTITY_REF_NODE) {
+            if (xmlChar *ec = xmlNodeGetContent(c)) {
+                if (*ec) { out += (const char *)ec; trail_locked = false; }
+                xmlFree(ec);
+            }
+        }
+    }
+}
+
 template <class I> HRESULT WINAPI NodeImpl<I>::get_text(BSTR *out)
 {
     LOCK;
-    std::string s = content(node);
-    if (!doc->preserve_ws && (node->type == XML_ELEMENT_NODE || node->type == XML_DOCUMENT_NODE || node->type == XML_DOCUMENT_FRAG_NODE)) {
-        size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");   /* MSXML trims element text */
-        s = a == std::string::npos ? "" : s.substr(a, b - a + 1);
+    if (node->type == XML_ELEMENT_NODE || node->type == XML_DOCUMENT_NODE || node->type == XML_DOCUMENT_FRAG_NODE) {
+        bool pres = doc->preserve_ws;
+        if (node->type == XML_ELEMENT_NODE) {
+            int sp = xmlNodeGetSpacePreserve(node);
+            if (sp == 1) pres = true;
+            else if (sp == 0) pres = false;
+        }
+        std::string s;
+        bool lead_locked = false, trail_locked = false;
+        collect_dom_text(node, pres, doc->ws_after, s, lead_locked, trail_locked);
+        if (!pres) {
+            size_t a = lead_locked ? 0 : s.find_first_not_of(" \t\r\n");
+            if (a == std::string::npos) {
+                s.clear();
+            } else {
+                size_t b = trail_locked ? (s.size() ? s.size() - 1 : 0) : s.find_last_not_of(" \t\r\n");
+                s = (b == std::string::npos || b < a) ? "" : s.substr(a, b - a + 1);
+            }
+        }
+        return str_out(out, bstr8n(s));
     }
+    std::string s = content(node);
     return str_out(out, bstr8n(s));
 }
 /* typed values: dt:dt="bin.base64" etc. (urn:schemas-microsoft-com:datatypes) */
@@ -3564,9 +3660,17 @@ static std::string xsl_pattern_to_xpath(const std::string &e, bool *bad = nullpt
             o += " and "; i += 2; prev = '('; continue;
         }
         if (c == '[') {
-            /* XSLPattern numeric predicate [N] is 0-based -> XPath [N+1] */
+            /* XSLPattern numeric predicate [N] (or [$any$/$all$ N]) is 0-based -> XPath [N+1] */
             size_t k = i + 1;
             while (k < e.size() && isspace((unsigned char)e[k])) k++;
+            if (k + 5 <= e.size() && e[k] == '$' && e[k + 4] == '$') {
+                std::string q = e.substr(k + 1, 3);
+                for (char &ch : q) ch = (char)tolower((unsigned char)ch);
+                if (q == "any" || q == "all") {
+                    k += 5;
+                    while (k < e.size() && isspace((unsigned char)e[k])) k++;
+                }
+            }
             size_t num_s = k;
             bool has_digit = false;
             while (k < e.size() && isdigit((unsigned char)e[k])) { has_digit = true; k++; }
@@ -3609,7 +3713,7 @@ static std::string xsl_pattern_to_xpath(const std::string &e, bool *bad = nullpt
             bool attr = prev == '@';
             bool op = (name == "and" || name == "or" || name == "div" || name == "mod") && prev && !strchr("/[(@,|", prev);
             if (func && (name == "attribute" || name == "element" || name == "pi" || name == "textnode" ||
-                         name == "index" || name == "end" || name == "nodeName")) {
+                         name == "cdata" || name == "index" || name == "end" || name == "nodeName")) {
                 size_t rp = std::string::npos;
                 for (size_t s = k + 1; s < e.size(); s++) {
                     if (e[s] == '\'' || e[s] == '"') {
@@ -3628,6 +3732,7 @@ static std::string xsl_pattern_to_xpath(const std::string &e, bool *bad = nullpt
                     if (name == "end" && arg.empty()) { o += "(position()=last())"; i = rp + 1; prev = ')'; continue; }
                     if (name == "nodeName" && arg.empty()) { o += "name()"; i = rp + 1; prev = ')'; continue; }
                     if (name == "textnode" && arg.empty()) { o += "text()"; i = rp + 1; prev = ')'; continue; }
+                    if (name == "cdata" && arg.empty()) { o += "text()[nodeType()=4]"; i = rp + 1; prev = ')'; continue; }
                     if (name == "attribute" || name == "element" || name == "pi") {
                         bool quoted = arg.size() >= 2 && (arg.front() == '\'' || arg.front() == '"') &&
                                       arg.find(arg.front(), 1) == arg.size() - 1;
@@ -4199,6 +4304,7 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
         }
         if (d) xmlFreeDoc(d);
         xmlFreeParserCtxt(ctx);
+    if (!preserve_ws) strip_blank_text_rec((xmlNodePtr)d, false, ws_after);
         replace(xmlNewDoc((const xmlChar *)"1.0"));   /* a failed load leaves an empty document, as in MSXML */
         url.clear();   /* get_url is S_FALSE after a failed load */
         return S_FALSE;
@@ -4216,6 +4322,7 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
         if (xmlNodePtr n = xmlNewDocPI(d, (const xmlChar *)"xml", X(pi))) link_before((xmlNodePtr)d, n, d->children);
     }
     xmlFreeParserCtxt(ctx);
+    if (!preserve_ws) strip_blank_text_rec((xmlNodePtr)d, false, ws_after);
     /* validateOnParse: a document with a DTD must be valid against it (schemas: see validate) */
     /* a DOCTYPE whose external DTD could not be read (a network URL: loads are local only) has
      * nothing to validate against: the document loads as if MSXML had fetched the DTD */

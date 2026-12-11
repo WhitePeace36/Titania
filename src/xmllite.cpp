@@ -225,6 +225,7 @@ constexpr HRESULT NC_E_UNDECLAREDPREFIX_    = (HRESULT)0xC00CEE65;
 constexpr HRESULT SC_E_MAXELEMENTDEPTH_     = (HRESULT)0xC00CEE81;
 constexpr HRESULT WR_E_NONWHITESPACE_          = (HRESULT)0xC00CEF01;
 constexpr HRESULT WR_E_NSPREFIXDECLARED_       = (HRESULT)0xC00CEF02;
+constexpr HRESULT WR_E_NSPREFIXWITHEMPTYNSURI_ = (HRESULT)0xC00CEF03;
 constexpr HRESULT WR_E_DUPLICATEATTRIBUTE_     = (HRESULT)0xC00CEF04;
 constexpr HRESULT WR_E_XMLNSPREFIXDECLARATION_ = (HRESULT)0xC00CEF05;
 constexpr HRESULT WR_E_XMLPREFIXDECLARATION_   = (HRESULT)0xC00CEF06;
@@ -1581,6 +1582,7 @@ class XmlWriterObj final : public tt::Com<XmlWriterObj, IXmlWriter_> {
     bool bom_written_ = false;
     bool start_tag_open_ = false;
     bool doc_started_ = false;
+    bool xml_pi_written_ = false;
     bool doc_closed_ = false;
     bool writer_error_ = false;
     bool root_written_ = false;
@@ -1602,6 +1604,7 @@ class XmlWriterObj final : public tt::Com<XmlWriterObj, IXmlWriter_> {
         bom_written_ = false;
         start_tag_open_ = false;
         doc_started_ = false;
+        xml_pi_written_ = false;
         doc_closed_ = false;
         writer_error_ = false;
         root_written_ = false;
@@ -1716,7 +1719,12 @@ public:
     }
     ~XmlWriterObj()
     {
-        flush_buf();
+        if (stream_) {
+            while (!stack_.empty()) {
+                if (FAILED(WriteEndElement())) break;
+            }
+            flush_buf();
+        }
         reset_output();
         if (multi_lang_) multi_lang_->Release();
         if (malloc_) malloc_->Release();
@@ -1729,7 +1737,12 @@ public:
 
     HRESULT WINAPI SetOutput(tt::IUnknown *pOutput) override
     {
-        if (stream_) flush_buf();
+        if (stream_) {
+            while (!stack_.empty()) {
+                if (FAILED(WriteEndElement())) break;
+            }
+            flush_buf();
+        }
         reset_output();
         if (!pOutput) return S_OK;
 
@@ -1810,7 +1823,7 @@ public:
         if (HRESULT hr_out = check_writable(); FAILED(hr_out)) return hr_out;
         if (doc_started_ || root_written_ || doctype_written_ || !stack_.empty()) return fail_action();
         doc_started_ = true;
-        if (omit_decl_) return S_OK;
+        if (omit_decl_ || xml_pi_written_) return S_OK;
         out_buf_.append(u"<?xml version=\"1.0\" encoding=\"");
         out_buf_.append(enc_name_);
         out_buf_.append(u"\"");
@@ -1841,6 +1854,18 @@ public:
         if (pwszPrefix && !read_guest_wstr_xl(pwszPrefix, pref)) return E_INVALIDARG_;
         if (!read_guest_wstr_xl(pwszLocalName, loc) || loc.empty()) return E_INVALIDARG_;
         if (pwszNamespaceUri && !read_guest_wstr_xl(pwszNamespaceUri, ns)) return E_INVALIDARG_;
+        if (!is_valid_ncname(loc)) return WC_E_NAMECHARACTER_;
+        if (!pref.empty() && !is_valid_ncname(pref)) return WC_E_NAMECHARACTER_;
+        if (ns == u"http://www.w3.org/2000/xmlns/") {
+            if (!pwszPrefix) return WR_E_XMLNSPREFIXDECLARATION_;
+            if (!pref.empty()) return WR_E_XMLNSURIDECLARATION_;
+        }
+        if (!pref.empty() && ns.empty()) {
+            bool bound = (pref == u"xml");
+            for (size_t i = ns_stack_.size(); i > 0 && !bound; i--)
+                if (ns_stack_[i - 1].prefix == pref) bound = true;
+            if (!bound) return WR_E_NSPREFIXWITHEMPTYNSURI_;
+        }
 
         if (!stack_.empty()) {
             close_start_tag_if_open();
@@ -2000,6 +2025,7 @@ public:
         if (pwszValue) {
             hr = WriteString(pwszValue);
             if (FAILED(hr)) return hr;
+            return WriteFullEndElement();
         }
         return WriteEndElement();
     }
@@ -2117,6 +2143,12 @@ public:
         std::u16string name, text;
         if (!read_guest_wstr_xl(pwszName, name) || name.empty()) return E_INVALIDARG_;
         if (pwszText && !read_guest_wstr_xl(pwszText, text)) return E_INVALIDARG_;
+        bool is_xml_pi = (u16_to_ascii_lower(name) == "xml");
+        if (is_xml_pi) {
+            if (doc_started_ || root_written_ || doctype_written_ || !stack_.empty() || xml_pi_written_)
+                return fail_action();
+            xml_pi_written_ = true;
+        }
         close_start_tag_if_open();
         if (!stack_.empty()) {
             stack_.back().has_children = true;
@@ -2213,13 +2245,12 @@ public:
         std::u16string loc, ns;
         if (!read_guest_wstr_xl(pwszLocalName, loc) || loc.empty()) return E_INVALIDARG_;
         if (pwszNamespaceUri && !read_guest_wstr_xl(pwszNamespaceUri, ns)) return E_INVALIDARG_;
+        if (!is_valid_ncname(loc)) return WC_E_NAMECHARACTER_;
+        std::u16string pref;
+        if (!ns.empty() && !find_prefix_for_uri(ns, pref)) return WR_E_NAMESPACEUNDECLARED_;
         close_start_tag_if_open();
         if (!stack_.empty()) stack_.back().has_text = true;
-        if (!ns.empty()) {
-            std::u16string pref;
-            if (!find_prefix_for_uri(ns, pref)) return WR_E_NAMESPACEUNDECLARED_;
-            if (!pref.empty()) { out_buf_.append(pref); out_buf_.push_back(':'); }
-        }
+        if (!pref.empty()) { out_buf_.append(pref); out_buf_.push_back(':'); }
         out_buf_.append(loc);
         return S_OK;
     }

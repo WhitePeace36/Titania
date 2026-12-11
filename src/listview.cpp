@@ -352,7 +352,7 @@ struct listview : tt::ctl_base {
     std::vector<lv_col> cols;
     HANDLE font = nullptr, il[3] = {};
     COLORREF bk = CLR_DEFAULT_, fg = CLR_DEFAULT_, textbk = CLR_DEFAULT_;
-    int focus = -1, mark = -1, hot = -1;
+    int focus = -1, mark = -1, hot = -1, selected_col = -1;
     int top = 0, xoff = 0, yoff = 0;   /* first visible row (report, list: column), horizontal and icon-view offsets */
     int list_cx = 0, cached_list_cx = -1, cached_font_h = -1;   /* list view column width & font height (-1: invalid) */
     UINT cbmask = 0;                   /* LVM_SETCALLBACKMASK */
@@ -554,7 +554,7 @@ int hittest(listview *v, POINT pt, UINT *flags, int *sub, bool subitem_msg = fal
         int dy = pt.y - hh;
         *sub = col;
         if (dy < 0) {
-            int above = -((-dy + rh - 1) / rh);
+            int above = dy / rh;
             if (v->top == 0 && above <= -2) { *flags = LVHT_ONITEMLABEL; return above; }
             *flags = LVHT_NOWHERE;
             return -1;
@@ -861,6 +861,7 @@ int insert_item(listview *v, const LVITEMW_ *li, bool ansi)
 bool delete_item(listview *v, int i)
 {
     if (!valid(v, i)) return false;
+    state_ref(v, i) &= ~(UINT)LVIS_FOCUSED;
     NMLISTVIEW_ nm = {}; nm.iItem = i; nm.lParam = owner_data(v) ? 0 : v->items[(size_t)i].lparam;
     lv_notify(v, &nm.hdr, LVN_DELETEITEM);
     if (v->dead || !valid(v, i)) return false;
@@ -897,19 +898,21 @@ bool get_item(listview *v, LVITEMW_ *li, bool ansi)
 {
     if (!li || !valid(v, li->iItem)) return false;
     int i = li->iItem, sub = li->iSubItem;
-    if (sub < 0 || (sub > 0 && (size_t)sub >= v->cols.size())) return false;
+    if (sub < 0) return false;
     if (li->mask & LVIF_TEXT) {
         std::u16string t = item_text(v, i, sub);
         text_out(t, li->pszText, li->cchTextMax, ansi);
-        if (v->dead || !valid(v, i) || (sub > 0 && (size_t)sub >= v->cols.size())) return false;
+        if (v->dead || !valid(v, i)) return false;
     }
     if (li->mask & LVIF_IMAGE) {
         li->iImage = item_image(v, i, sub);
-        if (v->dead || !valid(v, i) || (sub > 0 && (size_t)sub >= v->cols.size())) return false;
+        if (v->dead || !valid(v, i)) return false;
     }
-    if (sub == 0) {
-        if (li->mask & LVIF_PARAM) li->lParam = owner_data(v) ? 0 : v->items[(size_t)i].lparam;
-        if (li->mask & LVIF_STATE) {
+    if (li->mask & LVIF_PARAM) li->lParam = owner_data(v) ? 0 : v->items[(size_t)i].lparam;
+    if (li->mask & LVIF_STATE) {
+        if (sub > 0) {
+            li->state = 0;
+        } else {
             UINT st = state_ref(v, i);
             if (v->cbmask) {
                 UINT cs = 0;
@@ -919,8 +922,8 @@ bool get_item(listview *v, LVITEMW_ *li, bool ansi)
             }
             li->state = st & li->stateMask;
         }
-        if (li->mask & LVIF_INDENT) li->iIndent = owner_data(v) ? 0 : v->items[(size_t)i].indent;
     }
+    if (sub == 0 && (li->mask & LVIF_INDENT)) li->iIndent = owner_data(v) ? 0 : v->items[(size_t)i].indent;
     return true;
 }
 bool set_item(listview *v, const LVITEMW_ *li, bool ansi)
@@ -949,7 +952,7 @@ bool set_item(listview *v, const LVITEMW_ *li, bool ansi)
     if ((li->mask & LVIF_PARAM) && li->lParam != it.lparam) changed |= LVIF_PARAM;
     if ((li->mask & LVIF_INDENT) && li->iIndent != it.indent) changed |= LVIF_INDENT;
     if (changed) {
-        NMLISTVIEW_ nm = {}; nm.iItem = i; nm.uChanged = changed; nm.lParam = it.lparam; nm.uOldState = nm.uNewState = it.state;
+        NMLISTVIEW_ nm = {}; nm.iItem = i; nm.uChanged = changed; nm.lParam = it.lparam;
         if (lv_notify(v, &nm.hdr, LVN_ITEMCHANGING)) return false;
         if (v->dead || !valid(v, i)) return false;
         LVITEMW_ c = copy_base_lvitem(li); c.mask &= ~(UINT)LVIF_STATE;
@@ -1228,12 +1231,12 @@ void paint_item(listview *v, HDC dc, int i, bool cd_items)
     if (cd_items && (r & 0x10 /* CDRF_NOTIFYPOSTPAINT */)) { cd.nmcd.dwDrawStage = 0x10002 /* CDDS_ITEMPOSTPAINT */; cd.iSubItem = 0; cd.nmcd.rc = bounds(v, i); lv_notify(v, &cd.nmcd.hdr, NM_CUSTOMDRAW); }
 }
 bool mark_rect(listview *v, RECT *out);
-void paint(listview *v, HDC dc)
+void paint(listview *v, HDC dc, bool erase_bk = true)
 {
     gdi g(dc);
     RECT c; client_rect(v->hwnd, &c);
     c.top += header_height(v);   /* the header paints itself */
-    if (v->bk != CLR_NONE_) g.fill_color(c, real(v->bk, COLOR_WINDOW));
+    if (erase_bk && v->bk != CLR_NONE_) g.fill_color(c, real(v->bk, COLOR_WINDOW));
     HANDLE of = g.select(v->font ? v->font : default_font());
     int old_bk_mode = g.mode(1 /* TRANSPARENT */);
     NMLVCUSTOMDRAW_ cd = {};
@@ -1482,6 +1485,7 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     case 0x0082: { tt::ctl_detach<listview>(h); delete_all(v, true); return defproc(h, m, wp, lp); }
     case 0x000F: { if (wp) { paint(v, (HDC)wp); return 0; } painter p(h); if (p.dc) paint(v, p.dc); return 0; }
+    case 0x0318: { if (wp) paint(v, (HDC)wp, false); return 0; }                               /* WM_PRINTCLIENT */
     case 0x0014: return 1;
     case 0x0005: layout_header(v); update_scroll(v); redraw(v); return 0;   /* WM_SIZE */
     case 0x007D: if (wp == (WPARAM)-16) style_changed(v); return 0;        /* WM_STYLECHANGED */
@@ -1827,8 +1831,10 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x103D: return v->hot;                                                                /* LVM_GETHOTITEM */
     case 0x1042: return v->mark;                                                               /* LVM_GETSELECTIONMARK */
     case 0x1043: { int o = v->mark; v->mark = (int)lp; return o; }                             /* LVM_SETSELECTIONMARK */
+    case 0x108C: v->selected_col = (int)wp; redraw(v); return 1;                               /* LVM_SETSELECTEDCOLUMN */
     case 0x108E: { int r = set_view(v, (int)wp); return r; }                                   /* LVM_SETVIEW */
     case 0x108F: return view(v);                                                               /* LVM_GETVIEW */
+    case 0x10AE: return v->selected_col;                                                       /* LVM_GETSELECTEDCOLUMN */
     case 0x10B6: {                                                                             /* LVM_ISITEMVISIBLE */
         if (!valid(v, (int)wp)) return FALSE;
         RECT c; client_rect(h, &c); c.top += header_height(v);

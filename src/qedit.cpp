@@ -25,7 +25,7 @@ struct ISampleGrabber_ : tt::IUnknown {
 };
 
 namespace ds {
-namespace {
+namespace qedit_detail {
 
 struct GrabCbBox {
     LONG refs = 1;
@@ -54,12 +54,33 @@ static bool grab_mt_match(const AM_MEDIA_TYPE &want, const AM_MEDIA_TYPE *mt)
 }
 
 class Grabber;
+class GrabIn;
+class GrabMemInput final : public IMemInputPin_ {
+    GrabIn *pin_;
+public:
+    explicit GrabMemInput(GrabIn *p) : pin_(p) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetAllocator(IMemAllocator_ **out) override;
+    HRESULT WINAPI NotifyAllocator(IMemAllocator_ *alloc, BOOL readonly) override;
+    HRESULT WINAPI GetAllocatorRequirements(ALLOCATOR_PROPERTIES *props) override;
+    HRESULT WINAPI Receive(IMediaSample_ *s) override;
+    HRESULT WINAPI ReceiveMultiple(IMediaSample_ **s, LONG n, LONG *done) override;
+    HRESULT WINAPI ReceiveCanBlock() override;
+};
 class GrabIn final : public InputPin {
 public:
+    GrabMemInput grab_mem_{ this };
     explicit GrabIn(BaseFilter *f) : InputPin(f, DSW("Input"), DSW("In")) {}
     HRESULT check_type(const AM_MEDIA_TYPE *mt) override;
     HRESULT on_connect(IPin_ *peer) override;
     HRESULT WINAPI EnumMediaTypes(IEnumMediaTypes_ **out) override;
+    HRESULT query_extra(const GUID &iid, void **out) override
+    {
+        if (iid == IID_IMemInputPin) { AddRef(); *out = static_cast<IMemInputPin_ *>(&grab_mem_); return S_OK; }
+        return InputPin::query_extra(iid, out);
+    }
 };
 class GrabOut final : public OutputPin {
 public:
@@ -123,7 +144,15 @@ public:
     }
     HRESULT on_pause() override
     {
-        if (state_ == State_Stopped) done_ = false;
+        if (state_ == State_Stopped) {
+            done_ = false;
+            if (in_->alloc_ && in_->alloc_ != out_->alloc_) in_->alloc_->Commit();
+        }
+        return S_OK;
+    }
+    HRESULT on_stop() override
+    {
+        if (in_->alloc_ && in_->alloc_ != out_->alloc_) in_->alloc_->Decommit();
         return S_OK;
     }
     HRESULT receive(InputPin *, IMediaSample_ *s) override
@@ -185,6 +214,30 @@ public:
         return out_->connected() ? out_->deliver_new_segment(a, b, r) : S_OK;
     }
 };
+
+HRESULT WINAPI GrabMemInput::QueryInterface(const GUID &iid, void **out) { return pin_->QueryInterface(iid, out); }
+ULONG WINAPI GrabMemInput::AddRef() { return pin_->AddRef(); }
+ULONG WINAPI GrabMemInput::Release() { return pin_->Release(); }
+HRESULT WINAPI GrabMemInput::GetAllocator(IMemAllocator_ **out) { return pin_->mem_.GetAllocator(out); }
+HRESULT WINAPI GrabMemInput::NotifyAllocator(IMemAllocator_ *alloc, BOOL readonly) { return pin_->mem_.NotifyAllocator(alloc, readonly); }
+HRESULT WINAPI GrabMemInput::GetAllocatorRequirements(ALLOCATOR_PROPERTIES *props) { return pin_->mem_.GetAllocatorRequirements(props); }
+HRESULT WINAPI GrabMemInput::Receive(IMediaSample_ *s)
+{
+    if (!s) return E_POINTER;
+    return pin_->filter_->receive(pin_, s);
+}
+HRESULT WINAPI GrabMemInput::ReceiveMultiple(IMediaSample_ **s, LONG n, LONG *done)
+{
+    if (!s || !done) return E_POINTER;
+    HRESULT hr = S_OK;
+    *done = 0;
+    for (LONG i = 0; i < n && hr == S_OK; i++) {
+        hr = Receive(s[i]);
+        if (hr == S_OK) (*done)++;
+    }
+    return hr;
+}
+HRESULT WINAPI GrabMemInput::ReceiveCanBlock() { return pin_->mem_.ReceiveCanBlock(); }
 
 HRESULT GrabIn::check_type(const AM_MEDIA_TYPE *mt)
 {
@@ -289,10 +342,6 @@ HRESULT WINAPI GrabOut::Connect(IPin_ *receiver, const AM_MEDIA_TYPE *mt)
                     if (tr >= 0) { hr = tr; break; }
                 }
             }
-            if (hr < 0 && g->in_->connected() && mt_match(mt, &g->in_->mt_) && check_type(&g->in_->mt_) == S_OK) {
-                HRESULT tr = try_connect(receiver, &g->in_->mt_);
-                if (tr >= 0) hr = tr;
-            }
         }
     }
     if (e) e->Release();
@@ -388,13 +437,13 @@ HRESULT GrabberImpl::SetCallback(ISampleGrabberCB_ *cb, LONG which)
     return S_OK;
 }
 
-} // namespace
+} // namespace qedit_detail
 
 static HRESULT create_sample_grabber_agg(tt::IUnknown *outer, const GUID &iid, void **out)
 {
     if (!out) return E_POINTER;
     if (outer && !(iid == IID_IUnknown)) { *out = nullptr; return E_NOINTERFACE; }
-    auto *g = new (std::nothrow) Grabber();
+    auto *g = new (std::nothrow) qedit_detail::Grabber();
     if (g && (!g->in_ || !g->out_)) {
         g->inner_release();
         g = nullptr;

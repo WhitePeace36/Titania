@@ -190,7 +190,7 @@ public:
         if (!file) return E_POINTER;
         tt::ScopedLock l(lock_);
         if (file_) return E_UNEXPECTED;   /* loaded once */
-        HANDLE h = w32.CreateFileW(file, 0x80000000 /* GENERIC_READ */, 1 | 2 /* FILE_SHARE_READ | FILE_SHARE_WRITE */, nullptr,
+        HANDLE h = w32.CreateFileW(file, 0x80000000 /* GENERIC_READ */, 1 | 2 | 4 /* FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE */, nullptr,
                                    3 /* OPEN_EXISTING */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
         if (h == INVALID_HANDLE_VALUE || !h) {
             DWORD e = w32.GetLastError();
