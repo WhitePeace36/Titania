@@ -1297,7 +1297,13 @@ void extract_nested_sigs(const std::vector<unsigned char> &primary_sig, std::vec
                     if (!v || v->type != V_ASN1_SEQUENCE) continue;
                     const unsigned char *p = ASN1_STRING_get0_data(v->value.sequence);
                     long n = asn1_len(v->value.sequence);
-                    if (p && n > 0) out.emplace_back(p, p + n);
+                    if (p && n > 0) {
+                        if (p7msg *nm = msg_from_der(p, (size_t)n)) {
+                            PKCS7_free(nm->p7);
+                            delete nm;
+                            out.emplace_back(p, p + n);
+                        }
+                    }
                 }
             }
         }
@@ -1826,7 +1832,7 @@ wvt_state *wvt_make_from_sig(HWND hwnd, const std::vector<unsigned char> &sig, v
                     DWORD serr = 0;
                     sm = msg_decode((*secondary_sigs)[i].data(), (*secondary_sigs)[i].size(), true, &serr);
                 }
-                if (sm) s->secondary_msgs.push_back(sm);
+                s->secondary_msgs.push_back(sm);
             }
         }
         s->sig_state.cSecondarySigs = (DWORD)s->secondary_msgs.size();
@@ -2005,13 +2011,13 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
         ss->cSecondarySigs = (DWORD)secondary_sigs.size();
     LONG r = (LONG)0x800B0100;
     DWORD verified_idx = 0, attempt_count = 0;
-    const std::vector<unsigned char> *chosen_sig = &primary_sig;
+    const std::vector<unsigned char> *chosen_sig = &kEmptyBytes;
     if (ss->dwFlags & 1u /* WSS_VERIFY_SPECIFIC */) {
         DWORD idx = ss->dwIndex;
+        verified_idx = idx;
         if (idx <= (DWORD)secondary_sigs.size()) {
             chosen_sig = (idx == 0) ? &primary_sig : &secondary_sigs[idx - 1];
             r = verify_pe_sig(f, *chosen_sig, subj_name, true, cf, d->dwStateAction == 1 ? &verified_signer_der : nullptr, hash_only);
-            verified_idx = idx;
             attempt_count = 1;
             if (tt_mem_writable(&ss->dwVerifiedSigIndex, sizeof(DWORD))) ss->dwVerifiedSigIndex = idx;
         }

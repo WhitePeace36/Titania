@@ -619,6 +619,20 @@ HRESULT create_internet_shortcut(const GUID &iid, void **out)
     return hr;
 }
 
+static HRESULT shdocvw_lock_server(BOOL lock)
+{
+    if (lock) {
+        __atomic_add_fetch(&g_shdocvw_locks, 1, __ATOMIC_ACQ_REL);
+    } else {
+        long cur = __atomic_load_n(&g_shdocvw_locks, __ATOMIC_ACQUIRE);
+        while (cur > 0) {
+            if (__atomic_compare_exchange_n(&g_shdocvw_locks, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                break;
+        }
+    }
+    return S_OK;
+}
+
 class ShortcutClassFactory final : public tt::Com<ShortcutClassFactory, IClassFactory_shdoc> {
 public:
     ShortcutClassFactory() { __atomic_add_fetch(&g_shdocvw_objs, 1, __ATOMIC_ACQ_REL); }
@@ -634,19 +648,7 @@ public:
         if (outer) return CLASS_E_NOAGGREGATION;
         return create_internet_shortcut(iid, out);
     }
-    HRESULT WINAPI LockServer(BOOL lock) override
-    {
-        if (lock) {
-            __atomic_add_fetch(&g_shdocvw_locks, 1, __ATOMIC_ACQ_REL);
-        } else {
-            long cur = __atomic_load_n(&g_shdocvw_locks, __ATOMIC_ACQUIRE);
-            while (cur > 0) {
-                if (__atomic_compare_exchange_n(&g_shdocvw_locks, &cur, cur - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
-                    break;
-            }
-        }
-        return S_OK;
-    }
+    HRESULT WINAPI LockServer(BOOL lock) override { return shdocvw_lock_server(lock); }
 };
 
 } // namespace
@@ -791,12 +793,7 @@ public:
         obj->Release();
         return hr;
     }
-    HRESULT WINAPI LockServer(BOOL lock) override
-    {
-        if (lock) __atomic_add_fetch(&g_shdocvw_locks, 1, __ATOMIC_ACQ_REL);
-        else __atomic_sub_fetch(&g_shdocvw_locks, 1, __ATOMIC_ACQ_REL);
-        return S_OK;
-    }
+    HRESULT WINAPI LockServer(BOOL lock) override { return shdocvw_lock_server(lock); }
 };
 
 static bool is_folder_shortcut_clsid(const GUID &g)

@@ -6487,9 +6487,11 @@ public:
         DWORD dsz = 0;
         memcpy(&dsz, pDesc, sizeof(DWORD));
         constexpr DWORD kMinDdsd = (TT_64 ? 120u : 108u);
-        if (dsz < kMinDdsd || !tt_mem_readable(pDesc, kMinDdsd)) return E_INVALIDARG;
+        if (dsz < kMinDdsd) return E_INVALIDARG;
         DDSD2_VMR next_fmt{};
-        memcpy(&next_fmt, pDesc, dsz < sizeof(next_fmt) ? dsz : sizeof(next_fmt));
+        size_t copy_sz = dsz < sizeof(next_fmt) ? dsz : sizeof(next_fmt);
+        if (!tt_mem_readable(pDesc, copy_sz)) return E_INVALIDARG;
+        memcpy(&next_fmt, pDesc, copy_sz);
         std::shared_ptr<tt::IUnknown> np = make_com_shared(pPal), old;
         pthread_mutex_lock(&lock_);
         fmt_ = next_fmt;
@@ -6535,7 +6537,6 @@ public:
             has_rc = true;
         }
         tt::IUnknown *created_surf = nullptr;
-        IAMMultiMediaStream_ *mm = nullptr;
         if (!pSurface) {
             std::shared_ptr<tt::IUnknown> dd;
             DDSD2_VMR cur_fmt{};
@@ -6544,7 +6545,6 @@ public:
             dd = ddraw_;
             cur_fmt = fmt_;
             cur_has_fmt = has_fmt_;
-            mm = parent_mm_;
             pthread_mutex_unlock(&lock_);
             if (!dd) {
                 typedef HRESULT (WINAPI *ddc_t)(const GUID *, tt::IUnknown **, tt::IUnknown *);
@@ -6589,7 +6589,7 @@ public:
             DDSD2_VMR desc{};
             desc.dwSize = (TT_64 ? 120 : 108);
             if (reinterpret_cast<IDDSurf_AMS *>(pSurface)->GetSurfaceDesc(&desc) >= 0) {
-                if ((desc.pf.dwFlags & 0x10u /* DDPF_PALETTEINDEXED4 */) || desc.pf.dwRGBBitCount == 4)
+                if ((desc.pf.dwFlags & 0x08u /* DDPF_PALETTEINDEXED4 */) || desc.pf.dwRGBBitCount == 4)
                     return (HRESULT)0x8876024Eu; /* DDERR_INVALIDSURFACETYPE */
                 if (!has_rc && desc.dwWidth > 0 && desc.dwHeight > 0) {
                     rc = { 0, 0, (LONG)desc.dwWidth, (LONG)desc.dwHeight };
@@ -6605,14 +6605,13 @@ public:
                 pthread_mutex_lock(&lock_);
                 fmt_ = inferred;
                 has_fmt_ = true;
-                mm = parent_mm_;
-                pthread_mutex_unlock(&lock_);
-            } else {
-                pthread_mutex_lock(&lock_);
-                mm = parent_mm_;
                 pthread_mutex_unlock(&lock_);
             }
         }
+        IAMMultiMediaStream_ *mm = nullptr;
+        pthread_mutex_lock(&lock_);
+        mm = parent_mm_;
+        pthread_mutex_unlock(&lock_);
         auto *s = new (std::nothrow) DDStreamSampleImpl(this, mm, pSurface, has_rc ? &rc : nullptr);
         if (created_surf) created_surf->Release();
         if (!s) return E_OUTOFMEMORY;
