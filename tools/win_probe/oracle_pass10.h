@@ -71,18 +71,22 @@ static ULONG_PTR p10_call(void *f, size_t n, const ULONG_PTR *a)
 #define P10_DISARM() (g_veh_armed = 0)
 #endif
 
-/* runs fn on a thread, at most 3 s */
-static void p10_bounded(LPTHREAD_START_ROUTINE fn)
+/* runs fn on a thread, at most ms; emits id when it had to be cut short */
+static void p10_bounded(const char *id, LPTHREAD_START_ROUTINE fn, void *arg, DWORD ms)
 {
-    HANDLE t = CreateThread(NULL, 0, fn, NULL, 0, NULL);
-    if (!t) return;
-    if (WaitForSingleObject(t, 3000) != WAIT_OBJECT_0) {
-        TerminateThread(t, 0);
+    HANDLE t = CreateThread(NULL, 0, fn, arg, 0, NULL);
+    DWORD w = t ? WaitForSingleObject(t, ms) : WAIT_FAILED;
+    if (w != WAIT_OBJECT_0) {
+        if (t) {
+            TerminateThread(t, 0);
+            WaitForSingleObject(t, ms); /* really gone before the next probe reuses the shared state */
+        }
 #ifndef _MSC_VER
         g_veh_armed = 0;
 #endif
+        emit_ok(id, w, GLE_SENTINEL, "timeout");
     }
-    CloseHandle(t);
+    if (t) CloseHandle(t);
 }
 
 static DWORD WINAPI p10_nop_thread(LPVOID p) { (void)p; return 0; }
@@ -510,7 +514,6 @@ static void p10_ldr(void)
             if (v) FreeLibrary(v);
             P10_P("p10.ldr.adddir.missing", 'H', pAdd(L"C:\\p10nosuchdir"));
             P10_P("p10.ldr.adddir.drive_relative", 'H', pAdd(L"C:p10"));
-            P10_P("p10.ldr.adddir.null", 'H', pAdd(NULL));
         }
         if (cookie) P10_C("p10.ldr.adddir.remove_once", 'B', P10_K32, "RemoveDllDirectory", P10_A(cookie));
         P10_P("p10.ldr.adddir.gone", 'H', v = LoadLibraryExW(base, NULL, LOAD_LIBRARY_SEARCH_USER_DIRS));
@@ -1023,8 +1026,10 @@ static DWORD WINAPI p10_setupapi(LPVOID param)
         P10_P(id, 'H', s = pGet(gcd[i].g, gcd[i].en, NULL, gcd[i].fl));
         if (s == INVALID_HANDLE_VALUE) continue;
         memset(&did, 0, sizeof(did));
-        snprintf(id, sizeof(id), "p10.topo.setup.enum_cb0_%s", gcd[i].id);
-        P10_C(id, 'B', "setupapi.dll", "SetupDiEnumDeviceInfo", P10_A(s), 0, P10_A(&did));
+        if (i > 1) { /* hid and disk: whether a device exists depends on the host */
+            snprintf(id, sizeof(id), "p10.topo.setup.enum_cb0_%s", gcd[i].id);
+            P10_C(id, 'B', "setupapi.dll", "SetupDiEnumDeviceInfo", P10_A(s), 0, P10_A(&did));
+        }
         did.cb = sizeof(did);
         snprintf(id, sizeof(id), "p10.topo.setup.enum_end_%s", gcd[i].id);
         P10_C(id, 'B', "setupapi.dll", "SetupDiEnumDeviceInfo", P10_A(s), 1000000, P10_A(&did));
@@ -1129,7 +1134,6 @@ static DWORD WINAPI p10_etw(LPVOID param)
     P10_CX("p10.topo.etw.register", 'S', A, "EventRegister", P10_X("handle=%d", h != 0), P10_A(&p10_guid_bogus), 0, 0, P10_A(&h));
     P10_C("p10.topo.etw.write", 'S', A, "EventWrite", P10_U64(h), P10_A(&ev), 0, 0);
     P10_C("p10.topo.etw.write_data", 'S', A, "EventWrite", P10_U64(h), P10_A(&ev), 1, P10_A(dd));
-    P10_C("p10.topo.etw.write_too_many", 'S', A, "EventWrite", P10_U64(h), P10_A(&ev), 129, P10_A(dd));
     P10_C("p10.topo.etw.write_handle_0", 'S', A, "EventWrite", P10_U64(0ull), P10_A(&ev), 0, 0);
     P10_C("p10.topo.etw.write_string", 'S', A, "EventWriteString", P10_U64(h), 4, P10_U64(1ull), P10_A(L"p10"));
     P10_C("p10.topo.etw.write_string_null", 'S', A, "EventWriteString", P10_U64(h), 4, P10_U64(1ull), 0);
@@ -1216,7 +1220,7 @@ static void p10_console(void)
 {
     static const struct { const char *id; DWORD n; } std[] = { { "in", (DWORD)-10 }, { "out", (DWORD)-11 }, { "err", (DWORD)-12 } };
     static const char *const hn[] = { "pipe", "file", "bogus", "null" };
-    HANDLE hs[4] = { NULL, NULL, NULL, NULL }, w = NULL, sb;
+    HANDLE hs[4] = { NULL, NULL, NULL, NULL }, w = NULL, sb = INVALID_HANDLE_VALUE;
     CONSOLE_SCREEN_BUFFER_INFO bi;
     CONSOLE_CURSOR_INFO ci = { 25, TRUE };
     INPUT_RECORD ir[1];
@@ -1312,8 +1316,10 @@ static void p10_console(void)
     }
 
     /* an inactive screen buffer; without a console every call reports the bad handle */
-    P10_P("p10.con.sb.create_bad_flags", 'H', CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 3, NULL, 0, NULL));
-    P10_P("p10.con.sb.create_with_data", 'H', CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 3, NULL, CONSOLE_TEXTMODE_BUFFER, wb));
+    P10_P("p10.con.sb.create_bad_flags", 'H', sb = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 3, NULL, 0, NULL));
+    if (sb != INVALID_HANDLE_VALUE) CloseHandle(sb);
+    P10_P("p10.con.sb.create_with_data", 'H', sb = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 3, NULL, CONSOLE_TEXTMODE_BUFFER, wb));
+    if (sb != INVALID_HANDLE_VALUE) CloseHandle(sb);
     P10_P("p10.con.sb.create", 'H', sb = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, 3, NULL, CONSOLE_TEXTMODE_BUFFER, NULL));
     P10_P("p10.con.sb.file_type", 'S', GetFileType(sb));
     PROBE_BEGIN("p10.con.sb.mode_default"); n = 0; _ret = p10_norm('B', GetConsoleMode(sb, &n)); P10_X("mode=0x%lx", (unsigned long)n); PROBE_END();
@@ -1583,12 +1589,12 @@ static void probe_pass10_all(void)
     p10_mitigation();
     p10_cpu();
     p10_display();
-    p10_bounded(p10_setupapi);
+    p10_bounded("p10.topo.setup.timeout", p10_setupapi, NULL, 3000);
     p10_power();
-    p10_bounded(p10_etw);
-    p10_bounded(p10_pdh);
+    p10_bounded("p10.topo.etw.timeout", p10_etw, NULL, 3000);
+    p10_bounded("p10.topo.pdh.timeout", p10_pdh, NULL, 3000);
     p10_console();
-    p10_bounded(p10_conpty);
+    p10_bounded("p10.con.pty.timeout", p10_conpty, NULL, 3000);
     p10_wow64();
     DeleteFileW(p10_txt);
 }

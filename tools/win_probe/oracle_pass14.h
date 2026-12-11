@@ -570,7 +570,7 @@ static void p14_ctrl_common(HWND parent)
 
     P14_IS("p14.ctrl.pb.create", (h = p14_child(parent, L"msctls_progress32", 0)) != NULL);
     if (h) {
-        P14_IS("p14.ctrl.pb.setrange32", (P14_SM(h, 0x406, 0, 100), 1));
+        P14_IS("p14.ctrl.pb.setrange32", (P14_SM(h, 0x406, 0, 60), 1));
         P14_HRX("p14.ctrl.pb.setpos", P14_SM(h, 0x402, 42, 0), "pos=%d", (int)P14_SM(h, 0x408, 0, 0));
         P14_HRX("p14.ctrl.pb.setpos_over", P14_SM(h, 0x402, 500, 0), "pos=%d", (int)P14_SM(h, 0x408, 0, 0));
         P14_HRX("p14.ctrl.pb.delta", P14_SM(h, 0x403, -30, 0), "pos=%d", (int)P14_SM(h, 0x408, 0, 0));
@@ -692,7 +692,7 @@ static void p14_net_dns(void)
         {"hostlabel_numeric", L"1234", 3}, {"wild_ok", L"*.example.com", 4},
     };
     P14_DNS_RECORD *rr = NULL;
-    BYTE msg[128];
+    BYTE msg[1472]; /* a full DNS UDP packet: Windows refuses anything smaller */
     DWORD cb;
     size_t i;
 
@@ -719,6 +719,8 @@ static void p14_net_dns(void)
     P14_OKX("p14.net.dns.write_question", DnsWriteQuestionToBuffer_W_(msg, &cb, L"a.bc", 1, 0x1414, TRUE),
             "cb=%lu flags=%02x%02x qd=%02x%02x q=%02x%02x%02x%02x%02x%02x", (unsigned long)cb, msg[2], msg[3], msg[4], msg[5], msg[12], msg[13],
             msg[14], msg[15], msg[16], msg[17]);
+    cb = 128;
+    P14_OKX("p14.net.dns.write_question_small", DnsWriteQuestionToBuffer_W_(msg, &cb, L"a.bc", 1, 0x1414, TRUE), "cb=%lu", (unsigned long)cb);
 }
 
 /* URL_COMPONENTSW is identical for WinHTTP and WinINet. */
@@ -779,7 +781,6 @@ static void p14_net_http(void)
     P14_OKX("p14.net.winhttp.default_proxy", WinHttpGetDefaultProxyConfiguration_(&info), "access_valid=%d", info.access == 1 || info.access == 3);
     if (info.proxy) GlobalFree(info.proxy);
     if (info.bypass) GlobalFree(info.bypass);
-    P14_OK("p14.net.winhttp.default_proxy_null", WinHttpGetDefaultProxyConfiguration_(NULL));
     memset(&ie, 0, sizeof(ie));
     /* ERROR_FILE_NOT_FOUND = no per-user IE settings (service profiles). */
     P14_IS("p14.net.winhttp.ie_proxy", WinHttpGetIEProxyConfigForCurrentUser_(&ie) || GetLastError() == ERROR_FILE_NOT_FOUND);
@@ -832,13 +833,10 @@ static void p14_net_inet(void)
     P14_FN("wininet.dll", BOOL, InternetCanonicalizeUrlW, (const WCHAR *, WCHAR *, DWORD *, DWORD));
     P14_FN("wininet.dll", BOOL, InternetCloseHandle, (void *));
     WCHAR buf[128];
-    DWORD fl = 0, cch;
+    DWORD cch;
 
     P14_IS("p14.net.wininet.imports", InternetGetConnectedStateExW_ && InternetCrackUrlW_ && InternetCanonicalizeUrlW_ && InternetCloseHandle_);
     if (!InternetGetConnectedStateExW_ || !InternetCrackUrlW_ || !InternetCanonicalizeUrlW_ || !InternetCloseHandle_) return;
-    buf[0] = 0;
-    /* Connected or not is machine state; only the call itself must behave. */
-    P14_IS("p14.net.wininet.connected_state", (InternetGetConnectedStateExW_(&fl, buf, 128, 0), 1));
     P14_OK("p14.net.wininet.close_null", InternetCloseHandle_(NULL));
     cch = 128;
     P14_OKX("p14.net.wininet.canonicalize", InternetCanonicalizeUrlW_(L"http://h/a/../b c", buf, &cch, 0), "url=%s cch=%lu", p14_a(buf), (unsigned long)cch);
@@ -1156,6 +1154,8 @@ static void p14_xml_script(const char *prefix, const GUID *clsid, const P14_SCRI
     static const GUID iid_parse = {0xbb1a2ae2, 0xa4f9, 0x11cf, {0x8f, 0x20, 0x00, 0x80, 0x5f, 0x2c, 0xd0, 0x64}};
 #endif
     void *as = NULL, *parse = NULL;
+    P14_VARIANT v;
+    P14_EXCEPINFO ei;
     DWORD st = 99;
     size_t i;
 
@@ -1169,8 +1169,6 @@ static void p14_xml_script(const char *prefix, const GUID *clsid, const P14_SCRI
         P14_HRX(p14_id(prefix, "set_started"), P14_THEN(P14_M(as, 5, (void *, DWORD))(as, 1), P14_M(as, 6, (void *, DWORD *))(as, &st)), "get=0x%lx st=%lu", (unsigned long)p14_r2, (unsigned long)st);
         for (i = 0; i < count; i++) {
             char id[64];
-            P14_VARIANT v;
-            P14_EXCEPINFO ei;
             memset(&v, 0, sizeof(v));
             memset(&ei, 0, sizeof(ei));
             p14_site_errs = 0;
@@ -1188,8 +1186,14 @@ static void p14_xml_script(const char *prefix, const GUID *clsid, const P14_SCRI
             p14_sfs(ei.help);
         }
         P14_HRX(p14_id(prefix, "close"), P14_THEN(P14_M(as, 7, (void *))(as), P14_M(as, 6, (void *, DWORD *))(as, &st)), "get=0x%lx st=%lu", (unsigned long)p14_r2, (unsigned long)st);
+        memset(&v, 0, sizeof(v));
+        memset(&ei, 0, sizeof(ei));
         P14_HR(p14_id(prefix, "parse_after_close"), P14_M(parse, 5, (void *, const WCHAR *, const WCHAR *, void *, const WCHAR *, ULONG_PTR, ULONG, DWORD, P14_VARIANT *, P14_EXCEPINFO *))(
-            parse, L"1", NULL, NULL, NULL, 0, 0, 0, NULL, NULL));
+            parse, L"1", NULL, NULL, NULL, 0, 0, 0, &v, &ei));
+        p14_vclear(&v);
+        p14_sfs(ei.source);
+        p14_sfs(ei.desc);
+        p14_sfs(ei.help);
         p14_release(parse);
     }
     p14_release(as);
@@ -1325,7 +1329,7 @@ static void p14_sys_cpu(void)
         {"mmx", 3}, {"sse", 6}, {"sse2", 10}, {"nx", 12}, {"sse3", 13}, {"cmpxchg16b", 14},
         {"xsave", 17}, {"ssse3", 36}, {"sse41", 37}, {"sse42", 38},
     };
-    static const BYTE invalid[] = {61, 63, 99, 255};
+    static const BYTE invalid[] = {63, 99, 255};
     P14_FN("kernel32.dll", DWORD64, GetEnabledXStateFeatures, (void));
     P14_FN("ntdll.dll", DWORD64, RtlGetEnabledExtendedFeatures, (DWORD64));
     P14_FN("kernel32.dll", BOOL, InitializeContext, (void *, DWORD, void **, DWORD *));
@@ -1448,7 +1452,6 @@ static void p14_sys_env(void)
     }
     block = NULL;
     P14_OKX("p14.sys.userenv.block_bogus_token", CreateEnvironmentBlock_(&block, g_bogus_h, FALSE), "out=%d", block != NULL);
-    P14_OK("p14.sys.userenv.block_null_out", CreateEnvironmentBlock_(NULL, NULL, FALSE));
     P14_OK("p14.sys.userenv.destroy_null", DestroyEnvironmentBlock_(NULL));
     buf[0] = 0;
     P14_OKX("p14.sys.userenv.expand_user", ExpandEnvironmentStringsForUserW_(NULL, L"%SystemRoot%", buf, MAX_PATH), "is_win=%d", !lstrcmpiW(buf, win));

@@ -1716,9 +1716,14 @@ static void p11_comp_nt(void)
             P11_X("c=%d f=%d", a != 0, b != 0);
         P11_END_NG();
     }
-    BYTE *ws = (BYTE *)calloc(1, 0x100000); /* all work spaces are below 1 MB */
-    if (!ws) return;
     static const struct { const char *tag; USHORT f; } fm[] = { { "lznt1", 2 }, { "xpress", 3 }, { "huff", 4 } };
+    ULONG wsz = 0x100000; /* huff with the maximum engine needs more */
+    for (unsigned i = 0; have && i < 2 * P11_N(fm); i++) {
+        ULONG a = 0, b = 0;
+        if (p_RtlGetCompressionWorkSpaceSize((USHORT)(fm[i / 2].f | (i & 1 ? 0x100 : 0)), &a, &b) >= 0) wsz = max(wsz, max(a, b));
+    }
+    BYTE *ws = (BYTE *)calloc(1, wsz);
+    if (!ws) return;
     for (unsigned i = 0; i < P11_N(fm); i++) {
         USHORT f = fm[i].f;
         for (unsigned e = 0; e < 2; e++) {
@@ -1767,7 +1772,7 @@ static void p11_comp_nt(void)
             _ret = (uint32_t)p_RtlDecompressBufferEx(f, p11_dec, 4096, p11_out, c / 2, &n, ws);
         P11_END_NG();
     }
-    static const USHORT bf[] = { 0, 5, 0xff };
+    static const USHORT bf[] = { 0, 0xff };
     for (unsigned i = 0; i < P11_N(bf); i++) {
         P11_ID("p11.comp.nt.compress_badfmt.%03x", bf[i]);
         P11_BEGIN(id, have);

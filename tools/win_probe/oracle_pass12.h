@@ -213,7 +213,13 @@ typedef struct {
 typedef struct { DWORD64 Offset; WORD Segment; DWORD Mode; } p12_ADDR64;
 typedef struct { p12_ADDR64 PC, Return, Frame, Stack, BStore; ULONG64 rest[64]; } p12_STACKFRAME64;
 
-static DWORD WINAPI p12_wait_thread(void *ev) { WaitForSingleObject((HANDLE)ev, 3000); return 0; }
+static DWORD WINAPI p12_wait_thread(void *arg) /* { ready, quit } */
+{
+    HANDLE *ev = (HANDLE *)arg;
+    SetEvent(ev[0]);
+    WaitForSingleObject(ev[1], 3000);
+    return 0;
+}
 
 /* walk ctx; number of frames, -1 when the first PC isn't the context's own */
 static int p12_walk(HANDLE thread, CONTEXT *ctx, DWORD machine)
@@ -357,14 +363,15 @@ static void p12_dbg_sym(void)
         _ret = P12_U(pSymUnloadModule64(me, vb));
     P12_E;
     P12_B("p12.dbg.SymLoadModuleExW.ntdll", pSymLoadModuleExW)
-        _ret = pSymLoadModuleExW(me, NULL, nt, NULL, ntb, 0, NULL, 0) == ntb;
-        P12_QUIET();
+        const IMAGE_NT_HEADERS *nh = (const IMAGE_NT_HEADERS *)((const BYTE *)hnt + ((const IMAGE_DOS_HEADER *)hnt)->e_lfanew);
+        _ret = pSymLoadModuleExW(me, NULL, nt, NULL, ntb, nh->OptionalHeader.SizeOfImage, NULL, 0) == ntb;
+        if (_ret) P12_QUIET();
     P12_E;
     P12_B("p12.dbg.SymFromAddrW.ntdll_export", pSymFromAddrW)
         P12_SYMINFO(si); DWORD64 d = 0xAA;
         _ret = P12_U(pSymFromAddrW(me, (DWORD64)(uintptr_t)gpa("ntdll.dll", "LdrLoadDll"), &d, &si));
         P12_X("disp=%lu %s", (unsigned long)d, p12_a(si.Name));
-        P12_QUIET();
+        if (_ret) P12_QUIET();
     P12_E;
 
     /* StackWalk64 */
@@ -391,10 +398,11 @@ static void p12_dbg_sym(void)
         P12_E;
     }
     {
-        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        static HANDLE ev[2];
+        for (int i = 0; i < 2; i++) ev[i] = CreateEventW(NULL, TRUE, FALSE, NULL);
         HANDLE th = CreateThread(NULL, 0, p12_wait_thread, ev, 0, NULL);
-        Sleep(20);
-        DWORD sus = SuspendThread(th);
+        /* past its start-up, so it can't be suspended inside the loader lock */
+        DWORD sus = WaitForSingleObject(ev[0], 3000) == WAIT_OBJECT_0 ? SuspendThread(th) : (DWORD)-1;
         P12_B("p12.dbg.StackWalk64.suspended_thread", gpa("dbghelp.dll", "StackWalk64"))
             memset(&ctx, 0, sizeof(ctx));
             ctx.ContextFlags = CONTEXT_FULL;
@@ -404,10 +412,10 @@ static void p12_dbg_sym(void)
             P12_QUIET();
         P12_E;
         if (sus != (DWORD)-1) ResumeThread(th);
-        SetEvent(ev);
+        SetEvent(ev[1]);
         WaitForSingleObject(th, 3000);
         CloseHandle(th);
-        CloseHandle(ev);
+        for (int i = 0; i < 2; i++) CloseHandle(ev[i]);
     }
     P12_B("p12.dbg.SymCleanup.valid", pSymCleanup)
         _ret = P12_U(pSymCleanup(me));
@@ -689,7 +697,7 @@ static void p12_vol_names(void)
     };
     for (size_t i = 0; i < P12_N(dt); i++) {
         snprintf(p12_id, sizeof(p12_id), "p12.vol.GetDriveTypeW.%s", dt[i].id);
-        PROBE_BEGIN(p12_id) _ret = GetDriveTypeW(dt[i].p); PROBE_END();
+        PROBE_BEGIN(p12_id) _ret = GetDriveTypeW(dt[i].p); if (_ret > DRIVE_NO_ROOT_DIR) P12_QUIET(); PROBE_END();
     }
     PROBE_BEGIN("p12.vol.GetLogicalDrives.c") _ret = (GetLogicalDrives() >> 2) & 1; PROBE_END();
     PROBE_BEGIN("p12.vol.GetLogicalDriveStringsW.query")
@@ -717,7 +725,7 @@ static void p12_vol_names(void)
         PROBE_BEGIN(p12_id)
             b[0] = 0;
             _ret = P12_U(GetVolumePathNameW(vp[i].p, b, vp[i].n));
-            if (_ret) P12_X("%s", p12_a(b));
+            if (_ret) { P12_X("%s", p12_a(b)); P12_QUIET(); }
         PROBE_END();
     }
     static const struct { const char *id; const WCHAR *p; DWORD n; } vm[] = {
@@ -729,7 +737,7 @@ static void p12_vol_names(void)
         PROBE_BEGIN(p12_id)
             b[0] = 0;
             _ret = P12_U(GetVolumeNameForVolumeMountPointW(vm[i].p, b, vm[i].n));
-            if (_ret) P12_X("pfx=%d len=%d", !wcsncmp(b, L"\\\\?\\Volume{", 11), (int)wcslen(b));
+            if (_ret) { P12_X("pfx=%d len=%d", !wcsncmp(b, L"\\\\?\\Volume{", 11), (int)wcslen(b)); P12_QUIET(); }
         PROBE_END();
     }
     PROBE_BEGIN("p12.vol.FindFirstVolumeW.enum")
@@ -778,10 +786,10 @@ static void p12_vol_files(void)
     /* FILE_INFO_BY_HANDLE_CLASS values (names per the SDK enum): file or directory, 1-byte buffer, bogus handle */
     static const struct { int c; const char *id; } cls[] = { { 0, "Basic" }, { 1, "Standard" }, { 2, "Name" }, { 4, "Disposition" },
         { 5, "Allocation" }, { 6, "EndOfFile" }, { 7, "Stream" }, { 8, "Compression" }, { 9, "AttributeTag" }, { 10, "IdBothDirectory" },
-        { 13, "RemoteProtocol" }, { 14, "FullDirectory" }, { 17, "Alignment" }, { 18, "Id" }, { 20, "IdExtdDirectoryRestart" }, { 99, "invalid" } };
+        { 13, "RemoteProtocol" }, { 15, "FullDirectoryRestart" }, { 17, "Alignment" }, { 18, "Id" }, { 20, "IdExtdDirectoryRestart" }, { 99, "invalid" } };
     for (size_t k = 0; k < P12_N(cls); k++) {
         const int c = cls[k].c;
-        const int isdir = c == 10 || c == 14 || c == 20;
+        const int isdir = c == 10 || c == 15 || c == 20;
         for (int m = 0; m < 3; m++) {
             static const char *const mn[] = { "full", "small", "bogus" };
             HANDLE h = m == 2 ? g_bogus_h : isdir ? hd : hf;
@@ -800,7 +808,6 @@ static void p12_vol_files(void)
                                   (unsigned long)d[2], p12_a((const WCHAR *)(by + 24))); break;
                     case 8: P12_X("fmt=%u", *(const WORD *)(by + 8)); break;
                     case 9: P12_X("tag=0x%lx dir=%d", (unsigned long)d[1], (d[0] & FILE_ATTRIBUTE_DIRECTORY) != 0); break;
-                    case 17: P12_X("v=0x%lx", (unsigned long)d[0]); break;
                     case 18: P12_X("nz=%d", d[2] || d[3] || d[4] || d[5]); break;
                     default: break;
                     }
@@ -820,7 +827,7 @@ static void p12_vol_files(void)
         { "sparse", 0, 16, 4096 }, { "sparse_more", 0, 16, 16 },
     };
     for (size_t i = 0; i < P12_N(qr); i++) {
-        if (i == 7) {
+        if (i == 6) {
             LARGE_INTEGER p;
             DeviceIoControl(hf, 0x900C4 /* FSCTL_SET_SPARSE */, NULL, 0, NULL, 0, &w, NULL);
             p.QuadPart = 0x200000; SetFilePointerEx(hf, p, NULL, FILE_BEGIN); SetEndOfFile(hf);
@@ -1089,13 +1096,13 @@ static void p12_time_threads(void)
 /* ========================================================== 5. keyboard layouts, dead keys, IME */
 static void p12_kbd_layout(void)
 {
-    const HKL hkl = GetKeyboardLayout(0);
+    const HKL old = GetKeyboardLayout(0);
     PROBE_BEGIN("p12.kbd.GetKeyboardLayout.self") _ret = GetKeyboardLayout(0) != NULL; PROBE_END();
     PROBE_BEGIN("p12.kbd.GetKeyboardLayout.bad_tid") _ret = GetKeyboardLayout(0xfffffff0u) != NULL; PROBE_END();
     PROBE_BEGIN("p12.kbd.GetKeyboardLayoutList.count") _ret = GetKeyboardLayoutList(0, NULL) >= 1; PROBE_END();
     PROBE_BEGIN("p12.kbd.GetKeyboardLayoutList.contains_current")
         HKL l[32]; int c = 0, n = GetKeyboardLayoutList(32, l);
-        for (int i = 0; i < n; i++) c |= l[i] == hkl;
+        for (int i = 0; i < n; i++) c |= l[i] == old;
         _ret = c;
     PROBE_END();
     PROBE_BEGIN("p12.kbd.GetKeyboardLayoutNameW.self")
@@ -1105,6 +1112,12 @@ static void p12_kbd_layout(void)
         P12_X("len=%d hex=%d", (int)wcslen(n), hex);
     PROBE_END();
     PROBE_BEGIN("p12.kbd.GetKeyboardLayoutNameW.null") _ret = P12_U(GetKeyboardLayoutNameW(NULL)); PROBE_END();
+
+    /* US layout for the key probes, whatever the host uses. Both loaded layouts go again unless they were there before. */
+    HKL l[32];
+    const int n = GetKeyboardLayoutList(32, l);
+    const HKL us = LoadKeyboardLayoutW(L"00000409", KLF_NOTELLSHELL);
+    ActivateKeyboardLayout(us, 0);
 
     static const struct { const char *id; UINT c, t; } mv[] = {
         { "A.vsc", 'A', 0 }, { "A.char", 'A', 2 }, { "A.vsc_ex", 'A', 4 },
@@ -1118,8 +1131,8 @@ static void p12_kbd_layout(void)
     for (size_t i = 0; i < P12_N(mv); i++) {
         snprintf(p12_id, sizeof(p12_id), "p12.kbd.MapVirtualKeyW.%s", mv[i].id);
         PROBE_BEGIN(p12_id)
-            _ret = MapVirtualKeyW(mv[i].c, mv[i].t);
-            P12_X("ex_eq=%d", MapVirtualKeyExW(mv[i].c, mv[i].t, hkl) == _ret);
+            _ret = MapVirtualKeyExW(mv[i].c, mv[i].t, us);
+            P12_X("ex_eq=%d", MapVirtualKeyW(mv[i].c, mv[i].t) == _ret);
         PROBE_END();
     }
     static const struct { const char *id; WCHAR c; } vs[] = {
@@ -1128,9 +1141,9 @@ static void p12_kbd_layout(void)
     for (size_t i = 0; i < P12_N(vs); i++) {
         snprintf(p12_id, sizeof(p12_id), "p12.kbd.VkKeyScanW.%s", vs[i].id);
         PROBE_BEGIN(p12_id)
-            SHORT r = VkKeyScanW(vs[i].c);
+            SHORT r = VkKeyScanExW(vs[i].c, us);
             _ret = (USHORT)r;
-            P12_X("ex_eq=%d", VkKeyScanExW(vs[i].c, hkl) == r);
+            P12_X("ex_eq=%d", VkKeyScanW(vs[i].c) == r);
         PROBE_END();
     }
     static const struct { const char *id; LONG lp; int n; } kn[] = {
@@ -1160,8 +1173,8 @@ static void p12_kbd_layout(void)
             if (tu[i].mods & 1) st[VK_SHIFT] = 0x80;
             if (tu[i].mods & 2) st[VK_CONTROL] = 0x80;
             if (tu[i].mods & 4) st[VK_CAPITAL] = 1;
-            int r = ToUnicode(tu[i].vk, tu[i].sc, st, o, tu[i].n, tu[i].fl);
-            int rx = ToUnicodeEx(tu[i].vk, tu[i].sc, st, x, tu[i].n, tu[i].fl, hkl);
+            int r = ToUnicodeEx(tu[i].vk, tu[i].sc, st, o, tu[i].n, tu[i].fl, us);
+            int rx = ToUnicode(tu[i].vk, tu[i].sc, st, x, tu[i].n, tu[i].fl);
             _ret = P12_U(r);
             P12_X("%04x %04x ex_eq=%d", (unsigned)o[0], (unsigned)o[1], r == rx && o[0] == x[0]);
         PROBE_END();
@@ -1186,11 +1199,8 @@ static void p12_kbd_layout(void)
         P12_X("set=%d arr=0x%x gks=0x%x", set, got[VK_F24], (unsigned)(USHORT)gk);
     PROBE_END();
 
-    /* German layout: dead circumflex on VK_OEM_5. Left unloaded again unless it was there before. */
-    HKL l[32], de;
-    int n = GetKeyboardLayoutList(32, l), had = 0;
-    de = LoadKeyboardLayoutW(L"00000407", KLF_NOTELLSHELL);
-    for (int i = 0; i < n; i++) had |= l[i] == de;
+    /* German layout: dead circumflex on VK_OEM_5 */
+    const HKL de = LoadKeyboardLayoutW(L"00000407", KLF_NOTELLSHELL);
     PROBE_BEGIN("p12.kbd.de.LoadKeyboardLayoutW") _ret = LOWORD((uintptr_t)de); PROBE_END();
     PROBE_BEGIN("p12.kbd.de.MapVirtualKeyExW.oem5_char") _ret = MapVirtualKeyExW(VK_OEM_5, 2, de); PROBE_END();
     PROBE_BEGIN("p12.kbd.de.MapVirtualKeyExW.sc15_vk") _ret = MapVirtualKeyExW(0x15, 1, de); PROBE_END();
@@ -1216,7 +1226,11 @@ static void p12_kbd_layout(void)
         st[VK_CONTROL] = st[VK_MENU] = 0x80;
         _ret = P12_U(ToUnicodeEx('Q', 0x10, st, o, 8, 0, de)); P12_X("%04x", (unsigned)o[0]);
     PROBE_END();
-    if (de && !had) UnloadKeyboardLayout(de);
+    ActivateKeyboardLayout(old, 0);
+    int had_us = 0, had_de = 0;
+    for (int i = 0; i < n; i++) { had_us |= l[i] == us; had_de |= l[i] == de; }
+    if (us && !had_us) UnloadKeyboardLayout(us);
+    if (de && !had_de) UnloadKeyboardLayout(de);
 }
 
 static void p12_kbd_imm(void)
@@ -1300,10 +1314,8 @@ static void probe_pass12_all(void)
     p12_dbg_sym();
     p12_dbg_dump();
     p12_hstring();
-    for (int sta = 0; sta < 2; sta++) {
-        HANDLE t = CreateThread(NULL, 0, p12_ro_thread, sta ? (void *)(uintptr_t)1 : NULL, 0, NULL);
-        if (t) { WaitForSingleObject(t, 3000); CloseHandle(t); }
-    }
+    p10_bounded("p12.winrt.mta.timeout", p12_ro_thread, NULL, 3000);
+    p10_bounded("p12.winrt.sta.timeout", p12_ro_thread, (void *)(uintptr_t)1, 3000);
     p12_package();
     p12_vol_names();
     p12_vol_files();

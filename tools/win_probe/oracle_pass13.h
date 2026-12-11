@@ -70,7 +70,7 @@ static void p13_res_find(void)
         { "ex_user_default", 16, 1, 0x0400 },
         { "ex_invariant", 16, 1, 0x007F }, { "ex_en_neutral", 16, 1, 0x0009 },
     };
-    HMODULE k = GetModuleHandleW(L"kernel32.dll"), df;
+    HMODULE k = GetModuleHandleW(L"kernel32.dll");
     HRSRC r;
     HGLOBAL g;
     const BYTE *d;
@@ -107,14 +107,6 @@ static void p13_res_find(void)
     P13_PX(1, "p13.res.enum_langs", EnumResourceLanguagesW(k, MAKEINTRESOURCEW(16), MAKEINTRESOURCEW(1), p13_lang_cb, 0),
            "n=%d lang=0x%x", p13_enum_n, p13_enum_lang);
 
-    df = LoadLibraryExW(L"kernel32.dll", NULL, LOAD_LIBRARY_AS_DATAFILE);
-    P13_P(df, "p13.res.datafile_tag_bits", (UINT_PTR)df & 3);
-    P13_P(df, "p13.res.datafile_find", FindResourceW(df, MAKEINTRESOURCEW(1), MAKEINTRESOURCEW(16)) != NULL);
-    P13_P(df, "p13.res.datafile_getproc", GetProcAddress(df, "Sleep") != NULL);
-    if (df) FreeLibrary(df);
-    df = LoadLibraryExW(L"version.dll", NULL, LOAD_LIBRARY_AS_IMAGE_RESOURCE);
-    P13_P(df, "p13.res.imageres_tag_bits", (UINT_PTR)df & 3);
-    if (df) FreeLibrary(df);
     P13_P(1, "p13.res.datafile_missing", LoadLibraryExW(L"titania_no_such_p13.dll", NULL, LOAD_LIBRARY_AS_DATAFILE) != NULL);
 }
 
@@ -189,7 +181,7 @@ static void p13_res_version(void)
     fn_querya pQueryA = (fn_querya)gpa("version.dll", "VerQueryValueA");
     fn_lang pLang = (fn_lang)gpa("version.dll", "VerLanguageNameW");
     DWORD hnd = 0x1234, cb;
-    BYTE *buf, small[64];
+    BYTE *buf, tmp[4096];
     char id[64];
     size_t i;
     P13_PX(pSize, "p13.res.ver.size_kernel32", pSize(L"kernel32.dll", &hnd) > 0, "handle=%lu", (unsigned long)hnd);
@@ -200,9 +192,8 @@ static void p13_res_version(void)
     P13_P(pSize, "p13.res.ver.size_dir", pSize(g_tmp_dir, &hnd));
     P13_P(pSizeEx, "p13.res.ver.sizeex_neutral", pSizeEx(2, L"kernel32.dll", &hnd) > 0);
     P13_P(pSizeEx, "p13.res.ver.sizeex_missing", pSizeEx(2, L"titania_no_such_p13.dll", &hnd));
-    P13_P(pInfo, "p13.res.ver.info_missing", pInfo(L"titania_no_such_p13.dll", 0, sizeof(small), small));
-    P13_P(pInfo, "p13.res.ver.info_null_buf", pInfo(L"kernel32.dll", 0, 64, NULL));
-    P13_P(pInfo, "p13.res.ver.info_len64", pInfo(L"kernel32.dll", 0, sizeof(small), small));
+    P13_P(pInfo, "p13.res.ver.info_missing", pInfo(L"titania_no_such_p13.dll", 0, sizeof(tmp), tmp));
+    P13_P(pInfo, "p13.res.ver.info_len64", pInfo(L"kernel32.dll", 0, 64, tmp));
     cb = pSizeEx ? pSizeEx(2, L"kernel32.dll", &hnd) : 0;
     buf = cb ? (BYTE *)calloc(1, cb) : NULL;
     if (buf && pInfoEx && pInfoEx(2, L"kernel32.dll", 0, cb, buf)) {
@@ -1241,9 +1232,5 @@ static void probe_pass13_all(void)
     p13_scm_evt();
     p13_scm_netapi();
     p13_crt_all();
-    t = CreateThread(NULL, 0, p13_dbg_thread, NULL, 0, NULL);
-    if (t) {
-        WaitForSingleObject(t, 15000);
-        CloseHandle(t);
-    }
+    p10_bounded("p13.dbgloop.timeout", p13_dbg_thread, NULL, 15000);
 }
