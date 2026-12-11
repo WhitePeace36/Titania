@@ -748,11 +748,16 @@ int insert_item(listview *v, const LVITEMW_ *li, bool ansi)
     if (!li || li->iSubItem || owner_data(v)) return -1;
     lv_item it;
     if (v->ex & LVS_EX_CHECKBOXES) it.state = 0x1000;   /* unchecked */
-    UINT st = 0, sm = 0;
+    UINT st = 0;
+    bool has_state = false;
     LVITEMW_ copy = copy_base_lvitem(li);
-    if (copy.mask & LVIF_STATE) { st = copy.state; sm = copy.stateMask; copy.mask &= ~LVIF_STATE; }
+    if (copy.mask & LVIF_STATE) { st = copy.state; has_state = true; copy.mask &= ~LVIF_STATE; }
     apply_item(v, it, &copy, ansi);
-    if (sm & LVIS_STATEIMAGEMASK) it.state = (it.state & ~LVIS_STATEIMAGEMASK) | (st & LVIS_STATEIMAGEMASK);
+    if (has_state) {
+        UINT non_sel = st & ~(UINT)(LVIS_FOCUSED | LVIS_SELECTED);
+        if (non_sel & LVIS_STATEIMAGEMASK) it.state = (it.state & ~LVIS_STATEIMAGEMASK) | non_sel;
+        else it.state |= non_sel;
+    }
     int n = (int)v->items.size(), at = li->iItem < 0 ? n : li->iItem > n ? n : li->iItem;
     DWORD s = lv_style(v);
     if ((s & (LVS_SORTASCENDING | LVS_SORTDESCENDING)) && !it.cb) {   /* sorted lists place by text */
@@ -770,13 +775,13 @@ int insert_item(listview *v, const LVITEMW_ *li, bool ansi)
         }
     }
     shift_index(v->focus, at, 1); shift_index(v->mark, at, 1); shift_index(v->hot, at, 1);
+    if (has_state && (st & (LVIS_SELECTED | LVIS_FOCUSED))) {
+        set_state(v, at, st, st & (LVIS_SELECTED | LVIS_FOCUSED));
+        if (v->dead) return at;
+    }
     NMLISTVIEW_ nm = {}; nm.iItem = at; nm.lParam = it.lparam;
     lv_notify(v, &nm.hdr, LVN_INSERTITEM);
     if (v->dead) return at;
-    if (sm & (LVIS_SELECTED | LVIS_FOCUSED | LVIS_CUT | LVIS_DROPHILITED | LVIS_OVERLAYMASK)) {
-        set_state(v, at, st, sm & ~(UINT)LVIS_STATEIMAGEMASK);
-        if (v->dead) return at;
-    }
     update_scroll(v);
     redraw(v);
     return at;
@@ -1055,13 +1060,15 @@ void paint_item(listview *v, HDC dc, int i, bool cd_items)
     HANDLE selbrush = sysbrush(v->focused ? COLOR_HIGHLIGHT : COLOR_BTNFACE);
     COLORREF selfg = syscolor(v->focused ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOWTEXT);
     int ncols = view(v) == LV_REPORT ? (v->cols.empty() ? 1 : (int)v->cols.size()) : 1;
+    bool sub_cd = cd_items && view(v) == LV_REPORT && !(lv_style(v) & 0x0400 /* LVS_OWNERDRAWFIXED */) && (r & 0x20 /* CDRF_NOTIFYSUBITEMDRAW */);
     for (int sub = 0; sub < ncols; sub++) {
         if (v->dead || !valid(v, i) || (sub > 0 && (size_t)sub >= v->cols.size())) return;
         COLORREF sfg = fg, sbk = bk;
-        if (sub > 0 && cd_items && (r & 0x20 /* CDRF_NOTIFYSUBITEMDRAW */)) {
+        LRESULT rs = 0;
+        if (sub_cd) {
             cd.nmcd.dwDrawStage = 0x30001 /* CDDS_SUBITEM | CDDS_ITEMPREPAINT */; cd.iSubItem = sub; cd.nmcd.rc = sub_rect(v, i, sub, 0);
-            LRESULT rs = lv_notify(v, &cd.nmcd.hdr, NM_CUSTOMDRAW);
-            if (v->dead || !valid(v, i) || (size_t)sub >= v->cols.size()) return;
+            rs = lv_notify(v, &cd.nmcd.hdr, NM_CUSTOMDRAW);
+            if (v->dead || !valid(v, i) || (sub > 0 && (size_t)sub >= v->cols.size())) return;
             if (rs & 4) continue;
             if (cd.clrText != CLR_DEFAULT_) sfg = cd.clrText;
             if (cd.clrTextBk != CLR_DEFAULT_) sbk = cd.clrTextBk;
@@ -1109,6 +1116,11 @@ void paint_item(listview *v, HDC dc, int i, bool cd_items)
         }
         g.text(t, tr, al);
         g.mode(om);
+        if (sub_cd && (rs & 0x10 /* CDRF_NOTIFYPOSTPAINT */)) {
+            cd.nmcd.dwDrawStage = 0x30002 /* CDDS_SUBITEM | CDDS_ITEMPOSTPAINT */; cd.iSubItem = sub; cd.nmcd.rc = sub_rect(v, i, sub, 0);
+            lv_notify(v, &cd.nmcd.hdr, NM_CUSTOMDRAW);
+            if (v->dead || !valid(v, i)) return;
+        }
     }
     if ((st & LVIS_FOCUSED) && v->focused) {
         RECT fr = full ? RECT{ part(v, i, 3).left, bounds(v, i).top, bounds(v, i).right, bounds(v, i).bottom } : part(v, i, view(v) == LV_ICON ? 2 : 3);
@@ -1131,10 +1143,11 @@ void paint(listview *v, HDC dc)
     c.top += header_height(v);   /* the header paints itself */
     if (v->bk != CLR_NONE_) g.fill_color(c, real(v->bk, COLOR_WINDOW));
     HANDLE of = g.select(v->font ? v->font : default_font());
+    int old_bk_mode = g.mode(1 /* TRANSPARENT */);
     NMLVCUSTOMDRAW_ cd = {};
     cd.nmcd.dwDrawStage = 1 /* CDDS_PREPAINT */; cd.nmcd.hdc = dc; cd.nmcd.rc = c;
     LRESULT r = lv_notify(v, &cd.nmcd.hdr, NM_CUSTOMDRAW);
-    if (v->dead) { g.select(of); return; }
+    if (v->dead) { g.mode(old_bk_mode); g.select(of); return; }
     if (!(r & 4 /* CDRF_SKIPDEFAULT */)) {
         int n = count(v), first = 0, last = n;
         if (view(v) == LV_REPORT) { first = v->top; last = v->top + per_page(v) + 1; }
@@ -1159,6 +1172,7 @@ void paint(listview *v, HDC dc)
         if (mark_rect(v, &mr)) g.fill_color(mr, v->mark_color);
         if (r & 0x10 /* CDRF_NOTIFYPOSTPAINT */) { cd.nmcd.dwDrawStage = 2 /* CDDS_POSTPAINT */; lv_notify(v, &cd.nmcd.hdr, NM_CUSTOMDRAW); }
     }
+    g.mode(old_bk_mode);
     g.select(of);
 }
 

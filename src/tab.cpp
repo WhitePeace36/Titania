@@ -59,7 +59,7 @@ struct tabctl {
     int sel = -1, focus = -1, hot = -1, leftmost = 0, rows = 0;
     UINT extra = sizeof(LPARAM);
     int tab_h = 0, tab_w = 0, min_w = -1;
-    bool height_set = false, scrolling = false, unicode = true, focused = false, redraw = true;
+    bool width_set = false, height_set = false, scrolling = false, unicode = true, focused = false, redraw = true;
     int hpad = DEFAULT_PADDING_X, vpad = 3;
     HANDLE il = nullptr, font = nullptr;
     DWORD ex = 0;
@@ -103,27 +103,39 @@ void set_bounds(tabctl *t)
     gdi g(d.dc);
     HANDLE of = d.dc ? g.select(t->font ? t->font : default_font()) : nullptr;
     UI("gdi32", GetTextMetricsW, BOOL (WINAPI *)(HDC, TEXTMETRICW_ *));
+    UI("gdi32", GetDeviceCaps, int (WINAPI *)(HDC, int));
     TEXTMETRICW_ tm = {};
     if (d.dc) GetTextMetricsW_(d.dc, &tm);
     if (tm.tmHeight <= 0) { tm.tmHeight = 16; tm.tmAveCharWidth = 7; }
-    int min_default = tm.tmAveCharWidth * MIN_CHAR_LENGTH + t->hpad * 2;
+    int dpi = (d.dc && GetDeviceCaps_) ? GetDeviceCaps_(d.dc, 88 /* LOGPIXELSX */) : 96;
+    if (dpi <= 0) dpi = 96;
+    if (!t->width_set) t->tab_w = dpi;
+    int min_default = tm.tmAveCharWidth * MIN_CHAR_LENGTH + DEFAULT_PADDING_X * 2;
     SIZE icon = il_size(t->il);
     if (!t->height_set) {
         int ih = tm.tmHeight > icon.cy ? tm.tmHeight + 2 : icon.cy;
         t->tab_h = ih + ((st & TCS_BUTTONS) ? 2 : 1) * t->vpad;
     }
-    int icon_w = 0;
-    if (t->il) icon_w = icon.cx + ((st & TCS_FIXEDWIDTH) ? 4 : t->hpad);
+    int icon_w_fixed = t->il ? icon.cx + 4 : 0;
     int x = 0, rows = t->items.empty() ? 0 : 1;
     bool wraps = st & (TCS_MULTILINE | TCS_VERTICAL);
     for (item &it : t->items) {
         int w;
-        if (st & TCS_FIXEDWIDTH) w = std::max(t->tab_w ? t->tab_w : min_default, icon_w);
-        else if (!it.has_text) w = t->min_w < 0 ? min_default : t->min_w;
-        else {
+        if (st & TCS_FIXEDWIDTH) {
+            w = std::max(t->width_set ? t->tab_w : dpi, icon_w_fixed);
+        } else if (!it.has_text) {
+            if (t->min_w < 0) w = min_default - (DEFAULT_PADDING_X - t->hpad) * 2;
+            else {
+                w = t->min_w;
+                if (t->il && t->hpad > 1 && t->min_w > 0 && t->min_w < min_default)
+                    w += 3 /* EXTRA_ICON_PADDING */ * (t->hpad - 1);
+            }
+        } else {
             SIZE s = d.dc ? g.extent(it.text.c_str(), (int)it.text.size()) : SIZE{ (LONG)it.text.size() * 7, 0 };
-            w = s.cx + icon_w + 2 * t->hpad;
-            w = std::max(w, t->min_w < 0 ? min_default : t->min_w);
+            int pad_mult = t->il ? 3 : 2;
+            int min_eff = t->min_w < 0 ? (min_default - (DEFAULT_PADDING_X - t->hpad) * pad_mult) : t->min_w;
+            w = (int)s.cx + (t->il ? (int)icon.cx : 0) + pad_mult * t->hpad;
+            w = std::max(w, min_eff);
         }
         it.rect.left = x; it.rect.right = x + w;
         if (wraps && it.rect.right > c.right - CONTROL_BORDER_SIZEX - DISPLAY_AREA_PADDINGX && x > 0) { it.rect.left = 0; it.rect.right = w; rows++; }
@@ -507,11 +519,19 @@ LRESULT WINAPI tab_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return 0;
     }
     case 0x1329: {   /* TCM_SETITEMSIZE: the old size */
+        if (!t->width_set) {
+            window_dc d(h, false);
+            UI("gdi32", GetDeviceCaps, int (WINAPI *)(HDC, int));
+            int dpi = (d.dc && GetDeviceCaps_) ? GetDeviceCaps_(d.dc, 88 /* LOGPIXELSX */) : 96;
+            t->tab_w = dpi > 0 ? dpi : 96;
+        }
         LRESULT o = (DWORD)UI_MAKELONG(t->tab_w, t->tab_h);
-        int w = (short)UI_LOWORD(lp), hh = (short)UI_HIWORD(lp);
-        if ((tc_style(t) & (TCS_FIXEDWIDTH | TCS_OWNERDRAWFIXED)) && w) t->tab_w = w;
+        int w = std::max<int>(0, (short)UI_LOWORD(lp));
+        int hh = std::max<int>(0, (short)UI_HIWORD(lp));
+        bool changed = !t->width_set || !t->height_set || w != t->tab_w || hh != t->tab_h;
+        t->tab_w = w; t->width_set = true;
         if (hh) { t->tab_h = hh; t->height_set = true; }
-        set_bounds(t); redraw(t);
+        if (changed) { set_bounds(t); redraw(t); }
         return o;
     }
     case 0x132A: {   /* TCM_REMOVEIMAGE */
@@ -523,7 +543,7 @@ LRESULT WINAPI tab_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         redraw(t);
         return 0;
     }
-    case 0x132B: t->hpad = (short)UI_LOWORD(lp); t->vpad = (short)UI_HIWORD(lp); set_bounds(t); redraw(t); return 0;   /* TCM_SETPADDING */
+    case 0x132B: t->hpad = (short)UI_LOWORD(lp); t->vpad = (short)UI_HIWORD(lp); return 0;   /* TCM_SETPADDING */
     case 0x132C: return t->rows;   /* TCM_GETROWCOUNT */
     case 0x132D: return (LRESULT)t->tips;   /* TCM_GETTOOLTIPS */
     case 0x132E: t->tips = (HWND)wp; return 0;   /* TCM_SETTOOLTIPS */

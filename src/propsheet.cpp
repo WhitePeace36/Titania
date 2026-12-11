@@ -650,8 +650,9 @@ INT_PTR WINAPI sheet_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     }
     if (!s || m < 0x0400 + 101 || m > 0x0400 + 140) return FALSE;
     switch (m) {
-    case 0x0400 + 101: {   /* PSM_SETCURSEL: index, or the page handle */
-        int i = lp ? page_index(s, page_of((void *)lp)) : (int)wp;
+    case 0x0400 + 101: {   /* PSM_SETCURSEL: page handle if valid, else index */
+        int i = lp ? page_index(s, page_of((void *)lp)) : -1;
+        if (i < 0) i = (int)wp;
         return result(set_cur_sel(s, i, true));
     }
     case 0x0400 + 114: {   /* PSM_SETCURSELID */

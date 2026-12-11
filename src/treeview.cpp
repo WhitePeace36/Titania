@@ -373,7 +373,10 @@ void delete_node(treeview *t, node *n)
     }
     if (!item_of(t, n)) return;
     NMTREEVIEW_ nm = {};
-    nm.action = 0; fill_tvitem(&nm.itemOld, n);
+    nm.action = 0;
+    nm.itemOld.mask = TVIF_HANDLE | TVIF_PARAM;
+    nm.itemOld.hItem = n;
+    nm.itemOld.lParam = n->lparam;
     tv_notify(t, &nm.hdr, (int)code(t, TVN_DELETEITEM));
     if (!item_of(t, n)) return;
     if (t->sel == n) {   /* the selection moves to a neighbour, else to the parent */
@@ -612,17 +615,20 @@ void paint(treeview *t, HDC dc)
         bool top_level = n->parent == &t->root;
         bool sel = (n->state & TVIS_SELECTED) && (t->focused || (st & TVS_SHOWSELALWAYS));
         bool hl = sel || (n->state & TVIS_DROPHILITED);
-        COLORREF fg = t->fg == CLR_DEFAULT_ ? syscolor(COLOR_WINDOWTEXT) : t->fg, tbk = CLR_NONE_;
+        COLORREF def_fg = hl && (t->focused || (n->state & TVIS_DROPHILITED)) ? syscolor(COLOR_HIGHLIGHTTEXT) : (t->fg == CLR_DEFAULT_ ? syscolor(COLOR_WINDOWTEXT) : t->fg);
+        COLORREF def_bk = hl ? syscolor(t->focused || (n->state & TVIS_DROPHILITED) ? COLOR_HIGHLIGHT : COLOR_BTNFACE) : bk;
+        COLORREF fg = def_fg, tbk = CLR_NONE_;
         LRESULT ri = 0;
         if (r & 0x20 /* CDRF_NOTIFYITEMDRAW */) {
             cd.nmcd.dwDrawStage = 0x10001; cd.nmcd.rc = { c.left, y, c.right, y + h }; cd.nmcd.dwItemSpec = (DWORD_PTR)n; cd.nmcd.lItemlParam = n->lparam;
             cd.nmcd.uItemState = (sel ? 1 : 0) | ((n == t->sel && t->focused) ? 0x10 : 0); cd.iLevel = level_of(n);
-            cd.clrText = CLR_DEFAULT_; cd.clrTextBk = CLR_DEFAULT_;
+            cd.clrText = def_fg; cd.clrTextBk = def_bk;
+            g.fg(def_fg); g.bg(def_bk);
             ri = tv_notify(t, &cd.nmcd.hdr, NM_CUSTOMDRAW);
             if (t->dead) break;
-            if (!item_of(t, n) || (ri & 4)) continue;
+            if (!item_of(t, n) || (ri & 4)) { g.select(base); g.fg(def_fg); g.bg(def_bk); continue; }
             if (cd.clrText != CLR_DEFAULT_) fg = cd.clrText;
-            if (cd.clrTextBk != CLR_DEFAULT_) tbk = cd.clrTextBk;
+            if (cd.clrTextBk != CLR_DEFAULT_ && cd.clrTextBk != def_bk) tbk = cd.clrTextBk;
             if (!(cd.nmcd.uItemState & 1)) hl = sel = (n->state & TVIS_DROPHILITED) != 0;
         }
         if (st & TVS_HASLINES) {   /* the lines: to the parent, to the next sibling, from the ancestors */
@@ -682,7 +688,13 @@ void paint(treeview *t, HDC dc)
         g.mode(om);
         if (ob) g.select(ob);
         if (n == t->sel && t->focused) g.focus(tr);
-        if (ri & 0x10 /* CDRF_NOTIFYPOSTPAINT */) { cd.nmcd.dwDrawStage = 0x10002; tv_notify(t, &cd.nmcd.hdr, NM_CUSTOMDRAW); if (t->dead) break; }
+        if (ri & 0x10 /* CDRF_NOTIFYPOSTPAINT */) {
+            g.select(base); g.fg(def_fg); g.bg(def_bk);
+            cd.nmcd.dwDrawStage = 0x10002; tv_notify(t, &cd.nmcd.hdr, NM_CUSTOMDRAW);
+            if (t->dead) break;
+        } else if (ri & 2 /* CDRF_NEWFONT */) {
+            g.select(base);
+        }
     }
     if (bold_font) { UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE)); DeleteObject_(bold_font); }
     if (!t->dead && t->mark && t->live.count(t->mark)) {   /* the insert mark: a bar above or below the item's label */

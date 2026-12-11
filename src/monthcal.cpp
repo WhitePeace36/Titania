@@ -207,8 +207,25 @@ void update_grid(monthcal *m)
 
 int visible_months(const monthcal *m) { return std::max(1, m->cols * m->rows); }
 
+int locale_first_dow()
+{
+    typedef int (WINAPI *gli_t)(DWORD, DWORD, char *, int);
+    static void *s_gli;
+    auto pGli = (gli_t)tt_cached_builtin(&s_gli, "kernel32", "GetLocaleInfoA");
+    char b[16] = {};
+    if (pGli && pGli(0x0400 /* LOCALE_USER_DEFAULT */, 0x100C /* LOCALE_IFIRSTDAYOFWEEK */, b, sizeof b) > 0) {
+        int v = atoi(b);
+        if (v >= 0 && v <= 6) return v;
+    }
+    return 6;
+}
+
 /* Convert Windows first_dow (0=Mon..6=Sun) to Sunday-based (0=Sun..6=Sat) */
-int first_dow_sun(const monthcal *m) { return (m->first_dow + 1) % 7; }
+int first_dow_sun(const monthcal *m)
+{
+    int fd = (m->first_dow >= 0 && m->first_dow <= 6) ? m->first_dow : 6;
+    return (fd + 1) % 7;
+}
 
 /* First date shown in a calendar cell grid (row 0, col 0) for (year, month) */
 int64_t month_grid_start(const monthcal *m, int y, int mo)
@@ -222,7 +239,11 @@ void send_sel_notify(monthcal *m, UINT code)
 {
     NMSELCHANGE_ nm = {};
     nm.stSelStart = m->sel_start;
-    nm.stSelEnd = (mc_style(m) & MCS_MULTISELECT) ? m->sel_end : m->sel_start;
+    nm.stSelStart.wDayOfWeek = 0;
+    if (mc_style(m) & MCS_MULTISELECT) {
+        nm.stSelEnd = m->sel_end;
+        nm.stSelEnd.wDayOfWeek = 0;
+    }
     notify(m->hwnd, &nm.nmhdr, code);
 }
 
@@ -400,6 +421,7 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         m->view_year = m->today.wYear;
         m->view_month = m->today.wMonth;
         m->max_sel = (mc_style(m) & MCS_MULTISELECT) ? 7 : 1;
+        m->first_dow = locale_first_dow();
         init_colors(m);
         update_grid(m);
         return 0;
@@ -600,14 +622,15 @@ LRESULT WINAPI monthcal_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return res;
     }
     case 0x100F: {   /* MCM_SETFIRSTDAYOFWEEK */
-        LRESULT old = (LRESULT)UI_MAKELONG(m->first_dow, m->first_dow_custom ? 1 : 0);
+        LRESULT old = (LRESULT)UI_MAKELONG((WORD)m->first_dow, m->first_dow_custom ? 1 : 0);
         int d = (int)lp;
-        if (d < 0) { m->first_dow = 6; m->first_dow_custom = false; }
-        else { m->first_dow = d % 7; m->first_dow_custom = true; }
+        if (d == -1) { m->first_dow = locale_first_dow(); m->first_dow_custom = false; }
+        else if (d >= 7) { m->first_dow = 6; m->first_dow_custom = true; }
+        else { m->first_dow = d; m->first_dow_custom = true; }
         invalidate(h);
         return old;
     }
-    case 0x1010: return (LRESULT)UI_MAKELONG(m->first_dow, m->first_dow_custom ? 1 : 0);   /* MCM_GETFIRSTDAYOFWEEK */
+    case 0x1010: return (LRESULT)UI_MAKELONG((WORD)m->first_dow, m->first_dow_custom ? 1 : 0);   /* MCM_GETFIRSTDAYOFWEEK */
     case 0x1011: {   /* MCM_GETRANGE */
         if (lp) {
             if (!tt_mem_writable((void *)lp, 2 * sizeof(SYSTEMTIME))) return 0;

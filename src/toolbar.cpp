@@ -454,10 +454,10 @@ int checked_in_group(toolbar *t, int i)
 {
     int n = (int)t->buttons.size();
     if (i < 0 || i >= n) return -1;
-    for (int k = i; k >= 0 && !is_sep(t->buttons[(size_t)k]) && (t->buttons[(size_t)k].style & BTNS_GROUP); k--)
-        if (t->buttons[(size_t)k].state & TBSTATE_CHECKED) return k;
-    for (int k = i + 1; k < n && !is_sep(t->buttons[(size_t)k]) && (t->buttons[(size_t)k].style & BTNS_GROUP); k++)
-        if (t->buttons[(size_t)k].state & TBSTATE_CHECKED) return k;
+    for (int k = i; k >= 0 && (t->buttons[(size_t)k].style & BTNS_GROUP); k--)
+        if (!is_sep(t->buttons[(size_t)k]) && (t->buttons[(size_t)k].state & TBSTATE_CHECKED)) return k;
+    for (int k = i + 1; k < n && (t->buttons[(size_t)k].style & BTNS_GROUP); k++)
+        if (!is_sep(t->buttons[(size_t)k]) && (t->buttons[(size_t)k].state & TBSTATE_CHECKED)) return k;
     return -1;
 }
 int hit_test(toolbar *t, POINT p, bool *is_button)
@@ -565,7 +565,7 @@ int add_strings(toolbar *t, HINSTANCE inst, LPARAM lp, bool ansi)
 
 LRESULT get_button_info(toolbar *t, WPARAM id, TBBUTTONINFO_ *bi, bool ansi)
 {
-    if (!bi || bi->cbSize < sizeof(TBBUTTONINFO_)) return -1;
+    if (!bi || bi->cbSize != sizeof(TBBUTTONINFO_)) return -1;
     int i = index_of(t, (int)id, bi->dwMask & TBIF_BYINDEX);
     if (i < 0) return -1;
     button &b = t->buttons[(size_t)i];
@@ -583,7 +583,7 @@ LRESULT get_button_info(toolbar *t, WPARAM id, TBBUTTONINFO_ *bi, bool ansi)
 }
 LRESULT set_button_info(toolbar *t, WPARAM id, const TBBUTTONINFO_ *bi, bool ansi)
 {
-    if (!bi || bi->cbSize < sizeof(TBBUTTONINFO_)) return FALSE;
+    if (!bi || bi->cbSize != sizeof(TBBUTTONINFO_)) return FALSE;
     int i = index_of(t, (int)id, bi->dwMask & TBIF_BYINDEX);
     if (i < 0) return FALSE;
     button &b = t->buttons[(size_t)i];
@@ -802,7 +802,7 @@ LRESULT WINAPI toolbar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0014: return 1;
     case 0x000F: case 0x0318: paint_with(h, wp, [&](HDC dc) { paint(t, dc); }); return 0;
     case 0x0005: autosize(t); return 0;   /* WM_SIZE: keeps its place along the parent */
-    case 0x0030: t->font = (HANDLE)wp; refresh(t); return 0;
+    case 0x0030: t->font = (HANDLE)wp; refresh(t); return TRUE;
     case 0x0031: return (LRESULT)t->font;
     case 0x007D: if (wp == (WPARAM)-16) refresh(t); return 0;   /* WM_STYLECHANGED */
     case 0x0055: if (lp == 4 /* NF_REQUERY */) t->unicode = parent_unicode(h); return t->unicode ? 2 : 1;   /* WM_NOTIFYFORMAT */

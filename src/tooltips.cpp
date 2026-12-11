@@ -337,10 +337,11 @@ bool query_unicode(HWND h)
 
 LRESULT add_tool(tooltip *t, const TTTOOLINFO_ *ti, bool ansi)
 {
-    if (!ti || ti->cbSize < TTTOOLINFO_V1_SIZE) return FALSE;
+    if (!ti || !tt_mem_readable(ti, TTTOOLINFO_V1_SIZE)) return FALSE;
+    if (!ansi && ti->cbSize > sizeof(TTTOOLINFO_)) return FALSE;
     tool x;
     x.flags = ti->uFlags; x.hwnd = ti->hwnd; x.id = ti->uId; x.rect = ti->rect; x.hinst = ti->hinst;
-    if (ti->cbSize >= TTTOOLINFO_V2_SIZE) x.lparam = ti->lParam;
+    if (ti->cbSize >= TTTOOLINFO_V2_SIZE && tt_mem_readable(ti, TTTOOLINFO_V2_SIZE)) x.lparam = ti->lParam;
     set_text(x, ti->lpszText, ansi);
     x.unicode_notify = query_unicode(x.hwnd);
     t->tools.push_back(x);
@@ -435,7 +436,7 @@ LRESULT WINAPI tooltip_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0400 + 50: return add_tool(t, (const TTTOOLINFO_ *)lp, ansi);   /* TTM_ADDTOOLA/W */
     case 0x0400 + 5: case 0x0400 + 51: {   /* TTM_DELTOOLA/W */
         const TTTOOLINFO_ *ti = (const TTTOOLINFO_ *)lp;
-        if (!ti || ti->cbSize < TTTOOLINFO_V1_SIZE) return 0;
+        if (!ti || !tt_mem_readable(ti, TTTOOLINFO_V1_SIZE)) return 0;
         del_tool(t, find_info(t, ti));
         return 0;
     }
