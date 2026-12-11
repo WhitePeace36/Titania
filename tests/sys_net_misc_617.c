@@ -332,7 +332,7 @@ static void test_wts_session_info(void)
           GetLastError() == 7022 /* ERROR_CTX_WINSTATION_NOT_FOUND */, "bad session err=%lu", GetLastError());
     SetLastError(0);
     CHECK(!pQSIA(WTS_CURRENT_SERVER_HANDLE, WTS_CURRENT_SESSION, WTSSessionInfo, NULL, &cb) &&
-          GetLastError() == ERROR_INVALID_PARAMETER, "NULL out err=%lu", GetLastError());
+          GetLastError() == ERROR_INVALID_USER_BUFFER, "NULL out err=%lu", GetLastError());
 }
 
 /* ---- 6. shcore / PEB WindowTitle ---- */

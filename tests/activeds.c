@@ -168,12 +168,12 @@ int main(void)
     CHECK(ADsBuildEnumerator((IADsContainer *)&the_container, &en) == E_ACCESSDENIED && en == NULL);   /* the container's error */
     CHECK(cont_refs == 0);
 
-    /* ADsOpenObject / ADsGetObject: no directory service provider is registered */
+    /* ADsOpenObject / ADsGetObject: unregistered provider vs built-in LDAPNamespace & syntax errors */
     void *obj = (void *)1;
-    CHECK(ADsGetObject(L"LDAP://CN=Users,DC=example,DC=com", &IID_IADs, &obj) == E_ADS_BAD_PATHNAME && obj == NULL);
+    CHECK(ADsGetObject(L"TTUNREG://CN=Users,DC=example,DC=com", &IID_IADs, &obj) == E_ADS_BAD_PATHNAME && obj == NULL);
     obj = (void *)1;
     CHECK(ADsOpenObject(L"WinNT://localhost", L"user", L"pw", ADS_SECURE_AUTHENTICATION, &IID_IADs, &obj) == E_ADS_BAD_PATHNAME && obj == NULL);
-    CHECK(ADsOpenObject(L"no colon", NULL, NULL, 0, &IID_IADs, &obj) == E_ADS_BAD_PATHNAME);
+    CHECK(ADsOpenObject(L"no colon", NULL, NULL, 0, &IID_IADs, &obj) == MK_E_SYNTAX);
     CHECK(ADsOpenObject(L":nothing", NULL, NULL, 0, &IID_IADs, &obj) == E_ADS_BAD_PATHNAME);
     CHECK(ADsOpenObject(NULL, NULL, NULL, 0, &IID_IADs, &obj) == E_INVALIDARG);
     CHECK(ADsOpenObject(L"LDAP://x", NULL, NULL, 0, NULL, &obj) == E_INVALIDARG);
