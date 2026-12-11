@@ -2367,9 +2367,9 @@ public:
     }
     HRESULT WINAPI GetChildrenAsNativeArray(IUIAutomationCondition_ ***arr, int *cnt) override
     {
+        if (arr && tt_mem_writable(arr, sizeof *arr)) *arr = nullptr;
         if (!arr || !cnt || !tt_mem_writable(arr, sizeof *arr) || !tt_mem_writable(cnt, sizeof *cnt))
             return E_POINTER;
-        *arr = nullptr;
         *cnt = 0;
         size_t n = children_.size();
         if (n == 0) return S_OK;
@@ -2507,7 +2507,12 @@ public:
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         return qi(iid, out, { &IID_IUIAutomationCacheRequest_ });
     }
-    HRESULT WINAPI AddProperty(int pid) override { props.push_back(pid); return S_OK; }
+    HRESULT WINAPI AddProperty(int pid) override
+    {
+        if (pid < 30000 || pid > 30200) return E_INVALIDARG;
+        props.push_back(pid);
+        return S_OK;
+    }
     HRESULT WINAPI AddPattern(int pid) override { patterns.push_back(pid); return S_OK; }
     HRESULT WINAPI Clone(IUIAutomationCacheRequest_ **out) override
     {
@@ -2524,7 +2529,12 @@ public:
         return S_OK;
     }
     HRESULT WINAPI get_TreeScope(int *s) override { if (!s || !tt_mem_writable(s, sizeof *s)) return E_POINTER; *s = scope; return S_OK; }
-    HRESULT WINAPI put_TreeScope(int s) override { scope = s; return S_OK; }
+    HRESULT WINAPI put_TreeScope(int s) override
+    {
+        if (s == 0 || (s & ~7) != 0) return E_INVALIDARG;
+        scope = s;
+        return S_OK;
+    }
     HRESULT WINAPI get_TreeFilter(IUIAutomationCondition_ **f) override
     {
         if (!f || !tt_mem_writable(f, sizeof *f)) return E_POINTER;
@@ -2534,14 +2544,20 @@ public:
     }
     HRESULT WINAPI put_TreeFilter(IUIAutomationCondition_ *f) override
     {
-        if (!f) return E_INVALIDARG;
-        f->AddRef();
+        if (!f) return E_POINTER;
+        IUIAutomationCondition_ *ci = nullptr;
+        if (f->QueryInterface(IID_IUIAutomationCondition_, (void **)&ci) != S_OK || !ci) return E_FAIL;
         if (filter) filter->Release();
-        filter = f;
+        filter = ci;
         return S_OK;
     }
     HRESULT WINAPI get_AutomationElementMode(int *m) override { if (!m || !tt_mem_writable(m, sizeof *m)) return E_POINTER; *m = mode; return S_OK; }
-    HRESULT WINAPI put_AutomationElementMode(int m) override { mode = m; return S_OK; }
+    HRESULT WINAPI put_AutomationElementMode(int m) override
+    {
+        if (m < 0 || m > 1) return E_INVALIDARG;
+        mode = m;
+        return S_OK;
+    }
 };
 
 class ComElementArray final : public tt::Com<ComElementArray, IUIAutomationElementArray_> {
@@ -3125,20 +3141,44 @@ public:
     HRESULT WINAPI get_RawViewCondition(IUIAutomationCondition_ **c) override { return CreateTrueCondition(c); }
     HRESULT WINAPI get_ControlViewCondition(IUIAutomationCondition_ **c) override
     {
-        VARIANT v = {}; v.vt = VT_BOOL; v.boolVal = VARIANT_TRUE;
-        return CreatePropertyCondition(PROP_IsControlElement, v, c);
+        if (!c || !tt_mem_writable(c, sizeof *c)) return E_POINTER;
+        *c = nullptr;
+        VARIANT v = {}; v.vt = VT_BOOL; v.boolVal = VARIANT_FALSE;
+        IUIAutomationCondition_ *prop = new (std::nothrow) ComPropCondition(PROP_IsControlElement, v, PCF_None);
+        if (!prop) return E_OUTOFMEMORY;
+        IUIAutomationCondition_ *nc = new (std::nothrow) ComNotCondition(prop);
+        prop->Release();
+        if (!nc) return E_OUTOFMEMORY;
+        *c = nc;
+        return S_OK;
     }
     HRESULT WINAPI get_ContentViewCondition(IUIAutomationCondition_ **c) override
     {
-        VARIANT v = {}; v.vt = VT_BOOL; v.boolVal = VARIANT_TRUE;
-        return CreatePropertyCondition(PROP_IsContentElement, v, c);
+        if (!c || !tt_mem_writable(c, sizeof *c)) return E_POINTER;
+        *c = nullptr;
+        IUIAutomationCondition_ *ctrl = nullptr;
+        HRESULT hr = get_ControlViewCondition(&ctrl);
+        if (hr < 0 || !ctrl) return hr < 0 ? hr : E_OUTOFMEMORY;
+        VARIANT v = {}; v.vt = VT_BOOL; v.boolVal = VARIANT_FALSE;
+        IUIAutomationCondition_ *p2 = new (std::nothrow) ComPropCondition(PROP_IsContentElement, v, PCF_None);
+        if (!p2) { ctrl->Release(); return E_OUTOFMEMORY; }
+        IUIAutomationCondition_ *nc2 = new (std::nothrow) ComNotCondition(p2);
+        p2->Release();
+        if (!nc2) { ctrl->Release(); return E_OUTOFMEMORY; }
+        IUIAutomationCondition_ *ac = new (std::nothrow) ComAndCondition({ ctrl, nc2 });
+        ctrl->Release();
+        nc2->Release();
+        if (!ac) return E_OUTOFMEMORY;
+        *c = ac;
+        return S_OK;
     }
     HRESULT WINAPI CreateCacheRequest(IUIAutomationCacheRequest_ **r) override
     {
         if (!r || !tt_mem_writable(r, sizeof *r)) return E_POINTER;
         *r = nullptr;
-        IUIAutomationCondition_ *f = new (std::nothrow) ComBoolCondition(TRUE);
-        if (!f) return E_OUTOFMEMORY;
+        IUIAutomationCondition_ *f = nullptr;
+        HRESULT hr = get_ControlViewCondition(&f);
+        if (hr < 0 || !f) return hr < 0 ? hr : E_OUTOFMEMORY;
         ComCacheRequest *c = new (std::nothrow) ComCacheRequest(f);
         if (!c) { f->Release(); return E_OUTOFMEMORY; }
         *r = c;
@@ -3160,6 +3200,11 @@ public:
     HRESULT WINAPI CreatePropertyConditionEx(int pid, VARIANT v, int fl, IUIAutomationCondition_ **c) override
     {
         if (!c || !tt_mem_writable(c, sizeof *c)) return E_POINTER;
+        *c = nullptr;
+        if (pid < 30000 || pid > 30200) return E_INVALIDARG;
+        if (pid == PROP_RuntimeId &&
+            (v.vt != (VT_I4 | VT_ARRAY) || !sa_validate_1d(v.parray, sizeof(int32_t), VT_I4, false, 65536, nullptr, nullptr)))
+            return E_INVALIDARG;
         *c = new (std::nothrow) ComPropCondition(pid, v, fl);
         return *c ? S_OK : E_OUTOFMEMORY;
     }
@@ -3167,8 +3212,13 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
-        if (!c1 || !c2) return E_INVALIDARG;
-        *out = new (std::nothrow) ComAndCondition({ c1, c2 });
+        if (!c1 || !c2) return E_POINTER;
+        IUIAutomationCondition_ *q1 = nullptr, *q2 = nullptr;
+        if (c1->QueryInterface(IID_IUIAutomationCondition_, (void **)&q1) != S_OK || !q1) return E_FAIL;
+        if (c2->QueryInterface(IID_IUIAutomationCondition_, (void **)&q2) != S_OK || !q2) { q1->Release(); return E_FAIL; }
+        *out = new (std::nothrow) ComAndCondition({ q1, q2 });
+        q1->Release();
+        q2->Release();
         return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI CreateAndConditionFromArray(SAFEARRAY *sa, IUIAutomationCondition_ **out) override
@@ -3213,8 +3263,13 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
-        if (!c1 || !c2) return E_INVALIDARG;
-        *out = new (std::nothrow) ComOrCondition({ c1, c2 });
+        if (!c1 || !c2) return E_POINTER;
+        IUIAutomationCondition_ *q1 = nullptr, *q2 = nullptr;
+        if (c1->QueryInterface(IID_IUIAutomationCondition_, (void **)&q1) != S_OK || !q1) return E_FAIL;
+        if (c2->QueryInterface(IID_IUIAutomationCondition_, (void **)&q2) != S_OK || !q2) { q1->Release(); return E_FAIL; }
+        *out = new (std::nothrow) ComOrCondition({ q1, q2 });
+        q1->Release();
+        q2->Release();
         return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI CreateOrConditionFromArray(SAFEARRAY *sa, IUIAutomationCondition_ **out) override
@@ -3259,8 +3314,11 @@ public:
     {
         if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
-        if (!c) return E_INVALIDARG;
-        *out = new (std::nothrow) ComNotCondition(c);
+        if (!c) return E_POINTER;
+        IUIAutomationCondition_ *q = nullptr;
+        if (c->QueryInterface(IID_IUIAutomationCondition_, (void **)&q) != S_OK || !q) return E_FAIL;
+        *out = new (std::nothrow) ComNotCondition(q);
+        q->Release();
         return *out ? S_OK : E_OUTOFMEMORY;
     }
     HRESULT WINAPI AddAutomationEventHandler(int eventId, IUIAutomationElement_ *el, int scope, IUIAutomationCacheRequest_ *, IUIAutomationEventHandler_ *handler) override

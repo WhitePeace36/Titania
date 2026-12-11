@@ -9236,8 +9236,16 @@ class ScriptProcedureCollectionObj final : public IScriptProcedureCollection_ {
     ScriptHostState *host_ = nullptr;
     std::u16string mod_name_ = u"Global";
     std::shared_ptr<ScriptProcCache> cache_ = std::make_shared<ScriptProcCache>();
+    pthread_mutex_t ti_mu_ = PTHREAD_MUTEX_INITIALIZER;
+    GuestRef<ITypeInfo> *cached_ti_ = nullptr;
+    GuestRef<ITypeComp> *cached_tc_ = nullptr;
+    LONG cached_gen_ = -1;
+    LONG cached_code_gen_ = -1;
+    bool have_count_ = false;
+    LONG cached_count_ = 0;
     ~ScriptProcedureCollectionObj();
     ITypeInfo *get_type_info();
+    HRESULT get_type_comp(ITypeInfo *ti, ITypeComp **out);
 public:
     explicit ScriptProcedureCollectionObj(std::shared_ptr<ScriptProcStore> st = nullptr,
                                           ScriptHostState *host = nullptr,
@@ -9335,44 +9343,51 @@ public:
             HRESULT hr = CTL_E_SUBSCRIPT_RANGE_;
             if (is_name) {
                 ITypeComp *tc = nullptr;
-                if (SUCCEEDED(ti->QueryInterface(IID_ITypeComp_, (void **)&tc)) && tc) {
-                    BSTR bn = alloc_bstr(nm);
-                    if (!bn) { tc->Release(); ti->Release(); return E_OUTOFMEMORY; }
-                    ITypeInfo *ti2 = nullptr;
-                    int dk = 0;
-                    BINDPTR bp = {};
-                    hr = tc->Bind(bn, 0, 1 /* INVOKE_FUNC */, &ti2, &dk, &bp);
-                    tt_SysFreeString(bn);
-                    tc->Release();
-                    if (SUCCEEDED(hr) && dk == 1 /* DESCKIND_FUNCDESC */ && bp.lpfuncdesc && ti2) {
-                        BSTR fn_bstr = nullptr;
-                        UINT got = 0;
-                        std::u16string fn_nm = nm;
-                        if (SUCCEEDED(ti2->GetNames(bp.lpfuncdesc->memid, &fn_bstr, 1, &got)) && got > 0 && fn_bstr) {
-                            safe_read_wstr(fn_bstr, &fn_nm, true);
-                            tt_SysFreeString(fn_bstr);
-                        }
-                        LONG nargs = (LONG)bp.lpfuncdesc->cParams;
-                        bool hret = bp.lpfuncdesc->elemdescFunc.tdesc.vt != 24 /* VT_VOID */;
-                        ti2->ReleaseFuncDesc(bp.lpfuncdesc);
-                        ti2->Release();
-                        ti->Release();
-                        auto *po = get_or_create_proc(fn_nm, nargs, hret);
-                        if (!po) return E_OUTOFMEMORY;
-                        *pp = po;
-                        return S_OK;
-                    }
-                    if (ti2) {
-                        if (dk == 1 && bp.lpfuncdesc) ti2->ReleaseFuncDesc(bp.lpfuncdesc);
-                        else if (dk == 2 && bp.lpvardesc) ti2->ReleaseVarDesc(bp.lpvardesc);
-                        ti2->Release();
-                    } else if (dk == 3 && bp.lptcomp) {
-                        bp.lptcomp->Release();
-                    }
+                hr = get_type_comp(ti, &tc);
+                if (FAILED(hr) || !tc) {
                     ti->Release();
-                    return FAILED(hr) ? hr : CTL_E_SUBSCRIPT_RANGE_;
+                    return FAILED(hr) ? hr : E_NOINTERFACE;
+                }
+                BSTR bn = alloc_bstr(nm);
+                if (!bn) { tc->Release(); ti->Release(); return E_OUTOFMEMORY; }
+                typedef ULONG (WINAPI *lhash_fn)(int, LCID, const WCHAR *);
+                static void *s_lhash = nullptr;
+                auto pLHash = (lhash_fn)tt_cached_builtin(&s_lhash, "oleaut32", "LHashValOfNameSys");
+                ULONG hash = pLHash ? pLHash(TT_64 ? 3 /* SYS_WIN64 */ : 1 /* SYS_WIN32 */, 0x0400 /* LOCALE_USER_DEFAULT */, bn) : 0;
+                ITypeInfo *ti2 = nullptr;
+                int dk = 0;
+                BINDPTR bp = {};
+                hr = tc->Bind(bn, hash, 1 /* INVOKE_FUNC */, &ti2, &dk, &bp);
+                tt_SysFreeString(bn);
+                tc->Release();
+                if (SUCCEEDED(hr) && dk == 1 /* DESCKIND_FUNCDESC */ && bp.lpfuncdesc && ti2) {
+                    BSTR fn_bstr = nullptr;
+                    UINT got = 0;
+                    std::u16string fn_nm = nm;
+                    if (SUCCEEDED(ti2->GetNames(bp.lpfuncdesc->memid, &fn_bstr, 1, &got)) && got > 0 && fn_bstr) {
+                        safe_read_wstr(fn_bstr, &fn_nm, true);
+                        tt_SysFreeString(fn_bstr);
+                    }
+                    LONG nargs = (LONG)bp.lpfuncdesc->cParams;
+                    bool hret = bp.lpfuncdesc->elemdescFunc.tdesc.vt != 24 /* VT_VOID */;
+                    ti2->ReleaseFuncDesc(bp.lpfuncdesc);
+                    ti2->Release();
+                    ti->Release();
+                    auto *po = get_or_create_proc(fn_nm, nargs, hret);
+                    if (!po) return E_OUTOFMEMORY;
+                    *pp = po;
+                    return S_OK;
+                }
+                if (ti2) {
+                    if (dk == 1 && bp.lpfuncdesc) ti2->ReleaseFuncDesc(bp.lpfuncdesc);
+                    else if ((dk == 2 || dk == 4) && bp.lpvardesc) ti2->ReleaseVarDesc(bp.lpvardesc);
+                    ti2->Release();
+                }
+                if (dk == 3 && bp.lptcomp) {
+                    bp.lptcomp->Release();
                 }
                 ti->Release();
+                return FAILED(hr) ? hr : (HRESULT)0x800A0005u /* CTL_E_ILLEGALFUNCTIONCALL */;
             } else {
                 FUNCDESC *fd = nullptr;
                 hr = ti->GetFuncDesc((UINT)(idx - 1), &fd);
@@ -9416,30 +9431,7 @@ public:
         *pp = po;
         return S_OK;
     }
-    HRESULT WINAPI get_Count(LONG *plCount) override
-    {
-        if (!plCount || !tt_mem_writable(plCount, sizeof(LONG))) return E_POINTER;
-        if (ITypeInfo *ti = get_type_info()) {
-            TYPEATTR *ta = nullptr;
-            HRESULT hr = ti->GetTypeAttr(&ta);
-            if (SUCCEEDED(hr) && ta) {
-                LONG c = (LONG)ta->cFuncs;
-                ti->ReleaseTypeAttr(ta);
-                ti->Release();
-                *plCount = c;
-                return S_OK;
-            }
-            ti->Release();
-        }
-        LONG cnt = 0;
-        if (store_) {
-            pthread_mutex_lock(&store_->mu);
-            cnt = (LONG)store_->procs.size();
-            pthread_mutex_unlock(&store_->mu);
-        }
-        *plCount = cnt;
-        return S_OK;
-    }
+    HRESULT WINAPI get_Count(LONG *plCount) override;
 };
 
 class ScriptProcEnum final : public IEnumVARIANT_ {
@@ -9554,6 +9546,9 @@ struct ScriptHostState {
     GuestRef<IActiveScriptParse_> *parse = nullptr;
     std::vector<std::pair<std::u16string, GuestRef<IUnknown> *>> items;
     std::shared_ptr<ScriptProcStore> global_procs = std::make_shared<ScriptProcStore>();
+    LONG reset_gen = 0;
+    LONG code_gen = 0;
+    LONG started = 1;
 
     void addref() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     void release()
@@ -9584,6 +9579,8 @@ struct ScriptHostState {
         *oe = engine; engine = ne;
         *op = parse; parse = np;
         pthread_mutex_unlock(&mu_);
+        __atomic_add_fetch(&reset_gen, 1, __ATOMIC_ACQ_REL);
+        __atomic_add_fetch(&code_gen, 1, __ATOMIC_ACQ_REL);
     }
     void set_engine(IActiveScript_ *e, IActiveScriptParse_ *p)
     {
@@ -9672,14 +9669,46 @@ ScriptProcedureCollectionObj::ScriptProcedureCollectionObj(std::shared_ptr<Scrip
 
 ScriptProcedureCollectionObj::~ScriptProcedureCollectionObj()
 {
+    GuestRef<ITypeInfo> *oti = nullptr;
+    GuestRef<ITypeComp> *otc = nullptr;
+    pthread_mutex_lock(&ti_mu_);
+    oti = cached_ti_; cached_ti_ = nullptr;
+    otc = cached_tc_; cached_tc_ = nullptr;
+    pthread_mutex_unlock(&ti_mu_);
+    if (otc) otc->drop();
+    if (oti) oti->drop();
+    pthread_mutex_destroy(&ti_mu_);
     if (host_) host_->release();
 }
 
 ITypeInfo *ScriptProcedureCollectionObj::get_type_info()
 {
     if (!host_) return nullptr;
+    LONG gen = __atomic_load_n(&host_->reset_gen, __ATOMIC_ACQUIRE);
+    GuestRef<ITypeInfo> *hit = nullptr;
+    GuestRef<ITypeInfo> *old_ti = nullptr;
+    GuestRef<ITypeComp> *old_tc = nullptr;
+    pthread_mutex_lock(&ti_mu_);
+    if (cached_ti_ && cached_gen_ == gen) {
+        hit = cached_ti_;
+        hit->grab();
+    } else if (cached_ti_ || cached_tc_) {
+        old_ti = cached_ti_; cached_ti_ = nullptr;
+        old_tc = cached_tc_; cached_tc_ = nullptr;
+    }
+    pthread_mutex_unlock(&ti_mu_);
+    if (old_tc) old_tc->drop();
+    if (old_ti) old_ti->drop();
+    if (hit) {
+        ITypeInfo *ti = hit->ptr_;
+        ti->AddRef();
+        hit->drop();
+        return ti;
+    }
     IActiveScript_ *eng = host_->get_engine();
     if (!eng) return nullptr;
+    if (__atomic_exchange_n(&host_->started, 1, __ATOMIC_ACQ_REL) == 0)
+        (void)eng->SetScriptState(1 /* SCRIPTSTATE_STARTED */);
     const WCHAR *item_nm = ascii_ieq_cstr(mod_name_, "Global") ? nullptr
         : reinterpret_cast<const WCHAR *>(mod_name_.c_str());
     IDispatch *disp = nullptr;
@@ -9689,7 +9718,100 @@ ITypeInfo *ScriptProcedureCollectionObj::get_type_info()
     ITypeInfo *ti = nullptr;
     hr = disp->GetTypeInfo(0, 0x0400 /* LOCALE_USER_DEFAULT */, &ti);
     disp->Release();
-    return (SUCCEEDED(hr) && ti) ? ti : nullptr;
+    if (FAILED(hr) || !ti) return nullptr;
+    auto *nti = new (std::nothrow) GuestRef<ITypeInfo>(ti);
+    if (nti) {
+        ti->AddRef();
+        GuestRef<ITypeInfo> *prev_ti = nullptr;
+        GuestRef<ITypeComp> *prev_tc = nullptr;
+        pthread_mutex_lock(&ti_mu_);
+        if (__atomic_load_n(&host_->reset_gen, __ATOMIC_ACQUIRE) == gen && cached_gen_ <= gen) {
+            prev_ti = cached_ti_; cached_ti_ = nti; nti = nullptr;
+            prev_tc = cached_tc_; cached_tc_ = nullptr;
+            cached_gen_ = gen;
+        }
+        pthread_mutex_unlock(&ti_mu_);
+        if (prev_tc) prev_tc->drop();
+        if (prev_ti) prev_ti->drop();
+        if (nti) nti->drop();
+    }
+    return ti;
+}
+
+HRESULT ScriptProcedureCollectionObj::get_type_comp(ITypeInfo *ti, ITypeComp **out)
+{
+    *out = nullptr;
+    if (!ti || !host_) return E_NOINTERFACE;
+    LONG gen = __atomic_load_n(&host_->reset_gen, __ATOMIC_ACQUIRE);
+    GuestRef<ITypeComp> *hit = nullptr;
+    pthread_mutex_lock(&ti_mu_);
+    if (cached_tc_ && cached_gen_ == gen) {
+        hit = cached_tc_;
+        hit->grab();
+    }
+    pthread_mutex_unlock(&ti_mu_);
+    if (hit) {
+        ITypeComp *tc = hit->ptr_;
+        tc->AddRef();
+        hit->drop();
+        *out = tc;
+        return S_OK;
+    }
+    ITypeComp *tc = nullptr;
+    HRESULT hr = ti->QueryInterface(IID_ITypeComp_, (void **)&tc);
+    if (FAILED(hr) || !tc) return FAILED(hr) ? hr : E_NOINTERFACE;
+    auto *ntc = new (std::nothrow) GuestRef<ITypeComp>(tc);
+    if (ntc) {
+        tc->AddRef();
+        GuestRef<ITypeComp> *prev = nullptr;
+        pthread_mutex_lock(&ti_mu_);
+        if (cached_gen_ == gen) { prev = cached_tc_; cached_tc_ = ntc; ntc = nullptr; }
+        pthread_mutex_unlock(&ti_mu_);
+        if (prev) prev->drop();
+        if (ntc) ntc->drop();
+    }
+    *out = tc;
+    return S_OK;
+}
+
+HRESULT WINAPI ScriptProcedureCollectionObj::get_Count(LONG *plCount)
+{
+    if (!plCount || !tt_mem_writable(plCount, sizeof(LONG))) return E_POINTER;
+    LONG cgen = host_ ? __atomic_load_n(&host_->code_gen, __ATOMIC_ACQUIRE) : 0;
+    pthread_mutex_lock(&ti_mu_);
+    if (have_count_ && cached_code_gen_ == cgen) {
+        *plCount = cached_count_;
+        pthread_mutex_unlock(&ti_mu_);
+        return S_OK;
+    }
+    pthread_mutex_unlock(&ti_mu_);
+    if (ITypeInfo *ti = get_type_info()) {
+        TYPEATTR *ta = nullptr;
+        HRESULT hr = ti->GetTypeAttr(&ta);
+        if (SUCCEEDED(hr) && ta) {
+            LONG c = (LONG)ta->cFuncs;
+            ti->ReleaseTypeAttr(ta);
+            ti->Release();
+            pthread_mutex_lock(&ti_mu_);
+            if (!host_ || __atomic_load_n(&host_->code_gen, __ATOMIC_ACQUIRE) == cgen) {
+                cached_count_ = c;
+                cached_code_gen_ = cgen;
+                have_count_ = true;
+            }
+            pthread_mutex_unlock(&ti_mu_);
+            *plCount = c;
+            return S_OK;
+        }
+        ti->Release();
+    }
+    LONG cnt = 0;
+    if (store_) {
+        pthread_mutex_lock(&store_->mu);
+        cnt = (LONG)store_->procs.size();
+        pthread_mutex_unlock(&store_->mu);
+    }
+    *plCount = cnt;
+    return S_OK;
 }
 
 HRESULT WINAPI ScriptProcedureCollectionObj::get__NewEnum(IUnknown **pp)
@@ -9826,9 +9948,13 @@ public:
                                                   nullptr, nullptr, 0, 0, 0x2 /* SCRIPTTEXT_ISVISIBLE */,
                                                   nullptr, nullptr);
                 prs->Release();
-                if (SUCCEEDED(hr) && procs_) procs_->add_from_code(c);
+                if (SUCCEEDED(hr)) {
+                    __atomic_add_fetch(&host_->code_gen, 1, __ATOMIC_ACQ_REL);
+                    if (procs_) procs_->add_from_code(c);
+                }
                 return hr;
             }
+            __atomic_add_fetch(&host_->code_gen, 1, __ATOMIC_ACQ_REL);
         }
         if (procs_) procs_->add_from_code(c);
         return S_OK;
@@ -11001,7 +11127,15 @@ public:
     HRESULT WINAPI Reset() override
     {
         if (err_) err_->Clear();
-        if (host_ && host_->global_procs) host_->global_procs->clear();
+        if (host_) {
+            if (host_->global_procs) host_->global_procs->clear();
+            __atomic_add_fetch(&host_->reset_gen, 1, __ATOMIC_ACQ_REL);
+            __atomic_store_n(&host_->started, 0, __ATOMIC_RELEASE);
+            if (IActiveScript_ *eng = host_->get_engine()) {
+                (void)eng->SetScriptState(5 /* SCRIPTSTATE_INITIALIZED */);
+                eng->Release();
+            }
+        }
         return S_OK;
     }
     HRESULT WINAPI AddCode(BSTR Code) override
@@ -11015,9 +11149,13 @@ public:
                                                   nullptr, nullptr, 0, 0, 0x2 /* SCRIPTTEXT_ISVISIBLE */,
                                                   nullptr, nullptr);
                 prs->Release();
-                if (SUCCEEDED(hr) && host_->global_procs) host_->global_procs->add_from_code(c);
+                if (SUCCEEDED(hr)) {
+                    __atomic_add_fetch(&host_->code_gen, 1, __ATOMIC_ACQ_REL);
+                    if (host_->global_procs) host_->global_procs->add_from_code(c);
+                }
                 return hr;
             }
+            __atomic_add_fetch(&host_->code_gen, 1, __ATOMIC_ACQ_REL);
             if (host_->global_procs) host_->global_procs->add_from_code(c);
         }
         return S_OK;

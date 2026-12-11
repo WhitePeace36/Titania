@@ -4303,11 +4303,26 @@ public:
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override;
     ULONG   WINAPI AddRef() override;
     ULONG   WINAPI Release() override;
-    HRESULT WINAPI Init(IDirectMusicGraph_ *) override { return S_OK; }
-    HRESULT WINAPI GetMsgDeliveryType(DWORD *pdwDeliveryType) override { if (pdwDeliveryType) *pdwDeliveryType = DMUS_PMSGF_TOOL_IMMEDIATE_; return S_OK; }
-    HRESULT WINAPI GetMediaTypeArraySize(DWORD *pdwNumElements) override { if (pdwNumElements) *pdwNumElements = 0; return S_OK; }
-    HRESULT WINAPI GetMediaTypes(DWORD **, DWORD) override { return S_OK; }
-    HRESULT WINAPI ProcessPMsg(IDirectMusicPerformance8_ *, DMUS_PMSG_ *) override { return DMUS_S_FREE_; }
+    HRESULT WINAPI Init(IDirectMusicGraph_ *) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetMsgDeliveryType(DWORD *pdwDeliveryType) override { if (!pdwDeliveryType || !tt_mem_writable(pdwDeliveryType, sizeof(DWORD))) return E_POINTER; *pdwDeliveryType = DMUS_PMSGF_TOOL_IMMEDIATE_; return S_OK; }
+    HRESULT WINAPI GetMediaTypeArraySize(DWORD *pdwNumElements) override { if (!pdwNumElements || !tt_mem_writable(pdwNumElements, sizeof(DWORD))) return E_POINTER; *pdwNumElements = 0; return S_OK; }
+    HRESULT WINAPI GetMediaTypes(DWORD **, DWORD) override { return E_NOTIMPL; }
+    HRESULT WINAPI ProcessPMsg(IDirectMusicPerformance8_ *pPerf, DMUS_PMSG_ *pPMSG) override
+    {
+        if (!pPMSG || !tt_mem_readable(pPMSG, sizeof(DMUS_PMSG_))) return E_POINTER;
+        if (pPMSG->dwType == DMUS_PMSGT_NOTE_ && pPMSG->dwSize >= sizeof(DMUS_NOTE_PMSG_) && tt_mem_writable(pPMSG, sizeof(DMUS_NOTE_PMSG_))) {
+            auto *n = (DMUS_NOTE_PMSG_ *)pPMSG;
+            if ((n->bFlags & 1 /* DMUS_NOTEF_NOTEON */) && n->mtDuration > 0) {
+                MUSIC_TIME_ delta = n->mtDuration > 1 ? n->mtDuration - 1 : 1;
+                n->hdr.mtTime = (MUSIC_TIME_)((uint32_t)n->hdr.mtTime + (uint32_t)delta);
+                n->bFlags &= (BYTE)~1;
+                n->nOffset = 0;
+                if (pPerf && tt_mem_readable(pPerf, sizeof(void *))) (void)pPerf->MusicToReferenceTime(n->hdr.mtTime, &n->hdr.rtTime);
+                return DMUS_S_REQUEUE_;
+            }
+        }
+        return DMUS_S_FREE_;
+    }
     HRESULT WINAPI Flush(IDirectMusicPerformance8_ *, DMUS_PMSG_ *, REFERENCE_TIME) override { return S_OK; }
     HRESULT WINAPI Clone(IDirectMusicTool8_ **) override { return E_NOTIMPL; }
 };
@@ -4395,22 +4410,32 @@ public:
         if (guid_eq(iid, IID_IDirectMusicGraph_)) {
             AddRef(); *ppv = static_cast<IDirectMusicGraph_ *>(&graph_tearoff_); return S_OK;
         }
+        if (guid_eq(iid, IID_IDirectMusicTool_)) {
+            AddRef(); *ppv = static_cast<IDirectMusicTool8_ *>(&output_tool_); return S_OK;
+        }
         return E_NOINTERFACE;
     }
 
     HRESULT perf_graph_stamp(DMUS_PMSG_ *pPMSG)
     {
         if (!pPMSG || !tt_mem_writable(pPMSG, sizeof(DMUS_PMSG_))) return E_POINTER;
+        bool from_perf = (pPMSG->pGraph == static_cast<void *>(&graph_tearoff_));
+        ComRef<IDirectMusicGraph_> gr;
+        { std::lock_guard<std::mutex> l(mtx_); gr = graph_; }
+        if (!gr) {
+            IDirectMusicTool8_ *old_t = (IDirectMusicTool8_ *)pPMSG->pTool;
+            AddRef();
+            pPMSG->pTool = static_cast<IDirectMusicTool8_ *>(&output_tool_);
+            pPMSG->dwFlags = (pPMSG->dwFlags & ~(0x04u | 0x08u | 0x10u | 0x20u)) | 0x08u /* DMUS_PMSGF_TOOL_QUEUE */;
+            if (old_t && tt_mem_readable(old_t, sizeof(void *))) old_t->Release();
+            return S_OK;
+        }
         if (pPMSG->pTool == static_cast<void *>(&output_tool_)) {
             IDirectMusicTool8_ *old_t = (IDirectMusicTool8_ *)pPMSG->pTool;
             pPMSG->pTool = nullptr;
             if (old_t && tt_mem_readable(old_t, sizeof(void *))) old_t->Release();
             return DMUS_S_LAST_TOOL_;
         }
-        bool from_perf = (pPMSG->pGraph == static_cast<void *>(&graph_tearoff_));
-        ComRef<IDirectMusicGraph_> gr;
-        { std::lock_guard<std::mutex> l(mtx_); gr = graph_; }
-        if (!gr) return DMUS_S_LAST_TOOL_;
         HRESULT hr = gr.get()->StampPMsg(pPMSG);
         if (hr == S_OK && pPMSG->pGraph != static_cast<IDirectMusicGraph_ *>(&graph_tearoff_)) {
             IDirectMusicGraph_ *old_g = (IDirectMusicGraph_ *)pPMSG->pGraph;
@@ -4418,31 +4443,17 @@ public:
             pPMSG->pGraph = static_cast<IDirectMusicGraph_ *>(&graph_tearoff_);
             if (old_g && tt_mem_readable(old_g, sizeof(void *))) old_g->Release();
         } else if (hr == DMUS_S_LAST_TOOL_ && from_perf) {
+            IDirectMusicTool8_ *old_t = (IDirectMusicTool8_ *)pPMSG->pTool;
             AddRef();
             pPMSG->pTool = static_cast<IDirectMusicTool8_ *>(&output_tool_);
+            if (old_t && tt_mem_readable(old_t, sizeof(void *))) old_t->Release();
             return S_OK;
         }
         return hr;
     }
-    HRESULT perf_graph_insert(IDirectMusicTool8_ *t, DWORD *pch, DWORD cnt, LONG idx)
-    {
-        ComRef<IDirectMusicGraph_> gr;
-        { std::lock_guard<std::mutex> l(mtx_); gr = graph_; }
-        return gr ? gr.get()->InsertTool(t, pch, cnt, idx) : DMUS_E_NOT_FOUND_;
-    }
-    HRESULT perf_graph_get(DWORD idx, IDirectMusicTool8_ **out)
-    {
-        if (!probe_out_ptr((void **)out)) return E_POINTER;
-        ComRef<IDirectMusicGraph_> gr;
-        { std::lock_guard<std::mutex> l(mtx_); gr = graph_; }
-        return gr ? gr.get()->GetTool(idx, out) : DMUS_E_NOT_FOUND_;
-    }
-    HRESULT perf_graph_remove(IDirectMusicTool8_ *t)
-    {
-        ComRef<IDirectMusicGraph_> gr;
-        { std::lock_guard<std::mutex> l(mtx_); gr = graph_; }
-        return gr ? gr.get()->RemoveTool(t) : DMUS_E_NOT_FOUND_;
-    }
+    HRESULT perf_graph_insert(IDirectMusicTool8_ *, DWORD *, DWORD, LONG) { return E_NOTIMPL; }
+    HRESULT perf_graph_get(DWORD, IDirectMusicTool8_ **out) { if (out && probe_out_ptr((void **)out)) *out = nullptr; return E_NOTIMPL; }
+    HRESULT perf_graph_remove(IDirectMusicTool8_ *) { return E_NOTIMPL; }
 
     HRESULT WINAPI Init(IDirectMusic8_ **ppDirectMusic, void *pDirectSound, HWND hWnd) override
     {
