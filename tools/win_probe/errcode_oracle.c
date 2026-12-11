@@ -20520,6 +20520,12 @@ static void probe_pass9_tables(void)
     }
 }
 
+#include "oracle_pass10.h"
+#include "oracle_pass11.h"
+#include "oracle_pass12.h"
+#include "oracle_pass13.h"
+#include "oracle_pass14.h"
+
 int main(int argc, char **argv)
 {
     int child_rc = p7_run_child_mode(argc, argv);
@@ -20586,6 +20592,11 @@ int main(int argc, char **argv)
     probe_pass9_nls_warp_media();
     probe_pass9_deep_matrices();
     probe_pass9_tables();
+    probe_pass10_all();
+    probe_pass11_all();
+    probe_pass12_all();
+    probe_pass13_all();
+    probe_pass14_all();
 
     DeleteFileW(g_tmp_file);
     return 0;
