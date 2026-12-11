@@ -261,6 +261,7 @@ HRESULT tt_mf_create_2d_buffer(DWORD width, DWORD height, DWORD code, bool botto
                   code == fcc('I','M','C','2') || code == fcc('I','M','C','4') || code == fcc('N','V','1','1');
     UINT align = planar || code == fcc('I','M','C','1') || code == fcc('I','M','C','3') ? 127 : 63;
     uint64_t pitch = ((uint64_t)stride + align) & ~(uint64_t)align, plane, max;
+    if (pitch > 0x7FFFFFFFu || (height && pitch > 0xFFFFFFF0u / height)) return E_INVALIDARG;
     switch (code) {   /* the contiguous image, and the allocation at the aligned pitch */
     case fcc('I','M','C','1'): case fcc('I','M','C','3'):
         plane = (uint64_t)stride * height * 2; max = pitch * height * 2; break;
