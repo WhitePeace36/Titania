@@ -871,7 +871,8 @@ template <class I> struct NodeImpl : I {
 struct Document : NodeImpl<IXMLDOMDocument3> {
     xmlDocPtr xdoc;
     std::unordered_set<xmlNodePtr> detached;   /* root unlinked subtrees only, freed with the document */
-    std::unordered_map<xmlNodePtr, std::vector<std::pair<std::string, xmlAttrPtr>>> pi_attrs; /* cached PI pseudo-attributes */
+    std::vector<xmlNsPtr> detached_ns;         /* unlinked namespace declarations, freed with the document */
+    std::unordered_map<xmlNodePtr, std::vector<std::pair<std::string, xmlAttrPtr>>> pi_attrs; /* cached PI/xmlns pseudo-attributes */
     void erase_detached(xmlNodePtr n)
     {
         if (!n) return;
@@ -1062,6 +1063,8 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         }
         for (xmlDocPtr d : retired) xmlFreeDoc(d);
         xmlFreeDoc(xdoc);
+        for (xmlNsPtr ns : detached_ns) xmlFreeNs(ns);
+        detached_ns.clear();
         *drop_schemas = schemas; schemas = NULL;
         *drop_site = site; site = nullptr;
         wrapper_remove(this);
@@ -1820,6 +1823,43 @@ IXMLDOMNodeList *static_list(const std::vector<xmlNodePtr> &nodes, Document *doc
     return l;
 }
 
+static std::string ns_attr_name(xmlNsPtr ns)
+{
+    return (ns && ns->prefix && *ns->prefix) ? (std::string("xmlns:") + (const char *)ns->prefix) : std::string("xmlns");
+}
+static xmlNsPtr find_nsdef(xmlNodePtr e, const std::string &qn)
+{
+    if (!e || (qn != "xmlns" && qn.compare(0, 6, "xmlns:") != 0)) return NULL;
+    for (xmlNsPtr ns = e->nsDef; ns; ns = ns->next)
+        if (ns_attr_name(ns) == qn) return ns;
+    return NULL;
+}
+static xmlAttrPtr make_cached_attr_raw_locked(Document *d, xmlNodePtr owner_key, const std::string &name, const std::string &val)
+{
+    auto &vec = d->pi_attrs[owner_key];
+    for (auto &e : vec) {
+        if (e.first == name && e.second && d->detached.count((xmlNodePtr)e.second) && !e.second->parent) {
+            xmlChar *cur = xmlNodeGetContent((xmlNodePtr)e.second);
+            bool same_val = cur && strcmp((const char *)cur, val.c_str()) == 0;
+            if (cur) xmlFree(cur);
+            if (!same_val) {
+                xmlNodeSetContent((xmlNodePtr)e.second, NULL);
+                if (!val.empty()) xmlNodeAddContent((xmlNodePtr)e.second, X(val));
+            }
+            return e.second;
+        }
+    }
+    xmlAttrPtr a = xmlNewDocProp(d->xdoc, X(name), NULL);
+    if (!a) return NULL;
+    if (!val.empty()) xmlNodeAddContent((xmlNodePtr)a, X(val));
+    d->detached.insert((xmlNodePtr)a);
+    for (auto &e : vec) {
+        if (e.first == name) { e.second = a; return a; }
+    }
+    vec.push_back({ name, a });
+    return a;
+}
+
 struct AttrMap final : IXMLDOMNamedNodeMap {
     LONG refs = 1; xmlNodePtr elem; LONG pos = 0; NodeImpl<IXMLDOMNode> *owner;
     MsxCollDispExTearOff<AttrMap> dispex_to{ this };
@@ -1845,9 +1885,16 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
     HRESULT WINAPI getNamedItem(BSTR name, IXMLDOMNode **out) override
     {
         LOCK; if (!out) return E_INVALIDARG;
-        xmlAttrPtr a = find_attr(elem, utf8(name));
-        *out = a ? wrap((xmlNodePtr)a, cur_doc()) : NULL;
-        return a ? S_OK : S_FALSE;
+        std::string n = utf8(name);
+        xmlAttrPtr a = find_attr(elem, n);
+        if (a) { *out = wrap((xmlNodePtr)a, cur_doc()); return S_OK; }
+        if (xmlNsPtr ns = find_nsdef(elem, n)) {
+            xmlAttrPtr na = make_cached_attr_raw_locked(cur_doc(), elem, n, ns->href ? (const char *)ns->href : "");
+            *out = na ? wrap((xmlNodePtr)na, cur_doc()) : NULL;
+            return *out ? S_OK : E_OUTOFMEMORY;
+        }
+        *out = NULL;
+        return S_FALSE;
     }
     HRESULT WINAPI setNamedItem(IXMLDOMNode *n, IXMLDOMNode **out) override
     {
@@ -1870,27 +1917,73 @@ struct AttrMap final : IXMLDOMNamedNodeMap {
     {
         LOCK;
         Document *d = cur_doc();
-        xmlAttrPtr a = find_attr(elem, utf8(name));
-        if (out) *out = a ? wrap((xmlNodePtr)a, d) : NULL;
-        if (!a) return S_FALSE;
-        xmlUnlinkNode((xmlNodePtr)a); d->detached.insert((xmlNodePtr)a);
-        return S_OK;
+        std::string n = utf8(name);
+        xmlAttrPtr a = find_attr(elem, n);
+        if (a) {
+            if (out) *out = wrap((xmlNodePtr)a, d);
+            xmlUnlinkNode((xmlNodePtr)a); d->detached.insert((xmlNodePtr)a);
+            return S_OK;
+        }
+        if (n == "xmlns" || !n.compare(0, 6, "xmlns:")) {
+            for (xmlNsPtr *pp = &elem->nsDef; *pp; pp = &(*pp)->next) {
+                if (ns_attr_name(*pp) == n) {
+                    xmlNsPtr ns = *pp;
+                    *pp = ns->next;
+                    ns->next = NULL;
+                    d->detached_ns.push_back(ns);
+                    if (out) {
+                        xmlAttrPtr na = make_cached_attr_raw_locked(d, elem, n, ns->href ? (const char *)ns->href : "");
+                        *out = na ? wrap((xmlNodePtr)na, d) : NULL;
+                    }
+                    return S_OK;
+                }
+            }
+        }
+        if (out) *out = NULL;
+        return S_FALSE;
     }
     HRESULT WINAPI get_item(LONG i, IXMLDOMNode **out) override
     {
         LOCK; if (!out) return E_INVALIDARG;
+        if (i < 0) { *out = NULL; return S_FALSE; }
         xmlAttrPtr a = elem->properties; while (a && i > 0) { a = a->next; i--; }
-        *out = a && i == 0 ? wrap((xmlNodePtr)a, cur_doc()) : NULL;
-        return *out ? S_OK : S_FALSE;
+        if (a && i == 0) { *out = wrap((xmlNodePtr)a, cur_doc()); return S_OK; }
+        xmlNsPtr ns = elem->nsDef; while (ns && i > 0) { ns = ns->next; i--; }
+        if (ns && i == 0) {
+            xmlAttrPtr na = make_cached_attr_raw_locked(cur_doc(), elem, ns_attr_name(ns), ns->href ? (const char *)ns->href : "");
+            *out = na ? wrap((xmlNodePtr)na, cur_doc()) : NULL;
+            return *out ? S_OK : E_OUTOFMEMORY;
+        }
+        *out = NULL;
+        return S_FALSE;
     }
-    HRESULT WINAPI get_length(LONG *n) override { LOCK; if (!n) return E_INVALIDARG; LONG c = 0; for (xmlAttrPtr a = elem->properties; a; a = a->next) c++; *n = c; return S_OK; }
+    HRESULT WINAPI get_length(LONG *n) override
+    {
+        LOCK; if (!n) return E_INVALIDARG;
+        LONG c = 0;
+        for (xmlAttrPtr a = elem->properties; a; a = a->next) c++;
+        for (xmlNsPtr ns = elem->nsDef; ns; ns = ns->next) c++;
+        *n = c;
+        return S_OK;
+    }
     HRESULT WINAPI getQualifiedItem(BSTR name, BSTR uri, IXMLDOMNode **out) override
     {
         LOCK; if (!out || !name) return E_INVALIDARG;   /* a NULL name leaves *out alone */
         std::string n = utf8(name), u = utf8(uri);
         xmlAttrPtr a = u.empty() ? xmlHasProp(elem, X(n)) : xmlHasNsProp(elem, X(n), X(u));
-        *out = a ? wrap((xmlNodePtr)a, cur_doc()) : NULL;
-        return a ? S_OK : S_FALSE;
+        if (a) { *out = wrap((xmlNodePtr)a, cur_doc()); return S_OK; }
+        if (u == "http://www.w3.org/2000/xmlns/") {
+            for (xmlNsPtr ns = elem->nsDef; ns; ns = ns->next) {
+                const char *bn = (ns->prefix && *ns->prefix) ? (const char *)ns->prefix : "xmlns";
+                if (n == bn) {
+                    xmlAttrPtr na = make_cached_attr_raw_locked(cur_doc(), elem, ns_attr_name(ns), ns->href ? (const char *)ns->href : "");
+                    *out = na ? wrap((xmlNodePtr)na, cur_doc()) : NULL;
+                    return *out ? S_OK : E_OUTOFMEMORY;
+                }
+            }
+        }
+        *out = NULL;
+        return S_FALSE;
     }
     HRESULT WINAPI removeQualifiedItem(BSTR name, BSTR uri, IXMLDOMNode **out) override
     {
@@ -1943,29 +2036,8 @@ struct PiAttrMap final : IXMLDOMNamedNodeMap {
     }
     IXMLDOMNode *make_attr_locked(const std::string &name, const std::string &val)
     {
-        Document *d = cur_doc();
-        auto &vec = d->pi_attrs[pi];
-        for (auto &e : vec) {
-            if (e.first == name && e.second && d->detached.count((xmlNodePtr)e.second) && !e.second->parent) {
-                xmlChar *cur = xmlNodeGetContent((xmlNodePtr)e.second);
-                bool same_val = cur && strcmp((const char *)cur, val.c_str()) == 0;
-                if (cur) xmlFree(cur);
-                if (!same_val) {
-                    xmlNodeSetContent((xmlNodePtr)e.second, NULL);
-                    if (!val.empty()) xmlNodeAddContent((xmlNodePtr)e.second, X(val));
-                }
-                return wrap((xmlNodePtr)e.second, d);
-            }
-        }
-        xmlAttrPtr a = xmlNewDocProp(d->xdoc, X(name), NULL);
-        if (!a) return NULL;
-        if (!val.empty()) xmlNodeAddContent((xmlNodePtr)a, X(val));
-        d->detached.insert((xmlNodePtr)a);
-        for (auto &e : vec) {
-            if (e.first == name) { e.second = a; return wrap((xmlNodePtr)a, d); }
-        }
-        vec.push_back({ name, a });
-        return wrap((xmlNodePtr)a, d);
+        xmlAttrPtr a = make_cached_attr_raw_locked(cur_doc(), pi, name, val);
+        return a ? wrap((xmlNodePtr)a, cur_doc()) : NULL;
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -2726,7 +2798,13 @@ static std::vector<xmlNodePtr> xpath(Document *doc, xmlNodePtr ctx, const std::s
         if (r->type == XPATH_NODESET && r->nodesetval)
             for (int i = 0; i < r->nodesetval->nodeNr; i++) {
                 xmlNodePtr n = r->nodesetval->nodeTab[i];
-                if (n->type != XML_NAMESPACE_DECL) out.push_back(n);
+                if (n->type == XML_NAMESPACE_DECL) {
+                    xmlNsPtr ns = (xmlNsPtr)n;
+                    xmlAttrPtr a = make_cached_attr_raw_locked(doc, ctx, ns_attr_name(ns), ns->href ? (const char *)ns->href : "");
+                    if (a) out.push_back((xmlNodePtr)a);
+                } else {
+                    out.push_back(n);
+                }
             }
         xmlXPathFreeObject(r);
     }

@@ -4684,16 +4684,19 @@ public:
     {
         if (!psi) return E_POINTER;
         int idx = find_node_index(psi);
+        if (idx < 0) return E_INVALIDARG;
         ComBox *expand_box = nullptr;
         pthread_mutex_lock(&mu_);
-        DWORD &st = item_state_[(uintptr_t)psi];
-        st = (st & ~mask) | (flags & mask);
-        if (idx >= 0 && idx < (int)nodes_.size()) {
-            nodes_[idx].state = (nodes_[idx].state & ~mask) | (flags & mask);
-            if ((mask & 0x0002u /* NSTCIS_EXPANDED */) && (flags & 0x0002u) && !nodes_[idx].expanded) {
+        if (idx >= (int)nodes_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
+        nodes_[idx].state = (nodes_[idx].state & ~mask) | (flags & mask);
+        item_state_[(uintptr_t)psi] = nodes_[idx].state;
+        if (mask & 0x0002u /* NSTCIS_EXPANDED */) {
+            if ((flags & 0x0002u) && !nodes_[idx].expanded) {
                 nodes_[idx].expanded = true;
                 expand_box = nodes_[idx].box;
                 if (expand_box) expand_box->pin();
+            } else if (!(flags & 0x0002u)) {
+                nodes_[idx].expanded = false;
             }
         }
         pthread_mutex_unlock(&mu_);
@@ -4707,12 +4710,10 @@ public:
     {
         if (!psi || !probe_write(pFlags)) return E_POINTER;
         int idx = find_node_index(psi);
+        if (idx < 0) return E_INVALIDARG;
         pthread_mutex_lock(&mu_);
-        if (idx >= 0 && idx < (int)nodes_.size()) *pFlags = nodes_[idx].state & mask;
-        else {
-            auto it = item_state_.find((uintptr_t)psi);
-            *pFlags = (it != item_state_.end()) ? (it->second & mask) : 0;
-        }
+        if (idx >= (int)nodes_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
+        *pFlags = nodes_[idx].state & mask;
         pthread_mutex_unlock(&mu_);
         return S_OK;
     }

@@ -1730,7 +1730,7 @@ static void *open_url(void *s, const std::string &url, const std::string &hdrs, 
     inet *hp = h.get();
     void *ret = hp->self;
     hp->busy++;
-    if (!post_job(hp, [hp, ret] { DWORD e = finish_send(hp); complete(hp, e ? 0 : (DWORD_PTR)ret, e); hp->busy--; })) {
+    if (!post_job(hp, [hp, ret] { DWORD e = finish_send(hp); complete(hp, e ? 0 : (DWORD_PTR)ret, e); hp->busy--; if (e) tt_InternetCloseHandle(ret); })) {
         hp->busy--;
         tt_InternetCloseHandle(ret);
         tt_set_last_error(ERROR_INTERNET_INTERNAL_ERROR);

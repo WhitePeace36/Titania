@@ -4307,16 +4307,36 @@ static WINAPI HRESULT tt_UiaFind(void *huianode, UiaFindParams_ *find_params, Ui
         return has_id;
     };
 
+    auto find_next_sibling_in_view = [&](void *start) -> void * {
+        void *cur = acquire_node(start);
+        int up_guard = 0;
+        while (cur && up_guard++ < 64) {
+            void *nx = navigate_one_step(cur, Nav_NextSibling);
+            if (nx) { tt_UiaNodeRelease(cur); return nx; }
+            if (!cr.pViewCondition) { tt_UiaNodeRelease(cur); return nullptr; }
+            void *p = navigate_one_step(cur, Nav_Parent);
+            tt_UiaNodeRelease(cur);
+            if (!p || eval_condition(p, cr.pViewCondition, 0)) {
+                if (p) tt_UiaNodeRelease(p);
+                return nullptr;
+            }
+            cur = p;
+        }
+        if (cur) tt_UiaNodeRelease(cur);
+        return nullptr;
+    };
+
     dfs(dfs, huianode, 0, 0, true);
     /* Windows UiaFind quirk: if the starting fragment has no runtime ID,
-     * UiaFind cannot detect the subtree boundary and walks NextSibling at depth 0. */
+     * UiaFind cannot detect the subtree boundary and walks NextSibling at depth 0
+     * (including across out-of-view ancestors in the view tree). */
     if (!(fp.FindFirst && !matched.empty()) && !node_has_runtime_id(root)) {
-        void *sib = navigate_one_step(huianode, Nav_NextSibling);
+        void *sib = find_next_sibling_in_view(huianode);
         int guard = 0;
         while (sib && guard++ < 256 && matched.size() < 256) {
-            dfs(dfs, sib, 0, 0, true);
+            dfs(dfs, sib, -1, 0, false);
             if (fp.FindFirst && !matched.empty()) { tt_UiaNodeRelease(sib); sib = nullptr; break; }
-            void *next = navigate_one_step(sib, Nav_NextSibling);
+            void *next = find_next_sibling_in_view(sib);
             tt_UiaNodeRelease(sib);
             sib = next;
         }

@@ -1452,5 +1452,8 @@ static WINAPI HRESULT tt_MkParseDisplayName(IBindCtx *bc, const WCHAR *name, ULO
     return S_OK;
 }
 
+extern "C" DWORD tt_moniker_anti_count(void *m) { return anti_count(static_cast<IMoniker *>(m)); }
+extern "C" HRESULT tt_moniker_anti_create(DWORD n, void **out) { return anti_create(n, reinterpret_cast<IMoniker **>(out)); }
+
 TT_EXPORTS("ole32", ole32_moniker, TT_X(CreateFileMoniker), TT_X(CreateItemMoniker), TT_X(CreateAntiMoniker),
            TT_X(CreatePointerMoniker), TT_X(CreateGenericComposite), TT_X(BindMoniker), TT_X(GetClassFile), TT_X(MkParseDisplayName))

@@ -1245,13 +1245,22 @@ static WINAPI BOOL tt_GetNamedPipeClientComputerNameW(HANDLE h, WCHAR *name, ULO
 {
     tt::Ref ref; tt_pipe *p = pipe_of(h, ref);
     if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!p->server) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (slot_state(p) != S_CONNECTED) { tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }
+    if (size < sizeof(WCHAR)) { tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */); return FALSE; }
+    if (p->server && slot_state(p) != S_CONNECTED) { tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }
     tt_set_last_error(229 /* ERROR_PIPE_LOCAL */);   /* a local client has no computer name */
-    (void)name; (void)size;
+    (void)name;
     return FALSE;
 }
-static WINAPI BOOL tt_GetNamedPipeClientComputerNameA(HANDLE h, char *name, ULONG size) { return tt_GetNamedPipeClientComputerNameW(h, (WCHAR *)name, size); }
+static WINAPI BOOL tt_GetNamedPipeClientComputerNameA(HANDLE h, char *name, ULONG size)
+{
+    tt::Ref ref; tt_pipe *p = pipe_of(h, ref);
+    if (!p) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (size == 0) { tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */); return FALSE; }
+    if (p->server && slot_state(p) != S_CONNECTED) { tt_set_last_error(ERROR_PIPE_NOT_CONNECTED_); return FALSE; }
+    tt_set_last_error(229 /* ERROR_PIPE_LOCAL */);
+    (void)name;
+    return FALSE;
+}
 
 /* PeekNamedPipe: bytes in the pipe (all messages), what fits of the first message (message pipes)
  * or of everything (byte pipes), and the bytes left of that message (byte pipes: 0 minus what was

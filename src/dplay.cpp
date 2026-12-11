@@ -36,6 +36,7 @@
 #include <poll.h>
 #include <string>
 #include <sys/socket.h>
+#include <thread>
 #include <unistd.h>
 #include <vector>
 
@@ -1240,6 +1241,24 @@ struct DPPlayer {
     std::vector<BYTE> data;
 };
 
+struct DPSESSIONDESC2_ {
+    DWORD dwSize;
+    DWORD dwFlags;
+    GUID  guidInstance;
+    GUID  guidApplication;
+    DWORD dwMaxPlayers;
+    DWORD dwCurrentPlayers;
+    union { WCHAR *lpszSessionName; char *lpszSessionNameA; };
+    union { WCHAR *lpszPassword;    char *lpszPasswordA; };
+    DWORD dwReserved1;
+    DWORD dwReserved2;
+    DWORD dwUser1;
+    DWORD dwUser2;
+    DWORD dwUser3;
+    DWORD dwUser4;
+};
+static_assert(sizeof(DPSESSIONDESC2_) == (TT_64 ? 88 : 80), "DPSESSIONDESC2 ABI");
+
 struct DP4Obj;
 struct DP4SubIface {
     const void *const *vtbl;
@@ -1262,7 +1281,24 @@ struct DP4Obj {
     DWORD              next_id = 1;
     struct Msg { DWORD from, to; std::vector<BYTE> body; };
     std::deque<Msg>    inbox;
+    struct CachedSession {
+        DPSESSIONDESC2_    sd;
+        std::vector<WCHAR> name_w;
+        std::string        name_a;
+    };
+    std::vector<CachedSession> enum_cache;
+    std::mutex         enum_mtx;
+    std::atomic<bool>  enum_stop{ false };
+    std::atomic<bool>  enum_running{ false };
+    std::thread        enum_thread;
+    void stop_async_enum() {
+        std::lock_guard<std::mutex> el(enum_mtx);
+        enum_stop.store(true, std::memory_order_release);
+        if (enum_thread.joinable()) enum_thread.join();
+        enum_running.store(false, std::memory_order_release);
+    }
     ~DP4Obj() {
+        stop_async_enum();
         if (wsa_started) {
             auto wsa_cleanup = (int (WINAPI *)(void))tt_builtin_lookup("ws2_32", "WSACleanup");
             if (wsa_cleanup) wsa_cleanup();
@@ -1332,23 +1368,6 @@ static HRESULT WINAPI dp4_DestroyPlayer(DP4Obj *s, DWORD id) { std::lock_guard<s
 static HRESULT WINAPI dp4_EnumGroupPlayers(DP4Obj *, DWORD, GUID *, void *, void *, DWORD) { return DP_OK_; }
 static HRESULT WINAPI dp4_EnumGroups(DP4Obj *, GUID *, void *, void *, DWORD) { return DP_OK_; }
 static HRESULT WINAPI dp4_EnumPlayers(DP4Obj *, GUID *, void *, void *, DWORD) { return DP_OK_; }
-struct DPSESSIONDESC2_ {
-    DWORD dwSize;
-    DWORD dwFlags;
-    GUID  guidInstance;
-    GUID  guidApplication;
-    DWORD dwMaxPlayers;
-    DWORD dwCurrentPlayers;
-    union { WCHAR *lpszSessionName; char *lpszSessionNameA; };
-    union { WCHAR *lpszPassword;    char *lpszPasswordA; };
-    DWORD dwReserved1;
-    DWORD dwReserved2;
-    DWORD dwUser1;
-    DWORD dwUser2;
-    DWORD dwUser3;
-    DWORD dwUser4;
-};
-static_assert(sizeof(DPSESSIONDESC2_) == (TT_64 ? 88 : 80), "DPSESSIONDESC2 ABI");
 
 #pragma pack(push, 1)
 struct DP_SockAddrIn_ {
@@ -1387,49 +1406,10 @@ static int64_t dp_now_ms()
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, void *cb_ptr, void *ctx, DWORD flags, bool ansi)
+static int dp4_open_enum_listener(struct sockaddr_in *laddr_out)
 {
-    {
-        std::lock_guard<std::mutex> l(s->mtx);
-        if (!s->initialized) return DPERR_UNINITIALIZED_;
-    }
-    if (!dpsd_ptr || !cb_ptr || !tt_mem_readable(dpsd_ptr, sizeof(DWORD))) return E_INVALIDARG;
-    DWORD sz = 0;
-    memcpy(&sz, dpsd_ptr, sizeof(DWORD));
-    if (sz != sizeof(DPSESSIONDESC2_) || !tt_mem_readable(dpsd_ptr, sizeof(DPSESSIONDESC2_))) return E_INVALIDARG;
-    if (flags & ~0xF3u) return E_INVALIDARG;
-    if (flags & 0x20u /* DPENUMSESSIONS_STOPASYNC */) return DP_OK_;
-
-    DPSESSIONDESC2_ req_sd{};
-    memcpy(&req_sd, dpsd_ptr, sizeof(req_sd));
-
-    std::vector<uint16_t> pw_u16;
-    if (ansi && req_sd.lpszPasswordA) {
-        std::string a;
-        for (size_t i = 0; i < 255; i++) {
-            char c = 0;
-            if (!tt_mem_readable(req_sd.lpszPasswordA + i, 1)) break;
-            memcpy(&c, req_sd.lpszPasswordA + i, 1);
-            if (!c) break;
-            a.push_back(c);
-        }
-        if (!a.empty()) {
-            for (unsigned char c : a) pw_u16.push_back((uint16_t)c);
-            pw_u16.push_back(0);
-        }
-    } else if (!ansi && req_sd.lpszPassword) {
-        for (size_t i = 0; i < 255; i++) {
-            uint16_t c = 0;
-            if (!tt_mem_readable(req_sd.lpszPassword + i, 2)) break;
-            memcpy(&c, req_sd.lpszPassword + i, 2);
-            if (!c) break;
-            pw_u16.push_back(c);
-        }
-        if (!pw_u16.empty()) pw_u16.push_back(0);
-    }
-
     int lsock = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (lsock < 0) return DP_OK_;
+    if (lsock < 0) return -1;
     int one = 1;
     setsockopt(lsock, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     struct sockaddr_in laddr{};
@@ -1449,68 +1429,75 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
     }
     if (!bound || listen(lsock, 8) != 0) {
         close(lsock);
-        return DP_OK_;
+        return -1;
     }
     socklen_t alen = sizeof(laddr);
     if (getsockname(lsock, (struct sockaddr *)&laddr, &alen) != 0) {
         close(lsock);
-        return DP_OK_;
+        return -1;
     }
+    *laddr_out = laddr;
+    return lsock;
+}
 
-    /* Send DP4 UDP EnumSessionsRequest to 127.0.0.1:47624 */
+static std::vector<uint8_t> dp4_build_enum_req_pkt(uint16_t port_be, const GUID &app_guid,
+                                                   const std::vector<uint16_t> &pw_u16, DWORD flags)
+{
+    size_t pw_bytes = pw_u16.size() * 2;
+    size_t total = sizeof(DP_SpHeader_) + sizeof(DP_EnumReq_) + pw_bytes;
+    std::vector<uint8_t> pkt(total, 0);
+    DP_SpHeader_ sp{};
+    sp.mixed = 0xfab00000u | (uint32_t)total;
+    sp.addr.sin_family = 2 /* AF_INET */;
+    sp.addr.sin_port = port_be;
+    sp.addr.sin_addr = 0;
+    DP_EnumReq_ er{};
+    er.header.magic = 0x79616c70u;
+    er.header.command = 2;
+    er.header.version = 14;
+    er.appGuid = app_guid;
+    er.passwordOffset = pw_bytes ? (uint32_t)sizeof(DP_EnumReq_) : 0;
+    er.flags = flags;
+    memcpy(pkt.data(), &sp, sizeof(sp));
+    memcpy(pkt.data() + sizeof(sp), &er, sizeof(er));
+    if (pw_bytes) memcpy(pkt.data() + sizeof(sp) + sizeof(er), pw_u16.data(), pw_bytes);
+    return pkt;
+}
+
+static void dp4_send_enum_udp(const std::vector<uint8_t> &pkt)
+{
     int usock = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (usock >= 0) {
-        size_t pw_bytes = pw_u16.size() * 2;
-        size_t total = sizeof(DP_SpHeader_) + sizeof(DP_EnumReq_) + pw_bytes;
-        std::vector<uint8_t> pkt(total, 0);
-        DP_SpHeader_ sp{};
-        sp.mixed = 0xfab00000u | (uint32_t)total;
-        sp.addr.sin_family = 2 /* AF_INET */;
-        sp.addr.sin_port = laddr.sin_port;
-        sp.addr.sin_addr = 0;
-        DP_EnumReq_ er{};
-        er.header.magic = 0x79616c70u;
-        er.header.command = 2;
-        er.header.version = 14;
-        er.appGuid = req_sd.guidApplication;
-        er.passwordOffset = pw_bytes ? (uint32_t)sizeof(DP_EnumReq_) : 0;
-        er.flags = flags;
-        memcpy(pkt.data(), &sp, sizeof(sp));
-        memcpy(pkt.data() + sizeof(sp), &er, sizeof(er));
-        if (pw_bytes) memcpy(pkt.data() + sizeof(sp) + sizeof(er), pw_u16.data(), pw_bytes);
-
-        struct sockaddr_in dst{};
-        dst.sin_family = AF_INET;
-        dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-        dst.sin_port = htons(47624);
-        for (;;) {
-            ssize_t r = sendto(usock, pkt.data(), pkt.size(), 0, (struct sockaddr *)&dst, sizeof(dst));
-            if (r < 0 && errno == EINTR) continue;
-            break;
-        }
-        close(usock);
-    }
-
-    using EnumCb = BOOL (WINAPI *)(const DPSESSIONDESC2_ *, DWORD *, DWORD, void *);
-    auto cb = (EnumCb)cb_ptr;
-    DWORD cb_timeout = timeout ? timeout : 100;
-    int64_t wait_ms = timeout ? (int64_t)std::min<DWORD>(timeout, 150) : 100;
-    int64_t deadline = dp_now_ms() + wait_ms;
-    std::vector<GUID> seen;
-    bool stopped = false;
-
+    if (usock < 0) return;
+    struct sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    dst.sin_port = htons(47624);
     for (;;) {
+        ssize_t r = sendto(usock, pkt.data(), pkt.size(), 0, (struct sockaddr *)&dst, sizeof(dst));
+        if (r < 0 && errno == EINTR) continue;
+        break;
+    }
+    close(usock);
+}
+
+static void dp4_collect_tcp_replies(int lsock, int64_t wait_ms, std::atomic<bool> *stop_flag,
+                                    std::vector<DP4Obj::CachedSession> &out)
+{
+    int64_t deadline = dp_now_ms() + wait_ms;
+    for (;;) {
+        if (stop_flag && stop_flag->load(std::memory_order_acquire)) break;
         int64_t rem = deadline - dp_now_ms();
         if (rem <= 0) break;
+        int slice = (stop_flag && rem > 25) ? 25 : (int)rem;
         struct pollfd pfd{};
         pfd.fd = lsock;
         pfd.events = POLLIN;
-        int pr = poll(&pfd, 1, (int)rem);
+        int pr = poll(&pfd, 1, slice);
         if (pr < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        if (pr == 0) break;
+        if (pr == 0) continue;
         if (!(pfd.revents & POLLIN)) break;
 
         int csock = -1;
@@ -1555,21 +1542,12 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
                 continue;
             }
 
-            DPSESSIONDESC2_ sd = rep.dpsd;
-            sd.dwSize = sizeof(DPSESSIONDESC2_);
-            sd.lpszSessionName = nullptr;
-            sd.lpszPassword = nullptr;
+            DP4Obj::CachedSession cs{};
+            cs.sd = rep.dpsd;
+            cs.sd.dwSize = sizeof(DPSESSIONDESC2_);
+            cs.sd.lpszSessionName = nullptr;
+            cs.sd.lpszPassword = nullptr;
 
-            bool dup = false;
-            for (const GUID &g : seen) if (guid_eq(g, sd.guidInstance)) { dup = true; break; }
-            if (dup) {
-                off += msg_len;
-                continue;
-            }
-            seen.push_back(sd.guidInstance);
-
-            std::vector<WCHAR> name_w;
-            std::string name_a;
             size_t payload_len = msg_len - sizeof(DP_SpHeader_);
             if (rep.nameOffset >= sizeof(DP_EnumReply_) &&
                 rep.nameOffset <= payload_len &&
@@ -1580,26 +1558,156 @@ static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, 
                     WCHAR c = 0;
                     memcpy(&c, buf + name_off + i * 2, 2);
                     if (!c) break;
-                    name_w.push_back(c);
-                    name_a.push_back(c < 0x80 ? (char)c : '?');
+                    cs.name_w.push_back(c);
+                    cs.name_a.push_back(c < 0x80 ? (char)c : '?');
                 }
             }
-            name_w.push_back(0);
-            if (ansi) sd.lpszSessionNameA = (char *)name_a.c_str();
-            else sd.lpszSessionName = name_w.data();
+            cs.name_w.push_back(0);
 
-            if (!cb(&sd, &cb_timeout, 0, ctx)) {
-                stopped = true;
-                break;
+            bool dup = false;
+            for (auto &ex : out) {
+                if (guid_eq(ex.sd.guidInstance, cs.sd.guidInstance)) {
+                    ex = std::move(cs);
+                    dup = true;
+                    break;
+                }
             }
+            if (!dup) out.push_back(std::move(cs));
             off += msg_len;
         }
-        if (stopped) break;
+    }
+}
+
+static HRESULT dp4_enum_sessions_impl(DP4Obj *s, void *dpsd_ptr, DWORD timeout, void *cb_ptr, void *ctx, DWORD flags, bool ansi)
+{
+    {
+        std::lock_guard<std::mutex> l(s->mtx);
+        if (!s->initialized) return DPERR_UNINITIALIZED_;
+    }
+    if (!dpsd_ptr || (!cb_ptr && !(flags & 0x20u)) || !tt_mem_readable(dpsd_ptr, sizeof(DWORD))) return E_INVALIDARG;
+    DWORD sz = 0;
+    memcpy(&sz, dpsd_ptr, sizeof(DWORD));
+    if (sz != sizeof(DPSESSIONDESC2_) || !tt_mem_readable(dpsd_ptr, sizeof(DPSESSIONDESC2_))) return E_INVALIDARG;
+    if (flags & ~0xF3u) return E_INVALIDARG;
+    if (flags & 0x20u /* DPENUMSESSIONS_STOPASYNC */) {
+        s->stop_async_enum();
+        return DP_OK_;
     }
 
+    DPSESSIONDESC2_ req_sd{};
+    memcpy(&req_sd, dpsd_ptr, sizeof(req_sd));
+
+    std::vector<uint16_t> pw_u16;
+    if (ansi && req_sd.lpszPasswordA) {
+        std::string a;
+        for (size_t i = 0; i < 255; i++) {
+            char c = 0;
+            if (!tt_mem_readable(req_sd.lpszPasswordA + i, 1)) break;
+            memcpy(&c, req_sd.lpszPasswordA + i, 1);
+            if (!c) break;
+            a.push_back(c);
+        }
+        if (!a.empty()) {
+            for (unsigned char c : a) pw_u16.push_back((uint16_t)c);
+            pw_u16.push_back(0);
+        }
+    } else if (!ansi && req_sd.lpszPassword) {
+        for (size_t i = 0; i < 255; i++) {
+            uint16_t c = 0;
+            if (!tt_mem_readable(req_sd.lpszPassword + i, 2)) break;
+            memcpy(&c, req_sd.lpszPassword + i, 2);
+            if (!c) break;
+            pw_u16.push_back(c);
+        }
+        if (!pw_u16.empty()) pw_u16.push_back(0);
+    }
+
+    using EnumCb = BOOL (WINAPI *)(const DPSESSIONDESC2_ *, DWORD *, DWORD, void *);
+    auto cb = (EnumCb)cb_ptr;
+    DWORD cb_timeout = timeout ? timeout : 100;
+
+    if (flags & 0x10u /* DPENUMSESSIONS_ASYNC */) {
+        {
+            std::lock_guard<std::mutex> el(s->enum_mtx);
+            if (!s->enum_running.load(std::memory_order_acquire)) {
+                if (s->enum_thread.joinable()) s->enum_thread.join();
+                s->enum_stop.store(false, std::memory_order_release);
+                s->enum_running.store(true, std::memory_order_release);
+                GUID app_guid = req_sd.guidApplication;
+                std::vector<uint16_t> pw_copy = pw_u16;
+                DWORD period_ms = (timeout && timeout >= 50 && timeout <= 200) ? timeout : 80;
+                s->enum_thread = std::thread([s, app_guid, pw_copy, flags, period_ms]() {
+                    struct sockaddr_in laddr{};
+                    int lsock = dp4_open_enum_listener(&laddr);
+                    if (lsock < 0) { s->enum_running.store(false, std::memory_order_release); return; }
+                    std::vector<uint8_t> pkt = dp4_build_enum_req_pkt(laddr.sin_port, app_guid, pw_copy, flags);
+                    int64_t end_ms = dp_now_ms() + 30000;
+                    while (!s->enum_stop.load(std::memory_order_acquire) && dp_now_ms() < end_ms) {
+                        dp4_send_enum_udp(pkt);
+                        std::vector<DP4Obj::CachedSession> batch;
+                        dp4_collect_tcp_replies(lsock, (int64_t)period_ms, &s->enum_stop, batch);
+                        if (!batch.empty()) {
+                            std::lock_guard<std::mutex> l(s->mtx);
+                            for (auto &cs : batch) {
+                                bool dup = false;
+                                for (auto &ex : s->enum_cache) {
+                                    if (guid_eq(ex.sd.guidInstance, cs.sd.guidInstance)) {
+                                        ex = std::move(cs);
+                                        dup = true;
+                                        break;
+                                    }
+                                }
+                                if (!dup) s->enum_cache.push_back(std::move(cs));
+                            }
+                        }
+                    }
+                    close(lsock);
+                    s->enum_running.store(false, std::memory_order_release);
+                });
+            }
+        }
+        std::vector<DP4Obj::CachedSession> snap;
+        {
+            std::lock_guard<std::mutex> l(s->mtx);
+            snap = s->enum_cache;
+        }
+        bool stopped = false;
+        for (auto &cs : snap) {
+            DPSESSIONDESC2_ sd = cs.sd;
+            if (ansi) sd.lpszSessionNameA = (char *)cs.name_a.c_str();
+            else sd.lpszSessionName = cs.name_w.data();
+            if (!cb(&sd, &cb_timeout, 0, ctx)) { stopped = true; break; }
+        }
+        if (!stopped) cb(nullptr, &cb_timeout, 1 /* DPESC_TIMEDOUT */, ctx);
+        return DP_OK_;
+    }
+
+    s->stop_async_enum();
+    struct sockaddr_in laddr{};
+    int lsock = dp4_open_enum_listener(&laddr);
+    if (lsock < 0) return DP_OK_;
+
+    std::vector<uint8_t> pkt = dp4_build_enum_req_pkt(laddr.sin_port, req_sd.guidApplication, pw_u16, flags);
+    dp4_send_enum_udp(pkt);
+
+    int64_t wait_ms = timeout ? (int64_t)std::min<DWORD>(timeout, 150) : 100;
+    std::vector<DP4Obj::CachedSession> found;
+    dp4_collect_tcp_replies(lsock, wait_ms, nullptr, found);
     close(lsock);
-    if (!stopped && !(flags & 0x10u /* DPENUMSESSIONS_ASYNC */))
-        cb(nullptr, &cb_timeout, 1 /* DPESC_TIMEDOUT */, ctx);
+
+    {
+        std::lock_guard<std::mutex> l(s->mtx);
+        s->enum_cache = found;
+    }
+
+    bool stopped = false;
+    for (auto &cs : found) {
+        DPSESSIONDESC2_ sd = cs.sd;
+        if (ansi) sd.lpszSessionNameA = (char *)cs.name_a.c_str();
+        else sd.lpszSessionName = cs.name_w.data();
+        if (!cb(&sd, &cb_timeout, 0, ctx)) { stopped = true; break; }
+    }
+    if (!stopped) cb(nullptr, &cb_timeout, 1 /* DPESC_TIMEDOUT */, ctx);
     return DP_OK_;
 }
 

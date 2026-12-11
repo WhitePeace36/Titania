@@ -28,6 +28,9 @@
 #include <unordered_map>
 #include <vector>
 #include <sys/syscall.h>
+
+extern "C" DWORD tt_moniker_anti_count(void *m);
+extern "C" HRESULT tt_moniker_anti_create(DWORD n, void **out);
 #include <unistd.h>
 
 long tt_com_apartment(void); /* misc.cpp */
@@ -489,7 +492,11 @@ public:
         *out = nullptr;
         if (!right) return E_INVALIDARG;
         DWORD sys = 0;
-        if (right->IsSystemMoniker(&sys) == S_OK && sys == 3 /* MKSYS_ANTIMONIKER */) return S_OK;
+        if (right->IsSystemMoniker(&sys) == S_OK && sys == 3 /* MKSYS_ANTIMONIKER */) {
+            DWORD n = tt_moniker_anti_count(right);
+            if (n <= 1) return S_OK;
+            return tt_moniker_anti_create(n - 1, (void **)out);
+        }
         if (only_not_generic) return (HRESULT)0x800401E2; /* MK_E_NEEDGENERIC */
         return api<HRESULT (WINAPI *)(IMoniker *, IMoniker *, IMoniker **)>("ole32", "CreateGenericComposite")(this, right, out);
     }
@@ -704,7 +711,11 @@ public:
         *out = nullptr;
         if (!right) return E_INVALIDARG;
         DWORD sys = 0;
-        if (right->IsSystemMoniker(&sys) == S_OK && sys == 3) return S_OK;
+        if (right->IsSystemMoniker(&sys) == S_OK && sys == 3) {
+            DWORD n = tt_moniker_anti_count(right);
+            if (n <= 1) return S_OK;
+            return tt_moniker_anti_create(n - 1, (void **)out);
+        }
         if (only_not_generic) return (HRESULT)0x800401EA;
         return api<HRESULT (WINAPI *)(IMoniker *, IMoniker *, IMoniker **)>("ole32", "CreateGenericComposite")(this, right, out);
     }

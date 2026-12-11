@@ -1642,6 +1642,7 @@ static HRESULT parse_binary_xml_to_tree(const BYTE *buf, size_t len, XmlNode *bo
     size_t pos = 0;
     XmlNode *curParent = bof;
     ULONG depth = 0;
+    bool hasRoot = false;
     std::vector<NsScope> scopes;
 
     auto finish_element_attrs = [&](XmlNode *elem, ULONG elemDepth) -> HRESULT {
@@ -1659,11 +1660,13 @@ static HRESULT parse_binary_xml_to_tree(const BYTE *buf, size_t len, XmlNode *bo
 
     while (pos < len) {
         BYTE rec = buf[pos++];
+        if (rec == 0x00 && depth == 0 && hasRoot) break; /* Trailing NBFX padding after root element */
         if (rec == 0x01) { /* EndElement */
             if (depth == 0 || curParent == bof) return WS_E_INVALID_FORMAT;
             while (!scopes.empty() && scopes.back().depth == depth) scopes.pop_back();
             --depth;
             curParent = curParent->parent;
+            if (depth == 0) hasRoot = true;
             continue;
         }
         if (rec == 0x02) { /* Comment */
@@ -1780,6 +1783,7 @@ static HRESULT parse_binary_xml_to_tree(const BYTE *buf, size_t len, XmlNode *bo
                 while (!scopes.empty() && scopes.back().depth == depth) scopes.pop_back();
                 --depth;
                 curParent = curParent->parent;
+                if (depth == 0) hasRoot = true;
             }
             continue;
         }

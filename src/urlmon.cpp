@@ -3309,7 +3309,7 @@ public:
         if (!proto) {
             tt::IUnknown *cf_unk = nullptr;
             if (!session_find_namespace(*sess_, scheme_lo, &cf_unk, &clsid))
-                return INET_E_UNKNOWN_PROTOCOL_;
+                return (HRESULT)0x800401E4 /* MK_E_SYNTAX */;
             auto *cf = reinterpret_cast<IClassFactory_um *>(cf_unk);
             HRESULT hr = cf->CreateInstance(static_cast<IInternetBindInfo_um *>(&bi_to_), IID_IUnknown, (void **)&agg_unk);
             if (SUCCEEDED(hr) && agg_unk) {
@@ -3523,12 +3523,6 @@ public:
         if (!szUrl || !ppOInetProt) return E_INVALIDARG_;
         std::u16string u;
         if (!read_guest_wstr(szUrl, u)) return E_INVALIDARG_;
-        size_t colon = u.find(u':');
-        if (colon == std::u16string::npos || colon == 0) return INET_E_UNKNOWN_PROTOCOL_;
-        std::string scheme_lo = ascii_lower((const WCHAR *)u.c_str(), colon);
-        tt::IUnknown *cf_unk = nullptr;
-        if (!find_namespace(scheme_lo, &cf_unk, nullptr)) return INET_E_UNKNOWN_PROTOCOL_;
-        cf_unk->Release();
         auto *bp = new (std::nothrow) BindProtocolObj(this);
         if (!bp) return E_OUTOFMEMORY_;
         *ppOInetProt = static_cast<IInternetProtocol_um *>(bp);
@@ -4424,7 +4418,59 @@ public:
         *ppvResult = nullptr;
         if (!pbc) return E_INVALIDARG_;
         if (riid == IID_IStream_) return BindToStorage(pbc, pmkToLeft, riid, ppvResult);
-        return MK_E_UNAVAILABLE_;
+
+        IUri_ *u = get_uri_ref();
+        if (!u) return INET_E_INVALID_URL_;
+        DWORD scheme = URL_SCHEME_UNKNOWN_;
+        u->GetScheme(&scheme);
+        std::u16string url_str;
+        if (!iuri_get_str(u, Uri_PROPERTY_ABSOLUTE_URI_, url_str)) iuri_get_str(u, Uri_PROPERTY_DISPLAY_URI_, url_str);
+        u->Release();
+
+        IBindStatusCallback_ *bsc = get_bsc_from_bc(pbc);
+        DWORD pre_bindf = 0;
+        if (bsc) {
+            BINDINFO_ bi = {};
+            bi.cbSize = sizeof(bi);
+            bsc->GetBindInfo(&pre_bindf, &bi);
+            tt_ReleaseBindInfo(&bi);
+        }
+
+        HRESULT err = MK_E_UNAVAILABLE_;
+        if (scheme == URL_SCHEME_HTTP_ || scheme == URL_SCHEME_HTTPS_) {
+            auto iopen = api<HANDLE (WINAPI *)(const WCHAR *, DWORD, const WCHAR *, const WCHAR *, DWORD)>("wininet", "InternetOpenW");
+            auto iopenurl = api<HANDLE (WINAPI *)(HANDLE, const WCHAR *, const WCHAR *, DWORD, DWORD, DWORD_PTR)>("wininet", "InternetOpenUrlW");
+            auto iclose = api<BOOL (WINAPI *)(HANDLE)>("wininet", "InternetCloseHandle");
+            if (iopen && iopenurl && iclose) {
+                static const char16_t ua[] = u"Mozilla/4.0 (compatible; MSIE 7.0; Windows NT 10.0)";
+                HANDLE hInet = iopen((const WCHAR *)ua, 0, nullptr, nullptr, 0);
+                if (hInet) {
+                    HANDLE hUrl = iopenurl(hInet, (const WCHAR *)url_str.c_str(), nullptr, 0, 0x80000000u, 0);
+                    DWORD le = tt_get_last_error();
+                    if (hUrl) iclose(hUrl);
+                    else if (le == 12007 /* ERROR_INTERNET_NAME_NOT_RESOLVED */)
+                        err = (HRESULT)0x80072EE7; /* HRESULT_FROM_WIN32(ERROR_INTERNET_NAME_NOT_RESOLVED) */
+                    else
+                        err = INET_E_RESOURCE_NOT_FOUND_;
+                    iclose(hInet);
+                }
+            }
+        }
+        if (bsc) {
+            if (err != (HRESULT)0x80072EE7) {
+                SimpleBinding *bind = new (std::nothrow) SimpleBinding();
+                if (bind) {
+                    bsc->OnStartBinding(0xff, bind);
+                    bind->set_result(GUID{}, (DWORD)err);
+                    bsc->OnStopBinding(err, nullptr);
+                    bind->Release();
+                } else {
+                    bsc->OnStopBinding(err, nullptr);
+                }
+            }
+            bsc->Release();
+        }
+        return err;
     }
 
     HRESULT WINAPI BindToStorage(ttcom::IBindCtx *pbc, ttcom::IMoniker *pmkToLeft, const GUID &riid, void **ppvObj) override
