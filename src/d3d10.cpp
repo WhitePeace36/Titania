@@ -1377,8 +1377,8 @@ static HRESULT fx_matrix_xfer(EffectVarImpl *v, bool ok, float *d, UINT off, UIN
             for (UINT c = 0; c < cols; c++) {
                 size_t cell = eoff + (row_major ? ((size_t)r * 16u + (size_t)c * 4u) : ((size_t)c * 16u + (size_t)r * 4u));
                 size_t fi = (size_t)k * 16u + (transpose ? ((size_t)c * 4u + r) : ((size_t)r * 4u + c));
-                if (write) fx_write_elem(base + cell, v->type->ty, &d[fi], 3);
-                else fx_write_elem((BYTE *)&d[fi], 3, base + cell, v->type->ty);
+                if (write) memcpy(base + cell, &d[fi], 4);
+                else memcpy(&d[fi], base + cell, 4);
             }
         }
     }
@@ -1909,10 +1909,11 @@ static EffectTypeImpl *parse_type(const FxReader &r, EffectImpl *fx, UINT off, i
     if (base_ty == 1) { /* numeric */
         UINT np = 0;
         if (!r.rd32_u(off + 24, np)) return nullptr;
-        UINT nt = np & 7u, nc = (np >> 3) & 7u;
+        UINT nc = np & 7u, nt = (np >> 3) & 0x1fu;
         ty->rows = (np >> 8) & 7u;
         ty->cols = (np >> 11) & 7u;
-        ty->cls = nc == 1 ? 0u : nc == 2 ? 1u : nc == 3 ? 2u : nc == 4 ? 3u : 0u;
+        bool col_major = (np & (1u << 14)) != 0;
+        ty->cls = nc == 1 ? 0u : nc == 2 ? 1u : nc == 3 ? (col_major ? 3u : 2u) : 0u;
         ty->ty = nt == 1 ? 3u : nt == 2 ? 2u : nt == 3 ? 19u : nt == 4 ? 1u : 0u;
     } else if (base_ty == 2) { /* object */
         UINT ot = 0;

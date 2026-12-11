@@ -664,23 +664,21 @@ class TopoLoader final : public tt::Com<TopoLoader, IMFTopoLoader_> {
             }
             obj->Release();
             bool is_evr = false;
-            tt::IUnknown *gs = nullptr;
+            IMFGetService_ *gs = nullptr;
             if (ss->QueryInterface(IID_IMFGetService, (void **)&gs) >= 0 && gs) {
+                tt::IUnknown *vdc = nullptr;
+                if (gs->GetService(MR_VIDEO_RENDER_SERVICE, IID_IMFVideoDisplayControl, (void **)&vdc) >= 0 && vdc) {
+                    is_evr = true;
+                    vdc->Release();
+                }
                 gs->Release();
+            }
+            if (is_evr) {
                 UINT32 cur_sid = 0;
                 if (down->GetUINT32(MF_TOPONODE_STREAMID, &cur_sid) < 0) {
                     DWORD sid = 0;
                     if (ss->GetIdentifier(&sid) >= 0)
                         down->SetUINT32(MF_TOPONODE_STREAMID, sid);
-                }
-                IMFMediaSink_ *ms = nullptr;
-                if (ss->GetMediaSink(&ms) >= 0 && ms) {
-                    tt::IUnknown *vr = nullptr;
-                    if (ms->QueryInterface(IID_IMFVideoRenderer, (void **)&vr) >= 0 && vr) {
-                        is_evr = true;
-                        vr->Release();
-                    }
-                    ms->Release();
                 }
             }
             IMFMediaTypeHandler_ *h = nullptr;
@@ -688,10 +686,9 @@ class TopoLoader final : public tt::Com<TopoLoader, IMFTopoLoader_> {
             ss->Release();
             if (hr < 0) return hr;
             if (h->IsMediaTypeSupported(type, nullptr) >= 0) {
-                hr = h->SetCurrentMediaType(type);
                 h->Release();
-                if (hr >= 0) down->SetInputPrefType(in, type);
-                if (hr >= 0 && is_evr && up->type_ == MF_TOPOLOGY_SOURCESTREAM_NODE) {
+                down->SetInputPrefType(in, type);
+                if (is_evr && up->type_ == MF_TOPOLOGY_SOURCESTREAM_NODE) {
                     IMFTransform_ *copier = nullptr;
                     if (tt_mf_create_transform(type, &copier) >= 0 && copier) {
                         if (copier->SetOutputType(0, type, 0) >= 0)
@@ -699,25 +696,39 @@ class TopoLoader final : public tt::Com<TopoLoader, IMFTopoLoader_> {
                         copier->Release();
                     }
                 }
-                return hr;
+                return S_OK;
             }
             /* a Titania decoder/converter straight to one of the sink's types */
             IMFTransform_ *t = nullptr;
             hr = tt_mf_create_transform(type, &t);
             if (hr < 0) { h->Release(); return hr; }
             hr = MF_E_TOPO_CODEC_NOT_FOUND;
+            ULONGLONG src_fs = 0;
+            bool has_src_fs = type->GetUINT64(MF_MT_FRAME_SIZE, &src_fs) >= 0 && (src_fs >> 32) && (UINT)src_fs;
             for (IMFMediaType_ *want : sink_types(h)) {
-                if (hr < 0 && t->SetOutputType(0, want, 0) >= 0) {
-                    IMFMediaType_ *full = nullptr;
-                    t->GetOutputCurrentType(0, &full);
-                    if (full && type_covers(want, full) && h->IsMediaTypeSupported(full, nullptr) >= 0 && h->SetCurrentMediaType(full) >= 0) {
-                        down->SetInputPrefType(in, full);
-                        hr = S_OK;
-                    } else if (full && h->IsMediaTypeSupported(want, nullptr) >= 0 && h->SetCurrentMediaType(full) >= 0) {
-                        down->SetInputPrefType(in, full);
-                        hr = S_OK;
+                if (hr < 0) {
+                    IMFMediaType_ *cand = want;
+                    IMFMediaType_ *cloned = nullptr;
+                    ULONGLONG want_fs = 0;
+                    if (has_src_fs && want->GetUINT64(MF_MT_FRAME_SIZE, &want_fs) < 0 &&
+                        tt_mf_create_media_type(&cloned) >= 0 && cloned) {
+                        want->CopyAllItems(cloned);
+                        cloned->SetUINT64(MF_MT_FRAME_SIZE, src_fs);
+                        cand = cloned;
                     }
-                    if (full) full->Release();
+                    if (t->SetOutputType(0, cand, 0) >= 0) {
+                        IMFMediaType_ *full = nullptr;
+                        t->GetOutputCurrentType(0, &full);
+                        if (full && type_covers(want, full) && h->IsMediaTypeSupported(full, nullptr) >= 0) {
+                            down->SetInputPrefType(in, full);
+                            hr = S_OK;
+                        } else if (full && h->IsMediaTypeSupported(want, nullptr) >= 0) {
+                            down->SetInputPrefType(in, full);
+                            hr = S_OK;
+                        }
+                        if (full) full->Release();
+                    }
+                    if (cloned) cloned->Release();
                 }
                 want->Release();
             }
@@ -1763,6 +1774,7 @@ public:
             sd->GetStreamIdentifier(&b.stream_id);
             sd->Release();
             while (!cur->outputs_.empty() && cur->outputs_[0].node) {
+                DWORD in_idx = cur->outputs_[0].index;
                 cur = cur->outputs_[0].node;
                 tt::IUnknown *obj = nullptr;
                 cur->GetObject(&obj);
@@ -1772,7 +1784,18 @@ public:
                     if (obj->QueryInterface(IID_IMFTransform, (void **)&tr) >= 0) { b.transforms.push_back(tr); b.drained.push_back(false); }
                 } else if (cur->type_ == MF_TOPOLOGY_OUTPUT_NODE) {
                     obj->QueryInterface(IID_IMFStreamSink, (void **)&b.sink);
-                    if (b.sink) b.sink->GetMediaSink(&b.media_sink);
+                    if (b.sink) {
+                        IMFMediaType_ *pref = nullptr;
+                        if (cur->GetInputPrefType(in_idx, &pref) >= 0 && pref) {
+                            IMFMediaTypeHandler_ *h = nullptr;
+                            if (b.sink->GetMediaTypeHandler(&h) >= 0 && h) {
+                                h->SetCurrentMediaType(pref);
+                                h->Release();
+                            }
+                            pref->Release();
+                        }
+                        b.sink->GetMediaSink(&b.media_sink);
+                    }
                 }
                 obj->Release();
             }

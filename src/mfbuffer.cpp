@@ -257,16 +257,20 @@ HRESULT tt_mf_create_2d_buffer(DWORD width, DWORD height, DWORD code, bool botto
     UINT stride = tt_mf_video_stride(code, width, &yuv);
     if (!stride) return MF_E_INVALIDMEDIATYPE;
     if (yuv && bottom_up) return MF_E_INVALIDMEDIATYPE;
-    bool planar = code == fcc('Y','V','1','2') || code == fcc('I','4','2','0') || code == fcc('I','Y','U','V');
-    UINT align = planar || code == fcc('I','M','C','1') || code == fcc('I','M','C','2') || code == fcc('I','M','C','3') ||
-                 code == fcc('I','M','C','4') || code == fcc('N','V','1','1') ? 127 : 63;
+    bool planar = code == fcc('Y','V','1','2') || code == fcc('I','4','2','0') || code == fcc('I','Y','U','V') ||
+                  code == fcc('I','M','C','2') || code == fcc('I','M','C','4') || code == fcc('N','V','1','1');
+    UINT align = planar || code == fcc('I','M','C','1') || code == fcc('I','M','C','3') ? 127 : 63;
     uint64_t pitch = ((uint64_t)stride + align) & ~(uint64_t)align, plane, max;
     switch (code) {   /* the contiguous image, and the allocation at the aligned pitch */
     case fcc('I','M','C','1'): case fcc('I','M','C','3'):
         plane = (uint64_t)stride * height * 2; max = pitch * height * 2; break;
-    case fcc('N','V','1','2'): case fcc('Y','V','1','2'): case fcc('I','4','2','0'): case fcc('I','Y','U','V'):
-    case fcc('I','M','C','2'): case fcc('I','M','C','4'): case fcc('N','V','1','1'): case fcc('P','0','1','0'):
-        plane = (uint64_t)stride * height * 3 / 2; max = pitch * height * 3 / 2; break;
+    case fcc('Y','V','1','2'): case fcc('I','4','2','0'): case fcc('I','Y','U','V'):
+    case fcc('I','M','C','2'): case fcc('I','M','C','4'): case fcc('N','V','1','1'):
+        plane = (uint64_t)stride * height + (uint64_t)(stride / 2) * height;
+        max = pitch * height * 3 / 2; break;
+    case fcc('N','V','1','2'): case fcc('P','0','1','0'):
+        plane = (uint64_t)stride * height + (uint64_t)stride * (height / 2);
+        max = pitch * height * 3 / 2; break;
     default:
         plane = (uint64_t)stride * height; max = pitch * height; break;
     }

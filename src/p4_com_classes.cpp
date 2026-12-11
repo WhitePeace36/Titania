@@ -9043,6 +9043,7 @@ public:
         size_t bytes = 0;
         if (!tt::checked_mul((size_t)count, sizeof(DMO_OUTPUT_DATA_BUFFER_), &bytes)) return E_INVALIDARG;
         if (count > 0 && (!out || !tt_mem_writable(out, bytes))) return E_POINTER;
+        for (DWORD i = 0; i < count; i++) out[i].dwStatus = 0;
 
         IMediaBuffer_ *dst_buf = (count > 0) ? out[0].pBuffer : nullptr;
         if (dst_buf && !probe_com_ptr(dst_buf, 6)) return E_POINTER;
@@ -9055,13 +9056,58 @@ public:
             if (hr < 0) return hr;
             hr = dst_buf->GetBufferAndLength(&dst, &cur);
             if (hr < 0) return hr;
+            if (cur > max_len) return E_INVALIDARG;
         }
 
         std::vector<uint8_t> data;
         REFERENCE_TIME ts = 0, len = 0;
         DWORD fl = 0;
+        bool synth_aec = false;
+        DWORD aec_rate = 16000, aec_samples = 160, aec_frame_bytes = 0;
         pthread_mutex_lock(&mu_);
-        if (!has_queued_) { pthread_mutex_unlock(&mu_); return S_FALSE; }
+        if (!has_queued_) {
+            if (has_prop_store_ && dst_buf && !out_types_.empty() && out_types_[0].set && out_types_[0].fmt.size() >= 18) {
+                WORD ch = 0, bits = 0;
+                DWORD rate = 0;
+                memcpy(&ch, out_types_[0].fmt.data() + 2, 2);
+                memcpy(&rate, out_types_[0].fmt.data() + 4, 4);
+                memcpy(&bits, out_types_[0].fmt.data() + 14, 2);
+                bool feat_mode = false;
+                LONG feat_frame = 0;
+                static constexpr GUID kAecFmt = { 0x6f52c567, 0x0360, 0x4bd2, { 0x96, 0x17, 0xcc, 0xbf, 0x14, 0x21, 0xc9, 0x39 } };
+                for (const auto &e : props_) {
+                    if (e.key.fmtid == kAecFmt && e.val) {
+                        if (e.key.pid == 5 && e.val->val.vt == 11 /* VT_BOOL */) feat_mode = (e.val->val.boolVal != 0);
+                        else if (e.key.pid == 6 && e.val->val.vt == 3 /* VT_I4 */) feat_frame = e.val->val.lVal;
+                    }
+                }
+                DWORD sample_sz = (ch && bits >= 8) ? (DWORD)ch * (DWORD)(bits / 8u) : 2u;
+                DWORD fsamp = (feat_mode && feat_frame > 0) ? (DWORD)feat_frame :
+                              (rate == 8000 ? 80u : rate == 11025 ? 128u : rate == 16000 ? 160u : rate == 22050 ? 256u : (rate ? rate / 100u : 160u));
+                if (fsamp > 0 && fsamp <= 65536u && sample_sz > 0 && sample_sz <= 64u) {
+                    synth_aec = true;
+                    aec_rate = rate ? rate : 16000u;
+                    aec_samples = fsamp;
+                    aec_frame_bytes = fsamp * sample_sz;
+                }
+            }
+            pthread_mutex_unlock(&mu_);
+            if (!synth_aec) return S_FALSE;
+            if (max_len - cur < aec_frame_bytes) return E_FAIL;
+            if (!dst || !tt_mem_writable(dst + cur, aec_frame_bytes)) return E_POINTER;
+            memset(dst + cur, 0, aec_frame_bytes);
+            HRESULT hr = dst_buf->SetLength(cur + aec_frame_bytes);
+            if (hr < 0) return hr;
+            uint64_t dur = (uint64_t)aec_samples * 10000000ull / aec_rate;
+            if (cur > 0) {
+                out[0].rtTimelength = (REFERENCE_TIME)((uint64_t)out[0].rtTimelength + dur);
+            } else {
+                out[0].rtTimelength = (REFERENCE_TIME)dur;
+                uint64_t now = tt_qpc_100ns();
+                out[0].rtTimestamp = (REFERENCE_TIME)(now > 1 ? now - 1 : 0);
+            }
+            return S_OK;
+        }
         if (dst_buf) {
             if (max_len < queued_.size()) {
                 pthread_mutex_unlock(&mu_);
