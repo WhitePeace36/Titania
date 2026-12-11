@@ -908,6 +908,10 @@ static WINAPI BOOL sym_CryptImportKey(ULONG_PTR prov, const BYTE *data, DWORD le
     DWORD algid, kl; memcpy(&algid, data + 4, 4); memcpy(&kl, data + 8, 4);
     if (12 + (uint64_t)kl > len) return fail(NTE_BAD_KEY);
     if (algid == CALG_AES_) algid = kl == 16 ? CALG_AES_128_ : kl == 24 ? CALG_AES_192_ : kl == 32 ? CALG_AES_256_ : 0;
+    if (algid == 0x6602u /* CALG_RC2 */ && !(flags & 0x100u /* CRYPT_IPSEC_HMAC_KEY */)) {
+        unsigned max_kl = pv->base ? 7u : 16u;
+        if (kl < 5 || kl > max_kl) return fail(NTE_BAD_DATA_);
+    }
     if (sym_alg(algid) && !(flags & 0x100u /* CRYPT_IPSEC_HMAC_KEY */)) {   /* a cipher key: its length must suit the algorithm */
         unsigned want = sym_keylen(algid, 0, pv->base);
         if (algid == CALG_RC4_) {

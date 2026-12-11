@@ -531,8 +531,8 @@ bool write_variant_string(const std::u16string &s, bool is_null, DWORD buf_bytes
     WCHAR nul = 0;
     memcpy(str_dst + s.size(), &nul, sizeof(WCHAR));
     evt_variant v = {};
+    memcpy(&v, buf, sizeof(evt_variant));
     v.StringVal = str_dst;
-    v.Count = 0;
     v.Type = EVT_VAR_TYPE_STRING;
     memcpy(buf, &v, sizeof(evt_variant));
     return true;

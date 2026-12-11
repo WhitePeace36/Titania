@@ -430,6 +430,22 @@ HANDLE open_handle(const char16_t *server, const char16_t *name)
     int fd = ::open(path_of(e->log).c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);   /* (the store must be writable) */
     if (fd < 0) { delete e; tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
     ::close(fd);
+    /* Mirror a backing .evtx file in C:\Windows\System32\winevt\Logs\<log>.evtx (Windows creates it on log open) */
+    {
+        std::string safe;
+        for (char c : e->log) safe += (c == '/' || c == '\\' || c == '.') ? '_' : c;
+        if (!safe.empty()) {
+            char *wdir = tt_win_to_unix("C:\\Windows\\System32\\winevt");
+            if (wdir) { mkdir(wdir, 0755); free(wdir); }
+            char *ldir = tt_win_to_unix("C:\\Windows\\System32\\winevt\\Logs");
+            if (ldir) {
+                mkdir(ldir, 0755);
+                int efd = ::open((std::string(ldir) + "/" + safe + ".evtx").c_str(), O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+                if (efd >= 0) ::close(efd);
+                free(ldir);
+            }
+        }
+    }
     tt::ScopedLock l(lock);
     handles.push_back(e);
     return (HANDLE)e;

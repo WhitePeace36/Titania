@@ -1725,7 +1725,8 @@ public:
         HRESULT WINAPI get_Visible(BYTE *v) override { if (!v) return E_POINTER; *v = 0; return S_OK; }
         HRESULT WINAPI get_IsInputRedirected(BYTE *v) override { if (!v) return E_POINTER; *v = 0; return S_OK; }
     } statics{ this };
-    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override   /* a static object: references do not matter */
+    LONG refs_ = 1;
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out) return E_POINTER;
         *out = nullptr;
@@ -1734,10 +1735,16 @@ public:
         if (*piid == IID_IUnknown || *piid == IID_IInspectable || *piid == IID_IAgileObject || *piid == IID_IActivationFactory) *out = static_cast<tt::IActivationFactory *>(this);
         else if (*piid == IID_IGameBarStatics) *out = static_cast<IGameBarStatics *>(&statics);
         else return E_NOINTERFACE;
+        AddRef();
         return S_OK;
     }
-    ULONG WINAPI AddRef() override { return 2; }
-    ULONG WINAPI Release() override { return 1; }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (r > 1 && !__atomic_compare_exchange_n(&refs_, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+        return (ULONG)(r > 1 ? r - 1 : 1);
+    }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return tt_winrt_iids(c, g, { &IID_IActivationFactory, &IID_IGameBarStatics }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return class_name(u"Windows.Gaming.UI.GameBar", n); }
     HRESULT WINAPI GetTrustLevel(int *t) override { return trust(t); }

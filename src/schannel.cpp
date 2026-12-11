@@ -371,6 +371,7 @@ bool is_schannel(const std::string &n)
     return !strcasecmp(n.c_str(), "Microsoft Unified Security Protocol Provider") || !strcasecmp(n.c_str(), "Schannel") ||
            !strcasecmp(n.c_str(), "Default TLS SSP") || !strcasecmp(n.c_str(), "Microsoft TLS 1.0");
 }
+bool is_kerberos(const std::string &n) { return !strcasecmp(n.c_str(), "Kerberos"); }
 std::string u8(const WCHAR *w) { if (!w) return ""; tt::U8 s(w); return s.c_str() ? s.c_str() : ""; }
 /* bytes of complete TLS records at the start of p; *need: bytes still missing for the next one */
 size_t complete_records(const uint8_t *p, size_t n, size_t *need)
@@ -473,6 +474,15 @@ bool configure_ssl_peer(SSL *ssl, const std::string &target, bool manual)
 
 SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHandle *out, int64_t *expiry)
 {
+    if (is_kerberos(package)) {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return SEC_E_INVALID_PARAMETER;
+        if (!(use & 2 /* SECPKG_CRED_OUTBOUND */)) return SEC_E_NO_CREDENTIALS;
+        sch_cred *c = new (std::nothrow) sch_cred{};
+        if (!c) return SEC_E_INSUFFICIENT_MEMORY;
+        out->dwLower = (ULONG_PTR)c; out->dwUpper = CRED_MAGIC;
+        if (expiry && tt_mem_writable(expiry, sizeof(*expiry))) *expiry = 0x7FFFFFFFFFFFFFFFll;
+        return SEC_E_OK;
+    }
     if (!is_schannel(package)) { TT_TRACE("Schannel: AcquireCredentialsHandle(%s): unsupported package\n", package.c_str()); return SEC_E_SECPKG_NOT_FOUND; }
     if (!out) return SEC_E_INVALID_PARAMETER;
     if (!(use & 2 /* SECPKG_CRED_OUTBOUND */)) { TT_FIXME("Schannel: server credentials not implemented\n"); return SEC_E_NO_CREDENTIALS; }
@@ -520,6 +530,7 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
     if (!c) {
         sch_cred *cr = get_cred(cred);
         if (!cr) return SEC_E_INVALID_HANDLE;
+        if (!cr->ssl_ctx) return SEC_E_UNSUPPORTED_FUNCTION;
         c = new sch_ctx;
         c->cred = cr; c->target = target;
         c->min_ver = cr->min_ver; c->max_ver = cr->max_ver;
@@ -849,17 +860,34 @@ template <class P, class C> static P *pkg_info(int count)
     }
     return p;
 }
+template <class P, class C> static P *kerberos_pkg_info()
+{
+    static const char *const kName = "Kerberos";
+    static const char *const kComment = "Microsoft Kerberos V1.0";
+    size_t sz = sizeof(P) + (strlen(kName) + strlen(kComment) + 2) * sizeof(C);
+    P *p = (P *)out_alloc(sz);
+    if (!p) return nullptr;
+    C *s = (C *)(p + 1);
+    p->fCapabilities = 0x00073BBFu; p->wVersion = 1; p->wRPCID = 16; p->cbMaxToken = 48000;
+    p->Name = s; for (const char *q = kName; *q; q++) *s++ = (C)*q; *s++ = 0;
+    p->Comment = s; for (const char *q = kComment; *q; q++) *s++ = (C)*q; *s++ = 0;
+    return p;
+}
 static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoW(const WCHAR *name, SecPkgInfoW **info)
 {
     if (!info) return SEC_E_INVALID_PARAMETER;
-    if (!is_schannel(u8(name))) return SEC_E_SECPKG_NOT_FOUND;
+    std::string n = u8(name);
+    if (is_kerberos(n)) { *info = kerberos_pkg_info<SecPkgInfoW, WCHAR>(); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
+    if (!is_schannel(n)) return SEC_E_SECPKG_NOT_FOUND;
     *info = pkg_info<SecPkgInfoW, WCHAR>(1);
     return SEC_E_OK;
 }
 static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoA(const char *name, SecPkgInfoA **info)
 {
     if (!info) return SEC_E_INVALID_PARAMETER;
-    if (!name || !is_schannel(name)) return SEC_E_SECPKG_NOT_FOUND;
+    if (!name) return SEC_E_SECPKG_NOT_FOUND;
+    if (is_kerberos(name)) { *info = kerberos_pkg_info<SecPkgInfoA, char>(); return *info ? SEC_E_OK : SEC_E_INSUFFICIENT_MEMORY; }
+    if (!is_schannel(name)) return SEC_E_SECPKG_NOT_FOUND;
     *info = pkg_info<SecPkgInfoA, char>(1);
     return SEC_E_OK;
 }
@@ -886,7 +914,7 @@ static WINAPI SECURITY_STATUS tt_QueryCredentialsAttributesW(SecHandle *h, ULONG
 {
     sch_cred *c = get_cred(h);
     if (!c) return SEC_E_INVALID_HANDLE;
-    if (attr == 0x58 /* SECPKG_ATTR_SUPPORTED_PROTOCOLS */) {
+    if (attr == 0x58 /* SECPKG_ATTR_SUPPORTED_PROTOCOLS */ && c->ssl_ctx) {
         if (!buf) return SEC_E_INVALID_PARAMETER;
         DWORD p = 0;
         if (c->min_ver <= TLS1_VERSION) p |= SP_PROT_TLS1_0_CLIENT;

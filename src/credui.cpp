@@ -662,7 +662,11 @@ static WINAPI DWORD tt_CredUIPromptForCredentialsW(CREDUI_INFO_W_ *pUiInfo, cons
                                                    WCHAR *pszPassword, ULONG ulPasswordBufferSize,
                                                    BOOL *pfSave, DWORD dwFlags)
 {
-    (void)pContext; (void)dwAuthError; (void)dwFlags;
+    (void)pContext; (void)dwAuthError;
+    if ((dwFlags & 0x80u /* CREDUI_FLAGS_ALWAYS_SHOW_UI */) && !(dwFlags & 0x40000u /* CREDUI_FLAGS_GENERIC_CREDENTIALS */))
+        return 1004 /* ERROR_INVALID_FLAGS */;
+    if ((dwFlags & 0x40u /* CREDUI_FLAGS_SHOW_SAVE_CHECK_BOX */) && !pfSave)
+        return ERROR_INVALID_PARAMETER;
     if (pUiInfo) {
         if (!tt_mem_readable(pUiInfo, sizeof(CREDUI_INFO_W_)) || pUiInfo->cbSize < sizeof(CREDUI_INFO_W_))
             return ERROR_INVALID_PARAMETER;
@@ -688,7 +692,11 @@ static WINAPI DWORD tt_CredUIPromptForCredentialsA(CREDUI_INFO_A_ *pUiInfo, cons
                                                    char *pszPassword, ULONG ulPasswordBufferSize,
                                                    BOOL *pfSave, DWORD dwFlags)
 {
-    (void)pContext; (void)dwAuthError; (void)dwFlags;
+    (void)pContext; (void)dwAuthError;
+    if ((dwFlags & 0x80u /* CREDUI_FLAGS_ALWAYS_SHOW_UI */) && !(dwFlags & 0x40000u /* CREDUI_FLAGS_GENERIC_CREDENTIALS */))
+        return 1004 /* ERROR_INVALID_FLAGS */;
+    if ((dwFlags & 0x40u /* CREDUI_FLAGS_SHOW_SAVE_CHECK_BOX */) && !pfSave)
+        return ERROR_INVALID_PARAMETER;
     if (pUiInfo) {
         if (!tt_mem_readable(pUiInfo, sizeof(CREDUI_INFO_A_)) || pUiInfo->cbSize < sizeof(CREDUI_INFO_A_))
             return ERROR_INVALID_PARAMETER;

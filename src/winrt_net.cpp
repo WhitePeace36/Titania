@@ -1543,6 +1543,7 @@ class HostNameFactory final : public tt::IActivationFactory {
             return S_OK;
         }
     } statics_{ this };
+    LONG refs_ = 1;
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1550,14 +1551,19 @@ public:
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
         if (hr < 0) return hr;
         if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IActivationFactory) {
-            *out = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            *out = static_cast<tt::IActivationFactory *>(this); AddRef(); return S_OK;
         }
-        if (g == IID_IHostNameFactory_) { *out = static_cast<IHostNameFactory *>(&factory_); return S_OK; }
-        if (g == IID_IHostNameStatics_) { *out = static_cast<IHostNameStatics *>(&statics_); return S_OK; }
+        if (g == IID_IHostNameFactory_) { *out = static_cast<IHostNameFactory *>(&factory_); AddRef(); return S_OK; }
+        if (g == IID_IHostNameStatics_) { *out = static_cast<IHostNameStatics *>(&statics_); AddRef(); return S_OK; }
         return E_NOINTERFACE;
     }
-    ULONG WINAPI AddRef() override { return 2; }
-    ULONG WINAPI Release() override { return 1; }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (r > 1 && !__atomic_compare_exchange_n(&refs_, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+        return (ULONG)(r > 1 ? r - 1 : 1);
+    }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
     {
         return tt_winrt_iids(c, g, { &IID_IActivationFactory, &IID_IHostNameFactory_, &IID_IHostNameStatics_ });
@@ -1924,6 +1930,7 @@ class NetworkInformationFactory final : public tt::IActivationFactory {
             return S_OK;
         }
     } statics_{ this };
+    LONG refs_ = 1;
 public:
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -1931,13 +1938,18 @@ public:
         HRESULT hr = probe_qi_iid(tt_refiid_ptr(iid), out, &g);
         if (hr < 0) return hr;
         if (g == IID_IUnknown || g == IID_IInspectable || g == IID_IAgileObject || g == IID_IActivationFactory) {
-            *out = static_cast<tt::IActivationFactory *>(this); return S_OK;
+            *out = static_cast<tt::IActivationFactory *>(this); AddRef(); return S_OK;
         }
-        if (g == IID_INetworkInformationStatics_) { *out = static_cast<INetworkInformationStatics *>(&statics_); return S_OK; }
+        if (g == IID_INetworkInformationStatics_) { *out = static_cast<INetworkInformationStatics *>(&statics_); AddRef(); return S_OK; }
         return E_NOINTERFACE;
     }
-    ULONG WINAPI AddRef() override { return 2; }
-    ULONG WINAPI Release() override { return 1; }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (r > 1 && !__atomic_compare_exchange_n(&refs_, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+        return (ULONG)(r > 1 ? r - 1 : 1);
+    }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override
     {
         return tt_winrt_iids(c, g, { &IID_IActivationFactory, &IID_INetworkInformationStatics_ });

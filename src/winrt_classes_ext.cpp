@@ -4011,8 +4011,8 @@ class DisplayInformationFactory final : public tt::IActivationFactory {
         HRESULT WINAPI remove_DisplayContentsInvalidated(EventRegistrationToken) override { return S_OK; }
     };
     StaticsTearOff statics_;
-    ~DisplayInformationFactory() = default;
 public:
+    ~DisplayInformationFactory() = default;
     DisplayInformationFactory() { statics_.outer = this; }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
@@ -4026,9 +4026,56 @@ public:
         return E_NOINTERFACE;
     }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    ULONG WINAPI Release() override { return singleton_release(&refs_); }
     HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_IDisplayInformationStatics_ }); }
     HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Graphics.Display.DisplayInformation", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
+};
+
+/* Windows.UI.Core.CoreWindow static activation factory (ICoreWindowStatic) */
+TT_GUID(IID_ICoreWindowStatic_, 0x4d239005, 0x3c2a, 0x41b1, 0x90,0x22, 0x53,0x6b,0xb9,0xcf,0x93,0xb1);
+
+struct ICoreWindowStatic_ : tt::IInspectable {
+    virtual HRESULT WINAPI GetForCurrentThread(void **window) = 0;
+};
+
+class CoreWindowFactory final : public tt::IActivationFactory {
+    LONG refs_ = 1;
+    struct StaticsTearOff final : public ICoreWindowStatic_ {
+        CoreWindowFactory *outer = nullptr;
+        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
+        ULONG WINAPI AddRef() override { return outer->AddRef(); }
+        ULONG WINAPI Release() override { return outer->Release(); }
+        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
+        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
+        HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
+        HRESULT WINAPI GetForCurrentThread(void **window) override
+        {
+            if (!probe_out_ptr(window)) return E_POINTER;
+            /* Desktop threads have no UWP CoreApplicationView/CoreWindow attached (Windows returns S_OK + NULL). */
+            return S_OK;
+        }
+    };
+    StaticsTearOff statics_;
+public:
+    ~CoreWindowFactory() = default;
+    CoreWindowFactory() { statics_.outer = this; }
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id;
+        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IActivationFactory || id == IID_IAgileObject) {
+            AddRef(); *ppv = static_cast<tt::IActivationFactory *>(this); return S_OK;
+        }
+        if (id == IID_ICoreWindowStatic_) { AddRef(); *ppv = static_cast<ICoreWindowStatic_ *>(&statics_); return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { return singleton_release(&refs_); }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IActivationFactory, &IID_ICoreWindowStatic_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.UI.Core.CoreWindow", n); }
     HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
     HRESULT WINAPI ActivateInstance(tt::IInspectable **out) override { if (probe_out_ptr((void **)out)) return E_NOTIMPL; return E_POINTER; }
 };
@@ -10462,7 +10509,8 @@ TT_WINRT_CLASS(GeographicRegion,                u"Windows.Globalization.Geograph
 TT_WINRT_CLASS(GlobalizationPreferences,        u"Windows.System.UserProfile.GlobalizationPreferences",                              create_obj<GlobalizationPreferencesFactory>)
 TT_WINRT_CLASS(Language,                        u"Windows.Globalization.Language",                                                   create_obj<LanguageFactory>)
 TT_WINRT_CLASS(AdvancedColorInfo,               u"Windows.Graphics.Display.AdvancedColorInfo",                                       create_obj<AdvancedColorInfoFactory>)
-TT_WINRT_CLASS(DisplayInformation,              u"Windows.Graphics.Display.DisplayInformation",                                      create_obj<DisplayInformationFactory>)
+TT_WINRT_CLASS(DisplayInformation,              u"Windows.Graphics.Display.DisplayInformation",                                      get_singleton_obj<DisplayInformationFactory>)
+TT_WINRT_CLASS(CoreWindow,                      u"Windows.UI.Core.CoreWindow",                                                       get_singleton_obj<CoreWindowFactory>)
 TT_WINRT_CLASS(ClosedCaptionProperties,         u"Windows.Media.ClosedCaptioning.ClosedCaptionProperties",                           create_obj<ClosedCaptionPropertiesFactory>)
 TT_WINRT_CLASS(MediaTranscoder,                 u"Windows.Media.Transcoding.MediaTranscoder",                                      create_obj<MediaTranscoderFactory>)
 TT_WINRT_CLASS(SystemMediaTransportControls,    u"Windows.Media.SystemMediaTransportControls",                                       create_obj<SystemMediaTransportControlsFactory>)
@@ -10570,7 +10618,7 @@ DEFINE_WINRT_DLL_AF(win_glob,
 
 DEFINE_WINRT_DLL_AF(win_gfx,
     { u"Windows.Graphics.Display.AdvancedColorInfo", create_obj<AdvancedColorInfoFactory> },
-    { u"Windows.Graphics.Display.DisplayInformation", create_obj<DisplayInformationFactory> })
+    { u"Windows.Graphics.Display.DisplayInformation", get_singleton_obj<DisplayInformationFactory> })
 
 DEFINE_WINRT_DLL_AF(win_media,
     { u"Windows.Media.ClosedCaptioning.ClosedCaptionProperties", create_obj<ClosedCaptionPropertiesFactory> },
@@ -10612,6 +10660,7 @@ DEFINE_WINRT_DLL_AF(win_sysmfg,
     { u"Windows.System.Profile.SystemManufacturers.SmbiosInformation", create_obj<SmbiosInformationFactory> })
 
 DEFINE_WINRT_DLL_AF(win_ui,
+    { u"Windows.UI.Core.CoreWindow", get_singleton_obj<CoreWindowFactory> },
     { u"Windows.UI.ViewManagement.AccessibilitySettings", create_obj<AccessibilitySettingsFactory> },
     { u"Windows.UI.ViewManagement.InputPane", create_obj<InputPaneFactory> },
     { u"Windows.UI.ViewManagement.UISettings", create_obj<UISettingsFactory> },

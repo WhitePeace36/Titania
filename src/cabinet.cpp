@@ -99,10 +99,11 @@ static CDECL BOOL tt_FDIIsCabinet(void *h, INT_PTR hf, FDICABINETINFO_ *info)
     if (!info || !f->seek || !f->read) { set_erf(f, FDIERROR_NOT_A_CABINET); return FALSE; }
     DWORD saved_err = tt_get_last_error();
     LONG base = f->seek(hf, 0, 1 /* SEEK_CUR */);
+    if (base < 0) { set_erf(f, FDIERROR_NOT_A_CABINET); return FALSE; }
     tt_cab c;
-    cab_on_handle(c, f, hf, base < 0 ? 0 : base);
+    cab_on_handle(c, f, hf, base);
     bool ok = c.open();
-    f->seek(hf, base < 0 ? 0 : base, 0);
+    f->seek(hf, base, 0);
     tt_set_last_error(saved_err);
     if (!ok) { set_erf(f, FDIERROR_NOT_A_CABINET); return FALSE; }
     info->cbCabinet = (LONG)c.size; info->cFolders = (USHORT)c.folders.size(); info->cFiles = (USHORT)c.files.size();

@@ -1895,9 +1895,10 @@ static VirtDiskObj *virtdisk_get(HANDLE h, tt::Ref &ref)
 static WINAPI DWORD tt_OpenVirtualDisk(VIRTUAL_STORAGE_TYPE_ *vtype, const WCHAR *path, DWORD access_mask,
                                        DWORD flags, void *params, HANDLE *handle)
 {
-    (void)access_mask; (void)flags; (void)params;
+    (void)flags; (void)params;
     if (!vtype || !tt_mem_readable(vtype, sizeof(*vtype)) || !path || !tt_mem_readable(path, sizeof(WCHAR)) || !path[0] || !handle || !tt_mem_writable(handle, sizeof(*handle)))
         return ERROR_INVALID_PARAMETER;
+    if (access_mask & ~0x003F0000u) return ERROR_INVALID_PARAMETER;
     *handle = INVALID_HANDLE_VALUE;
     tt::U8 u(path);
     char *up = tt_win_to_unix(u.c_str());
@@ -1979,7 +1980,7 @@ static WINAPI DWORD tt_GetStorageDependencyInformation(HANDLE obj, DWORD flags, 
 {
     (void)flags;
     if (!obj || obj == INVALID_HANDLE_VALUE) return ERROR_INVALID_HANDLE;
-    if (!info || !tt_mem_writable(info, std::min<ULONG>(size, sizeof(*info)))) return ERROR_INVALID_PARAMETER;
+    if (!info || size == 0 || !tt_mem_writable(info, std::min<ULONG>(size, sizeof(*info)))) return ERROR_INVALID_PARAMETER;
     if (size < sizeof(STORAGE_DEPENDENCY_INFO_)) {
         if (used && tt_mem_writable(used, sizeof(*used))) *used = sizeof(STORAGE_DEPENDENCY_INFO_);
         return ERROR_INSUFFICIENT_BUFFER;

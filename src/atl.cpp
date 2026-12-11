@@ -492,7 +492,7 @@ class Registrar final : public tt::Com<Registrar, IRegistrar_> {
                     free(wd);
                 }
             } else if (ut == "D") {
-                DWORD dv = (DWORD)strtoul(vdata.c_str(), nullptr, 0);
+                DWORD dv = (DWORD)strtoul(vdata.c_str(), nullptr, 10);
                 atl_reg_set(hkey, wn, 4 /* REG_DWORD */, &dv, sizeof(dv));
             } else if (ut == "B") {
                 std::vector<BYTE> bin;

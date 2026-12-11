@@ -4824,11 +4824,16 @@ static WINAPI void *tt_CheckSumMappedFile(void *base, DWORD len, DWORD *header_s
     uint32_t sum = pe_partial_sum(b, len, 0);
     *header_sum = 0;
     void *nt = nullptr;
-    if (len >= 0x40 && b[0] == 'M' && b[1] == 'Z') {
-        uint32_t e = *(const uint32_t *)(b + 0x3C);
-        if ((uint64_t)e + 24 + 0x44 <= len && !memcmp(b + e, "PE\0\0", 4)) {
+    if ((len >= 0x40 || (len == 0 && tt_mem_readable(b, 0x40))) && b[0] == 'M' && b[1] == 'Z') {
+        uint32_t e = 0;
+        memcpy(&e, b + 0x3C, sizeof e);
+        bool hdr_ok = len > 0
+            ? ((uint64_t)e + 24 + 0x44 <= len)
+            : (e >= 0x40 && e <= 0x10000000u && tt_mem_readable(b + e, 24 + 0x44));
+        if (hdr_ok && !memcmp(b + e, "PE\0\0", 4)) {
             const uint8_t *cs = b + e + 24 + 64;   /* OptionalHeader.CheckSum (PE32 and PE32+) */
-            uint32_t stored = *(const uint32_t *)cs;
+            uint32_t stored = 0;
+            memcpy(&stored, cs, sizeof stored);
             *header_sum = stored;
             /* take the field's two words out again (one's complement subtraction) */
             for (int w = 0; w < 2; w++) {

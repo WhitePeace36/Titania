@@ -167,7 +167,9 @@ int main(int argc, char **argv)
     PSecPkgInfoA pi = NULL;
     CHECK(QuerySecurityPackageInfoA((SEC_CHAR *)UNISP_NAME_A, &pi) == SEC_E_OK && pi && pi->cbMaxToken >= 16384, "package info");
     if (pi) FreeContextBuffer(pi);
-    CHECK(QuerySecurityPackageInfoA((SEC_CHAR *)"Kerberos", &pi) == SEC_E_SECPKG_NOT_FOUND, "no Kerberos");
+    CHECK(QuerySecurityPackageInfoA((SEC_CHAR *)"Kerberos", &pi) == SEC_E_OK && pi && pi->cbMaxToken >= 16384, "Kerberos info");
+    if (pi) { FreeContextBuffer(pi); pi = NULL; }
+    CHECK(QuerySecurityPackageInfoA((SEC_CHAR *)"NoSuchPkg", &pi) == SEC_E_SECPKG_NOT_FOUND, "unknown package");
 
     /* manual validation: connect, check the server certificate ourselves */
     SCHANNEL_CRED sc = { 0 };

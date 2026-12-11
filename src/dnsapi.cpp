@@ -922,7 +922,7 @@ bool record_eq(const DNS_RECORD_ *a, const DNS_RECORD_ *b)
  * return DNS_ERROR_BAD_PACKET; question-only queries (QR=0) return 0 with *out == nullptr (Windows parity). */
 DWORD extract(const BYTE *msg, size_t len, int cs, DNS_RECORD_ **out)
 {
-    if (!msg || !out || len < sizeof(DNS_HEADER_)) return ERROR_INVALID_PARAMETER;
+    if (!msg || !out || len <= sizeof(DNS_HEADER_)) return ERROR_INVALID_PARAMETER;
     if (!tt_mem_readable(msg, len) || !tt_mem_writable(out, sizeof *out)) return ERROR_INVALID_PARAMETER;
     *out = nullptr;
     DNS_HEADER_ h; memcpy(&h, msg, sizeof h);

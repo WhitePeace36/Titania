@@ -6839,10 +6839,43 @@ static WINAPI HRESULT tt_p123_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_p123_DllRegisterServer(void) { return S_OK; }
 static WINAPI HRESULT tt_p123_DllUnregisterServer(void) { return S_OK; }
 
+namespace tt_p123_com {
+class DirectDrawClassFactory final : public IClassFactory_ {
+    LONG refs_ = 1;   /* static singleton: DLL holds reference 1 */
+public:
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IClassFactory_ });
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        LONG r = __atomic_load_n(&refs_, __ATOMIC_ACQUIRE);
+        while (r > 1 && !__atomic_compare_exchange_n(&refs_, &r, r - 1, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
+        return (ULONG)(r > 1 ? r - 1 : 1);
+    }
+    HRESULT WINAPI CreateInstance(IUnknown *outer, const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        *out = nullptr;
+        if (outer) return CLASS_E_NOAGGREGATION;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid) return E_INVALIDARG;
+        return create_simple<DirectDrawFactoryObj>(*piid, out);
+    }
+    HRESULT WINAPI LockServer(BOOL) override { return S_OK; }
+};
+} // namespace tt_p123_com
+
 static WINAPI HRESULT tt_ddrawex_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
 {
-    static const GUID *const kList[] = { &CLSID_DirectDrawFactory_ };
-    return dll_get_class_object_checked(kList, 1, clsid, iid, out);
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    if (!clsid || !iid || !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID)))
+        return E_INVALIDARG;
+    if (!(*clsid == CLSID_DirectDrawFactory_)) return CLASS_E_CLASSNOTAVAILABLE_;
+    static tt_p123_com::DirectDrawClassFactory g_ddrawex_cf;
+    return g_ddrawex_cf.QueryInterface(*iid, out);
 }
 
 static WINAPI HRESULT tt_winhttp_DllGetClassObject(const GUID *clsid, const GUID *iid, void **out)
