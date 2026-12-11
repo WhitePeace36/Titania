@@ -426,7 +426,7 @@ static bool class_set_menu(tt_class *c, const void *name, bool unicode)
 /* Unregistered classes, taken again by the next registration (registering and unregistering in a loop leaked them).
  * Their structs stay classes for good: a window being destroyed or a walk without win_lock may still look at one. */
 static tt_class *class_pool;
-static ATOM class_atom_last = 0xC01C;   /* the last one given (0xC001..0xC01C are Windows pinned user atoms); win_lock */
+static ATOM class_atom_last = 0xDFFF;   /* dynamic class atoms occupy 0xE000..0xFFFF (disjoint from pinned 0xC001..0xC01C and user atoms 0xC01D..0xDFFF); win_lock */
 static unsigned class_serial;
 /* a struct for a class of that name, its atom set; NULL: no memory or no atom left. A name keeps its atom while
  * anything remembers it (next_atom++ wrapped to 0, "failed", after 16384 registrations). win_lock held */
@@ -438,8 +438,8 @@ static tt_class *class_alloc(const WCHAR *name)
     for (const auto &p : pinned_sys_classes) if (!atom && !wcscmp_ci((const WCHAR *)p.name, name)) atom = p.atom;
     for (tt_class *c = classes; c && !atom; c = c->next) if (!wcscmp_ci(c->name, name)) atom = c->atom;   /* another module's */
     if (!*pp) pp = &class_pool;
-    for (int tries = 0; !atom && tries < 0x3FE4; tries++) {
-        class_atom_last = class_atom_last == 0xFFFF ? 0xC01D : (ATOM)(class_atom_last + 1);
+    for (int tries = 0; !atom && tries < 0x2000; tries++) {
+        class_atom_last = class_atom_last == 0xFFFF ? 0xE000 : (ATOM)(class_atom_last + 1);
         atom = class_atom_last;
         for (tt_class *list : { classes, class_pool }) for (tt_class *c = list; c; c = c->next) if (c->atom == atom) { atom = 0; break; }
     }

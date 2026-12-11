@@ -186,8 +186,8 @@ static void test_listview_report(void)
     CHECK(ListView_GetItem(lv, &it) && !wcscmp(buf, L"ga") && it.lParam == 3);   /* truncated to the buffer */
     it.iItem = 9;
     CHECK(!ListView_GetItem(lv, &it));
-    it.iItem = 0; it.iSubItem = 5;
-    CHECK(!ListView_GetItem(lv, &it));   /* no such column */
+    it.iItem = 0; it.iSubItem = 5; buf[0] = L'X'; buf[1] = 0;
+    CHECK(ListView_GetItem(lv, &it) && !wcscmp(buf, L"") && it.lParam == 1);   /* Windows/Wine parity: out-of-range subitem succeeds with empty text */
     LVITEMW cb = { LVIF_TEXT }; cb.iItem = 3; cb.pszText = LPSTR_TEXTCALLBACKW;
     CHECK(ListView_InsertItem(lv, &cb) == 3 && !wcscmp(text_of(lv, 3, 0), L"item3"));   /* asked from the parent */
     CHECK(ListView_DeleteItem(lv, 3));

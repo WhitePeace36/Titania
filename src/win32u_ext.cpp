@@ -2464,7 +2464,7 @@ static WINAPI ULONG tt_NtUserGetAtomName(WORD atom, UNICODE_STRING *name)
         while (p[n] && n < 255) { tmp[n] = (WCHAR)p[n]; n++; }
         tmp[n] = 0;
         found = true;
-    } else if (atom >= 0xC01Du && tt_user32_class_atom_name(atom, tmp, 256, &n) && n > 0) {
+    } else if (atom >= 0xE000u && tt_user32_class_atom_name(atom, tmp, 256, &n) && n > 0) {
         found = true;
     } else {
         int ua = tt_user_atom_lookup(atom, tmp, 256);

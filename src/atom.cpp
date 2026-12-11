@@ -431,9 +431,10 @@ static NTST shared_add(int which, const WCHAR *name, size_t len, ATOM_ *atom)
         *atom = (ATOM_)(MAXINTATOM_ + i);
         return ST_SUCCESS;
     }
-    uint32_t used = t->used < MAX_ATOMS ? t->used : MAX_ATOMS, k = which == 1 ? 0x1Du : 0u;
+    uint32_t limit = which == 1 ? 0x2000u : (uint32_t)MAX_ATOMS;
+    uint32_t used = t->used < limit ? t->used : limit, k = which == 1 ? 0x1Du : 0u;
     while (k < used && t->e[k].refs) k++;
-    if (k >= MAX_ATOMS) return ST_NO_MEMORY;
+    if (k >= limit) return ST_NO_MEMORY;
     shared_entry &e = t->e[k];
     /* fill the entry while it is unused, then publish it with its first reference */
     memcpy(e.name, n, len * 2); e.name[len] = 0;

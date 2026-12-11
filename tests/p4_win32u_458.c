@@ -464,11 +464,10 @@ static void test_win32u_user(HMODULE w32)
     INT cn_len = pGetClsName(hw, FALSE, &us_cn);
     CHECK(cn_len == (INT)wcslen(cls_str) && wcscmp(cn_buf, cls_str) == 0);
 
-    ATOM ga = GlobalAddAtomW(L"TitaniaP458Atom");
+    ATOM ga = (ATOM)RegisterClipboardFormatW(L"TitaniaP458Atom");
     WCHAR an_buf[64] = { 0 };
     W32_US us_an = { 0, sizeof an_buf, an_buf };
     CHECK(ga != 0 && pGetAtomName(ga, &us_an) == 15 && wcscmp(an_buf, L"TitaniaP458Atom") == 0);
-    GlobalDeleteAtom(ga);
 
     /* AlterWindowStyle, SetWindowLong/Ptr, CallHwndParam */
     pSetWinLongPtr(hw, GWLP_USERDATA, (LONG_PTR)0x13579, FALSE);
@@ -802,14 +801,13 @@ static void test_round2_regressions(HMODULE w32)
     CHECK(pDeleteObj(dbr));
 
     /* M1: truncation returns copied length, tiny buffer returns 0 + ERROR_INSUFFICIENT_BUFFER */
-    ATOM ta = GlobalAddAtomW(L"TitaniaTruncAtom");
+    ATOM ta = (ATOM)RegisterClipboardFormatW(L"TitaniaTruncAtom");
     WCHAR tiny[3] = { 0, 0, 0 };
     W32_US us_tiny = { 0, sizeof tiny, tiny };
     CHECK(pGetAtomName(ta, &us_tiny) == 2 && wcscmp(tiny, L"Ti") == 0);
     W32_US us_zero = { 0, 0, tiny };
     SetLastError(0);
     CHECK(pGetAtomName(ta, &us_zero) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
-    GlobalDeleteAtom(ta);
 
     /* M2: NtUserGetProcessDpiAwarenessContext ignores thread DPI override */
     ULONG proc_dpi_before = pGetProcDpi(NULL);
