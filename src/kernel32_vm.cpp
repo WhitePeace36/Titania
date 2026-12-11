@@ -4,6 +4,8 @@
 #include <algorithm>
 #include <link.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/uio.h>
 
 #ifndef PR_SET_VMA
@@ -347,6 +349,17 @@ static int win_to_prot(DWORD p)
     }
 }
 
+static int vm_cow_armed;   /* atomic: set once any MEM_MAPPED/MEM_IMAGE PAGE_WRITECOPY page is armed */
+static int win_to_prot_cow(DWORD p, bool cow_ro)
+{
+    if (p & 0x100) { __atomic_store_n(&vm_guards, 1, __ATOMIC_RELAXED); return PROT_NONE; }
+    if (cow_ro && ((p & 0xFF) == 0x08 || (p & 0xFF) == 0x80)) {
+        __atomic_store_n(&vm_cow_armed, 1, __ATOMIC_RELAXED);
+        return (p & 0xFF) == 0x80 ? (PROT_READ | PROT_EXEC) : PROT_READ;
+    }
+    return win_to_prot(p);
+}
+
 static region_node *region_insert(region r)
 {
     region_node *n = region_node_alloc();
@@ -466,7 +479,7 @@ static void region_merge_next(region_node *n)
 /* set the protection (and the state, unless 0) of [a, a+len) across however many regions it
  * covers: overlapping regions are split at the edges, each piece keeps its allocation, and
  * identical adjacent pieces are coalesced back together */
-static void region_set(uint8_t *a, size_t len, DWORD prot, DWORD state)
+static void region_set(uint8_t *a, size_t len, DWORD prot, DWORD state, uint8_t flag_or = 0)
 {
     if (!len) return;
     uint8_t *end = a + len;
@@ -478,29 +491,32 @@ static void region_set(uint8_t *a, size_t len, DWORD prot, DWORD state)
         region r = n->r;
         uint8_t *rb = r.base, *re = r.base + r.size;
         DWORD ns = state ? state : r.state;
-        if (r.prot == prot && r.state == ns) {
+        uint8_t nf = (uint8_t)(r.flags | flag_or);
+        if (r.prot == prot && r.state == ns && r.flags == nf) {
             last_mod = region_merge_prev(n);
             n = nxt;
             continue;
         }
         if (rb < a && re > end) {
             n->r.size = (size_t)(a - rb);
-            region_insert((region){ a, r.alloc_base, (size_t)(end - a), prot, r.type, r.alloc_prot, ns, r.flags });
+            region_insert((region){ a, r.alloc_base, (size_t)(end - a), prot, r.type, r.alloc_prot, ns, nf });
             region_insert((region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags });
             return;
         } else if (rb < a) {
             n->r.size = (size_t)(a - rb);
-            last_mod = region_merge_prev(region_insert((region){ a, r.alloc_base, (size_t)(re - a), prot, r.type, r.alloc_prot, ns, r.flags }));
+            last_mod = region_merge_prev(region_insert((region){ a, r.alloc_base, (size_t)(re - a), prot, r.type, r.alloc_prot, ns, nf }));
         } else if (re > end) {
             n->r.size = (size_t)(end - rb);
             n->r.prot = prot;
             n->r.state = ns;
+            n->r.flags = nf;
             region_insert((region){ end, r.alloc_base, (size_t)(re - end), r.prot, r.type, r.alloc_prot, r.state, r.flags });
             region_merge_prev(n);
             return;
         } else {
             n->r.prot = prot;
             n->r.state = ns;
+            n->r.flags = nf;
             last_mod = region_merge_prev(n);
         }
         n = nxt;
@@ -603,7 +619,8 @@ static bool guard_consume_locked(uintptr_t a)
     if (n->r.state != MEM_COMMIT || !(n->r.prot & 0x100)) return false;
     uint8_t *page = (uint8_t *)(a & ~(uintptr_t)0xFFF);
     DWORD np = n->r.prot & ~0x100u;
-    mprotect(page, 4096, win_to_prot(np));
+    bool cow_ro = (n->r.type == 0x40000 || n->r.type == MEM_IMAGE) && !(n->r.flags & 64);
+    mprotect(page, 4096, win_to_prot_cow(np, cow_ro));
     region_set(page, 4096, np, 0);
     return true;
 }
@@ -874,23 +891,45 @@ extern "C" void *tt_stack_zone_return(tt_thread *t, void **addr)
  *   4  as 1, but the guard was the last one a stack the program reserved has room for: the program gets
  *      STATUS_STACK_OVERFLOW instead
  *   0  anything else */
+/* Copy-on-write write fault on a MEM_MAPPED / MEM_IMAGE PAGE_WRITECOPY or PAGE_EXECUTE_WRITECOPY
+ * page (mem_lock held, async-signal-safe): privatizes the single 4 KiB page via MAP_PRIVATE|MAP_ANONYMOUS
+ * and transitions its Windows protection to PAGE_READWRITE / PAGE_EXECUTE_READWRITE with COW_DIRTY (flag 64). */
+static bool cow_fault_locked(void *addr)
+{
+    region_node *n = region_find(addr);
+    if (!n || n->r.state != MEM_COMMIT || (n->r.prot & 0x100)) return false;
+    DWORD acc = n->r.prot & 0xFF;
+    if (acc != 0x08 && acc != 0x80) return false;
+    if (n->r.type != 0x40000 /* MEM_MAPPED */ && n->r.type != MEM_IMAGE) return false;
+    uint8_t *page = (uint8_t *)((uintptr_t)addr & ~(uintptr_t)0xFFF);
+    DWORD np = (n->r.prot & ~0xFFu) | (acc == 0x80 ? 0x40u : 0x04u);
+    uint8_t saved[4096];
+    memcpy(saved, page, sizeof saved);
+    if (mmap(page, 4096, win_to_prot(np), MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) != page) return false;
+    memcpy(page, saved, sizeof saved);
+    region_set(page, 4096, np, 0, 64 /* COW_DIRTY */);
+    return true;
+}
 static bool rview_fault(void *addr, int write);
 extern "C" int tt_vm_fault(void *addr, tt_thread *t, int write, uintptr_t sp)
 {
-    if (__atomic_load_n(&vm_guards, __ATOMIC_RELAXED) && __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) != pthread_self()) {
+    if ((__atomic_load_n(&vm_guards, __ATOMIC_RELAXED) || (write && __atomic_load_n(&vm_cow_armed, __ATOMIC_RELAXED)))
+        && __atomic_load_n(&mem_owner, __ATOMIC_RELAXED) != pthread_self()) {
         mem_lock_enter();
         region_in_fault = true;
-        bool g = guard_consume_locked((uintptr_t)addr), now_ok = false;
+        bool g = __atomic_load_n(&vm_guards, __ATOMIC_RELAXED) ? guard_consume_locked((uintptr_t)addr) : false;
         int grown = g ? stack_grow_locked(t, (uintptr_t)addr, sp) : 0;
+        bool cow = (!g && write && __atomic_load_n(&vm_cow_armed, __ATOMIC_RELAXED)) ? cow_fault_locked(addr) : false;
         region_in_fault = false;
-        if (!g) {   /* another thread took the guard off (its fault, VirtualProtect) between this fault and now */
+        bool now_ok = false;
+        if (!g && !cow) {   /* another thread took the guard off (its fault, VirtualProtect) between this fault and now */
             region_node *n = region_find(addr);
             DWORD acc = n && n->r.state == MEM_COMMIT && !(n->r.prot & 0x100) ? n->r.prot & 0xFF : 0x01;
-            now_ok = acc != 0x01 && (!write || acc == 0x04 || acc == 0x08 || acc == 0x40 || acc == 0x80);
+            now_ok = acc != 0x01 && (!write || acc == 0x04 || acc == 0x40);
             if (!n) for (uintptr_t p : hguard_lifted) if (p && p == ((uintptr_t)addr & ~(uintptr_t)0xFFF)) now_ok = true;
         }
         mem_lock_leave();
-        if (grown == 1) return 3;
+        if (cow || grown == 1) return 3;
         if (g) return grown == 2 ? 4 : 1;
         if (now_ok) {   /* the access is retried; not forever, should the pages not be what the table says */
             static __thread uintptr_t last; static __thread int n;
@@ -982,6 +1021,10 @@ void tt_memory_register_flags(void *base, size_t size, DWORD prot, DWORD type, v
     region_carve(((uint8_t*)base), size);   /* a section registered after its image: no overlaps */
     /* images: Windows reports the protection the image section was mapped with, PAGE_EXECUTE_WRITECOPY (bug: each section's own) */
     region_insert((region){ ((uint8_t*)base), ((uint8_t*)alloc_base), size, prot, type, type == MEM_IMAGE ? 0x80u : prot, MEM_COMMIT, flags });
+    if (type == 0x40000 /* MEM_MAPPED */ && ((prot & 0xFF) == 0x08 || (prot & 0xFF) == 0x80)) {
+        mprotect(base, size, win_to_prot_cow(prot, true));
+        region_ensure_slack_locked();
+    }
     mem_lock_leave();
 }
 void tt_memory_register(void *base, size_t size, DWORD prot, DWORD type, void *alloc_base)
@@ -1650,19 +1693,50 @@ bool tt_valid_protect_prot(DWORD p)
     DWORD acc = p & 0xFF;
     return tt_valid_alloc_prot(acc == 0x08 ? (p & ~0xFFu) | 0x04 : acc == 0x80 ? (p & ~0xFFu) | 0x40 : p);
 }
-/* Whether new_prot exceeds or conflicts with a MEM_MAPPED view's maximum protection (alloc_prot).
- * Separates copy-on-write (PAGE_WRITECOPY/PAGE_EXECUTE_WRITECOPY) from shared read-write
- * (PAGE_READWRITE/PAGE_EXECUTE_READWRITE), matching Windows STATUS_SECTION_PROTECTION semantics. */
+/* Whether new_prot exceeds a MEM_MAPPED / MEM_IMAGE view's maximum protection (alloc_prot).
+ * Matches Windows is_compatible_protection: PAGE_WRITECOPY requires only READ, PAGE_EXECUTE_WRITECOPY
+ * and PAGE_EXECUTE require READ | EXECUTE, PAGE_READWRITE requires READ | WRITE. */
+static DWORD vm_prot_access_bits(DWORD p)
+{
+    switch (p & 0xFF) {
+    case 0x02: case 0x08: return 1;                 /* READONLY, WRITECOPY -> READ */
+    case 0x04: return 3;                            /* READWRITE -> READ | WRITE */
+    case 0x10: case 0x20: case 0x80: return 5;      /* EXECUTE, EXECUTE_READ, EXECUTE_WRITECOPY -> READ | EXEC */
+    case 0x40: return 7;                            /* EXECUTE_READWRITE -> READ | WRITE | EXEC */
+    default: return 0;                              /* NOACCESS */
+    }
+}
 static bool mapped_prot_exceeds(DWORD alloc_prot, DWORD new_prot)
 {
-    DWORD ap = alloc_prot & 0xFF, np = new_prot & 0xFF;
-    if (win_to_prot(np) & ~win_to_prot(ap)) return true;
-    bool alloc_cow = (ap == 0x08 || ap == 0x80);
-    bool req_cow   = (np == 0x08 || np == 0x80);
-    bool req_rw    = (np == 0x04 || np == 0x40);
-    if (alloc_cow && req_rw) return true;
-    if (!alloc_cow && req_cow) return true;
-    return false;
+    DWORD aa = vm_prot_access_bits(alloc_prot);
+    DWORD na = vm_prot_access_bits(new_prot);
+    return (aa & na) != na;
+}
+/* Whether a regular file (dev, ino) currently has an open section handle or mapped view (ERROR_USER_MAPPED_FILE). */
+bool tt_vm_file_is_mapped(dev_t dev, ino_t ino)
+{
+    HANDLE hs[4096];
+    int nh = tt_handle_enum(hs, (int)(sizeof hs / sizeof hs[0]), false);
+    for (int i = 0; i < nh; i++) {
+        tt::Ref o = tt::handle(hs[i], TT_OBJ_MAPPING);
+        if (!o || o->u.mapping.fd < 0) continue;
+        struct stat st;
+        if (!fstat(o->u.mapping.fd, &st) && st.st_dev == dev && st.st_ino == ino) return true;
+    }
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return false;
+    char line[512];
+    bool found = false;
+    while (fgets(line, sizeof line, f)) {
+        unsigned long long s, e, off, mino;
+        unsigned maj, min;
+        char perms[8];
+        if (sscanf(line, "%llx-%llx %7s %llx %x:%x %llu", &s, &e, perms, &off, &maj, &min, &mino) == 7 && mino) {
+            if (makedev(maj, min) == dev && (ino_t)mino == ino) { found = true; break; }
+        }
+    }
+    fclose(f);
+    return found;
 }
 /* VirtualAlloc's work, the error in *err (no TEB needed: the handle broker serves VirtualAllocEx from other processes) */
 void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *err)
@@ -1683,10 +1757,26 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
     }
     /* PAGE_GUARD goes with an access: not with PAGE_NOACCESS (Windows: ERROR_INVALID_PARAMETER) */
     if ((type & MEM_COMMIT) && (prot & 0x100) && (prot & 0xFF) == 0x01) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
+    /* Reject unknown allocation type bits (e.g. AT_ROUND_TO_PAGE 0x40000000). */
+    if (type & ~0x217C7000u) { *err = ERROR_INVALID_PARAMETER; return NULL; }
     /* MEM_WRITE_WATCH (src/writewatch.cpp) only with a new reservation */
     if ((type & 0x200000) && !(type & MEM_RESERVE)) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
-    /* MEM_PHYSICAL (0x400000): AWE reservation — only with MEM_RESERVE, never MEM_COMMIT */
-    if ((type & 0x400000) && (!(type & MEM_RESERVE) || (type & MEM_COMMIT))) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
+    /* MEM_LARGE_PAGES (0x20000000): with MEM_PHYSICAL allows MEM_RESERVE[|MEM_COMMIT] and 64 KiB alignment;
+     * without MEM_PHYSICAL requires MEM_RESERVE|MEM_COMMIT, 2 MiB alignment, and SeLockMemoryPrivilege. */
+    if (type & MEM_LARGE_PAGES) {
+        if (type & 0x400000 /* MEM_PHYSICAL */) {
+            if (!(type & MEM_RESERVE) || (bytes & 0xFFFF)) { *err = ERROR_INVALID_PARAMETER; return NULL; }
+        } else {
+            if ((type & (MEM_RESERVE | MEM_COMMIT)) != (MEM_RESERVE | MEM_COMMIT) || (bytes & 0x1FFFFF)) {
+                *err = ERROR_INVALID_PARAMETER; return NULL;
+            }
+            *err = 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
+            return NULL;
+        }
+    } else if ((type & 0x400000) && (!(type & MEM_RESERVE) || (type & MEM_COMMIT))) {
+        /* MEM_PHYSICAL (0x400000): AWE reservation — only with MEM_RESERVE, never MEM_COMMIT (unless MEM_LARGE_PAGES) */
+        *err = (ERROR_INVALID_PARAMETER); return NULL;
+    }
     mem_lock_enter();
     void *res = NULL;
     if (type & 0x4000 /* MEM_REPLACE_PLACEHOLDER */) {
@@ -1745,8 +1835,9 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
             mem_lock_leave(); *err = ERROR_INVALID_PARAMETER; return NULL;
         }
         int k = n->r.type == 0x40000 /* MEM_MAPPED */ && !(type & MEM_RESET) ? rview_find(a) : -1;
+        bool cow_ro = n->r.type == 0x40000 && !(n->r.flags & 64);
         if (type & MEM_RESET) { madvise(a, size, MADV_DONTNEED); res = a; }
-        else if (mprotect(a, size, win_to_prot(prot)) == 0) {
+        else if (mprotect(a, size, win_to_prot_cow(prot, cow_ro)) == 0) {
             res = a;
             if (k >= 0) rview_commit(k, a, size);
             region_set(a, size, prot, MEM_COMMIT);   /* the range may span regions split earlier */
@@ -2224,6 +2315,8 @@ NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
         region_node *ub = region_upper_bound(lo_a);
         bool crosses_reg = ub && (uintptr_t)ub->r.base < hi_a;
         mem_lock_leave();
+        if ((prot & 0xFF) == 0x08 || (prot & 0xFF) == 0x80)
+            return (NTSTATUS)0xC0000045;   /* STATUS_INVALID_PAGE_PROTECTION: no WRITECOPY on private host memory */
         if (free_pool || crosses_reg || hidden_range_overlaps(lo_a, hi_a))
             return (NTSTATUS)0xC0000018;   /* STATUS_CONFLICTING_ADDRESSES */
         if (!old) return (NTSTATUS)0xC0000005;        /* STATUS_ACCESS_VIOLATION */
@@ -2312,22 +2405,36 @@ NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
         mem_lock_leave();
         return (NTSTATUS)0xC0000045;   /* STATUS_INVALID_PAGE_PROTECTION: SEC_NO_CHANGE */
     }
-    if (n->r.type == 0x40000 /* MEM_MAPPED */ && mapped_prot_exceeds(n->r.alloc_prot, prot)) {
+    if (n->r.type == MEM_PRIVATE && ((prot & 0xFF) == 0x08 || (prot & 0xFF) == 0x80)) {
+        mem_lock_leave();
+        return (NTSTATUS)0xC0000045;   /* STATUS_INVALID_PAGE_PROTECTION: no WRITECOPY on MEM_PRIVATE */
+    }
+    DWORD eff_prot = prot;
+    if (n->r.type == MEM_IMAGE && !(n->r.flags & 64)) {
+        if ((eff_prot & 0xFF) == 0x04) eff_prot = (eff_prot & ~0xFFu) | 0x08u;
+        else if ((eff_prot & 0xFF) == 0x40) eff_prot = (eff_prot & ~0xFFu) | 0x80u;
+    }
+    if ((n->r.type == 0x40000 /* MEM_MAPPED */ || n->r.type == MEM_IMAGE) && mapped_prot_exceeds(n->r.alloc_prot, eff_prot)) {
         mem_lock_leave();
         return (NTSTATUS)0xC000004E;   /* STATUS_SECTION_PROTECTION: exceeds view's maximum protection */
     }
+    if ((n->r.type == 0x40000 || n->r.type == MEM_IMAGE) && (n->r.flags & 64)) {
+        if ((eff_prot & 0xFF) == 0x08) eff_prot = (eff_prot & ~0xFFu) | 0x04u;
+        else if ((eff_prot & 0xFF) == 0x80) eff_prot = (eff_prot & ~0xFFu) | 0x40u;
+    }
     if (old) *old = n->r.prot;
     if (tt_debug && n->r.prot != 0x04 && n->r.prot != 0x08)
-        TT_TRACE("VirtualProtect(%p, %#zx, %#x): old %#x from region %p+%#zx state %#x type %#x\n", addr, size, prot, n->r.prot, n->r.base, n->r.size, n->r.state, n->r.type);
+        TT_TRACE("VirtualProtect(%p, %#zx, %#x): old %#x from region %p+%#zx state %#x type %#x\n", addr, size, eff_prot, n->r.prot, n->r.base, n->r.size, n->r.state, n->r.type);
     /* under the lock: the table and the pages change together (a guard fault on another thread reads both) */
-    if (mprotect(a, len, win_to_prot(prot)) != 0) {
+    bool cow_ro = (n->r.type == 0x40000 || n->r.type == MEM_IMAGE) && !(n->r.flags & 64);
+    if (mprotect(a, len, win_to_prot_cow(eff_prot, cow_ro)) != 0) {
         int e = errno;
         mem_lock_leave();
         if (e == EACCES) return (NTSTATUS)0xC000004E;
         if (e == ENOMEM) return (NTSTATUS)0xC0000017;
         return (NTSTATUS)0xC000000D;
     }
-    region_set(a, len, prot, 0);
+    region_set(a, len, eff_prot, 0);
     region_ensure_slack_locked();
     mem_lock_leave();
     return 0;

@@ -37,6 +37,13 @@ static BOOL delete_path(const char *w, const char *u, bool dir)
 {
     if (!u || !*u) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     if (drive_root_refused(w, u)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (!dir) {
+        struct stat st;
+        if (!lstat(u, &st) && S_ISREG(st.st_mode) && (attrs_from_stat(&st, u) & FILE_ATTRIBUTE_READONLY)) {
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+    }
     DWORD e = tt_share_delete_path(u, dir);
     if (e) { tt_set_last_error(e); return FALSE; }
     return TRUE;
@@ -78,6 +85,39 @@ static WINAPI BOOL u8_RemoveDirectory(LPCSTR p)
     return r;
 }
 PATH_API_W(RemoveDirectory)
+static bool sd_denies_dir_write(const void *sa)
+{
+    if (!sa) return false;
+    const BYTE *sd = nullptr;
+    memcpy(&sd, (const BYTE *)sa + sizeof(void *), sizeof(sd));
+    if (!sd || sd[0] != 1) return false;
+    WORD ctrl = 0;
+    memcpy(&ctrl, sd + 2, sizeof(ctrl));
+    if (!(ctrl & 0x0004) || (ctrl & 0x0008)) return false; /* need explicit SE_DACL_PRESENT */
+    const BYTE *acl = nullptr;
+    if (ctrl & 0x8000) {
+        DWORD off = 0;
+        memcpy(&off, sd + 16, sizeof(off));
+        if (!off) return false; /* NULL DACL grants all */
+        acl = sd + off;
+    } else {
+        memcpy(&acl, sd + 4 * sizeof(void *), sizeof(acl));
+        if (!acl) return false;
+    }
+    WORD acl_size = 0, ace_count = 0;
+    memcpy(&acl_size, acl + 2, sizeof(acl_size));
+    memcpy(&ace_count, acl + 4, sizeof(ace_count));
+    for (WORD i = 0, off = 8; i < ace_count && off + 8 <= acl_size; i++) {
+        BYTE type = acl[off], flags = acl[off + 1];
+        WORD sz = 0; DWORD mask = 0;
+        memcpy(&sz, acl + off + 2, sizeof(sz));
+        memcpy(&mask, acl + off + 4, sizeof(mask));
+        if (sz < 8 || off + sz > acl_size) break;
+        if (!(flags & 0x08) && type == 0 && (mask & 0x50000006u)) return false;
+        off += sz;
+    }
+    return true;
+}
 static WINAPI BOOL u8_CreateDirectory(LPCSTR p, void *sa)
 {
     if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return FALSE; }
@@ -88,7 +128,11 @@ static WINAPI BOOL u8_CreateDirectory(LPCSTR p, void *sa)
     if (!u || !*u) { free(u); tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     BOOL r = mkdir(u, 0755) == 0;
     if (!r) tt_set_last_error(errno == EEXIST ? ERROR_ALREADY_EXISTS : errno == ENOENT ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(errno));
-    else { tt_dir_created(u, sa); tt_dirwatch_flush(); }   /* the directory keeps what its descriptor says */
+    else {
+        tt_dir_created(u, sa);   /* the directory keeps what its descriptor says */
+        if (sd_denies_dir_write(sa)) chmod(u, 0555);
+        tt_dirwatch_flush();
+    }
     free(u);
     return r;
 }
@@ -366,6 +410,23 @@ static void full_path(const char *in, char *out, size_t n);
 static WINAPI BOOL u8_SetCurrentDirectory(LPCSTR p)
 {
     if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && p[2] == '\0') {
+        int drv = (p[0] >= 'a' ? p[0] - 'a' : p[0] - 'A');
+        if (!drive_present(drv)) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+        char cur[PATH_MAX * 2] = "";
+        if (u8_GetCurrentDirectory(sizeof cur, cur) >= 2 && cur[1] == ':' &&
+            ((cur[0] >= 'a' ? cur[0] - 'a' : cur[0] - 'A') == drv)) {
+            return TRUE;
+        }
+        char ev[4] = { '=', (char)('A' + drv), ':', 0 };
+        if (char *ed = tt_env_get(ev)) {
+            BOOL ok = *ed ? u8_SetCurrentDirectory(ed) : FALSE;
+            free(ed);
+            if (ok) return TRUE;
+        }
+        char root[4] = { (char)('A' + drv), ':', '\\', 0 };
+        p = root;
+    }
     char full[PATH_MAX * 2] = "";
     if (!TT_64) full_path(p, full, sizeof full);
     char *u = tt_win_to_unix(TT_64 || !full[0] ? p : full);
@@ -570,14 +631,31 @@ static WINAPI DWORD tt_GetFullPathNameW(LPCWSTR in, DWORD n, LPWSTR buf, LPWSTR 
     if (tt_debug > 1 && r && r < n) { char *a = tt_w2u(in, -1), *b = tt_w2u(buf, -1); TT_TRACE("GetFullPathNameW(%s, %u) -> %s\n", a, n, b); free(a); free(b); }
     return r;
 }
-static bool long_short_exists_u8(const char *p)
+static bool is_8dot3_comp(const char *s, size_t n)
+{
+    if (!n || n > 12 || (n == 1 && s[0] == '.') || (n == 2 && s[0] == '.' && s[1] == '.')) return false;
+    size_t dot = n;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] == ' ') return false;
+        if (s[i] == '.') {
+            if (dot != n) return false;
+            dot = i;
+        }
+    }
+    size_t base = dot;
+    size_t ext = (dot < n) ? (n - dot - 1) : 0;
+    return base >= 1 && base <= 8 && ext <= 3;
+}
+static bool long_short_exists_u8(const char *p, size_t wlen, std::string *resolved = nullptr)
 {
     if (!p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
     if (!*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
     if (path_has_wildcards(p)) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return false; }
-    const char *q = p;
-    if ((q[0] == '\\' || q[0] == '/') && (q[1] == '\\' || q[1] == '/') &&
-        (q[2] == '?' || q[2] == '.') && (q[3] == '\\' || q[3] == '/')) q += 4;
+    bool has_ext_pfx = (p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/') &&
+                       (p[2] == '?' || p[2] == '.') && (p[3] == '\\' || p[3] == '/');
+    bool is_unc = !has_ext_pfx && (p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/');
+    if (!has_ext_pfx && wlen >= MAX_PATH) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
+    const char *q = has_ext_pfx ? p + 4 : p;
     if (((q[0] >= 'A' && q[0] <= 'Z') || (q[0] >= 'a' && q[0] <= 'z')) && q[1] == ':') q += 2;
     for (const unsigned char *c = (const unsigned char *)q; *c; c++) {
         if (*c < 0x20 || *c == '<' || *c == '>' || *c == '"' || *c == '|' || *c == ':') {
@@ -588,9 +666,26 @@ static bool long_short_exists_u8(const char *p)
     char *u = tt_win_to_unix(p);
     struct stat st;
     if (!u || lstat(u, &st)) {
-        tt_set_last_error(u ? tt_path_error(u, errno) : ERROR_FILE_NOT_FOUND);
+        if (is_unc) tt_set_last_error(53 /* ERROR_BAD_NETPATH */);
+        else tt_set_last_error(u ? tt_path_error(u, errno) : ERROR_FILE_NOT_FOUND);
         free(u);
         return false;
+    }
+    if (resolved) {
+        *resolved = p;
+        /* Windows GetLongPathName resolves the on-disk case for 8.3 components while preserving
+         * caller-supplied case for non-8.3 components (which Don't Starve relies on). */
+        const char *sl = strrchr(p, '\\'), *sl2 = strrchr(p, '/');
+        const char *sep = sl2 > sl ? sl2 : sl;
+        const char *comp = sep ? sep + 1 : p;
+        size_t clen = strlen(comp);
+        if (is_8dot3_comp(comp, clen)) {
+            const char *usl = strrchr(u, '/');
+            const char *ucomp = usl ? usl + 1 : u;
+            if (strlen(ucomp) == clen && strcasecmp(ucomp, comp) == 0 && memcmp(ucomp, comp, clen) != 0) {
+                resolved->replace((size_t)(comp - p), clen, ucomp, clen);
+            }
+        }
     }
     free(u);
     return true;
@@ -600,13 +695,17 @@ static WINAPI DWORD tt_GetLongPathNameW(LPCWSTR s, LPWSTR d, DWORD n)
     size_t l = 0;
     if (!s || !tt_safe_cwcsnlen(s, 32768, &l)) { tt_set_last_error(!s ? ERROR_INVALID_PARAMETER : ERROR_NOACCESS); return 0; }
     char *u8 = tt_w2u(s, (int)l);
-    bool ok = long_short_exists_u8(u8);
+    std::string res;
+    bool ok = long_short_exists_u8(u8, l, &res);
     free(u8);
     if (!ok) return 0;
-    if (l >= n || !d) return (DWORD)(l + 1);
-    if (!tt_mem_writable(d, (l + 1) * 2)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-    memmove(d, s, (l + 1) * 2);
-    return (DWORD)l;
+    WCHAR *w = tt_u2w(res.c_str(), -1);
+    size_t wl = w ? tt_wcslen(w) : l;
+    if (wl >= n || !d) { free(w); return (DWORD)(wl + 1); }
+    if (!tt_mem_writable(d, (wl + 1) * 2)) { free(w); tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (w) { memmove(d, w, (wl + 1) * 2); free(w); }
+    else memmove(d, s, (l + 1) * 2);
+    return (DWORD)wl;
 }
 static WINAPI DWORD tt_GetShortPathNameW(LPCWSTR s, LPWSTR d, DWORD n) { return tt_GetLongPathNameW(s, d, n); }
 static WINAPI DWORD tt_GetLongPathNameA(LPCSTR s, LPSTR d, DWORD n)
@@ -614,11 +713,14 @@ static WINAPI DWORD tt_GetLongPathNameA(LPCSTR s, LPSTR d, DWORD n)
     size_t l = 0;
     if (!s || !tt_safe_cstrnlen(s, 32768, &l)) { tt_set_last_error(!s ? ERROR_INVALID_PARAMETER : ERROR_NOACCESS); return 0; }
     tt::AU u8(s, tt_file_cp());
-    if (!long_short_exists_u8(u8)) return 0;
-    if (l >= n || !d) return (DWORD)(l + 1);
-    if (!tt_mem_writable(d, l + 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
-    memmove(d, s, l + 1);
-    return (DWORD)l;
+    std::string res;
+    if (!long_short_exists_u8(u8, l, &res)) return 0;
+    tt::UA a(res.c_str(), tt_file_cp());
+    size_t al = strlen(a);
+    if (al >= n || !d) return (DWORD)(al + 1);
+    if (!tt_mem_writable(d, al + 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    memmove(d, a, al + 1);
+    return (DWORD)al;
 }
 /* drives: C: (drive_c), Z: (the host's /) and every prefix dosdevices/<letter>: link that leads to a directory */
 bool tt_file::drive_present(int i)
@@ -920,13 +1022,124 @@ int tt_stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birt
 static int stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth) { return tt_stat_win(u, st, rp, birth); }
 static __thread DWORD find_reparse;   /* the entry find_next returned: 0x400 for a directory symlink */
 static __thread struct timespec find_birth;   /* the creation time of find_next's entry */
+/* Win32 FindFirstFile mask conversion + FsRtlIsNameInExpression DOS wildcard matcher */
+static std::string win32_find_mask(const char *pat)
+{
+    std::string s = pat ? pat : "";
+    if (!s.empty() && s.back() == ' ') {
+        while (!s.empty() && (s.back() == ' ' || s.back() == '.')) s.pop_back();
+    } else if (!s.empty() && s.back() == '.') {
+        while (!s.empty() && (s.back() == ' ' || s.back() == '.')) s.pop_back();
+        s.push_back('.');
+    }
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); i++) {
+        char c = s[i];
+        char nxt = (i + 1 < s.size()) ? s[i + 1] : '\0';
+        if (c == '*' && nxt == '.') out.push_back('<');
+        else if (c == '?') out.push_back('>');
+        else if (c == '.' && (nxt == '*' || nxt == '?' || nxt == '\0')) out.push_back('"');
+        else out.push_back(c);
+    }
+    return out;
+}
+static bool fsrtl_match_u8(const char *expr, const char *name)
+{
+    WCHAR *we = tt_u2w(expr, -1), *wn = tt_u2w(name, -1);
+    if (!we || !wn) { free(we); free(wn); return false; }
+    size_t en = tt_wcslen(we), nn = tt_wcslen(wn);
+    size_t last_dot = nn;
+    for (size_t i = nn; i > 0; i--) if (wn[i - 1] == u'.') { last_dot = i - 1; break; }
+    std::vector<uint8_t> cur(nn + 1, 0), nxt(nn + 1, 0);
+    cur[0] = 1;
+    for (size_t ei = 0; ei < en; ei++) {
+        WCHAR ec = tt_downcase16_hot(we[ei]);
+        std::fill(nxt.begin(), nxt.end(), (uint8_t)0);
+        if (ec == u'*') {
+            bool seen = false;
+            for (size_t ni = 0; ni <= nn; ni++) { if (cur[ni]) seen = true; if (seen) nxt[ni] = 1; }
+        } else if (ec == u'<') {
+            bool can_cross_last = (ei + 1 < en && we[ei + 1] == u'<');
+            bool active = false;
+            for (size_t ni = 0; ni <= nn; ni++) {
+                if (cur[ni]) active = true;
+                if (active) nxt[ni] = 1;
+                if (ni < nn && wn[ni] == u'.' && ni == last_dot && !can_cross_last) active = false;
+            }
+        } else if (ec == u'?') {
+            for (size_t ni = 0; ni < nn; ni++) if (cur[ni]) nxt[ni + 1] = 1;
+        } else if (ec == u'>') {
+            for (size_t ni = 0; ni <= nn; ni++) {
+                if (!cur[ni]) continue;
+                if (ni == nn || wn[ni] == u'.') nxt[ni] = 1;
+                else nxt[ni + 1] = 1;
+            }
+        } else if (ec == u'"') {
+            for (size_t ni = 0; ni <= nn; ni++) {
+                if (!cur[ni]) continue;
+                if (ni < nn && wn[ni] == u'.') nxt[ni + 1] = 1;
+                else if (ni == nn) nxt[ni] = 1;
+            }
+        } else {
+            for (size_t ni = 0; ni < nn; ni++)
+                if (cur[ni] && tt_downcase16_hot(wn[ni]) == ec) nxt[ni + 1] = 1;
+        }
+        cur.swap(nxt);
+    }
+    bool res = cur[nn] != 0;
+    free(we); free(wn);
+    return res;
+}
+static bool make_dos_short(const char *name, char out[16])
+{
+    if (!strcmp(name, ".") || !strcmp(name, "..")) return false;
+    bool has_space = strchr(name, ' ') != nullptr;
+    int dots = 0; const char *ldot = nullptr;
+    for (const char *p = name; *p; p++) if (*p == '.') { dots++; ldot = p; }
+    size_t nlen = strlen(name);
+    if (!dots) {
+        if (!has_space && nlen <= 8) return false;
+    } else if (!has_space && dots == 1) {
+        size_t bl = (size_t)(ldot - name), el = nlen - bl - 1;
+        if (bl >= 1 && bl <= 8 && el <= 3) return false;
+    }
+    const char *s = name;
+    while (*s == '.') s++;
+    const char *edot = strrchr(s, '.');
+    std::string b, e;
+    for (const char *p = s; p != (edot ? edot : s + strlen(s)); p++)
+        if (*p != '.' && *p != ' ' && b.size() < 6) b.push_back((char)toupper((unsigned char)*p));
+    if (edot) {
+        for (const char *p = edot + 1; *p && e.size() < 3; p++)
+            if (*p != '.' && *p != ' ') e.push_back((char)toupper((unsigned char)*p));
+    }
+    if (b.empty() && e.empty()) return false;
+    unsigned h = 0;
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++) h = ((h * 37u) + *p) & 0xFFFFu;
+    char hbuf[16];
+    snprintf(hbuf, sizeof hbuf, "%s%04X", b.c_str(), h);
+    hbuf[6] = '\0';
+    if (!e.empty()) snprintf(out, 16, "%s~1.%s", hbuf, e.c_str());
+    else snprintf(out, 16, "%s~1", hbuf);
+    return true;
+}
+static bool find_match_dos(const char *mask, const char *name)
+{
+    if (!strcmp(name, ".") || !strcmp(name, "..")) {
+        bool wild = strpbrk(mask, "*?<>\"") != nullptr;
+        return wild ? (fsrtl_match_u8(mask, "") || fsrtl_match_u8(mask, ".")) : fsrtl_match_u8(mask, name);
+    }
+    if (fsrtl_match_u8(mask, name)) return true;
+    char sh[16];
+    return make_dos_short(name, sh) && fsrtl_match_u8(mask, sh);
+}
 static bool find_next(tt_object *o, char *name, size_t n, struct stat *st)
 {
     struct dirent *de;
     if (!o->u.find.dir) return false;   /* a FindFirstStreamW handle */
     while ((de = readdir(((DIR*)o->u.find.dir)))) {
-        if (fnmatch(o->u.find.pattern, de->d_name, FNM_CASEFOLD | FNM_NOESCAPE) != 0 &&
-            !(!strcmp(o->u.find.pattern, "*.*")) ) continue;
+        if (!find_match_dos(o->u.find.pattern, de->d_name)) continue;
         if (tt_dir_case_alias(o->u.find.dirpath, de)) continue;
         if (strchr(de->d_name, '\\')) continue;   /* no Windows path names it: "..\\.." would lead a program's delete elsewhere */
         snprintf(name, n, "%s", de->d_name);
@@ -992,8 +1205,7 @@ static tt_object *find_open(const char *wpat)
     if (!d) { tt_set_last_error(errno == ENOENT ? ERROR_PATH_NOT_FOUND : tt_errno_to_win(errno)); free(ud); return NULL; }
     tt_object *o = tt_object_new(TT_OBJ_FIND);
     o->u.find.dir = d; o->u.find.dirpath = ud;
-    std::string q;   /* only * and ? are special to Windows: "a[1].txt" is that file, not a1.txt */
-    for (const char *c = !strcmp(pat, "*.*") ? "*" : pat; *c; c++) { if (*c == '[') q += "[[]"; else q += *c; }
+    std::string q = win32_find_mask(pat);
     o->u.find.pattern = strdup(q.c_str());
     return o;
 }

@@ -787,6 +787,7 @@ struct target {
     std::vector<std::pair<DWORD, HANDLE>> threads;   /* the thread handles of its events (ours to close) */
     std::vector<queued_ev> attach_q;                 /* initial attach events buffered synchronously on attach */
     size_t attach_pos = 0;
+    HANDLE attach_susp = NULL;                       /* thread suspended while its attach CREATE_PROCESS/THREAD is pending */
 };
 struct debug_object {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -824,9 +825,20 @@ DWORD map_dbg_access(DWORD a)
 }
 
 void close_handle(HANDLE h) { if (h) tt_handle_close(h); }
+void dbg_suspend_resume_thread(HANDLE h, bool suspend)
+{
+    if (!h) return;
+    DWORD saved = tt_get_last_error();
+    static void *s_susp, *s_res;
+    auto fn = (DWORD (WINAPI *)(HANDLE))tt_cached_builtin(
+        suspend ? &s_susp : &s_res, "kernel32", suspend ? "SuspendThread" : "ResumeThread");
+    if (fn) fn(h);
+    tt_set_last_error(saved);
+}
 void drop_from_obj_locked(debug_object *d, target *t)
 {
     for (size_t i = 0; i < d->t.size(); i++) if (d->t[i] == t) { d->t.erase(d->t.begin() + (long)i); break; }
+    if (t->attach_susp) { dbg_suspend_resume_thread(t->attach_susp, false); t->attach_susp = NULL; }
     for (size_t i = t->attach_pos; i < t->attach_q.size(); i++)
         if (t->attach_q[i].fd >= 0) close(t->attach_q[i].fd);
     t->attach_q.clear();
@@ -1204,6 +1216,11 @@ NTSTATUS wait_dbg_obj(tt_object *obj, debug_object *d, uint64_t end_100ns, bool 
                 if (t->attach_pos >= t->attach_q.size()) { t->attach_q.clear(); t->attach_pos = 0; }
                 if (win_ev) convert_win(t, q.m, win_ev, ex, q.fd);
                 else convert_nt(t, q.m, nt_ev, q.fd);
+                if (q.m.code == 2 || q.m.code == 3) {
+                    HANDLE sh = win_ev ? (q.m.code == 3 ? win_ev->u.CreateProcessInfo.hThread : win_ev->u.CreateThread.hThread)
+                                       : (q.m.code == 3 ? nt_ev->StateInfo.CreateProcessInfo.HandleToThread : nt_ev->StateInfo.CreateThread.HandleToThread);
+                    if (sh) { t->attach_susp = sh; dbg_suspend_resume_thread(sh, true); }
+                }
                 pthread_mutex_unlock(&d->mu);
                 return DBG_ST_SUCCESS;
             }
@@ -1637,6 +1654,7 @@ static NTSTATUS nt_debug_continue_impl(HANDLE dbg_handle, const DBG_CID_ *cid, N
     target *t = find_target_locked(d, pid);
     if (!t || !t->pending || t->ptid != tid) { pthread_mutex_unlock(&d->mu); return DBG_ST_BAD_PARAM; }
     t->pending = false;
+    if (t->attach_susp) { dbg_suspend_resume_thread(t->attach_susp, false); t->attach_susp = NULL; }
     if (!t->synth) {
         if (t->attach_pos < t->attach_q.size()) {
             dbg_wake(d);

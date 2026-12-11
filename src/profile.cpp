@@ -631,7 +631,7 @@ static BOOL write_string(const ws *sec, const ws *key, const ws *val, const ws &
                     IniMapTarget t;
                     if (!parse_map_target(kv.second, t)) continue;
                     if (kv.first.empty()) { has_def = true; reg_clear_all_values(t.root, t.subkey); }
-                    else { RegKey tk; if (reg_open(t.root, t.subkey, K_WRITE, tk) == 0) reg_del_val(tk.h, kv.first); }
+                    else { RegKey tk; if (reg_create(t.root, t.subkey, K_WRITE, tk) == 0) reg_del_val(tk.h, kv.first); }
                 }
                 if (has_def) return TRUE;
                 /* fall through to also delete unmapped keys in the .ini file if present */

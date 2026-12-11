@@ -186,6 +186,10 @@ HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD dis
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
     }
+    if (disp < 1 || disp > 5 || (disp == TRUNCATE_EXISTING && !(acc & GENERIC_WRITE))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
     /* the rights the open is granted: generic rights mapped, DELETE_ON_CLOSE asks for DELETE */
     DWORD rights = tt_file_access(acc) & ~0x100000u;
     if (acc & 0x02000000 /* MAXIMUM_ALLOWED */) rights |= 0x1F01FF;
@@ -260,6 +264,7 @@ HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD dis
         tt_set_last_error(e);
         return INVALID_HANDLE_VALUE;
     }
+    if (!existed && (flags & FILE_ATTRIBUTE_READONLY)) fchmod(fd, 0444);
     tt_object *o = file_obj(fd, up);
     o->u.file.access = rights;
     if (link == TT_LINK_FILE || link == TT_LINK_DIR) o->u.file.link = TT_FILE_VIA_LINK;   /* (a dangling link the open followed made a new file there) */
@@ -268,7 +273,13 @@ HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD dis
         tt_object_release(o); free(up); tt_set_last_error(e); return INVALID_HANDLE_VALUE;
     }
     struct stat now;   /* a file this call created is empty already: no change event for it */
-    if (truncate && !fstat(fd, &now) && now.st_size && ftruncate(fd, 0)) { DWORD e = tt_errno_to_win(errno); tt_object_release(o); free(up); tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
+    if (truncate && !fstat(fd, &now) && now.st_size) {
+        extern bool tt_vm_file_is_mapped(dev_t dev, ino_t ino);
+        if (tt_vm_file_is_mapped(now.st_dev, now.st_ino)) {
+            tt_object_release(o); free(up); tt_set_last_error(1224 /* ERROR_USER_MAPPED_FILE */); return INVALID_HANDLE_VALUE;
+        }
+        if (ftruncate(fd, 0)) { DWORD e = tt_errno_to_win(errno); tt_object_release(o); free(up); tt_set_last_error(e); return INVALID_HANDLE_VALUE; }
+    }
     if (wr || truncate) tt_shortcuts_changed_unix(up);
     o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
     o->u.file.overlapped = (flags & 0x40000000 /* FILE_FLAG_OVERLAPPED */) != 0;
@@ -1247,8 +1258,19 @@ static WINAPI BOOL tt_SetEndOfFile(HANDLE h)
 {
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     if (fd < 0) return FALSE;
-    int r = ftruncate(fd, lseek(fd, 0, SEEK_CUR));
-    return r == 0;
+    off_t pos = lseek(fd, 0, SEEK_CUR);
+    if (pos < 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    struct stat st;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && pos < st.st_size) {
+        extern bool tt_vm_file_is_mapped(dev_t dev, ino_t ino);
+        if (tt_vm_file_is_mapped(st.st_dev, st.st_ino)) {
+            tt_set_last_error(1224 /* ERROR_USER_MAPPED_FILE */);
+            return FALSE;
+        }
+    }
+    int r = ftruncate(fd, pos);
+    if (r != 0) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+    return TRUE;
 }
 /* a Unix time as a FILETIME: before 1601 (a file stamped with a huge negative mtime) is 0, after 30828 (tmpfs and
  * ext4 store 64-bit seconds) 0x7FFFFFFFFFFFFFFF, never a negative FILETIME (GW2 asserted on one) */
@@ -1364,6 +1386,7 @@ static WINAPI BOOL tt_SetFileTime(HANDLE h, const FILETIME *c, const FILETIME *a
     (void)c;
     tt::Ref o = file_handle(h);
     if (!o || o->u.file.fd < 0 || o->u.file.pipe || o->u.file.sock) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!(o->u.file.access & 0x0100u /* FILE_WRITE_ATTRIBUTES */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     struct timespec ts[2];
     bool any = ft_to_timespec(a, &ts[0]) | ft_to_timespec(w, &ts[1]);
     if (any && futimens(o->u.file.fd, ts)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
@@ -1371,14 +1394,30 @@ static WINAPI BOOL tt_SetFileTime(HANDLE h, const FILETIME *c, const FILETIME *a
 }
 static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf, DWORD size)
 {
+    if (cls < 0 || cls >= 25) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     extern bool tt_pipe_file_info(tt_object *o, int cls, void *buf, DWORD size, BOOL *ok);
     BOOL ok = TRUE;
     if (o && o->u.file.pipe && buf && tt_pipe_file_info(o.get(), cls, buf, size, &ok)) return ok;
     if (fd < 0) { if (o) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (cls == 8 || cls == 10 || cls == 11 || cls == 17) { /* FileFull/IdBothDirectory(Restart)Info */
+        DWORD min_dir = (cls == 10 || cls == 11) ? 104u : 68u;
+        if (size < min_dir) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
+        if (!buf || !tt_mem_writable(buf, size)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        typedef NTSTATUS (WINAPI *qdf_t)(HANDLE, HANDLE, void *, void *, void *, void *, ULONG, int, BOOLEAN, void *, BOOLEAN);
+        static void *s_qdf;
+        auto qdf = (qdf_t)tt_cached_builtin(&s_qdf, "ntdll", "NtQueryDirectoryFile");
+        if (!qdf) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+        struct { union { NTSTATUS Status; void *Pointer; }; ULONG_PTR Information; } io = {};
+        int nt_cls = (cls == 10 || cls == 11) ? 37 : 2;
+        BOOLEAN restart = (cls == 11 || cls == 17) ? TRUE : FALSE;
+        NTSTATUS st = qdf(h, NULL, NULL, NULL, &io, buf, size, nt_cls, FALSE, NULL, restart);
+        if (st) { tt_set_last_error(nt_error(st)); return FALSE; }
+        return TRUE;
+    }
     /* a known class with a buffer below its fixed part: ERROR_BAD_LENGTH (was ERROR_NOT_SUPPORTED) */
     static const DWORD min_size[19] = { 40, 24, 8, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0, 24 };
-    if (cls >= 0 && cls < 19 && min_size[cls] && (!buf || size < min_size[cls])) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
+    if (cls < 19 && min_size[cls] && (!buf || size < min_size[cls])) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
     struct stat st; struct timespec birth;
     if (tt_stat_birth(fd, "", AT_EMPTY_PATH, &st, &birth)) { tt_set_last_error(tt_path_error(o->u.file.path, errno)); return FALSE; }
     DWORD rp = o->u.file.link == TT_FILE_LINK ? tt_file_link_stat(o.get(), &st) : 0;   /* the link itself: REPARSE_POINT */
