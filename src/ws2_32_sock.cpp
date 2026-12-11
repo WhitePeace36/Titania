@@ -1,5 +1,6 @@
 /* ws2_32_sock.cpp: the BSD-style API, setsockopt/getsockopt, select/poll, WSASend/WSARecv (split from ws2_32.cpp) */
 #include "ws2_32_internal.h"
+#include <sys/un.h>
 
 /* ---- the BSD-style API */
 
@@ -368,7 +369,7 @@ static bool unbound_addr(const sockaddr_storage *a)
 static WINAPI int tt_getsockname(SOCKET h, void *a, int *len)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
-    sockaddr_storage ss; socklen_t n = sizeof ss;
+    sockaddr_storage ss = {}; socklen_t n = sizeof ss;
     if (getsockname(r.fd, (sockaddr *)&ss, &n)) return fail();
     if (!addr_buf_ok(a, len, r.s->family)) return fault();
     /* not bound yet (a TCP or UDP port is never 0 once bound): WSAEINVAL, for datagram sockets too
@@ -377,15 +378,17 @@ static WINAPI int tt_getsockname(SOCKET h, void *a, int *len)
         ((ss.ss_family == AF_INET && n >= 4 && !((sockaddr_in *)&ss)->sin_port) || (ss.ss_family == AF_INET6 && n >= 4 && !((sockaddr_in6 *)&ss)->sin6_port))) {
         set_wsa(WSAEINVAL); return SOCKET_ERROR;
     }
+    if (ss.ss_family == AF_UNIX && n <= (socklen_t)offsetof(sockaddr_un, sun_path)) n = sizeof(sockaddr_un);
     addr_out(&ss, n, a, len);
     return wsa_ok(0);
 }
 static WINAPI int tt_getpeername(SOCKET h, void *a, int *len)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
-    sockaddr_storage ss; socklen_t n = sizeof ss;
+    sockaddr_storage ss = {}; socklen_t n = sizeof ss;
     if (getpeername(r.fd, (sockaddr *)&ss, &n)) return fail();
     if (!addr_buf_ok(a, len, r.s->family)) return fault();
+    if (ss.ss_family == AF_UNIX) n = sizeof(sockaddr_un);
     addr_out(&ss, n, a, len);
     return 0;
 }
@@ -609,7 +612,8 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
                       (level == 41 /* IPPROTO_IPV6 */ && opt == 27 /* IPV6_V6ONLY */));
     bool dword_only = ((level == 0xFFFF && (opt == 0x1001 /* SO_SNDBUF */ || opt == 0x1002 /* SO_RCVBUF */ ||
                                             opt == 0x1005 /* SO_SNDTIMEO */ || opt == 0x1006 /* SO_RCVTIMEO */)) ||
-                       (level == IPPROTO_TCP && (opt == 3 || opt == 16 || opt == 17)));
+                       (level == IPPROTO_TCP && (opt == 3 || opt == 16 || opt == 17)) ||
+                       ((level == 0 || level == 41) && (opt == 19 || opt == 21 || opt == 40)));
     if (!val) return fault();
     int v = 0;
     if (len <= 0) {
@@ -746,8 +750,11 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
     if (!val || !len || !user_writable(len, sizeof *len) || *len < 0 || !user_writable(val, (size_t)*len)) return fault();
     int s = r.fd;
     auto put_dword = [&](DWORD v) { if (*len < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; } *(DWORD *)val = v; *len = 4; return 0; };
+    auto put_dword_zlen = [&](DWORD v) { if (*len < 4) { *len = 0; set_wsa(WSAEFAULT); return SOCKET_ERROR; } *(DWORD *)val = v; *len = 4; return 0; };
+    auto put_dword_zval = [&](DWORD v) { if (*len < 4) { memset(val, 0, (size_t)*len); set_wsa(WSAEFAULT); return SOCKET_ERROR; } *(DWORD *)val = v; *len = 4; return 0; };
     auto put_bool = [&](bool bv) {
         if (*len >= 4) { DWORD d = bv ? 1u : 0u; memcpy(val, &d, 4); *len = 4; return 0; }
+        if (*len >= 2) { WORD w = bv ? 1u : 0u; memcpy(val, &w, 2); *len = 1; return 0; }
         if (*len >= 1) { *val = bv ? 1 : 0; *len = 1; return 0; }
         set_wsa(WSAEFAULT); return SOCKET_ERROR;
     };
@@ -761,7 +768,7 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
     case K_LINGER: {
         struct linger l; socklen_t n = sizeof l;
         if (getsockopt(s, hl, ho, &l, &n)) return fail();
-        if (*len < 4) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        if (*len < 4) { memset(val, 0, (size_t)*len); set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         ((USHORT *)val)[0] = (USHORT)l.l_onoff; ((USHORT *)val)[1] = (USHORT)l.l_linger; *len = 4;
         return 0;
     }
@@ -798,9 +805,12 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
         } else if (host_int(hl, ho, &v)) return SOCKET_ERROR;
         if (ho == SO_TYPE && hl == SOL_SOCKET) v = r.s->type;
         if (hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF) && !emu_find(r.s, level, opt, &v)) v = 65536;   /* as set, else Windows' default for both (the host's sizes differ per protocol and say nothing a program can use) */
-        if ((hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF || ho == SO_ERROR || ho == SO_TYPE)) ||
-            (hl == IPPROTO_TCP && ho == TCP_KEEPCNT))
-            return put_dword((DWORD)v);
+        if (hl == SOL_SOCKET && (ho == SO_RCVBUF || ho == SO_SNDBUF)) return put_dword_zval((DWORD)v);
+        if (hl == SOL_SOCKET && (ho == SO_ERROR || ho == SO_TYPE)) return put_dword((DWORD)v);
+        if ((hl == IPPROTO_TCP && ho == TCP_KEEPCNT) ||
+            (hl == IPPROTO_IP && (ho == IP_PKTINFO || ho == IP_RECVTTL)) ||
+            (hl == IPPROTO_IPV6 && (ho == IPV6_RECVPKTINFO || ho == IPV6_RECVHOPLIMIT)))
+            return put_dword_zlen((DWORD)v);
         if (hl == SOL_SOCKET && (ho == SO_BROADCAST || ho == SO_OOBINLINE))
             return put_bool(v != 0);
         if ((hl == SOL_SOCKET && (ho == SO_KEEPALIVE || ho == SO_DONTROUTE)) ||
@@ -852,7 +862,7 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
     }
     }
     if (level == IPPROTO_TCP) switch (opt) {
-    case 3: case 17: if (host_int(IPPROTO_TCP, ho, &v)) return SOCKET_ERROR; return put_dword((DWORD)v);
+    case 3: case 17: if (host_int(IPPROTO_TCP, ho, &v)) return SOCKET_ERROR; return put_dword_zlen((DWORD)v);
     case 5: case 14: if (host_int(IPPROTO_TCP, TCP_USER_TIMEOUT, &v)) return SOCKET_ERROR; return put_dword(opt == 5 ? (v ? (DWORD)(v / 1000) : 0xFFFFFFFF) : (v ? (DWORD)v : 0xFFFF));
     case 8: { int m = 0; if (ioctl(s, SIOCATMARK, &m)) return fail(); return put_dword(m ? 1 : 0); }
     }
@@ -869,7 +879,7 @@ static int getsockopt_impl(SOCKET h, int level, int opt, char *val, int *len)
     if (level == 41 && opt == 71) { if (host_int(IPPROTO_IPV6, IPV6_MTU_DISCOVER, &v)) return SOCKET_ERROR; return put_dword((DWORD)pmtud_out(v)); }
     if ((level == 0 || level == 41) && (opt == 40 || opt == 50)) {
         uint8_t bit = level == 0 ? (opt == 40 ? 1 : 2) : (opt == 40 ? 4 : 8);
-        return put_dword((r.s->rcv_opts & bit) != 0);
+        return opt == 40 ? put_dword_zlen((r.s->rcv_opts & bit) != 0) : put_dword((r.s->rcv_opts & bit) != 0);
     }
     set_wsa(WSAENOPROTOOPT);
     return SOCKET_ERROR;

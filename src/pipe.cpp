@@ -1654,19 +1654,29 @@ NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULO
         case ERROR_FILE_NOT_FOUND: return (NTSTATUS)0xC0000034;
         case ERROR_MORE_DATA: return ST_BUFFER_OVERFLOW;
         case ERROR_BROKEN_PIPE_: return ST_PIPE_BROKEN;
-        case ERROR_INVALID_FUNCTION_: return (NTSTATUS)0xC0000010;
+        case ERROR_INVALID_FUNCTION_: return (NTSTATUS)0xC00000AF;   /* STATUS_ILLEGAL_FUNCTION */
         case 997: return (NTSTATUS)0x103;   /* STATUS_PENDING */
         case 995: return ST_CANCELLED;   /* ERROR_OPERATION_ABORTED: CancelSynchronousIo */
         default: return (NTSTATUS)0xC0000001;
         }
     };
     switch (code) {
+    case 0x110000:   /* FSCTL_PIPE_ASSIGN_EVENT */
+    case 0x110010:   /* FSCTL_PIPE_QUERY_EVENT */
+    case 0x110020:   /* FSCTL_PIPE_SET_CLIENT_PROCESS */
+        return (NTSTATUS)0xC00000BB;   /* STATUS_NOT_SUPPORTED */
     case 0x110008: {   /* FSCTL_PIPE_LISTEN */
-        if (p->dir) return (NTSTATUS)0xC0000010;
+        if (p->dir) return (NTSTATUS)0xC00000AF;   /* STATUS_ILLEGAL_FUNCTION */
         return tt_ConnectNamedPipe(h, ov) ? 0 : fail();
     }
-    case 0x110004: return tt_DisconnectNamedPipe(h) ? 0 : fail();   /* FSCTL_PIPE_DISCONNECT */
+    case 0x110004:   /* FSCTL_PIPE_DISCONNECT */
+        if (p->dir) return ST_PIPE_DISCONNECTED;
+        return tt_DisconnectNamedPipe(h) ? 0 : fail();
+    case 0x11001C:   /* FSCTL_PIPE_IMPERSONATE */
+        if (p->dir) return (NTSTATUS)0xC00000AF;   /* STATUS_ILLEGAL_FUNCTION */
+        return (NTSTATUS)0xC0000010;
     case 0x11400C: {   /* FSCTL_PIPE_PEEK: FILE_PIPE_PEEK_BUFFER { state, available, messages, message length, data } */
+        if (p->dir) return ST_INVALID_PARAMETER;
         if (outl < 16) return (NTSTATUS)0xC0000023;
         DWORD got = 0, avail = 0, left = 0;
         if (!peek_pipe(ref.get(), p, (char *)out + 16, outl - 16, &got, &avail, &left)) return fail();
@@ -1677,6 +1687,7 @@ NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULO
         return p->message && left ? ST_BUFFER_OVERFLOW : 0;
     }
     case 0x11C017: {   /* FSCTL_PIPE_TRANSCEIVE */
+        if (p->dir) return ST_PIPE_DISCONNECTED;
         DWORD n = 0;
         BOOL ok = tt_TransactNamedPipe(h, in, inl, out, outl, &n, ov);
         *info = n;
@@ -1695,13 +1706,18 @@ NTSTATUS tt_pipe_fsctl(HANDLE h, ULONG code, void *in, ULONG inl, void *out, ULO
         if (specified && t < 0 && !ms) ms = 1;
         return tt_WaitNamedPipeW((const WCHAR *)full.c_str(), ms) ? 0 : fail();
     }
-    case 0x11C028: {   /* FSCTL_PIPE_QUERY_CLIENT_PROCESS (the pid, as a ULONG_PTR) */
+    case 0x110024:   /* FSCTL_PIPE_QUERY_CLIENT_PROCESS */
+    case 0x11C028: { /* legacy alias */
+        if (p->dir) return ST_INVALID_PARAMETER;
         if (outl < sizeof(ULONG_PTR)) return (NTSTATUS)0xC0000023;
         ULONG pid = 0;
         if (!pipe_pid(h, &pid, true)) return fail();
         *(ULONG_PTR *)out = pid; *info = sizeof(ULONG_PTR);
         return 0;
     }
+    case 0x110030:   /* FSCTL_PIPE_GET_CONNECTION_ATTRIBUTE */
+        if (p->dir) return ST_INVALID_PARAMETER;
+        return (NTSTATUS)0xC0000010;
     }
     return (NTSTATUS)0xC0000010;
 }
@@ -1730,7 +1746,9 @@ NTSTATUS tt_pipe_query_info(tt_object *o, int cls, void *buf, ULONG len, ULONG_P
         if (o->u.file.fd >= 0 && ioctl(o->u.file.fd, FIONREAD, &q) < 0) q = 0;
         b[5] = (ULONG)q + (ULONG)p->left_size();                     /* ReadDataAvailable */
         b[6] = s ? s->out_size : 4096;                                /* OutboundQuota */
-        b[7] = b[6];                                                  /* WriteQuotaAvailable */
+        int oq = 0;
+        if (o->u.file.fd >= 0 && ioctl(o->u.file.fd, SIOCOUTQ, &oq) < 0) oq = 0;
+        b[7] = (oq > 0 && (ULONG)oq < b[6]) ? (b[6] - (ULONG)oq) : (oq > 0 ? 0u : b[6]);   /* WriteQuotaAvailable */
         uint32_t st = p->server ? slot_state(p) : client_dropped(p) ? (uint32_t)S_DISCONNECTED : (uint32_t)S_CONNECTED;
         b[8] = st == S_LISTENING ? 2 : st == S_CONNECTED ? 3 : 1;    /* NamedPipeState: disconnected 1, listening 2, connected 3 */
         b[9] = p->server ? 1 : 0;                                     /* NamedPipeEnd: client 0, server 1 */

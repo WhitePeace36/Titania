@@ -858,13 +858,15 @@ static std::vector<std::pair<ustr, bool>> all_products()
 static bool product_in_ctx(const ustr &sq, const ustr &sid, int ctx, bool *has_props_out = nullptr)
 {
     bool mach = (ctx == 4);
-    bool hp = reg_key_exists(userdata_root(), userdata_for(sid, mach) + u"Products\\" + sq + u"\\InstallProperties");
+    ustr pkey = userdata_for(sid, mach) + u"Products\\" + sq + u"\\InstallProperties";
+    ustr dummy;
+    bool hp = reg_get_str(userdata_root(), pkey, ctx == 1 ? u"ManagedLocalPackage" : u"LocalPackage", dummy);
     if (has_props_out) *has_props_out = hp;
-    if (ctx == 1) return reg_key_exists(reg_root(2), managed_products_key(sid) + sq);
+    if (ctx == 1) return hp || reg_key_exists(reg_root(2), managed_products_key(sid) + sq);
     if (ctx == 2) {
         bool foreign_sid = !sid.empty() && !ieq(sid, user_sid());
         bool hk = !foreign_sid && reg_key_exists(reg_root(1), products_key(false) + sq);
-        return hk || (hp && !reg_key_exists(reg_root(2), managed_products_key(sid) + sq));
+        return hk || hp;
     }
     return reg_key_exists(reg_root(2), products_key(true) + sq) || hp;
 }
@@ -876,6 +878,7 @@ static UINT product_info(const ustr &code, const ustr &attr, ustr &v, int force_
     if (attr.empty()) return ERROR_INVALID_PARAMETER;
     ustr sq = squash_guid(code);
     bool found = false, has_props = false;
+    int matched_ctx = 0;
     HKEY_ prod_root = nullptr;
     ustr prod_key, pkey;
     struct CtxTry { int ctx; bool mach; HKEY_ proot; ustr pbase; };
@@ -888,7 +891,7 @@ static UINT product_info(const ustr &code, const ustr &attr, ustr &v, int force_
         if (force_ctx && t.ctx != force_ctx) continue;
         bool hp = false;
         if (product_in_ctx(sq, sid, t.ctx, &hp)) {
-            found = true; has_props = hp;
+            found = true; has_props = hp; matched_ctx = t.ctx;
             prod_root = t.proot; prod_key = t.pbase;
             pkey = userdata_for(sid, t.mach) + u"Products\\" + sq + u"\\InstallProperties";
             break;
@@ -908,7 +911,12 @@ static UINT product_info(const ustr &code, const ustr &attr, ustr &v, int force_
     for (auto &a : from_props)
         if (attr == S(a[0])) {
             if (!has_props) return E_UNKNOWN_PROPERTY;
-            reg_get_str(userdata_root(), pkey, S(a[1]), v);
+            if (matched_ctx == 1 && attr == u"LocalPackage") {
+                if (!reg_get_str(userdata_root(), pkey, u"ManagedLocalPackage", v))
+                    reg_get_str(userdata_root(), pkey, u"LocalPackage", v);
+            } else {
+                reg_get_str(userdata_root(), pkey, S(a[1]), v);
+            }
             return ERROR_SUCCESS;
         }
     for (auto &a : from_products)
@@ -930,10 +938,16 @@ static UINT product_info(const ustr &code, const ustr &attr, ustr &v, int force_
 
 static int query_product_state(const ustr &code)
 {
-    if (!valid_guid(code)) return IS_INVALIDARG;
-    bool m;
-    if (product_registered(code, &m)) return IS_DEFAULT;
+    if (!valid_guid(code)) return code.size() == 38 ? IS_UNKNOWN : IS_INVALIDARG;
+    tt_set_last_error(ERROR_SUCCESS);
     ustr sq = squash_guid(code);
+    ustr dummy;
+    for (bool mm : { true, false }) {
+        ustr pk = props_key(mm, sq);
+        if (reg_get_str(userdata_root(), pk, u"LocalPackage", dummy) ||
+            (!mm && reg_get_str(userdata_root(), pk, u"ManagedLocalPackage", dummy)))
+            return IS_DEFAULT;
+    }
     for (bool mm : { true, false }) if (reg_key_exists(root_of(mm), products_key(mm) + sq)) return IS_ADVERTISED;
     if (reg_key_exists(userdata_root(), managed_products_key() + sq)) return IS_ADVERTISED;
     return IS_UNKNOWN;
@@ -1300,15 +1314,27 @@ static WINAPI int tt_MsiLocateComponentA(const char *comp, char *buf, DWORD *len
 static int feature_state(const ustr &product, const ustr &feature)
 {
     if (!valid_guid(product) || feature.empty()) return IS_INVALIDARG;
-    if (!product_registered(product)) return IS_UNKNOWN;
-    bool m;
-    product_registered(product, &m);
+    tt_set_last_error(ERROR_SUCCESS);
+    ustr sq = squash_guid(product);
+    bool m = false;
+    bool reg = product_registered(product, &m);
     ustr v;
-    if (!reg_get_str(root_of(m), features_key(m) + squash_guid(product), feature, v)) {
-        /* known feature that is not installed: absent; unknown feature: unknown */
-        return IS_UNKNOWN;
+    if (reg) {
+        ustr dummy;
+        bool has_pkg = reg_get_str(userdata_root(), props_key(m, sq), u"LocalPackage", dummy) ||
+                       (!m && reg_get_str(userdata_root(), props_key(m, sq), u"ManagedLocalPackage", dummy));
+        if (has_pkg && reg_get_str(root_of(m), features_key(m) + sq, feature, v)) return IS_LOCAL;
     }
-    return IS_LOCAL;
+    for (bool mm : { false, true }) {
+        ustr udf;
+        if (reg_get_str(userdata_root(), userdata(mm) + u"Products\\" + sq + u"\\Features", feature, udf)) {
+            if (!udf.empty() && udf.size() < 20) return -6 /* INSTALLSTATE_BADCONFIG */;
+            return IS_ADVERTISED;
+        }
+        if (reg_get_str(root_of(mm), features_key(mm) + sq, feature, v)) return IS_ADVERTISED;
+    }
+    if (reg_get_str(userdata_root(), managed_features_key() + sq, feature, v)) return IS_ADVERTISED;
+    return IS_UNKNOWN;
 }
 static WINAPI int tt_MsiQueryFeatureStateW(const WCHAR *product, const WCHAR *feature) { if (!product || !feature) return IS_INVALIDARG; return feature_state(wz(product), wz(feature)); }
 static WINAPI int tt_MsiQueryFeatureStateA(const char *product, const char *feature) { if (!product || !feature) return IS_INVALIDARG; return feature_state(ansi_to_u16(product), ansi_to_u16(feature)); }
@@ -1744,18 +1770,53 @@ static WINAPI UINT tt_MsiIsProductElevatedA(const char *code, BOOL *elevated)
     ustr w = ansi_to_u16(ca.c_str());
     return (UINT)tt_MsiIsProductElevatedW(wc(w), elevated);
 }
+static int get_user_info_impl(const ustr &code, bool wide, void *user, DWORD *ulen, void *org, DWORD *olen, void *serial, DWORD *slen)
+{
+    if (!valid_guid(code)) return -2;   /* USERINFOSTATE_INVALIDARG */
+    bool m = false;
+    if (!product_registered(code, &m)) return -1;   /* USERINFOSTATE_UNKNOWN */
+    ustr pk = props_key(m, squash_guid(code));
+    ustr u, o, s;
+    bool has_u = reg_get_str(userdata_root(), pk, u"RegOwner", u);
+    bool has_o = reg_get_str(userdata_root(), pk, u"RegCompany", o);
+    bool has_s = reg_get_str(userdata_root(), pk, u"ProductID", s);
+    (void)has_o;
+    auto put = [&](const ustr &val, void *buf, DWORD *len) -> UINT {
+        return wide ? copy_out_w(val, (WCHAR *)buf, len) : copy_out_a(val, (char *)buf, len);
+    };
+    if (user && ulen && !has_u) {
+        if (*ulen > 0) (*ulen)--;
+        return 0;   /* USERINFOSTATE_ABSENT */
+    }
+    if (ulen) {
+        UINT ru = put(u, user, ulen);
+        if (ru == ERROR_MORE_DATA) return -3;   /* USERINFOSTATE_MOREDATA */
+        if (ru == ERROR_INVALID_PARAMETER) return -2;
+    }
+    if (olen) {
+        UINT ro = put(o, org, olen);
+        if (ro == ERROR_MORE_DATA) return -3;
+        if (ro == ERROR_INVALID_PARAMETER) return -2;
+    }
+    if (serial && slen && !has_s) {
+        if (*slen > 0) (*slen)--;
+        return 0;   /* USERINFOSTATE_ABSENT */
+    }
+    if (slen) {
+        UINT rs = put(s, serial, slen);
+        if (rs == ERROR_MORE_DATA) return -3;
+        if (rs == ERROR_INVALID_PARAMETER) return -2;
+    }
+    return has_s ? 1 : 0;   /* USERINFOSTATE_PRESENT : USERINFOSTATE_ABSENT */
+}
 static WINAPI int tt_MsiGetUserInfoW(const WCHAR *code, WCHAR *user, DWORD *ulen, WCHAR *org, DWORD *olen, WCHAR *serial, DWORD *slen)
 {
-    if (!code || !valid_guid(wz(code))) return -1;   /* USERINFOSTATE_INVALIDARG */
-    if (!product_registered(wz(code))) return -1 + 0;  /* USERINFOSTATE_UNKNOWN is -1 too */
-    ustr u, o, s;
-    product_info(wz(code), u"RegOwner", u);
-    product_info(wz(code), u"RegCompany", o);
-    product_info(wz(code), u"ProductID", s);
-    if ((user && ulen && copy_out_w(u, user, ulen) == ERROR_MORE_DATA) || (org && olen && copy_out_w(o, org, olen) == ERROR_MORE_DATA) ||
-        (serial && slen && copy_out_w(s, serial, slen) == ERROR_MORE_DATA)) return -3;   /* USERINFOSTATE_MOREDATA */
-    if (!user && ulen) *ulen = (DWORD)u.size();
-    return 1;   /* USERINFOSTATE_PRESENT */
+    ustr cw;
+    if (!probe_wstr(code, cw)) return -2;
+    if ((user && !ulen) || (org && !olen) || (serial && !slen)) return -2;
+    if ((ulen && !tt_mem_writable(ulen, sizeof(DWORD))) || (olen && !tt_mem_writable(olen, sizeof(DWORD))) ||
+        (slen && !tt_mem_writable(slen, sizeof(DWORD)))) return -2;
+    return get_user_info_impl(cw, true, user, ulen, org, olen, serial, slen);
 }
 static WINAPI int tt_MsiGetUserInfoA(const char *code, char *user, DWORD *ulen, char *org, DWORD *olen, char *serial, DWORD *slen)
 {
@@ -1764,19 +1825,7 @@ static WINAPI int tt_MsiGetUserInfoA(const char *code, char *user, DWORD *ulen, 
     if ((user && !ulen) || (org && !olen) || (serial && !slen)) return -2;
     if ((ulen && !tt_mem_writable(ulen, sizeof(DWORD))) || (olen && !tt_mem_writable(olen, sizeof(DWORD))) ||
         (slen && !tt_mem_writable(slen, sizeof(DWORD)))) return -2;
-    ustr cw = ansi_to_u16(ca.c_str());
-    if (!valid_guid(cw)) return -2;
-    if (!product_registered(cw)) return -1; /* USERINFOSTATE_UNKNOWN */
-    ustr u, o, s;
-    product_info(cw, u"RegOwner", u);
-    product_info(cw, u"RegCompany", o);
-    product_info(cw, u"ProductID", s);
-    UINT ru = ulen ? copy_out_a(u, user, ulen) : ERROR_SUCCESS;
-    UINT ro = olen ? copy_out_a(o, org, olen) : ERROR_SUCCESS;
-    UINT rs = slen ? copy_out_a(s, serial, slen) : ERROR_SUCCESS;
-    if (ru == ERROR_INVALID_PARAMETER || ro == ERROR_INVALID_PARAMETER || rs == ERROR_INVALID_PARAMETER) return -2;
-    if (ru == ERROR_MORE_DATA || ro == ERROR_MORE_DATA || rs == ERROR_MORE_DATA) return -3; /* USERINFOSTATE_MOREDATA */
-    return 1; /* USERINFOSTATE_PRESENT */
+    return get_user_info_impl(ansi_to_u16(ca.c_str()), false, user, ulen, org, olen, serial, slen);
 }
 static WINAPI UINT tt_MsiCollectUserInfoW(const WCHAR *code)
 {
@@ -2497,12 +2546,18 @@ static UINT patch_info_ex(const ustr &patch, const ustr &code, const ustr *sid, 
     if (!valid_context(ctx) || (ctx == 4 && sid) || (sid && ieq(*sid, u"S-1-5-18"))) return ERROR_INVALID_PARAMETER;
     bool m = ctx == 4;
     ustr sq = squash_guid(code), sp = squash_guid(patch);
-    if (!reg_key_exists(userdata_root(), props_key(m, sq))) return E_UNKNOWN_PRODUCT;
-    ustr key = userdata(m) + u"Products\\" + sq + u"\\Patches\\" + sp;
-    if (!reg_key_exists(userdata_root(), key)) return E_UNKNOWN_PATCH;
-    if (prop == u"Transforms") reg_get_str(root_of(m), products_key(m) + sq + u"\\Patches", sp, v);
-    else if (prop == u"LocalPackage") reg_get_str(userdata_root(), userdata(m) + u"Patches\\" + sp, ctx == 1 ? u"ManagedLocalPackage" : u"LocalPackage", v);
-    else if (prop == u"InstallDate") reg_get_str(userdata_root(), key, u"Installed", v);
+    ustr ud = userdata_for(sid ? *sid : ustr(), m);
+    if (!reg_key_exists(userdata_root(), ud + u"Products\\" + sq + u"\\InstallProperties") &&
+        !(ctx == 1 && reg_key_exists(reg_root(2), managed_products_key(sid ? *sid : ustr()) + sq)))
+        return E_UNKNOWN_PRODUCT;
+    ustr key = ud + u"Products\\" + sq + u"\\Patches\\" + sp;
+    ustr pkey = ud + u"Patches\\" + sp;
+    if (!reg_key_exists(userdata_root(), key) || !reg_key_exists(userdata_root(), pkey)) return E_UNKNOWN_PATCH;
+    if (prop == u"Transforms") reg_get_str(ctx == 1 ? reg_root(2) : root_of(m), (ctx == 1 ? managed_products_key(sid ? *sid : ustr()) : products_key(m)) + sq + u"\\Patches", sp, v);
+    else if (prop == u"LocalPackage") {
+        if (!reg_get_str(userdata_root(), pkey, ctx == 1 ? u"ManagedLocalPackage" : u"LocalPackage", v))
+            reg_get_str(userdata_root(), pkey, u"LocalPackage", v);
+    } else if (prop == u"InstallDate") reg_get_str(userdata_root(), key, u"Installed", v);
     else if (prop == u"Uninstallable" || prop == u"State" || prop == u"DisplayName" || prop == u"MoreInfoURL") reg_get_str(userdata_root(), key, prop, v);
     else return E_UNKNOWN_PROPERTY;
     return ERROR_SUCCESS;
@@ -2660,12 +2715,23 @@ static WINAPI UINT tt_MsiEnumPatchesExA(const char *code, const char *sid, DWORD
 static UINT enum_patches(const ustr &code, DWORD idx, ustr &patch, ustr &transforms)
 {
     if (!valid_guid(code)) return ERROR_INVALID_PARAMETER;
-    bool m;
-    if (!product_registered(code, &m)) return E_UNKNOWN_PRODUCT;
-    std::vector<ustr> list = registered_patch_list(m, squash_guid(code));
+    ustr sq = squash_guid(code);
+    bool m = false;
+    bool known = product_registered(code, &m);
+    HKEY_ proot = root_of(m);
+    ustr pbase = products_key(m) + sq;
+    if (!known) {
+        if (reg_key_exists(reg_root(1), products_key(false) + sq)) { known = true; m = false; proot = reg_root(1); pbase = products_key(false) + sq; }
+        else if (reg_key_exists(reg_root(2), managed_products_key() + sq)) { known = true; m = false; proot = reg_root(2); pbase = managed_products_key() + sq; }
+        else if (reg_key_exists(reg_root(2), products_key(true) + sq)) { known = true; m = true; proot = reg_root(2); pbase = products_key(true) + sq; }
+        else return E_UNKNOWN_PRODUCT;
+    }
+    std::vector<ustr> list;
+    read_patches_multi_sz(proot, pbase + u"\\Patches", list);
+    if (list.empty()) list = registered_patch_list(m, sq);
     if (idx >= list.size()) return ERROR_NO_MORE_ITEMS;
     patch = unsquash_guid(list[idx]);
-    reg_get_str(root_of(m), products_key(m) + squash_guid(code) + u"\\Patches", list[idx], transforms);
+    reg_get_str(proot, pbase + u"\\Patches", list[idx], transforms);
     return ERROR_SUCCESS;
 }
 static WINAPI UINT tt_MsiEnumPatchesW(const WCHAR *code, DWORD idx, WCHAR *patch, WCHAR *transforms, DWORD *len)

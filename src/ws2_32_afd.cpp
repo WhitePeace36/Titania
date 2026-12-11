@@ -69,7 +69,7 @@ static int afd_flags(tt_sock *s, int *status, int *rev_out = nullptr)
     int r = pf.revents;
     if (rev_out) *rev_out = r;
     if (s->state == ST_LISTENING) return (r & POLLIN) || __atomic_load_n(&s->deferred_fd, __ATOMIC_ACQUIRE) >= 0 ? P_ACCEPT : 0;
-    if (!stream) return ((r & (POLLIN | POLLERR)) || (is_udp(s) && udp_readable_pending(s)) ? P_READ : 0) | (r & POLLOUT ? P_WRITE : 0);
+    if (!stream) return ((r & (POLLIN | POLLERR)) || (is_udp(s) && udp_readable_pending(s)) ? P_READ : 0) | (r & POLLOUT ? P_WRITE : 0) | (s->state == ST_CONNECTED ? P_CONNECT : 0);
     if (s->state == ST_CONNECTING) {
         if (!(r & (POLLOUT | POLLERR | POLLHUP))) return 0;
         int cerr = connect_result_locked(s);
@@ -96,6 +96,7 @@ static int afd_flags(tt_sock *s, int *status, int *rev_out = nullptr)
     }
     if (s->rd_shut) f &= ~P_HUP;   /* (its own shutdown(SD_RECEIVE), which the host reports like the peer's) */
     if (reset) return (f & ~P_HUP) | P_RESET | P_WRITE;
+    for (auto &kv : s->emu) if (kv.first == 0x7FFF5555u && kv.second) { f |= P_OOB; break; }
     if (r & POLLPRI) {
         int in = 0; socklen_t l = sizeof in;
         getsockopt(fd, SOL_SOCKET, SO_OOBINLINE, &in, &l);
@@ -477,7 +478,7 @@ bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, v
             int fl = 0;
             if (fn == A_RECV) {
                 if (!(x.tdi & 0x60) || (x.tdi & 0x60) == 0x60) break;   /* TDI_RECEIVE_NORMAL or _EXPEDITED */
-                fl = (x.tdi & 0x40 ? MSG_OOB : 0) | (x.tdi & 0x80 ? MSG_PEEK : 0);
+                fl = (x.tdi & 0x40 ? MSG_OOB : 0) | (x.tdi & 0x80 ? MSG_PEEK : 0) | (x.tdi & 0x4000 ? MSG_WAITALL : 0);
             } else fl = x.tdi & 0x20 /* TDI_SEND_EXPEDITED */ ? MSG_OOB : 0;
             DWORD n = 0;
             /* without AFD_OVERLAPPED a non-blocking socket says at once that it would have to wait */

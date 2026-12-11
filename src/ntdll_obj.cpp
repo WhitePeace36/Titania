@@ -1061,7 +1061,25 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
     int parent_dir = DIR_ROOT;
     std::u16string leaf;
     bool named = false;
-    if (NTSTATUS st = resolve_create_parent(oa, oa_copy, &parent_dir, leaf, named, DIRECTORY_CREATE_SUBDIRECTORY)) return st;
+    if (NTSTATUS st = resolve_create_parent(oa, oa_copy, &parent_dir, leaf, named, DIRECTORY_CREATE_SUBDIRECTORY)) {
+        if (st == ST_OBJECT_NAME_INVALID && oa && !oa_copy.RootDirectory) {
+            std::u16string raw;
+            bool has_name = false;
+            OA chk = {};
+            if (!probe_oa_open(oa, chk, raw, has_name) && has_name && raw == u"\\") {
+                if (!(oa_copy.Attributes & OBJ_OPENIF)) return ST_OBJECT_NAME_COLLISION;
+                tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+                if (!o) return ST_NO_MEMORY;
+                o->u.custom.kind = DIR_KIND; o->u.custom.data = (void *)(intptr_t)(DIR_ROOT + 2); o->u.custom.destroy = dir_destroy;
+                HANDLE h = tt_handle_alloc_access(o, map_dir_access(access));
+                if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
+                if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
+                memcpy(out, &h, sizeof h);
+                return ST_OBJECT_NAME_EXISTS;
+            }
+        }
+        return st;
+    }
     bool ci = (oa_copy.Attributes & OBJ_CASE_INSENSITIVE) != 0;
     bool open_if = (oa_copy.Attributes & OBJ_OPENIF) != 0;
     bool perm = (oa_copy.Attributes & 0x10 /* OBJ_PERMANENT */) != 0;
