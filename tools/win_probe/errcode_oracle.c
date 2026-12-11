@@ -20506,12 +20506,27 @@ static void probe_pass9_tables(void)
     }
 }
 
+static DWORD WINAPI p9_watchdog_thread(LPVOID param)
+{
+    (void)param;
+    Sleep(25000);
+    fprintf(stderr, "[WATCHDOG] oracle exceeded 25s, terminating\n");
+    fflush(stderr);
+    fflush(stdout);
+    TerminateProcess(GetCurrentProcess(), 0xDEAD);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     int child_rc = p7_run_child_mode(argc, argv);
     if (child_rc >= 0) return child_rc;
     child_rc = p8_run_child_mode(argc, argv);
     if (child_rc >= 0) return child_rc;
+    {
+        HANDLE hWd = CreateThread(NULL, 0, p9_watchdog_thread, NULL, 0, NULL);
+        if (hWd) CloseHandle(hWd);
+    }
 #ifndef _MSC_VER
     AddVectoredExceptionHandler(1, oracle_veh);
 #endif
