@@ -616,12 +616,17 @@ void tt_builtin_programs_install(const char *prefix)
         snprintf(p, sizeof p, "%s/%s.%s", sys64, ks.name, ks.dll ? "dll" : "exe");
         all &= write_stub(p, true, ks.name, ks.dll);
     }
-    char drv[4200];
-    snprintf(drv, sizeof drv, "%s/drivers", sys64);
-    mkdir(drv, 0755);
-    for (const char *ds : driver_stubs) {
-        snprintf(p, sizeof p, "%s/%s", drv, ds);
-        all &= write_file(p, stub_pe(true, ds, false), ds, false);
+    for (const char *rel : { "drive_c/windows/system32/drivers", "drive_c/windows/SysWOW64/drivers" }) {
+        char drv[4096];
+        if (!*tt_prefix_path(drv, sizeof drv, prefix, rel)) continue;
+        mkdir(drv, 0755);
+        struct stat dst;
+        if (lstat(drv, &dst) || !S_ISDIR(dst.st_mode)) { all = false; continue; }
+        for (const char *ds : driver_stubs) {
+            int wn = snprintf(p, sizeof p, "%s/%s", drv, ds);
+            if (wn < 0 || wn >= (int)sizeof p) { all = false; continue; }
+            all &= write_file(p, stub_pe(true, ds, false), ds, false);
+        }
     }
     snprintf(p, sizeof p, "%s/stdole2.tlb", sys64);
     all &= write_missing(p, tt_stdole2_w64, (size_t)(tt_stdole2_w64_end - tt_stdole2_w64));

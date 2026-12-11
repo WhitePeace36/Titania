@@ -3286,7 +3286,6 @@ static NTSTATUS_ nt_query_object(HANDLE h, int cls, void *buf, ULONG len, ULONG 
     NTSTATUS pst = 0;
     if (ret && !tt_probe_write_range(ret, sizeof *ret, &pst)) return (NTSTATUS_)pst;
     if (len && !tt_probe_write_range(b, len, &pst)) return (NTSTATUS_)pst;
-    if (cls < 0 || cls > 3) return ST_INVALID_INFO_CLASS;
     bool is_self_proc = (h == (HANDLE)(LONG_PTR)-1);
     bool is_ptok = tt_is_pseudo_token(h);
     tt::Ref o;

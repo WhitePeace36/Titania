@@ -1331,10 +1331,10 @@ static void log_exec_av_diag(const char *tag, const EXCEPTION_RECORD *rec)
                        (unsigned long long)ts[0], (unsigned long long)ts[1],
                        (unsigned long long)ts[2], (unsigned long long)ts[3]);
         }
-        void *rveh = nullptr;
-        tt::with_module_by_name("ntdll.dll", [&](tt_module *m) {
-            rveh = tt_get_proc_address(m, "RtlAddVectoredExceptionHandler", 0);
+        tt_module *nt = tt::with_module_by_name("ntdll.dll", [](tt_module *m) {
+            return m && m->builtin ? m : nullptr;
         });
+        void *rveh = nt ? tt_get_proc_address(nt, "RtlAddVectoredExceptionHandler", 0) : nullptr;
         uint8_t vb[16] = {};
         if (rveh && tt_seh_safe_read((uintptr_t)rveh, vb, sizeof vb))
             tt_log("  rveh@%p[0..15]: %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",

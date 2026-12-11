@@ -723,8 +723,9 @@ bool tt_dbg_thread_context(tt_thread *t, CONTEXT *c, bool set)
             c->ContextFlags = f;
         } else if ((f & arch) == arch) {
             DWORD all = d->ContextFlags;
-            tt_context_copy(d, c, f);
-            d->ContextFlags = all | (f & ~(DWORD)0x40);
+            DWORD sf = f & ~(DWORD)0x40;
+            tt_context_copy(d, c, sf);
+            d->ContextFlags = all | sf;
         }
     }
     pthread_mutex_unlock(&state_lock);

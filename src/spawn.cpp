@@ -1825,7 +1825,9 @@ bool tt_rthread_ended(tt_object *t, DWORD *code)
 /* its thread id (0 only if the child never published it) */
 DWORD tt_rthread_tid(tt_object *t)
 {
-    return t->u.thread.tid ? t->u.thread.tid : __atomic_load_n(&t->u.thread.proc->u.process.shared->main_tid, __ATOMIC_ACQUIRE);
+    if (t->u.thread.tid) return t->u.thread.tid;
+    tt_spawn_shared *sh = t->u.thread.proc ? t->u.thread.proc->u.process.shared : NULL;
+    return sh ? __atomic_load_n(&sh->main_tid, __ATOMIC_ACQUIRE) : 0;
 }
 /* its TEB address (the child publishes it as the thread starts, before the start wait) */
 void *tt_rthread_teb(tt_object *t)
@@ -1844,8 +1846,9 @@ void *tt_rthread_teb(tt_object *t)
  * supported: ERROR_NOT_SUPPORTED), as is a child started without CREATE_SUSPENDED (no room). 0 or the error. */
 DWORD tt_rthread_set_token(tt_object *t, const uint8_t *blob, uint32_t size)
 {
-    tt_spawn_shared *sh = t->u.thread.proc->u.process.shared;
+    tt_spawn_shared *sh = t->u.thread.proc ? t->u.thread.proc->u.process.shared : NULL;
     if (rthread_gone(t)) return ERROR_ACCESS_DENIED;
+    if (t->u.thread.byid || !sh) return 50 /* ERROR_NOT_SUPPORTED */;
     if (!(sh->flags & TT_SPAWN_HAS_TOKEN) || !sh->imp_cap || !__atomic_load_n(&sh->suspended, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) > TT_MAIN_READY) return 50 /* ERROR_NOT_SUPPORTED */;
     if (size > sh->imp_cap) return ERROR_NOT_ENOUGH_MEMORY;
@@ -2073,7 +2076,7 @@ BOOL tt_rthread_context(tt_object *t, CONTEXT *c, bool set)
             return TRUE;
         }
         DWORD all = cur.ContextFlags;
-        if ((f & arch) == arch) tt_context_copy(&cur, c, f);
+        if ((f & arch) == arch) tt_context_copy(&cur, c, f & ~(DWORD)0x40);
         cur.ContextFlags = all;
         memcpy(sh->ctx, &cur, sizeof cur);
         __atomic_store_n(&sh->ctx_dirty, 1, __ATOMIC_RELEASE);

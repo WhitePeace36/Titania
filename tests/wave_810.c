@@ -59,6 +59,8 @@ static int run_dup_child(const char *s_pid, const char *s_h1, const char *s_tid1
     CHECK(GetProcessIdOfThread(h2) == parent_pid, "child GetProcessIdOfThread(pseudo -2)");
     CHECK(GetExitCodeThread(h1, &code) && code == STILL_ACTIVE, "child worker STILL_ACTIVE");
     CHECK(WaitForSingleObject(h1, 0) == WAIT_TIMEOUT, "child worker not signaled yet");
+    SetLastError(0);
+    CHECK(!SetThreadToken(&h1, NULL) && GetLastError() == ERROR_NOT_SUPPORTED, "SetThreadToken on duplicated remote thread -> ERROR_NOT_SUPPORTED (no crash)");
 
     if (ev) { SetEvent(ev); CloseHandle(ev); }
     CHECK(WaitForSingleObject(h1, 10000) == WAIT_OBJECT_0, "child wait on duplicated worker thread");
@@ -247,7 +249,8 @@ static void test_nt_precedence(HMODULE nt)
     CHECK(pSIK(bogus, 999, buf, 4) == ST_INVALID_INFO_CLASS, "SIK(bogus, 999) -> INVALID_INFO_CLASS");
     CHECK(pSIK(bogus, 0, buf, 8) == ST_INVALID_HANDLE, "SIK(bogus, 0, len=8) -> INVALID_HANDLE");
 
-    CHECK(pQO(bogus, 999, buf, 64, &ret) == ST_INVALID_INFO_CLASS, "QO(bogus, 999) -> INVALID_INFO_CLASS");
+    CHECK(pQO(bogus, 999, buf, 64, &ret) == ST_INVALID_HANDLE, "QO(bogus, 999) -> INVALID_HANDLE (Win26100 parity)");
+    CHECK(pQO(GetCurrentProcess(), 999, buf, 64, &ret) == ST_INVALID_INFO_CLASS, "QO(self, 999) -> INVALID_INFO_CLASS");
     CHECK(pQO(bogus, 0, buf, 64, &ret) == ST_INVALID_HANDLE, "QO(bogus, 0, len=64) -> INVALID_HANDLE (Win26100 parity)");
 }
 
@@ -295,14 +298,38 @@ static void test_context_flags(void)
     SetLastError(0x2468);
     CHECK(GetThreadContext(th, &c) && GetLastError() == 0x2468, "GetThreadContext(flags=0) preserves LastError");
 
-    /* 4c: SetThreadContext(CONTEXT_CONTROL) followed by GetThreadContext(CONTEXT_FULL) keeps integer/FP regs */
+    /* 4c: SetThreadContext(CONTEXT_INTEGER | 0x40 XSTATE) updates integer reg, then SetThreadContext(CONTEXT_CONTROL | 0x40) + GetThreadContext(CONTEXT_FULL) keeps integer regs */
     CONTEXT full1, ctrl, full2;
     memset(&full1, 0, sizeof full1);
     full1.ContextFlags = CONTEXT_FULL;
     CHECK(GetThreadContext(th, &full1), "GetThreadContext(CONTEXT_FULL) before");
     ctrl = full1;
-    ctrl.ContextFlags = CONTEXT_CONTROL;
-    CHECK(SetThreadContext(th, &ctrl), "SetThreadContext(CONTEXT_CONTROL)");
+    ctrl.ContextFlags = CONTEXT_INTEGER | 0x40u;
+#ifdef _WIN64
+    DWORD64 orig_r15 = full1.R15;
+    ctrl.R15 = orig_r15 ^ 0x1122334455667788ULL;
+#else
+    DWORD orig_edi = full1.Edi;
+    ctrl.Edi = orig_edi ^ 0x11223344UL;
+#endif
+    CHECK(SetThreadContext(th, &ctrl), "SetThreadContext(CONTEXT_INTEGER | XSTATE)");
+    memset(&full2, 0x5A, sizeof full2);
+    full2.ContextFlags = CONTEXT_FULL;
+    CHECK(GetThreadContext(th, &full2), "GetThreadContext(CONTEXT_FULL) after int+xstate");
+#ifdef _WIN64
+    CHECK(full2.R15 == (orig_r15 ^ 0x1122334455667788ULL), "CONTEXT_INTEGER | XSTATE actually updated R15");
+    ctrl = full1;
+    ctrl.ContextFlags = CONTEXT_INTEGER;
+    CHECK(SetThreadContext(th, &ctrl), "restore R15");
+#else
+    CHECK(full2.Edi == (orig_edi ^ 0x11223344UL), "CONTEXT_INTEGER | XSTATE actually updated Edi");
+    ctrl = full1;
+    ctrl.ContextFlags = CONTEXT_INTEGER;
+    CHECK(SetThreadContext(th, &ctrl), "restore Edi");
+#endif
+    ctrl = full1;
+    ctrl.ContextFlags = CONTEXT_CONTROL | 0x40u;
+    CHECK(SetThreadContext(th, &ctrl), "SetThreadContext(CONTEXT_CONTROL | XSTATE)");
     memset(&full2, 0x5A, sizeof full2);
     full2.ContextFlags = CONTEXT_FULL;
     CHECK(GetThreadContext(th, &full2), "GetThreadContext(CONTEXT_FULL) after");
@@ -367,16 +394,6 @@ static void test_drivers_and_spooler(void)
         "C:\\Windows\\System32\\drivers\\mouhid.sys",
         "C:\\Windows\\System32\\drivers\\kbdhid.sys",
     };
-    void *old_redir = NULL;
-    BOOL redir_off = FALSE;
-#ifndef _WIN64
-    typedef BOOL (WINAPI *wdis_t)(void **);
-    typedef BOOL (WINAPI *wrev_t)(void *);
-    HMODULE k32 = GetModuleHandleA("kernel32.dll");
-    wdis_t pDis = (wdis_t)(void *)GetProcAddress(k32, "Wow64DisableWow64FsRedirection");
-    wrev_t pRev = (wrev_t)(void *)GetProcAddress(k32, "Wow64RevertWow64FsRedirection");
-    if (pDis) redir_off = pDis(&old_redir);
-#endif
     for (size_t i = 0; i < sizeof(drivers) / sizeof(drivers[0]); i++) {
         HANDLE f = CreateFileA(drivers[i], GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
         CHECK(f != INVALID_HANDLE_VALUE, drivers[i]);
@@ -386,9 +403,6 @@ static void test_drivers_and_spooler(void)
             CloseHandle(f);
         }
     }
-#ifndef _WIN64
-    if (redir_off && pRev) pRev(old_redir);
-#endif
     SC_HANDLE scm = OpenSCManagerA(NULL, NULL, SC_MANAGER_CONNECT);
     CHECK(scm != NULL, "OpenSCManagerA");
     if (scm) {

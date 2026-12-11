@@ -2026,7 +2026,7 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set)
                 if (s == &init) *t->init_ctx = init;
                 DWORD all = t->init_ctx->ContextFlags;
                 if ((f & CONTEXT_ARCH) != CONTEXT_ARCH) f = 0;   /* Set without this architecture's bit applies nothing and succeeds; this rests on the kernel's structure (each part is tested against its full constant), not on a recorded Windows run */
-                if (f) tt_context_copy(t->init_ctx, c, f);
+                if (f) tt_context_copy(t->init_ctx, c, f & ~(DWORD)0x40);
                 t->init_ctx->ContextFlags = all;
             }
         }
@@ -2075,9 +2075,10 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set)
         CONTEXT keep;
         if (resv) memcpy(&keep, s, sizeof keep);
         if ((f & CONTEXT_ARCH) != CONTEXT_ARCH) f = 0;   /* as for the unstarted thread above: nothing applied, no bad flags kept */
-        if (f) tt_context_copy(s, &mine, f);
+        DWORD sf = f & ~(DWORD)0x40;
+        if (sf) tt_context_copy(s, &mine, sf);
         /* (bug: a second call with other flags replaced the first one's, whose registers were then not applied) */
-        s->ContextFlags = had | f;
+        s->ContextFlags = had | sf;
         /* applies on the return to the program: a record for it now, or the Set fails (more than PE_RECS pending) */
         if (resv && pe_changed(s, t->susp_shown) && !pe_reserve(t)) { memcpy(s, &keep, sizeof keep); err = ERROR_NO_SYSTEM_RESOURCES; }
         else t->susp_dirty = true;
