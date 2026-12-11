@@ -1162,10 +1162,9 @@ static bool collect_remote_modules(DWORD pid, std::vector<MODULEENTRY32W_> &out,
             if (rread((uintptr_t)ent.FullDllName.Buffer, tmp, cnt * 2)) {
                 tmp[cnt] = 0;
                 copy_wstr(m.szExePath, tmp, 260);
-                copy_wstr(m.szModule, base_name(tmp), 256);
             }
         }
-        if (!m.szModule[0] && ent.BaseDllName.Length && ent.BaseDllName.Buffer) {
+        if (ent.BaseDllName.Length && ent.BaseDllName.Buffer) {
             size_t cnt = std::min<size_t>(ent.BaseDllName.Length / 2, 255);
             WCHAR tmp[256] = {};
             if (rread((uintptr_t)ent.BaseDllName.Buffer, tmp, cnt * 2)) {
@@ -1174,6 +1173,7 @@ static bool collect_remote_modules(DWORD pid, std::vector<MODULEENTRY32W_> &out,
                 if (!m.szExePath[0]) copy_wstr(m.szExePath, tmp, 260);
             }
         }
+        if (!m.szModule[0] && m.szExePath[0]) copy_wstr(m.szModule, base_name(m.szExePath), 256);
         out.push_back(m);
     }
     pCH(hp);

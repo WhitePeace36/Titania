@@ -513,10 +513,10 @@ static bool read_comp_imcc(imc *c, DWORD index, bool ansi, std::string &out_byte
         h = c->ic.hCompStr;
     }
     if (!h) return false;
-    DWORD sz = tt_ImmGetIMCCSize(h);
-    if (sz < sizeof(COMPOSITIONSTRING_IMM_) || sz > (16u << 20)) return false;
     void *p = tt_ImmLockIMCC(h);
     if (!p) return false;
+    DWORD sz = tt_ImmGetIMCCSize(h);
+    if (sz < sizeof(COMPOSITIONSTRING_IMM_) || sz > (16u << 20)) { tt_ImmUnlockIMCC(h); return false; }
     std::vector<uint8_t> raw((const uint8_t *)p, (const uint8_t *)p + sz);
     tt_ImmUnlockIMCC(h);
     COMPOSITIONSTRING_IMM_ cs{};
@@ -724,10 +724,6 @@ struct CANDIDATELIST_HDR_ {
     DWORD dwPageSize;
 };
 static_assert(sizeof(CANDIDATELIST_HDR_) == 24, "CANDIDATELIST header ABI size");
-
-static WINAPI void *tt_ImmLockIMCC(HANDLE hIMCC);
-static WINAPI BOOL tt_ImmUnlockIMCC(HANDLE hIMCC);
-static WINAPI DWORD tt_ImmGetIMCCSize(HANDLE hIMCC);
 
 static constexpr DWORD kMaxCandImcc = 16u << 20;
 static bool snapshot_cand_info(void *himc, std::vector<uint8_t> *out)

@@ -294,11 +294,16 @@ static WINAPI UINT tt_GetBoundsRect(HDC h, RECT *r, UINT flags)
             d.right = std::min(d.right, (LONG)dc->surface->w);
             d.bottom = std::min(d.bottom, (LONG)dc->surface->h);
         }
-        double x0, y0, x1, y1;
-        gdi_dp_to_lp(dc, d.left, d.top, &x0, &y0);
-        gdi_dp_to_lp(dc, d.right, d.bottom, &x1, &y1);
-        *r = { (LONG)rnd(x0), (LONG)rnd(y0), (LONG)rnd(x1), (LONG)rnd(y1) };
-        ret = 3u /* DCB_SET */;
+        if (!bounds_set(d)) {
+            *r = { 0, 0, 0, 0 };
+            ret = 1u /* DCB_RESET */;
+        } else {
+            double x0, y0, x1, y1;
+            gdi_dp_to_lp(dc, d.left, d.top, &x0, &y0);
+            gdi_dp_to_lp(dc, d.right, d.bottom, &x1, &y1);
+            *r = { (LONG)rnd(x0), (LONG)rnd(y0), (LONG)rnd(x1), (LONG)rnd(y1) };
+            ret = 3u /* DCB_SET */;
+        }
     }
     if (flags & 1u /* DCB_RESET */) dc->bounds = {};
     return ret;

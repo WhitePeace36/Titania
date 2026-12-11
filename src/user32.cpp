@@ -477,12 +477,14 @@ ATOM tt_user32::register_class(const WNDCLASSEXW *wc, bool unicode, bool dual, i
     pthread_mutex_unlock(&win_lock);
     return c->atom;
 }
+extern void tt_gdi_class_destroyed(unsigned serial);
 static BOOL unregister_class(const void *name, HINSTANCE inst, bool unicode)
 {
     class_key k(name, unicode, inst);
     DWORD err = 0;
     menu_name mn;
     uint8_t *extra = nullptr;
+    unsigned cls_serial = 0;
     bool orphan = false;   /* a window of a terminated thread is left (one that ended took its windows along): nothing may be freed or used again */
     pthread_mutex_lock(&win_lock);
     tt_class *c = find_class(k, false);
@@ -492,6 +494,7 @@ static BOOL unregister_class(const void *name, HINSTANCE inst, bool unicode)
         else err = 1412 /* ERROR_CLASS_HAS_WINDOWS */;
     }
     if (!err) {
+        cls_serial = c->serial;
         tt_class **pp = &classes;
         while (*pp != c) pp = &(*pp)->next;
         *pp = c->next;
@@ -503,6 +506,7 @@ static BOOL unregister_class(const void *name, HINSTANCE inst, bool unicode)
         c->next = class_pool; class_pool = c;
     }
     pthread_mutex_unlock(&win_lock);
+    if (!err && cls_serial) tt_gdi_class_destroyed(cls_serial);
     menu_name_free(mn); free(extra);
     if (err) tt_set_last_error(err);
     return !err;
