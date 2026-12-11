@@ -28,6 +28,7 @@
 #include <openssl/provider.h>
 #include <openssl/err.h>
 #include <wctype.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/random.h>
@@ -2800,10 +2801,17 @@ TT_EXPORTS("advapi32", capi_sysfn,
     { "SystemFunction035", (void *)tt_CheckSignatureInFile })
 static WINAPI BOOLEAN tt_cryptbase_SystemFunction036(void *buf, ULONG n)
 {
-    if (n && (!buf || !tt_mem_writable(buf, n))) return FALSE;
-    typedef BOOLEAN (WINAPI *fn_t)(void *, ULONG);
-    auto fn = (fn_t)tt_builtin_lookup("kernel32", "SystemFunction036");
-    return fn ? fn(buf, n) : FALSE;
+    if (!n) return TRUE;
+    if (!buf || !tt_mem_writable(buf, n)) return FALSE;
+    uint8_t *p = (uint8_t *)buf;
+    size_t left = n;
+    while (left > 0) {
+        ssize_t r = getrandom(p, left, 0);
+        if (r > 0) { p += (size_t)r; left -= (size_t)r; }
+        else if (r < 0 && errno == EINTR) continue;
+        else return FALSE;
+    }
+    return TRUE;
 }
 TT_EXPORTS("cryptbase", cryptbase_fns,
     TT_X(SystemFunction001), TT_X(SystemFunction002), TT_X(SystemFunction003),

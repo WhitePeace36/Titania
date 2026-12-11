@@ -67,9 +67,19 @@ static tt_wstr lower_w(const tt_wstr &s)
     for (WCHAR &c : r) c = (WCHAR)tt_downcase16_hot(c);
     return r;
 }
+static bool non_empty_wstr(const WCHAR *s)
+{
+    NTSTATUS st = 0;
+    return s && tt_probe_read_range(s, sizeof(WCHAR), &st) && *s != 0;
+}
 static bool is_local_server(const WCHAR *name)
 {
-    if (!name || !*name) return true;
+    if (!name) return true;
+    NTSTATUS st = 0;
+    if (!tt_probe_read_range(name, sizeof(WCHAR), &st)) return false;
+    if (!*name) return true;
+    size_t n = 0;
+    if (!tt_safe_wcsnlen(name, 260, &n) || n < 3) return false;
     if (name[0] == '\\' && name[1] == '\\' && name[2]) {
         /* Accept local machine name or localhost / 127.0.0.1 */
         UI("kernel32", GetComputerNameW, BOOL (WINAPI *)(WCHAR *, DWORD *));
@@ -4016,7 +4026,7 @@ static WINAPI void tt_DeviceMode(HWND hwnd, HANDLE hmod, LPSTR dev, LPSTR out)
 static WINAPI BOOL tt_AddPrinterConnection2W(HWND hwnd, LPCWSTR name, DWORD level, void *info)
 {
     (void)hwnd;
-    if (!name || !*name) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    if (!non_empty_wstr(name)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     if (level != 1) { tt_set_last_error(ERR_INVALID_LEVEL_); return FALSE; }
     NTSTATUS st = 0;
     if (!info || !tt_probe_read_range(info, sizeof(DWORD) * 2, &st)) {
@@ -4109,7 +4119,7 @@ static WINAPI DWORD tt_DeleteJobNamedProperty(HANDLE hp, DWORD job_id, LPCWSTR n
 {
     (void)job_id;
     if (!tt_ws_is_valid_handle(hp, nullptr, nullptr, nullptr)) return ERR_INVALID_HANDLE_;
-    if (!name || !*name) return ERR_INVALID_PARAM_;
+    if (!non_empty_wstr(name)) return ERR_INVALID_PARAM_;
     return ERR_FILE_NOT_FOUND_;
 }
 
@@ -4121,7 +4131,7 @@ static WINAPI DWORD tt_DeletePrinterDataA(HANDLE hp, LPSTR val_name)
 
 static WINAPI LONG tt_DeletePrinterDriverPackageW(LPCWSTR srv, LPCWSTR inf_path, LPCWSTR env)
 {
-    if (!inf_path || !*inf_path) return (LONG)0x80070057;
+    if (!non_empty_wstr(inf_path)) return (LONG)0x80070057;
     if (!is_local_server(srv)) return (LONG)(0x80070000u | ERR_INVALID_PRN_NAME_);
     if (!tt_ws_validate_env(env, false)) return (LONG)(0x80070000u | ERR_INVALID_ENV_);
     return (LONG)(0x80070000u | ERR_FILE_NOT_FOUND_);
@@ -4217,7 +4227,7 @@ static WINAPI DWORD tt_GetJobNamedPropertyValue(HANDLE hp, DWORD job_id, LPCWSTR
 {
     (void)job_id;
     if (!tt_ws_is_valid_handle(hp, nullptr, nullptr, nullptr)) return ERR_INVALID_HANDLE_;
-    if (!name || !*name || !val) return ERR_INVALID_PARAM_;
+    if (!non_empty_wstr(name) || !val) return ERR_INVALID_PARAM_;
     return ERR_FILE_NOT_FOUND_;
 }
 
@@ -4261,7 +4271,7 @@ static WINAPI LONG tt_GetPrinterDriverPackagePathW(LPCWSTR srv, LPCWSTR env, LPC
     (void)lang; (void)cab; (void)cch;
     NTSTATUS st = 0;
     if (req && tt_probe_write_range(req, sizeof(DWORD), &st)) *req = 0;
-    if (!pkg_id || !*pkg_id) return (LONG)0x80070057;
+    if (!non_empty_wstr(pkg_id)) return (LONG)0x80070057;
     if (!is_local_server(srv)) return (LONG)(0x80070000u | ERR_INVALID_PRN_NAME_);
     if (!tt_ws_validate_env(env, false)) return (LONG)(0x80070000u | ERR_INVALID_ENV_);
     return (LONG)(0x80070000u | ERR_FILE_NOT_FOUND_);
@@ -4277,7 +4287,7 @@ static WINAPI LONG tt_GetPrinterDriverPackagePathA(LPCSTR srv, LPCSTR env, LPCST
 static WINAPI LONG tt_InstallPrinterDriverFromPackageW(LPCWSTR srv, LPCWSTR inf_path, LPCWSTR drv_name, LPCWSTR env, DWORD flags)
 {
     (void)flags;
-    if (!drv_name || !*drv_name) return (LONG)0x80070057;
+    if (!non_empty_wstr(drv_name)) return (LONG)0x80070057;
     if (!is_local_server(srv)) return (LONG)(0x80070000u | ERR_INVALID_PRN_NAME_);
     if (!tt_ws_validate_env(env, false)) return (LONG)(0x80070000u | ERR_INVALID_ENV_);
     (void)inf_path;
@@ -4375,7 +4385,7 @@ static WINAPI BOOL tt_SpoolerDevQueryPrintW(HANDLE hp, void *dm, DWORD *res_id, 
 static WINAPI BOOL tt_SpoolerPrinterEvent(LPWSTR prn_name, INT evt, DWORD flags, LPARAM lp, void *res)
 {
     (void)evt; (void)flags; (void)lp; (void)res;
-    if (!prn_name || !*prn_name) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
+    if (!non_empty_wstr(prn_name)) { tt_set_last_error(ERR_INVALID_PARAM_); return FALSE; }
     return TRUE;
 }
 

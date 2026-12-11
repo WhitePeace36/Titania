@@ -779,7 +779,7 @@ static WINAPI HRESULT tt_iertutil_DllGetActivationFactory(void *cls, void **fact
 }
 static WINAPI DWORD tt_iertutil_CreateStringHashN(const WCHAR *s, DWORD len)
 {
-    if (!s || !len || !tt_mem_readable(s, (size_t)len * sizeof(WCHAR))) return 0;
+    if (!s || !len || (size_t)len > SIZE_MAX / sizeof(WCHAR) || !tt_mem_readable(s, (size_t)len * sizeof(WCHAR))) return 0;
     DWORD h = 2166136261u;
     for (DWORD i = 0; i < len; i++) { h ^= (DWORD)s[i]; h *= 16777619u; }
     return h;
@@ -877,10 +877,11 @@ static WINAPI BOOL tt_iertutil_FastMimeGetIsMimeFilterEnabled(void) { return __a
 static WINAPI void tt_iertutil_FastMimeSetIsMimeFilterEnabled(BOOL en) { __atomic_store_n(&g_iertutil_mime_filter, en ? 1 : 0, __ATOMIC_RELAXED); }
 static WINAPI HRESULT tt_iertutil_ImpersonateUser(HANDLE tok) { return tok ? S_OK : E_INVALIDARG_; }
 static WINAPI HRESULT tt_iertutil_RevertImpersonate(void) { return S_OK; }
-static WINAPI HRESULT tt_iertutil_OutOfProcessExceptionEventCallback(void *ctx, const void *info, BOOL *claim, WCHAR *evt, DWORD *cch)
+static WINAPI HRESULT tt_iertutil_OutOfProcessExceptionEventCallback(void *ctx, const void *info, BOOL *claim, WCHAR *evt, DWORD *cch, DWORD *sig_count)
 {
     (void)ctx; (void)info; (void)evt; (void)cch;
     if (claim && tt_mem_writable(claim, sizeof(*claim))) *claim = FALSE;
+    if (sig_count && tt_mem_writable(sig_count, sizeof(*sig_count))) *sig_count = 0;
     return S_OK;
 }
 static WINAPI HRESULT tt_iertutil_OutOfProcessExceptionEventSignatureCallback(void *ctx, const void *info, DWORD idx, WCHAR *name, DWORD *nlen, WCHAR *val, DWORD *vlen)

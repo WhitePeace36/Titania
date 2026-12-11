@@ -60,12 +60,12 @@ static WINAPI DWORD tt_AccRewriteSetEntriesInAcl(ULONG cnt, void *entries, void 
 { return tt_ntmarta_SetEntriesInAclW(cnt, entries, old_acl, new_acl); }
 static WINAPI DWORD tt_AccRewriteGetHandleRights(HANDLE h, int type, DWORD si, void **o, void **g, void **d, void **s, void **sd)
 { return tt_ntmarta_GetSecurityInfo(h, type, si, o, g, d, s, sd); }
-static WINAPI DWORD tt_AccRewriteSetHandleRights(HANDLE h, int type, DWORD si, void *o, void *g, void *d, void *s)
-{ return tt_ntmarta_SetSecurityInfo(h, type, si, o, g, d, s); }
+static WINAPI DWORD tt_AccRewriteSetHandleRights(HANDLE h, int type, DWORD si, void *sd)
+{ (void)h; (void)type; (void)si; (void)sd; return ERR_CALL_NOT_IMPL_; }
 static WINAPI DWORD tt_AccRewriteGetNamedRights(const WCHAR *name, int type, DWORD si, void **o, void **g, void **d, void **s, void **sd)
 { return tt_ntmarta_GetNamedSecurityInfoW(name, type, si, o, g, d, s, sd); }
-static WINAPI DWORD tt_AccRewriteSetNamedRights(WCHAR *name, int type, DWORD si, void *o, void *g, void *d, void *s)
-{ return tt_ntmarta_SetNamedSecurityInfoW(name, type, si, o, g, d, s); }
+static WINAPI DWORD tt_AccRewriteSetNamedRights(WCHAR *name, int type, DWORD si, void *sd)
+{ (void)name; (void)type; (void)si; (void)sd; return ERR_CALL_NOT_IMPL_; }
 
 /* ---- MARTA conversion / lookup / provider entry points ---- */
 

@@ -41,7 +41,7 @@ static WINAPI BOOL tt_ProcessPrngGuid(GUID *pGuid)
     if (!pGuid || !tt_mem_writable(pGuid, sizeof(GUID))) return FALSE;
     uint8_t b[16];
     if (!fill_csprng(b, sizeof b)) return FALSE;
-    b[6] = (uint8_t)((b[6] & 0x0Fu) | 0x40u); /* RFC 4122 version 4 */
+    b[7] = (uint8_t)((b[7] & 0x0Fu) | 0x40u); /* RFC 4122 version 4 (Data3 high nibble, little-endian) */
     b[8] = (uint8_t)((b[8] & 0x3Fu) | 0x80u); /* RFC 4122 variant 1 */
     memcpy(pGuid, b, sizeof b);
     return TRUE;

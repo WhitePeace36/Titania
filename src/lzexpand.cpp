@@ -417,11 +417,11 @@ static WINAPI int tt_LZCreateFileW(const WCHAR *name, DWORD access, DWORD share,
     HANDLE h = api<cfw_t>("CreateFileW")(name, access, share, nullptr, disp, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
     if (h == (HANDLE)(LONG_PTR)-1) return LZERROR_BADINHANDLE;
     int fd = (int)(INT_PTR)h;
-    int lz = tt_LZInit(fd);
+    int lz = (access & 0x80000001u /* GENERIC_READ | FILE_READ_DATA */) ? tt_LZInit(fd) : fd;
     if (lz < 0) { api<ch_t>("CloseHandle")(h); return lz; }
     if (out_name) {
         size_t len = 0;
-        if (tt_safe_cwcsnlen(name, 259, &len)) {
+        if (tt_safe_cwcsnlen(name, 260, &len) && len < 260) {
             memcpy(out_name, name, len * sizeof(WCHAR));
             out_name[len] = 0;
         } else out_name[0] = 0;

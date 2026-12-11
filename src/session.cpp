@@ -2571,33 +2571,34 @@ static WINAPI HANDLE tt_WTSCloudAuthOpen(const GUID *act)
     return nullptr;
 }
 static WINAPI void tt_WTSCloudAuthClose(HANDLE h) { (void)h; }
-static WINAPI HRESULT tt_WTSCloudAuthGetServerNonce(HANDLE h, WCHAR **nonce)
+static WINAPI BOOL tt_WTSCloudAuthGetServerNonce(HANDLE h, WCHAR **nonce)
 {
     (void)h;
     if (nonce && tt_mem_writable(nonce, sizeof(*nonce))) *nonce = nullptr;
-    return (HRESULT)0x80004001u /* E_NOTIMPL */;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
 }
-static WINAPI HRESULT tt_WTSCloudAuthConvertAssertionToSerializedUserCredential(
-    HANDLE h, const BYTE *a, ULONG alen, const WCHAR *r, ULONG f, BYTE **out, ULONG *olen)
+static WINAPI BOOL tt_WTSCloudAuthConvertAssertionToSerializedUserCredential(
+    HANDLE h, const char *assertion, ULONG assertion_len, const WCHAR *resource_id, void **out_cred)
 {
-    (void)h; (void)a; (void)alen; (void)r; (void)f;
-    if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
-    if (olen && tt_mem_writable(olen, sizeof(*olen))) *olen = 0;
-    return (HRESULT)0x80004001u /* E_NOTIMPL */;
+    (void)h; (void)assertion; (void)assertion_len; (void)resource_id;
+    if (out_cred && tt_mem_writable(out_cred, sizeof(*out_cred))) *out_cred = nullptr;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
 }
-static WINAPI HRESULT tt_WTSCloudAuthDuplicateSerializedUserCredential(
-    const BYTE *in, ULONG inlen, BYTE **out, ULONG *olen)
+static WINAPI BOOL tt_WTSCloudAuthDuplicateSerializedUserCredential(const void *in_cred, void **out_cred)
 {
-    (void)in; (void)inlen;
-    if (out && tt_mem_writable(out, sizeof(*out))) *out = nullptr;
-    if (olen && tt_mem_writable(olen, sizeof(*olen))) *olen = 0;
-    return (HRESULT)0x80004001u /* E_NOTIMPL */;
+    (void)in_cred;
+    if (out_cred && tt_mem_writable(out_cred, sizeof(*out_cred))) *out_cred = nullptr;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
 }
-static WINAPI HRESULT tt_WTSCloudAuthNetworkLogonWithSerializedCredential(
-    HANDLE h, const BYTE *c, ULONG clen, ULONG f, void *out)
+static WINAPI BOOL tt_WTSCloudAuthNetworkLogonWithSerializedCredential(HANDLE h, void *cred, HANDLE *out_token)
 {
-    (void)h; (void)c; (void)clen; (void)f; (void)out;
-    return (HRESULT)0x80004001u /* E_NOTIMPL */;
+    (void)h; (void)cred;
+    if (out_token && tt_mem_writable(out_token, sizeof(*out_token))) *out_token = nullptr;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
 }
 
 TT_EXPORTS("kernel32", session,

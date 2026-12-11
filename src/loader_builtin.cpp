@@ -69,11 +69,11 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "winsta", "winsta" }, { "vssapi", "vssapi" }, { "tbs", "tbs" }, { "virtdisk", "virtdisk" }, { "cldapi", "cldapi" }, { "vdmdbg", "vdmdbg" }, { "srclient", "srclient" }, { "wofutil", "wofutil" },
     { "atl", "atl" }, { "atlthunk", "atlthunk" },
     { "dsrole", "kernel32" }, { "netutils", "netutils" }, { "wkscli", "wkscli" }, { "srvcli", "srvcli" },
-    { "mpr", "mpr" }, { "dnsapi", "dnsapi" }, { "wldap32", "wldap32" }, { "wtsapi32", "kernel32" },
+    { "mpr", "mpr" }, { "dnsapi", "dnsapi" }, { "wldap32", "wldap32" }, { "wtsapi32", "kernel32" }, { "ntmarta", "ntmarta" },
     /* security and crypto */
     { "bcrypt", "bcrypt" }, { "bcryptprimitives", "kernel32" }, { "ncrypt", "ncrypt" }, { "crypt32", "crypt32" },
     { "secur32", "kernel32" }, { "credui", "credui" }, { "cryptui", "cryptui" }, { "cryptnet", "cryptnet" }, { "softpub", "softpub" }, { "cryptdlg", "cryptdlg" }, { "cryptxml", "cryptxml" }, { "msasn1", "msasn1" }, { "mssign32", "mssign32" }, { "mssip32", "mssip32" }, { "dhcpcsvc", "dhcpcsvc" }, { "dhcpcsvc6", "dhcpcsvc6" }, { "dxva2", "kernel32" }, { "esent", "esent" }, { "wevtapi", "wevtapi" }, { "sspicli", "kernel32" }, { "security", "kernel32" }, { "schannel", "kernel32" }, { "ktmw32", "ktmw32" }, { "mscms", "mscms" }, { "wintrust", "wintrust" }, { "winscard", "winscard" },
-    { "authz", "authz" }, { "ntdsapi", "ntdsapi" }, { "davclnt", "davclnt" }, { "scardsvr", "scardsvr" },
+    { "authz", "authz" }, { "ntdsapi", "ntdsapi" }, { "davclnt", "davclnt" }, { "scardsvr", "scardsvr" }, { "scarddlg", "scarddlg" }, { "dhcpsapi", "dhcpsapi" },
     { "kerberos", "kerberos" }, { "msv1_0", "msv1_0" },
     { "slc", "slc" }, { "sppc", "sppc" }, { "amsi", "amsi" }, { "wldp", "wldp" }, { "apphelp", "apphelp" },
     { "cryptsp", "kernel32" }, { "cryptbase", "kernel32" },   /* Windows 7+: the CryptoAPI (CryptAcquireContext &c.) and SystemFunction036 live here; advapi32 forwards */
@@ -115,7 +115,7 @@ static const struct { const char *name; const char *group; } builtins[] = {
     { "xinput1_2", "xinput1_2" }, { "xinput1_3", "xinput1_3" }, { "xinput1_4", "xinput1_4" }, { "xinput9_1_0", "xinput9_1_0" },
     { "gamingtcui", "gamingtcui" },
     /* network and web */
-    { "ws2_32", "ws2_32" }, { "wsock32", "ws2_32" }, { "mswsock", "mswsock" }, { "iphlpapi", "iphlpapi" }, { "nsi", "nsi" }, { "icmp", "iphlpapi" }, { "sensapi", "sensapi" }, { "qwave", "qwave" }, { "rasapi32", "rasapi32" }, { "tapi32", "tapi32" }, { "winhttp", "winhttp" },
+    { "ws2_32", "ws2_32" }, { "wsock32", "ws2_32" }, { "mswsock", "mswsock" }, { "iphlpapi", "iphlpapi" }, { "nsi", "nsi" }, { "winnsi", "winnsi" }, { "icmp", "iphlpapi" }, { "sensapi", "sensapi" }, { "qwave", "qwave" }, { "rasapi32", "rasapi32" }, { "tapi32", "tapi32" }, { "winhttp", "winhttp" },
     { "wininet", "wininet" }, { "urlmon", "urlmon" }, { "url", "url" }, { "rpcrt4", "rpcrt4" },
     { "hlink", "hlink" }, { "iertutil", "iertutil" }, { "ieframe", "ieframe" },
     { "mshtml", "mshtml" }, { "npmshtml", "npmshtml" }, { "scrrun", "scrrun" }, { "bcp47langs", "bcp47langs" },
