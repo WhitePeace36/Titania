@@ -335,7 +335,7 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (is_radio(t)) { DWORD s = style_of(h); set_style(h, v ? s | WS_TABSTOP_ : s & ~WS_TABSTOP_); }   /* the checked radio is the tab stop */
         return 0;
     }
-    case 0x00F2: return b->state & (3 | BST_PUSHED | BST_FOCUS);                               /* BM_GETSTATE */
+    case 0x00F2: return b->state & (3 | BST_PUSHED | BST_FOCUS | 0x0400 /* BST_DROPDOWNPUSHED */); /* BM_GETSTATE */
     case 0x00F3: {                                                                             /* BM_SETSTATE */
         UINT before = b->state;
         if (wp) b->state |= BST_PUSHED; else b->state &= ~BST_PUSHED;
@@ -462,10 +462,13 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         invalidate(h);
         if (wp) {
             if (HWND par = parent_of(h)) {
-                struct { HWND hwndFrom; UINT_PTR idFrom; UINT code; RECT rcButton; } nm = {};
-                nm.hwndFrom = h; nm.idFrom = id_of(h); nm.code = (UINT)-1248 /* BCN_DROPDOWN */;
+                struct NmHdr { HWND hwndFrom; UINT_PTR idFrom; UINT code; };
+                struct NmBcDropDown { NmHdr hdr; RECT rcButton; };
+                static_assert(sizeof(NmBcDropDown) == (TT_64 ? 40 : 28), "NMBCDROPDOWN ABI");
+                NmBcDropDown nm = {};
+                nm.hdr.hwndFrom = h; nm.hdr.idFrom = id_of(h); nm.hdr.code = (UINT)-1248 /* BCN_DROPDOWN */;
                 client(h, &nm.rcButton);
-                send(par, 0x004E /* WM_NOTIFY */, nm.idFrom, (LPARAM)&nm);
+                send(par, 0x004E /* WM_NOTIFY */, nm.hdr.idFrom, (LPARAM)&nm);
             }
         }
         return TRUE;

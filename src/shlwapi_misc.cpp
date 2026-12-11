@@ -409,6 +409,8 @@ struct IShellFolder_ord404 {
 static WINAPI HRESULT tt_IShellFolder_EnumObjects(IShellFolder_ord404 *psf, HWND hwnd, DWORD flags, void **ppenum)
 {
     if (!psf || !tt_mem_readable(psf, sizeof(void *))) return E_INVALIDARG;
+    void *const *vt = *(void *const *const *)psf;
+    if (!vt || !tt_mem_readable(vt, 5 * sizeof(void *)) || !vt[4]) return E_INVALIDARG;
     return psf->EnumObjects(hwnd, flags, ppenum);
 }
 struct SHELL_USER_SID_ { BYTE auth[6]; DWORD group_id, user_id; };
@@ -424,6 +426,11 @@ static WINAPI void *tt_GetShellSecurityDescriptor(const SHELL_USER_PERMISSION_ *
     auto alloc_sid = SHL_API("advapi32", AllocateAndInitializeSid, BOOL, const void *, BYTE, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, DWORD, void **);
     auto free_sid = SHL_API("advapi32", FreeSid, void *, void *);
     auto len_sid = SHL_API("advapi32", GetLengthSid, DWORD, void *);
+    auto copy_sid = SHL_API("advapi32", CopySid, BOOL, DWORD, void *, void *);
+    auto open_tt = SHL_API("advapi32", OpenThreadToken, BOOL, HANDLE, DWORD, BOOL, HANDLE *);
+    auto open_pt = SHL_API("advapi32", OpenProcessToken, BOOL, HANDLE, DWORD, HANDLE *);
+    auto get_ti = SHL_API("advapi32", GetTokenInformation, BOOL, HANDLE, DWORD, void *, DWORD, DWORD *);
+    auto close_h = SHL_API("kernel32", CloseHandle, BOOL, HANDLE);
     auto init_acl = SHL_API("advapi32", InitializeAcl, BOOL, void *, DWORD, DWORD);
     auto add_allow = SHL_API("advapi32", AddAccessAllowedAceEx, BOOL, void *, DWORD, DWORD, DWORD, void *);
     auto add_deny = SHL_API("advapi32", AddAccessDeniedAceEx, BOOL, void *, DWORD, DWORD, DWORD, void *);
@@ -434,14 +441,39 @@ static WINAPI void *tt_GetShellSecurityDescriptor(const SHELL_USER_PERMISSION_ *
     if (!alloc_sid || !free_sid || !len_sid || !init_acl || !add_allow || !add_deny || !init_sd || !set_dacl || !lalloc || !lfree)
         return nullptr;
     void **sids = (void **)calloc((size_t)count, sizeof(void *));
-    if (!sids) return nullptr;
+    BYTE *owned_malloc = (BYTE *)calloc((size_t)count, 1);
+    if (!sids || !owned_malloc) { free(sids); free(owned_malloc); return nullptr; }
     DWORD acl_sz = 8; /* sizeof(ACL) */
     bool ok = true;
     for (int i = 0; i < count; i++) {
         const SHELL_USER_PERMISSION_ *p = rgsup[i];
         if (!p || !tt_mem_readable(p, sizeof(*p))) { ok = false; break; }
-        BYTE nsub = p->sid.user_id ? 2 : (p->sid.group_id ? 1 : 0);
-        if (!alloc_sid(p->sid.auth, nsub, p->sid.group_id, p->sid.user_id, 0, 0, 0, 0, 0, 0, &sids[i])) { ok = false; break; }
+        bool zero_auth = true;
+        for (int b = 0; b < 6; b++) if (p->sid.auth[b]) { zero_auth = false; break; }
+        if (zero_auth && p->sid.group_id == 0 && p->sid.user_id == 0) {
+            /* susCurrentUser: resolve the current thread/process token's TokenUser SID */
+            HANDLE tok = nullptr;
+            if ((!open_tt || !open_tt((HANDLE)(intptr_t)-2, 0x0008 /* TOKEN_QUERY */, TRUE, &tok)) &&
+                (!open_pt || !open_pt((HANDLE)(intptr_t)-1, 0x0008 /* TOKEN_QUERY */, &tok))) {
+                ok = false; break;
+            }
+            DWORD need = 0;
+            if (get_ti) get_ti(tok, 1 /* TokenUser */, nullptr, 0, &need);
+            void *tbuf = (need >= sizeof(void *) && need <= 65536) ? malloc(need) : nullptr;
+            void *tsid = nullptr;
+            if (tbuf && get_ti && get_ti(tok, 1 /* TokenUser */, tbuf, need, &need))
+                tsid = *(void **)tbuf;
+            if (close_h) close_h(tok);
+            DWORD slen = tsid ? len_sid(tsid) : 0;
+            void *dup = (slen >= 8 && copy_sid) ? malloc(slen) : nullptr;
+            if (!dup || !copy_sid(slen, dup, tsid)) { free(dup); free(tbuf); ok = false; break; }
+            free(tbuf);
+            sids[i] = dup;
+            owned_malloc[i] = 1;
+        } else {
+            BYTE nsub = p->sid.user_id ? 2 : 1;
+            if (!alloc_sid(p->sid.auth, nsub, p->sid.group_id, p->sid.user_id, 0, 0, 0, 0, 0, 0, &sids[i])) { ok = false; break; }
+        }
         DWORD ace_sz = 8 + len_sid(sids[i]); /* ACE_HEADER + ACCESS_MASK + SID */
         acl_sz += ace_sz * (p->inherit ? 2u : 1u);
         if (acl_sz > 0xFFFFu) { ok = false; break; }
@@ -461,7 +493,8 @@ static WINAPI void *tt_GetShellSecurityDescriptor(const SHELL_USER_PERMISSION_ *
         if (ok) ok = set_dacl(buf, TRUE, acl, FALSE) != 0;
         if (!ok) { lfree(buf); buf = nullptr; }
     }
-    for (int i = 0; i < count; i++) if (sids[i]) free_sid(sids[i]);
+    for (int i = 0; i < count; i++) if (sids[i]) { if (owned_malloc[i]) free(sids[i]); else free_sid(sids[i]); }
+    free(owned_malloc);
     free(sids);
     return buf;
 }

@@ -745,10 +745,11 @@ void select_range(listview *v, int a, int b)
 {
     if (a > b) std::swap(a, b);
     if (owner_data(v)) {
+        od_deselect_all(v);
+        if (v->dead) return;
         int n = count(v);
         a = std::max(0, a); b = std::min(n - 1, b);
-        od_deselect_all(v);
-        if (v->dead || a > b) return;
+        if (a > b) return;
         if (a == b) { set_state(v, a, LVIS_SELECTED, LVIS_SELECTED); return; }
         for (int k = a; k <= b; k++) state_ref(v, k) |= LVIS_SELECTED;
         struct { NMHDR_ hdr; int iFrom, iTo; UINT uNewState, uOldState; } od = {};
