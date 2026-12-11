@@ -435,7 +435,8 @@ static bool peek_queue(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove,
     /* the "new" bits go before the sent messages are handled: one sent meanwhile keeps its
      * QS_SENDMESSAGE (bug: cleared after, a message sent in between was neither handled nor new, and
      * MsgWaitForMultipleObjects slept while the sender waited) */
-    if (__atomic_load_n(&q->changed, __ATOMIC_RELAXED) & mask) __atomic_and_fetch(&q->changed, ~(mask & 0xFFFF), __ATOMIC_ACQ_REL);
+    uint32_t clear_mask = (mask & 0xFFFF) | QS_SENDMESSAGE_;
+    if (__atomic_load_n(&q->changed, __ATOMIC_RELAXED) & clear_mask) __atomic_and_fetch(&q->changed, ~clear_mask, __ATOMIC_ACQ_REL);
     bool had_sent = __atomic_load_n(&q->sent, __ATOMIC_ACQUIRE) != nullptr;
     process_sent(q);
     if (had_sent && qsmask) return false;   /* Windows: PeekMessage with PM_QS_* returns FALSE after dispatching sent messages */
@@ -866,6 +867,7 @@ WINAPI TT_NOSP BOOL tt_user32::tt_PeekMessageW(MSG *m, HWND h, UINT a, UINT b, U
         uint32_t qs = flags >> 16;
         uint32_t mask = qs ? qs : 0xFFFF;
         if (mask & QS_POSTMESSAGE_) mask |= QS_ALLPOSTMESSAGE_ | QS_TIMER_ | QS_HOTKEY_;
+        if (mask & QS_RAWINPUT_) mask |= QS_KEY_ | QS_MOUSEMOVE_ | QS_MOUSEBUTTON_;
         if (!(__atomic_load_n(&q->changed, __ATOMIC_ACQUIRE) & mask) &&
             !__atomic_load_n(&q->sent, __ATOMIC_ACQUIRE) &&
             __atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE) == ~0ull &&

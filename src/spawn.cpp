@@ -45,6 +45,7 @@ extern int tt_env_n;
 extern pthread_mutex_t tt_env_lock;
 
 tt_spawn_shared *tt_spawn_info;
+static size_t spawn_info_mapped;
 static uint32_t initial_ppid; static uint64_t initial_ppid_start;   /* who started us, and its start time */
 static uint64_t parent_start;   /* the creator's (tt_spawn_info->parent_pid's) start time: its identity with its pid */
 uint32_t tt_parent_pid(void)
@@ -506,6 +507,7 @@ void tt_spawn_child_init(void)
     close(fd);
     if (m == MAP_FAILED || ((tt_spawn_shared *)m)->magic != SPAWN_MAGIC) return;
     tt_spawn_info = (tt_spawn_shared *)m;
+    spawn_info_mapped = (size_t)st.st_size;
     tt_elevated = (tt_spawn_info->flags & TT_SPAWN_ELEVATED) != 0;   /* the parent's token (or Explorer's filtered one) in either mode */
     /* Adopt CreateProcessAsUser's primary token before tt_hbroker_start() opens the broker socket, so early
      * cross-process requests (e.g. a sibling's TT_VM_PINFO) see the token's real integrity level immediately. */
@@ -1072,7 +1074,7 @@ void tt_spawn_apply_startup(RTL_USER_PROCESS_PARAMETERS *pp)
 {
     if (!pp || !tt_spawn_info) return;
     uint32_t sz = tt_spawn_info->size;
-    if (sz < sizeof(tt_spawn_shared) + sizeof(tt_spawn_startup_footer)) return;
+    if (sz > spawn_info_mapped || sz < sizeof(tt_spawn_shared) + sizeof(tt_spawn_startup_footer)) return;
     const uint8_t *base = (const uint8_t *)tt_spawn_info;
     uint32_t foot_off = sz - (uint32_t)sizeof(tt_spawn_startup_footer);
     tt_spawn_startup_footer foot;
@@ -1082,7 +1084,7 @@ void tt_spawn_apply_startup(RTL_USER_PROCESS_PARAMETERS *pp)
         foot_off - foot.ext_off < sizeof(tt_spawn_startup_ext)) return;
     tt_spawn_startup_ext ext;
     memcpy(&ext, base + foot.ext_off, sizeof ext);
-    if (ext.magic != SPAWN_STARTUP_MAGIC) return;
+    if (ext.magic != SPAWN_STARTUP_MAGIC || ext.total_size != foot_off - foot.ext_off) return;
     pp->StartingX = ext.dwX; pp->StartingY = ext.dwY;
     pp->CountX = ext.dwXSize; pp->CountY = ext.dwYSize;
     pp->CountCharsX = ext.dwXCountChars; pp->CountCharsY = ext.dwYCountChars;
@@ -1090,7 +1092,7 @@ void tt_spawn_apply_startup(RTL_USER_PROCESS_PARAMETERS *pp)
     pp->WindowFlags = ext.dwFlags;
     pp->ShowWindowFlags = ext.wShowWindow;
     auto apply_str = [&](UNICODE_STRING &dst, uint32_t off, uint32_t chars, bool free_old) {
-        if (chars > 32767u) chars = 32767u;
+        if (chars > 32766u) chars = 32766u;
         uint64_t bytes = ((uint64_t)chars + 1u) * 2u;
         if (off < foot.ext_off + sizeof(tt_spawn_startup_ext) || off > foot_off || bytes > foot_off - off) return;
         WCHAR *buf = (WCHAR *)malloc((size_t)bytes);
@@ -1223,9 +1225,9 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     if (opt.has_startup) {
         st_off = (size + 7) & ~7u;
         uint32_t cur = st_off + (uint32_t)sizeof(tt_spawn_startup_ext);
-        if (opt.has_desktop) { st_d_off = cur; st_d_len = (uint32_t)std::min<size_t>(opt.si_desktop.size(), 32767u); cur += (st_d_len + 1u) * 2u; }
-        if (opt.has_title) { st_t_off = cur; st_t_len = (uint32_t)std::min<size_t>(opt.si_title.size(), 32767u); cur += (st_t_len + 1u) * 2u; }
-        if (opt.has_reserved) { st_r_off = cur; st_r_len = (uint32_t)std::min<size_t>(opt.si_reserved.size(), 32767u); cur += (st_r_len + 1u) * 2u; }
+        if (opt.has_desktop) { st_d_off = cur; st_d_len = (uint32_t)std::min<size_t>(opt.si_desktop.size(), 32766u); cur += (st_d_len + 1u) * 2u; }
+        if (opt.has_title) { st_t_off = cur; st_t_len = (uint32_t)std::min<size_t>(opt.si_title.size(), 32766u); cur += (st_t_len + 1u) * 2u; }
+        if (opt.has_reserved) { st_r_off = cur; st_r_len = (uint32_t)std::min<size_t>(opt.si_reserved.size(), 32766u); cur += (st_r_len + 1u) * 2u; }
         st_foot_off = (cur + 7) & ~7u;
         size = st_foot_off + (uint32_t)sizeof(tt_spawn_startup_footer);
     }
