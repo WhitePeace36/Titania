@@ -9615,17 +9615,12 @@ public:
  *    - Windows.Security.ExchangeActiveSyncProvisioning.EasClientDeviceInformation
  * ============================================================================ */
 
-struct WinRT_Rect_ { float X, Y, Width, Height; };
-static_assert(sizeof(WinRT_Rect_) == 16);
 struct WinRT_Size_ { float Width, Height; };
 static_assert(sizeof(WinRT_Size_) == 8);
 
 TT_GUID(IID_IAdvertisingManagerStatics_,   0xadd3468c, 0xa273, 0x48cb, 0xb3, 0x46, 0x35, 0x44, 0x52, 0x2d, 0x55, 0x81);
 TT_GUID(IID_IAnalyticsInfoStatics_,        0x1d5ee066, 0x188d, 0x5ba9, 0x43, 0x87, 0xac, 0xae, 0xb0, 0xe7, 0xe3, 0x05);
 TT_GUID(IID_IAnalyticsVersionInfo_,        0x926130b8, 0x9955, 0x4c74, 0xbd, 0xc1, 0x7c, 0xd0, 0xde, 0xcf, 0x9b, 0x03);
-TT_GUID(IID_IApplicationView_,             0xd222d519, 0x4361, 0x451e, 0x96, 0xc4, 0x60, 0xf4, 0xf9, 0x74, 0x2d, 0xb0);
-TT_GUID(IID_IApplicationView2_,            0xe876b196, 0xa545, 0x40dc, 0xb5, 0x94, 0x45, 0x0c, 0xba, 0x68, 0xcc, 0x00);
-TT_GUID(IID_IApplicationView3_,            0x903c9ce5, 0x793a, 0x4fdf, 0xa2, 0xb2, 0xaf, 0x1a, 0xc2, 0x1e, 0x31, 0x08);
 TT_GUID(IID_IApplicationViewStatics_,      0x010a6306, 0xc433, 0x44e5, 0xa9, 0xf2, 0xbd, 0x84, 0xd4, 0x03, 0x0a, 0x95);
 TT_GUID(IID_IApplicationViewStatics2_,     0xaf338ae5, 0xcf64, 0x423c, 0x85, 0xe5, 0xf3, 0xe7, 0x24, 0x48, 0xfb, 0x23);
 TT_GUID(IID_IApplicationViewStatics3_,     0xa28d7594, 0x8c41, 0x4e13, 0x97, 0x19, 0x51, 0x64, 0x79, 0x6f, 0xe4, 0xc7);
@@ -9826,42 +9821,7 @@ public:
 
 /* ---- 9.3 Windows.UI.ViewManagement.ApplicationView ---- */
 
-struct IApplicationView_ : tt::IInspectable {
-    virtual HRESULT WINAPI get_Orientation(int32_t *value) = 0;
-    virtual HRESULT WINAPI get_AdjacentToLeftDisplayEdge(uint8_t *value) = 0;
-    virtual HRESULT WINAPI get_AdjacentToRightDisplayEdge(uint8_t *value) = 0;
-    virtual HRESULT WINAPI get_IsFullScreen(uint8_t *value) = 0;
-    virtual HRESULT WINAPI get_IsOnLockScreen(uint8_t *value) = 0;
-    virtual HRESULT WINAPI get_IsScreenCaptureEnabled(uint8_t *value) = 0;
-    virtual HRESULT WINAPI put_IsScreenCaptureEnabled(uint8_t value) = 0;
-    virtual HRESULT WINAPI put_Title(HSTRING value) = 0;
-    virtual HRESULT WINAPI get_Title(HSTRING *value) = 0;
-    virtual HRESULT WINAPI get_Id(int32_t *value) = 0;
-    virtual HRESULT WINAPI add_Consolidated(tt::IUnknown *handler, EventRegistrationToken *token) = 0;
-    virtual HRESULT WINAPI remove_Consolidated(EventRegistrationToken token) = 0;
-};
-
-struct IApplicationView2_ : tt::IInspectable {
-    virtual HRESULT WINAPI get_SuppressSystemOverlays(uint8_t *value) = 0;
-    virtual HRESULT WINAPI put_SuppressSystemOverlays(uint8_t value) = 0;
-    virtual HRESULT WINAPI get_VisibleBounds(WinRT_Rect_ *value) = 0;
-    virtual HRESULT WINAPI add_VisibleBoundsChanged(tt::IUnknown *handler, EventRegistrationToken *token) = 0;
-    virtual HRESULT WINAPI remove_VisibleBoundsChanged(EventRegistrationToken token) = 0;
-    virtual HRESULT WINAPI SetDesiredBoundsMode(int32_t mode, uint8_t *success) = 0;
-    virtual HRESULT WINAPI get_DesiredBoundsMode(int32_t *value) = 0;
-};
-
-struct IApplicationView3_ : tt::IInspectable {
-    virtual HRESULT WINAPI get_TitleBar(tt::IInspectable **value) = 0;
-    virtual HRESULT WINAPI get_FullScreenSystemOverlayMode(int32_t *value) = 0;
-    virtual HRESULT WINAPI put_FullScreenSystemOverlayMode(int32_t value) = 0;
-    virtual HRESULT WINAPI get_IsFullScreenMode(uint8_t *value) = 0;
-    virtual HRESULT WINAPI TryEnterFullScreenMode(uint8_t *success) = 0;
-    virtual HRESULT WINAPI ExitFullScreenMode() = 0;
-    virtual HRESULT WINAPI ShowStandardSystemOverlays() = 0;
-    virtual HRESULT WINAPI TryResizeView(WinRT_Size_ value, uint8_t *success) = 0;
-    virtual HRESULT WINAPI SetPreferredMinSize(WinRT_Size_ size) = 0;
-};
+struct IApplicationView_;
 
 struct IApplicationViewStatics_ : tt::IInspectable {
     virtual HRESULT WINAPI get_Value(int32_t *value) = 0;
@@ -9879,133 +9839,6 @@ struct IApplicationViewStatics3_ : tt::IInspectable {
     virtual HRESULT WINAPI put_PreferredLaunchWindowingMode(int32_t value) = 0;
     virtual HRESULT WINAPI get_PreferredLaunchViewSize(WinRT_Size_ *value) = 0;
     virtual HRESULT WINAPI put_PreferredLaunchViewSize(WinRT_Size_ value) = 0;
-};
-
-class ApplicationViewImpl final : public IApplicationView_ {
-    struct View2TearOff final : public IApplicationView2_ {
-        ApplicationViewImpl *owner_;
-        explicit View2TearOff(ApplicationViewImpl *o) : owner_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
-        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
-        ULONG WINAPI Release() override { return owner_->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return owner_->GetIids(c, g); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return owner_->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return owner_->GetTrustLevel(l); }
-        HRESULT WINAPI get_SuppressSystemOverlays(uint8_t *v) override { if (!probe_write(v)) return E_POINTER; pthread_mutex_lock(&owner_->mu_); *v = owner_->suppress_overlays_; pthread_mutex_unlock(&owner_->mu_); return S_OK; }
-        HRESULT WINAPI put_SuppressSystemOverlays(uint8_t v) override { pthread_mutex_lock(&owner_->mu_); owner_->suppress_overlays_ = v ? 1 : 0; pthread_mutex_unlock(&owner_->mu_); return S_OK; }
-        HRESULT WINAPI get_VisibleBounds(WinRT_Rect_ *v) override { if (!probe_write(v)) return E_POINTER; *v = { 0.f, 0.f, 1920.f, 1080.f }; return S_OK; }
-        HRESULT WINAPI add_VisibleBoundsChanged(tt::IUnknown *h, EventRegistrationToken *tok) override { return owner_->add_token(h, tok); }
-        HRESULT WINAPI remove_VisibleBoundsChanged(EventRegistrationToken tok) override { return owner_->remove_token(tok); }
-        HRESULT WINAPI SetDesiredBoundsMode(int32_t m, uint8_t *ok) override { if (!probe_write(ok)) return E_POINTER; pthread_mutex_lock(&owner_->mu_); owner_->bounds_mode_ = m; pthread_mutex_unlock(&owner_->mu_); *ok = 1; return S_OK; }
-        HRESULT WINAPI get_DesiredBoundsMode(int32_t *v) override { if (!probe_write(v)) return E_POINTER; pthread_mutex_lock(&owner_->mu_); *v = owner_->bounds_mode_; pthread_mutex_unlock(&owner_->mu_); return S_OK; }
-    };
-
-    struct View3TearOff final : public IApplicationView3_ {
-        ApplicationViewImpl *owner_;
-        explicit View3TearOff(ApplicationViewImpl *o) : owner_(o) {}
-        HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return owner_->QueryInterface(riid, ppv); }
-        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
-        ULONG WINAPI Release() override { return owner_->Release(); }
-        HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return owner_->GetIids(c, g); }
-        HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return owner_->GetRuntimeClassName(n); }
-        HRESULT WINAPI GetTrustLevel(int *l) override { return owner_->GetTrustLevel(l); }
-        HRESULT WINAPI get_TitleBar(tt::IInspectable **v) override { if (!probe_out_ptr((void **)v)) return E_POINTER; return E_NOTIMPL; }
-        HRESULT WINAPI get_FullScreenSystemOverlayMode(int32_t *v) override { if (!probe_write(v)) return E_POINTER; pthread_mutex_lock(&owner_->mu_); *v = owner_->overlay_mode_; pthread_mutex_unlock(&owner_->mu_); return S_OK; }
-        HRESULT WINAPI put_FullScreenSystemOverlayMode(int32_t v) override { pthread_mutex_lock(&owner_->mu_); owner_->overlay_mode_ = v; pthread_mutex_unlock(&owner_->mu_); return S_OK; }
-        HRESULT WINAPI get_IsFullScreenMode(uint8_t *v) override { if (!probe_write(v)) return E_POINTER; pthread_mutex_lock(&owner_->mu_); *v = owner_->fullscreen_; pthread_mutex_unlock(&owner_->mu_); return S_OK; }
-        HRESULT WINAPI TryEnterFullScreenMode(uint8_t *ok) override { if (!probe_write(ok)) return E_POINTER; pthread_mutex_lock(&owner_->mu_); owner_->fullscreen_ = 1; pthread_mutex_unlock(&owner_->mu_); *ok = 1; return S_OK; }
-        HRESULT WINAPI ExitFullScreenMode() override { pthread_mutex_lock(&owner_->mu_); owner_->fullscreen_ = 0; pthread_mutex_unlock(&owner_->mu_); return S_OK; }
-        HRESULT WINAPI ShowStandardSystemOverlays() override { return S_OK; }
-        HRESULT WINAPI TryResizeView(WinRT_Size_, uint8_t *ok) override { if (!probe_write(ok)) return E_POINTER; *ok = 1; return S_OK; }
-        HRESULT WINAPI SetPreferredMinSize(WinRT_Size_) override { return S_OK; }
-    };
-
-    LONG refs_ = 1;
-    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
-    View2TearOff v2_;
-    View3TearOff v3_;
-    uint8_t screen_capture_ = 1;
-    uint8_t fullscreen_ = 0;
-    uint8_t suppress_overlays_ = 0;
-    int32_t bounds_mode_ = 0;
-    int32_t overlay_mode_ = 0;
-    std::u16string title_;
-    int64_t next_tok_ = 1;
-    std::map<int64_t, tt::IUnknown *> handlers_;
-
-    HRESULT add_token(tt::IUnknown *h, EventRegistrationToken *tok)
-    {
-        if (!probe_write(tok)) return E_POINTER;
-        tok->value = 0;
-        if (!h) return E_INVALIDARG;
-        h->AddRef();
-        pthread_mutex_lock(&mu_);
-        int64_t t = next_tok_++;
-        handlers_[t] = h;
-        pthread_mutex_unlock(&mu_);
-        tok->value = t;
-        return S_OK;
-    }
-    HRESULT remove_token(EventRegistrationToken tok)
-    {
-        tt::IUnknown *old = nullptr;
-        pthread_mutex_lock(&mu_);
-        auto it = handlers_.find(tok.value);
-        if (it != handlers_.end()) { old = it->second; handlers_.erase(it); }
-        pthread_mutex_unlock(&mu_);
-        if (old) old->Release();
-        return S_OK;
-    }
-    ~ApplicationViewImpl()
-    {
-        for (auto &kv : handlers_) if (kv.second) kv.second->Release();
-        pthread_mutex_destroy(&mu_);
-    }
-
-public:
-    ApplicationViewImpl() : v2_(this), v3_(this) {}
-
-    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
-    {
-        if (!probe_out_ptr(ppv)) return E_POINTER;
-        GUID id;
-        if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
-        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IApplicationView_) {
-            AddRef(); *ppv = static_cast<IApplicationView_ *>(this); return S_OK;
-        }
-        if (id == IID_IApplicationView2_) { AddRef(); *ppv = static_cast<IApplicationView2_ *>(&v2_); return S_OK; }
-        if (id == IID_IApplicationView3_) { AddRef(); *ppv = static_cast<IApplicationView3_ *>(&v3_); return S_OK; }
-        return E_NOINTERFACE;
-    }
-    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
-    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
-    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IApplicationView_, &IID_IApplicationView2_, &IID_IApplicationView3_ }); }
-    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return winrt_make_hstring_out(u"Windows.UI.ViewManagement.ApplicationView", n); }
-    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
-
-    HRESULT WINAPI get_Orientation(int32_t *v) override { if (!probe_write(v)) return E_POINTER; *v = 0 /* Landscape */; return S_OK; }
-    HRESULT WINAPI get_AdjacentToLeftDisplayEdge(uint8_t *v) override { if (!probe_write(v)) return E_POINTER; *v = 0; return S_OK; }
-    HRESULT WINAPI get_AdjacentToRightDisplayEdge(uint8_t *v) override { if (!probe_write(v)) return E_POINTER; *v = 0; return S_OK; }
-    HRESULT WINAPI get_IsFullScreen(uint8_t *v) override { if (!probe_write(v)) return E_POINTER; pthread_mutex_lock(&mu_); *v = fullscreen_; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI get_IsOnLockScreen(uint8_t *v) override { if (!probe_write(v)) return E_POINTER; *v = 0; return S_OK; }
-    HRESULT WINAPI get_IsScreenCaptureEnabled(uint8_t *v) override { if (!probe_write(v)) return E_POINTER; pthread_mutex_lock(&mu_); *v = screen_capture_; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI put_IsScreenCaptureEnabled(uint8_t v) override { pthread_mutex_lock(&mu_); screen_capture_ = v ? 1 : 0; pthread_mutex_unlock(&mu_); return S_OK; }
-    HRESULT WINAPI put_Title(HSTRING value) override
-    {
-        uint32_t len = 0;
-        const WCHAR *buf = value ? tt_hstring_buffer(value, &len) : nullptr;
-        std::u16string s = (buf && len) ? std::u16string((const char16_t *)buf, len) : std::u16string();
-        pthread_mutex_lock(&mu_); title_ = std::move(s); pthread_mutex_unlock(&mu_);
-        return S_OK;
-    }
-    HRESULT WINAPI get_Title(HSTRING *value) override
-    {
-        pthread_mutex_lock(&mu_); std::u16string s = title_; pthread_mutex_unlock(&mu_);
-        return winrt_make_hstring_out(s.c_str(), value);
-    }
-    HRESULT WINAPI get_Id(int32_t *v) override { if (!probe_write(v)) return E_POINTER; *v = 1; return S_OK; }
-    HRESULT WINAPI add_Consolidated(tt::IUnknown *h, EventRegistrationToken *tok) override { return add_token(h, tok); }
-    HRESULT WINAPI remove_Consolidated(EventRegistrationToken tok) override { return remove_token(tok); }
 };
 
 class ApplicationViewFactory final : public tt::IActivationFactory {

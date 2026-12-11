@@ -1333,17 +1333,27 @@ static std::u16string gameux_extract_gdf_guid(const std::u16string &gdf_path)
             } else {
                 ascii.assign((const char *)p, sz);
             }
-            std::string low = ascii;
-            for (char &c : low) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
-            size_t pos = low.find("gameid");
+            for (char &c : ascii) if (c >= 'A' && c <= 'Z') c = (char)(c + 32);
+            size_t pos = ascii.find("gameid");
             if (pos != std::string::npos) {
                 size_t br = ascii.find('{', pos);
                 if (br != std::string::npos && br + 38 <= ascii.size() && ascii[br + 37] == '}') {
-                    out.reserve(38);
-                    for (size_t i = 0; i < 38; i++) {
+                    bool ok_guid = true;
+                    for (size_t i = 1; i < 37; i++) {
                         char c = ascii[br + i];
-                        if (c >= 'a' && c <= 'f') c = (char)(c - 32);
-                        out.push_back((char16_t)(unsigned char)c);
+                        if (i == 9 || i == 14 || i == 19 || i == 24) {
+                            if (c != '-') { ok_guid = false; break; }
+                        } else if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                            ok_guid = false; break;
+                        }
+                    }
+                    if (ok_guid) {
+                        out.reserve(38);
+                        for (size_t i = 0; i < 38; i++) {
+                            char c = ascii[br + i];
+                            if (c >= 'a' && c <= 'f') c = (char)(c - 32);
+                            out.push_back((char16_t)(unsigned char)c);
+                        }
                     }
                 }
             }

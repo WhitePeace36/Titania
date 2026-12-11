@@ -9806,7 +9806,48 @@ struct IHolographicSpaceStatics3_ : tt::IInspectable {
     virtual HRESULT WINAPI get_IsConfigured(uint8_t *v) = 0;
 };
 
+TT_GUID(IID_IHolographicSpace_,        0x4380dba6, 0x5e78, 0x434f, 0x80,0x7c, 0x34,0x33,0xd1,0xef,0xe8,0xb7);
 TT_GUID(IID_IHolographicSpaceInterop_, 0x5c4ee536, 0x6a98, 0x4b86, 0xa1,0x70, 0x58,0x70,0x13,0xd6,0xfd,0x4b);
+
+struct HolographicAdapterId_ { uint32_t LowPart; int32_t HighPart; };
+static_assert(sizeof(HolographicAdapterId_) == 8);
+
+struct IHolographicSpace_ : tt::IInspectable {
+    virtual HRESULT WINAPI get_PrimaryAdapterId(HolographicAdapterId_ *value) = 0;
+    virtual HRESULT WINAPI SetDirect3D11Device(tt::IInspectable *value) = 0;
+    virtual HRESULT WINAPI add_CameraAdded(tt::IUnknown *h, EventRegistrationToken *t) = 0;
+    virtual HRESULT WINAPI remove_CameraAdded(EventRegistrationToken t) = 0;
+    virtual HRESULT WINAPI add_CameraRemoved(tt::IUnknown *h, EventRegistrationToken *t) = 0;
+    virtual HRESULT WINAPI remove_CameraRemoved(EventRegistrationToken t) = 0;
+    virtual HRESULT WINAPI CreateNextFrame(tt::IInspectable **value) = 0;
+};
+
+class HolographicSpaceImpl final : public IHolographicSpace_ {
+    LONG refs_ = 1;
+    ~HolographicSpaceImpl() = default;
+public:
+    HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
+    {
+        if (!probe_out_ptr(ppv)) return E_POINTER;
+        GUID id; if (!probe_guid_ref(riid, &id)) return E_INVALIDARG;
+        if (id == IID_IUnknown || id == IID_IInspectable || id == IID_IAgileObject || id == IID_IHolographicSpace_) {
+            AddRef(); *ppv = static_cast<IHolographicSpace_ *>(this); return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return winrt_iids_out(c, g, { &IID_IHolographicSpace_ }); }
+    HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return make_hstring_out(u"Windows.Graphics.Holographic.HolographicSpace", n); }
+    HRESULT WINAPI GetTrustLevel(int *l) override { return winrt_trust_level_out(l); }
+    HRESULT WINAPI get_PrimaryAdapterId(HolographicAdapterId_ *v) override { if (!probe_out_val(v)) return E_POINTER; *v = { 0, 0 }; return S_OK; }
+    HRESULT WINAPI SetDirect3D11Device(tt::IInspectable *dev) override { return dev ? S_OK : E_INVALIDARG; }
+    HRESULT WINAPI add_CameraAdded(tt::IUnknown *, EventRegistrationToken *t) override { if (!probe_out_val(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
+    HRESULT WINAPI remove_CameraAdded(EventRegistrationToken) override { return S_OK; }
+    HRESULT WINAPI add_CameraRemoved(tt::IUnknown *, EventRegistrationToken *t) override { if (!probe_out_val(t)) return E_POINTER; t->value = next_event_token(); return S_OK; }
+    HRESULT WINAPI remove_CameraRemoved(EventRegistrationToken) override { return S_OK; }
+    HRESULT WINAPI CreateNextFrame(tt::IInspectable **v) override { if (!probe_out_ptr((void **)v)) return E_POINTER; return E_NOTIMPL; }
+};
 
 struct IHolographicSpaceInterop_ : tt::IInspectable {
     virtual HRESULT WINAPI CreateForWindow(HWND window, const GUID &iid, void **out) = 0;
@@ -9814,6 +9855,8 @@ struct IHolographicSpaceInterop_ : tt::IInspectable {
 
 class HolographicSpaceFactory final : public tt::IActivationFactory {
     LONG refs_ = 1;
+    pthread_mutex_t used_mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<HWND> used_windows_;
     struct Interop final : IHolographicSpaceInterop_ {
         HolographicSpaceFactory *outer;
         HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override { return outer->QueryInterface(riid, ppv); }
@@ -9822,7 +9865,36 @@ class HolographicSpaceFactory final : public tt::IActivationFactory {
         HRESULT WINAPI GetIids(ULONG *c, GUID **g) override { return outer->GetIids(c, g); }
         HRESULT WINAPI GetRuntimeClassName(HSTRING *n) override { return outer->GetRuntimeClassName(n); }
         HRESULT WINAPI GetTrustLevel(int *l) override { return outer->GetTrustLevel(l); }
-        HRESULT WINAPI CreateForWindow(HWND, const GUID &, void **out) override { if (!probe_out_ptr(out)) return E_POINTER; return E_NOTIMPL; }
+        HRESULT WINAPI CreateForWindow(HWND window, const GUID &iid, void **out) override
+        {
+            if (!window) return E_INVALIDARG; /* Windows leaves *out untouched on NULL window (perception.c:238) */
+            if (!probe_out_ptr(out)) return E_POINTER;
+            GUID id;
+            if (!probe_guid_ref(iid, &id)) return E_INVALIDARG;
+            auto is_win = lookup_api<BOOL (WINAPI *)(HWND)>("user32", "IsWindow");
+            auto is_vis = lookup_api<BOOL (WINAPI *)(HWND)>("user32", "IsWindowVisible");
+            if (!is_win || !is_win(window) || (is_vis && is_vis(window))) return E_INVALIDARG;
+            bool dup = false;
+            pthread_mutex_lock(&outer->used_mu_);
+            for (auto it = outer->used_windows_.begin(); it != outer->used_windows_.end(); ) {
+                if (!is_win(*it)) it = outer->used_windows_.erase(it);
+                else { if (*it == window) dup = true; ++it; }
+            }
+            if (!dup) outer->used_windows_.push_back(window);
+            pthread_mutex_unlock(&outer->used_mu_);
+            if (dup) return E_INVALIDARG;
+            auto *sp = new (std::nothrow) HolographicSpaceImpl();
+            HRESULT hr = sp ? sp->QueryInterface(id, out) : E_OUTOFMEMORY;
+            if (sp) sp->Release();
+            if (hr < 0) {
+                pthread_mutex_lock(&outer->used_mu_);
+                for (auto it = outer->used_windows_.begin(); it != outer->used_windows_.end(); ++it) {
+                    if (*it == window) { outer->used_windows_.erase(it); break; }
+                }
+                pthread_mutex_unlock(&outer->used_mu_);
+            }
+            return hr;
+        }
     };
     struct S2 final : IHolographicSpaceStatics2_ {
         HolographicSpaceFactory *outer;
@@ -9849,7 +9921,7 @@ class HolographicSpaceFactory final : public tt::IActivationFactory {
     };
     Interop interop_; S2 s2_; S3 s3_;
 public:
-    ~HolographicSpaceFactory() = default;
+    ~HolographicSpaceFactory() { pthread_mutex_destroy(&used_mu_); }
     HolographicSpaceFactory() { interop_.outer = this; s2_.outer = this; s3_.outer = this; }
     HRESULT WINAPI QueryInterface(const GUID &riid, void **ppv) override
     {
