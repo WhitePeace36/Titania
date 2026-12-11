@@ -268,13 +268,13 @@ static void test_services(void)
     CHECK(IDirectXVideoProcessorService_CreateVideoProcessor(ps, &DXVA2_VideoProcSoftwareDevice, &desc, D3DFMT_X8R8G8B8, 0, &proc) == E_INVALIDARG && !proc);
     CHECK(IDirectXVideoProcessorService_RegisterVideoProcessorSoftwareDevice(ps, NULL) == E_NOTIMPL);
 
-    /* CreateSurface: backbuffers + 1 surfaces, render targets for a processor's output */
+    /* CreateSurface: backbuffers + 1 surfaces; Usage == 0 uses CreateOffscreenPlainSurface (Windows/Wine dxva2 parity) */
     CHECK(IDirectXVideoDecoderService_CreateSurface(ds, 64, 48, 2, (D3DFORMAT)MAKEFOURCC('N','V','1','2'), D3DPOOL_DEFAULT, 0,
                                                     DXVA2_VideoDecoderRenderTarget, s, NULL) == S_OK);
     CHECK(s[0] && s[1] && s[2] && !s[3] && surfaces_alive == 3 && plain_calls == 3 && rt_calls == 0);
     for (int i = 0; i < 3; i++) if (s[i]) { IDirect3DSurface9_Release(s[i]); s[i] = NULL; }
     CHECK(IDirectXVideoProcessorService_CreateSurface(ps, 64, 48, 0, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, 0,
-                                                      DXVA2_VideoProcessorRenderTarget, s, NULL) == S_OK && s[0] && rt_calls == 1);
+                                                      DXVA2_VideoProcessorRenderTarget, s, NULL) == S_OK && s[0] && plain_calls == 4 && rt_calls == 0);
     if (s[0]) { IDirect3DSurface9_Release(s[0]); s[0] = NULL; }
     fail_after = 1;   /* the second surface fails: the first is released, none is returned */
     CHECK(IDirectXVideoAccelerationService_CreateSurface(as, 64, 48, 2, D3DFMT_X8R8G8B8, D3DPOOL_DEFAULT, 0,

@@ -99,10 +99,12 @@ static void test_create(void)
     hr_is(IDirectDraw_QueryInterface(dd, &IID_IDirectDraw4, (void **)&dd4), S_OK);
     hr_is(IDirectDraw_QueryInterface(dd, &IID_IDirectDraw7, (void **)&dd7), S_OK);
     ok(dd2 && dd4 && dd7 && (void *)dd2 != (void *)dd && (void *)dd7 != (void *)dd4, "versioned interfaces are distinct");
-    /* Direct3D is not this DLL's (d7vk sits on top for it) */
+    /* Direct3D7 is not this DLL's (d7vk sits on top for it); IDirect3D is exposed for D3DRM/ddraw parity */
     hr_is(IDirectDraw_QueryInterface(dd, &IID_IDirect3D7, (void **)&d3d), E_NOINTERFACE);
     ok(d3d == NULL, "IDirect3D7 out not cleared");
-    hr_is(IDirectDraw_QueryInterface(dd, &IID_IDirect3D, (void **)&d3d), E_NOINTERFACE);
+    hr_is(IDirectDraw_QueryInterface(dd, &IID_IDirect3D, (void **)&d3d), S_OK);
+    ok(d3d != NULL, "IDirect3D returned NULL");
+    if (d3d) IUnknown_Release(d3d);
     ok(refs((IUnknown *)dd) == 1, "refs %lu", refs((IUnknown *)dd));
     hr_is(IDirectDraw_Initialize(dd, NULL), DDERR_ALREADYINITIALIZED);
     /* before SetCooperativeLevel */
