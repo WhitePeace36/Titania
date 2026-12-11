@@ -2658,28 +2658,21 @@ public:
     GUID accept_major_;
     LONG req_align_ = 0;
     LONG req_prefix_ = 0;
-    bool avimux_in_ = false;
     uint8_t in_fmt_kind_ = 0; /* 0=any, 1=video_info, 2=video_info_or_2, 3=wave_ex */
     GenericInPin(ds::BaseFilter *f, const WCHAR *name, const GUID &major = GUID_NULL_,
-                 const WCHAR *id = nullptr, LONG req_align = 0, LONG req_prefix = 0, bool avimux_in = false,
+                 const WCHAR *id = nullptr, LONG req_align = 0, LONG req_prefix = 0,
                  uint8_t in_fmt_kind = 0)
         : ds::InputPin(f, name, id), accept_major_(major), req_align_(req_align), req_prefix_(req_prefix),
-          avimux_in_(avimux_in), in_fmt_kind_(in_fmt_kind) {}
+          in_fmt_kind_(in_fmt_kind) {}
     HRESULT check_type(const AM_MEDIA_TYPE *mt) override
     {
         if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
-        if (avimux_in_) {
-            if (mt->majortype == MEDIATYPE_Audio) {
-                if (mt->formattype == FORMAT_WaveFormatEx && mt->pbFormat && mt->cbFormat >= 16) return S_OK;
-                return S_FALSE;
-            }
-            if (mt->majortype == MEDIATYPE_Video) {
-                if (mt->formattype == FORMAT_VideoInfo && mt->pbFormat && mt->cbFormat >= sizeof(VIDEOINFOHEADER_)) return S_OK;
-                return S_FALSE;
-            }
-            return S_FALSE;
+        GUID accept_major;
+        {
+            tt::ScopedLock l(filter_->lock_);
+            accept_major = accept_major_;
         }
-        if (accept_major_ != GUID_NULL_ && mt->majortype != accept_major_) return S_FALSE;
+        if (accept_major != GUID_NULL_ && mt->majortype != accept_major) return S_FALSE;
         if (in_fmt_kind_ == 1) {
             if (mt->formattype != FORMAT_VideoInfo || !mt->pbFormat || mt->cbFormat < sizeof(VIDEOINFOHEADER_))
                 return S_FALSE;
@@ -2697,6 +2690,8 @@ public:
     {
         if (req_align_ == 0 && req_prefix_ == 0) return E_NOTIMPL;
         if (!props || !tt_mem_writable(props, sizeof(*props))) return E_POINTER;
+        props->cBuffers = 0;
+        props->cbBuffer = 0;
         props->cbAlign = req_align_;
         props->cbPrefix = req_prefix_;
         return S_OK;
@@ -3559,7 +3554,7 @@ public:
         uint8_t in_fk = (clsid == CLSID_AVIDec) ? 1 : (clsid == CLSID_Colour) ? 2 :
                         (clsid == CLSID_CMpegAudioCodec || clsid == CLSID_MPEGLayer3Decoder) ? 3 : 0;
         if (in_name) {
-            in_ = new (std::nothrow) GenericInPin(this, in_name, in_major, in_id, 0, 0, false, in_fk);
+            in_ = new (std::nothrow) GenericInPin(this, in_name, in_major, in_id, 0, 0, in_fk);
             if (in_) pins_.push_back(in_);
         }
         uint8_t fmt0 = (clsid == CLSID_AviSplitter) ? 1 : (clsid == CLSID_WAVEParser) ? 2 :
@@ -6560,26 +6555,178 @@ public:
     HRESULT WINAPI GetMode(DWORD *pdwFlags) override;
 };
 
+struct IPersistStream_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *clsid) = 0;
+    virtual HRESULT WINAPI IsDirty() = 0;
+    virtual HRESULT WINAPI Load(void *pStm) = 0;
+    virtual HRESULT WINAPI Save(void *pStm, BOOL fClearDirty) = 0;
+    virtual HRESULT WINAPI GetSizeMax(uint64_t *pcbSize) = 0;
+};
+struct IPersistMediaPropertyBag_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetClassID(GUID *clsid) = 0;
+    virtual HRESULT WINAPI InitNew() = 0;
+    virtual HRESULT WINAPI Load(IPropertyBag_ *pPropBag, void *pErrorLog) = 0;
+    virtual HRESULT WINAPI Save(IPropertyBag_ *pPropBag, BOOL fClearDirty, BOOL fSaveAllProperties) = 0;
+};
+struct ISpecifyPropertyPages_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetPages(void *pPages) = 0;
+};
+struct IAMStreamControl_ : tt::IUnknown {
+    virtual HRESULT WINAPI StartAt(const REFERENCE_TIME *ptStart, DWORD dwCookie) = 0;
+    virtual HRESULT WINAPI StopAt(const REFERENCE_TIME *ptStop, BOOL bSendExtra, DWORD dwCookie) = 0;
+    virtual HRESULT WINAPI GetInfo(void *pInfo) = 0;
+};
+TT_GUID(IID_IPersistMediaPropertyBag_, 0x5738e040, 0xb67f, 0x11d0, 0xbd, 0x4d, 0x00, 0xa0, 0xc9, 0x11, 0xce, 0x86);
+TT_GUID(IID_ISpecifyPropertyPages_,    0xb196b28b, 0xbab4, 0x101a, 0xb6, 0x9c, 0x00, 0xaa, 0x00, 0x34, 0x1d, 0x07);
+TT_GUID(IID_IAMStreamControl_,         0x36b73881, 0xc2c8, 0x11cf, 0x8b, 0x46, 0x00, 0x80, 0x5f, 0x6c, 0xef, 0x60);
+
+class FileWriterPersistStream final : public IPersistStream_ {
+public:
+    FileWriterFilter *owner_;
+    explicit FileWriterPersistStream(FileWriterFilter *o) : owner_(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetClassID(GUID *clsid) override;
+    HRESULT WINAPI IsDirty() override { return S_FALSE; }
+    HRESULT WINAPI Load(void *) override { return E_NOTIMPL; }
+    HRESULT WINAPI Save(void *, BOOL) override { return E_NOTIMPL; }
+    HRESULT WINAPI GetSizeMax(uint64_t *pcbSize) override
+    {
+        if (!pcbSize || !tt_mem_writable(pcbSize, sizeof(*pcbSize))) return E_POINTER;
+        *pcbSize = 0;
+        return S_OK;
+    }
+};
+
 class FileWriterFilter final : public SafeBaseFilter {
 public:
     GenericInPin *in_;
     FileWriterSink sink_{ this };
+    FileWriterPersistStream pstream_{ this };
     FilterMiscFlagsTearOff misc_{ this, 1 /* AM_FILTER_MISC_FLAGS_IS_RENDERER */ };
     std::u16string file_;
     std::shared_ptr<AM_MEDIA_TYPE> mt_;
     DWORD mode_ = 0;
+    HANDLE hfile_ = INVALID_HANDLE_VALUE;
+    bool eos_ = false;
+    bool complete_sent_ = false;
 
-    FileWriterFilter() : SafeBaseFilter(CLSID_FileWriter), in_(new (std::nothrow) GenericInPin(this, DSW("in"), MEDIATYPE_Stream, nullptr, 512, 0))
+    FileWriterFilter() : SafeBaseFilter(CLSID_FileWriter), in_(new (std::nothrow) GenericInPin(this, DSW("in"), GUID_NULL_, nullptr, 512, 0))
     {
         if (in_) pins_.push_back(in_);
     }
-    ~FileWriterFilter() { mt_.reset(); }
+    ~FileWriterFilter()
+    {
+        if (hfile_ != INVALID_HANDLE_VALUE) {
+            typedef BOOL (WINAPI *ch_t)(HANDLE);
+            if (auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle")) ch(hfile_);
+            hfile_ = INVALID_HANDLE_VALUE;
+        }
+        mt_.reset();
+    }
+
+    HRESULT on_pause() override
+    {
+        if (state_ == State_Stopped && !file_.empty() && hfile_ == INVALID_HANDLE_VALUE) {
+            typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+            if (auto cf = (cf_t)tt_builtin_lookup("kernel32", "CreateFileW")) {
+                DWORD disp = (mode_ & 1u) ? 2u /* CREATE_ALWAYS */ : 4u /* OPEN_ALWAYS */;
+                HANDLE h = cf((const WCHAR *)file_.c_str(), 0x40000000u /* GENERIC_WRITE */,
+                              3u /* FILE_SHARE_READ | FILE_SHARE_WRITE */, nullptr, disp, 0x80u /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+                if (h != INVALID_HANDLE_VALUE) hfile_ = h;
+            }
+        }
+        complete_sent_ = false;
+        return S_OK;
+    }
+    HRESULT WINAPI Run(REFERENCE_TIME start) override
+    {
+        HRESULT hr = SafeBaseFilter::Run(start);
+        if (hr < 0) return hr;
+        bool send_now = false;
+        {
+            tt::ScopedLock l(lock_);
+            if (state_ == State_Running && eos_ && !complete_sent_) {
+                complete_sent_ = true;
+                send_now = true;
+            }
+        }
+        if (send_now) notify(EC_COMPLETE, S_OK, (LONG_PTR)static_cast<IBaseFilter_ *>(this));
+        return hr;
+    }
+    HRESULT on_stop() override
+    {
+        HANDLE h = hfile_;
+        hfile_ = INVALID_HANDLE_VALUE;
+        eos_ = false;
+        complete_sent_ = false;
+        if (h != INVALID_HANDLE_VALUE) {
+            typedef BOOL (WINAPI *ch_t)(HANDLE);
+            if (auto ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle")) ch(h);
+        }
+        if (in_ && in_->connected() && !in_->alloc_) return (HRESULT)0x8004020Au /* VFW_E_NO_ALLOCATOR */;
+        return S_OK;
+    }
+    HRESULT receive(ds::InputPin *, IMediaSample_ *s) override
+    {
+        if (!s) return E_POINTER;
+        BYTE *ptr = nullptr;
+        if (s->GetPointer(&ptr) < 0 || !ptr) return E_POINTER;
+        LONGLONG start = 0, stop = 0;
+        DWORD to_write = 0;
+        bool has_pos = false;
+        if (s->GetTime(&start, &stop) >= 0 && start >= 0 && stop > start) {
+            LONGLONG span = stop - start;
+            LONG cap = s->GetSize();
+            if (cap > 0 && span > cap) span = cap;
+            if (span > 0 && span <= 0x10000000LL) {
+                to_write = (DWORD)span;
+                has_pos = true;
+            }
+        } else {
+            LONG actual = s->GetActualDataLength();
+            if (actual > 0) to_write = (DWORD)actual;
+        }
+        if (to_write > 0 && !tt_mem_readable(ptr, to_write)) return E_POINTER;
+        tt::ScopedLock l(lock_);
+        if (hfile_ == INVALID_HANDLE_VALUE) return S_OK;
+        if (to_write > 0) {
+            if (has_pos) {
+                typedef BOOL (WINAPI *sfp_t)(HANDLE, LONGLONG, LONGLONG *, DWORD);
+                if (auto sfp = (sfp_t)tt_builtin_lookup("kernel32", "SetFilePointerEx")) sfp(hfile_, start, nullptr, 0 /* FILE_BEGIN */);
+            }
+            typedef BOOL (WINAPI *wf_t)(HANDLE, const void *, DWORD, DWORD *, void *);
+            DWORD wr = 0;
+            if (auto wf = (wf_t)tt_builtin_lookup("kernel32", "WriteFile")) wf(hfile_, ptr, to_write, &wr, nullptr);
+        }
+        return S_OK;
+    }
+    HRESULT end_of_stream(ds::InputPin *) override
+    {
+        bool send_now = false;
+        {
+            tt::ScopedLock l(lock_);
+            eos_ = true;
+            if (state_ == State_Running && !complete_sent_) {
+                complete_sent_ = true;
+                send_now = true;
+            }
+        }
+        if (send_now) notify(EC_COMPLETE, S_OK, (LONG_PTR)static_cast<IBaseFilter_ *>(this));
+        return S_OK;
+    }
 
     HRESULT query_extra(const GUID &iid, void **out) override
     {
         if (iid == IID_IFileSinkFilter_ || iid == IID_IFileSinkFilter2_) {
             AddRef();
             *out = static_cast<IFileSinkFilter2_ *>(&sink_);
+            return S_OK;
+        }
+        if (iid == IID_IPersistStream_) {
+            AddRef();
+            *out = static_cast<IPersistStream_ *>(&pstream_);
             return S_OK;
         }
         if (iid == IID_IAMFilterMiscFlags) {
@@ -6591,6 +6738,11 @@ public:
         return E_NOINTERFACE;
     }
 };
+
+HRESULT WINAPI FileWriterPersistStream::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
+ULONG WINAPI FileWriterPersistStream::AddRef() { return owner_->AddRef(); }
+ULONG WINAPI FileWriterPersistStream::Release() { return owner_->Release(); }
+HRESULT WINAPI FileWriterPersistStream::GetClassID(GUID *clsid) { return owner_->GetClassID(clsid); }
 
 HRESULT WINAPI FileWriterSink::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
 ULONG WINAPI FileWriterSink::AddRef() { return owner_->AddRef(); }
@@ -6612,6 +6764,10 @@ HRESULT WINAPI FileWriterSink::SetFileName(const WCHAR *pszFileName, const AM_ME
         owner_->file_ = std::move(s);
         old_mt.swap(owner_->mt_);
         owner_->mt_.swap(next_mt);
+        if (owner_->in_) {
+            owner_->in_->accept_major_ =
+                (owner_->mt_ && owner_->mt_->majortype != GUID_NULL_) ? owner_->mt_->majortype : MEDIATYPE_Stream;
+        }
     }
     return S_OK;
 }
@@ -6659,6 +6815,79 @@ HRESULT WINAPI FileWriterSink::GetMode(DWORD *pdwFlags)
 }
 
 class AviDestFilter;
+class AviMuxPersistBagTearOff final : public IPersistMediaPropertyBag_ {
+public:
+    AviDestFilter *owner_;
+    explicit AviMuxPersistBagTearOff(AviDestFilter *o) : owner_(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetClassID(GUID *clsid) override;
+    HRESULT WINAPI InitNew() override { return S_OK; }
+    HRESULT WINAPI Load(IPropertyBag_ *, void *) override { return S_OK; }
+    HRESULT WINAPI Save(IPropertyBag_ *, BOOL, BOOL) override { return S_OK; }
+};
+class AviMuxPagesTearOff final : public ISpecifyPropertyPages_ {
+public:
+    AviDestFilter *owner_;
+    explicit AviMuxPagesTearOff(AviDestFilter *o) : owner_(o) {}
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
+    HRESULT WINAPI GetPages(void *pPages) override
+    {
+        struct CAUUID_ { ULONG cElems; GUID *pElems; };
+        if (!pPages || !tt_mem_writable(pPages, sizeof(CAUUID_))) return E_POINTER;
+        memset(pPages, 0, sizeof(CAUUID_));
+        return S_OK;
+    }
+};
+class AviMuxInPin final : public ds::InputPin {
+public:
+    struct StreamCtrlTearOff final : public IAMStreamControl_ {
+        AviMuxInPin *pin_;
+        explicit StreamCtrlTearOff(AviMuxInPin *p) : pin_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return pin_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return pin_->AddRef(); }
+        ULONG WINAPI Release() override { return pin_->Release(); }
+        HRESULT WINAPI StartAt(const REFERENCE_TIME *, DWORD) override { return E_NOTIMPL; }
+        HRESULT WINAPI StopAt(const REFERENCE_TIME *, BOOL, DWORD) override { return E_NOTIMPL; }
+        HRESULT WINAPI GetInfo(void *) override { return E_NOTIMPL; }
+    };
+    struct PropBagTearOff final : public IPropertyBag_ {
+        AviMuxInPin *pin_;
+        explicit PropBagTearOff(AviMuxInPin *p) : pin_(p) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return pin_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return pin_->AddRef(); }
+        ULONG WINAPI Release() override { return pin_->Release(); }
+        HRESULT WINAPI Read(const WCHAR *, VARIANT *, tt::IUnknown *) override { return E_NOTIMPL; }
+        HRESULT WINAPI Write(const WCHAR *, VARIANT *) override { return E_NOTIMPL; }
+    };
+    StreamCtrlTearOff ctrl_{ this };
+    PropBagTearOff bag_{ this };
+    AviMuxInPin(ds::BaseFilter *f, const WCHAR *name) : ds::InputPin(f, name) {}
+    HRESULT check_type(const AM_MEDIA_TYPE *mt) override
+    {
+        if (!mt || !tt_mem_readable(mt, sizeof(*mt))) return E_POINTER;
+        if (mt->majortype == MEDIATYPE_Audio)
+            return (mt->formattype == FORMAT_WaveFormatEx && mt->pbFormat && mt->cbFormat >= 16) ? S_OK : S_FALSE;
+        if (mt->majortype == MEDIATYPE_Video)
+            return (mt->formattype == FORMAT_VideoInfo && mt->pbFormat && mt->cbFormat >= sizeof(VIDEOINFOHEADER_)) ? S_OK : S_FALSE;
+        return S_FALSE;
+    }
+    HRESULT allocator_requirements(ALLOCATOR_PROPERTIES *props) override
+    {
+        if (!props || !tt_mem_writable(props, sizeof(*props))) return E_POINTER;
+        props->cBuffers = 0; props->cbBuffer = 0; props->cbAlign = 1; props->cbPrefix = 8;
+        return S_OK;
+    }
+    HRESULT query_extra(const GUID &iid, void **out) override
+    {
+        if (iid == IID_IAMStreamControl_) { AddRef(); *out = static_cast<IAMStreamControl_ *>(&ctrl_); return S_OK; }
+        if (iid == IID_IPropertyBag_) { AddRef(); *out = static_cast<IPropertyBag_ *>(&bag_); return S_OK; }
+        return ds::InputPin::query_extra(iid, out);
+    }
+};
 class AviMuxConfigTearOff final : public IConfigAviMux_ {
 public:
     AviDestFilter *owner_;
@@ -6713,11 +6942,13 @@ public:
 
 class AviDestFilter final : public SafeBaseFilter {
 public:
-    GenericInPin *in_;
+    AviMuxInPin *in_;
     GenericOutPin *out_;
     AviMuxConfigTearOff cfg_{ this };
     AviMuxInterleavingTearOff ilv_{ this };
     AviMuxSeekingTearOff seek_{ this };
+    AviMuxPersistBagTearOff pbag_{ this };
+    AviMuxPagesTearOff pages_{ this };
     LONG master_stream_ = -1;
     BOOL old_index_ = TRUE;
     int interleave_mode_ = 0;
@@ -6727,7 +6958,7 @@ public:
 
     AviDestFilter()
         : SafeBaseFilter(CLSID_AviDest),
-          in_(new GenericInPin(this, DSW("Input 01"), GUID_NULL_, nullptr, 1, 8, true)),
+          in_(new AviMuxInPin(this, DSW("Input 01"))),
           out_(new GenericOutPin(this, DSW("AVI Out"), in_, MEDIATYPE_Stream, MEDIASUBTYPE_Avi, nullptr, 7))
     {
         /* Windows AVI Mux enumerates its output pin ("AVI Out") before input pins ("Input 01"). */
@@ -6751,10 +6982,28 @@ public:
             *out = static_cast<IMediaSeeking_ *>(&seek_);
             return S_OK;
         }
+        if (iid == IID_IPersistMediaPropertyBag_) {
+            AddRef();
+            *out = static_cast<IPersistMediaPropertyBag_ *>(&pbag_);
+            return S_OK;
+        }
+        if (iid == IID_ISpecifyPropertyPages_) {
+            AddRef();
+            *out = static_cast<ISpecifyPropertyPages_ *>(&pages_);
+            return S_OK;
+        }
         *out = nullptr;
         return E_NOINTERFACE;
     }
 };
+
+HRESULT WINAPI AviMuxPersistBagTearOff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
+ULONG WINAPI AviMuxPersistBagTearOff::AddRef() { return owner_->AddRef(); }
+ULONG WINAPI AviMuxPersistBagTearOff::Release() { return owner_->Release(); }
+HRESULT WINAPI AviMuxPersistBagTearOff::GetClassID(GUID *clsid) { return owner_->GetClassID(clsid); }
+HRESULT WINAPI AviMuxPagesTearOff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
+ULONG WINAPI AviMuxPagesTearOff::AddRef() { return owner_->AddRef(); }
+ULONG WINAPI AviMuxPagesTearOff::Release() { return owner_->Release(); }
 
 HRESULT WINAPI AviMuxConfigTearOff::QueryInterface(const GUID &iid, void **out) { return owner_->QueryInterface(iid, out); }
 ULONG WINAPI AviMuxConfigTearOff::AddRef() { return owner_->AddRef(); }
@@ -6851,8 +7100,7 @@ HRESULT WINAPI AviMuxSeekingTearOff::CheckCapabilities(DWORD *caps)
     if (!want) return E_INVALIDARG;
     constexpr DWORD kSupp = AM_SEEKING_CanGetCurrentPos | AM_SEEKING_CanGetDuration;
     *caps = want & kSupp;
-    if (*caps == want) return S_OK;
-    return *caps ? S_FALSE : E_FAIL;
+    return S_OK;
 }
 HRESULT WINAPI AviMuxSeekingTearOff::IsFormatSupported(const GUID *fmt)
 {
@@ -6880,7 +7128,9 @@ HRESULT WINAPI AviMuxSeekingTearOff::IsUsingTimeFormat(const GUID *fmt)
     GUID g{};
     memcpy(&g, fmt, sizeof(GUID));
     tt::ScopedLock l(owner_->lock_);
-    return (g == owner_->time_format_) ? S_OK : S_FALSE;
+    if (g == owner_->time_format_) return S_OK;
+    if (owner_->time_format_ == TIME_FORMAT_MEDIA_TIME && g == TIME_FORMAT_BYTE) return S_OK;
+    return S_FALSE;
 }
 HRESULT WINAPI AviMuxSeekingTearOff::SetTimeFormat(const GUID *fmt)
 {

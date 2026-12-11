@@ -13,6 +13,7 @@
  *   - traffic.dll : 21/21 Wine .spec (Traffic Control client/interface/flow/filter APIs)
  */
 #include "titania.h"
+#include <arpa/inet.h>
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -270,11 +271,35 @@ class WsdXmlContextImpl final : public IWSDXMLContextObj {
         return ns;
     }
 
-    NsRec find_or_insert_ns_locked(const std::u16string &u, const std::u16string &pref) {
+    bool prefix_in_use_locked(const std::u16string &p, const std::u16string *skip_uri = nullptr) const {
         for (const auto &r : ns_list_) {
-            if (r.uri == u) return r;
+            if (skip_uri && r.uri == *skip_uri) continue;
+            if (r.prefix == p) return true;
         }
-        NsRec rec{ u, pref, next_enc_++ };
+        return false;
+    }
+
+    std::u16string alloc_un_prefix_locked() const {
+        for (unsigned n = 0; ; n++) {
+            char buf[24];
+            snprintf(buf, sizeof buf, "un%u", n);
+            std::u16string cand;
+            for (const char *q = buf; *q; q++) cand.push_back((char16_t)(unsigned char)*q);
+            if (!prefix_in_use_locked(cand)) return cand;
+        }
+    }
+
+    NsRec find_or_insert_ns_locked(const std::u16string &u, const std::u16string &pref, bool rename_if_exists) {
+        for (auto &r : ns_list_) {
+            if (r.uri == u) {
+                if (rename_if_exists && !pref.empty() && r.prefix != pref && !prefix_in_use_locked(pref, &u)) {
+                    r.prefix = pref;
+                }
+                return r;
+            }
+        }
+        std::u16string final_pref = (!pref.empty() && !prefix_in_use_locked(pref)) ? pref : alloc_un_prefix_locked();
+        NsRec rec{ u, std::move(final_pref), next_enc_++ };
         ns_list_.push_back(rec);
         return rec;
     }
@@ -298,13 +323,13 @@ public:
     }
     HRESULT WINAPI AddNamespace(const WCHAR *uri, const WCHAR *prefix, WSDXML_NAMESPACE_T **ppNs) override {
         std::u16string u, pref;
-        if (!uri || !read_wstr_wsd(uri, u) || u.empty()) return HR_E_INVALIDARG_;
-        if (!read_wstr_wsd(prefix, pref)) return HR_E_INVALIDARG_;
+        if (!uri || !prefix || !read_wstr_wsd(uri, u, 8192) || u.empty() || !read_wstr_wsd(prefix, pref, 8192) || pref.empty())
+            return HR_E_INVALIDARG_;
         if (ppNs && !tt_mem_writable(ppNs, sizeof(*ppNs))) return HR_E_POINTER_;
         NsRec rec;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            rec = find_or_insert_ns_locked(u, pref);
+            rec = find_or_insert_ns_locked(u, pref, true);
         }
         if (ppNs) {
             WSDXML_NAMESPACE_T *ns = alloc_linked_ns(nullptr, rec);
@@ -315,13 +340,13 @@ public:
     }
     HRESULT WINAPI AddNameToNamespace(const WCHAR *uri, const WCHAR *name, WSDXML_NAME_T **ppName) override {
         std::u16string u, nm;
-        if (!uri || !name || !read_wstr_wsd(uri, u) || !read_wstr_wsd(name, nm) || u.empty() || nm.empty())
+        if (!uri || !name || !read_wstr_wsd(uri, u, 8192) || !read_wstr_wsd(name, nm, 8192) || u.empty() || nm.empty())
             return HR_E_INVALIDARG_;
         if (ppName && !tt_mem_writable(ppName, sizeof(*ppName))) return HR_E_POINTER_;
         NsRec rec;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            rec = find_or_insert_ns_locked(u, {});
+            rec = find_or_insert_ns_locked(u, {}, false);
         }
         if (!ppName) return HR_OK_;
         auto *out = (WSDXML_NAME_T *)wsd_linked_alloc(nullptr, sizeof(WSDXML_NAME_T));
@@ -411,21 +436,84 @@ public:
         (void)fSafe;
         if (!ppszAddr || !tt_mem_writable(ppszAddr, sizeof(*ppszAddr))) return HR_E_POINTER_;
         std::lock_guard<std::mutex> lk(mu_);
-        *ppszAddr = (const WCHAR *)addr_.c_str();
+        *ppszAddr = addr_.empty() ? nullptr : (const WCHAR *)addr_.c_str();
         return HR_OK_;
     }
     HRESULT WINAPI SetTransportAddress(const WCHAR *pszAddr) override {
         std::u16string s;
         if (!pszAddr || !read_wstr_wsd(pszAddr, s)) return HR_E_INVALIDARG_;
+        if (s.empty()) return (HRESULT)0x80072AF9u /* WSAHOST_NOT_FOUND */;
+        std::string a;
+        a.reserve(s.size());
+        for (char16_t ch : s) {
+            if (ch < 0x21 || ch > 0x7E) return (HRESULT)0x80072AF9u;
+            a.push_back((char)ch);
+        }
+        BYTE sa[128] = {};
+        bool got_sa = false;
+        if (a.front() == '[') {
+            size_t rb = a.find(']');
+            if (rb == std::string::npos || rb <= 1) return (HRESULT)0x80072AF9u;
+            std::string host = a.substr(1, rb - 1);
+            if (rb + 1 < a.size()) {
+                if (a[rb + 1] != ':' || rb + 2 >= a.size()) return (HRESULT)0x80072AF9u;
+                unsigned long port = 0;
+                for (size_t k = rb + 2; k < a.size(); k++) {
+                    if (a[k] < '0' || a[k] > '9') return (HRESULT)0x80072AF9u;
+                    port = port * 10 + (unsigned long)(a[k] - '0');
+                    if (port > 65535u) return (HRESULT)0x80072AF9u;
+                }
+            }
+            unsigned char v6[16] = {};
+            if (inet_pton(AF_INET6, host.c_str(), v6) != 1) return (HRESULT)0x80072AF9u;
+            WORD fam = 23 /* Win AF_INET6 */;
+            memcpy(sa, &fam, 2);
+            memcpy(sa + 8, v6, 16);
+            got_sa = true;
+        } else {
+            unsigned char v4[4] = {}, v6[16] = {};
+            if (inet_pton(AF_INET, a.c_str(), v4) == 1) {
+                WORD fam = 2 /* Win AF_INET */;
+                memcpy(sa, &fam, 2);
+                memcpy(sa + 4, v4, 4);
+                got_sa = true;
+            } else if (inet_pton(AF_INET6, a.c_str(), v6) == 1) {
+                WORD fam = 23 /* Win AF_INET6 */;
+                memcpy(sa, &fam, 2);
+                memcpy(sa + 8, v6, 16);
+                got_sa = true;
+            } else {
+                return (HRESULT)0x80072AF9u /* WSAHOST_NOT_FOUND */;
+            }
+        }
         std::lock_guard<std::mutex> lk(mu_);
         addr_ = std::move(s);
+        if (got_sa) { memcpy(sockaddr_, sa, sizeof(sockaddr_)); has_sockaddr_ = true; }
         return HR_OK_;
     }
     HRESULT WINAPI SetSockaddr(const void *pSockAddr) override {
         if (!pSockAddr || !tt_mem_readable(pSockAddr, sizeof(sockaddr_))) return HR_E_INVALIDARG_;
+        BYTE tmp[128] = {};
+        memcpy(tmp, pSockAddr, sizeof(tmp));
+        WORD fam = 0, nport = 0;
+        memcpy(&fam, tmp, 2);
+        memcpy(&nport, tmp + 2, 2);
+        WORD hport = ntohs(nport);
+        char ip[128] = {};
+        std::string fmt;
+        if (fam == 2 /* Win AF_INET */ && inet_ntop(AF_INET, tmp + 4, ip, sizeof(ip))) {
+            fmt = ip;
+            if (hport) fmt += ":" + std::to_string(hport);
+        } else if (fam == 23 /* Win AF_INET6 */ && inet_ntop(AF_INET6, tmp + 8, ip, sizeof(ip))) {
+            if (hport) fmt = std::string("[") + ip + "]:" + std::to_string(hport);
+            else fmt = ip;
+        }
+        std::u16string wfmt;
+        for (char ch : fmt) wfmt.push_back((char16_t)(unsigned char)ch);
         std::lock_guard<std::mutex> lk(mu_);
-        memcpy(sockaddr_, pSockAddr, sizeof(sockaddr_));
+        memcpy(sockaddr_, tmp, sizeof(sockaddr_));
         has_sockaddr_ = true;
+        if (!wfmt.empty()) addr_ = std::move(wfmt);
         return HR_OK_;
     }
     HRESULT WINAPI GetSockaddr(void *pSockAddr) override {
@@ -485,7 +573,7 @@ class WsdUdpMsgParamsImpl final : public IWSDUdpMessageParametersObj {
     std::recursive_mutex mu_;
     IWSDUdpAddressObj *local_ = nullptr;
     IWSDUdpAddressObj *remote_ = nullptr;
-    WSDUdpRetransmitParams_T retransmit_{ 0, 1, 50, 250, 500 };
+    WSDUdpRetransmitParams_T retransmit_{ 0, 1, 50, 250, 450 };
 public:
     ~WsdUdpMsgParamsImpl() {
         if (local_) local_->Release();
@@ -513,7 +601,7 @@ public:
         std::lock_guard<std::recursive_mutex> lk(mu_);
         *ppAddr = local_;
         if (local_) local_->AddRef();
-        return local_ ? HR_OK_ : HR_FALSE_;
+        return local_ ? HR_OK_ : (HRESULT)0x80004004u /* E_ABORT */;
     }
     HRESULT WINAPI SetLocalAddress(IWSDUdpAddressObj *pAddr) override {
         if (pAddr) {
@@ -534,7 +622,7 @@ public:
         std::lock_guard<std::recursive_mutex> lk(mu_);
         *ppAddr = remote_;
         if (remote_) remote_->AddRef();
-        return remote_ ? HR_OK_ : HR_FALSE_;
+        return remote_ ? HR_OK_ : (HRESULT)0x80004004u /* E_ABORT */;
     }
     HRESULT WINAPI SetRemoteAddress(IWSDUdpAddressObj *pAddr) override {
         if (pAddr) {
@@ -1958,29 +2046,79 @@ static WINAPI HRESULT tt_WSDXMLAddChild(tt_wsd::WSDXML_ELEMENT_T *pParent, tt_ws
 
 static WINAPI HRESULT tt_WSDXMLAddSibling(tt_wsd::WSDXML_ELEMENT_T *pFirst, tt_wsd::WSDXML_ELEMENT_T *pSecond)
 {
-    if (!pFirst || !pSecond || !tt_mem_writable(pFirst, sizeof(*pFirst)) || !tt_mem_writable(pSecond, sizeof(*pSecond)))
+    if (!pFirst || !pSecond || pFirst == pSecond ||
+        !tt_mem_writable(pFirst, sizeof(*pFirst)) || !tt_mem_writable(pSecond, sizeof(*pSecond)))
         return HR_E_INVALIDARG_;
     if (!pFirst->Node.Parent || pSecond->Node.Parent) return HR_E_INVALIDARG_;
+    tt_wsd::WSDXML_NODE_T *cur = &pFirst->Node;
+    tt_wsd::WSDXML_NODE_T *slow = cur;
+    size_t steps = 0;
+    while (cur->Next) {
+        if (++steps > 65536u || !tt_mem_readable(cur->Next, sizeof(*cur))) return HR_E_INVALIDARG_;
+        if (cur->Next == &pSecond->Node) return HR_E_INVALIDARG_;
+        cur = cur->Next;
+        if ((steps & 1u) == 0u) slow = slow->Next;
+        if (cur == slow) return HR_E_INVALIDARG_;
+    }
+    if (!tt_mem_writable(cur, sizeof(*cur))) return HR_E_INVALIDARG_;
     pSecond->Node.Parent = pFirst->Node.Parent;
-    pSecond->Node.Next = pFirst->Node.Next;
-    pFirst->Node.Next = &pSecond->Node;
+    cur->Next = &pSecond->Node;
     return 0;
 }
 
 static WINAPI HRESULT tt_WSDXMLBuildAnyForSingleElement(tt_wsd::WSDXML_NAME_T *pElementName, const WCHAR *pszText,
                                                         tt_wsd::WSDXML_ELEMENT_T **ppAny)
 {
-    if (!pElementName || !ppAny || !tt_mem_readable(pElementName, sizeof(*pElementName)) ||
-        !tt_mem_writable(ppAny, sizeof(*ppAny)))
-        return HR_E_INVALIDARG_;
+    if (!pElementName || !tt_mem_readable(pElementName, sizeof(*pElementName))) return HR_E_INVALIDARG_;
+    if (!ppAny || !tt_mem_writable(ppAny, sizeof(*ppAny))) return HR_E_POINTER_;
     *ppAny = nullptr;
-    std::u16string txt;
-    if (!read_wstr_u16(pszText, txt)) return HR_E_INVALIDARG_;
+    std::u16string txt, local, uri, pref;
+    if (pszText && !read_wstr_u16(pszText, txt, 8192)) return HR_E_INVALIDARG_;
+    if (pElementName->LocalName && !read_wstr_u16(pElementName->LocalName, local, 8192)) return HR_E_INVALIDARG_;
+    bool has_space = false;
+    WORD enc = 0;
+    if (pElementName->Space) {
+        if (!tt_mem_readable(pElementName->Space, sizeof(*pElementName->Space))) return HR_E_INVALIDARG_;
+        has_space = true;
+        enc = pElementName->Space->Encoding;
+        if (pElementName->Space->Uri && !read_wstr_u16(pElementName->Space->Uri, uri, 8192)) return HR_E_INVALIDARG_;
+        if (pElementName->Space->PreferredPrefix && !read_wstr_u16(pElementName->Space->PreferredPrefix, pref, 8192))
+            return HR_E_INVALIDARG_;
+    }
 
     auto *el = (tt_wsd::WSDXML_ELEMENT_T *)tt_WSDAllocateLinkedMemory(nullptr, sizeof(tt_wsd::WSDXML_ELEMENT_T));
     if (!el) return HR_E_OUTOFMEM_;
+    auto *nm = (tt_wsd::WSDXML_NAME_T *)tt_WSDAllocateLinkedMemory(el, sizeof(tt_wsd::WSDXML_NAME_T));
+    if (!nm) { tt_WSDFreeLinkedMemory(el); return HR_E_OUTOFMEM_; }
+    if (pElementName->LocalName) {
+        auto *lc = (WCHAR *)tt_WSDAllocateLinkedMemory(el, (local.size() + 1) * sizeof(WCHAR));
+        if (!lc) { tt_WSDFreeLinkedMemory(el); return HR_E_OUTOFMEM_; }
+        if (!local.empty()) memcpy(lc, local.data(), local.size() * sizeof(WCHAR));
+        lc[local.size()] = 0;
+        nm->LocalName = lc;
+    }
+    if (has_space) {
+        auto *sp = (tt_wsd::WSDXML_NAMESPACE_T *)tt_WSDAllocateLinkedMemory(el, sizeof(tt_wsd::WSDXML_NAMESPACE_T));
+        if (!sp) { tt_WSDFreeLinkedMemory(el); return HR_E_OUTOFMEM_; }
+        sp->Encoding = enc;
+        if (pElementName->Space->Uri) {
+            auto *uc = (WCHAR *)tt_WSDAllocateLinkedMemory(el, (uri.size() + 1) * sizeof(WCHAR));
+            if (!uc) { tt_WSDFreeLinkedMemory(el); return HR_E_OUTOFMEM_; }
+            if (!uri.empty()) memcpy(uc, uri.data(), uri.size() * sizeof(WCHAR));
+            uc[uri.size()] = 0;
+            sp->Uri = uc;
+        }
+        if (pElementName->Space->PreferredPrefix) {
+            auto *pc = (WCHAR *)tt_WSDAllocateLinkedMemory(el, (pref.size() + 1) * sizeof(WCHAR));
+            if (!pc) { tt_WSDFreeLinkedMemory(el); return HR_E_OUTOFMEM_; }
+            if (!pref.empty()) memcpy(pc, pref.data(), pref.size() * sizeof(WCHAR));
+            pc[pref.size()] = 0;
+            sp->PreferredPrefix = pc;
+        }
+        nm->Space = sp;
+    }
     el->Node.Type = 0; /* ElementType */
-    el->Name = pElementName;
+    el->Name = nm;
     if (pszText) {
         auto *tn = (tt_wsd::WSDXML_TEXT_T *)tt_WSDAllocateLinkedMemory(el, sizeof(tt_wsd::WSDXML_TEXT_T));
         auto *tc = (WCHAR *)tt_WSDAllocateLinkedMemory(el, (txt.size() + 1) * sizeof(WCHAR));
@@ -2006,11 +2144,11 @@ static WINAPI HRESULT tt_WSDXMLCleanupElement(tt_wsd::WSDXML_ELEMENT_T *pAny)
 static WINAPI HRESULT tt_WSDXMLGetValueFromAny(const WCHAR *pszNs, const WCHAR *pszName,
                                                tt_wsd::WSDXML_ELEMENT_T *pAny, const WCHAR **ppszValue)
 {
-    if (!pszNs || !pszName || !pAny || !ppszValue || !tt_mem_writable(ppszValue, sizeof(*ppszValue)))
-        return HR_E_INVALIDARG_;
-    *ppszValue = nullptr;
+    if (!pAny) return HR_E_INVALIDARG_;
+    if (!ppszValue || !tt_mem_writable(ppszValue, sizeof(*ppszValue))) return HR_E_POINTER_;
+    if (!pszNs || !pszName) return HR_E_INVALIDARG_;
     std::u16string ns, nm;
-    if (!read_wstr_u16(pszNs, ns) || !read_wstr_u16(pszName, nm)) return HR_E_INVALIDARG_;
+    if (!read_wstr_u16(pszNs, ns, 8192) || !read_wstr_u16(pszName, nm, 8192)) return HR_E_INVALIDARG_;
     tt_wsd::WSDXML_NODE_T *cur = &pAny->Node;
     tt_wsd::WSDXML_NODE_T *slow = cur;
     size_t steps = 0;

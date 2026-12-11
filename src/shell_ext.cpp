@@ -5517,15 +5517,29 @@ static WINAPI HRESULT tt_oleacc_DllGetClassObject(const GUID *rclsid, const GUID
     }
     return (HRESULT)0x80040111u; /* CLASS_E_CLASSNOTAVAILABLE */
 }
+static WINAPI HRESULT tt_oleacc_DllCanUnloadNow() { return S_FALSE; }
 static WINAPI HRESULT tt_oleacc_DllRegisterServer() { return S_OK; }
 static WINAPI HRESULT tt_oleacc_DllUnregisterServer() { return S_OK; }
+static WINAPI HRESULT tt_AccessibleObjectFromWindowTimeout(HWND hwnd, DWORD dwId, const GUID *riid, void **ppv, DWORD timeout, DWORD flags)
+{
+    (void)hwnd; (void)dwId; (void)riid; (void)ppv; (void)timeout; (void)flags;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_PropMgrClient_LookupProp(void *a1, void *a2, DWORD a3, void *a4, void *a5, void *a6, void *a7)
+{
+    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5; (void)a6; (void)a7;
+    return E_NOTIMPL;
+}
 
 TT_EXPORTS("oleacc", oleacc,
     { "DllGetClassObject",   (void *)tt_oleacc_DllGetClassObject },
+    { "DllCanUnloadNow",     (void *)tt_oleacc_DllCanUnloadNow },
     { "DllRegisterServer",   (void *)tt_oleacc_DllRegisterServer },
     { "DllUnregisterServer", (void *)tt_oleacc_DllUnregisterServer },
     TT_X(LresultFromObject), TT_X(ObjectFromLresult),
-    TT_X(AccessibleObjectFromWindow), TT_X(AccessibleObjectFromEvent), TT_X(AccessibleObjectFromPoint),
+    TT_X(AccessibleObjectFromWindow), TT_X(AccessibleObjectFromWindowTimeout),
+    TT_X(AccessibleObjectFromEvent), TT_X(AccessibleObjectFromPoint),
+    TT_X(PropMgrClient_LookupProp),
     TT_X(CreateStdAccessibleObject), TT_X(CreateStdAccessibleProxyA), TT_X(CreateStdAccessibleProxyW),
     TT_X(AccessibleChildren), TT_X(WindowFromAccessibleObject),
     TT_X(GetOleaccVersionInfo), TT_X(GetRoleTextA), TT_X(GetRoleTextW), TT_X(GetStateTextA), TT_X(GetStateTextW),

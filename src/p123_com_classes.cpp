@@ -5323,6 +5323,8 @@ class HolderObj final : public IHolder_ {
     LONG refs_ = 1;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     GuestRef<IDispenserDriver_> *driver_ = nullptr;
+    bool closed_ = false;
+    std::vector<DWORD_PTR> active_;
     std::vector<DWORD_PTR> res_pool_;
     std::vector<DWORD_PTR> tracked_;
     std::vector<std::u16string> tracked_s_;
@@ -5349,26 +5351,84 @@ public:
         if (!resid || !tt_mem_writable(resid, sizeof(DWORD_PTR))) return E_POINTER;
         *resid = 0;
         GuestRef<IDispenserDriver_> *drv = nullptr;
+        std::vector<DWORD_PTR> cands;
         {
             ScopedLock lk(&mu_);
-            if (!res_pool_.empty()) {
-                *resid = res_pool_.back();
-                res_pool_.pop_back();
+            if (closed_) return (HRESULT)0x8000FFFFu /* E_UNEXPECTED */;
+            drv = driver_;
+            if (!drv) return E_FAIL;
+            drv->grab();
+            cands.assign(res_pool_.rbegin(), res_pool_.rend());
+        }
+        /* Rate pooled resources LIFO; stop early on a perfect rating (100) */
+        DWORD best_rating = 0;
+        DWORD_PTR best_res = 0;
+        for (DWORD_PTR cand : cands) {
+            DWORD rating = 0;
+            if (drv->ptr_->RateResource(typeid_, cand, FALSE, &rating) >= 0 && rating > best_rating) {
+                best_rating = rating;
+                best_res = cand;
+                if (best_rating >= 100) break;
+            }
+        }
+        if (best_rating > 0) {
+            ScopedLock lk(&mu_);
+            if (closed_) { drv->drop(); return (HRESULT)0x8000FFFFu; }
+            auto it = std::find(res_pool_.begin(), res_pool_.end(), best_res);
+            if (it != res_pool_.end()) {
+                res_pool_.erase(it);
+                active_.push_back(best_res);
+                *resid = best_res;
+                drv->drop();
                 return S_OK;
             }
-            drv = driver_;
-            if (drv) drv->grab();
         }
-        if (!drv) return E_FAIL;
         LONG destroy_sec = 0;
-        HRESULT hr = drv->ptr_->CreateResource(typeid_, resid, &destroy_sec);
+        DWORD_PTR created = 0;
+        drv->ptr_->AddRef();
+        HRESULT hr = drv->ptr_->CreateResource(typeid_, &created, &destroy_sec);
+        drv->ptr_->Release();
+        if (hr >= 0) {
+            bool destroy_now = false;
+            {
+                ScopedLock lk(&mu_);
+                if (closed_) destroy_now = true;
+                else { active_.push_back(created); *resid = created; }
+            }
+            if (destroy_now) {
+                drv->ptr_->DestroyResource(created);
+                hr = (HRESULT)0x8000FFFFu;
+            }
+        }
         drv->drop();
         return hr;
     }
     HRESULT WINAPI FreeResource(DWORD_PTR resid) override
     {
-        ScopedLock lk(&mu_);
-        res_pool_.push_back(resid);
+        GuestRef<IDispenserDriver_> *drv = nullptr;
+        {
+            ScopedLock lk(&mu_);
+            if (closed_) return S_OK;
+            auto it = std::find(active_.begin(), active_.end(), resid);
+            if (it == active_.end()) return E_INVALIDARG;
+            active_.erase(it);
+            drv = driver_;
+            if (drv) drv->grab();
+        }
+        if (!drv) return S_OK;
+        HRESULT hr = drv->ptr_->ResetResource(resid);
+        if (hr >= 0) {
+            bool destroy_now = false;
+            {
+                ScopedLock lk(&mu_);
+                if (closed_) destroy_now = true;
+                else res_pool_.push_back(resid);
+            }
+            if (destroy_now) drv->ptr_->DestroyResource(resid);
+        } else {
+            drv->ptr_->DestroyResource(resid);
+        }
+        drv->drop();
         return S_OK;
     }
     HRESULT WINAPI TrackResource(DWORD_PTR resid) override
@@ -5417,7 +5477,9 @@ public:
         GuestRef<IDispenserDriver_> *drv = nullptr;
         {
             ScopedLock lk(&mu_);
+            closed_ = true;
             pool.swap(res_pool_);
+            active_.clear();
             tracked_.clear();
             tracked_s_.clear();
             drv = driver_;
@@ -5444,19 +5506,42 @@ public:
     }
 };
 
+class DispenserManagerObj;
+static pthread_mutex_t g_dm_singleton_mu = PTHREAD_MUTEX_INITIALIZER;
+static DispenserManagerObj *g_dm_singleton = nullptr;
+
 class DispenserManagerObj final : public IDispenserManager_ {
     LONG refs_ = 1;
+    void *mta_cookie_ = nullptr;
 public:
+    ~DispenserManagerObj()
+    {
+        if (mta_cookie_) {
+            typedef HRESULT (WINAPI *dec_t)(void *);
+            if (auto dec = (dec_t)tt_builtin_lookup("ole32", "CoDecrementMTAUsage")) dec(mta_cookie_);
+            mta_cookie_ = nullptr;
+        }
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispenserManager_ });
     }
+    void grab_ref() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
-        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
-        return (ULONG)r;
+        bool dead = false;
+        ULONG r = 0;
+        {
+            ScopedLock lk(&g_dm_singleton_mu);
+            r = (ULONG)__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+            if (!r) {
+                if (g_dm_singleton == this) g_dm_singleton = nullptr;
+                dead = true;
+            }
+        }
+        if (dead) delete this;
+        return r;
     }
     HRESULT WINAPI RegisterDispenser(IDispenserDriver_ *driver, const WCHAR *name, IHolder_ **dispenser) override
     {
@@ -5464,6 +5549,13 @@ public:
         *dispenser = nullptr;
         if (!probe_com_obj(driver, 9)) return E_INVALIDARG;
         if (name) { std::u16string tmp; if (!safe_read_wstr(name, &tmp)) return E_INVALIDARG; }
+        {
+            ScopedLock lk(&g_dm_singleton_mu);
+            if (!mta_cookie_) {
+                typedef HRESULT (WINAPI *inc_t)(void **);
+                if (auto inc = (inc_t)tt_builtin_lookup("ole32", "CoIncrementMTAUsage")) inc(&mta_cookie_);
+            }
+        }
         driver->AddRef();
         auto *drv_box = new (std::nothrow) GuestRef<IDispenserDriver_>(driver);
         if (!drv_box) { driver->Release(); return E_OUTOFMEMORY; }
@@ -6143,6 +6235,10 @@ static std::map<std::u16string, SharedPropertyGroupObj *> &spm_map()
     return *g_spm_groups;
 }
 
+class SharedPropertyGroupManagerObj;
+static pthread_mutex_t g_spm_singleton_mu = PTHREAD_MUTEX_INITIALIZER;
+static SharedPropertyGroupManagerObj *g_spm_singleton = nullptr;
+
 class SharedPropertyGroupManagerObj final : public ISharedPropertyGroupManager_ {
     LONG refs_ = 1;
 public:
@@ -6150,12 +6246,22 @@ public:
     {
         return safe_qi_single(this, tt_refiid_ptr(iid), out, { &IID_IDispatch_, &IID_ISharedPropertyGroupManager_ });
     }
+    void grab_ref() { __atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
     ULONG WINAPI Release() override
     {
-        LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
-        if (!r) delete this;
-        return (ULONG)r;
+        bool dead = false;
+        ULONG r = 0;
+        {
+            ScopedLock lk(&g_spm_singleton_mu);
+            r = (ULONG)__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+            if (!r) {
+                if (g_spm_singleton == this) g_spm_singleton = nullptr;
+                dead = true;
+            }
+        }
+        if (dead) delete this;
+        return r;
     }
     HRESULT WINAPI GetTypeInfoCount(UINT *n) override
     {
@@ -6664,9 +6770,37 @@ TT_COM_CLASS(oleaut32_PSTypeInfo,                CLSID_PSTypeInfo_,             
 TT_COM_CLASS(oleaut32_PSTypeLib,                 CLSID_PSTypeLib_,                  create_simple<OleAutPSFactoryObj>);
 
 /* 10. comsvcs (3) */
-TT_COM_CLASS(comsvcs_DispenserManager,           CLSID_DispenserManager_,           create_simple<DispenserManagerObj>);
+static HRESULT create_dispenser_manager(const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    DispenserManagerObj *obj = nullptr;
+    {
+        ScopedLock lk(&g_dm_singleton_mu);
+        if (g_dm_singleton) { obj = g_dm_singleton; obj->grab_ref(); }
+        else { obj = new (std::nothrow) DispenserManagerObj(); if (!obj) return E_OUTOFMEMORY; g_dm_singleton = obj; }
+    }
+    HRESULT hr = obj->QueryInterface(iid, out);
+    obj->Release();
+    return hr;
+}
+static HRESULT create_spm_manager(const GUID &iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    SharedPropertyGroupManagerObj *obj = nullptr;
+    {
+        ScopedLock lk(&g_spm_singleton_mu);
+        if (g_spm_singleton) { obj = g_spm_singleton; obj->grab_ref(); }
+        else { obj = new (std::nothrow) SharedPropertyGroupManagerObj(); if (!obj) return E_OUTOFMEMORY; g_spm_singleton = obj; }
+    }
+    HRESULT hr = obj->QueryInterface(iid, out);
+    obj->Release();
+    return hr;
+}
+TT_COM_CLASS(comsvcs_DispenserManager,           CLSID_DispenserManager_,           create_dispenser_manager);
 TT_COM_CLASS(comsvcs_NewMoniker,                 CLSID_NewMoniker_,                 create_simple<NewMonikerObj>);
-TT_COM_CLASS(comsvcs_SharedPropertyGroupManager, CLSID_SharedPropertyGroupManager_, create_simple<SharedPropertyGroupManagerObj>);
+TT_COM_CLASS(comsvcs_SharedPropertyGroupManager, CLSID_SharedPropertyGroupManager_, create_spm_manager);
 
 /* 11. packager (2) */
 TT_COM_CLASS(packager_Package,                   CLSID_Package_,                    create_simple<PackageObj>);

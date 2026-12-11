@@ -1454,7 +1454,17 @@ TT_EXPORTS("opengl32", opengl32_dmabuf,
     TT_X(wglWineHwndDmaBufOpenProducerWINE), TT_X(wglWineHwndDmaBufGetCapsWINE), TT_X(wglWineHwndDmaBufCloseProducerWINE),
     TT_X(wglWineHwndDmaBufPublishWINE), TT_X(wglWineHwndDmaBufDrainReleaseWINE))
 
+static WINAPI BOOL tt_GlmfBeginGlsBlock(HDC hdc) { tt_set_last_error(hdc ? 120 /* ERROR_CALL_NOT_IMPLEMENTED */ : 6 /* ERROR_INVALID_HANDLE */); return FALSE; }
+static WINAPI BOOL tt_GlmfCloseMetaFile(HDC hdc) { tt_set_last_error(hdc ? 120 : 6); return FALSE; }
+static WINAPI BOOL tt_GlmfEndGlsBlock(HDC hdc) { tt_set_last_error(hdc ? 120 : 6); return FALSE; }
+static WINAPI BOOL tt_GlmfEndPlayback(HDC hdc) { tt_set_last_error(hdc ? 120 : 6); return FALSE; }
+static WINAPI BOOL tt_GlmfInitPlayback(HDC hdc, void *gls_bounds, void *pfd) { (void)gls_bounds; (void)pfd; tt_set_last_error(hdc ? 120 : 6); return FALSE; }
+static WINAPI BOOL tt_GlmfPlayGlsRecord(HDC hdc, DWORD cb, const BYTE *pb, void *bounds) { (void)cb; (void)pb; (void)bounds; tt_set_last_error(hdc ? 120 : 6); return FALSE; }
+static WINAPI DWORD tt_glDebugEntry(DWORD unknown1, DWORD unknown2) { (void)unknown1; (void)unknown2; return 0; }
+
 TT_EXPORTS("opengl32", opengl32, GL11_EXPORTS,
+    TT_X(GlmfBeginGlsBlock), TT_X(GlmfCloseMetaFile), TT_X(GlmfEndGlsBlock), TT_X(GlmfEndPlayback),
+    TT_X(GlmfInitPlayback), TT_X(GlmfPlayGlsRecord), TT_X(glDebugEntry),
     TT_X(wglCreateContext), TT_X(wglCreateLayerContext), TT_X(wglDeleteContext), TT_X(wglMakeCurrent), TT_X(wglGetCurrentContext),
     TT_X(wglGetCurrentDC), TT_X(wglShareLists), TT_X(wglCopyContext), TT_X(wglGetProcAddress), TT_X(wglGetDefaultProcAddress),
     TT_X(wglChoosePixelFormat), TT_X(wglDescribePixelFormat), TT_X(wglGetPixelFormat), TT_X(wglSetPixelFormat), TT_X(wglSwapBuffers),

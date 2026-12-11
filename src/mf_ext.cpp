@@ -3178,7 +3178,81 @@ TT_EXPORTS("mfplat", mfplat_ext,
     TT_X(MFGetAdaptersAddresses), TT_X(MFFreeAdaptersAddresses), TT_X(MFCompareSockaddrAddresses), TT_X(MFSetSockaddrAny),
     TT_X(MFGetNumericNameFromSockaddr), TT_X(MFGetSockaddrFromNumericName), TT_X(MFBeginGetHostByName), TT_X(MFEndGetHostByName),
     TT_X(MFCreateSocket), TT_X(MFCreateSocketListener), TT_X(MFCreateUdpSockets))
+static WINAPI HRESULT tt_mf_DllGetActivationFactory(void *activatableClassId, void **factory)
+{
+    (void)activatableClassId;
+    if (!factory || !tt_mem_writable(factory, sizeof(void *))) return E_POINTER;
+    *factory = nullptr;
+    return (HRESULT)0x80040111u; /* CLASS_E_CLASSNOTAVAILABLE */
+}
+static WINAPI HRESULT tt_MFCreateEncryptedMediaExtensionsStoreActivate(void *app, void *ctx, const WCHAR *id, void **out)
+{
+    (void)app; (void)ctx; (void)id;
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    *out = nullptr;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_MFCreateMuxSink(GUID guidOutputSubType, void *pOutputAttributes, void *pOutputByteStream, void **ppMuxSink)
+{
+    (void)guidOutputSubType; (void)pOutputAttributes; (void)pOutputByteStream;
+    if (!ppMuxSink || !tt_mem_writable(ppMuxSink, sizeof(void *))) return E_POINTER;
+    *ppMuxSink = nullptr;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_MFCreateProtectedEnvironmentAccess(void **ppAccess)
+{
+    if (!ppAccess || !tt_mem_writable(ppAccess, sizeof(void *))) return E_POINTER;
+    *ppAccess = nullptr;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_MFCreateSoundEventSchemePlugin(const GUID *pguid, void **ppPlugin)
+{
+    (void)pguid;
+    if (!ppPlugin || !tt_mem_writable(ppPlugin, sizeof(void *))) return E_POINTER;
+    *ppPlugin = nullptr;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_MFCreateTranscodeTopologyFromByteStream(void *pSrc, void *pOutputStream, void *pProfile, void **ppTranscodeTopo)
+{
+    (void)pSrc; (void)pOutputStream; (void)pProfile;
+    if (!ppTranscodeTopo || !tt_mem_writable(ppTranscodeTopo, sizeof(void *))) return E_POINTER;
+    *ppTranscodeTopo = nullptr;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_MFGetLocalId(const BYTE *pbVerifier, DWORD cbVerifier, WCHAR **ppwszId)
+{
+    (void)pbVerifier; (void)cbVerifier;
+    if (!ppwszId || !tt_mem_writable(ppwszId, sizeof(void *))) return E_POINTER;
+    *ppwszId = nullptr;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_MFGetSystemId(void **ppSystemId)
+{
+    if (!ppSystemId || !tt_mem_writable(ppSystemId, sizeof(void *))) return E_POINTER;
+    *ppSystemId = nullptr;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_MFLoadSignedLibrary(const WCHAR *pszName, void **ppLib)
+{
+    (void)pszName;
+    if (!ppLib || !tt_mem_writable(ppLib, sizeof(void *))) return E_POINTER;
+    *ppLib = nullptr;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_MFRR_CreateActivate(const WCHAR *pszUrl, void **ppActivate)
+{
+    (void)pszUrl;
+    if (!ppActivate || !tt_mem_writable(ppActivate, sizeof(void *))) return E_POINTER;
+    *ppActivate = nullptr;
+    return E_NOTIMPL;
+}
+
 TT_EXPORTS("mf", mf_ext,
+    { "DllGetActivationFactory", (void *)tt_mf_DllGetActivationFactory },
+    TT_X(MFCreateEncryptedMediaExtensionsStoreActivate), TT_X(MFCreateMuxSink),
+    TT_X(MFCreateProtectedEnvironmentAccess), TT_X(MFCreateSoundEventSchemePlugin),
+    TT_X(MFCreateTranscodeTopologyFromByteStream), TT_X(MFGetLocalId),
+    TT_X(MFGetSystemId), TT_X(MFLoadSignedLibrary), TT_X(MFRR_CreateActivate),
     TT_X(MFCreateTranscodeProfile), TT_X(MFCreateTranscodeSinkActivate), TT_X(MFCreateTranscodeTopology),
     TT_X(MFCreateWMAEncoderActivate), TT_X(MFCreateWMVEncoderActivate), TT_X(MFCreateDeviceSourceActivate),
     TT_X(MFCreateAggregateSource), TT_X(MFCreateCredentialCache), TT_X(MFCreateProxyLocator),

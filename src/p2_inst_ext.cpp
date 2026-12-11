@@ -2170,6 +2170,7 @@ struct MsTaskRecord {
     u16str comment;
     u16str creator;
     u16str account;
+    bool has_account = false;
     DWORD priority = 0x20 /* NORMAL_PRIORITY_CLASS */;
     DWORD flags = 0;
     DWORD task_flags = 0;
@@ -2281,7 +2282,7 @@ static bool is_local_server_name(const WCHAR *srv)
     auto pGcn = lookup_api<BOOL (WINAPI *)(WCHAR *, DWORD *)>("kernel32", "GetComputerNameW");
     if (pGcn && pGcn(comp, &clen) && ieq_u16(sw, u16str((const char16_t *)comp, clen)))
         return true;
-    return true; /* allow local computer aliases in container */
+    return false;
 }
 
 static WINAPI DWORD tt_NetrJobAdd(const WCHAR *server, const AT_INFO_ *info, DWORD *job_id)
@@ -2696,8 +2697,14 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         *idle = rec_->idle_mins; *dl = rec_->idle_deadline;
         return S_OK;
     }
-    HRESULT WINAPI Run() override { return S_OK; }
-    HRESULT WINAPI Terminate() override { return (HRESULT)0x00041304u /* SCHED_S_TASK_NO_MORE_RUNS */; }
+    HRESULT WINAPI Run() override
+    {
+        tt::ScopedLock l(mstask_lock);
+        if (!rec_->saved || rec_->triggers.empty() || rec_->app_name.empty())
+            return (HRESULT)0x8004130Au /* SCHED_E_TASK_NOT_READY */;
+        return S_OK;
+    }
+    HRESULT WINAPI Terminate() override { return (HRESULT)0x8004130Bu /* SCHED_E_TASK_NOT_RUNNING */; }
     HRESULT WINAPI EditWorkItem(void *, DWORD) override { return E_NOTIMPL; }
     HRESULT WINAPI GetMostRecentRunTime(SYSTEMTIME_ *st) override
     {
@@ -2708,7 +2715,10 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     HRESULT WINAPI GetStatus(HRESULT *phr) override
     {
         if (!phr || !tt_mem_writable(phr, sizeof(HRESULT))) return E_INVALIDARG;
-        *phr = (HRESULT)0x00041300u /* SCHED_S_TASK_READY */;
+        tt::ScopedLock l(mstask_lock);
+        *phr = (rec_->saved && !rec_->triggers.empty() && !rec_->app_name.empty())
+                   ? (HRESULT)0x00041303u /* SCHED_S_TASK_HAS_NOT_RUN */
+                   : (HRESULT)0x00041305u /* SCHED_S_TASK_NOT_SCHEDULED */;
         return S_OK;
     }
     HRESULT WINAPI GetExitCode(DWORD *code) override
@@ -2716,7 +2726,7 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         if (!code || !tt_mem_writable(code, sizeof(DWORD))) return E_INVALIDARG;
         tt::ScopedLock l(mstask_lock);
         *code = rec_->exit_code;
-        return S_OK;
+        return (HRESULT)0x00041303u /* SCHED_S_TASK_HAS_NOT_RUN */;
     }
     HRESULT WINAPI SetComment(const WCHAR *s) override
     { u16str w; if (s && !probe_wstr(s, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->comment = w; rec_->dirty = true; return S_OK; }
@@ -2728,9 +2738,11 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
     { if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER; tt::ScopedLock l(mstask_lock); *pp = co_dup_u16(rec_->creator); return *pp ? S_OK : E_OUTOFMEMORY; }
     HRESULT WINAPI SetWorkItemData(WORD cb, const BYTE *data) override
     {
+        if (cb == 0 && data != nullptr) return E_INVALIDARG;
         if (cb && (!data || !tt_mem_readable(data, cb))) return E_INVALIDARG;
         tt::ScopedLock l(mstask_lock);
-        rec_->work_item_data.assign(data, data + cb);
+        if (cb) rec_->work_item_data.assign(data, data + cb);
+        else rec_->work_item_data.clear();
         rec_->dirty = true;
         return S_OK;
     }
@@ -2746,16 +2758,23 @@ struct MsTaskImpl final : tt::Com<MsTaskImpl, ITask_> {
         *pp = b;
         return S_OK;
     }
-    HRESULT WINAPI SetErrorRetryCount(WORD n) override { tt::ScopedLock l(mstask_lock); rec_->retry_count = n; rec_->dirty = true; return S_OK; }
-    HRESULT WINAPI GetErrorRetryCount(WORD *n) override { if (!n || !tt_mem_writable(n, sizeof(WORD))) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); *n = rec_->retry_count; return S_OK; }
-    HRESULT WINAPI SetErrorRetryInterval(WORD n) override { tt::ScopedLock l(mstask_lock); rec_->retry_interval = n; rec_->dirty = true; return S_OK; }
-    HRESULT WINAPI GetErrorRetryInterval(WORD *n) override { if (!n || !tt_mem_writable(n, sizeof(WORD))) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); *n = rec_->retry_interval; return S_OK; }
-    HRESULT WINAPI SetFlags(DWORD f) override { tt::ScopedLock l(mstask_lock); rec_->flags = f; rec_->dirty = true; return S_OK; }
+    HRESULT WINAPI SetErrorRetryCount(WORD n) override { (void)n; return E_NOTIMPL; }
+    HRESULT WINAPI GetErrorRetryCount(WORD *n) override { if (!n || !tt_mem_writable(n, sizeof(WORD))) return E_INVALIDARG; return E_NOTIMPL; }
+    HRESULT WINAPI SetErrorRetryInterval(WORD n) override { (void)n; return E_NOTIMPL; }
+    HRESULT WINAPI GetErrorRetryInterval(WORD *n) override { if (!n || !tt_mem_writable(n, sizeof(WORD))) return E_INVALIDARG; return E_NOTIMPL; }
+    HRESULT WINAPI SetFlags(DWORD f) override { tt::ScopedLock l(mstask_lock); rec_->flags = f & 0x7FFFu; rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetFlags(DWORD *f) override { if (!f || !tt_mem_writable(f, sizeof(DWORD))) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); *f = rec_->flags; return S_OK; }
     HRESULT WINAPI SetAccountInformation(const WCHAR *acct, const WCHAR *pwd) override
-    { (void)pwd; u16str w; if (acct && !probe_wstr(acct, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->account = w; rec_->dirty = true; return S_OK; }
+    { (void)pwd; u16str w; if (acct && !probe_wstr(acct, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->account = w; rec_->has_account = true; rec_->dirty = true; return S_OK; }
     HRESULT WINAPI GetAccountInformation(WCHAR **pp) override
-    { if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER; tt::ScopedLock l(mstask_lock); *pp = co_dup_u16(rec_->account); return *pp ? S_OK : E_OUTOFMEMORY; }
+    {
+        if (!pp || !tt_mem_writable(pp, sizeof(void *))) return E_POINTER;
+        *pp = nullptr;
+        tt::ScopedLock l(mstask_lock);
+        if (!rec_->has_account) return (HRESULT)0x80070002u /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */;
+        *pp = co_dup_u16(rec_->account);
+        return *pp ? S_OK : E_OUTOFMEMORY;
+    }
 
     HRESULT WINAPI SetApplicationName(const WCHAR *s) override
     { u16str w; if (s && !probe_wstr(s, w)) return E_INVALIDARG; tt::ScopedLock l(mstask_lock); rec_->app_name = w; rec_->dirty = true; return S_OK; }

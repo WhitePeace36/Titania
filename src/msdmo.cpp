@@ -416,9 +416,20 @@ public:
 
 /* ================================================================== Media Type Runtime (dmort.h) */
 
+static bool mo_valid_unk(tt::IUnknown *u)
+{
+    if (!u || !tt_mem_readable(u, sizeof(void *))) return false;
+    void *vt = nullptr;
+    memcpy(&vt, u, sizeof(vt));
+    if (!vt || !tt_mem_readable(vt, 3 * sizeof(void *))) return false;
+    void *slots[3] = {};
+    memcpy(slots, vt, sizeof(slots));
+    return slots[0] && slots[1] && slots[2];
+}
+
 static WINAPI HRESULT tt_MoInitMediaType(DMO_MEDIA_TYPE_ *pmt, DWORD cbFormat)
 {
-    if (!pmt) return E_POINTER;
+    if (!pmt || !tt_mem_writable(pmt, sizeof(*pmt))) return E_POINTER;
     memset(pmt, 0, sizeof(*pmt));
     if (cbFormat > 0) {
         BYTE *buf = (BYTE *)tt_heap_alloc(cbFormat, true);
@@ -431,7 +442,7 @@ static WINAPI HRESULT tt_MoInitMediaType(DMO_MEDIA_TYPE_ *pmt, DWORD cbFormat)
 
 static WINAPI HRESULT tt_MoCreateMediaType(DMO_MEDIA_TYPE_ **ppmt, DWORD cbFormat)
 {
-    if (!ppmt) return E_POINTER;
+    if (!ppmt || !tt_mem_writable(ppmt, sizeof(*ppmt))) return E_POINTER;
     *ppmt = nullptr;
     DMO_MEDIA_TYPE_ *mt = (DMO_MEDIA_TYPE_ *)tt_heap_alloc(sizeof(DMO_MEDIA_TYPE_), true);
     if (!mt) return E_OUTOFMEMORY;
@@ -446,31 +457,33 @@ static WINAPI HRESULT tt_MoCreateMediaType(DMO_MEDIA_TYPE_ **ppmt, DWORD cbForma
 
 static WINAPI HRESULT tt_MoFreeMediaType(DMO_MEDIA_TYPE_ *pmt)
 {
-    if (!pmt) return E_POINTER;
+    if (!pmt || !tt_mem_writable(pmt, sizeof(*pmt))) return E_POINTER;
     if (pmt->pbFormat) {
-        tt_heap_free(pmt->pbFormat);
+        BYTE *pb = pmt->pbFormat;
         pmt->pbFormat = nullptr;
+        if (tt_heap_size(pb) != (size_t)-1) tt_heap_free(pb);
     }
     pmt->cbFormat = 0;
     if (pmt->pUnk) {
         tt::IUnknown *u = pmt->pUnk;
         pmt->pUnk = nullptr;
-        u->Release();
+        if (mo_valid_unk(u)) u->Release();
     }
     return S_OK;
 }
 
 static WINAPI HRESULT tt_MoDeleteMediaType(DMO_MEDIA_TYPE_ *pmt)
 {
-    if (!pmt) return E_POINTER;
+    if (!pmt || !tt_mem_writable(pmt, sizeof(*pmt))) return E_POINTER;
     tt_MoFreeMediaType(pmt);
-    tt_heap_free(pmt);
+    if (tt_heap_size(pmt) != (size_t)-1) tt_heap_free(pmt);
     return S_OK;
 }
 
 static WINAPI HRESULT tt_MoCopyMediaType(DMO_MEDIA_TYPE_ *pmtDest, const DMO_MEDIA_TYPE_ *pmtSrc)
 {
-    if (!pmtDest || !pmtSrc) return E_POINTER;
+    if (!pmtDest || !pmtSrc || !tt_mem_writable(pmtDest, sizeof(*pmtDest)) || !tt_mem_readable(pmtSrc, sizeof(*pmtSrc)))
+        return E_POINTER;
     if (pmtDest == pmtSrc) {
         if (pmtDest->cbFormat > 0 && !pmtDest->pbFormat) pmtDest->cbFormat = 0;
         return S_OK;
@@ -479,6 +492,7 @@ static WINAPI HRESULT tt_MoCopyMediaType(DMO_MEDIA_TYPE_ *pmtDest, const DMO_MED
     BYTE *fmt = nullptr;
     ULONG fmt_size = 0;
     if (pmtSrc->cbFormat > 0 && pmtSrc->pbFormat) {
+        if (!tt_mem_readable(pmtSrc->pbFormat, pmtSrc->cbFormat)) return E_POINTER;
         fmt = (BYTE *)tt_heap_alloc(pmtSrc->cbFormat, false);
         if (!fmt) return E_OUTOFMEMORY;
         memcpy(fmt, pmtSrc->pbFormat, pmtSrc->cbFormat);
@@ -490,14 +504,15 @@ static WINAPI HRESULT tt_MoCopyMediaType(DMO_MEDIA_TYPE_ *pmtDest, const DMO_MED
     pmtDest->pbFormat = fmt;
     pmtDest->cbFormat = fmt_size;
     pmtDest->pUnk = unk;
-    if (unk) unk->AddRef();
+    if (mo_valid_unk(unk)) unk->AddRef();
     return S_OK;
 }
 
 static WINAPI HRESULT tt_MoDuplicateMediaType(DMO_MEDIA_TYPE_ **ppmtDest, const DMO_MEDIA_TYPE_ *pmtSrc)
 {
-    if (ppmtDest) *ppmtDest = nullptr;
-    if (!ppmtDest || !pmtSrc) return E_POINTER;
+    if (!ppmtDest || !tt_mem_writable(ppmtDest, sizeof(*ppmtDest))) return E_POINTER;
+    *ppmtDest = nullptr;
+    if (!pmtSrc || !tt_mem_readable(pmtSrc, sizeof(*pmtSrc))) return E_POINTER;
     DMO_MEDIA_TYPE_ *mt = (DMO_MEDIA_TYPE_ *)tt_heap_alloc(sizeof(DMO_MEDIA_TYPE_), true);
     if (!mt) return E_OUTOFMEMORY;
     HRESULT hr = tt_MoCopyMediaType(mt, pmtSrc);

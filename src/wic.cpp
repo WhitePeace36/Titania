@@ -1938,6 +1938,7 @@ static WINAPI HRESULT tt_wic_DllGetClassObject(const GUID *clsid, const GUID *ii
 }
 static WINAPI HRESULT tt_wic_DllCanUnloadNow(void) { return S_FALSE; }
 static WINAPI HRESULT tt_wic_DllRegisterServer(void) { return S_OK; }
+static WINAPI HRESULT tt_wic_DllFreeCodecResources(void) { return S_OK; }
 
 /* IWIC*_Proxy and windowscodecsext exports live in src/wic_proxy.cpp */
 TT_EXPORTS("windowscodecs", windowscodecs,
@@ -1945,4 +1946,5 @@ TT_EXPORTS("windowscodecs", windowscodecs,
     TT_X(WICMapGuidToShortName), TT_X(WICMapShortNameToGuid), TT_X(WICMapSchemaToName), TT_X(WICGetMetadataContentSize),
     TT_X(WICMatchMetadataContent), TT_X(WICSerializeMetadataContent), TT_X(WICSetEncoderFormat_Proxy),
     { "DllGetClassObject", (void *)tt_wic_DllGetClassObject }, { "DllCanUnloadNow", (void *)tt_wic_DllCanUnloadNow },
+    { "DllFreeCodecResources", (void *)tt_wic_DllFreeCodecResources },
     { "DllRegisterServer", (void *)tt_wic_DllRegisterServer }, { "DllUnregisterServer", (void *)tt_wic_DllRegisterServer })

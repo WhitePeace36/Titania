@@ -631,6 +631,28 @@ static WINAPI D2D1_COLOR_F tt_D2D1ConvertColorSpace(UINT32 src, UINT32 dst, cons
     return r;
 }
 
+static WINAPI void tt_D2D1GetGradientMeshInteriorPointsFromCoonsPatch(
+    const D2D1_POINT_2F *p0, const D2D1_POINT_2F *p1, const D2D1_POINT_2F *p2, const D2D1_POINT_2F *p3,
+    const D2D1_POINT_2F *p4, const D2D1_POINT_2F *p5, const D2D1_POINT_2F *p6, const D2D1_POINT_2F *p7,
+    const D2D1_POINT_2F *p8, const D2D1_POINT_2F *p9, const D2D1_POINT_2F *p10, const D2D1_POINT_2F *p11,
+    D2D1_POINT_2F *t11, D2D1_POINT_2F *t12, D2D1_POINT_2F *t21, D2D1_POINT_2F *t22)
+{
+    const D2D1_POINT_2F *in[12] = { p0, p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11 };
+    for (const D2D1_POINT_2F *q : in) if (!q || !tt_mem_readable(q, sizeof(*q))) return;
+    auto coons = [](const D2D1_POINT_2F *c0, const D2D1_POINT_2F *a1, const D2D1_POINT_2F *a2,
+                    const D2D1_POINT_2F *c1, const D2D1_POINT_2F *c2, const D2D1_POINT_2F *b1,
+                    const D2D1_POINT_2F *b2, const D2D1_POINT_2F *c3) -> D2D1_POINT_2F {
+        return {
+            (-4.f * c0->x + 6.f * (a1->x + a2->x) - 2.f * (c1->x + c2->x) + 3.f * (b1->x + b2->x) - c3->x) / 9.f,
+            (-4.f * c0->y + 6.f * (a1->y + a2->y) - 2.f * (c1->y + c2->y) + 3.f * (b1->y + b2->y) - c3->y) / 9.f
+        };
+    };
+    if (t11 && tt_mem_writable(t11, sizeof(*t11))) *t11 = coons(p0, p11, p1, p9, p3, p8, p4, p6);
+    if (t12 && tt_mem_writable(t12, sizeof(*t12))) *t12 = coons(p3, p2, p4, p0, p6, p11, p7, p9);
+    if (t21 && tt_mem_writable(t21, sizeof(*t21))) *t21 = coons(p9, p10, p8, p0, p6, p1, p5, p3);
+    if (t22 && tt_mem_writable(t22, sizeof(*t22))) *t22 = coons(p6, p5, p7, p3, p9, p2, p10, p0);
+}
+
 TT_EXPORTS("d2d1", d2d1, TT_X(D2D1CreateFactory), TT_X(D2D1CreateDevice), TT_X(D2D1CreateDeviceContext), TT_X(D2D1MakeRotateMatrix),
     TT_X(D2D1MakeSkewMatrix), TT_X(D2D1IsMatrixInvertible), TT_X(D2D1InvertMatrix), TT_X(D2D1SinCos), TT_X(D2D1Tan), TT_X(D2D1Vec3Length),
-    TT_X(D2D1ComputeMaximumScaleFactor), TT_X(D2D1ConvertColorSpace))
+    TT_X(D2D1ComputeMaximumScaleFactor), TT_X(D2D1ConvertColorSpace), TT_X(D2D1GetGradientMeshInteriorPointsFromCoonsPatch))
