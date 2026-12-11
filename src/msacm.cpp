@@ -267,7 +267,7 @@ struct ACMFORMATDETAILSA_ { DWORD cbStruct, dwFormatIndex, dwFormatTag, fdwSuppo
 #pragma pack(pop)
 static_assert(sizeof(ACMSTREAMHEADER_) == (sizeof(void *) == 8 ? 124 : 84));
 
-enum Kind { K_PCM, K_DECODE, K_ENCODE, K_XCODE };
+enum Kind { K_PCM, K_DECODE, K_ENCODE, K_XCODE, K_MP3 };
 struct Stream {
     uint32_t magic = 0x4143534D;   /* 'ACSM' */
     Format src, dst;
@@ -377,6 +377,21 @@ MMRESULT stream_size(const Stream *st, DWORD in, DWORD *out, bool from_source)
         else r = frames * b.align;
         break;
     }
+    case K_MP3: {
+        if (!s.avg || !d.align) return ACMERR_NOTPOSSIBLE;
+        if (from_source) {
+            uint64_t davg = (uint64_t)d.rate * d.align;
+            r = ((uint64_t)in * davg + s.avg - 1) / s.avg;
+            r = ((r + d.align - 1) / d.align) * d.align;
+            if (!r) r = d.align;
+        } else {
+            uint64_t davg = (uint64_t)d.rate * d.align;
+            if (!davg) return ACMERR_NOTPOSSIBLE;
+            r = ((uint64_t)in * s.avg + davg - 1) / davg;
+            if (!r) r = 1;
+        }
+        break;
+    }
     }
     if (r > 0xFFFFFFFFu) return ACMERR_NOTPOSSIBLE;
     *out = (DWORD)r;
@@ -451,6 +466,8 @@ void convert(Stream *st, ACMSTREAMHEADER_ *h, DWORD flags)
         used = made = n / s.align * s.align;
         break;
     }
+    case K_MP3:
+        break;
     }
     h->cbSrcLengthUsed = used;
     h->cbDstLengthUsed = made;
@@ -525,6 +542,60 @@ Drv drvs[] = {
 constexpr unsigned NDRV = sizeof drvs / sizeof drvs[0];
 struct OpenDrv { uint32_t magic = 0x4F44524D; Drv *drv; };
 std::set<OpenDrv *> open_drvs;   /* under `lock` */
+constexpr WORD TAG_MP3 = 0x0055;
+bool parse_mp3(const void *p, Format *f)
+{
+    if (!p || !tt_mem_readable(p, 30)) return false;
+    WFX w;
+    memcpy(&w, p, sizeof w);
+    if (w.tag != TAG_MP3 || !w.ch || w.ch > 2 || !w.rate || !w.align || w.cb < 12) return false;
+    WORD wid = 0;
+    memcpy(&wid, (const BYTE *)p + 18, 2);
+    if (wid != 1 /* MPEGLAYER3_ID_MPEG */) return false;
+    *f = Format();
+    f->tag = TAG_MP3; f->channels = w.ch; f->rate = w.rate; f->avg = w.avg; f->align = w.align; f->bits = w.bits;
+    return true;
+}
+
+typedef LRESULT (WINAPI *ACMDRVPROC)(DWORD_PTR, HANDLE, UINT, LPARAM, LPARAM);
+struct ACMDRVOPENDESC_ {
+    DWORD cbStruct, fccType, fccAlias;
+    HANDLE hinst;
+    const void *pszSectionName;
+    DWORD dwError;
+    const void *pszAliasName;
+    DWORD dnDevNode, cbSize;
+};
+struct FuncDrv {
+    uint32_t magic = 0x4644524D;
+    ACMDRVPROC proc = nullptr;
+    DWORD_PTR drv_id = 0;
+    HANDLE hinst = nullptr;
+    bool wide = false;
+    bool removing = false;
+    unsigned users = 0;
+};
+std::set<FuncDrv *> func_drvs;   /* acmDriverAdd(ACM_DRIVERADDF_FUNCTION), under `lock` */
+
+class FuncDrvUse {
+    FuncDrv *fd_ = nullptr;
+public:
+    explicit FuncDrvUse(HANDLE h)
+    {
+        std::lock_guard<std::mutex> l(lock);
+        if (func_drvs.count((FuncDrv *)h) && !((FuncDrv *)h)->removing) { fd_ = (FuncDrv *)h; fd_->users++; }
+    }
+    ~FuncDrvUse()
+    {
+        if (!fd_) return;
+        std::lock_guard<std::mutex> l(lock);
+        if (!--fd_->users && fd_->removing) idle.notify_all();
+    }
+    FuncDrvUse(const FuncDrvUse &) = delete;
+    FuncDrvUse &operator=(const FuncDrvUse &) = delete;
+    FuncDrv *get() const { return fd_; }
+};
+
 struct Notify { uint32_t magic = 0x4E4F5446; HANDLE hwnd; UINT msg; };
 std::set<Notify *> notifies;     /* acmDriverAdd(ACM_DRIVERADDF_NOTIFYHWND), under `lock` */
 
@@ -555,9 +626,16 @@ static WINAPI MMRESULT tt_acmStreamOpen(HANDLE *phas, HANDLE had, const void *ws
     if (had && !(drv = drv_open(had))) return MMSYSERR_INVALHANDLE;
     Format s, d;
     Kind k;
-    if (!parse(wsrc, &s) || !parse(wdst, &d) || !pick(s, d, &k)) return ACMERR_NOTPOSSIBLE;
-    if (drv && drv_for(k, s.tag, d.tag) != drv) return ACMERR_NOTPOSSIBLE;   /* not this driver's conversion */
-    if (Drv *by = drv_for(k, s.tag, d.tag); !drv && by && by->disabled) return ACMERR_NOTPOSSIBLE;   /* bug: disabled drivers still converted */
+    bool ok_conv = parse(wsrc, &s) && parse(wdst, &d) && pick(s, d, &k);
+    if (!ok_conv && !drv && parse_mp3(wsrc, &s) && parse(wdst, &d) && pcm16_or_8(d) && s.rate == d.rate && s.channels == d.channels) {
+        k = K_MP3;
+        ok_conv = true;
+    }
+    if (!ok_conv) return ACMERR_NOTPOSSIBLE;
+    if (drv && (k == K_MP3 || drv_for(k, s.tag, d.tag) != drv)) return ACMERR_NOTPOSSIBLE;   /* not this driver's conversion */
+    if (k != K_MP3) {
+        if (Drv *by = drv_for(k, s.tag, d.tag); !drv && by && by->disabled) return ACMERR_NOTPOSSIBLE;   /* bug: disabled drivers still converted */
+    }
     if (filter || (flags & OPEN_ASYNC)) return ACMERR_NOTPOSSIBLE;   /* the built-in drivers are synchronous, without filters */
     if (flags & OPEN_QUERY) return MMSYSERR_NOERROR;
     Stream *st = new (std::nothrow) Stream;
@@ -678,7 +756,7 @@ static WINAPI MMRESULT tt_acmFormatSuggest(HANDLE had, const void *wsrc, void *w
     Format fs, fd;
     bool src_valid = parse(wsrc, &fs) || (s.tag == TAG_PCM && s.ch && (s.bits == 8 || s.bits == 16));
     DWORD need;
-    if (flags & F_TAG) need = tag && tag_info(tag) ? format_size(tag) : 0;
+    if (flags & F_TAG) need = tag && tag_info(tag) ? format_size(tag) : 16;
     else if (drv) need = drv_max_format(drv);
     else need = src_valid && tag && tag_info(tag) ? format_size(tag) : MAX_FORMAT_SIZE;
     if (need && cb < need) return MMSYSERR_INVALPARAM;
@@ -853,10 +931,57 @@ struct ACMFILTERDETAILS_ { DWORD cbStruct, dwFilterIndex, dwFilterTag, fdwSuppor
 #pragma pack(pop)
 constexpr DWORD ENUM_NOLOCAL = 0x40000000, ENUM_DISABLED = 0x80000000;
 template <class C> void put(C *dst, const char *s, size_t n) { size_t i = 0; for (; s[i] && i + 1 < n; i++) dst[i] = (C)(BYTE)s[i]; dst[i] = 0; }
+template <class C> void copy_dd_str(C *dst, const char *src, size_t n)
+{
+    size_t i = 0;
+    for (; i + 1 < n && src[i]; i++) dst[i] = (C)(BYTE)src[i];
+    dst[i] = 0;
+}
+template <class C> void copy_dd_str(C *dst, const WCHAR *src, size_t n)
+{
+    size_t i = 0;
+    for (; i + 1 < n && src[i]; i++) dst[i] = (sizeof(C) == 1 && src[i] > 0x7F) ? (C)'?' : (C)src[i];
+    dst[i] = 0;
+}
+template <class DstC, class SrcC> void convert_dd(DRIVERDETAILS_<DstC> &dst, const DRIVERDETAILS_<SrcC> &src)
+{
+    dst.fccType = src.fccType; dst.fccComp = src.fccComp;
+    dst.wMid = src.wMid; dst.wPid = src.wPid;
+    dst.vdwACM = src.vdwACM; dst.vdwDriver = src.vdwDriver;
+    dst.fdwSupport = src.fdwSupport; dst.cFormatTags = src.cFormatTags;
+    dst.cFilterTags = src.cFilterTags; dst.hicon = src.hicon;
+    copy_dd_str(dst.szShortName, src.szShortName, 32);
+    copy_dd_str(dst.szLongName, src.szLongName, 128);
+    copy_dd_str(dst.szCopyright, src.szCopyright, 80);
+    copy_dd_str(dst.szLicensing, src.szLicensing, 128);
+    copy_dd_str(dst.szFeatures, src.szFeatures, 512);
+}
 template <class C> MMRESULT driver_details(HANDLE hadid, DRIVERDETAILS_<C> *dd, DWORD flags)
 {
     if (!dd || dd->cbStruct < 4) return MMSYSERR_INVALPARAM;
     if (flags) return MMSYSERR_INVALFLAG;
+    {
+        FuncDrvUse fdu(hadid);
+        if (FuncDrv *fd = fdu.get()) {
+            DRIVERDETAILS_<C> o = {};
+            o.cbStruct = dd->cbStruct < sizeof o ? dd->cbStruct : sizeof o;
+            MMRESULT r;
+            if (fd->wide) {
+                DRIVERDETAILS_<WCHAR> tmp = {};
+                tmp.cbStruct = sizeof tmp;
+                r = (MMRESULT)fd->proc(fd->drv_id, hadid, 0x600A /* ACMDM_DRIVER_DETAILS */, (LPARAM)&tmp, 0);
+                if (!r) convert_dd(o, tmp);
+            } else {
+                DRIVERDETAILS_<char> tmp = {};
+                tmp.cbStruct = sizeof tmp;
+                r = (MMRESULT)fd->proc(fd->drv_id, hadid, 0x600A /* ACMDM_DRIVER_DETAILS */, (LPARAM)&tmp, 0);
+                if (!r) convert_dd(o, tmp);
+            }
+            if (r) return r;
+            memcpy(dd, &o, o.cbStruct);
+            return MMSYSERR_NOERROR;
+        }
+    }
     Drv *d = drv_id(hadid);
     if (!d) d = drv_open(hadid);
     if (!d) return MMSYSERR_INVALHANDLE;
@@ -1017,34 +1142,95 @@ static WINAPI MMRESULT tt_acmDriverID(HANDLE hao, HANDLE *phadid, DWORD flags)
 }
 /* installable drivers are not loaded (the built-in codecs cover what Windows ships); the
  * notification window of ACM_DRIVERADDF_NOTIFYHWND is accepted */
-static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, DWORD flags)
+static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, DWORD flags, bool wide)
 {
     if (!phadid) return MMSYSERR_INVALPARAM;
     if (flags & ~0xFu) return MMSYSERR_INVALFLAG;
     switch (flags & 7) {
     case 4: {   /* ACM_DRIVERADDF_NOTIFYHWND: lParam is the window, dwPriority the message */
         if (!lp || !api_fn<BOOL (WINAPI *)(HANDLE)>("user32", "IsWindow")((HANDLE)lp)) return MMSYSERR_INVALPARAM;
-        Notify *n = new Notify;
+        Notify *n = new (std::nothrow) Notify;
+        if (!n) return MMSYSERR_NOMEM;
         n->hwnd = (HANDLE)lp; n->msg = prio;
         { std::lock_guard<std::mutex> l(lock); notifies.insert(n); }
         *phadid = (HANDLE)n;
         return MMSYSERR_NOERROR;
     }
-    case 1: case 3:   /* ACM_DRIVERADDF_NAME, ACM_DRIVERADDF_FUNCTION */
-        if (!inst || ((flags & 7) == 3 && !lp)) return MMSYSERR_INVALPARAM;
+    case 3: {   /* ACM_DRIVERADDF_FUNCTION */
+        if (!inst || !lp) return MMSYSERR_INVALPARAM;
+        auto proc = (ACMDRVPROC)(uintptr_t)lp;
+        FuncDrv *fd = new (std::nothrow) FuncDrv;
+        if (!fd) return MMSYSERR_NOMEM;
+        fd->proc = proc;
+        fd->hinst = inst;
+        fd->wide = wide;
+        if (!proc(0, (HANDLE)fd, 0x0001 /* DRV_LOAD */, 0, 0)) { delete fd; return 1 /* MMSYSERR_ERROR */; }
+        proc(0, (HANDLE)fd, 0x0002 /* DRV_ENABLE */, 0, 0);
+        ACMDRVOPENDESC_ od = {};
+        od.cbStruct = sizeof od;
+        od.fccType = 0x63647561; /* 'audc' */
+        od.hinst = inst;
+        DWORD_PTR did = (DWORD_PTR)proc(0, (HANDLE)fd, 0x0003 /* DRV_OPEN */, 0, (LPARAM)&od);
+        if (!did) {
+            proc(0, (HANDLE)fd, 0x0005 /* DRV_DISABLE */, 0, 0);
+            proc(0, (HANDLE)fd, 0x0006 /* DRV_FREE */, 0, 0);
+            delete fd;
+            return od.dwError ? (MMRESULT)od.dwError : 1 /* MMSYSERR_ERROR */;
+        }
+        fd->drv_id = did;
+        MMRESULT dr;
+        if (wide) {
+            DRIVERDETAILS_<WCHAR> tmp = {};
+            tmp.cbStruct = sizeof tmp;
+            dr = (MMRESULT)proc(did, (HANDLE)fd, 0x600A /* ACMDM_DRIVER_DETAILS */, (LPARAM)&tmp, 0);
+        } else {
+            DRIVERDETAILS_<char> tmp = {};
+            tmp.cbStruct = sizeof tmp;
+            dr = (MMRESULT)proc(did, (HANDLE)fd, 0x600A /* ACMDM_DRIVER_DETAILS */, (LPARAM)&tmp, 0);
+        }
+        if (dr) {
+            proc(did, (HANDLE)fd, 0x0004 /* DRV_CLOSE */, 0, 0);
+            proc(0, (HANDLE)fd, 0x0005 /* DRV_DISABLE */, 0, 0);
+            proc(0, (HANDLE)fd, 0x0006 /* DRV_FREE */, 0, 0);
+            delete fd;
+            return dr;
+        }
+        { std::lock_guard<std::mutex> l(lock); func_drvs.insert(fd); }
+        *phadid = (HANDLE)fd;
+        return MMSYSERR_NOERROR;
+    }
+    case 1:   /* ACM_DRIVERADDF_NAME */
+        if (!inst) return MMSYSERR_INVALPARAM;
         return MMSYSERR_NOTSUPPORTED;
     default: return MMSYSERR_INVALFLAG;
     }
 }
-static WINAPI MMRESULT tt_acmDriverAddW(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, DWORD flags) { return driver_add(phadid, inst, lp, prio, flags); }
-static WINAPI MMRESULT tt_acmDriverAddA(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, DWORD flags) { return driver_add(phadid, inst, lp, prio, flags); }
+static WINAPI MMRESULT tt_acmDriverAddW(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, DWORD flags) { return driver_add(phadid, inst, lp, prio, flags, true); }
+static WINAPI MMRESULT tt_acmDriverAddA(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, DWORD flags) { return driver_add(phadid, inst, lp, prio, flags, false); }
 static WINAPI MMRESULT tt_acmDriverRemove(HANDLE hadid, DWORD flags)
 {
     if (flags) return MMSYSERR_INVALFLAG;
-    std::lock_guard<std::mutex> l(lock);
-    if (notifies.count((Notify *)hadid)) { Notify *n = (Notify *)hadid; notifies.erase(n); tt::kill_magic(n->magic); delete n; return MMSYSERR_NOERROR; }
-    if (drv_id(hadid)) return MMSYSERR_NOTSUPPORTED;   /* the built-in drivers stay */
-    return MMSYSERR_INVALHANDLE;
+    FuncDrv *fd = nullptr;
+    {
+        std::unique_lock<std::mutex> l(lock);
+        if (notifies.count((Notify *)hadid)) { Notify *n = (Notify *)hadid; notifies.erase(n); tt::kill_magic(n->magic); delete n; return MMSYSERR_NOERROR; }
+        if (func_drvs.count((FuncDrv *)hadid) && !((FuncDrv *)hadid)->removing) {
+            fd = (FuncDrv *)hadid;
+            fd->removing = true;
+            idle.wait(l, [fd] { return !fd->users; });
+            func_drvs.erase(fd);
+        } else if (drv_id(hadid)) {
+            return MMSYSERR_NOTSUPPORTED;   /* the built-in drivers stay */
+        } else {
+            return MMSYSERR_INVALHANDLE;
+        }
+    }
+    fd->proc(fd->drv_id, hadid, 0x0004 /* DRV_CLOSE */, 0, 0);
+    fd->proc(0, hadid, 0x0005 /* DRV_DISABLE */, 0, 0);
+    fd->proc(0, hadid, 0x0006 /* DRV_FREE */, 0, 0);
+    tt::kill_magic(fd->magic);
+    delete fd;
+    return MMSYSERR_NOERROR;
 }
 static WINAPI MMRESULT tt_acmDriverPriority(HANDLE hadid, DWORD prio, DWORD flags)
 {

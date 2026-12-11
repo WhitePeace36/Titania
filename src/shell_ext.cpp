@@ -736,8 +736,7 @@ static WINAPI UINT tt_DragQueryFileW(HANDLE drop, UINT i, LPWSTR buf, UINT n)
     std::vector<std::u16string> f = drop_files(drop, nullptr, nullptr);
     if (i == 0xFFFFFFFF) return (UINT)f.size();
     if (i >= f.size()) return 0;
-    if (!buf) return (UINT)f[i].size();
-    if (!n) return 0;
+    if (!buf || !n) return (UINT)f[i].size();
     UINT k = (UINT)f[i].size() < n - 1 ? (UINT)f[i].size() : n - 1;
     memcpy(buf, f[i].data(), k * 2); buf[k] = 0;
     return k;
@@ -749,8 +748,7 @@ static WINAPI UINT tt_DragQueryFileA(HANDLE drop, UINT i, LPSTR buf, UINT n)
     if (i >= f.size()) return 0;
     tt::A8 a((const WCHAR *)f[i].c_str());
     UINT len = (UINT)strlen(a.c_str());
-    if (!buf) return len;
-    if (!n) return 0;
+    if (!buf || !n) return len;
     UINT k = len < n - 1 ? len : n - 1;
     memcpy(buf, a.c_str(), k); buf[k] = 0;
     return k;
@@ -4900,6 +4898,29 @@ static WINAPI HRESULT tt_shell32_DllGetVersion(DLLVERSIONINFO_s32 *pdvi)
     return S_OK;
 }
 
+static WINAPI HRESULT tt_SHCreateSessionKey(DWORD samDesired, HANDLE *phkey)
+{
+    if (!phkey || !tt_mem_writable(phkey, sizeof(*phkey))) return E_INVALIDARG;
+    *phkey = nullptr;
+    if (!samDesired) return (HRESULT)0x80070005; /* E_ACCESSDENIED */
+    DWORD session = 0;
+    auto pPid = k32<BOOL (WINAPI *)(DWORD, DWORD *)>("ProcessIdToSessionId");
+    auto pCur = k32<DWORD (WINAPI *)(void)>("GetCurrentProcessId");
+    if (pPid && pCur) pPid(pCur(), &session);
+    char kbuf[128];
+    snprintf(kbuf, sizeof(kbuf), "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SessionInfo\\%u", session);
+    WCHAR wk[128];
+    size_t i = 0;
+    for (; kbuf[i] && i + 1 < 128; i++) wk[i] = (WCHAR)(unsigned char)kbuf[i];
+    wk[i] = 0;
+    typedef LONG (WINAPI *rck_t)(HANDLE, const WCHAR *, DWORD, WCHAR *, DWORD, DWORD, void *, HANDLE *, DWORD *);
+    auto pRck = (rck_t)tt_builtin_lookup("advapi32", "RegCreateKeyExW");
+    if (!pRck) return E_NOTIMPL;
+    LONG err = pRck((HANDLE)(uintptr_t)0x80000001u, wk, 0, nullptr, 1 /* REG_OPTION_VOLATILE */, samDesired, nullptr, phkey, nullptr);
+    if (err != 0) { *phkey = nullptr; return (HRESULT)(0x80070000u | (err & 0xFFFFu)); }
+    return S_OK;
+}
+
 /* ---- RealShellExecute* / DragQueryFileAorW / SHCreateProcessAsUserW ---- */
 static WINAPI HINSTANCE tt_RealShellExecuteW(HWND hwnd, const WCHAR *lpOp, const WCHAR *lpFile,
     const WCHAR *lpParams, const WCHAR *lpDir, WCHAR *lpResult, const WCHAR *lpTitle,
@@ -5445,7 +5466,7 @@ TT_EXPORTS("shell32", shell_ext,
     { "DllRegisterServer",       (void *)tt_shell32_DllRegisterServer },
     { "DllUnregisterServer",     (void *)tt_shell32_DllUnregisterServer },
     TT_X(RealShellExecuteA), TT_X(RealShellExecuteW), TT_X(RealShellExecuteExA), TT_X(RealShellExecuteExW),
-    TT_X(DragQueryFileAorW), TT_X(SHCreateProcessAsUserW),
+    TT_X(DragQueryFileAorW), TT_X(SHCreateProcessAsUserW), TT_X(SHCreateSessionKey),
     TT_X(AssocCreateForClasses), TT_X(AssocElemCreateForKey), TT_X(AssocGetDetailsOfPropKey),
     TT_X(SHChangeNotifyRegisterThread), TT_X(SHChangeNotifySuspendResume), TT_X(SHTestTokenMembership),
     TT_X(IsDesktopExplorerProcess), TT_X(IsProcessAnExplorer), TT_X(WaitForExplorerRestartW),

@@ -2805,11 +2805,25 @@ WINAPI void *tt_SetupDuplicateDiskSpaceListA(void *h, void *reserved1, DWORD res
     return tt_SetupDuplicateDiskSpaceListW(h, reserved1, reserved2, flags);
 }
 
+static int64_t dsl_round_cluster(int64_t sz)
+{
+    if (sz <= 0) return 0;
+    if (sz > INT64_MAX - 4095) return sz;
+    return (sz + 4095) & ~4095LL;
+}
+
 BOOL dsl_add_file(void *h, const ustr &target_in, int64_t file_size, UINT op, void *reserved1, UINT reserved2)
 {
-    if (reserved1 || reserved2 || target_in.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (reserved1 || reserved2) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (target_in.empty()) { set_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
     if (op != FILEOP_COPY && op != FILEOP_DELETE) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     if (op == FILEOP_COPY && file_size < 0) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (target_in.back() == u'/' || target_in.back() == u'\\') { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (target_in.size() >= 2 &&
+        ((target_in[0] == u'\\' && target_in[1] == u'\\') || (target_in[0] == u'/' && target_in[1] == u'/'))) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
 
     ustr fp = full_path(target_in);
     ustr drv = canonical_drive_root(fp);
@@ -2832,17 +2846,22 @@ BOOL dsl_add_file(void *h, const ustr &target_in, int64_t file_size, UINT op, vo
     if (!dsl) { set_error(ERR_INVALID_HANDLE); return FALSE; }
     DriveSpace &ds = dsl->drives[drv];
     if (op == FILEOP_COPY) {
-        int64_t delta = file_size;
+        int64_t new_sz = dsl_round_cluster(file_size);
+        int64_t delta = new_sz;
         if (on_disk >= 0) {
-            if (__builtin_sub_overflow(file_size, on_disk, &delta)) {
+            int64_t old_sz = dsl_round_cluster(on_disk);
+            if (__builtin_sub_overflow(new_sz, old_sz, &delta)) {
                 set_error(ERR_INVALID_DATA);
                 return FALSE;
             }
         }
+        ds.deletes.erase(key);
         ds.copies[key] = delta;
     } else {
-        int64_t delta = (on_disk > 0) ? -on_disk : 0;
-        ds.deletes[key] = delta;
+        if (!ds.copies.count(key)) {
+            int64_t delta = (on_disk > 0) ? -dsl_round_cluster(on_disk) : 0;
+            ds.deletes[key] = delta;
+        }
     }
     set_error(0);
     return TRUE;
@@ -2851,14 +2870,14 @@ BOOL dsl_add_file(void *h, const ustr &target_in, int64_t file_size, UINT op, vo
 WINAPI BOOL tt_SetupAddToDiskSpaceListW(void *h, const WCHAR *target, int64_t size, UINT op, void *r1, UINT r2)
 {
     ustr t;
-    if (!probe_wstr_in(target, t) || t.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (!probe_wstr_in(target, t)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     return dsl_add_file(h, t, size, op, r1, r2);
 }
 
 WINAPI BOOL tt_SetupAddToDiskSpaceListA(void *h, const char *target, int64_t size, UINT op, void *r1, UINT r2)
 {
     ustr t;
-    if (!probe_astr_in(target, t) || t.empty()) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (!probe_astr_in(target, t)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     return dsl_add_file(h, t, size, op, r1, r2);
 }
 
@@ -3028,24 +3047,50 @@ WINAPI BOOL tt_SetupRemoveInstallSectionFromDiskSpaceListA(void *d, void *hi, vo
     return dsl_install_section_op(d, hi, hl, s, false, r1, r2);
 }
 
+static ustr dsl_lower_drive(const ustr &d)
+{
+    ustr out = d;
+    for (char16_t &c : out) if (c >= u'A' && c <= u'Z') c = (char16_t)(c - u'A' + u'a');
+    return out;
+}
+
 WINAPI BOOL tt_SetupQueryDrivesInDiskSpaceListW(void *h, WCHAR *buf, DWORD size, DWORD *req)
 {
     if (!probe_wbuf_out(buf, size, req)) return FALSE;
-    ustr msz;
+    std::vector<ustr> drives;
     {
         std::lock_guard<std::mutex> l(dsl_lock);
         DiskSpaceList *dsl = dsl_of_locked(h);
         if (!dsl) { set_error(ERR_INVALID_HANDLE); return FALSE; }
-        for (const auto &kv : dsl->drives) {
-            msz += kv.first;
-            msz.push_back(u'\0');
-        }
-        msz.push_back(u'\0');
+        drives.reserve(dsl->drives.size());
+        for (const auto &kv : dsl->drives) drives.push_back(dsl_lower_drive(kv.first));
     }
-    if (req) *req = (DWORD)msz.size();
-    if (!buf) { set_error(0); return TRUE; }
-    if (size < msz.size()) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; }
-    memcpy(buf, msz.data(), msz.size() * sizeof(WCHAR));
+    if (!buf) {
+        size_t total = 1;
+        for (const auto &d : drives) total += d.size() + 1;
+        if (req) *req = (DWORD)total;
+        set_error(0);
+        return TRUE;
+    }
+    if (size == 0) {
+        if (req) *req = 1;
+        set_error(ERR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    size_t pos = 0;
+    for (const auto &d : drives) {
+        size_t need = pos + d.size() + 2;
+        if (need > size) {
+            if (req) *req = (DWORD)need;
+            set_error(ERR_INSUFFICIENT_BUFFER);
+            return FALSE;
+        }
+        memcpy(buf + pos, d.data(), d.size() * sizeof(WCHAR));
+        pos += d.size();
+        buf[pos++] = 0;
+    }
+    buf[pos++] = 0;
+    if (req) *req = (DWORD)pos;
     set_error(0);
     return TRUE;
 }
@@ -3053,38 +3098,72 @@ WINAPI BOOL tt_SetupQueryDrivesInDiskSpaceListW(void *h, WCHAR *buf, DWORD size,
 WINAPI BOOL tt_SetupQueryDrivesInDiskSpaceListA(void *h, char *buf, DWORD size, DWORD *req)
 {
     if (!probe_abuf_out(buf, size, req)) return FALSE;
-    std::string msz;
+    std::vector<std::string> drives;
     {
         std::lock_guard<std::mutex> l(dsl_lock);
         DiskSpaceList *dsl = dsl_of_locked(h);
         if (!dsl) { set_error(ERR_INVALID_HANDLE); return FALSE; }
-        for (const auto &kv : dsl->drives) {
-            msz += u16_to_ansi(kv.first);
-            msz.push_back('\0');
-        }
-        msz.push_back('\0');
+        drives.reserve(dsl->drives.size());
+        for (const auto &kv : dsl->drives) drives.push_back(u16_to_ansi(dsl_lower_drive(kv.first)));
     }
-    if (req) *req = (DWORD)msz.size();
-    if (!buf) { set_error(0); return TRUE; }
-    if (size < msz.size()) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; }
-    memcpy(buf, msz.data(), msz.size());
+    if (!buf) {
+        size_t total = 1;
+        for (const auto &d : drives) total += d.size() + 1;
+        if (req) *req = (DWORD)total;
+        set_error(0);
+        return TRUE;
+    }
+    if (size == 0) {
+        if (req) *req = 1;
+        set_error(ERR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    size_t pos = 0;
+    for (const auto &d : drives) {
+        size_t need = pos + d.size() + 2;
+        if (need > size) {
+            if (req) *req = (DWORD)need;
+            set_error(ERR_INSUFFICIENT_BUFFER);
+            return FALSE;
+        }
+        memcpy(buf + pos, d.data(), d.size());
+        pos += d.size();
+        buf[pos++] = '\0';
+    }
+    buf[pos++] = '\0';
+    if (req) *req = (DWORD)pos;
     set_error(0);
     return TRUE;
 }
 
-BOOL dsl_query_space(void *h, const ustr &drive_spec, int64_t *space_req, void *r1, UINT r2)
+static ustr dsl_exact_drive_spec(const ustr &spec)
 {
-    if (r1 || r2 || !space_req || !tt_mem_writable(space_req, sizeof(*space_req))) {
-        set_error(ERR_INVALID_PARAMETER);
-        return FALSE;
+    if (spec.size() == 2 && spec[1] == u':' &&
+        ((spec[0] >= u'a' && spec[0] <= u'z') || (spec[0] >= u'A' && spec[0] <= u'Z'))) {
+        ustr d;
+        char16_t ch = spec[0];
+        if (ch >= u'a' && ch <= u'z') ch = (char16_t)(ch - u'a' + u'A');
+        d.push_back(ch);
+        d.push_back(u':');
+        return d;
     }
-    ustr drv = canonical_drive_root(drive_spec);
-    if (drv.empty()) { set_error(ERR_INVALID_DRIVE); return FALSE; }
+    return ustr();
+}
+
+BOOL dsl_query_space(void *h, const ustr *drive_spec, int64_t *space_req, void *r1, UINT r2)
+{
     std::lock_guard<std::mutex> l(dsl_lock);
     DiskSpaceList *dsl = dsl_of_locked(h);
     if (!dsl) { set_error(ERR_INVALID_HANDLE); return FALSE; }
+    if (r1 || r2 || !drive_spec) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+    ustr drv = dsl_exact_drive_spec(*drive_spec);
+    if (drv.empty()) { set_error(ERR_INVALID_DRIVE); return FALSE; }
     auto dit = dsl->drives.find(drv);
     if (dit == dsl->drives.end()) { set_error(ERR_INVALID_DRIVE); return FALSE; }
+    if (!space_req || !tt_mem_writable(space_req, sizeof(*space_req))) {
+        set_error(ERR_INVALID_PARAMETER);
+        return FALSE;
+    }
     int64_t total = dit->second.adjust;
     for (const auto &kv : dit->second.copies) {
         if (__builtin_add_overflow(total, kv.second, &total)) { set_error(ERR_INVALID_DATA); return FALSE; }
@@ -3100,15 +3179,16 @@ BOOL dsl_query_space(void *h, const ustr &drive_spec, int64_t *space_req, void *
 WINAPI BOOL tt_SetupQuerySpaceRequiredOnDriveW(void *h, const WCHAR *drv, int64_t *out, void *r1, UINT r2)
 {
     ustr d;
+    if (!drv) return dsl_query_space(h, nullptr, out, r1, r2);
     if (!probe_wstr_in(drv, d)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    return dsl_query_space(h, d, out, r1, r2);
+    return dsl_query_space(h, &d, out, r1, r2);
 }
 
 WINAPI BOOL tt_SetupQuerySpaceRequiredOnDriveA(void *h, const char *drv, int64_t *out, void *r1, UINT r2)
 {
     ustr d;
     if (!probe_astr_in(drv, d)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    return dsl_query_space(h, d, out, r1, r2);
+    return dsl_query_space(h, &d, out, r1, r2);
 }
 
 BOOL dsl_adjust(void *h, const ustr &drive_root, int64_t amount, void *r1, UINT r2)

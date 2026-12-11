@@ -1181,15 +1181,16 @@ LONG *dd_ref_ptr(DirectDraw *d, int ver)
 }
 ULONG dd_iface_addref(DirectDraw *d, int ver)
 {
-    __atomic_add_fetch(&d->refs, 1, __ATOMIC_ACQ_REL);
-    return (ULONG)__atomic_add_fetch(dd_ref_ptr(d, ver), 1, __ATOMIC_ACQ_REL);
+    LONG tr = __atomic_add_fetch(&d->refs, 1, __ATOMIC_ACQ_REL);
+    LONG ir = __atomic_add_fetch(dd_ref_ptr(d, ver), 1, __ATOMIC_ACQ_REL);
+    return (ULONG)(d->ex ? tr : ir);
 }
 ULONG dd_iface_release(DirectDraw *d, int ver)
 {
     LONG ir = __atomic_sub_fetch(dd_ref_ptr(d, ver), 1, __ATOMIC_ACQ_REL);
     LONG tr = __atomic_sub_fetch(&d->refs, 1, __ATOMIC_ACQ_REL);
     if (!tr) dd_last_release(d);
-    return (ULONG)(ir < 0 ? 0 : ir);
+    return (ULONG)(d->ex ? (tr < 0 ? 0 : tr) : (ir < 0 ? 0 : ir));
 }
 
 void surface_destroy(Surface *s, std::vector<Surface *> &out_children,

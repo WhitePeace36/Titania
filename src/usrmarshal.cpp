@@ -476,7 +476,11 @@ static ULONG safearray_size_d(ULONG *flags, ULONG start, SAFEARRAY **psa, int de
     size = add_len_checked(size, hdr, err);
     if (*err || !sa->pvData) return size;
     switch (t) {
-    case SF_BSTR: for (ULONG i = 0; i < cells && !*err; i++) size = bstr_size_e(flags, size, (BSTR *)sa->pvData + i, err); break;
+    case SF_BSTR:
+        size = add_len_checked(size, (uint64_t)cells * 4ull, err);
+        for (ULONG i = 0; i < cells && !*err; i++)
+            if (((BSTR *)sa->pvData)[i]) size = bstr_size_e(flags, size, (BSTR *)sa->pvData + i, err);
+        break;
     case SF_UNKNOWN: case SF_DISPATCH: case SF_HAVEIID: {
         GUID iid = t == SF_DISPATCH ? IID_IDispatch_ : IID_IUnknown;
         if (t == SF_HAVEIID) api<getiid_t>("oleaut32", "SafeArrayGetIID")(sa, &iid);
@@ -484,7 +488,10 @@ static ULONG safearray_size_d(ULONG *flags, ULONG start, SAFEARRAY **psa, int de
         for (ULONG i = 0; i < cells && !*err; i++) size = iface_size_e(flags, size, iid, ((tt::IUnknown **)sa->pvData)[i], err);
         break;
     }
-    case SF_VARIANT: for (ULONG i = 0; i < cells && !*err; i++) size = variant_size_d(flags, size, (VARIANT *)sa->pvData + i, depth + 1, err); break;
+    case SF_VARIANT:
+        size = add_len_checked(size, (uint64_t)cells * 4ull, err);
+        for (ULONG i = 0; i < cells && !*err; i++) size = variant_size_d(flags, size, (VARIANT *)sa->pvData + i, depth + 1, err);
+        break;
     case SF_I8: size = align_len_checked(size, 7, err); [[fallthrough]];
     default: {
         uint64_t b = (uint64_t)cells * sa->cbElements;
@@ -527,11 +534,18 @@ static void safearray_marshal_w(ULONG *flags, WireWrite &ww, SAFEARRAY **psa, co
     if (!sa->pvData) return;
     ww.depth++;
     switch (t) {
-    case SF_BSTR: for (ULONG i = 0; i < cells && !ww.failed; i++) bstr_marshal_w(ww, (BSTR *)sa->pvData + i); break;
+    case SF_BSTR:
+        for (ULONG i = 0; i < cells && !ww.failed; i++) ww.put<DWORD>(((BSTR *)sa->pvData)[i] ? (0x00020000u + (i & 0xFFFFu)) : 0u);
+        for (ULONG i = 0; i < cells && !ww.failed; i++)
+            if (((BSTR *)sa->pvData)[i]) bstr_marshal_w(ww, (BSTR *)sa->pvData + i);
+        break;
     case SF_UNKNOWN: case SF_DISPATCH: case SF_HAVEIID:
         for (ULONG i = 0; i < cells && !ww.failed; i++) iface_marshal_w(flags, ww, elem_iid ? *elem_iid : iid, ((tt::IUnknown **)sa->pvData)[i]);
         break;
-    case SF_VARIANT: for (ULONG i = 0; i < cells && !ww.failed; i++) variant_marshal_w(flags, ww, (VARIANT *)sa->pvData + i); break;
+    case SF_VARIANT:
+        for (ULONG i = 0; i < cells && !ww.failed; i++) ww.put<DWORD>(0x00020000u + (i & 0xFFFFu));
+        for (ULONG i = 0; i < cells && !ww.failed; i++) variant_marshal_w(flags, ww, (VARIANT *)sa->pvData + i);
+        break;
     case SF_I8: if (!ww.align(7)) break; [[fallthrough]];
     default: {
         uint64_t total = 0;
@@ -619,7 +633,7 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
                 if (p0 < w.p || p0 > w.end || (uint64_t)(w.end - p0) < need_bytes) { w.fail(RPC_X_BAD_STUB_DATA); return; }
             }
         } else if (w.end) {
-            uint64_t min_el = t == SF_VARIANT ? VARIANT_WIRE_HEADER : t == SF_BSTR ? 12u : 4u;
+            uint64_t min_el = 4u;
             uint64_t min_bytes = 0;
             if (__builtin_mul_overflow((uint64_t)cells, min_el, &min_bytes) || min_bytes > (uint64_t)(w.end - w.p)) {
                 w.fail(RPC_X_BAD_STUB_DATA);
@@ -669,11 +683,33 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
     if (!data_ptr) return;
     w.depth++;
     switch (t) {
-    case SF_BSTR: for (DWORD i = 0; i < cells && !w.failed; i++) bstr_unmarshal_w(w, (BSTR *)sa->pvData + i); break;
+    case SF_BSTR: {
+        uint64_t ref_bytes = (uint64_t)cells * 4ull;
+        if (ref_bytes > SIZE_MAX || !w.need((size_t)ref_bytes)) { if (!w.failed) w.fail(RPC_X_BAD_STUB_DATA); break; }
+        const unsigned char *ref_p = w.p;
+        w.p += (size_t)ref_bytes;
+        for (DWORD i = 0; i < cells && !w.failed; i++) {
+            DWORD r = 0;
+            memcpy(&r, ref_p + (size_t)i * 4, 4);
+            if (r) bstr_unmarshal_w(w, (BSTR *)sa->pvData + i);
+        }
+        break;
+    }
     case SF_UNKNOWN: case SF_DISPATCH: case SF_HAVEIID:
         for (DWORD i = 0; i < cells && !w.failed; i++) iface_unmarshal_w(flags, w, elem_iid ? *elem_iid : iid, (tt::IUnknown **)sa->pvData + i);
         break;
-    case SF_VARIANT: for (DWORD i = 0; i < cells && !w.failed; i++) variant_unmarshal_w(flags, w, (VARIANT *)sa->pvData + i); break;
+    case SF_VARIANT: {
+        uint64_t ref_bytes = (uint64_t)cells * 4ull;
+        if (ref_bytes > SIZE_MAX || !w.need((size_t)ref_bytes)) { if (!w.failed) w.fail(RPC_X_BAD_STUB_DATA); break; }
+        const unsigned char *ref_p = w.p;
+        w.p += (size_t)ref_bytes;
+        for (DWORD i = 0; i < cells && !w.failed; i++) {
+            DWORD r = 0;
+            memcpy(&r, ref_p + (size_t)i * 4, 4);
+            if (r) variant_unmarshal_w(flags, w, (VARIANT *)sa->pvData + i);
+        }
+        break;
+    }
     case SF_I8: if (!w.align(7)) break; [[fallthrough]];
     default: {
         uint64_t total = (uint64_t)cells * sa->cbElements;

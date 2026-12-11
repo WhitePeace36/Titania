@@ -403,7 +403,7 @@ void pager_recalc(HWND h, pager_state *ps)
         RECT r = {};
         pGcr(h, &r);
         int cw = std::max<int>(0, r.right - r.left), ch = std::max<int>(0, r.bottom - r.top);
-        pSwp(ps->child, nullptr, -ps->pos, 0, cw, ch, 0x0014 /* SWP_NOZORDER | SWP_NOACTIVATE */);
+        pSwp(ps->child, nullptr, -ps->pos, 0, cw, ch, 0x0004 /* SWP_NOZORDER */);
     }
 }
 } // namespace
@@ -455,6 +455,8 @@ static LRESULT WINAPI pager_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         }
         return pDwp ? pDwp(h, m, wp, lp) : 0;
     }
+    case 0x0047 /* WM_WINDOWPOSCHANGED */:
+        return 0;
     case 0x0055 /* WM_NOTIFYFORMAT */: {
         if (lp == 3 /* NF_QUERY */) return 2 /* NFR_UNICODE */;
         if (lp == 4 /* NF_REQUERY */) {
@@ -513,6 +515,307 @@ static LRESULT WINAPI pager_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 TT_IMAGE_PROCS("comctl32", wndproc_pager, (void *)pager_proc)
 static WNDPROC_ tt_pager_proc(void) { return pager_proc; }
 
+/* ---- ReBarWindow32 minimal implementation ---- */
+namespace {
+struct REBARBANDINFO_RAW_ {
+    UINT cbSize, fMask, fStyle;
+    COLORREF clrFore, clrBack;
+    void *lpText;
+    UINT cch;
+    int iImage;
+    HWND hwndChild;
+    UINT cxMinChild, cyMinChild, cx;
+    HANDLE hbmBack;
+    UINT wID, cyChild, cyMaxChild, cyIntegral, cxIdeal;
+    LPARAM lParam;
+    UINT cxHeader;
+    RECT rcChevronLocation;
+    UINT uChevronState;
+};
+static_assert(offsetof(REBARBANDINFO_RAW_, wID) + sizeof(UINT) == (sizeof(void *) == 8 ? 76u : 56u));
+static_assert(offsetof(REBARBANDINFO_RAW_, cxHeader) + sizeof(UINT) == (sizeof(void *) == 8 ? 108u : 80u));
+static_assert(sizeof(REBARBANDINFO_RAW_) == (sizeof(void *) == 8 ? 128u : 100u));
+
+struct COLORSCHEME_RB_ { DWORD dwSize; COLORREF clrBtnHighlight, clrBtnShadow; };
+
+struct rebar_band {
+    UINT fStyle = 0;
+    COLORREF clrFore = 0, clrBack = 0;
+    std::u16string text;
+    int iImage = -1;
+    HWND hwndChild = nullptr;
+    UINT cxMinChild = 0, cyMinChild = 0, cx = 0;
+    HANDLE hbmBack = nullptr;
+    UINT wID = 0, cyChild = 0, cyMaxChild = 0x7fffffffu, cyIntegral = 0, cxIdeal = 0;
+    LPARAM lParam = 0;
+    UINT cxHeader = 0;
+};
+
+struct rebar_state {
+    COLORREF clrText = 0xffffffffu /* CLR_NONE */;
+    COLORREF clrBk = 0xffffffffu /* CLR_NONE */;
+    COLORREF clrBtnHighlight = 0xff000000u /* CLR_DEFAULT */;
+    COLORREF clrBtnShadow = 0xff000000u /* CLR_DEFAULT */;
+    HANDLE font = nullptr;
+    std::vector<rebar_band> bands;
+};
+
+static constexpr UINT kRbBandV3Size = (UINT)(offsetof(REBARBANDINFO_RAW_, wID) + sizeof(UINT));
+static constexpr UINT kRbBandV6Size = (UINT)(offsetof(REBARBANDINFO_RAW_, cxHeader) + sizeof(UINT));
+static constexpr UINT kRbFixedHeaderStyle = 0x40000000u;
+
+static UINT rebar_measure_text(HWND h, rebar_state *rs, const std::u16string &s)
+{
+    if (s.empty()) return 0;
+    typedef HANDLE (WINAPI *gdc_t)(HWND);
+    typedef int (WINAPI *rdc_t)(HWND, HANDLE);
+    typedef HANDLE (WINAPI *so_t)(HANDLE, HANDLE);
+    typedef HANDLE (WINAPI *gso_t)(int);
+    struct SIZE_RB_ { LONG cx, cy; };
+    typedef BOOL (WINAPI *gtep_t)(HANDLE, const WCHAR *, int, SIZE_RB_ *);
+    auto pGdc = u32<gdc_t>("GetDC");
+    auto pRdc = u32<rdc_t>("ReleaseDC");
+    auto pSo = (so_t)tt_builtin_lookup("gdi32", "SelectObject");
+    auto pGso = (gso_t)tt_builtin_lookup("gdi32", "GetStockObject");
+    auto pGtep = (gtep_t)tt_builtin_lookup("gdi32", "GetTextExtentPoint32W");
+    if (!pGdc || !pRdc || !pGtep) return (UINT)(s.size() * 8);
+    HANDLE dc = pGdc(h);
+    if (!dc) return (UINT)(s.size() * 8);
+    HANDLE f = rs->font ? rs->font : (pGso ? pGso(13 /* SYSTEM_FONT */) : nullptr);
+    HANDLE old = (f && pSo) ? pSo(dc, f) : nullptr;
+    SIZE_RB_ sz = {};
+    pGtep(dc, (const WCHAR *)s.c_str(), (int)s.size(), &sz);
+    if (old && pSo) pSo(dc, old);
+    pRdc(h, dc);
+    return sz.cx > 0 ? (UINT)sz.cx : 0;
+}
+
+static UINT rebar_calc_header(HWND h, rebar_state *rs, const rebar_band &b)
+{
+    if (b.fStyle & kRbFixedHeaderStyle) return b.cxHeader;
+    bool gripper = (rs->bands.size() > 1 || (b.fStyle & 0x0080u /* RBBS_GRIPPERALWAYS */)) &&
+                   !(b.fStyle & 0x0100u /* RBBS_NOGRIPPER */);
+    if (b.text.empty()) return gripper ? 9u : 0u;
+    return (gripper ? 8u : 3u) + rebar_measure_text(h, rs, b.text);
+}
+
+static void rebar_apply_band(rebar_band &b, const REBARBANDINFO_RAW_ *bi, bool unicode)
+{
+    UINT mask = bi->fMask;
+    bool was_var = (b.fStyle & 0x0040u /* RBBS_VARIABLEHEIGHT */) != 0;
+    if (mask & 0x0001u /* RBBIM_STYLE */) b.fStyle = bi->fStyle;
+    if (mask & 0x0002u /* RBBIM_COLORS */) { b.clrFore = bi->clrFore; b.clrBack = bi->clrBack; }
+    if (mask & 0x0004u /* RBBIM_TEXT */) {
+        b.text.clear();
+        if (bi->lpText) {
+            if (unicode) {
+                const WCHAR *ws = (const WCHAR *)bi->lpText;
+                size_t n = 0;
+                while (n < 4096 && tt_mem_readable(ws + n, sizeof(WCHAR)) && ws[n]) n++;
+                b.text.assign((const char16_t *)ws, n);
+            } else {
+                const char *as = (const char *)bi->lpText;
+                size_t n = 0;
+                while (n < 4096 && tt_mem_readable(as + n, 1) && as[n]) n++;
+                auto wv = pager_a2w(std::string(as, n).c_str());
+                size_t wn = wv.size();
+                while (wn > 0 && wv[wn - 1] == 0) wn--;
+                b.text.assign((const char16_t *)wv.data(), wn);
+            }
+        }
+    }
+    if (mask & 0x0008u /* RBBIM_IMAGE */) b.iImage = bi->iImage;
+    if (mask & 0x0010u /* RBBIM_CHILD */) b.hwndChild = bi->hwndChild;
+    if (mask & 0x0020u /* RBBIM_CHILDSIZE */) {
+        b.cxMinChild = bi->cxMinChild;
+        b.cyMinChild = bi->cyMinChild;
+        if (bi->cbSize >= kRbBandV6Size && (b.fStyle & 0x0040u)) {
+            b.cyChild = bi->cyChild;
+            b.cyMaxChild = bi->cyMaxChild;
+            b.cyIntegral = bi->cyIntegral;
+        }
+    }
+    if (!was_var && (b.fStyle & 0x0040u) && !(mask & 0x0020u)) {
+        b.cyChild = b.cyMinChild;
+        b.cyMaxChild = 0x7fffffffu;
+        b.cyIntegral = 0;
+    }
+    if (mask & 0x0040u /* RBBIM_SIZE */) b.cx = bi->cx;
+    if (mask & 0x0080u /* RBBIM_BACKGROUND */) b.hbmBack = bi->hbmBack;
+    if (mask & 0x0100u /* RBBIM_ID */) b.wID = bi->wID;
+    if (bi->cbSize >= kRbBandV6Size) {
+        if (mask & 0x0200u /* RBBIM_IDEALSIZE */) b.cxIdeal = bi->cxIdeal;
+        if (mask & 0x0400u /* RBBIM_LPARAM */) b.lParam = bi->lParam;
+        if (mask & 0x0800u /* RBBIM_HEADERSIZE */) {
+            b.cxHeader = bi->cxHeader;
+            b.fStyle |= kRbFixedHeaderStyle;
+        }
+    }
+}
+} // namespace
+
+static LRESULT WINAPI rebar_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
+    typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
+    typedef HWND (WINAPI *gp_t)(HWND);
+    typedef LONG_PTR (WINAPI *gwlp_t)(HWND, int);
+    typedef LONG_PTR (WINAPI *swlp_t)(HWND, int, LONG_PTR);
+    typedef DWORD (WINAPI *gsc_t)(int);
+    typedef BOOL (WINAPI *sw_t)(HWND, int);
+    static void *s_dwp, *s_sm, *s_gp, *s_gwlp, *s_swlp, *s_gsc, *s_sw;
+    auto pDwp = (dwp_t)tt_cached_builtin(&s_dwp, "user32", "DefWindowProcW");
+    auto pSm = (sm_t)tt_cached_builtin(&s_sm, "user32", "SendMessageW");
+    auto pGp = (gp_t)tt_cached_builtin(&s_gp, "user32", "GetParent");
+    auto pGwlp = (gwlp_t)tt_cached_builtin(&s_gwlp, "user32", "GetWindowLongPtrW");
+    auto pSwlp = (swlp_t)tt_cached_builtin(&s_swlp, "user32", "SetWindowLongPtrW");
+    auto pGsc = (gsc_t)tt_cached_builtin(&s_gsc, "user32", "GetSysColor");
+    auto pSw = (sw_t)tt_cached_builtin(&s_sw, "user32", "ShowWindow");
+
+    rebar_state *rs = pGwlp ? (rebar_state *)(uintptr_t)pGwlp(h, 0) : nullptr;
+    switch (m) {
+    case 0x0081 /* WM_NCCREATE */: {
+        rs = new (std::nothrow) rebar_state();
+        if (!rs) return FALSE;
+        if (pSwlp) pSwlp(h, 0, (LONG_PTR)(uintptr_t)rs);
+        return pDwp ? pDwp(h, m, wp, lp) : TRUE;
+    }
+    case 0x0082 /* WM_NCDESTROY */:
+        if (pSwlp) pSwlp(h, 0, 0);
+        delete rs;
+        return pDwp ? pDwp(h, m, wp, lp) : 0;
+    case 0x0030 /* WM_SETFONT */:
+        if (rs) rs->font = (HANDLE)wp;
+        return 0;
+    case 0x0031 /* WM_GETFONT */:
+        return rs ? (LRESULT)rs->font : 0;
+    case 0x002C /* WM_MEASUREITEM */: {
+        HWND par = pGp ? pGp(h) : nullptr;
+        return (par && pSm) ? pSm(par, m, wp, lp) : 0;
+    }
+    case 0x0401 /* RB_INSERTBANDA */:
+    case 0x040A /* RB_INSERTBANDW */: {
+        auto *bi = (const REBARBANDINFO_RAW_ *)lp;
+        if (!rs || !bi || !tt_mem_readable(bi, sizeof(UINT)) || bi->cbSize < kRbBandV3Size ||
+            bi->cbSize > sizeof(REBARBANDINFO_RAW_) || !tt_mem_readable(bi, bi->cbSize))
+            return FALSE;
+        rebar_band b;
+        b.clrFore = 0;
+        b.clrBack = pGsc ? pGsc(15 /* COLOR_3DFACE */) : 0x00f0f0f0u;
+        rebar_apply_band(b, bi, m == 0x040A);
+        size_t idx = ((int)wp < 0 || (size_t)wp >= rs->bands.size()) ? rs->bands.size() : (size_t)wp;
+        rs->bands.insert(rs->bands.begin() + (ptrdiff_t)idx, std::move(b));
+        return TRUE;
+    }
+    case 0x0402 /* RB_DELETEBAND */:
+        if (!rs || (size_t)wp >= rs->bands.size()) return FALSE;
+        rs->bands.erase(rs->bands.begin() + (ptrdiff_t)wp);
+        return TRUE;
+    case 0x0406 /* RB_SETBANDINFOA */:
+    case 0x040B /* RB_SETBANDINFOW */: {
+        auto *bi = (const REBARBANDINFO_RAW_ *)lp;
+        if (!rs || (size_t)wp >= rs->bands.size() || !bi || !tt_mem_readable(bi, sizeof(UINT)) ||
+            bi->cbSize < kRbBandV3Size || bi->cbSize > sizeof(REBARBANDINFO_RAW_) || !tt_mem_readable(bi, bi->cbSize))
+            return FALSE;
+        rebar_apply_band(rs->bands[(size_t)wp], bi, m == 0x040B);
+        return TRUE;
+    }
+    case 0x041C /* RB_GETBANDINFOW */:
+    case 0x041D /* RB_GETBANDINFOA */: {
+        auto *bi = (REBARBANDINFO_RAW_ *)lp;
+        if (!rs || (size_t)wp >= rs->bands.size() || !bi || !tt_mem_readable(bi, sizeof(UINT)) ||
+            bi->cbSize < kRbBandV3Size || bi->cbSize > sizeof(REBARBANDINFO_RAW_) || !tt_mem_writable(bi, bi->cbSize))
+            return FALSE;
+        const rebar_band &b = rs->bands[(size_t)wp];
+        UINT mask = bi->fMask;
+        if (mask & 0x0001u) bi->fStyle = b.fStyle;
+        if (mask & 0x0002u) { bi->clrFore = b.clrFore; bi->clrBack = b.clrBack; }
+        if ((mask & 0x0004u) && bi->lpText && bi->cch > 0 && bi->cch <= 0x1000000u) {
+            if (m == 0x041C) {
+                WCHAR *dst = (WCHAR *)bi->lpText;
+                if (tt_mem_writable(dst, bi->cch * sizeof(WCHAR))) {
+                    size_t n = std::min<size_t>(b.text.size(), bi->cch - 1);
+                    if (n) memcpy(dst, b.text.data(), n * sizeof(WCHAR));
+                    dst[n] = 0;
+                }
+            } else {
+                char *dst = (char *)bi->lpText;
+                if (tt_mem_writable(dst, bi->cch)) {
+                    std::string s = pager_w2a((const WCHAR *)b.text.c_str());
+                    size_t n = std::min<size_t>(s.size(), bi->cch - 1);
+                    if (n) memcpy(dst, s.data(), n);
+                    dst[n] = '\0';
+                }
+            }
+        }
+        if (mask & 0x0008u) bi->iImage = b.iImage;
+        if (mask & 0x0010u) bi->hwndChild = b.hwndChild;
+        if (mask & 0x0020u) {
+            bi->cxMinChild = b.cxMinChild;
+            bi->cyMinChild = b.cyMinChild;
+            if (bi->cbSize >= kRbBandV6Size && (b.fStyle & 0x0040u)) {
+                bi->cyChild = b.cyChild;
+                bi->cyMaxChild = b.cyMaxChild;
+                bi->cyIntegral = b.cyIntegral;
+            }
+        }
+        if (mask & 0x0040u) bi->cx = b.cx;
+        if (mask & 0x0080u) bi->hbmBack = b.hbmBack;
+        if (mask & 0x0100u) bi->wID = b.wID;
+        if (bi->cbSize >= kRbBandV6Size) {
+            if (mask & 0x0200u) bi->cxIdeal = b.cxIdeal;
+            if (mask & 0x0400u) bi->lParam = b.lParam;
+            if (mask & 0x0800u) bi->cxHeader = rebar_calc_header(h, rs, b);
+        }
+        return TRUE;
+    }
+    case 0x040C /* RB_GETBANDCOUNT */:
+        return rs ? (LRESULT)rs->bands.size() : 0;
+    case 0x0413 /* RB_SETBKCOLOR */: {
+        if (!rs) return (LRESULT)0xffffffffu;
+        COLORREF prev = rs->clrBk;
+        rs->clrBk = (COLORREF)lp;
+        return (LRESULT)prev;
+    }
+    case 0x0414 /* RB_GETBKCOLOR */:
+        return rs ? (LRESULT)rs->clrBk : (LRESULT)0xffffffffu;
+    case 0x0415 /* RB_SETTEXTCOLOR */: {
+        if (!rs) return (LRESULT)0xffffffffu;
+        COLORREF prev = rs->clrText;
+        rs->clrText = (COLORREF)lp;
+        return (LRESULT)prev;
+    }
+    case 0x0416 /* RB_GETTEXTCOLOR */:
+        return rs ? (LRESULT)rs->clrText : (LRESULT)0xffffffffu;
+    case 0x2002 /* CCM_SETCOLORSCHEME */: {
+        auto *cs = (const COLORSCHEME_RB_ *)lp;
+        if (!rs || !cs || !tt_mem_readable(cs, sizeof(*cs)) || cs->dwSize != sizeof(*cs)) return 0;
+        rs->clrBtnHighlight = cs->clrBtnHighlight;
+        rs->clrBtnShadow = cs->clrBtnShadow;
+        return 0;
+    }
+    case 0x2003 /* CCM_GETCOLORSCHEME */: {
+        auto *cs = (COLORSCHEME_RB_ *)lp;
+        if (!rs || !cs || !tt_mem_writable(cs, sizeof(*cs)) || cs->dwSize != sizeof(*cs)) return FALSE;
+        cs->clrBtnHighlight = rs->clrBtnHighlight;
+        cs->clrBtnShadow = rs->clrBtnShadow;
+        return TRUE;
+    }
+    case 0x0423 /* RB_SHOWBAND */: {
+        if (!rs || (size_t)wp >= rs->bands.size()) return FALSE;
+        auto &b = rs->bands[(size_t)wp];
+        if (lp) b.fStyle &= ~0x0008u /* RBBS_HIDDEN */;
+        else b.fStyle |= 0x0008u;
+        if (b.hwndChild && pSw) pSw(b.hwndChild, lp ? 5 /* SW_SHOW */ : 0 /* SW_HIDE */);
+        return TRUE;
+    }
+    default: break;
+    }
+    return pDwp ? pDwp(h, m, wp, lp) : 0;
+}
+TT_IMAGE_PROCS("comctl32", wndproc_rebar, (void *)rebar_proc)
+static WNDPROC_ tt_rebar_proc(void) { return rebar_proc; }
+
 static void register_classes(void)
 {
     typedef LRESULT (WINAPI *dwp_t)(HWND, UINT, WPARAM, LPARAM);
@@ -530,6 +833,7 @@ static void register_classes(void)
         { "msctls_updown32", tt_updown_proc }, { "msctls_hotkey32", tt_hotkey_proc }, { "tooltips_class32", tt_tooltip_proc },
         { "ToolbarWindow32", tt_toolbar_proc }, { "SysTabControl32", tt_tab_proc }, { "SysLink", tt_syslink_proc },
         { "SysMonthCal32", tt_monthcal_proc }, { "SysAnimate32", tt_animate_proc }, { "SysPager", tt_pager_proc },
+        { "ReBarWindow32", tt_rebar_proc },
     };
     for (const char *n : class_names) {
         WCHAR *w = tt_u2w(n, -1);
