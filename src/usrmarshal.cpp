@@ -653,30 +653,19 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
     constexpr USHORT TYPE_FLAGS = FADF_BSTR | FADF_UNKNOWN | FADF_DISPATCH | FADF_VARIANT | FADF_HAVEIID | FADF_HAVEVARTYPE | FADF_RECORD;
     SAFEARRAY *sa = nullptr;
     bool reused = false;
-    if (*psa && ((*psa)->fFeatures & FADF_STATIC) && (*psa)->cDims == dims && (*psa)->pvData && (*psa)->cLocks == 0) {
+    if (*psa && ((*psa)->fFeatures & FADF_STATIC) && !((*psa)->fFeatures & FADF_RECORD) &&
+        (*psa)->cDims == dims && (*psa)->pvData && (*psa)->cLocks == 0) {
         ULONG old_cells = 0;
         uint64_t old_bytes = 0;
-        bool prefix_ok = !(t == SF_HAVEIID && !((*psa)->fFeatures & FADF_HAVEIID)) &&
-                         !(vt && !((*psa)->fFeatures & FADF_HAVEVARTYPE) &&
-                           t != SF_HAVEIID && t != SF_BSTR && t != SF_UNKNOWN && t != SF_DISPATCH && t != SF_VARIANT);
+        bool prefix_ok = t == SF_HAVEIID ? ((*psa)->fFeatures & FADF_HAVEIID) != 0
+                                         : (!vt || ((*psa)->fFeatures & FADF_HAVEVARTYPE) != 0);
         if (prefix_ok && cell_count_checked(*psa, &old_cells) &&
             !__builtin_mul_overflow((uint64_t)old_cells, (uint64_t)(*psa)->cbElements, &old_bytes) &&
             old_bytes >= mem_bytes) {
+            HRESULT dhr = api<sa_t>("oleaut32", "SafeArrayDestroyData")(*psa);
+            if (dhr < 0) { w.fail((DWORD)dhr); return; }
             sa = *psa;
             reused = true;
-            if (sa->fFeatures & FADF_BSTR) {
-                for (ULONG i = 0; i < old_cells; i++) { tt_SysFreeString(((BSTR *)sa->pvData)[i]); ((BSTR *)sa->pvData)[i] = nullptr; }
-            } else if (sa->fFeatures & (FADF_UNKNOWN | FADF_DISPATCH)) {
-                for (ULONG i = 0; i < old_cells; i++) {
-                    tt::IUnknown *u = ((tt::IUnknown **)sa->pvData)[i];
-                    if (u) u->Release();
-                    ((tt::IUnknown **)sa->pvData)[i] = nullptr;
-                }
-            } else if (sa->fFeatures & FADF_VARIANT) {
-                auto vclr = api<HRESULT (WINAPI *)(VARIANT *)>("oleaut32", "VariantClear");
-                for (ULONG i = 0; i < old_cells; i++) vclr((VARIANT *)sa->pvData + i);
-            }
-            if (mem_bytes) memset(sa->pvData, 0, (size_t)mem_bytes);
             memcpy(sa->rgsabound, bounds, sizeof(SAFEARRAYBOUND) * dims);
             sa->cbElements = elem_mem_size(wire_elem, t);
             USHORT new_type = 0;
@@ -686,7 +675,7 @@ static void safearray_unmarshal_w(ULONG *flags, Wire &w, SAFEARRAY **psa, const 
             else if (t == SF_VARIANT) new_type = FADF_VARIANT | (sa->fFeatures & FADF_HAVEVARTYPE);
             else if (t == SF_HAVEIID) new_type = FADF_HAVEIID | (features & (FADF_UNKNOWN | FADF_DISPATCH));
             else if (vt) new_type = (sa->fFeatures & FADF_HAVEVARTYPE);
-            sa->fFeatures = (USHORT)((sa->fFeatures & (NO_COPY | 0x2000)) | new_type | (features & ~(NO_COPY | TYPE_FLAGS)));
+            sa->fFeatures = (USHORT)((sa->fFeatures & (NO_COPY & ~TYPE_FLAGS)) | new_type | (features & ~(NO_COPY | TYPE_FLAGS)));
             if ((sa->fFeatures & FADF_HAVEVARTYPE) && vt) ((DWORD *)sa)[-1] = vt;
             if (t == SF_HAVEIID) api<setiid_t>("oleaut32", "SafeArraySetIID")(sa, iid);
         }

@@ -777,6 +777,16 @@ static inline int take_peek_err(tt_sock *s)
 }
 static void reenable_locked(tt_sock *s, LONG bits, bool consumed, bool call_update);
 
+static int send_epipe_errno(tt_sock *s, int fd, int e)
+{
+    if (e != EPIPE) return e;
+    if (__atomic_load_n(&s->wr_shut, __ATOMIC_RELAXED)) return ESHUTDOWN;
+    if (s->type == SOCK_STREAM && __atomic_load_n(&s->state, __ATOMIC_RELAXED) != ST_CONNECTED) {
+        sockaddr_storage ss; socklen_t sl = sizeof ss;
+        if (getpeername(fd, (sockaddr *)&ss, &sl)) return ENOTCONN;
+    }
+    return EPIPE;
+}
 /* one attempt: 0 not ready, 1 finished (*st set), 2 moved to another socket's queue */
 static int attempt(tt_sock *s, sock_op *op, DWORD *st)
 {
@@ -870,7 +880,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
             ssize_t r;
             do r = sendmsg(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (op->flags & MSG_OOB)); while (r < 0 && (errno == EINTR || udp_icmp_send(s, fd, errno)));
             if (r < 0 && errno == EAGAIN) { reenable_locked(s, WS_FD_WRITE, true, false); return 0; }
-            if (r < 0) { *st = errno_status(errno == EPIPE && __atomic_load_n(&s->wr_shut, __ATOMIC_RELAXED) ? ESHUTDOWN : errno); return 1; }
+            if (r < 0) { *st = errno_status(send_epipe_errno(s, fd, errno)); return 1; }
             op->done += (size_t)r;
             if (op->done >= op->total || s->type != SOCK_STREAM) { *st = 0; return 1; }   /* stream sends complete when all is sent */
         }
@@ -1139,7 +1149,7 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             return 0;
         }
         if (errno != EAGAIN) {
-            DWORD st = errno_status(errno == EPIPE && __atomic_load_n(&s->wr_shut, __ATOMIC_RELAXED) ? ESHUTDOWN : errno);
+            DWORD st = errno_status(send_epipe_errno(s, fd, errno));
             ov->InternalHigh = 0;
             __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
             tt_ov_wake_if_needed(ov);
@@ -1182,7 +1192,7 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
             do r = sendmsg(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (flags & MSG_OOB)); while (r < 0 && (errno == EINTR || udp_icmp_send(s, fd, errno)));
             if (r < 0 && errno == EAGAIN) break;
             if (r < 0) {
-                DWORD st = errno_status(errno == EPIPE && __atomic_load_n(&s->wr_shut, __ATOMIC_RELAXED) ? ESHUTDOWN : errno);
+                DWORD st = errno_status(send_epipe_errno(s, fd, errno));
                 pthread_mutex_unlock(&s->m);
                 __atomic_store_n(&ov->Internal, (ULONG_PTR)st, __ATOMIC_SEQ_CST);
                 tt_ov_wake_if_needed(ov);
@@ -2137,13 +2147,7 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
             continue;
         }
         if (sent) break;
-        if (errno == EPIPE) {
-            if (__atomic_load_n(&r.s->wr_shut, __ATOMIC_RELAXED)) errno = ESHUTDOWN;
-            else if (r.s->type == SOCK_STREAM && r.s->state != ST_CONNECTED) {
-                sockaddr_storage ss; socklen_t sl = sizeof ss;
-                if (getpeername(r.fd, (sockaddr *)&ss, &sl)) errno = ENOTCONN;
-            }
-        }
+        errno = send_epipe_errno(r.s, r.fd, errno);
         return -1;
     }
     return (ssize_t)sent;
