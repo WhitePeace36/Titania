@@ -913,6 +913,7 @@ public:
                 if (output_ == tn) output_ = nullptr;
                 nodes_[i]->Release();
                 nodes_.erase(nodes_.begin() + (long)i);
+                if (nodes_.empty()) single_ = false;
                 tn->Release();
                 return S_OK;
             }
@@ -1084,25 +1085,32 @@ public:
                 }
             }
         }
+        if (props.data && !tt_mem_readable(props.data, props.byteWidth)) return E_INVALIDARG;
         std::vector<BYTE> buf(props.byteWidth, 0);
-        if (props.data) {
-            if (!tt_mem_readable(props.data, props.byteWidth)) return E_INVALIDARG;
-            memcpy(buf.data(), props.data, props.byteWidth);
-        }
+        if (props.data) memcpy(buf.data(), props.data, props.byteWidth);
         auto *vb = new (std::nothrow) VertexBufferImpl(std::move(buf));
         if (!vb) return E_OUTOFMEMORY;
         if (has_id) {
-            FLock l(dev_->factory);
-            for (auto &kv : vbufs_) {
-                if (kv.first == id) {
-                    vb->Release();
-                    kv.second->AddRef();
-                    *out = kv.second;
-                    return S_OK;
+            VertexBufferImpl *existing = nullptr;
+            {
+                FLock l(dev_->factory);
+                for (auto &kv : vbufs_) {
+                    if (kv.first == id) {
+                        existing = kv.second;
+                        existing->AddRef();
+                        break;
+                    }
+                }
+                if (!existing) {
+                    vb->AddRef();
+                    vbufs_.push_back({ id, vb });
                 }
             }
-            vb->AddRef();
-            vbufs_.push_back({ id, vb });
+            if (existing) {
+                vb->Release();
+                *out = existing;
+                return S_OK;
+            }
         }
         *out = vb;
         return S_OK;

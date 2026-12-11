@@ -911,12 +911,13 @@ public:
         int32_t bh_signed = (int32_t)rd32(22);
         uint16_t bpp = rd16(28);
         uint32_t clr_used = rd32(46);
-        if (hdr_sz < 40 || bw <= 0 || bh_signed == 0 || bw > 16384 || abs(bh_signed) > 16384 || (bpp != 8 && bpp != 24)) {
+        uint64_t ah = bh_signed < 0 ? (uint64_t)(-(int64_t)bh_signed) : (uint64_t)bh_signed;
+        if (hdr_sz < 40 || bw <= 0 || ah == 0 || bw > 16384 || ah > 16384 || (bpp != 8 && bpp != 24)) {
             if (rm_i1) rm_i1->Release();
             return D3DRMERR_BADFILE_;
         }
         uint32_t w = (uint32_t)bw;
-        uint32_t h = (uint32_t)(bh_signed < 0 ? -bh_signed : bh_signed);
+        uint32_t h = (uint32_t)ah;
         bool src_top_down = bh_signed < 0;
         uint32_t row_bytes = w * (bpp / 8u);
         uint32_t padded_stride = (row_bytes + 3u) & ~3u;
@@ -940,7 +941,7 @@ public:
         std::vector<BYTE> pixels;
         std::vector<D3DRMPALETTEENTRY_> pal;
         if (bpp == 8) {
-            uint32_t pal_off = 14u + hdr_sz;
+            uint64_t pal_off = 14ull + (uint64_t)hdr_sz;
             uint32_t ncolors = clr_used ? clr_used : 256u;
             if (ncolors > 256u) ncolors = 256u;
             if (pal_off > raw.size() || (uint64_t)ncolors * 4u > raw.size() - pal_off) {
@@ -949,7 +950,7 @@ public:
             }
             pal.resize(ncolors);
             for (uint32_t k = 0; k < ncolors; k++) {
-                const BYTE *q = raw.data() + pal_off + k * 4u;
+                const BYTE *q = raw.data() + (size_t)pal_off + k * 4u;
                 pal[k] = { q[2], q[1], q[0], 1 /* D3DRMPALETTE_READONLY */ };
             }
             uint32_t dst_stride = w;
@@ -1055,7 +1056,24 @@ public:
         *out = nullptr;
         auto *c = new (std::nothrow) D3DRMTexture();
         if (!c) return E_OUTOFMEMORY;
-        { tt::ScopedLock l(st_.mu); c->image_ = image_; c->colors_ = colors_; c->shades_ = shades_; c->decal_w_ = decal_w_; c->decal_h_ = decal_h_; }
+        {
+            tt::ScopedLock l(st_.mu);
+            if (image_ == &owned_img_) {
+                c->owned_pixels_ = owned_pixels_;
+                c->owned_pal_ = owned_pal_;
+                c->owned_img_ = owned_img_;
+                c->owned_img_.buffer1 = c->owned_pixels_.empty() ? nullptr : c->owned_pixels_.data();
+                c->owned_img_.palette = c->owned_pal_.empty() ? nullptr : c->owned_pal_.data();
+                c->image_ = &c->owned_img_;
+            } else {
+                c->image_ = image_;
+            }
+            c->inited_ = inited_;
+            c->colors_ = colors_;
+            c->shades_ = shades_;
+            c->decal_w_ = decal_w_;
+            c->decal_h_ = decal_h_;
+        }
         HRESULT hr = c->qi(iid, out);
         c->release();
         return hr;
@@ -4621,7 +4639,25 @@ public:
     HRESULT WINAPI AddLight(tt::IUnknown *) override { return S_OK; }
     HRESULT WINAPI DeleteLight(tt::IUnknown *) override { return S_OK; }
     HRESULT WINAPI NextLight(tt::IUnknown *, tt::IUnknown **out, DWORD) override { if (out && probe_out_ptr((void **)out)) *out = nullptr; return E_NOTIMPL; }
-    HRESULT WINAPI GetViewport2(D3DVIEWPORT_ *vp) override { return GetViewport(vp); }
+    HRESULT WINAPI GetViewport2(D3DVIEWPORT_ *vp) override
+    {
+        if (!vp || !tt_mem_writable(vp, sizeof *vp) || vp->dwSize < sizeof *vp) return E_INVALIDARG;
+        tt::ScopedLock l(mu_);
+        DWORD sz = vp->dwSize;
+        memset(vp, 0, sizeof *vp);
+        vp->dwSize = sz;
+        vp->dwX = x_;
+        vp->dwY = y_;
+        vp->dwWidth = w_;
+        vp->dwHeight = h_;
+        vp->dvScaleX = -1.0f; /* dvClipX */
+        vp->dvScaleY = 1.0f;  /* dvClipY */
+        vp->dvMaxX = 2.0f;    /* dvClipWidth */
+        vp->dvMaxY = 2.0f;    /* dvClipHeight */
+        vp->dvMinZ = 0.0f;
+        vp->dvMaxZ = 1.0f;
+        return S_OK;
+    }
     HRESULT WINAPI SetViewport2(D3DVIEWPORT_ *vp) override { return SetViewport(vp); }
 };
 
@@ -5391,6 +5427,17 @@ public:
         t->creator_ = this;
         textures_.push_back(t);
     }
+    bool try_addref_i1()
+    {
+        LONG cur = total_ref_.load(std::memory_order_acquire);
+        while (cur > 0) {
+            if (total_ref_.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                ref1_.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+        }
+        return false;
+    }
     ULONG addref_if(std::atomic<LONG> &r)
     {
         total_ref_.fetch_add(1, std::memory_order_relaxed);
@@ -5999,8 +6046,7 @@ void D3DRMTexture::detach_creator_locked()
 tt::IUnknown *D3DRMTexture::grab_creator_i1()
 {
     tt::ScopedLock l(g_d3drm_lock);
-    if (!creator_) return nullptr;
-    creator_->i1.AddRef();
+    if (!creator_ || !creator_->try_addref_i1()) return nullptr;
     return &creator_->i1;
 }
 
