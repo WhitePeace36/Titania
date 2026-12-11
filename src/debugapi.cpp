@@ -192,7 +192,7 @@ uint64_t port_stall_until;   /* test hook (TitaniaDebugTest 3): the port thread 
 
 /* the event lock: 0 free, 1 held, 2 held with waiters (a futex mutex that the port thread releases for the event's
  * thread) */
-uint32_t ev_lock_word, ev_serial;
+uint32_t ev_lock_word, ev_serial, ev_exc_waiting;
 void ev_lock(void)
 {
     uint32_t c = 0;
@@ -461,7 +461,21 @@ uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1)
      * reported after it, as on Windows. Bug: they went out first, then again) */
     if (!__atomic_load_n(&start_sent, __ATOMIC_ACQUIRE) && m->code != 3) return none;
     for (;;) {
+        if (m->code == 4 /* EXIT_THREAD_DEBUG_EVENT */) {
+            for (int tries = 0; tries < 5; tries++) {
+                uint32_t w = __atomic_load_n(&ev_exc_waiting, __ATOMIC_ACQUIRE);
+                if (!w) break;
+                struct timespec ts = { 0, 10 * 1000000 };
+                tt_futex_wait(&ev_exc_waiting, w, &ts);
+            }
+        }
+        bool counted_exc = (m->code == 1 /* EXCEPTION_DEBUG_EVENT */);
+        if (counted_exc) __atomic_add_fetch(&ev_exc_waiting, 1, __ATOMIC_ACQ_REL);
         ev_lock();
+        if (counted_exc) {
+            if (__atomic_sub_fetch(&ev_exc_waiting, 1, __ATOMIC_ACQ_REL) == 0)
+                tt_futex_wake(&ev_exc_waiting, INT32_MAX);
+        }
         int fd = __atomic_load_n(&port_fd, __ATOMIC_ACQUIRE);
         if (fd < 0) { ev_unlock(); return none; }
         ev_wait w = {}; w.exc = m->code == 1;

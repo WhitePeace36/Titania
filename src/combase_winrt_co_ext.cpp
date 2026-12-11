@@ -40,6 +40,8 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 #include <new>
+extern "C" void tt_com_safe_release(void *);
+extern "C" void tt_com_safe_disconnect_object(void *);
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -1921,10 +1923,9 @@ static WINAPI HRESULT tt_CoDisconnectContext(DWORD dwTimeout)
         tt::ScopedLock l(g_state_lock);
         to_disconnect.swap(g_context_objects);
     }
-    auto disc_fn = cb_api<HRESULT (WINAPI *)(tt::IUnknown *, DWORD)>("ole32", "CoDisconnectObject");
     for (tt::IUnknown *o : to_disconnect) {
-        if (disc_fn) disc_fn(o, 0);
-        o->Release();
+        tt_com_safe_disconnect_object(o);
+        tt_com_safe_release(o);
     }
     return S_OK;
 }
@@ -2483,7 +2484,7 @@ static WINAPI void tt_CleanupOleStateInAllTls(void)
         g_service_domains.clear();
     }
     for (CapturedErrorBlock *b : err_blks) tt_heap_free(b);
-    for (tt::IUnknown *u : release_list) if (u) u->Release();
+    for (tt::IUnknown *u : release_list) tt_com_safe_release(u);
     __atomic_store_n(&g_cleanup_flags, 0u, __ATOMIC_RELEASE);
 }
 

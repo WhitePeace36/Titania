@@ -1582,6 +1582,8 @@ struct DP4Obj {
         DPSESSIONDESC2_    sd;
         std::vector<WCHAR> name_w;
         std::string        name_a;
+        uint32_t           host_addr = 0;
+        uint16_t           host_port = 0;
     };
     std::vector<CachedSession> enum_cache;
     std::mutex         enum_mtx;
@@ -1802,8 +1804,66 @@ struct DP_EnumReply_ {
     DPSESSIONDESC2_ dpsd;
     uint32_t nameOffset;
 };
+struct DP_SpData_ {
+    DP_SockAddrIn_ tcpAddr;
+    DP_SockAddrIn_ udpAddr;
+};
+struct DP_PackedPlayer_ {
+    uint32_t size;
+    uint32_t flags;
+    uint32_t id;
+    uint32_t shortNameLength;
+    uint32_t longNameLength;
+    uint32_t spDataSize;
+    uint32_t playerDataSize;
+    uint32_t playerCount;
+    uint32_t systemPlayerId;
+    uint32_t fixedSize;
+    uint32_t playerVersion;
+    uint32_t parentId;
+};
+struct DP_ReqPlayerId_ {
+    DP_MsgHeader_ header;
+    uint32_t flags;
+};
+struct DP_AddForwardReq_ {
+    DP_MsgHeader_ header;
+    uint32_t toId;
+    uint32_t playerId;
+    uint32_t groupId;
+    uint32_t createOffset;
+    uint32_t passwordOffset;
+    DP_PackedPlayer_ playerInfo;
+    DP_SpData_ spData;
+};
+struct DP_AddForwardReply_ {
+    DP_MsgHeader_ header;
+    HRESULT result;
+};
+#pragma pack(pop)
+struct DP_SecurityDesc_ {
+    DWORD dwSize;
+    DWORD dwFlags;
+    void *lpszSSPIProvider;
+    void *lpszCAPIProvider;
+    DWORD dwCAPIProviderType;
+    DWORD dwEncryptionAlgorithm;
+};
+#pragma pack(push, 1)
+struct DP_ReqPlayerReply_ {
+    DP_MsgHeader_ header;
+    uint32_t id;
+    DP_SecurityDesc_ secDesc;
+    uint32_t sspiProviderOffset;
+    uint32_t capiProviderOffset;
+    HRESULT result;
+    WCHAR sspiProvider[16];
+    WCHAR capiProvider[16];
+};
 #pragma pack(pop)
 static_assert(sizeof(DP_EnumReq_) == 32, "DP_EnumReq ABI");
+static_assert(sizeof(DP_SpData_) == 32 && sizeof(DP_PackedPlayer_) == 48, "DP_PackedPlayer ABI");
+static_assert(sizeof(DP_AddForwardReq_) == 108, "DP_AddForwardReq ABI");
 
 static int64_t dp_now_ms()
 {
@@ -1959,6 +2019,8 @@ static void dp4_collect_tcp_replies(int lsock, int64_t wait_ms, std::atomic<bool
             cs.sd.dwSize = sizeof(DPSESSIONDESC2_);
             cs.sd.lpszSessionName = nullptr;
             cs.sd.lpszPassword = nullptr;
+            cs.host_port = sp_hdr.addr.sin_port;
+            cs.host_addr = sp_hdr.addr.sin_addr ? sp_hdr.addr.sin_addr : htonl(INADDR_LOOPBACK);
 
             size_t payload_len = msg_len - sizeof(DP_SpHeader_);
             if (rep.nameOffset >= sizeof(DP_EnumReply_) &&
@@ -2244,18 +2306,279 @@ static HRESULT WINAPI dp4_Initialize(DP4Obj *s, const GUID *guid)
     }
     return DP_OK_;
 }
-static HRESULT WINAPI dp4_Open(DP4Obj *s, const void *desc, DWORD flags)
+static bool dp4_send_all(int fd, const void *buf, size_t len, int timeout_ms)
+{
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t sent = 0;
+    int64_t end_ms = dp_now_ms() + timeout_ms;
+    while (sent < len) {
+        int64_t rem = end_ms - dp_now_ms();
+        if (rem <= 0) return false;
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        int pr = poll(&pfd, 1, (int)rem);
+        if (pr <= 0) {
+            if (pr < 0 && errno == EINTR) continue;
+            return false;
+        }
+        ssize_t n = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
+        if (n < 0) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        sent += (size_t)n;
+    }
+    return true;
+}
+
+static bool dp4_recv_framed(int fd, std::vector<uint8_t> &out, int timeout_ms)
+{
+    out.clear();
+    uint8_t hdr_buf[sizeof(DP_SpHeader_)];
+    size_t got = 0;
+    int64_t end_ms = dp_now_ms() + timeout_ms;
+    auto read_into = [&](uint8_t *dst, size_t need) -> bool {
+        size_t cur = 0;
+        while (cur < need) {
+            int64_t rem = end_ms - dp_now_ms();
+            if (rem <= 0) return false;
+            struct pollfd pfd{};
+            pfd.fd = fd;
+            pfd.events = POLLIN;
+            int pr = poll(&pfd, 1, (int)rem);
+            if (pr <= 0) {
+                if (pr < 0 && errno == EINTR) continue;
+                return false;
+            }
+            ssize_t n = recv(fd, dst + cur, need - cur, 0);
+            if (n < 0) {
+                if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
+                return false;
+            }
+            if (n == 0) return false;
+            cur += (size_t)n;
+        }
+        return true;
+    };
+    if (!read_into(hdr_buf, sizeof(hdr_buf))) return false;
+    got = sizeof(hdr_buf);
+    DP_SpHeader_ sp{};
+    memcpy(&sp, hdr_buf, sizeof(sp));
+    size_t total = (size_t)(sp.mixed & 0xFFFFFu);
+    if (total < sizeof(DP_SpHeader_) || total > 65536) return false;
+    out.resize(total);
+    memcpy(out.data(), hdr_buf, got);
+    if (total > got && !read_into(out.data() + got, total - got)) return false;
+    return true;
+}
+
+static int dp4_poll_wait(int fd, short events, int timeout_ms)
+{
+    int64_t end_ms = dp_now_ms() + timeout_ms;
+    for (;;) {
+        int64_t rem = end_ms - dp_now_ms();
+        if (rem <= 0) return 0;
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = events;
+        int pr = poll(&pfd, 1, (int)rem);
+        if (pr < 0 && errno == EINTR) continue;
+        return pr;
+    }
+}
+
+static HRESULT dp4_open_join_wire(const DP4Obj::CachedSession &cs, const std::vector<uint16_t> &pw_u16)
+{
+    struct FdGuard {
+        int fd = -1;
+        ~FdGuard() { if (fd >= 0) close(fd); }
+    };
+    struct sockaddr_in laddr{};
+    FdGuard lsock{ dp4_open_enum_listener(&laddr) };
+    if (lsock.fd < 0) return E_FAIL;
+
+    FdGuard usock{ socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0) };
+    struct sockaddr_in uaddr{};
+    uaddr.sin_family = AF_INET;
+    uaddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (usock.fd >= 0) {
+        bool bound = false;
+        for (uint16_t p = 2350; p <= 2399; p++) {
+            uaddr.sin_port = htons(p);
+            if (bind(usock.fd, (struct sockaddr *)&uaddr, sizeof(uaddr)) == 0) { bound = true; break; }
+        }
+        if (!bound) {
+            uaddr.sin_port = 0;
+            bind(usock.fd, (struct sockaddr *)&uaddr, sizeof(uaddr));
+        }
+        socklen_t ulen = sizeof(uaddr);
+        getsockname(usock.fd, (struct sockaddr *)&uaddr, &ulen);
+    }
+
+    FdGuard csock{ socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0) };
+    if (csock.fd < 0) return E_FAIL;
+    struct sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_port = cs.host_port;
+    dst.sin_addr.s_addr = cs.host_addr ? cs.host_addr : htonl(INADDR_LOOPBACK);
+    int cr = connect(csock.fd, (struct sockaddr *)&dst, sizeof(dst));
+    if (cr < 0 && errno != EINPROGRESS) return DPERR_NOSESSIONS_;
+    if (cr < 0) {
+        if (dp4_poll_wait(csock.fd, POLLOUT, 1000) <= 0) return DPERR_NOSESSIONS_;
+        int so_err = 0;
+        socklen_t slen = sizeof(so_err);
+        if (getsockopt(csock.fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0 || so_err != 0)
+            return DPERR_NOSESSIONS_;
+    }
+
+    /* Step 1: REQUESTPLAYERID (cmd 5) */
+    #pragma pack(push, 1)
+    struct {
+        DP_SpHeader_ sp;
+        DP_ReqPlayerId_ req;
+    } id_pkt{};
+    #pragma pack(pop)
+    id_pkt.sp.mixed = 0xfab00000u + (uint32_t)sizeof(id_pkt);
+    id_pkt.sp.addr.sin_family = AF_INET;
+    id_pkt.sp.addr.sin_port = laddr.sin_port;
+    id_pkt.req.header.magic = 0x79616c70u;
+    id_pkt.req.header.command = 5;
+    id_pkt.req.header.version = 14;
+    id_pkt.req.flags = 0x9u;
+    if (!dp4_send_all(csock.fd, &id_pkt, sizeof(id_pkt), 1000)) return E_FAIL;
+
+    /* Step 2: accept host's reply connection and read REQUESTPLAYERREPLY (cmd 7) */
+    FdGuard rsock;
+    {
+        if (dp4_poll_wait(lsock.fd, POLLIN, 1500) <= 0) return E_FAIL;
+        for (;;) {
+            rsock.fd = accept4(lsock.fd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+            if (rsock.fd < 0 && errno == EINTR) continue;
+            break;
+        }
+        if (rsock.fd < 0) return E_FAIL;
+    }
+    std::vector<uint8_t> reply;
+    if (!dp4_recv_framed(rsock.fd, reply, 1500)) return E_FAIL;
+    if (reply.size() < sizeof(DP_SpHeader_) + sizeof(DP_ReqPlayerReply_)) return E_FAIL;
+    DP_ReqPlayerReply_ id_rep{};
+    memcpy(&id_rep, reply.data() + sizeof(DP_SpHeader_), sizeof(id_rep));
+    if (id_rep.header.magic != 0x79616c70u || id_rep.header.command != 7) return E_FAIL;
+    if (id_rep.result != DP_OK_) return id_rep.result;
+
+    /* Step 3: ADDFORWARDREQUEST (cmd 19) */
+    size_t pw_bytes = pw_u16.size() * sizeof(uint16_t);
+    size_t af_total = sizeof(DP_SpHeader_) + sizeof(DP_AddForwardReq_) + pw_bytes + sizeof(uint32_t);
+    std::vector<uint8_t> af_pkt(af_total, 0);
+    DP_SpHeader_ af_sp{};
+    af_sp.mixed = 0xfab00000u + (uint32_t)af_total;
+    af_sp.addr.sin_family = AF_INET;
+    af_sp.addr.sin_port = laddr.sin_port;
+    DP_AddForwardReq_ af{};
+    af.header.magic = 0x79616c70u;
+    af.header.command = 19;
+    af.header.version = 14;
+    af.playerId = id_rep.id;
+    af.createOffset = 28;
+    af.passwordOffset = 108;
+    af.playerInfo.size = sizeof(DP_PackedPlayer_) + sizeof(DP_SpData_);
+    af.playerInfo.flags = 0x9u;
+    af.playerInfo.id = id_rep.id;
+    af.playerInfo.spDataSize = sizeof(DP_SpData_);
+    af.playerInfo.systemPlayerId = id_rep.id;
+    af.playerInfo.fixedSize = sizeof(DP_PackedPlayer_);
+    af.playerInfo.playerVersion = 14;
+    af.spData.tcpAddr.sin_family = AF_INET;
+    af.spData.tcpAddr.sin_port = laddr.sin_port;
+    af.spData.udpAddr.sin_family = AF_INET;
+    af.spData.udpAddr.sin_port = uaddr.sin_port;
+    memcpy(af_pkt.data(), &af_sp, sizeof(af_sp));
+    memcpy(af_pkt.data() + sizeof(af_sp), &af, sizeof(af));
+    if (pw_bytes > 0) memcpy(af_pkt.data() + sizeof(af_sp) + sizeof(af), pw_u16.data(), pw_bytes);
+    uint32_t tick = cs.sd.dwReserved1;
+    memcpy(af_pkt.data() + sizeof(af_sp) + sizeof(af) + pw_bytes, &tick, sizeof(tick));
+    if (!dp4_send_all(csock.fd, af_pkt.data(), af_pkt.size(), 1000)) return E_FAIL;
+
+    /* Step 4: read ADDFORWARDREPLY (cmd 36) or SUPERENUMPLAYERSREPLY (cmd 41) */
+    if (!dp4_recv_framed(rsock.fd, reply, 1500)) return E_FAIL;
+    if (reply.size() < sizeof(DP_SpHeader_) + sizeof(DP_MsgHeader_)) return E_FAIL;
+    DP_MsgHeader_ mh{};
+    memcpy(&mh, reply.data() + sizeof(DP_SpHeader_), sizeof(mh));
+    if (mh.magic != 0x79616c70u) return E_FAIL;
+    if (mh.command == 36 && reply.size() >= sizeof(DP_SpHeader_) + sizeof(DP_AddForwardReply_)) {
+        DP_AddForwardReply_ afr{};
+        memcpy(&afr, reply.data() + sizeof(DP_SpHeader_), sizeof(afr));
+        return afr.result;
+    }
+    if (mh.command == 41) return DP_OK_;
+    return E_FAIL;
+}
+
+static HRESULT dp4_open_impl(DP4Obj *s, const void *desc, DWORD flags, bool ansi)
 {
     if (!desc || !tt_mem_readable(desc, 4)) return E_INVALIDARG;
     DWORD sz = 0; memcpy(&sz, desc, 4);
     if (sz != sizeof(DPSESSIONDESC2_) || !tt_mem_readable(desc, sz)) return E_INVALIDARG;
+    if ((flags & 3u) == 3u) return E_INVALIDARG; /* DPOPEN_JOIN | DPOPEN_CREATE invalid together */
+    DPSESSIONDESC2_ req{};
+    memcpy(&req, desc, sizeof(req));
+    bool has_match = false;
+    DP4Obj::CachedSession match{};
+    {
+        std::lock_guard<std::mutex> l(s->mtx);
+        if (!s->initialized) return DPERR_UNINITIALIZED_;
+        if ((flags & 1u /* DPOPEN_JOIN */) && !(flags & 2u /* DPOPEN_CREATE */)) {
+            static const GUID kNull = {};
+            bool want_inst = !guid_eq(req.guidInstance, kNull);
+            bool want_app = !guid_eq(req.guidApplication, kNull);
+            for (const auto &cs : s->enum_cache) {
+                if ((want_inst && guid_eq(cs.sd.guidInstance, req.guidInstance)) ||
+                    (!want_inst && want_app && guid_eq(cs.sd.guidApplication, req.guidApplication))) {
+                    match = cs;
+                    has_match = true;
+                    break;
+                }
+            }
+            if (!has_match && !s->session_open) return DPERR_NOSESSIONS_;
+        }
+    }
+    if (has_match && match.host_port != 0) {
+        std::vector<uint16_t> pw_u16;
+        if (ansi && req.lpszPasswordA) {
+            for (size_t i = 0; i < 255; i++) {
+                char c = 0;
+                if (!tt_mem_readable(req.lpszPasswordA + i, 1)) break;
+                memcpy(&c, req.lpszPasswordA + i, 1);
+                if (!c) break;
+                pw_u16.push_back((uint8_t)c);
+            }
+        } else if (!ansi && req.lpszPassword) {
+            for (size_t i = 0; i < 255; i++) {
+                uint16_t c = 0;
+                if (!tt_mem_readable(req.lpszPassword + i, 2)) break;
+                memcpy(&c, req.lpszPassword + i, 2);
+                if (!c) break;
+                pw_u16.push_back(c);
+            }
+        }
+        pw_u16.push_back(0);
+        HRESULT hr = dp4_open_join_wire(match, pw_u16);
+        if (hr != DP_OK_) return hr;
+        std::lock_guard<std::mutex> l(s->mtx);
+        s->session_desc.assign((const BYTE *)&match.sd, (const BYTE *)&match.sd + sizeof(match.sd));
+        s->session_open = true;
+        return DP_OK_;
+    }
     std::lock_guard<std::mutex> l(s->mtx);
-    if (!s->initialized) return DPERR_UNINITIALIZED_;
-    if ((flags & 1u /* DPOPEN_JOIN */) && !(flags & 2u /* DPOPEN_CREATE */) && !s->session_open)
-        return DPERR_NOSESSIONS_;
     s->session_desc.assign((const BYTE *)desc, (const BYTE *)desc + sz);
     s->session_open = true;
     return DP_OK_;
+}
+static HRESULT WINAPI dp4_Open(DP4Obj *s, const void *desc, DWORD flags)
+{
+    return dp4_open_impl(s, desc, flags, false);
 }
 static HRESULT WINAPI dp4_Receive(DP4Obj *s, DWORD *pFrom, DWORD *pTo, DWORD, void *buf, DWORD *psz)
 {
@@ -2451,7 +2774,7 @@ static HRESULT WINAPI dp4a_GetPlayerData(void *p, DWORD id, void *b, DWORD *s, D
 static HRESULT WINAPI dp4a_GetPlayerName(void *p, DWORD id, void *b, DWORD *s) { return dp4_GetPlayerName(dp4_from_a(p), id, b, s); }
 static HRESULT WINAPI dp4a_GetSessionDesc(void *p, void *b, DWORD *s) { return dp4_GetSessionDesc(dp4_from_a(p), b, s); }
 static HRESULT WINAPI dp4a_Initialize(void *p, const GUID *g) { return dp4_Initialize(dp4_from_a(p), g); }
-static HRESULT WINAPI dp4a_Open(void *p, const void *d, DWORD f) { return dp4_Open(dp4_from_a(p), d, f); }
+static HRESULT WINAPI dp4a_Open(void *p, const void *d, DWORD f) { return dp4_open_impl(dp4_from_a(p), d, f, true); }
 static HRESULT WINAPI dp4a_Receive(void *p, DWORD *fr, DWORD *to, DWORD f, void *b, DWORD *s) { return dp4_Receive(dp4_from_a(p), fr, to, f, b, s); }
 static HRESULT WINAPI dp4a_Send(void *p, DWORD fr, DWORD to, DWORD f, void *b, DWORD s) { return dp4_Send(dp4_from_a(p), fr, to, f, b, s); }
 static HRESULT WINAPI dp4a_SetGroupData(void *p, DWORD id, void *b, DWORD s, DWORD f) { return dp4_SetGroupData(dp4_from_a(p), id, b, s, f); }

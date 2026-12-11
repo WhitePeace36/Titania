@@ -23,6 +23,7 @@
 #include <errno.h>
 #include <signal.h>
 #include <new>
+extern "C" void tt_com_safe_release(void *);
 
 /* ------------------------------------------------------------------ shell32: known folders */
 
@@ -638,7 +639,10 @@ static void leave_apartment(void)
     if (ro_mta_ref) { ro_mta_ref = false; tt_com_mta_usage(-1); }
     if (o) o->ole_inits = 0;   /* OleInitialize ends with the apartment */
     { extern void tt_ole_errorinfo_clear(bool allow_guest); tt_ole_errorinfo_clear(true); }
-    if (tt::IUnknown *mf = com_msg_filter) { com_msg_filter = nullptr; mf->Release(); }
+    if (tt::IUnknown *mf = com_msg_filter) {
+        com_msg_filter = nullptr;
+        tt_com_safe_release(mf);
+    }
     if (o) o->flags &= ~(OLETLS_APARTMENTTHREADED | OLETLS_MULTITHREADED | OLETLS_DISABLE_OLE1DDE);   /* the block stays, as on Windows */
     if (com_apt == APT_MTA) tt_com_mta_usage(-1);
     else {
@@ -663,7 +667,9 @@ void tt_com_thread_exit(void)
     imm_apt = 0;
     if (com_init) { com_init = 1; leave_apartment(); }
     if (ro_mta_ref) { ro_mta_ref = false; tt_com_mta_usage(-1); }
-    while (init_spy *e = init_spies) { init_spies = e->next; e->spy->Release(); delete e; }
+    {
+        while (init_spy *e = init_spies) { init_spies = e->next; tt_com_safe_release(e->spy); delete e; }
+    }
 }
 void tt_com_mta_usage(int d)
 {

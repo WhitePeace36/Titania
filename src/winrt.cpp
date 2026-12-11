@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 #include <new>
+extern "C" void tt_com_safe_release(void *);
 
 namespace {
 tt_winrt_class *classes;
@@ -417,7 +418,7 @@ void tt_winrt_apartment_ended(long apt)
             for (size_t i = 0; i < registered->size(); )
                 { if ((*registered)[i].apt == apt) registered->erase(registered->begin() + (long)i); else i++; }
     }
-    for (auto &r : run) { r.cb->OnUninitialize(apartment_id(apt)); r.cb->Release(); }
+    for (auto &r : run) { r.cb->OnUninitialize(apartment_id(apt)); tt_com_safe_release(r.cb); }
 }
 
 /* ---- RoGetParameterizedTypeInstanceIID: the IID of an instance of a parameterized interface or delegate

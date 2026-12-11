@@ -68,13 +68,50 @@ std::vector<reg_class> classes;
 DWORD next_cookie;
 bool local_suspended;                                       /* CoSuspendClassObjects */
 
+static bool com_av_filter(const EXCEPTION_RECORD *rec, void *) { return rec && rec->ExceptionCode == 0xC0000005u; }
+static void com_release_thunk(void *arg) { static_cast<tt::IUnknown *>(arg)->Release(); }
+static void com_disconnect_obj_thunk(void *arg)
+{
+    typedef HRESULT (WINAPI *disc_t)(tt::IUnknown *, DWORD);
+    if (auto disc = (disc_t)tt_builtin_lookup("ole32", "CoDisconnectObject"))
+        disc(static_cast<tt::IUnknown *>(arg), 0);
+}
+struct ComStubVtbl {
+    void *qi, *addref, *release, *connect;
+    void (WINAPI *disconnect)(void *);
+};
+struct ComStubObj { const ComStubVtbl *lpVtbl; };
+static void com_stub_disconnect_thunk(void *arg)
+{
+    auto *s = static_cast<ComStubObj *>(arg);
+    if (s && s->lpVtbl && s->lpVtbl->disconnect) s->lpVtbl->disconnect(s);
+}
+}
+extern "C" void tt_com_safe_release(void *unk)
+{
+    if (!unk) return;
+    DWORD code = 0;
+    tt_seh_guard(com_release_thunk, unk, com_av_filter, nullptr, &code);
+}
+extern "C" void tt_com_safe_disconnect(void *stub)
+{
+    if (!stub) return;
+    DWORD code = 0;
+    tt_seh_guard(com_stub_disconnect_thunk, stub, com_av_filter, nullptr, &code);
+}
+extern "C" void tt_com_safe_disconnect_object(void *unk)
+{
+    if (!unk) return;
+    DWORD code = 0;
+    tt_seh_guard(com_disconnect_obj_thunk, unk, com_av_filter, nullptr, &code);
+}
+namespace {
 void disconnect_and_release(tt::IUnknown *o)
 {
     /* Windows disconnects the class object (CoDisconnectObject: a custom marshaler gets
      * IMarshal::DisconnectObject) before its registration reference goes */
-    typedef HRESULT (WINAPI *disc_t)(tt::IUnknown *, DWORD);
-    if (auto disc = (disc_t)tt_builtin_lookup("ole32", "CoDisconnectObject")) disc(o, 0);
-    o->Release();
+    tt_com_safe_disconnect_object(o);
+    tt_com_safe_release(o);
 }
 /* unpin a reg_class by cookie after unlocked AddRef(); classes_lock must NOT be held */
 void unpin_class(DWORD cookie)
@@ -173,7 +210,7 @@ void tt_com_revoke_apartment(long apt)
     for (const GUID &g : unpublish) orpc::publish_class(g, false);
     orpc::apartment_ended(apt);
     { extern void tt_marshal_revoke_apartment(long apt); tt_marshal_revoke_apartment(apt); }
-    for (tt::IUnknown *o : drop) o->Release();             /* outside the lock: Release may re-enter COM */
+    for (tt::IUnknown *o : drop) tt_com_safe_release(o);             /* outside the lock: Release may re-enter COM */
 }
 
 static WINAPI HRESULT tt_CoRegisterClassObject(const GUID *clsid, tt::IUnknown *obj, DWORD ctx, DWORD flags, DWORD *cookie)
@@ -616,8 +653,8 @@ void rot_unpublish(rot_entry &e);
 void rot_destroy_unlocked(rot_entry &e)
 {
     rot_unpublish(e);
-    e.obj->Release();
-    if (e.name) e.name->Release();
+    tt_com_safe_release(e.obj);
+    if (e.name) tt_com_safe_release(e.name);
     tt_heap_free(e.display);
 }
 /* Release in_use pins taken on cookies; destroys any entries that were revoked while pinned, outside rot_lock. */

@@ -457,12 +457,13 @@ static const xmlNode *child_el(const xmlNode *n, const char *name, const xmlNode
         if (c->type == XML_ELEMENT_NODE && !strcmp((const char *)c->name, name) && asm_ns(c)) return c;
     return nullptr;
 }
-struct sxs_identity { std::string name, version, arch, token, type; };
+struct sxs_identity { std::string name, version, arch, token, type, lang; };
 static sxs_identity identity_of(const xmlNode *n)
 {
     sxs_identity id;
     id.name = attr(n, "name"); id.version = attr(n, "version"); id.arch = lower(attr(n, "processorArchitecture"));
     id.token = lower(attr(n, "publicKeyToken")); id.type = lower(attr(n, "type"));
+    id.lang = lower(attr(n, "language"));
     return id;
 }
 static xmlDocPtr parse_xml(const char *xml, size_t len)
@@ -487,7 +488,7 @@ static std::vector<sxs_identity> manifest_deps(const char *xml, size_t len)
             for (const xmlNode *da = child_el(dep, "dependentAssembly"); da; da = child_el(dep, "dependentAssembly", da))
                 if (const xmlNode *ai = child_el(da, "assemblyIdentity")) {
                     sxs_identity id = identity_of(ai);
-                    if (!id.name.empty() && path_safe(id.name) && path_safe(id.version) && path_safe(id.token) && path_safe(id.arch)) deps.push_back(id);
+                    if (!id.name.empty() && path_safe(id.name) && path_safe(id.version) && path_safe(id.token) && path_safe(id.arch) && path_safe(id.lang)) deps.push_back(id);
                     else if (!id.name.empty()) TT_TRACE("sxs: dependency name \"%s\" refused (a path)\n", id.name.c_str());
                 }
     if (d) xmlFreeDoc(d);
@@ -664,10 +665,16 @@ static bool resolve_dep(sxs_identity id, const std::string &app_dir, sxs_asm &ou
         }
     }
     if (app_dir.empty()) return false;
-    /* private: <dir>\<name>.manifest, <dir>\<name>\<name>.manifest (the version is the manifest's own) */
-    std::string m = child_ci(app_dir, id.name + ".manifest"), dir = app_dir;
+    /* private: when a specific language is requested, look under <dir>\<lang>\ first;
+     * otherwise <dir>\<name>.manifest, <dir>\<name>\<name>.manifest (the version is the manifest's own) */
+    std::string base_dir = app_dir;
+    if (!id.lang.empty() && id.lang != "*") {
+        base_dir = child_ci(app_dir, id.lang);
+        if (base_dir.empty()) return false;
+    }
+    std::string m = child_ci(base_dir, id.name + ".manifest"), dir = base_dir;
     if (m.empty()) {
-        dir = child_ci(app_dir, id.name);
+        dir = child_ci(base_dir, id.name);
         m = dir.empty() ? "" : child_ci(dir, id.name + ".manifest");
     }
     out.files.clear();

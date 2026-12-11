@@ -12,6 +12,8 @@
 #include "ndr.h"
 #include <unordered_map>
 #include <vector>
+extern "C" void tt_com_safe_release(void *);
+extern "C" void tt_com_safe_disconnect(void *);
 
 namespace {
 TT_GUID(IID_IPSFactoryBuffer_, 0xD5F569D0, 0x593B, 0x101A, 0xB5, 0x69, 0x08, 0x00, 0x2B, 0x2D, 0xBF, 0x7A);
@@ -172,7 +174,9 @@ WINAPI void tt_rpc_cstd_buf_Disconnect(IRpcStubBuffer_ *This)
     if (!This) return;
     CStdStubBuffer_ *s = (CStdStubBuffer_ *)This;
     tt::IUnknown *old = __atomic_exchange_n(&s->pvServerObject, (tt::IUnknown *)nullptr, __ATOMIC_ACQ_REL);
-    if (old) old->Release();
+    if (old) {
+        tt_com_safe_release(old);
+    }
 }
 WINAPI void tt_rpc_ndr_fwd_fn(IRpcStubBuffer_ *This, IRpcChannelBuffer_ *channel, void *msg, DWORD *phase);
 WINAPI HRESULT tt_rpc_cstd_buf_Invoke(IRpcStubBuffer_ *This, RPCOLEMESSAGE_ *msg, IRpcChannelBuffer_ *channel)
@@ -279,7 +283,9 @@ static WINAPI HRESULT deleg_connect(IRpcStubBuffer_ *This, tt::IUnknown *server)
 static WINAPI void deleg_disconnect(IRpcStubBuffer_ *This)
 {
     IRpcStubBuffer_ *base = delegating(This)->base_stub;
-    if (base) base->lpVtbl->Disconnect(base);
+    if (base) {
+        tt_com_safe_disconnect(base);
+    }
     tt_rpc_cstd_buf_Disconnect(This);
 }
 static WINAPI ULONG deleg_countrefs(IRpcStubBuffer_ *This)

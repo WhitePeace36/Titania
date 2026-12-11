@@ -162,12 +162,24 @@ constexpr DWORD DMUS_PATH_BUFFER_          = 0x6000;
 constexpr DWORD DMUS_PMSGF_REFTIME_        = 0x1;
 constexpr DWORD DMUS_PMSGF_MUSICTIME_      = 0x2;
 constexpr DWORD DMUS_PMSGF_TOOL_IMMEDIATE_ = 0x4;
+constexpr DWORD DMUS_PMSGF_TOOL_ATTIME_    = 0x20;
 
 constexpr DWORD DMUS_PMSGT_MIDI_           = 0x00;
 constexpr DWORD DMUS_PMSGT_NOTE_           = 0x01;
+constexpr DWORD DMUS_PMSGT_NOTIFICATION_   = 0x03;
 constexpr DWORD DMUS_PMSGT_TEMPO_          = 0x04;
 constexpr DWORD DMUS_PMSGT_PATCH_          = 0x07;
 constexpr DWORD DMUS_PMSGT_DIRTY_          = 0x0B;
+
+constexpr DWORD DMUS_NOTIFICATION_SEGSTART_     = 0;
+constexpr DWORD DMUS_NOTIFICATION_SEGEND_       = 1;
+constexpr DWORD DMUS_NOTIFICATION_SEGALMOSTEND_ = 2;
+constexpr DWORD DMUS_NOTIFICATION_SEGABORT_     = 4;
+constexpr DWORD DMUS_NOTIFICATION_MUSICSTARTED_ = 0;
+constexpr DWORD DMUS_NOTIFICATION_MUSICSTOPPED_ = 1;
+
+constexpr GUID GUID_NOTIFICATION_PERFORMANCE_ = { 0x81f75bc5, 0x4e5d, 0x11d2, { 0xbc, 0xc7, 0x00, 0xa0, 0xc9, 0x22, 0xe6, 0xeb } };
+constexpr GUID GUID_NOTIFICATION_SEGMENT_     = { 0xd2ac2899, 0xb39b, 0x11d1, { 0x87, 0x04, 0x00, 0x60, 0x08, 0x93, 0xb1, 0xbd } };
 constexpr DWORD DMUS_EVENT_STRUCTURED_ = 0x1;
 constexpr DWORD KSPROPERTY_TYPE_GET_   = 0x00000001;
 constexpr DWORD KSPROPERTY_TYPE_SET_   = 0x00000002;
@@ -4394,6 +4406,8 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
     BOOL  auto_download_ = FALSE;
     REFERENCE_TIME time_offset_ = 0;
     HANDLE notif_event_ = nullptr;
+    std::vector<GUID> notif_types_;
+    std::deque<DMUS_NOTIFICATION_PMSG_ *> notif_queue_;
     struct PMsgSlot { ULONG cb = 0; bool sent = false; };
     std::map<void *, PMsgSlot> live_pmsgs_;
 
@@ -4410,7 +4424,7 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
         tt_heap_free(pPMSG);
     }
 
-    void release_all_resources()
+    void release_all_resources(bool free_guest_pmsgs)
     {
         ComRef<IDirectMusic8_> dm;
         ComRef<DMUnknown> ds;
@@ -4420,6 +4434,7 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
         std::vector<ComRef<IDirectMusicPort_>> ps;
         std::vector<ComRef<DirectMusicSegmentStateObj>> pl;
         std::map<DWORD, PChannelMap> pcs;
+        std::deque<DMUS_NOTIFICATION_PMSG_ *> nq;
         std::map<void *, PMsgSlot> pmsgs;
         {
             std::lock_guard<std::mutex> l(mtx_);
@@ -4433,15 +4448,19 @@ class DirectMusicPerformanceObj final : public DMComBase<DirectMusicPerformanceO
             ps.swap(ports_);
             pl.swap(playing_);
             pcs.swap(pchannels_);
-            pmsgs.swap(live_pmsgs_);
+            notif_types_.clear();
+            nq.swap(notif_queue_);
+            for (DMUS_NOTIFICATION_PMSG_ *np : nq) live_pmsgs_.erase(np);
+            if (free_guest_pmsgs) pmsgs.swap(live_pmsgs_);
         }
+        for (DMUS_NOTIFICATION_PMSG_ *np : nq) free_pmsg_raw(np);
         for (const auto &kv : pmsgs) free_pmsg_raw(kv.first);
         /* All ComRefs destroy here outside mtx_ */
     }
 
 public:
     DirectMusicPerformanceObj() : graph_tearoff_(this), output_tool_(this) {}
-    ~DirectMusicPerformanceObj() { release_all_resources(); }
+    ~DirectMusicPerformanceObj() { release_all_resources(true); }
 
     HRESULT WINAPI QueryInterface(const GUID *riid, void **ppv) override
     {
@@ -4666,99 +4685,182 @@ public:
         (void)FreePMsg(msg);
     }
 
-    void dispatch_segment_events(IDirectMusicSegment8_ *pSegment, MUSIC_TIME_ start_mt)
+    bool has_notif_type(const GUID &g)
+    {
+        std::lock_guard<std::mutex> l(mtx_);
+        for (const GUID &x : notif_types_)
+            if (guid_eq(x, g)) return true;
+        return false;
+    }
+
+    bool graph_has_tool()
     {
         ComRef<IDirectMusicGraph_> gr;
         { std::lock_guard<std::mutex> l(mtx_); gr = graph_; }
-        if (!gr) return;
+        if (!gr) return false;
         IDirectMusicTool8_ *first_tool = nullptr;
-        if (gr.get()->GetTool(0, &first_tool) != S_OK || !first_tool) return;
+        if (gr.get()->GetTool(0, &first_tool) != S_OK || !first_tool) return false;
         first_tool->Release();
+        return true;
+    }
 
-        bool std_midi = false;
-        std::vector<MidiSegEvent> events = DirectMusicSegmentObj::copy_midi_events(pSegment, &std_midi);
+    void emit_notif(bool has_tool, bool enqueue, REFERENCE_TIME rt, MUSIC_TIME_ mt,
+                    const GUID &type, DWORD opt, DMUnknown *punk_user)
+    {
+        if (!has_notif_type(type)) return;
+        if (has_tool) {
+            DMUS_PMSG_ *raw = nullptr;
+            if (AllocPMsg(sizeof(DMUS_NOTIFICATION_PMSG_), &raw) == S_OK && raw) {
+                auto *n = (DMUS_NOTIFICATION_PMSG_ *)raw;
+                n->hdr.rtTime = rt;
+                n->hdr.mtTime = mt;
+                n->hdr.dwFlags = DMUS_PMSGF_MUSICTIME_ | DMUS_PMSGF_REFTIME_ | DMUS_PMSGF_TOOL_IMMEDIATE_;
+                n->hdr.dwGroupID = 0xFFFFFFFFu;
+                n->hdr.dwType = DMUS_PMSGT_NOTIFICATION_;
+                if (punk_user) { punk_user->AddRef(); n->hdr.punkUser = punk_user; }
+                n->guidNotificationType = type;
+                n->dwNotificationOption = opt;
+                dispatch_pmsg_through_graph(&n->hdr);
+            }
+        }
+        if (enqueue) {
+            DMUS_PMSG_ *raw = nullptr;
+            if (AllocPMsg(sizeof(DMUS_NOTIFICATION_PMSG_), &raw) == S_OK && raw) {
+                auto *n = (DMUS_NOTIFICATION_PMSG_ *)raw;
+                n->hdr.rtTime = rt;
+                n->hdr.mtTime = mt;
+                n->hdr.dwFlags = DMUS_PMSGF_MUSICTIME_ | DMUS_PMSGF_REFTIME_ | DMUS_PMSGF_TOOL_ATTIME_;
+                n->hdr.dwGroupID = 0xFFFFFFFFu;
+                n->hdr.dwType = DMUS_PMSGT_NOTIFICATION_;
+                if (punk_user) { punk_user->AddRef(); n->hdr.punkUser = punk_user; }
+                n->guidNotificationType = type;
+                n->dwNotificationOption = opt;
+                HANDLE ev = nullptr;
+                bool queued = false;
+                {
+                    std::lock_guard<std::mutex> l(mtx_);
+                    if (notif_queue_.size() < 4096) {
+                        notif_queue_.push_back(n);
+                        queued = true;
+                        ev = notif_event_;
+                    }
+                }
+                if (!queued) {
+                    (void)FreePMsg(&n->hdr);
+                } else if (ev) {
+                    tt::Ref eo = tt::handle(ev, TT_OBJ_EVENT);
+                    if (eo) tt_event_set(eo.get());
+                }
+            }
+        }
+    }
+
+    void dispatch_segment_events(IDirectMusicSegment8_ *pSegment, MUSIC_TIME_ start_mt, DirectMusicSegmentStateObj *st)
+    {
+        bool has_tool = graph_has_tool();
+        bool any_notif = false;
+        { std::lock_guard<std::mutex> l(mtx_); any_notif = !notif_types_.empty(); }
+        if (!has_tool && !any_notif) return;
+
+        REFERENCE_TIME now_rt = 0;
         MUSIC_TIME_ now_mt = start_mt;
-        if (now_mt == 0) GetTime(nullptr, &now_mt);
+        GetTime(&now_rt, start_mt == 0 ? &now_mt : nullptr);
+        if (now_rt <= 0) now_rt = 1;
         MUSIC_TIME_ seg_len = 0;
         if (pSegment) pSegment->GetLength(&seg_len);
-        DMUS_PMSG_ *dirty = nullptr;
-        if (AllocPMsg(sizeof(DMUS_PMSG_), &dirty) == S_OK && dirty) {
-            dirty->mtTime = now_mt;
-            dirty->dwFlags = DMUS_PMSGF_MUSICTIME_ | DMUS_PMSGF_REFTIME_ | DMUS_PMSGF_TOOL_IMMEDIATE_;
-            dirty->dwGroupID = 0xFFFFFFFFu;
-            dirty->dwType = DMUS_PMSGT_DIRTY_;
-            dispatch_pmsg_through_graph(dirty);
-        }
-        if (std_midi) {
-            bool has_patch[16] = {};
+
+        emit_notif(has_tool, true, now_rt, now_mt, GUID_NOTIFICATION_PERFORMANCE_, DMUS_NOTIFICATION_MUSICSTARTED_, nullptr);
+        emit_notif(has_tool, true, now_rt, now_mt, GUID_NOTIFICATION_SEGMENT_, DMUS_NOTIFICATION_SEGSTART_, st);
+
+        if (has_tool) {
+            bool std_midi = false;
+            std::vector<MidiSegEvent> events = DirectMusicSegmentObj::copy_midi_events(pSegment, &std_midi);
+            DMUS_PMSG_ *dirty = nullptr;
+            if (AllocPMsg(sizeof(DMUS_PMSG_), &dirty) == S_OK && dirty) {
+                dirty->rtTime = now_rt;
+                dirty->mtTime = now_mt;
+                dirty->dwFlags = DMUS_PMSGF_MUSICTIME_ | DMUS_PMSGF_REFTIME_ | DMUS_PMSGF_TOOL_IMMEDIATE_;
+                dirty->dwGroupID = 0xFFFFFFFFu;
+                dirty->dwType = DMUS_PMSGT_DIRTY_;
+                dispatch_pmsg_through_graph(dirty);
+            }
+            if (std_midi) {
+                bool has_patch[16] = {};
+                for (const auto &ev : events) {
+                    if (ev.kind == MidiSegEvent::Patch && ev.pchannel < 16)
+                        has_patch[ev.pchannel] = true;
+                }
+                for (DWORD ch = 0; ch < 16; ch++) {
+                    if (has_patch[ch]) continue;
+                    DMUS_PMSG_ *raw = nullptr;
+                    if (AllocPMsg(sizeof(DMUS_PATCH_PMSG_), &raw) == S_OK && raw) {
+                        auto *pm = (DMUS_PATCH_PMSG_ *)raw;
+                        pm->hdr.mtTime = start_mt;
+                        pm->hdr.dwFlags = DMUS_PMSGF_MUSICTIME_;
+                        pm->hdr.dwPChannel = ch;
+                        pm->hdr.dwType = DMUS_PMSGT_PATCH_;
+                        pm->byInstrument = 0;
+                        dispatch_pmsg_through_graph(raw);
+                    }
+                }
+            }
             for (const auto &ev : events) {
-                if (ev.kind == MidiSegEvent::Patch && ev.pchannel < 16)
-                    has_patch[ev.pchannel] = true;
-            }
-            for (DWORD ch = 0; ch < 16; ch++) {
-                if (has_patch[ch]) continue;
-                DMUS_PMSG_ *raw = nullptr;
-                if (AllocPMsg(sizeof(DMUS_PATCH_PMSG_), &raw) == S_OK && raw) {
-                    auto *pm = (DMUS_PATCH_PMSG_ *)raw;
-                    pm->hdr.mtTime = start_mt;
-                    pm->hdr.dwFlags = DMUS_PMSGF_MUSICTIME_;
-                    pm->hdr.dwPChannel = ch;
-                    pm->hdr.dwType = DMUS_PMSGT_PATCH_;
-                    pm->byInstrument = 0;
-                    dispatch_pmsg_through_graph(raw);
-                }
-            }
-        }
-        for (const auto &ev : events) {
-            if (ev.kind == MidiSegEvent::Patch) {
-                DMUS_PMSG_ *raw = nullptr;
-                if (AllocPMsg(sizeof(DMUS_PATCH_PMSG_), &raw) == S_OK && raw) {
-                    auto *pm = (DMUS_PATCH_PMSG_ *)raw;
-                    pm->hdr.mtTime = start_mt + ev.mt;
-                    pm->hdr.dwFlags = DMUS_PMSGF_MUSICTIME_;
-                    pm->hdr.dwPChannel = ev.pchannel;
-                    pm->hdr.dwType = DMUS_PMSGT_PATCH_;
-                    pm->byInstrument = ev.b1;
-                    dispatch_pmsg_through_graph(raw);
-                }
-            } else if (ev.kind == MidiSegEvent::Note) {
-                DMUS_PMSG_ *raw = nullptr;
-                if (AllocPMsg(sizeof(DMUS_NOTE_PMSG_), &raw) == S_OK && raw) {
-                    auto *nm = (DMUS_NOTE_PMSG_ *)raw;
-                    nm->hdr.mtTime = start_mt + ev.mt;
-                    nm->hdr.dwFlags = DMUS_PMSGF_MUSICTIME_;
-                    nm->hdr.dwPChannel = ev.pchannel;
-                    nm->hdr.dwType = DMUS_PMSGT_NOTE_;
-                    nm->mtDuration = ev.dur;
-                    nm->bMidiValue = ev.b1;
-                    nm->bVelocity = ev.b2;
-                    nm->bFlags = 1 /* DMUS_NOTEF_NOTEON */;
-                    dispatch_pmsg_through_graph(raw);
-                }
-            } else {
-                DMUS_PMSG_ *raw = nullptr;
-                if (AllocPMsg(sizeof(DMUS_MIDI_PMSG_), &raw) == S_OK && raw) {
-                    auto *mm = (DMUS_MIDI_PMSG_ *)raw;
-                    mm->hdr.mtTime = start_mt + ev.mt;
-                    mm->hdr.dwFlags = DMUS_PMSGF_MUSICTIME_;
-                    mm->hdr.dwPChannel = ev.pchannel;
-                    mm->hdr.dwType = DMUS_PMSGT_MIDI_;
-                    mm->bStatus = ev.status;
-                    mm->bByte1 = ev.b1;
-                    mm->bByte2 = ev.b2;
-                    dispatch_pmsg_through_graph(raw);
+                if (ev.kind == MidiSegEvent::Patch) {
+                    DMUS_PMSG_ *raw = nullptr;
+                    if (AllocPMsg(sizeof(DMUS_PATCH_PMSG_), &raw) == S_OK && raw) {
+                        auto *pm = (DMUS_PATCH_PMSG_ *)raw;
+                        pm->hdr.mtTime = start_mt + ev.mt;
+                        pm->hdr.dwFlags = DMUS_PMSGF_MUSICTIME_;
+                        pm->hdr.dwPChannel = ev.pchannel;
+                        pm->hdr.dwType = DMUS_PMSGT_PATCH_;
+                        pm->byInstrument = ev.b1;
+                        dispatch_pmsg_through_graph(raw);
+                    }
+                } else if (ev.kind == MidiSegEvent::Note) {
+                    DMUS_PMSG_ *raw = nullptr;
+                    if (AllocPMsg(sizeof(DMUS_NOTE_PMSG_), &raw) == S_OK && raw) {
+                        auto *nm = (DMUS_NOTE_PMSG_ *)raw;
+                        nm->hdr.mtTime = start_mt + ev.mt;
+                        nm->hdr.dwFlags = DMUS_PMSGF_MUSICTIME_;
+                        nm->hdr.dwPChannel = ev.pchannel;
+                        nm->hdr.dwType = DMUS_PMSGT_NOTE_;
+                        nm->mtDuration = ev.dur;
+                        nm->bMidiValue = ev.b1;
+                        nm->bVelocity = ev.b2;
+                        nm->bFlags = 1 /* DMUS_NOTEF_NOTEON */;
+                        dispatch_pmsg_through_graph(raw);
+                    }
+                } else {
+                    DMUS_PMSG_ *raw = nullptr;
+                    if (AllocPMsg(sizeof(DMUS_MIDI_PMSG_), &raw) == S_OK && raw) {
+                        auto *mm = (DMUS_MIDI_PMSG_ *)raw;
+                        mm->hdr.mtTime = start_mt + ev.mt;
+                        mm->hdr.dwFlags = DMUS_PMSGF_MUSICTIME_;
+                        mm->hdr.dwPChannel = ev.pchannel;
+                        mm->hdr.dwType = DMUS_PMSGT_MIDI_;
+                        mm->bStatus = ev.status;
+                        mm->bByte1 = ev.b1;
+                        mm->bByte2 = ev.b2;
+                        dispatch_pmsg_through_graph(raw);
+                    }
                 }
             }
         }
         if (seg_len > 0) {
-            DMUS_PMSG_ *end_dirty = nullptr;
-            if (AllocPMsg(sizeof(DMUS_PMSG_), &end_dirty) == S_OK && end_dirty) {
-                end_dirty->mtTime = now_mt + seg_len;
-                end_dirty->dwFlags = DMUS_PMSGF_MUSICTIME_ | DMUS_PMSGF_REFTIME_ | DMUS_PMSGF_TOOL_IMMEDIATE_;
-                end_dirty->dwGroupID = 0xFFFFFFFFu;
-                end_dirty->dwType = DMUS_PMSGT_DIRTY_;
-                dispatch_pmsg_through_graph(end_dirty);
+            emit_notif(has_tool, true, now_rt, now_mt + seg_len - 1450, GUID_NOTIFICATION_SEGMENT_, DMUS_NOTIFICATION_SEGALMOSTEND_, st);
+            emit_notif(has_tool, true, now_rt, now_mt + seg_len, GUID_NOTIFICATION_SEGMENT_, DMUS_NOTIFICATION_SEGEND_, st);
+            if (has_tool) {
+                DMUS_PMSG_ *end_dirty = nullptr;
+                if (AllocPMsg(sizeof(DMUS_PMSG_), &end_dirty) == S_OK && end_dirty) {
+                    end_dirty->rtTime = now_rt;
+                    end_dirty->mtTime = now_mt + seg_len;
+                    end_dirty->dwFlags = DMUS_PMSGF_MUSICTIME_ | DMUS_PMSGF_REFTIME_ | DMUS_PMSGF_TOOL_IMMEDIATE_;
+                    end_dirty->dwGroupID = 0xFFFFFFFFu;
+                    end_dirty->dwType = DMUS_PMSGT_DIRTY_;
+                    dispatch_pmsg_through_graph(end_dirty);
+                }
             }
+            emit_notif(has_tool, true, now_rt, now_mt + seg_len, GUID_NOTIFICATION_PERFORMANCE_, DMUS_NOTIFICATION_MUSICSTOPPED_, nullptr);
         }
     }
 
@@ -4779,7 +4881,7 @@ public:
             std::lock_guard<std::mutex> l(mtx_);
             playing_.push_back(ref);
         }
-        dispatch_segment_events(pSegment, (MUSIC_TIME_)i64StartTime);
+        dispatch_segment_events(pSegment, (MUSIC_TIME_)i64StartTime, st);
         if (ppSegmentState) {
             st->AddRef();
             *ppSegmentState = st;
@@ -4821,7 +4923,7 @@ public:
             std::lock_guard<std::mutex> l(mtx_);
             playing_.push_back(ref);
         }
-        dispatch_segment_events(seg.get(), (MUSIC_TIME_)i64StartTime);
+        dispatch_segment_events(seg.get(), (MUSIC_TIME_)i64StartTime, st);
         if (ppSegmentState) {
             st->AddRef();
             *ppSegmentState = st;
@@ -4840,6 +4942,24 @@ public:
                              (pSegment && it->get()->raw_segment() == pSegment);
                 if (match) { to_rel.push_back(std::move(*it)); it = playing_.erase(it); }
                 else ++it;
+            }
+        }
+        if (!to_rel.empty() && graph_has_tool()) {
+            REFERENCE_TIME now_rt = 0;
+            MUSIC_TIME_ now_mt = 0;
+            GetTime(&now_rt, &now_mt);
+            if (now_rt <= 0) now_rt = 1;
+            for (const auto &st : to_rel) {
+                emit_notif(true, false, now_rt, now_mt, GUID_NOTIFICATION_SEGMENT_, DMUS_NOTIFICATION_SEGABORT_, st.get());
+                DMUS_PMSG_ *dirty = nullptr;
+                if (AllocPMsg(sizeof(DMUS_PMSG_), &dirty) == S_OK && dirty) {
+                    dirty->rtTime = now_rt;
+                    dirty->mtTime = now_mt;
+                    dirty->dwFlags = DMUS_PMSGF_MUSICTIME_ | DMUS_PMSGF_REFTIME_ | DMUS_PMSGF_TOOL_IMMEDIATE_;
+                    dirty->dwGroupID = 0xFFFFFFFFu;
+                    dirty->dwType = DMUS_PMSGT_DIRTY_;
+                    dispatch_pmsg_through_graph(dirty);
+                }
             }
         }
         return S_OK;
@@ -5083,17 +5203,31 @@ public:
     HRESULT WINAPI GetNotificationPMsg(DMUS_NOTIFICATION_PMSG_ **ppMsg) override
     {
         if (!probe_out_ptr((void **)ppMsg)) return E_POINTER;
-        return S_FALSE;
+        std::lock_guard<std::mutex> l(mtx_);
+        if (notif_queue_.empty()) return S_FALSE;
+        *ppMsg = notif_queue_.front();
+        notif_queue_.pop_front();
+        return S_OK;
     }
     HRESULT WINAPI AddNotificationType(const GUID *rguid) override
     {
         GUID g = {};
-        return read_guid(rguid, g) ? S_OK : E_POINTER;
+        if (!read_guid(rguid, g)) return E_POINTER;
+        std::lock_guard<std::mutex> l(mtx_);
+        for (const GUID &x : notif_types_)
+            if (guid_eq(x, g)) return S_FALSE;
+        notif_types_.push_back(g);
+        return S_OK;
     }
     HRESULT WINAPI RemoveNotificationType(const GUID *rguid) override
     {
         GUID g = {};
-        return read_guid(rguid, g) ? S_OK : E_POINTER;
+        if (!read_guid(rguid, g)) return E_POINTER;
+        std::lock_guard<std::mutex> l(mtx_);
+        for (auto it = notif_types_.begin(); it != notif_types_.end(); ++it) {
+            if (guid_eq(*it, g)) { notif_types_.erase(it); return S_OK; }
+        }
+        return S_FALSE;
     }
     HRESULT WINAPI AddPort(IDirectMusicPort_ *pPort) override
     {
@@ -5319,7 +5453,7 @@ public:
     }
     HRESULT WINAPI CloseDown() override
     {
-        release_all_resources();
+        release_all_resources(false);
         return S_OK;
     }
     HRESULT WINAPI GetResolvedTime(REFERENCE_TIME rtTime, REFERENCE_TIME *prtResolved, DWORD) override

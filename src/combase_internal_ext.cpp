@@ -23,6 +23,7 @@
  *      InternalRegisterWindowPropInterface, InternalSetOleThunkWowPtr
  */
 #include "titania.h"
+extern "C" void tt_com_safe_release(void *);
 #include "user.h"
 #include "com.h"
 #include "ndr.h"
@@ -1279,7 +1280,7 @@ static WINAPI HRESULT tt_InternalUnmarshalObjRef(OBJREF_ *objref, void **ppv, BO
             }
         }
         if (do_drop_remote) orpc::drop_ref(drop_remote);
-        if (drop) drop->Release();
+        if (drop) tt_com_safe_release(drop);
     }
 
     /* Use snapshotted hdr.iid (never re-read guest objref->iid) */
@@ -1317,7 +1318,7 @@ static WINAPI HRESULT tt_InternalReleaseMarshalObjRef(OBJREF_ *objref)
         }
     }
     if (do_drop_remote) orpc::drop_ref(drop_remote);
-    if (drop) drop->Release();
+    if (drop) tt_com_safe_release(drop);
     return found ? S_OK : CO_E_OBJNOTCONNECTED_;
 }
 

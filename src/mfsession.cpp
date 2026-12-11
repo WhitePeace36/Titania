@@ -319,14 +319,13 @@ public:
         v[i] = t;
         return S_OK;
     }
-    static HRESULT get_pref(std::vector<IMFMediaType_ *> &v, DWORD i, IMFMediaType_ **t)
+    static HRESULT get_pref(std::vector<IMFMediaType_ *> &v, size_t nports, DWORD i, IMFMediaType_ **t)
     {
         if (!t) return E_POINTER;
         *t = nullptr;
-        if (i >= v.size()) return E_INVALIDARG;
-        if (!v[i]) return E_FAIL;
-        *t = v[i]; (*t)->AddRef();
-        return S_OK;
+        if (i < v.size() && v[i]) { *t = v[i]; (*t)->AddRef(); return S_OK; }
+        if (i < v.size() || i < nports) return E_FAIL;
+        return E_INVALIDARG;
     }
     HRESULT WINAPI SetOutputPrefType(DWORD out, IMFMediaType_ *type) override
     {
@@ -338,7 +337,7 @@ public:
     {
         if (type_ == MF_TOPOLOGY_OUTPUT_NODE) return E_NOTIMPL;
         tt::ScopedLock l(lock_);
-        return get_pref(out_pref_, out, type);
+        return get_pref(out_pref_, outputs_.size(), out, type);
     }
     HRESULT WINAPI SetInputPrefType(DWORD in, IMFMediaType_ *type) override
     {
@@ -351,7 +350,7 @@ public:
     {
         if (type_ == MF_TOPOLOGY_SOURCESTREAM_NODE) return E_NOTIMPL;
         tt::ScopedLock l(lock_);
-        return get_pref(in_pref_, in, type);
+        return get_pref(in_pref_, inputs_.size(), in, type);
     }
     HRESULT WINAPI CloneFrom(IMFTopologyNode_ *node) override
     {
@@ -637,9 +636,11 @@ std::vector<IMFMediaType_ *> sink_types(IMFMediaTypeHandler_ *h)
     std::vector<IMFMediaType_ *> v;
     IMFMediaType_ *t = nullptr;
     if (h->GetCurrentMediaType(&t) >= 0) v.push_back(t);
-    DWORD n = 0;
-    h->GetMediaTypeCount(&n);
-    for (DWORD i = 0; i < n; i++) if (h->GetMediaTypeByIndex(i, &t) >= 0) v.push_back(t);
+    for (DWORD i = 0; i < 64; i++) {
+        t = nullptr;
+        if (h->GetMediaTypeByIndex(i, &t) < 0 || !t) break;
+        v.push_back(t);
+    }
     return v;
 }
 
@@ -663,11 +664,13 @@ class TopoLoader final : public tt::Com<TopoLoader, IMFTopoLoader_> {
             }
             obj->Release();
             bool is_evr = false;
-            {
-                DWORD sid = 0;
-                if (ss->GetIdentifier(&sid) >= 0) {
-                    UINT32 cur_sid = 0;
-                    if (down->GetUINT32(MF_TOPONODE_STREAMID, &cur_sid) < 0)
+            tt::IUnknown *gs = nullptr;
+            if (ss->QueryInterface(IID_IMFGetService, (void **)&gs) >= 0 && gs) {
+                gs->Release();
+                UINT32 cur_sid = 0;
+                if (down->GetUINT32(MF_TOPONODE_STREAMID, &cur_sid) < 0) {
+                    DWORD sid = 0;
+                    if (ss->GetIdentifier(&sid) >= 0)
                         down->SetUINT32(MF_TOPONODE_STREAMID, sid);
                 }
                 IMFMediaSink_ *ms = nullptr;
@@ -687,6 +690,7 @@ class TopoLoader final : public tt::Com<TopoLoader, IMFTopoLoader_> {
             if (h->IsMediaTypeSupported(type, nullptr) >= 0) {
                 hr = h->SetCurrentMediaType(type);
                 h->Release();
+                if (hr >= 0) down->SetInputPrefType(in, type);
                 if (hr >= 0 && is_evr && up->type_ == MF_TOPOLOGY_SOURCESTREAM_NODE) {
                     IMFTransform_ *copier = nullptr;
                     if (tt_mf_create_transform(type, &copier) >= 0 && copier) {
@@ -706,8 +710,13 @@ class TopoLoader final : public tt::Com<TopoLoader, IMFTopoLoader_> {
                 if (hr < 0 && t->SetOutputType(0, want, 0) >= 0) {
                     IMFMediaType_ *full = nullptr;
                     t->GetOutputCurrentType(0, &full);
-                    if (full && type_covers(want, full) && h->IsMediaTypeSupported(full, nullptr) >= 0 && h->SetCurrentMediaType(full) >= 0) hr = S_OK;
-                    else if (full && h->IsMediaTypeSupported(want, nullptr) >= 0 && h->SetCurrentMediaType(full) >= 0) hr = S_OK;
+                    if (full && type_covers(want, full) && h->IsMediaTypeSupported(full, nullptr) >= 0 && h->SetCurrentMediaType(full) >= 0) {
+                        down->SetInputPrefType(in, full);
+                        hr = S_OK;
+                    } else if (full && h->IsMediaTypeSupported(want, nullptr) >= 0 && h->SetCurrentMediaType(full) >= 0) {
+                        down->SetInputPrefType(in, full);
+                        hr = S_OK;
+                    }
                     if (full) full->Release();
                 }
                 want->Release();

@@ -23,6 +23,7 @@
 #include <new>
 #include <pthread.h>
 #include <string.h>
+extern "C" void tt_com_safe_disconnect(void *);
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -4614,8 +4615,9 @@ static WINAPI void tt_CStdStubBuffer2_Disconnect(void *This)
 {
     if (!This) return;
     DelegatingStub_e *d = deleg_stub_e(This);
-    if (tt_mem_readable(d, sizeof(void *) * 2) && d->base_stub)
-        d->base_stub->Disconnect();
+    if (tt_mem_readable(d, sizeof(void *) * 2) && d->base_stub) {
+        tt_com_safe_disconnect(d->base_stub);
+    }
     auto fn = api<void (WINAPI *)(void *)>("rpcrt4", "CStdStubBuffer_Disconnect");
     if (fn) fn(This);
 }

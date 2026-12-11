@@ -13,6 +13,7 @@
 #include "istream.h"
 #include <pthread.h>
 #include <math.h>
+#include <memory>
 #include <new>
 #include <string>
 #include <vector>
@@ -1588,14 +1589,121 @@ static WINAPI HRESULT tt_PropVariantToBoolean(const PROPVARIANT *p, BOOL *out)
     return S_OK;
 }
 
+namespace tt_mf_ps {
+struct IPropertyStore_ : tt::IUnknown {
+    virtual HRESULT WINAPI GetCount(DWORD *cProps) = 0;
+    virtual HRESULT WINAPI GetAt(DWORD iProp, PROPERTYKEY *pkey) = 0;
+    virtual HRESULT WINAPI GetValue(const PROPERTYKEY *key, PROPVARIANT *pv) = 0;
+    virtual HRESULT WINAPI SetValue(const PROPERTYKEY *key, const PROPVARIANT *pv) = 0;
+    virtual HRESULT WINAPI Commit() = 0;
+};
+
+static void clear_pv(PROPVARIANT *pv)
+{
+    using fn_t = HRESULT (WINAPI *)(PROPVARIANT *);
+    static const fn_t fn = (fn_t)tt_builtin_lookup("ole32", "PropVariantClear");
+    if (fn) { fn(pv); return; }
+    memset(pv, 0, sizeof(*pv));
+}
+
+static HRESULT copy_pv(PROPVARIANT *dst, const PROPVARIANT *src)
+{
+    using fn_t = HRESULT (WINAPI *)(PROPVARIANT *, const PROPVARIANT *);
+    static const fn_t fn = (fn_t)tt_builtin_lookup("ole32", "PropVariantCopy");
+    if (fn) return fn(dst, src);
+    *dst = *src;
+    return S_OK;
+}
+
+class MFPropertyStore final : public tt::Com<MFPropertyStore, IPropertyStore_> {
+    struct Holder {
+        PROPVARIANT val{};
+        ~Holder() { clear_pv(&val); }
+    };
+    struct Entry {
+        PROPERTYKEY key{};
+        std::shared_ptr<Holder> val;
+    };
+    pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<Entry> items_;
+public:
+    ~MFPropertyStore() { items_.clear(); pthread_mutex_destroy(&mu_); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        if (*piid == IID_IUnknown || *piid == IID_IPropertyStore_mf) {
+            AddRef();
+            *out = static_cast<IPropertyStore_ *>(this);
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    HRESULT WINAPI GetCount(DWORD *cProps) override
+    {
+        if (!cProps || !tt_mem_writable(cProps, sizeof(DWORD))) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        *cProps = (DWORD)items_.size();
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetAt(DWORD iProp, PROPERTYKEY *pkey) override
+    {
+        if (!pkey || !tt_mem_writable(pkey, sizeof(PROPERTYKEY))) return E_INVALIDARG;
+        pthread_mutex_lock(&mu_);
+        if (iProp >= items_.size()) { pthread_mutex_unlock(&mu_); return E_INVALIDARG; }
+        *pkey = items_[iProp].key;
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI GetValue(const PROPERTYKEY *key, PROPVARIANT *pv) override
+    {
+        if (!pv || !tt_mem_writable(pv, sizeof(PROPVARIANT))) return E_INVALIDARG;
+        memset(pv, 0, sizeof(*pv));
+        if (!key || !tt_mem_readable(key, sizeof(PROPERTYKEY))) return S_FALSE;
+        std::shared_ptr<Holder> snap;
+        pthread_mutex_lock(&mu_);
+        for (const auto &e : items_) {
+            if (e.key == *key) { snap = e.val; break; }
+        }
+        pthread_mutex_unlock(&mu_);
+        return snap ? copy_pv(pv, &snap->val) : S_FALSE;
+    }
+    HRESULT WINAPI SetValue(const PROPERTYKEY *key, const PROPVARIANT *pv) override
+    {
+        if (!key || !tt_mem_readable(key, sizeof(PROPERTYKEY)) || !pv || !tt_mem_readable(pv, sizeof(PROPVARIANT)))
+            return E_INVALIDARG;
+        auto holder = std::make_shared<Holder>();
+        HRESULT hr = copy_pv(&holder->val, pv);
+        if (hr < 0) return hr;
+        std::shared_ptr<Holder> old;
+        pthread_mutex_lock(&mu_);
+        for (auto &e : items_) {
+            if (e.key == *key) {
+                old = std::move(e.val);
+                e.val = std::move(holder);
+                pthread_mutex_unlock(&mu_);
+                return S_OK;
+            }
+        }
+        if (items_.size() >= 4096) { pthread_mutex_unlock(&mu_); return E_OUTOFMEMORY; }
+        items_.push_back({ *key, std::move(holder) });
+        pthread_mutex_unlock(&mu_);
+        return S_OK;
+    }
+    HRESULT WINAPI Commit() override { return E_NOTIMPL; }
+};
+}   /* namespace tt_mf_ps */
+
 static WINAPI HRESULT tt_CreatePropertyStore(void **store)
 {
-    if (!store) return E_INVALIDARG;
-    *store = nullptr;
-    typedef HRESULT (WINAPI *ps_t)(const GUID *, void **);
-    static const ps_t create_ps = (ps_t)tt_builtin_lookup("propsys", "PSCreateMemoryPropertyStore");
-    if (!create_ps) return E_FAIL;
-    return create_ps(&IID_IPropertyStore_mf, store);
+    if (!store || !tt_mem_writable(store, sizeof(*store))) return E_INVALIDARG;
+    auto *ps = new (std::nothrow) tt_mf_ps::MFPropertyStore;
+    if (!ps) { *store = nullptr; return E_OUTOFMEMORY; }
+    *store = static_cast<tt_mf_ps::IPropertyStore_ *>(ps);
+    return S_OK;
 }
 
 /* ================================================================== plugin control (IMFPluginControl) */

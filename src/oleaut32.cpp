@@ -16,6 +16,7 @@
 #include <unordered_map>
 #include <wchar.h>
 #include <wctype.h>
+extern "C" void tt_com_safe_release(void *);
 
 /* ------------------------------------------------------------------ BSTR */
 
@@ -1229,7 +1230,9 @@ void tt_ole_errorinfo_clear(bool allow_guest)
 {
     IUnknown *p = thread_error_info;
     thread_error_info = NULL;
-    if (p && allow_guest) p->Release();
+    if (p && allow_guest) {
+        tt_com_safe_release(p);
+    }
 }
 
 static WINAPI HRESULT tt_SetErrorInfo(ULONG reserved, IUnknown *ei)

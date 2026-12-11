@@ -28,39 +28,54 @@ namespace {
 /* Answers only our own results, which store their callback in a field. */
 const GUID IID_TT_AsyncResult = { 0x2f1c9a6e, 0x5b3d, 0x4e8a, { 0x9c, 0x71, 0x0d, 0x4e, 0x6b, 0x2a, 0x13, 0xf5 } };
 
-class AsyncResult final : public tt::Com<AsyncResult, IMFAsyncResult_> {
+class AsyncResult final : public IMFAsyncResult_ {
 public:
-    tt::IUnknown *object, *state;
-    IMFAsyncCallback_ *callback;
-    HRESULT status = S_OK;
+    /* Exact binary layout of Windows MFASYNCRESULT / RTWQASYNCRESULT:
+     * vptr at +0, followed by OVERLAPPED, pCallback, hrStatusResult, dwBytesTransferred, hEvent. */
+    ULONG_PTR internal = 0, internal_high = 0;
+    union { struct { DWORD offset, offset_high; } s; void *pointer; } u = {};
+    HANDLE overlapped_event = nullptr;
+    IMFAsyncCallback_ *pCallback = nullptr;
+    HRESULT hrStatusResult = S_OK;
+    DWORD dwBytesTransferred = 0;
+    HANDLE hEvent = nullptr;
+    /* Internal state after the public MFASYNCRESULT prefix. */
+    LONG refs_ = 1;
+    tt::IUnknown *object = nullptr, *state = nullptr;
     bool tracked_lock = false;
     AsyncResult(tt::IUnknown *o, IMFAsyncCallback_ *cb, tt::IUnknown *s);
     ~AsyncResult();
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override
+    {
+        ULONG n = (ULONG)__atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL);
+        if (!n) delete this;
+        return n;
+    }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
         if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
-        if (*piid == IID_TT_AsyncResult) {
+        if (*piid == IID_TT_AsyncResult || *piid == IID_IUnknown || *piid == IID_IMFAsyncResult) {
             *out = this; AddRef(); return S_OK;
         }
-        /* IID_IRtwqAsyncResult and IID_IMFAsyncResult are identical GUIDs. */
-        return qi(*piid, out, { &IID_IMFAsyncResult });
+        return E_NOINTERFACE;
     }
     HRESULT WINAPI GetState(tt::IUnknown **s) override
     {
-        if (!s) return E_INVALIDARG;
+        if (!s || !tt_mem_writable(s, sizeof(*s))) return E_POINTER;
         *s = state;
         if (!state) return E_POINTER;
         state->AddRef();
         return S_OK;
     }
-    HRESULT WINAPI GetStatus() override { return __atomic_load_n(&status, __ATOMIC_ACQUIRE); }
-    HRESULT WINAPI SetStatus(HRESULT hr) override { __atomic_store_n(&status, hr, __ATOMIC_RELEASE); return S_OK; }
+    HRESULT WINAPI GetStatus() override { return __atomic_load_n(&hrStatusResult, __ATOMIC_ACQUIRE); }
+    HRESULT WINAPI SetStatus(HRESULT hr) override { __atomic_store_n(&hrStatusResult, hr, __ATOMIC_RELEASE); return S_OK; }
     HRESULT WINAPI GetObject(tt::IUnknown **o) override
     {
-        if (!o) return E_INVALIDARG;
+        if (!o || !tt_mem_writable(o, sizeof(*o))) return E_POINTER;
         *o = object;
         if (!object) return E_POINTER;
         object->AddRef();
@@ -81,12 +96,20 @@ struct RTWQASYNCRESULT_ {
     HANDLE hEvent;
 };
 static_assert(offsetof(RTWQASYNCRESULT_, pCallback) == (TT_64 ? 40 : 24), "RTWQASYNCRESULT/MFASYNCRESULT layout");
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
+static_assert(offsetof(AsyncResult, internal) == sizeof(void *), "AsyncResult OVERLAPPED offset");
+static_assert(offsetof(AsyncResult, pCallback) == offsetof(RTWQASYNCRESULT_, pCallback), "AsyncResult pCallback offset");
+static_assert(offsetof(AsyncResult, hrStatusResult) == offsetof(RTWQASYNCRESULT_, hrStatusResult), "AsyncResult hrStatusResult offset");
+static_assert(offsetof(AsyncResult, dwBytesTransferred) == offsetof(RTWQASYNCRESULT_, dwBytesTransferred), "AsyncResult dwBytesTransferred offset");
+static_assert(offsetof(AsyncResult, hEvent) == offsetof(RTWQASYNCRESULT_, hEvent), "AsyncResult hEvent offset");
+#pragma GCC diagnostic pop
 
 IMFAsyncCallback_ *result_callback(IMFAsyncResult_ *r)
 {
     AsyncResult *own = nullptr;
     if (r->QueryInterface(IID_TT_AsyncResult, (void **)&own) >= 0 && own) {
-        IMFAsyncCallback_ *cb = own->callback;
+        IMFAsyncCallback_ *cb = own->pCallback;
         own->Release();
         return cb;
     }
@@ -121,7 +144,7 @@ bool platform_starting_up = false;
 bool platform_shutting_down = false;
 
 AsyncResult::AsyncResult(tt::IUnknown *o, IMFAsyncCallback_ *cb, tt::IUnknown *s)
-    : object(o), state(s), callback(cb)
+    : pCallback(cb), object(o), state(s)
 {
     if (o) o->AddRef();
     if (s) s->AddRef();
@@ -139,9 +162,16 @@ AsyncResult::~AsyncResult()
             platform_lock_count -= drop;
         }
     }
+    if (hEvent) {
+        typedef BOOL (WINAPI *close_t)(HANDLE);
+        static void *s_close = nullptr;
+        auto fn = (close_t)tt_cached_builtin(&s_close, "kernel32", "CloseHandle");
+        if (fn) fn(hEvent);
+        hEvent = nullptr;
+    }
     if (object) object->Release();
     if (state) state->Release();
-    if (callback) callback->Release();
+    if (pCallback) pCallback->Release();
 }
 __thread int in_platform_transition = 0;
 struct PlatformEvBox {
