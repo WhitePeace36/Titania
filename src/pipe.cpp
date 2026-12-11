@@ -1449,7 +1449,7 @@ static WINAPI BOOL tt_TransactNamedPipe(HANDLE h, void *in, DWORD in_len, void *
      * ours even when the server has already disconnected again (bug: the read checked the end anew and failed with
      * ERROR_PIPE_NOT_CONNECTED, so crashpad's registration failed) */
     OVERLAPPED_ *o = (OVERLAPPED_ *)ov;
-    if (o) { tt_overlapped_start(o); o->InternalHigh = 0; __atomic_store_n(&o->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE); }
+    if (o) { tt_overlapped_start(o); __atomic_store_n(&o->Internal, (ULONG_PTR)ST_PENDING, __ATOMIC_RELEASE); }
     BOOL r = pipe_io_on(h, ref.get(), fd, out, out_len, read, o, false);
     return r ? TRUE : fail_trace();
 }

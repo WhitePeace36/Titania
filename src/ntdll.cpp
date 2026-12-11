@@ -251,81 +251,62 @@ std::u16string win_name(const std::string &unix_path)
 struct dir_cursor { std::vector<std::string> names; size_t pos = 0; std::u16string mask; bool started = false; };
 pthread_mutex_t dir_lock = PTHREAD_MUTEX_INITIALIZER;
 std::unordered_map<tt_object *, dir_cursor> *dirs;
+uint32_t dir_cursor_count = 0;
 
-static bool is_dos_wild(char16_t c) { return c == u'*' || c == u'?' || c == u'<' || c == u'>' || c == u'"'; }
-static bool match_dos_part(const char16_t *name, const char16_t *name_end, const char16_t *mask, const char16_t *mask_end, int depth)
-{
-    if (depth > 64) return false;
-    while (name < name_end && mask < mask_end) {
-        switch (*mask) {
-        case u'*':
-            mask++;
-            while (mask < mask_end && *mask == u'*') mask++;
-            if (mask == mask_end) return true;
-            while (name < name_end) {
-                char16_t c = *mask == u'"' ? u'.' : *mask;
-                if (!is_dos_wild(c)) {
-                    WCHAR cu = tt_upcase16_hot((WCHAR)c);
-                    while (name < name_end && tt_upcase16_hot((WCHAR)*name) != cu) name++;
-                }
-                if (match_dos_part(name, name_end, mask, mask_end, depth + 1)) return true;
-                ++name;
-            }
-            break;
-        case u'<': {
-            bool had_dot = false;
-            ++mask;
-            while (name < name_end) {
-                const char16_t *next_dot = name;
-                while (next_dot < name_end && *next_dot != u'.') ++next_dot;
-                if (next_dot == name_end && had_dot) break;
-                if (next_dot < name_end) { had_dot = true; ++next_dot; }
-                if (mask < mask_end) {
-                    while (name < next_dot) {
-                        char16_t c = *mask == u'"' ? u'.' : *mask;
-                        if (!is_dos_wild(c)) {
-                            WCHAR cu = tt_upcase16_hot((WCHAR)c);
-                            while (name < next_dot && tt_upcase16_hot((WCHAR)*name) != cu) name++;
-                        }
-                        if (match_dos_part(name, name_end, mask, mask_end, depth + 1)) return true;
-                        ++name;
-                    }
-                }
-                name = next_dot;
-            }
-            break;
-        }
-        case u'?':
-            mask++; name++;
-            break;
-        case u'>':
-            mask++;
-            if (*name == u'.') {
-                while (mask < mask_end && *mask == u'>') mask++;
-                if (mask == mask_end) name++;
-            } else {
-                name++;
-            }
-            break;
-        default: {
-            char16_t c = *mask == u'"' ? u'.' : *mask;
-            if (tt_upcase16_hot((WCHAR)c) != tt_upcase16_hot((WCHAR)*name)) return false;
-            mask++; name++;
-            break;
-        }
-        }
-    }
-    while (mask < mask_end && (*mask == u'*' || *mask == u'<' || *mask == u'"' || *mask == u'>')) mask++;
-    return name == name_end && mask == mask_end;
-}
 bool wild_match(const std::u16string &mask, const std::string &name)
 {
     if (mask.empty() || mask == u"*") return true;
     std::u16string wn = wide(name);
-    size_t len = wn.size();
+    size_t n = wn.size();
     /* Windows special-cases ".." as "." for DOS wildcard matching */
-    if (len == 2 && wn[0] == u'.' && wn[1] == u'.') len = 1;
-    return match_dos_part(wn.data(), wn.data() + len, mask.data(), mask.data() + mask.size(), 0);
+    if (n == 2 && wn[0] == u'.' && wn[1] == u'.') n = 1;
+    int last_dot = -1;
+    for (size_t i = 0; i < n; i++) if (wn[i] == u'.') last_dot = (int)i;
+    /* O(N*M) iterative DP for Windows FsRtlIsNameInExpression DOS wildcards (*, ?, <, >, ") */
+    std::vector<uint8_t> cur(n + 1, 0), nxt(n + 1, 0);
+    cur[0] = 1;
+    for (char16_t mc : mask) {
+        std::fill(nxt.begin(), nxt.end(), 0);
+        if (mc == u'*') {
+            bool seen = false;
+            for (size_t i = 0; i <= n; i++) {
+                if (cur[i]) seen = true;
+                if (seen) nxt[i] = 1;
+            }
+        } else if (mc == u'<') {
+            bool seen = false;
+            for (size_t i = 0; i <= n; i++) {
+                if (cur[i]) seen = true;
+                if (seen) nxt[i] = 1;
+                if (i < n && wn[i] == u'.' && (int)i == last_dot && i + 1 < n) seen = false;
+            }
+        } else if (mc == u'?') {
+            for (size_t i = 0; i < n; i++) if (cur[i]) nxt[i + 1] = 1;
+        } else if (mc == u'>') {
+            for (size_t i = 0; i <= n; i++) {
+                if (!cur[i]) continue;
+                if (i == n) nxt[n] = 1;
+                else if (wn[i] == u'.') {
+                    nxt[i] = 1;
+                    if ((int)i < last_dot) nxt[i + 1] = 1;
+                } else {
+                    nxt[i + 1] = 1;
+                }
+            }
+        } else if (mc == u'"') {
+            for (size_t i = 0; i <= n; i++) {
+                if (!cur[i]) continue;
+                if (i == n) nxt[n] = 1;
+                else if (wn[i] == u'.') nxt[i + 1] = 1;
+            }
+        } else {
+            WCHAR cu = tt_upcase16_hot((WCHAR)mc);
+            for (size_t i = 0; i < n; i++)
+                if (cur[i] && tt_upcase16_hot((WCHAR)wn[i]) == cu) nxt[i + 1] = 1;
+        }
+        cur.swap(nxt);
+    }
+    return cur[n] != 0;
 }
 
 /* ---- registry paths ---- */
@@ -731,8 +712,9 @@ static WINAPI NTSTATUS_ tt_NtClose(HANDLE h)
 }
 void tt_nt_dir_object_destroyed(tt_object *o)
 {
+    if (!o || !__atomic_load_n(&dir_cursor_count, __ATOMIC_ACQUIRE)) return;
     tt::ScopedLock l(dir_lock);
-    if (dirs) dirs->erase(o);
+    if (dirs && dirs->erase(o)) __atomic_sub_fetch(&dir_cursor_count, 1, __ATOMIC_RELEASE);
 }
 
 /* FILE_BASIC/STANDARD/... layouts (x64) */
@@ -1334,7 +1316,9 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
         dirs = new (std::nothrow) std::unordered_map<tt_object *, dir_cursor>();
         if (!dirs) return io->Status = ST_NO_MEMORY;
     }
-    dir_cursor &c = (*dirs)[o.get()];
+    auto ins = dirs->emplace(o.get(), dir_cursor{});
+    if (ins.second) __atomic_add_fetch(&dir_cursor_count, 1, __ATOMIC_RELEASE);
+    dir_cursor &c = ins.first->second;
     bool first = !c.started;
     if (!c.started || restart) {
         std::u16string prev_mask = c.mask;

@@ -1800,36 +1800,22 @@ static WINAPI NTSTATUS tt_NtQueryInstallUILanguage(WORD *lang)
 
 static void *map_nls_section(size_t sz, ULONG cp_id)
 {
-    typedef NTSTATUS (WINAPI *cs_t)(HANDLE *, DWORD, const void *, const int64_t *, ULONG, ULONG, HANDLE);
-    typedef NTSTATUS (WINAPI *mv_t)(HANDLE, HANDLE, void **, ULONG_PTR, SIZE_T, const int64_t *, SIZE_T *, int, ULONG, ULONG);
-    typedef NTSTATUS (WINAPI *uv_t)(HANDLE, void *);
-    typedef NTSTATUS (WINAPI *cl_t)(HANDLE);
-    auto pCS = (cs_t)tt_builtin_lookup("ntdll", "NtCreateSection");
-    auto pMV = (mv_t)tt_builtin_lookup("ntdll", "NtMapViewOfSection");
-    auto pUV = (uv_t)tt_builtin_lookup("ntdll", "NtUnmapViewOfSection");
-    auto pCL = (cl_t)tt_builtin_lookup("ntdll", "NtClose");
-    if (!pCS || !pMV || !pUV || !pCL) return nullptr;
-    HANDLE sec = nullptr;
-    int64_t li = (int64_t)sz;
-    if (pCS(&sec, 6u /* SECTION_MAP_READ|WRITE */, nullptr, &li, 4u /* PAGE_READWRITE */, 0x08000000u /* SEC_COMMIT */, nullptr) < 0 || !sec)
-        return nullptr;
-    void *rw = nullptr;
-    SIZE_T vsz = sz;
-    if (pMV(sec, (HANDLE)(intptr_t)-1, &rw, 0, 0, nullptr, &vsz, 2 /* ViewUnmap */, 0, 4u /* PAGE_READWRITE */) >= 0 && rw) {
-        uint16_t *w = (uint16_t *)rw;
-        w[0] = 13;
-        w[1] = (uint16_t)(cp_id ? cp_id : 1252);
-        w[2] = 1;
-        w[3] = 0x3F;
-        w[4] = 0x3F;
-        for (int i = 0; i < 256; i++) w[16 + i] = (uint16_t)i;
-        pUV((HANDLE)(intptr_t)-1, rw);
-    }
-    void *ro = nullptr;
-    vsz = sz;
-    NTSTATUS st = pMV(sec, (HANDLE)(intptr_t)-1, &ro, 0, 0, nullptr, &vsz, 2, 0, 2u /* PAGE_READONLY */);
-    pCL(sec);
-    return st >= 0 ? ro : nullptr;
+    int fd = memfd_create("nls", MFD_CLOEXEC);
+    if (fd < 0) return nullptr;
+    uint16_t hdr[272] = {};
+    hdr[0] = 13;
+    hdr[1] = (uint16_t)(cp_id ? cp_id : 1252u);
+    hdr[2] = 1;
+    hdr[3] = 0x3F;
+    hdr[4] = 0x3F;
+    for (int i = 0; i < 256; i++) hdr[16 + i] = (uint16_t)i;
+    if (!tt_fd_fill(fd, sz)) { close(fd); return nullptr; }
+    ssize_t wr;
+    do { wr = pwrite(fd, hdr, sizeof hdr, 0); } while (wr < 0 && errno == EINTR);
+    if (wr != (ssize_t)sizeof hdr) { close(fd); return nullptr; }
+    void *ro = tt_map_view_raw(fd, sz, 2u /* PAGE_READONLY */, nullptr, nullptr, 4u /* FILE_MAP_READ */, 0, sz, nullptr, 0, nullptr);
+    close(fd);
+    return ro;
 }
 
 static WINAPI NTSTATUS tt_NtGetNlsSectionPtr(ULONG type, ULONG id, void *unknown, void **ptr, SIZE_T *size)
