@@ -5895,16 +5895,6 @@ struct ScriptRuntimeState {
     LONG *vct_refs = nullptr;
     ComBox<ScriptDispatchObj> obj_proto, arr_proto, fn_proto, str_proto, num_proto, bool_proto, err_proto, date_proto, regexp_proto;
 
-    void clear_protos()
-    {
-        ComBox<ScriptDispatchObj> p0, p1, p2, p3, p4, p5, p6, p7, p8;
-        pthread_mutex_lock(&mu);
-        p0.swap(obj_proto); p1.swap(arr_proto); p2.swap(fn_proto);
-        p3.swap(str_proto); p4.swap(num_proto); p5.swap(bool_proto);
-        p6.swap(err_proto); p7.swap(date_proto); p8.swap(regexp_proto);
-        pthread_mutex_unlock(&mu);
-    }
-
     ~ScriptRuntimeState()
     {
         ComBox<IActiveScriptSite_> s;
@@ -6057,6 +6047,10 @@ static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr
                                  const std::u16string &code, bool is_expr, VARIANT *out, int depth);
 static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::shared_ptr<ScriptRuntimeState> &st,
                                       const std::u16string &code, bool is_expr, VARIANT *out, ScriptFlow *flow, int depth);
+static HRESULT script_raise_error(const std::shared_ptr<ScriptRuntimeState> &st, HRESULT scode,
+                                  const std::u16string &src, bool has_src,
+                                  const std::u16string &desc, bool has_desc,
+                                  const std::u16string &help_file = {}, DWORD help_ctx = 0);
 static HRESULT script_eval_expr(ScriptDispatchObj *scope, const std::shared_ptr<ScriptRuntimeState> &st,
                                 const std::u16string &expr, VARIANT *out, int depth);
 static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIANT *this_val,
@@ -6594,6 +6588,10 @@ public:
                 if (SUCCEEDED(hr)) {
                     if (flow.kind == ScriptFlow::RETURN) {
                         if (pvarRes) { tt_VariantClear(pvarRes); tt_VariantCopy(pvarRes, &flow.val); }
+                    } else if (flow.kind == ScriptFlow::THROW) {
+                        hr = script_raise_error(state_, flow.throw_hr ? flow.throw_hr : E_FAIL,
+                                                u"Microsoft JScript runtime error", true,
+                                                u"Exception thrown and not caught", true);
                     } else if (is_vbs() && !is_sub && !pname.empty() && pvarRes) {
                         tt_VariantClear(pvarRes);
                         frame->get_member(pname, pvarRes);
@@ -6900,7 +6898,7 @@ static DWORD script_host_grfdex(const std::shared_ptr<ScriptRuntimeState> &st, D
 static HRESULT script_raise_error(const std::shared_ptr<ScriptRuntimeState> &st, HRESULT scode,
                                   const std::u16string &src, bool has_src,
                                   const std::u16string &desc, bool has_desc,
-                                  const std::u16string &help_file = {}, DWORD help_ctx = 0)
+                                  const std::u16string &help_file, DWORD help_ctx)
 {
     ComBox<IActiveScriptSite_> site_ref;
     bool resume_next = false;
@@ -6920,9 +6918,11 @@ static HRESULT script_raise_error(const std::shared_ptr<ScriptRuntimeState> &st,
     }
     if (resume_next) return S_OK;
     if (site_ref) {
-        auto *err = new ActiveScriptErrorObj(scode, src, has_src, desc, has_desc, help_file, help_ctx);
-        site_ref->ptr->OnScriptError(static_cast<IUnknown *>(err));
-        err->Release();
+        auto *err = new (std::nothrow) ActiveScriptErrorObj(scode, src, has_src, desc, has_desc, help_file, help_ctx);
+        if (err) {
+            site_ref->ptr->OnScriptError(static_cast<IUnknown *>(err));
+            err->Release();
+        }
     }
     return scode;
 }
@@ -7450,6 +7450,22 @@ static uint32_t script_to_uint32(double d)
     return (uint32_t)script_to_int32(d);
 }
 
+static LONG script_double_to_long(double d)
+{
+    if (!std::isfinite(d)) return 0;
+    double tr = std::trunc(d);
+    if (tr <= (double)INT32_MIN) return INT32_MIN;
+    if (tr >= (double)INT32_MAX) return INT32_MAX;
+    return (LONG)tr;
+}
+
+static bool script_sa_is_variant(SAFEARRAY *psa, UINT want_dims)
+{
+    if (!psa || !tt_mem_readable(psa, sizeof(SAFEARRAY))) return false;
+    if (want_dims && psa->cDims != (USHORT)want_dims) return false;
+    return (psa->fFeatures & 0x0800u /* FADF_VARIANT */) != 0;
+}
+
 static void script_set_number(VARIANT *out, double r, bool prefer_i2 = false, bool force_r8 = false)
 {
     tt_VariantInit(out);
@@ -7789,7 +7805,8 @@ static bool script_parse_func_expr(const std::u16string &t, const std::shared_pt
         auto tp = script_trim(p);
         if (!tp.empty()) params.push_back(std::move(tp));
     }
-    auto *fn = new ScriptDispatchObj(st, u"Function");
+    auto *fn = new (std::nothrow) ScriptDispatchObj(st, u"Function");
+    if (!fn) return false;
     if (st) {
         ComBox<ScriptDispatchObj> fp;
         pthread_mutex_lock(&st->mu);
@@ -7798,7 +7815,8 @@ static bool script_parse_func_expr(const std::u16string &t, const std::shared_pt
         if (fp) fn->set_proto(fp->ptr);
     }
     fn->set_proc(script_trim(t.substr(lb + 1, t.size() - lb - 2)), std::move(params), false, u"", false, closure);
-    auto *proto = new ScriptDispatchObj(st, u"Object");
+    auto *proto = new (std::nothrow) ScriptDispatchObj(st, u"Object");
+    if (!proto) { fn->Release(); return false; }
     if (st) {
         ComBox<ScriptDispatchObj> op;
         pthread_mutex_lock(&st->mu);
@@ -7816,13 +7834,22 @@ static bool script_parse_func_expr(const std::u16string &t, const std::shared_pt
     return true;
 }
 
+constexpr size_t SCRIPT_ARR_LOOP_CAP = 65536;
+
+static size_t script_clamp_arr_len(double d)
+{
+    if (!std::isfinite(d) || d <= 0.0) return 0;
+    if (d >= 2147483647.0) return 0x7FFFFFFFu;
+    return (size_t)d;
+}
+
 static size_t script_arr_len(ScriptDispatchObj *arr)
 {
     VARIANT lv; tt_VariantInit(&lv);
     size_t len = 0;
     if (arr && arr->get_member(u"length", &lv)) {
         double d = 0.0;
-        if (script_to_number(lv, &d, false) && std::isfinite(d) && d > 0.0) len = (size_t)d;
+        if (script_to_number(lv, &d, false)) len = script_clamp_arr_len(d);
     }
     tt_VariantClear(&lv);
     return len;
@@ -7831,6 +7858,7 @@ static size_t script_arr_len(ScriptDispatchObj *arr)
 static void script_arr_set_len(ScriptDispatchObj *arr, size_t len)
 {
     if (!arr) return;
+    if (len > 0x7FFFFFFFu) len = 0x7FFFFFFFu;
     VARIANT lv; tt_VariantInit(&lv);
     lv.vt = VT_I4; lv.lVal = (LONG)len;
     arr->set_member(u"length", lv, false, false, false, {}, false);
@@ -8097,7 +8125,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         if (!a) return E_OUTOFMEMORY;
         if (args.size() == 1 && script_is_numeric_vt(args[0].vt)) {
             double len = arg_num(0, 0.0);
-            script_arr_set_len(a, (std::isfinite(len) && len >= 0.0) ? (size_t)len : 0);
+            script_arr_set_len(a, script_clamp_arr_len(len));
         } else {
             for (size_t i = 0; i < args.size(); i++) {
                 char ib[32]; snprintf(ib, sizeof ib, "%zu", i);
@@ -8281,7 +8309,8 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         size_t len = script_arr_len(a);
         if (len > 0) {
             if (out) a->get_member(u"0", out);
-            for (size_t i = 1; i < len; i++) {
+            size_t lim = std::min(len, SCRIPT_ARR_LOOP_CAP);
+            for (size_t i = 1; i < lim; i++) {
                 char ib1[32], ib0[32];
                 snprintf(ib1, sizeof ib1, "%zu", i);
                 snprintf(ib0, sizeof ib0, "%zu", i - 1);
@@ -8290,7 +8319,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
                 else a->delete_member(ascii_to_u16(ib0));
                 tt_VariantClear(&v);
             }
-            char ibl[32]; snprintf(ibl, sizeof ibl, "%zu", len - 1);
+            char ibl[32]; snprintf(ibl, sizeof ibl, "%zu", lim - 1);
             a->delete_member(ascii_to_u16(ibl));
             script_arr_set_len(a, len - 1);
         }
@@ -8301,7 +8330,8 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         auto *a = get_this_sd();
         if (!a) return S_OK;
         size_t len = script_arr_len(a), add = args.size();
-        for (size_t i = len; i > 0; i--) {
+        size_t lim = std::min(len, SCRIPT_ARR_LOOP_CAP);
+        for (size_t i = lim; i > 0; i--) {
             char s1[32], s2[32];
             snprintf(s1, sizeof s1, "%zu", i - 1);
             snprintf(s2, sizeof s2, "%zu", i - 1 + add);
@@ -8351,7 +8381,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         if (s > (int64_t)len) s = (int64_t)len;
         if (e > (int64_t)len) e = (int64_t)len;
         size_t n = 0;
-        for (int64_t i = s; i < e && a; i++) {
+        for (int64_t i = s; i < e && a && n < SCRIPT_ARR_LOOP_CAP; i++) {
             char sk[32], dk[32]; snprintf(sk, sizeof sk, "%lld", (long long)i); snprintf(dk, sizeof dk, "%zu", n++);
             VARIANT v; tt_VariantInit(&v);
             if (a->get_member(ascii_to_u16(sk), &v)) r->set_member(ascii_to_u16(dk), v, false);
@@ -8366,7 +8396,8 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         auto *a = get_this_sd();
         if (!a) return S_OK;
         size_t len = script_arr_len(a);
-        for (size_t i = 0; i < len / 2; i++) {
+        size_t half = std::min(len / 2, SCRIPT_ARR_LOOP_CAP);
+        for (size_t i = 0; i < half; i++) {
             char k1[32], k2[32]; snprintf(k1, sizeof k1, "%zu", i); snprintf(k2, sizeof k2, "%zu", len - 1 - i);
             VARIANT v1, v2; tt_VariantInit(&v1); tt_VariantInit(&v2);
             bool h1 = a->get_member(ascii_to_u16(k1), &v1);
@@ -8387,7 +8418,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         size_t n = 0;
         auto append_arr = [&](ScriptDispatchObj *src) {
             size_t sl = script_arr_len(src);
-            for (size_t i = 0; i < sl; i++) {
+            for (size_t i = 0; i < sl && n < SCRIPT_ARR_LOOP_CAP; i++) {
                 char sk[32], dk[32]; snprintf(sk, sizeof sk, "%zu", i); snprintf(dk, sizeof dk, "%zu", n++);
                 VARIANT v; tt_VariantInit(&v);
                 if (src->get_member(ascii_to_u16(sk), &v)) r->set_member(ascii_to_u16(dk), v, false);
@@ -8441,7 +8472,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         auto *a = get_this_sd();
         LONG found = -1;
         if (a && !args.empty()) {
-            size_t len = script_arr_len(a);
+            size_t len = std::min(script_arr_len(a), SCRIPT_ARR_LOOP_CAP);
             if (bid == JSB_ARR_INDEXOF) {
                 for (size_t i = 0; i < len; i++) {
                     char sk[32]; snprintf(sk, sizeof sk, "%zu", i);
@@ -8469,7 +8500,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         auto *rem = script_make_js_obj(st, u"Array");
         if (!rem) { if (a) a->Release(); return E_OUTOFMEMORY; }
         if (a) {
-            size_t len = script_arr_len(a);
+            size_t len = std::min(script_arr_len(a), SCRIPT_ARR_LOOP_CAP);
             int64_t start = !args.empty() ? (int64_t)script_to_int32(arg_num(0, 0.0)) : 0;
             if (start < 0) start = std::max<int64_t>(0, (int64_t)len + start);
             if (start > (int64_t)len) start = (int64_t)len;
@@ -8667,7 +8698,13 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             return S_OK;
         }
         bool neg = d < 0.0;
-        uint64_t u = (uint64_t)fabs(std::trunc(d));
+        double tr = fabs(std::trunc(d));
+        if (!(tr < 18446744073709551616.0)) {
+            VARIANT nv; script_set_number(&nv, d);
+            out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_to_string(nv, false));
+            return S_OK;
+        }
+        uint64_t u = (uint64_t)tr;
         static const char *digs = "0123456789abcdefghijklmnopqrstuvwxyz";
         std::string r;
         if (u == 0) r = "0";
@@ -8710,13 +8747,13 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         DWORD hctx = 0;
         if (!args.empty()) {
             double dv = 0.0; script_to_number(args[0], &dv, true);
-            LONG cv = (LONG)dv;
+            LONG cv = script_double_to_long(dv);
             sc = (cv > 0 && cv <= 0xFFFF) ? (HRESULT)(0x800A0000u | (uint32_t)cv) : (HRESULT)cv;
         }
         if (args.size() >= 2 && args[1].vt == VT_BSTR && args[1].bstrVal) safe_read_wstr(args[1].bstrVal, &src, true);
         if (args.size() >= 3 && args[2].vt == VT_BSTR && args[2].bstrVal) safe_read_wstr(args[2].bstrVal, &desc, true);
         if (args.size() >= 4 && args[3].vt == VT_BSTR && args[3].bstrVal) safe_read_wstr(args[3].bstrVal, &help, true);
-        if (args.size() >= 5) { double dv = 0.0; script_to_number(args[4], &dv, true); hctx = (DWORD)(LONG)dv; }
+        if (args.size() >= 5) { double dv = 0.0; script_to_number(args[4], &dv, true); hctx = (DWORD)script_double_to_long(dv); }
         return script_raise_error(st, sc, src, true, desc, true, help, hctx);
     }
     default:
@@ -8823,7 +8860,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         if (st) {
             pthread_mutex_lock(&st->mu);
             prev = st->lcid;
-            if (!args.empty()) st->lcid = (LCID)(LONG)a_num(0, (double)prev);
+            if (!args.empty()) st->lcid = (LCID)script_double_to_long(a_num(0, (double)prev));
             pthread_mutex_unlock(&st->mu);
         }
         return ret_i4((LONG)prev);
@@ -8898,18 +8935,18 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
     if (script_ieq(name, u"cbool") && args.size() == 1) return ret_bool(script_to_bool(args[0], true));
     if (script_ieq(name, u"cbyte") && args.size() == 1) {
         double d = rint(a_num(0));
-        if (d < 0.0 || d > 255.0) return vbs_err(6, u"Overflow");
+        if (!(d >= 0.0 && d <= 255.0)) return vbs_err(6, u"Overflow");
         if (out) { out->vt = VT_UI1; out->bVal = (BYTE)d; }
         return true;
     }
     if (script_ieq(name, u"cint") && args.size() == 1) {
         double d = rint(a_num(0));
-        if (d < -32768.0 || d > 32767.0) return vbs_err(6, u"Overflow");
+        if (!(d >= -32768.0 && d <= 32767.0)) return vbs_err(6, u"Overflow");
         return ret_i2((SHORT)d);
     }
     if (script_ieq(name, u"clng") && args.size() == 1) {
         double d = rint(a_num(0));
-        if (d < (double)INT32_MIN || d > (double)INT32_MAX) return vbs_err(6, u"Overflow");
+        if (!(d >= (double)INT32_MIN && d <= (double)INT32_MAX)) return vbs_err(6, u"Overflow");
         return ret_i4((LONG)d);
     }
     if (script_ieq(name, u"csng") && args.size() == 1) {
@@ -8918,7 +8955,9 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
     }
     if (script_ieq(name, u"cdbl") && args.size() == 1) return ret_r8(a_num(0));
     if (script_ieq(name, u"ccur") && args.size() == 1) {
-        if (out) { out->vt = VT_CY; out->cyVal.int64 = llround(a_num(0) * 10000.0); }
+        double d = a_num(0);
+        if (!std::isfinite(d) || fabs(d) > 922337203685477.0) return vbs_err(6, u"Overflow");
+        if (out) { out->vt = VT_CY; out->cyVal.int64 = llround(d * 10000.0); }
         return true;
     }
     if (script_ieq(name, u"cdate") && args.size() == 1) {
@@ -8936,14 +8975,14 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
     if (script_ieq(name, u"left") && args.size() >= 2) {
         if (args[0].vt == VT_NULL) { if (out) out->vt = VT_NULL; return true; }
         std::u16string s = a_str(0);
-        LONG n = (LONG)a_num(1);
+        LONG n = script_double_to_long(a_num(1));
         if (n < 0) return vbs_err(5, u"Invalid procedure call or argument");
         return ret_bstr(s.substr(0, (size_t)std::min<size_t>((size_t)n, s.size())));
     }
     if (script_ieq(name, u"right") && args.size() >= 2) {
         if (args[0].vt == VT_NULL) { if (out) out->vt = VT_NULL; return true; }
         std::u16string s = a_str(0);
-        LONG n = (LONG)a_num(1);
+        LONG n = script_double_to_long(a_num(1));
         if (n < 0) return vbs_err(5, u"Invalid procedure call or argument");
         size_t take = std::min<size_t>((size_t)n, s.size());
         return ret_bstr(s.substr(s.size() - take, take));
@@ -8951,12 +8990,12 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
     if (script_ieq(name, u"mid") && args.size() >= 2) {
         if (args[0].vt == VT_NULL) { if (out) out->vt = VT_NULL; return true; }
         std::u16string s = a_str(0);
-        LONG start = (LONG)a_num(1);
+        LONG start = script_double_to_long(a_num(1));
         if (start < 1) return vbs_err(5, u"Invalid procedure call or argument");
         size_t pos = (size_t)(start - 1);
         if (pos >= s.size()) return ret_bstr(u"");
         if (args.size() >= 3 && args[2].vt != VT_ERROR) {
-            LONG len = (LONG)a_num(2);
+            LONG len = script_double_to_long(a_num(2));
             if (len < 0) return vbs_err(5, u"Invalid procedure call or argument");
             return ret_bstr(s.substr(pos, (size_t)len));
         }
@@ -8991,13 +9030,13 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         bool has_start = (args.size() >= 3 && (args.size() == 4 || script_is_numeric_vt(args[0].vt) || args[0].vt == VT_EMPTY || args[0].vt == VT_NULL || args[0].vt == VT_BOOL));
         if (has_start) {
             if (args[0].vt == VT_NULL) { if (out) out->vt = VT_NULL; return true; }
-            start = (LONG)a_num(0, 1.0);
+            start = script_double_to_long(a_num(0, 1.0));
             s1i = 1; s2i = 2; cmpi = 3;
         }
         if (start < 1) return vbs_err(5, u"Invalid procedure call or argument");
         if (args[s1i].vt == VT_NULL || args[s2i].vt == VT_NULL) { if (out) out->vt = VT_NULL; return true; }
         std::u16string s1 = a_str(s1i), s2 = a_str(s2i);
-        LONG cmp = (cmpi < args.size() && args[cmpi].vt != VT_ERROR) ? (LONG)a_num(cmpi, 0.0) : 0;
+        LONG cmp = (cmpi < args.size() && args[cmpi].vt != VT_ERROR) ? script_double_to_long(a_num(cmpi, 0.0)) : 0;
         if (cmp != 0 && cmp != 1) return vbs_err(5, u"Invalid procedure call or argument");
         if (s1.empty() || (size_t)(start - 1) >= s1.size()) return ret_i4(0);
         if (s2.empty()) return ret_i4(start);
@@ -9013,8 +9052,8 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         if (args.size() < 2) return vbs_err(450, u"Wrong number of arguments");
         if (args[0].vt == VT_NULL || args[1].vt == VT_NULL) { if (out) out->vt = VT_NULL; return true; }
         std::u16string s1 = a_str(0), s2 = a_str(1);
-        LONG start = (args.size() >= 3 && args[2].vt != VT_ERROR) ? (LONG)a_num(2, -1.0) : -1;
-        LONG cmp = (args.size() >= 4 && args[3].vt != VT_ERROR) ? (LONG)a_num(3, 0.0) : 0;
+        LONG start = (args.size() >= 3 && args[2].vt != VT_ERROR) ? script_double_to_long(a_num(2, -1.0)) : -1;
+        LONG cmp = (args.size() >= 4 && args[3].vt != VT_ERROR) ? script_double_to_long(a_num(3, 0.0)) : 0;
         if ((start == 0 || start < -1) || (cmp != 0 && cmp != 1)) return vbs_err(5, u"Invalid procedure call or argument");
         if (s1.empty()) return ret_i4(0);
         size_t max_pos = (start == -1) ? s1.size() : (size_t)start;
@@ -9027,9 +9066,9 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
     }
     if (script_ieq(name, u"replace") && args.size() >= 3) {
         std::u16string s = a_str(0), find_s = a_str(1), rep_s = a_str(2);
-        LONG start = (args.size() >= 4 && args[3].vt != VT_ERROR) ? (LONG)a_num(3, 1.0) : 1;
-        LONG count = (args.size() >= 5 && args[4].vt != VT_ERROR) ? (LONG)a_num(4, -1.0) : -1;
-        LONG cmp = (args.size() >= 6 && args[5].vt != VT_ERROR) ? (LONG)a_num(5, 0.0) : 0;
+        LONG start = (args.size() >= 4 && args[3].vt != VT_ERROR) ? script_double_to_long(a_num(3, 1.0)) : 1;
+        LONG count = (args.size() >= 5 && args[4].vt != VT_ERROR) ? script_double_to_long(a_num(4, -1.0)) : -1;
+        LONG cmp = (args.size() >= 6 && args[5].vt != VT_ERROR) ? script_double_to_long(a_num(5, 0.0)) : 0;
         if (start < 1) return vbs_err(5, u"Invalid procedure call or argument");
         if ((size_t)(start - 1) >= s.size()) return ret_bstr(u"");
         std::u16string sub = s.substr((size_t)(start - 1));
@@ -9052,21 +9091,21 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
     if (script_ieq(name, u"strcomp") && args.size() >= 2) {
         if (args[0].vt == VT_NULL || args[1].vt == VT_NULL) { if (out) out->vt = VT_NULL; return true; }
         std::u16string a = a_str(0), b = a_str(1);
-        LONG cmp = (args.size() >= 3 && args[2].vt != VT_ERROR) ? (LONG)a_num(2, 0.0) : 0;
+        LONG cmp = (args.size() >= 3 && args[2].vt != VT_ERROR) ? script_double_to_long(a_num(2, 0.0)) : 0;
         if (cmp == 1) { a = script_ascii_lower(a); b = script_ascii_lower(b); }
         return ret_i2(a < b ? -1 : a > b ? 1 : 0);
     }
     if (script_ieq(name, u"space") && args.size() == 1) {
-        LONG n = (LONG)a_num(0);
+        LONG n = script_double_to_long(a_num(0));
         if (n < 0) return vbs_err(5, u"Invalid procedure call or argument");
         return ret_bstr(std::u16string((size_t)std::min<LONG>(n, 65536), u' '));
     }
     if (script_ieq(name, u"string") && args.size() == 2) {
-        LONG n = (LONG)a_num(0);
+        LONG n = script_double_to_long(a_num(0));
         if (n < 0) return vbs_err(5, u"Invalid procedure call or argument");
         char16_t ch = 0;
         if (args[1].vt == VT_BSTR) { std::u16string cs = a_str(1); if (!cs.empty()) ch = cs[0]; }
-        else ch = (char16_t)((uint32_t)(LONG)a_num(1) & 0xFFu);
+        else ch = (char16_t)((uint32_t)script_double_to_long(a_num(1)) & 0xFFu);
         return ret_bstr(std::u16string((size_t)std::min<LONG>(n, 65536), ch));
     }
     if (script_ieq(name, u"strreverse") && args.size() == 1) {
@@ -9080,7 +9119,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         return ret_i2((SHORT)(uint16_t)s[0]);
     }
     if (script_ieq(name, u"chr") || script_ieq(name, u"chrw")) {
-        LONG c = (LONG)a_num(0);
+        LONG c = script_double_to_long(a_num(0));
         char16_t ch = (char16_t)(c & 0xFFFF);
         if (out) { out->vt = VT_BSTR; out->bstrVal = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(&ch), 1); }
         return true;
@@ -9088,7 +9127,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
 
     /* Date / Time functions */
     if (script_ieq(name, u"dateserial") && args.size() == 3) {
-        int y = (int)a_num(0), m = (int)a_num(1), d = (int)a_num(2);
+        int y = (int)script_double_to_long(a_num(0)), m = (int)script_double_to_long(a_num(1)), d = (int)script_double_to_long(a_num(2));
         if (y >= 0 && y < 30) y += 2000;
         else if (y >= 30 && y < 100) y += 1900;
         /* Normalize month/day via days arithmetic */
@@ -9100,7 +9139,9 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         return ret_date((double)days);
     }
     if (script_ieq(name, u"timeserial") && args.size() == 3) {
-        int64_t secs = (int64_t)a_num(0) * 3600 + (int64_t)a_num(1) * 60 + (int64_t)a_num(2);
+        int64_t secs = (int64_t)script_double_to_long(a_num(0)) * 3600 +
+                       (int64_t)script_double_to_long(a_num(1)) * 60 +
+                       (int64_t)script_double_to_long(a_num(2));
         return ret_date((double)secs / 86400.0);
     }
     if (script_ieq(name, u"year") || script_ieq(name, u"month") || script_ieq(name, u"day") ||
@@ -9126,7 +9167,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         if (script_ieq(name, u"hour")) return ret_i2((SHORT)hh);
         if (script_ieq(name, u"minute")) return ret_i2((SHORT)mm);
         if (script_ieq(name, u"second")) return ret_i2((SHORT)ss);
-        int fdow = (args.size() >= 2 && args[1].vt != VT_ERROR) ? (int)a_num(1, 1.0) : 1;
+        int fdow = (args.size() >= 2 && args[1].vt != VT_ERROR) ? (int)script_double_to_long(a_num(1, 1.0)) : 1;
         if (fdow == 0) fdow = 1;
         if (fdow < 1 || fdow > 7) return vbs_err(5, u"Invalid procedure call or argument");
         return ret_i2((SHORT)(((dow - fdow + 7) % 7) + 1));
@@ -9157,7 +9198,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         else if (iv == u"y" || iv == u"d") res = (int64_t)std::trunc(d2) - (int64_t)std::trunc(d1);
         else if (iv == u"w") res = (int64_t)std::trunc((ld2 - ld1) / 7.0);
         else if (iv == u"ww") {
-            int fdow = (args.size() >= 4 && args[3].vt != VT_ERROR) ? (int)a_num(3, 1.0) : 1;
+            int fdow = (args.size() >= 4 && args[3].vt != VT_ERROR) ? (int)script_double_to_long(a_num(3, 1.0)) : 1;
             if (fdow == 0) fdow = 1;
             int64_t w1 = ((int64_t)std::trunc(d1) - ((dow1 - fdow + 7) % 7)) / 7;
             int64_t w2 = ((int64_t)std::trunc(d2) - ((dow2 - fdow + 7) % 7)) / 7;
@@ -9215,7 +9256,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
     if (script_ieq(name, u"log") && args.size() == 1) return ret_r8(log(a_num(0)));
     if (script_ieq(name, u"round") && args.size() >= 1) {
         double v = a_num(0);
-        int dec = args.size() >= 2 ? (int)a_num(1, 0.0) : 0;
+        int dec = args.size() >= 2 ? (int)script_double_to_long(a_num(1, 0.0)) : 0;
         double f = pow(10.0, (double)dec);
         return ret_r8(rint(v * f) / f);
     }
@@ -9223,6 +9264,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         if (args[0].vt == VT_NULL) { if (out) out->vt = VT_NULL; return true; }
         char buf[32];
         double d = rint(a_num(0));
+        if (!(d >= (double)INT32_MIN && d <= (double)INT32_MAX)) return vbs_err(6, u"Overflow");
         if (args[0].vt == VT_I2 || (d >= -32768.0 && d <= 32767.0 && args[0].vt != VT_I4))
             snprintf(buf, sizeof buf, "%X", (unsigned)(uint16_t)(SHORT)d);
         else
@@ -9233,6 +9275,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         if (args[0].vt == VT_NULL) { if (out) out->vt = VT_NULL; return true; }
         char buf[32];
         double d = rint(a_num(0));
+        if (!(d >= (double)INT32_MIN && d <= (double)INT32_MAX)) return vbs_err(6, u"Overflow");
         if (args[0].vt == VT_I2 || (d >= -32768.0 && d <= 32767.0 && args[0].vt != VT_I4))
             snprintf(buf, sizeof buf, "%o", (unsigned)(uint16_t)(SHORT)d);
         else
@@ -9240,9 +9283,9 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         return ret_bstr(ascii_to_u16(buf));
     }
     if (script_ieq(name, u"rgb") && args.size() == 3) {
-        LONG r = std::max<LONG>(0, std::min<LONG>(255, (LONG)a_num(0)));
-        LONG g = std::max<LONG>(0, std::min<LONG>(255, (LONG)a_num(1)));
-        LONG b = std::max<LONG>(0, std::min<LONG>(255, (LONG)a_num(2)));
+        LONG r = std::max<LONG>(0, std::min<LONG>(255, script_double_to_long(a_num(0))));
+        LONG g = std::max<LONG>(0, std::min<LONG>(255, script_double_to_long(a_num(1))));
+        LONG b = std::max<LONG>(0, std::min<LONG>(255, script_double_to_long(a_num(2))));
         return ret_i4(r | (g << 8) | (b << 16));
     }
 
@@ -9270,8 +9313,8 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         auto sape = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayPutElement");
         std::u16string s = a_str(0);
         std::u16string sep = (args.size() >= 2 && args[1].vt != VT_ERROR) ? a_str(1) : u" ";
-        LONG count = (args.size() >= 3 && args[2].vt != VT_ERROR) ? (LONG)a_num(2, -1.0) : -1;
-        LONG cmp = (args.size() >= 4 && args[3].vt != VT_ERROR) ? (LONG)a_num(3, 0.0) : 0;
+        LONG count = (args.size() >= 3 && args[2].vt != VT_ERROR) ? script_double_to_long(a_num(2, -1.0)) : -1;
+        LONG cmp = (args.size() >= 4 && args[3].vt != VT_ERROR) ? script_double_to_long(a_num(3, 0.0)) : 0;
         std::vector<std::u16string> parts;
         if (!s.empty() && count != 0) {
             if (sep.empty()) parts.push_back(s);
@@ -9304,7 +9347,7 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
     }
     if (script_ieq(name, u"join") && args.size() >= 1) {
         std::u16string sep = (args.size() >= 2 && args[1].vt != VT_ERROR) ? a_str(1) : u" ";
-        if (!(args[0].vt & VT_ARRAY) || !args[0].parray || !tt_mem_readable(args[0].parray, sizeof(SAFEARRAY)))
+        if (!(args[0].vt & VT_ARRAY) || !script_sa_is_variant(args[0].parray, 1))
             return vbs_err(13, u"Type mismatch");
         auto saglb = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>("oleaut32", "SafeArrayGetLBound");
         auto sagub = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>("oleaut32", "SafeArrayGetUBound");
@@ -9312,10 +9355,12 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         LONG lb = 0, ub = -1;
         std::u16string res;
         if (saglb && sagub && sage && SUCCEEDED(saglb(args[0].parray, 1, &lb)) && SUCCEEDED(sagub(args[0].parray, 1, &ub))) {
-            for (LONG i = lb; i <= ub; i++) {
+            size_t cnt = 0;
+            for (int64_t i = lb; i <= ub && cnt < 10000; i++, cnt++) {
                 if (i > lb) res.append(sep);
+                LONG idx = (LONG)i;
                 VARIANT v; tt_VariantInit(&v);
-                if (SUCCEEDED(sage(args[0].parray, &i, &v))) res.append(script_to_string(v, true));
+                if (SUCCEEDED(sage(args[0].parray, &idx, &v))) res.append(script_to_string(v, true));
                 tt_VariantClear(&v);
             }
         }
@@ -9324,9 +9369,10 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
     if ((script_ieq(name, u"ubound") || script_ieq(name, u"lbound")) && args.size() >= 1) {
         if (!(args[0].vt & VT_ARRAY) || !args[0].parray || !tt_mem_readable(args[0].parray, sizeof(SAFEARRAY)))
             return vbs_err(13, u"Type mismatch");
-        UINT dim = args.size() >= 2 ? (UINT)a_num(1, 1.0) : 1u;
+        LONG dim_l = args.size() >= 2 ? script_double_to_long(a_num(1, 1.0)) : 1;
         auto sagd = lookup_fn<UINT (WINAPI *)(SAFEARRAY *)>("oleaut32", "SafeArrayGetDim");
-        if (!sagd || dim < 1 || dim > sagd(args[0].parray)) return vbs_err(9, u"Subscript out of range");
+        if (!sagd || dim_l < 1 || (UINT)dim_l > sagd(args[0].parray)) return vbs_err(9, u"Subscript out of range");
+        UINT dim = (UINT)dim_l;
         auto fn_b = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>(
             "oleaut32", script_ieq(name, u"ubound") ? "SafeArrayGetUBound" : "SafeArrayGetLBound");
         LONG bnd = 0;
@@ -9552,11 +9598,11 @@ static HRESULT script_set_prop_val(const VARIANT &base, const std::u16string &pr
         auto *sd = static_cast<ScriptDispatchObj *>(raw);
         if (vbs && st && sd->kind() == u"VbsErr") {
             pthread_mutex_lock(&st->mu);
-            if (script_ieq(prop, u"number")) { double d = 0.0; script_to_number(val, &d, true); st->err_number = (LONG)d; }
+            if (script_ieq(prop, u"number")) { double d = 0.0; script_to_number(val, &d, true); st->err_number = script_double_to_long(d); }
             else if (script_ieq(prop, u"source")) st->err_source = script_to_string(val, true);
             else if (script_ieq(prop, u"description")) st->err_desc = script_to_string(val, true);
             else if (script_ieq(prop, u"helpfile")) st->err_help = script_to_string(val, true);
-            else if (script_ieq(prop, u"helpcontext")) { double d = 0.0; script_to_number(val, &d, true); st->err_help_ctx = (DWORD)(LONG)d; }
+            else if (script_ieq(prop, u"helpcontext")) { double d = 0.0; script_to_number(val, &d, true); st->err_help_ctx = (DWORD)script_double_to_long(d); }
             pthread_mutex_unlock(&st->mu);
             sd->Release();
             return S_OK;
@@ -9565,12 +9611,13 @@ static HRESULT script_set_prop_val(const VARIANT &base, const std::u16string &pr
         if (sd->kind() == u"Array") {
             /* Update Array.length if prop is a non-negative integer index >= length */
             bool is_idx = !prop.empty();
-            size_t idx = 0;
+            uint64_t idx = 0;
             for (char16_t c : prop) {
                 if (c < '0' || c > '9') { is_idx = false; break; }
-                idx = idx * 10 + (size_t)(c - '0');
+                idx = idx * 10u + (uint64_t)(c - '0');
+                if (idx >= 0x7FFFFFFFu) { is_idx = false; break; }
             }
-            if (is_idx && idx + 1 > script_arr_len(sd)) script_arr_set_len(sd, idx + 1);
+            if (is_idx && (size_t)(idx + 1u) > script_arr_len(sd)) script_arr_set_len(sd, (size_t)(idx + 1u));
         }
         sd->Release();
         return S_OK;
@@ -10160,12 +10207,12 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 else if (kind == 2) script_set_number(out, dl / dr, false, vbs || lv.vt == VT_R8 || rv.vt == VT_R8);
                 else if (kind == 3) {
                     if (vbs) {
-                        int32_t b = script_to_int32(dr);
-                        script_set_number(out, b ? (double)(script_to_int32(dl) % b) : 0.0, true);
+                        int64_t a = (int64_t)script_to_int32(dl), b = (int64_t)script_to_int32(dr);
+                        script_set_number(out, b ? (double)(a % b) : 0.0, true);
                     } else script_set_number(out, fmod(dl, dr));
                 } else if (kind == 4) {
-                    int32_t b = script_to_int32(dr);
-                    script_set_number(out, b ? (double)(script_to_int32(dl) / b) : 0.0, true);
+                    int64_t a = (int64_t)script_to_int32(dl), b = (int64_t)script_to_int32(dr);
+                    script_set_number(out, b ? (double)(a / b) : 0.0, true);
                 }
             }
             tt_VariantClear(&lv); tt_VariantClear(&rv);
@@ -10468,7 +10515,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             if (!a) { for (auto &x : nargs) tt_VariantClear(&x); return E_OUTOFMEMORY; }
             if (nargs.size() == 1 && script_is_numeric_vt(nargs[0].vt)) {
                 double len = 0.0; script_to_number(nargs[0], &len, false);
-                script_arr_set_len(a, (std::isfinite(len) && len >= 0.0) ? (size_t)len : 0);
+                script_arr_set_len(a, script_clamp_arr_len(len));
             } else {
                 for (size_t k = 0; k < nargs.size(); k++) {
                     char ib[32]; snprintf(ib, sizeof ib, "%zu", k);
@@ -10569,6 +10616,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                         this_v.vt = VT_DISPATCH; this_v.pdispVal = static_cast<IDispatch *>(inst);
                         sd_c->call_with_this(&this_v, nargs, &cres, nullptr);
                         if (cres.vt == VT_DISPATCH && cres.pdispVal) {
+                            sd_c->Release();
                             inst->Release();
                             tt_VariantClear(&ctor);
                             for (auto &a : nargs) tt_VariantClear(&a);
@@ -10732,13 +10780,13 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             if (!host_found && scope) {
                 VARIANT fn; tt_VariantInit(&fn);
                 if (SUCCEEDED(script_eval_expr(scope, st, callee, &fn, depth + 1))) {
-                    if (vbs && (fn.vt & VT_ARRAY) && fn.parray && tt_mem_readable(fn.parray, sizeof(SAFEARRAY)) && !args.empty()) {
+                    if (vbs && (fn.vt & VT_ARRAY) && !args.empty() && script_sa_is_variant(fn.parray, (UINT)args.size())) {
                         /* VBScript SafeArray indexing: arr(i) */
                         auto sage = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayGetElement");
                         std::vector<LONG> idxs(args.size());
                         for (size_t i = 0; i < args.size(); i++) {
                             double d = 0.0; script_to_number(args[i], &d, true);
-                            idxs[i] = (LONG)d;
+                            idxs[i] = script_double_to_long(d);
                         }
                         if (sage && want_res) sage(fn.parray, idxs.data(), out);
                     } else if (fn.vt == VT_DISPATCH && fn.pdispVal && probe_com_vtable(fn.pdispVal, 7)) {
@@ -10771,7 +10819,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             if (base.vt == VT_BSTR) {
                 std::u16string s = script_to_string(base, false);
                 double idx = 0.0;
-                if (script_to_number(kv, &idx, false) && std::isfinite(idx) && idx >= 0.0 && (size_t)idx < s.size()) {
+                if (script_to_number(kv, &idx, false) && std::isfinite(idx) && idx >= 0.0 && idx < (double)s.size()) {
                     out->vt = VT_BSTR; out->bstrVal = alloc_bstr(s.substr((size_t)idx, 1));
                 }
             } else {
@@ -10872,8 +10920,9 @@ static bool js_read_balanced(const std::u16string &code, size_t &i, char16_t ope
     return false;
 }
 
-static std::u16string js_read_stmt(const std::u16string &code, size_t &i)
+static std::u16string js_read_stmt(const std::u16string &code, size_t &i, int depth = 0)
 {
+    if (depth > 48) { i = code.size(); return u""; }
     js_skip_ws_comments(code, i);
     size_t n = code.size();
     if (i >= n) return u"";
@@ -10892,13 +10941,13 @@ static std::u16string js_read_stmt(const std::u16string &code, size_t &i)
         while (i < n && script_is_ident_char(code[i])) i++;
         std::u16string hdr;
         if (js_read_balanced(code, i, '(', ')', &hdr)) {
-            (void)js_read_stmt(code, i);
+            (void)js_read_stmt(code, i, depth + 1);
             if (is_if) {
                 size_t save = i;
                 js_skip_ws_comments(code, i);
                 if (i + 4 <= n && code.compare(i, 4, u"else") == 0 && (i + 4 == n || !script_is_ident_char(code[i + 4]))) {
                     i += 4;
-                    (void)js_read_stmt(code, i);
+                    (void)js_read_stmt(code, i, depth + 1);
                 } else {
                     i = save;
                 }
@@ -11117,11 +11166,13 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
         if (in_proc) {
             if ((cur_proc_is_sub && script_ieq(ln, u"end sub")) ||
                 (!cur_proc_is_sub && script_ieq(ln, u"end function"))) {
-                auto *fn = new ScriptDispatchObj(st, u"Function");
-                fn->set_proc(cur_proc_body, cur_proc_params, false, cur_proc_name, cur_proc_is_sub);
-                VARIANT fv; tt_VariantInit(&fv); fv.vt = VT_DISPATCH; fv.pdispVal = static_cast<IDispatch *>(fn);
-                scope->set_member(cur_proc_name, fv, true, true, cur_proc_is_sub, cur_proc_params);
-                fn->Release();
+                auto *fn = new (std::nothrow) ScriptDispatchObj(st, u"Function");
+                if (fn) {
+                    fn->set_proc(cur_proc_body, cur_proc_params, false, cur_proc_name, cur_proc_is_sub);
+                    VARIANT fv; tt_VariantInit(&fv); fv.vt = VT_DISPATCH; fv.pdispVal = static_cast<IDispatch *>(fn);
+                    scope->set_member(cur_proc_name, fv, true, true, cur_proc_is_sub, cur_proc_params);
+                    fn->Release();
+                }
                 in_proc = false; cur_proc_body.clear(); cur_proc_params.clear(); cur_proc_name.clear();
             } else {
                 if (!cur_proc_body.empty()) cur_proc_body.push_back('\n');
@@ -11285,15 +11336,16 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                     VARIANT col; tt_VariantInit(&col);
                     script_eval_expr(scope, st, er.substr(in_p + 2), &col, depth + 1);
                     std::vector<VARIANT> items;
-                    if ((col.vt & VT_ARRAY) && col.parray && tt_mem_readable(col.parray, sizeof(SAFEARRAY))) {
+                    if ((col.vt & VT_ARRAY) && script_sa_is_variant(col.parray, 1)) {
                         auto saglb = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>("oleaut32", "SafeArrayGetLBound");
                         auto sagub = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>("oleaut32", "SafeArrayGetUBound");
                         auto sage = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayGetElement");
                         LONG lb = 0, ub = -1;
                         if (saglb && sagub && sage && SUCCEEDED(saglb(col.parray, 1, &lb)) && SUCCEEDED(sagub(col.parray, 1, &ub))) {
-                            for (LONG k = lb; k <= ub && items.size() < 10000; k++) {
+                            for (int64_t k = lb; k <= ub && items.size() < 10000; k++) {
+                                LONG idx = (LONG)k;
                                 VARIANT iv; tt_VariantInit(&iv);
-                                if (SUCCEEDED(sage(col.parray, &k, &iv))) items.push_back(iv);
+                                if (SUCCEEDED(sage(col.parray, &idx, &iv))) items.push_back(iv);
                                 else tt_VariantClear(&iv);
                             }
                         }
@@ -11516,14 +11568,18 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                         if (sac && !dims.empty() && dims.size() <= 8) {
                             SAFEARRAYBOUND bnds[8] = {};
                             bool ok = true;
+                            uint64_t total_elems = 1;
                             for (size_t di = 0; di < dims.size(); di++) {
                                 VARIANT dv; tt_VariantInit(&dv);
                                 script_eval_expr(scope, st, dims[di], &dv, depth + 1);
                                 double ub = 0.0; script_to_number(dv, &ub, true);
                                 tt_VariantClear(&dv);
-                                if (ub < -1.0 || ub > 100000.0) { ok = false; break; }
+                                if (!(ub >= -1.0 && ub <= 100000.0)) { ok = false; break; }
+                                uint64_t cnt = (uint64_t)((LONG)ub + 1);
+                                if (cnt > 0 && total_elems > 1000000ULL / cnt) { ok = false; break; }
+                                total_elems *= cnt;
                                 bnds[di].lLbound = 0;
-                                bnds[di].cElements = (ULONG)((LONG)ub + 1);
+                                bnds[di].cElements = (ULONG)cnt;
                             }
                             if (ok) {
                                 SAFEARRAY *sa = sac(VT_VARIANT, (UINT)dims.size(), bnds);
@@ -11558,7 +11614,7 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                 VARIANT v0; tt_VariantInit(&v0);
                 script_eval_expr(scope, st, ra[0], &v0, depth + 1);
                 double dv = 0.0; script_to_number(v0, &dv, true);
-                LONG code_v = (LONG)dv;
+                LONG code_v = script_double_to_long(dv);
                 sc = (code_v > 0 && code_v <= 0xFFFF) ? (HRESULT)(0x800A0000u | (uint32_t)code_v) : (HRESULT)code_v;
                 tt_VariantClear(&v0);
             }
@@ -11580,7 +11636,7 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
             if (ra.size() >= 5 && !script_trim(ra[4]).empty()) {
                 VARIANT v; tt_VariantInit(&v); script_eval_expr(scope, st, ra[4], &v, depth + 1);
                 double dv = 0.0; script_to_number(v, &dv, true);
-                help_ctx = (DWORD)(LONG)dv;
+                help_ctx = (DWORD)script_double_to_long(dv);
                 tt_VariantClear(&v);
             }
             HRESULT hr = script_raise_error(st, sc, src, true, desc, true, help, help_ctx);
@@ -11785,17 +11841,24 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                             }
                             tt_VariantClear(&base);
                         } else {
-                            /* Check local SafeArray variable first */
+                            /* Check local (or global) SafeArray variable first */
+                            ScriptDispatchObj *arr_owner = scope;
+                            ComBox<ScriptDispatchObj> gs;
+                            if (st && !scope->has_own_member(prop_e)) {
+                                pthread_mutex_lock(&st->mu); gs = st->global_scope.lock(); pthread_mutex_unlock(&st->mu);
+                                if (gs && gs->ptr != scope && gs->ptr->has_own_member(prop_e)) arr_owner = gs->ptr;
+                            }
                             VARIANT arrv; tt_VariantInit(&arrv);
-                            bool is_arr = scope->get_member(prop_e, &arrv) && (arrv.vt & VT_ARRAY) && arrv.parray &&
-                                          tt_mem_readable(arrv.parray, sizeof(SAFEARRAY));
-                            if (is_arr && !iargs.empty()) {
+                            bool is_arr = arr_owner->get_member(prop_e, &arrv) && (arrv.vt & VT_ARRAY) &&
+                                          !iargs.empty() && script_sa_is_variant(arrv.parray, (UINT)iargs.size());
+                            if (is_arr) {
                                 auto sape = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayPutElement");
                                 std::vector<LONG> idxs(iargs.size());
-                                for (size_t k = 0; k < iargs.size(); k++) { double d = 0.0; script_to_number(iargs[k], &d, true); idxs[k] = (LONG)d; }
+                                for (size_t k = 0; k < iargs.size(); k++) { double d = 0.0; script_to_number(iargs[k], &d, true); idxs[k] = script_double_to_long(d); }
                                 if (sape) {
                                     VARIANT c; tt_VariantInit(&c); tt_VariantCopy(&c, &vv);
-                                    sape(arrv.parray, idxs.data(), &c);
+                                    if (SUCCEEDED(sape(arrv.parray, idxs.data(), &c)))
+                                        arr_owner->set_member(prop_e, arrv, true);
                                     tt_VariantClear(&c);
                                 }
                             } else {
@@ -12208,9 +12271,7 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
 
                 ScriptFlow tf;
                 HRESULT hr = script_eval_block_flow(scope, st, try_blk, false, nullptr, &tf, depth + 1);
-                bool caught = false;
                 if (has_catch && (FAILED(hr) || tf.kind == ScriptFlow::THROW)) {
-                    caught = true;
                     if (!catch_var.empty()) {
                         if (tf.kind == ScriptFlow::THROW) {
                             scope->set_member(catch_var, tf.val, true);
@@ -12240,7 +12301,7 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
                         return S_OK;
                     }
                 }
-                if (!caught && FAILED(hr)) return hr;
+                if (FAILED(hr)) return hr;
                 if (tf.kind != ScriptFlow::NONE) {
                     if (flow) { flow->kind = tf.kind; tt_VariantCopy(&flow->val, &tf.val); flow->throw_hr = tf.throw_hr; }
                     return S_OK;
@@ -15631,12 +15692,15 @@ public:
         auto sagub = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, UINT, LONG *)>("oleaut32", "SafeArrayGetUBound");
         auto sage = lookup_fn<HRESULT (WINAPI *)(SAFEARRAY *, LONG *, void *)>("oleaut32", "SafeArrayGetElement");
         if (sagd && sagd(*Parameters) != 1) return DISP_E_BADINDEX_;
+        if (!script_sa_is_variant(*Parameters, 1)) return (HRESULT)0x80020005 /* DISP_E_TYPEMISMATCH */;
         if (saglb && sagub && sage) {
             LONG lb = 0, ub = -1;
             if (SUCCEEDED(saglb(*Parameters, 1, &lb)) && SUCCEEDED(sagub(*Parameters, 1, &ub)) && ub >= lb) {
-                for (LONG k = ub; k >= lb; k--) {
+                if ((int64_t)ub - (int64_t)lb >= 256) return E_INVALIDARG;
+                for (int64_t k = ub; k >= lb; k--) {
+                    LONG idx = (LONG)k;
                     VARIANT v; tt_VariantInit(&v);
-                    if (SUCCEEDED(sage(*Parameters, &k, &v))) rev_args.push_back(v);
+                    if (SUCCEEDED(sage(*Parameters, &idx, &v))) rev_args.push_back(v);
                     else tt_VariantClear(&v);
                 }
             }
