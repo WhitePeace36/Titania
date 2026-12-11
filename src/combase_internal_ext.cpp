@@ -320,6 +320,9 @@ struct StdIdentityMarshalTearOff final : IMarshal_ {
     HRESULT WINAPI DisconnectObject(DWORD reserved) override;
 };
 
+TT_GUID(IID_StdIdentityHandlerPriv_, 0x8a1e4d92, 0x3c71, 0x4b85, 0x9f, 0x20, 0x6d, 0x41, 0x7b, 0x9c, 0x3e, 0x11);
+TT_GUID(IID_AggIdHandlerPriv_,       0x9b2f5ea3, 0x4d82, 0x4c96, 0xa0, 0x31, 0x7e, 0x52, 0x8c, 0xad, 0x4f, 0x22);
+
 struct StdIdentityHandler final : tt::IUnknown {
     LONG refs = 1;
     tt::IUnknown *outer = nullptr;   /* Non-owning when aggregated (zero refcount cycle) */
@@ -365,7 +368,7 @@ struct StdIdentityHandler final : tt::IUnknown {
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !safe_read_range(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || (!outer && *piid == IID_IStdIdentity_)) {
+        if (*piid == IID_IUnknown || (!outer && *piid == IID_IStdIdentity_) || *piid == IID_StdIdentityHandlerPriv_) {
             AddRef();
             *out = static_cast<tt::IUnknown *>(this);
             return S_OK;
@@ -491,6 +494,7 @@ struct AggIdHandler final : tt::IUnknown {
     GUID clsid{};
     DWORD flags = 0;
     tt::IUnknown *outer = nullptr;   /* Non-owning when aggregated */
+    tt::IUnknown *handler = nullptr;
     IMarshal_ *stdm = nullptr;
     AggIdMarshalTearOff marshal_tearoff;
 
@@ -502,6 +506,7 @@ struct AggIdHandler final : tt::IUnknown {
 
     ~AggIdHandler()
     {
+        if (handler) handler->Release();
         if (stdm) stdm->Release();
     }
 
@@ -527,7 +532,7 @@ struct AggIdHandler final : tt::IUnknown {
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !safe_read_range(piid, sizeof(GUID))) return E_INVALIDARG;
-        if (*piid == IID_IUnknown || (!outer && *piid == IID_IStdIdentity_)) {
+        if (*piid == IID_IUnknown || (!outer && *piid == IID_IStdIdentity_) || *piid == IID_AggIdHandlerPriv_) {
             AddRef();
             *out = static_cast<tt::IUnknown *>(this);
             return S_OK;
@@ -1834,7 +1839,273 @@ static WINAPI void tt_InternalSetOleThunkWowPtr(void *pOleThunkWow)
     __atomic_store_n(&g_ole_thunk_wow_ptr, pOleThunkWow, __ATOMIC_RELEASE);
 }
 
-/* ================================================================== Export Registration (34 total) */
+/* ================================================================== Group 6: Additional Internal* & CStdStubBuffer* (28) */
+
+static WINAPI ULONG tt_InternalCAggIdRelease(tt::IUnknown *pAggId)
+{
+    if (!pAggId || !probe_com_obj(pAggId, 3)) return 0;
+    return pAggId->Release();
+}
+
+static WINAPI HRESULT tt_InternalCAggIdSetHandler(tt::IUnknown *pAggId, tt::IUnknown *pHandler)
+{
+    if (!pAggId || !probe_com_obj(pAggId, 3)) return E_INVALIDARG;
+    if (pHandler && !probe_com_obj(pHandler, 3)) return E_INVALIDARG;
+    void *priv = nullptr;
+    if (pAggId->QueryInterface(IID_AggIdHandlerPriv_, &priv) < 0 || !priv) return E_INVALIDARG;
+    auto *agg = static_cast<AggIdHandler *>(priv);
+    if (pHandler) pHandler->AddRef();
+    tt::IUnknown *old = __atomic_exchange_n(&agg->handler, pHandler, __ATOMIC_ACQ_REL);
+    if (old) old->Release();
+    agg->Release();
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_InternalCMLSendReceive2(RPCOLEMESSAGE_ *pMsg, ULONG *pulStatus, IRpcChannelBuffer_ *pChnl)
+{
+    return tt_InternalCMLSendReceive(pMsg, pulStatus, pChnl);
+}
+
+static WINAPI HRESULT tt_InternalCStdIdentityGetIProxyManager(tt::IUnknown *pStdId, void **ppProxyMgr)
+{
+    NTSTATUS st = 0;
+    if (!ppProxyMgr || !tt_probe_write_range(ppProxyMgr, sizeof(void *), &st)) return E_POINTER;
+    *ppProxyMgr = nullptr;
+    if (!pStdId || !probe_com_obj(pStdId, 3)) return E_INVALIDARG;
+    void *priv = nullptr;
+    if (pStdId->QueryInterface(IID_StdIdentityHandlerPriv_, &priv) == S_OK && priv) {
+        auto *h = static_cast<StdIdentityHandler *>(priv);
+        HRESULT hr = h->QueryInterface(IID_IMarshal_, ppProxyMgr);
+        h->Release();
+        return hr;
+    }
+    return pStdId->QueryInterface(IID_IMarshal_, ppProxyMgr);
+}
+
+static WINAPI HRESULT tt_InternalCStdIdentityGetInternalUnk(tt::IUnknown *pStdId, tt::IUnknown **ppUnk)
+{
+    NTSTATUS st = 0;
+    if (!ppUnk || !tt_probe_write_range(ppUnk, sizeof(void *), &st)) return E_POINTER;
+    *ppUnk = nullptr;
+    if (!pStdId || !probe_com_obj(pStdId, 3)) return E_INVALIDARG;
+    void *priv = nullptr;
+    if (pStdId->QueryInterface(IID_StdIdentityHandlerPriv_, &priv) == S_OK && priv) {
+        *ppUnk = static_cast<tt::IUnknown *>(priv);
+        return S_OK;
+    }
+    return pStdId->QueryInterface(IID_IUnknown, (void **)ppUnk);
+}
+
+static WINAPI HRESULT tt_InternalCStdIdentityUpdateFlags(tt::IUnknown *pStdId, DWORD dwFlags)
+{
+    if (!pStdId || !probe_com_obj(pStdId, 3)) return E_INVALIDARG;
+    void *priv = nullptr;
+    if (pStdId->QueryInterface(IID_StdIdentityHandlerPriv_, &priv) < 0 || !priv) return E_INVALIDARG;
+    auto *h = static_cast<StdIdentityHandler *>(priv);
+    __atomic_fetch_or(&h->flags, dwFlags, __ATOMIC_ACQ_REL);
+    h->Release();
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_InternalCanMakeOutCall2(DWORD callcat, const GUID *riid)
+{
+    return tt_InternalCanMakeOutCall(callcat, riid);
+}
+
+static WINAPI HRESULT tt_InternalRegisterWindowPropInterface2(HWND hWnd, const STDOBJREF_ *pStd,
+                                                              const OXID_INFO_ *pOxidInfo, DWORD dwFlags, DWORD_PTR *pdwCookie)
+{
+    (void)dwFlags;
+    return tt_InternalRegisterWindowPropInterface(hWnd, pStd, pOxidInfo, pdwCookie);
+}
+
+static WINAPI HRESULT tt_InternalGetWindowPropInterface2(HWND hWnd, DWORD_PTR dwCookie, BOOL fRevoke,
+                                                         STDOBJREF_ *pStd, OXID_INFO_ *pOxidInfo)
+{
+    return tt_InternalGetWindowPropInterface(hWnd, dwCookie, fRevoke, pStd, pOxidInfo);
+}
+
+static WINAPI HRESULT tt_InternalRevokeWindowPropInterface(HWND hWnd, DWORD_PTR dwCookie)
+{
+    if (!dwCookie) return E_INVALIDARG;
+    tt_window *win = resolve_live_window(hWnd);
+    if (!win) return E_INVALIDARG;
+    bool found = false;
+    {
+        tt::ScopedLock l(g_state_lock);
+        prune_dead_winprops_locked();
+        for (size_t i = 0; i < g_winprop_table.size(); i++) {
+            if (g_winprop_table[i].win == win && g_winprop_table[i].cookie == dwCookie) {
+                g_winprop_table.erase(g_winprop_table.begin() + (long)i);
+                found = true;
+                break;
+            }
+        }
+    }
+    return found ? S_OK : E_FAIL;
+}
+
+static WINAPI HRESULT tt_InternalIrotEnumRunning2(void **ppmk)
+{
+    NTSTATUS st = 0;
+    if (!ppmk || !tt_probe_write_range(ppmk, sizeof(void *), &st)) return E_POINTER;
+    *ppmk = nullptr;
+    auto get_rot = cb_api<HRESULT (WINAPI *)(DWORD, tt::IUnknown **)>("ole32", "GetRunningObjectTable");
+    if (!get_rot) return E_NOTIMPL;
+    tt::IUnknown *rot = nullptr;
+    HRESULT hr = get_rot(0, &rot);
+    if (hr < 0 || !rot) return hr;
+    struct IRotVtbl_ {
+        HRESULT (WINAPI *QI)(void *, const GUID &, void **);
+        ULONG (WINAPI *AddRef)(void *);
+        ULONG (WINAPI *Release)(void *);
+        HRESULT (WINAPI *Register)(void *, DWORD, void *, void *, DWORD *);
+        HRESULT (WINAPI *Revoke)(void *, DWORD);
+        HRESULT (WINAPI *IsRunning)(void *, void *);
+        HRESULT (WINAPI *GetObject)(void *, void *, void **);
+        HRESULT (WINAPI *NoteChangeTime)(void *, DWORD, const void *);
+        HRESULT (WINAPI *GetTimeOfLastChange)(void *, void *, void *);
+        HRESULT (WINAPI *EnumRunning)(void *, void **);
+    };
+    IRotVtbl_ *vt = *(IRotVtbl_ **)rot;
+    hr = (vt && vt->EnumRunning) ? vt->EnumRunning(rot, ppmk) : E_NOTIMPL;
+    rot->Release();
+    return hr;
+}
+
+static WINAPI HRESULT tt_InternalIrotGetObject2(DWORD dwProcessId, const void *pmnkeqbuf, void *pObjRef, DWORD *pdwRegister)
+{
+    (void)dwProcessId;
+    NTSTATUS st = 0;
+    if (pdwRegister && tt_probe_write_range(pdwRegister, sizeof(DWORD), &st)) *pdwRegister = 0;
+    if (!pmnkeqbuf || !pObjRef) return E_INVALIDARG;
+    return (HRESULT)0x800401E3; /* MK_E_UNAVAILABLE */
+}
+
+static WINAPI HRESULT tt_InternalIrotGetObject3(DWORD dwProcessId, DWORD dwFlags, const void *pmnkeqbuf, void *pObjRef, DWORD *pdwRegister)
+{
+    (void)dwFlags;
+    return tt_InternalIrotGetObject2(dwProcessId, pmnkeqbuf, pObjRef, pdwRegister);
+}
+
+struct FILETIME_cb_ { DWORD dwLowDateTime; DWORD dwHighDateTime; };
+static WINAPI HRESULT tt_InternalIrotGetTimeOfLastChange2(DWORD dwProcessId, const void *pmnkeqbuf, FILETIME_cb_ *pFileTime)
+{
+    (void)dwProcessId;
+    NTSTATUS st = 0;
+    if (!pmnkeqbuf || !pFileTime || !tt_probe_write_range(pFileTime, sizeof(FILETIME_cb_), &st)) return E_INVALIDARG;
+    pFileTime->dwLowDateTime = 0;
+    pFileTime->dwHighDateTime = 0;
+    return (HRESULT)0x800401E3; /* MK_E_UNAVAILABLE */
+}
+
+static WINAPI HRESULT tt_InternalIrotIsRunning2(DWORD dwProcessId, const void *pmnkeqbuf)
+{
+    (void)dwProcessId;
+    if (!pmnkeqbuf) return E_INVALIDARG;
+    return S_FALSE;
+}
+
+static WINAPI HRESULT tt_InternalOle1ClassFromCLSID2(const GUID *rclsid, WCHAR *pszClass, UINT cbMax)
+{
+    NTSTATUS st = 0;
+    GUID g{};
+    if (!rclsid || !tt_probe_read_val(rclsid, &g, &st)) return E_INVALIDARG;
+    if (!pszClass || cbMax < sizeof(WCHAR) || !tt_probe_write_range(pszClass, cbMax, &st)) return E_INVALIDARG;
+    pszClass[0] = 0;
+    auto progid = cb_api<HRESULT (WINAPI *)(const GUID *, WCHAR **)>("ole32", "ProgIDFromCLSID");
+    auto co_free = cb_api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree");
+    if (!progid) return REGDB_E_CLASSNOTREG;
+    WCHAR *str = nullptr;
+    HRESULT hr = progid(&g, &str);
+    if (hr < 0 || !str) return hr < 0 ? hr : REGDB_E_CLASSNOTREG;
+    size_t max_cch = cbMax / sizeof(WCHAR);
+    size_t i = 0;
+    while (i + 1 < max_cch && str[i]) { pszClass[i] = str[i]; i++; }
+    pszClass[i] = 0;
+    if (co_free) co_free(str);
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_InternalRegOpenClassKey(const GUID *rclsid, DWORD samDesired, HANDLE *phkey)
+{
+    NTSTATUS st = 0;
+    if (!phkey || !tt_probe_write_range(phkey, sizeof(HANDLE), &st)) return E_POINTER;
+    *phkey = nullptr;
+    GUID g{};
+    if (!rclsid || !tt_probe_read_val(rclsid, &g, &st)) return E_INVALIDARG;
+    char buf[64];
+    snprintf(buf, sizeof buf, "CLSID\\{%08X-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X}",
+             g.d1, g.d2, g.d3, g.d4[0], g.d4[1], g.d4[2], g.d4[3], g.d4[4], g.d4[5], g.d4[6], g.d4[7]);
+    WCHAR wbuf[64];
+    tt_utf8_to_utf16(buf, -1, wbuf, 64);
+    auto reg_open = cb_api<LONG (WINAPI *)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *)>("advapi32", "RegOpenKeyExW");
+    if (!reg_open) return REGDB_E_CLASSNOTREG;
+    LONG err = reg_open((HANDLE)(uintptr_t)0x80000000u /* HKEY_CLASSES_ROOT */, wbuf, 0, samDesired ? samDesired : 0x20019u, phkey);
+    if (err == 0) return S_OK;
+    return err == 2 ? REGDB_E_CLASSNOTREG : (HRESULT)(0x80070000u | (err & 0xFFFFu));
+}
+
+/* ---- CStdStubBuffer_* / NdrCStdStubBuffer*_Release forwarders to rpcrt4 ---- */
+static WINAPI HRESULT tt_cb_CStdStubBuffer_QueryInterface(void *This, const GUID *iid, void **out)
+{
+    if (out && tt_mem_writable(out, sizeof *out)) *out = nullptr;
+    auto fn = cb_api<HRESULT (WINAPI *)(void *, const GUID *, void **)>("rpcrt4", "CStdStubBuffer_QueryInterface");
+    return fn ? fn(This, iid, out) : E_NOINTERFACE;
+}
+static WINAPI ULONG tt_cb_CStdStubBuffer_AddRef(void *This)
+{
+    auto fn = cb_api<ULONG (WINAPI *)(void *)>("rpcrt4", "CStdStubBuffer_AddRef");
+    return fn ? fn(This) : 0;
+}
+static WINAPI HRESULT tt_cb_CStdStubBuffer_Connect(void *This, tt::IUnknown *server)
+{
+    auto fn = cb_api<HRESULT (WINAPI *)(void *, tt::IUnknown *)>("rpcrt4", "CStdStubBuffer_Connect");
+    return fn ? fn(This, server) : E_NOTIMPL;
+}
+static WINAPI void tt_cb_CStdStubBuffer_Disconnect(void *This)
+{
+    auto fn = cb_api<void (WINAPI *)(void *)>("rpcrt4", "CStdStubBuffer_Disconnect");
+    if (fn) fn(This);
+}
+static WINAPI HRESULT tt_cb_CStdStubBuffer_Invoke(void *This, void *msg, void *channel)
+{
+    auto fn = cb_api<HRESULT (WINAPI *)(void *, void *, void *)>("rpcrt4", "CStdStubBuffer_Invoke");
+    return fn ? fn(This, msg, channel) : E_NOTIMPL;
+}
+static WINAPI void *tt_cb_CStdStubBuffer_IsIIDSupported(void *This, const GUID *iid)
+{
+    auto fn = cb_api<void *(WINAPI *)(void *, const GUID *)>("rpcrt4", "CStdStubBuffer_IsIIDSupported");
+    return fn ? fn(This, iid) : nullptr;
+}
+static WINAPI ULONG tt_cb_CStdStubBuffer_CountRefs(void *This)
+{
+    auto fn = cb_api<ULONG (WINAPI *)(void *)>("rpcrt4", "CStdStubBuffer_CountRefs");
+    return fn ? fn(This) : 0;
+}
+static WINAPI HRESULT tt_cb_CStdStubBuffer_DebugServerQueryInterface(void *This, void **out)
+{
+    if (out && tt_mem_writable(out, sizeof *out)) *out = nullptr;
+    auto fn = cb_api<HRESULT (WINAPI *)(void *, void **)>("rpcrt4", "CStdStubBuffer_DebugServerQueryInterface");
+    return fn ? fn(This, out) : E_NOTIMPL;
+}
+static WINAPI void tt_cb_CStdStubBuffer_DebugServerRelease(void *This, void *pv)
+{
+    auto fn = cb_api<void (WINAPI *)(void *, void *)>("rpcrt4", "CStdStubBuffer_DebugServerRelease");
+    if (fn) fn(This, pv);
+}
+static WINAPI ULONG tt_cb_NdrCStdStubBuffer_Release(void *This, void *factory)
+{
+    auto fn = cb_api<ULONG (WINAPI *)(void *, void *)>("rpcrt4", "NdrCStdStubBuffer_Release");
+    return fn ? fn(This, factory) : 0;
+}
+static WINAPI ULONG tt_cb_NdrCStdStubBuffer2_Release(void *This, void *factory)
+{
+    auto fn = cb_api<ULONG (WINAPI *)(void *, void *)>("rpcrt4", "NdrCStdStubBuffer2_Release");
+    return fn ? fn(This, factory) : 0;
+}
+
+/* ================================================================== Export Registration (62 total) */
 
 TT_EXPORTS("combase", combase_internal_ext,
     /* Exception Filters (4) */
@@ -1875,4 +2146,33 @@ TT_EXPORTS("combase", combase_internal_ext,
     TT_X(InternalGetWindowPropInterface),
     TT_X(InternalNotifyDDStartOrStop),
     TT_X(InternalRegisterWindowPropInterface),
-    TT_X(InternalSetOleThunkWowPtr))
+    TT_X(InternalSetOleThunkWowPtr),
+    /* Group 6: Additional Internal* (17) + CStdStubBuffer* / NdrCStdStubBuffer*_Release (11) */
+    TT_X(InternalCAggIdRelease),
+    TT_X(InternalCAggIdSetHandler),
+    TT_X(InternalCMLSendReceive2),
+    TT_X(InternalCStdIdentityGetIProxyManager),
+    TT_X(InternalCStdIdentityGetInternalUnk),
+    TT_X(InternalCStdIdentityUpdateFlags),
+    TT_X(InternalCanMakeOutCall2),
+    TT_X(InternalGetWindowPropInterface2),
+    TT_X(InternalRegisterWindowPropInterface2),
+    TT_X(InternalRevokeWindowPropInterface),
+    TT_X(InternalIrotEnumRunning2),
+    TT_X(InternalIrotGetObject2),
+    TT_X(InternalIrotGetObject3),
+    TT_X(InternalIrotGetTimeOfLastChange2),
+    TT_X(InternalIrotIsRunning2),
+    TT_X(InternalOle1ClassFromCLSID2),
+    TT_X(InternalRegOpenClassKey),
+    { "CStdStubBuffer_QueryInterface",            (void *)tt_cb_CStdStubBuffer_QueryInterface },
+    { "CStdStubBuffer_AddRef",                    (void *)tt_cb_CStdStubBuffer_AddRef },
+    { "CStdStubBuffer_Connect",                   (void *)tt_cb_CStdStubBuffer_Connect },
+    { "CStdStubBuffer_Disconnect",                (void *)tt_cb_CStdStubBuffer_Disconnect },
+    { "CStdStubBuffer_Invoke",                    (void *)tt_cb_CStdStubBuffer_Invoke },
+    { "CStdStubBuffer_IsIIDSupported",            (void *)tt_cb_CStdStubBuffer_IsIIDSupported },
+    { "CStdStubBuffer_CountRefs",                 (void *)tt_cb_CStdStubBuffer_CountRefs },
+    { "CStdStubBuffer_DebugServerQueryInterface", (void *)tt_cb_CStdStubBuffer_DebugServerQueryInterface },
+    { "CStdStubBuffer_DebugServerRelease",        (void *)tt_cb_CStdStubBuffer_DebugServerRelease },
+    { "NdrCStdStubBuffer_Release",                (void *)tt_cb_NdrCStdStubBuffer_Release },
+    { "NdrCStdStubBuffer2_Release",               (void *)tt_cb_NdrCStdStubBuffer2_Release })

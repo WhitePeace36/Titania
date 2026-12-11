@@ -2633,7 +2633,276 @@ static WINAPI HRESULT tt_ReleaseFuncDescs(ITypeInfo *pTypeInfo, FUNCDESC **ppFun
     return S_OK;
 }
 
-/* ================================================================== Exports Registration (45 total) */
+/* ================================================================== Win26100 Combase Extensions (21) */
+
+static WINAPI ULONG tt_HRGN_UserSize64(ULONG *flags, ULONG start, HANDLE *h)
+{
+    auto fn = cb_api<ULONG (WINAPI *)(ULONG *, ULONG, HANDLE *)>("ole32", "HRGN_UserSize");
+    return fn ? fn(flags, start, h) : start;
+}
+static WINAPI unsigned char *tt_HRGN_UserMarshal64(ULONG *flags, unsigned char *buf, HANDLE *h)
+{
+    auto fn = cb_api<unsigned char *(WINAPI *)(ULONG *, unsigned char *, HANDLE *)>("ole32", "HRGN_UserMarshal");
+    return fn ? fn(flags, buf, h) : buf;
+}
+static WINAPI unsigned char *tt_HRGN_UserUnmarshal64(ULONG *flags, unsigned char *buf, HANDLE *h)
+{
+    auto fn = cb_api<unsigned char *(WINAPI *)(ULONG *, unsigned char *, HANDLE *)>("ole32", "HRGN_UserUnmarshal");
+    return fn ? fn(flags, buf, h) : buf;
+}
+static WINAPI void tt_HRGN_UserFree64(ULONG *flags, HANDLE *h)
+{
+    auto fn = cb_api<void (WINAPI *)(ULONG *, HANDLE *)>("ole32", "HRGN_UserFree");
+    if (fn) fn(flags, h);
+}
+
+static WINAPI HRESULT tt_cb_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    NTSTATUS st = 0;
+    if (!ppv || !tt_probe_write_range(ppv, sizeof(void *), &st)) return E_POINTER;
+    *ppv = nullptr;
+    if (!rclsid || !riid || !tt_probe_read_range(rclsid, sizeof(GUID), &st) || !tt_probe_read_range(riid, sizeof(GUID), &st))
+        return E_INVALIDARG;
+    auto fn = cb_api<HRESULT (WINAPI *)(const GUID *, const GUID *, void **)>("ole32", "DllGetClassObject");
+    return fn ? fn(rclsid, riid, ppv) : (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
+}
+
+static WINAPI HRESULT tt_cb_DllGetActivationFactory(HSTRING activatableClassId, void **factory)
+{
+    NTSTATUS st = 0;
+    if (!factory || !tt_probe_write_range(factory, sizeof(void *), &st)) return E_POINTER;
+    *factory = nullptr;
+    if (!activatableClassId) return E_INVALIDARG;
+    static constexpr GUID kIActivationFactory = { 0x00000035, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
+    auto fn = cb_api<HRESULT (WINAPI *)(HSTRING, const GUID *, void **)>("combase", "RoGetActivationFactory");
+    return fn ? fn(activatableClassId, &kIActivationFactory, factory) : (HRESULT)0x80040111;
+}
+
+static WINAPI void tt_CleanupComl2StateInAllTls(void) {}
+static WINAPI void tt_CleanupTlsComl2State(void *) {}
+
+static WINAPI HRESULT tt_CoAddComDependencyOnPackage(const WCHAR *packageFullName)
+{
+    size_t len = 0;
+    if (!packageFullName || !tt_safe_cwcsnlen(packageFullName, 32768, &len) || len == 0)
+        return E_INVALIDARG;
+    return S_OK;
+}
+
+static WINAPI HRESULT tt_CoCreateInstanceFromPackage(const GUID *rclsid, tt::IUnknown *pUnkOuter, DWORD dwClsContext,
+                                                     const WCHAR *packageFullName, const GUID *riid, void **ppv)
+{
+    NTSTATUS st = 0;
+    if (!ppv || !tt_probe_write_range(ppv, sizeof(void *), &st)) return E_POINTER;
+    *ppv = nullptr;
+    if (!rclsid || !riid) return E_INVALIDARG;
+    (void)packageFullName;
+    auto fn = cb_api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **)>("ole32", "CoCreateInstance");
+    return fn ? fn(rclsid, pUnkOuter, dwClsContext, riid, ppv) : E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_CoCreateInstanceExFromPackage(const GUID *rclsid, tt::IUnknown *pUnkOuter, DWORD dwClsContext,
+                                                       void *pServerInfo, const WCHAR *packageFullName,
+                                                       DWORD dwCount, void *pResults)
+{
+    (void)packageFullName;
+    auto fn = cb_api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, void *, DWORD, void *)>("ole32", "CoCreateInstanceEx");
+    return fn ? fn(rclsid, pUnkOuter, dwClsContext, pServerInfo, dwCount, pResults) : E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_CoGetClassObjectFromPackage(const GUID *rclsid, DWORD dwClsContext, void *pServerInfo,
+                                                     const WCHAR *packageFullName, const GUID *riid, void **ppv)
+{
+    NTSTATUS st = 0;
+    if (!ppv || !tt_probe_write_range(ppv, sizeof(void *), &st)) return E_POINTER;
+    *ppv = nullptr;
+    if (!rclsid || !riid) return E_INVALIDARG;
+    (void)packageFullName;
+    auto fn = cb_api<HRESULT (WINAPI *)(const GUID *, DWORD, void *, const GUID *, void **)>("ole32", "CoGetClassObject");
+    return fn ? fn(rclsid, dwClsContext, pServerInfo, riid, ppv) : E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_CoGetModuleArchitecture(const WCHAR *pwszFile, USHORT *pArch)
+{
+    NTSTATUS st = 0;
+    if (!pArch || !tt_probe_write_range(pArch, sizeof(USHORT), &st)) return E_INVALIDARG;
+    *pArch = 0;
+    size_t len = 0;
+    if (!pwszFile || !tt_safe_cwcsnlen(pwszFile, 32768, &len) || len == 0) return E_INVALIDARG;
+    char *u8 = tt_w2u(pwszFile, (int)len);
+    if (!u8) return E_OUTOFMEMORY;
+    char *unix_path = tt_win_to_unix(u8);
+    free(u8);
+    if (!unix_path) return HR_ERROR_FILE_NOT_FOUND_;
+    int fd = open(unix_path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    int saved_err = errno;
+    free(unix_path);
+    if (fd < 0) return saved_err == EACCES ? E_ACCESSDENIED_ : HR_ERROR_FILE_NOT_FOUND_;
+    struct stat fst{};
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) { close(fd); return HR_ERROR_BAD_EXE_FORMAT_; }
+    BYTE dos[64] = {};
+    ssize_t r;
+    do { r = pread(fd, dos, sizeof(dos), 0); } while (r < 0 && errno == EINTR);
+    if (r != (ssize_t)sizeof(dos) || dos[0] != 'M' || dos[1] != 'Z') { close(fd); return HR_ERROR_BAD_EXE_FORMAT_; }
+    uint32_t pe_off = 0;
+    memcpy(&pe_off, dos + 60, sizeof(pe_off));
+    if (pe_off > 0x10000000u) { close(fd); return HR_ERROR_BAD_EXE_FORMAT_; }
+    BYTE pe[6] = {};
+    do { r = pread(fd, pe, sizeof(pe), (off_t)pe_off); } while (r < 0 && errno == EINTR);
+    close(fd);
+    if (r != (ssize_t)sizeof(pe) || pe[0] != 'P' || pe[1] != 'E' || pe[2] != 0 || pe[3] != 0)
+        return HR_ERROR_BAD_EXE_FORMAT_;
+    USHORT mach = 0;
+    memcpy(&mach, pe + 4, sizeof(mach));
+    *pArch = mach;
+    return S_OK;
+}
+
+namespace {
+struct ConsoleHandleReg_ { ULONG_PTR cookie; HANDLE hIn, hOut, hErr; };
+struct RacTokenReg_ { uint64_t cookie; HANDLE token; };
+pthread_mutex_t g_cb26_lock = PTHREAD_MUTEX_INITIALIZER;
+std::vector<ConsoleHandleReg_> g_console_regs;
+std::vector<void *> g_devcat_regs;
+std::vector<RacTokenReg_> g_rac_regs;
+uint64_t g_cb26_seq = 1;
+thread_local int g_tls_outgoing_call_state = 0;
+}
+
+static WINAPI HRESULT tt_CoRegisterConsoleHandles(HANDLE hStdIn, HANDLE hStdOut, HANDLE hStdErr, ULONG_PTR *pdwCookie)
+{
+    NTSTATUS st = 0;
+    if (!pdwCookie || !tt_probe_write_range(pdwCookie, sizeof(ULONG_PTR), &st)) return E_INVALIDARG;
+    *pdwCookie = 0;
+    ULONG_PTR c = (ULONG_PTR)__atomic_fetch_add(&g_cb26_seq, 1, __ATOMIC_RELAXED);
+    if (!c) c = (ULONG_PTR)__atomic_fetch_add(&g_cb26_seq, 1, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&g_cb26_lock);
+    if (g_console_regs.size() < 4096) g_console_regs.push_back({ c, hStdIn, hStdOut, hStdErr });
+    else c = 0;
+    pthread_mutex_unlock(&g_cb26_lock);
+    if (!c) return E_OUTOFMEMORY;
+    *pdwCookie = c;
+    return S_OK;
+}
+static WINAPI HRESULT tt_CoRevokeConsoleHandles(ULONG_PTR dwCookie)
+{
+    if (!dwCookie) return E_INVALIDARG;
+    bool found = false;
+    pthread_mutex_lock(&g_cb26_lock);
+    for (size_t i = 0; i < g_console_regs.size(); i++) {
+        if (g_console_regs[i].cookie == dwCookie) { g_console_regs.erase(g_console_regs.begin() + (long)i); found = true; break; }
+    }
+    pthread_mutex_unlock(&g_cb26_lock);
+    return found ? S_OK : E_INVALIDARG;
+}
+static WINAPI HRESULT tt_CoRegisterDeviceCatalog(const WCHAR *deviceInstanceId, void **cookie)
+{
+    NTSTATUS st = 0;
+    if (!cookie || !tt_probe_write_range(cookie, sizeof(void *), &st)) return E_INVALIDARG;
+    *cookie = nullptr;
+    size_t len = 0;
+    if (!deviceInstanceId || !tt_safe_cwcsnlen(deviceInstanceId, 32768, &len) || len == 0) return E_INVALIDARG;
+    void *tok = (void *)(uintptr_t)__atomic_fetch_add(&g_cb26_seq, 1, __ATOMIC_RELAXED);
+    if (!tok) tok = (void *)(uintptr_t)__atomic_fetch_add(&g_cb26_seq, 1, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&g_cb26_lock);
+    if (g_devcat_regs.size() < 4096) g_devcat_regs.push_back(tok);
+    else tok = nullptr;
+    pthread_mutex_unlock(&g_cb26_lock);
+    if (!tok) return E_OUTOFMEMORY;
+    *cookie = tok;
+    return S_OK;
+}
+static WINAPI HRESULT tt_CoRevokeDeviceCatalog(void *cookie)
+{
+    if (!cookie) return E_INVALIDARG;
+    bool found = false;
+    pthread_mutex_lock(&g_cb26_lock);
+    for (size_t i = 0; i < g_devcat_regs.size(); i++) {
+        if (g_devcat_regs[i] == cookie) { g_devcat_regs.erase(g_devcat_regs.begin() + (long)i); found = true; break; }
+    }
+    pthread_mutex_unlock(&g_cb26_lock);
+    return found ? S_OK : E_INVALIDARG;
+}
+static WINAPI HRESULT tt_CoRegisterRacActivationToken(HANDLE hToken, uint64_t *pCookie)
+{
+    NTSTATUS st = 0;
+    if (!pCookie || !tt_probe_write_range(pCookie, sizeof(uint64_t), &st)) return E_INVALIDARG;
+    *pCookie = 0;
+    if (!hToken) return E_INVALIDARG;
+    uint64_t c = __atomic_fetch_add(&g_cb26_seq, 1, __ATOMIC_RELAXED);
+    if (!c) c = __atomic_fetch_add(&g_cb26_seq, 1, __ATOMIC_RELAXED);
+    pthread_mutex_lock(&g_cb26_lock);
+    if (g_rac_regs.size() < 4096) g_rac_regs.push_back({ c, hToken });
+    else c = 0;
+    pthread_mutex_unlock(&g_cb26_lock);
+    if (!c) return E_OUTOFMEMORY;
+    *pCookie = c;
+    return S_OK;
+}
+static WINAPI HRESULT tt_CoRevokeRacActivationToken(uint64_t cookie)
+{
+    if (!cookie) return E_INVALIDARG;
+    bool found = false;
+    pthread_mutex_lock(&g_cb26_lock);
+    for (size_t i = 0; i < g_rac_regs.size(); i++) {
+        if (g_rac_regs[i].cookie == cookie) { g_rac_regs.erase(g_rac_regs.begin() + (long)i); found = true; break; }
+    }
+    pthread_mutex_unlock(&g_cb26_lock);
+    return found ? S_OK : E_INVALIDARG;
+}
+static WINAPI HRESULT tt_CoSetOutgoingCallState(int state, int *pPrevState)
+{
+    NTSTATUS st = 0;
+    if (pPrevState) {
+        if (!tt_probe_write_range(pPrevState, sizeof(int), &st)) return E_INVALIDARG;
+        *pPrevState = g_tls_outgoing_call_state;
+    }
+    g_tls_outgoing_call_state = state;
+    return S_OK;
+}
+
+typedef HRESULT (WINAPI *PINSPECT_MEMORY_CALLBACK2_)(void *context, uint64_t readAddress, UINT32 length, BYTE *buffer);
+static WINAPI HRESULT tt_WindowsInspectString2(uint64_t targetHString, USHORT machine,
+                                               PINSPECT_MEMORY_CALLBACK2_ callback, void *context,
+                                               UINT32 *length, uint64_t *targetStringAddress)
+{
+    NTSTATUS st = 0;
+    if (!length || !targetStringAddress ||
+        !tt_probe_write_range(length, sizeof(UINT32), &st) ||
+        !tt_probe_write_range(targetStringAddress, sizeof(uint64_t), &st))
+        return E_INVALIDARG;
+    *length = 0;
+    *targetStringAddress = 0;
+    if (!callback || !probe_fn_ptr((const void *)callback) || !valid_inspect_machine(machine))
+        return E_INVALIDARG;
+    if (!targetHString) return S_OK;
+    const bool is64 = machine_is_64bit(machine);
+    const UINT32 hdr_sz = is64 ? 24u : 20u;
+    BYTE *raw = (BYTE *)tt_heap_alloc(24, true);
+    if (!raw) return E_OUTOFMEMORY;
+    HRESULT hr = callback(context, targetHString, hdr_sz, raw);
+    BYTE local_raw[24];
+    memcpy(local_raw, raw, 24);
+    tt_heap_free(raw);
+    if (hr < 0) return hr;
+    uint32_t slen = 0;
+    memcpy(&slen, local_raw + 4, sizeof(slen));
+    uint64_t buf_addr = 0;
+    if (is64) {
+        memcpy(&buf_addr, local_raw + 16, sizeof(uint64_t));
+    } else {
+        uint32_t b32 = 0;
+        memcpy(&b32, local_raw + 16, sizeof(uint32_t));
+        buf_addr = b32;
+    }
+    if (slen > 0x7FFFFFF0u / sizeof(WCHAR) || (slen > 0 && buf_addr == 0))
+        return E_INVALIDARG;
+    *length = slen;
+    *targetStringAddress = buf_addr;
+    return S_OK;
+}
+
+/* ================================================================== Exports Registration (66 total) */
 
 TT_EXPORTS("combase", combase_winrt_co_ext,
     /* WinRT Ro* Error / Activation / Stack Inspection (10) */
@@ -2647,9 +2916,10 @@ TT_EXPORTS("combase", combase_winrt_co_ext,
     TT_X(RoReportCapabilityCheckFailure),
     TT_X(RoReportFailedDelegate),
     TT_X(RoResolveRestrictedErrorInfoReference),
-    /* WinRT Strings & Error Propagation (3) */
+    /* WinRT Strings & Error Propagation (4) */
     TT_X(IsErrorPropagationEnabled),
     TT_X(WindowsInspectString),
+    TT_X(WindowsInspectString2),
     TT_X(WindowsReplaceString),
     /* COM Call Cancellation, Marshaling, Security & Context (10) */
     TT_X(CoAllowUnmarshalerCLSID),
@@ -2685,4 +2955,25 @@ TT_EXPORTS("combase", combase_winrt_co_ext,
     TT_X(GetCatalogHelper),
     TT_X(GetFuncDescs),
     TT_X(ReleaseFuncDescs),
-    TT_X(SetCleanupFlag))
+    TT_X(SetCleanupFlag),
+    /* Win26100 Combase Extensions (20 + WindowsInspectString2 above = 21) */
+    TT_X(HRGN_UserSize64),
+    TT_X(HRGN_UserMarshal64),
+    TT_X(HRGN_UserUnmarshal64),
+    TT_X(HRGN_UserFree64),
+    { "DllGetClassObject",       (void *)tt_cb_DllGetClassObject },
+    { "DllGetActivationFactory", (void *)tt_cb_DllGetActivationFactory },
+    TT_X(CleanupComl2StateInAllTls),
+    TT_X(CleanupTlsComl2State),
+    TT_X(CoAddComDependencyOnPackage),
+    TT_X(CoCreateInstanceFromPackage),
+    TT_X(CoCreateInstanceExFromPackage),
+    TT_X(CoGetClassObjectFromPackage),
+    TT_X(CoGetModuleArchitecture),
+    TT_X(CoRegisterConsoleHandles),
+    TT_X(CoRevokeConsoleHandles),
+    TT_X(CoRegisterDeviceCatalog),
+    TT_X(CoRevokeDeviceCatalog),
+    TT_X(CoRegisterRacActivationToken),
+    TT_X(CoRevokeRacActivationToken),
+    TT_X(CoSetOutgoingCallState))

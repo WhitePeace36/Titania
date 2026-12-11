@@ -223,6 +223,14 @@ struct IServerSecurity_ : tt::IUnknown {
     virtual HRESULT WINAPI RevertToSelf() = 0;
     virtual BOOL WINAPI IsImpersonating() = 0;
 };
+struct IMarshal_e : tt::IUnknown {
+    virtual HRESULT WINAPI GetUnmarshalClass(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, GUID *clsid) = 0;
+    virtual HRESULT WINAPI GetMarshalSizeMax(const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags, DWORD *size) = 0;
+    virtual HRESULT WINAPI MarshalInterface(void *pstm, const GUID &iid, void *pv, DWORD ctx, void *pvctx, DWORD flags) = 0;
+    virtual HRESULT WINAPI UnmarshalInterface(void *pstm, const GUID &iid, void **out) = 0;
+    virtual HRESULT WINAPI ReleaseMarshalData(void *pstm) = 0;
+    virtual HRESULT WINAPI DisconnectObject(DWORD reserved) = 0;
+};
 
 template <class F> F api(const char *dll, const char *n) { return (F)tt_builtin_lookup(dll, n); }
 
@@ -247,8 +255,12 @@ TT_GUID(IID_IClientSecurity_e, 0x0000013d, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x0
 TT_GUID(IID_IServerSecurity_e, 0x0000013e, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IClassFactory_e, 0x00000001, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IROTData_, 0xf29f6bc0, 0x5021, 0x11ce, 0xaa, 0x15, 0x00, 0x00, 0x69, 0x01, 0x29, 0x3f);
+TT_GUID(IID_IMarshal_e, 0x00000003, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(CLSID_PointerMoniker_e, 0x00000306, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_ClassMoniker_, 0x0000031a, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_ObjrefMoniker_, 0x00000327, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+/* Private internal IID for safe ObjrefMoniker identity check (never exposed publicly) */
+TT_GUID(IID_ObjrefMonikerInternal_, 0x74a9e3c1, 0x5b82, 0x4f07, 0x9d, 0x1a, 0x4e, 0x62, 0x83, 0x0c, 0x51, 0xf9);
 TT_GUID(IID_IStream_e, 0x0000000c, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(IID_IStorage_e, 0x0000000b, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
 TT_GUID(CLSID_NULL_e, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
@@ -519,7 +531,8 @@ public:
     }
     HRESULT WINAPI CommonPrefixWith(IMoniker *other, IMoniker **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
         if (!other) return E_INVALIDARG;
         if (IsEqual(other) == S_OK) { AddRef(); *out = this; return MK_S_US_; }
@@ -565,18 +578,70 @@ public:
 /* ================================================================== ObjrefMoniker */
 
 class ObjrefMoniker final : public IMoniker {
+    class MarshalTearOff final : public IMarshal_e {
+        ObjrefMoniker *owner_;
+    public:
+        explicit MarshalTearOff(ObjrefMoniker *o) : owner_(o) {}
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return owner_->QueryInterface(iid, out); }
+        ULONG WINAPI AddRef() override { return owner_->AddRef(); }
+        ULONG WINAPI Release() override { return owner_->Release(); }
+        HRESULT WINAPI GetUnmarshalClass(const GUID &, void *, DWORD, void *, DWORD, GUID *clsid) override
+        {
+            if (!clsid) return E_INVALIDARG;
+            if (!tt_mem_writable(clsid, sizeof *clsid)) return E_POINTER;
+            *clsid = CLSID_ObjrefMoniker_;
+            return S_OK;
+        }
+        HRESULT WINAPI GetMarshalSizeMax(const GUID &, void *, DWORD, void *, DWORD, DWORD *size) override
+        {
+            if (!size) return E_INVALIDARG;
+            if (!tt_mem_writable(size, sizeof *size)) return E_POINTER;
+            ULONGLONG sz = 0;
+            HRESULT hr = owner_->GetSizeMax(&sz);
+            if (hr < 0) return hr;
+            *size = sz > 0xFFFFFFFFULL ? 0xFFFFFFFFu : (DWORD)sz;
+            return S_OK;
+        }
+        HRESULT WINAPI MarshalInterface(void *pstm, const GUID &, void *, DWORD, void *, DWORD) override
+        {
+            return owner_->Save(pstm, FALSE);
+        }
+        HRESULT WINAPI UnmarshalInterface(void *pstm, const GUID &iid, void **out) override
+        {
+            if (!out) return E_INVALIDARG;
+            if (!tt_mem_writable(out, sizeof *out)) return E_POINTER;
+            *out = nullptr;
+            HRESULT hr = owner_->Load(pstm);
+            if (hr < 0) return hr;
+            return owner_->QueryInterface(iid, out);
+        }
+        HRESULT WINAPI ReleaseMarshalData(void *pstm) override
+        {
+            if (!pstm) return E_INVALIDARG;
+            return api<HRESULT (WINAPI *)(IStream *)>("ole32", "CoReleaseMarshalData")((IStream *)pstm);
+        }
+        HRESULT WINAPI DisconnectObject(DWORD) override { return S_OK; }
+    };
+
     LONG refs_ = 1;
     tt::IUnknown *obj_ = nullptr;
+    MarshalTearOff marshal_{this};
 public:
     explicit ObjrefMoniker(tt::IUnknown *u) : obj_(u) { if (obj_) obj_->AddRef(); }
     ~ObjrefMoniker() { if (obj_) obj_->Release(); }
+    tt::IUnknown *object_ptr() const { return obj_; }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof *out)) return E_POINTER;
         const GUID *piid = tt_refiid_ptr(iid);
         if (!piid || !tt_mem_readable(piid, sizeof(GUID))) { *out = nullptr; return E_POINTER; }
-        if (*piid == IID_IUnknown_e || *piid == IID_IPersist_e || *piid == IID_IPersistStream_e || *piid == IID_IMoniker_e) {
+        if (*piid == IID_IUnknown_e || *piid == IID_IPersist_e || *piid == IID_IPersistStream_e || *piid == IID_IMoniker_e ||
+            *piid == CLSID_PointerMoniker_e || *piid == CLSID_ObjrefMoniker_ || *piid == IID_ObjrefMonikerInternal_) {
             AddRef(); *out = this; return S_OK;
+        }
+        if (*piid == IID_IMarshal_e) {
+            AddRef(); *out = &marshal_; return S_OK;
         }
         *out = nullptr;
         return E_NOINTERFACE;
@@ -646,12 +711,35 @@ public:
     HRESULT WINAPI Enum(BOOL, IEnumMoniker **out) override { return enum_atomic_moniker(out, E_POINTER); }
     HRESULT WINAPI IsEqual(IMoniker *other) override
     {
-        if (!other) return S_FALSE;
+        if (!other) return E_INVALIDARG;
         if (other == this) return S_OK;
         DWORD sys = 0;
         if (other->IsSystemMoniker(&sys) != S_OK || sys != 8) return S_FALSE;
         GUID c = {};
         if (other->GetClassID(&c) < 0 || !(c == CLSID_ObjrefMoniker_)) return S_FALSE;
+        void *priv = nullptr;
+        if (other->QueryInterface(IID_ObjrefMonikerInternal_, &priv) == S_OK && priv) {
+            auto *om = static_cast<ObjrefMoniker *>(priv);
+            tt::IUnknown *o2 = om->object_ptr();
+            bool same = false;
+            if (!obj_ && !o2) {
+                same = true;
+            } else if (obj_ && o2) {
+                if (obj_ == o2) {
+                    same = true;
+                } else {
+                    tt::IUnknown *u1 = nullptr, *u2 = nullptr;
+                    if (obj_->QueryInterface(IID_IUnknown_e, (void **)&u1) >= 0 && u1 &&
+                        o2->QueryInterface(IID_IUnknown_e, (void **)&u2) >= 0 && u2) {
+                        same = (u1 == u2);
+                    }
+                    if (u1) u1->Release();
+                    if (u2) u2->Release();
+                }
+            }
+            om->Release();
+            return same ? S_OK : S_FALSE;
+        }
         if (!obj_) return S_FALSE;
         typedef HRESULT (WINAPI *csh_t)(HANDLE, BOOL, IStream **);
         csh_t csh = api<csh_t>("ole32", "CreateStreamOnHGlobal");
@@ -695,7 +783,8 @@ public:
     }
     HRESULT WINAPI CommonPrefixWith(IMoniker *other, IMoniker **out) override
     {
-        if (!out) return E_POINTER;
+        if (!out) return E_INVALIDARG;
+        if (!tt_mem_writable(out, sizeof *out)) return E_POINTER;
         *out = nullptr;
         if (!other) return E_INVALIDARG;
         if (IsEqual(other) == S_OK) { AddRef(); *out = this; return MK_S_US_; }
@@ -3010,11 +3099,30 @@ static WINAPI HRESULT tt_CreateClassMoniker(const GUID *clsid, IMoniker **out)
 }
 static WINAPI HRESULT tt_CreateObjrefMoniker(tt::IUnknown *u, IMoniker **out)
 {
-    if (!out) return E_POINTER;
+    if (!out) return E_INVALIDARG;
+    if (!tt_mem_writable(out, sizeof *out)) return E_POINTER;
     *out = nullptr;
     *out = new (std::nothrow) ObjrefMoniker(u);
     return *out ? S_OK : E_OUTOFMEMORY;
 }
+static HRESULT make_class_moniker_cls(const GUID &iid, void **out)
+{
+    ClassMoniker *m = new (std::nothrow) ClassMoniker(CLSID_NULL_e);
+    if (!m) return E_OUTOFMEMORY;
+    HRESULT hr = m->QueryInterface(iid, out);
+    m->Release();
+    return hr;
+}
+static HRESULT make_objref_moniker_cls(const GUID &iid, void **out)
+{
+    ObjrefMoniker *m = new (std::nothrow) ObjrefMoniker(nullptr);
+    if (!m) return E_OUTOFMEMORY;
+    HRESULT hr = m->QueryInterface(iid, out);
+    m->Release();
+    return hr;
+}
+TT_COM_CLASS(class_moniker, CLSID_ClassMoniker_, make_class_moniker_cls)
+TT_COM_CLASS(objref_moniker, CLSID_ObjrefMoniker_, make_objref_moniker_cls)
 static WINAPI HRESULT tt_MonikerCommonPrefixWith(IMoniker *a, IMoniker *b, IMoniker **out)
 {
     if (!out) return E_POINTER;
@@ -4210,6 +4318,896 @@ static WINAPI void tt_STGMEDIUM_UserFree(ULONG *flags, STGMEDIUM_ *m)
     release_med_full(*m);
 }
 
+/* ---- HMONITOR (shared with combase) ---- */
+static WINAPI ULONG tt_HMONITOR_UserSize(ULONG *flags, ULONG start, HANDLE *h)
+{
+    (void)h;
+    DWORD err = 0;
+    ULONG sz = align_len_checked(start, 3, &err);
+    if (um_ctx(flags) == MSHCTX_INPROC_) {
+        sz = add_len_checked(sz, 4ull + sizeof(HANDLE), &err);
+    } else {
+        sz = add_len_checked(sz, 8ull, &err);
+    }
+    if (err) raise_rpc(err);
+    return sz;
+}
+static WINAPI unsigned char *tt_HMONITOR_UserMarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
+{
+    if (!buf || !tt_mem_writable(buf, 8)) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return nullptr; }
+    buf = um_align(buf, 3);
+    HANDLE hv = (h && tt_mem_readable(h, sizeof *h)) ? *h : nullptr;
+    if (um_ctx(flags) == MSHCTX_INPROC_) {
+        um_put<DWORD>(buf, sizeof(HANDLE) == 8 ? WDT_INPROC64_CALL_ : WDT_INPROC_CALL_);
+        um_put<HANDLE>(buf, hv);
+        return buf;
+    }
+    um_put<DWORD>(buf, WDT_INPROC_CALL_);
+    um_put<DWORD>(buf, (DWORD)(ULONG_PTR)hv);
+    return buf;
+}
+static WINAPI unsigned char *tt_HMONITOR_UserUnmarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
+{
+    Wire w = make_wire(flags, buf);
+    if (!w.align(3)) { raise_rpc(w.err); return w.p; }
+    DWORD tag = 0;
+    if (!w.get(tag)) { raise_rpc(w.err); return w.p; }
+    if (tag == WDT_INPROC64_CALL_ && sizeof(HANDLE) == 8) {
+        HANDLE hv = nullptr;
+        if (w.get(hv) && h && tt_mem_writable(h, sizeof *h)) *h = hv;
+    } else if (tag == WDT_INPROC_CALL_) {
+        DWORD val = 0;
+        if (w.get(val) && h && tt_mem_writable(h, sizeof *h)) *h = (HANDLE)(LONG_PTR)(LONG)val;
+    } else {
+        w.fail(ndr::RPC_S_INVALID_TAG);
+    }
+    if (w.err) raise_rpc(w.err);
+    return w.p;
+}
+static WINAPI void tt_HMONITOR_UserFree(ULONG *, HANDLE *) {}
+
+/* ---- HRGN (shared with combase) ---- */
+static WINAPI ULONG tt_HRGN_UserSize(ULONG *flags, ULONG start, HANDLE *h)
+{
+    DWORD err = 0;
+    ULONG sz = align_len_checked(start, 3, &err);
+    if (um_ctx(flags) == MSHCTX_INPROC_) {
+        sz = add_len_checked(sz, 4ull + sizeof(HANDLE), &err);
+        if (err) raise_rpc(err);
+        return sz;
+    }
+    sz = add_len_checked(sz, 8ull, &err);
+    HANDLE hv = (h && tt_mem_readable(h, sizeof *h)) ? *h : nullptr;
+    if (!err && hv) {
+        auto get_rgn = api<DWORD (WINAPI *)(HANDLE, DWORD, void *)>("gdi32", "GetRegionData");
+        DWORD n = get_rgn ? get_rgn(hv, 0, nullptr) : 0;
+        sz = add_len_checked(sz, 4ull + (uint64_t)n, &err);
+    }
+    if (err) raise_rpc(err);
+    return sz;
+}
+static WINAPI unsigned char *tt_HRGN_UserMarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
+{
+    if (!buf || !tt_mem_writable(buf, 8)) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return nullptr; }
+    buf = um_align(buf, 3);
+    HANDLE hv = (h && tt_mem_readable(h, sizeof *h)) ? *h : nullptr;
+    if (um_ctx(flags) == MSHCTX_INPROC_) {
+        um_put<DWORD>(buf, sizeof(HANDLE) == 8 ? WDT_INPROC64_CALL_ : WDT_INPROC_CALL_);
+        um_put<HANDLE>(buf, hv);
+        return buf;
+    }
+    um_put<DWORD>(buf, WDT_REMOTE_CALL_);
+    um_put<DWORD>(buf, hv ? 0x52676E31u : 0u);
+    if (!hv) return buf;
+    auto get_rgn = api<DWORD (WINAPI *)(HANDLE, DWORD, void *)>("gdi32", "GetRegionData");
+    DWORD n = get_rgn ? get_rgn(hv, 0, nullptr) : 0;
+    um_put<DWORD>(buf, n);
+    if (n && get_rgn) get_rgn(hv, n, buf);
+    return buf + n;
+}
+static WINAPI unsigned char *tt_HRGN_UserUnmarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
+{
+    Wire w = make_wire(flags, buf);
+    if (!w.align(3)) { raise_rpc(w.err); return w.p; }
+    DWORD tag = 0;
+    if (!w.get(tag)) { raise_rpc(w.err); return w.p; }
+    if (tag == WDT_INPROC64_CALL_ && sizeof(HANDLE) == 8) {
+        HANDLE hv = nullptr;
+        if (w.get(hv) && h && tt_mem_writable(h, sizeof *h)) *h = hv;
+    } else if (tag == WDT_INPROC_CALL_) {
+        DWORD val = 0;
+        if (w.get(val) && h && tt_mem_writable(h, sizeof *h)) *h = (HANDLE)(LONG_PTR)(LONG)val;
+    } else if (tag == WDT_REMOTE_CALL_) {
+        DWORD present = 0;
+        if (w.get(present)) {
+            if (!present) {
+                if (h && tt_mem_writable(h, sizeof *h)) *h = nullptr;
+            } else {
+                DWORD n = 0;
+                if (w.get(n)) {
+                    if (n > (16u << 20) || !w.need(n)) {
+                        w.fail(ndr::RPC_X_BAD_STUB_DATA);
+                    } else {
+                        auto ext_create = api<HANDLE (WINAPI *)(const void *, DWORD, const void *)>("gdi32", "ExtCreateRegion");
+                        HANDLE hrgn = (ext_create && n >= 32) ? ext_create(nullptr, n, w.p) : nullptr;
+                        w.p += n;
+                        if (h && tt_mem_writable(h, sizeof *h)) *h = hrgn;
+                        else if (hrgn) api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject")(hrgn);
+                    }
+                }
+            }
+        }
+    } else {
+        w.fail(ndr::RPC_S_INVALID_TAG);
+    }
+    if (w.err) raise_rpc(w.err);
+    return w.p;
+}
+static WINAPI void tt_HRGN_UserFree(ULONG *flags, HANDLE *h)
+{
+    if (um_ctx(flags) != MSHCTX_INPROC_ && h && tt_mem_writable(h, sizeof *h) && *h) {
+        api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject")(*h);
+        *h = nullptr;
+    }
+}
+
+/* ---- *User*Ext delegates to ole32 usrmarshal ---- */
+#define DEFINE_UM_EXT(TYPE) \
+    static WINAPI ULONG tt_##TYPE##_UserSizeExt(ULONG *f, ULONG s, void *p) \
+    { auto fn = api<ULONG (WINAPI *)(ULONG *, ULONG, void *)>("ole32", #TYPE "_UserSize"); return fn ? fn(f, s, p) : s; } \
+    static WINAPI unsigned char *tt_##TYPE##_UserMarshalExt(ULONG *f, unsigned char *b, void *p) \
+    { auto fn = api<unsigned char *(WINAPI *)(ULONG *, unsigned char *, void *)>("ole32", #TYPE "_UserMarshal"); return fn ? fn(f, b, p) : b; } \
+    static WINAPI unsigned char *tt_##TYPE##_UserUnmarshalExt(ULONG *f, unsigned char *b, void *p) \
+    { auto fn = api<unsigned char *(WINAPI *)(ULONG *, unsigned char *, void *)>("ole32", #TYPE "_UserUnmarshal"); return fn ? fn(f, b, p) : b; } \
+    static WINAPI void tt_##TYPE##_UserFreeExt(ULONG *f, void *p) \
+    { auto fn = api<void (WINAPI *)(ULONG *, void *)>("ole32", #TYPE "_UserFree"); if (fn) fn(f, p); }
+
+DEFINE_UM_EXT(CLIPFORMAT)
+DEFINE_UM_EXT(HPALETTE)
+DEFINE_UM_EXT(HWND)
+#undef DEFINE_UM_EXT
+
+/* ================================================================== CStdStubBuffer2 & CStdAsyncStubBuffer (shared w/ combase) */
+
+struct IRpcStubBuf_e : tt::IUnknown {
+    virtual HRESULT WINAPI Connect(tt::IUnknown *pUnkServer) = 0;
+    virtual void WINAPI Disconnect() = 0;
+    virtual HRESULT WINAPI Invoke(void *pRpcMsg, void *pChannel) = 0;
+    virtual IRpcStubBuf_e *WINAPI IsIIDSupported(const GUID *riid) = 0;
+    virtual ULONG WINAPI CountRefs() = 0;
+    virtual HRESULT WINAPI DebugServerQueryInterface(void **ppv) = 0;
+    virtual void WINAPI DebugServerRelease(void *pv) = 0;
+};
+struct CStdStubBuf_e {
+    const void *lpVtbl;
+    LONG RefCount;
+    tt::IUnknown *pvServerObject;
+    const void *pCallFactoryVtbl;
+    const GUID *pAsyncIID;
+    tt::IUnknown *pPSFactory;
+    const void *pStubVtbl;
+};
+struct DelegatingStub_e {
+    const void *const *lpForwardingVtbl;
+    IRpcStubBuf_e *base_stub;
+    CStdStubBuf_e stub;
+};
+static inline DelegatingStub_e *deleg_stub_e(void *This)
+{
+    return (DelegatingStub_e *)((char *)This - offsetof(DelegatingStub_e, stub));
+}
+TT_GUID(IID_ISynchronize_e, 0x00000030, 0x0000, 0x0000, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46);
+TT_GUID(IID_ICallFactory_e, 0x1c733a30, 0x2a1c, 0x11ce, 0xad, 0xe5, 0x00, 0xaa, 0x00, 0x44, 0x77, 0x3d);
+
+static WINAPI HRESULT tt_CStdStubBuffer2_QueryInterface(void *This, const GUID *iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    if (!This || !iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
+    auto fn = api<HRESULT (WINAPI *)(void *, const GUID *, void **)>("rpcrt4", "CStdStubBuffer_QueryInterface");
+    HRESULT hr = fn ? fn(This, iid, out) : E_NOINTERFACE;
+    if (hr >= 0) return hr;
+    CStdStubBuf_e *s = (CStdStubBuf_e *)This;
+    if (*iid == IID_ICallFactory_e && tt_mem_readable(s, sizeof *s) && s->pCallFactoryVtbl) {
+        auto addref = api<ULONG (WINAPI *)(void *)>("rpcrt4", "CStdStubBuffer_AddRef");
+        if (addref) addref(This);
+        *out = &s->pCallFactoryVtbl;
+        return S_OK;
+    }
+    return E_NOINTERFACE;
+}
+static WINAPI HRESULT tt_CStdStubBuffer2_Connect(void *This, tt::IUnknown *server)
+{
+    if (!This) return E_INVALIDARG;
+    auto fn = api<HRESULT (WINAPI *)(void *, tt::IUnknown *)>("rpcrt4", "CStdStubBuffer_Connect");
+    HRESULT hr = fn ? fn(This, server) : E_NOTIMPL;
+    if (hr < 0) return hr;
+    DelegatingStub_e *d = deleg_stub_e(This);
+    if (tt_mem_readable(d, sizeof(void *) * 2) && d->base_stub)
+        hr = d->base_stub->Connect((tt::IUnknown *)&d->lpForwardingVtbl);
+    return hr;
+}
+static WINAPI void tt_CStdStubBuffer2_Disconnect(void *This)
+{
+    if (!This) return;
+    DelegatingStub_e *d = deleg_stub_e(This);
+    if (tt_mem_readable(d, sizeof(void *) * 2) && d->base_stub)
+        d->base_stub->Disconnect();
+    auto fn = api<void (WINAPI *)(void *)>("rpcrt4", "CStdStubBuffer_Disconnect");
+    if (fn) fn(This);
+}
+static WINAPI ULONG tt_CStdStubBuffer2_CountRefs(void *This)
+{
+    if (!This) return 0;
+    auto fn = api<ULONG (WINAPI *)(void *)>("rpcrt4", "CStdStubBuffer_CountRefs");
+    ULONG n = fn ? fn(This) : 0;
+    DelegatingStub_e *d = deleg_stub_e(This);
+    if (tt_mem_readable(d, sizeof(void *) * 2) && d->base_stub)
+        n += d->base_stub->CountRefs();
+    return n;
+}
+static WINAPI HRESULT tt_CStdAsyncStubBuffer_QueryInterface(void *This, const GUID *iid, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+    *out = nullptr;
+    if (!This || !iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
+    if (*iid == IID_ISynchronize_e) {
+        auto addref = api<ULONG (WINAPI *)(void *)>("rpcrt4", "CStdStubBuffer_AddRef");
+        if (addref) addref(This);
+        *out = This;
+        return S_OK;
+    }
+    return tt_CStdStubBuffer2_QueryInterface(This, iid, out);
+}
+static WINAPI ULONG tt_CStdAsyncStubBuffer_AddRef(void *This)
+{
+    auto fn = api<ULONG (WINAPI *)(void *)>("rpcrt4", "CStdStubBuffer_AddRef");
+    return fn ? fn(This) : 0;
+}
+static WINAPI ULONG tt_CStdAsyncStubBuffer_Release(void *This)
+{
+    if (!This || !tt_mem_writable(This, sizeof(CStdStubBuf_e))) return 0;
+    CStdStubBuf_e *s = (CStdStubBuf_e *)This;
+    auto fn = api<ULONG (WINAPI *)(void *, void *)>("rpcrt4", "NdrCStdStubBuffer_Release");
+    if (fn) return fn(This, s->pPSFactory);
+    LONG r = __atomic_sub_fetch(&s->RefCount, 1, __ATOMIC_ACQ_REL);
+    return r > 0 ? (ULONG)r : 0;
+}
+static WINAPI HRESULT tt_CStdAsyncStubBuffer_Connect(void *This, tt::IUnknown *server)
+{
+    auto fn = api<HRESULT (WINAPI *)(void *, tt::IUnknown *)>("rpcrt4", "CStdStubBuffer_Connect");
+    return fn ? fn(This, server) : E_NOTIMPL;
+}
+static WINAPI void tt_CStdAsyncStubBuffer_Disconnect(void *This)
+{
+    auto fn = api<void (WINAPI *)(void *)>("rpcrt4", "CStdStubBuffer_Disconnect");
+    if (fn) fn(This);
+}
+static WINAPI HRESULT tt_CStdAsyncStubBuffer_Invoke(void *This, void *msg, void *channel)
+{
+    auto fn = api<HRESULT (WINAPI *)(void *, void *, void *)>("rpcrt4", "CStdStubBuffer_Invoke");
+    return fn ? fn(This, msg, channel) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_CStdAsyncStubBuffer2_Connect(void *This, tt::IUnknown *server)
+{
+    return tt_CStdStubBuffer2_Connect(This, server);
+}
+static WINAPI void tt_CStdAsyncStubBuffer2_Disconnect(void *This)
+{
+    tt_CStdStubBuffer2_Disconnect(This);
+}
+static WINAPI ULONG tt_CStdAsyncStubBuffer2_Release(void *This)
+{
+    if (!This || !tt_mem_writable(This, sizeof(CStdStubBuf_e))) return 0;
+    CStdStubBuf_e *s = (CStdStubBuf_e *)This;
+    auto fn = api<ULONG (WINAPI *)(void *, void *)>("rpcrt4", "NdrCStdStubBuffer2_Release");
+    if (fn) return fn(This, s->pPSFactory);
+    return tt_CStdAsyncStubBuffer_Release(This);
+}
+
+/* ================================================================== ComPs_NdrDll* & Ole*Ext / Direct Forwarders */
+
+static WINAPI HRESULT tt_ComPs_NdrDllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv,
+    const void **pProxyFileList, const GUID *pclsid, void *pPSFactoryBuffer)
+{
+    if (ppv && tt_mem_writable(ppv, sizeof *ppv)) *ppv = nullptr;
+    auto fn = api<HRESULT (WINAPI *)(const GUID *, const GUID *, void **, const void **, const GUID *, void *)>("rpcrt4", "NdrDllGetClassObject");
+    return fn ? fn(rclsid, riid, ppv, pProxyFileList, pclsid, pPSFactoryBuffer) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_ComPs_NdrDllCanUnloadNow(void *pPSFactoryBuffer)
+{
+    auto fn = api<HRESULT (WINAPI *)(void *)>("rpcrt4", "NdrDllCanUnloadNow");
+    return fn ? fn(pPSFactoryBuffer) : S_FALSE;
+}
+static WINAPI HRESULT tt_ComPs_NdrDllRegisterProxy(HMODULE hDll, const void **pProxyFileList, const GUID *pclsid)
+{
+    auto fn = api<HRESULT (WINAPI *)(HMODULE, const void **, const GUID *)>("rpcrt4", "NdrDllRegisterProxy");
+    return fn ? fn(hDll, pProxyFileList, pclsid) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_ComPs_NdrDllUnregisterProxy(HMODULE hDll, const void **pProxyFileList, const GUID *pclsid)
+{
+    auto fn = api<HRESULT (WINAPI *)(HMODULE, const void **, const GUID *)>("rpcrt4", "NdrDllUnregisterProxy");
+    return fn ? fn(hDll, pProxyFileList, pclsid) : E_NOTIMPL;
+}
+
+static WINAPI HRESULT tt_OleCreateFontIndirectExt(void *pFontDesc, const GUID *riid, void **lplpvObj)
+{
+    if (lplpvObj && tt_mem_writable(lplpvObj, sizeof *lplpvObj)) *lplpvObj = nullptr;
+    auto fn = api<HRESULT (WINAPI *)(void *, const GUID *, void **)>("oleaut32", "OleCreateFontIndirect");
+    return fn ? fn(pFontDesc, riid, lplpvObj) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_OleCreatePictureIndirectExt(void *pPictDesc, const GUID *riid, BOOL fOwn, void **lplpvObj)
+{
+    if (lplpvObj && tt_mem_writable(lplpvObj, sizeof *lplpvObj)) *lplpvObj = nullptr;
+    auto fn = api<HRESULT (WINAPI *)(void *, const GUID *, BOOL, void **)>("oleaut32", "OleCreatePictureIndirect");
+    return fn ? fn(pPictDesc, riid, fOwn, lplpvObj) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_OleCreatePropertyFrameIndirectExt(void *lpParams)
+{
+    auto fn = api<HRESULT (WINAPI *)(void *)>("oleaut32", "OleCreatePropertyFrameIndirect");
+    return fn ? fn(lpParams) : E_NOTIMPL;
+}
+static WINAPI HANDLE tt_OleIconToCursorExt(HANDLE hinstExe, HANDLE hIcon)
+{
+    auto fn = api<HANDLE (WINAPI *)(HANDLE, HANDLE)>("oleaut32", "OleIconToCursor");
+    return fn ? fn(hinstExe, hIcon) : nullptr;
+}
+static WINAPI HRESULT tt_OleLoadPictureExt(void *lpstream, LONG lSize, BOOL fRunmode, const GUID *riid, void **lplpvObj)
+{
+    if (lplpvObj && tt_mem_writable(lplpvObj, sizeof *lplpvObj)) *lplpvObj = nullptr;
+    auto fn = api<HRESULT (WINAPI *)(void *, LONG, BOOL, const GUID *, void **)>("oleaut32", "OleLoadPicture");
+    return fn ? fn(lpstream, lSize, fRunmode, riid, lplpvObj) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_OleLoadPictureFileExt(PV_ varFileName, void **lplpdispPicture)
+{
+    if (lplpdispPicture && tt_mem_writable(lplpdispPicture, sizeof *lplpdispPicture)) *lplpdispPicture = nullptr;
+    auto fn = api<HRESULT (WINAPI *)(PV_, void **)>("oleaut32", "OleLoadPictureFile");
+    return fn ? fn(varFileName, lplpdispPicture) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_OleLoadPicturePathExt(WCHAR *szURLorPath, tt::IUnknown *punkCaller, DWORD dwReserved,
+    DWORD clrReserved, const GUID *riid, void **ppvRet)
+{
+    if (ppvRet && tt_mem_writable(ppvRet, sizeof *ppvRet)) *ppvRet = nullptr;
+    auto fn = api<HRESULT (WINAPI *)(WCHAR *, tt::IUnknown *, DWORD, DWORD, const GUID *, void **)>("oleaut32", "OleLoadPicturePath");
+    return fn ? fn(szURLorPath, punkCaller, dwReserved, clrReserved, riid, ppvRet) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_OleSavePictureFileExt(void *lpdispPicture, WCHAR *bstrFileName)
+{
+    auto fn = api<HRESULT (WINAPI *)(void *, WCHAR *)>("oleaut32", "OleSavePictureFile");
+    return fn ? fn(lpdispPicture, bstrFileName) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_OleTranslateColorExt(DWORD clr, HANDLE hpal, DWORD *lpcolorref)
+{
+    auto fn = api<HRESULT (WINAPI *)(DWORD, HANDLE, DWORD *)>("oleaut32", "OleTranslateColor");
+    return fn ? fn(clr, hpal, lpcolorref) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_RegisterActiveObjectExt(tt::IUnknown *punk, const GUID *rclsid, DWORD dwFlags, DWORD *pdwRegister)
+{
+    auto fn = api<HRESULT (WINAPI *)(tt::IUnknown *, const GUID *, DWORD, DWORD *)>("oleaut32", "RegisterActiveObject");
+    return fn ? fn(punk, rclsid, dwFlags, pdwRegister) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_RevokeActiveObjectExt(DWORD dwRegister, void *pvReserved)
+{
+    auto fn = api<HRESULT (WINAPI *)(DWORD, void *)>("oleaut32", "RevokeActiveObject");
+    return fn ? fn(dwRegister, pvReserved) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_GetActiveObjectExt(const GUID *rclsid, void *pvReserved, tt::IUnknown **ppunk)
+{
+    if (ppunk && tt_mem_writable(ppunk, sizeof *ppunk)) *ppunk = nullptr;
+    auto fn = api<HRESULT (WINAPI *)(const GUID *, void *, tt::IUnknown **)>("oleaut32", "GetActiveObject");
+    return fn ? fn(rclsid, pvReserved, ppunk) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_PropVariantChangeType(void *ppropvarDest, const void *propvarSrc, USHORT flags, USHORT vt)
+{
+    auto fn = api<HRESULT (WINAPI *)(void *, const void *, USHORT, USHORT)>("propsys", "PropVariantChangeType");
+    return fn ? fn(ppropvarDest, propvarSrc, flags, vt) : E_NOTIMPL;
+}
+static WINAPI UINT tt_CoGetSystemWow64DirectoryW(WCHAR *lpBuffer, UINT uSize)
+{
+    auto fn = api<UINT (WINAPI *)(WCHAR *, UINT)>("kernel32", "GetSystemWow64DirectoryW");
+    return fn ? fn(lpBuffer, uSize) : 0;
+}
+static WINAPI HRESULT tt_CoGetComCatalog(const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof *ppv)) return E_POINTER;
+    *ppv = nullptr;
+    if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG;
+    auto fn = api<HRESULT (WINAPI *)(const GUID *, void **)>("combase", "GetCatalogHelper");
+    return fn ? fn(riid, ppv) : E_NOINTERFACE;
+}
+static WINAPI HRESULT tt_StdTypesGetClassObject(const GUID *clsid, const GUID *iid, void **out)
+{
+    return tt_Ole32DllGetClassObject(clsid, iid, out);
+}
+static WINAPI HRESULT tt_StdTypesRegisterServer() { return S_OK; }
+static WINAPI HRESULT tt_DllGetClassObjectWOW(const GUID *clsid, const GUID *iid, void **out)
+{
+    return tt_Ole32DllGetClassObject(clsid, iid, out);
+}
+
+/* ================================================================== DVTD 16 <-> 32 Conversion */
+
+struct DVTARGETDEVICE_e {
+    DWORD tdSize;
+    WORD tdDriverNameOffset;
+    WORD tdDeviceNameOffset;
+    WORD tdPortNameOffset;
+    WORD tdExtDevmodeOffset;
+    BYTE tdData[1];
+};
+struct DVTDINFO_e {
+    UINT cbConvertSize;
+    UINT cchDrvName;
+    UINT cchDevName;
+    UINT cchPortName;
+};
+
+static size_t dvtd_astr_cch(const BYTE *base, DWORD tdSize, WORD off)
+{
+    if (!off || off >= tdSize) return 0;
+    size_t n = 0;
+    while (off + n < tdSize && base[off + n] != 0) n++;
+    return n + 1;
+}
+static size_t dvtd_wstr_cch(const BYTE *base, DWORD tdSize, WORD off)
+{
+    if (!off || (size_t)off + 2 > tdSize) return 0;
+    size_t n = 0;
+    while ((size_t)off + (n + 1) * 2 <= tdSize) {
+        WCHAR ch = 0;
+        memcpy(&ch, base + off + n * 2, 2);
+        if (!ch) break;
+        n++;
+    }
+    return n + 1;
+}
+static WINAPI HRESULT tt_UtGetDvtd16Info(const DVTARGETDEVICE_e *pdvtd16, DVTDINFO_e *info)
+{
+    if (!pdvtd16 || !info || !tt_mem_readable(pdvtd16, offsetof(DVTARGETDEVICE_e, tdData)) ||
+        !tt_mem_writable(info, sizeof *info)) return E_INVALIDARG;
+    if (pdvtd16->tdSize < offsetof(DVTARGETDEVICE_e, tdData) || pdvtd16->tdSize > (1u << 20) ||
+        !tt_mem_readable(pdvtd16, pdvtd16->tdSize)) return E_INVALIDARG;
+    const BYTE *b = (const BYTE *)pdvtd16;
+    info->cchDrvName = (UINT)dvtd_astr_cch(b, pdvtd16->tdSize, pdvtd16->tdDriverNameOffset);
+    info->cchDevName = (UINT)dvtd_astr_cch(b, pdvtd16->tdSize, pdvtd16->tdDeviceNameOffset);
+    info->cchPortName = (UINT)dvtd_astr_cch(b, pdvtd16->tdSize, pdvtd16->tdPortNameOffset);
+    size_t sz = offsetof(DVTARGETDEVICE_e, tdData)
+              + ((size_t)info->cchDrvName + info->cchDevName + info->cchPortName) * sizeof(WCHAR);
+    if (pdvtd16->tdExtDevmodeOffset && pdvtd16->tdExtDevmodeOffset < pdvtd16->tdSize) {
+        size_t dm_rem = pdvtd16->tdSize - pdvtd16->tdExtDevmodeOffset;
+        sz = (sz + 3u) & ~3u;
+        /* DEVMODEW is 64 bytes larger than DEVMODEA (32-char dmDeviceName + 32-char dmFormName) */
+        sz += dm_rem + 64u;
+    }
+    info->cbConvertSize = (UINT)sz;
+    return S_OK;
+}
+static WINAPI HRESULT tt_UtGetDvtd32Info(const DVTARGETDEVICE_e *pdvtd32, DVTDINFO_e *info)
+{
+    if (!pdvtd32 || !info || !tt_mem_readable(pdvtd32, offsetof(DVTARGETDEVICE_e, tdData)) ||
+        !tt_mem_writable(info, sizeof *info)) return E_INVALIDARG;
+    if (pdvtd32->tdSize < offsetof(DVTARGETDEVICE_e, tdData) || pdvtd32->tdSize > (1u << 20) ||
+        !tt_mem_readable(pdvtd32, pdvtd32->tdSize)) return E_INVALIDARG;
+    const BYTE *b = (const BYTE *)pdvtd32;
+    info->cchDrvName = (UINT)dvtd_wstr_cch(b, pdvtd32->tdSize, pdvtd32->tdDriverNameOffset);
+    info->cchDevName = (UINT)dvtd_wstr_cch(b, pdvtd32->tdSize, pdvtd32->tdDeviceNameOffset);
+    info->cchPortName = (UINT)dvtd_wstr_cch(b, pdvtd32->tdSize, pdvtd32->tdPortNameOffset);
+    size_t sz = offsetof(DVTARGETDEVICE_e, tdData)
+              + (size_t)info->cchDrvName + info->cchDevName + info->cchPortName;
+    if (pdvtd32->tdExtDevmodeOffset && pdvtd32->tdExtDevmodeOffset < pdvtd32->tdSize) {
+        size_t dm_rem = pdvtd32->tdSize - pdvtd32->tdExtDevmodeOffset;
+        sz = (sz + 3u) & ~3u;
+        sz += dm_rem;
+    }
+    info->cbConvertSize = (UINT)sz;
+    return S_OK;
+}
+static WINAPI HRESULT tt_UtConvertDvtd16toDvtd32(const DVTARGETDEVICE_e *src, const DVTDINFO_e *info, DVTARGETDEVICE_e *dst)
+{
+    if (!src || !info || !dst || !tt_mem_readable(info, sizeof *info)) return E_INVALIDARG;
+    DVTDINFO_e chk = {};
+    HRESULT hr = tt_UtGetDvtd16Info(src, &chk);
+    if (hr < 0) return hr;
+    if (info->cbConvertSize < chk.cbConvertSize || !tt_mem_writable(dst, chk.cbConvertSize)) return E_INVALIDARG;
+    memset(dst, 0, chk.cbConvertSize);
+    const BYTE *sb = (const BYTE *)src;
+    BYTE *db = (BYTE *)dst;
+    size_t pos = offsetof(DVTARGETDEVICE_e, tdData);
+    auto copy_a2w = [&](WORD src_off, UINT cch, WORD &dst_off) {
+        if (!src_off || !cch || src_off >= src->tdSize) { dst_off = 0; return; }
+        dst_off = (WORD)pos;
+        for (UINT i = 0; i + 1 < cch && src_off + i < src->tdSize; i++) {
+            WCHAR w = (WCHAR)sb[src_off + i];
+            memcpy(db + pos + i * 2, &w, 2);
+        }
+        WCHAR nul = 0;
+        memcpy(db + pos + (cch - 1) * 2, &nul, 2);
+        pos += (size_t)cch * 2;
+    };
+    copy_a2w(src->tdDriverNameOffset, chk.cchDrvName, dst->tdDriverNameOffset);
+    copy_a2w(src->tdDeviceNameOffset, chk.cchDevName, dst->tdDeviceNameOffset);
+    copy_a2w(src->tdPortNameOffset, chk.cchPortName, dst->tdPortNameOffset);
+    if (src->tdExtDevmodeOffset && src->tdExtDevmodeOffset < src->tdSize) {
+        pos = (pos + 3u) & ~3u;
+        dst->tdExtDevmodeOffset = (WORD)pos;
+        size_t rem = src->tdSize - src->tdExtDevmodeOffset;
+        if (pos + rem <= chk.cbConvertSize) {
+            memcpy(db + pos, sb + src->tdExtDevmodeOffset, rem);
+            pos += rem;
+        }
+    }
+    dst->tdSize = (DWORD)pos;
+    return S_OK;
+}
+static WINAPI HRESULT tt_UtConvertDvtd32toDvtd16(const DVTARGETDEVICE_e *src, const DVTDINFO_e *info, DVTARGETDEVICE_e *dst)
+{
+    if (!src || !info || !dst || !tt_mem_readable(info, sizeof *info)) return E_INVALIDARG;
+    DVTDINFO_e chk = {};
+    HRESULT hr = tt_UtGetDvtd32Info(src, &chk);
+    if (hr < 0) return hr;
+    if (info->cbConvertSize < chk.cbConvertSize || !tt_mem_writable(dst, chk.cbConvertSize)) return E_INVALIDARG;
+    memset(dst, 0, chk.cbConvertSize);
+    const BYTE *sb = (const BYTE *)src;
+    BYTE *db = (BYTE *)dst;
+    size_t pos = offsetof(DVTARGETDEVICE_e, tdData);
+    auto copy_w2a = [&](WORD src_off, UINT cch, WORD &dst_off) {
+        if (!src_off || !cch || (size_t)src_off + 2 > src->tdSize) { dst_off = 0; return; }
+        dst_off = (WORD)pos;
+        for (UINT i = 0; i + 1 < cch && (size_t)src_off + (i + 1) * 2 <= src->tdSize; i++) {
+            WCHAR w = 0;
+            memcpy(&w, sb + src_off + i * 2, 2);
+            db[pos + i] = w < 0x80 ? (BYTE)w : (BYTE)'?';
+        }
+        db[pos + cch - 1] = 0;
+        pos += cch;
+    };
+    copy_w2a(src->tdDriverNameOffset, chk.cchDrvName, dst->tdDriverNameOffset);
+    copy_w2a(src->tdDeviceNameOffset, chk.cchDevName, dst->tdDeviceNameOffset);
+    copy_w2a(src->tdPortNameOffset, chk.cchPortName, dst->tdPortNameOffset);
+    if (src->tdExtDevmodeOffset && src->tdExtDevmodeOffset < src->tdSize) {
+        pos = (pos + 3u) & ~3u;
+        dst->tdExtDevmodeOffset = (WORD)pos;
+        size_t rem = src->tdSize - src->tdExtDevmodeOffset;
+        if (pos + rem <= chk.cbConvertSize) {
+            memcpy(db + pos, sb + src->tdExtDevmodeOffset, rem);
+            pos += rem;
+        }
+    }
+    dst->tdSize = (DWORD)pos;
+    return S_OK;
+}
+
+/* ================================================================== String Streams, Storage & Property Helpers */
+
+static WINAPI HRESULT tt_ReadStringStream(IStream *pstm, WCHAR **ppsz)
+{
+    if (!ppsz || !tt_mem_writable(ppsz, sizeof *ppsz)) return E_POINTER;
+    *ppsz = nullptr;
+    if (!pstm) return E_INVALIDARG;
+    DWORD cb = 0;
+    ULONG got = 0;
+    HRESULT hr = pstm->Read(&cb, sizeof cb, &got);
+    if (hr < 0) return hr;
+    if (got != sizeof cb) return (HRESULT)0x8003001E; /* STG_E_READFAULT */
+    if (cb == 0) return S_OK;
+    if ((cb & 1) || cb > (16u << 20)) return (HRESULT)0x8003001E;
+    WCHAR *s = (WCHAR *)co_alloc(cb);
+    if (!s) return E_OUTOFMEMORY;
+    got = 0;
+    hr = pstm->Read(s, cb, &got);
+    if (hr < 0 || got != cb) {
+        api<void (WINAPI *)(void *)>("ole32", "CoTaskMemFree")(s);
+        return hr < 0 ? hr : (HRESULT)0x8003001E;
+    }
+    s[cb / sizeof(WCHAR) - 1] = 0;
+    *ppsz = s;
+    return S_OK;
+}
+static WINAPI HRESULT tt_WriteStringStream(IStream *pstm, const WCHAR *psz)
+{
+    if (!pstm) return E_INVALIDARG;
+    DWORD cb = 0;
+    if (psz) {
+        size_t len = 0;
+        while (len < (8u << 20)) {
+            if (!tt_mem_readable(psz + len, sizeof(WCHAR))) return E_POINTER;
+            if (!psz[len]) break;
+            len++;
+        }
+        cb = (DWORD)((len + 1) * sizeof(WCHAR));
+    }
+    ULONG put = 0;
+    HRESULT hr = pstm->Write(&cb, sizeof cb, &put);
+    if (hr < 0 || put != sizeof cb) return hr < 0 ? hr : (HRESULT)0x8003001D; /* STG_E_WRITEFAULT */
+    if (!cb) return S_OK;
+    put = 0;
+    hr = pstm->Write(psz, cb, &put);
+    return (hr >= 0 && put == cb) ? S_OK : (hr < 0 ? hr : (HRESULT)0x8003001D);
+}
+static WINAPI ULONG tt_StgPropertyLengthAsVariant(const SPV_ *pProp, ULONG cbProp, USHORT CodePage, BYTE bReserved)
+{
+    (void)CodePage; (void)bReserved;
+    if (!pProp || cbProp < 4 || !tt_mem_readable(pProp, 4)) return 0;
+    DWORD vt = pProp->dwType;
+    const BYTE *d = pProp->rgb;
+    ULONG avail = cbProp - 4;
+    auto aligned4 = [](uint64_t n) -> ULONG { uint64_t a = (n + 3ull) & ~3ull; return a > 0xFFFFFFFFull ? 0 : (ULONG)a; };
+    switch (vt) {
+    case VT_EMPTY: case VT_NULL: return 4;
+    case VT_I1: case VT_UI1: case VT_I2: case VT_UI2: case VT_BOOL:
+    case VT_I4: case VT_UI4: case VT_R4: case VT_ERROR: case VT_INT: case VT_UINT:
+        return avail >= 4 ? 8 : 0;
+    case VT_I8: case VT_UI8: case VT_R8: case VT_CY: case VT_DATE: case 64 /* VT_FILETIME */:
+        return avail >= 8 ? 12 : 0;
+    case VT_CLSID:
+        return avail >= 16 ? 20 : 0;
+    case VT_LPSTR: case VT_BLOB: case VT_BSTR: {
+        if (avail < 4 || !tt_mem_readable(d, 4)) return 0;
+        DWORD n = 0; memcpy(&n, d, 4);
+        if ((uint64_t)n + 4ull > avail) return 0;
+        return aligned4(8ull + n);
+    }
+    case VT_LPWSTR: {
+        if (avail < 4 || !tt_mem_readable(d, 4)) return 0;
+        DWORD n = 0; memcpy(&n, d, 4);
+        if ((uint64_t)n * 2ull + 4ull > avail) return 0;
+        return aligned4(8ull + (uint64_t)n * 2ull);
+    }
+    default:
+        return cbProp;
+    }
+}
+static WINAPI HRESULT tt_ReadStorageProperties(IStorage *pStg, const GUID *fmtid, DWORD flags, ULONG cProps, const void *rgpspec, void *rgvar)
+{
+    (void)flags;
+    if (!pStg || !fmtid || !tt_mem_readable(fmtid, sizeof(GUID))) return E_INVALIDARG;
+    if (cProps && (!rgpspec || !rgvar)) return E_INVALIDARG;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_WriteStorageProperties(IStorage *pStg, const GUID *fmtid, DWORD flags, ULONG cProps, const void *rgpspec, const void *rgvar)
+{
+    (void)flags;
+    if (!pStg || !fmtid || !tt_mem_readable(fmtid, sizeof(GUID))) return E_INVALIDARG;
+    if (cProps && (!rgpspec || !rgvar)) return E_INVALIDARG;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_StgOpenStorageOnHandle(HANDLE hStream, DWORD grfMode, void *reserved1, void *reserved2, const GUID *riid, void **ppObjectOpen)
+{
+    if (!ppObjectOpen || !tt_mem_writable(ppObjectOpen, sizeof *ppObjectOpen)) return E_POINTER;
+    *ppObjectOpen = nullptr;
+    if (!hStream || hStream == (HANDLE)(intptr_t)-1 || reserved1 || reserved2 || !riid || !tt_mem_readable(riid, sizeof(GUID)))
+        return (HRESULT)0x80030057; /* STG_E_INVALIDPARAMETER */
+    auto get_size = api<BOOL (WINAPI *)(HANDLE, int64_t *)>("kernel32", "GetFileSizeEx");
+    auto set_pos = api<BOOL (WINAPI *)(HANDLE, int64_t, int64_t *, DWORD)>("kernel32", "SetFilePointerEx");
+    auto read_file = api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
+    auto g_alloc = api<HANDLE (WINAPI *)(UINT, SIZE_T)>("kernel32", "GlobalAlloc");
+    auto g_lock = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock");
+    auto g_unlock = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock");
+    auto g_free = api<HANDLE (WINAPI *)(HANDLE)>("kernel32", "GlobalFree");
+    auto create_lb = api<HRESULT (WINAPI *)(HANDLE, BOOL, void **)>("ole32", "CreateILockBytesOnHGlobal");
+    auto open_lb = api<HRESULT (WINAPI *)(void *, void *, DWORD, void *, DWORD, IStorage **)>("ole32", "StgOpenStorageOnILockBytes");
+    if (!get_size || !set_pos || !read_file || !g_alloc || !g_lock || !g_unlock || !g_free || !create_lb || !open_lb)
+        return E_NOTIMPL;
+    int64_t fsz = 0;
+    if (!get_size(hStream, &fsz) || fsz < 0 || fsz > (64ll << 20)) return (HRESULT)0x80030006; /* STG_E_INVALIDHANDLE */
+    HANDLE hmem = g_alloc(0x0002 /* GMEM_MOVEABLE */, (SIZE_T)(fsz ? fsz : 1));
+    if (!hmem) return E_OUTOFMEMORY;
+    void *ptr = g_lock(hmem);
+    if (!ptr) { g_free(hmem); return E_OUTOFMEMORY; }
+    int64_t orig = 0;
+    set_pos(hStream, 0, &orig, 1 /* FILE_CURRENT */);
+    set_pos(hStream, 0, nullptr, 0 /* FILE_BEGIN */);
+    DWORD total = 0;
+    while ((int64_t)total < fsz) {
+        DWORD chunk = (DWORD)((fsz - total) > 0x100000 ? 0x100000 : (fsz - total));
+        DWORD got = 0;
+        if (!read_file(hStream, (BYTE *)ptr + total, chunk, &got, nullptr) || !got) break;
+        total += got;
+    }
+    set_pos(hStream, orig, nullptr, 0 /* FILE_BEGIN */);
+    g_unlock(hmem);
+    void *lb = nullptr;
+    HRESULT hr = create_lb(hmem, TRUE, &lb);
+    if (hr < 0 || !lb) { g_free(hmem); return hr < 0 ? hr : E_OUTOFMEMORY; }
+    IStorage *stg = nullptr;
+    hr = open_lb(lb, nullptr, grfMode, nullptr, 0, &stg);
+    ((tt::IUnknown *)lb)->Release();
+    if (hr < 0 || !stg) return hr;
+    hr = stg->QueryInterface(*riid, ppObjectOpen);
+    stg->Release();
+    return hr;
+}
+
+/* ================================================================== OLE1 Ex2, ROT, Clipboard, MessageDispatcher, Interceptors, Misc */
+
+static WINAPI HRESULT tt_OleConvertOLESTREAMToIStorage2(OLESTREAM_ *lpolestream, IStorage *pstg, const void *ptd,
+    DWORD opt, void *pvCallbackContext, void *pQueryConvertOLELinkCallback)
+{
+    (void)opt; (void)pvCallbackContext; (void)pQueryConvertOLELinkCallback;
+    return tt_OleConvertOLESTREAMToIStorage(lpolestream, pstg, ptd);
+}
+static WINAPI HRESULT tt_OleConvertOLESTREAMToIStorageEx2(OLESTREAM_ *lpolestream, IStorage *pstg, WORD *pcfFormat,
+    LONG *plWidth, LONG *plHeight, DWORD *pdwSize, STGMEDIUM_ *pmedium,
+    DWORD opt, void *pvCallbackContext, void *pQueryConvertOLELinkCallback)
+{
+    (void)opt; (void)pvCallbackContext; (void)pQueryConvertOLELinkCallback;
+    if (pcfFormat && tt_mem_writable(pcfFormat, sizeof *pcfFormat)) *pcfFormat = 0;
+    if (plWidth && tt_mem_writable(plWidth, sizeof *plWidth)) *plWidth = 0;
+    if (plHeight && tt_mem_writable(plHeight, sizeof *plHeight)) *plHeight = 0;
+    if (pdwSize && tt_mem_writable(pdwSize, sizeof *pdwSize)) *pdwSize = 0;
+    if (pmedium && tt_mem_writable(pmedium, sizeof *pmedium)) memset(pmedium, 0, sizeof *pmedium);
+    return tt_OleConvertOLESTREAMToIStorage(lpolestream, pstg, nullptr);
+}
+static WINAPI HRESULT tt_MonikerLoadTypeLib(const WCHAR *szFile, void **ppTypeLib)
+{
+    if (!ppTypeLib || !tt_mem_writable(ppTypeLib, sizeof *ppTypeLib)) return E_POINTER;
+    *ppTypeLib = nullptr;
+    if (!szFile) return E_INVALIDARG;
+    auto fn = api<HRESULT (WINAPI *)(const WCHAR *, void **)>("oleaut32", "LoadTypeLib");
+    return fn ? fn(szFile, ppTypeLib) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_GetObjectFromRotByPath(const WCHAR *szPath, tt::IUnknown **ppunk)
+{
+    if (!ppunk || !tt_mem_writable(ppunk, sizeof *ppunk)) return E_POINTER;
+    *ppunk = nullptr;
+    if (!szPath) return E_INVALIDARG;
+    auto create_fm = api<HRESULT (WINAPI *)(const WCHAR *, IMoniker **)>("ole32", "CreateFileMoniker");
+    auto get_rot = api<HRESULT (WINAPI *)(DWORD, IRunningObjectTable **)>("ole32", "GetRunningObjectTable");
+    if (!create_fm || !get_rot) return E_NOTIMPL;
+    IMoniker *mk = nullptr;
+    HRESULT hr = create_fm(szPath, &mk);
+    if (hr < 0 || !mk) return hr < 0 ? hr : E_FAIL;
+    IRunningObjectTable *rot = nullptr;
+    hr = get_rot(0, &rot);
+    if (hr >= 0 && rot) {
+        hr = rot->GetObject(mk, ppunk);
+        rot->Release();
+    }
+    mk->Release();
+    return hr;
+}
+static WINAPI HRESULT tt_CleanROTForApartment(DWORD) { return S_OK; }
+static WINAPI HRESULT tt_OleGetClipboardWithEnterpriseInfo(IDataObject_ **ppDataObj, WCHAR **pwstrDataObjectEnterpriseId,
+    DWORD *pdwSourceDescription, WCHAR **pwstrSourceDescription, WCHAR **pwstrEnterpriseId)
+{
+    if (!ppDataObj || !tt_mem_writable(ppDataObj, sizeof *ppDataObj)) return E_POINTER;
+    *ppDataObj = nullptr;
+    if (pwstrDataObjectEnterpriseId && tt_mem_writable(pwstrDataObjectEnterpriseId, sizeof *pwstrDataObjectEnterpriseId))
+        *pwstrDataObjectEnterpriseId = nullptr;
+    if (pdwSourceDescription && tt_mem_writable(pdwSourceDescription, sizeof *pdwSourceDescription))
+        *pdwSourceDescription = 0;
+    if (pwstrSourceDescription && tt_mem_writable(pwstrSourceDescription, sizeof *pwstrSourceDescription))
+        *pwstrSourceDescription = nullptr;
+    if (pwstrEnterpriseId && tt_mem_writable(pwstrEnterpriseId, sizeof *pwstrEnterpriseId))
+        *pwstrEnterpriseId = nullptr;
+    auto fn = api<HRESULT (WINAPI *)(IDataObject_ **)>("ole32", "OleGetClipboard");
+    return fn ? fn(ppDataObj) : E_NOTIMPL;
+}
+static WINAPI HRESULT tt_OleGetPackageClipboardOwner(DWORD *pdwOwner)
+{
+    if (!pdwOwner || !tt_mem_writable(pdwOwner, sizeof *pdwOwner)) return E_INVALIDARG;
+    *pdwOwner = 0;
+    return S_OK;
+}
+static WINAPI HRESULT tt_OleReleaseEnumVerbCache() { return S_OK; }
+static WINAPI void tt_ClipboardProcessUninitialize()
+{
+    auto fn = api<HRESULT (WINAPI *)(void)>("ole32", "OleFlushClipboard");
+    if (fn) fn();
+}
+
+static thread_local tt::IUnknown *g_tls_msg_dispatcher = nullptr;
+static WINAPI void tt_CoSetMessageDispatcher(tt::IUnknown *pMsgDisp)
+{
+    if (pMsgDisp) pMsgDisp->AddRef();
+    tt::IUnknown *old = g_tls_msg_dispatcher;
+    g_tls_msg_dispatcher = pMsgDisp;
+    if (old) old->Release();
+}
+static WINAPI void tt_CoHandlePriorityEventsFromMessagePump() {}
+static WINAPI BOOL tt_IsRoInitializeASTAAllowedInDesktop() { return TRUE; }
+static WINAPI HRESULT tt_CoCheckElevationEnabled(BOOL *pEnabled)
+{
+    if (!pEnabled || !tt_mem_writable(pEnabled, sizeof *pEnabled)) return E_INVALIDARG;
+    *pEnabled = TRUE;
+    return S_OK;
+}
+static WINAPI HRESULT tt_CoAicGetTokenForCOM(HWND, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, const WCHAR *, HANDLE *pToken)
+{
+    if (pToken && tt_mem_writable(pToken, sizeof *pToken)) *pToken = nullptr;
+    return (HRESULT)0x80070005u; /* E_ACCESSDENIED */
+}
+static WINAPI HRESULT tt_CoGetInterceptor(const GUID *iidIntercepted, tt::IUnknown *punkOuter, const GUID *iid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof *ppv)) return E_POINTER;
+    *ppv = nullptr;
+    if (!iidIntercepted || !iid || !tt_mem_readable(iidIntercepted, sizeof(GUID)) || !tt_mem_readable(iid, sizeof(GUID)))
+        return E_INVALIDARG;
+    (void)punkOuter;
+    return E_NOINTERFACE;
+}
+static WINAPI HRESULT tt_CoGetInterceptorForOle32(const GUID *iidIntercepted, tt::IUnknown *punkOuter, const GUID *iid, void **ppv)
+{
+    return tt_CoGetInterceptor(iidIntercepted, punkOuter, iid, ppv);
+}
+static WINAPI HRESULT tt_CoGetInterceptorFromTypeInfo(const GUID *iidIntercepted, tt::IUnknown *punkOuter, void *typeInfo, const GUID *iid, void **ppv)
+{
+    (void)typeInfo;
+    return tt_CoGetInterceptor(iidIntercepted, punkOuter, iid, ppv);
+}
+static WINAPI HRESULT tt_CoTryGetInterceptorForAppModelVirtualization(const GUID *iidIntercepted, tt::IUnknown *punkOuter, const GUID *iid, void **ppv)
+{
+    return tt_CoGetInterceptor(iidIntercepted, punkOuter, iid, ppv);
+}
+static WINAPI HRESULT tt_CoInstall(IBindCtx *, DWORD, void *pClassSpec, void *, WCHAR *)
+{
+    return pClassSpec ? E_NOTIMPL : E_INVALIDARG;
+}
+class StdProgressIndicatorObj final : public tt::IUnknown {
+    LONG refs_ = 1;
+    tt::IUnknown *caller_ = nullptr;
+public:
+    explicit StdProgressIndicatorObj(tt::IUnknown *c) : caller_(c) { if (caller_) caller_->AddRef(); }
+    ~StdProgressIndicatorObj() { if (caller_) caller_->Release(); }
+    HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof *out)) return E_POINTER;
+        *out = nullptr;
+        const GUID *piid = tt_refiid_ptr(iid);
+        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_POINTER;
+        static constexpr GUID kIBSC = { 0x79eac9c1, 0xbaf9, 0x11ce, { 0x8c, 0x82, 0x00, 0xaa, 0x00, 0x4b, 0xa9, 0x0b } };
+        if (*piid == IID_IUnknown_e || *piid == kIBSC) { AddRef(); *out = this; return S_OK; }
+        return E_NOINTERFACE;
+    }
+    ULONG WINAPI AddRef() override { return (ULONG)__atomic_add_fetch(&refs_, 1, __ATOMIC_ACQ_REL); }
+    ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs_, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
+    virtual HRESULT WINAPI OnStartBinding(DWORD, void *) { return S_OK; }
+    virtual HRESULT WINAPI GetPriority(LONG *p) { if (p && tt_mem_writable(p, sizeof *p)) *p = 0; return S_OK; }
+    virtual HRESULT WINAPI OnLowResource(DWORD) { return S_OK; }
+    virtual HRESULT WINAPI OnProgress(ULONG, ULONG, ULONG, const WCHAR *) { return S_OK; }
+    virtual HRESULT WINAPI OnStopBinding(HRESULT, const WCHAR *) { return S_OK; }
+    virtual HRESULT WINAPI GetBindInfo(DWORD *f, void *) { if (f && tt_mem_writable(f, sizeof *f)) *f = 0; return S_OK; }
+    virtual HRESULT WINAPI OnDataAvailable(DWORD, DWORD, void *, void *) { return S_OK; }
+    virtual HRESULT WINAPI OnObjectAvailable(const GUID &, tt::IUnknown *) { return S_OK; }
+};
+static WINAPI HRESULT tt_CreateStdProgressIndicator(HWND, const WCHAR *, tt::IUnknown *pIbscCaller, tt::IUnknown **ppIbsc)
+{
+    if (!ppIbsc || !tt_mem_writable(ppIbsc, sizeof *ppIbsc)) return E_INVALIDARG;
+    *ppIbsc = new (std::nothrow) StdProgressIndicatorObj(pIbscCaller);
+    return *ppIbsc ? S_OK : E_OUTOFMEMORY;
+}
+static WINAPI HRESULT tt_CheckInitDde(BOOL) { return S_OK; }
+static WINAPI HRESULT tt_DdeBindToObject(const WCHAR *, const GUID *, BOOL, const GUID *, void **ppv)
+{
+    if (ppv && tt_mem_writable(ppv, sizeof *ppv)) *ppv = nullptr;
+    return MK_E_UNAVAILABLE_;
+}
+static WINAPI void tt_DeletePatternAndExtensionTables() {}
+static ULONG_PTR g_dd_fdt = 0;
+static WINAPI HRESULT tt_DragDropSetFDT(ULONG_PTR fdt)
+{
+    __atomic_store_n(&g_dd_fdt, fdt, __ATOMIC_RELEASE);
+    return S_OK;
+}
+static WINAPI const WCHAR *tt_FindExt(const WCHAR *pszPath)
+{
+    if (!pszPath) return nullptr;
+    const WCHAR *dot = nullptr;
+    const WCHAR *p = pszPath;
+    for (size_t i = 0; i < 65536; i++, p++) {
+        if (!tt_mem_readable(p, sizeof(WCHAR))) return nullptr;
+        WCHAR c = *p;
+        if (!c) return dot ? dot : p;
+        if (c == '.' ) dot = p;
+        else if (c == '\\' || c == '/' || c == ':') dot = nullptr;
+    }
+    return dot ? dot : p;
+}
+static HMODULE g_oleaut_mod = nullptr;
+static WINAPI void tt_SetOleautModule(HMODULE hmod) { __atomic_store_n(&g_oleaut_mod, hmod, __ATOMIC_RELEASE); }
+static void *g_wow_thunk_global_ptr = nullptr;
+static WINAPI void tt_SetWOWThunkGlobalPtr(void *ptr) { __atomic_store_n(&g_wow_thunk_global_ptr, ptr, __ATOMIC_RELEASE); }
+
 TT_EXPORTS("ole32", ole32_ext,
     /* Shared with combase (loader.cpp exposes all ole32 exports via combase without duplication) */
     TT_X(CoCopyProxy), TT_X(CoCreateInstanceFromApp), TT_X(CoDisableCallCancellation), TT_X(CoEnableCallCancellation),
@@ -4220,6 +5218,15 @@ TT_EXPORTS("ole32", ole32_ext,
     TT_X(CoRegisterChannelHook), TT_X(CoRegisterMallocSpy), TT_X(CoRevokeMallocSpy),
     TT_X(CoRegisterSurrogate), TT_X(CoRegisterSurrogateEx), TT_X(CoSwitchCallContext),
     TT_X(CoGetActivationState), TT_X(CoGetCallState), TT_X(CoInitializeWOW), TT_X(DllDebugObjectRPCHook),
+    /* Shared with combase: HMONITOR/HRGN user-marshal & CStdStubBuffer2/CStdAsyncStubBuffer */
+    TT_X(HMONITOR_UserSize), TT_X(HMONITOR_UserMarshal), TT_X(HMONITOR_UserUnmarshal), TT_X(HMONITOR_UserFree),
+    { "HMONITOR_UserSize64", (void *)tt_HMONITOR_UserSize }, { "HMONITOR_UserMarshal64", (void *)tt_HMONITOR_UserMarshal },
+    { "HMONITOR_UserUnmarshal64", (void *)tt_HMONITOR_UserUnmarshal }, { "HMONITOR_UserFree64", (void *)tt_HMONITOR_UserFree },
+    TT_X(HRGN_UserSize), TT_X(HRGN_UserMarshal), TT_X(HRGN_UserUnmarshal), TT_X(HRGN_UserFree),
+    TT_X(CStdStubBuffer2_QueryInterface), TT_X(CStdStubBuffer2_Connect), TT_X(CStdStubBuffer2_Disconnect), TT_X(CStdStubBuffer2_CountRefs),
+    TT_X(CStdAsyncStubBuffer_QueryInterface), TT_X(CStdAsyncStubBuffer_AddRef), TT_X(CStdAsyncStubBuffer_Release),
+    TT_X(CStdAsyncStubBuffer_Connect), TT_X(CStdAsyncStubBuffer_Disconnect), TT_X(CStdAsyncStubBuffer_Invoke),
+    TT_X(CStdAsyncStubBuffer2_Connect), TT_X(CStdAsyncStubBuffer2_Disconnect), TT_X(CStdAsyncStubBuffer2_Release),
     /* ole32-specific */
     TT_X(CoLoadLibrary), TT_X(CoFreeLibrary), TT_X(CoBuildVersion), TT_X(OleBuildVersion),
     TT_X(CoGetState), TT_X(CoSetState), TT_X(DestroyRunningObjectTable), TT_X(IsValidInterface),
@@ -4233,7 +5240,44 @@ TT_EXPORTS("ole32", ole32_ext,
     TT_X(OleConvertIStorageToOLESTREAM), TT_X(OleConvertIStorageToOLESTREAMEx), TT_X(OleConvertOLESTREAMToIStorage),
     TT_X(StgConvertPropertyToVariant), TT_X(StgConvertVariantToProperty),
     TT_X(STGMEDIUM_UserSize), TT_X(STGMEDIUM_UserMarshal), TT_X(STGMEDIUM_UserUnmarshal), TT_X(STGMEDIUM_UserFree),
+    { "STGMEDIUM_UserSize64", (void *)tt_STGMEDIUM_UserSize }, { "STGMEDIUM_UserMarshal64", (void *)tt_STGMEDIUM_UserMarshal },
+    { "STGMEDIUM_UserUnmarshal64", (void *)tt_STGMEDIUM_UserUnmarshal }, { "STGMEDIUM_UserFree64", (void *)tt_STGMEDIUM_UserFree },
+    { "STGMEDIUM_UserSizeExt", (void *)tt_STGMEDIUM_UserSize }, { "STGMEDIUM_UserMarshalExt", (void *)tt_STGMEDIUM_UserMarshal },
+    { "STGMEDIUM_UserUnmarshalExt", (void *)tt_STGMEDIUM_UserUnmarshal }, { "STGMEDIUM_UserFreeExt", (void *)tt_STGMEDIUM_UserFree },
     TT_X(HMETAFILE_UserSize), TT_X(HMETAFILE_UserMarshal), TT_X(HMETAFILE_UserUnmarshal), TT_X(HMETAFILE_UserFree),
+    { "HMETAFILE_UserSize64", (void *)tt_HMETAFILE_UserSize }, { "HMETAFILE_UserMarshal64", (void *)tt_HMETAFILE_UserMarshal },
+    { "HMETAFILE_UserUnmarshal64", (void *)tt_HMETAFILE_UserUnmarshal }, { "HMETAFILE_UserFree64", (void *)tt_HMETAFILE_UserFree },
     TT_X(HMETAFILEPICT_UserSize), TT_X(HMETAFILEPICT_UserMarshal), TT_X(HMETAFILEPICT_UserUnmarshal), TT_X(HMETAFILEPICT_UserFree),
+    { "HMETAFILEPICT_UserSize64", (void *)tt_HMETAFILEPICT_UserSize }, { "HMETAFILEPICT_UserMarshal64", (void *)tt_HMETAFILEPICT_UserMarshal },
+    { "HMETAFILEPICT_UserUnmarshal64", (void *)tt_HMETAFILEPICT_UserUnmarshal }, { "HMETAFILEPICT_UserFree64", (void *)tt_HMETAFILEPICT_UserFree },
     TT_X(HENHMETAFILE_UserSize), TT_X(HENHMETAFILE_UserMarshal), TT_X(HENHMETAFILE_UserUnmarshal), TT_X(HENHMETAFILE_UserFree),
-    TT_X(SNB_UserSize), TT_X(SNB_UserMarshal), TT_X(SNB_UserUnmarshal), TT_X(SNB_UserFree))
+    { "HENHMETAFILE_UserSize64", (void *)tt_HENHMETAFILE_UserSize }, { "HENHMETAFILE_UserMarshal64", (void *)tt_HENHMETAFILE_UserMarshal },
+    { "HENHMETAFILE_UserUnmarshal64", (void *)tt_HENHMETAFILE_UserUnmarshal }, { "HENHMETAFILE_UserFree64", (void *)tt_HENHMETAFILE_UserFree },
+    TT_X(SNB_UserSize), TT_X(SNB_UserMarshal), TT_X(SNB_UserUnmarshal), TT_X(SNB_UserFree),
+    { "SNB_UserSize64", (void *)tt_SNB_UserSize }, { "SNB_UserMarshal64", (void *)tt_SNB_UserMarshal },
+    { "SNB_UserUnmarshal64", (void *)tt_SNB_UserUnmarshal }, { "SNB_UserFree64", (void *)tt_SNB_UserFree },
+    TT_X(CLIPFORMAT_UserSizeExt), TT_X(CLIPFORMAT_UserMarshalExt), TT_X(CLIPFORMAT_UserUnmarshalExt), TT_X(CLIPFORMAT_UserFreeExt),
+    TT_X(HPALETTE_UserSizeExt), TT_X(HPALETTE_UserMarshalExt), TT_X(HPALETTE_UserUnmarshalExt), TT_X(HPALETTE_UserFreeExt),
+    TT_X(HWND_UserSizeExt), TT_X(HWND_UserMarshalExt), TT_X(HWND_UserUnmarshalExt), TT_X(HWND_UserFreeExt),
+    { "HWND_UserSize64Ext", (void *)tt_HWND_UserSizeExt }, { "HWND_UserMarshal64Ext", (void *)tt_HWND_UserMarshalExt },
+    { "HWND_UserUnmarshal64Ext", (void *)tt_HWND_UserUnmarshalExt }, { "HWND_UserFree64Ext", (void *)tt_HWND_UserFreeExt },
+    TT_X(ComPs_NdrDllGetClassObject), TT_X(ComPs_NdrDllCanUnloadNow), TT_X(ComPs_NdrDllRegisterProxy), TT_X(ComPs_NdrDllUnregisterProxy),
+    TT_X(OleCreateFontIndirectExt), TT_X(OleCreatePictureIndirectExt), TT_X(OleCreatePropertyFrameIndirectExt),
+    TT_X(OleIconToCursorExt), TT_X(OleLoadPictureExt), TT_X(OleLoadPictureFileExt), TT_X(OleLoadPicturePathExt),
+    TT_X(OleSavePictureFileExt), TT_X(OleTranslateColorExt),
+    TT_X(RegisterActiveObjectExt), TT_X(RevokeActiveObjectExt), TT_X(GetActiveObjectExt),
+    TT_X(PropVariantChangeType), TT_X(CoGetSystemWow64DirectoryW), TT_X(CoGetComCatalog),
+    TT_X(StdTypesGetClassObject), TT_X(StdTypesRegisterServer), TT_X(DllGetClassObjectWOW),
+    TT_X(UtGetDvtd16Info), TT_X(UtGetDvtd32Info), TT_X(UtConvertDvtd16toDvtd32), TT_X(UtConvertDvtd32toDvtd16),
+    TT_X(ReadStringStream), TT_X(WriteStringStream), TT_X(StgPropertyLengthAsVariant),
+    TT_X(ReadStorageProperties), TT_X(WriteStorageProperties), TT_X(StgOpenStorageOnHandle),
+    TT_X(OleConvertOLESTREAMToIStorage2), TT_X(OleConvertOLESTREAMToIStorageEx2),
+    TT_X(MonikerLoadTypeLib), TT_X(GetObjectFromRotByPath), TT_X(CleanROTForApartment),
+    TT_X(OleGetClipboardWithEnterpriseInfo), TT_X(OleGetPackageClipboardOwner),
+    TT_X(OleReleaseEnumVerbCache), TT_X(ClipboardProcessUninitialize),
+    TT_X(CoSetMessageDispatcher), TT_X(CoHandlePriorityEventsFromMessagePump),
+    TT_X(IsRoInitializeASTAAllowedInDesktop), TT_X(CoCheckElevationEnabled), TT_X(CoAicGetTokenForCOM),
+    TT_X(CoGetInterceptor), TT_X(CoGetInterceptorForOle32), TT_X(CoGetInterceptorFromTypeInfo),
+    TT_X(CoTryGetInterceptorForAppModelVirtualization), TT_X(CoInstall), TT_X(CreateStdProgressIndicator),
+    TT_X(CheckInitDde), TT_X(DdeBindToObject), TT_X(DeletePatternAndExtensionTables),
+    TT_X(DragDropSetFDT), TT_X(FindExt), TT_X(SetOleautModule), TT_X(SetWOWThunkGlobalPtr))

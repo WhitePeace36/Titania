@@ -1971,6 +1971,603 @@ static WINAPI LONG tt_I_RpcTurnOnEEInfoPropagation(void)
     return RPC_S_OK_LOCAL;
 }
 
+/* ================================================================== Win26100 RPCRT4 Extensions (89) */
+
+static WINAPI HRESULT tt_rpc_DllGetClassObject(const GUID *rclsid, const GUID *riid, void **ppv)
+{
+    if (!ppv || !tt_mem_writable(ppv, sizeof(void *))) return E_POINTER;
+    *ppv = nullptr;
+    if (!rclsid || !riid || !tt_mem_readable(rclsid, sizeof(GUID)) || !tt_mem_readable(riid, sizeof(GUID)))
+        return E_INVALIDARG;
+    return (HRESULT)0x80040111; /* CLASS_E_CLASSNOTAVAILABLE */
+}
+static WINAPI HRESULT tt_rpc_DllRegisterServer(void) { return S_OK; }
+
+/* ---- RpcBindingCreateA/W, Bind, Unbind, InqMaxCalls ---- */
+struct RPC_BINDING_HANDLE_TEMPLATE_V1_A_ {
+    ULONG Version;
+    ULONG Flags;
+    ULONG ProtocolSequence;
+    char *NetworkAddress;
+    char *StringEndpoint;
+    union { char *Reserved; } u1;
+    GUID ObjectUuid;
+};
+struct RPC_BINDING_HANDLE_TEMPLATE_V1_W_ {
+    ULONG Version;
+    ULONG Flags;
+    ULONG ProtocolSequence;
+    WCHAR *NetworkAddress;
+    WCHAR *StringEndpoint;
+    union { WCHAR *Reserved; } u1;
+    GUID ObjectUuid;
+};
+struct RPC_BINDING_HANDLE_SECURITY_V1_A_ {
+    ULONG Version;
+    char *ServerPrincName;
+    ULONG AuthnLevel;
+    ULONG AuthnSvc;
+    void *AuthIdentity;
+    void *SecurityQos;
+};
+struct RPC_BINDING_HANDLE_SECURITY_V1_W_ {
+    ULONG Version;
+    WCHAR *ServerPrincName;
+    ULONG AuthnLevel;
+    ULONG AuthnSvc;
+    void *AuthIdentity;
+    void *SecurityQos;
+};
+struct RPC_BINDING_HANDLE_OPTIONS_V1_ {
+    ULONG Version;
+    ULONG Flags;
+    ULONG ComTimeout;
+    ULONG CallTimeout;
+};
+
+static const char *protseq_name_a(ULONG ps)
+{
+    switch (ps) {
+    case 1: return "ncacn_ip_tcp";
+    case 2: return "ncacn_np";
+    case 3: return "ncalrpc";
+    case 4: return "ncacn_http";
+    default: return nullptr;
+    }
+}
+static WINAPI LONG tt_RpcBindingCreateA(const RPC_BINDING_HANDLE_TEMPLATE_V1_A_ *tmpl,
+    const RPC_BINDING_HANDLE_SECURITY_V1_A_ *sec, const RPC_BINDING_HANDLE_OPTIONS_V1_ *opts, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return RPC_S_INVALID_ARG;
+    *out = nullptr;
+    if (!tmpl || !tt_mem_readable(tmpl, sizeof *tmpl) || tmpl->Version != 1) return RPC_S_INVALID_ARG;
+    if (sec && (!tt_mem_readable(sec, sizeof *sec) || sec->Version != 1)) return RPC_S_INVALID_ARG;
+    if (opts && (!tt_mem_readable(opts, sizeof *opts) || opts->Version != 1)) return RPC_S_INVALID_ARG;
+    const char *ps = protseq_name_a(tmpl->ProtocolSequence);
+    if (!ps) return RPC_S_PROTSEQ_NOT_SUPPORTED;
+    auto compose = api<LONG (WINAPI *)(char *, char *, char *, char *, char *, char **)>("rpcrt4", "RpcStringBindingComposeA");
+    auto from_str = api<LONG (WINAPI *)(char *, void **)>("rpcrt4", "RpcBindingFromStringBindingA");
+    auto str_free = api<LONG (WINAPI *)(char **)>("rpcrt4", "RpcStringFreeA");
+    if (!compose || !from_str || !str_free) return RPC_S_CANNOT_SUPPORT;
+    char *sb = nullptr;
+    LONG st = compose(nullptr, (char *)ps, tmpl->NetworkAddress, tmpl->StringEndpoint, nullptr, &sb);
+    if (st != 0 || !sb) return st ? st : (LONG)RPC_S_OUT_OF_MEMORY_;
+    st = from_str(sb, out);
+    str_free(&sb);
+    if (st == 0 && *out && sec && sec->AuthnSvc) {
+        auto set_auth = api<LONG (WINAPI *)(void *, char *, ULONG, ULONG, void *, ULONG)>("rpcrt4", "RpcBindingSetAuthInfoA");
+        if (set_auth) set_auth(*out, sec->ServerPrincName, sec->AuthnLevel, sec->AuthnSvc, sec->AuthIdentity, 0);
+    }
+    return st;
+}
+static WINAPI LONG tt_RpcBindingCreateW(const RPC_BINDING_HANDLE_TEMPLATE_V1_W_ *tmpl,
+    const RPC_BINDING_HANDLE_SECURITY_V1_W_ *sec, const RPC_BINDING_HANDLE_OPTIONS_V1_ *opts, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return RPC_S_INVALID_ARG;
+    *out = nullptr;
+    if (!tmpl || !tt_mem_readable(tmpl, sizeof *tmpl) || tmpl->Version != 1) return RPC_S_INVALID_ARG;
+    if (sec && (!tt_mem_readable(sec, sizeof *sec) || sec->Version != 1)) return RPC_S_INVALID_ARG;
+    if (opts && (!tt_mem_readable(opts, sizeof *opts) || opts->Version != 1)) return RPC_S_INVALID_ARG;
+    const char *ps_a = protseq_name_a(tmpl->ProtocolSequence);
+    if (!ps_a) return RPC_S_PROTSEQ_NOT_SUPPORTED;
+    WCHAR ps_w[32] = {};
+    tt_utf8_to_utf16(ps_a, -1, ps_w, 32);
+    auto compose = api<LONG (WINAPI *)(WCHAR *, WCHAR *, WCHAR *, WCHAR *, WCHAR *, WCHAR **)>("rpcrt4", "RpcStringBindingComposeW");
+    auto from_str = api<LONG (WINAPI *)(WCHAR *, void **)>("rpcrt4", "RpcBindingFromStringBindingW");
+    auto str_free = api<LONG (WINAPI *)(WCHAR **)>("rpcrt4", "RpcStringFreeW");
+    if (!compose || !from_str || !str_free) return RPC_S_CANNOT_SUPPORT;
+    WCHAR *sb = nullptr;
+    LONG st = compose(nullptr, ps_w, tmpl->NetworkAddress, tmpl->StringEndpoint, nullptr, &sb);
+    if (st != 0 || !sb) return st ? st : (LONG)RPC_S_OUT_OF_MEMORY_;
+    st = from_str(sb, out);
+    str_free(&sb);
+    if (st == 0 && *out && sec && sec->AuthnSvc) {
+        auto set_auth = api<LONG (WINAPI *)(void *, WCHAR *, ULONG, ULONG, void *, ULONG)>("rpcrt4", "RpcBindingSetAuthInfoW");
+        if (set_auth) set_auth(*out, sec->ServerPrincName, sec->AuthnLevel, sec->AuthnSvc, sec->AuthIdentity, 0);
+    }
+    return st;
+}
+static WINAPI LONG tt_RpcBindingBind(RPC_ASYNC_STATE_ *pAsync, void *binding, void *if_spec)
+{
+    (void)pAsync;
+    if (!binding) return RPC_S_INVALID_BINDING;
+    if (!if_spec) return RPC_S_INVALID_ARG;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_RpcBindingUnbind(void *binding)
+{
+    if (!binding) return RPC_S_INVALID_BINDING;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_RpcBindingInqMaxCalls(void *binding, unsigned int *max_calls)
+{
+    if (!binding) return RPC_S_INVALID_BINDING;
+    if (!max_calls || !tt_mem_writable(max_calls, sizeof(unsigned int))) return RPC_S_INVALID_ARG;
+    *max_calls = 1234; /* RPC_C_LISTEN_MAX_CALLS_DEFAULT */
+    return RPC_S_OK_LOCAL;
+}
+
+/* ---- RpcServerInterfaceGroup* ---- */
+namespace {
+struct RpcIfGroup_ {
+    uint32_t magic;
+    bool active;
+    void *idle_cb;
+    void *idle_ctx;
+};
+constexpr uint32_t RPC_IFGROUP_MAGIC = 0x52494731u;
+std::vector<RpcIfGroup_ *> g_rpc_if_groups;
+bool g_dedicated_thread_pool = false;
+bool g_disable_exc_filter = false;
+GUID g_dcom_app_id = {};
+}
+static WINAPI LONG tt_RpcServerInterfaceGroupCreateA(void *if_arr, ULONG num_if, void *ep_arr, ULONG num_ep,
+    ULONG idle_period, void *idle_cb, void *idle_ctx, void **out_group)
+{
+    (void)if_arr; (void)ep_arr; (void)idle_period;
+    if (!out_group || !tt_mem_writable(out_group, sizeof(void *))) return RPC_S_INVALID_ARG;
+    *out_group = nullptr;
+    if ((num_if && !if_arr) || (num_ep && !ep_arr)) return RPC_S_INVALID_ARG;
+    auto *g = new (std::nothrow) RpcIfGroup_{ RPC_IFGROUP_MAGIC, false, idle_cb, idle_ctx };
+    if (!g) return (LONG)RPC_S_OUT_OF_MEMORY_;
+    { tt::ScopedLock l(g_rpc_ext_lock); g_rpc_if_groups.push_back(g); }
+    *out_group = g;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_RpcServerInterfaceGroupCreateW(void *if_arr, ULONG num_if, void *ep_arr, ULONG num_ep,
+    ULONG idle_period, void *idle_cb, void *idle_ctx, void **out_group)
+{
+    return tt_RpcServerInterfaceGroupCreateA(if_arr, num_if, ep_arr, num_ep, idle_period, idle_cb, idle_ctx, out_group);
+}
+static WINAPI LONG tt_RpcServerInterfaceGroupActivate(void *group)
+{
+    if (!group) return RPC_S_INVALID_ARG;
+    tt::ScopedLock l(g_rpc_ext_lock);
+    for (auto *g : g_rpc_if_groups) {
+        if (g == group && g->magic == RPC_IFGROUP_MAGIC) { g->active = true; return RPC_S_OK_LOCAL; }
+    }
+    return RPC_S_INVALID_ARG;
+}
+static WINAPI LONG tt_RpcServerInterfaceGroupDeactivate(void *group, ULONG force_close)
+{
+    (void)force_close;
+    if (!group) return RPC_S_INVALID_ARG;
+    tt::ScopedLock l(g_rpc_ext_lock);
+    for (auto *g : g_rpc_if_groups) {
+        if (g == group && g->magic == RPC_IFGROUP_MAGIC) { g->active = false; return RPC_S_OK_LOCAL; }
+    }
+    return RPC_S_INVALID_ARG;
+}
+static WINAPI LONG tt_RpcServerInterfaceGroupClose(void *group)
+{
+    if (!group) return RPC_S_INVALID_ARG;
+    RpcIfGroup_ *dead = nullptr;
+    {
+        tt::ScopedLock l(g_rpc_ext_lock);
+        for (size_t i = 0; i < g_rpc_if_groups.size(); i++) {
+            if (g_rpc_if_groups[i] == group && g_rpc_if_groups[i]->magic == RPC_IFGROUP_MAGIC) {
+                dead = g_rpc_if_groups[i];
+                dead->magic = 0;
+                g_rpc_if_groups.erase(g_rpc_if_groups.begin() + (long)i);
+                break;
+            }
+        }
+    }
+    if (!dead) return RPC_S_INVALID_ARG;
+    delete dead;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_RpcServerInterfaceGroupInqBindings(void *group, void **binding_vec)
+{
+    if (!binding_vec || !tt_mem_writable(binding_vec, sizeof(void *))) return RPC_S_INVALID_ARG;
+    *binding_vec = nullptr;
+    if (!group) return RPC_S_INVALID_ARG;
+    bool valid = false;
+    {
+        tt::ScopedLock l(g_rpc_ext_lock);
+        for (auto *g : g_rpc_if_groups) if (g == group && g->magic == RPC_IFGROUP_MAGIC) { valid = true; break; }
+    }
+    if (!valid) return RPC_S_INVALID_ARG;
+    auto fn = api<LONG (WINAPI *)(void **)>("rpcrt4", "RpcServerInqBindings");
+    return fn ? fn(binding_vec) : RPC_S_NO_BINDINGS;
+}
+
+/* ---- Other Rpc* exports ---- */
+struct LUID_rpc_ { DWORD LowPart; LONG HighPart; };
+constexpr LONG RPC_S_NO_PRINC_NAME_ = 1822;
+static WINAPI LONG tt_RpcCertMatchPrincipalName(const void *cert_ctx, const WCHAR *princ_name)
+{
+    if (!cert_ctx || !princ_name || !tt_mem_readable(princ_name, sizeof(WCHAR))) return RPC_S_INVALID_ARG;
+    return RPC_S_NO_PRINC_NAME_;
+}
+static WINAPI LONG tt_RpcGetAuthorizationContextForClient(void *binding, BOOL impersonate, void *reserved1,
+    void *pExpTime, LUID_rpc_ reserved2, DWORD reserved3, void *reserved4, void **pAuthzCtx)
+{
+    (void)binding; (void)impersonate; (void)reserved1; (void)pExpTime; (void)reserved2; (void)reserved3; (void)reserved4;
+    if (!pAuthzCtx || !tt_mem_writable(pAuthzCtx, sizeof(void *))) return RPC_S_INVALID_ARG;
+    *pAuthzCtx = nullptr;
+    return RPC_S_NO_CALL_ACTIVE;
+}
+static WINAPI LONG tt_RpcImpersonateClient2(void *binding)
+{
+    auto fn = api<LONG (WINAPI *)(void *)>("rpcrt4", "RpcImpersonateClient");
+    return fn ? fn(binding) : RPC_S_NO_CALL_ACTIVE;
+}
+static WINAPI LONG tt_RpcImpersonateClientContainer(void *binding)
+{
+    return tt_RpcImpersonateClient2(binding);
+}
+static WINAPI LONG tt_RpcRevertContainerImpersonation(void)
+{
+    auto fn = api<LONG (WINAPI *)(void)>("rpcrt4", "RpcRevertToSelf");
+    return fn ? fn() : RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_RpcServerCompleteSecurityCallback(void *binding, LONG status)
+{
+    (void)status;
+    return binding ? RPC_S_OK_LOCAL : RPC_S_INVALID_BINDING;
+}
+static WINAPI LONG tt_RpcServerInqBindingHandle(void **binding)
+{
+    if (!binding || !tt_mem_writable(binding, sizeof(void *))) return RPC_S_INVALID_ARG;
+    *binding = tt_I_RpcGetCurrentCallHandle();
+    return *binding ? RPC_S_OK_LOCAL : RPC_S_NO_CALL_ACTIVE;
+}
+static WINAPI LONG tt_RpcServerInqBindingsEx(void *sd, void **binding_vec)
+{
+    (void)sd;
+    if (!binding_vec || !tt_mem_writable(binding_vec, sizeof(void *))) return RPC_S_INVALID_ARG;
+    *binding_vec = nullptr;
+    auto fn = api<LONG (WINAPI *)(void **)>("rpcrt4", "RpcServerInqBindings");
+    return fn ? fn(binding_vec) : RPC_S_NO_BINDINGS;
+}
+static WINAPI LONG tt_RpcServerSubscribeForNotification(void *binding, DWORD notification, DWORD type, void *state)
+{
+    (void)notification; (void)type;
+    if (!state || !tt_mem_readable(state, sizeof(DWORD))) return RPC_S_INVALID_ARG;
+    return binding ? RPC_S_OK_LOCAL : RPC_S_NO_CALL_ACTIVE;
+}
+static WINAPI LONG tt_RpcServerUnsubscribeForNotification(void *binding, DWORD notification, ULONG *notifications_queued)
+{
+    (void)notification;
+    if (notifications_queued && tt_mem_writable(notifications_queued, sizeof(ULONG))) *notifications_queued = 0;
+    return binding ? RPC_S_OK_LOCAL : RPC_S_NO_CALL_ACTIVE;
+}
+
+/* ---- Ndr64* / NdrMes*3/All / Ndr*Stub exports ---- */
+static WINAPI void tt_Ndr64AsyncServerCall64(RPC_MESSAGE_ *msg)
+{
+    auto fn = api<void (WINAPI *)(RPC_MESSAGE_ *)>("rpcrt4", "NdrServerCallAll");
+    if (fn) fn(msg);
+}
+static WINAPI void tt_Ndr64AsyncServerCallAll(RPC_MESSAGE_ *msg) { tt_Ndr64AsyncServerCall64(msg); }
+static WINAPI void tt_NdrServerCallNdr64(RPC_MESSAGE_ *msg) { tt_Ndr64AsyncServerCall64(msg); }
+#if TT_64
+static WINAPI LONG_PTR tt_Ndr64DcomAsyncClientCall(const void *stub_desc, const void *fmt, ...)
+{
+    (void)stub_desc; (void)fmt;
+    return (LONG_PTR)(HRESULT)0x80004001u;
+}
+static WINAPI LONG_PTR tt_NdrMesProcEncodeDecode3(void *h, const void *stub_desc, ULONG proc_num, ...)
+{
+    (void)h; (void)stub_desc; (void)proc_num;
+    return 0;
+}
+#else
+static __attribute__((cdecl)) LONG_PTR tt_Ndr64DcomAsyncClientCall(const void *stub_desc, const void *fmt, ...)
+{
+    (void)stub_desc; (void)fmt;
+    return (LONG_PTR)(HRESULT)0x80004001u;
+}
+static __attribute__((cdecl)) LONG_PTR tt_NdrMesProcEncodeDecode3(void *h, const void *stub_desc, ULONG proc_num, ...)
+{
+    (void)h; (void)stub_desc; (void)proc_num;
+    return 0;
+}
+#endif
+static WINAPI LONG tt_Ndr64DcomAsyncStubCall(void *pThis, void *chan, RPC_MESSAGE_ *msg, DWORD *phase)
+{
+    return tt_NdrDcomAsyncStubCall(pThis, chan, msg, phase);
+}
+static WINAPI HRESULT tt_NdrCreateServerInterfaceFromStub(void *pStub, void *pServerIf)
+{
+    if (!pStub || !pServerIf || !tt_mem_writable(pServerIf, sizeof(DWORD))) return E_INVALIDARG;
+    return E_NOTIMPL;
+}
+static WINAPI HRESULT tt_NdrGetBaseInterfaceFromStub(void *pStub, void **ppBaseStub, GUID *pBaseIID)
+{
+    if (ppBaseStub && tt_mem_writable(ppBaseStub, sizeof(void *))) *ppBaseStub = nullptr;
+    if (pBaseIID && tt_mem_writable(pBaseIID, sizeof(GUID))) memset(pBaseIID, 0, sizeof(GUID));
+    if (!pStub || !ppBaseStub) return E_INVALIDARG;
+    return E_NOINTERFACE;
+}
+static WINAPI void tt_NdrMesSimpleTypeAlignSizeAll(void *h) { tt_NdrMesSimpleTypeAlignSize(h); }
+static WINAPI void tt_NdrMesSimpleTypeDecodeAll(void *h, void *obj, short size) { tt_NdrMesSimpleTypeDecode(h, obj, size); }
+static WINAPI void tt_NdrMesSimpleTypeEncodeAll(void *h, const void *stub_desc, const void *obj, short size)
+{
+    tt_NdrMesSimpleTypeEncode(h, stub_desc, obj, size);
+}
+static WINAPI SIZE_T tt_NdrMesTypeAlignSize3(void *h, const void *pickling_info, const void *stub_desc, const void **type_offset, ULONG index, const void *obj)
+{
+    (void)type_offset; (void)index;
+    return tt_NdrMesTypeAlignSize2(h, pickling_info, stub_desc, nullptr, obj);
+}
+static WINAPI void tt_NdrMesTypeDecode3(void *h, const void *pickling_info, const void *stub_desc, const void **type_offset, ULONG index, void *obj)
+{
+    (void)pickling_info; (void)type_offset; (void)index;
+    tt_NdrMesTypeDecode(h, stub_desc, nullptr, obj);
+}
+static WINAPI void tt_NdrMesTypeEncode3(void *h, const void *pickling_info, const void *stub_desc, const void **type_offset, ULONG index, const void *obj)
+{
+    (void)pickling_info; (void)type_offset; (void)index;
+    tt_NdrMesTypeEncode(h, stub_desc, nullptr, obj);
+}
+static WINAPI void tt_NdrMesTypeFree3(void *h, const void *pickling_info, const void *stub_desc, const void **type_offset, ULONG index, void *obj)
+{
+    (void)h; (void)pickling_info; (void)stub_desc; (void)type_offset; (void)index; (void)obj;
+}
+
+/* ---- I_Rpc* remaining exports (47 + 3 DynamicEndpoint aliases = 50) ---- */
+static WINAPI LONG tt_I_RpcBindingCreateNP(WCHAR *server_name, WCHAR *service_name, WCHAR *network_options, void **out)
+{
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return RPC_S_INVALID_ARG;
+    *out = nullptr;
+    if (!service_name) return RPC_S_INVALID_ARG;
+    WCHAR ps[] = { 'n','c','a','c','n','_','n','p',0 };
+    auto compose = api<LONG (WINAPI *)(WCHAR *, WCHAR *, WCHAR *, WCHAR *, WCHAR *, WCHAR **)>("rpcrt4", "RpcStringBindingComposeW");
+    auto from_str = api<LONG (WINAPI *)(WCHAR *, void **)>("rpcrt4", "RpcBindingFromStringBindingW");
+    auto str_free = api<LONG (WINAPI *)(WCHAR **)>("rpcrt4", "RpcStringFreeW");
+    if (!compose || !from_str || !str_free) return RPC_S_CANNOT_SUPPORT;
+    WCHAR *sb = nullptr;
+    LONG st = compose(nullptr, ps, server_name, service_name, network_options, &sb);
+    if (st != 0 || !sb) return st ? st : (LONG)RPC_S_OUT_OF_MEMORY_;
+    st = from_str(sb, out);
+    str_free(&sb);
+    return st;
+}
+static WINAPI LONG tt_I_RpcBindingHandleToAsyncHandle(void *binding, void **async_handle)
+{
+    if (!async_handle || !tt_mem_writable(async_handle, sizeof(void *))) return RPC_S_INVALID_ARG;
+    *async_handle = nullptr;
+    return binding ? RPC_S_NO_CALL_ACTIVE : RPC_S_INVALID_BINDING;
+}
+static WINAPI LONG tt_I_RpcBindingInqClientTokenAttributes(void *binding, LUID_rpc_ *token_id, LUID_rpc_ *auth_id, LUID_rpc_ *modified_id)
+{
+    (void)binding;
+    if (token_id && tt_mem_writable(token_id, sizeof(LUID_rpc_))) memset(token_id, 0, sizeof(LUID_rpc_));
+    if (auth_id && tt_mem_writable(auth_id, sizeof(LUID_rpc_))) memset(auth_id, 0, sizeof(LUID_rpc_));
+    if (modified_id && tt_mem_writable(modified_id, sizeof(LUID_rpc_))) memset(modified_id, 0, sizeof(LUID_rpc_));
+    return RPC_S_NO_CALL_ACTIVE;
+}
+static WINAPI LONG tt_I_RpcBindingInqCurrentModifiedId(void *binding, LUID_rpc_ *modified_id)
+{
+    (void)binding;
+    if (!modified_id || !tt_mem_writable(modified_id, sizeof(LUID_rpc_))) return RPC_S_INVALID_ARG;
+    memset(modified_id, 0, sizeof(LUID_rpc_));
+    return RPC_S_NO_CALL_ACTIVE;
+}
+static WINAPI LONG tt_I_RpcBindingInqMarshalledTargetInfo(void *binding, ULONG *len, unsigned char **buf)
+{
+    (void)binding;
+    if (len && tt_mem_writable(len, sizeof(ULONG))) *len = 0;
+    if (buf && tt_mem_writable(buf, sizeof(void *))) *buf = nullptr;
+    return RPC_S_CANNOT_SUPPORT;
+}
+static WINAPI LONG tt_I_RpcBindingInqSecurityContextKeyInfo(void *binding, void *key_info)
+{
+    (void)binding;
+    if (!key_info || !tt_mem_writable(key_info, sizeof(DWORD))) return RPC_S_INVALID_ARG;
+    return RPC_S_NO_CALL_ACTIVE;
+}
+static WINAPI LONG tt_I_RpcBindingIsServerLocal(void *binding, unsigned int *is_local)
+{
+    return tt_I_RpcBindingIsClientLocal(binding, is_local);
+}
+static WINAPI LONG tt_I_RpcBindingSetPrivateOption(void *binding, ULONG option, ULONG_PTR value)
+{
+    (void)option; (void)value;
+    return binding ? RPC_S_OK_LOCAL : RPC_S_INVALID_BINDING;
+}
+static WINAPI LONG tt_I_RpcCertProcessAndProvision(const void *cert_ctx, ULONG flags, void *reserved, void **out_ctx)
+{
+    (void)flags; (void)reserved;
+    if (out_ctx && tt_mem_writable(out_ctx, sizeof(void *))) *out_ctx = nullptr;
+    return cert_ctx ? RPC_S_CANNOT_SUPPORT : RPC_S_INVALID_ARG;
+}
+static WINAPI void tt_I_RpcCompleteAndFree(RPC_MESSAGE_ *msg)
+{
+    if (msg && tt_mem_readable(msg, sizeof(RPC_MESSAGE_)) && msg->Buffer) {
+        auto fn = api<LONG (WINAPI *)(RPC_MESSAGE_ *)>("rpcrt4", "I_RpcFreeBuffer");
+        if (fn) fn(msg);
+    }
+}
+static WINAPI LONG tt_I_RpcFilterDCOMActivation(const GUID *clsid, void *ctx, DWORD *action)
+{
+    (void)clsid; (void)ctx;
+    if (action && tt_mem_writable(action, sizeof(DWORD))) *action = 0;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_I_RpcFixTransferSyntax(RPC_MESSAGE_ *msg)
+{
+    return msg ? RPC_S_OK_LOCAL : RPC_S_INVALID_ARG;
+}
+static WINAPI LONG tt_I_RpcSetSystemHandle(void *handle, BYTE type, ULONG access_mask, void *call_obj, ULONG *index)
+{
+    (void)type; (void)access_mask; (void)call_obj;
+    if (!index || !tt_mem_writable(index, sizeof(ULONG))) return RPC_S_INVALID_ARG;
+    *index = 0;
+    return handle ? RPC_S_CANNOT_SUPPORT : RPC_S_INVALID_ARG;
+}
+static WINAPI LONG tt_I_RpcGetSystemHandle(BYTE *pMem, BYTE type, ULONG access_mask, ULONG index, void *call_obj)
+{
+    (void)pMem; (void)type; (void)access_mask; (void)index; (void)call_obj;
+    return RPC_S_CANNOT_SUPPORT;
+}
+static WINAPI void tt_I_RpcFreeSystemHandle(BYTE type, void *handle) { (void)type; (void)handle; }
+static WINAPI LONG tt_I_RpcFreeSystemHandleCollection(void *call_obj, ULONG flags) { (void)call_obj; (void)flags; return RPC_S_OK_LOCAL; }
+static WINAPI LONG tt_I_RpcSystemHandleTypeSpecificWork(void *handle, BYTE actual_type, BYTE idl_type, DWORD op)
+{
+    (void)handle; (void)actual_type; (void)idl_type; (void)op;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_I_RpcFwThisIsTheManager(void) { return RPC_S_OK_LOCAL; }
+static WINAPI LONG tt_I_RpcGetDefaultSD(void **ppSD)
+{
+    if (!ppSD || !tt_mem_writable(ppSD, sizeof(void *))) return RPC_S_INVALID_ARG;
+    *ppSD = nullptr;
+    return RPC_S_CANNOT_SUPPORT;
+}
+static WINAPI LONG tt_I_RpcGetPortAllocationData(void **ppData)
+{
+    if (!ppData || !tt_mem_writable(ppData, sizeof(void *))) return RPC_S_INVALID_ARG;
+    *ppData = nullptr;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_I_RpcInitFwImports(void *imports) { (void)imports; return RPC_S_OK_LOCAL; }
+static WINAPI LONG tt_I_RpcInitHttpImports(void *imports) { (void)imports; return RPC_S_OK_LOCAL; }
+static WINAPI LONG tt_I_RpcInitImports(void *imports) { (void)imports; return RPC_S_OK_LOCAL; }
+static WINAPI LONG tt_I_RpcInitNdrImports(void *imports) { (void)imports; return RPC_S_OK_LOCAL; }
+static WINAPI LONG tt_I_RpcMarshalBindingHandleAndInterfaceForNDF(void *binding, ULONG flags, void *if_id, void **out_buf, ULONG *out_len)
+{
+    (void)binding; (void)flags; (void)if_id;
+    if (out_buf && tt_mem_writable(out_buf, sizeof(void *))) *out_buf = nullptr;
+    if (out_len && tt_mem_writable(out_len, sizeof(ULONG))) *out_len = 0;
+    return RPC_S_CANNOT_SUPPORT;
+}
+static WINAPI LONG tt_I_RpcMgmtEnableDedicatedThreadPool(void)
+{
+    tt::ScopedLock l(g_rpc_ext_lock);
+    g_dedicated_thread_pool = true;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_I_RpcMgmtQueryDedicatedThreadPool(BOOL *enabled)
+{
+    if (!enabled || !tt_mem_writable(enabled, sizeof(BOOL))) return RPC_S_INVALID_ARG;
+    tt::ScopedLock l(g_rpc_ext_lock);
+    *enabled = g_dedicated_thread_pool ? TRUE : FALSE;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_I_RpcNDRCGetWireRepresentation(void *ctx, void *wire_rep)
+{
+    if (!ctx || !wire_rep || !tt_mem_writable(wire_rep, 20)) return RPC_S_INVALID_ARG;
+    memset(wire_rep, 0, 20);
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI void tt_I_RpcNDRSContextEmergencyCleanup(void *binding, void *ctx_handle, void *rundown, void *new_ctx, BOOL check)
+{
+    (void)binding; (void)ctx_handle; (void)rundown; (void)new_ctx; (void)check;
+}
+static WINAPI LONG tt_I_RpcOpenClientProcess(void *binding, ULONG desired_access, void **client_proc)
+{
+    (void)binding; (void)desired_access;
+    if (!client_proc || !tt_mem_writable(client_proc, sizeof(void *))) return RPC_S_INVALID_ARG;
+    *client_proc = nullptr;
+    return RPC_S_NO_CALL_ACTIVE;
+}
+static WINAPI LONG tt_I_RpcOpenClientThread(void *binding, ULONG desired_access, void **client_thread)
+{
+    (void)binding; (void)desired_access;
+    if (!client_thread || !tt_mem_writable(client_thread, sizeof(void *))) return RPC_S_INVALID_ARG;
+    *client_thread = nullptr;
+    return RPC_S_NO_CALL_ACTIVE;
+}
+static WINAPI void tt_I_RpcRecordCalloutFailure(LONG status, void *callout_state, WCHAR *dll_name)
+{
+    (void)status; (void)callout_state; (void)dll_name;
+}
+static WINAPI LONG tt_I_RpcSNCHOption(DWORD option, void *value)
+{
+    (void)option; (void)value;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_I_RpcServerCheckClientRestriction(void *binding)
+{
+    (void)binding;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_I_RpcServerDisableExceptionFilter(void)
+{
+    tt::ScopedLock l(g_rpc_ext_lock);
+    g_disable_exc_filter = true;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_I_RpcServerGetAssociationID(void *binding, ULONG *assoc_id)
+{
+    (void)binding;
+    if (!assoc_id || !tt_mem_writable(assoc_id, sizeof(ULONG))) return RPC_S_INVALID_ARG;
+    *assoc_id = 0;
+    return RPC_S_NO_CALL_ACTIVE;
+}
+static WINAPI LONG tt_I_RpcServerInqRemoteConnAddress(void *binding, void *buf, ULONG *sz, ULONG *fmt)
+{
+    return tt_I_RpcServerInqLocalConnAddress(binding, buf, sz, fmt);
+}
+static WINAPI LONG tt_I_RpcServerIsClientDisconnected(void *binding, BOOL *disconnected)
+{
+    (void)binding;
+    if (!disconnected || !tt_mem_writable(disconnected, sizeof(BOOL))) return RPC_S_INVALID_ARG;
+    *disconnected = FALSE;
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI LONG tt_I_RpcServerStartService(WCHAR *protseq, WCHAR *endpoint, void *if_spec)
+{
+    (void)if_spec;
+    return tt_RpcServerUseProtseqEpExW(protseq, 1234, endpoint, nullptr, nullptr);
+}
+static WINAPI LONG tt_I_RpcServerSubscribeForDisconnectNotification(void *binding, void *event_handle)
+{
+    if (!event_handle) return RPC_S_INVALID_ARG;
+    return binding ? RPC_S_OK_LOCAL : RPC_S_NO_CALL_ACTIVE;
+}
+static WINAPI LONG tt_I_RpcServerSubscribeForDisconnectNotification2(void *binding, void *event_handle, GUID *notif_id)
+{
+    if (notif_id && tt_mem_writable(notif_id, sizeof(GUID))) memset(notif_id, 0, sizeof(GUID));
+    return tt_I_RpcServerSubscribeForDisconnectNotification(binding, event_handle);
+}
+static WINAPI LONG tt_I_RpcServerTurnOnOffKeepalives(void *binding, int turn_on, int b_idle, void *params, ULONG idle_time, ULONG interval)
+{
+    (void)turn_on; (void)b_idle; (void)params; (void)idle_time; (void)interval;
+    return binding ? RPC_S_OK_LOCAL : RPC_S_INVALID_BINDING;
+}
+static WINAPI LONG tt_I_RpcServerUnsubscribeForDisconnectNotification(void *binding, GUID notif_id)
+{
+    (void)notif_id;
+    return binding ? RPC_S_OK_LOCAL : RPC_S_NO_CALL_ACTIVE;
+}
+static WINAPI LONG tt_I_RpcSessionStrictContextHandle(void) { return RPC_S_OK_LOCAL; }
+static WINAPI LONG tt_I_RpcSetDCOMAppId(const GUID *app_id)
+{
+    if (!app_id || !tt_mem_readable(app_id, sizeof(GUID))) return RPC_S_INVALID_ARG;
+    tt::ScopedLock l(g_rpc_ext_lock);
+    memcpy(&g_dcom_app_id, app_id, sizeof(GUID));
+    return RPC_S_OK_LOCAL;
+}
+static WINAPI HANDLE tt_I_RpcTransGetThreadEventThreadOptional(void)
+{
+    return tt_I_RpcTransGetThreadEvent();
+}
+static WINAPI BOOL tt_I_RpcVerifierCorruptionExpected(void) { return FALSE; }
+
 TT_EXPORTS("rpcrt4", rpcrt4_ext,
     TT_X(DceErrorInqTextA), TT_X(DceErrorInqTextW),
     TT_X(RpcAsyncInitializeHandle), TT_X(RpcAsyncGetCallStatus), TT_X(RpcAsyncCompleteCall), TT_X(RpcAsyncAbortCall), TT_X(RpcAsyncCancelCall),
@@ -2084,4 +2681,49 @@ TT_EXPORTS("rpcrt4", rpcrt4_ext,
     { "pfnSizeRoutines", (void *)g_ndr_tables.size },
     { "pfnUnmarshallRoutines", (void *)g_ndr_tables.unmarshall },
     TT_X(short_array_from_ndr), TT_X(short_from_ndr), TT_X(short_from_ndr_temp),
-    TT_X(tree_into_ndr), TT_X(tree_peek_ndr), TT_X(tree_size_ndr))
+    TT_X(tree_into_ndr), TT_X(tree_peek_ndr), TT_X(tree_size_ndr),
+    /* Win26100 RPCRT4 Extensions (89) */
+    { "DllGetClassObject", (void *)tt_rpc_DllGetClassObject },
+    { "DllRegisterServer", (void *)tt_rpc_DllRegisterServer },
+    TT_X(RpcBindingCreateA), TT_X(RpcBindingCreateW), TT_X(RpcBindingBind), TT_X(RpcBindingUnbind), TT_X(RpcBindingInqMaxCalls),
+    TT_X(RpcServerInterfaceGroupCreateA), TT_X(RpcServerInterfaceGroupCreateW),
+    TT_X(RpcServerInterfaceGroupActivate), TT_X(RpcServerInterfaceGroupDeactivate),
+    TT_X(RpcServerInterfaceGroupClose), TT_X(RpcServerInterfaceGroupInqBindings),
+    TT_X(RpcCertMatchPrincipalName),
+    { "RpcErrorGetNumberOfRecords", (void *)tt_RpcErrorNumberOfRecords },
+    TT_X(RpcGetAuthorizationContextForClient),
+    TT_X(RpcImpersonateClient2), TT_X(RpcImpersonateClientContainer), TT_X(RpcRevertContainerImpersonation),
+    TT_X(RpcServerCompleteSecurityCallback), TT_X(RpcServerInqBindingHandle), TT_X(RpcServerInqBindingsEx),
+    TT_X(RpcServerSubscribeForNotification), TT_X(RpcServerUnsubscribeForNotification),
+    TT_X(Ndr64AsyncServerCall64), TT_X(Ndr64AsyncServerCallAll), TT_X(NdrServerCallNdr64),
+    TT_X(Ndr64DcomAsyncClientCall), TT_X(Ndr64DcomAsyncStubCall),
+    TT_X(NdrCreateServerInterfaceFromStub), TT_X(NdrGetBaseInterfaceFromStub),
+    TT_X(NdrMesProcEncodeDecode3),
+    TT_X(NdrMesSimpleTypeAlignSizeAll), TT_X(NdrMesSimpleTypeDecodeAll), TT_X(NdrMesSimpleTypeEncodeAll),
+    TT_X(NdrMesTypeAlignSize3), TT_X(NdrMesTypeDecode3), TT_X(NdrMesTypeEncode3), TT_X(NdrMesTypeFree3),
+    TT_X(I_RpcBindingCreateNP), TT_X(I_RpcBindingHandleToAsyncHandle),
+    TT_X(I_RpcBindingInqClientTokenAttributes), TT_X(I_RpcBindingInqCurrentModifiedId),
+    { "I_RpcBindingInqDynamicEndpoint",  (void *)tt_I_RpcBindingInqDynamicEndPointW },
+    { "I_RpcBindingInqDynamicEndpointA", (void *)tt_I_RpcBindingInqDynamicEndPointA },
+    { "I_RpcBindingInqDynamicEndpointW", (void *)tt_I_RpcBindingInqDynamicEndPointW },
+    TT_X(I_RpcBindingInqMarshalledTargetInfo), TT_X(I_RpcBindingInqSecurityContextKeyInfo),
+    TT_X(I_RpcBindingIsServerLocal), TT_X(I_RpcBindingSetPrivateOption),
+    TT_X(I_RpcCertProcessAndProvision), TT_X(I_RpcCompleteAndFree),
+    TT_X(I_RpcFilterDCOMActivation), TT_X(I_RpcFixTransferSyntax),
+    TT_X(I_RpcFreeSystemHandle), TT_X(I_RpcFreeSystemHandleCollection),
+    TT_X(I_RpcFwThisIsTheManager), TT_X(I_RpcGetDefaultSD), TT_X(I_RpcGetPortAllocationData),
+    TT_X(I_RpcGetSystemHandle), TT_X(I_RpcInitFwImports), TT_X(I_RpcInitHttpImports),
+    TT_X(I_RpcInitImports), TT_X(I_RpcInitNdrImports),
+    TT_X(I_RpcMarshalBindingHandleAndInterfaceForNDF),
+    TT_X(I_RpcMgmtEnableDedicatedThreadPool), TT_X(I_RpcMgmtQueryDedicatedThreadPool),
+    TT_X(I_RpcNDRCGetWireRepresentation), TT_X(I_RpcNDRSContextEmergencyCleanup),
+    TT_X(I_RpcOpenClientProcess), TT_X(I_RpcOpenClientThread),
+    TT_X(I_RpcRecordCalloutFailure), TT_X(I_RpcSNCHOption),
+    TT_X(I_RpcServerCheckClientRestriction), TT_X(I_RpcServerDisableExceptionFilter),
+    TT_X(I_RpcServerGetAssociationID), TT_X(I_RpcServerInqRemoteConnAddress),
+    TT_X(I_RpcServerIsClientDisconnected), TT_X(I_RpcServerStartService),
+    TT_X(I_RpcServerSubscribeForDisconnectNotification), TT_X(I_RpcServerSubscribeForDisconnectNotification2),
+    TT_X(I_RpcServerTurnOnOffKeepalives), TT_X(I_RpcServerUnsubscribeForDisconnectNotification),
+    TT_X(I_RpcSessionStrictContextHandle), TT_X(I_RpcSetDCOMAppId),
+    TT_X(I_RpcSetSystemHandle), TT_X(I_RpcSystemHandleTypeSpecificWork),
+    TT_X(I_RpcTransGetThreadEventThreadOptional), TT_X(I_RpcVerifierCorruptionExpected))
