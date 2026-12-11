@@ -484,6 +484,90 @@ static WINAPI BOOL tt_ImmSetConversionStatus(void *himc, DWORD conv, DWORD sent)
     return TRUE;
 }
 
+struct COMPOSITIONSTRING_IMM_ {
+    DWORD dwSize;
+    DWORD dwCompReadAttrLen, dwCompReadAttrOffset;
+    DWORD dwCompReadClauseLen, dwCompReadClauseOffset;
+    DWORD dwCompReadStrLen, dwCompReadStrOffset;
+    DWORD dwCompAttrLen, dwCompAttrOffset;
+    DWORD dwCompClauseLen, dwCompClauseOffset;
+    DWORD dwCompStrLen, dwCompStrOffset;
+    DWORD dwCursorPos, dwDeltaStart;
+    DWORD dwResultReadClauseLen, dwResultReadClauseOffset;
+    DWORD dwResultReadStrLen, dwResultReadStrOffset;
+    DWORD dwResultClauseLen, dwResultClauseOffset;
+    DWORD dwResultStrLen, dwResultStrOffset;
+    DWORD dwPrivateSize, dwPrivateOffset;
+};
+static_assert(sizeof(COMPOSITIONSTRING_IMM_) == 100, "COMPOSITIONSTRING ABI size");
+
+static WINAPI void *tt_ImmLockIMCC(HANDLE hIMCC);
+static WINAPI BOOL tt_ImmUnlockIMCC(HANDLE hIMCC);
+static WINAPI DWORD tt_ImmGetIMCCSize(HANDLE hIMCC);
+
+static bool read_comp_imcc(imc *c, DWORD index, bool ansi, std::string &out_bytes, LONG *scalar_out)
+{
+    HANDLE h = nullptr;
+    {
+        tt::ScopedLock l(imm_lock);
+        h = c->ic.hCompStr;
+    }
+    if (!h) return false;
+    DWORD sz = tt_ImmGetIMCCSize(h);
+    if (sz < sizeof(COMPOSITIONSTRING_IMM_) || sz > (16u << 20)) return false;
+    void *p = tt_ImmLockIMCC(h);
+    if (!p) return false;
+    std::vector<uint8_t> raw((const uint8_t *)p, (const uint8_t *)p + sz);
+    tt_ImmUnlockIMCC(h);
+    COMPOSITIONSTRING_IMM_ cs{};
+    memcpy(&cs, raw.data(), sizeof cs);
+    if (cs.dwSize <= sizeof(COMPOSITIONSTRING_IMM_) && !cs.dwCursorPos && !cs.dwDeltaStart) return false;
+    uint64_t str_chars = (uint64_t)cs.dwCompReadStrLen + cs.dwCompStrLen + cs.dwResultReadStrLen + cs.dwResultStrLen;
+    uint64_t non_str = (uint64_t)cs.dwCompReadAttrLen + cs.dwCompReadClauseLen + cs.dwCompAttrLen +
+                       cs.dwCompClauseLen + cs.dwResultReadClauseLen + cs.dwResultClauseLen + cs.dwPrivateSize;
+    bool src_wide = str_chars ? ((uint64_t)cs.dwSize >= sizeof(COMPOSITIONSTRING_IMM_) + non_str + str_chars * 2u) : true;
+    auto copy_raw = [&](DWORD off, DWORD len) -> bool {
+        if (!len) { out_bytes.clear(); return true; }
+        if ((uint64_t)off + len > raw.size()) return false;
+        out_bytes.assign((const char *)raw.data() + off, len);
+        return true;
+    };
+    auto copy_str = [&](DWORD off, DWORD chars) -> bool {
+        if (!chars) { out_bytes.clear(); return true; }
+        uint64_t blen = (uint64_t)chars * (src_wide ? 2u : 1u);
+        if ((uint64_t)off + blen > raw.size()) return false;
+        if (src_wide && !ansi) {
+            out_bytes.assign((const char *)raw.data() + off, (size_t)blen);
+        } else if (!src_wide && ansi) {
+            out_bytes.assign((const char *)raw.data() + off, (size_t)blen);
+        } else if (src_wide && ansi) {
+            std::u16string w(chars, 0);
+            memcpy(w.data(), raw.data() + off, (size_t)blen);
+            out_bytes = to_acp(w);
+        } else {
+            std::string a((const char *)raw.data() + off, (size_t)blen);
+            std::u16string w = from_acp(a.data(), a.size());
+            out_bytes.assign((const char *)w.data(), w.size() * 2);
+        }
+        return true;
+    };
+    switch (index) {
+    case GCS_COMPREADSTR:    return copy_str(cs.dwCompReadStrOffset, cs.dwCompReadStrLen);
+    case GCS_COMPREADATTR:   return copy_raw(cs.dwCompReadAttrOffset, cs.dwCompReadAttrLen);
+    case GCS_COMPREADCLAUSE: return copy_raw(cs.dwCompReadClauseOffset, cs.dwCompReadClauseLen);
+    case GCS_COMPSTR:        return copy_str(cs.dwCompStrOffset, cs.dwCompStrLen);
+    case GCS_COMPATTR:       return copy_raw(cs.dwCompAttrOffset, cs.dwCompAttrLen);
+    case GCS_COMPCLAUSE:     return copy_raw(cs.dwCompClauseOffset, cs.dwCompClauseLen);
+    case GCS_RESULTREADSTR:  return copy_str(cs.dwResultReadStrOffset, cs.dwResultReadStrLen);
+    case GCS_RESULTREADCLAUSE: return copy_raw(cs.dwResultReadClauseOffset, cs.dwResultReadClauseLen);
+    case GCS_RESULTSTR:      return copy_str(cs.dwResultStrOffset, cs.dwResultStrLen);
+    case GCS_RESULTCLAUSE:   return copy_raw(cs.dwResultClauseOffset, cs.dwResultClauseLen);
+    case GCS_CURSORPOS:      *scalar_out = (LONG)cs.dwCursorPos; return true;
+    case GCS_DELTASTART:     *scalar_out = (LONG)cs.dwDeltaStart; return true;
+    default: return false;
+    }
+}
+
 /* ImmGetCompositionString: sizes in bytes; the attributes are one byte per character (per byte in
  * ANSI), clauses DWORD offsets */
 static LONG get_comp(void *himc, DWORD index, void *buf, DWORD len, bool ansi)
@@ -498,6 +582,15 @@ static LONG get_comp(void *himc, DWORD index, void *buf, DWORD len, bool ansi)
         cursor = c->cursor; target_begin = c->target_begin; target_end = c->target_end; delta = c->delta;
     }
     std::string bytes;
+    LONG imcc_scalar = 0;
+    if (comp.empty() && result.empty() && read_comp_imcc(c.get(), index, ansi, bytes, &imcc_scalar)) {
+        if (index == GCS_CURSORPOS || index == GCS_DELTASTART) return imcc_scalar;
+        if (!buf || !len) return (LONG)bytes.size();
+        size_t n = bytes.size() < len ? bytes.size() : len;
+        if (n && !tt_mem_writable(buf, n)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return IMM_ERROR_GENERAL; }
+        if (n) memcpy(buf, bytes.data(), n);
+        return (LONG)n;
+    }
     switch (index) {
     case GCS_COMPSTR: case GCS_COMPREADSTR:
         bytes = ansi ? to_acp(comp) : std::string((const char *)comp.data(), comp.size() * 2); break;

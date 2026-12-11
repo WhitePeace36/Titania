@@ -409,6 +409,7 @@ static WINAPI int tt_GetClipBox(HDC h, RECT *out)
     pixman_region32_fini(&c);
     return t;
 }
+static tt_window *toplevel_of(tt_window *w);
 static WINAPI int tt_GetRandomRgn(HDC h, HGDIOBJ rgn, INT which)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
@@ -434,7 +435,18 @@ static WINAPI int tt_GetRandomRgn(HDC h, HGDIOBJ rgn, INT which)
     case 4:   /* SYSRGN: the visible area in screen coordinates */
         if (!r) return -1;
         pixman_region32_fini(&r->r);
-        pixman_region32_init_rect(&r->r, dc->vis.left, dc->vis.top, (unsigned)(dc->vis.right - dc->vis.left), (unsigned)(dc->vis.bottom - dc->vis.top));
+        if (dc->visrgn) {
+            pixman_region32_init(&r->r);
+            pixman_region32_copy(&r->r, dc->visrgn);
+            if (dc->kind == 1 && dc->hwnd) {
+                if (tt_window *w = tt_window_get(dc->hwnd)) {
+                    RECT sr; tt_window_surface_rect(toplevel_of(w), &sr);
+                    pixman_region32_translate(&r->r, sr.left, sr.top);
+                }
+            }
+        } else {
+            pixman_region32_init_rect(&r->r, dc->vis.left, dc->vis.top, (unsigned)(dc->vis.right - dc->vis.left), (unsigned)(dc->vis.bottom - dc->vis.top));
+        }
         return 1;
     default:
         return -1;
@@ -508,7 +520,8 @@ struct surface_entry {
     uint64_t seq;                       /* monotonic snapshot/resize sequence for cross-thread present ordering */
 };   /* damage not presented yet, since when */
 std::vector<surface_entry> surfaces;
-std::vector<std::pair<HWND, HDC>> own_dcs;   /* CS_OWNDC / CS_CLASSDC windows keep their DC */
+std::vector<std::pair<HWND, HDC>> own_dcs;   /* CS_OWNDC windows keep their DC until DestroyWindow */
+std::vector<std::pair<void *, HDC>> class_dcs;   /* CS_CLASSDC classes share a DC that survives DestroyWindow */
 }
 static tt_window *toplevel_of(tt_window *w)
 {
@@ -562,6 +575,7 @@ extern "C" bool tt_gdi_is_own_dc(HDC h)
 {
     gdi_guard g;
     for (const auto &e : own_dcs) if (e.second == h) return true;
+    for (const auto &e : class_dcs) if (e.second == h) return true;
     return false;
 }
 void gdi_window_destroyed(tt_window *w);
@@ -570,6 +584,7 @@ void gdi_window_destroyed(tt_window *w)
 {
     gdi_guard g;
     for (size_t i = 0; i < own_dcs.size(); i++) if (own_dcs[i].first == w->hwnd) { if (gdi_dc *dc = gdi_get_dc(own_dcs[i].second)) dc_free(dc); own_dcs.erase(own_dcs.begin() + (long)i); break; }
+    for (const auto &e : class_dcs) if (gdi_dc *dc = gdi_get_dc(e.second); dc && dc->hwnd == w->hwnd) { dc->hwnd = nullptr; dc->surface = default_bitmap; }
     for (size_t i = 0; i < surfaces.size(); i++) if (surfaces[i].top == w->hwnd) {
         /* a DC another thread got before the window went (GetDCEx, not yet released) draws into nothing from now
          * on (bug: it kept the freed surface; GetClipBox read it, tests/repaint.c's update race under make asan) */
@@ -737,13 +752,16 @@ static HDC window_dc(HWND hwnd, bool whole, DWORD flags = DCX_USESTYLE_)
     }
     tt_window *w = tt_window_get(hwnd);
     if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return nullptr; }
-    bool own = !whole && w->cls && (w->cls->style & (0x20 | 0x40));   /* CS_OWNDC, CS_CLASSDC */
-    if (own) for (auto &e : own_dcs) if (e.first == hwnd) { if (gdi_dc *dc = gdi_get_dc(e.second)) { place_window_dc(dc, flags); return e.second; } }
+    bool is_own = !whole && w->cls && (w->cls->style & 0x20);   /* CS_OWNDC */
+    bool is_cls = !whole && !is_own && w->cls && (w->cls->style & 0x40);   /* CS_CLASSDC */
+    if (is_own) for (auto &e : own_dcs) if (e.first == hwnd) { if (gdi_dc *dc = gdi_get_dc(e.second)) { place_window_dc(dc, flags); return e.second; } }
+    if (is_cls) for (auto &e : class_dcs) if (e.first == w->cls) { if (gdi_dc *dc = gdi_get_dc(e.second)) { dc->hwnd = hwnd; dc->whole_window = false; place_window_dc(dc, flags); return e.second; } }
     gdi_dc *dc = new_dc(1);
     dc->hwnd = hwnd; dc->whole_window = whole;
     place_window_dc(dc, flags);
     HDC h = (HDC)gdi_add(dc);
-    if (own) own_dcs.push_back({ hwnd, h });
+    if (is_own) own_dcs.push_back({ hwnd, h });
+    else if (is_cls) class_dcs.push_back({ w->cls, h });
     return h;
 }
 static WINAPI HDC tt_GetDC(HWND h) { return window_dc(h, false); }
@@ -767,6 +785,7 @@ static WINAPI int tt_ReleaseDC(HWND hwnd, HDC h)
         if (dc->kind == 1 || dc->kind == 2) {   /* memory DCs are deleted with DeleteDC */
             bool is_own = false;
             for (auto &e : own_dcs) if (e.second == h) { place_window_dc(dc, DCX_USESTYLE_); is_own = true; break; }   /* EndPaint's clip ends with it */
+            if (!is_own) for (auto &e : class_dcs) if (e.second == h) { if (dc->hwnd) place_window_dc(dc, DCX_USESTYLE_); is_own = true; break; }
             if (!is_own) dc_free(dc);
             ret = 1;
         }

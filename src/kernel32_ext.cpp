@@ -1113,9 +1113,82 @@ static void copy_wstr(WCHAR *dst, const WCHAR *src, size_t cap) { size_t n = src
 static const WCHAR *base_name(const WCHAR *p) { const WCHAR *b = p; for (; p && *p; p++) if (*p == '\\' || *p == '/') b = p + 1; return b; }
 static void wide_from_ascii(WCHAR *dst, const char *src, size_t cap) { size_t i = 0; for (; src[i] && i + 1 < cap; i++) dst[i] = (WCHAR)(unsigned char)src[i]; dst[i] = 0; }
 
+static bool collect_remote_modules(DWORD pid, std::vector<MODULEENTRY32W_> &out, DWORD *err_out)
+{
+    int scope = tt_process_scope(pid);
+    if (scope == TT_SCOPE_NONE) { *err_out = ERROR_INVALID_PARAMETER; return false; }
+    if (scope == TT_SCOPE_HOST) { *err_out = ERROR_ACCESS_DENIED; return false; }
+    typedef HANDLE (WINAPI *op_t)(DWORD, BOOL, DWORD);
+    typedef BOOL (WINAPI *rpm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
+    typedef BOOL (WINAPI *ch_t)(HANDLE);
+    K32(pOP, op_t, "OpenProcess");
+    K32(pRPM, rpm_t, "ReadProcessMemory");
+    K32(pCH, ch_t, "CloseHandle");
+    if (!pOP || !pRPM || !pCH) { *err_out = ERROR_ACCESS_DENIED; return false; }
+    HANDLE hp = pOP(0x0410u /* PROCESS_QUERY_INFORMATION | PROCESS_VM_READ */, FALSE, pid);
+    if (!hp) { *err_out = tt_get_last_error(); if (!*err_out) *err_out = ERROR_ACCESS_DENIED; return false; }
+    extern int tt_process_is_32bit(HANDLE h);
+    if (tt_process_is_32bit(hp) != (TT_64 ? 0 : 1)) { pCH(hp); *err_out = 299 /* ERROR_PARTIAL_COPY */; return false; }
+    struct PBI_ { LONG ExitStatus; void *PebBaseAddress; ULONG_PTR AffinityMask; LONG BasePriority; ULONG_PTR UniqueProcessId, InheritedFromUniqueProcessId; } pbi = {};
+    if (tt_nt_query_info_process_internal(hp, 0, &pbi, sizeof pbi, nullptr) || !pbi.PebBaseAddress) { pCH(hp); *err_out = ERROR_PARTIAL_COPY; return false; }
+    auto rread = [&](uintptr_t addr, void *buf, size_t len) -> bool {
+        SIZE_T got = 0;
+        return addr && pRPM(hp, (const void *)addr, buf, len, &got) && got == len;
+    };
+    ULONG_PTR ldr = 0;
+    if (!rread((uintptr_t)pbi.PebBaseAddress + PEB_Ldr, &ldr, sizeof ldr) || !ldr) { pCH(hp); *err_out = ERROR_PARTIAL_COPY; return false; }
+    uintptr_t head = (uintptr_t)ldr + offsetof(PEB_LDR_DATA, InLoadOrderModuleList);
+    LIST_ENTRY le = {};
+    if (!rread(head, &le, sizeof le)) { pCH(hp); *err_out = ERROR_PARTIAL_COPY; return false; }
+    size_t steps = 0;
+    for (uintptr_t cur = (uintptr_t)le.Flink; cur && cur != head && out.size() < 4096 && steps++ < 4096;) {
+        LDR_DATA_TABLE_ENTRY ent = {};
+        if (!rread(cur, &ent, sizeof ent)) break;
+        uintptr_t next = (uintptr_t)ent.InLoadOrderLinks.Flink;
+        if (next == cur) break;
+        cur = next;
+        if (!ent.DllBase) continue;
+        MODULEENTRY32W_ m = {};
+        m.dwSize = sizeof m;
+        m.th32ModuleID = 1;
+        m.th32ProcessID = pid;
+        m.GlblcntUsage = m.ProccntUsage = 0xFFFF;
+        m.modBaseAddr = (BYTE *)ent.DllBase;
+        m.modBaseSize = ent.SizeOfImage;
+        m.hModule = (HMODULE)ent.DllBase;
+        if (ent.FullDllName.Length && ent.FullDllName.Buffer) {
+            size_t cnt = std::min<size_t>(ent.FullDllName.Length / 2, 259);
+            WCHAR tmp[260] = {};
+            if (rread((uintptr_t)ent.FullDllName.Buffer, tmp, cnt * 2)) {
+                tmp[cnt] = 0;
+                copy_wstr(m.szExePath, tmp, 260);
+                copy_wstr(m.szModule, base_name(tmp), 256);
+            }
+        }
+        if (!m.szModule[0] && ent.BaseDllName.Length && ent.BaseDllName.Buffer) {
+            size_t cnt = std::min<size_t>(ent.BaseDllName.Length / 2, 255);
+            WCHAR tmp[256] = {};
+            if (rread((uintptr_t)ent.BaseDllName.Buffer, tmp, cnt * 2)) {
+                tmp[cnt] = 0;
+                copy_wstr(m.szModule, tmp, 256);
+                if (!m.szExePath[0]) copy_wstr(m.szExePath, tmp, 260);
+            }
+        }
+        out.push_back(m);
+    }
+    pCH(hp);
+    return true;
+}
+
 static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
 {
-    if (pid && pid != (DWORD)getpid() && (flags & (0x1 | 0x8))) { tt_set_last_error(tt_process_scope(pid) ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER); return (HANDLE)(LONG_PTR)-1; }
+    bool remote = pid && pid != (DWORD)getpid();
+    if (remote && (flags & 0x1)) { tt_set_last_error(tt_process_scope(pid) ? ERROR_ACCESS_DENIED : ERROR_INVALID_PARAMETER); return (HANDLE)(LONG_PTR)-1; }
+    std::vector<MODULEENTRY32W_> rmods;
+    if (remote && (flags & 0x8)) {
+        DWORD err = ERROR_ACCESS_DENIED;
+        if (!collect_remote_modules(pid, rmods, &err)) { tt_set_last_error(err); return (HANDLE)(LONG_PTR)-1; }
+    }
     snapshot *s = (snapshot *)calloc(1, sizeof *s);
     if (flags & 0x1) {   /* TH32CS_SNAPHEAPLIST: default process heap + private HeapCreate heaps */
         typedef DWORD (WINAPI *gph_t)(DWORD, HANDLE *);
@@ -1165,17 +1238,24 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
         }
     }
     if (flags & 0x8) {   /* modules (TH32CS_SNAPMODULE; TH32CS_SNAPMODULE32 alone yields none) */
-        pthread_mutex_lock(&tt_loader_lock);
-        int n = 0; for (tt_module *m = tt_modules; m; m = m->next) n++;
-        s->mods = (MODULEENTRY32W_ *)calloc(n ? n : 1, sizeof *s->mods);
-        for (tt_module *m = tt_modules; m; m = m->next) {
-            MODULEENTRY32W_ &e = s->mods[s->nmods++];
-            e.dwSize = sizeof e; e.th32ModuleID = 1; e.th32ProcessID = (DWORD)getpid(); e.GlblcntUsage = e.ProccntUsage = 0xFFFF;
-            e.modBaseAddr = m->base; e.modBaseSize = (DWORD)m->size; e.hModule = (HMODULE)m->base;
-            if (m->win_path) { copy_wstr(e.szExePath, m->win_path, 260); copy_wstr(e.szModule, base_name(m->win_path), 256); }
-            else { wide_from_ascii(e.szModule, m->name, 256); wide_from_ascii(e.szExePath, m->name, 260); }
+        if (remote) {
+            s->mods = (MODULEENTRY32W_ *)calloc(rmods.empty() ? 1 : rmods.size(), sizeof *s->mods);
+            if (s->mods) {
+                for (const MODULEENTRY32W_ &e : rmods) s->mods[s->nmods++] = e;
+            }
+        } else {
+            pthread_mutex_lock(&tt_loader_lock);
+            int n = 0; for (tt_module *m = tt_modules; m; m = m->next) n++;
+            s->mods = (MODULEENTRY32W_ *)calloc(n ? n : 1, sizeof *s->mods);
+            for (tt_module *m = tt_modules; m; m = m->next) {
+                MODULEENTRY32W_ &e = s->mods[s->nmods++];
+                e.dwSize = sizeof e; e.th32ModuleID = 1; e.th32ProcessID = (DWORD)getpid(); e.GlblcntUsage = e.ProccntUsage = 0xFFFF;
+                e.modBaseAddr = m->base; e.modBaseSize = (DWORD)m->size; e.hModule = (HMODULE)m->base;
+                if (m->win_path) { copy_wstr(e.szExePath, m->win_path, 260); copy_wstr(e.szModule, base_name(m->win_path), 256); }
+                else { wide_from_ascii(e.szModule, m->name, 256); wide_from_ascii(e.szExePath, m->name, 260); }
+            }
+            pthread_mutex_unlock(&tt_loader_lock);
         }
-        pthread_mutex_unlock(&tt_loader_lock);
     }
     if (flags & 0x4) {   /* TH32CS_SNAPTHREAD: the threads of every process (bug: only this one's), whatever pid says */
         std::vector<std::pair<DWORD, DWORD>> theirs;   /* tid, pid */

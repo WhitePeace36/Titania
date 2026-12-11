@@ -289,6 +289,8 @@ static WINAPI UINT tt_GetBoundsRect(HDC h, RECT *r, UINT flags)
     } else {
         RECT d = dc->bounds;
         if (dc->kind == 0 && dc->surface) {
+            d.left = std::max<LONG>(d.left, 0);
+            d.top = std::max<LONG>(d.top, 0);
             d.right = std::min(d.right, (LONG)dc->surface->w);
             d.bottom = std::min(d.bottom, (LONG)dc->surface->h);
         }

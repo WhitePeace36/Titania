@@ -94,6 +94,16 @@ bool wieq(const WCHAR *w, const char *a) { if (!w) return false; for (; *w && *a
 const EVP_MD *md_by_algid(DWORD a, std::string *name)
 {
     switch (a) {
+    case 0x8002: {
+        if (name) *name = "MD4";
+        static std::atomic<EVP_MD *> md4 { nullptr };
+        EVP_MD *m = md4.load(std::memory_order_acquire);
+        if (!m && (m = cr::md_fetch("MD4"))) {
+            EVP_MD *exp = nullptr;
+            if (!md4.compare_exchange_strong(exp, m)) { EVP_MD_free(m); m = exp; }
+        }
+        return m;
+    }
     case 0x8003: if (name) *name = "MD5"; return EVP_md5();
     case 0x8004: if (name) *name = "SHA1"; return EVP_sha1();
     case 0x800c: if (name) *name = "SHA256"; return EVP_sha256();
@@ -233,8 +243,8 @@ struct capi_prov : capi_obj {
 };
 /* a session key: HMAC keys (PLAINTEXTKEYBLOB) and the symmetric ciphers RC4, DES, 3DES, AES */
 struct capi_key : capi_obj {
-    std::vector<unsigned char> key, salt;      /* RC4 runs on key || salt */
-    DWORD algid = 0, mode = 1 /* CRYPT_MODE_CBC */, flags = 0;
+    std::vector<unsigned char> key, salt;      /* RC4/RC2 run on key || salt */
+    DWORD algid = 0, mode = 1 /* CRYPT_MODE_CBC */, flags = 0, eff_bits = 0;
     unsigned char iv[16] = {}, iv_cur[16] = {};   /* the configured IV and the chaining state between non-final calls */
     unsigned char S[256]; unsigned si = 0, sj = 0; bool rc4_ready = false;
     EVP_PKEY *pk = nullptr;                     /* RSA keys (CALG_RSA_KEYX / CALG_RSA_SIGN) */
@@ -247,9 +257,10 @@ struct capi_key : capi_obj {
         if (pk) EVP_PKEY_free(pk);
     }
     capi_key *clone() const {
-        capi_key *n = new capi_key();
+        capi_key *n = new (std::nothrow) capi_key();
+        if (!n) return nullptr;
         n->key = key; n->salt = salt;
-        n->algid = algid; n->mode = mode; n->flags = flags;
+        n->algid = algid; n->mode = mode; n->flags = flags; n->eff_bits = eff_bits;
         memcpy(n->iv, iv, sizeof iv); memcpy(n->iv_cur, iv_cur, sizeof iv_cur);
         memcpy(n->S, S, sizeof S); n->si = si; n->sj = sj; n->rc4_ready = rc4_ready;
         if (pk) { EVP_PKEY_up_ref(pk); n->pk = pk; }
@@ -259,8 +270,11 @@ struct capi_key : capi_obj {
 };
 struct capi_hash : capi_obj {
     DWORD algid = 0;
-    std::vector<unsigned char> hmac_key;
-    bool has_hmac_key = false;
+    std::vector<unsigned char> hmac_key, hmac_inner, hmac_outer;
+    bool has_hmac_key = false, has_hmac_info = false;
+    capi_key *mac_key = nullptr;               /* CALG_MAC: owned clone of block cipher key */
+    unsigned char mac_buf[16] = {};
+    unsigned mac_len = 0;
     hasher h;
     bool started = false;
     DWORD hmac_algid = 0;
@@ -281,6 +295,10 @@ void capi_put(capi_obj *o)
 capi_hash::~capi_hash()
 {
     if (!hmac_key.empty()) OPENSSL_cleanse(hmac_key.data(), hmac_key.size());
+    if (!hmac_inner.empty()) OPENSSL_cleanse(hmac_inner.data(), hmac_inner.size());
+    if (!hmac_outer.empty()) OPENSSL_cleanse(hmac_outer.data(), hmac_outer.size());
+    delete mac_key;
+    OPENSSL_cleanse(mac_buf, sizeof mac_buf);
     capi_put(prov);
 }
 /* the live CryptoAPI objects: a handle is validated and retained under capi_live_lock before anything
@@ -365,9 +383,33 @@ bool capi_start(capi_hash *h)
 {
     if (h->started) return true;
     if (h->algid == 0x8009) {   /* CALG_HMAC: key copied at CryptCreateHash, digest from HP_HMAC_INFO */
-        const EVP_MD *md = md_by_algid(h->hmac_algid ? h->hmac_algid : 0x8004, NULL);
-        if (!md || !h->has_hmac_key) return false;
+        if (!h->has_hmac_info || !h->has_hmac_key) return false;
+        const EVP_MD *md = md_by_algid(h->hmac_algid, NULL);
+        if (!md) return false;
+        if (!h->hmac_inner.empty() || !h->hmac_outer.empty() || h->hmac_algid == 0x8002) {
+            /* Custom HMAC inner/outer strings or legacy MD4 digest (default OpenSSL HMAC rejects legacy MDs) */
+            h->started = h->h.init(md, NULL, 0, false);
+            if (!h->started) return false;
+            std::vector<unsigned char> key_pad = h->hmac_key;
+            size_t bs = (size_t)EVP_MD_get_block_size(md);
+            if (key_pad.size() > bs) {
+                unsigned char kh[EVP_MAX_MD_SIZE]; unsigned kl = 0;
+                EVP_Digest(key_pad.data(), key_pad.size(), kh, &kl, md, NULL);
+                key_pad.assign(kh, kh + kl);
+                OPENSSL_cleanse(kh, sizeof kh);
+            }
+            size_t ilen = h->hmac_inner.empty() ? 64u : h->hmac_inner.size();
+            std::vector<unsigned char> ipad(ilen, 0x36);
+            if (!h->hmac_inner.empty()) memcpy(ipad.data(), h->hmac_inner.data(), ilen);
+            for (size_t i = 0; i < std::min(ilen, key_pad.size()); i++) ipad[i] ^= key_pad[i];
+            h->h.update(ipad.data(), ipad.size());
+            OPENSSL_cleanse(ipad.data(), ipad.size());
+            OPENSSL_cleanse(key_pad.data(), key_pad.size());
+            return true;
+        }
         h->started = h->h.init(md, h->hmac_key.data(), h->hmac_key.size(), true);
+    } else if (h->algid == 0x8005) {   /* CALG_MAC: CBC-MAC using cloned block cipher key */
+        h->started = (h->mac_key != nullptr);
     } else if (h->algid == 0x8001) {   /* CALG_MD2 */
         h->started = h->h.init_md2();
     } else h->started = h->h.init(md_by_algid(h->algid, NULL), NULL, 0, false);
@@ -745,6 +787,76 @@ static WINAPI BOOL sym_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DW
     *len = need;
     return TRUE;
 }
+static unsigned sym_block(DWORD a);
+static bool sym_blocks(capi_key *k, bool enc, BYTE *d, DWORD n);
+static void sym_reset(capi_key *k);
+static unsigned capi_hash_size(const capi_hash *h)
+{
+    if (h->algid == 0x8005) return h->mac_key ? sym_block(h->mac_key->algid) : 0u;
+    if (h->algid == 0x8009 && !h->has_hmac_info) return 0u;
+    return h->h.size();
+}
+static bool capi_hash_update(capi_hash *h, const void *data, size_t n)
+{
+    if (h->algid != 0x8005) return h->h.update(data, n);
+    if (!h->mac_key || h->h.done) return false;
+    unsigned bl = sym_block(h->mac_key->algid);
+    if (!bl || bl > sizeof h->mac_buf) return false;
+    const unsigned char *p = (const unsigned char *)data;
+    while (n) {
+        unsigned take = (unsigned)std::min<size_t>(n, bl - h->mac_len);
+        memcpy(h->mac_buf + h->mac_len, p, take);
+        h->mac_len += take; p += take; n -= take;
+        if (h->mac_len == bl) {
+            if (!sym_blocks(h->mac_key, true, h->mac_buf, bl)) return false;
+            h->mac_len = 0;
+        }
+    }
+    return true;
+}
+static bool capi_hash_finish(capi_hash *h)
+{
+    if (h->algid == 0x8009 && (!h->hmac_inner.empty() || !h->hmac_outer.empty() || h->hmac_algid == 0x8002)) {
+        if (h->h.done) return true;
+        if (!h->h.finish()) return false;
+        const EVP_MD *md = md_by_algid(h->hmac_algid, NULL);
+        if (!md) { h->h.done = false; return false; }
+        std::vector<unsigned char> key_pad = h->hmac_key;
+        size_t bs = (size_t)EVP_MD_get_block_size(md);
+        if (key_pad.size() > bs) {
+            unsigned char kh[EVP_MAX_MD_SIZE]; unsigned kl = 0;
+            EVP_Digest(key_pad.data(), key_pad.size(), kh, &kl, md, NULL);
+            key_pad.assign(kh, kh + kl);
+            OPENSSL_cleanse(kh, sizeof kh);
+        }
+        size_t olen = h->hmac_outer.empty() ? 64u : h->hmac_outer.size();
+        std::vector<unsigned char> opad(olen, 0x5c);
+        if (!h->hmac_outer.empty()) memcpy(opad.data(), h->hmac_outer.data(), olen);
+        for (size_t i = 0; i < std::min(olen, key_pad.size()); i++) opad[i] ^= key_pad[i];
+        EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+        unsigned out_len = 0;
+        bool ok = ctx && EVP_DigestInit_ex(ctx, md, NULL) && EVP_DigestUpdate(ctx, opad.data(), opad.size()) &&
+                  EVP_DigestUpdate(ctx, h->h.value, h->h.vlen) && EVP_DigestFinal_ex(ctx, h->h.value, &out_len);
+        EVP_MD_CTX_free(ctx);
+        OPENSSL_cleanse(opad.data(), opad.size());
+        OPENSSL_cleanse(key_pad.data(), key_pad.size());
+        if (ok) h->h.vlen = out_len;
+        else h->h.done = false;
+        return ok;
+    }
+    if (h->algid != 0x8005) return h->h.finish();
+    if (h->h.done) return true;
+    if (!h->mac_key) return false;
+    unsigned bl = sym_block(h->mac_key->algid);
+    if (!bl || bl > sizeof h->mac_buf) return false;
+    unsigned pad = bl - h->mac_len;
+    memset(h->mac_buf + h->mac_len, (int)pad, pad);
+    if (!sym_blocks(h->mac_key, true, h->mac_buf, bl)) return false;
+    memcpy(h->h.value, h->mac_buf, bl);
+    h->h.vlen = bl;
+    h->h.done = true;
+    return true;
+}
 static WINAPI BOOL tt_CryptCreateHash(ULONG_PTR prov, DWORD algid, ULONG_PTR key, DWORD flags, ULONG_PTR *out)
 {
     auto pv = as_prov(prov);
@@ -752,14 +864,21 @@ static WINAPI BOOL tt_CryptCreateHash(ULONG_PTR prov, DWORD algid, ULONG_PTR key
     if (!out || !tt_mem_writable(out, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
     ULONG_PTR z = 0; memcpy(out, &z, sizeof z);
     if (flags) return fail(NTE_BAD_FLAGS);
-    if (algid != 0x8009 && algid != 0x8001 && !md_by_algid(algid, NULL)) return fail(NTE_BAD_ALGID);
-    if (algid != 0x8009 && key) return fail(NTE_BAD_KEY);
-    auto k = algid == 0x8009 ? as_ckey(key) : capi_ref<capi_key>();
-    if (algid == 0x8009 && !k) return fail(key ? (HRESULT)ERROR_INVALID_PARAMETER : NTE_BAD_KEY);
+    if (algid != 0x8009 && algid != 0x8005 && algid != 0x8001 && !md_by_algid(algid, NULL)) return fail(NTE_BAD_ALGID);
+    bool keyed = (algid == 0x8009 || algid == 0x8005);
+    if (!keyed && key) return fail(NTE_BAD_KEY);
+    auto k = keyed ? as_ckey(key) : capi_ref<capi_key>();
+    if (keyed && !k) return fail(key ? (HRESULT)ERROR_INVALID_PARAMETER : NTE_BAD_KEY);
+    if (algid == 0x8005 && (k->pk || !sym_block(k->algid) || k->key.empty())) return fail(NTE_BAD_KEY);
     capi_hash *h = new (std::nothrow) capi_hash();
     if (!h) return fail(ERROR_NOT_ENOUGH_MEMORY);
     h->algid = algid;
-    if (k) { h->hmac_key = k->key; h->has_hmac_key = true; }
+    if (algid == 0x8009 && k) { h->hmac_key = k->key; h->has_hmac_key = true; }
+    if (algid == 0x8005 && k) {
+        h->mac_key = k->clone();
+        if (!h->mac_key) { delete h; return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        sym_reset(h->mac_key);
+    }
     if (algid != 0x8009 && !capi_start(h)) {
         delete h;
         return fail(NTE_BAD_ALGID);
@@ -777,15 +896,27 @@ static WINAPI BOOL tt_CryptSetHashParam(ULONG_PTR hh, DWORD param, const BYTE *d
     auto h = as_chash(hh);
     if (!h) return fail(ERROR_INVALID_PARAMETER);
     if (flags) return fail(NTE_BAD_FLAGS);
-    if (param == 5 /* HP_HMAC_INFO: { ALG_ID HashAlgid, ... } */) {
-        if (!data || !tt_mem_readable(data, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
-        DWORD ha = 0; memcpy(&ha, data, sizeof(DWORD));
-        h->hmac_algid = ha;
+    if (param == 5 /* HP_HMAC_INFO: { ALG_ID HashAlgid, BYTE *pbInnerString, DWORD cbInnerString, BYTE *pbOuterString, DWORD cbOuterString } */) {
+        if (h->algid != 0x8009) return fail(NTE_BAD_TYPE);
+        if (h->started) return fail(0x8009000C /* NTE_BAD_HASH_STATE */);
+        struct HMAC_INFO_ { DWORD HashAlgid; const BYTE *pbInnerString; DWORD cbInnerString; const BYTE *pbOuterString; DWORD cbOuterString; };
+        if (!data || !tt_mem_readable(data, sizeof(HMAC_INFO_))) return fail(ERROR_INVALID_PARAMETER);
+        HMAC_INFO_ hi = {}; memcpy(&hi, data, sizeof(hi));
+        if (!md_by_algid(hi.HashAlgid, NULL)) return fail(NTE_BAD_ALGID);
+        if (hi.cbInnerString > 4096u || hi.cbOuterString > 4096u) return fail(ERROR_INVALID_PARAMETER);
+        if (hi.cbInnerString && (!hi.pbInnerString || !tt_mem_readable(hi.pbInnerString, hi.cbInnerString))) return fail(ERROR_INVALID_PARAMETER);
+        if (hi.cbOuterString && (!hi.pbOuterString || !tt_mem_readable(hi.pbOuterString, hi.cbOuterString))) return fail(ERROR_INVALID_PARAMETER);
+        h->hmac_algid = hi.HashAlgid;
+        h->has_hmac_info = true;
+        if (hi.cbInnerString) h->hmac_inner.assign(hi.pbInnerString, hi.pbInnerString + hi.cbInnerString);
+        else h->hmac_inner.clear();
+        if (hi.cbOuterString) h->hmac_outer.assign(hi.pbOuterString, hi.pbOuterString + hi.cbOuterString);
+        else h->hmac_outer.clear();
         return TRUE;
     }
     if (param == 2 /* HP_HASHVAL */) {
         if (!capi_start(h.get())) return fail(NTE_BAD_HASH);
-        DWORD sz = h->h.size();
+        DWORD sz = capi_hash_size(h.get());
         if (!data || (sz && !tt_mem_readable(data, sz))) return fail(ERROR_INVALID_PARAMETER);
         memcpy(h->h.value, data, sz); h->h.vlen = sz; h->h.done = true;
         return TRUE;
@@ -797,8 +928,9 @@ static WINAPI BOOL tt_CryptHashData(ULONG_PTR hh, const BYTE *data, DWORD n, DWO
     (void)flags;
     auto h = as_chash(hh);
     if (!h) return fail(ERROR_INVALID_PARAMETER);
+    if (h->algid == 0x8009 && !h->has_hmac_info) return fail(NTE_BAD_ALGID);
     if (!capi_start(h.get())) return fail(NTE_BAD_HASH);
-    return h->h.update(data, n) ? TRUE : fail(NTE_BAD_HASH);
+    return capi_hash_update(h.get(), data, n) ? TRUE : fail(NTE_BAD_HASH);
 }
 static WINAPI BOOL tt_CryptHashSessionKey(ULONG_PTR hh, ULONG_PTR hk, DWORD flags)
 {
@@ -813,10 +945,10 @@ static WINAPI BOOL tt_CryptHashSessionKey(ULONG_PTR hh, ULONG_PTR hk, DWORD flag
     if (!capi_start(h.get())) return fail(NTE_BAD_HASH);
     if (h->h.done) return fail(0x8009000C /* NTE_BAD_HASH_STATE */);
     if (flags & 1u /* CRYPT_LITTLE_ENDIAN */)
-        return h->h.update(k->key.data(), k->key.size()) ? TRUE : fail(NTE_BAD_HASH);
+        return capi_hash_update(h.get(), k->key.data(), k->key.size()) ? TRUE : fail(NTE_BAD_HASH);
     /* Default: big-endian (reversed byte order relative to raw little-endian session key bytes) */
     std::vector<unsigned char> rev_key(k->key.rbegin(), k->key.rend());
-    bool ok = h->h.update(rev_key.data(), rev_key.size());
+    bool ok = capi_hash_update(h.get(), rev_key.data(), rev_key.size());
     OPENSSL_cleanse(rev_key.data(), rev_key.size());
     return ok ? TRUE : fail(NTE_BAD_HASH);
 }
@@ -826,17 +958,19 @@ static WINAPI BOOL tt_CryptGetHashParam(ULONG_PTR hh, DWORD param, BYTE *out, DW
     auto h = as_chash(hh);
     if (!h) return fail(ERROR_INVALID_PARAMETER);
     if (!len || !tt_mem_writable(len, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
-    if (!capi_start(h.get())) return fail(NTE_BAD_HASH);
+    if (param == 2 && h->algid == 0x8009 && !h->has_hmac_info) return fail(NTE_BAD_ALGID);
+    if (param == 2 && !capi_start(h.get())) return fail(NTE_BAD_HASH);
+    if (param == 4 && h->algid == 0x8009 && h->has_hmac_info && !capi_start(h.get())) return fail(NTE_BAD_HASH);
     DWORD v;
     switch (param) {
-    case 1: v = h->algid; break;          /* HP_ALGID */
-    case 4: v = h->h.size(); break;       /* HP_HASHSIZE */
-    case 2: {                             /* HP_HASHVAL: finalizes */
-        DWORD sz = h->h.size();
+    case 1: v = h->algid; break;                    /* HP_ALGID */
+    case 4: v = capi_hash_size(h.get()); break;     /* HP_HASHSIZE */
+    case 2: {                                       /* HP_HASHVAL: finalizes */
+        DWORD sz = capi_hash_size(h.get());
         if (!out) { *len = sz; return TRUE; }
         if (*len < sz) { *len = sz; return fail(ERROR_MORE_DATA); }
         if (sz && !tt_mem_writable(out, sz)) return fail(ERROR_INVALID_PARAMETER);
-        if (!h->h.finish()) return fail(NTE_BAD_HASH);
+        if (!capi_hash_finish(h.get())) return fail(NTE_BAD_HASH);
         memcpy(out, h->h.value, sz); *len = sz;
         return TRUE;
     }
@@ -856,7 +990,13 @@ static WINAPI BOOL tt_CryptDuplicateHash(ULONG_PTR hh, DWORD *res, DWORD flags, 
     if (!h || !out || !tt_mem_writable(out, sizeof *out)) return fail(ERROR_INVALID_PARAMETER);
     capi_hash *n = new (std::nothrow) capi_hash();
     if (!n) return fail(ERROR_NOT_ENOUGH_MEMORY);
-    n->algid = h->algid; n->hmac_key = h->hmac_key; n->has_hmac_key = h->has_hmac_key; n->prov = h->prov; n->prov_id = h->prov_id; if (n->prov) n->prov->refs.fetch_add(1, std::memory_order_relaxed); n->hmac_algid = h->hmac_algid; n->started = h->started;
+    n->algid = h->algid; n->hmac_key = h->hmac_key; n->hmac_inner = h->hmac_inner; n->hmac_outer = h->hmac_outer; n->has_hmac_key = h->has_hmac_key; n->has_hmac_info = h->has_hmac_info; n->prov = h->prov; n->prov_id = h->prov_id; if (n->prov) n->prov->refs.fetch_add(1, std::memory_order_relaxed); n->hmac_algid = h->hmac_algid; n->started = h->started;
+    if (h->mac_key) {
+        n->mac_key = h->mac_key->clone();
+        if (!n->mac_key) { delete n; return fail(ERROR_NOT_ENOUGH_MEMORY); }
+        memcpy(n->mac_buf, h->mac_buf, sizeof n->mac_buf);
+        n->mac_len = h->mac_len;
+    }
     hasher *c = h->h.clone();
     std::swap(n->h.md, c->md); std::swap(n->h.mac, c->mac); n->h.type = c->type; n->h.is_md2 = c->is_md2; n->h.md2 = c->md2; n->h.done = c->done; memcpy(n->h.value, c->value, sizeof c->value); n->h.vlen = c->vlen;
     delete c;
@@ -865,14 +1005,14 @@ static WINAPI BOOL tt_CryptDuplicateHash(ULONG_PTR hh, DWORD *res, DWORD flags, 
     return TRUE;
 }
 /* ---- CryptoAPI session keys: RC4, DES, 3DES (2- and 3-key), AES; CBC (default) or ECB, PKCS#5 padding */
-constexpr DWORD CALG_RC4_ = 0x6801, CALG_DES_ = 0x6601, CALG_3DES_ = 0x6603, CALG_3DES_112_ = 0x6609, CALG_AES_128_ = 0x660e,
+constexpr DWORD CALG_RC4_ = 0x6801, CALG_RC2_ = 0x6602, CALG_DES_ = 0x6601, CALG_3DES_ = 0x6603, CALG_3DES_112_ = 0x6609, CALG_AES_128_ = 0x660e,
     CALG_AES_192_ = 0x660f, CALG_AES_256_ = 0x6610, CALG_AES_ = 0x6611;
 constexpr DWORD NTE_BAD_DATA_ = 0x80090005, NTE_BAD_LEN_ = 0x80090004, NTE_BAD_KEY_STATE_ = 0x8009000B, NTE_FAIL_ = 0x80090020;
 constexpr DWORD CRYPT_EXPORTABLE_ = 1, CRYPT_CREATE_SALT_ = 4, CRYPT_NO_SALT_ = 0x10;
-static bool sym_alg(DWORD a) { return a == CALG_RC4_ || a == CALG_DES_ || a == CALG_3DES_ || a == CALG_3DES_112_ || a == CALG_AES_128_ || a == CALG_AES_192_ || a == CALG_AES_256_; }
+static bool sym_alg(DWORD a) { return a == CALG_RC4_ || a == CALG_RC2_ || a == CALG_DES_ || a == CALG_3DES_ || a == CALG_3DES_112_ || a == CALG_AES_128_ || a == CALG_AES_192_ || a == CALG_AES_256_; }
 static unsigned sym_block(DWORD a)
 {
-    if (a == CALG_DES_ || a == CALG_3DES_ || a == CALG_3DES_112_) return 8;
+    if (a == CALG_RC2_ || a == CALG_DES_ || a == CALG_3DES_ || a == CALG_3DES_112_) return 8;
     if (a == CALG_AES_128_ || a == CALG_AES_192_ || a == CALG_AES_256_) return 16;
     return 0;
 }
@@ -881,7 +1021,8 @@ static unsigned sym_keylen(DWORD a, DWORD flags, bool base)
 {
     unsigned bits = flags >> 16;
     switch (a) {
-    case CALG_RC4_: if (!bits) return base ? 5 : 16; return bits >= 40 && bits <= (base ? 56u : 128u) && !(bits % 8) ? bits / 8 : 0;
+    case CALG_RC4_:
+    case CALG_RC2_: if (!bits) return base ? 5 : 16; return bits >= 40 && bits <= (base ? 56u : 128u) && !(bits % 8) ? bits / 8 : 0;
     case CALG_DES_: return !bits || bits == 56 || bits == 64 ? 8 : 0;
     case CALG_3DES_112_: return !bits || bits == 112 || bits == 128 ? 16 : 0;
     case CALG_3DES_: return !bits || bits == 168 || bits == 192 ? 24 : 0;
@@ -902,10 +1043,15 @@ static void des_parity(capi_key *k)
 static capi_key *sym_new(DWORD algid, const unsigned char *key, unsigned len, DWORD flags, const unsigned char *salt_src = nullptr, capi_prov *p = nullptr)
 {
     capi_key *k = new capi_key();
+    if (algid == CALG_RC2_ && len > 64u) len = 64u;   /* rsaenh caps RC2 key length at 512 bits (64 bytes) */
     k->algid = algid; k->flags = flags; k->key.assign(key, key + len);
     k->prov_id = p ? p->id : 0;
+    if (algid == CALG_RC2_) {
+        unsigned req_bits = flags >> 16;
+        k->eff_bits = req_bits ? req_bits : (p && p->base ? 40u : len * 8u);
+    }
     des_parity(k);
-    if (algid == CALG_RC4_ && len < 16 && ((flags & CRYPT_CREATE_SALT_) || (len == 5 && !(flags & CRYPT_NO_SALT_)))) {
+    if ((algid == CALG_RC4_ || algid == CALG_RC2_) && len < 16 && ((flags & CRYPT_CREATE_SALT_) || (len == 5 && !(flags & CRYPT_NO_SALT_)))) {
         k->salt.assign(16 - len, 0);
         if (flags & CRYPT_CREATE_SALT_) { if (salt_src) memcpy(k->salt.data(), salt_src, k->salt.size()); else RAND_bytes(k->salt.data(), (int)k->salt.size()); }
     }
@@ -933,6 +1079,7 @@ static EVP_CIPHER *sym_cipher(const capi_key *k)
     const char *n = nullptr;
     bool ecb = k->mode == 2;
     switch (k->algid) {
+    case CALG_RC2_: n = ecb ? "RC2-ECB" : "RC2-CBC"; break;
     case CALG_DES_: n = ecb ? "DES-ECB" : "DES-CBC"; break;
     case CALG_3DES_112_: n = ecb ? "DES-EDE-ECB" : "DES-EDE-CBC"; break;
     case CALG_3DES_: n = ecb ? "DES-EDE3-ECB" : "DES-EDE3-CBC"; break;
@@ -954,8 +1101,24 @@ static bool sym_blocks(capi_key *k, bool enc, BYTE *d, DWORD n)
     unsigned char last[16];
     if (!enc) memcpy(last, d + n - bl, bl);
     int l = 0, l2 = 0;
-    bool ok = ctx && EVP_CipherInit_ex(ctx, c, NULL, k->key.data(), k->mode == 2 ? NULL : k->iv_cur, enc) && EVP_CIPHER_CTX_set_padding(ctx, 0) &&
-              EVP_CipherUpdate(ctx, d, &l, d, (int)n) && EVP_CipherFinal_ex(ctx, d + l, &l2) && (DWORD)(l + l2) == n;
+    bool ok = ctx != nullptr;
+    if (ok && k->algid == CALG_RC2_) {
+        std::vector<unsigned char> kk(k->key);
+        kk.insert(kk.end(), k->salt.begin(), k->salt.end());
+        if (kk.size() > 128) kk.resize(128);
+        unsigned bits = k->eff_bits ? k->eff_bits : (unsigned)k->key.size() * 8u;
+        if (bits > 1024) bits = 1024;
+        OSSL_PARAM prm[2] = { OSSL_PARAM_construct_uint(OSSL_CIPHER_PARAM_RC2_KEYBITS, &bits), OSSL_PARAM_construct_end() };
+        ok = EVP_CipherInit_ex(ctx, c, NULL, NULL, NULL, enc) > 0 &&
+             EVP_CIPHER_CTX_set_key_length(ctx, (int)kk.size()) > 0 &&
+             EVP_CIPHER_CTX_set_params(ctx, prm) > 0 &&
+             EVP_CipherInit_ex(ctx, NULL, NULL, kk.data(), k->mode == 2 ? NULL : k->iv_cur, enc) > 0;
+        OPENSSL_cleanse(kk.data(), kk.size());
+    } else if (ok) {
+        ok = EVP_CipherInit_ex(ctx, c, NULL, k->key.data(), k->mode == 2 ? NULL : k->iv_cur, enc) > 0;
+    }
+    ok = ok && EVP_CIPHER_CTX_set_padding(ctx, 0) > 0 &&
+         EVP_CipherUpdate(ctx, d, &l, d, (int)n) > 0 && EVP_CipherFinal_ex(ctx, d + l, &l2) > 0 && (DWORD)(l + l2) == n;
     EVP_CIPHER_CTX_free(ctx); EVP_CIPHER_free(c);
     if (ok && k->mode != 2) memcpy(k->iv_cur, enc ? d + n - bl : last, bl);
     return ok;
@@ -971,13 +1134,9 @@ static WINAPI BOOL sym_CryptImportKey(ULONG_PTR prov, const BYTE *data, DWORD le
     DWORD algid, kl; memcpy(&algid, data + 4, 4); memcpy(&kl, data + 8, 4);
     if (12 + (uint64_t)kl > len) return fail(NTE_BAD_KEY);
     if (algid == CALG_AES_) algid = kl == 16 ? CALG_AES_128_ : kl == 24 ? CALG_AES_192_ : kl == 32 ? CALG_AES_256_ : 0;
-    if (algid == 0x6602u /* CALG_RC2 */ && !(flags & 0x100u /* CRYPT_IPSEC_HMAC_KEY */)) {
-        unsigned max_kl = pv->base ? 7u : 16u;
-        if (kl < 5 || kl > max_kl) return fail(NTE_BAD_DATA_);
-    }
     if (sym_alg(algid) && !(flags & 0x100u /* CRYPT_IPSEC_HMAC_KEY */)) {   /* a cipher key: its length must suit the algorithm */
         unsigned want = sym_keylen(algid, 0, pv->base);
-        if (algid == CALG_RC4_) {
+        if (algid == CALG_RC4_ || algid == CALG_RC2_) {
             unsigned max_kl = pv->base ? 7u : 16u;
             if (kl < 5 || kl > max_kl) return fail(NTE_BAD_DATA_);
         } else if (kl != want) {
@@ -1048,8 +1207,9 @@ static WINAPI BOOL sym_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD 
     (void)f;
     auto k = as_ckey(kk);
     if (!k) return fail(ERROR_INVALID_PARAMETER);
-    if (!sym_alg(k->algid) || (sym_block(k->algid) ? k->key.size() != sym_keylen(k->algid, 0, false) : k->key.empty()))
+    if (!sym_alg(k->algid) || ((sym_block(k->algid) && k->algid != CALG_RC2_) ? k->key.size() != sym_keylen(k->algid, 0, false) : k->key.empty()))
         return fail(NTE_BAD_KEY);
+    if (k->algid == CALG_RC2_ && k->key.size() > 16u) return fail(NTE_BAD_KEY);   /* >128-bit RC2 SIMPLEBLOB keys can decrypt/MAC, not encrypt */
     if (!l) return fail(ERROR_INVALID_PARAMETER);
     auto h = hh ? as_chash(hh) : capi_ref<capi_hash>();
     if (hh && !h) return fail(ERROR_INVALID_PARAMETER);
@@ -1061,7 +1221,7 @@ static WINAPI BOOL sym_CryptEncrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD 
     if (!d) { *l = need; return TRUE; }
     if (need > bl) { *l = need; return fail(ERROR_MORE_DATA); }
     if (need && !tt_mem_writable(d, need)) return fail(ERROR_INVALID_PARAMETER);
-    if (h && (!capi_start(h.get()) || !h->h.update(d, n))) return fail(NTE_BAD_HASH);
+    if (h && (!capi_start(h.get()) || !capi_hash_update(h.get(), d, n))) return fail(NTE_BAD_HASH);
     if (!b) rc4_run(k.get(), d, n);
     else {
         if (fin) memset(d + n, (int)(need - n), need - n);   /* PKCS#5 */
@@ -1076,7 +1236,7 @@ static WINAPI BOOL sym_CryptDecrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD 
     (void)f;
     auto k = as_ckey(kk);
     if (!k) return fail(ERROR_INVALID_PARAMETER);
-    if (!sym_alg(k->algid) || (sym_block(k->algid) ? k->key.size() != sym_keylen(k->algid, 0, false) : k->key.empty()))
+    if (!sym_alg(k->algid) || ((sym_block(k->algid) && k->algid != CALG_RC2_) ? k->key.size() != sym_keylen(k->algid, 0, false) : k->key.empty()))
         return fail(NTE_BAD_KEY);
     if (!l || (!d && *l)) return fail(ERROR_INVALID_PARAMETER);
     auto h = hh ? as_chash(hh) : capi_ref<capi_hash>();
@@ -1101,7 +1261,7 @@ static WINAPI BOOL sym_CryptDecrypt(ULONG_PTR kk, ULONG_PTR hh, BOOL fin, DWORD 
             n -= pad;
         }
     }
-    if (h && (!capi_start(h.get()) || !h->h.update(d, n))) return fail(NTE_BAD_HASH);
+    if (h && (!capi_start(h.get()) || !capi_hash_update(h.get(), d, n))) return fail(NTE_BAD_HASH);
     *l = n;
     if (fin) sym_reset(k.get());
     return TRUE;
@@ -1152,6 +1312,7 @@ static WINAPI BOOL sym_CryptGetKeyParam(ULONG_PTR kk, DWORD param, BYTE *d, DWOR
     case 6: v = 0x3F | ((k->flags & CRYPT_EXPORTABLE_) ? 4 : 0); break;              /* KP_PERMISSIONS */
     case 1: { unsigned b = sym_block(k->algid); if (!b) return fail(NTE_BAD_TYPE); return put_param(k->iv, b, d, l); }   /* KP_IV */
     case 2: return put_param(k->salt.data(), (DWORD)k->salt.size(), d, l);            /* KP_SALT */
+    case 19: if (k->algid != CALG_RC2_) return fail(NTE_BAD_TYPE); v = k->eff_bits ? k->eff_bits : (DWORD)k->key.size() * 8u; break; /* KP_EFFECTIVE_KEYLEN */
     default: return fail(NTE_BAD_TYPE);
     }
     return put_param(&v, 4, d, l);
@@ -1186,9 +1347,17 @@ static WINAPI BOOL tt_CryptSetKeyParam(ULONG_PTR kk, DWORD param, const BYTE *d,
         CRYPT_DATA_BLOB_ blob = {}; memcpy(&blob, d, sizeof(blob));
         if (blob.cbData > 24u) return fail(NTE_BAD_DATA_);
         if (blob.cbData && (!blob.pbData || !tt_mem_readable(blob.pbData, blob.cbData))) return fail(ERROR_INVALID_PARAMETER);
-        k->salt.assign(blob.pbData, blob.pbData + blob.cbData);
+        if (blob.cbData) k->salt.assign(blob.pbData, blob.pbData + blob.cbData);
+        else k->salt.clear();
         sym_reset(k.get());
         return TRUE;
+    }
+    case 19: {   /* KP_EFFECTIVE_KEYLEN */
+        if (k->algid != CALG_RC2_) return fail(NTE_BAD_TYPE);
+        if (!tt_mem_readable(d, 4)) return fail(ERROR_INVALID_PARAMETER);
+        DWORD eb = 0; memcpy(&eb, d, 4);
+        if (eb < 1u || eb > 1024u) return fail(NTE_BAD_DATA_);
+        k->eff_bits = eb; sym_reset(k.get()); return TRUE;
     }
     default: return fail(NTE_BAD_TYPE);
     }
