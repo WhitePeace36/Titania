@@ -6188,9 +6188,11 @@ class ScriptDispatchObj final : public IDispatchEx_ {
         bool enumerable = true;
         std::vector<std::u16string> params;
         bool deleted = false;
+        uint64_t gen = 0; /* write_seq_ at the last store: tells a host call's write-back if script stored meanwhile */
     };
 
     LONG refs_ = 1;
+    uint64_t write_seq_ = 0;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::shared_ptr<ScriptRuntimeState> state_;
     std::vector<Prop> props_;
@@ -6576,6 +6578,7 @@ public:
             Prop &pr = props_[(size_t)idx];
             old.swap(pr.val);
             pr.val = std::move(vb);
+            pr.gen = ++write_seq_;
             if (declared) pr.is_declared = true;
             if (is_func) { pr.is_func = true; pr.is_sub = is_sub; pr.params = std::move(params); }
         } else {
@@ -6583,6 +6586,7 @@ public:
             pr.id = next_id_++;
             pr.name = nm;
             pr.val = std::move(vb);
+            pr.gen = ++write_seq_;
             pr.is_declared = declared;
             pr.is_func = is_func;
             pr.is_sub = is_sub;
@@ -6602,6 +6606,16 @@ public:
         bool ok = idx >= 0 && !props_[(size_t)idx].is_func && props_[(size_t)idx].enumerable;
         pthread_mutex_unlock(&mu_);
         return ok;
+    }
+
+    /* write generation of variable `nm` (0: none) */
+    uint64_t var_gen(const std::u16string &nm)
+    {
+        pthread_mutex_lock(&mu_);
+        int idx = find_prop_locked(nm, is_vbs());
+        uint64_t g = idx >= 0 ? props_[(size_t)idx].gen : 0;
+        pthread_mutex_unlock(&mu_);
+        return g;
     }
 
     bool get_member(const std::u16string &nm, VARIANT *out, bool ci_override = false, int depth = 0)
@@ -6969,6 +6983,7 @@ public:
             if (idx >= 0) {
                 old.swap(props_[(size_t)idx].val);
                 props_[(size_t)idx].val = std::move(vb);
+                props_[(size_t)idx].gen = ++write_seq_;
                 found = true;
             }
             pthread_mutex_unlock(&mu_);
@@ -7203,7 +7218,7 @@ static inline bool script_is_ident_char(char16_t c)
  * VT_BYREF|VT_VARIANT pointing at the value, and what it stores there goes back into the variable (Windows;
  * bug: values were passed, so hosts saw e.g. VT_I2 where Windows gives VT_BYREF|VT_VARIANT -> VT_I2). */
 struct VbsHostRefs {
-    struct Ref { size_t arg; std::u16string name; ComBox<ScriptDispatchObj> owner; VARIANT before; };
+    struct Ref { size_t arg; std::u16string name; ComBox<ScriptDispatchObj> owner; VARIANT before; uint64_t gen; };
     std::vector<Ref> refs;
     /* `expr` is argument `index`: remember it when it names a variable of `scope` or of the global scope */
     void note(ScriptDispatchObj *scope, const std::shared_ptr<ScriptRuntimeState> &st, const std::u16string &expr, size_t index)
@@ -7220,7 +7235,7 @@ struct VbsHostRefs {
             pthread_mutex_unlock(&st->mu);
             if (gs && gs->ptr->has_var(expr)) owner = gs;
         }
-        if (owner) refs.push_back({ index, expr, owner, {} });
+        if (owner) refs.push_back({ index, expr, owner, {}, 0 });
     }
     /* the arguments as the host sees them; `args` must outlive the call */
     std::vector<VARIANT> pass(std::vector<VARIANT> &args)
@@ -7228,15 +7243,18 @@ struct VbsHostRefs {
         std::vector<VARIANT> out(args);
         for (Ref &r : refs) {
             memcpy(&r.before, &args[r.arg], sizeof(VARIANT));
+            r.gen = r.owner->ptr->var_gen(r.name);
             out[r.arg].vt = VT_BYREF | VT_VARIANT; out[r.arg].pvarVal = &args[r.arg];
         }
         return out;
     }
-    /* only what the host changed: the variable may have been set meanwhile by script the host called back into */
+    /* the host's value always, unless script the host called back into stored to the variable meanwhile: then only
+     * if the host changed its copy. Bytes alone miss a host that frees a BSTR and gets a new one at the same address. */
     void write_back(const std::vector<VARIANT> &args) const
     {
         for (const Ref &r : refs)
-            if (memcmp(&args[r.arg], &r.before, sizeof(VARIANT))) r.owner->ptr->set_member(r.name, args[r.arg], false);
+            if (r.owner->ptr->var_gen(r.name) == r.gen || memcmp(&args[r.arg], &r.before, sizeof(VARIANT)))
+                r.owner->ptr->set_member(r.name, args[r.arg], false);
     }
 };
 

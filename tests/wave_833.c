@@ -52,6 +52,7 @@ static HRESULT WINAPI host_GetIDsOfNames(IDispatch *d, REFIID r, LPOLESTR *n, UI
     (void)d; (void)r; (void)c; (void)l;
     if (!_wcsicmp(n[0], L"rec")) { *id = 1; return S_OK; }
     if (!_wcsicmp(n[0], L"cb")) { *id = 2; return S_OK; }
+    if (!_wcsicmp(n[0], L"swap")) { *id = 3; return S_OK; }
     *id = DISPID_UNKNOWN;
     return DISP_E_UNKNOWNNAME;
 }
@@ -65,6 +66,13 @@ static HRESULT WINAPI host_Invoke(IDispatch *d, DISPID id, REFIID r, LCID l, WOR
         DISPPARAMS none = { NULL, NULL, 0, 0 };
         CHECK(host_script && IDispatch_GetIDsOfNames(host_script, &IID_NULL, &nm, 1, 0, &sid) == S_OK);
         if (host_script) CHECK_HR(IDispatch_Invoke(host_script, sid, &IID_NULL, 0, DISPATCH_METHOD, &none, NULL, NULL, NULL), S_OK);
+        if (res) VariantInit(res);
+        return S_OK;
+    }
+    if (id == 3) {   /* swap(s): frees the string and allocates another of the same length (often at the same address) */
+        VARIANT *v = p->cArgs && V_VT(&p->rgvarg[0]) == (VT_BYREF | VT_VARIANT) ? V_VARIANTREF(&p->rgvarg[0]) : NULL;
+        CHECK(v && V_VT(v) == VT_BSTR);
+        if (v && V_VT(v) == VT_BSTR) { SysFreeString(V_BSTR(v)); V_BSTR(v) = SysAllocString(L"new"); }
         if (res) VariantInit(res);
         return S_OK;
     }
@@ -216,6 +224,9 @@ static void test_vbscript(void)
     CHECK(IActiveScript_GetScriptDispatch(sc, NULL, &host_script) == S_OK && host_script);
     CHECK_HR(vbs_run(L"Sub SetX\nx = 42\nEnd Sub\nx = 5\nCall cb(x)\n"), S_OK);
     check_i(L"x", VT_I2, 42, __LINE__);
+    /* a new string of the same length goes back too (bug: same bytes in the VARIANT, the old value was kept) */
+    CHECK_HR(vbs_run(L"x = \"old\"\nCall swap(x)\n"), S_OK);
+    check_s(L"x", L"new", __LINE__);
     if (host_script) IDispatch_Release(host_script);
     host_script = NULL;
 
@@ -529,7 +540,8 @@ static HRESULT WINAPI ip_process(void *p, ULONG size, BYTE *data, LONGLONG start
         DWORD play = ~0u, write = ~0u, st = 0;
         if (IDirectSoundBuffer8_GetCurrentPosition(b, &play, &write) == DS_OK && play != ~0u
             && IDirectSoundBuffer8_GetStatus(b, &st) == DS_OK && (st & DSBSTATUS_PLAYING)
-            && IDirectSoundBuffer8_SetVolume(b, -100) == DS_OK)
+            && IDirectSoundBuffer8_SetVolume(b, -100) == DS_OK
+            && IDirectSoundBuffer8_SetFX(b, 0, NULL, NULL) == DSERR_INVALIDCALL)   /* playing */
             SetEvent(dmo_reentered);
     }
     return S_FALSE;
