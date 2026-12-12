@@ -19,10 +19,16 @@
 #   - d7vk 2.4 (Zlib, a DXVK spin-off: Direct3D 3/5/6/7 on Vulkan), the release build (sha256-checked) and its
 #     LICENSE at the release commit: ddraw.dll for 32-bit programs (the release has no 64-bit build), wrapping
 #     Titania's builtin DirectDraw (src/ddraw.cpp), which stays the fallback.
+#   - lsteamclient (Proton's Steam client bridge, its LICENSE: the Steamworks SDK licence; Wine's winecrt0 in it: LGPL-2.1+) from
+#     Proton's lsteamclient/ at a pinned Proton release tag, with the Wine headers and winecrt0 of the Wine commit
+#     that Proton commit pins (its wine submodule): the PE half lsteamclient.dll (mingw, UCRT) and the Linux half
+#     lsteamclient.so (static libstdc++/libgcc), for 64- and 32-bit programs. Used when no installed Proton has
+#     one (src/proton.cpp); the Linux half loads the running Steam client's steamclient.so.
 # Output: deps/dxvk/{x64,x32}, deps/vkd3d-proton/{x64,x86}, deps/ffmpeg/{i386,include},
-# deps/dxvk-nvapi/{x64,x32,layer,LICENSE}, deps/d7vk/{x32,LICENSE} and deps/VERSIONS (repository root).
-# DEPS_ONLY="d7vk ..." makes only those (dxvk vkd3d ffmpeg nvapi d7vk), e.g. for a test. Downloads and git clones
-# are kept in deps/.work: a rebuild needs no network.
+# deps/dxvk-nvapi/{x64,x32,layer,LICENSE}, deps/d7vk/{x32,LICENSE},
+# deps/lsteamclient/{{x86_64,i386}-{windows,unix},LICENSE} and deps/VERSIONS (repository root).
+# DEPS_ONLY="d7vk ..." makes only those (dxvk vkd3d ffmpeg nvapi d7vk lsteamclient), e.g. for a test. Downloads
+# and git clones are kept in deps/.work: a rebuild needs no network.
 # The same pins are in packaging/arch/PKGBUILD and .SRCINFO: change them together.
 # Needs git, curl, meson (>= 1.0), ninja, glslang, mingw-w64 (x86_64 and i686), gcc multilib (-m32),
 # a host C++20 compiler, python3, zstd.
@@ -49,6 +55,11 @@ D7VK_SHA256=41a1c803b651390e348b057be084defd01489f343f3ee534281e578b5e80363e
 D7VK_COMMIT=321d63a7470582eb3b709c5f007c3ecd12e5d4ef   # tag v2.4
 D7VK_LICENSE_URL=https://raw.githubusercontent.com/WinterSnowfall/d7vk/$D7VK_COMMIT/LICENSE
 D7VK_LICENSE_SHA256=a5cb1a6ded7d2d7e92d550ba28edd21be2d1d4044662b399887351023e30ce64
+LSTEAMCLIENT_VERSION=11.0-3
+LSTEAMCLIENT_COMMIT=e78e12322b45bb31e95420a98d41e9aa13c2c07f   # Proton tag proton-11.0-3; the Wine commit is the one it pins
+LSTEAMCLIENT_SHA256=c5a0faa70c885e7c526afd75ff607c6298afb85c563551312d1fd47268570cf6   # git archive --format tar of the commit's lsteamclient/
+LSTEAMCLIENT_URL=https://github.com/ValveSoftware/Proton.git
+LSTEAMCLIENT_WINE_URL=https://github.com/ValveSoftware/wine.git
 
 top=$(cd "$(dirname "$0")/.." && pwd)
 out=${1:-$top/deps}
@@ -158,6 +169,64 @@ if want d7vk && { [ ! -f "$out/d7vk/x32/ddraw.dll" ] || [ "$(cat "$out/d7vk/.sha
     rm -rf "$work/d7vk"
 fi
 
+# ---- lsteamclient ----
+# sparse partial clone of <url> at <commit> with only <paths> checked out (the Proton and Wine trees are large)
+sparse() {
+    [ -d "$1/.git" ] || { git init --quiet "$1" && git -C "$1" remote add origin "$2"; }
+    d=$1 c=$3; shift 3
+    git -C "$d" sparse-checkout set --no-cone "$@"
+    git -C "$d" cat-file -e "$c^{commit}" 2>/dev/null || git -C "$d" fetch --quiet --depth 1 --filter=blob:none origin "$c"
+    git -C "$d" checkout --quiet --force "$c"
+}
+# compiles the sources named on stdin into <objdir>, $(nproc) at a time: lsc_cc <objdir> <compiler> <flags...>
+lsc_cc() { O=$1; shift; O=$O xargs -P "$(nproc)" -I{} sh -c 'f=$0; "$@" -c -o "$O/${f##*/}.o" "$f"' {} "$@"; }
+if want lsteamclient && { [ ! -f "$out/lsteamclient/x86_64-windows/lsteamclient.dll" ] || [ "$(cat "$out/lsteamclient/.commit" 2>/dev/null)" != "$LSTEAMCLIENT_COMMIT" ]; }; then
+    psrc=$work/proton wsrc=$work/wine-proton
+    sparse "$psrc" "$LSTEAMCLIENT_URL" "$LSTEAMCLIENT_COMMIT" /lsteamclient/
+    sum=$(git -c core.abbrev=no -C "$psrc" archive --format tar "$LSTEAMCLIENT_COMMIT" lsteamclient | sha256sum | cut -d' ' -f1)
+    [ "$sum" = "$LSTEAMCLIENT_SHA256" ] || { echo "deps.sh: lsteamclient checksum mismatch ($sum)" >&2; exit 1; }
+    wcommit=$(git -C "$psrc" ls-tree "$LSTEAMCLIENT_COMMIT" wine | awk '$2 == "commit" { print $3 }')
+    [ -n "$wcommit" ] || { echo "deps.sh: Proton $LSTEAMCLIENT_COMMIT pins no wine submodule" >&2; exit 1; }
+    sparse "$wsrc" "$LSTEAMCLIENT_WINE_URL" "$wcommit" /include/ /dlls/winecrt0/
+    # paths relative to $work from here: the file lists and flags below are split at spaces
+    cd "$work"
+    ls=proton/lsteamclient wsrc=wine-proton
+    # Wine's build: SOURCES of Makefile.in, the "#pragma makedep unix" ones are the Linux half
+    srcs=$(sed -n '/^SOURCES/,/^$/p' "$ls/Makefile.in" | tr -d '\\' | tr ' \t' '\n\n' | grep -E '\.(c|cpp)$')
+    pe= ux=
+    for f in $srcs; do if grep -q '^#pragma makedep unix' "$ls/$f"; then ux="$ux $ls/$f"; else pe="$pe $ls/$f"; fi; done
+    defs="-D__WINESRC__ -DSTEAM_API_EXPORTS -Dprivate=public -Dprotected=public -I$ls -I$wsrc/include"
+    new=lsteamclient-new
+    rm -rf lsteamclient-obj "$new"
+    mkdir -p "$new"
+    for t in "x86_64 x86_64-w64-mingw32 -m64" "i386 i686-w64-mingw32 -m32"; do
+        set -- $t
+        a=$1 mingw=$2 m=$3 b=lsteamclient-obj/$1
+        mkdir -p "$b/pe" "$b/unix" "$new/$a-windows" "$new/$a-unix"
+        # PE half: the spec's exports (stubs raise EXCEPTION_WINE_STUB, as winebuild's) and winecrt0's unix-call,
+        # debug-channel and stub helpers
+        awk 'BEGIN { print "LIBRARY lsteamclient.dll"; print "EXPORTS" }
+             /^[0-9@]/ { n = 3; p = ""; while ($n ~ /^-/) { if ($n == "-private") p = " PRIVATE"; n++ }
+                         s = $n; sub(/\(.*/, "", s); print "    " s ($1 == "@" ? "" : " @" $1) p }' "$ls/lsteamclient.spec" >"$b/lsteamclient.def"
+        awk 'BEGIN { print "void __cdecl __wine_spec_unimplemented_stub(const char *, const char *);" }
+             /^[0-9@]/ && $2 == "stub" { n = 3; while ($n ~ /^-/) n++
+                         print "void " $n "(void) { __wine_spec_unimplemented_stub(\"lsteamclient.dll\", \"" $n "\"); }" }' "$ls/lsteamclient.spec" >"$b/stubs.c"
+        printf '%s\n' $pe $b/stubs.c $wsrc/dlls/winecrt0/unix_lib.c $wsrc/dlls/winecrt0/debug.c $wsrc/dlls/winecrt0/stub.c |
+            lsc_cc "$b/pe" "$mingw-gcc" -O2 -D__WINE_PE_BUILD -D_UCRT $defs -I"$wsrc/include/msvcrt"
+        "$mingw-gcc" -shared -s -static-libgcc -mcrtdll=ucrt -o "$new/$a-windows/lsteamclient.dll" "$b/lsteamclient.def" "$b"/pe/*.o -lntdll -luser32 -lws2_32
+        # Linux half: libstdc++ and libgcc linked in (no 32-bit libstdc++ on the host needed); Titania's ntdll.so has
+        # the Wine unix symbols it uses (src/unixlib.dynlist)
+        printf '%s\n' $ux | lsc_cc "$b/unix" g++ "$m" -O2 -fPIC -DWINE_UNIX_LIB $defs
+        g++ "$m" -shared -s -static-libstdc++ -static-libgcc -o "$new/$a-unix/lsteamclient.so" "$b"/unix/*.o
+    done
+    cp "$ls/LICENSE" "$new/LICENSE"
+    echo "$LSTEAMCLIENT_COMMIT" >"$new/.commit"
+    # the working copy stays until the new one is complete
+    rm -rf "$out/lsteamclient"
+    mv "$new" "$out/lsteamclient"
+    rm -rf lsteamclient-obj
+fi
+
 # only what $out has (DEPS_ONLY builds a part; what an earlier run made stays)
 {
     [ -d "$out/dxvk" ] && printf 'DXVK %s (%s)\n' "$DXVK_VERSION" "$DXVK_COMMIT"
@@ -165,6 +234,7 @@ fi
     [ -d "$out/ffmpeg" ] && printf 'FFmpeg %s i386 (sha256 %s) with x264 %s, GPL-2.0-or-later\n' "$FFMPEG_VERSION" "$FFMPEG_SHA256" "$X264_COMMIT"
     [ -d "$out/dxvk-nvapi" ] && printf 'dxvk-nvapi %s (%s, MIT)\n' "$DXVK_NVAPI_VERSION" "$DXVK_NVAPI_COMMIT"
     [ -d "$out/d7vk" ] && printf 'd7vk %s (sha256 %s, Zlib)\n' "$D7VK_VERSION" "$D7VK_SHA256"
+    [ -d "$out/lsteamclient" ] && printf 'lsteamclient from Proton %s (%s, Steamworks SDK licence, winecrt0 LGPL-2.1-or-later)\n' "$LSTEAMCLIENT_VERSION" "$LSTEAMCLIENT_COMMIT"
     :
 } >"$out/VERSIONS"
 echo "deps: $(cat "$out/VERSIONS" | tr '\n' ';') in $out"

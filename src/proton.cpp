@@ -19,6 +19,8 @@
  * SetDllDirectory/AddDllDirectory, TITANIA_DLL_PATH, Titania's own, Proton's. Without a d7vk (64-bit
  * programs, TITANIA_BUNDLED=0 without Proton, PROTON_NO_D7VK=1, no Vulkan device: d7vk's DirectDrawCreate fails without
  * one, also for 2D games) ddraw.dll is the builtin.
+ * Titania's own lsteamclient (packaging/deps.sh, <libdir>/titania/lsteamclient/<arch>-{windows,unix}) is the Steam
+ * client bridge (loader.cpp steam_redirect) when no installed Proton has one: Proton's comes first (tt_proton_wine_dirs).
  * TITANIA_BUNDLED=0 skips Titania's own copies (the test runner sets it).
  *
  * NVIDIA (as Proton does): nvapi.dll/nvapi64.dll/nvofapi64.dll exist only on an NVIDIA GPU (PCI
@@ -64,6 +66,7 @@
 static std::string proton_root;
 static bool proton_inited;
 static std::string bundled_dxvk, bundled_vkd3d, bundled_nvapi, bundled_d7vk;   /* Titania's own DXVK / VKD3D-Proton / dxvk-nvapi / d7vk for this architecture */
+static std::string bundled_ls;            /* Titania's own lsteamclient (<arch>-windows; <arch>-unix beside it) */
 static std::string bundled_nvapi_layer;   /* dxvk-nvapi's Vulkan Reflex layer (host library + manifest) */
 bool tt_proton_heap_zero, tt_proton_force_laa;
 
@@ -200,10 +203,12 @@ static void bundled_init(void)
             std::string nv = dir + base + "/dxvk-nvapi/" + (TT_64 ? "x64" : "x32");
             std::string ly = dir + base + "/dxvk-nvapi/layer";
             std::string d7 = dir + base + "/d7vk/" + (TT_64 ? "x64" : "x32");   /* d7vk 2.4 has no 64-bit build */
+            std::string ls = dir + base + "/lsteamclient/" + (TT_64 ? "x86_64-windows" : "i386-windows");
             if (bundled_dxvk.empty() && is_dir(d)) bundled_dxvk = d;
             if (bundled_vkd3d.empty() && is_dir(v)) bundled_vkd3d = v;
             if (bundled_nvapi.empty() && is_dir(nv)) bundled_nvapi = nv;
             if (bundled_d7vk.empty() && is_dir(d7)) bundled_d7vk = d7;
+            if (bundled_ls.empty() && is_dir(ls)) bundled_ls = ls;
             char real[4096];   /* canonical: it goes into VK_ADD_IMPLICIT_LAYER_PATH and is looked for there again */
             if (bundled_nvapi_layer.empty() && is_dir(ly) && realpath(ly.c_str(), real)) bundled_nvapi_layer = real;
         }
@@ -211,6 +216,7 @@ static void bundled_init(void)
         if (!bundled_vkd3d.empty()) TT_TRACE("bundled VKD3D-Proton: %s\n", bundled_vkd3d.c_str());
         if (!bundled_nvapi.empty()) TT_TRACE("bundled dxvk-nvapi: %s\n", bundled_nvapi.c_str());
         if (!bundled_d7vk.empty()) TT_TRACE("bundled d7vk: %s\n", bundled_d7vk.c_str());
+        if (!bundled_ls.empty()) TT_TRACE("bundled lsteamclient: %s\n", bundled_ls.c_str());
     }
 }
 static void proton_init(void)
@@ -359,17 +365,19 @@ int tt_proton_search(const char *fname, char *out, size_t n)
     if (TT_64 && !strcasecmp(fname, "amdxcffx64.dll")) return pick(exists_ci(proton_root + "/../contrib", fname, out, n));
     return 0;
 }
-/* loader.cpp: directories with Proton's Wine PE DLLs for the vetted fallback list */
+/* loader.cpp: directories with Proton's Wine PE DLLs for the vetted fallback list, then Titania's own lsteamclient
+ * (an installed Proton's, which Steam keeps updated, wins); unixlib.cpp finds the Linux halves at <arch>-unix */
 std::vector<std::string> tt_proton_wine_dirs(void)
 {
     proton_init();
     std::vector<std::string> r;
-    if (proton_root.empty()) return r;
     const char *arch = TT_64 ? "x86_64-windows" : "i386-windows";
-    for (const char *lib : { "/lib/wine/", "/lib64/wine/", "/lib/vkd3d/", "/lib64/vkd3d/" }) {
-        std::string d = proton_root + lib + arch;
-        if (is_dir(d)) r.push_back(d);
-    }
+    if (!proton_root.empty())
+        for (const char *lib : { "/lib/wine/", "/lib64/wine/", "/lib/vkd3d/", "/lib64/vkd3d/" }) {
+            std::string d = proton_root + lib + arch;
+            if (is_dir(d)) r.push_back(d);
+        }
+    if (!bundled_ls.empty()) r.push_back(bundled_ls);
     return r;
 }
 /* gdi_text.cpp: Proton's Windows-named replacement fonts for C:\windows\Fonts */

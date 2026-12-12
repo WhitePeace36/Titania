@@ -17,7 +17,8 @@
  * steam.exe that it can ask, and nothing else (proclist.h TT_SCOPE_HOST). When Steam is not running, "pid" is 0,
  * which is what Windows Steam leaves there when it exits. The files are symlinks to Steam's copies, so
  * a Steam update is picked up. Loading such a steamclient(64).dll is redirected to Proton's
- * lsteamclient (loader.cpp steam_redirect), whose Linux half loads ~/.steam/sdk64/steamclient.so.
+ * lsteamclient (loader.cpp steam_redirect; Titania's own build when no Proton has one, src/proton.cpp), whose Linux
+ * half loads ~/.steam/sdk64/steamclient.so.
  *
  * When: at process start, before any DLL of the program runs (Steam's DRM wrapper reads the key from
  * the program's entry point), only for a Steam game or compat-tool helper (SteamAppId, SteamGameId,

@@ -3433,8 +3433,8 @@ std::vector<std::string> tt_dll_dirs_copy(void)
 
 /* Fallback for system DLLs Titania does not provide: Wine's PE builds of DLLs that work without
  * Wine's Unix side (pure Windows code on top of APIs Titania implements). Directories: the
- * colon-separated TITANIA_WINE_DLLS, else a system Wine (/usr/lib/wine/<arch>-windows, lib64,
- * /opt/wine*). Only the listed DLLs are taken from there. */
+ * colon-separated TITANIA_WINE_DLLS, else an installed Proton's and Titania's own lsteamclient (tt_proton_wine_dirs),
+ * else a system Wine (/usr/lib/wine/<arch>-windows, lib64, /opt/wine*). Only the listed DLLs are taken from there. */
 int tt_proton_search(const char *fname, char *out, size_t n);
 std::vector<std::string> tt_proton_wine_dirs(void);
 static bool wine_dll_allowed(const char *fname)
@@ -3475,8 +3475,8 @@ static bool search_wine_dll(const char *fname, char *out, size_t outsz)
         free(copy);
         return false;
     }
-    for (const std::string &d : tt_proton_wine_dirs())   /* an installed Proton's Wine */
-        if (file_exists_ci(d.c_str(), fname, out, outsz)) { TT_TRACE("using Proton's %s\n", out); return true; }
+    for (const std::string &d : tt_proton_wine_dirs())   /* an installed Proton's Wine, then Titania's own lsteamclient */
+        if (file_exists_ci(d.c_str(), fname, out, outsz)) { TT_TRACE("using Proton's or Titania's %s\n", out); return true; }
     const char *roots[] = { "/usr/lib/wine", "/usr/lib64/wine", "/usr/local/lib/wine", "/opt/wine-staging/lib/wine",
                             "/opt/wine-stable/lib/wine", "/opt/wine-devel/lib/wine", NULL };
     for (int i = 0; roots[i]; i++) {

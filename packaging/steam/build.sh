@@ -81,7 +81,7 @@ do_build() {
         echo "steam-tool: $b32/titania not built (make all32): 32-bit games will not run" >&2
     fi
     if [ -d "$d/dxvk/x64" ] && [ -d "$d/vkd3d-proton/x64" ]; then
-        for c in dxvk vkd3d-proton dxvk-nvapi d7vk; do
+        for c in dxvk vkd3d-proton dxvk-nvapi d7vk lsteamclient; do
             [ -d "$d/$c" ] || { echo "steam-tool: $d/$c missing (make deps)" >&2; continue; }
             command cp -rf -- "$d/$c" "$tmp/titania/$c"
             find "$tmp/titania/$c" -name '.*' -exec rm -rf {} + 2>/dev/null || true

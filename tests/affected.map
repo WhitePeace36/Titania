@@ -92,9 +92,9 @@ tests/affected.map      NONE
 tests/ci_annotate.py    NONE
 tests/ci_skip.list      NONE
 tests/par_run.py        ^parallel test runner
-packaging/*             ^(install|steam tool|lutris tool|shortcuts|nvapi|d7vk)
+packaging/*             ^(install|steam tool|lutris tool|shortcuts|nvapi|d7vk|lsteamclient_bundled)
 # Proton/bundled components (DXVK, VKD3D-Proton, dxvk-nvapi): the loader and environment tests
-src/proton.cpp          ^(install|steam tool|nvapi|d7vk|proton|anticheat)|DXVK|PROTON_NO_D3D11
+src/proton.cpp          ^(install|steam tool|nvapi|d7vk|proton|anticheat|steamclient|lsteamclient_bundled)|DXVK|PROTON_NO_D3D11
 
 # no exports a test calls: who uses them (WL = everything that runs on a compositor or presents)
 src/wayland*.cpp        Wayland|Weston|KWin|on screen|remote swapchain|vkclear|d3d1[12]clear|d3dbench|DXVK|PROTON_NO_D3D11|^pace|^dwm|^dpi|^wlhints|^gdiwl|^opengl|^clipboard|^ime|^oledrag|^keyboard|^xwindow|^nonclient|^repaint|^tray_activation_517

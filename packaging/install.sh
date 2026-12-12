@@ -19,6 +19,7 @@
 #                                           used when the system has no 32-bit FFmpeg
 #   $LIBDIR/titania/dxvk-nvapi/{x64,x32,layer}  Titania's own dxvk-nvapi (NVIDIA GPUs) and its licence
 #   $LIBDIR/titania/d7vk/x32                Titania's own d7vk (Direct3D 3-7 for 32-bit programs) and its licence
+#   $LIBDIR/titania/lsteamclient/<arch>-{windows,unix}  Titania's own lsteamclient (Steam client bridge) and its licence
 #   $DATADIR/applications/titania.desktop   MIME handler (hidden from menus): double-click on .exe,
 #                                           .msi, .lnk, .bat runs `titania --open FILE`
 #   $LIBDIR/titania/install-manifest        every installed path (one per line, without DESTDIR);
@@ -141,6 +142,12 @@ do_install() {
         tree "$DEPS/d7vk" "$TTLIB/d7vk"
     else
         echo "install.sh: $DEPS/d7vk missing (make deps): Direct3D 3-7 needs an installed Proton's d7vk" >&2
+    fi
+    # lsteamclient (with its licence), found by the runtime at ../lsteamclient after an installed Proton's
+    if [ -f "$DEPS/lsteamclient/LICENSE" ]; then
+        tree "$DEPS/lsteamclient" "$TTLIB/lsteamclient"
+    else
+        echo "install.sh: $DEPS/lsteamclient missing (make deps): Steam games need an installed Proton's lsteamclient" >&2
     fi
     # Titania's 32-bit FFmpeg (packaging/ffmpeg.sh, with its licence), found by the runtime at ../ffmpeg/i386
     if [ -f "$DEPS/ffmpeg/i386/VERSION" ]; then

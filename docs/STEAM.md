@@ -82,8 +82,8 @@ The verb contract is Proton's (`proton <verb> args`):
   fresh compatdata.
 - `SteamAppId`, `SteamGameId`, `STEAM_COMPAT_*` pass through. The runtime itself connects a Steam
   game to the running Linux Steam client (`src/steam.cpp`: the registry keys Proton's `steam.exe`
-  writes, the client DLLs redirected to an installed Proton's `lsteamclient`; vendoring
-  `lsteamclient` into the tool is open).
+  writes, the client DLLs redirected to an installed Proton's `lsteamclient`, else to the tool's own
+  build from Proton's source, `titania/lsteamclient`, `packaging/deps.sh`).
 - Steam without a container runs tools with its scout runtime in `LD_LIBRARY_PATH`. Titania is built
   against the host's libraries, so the script restores `SYSTEM_LD_LIBRARY_PATH`/`SYSTEM_PATH` (the
   user's values the Steam runtime keeps). `LD_PRELOAD` (the Steam overlay) stays. With

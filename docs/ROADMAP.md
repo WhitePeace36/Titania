@@ -91,4 +91,5 @@ All core Windows OS DLLs exist and load (`0` missing core OS DLLs), but real gap
 
 ### Phase 4 — Satellite Subsystems, Real-World Games & Upstream Contributions
 - Complete remaining satellite and legacy COM/WinRT/DirectShow/MSHTML/RichEdit/WMVCore surfaces (`amstream`, WinRT activation classes, DirectWrite text analyzer for WPF, remaining media/shell/crypto edge cases).
+- Steam games without an installed Proton: Titania ships its own `lsteamclient` (Wave 827, built from a pinned Proton tag by `packaging/deps.sh`; an installed Proton's copy still wins) — live Steamworks runs with it still to verify.
 - Maintain continuous real-world game, launcher, anti-cheat, and performance verification (`docs/BENCHMARKS.md`, `docs/COMPAT.md`), while upstreaming verified Windows `10.0.26100` parity fixes to DXVK and VKD3D-Proton.

@@ -213,7 +213,8 @@ any DLL or entry point of the program runs (Steam's DRM wrapper reads the key fr
 - values are written only when they differ.
 
 The DLLs then load through the existing redirect (`src/loader.cpp` `steam_redirect`: exports jump into
-Proton's `lsteamclient`, whose Linux half loads `~/.steam/sdk64/steamclient.so`). A DLL the Windows client
+Proton's `lsteamclient`, whose Linux half loads `~/.steam/sdk64/steamclient.so`; without an installed Proton
+that has one, Titania's own build from Proton's source, `packaging/deps.sh`). A DLL the Windows client
 imports that Titania lacks (`imagehlp.dll`) is stubbed, as its code never runs. The Steam package
 (topic 93) reuses the function. Test: `tests/steambridge.sh` (scratch Steam, stand-in `steam` process).
 Verified live: Unturned (Windows depot, no BattlEye) gets past `SteamAPI_Init` to "Launching main menu".
