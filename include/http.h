@@ -57,8 +57,8 @@ struct tt_http_req {
     bool started = false, joined = false;
     unsigned trust_gen = 0;                                   /* crypt32 trust generation captured at tt_http_start */
     bool sent = false, send_go = false, headers_done = false, done = false, cancel = false, paused = false, timed_out = false;
-    int sock = -1;   /* a dup of the connection's socket while the transfer runs: a cancel shuts it down, so libcurl's
-                        1 s idle poll wakes at once (bug: closing an in-flight request blocked up to 1 s) */
+    void *multi = nullptr;   /* the transfer's CURLM while it runs: a cancel wakes its poll at once (bug: closing an
+                                in-flight request blocked up to 1 s) */
     tt_http_err err = TT_HTTP_OK; std::string errtext;
     long status = 0; std::string status_text, version = "HTTP/1.1", raw;   /* raw: final response's header block, CRLF lines */
     std::vector<std::pair<std::string, std::string>> resp;

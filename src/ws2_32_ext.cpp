@@ -928,10 +928,15 @@ void tt_ws2::notify_drain()
         tt_object *port = nullptr; ULONG_PTR key = 0;
         pthread_mutex_lock(&s->m);
         if (sock_notify *n = s->notify; n && n->enabled && !s->closed) {
-            /* (an unconnected stream socket reports a hangup; one whose connect failed has its hangup to report) */
-            if (s->type != SOCK_STREAM || s->state != ST_FRESH || s->errs[4])
-                ev = (((e & EPOLLIN) ? SN_IN : 0) | ((e & EPOLLOUT) ? SN_OUT : 0) | ((e & (EPOLLRDHUP | EPOLLHUP)) ? SN_HANGUP : 0)) & n->filter;
-            if (e & EPOLLERR) ev |= SN_ERR;
+            /* a failed connect reports SOCK_NOTIFY_EVENT_ERR alone (its host fd is IN|OUT|HUP too, and EPOLLERR is gone
+             * once connect_result_locked read SO_ERROR); an unconnected stream socket reports nothing */
+            bool failed = s->type == SOCK_STREAM && ((s->state == ST_FRESH && s->errs[4]) || (s->state == ST_CONNECTING && (e & EPOLLERR)));
+            if (failed) ev = SN_ERR;
+            else {
+                if (s->type != SOCK_STREAM || s->state != ST_FRESH)
+                    ev = (((e & EPOLLIN) ? SN_IN : 0) | ((e & EPOLLOUT) ? SN_OUT : 0) | ((e & (EPOLLRDHUP | EPOLLHUP)) ? SN_HANGUP : 0)) & n->filter;
+                if (e & EPOLLERR) ev |= SN_ERR;
+            }
             if (ev) {
                 port = n->port; key = n->key;
                 __atomic_add_fetch(&port->refs, 1, __ATOMIC_ACQ_REL);

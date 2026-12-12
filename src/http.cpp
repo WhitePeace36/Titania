@@ -13,7 +13,6 @@ unsigned tt_tls_trust_generation(void);                                         
 unsigned tt_tls_get_trust_ders(std::vector<std::string> &roots, std::vector<std::string> &disallowed);   /* src/crypt32.cpp */
 #include <curl/curl.h>
 #include <dlfcn.h>
-#include <fcntl.h>
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
@@ -43,6 +42,15 @@ struct curl_api {
     curl_version_info_data *(*version_info)(CURLversion);
     CURLcode (*easy_send)(CURL *, const void *, size_t, size_t *);
     CURLcode (*easy_recv)(CURL *, void *, size_t, size_t *);
+    /* optional (libcurl 7.68+): a transfer on its own multi handle, so a cancel wakes it at once */
+    CURLM *(*multi_init)(void);
+    CURLMcode (*multi_add_handle)(CURLM *, CURL *);
+    CURLMcode (*multi_remove_handle)(CURLM *, CURL *);
+    CURLMcode (*multi_perform)(CURLM *, int *);
+    CURLMcode (*multi_poll)(CURLM *, curl_waitfd *, unsigned, int, int *);
+    CURLMcode (*multi_wakeup)(CURLM *);
+    CURLMsg *(*multi_info_read)(CURLM *, int *);
+    CURLMcode (*multi_cleanup)(CURLM *);
     void *lib;   /* the libcurl handle: its dependencies are the TLS libraries it uses */
     bool ok;
 } cu;
@@ -65,6 +73,13 @@ void cu_load(void)
     L(easy_send, "curl_easy_send") L(easy_recv, "curl_easy_recv")
 #undef L
     *(void **)&cu.easy_reset = dlsym(h, "curl_easy_reset");
+#define O(f, n) *(void **)&cu.f = dlsym(h, n); multi &= cu.f != nullptr;
+    bool multi = true;
+    O(multi_init, "curl_multi_init") O(multi_add_handle, "curl_multi_add_handle") O(multi_remove_handle, "curl_multi_remove_handle")
+    O(multi_perform, "curl_multi_perform") O(multi_poll, "curl_multi_poll") O(multi_wakeup, "curl_multi_wakeup")
+    O(multi_info_read, "curl_multi_info_read") O(multi_cleanup, "curl_multi_cleanup")
+#undef O
+    if (!multi) cu.multi_init = nullptr;   /* older libcurl: curl_easy_perform, a cancel waits for its 1 s idle poll */
     if (cu.global_init(CURL_GLOBAL_DEFAULT) != CURLE_OK) { tt_log("HTTP: curl_global_init failed\n"); return; }
     cu_version = cu.version_info(CURLVERSION_NOW)->version_num;
     cu.ok = true;
@@ -606,11 +621,7 @@ int on_prereq(void *u, char *, char *, int, int)
         else TT_FIXME("HTTP: TLS peer certificates need libcurl on OpenSSL (backend %d)\n", (int)ti->backend);
         if (!t.certs.empty() && x->sh) share_chain(x->sh, t.certs);
     }
-    curl_socket_t fd = CURL_SOCKET_BAD;   /* (a dup: libcurl may close its own fd before the transfer ends, a redirect) */
-    int dupfd = cu.easy_getinfo(x->h, CURLINFO_ACTIVESOCKET, &fd) == CURLE_OK && fd != CURL_SOCKET_BAD ? fcntl(fd, F_DUPFD_CLOEXEC, 0) : -1;
     pthread_mutex_lock(&r->mu);
-    if (r->sock >= 0) close(r->sock);
-    r->sock = dupfd;
     r->tls = std::move(t);   /* per request sent: after a redirect, the final server's */
     r->sent = true;   /* connected; the request goes out now */
     pthread_cond_broadcast(&r->cv);
@@ -750,6 +761,35 @@ unsigned ossl_sync_trust()
     return out_gen;
 }
 
+/* the transfer on its own multi handle, which tt_http_cancel wakes (curl_multi_wakeup). A WebSocket upgrade keeps
+ * curl_easy_perform: its connection must outlive the transfer, and a cleaned-up multi handle closes it. */
+CURLcode perform(tt_http_req *r, CURL *h)
+{
+    CURLM *m = cu.multi_init && !r->websocket ? cu.multi_init() : nullptr;
+    if (m && cu.multi_add_handle(m, h) != CURLM_OK) { cu.multi_cleanup(m); m = nullptr; }
+    if (!m) return cu.easy_perform(h);
+    pthread_mutex_lock(&r->mu);
+    r->multi = m;
+    pthread_mutex_unlock(&r->mu);
+    CURLcode c = CURLE_FAILED_INIT;
+    for (;;) {
+        int running = 0, left = 0;
+        if (cu.multi_perform(m, &running) != CURLM_OK) break;
+        if (CURLMsg *msg = cu.multi_info_read(m, &left); msg && msg->msg == CURLMSG_DONE) { c = msg->data.result; break; }
+        if (!running) break;
+        pthread_mutex_lock(&r->mu);
+        bool cancel = r->cancel;
+        pthread_mutex_unlock(&r->mu);
+        if (cancel) { c = CURLE_ABORTED_BY_CALLBACK; break; }   /* removing it unfinished closes its own connection only */
+        if (cu.multi_poll(m, nullptr, 0, 1000, nullptr) != CURLM_OK) break;
+    }
+    pthread_mutex_lock(&r->mu);
+    r->multi = nullptr;
+    pthread_mutex_unlock(&r->mu);
+    cu.multi_remove_handle(m, h);
+    cu.multi_cleanup(m);
+    return c;
+}
 void transfer_one(tt_http_req *r)
 {
     pthread_mutex_lock(&r->mu);
@@ -859,7 +899,7 @@ void transfer_one(tt_http_req *r)
         if (m != "POST") cu.easy_setopt(h, CURLOPT_CUSTOMREQUEST, m.c_str());
     } else if (m != "GET") cu.easy_setopt(h, CURLOPT_CUSTOMREQUEST, m.c_str());
 
-    CURLcode c = cu.easy_perform(h);
+    CURLcode c = perform(r, h);
     char *eff = nullptr; cu.easy_getinfo(h, CURLINFO_EFFECTIVE_URL, &eff);
     pthread_mutex_lock(&r->mu);
     if (eff) r->effective_url = eff;
@@ -867,7 +907,6 @@ void transfer_one(tt_http_req *r)
     if (r->websocket && r->err != TT_HTTP_OK && r->status && r->status != 101 && r->headers_done) r->err = TT_HTTP_OK;   /* upgrade refused: an ordinary response */
     if (r->err != TT_HTTP_OK) r->errtext = errbuf[0] ? errbuf : cu.easy_strerror(c);
     if (r->err == TT_HTTP_OK && !r->headers_done) { r->headers_done = true; }   /* e.g. a redirect without a body we stopped following */
-    if (r->sock >= 0) { close(r->sock); r->sock = -1; }
     r->done = true; r->sent = true;
     pthread_cond_broadcast(&r->cv);
     pthread_mutex_unlock(&r->mu);
@@ -1145,11 +1184,12 @@ long tt_http_read(tt_http_req *r, void *p, size_t n, bool fill)
     pthread_mutex_unlock(&r->mu);
     return failed ? -1 : (long)got;
 }
-/* (r->mu) libcurl sees the cancel at its next callback; the shutdown makes that now, not after its idle poll */
+/* (r->mu) the transfer loop wakes at once, not after libcurl's idle poll; the request's connection is never touched
+ * (bug: shutting its socket down could kill a keep-alive connection already back in the share's pool) */
 static void cancel_locked(tt_http_req *r)
 {
     r->cancel = true;
-    if (r->sock >= 0) shutdown(r->sock, SHUT_RDWR);
+    if (r->multi) cu.multi_wakeup((CURLM *)r->multi);
 }
 void tt_http_cancel(tt_http_req *r)
 {

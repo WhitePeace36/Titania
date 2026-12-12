@@ -1493,7 +1493,8 @@ static bool host_only_var(const char *e)
     static const char *const names[] = { "HOME", "PWD", "OLDPWD", "SHLVL", "_", "SHELL", "USER", "LOGNAME", "MAIL",
                                          "LS_COLORS", "DISPLAY", "XAUTHORITY", "SESSION_MANAGER", "DESKTOP_SESSION",
                                          "GDMSESSION", "GTK_MODULES", "GTK_PATH", "GIO_EXTRA_MODULES", "GSETTINGS_SCHEMA_DIR",
-                                         "XMODIFIERS", "INVOCATION_ID", "JOURNAL_STREAM", "MANAGERPID", "SYSTEMD_EXEC_PID" };
+                                         "XMODIFIERS", "INVOCATION_ID", "JOURNAL_STREAM", "MANAGERPID", "SYSTEMD_EXEC_PID",
+                                         "RES_OPTIONS", "allow_glsl_extension_directive_midshader" /* main()'s host defaults */ };
     static const char *const prefixes[] = { "LD_", "XDG_", "DBUS_", "WAYLAND_", "QT_", "VK_", "SSH_", "KDE_",
                                             "GNOME_", "XCURSOR_", "WINE" };
     const char *eq = strchr(e, '=');

@@ -347,13 +347,19 @@ static void avl_rebalance(region_node *n)
         n = n->parent;
     }
 }
+/* the walkers vm_read uses load each link once (a racing writer may change it between a null check and its use) */
+static inline region_node *rlink(region_node *const &l) { return __atomic_load_n(&l, __ATOMIC_RELAXED); }
 static region_node *region_next(region_node *n)
 {
     if (!n) return NULL;
     int steps = 0;   /* (bounded walks: the tree's height stays far below 128; the bound only ends a racing vm_read) */
-    if (n->right) { n = n->right; while (n->left && ++steps < 128) n = n->left; return n; }
-    while (n->parent && n == n->parent->right && ++steps < 128) n = n->parent;
-    return n->parent;
+    if (region_node *c = rlink(n->right)) {
+        for (region_node *l; (l = rlink(c->left)) && ++steps < 128;) c = l;
+        return c;
+    }
+    region_node *p;
+    while ((p = rlink(n->parent)) && n == rlink(p->right) && ++steps < 128) n = p;
+    return p;
 }
 static region_node *region_prev(region_node *n)
 {
@@ -442,10 +448,10 @@ static void region_erase(region_node *z)
 static region_node *region_find(const void *a)
 {
     const uint8_t *p = (const uint8_t *)a;
-    region_node *n = region_root;
+    region_node *n = rlink(region_root);
     for (int steps = 0; n && steps < 128; steps++) {
-        if (p < n->r.base) n = n->left;
-        else if (p >= n->r.base + n->r.size) n = n->right;
+        if (p < n->r.base) n = rlink(n->left);
+        else if (p >= n->r.base + n->r.size) n = rlink(n->right);
         else return n;
     }
     return NULL;
@@ -461,10 +467,10 @@ static region_node *region_lower_bound(const uint8_t *a)
 }
 static region_node *region_upper_bound(uintptr_t a)
 {
-    region_node *n = region_root, *res = NULL;
+    region_node *n = rlink(region_root), *res = NULL;
     for (int steps = 0; n && steps < 128; steps++) {
-        if ((uintptr_t)n->r.base > a) { res = n; n = n->left; }
-        else n = n->right;
+        if ((uintptr_t)n->r.base > a) { res = n; n = rlink(n->left); }
+        else n = rlink(n->right);
     }
     return res;
 }
@@ -2549,7 +2555,7 @@ NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
             hnoacc_add_locked(lo_a, hi_a);
         }
         mem_lock_leave();
-        if (!tt_probe_write_val(old, cur, &old_st)) return (NTSTATUS)0xC0000005;
+        (void)tt_probe_write_val(old, cur, &old_st);   /* probed up front; a fault now (old on a page just made read-only) is ignored, like Windows */
         TT_TRACE("VirtualProtect(%p, %#zx) on host memory: %#x -> %#x%s\n", addr, size, cur, np, guard ? " guard" : "");
         return 0;
     }
@@ -2629,7 +2635,7 @@ NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
     }
     region_ensure_slack_locked();
     mem_lock_leave();
-    if (!tt_probe_write_val(old, old_prot, &old_st)) return (NTSTATUS)0xC0000005;
+    (void)tt_probe_write_val(old, old_prot, &old_st);   /* (as above: the protection changed, so success) */
     return 0;
 }
 DWORD tt_protect_nt_to_win(NTSTATUS st)
@@ -3013,8 +3019,9 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
     /* the table's answer, without mem_lock unless a reserve view must catch up: 1 a region, 2 a freed tombstone,
      * 3 a pool's free range (pool_e: its end, hit_reg: a region ends it), 0 none (next_reg: the next region above) */
     int kind = 0; uintptr_t next_reg = ~(uintptr_t)0, pool_e = 0; bool hit_reg = false;
+    MEMORY_BASIC_INFORMATION q;   /* filled under mem_lock, copied to the caller's buffer after it (a fault there must not hold the lock) */
     auto look = [&](bool locked) -> bool {
-        memset(mbi, 0, sizeof *mbi);   /* (a retried vm_read may have filled it) */
+        q = {};   /* (a retried vm_read may have filled it) */
         region_node *n = region_find(addr);
         if (n && !locked && n->r.type == 0x40000 /* MEM_MAPPED */ && __atomic_load_n(&nrviews, __ATOMIC_ACQUIRE)) return false;
         if (locked) n = rview_sync_at(addr, n);   /* pages of a SEC_RESERVE view that another view committed since: committed here too */
@@ -3024,17 +3031,17 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
              * that VirtualProtect or a guard fault had split. */
             region r = n->r;
             uint8_t *end = r.base + r.size;
-            mbi->BaseAddress = (void *)page;
+            q.BaseAddress = (void *)page;
             if (r.flags & 16) {   /* freed range whose re-reservation failed (poisoned tombstone): free to the program */
-                mbi->RegionSize = (SIZE_T)(end - (uint8_t *)page); mbi->State = MEM_FREE; mbi->Protect = 0x01;
+                q.RegionSize = (SIZE_T)(end - (uint8_t *)page); q.State = MEM_FREE; q.Protect = 0x01;
                 kind = 2;
                 return true;
             }
             int steps = 0;   /* (bounded for a racing vm_read; a run this long is reported in parts) */
             for (region_node *k = region_next(n); k && ++steps < 4096 && k->r.base == end && k->r.alloc_base == r.alloc_base && k->r.state == r.state &&
                                 k->r.type == r.type && (r.state != MEM_COMMIT || k->r.prot == r.prot); k = region_next(k)) end = k->r.base + k->r.size;
-            mbi->AllocationBase = r.alloc_base; mbi->AllocationProtect = r.alloc_prot;
-            mbi->RegionSize = (SIZE_T)(end - (uint8_t *)page); mbi->State = r.state; mbi->Protect = r.state == MEM_COMMIT ? r.prot : 0; mbi->Type = r.type;
+            q.AllocationBase = r.alloc_base; q.AllocationProtect = r.alloc_prot;
+            q.RegionSize = (SIZE_T)(end - (uint8_t *)page); q.State = r.state; q.Protect = r.state == MEM_COMMIT ? r.prot : 0; q.Type = r.type;
             kind = 1;
             return true;
         }
@@ -3054,6 +3061,7 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
         return true;
     };
     if (!vm_read([&] { return look(false); })) { mem_lock_enter(); look(true); mem_lock_leave(); }
+    memcpy(mbi, &q, sizeof q);
     if (kind == 1) query_from_page(addr, mbi);
     if (kind == 1 || kind == 2) return sizeof *mbi;
     if (kind == 3) {

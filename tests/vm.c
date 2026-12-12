@@ -944,6 +944,12 @@ static void test_host_query(void)
             CHECK(VirtualQuery(pg, &m2, sizeof m2) == sizeof m2 && m2.Protect == PAGE_READWRITE);
             CHECK(VirtualQuery(va, &m2, sizeof m2) == sizeof m2 && m2.Protect == PAGE_READWRITE);
             va[0] = 1;   /* still writable */
+            /* the old protection on the very page made read-only: probed writable first, so the call succeeds and the
+             * late write is dropped, as Windows' try/except does (bug: ERROR_NOACCESS with the protection changed) */
+            CHECK(VirtualProtect(va, 0x1000, PAGE_READONLY, (DWORD *)va));
+            CHECK(VirtualProtect(va, 0x1000, PAGE_READWRITE, &old) && old == PAGE_READONLY);
+            CHECK(VirtualProtect(pg, 0x1000, PAGE_READONLY, (DWORD *)pg));
+            CHECK(VirtualProtect(pg, 0x1000, PAGE_READWRITE, &old) && old == PAGE_READONLY);
             CHECK(VirtualFree(ro, 0, MEM_RELEASE));
         }
         old = 0xdeadbeef; SetLastError(0xdeadbeef);

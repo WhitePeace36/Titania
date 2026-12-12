@@ -3885,7 +3885,9 @@ static int no_titania_env(int child)
                                           "SSH_AUTH_SOCK", "KDE_FULL_SESSION", "XCURSOR_SIZE", "DISPLAY", "XDG_RUNTIME_DIR",
                                           "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS",
                                           /* Linux-only driver choices (a Windows SDL fails SDL_Init with "wayland") */
-                                          "SDL_VIDEODRIVER", "SDL_AUDIODRIVER", "GDK_BACKEND", "INVOCATION_ID", "GTK_MODULES" };
+                                          "SDL_VIDEODRIVER", "SDL_AUDIODRIVER", "GDK_BACKEND", "INVOCATION_ID", "GTK_MODULES",
+                                          /* the runtime's own host defaults (set by main, not the runner) */
+                                          "RES_OPTIONS", "allow_glsl_extension_directive_midshader" };
     for (size_t i = 0; i < sizeof hidden / sizeof *hidden; i++) {   /* OLDPWD is set empty */
         SetLastError(0xdeadbeef);
         DWORD r = GetEnvironmentVariableA(hidden[i], v, sizeof v);

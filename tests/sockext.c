@@ -1775,6 +1775,21 @@ static void socket_notifications(void)
     CHECK(psn_reg(port, f, NULL, 0, SOCK_NOTIFY_OP_REMOVE, 0) == 0);
     CHECK(psn_next(port, (void *)0x81, 2000) == SOCK_NOTIFY_EVENT_REMOVE);
     closesocket(f);
+    /* a failed connect reports SOCK_NOTIFY_EVENT_ERR, not OUT or HANGUP (bug: OUT|HANGUP once SO_ERROR was read) */
+    SOCKET g = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    l = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    a.sin_port = 0; alen = sizeof a;
+    CHECK(!bind(l, (struct sockaddr *)&a, sizeof a) && !getsockname(l, (struct sockaddr *)&a, &alen));
+    closesocket(l);   /* a port nobody listens on: refused */
+    u_long nb = 1;
+    CHECK(!ioctlsocket(g, FIONBIO, &nb));
+    CHECK(psn_reg(port, g, (void *)0x91, SOCK_NOTIFY_REGISTER_EVENT_OUT | SOCK_NOTIFY_REGISTER_EVENT_HANGUP, SOCK_NOTIFY_OP_ENABLE, SOCK_NOTIFY_TRIGGER_ONESHOT | SOCK_NOTIFY_TRIGGER_LEVEL) == 0);
+    CHECK(connect(g, (struct sockaddr *)&a, sizeof a) == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK);
+    UINT32 gev = psn_next(port, (void *)0x91, 5000);
+    CHECK((gev & SOCK_NOTIFY_EVENT_ERR) && !(gev & SOCK_NOTIFY_EVENT_OUT));
+    CHECK(psn_reg(port, g, NULL, 0, SOCK_NOTIFY_OP_REMOVE, 0) == 0);
+    CHECK(psn_next(port, (void *)0x91, 2000) == SOCK_NOTIFY_EVENT_REMOVE);
+    closesocket(g);
     /* misuse */
     OVERLAPPED_ENTRY e[2]; UINT32 got = 99;
     CHECK(pPSN(NULL, 0, NULL, 0, 1, e, &got) == ERROR_INVALID_HANDLE);

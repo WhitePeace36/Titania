@@ -107,18 +107,38 @@ std::vector<ifc> ifc_cache_list;
 uint64_t ifc_cache_ms = 0;
 uint32_t ifc_dirty_gen = 1, ifc_clean_gen = 0;
 void ifc_cache_invalidate() { __atomic_add_fetch(&ifc_dirty_gen, 1, __ATOMIC_RELEASE); }
-/* atomic: the netlink monitor is bound, so every link, address and route change bumps ifc_dirty_gen: the snapshot
- * and the route lookups stay valid until then, without the TTL (bug: rebuilt every 250 ms, 0.15-3 ms each) */
-int ifc_monitor_live;
-void start_monitor();
+/* A netlink socket bound to the link, address and route groups that only this reads, no thread: any message (or
+ * ENOBUFS, some lost) since the last call is a change, which bumps ifc_dirty_gen. While it works the snapshot and the
+ * route lookups stay valid until a change, without the TTL (bug: rebuilt every 250 ms, 0.15-3 ms each); adapter
+ * queries start no thread a program could see (review 818: they started the notification monitor). */
+bool ifc_watch()
+{
+    static const int fd = [] {
+        int f = socket(AF_NETLINK, SOCK_RAW | SOCK_NONBLOCK | SOCK_CLOEXEC, NETLINK_ROUTE);
+        sockaddr_nl sa = {}; sa.nl_family = AF_NETLINK;
+        sa.nl_groups = RTMGRP_LINK | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR | RTMGRP_IPV4_ROUTE | RTMGRP_IPV6_ROUTE;
+        if (f >= 0 && bind(f, (sockaddr *)&sa, sizeof sa)) { close(f); f = -1; }
+        return f;
+    }();
+    if (fd < 0) return false;
+    bool changed = false;
+    char buf[256];   /* (only the arrival counts: a longer message is dropped whole) */
+    for (;;) {
+        if (recv(fd, buf, sizeof buf, MSG_DONTWAIT) >= 0 || errno == ENOBUFS) changed = true;
+        else if (errno != EINTR) break;
+    }
+    if (changed) ifc_cache_invalidate();
+    return true;
+}
 }
 std::vector<ifc> tt_net::interfaces()
 {
-    constexpr uint64_t IFC_TTL_MS = 250;
+    constexpr uint64_t IFC_TTL_MS = 250;   /* without the netlink watch */
+    bool live = ifc_watch();
     {
         tt::ScopedLock l(ifc_cache_lock);
         uint32_t dg = __atomic_load_n(&ifc_dirty_gen, __ATOMIC_ACQUIRE);
-        if (ifc_cache_ms && ifc_clean_gen == dg && (__atomic_load_n(&ifc_monitor_live, __ATOMIC_ACQUIRE) || ifc_now_ms() - ifc_cache_ms < IFC_TTL_MS))
+        if (ifc_cache_ms && ifc_clean_gen == dg && (live || ifc_now_ms() - ifc_cache_ms < IFC_TTL_MS))
             return ifc_cache_list;
     }
     uint32_t target = __atomic_load_n(&ifc_dirty_gen, __ATOMIC_ACQUIRE);
@@ -398,7 +418,6 @@ static WINAPI ULONG tt_GetAdaptersAddresses(ULONG family, ULONG flags, void *res
 {
     (void)reserved;
     if (!size || (family && family != AF_INET && family != WS_AF_INET6)) return ERR_INVALID_PARAMETER;
-    start_monitor();   /* (adapters are usually polled: the monitor keeps the snapshot valid between changes) */
     std::vector<ifc> list = interfaces();
     if (family) {   /* adapters without that protocol are left out */
         std::vector<ifc> keep;
@@ -435,7 +454,6 @@ static void maskstr(char out[16], int prefix) { in_addr m; m.s_addr = prefix ? h
 static WINAPI DWORD tt_GetAdaptersInfo(ADAPTER_INFO *buf, ULONG *size)
 {
     if (!size) return ERR_INVALID_PARAMETER;
-    start_monitor();
     std::vector<ifc> list, all = interfaces();
     for (ifc &i : all) if (i.iftype != 24) list.push_back(i);
     if (list.empty()) return ERR_NO_DATA;
@@ -517,7 +535,6 @@ static void fill_row(IF_ROW2 *r, const ifc &i)
 static WINAPI DWORD tt_GetIfTable2(void **table)
 {
     if (!table) return ERR_INVALID_PARAMETER;
-    start_monitor();
     std::vector<ifc> list = interfaces();
     char *t = (char *)calloc(1, 8 + list.size() * sizeof(IF_ROW2));
     if (!t) return 8;
@@ -776,12 +793,13 @@ route_info route_get(int fam, const uint8_t *dst, const uint8_t *src, unsigned o
 unsigned internet_oif(int fam)
 {
     static const uint8_t v4[4] = { 1, 1, 1, 1 }, v6[16] = { 0x26, 0x06, 0x47, 0x00, 0x47, 0x00, 0, 0, 0, 0, 0, 0, 0, 0, 0x11, 0x11 };
-    /* (ifc_dirty_gen << 32) | oif, kept while the monitor runs. shortcut: a policy-rule change without a route,
+    /* (ifc_dirty_gen << 32) | oif, kept while the netlink watch works (ifc_watch). shortcut: a policy-rule change without a route,
      * address or link change (ip rule) is not seen until one of those; subscribe RTNLGRP_IPV4/6_RULE if VPNs need it */
     static uint64_t cached[2];   /* atomic */
     uint64_t &c = cached[fam == AF_INET6];
+    bool live = ifc_watch();
     uint32_t gen = __atomic_load_n(&ifc_dirty_gen, __ATOMIC_ACQUIRE);
-    if (__atomic_load_n(&ifc_monitor_live, __ATOMIC_ACQUIRE)) {
+    if (live) {
         uint64_t v = __atomic_load_n(&c, __ATOMIC_RELAXED);
         if (v && (uint32_t)(v >> 32) == gen) return (unsigned)v;
     }
@@ -970,7 +988,6 @@ WINAPI DWORD monitor(void *)
     if (fd < 0 || bind(fd, (sockaddr *)&sa, sizeof sa)) { if (fd >= 0) close(fd); return 1; }
     const unsigned mask = IFF_UP | IFF_RUNNING;
     ifc_cache_invalidate();                 /* not a snapshot from before the bind */
-    __atomic_store_n(&ifc_monitor_live, 1, __ATOMIC_RELEASE);
     std::vector<ifc> prev = interfaces();   /* after bind: no change is lost between the two */
     std::map<unsigned, unsigned> state;     /* ifindex -> IFF_UP | IFF_RUNNING */
     for (const ifc &i : prev) state[i.index] = i.flags & mask;
@@ -1097,7 +1114,6 @@ WINAPI DWORD monitor(void *)
         if (route) call_subs(2, 0, any);
         prev.swap(list);
     }
-    __atomic_store_n(&ifc_monitor_live, 0, __ATOMIC_RELEASE);
     close(fd);
     tt::ScopedLock l(note_lock);
     monitor_started = false;   /* the next caller starts another (bug: notifications stopped for good) */
@@ -1151,7 +1167,6 @@ void tt_iphlp_listen(void (*fn)(void *), void *ctx)
 std::vector<tt_netlist_if> tt_netlist_connected()
 {
     std::vector<tt_netlist_if> out;
-    start_monitor();
     unsigned oif4 = internet_oif(AF_INET), oif6 = internet_oif(AF_INET6);
     for (const ifc &i : interfaces()) {
         unsigned c = connectivity_of(i, oif4, oif6);

@@ -261,6 +261,7 @@ static void CALLBACK cl_cb(HINTERNET h, DWORD_PTR ctx, DWORD status, LPVOID info
 {
     (void)ctx; (void)info; (void)len;
     if (status == WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE) { WinHttpReceiveResponse(h, NULL); SetEvent(cl_sent); }
+    else if (status == WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE) SetEvent(cl_closed);   /* (the follow-up request) */
     else if (status == WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING) SetEvent(cl_closed);
 }
 static void close_latency_test(void)
@@ -279,6 +280,17 @@ static void close_latency_test(void)
     QueryPerformanceCounter(&t1);
     double ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart;
     CHECK(w == WAIT_OBJECT_0 && ms < 250.0, "close of a waiting request: HANDLE_CLOSING after %.0f ms", ms);
+    /* the session's keep-alive connections are untouched by the cancel: two requests after it on the same session
+     * (bug: the cancel shut down a socket libcurl had already put back in the shared pool) */
+    for (int i = 0; i < 2; i++) {
+        ResetEvent(cl_closed);
+        HINTERNET r2 = get(c, L"GET", L"/hello");
+        WinHttpSetStatusCallback(r2, cl_cb, WINHTTP_CALLBACK_FLAG_ALL_COMPLETIONS, 0);
+        CHECK(WinHttpSendRequest(r2, NULL, 0, NULL, 0, 0, 9) && WaitForSingleObject(cl_closed, 5000) == WAIT_OBJECT_0 && status_of(r2) == 200,
+              "request %d after a cancel on the session", i);
+        WinHttpSetStatusCallback(r2, NULL, 0, 0);
+        WinHttpCloseHandle(r2);
+    }
     WinHttpCloseHandle(c); WinHttpCloseHandle(s);
     CloseHandle(cl_sent); CloseHandle(cl_closed);
 }
