@@ -62,6 +62,8 @@ struct Eng {
     uint8_t *hoist_pos = nullptr;             /* marshalling: where that count goes */
     uintptr_t stack_floor = 0;                /* pointee recursion stops above it (deep lists) */
 
+    uint64_t *mem_tally = nullptr;            /* trial memsize: sum of child referent allocations */
+
     explicit Eng(MIDL_STUB_MESSAGE_ *msg, Mode md) : m(msg), mode(md) {}
     void fail(DWORD s, int line = __builtin_LINE(), const char *file = __builtin_FILE());
     void align(uint32_t n);
@@ -76,7 +78,7 @@ struct Eng {
     bool cap_ok(uint8_t *mem, uint64_t n, const uint8_t *cd, uint8_t *sbase);
     bool stack_ok(void);
 
-    uint64_t eval(const uint8_t *d, uint8_t *cbase, uint8_t *sbase, bool *none, bool *known, bool sw = false);
+    uint64_t eval(const uint8_t *d, uint8_t *cbase, uint8_t *sbase, bool *none, bool *known, bool sw = false, bool is_var = false);
     void check_corr(const uint8_t *d, uint8_t *cbase, uint8_t *sbase, uint64_t wire, bool sw = false);
     void finish_checks(void);
     uint32_t corr_len(void) const { return 4u + m->CorrDespIncrement; }
@@ -114,5 +116,15 @@ struct Eng {
     void union_(uint8_t *mem, const uint8_t *f);
     void union_body(uint8_t *mem, const uint8_t *arms, int64_t tag);
 };
+
+/* Full pointer translation table helpers (implemented in src/ndr_ext.cpp) */
+int fp_query_ptr(void *tables, void *ptr, uint8_t query_type, ULONG *ref_id);
+int fp_query_refid(void *tables, ULONG ref_id, uint8_t query_type, void **pp);
+void fp_insert_refid(void *tables, ULONG ref_id, void *ptr);
+int fp_free(void *tables, void *ptr);
+
+/* Tracked RPC message buffer helpers (implemented in src/rpc_rt.cpp) */
+void *rpc_alloc_buf(size_t len);
+void rpc_free_buf(void *p);
 
 }

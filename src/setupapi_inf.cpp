@@ -49,12 +49,13 @@ namespace {
 /* ------------------------------------------------------------------ constants */
 
 constexpr DWORD E_EXPECTED_SECTION_NAME = 0xE0000000, E_BAD_SECTION_NAME_LINE = 0xE0000001, E_SECTION_NAME_TOO_LONG = 0xE0000002,
-                E_WRONG_INF_STYLE = 0xE0000100, E_SECTION_NOT_FOUND = 0xE0000101, E_LINE_NOT_FOUND = 0xE0000102;
+                E_WRONG_INF_STYLE = 0xE0000100, E_SECTION_NOT_FOUND = 0xE0000101, E_LINE_NOT_FOUND = 0xE0000102,
+                E_BAD_SERVICE_INSTALLSECT = 0xE0000217;
 constexpr DWORD ERR_INVALID_PARAMETER = 87, ERR_INSUFFICIENT_BUFFER = 122, ERR_INVALID_HANDLE = 6, ERR_INVALID_DATA = 13,
                 ERR_FILE_NOT_FOUND = 2, ERR_PATH_NOT_FOUND = 3, ERR_NOT_ENOUGH_MEMORY = 8, ERR_FILE_EXISTS = 80,
                 ERR_NO_MORE_ITEMS = 259, ERR_INVALID_USER_BUFFER = 1784, ERR_CANCELLED = 1223, ERR_NOT_FOUND = 1168,
                 ERR_BAD_FORMAT = 11, ERR_FILE_CORRUPT = 1392, ERR_ALREADY_EXISTS = 183, ERR_INVALID_FUNCTION = 1,
-                ERR_ACCESS_DENIED = 5, ERR_INVALID_DRIVE = 15;
+                ERR_ACCESS_DENIED = 5, ERR_INVALID_DRIVE = 15, ERR_DIRECTORY = 267;
 enum : UINT { INF_STYLE_NONE = 0, INF_STYLE_OLDNT = 1, INF_STYLE_WIN4 = 2 };
 enum : UINT { SPFILENOTIFY_STARTQUEUE = 1, SPFILENOTIFY_ENDQUEUE, SPFILENOTIFY_STARTSUBQUEUE, SPFILENOTIFY_ENDSUBQUEUE,
               SPFILENOTIFY_STARTDELETE, SPFILENOTIFY_ENDDELETE, SPFILENOTIFY_DELETEERROR, SPFILENOTIFY_STARTRENAME,
@@ -547,15 +548,21 @@ ustr csidl_dir(int csidl)
     return wz(b);
 }
 /* the path a directory id stands for; false when the id is unknown (user ids not set) */
+std::mutex g_user_dirids_lock;
+std::map<int, ustr> g_user_dirids;
+
 bool dirid_path(const Inf *f, int id, ustr &out)
 {
     if (id == DIRID_ABSOLUTE || id == DIRID_ABSOLUTE_16BIT || id == DIRID_NULL) { out.clear(); return true; }
     if (id == DIRID_SRCPATH) { out = f ? dir_of(f->path) : ustr(); return true; }
     if (id >= DIRID_USER) {
+        std::lock_guard<std::mutex> l(g_user_dirids_lock);
         for (const Inf *g = f; g; g = g->next) {
             auto it = g->dirids.find(id);
             if (it != g->dirids.end()) { out = it->second; return true; }
         }
+        auto it = g_user_dirids.find(id);
+        if (it != g_user_dirids.end()) { out = it->second; return true; }
         return false;
     }
     if (id >= MIN_CSIDL_DIRID && id <= MAX_CSIDL_DIRID) { out = csidl_dir(id - MIN_CSIDL_DIRID); return true; }
@@ -580,7 +587,8 @@ bool dirid_path(const Inf *f, int id, ustr &out)
     }
     case DIRID_PRINTPROCESSOR: out = system_dir() + (TT_64 ? u"\\spool\\prtprocs\\x64" : u"\\spool\\prtprocs\\w32x86"); return true;
     }
-    return false;
+    out = system_dir() + u"\\unknown";
+    return true;
 }
 
 /* %key% from [Strings] (any appended file), %dirid%, %% = %. no_slash: the expansion is followed by a
@@ -1062,10 +1070,21 @@ BOOL set_dirid(void *h, DWORD id, const ustr *dir)
 {
     Inf *f = inf_of(h);
     if (!f) { set_error(ERR_INVALID_HANDLE); return FALSE; }
-    if (!id) { f->dirids.clear(); return TRUE; }   /* 0: all user ids go */
+    if (!id) {
+        std::lock_guard<std::mutex> l(g_user_dirids_lock);
+        f->dirids.clear();
+        g_user_dirids.clear();
+        return TRUE;
+    }
     if (id < DIRID_USER) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    if (!dir) f->dirids.erase((int)id);
-    else f->dirids[(int)id] = *dir;
+    std::lock_guard<std::mutex> l(g_user_dirids_lock);
+    if (!dir) {
+        f->dirids.erase((int)id);
+        g_user_dirids.erase((int)id);
+    } else {
+        f->dirids[(int)id] = *dir;
+        g_user_dirids[(int)id] = *dir;
+    }
     return TRUE;
 }
 WINAPI BOOL tt_SetupSetDirectoryIdW(void *h, DWORD id, const WCHAR *dir) { ustr d = dir ? wz(dir) : ustr(); return set_dirid(h, id, dir ? &d : nullptr); }
@@ -1292,7 +1311,7 @@ SourceInfo source_info(Inf *h, const ustr &file)
 
 /* ------------------------------------------------------------------ file queues */
 
-struct Media { ustr root, desc, tag; bool resolved = false, cabinet = false; };
+struct Media { ustr root, desc, tag, cab_dir; bool resolved = false, cabinet = false; };
 struct Op { DWORD style = 0; ustr src_path, src_file, dst_path, dst_file; Media *media = nullptr; };
 struct Queue {
     uint32_t magic = 0x51465354;   /* "TSFQ" */
@@ -1351,6 +1370,14 @@ BOOL queue_copy(void *h, const ustr &root, const ustr &path, const ustr &file, c
     op.src_path = path; op.src_file = file;
     op.dst_path = dst_dir; op.dst_file = dst_file.empty() ? file : dst_file;
     op.media = q->get_media(root, desc, tag);
+    /* Deduplicate identical destination paths in the copy subqueue (Windows replaces earlier entry) */
+    ustr target = join(op.dst_path, op.dst_file);
+    for (Op &prev : q->copies) {
+        if (ieq(join(prev.dst_path, prev.dst_file), target)) {
+            prev = op;
+            return TRUE;
+        }
+    }
     q->copies.push_back(op);
     return TRUE;
 }
@@ -1546,9 +1573,10 @@ bool exists(const ustr &win) { char *u = tt_win_to_unix(u8(win).c_str()); struct
 bool make_dirs(const ustr &win)
 {
     ustr p = win;
-    while (p.size() > 3 && p.back() == u'\\') p.pop_back();
-    if (p.size() <= 3 || exists(p)) return true;
-    make_dirs(dir_of(p));
+    while (p.size() > 1 && (p.back() == u'\\' || p.back() == u'/') && !(p.size() == 3 && p[1] == u':')) p.pop_back();
+    if (p.empty() || (p.size() <= 3 && p.size() >= 2 && p[1] == u':') || exists(p)) return true;
+    ustr parent = dir_of(p);
+    if (!parent.empty() && parent != p) make_dirs(parent);
     return k32<BOOL (WINAPI *)(const WCHAR *, void *)>("CreateDirectoryW")(wc(p), nullptr) || exists(p);
 }
 /* Titania safety rule: the file-queue engine (and SetupCopyOEMInf's SP_COPY_DELETESOURCE) writes,
@@ -1631,11 +1659,24 @@ WINAPI UINT extract_one_cb(void *arg, UINT msg, UINT_PTR p1, UINT_PTR)
     return 0;
 }
 /* a source file that is not on disk: from the cabinet its media names */
-bool from_cabinet(const Media *m, const ustr &file, const ustr &dst)
+bool from_cabinet(Media *m, const ustr &src_path, const ustr &file, const ustr &dst)
 {
-    if (m->tag.size() <= 4 || !ieq(m->tag.substr(m->tag.size() - 4), u".cab")) return false;
-    ustr cab = join(m->root, m->tag);
-    if (!exists(cab)) return false;
+    if (!m || m->tag.size() <= 4 || !ieq(m->tag.substr(m->tag.size() - 4), u".cab")) return false;
+    ustr cab;
+    if (!m->cab_dir.empty()) {
+        ustr cand = join(m->cab_dir, m->tag);
+        if (exists(cand)) cab = cand;
+    }
+    if (cab.empty()) {
+        ustr dir = join(m->root, src_path);
+        ustr cand = join(dir, m->tag);
+        if (exists(cand)) { cab = cand; m->cab_dir = dir; }
+    }
+    if (cab.empty()) {
+        ustr cand = join(m->root, m->tag);
+        if (exists(cand)) { cab = cand; m->cab_dir = m->root; }
+    }
+    if (cab.empty()) return false;
     ExtractOne x = { &file, &dst };
     return tt_SetupIterateCabinetW(wc(cab), 0, extract_one_cb, &x) && exists(dst);
 }
@@ -1696,15 +1737,41 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
         for (Op &op : q->copies) {
             /* the first file of a medium: the callback is asked for it (NEEDMEDIA), and may name another root */
             if (!op.media->resolved) {
-                ustr root = op.media->root;
-                for (;;) {
+                ustr cur_srcp = join(op.media->root, op.src_path);
+                for (int tries = 0; tries < 8; tries++) {
                     WCHAR newpath[MAX_PATH_] = { 0 };
-                    ustr srcp = join(root, op.src_path);
-                    SOURCE_MEDIA_W sm = { nullptr, op.media->tag.empty() ? nullptr : wc(op.media->tag), wc(op.media->desc), wc(srcp), wc(op.src_file), op.style & 0xC400 };
+                    SOURCE_MEDIA_W sm = {
+                        nullptr,
+                        op.media->tag.empty() ? nullptr : wc(op.media->tag),
+                        op.media->desc.empty() ? nullptr : wc(op.media->desc),
+                        wc(cur_srcp),
+                        wc(op.src_file),
+                        op.style & 0xC400
+                    };
                     r = cb(ctx, SPFILENOTIFY_NEEDMEDIA, (UINT_PTR)&sm, (UINT_PTR)newpath);
                     if (r == FILEOP_ABORT) goto done;
                     if (r == FILEOP_SKIP) break;
-                    if (r == FILEOP_NEWPATH) { root = wz(newpath); op.media->root = root; }
+                    if (r == FILEOP_NEWPATH) {
+                        ustr np = wz(newpath);
+                        /* Strip trailing \<src_path> if it matches op.src_path exactly; otherwise np becomes new root and this op's subdir is cleared */
+                        ustr new_root = np;
+                        if (!op.src_path.empty() && np.size() > op.src_path.size() + 1) {
+                            size_t pos = np.size() - op.src_path.size();
+                            if ((np[pos - 1] == u'\\' || np[pos - 1] == u'/') && ieq(np.substr(pos), op.src_path))
+                                new_root = np.substr(0, pos - 1);
+                            else
+                                op.src_path.clear();
+                        } else if (!op.src_path.empty()) {
+                            op.src_path.clear();
+                        }
+                        op.media->root = new_root;
+                        cur_srcp = np;
+                        bool found = exists(join(np, op.src_file));
+                        if (!found && op.media->tag.size() > 4 && ieq(op.media->tag.substr(op.media->tag.size() - 4), u".cab"))
+                            found = exists(join(np, op.media->tag)) || exists(join(op.media->root, op.media->tag));
+                        if (found) break;
+                        continue;
+                    }
                     break;
                 }
                 if (r == FILEOP_SKIP) continue;
@@ -1722,12 +1789,12 @@ BOOL commit(void *h, file_cb cb, void *ctx, HANDLE owner)
                     if (do_copy(s, t, op.style)) break;
                     e = last_error();
                 }
-                if ((e == ERR_FILE_NOT_FOUND || e == ERR_PATH_NOT_FOUND) && from_cabinet(op.media, op.src_file, t)) { op.media->cabinet = true; break; }
+                if ((e == ERR_FILE_NOT_FOUND || e == ERR_PATH_NOT_FOUND) && from_cabinet(op.media, op.src_path, op.src_file, t)) { op.media->cabinet = true; break; }
                 paths.Win32Error = e;
                 WCHAR newpath[MAX_PATH_] = { 0 };
                 r = cb(ctx, SPFILENOTIFY_COPYERROR, (UINT_PTR)&paths, (UINT_PTR)newpath);
                 if (r == FILEOP_ABORT) goto done;
-                if (r == FILEOP_NEWPATH) { op.media->root = wz(newpath); fill(op_source(op), op_target(op)); }
+                if (r == FILEOP_NEWPATH) { op.media->root = wz(newpath); op.src_path.clear(); fill(op_source(op), op_target(op)); }
             }
             cb(ctx, SPFILENOTIFY_ENDCOPY, (UINT_PTR)&paths, 0);
         }
@@ -1781,9 +1848,9 @@ WINAPI UINT wtoa_cb(void *arg, UINT n, UINT_PTR p1, UINT_PTR p2)
     }
     case SPFILENOTIFY_NEEDMEDIA: {
         const SOURCE_MEDIA_W *mw = (const SOURCE_MEDIA_W *)p1;
-        std::string t = mw->Tagfile ? u16_to_ansi(wz(mw->Tagfile)) : "", d = u16_to_ansi(wz(mw->Description)), sp = u16_to_ansi(wz(mw->SourcePath)),
-                    sf = u16_to_ansi(wz(mw->SourceFile));
-        SOURCE_MEDIA_A ma = { nullptr, mw->Tagfile ? t.c_str() : nullptr, d.c_str(), sp.c_str(), sf.c_str(), mw->Flags };
+        std::string t = mw->Tagfile ? u16_to_ansi(wz(mw->Tagfile)) : "", d = mw->Description ? u16_to_ansi(wz(mw->Description)) : "",
+                    sp = u16_to_ansi(wz(mw->SourcePath)), sf = u16_to_ansi(wz(mw->SourceFile));
+        SOURCE_MEDIA_A ma = { nullptr, mw->Tagfile ? t.c_str() : nullptr, mw->Description ? d.c_str() : nullptr, sp.c_str(), sf.c_str(), mw->Flags };
         char np[MAX_PATH_] = "";
         UINT r = w->cb(w->ctx, n, (UINT_PTR)&ma, (UINT_PTR)np);
         if (p2) { ustr x = from_a(np); if (x.size() < MAX_PATH_) memcpy((WCHAR *)p2, x.c_str(), (x.size() + 1) * 2); }
@@ -1997,6 +2064,7 @@ BOOL reg_line(INFCONTEXT *c, HKEY def_root, bool del)
             std::vector<WCHAR> m(need ? need : 2, 0);
             if (need) tt_SetupGetMultiSzFieldW(c, 5, m.data(), need, nullptr);
             if (flags & FLG_ADDREG_APPEND) {   /* strings not yet in the value are added */
+                if (present && ty != 7 /* REG_MULTI_SZ */) { set_error(ERR_INVALID_DATA); ok = FALSE; goto out; }
                 std::vector<WCHAR> cur(sz / 2 + 2, 0);
                 DWORD csz = (DWORD)cur.size() * 2;
                 if (present && ty == 7 && !adv<qv_t>("RegQueryValueExW")(k, vn, nullptr, nullptr, (BYTE *)cur.data(), &csz)) {
@@ -2110,8 +2178,47 @@ BOOL install_section(HANDLE owner, void *hinf, const ustr &section, UINT flags, 
         if (!each_value(h, section, u"UnregisterDlls", [&](const ustr &v) { return register_section(h, v, true, rcb, ctx); })) return FALSE;
     if (flags & SPINST_REGSVR)
         if (!each_value(h, section, u"RegisterDlls", [&](const ustr &v) { return register_section(h, v, false, rcb, ctx); })) return FALSE;
-    if (flags & (SPINST_INIFILES | SPINST_INI2REG | SPINST_LOGCONFIG | SPINST_BITREG | SPINST_PROFILEITEMS | SPINST_COPYINF)) {
-        static const char16_t *const keys[] = { u"UpdateInis", u"UpdateIniFields", u"Ini2Reg", u"LogConf", u"BitReg", u"ProfileItems", u"CopyINF" };
+    if (flags & SPINST_PROFILEITEMS) {
+        each_value(h, section, u"ProfileItems", [&](const ustr &v) -> BOOL {
+            INFCONTEXT pc;
+            ustr nm, subdir;
+            INT pflags = 0;
+            ustr k = u"Name";
+            if (!find_first(h, v, &k, &pc)) return TRUE;
+            WCHAR b[MAX_PATH_] = {};
+            if (!tt_SetupGetStringFieldW(&pc, 1, b, MAX_PATH_, nullptr) || !*b) return TRUE;
+            nm = wz(b);
+            tt_SetupGetIntField(&pc, 2, &pflags);
+            k = u"SubDir";
+            if (find_first(h, v, &k, &pc) && tt_SetupGetStringFieldW(&pc, 1, b, MAX_PATH_, nullptr)) subdir = wz(b);
+            ustr base = csidl_dir((pflags & 1) ? 0x02 /* CSIDL_PROGRAMS */ : 0x17 /* CSIDL_COMMON_PROGRAMS */);
+            if (!subdir.empty()) base = join(base, subdir);
+            if (pflags & 4 /* FLG_PROFITEM_GROUP */) {
+                ustr grp = join(base, nm);
+                if (in_drive_c(grp)) {
+                    if (pflags & 2 /* FLG_PROFITEM_DELETE */)
+                        k32<BOOL (WINAPI *)(const WCHAR *)>("RemoveDirectoryW")(wc(grp));
+                    else
+                        make_dirs(grp);
+                }
+            } else {
+                ustr lnk = join(base, nm + u".lnk");
+                if (in_drive_c(lnk)) {
+                    if (pflags & 2 /* FLG_PROFITEM_DELETE */) {
+                        guarded_delete(lnk);
+                    } else {
+                        make_dirs(base);
+                        HANDLE fh = k32<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("CreateFileW")(
+                            wc(lnk), 0x40000000u /* GENERIC_WRITE */, 0, nullptr, 2 /* CREATE_ALWAYS */, 0x80, nullptr);
+                        if (fh != INVALID_HANDLE_VALUE) k32<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(fh);
+                    }
+                }
+            }
+            return TRUE;
+        });
+    }
+    if (flags & (SPINST_INIFILES | SPINST_INI2REG | SPINST_LOGCONFIG | SPINST_BITREG | SPINST_COPYINF)) {
+        static const char16_t *const keys[] = { u"UpdateInis", u"UpdateIniFields", u"Ini2Reg", u"LogConf", u"BitReg", u"CopyINF" };
         for (const char16_t *k : keys) {
             INFCONTEXT c; ustr key = k;
             if (find_first(h, section, &key, &c)) TT_FIXME("setupapi: %s directives are not carried out\n", u8(key).c_str());
@@ -4163,18 +4270,46 @@ WINAPI DWORD tt_SetupGetFileCompressionInfoA(const char *src, char **actual_out,
     return 0;
 }
 
-BOOL collect_inf_file_list(const ustr *dir_in, DWORD style, std::vector<ustr> &out)
+BOOL collect_inf_file_list(const ustr *dir_in, DWORD style, std::vector<ustr> &out, DWORD &post_err)
 {
+    post_err = 0;
     if (!(style & (INF_STYLE_OLDNT | INF_STYLE_WIN4)) || (style & ~(INF_STYLE_OLDNT | INF_STYLE_WIN4))) {
         set_error(ERR_INVALID_PARAMETER);
         return FALSE;
     }
-    ustr dir = (dir_in && !dir_in->empty()) ? full_path(*dir_in) : (windows_dir() + u"\\inf");
-    char *udir = tt_win_to_unix(u8(dir).c_str());
-    if (!udir) { set_error(ERR_PATH_NOT_FOUND); return FALSE; }
+    if (dir_in && dir_in->empty()) {
+        set_error(ERR_PATH_NOT_FOUND);
+        return FALSE;
+    }
+    ustr dir = dir_in ? full_path(*dir_in) : (windows_dir() + u"\\inf");
+    ustr stripped = dir;
+    while (stripped.size() > 3 && (stripped.back() == u'\\' || stripped.back() == u'/')) stripped.pop_back();
+    char *udir = tt_win_to_unix(u8(stripped).c_str());
+    if (!udir) { post_err = ERR_PATH_NOT_FOUND; return TRUE; }
+    struct stat st;
+    if (stat(udir, &st) == 0) {
+        if (!S_ISDIR(st.st_mode)) {
+            free(udir);
+            set_error(ERR_DIRECTORY);
+            return FALSE;
+        }
+    } else if (errno == ENOENT) {
+        free(udir);
+        post_err = ERR_PATH_NOT_FOUND;
+        return TRUE;
+    } else if (errno == ENOTDIR) {
+        free(udir);
+        set_error(ERR_DIRECTORY);
+        return FALSE;
+    }
     DIR *d = opendir(udir);
+    int saved_errno = errno;
     free(udir);
-    if (!d) { set_error(errno == ENOENT ? ERR_PATH_NOT_FOUND : tt_errno_to_win(errno)); return FALSE; }
+    if (!d) {
+        if (saved_errno == ENOENT) { post_err = ERR_PATH_NOT_FOUND; return TRUE; }
+        set_error(saved_errno == ENOTDIR ? ERR_DIRECTORY : tt_errno_to_win(saved_errno));
+        return FALSE;
+    }
     struct dirent *de;
     while ((de = readdir(d))) {
         size_t nl = strlen(de->d_name);
@@ -4183,13 +4318,12 @@ BOOL collect_inf_file_list(const ustr *dir_in, DWORD style, std::vector<ustr> &o
         if (!wn) continue;
         ustr fname = wz(wn);
         free(wn);
-        ustr fp = join(dir, fname);
+        ustr fp = join(stripped, fname);
         DWORD err = 0;
-        Inf *inf = parse_inf(fp, style, nullptr, err);
-        if (inf) {
-            if (inf->style & style) out.push_back(fname);
-            delete inf;
-        }
+        Inf *inf = parse_inf(fp, INF_STYLE_WIN4 | INF_STYLE_OLDNT, nullptr, err);
+        DWORD fstyle = (inf && inf->style == INF_STYLE_WIN4) ? INF_STYLE_WIN4 : INF_STYLE_OLDNT;
+        delete inf;
+        if (fstyle & style) out.push_back(fname);
     }
     closedir(d);
     std::sort(out.begin(), out.end());
@@ -4202,15 +4336,16 @@ WINAPI BOOL tt_SetupGetInfFileListW(const WCHAR *dir, DWORD style, WCHAR *buf, D
     ustr d;
     if (dir && !probe_wstr_in(dir, d)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     std::vector<ustr> files;
-    if (!collect_inf_file_list(dir ? &d : nullptr, style, files)) return FALSE;
+    DWORD post_err = 0;
+    if (!collect_inf_file_list(dir ? &d : nullptr, style, files, post_err)) return FALSE;
     ustr msz;
     for (const ustr &f : files) { msz += f; msz.push_back(u'\0'); }
     msz.push_back(u'\0');
     if (req) *req = (DWORD)msz.size();
-    if (!buf) { set_error(0); return TRUE; }
+    if (!buf) { set_error(post_err); return TRUE; }
     if (size < msz.size()) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; }
     memcpy(buf, msz.data(), msz.size() * sizeof(WCHAR));
-    set_error(0);
+    set_error(post_err);
     return TRUE;
 }
 
@@ -4220,15 +4355,16 @@ WINAPI BOOL tt_SetupGetInfFileListA(const char *dir, DWORD style, char *buf, DWO
     ustr d;
     if (dir && !probe_astr_in(dir, d)) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
     std::vector<ustr> files;
-    if (!collect_inf_file_list(dir ? &d : nullptr, style, files)) return FALSE;
+    DWORD post_err = 0;
+    if (!collect_inf_file_list(dir ? &d : nullptr, style, files, post_err)) return FALSE;
     std::string msz;
     for (const ustr &f : files) { msz += u16_to_ansi(f); msz.push_back('\0'); }
     msz.push_back('\0');
     if (req) *req = (DWORD)msz.size();
-    if (!buf) { set_error(0); return TRUE; }
+    if (!buf) { set_error(post_err); return TRUE; }
     if (size < msz.size()) { set_error(ERR_INSUFFICIENT_BUFFER); return FALSE; }
     memcpy(buf, msz.data(), msz.size());
-    set_error(0);
+    set_error(post_err);
     return TRUE;
 }
 
@@ -4498,14 +4634,22 @@ BOOL install_file_ex_impl(void *hinf, INFCONTEXT *ctx, const ustr *src_file_in, 
         ustr root = (src_root_in && !src_root_in->empty()) ? *src_root_in : (h ? dir_of(h->path) : ustr());
         if (!(copy_style & SP_COPY_SOURCEPATH_ABSOLUTE) && h) {
             SourceInfo si = source_info(h, src_file);
-            if (si.found) {
-                if (!si.path.empty()) root = join(root, si.path);
-                if (!si.subdir.empty()) root = join(root, si.subdir);
-            }
+            if (si.found && !si.subdir.empty()) root = join(root, si.subdir);
         }
         src_path = join(root, src_file);
     }
-    ustr dst_path = full_path(dst_name);
+    ustr dst_path;
+    bool dst_abs = (dst_name.size() >= 2 && dst_name[1] == u':') || (!dst_name.empty() && (dst_name[0] == u'\\' || dst_name[0] == u'/'));
+    if (h && !dst_abs) {
+        ustr sec;
+        if (ctx && tt_mem_readable(ctx, sizeof(INFCONTEXT))) {
+            Inf *ci = inf_of(ctx->CurrentInf ? ctx->CurrentInf : ctx->Inf);
+            if (ci && ctx->Section < ci->sections.size()) sec = ci->sections[ctx->Section].name;
+        }
+        dst_path = full_path(join(dest_dir(h, sec), dst_name));
+    } else {
+        dst_path = full_path(dst_name);
+    }
 
     /* Invoke optional callback strictly outside any mutex */
     FILEPATHS_W fp = { wc(dst_path), wc(src_path), 0, 0 };
@@ -4518,6 +4662,11 @@ BOOL install_file_ex_impl(void *hinf, INFCONTEXT *ctx, const ustr *src_file_in, 
     DWORD err = 0;
     if (!in_drive_c(dst_path)) {
         err = ERR_ACCESS_DENIED;
+    } else if (!exists(dst_path) && (copy_style & SP_COPY_REPLACEONLY)) {
+        /* Windows returns FALSE with ERROR_SUCCESS when SP_COPY_REPLACEONLY skips a missing destination */
+        if (cb) cb(cb_ctx, SPFILENOTIFY_ENDCOPY, (UINT_PTR)&fp, 0);
+        set_error(0);
+        return FALSE;
     } else {
         make_dirs(dir_of(dst_path));
         ustr copy_src = src_path;
@@ -4600,18 +4749,25 @@ BOOL install_services_impl(void *hinf, const ustr &section, DWORD flags)
                                   const WCHAR *, const WCHAR *, DWORD *, const WCHAR *, const WCHAR *, const WCHAR *);
     typedef HANDLE (WINAPI *os_t)(HANDLE, const WCHAR *, DWORD);
     typedef BOOL (WINAPI *ds_t)(HANDLE);
+    typedef BOOL (WINAPI *ss_t)(HANDLE, DWORD, const WCHAR **);
     typedef BOOL (WINAPI *csh_t)(HANDLE);
 
     auto open_scm = adv<oscm_t>("OpenSCManagerW");
     auto create_svc = adv<cs_t>("CreateServiceW");
     auto open_svc = adv<os_t>("OpenServiceW");
     auto del_svc = adv<ds_t>("DeleteService");
+    auto start_svc = adv<ss_t>("StartServiceW");
     auto close_svc = adv<csh_t>("CloseServiceHandle");
 
     HANDLE scm = open_scm ? open_scm(nullptr, nullptr, 0xF003F /* SC_MANAGER_ALL_ACCESS */) : nullptr;
 
     INFCONTEXT c;
-    ustr del_key = u"DelService";
+    if (!find_first(h, section, nullptr, &c)) {
+        if (scm && close_svc) close_svc(scm);
+        set_error(E_SECTION_NOT_FOUND);
+        return FALSE;
+    }
+    ustr del_key = u"DelService", add_key = u"AddService";
     if (scm && find_first(h, section, &del_key, &c)) {
         do {
             WCHAR sname[MAX_PATH_] = {};
@@ -4624,28 +4780,50 @@ BOOL install_services_impl(void *hinf, const ustr &section, DWORD flags)
         } while (tt_SetupFindNextMatchLineW(&c, wc(del_key), &c));
     }
 
-    ustr add_key = u"AddService";
-    if (scm && find_first(h, section, &add_key, &c)) {
+    if (find_first(h, section, &add_key, &c)) {
         do {
             WCHAR sname[MAX_PATH_] = {}, ssec[MAX_PATH_] = {};
-            if (!tt_SetupGetStringFieldW(&c, 1, sname, MAX_PATH_, nullptr) || !*sname) continue;
-            if (!tt_SetupGetStringFieldW(&c, 3, ssec, MAX_PATH_, nullptr) || !*ssec) continue;
+            INT add_flags = 0;
+            tt_SetupGetIntField(&c, 2, &add_flags);
+            if (!tt_SetupGetStringFieldW(&c, 1, sname, MAX_PATH_, nullptr) || !*sname) {
+                /* Empty service name (e.g. AddService=,2) represents a NULL driver */
+                continue;
+            }
+            if (!tt_SetupGetStringFieldW(&c, 3, ssec, MAX_PATH_, nullptr) || !*ssec) {
+                if (scm && close_svc) close_svc(scm);
+                set_error(E_BAD_SERVICE_INSTALLSECT);
+                return FALSE;
+            }
             ustr sec_name = wz(ssec);
+            if (!inf_has_section(h, sec_name)) {
+                if (scm && close_svc) close_svc(scm);
+                set_error(E_BAD_SERVICE_INSTALLSECT);
+                return FALSE;
+            }
             INFCONTEXT sc;
-            INT stype = 0x10 /* SERVICE_WIN32_OWN_PROCESS */, start_t = 3 /* SERVICE_DEMAND_START */, err_ctl = 1;
+            INT stype = 0, start_t = 0, err_ctl = 0;
             WCHAR disp[MAX_PATH_] = {}, bin[MAX_PATH_] = {}, grp[MAX_PATH_] = {};
             ustr k;
-            k = u"ServiceType"; if (find_first(h, sec_name, &k, &sc)) tt_SetupGetIntField(&sc, 1, &stype);
-            k = u"StartType"; if (find_first(h, sec_name, &k, &sc)) tt_SetupGetIntField(&sc, 1, &start_t);
-            k = u"ErrorControl"; if (find_first(h, sec_name, &k, &sc)) tt_SetupGetIntField(&sc, 1, &err_ctl);
+            k = u"ServiceType"; bool got_type = find_first(h, sec_name, &k, &sc) && tt_SetupGetIntField(&sc, 1, &stype);
+            k = u"StartType"; bool got_start = find_first(h, sec_name, &k, &sc) && tt_SetupGetIntField(&sc, 1, &start_t);
+            k = u"ErrorControl"; bool got_err = find_first(h, sec_name, &k, &sc) && tt_SetupGetIntField(&sc, 1, &err_ctl);
+            k = u"ServiceBinary"; bool got_bin = find_first(h, sec_name, &k, &sc) && tt_SetupGetStringFieldW(&sc, 1, bin, MAX_PATH_, nullptr) && bin[0];
+            if (!got_type || !got_start || !got_err || !got_bin) {
+                if (scm && close_svc) close_svc(scm);
+                set_error(E_BAD_SERVICE_INSTALLSECT);
+                return FALSE;
+            }
             k = u"DisplayName"; if (find_first(h, sec_name, &k, &sc)) tt_SetupGetStringFieldW(&sc, 1, disp, MAX_PATH_, nullptr);
-            k = u"ServiceBinary"; if (find_first(h, sec_name, &k, &sc)) tt_SetupGetStringFieldW(&sc, 1, bin, MAX_PATH_, nullptr);
             k = u"LoadOrderGroup"; if (find_first(h, sec_name, &k, &sc)) tt_SetupGetStringFieldW(&sc, 1, grp, MAX_PATH_, nullptr);
-            if (HANDLE s = create_svc(scm, sname, disp[0] ? disp : sname, 0xF01FF,
-                                      (DWORD)stype, (DWORD)start_t, (DWORD)err_ctl,
-                                      bin[0] ? bin : nullptr, grp[0] ? grp : nullptr,
-                                      nullptr, nullptr, nullptr, nullptr)) {
-                close_svc(s);
+            if (scm) {
+                if (HANDLE s = create_svc(scm, sname, disp[0] ? disp : sname, 0xF01FF,
+                                          (DWORD)stype, (DWORD)start_t, (DWORD)err_ctl,
+                                          bin[0] ? bin : nullptr, grp[0] ? grp : nullptr,
+                                          nullptr, nullptr, nullptr, nullptr)) {
+                    if ((add_flags & 0x800 /* SPSVCINST_STARTSERVICE */) && start_svc)
+                        start_svc(s, 0, nullptr);
+                    close_svc(s);
+                }
             }
         } while (tt_SetupFindNextMatchLineW(&c, wc(add_key), &c));
     }
@@ -4682,8 +4860,6 @@ void install_hinf_section_impl(HANDLE hwnd, const ustr &cmdline)
     while (i < cmdline.size() && is_space(cmdline[i])) i++;
     ustr inf_path = cmdline.substr(i);
     while (!inf_path.empty() && is_space(inf_path.back())) inf_path.pop_back();
-    if (inf_path.size() >= 2 && inf_path.front() == u'"' && inf_path.back() == u'"')
-        inf_path = inf_path.substr(1, inf_path.size() - 2);
     if (section.empty() || inf_path.empty()) return;
 
     void *h = open_inf(inf_path, INF_STYLE_WIN4 | INF_STYLE_OLDNT, nullptr);
@@ -4693,9 +4869,42 @@ void install_hinf_section_impl(HANDLE hwnd, const ustr &cmdline)
     size_t ext_pos = 0;
     bool has_ext = false;
     resolve_actual_section(h, section, nullptr, actual_sec, ext_pos, has_ext);
-    UINT flags = SPINST_FILES | SPINST_REGISTRY | SPINST_REGSVR | SPINST_UNREGSVR;
-    install_section(hwnd, h, actual_sec, flags, nullptr, dir_of(full_path(inf_path)), SP_COPY_NEWER_OR_SAME,
+    ustr src_root = dir_of(full_path(inf_path));
+    UINT flags = SPINST_FILES | SPINST_REGISTRY | SPINST_REGSVR | SPINST_UNREGSVR | SPINST_PROFILEITEMS;
+    install_section(hwnd, h, actual_sec, flags, nullptr, src_root, SP_COPY_NEWER_OR_SAME,
                     tt_SetupDefaultQueueCallbackW, ctx);
+    Inf *hi = inf_of(h);
+    std::vector<ustr> inc_files, need_secs;
+    if (hi) {
+        each_value(hi, actual_sec, u"Include", [&](const ustr &v) { inc_files.push_back(v); return TRUE; });
+        each_value(hi, actual_sec, u"Needs", [&](const ustr &v) { need_secs.push_back(v); return TRUE; });
+    }
+    std::vector<void *> inc_handles;
+    for (const ustr &inc : inc_files) {
+        void *ih = open_inf(inc, INF_STYLE_WIN4 | INF_STYLE_OLDNT, nullptr);
+        if (ih == (void *)-1) ih = open_inf(join(src_root, inc), INF_STYLE_WIN4 | INF_STYLE_OLDNT, nullptr);
+        if (ih != (void *)-1) inc_handles.push_back(ih);
+    }
+    if (!need_secs.empty()) {
+        for (const ustr &ns : need_secs) {
+            if (hi && inf_has_section(hi, ns))
+                install_section(hwnd, h, ns, flags, nullptr, src_root, SP_COPY_NEWER_OR_SAME, tt_SetupDefaultQueueCallbackW, ctx);
+            else {
+                for (void *ih : inc_handles) {
+                    if (inf_has_section(inf_of(ih), ns)) {
+                        install_section(hwnd, ih, ns, flags, nullptr, src_root, SP_COPY_NEWER_OR_SAME, tt_SetupDefaultQueueCallbackW, ctx);
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        for (void *ih : inc_handles) {
+            if (inf_has_section(inf_of(ih), actual_sec))
+                install_section(hwnd, ih, actual_sec, flags, nullptr, src_root, SP_COPY_NEWER_OR_SAME, tt_SetupDefaultQueueCallbackW, ctx);
+        }
+    }
+    for (void *ih : inc_handles) tt_SetupCloseInfFile(ih);
     ustr svc_sec = actual_sec + u".Services";
     if (inf_has_section(inf_of(h), svc_sec)) install_services_impl(h, svc_sec, 0);
     else if (has_ext && inf_has_section(inf_of(h), section + u".Services")) install_services_impl(h, section + u".Services", 0);
@@ -5037,17 +5246,6 @@ WINAPI BOOL tt_SetupQueueCopyIndirectW(SP_FILE_COPY_PARAMS_W_ *params)
     if (params->TargetDirectory && !probe_wstr_in(params->TargetDirectory, dst_dir)) return FALSE;
     if (params->TargetFilename && !probe_wstr_in(params->TargetFilename, dst_file)) return FALSE;
     if (params->SecurityDescriptor && !probe_wstr_in(params->SecurityDescriptor, sddl)) return FALSE;
-    if (params->LayoutInf) {
-        Inf *linf = inf_of(params->LayoutInf);
-        if (!linf) { set_error(ERR_INVALID_HANDLE); return FALSE; }
-        SourceInfo si = source_info(linf, file);
-        if (si.found) {
-            if (path.empty()) path = si.subdir;
-            if (desc.empty()) desc = si.desc;
-            if (tag.empty()) tag = si.tag;
-            if (!si.path.empty()) root = root.empty() ? si.path : join(root, si.path);
-        }
-    }
     return queue_copy(params->QueueHandle, root, path, file, desc, tag, dst_dir, dst_file, params->CopyStyle);
 }
 

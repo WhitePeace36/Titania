@@ -28,6 +28,7 @@
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <unordered_set>
 #include <sys/un.h>
 #include <unistd.h>
 #include <unordered_map>
@@ -117,6 +118,22 @@ bool local_address(const std::string &a)
     DWORD n = sizeof host;
     if (fn<gcn_t>("kernel32", "GetComputerNameA")(host, &n)) return lower(s) == lower(host);
     return false;
+}
+
+static pthread_mutex_t g_rpc_bufs_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_set<void *> g_rpc_bufs;
+static void rpc_buf_track(void *p)
+{
+    if (!p) return;
+    tt::ScopedLock l(g_rpc_bufs_lock);
+    g_rpc_bufs.insert(p);
+}
+static void rpc_buf_free(void *p)
+{
+    if (!p) return;
+    bool owned = false;
+    { tt::ScopedLock l(g_rpc_bufs_lock); owned = g_rpc_bufs.erase(p) > 0; }
+    if (owned) tt_heap_free(p);
 }
 
 struct Conn { int fd = -1; };
@@ -381,7 +398,7 @@ bool serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
         t_call = outer;
     }
     uint8_t *reply = st || msg.Buffer == payload ? nullptr : (uint8_t *)msg.Buffer;
-    if (st && msg.Buffer && msg.Buffer != payload) tt_heap_free(msg.Buffer);   /* a /Os stub that faulted after I_RpcGetBuffer */
+    if (st && msg.Buffer && msg.Buffer != payload) rpc_buf_free(msg.Buffer);   /* a /Os stub that faulted after I_RpcGetBuffer */
     uint32_t rlen = (!st && reply) ? msg.BufferLength : 0;
     RepHdr r = { (uint32_t)sizeof(RepHdr) + rlen, st ? T_FAULT : T_REPLY, st, 0 };
     /* (test hook, tests/run_tests.sh rpcndr: the reply leaves this many ms late, a server's exit must still wait) */
@@ -389,7 +406,7 @@ bool serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
     if (__builtin_expect(reply_delay > 0, 0)) usleep((useconds_t)reply_delay * 1000);
     bool ok = write_all(fd, &r, sizeof r);
     if (ok && rlen) ok = write_all(fd, reply, rlen);
-    if (reply) tt_heap_free(reply);
+    if (reply) rpc_buf_free(reply);
     /* The call is complete once its reply is with the client, as on Windows, where RpcMgmtWaitServerListen and
      * RpcServerUnregisterIf(wait) return after the calls in progress have completed. Bug: it counted as over
      * before the reply was written, so the server of a "stop listening" call (its main thread returning from
@@ -712,6 +729,7 @@ DWORD tt_rpc_send_receive(void *handle, RPC_MESSAGE_ *msg, DWORD *fault)
             b->idle.push_back(fd);
         }
         if (r.type == T_FAULT) { tt_heap_free(p); *fault = r.status ? r.status : RPC_S_CALL_FAILED; msg->Buffer = nullptr; msg->BufferLength = 0; return 0; }
+        rpc_buf_track(p);
         msg->Buffer = p;
         msg->BufferLength = plen;
         return 0;
@@ -1117,14 +1135,16 @@ static WINAPI LONG tt_RpcServerUnregisterIf(const RPC_INTERFACE_ *spec, const GU
     tt::ScopedLock l(srv_lock);
     if (!itfs) return RPC_S_UNKNOWN_IF;
     bool found = false;
+    bool had_any = !itfs->empty();
     for (size_t k = itfs->size(); k-- > 0;) {
         Itf &i = (*itfs)[k];
+        if (!spec && (i.flags & 1 /* RPC_IF_AUTOLISTEN */)) continue;
         if (spec && !(i.spec->InterfaceId.guid == spec->InterfaceId.guid && i.spec->InterfaceId.ver.major == spec->InterfaceId.ver.major)) continue;
         if (mgr && !(i.mgr_type == *mgr)) continue;
         itfs->erase(itfs->begin() + (long)k);
         found = true;
     }
-    if (!found) return RPC_S_UNKNOWN_IF;
+    if (!found) return (!spec && had_any) ? 1716 /* RPC_S_UNKNOWN_MGR_TYPE */ : RPC_S_UNKNOWN_IF;
     if (wait) while (active_calls) pthread_cond_wait(&srv_cond, &srv_lock);
     return 0;
 }
@@ -1295,6 +1315,7 @@ static WINAPI LONG tt_I_RpcBindingInqLocalClientPID(void *h, ULONG *pid)
     ServerCall *c = call_of(h);
     if (!pid) return RPC_S_INVALID_ARG;
     if (!c) return h ? RPC_S_INVALID_BINDING : RPC_S_NO_CALL_ACTIVE;
+    if (lower(c->binding.protseq) != "ncalrpc") return RPC_S_INVALID_BINDING;
     *pid = c->client_pid;
     return 0;
 }
@@ -1365,17 +1386,28 @@ static WINAPI LONG tt_I_RpcGetBuffer(RPC_MESSAGE_ *msg)
     if (!msg) return RPC_S_INVALID_ARG;
     if (msg->BufferLength > 0x7FFFFFF0u) return RPC_S_OUT_OF_MEMORY;
     msg->Buffer = tt_heap_alloc((size_t)msg->BufferLength + 8, true);
-    return msg->Buffer ? 0 : RPC_S_OUT_OF_MEMORY;
+    if (!msg->Buffer) return RPC_S_OUT_OF_MEMORY;
+    rpc_buf_track(msg->Buffer);
+    return 0;
 }
 static WINAPI LONG tt_I_RpcFreeBuffer(RPC_MESSAGE_ *msg)
 {
     if (!msg) return RPC_S_INVALID_ARG;
-    if (msg->Buffer) tt_heap_free(msg->Buffer);
-    msg->Buffer = nullptr;
+    /* Track live RPC buffers so repeated/mixed frees never double-free while keeping msg->Buffer non-NULL (Windows parity) */
+    if (msg->Buffer) rpc_buf_free(msg->Buffer);
     return 0;
 }
 
 /* ---- internal hooks for src/rpcrt4_ext.cpp ---- */
+namespace ndr {
+void *rpc_alloc_buf(size_t len)
+{
+    void *p = tt_heap_alloc(len, true);
+    if (p) rpc_buf_track(p);
+    return p;
+}
+void rpc_free_buf(void *p) { rpc_buf_free(p); }
+}
 LONG tt_rpc_binding_inq_auth(void *h, tt_rpc_auth_snapshot *out)
 {
     if (!out) return RPC_S_INVALID_ARG;
@@ -1414,14 +1446,14 @@ LONG tt_rpc_binding_server_from_client(void *client_h, void **server_out)
 {
     if (!server_out) return RPC_S_INVALID_ARG;
     *server_out = nullptr;
-    Binding *b = binding_of(client_h);
-    if (!b) return RPC_S_INVALID_BINDING;
+    Binding *b = client_h ? binding_of(client_h) : (t_call ? &t_call->binding : nullptr);
+    if (!b) return client_h ? RPC_S_INVALID_BINDING : RPC_S_NO_CALL_ACTIVE;
     Binding *c = new (std::nothrow) Binding;
     if (!c) return RPC_S_OUT_OF_MEMORY;
     {
         tt::ScopedLock l(b->lock);
         c->protseq = b->protseq.empty() ? "ncalrpc" : b->protseq;
-        c->addr = b->addr;
+        c->addr = b->addr.empty() ? "127.0.0.1" : b->addr;
         c->object = b->object;
         c->server = false;
     }

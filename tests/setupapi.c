@@ -379,7 +379,8 @@ static void test_install(const char *dir)
     CHECK(!exists(T "\\dst\\gone.txt"));
     CHECK(read_text(T "\\dst\\new.txt", b, sizeof b) && !strcmp(b, "renamed") && !exists(T "\\dst\\old.txt"));
     CHECK(notes[SPFILENOTIFY_STARTQUEUE] == 1 && notes[SPFILENOTIFY_ENDQUEUE] == 1 && notes[SPFILENOTIFY_STARTSUBQUEUE] == 3);
-    CHECK(notes[SPFILENOTIFY_STARTCOPY] == 6 && notes[SPFILENOTIFY_ENDCOPY] == 6 && notes[SPFILENOTIFY_STARTDELETE] == 2 && notes[SPFILENOTIFY_STARTRENAME] == 1);
+    /* Windows deduplicates identical target paths in a file queue (CopyFiles=@one.txt duplicates Files1's one.txt) */
+    CHECK(notes[SPFILENOTIFY_STARTCOPY] == 5 && notes[SPFILENOTIFY_ENDCOPY] == 5 && notes[SPFILENOTIFY_STARTDELETE] == 2 && notes[SPFILENOTIFY_STARTRENAME] == 1);
     CHECK(notes[SPFILENOTIFY_NEEDMEDIA] == 3);   /* once per source medium */
     CHECK(notes[SPFILENOTIFY_DELETEERROR] == 1);  /* never-there.txt: the default callback skips it */
     {
@@ -939,7 +940,7 @@ static void test_devenum_cfgmgr32(void)
             free(bufW2);
         }
         CHECK(CM_Get_Device_ID_ListA(NULL, bufA, 1, 0) == CR_BUFFER_SMALL);
-        CHECK(CM_Get_Device_ID_ListA(NULL, bufA, 0, 0) == CR_BUFFER_SMALL);
+        CHECK(CM_Get_Device_ID_ListA(NULL, bufA, 0, 0) == CR_INVALID_POINTER);
         CHECK(CM_Get_Device_ID_ListA(NULL, NULL, szA, 0) == CR_INVALID_POINTER);
         CHECK(CM_Get_Device_ID_List_ExA(NULL, bufA, szA, 0, bogus) == CR_ACCESS_DENIED);
         CHECK(CM_Get_Device_ID_List_ExW(NULL, bufW, szW, 0, bogus) == CR_ACCESS_DENIED);
@@ -1347,11 +1348,12 @@ static void test_devenum_cfgmgr32(void)
 
         /* CM_Get_Device_Interface_List_Ex & Property_ExW & Property_KeysW */
         {
+            /* Newly created interfaces start inactive (Flags == 0); ALL_DEVICES enumerates them */
             ULONG ls = 0;
-            CHECK(CM_Get_Device_Interface_List_Size_ExA(&ls, (GUID *)&g_if1, NULL, 0, NULL) == CR_SUCCESS && ls > 10);
-            CHECK(CM_Get_Device_Interface_List_Size_ExA(&ls, (GUID *)&g_if1, NULL, 0, bogus) == CR_ACCESS_DENIED);
+            CHECK(CM_Get_Device_Interface_List_Size_ExA(&ls, (GUID *)&g_if1, NULL, CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES, NULL) == CR_SUCCESS && ls > 10);
+            CHECK(CM_Get_Device_Interface_List_Size_ExA(&ls, (GUID *)&g_if1, NULL, CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES, bogus) == CR_ACCESS_DENIED);
             char *ib = calloc(ls + 2, 1);
-            CHECK(CM_Get_Device_Interface_List_ExA((GUID *)&g_if1, NULL, ib, ls, 0, NULL) == CR_SUCCESS && !_stricmp(ib, det->DevicePath));
+            CHECK(CM_Get_Device_Interface_List_ExA((GUID *)&g_if1, NULL, ib, ls, CM_GET_DEVICE_INTERFACE_LIST_ALL_DEVICES, NULL) == CR_SUCCESS && !_stricmp(ib, det->DevicePath));
             free(ib);
 
             WCHAR wp[512];
@@ -1684,10 +1686,11 @@ static void test_devenum_topic386(void)
             }
             CHECK(saw_str && saw_u32);
 
-            /* Delete (PropertyBuffer == NULL && PropertyBufferSize == 0) */
+            /* Delete requires DEVPROP_TYPE_EMPTY or DEVPROP_TYPE_NULL (non-empty type + NULL buf -> ERROR_INVALID_USER_BUFFER) */
             CHECK(pSetDevProp(set, &di, &k_custom_str, DEVPROP_TYPE_EMPTY, NULL, 0, 0));
             CHECK(!pGetDevProp(set, &di, &k_custom_str, &pt, (BYTE *)wbuf, sizeof wbuf, &req, 0) && GetLastError() == ERROR_NOT_FOUND);
-            CHECK(pSetDevProp(set, &di, &k_custom_u32, DEVPROP_TYPE_UINT32, NULL, 0, 0));
+            CHECK(!pSetDevProp(set, &di, &k_custom_u32, DEVPROP_TYPE_UINT32, NULL, 0, 0) && GetLastError() == ERROR_INVALID_USER_BUFFER);
+            CHECK(pSetDevProp(set, &di, &k_custom_u32, DEVPROP_TYPE_NULL, NULL, 0, 0));
             CHECK(!pGetDevProp(set, &di, &k_custom_u32, &pt, (BYTE *)&got_u, sizeof got_u, &req, 0) && GetLastError() == ERROR_NOT_FOUND);
         }
 
@@ -1831,11 +1834,13 @@ static void test_devenum_topic386(void)
             }
             CHECK(SetupDiDestroyDriverInfoList(set, NULL, SPDIT_CLASSDRIVER));
 
-            /* RemoveDeviceInterface & RemoveDevice */
+            /* RemoveDeviceInterface marks SPINT_REMOVED while remaining enumerable until DeleteDeviceInterfaceData */
             CHECK(SetupDiRemoveDeviceInterface(set, &ifd));
             CHECK((ifd.Flags & SPINT_REMOVED) && !(ifd.Flags & SPINT_ACTIVE));
-            CHECK(!SetupDiRemoveDeviceInterface(set, &ifd) && GetLastError() == ERROR_NO_SUCH_DEVICE_INTERFACE);
             SP_DEVICE_INTERFACE_DATA tmp_if = { sizeof tmp_if };
+            CHECK(SetupDiEnumDeviceInterfaces(set, &di, &g_if_t, 0, &tmp_if) && (tmp_if.Flags & SPINT_REMOVED));
+            CHECK(SetupDiDeleteDeviceInterfaceData(set, &ifd));
+            CHECK(!SetupDiRemoveDeviceInterface(set, &ifd) && GetLastError() == ERROR_NO_SUCH_DEVICE_INTERFACE);
             CHECK(!SetupDiEnumDeviceInterfaces(set, &di, &g_if_t, 0, &tmp_if) && GetLastError() == ERROR_NO_MORE_ITEMS);
 
             CHECK(SetupDiRemoveDevice(set, &di));

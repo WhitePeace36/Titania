@@ -117,6 +117,7 @@ static const GUID DEVPKEY_IFACE = { 0x026e516e, 0xb814, 0x414b, { 0x83, 0xcd, 0x
 static const GUID DEVPKEY_IFACE_HID = { 0xcbf38310, 0x4a17, 0x4310, { 0xa1, 0xeb, 0x24, 0x7f, 0x0b, 0x67, 0x59, 0x3b } };   /* 2 page, 3 usage, 4 ro, 5 vid, 6 pid, 7 ver */
 static const GUID DEVPKEY_CLASS_NAME = { 0x259abffc, 0x50a7, 0x47ce, { 0xaf, 0x08, 0x68, 0xc9, 0xa7, 0xd7, 0x33, 0x66 } };  /* 2 desc, 3 class name */
 static const GUID DEVPKEY_CLASS_REG  = { 0x4321918b, 0xf69e, 0x470d, { 0xa5, 0xde, 0x4d, 0x88, 0xc7, 0x5a, 0xd2, 0x4b } };  /* 19..29 class reg props */
+static const GUID DEVPKEY_DRIVER     = { 0xa8b865dd, 0x2e3d, 0x4094, { 0xad, 0x97, 0xe5, 0x93, 0xa7, 0x0c, 0x75, 0xd6 } };  /* 2 date, 3 ver, 4 desc, 5 inf, 9 provider */
 
 static const GUID *const builtin_iface_classes[] = {
     &GUID_DEVINTERFACE_HID, &GUID_DEVINTERFACE_XUSB, &GUID_DEVINTERFACE_MONITOR, &GUID_DEVINTERFACE_DISPLAY_ADAPTER,
@@ -201,12 +202,14 @@ struct Node {
     bool registered = true;       /* false for SetupDiCreateDeviceInfo before SetupDiRegisterDeviceInfo */
     bool removed = false;         /* true after SetupDiRemoveDevice on K_CUSTOM: ID may be recreated */
     bool disabled = false;        /* true after SetupDiChangeState(DICS_DISABLE) */
+    bool seeded_reg = false;      /* true once built-in Enum/Class registry keys are seeded */
 };
 struct CustomIface {
     int ni;
     GUID cls;
     std::string ref;
     bool active;
+    bool removed = false;
 };
 constexpr ULONG_PTR CUSTOM_IFACE_TAG = 0x40000000u;
 /* the device interface class a node exposes, or NULL */
@@ -306,7 +309,7 @@ std::string hid_prefix(const tt_hid_dev *d)
 std::string hid_id(const tt_hid_dev *d, int c, bool ig)
 {
     std::string col = d->ncoll > 1 ? fmt("&Col%02d", c + 1) : "";
-    return fmt("%s%s%s\\8&%08X&0&%04X", hid_prefix(d).c_str(), ig ? "&IG_00" : "", col.c_str(), d->hash, c);
+    return fmt("%s%s%s\\8&%08x&0&%04x", hid_prefix(d).c_str(), ig ? "&IG_00" : "", col.c_str(), d->hash, c);
 }
 /* the physical position of a pad: the USB device above its input device, else the input device itself (virtual
  * pads), else its node; never the connection counter, so a pad that comes back keeps its names */
@@ -318,6 +321,7 @@ std::string pad_position(const tt_joy_info &j)
     return pos.empty() ? std::string(j.path) : pos;
 }
 
+void seed_builtin_nodes(const std::vector<int> &nis);
 /* rescan and bring the tree up to date (cached via watcher inotify dirty gen, or 50 ms TTL when watcher isn't running) */
 void sync_nodes(bool force = false)
 {
@@ -354,6 +358,8 @@ void sync_nodes(bool force = false)
         int di = hid_of_input(j.syspath, n);
         if (di >= 0 && xinput_served(j)) ig[(size_t)di] = 1;
     }
+    std::vector<int> to_seed;
+    {
     tt::ScopedLock l(nodes_lock);
     if (nodes.empty()) nodes.push_back({ "HTREE\\ROOT\\0", -1, K_ROOT, -1, -1, true, true, nullptr, nullptr, nullptr });
     for (size_t i = 1; i < nodes.size(); i++) if (nodes[i].kind != K_CUSTOM) nodes[i].present = false;
@@ -382,7 +388,7 @@ void sync_nodes(bool force = false)
     for (size_t i = 1; i < nodes.size(); i++) if (nodes[i].kind == K_HID && nodes[i].present) { has_hid = true; break; }
     if (!has_hid) {
         int bus = add_node_locked("ROOT\\VID_0000&PID_0000\\00000000", 0, K_BUS, -1, -1);
-        int vhid = add_node_locked("HID\\VID_0000&PID_0000\\8&00000000&0&0000", bus, K_HID, -1, 0);
+        int vhid = add_node_locked("HID\\VID_0000&PID_0000\\8&0000000a&0&0000", bus, K_HID, -1, 0);
         nodes[bus].registered = true;
         nodes[vhid].registered = true;
     } else {
@@ -423,6 +429,14 @@ void sync_nodes(bool force = false)
         int mn = add_node_locked(tt_display_monitor_id(m), an, K_MONITOR, i, -1);
         nodes[mn].mon = std::make_shared<const tt_display_mon>(m);
     }
+    for (size_t i = 1; i < nodes.size(); i++) {
+        if (nodes[i].kind != K_CUSTOM && nodes[i].registered && !nodes[i].seeded_reg) {
+            nodes[i].seeded_reg = true;
+            to_seed.push_back((int)i);
+        }
+    }
+    }
+    if (!to_seed.empty()) seed_builtin_nodes(to_seed);
     uint64_t now = sync_now_ms();
     __atomic_store_n(&sync_last_ms, now ? now : 1, __ATOMIC_RELEASE);
     __atomic_store_n(&sync_clean_gen, target, __ATOMIC_RELEASE);
@@ -462,6 +476,7 @@ struct IfaceRef {
     std::string ref;
     bool active = false;
     ULONG_PTR token = 0;   /* builtin: ni + 1; custom: CUSTOM_IFACE_TAG | (ci + 1) */
+    bool removed = false;
 };
 bool resolve_iface_token(ULONG_PTR token, IfaceRef &out)
 {
@@ -472,14 +487,14 @@ bool resolve_iface_token(ULONG_PTR token, IfaceRef &out)
         if (ci >= custom_ifaces.size()) return false;
         const CustomIface &c = custom_ifaces[ci];
         if (c.ni < 0 || (size_t)c.ni >= nodes.size()) return false;
-        out = { c.ni, c.cls, c.ref, c.active && nodes[c.ni].present, token };
+        out = { c.ni, c.cls, c.ref, c.active && nodes[c.ni].present, token, c.removed };
         return true;
     }
     size_t ni = (size_t)token - 1;
     if (ni >= nodes.size()) return false;
     const GUID *ic = iface_class(nodes[ni].kind);
     if (!ic) return false;
-    out = { (int)ni, *ic, "", nodes[ni].present, token };
+    out = { (int)ni, *ic, "", nodes[ni].present, token, false };
     return true;
 }
 bool find_iface_ex(const char *path, bool sync, IfaceRef &out)
@@ -791,7 +806,20 @@ void node_info(const Node &n, Info &i)
         return;
     }
     tt_hid_dev *d = tt_hid_get(n.dev);
-    if (!d) return;
+    if (!d) {
+        if (n.kind == K_HID) {
+            i.cls = GUID_HIDCLASS; i.cls_name = "HIDClass"; i.bus = GUID_BUS_HID;
+            i.desc = "HID-compliant device";
+            std::string base = n.id.substr(0, n.id.rfind('\\'));
+            i.hwids = { base + "&REV_0000", base };
+            i.compat = { "HID_DEVICE_UP:0001_U:0000", "HID_DEVICE" };
+        } else if (n.kind == K_BUS) {
+            i.cls = GUID_HIDCLASS; i.cls_name = "HIDClass"; i.bus = GUID_BUS_HID;
+            i.desc = "HID Device";
+            i.hwids = { n.id.substr(0, n.id.rfind('\\')) };
+        }
+        return;
+    }
     std::string ifcls = fmt("Class_%02X&SubClass_%02X&Prot_%02X", d->if_class[0], d->if_class[1], d->if_class[2]);
     std::string ifcls2 = fmt("Class_%02X&SubClass_%02X", d->if_class[0], d->if_class[1]), ifcls3 = fmt("Class_%02X", d->if_class[0]);
     switch (n.kind) {
@@ -857,6 +885,39 @@ int class_ordinal(int ni)
     for (int i = 0; i < ni; i++) { Info o; node_info(node_copy(i), o); if (guid_eq(o.cls, mine.cls)) k++; }
     return k;
 }
+void seed_builtin_nodes(const std::vector<int> &nis)
+{
+    tt_reg_system reg_sys_;
+    auto write_sz = [](const std::string &path, const char *name, const std::string &val) {
+        DWORD n = put_w(val, NULL, 0);
+        std::vector<WCHAR> w(n);
+        put_w(val, w.data(), n);
+        reg_write_val(HKEY_LOCAL_MACHINE_, path, name, 1 /* REG_SZ */, (const BYTE *)w.data(), n * 2);
+    };
+    for (int ni : nis) {
+        Node nd = node_copy(ni);
+        Info inf; node_info(nd, inf);
+        std::string cls_s = guid_str(inf.cls);
+        std::string drv = cls_s + fmt("\\%04d", class_ordinal(ni));
+        std::string ep = "SYSTEM\\ControlSet001\\Enum\\" + nd.id;
+        HANDLE tmp = NULL;
+        if (!reg_open_or_create(HKEY_LOCAL_MACHINE_, ep + "\\Device Parameters", 0x20006, false, &tmp))
+            ((reg_close_t)tt_builtin_lookup("advapi32", "RegCloseKey"))(tmp);
+        write_sz(ep, "Driver", drv);
+        if (!inf.cls_name.empty()) write_sz(ep, "Class", inf.cls_name);
+        write_sz(ep, "ClassGUID", cls_s);
+        if (!inf.desc.empty()) write_sz(ep, "DeviceDesc", inf.desc);
+        if (!inf.mfg.empty()) write_sz(ep, "Mfg", inf.mfg);
+        std::string dp = "SYSTEM\\ControlSet001\\Control\\Class\\" + drv;
+        write_sz(dp, "DriverDate", "6-21-2006");
+        uint64_t ft = 127953216000000000ULL;
+        reg_write_val(HKEY_LOCAL_MACHINE_, dp, "DriverDateData", 3 /* REG_BINARY */, (const BYTE *)&ft, 8);
+        write_sz(dp, "DriverVersion", "10.0.26100.1");
+        write_sz(dp, "DriverDesc", inf.desc.empty() ? "Generic Device" : inf.desc);
+        write_sz(dp, "ProviderName", "Microsoft");
+        write_sz(dp, "InfPath", nd.kind == K_ADAPTER ? "display.inf" : nd.kind == K_MONITOR ? "monitor.inf" : "input.inf");
+    }
+}
 
 /* ---- unified device & class registry property tables ---- */
 struct RegPropSpec { const char *name; DWORD reg_type; bool writable; ULONG devprop_pid; DEVPROPTYPE devprop_type; };
@@ -865,39 +926,39 @@ static const RegPropSpec dev_reg_specs[0x25] = {
     /* 0x01 HARDWAREID */              { "HardwareID", 7, true, 3, 0 },
     /* 0x02 COMPATIBLEIDS */           { "CompatibleIDs", 7, true, 4, 0 },
     /* 0x03 unused */                  { nullptr, 0, false, 0, 0 },
-    /* 0x04 SERVICE */                 { "Service", 1, false, 6, 0 },
+    /* 0x04 SERVICE */                 { "Service", 1, true, 6, 0 },
     /* 0x05 unused */                  { nullptr, 0, false, 0, 0 },
     /* 0x06 unused */                  { nullptr, 0, false, 0, 0 },
     /* 0x07 CLASS */                   { "Class", 1, false, 9, 0 },
-    /* 0x08 CLASSGUID */               { "ClassGUID", 1, false, 10, 0 },
-    /* 0x09 DRIVER */                  { "Driver", 1, false, 11, 0 },
+    /* 0x08 CLASSGUID */               { "ClassGUID", 1, true, 10, DEVPROP_TYPE_GUID },
+    /* 0x09 DRIVER */                  { "Driver", 1, true, 11, 0 },
     /* 0x0A CONFIGFLAGS */             { "ConfigFlags", 4, true, 12, 0 },
-    /* 0x0B MFG */                     { "Mfg", 1, false, 13, 0 },
+    /* 0x0B MFG */                     { "Mfg", 1, true, 13, 0 },
     /* 0x0C FRIENDLYNAME */            { "FriendlyName", 1, true, 14, 0 },
     /* 0x0D LOCATION_INFORMATION */    { "LocationInformation", 1, true, 15, 0 },
-    /* 0x0E PHYSICAL_DEVICE_OBJECT */  { nullptr, 0, false, 0, 0 },
-    /* 0x0F CAPABILITIES */            { "Capabilities", 4, false, 0, 0 },
-    /* 0x10 UI_NUMBER */               { "UINumber", 4, false, 0, 0 },
+    /* 0x0E PHYSICAL_DEVICE_OBJECT */  { nullptr, 1, false, 16, 0 },
+    /* 0x0F CAPABILITIES */            { "Capabilities", 4, false, 17, 0 },
+    /* 0x10 UI_NUMBER */               { "UINumber", 4, false, 18, 0 },
     /* 0x11 UPPERFILTERS */            { "UpperFilters", 7, true, 19, 0 },
     /* 0x12 LOWERFILTERS */            { "LowerFilters", 7, true, 20, 0 },
     /* 0x13 BUSTYPEGUID */             { nullptr, 3, false, 21, 0 },
-    /* 0x14 LEGACYBUSTYPE */           { nullptr, 4, false, 0, 0 },
-    /* 0x15 BUSNUMBER */               { nullptr, 4, false, 0, 0 },
+    /* 0x14 LEGACYBUSTYPE */           { nullptr, 4, false, 22, 0 },
+    /* 0x15 BUSNUMBER */               { nullptr, 4, false, 23, 0 },
     /* 0x16 ENUMERATOR_NAME */         { nullptr, 1, false, 24, 0 },
     /* 0x17 SECURITY */                { "Security", 3, true, 25, DEVPROP_TYPE_SECURITY_DESCRIPTOR },
     /* 0x18 SECURITY_SDS */            { "SecuritySDS", 1, true, 26, DEVPROP_TYPE_SECURITY_DESCRIPTOR_STRING },
     /* 0x19 DEVTYPE */                 { "DeviceType", 4, true, 27, 0 },
     /* 0x1A EXCLUSIVE */               { "Exclusive", 4, true, 28, DEVPROP_TYPE_BOOLEAN },
     /* 0x1B CHARACTERISTICS */         { "DeviceCharacteristics", 4, true, 29, 0 },
-    /* 0x1C ADDRESS */                 { nullptr, 4, false, 0, 0 },
+    /* 0x1C ADDRESS */                 { nullptr, 4, false, 30, 0 },
     /* 0x1D UI_NUMBER_DESC_FORMAT */   { "UINumberDescFormat", 1, true, 31, 0 },
-    /* 0x1E DEVICE_POWER_DATA */       { nullptr, 3, false, 0, 0 },
-    /* 0x1F REMOVAL_POLICY */          { nullptr, 4, false, 0, 0 },
-    /* 0x20 REMOVAL_POLICY_HW_DEF */   { nullptr, 4, false, 0, 0 },
+    /* 0x1E DEVICE_POWER_DATA */       { nullptr, 3, false, 32, 0 },
+    /* 0x1F REMOVAL_POLICY */          { nullptr, 4, false, 33, 0 },
+    /* 0x20 REMOVAL_POLICY_HW_DEF */   { nullptr, 4, false, 34, 0 },
     /* 0x21 REMOVAL_POLICY_OVERRIDE */ { "RemovalPolicyOverride", 4, true, 35, 0 },
-    /* 0x22 INSTALL_STATE */           { nullptr, 4, false, 0, 0 },
+    /* 0x22 INSTALL_STATE */           { nullptr, 4, false, 36, 0 },
     /* 0x23 LOCATION_PATHS */          { nullptr, 7, false, 0, 0 },
-    /* 0x24 BASE_CONTAINERID */        { nullptr, 1, false, 0, 0 },
+    /* 0x24 BASE_CONTAINERID */        { nullptr, 1, false, 38, 0 },
 };
 static const RegPropSpec *class_reg_spec(DWORD spcrp)
 {
@@ -989,7 +1050,14 @@ bool valid_devprop_type_size(DEVPROPTYPE t, const BYTE *buf, DWORD size)
         if (!buf || size < 2 || (size & 1) != 0) return false;
         if (buf[size - 2] != 0 || buf[size - 1] != 0) return false;
         return size == 2 || (buf[size - 4] == 0 && buf[size - 3] == 0);
-    default: return true;
+    case DEVPROP_TYPE_BINARY: case DEVPROP_TYPE_SECURITY_DESCRIPTOR:
+        return buf != nullptr && size > 0;
+    default: {
+        DWORD base = t & 0x0FFFu, mod = t & 0xF000u;
+        if (mod && mod != 0x1000u /* ARRAY */ && mod != 0x2000u /* LIST */) return false;
+        if (base < 2u || base > 0x19u) return false;
+        return buf != nullptr && size > 0;
+    }
     }
 }
 void prop_wstr(Prop &p, const std::string &s, DEVPROPTYPE t = DEVPROP_TYPE_STRING)
@@ -1020,6 +1088,12 @@ void reg_to_prop(const RegPropSpec &sp, DWORD rt, std::vector<uint8_t> &&rv, Pro
         else if (!rv.empty()) v = rv[0];
         prop_val(p, DEVPROP_TYPE_BOOLEAN, (BYTE)(v ? 0xFF : 0));
         return;
+    }
+    if (dt == DEVPROP_TYPE_GUID && reg_is_string(rt) && rv.size() >= 2) {
+        std::vector<WCHAR> w(rv.size() / 2 + 1, 0);
+        memcpy(w.data(), rv.data(), (rv.size() / 2) * 2);
+        GUID g{};
+        if (parse_guid(w2s(w.data()), g)) { prop_val(p, DEVPROP_TYPE_GUID, g); return; }
     }
     p.type = dt;
     p.d = std::move(rv);
@@ -1061,12 +1135,35 @@ bool node_prop_impl(const Node &n, int ni, const DEVPROPKEY &k, Prop &p, bool ch
         case 4: if (i.compat.empty()) return false; prop_list(p, i.compat); return true;
         case 6: if (i.service.empty()) return false; prop_wstr(p, i.service); return true;
         case 9: if (i.cls_name.empty()) return false; prop_wstr(p, i.cls_name); return true;
-        case 10: prop_wstr(p, guid_str(i.cls)); return true;
+        case 10: prop_val(p, DEVPROP_TYPE_GUID, i.cls); return true;
         case 11: prop_wstr(p, guid_str(i.cls) + fmt("\\%04d", class_ordinal(ni))); return true;
+        case 12: if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false; prop_val(p, DEVPROP_TYPE_UINT32, (ULONG)0); return true;
         case 13: prop_wstr(p, i.mfg); return true;
         case 14: if (n.kind != K_MONITOR || !n.mon || !n.mon->name[0]) return false; prop_wstr(p, n.mon->name); return true;   /* FriendlyName: the EDID name */
+        case 16: if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false; prop_wstr(p, fmt("\\Device\\%08x", ni + 1)); return true;
+        case 17: if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false; prop_val(p, DEVPROP_TYPE_UINT32, (ULONG)0); return true;
         case 21: if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false; prop_val(p, DEVPROP_TYPE_GUID, i.bus); return true;
+        case 22: if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false; prop_val(p, DEVPROP_TYPE_UINT32, (ULONG)15 /* PNPBus */); return true;
+        case 23: if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false; prop_val(p, DEVPROP_TYPE_UINT32, (ULONG)0); return true;
         case 24: prop_wstr(p, n.id.substr(0, n.id.find('\\'))); return true;
+        case 30: if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false; prop_val(p, DEVPROP_TYPE_UINT32, (ULONG)0); return true;
+        case 32: {
+            if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false;
+            DWORD pd[14] = {};
+            pd[0] = 56; pd[1] = 1 /* PowerDeviceD0 */;
+            p.type = DEVPROP_TYPE_BINARY;
+            p.d.assign((const uint8_t *)pd, (const uint8_t *)pd + sizeof pd);
+            return true;
+        }
+        case 33: case 34: if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false; prop_val(p, DEVPROP_TYPE_UINT32, (ULONG)1); return true;
+        case 36: if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false; prop_val(p, DEVPROP_TYPE_UINT32, (ULONG)0); return true;
+        case 38: {
+            if (n.kind == K_ROOT || n.kind == K_CUSTOM) return false;
+            GUID cid = { 0, 0, 0, { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF } };
+            if (n.kind == K_HID && n.dev >= 0 && tt_hid_get(n.dev)) cid = container_of(tt_hid_get(n.dev));
+            prop_val(p, DEVPROP_TYPE_GUID, cid);
+            return true;
+        }
         }
         return false;
     }
@@ -1095,7 +1192,37 @@ bool node_prop_impl(const Node &n, int ni, const DEVPROPKEY &k, Prop &p, bool ch
         GUID c = { fnv(n.id.c_str()), n.joy->vendor, n.joy->product, { 0x74, 0x74, (BYTE)(n.joy->bustype >> 8), (BYTE)n.joy->bustype, 'x', 'u', 's', 'b' } };
         prop_val(p, DEVPROP_TYPE_GUID, c); return true;
     }
-    if (guid_eq(g, DEVPKEY_CONTAINER) && k.pid == 2 && n.kind != K_ADAPTER && n.kind != K_MONITOR && n.kind != K_CUSTOM && n.dev >= 0) { prop_val(p, DEVPROP_TYPE_GUID, container_of(tt_hid_get(n.dev))); return true; }
+    if (guid_eq(g, DEVPKEY_CONTAINER) && k.pid == 2 && n.kind != K_ADAPTER && n.kind != K_MONITOR && n.kind != K_CUSTOM) {
+        GUID cid = { 0, 0, 0, { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF } };
+        if (n.dev >= 0 && tt_hid_get(n.dev)) cid = container_of(tt_hid_get(n.dev));
+        prop_val(p, DEVPROP_TYPE_GUID, cid);
+        return true;
+    }
+    if (guid_eq(g, DEVPKEY_DRIVER) && n.kind != K_ROOT && n.kind != K_CUSTOM) {
+        std::string drv_key = "SYSTEM\\ControlSet001\\Control\\Class\\" + guid_str(i.cls) + fmt("\\%04d", class_ordinal(ni));
+        auto read_drv_str = [&](const char *val, const std::string &def) -> bool {
+            DWORD rt = 0; std::vector<uint8_t> rv;
+            if (reg_read_val(HKEY_LOCAL_MACHINE_, drv_key, val, &rt, rv) && reg_is_string(rt) && !rv.empty()) {
+                p.type = DEVPROP_TYPE_STRING; p.d = std::move(rv); return true;
+            }
+            prop_wstr(p, def); return true;
+        };
+        switch (k.pid) {
+        case 2: {
+            uint64_t ft = 127953216000000000ULL; /* 2006-06-21 00:00:00 UTC (exact multiple of 864000000000) */
+            DWORD rt = 0; std::vector<uint8_t> rv;
+            if (reg_read_val(HKEY_LOCAL_MACHINE_, drv_key, "DriverDateData", &rt, rv) && rv.size() == 8)
+                memcpy(&ft, rv.data(), 8);
+            prop_val(p, DEVPROP_TYPE_FILETIME, ft);
+            return true;
+        }
+        case 3: return read_drv_str("DriverVersion", "10.0.26100.1");
+        case 4: return read_drv_str("DriverDesc", i.desc.empty() ? "Generic Device" : i.desc);
+        case 5: return read_drv_str("InfPath", n.kind == K_ADAPTER ? "display.inf" : n.kind == K_MONITOR ? "monitor.inf" : "input.inf");
+        case 9: return read_drv_str("ProviderName", "Microsoft");
+        }
+        return false;
+    }
     if (guid_eq(g, DEVPKEY_BUSDESC) && k.pid == 4 && !i.bus_desc.empty() && n.kind != K_HID) { prop_wstr(p, i.bus_desc); return true; }
     return false;
 }
@@ -1115,10 +1242,24 @@ bool iface_prop_ref(const IfaceRef &ir, const DEVPROPKEY &k, Prop &p)
     if (guid_eq(g, DEVPKEY_INSTANCEID) && k.pid == 256) { prop_wstr(p, n.id); return true; }
     if (guid_eq(g, DEVPKEY_IFACE) && k.pid == 3) { prop_val(p, DEVPROP_TYPE_BOOLEAN, (BYTE)(ir.active ? 0xFF : 0)); return true; }
     if (guid_eq(g, DEVPKEY_IFACE) && k.pid == 4) { prop_val(p, DEVPROP_TYPE_GUID, ir.cls); return true; }
+    if (guid_eq(g, DEVPKEY_CONTAINER) && k.pid == 2) {
+        GUID cid = { 0, 0, 0, { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF } };
+        if (n.kind == K_HID && n.dev >= 0 && tt_hid_get(n.dev)) cid = container_of(tt_hid_get(n.dev));
+        prop_val(p, DEVPROP_TYPE_GUID, cid);
+        return true;
+    }
     if (n.kind != K_HID || !guid_eq(ir.cls, GUID_DEVINTERFACE_HID)) return false;
     tt_hid_dev *d = tt_hid_get(n.dev);
-    if (!d) return false;
     if (guid_eq(g, DEVPKEY_IFACE_HID)) {
+        if (!d) {
+            switch (k.pid) {
+            case 2: prop_val(p, DEVPROP_TYPE_UINT16, (USHORT)1); return true;
+            case 3: prop_val(p, DEVPROP_TYPE_UINT16, (USHORT)0); return true;
+            case 4: prop_val(p, DEVPROP_TYPE_BOOLEAN, (BYTE)0xFF); return true;
+            case 5: case 6: case 7: prop_val(p, DEVPROP_TYPE_UINT16, (USHORT)0); return true;
+            }
+            return false;
+        }
         tt_hid_coll *c = &d->coll[n.coll];
         switch (k.pid) {
         case 2: prop_val(p, DEVPROP_TYPE_UINT16, (USHORT)c->usage_page); return true;
@@ -1131,6 +1272,7 @@ bool iface_prop_ref(const IfaceRef &ir, const DEVPROPKEY &k, Prop &p)
     }
     return false;
 }
+DWORD class_reg_prop_get(const GUID &cls, DWORD spcrp, DWORD *type, BYTE *buf, DWORD cap, DWORD *req, bool wide);
 bool class_prop(const GUID &cls, bool iface, const DEVPROPKEY &k, Prop &p)
 {
     if (!iface) {
@@ -1146,10 +1288,14 @@ bool class_prop(const GUID &cls, bool iface, const DEVPROPKEY &k, Prop &p)
             for (DWORD sp : spcrps) {
                 const RegPropSpec *rs = class_reg_spec(sp);
                 if (rs && rs->devprop_pid == k.pid) {
-                    DWORD rt = 0; std::vector<uint8_t> rv;
-                    if (reg_read_val(HKEY_LOCAL_MACHINE_, class_reg_key_path(cls, false), rs->name, &rt, rv)) {
-                        reg_to_prop(*rs, rt, std::move(rv), p);
-                        return true;
+                    DWORD rt = 0, req = 0;
+                    DWORD err = class_reg_prop_get(cls, sp, &rt, nullptr, 0, &req, true);
+                    if (err == ERROR_INSUFFICIENT_BUFFER || err == 0) {
+                        std::vector<uint8_t> rv(req);
+                        if (class_reg_prop_get(cls, sp, &rt, rv.empty() ? nullptr : rv.data(), req, &req, true) == 0) {
+                            reg_to_prop(*rs, rt, std::move(rv), p);
+                            return true;
+                        }
                     }
                     break;
                 }
@@ -1161,14 +1307,17 @@ bool class_prop(const GUID &cls, bool iface, const DEVPROPKEY &k, Prop &p)
 std::vector<DEVPROPKEY> collect_node_prop_keys(int ni)
 {
     static const DEVPROPKEY cand[] = {
-        { DEVPKEY_INSTANCEID, 256 }, { DEVPKEY_NAME_, 10 },
         { DEVPKEY_DEVICE, 2 }, { DEVPKEY_DEVICE, 3 }, { DEVPKEY_DEVICE, 4 }, { DEVPKEY_DEVICE, 6 },
         { DEVPKEY_DEVICE, 9 }, { DEVPKEY_DEVICE, 10 }, { DEVPKEY_DEVICE, 11 }, { DEVPKEY_DEVICE, 12 },
-        { DEVPKEY_DEVICE, 13 }, { DEVPKEY_DEVICE, 14 }, { DEVPKEY_DEVICE, 15 }, { DEVPKEY_DEVICE, 19 },
-        { DEVPKEY_DEVICE, 20 }, { DEVPKEY_DEVICE, 21 }, { DEVPKEY_DEVICE, 24 }, { DEVPKEY_DEVICE, 25 },
+        { DEVPKEY_DEVICE, 13 }, { DEVPKEY_DEVICE, 14 }, { DEVPKEY_DEVICE, 15 }, { DEVPKEY_DEVICE, 16 },
+        { DEVPKEY_DEVICE, 17 }, { DEVPKEY_DEVICE, 19 }, { DEVPKEY_DEVICE, 20 }, { DEVPKEY_DEVICE, 21 },
+        { DEVPKEY_DEVICE, 22 }, { DEVPKEY_DEVICE, 23 }, { DEVPKEY_DEVICE, 24 }, { DEVPKEY_DEVICE, 25 },
         { DEVPKEY_DEVICE, 26 }, { DEVPKEY_DEVICE, 27 }, { DEVPKEY_DEVICE, 28 }, { DEVPKEY_DEVICE, 29 },
-        { DEVPKEY_DEVICE, 31 }, { DEVPKEY_DEVICE, 35 },
+        { DEVPKEY_DEVICE, 30 }, { DEVPKEY_DEVICE, 31 }, { DEVPKEY_DEVICE, 32 }, { DEVPKEY_DEVICE, 33 },
+        { DEVPKEY_DEVICE, 34 }, { DEVPKEY_DEVICE, 35 }, { DEVPKEY_DEVICE, 36 }, { DEVPKEY_DEVICE, 38 },
+        { DEVPKEY_INSTANCEID, 256 }, { DEVPKEY_NAME_, 10 },
         { DEVPKEY_RELATIONS, 2 }, { DEVPKEY_RELATIONS, 3 }, { DEVPKEY_RELATIONS, 8 }, { DEVPKEY_RELATIONS, 9 },
+        { DEVPKEY_DRIVER, 2 }, { DEVPKEY_DRIVER, 3 }, { DEVPKEY_DRIVER, 4 }, { DEVPKEY_DRIVER, 5 }, { DEVPKEY_DRIVER, 9 },
         { DEVPKEY_MONITOR, 1 }, { DEVPKEY_MONITOR, 2 },
         { DEVPKEY_CONTAINER, 2 }, { DEVPKEY_BUSDESC, 4 },
     };
@@ -1191,7 +1340,7 @@ std::vector<DEVPROPKEY> collect_node_prop_keys(int ni)
 std::vector<DEVPROPKEY> collect_iface_prop_keys(const IfaceRef &ir)
 {
     static const DEVPROPKEY cand[] = {
-        { DEVPKEY_INSTANCEID, 256 }, { DEVPKEY_IFACE, 3 }, { DEVPKEY_IFACE, 4 },
+        { DEVPKEY_IFACE, 3 }, { DEVPKEY_INSTANCEID, 256 }, { DEVPKEY_IFACE, 4 }, { DEVPKEY_CONTAINER, 2 },
         { DEVPKEY_IFACE_HID, 2 }, { DEVPKEY_IFACE_HID, 3 }, { DEVPKEY_IFACE_HID, 4 },
         { DEVPKEY_IFACE_HID, 5 }, { DEVPKEY_IFACE_HID, 6 }, { DEVPKEY_IFACE_HID, 7 },
     };
@@ -1214,9 +1363,11 @@ std::vector<DEVPROPKEY> collect_iface_prop_keys(const IfaceRef &ir)
 std::vector<DEVPROPKEY> collect_class_prop_keys(const GUID &cls, bool iface)
 {
     static const DEVPROPKEY cand[] = {
-        { DEVPKEY_CLASS_NAME, 2 }, { DEVPKEY_CLASS_NAME, 3 }, { DEVPKEY_NAME_, 10 },
-        { DEVPKEY_CLASS_REG, 19 }, { DEVPKEY_CLASS_REG, 20 }, { DEVPKEY_CLASS_REG, 25 },
-        { DEVPKEY_CLASS_REG, 26 }, { DEVPKEY_CLASS_REG, 27 }, { DEVPKEY_CLASS_REG, 28 }, { DEVPKEY_CLASS_REG, 29 },
+        { DEVPKEY_CLASS_NAME, 3 }, { DEVPKEY_CLASS_NAME, 2 },
+        { DEVPKEY_CLASS_REG, 25 }, { DEVPKEY_CLASS_REG, 26 },
+        { DEVPKEY_NAME_, 10 },
+        { DEVPKEY_CLASS_REG, 19 }, { DEVPKEY_CLASS_REG, 20 },
+        { DEVPKEY_CLASS_REG, 27 }, { DEVPKEY_CLASS_REG, 28 }, { DEVPKEY_CLASS_REG, 29 },
     };
     std::vector<DEVPROPKEY> out;
     Prop tmp;
@@ -1280,8 +1431,16 @@ DWORD dev_reg_prop_get(int ni, DWORD spdrp, DWORD *type, BYTE *buf, DWORD cap, D
         Prop p;
         DEVPROPKEY k = { DEVPKEY_DEVICE, sp.devprop_pid };
         if (!node_prop_impl(n, ni, k, p, false)) return ERROR_INVALID_DATA;
-        rtype = p.type == DEVPROP_TYPE_STRING_LIST ? 7 : p.type == DEVPROP_TYPE_UINT32 ? 4 : p.type == DEVPROP_TYPE_GUID ? 3 : 1;
-        data = std::move(p.d);
+        if (p.type == DEVPROP_TYPE_GUID && sp.reg_type == 1 && p.d.size() == sizeof(GUID)) {
+            GUID g; memcpy(&g, p.d.data(), sizeof g);
+            Prop ps; prop_wstr(ps, guid_str(g));
+            rtype = 1;
+            data = std::move(ps.d);
+        } else {
+            rtype = p.type == DEVPROP_TYPE_STRING_LIST ? 7 : p.type == DEVPROP_TYPE_UINT32 ? 4 :
+                    (p.type == DEVPROP_TYPE_GUID || p.type == DEVPROP_TYPE_BINARY) ? 3 : 1;
+            data = std::move(p.d);
+        }
     }
     if (!wide && reg_is_string(rtype)) data = u16_to_acp_bytes(data);
     if (type) *type = rtype;
@@ -1461,7 +1620,30 @@ DWORD class_reg_prop_get(const GUID &cls, DWORD spcrp, DWORD *type, BYTE *buf, D
     if (!class_exists(cls, false)) return ERROR_INVALID_CLASS;
     DWORD rtype = 0;
     std::vector<uint8_t> data;
-    if (!reg_read_val(HKEY_LOCAL_MACHINE_, class_reg_key_path(cls, false), sp->name, &rtype, data)) return ERROR_INVALID_DATA;
+    if (!reg_read_val(HKEY_LOCAL_MACHINE_, class_reg_key_path(cls, false), sp->name, &rtype, data)) {
+        bool is_disp = guid_eq(cls, GUID_DISPLAYCLASS);
+        bool is_hid = guid_eq(cls, GUID_HIDCLASS);
+        if ((is_disp || is_hid) && spcrp == 0x18 /* SPCRP_SECURITY_SDS */) {
+            Prop ps; prop_wstr(ps, "D:P(A;;GA;;;SY)");
+            rtype = 1; data = std::move(ps.d);
+        } else if ((is_disp || is_hid) && spcrp == 0x17 /* SPCRP_SECURITY */) {
+            /* 0x30-byte self-relative SECURITY_DESCRIPTOR for D:P(A;;GA;;;SY) */
+            static const uint8_t sd_sys[0x30] = {
+                0x01,0x00,0x04,0x90, 0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x00,
+                0x14,0x00,0x00,0x00, 0x02,0x00,0x1c,0x00, 0x01,0x00,0x00,0x00, 0x00,0x00,0x14,0x00,
+                0x00,0x00,0x00,0x10, 0x01,0x01,0x00,0x00, 0x00,0x00,0x00,0x05, 0x12,0x00,0x00,0x00,
+            };
+            rtype = 3; data.assign(sd_sys, sd_sys + sizeof sd_sys);
+        } else if (is_disp && spcrp == 0x19 /* SPCRP_DEVTYPE */) {
+            DWORD v = 0x23 /* FILE_DEVICE_VIDEO */;
+            rtype = 4; data.assign((const uint8_t *)&v, (const uint8_t *)&v + 4);
+        } else if (is_disp && spcrp == 0x1B /* SPCRP_CHARACTERISTICS */) {
+            DWORD v = 0x100 /* FILE_DEVICE_SECURE_OPEN */;
+            rtype = 4; data.assign((const uint8_t *)&v, (const uint8_t *)&v + 4);
+        } else {
+            return ERROR_INVALID_DATA;
+        }
+    }
     if (!wide && reg_is_string(rtype)) data = u16_to_acp_bytes(data);
     if (type) *type = rtype;
     if (req) *req = (DWORD)data.size();
@@ -1766,10 +1948,12 @@ struct DevSet {
     int refs = 1;            /* 1 for membership in `sets`, +1 per active SetRef */
     GUID cls{};
     bool has_cls = false;
+    bool has_ifaces = false;
     int selected_node = -1;
     bool cancel_driver_search = false;
     std::vector<int> nodes;
     std::vector<ULONG_PTR> deleted_ifaces;
+    std::vector<ULONG_PTR> removed_ifaces;
     InstallParams set_params;
     std::map<int, InstallParams> dev_params;
     std::vector<uint8_t> set_cls_params;
@@ -1950,10 +2134,21 @@ void install_inf_reg_section(HANDLE inf, const WCHAR *sect, HANDLE key)
     if (auto fn = (ifis_t)tt_builtin_lookup("setupapi", "SetupInstallFromInfSectionW"))
         fn(NULL, inf, sect, 4 /* SPINST_REGISTRY */, key, NULL, 0, NULL, NULL, NULL, NULL);
 }
-HANDLE get_class_devs(const GUID *g, const std::string &enumerator, HANDLE existing, DWORD flags, const std::string &machine)
+HANDLE get_class_devs(const GUID *g, const std::string &enumerator, bool has_enum, HANDLE existing, DWORD flags, const std::string &machine)
 {
     if (!is_local_machine(machine)) { tt_set_last_error(ERROR_INVALID_MACHINENAME); return INVALID_HANDLE_VALUE; }
     if (!g && !(flags & DIGCF_ALLCLASSES)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (has_enum && !(flags & DIGCF_DEVICEINTERFACE)) {
+        if (enumerator.empty() || enumerator.back() == '\\' || enumerator.front() == '\\') {
+            tt_set_last_error(ERROR_INVALID_DATA);
+            return INVALID_HANDLE_VALUE;
+        }
+        size_t s1 = enumerator.find('\\');
+        if (s1 != std::string::npos && enumerator.find('\\', s1 + 1) != std::string::npos) {
+            tt_set_last_error(ERROR_INVALID_DATA);
+            return INVALID_HANDLE_VALUE;
+        }
+    }
     GUID gg{};
     if (g) gg = load_guid(g);
     SetRef ref;
@@ -1963,14 +2158,15 @@ HANDLE get_class_devs(const GUID *g, const std::string &enumerator, HANDLE exist
     } else {
         ref = SetRef::create(g && !(flags & (DIGCF_ALLCLASSES | DIGCF_DEVICEINTERFACE)) ? &gg : NULL);
     }
+    if (flags & DIGCF_DEVICEINTERFACE) ref->has_ifaces = true;
     if (!(flags & DIGCF_ALLCLASSES)) want_xusb(g ? &gg : nullptr);
     sync_nodes();
     int n = node_count();
     for (int i = 1; i < n; i++) {
         Node nd = node_copy(i);
-        if (!nd.registered) continue;
+        if (!nd.registered || nd.removed) continue;
         if ((flags & DIGCF_PRESENT) && !nd.present) continue;
-        if (!enum_match(nd, enumerator)) continue;
+        if (has_enum && !enum_match(nd, enumerator)) continue;
         if (flags & DIGCF_DEVICEINTERFACE) {
             bool match = false;
             const GUID *ic = iface_class(nd.kind);
@@ -1978,7 +2174,7 @@ HANDLE get_class_devs(const GUID *g, const std::string &enumerator, HANDLE exist
             if (!match) {
                 tt::ScopedLock l(nodes_lock);
                 for (const auto &ci : custom_ifaces)
-                    if (ci.ni == i && ((flags & DIGCF_ALLCLASSES) || guid_eq(gg, ci.cls))) { match = true; break; }
+                    if (ci.ni == i && !ci.removed && ((flags & DIGCF_ALLCLASSES) || guid_eq(gg, ci.cls))) { match = true; break; }
             }
             if (!match) continue;
         } else if (!(flags & DIGCF_ALLCLASSES)) {
@@ -1993,9 +2189,9 @@ HANDLE get_class_devs(const GUID *g, const std::string &enumerator, HANDLE exist
 }   /* namespace */
 
 static WINAPI HANDLE tt_SetupDiGetClassDevsExW(const GUID *g, const WCHAR *e, HWND p, DWORD f, HANDLE set, const WCHAR *m, void *r)
-{ (void)p; (void)r; return get_class_devs(g, w2s(e), set, f, w2s(m)); }
+{ (void)p; (void)r; return get_class_devs(g, w2s(e), e != nullptr, set, f, w2s(m)); }
 static WINAPI HANDLE tt_SetupDiGetClassDevsExA(const GUID *g, const char *e, HWND p, DWORD f, HANDLE set, const char *m, void *r)
-{ (void)p; (void)r; return get_class_devs(g, a2s(e), set, f, a2s(m)); }
+{ (void)p; (void)r; return get_class_devs(g, a2s(e), e != nullptr, set, f, a2s(m)); }
 static WINAPI HANDLE tt_SetupDiGetClassDevsW(const GUID *g, const WCHAR *e, HWND p, DWORD f) { return tt_SetupDiGetClassDevsExW(g, e, p, f, NULL, NULL, NULL); }
 static WINAPI HANDLE tt_SetupDiGetClassDevsA(const GUID *g, const char *e, HWND p, DWORD f) { return tt_SetupDiGetClassDevsExA(g, e, p, f, NULL, NULL, NULL); }
 static WINAPI HANDLE tt_SetupDiCreateDeviceInfoListExW(const GUID *g, HWND p, const WCHAR *m, void *r)
@@ -2071,7 +2267,6 @@ static BOOL create_devinfo(HANDLE h, const std::string &name, const GUID *cls, c
     if (flags & ~3u /* DICD_GENERATE_ID | DICD_INHERIT_CLASSDRVS */) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     GUID c = load_guid(cls);
     if (ref->has_cls && !guid_eq(ref->cls, c)) { tt_set_last_error(ERROR_CLASS_MISMATCH); return FALSE; }
-    if (out) { DWORD cb = 0; memcpy(&cb, out, 4); if (cb != sizeof *out) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; } }
     if (flags & 1 /* DICD_GENERATE_ID */) {
         if (!valid_gen_id_name(name)) { tt_set_last_error(ERROR_INVALID_DEVINST_NAME); return FALSE; }
     } else {
@@ -2082,23 +2277,30 @@ static BOOL create_devinfo(HANDLE h, const std::string &name, const GUID *cls, c
     {
         tt::ScopedLock l(nodes_lock);
         if (nodes.empty()) nodes.push_back({ "HTREE\\ROOT\\0", -1, K_ROOT, -1, -1, true, true, nullptr, nullptr, nullptr });
+        std::string uname = name;
+        for (char &ch : uname) if ((unsigned char)ch < 128) ch = (char)toupper((unsigned char)ch);
         std::string id;
         if (flags & 1 /* DICD_GENERATE_ID */) {
             for (int idx = 0; idx < 10000; idx++) {
-                std::string cand = fmt("ROOT\\%s\\%04d", name.c_str(), idx);
+                std::string cand = fmt("ROOT\\%s\\%04d", uname.c_str(), idx);
                 if (find_id_locked(cand.c_str()) < 0) { id = cand; break; }
             }
             if (id.empty()) { tt_set_last_error(ERROR_DEVINST_ALREADY_EXISTS); return FALSE; }
         } else {
-            if (find_id_locked(name.c_str()) >= 0) { tt_set_last_error(ERROR_DEVINST_ALREADY_EXISTS); return FALSE; }
-            id = name;
+            if (find_id_locked(uname.c_str()) >= 0) { tt_set_last_error(ERROR_DEVINST_ALREADY_EXISTS); return FALSE; }
+            id = uname;
         }
         Node nd{ id, 0, K_CUSTOM, -1, -1, true, true, nullptr, nullptr, nullptr, c, desc, false };
         nodes.push_back(std::move(nd));
         ni = (int)nodes.size() - 1;
     }
     add_to_set(ref.get(), ni);
-    if (out) fill_devinfo(out, ni);
+    if (out) {
+        /* Windows creates and adds the device before checking out->cbSize (setupapi:devinst parity) */
+        DWORD cb = 0; memcpy(&cb, out, 4);
+        if (cb != sizeof *out) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+        fill_devinfo(out, ni);
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_SetupDiCreateDeviceInfoW(HANDLE h, const WCHAR *n, const GUID *c, const WCHAR *d, HWND p, DWORD f, SP_DEVINFO_DATA *o)
@@ -2154,7 +2356,6 @@ static WINAPI BOOL tt_SetupDiRemoveDevice(HANDLE h, SP_DEVINFO_DATA *dev)
         if (!ref) return FALSE;
         ni = devinfo_node(ref.get(), dev);
         if (ni < 0) return FALSE;
-        ref->nodes.erase(std::remove(ref->nodes.begin(), ref->nodes.end(), ni), ref->nodes.end());
         if (ref->selected_node == ni) ref->selected_node = -1;
         ref->dev_params.erase(ni);
         ref->dev_cls_params.erase(ni);
@@ -2171,6 +2372,7 @@ static WINAPI BOOL tt_SetupDiRemoveDevice(HANDLE h, SP_DEVINFO_DATA *dev)
             for (size_t ci = 0; ci < custom_ifaces.size(); ci++) {
                 if (custom_ifaces[ci].ni == ni) {
                     custom_ifaces[ci].active = false;
+                    custom_ifaces[ci].removed = true;
                     iface_custom_props.erase(CUSTOM_IFACE_TAG | ((ULONG_PTR)ci + 1));
                 }
             }
@@ -2215,8 +2417,12 @@ static WINAPI BOOL tt_SetupDiEnumDeviceInterfaces(HANDLE h, SP_DEVINFO_DATA *dev
     if (!out || cb != sizeof *out) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     int only = -1;
     if (dev && (only = devinfo_node(ref.get(), dev)) < 0) return FALSE;
+    if (!dev && !ref->has_ifaces) { tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
     auto is_del = [&](ULONG_PTR tok) {
         return std::find(ref->deleted_ifaces.begin(), ref->deleted_ifaces.end(), tok) != ref->deleted_ifaces.end();
+    };
+    auto is_set_rem = [&](ULONG_PTR tok) {
+        return std::find(ref->removed_ifaces.begin(), ref->removed_ifaces.end(), tok) != ref->removed_ifaces.end();
     };
     DWORD k = 0;
     for (int ni : ref->nodes) {
@@ -2236,13 +2442,14 @@ static WINAPI BOOL tt_SetupDiEnumDeviceInterfaces(HANDLE h, SP_DEVINFO_DATA *dev
             for (size_t ci = 0; ci < custom_ifaces.size(); ci++) {
                 const auto &c = custom_ifaces[ci];
                 ULONG_PTR tok = CUSTOM_IFACE_TAG | ((ULONG_PTR)ci + 1);
-                if (c.ni == ni && guid_eq(c.cls, gg) && !is_del(tok))
-                    customs.push_back({ c.ni, c.cls, c.ref, c.active && nd.present, tok });
+                if (c.ni == ni && guid_eq(c.cls, gg) && !is_del(tok) && (!c.removed || is_set_rem(tok)))
+                    customs.push_back({ c.ni, c.cls, c.ref, c.active && nd.present, tok, c.removed });
             }
         }
         for (const auto &ir : customs) {
             if (k++ == index) {
-                SP_DEVICE_INTERFACE_DATA res{ sizeof res, ir.cls, ir.active ? 1u : 0u, ir.token };
+                DWORD iflags = ir.removed ? 4u /* SPINT_REMOVED */ : (ir.active ? 1u : 0u);
+                SP_DEVICE_INTERFACE_DATA res{ sizeof res, ir.cls, iflags, ir.token };
                 memcpy(out, &res, sizeof res);
                 return TRUE;
             }
@@ -2257,7 +2464,8 @@ static BOOL create_dev_iface(HANDLE h, SP_DEVINFO_DATA *dev, const GUID *cls, co
     if (!ref) return FALSE;
     int ni = devinfo_node(ref.get(), dev);
     if (ni < 0) return FALSE;
-    if (!cls || !valid_ref_string(ref_str)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!cls) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+    if (!valid_ref_string(ref_str)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (flags) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     GUID c = load_guid(cls);
     if (out) { DWORD cb = 0; memcpy(&cb, out, 4); if (cb != sizeof *out) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; } }
@@ -2273,18 +2481,21 @@ static BOOL create_dev_iface(HANDLE h, SP_DEVINFO_DATA *dev, const GUID *cls, co
             for (size_t ci = 0; ci < custom_ifaces.size(); ci++) {
                 if (custom_ifaces[ci].ni == ni && guid_eq(custom_ifaces[ci].cls, c) && !strcasecmp(custom_ifaces[ci].ref.c_str(), ref_str.c_str())) {
                     tok = CUSTOM_IFACE_TAG | ((ULONG_PTR)ci + 1);
+                    custom_ifaces[ci].removed = false;
                     active = custom_ifaces[ci].active && nodes[ni].present;
                     break;
                 }
             }
             if (!tok) {
-                custom_ifaces.push_back({ ni, c, ref_str, true });
+                custom_ifaces.push_back({ ni, c, ref_str, false, false });
                 tok = CUSTOM_IFACE_TAG | (ULONG_PTR)custom_ifaces.size();
-                active = nodes[ni].present;
+                active = false;
             }
         }
     }
+    ref->has_ifaces = true;
     ref->deleted_ifaces.erase(std::remove(ref->deleted_ifaces.begin(), ref->deleted_ifaces.end(), tok), ref->deleted_ifaces.end());
+    ref->removed_ifaces.erase(std::remove(ref->removed_ifaces.begin(), ref->removed_ifaces.end(), tok), ref->removed_ifaces.end());
     if (out) {
         SP_DEVICE_INTERFACE_DATA res{ sizeof res, c, active ? 1u : 0u, tok };
         memcpy(out, &res, sizeof res);
@@ -2311,11 +2522,17 @@ static WINAPI BOOL tt_SetupDiRemoveDeviceInterface(HANDLE h, SP_DEVICE_INTERFACE
         SetRef ref(h);
         if (!ref) return FALSE;
         if (!iface_lookup(ref.get(), ifd, ir)) return FALSE;
-        ref->deleted_ifaces.push_back(ir.token);
         tt::ScopedLock l(nodes_lock);
         if (ir.token & CUSTOM_IFACE_TAG) {
             size_t ci = (size_t)(ir.token & ~CUSTOM_IFACE_TAG) - 1;
-            if (ci < custom_ifaces.size()) custom_ifaces[ci].active = false;
+            if (ci < custom_ifaces.size()) {
+                custom_ifaces[ci].active = false;
+                custom_ifaces[ci].removed = true;
+            }
+            if (std::find(ref->removed_ifaces.begin(), ref->removed_ifaces.end(), ir.token) == ref->removed_ifaces.end())
+                ref->removed_ifaces.push_back(ir.token);
+        } else {
+            ref->deleted_ifaces.push_back(ir.token);
         }
         iface_custom_props.erase(ir.token);
     }
@@ -2341,6 +2558,7 @@ static BOOL iface_detail(HANDLE h, SP_DEVICE_INTERFACE_DATA *ifd, void *detail, 
     if (!detail && size) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     if (dev) { DWORD cb = 0; memcpy(&cb, dev, 4); if (cb != sizeof *dev) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; } }
     std::string path = iface_path_for(node_copy(ir.ni), ir.cls, ir.ref);
+    for (char &ch : path) if ((unsigned char)ch < 128) ch = (char)tolower((unsigned char)ch);
     DWORD need = wide ? 4 + put_w(path, NULL, 0) * 2 : 4 + put_a(path, NULL, 0);
     if (need < hdr) need = hdr;
     if (req) *req = need;
@@ -2363,8 +2581,10 @@ static BOOL instance_id(HANDLE h, SP_DEVINFO_DATA *dev, void *buf, DWORD size, D
     if (!ref) return FALSE;
     int ni = devinfo_node(ref.get(), dev);
     if (ni < 0) return FALSE;
+    Node nd = node_copy(ni);
+    if (nd.removed) { tt_set_last_error(ERROR_NO_SUCH_DEVINST); return FALSE; }
     if (!buf && size) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
-    std::string id = node_copy(ni).id;
+    std::string id = nd.id;
     DWORD need = wide ? put_w(id, NULL, 0) : put_a(id, NULL, 0);
     if (req) *req = need;
     if (!buf || size < need) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
@@ -2385,6 +2605,7 @@ static BOOL registry_property(HANDLE h, SP_DEVINFO_DATA *dev, DWORD prop, DWORD 
     }
     DWORD err = dev_reg_prop_get(ni, prop, type, buf, size, req, wide);
     if (err) { tt_set_last_error(err); return FALSE; }
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_SetupDiGetDeviceRegistryPropertyW(HANDLE h, SP_DEVINFO_DATA *d, DWORD p, DWORD *t, BYTE *b, DWORD n, DWORD *r) { return registry_property(h, d, p, t, b, n, r, true); }
@@ -2400,6 +2621,7 @@ static BOOL set_registry_property(HANDLE h, SP_DEVINFO_DATA *dev, DWORD prop, co
     }
     DWORD err = dev_reg_prop_set(ni, prop, buf, size, wide);
     if (err) { tt_set_last_error(err); return FALSE; }
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_SetupDiSetDeviceRegistryPropertyW(HANDLE h, SP_DEVINFO_DATA *d, DWORD p, const BYTE *b, DWORD n) { return set_registry_property(h, d, p, b, n, true); }
@@ -2475,30 +2697,54 @@ static WINAPI BOOL tt_SetupDiSetDevicePropertyW(HANDLE h, SP_DEVINFO_DATA *dev, 
     if (!tt_elevated) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     DEVPROPKEY k = load_propkey(key);
     const RegPropSpec *reg_sp = nullptr;
+    bool is_inbuilt_ro = false;
+    if (guid_eq(k.fmtid, DEVPKEY_INSTANCEID) && k.pid == 256) is_inbuilt_ro = true;
+    if (guid_eq(k.fmtid, DEVPKEY_RELATIONS) || guid_eq(k.fmtid, DEVPKEY_CONTAINER)) is_inbuilt_ro = true;
     if (guid_eq(k.fmtid, DEVPKEY_DEVICE)) {
         for (DWORD sp = 0; sp < 0x25; sp++) {
-            if (dev_reg_specs[sp].devprop_pid == k.pid && dev_reg_specs[sp].writable && dev_reg_specs[sp].name) {
-                reg_sp = &dev_reg_specs[sp];
+            if (dev_reg_specs[sp].devprop_pid == k.pid) {
+                if (dev_reg_specs[sp].writable && dev_reg_specs[sp].name) reg_sp = &dev_reg_specs[sp];
+                else is_inbuilt_ro = true;
                 break;
             }
         }
     }
-    if (!buf && size == 0) {
+    if (type == DEVPROP_TYPE_EMPTY || type == 1 /* DEVPROP_TYPE_NULL */) {
+        if (size != 0) { tt_set_last_error(buf ? (DWORD)ERROR_INVALID_DATA : (DWORD)ERROR_INVALID_USER_BUFFER); return FALSE; }
+        if (is_inbuilt_ro) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        bool deleted = false;
         if (reg_sp) {
             LONG r = reg_delete_val(HKEY_LOCAL_MACHINE_, dev_reg_key_path(node_copy(ni)), reg_sp->name);
-            if (r) { tt_set_last_error((DWORD)r); return FALSE; }
+            if (r == 0) deleted = true;
+            else if (r != 2 /* ERROR_FILE_NOT_FOUND */ && r != 3) { tt_set_last_error((DWORD)r); return FALSE; }
         }
         {
             tt::ScopedLock l(nodes_lock);
             auto it = dev_custom_props.find(ni);
             if (it != dev_custom_props.end()) {
-                it->second.erase(k);
+                if (it->second.erase(k) > 0) deleted = true;
                 if (it->second.empty()) dev_custom_props.erase(it);
             }
         }
+        if (!deleted) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        tt_set_last_error(0);
         return TRUE;
     }
+    if (!buf) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
     if (!valid_devprop_type_size(type, buf, size)) { tt_set_last_error(ERROR_INVALID_DATA); return FALSE; }
+    if (is_inbuilt_ro) {
+        if (guid_eq(k.fmtid, DEVPKEY_DEVICE) && k.pid == 38 /* SPDRP_BASE_CONTAINERID */) {
+            tt_set_last_error(ERROR_INVALID_REG_PROPERTY);
+            return FALSE;
+        }
+        Prop cur;
+        if (node_prop(ni, k, cur) && cur.type == type && cur.d.size() == size && (!size || !memcmp(cur.d.data(), buf, size))) {
+            tt_set_last_error(0);
+            return TRUE;
+        }
+        tt_set_last_error(ERROR_ACCESS_DENIED);
+        return FALSE;
+    }
     if (reg_sp) {
         DEVPROPTYPE want = reg_sp->devprop_type ? reg_sp->devprop_type : reg_to_devprop_type(reg_sp->reg_type);
         if (type == want) {
@@ -2506,6 +2752,17 @@ static WINAPI BOOL tt_SetupDiSetDevicePropertyW(HANDLE h, SP_DEVINFO_DATA *dev, 
             if (want == DEVPROP_TYPE_BOOLEAN) {
                 DWORD dw = (size >= 1 && buf[0]) ? 1u : 0u;
                 r = reg_write_val(HKEY_LOCAL_MACHINE_, dev_reg_key_path(node_copy(ni)), reg_sp->name, 4 /* REG_DWORD */, (const BYTE *)&dw, 4);
+            } else if (want == DEVPROP_TYPE_GUID && reg_sp->reg_type == 1 && size == sizeof(GUID)) {
+                GUID g{}; memcpy(&g, buf, sizeof g);
+                std::string gs = guid_str(g, true);
+                DWORD wn = put_w(gs, NULL, 0);
+                std::vector<WCHAR> w(wn);
+                put_w(gs, w.data(), wn);
+                r = reg_write_val(HKEY_LOCAL_MACHINE_, dev_reg_key_path(node_copy(ni)), reg_sp->name, 1 /* REG_SZ */, (const BYTE *)w.data(), wn * 2);
+                if (r == 0 && k.pid == 10) {
+                    tt::ScopedLock l(nodes_lock);
+                    if (ni >= 0 && (size_t)ni < nodes.size() && nodes[ni].kind == K_CUSTOM) nodes[ni].custom_cls = g;
+                }
             } else {
                 r = reg_write_val(HKEY_LOCAL_MACHINE_, dev_reg_key_path(node_copy(ni)), reg_sp->name, reg_sp->reg_type, buf, size);
             }
@@ -2516,6 +2773,7 @@ static WINAPI BOOL tt_SetupDiSetDevicePropertyW(HANDLE h, SP_DEVINFO_DATA *dev, 
                 it->second.erase(k);
                 if (it->second.empty()) dev_custom_props.erase(it);
             }
+            tt_set_last_error(0);
             return TRUE;
         }
     }
@@ -2526,6 +2784,7 @@ static WINAPI BOOL tt_SetupDiSetDevicePropertyW(HANDLE h, SP_DEVINFO_DATA *dev, 
         tt::ScopedLock l(nodes_lock);
         dev_custom_props[ni][k] = std::move(p);
     }
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_SetupDiGetDevicePropertyKeys(HANDLE h, SP_DEVINFO_DATA *dev, DEVPROPKEY *keys, DWORD count, DWORD *req, DWORD flags)
@@ -4547,12 +4806,13 @@ static WINAPI CONFIGRET tt_CM_Get_Depth(ULONG *depth, DWORD dn, ULONG flags) { r
 
 static CONFIGRET device_id(DWORD dn, void *buf, ULONG len, ULONG flags, bool wide)
 {
-    if (!buf) return CR_INVALID_POINTER;
+    if (!buf || !len) return CR_INVALID_POINTER;
     if (flags) return CR_INVALID_FLAG;
     int ni = node_of(dn);
     if (ni < 0) return CR_INVALID_DEVNODE;
     std::string id = node_copy(ni).id;
-    /* the ID fills the buffer; it is NUL-terminated only when there is room */
+    for (char &ch : id) if ((unsigned char)ch < 128) ch = (char)toupper((unsigned char)ch);
+    /* the ID fills the buffer; W truncates and returns CR_SUCCESS if chars <= len, A requires room for NUL */
     if (wide) {
         DWORD need = put_w(id, NULL, 0);
         std::vector<WCHAR> w(need);
@@ -4568,7 +4828,7 @@ static CONFIGRET device_id(DWORD dn, void *buf, ULONG len, ULONG flags, bool wid
     size_t chars = need - 1, n = std::min<size_t>(chars, len);
     if (n) memcpy(buf, a.data(), n);
     if (n < len) ((char *)buf)[n] = 0;
-    return chars > len ? CR_BUFFER_SMALL : CR_SUCCESS;
+    return need > len ? CR_BUFFER_SMALL : CR_SUCCESS;
 }
 static WINAPI CONFIGRET tt_CM_Get_Device_IDW(DWORD dn, WCHAR *b, ULONG n, ULONG f) { return device_id(dn, b, n, f, true); }
 static WINAPI CONFIGRET tt_CM_Get_Device_IDA(DWORD dn, char *b, ULONG n, ULONG f) { return device_id(dn, b, n, f, false); }
@@ -4590,9 +4850,12 @@ static WINAPI CONFIGRET tt_CM_Get_Device_ID_Size_Ex(ULONG *len, DWORD dn, ULONG 
  * optionally filtered by enumerator / service / class */
 static bool valid_id_list_flags(ULONG flags)
 {
-    ULONG rem = flags;
-    if ((rem & 0x10000040u /* CM_GETIDLIST_DONOTGENERATE */) == 0x10000040u) rem &= ~0x10000040u;
-    return (rem & ~0x303u) == 0;
+    return (flags & ~0x100003FFu /* CM_GETIDLIST_FILTER_BITS */) == 0;
+}
+static bool has_two_backslashes(const std::string &s)
+{
+    size_t s1 = s.find('\\');
+    return s1 != std::string::npos && s.find('\\', s1 + 1) != std::string::npos;
 }
 static std::vector<std::string> id_list_vec(const std::string &filter, ULONG flags)
 {
@@ -4601,16 +4864,16 @@ static std::vector<std::string> id_list_vec(const std::string &filter, ULONG fla
     { tt::ScopedLock l(nodes_lock); snap = nodes; }
     std::vector<std::string> out;
     for (const auto &n : snap) {
-        if (!n.registered) continue;
+        if (!n.registered || n.removed) continue;
         if ((flags & 0x100u /* CM_GETIDLIST_FILTER_PRESENT */) && !n.present) continue;
         if ((flags & 1u /* FILTER_ENUMERATOR */) && !enum_match(n, filter)) continue;
         if (flags & 2u /* FILTER_SERVICE */) {
             Info info; node_info(n, info);
-            if (filter.empty() || strcasecmp(info.service.c_str(), filter.c_str())) continue;
+            if (strcasecmp(info.service.c_str(), filter.c_str())) continue;
         }
         if (flags & 0x200u /* FILTER_CLASS */) {
             Info info; node_info(n, info);
-            if (filter.empty() || strcasecmp(guid_str(info.cls).c_str(), filter.c_str())) continue;
+            if (strcasecmp(guid_str(info.cls).c_str(), filter.c_str())) continue;
         }
         out.push_back(n.id);
     }
@@ -4646,9 +4909,14 @@ static CONFIGRET dev_id_list_size(ULONG *len, const std::string *filter, ULONG f
     if (!len) return CR_INVALID_POINTER;
     *len = 0;
     if (!valid_id_list_flags(flags)) return CR_INVALID_FLAG;
+    if (flags & 0xBCu /* EJECT|REMOVAL|POWER|BUS|TRANSPORT RELATIONS */) return CR_NO_SUCH_VALUE;
     if (flags & (1u | 2u | 0x200u)) {
         if (!filter) return CR_INVALID_POINTER;
-        if ((flags & 1u) && filter->empty()) return CR_NO_SUCH_VALUE;
+        if ((flags & 1u) && (filter->empty() || has_two_backslashes(*filter))) return CR_NO_SUCH_VALUE;
+        if (flags & 0x200u) {
+            GUID cg{};
+            if (!parse_guid(*filter, cg)) return CR_INVALID_DATA;
+        }
     }
     auto items = id_list_vec(filter ? *filter : std::string(), flags);
     *len = wide ? (ULONG)multi_sz_w(items).size() : (ULONG)multi_sz_a(items).size();
@@ -4657,13 +4925,17 @@ static CONFIGRET dev_id_list_size(ULONG *len, const std::string *filter, ULONG f
 static CONFIGRET dev_id_list(const std::string *filter, void *buf, ULONG len, ULONG flags, HANDLE m, bool wide)
 {
     CM_LOCAL_ONLY(m);
-    if (!buf) return CR_INVALID_POINTER;
+    if (!buf || !len) return CR_INVALID_POINTER;
     if (!valid_id_list_flags(flags)) return CR_INVALID_FLAG;
+    if (flags & 0xBCu /* EJECT|REMOVAL|POWER|BUS|TRANSPORT RELATIONS */) return CR_NO_SUCH_VALUE;
     if (flags & (1u | 2u | 0x200u)) {
         if (!filter) return CR_INVALID_POINTER;
-        if ((flags & 1u) && filter->empty()) return CR_NO_SUCH_VALUE;
+        if ((flags & 1u) && (filter->empty() || has_two_backslashes(*filter))) return CR_NO_SUCH_VALUE;
+        if (flags & 0x200u) {
+            GUID cg{};
+            if (!parse_guid(*filter, cg)) return CR_INVALID_DATA;
+        }
     }
-    if (!len) return CR_BUFFER_SMALL;
     auto items = id_list_vec(filter ? *filter : std::string(), flags);
     if (wide) {
         auto w = multi_sz_w(items);
@@ -4671,7 +4943,7 @@ static CONFIGRET dev_id_list(const std::string *filter, void *buf, ULONG len, UL
         memcpy(buf, w.data(), w.size() * 2);
     } else {
         auto a = multi_sz_a(items);
-        if (a.size() > len) { *(char *)buf = 0; return CR_BUFFER_SMALL; }
+        if (a.size() > len) return CR_BUFFER_SMALL;
         memcpy(buf, a.data(), a.size());
     }
     return CR_SUCCESS;
@@ -4703,7 +4975,7 @@ static CONFIGRET cr_prop(bool found, Prop &p, DEVPROPTYPE *type, BYTE *buf, ULON
 {
     if (!type || !size) return CR_INVALID_POINTER;
     if (!buf && *size) return CR_INVALID_POINTER;
-    if (!found) return CR_NO_SUCH_VALUE;
+    if (!found) { *size = 0; return CR_NO_SUCH_VALUE; }
     *type = p.type;
     ULONG cap = *size;
     *size = (ULONG)p.d.size();
@@ -4725,7 +4997,8 @@ static WINAPI CONFIGRET tt_CM_Get_DevNode_Property_ExW(DWORD dn, const DEVPROPKE
 {
     CM_LOCAL_ONLY(m);
     if (flags) return CR_INVALID_FLAG;
-    if (!key) return CR_INVALID_POINTER;
+    if (!type || !size || (*size && !buf)) return CR_INVALID_POINTER;
+    if (!key) return CR_FAILURE;
     int ni = node_of(dn);
     if (ni < 0) return CR_INVALID_DEVNODE;
     DEVPROPKEY k = load_propkey(key);
@@ -4760,6 +5033,8 @@ static CONFIGRET devnode_registry_get(DWORD dn, ULONG prop, ULONG *type, void *b
     if (err == 0 || err == ERROR_INSUFFICIENT_BUFFER) {
         if (type) *type = rt;
         *len = req;
+    } else if (err == ERROR_INVALID_DATA || err == ERROR_INVALID_CLASS) {
+        *len = 0;
     }
     return map_win32_to_cr(err);
 }
@@ -4823,9 +5098,9 @@ static std::vector<std::string> iface_list_vec(const GUID &gg, const std::string
         }
     }
     for (const auto &c : custom_ifaces) {
-        if (c.ni < 0 || (size_t)c.ni >= nodes.size() || !guid_eq(c.cls, gg)) continue;
+        if (c.removed || c.ni < 0 || (size_t)c.ni >= nodes.size() || !guid_eq(c.cls, gg)) continue;
         const auto &n = nodes[c.ni];
-        if (!n.registered) continue;
+        if (!n.registered || n.removed) continue;
         if (!(flags & 1) && (!c.active || !n.present)) continue;
         if (!dev.empty() && strcasecmp(n.id.c_str(), dev.c_str())) continue;
         out.push_back(iface_path_for(n, c.cls, c.ref));
@@ -4894,14 +5169,27 @@ static WINAPI CONFIGRET tt_CM_Get_Device_Interface_List_ExA(const GUID *g, const
 static WINAPI CONFIGRET tt_CM_Get_Device_Interface_ListW(const GUID *g, const WCHAR *d, WCHAR *b, ULONG n, ULONG f) { return get_iface_list(g, w2s(d), b, n, f, NULL, true); }
 static WINAPI CONFIGRET tt_CM_Get_Device_Interface_ListA(const GUID *g, const char *d, char *b, ULONG n, ULONG f) { return get_iface_list(g, a2s(d), b, n, f, NULL, false); }
 
+static bool valid_iface_path_syntax(const std::string &p)
+{
+    if (p.size() < 46) return false;
+    size_t ob = p.rfind('{');
+    if (ob == std::string::npos || ob < 5 || p[ob - 1] != '#') return false;
+    if (ob + 38 > p.size() || p[ob + 37] != '}') return false;
+    GUID g{};
+    return parse_guid(p.substr(ob, 38), g);
+}
 static WINAPI CONFIGRET tt_CM_Get_Device_Interface_Property_ExW(const WCHAR *path, const DEVPROPKEY *key, DEVPROPTYPE *type, BYTE *buf, ULONG *size, ULONG flags, HANDLE m)
 {
     CM_LOCAL_ONLY(m);
-    if (!path || !key) return CR_INVALID_POINTER;
+    if (!path || !size || !type || (*size && !buf)) return CR_INVALID_POINTER;
+    if (!key) return CR_FAILURE;
     if (flags) return CR_INVALID_FLAG;
     std::string p8 = w2s(path);
     IfaceRef ir;
-    if (!find_iface_ex(p8.c_str(), false, ir) && !find_iface_ex(p8.c_str(), true, ir)) return CR_NO_SUCH_DEVICE_INTERFACE;
+    if (!find_iface_ex(p8.c_str(), false, ir) && !find_iface_ex(p8.c_str(), true, ir)) {
+        *size = 0;
+        return CR_NO_SUCH_DEVICE_INTERFACE;
+    }
     DEVPROPKEY k = load_propkey(key);
     Prop p;
     return cr_prop(iface_prop_ref(ir, k, p), p, type, buf, size);
@@ -4915,8 +5203,9 @@ static WINAPI CONFIGRET tt_CM_Get_Device_Interface_Property_Keys_ExW(const WCHAR
     if (*count && !keys) return CR_INVALID_POINTER;
     if (flags) return CR_INVALID_FLAG;
     std::string p8 = w2s(path);
+    if (!valid_iface_path_syntax(p8)) { *count = 0; return CR_INVALID_DATA; }
     IfaceRef ir;
-    if (!find_iface_ex(p8.c_str(), false, ir) && !find_iface_ex(p8.c_str(), true, ir)) return CR_NO_SUCH_DEVICE_INTERFACE;
+    if (!find_iface_ex(p8.c_str(), false, ir) && !find_iface_ex(p8.c_str(), true, ir)) { *count = 0; return CR_NO_SUCH_DEVICE_INTERFACE; }
     return cr_prop_keys(collect_iface_prop_keys(ir), keys, count);
 }
 static WINAPI CONFIGRET tt_CM_Get_Device_Interface_Property_KeysW(const WCHAR *p, DEVPROPKEY *k, ULONG *c, ULONG f)
@@ -5032,7 +5321,7 @@ static CONFIGRET class_key_name(const GUID *cls, void *out, ULONG *len, ULONG fl
     ULONG cap = *len;
     if (cap && !out) return CR_INVALID_POINTER;
     GUID c = load_guid(cls);
-    std::string gs = guid_str(c, true);
+    std::string gs = guid_str(c, false);
     *len = 39;
     if (cap < 39) return CR_BUFFER_SMALL;
     if (wide) put_w(gs, (WCHAR *)out, cap); else put_a(gs, (char *)out, cap);
@@ -5070,12 +5359,13 @@ static WINAPI CONFIGRET tt_CM_Get_Class_NameA(const GUID *c, char *n, ULONG *l, 
 static WINAPI CONFIGRET tt_CM_Get_Class_Property_ExW(const GUID *cls, const DEVPROPKEY *key, DEVPROPTYPE *type, BYTE *buf, ULONG *size, ULONG flags, HANDLE m)
 {
     CM_LOCAL_ONLY(m);
-    if (!cls || !key) return CR_INVALID_POINTER;
+    if (!cls || !type || !size || (*size && !buf)) return CR_INVALID_POINTER;
+    if (!key) return CR_FAILURE;
     if (flags & ~1u) return CR_INVALID_FLAG;
     GUID c = load_guid(cls);
     DEVPROPKEY k = load_propkey(key);
     bool iface = (flags == 1);
-    if (!class_exists(c, iface)) return CR_NO_SUCH_REGISTRY_KEY;
+    if (!class_exists(c, iface)) { *size = 0; return CR_NO_SUCH_REGISTRY_KEY; }
     Prop p;
     return cr_prop(class_prop(c, iface, k, p), p, type, buf, size);
 }
@@ -5089,7 +5379,7 @@ static WINAPI CONFIGRET tt_CM_Get_Class_Property_Keys_Ex(const GUID *cls, DEVPRO
     if (flags & ~1u) return CR_INVALID_FLAG;
     GUID c = load_guid(cls);
     bool iface = (flags == 1);
-    if (!class_exists(c, iface)) return CR_NO_SUCH_REGISTRY_KEY;
+    if (!class_exists(c, iface)) { *count = 0; return CR_NO_SUCH_REGISTRY_KEY; }
     return cr_prop_keys(collect_class_prop_keys(c, iface), keys, count);
 }
 static WINAPI CONFIGRET tt_CM_Get_Class_Property_Keys(const GUID *c, DEVPROPKEY *k, ULONG *cnt, ULONG f)
@@ -5107,6 +5397,8 @@ static CONFIGRET cm_class_reg_get(const GUID *cls, ULONG prop, ULONG *type, void
     if (err == 0 || err == ERROR_INSUFFICIENT_BUFFER) {
         if (type) *type = rt;
         *len = req;
+    } else if (err == ERROR_INVALID_DATA || err == ERROR_INVALID_CLASS) {
+        *len = 0;
     }
     return map_win32_to_cr(err);
 }
@@ -5137,7 +5429,7 @@ static WINAPI CONFIGRET tt_CM_Open_Class_Key_ExW(const GUID *cls, const WCHAR *n
     }
     bool iface = (flags == 1);
     GUID c{};
-    std::string path = iface ? "SYSTEM\\CurrentControlSet\\Control\\DeviceClasses" : "SYSTEM\\CurrentControlSet\\Control\\Class";
+    std::string path = iface ? "SYSTEM\\ControlSet001\\Control\\DeviceClasses" : "SYSTEM\\ControlSet001\\Control\\Class";
     if (cls) { c = load_guid(cls); path += "\\" + guid_str(c); }
     bool builtin = !cls || is_builtin_class(c, iface);
     LONG r = reg_open_or_create(HKEY_LOCAL_MACHINE_, path, access, disp == 1 || builtin, key);
@@ -5170,9 +5462,15 @@ static WINAPI CONFIGRET tt_CM_Open_DevNode_Key_Ex(DWORD dn, DWORD access, ULONG 
     if (ni < 0) return CR_INVALID_DEVNODE;
     HANDLE root = (flags & 0x200) ? HKEY_CURRENT_CONFIG_ : (flags & 0x100) ? HKEY_CURRENT_USER_ : HKEY_LOCAL_MACHINE_;
     std::string path;
-    if (flags & 1 /* CM_REGISTRY_SOFTWARE */) path = dev_key_subpath(ni, 2);
-    else if (root == HKEY_LOCAL_MACHINE_) path = dev_key_subpath(ni, 1);
-    else path = dev_reg_key_path(node_copy(ni));
+    if (flags & 1 /* CM_REGISTRY_SOFTWARE */) {
+        Info i; node_info(node_copy(ni), i);
+        std::string pfx = (root == HKEY_LOCAL_MACHINE_) ? "SYSTEM\\ControlSet001\\Control\\Class\\" : "System\\CurrentControlSet\\Control\\Class\\";
+        path = pfx + guid_str(i.cls) + fmt("\\%04d", class_ordinal(ni));
+    } else if (root == HKEY_LOCAL_MACHINE_) {
+        path = "SYSTEM\\ControlSet001\\Enum\\" + node_copy(ni).id + "\\Device Parameters";
+    } else {
+        path = "System\\CurrentControlSet\\Enum\\" + node_copy(ni).id;
+    }
     LONG r = reg_open_or_create(root, path, access, disp == 1, key);
     return r == 0 ? CR_SUCCESS : r == 2 ? CR_NO_SUCH_REGISTRY_KEY : r == 5 ? CR_ACCESS_DENIED : CR_REGISTRY_ERROR;
 }
@@ -5200,6 +5498,7 @@ static WINAPI CONFIGRET tt_CM_Open_Device_Interface_Key_ExW(const WCHAR *path, D
     if (flags) return CR_INVALID_FLAG;
     if (disp > 1) return CR_INVALID_DATA;
     std::string p8 = w2s(path);
+    if (!valid_iface_path_syntax(p8)) return CR_INVALID_DATA;
     IfaceRef ir;
     if (!find_iface_ex(p8.c_str(), false, ir) && !find_iface_ex(p8.c_str(), true, ir)) return CR_NO_SUCH_DEVICE_INTERFACE;
     LONG r = reg_open_or_create(HKEY_LOCAL_MACHINE_, iface_reg_key_path(ir), access, disp == 1, key);
@@ -5438,14 +5737,21 @@ bool remove_notif(Notif *n)
 struct CM_NOTIFY_FILTER { DWORD cbSize, Flags; int FilterType; DWORD Reserved; union { GUID ClassGuid; HANDLE hTarget; WCHAR InstanceId[200]; } u; };
 static WINAPI CONFIGRET tt_CM_Register_Notification(CM_NOTIFY_FILTER *f, void *ctx, cm_cb cb, HANDLE *out)
 {
-    if (!f || !cb || !out) return CR_INVALID_POINTER;
+    if (!out) return CR_FAILURE;
     *out = NULL;
+    if (!f || !cb) return CR_INVALID_DATA;
     if (f->cbSize != sizeof *f) return CR_INVALID_DATA;
     if (f->Flags & ~3u) return CR_INVALID_FLAG;
     Notif *n = new (std::nothrow) Notif{ NOTIFY_MAGIC, f->FilterType, false, {}, "", -1, -1, ctx, cb, NULL, false, 0, 0 };
     if (!n) return 0x00000002 /* CR_OUT_OF_MEMORY */;
     switch (f->FilterType) {
-    case 0: n->all = f->Flags & 1; if (!n->all) { n->guid = f->u.ClassGuid; want_xusb(&n->guid); } break;
+    case 0: {
+        n->all = f->Flags & 1;
+        GUID zero{};
+        if (n->all && !guid_eq(f->u.ClassGuid, zero)) { delete n; return CR_INVALID_DATA; }
+        if (!n->all) { n->guid = f->u.ClassGuid; want_xusb(&n->guid); }
+        break;
+    }
     case 1: {
         tt::Ref o = tt::handle(f->u.hTarget, 0);
         n->dev = o ? tt_hid_handle_dev(o.get()) : -1;
@@ -5469,7 +5775,8 @@ static WINAPI CONFIGRET tt_CM_Register_Notification(CM_NOTIFY_FILTER *f, void *c
 }
 static WINAPI CONFIGRET tt_CM_Unregister_Notification(HANDLE h)
 {
-    if (!h) return CR_INVALID_POINTER;
+    if (!h) return CR_INVALID_DATA;
+    if (!tt_mem_readable(h, sizeof(DWORD))) return CR_FAILURE;
     return remove_notif((Notif *)h) ? CR_SUCCESS : CR_INVALID_DATA;
 }
 

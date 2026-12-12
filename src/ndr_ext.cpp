@@ -122,10 +122,10 @@ DWORD eng_marshal_err(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *
     if (!m || !fmt || !m->Buffer) return RPC_S_INVALID_ARG;
     BufferEndGuard bg(m);
     Eng e(m, M_MARSHAL);
+    e.unique_ids = 0xFFFFFFFFu;
     if (is_ptr_val) {
         FullPtr fp;
-        e.full = &fp;
-        e.unique_ids = 0xFFFFFFFFu;
+        if (!m->FullPtrXlatTables) e.full = &fp;
         void *slot = mem;
         e.pointer((uint8_t *)&slot, fmt, true);
     } else if (is_iface_val) {
@@ -223,7 +223,7 @@ void eng_buffersize(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *fm
 
 /* m->Buffer goes behind the value, as the NdrXxxMemorySize functions leave it on Windows: a trial unmarshalling into
  * scratch memory, without the program's allocator */
-static DWORD skip_value(MIDL_STUB_MESSAGE_ *m, const uint8_t *fmt, size_t sz)
+static DWORD skip_value(MIDL_STUB_MESSAGE_ *m, const uint8_t *fmt, size_t sz, uint64_t *mem_tally)
 {
     void *scratch = calloc(1, sz ? sz : 1);
     if (!scratch) return RPC_S_OUT_OF_MEMORY;
@@ -238,6 +238,7 @@ static DWORD skip_value(MIDL_STUB_MESSAGE_ *m, const uint8_t *fmt, size_t sz)
     e.trial = e.must_alloc = true;
     e.log = &log;
     e.checks = &checks;
+    e.mem_tally = mem_tally;
     e.walk((uint8_t *)scratch, fmt);
     DWORD err = e.err;
     e.rollback();
@@ -254,9 +255,17 @@ DWORD eng_memsize_err(MIDL_STUB_MESSAGE_ *m, const uint8_t *fmt, ULONG *out_sz)
     size_t sz = e.wire_memsize(fmt);
     if (!e.err && !sz) sz = e.memsize(fmt);
     if (e.err) return e.err;
-    uint64_t total = (uint64_t)m->MemorySize + (uint64_t)sz;
+    uint64_t total = (uint64_t)m->MemorySize;
+    uint8_t fc = fmt[0];
+    if (fc == FC_STRUCT || fc == FC_PSTRUCT || fc == FC_CSTRUCT || fc == FC_CPSTRUCT ||
+        fc == FC_CVSTRUCT || fc == FC_BOGUS_STRUCT || fc == FC_HARD_STRUCT) {
+        uint64_t al = (uint64_t)fmt[1] + 1u;
+        if (al > 1) total = (total + al - 1) & ~(al - 1);
+    }
+    total += (uint64_t)sz;
     if (total > 0x7FFFFFFFu) return RPC_S_OUT_OF_MEMORY;
-    if (DWORD err = skip_value(m, fmt, sz)) return err;
+    if (DWORD err = skip_value(m, fmt, sz, &total)) return err;
+    if (total > 0x7FFFFFFFu) return RPC_S_OUT_OF_MEMORY;
     m->MemorySize = (ULONG)total;
     if (out_sz) *out_sz = m->MemorySize;
     return 0;
@@ -514,6 +523,60 @@ static DWORD ptr_unmarshal_err(MIDL_STUB_MESSAGE_ *m, unsigned char **pp, const 
             *pp = dst;
             return 0;
         }
+        /* Server-side zero-copy: conformant unsized strings point straight into the RPC buffer
+         * (Windows ignores fMustAlloc for server-side top-level pointer unmarshalling of inline-compatible types) */
+        if (!m->IsClient && (attr & FC_SIMPLE_POINTER) &&
+            (*target == FC_C_CSTRING || *target == FC_C_WSTRING) && target[1] != FC_STRING_SIZED) {
+            BufferEndGuard bg(m);
+            Eng e(m, M_UNMARSHAL);
+            if (kind != FC_RP) {
+                uint32_t id = 0; e.align(4); e.get(&id, 4);
+                if (e.err) return e.err;
+                if (!id) { *pp = nullptr; return 0; }
+            }
+            uint32_t cs = *target == FC_C_WSTRING ? 2 : 1;
+            uint32_t mx = 0, off = 0, act = 0;
+            e.align(4); e.get(&mx, 4); e.get(&off, 4); e.get(&act, 4);
+            if (e.err) return e.err;
+            if (off || act > mx || !act || !e.count_fits(act, cs)) return RPC_X_BAD_STUB_DATA;
+            if (cs == 1 ? m->Buffer[act - 1] : rd_u16(m->Buffer + 2 * (act - 1))) return RPC_X_BAD_STUB_DATA;
+            *pp = m->Buffer;
+            m->Buffer += (size_t)act * cs;
+            return 0;
+        }
+        /* Server-side zero-copy: simple structs (FC_STRUCT, plus 32-bit FC_PSTRUCT where wire size == memory size)
+         * point straight into the RPC buffer; on x64 FC_PSTRUCT pointer slots are 8B vs 4B wire so fall through */
+        if (!m->IsClient && !(attr & (FC_SIMPLE_POINTER | FC_POINTER_DEREF)) &&
+            (*target == FC_STRUCT || (sizeof(void *) == 4 && *target == FC_PSTRUCT))) {
+            BufferEndGuard bg(m);
+            Eng e(m, M_UNMARSHAL);
+            std::vector<LogEntry> log;
+            e.log = &log;
+            std::vector<Deferred> local;
+            e.defer = &local;
+            if (kind != FC_RP) {
+                uint32_t id = 0; e.align(4); e.get(&id, 4);
+                if (e.err) return e.err;
+                if (!id) { *pp = nullptr; return 0; }
+            }
+            uint32_t al = target[1] + 1u, sz = rd_u16(target + 2);
+            e.align(al);
+            if (e.left() < sz) return RPC_X_BAD_STUB_DATA;
+            unsigned char *base = m->Buffer;
+            m->Buffer += sz;
+            if (*target == FC_PSTRUCT) {
+                std::vector<uint8_t> wire_copy(base, base + sz);
+                e.cur_struct = base;
+                uint8_t *saved_end = m->BufferEnd;
+                m->BufferEnd = wire_copy.data() + wire_copy.size();
+                e.pointer_layout(target + 4, base, wire_copy.data(), 1);
+                m->BufferEnd = saved_end;
+                if (!e.err) e.run_deferred(local);
+                if (e.err) { e.rollback(); return e.err; }
+            }
+            *pp = base;
+            return 0;
+        }
         if ((attr & FC_POINTER_DEREF) && *target >= FC_RP && *target <= FC_FP) {
             if (kind != FC_RP) {
                 BufferEndGuard bg(m);
@@ -653,7 +716,31 @@ static WINAPI ULONG tt_NdrFixedArrayMemorySize(MIDL_STUB_MESSAGE_ *m, const uint
 static WINAPI void tt_NdrFixedArrayFree(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { eng_free(m, mem, f, false, false); }
 
 static WINAPI unsigned char *tt_NdrConformantArrayMarshall(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { return eng_marshal(m, mem, f, false, false); }
-static WINAPI unsigned char *tt_NdrConformantArrayUnmarshall(MIDL_STUB_MESSAGE_ *m, unsigned char **pp, const uint8_t *f, unsigned char ma) { return eng_unmarshal(m, pp, f, ma, false, false); }
+static WINAPI unsigned char *tt_NdrConformantArrayUnmarshall(MIDL_STUB_MESSAGE_ *m, unsigned char **pp, const uint8_t *f, unsigned char ma)
+{
+    if (m && pp && f && m->Buffer && !m->IsClient && !*pp && !ma && !m->StackTop && *f == FC_CARRAY) {
+        DWORD err = 0;
+        {
+            BufferEndGuard bg(m);
+            Eng e(m, M_UNMARSHAL);
+            const uint8_t *pp_loc = f + 4 + e.corr_len();
+            if (*pp_loc != FC_PP) {
+                uint32_t al = f[1] + 1u, esize = rd_u16(f + 2), count = 0;
+                e.align(4);
+                e.get(&count, 4);
+                if (!e.err) e.align(al);
+                if (!e.err && e.count_fits(count, esize)) {
+                    *pp = m->Buffer;
+                    m->Buffer += (size_t)count * esize;
+                    return nullptr;
+                }
+                err = e.err ? e.err : RPC_X_BAD_STUB_DATA;
+            }
+        }
+        if (err) { raise_rpc(err); return nullptr; }
+    }
+    return eng_unmarshal(m, pp, f, ma, false, false);
+}
 static WINAPI void tt_NdrConformantArrayBufferSize(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { eng_buffersize(m, mem, f, false, false); }
 static WINAPI ULONG tt_NdrConformantArrayMemorySize(MIDL_STUB_MESSAGE_ *m, const uint8_t *f) { return eng_memsize(m, f); }
 static WINAPI void tt_NdrConformantArrayFree(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { eng_free(m, mem, f, false, false); }
@@ -684,7 +771,11 @@ static WINAPI void tt_NdrConformantStringBufferSize(MIDL_STUB_MESSAGE_ *m, unsig
 static WINAPI ULONG tt_NdrConformantStringMemorySize(MIDL_STUB_MESSAGE_ *m, const uint8_t *f) { return eng_memsize(m, f); }
 
 static WINAPI unsigned char *tt_NdrNonConformantStringMarshall(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { return eng_marshal(m, mem, f, false, false); }
-static WINAPI unsigned char *tt_NdrNonConformantStringUnmarshall(MIDL_STUB_MESSAGE_ *m, unsigned char **pp, const uint8_t *f, unsigned char ma) { return eng_unmarshal(m, pp, f, ma, false, false); }
+static WINAPI unsigned char *tt_NdrNonConformantStringUnmarshall(MIDL_STUB_MESSAGE_ *m, unsigned char **pp, const uint8_t *f, unsigned char ma)
+{
+    /* Windows reuses an existing caller buffer for non-conformant strings even when fMustAlloc is set */
+    return eng_unmarshal(m, pp, f, (pp && *pp) ? 0 : ma, false, false);
+}
 static WINAPI void tt_NdrNonConformantStringBufferSize(MIDL_STUB_MESSAGE_ *m, unsigned char *mem, const uint8_t *f) { eng_buffersize(m, mem, f, false, false); }
 static WINAPI ULONG tt_NdrNonConformantStringMemorySize(MIDL_STUB_MESSAGE_ *m, const uint8_t *f) { return eng_memsize(m, f); }
 
@@ -878,6 +969,7 @@ static WINAPI int tt_NdrFullPointerQueryRefId(void *tables, ULONG ref_id, unsign
     if (pp) *pp = nullptr;
     FullPtrEntry ent = { nullptr, ref_id, query_type };
     t->by_id[ref_id] = ent;
+    if (ref_id >= t->next_ref_id) t->next_ref_id = ref_id + 1;
     return 0;
 }
 static WINAPI void tt_NdrFullPointerInsertRefId(void *tables, ULONG ref_id, void *ptr)
@@ -891,6 +983,7 @@ static WINAPI void tt_NdrFullPointerInsertRefId(void *tables, ULONG ref_id, void
     FullPtrEntry ent = { ptr, ref_id, st };
     t->by_id[ref_id] = ent;
     if (ptr) t->by_ptr[ptr] = ent;
+    if (ref_id >= t->next_ref_id) t->next_ref_id = ref_id + 1;
 }
 static WINAPI int tt_NdrFullPointerFree(void *tables, void *ptr)
 {
@@ -899,10 +992,16 @@ static WINAPI int tt_NdrFullPointerFree(void *tables, void *ptr)
     if (!t || !ptr) return 0;
     auto it = t->by_ptr.find(ptr);
     if (it == t->by_ptr.end()) return 1;
-    if (it->second.state & 0x08 /* FULL_POINTER_FREED */) return 0;
-    it->second.state |= 0x08;
-    t->by_id[it->second.ref_id].state |= 0x08;
+    if (it->second.state & 0x20 /* FULL_POINTER_FREED */) return 0;
+    it->second.state |= 0x20;
+    t->by_id[it->second.ref_id].state |= 0x20;
     return 1;
+}
+namespace ndr {
+int fp_query_ptr(void *tables, void *ptr, uint8_t query_type, ULONG *ref_id) { return tt_NdrFullPointerQueryPointer(tables, ptr, query_type, ref_id); }
+int fp_query_refid(void *tables, ULONG ref_id, uint8_t query_type, void **pp) { return tt_NdrFullPointerQueryRefId(tables, ref_id, query_type, pp); }
+void fp_insert_refid(void *tables, ULONG ref_id, void *ptr) { tt_NdrFullPointerInsertRefId(tables, ref_id, ptr); }
+int fp_free(void *tables, void *ptr) { return tt_NdrFullPointerFree(tables, ptr); }
 }
 
 /* ================================================================== Context Handles */
@@ -1405,10 +1504,27 @@ static __attribute__((cdecl)) void tt_NdrMesProcEncodeDecode(void *handle, const
 
 /* ================================================================== NDR /Os Runtime Helpers */
 
+struct NdrMemListNode_ {
+    DWORD magic;
+    DWORD size;
+    DWORD unknown;
+    NdrMemListNode_ *next;
+};
 static WINAPI void *tt_NdrAllocate(MIDL_STUB_MESSAGE_ *m, size_t len)
 {
-    void *p = (m && m->pfnAllocate) ? m->pfnAllocate(len ? len : 1) : tt_heap_alloc(len ? len : 1, false);
-    if (!p) raise_rpc(RPC_S_OUT_OF_MEMORY);
+    if (len > 0x7FFFFFF0u - sizeof(NdrMemListNode_) - 7u) { raise_rpc(RPC_S_OUT_OF_MEMORY); return nullptr; }
+    size_t aligned = (len + 7u) & ~(size_t)7u;
+    size_t total = aligned + sizeof(NdrMemListNode_);
+    void *p = (m && m->pfnAllocate) ? m->pfnAllocate(total) : tt_heap_alloc(total, false);
+    if (!p) { raise_rpc(RPC_S_OUT_OF_MEMORY); return nullptr; }
+    if (m) {
+        auto *node = (NdrMemListNode_ *)((char *)p + aligned);
+        node->magic = 0x4D454D4Cu; /* 'MEML' */
+        node->size = (DWORD)aligned;
+        node->unknown = 0;
+        node->next = (NdrMemListNode_ *)m->pMemoryList;
+        m->pMemoryList = node;
+    }
     return p;
 }
 
@@ -1448,6 +1564,7 @@ struct CorrInfo_ { uint8_t *mem; ULONG size; ULONG flags; };
 static WINAPI void tt_NdrCorrelationInitialize(MIDL_STUB_MESSAGE_ *m, void *mem, ULONG size, ULONG flags)
 {
     if (!m) return;
+    if (!m->CorrDespIncrement) m->CorrDespIncrement = 2;
     if (mem && size >= sizeof(CorrInfo_)) {
         CorrInfo_ *ci = (CorrInfo_ *)mem;
         ci->mem = (uint8_t *)mem;
@@ -1590,29 +1707,30 @@ static WINAPI unsigned char *tt_NdrServerInitializeNew(RPC_MESSAGE_ *msg, MIDL_S
     sm->FullPtrXlatTables = nullptr;
     return nullptr;
 }
+static constexpr unsigned STUB_FBUFFERVALID = 1u << 9;
 static WINAPI unsigned char *tt_NdrGetBuffer(MIDL_STUB_MESSAGE_ *sm, ULONG len, void *handle)
 {
     if (!sm || !sm->RpcMsg) { raise_rpc(RPC_S_INVALID_ARG); return nullptr; }
     sm->RpcMsg->Handle = handle;
     sm->RpcMsg->BufferLength = len;
-    sm->BufferLength = len;
     LONG st = api<LONG (WINAPI *)(RPC_MESSAGE_ *)>("rpcrt4", "I_RpcGetBuffer")(sm->RpcMsg);
     if (st) { raise_rpc((DWORD)st); return nullptr; }
-    sm->Buffer = sm->BufferStart = (uint8_t *)sm->RpcMsg->Buffer;
-    sm->BufferEnd = sm->Buffer + len;
+    sm->Buffer = (uint8_t *)sm->RpcMsg->Buffer;
+    sm->bits |= STUB_FBUFFERVALID;
     return sm->Buffer;
 }
 static WINAPI void tt_NdrFreeBuffer(MIDL_STUB_MESSAGE_ *sm)
 {
-    if (!sm || !sm->RpcMsg) return;
+    if (!sm || !sm->RpcMsg || !(sm->bits & STUB_FBUFFERVALID)) return;
+    sm->bits &= ~STUB_FBUFFERVALID;
     api<LONG (WINAPI *)(RPC_MESSAGE_ *)>("rpcrt4", "I_RpcFreeBuffer")(sm->RpcMsg);
-    sm->Buffer = sm->BufferStart = sm->BufferEnd = nullptr;
 }
 static WINAPI unsigned char *tt_NdrSendReceive(MIDL_STUB_MESSAGE_ *sm, unsigned char *buf_end)
 {
     if (!sm || !sm->RpcMsg) { raise_rpc(RPC_S_INVALID_ARG); return nullptr; }
-    if (buf_end && sm->BufferStart && buf_end >= sm->BufferStart)
-        sm->RpcMsg->BufferLength = (unsigned)(buf_end - sm->BufferStart);
+    uint8_t *start = sm->RpcMsg->Buffer ? (uint8_t *)sm->RpcMsg->Buffer : sm->BufferStart;
+    if (buf_end && start && buf_end >= start)
+        sm->RpcMsg->BufferLength = (unsigned)(buf_end - start);
     DWORD fault = 0;
     DWORD st = tt_rpc_send_receive(sm->RpcMsg->Handle, sm->RpcMsg, &fault);
     if (st) { raise_rpc(st); return nullptr; }
@@ -1620,6 +1738,7 @@ static WINAPI unsigned char *tt_NdrSendReceive(MIDL_STUB_MESSAGE_ *sm, unsigned 
     sm->Buffer = sm->BufferStart = (uint8_t *)sm->RpcMsg->Buffer;
     sm->BufferEnd = sm->Buffer ? sm->Buffer + sm->RpcMsg->BufferLength : nullptr;
     sm->BufferLength = sm->RpcMsg->BufferLength;
+    if (sm->Buffer) sm->bits |= STUB_FBUFFERVALID; else sm->bits &= ~STUB_FBUFFERVALID;
     return sm->Buffer;
 }
 

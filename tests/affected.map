@@ -631,3 +631,10 @@ src/crypt_cert.cpp        ^wave_843\b
 src/crypt_msg.cpp         ^wave_843\b
 src/crypt_sip.cpp         ^wave_843\b
 src/wintrust_cat.cpp      ^wave_843\b
+# Wave 844 (Wine rpcrt4/cfgmgr32/setupapi conformance)
+tests/wave_844.c          ^wave_844\b
+src/ndr*                  ^wave_844\b
+src/rpc_rt.cpp            ^wave_844\b
+src/cfgmgr32_ext.cpp      ^wave_844\b
+src/devenum.cpp           ^wave_844\b
+src/setupapi_inf.cpp      ^wave_844\b

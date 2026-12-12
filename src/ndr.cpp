@@ -242,7 +242,7 @@ static int64_t read_var(const uint8_t *p, uint8_t fc, bool *ok)
 /* the value a correlation descriptor names. cbase: FC_NORMAL_CONFORMANCE's base (the described item itself:
  * a conformant structure's array, an embedded union); sbase: the structure holding the pointer
  * (FC_POINTER_CONFORMANCE); top-level: the frame (StackTop). sw: a switch value (signed, any size). */
-uint64_t Eng::eval(const uint8_t *d, uint8_t *cbase, uint8_t *sbase, bool *none, bool *known, bool sw)
+uint64_t Eng::eval(const uint8_t *d, uint8_t *cbase, uint8_t *sbase, bool *none, bool *known, bool sw, bool is_var)
 {
     if (none) *none = false;
     if (known) *known = true;
@@ -253,7 +253,7 @@ uint64_t Eng::eval(const uint8_t *d, uint8_t *cbase, uint8_t *sbase, bool *none,
     uint8_t *b;
     if (kind == 0x20 || kind == 0x80) {
         b = m->StackTop;
-        if (!b) return m->MaxCount;                               /* /Os stubs set MaxCount themselves */
+        if (!b) return is_var ? m->ActualCount : m->MaxCount;     /* /Os stubs set MaxCount / ActualCount */
     } else if (kind == 0x10) b = sbase;
     else if (kind == 0x00) b = cbase;
     else { fail(RPC_X_BAD_STUB_DATA); return 0; }
@@ -482,7 +482,10 @@ void Eng::pointer(uint8_t *slot, const uint8_t *f, bool top, bool referent)
     void *p = *(void **)slot;
     if (mode == M_FREE) {
         if (!p) return;
-        if (kind == FC_FP && full) { if (full->freed.count(p)) return; full->freed[p] = 1; }
+        if (kind == FC_FP) {
+            if (m->FullPtrXlatTables) { if (!fp_free(m->FullPtrXlatTables, p)) return; }
+            else if (full) { if (full->freed.count(p)) return; full->freed[p] = 1; }
+        }
         /* same slot: the inner pointer owns (and frees) the memory; Windows visits nothing under FC_DONT_FREE */
         if (same_slot(target, attr)) { if (!(attr & FC_DONT_FREE)) pointee(slot, target, attr); return; }
         pointee(slot, target, attr);
@@ -496,7 +499,15 @@ void Eng::pointer(uint8_t *slot, const uint8_t *f, bool top, bool referent)
             if (!top && !referent) { align(4); uint32_t id = 0x20000 + 4 * ++unique_ids; put(&id, 4); }
         } else {
             uint32_t id = 0;
-            if (p) id = kind == FC_FP ? full_id(p, &first) : 0x20000 + 4 * ++unique_ids;
+            if (p) {
+                if (kind == FC_FP && m->FullPtrXlatTables) {
+                    ULONG rid = 0;
+                    first = !fp_query_ptr(m->FullPtrXlatTables, p, dry ? 0x04 : 0x01, &rid);
+                    id = rid;
+                } else {
+                    id = kind == FC_FP ? full_id(p, &first) : 0x20000 + 4 * ++unique_ids;
+                }
+            }
             align(4);
             put(&id, 4);
             if (!p) return;
@@ -514,16 +525,6 @@ void Eng::pointer(uint8_t *slot, const uint8_t *f, bool top, bool referent)
         *(void **)slot = nullptr;   /* an [in,out] unique pointer may come back null (the caller's memory stays its own) */
         return;
     }
-    if (kind == FC_FP && full) {
-        auto it = full->ptrs.find(id);
-        if (it != full->ptrs.end()) {
-            /* the same referent must be the same type (bug, review 153 M2: a long's 4 bytes became a structure) */
-            const uint8_t *t0 = it->second.target;
-            if (t0 != target && !(base_wire_size(*t0) && *t0 == *target)) { fail(RPC_X_BAD_STUB_DATA); return; }
-            *(void **)slot = it->second.p;
-            return;
-        }
-    }
     if (!top && defer) defer->push_back({ target, slot, attr, kind, id, cur_struct });
     else unmarshal_pointee(slot, target, attr, kind, id);
 }
@@ -532,9 +533,30 @@ static size_t str_len(const uint8_t *s, uint32_t cs);
 void Eng::unmarshal_pointee(uint8_t *slot, const uint8_t *target, uint8_t attr, uint8_t kind, uint32_t id)
 {
     if (err) return;
+    if (kind == FC_FP) {
+        if (!trial && m->FullPtrXlatTables) {
+            void *known = nullptr;
+            if (fp_query_refid(m->FullPtrXlatTables, id, 0x02 /* UNMARSHALLED */, &known)) {
+                *(void **)slot = known;
+                return;
+            }
+        } else if (full) {
+            auto it = full->ptrs.find(id);
+            if (it != full->ptrs.end()) {
+                /* the same referent must be the same type (bug, review 153 M2: a long's 4 bytes became a structure) */
+                const uint8_t *t0 = it->second.target;
+                if (t0 != target && !(base_wire_size(*t0) && *t0 == *target)) { fail(RPC_X_BAD_STUB_DATA); return; }
+                *(void **)slot = it->second.p;
+                return;
+            }
+        }
+    }
     if (same_slot(target, attr)) {
         pointee(slot, target, attr);
-        if (kind == FC_FP && full && !err) full->ptrs[id] = { *(void **)slot, target };   /* a later reference to the id aliases it */
+        if (kind == FC_FP && !err) {
+            if (!trial && m->FullPtrXlatTables) fp_insert_refid(m->FullPtrXlatTables, id, *(void **)slot);
+            else if (full) full->ptrs[id] = { *(void **)slot, target };
+        }
         return;
     }
     void *p = must_alloc ? nullptr : *(void **)slot;
@@ -556,13 +578,21 @@ void Eng::unmarshal_pointee(uint8_t *slot, const uint8_t *target, uint8_t attr, 
     if (!p) {
         size_t n = (attr & FC_SIMPLE_POINTER) && base_wire_size(*target) ? base_mem_size(*target) : wire_memsize(target);
         if (err) return;
+        if (mem_tally) {
+            uint32_t ta = (attr & FC_SIMPLE_POINTER) && base_wire_size(*target) ? base_mem_size(*target) : 4u;
+            if (ta > 1) *mem_tally = (*mem_tally + ta - 1) & ~(uint64_t)(ta - 1);
+            *mem_tally += n;
+        }
         p = alloc(n);
         if (!p) return;
         fresh = true;
         *(void **)slot = p;
         note_slot((void **)slot, old);
     }
-    if (kind == FC_FP && full) full->ptrs[id] = { p, target };
+    if (kind == FC_FP) {
+        if (!trial && m->FullPtrXlatTables) fp_insert_refid(m->FullPtrXlatTables, id, p);
+        else if (full) full->ptrs[id] = { p, target };
+    }
     bool save = must_alloc;
     if (fresh) must_alloc = true;   /* nothing below new memory is the caller's */
     pointee(slot, target, attr);
@@ -1161,7 +1191,8 @@ void Eng::array(uint8_t *mem, const uint8_t *f, uint8_t *sbase, bool hoisted, ui
         uint32_t count = nel, off = 0, act;
         if (mode != M_UNMARSHAL) {
             if (conf) count = hoisted ? mx : (uint32_t)eval(cd, mem, sbase, nullptr, nullptr);
-            act = var ? (uint32_t)eval(vd, mem, sbase, nullptr, nullptr) : count;
+            act = var ? (uint32_t)eval(vd, mem, sbase, nullptr, nullptr, false, true) : count;
+            if (var && !m->StackTop) off = (uint32_t)m->Offset;
             if (err) break;
             if (act > count) { if (mode == M_FREE) act = count; else { fail(RPC_X_INVALID_BOUND); break; } }
             if (mode == M_FREE) { if (haspp) free_layout(pp, mem, act); break; }
@@ -1196,7 +1227,8 @@ void Eng::array(uint8_t *mem, const uint8_t *f, uint8_t *sbase, bool hoisted, ui
         uint32_t emem = elem_memsize(el), count = fixed, off = 0, act;
         if (mode != M_UNMARSHAL) {
             if (conf) count = hoisted ? mx : (uint32_t)eval(cd, mem, sbase, nullptr, nullptr);
-            act = var ? (uint32_t)eval(vd, mem, sbase, nullptr, nullptr) : count;
+            act = var ? (uint32_t)eval(vd, mem, sbase, nullptr, nullptr, false, true) : count;
+            if (var && !m->StackTop) off = (uint32_t)m->Offset;
             if (err) break;
             if (act > count) { if (mode == M_FREE) act = count; else { fail(RPC_X_INVALID_BOUND); break; } }
             if (mode == M_MARSHAL) {

@@ -146,10 +146,16 @@ void ctx_param(Eng &e, Call &c, const Param &p, uint8_t *slot)
         return;
     }
     /* M_MARSHAL of an [out] context handle: what the routine left in it */
+    if (e.dry) { e.align(4); e.put(wire, 20); return; }
     NDR_SCONTEXT_ *s = c.sctx[i];
+    if (!s && (p.attr & P_RETURN)) {
+        DWORD st = 0;
+        s = tt_rpc_sctx_unmarshal(nullptr, false, &st);
+        if (!s) { e.fail(st ? st : RPC_S_OUT_OF_MEMORY); return; }
+        s->userContext = *(void **)slot;
+    }
     if (!s) { e.fail(RPC_S_INTERNAL_ERROR); return; }
     void (WINAPI *rundown)(void *) = c.desc.apfnNdrRundownRoutines ? c.desc.apfnNdrRundownRoutines[t[2]] : nullptr;
-    if (e.dry) { e.align(4); e.put(wire, 20); return; }
     tt_rpc_sctx_marshal(s, wire, rundown);
     c.sctx[i] = nullptr;   /* registered (or destroyed) */
     e.align(4); e.put(wire, 20);
@@ -574,7 +580,7 @@ ClientResult client_call(const MIDL_STUB_DESC_ *desc, const uint8_t *types, cons
         e.finish_checks();
         st = e.err;
         if (st) e.rollback();   /* what the reply produced goes; the caller's own pointers come back (review 153 H2) */
-        if (object) chan->FreeBuffer(&c.msg); else tt_heap_free(c.msg.Buffer);
+        if (object) chan->FreeBuffer(&c.msg); else rpc_free_buf(c.msg.Buffer);
     }
     if (st) clear_outs(c);
     if (b.gen && b.gen->unbind) {
@@ -707,7 +713,7 @@ DWORD server_call(MIDL_STUB_DESC_ const *desc, const uint8_t *types, const uint8
                 if (hr < 0) st = (DWORD)hr;
                 buf = (uint8_t *)msg->Buffer;
             } else {
-                buf = (uint8_t *)tt_heap_alloc(len + 8, true);
+                buf = (uint8_t *)rpc_alloc_buf(len + 8);
                 if (!buf) st = RPC_S_OUT_OF_MEMORY;
                 msg->Buffer = buf;
             }
@@ -721,7 +727,7 @@ DWORD server_call(MIDL_STUB_DESC_ const *desc, const uint8_t *types, const uint8
             for (unsigned i = 0; i < pr.nparams && !w.err; i++) if (pr.p[i].attr & P_OUT) do_param(w, c, pr.p[i]);
             st = w.err;
             msg->BufferLength = (unsigned)(m.Buffer - buf);
-            if (st && !chan) { tt_heap_free(buf); msg->Buffer = nullptr; msg->BufferLength = 0; }
+            if (st && !chan) { rpc_free_buf(buf); msg->Buffer = nullptr; msg->BufferLength = 0; }
         }
     }
     /* everything the call received or the routine returned belongs to the stub now */

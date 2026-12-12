@@ -2612,7 +2612,8 @@ static bool copy_filters_from_guest(ULONG count, const DEVPROP_FILTER_EXPRESSION
     if (count == 0) return true;
     if (!filters || count > 256 || !tt_mem_readable(filters, count * sizeof(DEVPROP_FILTER_EXPRESSION_)))
         return false;
-    std::vector<DWORD> stack;
+    struct GroupFrame { DWORD close_op; bool has_leaf; };
+    std::vector<GroupFrame> stack;
     out.reserve(count);
     for (ULONG i = 0; i < count; i++) {
         DEVPROP_FILTER_EXPRESSION_ fe{};
@@ -2621,10 +2622,11 @@ static bool copy_filters_from_guest(ULONG count, const DEVPROP_FILTER_EXPRESSION
         if (logical) {
             if (fe.Operator & ~DP_OP_MASK_LOGICAL) return false;
             if (logical == DP_OP_AND_OPEN || logical == DP_OP_OR_OPEN || logical == DP_OP_NOT_OPEN) {
-                stack.push_back(logical + (DP_OP_AND_CLOSE - DP_OP_AND_OPEN));
+                stack.push_back({ logical + (DP_OP_AND_CLOSE - DP_OP_AND_OPEN), false });
             } else if (logical == DP_OP_AND_CLOSE || logical == DP_OP_OR_CLOSE || logical == DP_OP_NOT_CLOSE) {
-                if (stack.empty() || stack.back() != logical) return false;
+                if (stack.empty() || stack.back().close_op != logical || !stack.back().has_leaf) return false;
                 stack.pop_back();
+                if (!stack.empty()) stack.back().has_leaf = true;
             } else {
                 return false;
             }
@@ -2633,6 +2635,30 @@ static bool copy_filters_from_guest(ULONG count, const DEVPROP_FILTER_EXPRESSION
             out.push_back(std::move(of));
             continue;
         }
+        /* Validate leaf operator and buffer size against property type */
+        DWORD base_op = fe.Operator & 0x0000FFFFu;
+        DWORD mods = fe.Operator & 0xFFFF0000u;
+        if (mods & ~0x00030000u) return false; /* only MODIFIER_NOT (0x10000) and MODIFIER_IGNORE_CASE (0x20000) */
+        if (base_op > 11u) return false;
+        if (base_op != 0 /* NONE */ && base_op != 1 /* EXISTS */) {
+            DWORD pt = fe.Property.Type;
+            if (pt == 0 /* DEVPROP_TYPE_EMPTY */ || pt == 1 /* DEVPROP_TYPE_NULL */) {
+                if (fe.Property.BufferSize != 0 || fe.Property.Buffer != nullptr) return false;
+            } else {
+                if (!fe.Property.Buffer && fe.Property.BufferSize == 0) return false;
+                DWORD expected = 0;
+                switch (pt) {
+                case 2: case 3: case 0x11: expected = 1; break; /* SBYTE, BYTE, BOOLEAN */
+                case 4: case 5: expected = 2; break; /* INT16, UINT16 */
+                case 6: case 7: case 0x0A: case 0x17: case 0x18: expected = 4; break; /* INT32, UINT32, FLOAT, ERROR, NTSTATUS */
+                case 8: case 9: case 0x0B: case 0x10: expected = 8; break; /* INT64, UINT64, DOUBLE, FILETIME */
+                case 0x0D: expected = 16; break; /* GUID */
+                }
+                if (expected && fe.Property.BufferSize != expected) return false;
+                if (!expected && fe.Property.BufferSize == 0) return false;
+            }
+        }
+        if (!stack.empty()) stack.back().has_leaf = true;
         OwnedFilter of;
         of.op = fe.Operator;
         of.prop.key = fe.Property.CompKey.Key;
@@ -2727,6 +2753,11 @@ static bool eval_single_filter(const std::vector<OwnedDevProp> &props, const Own
         ret = (p != nullptr && p->type != 0);
         break;
     case DP_OP_EQUALS:
+        if (f.prop.type == 0 /* DEVPROP_TYPE_EMPTY */ || f.prop.type == 1 /* DEVPROP_TYPE_NULL */) {
+            ret = (!p || p->type == 0 || p->type == 1);
+            break;
+        }
+        /* fall through */
     case DP_OP_LT:
     case DP_OP_GT:
     case DP_OP_LTE:
@@ -3151,12 +3182,9 @@ static WINAPI HRESULT tt_DevGetObjectsEx(DWORD type, ULONG flags, ULONG props_le
     if (!objs_len || !tt_mem_writable(objs_len, sizeof(*objs_len)) ||
         !objs || !tt_mem_writable(objs, sizeof(*objs)))
         return E_INVALIDARG;
-    *objs_len = 0;
-    *objs = nullptr;
     if ((flags & ~DQ_FLAG_VALID_SYNC) || (!!props_len != !!props) || (!!filters_len != !!filters) ||
         (!!params_len != !!params) || (props_len && (flags & DQ_FLAG_ALL_PROPERTIES)))
         return E_INVALIDARG;
-    if (type == 0 || type > 12) return E_INVALIDARG;
     if (params_len && (!params || params_len > 64 || !tt_mem_readable(params, params_len * sizeof(DEV_QUERY_PARAMETER_))))
         return E_INVALIDARG;
 
@@ -3164,6 +3192,10 @@ static WINAPI HRESULT tt_DevGetObjectsEx(DWORD type, ULONG flags, ULONG props_le
     std::vector<OwnedFilter> owned_filters;
     if (!copy_compkeys_from_guest(props_len, props, req_keys)) return E_INVALIDARG;
     if (!copy_filters_from_guest(filters_len, filters, owned_filters)) return E_INVALIDARG;
+
+    *objs_len = 0;
+    *objs = nullptr;
+    if (type == 0 || type > 12) return S_OK;
 
     std::vector<OwnedDevObject> found;
     collect_matching_objects(type, flags, req_keys, owned_filters, nullptr, found);
@@ -3230,30 +3262,32 @@ static WINAPI HRESULT tt_DevGetObjectPropertiesEx(DWORD type, const WCHAR *id, U
                                                   const DEV_QUERY_PARAMETER_ *params, ULONG *buf_len,
                                                   const DEVPROPERTY_ **buf)
 {
-    if (!buf_len || !tt_mem_writable(buf_len, sizeof(*buf_len)) ||
-        !buf || !tt_mem_writable(buf, sizeof(*buf)))
-        return E_INVALIDARG;
-    *buf_len = 0;
-    *buf = nullptr;
-    if ((flags & ~DQ_FLAG_VALID_SYNC) || (!!props_len != !!props) || (!!params_len != !!params) ||
-        (props_len && (flags & DQ_FLAG_ALL_PROPERTIES)))
-        return E_INVALIDARG;
+    if (flags & ~DQ_FLAG_VALID_SYNC) return E_INVALIDARG;
     if (type == 0 || type > 12) return (HRESULT)0x80070002u /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */;
     std::u16string id_str;
     if (!id || !probe_read_wstr(id, MAX_CM_STR_LEN, id_str) || id_str.empty()) return E_INVALIDARG;
+    if ((!!props_len != !!props) || (!!params_len != !!params) ||
+        (props_len && (flags & DQ_FLAG_ALL_PROPERTIES)))
+        return E_INVALIDARG;
     if (params_len && (!params || params_len > 64 || !tt_mem_readable(params, params_len * sizeof(DEV_QUERY_PARAMETER_))))
         return E_INVALIDARG;
 
     std::vector<OwnedDevProp> req_keys;
     if (!copy_compkeys_from_guest(props_len, props, req_keys)) return E_INVALIDARG;
 
-    /* Verify object exists in enumerated set or custom store */
+    /* Verify object exists in enumerated set or custom store before checking output pointers */
     std::vector<std::u16string> ids;
     enumerate_ids_for_type(type, ids);
     std::u16string id_low = u16_lower_ascii(id_str);
     bool exists = false;
     for (const auto &cand : ids) if (u16_lower_ascii(cand) == id_low) { exists = true; break; }
     if (!exists) return (HRESULT)0x80070002u /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */;
+
+    if (!buf_len || !tt_mem_writable(buf_len, sizeof(*buf_len)) ||
+        !buf || !tt_mem_writable(buf, sizeof(*buf)))
+        return E_INVALIDARG;
+    *buf_len = 0;
+    *buf = nullptr;
 
     std::vector<OwnedDevProp> out_props;
     fetch_object_props(type, id_str, (flags & DQ_FLAG_ALL_PROPERTIES) != 0, req_keys, out_props);
@@ -3459,7 +3493,6 @@ static HRESULT create_object_query_impl(DWORD type, const std::vector<std::u16st
         (!!filters_len != !!filters) || (!!params_len != !!params) ||
         (props_len && (flags & DQ_FLAG_ALL_PROPERTIES)))
         return E_INVALIDARG;
-    if (type == 0 || type > 12) return E_INVALIDARG;
     if (params_len && (!params || params_len > 64 || !tt_mem_readable(params, params_len * sizeof(DEV_QUERY_PARAMETER_))))
         return E_INVALIDARG;
 
