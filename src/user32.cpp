@@ -810,14 +810,28 @@ void tt_user32::frame_insets(DWORD style, DWORD exstyle, RECT *ins, bool child)
         if (exstyle & 0x20000 /* WS_EX_STATICEDGE */) b += 1;
         if ((style & WS_CAPTION) == WS_CAPTION) cap = (exstyle & 0x80 /* WS_EX_TOOLWINDOW */) ? 17 : 23;
     } else {
-        bool captioned = (style & WS_CAPTION) == WS_CAPTION;
-        if (captioned) cap = 23;
-        /* a captioned window that cannot be sized has the sizing border's padding too, unless the program is marked
-         * for a Windows before Vista (what it was laid out for) */
-        if ((style & WS_THICKFRAME) || (captioned && *(const ULONG *)(tt_peb + PEB_OSMajorVersion + 0x14 /* ImageSubsystemMajorVersion */) >= 6)) b = 7; else if (style & WS_DLGFRAME) b = 2;
-        if (style & (WS_BORDER | WS_DLGFRAME)) b++;
+        if ((style & WS_CAPTION) == WS_CAPTION) cap = 23;
+        b = toplevel_border(style, exstyle, 1 /* SM_CXBORDER */, padded_border());
     }
     ins->left = b; ins->right = b; ins->top = b + cap; ins->bottom = b;
+}
+/* SM_CXPADDEDBORDER: Windows pads frames only for programs marked for Vista or later (subsystem >= 6); older ones see 0
+ * there, in NONCLIENTMETRICS and in every frame (SM_CXFRAME 4, not 8) */
+int tt_user32::padded_border()
+{
+    return *(const ULONG *)(tt_peb + PEB_OSMajorVersion + 0x14 /* ImageSubsystemMajorVersion */) >= 6 ? 4 : 0;
+}
+/* AdjustWindowRectEx's border of a top-level frame: the outer edge (1 for a lone static edge, else 2 for a dialog or
+ * sizing frame), the sizing border with its padding, then the inner line. A captioned window that cannot be sized
+ * has the padded sizing border too, unless the program is marked for a Windows before Vista. */
+int tt_user32::toplevel_border(DWORD style, DWORD ex, int border, int pad)
+{
+    int b = 0;
+    if ((ex & (0x20000 /* WS_EX_STATICEDGE */ | 0x1 /* WS_EX_DLGMODALFRAME */)) == 0x20000) b = 1;
+    else if ((ex & 0x1) || (style & (WS_THICKFRAME | WS_DLGFRAME))) b = 2;
+    if ((style & WS_THICKFRAME) || (pad && (style & WS_CAPTION) == WS_CAPTION)) b += border + pad;
+    if ((style & (WS_BORDER | WS_DLGFRAME)) || (ex & 0x1)) b++;
+    return b;
 }
 /* a window's frame: an embedded popup (review R1) has a child's */
 void tt_user32::frame_insets(DWORD style, DWORD exstyle, RECT *ins) { frame_insets(style, exstyle, ins, tt_is_child_style(style)); }
@@ -1013,6 +1027,21 @@ extern "C" void tt_user32_send_windowposchanged(tt_window *w, UINT flags)
 void tt_user32::send_size_move(tt_window *w)
 {
     tt_user32_send_windowposchanged(w, 0);
+}
+/* CreateWindowEx's size messages (Windows, after EVENT_OBJECT_CREATE): WM_SIZE, then WM_MOVE with the client area's
+ * origin in the parent, no WM_WINDOWPOSCHANGED. An overlapped window gets them at its first ShowWindow instead. */
+void tt_user32::send_create_size(tt_window *w, bool shown)
+{
+    if (!w || w->destroyed) return;
+    w->need_size = false; w->frame_dirty = false;
+    tt_dcomp_window_changed();
+    HWND h = w->hwnd;
+    LONG cw = w->client.right - w->client.left, ch = w->client.bottom - w->client.top;
+    /* at creation always SIZE_RESTORED; at the first ShowWindow the state it was shown in */
+    WPARAM kind = !shown ? 0 : (w->style & WS_MAXIMIZE) ? 2 /* SIZE_MAXIMIZED */ : (w->style & WS_MINIMIZE) ? 1 /* SIZE_MINIMIZED */ : 0;
+    send_message(h, WM_SIZE, kind, kind == 1 ? 0 : (LPARAM)(((DWORD)(WORD)ch << 16) | (WORD)cw));
+    if (!(w = tt_window_get(h)) || w->destroyed) return;
+    send_message(h, WM_MOVE, 0, (LPARAM)(((DWORD)(WORD)(w->rect.top + w->client.top) << 16) | (WORD)(w->rect.left + w->client.left)));
 }
 
 

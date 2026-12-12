@@ -37,6 +37,13 @@ static pthread_once_t classes_once = PTHREAD_ONCE_INIT;
 static const char *const class_names[] = { "SysListView32", "SysTreeView32", "SysTabControl32", "msctls_statusbar32", "ToolbarWindow32",
     "tooltips_class32", "msctls_trackbar32", "msctls_updown32", "msctls_progress32", "ReBarWindow32", "SysHeader32", "SysLink",
     "ComboBoxEx32", "SysDateTimePick32", "SysMonthCal32", "SysIPAddress32", "SysPager", "SysAnimate32", "msctls_hotkey32", "NativeFontCtl" };
+/* Windows' class styles for class_names (same order); CS_GLOBALCLASS is added at registration.
+ * D = CS_DBLCLKS, H/V = CS_HREDRAW/CS_VREDRAW; tooltips carries the v6 CS_DROPSHADOW. */
+enum : UINT { CS_D_ = 0x8, CS_H_ = 0x2, CS_V_ = 0x1, CS_DROPSHADOW_ = 0x20000 };
+static const UINT class_styles[] = { CS_D_, CS_D_, CS_D_ | CS_H_ | CS_V_, CS_D_ | CS_V_, CS_D_,
+    CS_D_ | CS_H_ | CS_V_ | CS_DROPSHADOW_, 0, CS_H_ | CS_V_, CS_H_ | CS_V_, CS_D_, CS_D_, 0,
+    0, 0, 0, CS_D_ | CS_H_ | CS_V_, 0, CS_D_, 0, 0 };
+static_assert(sizeof(class_styles) / sizeof(*class_styles) == sizeof(class_names) / sizeof(*class_names));
 static LRESULT WINAPI animate_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     typedef HANDLE (WINAPI *gp_t)(HWND, const WCHAR *);
@@ -836,10 +843,11 @@ static void register_classes(void)
         { "SysMonthCal32", tt_monthcal_proc }, { "SysAnimate32", tt_animate_proc }, { "SysPager", tt_pager_proc },
         { "ReBarWindow32", tt_rebar_proc },
     };
-    for (const char *n : class_names) {
+    for (size_t i = 0; i < sizeof(class_names) / sizeof(*class_names); i++) {
+        const char *n = class_names[i];
         WCHAR *w = tt_u2w(n, -1);
         WNDCLASSW_ wc = {};
-        wc.style = 0x4008 /* CS_GLOBALCLASS | CS_DBLCLKS */; wc.proc = (WNDPROC_)dwp; wc.cbWndExtra = sizeof(void *); wc.name = w;
+        wc.style = 0x4000 /* CS_GLOBALCLASS */ | class_styles[i]; wc.proc = (WNDPROC_)dwp; wc.cbWndExtra = sizeof(void *); wc.name = w;
         for (const auto &p : procs) if (!strcmp(n, p.name)) wc.proc = p.proc();
         if (wc.proc != (WNDPROC_)dwp) wc.cursor = u32<HANDLE (WINAPI *)(HINSTANCE, const WCHAR *)>("LoadCursorW")(nullptr, (const WCHAR *)(ULONG_PTR)32512 /* IDC_ARROW */);
         rc(&wc);

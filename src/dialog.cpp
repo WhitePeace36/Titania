@@ -626,7 +626,7 @@ HWND create(HINSTANCE inst, const void *tpl, size_t limit, HWND owner, DLGPROC p
     if (modal && owner) {
         FN("user32", HWND (WINAPI *)(HWND, UINT), GetAncestor);
         HWND modal_owner = owner;
-        for (int depth = 0; modal_owner && depth < 64 && (style_of(modal_owner) & WS_CHILD_); depth++) {
+        for (int depth = 0; modal_owner && depth < 64 && (style_of(modal_owner) & (WS_CHILD_ | WS_POPUP_)) == WS_CHILD_; depth++) {
             HWND up = GetAncestor_(modal_owner, 1 /* GA_PARENT */);
             if (!up || up == modal_owner || !is_window(up)) break;
             modal_owner = up;
@@ -869,15 +869,12 @@ static WINAPI BOOL tt_EndDialog(HWND h, INT_PTR result)
     if (!d) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }      /* not a dialog */
     d->result = result;
     d->ended = true;
-    HWND reenable = nullptr;
-    if (d->owner_disabled) {
-        /* Windows enables the dialog's current parent/owner (GetParent), which reflects any SetParent reparenting */
-        FN("user32", HWND (WINAPI *)(HWND), GetParent);
-        HWND cur_p = GetParent_ ? GetParent_(h) : nullptr;
-        reenable = (cur_p && is_window(cur_p)) ? cur_p : d->owner;
-        d->owner_disabled = false;
-    }   /* before hiding: focus returns to the owner */
-    if (reenable && is_window(reenable)) enable_window(reenable, true);
+    /* Windows enables the dialog's current owner, or parent for a child dialog (GWLP_HWNDPARENT), whoever disabled
+     * it: a nested dialog that ends enables an owner an outer one had disabled (Wine user32:win test_dialog_parent) */
+    d->owner_disabled = false;
+    tt_window *tw = tt_window_get(h);
+    HWND reenable = tw ? (tt_is_child(tw) ? tw->parent : tw->owner) : nullptr;
+    if (reenable && is_window(reenable)) enable_window(reenable, true);   /* before hiding: focus returns to the owner */
     if (!d->dead && is_window(h)) {
         show_window(h, 0 /* SW_HIDE */);
         if (!d->dead && is_window(h)) {

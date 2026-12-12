@@ -444,7 +444,8 @@ static void test_metrics_for_dpi(void)
     RECT r4 = { 0, 0, 100, 100 };
     CHECK(AdjustWindowRectExForDpi(&r4, WS_CHILD, FALSE, 0, 192) && r4.left == 0 && r4.top == 0 && r4.right == 100);   /* no frame */
     r4 = (RECT){ 0, 0, 100, 100 };
-    CHECK(AdjustWindowRectExForDpi(&r4, WS_POPUP, FALSE, WS_EX_CLIENTEDGE, 192) && r4.left == -4 && r4.bottom == 104);
+    /* the client edge stays SM_CXEDGE, unscaled (Windows: Wine user32:win test_AdjustWindowRect at 192 DPI) */
+    CHECK(AdjustWindowRectExForDpi(&r4, WS_POPUP, FALSE, WS_EX_CLIENTEDGE, 192) && r4.left == -2 && r4.bottom == 102);
     CHECK(!AdjustWindowRectExForDpi(NULL, WS_OVERLAPPEDWINDOW, FALSE, 0, 96));
     SetThreadDpiAwarenessContext(orig);
 }

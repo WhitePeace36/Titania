@@ -139,6 +139,21 @@ bool tt_user32::drag_by_setwindowpos(tt_window *w)
     drag_capture = c->hwnd;
     return true;
 }
+/* WM_GETOBJECT(OBJID_QUERYCLASSNAMEIDX): the system control classes answer 65536 + their index in the accessibility
+ * class name list (Windows; Wine user32/comctl32 class tests). Titania's controls leave it to DefWindowProc. The header
+ * is left out: comctl32 v6's answers 0. */
+static LRESULT class_name_index(const tt_window *w)
+{
+    static const struct { const char16_t *name; int idx; } table[] = {
+        { u"ListBox", 0 }, { u"ComboLBox", 0 }, { u"Button", 2 }, { u"Static", 3 }, { u"Edit", 4 }, { u"ComboBox", 5 },
+        { u"ScrollBar", 10 }, { u"msctls_statusbar32", 11 }, { u"ToolbarWindow32", 12 }, { u"msctls_progress32", 13 },
+        { u"SysAnimate32", 14 }, { u"SysTabControl32", 15 }, { u"msctls_hotkey32", 16 }, { u"msctls_trackbar32", 18 },
+        { u"SysListView32", 19 }, { u"msctls_updown32", 22 }, { u"tooltips_class32", 24 }, { u"SysTreeView32", 25 },
+    };
+    if (!w || !w->cls || (!w->cls->system && !w->cls->global)) return 0;   /* (comctl32 registers its classes global) */
+    for (const auto &e : table) if (!wcscmp_ci(w->cls->name, (const WCHAR *)e.name)) return 0x10000 + e.idx;
+    return 0;
+}
 LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     tt_window *w = tt_window_get(h);
@@ -156,6 +171,10 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
         return 0;
     }
     case WM_CLOSE: tt_DestroyWindow(h); return 0;
+    case 0x003D /* WM_GETOBJECT */: return (LONG)lp == -12 /* OBJID_QUERYCLASSNAMEIDX */ ? class_name_index(w) : 0;
+    case WM_ACTIVATE:   /* Windows: an activated window that is not minimized gets the keyboard focus (a child that has it keeps it) */
+        if (LOWORD_(wp) && w && !w->minimized && !focus_within(h)) tt_SetFocus(h);
+        return 0;
     case 0x001F /* WM_CANCELMODE */: {
         ::tt_menu_cancel_mode();
         if (!::tt_menu_in_mode() && capture_hwnd == h) set_capture(NULL);

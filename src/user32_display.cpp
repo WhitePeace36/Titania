@@ -1168,7 +1168,7 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
     case 23: return __atomic_load_n(&::tt_mouse_buttons_swapped, __ATOMIC_RELAXED); /* SM_SWAPBUTTON */
     case 28: case 29: return 1;                        /* SM_CXMIN */
     case 30: case 31: return 23;
-    case 32: case 33: return 8;                        /* SM_CXFRAME */
+    case 32: case 33: return 4 + padded_border();      /* SM_CXFRAME: SM_CXBORDER + SM_CXDLGFRAME + the padding */
     case 36: case 37: return 4;                        /* double click */
     case 43: return 5;                                 /* SM_CMOUSEBUTTONS */
     case 38: case 39: return 75;                       /* SM_CXICONSPACING */
@@ -1191,7 +1191,7 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
     case 82: return 1;                                 /* SM_IMMENABLED */
     case 87: tt_set_last_error(ERROR_FILE_NOT_FOUND); return 0;   /* SM_MEDIACENTER: Windows 10/11 look up the Media Center
                                                                      * registry value, which is gone; its error stays (oracle) */
-    case 92: return 4;                                 /* SM_CXPADDEDBORDER */
+    case 92: return padded_border();                   /* SM_CXPADDEDBORDER */
     case 0x1000: return 0;                             /* SM_REMOTESESSION */
     default:
         if (i < 0 || (i > 97 && i < 0x2000) || i > 0x2007) tt_set_last_error(ERROR_INVALID_PARAMETER);
@@ -1363,7 +1363,7 @@ static void fill_ncm_w(BYTE *o)
     default_logfont((LOGFONTW *)(o + 224), false);                           /* lfMenuFont */
     default_logfont((LOGFONTW *)(o + 316), false);                           /* lfStatusFont */
     default_logfont((LOGFONTW *)(o + 408), false);                           /* lfMessageFont */
-    *(int *)(o + 500) = 4;                                                   /* iPaddedBorderWidth */
+    *(int *)(o + 500) = padded_border();                                     /* iPaddedBorderWidth */
 }
 static void fill_iconmetrics_w(BYTE *o)   /* { cbSize, iHorzSpacing, iVertSpacing, iTitleWrap, LOGFONTW }: 108 bytes */
 {

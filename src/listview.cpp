@@ -1488,7 +1488,12 @@ LRESULT WINAPI listview_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     case 0x0318: { if (wp) paint(v, (HDC)wp, false); return 0; }                               /* WM_PRINTCLIENT */
     case 0x0014: return 1;
     case 0x0005: layout_header(v); update_scroll(v); redraw(v); return 0;   /* WM_SIZE */
-    case 0x007D: if (wp == (WPARAM)-16) style_changed(v); return 0;        /* WM_STYLECHANGED */
+    case 0x007D: {                                                          /* WM_STYLECHANGED */
+        DWORD ss[2] = {};                                                   /* STYLESTRUCT: SetWindowLong sends it also for the same style */
+        if (wp == (WPARAM)-16 && lp && tt_mem_readable((const void *)lp, sizeof ss)) memcpy(ss, (const void *)lp, sizeof ss);
+        if (wp == (WPARAM)-16 && (!lp || ss[0] != ss[1])) style_changed(v);
+        return 0;
+    }
     case 0x0030: v->font = (HANDLE)wp; v->cached_list_cx = -1; v->cached_font_h = -1; if (v->header) { send(v->header, 0x0030, wp, lp); if (v->dead) return 0; } layout_header(v); update_scroll(v); if (lp) redraw(v); return 0;
     case 0x0031: return (LRESULT)v->font;
     case 0x000B: v->redraw = wp != 0; if (wp) { if (v->scroll_dirty) { v->scroll_dirty = false; update_scroll(v); } invalidate(h); } return 0;      /* WM_SETREDRAW */

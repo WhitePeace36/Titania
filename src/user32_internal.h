@@ -235,7 +235,7 @@ enum { MAP_SEND, MAP_POST, MAP_DISPATCH, MAP_CALL, MAP_DIALOG, MAP_N };
 extern const void *const tt_defdlgproc_a, *const tt_defdlgproc_w;            /* dialog.cpp */
 extern const void *const tt_defmdichildproc_a, *const tt_defmdichildproc_w;  /* controls.cpp */
 enum { EVENT_SYSTEM_FOREGROUND_ = 0x0003, EVENT_SYSTEM_MINIMIZESTART_ = 0x0016, EVENT_SYSTEM_MINIMIZEEND_ = 0x0017,
-       EVENT_OBJECT_CREATE_ = 0x8000, EVENT_OBJECT_DESTROY_ = 0x8001, EVENT_OBJECT_SHOW_ = 0x8002, EVENT_OBJECT_HIDE_ = 0x8003,
+       EVENT_OBJECT_CREATE_ = 0x8000, EVENT_OBJECT_DESTROY_ = 0x8001, EVENT_OBJECT_SHOW_ = 0x8002, EVENT_OBJECT_HIDE_ = 0x8003, EVENT_OBJECT_FOCUS_ = 0x8005,
        EVENT_OBJECT_LOCATIONCHANGE_ = 0x800B, EVENT_OBJECT_NAMECHANGE_ = 0x800C };
 /* how a window goes: DestroyWindow; a creation whose WM_CREATE returned -1 (WM_DESTROY and WM_NCDESTROY as
  * Windows sends them, no veto); one whose WM_NCCREATE returned FALSE (WM_NCDESTROY only) */
@@ -336,6 +336,8 @@ void foreign_thread_toplevels(DWORD tid, std::vector<HWND> &out);
 void foreign_toplevels(std::vector<HWND> &out);
 void foreign_toplevels_ex(std::vector<xm_win> &out, bool msg_only);
 void frame_insets(DWORD style, DWORD exstyle, RECT *ins, bool child);
+int padded_border();
+int toplevel_border(DWORD style, DWORD exstyle, int border, int pad);
 extern __thread MSG get_trail;
 bool get_trail_take(MSG *m, HWND h, UINT first, UINT last, bool remove);
 void handle_internal(MSG *m);
@@ -423,6 +425,8 @@ extern uint32_t raw_tag[RAW_RING];
 void redraw_locked(tt_window *w, const pixman_region32_t *rgn, UINT f);
 void redraw_parent_area(tt_window *child, RECT r);
 void redraw_tree(tt_window *root);
+void erase_now(HWND h);
+bool focus_within(HWND top);
 ATOM register_class(const WNDCLASSEXW *wc, bool unicode, bool dual = false, int fixed = -1);
 __attribute__((noinline)) bool runtime_takes_unicode(const tt_window *w, const void *p, bool unicode, UINT m);
 LRESULT send_message(HWND h, UINT m, WPARAM wp, LPARAM lp);
@@ -432,6 +436,7 @@ void send_notify(HWND h, UINT m, WPARAM wp, LPARAM lp);
 bool same_input_queue(DWORD a, DWORD b);
 void attach_thread_exit(DWORD tid);
 void send_size_move(tt_window *w);
+void send_create_size(tt_window *w, bool shown);
 bool sent_abandon(tt_sent *s);
 void sent_free_unwaited(tt_sent *s);
 void set_active(tt_window *w);
@@ -505,6 +510,7 @@ HANDLE thread_hkl_of(tt_thread *t);
 void wev_local(DWORD ev, HWND h, LONG obj, LONG child, DWORD tid, DWORD time, bool remote, uint32_t pid, tt_thread *me);
 void wev_run(tt_sent *s);
 void window_event(DWORD ev, tt_window *w);
+void client_event(DWORD ev, tt_window *w);   /* OBJID_CLIENT */
 HWND window_from_point(POINT pt);
 extern tt_window *windows[MAX_WINDOWS];
 void win_link(tt_window *w);

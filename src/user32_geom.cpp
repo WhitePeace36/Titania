@@ -231,21 +231,23 @@ static WINAPI BOOL tt_AdjustWindowRectEx(RECT *r, DWORD style, BOOL menu, DWORD 
     return TRUE;
 }
 static WINAPI BOOL tt_AdjustWindowRect(RECT *r, DWORD style, BOOL menu) { return tt_AdjustWindowRectEx(r, style, menu, 0); }
-/* the frame at another DPI: of the borders only the sizing one scales (SM_CXBORDER 1 + SM_CXPADDEDBORDER 4, each
- * rounded by itself), the caption and menu bar keep their 1-pixel line */
+/* the frame at another DPI: of the borders only the sizing one scales (SM_CXBORDER 1 + SM_CXPADDEDBORDER, each
+ * rounded by itself), the caption and menu bar keep their 1-pixel line, the client edge stays 2 (SM_CXEDGE) */
 static WINAPI BOOL tt_AdjustWindowRectExForDpi(RECT *r, DWORD style, BOOL menu, DWORD ex, UINT dpi)
 {
     if (!r || !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(r ? ERROR_NOACCESS_ : ERROR_INVALID_PARAMETER); return FALSE; }
     if (!dpi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     RECT ins; frame_insets(style, ex, &ins);
-    int cap = ins.top - ins.bottom, d = (int)dpi, b = ins.left;
-    if (b >= 7) b += MulDiv_(1, d, 96) + MulDiv_(4, d, 96) - 5;   /* (a fixed frame is 4 at most) */
+    int cap = ins.top - ins.bottom, d = (int)dpi, b = ins.left, pad = padded_border();
+    if (!tt_is_child_style(style)) b = toplevel_border(style, ex, MulDiv_(1, d, 96), pad ? MulDiv_(pad, d, 96) : 0);
+    else if (b >= 7) b += MulDiv_(1, d, 96) + MulDiv_(4, d, 96) - 5;   /* a child's sizing border (frame_insets) */
     int top = b + (cap > 0 ? MulDiv_(cap - 1, d, 96) + 1 : 0);
-    if (ex & 0x200 /* WS_EX_CLIENTEDGE */) { int e = MulDiv_(2, d, 96); b += e; top += e; }
+    if (ex & 0x200 /* WS_EX_CLIENTEDGE */) { b += 2; top += 2; }
     r->left -= b; r->top -= top + (menu ? MulDiv_(19, d, 96) + 1 : 0); r->right += b; r->bottom += b;
     return TRUE;
 }
 
+static void update_now(tt_window *w, UINT f, int depth = 0);
 WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags)
 {
     tt_window *w = tt_window_get(h);
@@ -261,6 +263,7 @@ WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx,
         return xc_notify(w->thread, h, XC_SETWINDOWPOS, (WPARAM)(intptr_t)after, (LPARAM)(flags & ~0x4000u),
                          (uint32_t)x | ((uint64_t)(uint32_t)y << 32), (uint32_t)cx | ((uint64_t)(uint32_t)cy << 32));
     RECT old = w->rect;
+    const UINT orig_flags = flags;
     WINDOWPOS wp = { h, after, x, y, cx, cy, flags };
     if (!(flags & 0x0400 /* SWP_NOSENDCHANGING */)) call_wndproc(w, WM_WINDOWPOSCHANGING, 0, (LPARAM)&wp);
     x = wp.x; y = wp.y; cx = wp.cx; cy = wp.cy; flags = wp.flags;
@@ -307,6 +310,12 @@ WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx,
         }
         bool client_resized = (old_client.right - old_client.left != w->client.right - w->client.left) ||
                               (old_client.bottom - old_client.top != w->client.bottom - w->client.top);
+        /* a top-level window this call showed gets its frame and background drawn now, before WM_WINDOWPOSCHANGED (Windows; a
+         * child paints later) */
+        if (w->visible && !was_visible && !tt_is_child(w) && !(orig_flags & (0x2000 /* SWP_DEFERERASE */ | 0x1800 /* SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE */ | SWP_NOREDRAW))) {
+            erase_now(h);
+            if (!tt_window_get(h) || w->destroyed) return TRUE;
+        }
         UINT wp_flags = flags;
         if (!moved) wp_flags |= SWP_NOMOVE; else wp_flags &= ~(UINT)SWP_NOMOVE;
         if (!resized && !client_resized && !show_size && !client_pending) wp_flags |= SWP_NOSIZE; else wp_flags &= ~(UINT)SWP_NOSIZE;
@@ -508,6 +517,7 @@ WINAPI HWND tt_user32::tt_SetFocus(HWND h)
     }
     if (ow) send_notify(o, WM_KILLFOCUS, (WPARAM)h, 0);
     tt_imm_focus_changed(ow ? o : NULL, h);   /* WM_IME_SETCONTEXT, text input follows the focus */
+    client_event(EVENT_OBJECT_FOCUS_, nw);   /* (Windows: before WM_SETFOCUS) */
     send_notify(h, WM_SETFOCUS, (WPARAM)o, 0);
     return ret;
 }
@@ -582,7 +592,7 @@ static WINAPI BOOL tt_FlashWindowEx(const FLASHWINFO_ *f)
  * before they paint again. */
 __thread uint32_t tt_user32::paint_seq;   /* BeginPaint calls of this thread (DispatchMessage's WM_PAINT check) */
 void tt_window_painted(void) { paint_seq++; }
-static void update_now(tt_window *w, UINT f, int depth = 0)
+static void update_now(tt_window *w, UINT f, int depth)
 {
     if (!w || depth > 64 || (depth && !shown_on_screen(w))) return;   /* the window asked for paints even when hidden, as Titania always did */
     if (f & RDW_UPDATENOW_) {
@@ -616,6 +626,8 @@ bool tt_window_update_region(HWND h, pixman_region32_t *out, bool erase)
     pthread_mutex_unlock(&upd_lock);
     return true;
 }
+/* SetWindowPos/ShowWindow showing a window: WM_NCPAINT and WM_ERASEBKGND now (the window and its children) */
+void tt_user32::erase_now(HWND h) { update_now(tt_window_get(h), RDW_ERASENOW_); }
 static void update_now_batched(tt_window *w, UINT f)
 {
     tt_gdi_defer(true);
@@ -806,21 +818,23 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, u
         /* a top-level window keeps WS_CLIPSIBLINGS: Windows does not let it be reset (review F4) */
         if (!w->parent && !w->message_only) v |= 0x04000000 /* WS_CLIPSIBLINGS */;
         struct { DWORD styleOld, styleNew; } ss = { (DWORD)old, (DWORD)v };
-        bool notify = (ss.styleOld != ss.styleNew);
-        if (notify) {
-            send_message(h, 0x007C /* WM_STYLECHANGING */, (WPARAM)GWL_STYLE, (LPARAM)&ss);
-            w = tt_window_get(h);
-            if (!w) return old;
-            if (!w->parent && !w->message_only) ss.styleNew |= 0x04000000 /* WS_CLIPSIBLINGS */;
-        }
+        const bool notify = true;   /* Windows sends both also when the value stays (Wine user32 and comctl32 button tests) */
+        send_message(h, 0x007C /* WM_STYLECHANGING */, (WPARAM)GWL_STYLE, (LPARAM)&ss);
+        w = tt_window_get(h);
+        if (!w) return old;
+        if (!w->parent && !w->message_only) ss.styleNew |= 0x04000000 /* WS_CLIPSIBLINGS */;
         DWORD changed = w->style ^ ss.styleNew; RECT old_client = w->client;
         bool old_custom = w->custom_frame;
         w->style = ss.styleNew; w->enabled = !(w->style & WS_DISABLED); w->exstyle = fix_exstyle(w->style, w->exstyle);
-        WINDOWPOS ncp_wp = { h, NULL, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top,
-                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED };
-        update_client(w, true, true, &w->rect, &old_client, &ncp_wp);
-        w = tt_window_get(h);
-        if (!w) return old;
+        /* the client area follows a change of the bits that shape the frame (Titania asks at once; Windows waits for
+         * SWP_FRAMECHANGED); a control's own style bits send no WM_NCCALCSIZE */
+        if (changed & (WS_POPUP | WS_CHILD | WS_MINIMIZE | WS_MAXIMIZE | WS_CAPTION | WS_THICKFRAME | 0x00300000u /* WS_VSCROLL | WS_HSCROLL */)) {
+            WINDOWPOS ncp_wp = { h, NULL, w->rect.left, w->rect.top, w->rect.right - w->rect.left, w->rect.bottom - w->rect.top,
+                                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED };
+            update_client(w, true, true, &w->rect, &old_client, &ncp_wp);
+            w = tt_window_get(h);
+            if (!w) return old;
+        }
         if (memcmp(&old_client, &w->client, sizeof old_client) != 0 || w->custom_frame != old_custom) w->frame_dirty = true;
         /* the backend follows now, as for SetWindowPos: SDL's borderless fullscreen strips WS_CAPTION from a visible
          * monitor-sized window and moves it to where it already is (bug: no fullscreen, a fixed-size floating toplevel).
@@ -845,12 +859,10 @@ LONG_PTR tt_user32::set_window_long(HWND h, int idx, LONG_PTR v, bool unicode, u
         struct err_guard { DWORD e; ~err_guard() { tt_set_last_error(e); } } eg{ tt_get_last_error() };
         DWORD o = w->exstyle;
         struct { DWORD styleOld, styleNew; } ss = { o, (DWORD)v };
-        bool notify = (ss.styleOld != ss.styleNew);
-        if (notify) {
-            send_message(h, 0x007C /* WM_STYLECHANGING */, (WPARAM)GWL_EXSTYLE, (LPARAM)&ss);
-            w = tt_window_get(h);
-            if (!w) return old;
-        }
+        const bool notify = true;   /* (as for GWL_STYLE) */
+        send_message(h, 0x007C /* WM_STYLECHANGING */, (WPARAM)GWL_EXSTYLE, (LPARAM)&ss);
+        w = tt_window_get(h);
+        if (!w) return old;
         DWORD cur_o = w->exstyle;
         RECT old_client = w->client;
         bool old_custom = w->custom_frame;

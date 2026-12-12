@@ -95,6 +95,7 @@ typedef struct tt_window {
     uint8_t lw_state, lw_alpha, lw_flags, ulw_alpha, ulw_flags;
     bool ulw_pixel_alpha, ulw_drawing;   /* ulw_drawing: UpdateLayeredWindow's own blit into the window DC */
     bool frame_dirty;                    /* SetWindowLong changed client rect before next SetWindowPos delivered WM_SIZE */
+    bool need_size;                      /* an overlapped window's creation WM_SIZE/WM_MOVE wait for its first ShowWindow */
     bool custom_frame;                   /* WM_NCCALCSIZE stripped/reduced the standard non-client frame (custom chrome -> Wayland CSD) */
     bool cfg_maximized;                  /* last maximized state confirmed by a compositor configure */
     bool tiled;                          /* compositor tiled/snapped state (IsWindowArranged) */

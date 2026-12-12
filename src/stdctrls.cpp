@@ -94,11 +94,26 @@ HANDLE ctl_brush(HWND h, HDC dc, UINT msg, int color)
     return b ? b : sysbrush(color);
 }
 
+/* WM_PAINT's BeginPaint/EndPaint, the caller's DC (WM_PAINT/WM_PRINTCLIENT with one), or (now) a window DC for
+ * drawing outside WM_PAINT */
 struct painter {
-    HWND h; PAINTSTRUCT_ ps; HDC dc;
-    painter(HWND w) : h(w) { FN("user32", HDC (WINAPI *)(HWND, PAINTSTRUCT_ *), BeginPaint); dc = BeginPaint_(h, &ps); }
-    ~painter() { FN("user32", BOOL (WINAPI *)(HWND, const PAINTSTRUCT_ *), EndPaint); EndPaint_(h, &ps); }
+    HWND h; PAINTSTRUCT_ ps; HDC dc; HDC given; bool now;
+    explicit painter(HWND w, bool now_ = false, HDC given_ = nullptr) : h(w), dc(given_), given(given_), now(now_)
+    {
+        if (given) return;
+        if (now) { FN("user32", HDC (WINAPI *)(HWND), GetDC); dc = GetDC_(h); }
+        else { FN("user32", HDC (WINAPI *)(HWND, PAINTSTRUCT_ *), BeginPaint); dc = BeginPaint_(h, &ps); }
+    }
+    ~painter()
+    {
+        if (given) return;
+        if (now) { FN("user32", int (WINAPI *)(HWND, HDC), ReleaseDC); if (dc) ReleaseDC_(h, dc); }
+        else { FN("user32", BOOL (WINAPI *)(HWND, const PAINTSTRUCT_ *), EndPaint); EndPaint_(h, &ps); }
+    }
 };
+bool comctl_v6_active();
+/* EVENT_OBJECT_STATECHANGE for the control's client object (button check and push state changes) */
+void state_event(HWND h) { FN("user32", void (WINAPI *)(DWORD, HWND, LONG, LONG), NotifyWinEvent); NotifyWinEvent_(0x800A, h, -4 /* OBJID_CLIENT */, 0); }
 
 enum { COLOR_WINDOW = 5, COLOR_WINDOWFRAME = 6, COLOR_WINDOWTEXT = 8, COLOR_HIGHLIGHT = 13, COLOR_HIGHLIGHTTEXT = 14, COLOR_BTNFACE = 15,
        COLOR_3DSHADOW = 16, COLOR_GRAYTEXT = 17, COLOR_BTNTEXT = 18, COLOR_3DHILIGHT = 20, COLOR_3DDKSHADOW = 21 };
@@ -140,6 +155,7 @@ struct button : ctl_base {
     UINT split_mask = 0, split_style = 0;
     HANDLE split_glyph = nullptr;
     SIZE split_size = {};
+    bool v6 = false;   /* made with comctl32 v6 active: it invalidates for a later WM_PAINT; user32's draws at once */
 };
 
 int btype(HWND h) { return (int)(style_of(h) & BS_TYPEMASK); }
@@ -174,9 +190,9 @@ void button_click(HWND h)
     if (b->dead) return;
     notify(h, 0 /* BN_CLICKED */);
 }
-void button_paint(HWND h, button *b)
+void button_paint(HWND h, button *b, bool now = false, HDC given = nullptr)
 {
-    painter p(h);
+    painter p(h, now, given);
     if (!p.dc) return;
     gdi g(p.dc);
     RECT r; client(h, &r);
@@ -245,7 +261,15 @@ void button_paint(HWND h, button *b)
         g.text(text, tr, halign | valign | lines);
         if (b->state & BST_FOCUS) { RECT fr = { r.left + 3, r.top + 3, r.right - 3, r.bottom - 3 }; g.focus(fr); }
     }
-    g.select(old);
+    if (!given) g.select(old);   /* a caller's DC keeps the button's font, as on Windows (Wine comctl32 button test) */
+}
+/* a state change shows: comctl32 v6's button invalidates (no erase), user32's draws a visible one now (Windows) */
+void button_redraw(HWND h, button *b)
+{
+    FN("user32", BOOL (WINAPI *)(HWND, const RECT *, BOOL), InvalidateRect);
+    FN("user32", BOOL (WINAPI *)(HWND), IsWindowVisible);
+    if (b->v6) InvalidateRect_(h, nullptr, FALSE);
+    else if (IsWindowVisible_(h)) button_paint(h, b, true);
 }
 LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
@@ -256,6 +280,7 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
     switch (m) {
     case WM_NCCREATE_: {
         if (button *nb = attach<button>(h)) {
+            nb->v6 = comctl_v6_active();
             nb->split_glyph = (HANDLE)(uintptr_t)0x36;
             nb->split_style = 2 /* BCSS_STRETCH */;
             nb->split_size = { sys_metric(72 /* SM_CYMENUCHECK */), 0 };
@@ -275,18 +300,23 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         return DLGC_BUTTON;
     case WM_NCHITTEST_: return t == BS_GROUPBOX ? HTTRANSPARENT : HTCLIENT;
     case WM_ERASEBKGND_: return 1;
-    case WM_PAINT_: button_paint(h, b); return 0;
+    case WM_PAINT_: button_paint(h, b, false, (HDC)wp); return 0;
+    case 0x0318 /* WM_PRINTCLIENT */: if (wp) button_paint(h, b, false, (HDC)wp); return 0;
     case WM_ENABLE_: invalidate(h); return 0;
     case WM_SETTEXT_: { LRESULT r = def(h, m, wp, lp); if (!b->dead) invalidate(h); return r; }
     case WM_SETFONT_: b->font = (HANDLE)wp; if (lp) invalidate(h); return 0;
     case WM_GETFONT_: return (LRESULT)b->font;
-    case WM_SETFOCUS_: b->state |= BST_FOCUS; invalidate(h); if (style_of(h) & BS_NOTIFY) notify(h, 6 /* BN_SETFOCUS */); return 0;
-    case WM_KILLFOCUS_:
+    case WM_SETFOCUS_: b->state |= BST_FOCUS; button_redraw(h, b); if (!b->dead && (style_of(h) & BS_NOTIFY)) notify(h, 6 /* BN_SETFOCUS */); return 0;
+    case WM_KILLFOCUS_: {
         b->state &= ~BST_FOCUS;
         if (b->key) { b->key = false; b->state &= ~BST_PUSHED; }
-        invalidate(h);
+        button_redraw(h, b);
+        if (b->dead) return 0;
         if (style_of(h) & BS_NOTIFY) notify(h, 7 /* BN_KILLFOCUS */);
+        FN("user32", BOOL (WINAPI *)(HWND, const RECT *, BOOL), InvalidateRect);
+        if (!b->dead && !b->v6) InvalidateRect_(h, nullptr, FALSE);   /* user32's paints once more (Windows) */
         return 0;
+    }
     case WM_LBUTTONDBLCLK_:
         if ((style_of(h) & BS_NOTIFY) || is_radio(t) || t == BS_OWNERDRAW) { notify(h, 5 /* BN_DOUBLECLICKED */); return 0; }
         [[fallthrough]];
@@ -331,21 +361,26 @@ LRESULT WINAPI button_proc(HWND h, UINT m, WPARAM wp, LPARAM lp)
         if (!is_check(t) && !is_radio(t)) return 0;
         UINT v = (UINT)wp & 3;
         if (v > ((t == BS_3STATE || t == BS_AUTO3STATE) ? 2u : 1u)) v = BST_CHECKED;
-        if ((b->state & 3) != v) { b->state = (b->state & ~3u) | v; invalidate(h); }
         if (is_radio(t)) { DWORD s = style_of(h); set_style(h, v ? s | WS_TABSTOP_ : s & ~WS_TABSTOP_); }   /* the checked radio is the tab stop */
+        if ((b->state & 3) != v) { b->state = (b->state & ~3u) | v; button_redraw(h, b); if (!b->dead) state_event(h); }
         return 0;
     }
     case 0x00F2: return b->state & (3 | BST_PUSHED | BST_FOCUS | 0x0400 /* BST_DROPDOWNPUSHED */); /* BM_GETSTATE */
     case 0x00F3: {                                                                             /* BM_SETSTATE */
-        UINT before = b->state;
         if (wp) b->state |= BST_PUSHED; else b->state &= ~BST_PUSHED;
-        if (before != b->state) invalidate(h);
+        button_redraw(h, b);   /* (Windows: also when it did not change) */
+        if (!b->dead) state_event(h);
         return 0;
     }
-    case 0x00F4:                                                                               /* BM_SETSTYLE */
-        set_style(h, (style_of(h) & ~(DWORD)BS_TYPEMASK) | ((DWORD)wp & BS_TYPEMASK));
+    case 0x00F4: {                                                                             /* BM_SETSTYLE */
+        DWORD ns = (style_of(h) & ~(DWORD)BS_TYPEMASK) | ((DWORD)wp & BS_TYPEMASK);
+        if (b->v6) set_style(h, ns);   /* comctl32 v6: SetWindowLong (WM_STYLECHANGING/ED); user32 changes it quietly */
+        else if (tt_window *w = tt_window_get(h)) w->style = ns;
+        if (b->dead) return 0;
+        state_event(h);
         if (lp) invalidate(h);
         return 0;
+    }
     case 0x00F5: if (enabled(h)) button_click(h); return 0;                                    /* BM_CLICK */
     case 0x00F6: return wp == (WPARAM)b->image_type ? (LRESULT)b->image : 0;                    /* BM_GETIMAGE */
     case 0x00F7: { HANDLE o = b->image; b->image = (HANDLE)lp; b->image_type = (int)wp; invalidate(h); return (LRESULT)o; }   /* BM_SETIMAGE */

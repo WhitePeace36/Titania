@@ -96,6 +96,7 @@ static void win_event(DWORD ev, HWND h, LONG obj, LONG child, tt_thread *src = N
     tt_wev_send(pids, q);
 }
 void tt_user32::window_event(DWORD ev, tt_window *w) { win_event(ev, w->hwnd, 0 /* OBJID_WINDOW */, 0 /* CHILDID_SELF */, w->thread); }
+void tt_user32::client_event(DWORD ev, tt_window *w) { win_event(ev, w->hwnd, -4 /* OBJID_CLIENT */, 0 /* CHILDID_SELF */, w->thread); }
 /* the foreground window changes (GetForegroundWindow): EVENT_SYSTEM_FOREGROUND for a new one */
 void tt_user32::set_active(tt_window *w)
 {
@@ -274,7 +275,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     DWORD norm_style = window_style(style);
     DWORD norm_ex = window_exstyle(style, ex);
     w->hwnd = hwnd;
-    w->cls = cls; w->proc = win_proc; w->style = style; w->exstyle = cs_ex & ~0x80000u /* WS_EX_LAYERED */; w->thread = me; w->inst = inst; w->menu = menu;
+    w->cls = cls; w->proc = win_proc; w->style = style & ~WS_VISIBLE /* shown after WM_CREATE: not yet in the CBT hook */; w->exstyle = cs_ex & ~0x80000u /* WS_EX_LAYERED */; w->thread = me; w->inst = inst; w->menu = menu;
     tt_thread_pin(me);   /* (windows may outlive their thread) */
     /* the procedure's kind: the class's (RegisterClassA/W), as on Windows (bug: the creating API's); the
      * system controls are both and take the creating API's, as their A and W procedures do on Windows */
@@ -342,7 +343,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
         if (dead) return NULL;
         if (cs.x != x || cs.y != y || cs.cx != cx || cs.cy != cy)   /* a hook may place and size the window */
             w->normal_rect = w->rect = (RECT){ cs.x, cs.y, cs.x + std::max(cs.cx, 0), cs.y + std::max(cs.cy, 0) };
-        if (w->style == style) w->style = norm_style & ~WS_VISIBLE;
+        if (w->style == (style & ~WS_VISIBLE)) w->style = norm_style & ~WS_VISIBLE;
         else w->style &= ~WS_VISIBLE;
         if (w->exstyle == (cs_ex & ~0x80000u)) w->exstyle = norm_ex;
         else w->exstyle |= (ex & 0x80000u);
@@ -379,14 +380,16 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     }
     if (!(tt_is_child_style(style)) && !w->overlay && !w->wl_popup) w->wl = tt_wl_available() ? tt_wl_create_toplevel(w) : NULL;
     if (style & WS_MINIMIZE) w->minimized = true;   /* created minimized (Windows), shown so below */
-    send_size_move(w);
+    window_event(EVENT_OBJECT_CREATE_, w);   /* after WM_CREATE, before the size messages and before it is shown (Windows' order) */
+    if (w->style & (WS_CHILD | WS_POPUP)) send_create_size(w, false);
+    else w->need_size = true;
+    if (w->destroyed) return NULL;
     if (tt_is_child_style(style) && parent && !tt_window_get(parent) && tt_xwin_owner(parent, NULL)) {   /* created into another process's window */
         xcall(parent, XC_CHILD_ADD, (uint64_t)(uintptr_t)w->hwnd, 0, 0, 0, NULL, false);
         if (pid_t pp = tt_xwin_owner(parent, NULL)) xwatch_parent(pp);   /* its process may end without destroying it */
         embed_sync(w);
     }
     TT_TRACE("CreateWindow %p class=%s style=%#x %dx%d\n", w->hwnd, tt_w2u(cls->name, -1), style, cx, cy);
-    window_event(EVENT_OBJECT_CREATE_, w);   /* after WM_CREATE, before it is shown (Windows' order) */
     if (style & WS_VISIBLE) { w->style &= ~WS_VISIBLE; tt_ShowWindow(w->hwnd, w->minimized ? SW_SHOWMINIMIZED : (style & WS_MAXIMIZE) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL); }
     return w->hwnd;
 }
@@ -779,12 +782,17 @@ WINAPI BOOL tt_user32::tt_DestroyWindow(HWND h)
     return destroy_window(w, DESTROY_CALL);
 }
 
-/* whether the keyboard focus is on top or one of its children */
-static bool focus_within(HWND top)
+static HWND any_parent(HWND h);
+/* whether the keyboard focus is on top or one of its children, also a child of another process embedded under it */
+bool tt_user32::focus_within(HWND top)
 {
-    tt_window *x = tt_window_get(__atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE));
-    for (int d = 0; d < 1024 && x; d++, x = tt_is_child(x) ? tt_window_get(x->parent) : nullptr)
-        if (x->hwnd == top) return true;
+    HWND x = __atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE);
+    for (int d = 0; d < 1024 && x; d++) {
+        if (x == top) return true;
+        tt_window *w = tt_window_get(x);
+        if (w && !tt_is_child(w)) return false;
+        x = w ? w->parent : any_parent(x);
+    }
     return false;
 }
 BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_out)
@@ -895,26 +903,22 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
                     cmd != SW_MINIMIZE && cmd != 11 /* SW_FORCEMINIMIZE */ && !w->overlay && !w->wl_popup;   /* (those activate the next window) */
     if (show && !was && !(tt_is_child(w)) && activate && !(hooked(WH_CBT_) && active_hwnd != h && (cbt_refuses_activation(h, false) || w->destroyed))) {
         HWND prev = active_hwnd;
-        bool focus = !(hooked(WH_CBT_) && focus_hwnd != h && call_hooks(WH_CBT_, HCBT_SETFOCUS_, (WPARAM)h, (LPARAM)focus_hwnd));
         set_active(w);
         if (!w->wl) tt_wnf_foreground(true);   /* no compositor to decide (with one, its keyboard focus does: tt_user_on_focus) */
         call_wndproc(w, WM_ACTIVATEAPP, TRUE, 0);
         call_wndproc(w, WM_NCACTIVATE, TRUE, 0);
         call_wndproc(w, WM_ACTIVATE, w->minimized ? 0x10001 : 1, (LPARAM)prev);   /* HIWORD: fMinimized */
-        /* the focus moves to it after WM_ACTIVATE, unless already inside it: a dialog's WM_ACTIVATE puts it back on the
-         * control its WM_INITDIALOG chose (bug: set before, and WM_SETFOCUS then moved it to the first tab stop) */
-        if (focus && w == tt_window_get(h) && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h && !focus_within(h)) {
-            if (focus_hwnd && !tt_window_get(focus_hwnd)) tt_xembed_take_focus(focus_hwnd);   /* an embedded child of another process had it */
-            __atomic_store_n(&focus_hwnd, h, __ATOMIC_RELEASE);
-            tt_imm_window_active(w);
-            call_wndproc(w, WM_SETFOCUS, (WPARAM)prev, 0);
-        }
+        /* DefWindowProc's WM_ACTIVATE gave it the focus; a procedure that kept WM_ACTIVATE from it gets it now (unless
+         * the focus is inside already: a dialog's WM_ACTIVATE puts it back on the control its WM_INITDIALOG chose) */
+        if (w == tt_window_get(h) && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h && !focus_within(h)) tt_SetFocus(h);
     }
     if (show != was) {
         if (struct tt_wl_window *aww = gl_ancestor_wl(w)) tt_wl_sync_gl_children(aww);
         embed_sync(w); tt_xembed_relayout();
-        if (!from_swp && !w->destroyed) send_pos(WM_WINDOWPOSCHANGED, 0x1800 /* SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE */);
+        if (!from_swp && show && !tt_is_child(w) && !w->destroyed) erase_now(h);   /* a top-level one's frame and background before WM_WINDOWPOSCHANGED (Windows) */
+        if (!from_swp && !w->destroyed && w == tt_window_get(h)) send_pos(WM_WINDOWPOSCHANGED, 0x1800 /* SWP_NOCLIENTSIZE | SWP_NOCLIENTMOVE */);
     }
+    if (show && !from_swp && w->need_size && w == tt_window_get(h) && !w->destroyed) send_create_size(w, true);
     return was ? 0x18 : FALSE;   /* Windows' value for a window that was visible */
 }
 WINAPI BOOL tt_user32::tt_ShowWindow(HWND h, int cmd) { return show_window(h, cmd, false, nullptr); }
