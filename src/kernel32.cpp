@@ -1014,6 +1014,9 @@ static WINAPI BOOL tt_SetConsoleMode(HANDLE h, DWORD m)
 static pthread_mutex_t console_attach_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool console_attach_init = false;
 static bool console_attached = false;
+/* console_attached for the SIGINT handler (kernel32_more.cpp ctrl_signal): written with it, under console_attach_lock */
+int tt_has_console;
+static void set_console_attached(bool on) { console_attached = on; __atomic_store_n(&tt_has_console, on ? 1 : 0, __ATOMIC_RELEASE); }
 static bool console_has_tty(void)
 {
     return tt_console_tty_kind(tt_std_handle(0)) != 0 ||
@@ -1024,8 +1027,15 @@ static void console_ensure_init_locked(void)
 {
     if (!console_attach_init) {
         console_attach_init = true;
-        console_attached = console_has_tty();
+        set_console_attached(console_has_tty());
     }
+}
+/* the process has a console (initialised before the Ctrl+C service thread reads tt_has_console) */
+bool tt_console_attached(void)
+{
+    tt::ScopedLock l(console_attach_lock);
+    console_ensure_init_locked();
+    return console_attached;
 }
 static WINAPI HWND tt_GetConsoleWindow(void) { return NULL; }
 static WINAPI BOOL tt_AllocConsole(void)
@@ -1037,7 +1047,7 @@ static WINAPI BOOL tt_AllocConsole(void)
         tt_set_last_error(ERROR_ACCESS_DENIED);
         return FALSE;
     }
-    console_attached = true;
+    set_console_attached(true);
     pthread_mutex_unlock(&console_attach_lock);
     return TRUE;
 }
@@ -1045,7 +1055,7 @@ static WINAPI BOOL tt_FreeConsole(void)
 {
     pthread_mutex_lock(&console_attach_lock);
     console_attach_init = true;
-    console_attached = false;
+    set_console_attached(false);
     pthread_mutex_unlock(&console_attach_lock);
     return TRUE;
 }
@@ -1065,7 +1075,7 @@ static WINAPI BOOL tt_AttachConsole(DWORD dwProcessId)
     }
     if (dwProcessId == (DWORD)-1 /* ATTACH_PARENT_PROCESS */) {
         if (console_has_tty()) {
-            console_attached = true;
+            set_console_attached(true);
             pthread_mutex_unlock(&console_attach_lock);
             return TRUE;
         }

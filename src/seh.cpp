@@ -1598,6 +1598,25 @@ bool __attribute__((noinline)) tt_seh_guard(void (*fn)(void *), void *arg, tt_se
 }
 
 static void pe_frames(CONTEXT ctx, char *line, int *len, int cap);
+/* A crash handler that retries the faulting code raises the same exception forever (191 MB of log): per thread, an
+ * exception identical to the one before (code and address) is logged EXC_SHOWN times, then only as a count at powers
+ * of two and once more when a different one comes. */
+static __thread struct { DWORD code; void *addr; uint64_t repeats; } exc_last;
+static bool exc_log_this(const EXCEPTION_RECORD *rec)
+{
+    enum { EXC_SHOWN = 8 };
+    if (rec->ExceptionCode == exc_last.code && rec->ExceptionAddress == exc_last.addr) {
+        uint64_t n = ++exc_last.repeats;
+        if (n < EXC_SHOWN) return true;
+        if (!(n & (n - 1)))
+            tt_log("exception %#x at %p repeated %llu times (identical lines suppressed)\n", exc_last.code, exc_last.addr, (unsigned long long)n);
+        return false;
+    }
+    if (exc_last.repeats >= EXC_SHOWN)
+        tt_log("exception %#x at %p repeated %llu times in all\n", exc_last.code, exc_last.addr, (unsigned long long)exc_last.repeats);
+    exc_last.code = rec->ExceptionCode; exc_last.addr = rec->ExceptionAddress; exc_last.repeats = 0;
+    return true;
+}
 /* host_resume: the program frame above the host code that raises (host_raise_caller) */
 static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 = false, bool retriable = false, CONTEXT *host_resume = NULL)
 {
@@ -1615,7 +1634,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
         host_fault_ctx = NULL;
     }
     if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
-    if (tt_debug) {
+    if (tt_debug && exc_log_this(rec)) {
         tt::module_loc loc = tt::locate_module_by_addr(rec->ExceptionAddress);
         char where[224] = "";
         char by[128]; raise_caller(rec, orig, by, sizeof by);

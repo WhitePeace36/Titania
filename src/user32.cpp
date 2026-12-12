@@ -640,15 +640,31 @@ WINAPI int tt_user32::tt_GetClassNameW(HWND h, LPWSTR buf, int n)
     memcpy((char *)buf + (size_t)l * 2, &z, 2);
     return l;
 }
+/* TITANIA_DEBUG=2: what the program's own GetClassNameA / GetWindowTextA calls got (anti-tamper code looking for
+ * debugger and tool windows), the first 200 */
+void __attribute__((noinline, cold)) tt_trace_text_a(const char *what, HWND h, const char *buf, int r, const void *ra)
+{
+    static int lines;
+    if (tt_code_is_titania(ra) || __atomic_fetch_add(&lines, 1, __ATOMIC_RELAXED) >= 200) return;
+    void tt_code_name(const void *pc, char *out, size_t n);
+    char c[96];
+    tt_code_name(ra, c, sizeof c);
+    tt_log("%s(%p) -> %d \"%.*s\" from %s\n", what, (void *)h, r, buf && r > 0 ? (r < 64 ? r : 64) : 0, buf ? buf : "", c);
+}
 WINAPI int tt_user32::tt_GetClassNameA(HWND h, LPSTR buf, int n)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) return foreign_class_name(h, buf, n, true);
+    if (!w) {
+        int r = foreign_class_name(h, buf, n, true);
+        if (__builtin_expect(tt_debug >= 2, 0)) tt_trace_text_a("GetClassNameA", h, buf, r, __builtin_return_address(0));
+        return r;
+    }
     if (n <= 0) return 0;
     int l = tt_utf16_to_acp(w->cls->name, -1, NULL, 0) - 1; if (l < 0) l = 0; if (l >= n) l = n - 1;
     if (!buf || !tt_mem_writable(buf, (size_t)(l + 1))) { tt_set_last_error(buf ? 998 : ERROR_INVALID_PARAMETER); return 0; }
     char *s = tt_w2acp(w->cls->name, -1);
     memcpy(buf, s, (size_t)l); buf[l] = 0; free(s);
+    if (__builtin_expect(tt_debug >= 2, 0)) tt_trace_text_a("GetClassNameA", h, buf, l, __builtin_return_address(0));
     return l;
 }
 /* Get/SetClassLong(Ptr): the GCL_/GCLP_ fields and the class extra bytes (bug: the extra bytes and

@@ -3471,7 +3471,16 @@ static int ctrl_child(const char *mode)
         CloseHandle(ph);
         return pid;
     }
+    if (!strcmp(mode, "sig-nocon") || !strcmp(mode, "sig-con")) {   /* run_tests.sh: a host SIGINT, a console or none */
+        if (mode[4] == 'n') FreeConsole(); else AllocConsole();
+        SetConsoleCtrlHandler(ctrl_exit42, TRUE);
+        HANDLE f = CreateFileA("ctrl-sig-ready", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        Sleep(15000);
+        return 8;
+    }
     if (!strcmp(mode, "slow")) {              /* run_tests.sh: a second host SIGINT while the handler hangs */
+        AllocConsole();                       /* (a console program: host signals are its Ctrl+C) */
         SetConsoleCtrlHandler(ctrl_slow, TRUE);
         HANDLE f = CreateFileA("ctrl-slow-ready", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
         if (f != INVALID_HANDLE_VALUE) CloseHandle(f);

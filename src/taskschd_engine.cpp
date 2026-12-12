@@ -539,10 +539,11 @@ void serve(int c)
 }
 
 /* another process of the prefix is there (the session) */
+/* a program of the user's session runs (the service hosts, session 0, do not keep each other alive) */
 bool session_alive(void)
 {
     DWORD me = (DWORD)getpid();
-    for (auto &p : tt_proclist()) if (p.pid != me) return true;
+    for (auto &p : tt_proclist()) if (p.pid != me && p.session) return true;
     return false;
 }
 
@@ -697,6 +698,15 @@ int tt_svchost_main(void)
     unsetenv("TITANIA_SERVICE_LOCKFD"); tt_env_set("TITANIA_SERVICE_LOCKFD", nullptr);
     std::string svc;
     for (int i = 1; i + 1 < tt_argc; i++) if (!strcasecmp(tt_argv[i], "-s")) svc = tt_argv[i + 1];
+    /* the shared host of the standard services (services.cpp shared_host_pid): its start lock is the host lock, held
+     * while it lives; it ends when the session does */
+    if (svc.empty() && tt_service_name && !strcmp(tt_service_name, "netsvcs") && start_lock >= 0) {
+        int nul = open("/dev/null", O_RDWR | O_CLOEXEC);
+        if (nul >= 0 && !getenv("TITANIA_SCHED_STDERR")) { dup2(nul, 0); dup2(nul, 1); dup2(nul, 2); }
+        if (nul > 2) close(nul);
+        for (int idle = 0; idle < 3; ) { sleep(1); idle = session_alive() ? 0 : idle + 1; }
+        return 0;
+    }
     /* only as started by tt_service_demand_start: the service name, -s Schedule and its start lock */
     if (strcasecmp(svc.c_str(), "Schedule") || !tt_service_name || start_lock < 0) return 1;
     tt_token_elevate_process();   /* M2: the service's own token, whoever started it */

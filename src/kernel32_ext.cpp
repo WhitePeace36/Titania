@@ -3017,6 +3017,15 @@ static WINAPI BOOL tt_PrefetchVirtualMemory(HANDLE p, ULONG_PTR n, WIN32_MEMORY_
     }
     return TRUE;
 }
+/* MEMORY_REGION_INFORMATION.RegionType of the allocation at addr, MEMORY_BASIC_INFORMATION.Type its type: Private,
+ * MappedImage, or a view of a file (MappedDataFile) or of a paging-file section (MappedPageFile; bug: MappedDataFile,
+ * which anti-tamper code takes for a file mapped over its memory). TEB-free (the handle broker's thread). */
+ULONG tt_vm_region_type(const void *addr, DWORD type)
+{
+    if (type == 0x20000 /* MEM_PRIVATE */) return 1;
+    if (type == 0x1000000 /* MEM_IMAGE */) return 4;
+    return tt_local_mapped_filename(addr, nullptr) ? 8 : 2;
+}
 /* TEB-free local lookup for the NT path of the file mapped at an address (loaded modules, SEC_IMAGE views,
  * then /proc/self/maps). Used by NtQueryVirtualMemory(cls=2) and the hbroker listener thread (TT_VM_MAPPED_NAME). */
 NTSTATUS tt_local_mapped_filename(const void *addr, std::u16string *out)

@@ -756,6 +756,11 @@ static LONG WINAPI guard_av_veh(EXCEPTION_POINTERS *ep)
 
 __attribute__((noinline)) static BYTE peek_byte(volatile BYTE *p) { return *p; }
 
+static LONG CALLBACK exc_repeat_veh(EXCEPTION_POINTERS *ep)
+{
+    DWORD c = ep->ExceptionRecord->ExceptionCode;
+    return c == 0xE0000C29 || c == 0xE0000C2A ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+}
 static int child_diag_mode(const char *mode)
 {
     SetErrorMode(SEM_NOGPFAULTERRORBOX);
@@ -976,6 +981,13 @@ static int child_diag_mode(const char *mode)
         RaiseException(0xE06D7363, 0, 4, args);
         return 1;
     }
+    if (!strcmp(mode, "exc_repeat")) {   /* a crash handler retrying forever: one exception, same address, 100 times */
+        PVOID h = AddVectoredExceptionHandler(1, exc_repeat_veh);
+        for (int i = 0; i < 100; i++) RaiseException(0xE0000C29, 0, 0, NULL);
+        RaiseException(0xE0000C2A, 0, 0, NULL);   /* a different one: the final count */
+        RemoveVectoredExceptionHandler(h);
+        return 0;
+    }
     if (!strcmp(mode, "av_rip16") || !strcmp(mode, "av_rip_page")) {
         /* 2 pages: first page PAGE_NOACCESS for av_rip_page so code@(RIP-16) crosses page boundary */
         BYTE *pg = (BYTE *)VirtualAlloc(NULL, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
@@ -1083,6 +1095,16 @@ static int diag_debug_tests(void)
            && strstr(out, "(RIP-4): 90 90 31 c0") != NULL
            && strstr(out, ": 8b 00 c3") != NULL;
     printf("diagdbg av_rip_page: code=%#lx: %s\n", code, pass ? "ok" : "FAIL");
+    if (!pass) { printf("  output: %.800s\n", out); ok = 0; }
+
+    /* identical exceptions repeating back to back: 8 logged, then counts only (no log flood) */
+    out[0] = 0;
+    code = run_child_tail("exc_repeat", out, sizeof out);
+    int lines = 0;
+    for (const char *p = out; (p = strstr(p, "dispatching exception 0xe0000c29")); p++) lines++;
+    pass = code == 0 && lines == 8 && strstr(out, "0xe0000c29 at ") && strstr(out, "repeated 64 times (identical lines suppressed)")
+           && strstr(out, "repeated 99 times in all") && strstr(out, "dispatching exception 0xe0000c2a");
+    printf("diagdbg exc_repeat: code=%#lx lines=%d: %s\n", code, lines, pass ? "ok" : "FAIL");
     if (!pass) { printf("  output: %.800s\n", out); ok = 0; }
 
     if (ok) printf("SEH DIAG OK\n");

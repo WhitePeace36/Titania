@@ -745,7 +745,7 @@ static WINAPI NTSTATUS tt_NtTerminateProcess(HANDLE h, LONG code)
     if (NTSTATUS st = process_ref(h, pr, &self)) return st;
     API(tp, "kernel32", TerminateProcess, BOOL (WINAPI *TerminateProcess_t)(HANDLE, UINT));
     extern void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned code);   /* loader.cpp */
-    if (tt_debug && self) tt_trace_exit("NtTerminateProcess", __builtin_return_address(0), h, (unsigned)code);
+    if (tt_debug && self) tt_trace_exit("NtTerminateProcess", tt_sud_unwrap_caller(__builtin_return_address(0)), h, (unsigned)code);   /* (a raw syscall: the program's code) */
     KeepLastError keep;
     if (tp(h, (UINT)code)) return ST_SUCCESS;
     extern bool tt_spawn_ended(HANDLE h);
@@ -755,7 +755,7 @@ static WINAPI void tt_RtlExitUserProcess(DWORD code)
 {
     API(ep, "kernel32", ExitProcess, void (WINAPI *ExitProcess_t)(UINT));
     extern void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned code);   /* loader.cpp */
-    if (tt_debug) tt_trace_exit("RtlExitUserProcess", __builtin_return_address(0), NULL, code);
+    if (tt_debug) tt_trace_exit("RtlExitUserProcess", tt_sud_unwrap_caller(__builtin_return_address(0)), NULL, code);
     ep(code);
 }
 static WINAPI BOOLEAN tt_RtlIsCurrentProcess(HANDLE h) { return is_self_process(h); }

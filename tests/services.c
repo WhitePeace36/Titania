@@ -839,6 +839,39 @@ static void test_kernel_driver(SC_HANDLE scm)
     DeleteFileW(bad_pe); DeleteFileW(trunc_pe); DeleteFileW(x86_pe); DeleteFileW(x64_pe);
 }
 
+/* the running standard services report the PID of a real process, the shared svchost.exe: listed by Toolhelp, opened,
+ * its image \svchost.exe (bug: invented PIDs, 900 + 4n, that no process had) */
+static void test_service_pids(SC_HANDLE scm)
+{
+    DWORD need = 0, cnt = 0, checked = 0;
+    EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE, NULL, 0, &need, &cnt, NULL, NULL);
+    ENUM_SERVICE_STATUS_PROCESSW *e = (ENUM_SERVICE_STATUS_PROCESSW *)malloc(need);
+    CHECK(e && EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE, (BYTE *)e, need, &need, &cnt, NULL, NULL));
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    for (DWORD i = 0; e && i < cnt; i++) {
+        DWORD pid = e[i].ServiceStatusProcess.dwProcessId;
+        PROCESSENTRY32W pe = { sizeof pe }; int listed = 0;
+        for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe))
+            if (pe.th32ProcessID == pid && !_wcsicmp(pe.szExeFile, L"svchost.exe")) listed++;
+        HANDLE ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+        WCHAR img[MAX_PATH]; DWORD il = MAX_PATH;
+        BOOL named = ph && QueryFullProcessImageNameW(ph, 0, img, &il) && il > 12 && !_wcsicmp(img + il - 12, L"\\svchost.exe");
+        if (!pid || listed != 1 || !named) { printf("FAIL service %ls: pid %lu listed %d image %d\n", e[i].lpServiceName, pid, listed, named); fails++; }
+        if (ph) CloseHandle(ph);
+        checked++;
+    }
+    CloseHandle(snap);
+    CHECK(checked > 0);
+    SC_HANDLE ev = OpenServiceW(scm, L"EventLog", SERVICE_QUERY_STATUS);
+    SERVICE_STATUS_PROCESS sp; DWORD n;
+    CHECK(ev && QueryServiceStatusEx(ev, SC_STATUS_PROCESS_INFO, (BYTE *)&sp, sizeof sp, &n) && sp.dwCurrentState == SERVICE_RUNNING &&
+          sp.dwProcessId && sp.dwProcessId != GetCurrentProcessId());
+    for (DWORD i = 0; e && i < cnt; i++)
+        if (!_wcsicmp(e[i].lpServiceName, L"EventLog")) CHECK(e[i].ServiceStatusProcess.dwProcessId == sp.dwProcessId);
+    if (ev) CloseServiceHandle(ev);
+    free(e);
+}
+
 int main(int argc, char **argv)
 {
     GetTempPathA(MAX_PATH, marker); strcat(marker, "titania-svc-test.txt");
@@ -875,6 +908,7 @@ int main(int argc, char **argv)
     CHECK(scm != NULL);
     SC_HANDLE old = OpenServiceW(scm, NAME, SERVICE_ALL_ACCESS);   /* left over from an earlier run */
     if (old) { SERVICE_STATUS st; ControlService(old, SERVICE_CONTROL_STOP, &st); DeleteService(old); CloseServiceHandle(old); }
+    test_service_pids(scm);
     WCHAR self[MAX_PATH], cmd[MAX_PATH + 32];
     GetModuleFileNameW(NULL, self, MAX_PATH);
     swprintf(cmd, MAX_PATH + 32, L"\"%ls\" service", self);

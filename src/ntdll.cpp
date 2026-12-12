@@ -1863,6 +1863,7 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
         DWORD self_ppid = (DWORD)tt_parent_pid();
         DWORD self_tid = tt_thread_has_teb() ? (DWORD)tt_current()->tid : 0;
         std::vector<proc_rec> procs;
+        std::vector<tt_procinfo> visible = tt_visible_processes();   /* this process first */
         {
             proc_rec self_p = { self_pid, self_ppid, (DWORD)tt_handle_enum(NULL, 0, false), tt_session_id(), now_ft, u"titania.exe", {} };
             if (tt_main_module && tt_main_module->win_path)
@@ -1877,14 +1878,16 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
             }
             pthread_mutex_unlock(&tt_threads_lock);
             if (min_ct) self_p.create_time = min_ct;
+            if (!visible.empty() && visible[0].pid == self_pid && visible[0].create_time) self_p.create_time = visible[0].create_time;   /* as others see it */
             if (self_p.threads.empty()) self_p.threads.push_back({ self_pid, fallback_start, fallback_start, nullptr, self_p.create_time });
             procs.push_back(std::move(self_p));
         }
-        for (const tt_procinfo &pi : tt_visible_processes()) {   /* the others a program can see */
+        for (const tt_procinfo &pi : visible) {   /* the others a program can see */
             if (pi.pid == self_pid) continue;
-            proc_rec pr = { pi.pid, pi.ppid, 0, pi.session, now_ft, base_u16(wide(pi.image.c_str())), {} };
+            uint64_t ct = pi.create_time ? pi.create_time : now_ft;
+            proc_rec pr = { pi.pid, pi.ppid, 0, pi.session, ct, base_u16(wide(pi.image.c_str())), {} };
             if (pr.name.empty()) pr.name = u"titania.exe";
-            for (DWORD tid : tt_process_threads(pi, &pr.handles)) pr.threads.push_back({ tid, fallback_start, fallback_start, nullptr, now_ft });
+            for (DWORD tid : tt_process_threads(pi, &pr.handles)) pr.threads.push_back({ tid, fallback_start, fallback_start, nullptr, ct });
             procs.push_back(std::move(pr));
         }
 
@@ -2123,18 +2126,15 @@ static uint64_t cpu_cycles(clockid_t c)
 }
 static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest = true)
 {
-    if (probe_guest && ret) {
-        NTSTATUS pst = 0;
-        if (!tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
-    }
     /* Windows validates information class and fixed buffer length before referencing the handle */
     constexpr ULONG pbi_min = TT_64 ? 48u : 24u;
     constexpr ULONG vmc_sz = TT_64 ? 88u : 44u, vmc_ex_sz = TT_64 ? 96u : 48u, vmc_ex2_sz = TT_64 ? 112u : 64u;
     constexpr ULONG dm_sz = TT_64 ? 40u : 36u, dm_ex_sz = TT_64 ? 48u : 40u;   /* PROCESS_DEVICEMAP_INFORMATION(_EX) */
+    NTSTATUS_ pre = 0;
     {
         ULONG expect = 0;
         switch (cls) {
-        case 0: if (len != pbi_min && len != (TT_64 ? 64u : 32u)) return ST_INFO_LENGTH_MISMATCH; break;
+        case 0: if (len != pbi_min && len != (TT_64 ? 64u : 32u)) expect = pbi_min; break;
         case 2: if (len != 48u) expect = 48u; break;
         case 3: if (len != vmc_sz && len != vmc_ex_sz && len != vmc_ex2_sz) expect = vmc_sz; break;
         case 4: if (len != 32u) expect = 32u; break;
@@ -2151,10 +2151,17 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         case 61: if (len != 1u) expect = 1u; break;
         case 75: if (len != 4u) expect = 4u; break;
         case 47: case 60: break;   /* variable length */
-        default: return ST_INVALID_INFO_CLASS;
+        default: pre = ST_INVALID_INFO_CLASS; break;
         }
-        if (expect) return ST_INFO_LENGTH_MISMATCH;
+        if (expect) pre = ST_INFO_LENGTH_MISMATCH;
     }
+    /* ReturnLength is probed first, but a 32-bit process's WoW64 refuses the wrong size of the PROCESS_BASIC_INFORMATION
+     * it converts before it (Windows 26100 x86: STATUS_INFO_LENGTH_MISMATCH, also with bad pointers) */
+    if (probe_guest && ret && (TT_64 || cls != 0 || pre != ST_INFO_LENGTH_MISMATCH)) {
+        NTSTATUS pst = 0;
+        if (!tt_probe_write_range(ret, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
+    }
+    if (pre) return pre;
     if (probe_guest && cls != 27 && cls != 43) {
         NTSTATUS pst = 0;
         size_t buf_align = (cls == 30 && len == sizeof(HANDLE)) ? 4u
@@ -2536,9 +2543,11 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         if (cl.size() > 0x7FFF) cl.resize(0x7FFF);   /* (a UNICODE_STRING's limit) */
         ULONG total = (ULONG)sizeof(UNICODE_STRING) + (ULONG)cl.size() * 2;
         if (!need(total)) return ST_INFO_LENGTH_MISMATCH;
-        UNICODE_STRING *u = (UNICODE_STRING *)b; WCHAR *t = (WCHAR *)(b + sizeof(UNICODE_STRING));
+        WCHAR *t = (WCHAR *)(b + sizeof(UNICODE_STRING));
         memcpy(t, cl.data(), cl.size() * 2);
-        u->Length = u->MaximumLength = (USHORT)(cl.size() * 2); u->Buffer = t;
+        UNICODE_STRING u = {};   /* (the caller's buffer may be unaligned) */
+        u.Length = u.MaximumLength = (USHORT)(cl.size() * 2); u.Buffer = t;
+        memcpy(b, &u, sizeof u);
         return ST_SUCCESS;
     }
     case 49: {   /* ProcessConsoleHostProcess: ULONG_PTR console host PID/flags (0 when no conhost) */
@@ -4048,6 +4057,7 @@ static WINAPI NTSTATUS_ tt_NtProtectVirtualMemory(HANDLE p, void **base, SIZE_T 
         trace_protect_vm_ntdll(tr_base, tr_size, prot, st, __builtin_return_address(0));
     return st;
 }
+ULONG tt_vm_region_type(const void *addr, DWORD type);   /* kernel32_ext.cpp */
 /* NtQueryVirtualMemory: MemoryBasicInformation (0), MemoryMappedFilenameInformation / the section name (2),
  * MemoryRegionInformation (3), MemoryWorkingSetInformation (1) and MemoryWorkingSetExInformation (4); Wine's unix-library classes (1000+).
  * Bug: only class 0; a short buffer and an address beyond user space were both STATUS_INVALID_PARAMETER. */
@@ -4062,6 +4072,16 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
     pid_t pid;
     /* the working set also needs PROCESS_VM_READ (QueryWorkingSet's documented access) */
     if (NTSTATUS_ st = vm_target(p, cls == 1 ? 0x410 : 0x400 /* PROCESS_QUERY_INFORMATION */, &pid)) return st;
+    /* MEMORY_REGION_INFORMATION as of Windows 10 20H1 (0x30 bytes on x64): a buffer of an older layout gets the fields
+     * that fit, the 0x20 (x86 0x14) of Windows 10 1607 at least */
+    struct MRI { void *AllocationBase; ULONG AllocationProtect, RegionType; SIZE_T RegionSize, CommitSize; ULONG_PTR PartitionId, NodePreference; };
+    static_assert(sizeof(MRI) == (TT_64 ? 0x30 : 0x1C) && offsetof(MRI, PartitionId) == (TT_64 ? 0x20 : 0x14), "MEMORY_REGION_INFORMATION");
+    auto put_mri = [&](const MRI &o) {
+        SIZE_T n = len >= sizeof(MRI) ? sizeof(MRI) : len - (len - offsetof(MRI, PartitionId)) % sizeof(ULONG_PTR);
+        memcpy(buf, &o, n);
+        if (ret) memcpy(ret, &n, sizeof n);
+        return ST_SUCCESS;
+    };
     if (pid) {   /* another process: MemoryBasicInformation (0), MemoryMappedFilenameInformation (2), MemoryRegionInformation (3) */
         struct MBI_ { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) };
         const NTSTATUS_ LENGTH_MISMATCH = (NTSTATUS_)0xC0000004;
@@ -4096,8 +4116,7 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
             return ST_SUCCESS;
         }
         case 3: {
-            struct MRI { void *AllocationBase; ULONG AllocationProtect, RegionType; SIZE_T RegionSize, CommitSize; };
-            if (len < sizeof(MRI)) return LENGTH_MISMATCH;
+            if (len < offsetof(MRI, PartitionId)) return LENGTH_MISMATCH;
             tt_vm_region reg = {};
             if (NTSTATUS_ st = (NTSTATUS_)tt_hbroker_vm_region(pid, (uint64_t)(uintptr_t)base, &reg)) return st;
             const uint64_t top = (uint64_t)UINTPTR_MAX;
@@ -4110,9 +4129,7 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
             o.RegionType = reg.region_type;
             o.RegionSize = (SIZE_T)reg.region_size;
             o.CommitSize = (SIZE_T)reg.commit_size;
-            memcpy(buf, &o, sizeof o);
-            if (ret) { SIZE_T r = sizeof(MRI); memcpy(ret, &r, sizeof r); }
-            return ST_SUCCESS;
+            return put_mri(o);
         }
         case 1:
         case 4:
@@ -4154,14 +4171,13 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
         return ST_SUCCESS;
     }
     case 3: {   /* MemoryRegionInformation: the whole allocation */
-        struct MRI { void *AllocationBase; ULONG AllocationProtect, RegionType; SIZE_T RegionSize, CommitSize; };
-        if (len < sizeof(MRI)) return LENGTH_MISMATCH;
+        if (len < offsetof(MRI, PartitionId)) return LENGTH_MISMATCH;
         MBI_ m;
         if (!vq(base, &m)) return ST_INVALID_PARAMETER;
         if (m.State == 0x10000 /* MEM_FREE */) return INVALID_ADDRESS;
         MRI o = {};
         o.AllocationBase = m.AllocationBase; o.AllocationProtect = m.AllocationProtect;
-        o.RegionType = m.Type == 0x20000 ? 1 /* Private */ : m.Type == 0x1000000 ? 4 /* Image */ : 2 /* MappedDataFile */;
+        o.RegionType = tt_vm_region_type(base, m.Type);
         void *ab = m.AllocationBase;
         for (uintptr_t at = (uintptr_t)ab; vq((void *)at, &m) && m.AllocationBase == ab && m.State != 0x10000 && m.RegionSize; ) {
             o.RegionSize += m.RegionSize;
@@ -4170,9 +4186,7 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
             if (next <= at) break;
             at = next;
         }
-        memcpy(buf, &o, sizeof o);
-        if (ret) { SIZE_T r = sizeof(MRI); memcpy(ret, &r, sizeof r); }
-        return ST_SUCCESS;
+        return put_mri(o);
     }
     case 1: {   /* MemoryWorkingSetInformation: every resident page (ntdll_vm.cpp) */
         extern NTSTATUS tt_vm_working_set(void *buf, SIZE_T len, SIZE_T *ret);

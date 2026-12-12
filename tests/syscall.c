@@ -775,7 +775,7 @@ static void test_image_write(void)
 
 /* win32u.dll (src/syscall.cpp, win32u_table.inc): Windows always has it; programs and anti-cheats load it and read
  * its NtUser and NtGdi stubs. Bug: "module win32u.dll not found", ARC Raiders quit at start.
- * Covers: lazy init (not loaded before LoadLibrary, concurrent first load), x86-64 stubs/direct/indirect calls,
+ * Covers: loaded with user32 and gdi32, concurrent LoadLibrary, x86-64 stubs/direct/indirect calls,
  * unimplemented return values (0 for HWND/BOOL/int calls vs STATUS_NOT_IMPLEMENTED for NTSTATUS families),
  * adapters (NtUserFindWindowEx, NtUserQueryWindow, NtUserBuildHwndList, NtGdiCreateSolidBrush), and i386 stdcall
  * stack alignment for known-arity unimplemented exports and adapters. */
@@ -821,9 +821,11 @@ static ULONG_PTR call_stdcall_check_esp(void *fn, int nargs, const ULONG_PTR *ar
 static void test_win32u(void)
 {
     printf("win32u\n");
-    /* lazy init: not loaded before first LoadLibrary */
-    CHECK(GetModuleHandleA("win32u.dll") == NULL);
-    /* concurrent first load from 4 threads */
+    /* user32 and gdi32 (this program imports both) bring win32u along, as on Windows 10+ (instrcb.c: a program
+     * without them loads it first itself) */
+    HMODULE w0 = GetModuleHandleA("win32u.dll");
+    CHECK(w0 != NULL);
+    /* concurrent loads from 4 threads */
     HANDLE go = CreateEventA(NULL, TRUE, FALSE, NULL);
     w32_thr_arg ta[4];
     HANDLE th[4];
@@ -843,7 +845,7 @@ static void test_win32u(void)
     }
     CloseHandle(go);
     if (!w) return;
-    CHECK(GetModuleHandleA("WIN32U.DLL") == w);
+    CHECK(GetModuleHandleA("WIN32U.DLL") == w && w == w0);
     char path[MAX_PATH] = "", want[MAX_PATH];
     GetModuleFileNameA(w, path, MAX_PATH);
 #ifdef _WIN64

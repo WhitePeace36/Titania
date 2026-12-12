@@ -4,6 +4,7 @@
  *  3. Live file symlink read-only target preservation (rev-601 L2-R: SHFileOperation, scrrun FSO,
  *     cmd del/rd, advpack DelNode).
  *  4. Smoke checks for committed/reserved CreateFileMapping (tt_fd_fill) and locale-independent INI hex parse.
+ *  5. tt_fd_fill leaves a page that is backed already alone (the lock hint page's mtime).
  */
 #define COBJMACROS
 #define INITGUID
@@ -596,13 +597,54 @@ static void test_filemap_and_profile_smoke(void)
     }
 }
 
-int main(void)
+/* ---- 5. tt_fd_fill of a page that is backed already: no fallocate, which touched the mtime at every process start
+ * (rev-823: it went by st_blocks, which also counts pages past the size). The per-user lock hint page, filled by this
+ * process's first lock and again by a child's, keeps its mtime. ---- */
+static int take_lock(void)
 {
+    char tmp[MAX_PATH], f[MAX_PATH + 64];
+    GetTempPathA(MAX_PATH, tmp);
+    snprintf(f, sizeof f, "%stt_guard608_lock_%lu", tmp, (unsigned long)GetCurrentProcessId());
+    HANDLE h = CreateFileA(f, GENERIC_READ | GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, NULL);
+    OVERLAPPED o = { 0 };
+    BOOL ok = h != INVALID_HANDLE_VALUE && LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &o);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    return ok ? 0 : 1;
+}
+static void test_fd_fill_mtime(void)
+{
+    CHECK(take_lock() == 0, "LockFileEx failed err=%lu", (unsigned long)GetLastError());
+    WIN32_FIND_DATAA fd;
+    HANDLE f = FindFirstFileA("Z:\\dev\\shm\\titania-*-flocks", &fd);
+    if (f == INVALID_HANDLE_VALUE) { printf("note: no lock hint page in Z:\\dev\\shm, its mtime is not checked\n"); return; }
+    FindClose(f);
+    char page[MAX_PATH + 32], self[MAX_PATH], cmd[MAX_PATH + 16];
+    snprintf(page, sizeof page, "Z:\\dev\\shm\\%s", fd.cFileName);
+    WIN32_FILE_ATTRIBUTE_DATA a, b;
+    CHECK(GetFileAttributesExA(page, GetFileExInfoStandard, &a), "GetFileAttributesEx(%s) err=%lu", page, (unsigned long)GetLastError());
+    Sleep(20);
+    GetModuleFileNameA(NULL, self, MAX_PATH);
+    snprintf(cmd, sizeof cmd, "\"%s\" lock", self);
+    STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi; DWORD code = 99;
+    if (CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 20000); GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    }
+    CHECK(code == 0, "the child's lock: exit %lu", (unsigned long)code);
+    CHECK(GetFileAttributesExA(page, GetFileExInfoStandard, &b) && !memcmp(&a.ftLastWriteTime, &b.ftLastWriteTime, sizeof a.ftLastWriteTime),
+          "the lock hint page's mtime changed: %08lx%08lx -> %08lx%08lx", a.ftLastWriteTime.dwHighDateTime, a.ftLastWriteTime.dwLowDateTime,
+          b.ftLastWriteTime.dwHighDateTime, b.ftLastWriteTime.dwLowDateTime);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && !strcmp(argv[1], "lock")) return take_lock();
     CoInitialize(NULL);
     test_globallock_bounds();
     test_null_guid_exports();
     test_live_symlink_ro_fallback();
     test_filemap_and_profile_smoke();
+    test_fd_fill_mtime();
     CoUninitialize();
 
     if (failures) {

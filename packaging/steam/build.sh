@@ -20,6 +20,7 @@
 #                                                  wine64, wineserver, wineboot, ... as links to it (docs/STEAM.md)
 #   Titania-<version>/titania/{dxvk,vkd3d-proton}  Titania's own Direct3D layers (make deps)
 #   Titania-<version>/titania/ffmpeg/i386          Titania's 32-bit FFmpeg, GPL-2.0-or-later (make deps)
+#   Titania-<version>/titania/vkd3d/{x64,x86}      the host's vkd3d HLSL compiler (LGPL-2.1-or-later) and SPIRV-Tools (Apache-2.0)
 #   Titania-<version>/titania/dxvk-nvapi           Titania's own dxvk-nvapi with its licence (make deps)
 #   Titania-<version>/titania/d7vk                 Titania's own d7vk (32-bit ddraw.dll) with its licence (make deps)
 #   Titania-<version>/version, LICENSE, VERSIONS-d3d
@@ -96,6 +97,23 @@ do_build() {
         command cp -rf -- "$d/ffmpeg/i386" "$tmp/titania/ffmpeg/i386"
     else
         echo "steam-tool: $d/ffmpeg/i386 missing (make deps): 32-bit games need the system's 32-bit FFmpeg for video" >&2
+    fi
+    # the host's vkd3d HLSL compiler (d3dcompiler_*.dll: d3dcompiler.cpp loads ../vkd3d/<x64|x86> when the game's
+    # host has none, as Steam's runtime-less hosts often lack lib32-vkd3d); vkd3d is LGPL-2.1-or-later,
+    # SPIRV-Tools Apache-2.0, both unmodified shared libraries
+    for a in x64:/usr/lib x86:/usr/lib32; do
+        ldir=${a#*:}; vdir=$tmp/titania/vkd3d/${a%%:*}
+        [ -f "$ldir/libvkd3d-utils.so.1" ] || continue
+        mkdir -p "$vdir"
+        for l in libvkd3d-utils.so.1 libvkd3d-shader.so.1 libvkd3d.so.1 libSPIRV-Tools-shared.so; do
+            if [ -f "$ldir/$l" ]; then command cp -fL -- "$ldir/$l" "$vdir/$l"; fi
+        done
+    done
+    if [ -d "$tmp/titania/vkd3d" ]; then
+        printf '%s\n' 'libvkd3d*.so.1: vkd3d (https://gitlab.winehq.org/wine/vkd3d), LGPL-2.1-or-later' \
+            'libSPIRV-Tools-shared.so: SPIRV-Tools (https://github.com/KhronosGroup/SPIRV-Tools), Apache-2.0' >"$tmp/titania/vkd3d/LICENSES"
+    else
+        echo "steam-tool: no host libvkd3d-utils.so.1 in /usr/lib or /usr/lib32: D3DCompile needs the game host's vkd3d" >&2
     fi
     # debug info stays in build/ (coredumpctl there); the package ships without it (315 -> 94 MB)
     if [ "${STRIP:-1}" != 0 ] && command -v strip >/dev/null 2>&1; then

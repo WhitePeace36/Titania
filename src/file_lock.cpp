@@ -123,9 +123,14 @@ static bool hint_byte(int fd, short type, uint32_t b, uint32_t n = 1)
  * first touch when tmpfs has no room for it. Any error: false, the caller goes on without the file. */
 bool tt_fd_fill(int fd, size_t size)
 {
-    /* already backed: no fallocate, which would touch the file's mtime at every start */
+    /* already backed (its first hole at or after size: st_blocks would also count pages past it): no fallocate, which
+     * would touch the file's mtime at every start. (SEEK_HOLE moves the offset: put back for a caller that reads.) */
     struct stat st;
-    if (!fstat(fd, &st) && st.st_size >= (off_t)size && (size_t)st.st_blocks * 512 >= size) return true;
+    if (!fstat(fd, &st) && st.st_size >= (off_t)size) {
+        off_t cur = lseek(fd, 0, SEEK_CUR), hole = lseek(fd, 0, SEEK_HOLE);
+        if (cur >= 0) lseek(fd, cur, SEEK_SET);
+        if (hole >= (off_t)size) return true;
+    }
     int e;
     do e = posix_fallocate(fd, 0, (off_t)size); while (e == EINTR);
     if (e) { errno = e; return false; }

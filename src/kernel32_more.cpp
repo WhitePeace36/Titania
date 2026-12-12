@@ -890,7 +890,10 @@ static WINAPI UINT tt_WinExec(const char *cmd, UINT show)
  * handler was registered (bug: a plain exit with status 0x3A, so bash loops ran on). A second Ctrl+C/Ctrl+\
  * from the terminal or kill(1) while an earlier one is still being handled ends the process at once
  * (a hung handler or loader lock cannot make it unkillable); events from GenerateConsoleCtrlEvent never
- * escalate. */
+ * escalate. A process without a console (a GUI program, FreeConsole) has no console events: a host SIGINT/SIGQUIT
+ * ends it as the default handler does, its handlers do not run. */
+extern int tt_has_console;         /* kernel32.cpp */
+bool tt_console_attached(void);
 namespace {
 pthread_mutex_t ctrl_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<BOOL (WINAPI *)(DWORD)> ctrl_handlers;
@@ -913,7 +916,9 @@ void ctrl_signal(int sig, siginfo_t *si, void *)
     char ev = sig == SIGQUIT ? 1 : 0;
     bool generated = si && si->si_code == SI_QUEUE && si->si_value.sival_int == TT_CTRL_SIGVAL;
     if (!ev && __atomic_load_n(&ctrl_ignore_c, __ATOMIC_ACQUIRE)) { errno = e; return; }   /* Ctrl+C disabled */
-    if (__atomic_load_n(&ctrl_ready, __ATOMIC_ACQUIRE)) {
+    /* without a console there are no console events (Windows): a host signal (Steam, a launcher or kill ending a GUI
+     * program) is the default end, not the handlers (bug: a game's crash reporter took it for a crash) */
+    if (__atomic_load_n(&ctrl_ready, __ATOMIC_ACQUIRE) && (generated || __atomic_load_n(&tt_has_console, __ATOMIC_ACQUIRE))) {
         if (!generated && __atomic_fetch_add(&ctrl_pending, 1, __ATOMIC_ACQ_REL) > 0) ctrl_default_end();   /* escalation */
         if (!generated) ev |= CTRL_EV_COUNTED;
         ssize_t w;
@@ -974,6 +979,7 @@ WINAPI DWORD ctrl_service_thread(void *)
 bool ctrl_start_locked(void)
 {
     if (ctrl_pipe[0] >= 0) return true;
+    tt_console_attached();   /* tt_has_console is known before a signal can go to the handlers */
     if (pipe2(ctrl_pipe, O_CLOEXEC)) { ctrl_pipe[0] = ctrl_pipe[1] = -1; return false; }
     fcntl(ctrl_pipe[1], F_SETFL, O_NONBLOCK);   /* the signal handler must never block */
     typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);

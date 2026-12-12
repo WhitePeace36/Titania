@@ -1,16 +1,18 @@
 /*
  * ntdll's 32-bit-only LARGE_INTEGER helpers and byte swaps (Windows' i386 ntdll exports them; 64-bit ntdll does not,
  * as there a compiler does the arithmetic inline). The LARGE_INTEGER results come back in edx:eax as Windows'
- * (LONGLONG here: GCC would return a struct through memory). Division by zero raises STATUS_INTEGER_DIVIDE_BY_ZERO and
- * a quotient that does not fit STATUS_INTEGER_OVERFLOW, as the x86 divide these are on Windows does; shift counts
- * use their low 6 bits.
+ * (LONGLONG here: GCC would return a struct through memory). Division by zero raises STATUS_INTEGER_DIVIDE_BY_ZERO, as
+ * the x86 divide under them does on Windows; a 64-by-32 divide's quotient that does not fit 32 bits STATUS_INTEGER_OVERFLOW.
+ * RtlLargeIntegerDivide is _alldiv's divide in software: INT64_MIN / -1 wraps to INT64_MIN, no fault. Shift counts use
+ * their low 6 bits.
  */
 #include "titania.h"
 
 #ifndef __x86_64__
 namespace {
 constexpr NTSTATUS ST_DIVIDE_BY_ZERO = (NTSTATUS)0xC0000094, ST_INTEGER_OVERFLOW = (NTSTATUS)0xC0000095;
-/* the divide error's exception, continuable as the hardware fault is (a handler that continues gets 0 back) */
+/* the divide error a program's handlers see (Windows: the hardware fault of x86 div), raised here: a handler that
+ * continues resumes after this call, and the divide returns 0 */
 [[gnu::noinline, gnu::cold]] void divide_fault(NTSTATUS st)
 {
     typedef void (WINAPI *raise_t)(EXCEPTION_RECORD *);
@@ -52,7 +54,7 @@ static WINAPI LONGLONG tt_RtlExtendedLargeIntegerDivide(LONGLONG a, ULONG b, ULO
 static WINAPI LONGLONG tt_RtlLargeIntegerDivide(LONGLONG a, LONGLONG b, LONGLONG *rem)
 {
     if (!b) { divide_fault(ST_DIVIDE_BY_ZERO); return 0; }
-    if (b == -1 && a == INT64_MIN) { divide_fault(ST_INTEGER_OVERFLOW); return 0; }
+    if (b == -1) { if (rem) *rem = 0; return (LONGLONG)(0 - (ULONGLONG)a); }   /* (INT64_MIN wraps, as _alldiv's) */
     LONGLONG q = a / b;
     if (rem) *rem = a - q * b;
     return q;

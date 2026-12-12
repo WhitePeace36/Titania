@@ -300,7 +300,7 @@ static void test_group_a3_to_a7(HMODULE nt)
     CHECK(pQIT && pSIT && pSusp && pRes && pARes && pGCT && pSCT);
 
     CHECK_EQ(pQIT(badh, 0, badp, sizeof(void *) == 8 ? 48 : 28, NULL), ST_ACCESS_VIOLATION);
-    CHECK_EQ(pQIT(badh, 0, badp, 0, NULL), ST_INFO_LENGTH_MISMATCH);   /* golden p7.ntinfo.qit.c0.bogus_h_null0 */
+    CHECK_EQ(pQIT(badh, 0, badp, 0, NULL), ST_INFO_LENGTH_MISMATCH);   /* golden p7.ntinfo.qit.c0.bogus_h_wlen */
     CHECK_EQ(pSIT(badh, 0, badp, 8), ST_INVALID_INFO_CLASS);           /* golden p7.ntinfo.sit.c0.bogus_h_wlen */
     CHECK_EQ(pSIT(badh, 17, NULL, 0), ST_INVALID_HANDLE);
     CHECK_EQ(pSusp(badh, (ULONG *)badp), ST_ACCESS_VIOLATION);
@@ -422,7 +422,8 @@ static void test_group_b_preserved(HMODULE nt)
      * ntdll.NtQueryInformationProcess.bad_buf_before_handle: 0xC0000005; p7.ntinfo.sip/qif/sif: the length, then the
      * probe; Titania since 8dcde694); the I/O calls below stay handle-before-probe */
     CHECK_EQ(pQIP(NULL, 30, NULL, sizeof(HANDLE), &rl), ST_ACCESS_VIOLATION);
-    CHECK_EQ(pQIP(badh, 0, badp, 48, (ULONG *)badp), ST_ACCESS_VIOLATION);
+    /* x86: 48 is no PROCESS_BASIC_INFORMATION size, WoW64 says so first; x64: its size, the pointers are probed */
+    CHECK_EQ(pQIP(badh, 0, badp, 48, (ULONG *)badp), sizeof(void *) == 8 ? ST_ACCESS_VIOLATION : ST_INFO_LENGTH_MISMATCH);
     CHECK_EQ(pSIP(badh, 31, badp, 4), ST_ACCESS_VIOLATION);
     CHECK_EQ(pRF(badh, NULL, NULL, NULL, (IOSB_ *)badp, badp, 16, NULL, NULL), ST_INVALID_HANDLE);
     CHECK_EQ(pWF(badh, NULL, NULL, NULL, (IOSB_ *)badp, badp, 16, NULL, NULL), ST_INVALID_HANDLE);

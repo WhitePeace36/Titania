@@ -1720,6 +1720,14 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
     return FALSE;
 }
 DWORD tt_ntstatus_to_dos_error(NTSTATUS s);   /* kernel32.cpp */
+/* TITANIA_DEBUG=2: a context call, with the debug registers it read or set (anti-tamper code checks for hardware breakpoints) */
+static __attribute__((noinline, cold)) void trace_thread_context(const char *what, HANDLE h, const CONTEXT *c, BOOL ok)
+{
+    tt_log("%s(%p, flags=%#x) -> %d err=%u\n", what, h, (unsigned)c->ContextFlags, ok, ok ? 0u : (unsigned)tt_get_last_error());
+    if (ok && (c->ContextFlags & 0x10 /* CONTEXT_DEBUG_REGISTERS */))
+        tt_log("  Dr0-3 %#llx %#llx %#llx %#llx Dr6 %#llx Dr7 %#llx\n", (unsigned long long)c->Dr0, (unsigned long long)c->Dr1,
+               (unsigned long long)c->Dr2, (unsigned long long)c->Dr3, (unsigned long long)c->Dr6, (unsigned long long)c->Dr7);
+}
 static BOOL get_thread_context(HANDLE h, CONTEXT *c, tt_self_context *self)
 {
     NTSTATUS pst;   /* as NtGetContextThread probes it: a bad or misaligned pointer is ERROR_NOACCESS */
@@ -1728,20 +1736,24 @@ static BOOL get_thread_context(HANDLE h, CONTEXT *c, tt_self_context *self)
     bool xs = (c->ContextFlags & (CONTEXT_ARCH | 0x40)) == (CONTEXT_ARCH | 0x40) && (tt_xstate_flags() & TT_XS_AVX);
     BOOL ok = tt_thread_context(h, c, false, self, xs ? &y : nullptr);
     if (ok && xs) if (NTSTATUS st = tt_xstate_get(c, y.state ? y.h : nullptr)) { tt_set_last_error(tt_ntstatus_to_dos_error(st)); ok = FALSE; }
-    if (__builtin_expect(tt_debug >= 2, 0)) tt_log("GetThreadContext(%p, flags=%#x) -> %d err=%u\n", h, (unsigned)c->ContextFlags, ok, ok ? 0u : (unsigned)tt_get_last_error());
+    if (__builtin_expect(tt_debug >= 2, 0)) trace_thread_context("GetThreadContext", h, c, ok);
     return ok;
 }
 static BOOL set_thread_context(HANDLE h, const CONTEXT *c, tt_self_context *self)
 {
     NTSTATUS pst;   /* as NtSetContextThread probes it (bug: a bad pointer was read) */
     if (!c || !tt_probe_read_aligned(c, sizeof *c, TT_64 ? 16 : 4, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (h == (HANDLE)(LONG_PTR)-2 && c->ContextFlags == (CONTEXT_ARCH | 0x10u)) { tt_dr_set(tt_current(), c); return TRUE; }   /* its own debug registers */
-    tt_ymm y;   /* CONTEXT_XSTATE with AVX in its Mask: the YMM upper halves to load (checked before anything applies) */
-    NTSTATUS xst;
-    y.state = tt_xstate_ymm_in(c, y.h, &xst) != nullptr;
-    if (xst) { tt_set_last_error(tt_ntstatus_to_dos_error(xst)); return FALSE; }
-    BOOL ok = tt_thread_context(h, (CONTEXT *)c, true, self, y.state ? &y : nullptr);
-    if (__builtin_expect(tt_debug >= 2, 0)) tt_log("SetThreadContext(%p, flags=%#x) -> %d err=%u\n", h, (unsigned)c->ContextFlags, ok, ok ? 0u : (unsigned)tt_get_last_error());
+    BOOL ok = TRUE;
+    if (h == (HANDLE)(LONG_PTR)-2 && c->ContextFlags == (CONTEXT_ARCH | 0x10u)) {
+        tt_dr_set(tt_current(), c);   /* its own debug registers */
+    } else {
+        tt_ymm y;   /* CONTEXT_XSTATE with AVX in its Mask: the YMM upper halves to load (checked before anything applies) */
+        NTSTATUS xst;
+        y.state = tt_xstate_ymm_in(c, y.h, &xst) != nullptr;
+        if (xst) { tt_set_last_error(tt_ntstatus_to_dos_error(xst)); return FALSE; }
+        ok = tt_thread_context(h, (CONTEXT *)c, true, self, y.state ? &y : nullptr);
+    }
+    if (__builtin_expect(tt_debug >= 2, 0)) trace_thread_context("SetThreadContext", h, c, ok);
     return ok;
 }
 #ifdef __x86_64__

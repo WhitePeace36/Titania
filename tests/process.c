@@ -5124,8 +5124,60 @@ static void test_parent_sysinfo_toolhelp(void)
     }
 }
 
+/* SystemProcessInformation's CreateTime: fixed for a process's life and no later than its children's, as each sees it
+ * (bug: another process was "created" at every query, after its own children: anti-tamper code walking its ancestry
+ * took that for a forged process). 0: none, else the CreateTime of pid twice and of self */
+static LONGLONG spi_create_time(DWORD pid)
+{
+    LONG (WINAPI *qsi)(int, void *, ULONG, ULONG *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySystemInformation");
+    static BYTE b[1 << 20];
+    ULONG got = 0;
+    if (!qsi || qsi(5, b, sizeof b, &got)) return 0;
+    for (ULONG off = 0;;) {
+        ULONG next; ULONG_PTR id; LONGLONG ct;
+        memcpy(&next, b + off, 4);
+        memcpy(&id, b + off + (sizeof(void *) == 8 ? 0x50 : 0x44), sizeof id);
+        memcpy(&ct, b + off + 0x20, sizeof ct);   /* CreateTime */
+        if ((DWORD)id == pid) return ct;
+        if (!next) return 0;
+        off += next;
+    }
+}
+static int ctime_child(DWORD parent)
+{
+    LONGLONG p1 = spi_create_time(parent), self = spi_create_time(GetCurrentProcessId());
+    Sleep(30);
+    LONGLONG p2 = spi_create_time(parent);
+    FILETIME c, e, k, u;
+    GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u);
+    LONGLONG gpt = (LONGLONG)(((ULONGLONG)c.dwHighDateTime << 32) | c.dwLowDateTime);
+    if (!p1 || !self) return 1;
+    if (p1 != p2) return 2;
+    if (p1 > self) return 3;
+    if (gpt - self > 10000000 || self - gpt > 10000000) return 4;   /* GetProcessTimes agrees (to a second) */
+    return 0;
+}
+static void test_create_times(void)
+{
+    WCHAR exe[MAX_PATH], cmd[MAX_PATH + 32];
+    GetModuleFileNameW(NULL, exe, MAX_PATH);
+    swprintf(cmd, MAX_PATH + 32, L"\"%ls\" ctime %lu", exe, GetCurrentProcessId());
+    STARTUPINFOW si = { sizeof si }; PROCESS_INFORMATION pi;
+    CHECK(CreateProcessW(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi));
+    LONGLONG me = spi_create_time(GetCurrentProcessId()), c1 = spi_create_time(pi.dwProcessId);
+    Sleep(30);
+    LONGLONG c2 = spi_create_time(pi.dwProcessId);
+    DWORD code = 99;
+    WaitForSingleObject(pi.hProcess, 20000); GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    if (code) { printf("FAIL: the child's view of CreateTime: %lu\n", code); fails++; }
+    /* (the child may have ended before the second look: then it is not listed) */
+    CHECK(me && c1 && me <= c1 && (!c2 || c2 == c1));
+}
+
 int wmain(int argc, wchar_t **argv)
 {
+    if (argc > 2 && !wcscmp(argv[1], L"ctime")) return ctime_child(wcstoul(argv[2], NULL, 10));
     if (argc > 1 && !wcscmp(argv[1], L"ppid-mid")) return ppid_mid_child();
     if (argc > 2 && !wcscmp(argv[1], L"ppid-gc")) return ppid_grandchild(wcstoul(argv[2], NULL, 10));
     if (argc > 1 && !wcscmp(argv[1], L"noenv")) return no_titania_env(argc > 2);
@@ -5628,6 +5680,7 @@ int wmain(int argc, wchar_t **argv)
     test_globalroot_paths();
     test_relative_exe_with_cwd();
     test_parent_sysinfo_toolhelp();
+    test_create_times();
 
     if (!fails) printf("PROCESS OK\n");
     return fails;

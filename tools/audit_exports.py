@@ -407,7 +407,8 @@ def parse_win32u_table(root):
     if not os.path.isfile(path):
         return out
     for line in open(path, encoding="utf-8", errors="replace"):
-        m = re.search(r'TT_WIN32U\(\s*(\w+)\s*,\s*(-?\d+)\s*\)', line)
+        # a count, or one per architecture: TT_64 ? <x64> : <i386> (the x64 one: the table's own count)
+        m = re.search(r'TT_WIN32U\(\s*(\w+)\s*,\s*(?:TT_64\s*\?\s*)?(-?\d+)(?:\s*:\s*-?\d+)?\s*\)', line)
         if m:
             out[m.group(1)] = int(m.group(2))
     return out

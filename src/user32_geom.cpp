@@ -75,6 +75,7 @@ static WINAPI int tt_GetWindowTextW(HWND h, LPWSTR buf, int n)
     buf[0] = 0;
     return (int)send_message_from(h, WM_GETTEXT, (WPARAM)n, (LPARAM)buf, 2);
 }
+void tt_trace_text_a(const char *what, HWND h, const char *buf, int r, const void *ra);   /* user32.cpp */
 static WINAPI int tt_GetWindowTextA(HWND h, LPSTR buf, int n)
 {
     tt_window *w = tt_window_get(h);
@@ -83,14 +84,20 @@ static WINAPI int tt_GetWindowTextA(HWND h, LPSTR buf, int n)
             if (n > 0 && buf && tt_mem_writable(buf, 1)) buf[0] = 0;
             return 0;
         }
-        if (tt_xwin_owner(h, NULL)) return foreign_text(h, buf, n, true, false);
+        if (tt_xwin_owner(h, NULL)) {
+            int r = foreign_text(h, buf, n, true, false);
+            if (__builtin_expect(tt_debug >= 2, 0)) tt_trace_text_a("GetWindowTextA", h, buf, r, __builtin_return_address(0));
+            return r;
+        }
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return 0;
     }
     if (n <= 0 || !buf) return 0;
     if (!tt_mem_writable(buf, 1)) { tt_set_last_error(ERROR_NOACCESS_); return 0; }
     buf[0] = 0;
-    return (int)send_message_from(h, WM_GETTEXT, (WPARAM)n, (LPARAM)buf, 1);
+    int r = (int)send_message_from(h, WM_GETTEXT, (WPARAM)n, (LPARAM)buf, 1);
+    if (__builtin_expect(tt_debug >= 2, 0)) tt_trace_text_a("GetWindowTextA", h, buf, r, __builtin_return_address(0));
+    return r;
 }
 /* the A length counts bytes in the ANSI code page (bug: UTF-16 units: a Shift-JIS title was cut in half) */
 static WINAPI int tt_GetWindowTextLengthW(HWND h) { tt_window *w = tt_window_get(h); if (!w && tt_xwin_owner(h, NULL)) return foreign_text(h, NULL, 0, false, true); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; } return (int)send_message_from(h, WM_GETTEXTLENGTH, 0, 0, 2); }

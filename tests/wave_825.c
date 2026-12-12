@@ -200,8 +200,11 @@ static void test_largeint(void)
     CHECK(EnlargedUnsignedDivide(5, 0, &r) == 0 && div_faults == 1 && div_code == EXCEPTION_INT_DIVIDE_BY_ZERO);
     CHECK(EnlargedUnsignedDivide(0x500000000ULL, 2, &r) == 0 && div_faults == 2 && div_code == EXCEPTION_INT_OVERFLOW);
     CHECK(LargeIntegerDivide(5, 0, NULL) == 0 && div_faults == 3 && div_code == EXCEPTION_INT_DIVIDE_BY_ZERO);
-    CHECK(LargeIntegerDivide((LONGLONG)0x8000000000000000ULL, -1, NULL) == 0 && div_faults == 4 && div_code == EXCEPTION_INT_OVERFLOW);
-    CHECK(ExtendedLargeIntegerDivide(5, 0, NULL) == 0 && div_faults == 5);
+    /* Windows' _alldiv divides in software: INT64_MIN / -1 wraps, remainder 0, no fault */
+    LONGLONG rem2 = 7;
+    CHECK(LargeIntegerDivide((LONGLONG)0x8000000000000000ULL, -1, &rem2) == (LONGLONG)0x8000000000000000ULL && rem2 == 0 && div_faults == 3);
+    CHECK(LargeIntegerDivide(-5, -1, &rem2) == 5 && rem2 == 0 && div_faults == 3);
+    CHECK(ExtendedLargeIntegerDivide(5, 0, NULL) == 0 && div_faults == 4);
     RemoveVectoredExceptionHandler(v);
 #endif
 }

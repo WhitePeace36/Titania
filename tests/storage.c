@@ -1860,6 +1860,7 @@ typedef struct MemLB {
     ULONG n;
     int fail_after;          /* writes left before they fail; -1: never */
     int fail_reads, fail_flush;   /* reads / Flush fail while set */
+    int fail_read0;               /* reads at offset 0 left to fail */
     ULONGLONG fake_size;
     void (*gen)(ULONGLONG off, BYTE *buf, ULONG cb);
 } MemLB;
@@ -1881,6 +1882,7 @@ static HRESULT WINAPI mlb_read(ILockBytes *i, ULARGE_INTEGER off, void *buf, ULO
     MemLB *m = (MemLB *)i;
     if (got) *got = 0;
     if (m->fail_reads) return STG_E_READFAULT;
+    if (!off.QuadPart && m->fail_read0 > 0) { m->fail_read0--; return STG_E_READFAULT; }
     if (m->gen) { m->gen(off.QuadPart, buf, cb); if (got) *got = cb; return S_OK; }
     ULONG k = off.QuadPart >= m->n ? 0 : (ULONG)min((ULONGLONG)cb, m->n - off.QuadPart);
     if (k) memcpy(buf, m->p + off.QuadPart, k);
@@ -2050,6 +2052,34 @@ static void test_commit_reload_fails(void)
     CHECK_HR(IStorage_CreateStream(stg, L"C", RW_EX | STGM_CREATE, 0, 0, &s), STG_E_REVERTED);
     IStorage_Release(stg);
     CHECK(has_version(lb, 0));
+    ILockBytes_Release(&lb->iface);
+}
+
+/* rev-823: a transacted root's commit checks the header is still a docfile's; a read fault there is no overwritten
+ * header (bug: STG_E_INVALIDHEADER for a transient fault of the program's ILockBytes): the commit goes on */
+static void test_commit_header_read_fault(void)
+{
+    MemLB *lb = mlb_new(NULL, 0);
+    IStorage *stg = NULL;
+    fill(v_old_b, sizeof v_old_b, 1); fill(v_new_b, sizeof v_new_b, 2);
+    CHECK_HR(StgCreateDocfileOnILockBytes(&lb->iface, STGM_CREATE | RW_EX | STGM_TRANSACTED, 0, &stg), S_OK);
+    if (!stg) { ILockBytes_Release(&lb->iface); return; }
+    put_stream(stg, L"A", "old-a", 5);
+    put_stream(stg, L"B", v_old_b, sizeof v_old_b);
+    CHECK_HR(IStorage_Commit(stg, 0), S_OK);
+    new_version(stg);
+    lb->fail_read0 = 1;
+    CHECK_HR(IStorage_Commit(stg, 0), S_OK);
+    CHECK(lb->fail_read0 == 0);   /* (the header was read) */
+    CHECK(has_version(lb, 1));
+    /* a header that really is overwritten: refused, the bytes untouched */
+    BYTE keep = lb->p[0];
+    lb->p[0] = 0;
+    put_stream(stg, L"A", "third", 5);
+    CHECK_HR(IStorage_Commit(stg, 0), STG_E_INVALIDHEADER);
+    lb->p[0] = keep;
+    CHECK(has_version(lb, 1));
+    IStorage_Release(stg);
     ILockBytes_Release(&lb->iface);
 }
 
@@ -2696,6 +2726,7 @@ int main(int argc, char **argv)
     test_moniker_hostile();
     test_atomic_commit();
     test_commit_reload_fails();
+    test_commit_header_read_fault();
     test_v4_huge_size();
     test_two_writers();
     test_exclude_and_noop();

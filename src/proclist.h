@@ -15,6 +15,7 @@ struct tt_procinfo {
     DWORD main_tid = 0;       /* a process that is still starting: its first thread */
     uint8_t wow64 = 0;        /* as the process object's: 0 not known, 1 64-bit, 2 32-bit */
     bool host = false;        /* TT_SCOPE_HOST */
+    uint64_t create_time = 0; /* FILETIME, fixed for the process's life (0: not known) */
 };
 enum tt_scope {
     TT_SCOPE_NONE,     /* no process: ERROR_INVALID_PARAMETER, STATUS_INVALID_CID */

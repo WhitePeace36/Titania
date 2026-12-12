@@ -111,13 +111,38 @@ static void publish_page(const std::string &f)
     tt_handle_count_at(&p->handles);
 }
 
+/* a process's creation time (FILETIME): its start in /proc after the boot's wall-clock time (/proc/stat btime: the same
+ * for every process, so a process's entry says the same whoever wrote it; bug: other processes were made "now" at
+ * every query, after their own children); without a /proc of the namespace the time it is asked (an entry keeps it) */
+static uint64_t creation_time(pid_t pid)
+{
+    static const long hz = sysconf(_SC_CLK_TCK);
+    static const uint64_t boot = [] {
+        unsigned long long bt = 0;
+        char line[256];
+        FILE *f = fopen("/proc/stat", "re");
+        while (f && fgets(line, sizeof line, f) && sscanf(line, "btime %llu", &bt) != 1) {}
+        if (f) fclose(f);
+        if (bt) return (uint64_t)bt * 10000000ull + 116444736000000000ull;
+        timespec now, up;   /* (no /proc/stat: the boot as this process sees it) */
+        clock_gettime(CLOCK_REALTIME, &now); clock_gettime(CLOCK_BOOTTIME, &up);
+        return (uint64_t)now.tv_sec * 10000000ull + (uint64_t)now.tv_nsec / 100 + 116444736000000000ull -
+               ((uint64_t)up.tv_sec * 10000000ull + (uint64_t)up.tv_nsec / 100);
+    }();
+    uint64_t start = tt_proc_ours() ? tt_proc_start(pid) : 0;   /* clock ticks since boot, + 2 */
+    if (start >= 2 && hz > 0) return boot + (start - 2) / (uint64_t)hz * 10000000ull + (start - 2) % (uint64_t)hz * 10000000ull / (uint64_t)hz;
+    timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    return (uint64_t)now.tv_sec * 10000000ull + (uint64_t)now.tv_nsec / 100 + 116444736000000000ull;
+}
+
 /* ------------------------------------------------------------------ the entries */
 /* The fields, the command line last: it may contain anything (bug: a line break in it started a line of its own, which
  * could name another image) */
 static bool write_entry(const std::string &f, const char *suffix, const tt_procinfo &p, bool replace)
 {
     std::string data = "parent=" + std::to_string(p.ppid) + "\npeb=" + std::to_string(p.peb) + "\nsession=" + std::to_string(p.session) +
-                       "\ntid=" + std::to_string(p.main_tid) + "\nwow64=" + std::to_string(p.wow64) + "\nimage=" + p.image + "\ncmd=" + p.cmd;
+                       "\ntid=" + std::to_string(p.main_tid) + "\nwow64=" + std::to_string(p.wow64) + "\ncreated=" + std::to_string(p.create_time) + "\nimage=" + p.image + "\ncmd=" + p.cmd;
     std::string tmp = f + suffix;   /* only ever ours: the name is the process's identity, the suffix says who writes it */
     unlink(tmp.c_str());
     int fd = open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -155,6 +180,8 @@ static tt_procinfo own_info(void)
     p.peb = (uint64_t)(uintptr_t)tt_peb;
     p.session = tt_session_id();
     p.wow64 = TT_64 ? 1 : 2;
+    static const uint64_t created = creation_time(getpid());
+    p.create_time = created;
     return p;
 }
 /* process start, once the main image is known */
@@ -182,6 +209,7 @@ void tt_proclist_register_child(pid_t pid, DWORD tid, const char *unix_exe, cons
     tt_procinfo p{ (DWORD)pid, (DWORD)getpid(), one_line(tt_unix_to_win(unix_exe)), one_line(cmdline ? tt_w2u(cmdline, -1) : nullptr) };
     p.main_tid = tid;
     p.session = session0 ? 0 : 1;
+    p.create_time = creation_time(pid);
     if (!p.image.empty()) write_entry(f, ".ptmp", p, false);
 }
 void tt_proclist_unregister(void)
@@ -220,6 +248,7 @@ static bool read_entry(DWORD pid, uint64_t start, tt_procinfo &out)
             else if (k == "session") out.session = (DWORD)strtoul(v.c_str(), nullptr, 10);
             else if (k == "tid") out.main_tid = (DWORD)strtoul(v.c_str(), nullptr, 10);
             else if (k == "wow64") out.wow64 = (uint8_t)strtoul(v.c_str(), nullptr, 10);
+            else if (k == "created") out.create_time = strtoull(v.c_str(), nullptr, 10);
             else if (k == "image") out.image = v;
             else if (k == "cmd") { out.cmd = data.substr(eq + 1); break; }   /* the last one */
         }
@@ -427,13 +456,14 @@ static bool host_parent(DWORD pid, tt_procinfo *out)
     if (out) {
         *out = tt_procinfo{ pid, 0, image, "" };   /* (no parent: the host's process tree is none of a program's) */
         out->host = true;
+        out->create_time = creation_time((pid_t)pid);
     }
     return true;
 }
 static bool host_process(DWORD pid, tt_procinfo *out)
 {
     if (!tt_steam_presented_pid(pid)) return host_parent(pid, out);
-    if (out) { *out = tt_procinfo{ pid, 0, TT_STEAM_EXE, "" }; out->host = true; }
+    if (out) { *out = tt_procinfo{ pid, 0, TT_STEAM_EXE, "" }; out->host = true; out->create_time = creation_time((pid_t)pid); }
     return true;
 }
 tt_scope tt_process_scope(DWORD pid)

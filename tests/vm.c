@@ -698,6 +698,22 @@ static int ends_with(const WCHAR *s, int len, const char *tail)
     for (int i = 0; i < n; i++) { WCHAR c = s[len - n + i]; if (c >= 'A' && c <= 'Z') c += 32; if (c != (WCHAR)tail[i]) return 0; }
     return 1;
 }
+/* MemoryRegionInformation (3) of a view, in Windows 10 20H1's layout (0x30 on x64; PartitionId and NodePreference 0) and
+ * 1607's (0x20): a paging-file section is MappedPageFile, a file's MappedDataFile (bug: MappedDataFile for both) */
+static void mri_mapped(BYTE *view, ULONG type, SIZE_T size)
+{
+    struct { void *AllocationBase; ULONG AllocationProtect, RegionType; SIZE_T RegionSize, CommitSize; ULONG_PTR PartitionId, NodePreference; } mri;
+    SIZE_T ret = 0, old = offsetof(__typeof__(mri), PartitionId);
+    memset(&mri, 0xCC, sizeof mri);
+    CHECK_EQ(pNtQueryVirtualMemory(GetCurrentProcess(), view, 3, &mri, sizeof mri, &ret), 0);
+    CHECK_EQ(ret, sizeof mri); CHECK_EQ(sizeof mri, sizeof(void *) == 8 ? 0x30 : 0x1C);
+    CHECK(mri.AllocationBase == view && mri.RegionType == type && mri.RegionSize == size && mri.CommitSize == size);
+    CHECK(!mri.PartitionId && !mri.NodePreference);
+    memset(&mri, 0xCC, sizeof mri); ret = 0;
+    CHECK_EQ(pNtQueryVirtualMemory(GetCurrentProcess(), view, 3, &mri, old, &ret), 0);
+    CHECK_EQ(ret, old); CHECK(mri.RegionType == type && mri.PartitionId == (ULONG_PTR)0xCCCCCCCCCCCCCCCCull);
+    CHECK_EQ((DWORD)pNtQueryVirtualMemory(GetCurrentProcess(), view, 3, &mri, old - 1, &ret), 0xC0000004);
+}
 static void test_image(void)
 {
     MEMORY_BASIC_INFORMATION mbi; SIZE_T ret;
@@ -782,6 +798,7 @@ static void test_image(void)
         CHECK(ends_with(name.us.Buffer, name.us.Length / 2, tail));
         WCHAR gm[1024]; DWORD gn = GetMappedFileNameW(GetCurrentProcess(), view, gm, 1024);
         CHECK(gn == name.us.Length / 2u && !memcmp(gm, name.us.Buffer, gn * 2));
+        mri_mapped(view, 2 /* MappedDataFile */, 0x1000);
         UnmapViewOfFile(view);
     }
     CloseHandle(map); CloseHandle(fh);
@@ -792,6 +809,7 @@ static void test_image(void)
         CHECK_EQ((DWORD)pNtQueryVirtualMemory(GetCurrentProcess(), view, 2, &name, sizeof name, &ret), 0xC0000098);   /* STATUS_FILE_INVALID */
         WCHAR gm[64]; SetLastError(0xdeadbeef);
         CHECK(GetMappedFileNameW(GetCurrentProcess(), view, gm, 64) == 0 && GetLastError() == ERROR_FILE_INVALID);
+        mri_mapped(view, 8 /* MappedPageFile */, 0x10000);
     }
     /* MemoryBasicInformation (0): lengths, classes */
     CHECK_EQ((DWORD)pNtQueryVirtualMemory(GetCurrentProcess(), exe, 0, &mbi, sizeof mbi - 1, &ret), 0xC0000004);

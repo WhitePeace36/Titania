@@ -60,6 +60,7 @@ extern bool tt_xembed_asked(uint32_t child, uint32_t parent);   /* xembed.cpp */
 extern bool tt_xembed_wants_redirect(uint32_t parent);           /* xwindow.cpp */
 DWORD tt_dbg_serve(int op, uint32_t arg, int fd, pid_t sender, uint32_t *out);   /* debugapi.cpp */
 DWORD tt_ntstatus_to_dos_error(NTSTATUS s);                                       /* kernel32.cpp */
+ULONG tt_vm_region_type(const void *addr, DWORD type);                            /* kernel32_ext.cpp */
 
 int tt_hb_test_winask_delay;   /* test hook (TitaniaXembedTest -5): ms our listener waits before answering HB_WINASK */
 namespace {
@@ -662,7 +663,7 @@ bool serve(int c, bool need_pidfd)
             tt_vm_region reg = {};
             reg.alloc_base = (uint64_t)(uintptr_t)mb.AllocationBase;
             reg.alloc_prot = mb.AllocationProtect;
-            reg.region_type = mb.Type == 0x20000 ? 1u /* Private */ : mb.Type == 0x1000000 ? 4u /* Image */ : 2u /* MappedDataFile */;
+            reg.region_type = tt_vm_region_type(addr, mb.Type);
             void *ab = mb.AllocationBase;
             for (uintptr_t at = (uintptr_t)ab; tt_virtual_query((void *)at, &mb, sizeof mb, &vq_err) && mb.AllocationBase == ab && mb.State != 0x10000 && mb.RegionSize; ) {
                 reg.region_size += (uint64_t)mb.RegionSize;

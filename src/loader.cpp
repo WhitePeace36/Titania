@@ -4130,6 +4130,8 @@ tt_module *tt_load_library(const char *name, DWORD *err)
         else if (!strcmp(lname, "shell32")) { ensure_fwd_target("shcore"); ensure_fwd_target("windows.storage"); }
         else if (!strcmp(lname, "icmp")) { ensure_fwd_target("iphlpapi"); }
         else if (!strcmp(lname, "imagehlp")) { ensure_fwd_target("dbghelp"); }
+        /* user32 and gdi32 import win32u (their system calls) on Windows 10+: it is in every process that has them */
+        if (!strcmp(lname, "user32") || !strcmp(lname, "gdi32") || !strcmp(lname, "shlwapi")) ensure_fwd_target("win32u");
     }
     pthread_mutex_unlock(&tt_loader_lock);
     /* what a builtin's DllMain would do, outside the loader lock */

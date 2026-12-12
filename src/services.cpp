@@ -16,6 +16,7 @@
  */
 #include "titania.h"
 #include "fingerprint.h"
+#include "proclist.h"
 #include <dirent.h>
 #include <fcntl.h>
 #include <sys/file.h>
@@ -66,6 +67,7 @@ template <class F> static F k32(const char *n) { return (F)tt_builtin_lookup("ke
 template <class F> static F adv(const char *n) { return (F)tt_builtin_lookup("advapi32", n); }
 
 uint64_t tt_proc_start(pid_t pid);   /* hbroker.cpp: /proc/<pid>/stat's start time, 0: gone */
+static DWORD shared_host_pid(void);
 namespace {
 std::string w8(const WCHAR *w, int n = -1) { if (!w) return ""; char *s = tt_w2u(w, n); std::string r = s ? s : ""; free(s); return r; }
 /* the A functions: their strings are in the ANSI code page, Titania keeps UTF-8 */
@@ -631,7 +633,8 @@ bool service_of(HANDLE h, svc_handle &out)
 }
 
 /* one view over both kinds */
-struct view { std::string name, display, binary, account, description, group, deps, privileges; DWORD type, start, error, delayed = 0, preshutdown = 180000, failflag = 0, sidtype = 0, prot = 0; status st; };
+struct view { std::string name, display, binary, account, description, group, deps, privileges; DWORD type, start, error, delayed = 0, preshutdown = 180000, failflag = 0, sidtype = 0, prot = 0; status st;
+              bool shared = false; };   /* shared: a running standard service of the shared svchost (status_pid) */
 bool view_of(const svc_handle &h, view &v)
 {
     if (h.builtin >= 0) {
@@ -643,8 +646,8 @@ bool view_of(const svc_handle &h, view &v)
         v.st.type = b.type;
         bool run = b.running || builtin_started[h.builtin];
         v.st.state = run ? SVC_RUNNING : SVC_STOPPED; v.st.controls = run ? b.controls : 0;
-        v.st.pid = run ? 900 + (DWORD)h.builtin * 4 : 0;   /* a stable fake svchost PID */
-        if (b.host) { status real = read_status(b.name); if (real.state != SVC_STOPPED) { v.st = real; v.st.type = b.type; } }
+        v.shared = run;
+        if (b.host) { status real = read_status(b.name); if (real.state != SVC_STOPPED) { v.st = real; v.st.type = b.type; v.shared = false; } }
         /* svchost split (Windows 10 1703+): a running shared service has its own svchost and reports
          * OWN | SHARE (Windows 26100 EventLog: 0x30, oracle p13.scm.evlog_status) */
         if (v.st.state != SVC_STOPPED && v.st.type == 0x20) v.st.type = 0x30;
@@ -660,6 +663,8 @@ bool view_of(const svc_handle &h, view &v)
     v.st.type = c.type;
     return true;
 }
+/* SERVICE_STATUS_PROCESS.dwProcessId */
+DWORD status_pid(const view &v) { return v.st.state == SVC_STOPPED ? 0 : v.shared ? shared_host_pid() : v.st.pid; }
 void fill_status(const status &s, DWORD *out)   /* SERVICE_STATUS */
 {
     out[0] = s.type; out[1] = s.state; out[2] = s.controls; out[3] = s.exit; out[4] = s.specific; out[5] = s.checkpoint; out[6] = s.wait;
@@ -1004,7 +1009,7 @@ static WINAPI BOOL tt_QueryServiceStatusEx(HANDLE h, int level, BYTE *buf, DWORD
     if (!service_has(s, 4 /* SERVICE_QUERY_STATUS */)) return FALSE;
     DWORD *st = (DWORD *)buf;
     fill_status(v.st, st);
-    st[7] = v.st.state == SVC_STOPPED ? 0 : v.st.pid; st[8] = 0;   /* dwProcessId, dwServiceFlags */
+    st[7] = status_pid(v); st[8] = 0;   /* dwProcessId, dwServiceFlags */
     return TRUE;
 }
 /* QUERY_SERVICE_CONFIG(A/W): fixed part, then the strings in the same buffer */
@@ -1213,38 +1218,28 @@ static bool keep_env(const char *e)
     for (const char *k : keep) if (!strncmp(e, k, strlen(k))) return true;
     return false;
 }
-bool tt_service_demand_start(const char *name, const std::vector<std::string> &args, bool (*running)(void), bool wait)
+/* the runtime running host_cmd (a Windows command line, its program's path without blanks) as service process svc: a new
+ * session, the prefix's default environment, stdio on /dev/null, fd3 at 3. 0 or the posix_spawn error; *unix_exe: the
+ * program's Linux path (malloc'd) */
+static int spawn_service_host(const char *host_cmd, const char *svc, int fd3, pid_t *pid, char **unix_exe)
 {
-    int b = find_builtin(name);
-    if (b < 0 || !builtins[b].host) return false;
-    int fd = open((dir() + "/" + lower(name) + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
-    if (fd >= 0 && fd < 10) { int f2 = fcntl(fd, F_DUPFD_CLOEXEC, 10); close(fd); fd = f2; }   /* (never the child's 0-3) */
-    if (fd < 0) return false;
-    if (flock(fd, wait ? LOCK_EX : LOCK_EX | LOCK_NB)) { close(fd); return !wait; }   /* (no wait: another process starts it) */
-    if (running()) { close(fd); return true; }
-    /* the command line: the stub's Linux path and the arguments after it */
     std::vector<std::string> words;
-    for (size_t i = 0, e; i < strlen(builtins[b].host); i = e + 1) {
-        const char *h = builtins[b].host;
-        e = i; while (h[e] && h[e] != ' ') e++;
-        words.emplace_back(h + i, e - i);
-        if (!h[e]) break;
+    for (size_t i = 0, e; i < strlen(host_cmd); i = e + 1) {
+        e = i; while (host_cmd[e] && host_cmd[e] != ' ') e++;
+        words.emplace_back(host_cmd + i, e - i);
+        if (!host_cmd[e]) break;
     }
     char *exe = tt_win_to_unix(words[0].c_str());
     char self[PATH_MAX]; ssize_t sl = readlink("/proc/self/exe", self, sizeof self - 1);
-    if (!exe || sl <= 0) { free(exe); close(fd); return false; }
+    if (!exe || sl <= 0 || access(exe, R_OK)) { free(exe); return ENOENT; }
     self[sl] = 0;
-    std::string a;
-    for (const std::string &x : args) a += x + '\n';
-    write_atomic(args_path(name), a);
     std::vector<std::string> av = { "titania", "--", exe };
-    free(exe);
     av.insert(av.end(), words.begin() + 1, words.end());
     extern char **environ;
     std::vector<std::string> ev;
     for (char **e = environ; *e; e++) if (keep_env(*e)) ev.push_back(*e);
     ev.push_back(std::string("TITANIA_PREFIX=") + tt_prefix);
-    ev.push_back(std::string("TITANIA_SERVICE=") + builtins[b].name);
+    ev.push_back(std::string("TITANIA_SERVICE=") + svc);
     ev.push_back("TITANIA_SERVICE_LOCKFD=3");
     std::vector<char *> argv, envp;
     for (auto &x : av) argv.push_back(x.data());
@@ -1253,7 +1248,7 @@ bool tt_service_demand_start(const char *name, const std::vector<std::string> &a
     posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
     bool quiet = !getenv("TITANIA_SCHED_STDERR");
     for (int i = 0; i < 3; i++) if (i < 2 || quiet) posix_spawn_file_actions_addopen(&fa, i, "/dev/null", i ? O_WRONLY : O_RDONLY, 0);
-    posix_spawn_file_actions_adddup2(&fa, fd, 3);
+    posix_spawn_file_actions_adddup2(&fa, fd3, 3);
     posix_spawn_file_actions_addclosefrom_np(&fa, 4);
     /* in system32, as Windows' services (bug: the directory of the program that started it, which it then kept from
      * being removed or renamed for as long as it runs) */
@@ -1264,9 +1259,34 @@ bool tt_service_demand_start(const char *name, const std::vector<std::string> &a
     sigset_t none, all; sigemptyset(&none); sigfillset(&all);
     posix_spawnattr_setsigmask(&at, &none); posix_spawnattr_setsigdefault(&at, &all);
     posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSID | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
-    pid_t pid;
-    int r = posix_spawn(&pid, self, &fa, &at, argv.data(), envp.data());
+    int r = posix_spawn(pid, self, &fa, &at, argv.data(), envp.data());
     posix_spawn_file_actions_destroy(&fa); posix_spawnattr_destroy(&at);
+    if (r) free(exe);
+    else *unix_exe = exe;
+    return r;
+}
+static void reap_later(pid_t pid)
+{
+    pthread_t th; pthread_attr_t pa; pthread_attr_init(&pa); pthread_attr_setdetachstate(&pa, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&pa, 64 << 10);
+    if (pthread_create(&th, &pa, reaper, (void *)(intptr_t)pid)) TT_TRACE("service host %d: no reaper thread\n", (int)pid);
+    pthread_attr_destroy(&pa);
+}
+bool tt_service_demand_start(const char *name, const std::vector<std::string> &args, bool (*running)(void), bool wait)
+{
+    int b = find_builtin(name);
+    if (b < 0 || !builtins[b].host) return false;
+    int fd = open((dir() + "/" + lower(name) + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd >= 0 && fd < 10) { int f2 = fcntl(fd, F_DUPFD_CLOEXEC, 10); close(fd); fd = f2; }   /* (never the child's 0-3) */
+    if (fd < 0) return false;
+    if (flock(fd, wait ? LOCK_EX : LOCK_EX | LOCK_NB)) { close(fd); return !wait; }   /* (no wait: another process starts it) */
+    if (running()) { close(fd); return true; }
+    std::string a;
+    for (const std::string &x : args) a += x + '\n';
+    write_atomic(args_path(name), a);
+    pid_t pid;
+    char *exe = nullptr;
+    int r = spawn_service_host(builtins[b].host, builtins[b].name, fd, &pid, &exe);
+    free(exe);
     status st; st.type = builtins[b].type; st.state = r ? SVC_STOPPED : SVC_START_PENDING; st.wait = r ? 0 : 30000; st.pid = r ? 0 : (DWORD)pid;
     write_status(builtins[b].name, st);
     if (r) { tt_log("%s: cannot start the service process (%s)\n", builtins[b].name, strerror(r)); close(fd); return false; }
@@ -1283,10 +1303,51 @@ bool tt_service_demand_start(const char *name, const std::vector<std::string> &a
         ok = ok || running();
     }
     close(fd);
-    pthread_t th; pthread_attr_t pa; pthread_attr_init(&pa); pthread_attr_setdetachstate(&pa, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&pa, 64 << 10);
-    if (pid && pthread_create(&th, &pa, reaper, (void *)(intptr_t)pid)) TT_TRACE("%s: no reaper thread\n", builtins[b].name);
-    pthread_attr_destroy(&pa);
+    if (pid) reap_later(pid);
     return ok;
+}
+/* The standard services that always run live in one real svchost.exe per prefix (Windows' svchost groups, shared): the
+ * PID their status reports (bug: invented ones, 900 + 4n, that no process had: an anti-cheat opening a service's
+ * process found none). Started by the first query of such a status, it holds svchost.lock, locked by its starter and
+ * inherited, for its life and ends with the session (tt_svchost_main); svchost.pid names it. */
+constexpr char SHARED_HOST_CMD[] = "C:\\windows\\system32\\svchost.exe -k netsvcs -p", SHARED_HOST_SVC[] = "netsvcs";
+static DWORD shared_host_running(int lock)
+{
+    if (!flock(lock, LOCK_SH | LOCK_NB)) { flock(lock, LOCK_UN); return 0; }
+    unsigned long pid = 0; unsigned long long start = 0;
+    std::string t = read_text(dir() + "/svchost.pid");
+    return sscanf(t.c_str(), "%lu %llu", &pid, &start) == 2 && pid && tt_proc_start((pid_t)pid) == start ? (DWORD)pid : 0;
+}
+static DWORD shared_host_pid(void)
+{
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+    static DWORD pid; static uint64_t start; static bool failed;
+    tt::ScopedLock l(mu);
+    if (pid && tt_proc_start((pid_t)pid) == start) return pid;
+    pid = 0;
+    if (failed || !tt_prefix) return 0;   /* (no retry from a process whose start failed: no svchost.exe to run) */
+    int fd = open((dir() + "/svchost.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (fd >= 0 && fd < 10) { int f2 = fcntl(fd, F_DUPFD_CLOEXEC, 10); close(fd); fd = f2; }   /* (never the child's 0-3) */
+    if (fd < 0) return 0;
+    for (int i = 0; i < 100 && !pid; i++) {   /* another process may be starting it: its pid file comes right after the lock */
+        if (!flock(fd, LOCK_EX | LOCK_NB)) {
+            pid_t child; char *exe = nullptr;
+            int r = spawn_service_host(SHARED_HOST_CMD, SHARED_HOST_SVC, fd, &child, &exe);
+            if (r) { tt_log("svchost: cannot start the service host (%s)\n", strerror(r)); failed = true; break; }
+            tt::U16 cmd(SHARED_HOST_CMD);
+            tt_proclist_register_child(child, 0, exe, cmd.c_str(), true);   /* listed before anybody knows its id */
+            free(exe);
+            char b[64]; snprintf(b, sizeof b, "%u %llu\n", (unsigned)child, (unsigned long long)tt_proc_start(child));
+            write_atomic(dir() + "/svchost.pid", b);
+            reap_later(child);
+            pid = (DWORD)child;
+            break;
+        }
+        if (!(pid = shared_host_running(fd))) usleep(10000);
+    }
+    close(fd);   /* (the host's descriptor keeps the lock) */
+    start = pid ? tt_proc_start((pid_t)pid) : 0;
+    return pid;
 }
 extern bool tt_sched_running(void) __attribute__((weak));   /* taskschd_engine.cpp */
 static bool sched_running(void) { return tt_sched_running && tt_sched_running(); }
@@ -1583,7 +1644,7 @@ template <class C> static BOOL enum_services(HANDLE scm, bool ex, int level, DWO
         put_str(str, v.display, (C **)(e + P));
         DWORD *st = (DWORD *)(e + 2 * P);
         fill_status(v.st, st);
-        if (ex) { st[7] = v.st.state == SVC_STOPPED ? 0 : v.st.pid; st[8] = 0; }
+        if (ex) { st[7] = status_pid(v); st[8] = 0; }
     }
     *count = (DWORD)n;
     if (start + n < pick.size()) {
@@ -2064,7 +2125,7 @@ void *svc_watch_thread(void *)
                     w.sh->last_notify_state = v.st.state;
                     w.notify->dwNotificationStatus = 0;
                     fill_status(v.st, w.notify->ServiceStatus);
-                    w.notify->ServiceStatus[7] = v.st.state == SVC_STOPPED ? 0 : v.st.pid;
+                    w.notify->ServiceStatus[7] = status_pid(v);
                     w.notify->ServiceStatus[8] = 0;
                     w.notify->dwNotificationTriggered = bit;
                     w.notify->pszServiceNames = nullptr;
@@ -2115,7 +2176,7 @@ static WINAPI DWORD tt_NotifyServiceStatusChangeW(HANDLE h, DWORD mask, SERVICE_
             sh->last_notify_state = v.st.state;
             notify->dwNotificationStatus = 0;
             fill_status(v.st, notify->ServiceStatus);
-            notify->ServiceStatus[7] = v.st.state == SVC_STOPPED ? 0 : v.st.pid;
+            notify->ServiceStatus[7] = status_pid(v);
             notify->ServiceStatus[8] = 0;
             notify->dwNotificationTriggered = state_bit;
             notify->pszServiceNames = nullptr;

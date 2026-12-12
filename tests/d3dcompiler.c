@@ -100,7 +100,14 @@ __asm__(".globl _call_misaligned\n_call_misaligned:\n"
 #define SHVER_MAJOR(v) (((v) >> 4) & 0xf)
 /* Without a compiler library (TITANIA_VKD3D_PATH=0 or a directory without vkd3d; the 32-bit runtime without
  * lib32-vkd3d): what needs vkd3d fails with HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND) and clears its outputs,
- * argument errors still come first, and what needs no compiler works. */
+ * argument errors still come first, and what needs no compiler works. A compile or preprocess error blob says why
+ * (games print errors->GetBufferPointer() on failure). */
+static int nolib_err(ID3DBlob *e)
+{
+    int ok = e && e != BAD && e->lpVtbl->GetBufferSize(e) > 1 && strstr((const char *)e->lpVtbl->GetBufferPointer(e), "libvkd3d-utils");
+    if (e && e != BAD) e->lpVtbl->Release(e);
+    return ok;
+}
 static int nolib_tests(HMODULE m, HMODULE m46)
 {
     const HRESULT nf = HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
@@ -117,10 +124,10 @@ static int nolib_tests(HMODULE m, HMODULE m46)
     ID3DBlob *code = BAD, *err = BAD;
     for (int i = 0; i < 3; i++) {   /* every call, not only the first (the library is looked up once) */
         code = err = BAD;
-        CHECK(c(imgui_vs, sizeof imgui_vs - 1, NULL, NULL, NULL, "main", "vs_4_0", 0, 0, &code, &err) == nf && !code && !err);
+        CHECK(c(imgui_vs, sizeof imgui_vs - 1, NULL, NULL, NULL, "main", "vs_4_0", 0, 0, &code, &err) == nf && !code && nolib_err(err));
     }
     code = err = BAD;
-    CHECK(c46(imgui_ps, sizeof imgui_ps - 1, NULL, NULL, NULL, "main", "ps_4_0", 0, 0, &code, &err) == nf && !code && !err);
+    CHECK(c46(imgui_ps, sizeof imgui_ps - 1, NULL, NULL, NULL, "main", "ps_4_0", 0, 0, &code, &err) == nf && !code && nolib_err(err));
     code = BAD;
     CHECK(c(imgui_ps, sizeof imgui_ps - 1, NULL, NULL, NULL, "main", "ps_4_0", 0, 0, &code, NULL) == nf && !code);
     code = err = BAD;
@@ -128,9 +135,9 @@ static int nolib_tests(HMODULE m, HMODULE m46)
     CHECK(c(NULL, 0, NULL, NULL, NULL, "main", "vs_4_0", 0, 0, &code, NULL) == E_FAIL);   /* golden p4.gfx.d3dcompiler.Compile.null_src */
     code = err = BAD;
     CHECK(c2(sm5_ps, sizeof sm5_ps - 1, "sm5.hlsl", NULL, D3D_COMPILE_STANDARD_FILE_INCLUDE, "main", "ps_5_0", 0, 0, 0, NULL, 0, &code, &err) == nf
-          && !code && !err);
+          && !code && nolib_err(err));
     code = err = BAD;
-    CHECK(pp(imgui_vs, sizeof imgui_vs - 1, NULL, NULL, NULL, &code, &err) == nf && !code && !err);
+    CHECK(pp(imgui_vs, sizeof imgui_vs - 1, NULL, NULL, NULL, &code, &err) == nf && !code && nolib_err(err));
     CHECK(pp(imgui_vs, sizeof imgui_vs - 1, NULL, NULL, NULL, NULL, NULL) == E_INVALIDARG);
     {   unsigned char dxbc[64] = "DXBC";
         void *r = (void *)BAD;
@@ -144,7 +151,7 @@ static int nolib_tests(HMODULE m, HMODULE m46)
         CHECK(da(dxbc, sizeof dxbc, 0, NULL, NULL) == E_INVALIDARG); }
     write_text("nolib.hlsl", imgui_ps);
     code = err = BAD;
-    CHECK(ff(L"nolib.hlsl", NULL, NULL, "main", "ps_4_0", 0, 0, &code, &err) == nf && !code && !err);
+    CHECK(ff(L"nolib.hlsl", NULL, NULL, "main", "ps_4_0", 0, 0, &code, &err) == nf && !code && nolib_err(err));
     CHECK(ff(L"no such dir\\x.hlsl", NULL, NULL, "main", "ps_4_0", 0, 0, &code, NULL) == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)); /* the file first */
     DeleteFileA("nolib.hlsl");
     code = BAD;
