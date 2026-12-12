@@ -420,7 +420,7 @@ static WINAPI BOOL tt_FreeLibrary(HMODULE h)
  * there names what Titania has in its place (DXVK's d3d9, else the builtin), as LoadLibrary of it loads */
 static void *module_base_by_path(const char *name)
 {
-    char *up = name[0] == '/' ? strdup(name) : tt_win_to_unix(name);
+    char *up = dll_unix_path(name);
     if (!up) return NULL;
     bool sys = in_system_dir(up);
     char *rp = realpath(up, NULL);
@@ -1420,6 +1420,16 @@ static RES_ENTRY *res_find(const res_ctx &c, DWORD dir_off, LPCWSTR id, bool *fa
         if (faulted) *faulted = true;
         return NULL;
     }
+    uint16_t c0 = 0;
+    if (is_str && len > 1 && tt_peek_u16(id, &c0) && c0 == '#') {   /* "#16": the numeric id 16, as on Windows */
+        uint32_t v = 0;
+        for (size_t k = 1; k < len; k++) {
+            uint16_t ch = 0;
+            if (!tt_peek_u16(id + k, &ch) || ch < '0' || ch > '9' || (v = v * 10 + (ch - '0')) > 0xFFFF) return NULL;
+        }
+        id = (LPCWSTR)(uintptr_t)v;
+        is_str = false;
+    }
     RES_ENTRY *e = (RES_ENTRY *)(dir + 1);
     for (int i = 0; i < n; i++) {
         if (is_str) {
@@ -1511,7 +1521,7 @@ static bool res_root_at(uint8_t *base, size_t size, res_ctx *c)
     int n;
     return res_dir(*c, 0, &n) != NULL;   /* a root whose entries run off the image: no resources */
 }
-/* Languages: a specific language matches exactly, then by primary language, then a neutral
+/* Languages: a specific language matches exactly, then its primary language (SUBLANG_NEUTRAL first), then a neutral
  * resource; otherwise ERROR_RESOURCE_LANG_NOT_FOUND. Language 0 (LANG_NEUTRAL/SUBLANG_NEUTRAL,
  * FindResource) takes neutral, then the user's language (en-US here), any English one, then the
  * first. */
@@ -1541,7 +1551,10 @@ static NTSTATUS res_locate(const res_ctx *c, LPCWSTR type, LPCWSTR name, WORD la
     RES_ENTRY *hit = nullptr;
     if (lang && (lang & 0x3FF) != 0 /* a specific language */) {
         hit = find_lang([&](WORD l) { return l == lang; });
-        if (!hit) hit = find_lang([&](WORD l) { return (l & 0x3FF) == (lang & 0x3FF); });
+        if (!hit) hit = find_lang([&](WORD l) { return l == (lang & 0x3FF); });   /* its SUBLANG_NEUTRAL form */
+        /* then another sublanguage of it, for a specific one only: 0x0807 finds 0x0407, 0x0009 not 0x0409 (Windows 26100,
+         * oracle p13.res.find.ex_en_neutral) */
+        if (!hit && (lang >> 10)) hit = find_lang([&](WORD l) { return (l & 0x3FF) == (lang & 0x3FF); });
         if (!hit) hit = find_lang([](WORD l) { return (l & 0x3FF) == 0; });
         if (!hit) return RES_LANG_NOT_FOUND;
     } else {
@@ -1667,8 +1680,9 @@ static WINAPI HANDLE tt_FindResourceA(HMODULE h, LPCSTR name, LPCSTR type) { ret
 static WINAPI HANDLE tt_LoadResource(HMODULE h, HANDLE res)
 {
     size_t size = 0;
+    if (!res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* Windows 26100 (oracle p13.res.load_null) */
     uint8_t *base = res_image(h, &size);
-    if (!res || !base) return NULL;
+    if (!base) return NULL;
     if (!pe_readable_range(res, sizeof(RES_DATA))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return NULL; }
     const RES_DATA *d = (const RES_DATA *)res;
     if (!rva_in(size, d->OffsetToData, d->Size)) { tt_set_last_error(1812 /* ERROR_RESOURCE_DATA_NOT_FOUND */); return NULL; }
@@ -1689,6 +1703,8 @@ static WCHAR *res_id(const res_ctx &c, const RES_ENTRY *e, WCHAR *buf, size_t n)
     memcpy(buf, s + 1, len * 2); buf[len] = 0;
     return buf;
 }
+/* a callback that returns FALSE ends the enumeration: FALSE, ERROR_RESOURCE_ENUM_USER_STOP */
+static BOOL enum_user_stop() { tt_set_last_error(15106 /* ERROR_RESOURCE_ENUM_USER_STOP */); return FALSE; }
 static WINAPI BOOL tt_EnumResourceTypesW(HMODULE h, enum_types_w fn, LONG_PTR p)
 {
     res_ctx c;
@@ -1697,7 +1713,7 @@ static WINAPI BOOL tt_EnumResourceTypesW(HMODULE h, enum_types_w fn, LONG_PTR p)
     RES_DIR *d = res_dir(c, 0, &n); RES_ENTRY *e = (RES_ENTRY *)(d + 1);   /* res_root checked it */
     for (int i = 0; i < n; i++) {
         WCHAR b[256], *id = res_id(c, &e[i], b, 256);
-        if (id && !fn(h, id, p)) break;
+        if (id && !fn(h, id, p)) return enum_user_stop();
     }
     return TRUE;
 }
@@ -1714,7 +1730,7 @@ static WINAPI BOOL tt_EnumResourceNamesW(HMODULE h, LPCWSTR type, enum_names_w f
     RES_ENTRY *e = (RES_ENTRY *)(d + 1);
     for (int i = 0; i < n; i++) {
         WCHAR b[256], *id = res_id(c, &e[i], b, 256);
-        if (id && !fn(h, type, id, p)) break;
+        if (id && !fn(h, type, id, p)) return enum_user_stop();
     }
     return TRUE;
 }
@@ -1732,7 +1748,8 @@ static WINAPI BOOL tt_EnumResourceLanguagesW(HMODULE h, LPCWSTR type, LPCWSTR na
     RES_DIR *d = ne && (ne->OffsetToData & 0x80000000) ? res_dir(c, ne->OffsetToData & 0x7FFFFFFF, &n) : NULL;
     if (!d) { tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return FALSE; }
     RES_ENTRY *e = (RES_ENTRY *)(d + 1);
-    for (int i = 0; i < n; i++) if (!fn(h, type, name, (WORD)(e[i].Name & 0xFFFF), p)) break;
+    for (int i = 0; i < n; i++) if (!fn(h, type, name, (WORD)(e[i].Name & 0xFFFF), p)) return enum_user_stop();
+    tt_set_last_error(0);   /* Windows 26100 clears LastError here (oracle p13.res.enum_langs), not in Types/Names */
     return TRUE;
 }
 /* the ANSI variants pass UTF-8 strings */
@@ -1794,7 +1811,7 @@ static WINAPI PVOID tt_LockResource(HANDLE h) { return h; }
 static WINAPI DWORD tt_SizeofResource(HMODULE h, HANDLE res)
 {
     (void)h;
-    if (!res) return 0;
+    if (!res) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }   /* Windows 26100 (oracle p13.res.size_null) */
     uint32_t sz = 0;
     return tt_peek_u32((const uint8_t *)res + offsetof(RES_DATA, Size), &sz) ? sz : 0;
 }

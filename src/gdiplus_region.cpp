@@ -571,30 +571,35 @@ const Bands *gp::clip_bands(GpGraphics *g, const INT r[4])
 /* ================================================================== regions */
 static WINAPI GpStatus tt_GdipCreateRegion(GpRegion **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = new (std::nothrow) GpRegion{ rn_infinite() };
     return *out ? Ok : OutOfMemory;
 }
 static WINAPI GpStatus tt_GdipCreateRegionRect(const GpRectF *r, GpRegion **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!r || !out) return InvalidParameter;
     *out = new (std::nothrow) GpRegion{ rn_rect(r->X, r->Y, r->Width, r->Height) };
     return *out ? Ok : OutOfMemory;
 }
 static WINAPI GpStatus tt_GdipCreateRegionRectI(const GpRect *r, GpRegion **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!r || !out) return InvalidParameter;
     *out = new (std::nothrow) GpRegion{ rn_rect((REAL)r->X, (REAL)r->Y, (REAL)r->Width, (REAL)r->Height) };
     return *out ? Ok : OutOfMemory;
 }
 static WINAPI GpStatus tt_GdipCreateRegionPath(GpPath *p, GpRegion **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!p || !out) return InvalidParameter;
     *out = new (std::nothrow) GpRegion{ rn_path(*p) };
     return *out ? Ok : OutOfMemory;
 }
 static WINAPI GpStatus tt_GdipCreateRegionHrgn(HANDLE h, GpRegion **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!h || !out) return InvalidParameter;
     GpStatus st;
     RTree t = from_hrgn(h, &st);
@@ -911,6 +916,7 @@ static GpStatus parse_region_data(const BYTE *d, size_t n, RTree &out)
 }
 static WINAPI GpStatus tt_GdipCreateRegionRgnData(const BYTE *d, INT size, GpRegion **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!d || !out || size <= 0) return InvalidParameter;
     RTree t;
     GpStatus st = parse_region_data(d, (size_t)size, t);

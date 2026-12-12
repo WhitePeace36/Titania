@@ -836,6 +836,14 @@ static const tt_nls_locale *from_crt(const char *s, UINT *cp, bool *ok)
         *dot = 0;
     }
     if (!ls[0]) return tt_nls_user();
+    /* the POSIX form of a locale name, "en_US": the UCRT takes it as "en-US" (Windows 26100, oracle
+     * p13.crt.setlocale.posix_style) */
+    if (char *us = strchr(ls, '_'); us && (us - ls == 2 || us - ls == 3) && ls[0] >= 'a' && ls[0] <= 'z' &&
+        us[1] >= 'A' && us[1] <= 'Z' && us[2] >= 'A' && us[2] <= 'Z' && !us[3]) {   /* not "deu_deu" (a legacy name) */
+        char bcp[128]; snprintf(bcp, sizeof bcp, "%s", ls); bcp[us - ls] = '-';
+        WCHAR w[100]; widen(bcp, w, 100);
+        if ((loc = tt_nls_from_name(w)) && !loc->invariant && !loc->neutral) return loc;
+    }
     /* a locale name */
     if (strchr(ls, '-') || (strlen(ls) == 2)) {
         WCHAR w[100]; widen(ls, w, 100);

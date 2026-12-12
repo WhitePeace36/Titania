@@ -24,6 +24,7 @@
 #include <new>
 #include <cpuid.h>
 #include <dirent.h>
+#include <fcntl.h>
 #include <errno.h>
 #include <arpa/inet.h>
 #include <ifaddrs.h>
@@ -5003,20 +5004,53 @@ std::vector<unsigned char> smbios_table()
 }
 }
 #define FW_RSMB 0x52534D42u   /* 'RSMB' */
+#define FW_ACPI 0x41435049u   /* 'ACPI' */
+/* ACPI: the host's tables, an id being the table's 4-byte signature as a DWORD (sysfs names a second SSDT "SSDT2") */
+static std::vector<DWORD> acpi_ids(void)
+{
+    std::vector<DWORD> ids;
+    if (DIR *d = opendir(tt_fp::host_path("/sys/firmware/acpi/tables").c_str())) {
+        while (dirent *e = readdir(d))
+            if (e->d_type == DT_REG && strlen(e->d_name) >= 4) { DWORD id; memcpy(&id, e->d_name, 4); ids.push_back(id); }
+        closedir(d);
+    }
+    return ids;
+}
+/* the table of that signature (the first of its kind), or false with the last error set */
+static bool acpi_table(DWORD id, std::vector<unsigned char> &t)
+{
+    char name[5];
+    memcpy(name, &id, 4); name[4] = 0;
+    for (int i = 0; i < 4; i++)
+        if (char c = name[i]; !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) { tt_set_last_error(1168 /* ERROR_NOT_FOUND */); return false; }
+    int fd = open(tt_fp::host_path((std::string("/sys/firmware/acpi/tables/") + name).c_str()).c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) { tt_set_last_error(errno == ENOENT ? 1168 : tt_errno_to_win(errno)); return false; }   /* not root: access denied */
+    unsigned char chunk[4096];
+    for (ssize_t n; (n = read(fd, chunk, sizeof chunk)) != 0; ) {
+        if (n < 0) { if (errno == EINTR) continue; int e = errno; close(fd); tt_set_last_error(tt_errno_to_win(e)); return false; }
+        t.insert(t.end(), chunk, chunk + n);
+    }
+    close(fd);
+    return true;
+}
 static WINAPI UINT tt_GetSystemFirmwareTable(DWORD provider, DWORD id, void *buf, DWORD size)
 {
-    (void)id;   /* RSMB has one table */
-    if (provider != FW_RSMB) { tt_set_last_error(1 /* ERROR_INVALID_FUNCTION */); return 0; }
-    std::vector<unsigned char> t = smbios_table();
+    std::vector<unsigned char> t;
+    if (provider == FW_ACPI) { if (!acpi_table(id, t)) return 0; }
+    else if (provider == FW_RSMB) t = smbios_table();   /* one table: the id does not matter */
+    else { tt_set_last_error(1 /* ERROR_INVALID_FUNCTION */); return 0; }
     if (!buf || size < t.size()) { tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */); return (UINT)t.size(); }
     memcpy(buf, t.data(), t.size());
     return (UINT)t.size();
 }
 static WINAPI UINT tt_EnumSystemFirmwareTables(DWORD provider, void *buf, DWORD size)
 {
-    if (provider != FW_RSMB) { tt_set_last_error(1); return 0; }
-    if (buf && size >= 4) memset(buf, 0, 4);   /* one table, id 0 */
+    std::vector<DWORD> ids(1, 0);   /* RSMB: one table, id 0 */
+    if (provider == FW_ACPI) ids = acpi_ids();
+    else if (provider != FW_RSMB) { tt_set_last_error(1); return 0; }
+    UINT need = (UINT)(ids.size() * 4);
+    if (buf && size >= need) { if (need) memcpy(buf, ids.data(), need); }
     else tt_set_last_error(122);
-    return 4;
+    return need;
 }
 TT_EXPORTS("kernel32", smbios, TT_X(GetSystemFirmwareTable), TT_X(EnumSystemFirmwareTables))

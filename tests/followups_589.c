@@ -393,6 +393,10 @@ static void folds(void)
     HMODULE m = LoadLibraryExW(path, NULL, DONT_RESOLVE_DLL_REFERENCES);
     wsprintfW(path, L"%s\\%s589.DLL", base, LOW);
     CHECK(m && GetModuleHandleW(LOW L"589.DLL") == m && GetModuleHandleW(path) == m);
+    /* by path without an extension: ".dll" is added, as LoadLibrary does (rev-814 #1) */
+    wsprintfW(path, L"%s\\%s589", base, LOW);
+    CHECK(GetModuleHandleW(path) == m);
+    wsprintfW(path, L"%s\\%s589.DLL", base, LOW);
     FreeLibrary(m); DeleteFileW(path);
     /* the environment */
     CHECK(SetEnvironmentVariableW(UP L"589", L"v") && GetEnvironmentVariableW(LOW L"589", buf, 64) == 1 && buf[0] == 'v');

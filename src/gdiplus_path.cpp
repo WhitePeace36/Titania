@@ -212,6 +212,7 @@ bool gp::path_bounds(const GpPath &p, const GpMatrix *m, GpRectF *r)
 /* ================================================================== creation and reading */
 static WINAPI GpStatus tt_GdipCreatePath(INT fill, GpPath **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     GpPath *p = new (std::nothrow) GpPath();
     if (!p) { *out = nullptr; return OutOfMemory; }
@@ -236,6 +237,7 @@ static bool types_valid(const BYTE *t, INT n)
 bool gp::path_types_valid(const BYTE *t, INT n) { return types_valid(t, n); }
 static WINAPI GpStatus tt_GdipCreatePath2(const GpPointF *pts, const BYTE *types, INT n, INT fill, GpPath **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!pts || !types || !out) return InvalidParameter;
     if (n <= 0) { *out = nullptr; return OutOfMemory; }   /* Windows */
     GpPath *p = new (std::nothrow) GpPath();
@@ -252,6 +254,7 @@ static WINAPI GpStatus tt_GdipCreatePath2(const GpPointF *pts, const BYTE *types
 }
 static WINAPI GpStatus tt_GdipCreatePath2I(const GpPoint *pts, const BYTE *types, INT n, INT fill, GpPath **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!pts || !types || !out) return InvalidParameter;
     std::vector<GpPointF> f = to_f(pts, n);
     return tt_GdipCreatePath2(f.data(), types, n, fill, out);
@@ -915,6 +918,7 @@ struct GpPathIterator {
 };
 static WINAPI GpStatus tt_GdipCreatePathIter(GpPathIterator **out, GpPath *p)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     GpPathIterator *it = new (std::nothrow) GpPathIterator();
     if (!it) { *out = nullptr; return OutOfMemory; }

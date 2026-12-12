@@ -5893,6 +5893,7 @@ struct ScriptRuntimeState {
     bool closed = false;
     bool is_vbscript = false;
     bool option_explicit = false;
+    uint32_t errors_reported = 0;   /* OnScriptError calls (under mu): ParseScriptText then returns SCRIPT_E_REPORTED */
     uint32_t invoke_version = 0;
     LCID lcid = 0x0409;
     LONG err_number = 0;
@@ -7249,6 +7250,7 @@ static HRESULT script_raise_error(const std::shared_ptr<ScriptRuntimeState> &st,
             outer_resume = (st->resume_next_depth > 0);
         }
         site_ref = st->site;
+        if (site_ref && !resume_next && !outer_resume) st->errors_reported++;
         pthread_mutex_unlock(&st->mu);
     }
     if (resume_next) return S_OK;
@@ -7283,6 +7285,7 @@ static HRESULT script_raise_compile_error(const std::shared_ptr<ScriptRuntimeSta
             st->err_help_ctx = 0;
         }
         site_ref = st->site;
+        if (site_ref) st->errors_reported++;
         pthread_mutex_unlock(&st->mu);
     }
     if (site_ref) {
@@ -11591,6 +11594,13 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 double dl = 0.0, dr = 0.0;
                 script_to_number(lv, &dl, vbs);
                 script_to_number(rv, &dr, vbs);
+                /* VBScript: x / 0, x Mod 0, x \ 0 are runtime error 11 (0 / 0: 6, Overflow) */
+                if (vbs && kind >= 2 && (kind == 2 ? dr == 0.0 : script_to_int32(dr) == 0)) {
+                    tt_VariantClear(&lv); tt_VariantClear(&rv);
+                    bool ovf = kind == 2 && dl == 0.0;
+                    return script_raise_error(st, ovf ? (HRESULT)0x800A0006u : (HRESULT)0x800A000Bu, u"Microsoft VBScript runtime error", true,
+                                              ovf ? u"Overflow" : u"Division by zero", true);
+                }
                 if (kind == 1) script_set_number(out, dl * dr, vbs && lv.vt == VT_I2 && rv.vt == VT_I2, lv.vt == VT_R8 || rv.vt == VT_R8);
                 else if (kind == 2) script_set_number(out, dl / dr, false, vbs || lv.vt == VT_R8 || rv.vt == VT_R8);
                 else if (kind == 3) {
@@ -13884,9 +13894,10 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
         if (stmt.size() > 6 && stmt.compare(0, 6, u"throw ") == 0) {
             VARIANT tv; tt_VariantInit(&tv);
             script_eval_expr(scope, st, stmt.substr(6), &tv, depth + 1);
-            if (flow) { flow->kind = ScriptFlow::THROW; tt_VariantClear(&flow->val); flow->val = tv; flow->throw_hr = E_FAIL; return S_OK; }
+            /* uncaught: JS_E_EXCEPTION_THROWN (5022) */
+            if (flow) { flow->kind = ScriptFlow::THROW; tt_VariantClear(&flow->val); flow->val = tv; flow->throw_hr = (HRESULT)0x800A139Eu; return S_OK; }
             tt_VariantClear(&tv);
-            return script_raise_error(st, E_FAIL, u"Microsoft JScript runtime error", true, u"Exception thrown and not caught", true);
+            return script_raise_error(st, (HRESULT)0x800A139Eu, u"Microsoft JScript runtime error", true, u"Exception thrown and not caught", true);
         }
         if (stmt.size() > 4 && stmt.compare(0, 4, u"var ") == 0) {
             std::vector<std::u16string> decls;
@@ -13932,6 +13943,49 @@ static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr
                                   u"Exception thrown and not caught", true);
     }
     return hr;
+}
+
+/* JScript compile check: brackets that never close or close the wrong one, an unterminated string or comment are a
+ * syntax error, reported as Windows' compiler does (JS_E_SYNTAX 1002, JS_E_UNTERMINATED_STR 1015) */
+static HRESULT js_validate_compile(const std::shared_ptr<ScriptRuntimeState> &rt, const std::u16string &code)
+{
+    std::u16string open;
+    ULONG line = 0;
+    size_t line_start = 0;
+    auto fail = [&](uint32_t code_no, size_t at) {
+        size_t e = code.find_first_of(u"\r\n", line_start);
+        return script_raise_compile_error(rt, (HRESULT)(0x800A0000u | code_no), u"Microsoft JScript compilation error",
+                                          code_no == 1015 ? u"Unterminated string constant" : u"Syntax error",
+                                          code.substr(line_start, e == std::u16string::npos ? std::u16string::npos : e - line_start),
+                                          line, (LONG)(at - line_start));
+    };
+    for (size_t i = 0; i < code.size(); i++) {
+        char16_t c = code[i];
+        if (c == '\n') { line++; line_start = i + 1; continue; }
+        if (c == '"' || c == '\'') {
+            size_t k = i + 1;
+            while (k < code.size() && code[k] != c && code[k] != '\n') k += code[k] == '\\' ? 2 : 1;
+            if (k >= code.size() || code[k] != c) return fail(1015, i);
+            i = k;
+            continue;
+        }
+        if (c == '/' && i + 1 < code.size() && code[i + 1] == '/') { while (i + 1 < code.size() && code[i + 1] != '\n') i++; continue; }
+        if (c == '/' && i + 1 < code.size() && code[i + 1] == '*') {
+            size_t e = code.find(u"*/", i + 2);
+            if (e == std::u16string::npos) break;   /* runs to the end of the text (no evidence Windows refuses it) */
+            for (size_t k = i; k < e; k++) if (code[k] == '\n') { line++; line_start = k + 1; }
+            i = e + 1;
+            continue;
+        }
+        if (c == '/') { size_t r = script_skip_js_regex(code, i); if (r != std::u16string::npos) { i = r; continue; } }
+        if (c == '(' || c == '[' || c == '{') open.push_back(c);
+        else if (c == ')' || c == ']' || c == '}') {
+            char16_t want = c == ')' ? '(' : c == ']' ? '[' : '{';
+            if (open.empty() || open.back() != want) return fail(1002, i);
+            open.pop_back();
+        }
+    }
+    return open.empty() ? S_OK : fail(1002, code.size());
 }
 
 class ActiveScriptEngineObj final : public IActiveScript_ {
@@ -15139,6 +15193,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
                     size_t then_i = st.size();
                     for (size_t k = idx + 1; k < st.size(); k++) if (st[k].lo == u"then") { then_i = k; break; }
                     if (then_i == st.size()) return fail(1017, st.back().line, (LONG)(st.back().col + st.back().text.size()));
+                    if (then_i == idx + 1) return fail(1002, st[then_i].line, st[then_i].col);   /* no condition: "If Then" */
                     if (then_i + 1 == st.size() && si + 1 == stmts.size() && !line_ends_with_colon) {
                         bstack.push_back(Block{ BK_IF, w0.line, w0.col, {}, {}, {}, {}, false, false });
                     }
@@ -15392,10 +15447,12 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         ComBox<IActiveScriptSite_> site_ref;
         ComBox<ScriptDispatchObj> gd;
         pthread_mutex_lock(&mu_);
-        if (state_ == 4 /* CLOSED */) { pthread_mutex_unlock(&mu_); return E_UNEXPECTED_; }
+        /* closed: VBScript says DISP_E_EXCEPTION as Windows; JScript (an access violation there) a safe E_UNEXPECTED */
+        if (state_ == 4 /* CLOSED */) { pthread_mutex_unlock(&mu_); return rt_->is_vbscript ? (HRESULT)0x80020009u : E_UNEXPECTED_; }
         gd = global_disp_;
         pthread_mutex_unlock(&mu_);
         pthread_mutex_lock(&rt_->mu);
+        uint32_t reported_before = rt_->errors_reported;
         site_ref = rt_->site;
         DWORD prev_ctx = rt_->cur_src_ctx;
         ULONG prev_sl = rt_->cur_start_line;
@@ -15411,7 +15468,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
             ScriptCallerGuard caller_guard(false, nullptr);
             ScriptVbsErrorScope vbs_err_scope(rt_, true);
             bool is_expr = (flags & 0x20u /* SCRIPTTEXT_ISEXPRESSION */) != 0;
-            if (rt_->is_vbscript) hr = vbs_validate_compile(rt_, c, is_expr);
+            hr = rt_->is_vbscript ? vbs_validate_compile(rt_, c, is_expr) : js_validate_compile(rt_, c);
             if (SUCCEEDED(hr)) hr = script_eval_block(gd->ptr, rt_, c, is_expr, pvarResult, 0);
         } else if (!dg.ok) {
             hr = E_FAIL;
@@ -15419,7 +15476,9 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         pthread_mutex_lock(&rt_->mu);
         rt_->cur_src_ctx = prev_ctx;
         rt_->cur_start_line = prev_sl;
+        bool reported = rt_->errors_reported != reported_before;
         pthread_mutex_unlock(&rt_->mu);
+        if (FAILED(hr) && reported) hr = (HRESULT)0x80020101u;   /* SCRIPT_E_REPORTED: the site has had the error */
         Release();
         return hr;
     }

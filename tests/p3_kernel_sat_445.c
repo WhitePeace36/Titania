@@ -973,7 +973,14 @@ static void test_userenv_and_version(void)
         char abuf[MAX_PATH] = {0}; sz = MAX_PATH;
         CHECK(((pDirA)GetProcAddress(mu, "GetAllUsersProfileDirectoryA"))(abuf, &sz) && strlen(abuf) > 3, "GetAllUsersProfileDirectoryA");
         sz = MAX_PATH;
-        CHECK(((pUserA)GetProcAddress(mu, "GetUserProfileDirectoryA"))((HANDLE)(uintptr_t)1, abuf, &sz) && strlen(abuf) > 3, "GetUserProfileDirectoryA");
+        HANDLE ptok = NULL;   /* a real token: (HANDLE)1 is none (ERROR_INVALID_HANDLE, Windows 26100 oracle p14.sys.userenv.*) */
+        CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &ptok), "OpenProcessToken");
+        CHECK(((pUserA)GetProcAddress(mu, "GetUserProfileDirectoryA"))(ptok, abuf, &sz) && strlen(abuf) > 3, "GetUserProfileDirectoryA");
+        sz = MAX_PATH;
+        SetLastError(0);
+        CHECK(!((pUserA)GetProcAddress(mu, "GetUserProfileDirectoryA"))((HANDLE)(uintptr_t)1, abuf, &sz) && GetLastError() == ERROR_INVALID_HANDLE,
+              "GetUserProfileDirectoryA bogus token");
+        if (ptok) CloseHandle(ptok);
 
         TEST_PROFILEINFOW pi; memset(&pi, 0, sizeof(pi));
         pi.dwSize = sizeof(pi); pi.lpUserName = L"user";

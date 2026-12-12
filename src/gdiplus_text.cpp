@@ -206,12 +206,14 @@ bool gp_collection_private(const GpFontCollection *c) { return c && !c->installe
 
 static WINAPI GpStatus tt_GdipNewInstalledFontCollection(GpFontCollection **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = installed();
     return Ok;
 }
 static WINAPI GpStatus tt_GdipNewPrivateFontCollection(GpFontCollection **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = new (std::nothrow) GpFontCollection();
     return *out ? Ok : OutOfMemory;

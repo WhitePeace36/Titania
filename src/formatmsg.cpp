@@ -30,7 +30,8 @@ struct tt_message { DWORD id; const char *text; };
 
 constexpr DWORD F_ALLOCATE = 0x100, F_IGNORE = 0x200, F_STRING = 0x400, F_HMODULE = 0x800, F_SYSTEM = 0x1000,
                 F_ARRAY = 0x2000, F_WIDTH = 0xFF;
-constexpr DWORD E_MR_MID_NOT_FOUND = 317, E_RES_TYPE = 1813, E_RES_LANG = 1815, E_NO_WORK = 235;
+constexpr DWORD E_MR_MID_NOT_FOUND = 317, E_RES_TYPE = 1813, E_RES_LANG = 1815, E_NO_WORK = 235,
+    E_MUI_NOT_LOADED = 15100 /* ERROR_MUI_FILE_NOT_LOADED */;
 
 const char *table_find(const tt_message *t, size_t n, DWORD id)
 {
@@ -435,7 +436,7 @@ DWORD format_message(DWORD flags, const void *src, DWORD id, DWORD lang, void *b
             if (!e) { found = true; if (ascii) msg = widen(ascii, false); }
         }
         if (!found && (flags & F_SYSTEM)) {
-            if (!english_ok(lang)) e = E_RES_LANG;
+            if (!english_ok(lang)) e = E_MUI_NOT_LOADED;   /* system messages live in MUI files: no such language installed */
             else if (const char *s = system_message(id)) { msg = widen(s, false); found = true; }
             else e = E_MR_MID_NOT_FOUND;
         }

@@ -4144,7 +4144,7 @@ public:
         memcpy(pvarID, &v, sizeof v);
         return S_FALSE;
     }
-    HRESULT WINAPI accDoDefaultAction(AccVar_) override { return DISP_E_MEMBERNOTFOUND_; }
+    HRESULT WINAPI accDoDefaultAction(AccVar_ varID) override { return is_self(varID) ? S_FALSE : E_INVALIDARG_; }   /* none to do */
     HRESULT WINAPI put_accName(AccVar_, WCHAR *) override { return E_NOTIMPL_; }
     HRESULT WINAPI put_accValue(AccVar_, WCHAR *) override { return E_NOTIMPL_; }
 };
@@ -4451,6 +4451,8 @@ static WINAPI HRESULT tt_CreateStdAccessibleObject(HWND hwnd, LONG idObject, con
     *ppvObject = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
     if (!hwnd || !tt_window_get(hwnd)) return E_FAIL;
+    /* the standard objects: OBJID_WINDOW (0) down to OBJID_CURSOR (-9); any other id has none */
+    if (idObject > OBJID_WINDOW_ || idObject < -9) return E_FAIL;
     GUID iid = {};
     memcpy(&iid, riid, sizeof iid);
     StdAccessible *acc = new (std::nothrow) StdAccessible(hwnd, idObject);

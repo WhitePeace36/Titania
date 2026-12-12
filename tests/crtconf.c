@@ -590,7 +590,9 @@ static void test_fenv(void)
     _clearfp();
     /* _controlfp_s: invalid mask bits */
     errno = 0;
-    CHECK(_controlfp_s(&cur, 0, 0xf0000000) == EINVAL && errno == EINVAL);
+    CHECK(_controlfp_s(&cur, 0xf0000000, 0xf0000000) == EINVAL && errno == EINVAL);
+    errno = 0;
+    CHECK(_controlfp_s(&cur, 0, 0xf0000000) == 0 && errno == 0);   /* invalid bits masked but not set: fine (Windows 26100) */
     CHECK(_controlfp_s(&cur, _RC_DOWN, _MCW_RC) == 0 && (cur & _MCW_RC) == _RC_DOWN);
     CHECK(_controlfp_s(NULL, _RC_UP, _MCW_RC) == 0 && (_controlfp(0, 0) & _MCW_RC) == _RC_UP);   /* the word pointer is optional */
     CHECK(_controlfp_s(&cur, 0, 0) == 0 && (cur & _MCW_RC) == _RC_UP);                          /* mask 0 only reads */

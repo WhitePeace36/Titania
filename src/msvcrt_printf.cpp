@@ -606,7 +606,10 @@ template <class C> bool format(out_buf<C> &o, const C *fmt, const uint8_t *ap, u
         spec s; bool ok; const C *lit; size_t litlen;
         p = parse_spec(p + 1, s, opt, ok, lit, litlen, bad_pos);
         if (ok) { pieces.push_back({ nullptr, 0, true, s }); any_pos |= s.pos > 0; }
-        else if (lit) pieces.push_back({ lit, litlen, false, spec() });
+        else if (lit) {
+            if (!(opt & O_MSVCRT_DLL)) return false;   /* the UCRT validates: "%y" is an invalid parameter; msvcrt.dll prints it */
+            pieces.push_back({ lit, litlen, false, spec() });
+        }
     }
     /* the arguments: in order, or (positional) by number with their types from the conversions */
     if (opt & O_POSITIONAL) {
@@ -779,18 +782,28 @@ static CDECL int tt___stdio_common_vsprintf(uint64_t opt, char *buf, size_t n, c
 { std::string s; return run(s, fmt, args, opt, loc) ? bounded(buf, n, s, opt) : -1; }
 static CDECL int tt___stdio_common_vswprintf(uint64_t opt, WCHAR *buf, size_t n, const WCHAR *fmt, void *loc, void *args)
 { std::basic_string<WCHAR> s; return run(s, fmt, args, opt, loc) ? bounded(buf, n, s, opt) : -1; }
+/* the UCRT's _s and _p functions: a bad conversion (not a NULL format) empties the buffer (Windows 26100, oracle
+ * p13.crt.fmt.bad_spec / pct_n) */
+template <class C> static int failed_s(C *buf, size_t n, const C *fmt) { if (fmt && buf && n) buf[0] = 0; return -1; }
 static CDECL int tt___stdio_common_vsprintf_s(uint64_t opt, char *buf, size_t n, const char *fmt, void *loc, void *args)
-{ std::string s; return run(s, fmt, args, opt, loc) ? secure(buf, n, s) : -1; }
+{ std::string s; return run(s, fmt, args, opt, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
 static CDECL int tt___stdio_common_vswprintf_s(uint64_t opt, WCHAR *buf, size_t n, const WCHAR *fmt, void *loc, void *args)
-{ std::basic_string<WCHAR> s; return run(s, fmt, args, opt, loc) ? secure(buf, n, s) : -1; }
+{ std::basic_string<WCHAR> s; return run(s, fmt, args, opt, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
+/* NULL buffer, size 0 and count 0: nothing to do, 0 (the UCRT checks it before the buffer) */
 static CDECL int tt___stdio_common_vsnprintf_s(uint64_t opt, char *buf, size_t n, size_t count, const char *fmt, void *loc, void *args)
-{ std::string s; return run(s, fmt, args, opt, loc) ? secure_count(buf, n, count, s) : -1; }
+{
+    if (fmt && !buf && !n && !count) return 0;
+    std::string s; return run(s, fmt, args, opt, loc) ? secure_count(buf, n, count, s) : failed_s(buf, n, fmt);
+}
 static CDECL int tt___stdio_common_vsnwprintf_s(uint64_t opt, WCHAR *buf, size_t n, size_t count, const WCHAR *fmt, void *loc, void *args)
-{ std::basic_string<WCHAR> s; return run(s, fmt, args, opt, loc) ? secure_count(buf, n, count, s) : -1; }
+{
+    if (fmt && !buf && !n && !count) return 0;
+    std::basic_string<WCHAR> s; return run(s, fmt, args, opt, loc) ? secure_count(buf, n, count, s) : failed_s(buf, n, fmt);
+}
 static CDECL int tt___stdio_common_vsprintf_p(uint64_t opt, char *buf, size_t n, const char *fmt, void *loc, void *args)
-{ std::string s; return run(s, fmt, args, opt | O_POSITIONAL, loc) ? secure(buf, n, s) : -1; }
+{ std::string s; return run(s, fmt, args, opt | O_POSITIONAL, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
 static CDECL int tt___stdio_common_vswprintf_p(uint64_t opt, WCHAR *buf, size_t n, const WCHAR *fmt, void *loc, void *args)
-{ std::basic_string<WCHAR> s; return run(s, fmt, args, opt | O_POSITIONAL, loc) ? secure(buf, n, s) : -1; }
+{ std::basic_string<WCHAR> s; return run(s, fmt, args, opt | O_POSITIONAL, loc) ? secure(buf, n, s) : failed_s(buf, n, fmt); }
 static CDECL int tt__set_printf_count_output(int v) { return __atomic_exchange_n(&count_output, v ? 1 : 0, __ATOMIC_RELAXED); }
 static CDECL int tt__get_printf_count_output(void) { return __atomic_load_n(&count_output, __ATOMIC_RELAXED); }
 
@@ -1023,4 +1036,6 @@ TT_EXPORTS("msvcrt", crt_printf,
  * as msvcrt.dll's export in the shared group would */
 static CDECL int ucrt__snprintf(char *b, size_t n, const char *f, ...)
 { VA_BEGIN(f); int r = tt___stdio_common_vsprintf(O_LEGACY_VSPRINTF_NULL, b, n, f, nullptr, args); VA_END(); return r; }
-TT_EXPORTS("ucrtbase", ucrt_printf, { "_snprintf", (void *)ucrt__snprintf })
+/* ucrtbase has no _snprintf_s/_snwprintf_s either (inlined over __stdio_common_vsn(w)printf_s; Windows 26100,
+ * oracle p13.crt.export.*): tombstones hide msvcrt's */
+TT_EXPORTS("ucrtbase", ucrt_printf, { "_snprintf", (void *)ucrt__snprintf }, { "_snprintf_s", nullptr }, { "_snwprintf_s", nullptr })

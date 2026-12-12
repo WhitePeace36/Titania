@@ -443,6 +443,14 @@ static void test_xmm_preservation(void)
     fn_GdipCreateMatrix2 pCreate = (fn_GdipCreateMatrix2)manual_find_export(&img, "GdipCreateMatrix2");
     fn_GdipGetMatrixElements pGet = (fn_GdipGetMatrixElements)manual_find_export(&img, "GdipGetMatrixElements");
     fn_GdipDeleteMatrix pDel = (fn_GdipDeleteMatrix)manual_find_export(&img, "GdipDeleteMatrix");
+    /* every GDI+ constructor needs GdiplusStartup first (else GdiplusNotInitialized, as on Windows) */
+    typedef int (WINAPI *fn_GdiplusStartup)(ULONG_PTR *tok, const void *in, void *out);
+    typedef void (WINAPI *fn_GdiplusShutdown)(ULONG_PTR tok);
+    fn_GdiplusStartup pStart = (fn_GdiplusStartup)manual_find_export(&img, "GdiplusStartup");
+    fn_GdiplusShutdown pStop = (fn_GdiplusShutdown)manual_find_export(&img, "GdiplusShutdown");
+    struct { UINT32 ver; void *cb; BOOL no_thread, no_codecs; } gsi = { 1, NULL, FALSE, FALSE };
+    ULONG_PTR gtok = 0;
+    CHECK(pStart != NULL && pStop != NULL && pStart(&gtok, &gsi, NULL) == 0);
     CHECK(pCreate != NULL && pGet != NULL && pDel != NULL);
     if (pCreate && pGet && pDel) {
         const float vals[6] = { 1.25f, -2.5f, 3.75f, -4.125f, 5.5f, -6.25f };
@@ -466,6 +474,7 @@ static void test_xmm_preservation(void)
             CHECK(pDel(mat) == 0);
         }
     }
+    if (pStop && gtok) pStop(gtok);
     manual_img_free(&img);
 }
 

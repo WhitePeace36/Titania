@@ -5113,7 +5113,9 @@ int main(int argc, char **argv)
         CHECK(OpenServiceW(scm, L"TitaniaNoSuchService", SERVICE_QUERY_STATUS) == NULL && GetLastError() == ERROR_SERVICE_DOES_NOT_EXIST);
         SC_HANDLE svc = OpenServiceW(scm, L"SecLogon", SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG);
         CHECK(svc != NULL);
-        SERVICE_STATUS ss; CHECK(QueryServiceStatus(svc, &ss) && ss.dwCurrentState == SERVICE_RUNNING && ss.dwServiceType == SERVICE_WIN32_SHARE_PROCESS);
+        /* running in its own svchost (the split since Windows 10 1703): OWN | SHARE (Windows 26100, oracle p13.scm.evlog_status) */
+        SERVICE_STATUS ss; CHECK(QueryServiceStatus(svc, &ss) && ss.dwCurrentState == SERVICE_RUNNING &&
+                                 ss.dwServiceType == (SERVICE_WIN32_OWN_PROCESS | SERVICE_WIN32_SHARE_PROCESS));
         SERVICE_STATUS_PROCESS sp; DWORD spn = 0;
         CHECK(QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, (BYTE *)&sp, sizeof sp, &spn) && sp.dwProcessId != 0);
         DWORD cneed = 0;

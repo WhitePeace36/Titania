@@ -306,6 +306,13 @@ typedef struct {
     HRESULT (WINAPI *get_accHelpTopic)(void *, BSTR *, VARIANT, LONG *);
     HRESULT (WINAPI *get_accKeyboardShortcut)(void *, VARIANT, BSTR *);
     HRESULT (WINAPI *get_accFocus)(void *, VARIANT *);
+    HRESULT (WINAPI *get_accSelection)(void *, VARIANT *);
+    HRESULT (WINAPI *get_accDefaultAction)(void *, VARIANT, BSTR *);
+    HRESULT (WINAPI *accSelect)(void *, LONG, VARIANT);
+    HRESULT (WINAPI *accLocation)(void *, LONG *, LONG *, LONG *, LONG *, VARIANT);
+    HRESULT (WINAPI *accNavigate)(void *, LONG, VARIANT, VARIANT *);
+    HRESULT (WINAPI *accHitTest)(void *, LONG, LONG, VARIANT *);
+    HRESULT (WINAPI *accDoDefaultAction)(void *, VARIANT);
 } IAcc_Vtbl;
 
 typedef struct {
@@ -392,8 +399,15 @@ static void test_oleacc(void)
             hr = av->get_accKeyboardShortcut(acc_st, self_id, &bkey);
             CHECK(hr == S_OK && bkey && wcscmp(bkey, L"Alt+t") == 0, "static shortcut mismatch");
             if (bkey) SysFreeString(bkey);
+            /* a static has no default action: S_FALSE, as Windows (oracle p14.ctrl.acc.default_action) */
+            hr = av->accDoDefaultAction(acc_st, self_id);
+            CHECK(hr == S_FALSE, "static accDoDefaultAction hr=%#lx", (unsigned long)hr);
             av->Release(acc_st);
         }
+        /* an id that names no standard object: E_FAIL, nothing out (oracle p14.ctrl.acc.std_bad_objid) */
+        void *acc_bad = (void *)1;
+        hr = pCsao(st, 0x1414, &IID_IAccessible_642, &acc_bad);
+        CHECK(hr == E_FAIL && acc_bad == NULL, "CreateStdAccessibleObject(bad id) hr=%#lx", (unsigned long)hr);
 
         hr = pCsao(parent, (LONG)0xFFFFFFFC, &IID_IAccessible_642, &acc_p);
         CHECK(hr == S_OK && acc_p != NULL, "CreateStdAccessibleObject(parent) hr=%#lx", (unsigned long)hr);

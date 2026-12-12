@@ -272,12 +272,8 @@ static WINAPI NTSTATUS tt_LdrGetDllPath(const WCHAR *module, ULONG flags, WCHAR 
         if (eff & kDllDir) append_search_dir(result, mod_dir);
         if (eff & kAppDir) append_search_dir(result, app_dir);
         if (eff & kUserDir) {
+            /* AddDllDirectory's (newest first), then SetDllDirectory's: search_dll's order */
             std::vector<std::u16string> seen_user;
-            if (dll_n) {
-                std::u16string dd((const char16_t *)dlldir, dll_n);
-                append_search_dir(result, dd);
-                seen_user.push_back(dd);
-            }
             for (const std::string &u : tt_dll_dirs_copy()) {
                 char *wp = tt_unix_to_win(u.c_str());
                 if (wp) {
@@ -291,6 +287,12 @@ static WINAPI NTSTATUS tt_LdrGetDllPath(const WCHAR *module, ULONG flags, WCHAR 
                     }
                     free(wp);
                 }
+            }
+            if (dll_n) {
+                std::u16string dd((const char16_t *)dlldir, dll_n);
+                bool dup = false;
+                for (const auto &s : seen_user) if (same_wdir(s, dd)) { dup = true; break; }
+                if (!dup) append_search_dir(result, dd);
             }
         }
         if ((eff & kSysDir) && sys_n) append_search_dir(result, std::u16string((const char16_t *)sys, sys_n));

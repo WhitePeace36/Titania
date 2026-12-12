@@ -61,8 +61,9 @@ bool read_version_resource(const char *path, std::vector<uint8_t> &out, bool *ha
     int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return false;
     struct stat st;
-    if (fstat(fd, &st) || !S_ISREG(st.st_mode)) { close(fd); return false; }
-    if (have_file) *have_file = true;
+    if (fstat(fd, &st)) { close(fd); return false; }
+    if (have_file) *have_file = true;   /* a directory too: it exists, without resources (ERROR_RESOURCE_DATA_NOT_FOUND) */
+    if (!S_ISREG(st.st_mode)) { close(fd); return false; }
     if (st.st_size < 64) { close(fd); return false; }
     uint64_t fsize = (uint64_t)st.st_size;
 
@@ -258,6 +259,9 @@ std::string description(const std::string &lfile)
 /* InternalName and OriginalFilename: the file's own name, lower case. Windows 10's default GetFileVersionInfo returns the
  * .mui's table for many system32 files (OriginalFilename "KERNEL32.DLL.MUI", InternalName "kernel32", casing per file);
  * not taken over without a verified 19045 dump to build a per-file table from (review 170 L2). */
+/* the file's own name as its neutral version block has it: verified per file (Windows 26100 kernel32.dll: "kernel32",
+ * oracle p13.res.ver.query_original_filename), otherwise the file name in lower case */
+static std::string own_name(const std::string &lfile) { return lfile == "kernel32.dll" ? "kernel32" : lfile; }
 std::vector<uint8_t> synth(const std::string &file)
 {
     const uint32_t ms = (TT_WIN_MAJOR << 16) | TT_WIN_MINOR, ls = ((uint32_t)TT_WIN_BUILD << 16) | TT_WIN_UBR;
@@ -272,8 +276,8 @@ std::vector<uint8_t> synth(const std::string &file)
     node table; table.key = u"040904B0"; table.text = true;
     const std::string ver = "10.0." TT_WIN_BUILD_STR "." TT_FP_STR(TT_WIN_UBR);
     table.children = { str(u"CompanyName", "Microsoft Corporation"), str(u"FileDescription", description(lfile)),
-                       str(u"FileVersion", ver + " (WinBuild.160101.0800)"), str(u"InternalName", lfile),
-                       str(u"LegalCopyright", "\u00A9 Microsoft Corporation. All rights reserved."), str(u"OriginalFilename", lfile),
+                       str(u"FileVersion", ver + " (WinBuild.160101.0800)"), str(u"InternalName", own_name(lfile)),
+                       str(u"LegalCopyright", "\u00A9 Microsoft Corporation. All rights reserved."), str(u"OriginalFilename", own_name(lfile)),
                        str(u"ProductName", "Microsoft\u00AE Windows\u00AE Operating System"), str(u"ProductVersion", ver) };
     sfi.children = { table };
     node vfi; vfi.key = u"VarFileInfo"; vfi.text = true;
@@ -466,6 +470,8 @@ static WINAPI BOOL tt_GetFileVersionInfoW(LPCWSTR file, DWORD handle, DWORD n, v
     uint16_t total = 0;
     if (n >= 2) memcpy(&total, data, 2);
     if (total > copied) { total = (uint16_t)copied; memcpy(data, &total, 2); }
+    /* Windows 26100 (oracle p13.res.ver.info_len64): a buffer smaller than the block fails */
+    if (n < raw) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (n < raw * 2 + 4) return TRUE;
     memcpy((uint8_t *)data + raw, "FE2X", 4);
     return TRUE;
@@ -517,6 +523,7 @@ static WINAPI BOOL tt_VerQueryValueW(const void *block, LPCWSTR sub, void **out,
         tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */);
         return FALSE;
     }
+    tt_set_last_error(0);   /* Windows 26100 clears LastError on success (oracle p13.res.ver.query_*) */
     *out = (void *)v;
     if (len) *len = n;   /* characters for strings, bytes for binary values */
     return TRUE;
@@ -548,6 +555,7 @@ static WINAPI BOOL tt_VerQueryValueA(const void *block, LPCSTR sub, void **out, 
         tt_set_last_error(1813 /* ERROR_RESOURCE_TYPE_NOT_FOUND */);
         return FALSE;
     }
+    tt_set_last_error(0);   /* Windows 26100 clears LastError on success (oracle p13.res.ver.query_*) */
     if (!text) { *out = (void *)v; if (len) *len = n; return TRUE; }
     if (!n) {
         static const char empty_str[1] = "";

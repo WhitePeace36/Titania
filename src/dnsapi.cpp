@@ -409,6 +409,12 @@ DWORD query(const char *name, WORD type, DWORD opts, int cs, DNS_RECORD_ **out)
     }
     std::string nm(name);
     if (nm.size() > 1 && nm.back() == '.') nm.pop_back();
+    /* an empty label ("a..b") or one over 63 bytes is no DNS name */
+    for (size_t a = 0; nm != "." && a <= nm.size(); ) {
+        size_t e = nm.find('.', a); if (e == std::string::npos) e = nm.size();
+        if (e == a || e - a > 63) return DNS_ERROR_INVALID_NAME_;
+        a = e + 1;
+    }
     /* answered by the resolver itself: address literals, localhost (Windows: 127.0.0.1 and ::1) */
     in_addr a4; in6_addr a6;
     bool lit4 = inet_pton(AF_INET, nm.c_str(), &a4) == 1, lit6 = !lit4 && inet_pton(AF_INET6, nm.c_str(), &a6) == 1;
@@ -428,7 +434,7 @@ DWORD query(const char *name, WORD type, DWORD opts, int cs, DNS_RECORD_ **out)
         }
         if (local || type == T_A_ || type == T_AAAA_) return DNS_INFO_NO_RECORDS_;
     }
-    if (opts & DNS_QUERY_NO_WIRE_QUERY_) return DNS_ERROR_RCODE_NAME_ERROR_;   /* nothing cached */
+    if (opts & DNS_QUERY_NO_WIRE_QUERY_) return 9701 /* DNS_ERROR_RECORD_DOES_NOT_EXIST: nothing cached */;
     struct __res_state st;
     memset(&st, 0, sizeof st);
     if (res_ninit(&st)) return DNS_ERROR_RCODE_SERVER_FAILURE_;
@@ -480,28 +486,36 @@ DWORD parse_answer(const BYTE *msg, size_t len, int cs, DNS_RECORD_ **out)
     *out = head;
     return 0;
 }
+/* DnsQuery_*: no result pointer is a query whose records are dropped (Windows returns its status) */
+DWORD query_to(const char *name, WORD type, DWORD opts, int cs, DNS_RECORD_ **out)
+{
+    DNS_RECORD_ *r = nullptr;
+    DWORD e = query(name, type, opts, cs, &r);
+    if (out) *out = r;
+    else free_list(r);
+    return e;
+}
 } // namespace
 
 static WINAPI LONG tt_DnsQuery_UTF8(const char *name, WORD type, DWORD opts, void *extra, DNS_RECORD_ **out, void **reserved)
 {
     (void)extra; (void)reserved;
-    if (!name || !out) return ERROR_INVALID_PARAMETER;
-    return (LONG)query(name, type, opts, CS_UTF8, out);
+    if (!name) return ERROR_INVALID_PARAMETER;
+    return (LONG)query_to(name, type, opts, CS_UTF8, out);
 }
 static WINAPI LONG tt_DnsQuery_W(const WCHAR *name, WORD type, DWORD opts, void *extra, DNS_RECORD_ **out, void **reserved)
 {
     (void)extra; (void)reserved;
-    if (!name || !out) return ERROR_INVALID_PARAMETER;
-    return (LONG)query(tt::U8(name), type, opts, CS_UNICODE, out);
+    if (!name) return ERROR_INVALID_PARAMETER;
+    return (LONG)query_to(tt::U8(name), type, opts, CS_UNICODE, out);
 }
 /* the ANSI form: the name and the strings of the records in the ANSI code page (bug: UTF-8; host
  * names are mostly ASCII, but an IDN name or a TXT record in UTF-8 reached the caller as such) */
 static WINAPI LONG tt_DnsQuery_A(const char *name, WORD type, DWORD opts, void *extra, DNS_RECORD_ **out, void **reserved)
 {
     (void)extra; (void)reserved;
-    if (!name || !out) return ERROR_INVALID_PARAMETER;
-    DWORD e = query(tt::AU(name), type, opts, CS_ANSI, out);
-    return (LONG)e;
+    if (!name) return ERROR_INVALID_PARAMETER;
+    return (LONG)query_to(tt::AU(name), type, opts, CS_ANSI, out);
 }
 /* Forward declarations for tracked info frees & registration policy queries */
 struct DNS_SERVER_INFORMATION_ {
@@ -961,7 +975,8 @@ DWORD extract(const BYTE *msg, size_t len, int cs, DNS_RECORD_ **out)
     *out = head;
     return 0;
 }
-/* one question (class IN) after a header: recursion desired as asked, counts in host order like extract's */
+/* one question (class IN) after a header: recursion desired as asked, the count in network order. Windows wants
+ * room for a whole UDP message (1472 bytes) and says so in *size, without a last error (oracle p14.net.dns.*) */
 BOOL write_question(BYTE *buf, DWORD *size, const std::string &name, WORD type, WORD xid, BOOL recurse)
 {
     if (!size || !tt_mem_writable(size, sizeof *size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -980,10 +995,11 @@ BOOL write_question(BYTE *buf, DWORD *size, const std::string &name, WORD type, 
     BYTE tc[4] = { (BYTE)(type >> 8), (BYTE)type, 0, 1 /* IN */ };
     body.insert(body.end(), tc, tc + 4);
     DWORD need = (DWORD)(sizeof(DNS_HEADER_) + body.size());
-    if (!buf || *size < need) { *size = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    constexpr DWORD udp_max = 1472;   /* the largest DNS message in one Ethernet UDP packet */
+    if (!buf || *size < udp_max) { *size = udp_max; return FALSE; }
     if (!tt_mem_writable(buf, need)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DNS_HEADER_ h = {};
-    h.Xid = xid; h.Flags1 = recurse ? 1 : 0; h.QuestionCount = 1;
+    h.Xid = xid; h.Flags1 = recurse ? 1 : 0; h.QuestionCount = htons(1);
     memcpy(buf, &h, sizeof h);
     memcpy(buf + sizeof h, body.data(), body.size());
     *size = need;

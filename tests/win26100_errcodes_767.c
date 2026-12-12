@@ -895,6 +895,15 @@ static void test_group5_system_services_api(void)
             SetLastError(0);
             CHECK(!pGUPD(NULL, b, &sz) && GetLastError() == ERROR_INVALID_HANDLE,
                   "GetUserProfileDirectoryW(NULL token) err=%lu", (unsigned long)GetLastError());
+            /* a handle that is no token: ERROR_INVALID_HANDLE (oracle p14.sys.userenv.user_dir_bogus_token) */
+            sz = 64;
+            SetLastError(0);
+            CHECK(!pGUPD((HANDLE)(ULONG_PTR)0xdeadbeef, b, &sz) && GetLastError() == ERROR_INVALID_HANDLE,
+                  "GetUserProfileDirectoryW(bogus token) err=%lu", (unsigned long)GetLastError());
+            HANDLE tok = NULL;
+            sz = 64;
+            CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok) && pGUPD(tok, b, &sz), "GetUserProfileDirectoryW(own token)");
+            if (tok) CloseHandle(tok);
         }
         if (pGPDA) {
             DWORD sz = 64;
@@ -911,6 +920,10 @@ static void test_group5_system_services_api(void)
             void *env = NULL;
             CHECK(pCEB(&env, NULL, FALSE) && env != NULL, "CreateEnvironmentBlock(bInherit=FALSE)");
             if (env) CHECK(pDEB(env), "DestroyEnvironmentBlock(valid)");
+            env = (void *)1;
+            SetLastError(0);
+            CHECK(!pCEB(&env, (HANDLE)(ULONG_PTR)0xdeadbeef, FALSE) && GetLastError() == ERROR_INVALID_HANDLE && !env,
+                  "CreateEnvironmentBlock(bogus token) err=%lu", (unsigned long)GetLastError());
         }
         FreeLibrary(uenv);
     }

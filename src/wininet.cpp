@@ -1825,9 +1825,13 @@ template <class C> DWORD tt_crack_url(const C *url, DWORD n, DWORD flags, tt_url
     tt_url_parts p;
     if (!tt_url_split(url, n, p)) return winhttp ? 12006 : ERROR_INTERNET_UNRECOGNIZED_SCHEME;
     std::string scheme; for (size_t i = p.scheme[0]; i < p.scheme[1]; i++) scheme += (char)tolower((int)(unsigned)url[i]);
-    uc->nScheme = scheme_id(scheme, winhttp);
-    if (winhttp && !uc->nScheme) return 12006;   /* ERROR_WINHTTP_UNRECOGNIZED_SCHEME */
-    if (winhttp && (!p.authority || p.host[1] == p.host[0])) return 12005; /* ERROR_WINHTTP_INVALID_URL */
+    int sid = scheme_id(scheme, winhttp);
+    if (winhttp && !sid) return 12006;   /* ERROR_WINHTTP_UNRECOGNIZED_SCHEME */
+    /* a scheme that names a server, without one ("http://", "http:///x"): a failure that writes nothing */
+    bool needs_host = scheme == "http" || scheme == "https" || scheme == "ftp" || scheme == "gopher";
+    if ((winhttp || needs_host) && (!p.authority || p.host[1] == p.host[0]))
+        return winhttp ? 12005 /* ERROR_WINHTTP_INVALID_URL */ : ERROR_INTERNET_UNRECOGNIZED_SCHEME;
+    uc->nScheme = sid;
     unsigned port_val = 0;
     bool has_port = p.port[1] > p.port[0];
     if (has_port) {
@@ -1875,6 +1879,7 @@ template <class C> DWORD tt_crack_url(const C *url, DWORD n, DWORD flags, tt_url
     put(uc->lpszUrlPath, uc->dwUrlPathLength, merge ? path_extra : p.path, true);
     put(uc->lpszExtraInfo, uc->dwExtraInfoLength, p.extra, true);
     if (has_port) uc->nPort = (WORD)port_val;
+    else if (winhttp) uc->nPort = scheme == "https" ? 443 : scheme == "http" ? 80 : 0;   /* WinHTTP: no FTP/gopher default */
     else uc->nPort = scheme == "https" ? 443 : scheme == "http" ? 80 : scheme == "ftp" ? 21 : scheme == "gopher" ? 70 : 0;
     if (shortbuf) return ERROR_INSUFFICIENT_BUFFER;
     return 0;
@@ -2045,10 +2050,39 @@ static WINAPI BOOL tt_InternetTimeFromSystemTimeW(const tt_systemtime *st, DWORD
 static WINAPI BOOL tt_InternetTimeToSystemTimeA(const char *s, tt_systemtime *st, DWORD r) { (void)r; if (!s || !st || !tt_http_parse_date(s, st)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return TRUE; }
 static WINAPI BOOL tt_InternetTimeToSystemTime(const char *s, tt_systemtime *st, DWORD r) { return tt_InternetTimeToSystemTimeA(s, st, r); }
 static WINAPI BOOL tt_InternetTimeToSystemTimeW(const WCHAR *s, tt_systemtime *st, DWORD r) { (void)r; return tt_InternetTimeToSystemTimeA(u8(s).c_str(), st, 0); }
+/* the path of an absolute URL without its "." and ".." segments (RFC 3986), as Windows' InternetCanonicalizeUrl
+ * unless ICU_NO_META: "http://h/a/../b" is "http://h/b" */
+static std::string drop_dot_segments(const std::string &u)
+{
+    size_t p = u.find("://");
+    size_t ps = p == std::string::npos ? p : u.find('/', p + 3);
+    if (ps == std::string::npos) return u;
+    size_t pe = u.find_first_of("?#", ps);
+    if (pe == std::string::npos) pe = u.size();
+    std::vector<std::string> segs;
+    for (size_t a = ps + 1;;) {
+        size_t e = u.find('/', a);
+        bool last = e == std::string::npos || e >= pe;
+        if (last) e = pe;
+        std::string seg = u.substr(a, e - a);
+        if (seg == "..") { if (!segs.empty()) segs.pop_back(); }
+        else if (seg != ".") segs.push_back(seg);
+        if (last) { if (seg == ".." || seg == ".") segs.push_back(""); break; }   /* "/a/.." is "/" */
+        a = e + 1;
+    }
+    std::string path;
+    for (const std::string &seg : segs) path += "/" + seg;
+    return u.substr(0, ps) + (path.empty() ? "/" : path) + u.substr(pe);
+}
+static std::string canonical_url(const std::string &in, DWORD f)
+{
+    std::string s = (f & 0x08000000u /* ICU_NO_META */) ? in : drop_dot_segments(in);
+    return (f & 0x20000000u /* ICU_NO_ENCODE */) ? s : tt_http_escape_path(s);
+}
 static WINAPI BOOL tt_InternetCanonicalizeUrlA(const char *in, char *out, DWORD *len, DWORD f)
 {
     if (!in || !len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::string s = (f & 0x20000000u /* ICU_NO_ENCODE */) ? std::string(in) : tt_http_escape_path(in);
+    std::string s = canonical_url(in, f);
     if (!out || *len < s.size() + 1) { *len = (DWORD)s.size() + 1; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     memcpy(out, s.c_str(), s.size() + 1); *len = (DWORD)s.size();
     tt_set_last_error(0);
@@ -2057,7 +2091,7 @@ static WINAPI BOOL tt_InternetCanonicalizeUrlA(const char *in, char *out, DWORD 
 static WINAPI BOOL tt_InternetCanonicalizeUrlW(const WCHAR *in, WCHAR *out, DWORD *len, DWORD f)
 {
     if (!in || !len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::string s = (f & 0x20000000u /* ICU_NO_ENCODE */) ? u8(in) : tt_http_escape_path(u8(in));
+    std::string s = canonical_url(u8(in), f);
     tt::U16 w(s.c_str());
     size_t wl = w.c_str() ? tt_wcslen(w.c_str()) : 0;
     if (!out || *len < wl + 1) { *len = (DWORD)(wl + 1); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }

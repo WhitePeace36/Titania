@@ -245,8 +245,8 @@ static void test_dnsapi(void)
         void *res = NULL;
         CHECK(pQryW(NULL, 1, 0, NULL, &res, NULL) == ERROR_INVALID_PARAMETER,
               "DnsQuery_W(NULL name)");
-        CHECK(pQryW(L"localhost", 1, 0, NULL, NULL, NULL) == ERROR_INVALID_PARAMETER,
-              "DnsQuery_W(NULL out)");
+        /* no result pointer: the query runs, its records are dropped (Windows 26100, oracle p14.net.dns.null_out) */
+        CHECK(pQryW(L"localhost", 1, 0, NULL, NULL, NULL) == 0, "DnsQuery_W(NULL out)");
     }
     if (pQCfg) {
         DWORD sz = 0;

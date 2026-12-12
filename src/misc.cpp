@@ -1438,6 +1438,7 @@ static WINAPI LONG tt_DwmGetWindowAttribute(HWND h, DWORD a, void *v, DWORD n)
     }
     if (n < 4) return E_INVALIDARG;
     memset(v, 0, n);
+    if (a == 14 /* DWMWA_CLOAKED */ && w && w->dwm_cloaked) { DWORD app = 1; memcpy(v, &app, 4); }   /* DWM_CLOAKED_APP */
     return S_OK;
 }
 /* Audit 5.5 (was S_OK for anything): an invalid window is E_HANDLE; an attribute that cannot be set (the get-only
@@ -1448,8 +1449,11 @@ static WINAPI LONG tt_DwmGetWindowAttribute(HWND h, DWORD a, void *v, DWORD n)
  * server-side frame) */
 static WINAPI LONG tt_DwmSetWindowAttribute(HWND h, DWORD a, const void *v, DWORD n)
 {
-    if (!tt_window_get(h) && !dwm_is_desktop(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (LONG)0x80070006; }   /* E_HANDLE */
+    tt_window *w = tt_window_get(h);
+    if (!w && !dwm_is_desktop(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (LONG)0x80070006; }   /* E_HANDLE */
     if (!a || (a > 39 && a != 1029) || a == 1 || a == 5 || a == 9 || a == 14 || a == 37 || !v || n != 4) return E_INVALIDARG;
+    /* shortcut: the cloak is reported (DWMWA_CLOAKED) but the surface stays drawn; hide it when an app relies on that */
+    if (a == 13 /* DWMWA_CLOAK */ && w) { BOOL on; memcpy(&on, v, 4); w->dwm_cloaked = on != 0; }
     return S_OK;
 }
 /* An invalid window or NULL margins is E_INVALIDARG (setting ERROR_INVALID_WINDOW_HANDLE on invalid HWND);

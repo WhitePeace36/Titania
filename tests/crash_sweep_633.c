@@ -606,7 +606,29 @@ static HRESULT WINAPI ms_item(IActiveScriptSite *s, LPCOLESTR n, DWORD m, IUnkno
 static HRESULT WINAPI ms_doc(IActiveScriptSite *s, BSTR *p) { (void)s; *p = NULL; return E_NOTIMPL; }
 static HRESULT WINAPI ms_st(IActiveScriptSite *s, const VARIANT *v, const EXCEPINFO *e) { (void)s; (void)v; (void)e; return S_OK; }
 static HRESULT WINAPI ms_sc(IActiveScriptSite *s, SCRIPTSTATE st) { (void)s; (void)st; return S_OK; }
-static HRESULT WINAPI ms_err(IActiveScriptSite *s, IActiveScriptError *e) { (void)s; (void)e; return S_OK; }
+static int g_site_errs;
+static SCODE g_site_scode;
+static HRESULT WINAPI ms_err(IActiveScriptSite *s, IActiveScriptError *e)
+{
+    EXCEPINFO ei;
+    (void)s;
+    memset(&ei, 0, sizeof ei);
+    g_site_errs++;
+    if (e && SUCCEEDED(IActiveScriptError_GetExceptionInfo(e, &ei))) {
+        g_site_scode = ei.scode;
+        SysFreeString(ei.bstrSource); SysFreeString(ei.bstrDescription); SysFreeString(ei.bstrHelpFile);
+    }
+    return S_OK;
+}
+/* ParseScriptText of code that fails: SCRIPT_E_REPORTED after one OnScriptError with that scode (Windows 26100) */
+static void check_reported(IActiveScriptParse *parse, const WCHAR *code, SCODE want, const char *what)
+{
+    g_site_errs = 0; g_site_scode = 0;
+    HRESULT hr = parse->lpVtbl->ParseScriptText(parse, code, NULL, NULL, NULL, 0, 0, 0, NULL, NULL);
+    if (hr != 0x80020101 || g_site_errs != 1 || g_site_scode != want)
+        fprintf(stderr, "  %s: hr=%#lx errs=%d scode=%#lx\n", what, (unsigned long)hr, g_site_errs, (unsigned long)g_site_scode);
+    CHECK(hr == 0x80020101 && g_site_errs == 1 && g_site_scode == want, what);
+}
 static HRESULT WINAPI ms_ent(IActiveScriptSite *s) { (void)s; return S_OK; }
 static HRESULT WINAPI ms_lv(IActiveScriptSite *s) { (void)s; return S_OK; }
 
@@ -689,6 +711,12 @@ static void test_jscript_fixes(void)
         hr = parse->lpVtbl->ParseScriptText(parse, evsrc, NULL, NULL, NULL, 0, 0, 0, NULL, NULL);
         SysFreeString(evsrc);
         CHECK(hr == S_OK && g_calleval_ok == 1, "JScript callEval(eval) passes IDispatchEx and evaluates in frame");
+        check_reported(parse, L"(", 0x800A03EA, "JScript syntax error");
+        check_reported(parse, L"var s = 'open;", 0x800A03F7, "JScript unterminated string");
+        check_reported(parse, L"throw 5", 0x800A139E, "JScript uncaught throw");
+        g_site_errs = 0;
+        CHECK(parse->lpVtbl->ParseScriptText(parse, L"var re = /[(]/; var t = '({['; // )", NULL, NULL, NULL, 0, 0, 0, NULL, NULL) == S_OK && !g_site_errs,
+              "JScript brackets in a regex, a string and a comment");
 
         parse->lpVtbl->Release(parse);
     }
@@ -726,6 +754,9 @@ static void test_vbscript_fixes(void)
         hr = parse->lpVtbl->ParseScriptText(parse, cls, NULL, NULL, NULL, 0, 0, 0, NULL, NULL);
         SysFreeString(cls);
         CHECK(hr == S_OK, "VBScript ParseScriptText(Class C)");
+        check_reported(parse, L"x = 1 / 0", 0x800A000B, "VBScript division by zero");
+        check_reported(parse, L"x = 5 Mod 0", 0x800A000B, "VBScript Mod 0");
+        check_reported(parse, L"If Then", 0x800A03EA, "VBScript If without a condition");
 
         VARIANT inst;
         VariantInit(&inst);
@@ -774,6 +805,10 @@ static void test_vbscript_fixes(void)
         SysFreeString(v2);
         CHECK(hr == S_OK && g_vbvar_put_ok == 2, "VBScript Option Explicit vbvar() = 3 -> DISPATCH_PROPERTYPUT");
 
+        /* a closed engine: DISP_E_EXCEPTION (Windows 26100, oracle p14.xml.vbs.parse_after_close) */
+        CHECK(IActiveScript_Close(as) == S_OK, "VBScript Close");
+        hr = parse->lpVtbl->ParseScriptText(parse, L"1", NULL, NULL, NULL, 0, 0, 0, NULL, NULL);
+        CHECK(hr == DISP_E_EXCEPTION, "VBScript ParseScriptText after Close: DISP_E_EXCEPTION");
         parse->lpVtbl->Release(parse);
     }
     IActiveScript_Close(as);

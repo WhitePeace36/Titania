@@ -123,6 +123,7 @@ bool is_per_dll_export(const char *n);
 bool i386_only_export(const char *lname, const char *n);
 const char *import_dll_name(tt_module *m, const char *dll);
 bool in_system_dir(const char *unix_path);
+char *dll_unix_path(const char *name);   /* a by-path DLL name as a Unix path, ".dll" added as Windows does */
 bool is_builtin_only(const char *lname);
 bool ntdll_has_zw_alias(const char *nt_name);
 const char *ordinal_name(const char *lname, const char *func);

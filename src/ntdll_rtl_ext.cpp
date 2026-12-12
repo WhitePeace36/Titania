@@ -32,6 +32,7 @@
 
 extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
 
+BOOL tt_processor_feature(DWORD f);   /* kernel32_sysinfo.cpp */
 namespace {
 
 constexpr NTSTATUS ST_BUFFER_ALL_ZEROS        = (NTSTATUS)0x00000117;
@@ -363,8 +364,8 @@ static const XSTATE_CONFIGURATION_ *default_xstate_config(void)
 {
     static XSTATE_CONFIGURATION_ cfg = []() {
         XSTATE_CONFIGURATION_ c = {};
-        c.EnabledFeatures = 0x7ull; /* x87 (bit 0) + SSE (bit 1) + AVX (bit 2) */
-        c.EnabledVolatileFeatures = 0x7ull;
+        c.EnabledFeatures = tt_processor_feature(39) ? 0x7ull : 0x3ull; /* x87 + SSE (+ AVX when XCR0 has YMM), as GetEnabledXStateFeatures */
+        c.EnabledVolatileFeatures = c.EnabledFeatures;
         c.Size = 512 + 64 + 256; /* FXSAVE + XSAVE_AREA_HEADER + YMM_Hi */
         c.Features[0] = { 0, 160 };
         c.Features[1] = { 160, 256 };

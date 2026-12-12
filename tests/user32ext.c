@@ -3237,7 +3237,8 @@ int main(void)
             CHECK(intact);
             free(small_buf);
         }
-        /* a buffer smaller than the block: truncated, and VerQueryValue stays inside it (the block's wLength said
+        /* a buffer smaller than the block: ERROR_INSUFFICIENT_BUFFER (Windows 26100) with the truncated part copied,
+         * and VerQueryValue stays inside it (the block's wLength said
          * more than was copied: the walk ran past the caller's buffer, here into a no-access page) */
         BYTE *pg = VirtualAlloc(NULL, 0x2000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         DWORD oldp;
@@ -3247,7 +3248,8 @@ int main(void)
             for (int i = 0; i < 4; i++) {
                 BYTE *tb = pg + 0x1000 - cut[i];
                 void *tv = (void *)1; UINT tl = 99;
-                CHECK(cut[i] < raw_len && GetFileVersionInfoW(self, 0, cut[i], tb) && *(WORD *)tb <= cut[i]);
+                SetLastError(0xdeadbeef);
+                CHECK(cut[i] < raw_len && !GetFileVersionInfoW(self, 0, cut[i], tb) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && *(WORD *)tb <= cut[i]);
                 CHECK(!VerQueryValueW(tb, L"\\StringFileInfo\\040904b0\\ProductName", &tv, &tl) && tv == (void *)1 && !tl);
                 if (VerQueryValueW(tb, L"\\", &tv, &tl)) CHECK((BYTE *)tv >= tb && (BYTE *)tv + tl <= pg + 0x1000);
             }
@@ -3299,7 +3301,9 @@ int main(void)
             CHECK(VerQueryValueW(vb, L"\\StringFileInfo\\040904B0\\ProductVersion", (void **)&v, &pl) && !wcscmp(v, want));
             CHECK(VerQueryValueW(vb, L"\\StringFileInfo\\040904B0\\FileVersion", (void **)&v, &pl) && !wcsncmp(v, want, wcslen(want)) &&
                   !wcsstr(v, L"Titania"));
-            CHECK(VerQueryValueW(vb, L"\\StringFileInfo\\040904B0\\OriginalFilename", (void **)&v, &pl) && !_wcsicmp(v, sys[i].file));
+            /* kernel32's says "kernel32" (Windows 26100, oracle p13.res.ver.query_original_filename) */
+            CHECK(VerQueryValueW(vb, L"\\StringFileInfo\\040904B0\\OriginalFilename", (void **)&v, &pl) &&
+                  !_wcsicmp(v, i ? sys[i].file : L"kernel32"));
             CHECK(VerQueryValueW(vb, L"\\StringFileInfo\\040904B0\\LegalCopyright", (void **)&v, &pl) && wcsstr(v, L"Microsoft Corporation"));
             const char *raw = vb;   /* no "Titania" in the block, in any key */
             int bad = 0;

@@ -110,6 +110,14 @@ static void test_timing_info(UINT hz)
     CHECK(DwmSetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &rc, sizeof rc) == E_INVALIDARG);   /* get-only */
     CHECK(DwmSetWindowAttribute(w, DWMWA_NCRENDERING_ENABLED, &on, sizeof on) == E_INVALIDARG);
     CHECK(DwmSetWindowAttribute(w, 14 /* DWMWA_CLOAKED */, &on, sizeof on) == E_INVALIDARG);
+    /* DWMWA_CLOAK by the app: DWMWA_CLOAKED reads DWM_CLOAKED_APP until uncloaked */
+    DWORD cl = 0xFF;
+    CHECK(DwmSetWindowAttribute(w, 13 /* DWMWA_CLOAK */, &on, sizeof on) == S_OK);
+    CHECK(DwmGetWindowAttribute(w, 14, &cl, sizeof cl) == S_OK && cl == 1);
+    on = FALSE;
+    CHECK(DwmSetWindowAttribute(w, 13, &on, sizeof on) == S_OK);
+    CHECK(DwmGetWindowAttribute(w, 14, &cl, sizeof cl) == S_OK && cl == 0);
+    on = TRUE;
     CHECK(DwmSetWindowAttribute(w, 0, &on, sizeof on) == E_INVALIDARG);
     CHECK(DwmSetWindowAttribute(w, 39, &on, sizeof on) == S_OK && DwmSetWindowAttribute(w, 1029, &on, sizeof on) == S_OK);
     CHECK(DwmSetWindowAttribute(w, 40, &on, sizeof on) == E_INVALIDARG && DwmSetWindowAttribute(w, 1028, &on, sizeof on) == E_INVALIDARG &&

@@ -48,6 +48,7 @@ extern int tt_console_kind(HANDLE h);
 extern int tt_console_kind_ref(HANDLE h, tt_object **out_obj);
 extern int tt_ktm_tx_state(HANDLE h);
 
+DWORD tt_ntstatus_to_dos_error(NTSTATUS s);   /* kernel32.cpp */
 namespace {
 
 typedef LONG HRESULT;
@@ -2977,9 +2978,8 @@ static WINAPI BOOL tt_Wow64GetThreadSelectorEntry(HANDLE thread, DWORD selector,
     struct { ULONG Selector; LDT_ENTRY_K32 Entry; } tdi = { selector, {} };
     static_assert(sizeof tdi == 12, "THREAD_DESCRIPTOR_INFORMATION");
     typedef LONG (WINAPI *get_t)(HANDLE, void *, ULONG, ULONG *);
-    typedef ULONG (WINAPI *conv_t)(LONG);
     LONG st = ((get_t)tt_builtin_lookup("ntdll", "RtlWow64GetThreadSelectorEntry"))(thread, &tdi, sizeof tdi, nullptr);
-    if (st) { tt_set_last_error(((conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError"))(st)); return FALSE; }
+    if (st) { tt_set_last_error(tt_ntstatus_to_dos_error(st)); return FALSE; }
     memcpy(entry, &tdi.Entry, sizeof tdi.Entry);
     return TRUE;
 }

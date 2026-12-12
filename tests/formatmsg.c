@@ -171,7 +171,7 @@ static void test_system(void)
     /* unknown messages and languages */
     SetLastError(0xdeadbeef); CHECK(fmt(SYS, NULL, 3044, 0, out, sizeof out) == 0 && GetLastError() == ERROR_MR_MID_NOT_FOUND);
     SetLastError(0xdeadbeef); CHECK(fmt(SYS, NULL, 0x12345678, 0, out, sizeof out) == 0 && GetLastError() == ERROR_MR_MID_NOT_FOUND);
-    SetLastError(0xdeadbeef); CHECK(fmt(SYS, NULL, ERROR_FILE_NOT_FOUND, MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN), out, sizeof out) == 0 && GetLastError() == ERROR_RESOURCE_LANG_NOT_FOUND);
+    SetLastError(0xdeadbeef); CHECK(fmt(SYS, NULL, ERROR_FILE_NOT_FOUND, MAKELANGID(LANG_GERMAN, SUBLANG_GERMAN), out, sizeof out) == 0 && GetLastError() == 15100 /* ERROR_MUI_FILE_NOT_LOADED, Windows 26100 */);
     SetLastError(0xdeadbeef); CHECK(fmt(SYS, NULL, ERROR_FILE_NOT_FOUND, 0, NULL, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
     /* kernel32 and ntdll as modules */
     HMODULE k32 = GetModuleHandleA("kernel32.dll"), nt = GetModuleHandleA("ntdll.dll");

@@ -177,6 +177,12 @@ static void sync_tests(void)
     HINTERNET plain = WinHttpOpenRequest(conn, L"GET", L"/x", NULL, NULL, NULL, 0);
     SetLastError(0xdeadbeef);
     CHECK(!WinHttpWebSocketCompleteUpgrade(plain, 0) && GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_STATE, "upgrade before send");
+    /* asked for the upgrade, but never sent: ERROR_INVALID_OPERATION (Windows 26100) */
+    HINTERNET unsent = WinHttpOpenRequest(conn, L"GET", L"/x", NULL, NULL, NULL, 0);
+    CHECK(unsent && WinHttpSetOption(unsent, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, NULL, 0), "upgrade option");
+    SetLastError(0xdeadbeef);
+    CHECK(!WinHttpWebSocketCompleteUpgrade(unsent, 0) && GetLastError() == ERROR_INVALID_OPERATION, "upgrade unsent");
+    if (unsent) WinHttpCloseHandle(unsent);
     SetLastError(0xdeadbeef);
     CHECK(!WinHttpSetOption(conn, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, NULL, 0) && GetLastError() == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE, "option on a connection");
     CHECK(WinHttpWebSocketSend(plain, WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE, "x", 1) == ERROR_WINHTTP_INCORRECT_HANDLE_TYPE, "send on a request");

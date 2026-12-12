@@ -146,12 +146,13 @@ static CDECL unsigned tt__control87(unsigned nw, unsigned mask) { return control
 /* _controlfp: as _control87 without the denormal-exception mask */
 static CDECL unsigned tt__controlfp(unsigned nw, unsigned mask) { return control87(nw, mask & ~EM_DENORMAL); }
 static CDECL void tt__set_controlfp(unsigned nw, unsigned mask) { control87(nw, mask & ~EM_DENORMAL); }
-/* _controlfp_s: invalid bits in the mask (and precision/infinity control on x64) are an invalid
- * parameter; *cur gets the word in any case */
+/* _controlfp_s: setting an invalid bit (and precision/infinity control on x64) is an invalid parameter; *cur
+ * gets the word in any case. Only bits both masked and set count: (0, 0x00F00000) is fine (Windows 26100,
+ * oracle p13.crt.controlfp.bad_mask) */
 static CDECL int tt__controlfp_s(unsigned *cur, unsigned nw, unsigned mask)
 {
     unsigned valid = MCW_EM | MCW_RC | MCW_DN | (TT_64 ? 0 : MCW_PC | MCW_IC);
-    if (mask & ~valid & ~EM_DENORMAL) {
+    if (nw & mask & ~valid & ~EM_DENORMAL) {
         if (cur) { unsigned v = tt__controlfp(0, 0); memcpy(cur, &v, sizeof v); }
         tt_crt_invalid_parameter();
         *((int *(CDECL *)(void))tt_builtin_lookup("msvcrt", "_errno"))() = 22;

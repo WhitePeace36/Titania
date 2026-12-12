@@ -1916,6 +1916,17 @@ HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access)
 }
 HANDLE tt_rthread_open(DWORD pid, DWORD tid) { return tt_rthread_open_access(pid, tid, 0); }
 void tt_rthread_set_ended(tt_object *t, DWORD code) { if (t->type == TT_OBJ_THREAD && !t->u.thread.t) rthread_signal(t, code); }
+/* the parts of an x86 CONTEXT (WOW64_CONTEXT, 0x2CC bytes) that flags name, by offset (caller buffers: unaligned) */
+static void x86_context_copy(uint8_t *d, const uint8_t *s, DWORD flags)
+{
+    static const struct { DWORD bit; uint16_t off, len; } parts[] = {
+        {0x01, 0xB4, 0x18} /* CONTROL: Ebp..SegSs */, {0x02, 0x9C, 0x18} /* INTEGER: Edi..Eax */,
+        {0x04, 0x8C, 0x10} /* SEGMENTS */, {0x08, 0x1C, 0x70} /* FLOATING_POINT */,
+        {0x10, 0x04, 0x18} /* DEBUG_REGISTERS */, {0x20, 0xCC, 0x200} /* EXTENDED_REGISTERS */,
+    };
+    if (!(flags & 0x00010000u)) return;   /* CONTEXT_i386 */
+    for (const auto &p : parts) if (flags & p.bit) memcpy(d + p.off, s + p.off, p.len);
+}
 BOOL tt_rthread_context_machine(tt_object *t, void *c, uint32_t size, uint32_t machine, bool set)
 {
     /* (a child's primary thread too, by its id: it runs; the process answers ERROR_NOT_SUPPORTED for the wrong kind) */
@@ -1924,11 +1935,13 @@ BOOL tt_rthread_context_machine(tt_object *t, void *c, uint32_t size, uint32_t m
     /* a child that has not started (CREATE_SUSPENDED) has no broker yet: its initial context, as tt_rthread_context
      * reads it (bug: ERROR_ACCESS_DENIED for Wow64GetThreadContext on a new 32-bit child) */
     tt_spawn_shared *sh = t->u.thread.byid ? nullptr : t->u.thread.proc->u.process.shared;
-    if (!set && machine == 0x14Cu && sh && sh->ctx_machine == machine && size <= sizeof sh->ctx && rthread_state_wait(t) == TT_MAIN_READY) {
-        DWORD want;
-        memcpy(&want, c, sizeof want);
-        memcpy(c, sh->ctx, size);
-        memcpy(c, &want, sizeof want);   /* ContextFlags (offset 0 of the x86 CONTEXT) as asked */
+    if (machine == 0x14Cu && sh && sh->ctx_machine == machine && size >= 0x2CC && rthread_state_wait(t) == TT_MAIN_READY) {
+        DWORD f;   /* ContextFlags (offset 0) stay as they are on both sides */
+        memcpy(&f, c, sizeof f);
+        if (!set) { x86_context_copy((uint8_t *)c, sh->ctx, f); return TRUE; }
+        x86_context_copy(sh->ctx, (const uint8_t *)c, f);   /* SetThreadContext for the start, as the native path */
+        __atomic_store_n(&sh->ctx_dirty, 1, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&sh->main_state, __ATOMIC_ACQUIRE) != TT_MAIN_READY) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
         return TRUE;
     }
     DWORD out, err = tt_hbroker_tthread(t->u.thread.proc->u.process.pid, tt_rthread_tid(t), set ? TT_MT_SETCTX : TT_MT_GETCTX, 0, c, size, machine, &out, NULL, NULL, NULL);

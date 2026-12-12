@@ -1458,8 +1458,15 @@ __attribute__((noinline, cold)) static void heap_no_memory(HANDLE h, DWORD flags
 static __attribute__((noinline, cold)) void lfh_auto_note(xheap *x, HANDLE h, size_t n)
 {
     unsigned c = (unsigned)((n + 15) >> 4);
-    if (__atomic_exchange_n(&x->lfh_class, c, __ATOMIC_RELAXED) != c) { __atomic_store_n(&x->lfh_run, 1u, __ATOMIC_RELAXED); return; }
-    if (__atomic_add_fetch(&x->lfh_run, 1u, __ATOMIC_RELAXED) < 0x12) return;
+    /* plain loads and stores, no locked ops on the shared line: a lost count between threads only delays the switch */
+    if (__atomic_load_n(&x->lfh_class, __ATOMIC_RELAXED) != c) {
+        __atomic_store_n(&x->lfh_class, c, __ATOMIC_RELAXED);
+        __atomic_store_n(&x->lfh_run, 1u, __ATOMIC_RELAXED);
+        return;
+    }
+    unsigned run = __atomic_load_n(&x->lfh_run, __ATOMIC_RELAXED) + 1;
+    __atomic_store_n(&x->lfh_run, run, __ATOMIC_RELAXED);
+    if (run < 0x12) return;
     __atomic_store_n(&x->lfh_on, true, __ATOMIC_RELAXED);
     heap_compat_set(h, 2u);
 }
@@ -2039,12 +2046,12 @@ static WINAPI NTSTATUS tt_RtlQueryHeapInformation(HANDLE h, ULONG cls, void *inf
     return (NTSTATUS)0xC0000003; /* STATUS_INVALID_INFO_CLASS */
 }
 /* HeapQueryInformation: RtlQueryHeapInformation and its status as the last error (bug: it said 2 for every handle) */
+DWORD tt_ntstatus_to_dos_error(NTSTATUS s);   /* kernel32.cpp */
 static WINAPI BOOL tt_HeapQueryInformation(HANDLE h, int cls, void *info, SIZE_T len, SIZE_T *ret)
 {
     NTSTATUS st = tt_RtlQueryHeapInformation(h, (ULONG)cls, info, len, ret);
     if (!st) return TRUE;
-    tt_set_last_error(st == (NTSTATUS)0xC0000008 ? ERROR_INVALID_HANDLE : st == (NTSTATUS)0xC0000023 ? ERROR_INSUFFICIENT_BUFFER
-                      : st == (NTSTATUS)0xC0000005 ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_PARAMETER);
+    tt_set_last_error(tt_ntstatus_to_dos_error(st));
     return FALSE;
 }
 

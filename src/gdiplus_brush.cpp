@@ -165,6 +165,7 @@ static GpStatus path_from_points(const GpPointF *pts, INT n, INT wrap, GpBrush *
 }
 static WINAPI GpStatus tt_GdipCreatePathGradient(const GpPointF *pts, INT n, INT wrap, GpBrush **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     if (!pts || n <= 0) return OutOfMemory;
     if (wrap < WrapModeTile || wrap > WrapModeClamp) return InvalidParameter;
@@ -172,6 +173,7 @@ static WINAPI GpStatus tt_GdipCreatePathGradient(const GpPointF *pts, INT n, INT
 }
 static WINAPI GpStatus tt_GdipCreatePathGradientI(const GpPoint *pts, INT n, INT wrap, GpBrush **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     if (!pts || n <= 0) return OutOfMemory;
     if (wrap < WrapModeTile || wrap > WrapModeClamp) return InvalidParameter;
@@ -181,6 +183,7 @@ static WINAPI GpStatus tt_GdipCreatePathGradientI(const GpPoint *pts, INT n, INT
 }
 static WINAPI GpStatus tt_GdipCreatePathGradientFromPath(const GpPath *p, GpBrush **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     if (!p) return OutOfMemory;
     return new_path_gradient(*p, 0xffffffff, WrapModeClamp, out);
@@ -313,6 +316,7 @@ static WINAPI GpStatus tt_GdipGetPenBrushFill(GpPen *p, GpBrush **out) { if (!ou
 /* ================================================================== matrices and coordinate spaces */
 static WINAPI GpStatus tt_GdipCreateMatrix3(const GpRectF *r, const GpPointF *pt, GpMatrix **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!r || !pt || !out) return InvalidParameter;
     if (r->Width == 0 || r->Height == 0) { *out = nullptr; return OutOfMemory; }   /* no map from an empty rect */
     GpMatrix *m = new (std::nothrow) GpMatrix();
@@ -326,6 +330,7 @@ static WINAPI GpStatus tt_GdipCreateMatrix3(const GpRectF *r, const GpPointF *pt
 }
 static WINAPI GpStatus tt_GdipCreateMatrix3I(const GpRect *r, const GpPoint *pt, GpMatrix **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!r || !pt || !out) return InvalidParameter;
     GpRectF rf{ (REAL)r->X, (REAL)r->Y, (REAL)r->Width, (REAL)r->Height };
     GpPointF p[3];

@@ -517,7 +517,6 @@ static void test_dns_query(void)
     if (!qw || !qa || !qu || !dfree || !lfree) return;
     PDNS_RECORD r = (PDNS_RECORD)1;
     CHECK(qw(NULL, DNS_TYPE_A, 0, NULL, &r, NULL) == ERROR_INVALID_PARAMETER);
-    CHECK(qw(L"localhost", DNS_TYPE_A, 0, NULL, NULL, NULL) == ERROR_INVALID_PARAMETER);
     /* localhost and literals: answered without a query */
     r = NULL;
     CHECK(qw(L"localhost", DNS_TYPE_A, 0, NULL, &r, NULL) == 0);
@@ -546,8 +545,12 @@ static void test_dns_query(void)
     CHECK(qa("", DNS_TYPE_A, 0, NULL, &r, NULL) == DNS_ERROR_INVALID_NAME && r == NULL);
     char longname[300]; memset(longname, 'a', sizeof longname - 1); longname[sizeof longname - 1] = 0;
     CHECK(qa(longname, DNS_TYPE_A, 0, NULL, &r, NULL) == DNS_ERROR_INVALID_NAME && r == NULL);
-    /* DNS_QUERY_NO_WIRE_QUERY: nothing in the cache */
-    CHECK(qa("titania-nocache.example", DNS_TYPE_A, DNS_QUERY_NO_WIRE_QUERY, NULL, &r, NULL) == DNS_ERROR_RCODE_NAME_ERROR && r == NULL);
+    CHECK(qa("a..b", DNS_TYPE_A, DNS_QUERY_NO_WIRE_QUERY, NULL, &r, NULL) == ERROR_INVALID_NAME && r == NULL);   /* an empty label */
+    /* no result pointer: the query's status, its records dropped (oracle p14.net.dns.null_out) */
+    CHECK(qw(L"localhost", DNS_TYPE_A, 0, NULL, NULL, NULL) == 0);
+    /* DNS_QUERY_NO_WIRE_QUERY: nothing in the cache is DNS_ERROR_RECORD_DOES_NOT_EXIST (Windows 26100, oracle
+     * p14.net.dns.nowire_missing) */
+    CHECK(qa("titania-nocache.example", DNS_TYPE_A, DNS_QUERY_NO_WIRE_QUERY, NULL, &r, NULL) == DNS_ERROR_RECORD_DOES_NOT_EXIST && r == NULL);
     /* wire queries go only to the loopback responder below (TITANIA_TEST_HOOKS points dnsapi at it): the
      * test never queries a real resolver (bug: it sent a query for a .invalid name to the host's) */
     char hooks[8];
@@ -763,7 +766,7 @@ static int listen_child(void)
 }
 /* another Titania process's listener opened just after the owner cache was filled has that owner at once (bug,
  * review 237 L3: owner 0 for up to a second, and a caller that checked once saw "port taken by someone else") */
-/* DNS messages: DnsWriteQuestionToBuffer, DnsExtractRecordsFromMessage (header counts in host order, as after
+/* DNS messages: DnsWriteQuestionToBuffer, DnsExtractRecordsFromMessage (its header counts in host order, as after
  * DNS_BYTE_FLIP_HEADER_COUNTS), DnsRecordCompare / DnsRecordSetCompare, context handles */
 static void test_dnsapi_msg(void)
 {
@@ -782,15 +785,17 @@ static void test_dnsapi_msg(void)
     if (!(wq && wq8 && ex && ex8 && cmp && scmp && acqW && acqA && rel && lfree)) return;
 
     /* the question: header, "\x07example\x03com\0", type, class IN */
-    BYTE buf[512]; DWORD size = 0;
+    /* the buffer must hold a whole UDP message (1472 bytes), told in size without a last error; the question
+     * count is in network order (Windows 26100, oracle p14.net.dns.write_question[_small]) */
+    BYTE buf[1472]; DWORD size = 0;
     SetLastError(0xdead);
-    CHECK(!wq(NULL, &size, L"example.com", DNS_TYPE_SRV, 0x1234, TRUE) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && size == 12 + 13 + 4);
-    size = 12;
-    CHECK(!wq((PDNS_MESSAGE_BUFFER)buf, &size, L"example.com", DNS_TYPE_SRV, 0x1234, TRUE) && size == 29);
+    CHECK(!wq(NULL, &size, L"example.com", DNS_TYPE_SRV, 0x1234, TRUE) && GetLastError() == 0xdead && size == 1472);
+    size = 128;
+    CHECK(!wq((PDNS_MESSAGE_BUFFER)buf, &size, L"example.com", DNS_TYPE_SRV, 0x1234, TRUE) && size == 1472);
     size = sizeof buf;
     CHECK(wq((PDNS_MESSAGE_BUFFER)buf, &size, L"example.com.", DNS_TYPE_SRV, 0x1234, TRUE) && size == 29);
     DNS_HEADER *h = (DNS_HEADER *)buf;
-    CHECK(h->Xid == 0x1234 && h->RecursionDesired == 1 && !h->IsResponse && h->QuestionCount == 1 && !h->AnswerCount);
+    CHECK(h->Xid == 0x1234 && h->RecursionDesired == 1 && !h->IsResponse && buf[4] == 0 && buf[5] == 1 && !h->AnswerCount);
     CHECK(!memcmp(buf + 12, "\x07" "example\x03" "com\0\0\x21\0\x01", 17));
     size = sizeof buf;
     CHECK(wq8((PDNS_MESSAGE_BUFFER)buf, &size, "a.b", DNS_TYPE_A, 7, FALSE) && size == 12 + 5 + 4 && !((DNS_HEADER *)buf)->RecursionDesired);
@@ -878,8 +883,10 @@ static void test_dnsapi_msg(void)
     r = (PDNS_RECORD)1;
     CHECK(ex((PDNS_MESSAGE_BUFFER)msg, sizeof msg - 3, &r) == DNS_ERROR_BAD_PACKET && !r);   /* the last record cut short */
     CHECK(ex((PDNS_MESSAGE_BUFFER)msg, 11, &r) == ERROR_INVALID_PARAMETER && ex((PDNS_MESSAGE_BUFFER)msg, sizeof msg, NULL) == ERROR_INVALID_PARAMETER);
-    BYTE q[64]; size = sizeof q;   /* a question alone: no records */
-    CHECK(wq8((PDNS_MESSAGE_BUFFER)q, &size, "x.y", DNS_TYPE_A, 1, TRUE) && ex((PDNS_MESSAGE_BUFFER)q, (WORD)size, &r) == 0 && !r);
+    BYTE q[1472]; size = sizeof q;   /* a question alone: no records (its count flipped to host order, as extract wants) */
+    CHECK(wq8((PDNS_MESSAGE_BUFFER)q, &size, "x.y", DNS_TYPE_A, 1, TRUE));
+    q[4] = 1; q[5] = 0;
+    CHECK(ex((PDNS_MESSAGE_BUFFER)q, (WORD)size, &r) == 0 && !r);
 
     /* context handles for dynamic updates */
     struct { const WCHAR *User; ULONG UserLength; const WCHAR *Domain; ULONG DomainLength; const WCHAR *Password; ULONG PasswordLength; ULONG Flags; } id = { L"user", 4, L"dom", 3, L"pw", 2, 2 /* SEC_WINNT_AUTH_IDENTITY_UNICODE */ };   /* SEC_WINNT_AUTH_IDENTITY_W */

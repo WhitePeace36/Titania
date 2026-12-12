@@ -70,11 +70,13 @@ const fmt_map fmts[] = {
     { PF_16bppRGB565, &GUID_WICPixelFormat16bppBGR565 }, { PF_16bppARGB1555, &GUID_WICPixelFormat16bppBGRA5551 },
     { PF_24bppRGB, &GUID_WICPixelFormat24bppBGR }, { PF_32bppRGB, &GUID_WICPixelFormat32bppBGR },
     { PF_32bppARGB, &GUID_WICPixelFormat32bppBGRA }, { PF_32bppPARGB, &GUID_WICPixelFormat32bppPBGRA },
+    /* GDI+'s 48/64bpp formats are linear with 1.0 at 8192: WIC's s2.13 fixed point (no premultiplied one) */
+    { PF_48bppRGB, &GUID_WICPixelFormat48bppBGRFixedPoint }, { PF_64bppARGB, &GUID_WICPixelFormat64bppBGRAFixedPoint },
 };
 bool known_format(PixelFormat f)
 {
     switch (f) {
-    case PF_48bppRGB: case PF_64bppARGB: case PF_64bppPARGB: case PF_32bppCMYK: return true;
+    case PF_64bppPARGB: case PF_32bppCMYK: return true;
     }
     return gp_wic_format(f) != nullptr;
 }
@@ -414,6 +416,7 @@ static WINAPI void tt_GdipFree(void *p) { free(p); }
 /* ================================================================== creating and loading */
 static WINAPI GpStatus tt_GdipCreateBitmapFromScan0(INT w, INT h, INT stride, PixelFormat fmt, BYTE *scan0, GpBitmap **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = nullptr;
     if (w <= 0 || h <= 0) return InvalidParameter;
@@ -437,6 +440,7 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromScan0(INT w, INT h, INT stride, Pi
 
 static WINAPI GpStatus tt_GdipLoadImageFromStream(IStream_ *s, GpImage **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!s || !out) return InvalidParameter;
     GpBitmap *b = nullptr;
     GpStatus st = load_stream(s, &b);
@@ -451,6 +455,7 @@ static WINAPI GpStatus tt_GdipLoadImageFromStream(IStream_ *s, GpImage **out)
 }
 static WINAPI GpStatus tt_GdipCreateBitmapFromStream(IStream_ *s, GpBitmap **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!s || !out) return InvalidParameter;
     GpBitmap *b = nullptr;
     GpStatus st = load_stream(s, &b);
@@ -463,6 +468,7 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromStream(IStream_ *s, GpBitmap **out
 }
 static WINAPI GpStatus tt_GdipLoadImageFromFile(const WCHAR *name, GpImage **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!name || !out) return InvalidParameter;
     GpBitmap *b = nullptr;
     GpStatus st = load_file(name, &b);
@@ -473,6 +479,7 @@ static WINAPI GpStatus tt_GdipLoadImageFromFile(const WCHAR *name, GpImage **out
 }
 static WINAPI GpStatus tt_GdipCreateBitmapFromFile(const WCHAR *name, GpBitmap **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!name || !out) return InvalidParameter;
     GpBitmap *b = nullptr;
     GpStatus st = load_file(name, &b);
@@ -738,6 +745,7 @@ bool bitmap_bgra(GpBitmap *b, ARGB bg, BYTE *d)
 }
 static WINAPI GpStatus tt_GdipCreateHBITMAPFromBitmap(GpBitmap *b, HANDLE *out, ARGB bg)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = nullptr;
     if (!b) return InvalidParameter;
@@ -750,6 +758,7 @@ static WINAPI GpStatus tt_GdipCreateHBITMAPFromBitmap(GpBitmap *b, HANDLE *out, 
 }
 static WINAPI GpStatus tt_GdipCreateBitmapFromHBITMAP(HANDLE hbm, HANDLE hpal, GpBitmap **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     (void)hpal;
     if (!hbm || !out) return InvalidParameter;
     BITMAP_ bm;
@@ -771,6 +780,7 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromHBITMAP(HANDLE hbm, HANDLE hpal, G
 }
 static WINAPI GpStatus tt_GdipCreateHICONFromBitmap(GpBitmap *b, HICON *out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = nullptr;
     if (!b) return InvalidParameter;
@@ -795,6 +805,7 @@ static WINAPI GpStatus tt_GdipCreateHICONFromBitmap(GpBitmap *b, HICON *out)
 }
 static WINAPI GpStatus tt_GdipCreateBitmapFromHICON(HICON icon, GpBitmap **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = nullptr;
     if (!icon) return InvalidParameter;
@@ -967,17 +978,17 @@ static WINAPI GpStatus tt_GdipSaveImageToStream(GpImage *img, IStream_ *s, const
 static WINAPI GpStatus tt_GdipSaveImageToFile(GpImage *img, const WCHAR *name, const GUID *clsid, const EncoderParameters_ *params)
 {
     if (!img || !name || !clsid) return InvalidParameter;
-    bool known = false;
-    for (const gp_codec &c : codecs) if (c.clsid == *clsid && (codec_flags(c) & 1)) known = true;
-    if (!known) return UnknownImageFormat;
+    /* the file first, as Windows: a path that cannot be created is Win32Error whatever the encoder (oracle
+     * p14.gfx.gdip.save_bogus_encoder); an unknown encoder is then UnknownImageFormat from encode() */
     IWICImagingFactory2_ *f = factory();
     if (!f) return OutOfMemory;
     IWICStream_ *s = nullptr;
     HRESULT hr = f->CreateStream(&s);
     if (SUCCEEDED(hr)) hr = s->InitializeFromFilename(name, 0x40000000 /* GENERIC_WRITE */);
-    if (FAILED(hr)) { if (s) s->Release(); return gp_status(hr) == FileNotFound ? FileNotFound : gp_status(hr) == AccessDenied ? AccessDenied : Win32Error; }
+    if (FAILED(hr)) { if (s) s->Release(); return gp_status(hr) == AccessDenied ? AccessDenied : Win32Error; }
     GpStatus st = encode((GpBitmap *)img, s, clsid, params);
     s->Release();
+    if (st != Ok) ((BOOL (WINAPI *)(const WCHAR *))gp_api("kernel32", "DeleteFileW"))(name);   /* no half-written file */
     return st;
 }
 

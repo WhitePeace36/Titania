@@ -1726,6 +1726,8 @@ static WINAPI void *tt_WinHttpWebSocketCompleteUpgrade(void *r, DWORD_PTR ctx)
 {
     href h = get(r, K_REQUEST);
     if (!h) return nullptr;
+    /* an upgrade request never sent: ERROR_INVALID_OPERATION, as Windows (oracle p14.net.winhttp.ws_upgrade_unsent) */
+    if (h->ws_upgrade && (!h->req || !h->req->started)) { tt_set_last_error(4317 /* ERROR_INVALID_OPERATION */); return nullptr; }
     if (!h->ws_upgrade || !h->req || !h->req->started || !tt_http_headers_done(h->req) || tt_http_status(h->req) != 101) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return nullptr; }
     tt_ws_conn *c = tt_ws_take(h->req);
     if (!c) { tt_set_last_error(ERROR_WINHTTP_INCORRECT_HANDLE_STATE); return nullptr; }

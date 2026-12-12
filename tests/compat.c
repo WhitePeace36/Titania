@@ -1345,6 +1345,21 @@ static void test_smbios(void)
     CHECK(EnumSystemFirmwareTables(rsmb, ids, sizeof ids) == 4 && ids[0] == 0);
     SetLastError(0);
     CHECK(GetSystemFirmwareTable(0x58585858 /* 'XXXX' */, 0, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_FUNCTION);
+    /* ACPI: the host's table signatures as DWORDs (sysfs); an absent table or a bad id is ERROR_NOT_FOUND */
+    const DWORD acpi = 0x41435049;   /* 'ACPI' */
+    UINT acb = EnumSystemFirmwareTables(acpi, NULL, 0);
+    CHECK(acb % 4 == 0);
+    if (acb) {
+        DWORD *aid = (DWORD *)malloc(acb);
+        SetLastError(0);
+        CHECK(aid && EnumSystemFirmwareTables(acpi, aid, 4) == acb && (acb == 4 || GetLastError() == ERROR_INSUFFICIENT_BUFFER));
+        CHECK(aid && EnumSystemFirmwareTables(acpi, aid, acb) == acb);
+        free(aid);
+    }
+    SetLastError(0);
+    CHECK(GetSystemFirmwareTable(acpi, 0x34315058 /* 'XP14' */, NULL, 0) == 0 && GetLastError() == ERROR_NOT_FOUND);
+    SetLastError(0);
+    CHECK(GetSystemFirmwareTable(acpi, 0x2F2E2E2F /* '/../' */, NULL, 0) == 0 && GetLastError() == ERROR_NOT_FOUND);
 }
 
 static int lb_reent_mode, lb_del_seen, lb_focus_seen;

@@ -352,6 +352,7 @@ static char *file_manifest(const WCHAR *path, LPCWSTR resname, size_t *len)
 static char *process_manifest;
 static size_t process_manifest_len;
 static int process_manifest_state;   /* 0 not read, 1 reading, 2 done */
+static xmlDocPtr parse_manifest(char *m, size_t *len);
 static const char *default_manifest(size_t *len)
 {
     int st = __atomic_load_n(&process_manifest_state, __ATOMIC_ACQUIRE);
@@ -362,6 +363,7 @@ static const char *default_manifest(size_t *len)
             gmh_t gmh = (gmh_t)tt_builtin_lookup("kernel32", "GetModuleHandleW");
             size_t n = 0;
             char *m = gmh ? module_manifest(gmh(nullptr), (LPCWSTR)(uintptr_t)1, &n) : nullptr;
+            if (m) xmlFreeDoc(parse_manifest(m, &n));   /* trims padding, as CreateActCtx does */
             process_manifest = m; process_manifest_len = n;
             __atomic_store_n(&process_manifest_state, 2, __ATOMIC_RELEASE);
         } else
@@ -470,6 +472,18 @@ static xmlDocPtr parse_xml(const char *xml, size_t len)
 {
     if (!xml || !len || len > INT32_MAX) return nullptr;
     return xmlReadMemory(xml, (int)len, nullptr, nullptr, XML_PARSE_NONET | XML_PARSE_NOERROR | XML_PARSE_NOWARNING);
+}
+/* a manifest's document: as it is (UTF-16 too), else without the NUL or blank padding resource tools leave, which is
+ * then kept in m (ctx_sxs/manifest_deps/manifest_com parse it again later); NULL when malformed */
+static xmlDocPtr parse_manifest(char *m, size_t *len)
+{
+    xmlDocPtr d = parse_xml(m, *len);
+    if (d || !m) return d;
+    size_t a = 0, e = *len;
+    while (a < e && m[a] && strchr(" \t\r\n", m[a])) a++;
+    while (e > a && (!m[e - 1] || strchr(" \t\r\n", m[e - 1]))) e--;
+    if ((d = parse_xml(m + a, e - a))) { memmove(m, m + a, e - a); *len = e - a; }
+    return d;
 }
 /* a name, version, token or architecture that can stand in a path component (review 73b L2: a private
  * assembly named "../outside/evil" bound DLLs from outside the program's directory; Windows refuses it) */
@@ -1649,16 +1663,8 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
     memcpy(c->source, source, (n + 1) * 2);
     if (from_module) c->manifest = module_manifest(mod, resname ? resname : (LPCWSTR)(uintptr_t)1, &c->manifest_len);
     else c->manifest = file_manifest(source, resname, &c->manifest_len);
-    if (c->manifest) {   /* malformed: no context. As it is (UTF-16 too), else without the NUL or blank padding resource tools leave */
-        xmlDocPtr d = parse_xml(c->manifest, c->manifest_len);
-        size_t a = 0, e = c->manifest_len;
-        while (!d && a < e && c->manifest[a] && strchr(" \t\r\n", c->manifest[a])) a++;
-        while (!d && e > a && (!c->manifest[e - 1] || strchr(" \t\r\n", c->manifest[e - 1]))) e--;
-        if (!d && (d = parse_xml(c->manifest + a, e - a))) {
-            /* keep the trimmed text: ctx_sxs/manifest_deps/manifest_com parse c->manifest again later */
-            memmove(c->manifest, c->manifest + a, e - a);
-            c->manifest_len = e - a;
-        }
+    if (c->manifest) {   /* malformed: no context */
+        xmlDocPtr d = parse_manifest(c->manifest, &c->manifest_len);
         if (!d) {
             free(c->manifest); free(c->source); free(c);
             tt_set_last_error(14001 /* ERROR_SXS_CANT_GEN_ACTCTX */);

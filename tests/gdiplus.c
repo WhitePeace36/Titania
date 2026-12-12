@@ -124,6 +124,7 @@ static void test_startup(void)
     void *p = GdipAlloc(16);
     CHECK(p != NULL);
     GdipFree(p);
+    GdiplusShutdown(tok);
 }
 
 /* NotImplemented where Windows itself answers it (GdipGetPathGradientPath for any brush) */
@@ -359,9 +360,21 @@ static void test_scan0(void)
     /* sizes that do not fit an INT: Windows' "Parameter is not valid" */
     EXPECT(GdipCreateBitmapFromScan0(0x7fffffff, 0x7fffffff, 0, PixelFormat32bppARGB, NULL, &b), InvalidParameter);
     EXPECT(GdipCreateBitmapFromScan0(0x20000000, 2, 0, PixelFormat32bppARGB, NULL, &b), InvalidParameter);
-    /* formats Titania does not convert: an honest NotImplemented */
-    EXPECT(GdipCreateBitmapFromScan0(4, 4, 0, PixelFormat64bppARGB, NULL, &b), NotImplemented);
-    EXPECT(GdipCreateBitmapFromScan0(4, 4, 0, PixelFormat48bppRGB, NULL, &b), NotImplemented);
+    /* 48/64bpp: linear, 1.0 at 8192 (WIC's s2.13 fixed point); Windows creates them (oracle p14.gfx.gdip.fmt.64argb) */
+    const PixelFormat deep[2] = { PixelFormat64bppARGB, PixelFormat48bppRGB };
+    for (int i = 0; i < 2; i++) {
+        b = NULL;
+        EXPECT(GdipCreateBitmapFromScan0(4, 4, 0, deep[i], NULL, &b), Ok);
+        if (!b) continue;
+        PixelFormat f = 0;
+        EXPECT(GdipGetImagePixelFormat((GpImage *)b, &f), Ok);
+        CHECK(f == deep[i]);
+        EXPECT(GdipBitmapSetPixel(b, 1, 1, 0xFF00FF00), Ok);
+        CHECK(pixel(b, 1, 1) == 0xFF00FF00);
+        GdipDisposeImage((GpImage *)b);
+    }
+    /* a format Titania does not convert: an honest NotImplemented */
+    EXPECT(GdipCreateBitmapFromScan0(4, 4, 0, PixelFormat64bppPARGB, NULL, &b), NotImplemented);
     /* a new bitmap is transparent black; the caller's Scan0 is used in place */
     EXPECT(GdipCreateBitmapFromScan0(3, 3, 0, PixelFormat32bppARGB, NULL, &b), Ok);
     if (b) {
@@ -472,7 +485,7 @@ static void test_lockbits(void)
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++)
         EXPECT(GdipBitmapLockBits(b, &bad[i], ImageLockModeRead, PixelFormat32bppARGB, &bd), InvalidParameter);
     EXPECT(GdipBitmapLockBits(b, NULL, ImageLockModeRead, 0, &bd), InvalidParameter);
-    EXPECT(GdipBitmapLockBits(b, NULL, ImageLockModeRead, PixelFormat64bppARGB, &bd), NotImplemented);
+    EXPECT(GdipBitmapLockBits(b, NULL, ImageLockModeRead, PixelFormat64bppPARGB, &bd), NotImplemented);   /* 64bppARGB locks (Windows) */
     EXPECT(GdipBitmapLockBits(b, NULL, ImageLockModeRead, PixelFormat8bppIndexed, &bd), NotImplemented);   /* no quantising */
     EXPECT(GdipBitmapLockBits(NULL, NULL, ImageLockModeRead, PixelFormat32bppARGB, &bd), InvalidParameter);
     EXPECT(GdipBitmapLockBits(b, NULL, ImageLockModeRead, PixelFormat32bppARGB, NULL), InvalidParameter);
@@ -1067,7 +1080,10 @@ static void test_save(const WCHAR *dir)
     DeleteFileW(path);
     EXPECT(GdipSaveImageToFile((GpImage *)b, path, &fmt_png, NULL), UnknownImageFormat);
     CHECK(GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES);
-    CHECK(GdipSaveImageToFile((GpImage *)b, bad, &clsid_png, NULL) != Ok);
+    /* the file is created before the encoder is looked up: a missing directory is Win32Error, even with an
+     * unknown encoder (oracle p14.gfx.gdip.save_bogus_encoder) */
+    EXPECT(GdipSaveImageToFile((GpImage *)b, bad, &clsid_png, NULL), Win32Error);
+    EXPECT(GdipSaveImageToFile((GpImage *)b, bad, &fmt_png, NULL), Win32Error);
     EXPECT(GdipSaveImageToFile((GpImage *)b, NULL, &clsid_png, NULL), InvalidParameter);
     /* a locked bitmap is not saved */
     BitmapData bd;
@@ -4442,6 +4458,12 @@ int main(void)
     CoInitialize(NULL);
     GdiplusStartupInput in = { 1, NULL, FALSE, FALSE };
     ULONG_PTR tok;
+    /* every constructor before GdiplusStartup and after the last GdiplusShutdown: GdiplusNotInitialized */
+    GpSolidFill *pre = NULL;
+    GpPath *pre_path = NULL;
+    EXPECT(GdipCreateSolidFill(0xFF000000, &pre), GdiplusNotInitialized);
+    EXPECT(GdipCreatePath(FillModeAlternate, &pre_path), GdiplusNotInitialized);
+    CHECK(!pre && !pre_path);
     if (GdiplusStartup(&tok, &in, NULL) != Ok) { printf("FAIL: GdiplusStartup\n"); return 1; }
     test_startup();
     test_unimplemented();

@@ -335,7 +335,8 @@ static WINAPI int tt_LookupIconIdFromDirectoryEx(const BYTE *dir, BOOL icon, int
 {
     if (!dir) return 0;
     const icondir *d = (const icondir *)dir;
-    if (d->reserved || d->type != (icon ? 1 : 2) || !d->count) return 0;
+    /* Windows 26100 takes an unknown type (oracle p13.res.icon.lookup_bad_type: 5 finds an icon); the other kind's is refused */
+    if (d->reserved || d->type == (icon ? 2 : 1) || !d->count) return 0;
     if (!cx) cx = metric(icon ? 11 /* SM_CXICON */ : 13 /* SM_CXCURSOR */);   /* 0: the system metric */
     if (!cy) cy = metric(icon ? 12 : 14);
     bool mono = flags & LR_MONOCHROME;
@@ -354,15 +355,21 @@ namespace { HICON from_ani_data(const BYTE *d, size_t n, bool icon, int cx, int 
 
 static HICON from_resource_bits(const BYTE *bits, DWORD size, BOOL icon, int cx, int cy, UINT flags)
 {
-    if (!bits || size < 12u) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
+    if (!bits) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
+    if (size < 12u) return nullptr;   /* bad data: NULL, LastError untouched (Windows 26100, oracle p13.res.icon.truncated) */
     /* RIFF ACON (.ani) resources start directly with "RIFF....ACON" with no leading 4-byte cursor hotspot (Wine cursoricon.c). */
     if (!memcmp(bits, "RIFF", 4) && !memcmp(bits + 8, "ACON", 4)) return from_ani_data(bits, size, icon != 0, cx, cy, flags);
-    if (size < (icon ? 12u : 16u)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return nullptr; }
+    if (size < (icon ? 12u : 16u)) return nullptr;
     icon_obj *o = new icon_obj();
     o->is_icon = icon;
     const BYTE *img = bits; size_t isz = size;
     if (!icon) { o->hx = rd16(bits); o->hy = rd16(bits + 2); img += 4; isz -= 4; }
-    if (!decode_image(img, isz, o)) { delete o; tt_set_last_error(ERROR_INVALID_DATA_); return nullptr; }
+    if (!decode_image(img, isz, o)) {   /* an unknown header leaves LastError (Windows 26100, oracle p13.res.icon.bad_header) */
+        bool known = isz >= 8 && (!memcmp(img, "\x89PNG\r\n\x1a\n", 8) || rd32(img) == 12 || rd32(img) >= 40);
+        delete o;
+        if (known) tt_set_last_error(ERROR_INVALID_DATA_);
+        return nullptr;
+    }
     if (icon) { o->hx = o->w / 2; o->hy = o->h / 2; }
     if (flags & LR_DEFAULTSIZE) { if (!cx) cx = metric(icon ? 11 : 13); if (!cy) cy = metric(icon ? 12 : 14); }
     scale_icon(o, cx ? cx : o->w, cy ? cy : o->h);

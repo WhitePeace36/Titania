@@ -98,7 +98,8 @@ static void test_numeric_text(void)
 {
     DECIMAL d; CY cy; BSTR b; DATE dt;
     /* VarDecFromStr */
-    CHECK(VarDecFromStr(L"123.4500", 0x409, 0, &d) == S_OK && dec_is(&d, 4, 0, 0, 1234500));
+    /* through VarParseNumFromStr, which drops trailing zeros: scale 2 (VBA's CDec("1.50") is 1.5) */
+    CHECK(VarDecFromStr(L"123.4500", 0x409, 0, &d) == S_OK && dec_is(&d, 2, 0, 0, 12345));
     CHECK(VarDecFromStr(L"  -1,234.5 ", 0x409, 0, &d) == S_OK && dec_is(&d, 1, DECIMAL_NEG, 0, 12345));
     CHECK(VarDecFromStr(L"79228162514264337593543950335", 0x409, 0, &d) == S_OK && d.Hi32 == 0xFFFFFFFF && d.Lo64 == ~0ULL && d.scale == 0);
     CHECK(VarDecFromStr(L"0.0000000000000000000000000001", 0x409, 0, &d) == S_OK && dec_is(&d, 28, 0, 0, 1));

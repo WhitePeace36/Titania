@@ -32,7 +32,7 @@ enum : PixelFormat {
     PF_1bppIndexed = 0x30101, PF_4bppIndexed = 0x30402, PF_8bppIndexed = 0x30803, PF_16bppGrayScale = 0x101004,
     PF_16bppRGB555 = 0x21005, PF_16bppRGB565 = 0x21006, PF_16bppARGB1555 = 0x61007, PF_24bppRGB = 0x21808,
     PF_32bppRGB = 0x22009, PF_32bppARGB = 0x26200A, PF_32bppPARGB = 0xE200B, PF_48bppRGB = 0x10300C,
-    PF_64bppARGB = 0x34400D, PF_64bppPARGB = 0x1A400E, PF_32bppCMYK = 0x200F,
+    PF_64bppARGB = 0x34400D, PF_64bppPARGB = 0x1C400E, PF_32bppCMYK = 0x200F,
 };
 enum { PaletteFlagsHasAlpha = 1, PaletteFlagsGrayScale = 2, PaletteFlagsHalftone = 4 };
 enum { ImageTypeUnknown = 0, ImageTypeBitmap = 1, ImageTypeMetafile = 2 };

@@ -645,6 +645,9 @@ bool view_of(const svc_handle &h, view &v)
         v.st.state = run ? SVC_RUNNING : SVC_STOPPED; v.st.controls = run ? b.controls : 0;
         v.st.pid = run ? 900 + (DWORD)h.builtin * 4 : 0;   /* a stable fake svchost PID */
         if (b.host) { status real = read_status(b.name); if (real.state != SVC_STOPPED) { v.st = real; v.st.type = b.type; } }
+        /* svchost split (Windows 10 1703+): a running shared service has its own svchost and reports
+         * OWN | SHARE (Windows 26100 EventLog: 0x30, oracle p13.scm.evlog_status) */
+        if (v.st.state != SVC_STOPPED && v.st.type == 0x20) v.st.type = 0x30;
         return true;
     }
     config c;
@@ -760,9 +763,19 @@ bool sys_sec_ok(DWORD desired)
 /* the rights to grant for `desired`; false (ERROR_ACCESS_DENIED) when the descriptor does not grant them all.
  * Only a full administrator's token (tt_caller_rights: elevated, not restricted or filtered, High IL; the thread's
  * when it impersonates) skips the check of a default descriptor (M1: not tt_elevated, the process's) */
+/* a right the object type does not define is in no ACE: AccessCheck refuses it, even an administrator's
+ * (Windows 26100: OpenService(EventLog, 0x00800000) is ERROR_ACCESS_DENIED, oracle p13.scm.svc_bad_access) */
+bool rights_defined(DWORD desired, DWORD all)
+{
+    if (!(desired & ~(all | 0x00100000u /* SYNCHRONIZE */ | MAX_ALLOWED | SYS_SEC))) return true;
+    tt_set_last_error(ERROR_ACCESS_DENIED);
+    return false;
+}
 bool service_grant(const svc_handle &h, DWORD desired, DWORD *granted)
 {
-    desired = map_svc(desired) & (SVC_ALL | MAX_ALLOWED | SYS_SEC);
+    desired = map_svc(desired);
+    if (!rights_defined(desired, SVC_ALL)) return false;
+    desired &= SVC_ALL | MAX_ALLOWED | SYS_SEC;
     if (!sys_sec_ok(desired)) return false;
     bool stored = false;
     if (h.builtin < 0) { config c; stored = load_config(h.name, c) && !c.sd.empty(); }
@@ -789,7 +802,7 @@ static HANDLE open_scm(DWORD access)
 {
     for (int i = 0; i < 4; i++) if (access & (0x80000000u >> i)) access |= scm_mapping[i];
     access = (access & ~0xF0000000u) | 1 /* SC_MANAGER_CONNECT */;
-    if (!sys_sec_ok(access)) return NULL;
+    if (!rights_defined(access, SCM_ALL) || !sys_sec_ok(access)) return NULL;
     DWORD granted = 0;
     std::vector<BYTE> stored = scm_stored_sd();
     if (tt_scm_system || (stored.empty() && tt_caller_rights() == 2))

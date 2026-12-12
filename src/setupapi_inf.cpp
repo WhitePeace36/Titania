@@ -450,7 +450,8 @@ struct Parser {
             const std::vector<Line> &ls = file->sections[file->strings].lines;
             for (size_t i = 0; i < ls.size(); i++) if (ls[i].has_key && !ls[i].fields.empty()) file->string_index.emplace(fold(ls[i].key), i);
         }
-        if (file->sections.empty()) { if (err_line) *err_line = 0; return E_WRONG_INF_STYLE; }
+        /* nothing at all is a syntax error; text without a section is no INF of a known style */
+        if (file->sections.empty()) { if (err_line) *err_line = 0; return *buf ? E_WRONG_INF_STYLE : 0xE0000003 /* ERROR_GENERAL_SYNTAX */; }
         if (file->strings == -1 && broken_line) { if (err_line) *err_line = broken_line; return E_EXPECTED_SECTION_NAME; }
         return 0;
     }

@@ -98,7 +98,13 @@ int main(int argc, char **argv)
     CHECK(DescribePixelFormat(dc, fmt, sizeof got, &got) == count);
     CHECK((got.dwFlags & (PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER)) == (PFD_DRAW_TO_WINDOW | PFD_SUPPORT_OPENGL | PFD_DOUBLEBUFFER));
     CHECK(got.cColorBits == 32 && got.cDepthBits >= 24 && got.cStencilBits >= 8 && got.iPixelType == PFD_TYPE_RGBA);
-    CHECK(GetPixelFormat(dc) == 0);
+    SetLastError(0xdeadbeef);
+    CHECK(GetPixelFormat(dc) == 0 && GetLastError() == 0xdeadbeef);   /* none yet: the last error untouched */
+    /* no context before the window has a pixel format; an index past the list is a bad parameter */
+    SetLastError(0xdeadbeef);
+    CHECK(wglCreateContext(dc) == NULL && GetLastError() == ERROR_INVALID_PIXEL_FORMAT);
+    SetLastError(0xdeadbeef);
+    CHECK(!SetPixelFormat(dc, 0x7fffffff, &got) && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(SetPixelFormat(dc, fmt, &got));
     CHECK(GetPixelFormat(dc) == fmt);
     CHECK(SetPixelFormat(dc, fmt, &got));   /* the same again: fine */
@@ -160,7 +166,8 @@ int main(int argc, char **argv)
     CHECK(gl && GetProcAddress(gl, "glClear") && !GetProcAddress(gl, "glGenBuffers"));
     pGetExt = (PFNWGLGETEXTENSIONSSTRINGARBPROC)wglGetProcAddress("wglGetExtensionsStringARB");
     CHECK(pGetExt && strstr(pGetExt(dc), "WGL_ARB_create_context_profile") && strstr(pGetExt(dc), "WGL_EXT_swap_control"));
-    CHECK(wglGetProcAddress("glNoSuchFunctionTitania") == NULL);
+    SetLastError(0xdeadbeef);
+    CHECK(wglGetProcAddress("glNoSuchFunctionTitania") == NULL && GetLastError() == ERROR_PROC_NOT_FOUND);
     pCreateAttribs = (PFNWGLCREATECONTEXTATTRIBSARBPROC)wglGetProcAddress("wglCreateContextAttribsARB");
     pChooseARB = (PFNWGLCHOOSEPIXELFORMATARBPROC)wglGetProcAddress("wglChoosePixelFormatARB");
     pAttribiv = (PFNWGLGETPIXELFORMATATTRIBIVARBPROC)wglGetProcAddress("wglGetPixelFormatAttribivARB");

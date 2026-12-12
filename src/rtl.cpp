@@ -563,17 +563,19 @@ static WINAPI NTSTATUS tt_LdrLoadDll(const WCHAR *path, ULONG *flags, const UNIC
     (void)path;
     if (!name || !out) return ST_INVALID_PARAMETER;
     if (flags && !tt_mem_readable(flags, sizeof *flags)) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION */
-    /* *flags is IMAGE_FILE_* DllCharacteristics (e.g. IMAGE_FILE_EXECUTABLE_IMAGE = 0x2), NOT
-     * LOAD_LIBRARY_AS_DATAFILE*; always load as an image module while preserving STATUS_DLL_INIT_FAILED & LastError. */
+    /* *flags is IMAGE_FILE_* characteristics, not LOAD_LIBRARY_*: kernelbase passes DONT_RESOLVE_DLL_REFERENCES as
+     * IMAGE_FILE_EXECUTABLE_IMAGE (0x2). Always an image module; the caller's last error stays. */
     DWORD saved = tt_get_last_error();
     std::u16string n = from_us(name);
-    HMODULE m = k32<HMODULE (WINAPI *)(const WCHAR *)>("LoadLibraryW")((const WCHAR *)n.c_str());
+    DWORD lflags = flags && (*flags & 0x2u) ? 0x1u /* DONT_RESOLVE_DLL_REFERENCES */ : 0;
+    HMODULE m = k32<HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD)>("LoadLibraryExW")((const WCHAR *)n.c_str(), nullptr, lflags);
     DWORD e = m ? 0 : tt_get_last_error();
     tt_set_last_error(saved);
     *out = m;
     if (m) return ST_SUCCESS;
     if (DWORD st = tt_loader_init_status()) return (NTSTATUS)st;   /* STATUS_DLL_INIT_FAILED: a DllMain failed or faulted */
     if (e == 1114 /* ERROR_DLL_INIT_FAILED */) return (NTSTATUS)0xC0000142;   /* STATUS_DLL_INIT_FAILED */
+    if (e == 577 /* ERROR_INVALID_IMAGE_HASH */) return (NTSTATUS)0xC0000428;   /* STATUS_INVALID_IMAGE_HASH */
     return e == 193 /* ERROR_BAD_EXE_FORMAT */ ? ST_INVALID_IMAGE_FORMAT : ST_DLL_NOT_FOUND;
 }
 static NTSTATUS ldr_get_proc_impl(HMODULE m, const ANSI_STRING_ *name, ULONG ord, void **out, ULONG flags, const void *caller)

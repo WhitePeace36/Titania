@@ -286,6 +286,14 @@ static void crack_tests(void)
     URL_COMPONENTSW wc = { sizeof wc };
     wc.dwHostNameLength = 1;
     CHECK(InternetCrackUrlW(wurl, 0, 0, &wc) && wc.nPort == 81 && wc.dwHostNameLength == 9, "W crack");
+    /* a server scheme without a server: ERROR_INTERNET_UNRECOGNIZED_SCHEME, nothing written (oracle p14.net.wininet.crack.no_host) */
+    URL_COMPONENTSW nh = { sizeof nh };
+    nh.dwSchemeLength = nh.dwHostNameLength = nh.dwUrlPathLength = 1;
+    SetLastError(0);
+    CHECK(!InternetCrackUrlW(L"http://", 0, 0, &nh) && GetLastError() == ERROR_INTERNET_UNRECOGNIZED_SCHEME &&
+          nh.nScheme == 0 && nh.nPort == 0 && nh.dwHostNameLength == 1 && nh.dwUrlPathLength == 1, "no host");
+    CHECK(!InternetCrackUrlW(L"http:///path", 0, 0, &nh) && GetLastError() == ERROR_INTERNET_UNRECOGNIZED_SCHEME, "empty host");
+    CHECK(InternetCrackUrlW(L"ftp://h/", 0, 0, &nh) && nh.nScheme == INTERNET_SCHEME_FTP && nh.nPort == 21, "ftp default port");
 
     /* InternetCreateUrlW: *len in characters on input and on success (without the NUL), the size it asks for
      * in bytes (NUL included), as MSDN documents and Windows does */
@@ -410,6 +418,18 @@ static void crack_tests(void)
         memset(cout, 0, sizeof cout);
         CHECK(InternetCanonicalizeUrlW(raw_u, cout, &nlen, ICU_NO_ENCODE) && nlen == (DWORD)wcslen(raw_u) && !wcscmp(cout, raw_u),
               "CanonicalizeUrlW NO_ENCODE exact len=%lu", nlen);
+        /* dot segments go (oracle p14.net.wininet.canonicalize), unless ICU_NO_META; the query is not a path */
+        static const struct { const WCHAR *in; DWORD f; const WCHAR *want; } dots[] = {
+            { L"http://h/a/../b c", 0, L"http://h/b%20c" }, { L"http://h/a/./b/", 0, L"http://h/a/b/" },
+            { L"http://h/a/..", 0, L"http://h/" }, { L"http://h/../../x", 0, L"http://h/x" },
+            { L"http://h/a/../b?x=/../y", 0, L"http://h/b?x=/../y" }, { L"http://h/a/../b", ICU_NO_META, L"http://h/a/../b" },
+        };
+        for (int i = 0; i < (int)(sizeof dots / sizeof dots[0]); i++) {
+            DWORD dl = 128;
+            memset(cout, 0, sizeof cout);
+            CHECK(InternetCanonicalizeUrlW(dots[i].in, cout, &dl, dots[i].f) && !wcscmp(cout, dots[i].want) && dl == (DWORD)wcslen(dots[i].want),
+                  "CanonicalizeUrlW dots %d '%ls'", i, cout);
+        }
     }
 }
 

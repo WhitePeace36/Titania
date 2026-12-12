@@ -41,6 +41,7 @@
 #include <sys/stat.h>
 #include <stdarg.h>
 #include <new>
+#include <algorithm>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -4064,7 +4065,7 @@ static std::vector<xmlNodePtr> xpath(Document *doc, xmlNodePtr ctx, const std::s
         if (!prefix.empty()) xmlXPathRegisterNs(x, X(prefix), X(ns.substr(eq + 2, end - eq - 2)));
     }
     xmlXPathObjectPtr r = xmlXPathEvalExpression(X(expr), x);
-    if (!r) *hr = E_FAIL;
+    if (!r || r->type != XPATH_NODESET) { *hr = E_FAIL; if (r) xmlXPathFreeObject(r); }   /* "count(//x)": no node-set, an error in MSXML */
     else {
         *hr = S_OK;
         if (r->type == XPATH_NODESET && r->nodesetval)
@@ -4560,16 +4561,48 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
             if (s < bytes.size() && bytes[s] != '<') { err_code = (LONG)0xC00CE556; err_reason = "Invalid at the top level of the document."; }   /* XML_E_INVALIDATROOTLEVEL */
             else { err_code = (LONG)0xC00CE558; err_reason = "XML document must have a top level element."; }   /* XML_E_MISSINGROOT */
         }
-        else if (e && e->code == XML_ERR_TAG_NAME_MISMATCH) err_code = (LONG)0xC00CE56D;     /* XML_E_ENDTAGMISMATCH */
-        else if (e && e->code == XML_ERR_ATTRIBUTE_REDEFINED) err_code = (LONG)0xC00CE554;   /* XML_E_DUPLICATEATTRIBUTE */
-        else if (e && e->code == XML_ERR_DOCUMENT_END) err_code = (LONG)0xC00CE556;          /* content after the root element */
-        while (!err_reason.empty() && (err_reason.back() == '\n' || err_reason.back() == '\r')) err_reason.pop_back();
-        err_reason += "\r\n";
         err_line = e ? e->line : 0; err_pos = e ? e->int2 : 0;
         if (e && e->line > 0) {   /* the offending source line */
             size_t p = 0; for (int l = 1; l < e->line && p != std::string::npos; l++) { p = bytes.find('\n', p); if (p != std::string::npos) p++; }
             if (p != std::string::npos && p <= bytes.size()) err_src = bytes.substr(p, bytes.find('\n', p) - p);
         }
+        /* MSXML's code and position (1-based column) for libxml2's error, which stands after the offending construct */
+        size_t col = err_pos > 0 ? (size_t)err_pos - 1 : 0;   /* 0-based index of libxml2's column in err_src */
+        auto back_to = [&](const char *what) { size_t k = err_src.rfind(what, col); return k == std::string::npos ? -1L : (long)k; };
+        if (g.hit == S_FALSE) {   /* DTD prohibited (MSXML 6's default): at the DOCTYPE's name */
+            err_code = (LONG)0xC00CE584;   /* XML_E_DTD_PROHIBITED */
+            size_t q = bytes.find("<!DOCTYPE", s);
+            if (q != std::string::npos) {
+                for (q += 9; q < bytes.size() && isspace((unsigned char)bytes[q]); q++) {}
+                size_t nl = bytes.rfind('\n', q ? q - 1 : 0);
+                err_line = 1 + (LONG)std::count(bytes.begin(), bytes.begin() + (long)q, '\n');
+                err_pos = (LONG)(q - (nl == std::string::npos || nl >= q ? 0 : nl + 1)) + 1;
+            }
+        }
+        else if (!e) {}
+        else if (err_code == (LONG)0xC00CE558 || e->code == XML_ERR_TAG_NOT_FINISHED || e->code == XML_ERR_LTSLASH_REQUIRED) {   /* the end came too soon: no position */
+            if (err_code != (LONG)0xC00CE558) err_code = (LONG)0xC00CE553;   /* an element left open */
+            err_line = err_pos = 0;
+        }
+        else if (e->code == XML_ERR_TAG_NAME_MISMATCH) {   /* at the end tag's name */
+            err_code = (LONG)0xC00CE56D;   /* XML_E_ENDTAGMISMATCH */
+            if (long k = back_to("</"); k >= 0) err_pos = (LONG)k + 3;
+        }
+        else if (e->code == XML_ERR_ATTRIBUTE_REDEFINED) {   /* after the start tag that holds it twice */
+            err_code = (LONG)0xC00CE554;   /* XML_E_DUPLICATEATTRIBUTE */
+            if (size_t k = err_src.find('>', col); k != std::string::npos) err_pos = (LONG)k + 2;
+        }
+        else if (e->code == XML_ERR_UNDECLARED_ENTITY || e->code == XML_WAR_UNDECLARED_ENTITY) {   /* after the '&' */
+            err_code = (LONG)0xC00CE002;   /* XML_E_UNDECLAREDENTITY */
+            if (long k = back_to("&"); k >= 0) err_pos = (LONG)k + 2;
+        }
+        else if (e->code == XML_ERR_DOCUMENT_END) {   /* content after the root: a second element (at its name) or text */
+            bool element = col + 1 < err_src.size() && err_src[col] == '<' && (isalpha((unsigned char)err_src[col + 1]) || err_src[col + 1] == '_' || err_src[col + 1] == ':');
+            err_code = element ? (LONG)0xC00CE555 /* XML_E_MULTIPLEROOTS */ : (LONG)0xC00CE556;   /* XML_E_INVALIDATROOTLEVEL */
+            if (element) err_pos++;
+        }
+        while (!err_reason.empty() && (err_reason.back() == '\n' || err_reason.back() == '\r')) err_reason.pop_back();
+        err_reason += "\r\n";
         if (d) xmlFreeDoc(d);
         xmlFreeParserCtxt(ctx);
         replace(xmlNewDoc((const xmlChar *)"1.0"));   /* a failed load leaves an empty document, as in MSXML */

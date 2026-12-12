@@ -386,7 +386,11 @@ bool resolve(const char *s, cat_spec *out)
     size_t dot = base.rfind('.');
     bool cp_given = dot != std::string::npos;
     if (cp_given) base.resize(dot);
-    if (base.find('-') != std::string::npos) out->name = u8(tt_nls_name(l)) + (cp_given ? "." + cps : "");
+    size_t us = base.find('_');
+    if ((us == 2 || us == 3) && base[0] >= 'a' && base[0] <= 'z' && base.size() == us + 3 && base[us + 1] >= 'A' && base[us + 1] <= 'Z' &&
+        base[us + 2] >= 'A' && base[us + 2] <= 'Z')
+        out->name = s;   /* "en_US.UTF-8": the name as given (not the legacy "deu_deu") */
+    else if (base.find('-') != std::string::npos) out->name = u8(tt_nls_name(l)) + (cp_given ? "." + cps : "");
     else { char n[300]; tt_nls_crt_name(l, n, sizeof n); out->name = std::string(n) + "." + cps; }
     return true;
 }
@@ -840,6 +844,24 @@ template <class T, class C> T ms_strto(const C *s, std::type_identity_t<C> **end
     range_errno(r, saved);
     return r;
 }
+/* The UCRT's NaNs (not the host's 0x7FF8...): "nan" and "nan(chars)" are the quiet NaN with every mantissa bit set,
+ * "nan(snan)" the signalling one with the lowest, "nan(ind)" the indeterminate one; a '-' sets the sign
+ * (Windows 26100: strtod("nan") is 0x7FFFFFFFFFFFFFFF, oracle p13.crt.strtod.nan*) */
+template <class T, class C> T ucrt_nan(const C *s)
+{
+    while (*s == ' ' || (*s >= '\t' && *s <= '\r')) s++;
+    bool neg = *s == '-';
+    if (*s == '-' || *s == '+') s++;
+    auto is = [&](const char *w) { size_t i = 0; for (; w[i]; i++) if ((s[3 + i] | 0x20) != w[i]) return false; return true; };
+    bool snan = is("(snan)"), ind = is("(ind)");
+    using U = std::conditional_t<sizeof(T) == 4, uint32_t, uint64_t>;
+    constexpr int MB = sizeof(T) == 4 ? 23 : 52;
+    U exp = ((U)1 << (sizeof(T) * 8 - 1)) - ((U)1 << MB);   /* all exponent bits */
+    U bits = exp | (snan ? 1 : ind ? (U)1 << (MB - 1) : ((U)1 << MB) - 1);
+    if (neg || ind) bits |= (U)1 << (sizeof(T) * 8 - 1);
+    T r; memcpy(&r, &bits, sizeof r);
+    return r;
+}
 /* the UCRT's: C99 (INF, NAN, hex floats; no 'd' exponent), the host parser with the locale's decimal point */
 template <class T> T c99_strto(const char *s, char **end, void *loc)
 {
@@ -848,7 +870,7 @@ template <class T> T c99_strto(const char *s, char **end, void *loc)
     errno = 0;
     T r = with_decimal(s, end, loc, [](const char *x, char **e) -> T { return sizeof(T) == 4 ? strtof(x, e) : strtod(x, e); });
     range_errno(r, saved);
-    return r;
+    return r != r ? ucrt_nan<T>(s) : r;
 }
 template <class T> T c99_wcsto(const WCHAR *s, WCHAR **end, void *loc)
 {
@@ -866,7 +888,7 @@ template <class T> T c99_wcsto(const WCHAR *s, WCHAR **end, void *loc)
     T r = sizeof(T) == 4 ? strtof(a.c_str(), &ae) : strtod(a.c_str(), &ae);
     range_errno(r, saved);
     if (end) *end = (WCHAR *)s + (ae - a.c_str());
-    return r;
+    return r != r ? ucrt_nan<T>(s) : r;
 }
 /* _atodbl/_atoflt/_atoldbl: msvcrt.dll's syntax, _OVERFLOW (3) or _UNDERFLOW (4, a denormal or a value
  * lost to zero) instead of errno */

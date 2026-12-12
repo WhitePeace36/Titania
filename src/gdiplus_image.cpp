@@ -566,6 +566,7 @@ struct BV4_ { BIH_ h; DWORD r, g, b, a; };
 }
 static WINAPI GpStatus tt_GdipCreateBitmapFromGdiDib(const BIH_ *info, void *bits, GpBitmap **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = nullptr;
     if (!info || !bits) return InvalidParameter;
@@ -609,6 +610,7 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromGdiDib(const BIH_ *info, void *bit
 }
 static WINAPI GpStatus tt_GdipCreateBitmapFromResource(HANDLE inst, const WCHAR *name, GpBitmap **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = nullptr;
     if (!name) return InvalidParameter;
@@ -648,6 +650,7 @@ struct GpIDDS7_ : tt::IUnknown {
 TT_GUID(IID_IDirectDrawSurface7_, 0x06675a80, 0x3b9b, 0x11d2, 0xb9, 0x2f, 0x00, 0x60, 0x97, 0x97, 0xea, 0x5b);
 static WINAPI GpStatus tt_GdipCreateBitmapFromDirectDrawSurface(tt::IUnknown *surf, GpBitmap **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = nullptr;
     if (!surf) return InvalidParameter;
@@ -685,6 +688,7 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromDirectDrawSurface(tt::IUnknown *su
 struct GpCachedBitmap { GpBitmap *b; };
 static WINAPI GpStatus tt_GdipCreateCachedBitmap(GpBitmap *src, GpGraphics *g, GpCachedBitmap **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = nullptr;
     if (!src || !g) return InvalidParameter;
@@ -1145,6 +1149,7 @@ GpStatus apply_effect(const Effect *e, BYTE *px, UINT w, UINT h, const GpRect &r
 }
 static WINAPI GpStatus tt_GdipCreateEffect(GUID guid, Effect **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = nullptr;
     for (auto &e : effects) if (*e.g == guid) {
@@ -1299,6 +1304,7 @@ static WINAPI GpStatus tt_GdipGetImageItemData(GpImage *img, ImageItemData_ *ite
 }
 static WINAPI GpStatus tt_GdipCreateStreamOnFile(const WCHAR *name, UINT access, IStream_ **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!name || !out) return InvalidParameter;
     *out = nullptr;
     IWICImagingFactory2_ *f = gp_factory();

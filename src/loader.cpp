@@ -207,6 +207,17 @@ static tt_module *builtin_by_lname(const char *lname)
     tt::ModListRead rd;
     return builtin_by_lname_locked(lname);
 }
+/* the Unix path of a DLL named by path (malloc'd, NULL on failure): a file name without an extension gets ".dll"
+ * (Windows; a trailing dot keeps it bare). The program's name decides: the path conversion drops a trailing dot.
+ * LoadLibrary and GetModuleHandle both use it */
+char *tt_loader::dll_unix_path(const char *name)
+{
+    const char *bn = name;
+    for (const char *q = name; *q; q++) if (*q == '\\' || *q == '/') bn = q + 1;
+    std::string n = name;
+    if (!strchr(bn, '.')) n += ".dll";   /* before the conversion: it finds the file's case on disk */
+    return n[0] == '/' ? strdup(n.c_str()) : tt_win_to_unix(n.c_str());
+}
 /* a Unix path directly in the prefix's system32 or SysWOW64 (where Windows' own DLLs, the builtins, live) */
 bool tt_loader::in_system_dir(const char *unix_path)
 {
@@ -1959,17 +1970,32 @@ extern "C" bool tt_lazy_export_dir(const void *addr, size_t len)
     return hit;
 }
 
-/* Build a real PE .rsrc section for a base builtin DLL (RT_MESSAGETABLE for ntdll/kernelbase/kernel32 +
- * RT_VERSION for all base builtins), identical in memory and tt_builtin_image_file. Never called in a signal handler. */
+/* user32's string bundle 51 (ids 800-815): the MessageBox button texts programs load with LoadString(user32, 800..810) */
+static std::vector<uint8_t> user32_button_strings()
+{
+    static const char16_t *const s[16] = { u"OK", u"Cancel", u"&Abort", u"&Retry", u"&Ignore", u"&Yes", u"&No", u"&Close",
+                                           u"Help", u"&Try Again", u"&Continue" };
+    std::vector<uint8_t> b;
+    for (const char16_t *t : s) {
+        uint16_t n = t ? (uint16_t)std::char_traits<char16_t>::length(t) : 0;
+        b.insert(b.end(), (const uint8_t *)&n, (const uint8_t *)&n + 2);
+        if (n) b.insert(b.end(), (const uint8_t *)t, (const uint8_t *)(t + n));
+    }
+    return b;
+}
+/* Build a real PE .rsrc section for a base builtin DLL (RT_STRING for user32, RT_MESSAGETABLE for
+ * ntdll/kernelbase/kernel32 + RT_VERSION for all base builtins), identical in memory and tt_builtin_image_file.
+ * Types in ascending id order, as the resource directory needs. Never called in a signal handler. */
 static std::vector<uint8_t> builtin_rsrc_build(const char *lname, uint32_t rsrc_rva)
 {
-    struct rsrc_item { uint16_t type_id; std::vector<uint8_t> data; };
+    struct rsrc_item { uint16_t type_id, name_id; std::vector<uint8_t> data; };
     std::vector<rsrc_item> items;
+    if (!strcmp(lname, "user32")) items.push_back({ 6 /* RT_STRING */, 800 / 16 + 1, user32_button_strings() });
     std::vector<uint8_t> mt = tt_builtin_messagetable(lname);
-    if (!mt.empty()) items.push_back({ 11 /* RT_MESSAGETABLE */, std::move(mt) });
+    if (!mt.empty()) items.push_back({ 11 /* RT_MESSAGETABLE */, 1, std::move(mt) });
     std::string dll = std::string(lname) + ".dll";
     std::vector<uint8_t> ver = tt_version_synth(dll.c_str());
-    if (!ver.empty()) items.push_back({ 16 /* RT_VERSION */, std::move(ver) });
+    if (!ver.empty()) items.push_back({ 16 /* RT_VERSION */, 1, std::move(ver) });
     if (items.empty()) return {};
 
     const uint32_t nt = (uint32_t)items.size();
@@ -1986,7 +2012,7 @@ static std::vector<uint8_t> builtin_rsrc_build(const char *lname, uint32_t rsrc_
         w32(16u + 8u * i, items[i].type_id);
         w32(16u + 8u * i + 4u, type_dir[i] | 0x80000000u);
         w16(type_dir[i] + 14u, 1);
-        w32(type_dir[i] + 16u, 1);   /* resource name ID 1 */
+        w32(type_dir[i] + 16u, items[i].name_id);
         w32(type_dir[i] + 20u, name_dir[i] | 0x80000000u);
         w16(name_dir[i] + 14u, 1);
         w32(name_dir[i] + 16u, 0x0409);   /* en-US */
@@ -3509,10 +3535,12 @@ bool tt_loader::search_dll(const char *name, char *out, size_t outsz, bool syste
     snprintf(fname, sizeof fname, "%s", name);
     if (!strchr(fname, '.')) strncat(fname, ".dll", sizeof fname - strlen(fname) - 1);
     DWORD lf = load_flags & 0x1f00;
+    /* no LOAD_LIBRARY_SEARCH_* flags: SetDefaultDllDirectories' choice, for all three kinds of directory (Windows) */
+    if (!lf && !(load_flags & 8)) lf = tt_default_dll_dirs() & 0x1e00;
     if (lf & 0x1000) lf |= 0xe00;
-    /* AddDllDirectory's directories only with USER_DIRS, from the flags or SetDefaultDllDirectories; SetDllDirectory's
-     * also in the standard search (Windows; bug: a plain LoadLibrary searched AddDllDirectory's too) */
-    bool app_dir = lf ? (lf & 0x200) : !(load_flags & 8), user_dirs = lf ? (lf & 0x400) : (tt_default_dll_dirs() & 0x1400),
+    /* AddDllDirectory's directories only with USER_DIRS; SetDllDirectory's also in the standard search (Windows;
+     * bug: a plain LoadLibrary searched AddDllDirectory's too) */
+    bool app_dir = lf ? (lf & 0x200) : !(load_flags & 8), user_dirs = lf & 0x400,
          set_dir = !lf || user_dirs, sys_dirs = !lf || (lf & 0x800);
     if (system) app_dir = user_dirs = set_dir = false, sys_dirs = true;
     if (!system && load_dir && file_exists_ci(load_dir, fname, out, outsz)) return true;
@@ -3859,12 +3887,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
     if (!only_builtin) {
         bool sys_path = false;
         if (by_path) {
-            char *up = (name[0] == '/') ? strdup(name) : tt_win_to_unix(name);
-            /* a file name without an extension gets ".dll", by path too (Windows; a trailing dot keeps it bare). The
-             * program's name decides: the path conversion drops a trailing dot */
-            const char *bn = name;
-            for (const char *q = name; *q; q++) if (*q == '\\' || *q == '/') bn = q + 1;
-            if (up && !strchr(bn, '.')) { char *x = (char *)realloc(up, strlen(up) + 5); if (x) strcat(up = x, ".dll"); }
+            char *up = dll_unix_path(name);
             sys_path = up && in_system_dir(up);
             if (up && access(up, R_OK) == 0) { snprintf(path, sizeof path, "%s", up); have_file = true; }
             if (have_file && !TT_64) wow64_dll_redirect(path, sizeof path);

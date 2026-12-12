@@ -786,6 +786,29 @@ bool validate_xml_query(const std::u16string &q)
     return true;
 }
 
+/* an XPath event query outside a QueryList: [/[/]] then "*" or a name (Event, System, ...), predicates with balanced
+ * brackets, parentheses and quotes; anything else is ERROR_EVT_INVALID_QUERY (Windows 26100: "!!bad", oracle
+ * p13.scm.evt.query_bad_xpath). An empty query is every event. shortcut: a syntax check only, the query
+ * is not evaluated; upgrade when events are filtered */
+bool xpath_query_ok(const std::u16string &t)
+{
+    if (t.empty()) return true;
+    size_t i = 0;
+    while (i < t.size() && i < 2 && t[i] == u'/') i++;
+    auto alpha = [](char16_t c) { return (c >= u'a' && c <= u'z') || (c >= u'A' && c <= u'Z') || c == u'_'; };
+    if (i >= t.size() || !(t[i] == u'*' || alpha(t[i]))) return false;
+    int depth = 0;
+    char16_t quote = 0;
+    for (; i < t.size(); i++) {
+        char16_t c = t[i];
+        if (quote) { if (c == quote) quote = 0; continue; }
+        if (c == u'\'' || c == u'"') quote = c;
+        else if (c == u'[' || c == u'(') depth++;
+        else if ((c == u']' || c == u')') && --depth < 0) return false;
+    }
+    return !quote && !depth;
+}
+
 bool validate_bookmark_xml(const std::u16string &xml)
 {
     std::u16string t = trim_u16(xml);
@@ -2108,6 +2131,7 @@ static WINAPI BOOL tt_EvtClose(HANDLE object)
         tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
+    tt_set_last_error(ERROR_SUCCESS);   /* Windows 26100 clears it (oracle p13.scm.evt.close) */
     return TRUE;
 }
 
@@ -2183,6 +2207,7 @@ static WINAPI BOOL tt_EvtNextChannelPath(HANDLE channel_enum, DWORD buf_size, WC
     }
     obj->cursor++;
     pthread_mutex_unlock(&obj->lock);
+    tt_set_last_error(ERROR_SUCCESS);   /* Windows 26100 clears it (oracle p13.scm.evt.next) */
     return TRUE;
 }
 
@@ -2711,6 +2736,10 @@ static WINAPI BOOL tt_EvtExportLog(HANDLE session, const WCHAR *path, const WCHA
             tt_set_last_error(ERROR_EVT_MALFORMED_XML_TEXT_);
             return FALSE;
         }
+        if ((qt.empty() || qt.front() != u'<') && !xpath_query_ok(qt)) {
+            tt_set_last_error(ERROR_EVT_INVALID_QUERY_);
+            return FALSE;
+        }
     }
 
     if (path) {
@@ -2739,7 +2768,7 @@ static WINAPI BOOL tt_EvtExportLog(HANDLE session, const WCHAR *path, const WCHA
         }
     } else {
         if (!validate_xml_query(q_str)) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            tt_set_last_error(src_kind == EVT_EXPORT_CHANNEL_PATH ? (DWORD)ERROR_EVT_INVALID_CHANNEL_PATH_ : (DWORD)ERROR_INVALID_PARAMETER);
             return FALSE;
         }
     }
@@ -2812,6 +2841,10 @@ static WINAPI HANDLE tt_EvtQuery(HANDLE session, const WCHAR *path, const WCHAR 
             tt_set_last_error(ERROR_EVT_MALFORMED_XML_TEXT_);
             return nullptr;
         }
+        if ((qt.empty() || qt.front() != u'<') && !xpath_query_ok(qt)) {
+            tt_set_last_error(ERROR_EVT_INVALID_QUERY_);
+            return nullptr;
+        }
     }
 
     auto obj = std::make_shared<EvtObj>(EvtKind::Query);
@@ -2846,8 +2879,8 @@ static WINAPI HANDLE tt_EvtQuery(HANDLE session, const WCHAR *path, const WCHAR 
             obj->query_statuses.push_back(ERROR_SUCCESS);
         }
     } else {
-        if (!validate_xml_query(q_str)) {
-            tt_set_last_error(ERROR_INVALID_PARAMETER);
+        if (!validate_xml_query(q_str)) {   /* no path and no QueryList: a channel query names no channel */
+            tt_set_last_error(src_kind == EVT_QUERY_CHANNEL_PATH ? (DWORD)ERROR_EVT_INVALID_CHANNEL_PATH_ : (DWORD)ERROR_INVALID_PARAMETER);
             return nullptr;
         }
         obj->query_names.push_back(u"Application");
@@ -3139,7 +3172,7 @@ static WINAPI HANDLE tt_EvtCreateRenderContext(DWORD value_paths_count, const WC
     obj->rc_flags = flags;
     obj->rc_paths = std::move(paths);
     HANDLE h = alloc_handle(std::move(obj));
-    if (!h) tt_set_last_error(ERROR_OUTOFMEMORY);
+    tt_set_last_error(h ? ERROR_SUCCESS : ERROR_OUTOFMEMORY);   /* success clears it (p13.scm.evt.ctx_system) */
     return h;
 }
 
@@ -3314,6 +3347,10 @@ static WINAPI HANDLE tt_EvtSubscribe(HANDLE session, HANDLE signal_event, const 
         if (!qt.empty() && qt.front() == u'<' && !validate_xml_query(qt)) {
             set_extended_status(u"Malformed structured XML query");
             tt_set_last_error(ERROR_EVT_MALFORMED_XML_TEXT_);
+            return nullptr;
+        }
+        if ((qt.empty() || qt.front() != u'<') && !xpath_query_ok(qt)) {
+            tt_set_last_error(ERROR_EVT_INVALID_QUERY_);
             return nullptr;
         }
     }

@@ -366,6 +366,9 @@ EXPORT_TOMBSTONE_ALLOWLIST: Set[Tuple[str, str, str]] = {
     ("src/msvcrt.cpp", "ucrtbase", "__p__timezone"),
     ("src/msvcrt.cpp", "ucrtbase", "__p__daylight"),
     ("src/msvcrt.cpp", "ucrtbase", "__p__dstbias"),
+    # header-inline in the UCRT, no export (Windows 26100 golden p13.crt.export.*)
+    ("src/msvcrt_printf.cpp", "ucrtbase", "_snprintf_s"),
+    ("src/msvcrt_printf.cpp", "ucrtbase", "_snwprintf_s"),
 }
 
 

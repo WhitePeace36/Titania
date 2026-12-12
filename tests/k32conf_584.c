@@ -345,6 +345,12 @@ static void dllmain_fault(void)
     CHECK(!LoadLibraryA("k32conf_584_fault.dll") && GetLastError() == ERROR_DLL_INIT_FAILED);
     CHECK(!GetModuleHandleA("k32conf_584_fault.dll"));
     CHECK(ldr_load && ldr_load(NULL, NULL, &us, &m) == (LONG)0xC0000142 /* STATUS_DLL_INIT_FAILED */ && !m);
+    {   /* IMAGE_FILE_EXECUTABLE_IMAGE in *flags (kernelbase's DONT_RESOLVE_DLL_REFERENCES): no DllMain, so it loads */
+        ULONG fl = 2;
+        m = NULL;
+        CHECK(ldr_load && ldr_load(NULL, &fl, &us, &m) == 0 && m);
+        if (m) CHECK(FreeLibrary(m) && !GetModuleHandleA("k32conf_584_fault.dll"));
+    }
     m = LoadLibraryA("fakedll.dll");   /* loading still works */
     CHECK(m != NULL);
     if (m) FreeLibrary(m);

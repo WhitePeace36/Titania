@@ -330,6 +330,9 @@ static const topo &get_topo_full(void)
     if (!__atomic_compare_exchange_n(&t.full, &expected, nf, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { delete nf; return *expected; }
     return *nf;
 }
+/* a NUMA node the *Numa allocation and mapping calls take: one GetLogicalProcessorInformation(Ex) reports (sysfs), or
+ * NUMA_NO_PREFERRED_NODE. shortcut: the GetNuma* queries still model one node; give them sysfs' nodes when a game needs it */
+bool tt_numa_node_ok(DWORD node) { return node == 0xFFFFFFFF || node < get_topo_full().nodes.size(); }
 static topo *topo_build(void)
 {
     topo *nt = new topo();

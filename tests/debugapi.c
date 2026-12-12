@@ -385,7 +385,7 @@ static void test_not_debugged(void)
     SetLastError(0xdeadbeef);
     CHECK(!WaitForDebugEvent(&ev, 0) && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0xdeadbeef);
-    CHECK(!ContinueDebugEvent(GetCurrentProcessId(), GetCurrentThreadId(), DBG_CONTINUE) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!ContinueDebugEvent(GetCurrentProcessId(), GetCurrentThreadId(), DBG_CONTINUE) && GetLastError() == ERROR_INVALID_HANDLE);   /* NtDebugContinue(NULL), oracle p13.dbgloop.continue_no_object */
     SetLastError(0xdeadbeef);
     CHECK(!DebugActiveProcess(GetCurrentProcessId()));   /* never oneself */
     SetLastError(0xdeadbeef);

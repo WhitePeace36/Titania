@@ -864,7 +864,7 @@ static WINAPI BOOL tt_wglSetPixelFormat(HDC dc, int i, const PFD *p)
     (void)p;
     if (!gl_ready()) { tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT); return FALSE; }
     HWND w = format_window(dc);
-    if (!w || i < 1 || i > (int)fmts.size()) { tt_set_last_error(w ? (DWORD)ERROR_INVALID_PIXEL_FORMAT : (DWORD)ERROR_INVALID_HANDLE); return FALSE; }
+    if (!w || i < 1 || i > (int)fmts.size()) { tt_set_last_error(w ? (DWORD)ERROR_INVALID_PARAMETER : (DWORD)ERROR_INVALID_HANDLE); return FALSE; }
     pthread_mutex_lock(&gl_lock);
     auto it = win_format.find(w);
     BOOL ok = it == win_format.end() || it->second == i;   /* a window's pixel format is set once */
@@ -881,8 +881,7 @@ static WINAPI int tt_wglGetPixelFormat(HDC dc)
     auto it = win_format.find(w);
     int r = it == win_format.end() ? 0 : it->second;
     pthread_mutex_unlock(&gl_lock);
-    if (!r) tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT);
-    return r;
+    return r;   /* 0: none set yet, the last error untouched (Windows) */
 }
 
 /* WGL_ARB_pixel_format */
@@ -1099,6 +1098,8 @@ static WINAPI void *tt_wglCreateContext(HDC dc)
     if (!valid_dc(dc)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     /* the newest compatibility-profile version, like a Windows ICD */
     int fmt = dc ? tt_wglGetPixelFormat(dc) : 0;
+    /* a window without a pixel format (SetPixelFormat first), as on Windows */
+    if (!fmt && dc && format_window(dc)) { tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT); return nullptr; }
     glctx *c = create_ctx(nullptr, { EGL_NONE }, EGL_OPENGL_API, fmt, nullptr);
     if (!c) { tt_set_last_error(ERROR_INVALID_PIXEL_FORMAT); return nullptr; }
     return c;
@@ -1403,9 +1404,11 @@ static WINAPI void *tt_wglGetProcAddress(const char *name)
     size_t len = 0;
     if (!name || !tt_safe_strnlen(name, 1, 256, &len) || len == 0 || len >= 256 || !gl_ready()) return nullptr;
     for (auto &e : wgl_ext) if (!strcmp(e.name, name)) return e.fn;
-    if (const char *req = required_gl_ext(name); req && !gl_ctx_has_ext(req)) return nullptr;
-    const gl_func *f = gl_find(name);
-    return f && *f->host != (void *)gl_noop ? f->thunk : nullptr;
+    const char *req = required_gl_ext(name);
+    const gl_func *f = req && !gl_ctx_has_ext(req) ? nullptr : gl_find(name);
+    if (f && *f->host != (void *)gl_noop) return f->thunk;
+    tt_set_last_error(ERROR_PROC_NOT_FOUND);
+    return nullptr;
 }
 static WINAPI void *tt_wglGetDefaultProcAddress(const char *name)
 {

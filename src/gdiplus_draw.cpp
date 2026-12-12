@@ -1198,15 +1198,17 @@ GpGraphics *new_hdc_graphics(HDC hdc)
 }
 static WINAPI GpStatus tt_GdipCreateFromHDC(HDC hdc, GpGraphics **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = nullptr;
     if (!hdc) return OutOfMemory;   /* Windows */
     *out = new_hdc_graphics(hdc);
     return Ok;
 }
-static WINAPI GpStatus tt_GdipCreateFromHDC2(HDC hdc, HANDLE dev, GpGraphics **out) { (void)dev; return tt_GdipCreateFromHDC(hdc, out); }
+static WINAPI GpStatus tt_GdipCreateFromHDC2(HDC hdc, HANDLE dev, GpGraphics **out) { if (!gp_initialized()) return GdiplusNotInitialized; (void)dev; return tt_GdipCreateFromHDC(hdc, out); }
 static WINAPI GpStatus tt_GdipCreateFromHWND(HWND hwnd, GpGraphics **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = nullptr;
     HDC dc = gdi().GetDC(hwnd);
@@ -1234,6 +1236,7 @@ static WINAPI GpStatus tt_GdipGetImageGraphicsContext(GpImage *img, GpGraphics *
 }
 static WINAPI GpStatus tt_GdipCreateBitmapFromGraphics(INT w, INT h, GpGraphics *g, GpBitmap **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!g || !out || w <= 0 || h <= 0) return InvalidParameter; GP_LOCK(g);
     *out = nullptr;
     GpStatus st = gp_bitmap_new((UINT)w, (UINT)h, PF_32bppPARGB, out);
@@ -1393,9 +1396,10 @@ static WINAPI GpStatus tt_GdipRestoreGraphics(GpGraphics *g, UINT state)
 }
 
 /* ---------------------------------------------------------------- transforms */
-static WINAPI GpStatus tt_GdipCreateMatrix(GpMatrix **out) { if (!out) return InvalidParameter; *out = new (std::nothrow) GpMatrix(); return *out ? Ok : OutOfMemory; }
+static WINAPI GpStatus tt_GdipCreateMatrix(GpMatrix **out) { if (!gp_initialized()) return GdiplusNotInitialized; if (!out) return InvalidParameter; *out = new (std::nothrow) GpMatrix(); return *out ? Ok : OutOfMemory; }
 static WINAPI GpStatus tt_GdipCreateMatrix2(REAL a, REAL b, REAL c, REAL d, REAL e, REAL f, GpMatrix **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = nullptr;
     GpMatrix *m = new (std::nothrow) GpMatrix();
@@ -1466,7 +1470,7 @@ static WINAPI GpStatus tt_GdipRotateWorldTransform(GpGraphics *g, REAL a, INT or
 static WINAPI GpStatus tt_GdipMultiplyWorldTransform(GpGraphics *g, const GpMatrix *m, INT order) { if (!g || !m || !order_ok(order)) return InvalidParameter; GP_LOCK(g); apply(g->st.world, *m, order); return Ok; }
 
 /* ---------------------------------------------------------------- brushes and pens */
-static WINAPI GpStatus tt_GdipCreateSolidFill(ARGB c, GpBrush **out) { if (!out) return InvalidParameter; *out = nullptr; GpBrush *b = new (std::nothrow) GpBrush(); if (!b) return OutOfMemory; b->color = c; *out = b; return Ok; }
+static WINAPI GpStatus tt_GdipCreateSolidFill(ARGB c, GpBrush **out) { if (!gp_initialized()) return GdiplusNotInitialized; if (!out) return InvalidParameter; *out = nullptr; GpBrush *b = new (std::nothrow) GpBrush(); if (!b) return OutOfMemory; b->color = c; *out = b; return Ok; }
 static WINAPI GpStatus tt_GdipGetSolidFillColor(GpBrush *b, ARGB *c) { if (!b || !c || b->type != BrushTypeSolidColor) return InvalidParameter; *c = b->color; return Ok; }
 static WINAPI GpStatus tt_GdipSetSolidFillColor(GpBrush *b, ARGB c) { if (!b || b->type != BrushTypeSolidColor) return InvalidParameter; b->color = c; return Ok; }
 static WINAPI GpStatus tt_GdipGetBrushType(GpBrush *b, INT *t) { if (!b || !t) return InvalidParameter; *t = b->type; return Ok; }
@@ -1496,6 +1500,7 @@ static GpBrush *new_line_brush(const GpRectF &r, ARGB c1, ARGB c2, INT wrap)
 }
 static WINAPI GpStatus tt_GdipCreateLineBrush(const GpPointF *p1, const GpPointF *p2, ARGB c1, ARGB c2, INT wrap, GpBrush **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!p1 || !p2 || !out || wrap == WrapModeClamp) return InvalidParameter;   /* Windows: a gradient brush cannot clamp */
     if (p1->X == p2->X && p1->Y == p2->Y) return OutOfMemory;   /* Windows */
     GpRectF r = { std::min(p1->X, p2->X), std::min(p1->Y, p2->Y), fabsf(p1->X - p2->X), fabsf(p1->Y - p2->Y) };
@@ -1508,12 +1513,14 @@ static WINAPI GpStatus tt_GdipCreateLineBrush(const GpPointF *p1, const GpPointF
 }
 static WINAPI GpStatus tt_GdipCreateLineBrushI(const GpPoint *p1, const GpPoint *p2, ARGB c1, ARGB c2, INT wrap, GpBrush **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!p1 || !p2) return InvalidParameter;
     GpPointF a = { (REAL)p1->X, (REAL)p1->Y }, b = { (REAL)p2->X, (REAL)p2->Y };
     return tt_GdipCreateLineBrush(&a, &b, c1, c2, wrap, out);
 }
 static WINAPI GpStatus tt_GdipCreateLineBrushFromRectWithAngle(const GpRectF *r, ARGB c1, ARGB c2, REAL angle, BOOL scalable, INT wrap, GpBrush **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!r || !out || wrap == WrapModeClamp) return InvalidParameter;   /* Windows: only WrapModeClamp is rejected */
     if (!r->Width || !r->Height) return OutOfMemory;
     double a = fmod(angle, 360);
@@ -1545,6 +1552,7 @@ static WINAPI GpStatus tt_GdipCreateLineBrushFromRectWithAngle(const GpRectF *r,
 }
 static WINAPI GpStatus tt_GdipCreateLineBrushFromRectWithAngleI(const GpRect *r, ARGB c1, ARGB c2, REAL angle, BOOL scalable, INT wrap, GpBrush **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!r) return InvalidParameter;
     GpRectF f = { (REAL)r->X, (REAL)r->Y, (REAL)r->Width, (REAL)r->Height };
     return tt_GdipCreateLineBrushFromRectWithAngle(&f, c1, c2, angle, scalable, wrap, out);
@@ -1552,12 +1560,14 @@ static WINAPI GpStatus tt_GdipCreateLineBrushFromRectWithAngleI(const GpRect *r,
 /* LinearGradientMode: Horizontal 0, Vertical 1, ForwardDiagonal 2, BackwardDiagonal 3 */
 static WINAPI GpStatus tt_GdipCreateLineBrushFromRect(const GpRectF *r, ARGB c1, ARGB c2, INT mode, INT wrap, GpBrush **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!r || !out || mode < 0 || mode > 3) return InvalidParameter;
     static const REAL angles[4] = { 0, 90, 45, 135 };
     return tt_GdipCreateLineBrushFromRectWithAngle(r, c1, c2, angles[mode], TRUE, wrap, out);
 }
 static WINAPI GpStatus tt_GdipCreateLineBrushFromRectI(const GpRect *r, ARGB c1, ARGB c2, INT mode, INT wrap, GpBrush **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!r) return InvalidParameter;
     GpRectF f = { (REAL)r->X, (REAL)r->Y, (REAL)r->Width, (REAL)r->Height };
     return tt_GdipCreateLineBrushFromRect(&f, c1, c2, mode, wrap, out);
@@ -1578,6 +1588,7 @@ static WINAPI GpStatus tt_GdipSetLineColors(GpBrush *b, ARGB c1, ARGB c2)
 /* hatch brushes: an 8x8 pattern in device pixels from the rendering origin (no world transform) */
 static WINAPI GpStatus tt_GdipCreateHatchBrush(INT style, ARGB fore, ARGB back, GpBrush **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out || style < HatchStyleMin || style > HatchStyleMax) return InvalidParameter;
     *out = nullptr;
     GpBrush *b = new (std::nothrow) GpBrush();
@@ -1604,6 +1615,7 @@ static WINAPI GpStatus tt_GdipCreatePen1(ARGB c, REAL w, INT unit, GpPen **out)
 }
 static WINAPI GpStatus tt_GdipCreatePen2(GpBrush *b, REAL w, INT unit, GpPen **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!b || !out || !pen_unit_ok(unit)) return InvalidParameter;
     *out = nullptr;
     GpPen *p = new (std::nothrow) GpPen();
@@ -1725,6 +1737,7 @@ static WINAPI GpStatus tt_GdipGetPenCustomStartCap(GpPen *p, GpCustomLineCap **c
 static WINAPI GpStatus tt_GdipGetPenCustomEndCap(GpPen *p, GpCustomLineCap **c) { if (!p || !c) return InvalidParameter; return get_custom(p->custom_end, c); }
 static WINAPI GpStatus tt_GdipCreateCustomLineCap(GpPath *fill, GpPath *stroke, INT base, REAL inset, GpCustomLineCap **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out || (!fill && !stroke) || (!basic_cap(base) && base != LineCapCustom) || !isfinite(inset)) return InvalidParameter;
     *out = nullptr;
     if (!stroke && fill && !fill->pts.empty()) {
@@ -1780,6 +1793,7 @@ static WINAPI GpStatus tt_GdipGetCustomLineCapWidthScale(GpCustomLineCap *c, REA
 static void arrow_update(GpCustomLineCap *c) { c->base_inset = c->arrow_w != 0 ? c->arrow_h / c->arrow_w : 0; }
 static WINAPI GpStatus tt_GdipCreateAdjustableArrowCap(REAL h, REAL w, BOOL fill, GpCustomLineCap **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out || !isfinite(h) || !isfinite(w)) return InvalidParameter;
     GpCustomLineCap *c = new (std::nothrow) GpCustomLineCap();
     if (!c) return OutOfMemory;
@@ -1955,7 +1969,7 @@ static WINAPI GpStatus tt_GdipDrawEllipse(GpGraphics *g, GpPen *pen, REAL x, REA
 static WINAPI GpStatus tt_GdipDrawEllipseI(GpGraphics *g, GpPen *pen, INT x, INT y, INT w, INT h) { return tt_GdipDrawEllipse(g, pen, (REAL)x, (REAL)y, (REAL)w, (REAL)h); }
 
 /* ================================================================== images */
-static WINAPI GpStatus tt_GdipCreateImageAttributes(GpImageAttributes **out) { if (!out) return InvalidParameter; *out = new (std::nothrow) GpImageAttributes(); return *out ? Ok : OutOfMemory; }
+static WINAPI GpStatus tt_GdipCreateImageAttributes(GpImageAttributes **out) { if (!gp_initialized()) return GdiplusNotInitialized; if (!out) return InvalidParameter; *out = new (std::nothrow) GpImageAttributes(); return *out ? Ok : OutOfMemory; }
 static WINAPI GpStatus tt_GdipCloneImageAttributes(GpImageAttributes *a, GpImageAttributes **out) { if (!out) return InvalidParameter; *out = nullptr; if (!a) return InvalidParameter; *out = new (std::nothrow) GpImageAttributes(*a); return *out ? Ok : OutOfMemory; }
 static WINAPI GpStatus tt_GdipDisposeImageAttributes(GpImageAttributes *a) { if (!a) return InvalidParameter; delete a; return Ok; }
 /* ColorMatrixFlags: Default 0, SkipGrays 1, AltGray 2 */
@@ -2133,20 +2147,23 @@ static GpStatus new_texture(GpImage *img, const GpImageAttributes *a, INT wrap, 
 }
 static WINAPI GpStatus tt_GdipCreateTexture(GpImage *img, INT wrap, GpBrush **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!img) return InvalidParameter;
     if (img->type != ImageTypeBitmap) return NotImplemented;
     GpBitmap *b = (GpBitmap *)img;
     return new_texture(img, nullptr, wrap, 0, 0, (REAL)b->w, (REAL)b->h, out);
 }
-static WINAPI GpStatus tt_GdipCreateTexture2(GpImage *img, INT wrap, REAL x, REAL y, REAL w, REAL h, GpBrush **out) { return new_texture(img, nullptr, wrap, x, y, w, h, out); }
-static WINAPI GpStatus tt_GdipCreateTexture2I(GpImage *img, INT wrap, INT x, INT y, INT w, INT h, GpBrush **out) { return new_texture(img, nullptr, wrap, (REAL)x, (REAL)y, (REAL)w, (REAL)h, out); }
+static WINAPI GpStatus tt_GdipCreateTexture2(GpImage *img, INT wrap, REAL x, REAL y, REAL w, REAL h, GpBrush **out) { if (!gp_initialized()) return GdiplusNotInitialized; return new_texture(img, nullptr, wrap, x, y, w, h, out); }
+static WINAPI GpStatus tt_GdipCreateTexture2I(GpImage *img, INT wrap, INT x, INT y, INT w, INT h, GpBrush **out) { if (!gp_initialized()) return GdiplusNotInitialized; return new_texture(img, nullptr, wrap, (REAL)x, (REAL)y, (REAL)w, (REAL)h, out); }
 /* ImageAttributes: their wrap mode and color matrix; none: tiled */
 static WINAPI GpStatus tt_GdipCreateTextureIA(GpImage *img, const GpImageAttributes *a, REAL x, REAL y, REAL w, REAL h, GpBrush **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     return new_texture(img, a, a ? a->wrap : WrapModeTile, x, y, w, h, out);
 }
 static WINAPI GpStatus tt_GdipCreateTextureIAI(GpImage *img, const GpImageAttributes *a, INT x, INT y, INT w, INT h, GpBrush **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     return tt_GdipCreateTextureIA(img, a, (REAL)x, (REAL)y, (REAL)w, (REAL)h, out);
 }
 static GpBrush *texture(GpBrush *b) { return b && b->type == BrushTypeTextureFill ? b : nullptr; }
@@ -2310,6 +2327,7 @@ bool gp_collection_has(const GpFontCollection *c, const WCHAR *name, WCHAR canon
 bool gp_collection_private(const GpFontCollection *c);
 static WINAPI GpStatus tt_GdipCreateFontFamilyFromName(const WCHAR *name, const GpFontCollection *collection, GpFontFamily **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = nullptr;
     if (!name) return InvalidParameter;
@@ -2352,6 +2370,7 @@ static WINAPI GpStatus tt_GdipGetFamilyName(const GpFontFamily *f, WCHAR *name, 
 }
 static WINAPI GpStatus tt_GdipCreateFont(const GpFontFamily *fam, REAL size, INT style, INT unit, GpFont **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!fam || !out || !(size > 0) || unit == UnitDisplay || unit < UnitWorld || unit > UnitMillimeter) return InvalidParameter;
     *out = nullptr;
     GpFont *f = new (std::nothrow) GpFont();
@@ -2362,6 +2381,7 @@ static WINAPI GpStatus tt_GdipCreateFont(const GpFontFamily *fam, REAL size, INT
 }
 static WINAPI GpStatus tt_GdipCreateFontFromLogfontW(HDC hdc, const LOGFONTW_ *lf, GpFont **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!hdc || !lf || !out) return InvalidParameter;
     *out = nullptr;
     GpFont *f = new (std::nothrow) GpFont();
@@ -2376,6 +2396,7 @@ static WINAPI GpStatus tt_GdipCreateFontFromLogfontW(HDC hdc, const LOGFONTW_ *l
 }
 static WINAPI GpStatus tt_GdipCreateFontFromLogfontA(HDC hdc, const LOGFONTA_ *lf, GpFont **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!hdc || !lf || !out) return InvalidParameter;
     LOGFONTW_ w;
     memcpy(&w, lf, offsetof(LOGFONTA_, lfFaceName));
@@ -2385,6 +2406,7 @@ static WINAPI GpStatus tt_GdipCreateFontFromLogfontA(HDC hdc, const LOGFONTA_ *l
 }
 static WINAPI GpStatus tt_GdipCreateFontFromDC(HDC hdc, GpFont **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!hdc || !out) return InvalidParameter;
     const Gdi &f = gdi();
     HANDLE font = f.GetCurrentObject(hdc, 6 /* OBJ_FONT */);
@@ -2681,6 +2703,7 @@ static WINAPI GpStatus tt_GdipGetLogFontW(GpFont *font, GpGraphics *g, LOGFONTW_
 /* ---------------------------------------------------------------- string formats */
 static WINAPI GpStatus tt_GdipCreateStringFormat(INT flags, WORD lang, GpStringFormat **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     (void)lang;
     if (!out) return InvalidParameter;
     *out = nullptr;

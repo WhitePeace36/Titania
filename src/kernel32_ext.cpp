@@ -2622,9 +2622,10 @@ static WINAPI BOOL tt_GetNumaNodeNumberFromHandle(HANDLE h, USHORT *node)
     *node = 0;
     return TRUE;
 }
+bool tt_numa_node_ok(DWORD node);   /* kernel32_sysinfo.cpp */
 static WINAPI void *tt_VirtualAllocExNuma(HANDLE p, void *a, SIZE_T n, DWORD type, DWORD prot, DWORD node)
 {
-    if (node && node != 0xFFFFFFFFu /* NUMA_NO_PREFERRED_NODE */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }   /* past the one node */
+    if (!tt_numa_node_ok(node)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     typedef void *(WINAPI *vae_t)(HANDLE, void *, SIZE_T, DWORD, DWORD);
     static void *vae_slot_; vae_t const vae = (vae_t)tt_cached_builtin(&vae_slot_, "kernel32", "VirtualAllocEx");
     return vae(p, a, n, type, prot);
@@ -2769,11 +2770,13 @@ static WINAPI BOOL tt_QueryMemoryResourceNotification(HANDLE h, BOOL *state)
 }
 
 /* ------------------------------------------------------------------ extended processor state (XState) */
-/* Contexts carry the legacy x87/SSE state (FXSAVE in CONTEXT.FltSave); AVX and later XSAVE
- * components are not saved, so only features 0 and 1 are enabled and CONTEXT_XSTATE is refused. */
+/* The enabled features are what the OS turned on in XCR0, as on Windows: x87, SSE and AVX when the host
+ * saves the YMM registers (the PF_AVX_INSTRUCTIONS_AVAILABLE test). Contexts carry only the legacy
+ * x87/SSE state (FXSAVE in CONTEXT.FltSave), so CONTEXT_XSTATE stays refused. */
 #define CONTEXT_XSTATE_ (CONTEXT_ARCH | 0x40)
-static WINAPI DWORD64 tt_GetEnabledXStateFeatures(void) { return 3; }
-static WINAPI ULONG64 tt_RtlGetEnabledExtendedFeatures(ULONG64 mask) { return mask & 3; }
+extern BOOL tt_processor_feature(DWORD f);
+static WINAPI DWORD64 tt_GetEnabledXStateFeatures(void) { return tt_processor_feature(39 /* PF_AVX_INSTRUCTIONS_AVAILABLE */) ? 7 : 3; }
+static WINAPI ULONG64 tt_RtlGetEnabledExtendedFeatures(ULONG64 mask) { return mask & tt_GetEnabledXStateFeatures(); }
 static BOOL init_context(void *buf, DWORD flags, CONTEXT **ctx, DWORD *len)
 {
     if (!len) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
@@ -3328,11 +3331,22 @@ static WINAPI void tt_DsRoleFreeMemory(void *p) { if (p) tt_heap_free(p); }
 /* ------------------------------------------------------------------ userenv */
 
 static WINAPI BOOL tt_GetProfileType(DWORD *flags) { if (!flags) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); *flags = 0; /* a local profile */ return TRUE; }
+/* the token a userenv call names: NULL is the caller's own user, anything else must be a token
+ * (GetTokenInformation's error otherwise: a bogus handle is ERROR_INVALID_HANDLE, as on Windows) */
+static bool userenv_token_ok(HANDLE token)
+{
+    if (!token) return true;
+    typedef BOOL (WINAPI *gti_t)(HANDLE, int, void *, DWORD, DWORD *);
+    static void *gti_slot_; gti_t const gti = (gti_t)tt_cached_builtin(&gti_slot_, "advapi32", "GetTokenInformation");
+    DWORD type = 0, n = 0;
+    return gti && gti(token, 8 /* TokenType */, &type, sizeof type, &n);
+}
 /* the current environment as a block (CREATE_UNICODE_ENVIRONMENT), freed by DestroyEnvironmentBlock */
 static WINAPI BOOL tt_CreateEnvironmentBlock(void **env, HANDLE token, BOOL inherit)
 {
-    (void)token;
     if (!env || !tt_mem_writable(env, sizeof(*env))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    *env = NULL;
+    if (!userenv_token_ok(token)) return FALSE;
     typedef WCHAR *(WINAPI *ges_t)(void);
     typedef BOOL (WINAPI *fes_t)(WCHAR *);
     static void *ges_slot_; ges_t const ges = (ges_t)tt_cached_builtin(&ges_slot_, "kernel32", "GetEnvironmentStringsW");
@@ -3418,8 +3432,8 @@ static WINAPI BOOL tt_DestroyEnvironmentBlock(void *env)
  * else ERROR_INSUFFICIENT_BUFFER. EdgeUpdate's downloader delay-loads the W function. */
 static WINAPI BOOL tt_ExpandEnvironmentStringsForUserW(HANDLE token, const WCHAR *src, WCHAR *dst, DWORD size)
 {
-    (void)token;
     if (!src || !dst) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!userenv_token_ok(token)) return FALSE;
     typedef DWORD (WINAPI *exp_t)(const WCHAR *, WCHAR *, DWORD);
     static void *ex_slot_; exp_t const ex = (exp_t)tt_cached_builtin(&ex_slot_, "kernel32", "ExpandEnvironmentStringsW");
     DWORD need = ex(src, NULL, 0);
@@ -3429,8 +3443,8 @@ static WINAPI BOOL tt_ExpandEnvironmentStringsForUserW(HANDLE token, const WCHAR
 }
 static WINAPI BOOL tt_ExpandEnvironmentStringsForUserA(HANDLE token, const char *src, char *dst, DWORD size)
 {
-    (void)token;
     if (!src || !dst) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!userenv_token_ok(token)) return FALSE;
     typedef DWORD (WINAPI *exp_t)(const char *, char *, DWORD);
     static void *ex_slot_; exp_t const ex = (exp_t)tt_cached_builtin(&ex_slot_, "kernel32", "ExpandEnvironmentStringsA");
     DWORD need = ex(src, NULL, 0);   /* the A function counts one more than it needs */
@@ -3472,7 +3486,8 @@ static BOOL userenv_get_user_profile_dir_w(WCHAR *buf, DWORD *size)
 }
 static WINAPI BOOL tt_GetUserProfileDirectoryW(HANDLE token, WCHAR *buf, DWORD *size)
 {
-    if (!token) return set_error_ret(6 /* ERROR_INVALID_HANDLE */, FALSE);
+    if (!token) return set_error_ret(6 /* ERROR_INVALID_HANDLE */, FALSE);   /* (no NULL here: a token is required) */
+    if (!userenv_token_ok(token)) return FALSE;
     return userenv_get_user_profile_dir_w(buf, size);
 }
 /* S-1-15-2-h1..h7: the first 28 bytes of SHA-256 over the lower-case name (Windows' derivation);
@@ -3612,6 +3627,7 @@ static WINAPI BOOL tt_LoadUserProfileW(HANDLE token, USERENV_PROFILEINFOW_ *info
     if (!token || !info || !tt_mem_writable(info, sizeof(*info)) || info->dwSize != sizeof(*info) ||
         !info->lpUserName || !info->lpUserName[0])
         return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!userenv_token_ok(token)) return FALSE;
     typedef LONG (WINAPI *ro_t)(HANDLE, const WCHAR *, DWORD, DWORD, HANDLE *);
     static void *ro_slot_;
     ro_t const ro = (ro_t)tt_cached_builtin(&ro_slot_, "advapi32", "RegOpenKeyExW");

@@ -1671,9 +1671,9 @@ NTSTATUS tt_vm_working_set(void *buf, SIZE_T len, SIZE_T *ret)
 
 /* ================================================================== kernel32 */
 
+bool tt_numa_node_ok(DWORD node);   /* kernel32_sysinfo.cpp */
 namespace {
 DWORD status_error(NTSTATUS st) { API(conv, "ntdll", RtlNtStatusToDosError, ULONG (WINAPI *RtlNtStatusToDosError_t)(NTSTATUS)); return conv(st); }
-bool numa_ok(DWORD node) { return node == 0 || node == 0xFFFFFFFF; }
 }
 
 static WINAPI void *tt_MapViewOfFile3(HANDLE h, HANDLE process, void *base, ULONG64 offset, SIZE_T size, ULONG type, ULONG prot, EXT_PARAM *params, ULONG count)
@@ -1697,18 +1697,18 @@ static WINAPI void *tt_MapViewOfFileFromApp(HANDLE h, ULONG access, ULONG64 offs
 }
 static WINAPI void *tt_MapViewOfFileExNuma(HANDLE h, DWORD access, DWORD hi, DWORD lo, SIZE_T size, void *base, DWORD node)
 {
-    if (!numa_ok(node)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (!tt_numa_node_ok(node)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     API(mv, "kernel32", MapViewOfFileEx, void *(WINAPI *MapViewOfFileEx_t)(HANDLE, DWORD, DWORD, DWORD, SIZE_T, void *));
     return mv(h, access, hi, lo, size, base);
 }
 static WINAPI void *tt_MapViewOfFileNuma2(HANDLE h, HANDLE process, ULONG64 offset, void *base, SIZE_T size, ULONG type, ULONG prot, ULONG node)
 {
-    if (!numa_ok(node)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (!tt_numa_node_ok(node)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     return tt_MapViewOfFile3(h, process, base, offset, size, type, prot, NULL, 0);
 }
 static HANDLE create_mapping(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, const WCHAR *name, DWORD node)
 {
-    if (!numa_ok(node)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (!tt_numa_node_ok(node)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     API(cfm, "kernel32", CreateFileMappingW, HANDLE (WINAPI *CreateFileMappingW_t)(HANDLE, void *, DWORD, DWORD, DWORD, const WCHAR *));
     return cfm(file, sa, prot, hi, lo, name);
 }

@@ -106,6 +106,7 @@ HANDLE tt_thread_create_native(void *start, void *arg, DWORD *err);   /* process
 #define DBG_REPLY_LATER_           0x40010001u
 #define STATUS_DEBUGGER_INACTIVE_  0xC0000354u
 
+int (*tt_builtin_program_entry(const void *base, const char *unix_exe))(void);   /* builtin_programs.cpp */
 namespace {
 /* the port's records, the same in both runtimes */
 enum { DBGM_EVENT = 1, DBGM_CONTINUE, DBGM_DETACH, DBGM_KILL_ON_EXIT, DBGM_BREAK, DBGM_NEWCHILD, DBGM_ATTACH_DONE };
@@ -323,6 +324,8 @@ void fill_process(dbg_msg *m, DWORD tid, uint64_t teb, uint64_t start, int *img)
     if (tt_main_module) {
         module_info(tt_main_module, &i);
         if (!start) start = (uint64_t)(uintptr_t)tt_main_module->entry;
+        /* a builtin program's stub (cmd.exe etc.) has no PE entry point: its thread starts at the builtin entry */
+        if (!start) start = (uint64_t)(uintptr_t)tt_builtin_program_entry(tt_main_module->base, tt_main_module->unix_path);
     }
     m->a[0] = i.base; m->a[1] = teb; m->a[2] = start; m->a[3] = i.name_ptr; m->a[4] = i.dbg_off; m->a[5] = i.dbg_size;
     snprintf(m->path, sizeof m->path, "%s", i.path.c_str());
@@ -1851,7 +1854,7 @@ static WINAPI BOOL tt_WaitForDebugEventEx(DEBUG_EVENT_ *ev, DWORD ms) { return w
 static WINAPI BOOL tt_ContinueDebugEvent(DWORD pid, DWORD tid, DWORD status)
 {
     HANDLE dbg = tt_DbgUiGetThreadDebugObject();
-    if (!dbg) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!dbg) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }   /* NtDebugContinue(NULL): STATUS_INVALID_HANDLE */
     DBG_CID_ cid = { (HANDLE)(ULONG_PTR)pid, (HANDLE)(ULONG_PTR)tid };
     NTSTATUS st = nt_debug_continue_impl(dbg, &cid, (NTSTATUS)status, false);
     if (st != DBG_ST_SUCCESS) { tt_set_last_error(win32_from_dbg_nt(st)); return FALSE; }
@@ -1859,11 +1862,13 @@ static WINAPI BOOL tt_ContinueDebugEvent(DWORD pid, DWORD tid, DWORD status)
 }
 static WINAPI BOOL tt_DebugActiveProcess(DWORD pid)
 {
+    /* the thread's debug object first, as Windows: it stays when the process cannot be opened (a later
+     * WaitForDebugEvent times out with ERROR_SEM_TIMEOUT, oracle p13.dbgloop.wait_empty_object) */
+    if (NTSTATUS st = tt_DbgUiConnectToDbg()) { tt_set_last_error(win32_from_dbg_nt(st)); return FALSE; }
     if (pid == (DWORD)getpid()) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     HANDLE hp = tt_spawn_open(pid);
     if (!hp) return FALSE;   /* (the last error is set: no process of that id, or one that is not a program's to change) */
     if (!TT_64 && tt_process_is_32bit(hp) == 0) { tt_handle_close(hp); tt_set_last_error(50 /* ERROR_NOT_SUPPORTED */); return FALSE; }
-    if (NTSTATUS st = tt_DbgUiConnectToDbg()) { tt_handle_close(hp); tt_set_last_error(win32_from_dbg_nt(st)); return FALSE; }
     NTSTATUS st = tt_DbgUiDebugActiveProcess(hp);
     tt_handle_close(hp);
     if (st != DBG_ST_SUCCESS) { tt_set_last_error(win32_from_dbg_nt(st)); return FALSE; }

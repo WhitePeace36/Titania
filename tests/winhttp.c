@@ -612,6 +612,12 @@ static void url_tests(void)
     CHECK(WinHttpCrackUrl(L"https://example.com/a/b?c=d", 0, 0, &uc), "crack");
     CHECK(uc.nScheme == INTERNET_SCHEME_HTTPS && uc.nPort == 443 && uc.dwHostNameLength == 11 && uc.dwUrlPathLength == 4 && uc.dwExtraInfoLength == 4, "components");
     CHECK(!WinHttpCrackUrl(L"gopher://x/", 0, 0, &uc) && GetLastError() == ERROR_WINHTTP_UNRECOGNIZED_SCHEME, "unknown scheme");
+    /* no host: ERROR_WINHTTP_INVALID_URL before anything is written; FTP has no default port in WinHTTP (oracle p14.net.winhttp.crack.*) */
+    URL_COMPONENTS nh = { sizeof nh };
+    nh.dwSchemeLength = nh.dwHostNameLength = nh.dwUrlPathLength = 1;
+    SetLastError(0);
+    CHECK(!WinHttpCrackUrl(L"http://", 0, 0, &nh) && GetLastError() == ERROR_WINHTTP_INVALID_URL && nh.nScheme == 0 && nh.dwHostNameLength == 1, "no host");
+    CHECK(WinHttpCrackUrl(L"ftp://h/", 0, 0, &nh) && nh.nScheme == 3 && nh.nPort == 0, "ftp port %u", nh.nPort);
     /* the extra info not asked for: the path carries it (bug: it was dropped, EdgeUpdate's requests lost their query) */
     URL_COMPONENTS up = { sizeof up };
     WCHAR pbuf[64];

@@ -96,6 +96,11 @@ static void test_parse(void)
     CHECK(h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
     h = open_text("nosig.inf", "[a]\nx=1\n", INF_STYLE_WIN4, &line);
     CHECK(h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_WRONG_INF_STYLE);
+    /* an empty file: ERROR_GENERAL_SYNTAX (Windows 26100, oracle p14.xml.inf.open.empty_file); text without a section: wrong style */
+    h = open_text("empty.inf", "", INF_STYLE_WIN4, &line);
+    CHECK(h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_GENERAL_SYNTAX);
+    h = open_text("text.inf", "garbage\n", INF_STYLE_WIN4, &line);
+    CHECK(h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_WRONG_INF_STYLE);
     h = open_text("nosig.inf", "[a]\nx=1\n", INF_STYLE_OLDNT, &line);
     CHECK(h != INVALID_HANDLE_VALUE);
     if (h != INVALID_HANDLE_VALUE) SetupCloseInfFile(h);

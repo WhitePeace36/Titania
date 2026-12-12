@@ -285,6 +285,8 @@ static WINAPI HRESULT tt_VarDateFromStr(const WCHAR *s, LCID lcid, ULONG flags, 
         have_date = true; y = now_st.wYear;
         if (ord == 1) { d = dn[0]; m = dn[1]; } else { m = dn[0]; d = dn[1]; }
     } else if (ndate == 1) return DISP_E_TYPEMISMATCH;
+    /* day and month the other way round when only that is a date ("15/6/2024" in en-US is June 15, Windows 26100) */
+    if (have_date && !month_name && m > 12 && d >= 1 && d <= 12) std::swap(m, d);
     if (!have_date && !have_time) return DISP_E_TYPEMISMATCH;
     if (have_date && (m < 1 || m > 12 || d < 1 || y < 100 || y > 9999 || d > (int64_t)month_days((long)y, (unsigned)m))) return DISP_E_TYPEMISMATCH;
     double days = have_date && !(flags & 1) ? (double)(days_from_civil((long)y, (unsigned)m, (unsigned)d) - days_from_civil(1899, 12, 30)) : 0;
@@ -315,20 +317,22 @@ static WINAPI HRESULT tt_VarBstrFromDate(DATE v, LCID lcid, ULONG flags, BSTR *o
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 
+/* as Windows: VarParseNumFromStr (currency, &H/&O, parentheses, ...) + VarNumFromParseNum (oleaut32_var.cpp) */
+HRESULT tt_ole_num_from_str(const WCHAR *s, LCID lcid, ULONG flags, VARTYPE vt, VARIANT *out);
 static WINAPI HRESULT tt_VarDecFromStr(const WCHAR *s, LCID lcid, ULONG flags, DECIMAL_ *out)
 {
-    (void)flags;
     if (!out) return E_INVALIDARG;
-    dec d; HRESULT hr = parse_number(s, lcid, &d);
-    return hr < 0 ? hr : to_decimal(d, out);
+    VARIANT v;
+    HRESULT hr = tt_ole_num_from_str(s, lcid, flags, VT_DECIMAL, &v);
+    if (hr >= 0) { *out = v.decVal; out->wReserved = 0; }   /* the VARIANT's vt shares that WORD */
+    return hr;
 }
 static WINAPI HRESULT tt_VarCyFromStr(const WCHAR *s, LCID lcid, ULONG flags, CY_ *out)
 {
-    (void)flags;
     if (!out) return E_INVALIDARG;
-    dec d; HRESULT hr = parse_number(s, lcid, &d);
-    int64_t v;
-    if (hr >= 0 && (hr = to_scaled_int(d, 4, &v)) >= 0) out->int64 = v;
+    VARIANT v;
+    HRESULT hr = tt_ole_num_from_str(s, lcid, flags, VT_CY, &v);
+    if (hr >= 0) *out = v.cyVal;
     return hr;
 }
 static WINAPI HRESULT tt_VarBstrFromDec(const DECIMAL_ *x, LCID lcid, ULONG flags, BSTR *out)

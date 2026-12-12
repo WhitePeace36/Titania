@@ -1107,6 +1107,13 @@ static HRESULT parse_str_to_vt(const WCHAR *s, LCID lcid, ULONG flags, ULONG vtb
     return tt_VarNumFromParseNum(&np, digs, vtbit, out);
 }
 
+/* a string as one numeric VARTYPE (VariantChangeType's BSTR source, oleaut32.cpp); a NULL BSTR is an empty one */
+HRESULT tt_ole_num_from_str(const WCHAR *s, LCID lcid, ULONG flags, VARTYPE vt, VARIANT *out)
+{
+    static const WCHAR empty[1] = {};
+    return parse_str_to_vt(s ? s : empty, lcid, flags, 1u << vt, out);
+}
+
 /* ================================================================== VarDec* arithmetic (11 exports) */
 
 static WINAPI HRESULT tt_VarDecNeg(const DECIMAL_ *pdecIn, DECIMAL_ *pdecResult)

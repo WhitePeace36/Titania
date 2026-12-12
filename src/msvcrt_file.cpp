@@ -554,13 +554,22 @@ extern "C" int tt_crt_stat_path(const WCHAR *path, ms_stat64 *m, bool ucrt)
     struct { DWORD attrs; DWORD ftc[2], fta[2], ftw[2]; DWORD size_hi, size_lo; } fa;
     typedef BOOL (WINAPI *gfaex_t)(const WCHAR *, int, void *);
     static gfaex_t gfaex = (gfaex_t)tt_builtin_lookup("kernel32", "GetFileAttributesExW");
+    int saved = errno;   /* the host calls under GetFileAttributesEx set errno (ENODATA): a success leaves it alone */
     BOOL ok = gfaex(p, 0 /* GetFileExInfoStandard */, &fa);
     if (!ok) { free(p); errno = ENOENT; return -1; }
+    errno = saved;
     bool dir = (fa.attrs & 0x10) != 0;
     if (has_trail && !dir) { free(p); errno = ENOENT; return -1; }
     memset(m, 0, sizeof *m);
     WCHAR d = p[0] >= 'a' && p[0] <= 'z' ? (WCHAR)(p[0] - 32) : p[0];
     m->st_dev = m->st_rdev = (n >= 2 && p[1] == ':' && d >= 'A' && d <= 'Z') ? (uint32_t)(d - 'A') : tt__getdrive() - 1;
+    typedef ULONG (WINAPI *dosdev_t)(const WCHAR *);
+    static dosdev_t dosdev = (dosdev_t)tt_builtin_lookup("ntdll", "RtlIsDosDeviceName_U");
+    if (dosdev && dosdev(p)) {   /* NUL, CON, COM1...: a character device, no permission bits (Windows 26100: "NUL" is 020000) */
+        m->st_mode = 0x2000; m->st_nlink = 1;
+        free(p);
+        return 0;
+    }
     m->st_mode = win_mode(dir ? 0x4000 : 0x8000, fa.attrs & 0x01, dir || exec_ext(p, n));
     m->st_nlink = 1;
     m->st_size = dir ? 0 : (int64_t)(((uint64_t)fa.size_hi << 32) | fa.size_lo);

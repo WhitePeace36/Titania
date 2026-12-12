@@ -704,12 +704,14 @@ static void test_vbscript(void)
     /* Option Explicit & Err.Raise deliver IActiveScriptError */
     g_err_count = 0;
     hr = ASP_ParseScriptText(parse, L"Option Explicit\nx = 1", NULL, NULL, NULL, 0, 0, 0, NULL, NULL);
-    CHECK(hr == (HRESULT)0x800A01F4 && g_err_count == 1 && wcscmp(g_last_err_desc, L"Variable is undefined: 'x'") == 0,
+    /* reported to the site, so SCRIPT_E_REPORTED (Windows 26100, oracle p14.xml.vbs.div0) */
+    CHECK(hr == (HRESULT)0x80020101 && g_err_count == 1 && g_last_err_scode == (HRESULT)0x800A01F4 &&
+          wcscmp(g_last_err_desc, L"Variable is undefined: 'x'") == 0,
           "VBS Option Explicit error 500");
 
     g_err_count = 0;
     hr = ASP_ParseScriptText(parse, L"err.raise 2\n", NULL, NULL, NULL, 0, 0, 0, NULL, NULL);
-    CHECK(hr == (HRESULT)0x800A0002 && g_err_count == 1 && g_last_err_scode == (HRESULT)0x800A0002,
+    CHECK(hr == (HRESULT)0x80020101 && g_err_count == 1 && g_last_err_scode == (HRESULT)0x800A0002,
           "VBS err.raise 2");
 
     /* GetScriptDispatch -> IDispatchEx -> VBScriptTypeInfo */

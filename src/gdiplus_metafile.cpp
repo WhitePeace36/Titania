@@ -359,6 +359,7 @@ bool gp_meta_recording(const GpBitmap *b) { return b->meta && b->meta->recording
 /* ================================================================== creation */
 static WINAPI GpStatus tt_GdipCreateMetafileFromEmf(HANDLE emf, BOOL del, GpBitmap **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = nullptr;
     if (!emf) return InvalidParameter;
@@ -370,6 +371,7 @@ static WINAPI GpStatus tt_GdipCreateMetafileFromEmf(HANDLE emf, BOOL del, GpBitm
 }
 static WINAPI GpStatus tt_GdipCreateMetafileFromWmf(HANDLE wmf, BOOL del, const WmfPlaceable_ *pl, GpBitmap **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = nullptr;
     if (!wmf) return InvalidParameter;
@@ -383,6 +385,7 @@ static WINAPI GpStatus tt_GdipCreateMetafileFromWmf(HANDLE wmf, BOOL del, const 
 }
 static WINAPI GpStatus tt_GdipCreateMetafileFromWmfFile(const WCHAR *file, const WmfPlaceable_ *pl, GpBitmap **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = nullptr;
     if (!file) return InvalidParameter;
@@ -398,6 +401,7 @@ static WINAPI GpStatus tt_GdipCreateMetafileFromWmfFile(const WCHAR *file, const
 }
 static WINAPI GpStatus tt_GdipCreateMetafileFromFile(const WCHAR *file, GpBitmap **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = nullptr;
     if (!file) return InvalidParameter;
@@ -407,6 +411,7 @@ static WINAPI GpStatus tt_GdipCreateMetafileFromFile(const WCHAR *file, GpBitmap
 }
 static WINAPI GpStatus tt_GdipCreateMetafileFromStream(IStream_ *s, GpBitmap **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = nullptr;
     if (!s) return InvalidParameter;

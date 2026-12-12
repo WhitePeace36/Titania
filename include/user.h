@@ -79,6 +79,7 @@ typedef struct tt_window {
     bool destroying;           /* in DestroyWindow (owner cycles: the owned windows go once) */
     bool destroy_sent;         /* had its WM_DESTROY (a child: along with its parent's) */
     bool hidden_by_owner;      /* hidden by ShowOwnedPopups(FALSE): ShowOwnedPopups(TRUE) shows it again */
+    bool dwm_cloaked;          /* DwmSetWindowAttribute(DWMWA_CLOAK): DWMWA_CLOAKED reports DWM_CLOAKED_APP */
     uint32_t dpi_ctx;          /* DPI awareness context it was created with (a child: its parent's) */
     int dpi_hosting;           /* the creating thread's DPI_HOSTING_BEHAVIOR */
     int inherited_mon1;        /* InheritWindowMonitor: monitor index + 1 (0: none; cleared on move) */
