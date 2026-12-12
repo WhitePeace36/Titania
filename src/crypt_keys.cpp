@@ -259,6 +259,9 @@ static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, 
     char sha256rsa[] = "1.2.840.113549.1.1.11", sha256ecdsa[] = "1.2.840.10045.4.3.2";
     ALGID def = { EVP_PKEY_is_a(k, "EC") ? sha256ecdsa : sha256rsa, { 0, nullptr } };
     ALGID sa = alg ? *alg : def;
+    /* the TBS encoder writes empty parameters as absent, the outer one as NULL: make both say NULL */
+    static BYTE asn_null[] = { 5, 0 };
+    if (!sa.Parameters.cbData) sa.Parameters = { sizeof asn_null, asn_null };
     ci.SignatureAlgorithm = sa;
     ci.Issuer = *subject; ci.Subject = *subject;
     uint64_t now = now_ft();

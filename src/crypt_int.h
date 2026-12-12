@@ -184,6 +184,7 @@ std::vector<BYTE> der_int(int64_t v);
 
 /* the encoders and decoders behind CryptEncodeObjectEx/CryptDecodeObjectEx, for internal use */
 bool encode(const char *type, const void *info, std::vector<BYTE> &out, DWORD *err);
+bool encode_spki_no_null(const SPKI &k, std::vector<BYTE> &out, DWORD *err);   /* as CryptHashPublicKeyInfo hashes it */
 /* decodes into a fresh LocalAlloc block (CRYPT_DECODE_ALLOC_FLAG); nullptr and *err on failure */
 void *decode_alloc(const char *type, const BYTE *d, size_t n, DWORD *err, DWORD *size = nullptr);
 const char *x509_type(int id);   /* (LPCSTR)id */

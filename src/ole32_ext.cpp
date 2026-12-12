@@ -1088,6 +1088,72 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
 
     static bool is_pres_fmt(WORD cf) { return cf == 0 || cf == 2 || cf == 3 || cf == 8 || cf == 14; }
     static bool is_dib_or_bm(WORD cf) { return cf == 2 || cf == 8; }
+    /* plays a cached picture into bounds */
+    static HRESULT draw_medium(const STGMEDIUM_ &m, HDC hdc, const RECT_ *rc)
+    {
+        LONG w = rc->right - rc->left, h = rc->bottom - rc->top;
+        if (m.tymed == 64 /* TYMED_ENHMF */ && m.u.hEnhMetaFile)
+            return api<BOOL (WINAPI *)(HDC, HANDLE, const RECT_ *)>("gdi32", "PlayEnhMetaFile")(hdc, m.u.hEnhMetaFile, rc) ? S_OK : E_FAIL;
+        if (m.tymed == 32 /* TYMED_MFPICT */ && m.u.hMetaFilePict) {
+            auto lock = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock");
+            auto unlock = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock");
+            if (api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(m.u.hMetaFilePict) < sizeof(METAFILEPICT_dc)) return E_FAIL;
+            void *p = lock(m.u.hMetaFilePict);
+            if (!p) return E_FAIL;
+            METAFILEPICT_dc mfp;
+            memcpy(&mfp, p, sizeof mfp);
+            unlock(m.u.hMetaFilePict);
+            int saved = api<int (WINAPI *)(HDC)>("gdi32", "SaveDC")(hdc);
+            api<int (WINAPI *)(HDC, int)>("gdi32", "SetMapMode")(hdc, mfp.mm);
+            api<BOOL (WINAPI *)(HDC, int, int, void *)>("gdi32", "SetWindowExtEx")(hdc, mfp.xExt, mfp.yExt, nullptr);
+            api<BOOL (WINAPI *)(HDC, int, int, void *)>("gdi32", "SetViewportOrgEx")(hdc, rc->left, rc->top, nullptr);
+            api<BOOL (WINAPI *)(HDC, int, int, void *)>("gdi32", "SetViewportExtEx")(hdc, w, h, nullptr);
+            BOOL ok = api<BOOL (WINAPI *)(HDC, HANDLE)>("gdi32", "PlayMetaFile")(hdc, mfp.hMF);
+            api<BOOL (WINAPI *)(HDC, int)>("gdi32", "RestoreDC")(hdc, saved);
+            return ok ? S_OK : E_FAIL;
+        }
+        if (m.tymed == 1 /* TYMED_HGLOBAL: a packed DIB */ && m.u.hGlobal) {
+            auto lock = api<void *(WINAPI *)(HANDLE)>("kernel32", "GlobalLock");
+            auto unlock = api<BOOL (WINAPI *)(HANDLE)>("kernel32", "GlobalUnlock");
+            SIZE_T sz = api<SIZE_T (WINAPI *)(HANDLE)>("kernel32", "GlobalSize")(m.u.hGlobal);
+            const uint8_t *p = (const uint8_t *)lock(m.u.hGlobal);
+            if (!p) return E_FAIL;
+            HRESULT hr = E_FAIL;
+            uint32_t hsz = 0, ncol = 0, comp = 0;
+            int32_t bw = 0, bh = 0;
+            uint16_t bpp = 0;
+            if (sz >= 40) {
+                memcpy(&hsz, p, 4); memcpy(&bw, p + 4, 4); memcpy(&bh, p + 8, 4); memcpy(&bpp, p + 14, 2);
+                memcpy(&comp, p + 16, 4); memcpy(&ncol, p + 32, 4);
+                if (!ncol && bpp <= 8) ncol = 1u << bpp;
+                uint64_t off = (uint64_t)hsz + (comp == 3 /* BI_BITFIELDS */ && hsz == 40 ? 12 : 0) + 4ull * ncol;
+                /* the bits must lie inside the block: rows for BI_RGB/BITFIELDS, biSizeImage for RLE */
+                uint32_t img = 0; memcpy(&img, p + 20, 4);
+                uint64_t rows = (uint64_t)((((uint64_t)(bw > 0 ? bw : 0) * bpp + 31) / 32) * 4) * (uint64_t)(bh < 0 ? -(int64_t)bh : bh);
+                uint64_t bits = comp == 0 || comp == 3 ? rows : img;
+                if (hsz >= 40 && hsz <= sz && ncol <= 256 && bw > 0 && bits && off + bits <= sz &&
+                    api<int (WINAPI *)(HDC, int, int, int, int, int, int, int, int, const void *, const void *, UINT, DWORD)>
+                        ("gdi32", "StretchDIBits")(hdc, rc->left, rc->top, w, h, 0, 0, bw, bh < 0 ? -bh : bh, p + off, p,
+                                                   0 /* DIB_RGB_COLORS */, 0x00CC0020 /* SRCCOPY */) != 0)
+                    hr = S_OK;
+            }
+            unlock(m.u.hGlobal);
+            return hr;
+        }
+        if (m.tymed == 16 /* TYMED_GDI */ && m.u.hBitmap) {
+            BITMAP_dc bm = {};
+            if (!api<int (WINAPI *)(HANDLE, int, void *)>("gdi32", "GetObjectW")(m.u.hBitmap, sizeof bm, &bm)) return E_FAIL;
+            HDC mem = api<HDC (WINAPI *)(HDC)>("gdi32", "CreateCompatibleDC")(hdc);
+            if (!mem) return E_FAIL;
+            HANDLE old = api<HANDLE (WINAPI *)(HDC, HANDLE)>("gdi32", "SelectObject")(mem, m.u.hBitmap);
+            BOOL ok = api<BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, int, int, DWORD)>("gdi32", "StretchBlt")
+                (hdc, rc->left, rc->top, w, h, mem, 0, 0, bm.bmWidth, bm.bmHeight, 0x00CC0020);
+            api<HANDLE (WINAPI *)(HDC, HANDLE)>("gdi32", "SelectObject")(mem, old);
+            api<BOOL (WINAPI *)(HDC)>("gdi32", "DeleteDC")(mem);
+            return ok ? S_OK : E_FAIL;
+        }
+        return OLE_E_BLANK_;
+    }
 
     struct BITMAP_dc {
         LONG bmType, bmWidth, bmHeight, bmWidthBytes;
@@ -1311,7 +1377,10 @@ class DataCache final : public IOleCache2_, public IDataObject_, public IViewObj
             m.u.hMetaFilePict = hg;
         } else if (cf == 14 /* CF_ENHMETAFILE */) {
             tymed = 64;
-            HANDLE hemf = api<HANDLE (WINAPI *)(UINT, const void *)>("gdi32", "SetEnhMetaFileBits")(data_sz, payload);
+            /* Windows keeps an EMF presentation as Windows-metafile bits; EMF bits (" EMF") load as they are */
+            bool emf_bits = data_sz >= 44 && payload[0] == 1 && !payload[1] && !payload[2] && !payload[3] && !memcmp(payload + 40, " EMF", 4);
+            HANDLE hemf = emf_bits ? api<HANDLE (WINAPI *)(UINT, const void *)>("gdi32", "SetEnhMetaFileBits")(data_sz, payload)
+                                   : api<HANDLE (WINAPI *)(UINT, const void *, HDC, const void *)>("gdi32", "SetWinMetaFileBits")(data_sz, payload, nullptr, nullptr);
             if (!hemf) return false;
             m.tymed = 64;
             m.u.hEnhMetaFile = hemf;
@@ -1791,11 +1860,14 @@ public:
     HRESULT WINAPI Draw(DWORD aspect, LONG, void *, void *, HDC, HDC hdc, const RECT_ *bounds, const RECT_ *, BOOL (WINAPI *pfnContinue)(ULONG_PTR), ULONG_PTR dwContinue) override
     {
         if (!hdc || !bounds) return E_INVALIDARG;
-        MedBox *found = ensure_slot_box(aspect, 0, nullptr);
+        /* only a picture format draws: a cached CF_TEXT or other data leaves the view blank (Windows) */
+        static const WORD drawable[] = { 3 /* CF_METAFILEPICT */, 14 /* CF_ENHMETAFILE */, 8 /* CF_DIB, CF_BITMAP */ };
+        MedBox *found = nullptr;
+        for (WORD cf : drawable) if ((found = ensure_slot_box(aspect, cf, nullptr))) break;
         if (!found) return OLE_E_BLANK_;
+        HRESULT hr = pfnContinue && !pfnContinue(dwContinue) ? E_ABORT_ : draw_medium(found->med, hdc, bounds);
         found->release();
-        if (pfnContinue && !pfnContinue(dwContinue)) return E_ABORT_;
-        return S_OK;
+        return hr;
     }
     HRESULT WINAPI GetColorSet(DWORD, LONG, void *, void *, HDC, void **out) override { if (out) *out = nullptr; return S_FALSE; }
     HRESULT WINAPI Freeze(DWORD aspect, LONG, void *, DWORD *out) override

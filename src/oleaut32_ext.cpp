@@ -409,7 +409,8 @@ struct FormatTokHeader {
 };
 constexpr uint32_t VFMT_MAGIC = 0x544D4656u;
 
-HRESULT format_date_pattern(DATE dt, const WCHAR *fmt, LCID lcid, BSTR *out)
+/* first_day: 1 Sunday .. 7 Saturday, 0 the system's (Sunday), for "w" */
+HRESULT format_date_pattern(DATE dt, const WCHAR *fmt, LCID lcid, BSTR *out, int first_day = 0)
 {
     UDATE_ ud = {};
     HRESULT hr = tt_VarUdateFromDate(dt, 0, &ud);
@@ -439,6 +440,7 @@ HRESULT format_date_pattern(DATE dt, const WCHAR *fmt, LCID lcid, BSTR *out)
         res += utf8_to_u16(b);
     };
 
+    char last = 0;   /* the last date token: "m" after an hour is minutes */
     for (const WCHAR *p = fmt; *p;) {
         if (*p == '\\' && p[1]) { res.push_back((char16_t)p[1]); p += 2; continue; }
         if (*p == '"' || *p == '\'') {
@@ -460,6 +462,20 @@ HRESULT format_date_pattern(DATE dt, const WCHAR *fmt, LCID lcid, BSTR *out)
             p += 3; continue;
         }
         WCHAR c = (WCHAR)tt_downcase16_hot(*p);
+        if (c == 'w' && tt_downcase16_hot(p[1]) != 'w') {   /* weekday number from the first day of the week */
+            int fd = first_day >= 1 && first_day <= 7 ? first_day - 1 : 0;
+            app_num((ud.st.wDayOfWeek - fd + 7) % 7 + 1, 1);
+            p++; last = 'w';
+            continue;
+        }
+        if (c == 'w') {   /* ww: week of the year, the first week holding January 1 */
+            int fd = first_day >= 1 && first_day <= 7 ? first_day - 1 : 0;
+            int jan1 = ((ud.st.wDayOfWeek - (ud.wDayOfYear - 1) % 7) % 7 + 7) % 7;
+            app_num((ud.wDayOfYear - 1 + (jan1 - fd + 7) % 7) / 7 + 1, 1);
+            p += 2; last = 'w';
+            continue;
+        }
+        if (c == 'q') { app_num((ud.st.wMonth - 1) / 3 + 1, 1); p++; last = 'q'; continue; }
         if (c == 'c') {
             p++;
             auto vbdate = ext_api<HRESULT (WINAPI *)(DATE, LCID, ULONG, BSTR *)>("oleaut32", "VarBstrFromDate");
@@ -475,11 +491,11 @@ HRESULT format_date_pattern(DATE dt, const WCHAR *fmt, LCID lcid, BSTR *out)
             while (*p && (WCHAR)tt_downcase16_hot(*p) == c) { cnt++; p++; }
             if (c == 'y') {
                 if (cnt >= 4) app_num(ud.st.wYear, 4);
-                else if (cnt >= 2) app_num(ud.st.wYear % 100, 2);
+                else if (cnt >= 2) { app_num(ud.st.wYear % 100, 2); if (cnt == 3) app_num(ud.wDayOfYear, 1); }   /* yyy: yy y */
                 else app_num(ud.wDayOfYear, 1);
             } else if (c == 'm') {
-                /* Disambiguate minutes vs month: if immediately preceded by ':' or followed by ':' -> minutes */
-                bool is_min = (!res.empty() && res.back() == u':') || (*p == ':');
+                /* minutes right after an hour (separators between are fine), else the month */
+                bool is_min = last == 'h' && cnt <= 2;
                 if (is_min) app_num(ud.st.wMinute, cnt >= 2 ? 2 : 1);
                 else if (cnt >= 4) {
                     BSTR mn = nullptr;
@@ -507,6 +523,7 @@ HRESULT format_date_pattern(DATE dt, const WCHAR *fmt, LCID lcid, BSTR *out)
             } else if (c == 's') {
                 app_num(ud.st.wSecond, cnt >= 2 ? 2 : 1);
             }
+            last = (char)c;
             continue;
         }
         if (*p == '/') { res += get_locale_str(lcid, 0x1D /* LOCALE_SDATE */, u"/"); p++; continue; }
@@ -517,109 +534,177 @@ HRESULT format_date_pattern(DATE dt, const WCHAR *fmt, LCID lcid, BSTR *out)
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 
+/* the ';'-separated sections of a format, quotes and escapes kept */
+std::vector<std::basic_string<WCHAR>> format_sections(const WCHAR *fmt)
+{
+    std::vector<std::basic_string<WCHAR>> secs(1);
+    for (const WCHAR *p = fmt; *p; p++) {
+        if (*p == '\\' && p[1]) { secs.back().push_back(*p++); secs.back().push_back(*p); continue; }
+        if (*p == '"') {
+            secs.back().push_back(*p++);
+            while (*p && *p != '"') secs.back().push_back(*p++);
+            if (!*p) break;
+            secs.back().push_back(*p);
+            continue;
+        }
+        if (*p == ';') { secs.emplace_back(); continue; }
+        secs.back().push_back(*p);
+    }
+    return secs;
+}
+
+/* A number by a user format (VB's Format): '0' and '#' digit placeholders, '.' the decimal point, ',' between
+ * placeholders the thousands grouping, E+ E- e+ e- scientific, '%' scales by 100; anything else (also "..." and \x)
+ * is printed where it stands. Sections: positive;negative;zero. Integer and exponent digits fill their placeholders
+ * from the right (surplus digits go to the first one; from the first '0' on every place prints), fraction digits
+ * from the left (at least up to the last '0'). */
 HRESULT format_num_pattern(double val, const WCHAR *fmt, LCID lcid, BSTR *out)
 {
-    /* Split optional ';' sections: positive;negative;zero */
-    std::vector<std::basic_string<WCHAR>> secs;
-    const WCHAR *p = fmt;
-    std::basic_string<WCHAR> cur;
-    bool in_q = false;
-    while (*p) {
-        if (*p == '"') { in_q = !in_q; cur.push_back(*p++); }
-        else if (*p == ';' && !in_q) { secs.push_back(cur); cur.clear(); p++; }
-        else cur.push_back(*p++);
-    }
-    secs.push_back(cur);
-
-    bool neg = val < 0.0;
-    bool explicit_neg_sec = false;
-    const std::basic_string<WCHAR> *sec = &secs[0];
-    if (val == 0.0 && secs.size() >= 3 && !secs[2].empty()) { sec = &secs[2]; }
-    else if (neg && secs.size() >= 2 && !secs[1].empty()) { sec = &secs[1]; explicit_neg_sec = true; }
-
     if (!isfinite(val)) return DISP_E_OVERFLOW;
-    double v = explicit_neg_sec ? fabs(val) : val;
-    bool has_pct = false, has_comma = false;
-    int dec_pos = -1;
-    int frac_zero = 0, frac_hash = 0, int_zero = 0;
-    for (size_t i = 0; i < sec->size(); i++) {
-        WCHAR c = (*sec)[i];
-        if (c == '\\' && i + 1 < sec->size()) { i++; continue; }
-        if (c == '"') { i++; while (i < sec->size() && (*sec)[i] != '"') i++; continue; }
-        if (c == '%') has_pct = true;
-        else if (c == ',' && dec_pos < 0) has_comma = true;
-        else if (c == '.' && dec_pos < 0) dec_pos = (int)i;
-        else if (c == '0') { if (dec_pos < 0) int_zero++; else frac_zero++; }
-        else if (c == '#') { if (dec_pos >= 0) frac_hash++; }
-    }
-    if (has_pct) {
-        v *= 100.0;
-        if (!isfinite(v)) return DISP_E_OVERFLOW;
-    }
-    int max_frac = frac_zero + frac_hash;
-    if (max_frac > 99) max_frac = 99;
-    bool neg_out = v < 0.0;
-    double av = fabs(v);
-    double rnd = av;
-    if (max_frac <= 15) {
-        double sc = pow(10.0, max_frac);
-        double scaled = av * sc;
-        if (isfinite(scaled) && scaled < 4503599627370496.0) {
-            rnd = bank_round_ext(scaled) / sc;
+    std::vector<std::basic_string<WCHAR>> secs = format_sections(fmt);
+    const std::basic_string<WCHAR> *sec = &secs[0];
+    bool sign = val < 0.0;
+    if (val == 0.0 && secs.size() >= 3 && !secs[2].empty()) sec = &secs[2];
+    else if (val < 0.0 && secs.size() >= 2 && !secs[1].empty()) { sec = &secs[1]; sign = false; }
+    double v = fabs(val);
+
+    struct Tok { char kind; char part; std::u16string text; };   /* kind: 'l' literal, '0', '#', '.', 'E'; part: i/f/e */
+    std::vector<Tok> toks;
+    bool grouping = false;
+    char part = 'i';
+    const std::basic_string<WCHAR> &f = *sec;
+    for (size_t i = 0; i < f.size(); i++) {
+        WCHAR c = f[i];
+        if (c == '\\' && i + 1 < f.size()) { toks.push_back({ 'l', part, std::u16string(1, (char16_t)f[++i]) }); continue; }
+        if (c == '"') {
+            std::u16string t;
+            while (++i < f.size() && f[i] != '"') t.push_back((char16_t)f[i]);
+            toks.push_back({ 'l', part, t });
+            continue;
         }
+        if (c == '0' || c == '#') { toks.push_back({ (char)c, part, {} }); continue; }
+        if (c == '.' && part == 'i') { toks.push_back({ '.', part, {} }); part = 'f'; continue; }
+        if ((c == 'e' || c == 'E') && part != 'e' && i + 1 < f.size() && (f[i + 1] == '+' || f[i + 1] == '-')) {
+            toks.push_back({ 'E', part, { (char16_t)c, (char16_t)f[i + 1] } });
+            part = 'e'; i++;
+            continue;
+        }
+        if (c == ',' && part == 'i' && !toks.empty() && (toks.back().kind == '0' || toks.back().kind == '#') &&
+            i + 1 < f.size() && (f[i + 1] == '0' || f[i + 1] == '#')) { grouping = true; continue; }
+        if (c == '%') v *= 100.0;
+        toks.push_back({ 'l', part, std::u16string(1, (char16_t)c) });
     }
-    if (rnd == 0.0) neg_out = false;
+    if (!isfinite(v)) return DISP_E_OVERFLOW;
 
-    std::string raw = fmt_fixed_double(rnd, max_frac);
-    size_t dot = raw.find('.');
-    std::string ip = (dot == std::string::npos) ? raw : raw.substr(0, dot);
-    std::string fp = (dot == std::string::npos) ? "" : raw.substr(dot + 1);
+    int n_int = 0, int_min = 0, n_frac = 0, frac_min = 0, n_exp = 0, exp_min = 0;
+    bool seen_zero = false, has_exp = false;
+    for (const Tok &t : toks) {
+        if (t.kind == 'E') has_exp = true;
+        if (t.kind != '0' && t.kind != '#') continue;
+        if (t.part == 'i') { n_int++; if (t.kind == '0') seen_zero = true; if (seen_zero) int_min++; }
+        else if (t.part == 'f') { n_frac++; if (t.kind == '0') frac_min = n_frac; }
+        else { n_exp++; if (t.kind == '0') exp_min++; }
+    }
 
-    while ((int)ip.size() < int_zero) ip.insert(ip.begin(), '0');
-    if (int_zero == 0 && ip == "0" && !fp.empty()) ip.clear();
-    while ((int)fp.size() > frac_zero && !fp.empty() && fp.back() == '0') fp.pop_back();
-
-    std::u16string dec_sep = get_locale_str(lcid, 0x0E, u".");
-    std::u16string thou_sep = get_locale_str(lcid, 0x0F, u",");
-
-    std::u16string num_str;
-    if (neg_out) num_str.push_back(u'-');
-    if (has_comma && ip.size() > 3) {
-        for (size_t i = 0; i < ip.size(); i++) {
-            if (i > 0 && (ip.size() - i) % 3 == 0) num_str += thou_sep;
-            num_str.push_back((char16_t)(unsigned char)ip[i]);
+    /* scientific: n_int integer digits in the mantissa (none: 0.xxx) */
+    int expo = 0;
+    std::string raw;
+    if (has_exp && v != 0.0) {
+        expo = (int)floor(log10(v)) + 1 - n_int;
+        raw = fmt_fixed_double(v / pow(10.0, expo), n_frac);
+        size_t idig = raw.find('.') == std::string::npos ? raw.size() : raw.find('.');
+        if (n_int ? (int)idig > n_int : raw[0] != '0') {   /* rounding carried into one more digit: 9.99 -> 10.0 */
+            expo++;
+            raw = fmt_fixed_double(v / pow(10.0, expo), n_frac);
         }
     } else {
-        for (char c : ip) num_str.push_back((char16_t)(unsigned char)c);
+        raw = fmt_fixed_double(v, n_frac);
     }
-    if (!fp.empty()) {
-        num_str += dec_sep;
-        for (char c : fp) num_str.push_back((char16_t)(unsigned char)c);
-    }
+    size_t dot = raw.find('.');
+    std::string ip = dot == std::string::npos ? raw : raw.substr(0, dot);
+    std::string fp = dot == std::string::npos ? "" : raw.substr(dot + 1);
+    if (ip == "0") ip.clear();
+    while ((int)ip.size() < int_min) ip.insert(ip.begin(), '0');
+    while ((int)fp.size() > frac_min && fp.back() == '0') fp.pop_back();
+    std::string ed = std::to_string(expo < 0 ? -expo : expo);
+    while ((int)ed.size() < exp_min) ed.insert(ed.begin(), '0');
 
-    /* Emit prefix literals, number, suffix literals */
-    std::u16string prefix, suffix;
-    bool in_num = false, past_num = false;
-    for (size_t i = 0; i < sec->size(); i++) {
-        WCHAR c = (*sec)[i];
-        if (c == '\\' && i + 1 < sec->size()) {
-            (past_num ? suffix : prefix).push_back((char16_t)(*sec)[++i]);
-            continue;
+    std::u16string group;   /* with grouping all integer digits print at the first integer place */
+    if (grouping) {
+        std::u16string sep = get_locale_str(lcid, 0x0F /* LOCALE_STHOUSAND */, u",");
+        for (size_t i = 0; i < ip.size(); i++) {
+            if (i && (ip.size() - i) % 3 == 0) group += sep;
+            group.push_back((char16_t)ip[i]);
         }
-        if (c == '"') {
-            i++;
-            while (i < sec->size() && (*sec)[i] != '"') (past_num ? suffix : prefix).push_back((char16_t)(*sec)[i++]);
-            continue;
-        }
-        if (c == '0' || c == '#' || c == '.' || c == ',') {
-            in_num = true;
-            continue;
-        }
-        if (in_num) past_num = true;
-        (past_num ? suffix : prefix).push_back((char16_t)c);
     }
-    std::u16string final_s = prefix + num_str + suffix;
-    *out = u16_to_bstr(final_s);
+    /* the digits of a right-aligned field at place k of n */
+    auto place = [](std::u16string &res, const std::string &d, int k, int n) {
+        int off = n - (int)d.size();   /* the place of the first digit */
+        if (k == 0 && off < 0) { for (int j = 0; j <= -off; j++) res.push_back((char16_t)d[j]); return; }
+        int j = k - off;
+        if (j >= 0 && j < (int)d.size()) res.push_back((char16_t)d[j]);
+    };
+
+    std::u16string res;
+    if (sign) res.push_back(u'-');
+    std::u16string dec = get_locale_str(lcid, 0x0E /* LOCALE_SDECIMAL */, u".");
+    int ii = 0, fi = 0, ei = 0;
+    for (const Tok &t : toks) {
+        switch (t.kind) {
+        case 'l': res += t.text; break;
+        case '.':
+            if (!n_int) for (char ch : ip) res.push_back((char16_t)ch);   /* no integer places: the digits anyway */
+            res += dec;
+            break;
+        case 'E':
+            res.push_back(t.text[0]);
+            if (t.text[1] == '+' || expo < 0) res.push_back(expo < 0 ? u'-' : u'+');
+            if (!n_exp) for (char ch : ed) res.push_back((char16_t)ch);
+            break;
+        default:
+            if (t.part == 'i') { if (grouping) { if (!ii) res += group; } else place(res, ip, ii, n_int); ii++; }
+            else if (t.part == 'f') { if (fi < (int)fp.size()) res.push_back((char16_t)fp[fi]); fi++; }
+            else place(res, ed, ei++, n_exp);
+        }
+    }
+    *out = u16_to_bstr(res);
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
+
+/* A string by a user format: '@' (a character or a space) and '&' (a character or nothing) placeholders filled from
+ * the right, so missing characters leave the first places empty and surplus ones follow the last; '!' fills from the
+ * left; '<' / '>' lower / upper case (both: neither); anything else is printed where it stands. */
+HRESULT format_str_pattern(const WCHAR *str, const WCHAR *fmt, BSTR *out)
+{
+    std::basic_string<WCHAR> f = format_sections(fmt)[0];
+    size_t len = str ? tt_wcslen(str) : 0;
+    bool lower = false, upper = false, ltr = false;
+    size_t places = 0;
+    for (size_t i = 0; i < f.size(); i++) {
+        if (f[i] == '\\') { i++; continue; }
+        if (f[i] == '"') { while (++i < f.size() && f[i] != '"') {} continue; }
+        if (f[i] == '@' || f[i] == '&') places++;
+        else if (f[i] == '<') lower = true;
+        else if (f[i] == '>') upper = true;
+        else if (f[i] == '!') ltr = true;
+    }
+    if (lower && upper) lower = upper = false;
+    auto cs = [&](WCHAR ch) { return (char16_t)(lower ? tt_downcase16_hot(ch) : upper ? tt_upcase16_hot(ch) : ch); };
+    size_t empty = places > len ? places - len : 0, pos = 0, k = 0;
+    std::u16string res;
+    for (size_t i = 0; i < f.size(); i++) {
+        WCHAR c = f[i];
+        if (c == '\\' && i + 1 < f.size()) { res.push_back((char16_t)f[++i]); continue; }
+        if (c == '"') { while (++i < f.size() && f[i] != '"') res.push_back((char16_t)f[i]); continue; }
+        if (c == '<' || c == '>' || c == '!') continue;
+        if (c != '@' && c != '&') { res.push_back((char16_t)c); continue; }
+        bool blank = ltr ? k >= places - empty : k < empty;
+        if (blank) { if (c == '@') res.push_back(u' '); }
+        else if (pos < len) res.push_back(cs(str[pos++]));
+        k++;
+    }
+    while (pos < len) res.push_back(cs(str[pos++]));
+    *out = u16_to_bstr(res);
     return *out ? S_OK : E_OUTOFMEMORY;
 }
 
@@ -747,10 +832,12 @@ static WINAPI HRESULT tt_VarFormatFromTokens(VARIANT *pvarIn, WCHAR *pstrFormat,
 
     const WCHAR *fmt = pstrFormat;
     std::basic_string<WCHAR> tok_fmt_copy;
+    int first_day = 0;
     if (pbTokCur) {
         FormatTokHeader hdr = {};
         memcpy(&hdr, pbTokCur, sizeof hdr);
         if (hdr.magic == VFMT_MAGIC && hdr.fmt_len <= 4096) {
+            first_day = hdr.first_day;
             if (!fmt) {
                 tok_fmt_copy.resize(hdr.fmt_len);
                 if (hdr.fmt_len) memcpy(&tok_fmt_copy[0], pbTokCur + sizeof hdr, (size_t)hdr.fmt_len * sizeof(WCHAR));
@@ -761,10 +848,7 @@ static WINAPI HRESULT tt_VarFormatFromTokens(VARIANT *pvarIn, WCHAR *pstrFormat,
     }
     if (!lcid) lcid = 0x0400;
 
-    if (pvarIn->vt == VT_NULL) {
-        *pbstrOut = tt_SysAllocStringLen(nullptr, 0);
-        return *pbstrOut ? S_OK : E_OUTOFMEMORY;
-    }
+    if (pvarIn->vt == VT_NULL) return S_OK;   /* Windows: no string for Null */
 
     if (!fmt || !*fmt) {
         VARIANT s; tt_VariantInit(&s);
@@ -785,6 +869,12 @@ static WINAPI HRESULT tt_VarFormatFromTokens(VARIANT *pvarIn, WCHAR *pstrFormat,
     if (wci_eq(fmt, "Fixed"))    return tt_VarFormatNumber(pvarIn, 2, -1, 0, 0, dwFlags, pbstrOut);
     if (wci_eq(fmt, "Standard")) return tt_VarFormatNumber(pvarIn, 2, -1, 0, -1, dwFlags, pbstrOut);
     if (wci_eq(fmt, "Percent"))  return tt_VarFormatPercent(pvarIn, 2, -1, 0, 0, dwFlags, pbstrOut);
+    if (wci_eq(fmt, "Scientific")) {
+        VARIANT rv; tt_VariantInit(&rv);
+        HRESULT hr = tt_VariantChangeTypeEx(&rv, pvarIn, lcid, 0, VT_R8);
+        static const WCHAR sci[] = { '0','.','0','0','E','+','0','0',0 };
+        return hr < 0 ? hr : format_num_pattern(rv.dblVal, sci, lcid, pbstrOut);
+    }
     if (wci_eq(fmt, "Yes/No") || wci_eq(fmt, "True/False") || wci_eq(fmt, "On/Off")) {
         VARIANT b; tt_VariantInit(&b);
         HRESULT hr = tt_VariantChangeTypeEx(&b, pvarIn, lcid, 0, VT_BOOL);
@@ -799,7 +889,13 @@ static WINAPI HRESULT tt_VarFormatFromTokens(VARIANT *pvarIn, WCHAR *pstrFormat,
     if (wci_eq(fmt, "General Date")) return tt_VarFormatDateTime(pvarIn, 0, dwFlags, pbstrOut);
     if (wci_eq(fmt, "Long Date"))    return tt_VarFormatDateTime(pvarIn, 1, dwFlags, pbstrOut);
     if (wci_eq(fmt, "Short Date") || wci_eq(fmt, "Medium Date")) return tt_VarFormatDateTime(pvarIn, 2, dwFlags, pbstrOut);
-    if (wci_eq(fmt, "Long Time") || wci_eq(fmt, "Medium Time"))  return tt_VarFormatDateTime(pvarIn, 3, dwFlags, pbstrOut);
+    if (wci_eq(fmt, "Long Time"))    return tt_VarFormatDateTime(pvarIn, 3, dwFlags, pbstrOut);
+    if (wci_eq(fmt, "Medium Time")) {   /* 12-hour hours:minutes */
+        VARIANT dv; tt_VariantInit(&dv);
+        HRESULT hr = tt_VariantChangeTypeEx(&dv, pvarIn, lcid, 0, VT_DATE);
+        static const WCHAR mt[] = { 'h','h',':','n','n',' ','A','M','/','P','M',0 };
+        return hr < 0 ? hr : format_date_pattern(dv.date, mt, lcid, pbstrOut);
+    }
     if (wci_eq(fmt, "Short Time"))   return tt_VarFormatDateTime(pvarIn, 4, dwFlags, pbstrOut);
 
     /* Detect date pattern vs number pattern vs string pattern (skipping quoted & escaped literals, M5) */
@@ -814,43 +910,36 @@ static WINAPI HRESULT tt_VarFormatFromTokens(VARIANT *pvarIn, WCHAR *pstrFormat,
         }
         WCHAR c = (WCHAR)tt_downcase16_hot(*q++);
         if (c == '0' || c == '#') has_num_spec = true;
-        else if (c == 'y' || c == 'm' || c == 'd' || c == 'h' || c == 'n' || c == 's' || c == 'c') has_date_spec = true;
+        else if (c == 'y' || c == 'm' || c == 'd' || c == 'h' || c == 'n' || c == 's' || c == 'c' || c == 'w' || c == 'q')
+            has_date_spec = true;
+        else if (c == 'a' && (*q == '/' || (tt_downcase16_hot(q[0]) == 'm' && q[1] == '/'))) has_date_spec = true;   /* a/p, am/pm */
         else if (c == '@' || c == '&' || c == '<' || c == '>') has_str_spec = true;
     }
 
     if (has_date_spec && !has_num_spec) {
         VARIANT dv; tt_VariantInit(&dv);
         HRESULT hr = tt_VariantChangeTypeEx(&dv, pvarIn, lcid, 0, VT_DATE);
+        if (hr < 0 && (pvarIn->vt & 0xfff) == VT_BSTR) {   /* a number in a string is a date too ("39697.11") */
+            VARIANT rv; tt_VariantInit(&rv);
+            if (tt_VariantChangeTypeEx(&rv, pvarIn, lcid, 0, VT_R8) >= 0) { dv.vt = VT_DATE; dv.date = rv.dblVal; hr = S_OK; }
+        }
         if (hr < 0) return hr;
-        return format_date_pattern(dv.date, fmt, lcid, pbstrOut);
+        return format_date_pattern(dv.date, fmt, lcid, pbstrOut, first_day);
     }
-    if (has_num_spec) {
+    /* numbers also take formats of literals only ("pos";"neg") */
+    if (has_num_spec || (!has_str_spec && !has_date_spec && (pvarIn->vt & 0xfff) != VT_BSTR)) {
         VARIANT rv; tt_VariantInit(&rv);
         HRESULT hr = tt_VariantChangeTypeEx(&rv, pvarIn, lcid, 0, VT_R8);
         if (hr < 0) return hr;
         return format_num_pattern(rv.dblVal, fmt, lcid, pbstrOut);
     }
-    if (has_str_spec || pvarIn->vt == VT_BSTR) {
+    if (has_str_spec || (pvarIn->vt & 0xfff) == VT_BSTR) {
         VARIANT sv; tt_VariantInit(&sv);
         HRESULT hr = tt_VariantChangeTypeEx(&sv, pvarIn, lcid, 0, VT_BSTR);
         if (hr < 0) return hr;
-        bool to_lo = false, to_hi = false;
-        for (const WCHAR *q = fmt; *q; q++) {
-            if (*q == '<') to_lo = true;
-            else if (*q == '>') to_hi = true;
-        }
-        std::u16string res;
-        if (sv.bstrVal) {
-            for (const WCHAR *s = sv.bstrVal; *s; s++) {
-                WCHAR ch = *s;
-                if (to_lo) ch = (WCHAR)tt_downcase16_hot(ch);
-                else if (to_hi) ch = (WCHAR)tt_upcase16_hot(ch);
-                res.push_back((char16_t)ch);
-            }
-        }
+        hr = format_str_pattern(sv.bstrVal, fmt, pbstrOut);
         tt_VariantClear(&sv);
-        *pbstrOut = u16_to_bstr(res);
-        return *pbstrOut ? S_OK : E_OUTOFMEMORY;
+        return hr;
     }
 
     VARIANT sv; tt_VariantInit(&sv);
@@ -863,6 +952,7 @@ static WINAPI HRESULT tt_VarFormat(VARIANT *pvarIn, WCHAR *pstrFormat, int iFirs
                                    ULONG dwFlags, BSTR *pbstrOut)
 {
     if (!pvarIn || !pbstrOut) return E_INVALIDARG;
+    if (iFirstDay < 0 || iFirstDay > 7 || iFirstWeek < 0 || iFirstWeek > 3) return E_INVALIDARG;
     size_t flen = pstrFormat ? tt_wcslen(pstrFormat) : 0;
     std::vector<BYTE> tok(sizeof(FormatTokHeader) + (flen + 1) * sizeof(WCHAR));
     HRESULT hr = tt_VarTokenizeFormatString(pstrFormat, tok.data(), (int)tok.size(), iFirstDay, iFirstWeek, 0x0400, nullptr);
@@ -1034,6 +1124,78 @@ static void init_gdip_once(void)
     }
 }
 
+/* A DIB section of a decoded GDI+ bitmap in the source's depth, as Windows' picture loader keeps it: palette images
+   get the smallest of 1/4/8 bpp that holds their palette, 24-bit RGB (JPEG) stays 24 bpp. NULL for other formats
+   (the caller converts those to 32 bpp). */
+static HANDLE gdip_bitmap_to_dib(void *bmp)
+{
+    struct LockData { UINT w, h; INT stride; INT fmt; void *scan0; UINT_PTR reserved; };
+    struct Rect { INT x, y, w, h; };
+    auto gfmt = ext_api<int (WINAPI *)(void *, INT *)>("gdiplus", "GdipGetImagePixelFormat");
+    auto gw = ext_api<int (WINAPI *)(void *, UINT *)>("gdiplus", "GdipGetImageWidth");
+    auto gh = ext_api<int (WINAPI *)(void *, UINT *)>("gdiplus", "GdipGetImageHeight");
+    auto gps = ext_api<int (WINAPI *)(void *, INT *)>("gdiplus", "GdipGetImagePaletteSize");
+    auto gp = ext_api<int (WINAPI *)(void *, UINT *, INT)>("gdiplus", "GdipGetImagePalette");
+    auto lock = ext_api<int (WINAPI *)(void *, const Rect *, UINT, INT, LockData *)>("gdiplus", "GdipBitmapLockBits");
+    auto unlock = ext_api<int (WINAPI *)(void *, LockData *)>("gdiplus", "GdipBitmapUnlockBits");
+    auto cds = ext_api<HANDLE (WINAPI *)(HANDLE, const void *, UINT, void **, HANDLE, DWORD)>("gdi32", "CreateDIBSection");
+    INT fmt = 0;
+    UINT w = 0, h = 0;
+    if (!gfmt || !gw || !gh || !gps || !gp || !lock || !unlock || !cds) return nullptr;
+    if (gfmt(bmp, &fmt) || gw(bmp, &w) || gh(bmp, &h) || !w || !h || w > 65536 || h > 65536) return nullptr;
+    UINT sbpp = (fmt >> 8) & 0xff;
+    bool indexed = (fmt & 0x10000) && (sbpp == 1 || sbpp == 4 || sbpp == 8);
+    if (!indexed && fmt != 0x21808 /* PixelFormat24bppRGB */) return nullptr;
+    struct { uint8_t hdr[40]; uint32_t colors[256]; } bi = {};
+    UINT ncol = 0, dbpp = 24;
+    if (indexed) {
+        INT psz = 0;
+        std::vector<UINT> pal;
+        if (gps(bmp, &psz) || psz < 8 || psz > 8 + 4 * 256) return nullptr;
+        pal.resize((size_t)psz / 4 + 1);
+        if (gp(bmp, pal.data(), psz)) return nullptr;
+        ncol = pal[1] < 256 ? pal[1] : 256;
+        if (!ncol) return nullptr;
+        dbpp = ncol <= 2 ? 1 : ncol <= 16 ? 4 : 8;
+        for (UINT i = 0; i < ncol; i++) bi.colors[i] = pal[2 + i] & 0xffffff;   /* ARGB -> RGBQUAD (BGR0) */
+    }
+    uint32_t v32;
+    uint16_t v16;
+    v32 = 40; memcpy(bi.hdr, &v32, 4);
+    v32 = w; memcpy(bi.hdr + 4, &v32, 4);
+    v32 = h; memcpy(bi.hdr + 8, &v32, 4);          /* bottom-up */
+    v16 = 1; memcpy(bi.hdr + 12, &v16, 2);
+    v16 = (uint16_t)dbpp; memcpy(bi.hdr + 14, &v16, 2);
+    v32 = ncol; memcpy(bi.hdr + 32, &v32, 4);      /* biClrUsed */
+    memcpy(bi.hdr + 36, &v32, 4);                  /* biClrImportant */
+    Rect r = { 0, 0, (INT)w, (INT)h };
+    LockData d = {};
+    if (lock(bmp, &r, 1 /* ImageLockModeRead */, fmt, &d) || !d.scan0) return nullptr;
+    void *bits = nullptr;
+    HANDLE hbm = cds(nullptr, &bi, 0 /* DIB_RGB_COLORS */, &bits, nullptr, 0);
+    if (hbm && bits) {
+        size_t dstride = (((size_t)w * dbpp + 31) / 32) * 4;
+        for (UINT y = 0; y < h; y++) {
+            const uint8_t *src = (const uint8_t *)d.scan0 + (intptr_t)y * d.stride;
+            uint8_t *dst = (uint8_t *)bits + (size_t)(h - 1 - y) * dstride;
+            if (!indexed) { memcpy(dst, src, (size_t)w * 3); continue; }
+            for (UINT x = 0; x < w; x++) {
+                size_t sb = (size_t)x * sbpp, db = (size_t)x * dbpp;
+                UINT idx = (src[sb / 8] >> (8 - sbpp - sb % 8)) & ((1u << sbpp) - 1);
+                if (idx >= ncol) idx = 0;
+                dst[db / 8] |= (uint8_t)(idx << (8 - dbpp - db % 8));
+            }
+        }
+    }
+    unlock(bmp, &d);
+    if (hbm && !bits) {
+        auto del = ext_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+        if (del) del(hbm);
+        hbm = nullptr;
+    }
+    return hbm;
+}
+
 TT_GUID(IID_IFont_,        0xBEF6E002, 0xA874, 0x101A, 0x8B, 0xBA, 0x00, 0xAA, 0x00, 0x30, 0x0C, 0xAB);
 TT_GUID(IID_IFontDisp_,    0xBEF6E003, 0xA874, 0x101A, 0x8B, 0xBA, 0x00, 0xAA, 0x00, 0x30, 0x0C, 0xAB);
 TT_GUID(IID_IPicture_,     0x7BF80980, 0xBF32, 0x101A, 0x8B, 0xBB, 0x00, 0xAA, 0x00, 0x30, 0x0C, 0xAB);
@@ -1182,6 +1344,85 @@ struct FontPoints final : IConnectionPointContainer_ {
     HRESULT WINAPI FindConnectionPoint(const GUID &iid, IConnectionPoint_ **cp) override;
 };
 
+/* The process's HFONT cache, as Windows keeps it: fonts with equal attributes share one HFONT. int_refs counts the
+   fonts that have it realized, total_refs those plus AddRefHfont - ReleaseHfont (it may go negative). An HFONT is
+   deleted when both reach 0, or when the last font object goes; put_* only marks a font dirty, so the old HFONT
+   lives until the next realization. Lock order: OleFontImpl::lock, then g_hfont_lock. */
+struct HfontItem { HfontItem *next; HANDLE h; LOGFONTW_ lf; LONG int_refs, total_refs; };
+static pthread_mutex_t g_hfont_lock = PTHREAD_MUTEX_INITIALIZER;
+static HfontItem *g_hfonts;
+static LONG g_font_objects;   /* live OleFontImpl objects, under g_hfont_lock */
+
+static HfontItem **hfont_find_locked(HANDLE h)
+{
+    HfontItem **pp = &g_hfonts;
+    while (*pp && (*pp)->h != h) pp = &(*pp)->next;
+    return pp;
+}
+static void hfont_free_locked(HfontItem **pp)
+{
+    HfontItem *it = *pp;
+    *pp = it->next;
+    auto del = ext_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+    if (del) del(it->h);
+    delete it;
+}
+/* an internal reference to the HFONT for lf, created when no equal one is cached */
+static HANDLE hfont_acquire(const LOGFONTW_ &lf)
+{
+    tt::ScopedLock l(g_hfont_lock);
+    for (HfontItem *it = g_hfonts; it; it = it->next)
+        if (!memcmp(&it->lf, &lf, sizeof(lf))) { it->int_refs++; it->total_refs++; return it->h; }
+    auto cfi = ext_api<HANDLE (WINAPI *)(const LOGFONTW_ *)>("gdi32", "CreateFontIndirectW");
+    HANDLE h = cfi ? cfi(&lf) : nullptr;
+    if (!h) return nullptr;
+    HfontItem *it = new (std::nothrow) HfontItem{ g_hfonts, h, lf, 1, 1 };
+    if (!it) {
+        auto del = ext_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+        if (del) del(h);
+        return nullptr;
+    }
+    g_hfonts = it;
+    return h;
+}
+static void hfont_release_int(HANDLE h)
+{
+    tt::ScopedLock l(g_hfont_lock);
+    HfontItem **pp = hfont_find_locked(h);
+    if (!*pp) return;
+    (*pp)->int_refs--; (*pp)->total_refs--;
+    if (!(*pp)->int_refs && !(*pp)->total_refs) hfont_free_locked(pp);
+}
+/* AddRefHfont / ReleaseHfont: S_FALSE for an HFONT that is not in the cache; a release that takes the count
+ * below zero is S_FALSE too, an add-ref of a cached HFONT always S_OK (Windows) */
+static HRESULT hfont_ext_ref(HANDLE h, LONG delta)
+{
+    tt::ScopedLock l(g_hfont_lock);
+    HfontItem **pp = hfont_find_locked(h);
+    if (!*pp) return S_FALSE;
+    (*pp)->total_refs += delta;
+    return delta > 0 || (*pp)->total_refs >= 0 ? S_OK : S_FALSE;
+}
+static void hfont_pin(HANDLE h)
+{
+    tt::ScopedLock l(g_hfont_lock);
+    HfontItem *it = *hfont_find_locked(h);
+    if (it) { it->int_refs++; it->total_refs++; }
+}
+static void hfont_font_created() { tt::ScopedLock l(g_hfont_lock); g_font_objects++; }
+/* a font object is gone: drops its HFONT, or the whole cache with the last font */
+static void hfont_font_destroyed(HANDLE h)
+{
+    {
+        tt::ScopedLock l(g_hfont_lock);
+        if (--g_font_objects == 0) {
+            while (g_hfonts) hfont_free_locked(&g_hfonts);
+            return;
+        }
+    }
+    if (h) hfont_release_int(h);
+}
+
 struct OleFontImpl final : IFont_ {
     LONG refs = 1;
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -1191,72 +1432,46 @@ struct OleFontImpl final : IFont_ {
     SHORT charset = 1; /* DEFAULT_CHARSET */
     BOOL italic = FALSE, underline = FALSE, strikethrough = FALSE;
     LONG cy_logical = 96, cy_himetric = 2540;
-    HANDLE hfont = nullptr;
-    std::map<HANDLE, LONG> hfont_refs; /* refcounts for active/AddRefHfont handles (H10) */
+    HANDLE hfont = nullptr;   /* realized HFONT (one internal cache reference) */
+    bool dirty = true;        /* attributes changed since hfont was realized */
     OleFontDispTearOff disp;
     FontPoints points;
     void changed(LONG dispid);   /* tells the sinks, after a property was set; no lock held */
 
-    OleFontImpl() { disp.o = points.o = points.events.o = points.notify.o = this; points.events.iid = &IID_IFontEventsDisp_; points.notify.iid = &IID_IPropertyNotifySink_; }
+    OleFontImpl() { disp.o = points.o = points.events.o = points.notify.o = this; points.events.iid = &IID_IFontEventsDisp_; points.notify.iid = &IID_IPropertyNotifySink_; hfont_font_created(); }
     ~OleFontImpl()
     {
-        auto del = ext_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
-        if (del) {
-            for (const auto &kv : hfont_refs) {
-                if (kv.first) del(kv.first);
-            }
-        }
-        hfont_refs.clear();
+        hfont_font_destroyed(hfont);
         hfont = nullptr;
         pthread_mutex_destroy(&lock);
     }
 
-    void release_hfont_locked(HANDLE hf)
-    {
-        if (!hf) return;
-        auto it = hfont_refs.find(hf);
-        if (it == hfont_refs.end()) return;
-        if (--it->second <= 0) {
-            hfont_refs.erase(it);
-            auto del = ext_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
-            if (del) del(hf);
-        }
-    }
-
-    void invalidate_hfont_locked()
-    {
-        if (hfont) {
-            HANDLE old = hfont;
-            hfont = nullptr;
-            release_hfont_locked(old);
-        }
-    }
+    void invalidate_hfont_locked() { dirty = true; }
 
     HANDLE ensure_hfont_locked()
     {
-        if (!hfont) {
-            LOGFONTW_ lf = {};
-            double pts = (double)size.int64 / 10000.0;
-            double ratio = (cy_himetric > 0) ? ((double)cy_logical / (double)cy_himetric) : (96.0 / 2540.0);
-            double h_f = pts * (2540.0 / 72.0) * ratio;
-            if (!isfinite(h_f) || h_f > 32767.0) h_f = 32767.0;
-            else if (h_f < -32767.0) h_f = -32767.0;
-            lf.lfHeight = -(LONG)lround(h_f);
-            if (lf.lfHeight == 0) lf.lfHeight = -11;
-            lf.lfWeight = weight;
-            lf.lfItalic = italic ? 1 : 0;
-            lf.lfUnderline = underline ? 1 : 0;
-            lf.lfStrikeOut = strikethrough ? 1 : 0;
-            lf.lfCharSet = (BYTE)charset;
-            size_t cn = name.size() < 31 ? name.size() : 31;
-            if (cn) memcpy(lf.lfFaceName, name.c_str(), cn * sizeof(WCHAR));
-            lf.lfFaceName[cn] = 0;
-            auto cfi = ext_api<HANDLE (WINAPI *)(const LOGFONTW_ *)>("gdi32", "CreateFontIndirectW");
-            if (cfi) {
-                hfont = cfi(&lf);
-                if (hfont) hfont_refs[hfont] += 1;
-            }
-        }
+        if (hfont && !dirty) return hfont;
+        LOGFONTW_ lf = {};
+        double pts = (double)size.int64 / 10000.0;
+        double ratio = (cy_himetric > 0) ? ((double)cy_logical / (double)cy_himetric) : (96.0 / 2540.0);
+        double h_f = pts * (2540.0 / 72.0) * ratio;
+        if (!isfinite(h_f) || h_f > 32767.0) h_f = 32767.0;
+        else if (h_f < -32767.0) h_f = -32767.0;
+        lf.lfHeight = -(LONG)lround(h_f);
+        if (lf.lfHeight == 0) lf.lfHeight = -11;
+        lf.lfWeight = weight;
+        lf.lfItalic = italic ? 1 : 0;
+        lf.lfUnderline = underline ? 1 : 0;
+        lf.lfStrikeOut = strikethrough ? 1 : 0;
+        lf.lfCharSet = (BYTE)charset;
+        size_t cn = name.size() < 31 ? name.size() : 31;
+        if (cn) memcpy(lf.lfFaceName, name.c_str(), cn * sizeof(WCHAR));
+        HANDLE nf = hfont_acquire(lf);
+        if (!nf) return nullptr;
+        HANDLE old = hfont;
+        hfont = nf;
+        dirty = false;
+        if (old) hfont_release_int(old);
         return hfont;
     }
 
@@ -1291,7 +1506,7 @@ struct OleFontImpl final : IFont_ {
     }
     HRESULT WINAPI put_Name(BSTR nm) override
     {
-        if (!nm) return E_INVALIDARG;
+        if (!nm) return (HRESULT)0x800A017C;   /* CTL_E_INVALIDPROPERTYVALUE */
         { tt::ScopedLock l(lock); name.assign(nm, tt_SysStringLen(nm)); invalidate_hfont_locked(); }
         changed(0);
         return S_OK;
@@ -1366,7 +1581,7 @@ struct OleFontImpl final : IFont_ {
             tt::ScopedLock l(lock);
             hf = ensure_hfont_locked();
             if (!hf) return E_FAIL;
-            hfont_refs[hf] += 1; /* pin HFONT while we use it outside the lock (H10) */
+            hfont_pin(hf);   /* keeps the HFONT while it is used outside the lock (H10) */
         }
         auto cdc = ext_api<HANDLE (WINAPI *)(HANDLE)>("gdi32", "CreateCompatibleDC");
         auto sel = ext_api<HANDLE (WINAPI *)(HANDLE, HANDLE)>("gdi32", "SelectObject");
@@ -1382,30 +1597,12 @@ struct OleFontImpl final : IFont_ {
                 ddc(dc);
             }
         }
-        {
-            tt::ScopedLock l(lock);
-            release_hfont_locked(hf);
-        }
+        hfont_release_int(hf);
         return ok ? S_OK : E_FAIL;
     }
-    HRESULT WINAPI AddRefHfont(HANDLE hFont) override
-    {
-        if (!hFont) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
-        auto it = hfont_refs.find(hFont);
-        if (it == hfont_refs.end()) return S_FALSE;
-        it->second++;
-        return S_OK;
-    }
-    HRESULT WINAPI ReleaseHfont(HANDLE hFont) override
-    {
-        if (!hFont) return E_INVALIDARG;
-        tt::ScopedLock l(lock);
-        auto it = hfont_refs.find(hFont);
-        if (it == hfont_refs.end()) return S_FALSE;
-        release_hfont_locked(hFont);
-        return S_OK;
-    }
+    /* the cache's HFONT, whichever font realized it */
+    HRESULT WINAPI AddRefHfont(HANDLE hFont) override { return hFont ? hfont_ext_ref(hFont, 1) : E_INVALIDARG; }
+    HRESULT WINAPI ReleaseHfont(HANDLE hFont) override { return hFont ? hfont_ext_ref(hFont, -1) : E_INVALIDARG; }
     HRESULT WINAPI SetHdc(HANDLE hDC) override { (void)hDC; return S_OK; }
 };
 
@@ -1531,18 +1728,18 @@ HRESULT WINAPI OleFontDispTearOff::GetIDsOfNames(const GUID &, WCHAR **names, UI
         { "Name", 0 }, { "Size", 2 }, { "Bold", 3 }, { "Italic", 4 },
         { "Underline", 5 }, { "Strikethrough", 6 }, { "Weight", 7 }, { "Charset", 8 }
     };
-    HRESULT hr = S_OK;
-    for (UINT i = 0; i < n; i++) {
-        ids[i] = -1;
-        for (const auto &e : tbl) if (wci_eq(names[i], e.n)) { ids[i] = e.id; break; }
-        if (ids[i] == -1) hr = DISP_E_UNKNOWNNAME;
-    }
-    return hr;
+    /* names[0] is the member, the rest name its parameters: the properties have none (DISPID_UNKNOWN, still S_OK) */
+    for (UINT i = 0; i < n; i++) ids[i] = -1;
+    for (const auto &e : tbl) if (names[0] && wci_eq(names[0], e.n)) { ids[0] = e.id; break; }
+    return ids[0] == -1 ? DISP_E_UNKNOWNNAME : S_OK;
 }
-HRESULT WINAPI OleFontDispTearOff::Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *)
+HRESULT WINAPI OleFontDispTearOff::Invoke(DISPID id, const GUID &riid, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *)
 {
+    static const GUID null_iid = {};
+    const GUID *piid = tt_refiid_ptr(riid);
+    if (!piid || *piid != null_iid) return (HRESULT)0x80020001;   /* DISP_E_UNKNOWNINTERFACE */
     if (flags & 2 /* DISPATCH_PROPERTYGET */) {
-        if (!res) return S_OK;
+        if (!res) return (HRESULT)0x8002000F;   /* DISP_E_PARAMNOTOPTIONAL */
         tt_VariantInit(res);
         switch (id) {
         case 0: { BSTR b = nullptr; HRESULT hr = o->get_Name(&b); if (hr >= 0) { res->vt = VT_BSTR; res->bstrVal = b; } return hr; }
@@ -1556,7 +1753,9 @@ HRESULT WINAPI OleFontDispTearOff::Invoke(DISPID id, const GUID &, LCID, WORD fl
         default: return DISP_E_MEMBERNOTFOUND;
         }
     }
-    if ((flags & 4 /* DISPATCH_PROPERTYPUT */) && dp && dp->cArgs >= 1) {
+    if (flags & 4 /* DISPATCH_PROPERTYPUT */) {
+        if (!dp) return (HRESULT)0x8002000F;   /* DISP_E_PARAMNOTOPTIONAL */
+        if (dp->cArgs != 1 || !dp->rgvarg) return (HRESULT)0x8002000E;   /* DISP_E_BADPARAMCOUNT */
         VARIANT v; tt_VariantInit(&v);
         switch (id) {
         case 0: if (tt_VariantChangeType(&v, &dp->rgvarg[0], 0, VT_BSTR) < 0) return DISP_E_TYPEMISMATCH;
@@ -1584,6 +1783,37 @@ HRESULT WINAPI OleFontDispTearOff::Invoke(DISPID id, const GUID &, LCID, WORD fl
 /* --- IPicture / IPictureDisp implementation --- */
 struct BITMAP_ { LONG bmType, bmWidth, bmHeight, bmWidthBytes; WORD bmPlanes, bmBitsPixel; void *bmBits; };
 struct ICONINFO_ { BOOL fIcon; DWORD xHotspot, yHotspot; HANDLE hbmMask, hbmColor; };
+
+/* The packed DIB of a bitmap (BITMAPINFOHEADER, full colour table, bits) as a picture file stores it: palette depths
+   stay, deeper bitmaps become 24 bpp (keep32: 32 bpp stays, for icons' alpha). Empty on failure. */
+static std::vector<uint8_t> packed_dib(HANDLE hbm, bool keep32)
+{
+    BITMAP_ bm = {};
+    auto go = ext_api<int (WINAPI *)(HANDLE, int, void *)>("gdi32", "GetObjectW");
+    auto cdc = ext_api<HANDLE (WINAPI *)(HANDLE)>("gdi32", "CreateCompatibleDC");
+    auto gdb = ext_api<int (WINAPI *)(HANDLE, HANDLE, UINT, UINT, void *, void *, UINT)>("gdi32", "GetDIBits");
+    auto ddc = ext_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteDC");
+    if (!hbm || !go || !cdc || !gdb || !ddc || go(hbm, (int)sizeof(bm), &bm) <= 0) return {};
+    int64_t w = bm.bmWidth, h = bm.bmHeight < 0 ? -(int64_t)bm.bmHeight : bm.bmHeight;
+    if (w <= 0 || w > 16384 || h <= 0 || h > 16384) return {};
+    UINT bpp = bm.bmBitsPixel == 1 || bm.bmBitsPixel == 4 || bm.bmBitsPixel == 8 ? bm.bmBitsPixel
+             : keep32 && bm.bmBitsPixel == 32 ? 32 : 24;
+    size_t ncol = bpp <= 8 ? (size_t)1 << bpp : 0;
+    uint64_t img = (((uint64_t)w * bpp + 31) / 32) * 4 * (uint64_t)h;
+    if (img > (64ull << 20)) return {};
+    struct { uint32_t sz; int32_t w, h; uint16_t pl, bpp; uint32_t comp, isz; int32_t xp, yp; uint32_t cu, ci; uint32_t colors[256]; } bih = {
+        40, (int32_t)w, (int32_t)h, 1, (uint16_t)bpp, 0, (uint32_t)img, 0, 0, 0, 0, {}
+    };
+    std::vector<uint8_t> out(40 + 4 * ncol + (size_t)img);
+    HANDLE dc = cdc(nullptr);
+    if (!dc) return {};
+    int lines = gdb(dc, hbm, 0, (UINT)h, out.data() + 40 + 4 * ncol, &bih, 0 /* DIB_RGB_COLORS */);
+    ddc(dc);
+    if (lines <= 0) return {};
+    bih.cu = bih.ci = 0;   /* GetDIBits may fill in the used colours; the file keeps the full table */
+    memcpy(out.data(), &bih, 40 + 4 * ncol);
+    return out;
+}
 
 struct OlePictureImpl;
 struct OlePicDispTearOff final : IDispatch {
@@ -1652,15 +1882,15 @@ struct OlePictureImpl final : IPicture_ {
     void measure_locked()
     {
         himetric_w = himetric_h = px_w = px_h = 0;
-        /* 1 pixel at 96 DPI = 2540 / 96 himetric units */
+        /* 1 pixel at 96 DPI = 2540 / 96 himetric units, rounded as MulDiv */
         if (desc.picType == PICTYPE_BITMAP && desc.bmp.hbitmap) {
             BITMAP_ bm = {};
             auto go = ext_api<int (WINAPI *)(HANDLE, int, void *)>("gdi32", "GetObjectW");
             if (go && go(desc.bmp.hbitmap, (int)sizeof(bm), &bm) > 0) {
                 px_w = bm.bmWidth;
                 px_h = bm.bmHeight < 0 ? -bm.bmHeight : bm.bmHeight;
-                himetric_w = (LONG)((int64_t)px_w * 2540 / 96);
-                himetric_h = (LONG)((int64_t)px_h * 2540 / 96);
+                himetric_w = (LONG)(((int64_t)px_w * 2540 + 48) / 96);
+                himetric_h = (LONG)(((int64_t)px_h * 2540 + 48) / 96);
             }
         } else if (desc.picType == PICTYPE_ICON && desc.icon.hicon) {
             ICONINFO_ ii = {};
@@ -1673,8 +1903,8 @@ struct OlePictureImpl final : IPicture_ {
                 if (hb && go && go(hb, (int)sizeof(bm), &bm) > 0) {
                     px_w = bm.bmWidth;
                     px_h = ii.hbmColor ? abs(bm.bmHeight) : abs(bm.bmHeight) / 2;
-                    himetric_w = (LONG)((int64_t)px_w * 2540 / 96);
-                    himetric_h = (LONG)((int64_t)px_h * 2540 / 96);
+                    himetric_w = (LONG)(((int64_t)px_w * 2540 + 48) / 96);
+                    himetric_h = (LONG)(((int64_t)px_h * 2540 + 48) / 96);
                 }
                 if (ii.hbmColor && del) del(ii.hbmColor);
                 if (ii.hbmMask && del) del(ii.hbmMask);
@@ -1682,6 +1912,16 @@ struct OlePictureImpl final : IPicture_ {
         } else if (desc.picType == PICTYPE_METAFILE) {
             himetric_w = desc.wmf.xExt;
             himetric_h = desc.wmf.yExt;
+        } else if (desc.picType == PICTYPE_ENHMETAFILE && desc.emf.hemf) {
+            /* the header's frame (in himetric already), signed as stored */
+            uint8_t hdr[88] = {};
+            auto gh = ext_api<UINT (WINAPI *)(HANDLE, UINT, void *)>("gdi32", "GetEnhMetaFileHeader");
+            if (gh && gh(desc.emf.hemf, sizeof hdr, hdr) >= 24 + 16) {
+                int32_t f[4];
+                memcpy(f, hdr + 24, sizeof f);
+                himetric_w = f[2] - f[0];
+                himetric_h = f[3] - f[1];
+            }
         }
     }
 
@@ -1788,8 +2028,9 @@ struct OlePictureImpl final : IPicture_ {
             if (hm) {
                 desc.picType = PICTYPE_METAFILE;
                 desc.wmf.hmeta = hm;
-                desc.wmf.xExt = (box[2] - box[0]) * 2540 / inch;
-                desc.wmf.yExt = (box[3] - box[1]) * 2540 / inch;
+                auto muldiv = [](int v, int d) { int64_t n = (int64_t)v * 2540; return (LONG)((n + (n < 0 ? -d : d) / 2) / d); };   /* MulDiv rounding */
+                desc.wmf.xExt = muldiv(box[2] - box[0], inch);
+                desc.wmf.yExt = muldiv(box[3] - box[1], inch);
                 own = TRUE;
                 measure_locked();
                 return S_OK;
@@ -1815,8 +2056,8 @@ struct OlePictureImpl final : IPicture_ {
                 if (csohg(hg, TRUE, &stm) == S_OK && stm) {
                     void *bmp = nullptr;
                     if (gcb(stm, &bmp) == 0 && bmp) {
-                        HANDLE hbm = nullptr;
-                        int st = gch(bmp, &hbm, 0);
+                        HANDLE hbm = gdip_bitmap_to_dib(bmp);
+                        int st = hbm ? 0 : gch(bmp, &hbm, 0);
                         gdi(bmp);
                         stm->Release();
                         if (st == 0 && hbm) {
@@ -1835,7 +2076,7 @@ struct OlePictureImpl final : IPicture_ {
                 }
             }
         }
-        return (HRESULT)0x800A01E1; /* CTL_E_INVALIDPICTURE */
+        return E_FAIL;   /* Windows: a format it does not load (also plain, non-placeable metafiles) */
     }
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
@@ -1879,7 +2120,8 @@ struct OlePictureImpl final : IPicture_ {
     {
         if (!phPal) return E_POINTER;
         tt::ScopedLock l(lock);
-        *phPal = (desc.picType == PICTYPE_BITMAP) ? (UINT)(uintptr_t)desc.bmp.hpal : 0;
+        if (desc.picType != PICTYPE_BITMAP) return E_FAIL;   /* only bitmaps have a palette */
+        *phPal = (UINT)(uintptr_t)desc.bmp.hpal;
         return S_OK;
     }
     HRESULT WINAPI get_Type(SHORT *pType) override
@@ -1960,46 +2202,75 @@ struct OlePictureImpl final : IPicture_ {
                 buf = (uint8_t *)malloc(buf_sz);
                 if (!buf) return E_OUTOFMEMORY;
                 memcpy(buf, raw_data.data(), buf_sz);
-            } else if (desc.picType == PICTYPE_BITMAP && desc.bmp.hbitmap) {
-                BITMAP_ bm = {};
-                auto go = ext_api<int (WINAPI *)(HANDLE, int, void *)>("gdi32", "GetObjectW");
-                auto cdc = ext_api<HANDLE (WINAPI *)(HANDLE)>("gdi32", "CreateCompatibleDC");
-                auto gdb = ext_api<int (WINAPI *)(HANDLE, HANDLE, UINT, UINT, void *, void *, UINT)>("gdi32", "GetDIBits");
-                auto ddc = ext_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteDC");
-                if (!go || !cdc || !gdb || !ddc || go(desc.bmp.hbitmap, (int)sizeof(bm), &bm) <= 0) return E_FAIL;
-                int64_t w64 = bm.bmWidth;
-                int64_t h64 = (bm.bmHeight < 0) ? -(int64_t)bm.bmHeight : (int64_t)bm.bmHeight;
-                if (w64 <= 0 || w64 > 16384 || h64 <= 0 || h64 > 16384) return E_FAIL;
-                uint64_t stride = (((uint64_t)w64 * 24ull + 31ull) / 32ull) * 4ull;
-                uint64_t img_sz = stride * (uint64_t)h64;
-                if (img_sz > (64ull << 20)) return E_OUTOFMEMORY;
-                buf_sz = 54 + (size_t)img_sz;
-                buf = (uint8_t *)calloc(1, buf_sz);
-                if (!buf) return E_OUTOFMEMORY;
-                buf[0] = 'B'; buf[1] = 'M';
-                uint32_t file_sz = (uint32_t)buf_sz, off_bits = 54;
-                memcpy(buf + 2, &file_sz, 4);
-                memcpy(buf + 10, &off_bits, 4);
-                struct { uint32_t sz; int32_t w, h; uint16_t pl, bpp; uint32_t comp, isz; int32_t xp, yp; uint32_t cu, ci; } bih = {
-                    40, (int32_t)w64, (int32_t)h64, 1, 24, 0, (uint32_t)img_sz, 0, 0, 0, 0
-                };
-                memcpy(buf + 14, &bih, 40);
-                HANDLE dc = cdc(nullptr);
-                if (dc) {
-                    gdb(dc, desc.bmp.hbitmap, 0, (UINT)h64, buf + 54, &bih, 0 /* DIB_RGB_COLORS */);
-                    ddc(dc);
+            } else if ((desc.picType == PICTYPE_BITMAP && desc.bmp.hbitmap) || (desc.picType == PICTYPE_ICON && desc.icon.hicon)) {
+                /* a BMP or ICO file of the handle. Only as a memory copy: Windows fails fSaveMemCopy=FALSE for a
+                   picture that has no file data */
+                if (!fSaveMemCopy) return E_FAIL;
+                std::vector<uint8_t> file;
+                if (desc.picType == PICTYPE_BITMAP) {
+                    std::vector<uint8_t> dib = packed_dib(desc.bmp.hbitmap, false);
+                    if (dib.empty()) return E_FAIL;
+                    uint32_t off = 14 + 40, sz32;
+                    uint16_t bpp;
+                    memcpy(&bpp, dib.data() + 14, 2);
+                    if (bpp <= 8) off += 4u << bpp;
+                    file.resize(14 + dib.size());
+                    file[0] = 'B'; file[1] = 'M';
+                    sz32 = (uint32_t)file.size();
+                    memcpy(file.data() + 2, &sz32, 4);
+                    memcpy(file.data() + 10, &off, 4);
+                    memcpy(file.data() + 14, dib.data(), dib.size());
+                } else {
+                    /* ICO: one entry. A colour icon's image is its colour DIB with doubled height followed by the
+                       AND mask's bits; a monochrome icon's mask bitmap (XOR under AND, 2h rows) already is one */
+                    ICONINFO_ ii = {};
+                    auto gii = ext_api<BOOL (WINAPI *)(HANDLE, ICONINFO_ *)>("user32", "GetIconInfo");
+                    auto del = ext_api<BOOL (WINAPI *)(HANDLE)>("gdi32", "DeleteObject");
+                    if (!gii || !gii(desc.icon.hicon, &ii)) return E_FAIL;
+                    std::vector<uint8_t> image = packed_dib(ii.hbmColor ? ii.hbmColor : ii.hbmMask, true);
+                    std::vector<uint8_t> mask = ii.hbmColor ? packed_dib(ii.hbmMask, false) : std::vector<uint8_t>();
+                    if (del) { if (ii.hbmColor) del(ii.hbmColor); if (ii.hbmMask) del(ii.hbmMask); }
+                    if (image.empty() || (ii.hbmColor && mask.size() <= 48)) return E_FAIL;
+                    int32_t w, h;
+                    uint16_t bpp;
+                    memcpy(&w, image.data() + 4, 4);
+                    memcpy(&h, image.data() + 8, 4);
+                    memcpy(&bpp, image.data() + 14, 2);
+                    if (ii.hbmColor) {
+                        int32_t h2 = h * 2;
+                        uint32_t isz = 0;
+                        memcpy(image.data() + 8, &h2, 4);
+                        memcpy(image.data() + 20, &isz, 4);
+                        image.insert(image.end(), mask.begin() + 48, mask.end());   /* past header + 2 colours */
+                    } else {
+                        h /= 2;
+                    }
+                    uint32_t res = (uint32_t)image.size(), off = 22;
+                    uint16_t dir[3] = { 0, 1, 1 }, planes = 1;
+                    file.resize(22 + image.size());
+                    uint8_t *f = file.data();
+                    memcpy(f, dir, 6);
+                    f[6] = (uint8_t)(w < 256 ? w : 0); f[7] = (uint8_t)(h < 256 ? h : 0);
+                    f[8] = bpp <= 4 ? (uint8_t)(1u << bpp) : 0;
+                    memcpy(f + 10, &planes, 2); memcpy(f + 12, &bpp, 2);
+                    memcpy(f + 14, &res, 4); memcpy(f + 18, &off, 4);
+                    memcpy(f + 22, image.data(), image.size());
                 }
+                buf_sz = file.size();
+                buf = (uint8_t *)malloc(buf_sz);
+                if (!buf) return E_OUTOFMEMORY;
+                memcpy(buf, file.data(), buf_sz);
             }
         }
         if (!buf && emf) {
+            if (!fSaveMemCopy) return E_FAIL;
             auto gb = ext_api<UINT (WINAPI *)(HANDLE, UINT, uint8_t *)>("gdi32", "GetEnhMetaFileBits");
             buf_sz = gb ? gb(emf, 0, nullptr) : 0;
             if (buf_sz && !(buf = (uint8_t *)malloc(buf_sz))) return E_OUTOFMEMORY;
             if (buf_sz) buf_sz = gb(emf, (UINT)buf_sz, buf);
         }
-        if (!buf || !buf_sz) {
+        if (!buf || !buf_sz) {   /* nothing to save (no picture): S_OK, *pCbSize untouched */
             free(buf);
-            if (pCbSize) *pCbSize = 0;
             return S_OK;
         }
         ULONG written = 0;
@@ -2026,18 +2297,24 @@ HRESULT WINAPI OlePicDispTearOff::GetIDsOfNames(const GUID &, WCHAR **names, UIN
     static const struct { const char *n; DISPID id; } tbl[] = {
         { "Handle", 0 }, { "hPal", 2 }, { "Type", 3 }, { "Width", 4 }, { "Height", 5 }, { "Render", 6 }
     };
-    HRESULT hr = S_OK;
-    for (UINT i = 0; i < n; i++) {
-        ids[i] = -1;
-        for (const auto &e : tbl) if (wci_eq(names[i], e.n)) { ids[i] = e.id; break; }
-        if (ids[i] == -1) hr = DISP_E_UNKNOWNNAME;
-    }
-    return hr;
+    /* names[0] is the member, the rest name its parameters (DISPID_UNKNOWN) */
+    for (UINT i = 0; i < n; i++) ids[i] = -1;
+    for (const auto &e : tbl) if (names[0] && wci_eq(names[0], e.n)) { ids[0] = e.id; break; }
+    return ids[0] == -1 ? DISP_E_UNKNOWNNAME : S_OK;
 }
-HRESULT WINAPI OlePicDispTearOff::Invoke(DISPID id, const GUID &, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *)
+HRESULT WINAPI OlePicDispTearOff::Invoke(DISPID id, const GUID &riid, LCID, WORD flags, DISPPARAMS *dp, VARIANT *res, EXCEPINFO *, UINT *)
 {
+    static const GUID null_iid = {};
+    const GUID *piid = tt_refiid_ptr(riid);
+    if (!piid || *piid != null_iid) return DISP_E_UNKNOWNNAME;
+    if (!dp) return (HRESULT)0x8002000F;   /* DISP_E_PARAMNOTOPTIONAL */
     if (flags & 2 /* DISPATCH_PROPERTYGET */) {
-        if (!res) return S_OK;
+        if (dp->cArgs) return (HRESULT)0x8002000E;   /* DISP_E_BADPARAMCOUNT */
+        if (!res) return (HRESULT)0x8002000F;
+    } else if (flags & 4 /* DISPATCH_PROPERTYPUT */) {
+        if (dp->cArgs != 1 || !dp->rgvarg) return (HRESULT)0x8002000E;
+    }
+    if (flags & 2) {
         tt_VariantInit(res);
         switch (id) {
         case 0: { UINT h = 0; HRESULT hr = o->get_Handle(&h); if (hr >= 0) { res->vt = VT_I4; res->lVal = (LONG)h; } return hr; }
@@ -2048,10 +2325,19 @@ HRESULT WINAPI OlePicDispTearOff::Invoke(DISPID id, const GUID &, LCID, WORD fla
         default: return DISP_E_MEMBERNOTFOUND;
         }
     }
-    if ((flags & 4 /* DISPATCH_PROPERTYPUT */) && id == 2 && dp && dp->cArgs >= 1) {
+    if ((flags & 4) && id == 2) {
         VARIANT v; tt_VariantInit(&v);
         if (tt_VariantChangeType(&v, &dp->rgvarg[0], 0, VT_I4) < 0) return DISP_E_TYPEMISMATCH;
         return o->set_hPal((UINT)v.lVal);
+    }
+    if ((flags & 1 /* DISPATCH_METHOD */) && id == 6 /* DISPID_PICT_RENDER */) {
+        /* hdc, x, y, cx, cy, xSrc, ySrc, cxSrc, cySrc, bounds in reverse order, all VT_I4 (on 64-bit too, so the
+           bounds pointer cannot be passed: Render gets NULL) */
+        if (dp->cArgs != 10 || !dp->rgvarg) return (HRESULT)0x8002000E;
+        const VARIANT *a = dp->rgvarg;
+        for (UINT i = 0; i < 10; i++) if (a[i].vt != VT_I4) return DISP_E_TYPEMISMATCH;
+        return o->Render((HANDLE)(intptr_t)a[9].lVal, a[8].lVal, a[7].lVal, a[6].lVal, a[5].lVal,
+                         a[4].lVal, a[3].lVal, a[2].lVal, a[1].lVal, nullptr);
     }
     return DISP_E_MEMBERNOTFOUND;
 }
@@ -2170,9 +2456,21 @@ HRESULT WINAPI OlePicPersistTearOff::Save(IStream_ *pStm, BOOL)
 }
 HRESULT WINAPI OlePicPersistTearOff::GetSizeMax(uint64_t *pcbSize)
 {
-    if (!pcbSize) return E_POINTER;
-    tt::ScopedLock l(o->lock);
-    *pcbSize = 8 + (o->raw_data.empty() ? 4096 : o->raw_data.size());
+    if (!pcbSize) return E_INVALIDARG;
+    {
+        tt::ScopedLock l(o->lock);
+        if (!o->raw_data.empty()) { *pcbSize = 8 + o->raw_data.size(); return S_OK; }
+    }
+    /* no file data: the size of what Save would write */
+    auto csohg = ext_api<HRESULT (WINAPI *)(HANDLE, BOOL, IStream_ **)>("ole32", "CreateStreamOnHGlobal");
+    IStream_ *mem = nullptr;
+    HRESULT hr = csohg ? csohg(nullptr, TRUE, &mem) : E_FAIL;
+    if (hr < 0) return hr;
+    LONG sz = 0;
+    hr = o->SaveAsFile(mem, TRUE, &sz);
+    mem->Release();
+    if (hr < 0) return hr;
+    *pcbSize = 8 + (uint64_t)(sz > 0 ? sz : 0);
     return S_OK;
 }
 
@@ -2182,6 +2480,7 @@ static WINAPI HRESULT tt_OleCreateFontIndirect(FONTDESC_ *lpFontDesc, const GUID
 {
     if (!riid || !lplpvObj) return E_POINTER;
     *lplpvObj = nullptr;
+    if (lpFontDesc && !lpFontDesc->lpstrName) return (HRESULT)0x800A017C;   /* CTL_E_INVALIDPROPERTYVALUE */
     OleFontImpl *f = new (std::nothrow) OleFontImpl();
     if (!f) return E_OUTOFMEMORY;
     if (lpFontDesc) {
@@ -2226,6 +2525,7 @@ static WINAPI HRESULT tt_OleCreatePictureIndirect(PICTDESC_ *lpPictDesc, const G
     }
     OlePictureImpl *p = new (std::nothrow) OlePictureImpl();
     if (!p) return E_OUTOFMEMORY;
+    if (!lpPictDesc) p->desc.picType = PICTYPE_UNINITIALIZED;   /* as CoCreateInstance(StdPicture) */
     if (lpPictDesc) {
         p->desc = safe_desc;
         p->own = fOwn ? TRUE : FALSE;
@@ -2274,12 +2574,42 @@ static WINAPI HRESULT tt_OleLoadPicture(IStream_ *lpstream, LONG lSize, BOOL fRu
     return tt_OleLoadPictureEx(lpstream, lSize, fRunmode, riid, 0, 0, 0, lplpvObj);
 }
 
+/* a picture from a file, by Windows path rules (CreateFileW); *err: the Win32 error when it cannot be opened */
+static HRESULT load_picture_file(const WCHAR *path, const GUID &iid, void **out, DWORD *err)
+{
+    *err = 0;
+    auto cf = ext_api<HANDLE (WINAPI *)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)>("kernel32", "CreateFileW");
+    auto rf = ext_api<BOOL (WINAPI *)(HANDLE, void *, DWORD, DWORD *, void *)>("kernel32", "ReadFile");
+    auto gfs = ext_api<BOOL (WINAPI *)(HANDLE, int64_t *)>("kernel32", "GetFileSizeEx");
+    auto ch = ext_api<BOOL (WINAPI *)(HANDLE)>("kernel32", "CloseHandle");
+    auto gle = ext_api<DWORD (WINAPI *)(void)>("kernel32", "GetLastError");
+    if (!cf || !rf || !gfs || !ch || !gle) return E_FAIL;
+    HANDLE f = cf(path, 0x80000000u /* GENERIC_READ */, 1 /* FILE_SHARE_READ */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+    if (f == (HANDLE)(intptr_t)-1) { *err = gle(); return E_FAIL; }
+    int64_t size = 0;
+    uint8_t *buf = nullptr;
+    DWORD rd = 0;
+    HRESULT hr = E_FAIL;
+    if (gfs(f, &size) && size > 0 && size <= (64 << 20) && (buf = (uint8_t *)malloc((size_t)size)) &&
+        rf(f, buf, (DWORD)size, &rd, nullptr) && rd) {
+        OlePictureImpl *p = new (std::nothrow) OlePictureImpl();
+        hr = p ? p->load_bytes_locked(buf, rd) : E_OUTOFMEMORY;
+        if (hr >= 0) hr = p->QueryInterface(iid, out);
+        if (p) p->Release();
+    }
+    free(buf);
+    ch(f);
+    return hr;
+}
+
 static WINAPI HRESULT tt_OleLoadPicturePath(WCHAR *szURLorPath, IUnknown *punkCaller, DWORD dwReserved,
                                             DWORD clrReserved, const GUID *riid, void **ppvRet)
 {
     (void)punkCaller; (void)dwReserved; (void)clrReserved;
-    if (!szURLorPath || !riid || !ppvRet) return E_INVALIDARG;
+    if (!szURLorPath || !ppvRet) return E_INVALIDARG;
     *ppvRet = nullptr;
+    if (!*szURLorPath) return (HRESULT)0x800C000D;   /* INET_E_UNKNOWN_PROTOCOL */
+    if (!riid) return E_INVALIDARG;
     const WCHAR *path = szURLorPath;
     /* Strip file:// prefix if present */
     static const WCHAR file_pfx[] = { 'f','i','l','e',':','/','/',0 };
@@ -2289,33 +2619,12 @@ static WINAPI HRESULT tt_OleLoadPicturePath(WCHAR *szURLorPath, IUnknown *punkCa
         path += 7;
         if (*path == '/') path++;
     }
-    char *u = tt_w2u(path, -1);
-    char *unix_p = u ? tt_win_to_unix(u) : nullptr;
-    free(u);
-    if (!unix_p) return (HRESULT)0x800C0005; /* INET_E_RESOURCE_NOT_FOUND */
-    FILE *fp = fopen(unix_p, "rbe");
-    free(unix_p);
-    if (!fp) return (HRESULT)0x800C0005;
-    struct stat st;
-    if (fstat(fileno(fp), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size <= 0 || st.st_size > (64 << 20)) {
-        fclose(fp);
-        return E_FAIL;
-    }
-    uint8_t *buf = (uint8_t *)malloc((size_t)st.st_size);
-    if (!buf) { fclose(fp); return E_OUTOFMEMORY; }
-    size_t rd = fread(buf, 1, (size_t)st.st_size, fp);
-    fclose(fp);
-    if (rd == 0) { free(buf); return E_FAIL; }
-
-    OlePictureImpl *p = new (std::nothrow) OlePictureImpl();
-    if (!p) { free(buf); return E_OUTOFMEMORY; }
-    HRESULT hr = p->load_bytes_locked(buf, rd);
-    free(buf);
-    if (hr >= 0) hr = p->QueryInterface(*riid, ppvRet);
-    p->Release();
-    return hr;
+    DWORD err;
+    HRESULT hr = load_picture_file(path, *riid, ppvRet, &err);
+    return err ? (HRESULT)0x800C0005 /* INET_E_RESOURCE_NOT_FOUND */ : hr;
 }
 
+/* a file name, never a URL: "file:..." is an invalid path */
 static WINAPI HRESULT tt_OleLoadPictureFile(VARIANT varFileName, IDispatch **lplpdispPicture)
 {
     if (!lplpdispPicture) return E_INVALIDARG;
@@ -2323,8 +2632,12 @@ static WINAPI HRESULT tt_OleLoadPictureFile(VARIANT varFileName, IDispatch **lpl
     VARIANT sv; tt_VariantInit(&sv);
     HRESULT hr = tt_VariantChangeType(&sv, &varFileName, 0, VT_BSTR);
     if (hr < 0) return hr;
-    hr = tt_OleLoadPicturePath(sv.bstrVal, nullptr, 0, 0, &IID_IDispatch_ext, (void **)lplpdispPicture);
+    static const WCHAR empty[1] = {};
+    DWORD err;
+    hr = load_picture_file(sv.bstrVal ? sv.bstrVal : empty, IID_IDispatch_ext, (void **)lplpdispPicture, &err);
     tt_VariantClear(&sv);
+    if (err == 2 /* ERROR_FILE_NOT_FOUND */ || err == 3 /* ERROR_PATH_NOT_FOUND */) return (HRESULT)0x800A0035;   /* CTL_E_FILENOTFOUND */
+    if (err) return (HRESULT)0x800A004B;   /* CTL_E_PATHFILEACCESSERROR */
     return hr;
 }
 

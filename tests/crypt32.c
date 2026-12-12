@@ -211,8 +211,10 @@ static void test_names(void)
     len = CertNameToStrW(X509_ASN_ENCODING, &nb, CERT_OID_NAME_STR | CERT_NAME_STR_NO_PLUS_FLAG, s, 256);
     CHECK(!wcsncmp(s, L"2.5.4.6=US 2.5.4.3=localhost", 27));
     char sa[256];
-    DWORD la = CertNameToStrA(X509_ASN_ENCODING, &nb, CERT_X500_NAME_STR, sa, 10);   /* truncated, still terminated */
-    CHECK(la == 10 && strlen(sa) == 9 && !strncmp(sa, "C=US + CN", 9));
+    /* too small: the A form fills the buffer and then empties it, returning 1 (Windows) */
+    memset(sa, 0xcc, sizeof sa);
+    DWORD la = CertNameToStrA(X509_ASN_ENCODING, &nb, CERT_X500_NAME_STR, sa, 10);
+    CHECK(la == 1 && !sa[0] && !strncmp(sa + 1, "=US + CN", 8));
     CHECK(CertNameToStrW(X509_ASN_ENCODING, &nb, CERT_X500_NAME_STR, NULL, 0) == wcslen(L"C=US + CN=localhost + S=Minnesota + L=Minneapolis + O=CodeWeavers + OU=Wine Development + E=aric@codeweavers.com") + 1);
     CHECK(CertNameToStrW(X509_ASN_ENCODING, NULL, CERT_X500_NAME_STR, s, 256) == 1 && !s[0]);   /* no name: an empty string */
     /* the A forms are in the ANSI code page, 1252 for the runner's en-US (bug: UTF-8) */
@@ -254,7 +256,7 @@ static void test_names(void)
     /* CertRDNValueToStr */
     CERT_RDN_VALUE_BLOB vb = { 9, (BYTE *)"localhost" };
     CHECK(CertRDNValueToStrW(CERT_RDN_PRINTABLE_STRING, &vb, s, 256) == 10 && !wcscmp(s, L"localhost"));
-    CHECK(CertRDNValueToStrA(CERT_RDN_PRINTABLE_STRING, &vb, sa, 4) == 4 && !strcmp(sa, "loc"));
+    CHECK(CertRDNValueToStrA(CERT_RDN_PRINTABLE_STRING, &vb, sa, 4) == 1 && !sa[0] && !strncmp(sa + 1, "oca", 3));   /* too small: as CertNameToStrA */
     CHECK(CertRDNValueToStrW(CERT_RDN_PRINTABLE_STRING, NULL, s, 256) == 1 && !s[0]);
 }
 static void test_extensions_asn1(void)
@@ -338,6 +340,9 @@ static void test_extensions_asn1(void)
     LocalFree(dpd);
     CRL_DIST_POINT empty; memset(&empty, 0, sizeof empty);
     CRL_DIST_POINTS_INFO edpi = { 1, &empty }; n = sizeof buf;
+    /* Windows: one empty point encodes as an empty SEQUENCE, no points at all is E_INVALIDARG */
+    CHECK(CryptEncodeObjectEx(X509_ASN_ENCODING, X509_CRL_DIST_POINTS, &edpi, 0, NULL, buf, &n) && n == 4 && memeq(buf, "\x30\x02\x30\x00", 4));
+    edpi.cDistPoint = 0; n = sizeof buf;
     CHECKERR(CryptEncodeObjectEx(X509_ASN_ENCODING, X509_CRL_DIST_POINTS, &edpi, 0, NULL, buf, &n), E_INVALIDARG);
     /* RSA public key blob round trip */
     PCCERT_CONTEXT leaf = CertCreateCertificateContext(X509_ASN_ENCODING, fx_leaf_der, sizeof fx_leaf_der);
@@ -389,6 +394,68 @@ static void test_extensions_asn1(void)
     CHECK(CryptFormatObject(X509_ASN_ENCODING, 0, 0, NULL, "1.2.3", (const BYTE *)"\x01\xab", 2, fo, &fl) && !wcscmp(fo, L"01 ab"));
     fl = 2;
     CHECKERR(CryptFormatObject(X509_ASN_ENCODING, 0, 0, NULL, "1.2.3", (const BYTE *)"\x01\xab", 2, fo, &fl), ERROR_MORE_DATA);
+    /* no formatter for other encodings, none without the hex fallback, structured formatters reject empty input */
+    fl = sizeof fo;
+    CHECKERR(CryptFormatObject(0, 0, 0, NULL, "1.2.3", (const BYTE *)"\x01\xab", 2, fo, &fl), ERROR_FILE_NOT_FOUND);
+    CHECKERR(CryptFormatObject(X509_ASN_ENCODING, 0, CRYPT_FORMAT_STR_NO_HEX, NULL, "1.2.3", (const BYTE *)"\x01\xab", 2, fo, &fl), ERROR_FILE_NOT_FOUND);
+    CHECKERR(CryptFormatObject(X509_ASN_ENCODING, 0, 0, NULL, szOID_AUTHORITY_KEY_IDENTIFIER2, NULL, 0, NULL, &fl), E_INVALIDARG);
+    fl = sizeof fo;
+    CHECK(CryptFormatObject(X509_ASN_ENCODING, 0, CRYPT_FORMAT_STR_NO_HEX, NULL, szOID_BASIC_CONSTRAINTS2, bc_enc, sizeof bc_enc, fo, &fl));
+    /* I_CryptGetDefaultCryptProv: 0 or a real ALG_ID; I_CryptInstallOssGlobal handles start at 9 */
+    HCRYPTPROV (WINAPI *defprov)(DWORD) = (void *)GetProcAddress(GetModuleHandleA("crypt32.dll"), "I_CryptGetDefaultCryptProv");
+    SetLastError(0xdeadbeef);
+    CHECK(defprov && !defprov(0xdeadbeef) && GetLastError() == E_INVALIDARG);
+    SetLastError(0xdeadbeef);
+    CHECK(defprov && !defprov(PROV_RSA_FULL) && GetLastError() == E_INVALIDARG);
+    HCRYPTPROV sha_prov = defprov ? defprov(CALG_SHA1) : 0;
+    CHECK(sha_prov != 0);
+    if (sha_prov) CryptReleaseContext(sha_prov, 0);
+    DWORD (WINAPI *oss)(DWORD, DWORD, DWORD) = (void *)GetProcAddress(GetModuleHandleA("crypt32.dll"), "I_CryptInstallOssGlobal");
+    DWORD h1 = oss ? oss(1, 2, 3) : 0, h2 = oss ? oss(4, 5, 6) : 0;
+    CHECK(h1 >= 9 && h2 == h1 + 1);
+    /* ENUMERATED is unsigned; BER constructed OCTET STRINGs; UTCTime needs minutes, its offset not; NULL OIDs */
+    {
+        int ev = (int)0xffffff80, dv = 0; BYTE eb[32]; DWORD el = sizeof eb, dl = sizeof dv;
+        CHECK(CryptEncodeObjectEx(X509_ASN_ENCODING, X509_ENUMERATED, &ev, 0, NULL, eb, &el) && el == 7 && memeq(eb, "\x0a\x05\x00\xff\xff\xff\x80", 7));
+        CHECK(CryptDecodeObjectEx(X509_ASN_ENCODING, X509_ENUMERATED, eb, el, 0, NULL, &dv, &dl) && dv == -128);
+        static const BYTE coct[] = { 0x24, 0x80, 0x04, 0x02, 'h', 'i', 0, 0 }, badend[] = { 0x24, 0x80, 0x04, 0x02, 'h', 'i', 0, 1 };
+        CRYPT_DATA_BLOB *ob = NULL; DWORD ol = 0;
+        CHECK(CryptDecodeObjectEx(X509_ASN_ENCODING, X509_OCTET_STRING, coct, sizeof coct, CRYPT_DECODE_ALLOC_FLAG, NULL, &ob, &ol) &&
+              ob && ob->cbData == 2 && memeq(ob->pbData, "hi", 2));
+        LocalFree(ob);
+        ob = (CRYPT_DATA_BLOB *)1;
+        CHECKERR(CryptDecodeObjectEx(X509_ASN_ENCODING, X509_OCTET_STRING, badend, sizeof badend, CRYPT_DECODE_ALLOC_FLAG, NULL, &ob, &ol), CRYPT_E_ASN1_CORRUPT);
+        CHECK(ob == NULL);   /* no stale pointer after a failed decode */
+        static const BYTE utc_off[] = { 0x17, 0x0d, '4', '5', '0', '6', '0', '6', '1', '6', '1', '0', '+', '0', '1' };
+        static const BYTE utc_hour[] = { 0x17, 0x08, '4', '5', '0', '6', '0', '6', '1', '6' };
+        FILETIME ft; DWORD fl2 = sizeof ft;
+        CHECK(CryptDecodeObjectEx(X509_ASN_ENCODING, PKCS_UTC_TIME, utc_off, sizeof utc_off, 0, NULL, &ft, &fl2));
+        CHECKERR(CryptDecodeObjectEx(X509_ASN_ENCODING, PKCS_UTC_TIME, utc_hour, sizeof utc_hour, 0, NULL, &ft, &fl2), CRYPT_E_ASN1_CORRUPT);
+        CRYPT_ATTRIBUTE at = { NULL, 0, NULL };
+        el = sizeof eb;
+        CHECKERR(CryptEncodeObjectEx(X509_ASN_ENCODING, PKCS_ATTRIBUTE, &at, 0, NULL, eb, &el), E_INVALIDARG);
+        /* a public key without algorithm parameters gets NULL ones (the certificate's own copy does not) */
+        CERT_PUBLIC_KEY_INFO pki = { { (LPSTR)"1.2.3", { 0, NULL } }, { 0, NULL, 0 } };
+        el = sizeof eb;
+        CHECK(CryptEncodeObjectEx(X509_ASN_ENCODING, X509_PUBLIC_KEY_INFO, &pki, 0, NULL, eb, &el) && el == 13 && eb[8] == 0x05 && eb[9] == 0);
+        /* a CTL subject algorithm gets NULL parameters after an OID, none when the OID is missing */
+        CTL_INFO cti; memset(&cti, 0, sizeof cti);
+        cti.SubjectAlgorithm.pszObjId = (LPSTR)"1.2.3";
+        el = sizeof eb;
+        CHECK(CryptEncodeObjectEx(X509_ASN_ENCODING, PKCS_CTL, &cti, 0, NULL, eb, &el) && el > 8 &&
+              !memcmp(eb + el - 8, "\x30\x06\x06\x02\x2a\x03\x05\x00", 8));
+        cti.SubjectAlgorithm.pszObjId = NULL;
+        el = sizeof eb;
+        CHECK(CryptEncodeObjectEx(X509_ASN_ENCODING, PKCS_CTL, &cti, 0, NULL, eb, &el) && el > 4 &&
+              !memcmp(eb + el - 4, "\x30\x02\x06\x00", 4));
+        /* a signer info is a PKCS #7 structure */
+        CMSG_SIGNER_INFO si; memset(&si, 0, sizeof si);
+        si.Issuer.cbData = 2; si.Issuer.pbData = (BYTE *)"\x30\x00";
+        el = sizeof eb;
+        CHECKERR(CryptEncodeObjectEx(X509_ASN_ENCODING, PKCS7_SIGNER_INFO, &si, 0, NULL, eb, &el), E_INVALIDARG);
+        el = sizeof eb;
+        CHECK(CryptEncodeObjectEx(X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, PKCS7_SIGNER_INFO, &si, 0, NULL, eb, &el));
+    }
 }
 static void test_oid_info(void)
 {
@@ -465,7 +532,10 @@ static void test_contexts(void)
     /* extensions */
     PCERT_EXTENSION ext = CertFindExtension(szOID_SUBJECT_ALT_NAME2, c->pCertInfo->cExtension, c->pCertInfo->rgExtension);
     CHECK(ext && !ext->fCritical);
-    CHECKERR(CertFindExtension("1.2.3", c->pCertInfo->cExtension, c->pCertInfo->rgExtension), CRYPT_E_NOT_FOUND);
+    SetLastError(0xdeadbeef);   /* not found: NULL, last error untouched (as on Windows) */
+    CHECK(!CertFindExtension("1.2.3", c->pCertInfo->cExtension, c->pCertInfo->rgExtension) && GetLastError() == 0xdeadbeef);
+    SetLastError(0xdeadbeef);
+    CHECK(!CertFindExtension(NULL, 0, NULL) && GetLastError() == 0xdeadbeef);
     CHECKERR(CertFindExtension(NULL, c->pCertInfo->cExtension, c->pCertInfo->rgExtension), E_INVALIDARG);
     BYTE usage[2];
     CHECK(CertGetIntendedKeyUsage(X509_ASN_ENCODING, c->pCertInfo, usage, 2) && usage[0] == (CERT_DIGITAL_SIGNATURE_KEY_USAGE | CERT_KEY_ENCIPHERMENT_KEY_USAGE) && usage[1] == 0);

@@ -1198,6 +1198,7 @@ static void test_round2_regressions(void)
         FONTDESC fd;
         memset(&fd, 0, sizeof(fd));
         fd.cbSizeofstruct = 4;
+        fd.lpstrName = (LPOLESTR)L"Arial";   /* a NULL name is CTL_E_INVALIDPROPERTYVALUE on Windows */
         IFont *badf = NULL;
         CHECK(OleCreateFontIndirect(&fd, &IID_IFont, (void **)&badf) == S_OK && badf, "H9 OleCreateFontIndirect ignores cbSizeofstruct");
         if (badf) IFont_Release(badf);

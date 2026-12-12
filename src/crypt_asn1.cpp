@@ -60,7 +60,7 @@ static bool der_read_depth(const BYTE *d, size_t n, tlv &t, DWORD *err, int dept
         const BYTE *p = d + 2, *e = d + n;
         for (;;) {
             if (e - p < 2) { *err = E_ASN1_EOD; return false; }
-            if (!p[0] && !p[1]) break;
+            if (!p[0]) { if (p[1]) { *err = E_ASN1_CORRUPT; return false; } break; }   /* 00 xx: a broken end-of-contents */
             tlv c; if (!der_read_depth(p, (size_t)(e - p), c, err, depth + 1)) return false;
             p += c.total;
         }
@@ -82,7 +82,8 @@ bool der_reader::next(tlv &t)
 {
     if (err) return false;
     if (p >= e) { err = E_ASN1_EOD; return false; }
-    if (!der_read(p, (size_t)(e - p), t, &err)) return false;
+    /* an element running past its enclosing one is a corrupt structure, not a short input (Windows) */
+    if (!der_read(p, (size_t)(e - p), t, &err)) { if (err == E_ASN1_EOD) err = E_ASN1_CORRUPT; return false; }
     p += t.total;
     return true;
 }
@@ -207,6 +208,7 @@ bool d_algid(dctx &c, const tlv &t, ALGID *a)
     char *s = d_oid(c, o);
     if (a) a->pszObjId = s;
     if (r.more() && r.next(p)) c.pk.blob(a ? &a->Parameters : nullptr, p.start, p.total);
+    if (!r.err && r.more()) { tlv junk; r.next(junk); }   /* whatever follows must at least be well-formed */
     return !r.err || c.fail(r.err);
 }
 void d_raw(dctx &c, const tlv &t, BLOB *b) { c.pk.blob(b, t.start, t.total); }
@@ -243,7 +245,8 @@ bool d_time(dctx &c, const tlv &t, FT *out)
     else ok = num(4, &y);
     ok = ok && num(2, &mo) && num(2, &d) && num(2, &h);
     if (!ok) return c.fail(E_ASN1_CORRUPT);
-    if (i < s.size() && isdigit((unsigned char)s[i])) { if (!num(2, &mi)) return c.fail(E_ASN1_CORRUPT); }
+    /* UTCTime needs the minutes; GeneralizedTime may stop at the hour */
+    if (t.tag == T_UTCTIME || (i < s.size() && isdigit((unsigned char)s[i]))) { if (!num(2, &mi)) return c.fail(E_ASN1_CORRUPT); }
     if (i < s.size() && isdigit((unsigned char)s[i])) { if (!num(2, &sec)) return c.fail(E_ASN1_CORRUPT); }
     if (i < s.size() && (s[i] == '.' || s[i] == ',')) {
         i++; int scale = 100;
@@ -251,8 +254,8 @@ bool d_time(dctx &c, const tlv &t, FT *out)
     }
     int off = 0;
     if (i < s.size() && (s[i] == '+' || s[i] == '-')) {
-        int sign = s[i++] == '+' ? 1 : -1, oh, om;
-        if (!num(2, &oh) || !num(2, &om)) return c.fail(E_ASN1_CORRUPT);
+        int sign = s[i++] == '+' ? 1 : -1, oh, om = 0;   /* the offset minutes are optional ("+01") */
+        if (!num(2, &oh) || (i < s.size() && !num(2, &om))) return c.fail(E_ASN1_CORRUPT);
         off = sign * (oh * 60 + om);
     } else if (i < s.size() && s[i] == 'Z') i++;
     if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || sec > 59) return c.fail(E_ASN1_CORRUPT);
@@ -556,6 +559,7 @@ bool d_issuer_serial(dctx &c, const tlv &t, BLOB *issuer, BLOB *serial)
 {
     der_reader r(t.v, t.len); tlv n, s;
     if (!r.expect(T_SEQ, n) || !r.expect(T_INT, s)) return c.fail(r.err);
+    if (!s.len) return c.fail(E_ASN1_CORRUPT);   /* an INTEGER needs at least one octet */
     d_raw(c, n, issuer); d_int_le(c, s, serial, false);
     return true;
 }
@@ -751,7 +755,27 @@ DEC(dec_ecc_priv)
 }
 DEC(dec_attr) { return d_attr(c, t, c.pk.alloc<ATTR>()); }
 DEC(dec_attrs) { if (t.tag != T_SET) return c.fail(E_ASN1_BADTAG); return d_attrs(c, t, c.pk.alloc<ATTRS>()); }
-DEC(dec_octets) { BLOB *b = c.pk.alloc<BLOB>(); if (t.tag != T_OCTETS) return c.fail(E_ASN1_BADTAG); d_octets(c, t, b); return true; }
+/* the content of an OCTET STRING, BER constructed form (segments, possibly nested) concatenated */
+static bool gather_octets(const tlv &t, std::vector<BYTE> &out, DWORD *err, int depth)
+{
+    if (t.tag == T_OCTETS) { out.insert(out.end(), t.v, t.v + t.len); return true; }
+    if (t.tag != (T_OCTETS | 0x20) || depth > 32) { *err = E_ASN1_BADTAG; return false; }
+    der_reader r(t.v, t.len); tlv seg;
+    while (r.more()) {
+        if (!r.next(seg)) { *err = r.err; return false; }
+        if (!gather_octets(seg, out, err, depth + 1)) return false;
+    }
+    return true;
+}
+DEC(dec_octets)
+{
+    BLOB *b = c.pk.alloc<BLOB>();
+    if (t.tag == T_OCTETS) { d_octets(c, t, b); return true; }
+    std::vector<BYTE> v; DWORD err = 0;
+    if (!gather_octets(t, v, &err, 0)) return c.fail(err);
+    c.pk.blob(b, v.data(), v.size());
+    return true;
+}
 DEC(dec_int)
 {
     int *v = c.pk.alloc<int>();
@@ -765,9 +789,11 @@ DEC(dec_enum)
 {
     int *v = c.pk.alloc<int>();
     if (t.tag != T_ENUM) return c.fail(E_ASN1_BADTAG);
-    int32_t x; tlv i = t; i.tag = T_INT;
-    if (!d_i32_value(c, i, &x)) return false;
-    if (v) *v = x;
+    /* Windows encodes ENUMERATED as an unsigned 32-bit value (0xffffff80 -> 00 ff ff ff 80) */
+    tlv i = t; i.tag = T_INT;
+    int32_t x = 0; DWORD u = 0;
+    if (t.len && (t.v[0] & 0x80) ? !d_i32_value(c, i, &x) : !d_u32_value(c, i, &u)) return false;
+    if (v) *v = t.len && (t.v[0] & 0x80) ? x : (int)u;
     return true;
 }
 DEC(dec_mb_int) { BLOB *b = c.pk.alloc<BLOB>(); if (t.tag != T_INT) return c.fail(E_ASN1_BADTAG); d_int_le(c, t, b, false); return true; }
@@ -1149,7 +1175,8 @@ bool e_oid(ectx &c, const char *oid, bytes &o)
 {
     bytes v;
     size_t olen = 0;
-    if (!oid || !tt_safe_strnlen(oid, 1, 1024, &olen)) return c.fail(E_ACCESS_VIOLATION);
+    if (!oid) return c.fail(E_INVALIDARG_);   /* a structure with a NULL OID (Windows) */
+    if (!tt_safe_strnlen(oid, 1, 1024, &olen)) return c.fail(E_ACCESS_VIOLATION);
     if (!olen) { der_put(o, T_OID, nullptr, 0); return true; }
     if (olen >= 1024) return c.fail(E_ASN1_BADARGS); /* unterminated within the probed range */
     if (!oid_encode(oid, v)) return c.fail(E_ASN1_BADARGS);   /* Windows: CRYPT_E_ASN1_ERROR family */
@@ -1335,11 +1362,12 @@ bool e_name(ectx &c, const NAME_INFO &n, bytes &o, bool unicode)
     der_put(o, T_SEQ, seq);
     return true;
 }
-bool e_spki(ectx &c, const SPKI &k, bytes &o)
+/* empty algorithm parameters become NULL, except in what CryptHashPublicKeyInfo hashes */
+bool e_spki(ectx &c, const SPKI &k, bytes &o, bool null_params = true)
 {
     if (!bitblob_ok(c, k.PublicKey)) return false;
     bytes v;
-    if (!e_algid(c, k.Algorithm, v, false)) return false;
+    if (!e_algid(c, k.Algorithm, v, null_params)) return false;
     append(v, e_bits(k.PublicKey));
     der_put(o, T_SEQ, v);
     return true;
@@ -1436,12 +1464,13 @@ ENC(enc_cert_info, CERT_INFO)
     bytes v;
     if (s.dwVersion) der_put(v, 0xA0, der_int(s.dwVersion));
     append(v, e_int_le(s.SerialNumber, false));
-    if (!e_algid(c, s.SignatureAlgorithm, v, true)) return false;
+    /* the to-be-signed parts keep empty algorithm parameters absent (Windows) */
+    if (!e_algid(c, s.SignatureAlgorithm, v, false)) return false;
     e_blob_raw(s.Issuer, v);
     bool ok1, ok2; bytes val = e_time(ft64(s.NotBefore), false, &ok1); append(val, e_time(ft64(s.NotAfter), false, &ok2));
     der_put(v, T_SEQ, val);
     e_blob_raw(s.Subject, v);
-    if (!e_spki(c, s.SubjectPublicKeyInfo, v)) return false;
+    if (!e_spki(c, s.SubjectPublicKeyInfo, v, false)) return false;
     if (s.IssuerUniqueId.cbData) append(v, tagged(0x81, e_bits(s.IssuerUniqueId)));
     if (s.SubjectUniqueId.cbData) append(v, tagged(0x82, e_bits(s.SubjectUniqueId)));
     if (s.cExtension) { bytes x; if (!e_exts(c, s.cExtension, s.rgExtension, x)) return false; der_put(v, 0xA3, x); }
@@ -1454,7 +1483,7 @@ ENC(enc_crl_info, CRL_INFO)
     if (!blob_ok(c, s.Issuer)) return false;
     bytes v; bool ok;
     if (s.dwVersion) append(v, der_int(s.dwVersion));
-    if (!e_algid(c, s.SignatureAlgorithm, v, true)) return false;
+    if (!e_algid(c, s.SignatureAlgorithm, v, false)) return false;
     e_blob_raw(s.Issuer, v);
     append(v, e_time(ft64(s.ThisUpdate), false, &ok));
     if (ft64(s.NextUpdate)) append(v, e_time(ft64(s.NextUpdate), false, &ok));
@@ -1611,7 +1640,7 @@ ENC(enc_octets, BLOB) { if (!blob_ok(c, s)) return false; der_put(o, T_OCTETS, s
 ENCDECL(enc_int, int)
 ENC(enc_int, int) { append(o, der_int(s)); return true; }
 ENCDECL(enc_enum, int)
-ENC(enc_enum, int) { append(o, tagged(T_ENUM, der_int(s))); return true; }
+ENC(enc_enum, int) { append(o, tagged(T_ENUM, der_int((uint32_t)s))); return true; }   /* unsigned, as Windows */
 ENCDECL(enc_mb_int, BLOB)
 ENC(enc_mb_int, BLOB) { if (!blob_ok(c, s)) return false; append(o, e_int_le(s, false)); return true; }
 ENCDECL(enc_mb_uint, BLOB)
@@ -1642,11 +1671,11 @@ ENC(enc_seq_of_any, SEQ_OF_ANY) { if (!arr_ok(c, s.cValue, s.rgValue)) return fa
 ENCDECL(enc_dist_points, DIST_POINTS)
 ENC(enc_dist_points, DIST_POINTS)
 {
+    if (!s.cDistPoint) return c.fail(E_INVALIDARG_);   /* no points at all; an empty point is fine (Windows) */
     if (!arr_ok(c, s.cDistPoint, s.rgDistPoint)) return false;
     bytes v;
     for (DWORD i = 0; i < s.cDistPoint; i++) {
         const CRL_DP &p = s.rgDistPoint[i]; bytes x;
-        if (!p.DistPointName.dwDistPointNameChoice && !p.ReasonFlags.cbData && !p.CRLIssuer.cAltEntry) return c.fail(E_INVALIDARG_);
         if (!e_dist_point_name(c, p.DistPointName, x)) return false;
         if (p.ReasonFlags.cbData) { if (!bitblob_ok(c, p.ReasonFlags)) return false; append(x, tagged(0x81, e_bits(p.ReasonFlags))); }
         if (p.CRLIssuer.cAltEntry && !e_alt_names(c, p.CRLIssuer, x, 0xA2)) return false;
@@ -1670,7 +1699,7 @@ ENC(enc_ctl, CTL_INFO)
     if (s.SequenceNumber.cbData) append(v, e_int_le(s.SequenceNumber, false));
     append(v, e_time(ft64(s.ThisUpdate), false, &ok));
     if (ft64(s.NextUpdate)) append(v, e_time(ft64(s.NextUpdate), false, &ok));
-    if (!e_algid(c, s.SubjectAlgorithm, v, true)) return false;
+    if (!e_algid(c, s.SubjectAlgorithm, v, s.SubjectAlgorithm.pszObjId != nullptr) /* NULL params only after a real OID */) return false;
     if (s.cCTLEntry) {
         if (!arr_ok(c, s.cCTLEntry, s.rgCTLEntry)) return false;
         bytes es;
@@ -1756,7 +1785,6 @@ ENC(enc_signer_info, SIGNER_INFO)
 {
     if (!s.Issuer.cbData) return c.fail(E_INVALIDARG_);
     if (!blob_ok(c, s.Issuer) || !blob_ok(c, s.SerialNumber)) return false;
-    if (!s.HashAlgorithm.pszObjId) return c.fail(E_INVALIDARG_);
     bytes v; append(v, der_int(s.dwVersion));
     bytes is; e_blob_raw(s.Issuer, is); append(is, e_int_le(s.SerialNumber, false)); der_put(v, T_SEQ, is);
     if (!e_signer_common(c, s.HashAlgorithm, s.AuthAttrs, s.HashEncryptionAlgorithm, s.EncryptedHash, s.UnauthAttrs, v)) return false;
@@ -2063,6 +2091,13 @@ bool encode(const char *type, const void *info, std::vector<BYTE> &out, DWORD *e
     if (!info) { *err = E_ACCESS_VIOLATION; return false; }
     return cd->enc(info, out, err);
 }
+bool encode_spki_no_null(const SPKI &k, std::vector<BYTE> &out, DWORD *err)
+{
+    ectx c; out.clear();
+    if (e_spki(c, k, out, false)) return true;
+    *err = c.err;
+    return false;
+}
 void *decode_alloc(const char *type, const BYTE *d, size_t n, DWORD *err, DWORD *size)
 {
     const coder *cd = find_coder(type);
@@ -2098,6 +2133,8 @@ static WINAPI BOOL tt_CryptEncodeObjectEx(DWORD enc, const char *type, const voi
         return fail(ERROR_FILE_NOT_FOUND);
     }
     if (!info) return fail(E_ACCESS_VIOLATION);
+    /* signer infos are PKCS #7 structures: the encoding type must say so */
+    if (((uintptr_t)type == 500 || (uintptr_t)type == 501) && !(enc & 0x10000 /* PKCS_7_ASN_ENCODING */)) return fail(E_INVALIDARG_);
     std::vector<BYTE> o; DWORD err = 0;
     enc_errsize = 0;
     if (!cd->enc(info, o, &err)) { if (len) *len = enc_errsize; return fail(err); }
@@ -2130,6 +2167,7 @@ static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD enc, const char *type, const BYT
     if (!out && !len) return fail(ERROR_INVALID_PARAMETER);
     if (len && !tt_mem_writable(len, sizeof *len)) return fail(ERROR_INVALID_PARAMETER);
     if ((flags & 0x8000 /* CRYPT_DECODE_ALLOC_FLAG */) && (!out || !tt_mem_writable(out, sizeof(BYTE *)))) return fail(ERROR_INVALID_PARAMETER);
+    if (flags & 0x8000) *(BYTE **)out = nullptr;   /* no stale pointer when the decode fails */
     if (((uintptr_t)type >> 16)) {
         size_t tlen = 0;
         if (!tt_safe_strnlen(type, 1, 512, &tlen) || tlen >= 512) return fail(ERROR_INVALID_PARAMETER);
@@ -2177,6 +2215,7 @@ static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD enc, const char *type, const BYT
     }
     if (!len) return fail(ERROR_INVALID_PARAMETER);
     if (!tt_mem_writable(len, sizeof *len)) return fail(E_ACCESS_VIOLATION);
+    tt_set_last_error(0);   /* success clears the last error */
     if (!out) { *len = (DWORD)need; return TRUE; }
     if (*len < need) { *len = (DWORD)need; return fail(ERROR_MORE_DATA); }
     if (need && !tt_mem_writable(out, need)) return fail(E_ACCESS_VIOLATION);
@@ -2500,7 +2539,8 @@ std::vector<WCHAR> value_text(DWORD type, const BLOB &v)
 bool needs_quotes(const std::vector<WCHAR> &w)
 {
     if (w.empty()) return true;
-    if (w.front() == ' ' || w.back() == ' ') return true;
+    auto space = [](WCHAR c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    if (space(w.front()) || space(w.back())) return true;
     for (WCHAR c : w) if (c == ',' || c == '+' || c == '=' || c == '"' || c == '\n' || c == '<' || c == '>' || c == '#' || c == ';' || c == '\r') return true;
     return false;
 }
@@ -2530,7 +2570,7 @@ std::vector<WCHAR> name_to_str(const BLOB &name, DWORD type)
                 o.push_back('=');
             }
             std::vector<WCHAR> v = value_text(a.dwValueType, a.Value);
-            if (fmt != STR_SIMPLE && !(type & STR_NO_QUOTING) && needs_quotes(v)) {
+            if (!(type & STR_NO_QUOTING) && needs_quotes(v)) {
                 o.push_back('"');
                 for (WCHAR c : v) { if (c == '"') o.push_back('"'); o.push_back(c); }
                 o.push_back('"');
@@ -2555,25 +2595,30 @@ static DWORD out_astr(const std::vector<WCHAR> &s, char *out, DWORD cch)
     tt::A8 a8(w.data()); std::string a = a8.c_str() ? a8.c_str() : "";   /* the ANSI code page (bug: UTF-8) */
     DWORD n = (DWORD)a.size();
     if (!out || !cch) return n + 1;
-    if (n >= cch) n = cch - 1;
+    /* too small: Windows' conversion fills the buffer, then the call returns an empty string (1) */
+    if (n >= cch) { memcpy(out, a.data(), cch); out[0] = 0; return 1; }
     memcpy(out, a.data(), n); out[n] = 0;
     return n + 1;
 }
+/* the name as text; an unknown encoding type: no decoder (ERROR_FILE_NOT_FOUND), the empty string */
+static std::vector<WCHAR> name_text(DWORD enc, const BLOB *name, DWORD type)
+{
+    if ((enc & 0xFFFF) != 1 /* X509_ASN_ENCODING */) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return {}; }
+    tt_set_last_error(0);
+    return name ? name_to_str(*name, type) : std::vector<WCHAR>();
+}
 static WINAPI DWORD tt_CertNameToStrW(DWORD enc, const BLOB *name, DWORD type, WCHAR *out, DWORD cch)
 {
-    (void)enc;
-    std::vector<WCHAR> s = name ? name_to_str(*name, type) : std::vector<WCHAR>();
-    return out_wstr(s, out, cch);
+    return out_wstr(name_text(enc, name, type), out, cch);
 }
 static WINAPI DWORD tt_CertNameToStrA(DWORD enc, const BLOB *name, DWORD type, char *out, DWORD cch)
 {
-    (void)enc;
-    std::vector<WCHAR> s = name ? name_to_str(*name, type) : std::vector<WCHAR>();
-    return out_astr(s, out, cch);
+    return out_astr(name_text(enc, name, type), out, cch);
 }
 static WINAPI DWORD tt_CertRDNValueToStrW(DWORD type, const BLOB *v, WCHAR *out, DWORD cch)
 {
     std::vector<WCHAR> s = v && type != 1 && type != 2 ? value_text(type, *v) : std::vector<WCHAR>();
+    if (out && cch && s.size() >= cch) { out[0] = 0; return 1; }   /* too small: an empty string, unlike CertNameToStrW */
     return out_wstr(s, out, cch);
 }
 static WINAPI DWORD tt_CertRDNValueToStrA(DWORD type, const BLOB *v, char *out, DWORD cch)
@@ -2656,6 +2701,7 @@ static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWO
         else if (*p && is_sep(*p)) p++;
         else if (*p) { if (err_at) *err_at = p; return fail(E_INVALID_X500); }
     }
+    if ((enc & 0xFFFF) != 1 /* X509_ASN_ENCODING */) return fail(ERROR_FILE_NOT_FOUND);   /* no encoder (checked after parsing) */
     /* encode: one RDN per item unless joined with '+'; the value type: printable when it fits */
     std::vector<std::vector<item>> rdns;
     for (auto &it : items) { if (it.plus && !rdns.empty()) rdns.back().push_back(it); else rdns.push_back({ it }); }
@@ -2679,7 +2725,9 @@ static BOOL str_to_name(DWORD enc, const WCHAR *x500, DWORD type, BYTE *out, DWO
         sort_set(atvs, seq);
     }
     std::vector<BYTE> o = der_wrap(T_SEQ, seq);
-    return put_bytes(o.data(), o.size(), out, len);
+    if (!put_bytes(o.data(), o.size(), out, len)) return FALSE;
+    tt_set_last_error(0);   /* Windows clears the last error on success */
+    return TRUE;
 }
 static WINAPI BOOL tt_CertStrToNameW(DWORD enc, const WCHAR *x500, DWORD type, void *res, BYTE *out, DWORD *len, const WCHAR **err)
 {
@@ -2710,7 +2758,13 @@ static WINAPI BOOL tt_CryptFormatObject(DWORD enc, DWORD ftype, DWORD fstr, void
     bool multi = fstr & 1;
     auto hex = [&]() { static const char hx[] = "0123456789abcdef"; for (DWORD i = 0; i < n; i++) { if (i) s.push_back(' '); s.push_back(hx[d[i] >> 4]); s.push_back(hx[d[i] & 15]); } };
     DWORD err = 0;
-    const coder *cd = valid_encoding(enc) && type ? find_coder(type) : nullptr;
+    if ((enc & 0xFFFF) != 1) return fail(ERROR_FILE_NOT_FOUND);   /* no formatter for any other encoding */
+    const coder *cd = type ? find_coder(type) : nullptr;
+    auto is = [&](std::initializer_list<int> ids) { for (int id : ids) if (cd && cd == find_coder(x509_type(id))) return true; return false; };
+    /* Windows' structured formatters (key usage, AKI2, AIA, CRL dist points too) reject empty input */
+    if (!n && is({12, 14, 15, 31, 32, 35, 36})) return fail(E_INVALIDARG_);
+    /* CRYPT_FORMAT_STR_NO_HEX: no hex-dump fallback */
+    if ((fstr & 0x10) && !is({12, 15, 36})) return fail(ERROR_FILE_NOT_FOUND);
     if (cd == find_coder(x509_type(12))) {
         ALT_INFO *a = (ALT_INFO *)decode_alloc(x509_type(12), d, n, &err);
         if (!a) return fail(err);

@@ -130,18 +130,18 @@ static bool oid_eq(const char *a, const char *b, size_t blen)
 static WINAPI EXT *tt_CertFindExtension(const char *oid, DWORD n, EXT *exts)
 {
     size_t olen = 0;
-    if (!oid || !tt_safe_cstrnlen(oid, 4096, &olen) || (n && !exts)) return (EXT *)(intptr_t)fail(E_INVALIDARG_);
+    if (!n) return nullptr;
+    if (!oid || !tt_safe_cstrnlen(oid, 4096, &olen) || !exts) return (EXT *)(intptr_t)fail(E_INVALIDARG_);
     for (DWORD i = 0; i < n; i++) if (oid_eq(exts[i].pszObjId, oid, olen)) return &exts[i];
-    tt_set_last_error(E_NOT_FOUND);
-    return nullptr;
+    return nullptr;   /* not found: Windows leaves the last error alone */
 }
 static WINAPI ATTR *tt_CertFindAttribute(const char *oid, DWORD n, ATTR *a)
 {
     size_t olen = 0;
-    if (!oid || !tt_safe_cstrnlen(oid, 4096, &olen) || (n && !a)) return (ATTR *)(intptr_t)fail(E_INVALIDARG_);
+    if (!n) return nullptr;
+    if (!oid || !tt_safe_cstrnlen(oid, 4096, &olen) || !a) return (ATTR *)(intptr_t)fail(E_INVALIDARG_);
     for (DWORD i = 0; i < n; i++) if (oid_eq(a[i].pszObjId, oid, olen)) return &a[i];
-    tt_set_last_error(E_NOT_FOUND);
-    return nullptr;
+    return nullptr;   /* not found: Windows leaves the last error alone */
 }
 static WINAPI RDN_ATTR *tt_CertFindRDNAttr(const char *oid, NAME_INFO *ni)
 {
@@ -150,8 +150,7 @@ static WINAPI RDN_ATTR *tt_CertFindRDNAttr(const char *oid, NAME_INFO *ni)
     for (DWORD i = 0; i < ni->cRDN; i++)
         for (DWORD k = 0; k < ni->rgRDN[i].cRDNAttr; k++)
             if (oid_eq(ni->rgRDN[i].rgRDNAttr[k].pszObjId, oid, olen)) return &ni->rgRDN[i].rgRDNAttr[k];
-    tt_set_last_error(E_NOT_FOUND);
-    return nullptr;
+    return nullptr;   /* not found: Windows leaves the last error alone */
 }
 /* CertIsRDNAttrsInCertificateName: every attribute of the RDN is in the name (CERT_UNICODE_IS_RDN_ATTRS_FLAG: values are UTF-16) */
 static WINAPI BOOL tt_CertIsRDNAttrsInCertificateName(DWORD enc, DWORD flags, const BLOB *name, const RDN *rdn)
@@ -366,7 +365,10 @@ std::vector<WCHAR> get_name(const CERT_CONTEXT *c, DWORD type, DWORD flags, void
         break;
     }
     case 2: { DWORD st = para ? *(DWORD *)para : 1; out = name_to_str(name, st); break; }   /* RDN */
-    case 3: if (para) out = attr_value(name, (const char *)para); break;                  /* ATTR */
+    case 3:   /* ATTR: no OID is the e-mail address, then the common, unit and organization names */
+        if (para) out = attr_value(name, (const char *)para);
+        else for (const char *o : { "1.2.840.113549.1.9.1", "2.5.4.3", "2.5.4.11", "2.5.4.10" }) if (out.empty()) out = attr_value(name, o);
+        break;
     case 5: if (!issuer) {                                                                /* FRIENDLY_DISPLAY */
         std::vector<BYTE> v;
         if (get_prop(c, 11, v) && v.size() >= 2) { const WCHAR *w = (const WCHAR *)v.data(); size_t n = 0; while (n < v.size() / 2 && w[n]) n++; out.assign(w, w + n); break; }
@@ -444,7 +446,8 @@ static WINAPI DWORD tt_CertGetNameStringA(const CERT_CONTEXT *c, DWORD type, DWO
     if (multi) a += '\0';
     DWORD n = (DWORD)a.size();
     if (!out || !cch) return n;
-    if (n > cch) { n = cch; a[n - 1] = 0; if (multi && n >= 2) a[n - 2] = 0; }
+    /* too small: Windows' conversion fills the buffer, then the call returns an empty string (1) */
+    if (n > cch) { memcpy(out, a.data(), cch); out[0] = 0; return 1; }
     memcpy(out, a.data(), n);
     return n;
 }
@@ -573,7 +576,7 @@ static WINAPI BOOL tt_CryptHashPublicKeyInfo(ULONG_PTR prov, DWORD algid, DWORD 
     if ((enc & 0xFFFF) != 1) return fail(ERROR_FILE_NOT_FOUND);
     if (!spki || !len) return fail(E_INVALIDARG_);
     std::vector<BYTE> der; DWORD err;
-    if (!encode(x509_type(8), spki, der, &err)) return fail(err);
+    if (!encode_spki_no_null(*spki, der, &err)) return fail(err);
     /* Windows defaults CryptHashPublicKeyInfo to CALG_MD5 (0x8003) when algid == 0. */
     return hash_out(md_of_algid(algid ? algid : 0x8003), der.data(), der.size(), out, len);
 }

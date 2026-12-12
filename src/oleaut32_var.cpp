@@ -1097,7 +1097,8 @@ static WINAPI HRESULT tt_VarNumFromParseNum(NUMPARSE *pnumprs, BYTE *rgbDig, ULO
 /* Parse string into a single target VTBIT_* using VarParseNumFromStr + VarNumFromParseNum */
 static HRESULT parse_str_to_vt(const WCHAR *s, LCID lcid, ULONG flags, ULONG vtbit, VARIANT *out)
 {
-    if (!s || !out) return E_INVALIDARG;
+    if (!s) return DISP_E_TYPEMISMATCH;   /* no string is no number (Windows) */
+    if (!out) return E_INVALIDARG;
     BYTE digs[64];
     NUMPARSE np = {};
     np.cDig = 64;

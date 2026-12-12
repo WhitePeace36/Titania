@@ -524,6 +524,22 @@ public:
         return &t->funcs[i];
     }
     int funckind_of(const Func &f) const { return kind == TKIND_DISPATCH ? FUNC_DISPATCH : f.funckind; }
+    /* a dispatch view made from an interface's functions shows them as IDispatch callers see them (Windows):
+     * no [lcid] parameters, a final [retval] pointer becomes the return type, an HRESULT otherwise returns nothing */
+    bool disp_retval(const Func &f) const
+    {
+        return has_disp_funcs() && !f.params.empty() && (f.params.back().flags & PARAMFLAG_FRETVAL) && f.params.back().td.vt == VT_PTR;
+    }
+    bool hidden_param(const Func &f, size_t k) const
+    {
+        return has_disp_funcs() && ((f.params[k].flags & PARAMFLAG_FLCID) || (k + 1 == f.params.size() && disp_retval(f)));
+    }
+    TYPEDESC disp_ret(const Func &f) const
+    {
+        if (disp_retval(f)) return *f.params.back().td.lptdesc;
+        if (has_disp_funcs() && f.ret.vt == VT_HRESULT) { TYPEDESC v{}; v.vt = VT_VOID; return v; }
+        return f.ret;
+    }
     TypeInfoImpl *iface();   /* the interface view of a dual dispatch view */
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override;
@@ -927,6 +943,7 @@ HRESULT WINAPI TypeInfoImpl::GetTypeAttr(TYPEATTR **out)
     if (kind == TKIND_DISPATCH) a->cImplTypes = 1;   /* IDispatch */
     a->cbSizeVft = vft; a->cbAlignment = t->align; a->wTypeFlags = flags;
     if (iface_view) a->wTypeFlags = (WORD)(flags | TYPEFLAG_FOLEAUTOMATION);
+    else if (dual_disp()) a->wTypeFlags = (WORD)(flags & ~TYPEFLAG_FOLEAUTOMATION);   /* the dispatch side is not [oleautomation] */
     a->wMajorVerNum = t->major; a->wMinorVerNum = t->minor;
     if (kind == TKIND_ALIAS) {
         bool x32_on_64 = TT_64 && lib->L.syskind == 1 /* SYS_WIN32 */;
@@ -973,20 +990,24 @@ HRESULT WINAPI TypeInfoImpl::GetFuncDesc(UINT i, FUNCDESC **out)
     const Func *f = func(i);
     if (!f) return TYPE_E_ELEMENTNOTFOUND;
     /* checked sums (review 110-2 F1); the parser bounds each description (MAX_DIMS, MAX_DEPTH) */
-    size_t np = f->params.size(), n = al(sizeof(FUNCDESC)) + al(np * sizeof(ELEMDESC)) + td_extra(f->ret);
-    for (const Param &p : f->params)
-        if (__builtin_add_overflow(n, td_extra(p.td) + (p.def.vt != VT_EMPTY ? al(sizeof(PARAMDESCEX)) + 16 : 0), &n)) return E_OUTOFMEMORY;
+    std::vector<const Param *> shown;
+    for (size_t k = 0; k < f->params.size(); k++) if (!hidden_param(*f, k)) shown.push_back(&f->params[k]);
+    const TYPEDESC ret = disp_ret(*f);
+    size_t np = shown.size(), n = al(sizeof(FUNCDESC)) + al(np * sizeof(ELEMDESC)) + td_extra(ret);
+    for (const Param *p : shown)
+        if (__builtin_add_overflow(n, td_extra(p->td) + (p->def.vt != VT_EMPTY ? al(sizeof(PARAMDESCEX)) + 16 : 0), &n)) return E_OUTOFMEMORY;
     if (__builtin_add_overflow(n, (size_t)16, &n)) return E_OUTOFMEMORY;
     FUNCDESC *d = (FUNCDESC *)xalloc(n);
     if (!d) return E_OUTOFMEMORY;
     uint8_t *p = (uint8_t *)d + al(sizeof(FUNCDESC));
     d->memid = f->memid; d->funckind = funckind_of(*f); d->invkind = f->invkind; d->callconv = f->callconv;
-    d->cParams = (SHORT)np; d->cParamsOpt = f->nopt; d->oVft = f->oVft; d->wFuncFlags = f->flags;
+    d->cParams = (SHORT)np; d->cParamsOpt = f->nopt; d->wFuncFlags = f->flags;
+    d->oVft = kind == TKIND_DISPATCH && !has_disp_funcs() ? 0 : f->oVft;   /* a plain dispinterface has no vtable slots (Windows) */
     d->lprgelemdescParam = np ? (ELEMDESC *)p : nullptr;
     p += al(np * sizeof(ELEMDESC));
-    td_copy(d->elemdescFunc.tdesc, f->ret, p);
+    td_copy(d->elemdescFunc.tdesc, ret, p);
     for (size_t k = 0; k < np; k++) {
-        const Param &pa = f->params[k];
+        const Param &pa = *shown[k];
         ELEMDESC &e = d->lprgelemdescParam[k];
         td_copy(e.tdesc, pa.td, p);
         e.paramdesc.wParamFlags = pa.flags;
@@ -1057,6 +1078,7 @@ HRESULT WINAPI TypeInfoImpl::GetNames(MEMBERID id, BSTR *names, UINT max, UINT *
         for (size_t k = 0; k < f->params.size() && *got < max; k++) {
             /* a property put's value has no name the caller may use (Windows leaves it out) */
             if ((f->invkind & (INVOKE_PROPERTYPUT | INVOKE_PROPERTYPUTREF)) && k + 1 == f->params.size()) break;
+            if (hidden_param(*f, k)) continue;
             names[(*got)++] = bstr(f->params[k].name);
         }
         return S_OK;

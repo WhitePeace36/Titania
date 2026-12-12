@@ -208,6 +208,8 @@ ULONG_PTR g_default_prov = 0;
 /* ---- OSS Global & ASN.1 Module tables ---- */
 pthread_mutex_t oss_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<void *> g_oss_globals;
+/* Windows hands out OSS global handles from 9 on (lower ones are crypt32-internal) */
+constexpr DWORD kOssFirstHandle = 9;
 
 struct asn1_mod_slot {
     bool active = false;
@@ -1173,13 +1175,31 @@ static WINAPI void *tt_I_CryptFreeLruCache(void *hCache, DWORD dwFlags, void *pv
 
 /* ================================================================== I_CryptGetDefaultCryptProv / Registry / OSS / ASN1 */
 
+/* the CAPI provider type that implements algid (0: invalid ALG_ID, or an algorithm only CNG has) */
+static DWORD default_prov_type(DWORD algid)
+{
+    if (!algid) return 24;                      /* PROV_RSA_AES */
+    DWORD cls = algid & 0xE000, type = algid & 0x1E00, sid = algid & 0x1FF;
+    if ((algid >> 16) || (cls != 0x2000 && cls != 0x6000 && cls != 0x8000 && cls != 0xA000)) return 0;
+    if (type == 0x0200) return sid == 3 ? 0 : 13;   /* ALG_TYPE_DSS: ECDSA is CNG only, else PROV_DSS_DH */
+    if (type == 0x0A00) return sid == 5 ? 0 : 13;   /* ALG_TYPE_DH: ECDH is CNG only */
+    if (type == 0x0E00) return 0;                   /* ALG_TYPE_ECDH */
+    return 24;
+}
+
 static WINAPI ULONG_PTR tt_I_CryptGetDefaultCryptProv(DWORD algid)
 {
-    (void)algid;
+    DWORD ptype = default_prov_type(algid);
+    if (!ptype) { tt_set_last_error(E_INVALIDARG_); return 0; }
     auto acq = api<BOOL (WINAPI *)(ULONG_PTR *, const WCHAR *, const WCHAR *, DWORD, DWORD)>("advapi32", "CryptAcquireContextW");
     auto addref = api<BOOL (WINAPI *)(ULONG_PTR, DWORD *, DWORD)>("advapi32", "CryptContextAddRef");
     auto rel = api<BOOL (WINAPI *)(ULONG_PTR, DWORD)>("advapi32", "CryptReleaseContext");
     if (!acq || !addref) { tt_set_last_error(E_INVALIDARG_); return 0; }
+    if (ptype != 24) {   /* rarely used: a fresh context the caller releases */
+        ULONG_PTR p = 0;
+        if (!acq(&p, nullptr, nullptr, ptype, 0xF0000000u /* CRYPT_VERIFYCONTEXT */)) { tt_set_last_error(E_INVALIDARG_); return 0; }
+        return p;
+    }
     ULONG_PTR prov = 0;
     {
         tt::ScopedLock lk(defprov_lock);
@@ -1235,14 +1255,14 @@ static WINAPI DWORD tt_I_CryptInstallOssGlobal(ULONG_PTR pglobal, DWORD flags, U
     (void)flags; (void)reserved;
     tt::ScopedLock lk(oss_lock);
     g_oss_globals.push_back((void *)pglobal);
-    return (DWORD)g_oss_globals.size();
+    return (DWORD)g_oss_globals.size() + kOssFirstHandle - 1;
 }
 
 static WINAPI void *tt_I_CryptGetOssGlobal(DWORD handle)
 {
     tt::ScopedLock lk(oss_lock);
-    if (handle == 0 || handle > g_oss_globals.size()) return nullptr;
-    return g_oss_globals[handle - 1];
+    if (handle < kOssFirstHandle || handle - kOssFirstHandle >= g_oss_globals.size()) return nullptr;
+    return g_oss_globals[handle - kOssFirstHandle];
 }
 
 static WINAPI DWORD tt_I_CryptInstallAsn1Module(void *pModule, DWORD flags, void *reserved)
@@ -1819,8 +1839,8 @@ static WINAPI ULONG_PTR tt_I_CryptGetDefaultCryptProvForEncrypt(DWORD aiPubKey, 
 static WINAPI void tt_I_CryptUninstallOssGlobal(DWORD handle)
 {
     tt::ScopedLock lk(oss_lock);
-    if (handle > 0 && handle <= g_oss_globals.size())
-        g_oss_globals[handle - 1] = nullptr;
+    if (handle >= kOssFirstHandle && handle - kOssFirstHandle < g_oss_globals.size())
+        g_oss_globals[handle - kOssFirstHandle] = nullptr;
 }
 
 /* ================================================================== Crypt*U / Reg*U Win9x Unicode wrappers */

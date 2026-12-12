@@ -298,6 +298,7 @@ static void test_walk(ITypeLib *tl)
     if (!disp) return;
     CHECK_HR(ITypeInfo_GetTypeAttr(disp, &a), S_OK);
     CHECK(a->typekind == TKIND_DISPATCH && (a->wTypeFlags & TYPEFLAG_FDUAL) && a->cFuncs == 7 + 19 && a->cbSizeVft == 7 * sizeof(void *) && a->cImplTypes == 1);
+    CHECK(!(a->wTypeFlags & TYPEFLAG_FOLEAUTOMATION));   /* only the interface side is [oleautomation] (Windows) */
     ITypeInfo_ReleaseTypeAttr(disp, a);
     FUNCDESC *fd;
     CHECK_HR(ITypeInfo_GetFuncDesc(disp, 0, &fd), S_OK);
@@ -307,8 +308,19 @@ static void test_walk(ITypeLib *tl)
     CHECK(nm && !wcscmp(nm, L"QueryInterface"));
     SysFreeString(nm);
     ITypeInfo_ReleaseFuncDesc(disp, fd);
+    /* the dispatch view shows Add(a, b, [retval] sum) as IDispatch callers see it: LONG Add(a, b); an HRESULT
+     * without [retval] returns nothing (Windows) */
     CHECK_HR(ITypeInfo_GetFuncDesc(disp, 7, &fd), S_OK);
-    CHECK(fd->memid == 1 && fd->funckind == FUNC_DISPATCH && fd->invkind == INVOKE_FUNC && fd->cParams == 3);
+    CHECK(fd->memid == 1 && fd->funckind == FUNC_DISPATCH && fd->invkind == INVOKE_FUNC && fd->cParams == 2 && fd->elemdescFunc.tdesc.vt == VT_I4);
+    ITypeInfo_ReleaseFuncDesc(disp, fd);
+    {
+        BSTR dn[8] = { 0 }; UINT dgot = 0;
+        CHECK_HR(ITypeInfo_GetNames(disp, 1, dn, 8, &dgot), S_OK);
+        CHECK(dgot == 3 && dn[0] && !wcscmp(dn[0], L"Add"));
+        for (UINT k = 0; k < dgot; k++) SysFreeString(dn[k]);
+    }
+    CHECK_HR(ITypeInfo_GetFuncDesc(disp, 0, &fd), S_OK);   /* QueryInterface's HRESULT */
+    CHECK(fd->elemdescFunc.tdesc.vt == VT_VOID && fd->cParams == 2);
     ITypeInfo_ReleaseFuncDesc(disp, fd);
     fd = (FUNCDESC *)1;
     CHECK_HR(ITypeInfo_GetFuncDesc(disp, 26, &fd), TYPE_E_ELEMENTNOTFOUND); CHECK(!fd);

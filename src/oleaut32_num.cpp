@@ -205,7 +205,8 @@ struct tok { int kind; int64_t num; int digits; WCHAR sep; };     /* kind: 0 num
 /* VAR_TIMEVALUEONLY 1, VAR_DATEVALUEONLY 2 */
 static WINAPI HRESULT tt_VarDateFromStr(const WCHAR *s, LCID lcid, ULONG flags, DATE *out)
 {
-    if (!s || !out) return E_INVALIDARG;
+    if (!s) return DISP_E_TYPEMISMATCH;
+    if (!out) return E_INVALIDARG;
     auto gli = api<int (WINAPI *)(LCID, DWORD, WCHAR *, int)>("kernel32", "GetLocaleInfoW");
     WCHAR names[24][64] = {}, am[16] = {}, pm[16] = {}, order[4] = {};
     for (int i = 0; i < 12; i++) { gli(lcid, 0x38 + i, names[i], 64); gli(lcid, 0x44 + i, names[12 + i], 64); }

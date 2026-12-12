@@ -408,6 +408,18 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
     if (hr < 0) return hr;
     VARIANT r; tt_VariantInit(&r); r.vt = vt;
     if (s.vt == vt) { hr = tt_VariantClear(dst); if (hr < 0) tt_VariantClear(&s); else *dst = s; return hr; }
+    if (s.vt == VT_DISPATCH && vt != VT_UNKNOWN) {   /* an object converts through its value property (DISPID_VALUE) */
+        VARIANT v; tt_VariantInit(&v);
+        DISPPARAMS dp = {};
+        static const GUID iid_null = {};
+        hr = s.pdispVal ? s.pdispVal->Invoke(0 /* DISPID_VALUE */, iid_null, lcid, 2 /* DISPATCH_PROPERTYGET */, &dp, &v, nullptr, nullptr) : E_FAIL;
+        tt_VariantClear(&s);
+        if (hr < 0) { tt_VariantClear(&v); return DISP_E_TYPEMISMATCH; }
+        /* one level only: an object whose value is an object again converts to nothing */
+        hr = v.vt == VT_DISPATCH || v.vt == VT_UNKNOWN ? DISP_E_TYPEMISMATCH : tt_VariantChangeTypeEx(dst, &v, lcid, flags, vt);
+        tt_VariantClear(&v);
+        return hr;
+    }
     if (vt == (VT_ARRAY | VT_UI1) && s.vt == VT_BSTR) {
         UINT len = s.bstrVal ? tt_SysStringByteLen(s.bstrVal) : 0;
         SAFEARRAYBOUND b = { len, 0 };
@@ -436,9 +448,21 @@ extern "C" WINAPI HRESULT tt_VariantChangeTypeEx(VARIANT *dst, const VARIANT *sr
     /* Bool to an integer truncates its 16 bits sign-extended, without a range check (VarUI4FromBool(TRUE) == 0xFFFFFFFF) */
     bool int_target = (vt >= VT_I1 && vt <= VT_UINT) || vt == VT_I2 || vt == VT_I4;
     if (s.vt == VT_BOOL && int_target) { r.llVal = s.boolVal; vt = VT_EMPTY; }
+    /* same-size signed and unsigned integers convert bit for bit (-1 as VT_I1 is 255 as VT_UI1) */
+    auto pair = [&](VARTYPE a, VARTYPE b) { return (s.vt == a && vt == b) || (s.vt == b && vt == a); };
+    if (pair(VT_I1, VT_UI1) || pair(VT_I2, VT_UI2) || pair(VT_I4, VT_UI4)) {
+        r.llVal = 0;
+        memcpy(&r.llVal, &s.llVal, vt == VT_I1 || vt == VT_UI1 ? 1 : vt == VT_I2 || vt == VT_UI2 ? 2 : 4);
+        vt = VT_EMPTY;
+    }
     switch (vt) {
     case VT_EMPTY: break;
-    case VT_NULL: hr = DISP_E_TYPEMISMATCH; break;
+    case VT_NULL: {   /* any number can become Null; other types cannot */
+        static const VARTYPE nums[] = { VT_I2, VT_I4, VT_R4, VT_R8, VT_CY, VT_DATE, VT_BOOL, VT_DECIMAL, VT_I1, VT_UI1, VT_UI2, VT_UI4, VT_I8, VT_UI8, VT_INT, VT_UINT };
+        hr = DISP_E_TYPEMISMATCH;
+        for (VARTYPE t : nums) if (s.vt == t) hr = S_OK;
+        break;
+    }
     case VT_I1: if ((hr = to_num(&s, &n, lcid)) >= 0 && (hr = num_to_int(n, -128, 127, &i)) >= 0) r.cVal = (char)i; break;
     case VT_UI1: if ((hr = to_num(&s, &n, lcid)) >= 0 && (hr = num_to_int(n, 0, 255, &i)) >= 0) r.bVal = (BYTE)i; break;
     case VT_I2: if ((hr = to_num(&s, &n, lcid)) >= 0 && (hr = num_to_int(n, -32768, 32767, &i)) >= 0) r.iVal = (SHORT)i; break;

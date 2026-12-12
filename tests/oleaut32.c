@@ -423,6 +423,98 @@ static void test_error_info(void)
     }
 }
 
+/* wave 826: conversions, VarFormat, the shared HFONT cache and picture saving as on Windows */
+static void test_wave826(void)
+{
+    VARIANT s, d; HRESULT hr;
+    VariantInit(&s); VariantInit(&d);
+    /* same-size signed/unsigned integers convert bit for bit; any number converts to Null, a string does not */
+    s.vt = VT_I1; s.cVal = -1;
+    CHECK(VariantChangeType(&d, &s, 0, VT_UI1) == S_OK && d.vt == VT_UI1 && d.bVal == 255);
+    s.vt = VT_UI4; s.ulVal = 0xFFFFFFFF;
+    CHECK(VariantChangeType(&d, &s, 0, VT_I4) == S_OK && d.vt == VT_I4 && d.lVal == -1);
+    s.vt = VT_I2; s.iVal = 300;
+    CHECK(VariantChangeType(&d, &s, 0, VT_UI1) == DISP_E_OVERFLOW);   /* other pairs still range-check */
+    s.vt = VT_R8; s.dblVal = 2.5;
+    CHECK(VariantChangeType(&d, &s, 0, VT_NULL) == S_OK && d.vt == VT_NULL);
+    s.vt = VT_BSTR; s.bstrVal = SysAllocString(L"5");
+    VariantInit(&d);
+    CHECK(VariantChangeType(&d, &s, 0, VT_NULL) == DISP_E_TYPEMISMATCH && d.vt == VT_EMPTY);
+    VariantClear(&s);
+    /* no string is a type mismatch, no output pointer an invalid argument */
+    signed char c = 7; DATE dt = 1;
+    CHECK(VarI1FromStr(NULL, 0x409, 0, &c) == DISP_E_TYPEMISMATCH && c == 7);
+    CHECK(VarDateFromStr(NULL, 0x409, 0, &dt) == DISP_E_TYPEMISMATCH);
+    CHECK(VarDateFromStr(L"1/2/2003", 0x409, 0, NULL) == E_INVALIDARG);
+
+    /* VarFormat: digit placeholders, grouping, scientific, string placeholders, argument checks */
+    BSTR out = NULL;
+    s.vt = VT_R8; s.dblVal = 1234.5;
+    hr = VarFormat(&s, (LPOLESTR)L"#,##0.00", 0, 0, 0, &out);
+    CHECK(hr == S_OK && out && !wcscmp(out, L"1,234.50")); SysFreeString(out); out = NULL;
+    hr = VarFormat(&s, (LPOLESTR)L"0.00E+00", 0, 0, 0, &out);
+    CHECK(hr == S_OK && out && !wcscmp(out, L"1.23E+03")); SysFreeString(out); out = NULL;
+    CHECK(VarFormat(&s, (LPOLESTR)L"0", 8, 0, 0, &out) == E_INVALIDARG && !out);
+    CHECK(VarFormat(&s, (LPOLESTR)L"0", 0, 4, 0, &out) == E_INVALIDARG && !out);
+    s.vt = VT_BSTR; s.bstrVal = SysAllocString(L"ab");
+    hr = VarFormat(&s, (LPOLESTR)L"@@@@", 0, 0, 0, &out);
+    CHECK(hr == S_OK && out && !wcscmp(out, L"  ab")); SysFreeString(out); out = NULL;
+    VariantClear(&s);
+
+    /* IFont: equal fonts share one HFONT from the process cache */
+    FONTDESC fd = { sizeof fd, (LPOLESTR)L"Arial", { 120000, 0 }, FW_NORMAL, ANSI_CHARSET, FALSE, FALSE, FALSE };
+    IFont *f1 = NULL, *f2 = NULL;
+    CHECK(OleCreateFontIndirect(&fd, &IID_IFont, (void **)&f1) == S_OK && f1);
+    CHECK(OleCreateFontIndirect(&fd, &IID_IFont, (void **)&f2) == S_OK && f2);
+    if (f1 && f2) {
+        HFONT h1 = NULL, h2 = NULL;
+        CHECK(IFont_get_hFont(f1, &h1) == S_OK && IFont_get_hFont(f2, &h2) == S_OK && h1 && h1 == h2);
+        CHECK(IFont_AddRefHfont(f1, h1) == S_OK && IFont_ReleaseHfont(f1, h1) == S_OK);
+        CHECK(IFont_ReleaseHfont(f1, (HFONT)(ULONG_PTR)0x1234) == S_FALSE);   /* not in the cache */
+        CHECK(IFont_AddRefHfont(f1, NULL) == E_INVALIDARG);
+        CHECK(IFont_put_Name(f1, NULL) == CTL_E_INVALIDPROPERTYVALUE);
+        /* through IDispatch, the value property (the name) is the font's value for VariantChangeType */
+        IDispatch *disp = NULL;
+        if (IFont_QueryInterface(f1, &IID_IDispatch, (void **)&disp) == S_OK && disp) {
+            s.vt = VT_DISPATCH; s.pdispVal = disp;
+            VariantInit(&d);
+            CHECK(VariantChangeType(&d, &s, 0, VT_BSTR) == S_OK && d.vt == VT_BSTR && !wcscmp(d.bstrVal, L"Arial"));
+            VariantClear(&d);
+            IDispatch_Release(disp);
+        }
+    }
+    if (f1) IFont_Release(f1);
+    if (f2) IFont_Release(f2);
+    fd.lpstrName = NULL; f1 = (IFont *)1;
+    CHECK(OleCreateFontIndirect(&fd, &IID_IFont, (void **)&f1) == CTL_E_INVALIDPROPERTYVALUE && !f1);
+
+    /* IPicture::SaveAsFile: a bitmap is only saved as a memory copy (a .bmp file) */
+    PICTDESC pd = { sizeof pd, PICTYPE_BITMAP };
+    HDC dc = GetDC(NULL);
+    pd.bmp.hbitmap = CreateCompatibleBitmap(dc, 4, 4);
+    ReleaseDC(NULL, dc);
+    IPicture *pic = NULL;
+    CHECK(OleCreatePictureIndirect(&pd, &IID_IPicture, TRUE, (void **)&pic) == S_OK && pic);
+    if (pic) {
+        IStream *st = NULL; LONG cb = -1;
+        CHECK(CreateStreamOnHGlobal(NULL, TRUE, &st) == S_OK);
+        if (st) {
+            CHECK(IPicture_SaveAsFile(pic, st, FALSE, &cb) == E_FAIL);
+            CHECK(IPicture_SaveAsFile(pic, st, TRUE, &cb) == S_OK && cb > 54);
+            HGLOBAL g = NULL; GetHGlobalFromStream(st, &g);
+            const char *b = g ? (const char *)GlobalLock(g) : NULL;
+            CHECK(b && b[0] == 'B' && b[1] == 'M');
+            if (b) GlobalUnlock(g);
+            IStream_Release(st);
+        }
+        HPALETTE pal = (HPALETTE)1;
+        CHECK(IPicture_get_hPal(pic, (OLE_HANDLE *)&pal) == S_OK);
+        IPicture_Release(pic);
+    }
+    void *pv = (void *)1;
+    CHECK(OleLoadPicturePath(NULL, NULL, 0, 0, &IID_IPicture, &pv) == E_INVALIDARG);
+}
+
 int main(void)
 {
     /* import by ordinal (7-Zip, Python extensions): bug: every oleaut32 ordinal resolved through
@@ -608,6 +700,7 @@ int main(void)
     test_numeric_text();
     test_stdole2();
     test_error_info();
+    test_wave826();
 
     /* regression (#23): VariantCopyInd NULL byref and cyclic VT_VARIANT|VT_BYREF must fail cleanly */
     {
