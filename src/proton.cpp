@@ -97,11 +97,15 @@ static std::string files_dir(const std::string &root)
     }
     return "";
 }
+/* both halves of this architecture: a DLL without its own .so (a WoW64-only Proton has no i386-unix one) would
+ * pair with another build's Linux half (unixlib.cpp unix_dirs), a version mismatch over the unix-call interface */
 static bool has_lsteamclient(const std::string &f)
 {
-    const char *arch = TT_64 ? "x86_64-windows" : "i386-windows";
-    return is_file(f + "/lib/wine/" + arch + "/lsteamclient.dll") ||
-           is_file(f + "/lib64/wine/" + arch + "/lsteamclient.dll");
+    const char *arch = TT_64 ? "x86_64" : "i386";
+    for (const char *lib : { "/lib/wine/", "/lib64/wine/" })
+        if (is_file(f + lib + arch + "-windows/lsteamclient.dll") && is_file(f + lib + arch + "-unix/lsteamclient.so"))
+            return true;
+    return false;
 }
 static void scan(const std::string &dir, const char *prefix, std::string &best, bool &best_has_ls, time_t &best_t)
 {

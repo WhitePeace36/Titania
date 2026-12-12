@@ -24,7 +24,7 @@ mkdir -p "$T/deps/dxvk/.work" && echo junk >"$T/deps/dxvk/.work/x"
 echo "DXVK test" >"$T/deps/VERSIONS"
 mkdir -p "$T/deps/ffmpeg/i386" "$T/deps/ffmpeg/include" && for f in libavcodec.so.63 COPYING.LGPLv2.1 VERSION; do echo "$f" >"$T/deps/ffmpeg/i386/$f"; done
 
-st build "$T/out" >"$T/build.log" 2>&1; ck "build succeeds" '[ $? -eq 0 ] || cat "$T/build.log"'
+st build "$T/out" >"$T/build.log" 2>&1; ck "build succeeds" '[ $? -eq 0 ] || { cat "$T/build.log"; false; }'
 P=$T/out/Titania-9.9-test
 ck "layout: entry point, manifests, runtime, deps" '[ -x "$P/proton" ] && [ -f "$P/compatibilitytool.vdf" ] && [ -f "$P/toolmanifest.vdf" ] &&
     [ -x "$P/titania/x86_64/titania" ] && [ -f "$P/titania/x86_64/ntdll.so" ] && [ -f "$P/titania/dxvk/x64/d3d11.dll" ] &&
@@ -267,7 +267,7 @@ if [ "$B" = "$PWD/build" ] && make -q build/titania build/ntdll.so build/wine64-
     rm -rf "build/steam/Titania-$MV"
     make steam-tool-install VERSION=$MV DEPS="$T/deps" STEAM_TOOLS_DIR="$MT" >"$T/make.log" 2>&1; rc=$?
     ck "make steam-tool-install builds the package first" '[ $rc -eq 0 ] && [ -x "$MT/Titania-$MV/proton" ] && [ -x "$MT/Titania-$MV/titania/x86_64/titania" ] &&
-        [ -f "$MT/Titania-$MV/titania/dxvk/x64/d3d11.dll" ] || cat "$T/make.log"'
+        [ -f "$MT/Titania-$MV/titania/dxvk/x64/d3d11.dll" ] || { cat "$T/make.log"; false; }'
     if [ -x build32/titania ]; then ck "make steam-tool-install: 32-bit runtime packaged" '[ -x "$MT/Titania-$MV/titania/i386/titania" ]'
     else ck "make steam-tool-install without build32: says make all32" 'grep -q "make all32" "$T/make.log"'; fi
     ck "make steam-tool-uninstall builds nothing" '! make -n steam-tool-uninstall 2>/dev/null | grep -q "build.sh build"'

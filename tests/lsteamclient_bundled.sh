@@ -30,7 +30,7 @@ lsc "$T/proton/files/lib/wine"
 lsc "$T/wine"
 mkdir -p "$T/empty"
 L=$T/dest/usr/lib/titania
-inst install >"$T/inst.log" 2>&1; ck "install with lsteamclient" '[ $? -eq 0 ] || cat "$T/inst.log"'
+inst install >"$T/inst.log" 2>&1; ck "install with lsteamclient" '[ $? -eq 0 ] || { cat "$T/inst.log"; false; }'
 ck "lsteamclient installed with its Linux half and licence" '[ -f "$L/lsteamclient/$A-windows/lsteamclient.dll" ] && [ -f "$L/lsteamclient/$A-unix/lsteamclient.so" ] &&
     [ -f "$L/lsteamclient/LICENSE" ] && grep -qx "/usr/lib/titania/lsteamclient/$A-windows/lsteamclient.dll" "$L/install-manifest"'
 
@@ -43,9 +43,15 @@ uses() { grep -F "$1/lsteamclient.dll" "$T/tt.log" 2>/dev/null | grep -q using; 
 
 out=$(run "" TITANIA_PROTON=0)
 ck "TITANIA_PROTON=0: Titania's lsteamclient is the bridge" 'printf "%s" "$out" | grep -qx "STEAMCLIENT OK" && uses "$L/$A/../lsteamclient/$A-windows" || { echo "$out"; grep -i lsteamclient "$T/tt.log"; false; }'
-ck "TITANIA_DEBUG names Titania's lsteamclient" 'grep -q "bundled lsteamclient: .*lsteamclient/$A-windows" "$T/tt.log" || grep -i lsteamclient "$T/tt.log"'
+ck "TITANIA_DEBUG names Titania's lsteamclient" 'grep -q "bundled lsteamclient: .*lsteamclient/$A-windows" "$T/tt.log" || { grep -i lsteamclient "$T/tt.log"; false; }'
 out=$(run "" TITANIA_PROTON="$T/proton")
 ck "an installed Proton's lsteamclient wins" 'printf "%s" "$out" | grep -qx "STEAMCLIENT OK" && uses "$T/proton/files/lib/wine/$A-windows" || { echo "$out"; grep -i lsteamclient "$T/tt.log"; false; }'
+# a Proton whose lsteamclient.dll has no Linux half of this architecture (a WoW64-only one has no i386-unix): its DLL
+# would pair with another build's .so, so Titania's matched pair serves
+mkdir -p "$T/proton-nounix/files/lib/wine/$A-windows" && cp "$B/tests/lsteamclient.dll" "$T/proton-nounix/files/lib/wine/$A-windows/"
+out=$(run "" TITANIA_PROTON="$T/proton-nounix")
+ck "a Proton lsteamclient.dll without its .so: Titania's pair" 'printf "%s" "$out" | grep -qx "STEAMCLIENT OK" && uses "$L/$A/../lsteamclient/$A-windows" &&
+    grep -q "skipping $T/proton-nounix/files/lib/wine/$A-windows/lsteamclient.dll: no" "$T/tt.log" || { echo "$out"; grep -i lsteamclient "$T/tt.log"; false; }'
 out=$(run "" TITANIA_PROTON=0 TITANIA_WINE_DLLS="$T/wine/$A-windows")
 ck "TITANIA_WINE_DLLS names the directory" 'printf "%s" "$out" | grep -qx "STEAMCLIENT OK" && uses "$T/wine/$A-windows" || { echo "$out"; grep -i lsteamclient "$T/tt.log"; false; }'
 # not redirected: the 64-bit client fails to load (tier0_s64.dll exists nowhere), the 32-bit one is the Windows client
@@ -56,5 +62,5 @@ ck "TITANIA_BUNDLED=0: no lsteamclient" 'printf "%s" "$out" | grep -qx "STEAMCLI
 out=$(run "disabled" TITANIA_PROTON=0 PROTON_DISABLE_LSTEAMCLIENT=1)
 ck "PROTON_DISABLE_LSTEAMCLIENT=1: the Windows client is left alone" 'printf "%s" "$out" | grep -qx "STEAMCLIENT OK" || { echo "$out"; false; }'
 
-inst uninstall >"$T/un.log" 2>&1; ck "uninstall removes lsteamclient" '[ ! -e "$L/lsteamclient" ] || find "$L/lsteamclient"'
+inst uninstall >"$T/un.log" 2>&1; ck "uninstall removes lsteamclient" '[ ! -e "$L/lsteamclient" ] || { find "$L/lsteamclient"; false; }'
 [ $fails -eq 0 ] && echo "LSTEAMCLIENT BUNDLED OK"

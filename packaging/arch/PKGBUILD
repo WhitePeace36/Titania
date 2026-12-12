@@ -14,8 +14,9 @@
 #     at the release commit; it wraps Titania's builtin DirectDraw, which stays the fallback.
 #   - lsteamclient (Proton's Steam client bridge, for Steam games without an installed Proton) built by
 #     packaging/deps.sh from Proton's lsteamclient/ at its pin LSTEAMCLIENT_COMMIT (tag proton-11.0-3, the
-#     subtree sha256-checked) and the Wine commit Proton pins, both fetched sparsely in build() (full git
-#     sources would be ~900 MB for two directories): the pin lives in deps.sh only.
+#     subtree sha256-checked) and the Wine commit Proton pins, both fetched sparsely and built in prepare() (full
+#     git sources or tarballs would be hundreds of MB for two directories): the pin lives in deps.sh only, and
+#     build() needs no network (makepkg -o online, then makepkg -e offline).
 # Installs /usr/bin/titania, /usr/lib/titania/{x86_64,i386,dxvk,vkd3d-proton,ffmpeg/i386,dxvk-nvapi,d7vk,lsteamclient}. Per-user data
 # (prefixes, the image cache ~/.cache/titania/images) is never touched by pacman; see titania.install.
 
@@ -27,8 +28,8 @@ arch=('x86_64')
 url='https://github.com/WhitePeace36/Titania'
 # Titania is GPL-2.0-only; the bundled DXVK and d7vk are Zlib, VKD3D-Proton LGPL-2.1-or-later, the
 # 32-bit FFmpeg with x264 GPL-2.0-or-later, dxvk-nvapi MIT; glu32's SGI GLU (built in) SGI-B-2.0; lsteamclient
-# under Valve's Steamworks SDK licence (custom), with Wine's winecrt0 (LGPL-2.1-or-later)
-license=('GPL-2.0-only' 'Zlib' 'LGPL-2.1-or-later' 'GPL-2.0-or-later' 'MIT' 'SGI-B-2.0' 'custom:Steamworks-SDK')
+# under Valve's Steamworks SDK licence (not SPDX-listed), with Wine's winecrt0 (LGPL-2.1-or-later)
+license=('GPL-2.0-only' 'Zlib' 'LGPL-2.1-or-later' 'GPL-2.0-or-later' 'MIT' 'SGI-B-2.0' 'LicenseRef-Steamworks-SDK')
 depends=(
   glibc gcc-libs wayland libxkbcommon libpipewire openssl libxml2 libxslt icu freetype2 harfbuzz fontconfig pixman libpng zlib libjpeg-turbo
   vulkan-icd-loader vkd3d
@@ -123,6 +124,10 @@ prepare() {
   git config submodule.external/nvapi.url "$srcdir/nvapi"
   git config submodule.external/vkroots.url "$srcdir/vkroots"
   git -c protocol.file.allow=always submodule update
+
+  # lsteamclient: deps.sh fetches (the only network use outside source=()), checks and builds it, here so that build()
+  # runs offline; its own directory: it writes a VERSIONS
+  env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS DEPS_ONLY=lsteamclient sh "$srcdir/titania/packaging/deps.sh" "$srcdir/lsteamclient-deps"
 }
 
 build() {
@@ -164,9 +169,7 @@ build() {
     "$_dxvk_version" "$(git -C "$srcdir/dxvk" rev-parse HEAD)" "$_vkd3d_version" "$_ffmpeg_version" "$(git -C "$srcdir/x264" rev-parse HEAD)" \
     "$_dxvk_nvapi_version" "$(git -C "$srcdir/dxvk-nvapi" rev-parse HEAD)" "$_d7vk_version" >"$srcdir/deps/VERSIONS"
 
-  # lsteamclient: deps.sh fetches and checks its sources and builds it (in its own directory: it writes a VERSIONS)
-  rm -rf "$srcdir/deps/lsteamclient"
-  env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS DEPS_ONLY=lsteamclient sh "$srcdir/titania/packaging/deps.sh" "$srcdir/lsteamclient-deps"
+  # lsteamclient: built by deps.sh in prepare()
   cp -r "$srcdir/lsteamclient-deps/lsteamclient" "$srcdir/deps/lsteamclient"
   cat "$srcdir/lsteamclient-deps/VERSIONS" >>"$srcdir/deps/VERSIONS"
 }
@@ -182,7 +185,7 @@ package() {
   install -Dm644 "$srcdir/dxvk-nvapi/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/dxvk-nvapi-LICENSE"
   # d7vk is Zlib like DXVK, with its own copyright lines
   install -Dm644 "$srcdir/d7vk-LICENSE-$_d7vk_commit" "$pkgdir/usr/share/licenses/$pkgname/d7vk-LICENSE"
-  # lsteamclient: the Steamworks SDK licence (custom), also in /usr/lib/titania/lsteamclient/LICENSE
+  # lsteamclient: the Steamworks SDK licence (LicenseRef-Steamworks-SDK), also in /usr/lib/titania/lsteamclient/LICENSE
   install -Dm644 "$srcdir/deps/lsteamclient/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/lsteamclient-LICENSE"
   # glu32 is SGI's GLU (third_party/glu): its notice travels with the binary
   install -Dm644 third_party/glu/LICENSE "$pkgdir/usr/share/licenses/$pkgname/glu-LICENSE"

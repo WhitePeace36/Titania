@@ -11,7 +11,9 @@
  *             stack or syscall frame to switch to).
  *   Library   x86_64-windows/foo.dll -> x86_64-unix/foo.so next to it, for an anti-cheat runtime's bridge
  *             (src/anticheat.cpp) foo.so in the DLL's own directory, else the unix directories of
- *             an installed Proton or Wine. The .so needs "ntdll.so": Titania's own empty ntdll.so
+ *             an installed Proton, Titania's own lsteamclient (src/proton.cpp) or TITANIA_WINE_DLLS. The loader
+ *             takes an lsteamclient.dll only with its own .so beside it, so the halves never come from
+ *             different builds. The .so needs "ntdll.so": Titania's own empty ntdll.so
  *             (built next to the titania binary, soname ntdll.so) is loaded first so the dependency
  *             is satisfied, and the functions Wine's unix ntdll provides are exported by the titania
  *             executable itself (src/unixlib.dynlist). Wine compiles unix libraries with

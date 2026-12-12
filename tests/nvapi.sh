@@ -31,7 +31,7 @@ mkdir -p "$T/deps/dxvk-nvapi/layer" && echo MIT >"$T/deps/dxvk-nvapi/LICENSE" &&
 mkdir -p "$T/proton/files/lib/wine/dxvk/x86_64-windows" "$T/proton/files/lib/wine/nvapi/x86_64-windows"
 cp "$F" "$T/proton/files/lib/wine/nvapi/x86_64-windows/nvapi64.dll"
 inst() { DESTDIR=$D PREFIX=/usr BUILD=$B BUILD32=$B32 DEPS=$T/deps sh packaging/install.sh "$@"; }
-inst install >"$T/inst.log" 2>&1; ck "install with dxvk-nvapi" '[ $? -eq 0 ] || cat "$T/inst.log"'
+inst install >"$T/inst.log" 2>&1; ck "install with dxvk-nvapi" '[ $? -eq 0 ] || { cat "$T/inst.log"; false; }'
 L=$D/usr/lib/titania
 ck "dxvk-nvapi installed with its licence and layer" '[ -f "$L/dxvk-nvapi/x64/nvapi64.dll" ] && [ -f "$L/dxvk-nvapi/x32/nvapi.dll" ] &&
     [ -f "$L/dxvk-nvapi/LICENSE" ] && [ -f "$L/dxvk-nvapi/layer/VkLayer_DXVK_NVAPI_reflex.json" ] && grep -qx /usr/lib/titania/dxvk-nvapi/x64/nvofapi64.dll "$L/install-manifest"'
@@ -124,7 +124,7 @@ ck "nvngx: links follow a new driver directory" '[ "$(readlink "$S/nvngx.dll")" 
 ck "nvngx: no temporary files left" '[ -z "$(ls "$S" | grep tmp)" ]'
 rm -rf "$T/drv2"
 out=$(nx "$T/drv2")
-ck "nvngx: links to a removed driver go away" '[ ! -L "$S/nvngx.dll" ] && [ ! -L "$S/_nvngx.dll" ] && [ ! -L "$S/nvngx_update.exe" ] || ls -l "$S"'
+ck "nvngx: links to a removed driver go away" '[ ! -L "$S/nvngx.dll" ] && [ ! -L "$S/_nvngx.dll" ] && [ ! -L "$S/nvngx_update.exe" ] || { ls -l "$S"; false; }'
 echo "user's own" >"$S/nvngx.dll"
 out=$(nx "$T/drv")
 ck "nvngx: a real file in system32 stays" '[ ! -L "$S/nvngx.dll" ] && [ "$(cat "$S/nvngx.dll")" = "user'"'"'s own" ] && [ -L "$S/_nvngx.dll" ]'
@@ -139,7 +139,7 @@ rm -f "$S/nvngx.dll" "$S/_nvngx.dll"
 out=$(cd "$T" && env TITANIA_PROTON=0 TITANIA_DRM_ROOT=$NV TITANIA_NVNGX_DIR=drv "$L/x86_64/titania" "$B/tests/nvapi.exe" env 2>&1 | tr -d "\r")
 ck "nvngx: a relative TITANIA_NVNGX_DIR is refused" '[ ! -e "$S/nvngx.dll" ] && [ ! -L "$S/nvngx.dll" ] && printf "%s" "$out" | grep -q "not an absolute path" || { echo "$out"; ls -l "$S"; false; }'
 out=$(nx "$T/drv/../drv")
-ck "nvngx: the directory is resolved" '[ "$(readlink "$S/nvngx.dll")" = "$(realpath "$T/drv")/nvngx.dll" ] || ls -l "$S"'
+ck "nvngx: the directory is resolved" '[ "$(readlink "$S/nvngx.dll")" = "$(realpath "$T/drv")/nvngx.dll" ] || { ls -l "$S"; false; }'
 rm -f "$S/nvngx.dll" "$S/_nvngx.dll"
 # detection without TITANIA_NVNGX_DIR: <libGLX_nvidia's real directory>/nvidia/wine, as Proton looks
 mkdir -p "$T/lib/real/nvidia/wine" "$T/lib/link"
@@ -169,7 +169,7 @@ if [ -n "${NVAPI_DEPS:-}" ] && [ -f "$NVAPI_DEPS/dxvk-nvapi/x64/nvapi64.dll" ] &
     fi
 fi
 
-inst uninstall >"$T/un.log" 2>&1; ck "uninstall succeeds" '[ $? -eq 0 ] || cat "$T/un.log"'
-ck "uninstall removes dxvk-nvapi" '[ ! -e "$L/dxvk-nvapi" ] && [ ! -e "$L" ] || find "$L"'
+inst uninstall >"$T/un.log" 2>&1; ck "uninstall succeeds" '[ $? -eq 0 ] || { cat "$T/un.log"; false; }'
+ck "uninstall removes dxvk-nvapi" '[ ! -e "$L/dxvk-nvapi" ] && [ ! -e "$L" ] || { find "$L"; false; }'
 
 [ $fails -eq 0 ] && echo "NVAPI OK"

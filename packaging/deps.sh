@@ -29,7 +29,8 @@
 # deps/lsteamclient/{{x86_64,i386}-{windows,unix},LICENSE} and deps/VERSIONS (repository root).
 # DEPS_ONLY="d7vk ..." makes only those (dxvk vkd3d ffmpeg nvapi d7vk lsteamclient), e.g. for a test. Downloads
 # and git clones are kept in deps/.work: a rebuild needs no network.
-# The same pins are in packaging/arch/PKGBUILD and .SRCINFO: change them together.
+# The same pins are in packaging/arch/PKGBUILD and .SRCINFO: change them together (lsteamclient's are here only: the
+# PKGBUILD's prepare() runs this script for it).
 # Needs git, curl, meson (>= 1.0), ninja, glslang, mingw-w64 (x86_64 and i686), gcc multilib (-m32),
 # a host C++20 compiler, python3, zstd.
 set -eu
@@ -180,7 +181,9 @@ sparse() {
 }
 # compiles the sources named on stdin into <objdir>, $(nproc) at a time: lsc_cc <objdir> <compiler> <flags...>
 lsc_cc() { O=$1; shift; O=$O xargs -P "$(nproc)" -I{} sh -c 'f=$0; "$@" -c -o "$O/${f##*/}.o" "$f"' {} "$@"; }
-if want lsteamclient && { [ ! -f "$out/lsteamclient/x86_64-windows/lsteamclient.dll" ] || [ "$(cat "$out/lsteamclient/.commit" 2>/dev/null)" != "$LSTEAMCLIENT_COMMIT" ]; }; then
+# the build recipe is inline below: a change to this script rebuilds too
+lsstamp="$LSTEAMCLIENT_COMMIT $(sha256sum <"$top/packaging/deps.sh" | cut -d' ' -f1)"
+if want lsteamclient && { [ ! -f "$out/lsteamclient/x86_64-windows/lsteamclient.dll" ] || [ "$(cat "$out/lsteamclient/.stamp" 2>/dev/null)" != "$lsstamp" ]; }; then
     psrc=$work/proton wsrc=$work/wine-proton
     sparse "$psrc" "$LSTEAMCLIENT_URL" "$LSTEAMCLIENT_COMMIT" /lsteamclient/
     sum=$(git -c core.abbrev=no -C "$psrc" archive --format tar "$LSTEAMCLIENT_COMMIT" lsteamclient | sha256sum | cut -d' ' -f1)
@@ -218,9 +221,16 @@ if want lsteamclient && { [ ! -f "$out/lsteamclient/x86_64-windows/lsteamclient.
         # the Wine unix symbols it uses (src/unixlib.dynlist)
         printf '%s\n' $ux | lsc_cc "$b/unix" g++ "$m" -O2 -fPIC -DWINE_UNIX_LIB $defs
         g++ "$m" -shared -s -static-libstdc++ -static-libgcc -o "$new/$a-unix/lsteamclient.so" "$b"/unix/*.o
+        # a wrong source split or .def links fine but cannot bridge: check the entry points each half must export
+        pex=$("$mingw-objdump" -p "$new/$a-windows/lsteamclient.dll")
+        for e in CreateInterface Steam_BGetCallback; do
+            printf '%s\n' "$pex" | grep -qw "$e" || { echo "deps.sh: $a lsteamclient.dll does not export $e" >&2; exit 1; }
+        done
+        nm -D --defined-only "$new/$a-unix/lsteamclient.so" | grep -qw __wine_unix_call_funcs ||
+            { echo "deps.sh: $a lsteamclient.so does not export __wine_unix_call_funcs" >&2; exit 1; }
     done
     cp "$ls/LICENSE" "$new/LICENSE"
-    echo "$LSTEAMCLIENT_COMMIT" >"$new/.commit"
+    echo "$lsstamp" >"$new/.stamp"
     # the working copy stays until the new one is complete
     rm -rf "$out/lsteamclient"
     mv "$new" "$out/lsteamclient"

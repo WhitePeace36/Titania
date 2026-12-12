@@ -27,7 +27,7 @@ real_install() {
     mkdir -p "$T/real/dxvk/x64" "$T/real/vkd3d-proton/x64"
     cp "$B/tests/fakedll.dll" "$T/real/dxvk/x64/d3d11.dll" && cp "$B/tests/fakedll.dll" "$T/real/vkd3d-proton/x64/d3d12.dll"
     cp -r "$D7VK_DEPS/d7vk" "$T/real/d7vk"
-    inst "$T/dest2" "$T/real" install >"$T/inst2.log" 2>&1; ck "install with the real d7vk" '[ $? -eq 0 ] || cat "$T/inst2.log"'
+    inst "$T/dest2" "$T/real" install >"$T/inst2.log" 2>&1; ck "install with the real d7vk" '[ $? -eq 0 ] || { cat "$T/inst2.log"; false; }'
 }
 # d7vk's and its DXVK's logs off: their threads write to stderr, which can split the program's result line
 real() { (cd "$B32/tests" && env TITANIA_PROTON=0 TITANIA_STRICT=1 D7VK_LOG_LEVEL=none DXVK_LOG_LEVEL=none "$@" 2>&1 | tr -d '\r'); }
@@ -55,7 +55,7 @@ cp "$B/tests/fakedll.dll" "$T/deps/dxvk/x64/d3d11.dll" && cp "$B/tests/fakedll.d
 cp "$B32/tests/fakedll.dll" "$T/deps/d7vk/x32/ddraw.dll" && echo Zlib >"$T/deps/d7vk/LICENSE"
 cp "$B32/tests/fakedll.dll" "$T/proton/files/lib/wine/d7vk/i386-windows/ddraw.dll"
 D=$T/dest L=$T/dest/usr/lib/titania
-inst "$D" "$T/deps" install >"$T/inst.log" 2>&1; ck "install with d7vk" '[ $? -eq 0 ] || cat "$T/inst.log"'
+inst "$D" "$T/deps" install >"$T/inst.log" 2>&1; ck "install with d7vk" '[ $? -eq 0 ] || { cat "$T/inst.log"; false; }'
 ck "d7vk installed with its licence" '[ -f "$L/d7vk/x32/ddraw.dll" ] && [ -f "$L/d7vk/LICENSE" ] && grep -qx /usr/lib/titania/d7vk/x32/ddraw.dll "$L/install-manifest"'
 
 dp() { dir=$1; shift; (cd "$dir" && env TITANIA_PROTON=0 "$@" "$L/x86_64/titania" dllpath.exe ddraw.dll 2>&1) | tr -d '\r'; }
@@ -81,7 +81,7 @@ ck "64-bit: the builtin (no 64-bit d7vk)" 'printf "%s" "$out" | grep -qi "LOADED
 mkdir -p "$T/game" && cp "$B32/tests/dllpath.exe" "$T/game/" && cp "$B32/tests/fakedll.dll" "$T/game/ddraw.dll"
 out=$(dp "$T/game")
 ck "a ddraw.dll next to the program wins over d7vk" 'printf "%s" "$out" | grep -qi "LOADED .*game.ddraw.dll" || { echo "$out"; false; }'
-inst "$D" "$T/deps" uninstall >"$T/un.log" 2>&1; ck "uninstall removes d7vk" '[ ! -e "$L/d7vk" ] || find "$L/d7vk"'
+inst "$D" "$T/deps" uninstall >"$T/un.log" 2>&1; ck "uninstall removes d7vk" '[ ! -e "$L/d7vk" ] || { find "$L/d7vk"; false; }'
 
 # the real d7vk (a cached make deps output): ddraw.exe d7vk checks it is d7vk, that it wraps the builtin and that
 # DirectDraw objects, surfaces, CoCreateInstance(CLSID_DirectDraw7) and its Direct3D 7 (on the builtin's shells,

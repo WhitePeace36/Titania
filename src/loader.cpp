@@ -3476,7 +3476,14 @@ static bool search_wine_dll(const char *fname, char *out, size_t outsz)
         return false;
     }
     for (const std::string &d : tt_proton_wine_dirs())   /* an installed Proton's Wine, then Titania's own lsteamclient */
-        if (file_exists_ci(d.c_str(), fname, out, outsz)) { TT_TRACE("using Proton's or Titania's %s\n", out); return true; }
+        if (file_exists_ci(d.c_str(), fname, out, outsz)) {
+            /* lsteamclient only with its own Linux half beside it: else unixlib.cpp would pair it with another build's
+             * (a WoW64-only Proton has no i386-unix one); the next directory (Titania's matched pair) serves it */
+            std::string so = d.substr(0, d.rfind("-windows")) + "-unix/lsteamclient.so";
+            if (!strcasecmp(fname, "lsteamclient.dll") && access(so.c_str(), F_OK)) { TT_TRACE("skipping %s: no %s\n", out, so.c_str()); continue; }
+            TT_TRACE("using Proton's or Titania's %s\n", out);
+            return true;
+        }
     const char *roots[] = { "/usr/lib/wine", "/usr/lib64/wine", "/usr/local/lib/wine", "/opt/wine-staging/lib/wine",
                             "/opt/wine-stable/lib/wine", "/opt/wine-devel/lib/wine", NULL };
     for (int i = 0; roots[i]; i++) {
