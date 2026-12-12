@@ -44,6 +44,7 @@ Layout:
 | `titania/d7vk/` | Titania's own d7vk (32-bit `ddraw.dll`, Direct3D 3-7) with its Zlib `LICENSE` (`make deps`) |
 | `titania/{vkd3d,ffmpeg,lib,fonts,lsteamclient}/` | Titania's own HLSL compiler, FFmpeg, ICU/libxml2/libxslt/libturbojpeg, Liberation fonts and Steam client bridge, with their licences (`make deps`; required unless `ALLOW_PARTIAL=1`) |
 | `titania/LICENSE.openssl` | the licence of the OpenSSL linked into the runtimes |
+| `titania/LICENSE.xkbcommon` | the licence of the libxkbcommon linked into the runtimes |
 | `version`, `VERSIONS`, `LICENSE` | build version, pins of everything Titania ships, licence |
 
 ## The `proton` entry point

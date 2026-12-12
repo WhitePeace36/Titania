@@ -1,8 +1,9 @@
 #!/bin/sh
 # Titania built and run against its own deps/ (make deps; Makefile DEPS_*, src/proton.cpp tt_bundled_path): the runtime
-# links its static OpenSSL (no libssl/libcrypto.so needed, none of its symbols exported, no text relocations) and loads
-# its own ICU, libturbojpeg, vkd3d, FFmpeg and fonts before the host's; the Steam tool packages that deps/ and refuses
-# one that lacks a component (ALLOW_PARTIAL=1 aside). Needs a complete deps/ for the build's architecture.
+# links its static OpenSSL and libxkbcommon (no libssl/libcrypto/libxkbcommon.so needed, none of their symbols exported,
+# no text relocations) and loads its own ICU, libturbojpeg, vkd3d, FFmpeg and fonts before the host's; the Steam tool
+# packages that deps/ and refuses one that lacks a component (ALLOW_PARTIAL=1 aside). Needs a complete deps/ for the
+# build's architecture.
 # Run from the repository root: tests/self_contained.sh <build-dir>. Prints SELF CONTAINED OK.
 cd "$(dirname "$0")/.." || exit 1
 B=${1:-build}
@@ -17,13 +18,16 @@ export HOME=$T/home XDG_DATA_HOME=$T/data XDG_CACHE_HOME=$T/cache TITANIA_PREFIX
 unset TITANIA_FFMPEG TITANIA_FFMPEG_PATH TITANIA_VKD3D_PATH TITANIA_LOG LD_LIBRARY_PATH
 mkdir -p "$HOME"
 
-# ---- the binary: OpenSSL inside and private ----
+# ---- the binary: OpenSSL and libxkbcommon inside and private ----
 dyn=$(readelf -dW "$B/titania")
 ck "no libssl.so / libcrypto.so needed" '! printf "%s" "$dyn" | grep -E "NEEDED.*lib(ssl|crypto)\.so"'
 ck "no text relocations" '! printf "%s" "$dyn" | grep TEXTREL'
 ck "no OpenSSL symbol exported" '! nm -D --defined-only "$B/titania" | grep -E " (EVP|SSL|OPENSSL|OSSL|X509|CRYPTO|BIO|RSA)_"'
 ver=$(sed -n 's/^OPENSSL_VERSION=//p' packaging/corelibs.sh)
 ck "the bundled OpenSSL $ver is linked in" 'grep -qa "OpenSSL $ver " "$B/titania"'
+# libxkbcommon inside and private too (hosts without lib32-libxkbcommon: every 32-bit process exited with 127)
+ck "no libxkbcommon.so needed" '! printf "%s" "$dyn" | grep -E "NEEDED.*libxkbcommon\.so"'
+ck "no xkb_ symbol exported" '! nm -D --defined-only "$B/titania" | grep " xkb_"'
 # no host openssl.cnf is read (src/crypto.cpp: a broken one would fail every algorithm) and the legacy provider (RC4,
 # MD4, DESX in bcrypt.exe) is built in: no ossl-modules directory needed
 printf 'config_diagnostics = 1\nopenssl_conf = broken\n[broken]\nproviders = nosuch\n[nosuch]\nmodule = /nonexistent.so\nactivate = 1\n' >"$T/bad.cnf"

@@ -27,6 +27,7 @@
 #   Titania-<version>/titania/dxvk-nvapi           Titania's own dxvk-nvapi with its licence
 #   Titania-<version>/titania/d7vk                 Titania's own d7vk (32-bit ddraw.dll) with its licence
 #   Titania-<version>/titania/LICENSE.openssl      the licence of the OpenSSL linked into the runtimes
+#   Titania-<version>/titania/LICENSE.xkbcommon    the licence of the libxkbcommon linked into the runtimes
 #   Titania-<version>/version, LICENSE, VERSIONS   (VERSIONS: deps/VERSIONS, the pins of all of these)
 #
 # Variables: VERSION (default: the runtime's version + git commit), BUILD (build), BUILD32 (build32),
@@ -104,6 +105,7 @@ do_build() {
     done
     find "$tmp/titania" -name '.*' -exec rm -rf {} + 2>/dev/null || true
     if [ -f "$d/openssl/LICENSE.txt" ]; then cpf "$d/openssl/LICENSE.txt" "$tmp/titania/LICENSE.openssl" 644; fi
+    if [ -f "$d/xkbcommon/LICENSE" ]; then cpf "$d/xkbcommon/LICENSE" "$tmp/titania/LICENSE.xkbcommon" 644; fi
     if [ -f "$d/VERSIONS" ]; then cpf "$d/VERSIONS" "$tmp/VERSIONS" 644; fi
     # debug info stays in build/ (coredumpctl there); the package ships without it (315 -> 94 MB)
     if [ "${STRIP:-1}" != 0 ] && command -v strip >/dev/null 2>&1; then

@@ -11,8 +11,8 @@
 #     (src/mfav.cpp); x86_64 gets the nasm SIMD code when nasm is installed (installing it rebuilds).
 #     Security: the pins follow FFmpeg's 9.1.x point releases and x264's stable branch; bump them
 #     (here, PKGBUILD, .SRCINFO) when one ships.
-#   - OpenSSL (static, linked into the runtime), ICU, libxml2, libxslt, libjpeg-turbo and the Liberation fonts
-#     (packaging/corelibs.sh): deps/{openssl,lib,include,fonts}.
+#   - OpenSSL and libxkbcommon (static, linked into the runtime), ICU, libxml2, libxslt, libjpeg-turbo and the
+#     Liberation fonts (packaging/corelibs.sh): deps/{openssl,xkbcommon,lib,include,fonts}.
 #   - dxvk-nvapi 0.9.3 (MIT) built from source at its release tag (NVAPI for DXVK/VKD3D-Proton: DLSS,
 #     Reflex, used on NVIDIA GPUs only, src/proton.cpp): nvapi64.dll, nvofapi64.dll, nvapi.dll and its
 #     Vulkan Reflex layer (a host library, opt-in with DXVK_NVAPI_VKREFLEX=1). The commit's tree is
@@ -28,7 +28,7 @@
 #     one (src/proton.cpp); the Linux half loads the running Steam client's steamclient.so.
 # Output: deps/dxvk/{x64,x32}, deps/vkd3d-proton/{x64,x86}, deps/vkd3d/{x64,x86}, deps/ffmpeg/{x86_64,i386,include},
 # deps/dxvk-nvapi/{x64,x32,layer,LICENSE}, deps/d7vk/{x32,LICENSE},
-# deps/lsteamclient/{{x86_64,i386}-{windows,unix},LICENSE}, deps/{openssl,lib,include,fonts} and deps/VERSIONS
+# deps/lsteamclient/{{x86_64,i386}-{windows,unix},LICENSE}, deps/{openssl,xkbcommon,lib,include,fonts} and deps/VERSIONS
 # (repository root). DEPS_ONLY="d7vk ..." makes only those (dxvk vkd3d ffmpeg nvapi d7vk lsteamclient vkd3d-shader
 # corelibs; vkd3d is VKD3D-Proton), e.g. for a test. Downloads, git clones and the build scripts' bookkeeping are kept
 # in deps/.work (never shipped): a rebuild needs no network.
@@ -244,7 +244,7 @@ if want lsteamclient && { [ ! -f "$out/lsteamclient/x86_64-windows/lsteamclient.
     rm -rf lsteamclient-obj
 fi
 
-# ---- OpenSSL, ICU, libxml2, libxslt, libjpeg-turbo, Liberation fonts (their own stamps) ----
+# ---- OpenSSL, libxkbcommon, ICU, libxml2, libxslt, libjpeg-turbo, Liberation fonts (their own stamps) ----
 if want corelibs; then sh "$top/packaging/corelibs.sh" "$out"; fi
 
 # only what $out has (DEPS_ONLY builds a part; what an earlier run made stays)

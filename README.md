@@ -103,9 +103,9 @@ sudo dnf install gcc-c++ make python3 pkgconf-pkg-config wayland-devel wayland-p
 At runtime: a Vulkan loader and driver; OpenGL needs `libEGL.so.1`, `libOpenGL.so.0` and
 `libwayland-egl.so.1` (loaded on first use). Audio is PipeWire only (`libpipewire-0.3.so.0`, loaded
 at run time; without a server programs get a silent null endpoint). The 32-bit runtime (`make all32`) needs the same libraries for i386 (Arch multilib:
-`lib32-wayland lib32-libxkbcommon lib32-libpipewire lib32-pixman lib32-freetype2 lib32-fontconfig
+`lib32-wayland lib32-libpipewire lib32-pixman lib32-freetype2 lib32-fontconfig
 lib32-libpng lib32-zlib`, see `packaging/arch/PKGBUILD`).
-Titania is self-contained: `make deps` (the first step of `make all`) builds its own OpenSSL (static, linked in),
+Titania is self-contained: `make deps` (the first step of `make all`) builds its own OpenSSL and libxkbcommon (static, linked in),
 ICU, libxml2, libxslt, libjpeg-turbo, Liberation fonts (`packaging/corelibs.sh`), vkd3d's HLSL compiler
 (`packaging/vkd3d.sh`, behind the builtin `d3dcompiler_46`/`_47`) and FFmpeg for both architectures, and the runtimes
 are built against them and load them before the host's (without `make deps` they build and run against the host's

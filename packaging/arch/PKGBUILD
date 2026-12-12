@@ -17,8 +17,8 @@
 #     subtree sha256-checked) and the Wine commit Proton pins, both fetched sparsely and built in prepare() (full
 #     git sources or tarballs would be hundreds of MB for two directories): the pin lives in deps.sh only, and
 #     build() needs no network (makepkg -o online, then makepkg -e offline).
-#   - Wine's vkd3d 2.1 (the HLSL compiler, packaging/vkd3d.sh) and OpenSSL (static), ICU, libxml2, libxslt, libjpeg-turbo
-#     and the Liberation fonts (packaging/corelibs.sh): the same way as lsteamclient (pins and sha256 checks in those
+#   - Wine's vkd3d 2.1 (the HLSL compiler, packaging/vkd3d.sh) and OpenSSL and libxkbcommon (static), ICU, libxml2,
+#     libxslt, libjpeg-turbo and the Liberation fonts (packaging/corelibs.sh): the same way as lsteamclient (pins and sha256 checks in those
 #     scripts only, fetched and built in prepare()), so no host library of a changing ABI is needed at run time.
 # Installs /usr/bin/titania, /usr/lib/titania/{x86_64,i386,dxvk,vkd3d-proton,vkd3d,ffmpeg,lib,fonts,dxvk-nvapi,d7vk,lsteamclient}.
 # Per-user data
@@ -31,16 +31,17 @@ pkgdesc='Wayland-native Windows compatibility runtime (self-contained: its own D
 arch=('x86_64')
 url='https://github.com/WhitePeace36/Titania'
 # Titania is GPL-2.0-only; the bundled DXVK and d7vk are Zlib, VKD3D-Proton and vkd3d LGPL-2.1-or-later, FFmpeg
-# with x264 GPL-2.0-or-later, dxvk-nvapi, libxml2 and libxslt MIT; OpenSSL Apache-2.0, ICU Unicode-3.0, libjpeg-turbo
-# BSD-3-Clause AND IJG AND Zlib, the Liberation fonts OFL-1.1 (their texts: /usr/lib/titania/{LICENSE.openssl,lib/LICENSE.*,
-# fonts/LICENSE}); glu32's SGI GLU (built in) SGI-B-2.0; lsteamclient under Valve's Steamworks SDK licence (not
+# with x264 GPL-2.0-or-later, dxvk-nvapi, libxml2, libxslt and libxkbcommon MIT; OpenSSL Apache-2.0, ICU Unicode-3.0,
+# libjpeg-turbo BSD-3-Clause AND IJG AND Zlib, the Liberation fonts OFL-1.1 (their texts: /usr/lib/titania/{LICENSE.openssl,LICENSE.xkbcommon,
+# lib/LICENSE.*,fonts/LICENSE}); glu32's SGI GLU (built in) SGI-B-2.0; lsteamclient under Valve's Steamworks SDK licence (not
 # SPDX-listed), with Wine's winecrt0 (LGPL-2.1-or-later)
 license=('GPL-2.0-only' 'Zlib' 'LGPL-2.1-or-later' 'GPL-2.0-or-later' 'MIT' 'SGI-B-2.0' 'LicenseRef-Steamworks-SDK'
          'Apache-2.0' 'Unicode-3.0' 'BSD-3-Clause' 'IJG' 'OFL-1.1')
-# curl: WinINet / WinHTTP (src/http.cpp loads libcurl.so.4)
+# curl: WinINet / WinHTTP (src/http.cpp loads libcurl.so.4); xkeyboard-config: the keymap data (/usr/share/X11/xkb) of the
+# libxkbcommon linked into both runtimes
 depends=(
-  glibc gcc-libs wayland libxkbcommon libpipewire freetype2 harfbuzz fontconfig pixman libpng zlib vulkan-icd-loader curl
-  lib32-glibc lib32-gcc-libs lib32-wayland lib32-libxkbcommon lib32-libpipewire lib32-freetype2 lib32-harfbuzz lib32-fontconfig
+  glibc gcc-libs wayland xkeyboard-config libpipewire freetype2 harfbuzz fontconfig pixman libpng zlib vulkan-icd-loader curl
+  lib32-glibc lib32-gcc-libs lib32-wayland lib32-libpipewire lib32-freetype2 lib32-harfbuzz lib32-fontconfig
   lib32-pixman lib32-libpng lib32-zlib lib32-vulkan-icd-loader lib32-curl
 )
 # nasm: FFmpeg's and libjpeg-turbo's SIMD code; flex, bison, perl: vkd3d; cmake: libjpeg-turbo
@@ -135,7 +136,7 @@ build() {
   # FFmpeg and prepare()'s libraries first: both runtimes are built against their headers and link its OpenSSL
   rm -rf "$srcdir/deps"
   sh "$srcdir/titania/packaging/ffmpeg.sh" "$srcdir/ffmpeg-$_ffmpeg_version" "$srcdir/deps/ffmpeg" "$srcdir/x264" all
-  for c in lsteamclient vkd3d openssl lib include fonts; do cp -r "$srcdir/script-deps/$c" "$srcdir/deps/$c"; done
+  for c in lsteamclient vkd3d openssl xkbcommon lib include fonts; do cp -r "$srcdir/script-deps/$c" "$srcdir/deps/$c"; done
 
   # Titania (64- and 32-bit runtimes) with its own flags: they are what it is tested with (ms_abi
   # code, signal handlers on Windows stacks), makepkg's hardening flags are not

@@ -64,28 +64,32 @@ WLSCAN  := $(shell pkg-config --variable=wayland_scanner wayland-scanner 2>/dev/
 # DEPS: where make deps puts (and make install takes) everything Titania ships (packaging/deps.sh);
 # packaging/arch/PKGBUILD overrides it
 DEPS    ?= deps
-# Titania's own static OpenSSL and its ICU + libxml2 (packaging/corelibs.sh, make deps: the first step of make all) when
-# deps/ has them for this ARCH, else the host's (a quick `make` without make deps): their headers (-isystem: not
-# Titania's warnings), OpenSSL linked in with its symbols kept private (never bound by or to a program's or the host's
-# OpenSSL), and the ICU/libxml2 sonames hostlibs.cpp loads (bundled copy first, then the host's)
+# Titania's own static OpenSSL and libxkbcommon and its ICU + libxml2 (packaging/corelibs.sh, make deps: the first step
+# of make all) when deps/ has them for this ARCH, else the host's (a quick `make` without make deps): their headers
+# (-isystem: not Titania's warnings), OpenSSL and libxkbcommon linked in with their symbols kept private (never bound by
+# or to a program's or the host's copy; no lib32-libxkbcommon needed), and the ICU/libxml2 sonames hostlibs.cpp loads
+# (bundled copy first, then the host's)
 DEPS_SSL  := $(wildcard $(DEPS)/openssl/$(ARCH)/lib/libssl.a $(DEPS)/openssl/$(ARCH)/lib/libcrypto.a)
 DEPS_LIBS := $(foreach l,libicuuc libicui18n libxml2,$(firstword $(wildcard $(DEPS)/lib/$(ARCH)/$(l).so.*)))
 SSL_PC    := $(if $(word 2,$(DEPS_SSL)),,libcrypto libssl)
+DEPS_XKB  := $(wildcard $(DEPS)/xkbcommon/$(ARCH)/lib/libxkbcommon.a)
+XKB_PC    := $(if $(DEPS_XKB),,xkbcommon)
 XMLICU_PC := $(if $(word 3,$(DEPS_LIBS)),,libxml-2.0 icu-uc icu-i18n)
-DEPS_INC  := $(if $(SSL_PC),,-isystem $(DEPS)/openssl/include) $(if $(XMLICU_PC),,-DTT_BUNDLED_XML -isystem $(DEPS)/include -isystem $(DEPS)/include/libxml2)
+DEPS_INC  := $(if $(SSL_PC),,-isystem $(DEPS)/openssl/include) $(if $(XKB_PC),,-isystem $(DEPS)/xkbcommon/include) $(if $(XMLICU_PC),,-DTT_BUNDLED_XML -isystem $(DEPS)/include -isystem $(DEPS)/include/libxml2)
 SSL_LIBS  := $(if $(SSL_PC),,$(DEPS)/openssl/$(ARCH)/lib/libssl.a $(DEPS)/openssl/$(ARCH)/lib/libcrypto.a -Wl,--exclude-libs,libssl.a:libcrypto.a)
+XKB_LIBS  := $(if $(XKB_PC),,$(DEPS_XKB) -Wl,--exclude-libs,libxkbcommon.a)
 
 CFLAGS  ?= -O2 -g
 CXXFLAGS ?= $(CFLAGS)
 COMMON  := -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-misleading-indentation -Wno-missing-braces -Wno-format-truncation -fno-strict-aliasing \
            -Iinclude -Ithird_party/vulkan -I$(BUILD) -I$(BUILD)/proto -D_GNU_SOURCE -U_FORTIFY_SOURCE -D_GLIBCXX_ASSERTIONS $(ARCHFLAGS) -fasynchronous-unwind-tables \
-           $(DEPS_INC) $(shell $(PKGLIBS) --cflags wayland-client xkbcommon $(SSL_PC) $(XMLICU_PC) freetype2 fontconfig pixman-1 libpng zlib)
+           $(DEPS_INC) $(shell $(PKGLIBS) --cflags wayland-client $(XKB_PC) $(SSL_PC) $(XMLICU_PC) freetype2 fontconfig pixman-1 libpng zlib)
 # C++20 subset: no exceptions/RTTI across the Windows ABI (see docs/LANGUAGE.md)
 CXXFLAGS += -std=gnu++20 -fno-exceptions -fno-rtti $(COMMON) $(SANFLAGS)
 # libstdc++ is linked statically, and ICU and libxml2 (which need libstdc++.so) load with dlopen(RTLD_LOCAL) through
 # generated stubs (gen/gen_hostlibs.py, src/hostlibs.cpp): no libstdc++ in the process's global symbol scope, as under
 # Wine (EOS Easy Anti-Cheat's module binds its call_once there, docs/ANTICHEAT.md)
-LDLIBS  += $(ARCHFLAGS) $(SANFLAGS) -static-libstdc++ $(SSL_LIBS) -lpthread -lm -ldl $(shell $(PKGLIBS) --libs wayland-client xkbcommon $(SSL_PC) freetype2 fontconfig pixman-1 libpng zlib)
+LDLIBS  += $(ARCHFLAGS) $(SANFLAGS) -static-libstdc++ $(SSL_LIBS) $(XKB_LIBS) -lpthread -lm -ldl $(shell $(PKGLIBS) --libs wayland-client $(XKB_PC) $(SSL_PC) freetype2 fontconfig pixman-1 libpng zlib)
 # no text relocations (hosts with SELinux execmod denied or PaX refuse them; build32 had 27, src/msvcrt_math32.cpp), and
 # DT_RELR packed relative relocations where the linker has them (binutils >= 2.38: ~70% of ld.so's start-up work)
 LD_RELR := $(shell printf 'int main(void){return 0;}' | $(CC) $(ARCHFLAGS) -x c - -o /dev/null -Wl,-z,pack-relative-relocs -Wl,--fatal-warnings 2>/dev/null && echo -Wl,-z,pack-relative-relocs)
@@ -128,7 +132,7 @@ CXXFLAGS += -DTT_HAVE_FFMPEG $(shell pkg-config --cflags $(FFMPEG))
 endif
 # objects rebuild when the bundled headers/libraries change or the build switches between them and the host's (either
 # way): the stamp records the active mode and is rewritten only when it differs, so unchanged builds stay no-ops
-DEPS_MODE := $(SSL_PC)|$(XMLICU_PC)|$(wildcard $(FFMPEG_INC)/libavcodec/avcodec.h)
+DEPS_MODE := $(SSL_PC)|$(XKB_PC)|$(XMLICU_PC)|$(wildcard $(FFMPEG_INC)/libavcodec/avcodec.h)
 $(BUILD)/.deps-mode: FORCE | $(BUILD)
 	@printf '%s\n' '$(DEPS_MODE)' | cmp -s - $@ || printf '%s\n' '$(DEPS_MODE)' > $@
 FORCE:
@@ -175,7 +179,7 @@ GLU_C   := $(wildcard third_party/glu/wine/*.c)
 GLU_CC  := $(wildcard third_party/glu/libnurbs/*/*.cc)
 GLU_OBJS := $(GLU_C:third_party/glu/wine/%.c=$(BUILD)/glu/%.o) $(GLU_CC:third_party/glu/libnurbs/%.cc=$(BUILD)/glu/%.o)
 OBJS := $(SRCS:src/%.cpp=$(BUILD)/%.o) $(BUILD)/seh_asm.o $(PROTO_C:%.c=%.o) $(GLU_OBJS)
-$(OBJS): $(DEPS_SSL) $(DEPS_LIBS) $(wildcard $(FFMPEG_INC)/libavcodec/version_major.h) $(BUILD)/.deps-mode
+$(OBJS): $(DEPS_SSL) $(DEPS_XKB) $(DEPS_LIBS) $(wildcard $(FFMPEG_INC)/libavcodec/version_major.h) $(BUILD)/.deps-mode
 
 # plain `make` builds the runtime for $(ARCH) (default x86_64); `make all` builds everything
 .DEFAULT_GOAL := runtime
@@ -200,7 +204,7 @@ $(BUILD)/hostlibs_stubs.S: gen/gen_hostlibs.py $(OBJS) $(HOSTLIB_FILES)
 	python3 gen/gen_hostlibs.py $@ $(ARCH) nm $(HOSTLIB_FILES) -- $(OBJS)
 $(BUILD)/hostlibs_stubs.o: $(BUILD)/hostlibs_stubs.S
 	$(CC) $(ARCHFLAGS) -c -o $@ $<
-$(BUILD)/titania: $(OBJS) $(BUILD)/hostlibs_stubs.o src/unixlib.dynlist $(DEPS_SSL)
+$(BUILD)/titania: $(OBJS) $(BUILD)/hostlibs_stubs.o src/unixlib.dynlist $(DEPS_SSL) $(DEPS_XKB)
 	$(CXX) -o $@.tmp $(OBJS) $(BUILD)/hostlibs_stubs.o -Wl,--dynamic-list=src/unixlib.dynlist $(LDLIBS)
 	@# glibc carves static TLS out of every thread stack: native threads with 64 KiB stacks
 	@# (spawn.cpp's exit monitor, kuser, iocp) fail to start once it grows too far (a 16 KiB

@@ -20,6 +20,7 @@
 #   $LIBDIR/titania/lib/{x86_64,i386}       Titania's own ICU, libxml2, libxslt, libturbojpeg (licences: lib/LICENSE.*)
 #   $LIBDIR/titania/fonts                   the Liberation fonts (OFL-1.1, metric-compatible Arial, Times New Roman, Courier New)
 #   $LIBDIR/titania/LICENSE.openssl         the licence of the OpenSSL linked into the runtimes
+#   $LIBDIR/titania/LICENSE.xkbcommon       the licence of the libxkbcommon linked into the runtimes
 #   $LIBDIR/titania/VERSIONS                the versions of all of these (deps/VERSIONS)
 #   $LIBDIR/titania/dxvk-nvapi/{x64,x32,layer}  Titania's own dxvk-nvapi (NVIDIA GPUs) and its licence
 #   $LIBDIR/titania/d7vk/x32                Titania's own d7vk (Direct3D 3-7 for 32-bit programs) and its licence
@@ -144,6 +145,7 @@ do_install() {
         if [ -f "$DEPS/ffmpeg/$a/VERSION" ]; then own_dir "$TTLIB/ffmpeg"; tree "$DEPS/ffmpeg/$a" "$TTLIB/ffmpeg/$a"; fi
     done
     if [ -f "$DEPS/openssl/LICENSE.txt" ]; then file 644 "$DEPS/openssl/LICENSE.txt" "$TTLIB/LICENSE.openssl"; fi
+    if [ -f "$DEPS/xkbcommon/LICENSE" ]; then file 644 "$DEPS/xkbcommon/LICENSE" "$TTLIB/LICENSE.xkbcommon"; fi
     if [ -f "$DEPS/VERSIONS" ]; then file 644 "$DEPS/VERSIONS" "$TTLIB/VERSIONS"; fi
     # dxvk-nvapi (with its MIT licence), found at ../dxvk-nvapi
     if [ -f "$DEPS/dxvk-nvapi/x64/nvapi64.dll" ]; then

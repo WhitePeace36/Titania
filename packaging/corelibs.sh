@@ -2,11 +2,13 @@
 # Titania's own copies of the host libraries whose ABI differs between distributions and Steam runtimes,
 # for x86_64 and i386, built from pinned, sha256-checked release tarballs:
 #
-#   packaging/corelibs.sh OUTDIR [COMPONENT...]   (default: openssl icu libxml2 libxslt libjpeg-turbo fonts)
+#   packaging/corelibs.sh OUTDIR [COMPONENT...]   (default: openssl xkbcommon icu libxml2 libxslt libjpeg-turbo fonts)
 #
 #   openssl        OUTDIR/openssl/{x86_64,i386}/lib/lib{ssl,crypto}.a, OUTDIR/openssl/include, LICENSE.txt:
 #                  static, linked into the runtime; the legacy provider is inside libcrypto.a (no-module), so
 #                  OSSL_PROVIDER_load(NULL, "legacy") needs no host ossl-modules/legacy.so
+#   xkbcommon      OUTDIR/xkbcommon/{x86_64,i386}/lib/libxkbcommon.a, OUTDIR/xkbcommon/include, LICENSE: static, linked
+#                  into the runtime (hosts without lib32-libxkbcommon); keymap data from the host's /usr/share/X11/xkb
 #   icu            OUTDIR/lib/{x86_64,i386}/libicu{uc,i18n,data}.so.78, OUTDIR/include/unicode: libstdc++ linked in
 #                  and hidden (src/hostlibs.cpp: nothing loaded into a game may pull in libstdc++.so, EAC)
 #   libxml2        OUTDIR/lib/<arch>/libxml2.so.16, OUTDIR/include/libxml2
@@ -16,19 +18,22 @@
 #
 # Every shared library is one file named by its soname, stripped, with RUNPATH $ORIGIN (they find each other in
 # their directory), no text relocations and no libstdc++.so; licences are OUTDIR/lib/LICENSE.<component>*,
-# OUTDIR/openssl/LICENSE.txt and OUTDIR/fonts/LICENSE. Built on the host: the libraries need the host's glibc or newer.
-# OUTDIR gets only fonts, lib, include and openssl; the bookkeeping is in OUTDIR/.work/corelibs ($st below): downloads
-# in CORELIBS_CACHE (default $st/cache: put the tarballs there to build offline), $st/stamp.<component> (rebuilt when it
-# differs from this script's sha256: the pins and recipes are all here), $st/files.<component> (its files) and
-# $st/VERSIONS (what OUTDIR has; packaging/deps.sh copies it into deps/VERSIONS).
+# OUTDIR/{openssl/LICENSE.txt,xkbcommon/LICENSE,fonts/LICENSE}. Built on the host: the libraries need the host's glibc or
+# newer. OUTDIR gets only fonts, lib, include, openssl and xkbcommon; the bookkeeping is in OUTDIR/.work/corelibs ($st
+# below): downloads in CORELIBS_CACHE (default $st/cache: put the tarballs there to build offline),
+# $st/stamp.<component> (rebuilt when it differs from this script's sha256: the pins and recipes are all here),
+# $st/files.<component> (its files) and $st/VERSIONS (what OUTDIR has; packaging/deps.sh copies it into deps/VERSIONS).
 # JOBS (default 4) parallel jobs. Needs gcc/g++ with multilib (-m32) and static libstdc++ for both (ICU), binutils
-# (readelf, strip), perl, make, cmake, curl, xz; nasm for libjpeg-turbo's SIMD code (without it the C code: correct,
-# slower).
+# (readelf, strip), perl, make, cmake, meson, ninja, bison, curl, xz; nasm for libjpeg-turbo's SIMD code (without it
+# the C code: correct, slower).
 # Security: bump the pins when the upstream point releases ship (OpenSSL 4.1.x, ICU 78.x, libxml2 2.15.x, ...).
 set -eu
 OPENSSL_VERSION=4.1.1
 OPENSSL_URL=https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz
 OPENSSL_SHA256=cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
+XKBCOMMON_VERSION=1.13.3
+XKBCOMMON_URL=https://github.com/xkbcommon/libxkbcommon/archive/refs/tags/xkbcommon-$XKBCOMMON_VERSION.tar.gz
+XKBCOMMON_SHA256=b50339154ec5351fe985cfa874cd3367e1e656b2688a1f23f3ed856fbb94d6f2
 ICU_VERSION=78.3
 ICU_URL=https://github.com/unicode-org/icu/releases/download/release-$ICU_VERSION/icu4c-$ICU_VERSION-sources.tgz
 ICU_SHA256=3a2e7a47604ba702f345878308e6fefeca612ee895cf4a5f222e7955fabfe0c0
@@ -45,9 +50,9 @@ LIBERATION_VERSION=2.1.5
 LIBERATION_URL=https://github.com/liberationfonts/liberation-fonts/files/7261482/liberation-fonts-ttf-$LIBERATION_VERSION.tar.gz
 LIBERATION_SHA256=7191c669bf38899f73a2094ed00f7b800553364f90e2637010a69c0e268f25d0
 
-out=${1:?usage: corelibs.sh OUTDIR [openssl icu libxml2 libxslt libjpeg-turbo fonts]}
+out=${1:?usage: corelibs.sh OUTDIR [openssl xkbcommon icu libxml2 libxslt libjpeg-turbo fonts]}
 shift
-[ $# -gt 0 ] || set -- openssl icu libxml2 libxslt libjpeg-turbo fonts
+[ $# -gt 0 ] || set -- openssl xkbcommon icu libxml2 libxslt libjpeg-turbo fonts
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
 st=$out/.work/corelibs
@@ -148,6 +153,40 @@ EOF
     cp "$w/src/LICENSE.txt" "$s/openssl/LICENSE.txt"
 }
 
+build_xkbcommon() {
+    unpack "$XKBCOMMON_URL" "$XKBCOMMON_SHA256"
+    for a in x86_64 i386; do
+        arch "$a"
+        # no pkg-config: nothing from the host's (64-bit) .pc files; the data paths every distribution has
+        run env CC="$cc" PKG_CONFIG_LIBDIR= PKG_CONFIG_PATH= meson setup "$b" "$src" --prefix=/usr --buildtype=release \
+            --default-library=static -Db_staticpic=true -Denable-x11=false -Denable-wayland=false -Denable-docs=false \
+            -Denable-tools=false -Denable-bash-completion=false -Denable-xkbregistry=false \
+            -Dxkb-config-root=/usr/share/X11/xkb -Dx-locale-root=/usr/share/X11/locale
+        run ninja -C "$b" -j "$jobs" libxkbcommon.a
+        case $a in x86_64) class=ELF64 ;; *) class=ELF32 ;; esac
+        [ "$(readelf -h "$b/libxkbcommon.a" | sed -n 's/^ *Class: *//p' | sort -u)" = "$class" ] || die "libxkbcommon.a ($a) is not $class"
+        mkdir -p "$s/xkbcommon/$a/lib"
+        cp "$b/libxkbcommon.a" "$s/xkbcommon/$a/lib/"
+        # a keymap compiles (no data files needed) in a PIE without text relocations
+        cat >"$b/keymap.c" <<'EOF'
+#include <xkbcommon/xkbcommon.h>
+int main(void) {
+    struct xkb_context *c = xkb_context_new(XKB_CONTEXT_NO_DEFAULT_INCLUDES | XKB_CONTEXT_NO_ENVIRONMENT_NAMES);
+    struct xkb_keymap *k = c ? xkb_keymap_new_from_string(c, "xkb_keymap { xkb_keycodes { <AC01> = 38; }; xkb_types { };"
+        " xkb_compat { }; xkb_symbols { key <AC01> { [ a ] }; }; };", XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS) : 0;
+    const xkb_keysym_t *s;
+    return !(k && xkb_keymap_key_get_syms_by_level(k, 38, 0, 0, &s) == 1 && s[0] == XKB_KEY_a);
+}
+EOF
+        run $cc -fPIE -pie -I"$src/include" -o "$b/keymap" "$b/keymap.c" "$b/libxkbcommon.a"
+        ! readelf -d "$b/keymap" | grep -q TEXTREL || die "libxkbcommon.a ($a) has text relocations"
+        "$b/keymap" || die "libxkbcommon.a ($a): a keymap does not compile"
+    done
+    mkdir -p "$s/xkbcommon/include/xkbcommon"
+    cp "$src"/include/xkbcommon/xkbcommon*.h "$s/xkbcommon/include/xkbcommon/"
+    cp "$src/LICENSE" "$s/xkbcommon/LICENSE"
+}
+
 build_icu() {
     unpack "$ICU_URL" "$ICU_SHA256"
     src=$src/source
@@ -223,7 +262,7 @@ build_fonts() {
 }
 
 for c in "$@"; do
-    case $c in openssl | icu | libxml2 | libxslt | libjpeg-turbo | fonts) ;; *) die "unknown component $c" ;; esac
+    case $c in openssl | xkbcommon | icu | libxml2 | libxslt | libjpeg-turbo | fonts) ;; *) die "unknown component $c" ;; esac
     ! built "$c" || continue
     w=$st/$c s=$st/$c/stage log=$st/$c.log ldflags=
     rm -rf "$w" "$log"
@@ -241,6 +280,7 @@ done
 # only what OUTDIR has from this script (a partial build keeps what an earlier run made)
 {
     built openssl && printf 'OpenSSL %s (sha256 %s), Apache-2.0, static\n' "$OPENSSL_VERSION" "$OPENSSL_SHA256"
+    built xkbcommon && printf 'libxkbcommon %s (sha256 %s), MIT, static\n' "$XKBCOMMON_VERSION" "$XKBCOMMON_SHA256"
     built icu && printf 'ICU %s (sha256 %s), Unicode-3.0\n' "$ICU_VERSION" "$ICU_SHA256"
     built libxml2 && printf 'libxml2 %s (sha256 %s), MIT\n' "$LIBXML2_VERSION" "$LIBXML2_SHA256"
     built libxslt && printf 'libxslt %s (sha256 %s), MIT\n' "$LIBXSLT_VERSION" "$LIBXSLT_SHA256"
