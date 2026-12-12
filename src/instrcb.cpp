@@ -277,7 +277,7 @@ __asm__(".pushsection .text\n"
         "    movq %rax, -0x30(%rbp)\n"
         "    cmpq $0, 0x38(%rbp)\n"              /* regs: [entry rsp + 0x30] */
         "    jne 5f\n"
-        "    subq $0x4d0, %rsp\n"                /* sizeof (CONTEXT) */
+        "    subq $0x500, %rsp\n"                /* CONTEXT, MACHINE_FRAME (0x28) + 8 */
         "    andq $-16, %rsp\n"
         "    movq %rsp, %rcx\n"
         "    jmp 6f\n"
@@ -303,6 +303,17 @@ __asm__(".pushsection .text\n"
         "    movq %rax, 0x10(%rsp)\n"            /* P3Home */
         "    movq -0x18(%rbp), %rax\n"
         "    movq %rax, 0x18(%rsp)\n"            /* P4Home */
+        /* the MACHINE_FRAME behind the CONTEXT as Windows' KiUserApcDispatcher has it: Rip, Cs, EFlags, Rsp, Ss */
+        "    movq 0xf8(%rsp), %rax\n"
+        "    movq %rax, 0x4d0(%rsp)\n"
+        "    movzwl 0x38(%rsp), %eax\n"
+        "    movq %rax, 0x4d8(%rsp)\n"
+        "    movl 0x44(%rsp), %eax\n"
+        "    movq %rax, 0x4e0(%rsp)\n"
+        "    movq 0x98(%rsp), %rax\n"
+        "    movq %rax, 0x4e8(%rsp)\n"
+        "    movzwl 0x42(%rsp), %eax\n"
+        "    movq %rax, 0x4f0(%rsp)\n"
         "    jmp 4f\n"
         "3:  movq %rsp, %rdi\n"                  /* guest_ctx */
         "    leaq 0x4d0(%rsp), %rsi\n"           /* host_ctx */

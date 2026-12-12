@@ -596,3 +596,6 @@ src/spawn.cpp             ^wave_830\b
 src/ntdll_syscalls_ext.cpp ^wave_830\b
 src/advapi32_sec_audit_ext.cpp ^wave_830\b
 gen/gen_ntstatus_map.py   NONE
+# Wave 834 (game-log parity): KiUserExceptionDispatcher/KiUserApcDispatcher machine frames, the off-TEB exit trace
+tests/wave_834.c          ^wave_834\b
+src/instrcb.cpp           ^wave_834\b

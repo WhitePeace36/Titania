@@ -101,16 +101,21 @@ do_build() {
     # the host's vkd3d HLSL compiler (d3dcompiler_*.dll: d3dcompiler.cpp loads ../vkd3d/<x64|x86> when the game's
     # host has none, as Steam's runtime-less hosts often lack lib32-vkd3d); vkd3d is LGPL-2.1-or-later,
     # SPIRV-Tools Apache-2.0, both unmodified shared libraries
-    # (Arch-style /usr/lib, /usr/lib32 first, then Debian-style multiarch directories)
-    for a in x64:/usr/lib:/usr/lib/x86_64-linux-gnu x86:/usr/lib32:/usr/lib/i386-linux-gnu; do
-        vdir=$tmp/titania/vkd3d/${a%%:*} ldir=
-        for c in $(printf '%s' "${a#*:}" | tr : ' '); do
-            if [ -f "$c/libvkd3d-utils.so.1" ]; then ldir=$c; break; fi
-        done
-        [ -n "$ldir" ] || continue
-        mkdir -p "$vdir"
+    # (Fedora-style /usr/lib64, Arch-style /usr/lib and /usr/lib32, Debian-style multiarch directories; each library of
+    # the right ELF class, byte 4: 2 = 64-bit, 1 = 32-bit, as Fedora's /usr/lib is 32-bit and Arch's 64-bit). The
+    # libraries' own other dependencies (libstdc++, libm, libc) are in every Steam runtime.
+    for a in x64:2:/usr/lib64:/usr/lib:/usr/lib/x86_64-linux-gnu x86:1:/usr/lib32:/usr/lib/i386-linux-gnu:/usr/lib; do
+        r=${a#*:} vdir=$tmp/titania/vkd3d/${a%%:*}
+        cls=${r%%:*}
         for l in libvkd3d-utils.so.1 libvkd3d-shader.so.1 libvkd3d.so.1 libSPIRV-Tools-shared.so; do
-            if [ -f "$ldir/$l" ]; then command cp -fL -- "$ldir/$l" "$vdir/$l"; fi
+            for c in $(printf '%s' "${r#*:}" | tr : ' '); do
+                if [ -f "$c/$l" ] && [ "$(od -An -tu1 -j4 -N1 "$c/$l" | tr -d ' ')" = "$cls" ]; then
+                    mkdir -p "$vdir" && command cp -fL -- "$c/$l" "$vdir/$l"
+                    break
+                fi
+            done
+            [ -d "$vdir" ] || break   # no libvkd3d-utils.so.1 of this class: no copy for this architecture
+            [ -f "$vdir/$l" ] || echo "steam-tool: no ${a%%:*} $l on the host: the bundled vkd3d needs the game host's" >&2
         done
     done
     if [ -d "$tmp/titania/vkd3d" ]; then

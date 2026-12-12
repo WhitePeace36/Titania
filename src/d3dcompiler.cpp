@@ -246,11 +246,16 @@ void *open_dir(const std::string &d)
 {
     static const char *const deps[] = { "libSPIRV-Tools-shared.so", "libvkd3d-shader.so.1", "libvkd3d.so.1" };
     void *dep[3];
+    std::string why;   /* the first dependency's failure: in Steam's runtime container usually the real cause */
     for (int i = 0; i < 3; i++)
-        if (!(dep[i] = dlopen((d + deps[i]).c_str(), RTLD_NOW | RTLD_LOCAL)))
-            TT_TRACE("d3dcompiler: %s: %s (the library path's %s, if any, instead)\n", d.c_str(), dlerror(), deps[i]);
+        if (!(dep[i] = dlopen((d + deps[i]).c_str(), RTLD_NOW | RTLD_LOCAL)) && why.empty())
+            if (const char *e = dlerror()) why = e;
     void *lib = dlopen((d + "libvkd3d-utils.so.1").c_str(), RTLD_NOW | RTLD_LOCAL);
-    if (!lib) tt_log("d3dcompiler: %s: %s\n", d.c_str(), dlerror());
+    if (!lib) {
+        const char *e = dlerror();
+        tt_log("d3dcompiler: %slibvkd3d-utils.so.1 failed to load: %s%s%s\n", d.c_str(), e ? e : "?",
+               why.empty() ? "" : "; first dependency failure: ", why.c_str());
+    }
     for (void *h : dep)
         if (h) dlclose(h); /* utils keeps its own references */
     return lib;
@@ -260,14 +265,20 @@ void *open_lib()
     const char *dir = getenv("TITANIA_VKD3D_PATH");
     if (!dir || !dir[0]) {
         if (void *lib = dlopen("libvkd3d-utils.so.1", RTLD_NOW | RTLD_LOCAL)) return lib;
+        const char *e = dlerror();
+        std::string path_err(e ? e : "?");
         /* the packaged runtime's copy: <pkg>/titania/<arch>/titania -> <pkg>/titania/vkd3d/<x64|x86> (proton.cpp's layout) */
         char self[4096];
         ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
-        if (n <= 0) return nullptr;
+        if (n <= 0) { tt_log("d3dcompiler: library path: %s; no /proc/self/exe for a bundled copy\n", path_err.c_str()); return nullptr; }
         self[n] = 0;
         std::string d(self, (size_t)(strrchr(self, '/') - self));
         d += TT_64 ? "/../vkd3d/x64/" : "/../vkd3d/x86/";
-        return access(d.c_str(), F_OK) ? nullptr : open_dir(d);
+        if (access((d + "libvkd3d-utils.so.1").c_str(), F_OK)) {
+            tt_log("d3dcompiler: library path: %s; no bundled copy at %slibvkd3d-utils.so.1\n", path_err.c_str(), d.c_str());
+            return nullptr;
+        }
+        return open_dir(d);
     }
     if (!strcmp(dir, "0")) { tt_log("d3dcompiler: disabled by TITANIA_VKD3D_PATH=0\n"); return nullptr; }
     if (dir[0] != '/') { tt_log("d3dcompiler: TITANIA_VKD3D_PATH=%s is not an absolute path\n", dir); return nullptr; }

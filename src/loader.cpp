@@ -990,7 +990,7 @@ enum : uint32_t {
     NT_BODY_TLS_OFF     = 0x1C0,  /* x64 in-image TLS callback trampoline with .pdata/.xdata (44 bytes) */
     NT_BODY_SVC_OFF     = 0x200,  /* in-image Win32StartAddress placeholder for Titania host-ELF service threads */
     K32_BODY_BTIT_OFF   = 0x40,   /* x64 in-image kernel32!BaseThreadInitThunk frame trampoline with .pdata/.xdata (33 bytes) */
-    NT_UNWIND_RESERVE   = 32u,    /* x64 .rdata tail reserved for synthetic UNWIND_INFO records (28 bytes used) */
+    NT_UNWIND_RESERVE   = 52u,    /* x64 .rdata tail reserved for synthetic UNWIND_INFO records (52 bytes used) */
     NT_KUED_CALL_OFF    = 0x29,   /* x64 KiUserExceptionDispatcher E8 rel32 call offset */
     NT_KUED_LEN         = 0x30,   /* x64 KiUserExceptionDispatcher total bytes (fits in 0x40 slot) */
     NT_DATA_WOW64_OFF   = 0x10,   /* i386 ntdll!Wow64Transition pointer in .data page */
@@ -1816,16 +1816,22 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         if (dir) memcpy(dir + (funcs - at), funcs_arr, 4u * num_funcs);
         if (disk_sum) pe_sum_at(sum, funcs, funcs_arr, 4u * num_funcs);
 #ifdef __x86_64__
-        /* Synthetic x64 UNWIND_INFO records at L.unwind_rva (28 bytes <= NT_UNWIND_RESERVE):
+        /* Synthetic x64 UNWIND_INFO records at L.unwind_rva (52 bytes <= NT_UNWIND_RESERVE):
          *  +0  (4B): leaf (no stack alloc)
          *  +4  (8B): NT_BODY_TLS_OFF (PrologSize=19: UWOP_ALLOC_SMALL 0x20 @19, UWOP_PUSH_NONVOL RBX @1)
          *  +12 (8B): NT_BODY_ENTRY_OFF (PrologSize=4: UWOP_ALLOC_SMALL 0x48 @4 -> unwinds to RIP=0 at init_sp)
-         *  +20 (8B): K32_BODY_BTIT_OFF (PrologSize=4: UWOP_ALLOC_SMALL 0x28 @4 -> unwinds to NT_BODY_ENTRY_OFF) */
-        static const uint8_t unwind_tbl[28] = {
+         *  +20 (8B): K32_BODY_BTIT_OFF (PrologSize=4: UWOP_ALLOC_SMALL 0x28 @4 -> unwinds to NT_BODY_ENTRY_OFF)
+         *  +28 (12B): NT_BODY_KUED_OFF (Windows': UWOP_ALLOC_LARGE 0x590, UWOP_PUSH_MACHFRAME -> the faulting Rip/Rsp
+         *             from the kernel's MACHINE_FRAME, seh.cpp fault_frame)
+         *  +40 (12B): NT_BODY_KUAD_OFF (Windows': UWOP_ALLOC_LARGE 0x4d0, UWOP_PUSH_MACHFRAME -> the MACHINE_FRAME behind
+         *             the APC's CONTEXT, instrcb.cpp tt_instr_kiuser_call) */
+        static const uint8_t unwind_tbl[52] = {
             0x01, 0x00, 0x00, 0x00,
             0x01, 0x13, 0x02, 0x00, 0x13, 0x32, 0x01, 0x30,
             0x01, 0x04, 0x01, 0x00, 0x04, 0x82, 0x00, 0x00,
             0x01, 0x04, 0x01, 0x00, 0x04, 0x42, 0x00, 0x00,
+            0x01, 0x00, 0x03, 0x00, 0x00, 0x01, 0x590 / 8, 0x00, 0x00, 0x0A, 0x00, 0x00,
+            0x01, 0x00, 0x03, 0x00, 0x00, 0x01, 0x4d0 / 8, 0x00, 0x00, 0x0A, 0x00, 0x00,
         };
         static_assert(sizeof unwind_tbl <= NT_UNWIND_RESERVE, "unwind_tbl fits NT_UNWIND_RESERVE");
         if (L.unwind_rva) {
@@ -1839,8 +1845,8 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             pdata_add(L.nt_body_rva + NT_BODY_TPW_OFF,    L.nt_body_rva + NT_BODY_TPW_OFF + NT_BODY_JMP + 6u);
             pdata_add(L.nt_body_rva + NT_BODY_TPWAIT_OFF, L.nt_body_rva + NT_BODY_TPWAIT_OFF + NT_BODY_JMP + 6u);
             pdata_add(L.nt_body_rva + NT_BODY_RET_OFF,    L.nt_body_rva + NT_BODY_RET_OFF + 1u);
-            pdata_add(L.nt_body_rva + NT_BODY_KUED_OFF,    L.nt_body_rva + NT_BODY_KUED_OFF + NT_KUED_LEN);
-            pdata_add(L.nt_body_rva + NT_BODY_KUAD_OFF,    L.nt_body_rva + NT_BODY_KUAD_OFF + NT_BODY_JMP + 6u);
+            pdata_add(L.nt_body_rva + NT_BODY_KUED_OFF,    L.nt_body_rva + NT_BODY_KUED_OFF + NT_KUED_LEN, L.unwind_rva + 28u);
+            pdata_add(L.nt_body_rva + NT_BODY_KUAD_OFF,    L.nt_body_rva + NT_BODY_KUAD_OFF + NT_BODY_JMP + 6u, L.unwind_rva + 40u);
             pdata_add(L.nt_body_rva + NT_BODY_LDR_OFF,     L.nt_body_rva + NT_BODY_LDR_OFF + NT_BODY_JMP + 6u);
             pdata_add(L.nt_body_rva + NT_BODY_USERBP_OFF,  L.nt_body_rva + NT_BODY_USERBP_OFF + 2u);
             pdata_add(L.nt_body_rva + NT_BODY_DBGBP_OFF,   L.nt_body_rva + NT_BODY_DBGBP_OFF + 2u);
@@ -4700,6 +4706,7 @@ static bool in_exec_section(tt_module *m, const void *v, exec_ranges &x)
  * so frames of functions that already returned can show up), and with TITANIA_RELAY=1 the recent calls of this thread and
  * of every other one. Once per process: the outer function (NtTerminateProcess) reports, not the kernel32 one it calls.
  * A protector that ends the process silently leaves only this. */
+static const void *trace_exit_off_teb[4096 / sizeof(void *)];   /* tt_trace_exit's copy of an off-TEB stack (once) */
 void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned code)
 {
     static int done;
@@ -4710,14 +4717,30 @@ void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned
     /* the stack's bounds from the TEB: a thread without one (Titania's own) has no program frames (review 258 L5) */
     uintptr_t lo = 0, hi = 0;
     if (tt_thread_has_teb()) { lo = TEB_FIELD(uintptr_t, TEB_StackLimit); hi = TEB_FIELD(uintptr_t, TEB_StackBase); }
-    uintptr_t sp = (uintptr_t)__builtin_frame_address(0);
-    if (lo && hi > lo && sp >= lo && sp < hi) {
+    uintptr_t sp = (uintptr_t)__builtin_frame_address(0) & ~(uintptr_t)(sizeof(void *) - 1);
+    const void *const *w = (const void *const *)sp;
+    size_t nw = lo && hi > lo && sp >= lo && sp < hi ? (hi - sp) / sizeof(void *) : 0;
+    stack_t alt = {};
+    bool host_stack = tt_syscall_on_stack(sp) || (!sigaltstack(nullptr, &alt) && (alt.ss_flags & SS_ONSTACK));
+    if (lo && !nw && !host_stack) {
+        /* a stack of the program's own outside the TEB's bounds (BO4's trampoline on a heap stack): 4 KiB from sp,
+         * copied without a fault or using up a PAGE_GUARD, up to the first page that is not readable. Not the
+         * runtime's system call or signal stack (a direct "syscall"): no program frames there */
+        const void **off_teb = trace_exit_off_teb;
+        struct iovec l = { off_teb, sizeof trace_exit_off_teb }, r[2];
+        size_t first = 0x1000 - (sp & 0xFFF);
+        r[0] = { (void *)sp, first };
+        r[1] = { (void *)(sp + first), sizeof trace_exit_off_teb - first };
+        ssize_t got = process_vm_readv(getpid(), &l, 1, r, first < sizeof trace_exit_off_teb ? 2 : 1, 0);
+        if (got > 0) { w = off_teb; nw = (size_t)got / sizeof(void *); }
+    }
+    if (nw) {
         std::string line = "  stack (return addresses into program modules, innermost first):";
         int found = 0;
         static exec_ranges x;   /* once per process (done): not on the stack being scanned, no 800 bytes more of it */
         x.base = nullptr;
-        for (uintptr_t p = sp & ~(uintptr_t)(sizeof(void *) - 1); p + sizeof(void *) <= hi && found < 24; p += sizeof(void *)) {
-            const void *v = *(const void *const *)p;
+        for (size_t i = 0; i < nw && found < 24; i++) {
+            const void *v = w[i];
             bool pe = tt::with_module_by_addr(v, [&](tt_module *m) { return m && !m->builtin && in_exec_section(m, v, x); });
             if (!pe) continue;
             tt_code_name(v, c, sizeof c);

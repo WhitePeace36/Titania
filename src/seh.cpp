@@ -1598,25 +1598,6 @@ bool __attribute__((noinline)) tt_seh_guard(void (*fn)(void *), void *arg, tt_se
 }
 
 static void pe_frames(CONTEXT ctx, char *line, int *len, int cap);
-/* A crash handler that retries the faulting code raises the same exception forever (191 MB of log): per thread, an
- * exception identical to the one before (code and address) is logged EXC_SHOWN times, then only as a count at powers
- * of two and once more when a different one comes. */
-static __thread struct { DWORD code; void *addr; uint64_t repeats; } exc_last;
-static bool exc_log_this(const EXCEPTION_RECORD *rec)
-{
-    enum { EXC_SHOWN = 8 };
-    if (rec->ExceptionCode == exc_last.code && rec->ExceptionAddress == exc_last.addr) {
-        uint64_t n = ++exc_last.repeats;
-        if (n < EXC_SHOWN) return true;
-        if (!(n & (n - 1)))
-            tt_log("exception %#x at %p repeated %llu times (identical lines suppressed)\n", exc_last.code, exc_last.addr, (unsigned long long)n);
-        return false;
-    }
-    if (exc_last.repeats >= EXC_SHOWN)
-        tt_log("exception %#x at %p repeated %llu times in all\n", exc_last.code, exc_last.addr, (unsigned long long)exc_last.repeats);
-    exc_last.code = rec->ExceptionCode; exc_last.addr = rec->ExceptionAddress; exc_last.repeats = 0;
-    return true;
-}
 /* host_resume: the program frame above the host code that raises (host_raise_caller) */
 static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 = false, bool retriable = false, CONTEXT *host_resume = NULL)
 {
@@ -1634,7 +1615,8 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
         host_fault_ctx = NULL;
     }
     if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
-    if (tt_debug && exc_log_this(rec)) {
+    const bool shown = tt_debug && tt_exc_log_this(rec);   /* (a repeat's walk lines go with its first lines) */
+    if (shown) {
         tt::module_loc loc = tt::locate_module_by_addr(rec->ExceptionAddress);
         char where[224] = "";
         char by[128]; raise_caller(rec, orig, by, sizeof by);
@@ -1740,7 +1722,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
     for (size_t steps = walk_limit(); steps; steps--) {
         DISPATCHER_CONTEXT dc = { 0 };
         bool ok_ = unwind_step(UNW_FLAG_EHANDLER, &ctx, &next, &dc);
-        if (tt_debug > 1) tt_log("  p1 pc=%#llx ok=%d frame=%#llx handler=%p\n", (unsigned long long)ctx.Rip, ok_, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
+        if (tt_debug > 1 && shown) tt_log("  p1 pc=%#llx ok=%d frame=%#llx handler=%p\n", (unsigned long long)ctx.Rip, ok_, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
         if (!ok_) {
             if (seh_guard *g = guard_for(rec, orig, ctx.Rsp, level, region.count)) guard_catch(g, rec, orig, start);   /* a builtin's tt_seh_guard */
             if (level > 0) {
@@ -1801,7 +1783,7 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
                 /* the jump may leave nested dispatches below the named frame: their contexts are gone, as RtlRestoreContext
                  * drops them (bug: a later host stop went back down into one and walked frames already passed) */
                 while (level > 0 && on_this_stack((uintptr_t)dstack_ctx(level - 1)) && (uintptr_t)dstack_ctx(level - 1) < next.Rsp) level--;
-                if (tt_debug > 1) tt_log("  p1 collided: pc=%#llx frame=%#llx handler=%p\n", (unsigned long long)dc.ControlPc, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
+                if (tt_debug > 1 && shown) tt_log("  p1 collided: pc=%#llx frame=%#llx handler=%p\n", (unsigned long long)dc.ControlPc, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
                 if (!stack_ok(dc.EstablisherFrame)) { rec->ExceptionFlags |= EXCEPTION_STACK_INVALID; break; }
                 continue;
             }
@@ -1922,7 +1904,7 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
         DISPATCHER_CONTEXT dc = { 0 };
         CONTEXT next;
         bool ok_ = unwind_step(UNW_FLAG_UHANDLER, context, &next, &dc);
-        if (tt_debug > 1) tt_log("  p2 pc=%#llx ok=%d frame=%#llx target=%p level=%d\n", (unsigned long long)context->Rip, ok_, (unsigned long long)dc.EstablisherFrame, end_frame, level);
+        if (tt_debug > 1 && !tt_exc_suppressed(rec)) tt_log("  p2 pc=%#llx ok=%d frame=%#llx target=%p level=%d\n", (unsigned long long)context->Rip, ok_, (unsigned long long)dc.EstablisherFrame, end_frame, level);
         if (!ok_) {
             if (level > 0) { --level; *context = *dstack_ctx(level); collided = dstack_dc(level); continue; }
             tt_log("RtlUnwindEx: target frame %p not found on the stack\n", end_frame);
@@ -1979,7 +1961,7 @@ extern "C" WINAPI void tt_rtl_unwind_impl(void *end_frame, void *target_ip, EXCE
                     next.Rip = ret; next.Rsp += 8;
                 }
                 while (level > 0 && on_this_stack((uintptr_t)dstack_ctx(level - 1)) && (uintptr_t)dstack_ctx(level - 1) < next.Rsp) level--;   /* as phase 1 */
-                if (tt_debug > 1) tt_log("  p2 collided: pc=%#llx frame=%#llx handler=%p\n", (unsigned long long)dc.ControlPc, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
+                if (tt_debug > 1 && !tt_exc_suppressed(rec)) tt_log("  p2 collided: pc=%#llx frame=%#llx handler=%p\n", (unsigned long long)dc.ControlPc, (unsigned long long)dc.EstablisherFrame, (void *)dc.LanguageHandler);
                 if (!stack_ok(dc.EstablisherFrame) || (end_frame && dc.EstablisherFrame > (DWORD64)end_frame)) {
                     tt_log("RtlUnwindEx: collided frame %#llx is not below the target %p\n", (unsigned long long)dc.EstablisherFrame, end_frame);
                     tt_exit_process((int)STATUS_INVALID_UNWIND_TARGET);
@@ -2024,7 +2006,7 @@ static EXCEPTION_DISPOSITION c_specific_handler(EXCEPTION_RECORD *rec, void *fra
     DWORD count = 0;
     if (!t || !tt_peek_u32(&t->Count, &count)) return ExceptionContinueSearch;
     DWORD64 base = dc->ImageBase, pc = dc->ControlPc - base;
-    if (tt_debug > 1) {
+    if (tt_debug > 1 && !tt_exc_suppressed(rec)) {
         tt_log("__C_specific_handler pc=%#llx flags=%#x scopes=%u idx=%u\n", (unsigned long long)pc, rec->ExceptionFlags, count, dc->ScopeIndex);
         for (DWORD i = 0; i < count; i++) {
             DWORD beg = 0, end = 0, hnd = 0, jmp = 0;
@@ -2074,11 +2056,14 @@ static CDECL EXCEPTION_DISPOSITION crt___C_specific_handler(EXCEPTION_RECORD *re
 /* ------------------------------------------------------------------ hardware faults */
 
 /* Windows' layout at KiUserExceptionDispatcher (code that reads it from an instrumentation callback, instrcb.cpp): the
- * CONTEXT at rsp, a CONTEXT_EX after it, the EXCEPTION_RECORD at rsp + 0x4f0, with AVX the XSTATE behind it */
+ * CONTEXT at rsp, a CONTEXT_EX after it, the EXCEPTION_RECORD at rsp + 0x4f0, the kernel's MACHINE_FRAME at rsp + 0x590
+ * (the dispatcher's UNWIND_INFO, loader.cpp: ALLOC_LARGE 0x590 + PUSH_MACHFRAME), with AVX the XSTATE behind it */
 struct ctx_ex_part { LONG Offset; DWORD Length; };
-typedef struct { CONTEXT ctx; struct ctx_ex_part all, legacy, xstate; DWORD64 pad; EXCEPTION_RECORD rec; alignas(64) uint8_t xs[320]; } fault_frame;
+struct machine_frame { DWORD64 Rip, Cs, EFlags, Rsp, Ss; };
+typedef struct { CONTEXT ctx; struct ctx_ex_part all, legacy, xstate; DWORD64 pad; EXCEPTION_RECORD rec; DWORD64 pad2;
+                 struct machine_frame mf; DWORD64 pad3; alignas(64) uint8_t xs[320]; } fault_frame;
 static_assert(sizeof(CONTEXT) == 0x4d0 && offsetof(fault_frame, rec) == FAULT_FRAME_REC && FAULT_FRAME_REC == 0x4f0 &&
-              offsetof(fault_frame, xs) == 0x5c0, "KiUserExceptionDispatcher's stack");
+              offsetof(fault_frame, mf) == 0x590 && offsetof(fault_frame, xs) == 0x5c0, "KiUserExceptionDispatcher's stack");
 
 /* (a breakpoint from the signal handler is an int3: the debugger sees the instruction pointer after it) */
 extern "C" void tt_dispatch_signal(EXCEPTION_RECORD *rec, CONTEXT *ctx) { dispatch_exception(rec, ctx, rec->ExceptionCode == (DWORD)STATUS_BREAKPOINT && rec->NumberParameters == 1); }
@@ -2779,7 +2764,9 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     ff->all = { -(LONG)sizeof(CONTEXT), (DWORD)(sizeof(CONTEXT) + 24) };
     ff->legacy = { -(LONG)sizeof(CONTEXT), (DWORD)sizeof(CONTEXT) };
     ff->xstate = { 0, 25 };
-    ff->pad = 0;
+    ff->pad = ff->pad2 = ff->pad3 = 0;
+    /* the interrupted state as the kernel's iretq frame holds it: unwinders go through the dispatcher to the fault */
+    ff->mf = { ff->ctx.Rip, ff->ctx.SegCs, ff->ctx.EFlags, ff->ctx.Rsp, ff->ctx.SegSs };
     tt_xstate_fault(&ff->ctx, ff->xs, tt_uc_ymmh(uc, false));   /* with AVX: CONTEXT_XSTATE, the YMM upper halves */
     /* continue in KiUserExceptionDispatcher on the faulting thread's own stack, the CONTEXT at rsp. With an
      * instrumentation callback (instrcb.cpp) through it first, r10 = the dispatcher, as Windows' kernel goes there; not

@@ -295,6 +295,35 @@ static inline void tt_seh_log_delphi(const EXCEPTION_RECORD *rec)
         tt_log("  Delphi exception: %s\n", msg);
 }
 
+/* A crash handler that retries the faulting code raises the same exception forever (191 MB of log): per thread, an
+ * exception identical to the one before (code and address) is logged TT_EXC_SHOWN times, then only as a count at
+ * powers of two and once more when a different one comes. The dispatch and unwind walk lines of a suppressed repeat
+ * go too (tt_exc_suppressed; bug: 85 MB of "p1"/"p2" lines). */
+enum { TT_EXC_SHOWN = 8 };
+struct tt_exc_last_t { DWORD code; void *addr; uint64_t repeats; };
+inline thread_local tt_exc_last_t tt_exc_last;   /* (zero-initialised: no TLS init guard, signal-handler safe) */
+inline bool tt_exc_log_this(const EXCEPTION_RECORD *rec)
+{
+    tt_exc_last_t &l = tt_exc_last;
+    if (rec->ExceptionCode == l.code && rec->ExceptionAddress == l.addr) {
+        uint64_t n = ++l.repeats;
+        if (n < TT_EXC_SHOWN) return true;
+        if (!(n & (n - 1)))
+            tt_log("exception %#x at %p repeated %llu times (identical lines suppressed)\n", l.code, l.addr, (unsigned long long)n);
+        return false;
+    }
+    if (l.repeats >= TT_EXC_SHOWN)
+        tt_log("exception %#x at %p repeated %llu times in all\n", l.code, l.addr, (unsigned long long)l.repeats);
+    l.code = rec->ExceptionCode; l.addr = rec->ExceptionAddress; l.repeats = 0;
+    return true;
+}
+/* ahead = 1: asked before tt_exc_log_this counts this exception (a fault handler's own lines) */
+inline bool tt_exc_suppressed(const EXCEPTION_RECORD *rec, unsigned ahead = 0)
+{
+    const tt_exc_last_t &l = tt_exc_last;
+    return rec && l.repeats + ahead >= TT_EXC_SHOWN && rec->ExceptionCode == l.code && rec->ExceptionAddress == l.addr;
+}
+
 static inline void tt_seh_log_details(const EXCEPTION_RECORD *rec)
 {
     if (!rec) return;

@@ -520,7 +520,7 @@ static void __attribute__((noreturn)) dispatch_exception(EXCEPTION_RECORD *rec, 
     struct { int count, blocked; } region = { tt_nosuspend, tt_ns_blocked };
     tt_nosuspend = tt_ns_blocked = 0;
     if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
-    if (tt_debug) {
+    if (tt_debug && tt_exc_log_this(rec)) {
         tt::module_loc loc = tt::locate_module_by_addr(rec->ExceptionAddress);
         char where[224] = "";
         char by[128]; raise_caller(rec, ctx, by, sizeof by);
@@ -1342,7 +1342,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         rec->NumberParameters = 1;
         break;
     }
-    if (tt_debug > 1) {
+    if (tt_debug > 1 && !tt_exc_suppressed(rec, 1)) {
         tt_log("signal %d at %#lx addr %p err %#lx esp %#lx -> frame %p code %#x\n", sig, (unsigned long)pc, si->si_addr, (unsigned long)g[REG_ERR], (unsigned long)esp, (void *)ff, rec->ExceptionCode);
         /* the code and the stack may be unreadable (an execute fault, a broken esp): fault-safe reads, 0 for what is not */
         size_t c[2] = {}, w[16] = {};
