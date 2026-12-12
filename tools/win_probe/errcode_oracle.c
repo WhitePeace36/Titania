@@ -20525,12 +20525,15 @@ static void probe_pass9_tables(void)
 #include "oracle_pass12.h"
 #include "oracle_pass13.h"
 #include "oracle_pass14.h"
+#include "oracle_pass15.h"
 
 int main(int argc, char **argv)
 {
     int child_rc = p7_run_child_mode(argc, argv);
     if (child_rc >= 0) return child_rc;
     child_rc = p8_run_child_mode(argc, argv);
+    if (child_rc >= 0) return child_rc;
+    child_rc = p15_run_child_mode(argc, argv);
     if (child_rc >= 0) return child_rc;
 #ifndef _MSC_VER
     AddVectoredExceptionHandler(1, oracle_veh);
@@ -20597,6 +20600,7 @@ int main(int argc, char **argv)
     probe_pass12_all();
     probe_pass13_all();
     probe_pass14_all();
+    probe_pass15_all();
 
     DeleteFileW(g_tmp_file);
     return 0;
