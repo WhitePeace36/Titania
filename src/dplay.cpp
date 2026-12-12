@@ -1971,7 +1971,7 @@ static void dp4_collect_tcp_replies(int lsock, int64_t wait_ms, std::atomic<bool
             if (csock < 0 && errno == EINTR) continue;
             break;
         }
-        if (csock < 0) continue;
+        if (csock < 0) { if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) usleep(10000); continue; }   /* out of fds: the socket stays readable, no spin */
 
         uint8_t buf[8192];
         size_t got = 0;
@@ -2218,7 +2218,7 @@ static HRESULT WINAPI dp4_EnumSessions(DP4Obj *s, void *dpsd, DWORD timeout, voi
 static HRESULT WINAPI dp4_GetCaps(DP4Obj *s, DPCAPS_ *pcaps, DWORD flags)
 {
     if (flags & ~1u /* DPGETCAPS_GUARANTEED */) return DPERR_INVALIDFLAGS_;
-    {
+    if (s) {   /* (no session: the service provider's GetCaps, dpws_GetCaps) */
         std::lock_guard<std::mutex> l(s->mtx);
         if (!s->initialized) return DPERR_UNINITIALIZED_;
     }

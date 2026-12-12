@@ -372,7 +372,11 @@ BOOL file_dialog(OFN *o, bool save, bool wide)
     /* the starting folder and name: lpstrFile may hold a path */
     wstr initial = str_in(o->lpstrFile, wide), dir = str_in(o->lpstrInitialDir, wide);
     if (!initial.empty() && last_sep(initial) != wstr::npos) { if (dir.empty()) dir = dir_part(initial); initial = name_part(initial); }
-    if (dir.empty()) { WCHAR cwd[1024]; if (((DWORD (WINAPI *)(DWORD, WCHAR *))tt_builtin_lookup("kernel32", "GetCurrentDirectoryW"))(1024, cwd)) dir = cwd; }
+    if (dir.empty()) {   /* a longer directory returns the size it needs and leaves cwd untouched */
+        WCHAR cwd[1024] = {};
+        DWORD n = ((DWORD (WINAPI *)(DWORD, WCHAR *))tt_builtin_lookup("kernel32", "GetCurrentDirectoryW"))(1024, cwd);
+        if (n && n < 1024) dir = cwd;
+    }
     if (!dir.empty()) req.current_folder = unix_of(full_path(dir.c_str()));
     if (save) req.current_name = to_u(initial.c_str());
 
@@ -679,8 +683,8 @@ protected:
             if (!default_folder_.empty()) folder_ = default_folder_;
             else {
                 WCHAR cwd[1024] = {};
-                if (((DWORD (WINAPI *)(DWORD, WCHAR *))tt_builtin_lookup("kernel32", "GetCurrentDirectoryW"))(1024, cwd))
-                    folder_ = cwd;
+                DWORD n = ((DWORD (WINAPI *)(DWORD, WCHAR *))tt_builtin_lookup("kernel32", "GetCurrentDirectoryW"))(1024, cwd);
+                if (n && n < 1024) folder_ = cwd;
             }
         }
 

@@ -154,27 +154,21 @@ int tt_portal_choose(const tt_portal_request &req, std::vector<std::string> *pat
     if (!req.current_folder.empty()) d.bytes("current_folder", req.current_folder);
     dbus.iter_close_container(&it, &arr);
 
-    DBusMessage *reply = dbus.send_with_reply_and_block(c, m, 30000, &err);
+    /* sent without blocking: the reply comes in the loop below, which keeps the program's windows pumping even
+     * while xdg-desktop-portal stalls (a 30 s freeze of the UI thread before) */
+    uint32_t serial = 0;
+    bool sent = dbus.send(c, m, &serial);
     dbus.message_unref(m);
-    if (!reply) {
-        TT_TRACE("portal: %s failed: %s\n", method, err.message ? err.message : "?");
-        dbus.error_free(&err);
+    if (!sent) {
+        TT_TRACE("portal: %s not sent\n", method);
         dbus.connection_close(c); dbus.connection_unref(c);
         return TT_PORTAL_UNAVAILABLE;
     }
-    /* older portals pick their own object path: listen there too */
-    DBusMessageIter_ ri;
-    if (dbus.iter_init(reply, &ri) && dbus.iter_get_arg_type(&ri) == 'o') {
-        const char *real = nullptr;
-        dbus.iter_get_basic(&ri, &real);
-        if (real && path != real) {
-            path = real;
-            match = "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='" + path + "'";
-            dbus.bus_add_match(c, match.c_str(), &err);
-            if (dbus.error_is_set(&err)) dbus.error_free(&err);
-        }
-    }
-    dbus.message_unref(reply);
+    dbus.flush(c);
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const int64_t reply_deadline = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 + 30000;
+    bool replied = false;
 
     typedef BOOL (WINAPI *enable_t)(HWND, BOOL);
     enable_t enable = (enable_t)tt_builtin_lookup("user32", "EnableWindow");
@@ -184,7 +178,22 @@ int tt_portal_choose(const tt_portal_request &req, std::vector<std::string> *pat
     for (bool done = false; !done; ) {
         if (!dbus.read_write(c, 20) || !dbus.connection_get_is_connected(c)) break;
         while (DBusMessage *s = dbus.pop_message(c)) {
-            if (!done && dbus.is_signal(s, "org.freedesktop.portal.Request", "Response") && dbus.get_path(s) && path == dbus.get_path(s)) {
+            if (!replied && dbus.get_reply_serial(s) == serial) {
+                replied = true;
+                DBusMessageIter_ ri;
+                const char *arg = nullptr;
+                int at = dbus.iter_init(s, &ri) ? dbus.iter_get_arg_type(&ri) : 0;
+                if (at == 'o' || at == T_STRING) dbus.iter_get_basic(&ri, &arg);
+                if (dbus.get_type(s) != 2 /* DBUS_MESSAGE_TYPE_METHOD_RETURN */) {
+                    TT_TRACE("portal: %s failed: %s\n", method, arg ? arg : "?");
+                    done = true;
+                } else if (at == 'o' && arg && path != arg) {   /* older portals pick their own object path: listen there too */
+                    path = arg;
+                    match = "type='signal',interface='org.freedesktop.portal.Request',member='Response',path='" + path + "'";
+                    dbus.bus_add_match(c, match.c_str(), &err);
+                    if (dbus.error_is_set(&err)) dbus.error_free(&err);
+                }
+            } else if (!done && dbus.is_signal(s, "org.freedesktop.portal.Request", "Response") && dbus.get_path(s) && path == dbus.get_path(s)) {
                 done = true;
                 DBusMessageIter_ si;
                 unsigned code = 2;
@@ -226,6 +235,10 @@ int tt_portal_choose(const tt_portal_request &req, std::vector<std::string> *pat
                 }
             }
             dbus.message_unref(s);
+        }
+        if (!done && !replied) {
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            if ((int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 > reply_deadline) { TT_TRACE("portal: %s: no reply\n", method); break; }
         }
         if (!done) pump_messages();
     }

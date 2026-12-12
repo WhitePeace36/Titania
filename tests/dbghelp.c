@@ -1238,6 +1238,15 @@ static void test_cabinet_lzms_interop(pfn_CreateCompressor pCreateC, pfn_Compres
         memset(got, 0xCC, sizeof(got));
         CHECK(pDecompress(hd, lzms_wimlib_block, sizeof(lzms_wimlib_block), got, LZMS_FIXTURE_LEN, &u) &&
               u == LZMS_FIXTURE_LEN && !memcmp(got, want, LZMS_FIXTURE_LEN) && got[LZMS_FIXTURE_LEN] == 0xCC);
+        /* raw LZMS decodes in place: an unwritable output buffer fails cleanly */
+        void *noacc = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
+        CHECK(noacc != NULL);
+        if (noacc) {
+            SetLastError(0);
+            CHECK(!pDecompress(hd, lzms_wimlib_block, sizeof(lzms_wimlib_block), noacc, LZMS_FIXTURE_LEN, &u) &&
+                  GetLastError() == ERROR_NOACCESS);
+            VirtualFree(noacc, 0, MEM_RELEASE);
+        }
         CHECK(pCloseD(hd));
     }
 
@@ -1266,7 +1275,7 @@ static void test_cabinet_lzms_interop(pfn_CreateCompressor pCreateC, pfn_Compres
         u = 0;
         BOOL ok = pDecompress(hd, bomb, sizeof(bomb), got, sizeof(got), &u);
         DWORD gle = GetLastError();
-        CHECK(!ok && (gle == ERROR_BAD_COMPRESSION_BUFFER || gle == ERROR_NOT_ENOUGH_MEMORY));
+        CHECK(!ok && gle == ERROR_BAD_COMPRESSION_BUFFER);   /* 256 MiB is within the limit: the junk block is the error */
     }
 out:
     if (hc) CHECK(pCloseC(hc));

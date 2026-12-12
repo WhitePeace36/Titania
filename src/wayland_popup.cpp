@@ -848,7 +848,10 @@ void tt_wl_destroy(struct tt_wl_window *ww)
     tt_wl_unlock();
     if (grab_win) tt_user_on_grab_end(grab_win);
     flush();
-    /* listeners may still reference ww for in-flight events; leak the small struct */
+    /* listeners may still reference ww for in-flight events; leak the small struct (its buffers, lists and the
+     * dmabuf feedback's format vectors are freed above). shortcut: one struct per destroyed window, freeing it
+     * needs a deferred reap after a wl_display_roundtrip proves no event names it; upgrade if long sessions
+     * create windows by the hundred thousand */
 }
 
 void tt_wl_set_title(struct tt_wl_window *ww, const char *title)

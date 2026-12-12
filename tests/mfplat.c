@@ -1219,7 +1219,7 @@ static IUnknown *WINAPI ar_getstatenoaddref(IMFAsyncResult *t) { (void)t; return
 static IMFAsyncResultVtbl ar_vtbl = { ar_qi, ar_addref, ar_release, ar_getstate, ar_getstatus, ar_setstatus, ar_getobject, ar_getstatenoaddref };
 static void test_app_results(void)
 {
-    AppResult ar;
+    static AppResult ar;   /* static: a queue thread still releasing it must not touch a dead stack frame */
     memset(&ar, 0xcc, sizeof ar);   /* garbage wherever Titania's own result keeps its fields */
     ar.base.AsyncResult.lpVtbl = &ar_vtbl;
     memset(&ar.base.overlapped, 0, sizeof ar.base.overlapped);
@@ -1239,7 +1239,7 @@ static void test_app_results(void)
     CHECK(WaitForSingleObject(invoked, 3000) == WAIT_OBJECT_0 && invoked_status == MF_E_OPERATION_CANCELLED);
     CHECK(ar.base.hrStatusResult == MF_E_OPERATION_CANCELLED);
     CloseHandle(ev);
-    Sleep(50);   /* the queue drops its references after the callbacks */
+    for (int i = 0; i < 5000 && ar.ref != 1; i++) Sleep(1);   /* the queue drops its references after the callbacks */
     CHECK(ar.ref == 1);
 }
 

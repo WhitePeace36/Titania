@@ -667,6 +667,7 @@ WINAPI void service_main(DWORD argc, WCHAR **argv)
             int c;
             do { c = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC); } while (c < 0 && errno == EINTR);
             if (c >= 0) { serve(c); close(c); }
+            else if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) usleep(100000);   /* out of fds: the socket stays readable, no spin */
         }
         now = time(nullptr);
         reap(now);

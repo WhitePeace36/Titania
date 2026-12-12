@@ -855,6 +855,7 @@ static GpStatus parse_region_data(const BYTE *d, size_t n, RTree &out)
     if (n < 16) return InvalidParameter;
     memcpy(hdr, d, 16);
     if ((hdr[2] & 0xfffff000) != 0xdbc01000) return InvalidParameter;
+    if (hdr[0] < 8) return InvalidParameter;   /* the data's size must cover its header, or n - pos underflows */
     if ((uint64_t)hdr[0] + 8 < n) n = (size_t)hdr[0] + 8;   /* the data's own size, when smaller than the buffer */
     size_t pos = 16;
     auto get32 = [&](DWORD &v) { if (n - pos < 4) return false; memcpy(&v, d + pos, 4); pos += 4; return true; };

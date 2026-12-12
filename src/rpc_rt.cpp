@@ -381,6 +381,7 @@ bool serve_call(int fd, const ReqHdr &h, uint8_t *payload, uint32_t plen, Assoc 
         t_call = outer;
     }
     uint8_t *reply = st || msg.Buffer == payload ? nullptr : (uint8_t *)msg.Buffer;
+    if (st && msg.Buffer && msg.Buffer != payload) tt_heap_free(msg.Buffer);   /* a /Os stub that faulted after I_RpcGetBuffer */
     uint32_t rlen = (!st && reply) ? msg.BufferLength : 0;
     RepHdr r = { (uint32_t)sizeof(RepHdr) + rlen, st ? T_FAULT : T_REPLY, st, 0 };
     /* (test hook, tests/run_tests.sh rpcndr: the reply leaves this many ms late, a server's exit must still wait) */
@@ -477,6 +478,7 @@ DWORD WINAPI accept_thread(void *p)
         if (fd < 0) {
             if (errno == EINTR || errno == ECONNABORTED) continue;
             if (errno == EINVAL || errno == EBADF) return 0;   /* the endpoint was closed */
+            if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) usleep(100000);   /* no spin while out of fds */
             continue;
         }
         struct ucred cr; socklen_t cl = sizeof cr;

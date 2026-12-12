@@ -15,6 +15,7 @@
 #include "com_moniker.h"
 #include "wasapi_com.h"
 #include "oaidl.h"
+#include <atomic>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -4094,22 +4095,29 @@ public:
     /* AudioRecord capture state: held samples while paused + streaming thread while running. */
     std::vector<IMediaSample_ *> rec_held_;
     HANDLE rec_thread_ = nullptr;
-    HANDLE rec_stop_ev_ = nullptr;
 
+    /* shared by the filter and its worker (ref 2): a Pause detaches the worker, which may still be blocked in a
+     * paused renderer's Receive, so the last of the two to let go closes the stop event and frees the context */
     struct RecThreadCtx {
         std::shared_ptr<IMemAllocator_> alloc;
         std::shared_ptr<IMemInputPin_> input;
         HANDLE stop_ev;
+        std::atomic<int> ref{ 2 };
     };
+    RecThreadCtx *rec_ctx_ = nullptr;
+    static void rec_ctx_release(RecThreadCtx *ctx)
+    {
+        if (ctx->ref.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+        ds::w32.CloseHandle(ctx->stop_ev);
+        delete ctx;
+    }
     static void rec_thread_proc(void *arg)
     {
         auto *ctx = (RecThreadCtx *)arg;
-        typedef DWORD (WINAPI *wfso_t)(HANDLE, DWORD);
-        auto fn_wait = (wfso_t)tt_builtin_lookup("kernel32", "WaitForSingleObject");
         REFERENCE_TIME t = 0;
         constexpr REFERENCE_TIME kStep = 200000; /* 20ms */
         for (;;) {
-            if (fn_wait && ctx->stop_ev && fn_wait(ctx->stop_ev, 20) == 0) break;
+            if (ds::w32.WaitForSingleObject(ctx->stop_ev, 20) == 0) break;
             IMediaSample_ *s = nullptr;
             HRESULT ghr = ctx->alloc->GetBuffer(&s, nullptr, nullptr, 4 /* AM_GBF_NOWAIT */);
             if (ghr == (HRESULT)0x80040211 /* VFW_E_NOT_COMMITTED */) break;
@@ -4125,27 +4133,27 @@ public:
             s->Release();
             if (hr != S_OK) break;
         }
-        delete ctx;
+        rec_ctx_release(ctx);
     }
+    /* decommit (Stop, destroy): decommit the allocator and wait for the worker; Pause only signals and detaches it */
     void rec_stop_worker(bool decommit)
     {
         HANDLE th = nullptr;
-        HANDLE ev = nullptr;
+        RecThreadCtx *ctx = nullptr;
         std::shared_ptr<IMemAllocator_> a;
         {
             tt::ScopedLock l(lock_);
             th = rec_thread_; rec_thread_ = nullptr;
-            ev = rec_stop_ev_; rec_stop_ev_ = nullptr;
+            ctx = rec_ctx_; rec_ctx_ = nullptr;
             if (decommit && !outs_.empty()) a = outs_[0]->rec_alloc_ref_;
         }
-        if (ev && ds::w32.SetEvent) ds::w32.SetEvent(ev);
+        if (ctx) ds::w32.SetEvent(ctx->stop_ev);
         if (a) a->Decommit();
-        if (th) ds::thread_join(th);
-        if (ev) {
-            typedef BOOL (WINAPI *ch_t)(HANDLE);
-            auto fn_ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
-            if (fn_ch) fn_ch(ev);
+        if (th) {
+            if (decommit) ds::thread_join(th);
+            else ds::w32.CloseHandle(th);
         }
+        if (ctx) rec_ctx_release(ctx);
     }
     void rec_release_held()
     {
@@ -4270,37 +4278,28 @@ public:
                 }
             }
             if (!already && a && inp) {
-                typedef HANDLE (WINAPI *cev_t)(void *, BOOL, BOOL, const WCHAR *);
-                auto fn_cev = (cev_t)tt_builtin_lookup("kernel32", "CreateEventW");
-                HANDLE ev = fn_cev ? fn_cev(nullptr, TRUE, FALSE, nullptr) : nullptr;
-                auto *ctx = new (std::nothrow) RecThreadCtx{ std::move(a), std::move(inp), ev };
+                ds::w32_load();
+                HANDLE ev = ds::w32.CreateEventW(nullptr, TRUE, FALSE, nullptr);
+                auto *ctx = ev ? new (std::nothrow) RecThreadCtx{ std::move(a), std::move(inp), ev } : nullptr;
                 HANDLE th = ctx ? ds::thread_start(rec_thread_proc, ctx) : nullptr;
                 if (th) {
                     bool keep = false;
                     {
                         tt::ScopedLock l(lock_);
                         if (!rec_thread_ && state_ == State_Running) {
-                            rec_stop_ev_ = ev;
+                            rec_ctx_ = ctx;
                             rec_thread_ = th;
                             keep = true;
                         }
                     }
                     if (!keep) {
-                        if (ev && ds::w32.SetEvent) ds::w32.SetEvent(ev);
-                        ds::thread_join(th);
-                        if (ev) {
-                            typedef BOOL (WINAPI *ch_t)(HANDLE);
-                            auto fn_ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
-                            if (fn_ch) fn_ch(ev);
-                        }
+                        ds::w32.SetEvent(ev);
+                        ds::w32.CloseHandle(th);   /* detached like Pause: it may be blocked in a paused Receive */
+                        rec_ctx_release(ctx);
                     }
                 } else {
                     delete ctx;
-                    if (ev) {
-                        typedef BOOL (WINAPI *ch_t)(HANDLE);
-                        auto fn_ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
-                        if (fn_ch) fn_ch(ev);
-                    }
+                    if (ev) ds::w32.CloseHandle(ev);
                 }
             }
             return hr;

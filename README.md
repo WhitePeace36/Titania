@@ -54,6 +54,7 @@ explained in [docs/LANGUAGE.md](docs/LANGUAGE.md).
 | Direct system calls from game code and DRM (`syscall` with Windows numbers, x64 and WOW64 i386 `ntdll` stub prologues, WOW64 `fs:[0xC0]`; Linux 5.11+) | ✅ |
 | Instrumentation callback (`ProcessInstrumentationCallback`, x86-64): after system calls, exception and APC dispatch, thread start | ✅ |
 | Security: tokens, SIDs, ACLs/aclapi, `AccessCheck`; CNG, CryptoAPI, crypt32 (system CA store), DPAPI | ✅ |
+| Compression: `RtlCompressBuffer`/`RtlDecompressBuffer` (LZNT1, XPRESS, XPRESS_HUFF across 64 KiB blocks); cabinet.dll `Compress`/`Decompress` (MSZIP, XPRESS, XPRESS_HUFF, `[MS-XCA]` LZMS in raw and buffer mode, interop-checked against wimlib), FDI/FCI | ✅ |
 | shlwapi `Path*`/`Str*`/`SH*`, rpcrt4 UUIDs, NDR engine (stubless proxies/stubs) and RPC over ncalrpc/ncacn_np, window stations/desktops | ✅ |
 | **GDI**: DCs, DIBs, blits/ROPs, shapes, regions, paths, mapping modes, alpha, FreeType text; window DCs presented through `wl_shm` | ✅ |
 | Printing: "Microsoft Print to PDF" and CUPS printers (winspool, printer DCs, raw jobs), PrintDlg/PrintDlgEx/PageSetupDlg | ✅ |
@@ -316,11 +317,15 @@ Beyond the native suite, compatibility is tracked continuously against three aut
 [docs/ROADMAP.md](docs/ROADMAP.md) for the full compliance roadmap):
 
 - **Windows `10.0.26100` ground-truth oracle** (`tests/win_oracle/`, captured live on Windows Server 2025 /
-  Windows 11 24H2 via `.github/workflows/win-probe.yml`): **1,429** deterministic dual-arch (x64 & i386) probes
-  covering `ntdll` syscall prologues (19/19 match on both arches), `KUSER_SHARED_DATA`/`PEB`/`TEB` ABI, ordinals,
-  Win32/NT, COM/WinRT, UCRT, UI, Crypto, Net, Media, WMI, MSI and DirectX (DXVK + VKD3D-Proton). Current score
-  (`670c6fac`): **x64 contract `1,362/1,429` (95.3%; Titania `1,321/1,376` = 96.0%)**, **x86 contract `1,350/1,429`
-  (94.5%; Titania `1,309/1,376` = 95.1%)**.
+  Windows 11 24H2 via `.github/workflows/win-probe.yml`): **5,837** deterministic dual-arch (x64 & i386) probes
+  (Passes 1–14) covering `ntdll` syscall prologues, `KUSER_SHARED_DATA`/`PEB`/`TEB` ABI, ordinals, Win32/NT,
+  COM/WinRT, UCRT, UI, Crypto, Net, Media, WMI, MSI, compression and DirectX (DXVK + VKD3D-Proton). Current score
+  (`1b41eb61` + Wave 822): **x64 contract `5,733/5,837` (98.2%; exact `5,593` = 95.8%, Titania-side `5,692/5,784`
+  = 98.4%)**, **x86 contract `5,649/5,826` (97.0%; exact `5,513` = 94.6%, Titania-side `5,608/5,773` = 97.1%)**.
+- **Hardening blitz** (Waves 815, 818, 819, 821, 822): 15 independent XHigh audits in 3 rounds, every finding fixed
+  with sibling scans and regression tests (networking, Vulkan swapchain teardown, VM seqlock, i386 `DT_RELR` without
+  TEXTRELs, LFH slab pool, sync/APC, GDI/DirectWrite, HID/XUSB, RPC/HTTP/portal hangs); see
+  [docs/ROADMAP.md](docs/ROADMAP.md).
 - **Wine conformance suite** ([docs/CONFORMANCE.md](docs/CONFORMANCE.md), strict Windows mode with `todo_wine` off,
   headless + `--unshare-net`): full 878-unit x64 rerun (`post797`) reached **`437` OK**, `309` partial fail, `17`
   crash (10 Titania-side; 5 more eliminated in Wave 807), `11` timeout (9 Titania-side), `77` noload (legacy DX SDK
@@ -365,7 +370,7 @@ src/kuser.cpp     KUSER_SHARED_DATA at 0x7FFE0000
 src/hbroker.cpp   cross-process DuplicateHandle (SCM_RIGHTS broker)
 src/misc.cpp      shell32, ole32 (COM class registry), winmm, D3DKMT, ...
 include/          titania.h (core types, tt:: helpers), user.h, com.h (COM base classes)
-tests/            Windows test programs (mingw), win_oracle/ (1,429 Win11 24H2 probes), conformance/, run_tests.sh
+tests/            Windows test programs (mingw), win_oracle/ (5,837 Win11 24H2 probes), conformance/, run_tests.sh
 docs/             ROADMAP.md, arch/ (architecture per subsystem), CONFORMANCE.md, BENCHMARKS.md, compatibility notes
 ```
 

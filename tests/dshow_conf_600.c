@@ -11,6 +11,7 @@
  *   - AviDest pin enumeration order (AVI Out before Input 01) and allocator requirements
  *   - SystemDeviceEnum VFW video compressor enumeration (CLSID_VideoCompressorCategory)
  *   - DMOWrapperFilter aggregated DMO creation via CoRegisterClassObject
+ *   - AudioRecord -> Null Renderer Run/Pause/Stop without a Pause deadlock
  */
 #define COBJMACROS
 #define INITGUID
@@ -838,6 +839,76 @@ static void test_dmowrapper(void)
     CoRevokeClassObject(cookie);
 }
 
+/* ================================================================== AudioRecord -> Null Renderer Run/Pause/Stop
+ * The graph pauses the renderer first; its Receive then blocks the capture worker until Run or Stop, so the
+ * AudioRecord's own Pause must not wait for that worker (a deadlock before). A watchdog fails a hang. */
+static DWORD WINAPI audiorecord_watchdog(void *arg)
+{
+    if (WaitForSingleObject((HANDLE)arg, 10000) == WAIT_TIMEOUT) {
+        printf("FAIL: AudioRecord -> NullRenderer Run/Pause/Stop hung\n");
+        fflush(stdout);
+        ExitProcess(1);
+    }
+    return 0;
+}
+static IPin *first_pin(IBaseFilter *f, PIN_DIRECTION want)
+{
+    IEnumPins *e = NULL;
+    IPin *p = NULL, *found = NULL;
+    if (IBaseFilter_EnumPins(f, &e) != S_OK) return NULL;
+    while (!found && IEnumPins_Next(e, 1, &p, NULL) == S_OK) {
+        PIN_DIRECTION d;
+        if (IPin_QueryDirection(p, &d) == S_OK && d == want) found = p;
+        else IPin_Release(p);
+    }
+    IEnumPins_Release(e);
+    return found;
+}
+static void test_audiorecord_pause(void)
+{
+    IFilterGraph2 *g = NULL;
+    IMediaControl *mc = NULL;
+    IBaseFilter *ar = NULL, *nr = NULL;
+    IPin *out = NULL, *in = NULL;
+    if (CoCreateInstance(&CLSID_FilterGraph, NULL, CLSCTX_INPROC_SERVER, &IID_IFilterGraph2, (void **)&g) != S_OK) return;
+    HRESULT hr = CoCreateInstance(&T_CLSID_AudioRecord, NULL, CLSCTX_INPROC_SERVER, &IID_IBaseFilter, (void **)&ar);
+    CHECK(hr == S_OK && ar, "AudioRecord create hr=%#lx", (unsigned long)hr);
+    hr = CoCreateInstance(&T_CLSID_NullRenderer, NULL, CLSCTX_INPROC_SERVER, &IID_IBaseFilter, (void **)&nr);
+    CHECK(hr == S_OK && nr, "NullRenderer create hr=%#lx", (unsigned long)hr);
+    if (ar && nr) {
+        CHECK(IFilterGraph2_AddFilter(g, ar, L"rec") == S_OK, "AddFilter rec");
+        CHECK(IFilterGraph2_AddFilter(g, nr, L"null") == S_OK, "AddFilter null");
+        out = first_pin(ar, PINDIR_OUTPUT);
+        in = first_pin(nr, PINDIR_INPUT);
+        CHECK(out && in, "AudioRecord/NullRenderer pins");
+        hr = out && in ? IFilterGraph2_ConnectDirect(g, out, in, NULL) : E_FAIL;
+        CHECK(hr == S_OK, "ConnectDirect hr=%#lx", (unsigned long)hr);
+        if (hr == S_OK && IFilterGraph2_QueryInterface(g, &IID_IMediaControl, (void **)&mc) == S_OK) {
+            HANDLE done = CreateEventW(NULL, TRUE, FALSE, NULL);
+            HANDLE wd = CreateThread(NULL, 0, audiorecord_watchdog, done, 0, NULL);
+            for (int i = 0; i < 3; i++) {
+                CHECK(SUCCEEDED(IMediaControl_Run(mc)), "Run %d", i);
+                Sleep(100);   /* the worker fills the renderer, which then holds it in Receive once paused */
+                DWORD t0 = GetTickCount();
+                CHECK(SUCCEEDED(IMediaControl_Pause(mc)), "Pause %d", i);
+                CHECK(GetTickCount() - t0 < 2000, "Pause %d returned promptly (%lu ms)", i, GetTickCount() - t0);
+                Sleep(50);
+            }
+            CHECK(SUCCEEDED(IMediaControl_Stop(mc)), "Stop");
+            SetEvent(done);
+            WaitForSingleObject(wd, INFINITE);
+            CloseHandle(wd);
+            CloseHandle(done);
+            IMediaControl_Release(mc);
+        }
+    }
+    if (in) IPin_Release(in);
+    if (out) IPin_Release(out);
+    if (nr) IBaseFilter_Release(nr);
+    if (ar) IBaseFilter_Release(ar);
+    IFilterGraph2_Release(g);
+}
+
 int main(void)
 {
     HRESULT hr = CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
@@ -852,6 +923,7 @@ int main(void)
     test_avimux();
     test_vfw_compressor_enum();
     test_dmowrapper();
+    test_audiorecord_pause();
 
     CoUninitialize();
     printf("dshow_conf_600: %d passed, %d failed\n", g_pass, g_fail);

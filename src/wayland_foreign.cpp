@@ -88,7 +88,10 @@ void tt_wl::dmabuf_fb_end(struct dmabuf_fb *f)
     f->obj = NULL;
     if (f->table) munmap(f->table, f->table_size);
     f->table = NULL; f->table_size = 0;
-    f->tranche.clear(); f->pending.clear(); f->current.clear(); f->done = false;
+    /* swap, not clear: the struct itself stays (a tt_wl_dmabuf_window_formats waiter may still hold it across its
+     * unlocked wait, and the retired window keeps it like its other small state), its lists' memory does not */
+    std::vector<tt_dmabuf_fmt>().swap(f->tranche); std::vector<tt_dmabuf_fmt>().swap(f->pending);
+    std::vector<tt_dmabuf_fmt>().swap(f->current); f->done = false;
     dfb_wake_locked();
 }
 uint64_t tt_wl_dmabuf_window_formats(tt_window *w, std::vector<tt_dmabuf_fmt> *out, bool wait)

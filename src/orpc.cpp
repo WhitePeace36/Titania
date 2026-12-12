@@ -642,7 +642,7 @@ DWORD WINAPI listener_thread(void *)
         }
         if (!(pf[0].revents & POLLIN)) continue;
         int fd = accept4(listen_fd, nullptr, nullptr, SOCK_CLOEXEC);
-        if (fd < 0) continue;
+        if (fd < 0) { if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) usleep(100000); continue; }   /* out of fds: the socket stays readable, no spin */
         struct ucred cr; socklen_t cl = sizeof cr;
         if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) || cr.uid != getuid()) { close(fd); continue; }   /* the same user only */
         ConnArg *a = new (std::nothrow) ConnArg{ fd, (DWORD)cr.pid };

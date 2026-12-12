@@ -1119,6 +1119,13 @@ bool g_io_running = false;
 bool g_io_stopping = false;
 bool g_io_stop = false;
 bool g_wake_pending = false;
+int64_t g_accept_resume_ms = 0;   /* out of fds: listeners leave the poll set until then (they stay readable) */
+int64_t mono_ms()
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 std::vector<int> g_fds_to_close;
 
 enum class FlushRes { Pending, Drained, DestroyedOk, DestroyedErr };
@@ -2259,6 +2266,7 @@ void accept_on_listener_locked(HttpListener *l)
         int cfd = accept4(l->fd, (sockaddr *)&peer, &plen, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (cfd < 0) {
             if (errno == EINTR) continue;
+            if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) g_accept_resume_ms = mono_ms() + 100;
             break;
         }
         if (g_conns.size() >= MAX_CONNECTIONS) {
@@ -2339,7 +2347,14 @@ void *io_thread_main(void *)
         pfd_kind.push_back(0);
         pfd_id.push_back(0);
 
+        int poll_ms = -1;
+        if (g_accept_resume_ms) {
+            int64_t left = g_accept_resume_ms - mono_ms();
+            if (left > 0) poll_ms = (int)left;
+            else g_accept_resume_ms = 0;
+        }
         for (HttpListener *l : g_listeners) {
+            if (poll_ms >= 0) break;
             pfds.push_back({ l->fd, POLLIN, 0 });
             pfd_kind.push_back(1);
             pfd_id.push_back(l->id);
@@ -2367,7 +2382,7 @@ void *io_thread_main(void *)
         }
         pthread_mutex_unlock(&g_mu);
 
-        int pr = poll(pfds.data(), (nfds_t)pfds.size(), -1);
+        int pr = poll(pfds.data(), (nfds_t)pfds.size(), poll_ms);
         if (pr < 0) {
             if (errno == EINTR) continue;
             /* Abnormal poll() exit: drain g_fds_to_close and wake waiters so nobody deadlocks (H4) */
