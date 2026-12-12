@@ -32,7 +32,9 @@ static const WCHAR *mime(const WCHAR *url, const void *data, DWORD size, const W
     if (SUCCEEDED(hr)) {
         if (out && out != (WCHAR *)0xdeadbeef) { lstrcpynW(last, out, 128); CoTaskMemFree(out); }
         else wcscpy(last, L"<bad out>");
-    } else if (out != NULL) wcscpy(last, L"<out not cleared>");
+    } else if (url && !data && !proposed ? out != (WCHAR *)0xdeadbeef : out != NULL)
+        /* Windows leaves *out alone when only the URL's extension was looked up (Wine misc.c, mime_tests) */
+        wcscpy(last, L"<out not cleared>");
     return last;
 }
 #define SNIFF(data, size) mime(NULL, data, size, NULL, 0, NULL)
@@ -72,7 +74,7 @@ static void test_args(void)
     CoTaskMemFree(out);
     /* the bind context is not used */
     out = NULL;
-    CHECK(FindMimeFromData((LPBC)0x1234, NULL, (void *)"%PDF", 4, NULL, 0, &out, 0) == S_OK && out && !wcscmp(out, L"application/pdf"));
+    CHECK(FindMimeFromData((LPBC)0x1234, NULL, (void *)"%PDF-", 5, NULL, 0, &out, 0) == S_OK && out && !wcscmp(out, L"application/pdf"));
     CoTaskMemFree(out);
 }
 
@@ -83,7 +85,7 @@ static void test_signatures(void)
         { "\xFF\xD8\xFF\xE0", 4, L"image/pjpeg" },
         { "\x89PNG\r\n\x1A\n\0\0", 10, L"image/x-png" },
         { "II\x2A\0xxxx", 8, L"image/tiff" }, { "MM\0\x2Axxxx", 8, L"image/tiff" },
-        { "BM\x36\0\0\0\0\0\0\0\x36", 11, L"image/bmp" },
+        { "BM\x36\0\0\0\0\0\0\0\x36\0\0\0", 14, L"image/bmp" },   /* 14 bytes: 13 are not enough (Wine misc.c data32) */
         { "\xD7\xCD\xC6\x9A\0\0", 6, L"image/x-wmf" }, { "\x01\0\x09\0\0\x03\0\0", 8, L"image/x-wmf" },
         { "RIFF\0\0\0\0WAVEfmt ", 16, L"audio/wav" }, { "RIFF\0\0\0\0AVI LIST", 16, L"video/avi" },
         { "FORM\0\0\0\0AIFFCOMM", 16, L"audio/x-aiff" }, { ".snd\0\0\0\x18", 8, L"audio/basic" }, { "MThd\0\0\0\x06", 8, L"audio/mid" },
@@ -94,12 +96,12 @@ static void test_signatures(void)
         { "MZ\x90\0\x03\0", 6, L"application/x-msdownload" }, { "{\\rtf1\\ansi", 11, L"text/richtext" },
         { "<html><body>hi</body></html>", 28, L"text/html" }, { "<HTML>", 6, L"text/html" }, { "<!DOCTYPE html>\n<p>", 19, L"text/html" },
         { "plain words then <body>", 23, L"text/html" },   /* HTML anywhere in the scanned bytes */
-        { "<a href=\"x\">", 12, L"text/html" }, { "<a hrefx", 8, L"text/plain" }, { "<html", 5, L"text/html" },   /* a tag at the very end */
+        { "<a href=\"x\">", 12, L"text/html" }, { "<a hrefx", 8, L"text/plain" }, { "<html", 5, L"text/plain" },   /* a tag ending at the very end is not seen (Wine misc.c data87) */
         { "<preview>", 9, L"text/plain" },   /* "<pre" must end there */
         { "<?xml version=\"1.0\"?><r/>", 25, L"text/xml" },
         { "Hello, world!\r\n\tTabbed\f", 23, L"text/plain" },
         { "text\0with a NUL", 15, L"application/octet-stream" }, { "\x01\x02\x03", 3, L"application/octet-stream" },
-        { "x", 1, L"text/plain" }, { "\0", 1, L"application/octet-stream" },
+        { "x", 1, L"text/plain" }, { "\0", 1, L"text/plain" },   /* the last byte is not checked (Wine misc.c data56) */
         /* cut-off signatures are not matched */
         { "GIF89", 5, L"text/plain" }, { "RIFF\0\0\0\0WAV", 11, L"application/octet-stream" }, { "BM\0\0\0\0\0\0\0", 9, L"application/octet-stream" },
         { "BM\x36\0\0\0\x01\0\0\0", 10, L"application/octet-stream" },   /* BM with non-zero reserved words */
@@ -147,8 +149,8 @@ static void test_end_of_buffer(void)
     static const struct { const char *data; DWORD size; const WCHAR *mime; } t[] = {
         { "B", 1, L"text/plain" }, { "BM", 2, L"text/plain" }, { "RIFF", 4, L"text/plain" }, { "FORM", 4, L"text/plain" },
         { "\x01\0\0\0", 4, L"application/octet-stream" }, { "<", 1, L"text/plain" }, { "<htm", 4, L"text/plain" },
-        { "<html", 5, L"text/html" }, { "<?xm", 4, L"text/plain" }, { "\xFF\xD8", 2, L"text/plain" },
-        { "{\\rt", 4, L"text/plain" }, { "GIF89a", 6, L"image/gif" }, { "\x89PNG\r\n\x1A", 7, L"application/octet-stream" },
+        { "<html", 5, L"text/plain" }, { "<?xm", 4, L"text/plain" }, { "\xFF\xD8", 2, L"text/plain" },
+        { "{\\rt", 4, L"text/plain" }, { "GIF89a", 6, L"image/gif" }, { "\x89PNG\r\n\x1A", 7, L"text/plain" },   /* last byte unchecked, high bytes are text (Wine misc.c data6, data56) */
     };
     for (unsigned i = 0; i < sizeof t / sizeof *t; i++) {
         memcpy(end - t[i].size, t[i].data, t[i].size);
@@ -771,7 +773,7 @@ static void test_format_enum_and_bindinfo(void)
     memset(&bi_src, 0, sizeof bi_src);
     memset(&bi_dst, 0, sizeof bi_dst);
     memset(&bi_bad, 0, sizeof bi_bad);
-    bi_bad.cbSize = 2;
+    bi_bad.cbSize = 0;   /* a source cbSize of 1 is accepted on Windows (Wine misc.c test_CopyBindInfo) */
     bi_dst.cbSize = sizeof bi_dst;
     CHECK(CopyBindInfo(&bi_bad, &bi_dst) == E_INVALIDARG);
     bi_src.cbSize = sizeof bi_src;
@@ -935,6 +937,18 @@ static void test_misc_urlmon(void)
     CHECK(ObtainUserAgentString(0, ua, &sz) == E_OUTOFMEMORY && sz > 10);
     sz = sizeof ua;
     CHECK(ObtainUserAgentString(0, ua, &sz) == S_OK && strstr(ua, "Mozilla") != NULL && sz == strlen(ua) + 1);
+    /* the version picks the string: IE7-compatible by default, IE11's "like Gecko" from 11 (Wine misc.c test_user_agent) */
+    CHECK(strstr(ua, "MSIE 7.0") && strstr(ua, "Trident/7.0"));
+    sz = sizeof ua;
+    CHECK(ObtainUserAgentString(11, ua, &sz) == S_OK && strstr(ua, "like Gecko") && !strstr(ua, "MSIE"));
+    sz = sizeof ua;
+    CHECK(ObtainUserAgentString(9, ua, &sz) == S_OK && !strncmp(ua, "Mozilla/5.0 (compatible; MSIE 9.0;", 34));
+    /* CoInternetQueryInfo with a buffer too small for its DWORD: E_FAIL */
+    {
+        DWORD qv = 0, cb = 0;
+        CHECK(CoInternetQueryInfo(L"http://www.example.com/", QUERY_USES_NETWORK, 0, &qv, 3, &cb, 0) == E_FAIL);
+        CHECK(CoInternetQueryInfo(L"http://www.example.com/", QUERY_USES_NETWORK, 0, &qv, sizeof qv, &cb, 0) == S_OK && cb == sizeof qv);
+    }
 
     const char *custom_ua = "TitaniaTestAgent/1.0";
     CHECK(UrlMkSetSessionOption(URLMON_OPTION_USERAGENT, (void *)custom_ua, (DWORD)strlen(custom_ua), 0) == S_OK);
@@ -942,7 +956,8 @@ static void test_misc_urlmon(void)
     CHECK(ObtainUserAgentString(0, ua, &sz) == S_OK && !strcmp(ua, custom_ua));
     DWORD out_len = 0;
     memset(ua, 0, sizeof ua);
-    CHECK(UrlMkGetSessionOption(URLMON_OPTION_USERAGENT, ua, sizeof ua, &out_len, 0) == S_OK && !strcmp(ua, custom_ua));
+    /* E_OUTOFMEMORY even when the agent fits and is copied (Wine misc.c test_user_agent) */
+    CHECK(UrlMkGetSessionOption(URLMON_OPTION_USERAGENT, ua, sizeof ua, &out_len, 0) == E_OUTOFMEMORY && !strcmp(ua, custom_ua));
     CHECK(UrlMkSetSessionOption(URLMON_OPTION_USERAGENT_REFRESH, NULL, 0, 0) == S_OK);
     sz = sizeof ua;
     CHECK(ObtainUserAgentString(0, ua, &sz) == S_OK && strstr(ua, "Mozilla") != NULL);

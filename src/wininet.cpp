@@ -43,6 +43,7 @@
 #define ERROR_INTERNET_UNRECOGNIZED_SCHEME ERR(6)
 #define ERROR_INTERNET_NAME_NOT_RESOLVED ERR(7)
 #define ERROR_INTERNET_INVALID_OPTION  ERR(9)
+#define ERROR_INTERNET_BAD_OPTION_LENGTH ERR(10)
 #define ERROR_INTERNET_INCORRECT_HANDLE_TYPE ERR(18)
 #define ERROR_INTERNET_INCORRECT_HANDLE_STATE ERR(19)
 #define ERROR_INTERNET_CANNOT_CONNECT  ERR(29)
@@ -240,7 +241,8 @@ struct inet {
     inet *parent = nullptr;
     bool async = false, closed = false, closing_worker = false;
     status_cb cb = nullptr; DWORD_PTR ctx = 0; DWORD flags = 0;
-    long connect_ms = 60000, recv_ms = 0; DWORD sec_flags = 0; bool decoding = false;
+    long connect_ms = 60000, recv_ms = 0, send_ms = 0, data_send_ms = 0, data_recv_ms = 0;   /* INTERNET_OPTION_*_TIMEOUT */
+    DWORD sec_flags = 0, error_mask = 0; bool decoding = false;
     std::string agent, proxy, bypass; DWORD access = 0;            /* session */
     DWORD per_conn_flags = 1 /* PROXY_TYPE_DIRECT */;
     DWORD autodiscovery_flags = 0, autoconfig_reload_mins = 0;
@@ -391,14 +393,30 @@ bool safe_u8(const WCHAR *w, std::string &out, size_t max_len = 8192)
 std::string ua8(const std::string &s) { tt::UA a(s.c_str()); return a.c_str(); }
 /* header blocks go on the wire as the caller's bytes (Windows sends A headers unconverted) */
 std::string araw(const char *s, int n = -1) { return s ? (n < 0 ? std::string(s) : std::string(s, (size_t)n)) : std::string(); }
+/* process-wide INTERNET_OPTION_*_TIMEOUT and connection limits (InternetSetOption with a NULL handle); a new session
+ * starts from these timeouts, a child handle from its parent's */
+static pthread_mutex_t g_opt_mu = PTHREAD_MUTEX_INITIALIZER;
+static long g_tmo[5] = { 60000, 0, 0, 0, 0 };   /* connect, send, receive, data send, data receive */
+static DWORD g_max_conns[2] = { 2, 4 };          /* MAX_CONNS_PER_SERVER, MAX_CONNS_PER_1_0_SERVER */
+static int tmo_index(DWORD opt) { return opt == 2 ? 0 : opt >= 5 && opt <= 8 ? (int)opt - 4 : -1; }
+static long *tmo_slot(inet *h, int i)
+{
+    long *f[5] = { &h->connect_ms, &h->send_ms, &h->recv_ms, &h->data_send_ms, &h->data_recv_ms };
+    return f[i];
+}
 inet *create_internal(int kind, inet *parent, DWORD_PTR ctx)
 {
     inet *h = new inet;   /* refs = 1 */
     h->kind = kind; h->parent = ref(parent); h->ctx = ctx;
     if (kind == K_REQUEST) h->req = new tt_http_req;
     if (parent) {
-        h->async = parent->async; h->cb = parent->cb; h->connect_ms = parent->connect_ms; h->recv_ms = parent->recv_ms;
+        h->async = parent->async; h->cb = parent->cb;
+        for (int i = 0; i < 5; i++) *tmo_slot(h, i) = *tmo_slot(parent, i);
         h->sec_flags = parent->sec_flags; h->decoding = parent->decoding;
+    } else {
+        pthread_mutex_lock(&g_opt_mu);
+        for (int i = 0; i < 5; i++) *tmo_slot(h, i) = g_tmo[i];
+        pthread_mutex_unlock(&g_opt_mu);
     }
     return h;
 }
@@ -1598,6 +1616,35 @@ template <class C> static BOOL set_per_conn_option(inet *s, void *buf, DWORD len
     return TRUE;
 }
 
+/* INTERNET_OPTION_PROXY: INTERNET_PROXY_INFO with its strings right after it in the caller's buffer */
+template <class C> static BOOL query_proxy_info(inet *s, void *buf, DWORD *len)
+{
+    struct ProxyInfo { DWORD access; const C *proxy, *bypass; };
+    std::string px, bp;
+    if (s) { pthread_mutex_lock(&s->mu); px = s->proxy; bp = s->bypass; pthread_mutex_unlock(&s->mu); }
+    else {
+        pthread_mutex_lock(&g_per_conn.mu);
+        if (g_per_conn.flags & 2 /* PROXY_TYPE_PROXY */) { px = g_per_conn.proxy; bp = g_per_conn.bypass; }
+        pthread_mutex_unlock(&g_per_conn.mu);
+    }
+    std::vector<C> pw, bw;
+    auto conv = [](const std::string &u, std::vector<C> &out) {
+        if (u.empty()) return;
+        if constexpr (sizeof(C) == 1) { std::string a = ua8(u); out.assign(a.begin(), a.end()); }
+        else out = utf8_to_w(u);
+        out.push_back(0);
+    };
+    conv(px, pw); conv(bp, bw);
+    DWORD need = (DWORD)(sizeof(ProxyInfo) + (pw.size() + bw.size()) * sizeof(C));
+    if (!buf || *len < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    C *str = (C *)((char *)buf + sizeof(ProxyInfo));
+    ProxyInfo pi = { pw.empty() ? 1u /* INTERNET_OPEN_TYPE_DIRECT */ : 3u /* INTERNET_OPEN_TYPE_PROXY */, nullptr, nullptr };
+    if (!pw.empty()) { memcpy(str, pw.data(), pw.size() * sizeof(C)); pi.proxy = str; str += pw.size(); }
+    if (!bw.empty()) { memcpy(str, bw.data(), bw.size() * sizeof(C)); pi.bypass = str; }
+    memcpy(buf, &pi, sizeof pi);
+    *len = need;
+    return TRUE;
+}
 template <class C> static BOOL query_option(void *hh, DWORD opt, void *buf, DWORD *len)
 {
     if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1619,10 +1666,24 @@ template <class C> static BOOL query_option(void *hh, DWORD opt, void *buf, DWOR
         if (!buf || *len < 8) { *len = 8; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         ((DWORD *)buf)[0] = 1; ((DWORD *)buf)[1] = opt == 40 ? 2 : 1; *len = 8; return TRUE;
     }
-    if (opt == 73 || opt == 74) return dword(opt == 73 ? 2 : 4);   /* MAX_CONNS_PER_(1_0_)SERVER */
-    if (!hh) { tt_set_last_error(ERROR_INTERNET_INVALID_OPTION); return FALSE; }
+    if (opt == 48 /* POLICY */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (opt == 73 || opt == 74) {   /* MAX_CONNS_PER_(1_0_)SERVER: process-wide only */
+        if (hh) { tt_set_last_error(ERROR_INTERNET_INVALID_OPERATION); return FALSE; }
+        pthread_mutex_lock(&g_opt_mu); DWORD v = g_max_conns[opt - 73]; pthread_mutex_unlock(&g_opt_mu);
+        return dword(v);
+    }
+    int ti = tmo_index(opt);
+    if (!hh) {
+        if (ti >= 0) { pthread_mutex_lock(&g_opt_mu); long v = g_tmo[ti]; pthread_mutex_unlock(&g_opt_mu); return dword((DWORD)v); }
+        if (opt == 38 /* PROXY */) return query_proxy_info<C>(nullptr, buf, len);
+        if (opt == 23 /* REQUEST_FLAGS */ || opt == 41 /* USER_AGENT */) *len = 0;
+        /* per-handle options need a handle; numbers past the documented ones are unknown */
+        tt_set_last_error(opt && opt < 256 ? ERROR_INTERNET_INCORRECT_HANDLE_TYPE : ERROR_INTERNET_INVALID_OPTION);
+        return FALSE;
+    }
     href h = get(hh);
     if (!h) return FALSE;
+    if (ti >= 0) return dword((DWORD)*tmo_slot(h.get(), ti));
     switch (opt) {
     case 9: {
         DWORD ht = 13; /* INTERNET_HANDLE_TYPE_HTTP_REQUEST */
@@ -1634,14 +1695,20 @@ template <class C> static BOOL query_option(void *hh, DWORD opt, void *buf, DWOR
         else if (h->kind == K_GOPHER_FILE) ht = 11;
         return dword(ht);
     }
-    case 2: return dword((DWORD)h->connect_ms);
-    case 5: case 6: return dword((DWORD)h->recv_ms);
-    case 23: return dword(0);   /* REQUEST_FLAGS */
+    case 23:   /* REQUEST_FLAGS: request handles only */
+        if (h->kind != K_REQUEST) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
+        return dword(0);
     case 31: return dword((h->secure ? 1 /* SECURE */ | 0x20000000 /* STRENGTH_STRONG */ : 0) | h->sec_flags);
     case 45: if (!buf || *len < sizeof(DWORD_PTR)) { *len = sizeof(DWORD_PTR); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
              *(DWORD_PTR *)buf = h->ctx; *len = sizeof(DWORD_PTR); return TRUE;
     case 34: { std::string u = h->kind == K_REQUEST ? (h->req && h->req->started ? tt_http_effective_url(h->req) : h->url) : ""; return put_string<C>(sizeof(C) == 1 ? ua8(u) : u, buf, len); }
-    case 41: { inet *s = session_of(h.get()); std::string a = s ? s->agent : ""; return put_string<C>(sizeof(C) == 1 ? ua8(a) : a, buf, len); }
+    case 38:
+        if (h->kind != K_SESSION) break;
+        return query_proxy_info<C>(h.get(), buf, len);
+    case 41:   /* USER_AGENT: session handles only */
+        if (h->kind != K_SESSION) { *len = 0; tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
+        return put_string<C>(sizeof(C) == 1 ? ua8(h->agent) : h->agent, buf, len);
+    case 62: return dword(h->error_mask);
     case 65: return dword(h->decoding);
     }
     tt_set_last_error(ERROR_INTERNET_INVALID_OPTION);
@@ -1652,7 +1719,7 @@ static WINAPI BOOL tt_InternetQueryOptionA(HANDLE h, DWORD opt, void *buf, DWORD
 template <class C> static BOOL set_option(void *hh, DWORD opt, void *buf, DWORD len)
 {
     if (opt == 1 /* INTERNET_OPTION_CALLBACK */) {
-        if (!hh) { tt_set_last_error(12018 /* ERROR_INTERNET_INCORRECT_HANDLE_TYPE */); return FALSE; }
+        if (!hh) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
         href h = get(hh);
         if (!h) return FALSE;
         tt_set_last_error(12011 /* ERROR_INTERNET_OPTION_NOT_SETTABLE */);
@@ -1662,11 +1729,43 @@ template <class C> static BOOL set_option(void *hh, DWORD opt, void *buf, DWORD 
     if (hh && !h) return FALSE;
     if (opt == 75 /* INTERNET_OPTION_PER_CONNECTION_OPTION */)
         return set_per_conn_option<C>(h ? session_of(h.get()) : nullptr, buf, len);
-    DWORD v = buf && len >= 4 ? *(DWORD *)buf : 0;
-    if (!h) return TRUE;   /* process-wide settings (proxy refresh, connection limits...) */
+    if (opt == 48 /* POLICY */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    auto dword_arg = [&](DWORD &v) -> bool {
+        if (!buf || len != sizeof(DWORD)) { tt_set_last_error(ERROR_INTERNET_BAD_OPTION_LENGTH); return false; }
+        memcpy(&v, buf, sizeof v);
+        return true;
+    };
+    DWORD v = 0;
+    if (opt == 73 || opt == 74) {   /* MAX_CONNS_PER_(1_0_)SERVER: process-wide only, at least one */
+        if (h) { tt_set_last_error(ERROR_INTERNET_INVALID_OPERATION); return FALSE; }
+        if (!dword_arg(v)) return FALSE;
+        if (!v) { tt_set_last_error(160 /* ERROR_BAD_ARGUMENTS */); return FALSE; }
+        pthread_mutex_lock(&g_opt_mu); g_max_conns[opt - 73] = v; pthread_mutex_unlock(&g_opt_mu);
+        return TRUE;
+    }
+    if (opt == 62 /* ERROR_MASK */) {
+        if (!h) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
+        if (!dword_arg(v)) return FALSE;
+        if (v & ~0xBu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* INSERT_CDROM | COMBINED_SEC_CERT | LOGIN_FAILURE_DISPLAY_ENTITY_BODY */
+        h->error_mask = v;
+        return TRUE;
+    }
+    if (opt == 37 /* REFRESH */ && h && h->kind != K_SESSION) { tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
+    int ti = tmo_index(opt);
+    if (ti >= 0) {
+        if (!buf || len < sizeof(DWORD)) { tt_set_last_error(ERROR_INTERNET_BAD_OPTION_LENGTH); return FALSE; }
+        memcpy(&v, buf, sizeof v);
+        if (h) *tmo_slot(h.get(), ti) = v;
+        else { pthread_mutex_lock(&g_opt_mu); g_tmo[ti] = v; pthread_mutex_unlock(&g_opt_mu); }
+        return TRUE;
+    }
+    if (!h) {   /* other process-wide settings (proxy refresh, settings changed, ...): accepted; unknown numbers are not */
+        if (!opt || opt >= 256) { tt_set_last_error(ERROR_INTERNET_INVALID_OPTION); return FALSE; }
+        if (opt == 42 /* END_BROWSER_SESSION */) tt_http_end_session_cookies(tt_http_share_global());
+        return TRUE;
+    }
+    if (buf && len >= 4) memcpy(&v, buf, sizeof v);
     switch (opt) {
-    case 2: h->connect_ms = v; break;
-    case 6: h->recv_ms = v; break;
     case 31: h->sec_flags = v; break;
     case 45: if (buf && len >= sizeof(DWORD_PTR)) h->ctx = *(DWORD_PTR *)buf; else if (buf) h->ctx = v; break;
     case 65: h->decoding = v != 0; break;
@@ -1758,12 +1857,25 @@ static WINAPI BOOL tt_InternetCloseHandle(HANDLE hh)
 }
 
 /* ---- InternetOpenUrl ---- */
+/* a URL for the cookie calls and InternetOpenUrl: a scheme with a host ("about:blank", "http://": ERROR_INVALID_PARAMETER), no scheme at all
+ * ("server"): ERROR_INTERNET_UNRECOGNIZED_SCHEME */
+static DWORD url_scheme_error(const std::string &url)
+{
+    size_t c = url.find(':');
+    if (!c || c == std::string::npos || url.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+-.") < c)
+        return ERROR_INTERNET_UNRECOGNIZED_SCHEME;
+    if (url.compare(c, 3, "://") || c + 3 >= url.size() || strchr("/?#", url[c + 3])) return ERROR_INVALID_PARAMETER;
+    return 0;
+}
 static void *open_url(void *s, const std::string &url, const std::string &hdrs, DWORD flags, DWORD_PTR ctx, const char *verb = "GET")
 {
     href sh = get(s, K_SESSION);
     if (!sh) return nullptr;
     tt_url_parts p;
-    if (!tt_url_split(url.c_str(), url.size(), p)) { tt_set_last_error(ERROR_INTERNET_INVALID_URL); return nullptr; }
+    if (!tt_url_split(url.c_str(), url.size(), p)) {   /* no "scheme:" at all: not a URL scheme Windows knows */
+        tt_set_last_error(url_scheme_error(url) == ERROR_INTERNET_UNRECOGNIZED_SCHEME ? ERROR_INTERNET_UNRECOGNIZED_SCHEME : ERROR_INTERNET_INVALID_URL);
+        return nullptr;
+    }
     std::string scheme = url.substr(0, p.scheme[1]);
     for (char &c : scheme) c = (char)tolower((unsigned char)c);
     if (scheme != "http" && scheme != "https") { TT_FIXME("InternetOpenUrl: %s not implemented\n", scheme.c_str()); tt_set_last_error(ERROR_INTERNET_UNRECOGNIZED_SCHEME); return nullptr; }
@@ -1813,6 +1925,7 @@ static int scheme_id(const std::string &s, bool winhttp)
     for (int i = 1; i < 12; i++) if (s == names[i]) return i;
     return -1;   /* INTERNET_SCHEME_UNKNOWN */
 }
+template <class C> static int url_cmp_ascii(const C *a, const char *b) { for (; *b; a++, b++) if ((unsigned)*a != (unsigned char)*b) return 1; return 0; }
 /* shared with winhttp.cpp: 0 ok, else a Windows error */
 template <class C> DWORD tt_crack_url(const C *url, DWORD n, DWORD flags, tt_url_components<C> *uc, bool winhttp)
 {
@@ -1869,18 +1982,43 @@ template <class C> DWORD tt_crack_url(const C *url, DWORD n, DWORD flags, tt_url
         ptr[v.size()] = 0; len = (DWORD)v.size();
     };
     put(uc->lpszScheme, uc->dwSchemeLength, p.scheme, false);
-    put(uc->lpszHostName, uc->dwHostNameLength, p.host, false);
-    put(uc->lpszUserName, uc->dwUserNameLength, p.user, true, winhttp);
-    put(uc->lpszPassword, uc->dwPasswordLength, p.pass, true, winhttp);
+    /* WinINet "file://C:/x" and "file:///C:/x": no host; the path is all after "file://" (pointers), as a DOS path
+     * in a buffer ("C:\x", percent-decoded only for "file:///") */
+    size_t fstart = p.scheme[1] + 3, fdrive = fstart + (fstart < n && url[fstart] == '/');
+    bool file_drive = !winhttp && scheme == "file" && fdrive + 1 < n && !url_cmp_ascii(url + p.scheme[1], "://") &&
+                      (unsigned)url[fdrive] < 128 && isalpha((int)url[fdrive]) && (url[fdrive + 1] == ':' || url[fdrive + 1] == '|');
+    if (file_drive) {
+        const size_t none[2] = { fstart, fstart };
+        put(uc->lpszHostName, uc->dwHostNameLength, none, false, true);
+    } else put(uc->lpszHostName, uc->dwHostNameLength, p.host, false, !winhttp && !p.authority);   /* "C:\\x": no host */
+    put(uc->lpszUserName, uc->dwUserNameLength, p.user, true, true);   /* no user or password: NULL pointers */
+    put(uc->lpszPassword, uc->dwPasswordLength, p.pass, true, true);
     /* WinHTTP: without the extra info asked for, the path carries it (EdgeUpdate cracks its URLs into host and path
      * only and lost "?action=batchupdates": HTTP 400 from Microsoft's update service) */
     size_t path_extra[2] = { p.path[0], p.extra[1] > p.extra[0] ? p.extra[1] : p.path[1] };
     bool merge = winhttp && !uc->lpszExtraInfo && !uc->dwExtraInfoLength;
-    put(uc->lpszUrlPath, uc->dwUrlPathLength, merge ? path_extra : p.path, true);
-    put(uc->lpszExtraInfo, uc->dwExtraInfoLength, p.extra, true);
+    if (file_drive && uc->lpszUrlPath) {
+        std::vector<C> v;
+        bool dec = url[fstart] == '/';
+        for (size_t i = fdrive; i < p.path[1]; i++) {
+            if (dec && url[i] == '%' && i + 2 < p.path[1] && (unsigned)url[i + 1] < 128 && (unsigned)url[i + 2] < 128 &&
+                isxdigit((int)url[i + 1]) && isxdigit((int)url[i + 2])) {
+                char hx[3] = { (char)url[i + 1], (char)url[i + 2], 0 }; v.push_back((C)strtol(hx, nullptr, 16)); i += 2;
+            } else v.push_back(url[i] == '/' ? (C)'\\' : url[i]);
+        }
+        size_t k = v.size();   /* a final "." or ".." segment names a directory: "C:\a\..\" */
+        if ((k >= 2 && v[k - 1] == '.' && v[k - 2] == '\\') || (k >= 3 && v[k - 1] == '.' && v[k - 2] == '.' && v[k - 3] == '\\'))
+            v.push_back((C)'\\');
+        if (uc->dwUrlPathLength < v.size() + 1) { uc->dwUrlPathLength = (DWORD)v.size() + 1; shortbuf = true; }
+        else { std::copy(v.begin(), v.end(), uc->lpszUrlPath); uc->lpszUrlPath[v.size()] = 0; uc->dwUrlPathLength = (DWORD)v.size(); }
+    } else if (file_drive) {
+        const size_t fpath[2] = { fstart, p.path[1] };
+        put(uc->lpszUrlPath, uc->dwUrlPathLength, fpath, true);
+    } else put(uc->lpszUrlPath, uc->dwUrlPathLength, merge ? path_extra : p.path, true);
+    put(uc->lpszExtraInfo, uc->dwExtraInfoLength, p.extra, true, !winhttp);   /* WinINet: no extra info, NULL */
     if (has_port) uc->nPort = (WORD)port_val;
     else if (winhttp) uc->nPort = scheme == "https" ? 443 : scheme == "http" ? 80 : 0;   /* WinHTTP: no FTP/gopher default */
-    else uc->nPort = scheme == "https" ? 443 : scheme == "http" ? 80 : scheme == "ftp" ? 21 : scheme == "gopher" ? 70 : 0;
+    else uc->nPort = scheme == "https" ? 443 : scheme == "http" ? 80 : scheme == "ftp" ? 21 : 0;   /* gopher: 0, as Windows */
     if (shortbuf) return ERROR_INSUFFICIENT_BUFFER;
     return 0;
 }
@@ -1921,25 +2059,26 @@ static WINAPI BOOL tt_InternetCreateUrlW(url_components<WCHAR> *uc, DWORD f, WCH
 static WINAPI BOOL tt_InternetCreateUrlA(url_components<char> *uc, DWORD f, char *out, DWORD *len) { return create_url(uc, f, out, len); }
 
 /* ---- cookies ---- */
-static BOOL set_cookie(const std::string &url, const std::string &name, const std::string &data)
+static DWORD set_cookie(const std::string &url, const std::string &name, const void *data_ptr, const std::string &data, DWORD flags)
 {
-    if (url.empty() || data.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    tt_http_set_cookie(tt_http_share_global(), url.c_str(), (name.empty() ? data : name + "=" + data).c_str());
-    return TRUE;
+    DWORD e = url.empty() || !data_ptr ? (DWORD)ERROR_INVALID_PARAMETER : url_scheme_error(url);
+    if (!e) e = tt_http_set_cookie(tt_http_share_global(), url.c_str(), (name.empty() ? data : name + "=" + data).c_str(),
+                                   flags & 0x2000 /* INTERNET_COOKIE_HTTPONLY */);
+    if (e) tt_set_last_error(e);
+    return e;
 }
-static WINAPI BOOL tt_InternetSetCookieW(const WCHAR *u, const WCHAR *n, const WCHAR *d) { return set_cookie(u8(u), u8(n), u8(d)); }
-static WINAPI BOOL tt_InternetSetCookieA(const char *u, const char *n, const char *d) { return set_cookie(a8(u), a8(n), a8(d)); }
-static WINAPI DWORD tt_InternetSetCookieExW(const WCHAR *u, const WCHAR *n, const WCHAR *d, DWORD f, DWORD_PTR r) { (void)f; (void)r; return set_cookie(u8(u), u8(n), u8(d)) ? 1 /* COOKIE_STATE_ACCEPT */ : 0; }
-static WINAPI DWORD tt_InternetSetCookieExA(const char *u, const char *n, const char *d, DWORD f, DWORD_PTR r) { (void)f; (void)r; return set_cookie(a8(u), a8(n), a8(d)) ? 1 : 0; }
-template <class C> static BOOL get_cookie(const std::string &url, const std::string &name, C *out, DWORD *len)
+static WINAPI BOOL tt_InternetSetCookieW(const WCHAR *u, const WCHAR *n, const WCHAR *d) { return !set_cookie(u8(u), u8(n), d, u8(d), 0); }
+static WINAPI BOOL tt_InternetSetCookieA(const char *u, const char *n, const char *d) { return !set_cookie(a8(u), a8(n), d, a8(d), 0); }
+/* COOKIE_STATE_ACCEPT or COOKIE_STATE_REJECT */
+static WINAPI DWORD tt_InternetSetCookieExW(const WCHAR *u, const WCHAR *n, const WCHAR *d, DWORD f, DWORD_PTR r) { (void)r; return set_cookie(u8(u), u8(n), d, u8(d), f) ? 5 : 1; }
+static WINAPI DWORD tt_InternetSetCookieExA(const char *u, const char *n, const char *d, DWORD f, DWORD_PTR r) { (void)r; return set_cookie(a8(u), a8(n), d, a8(d), f) ? 5 : 1; }
+/* the cookie name is ignored, as Windows documents ("not implemented") */
+template <class C> static BOOL get_cookie(const std::string &url, C *out, DWORD *len, DWORD flags)
 {
     if (url.empty() || !len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    std::string all = tt_http_get_cookies(tt_http_share_global(), url.c_str()), v;
-    if (!name.empty()) {   /* only that cookie */
-        size_t a = 0;
-        while (a < all.size()) { size_t e = all.find("; ", a); std::string kv = all.substr(a, e == std::string::npos ? std::string::npos : e - a); if (!kv.compare(0, name.size() + 1, name + "=")) { v = kv; break; } if (e == std::string::npos) break; a = e + 2; }
-    } else v = all;
-    if (v.empty()) { tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
+    if (DWORD e = url_scheme_error(url)) { tt_set_last_error(e); return FALSE; }
+    std::string v = tt_http_get_cookies(tt_http_share_global(), url.c_str(), flags & 0x2000 /* INTERNET_COOKIE_HTTPONLY */);
+    if (v.empty()) { *len = 0; tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
     std::vector<C> w;
     if (sizeof(C) == 1) { std::string a = ua8(v); w.assign(a.begin(), a.end()); } else { tt::U16 x(v.c_str()); for (const WCHAR *q = x.c_str(); q && *q; q++) w.push_back((C)*q); }
     /* like InternetCreateUrl: the size asked for is in bytes (NUL included), the size returned with the
@@ -1950,10 +2089,10 @@ template <class C> static BOOL get_cookie(const std::string &url, const std::str
     out[w.size()] = 0; *len = (DWORD)(w.size() + 1);
     return TRUE;
 }
-static WINAPI BOOL tt_InternetGetCookieW(const WCHAR *u, const WCHAR *n, WCHAR *d, DWORD *len) { return get_cookie(u8(u), u8(n), d, len); }
-static WINAPI BOOL tt_InternetGetCookieA(const char *u, const char *n, char *d, DWORD *len) { return get_cookie(a8(u), a8(n), d, len); }
-static WINAPI BOOL tt_InternetGetCookieExW(const WCHAR *u, const WCHAR *n, WCHAR *d, DWORD *len, DWORD f, void *r) { (void)f; (void)r; return get_cookie(u8(u), u8(n), d, len); }
-static WINAPI BOOL tt_InternetGetCookieExA(const char *u, const char *n, char *d, DWORD *len, DWORD f, void *r) { (void)f; (void)r; return get_cookie(a8(u), a8(n), d, len); }
+static WINAPI BOOL tt_InternetGetCookieW(const WCHAR *u, const WCHAR *, WCHAR *d, DWORD *len) { return get_cookie(u8(u), d, len, 0); }
+static WINAPI BOOL tt_InternetGetCookieA(const char *u, const char *, char *d, DWORD *len) { return get_cookie(a8(u), d, len, 0); }
+static WINAPI BOOL tt_InternetGetCookieExW(const WCHAR *u, const WCHAR *, WCHAR *d, DWORD *len, DWORD f, void *r) { (void)r; return get_cookie(u8(u), d, len, f); }
+static WINAPI BOOL tt_InternetGetCookieExA(const char *u, const char *, char *d, DWORD *len, DWORD f, void *r) { (void)r; return get_cookie(a8(u), d, len, f); }
 
 /* ---- small things ---- */
 template <class C> static BOOL get_last_resp_impl(DWORD *err, C *buf, DWORD *len)
@@ -2043,13 +2182,22 @@ static WINAPI DWORD tt_InternetErrorDlg(HANDLE w, HANDLE r, DWORD e, DWORD f, vo
     }
 }
 static WINAPI BOOL tt_InternetTimeFromSystemTimeA(const tt_systemtime *st, DWORD rfc, char *out, DWORD n)
-{ (void)rfc; char b[64]; if (!st || !out || n < 30) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } tt_http_format_date(st, b); snprintf(out, n, "%s", b); return TRUE; }
+{
+    char b[64];
+    if (!st || !out || rfc != 0 /* INTERNET_RFC1123_FORMAT */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (n < 30 /* INTERNET_RFC1123_BUFSIZE */) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    tt_http_format_date(st, b); snprintf(out, n, "%s", b); return TRUE;
+}
 static WINAPI BOOL tt_InternetTimeFromSystemTime(const tt_systemtime *st, DWORD rfc, char *out, DWORD n) { return tt_InternetTimeFromSystemTimeA(st, rfc, out, n); }
 static WINAPI BOOL tt_InternetTimeFromSystemTimeW(const tt_systemtime *st, DWORD rfc, WCHAR *out, DWORD n)
-{ (void)rfc; char b[64]; if (!st || !out || n < 60) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } tt_http_format_date(st, b); size_t i = 0; for (; b[i] && (i + 1) * 2 < n; i++) out[i] = (WCHAR)b[i]; out[i] = 0; return TRUE; }
-static WINAPI BOOL tt_InternetTimeToSystemTimeA(const char *s, tt_systemtime *st, DWORD r) { (void)r; if (!s || !st || !tt_http_parse_date(s, st)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return TRUE; }
+{
+    char b[64];
+    if (!st || !out || rfc != 0 /* INTERNET_RFC1123_FORMAT */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (n < 30 * sizeof(WCHAR) /* INTERNET_RFC1123_BUFSIZE, in bytes */) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    tt_http_format_date(st, b); size_t i = 0; for (; b[i] && (i + 1) * 2 < n; i++) out[i] = (WCHAR)b[i]; out[i] = 0; return TRUE; }
+static WINAPI BOOL tt_InternetTimeToSystemTimeA(const char *s, tt_systemtime *st, DWORD r) { (void)r; if (!s || !st) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } tt_http_parse_time_api(s, st); return TRUE; }
 static WINAPI BOOL tt_InternetTimeToSystemTime(const char *s, tt_systemtime *st, DWORD r) { return tt_InternetTimeToSystemTimeA(s, st, r); }
-static WINAPI BOOL tt_InternetTimeToSystemTimeW(const WCHAR *s, tt_systemtime *st, DWORD r) { (void)r; return tt_InternetTimeToSystemTimeA(u8(s).c_str(), st, 0); }
+static WINAPI BOOL tt_InternetTimeToSystemTimeW(const WCHAR *s, tt_systemtime *st, DWORD r) { (void)r; if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } return tt_InternetTimeToSystemTimeA(u8(s).c_str(), st, 0); }
 /* the path of an absolute URL without its "." and ".." segments (RFC 3986), as Windows' InternetCanonicalizeUrl
  * unless ICU_NO_META: "http://h/a/../b" is "http://h/b" */
 static std::string drop_dot_segments(const std::string &u)
@@ -5833,6 +5981,9 @@ static WINAPI BOOL tt_HttpCheckDavCompliance(const char *url, const char *token,
         || !tt_safe_strnlen(token, 1, 256, &n2) || !n2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     BOOL no = FALSE;
     memcpy(found, &no, sizeof no);
+    tt_url_parts up;
+    /* not a URL at all: the DAV probe reports a bad URL (InternetOpenUrl itself says "unknown scheme") */
+    if (!tt_url_split(url, n1, up)) { tt_set_last_error(ERROR_INTERNET_INVALID_URL); return FALSE; }
     HANDLE ses = tt_InternetOpenA("Microsoft-WebDAV-MiniRedir", 0 /* PRECONFIG */, nullptr, nullptr, 0);
     if (!ses) return FALSE;
     HANDLE req = open_url(ses, a8(url, (int)n1), "", 0x84000000 /* RELOAD | NO_CACHE_WRITE */, 0, "OPTIONS");
@@ -6986,14 +7137,13 @@ static WINAPI DWORD tt_HttpGetTunnelSocket(void *req, uintptr_t *sock, BYTE **bu
 /* ---- Internet Cookies2, ProxyList, WireUrl, AppCompat, COM/DLL (15) ---- */
 static WINAPI DWORD tt_InternetGetCookieEx2(const WCHAR *url, const WCHAR *name, DWORD flags, InetCookie2_ **cookies, DWORD *count)
 {
-    (void)flags;
     if (!cookies || !tt_mem_writable(cookies, sizeof *cookies) || !count || !tt_mem_writable(count, sizeof *count))
         return ERROR_INVALID_PARAMETER;
     *cookies = nullptr; *count = 0;
     std::string u, n;
     if (!url || !inet_safe_wstr(url, u, 8192) || u.empty()) return ERROR_INVALID_PARAMETER;
     if (name && !inet_safe_wstr(name, n, 1024)) return ERROR_INVALID_PARAMETER;
-    std::string all = tt_http_get_cookies(tt_http_share_global(), u.c_str());
+    std::string all = tt_http_get_cookies(tt_http_share_global(), u.c_str(), flags & 0x2000 /* INTERNET_COOKIE_HTTPONLY */);
     if (all.empty()) return 0;
     std::vector<std::pair<std::string, std::string>> pairs;
     size_t a = 0;
@@ -7019,7 +7169,7 @@ static WINAPI DWORD tt_InternetGetCookieEx2(const WCHAR *url, const WCHAR *name,
 }
 static WINAPI DWORD tt_InternetSetCookieEx2(const WCHAR *url, const InetCookie2_ *cookie, const WCHAR *p3p, DWORD flags, DWORD *state)
 {
-    (void)p3p; (void)flags;
+    (void)p3p;
     if (state) { if (!tt_mem_writable(state, sizeof *state)) return ERROR_INVALID_PARAMETER; *state = 0; }
     std::string u, n, v;
     if (!url || !inet_safe_wstr(url, u, 8192) || u.empty() || !cookie || !tt_mem_readable(cookie, sizeof *cookie))
@@ -7027,7 +7177,7 @@ static WINAPI DWORD tt_InternetSetCookieEx2(const WCHAR *url, const InetCookie2_
     if (cookie->name && !inet_safe_wstr(cookie->name, n, 1024)) return ERROR_INVALID_PARAMETER;
     if (cookie->value && !inet_safe_wstr(cookie->value, v, 8192)) return ERROR_INVALID_PARAMETER;
     if (n.empty() && v.empty()) return ERROR_INVALID_PARAMETER;
-    set_cookie(u, n, v);
+    if (DWORD e = set_cookie(u, n, &v, v, flags)) { if (state) *state = 5 /* COOKIE_STATE_REJECT */; return e; }
     if (state) *state = 1 /* COOKIE_STATE_ACCEPT */;
     return 0;
 }

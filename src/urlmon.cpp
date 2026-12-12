@@ -11,8 +11,9 @@
  *    text/plain).
  *  - a known proposal whose signature the data has wins; otherwise the data's own signature. HTML and
  *    XML (anywhere in the scanned bytes) are only looked for when nothing or one of them was proposed.
- *  - no signature: text/plain for text, application/octet-stream for binary data; an extension with a
- *    registered "Content Type" replaces either.
+ *  - no signature: text/plain for text, application/octet-stream for binary data (with a proposal: the
+ *    proposal, or text/plain when text runs up to an HTML/XML tag); an extension with a registered
+ *    "Content Type" the sniffer does not detect itself (text/css, not text/html) replaces either.
  * Only the first 256 bytes are scanned (as Windows) and no check reads past cbSize.
  */
 #include "titania.h"
@@ -718,51 +719,53 @@ typedef bool (*filter_fn)(const BYTE *, DWORD);
 bool starts(const BYTE *b, DWORD n, const char *sig, DWORD len) { return n >= len && !memcmp(b, sig, len); }
 bool at(const BYTE *b, DWORD n, DWORD off, const char *sig, DWORD len) { return n >= off + len && !memcmp(b + off, sig, len); }
 
+/* Signatures as Windows checks them (Wine's FindMimeFromData tests): most need at least one byte after the
+ * signature ("MZ" alone is text), HTML and XML are matched at any offset with a minimum remaining size. */
+bool ieq(const BYTE *b, const char *lower, DWORD len)
+{
+    for (DWORD i = 0; i < len; i++) { BYTE c = b[i]; if (c >= 'A' && c <= 'Z') c = (BYTE)(c + 32); if (c != (BYTE)lower[i]) return false; }
+    return true;
+}
 /* case-insensitive "<tag" at b followed by a delimiter (or the end of the bytes) */
 bool tag_at(const BYTE *b, DWORD n, const char *tag)
 {
     DWORD len = (DWORD)strlen(tag);
-    if (n < len) return false;
-    for (DWORD i = 0; i < len; i++) {
-        BYTE c = b[i];
-        if (c >= 'A' && c <= 'Z') c = (BYTE)(c - 'A' + 'a');
-        if (c != (BYTE)tag[i]) return false;
-    }
+    if (n < len || !ieq(b, tag, len)) return false;
     if (n == len) return true;
     BYTE d = b[len];
     return d == ' ' || d == '\t' || d == '\r' || d == '\n' || d == '>' || d == '=';   /* "<a href=" */
 }
 bool html_at(const BYTE *b, DWORD n)
 {
-    static const char *const tags[] = { "<html", "<head", "<title", "<body", "<script", "<table", "<a href", "<img", "<plaintext",
-                                        "<pre", "<!doctype html" };
-    if (!n || b[0] != '<') return false;
+    static const char *const tags[] = { "<title", "<script", "<table", "<a href", "<img", "<plaintext", "<pre", "<!doctype html" };
+    if (n < 6 || b[0] != '<') return false;
+    if (ieq(b, "<html", 5) || ieq(b, "<head", 5) || ieq(b, "<body", 5)) return true;   /* "<HTMLblah" counts too */
     for (const char *t : tags) if (tag_at(b, n, t)) return true;
     return false;
 }
-bool xml_at(const BYTE *b, DWORD n) { return starts(b, n, "<?xml", 5); }
+bool xml_at(const BYTE *b, DWORD n) { return n >= 7 && b[0] == '<' && b[1] == '?' && ieq(b + 2, "xml", 3); }
 
-bool is_rtf(const BYTE *b, DWORD n) { return starts(b, n, "{\\rtf", 5); }
+bool is_rtf(const BYTE *b, DWORD n) { return n > 5 && starts(b, n, "{\\rtf", 5); }
 bool is_aiff(const BYTE *b, DWORD n) { return starts(b, n, "FORM", 4) && (at(b, n, 8, "AIFF", 4) || at(b, n, 8, "AIFC", 4)); }
-bool is_au(const BYTE *b, DWORD n) { return starts(b, n, ".snd", 4); }
-bool is_wav(const BYTE *b, DWORD n) { return starts(b, n, "RIFF", 4) && at(b, n, 8, "WAVE", 4); }
+bool is_au(const BYTE *b, DWORD n) { return n > 4 && starts(b, n, ".snd", 4); }
+bool is_wav(const BYTE *b, DWORD n) { return n > 12 && starts(b, n, "RIFF", 4) && at(b, n, 8, "WAVE", 4); }
 bool is_mid(const BYTE *b, DWORD n) { return starts(b, n, "MThd", 4); }
-bool is_gif(const BYTE *b, DWORD n) { return starts(b, n, "GIF87a", 6) || starts(b, n, "GIF89a", 6); }
-bool is_jpeg(const BYTE *b, DWORD n) { return starts(b, n, "\xFF\xD8\xFF", 3); }
-bool is_tiff(const BYTE *b, DWORD n) { return starts(b, n, "II\x2A\0", 4) || starts(b, n, "MM\0\x2A", 4); }
+bool is_gif(const BYTE *b, DWORD n) { return n >= 6 && ieq(b, "gif8", 4) && (b[4] == '7' || b[4] == '9') && (b[5] | 0x20) == 'a'; }
+bool is_jpeg(const BYTE *b, DWORD n) { return n > 2 && starts(b, n, "\xFF\xD8", 2); }
+bool is_tiff(const BYTE *b, DWORD n) { return n > 3 && (starts(b, n, "II\x2A", 3) || starts(b, n, "MM\0\x2A", 4)); }
 bool is_png(const BYTE *b, DWORD n) { return starts(b, n, "\x89PNG\r\n\x1A\n", 8); }
-bool is_bmp(const BYTE *b, DWORD n) { return starts(b, n, "BM", 2) && at(b, n, 6, "\0\0\0\0", 4); }
+bool is_bmp(const BYTE *b, DWORD n) { return n >= 14 && starts(b, n, "BM", 2) && at(b, n, 6, "\0\0\0\0", 4); }
 bool is_emf(const BYTE *b, DWORD n) { return starts(b, n, "\x01\0\0\0", 4) && at(b, n, 40, " EMF", 4); }
 bool is_wmf(const BYTE *b, DWORD n) { return starts(b, n, "\xD7\xCD\xC6\x9A", 4) || starts(b, n, "\x01\0\x09\0\0\x03", 6); }
-bool is_avi(const BYTE *b, DWORD n) { return starts(b, n, "RIFF", 4) && at(b, n, 8, "AVI ", 4); }
-bool is_mpeg(const BYTE *b, DWORD n) { return starts(b, n, "\0\0\x01\xBA", 4) || starts(b, n, "\0\0\x01\xB3", 4); }
-bool is_ps(const BYTE *b, DWORD n) { return starts(b, n, "%!", 2); }
-bool is_pdf(const BYTE *b, DWORD n) { return starts(b, n, "%PDF", 4); }
-bool is_zip(const BYTE *b, DWORD n) { return starts(b, n, "PK\x03\x04", 4); }
-bool is_gzip(const BYTE *b, DWORD n) { return starts(b, n, "\x1F\x8B", 2); }
-bool is_compress(const BYTE *b, DWORD n) { return starts(b, n, "\x1F\x9D", 2); }
-bool is_java(const BYTE *b, DWORD n) { return starts(b, n, "\xCA\xFE\xBA\xBE", 4); }
-bool is_exe(const BYTE *b, DWORD n) { return starts(b, n, "MZ", 2); }
+bool is_avi(const BYTE *b, DWORD n) { return n > 12 && starts(b, n, "RIFF", 4) && at(b, n, 8, "AVI ", 4); }
+bool is_mpeg(const BYTE *b, DWORD n) { return n > 4 && (starts(b, n, "\0\0\x01\xBA", 4) || starts(b, n, "\0\0\x01\xB3", 4)); }
+bool is_ps(const BYTE *b, DWORD n) { return n > 2 && starts(b, n, "%!", 2); }
+bool is_pdf(const BYTE *b, DWORD n) { return n > 4 && starts(b, n, "%PDF", 4); }
+bool is_zip(const BYTE *b, DWORD n) { return n > 2 && starts(b, n, "PK", 2); }
+bool is_gzip(const BYTE *b, DWORD n) { return n > 2 && starts(b, n, "\x1F\x8B", 2); }
+bool is_compress(const BYTE *b, DWORD n) { return n > 2 && starts(b, n, "\x1F\x9D", 2); }
+bool is_java(const BYTE *b, DWORD n) { return n > 4 && starts(b, n, "\xCA\xFE\xBA\xBE", 4); }
+bool is_exe(const BYTE *b, DWORD n) { return n > 2 && starts(b, n, "MZ", 2); }
 
 struct mime_filter { const char16_t *mime; filter_fn match; };
 const mime_filter filters[] = {
@@ -781,12 +784,14 @@ size_t wlen(const WCHAR *s) { size_t n = 0; while (s[n]) n++; return n; }
 WCHAR fold(WCHAR c) { return c >= 'A' && c <= 'Z' ? (WCHAR)(c + 32) : c; }
 bool weq(const WCHAR *a, const char16_t *b) { for (; *a && fold(*a) == fold((WCHAR)*b); a++, b++) {} return fold(*a) == fold((WCHAR)*b); }
 
+bool text_char(BYTE c) { return c >= 0x20 || c == '\t' || c == '\n' || c == '\r'; }
+/* the last byte is not looked at (a final NUL or control byte keeps text text) */
 bool is_text(const BYTE *b, DWORD n)
 {
-    for (DWORD i = 0; i < n; i++)
-        if (b[i] < 0x20 && b[i] != '\t' && b[i] != '\n' && b[i] != '\r' && b[i] != '\f' && b[i] != 0x1B) return false;
+    for (DWORD i = 0; i + 1 < n; i++) if (!text_char(b[i])) return false;
     return true;
 }
+bool sniffable(const WCHAR *mime);
 
 HRESULT dup_co_wstr(const WCHAR *s, WCHAR **out)
 {
@@ -838,11 +843,26 @@ const char16_t *sniff(const BYTE *b, DWORD n, const WCHAR *proposed, DWORD flags
             for (const mime_filter &f : any_pos) if (f.match(b + off, n - off)) { ret = f.mime; break; }
     for (const mime_filter &f : filters) if (!ret && f.match(b, n)) ret = f.mime;
     if (!ret) ret = is_text(b, n) ? TEXT_PLAIN : OCTET;
+    if (any_idx >= 0 && ret == TEXT_PLAIN) ret = any_pos[any_idx].mime;   /* HTML/XML proposed, text: take it */
+    else if (proposed && ret == OCTET) {
+        /* binary with a proposal: text up to an HTML/XML tag makes it text/plain, else the proposal stands */
+        for (DWORD off = 0; off < n && ret == OCTET && text_char(b[off]); off++)
+            for (const mime_filter &f : any_pos) if (f.match(b + off, n - off)) { ret = TEXT_PLAIN; break; }
+        if (ret == OCTET) return (const char16_t *)proposed;
+    }
     if (flags & FMFD_RETURNUPDATEDIMGMIMES) {
         if (ret == filters[1].mime) ret = u"image/jpeg";
         else if (ret == filters[3].mime) ret = u"image/png";
     }
     return ret;
+}
+
+/* a type the sniffer itself detects: an extension saying so is not trusted over the data */
+bool sniffable(const WCHAR *mime)
+{
+    for (const mime_filter &f : any_pos) if (weq(mime, f.mime)) return true;
+    for (const mime_filter &f : filters) if (weq(mime, f.mime)) return true;
+    return false;
 }
 
 /* ================================================================== URL/URI helpers & RFC 3986 parser */
@@ -4184,19 +4204,31 @@ bool default_feature_enabled(DWORD feat)
 /* ================================================================== Session User Agent & Options */
 
 pthread_mutex_t g_ua_lock = PTHREAD_MUTEX_INITIALIZER;
-const char *const DEFAULT_UA = TT_64
-    ? "Mozilla/4.0 (compatible; MSIE 8.0; Windows NT 10.0; Win64; x64; Trident/4.0)"
-    : "Mozilla/4.0 (compatible; MSIE 8.0; Windows NT 10.0; WOW64; Trident/4.0)";
 std::string g_user_agent;
 DWORD g_url_encoding = 0;
 
-std::string get_current_ua()
+/* ObtainUserAgentString(option): IE7 compatible for versions up to 7 (and any UAS_EXACTLEGACY other than 7), "MSIE 8.0"
+ * for 8, Mozilla/5.0 "MSIE 9.0"/"10.0" for 9 and 10, IE11's "like Gecko" from 11; UAS_EXACTLEGACY|7 is IE7's own
+ * string without Trident. A session user agent (UrlMkSetSessionOption) replaces versions below 7. */
+std::string ua_for_version(DWORD option)
 {
+    constexpr DWORD UAS_EXACTLEGACY = 0x1000;
+    DWORD v = option & ~UAS_EXACTLEGACY;
+    bool exact_ie7 = (option & UAS_EXACTLEGACY) && v == 7;
+    if ((option & UAS_EXACTLEGACY) && !exact_ie7) v = 0;
     pthread_mutex_lock(&g_ua_lock);
-    std::string ua = g_user_agent.empty() ? std::string(DEFAULT_UA) : g_user_agent;
+    std::string custom = g_user_agent;
     pthread_mutex_unlock(&g_ua_lock);
-    return ua;
+    if (!custom.empty() && v < 7) return custom;
+    const char *plat = TT_64 ? "Windows NT 10.0; Win64; x64; " : "Windows NT 10.0; WOW64; ";
+    char b[256];
+    if (exact_ie7) snprintf(b, sizeof b, "Mozilla/4.0 (compatible; MSIE 7.0; %s.NET4.0C; .NET4.0E)", plat);
+    else if (v >= 11) snprintf(b, sizeof b, "Mozilla/5.0 (%sTrident/7.0; rv:11.0) like Gecko", plat);
+    else if (v >= 9) snprintf(b, sizeof b, "Mozilla/5.0 (compatible; MSIE %u.0; %sTrident/7.0)", (unsigned)v, plat);
+    else snprintf(b, sizeof b, "Mozilla/4.0 (compatible; MSIE %u.0; %sTrident/7.0; .NET4.0C; .NET4.0E)", v == 8 ? 8u : 7u, plat);
+    return b;
 }
+std::string get_current_ua() { return ua_for_version(0); }
 
 /* ================================================================== Format Enumerator (IEnumFORMATETC) */
 
@@ -6350,7 +6382,7 @@ static WINAPI HRESULT tt_FindMimeFromData(void *bc, const WCHAR *url, const void
 {
     (void)bc; (void)reserved;
     if (!out || !tt_mem_writable(out, sizeof(WCHAR *))) return E_INVALIDARG_;
-    *out = nullptr;
+    if (buf || proposed || !url) *out = nullptr;   /* a failed lookup of the URL's extension alone leaves *out as it was */
     if (!url && !buf) return E_INVALIDARG_;
     std::u16string url_s, prop_s;
     const WCHAR *url_p = nullptr, *prop_p = nullptr;
@@ -6374,7 +6406,8 @@ static WINAPI HRESULT tt_FindMimeFromData(void *bc, const WCHAR *url, const void
     if (prop_p && (weq(prop_p, TEXT_PLAIN) || weq(prop_p, OCTET))) prop_p = nullptr;
     const char16_t *t = sniff((const BYTE *)buf, scan_len, prop_p, flags);
     if (!t) return dup_co_wstr(prop_p, out);
-    if ((t == TEXT_PLAIN || t == OCTET) && type_of_extension(url_p, reg, sizeof reg / sizeof *reg)) return dup_co_wstr(reg, out);
+    if ((t == TEXT_PLAIN || t == OCTET) && type_of_extension(url_p, reg, sizeof reg / sizeof *reg) && !sniffable(reg))
+        return dup_co_wstr(reg, out);
     return dup_co_wstr((const WCHAR *)t, out);
 }
 
@@ -6729,7 +6762,7 @@ static WINAPI HRESULT tt_CoInternetQueryInfo(const WCHAR *pwzUrl, DWORD QueryOpt
     auto write_dw = [&](DWORD val) -> HRESULT {
         DWORD need = sizeof(DWORD);
         if (pcbBuffer) memcpy(pcbBuffer, &need, sizeof need);
-        if (!pvBuffer || cbBuffer < need) return HRESULT_INSUF_BUF_;
+        if (!pvBuffer || cbBuffer < need) return E_FAIL_;   /* Windows: E_FAIL, not ERROR_INSUFFICIENT_BUFFER */
         if (!tt_mem_writable(pvBuffer, need)) return E_POINTER;
         memcpy(pvBuffer, &val, sizeof val);
         return S_OK;
@@ -7173,7 +7206,8 @@ static WINAPI HRESULT tt_CopyBindInfo(const BINDINFO_ *pcbiSrc, BINDINFO_ *pbiDe
     ULONG src_sz = 0, dst_sz = 0;
     memcpy(&src_sz, &pcbiSrc->cbSize, sizeof src_sz);
     memcpy(&dst_sz, &pbiDest->cbSize, sizeof dst_sz);
-    if (src_sz < sizeof(ULONG) || dst_sz < sizeof(ULONG) || src_sz > 0x1000 || dst_sz > 0x1000) return E_INVALIDARG_;
+    /* a source smaller than its cbSize field is fine (Windows copies what there is and zeroes the rest) */
+    if (!src_sz || dst_sz < sizeof(ULONG) || src_sz > 0x1000 || dst_sz > 0x1000) return E_INVALIDARG_;
     if (!tt_mem_readable(pcbiSrc, src_sz) || !tt_mem_writable(pbiDest, dst_sz)) return E_POINTER;
 
     /* Snapshot source bytes first to safely handle self-aliasing or overlapping buffers */
@@ -7202,6 +7236,10 @@ static WINAPI HRESULT tt_CopyBindInfo(const BINDINFO_ *pcbiSrc, BINDINFO_ *pbiDe
     if (dst_sz >= offsetof(BINDINFO_, pUnk) + sizeof(tt::IUnknown *)) {
         tt::IUnknown *z = nullptr;
         memcpy(&pbiDest->pUnk, &z, sizeof z);
+    }
+    if (dst_sz >= offsetof(BINDINFO_, securityAttributes) + sizeof(SECURITY_ATTRIBUTES_)) {   /* never copied (Windows) */
+        SECURITY_ATTRIBUTES_ z = {};
+        memcpy(&pbiDest->securityAttributes, &z, sizeof z);
     }
 
     if (copy_sz >= offsetof(BINDINFO_, szExtraInfo) + sizeof(WCHAR *)) {
@@ -7721,11 +7759,10 @@ static WINAPI HRESULT tt_BindAsyncMoniker(ttcom::IMoniker *pmk, DWORD grfOpt, IB
 
 static WINAPI HRESULT tt_ObtainUserAgentString(DWORD dwOption, char *pszUAOut, DWORD *cbSize)
 {
-    (void)dwOption;
     if (!pszUAOut || !cbSize) return E_INVALIDARG_;
     if (!tt_mem_writable(cbSize, sizeof(DWORD))) return E_POINTER;
 
-    std::string ua = get_current_ua();
+    std::string ua = ua_for_version(dwOption);
     DWORD need = (DWORD)(ua.size() + 1);
     DWORD cap = 0;
     memcpy(&cap, cbSize, sizeof cap);
@@ -7746,18 +7783,21 @@ static WINAPI HRESULT tt_UrlMkGetSessionOption(DWORD dwOption, void *pBuffer, DW
     if (!tt_mem_writable(pdwBufferLengthOut, sizeof(DWORD))) return E_POINTER;
 
     if (dwOption == URLMON_OPTION_USERAGENT_) {
+        /* Windows answers E_OUTOFMEMORY even when it copied the user agent; a big enough size without a buffer
+         * is E_INVALIDARG */
         std::string ua = get_current_ua();
         DWORD need = (DWORD)(ua.size() + 1);
         memcpy(pdwBufferLengthOut, &need, sizeof need);
-        if (!pBuffer || dwBufferLength < need) return E_OUTOFMEMORY_;
+        if (dwBufferLength < need) return E_OUTOFMEMORY_;
+        if (!pBuffer) return E_INVALIDARG_;
         if (!tt_mem_writable(pBuffer, need)) return E_POINTER;
         memcpy(pBuffer, ua.c_str(), need);
-        return S_OK;
+        return E_OUTOFMEMORY_;
     }
     if (dwOption == URLMON_OPTION_URL_ENCODING_) {
         DWORD need = sizeof(DWORD);
+        if (!pBuffer || dwBufferLength < need) return E_INVALIDARG_;   /* size left as it was */
         memcpy(pdwBufferLengthOut, &need, sizeof need);
-        if (!pBuffer || dwBufferLength < need) return E_OUTOFMEMORY_;
         if (!tt_mem_writable(pBuffer, need)) return E_POINTER;
         pthread_mutex_lock(&g_ua_lock);
         DWORD enc = g_url_encoding;

@@ -457,42 +457,94 @@ static std::string url_host(const char *url, std::string *path, bool *secure)
     for (char &ch : auth) ch = (char)tolower((unsigned char)ch);
     return auth;
 }
-void tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie)
+/* WinINet cookie rules: a cookie's default path is the directory of the URL path ("/bar/" for "/bar/x"); a URL gets
+ * a cookie when the cookie path is a prefix of the URL path's directory; an explicit domain must cover the host;
+ * HttpOnly cookies are set, replaced and read only by the INTERNET_COOKIE_HTTPONLY calls */
+static std::string path_dir(const std::string &p) { size_t e = p.rfind('/'); return e == std::string::npos ? "/" : p.substr(0, e + 1); }
+struct jar_cookie { std::string domain, path, name, value; bool subdomains, secure, httponly; long long expires; };
+static bool parse_jar_line(const char *data, jar_cookie &c)   /* Netscape format: domain, subdomains, path, secure, expiry, name, value */
 {
-    if (!s || !cu_ready()) return;
-    std::string path, host = url_host(url, &path, nullptr), c = cookie;
-    std::string lc = c; for (char &ch : lc) ch = (char)tolower((unsigned char)ch);
-    if (lc.find("domain=") == std::string::npos) c += "; domain=" + host;   /* host-only cookie: curl needs the domain without a URL */
-    if (lc.find("path=") == std::string::npos) c += "; path=/";
-    pthread_mutex_lock(&s->jar_mu);
-    if (CURL *j = jar_handle(s)) cu.easy_setopt(j, CURLOPT_COOKIELIST, ("Set-Cookie: " + c).c_str());
-    pthread_mutex_unlock(&s->jar_mu);
+    std::string line = data, f[7];
+    c.httponly = !strncmp(line.c_str(), "#HttpOnly_", 10);
+    if (c.httponly) line = line.substr(10);
+    size_t pos = 0; int i = 0;
+    for (; i < 7 && pos <= line.size(); i++) { size_t t = i < 6 ? line.find('\t', pos) : std::string::npos; f[i] = line.substr(pos, t == std::string::npos ? std::string::npos : t - pos); if (t == std::string::npos) { i++; break; } pos = t + 1; }
+    if (i < 7) return false;
+    c.domain = !f[0].empty() && f[0][0] == '.' ? f[0].substr(1) : f[0];
+    c.subdomains = f[1] == "TRUE"; c.path = f[2]; c.secure = f[3] == "TRUE"; c.expires = atoll(f[4].c_str());
+    c.name = f[5]; c.value = f[6];
+    return true;
 }
-std::string tt_http_get_cookies(tt_http_share *s, const char *url)
+static bool domain_covers(const std::string &dom, const std::string &host)
 {
-    std::string r;
-    if (!s || !cu_ready()) return r;
-    bool secure; std::string path, host = url_host(url, &path, &secure);
+    return host == dom || (host.size() > dom.size() && !host.compare(host.size() - dom.size(), dom.size(), dom) && host[host.size() - dom.size() - 1] == '.');
+}
+static std::vector<jar_cookie> jar_list(tt_http_share *s)
+{
+    std::vector<jar_cookie> r;
     pthread_mutex_lock(&s->jar_mu);
     curl_slist *list = nullptr;
     if (CURL *j = jar_handle(s)) cu.easy_getinfo(j, CURLINFO_COOKIELIST, &list);
     pthread_mutex_unlock(&s->jar_mu);
-    time_t now = time(nullptr);
-    for (curl_slist *l = list; l; l = l->next) {   /* Netscape format: domain, subdomains, path, secure, expiry, name, value */
-        std::string line = l->data, f[7];
-        if (!strncmp(line.c_str(), "#HttpOnly_", 10)) line = line.substr(10);
-        size_t pos = 0; int i = 0;
-        for (; i < 7 && pos <= line.size(); i++) { size_t t = i < 6 ? line.find('\t', pos) : std::string::npos; f[i] = line.substr(pos, t == std::string::npos ? std::string::npos : t - pos); if (t == std::string::npos) { i++; break; } pos = t + 1; }
-        if (i < 7) continue;
-        std::string dom = f[0]; if (!dom.empty() && dom[0] == '.') dom = dom.substr(1);
-        bool match = host == dom || (f[1] == "TRUE" && host.size() > dom.size() && !host.compare(host.size() - dom.size(), dom.size(), dom) && host[host.size() - dom.size() - 1] == '.');
-        if (!match || path.compare(0, f[2].size(), f[2]) || (f[3] == "TRUE" && !secure)) continue;
-        long long exp = atoll(f[4].c_str());
-        if (exp && exp < now) continue;
-        if (!r.empty()) r += "; ";
-        r += f[5] + "=" + f[6];
-    }
+    jar_cookie c;
+    for (curl_slist *l = list; l; l = l->next) if (parse_jar_line(l->data, c)) r.push_back(c);
     if (list) cu.slist_free_all(list);
+    return r;
+}
+DWORD tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie, bool httponly_ok)
+{
+    if (!s || !cu_ready()) return 0;
+    std::string path, host = url_host(url, &path, nullptr), c = cookie, name, domain;
+    bool has_path = false, httponly = false;
+    for (size_t a = 0, i = 0; a <= c.size(); i++) {   /* "name=value; attr=x; flag" */
+        size_t e = c.find(';', a); if (e == std::string::npos) e = c.size();
+        std::string part = c.substr(a, e - a);
+        size_t l = part.find_first_not_of(' '), r = part.find_last_not_of(' ');
+        part = l == std::string::npos ? "" : part.substr(l, r - l + 1);
+        std::string key = part.substr(0, part.find('='));
+        for (char &ch : key) ch = (char)tolower((unsigned char)ch);
+        if (!i) name = part.find('=') == std::string::npos ? "" : part.substr(0, part.find('='));   /* "value" alone: nameless */
+        else if (key == "path") has_path = true;
+        else if (key == "httponly") httponly = true;
+        else if (key == "domain" && part.size() > 7) {
+            domain = part.substr(7);
+            for (char &ch : domain) ch = (char)tolower((unsigned char)ch);
+            if (domain[0] == '.') domain = domain.substr(1);
+        }
+        a = e + 1;
+    }
+    if (httponly && !httponly_ok) return 4317 /* ERROR_INVALID_OPERATION */;
+    if (!domain.empty() && !domain_covers(domain, host)) return ERROR_INVALID_PARAMETER;
+    if (!httponly_ok)
+        for (const jar_cookie &j : jar_list(s))
+            if (j.httponly && j.name == name && domain_covers(j.domain, host)) return 4317 /* ERROR_INVALID_OPERATION */;
+    if (domain.empty()) c += "; domain=" + host;   /* host-only cookie: curl needs the domain without a URL */
+    if (!has_path) c += "; path=" + path_dir(path);
+    pthread_mutex_lock(&s->jar_mu);
+    if (CURL *j = jar_handle(s)) cu.easy_setopt(j, CURLOPT_COOKIELIST, ("Set-Cookie: " + c).c_str());
+    pthread_mutex_unlock(&s->jar_mu);
+    return 0;
+}
+void tt_http_end_session_cookies(tt_http_share *s)
+{
+    if (!s || !cu_ready()) return;
+    pthread_mutex_lock(&s->jar_mu);
+    if (CURL *j = jar_handle(s)) cu.easy_setopt(j, CURLOPT_COOKIELIST, "SESS");   /* drops cookies without an expiry */
+    pthread_mutex_unlock(&s->jar_mu);
+}
+std::string tt_http_get_cookies(tt_http_share *s, const char *url, bool httponly_ok)
+{
+    std::string r;
+    if (!s || !cu_ready()) return r;
+    bool secure; std::string path, host = url_host(url, &path, &secure), dir = path_dir(path);
+    time_t now = time(nullptr);
+    for (const jar_cookie &c : jar_list(s)) {
+        bool match = host == c.domain || (c.subdomains && domain_covers(c.domain, host));
+        if (!match || dir.compare(0, c.path.size(), c.path) || (c.secure && !secure) || (c.httponly && !httponly_ok)) continue;
+        if (c.expires && c.expires < now) continue;
+        if (!r.empty()) r += "; ";
+        r += c.name.empty() ? c.value : c.name + "=" + c.value;
+    }
     return r;
 }
 
@@ -1277,17 +1329,49 @@ int tt_http_query(tt_http_req *r, DWORD level, const char *custom, DWORD *index,
 }
 static const char *const wday[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
 static const char *const mon[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+/* Windows' date parser (InternetTimeToSystemTime, WinHttpTimeToSystemTime, HTTP_QUERY_FLAG_SYSTEMTIME) is a lenient
+ * tokenizer, not RFC 1123 only: any non-alphanumeric run separates fields, weekday and month may be names or numbers,
+ * the order is RFC 1123/850 (wday day mon year h m s) or asctime (wday mon day h m s year), the weekday is the one
+ * written, a two-digit year is 1980-2079, and anything after the seconds ("GMT", "UTC", ";") is ignored.
+ * false (st untouched): fewer than seven fields or one out of range. */
 bool tt_http_parse_date(const char *s, tt_systemtime *st)
 {
-    struct tm tm = {};
-    const char *e = strptime(s, "%a, %d %b %Y %H:%M:%S", &tm);    /* RFC 1123 */
-    if (!e) { tm = {}; e = strptime(s, "%A, %d-%b-%y %H:%M:%S", &tm); }   /* RFC 850 */
-    if (!e) { tm = {}; e = strptime(s, "%a %b %d %H:%M:%S %Y", &tm); }   /* asctime */
-    if (!e) return false;
-    time_t t = timegm(&tm); gmtime_r(&t, &tm);
-    st->wYear = (WORD)(tm.tm_year + 1900); st->wMonth = (WORD)(tm.tm_mon + 1); st->wDayOfWeek = (WORD)tm.tm_wday; st->wDay = (WORD)tm.tm_mday;
-    st->wHour = (WORD)tm.tm_hour; st->wMinute = (WORD)tm.tm_min; st->wSecond = (WORD)tm.tm_sec; st->wMilliseconds = 0;
+    struct tok { const char *word; long num; } t[7];
+    int n = 0;
+    for (const char *p = s; *p && n < 7;) {
+        unsigned char c = (unsigned char)*p;
+        if (isalpha(c)) { t[n++] = { p, -1 }; while (isalpha((unsigned char)*p)) p++; }
+        else if (isdigit(c)) {
+            long x = 0;
+            for (; isdigit((unsigned char)*p); p++) if (x < 1000000) x = x * 10 + (*p - '0');
+            t[n++] = { nullptr, x };
+        } else p++;
+    }
+    if (n < 7) return false;
+    auto name = [](const tok &k, const char *const *names, int count, int base) -> long {
+        if (!k.word) return k.num;
+        for (int i = 0; i < count; i++) if (!strncasecmp(k.word, names[i], 3)) return i + base;
+        return -1;
+    };
+    long wd = name(t[0], wday, 7, 0), mo, d, y, h, mi, sec;
+    if (t[1].word) { mo = name(t[1], mon, 12, 1); d = t[2].num; h = t[3].num; mi = t[4].num; sec = t[5].num; y = t[6].num; }
+    else { d = t[1].num; mo = name(t[2], mon, 12, 1); y = t[3].num; h = t[4].num; mi = t[5].num; sec = t[6].num; }
+    if (wd < 0 || wd > 6 || mo < 1 || mo > 12 || d < 1 || d > 31 || y < 0 || y > 0xFFFF || h < 0 || h > 23 ||
+        mi < 0 || mi > 59 || sec < 0 || sec > 59)
+        return false;
+    if (y < 100) y += y < 80 ? 2000 : 1900;
+    *st = { (WORD)y, (WORD)mo, (WORD)wd, (WORD)d, (WORD)h, (WORD)mi, (WORD)sec, 0 };
     return true;
+}
+/* InternetTimeToSystemTime: start from the current UTC time (as Windows does), so a string that is not a full date
+ * still succeeds with what it has (WinHttpTimeToSystemTime fails instead: Windows 26100, tests/wave_820.c) */
+void tt_http_parse_time_api(const char *s, tt_systemtime *st)
+{
+    struct timespec ts; struct tm tm;
+    clock_gettime(CLOCK_REALTIME, &ts); gmtime_r(&ts.tv_sec, &tm);
+    *st = { (WORD)(tm.tm_year + 1900), (WORD)(tm.tm_mon + 1), (WORD)tm.tm_wday, (WORD)tm.tm_mday, (WORD)tm.tm_hour,
+            (WORD)tm.tm_min, (WORD)tm.tm_sec, (WORD)(ts.tv_nsec / 1000000) };
+    tt_http_parse_date(s, st);
 }
 void tt_http_format_date(const tt_systemtime *st, char out[64])
 {

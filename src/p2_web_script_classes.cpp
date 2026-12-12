@@ -6123,6 +6123,52 @@ static HRESULT script_raise_error(const std::shared_ptr<ScriptRuntimeState> &st,
                                   const std::u16string &help_file = {}, DWORD help_ctx = 0);
 static HRESULT script_eval_expr(ScriptDispatchObj *scope, const std::shared_ptr<ScriptRuntimeState> &st,
                                 const std::u16string &expr, VARIANT *out, int depth);
+/* JScript Number.prototype.toString(radix) for radix != 10: integer and fraction digits up to 64 characters; a
+ * number needing more is scaled into "d.ddd(e+N)" with N the radix exponent in decimal (as Windows' JScript) */
+static std::string number_to_radix(double d, int radix)
+{
+    static const char digs[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+    constexpr size_t MAX = 64;
+    std::string r;
+    bool neg = d < 0.0, scaled = false;
+    double val = fabs(d), log_r = 0.0;
+    for (;;) {
+        r.clear();
+        double integ = std::floor(val), frac = val - integ;
+        std::string ip;
+        if (integ == 0) ip = "0";
+        while (integ >= 1 && ip.size() < MAX) { ip.push_back(digs[(int)std::fmod(integ, radix)]); integ = std::floor(integ / radix); }
+        std::reverse(ip.begin(), ip.end());
+        r = ip;
+        if (r.size() < MAX) r.push_back('.');
+        while (frac > 0 && r.size() < MAX) {
+            frac *= radix;
+            int dg = (int)frac;
+            if (dg >= radix) dg = radix - 1;
+            r.push_back(digs[dg]);
+            frac -= dg;
+        }
+        if (r.size() >= MAX && !scaled) {
+            scaled = true;
+            log_r = std::floor(std::log(val) / std::log((double)radix));
+            double k = -log_r, k1 = std::floor(k / 2);   /* two factors: radix^1075 alone overflows for denormals */
+            double scaled_val = val * std::pow((double)radix, k1) * std::pow((double)radix, k - k1);
+            if (!std::isfinite(scaled_val) || scaled_val <= 0) { log_r = 0; break; }
+            val = scaled_val;
+            continue;
+        }
+        break;
+    }
+    while (!r.empty() && r.back() == '0' && r.find('.') != std::string::npos) r.pop_back();
+    if (!r.empty() && r.back() == '.') r.pop_back();
+    if (scaled && log_r != 0) {
+        char e[32];
+        snprintf(e, sizeof e, "(e%c%d)", log_r < 0 ? '-' : '+', (int)fabs(log_r));
+        r += e;
+    }
+    return neg ? "-" + r : r;
+}
+
 static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIANT *this_val,
                                      const std::vector<VARIANT> &args, VARIANT *out, IServiceProvider_ *sp);
 static HRESULT script_call_external_disp(const std::shared_ptr<ScriptRuntimeState> &st,
@@ -9777,20 +9823,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
             out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_to_string(nv, false));
             return S_OK;
         }
-        bool neg = d < 0.0;
-        double tr = fabs(std::trunc(d));
-        if (!(tr < 18446744073709551616.0)) {
-            VARIANT nv; script_set_number(&nv, d);
-            out->vt = VT_BSTR; out->bstrVal = alloc_bstr(script_to_string(nv, false));
-            return S_OK;
-        }
-        uint64_t u = (uint64_t)tr;
-        static const char *digs = "0123456789abcdefghijklmnopqrstuvwxyz";
-        std::string r;
-        if (u == 0) r = "0";
-        else { while (u > 0) { r.push_back(digs[u % (uint64_t)radix]); u /= (uint64_t)radix; } std::reverse(r.begin(), r.end()); }
-        if (neg) r.insert(r.begin(), '-');
-        out->vt = VT_BSTR; out->bstrVal = alloc_bstr(ascii_to_u16(r.c_str()));
+        out->vt = VT_BSTR; out->bstrVal = alloc_bstr(ascii_to_u16(number_to_radix(d, radix).c_str()));
         return S_OK;
     }
     case JSB_BOOL_TOSTRING:
@@ -10032,7 +10065,7 @@ static HRESULT script_invoke_builtin(ScriptDispatchObj *fn, int bid, const VARIA
         JsReMatchInfo mi;
         HRESULT rhr = (start_pos <= inp.size()) ? script_js_re_exec_at(pat, ic, ml, inp, start_pos, mi) : S_OK;
         if (FAILED(rhr)) { sd->Release(); return rhr; }
-        if (g) {
+        {   /* JScript sets lastIndex on every exec/test, global or not: the match end, 0 without a match */
             VARIANT lv; tt_VariantInit(&lv); lv.vt = VT_I4; lv.lVal = mi.matched ? (LONG)mi.end_u16 : 0;
             sd->set_member(u"lastIndex", lv, false);
         }
@@ -14637,7 +14670,15 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
             add_fn(c, u"parse", JSB_DATE_PARSE, fn_proto, 1);
             c->Release();
         }
-        if (auto *c = bind_ctor(u"RegExp", JSB_RE_CTOR, re_proto, 2)) c->Release();
+        if (auto *c = bind_ctor(u"RegExp", JSB_RE_CTOR, re_proto, 2)) {
+            /* the RegExp statics exist (empty) before the first match */
+            static const char16_t *const statics[] = { u"input", u"$_", u"leftContext", u"$`", u"rightContext", u"$'",
+                u"lastMatch", u"$&", u"lastParen", u"$+", u"$1", u"$2", u"$3", u"$4", u"$5", u"$6", u"$7", u"$8", u"$9" };
+            VARIANT ev; tt_VariantInit(&ev); ev.vt = VT_BSTR; ev.bstrVal = alloc_bstr(u"");
+            for (const char16_t *k : statics) c->set_member(k, ev, false, false, false, {}, false);
+            tt_VariantClear(&ev);
+            c->Release();
+        }
         if (auto *c = bind_ctor(u"Enumerator", JSB_ENUM_CTOR, enum_proto, 1)) c->Release();
 
         /* Math object */

@@ -19,8 +19,10 @@ struct tt_http_share_box;   /* refcounted CURLSH + cookie jar handle (rotates on
 tt_http_share *tt_http_share_global(void);
 tt_http_share *tt_http_share_new(void);
 void tt_http_share_free(tt_http_share *s);
-void tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie);   /* "name=value; path=/; ..." */
-std::string tt_http_get_cookies(tt_http_share *s, const char *url);              /* "a=1; b=2" */
+/* "name=value; path=/; ..." under WinINet's rules (see http.cpp); 0 or a Win32 error */
+DWORD tt_http_set_cookie(tt_http_share *s, const char *url, const char *cookie, bool httponly_ok);
+void tt_http_end_session_cookies(tt_http_share *s);   /* INTERNET_OPTION_END_BROWSER_SESSION */
+std::string tt_http_get_cookies(tt_http_share *s, const char *url, bool httponly_ok = false);   /* "a=1; b=2" */
 
 /* why a transfer failed; each API maps these to its own error numbers */
 enum tt_http_err { TT_HTTP_OK, TT_HTTP_NOLIB, TT_HTTP_URL, TT_HTTP_SCHEME, TT_HTTP_RESOLVE, TT_HTTP_CONNECT, TT_HTTP_TIMEOUT,
@@ -110,6 +112,7 @@ void tt_ws_free(tt_ws_conn *c);
 /* response/request header lookup by WinINet/WinHTTP query level. 0 ok, 1 not found, 2 bad level */
 int tt_http_query(tt_http_req *r, DWORD level, const char *custom, DWORD *index, std::string &out);
 bool tt_http_parse_date(const char *s, tt_systemtime *st);
+void tt_http_parse_time_api(const char *s, tt_systemtime *st);   /* never fails; see http.cpp */
 void tt_http_format_date(const tt_systemtime *st, char out[64]);
 /* add/replace request headers from "Name: value\r\n..." with HTTP_ADDREQ_FLAG_* semantics; false: rejected */
 bool tt_http_add_headers(std::vector<std::pair<std::string, std::string>> &h, const std::string &text, DWORD flags);

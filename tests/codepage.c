@@ -528,9 +528,9 @@ static void test_acp_sweep(UINT cp)
         n = sizeof a;
         CHECK(InternetGetCookieA("http://sweep.invalid/", "c96", a, &n) && !strcmp(a, v));
         WCHAR vw[32]; swprintf(vw, 32, L"c97=%ls", uniW);
-        CHECK(InternetSetCookieW(L"http://sweep.invalid/", NULL, vw));
+        CHECK(InternetSetCookieW(L"http://sweep2.invalid/", NULL, vw));   /* own host: Windows ignores the cookie name */
         n = sizeof a;
-        CHECK(InternetGetCookieA("http://sweep.invalid/", "c97", a, &n) && !strncmp(a, "c97=", 4) && !strcmp(a + 4, uniA));
+        CHECK(InternetGetCookieA("http://sweep2.invalid/", "c97", a, &n) && !strncmp(a, "c97=", 4) && !strcmp(a + 4, uniA));
         /* InternetCreateUrlA: the host back in the ANSI code page */
         URL_COMPONENTSA uc; memset(&uc, 0, sizeof uc); uc.dwStructSize = sizeof uc;
         char host[16]; snprintf(host, sizeof host, "h%s", uniA);

@@ -639,6 +639,10 @@ static void url_tests(void)
     WCHAR t[WINHTTP_TIME_FORMAT_BUFSIZE / sizeof(WCHAR)];
     CHECK(WinHttpTimeFromSystemTime(&st, t) && !wcscmp(t, L"Thu, 29 Feb 2024 13:05:09 GMT"), "time format");
     CHECK(WinHttpTimeToSystemTime(t, &back) && back.wYear == 2024 && back.wMonth == 2 && back.wDay == 29 && back.wSecond == 9, "time parse");
+    /* lenient like Windows: asctime order, two-digit year; NULL is the only failure */
+    CHECK(WinHttpTimeToSystemTime(L"Thu Feb 29 13:05:09 24", &back) && back.wYear == 2024 && back.wDay == 29 && back.wHour == 13, "asctime parse");
+    SetLastError(0xdead);
+    CHECK(!WinHttpTimeToSystemTime(NULL, &back) && GetLastError() == ERROR_INVALID_PARAMETER, "NULL time");
     WINHTTP_CURRENT_USER_IE_PROXY_CONFIG ie;
     CHECK(WinHttpGetIEProxyConfigForCurrentUser(&ie), "ie proxy config");
 }

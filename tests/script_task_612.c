@@ -609,6 +609,20 @@ static void test_jscript(void)
         CHECK(ASP_ParseScriptText(parse, L"2000000000 + 2000000000", NULL, NULL, NULL, 0, 0, SCRIPTTEXT_ISEXPRESSION, &ev, NULL) == S_OK &&
               V_VT(&ev) == VT_R8 && V_R8(&ev) == 4000000000.0, "JS out-of-range int32 promoted to VT_R8");
         VariantClear(&ev);
+        /* Wave 828: radix digits with a fraction, a denormal in radix 2 (scaling overflowed), lastIndex on a
+         * non-global exec, RegExp statics empty before any match */
+        CHECK(ASP_ParseScriptText(parse, L"typeof RegExp.$1 + RegExp.lastMatch", NULL, NULL, NULL, 0, 0, SCRIPTTEXT_ISEXPRESSION, &ev, NULL) == S_OK &&
+              V_VT(&ev) == VT_BSTR && !wcscmp(V_BSTR(&ev), L"string"), "JS RegExp statics empty");
+        VariantClear(&ev);
+        CHECK(ASP_ParseScriptText(parse, L"(255.5).toString(16)", NULL, NULL, NULL, 0, 0, SCRIPTTEXT_ISEXPRESSION, &ev, NULL) == S_OK &&
+              V_VT(&ev) == VT_BSTR && !wcscmp(V_BSTR(&ev), L"ff.8"), "JS toString(16) fraction");
+        VariantClear(&ev);
+        CHECK(ASP_ParseScriptText(parse, L"(5e-324).toString(2).length > 0", NULL, NULL, NULL, 0, 0, SCRIPTTEXT_ISEXPRESSION, &ev, NULL) == S_OK &&
+              V_VT(&ev) == VT_BOOL && V_BOOL(&ev), "JS denormal toString(2)");
+        VariantClear(&ev);
+        CHECK(ASP_ParseScriptText(parse, L"(function(){ var r = /a/; r.exec('xa'); var x = r.lastIndex; r.test('b'); return x * 10 + r.lastIndex; })()",
+              NULL, NULL, NULL, 0, 0, SCRIPTTEXT_ISEXPRESSION, &ev, NULL) == S_OK && V_VT(&ev) == VT_I4 && V_I4(&ev) == 20, "JS non-global lastIndex");
+        VariantClear(&ev);
         CHECK(ASP_ParseScriptText(parse, L"/* unclosed comment", NULL, NULL, NULL, 0, 0, 0, NULL, NULL) == S_OK, "JS unclosed /* safe");
         CHECK(FAILED(ASP_ParseScriptText(parse, L"function rec() { rec(); } rec();", NULL, NULL, NULL, 0, 0, 0, NULL, NULL)),
               "JS infinite recursion capped cleanly without stack overflow");

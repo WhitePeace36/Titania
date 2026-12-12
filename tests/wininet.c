@@ -134,8 +134,9 @@ static void sync_tests(HINTERNET s)
     /* InternetGetCookie sizes as on Windows: the size asked for in bytes (NUL included; W: twice the
      * characters), the size returned with the cookie in characters, NUL included */
     {
-        WCHAR wbase[128];
-        MultiByteToWideChar(CP_ACP, 0, base, -1, wbase, 128);
+        /* own host: Windows ignores the cookie name argument, so the URL must hold only this cookie */
+        const WCHAR *wbase = L"http://wck.test/";
+        const char *cbase = "http://wck.test/";
         CHECK(InternetSetCookieW(wbase, L"wck", L"val123"), "InternetSetCookieW");
         const DWORD chars = (DWORD)wcslen(L"wck=val123") + 1;
         DWORD wlen = 0;
@@ -151,13 +152,13 @@ static void sync_tests(HINTERNET s)
               "InternetGetCookieW exact '%ls' len=%lu", wbuf, exact);
         char abuf[32];
         DWORD alen = 0;
-        CHECK(InternetGetCookieA(base, "wck", NULL, &alen) && alen == chars, "InternetGetCookieA NULL size %lu", alen);
+        CHECK(InternetGetCookieA(cbase, "wck", NULL, &alen) && alen == chars, "InternetGetCookieA NULL size %lu", alen);
         alen = chars - 1;
         SetLastError(0xdead);
-        CHECK(!InternetGetCookieA(base, "wck", abuf, &alen) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && alen == chars,
+        CHECK(!InternetGetCookieA(cbase, "wck", abuf, &alen) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && alen == chars,
               "InternetGetCookieA short buf err=%lu need=%lu", GetLastError(), alen);
         alen = sizeof abuf;
-        CHECK(InternetGetCookieA(base, "wck", abuf, &alen) && !strcmp(abuf, "wck=val123") && alen == chars,
+        CHECK(InternetGetCookieA(cbase, "wck", abuf, &alen) && !strcmp(abuf, "wck=val123") && alen == chars,
               "InternetGetCookieA '%s' len=%lu", abuf, alen);
         DWORD exlen = 0;
         CHECK(InternetGetCookieExW(wbase, L"wck", NULL, &exlen, 0, NULL) && exlen == chars * sizeof(WCHAR),
@@ -2285,6 +2286,92 @@ static void legacy_566_tests(HINTERNET s)
 }
 
 
+/* Wave 828: Windows contracts behind the Wine wininet conformance fixes (no network needed). */
+static void conf_828_tests(HINTERNET s)
+{
+    char buf[256];
+    DWORD len, v;
+    BOOL ok;
+
+    /* cookie name argument is ignored; httponly needs the flag; foreign domain rejected */
+    CHECK(InternetSetCookieA("http://c828.test/", NULL, "p=1") && InternetSetCookieA("http://c828.test/", NULL, "q=2"), "set p, q");
+    len = sizeof buf;
+    CHECK(InternetGetCookieA("http://c828.test/", "p", buf, &len) && strstr(buf, "p=1") && strstr(buf, "q=2"), "name ignored '%s'", buf);
+    SetLastError(0xdead);
+    CHECK(!InternetSetCookieA("http://c828.test/", NULL, "h=1; httponly") && GetLastError() == ERROR_INVALID_OPERATION, "httponly without flag");
+    CHECK(InternetSetCookieExA("http://c828.test/", NULL, "h=1; httponly", INTERNET_COOKIE_HTTPONLY, 0) == COOKIE_STATE_ACCEPT, "httponly with flag");
+    len = sizeof buf;
+    CHECK(InternetGetCookieA("http://c828.test/", NULL, buf, &len) && !strstr(buf, "h=1"), "httponly hidden '%s'", buf);
+    len = sizeof buf;
+    CHECK(InternetGetCookieExA("http://c828.test/", NULL, buf, &len, INTERNET_COOKIE_HTTPONLY, NULL) && strstr(buf, "h=1"), "httponly shown '%s'", buf);
+    SetLastError(0xdead);
+    CHECK(!InternetSetCookieA("http://c828.test/", NULL, "d=1; domain=other.test") && GetLastError() == ERROR_INVALID_PARAMETER, "foreign domain");
+    SetLastError(0xdead);
+    CHECK(!InternetSetCookieA("http://c828.test/", "n", NULL) && GetLastError() == ERROR_INVALID_PARAMETER, "NULL data");
+    len = sizeof buf;
+    SetLastError(0xdead);
+    CHECK(!InternetGetCookieA("http://none828.test/", NULL, buf, &len) && GetLastError() == ERROR_NO_MORE_ITEMS && !len, "no cookies len %lu", len);
+
+    /* HTTP dates: lenient parsing, asctime order, failure still TRUE */
+    SYSTEMTIME st;
+    CHECK(InternetTimeToSystemTimeA("Fri, 07 Jan 2005 12:06:35 GMT", &st, 0) && st.wYear == 2005 && st.wMonth == 1 && st.wDay == 7 && st.wHour == 12 && st.wDayOfWeek == 5, "rfc1123");
+    CHECK(InternetTimeToSystemTimeA(" fri jan 7 12 06 35 2005", &st, 0) && st.wYear == 2005 && st.wDay == 7 && st.wSecond == 35, "asctime %u-%u", st.wYear, st.wDay);
+    CHECK(InternetTimeToSystemTimeA("garbage", &st, 0), "garbage still TRUE");
+    SetLastError(0xdead);
+    CHECK(!InternetTimeFromSystemTimeA(&st, 1, buf, sizeof buf) && GetLastError() == ERROR_INVALID_PARAMETER, "rfc 1");
+    SetLastError(0xdead);
+    CHECK(!InternetTimeFromSystemTimeA(&st, INTERNET_RFC1123_FORMAT, buf, 29) && GetLastError() == ERROR_INSUFFICIENT_BUFFER, "size 29");
+
+    /* global options: per-server connection limit, error mask, policy, timeouts inherited by children */
+    len = sizeof v;
+    CHECK(InternetQueryOptionA(NULL, INTERNET_OPTION_MAX_CONNS_PER_SERVER, &v, &len) && v, "max conns %lu", v);
+    DWORD old = v, zero = 0, five = 5;
+    SetLastError(0xdead);
+    CHECK(!InternetSetOptionA(NULL, INTERNET_OPTION_MAX_CONNS_PER_SERVER, &zero, 4) && GetLastError() == ERROR_BAD_ARGUMENTS, "max conns 0");
+    SetLastError(0xdead);
+    CHECK(!InternetSetOptionA(NULL, INTERNET_OPTION_MAX_CONNS_PER_SERVER, &five, 3) && GetLastError() == ERROR_INTERNET_BAD_OPTION_LENGTH, "max conns len 3");
+    SetLastError(0xdead);
+    CHECK(!InternetSetOptionA(s, INTERNET_OPTION_MAX_CONNS_PER_SERVER, &five, 4) && GetLastError() == ERROR_INTERNET_INVALID_OPERATION, "max conns on handle");
+    len = sizeof v;
+    CHECK(InternetSetOptionA(NULL, INTERNET_OPTION_MAX_CONNS_PER_SERVER, &five, 4) && InternetQueryOptionA(NULL, INTERNET_OPTION_MAX_CONNS_PER_SERVER, &v, &len) && v == 5, "max conns 5: %lu", v);
+    InternetSetOptionA(NULL, INTERNET_OPTION_MAX_CONNS_PER_SERVER, &old, 4);
+    SetLastError(0xdead);
+    CHECK(!InternetSetOptionA(NULL, INTERNET_OPTION_ERROR_MASK, &zero, 4) && GetLastError() == ERROR_INTERNET_INCORRECT_HANDLE_TYPE, "error mask NULL");
+    v = 0x10;
+    SetLastError(0xdead);
+    CHECK(!InternetSetOptionA(s, INTERNET_OPTION_ERROR_MASK, &v, 4) && GetLastError() == ERROR_INVALID_PARAMETER, "error mask bits");
+    len = sizeof buf;
+    SetLastError(0xdead);
+    CHECK(!InternetQueryOptionA(NULL, INTERNET_OPTION_POLICY, buf, &len) && GetLastError() == ERROR_INVALID_PARAMETER, "policy");
+    HINTERNET ss = InternetOpenA("t828", INTERNET_OPEN_TYPE_DIRECT, NULL, NULL, 0);
+    v = 1234;
+    SetLastError(0xdead);
+    CHECK(!InternetSetOptionA(ss, INTERNET_OPTION_RECEIVE_TIMEOUT, &v, 2) && GetLastError() == ERROR_INTERNET_BAD_OPTION_LENGTH, "timeout len 2");
+    CHECK(InternetSetOptionA(ss, INTERNET_OPTION_RECEIVE_TIMEOUT, &v, 4), "set timeout");
+    HINTERNET cc = InternetConnectA(ss, "c828.test", 80, NULL, NULL, INTERNET_SERVICE_HTTP, 0, 0);
+    v = 0; len = sizeof v;
+    CHECK(cc && InternetQueryOptionA(cc, INTERNET_OPTION_RECEIVE_TIMEOUT, &v, &len) && v == 1234, "inherited timeout %lu", v);
+    InternetCloseHandle(cc);
+
+    /* InternetCrackUrl: absent parts are NULL (pointer mode); file drive URLs become DOS paths (buffer mode) */
+    URL_COMPONENTSA uc = { sizeof uc };
+    uc.dwUserNameLength = uc.dwPasswordLength = uc.dwExtraInfoLength = uc.dwHostNameLength = 1;
+    CHECK(InternetCrackUrlA("http://host828/p", 0, 0, &uc) && !uc.lpszUserName && !uc.lpszPassword && !uc.lpszExtraInfo && uc.dwHostNameLength == 7,
+          "absent parts user %p extra %p", uc.lpszUserName, uc.lpszExtraInfo);
+    char path[64];
+    URL_COMPONENTSA fc = { sizeof fc };
+    fc.lpszUrlPath = path; fc.dwUrlPathLength = sizeof path;
+    fc.dwHostNameLength = 1;
+    CHECK(InternetCrackUrlA("file:///C:/dir%20x/f.txt", 0, 0, &fc) && !strcmp(path, "C:\\dir x\\f.txt") && !fc.lpszHostName,
+          "file drive path '%s'", path);
+
+    /* InternetOpenUrl: unknown scheme vs malformed URL */
+    SetLastError(0xdead);
+    ok = InternetOpenUrlA(ss, "nosuchscheme", NULL, 0, 0, 0) != NULL;
+    CHECK(!ok && GetLastError() == ERROR_INTERNET_UNRECOGNIZED_SCHEME, "no scheme");
+    InternetCloseHandle(ss);
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) { printf("usage: wininet PORT\n"); return 2; }
@@ -2306,6 +2393,7 @@ int main(int argc, char **argv)
     hhctrl_tests();
     test_topic_432_stubs();
     legacy_566_tests(s);
+    conf_828_tests(s);
     InternetCloseHandle(s);
     async_tests();
     crack_tests();
