@@ -601,3 +601,5 @@ gen/gen_ntstatus_map.py   NONE
 # Wave 834 (game-log parity): KiUserExceptionDispatcher/KiUserApcDispatcher machine frames, the off-TEB exit trace
 tests/wave_834.c          ^wave_834\b
 src/instrcb.cpp           ^wave_834\b
+tests/wave_837.c          ^wave_837\b
+src/builtin_programs.cpp ^wave_837\b

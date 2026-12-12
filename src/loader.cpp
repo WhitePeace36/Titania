@@ -3358,7 +3358,9 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
     char wp[MAX_PATH];
     /* the directory of the file it stands for: a 32-bit process's builtins are SysWOW64's, as Windows names them in a WOW64
      * process (bug: system32 there, while GetSystemWow64Directory and the files on disk say SysWOW64) */
-    snprintf(wp, sizeof wp, TT_64 ? "C:\\windows\\system32\\%s" : "C:\\windows\\SysWOW64\\%s", m->name);
+    extern bool tt_builtin_in_wbem(const char *lname);   /* builtin_programs.cpp: WMI's in system32\wbem, as on Windows */
+    snprintf(wp, sizeof wp, TT_64 ? "C:\\windows\\system32\\%s%s" : "C:\\windows\\SysWOW64\\%s%s",
+             tt_builtin_in_wbem(lname_noext) ? "wbem\\" : "", m->name);
     char *sf = stands_for ? tt_unix_to_win(stands_for) : nullptr;   /* the game's file it replaces: GetModuleFileName names that */
     m->win_path = tt_u2w(sf ? sf : wp, -1);
     free(sf);
@@ -4121,6 +4123,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
         *err = ERROR_MOD_NOT_FOUND;
         TT_TRACE("module %s not found\n", name);
     }
+    bool sys_file = new_builtin && m && !ags_file;   /* its FullDllName a system32 file, not the game's it replaces */
     free(ags_file);
     /* Ensure pure builtin forwarder targets referenced in synthetic PE EAT forwarder strings are loaded
      * so manual EAT forwarder resolvers calling GetModuleHandle("SHCORE"/"DBGHELP"/"IPHLPAPI"/"USER32")
@@ -4151,6 +4154,7 @@ tt_module *tt_load_library(const char *name, DWORD *err)
      * before its DComp device: review 107 R-L7). A load-time import (or a load from a DllMain at process start: this
      * runs inside the start's pthread_once, LoadLibrary would wait for it): at its first DComp device. */
     if (new_builtin && !strcmp(lname, "dcomp") && __atomic_load_n(&processes_attached, __ATOMIC_ACQUIRE)) { extern void tt_dcomp_attach(void); tt_dcomp_attach(); }
+    if (sys_file) { extern void tt_builtin_image_ensure(const char *lname); tt_builtin_image_ensure(lname); }   /* builtin_programs.cpp */
     return m;
 }
 

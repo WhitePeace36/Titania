@@ -2010,6 +2010,7 @@ run "wave_832 (Wave 832: pre-Vista programs' frames and padded border, AdjustWin
 run "wave_833 (Wave 833: VBScript host calls get variables by reference, MsgBox constants, Chr/Asc/CStr, script engine IObjectSafety, GetIDsOfNames with argument names; msxml3 XSLPattern with SelectionNamespaces prefixes, XDR schema data types, typed values and validation; dsound SetFX with an application DMO)" "WAVE_833 OK" env PIPEWIRE_REMOTE=titania-no-such-server WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania wave_833.exe
 run "wave_834 (Wave 834: x64 KiUserExceptionDispatcher MACHINE_FRAME at rsp + 0x590 and its ALLOC_LARGE + PUSH_MACHFRAME unwind to the fault, KiUserApcDispatcher MACHINE_FRAME)" "WAVE_834 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_834.exe
 run "wave_834 offstack (NtTerminateProcess on a heap stack outside the TEB's bounds: TITANIA_DEBUG=1's exit trace scans 4 KiB of it)" "innermost first): wave_834.exe+" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_DEBUG=1 ../titania wave_834.exe offstack
+run "wave_837 (Wave 837: every loaded builtin's FullDllName a PE file of its architecture on disk (xinput1_3, winevulkan, atiadlxx, wbem\\wbemprox), NtCreateFile/NtOpenFile of \\??\\C: with FILE_NON_DIRECTORY_FILE open the volume)" "WAVE_837 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_837.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

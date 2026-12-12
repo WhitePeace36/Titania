@@ -629,8 +629,12 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     static const DWORD win_disp[6] = { 2 /* SUPERSEDE: CREATE_ALWAYS */, 3 /* OPEN: OPEN_EXISTING */, 1 /* CREATE: CREATE_NEW */,
                                        4 /* OPEN_IF: OPEN_ALWAYS */, 5 /* OVERWRITE: TRUNCATE_EXISTING */, 2 /* OVERWRITE_IF: CREATE_ALWAYS */ };
     if (disp > 5) return io->Status = ST_INVALID_PARAMETER;
-    DWORD before = gfa((const WCHAR *)path.c_str());
-    bool exists = before != 0xFFFFFFFF || istarts(path, "\\\\.\\"), is_dir = before != 0xFFFFFFFF && (before & 0x10);   /* a device exists */
+    /* a device ("\\.\C:", "\\.\PhysicalDrive0", the volume "\\?\Volume{G}" without '\'): exists, its driver (CreateFileW,
+     * diskdev.cpp) decides; never the attributes of the drive's root (bug: "\??\C:" with FILE_NON_DIRECTORY_FILE was
+     * STATUS_FILE_IS_A_DIRECTORY, XignCode's volume open in Black Desert) */
+    bool dev = istarts(path, "\\\\.\\") || (istarts(path, "\\\\?\\Volume{") && path.size() == 48);
+    DWORD before = dev ? 0xFFFFFFFF : gfa((const WCHAR *)path.c_str());
+    bool exists = before != 0xFFFFFFFF || dev, is_dir = before != 0xFFFFFFFF && (before & 0x10);
     if ((opts & 0x40 /* FILE_NON_DIRECTORY_FILE */) && is_dir) return io->Status = ST_FILE_IS_A_DIRECTORY;
     if ((opts & 0x1 /* FILE_DIRECTORY_FILE */) && exists && !is_dir) return io->Status = ST_NOT_A_DIRECTORY;
     DWORD flags = (attrs & 0x7fff) | 0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS: directories open too */;

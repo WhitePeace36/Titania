@@ -650,6 +650,8 @@ char tt_loader::dll_override(const char *lname)
 
 /* a builtin DLL name (lowercase, without .dll): version.dll synthesises version resources for these */
 bool tt_is_builtin_dll(const char *lname) { return builtin_group(lname) != NULL; }
+/* any builtin's name, also one served only while something is installed: an image file of it is Titania's */
+bool tt_is_builtin_name(const char *lname) { return builtin_group(lname, false) != NULL; }
 
 void tt_loader::base_name_lower(const char *in, char *out, size_t outsz, bool strip_ext)
 {

@@ -96,7 +96,7 @@ bool is_kernel_stub_file(const char *file)
 }
 /* the builtins (src/loader_builtin.cpp's builtins[], always served by Titania) Windows 10 has in system32, other than
  * the stub DLLs: their images. Not the DirectX redistributable's xinput1_1-1_3 (an installer looks for them), not
- * winevulkan or the "winspool" alias. */
+ * winevulkan or the "winspool" alias: those, and every other builtin, get theirs once loaded (tt_builtin_image_ensure). */
 const char *const image_dlls[] = {
     "ntdll", "kernel32", "kernelbase", "advapi32", "sechost", "powrprof", "version", "psapi", "userenv", "profapi", "pdh", "loadperf", "cfgmgr32", "netapi32", "dsrole", "netutils", "wkscli", "srvcli", "logoncli", "samcli",
     "winsta", "vssapi", "tbs", "virtdisk", "cldapi", "vdmdbg", "srclient", "wofutil", "atl", "atlthunk",
@@ -696,6 +696,34 @@ void tt_builtin_images_install(const char *prefix)
     if (!ok || rename(p, stamp)) unlink(p);
 }
 
+/* WMI's builtins live in system32\wbem, as on Windows: their FullDllName (loader.cpp builtin_module) and image files */
+bool tt_builtin_in_wbem(const char *lname)
+{
+    for (const char *d : wbem_image_dlls) if (!strcmp(lname, d)) return true;
+    return false;
+}
+
+/* The image file of the builtin lname (lowercase, no .dll) just loaded, where its FullDllName names it, when no file of
+ * that name is there: programs open every loaded module's file (bug: XignCode's integrity scan failed on xinput1_3,
+ * winevulkan and atiadlxx, error E019100B in Black Desert). Only once loaded: a fresh prefix still has no xinput1_1-1_3
+ * for the DirectX installer, no atiadlxx without an AMD GPU. A file there (a native DLL) stays; an unwritable prefix:
+ * nothing, the load goes on. */
+void tt_builtin_image_ensure(const char *lname)
+{
+    extern bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out);   /* loader.cpp */
+    extern bool tt_syscall_stubs_active(void);
+    for (const char *d : stub_dlls) if (!strcmp(lname, d)) return;   /* their stub file, never an image */
+    for (const char *d : resource_dlls) if (!strcmp(lname, d)) return;
+    if (TT_64 && !strcmp(lname, "ntdll") && !tt_syscall_stubs_active()) return;   /* its file needs the stubs */
+    char rel[256], p[4096];
+    if ((size_t)snprintf(rel, sizeof rel, "drive_c/windows/%s/%s%s", TT_64 ? "system32" : "SysWOW64",
+                         tt_builtin_in_wbem(lname) ? "wbem/" : "", image_file(lname).c_str()) >= sizeof rel) return;
+    struct stat st;
+    if (!*tt_prefix_path(p, sizeof p, nullptr, rel) || !lstat(p, &st)) return;   /* in any case: a native DLL is found */
+    std::vector<uint8_t> img;
+    if (tt_builtin_image_file(lname, img)) write_image(p, img);
+}
+
 /* titania --builtin NAME (Wine's command line, the Steam tool's files/bin/wine): the stub of the builtin program NAME
  * ("msiexec", "MSIEXEC.EXE") under prefix, for this runtime's architecture, in buf; false for any other name. The
  * launcher, setup and service programs are started by Titania itself and are not named here ("" in buf when the
@@ -766,7 +794,14 @@ bool tt_builtin_image_at(const char *unix_path)
         size_t n = strlen(d);
         if (!strncasecmp(base, d, n) && (has_file_ext(d) ? !base[n] : !strcasecmp(base + n, ".dll"))) return file_is_image(unix_path);
     }
-    return false;
+    /* any other builtin's (tt_builtin_image_ensure), also one served only while something is installed (atiadlxx) */
+    extern bool tt_is_builtin_name(const char *lname);   /* loader_builtin.cpp */
+    char stem[128];
+    size_t n = strlen(base);
+    if (n >= sizeof stem) return false;
+    for (size_t i = 0; i <= n; i++) stem[i] = (char)tolower((unsigned char)base[i]);
+    if (n > 4 && !strcmp(stem + n - 4, ".dll")) stem[n - 4] = 0;
+    return tt_is_builtin_name(stem) && file_is_image(unix_path);
 }
 
 /* a file Titania writes itself whatever its name: a builtin's stub (program or DLL, for the file name it has) or image
