@@ -379,7 +379,7 @@ RTree gp::rn_transform(const RTree &t, const GpMatrix &m)
                 break;
             }
             RNode n;
-            n.kind = RN_COMBINE; n.op = f.node->op; n.size = f.node->size;
+            n.kind = RN_COMBINE; n.op = f.node->op; n.swapped = f.node->swapped; n.size = f.node->size;
             n.a = std::move(f.left); n.b = std::move(res);
             res = mk(std::move(n));
             st.pop_back();

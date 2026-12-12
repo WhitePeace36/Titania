@@ -935,6 +935,20 @@ static void test_wine_contracts(void)
     CHECK(v == 0x10000001 /* RegionDataPath */);
     GdipDeleteRegion(rg);
     DeleteObject(h);
+    /* rev-831: a small region excluding a bigger one is stored swapped; a translate kept the swapped op but dropped
+     * the flag, so the data then said Complement */
+    GpRegion *big = NULL;
+    GpRectF r3 = { 20, 20, 5, 5 };
+    EXPECT(GdipCreateRegionRect(&r1, &big), Ok);
+    EXPECT(GdipCombineRegionRect(big, &r3, CombineModeUnion), Ok);
+    EXPECT(GdipCreateRegionRect(&r2, &rg), Ok);
+    EXPECT(GdipCombineRegionRegion(rg, big, CombineModeExclude), Ok);
+    EXPECT(GdipTranslateRegion(rg, 3, 4), Ok);
+    EXPECT(GdipGetRegionData(rg, buf, sizeof buf, &got), Ok);
+    memcpy(&v, buf + 16, 4);
+    CHECK(got > 20 && v == CombineModeExclude);
+    GdipDeleteRegion(rg);
+    GdipDeleteRegion(big);
 
     /* world bounds: fewer than 2 points have none; a 2-point line widens by half the pen */
     GpRectF b;
