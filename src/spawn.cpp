@@ -54,7 +54,11 @@ uint32_t tt_parent_pid(void)
     /* a session-0 process no CreateProcess started: a service host the SCM ran (services.cpp spawn_service_host), on
      * Windows services.exe's child, never the program whose call started it (rev-829: svchost.exe listed as the game's) */
     if (tt_session0) return 0;
-    return initial_ppid ? initial_ppid : (uint32_t)getppid();
+    /* a top-level process: the process that started us only while a program can open it (a Titania process, or a host
+     * one proclist.cpp shows on purpose), else none, as under Proton. Bug: the id of a hidden host process sent a walk up
+     * InheritedFromUniqueProcessId into a failing OpenProcess (THE FINALS, ARC Raiders: crash on the NULL result) */
+    uint32_t pp = initial_ppid ? initial_ppid : (uint32_t)getppid();
+    return tt_process_scope(pp) != TT_SCOPE_NONE ? pp : 0;
 }
 uint32_t tt_host_parent_pid(uint64_t *start)
 {
@@ -2277,9 +2281,10 @@ int tt_spawn_query(HANDLE h, DWORD *pid, DWORD *ppid, DWORD *status)
     tt_object *o = any.get();
     if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && pidfd_readable(o->u.process.pidfd, 0))
         process_finish(o, false);
+    DWORD self_ppid = tt_process_is_self(o) ? (DWORD)tt_parent_pid() : 0;   /* (takes the process list's locks: not under o's) */
     tt_obj_lock(o);
     *pid = (DWORD)o->u.process.pid;
-    *ppid = tt_process_is_self(o) ? (DWORD)tt_parent_pid() : (DWORD)o->u.process.ppid;
+    *ppid = tt_process_is_self(o) ? self_ppid : (DWORD)o->u.process.ppid;
     *status = o->u.process.exited ? o->u.process.status : STILL_ACTIVE_;
     tt_obj_unlock(o);
     return 0;

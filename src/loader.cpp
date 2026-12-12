@@ -11,6 +11,7 @@
 #include "builtin_image.h"
 #include <sys/random.h>
 #include <sys/uio.h>
+#include <dlfcn.h>
 #include <errno.h>
 
 static ssize_t pread_eintr(int fd, void *buf, size_t n, off_t off)
@@ -4718,7 +4719,8 @@ void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned
     static int done;
     if (!tt_debug || __atomic_exchange_n(&done, 1, __ATOMIC_ACQ_REL)) return;
     char c[96];
-    tt_code_name(caller, c, sizeof c);
+    if (caller) tt_code_name(caller, c, sizeof c);
+    else snprintf(c, sizeof c, "a null return address (a jump)");
     tt_log("%s(%p, %u) from %s, thread %u\n", what, h, code, c, (unsigned)syscall(SYS_gettid));
     /* the stack's bounds from the TEB: a thread without one (Titania's own) has no program frames (review 258 L5) */
     uintptr_t lo = 0, hi = 0;
@@ -4740,16 +4742,26 @@ void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned
         ssize_t got = process_vm_readv(getpid(), &l, 1, r, first < sizeof trace_exit_off_teb ? 2 : 1, 0);
         if (got > 0) { w = off_teb; nw = (size_t)got / sizeof(void *); }
     }
+    tt_log("  stack scanned: %s, sp %p, %zu words\n", !nw ? "none (no program stack)" : w == trace_exit_off_teb ? "a copy from sp off the TEB's stack" : "the TEB's stack", (void *)sp, nw);
     if (nw) {
-        std::string line = "  stack (return addresses into program modules, innermost first):";
+        std::string line = "  stack (return addresses into program modules, innermost first):";   /* (and executable heap memory: [region]) */
         int found = 0;
         static exec_ranges x;   /* once per process (done): not on the stack being scanned, no 800 bytes more of it */
         x.base = nullptr;
         for (size_t i = 0; i < nw && found < 24; i++) {
             const void *v = w[i];
-            bool pe = tt::with_module_by_addr(v, [&](tt_module *m) { return m && !m->builtin && in_exec_section(m, v, x); });
-            if (!pe) continue;
-            tt_code_name(v, c, sizeof c);
+            bool mod = false;
+            bool pe = tt::with_module_by_addr(v, [&](tt_module *m) { mod = m; return m && !m->builtin && in_exec_section(m, v, x); });
+            if (pe) tt_code_name(v, c, sizeof c);
+            else {
+                /* executable memory of no module (BO4's trampolines on the heap): with its region; not the runtime's code */
+                struct dl_find_object o;
+                struct { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; SIZE_T RegionSize; DWORD State, Protect, Type; } mbi;   /* MEMORY_BASIC_INFORMATION */
+                DWORD err;
+                if (mod || (uintptr_t)v < 0x10000 || !_dl_find_object((void *)v, &o)) continue;
+                if (!tt_virtual_query(v, &mbi, sizeof mbi, &err) || mbi.State != 0x1000 /* MEM_COMMIT */ || !(mbi.Protect & 0xF0 /* PAGE_EXECUTE* */)) continue;
+                snprintf(c, sizeof c, "%p[region %p+%#zx prot %#x]", v, mbi.BaseAddress, (size_t)mbi.RegionSize, (unsigned)mbi.Protect);
+            }
             line += ' '; line += c;
             found++;
         }

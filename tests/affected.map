@@ -603,3 +603,8 @@ tests/wave_834.c          ^wave_834\b
 src/instrcb.cpp           ^wave_834\b
 tests/wave_837.c          ^wave_837\b
 src/builtin_programs.cpp ^wave_837\b
+# Wave 836 (game-log parity): top-level parent pid never a hidden host pid, OutputDebugString exceptions, log caps
+tests/wave_836.c          ^wave_836\b
+src/spawn.cpp             ^wave_836\b
+src/misc.cpp              ^wave_836\b
+src/proton_ntdll.cpp      ^wave_836\b

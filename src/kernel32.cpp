@@ -838,10 +838,46 @@ static void debug_string(const char *u)   /* UTF-8 */
     if (getenv("TITANIA_RELAY") && dumps++ < 3) { extern void tt_relay_dump(int n); tt_relay_dump(60); }
 }
 /* with a debugger attached the string reaches it (OUTPUT_DEBUG_STRING_EVENT, debugapi.cpp) */
-static __attribute__((noinline)) void ods_debugger(LPCSTR a, LPCWSTR w) { tt_dbg_output(a, w); }
-static WINAPI void tt_OutputDebugStringA(LPCSTR s) { if (tt_dbg_on && s) ods_debugger(s, nullptr); if (tt_debug) debug_string(tt::AU(s)); }   /* the ANSI code page, logged as UTF-8 */
-/* bug: the UTF-8 copy went through the A function and was converted from the ANSI code page again */
-static WINAPI void tt_OutputDebugStringW(LPCWSTR s) { if (tt_dbg_on && s) ods_debugger(nullptr, s); if (tt_debug) { char *a = s ? tt_w2u(s, -1) : nullptr; debug_string(a); free(a); } }
+static __attribute__((noinline)) bool ods_debugger(LPCSTR a, LPCWSTR w) { return tt_dbg_output(a, w); }
+/* Without a debugger that takes it, Windows raises the string in a frame of its own that catches it: a vectored handler
+ * sees it first, a program's frame handlers never (DBG_PRINTEXCEPTION_C {length + 1, string}; the _WIDE_C one adds the
+ * ANSI copy). Bug (Black Ops 4): nothing was raised. True: a handler continued it, nobody else sees the string. */
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
+struct ods_raise { DWORD code, n; ULONG_PTR args[4]; };
+static void ods_raise_call(void *p) { ods_raise *r = (ods_raise *)p; tt_RaiseException(r->code, 0, r->n, r->args); }
+static bool ods_filter(const EXCEPTION_RECORD *rec, void *p) { return rec->ExceptionCode == ((ods_raise *)p)->code; }
+static bool ods_raised(ods_raise r) { DWORD code; return tt_seh_guard(ods_raise_call, &r, ods_filter, &r, &code); }
+/* the ANSI string (w: the string OutputDebugStringW had, for the log) */
+static void ods_ansi(LPCSTR s, size_t n, LPCWSTR w)
+{
+    if (ods_raised({ 0x40010006 /* DBG_PRINTEXCEPTION_C */, 2, { (ULONG_PTR)n + 1, (ULONG_PTR)s } }) || !tt_debug) return;
+    char *u = w ? tt_w2u(w, -1) : nullptr;   /* bug: OutputDebugStringW's text was converted from the ANSI code page again */
+    debug_string(w ? u : (const char *)tt::AU(s));   /* the ANSI code page, logged as UTF-8 */
+    free(u);
+}
+/* NULL is "" (no fault, as Wine); an unreadable string is nothing (Windows: an access violation its frame catches) */
+static WINAPI void tt_OutputDebugStringA(LPCSTR s)
+{
+    size_t n;
+    if (!s) s = "";
+    if (!tt_safe_strnlen(s, 1, (size_t)-1, &n)) return;
+    if (tt_dbg_on && ods_debugger(s, nullptr)) { if (tt_debug) debug_string(tt::AU(s)); return; }
+    ods_ansi(s, n, nullptr);
+}
+static WINAPI void tt_OutputDebugStringW(LPCWSTR s)
+{
+    static const WCHAR empty[1] = {};
+    size_t n;
+    if (!s) s = empty;
+    if (!tt_safe_wcsnlen(s, (size_t)-1, &n)) return;
+    if (tt_dbg_on && ods_debugger(nullptr, s)) { if (tt_debug) { char *u = tt_w2u(s, -1); debug_string(u); free(u); } return; }
+    char *a = tt_w2acp(s, -1);
+    if (!a) return;
+    size_t an = strlen(a);
+    if (!ods_raised({ 0x4001000A /* DBG_PRINTEXCEPTION_WIDE_C */, 4, { (ULONG_PTR)n + 1, (ULONG_PTR)s, (ULONG_PTR)an + 1, (ULONG_PTR)a } }))
+        ods_ansi(a, an, s);   /* not continued: the ANSI one, as Windows */
+    free(a);
+}
 /* PEB.BeingDebugged, as Windows reads it: set while a Windows debugger is attached through the debugger API (never for
  * a Linux tracer) */
 static WINAPI BOOL tt_IsDebuggerPresent(void) { return *(volatile uint8_t *)(tt_peb + PEB_BeingDebugged) != 0; }

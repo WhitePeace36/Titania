@@ -1804,11 +1804,17 @@ bool tt_open_process_mic(pid_t pid, DWORD *rights, bool max)
     if (max) { *rights = low_ok | TT_PROCESS_ACCESS_TRACKED; return true; }   /* MAXIMUM_ALLOWED: what the label leaves */
     return *rights && !(*rights & ~(low_ok | TT_PROCESS_ACCESS_TRACKED));
 }
+static __attribute__((noinline, cold)) void trace_open_fail(DWORD pid, DWORD a)
+{
+    bool tt_trace_budget(unsigned *n, const char *what);
+    static unsigned n;
+    if (tt_trace_budget(&n, "OpenProcess failures"))
+        TT_TRACE("OpenProcess(pid=%u access=0x%x) failed err=%u scope=%d\n", (unsigned)pid, (unsigned)a, (unsigned)tt_get_last_error(), (int)tt_process_scope(pid));
+}
 static WINAPI HANDLE tt_OpenProcess(DWORD a, BOOL i, DWORD pid)
 {
     auto fail = [&]() -> HANDLE {
-        if (tt_debug >= 2)
-            TT_TRACE("OpenProcess(pid=%u access=0x%x) failed err=%u scope=%d\n", (unsigned)pid, (unsigned)a, (unsigned)tt_get_last_error(), (int)tt_process_scope(pid));
+        if (tt_debug >= 2) trace_open_fail(pid, a);
         return NULL;
     };
     DWORD rights = tt_process_rights(a);

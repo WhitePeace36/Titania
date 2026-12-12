@@ -2339,7 +2339,22 @@ static CONTEXT *host_fault_caller(ucontext_t *uc, const CONTEXT *fault, CONTEXT 
 }
 /* one line for a memory fault of host code on a program thread (async-signal-safe). fatal: why it does not go to the
  * program (always logged); else it does, and the lines are limited per process. */
-static void log_host_fault(int sig, const siginfo_t *si, DWORD64 pc, const char *fatal)
+static size_t append_host_addr(char *buf, size_t n, size_t p, DWORD64 pc)   /* " 0x<pc> (<object>+0x<offset>)" */
+{
+    p = crash_append_str(buf, n, p, " 0x");
+    p = crash_append_hex(buf, n, p, pc);
+    DWORD64 off = 0;
+    if (const char *obj = host_object(pc, &off)) {
+        p = crash_append_str(buf, n, p, " (");
+        p = crash_append_str(buf, n, p, obj);
+        p = crash_append_str(buf, n, p, "+0x");
+        p = crash_append_hex(buf, n, p, off);
+        p = crash_append_str(buf, n, p, ")");
+    }
+    return p;
+}
+/* ret: the host return address of a call that landed in the program's memory (0: pc is the host code) */
+static void log_host_fault(int sig, const siginfo_t *si, DWORD64 pc, DWORD64 ret, const char *fatal)
 {
     int slot = fatal ? 0 : tt_host_fault_log_slot();
     if (slot > 1) return;
@@ -2348,15 +2363,11 @@ static void log_host_fault(int sig, const siginfo_t *si, DWORD64 pc, const char 
     else {
         p = crash_append_str(buf, sizeof buf, p, "host fault: signal ");
         p = crash_append_dec(buf, sizeof buf, p, sig);
-        p = crash_append_str(buf, sizeof buf, p, " at 0x");
-        p = crash_append_hex(buf, sizeof buf, p, pc);
-        DWORD64 off = 0;
-        if (const char *obj = host_object(pc, &off)) {
-            p = crash_append_str(buf, sizeof buf, p, " (");
-            p = crash_append_str(buf, sizeof buf, p, obj);
-            p = crash_append_str(buf, sizeof buf, p, "+0x");
-            p = crash_append_hex(buf, sizeof buf, p, off);
-            p = crash_append_str(buf, sizeof buf, p, ")");
+        p = crash_append_str(buf, sizeof buf, p, " at");
+        p = append_host_addr(buf, sizeof buf, p, pc);
+        if (ret) {
+            p = crash_append_str(buf, sizeof buf, p, " called from");
+            p = append_host_addr(buf, sizeof buf, p, ret);
         }
         p = crash_append_str(buf, sizeof buf, p, " thread 0x");
         p = crash_append_hex(buf, sizeof buf, p, *(DWORD *)(tt_teb() + 0x48));   /* TEB.ClientId.UniqueThread */
@@ -2536,7 +2547,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     }
     /* the same for a call of the runtime's that landed in the program's memory that cannot run (a bad callback): the
      * program's fault at that address, but the frames below it are host frames */
-    size_t host_ret;
+    size_t host_ret = 0;   /* (non-zero below only when this path made it a host fault) */
     if (!host_fault && sig == SIGSEGV && (uc->uc_mcontext.gregs[REG_ERR] & 0x10) && !overflow_return && !chkstk_fault
         && pc == (DWORD64)(uintptr_t)si->si_addr && tt_peek_word((const size_t *)uc->uc_mcontext.gregs[REG_RSP], &host_ret) && host_exec_code(host_ret))
         host_fault = true;
@@ -2544,7 +2555,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
      * (seh_diag.h; bug: it was dispatched with the runtime's locks held, or on the signal stack) */
     if (host_fault) {
         const char *fatal = tt_host_fault_fatal(si, (uintptr_t)uc->uc_mcontext.gregs[REG_RSP]);
-        log_host_fault(sig, si, pc, fatal);
+        log_host_fault(sig, si, pc, (DWORD64)host_ret, fatal);
         if (fatal) {
             log_host_crash(sig, si, uc, pe_thread, /*phase2=*/true);
             sigaction(sig, &prev_actions[sig], NULL);

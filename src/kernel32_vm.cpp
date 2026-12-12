@@ -2014,9 +2014,12 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
     if (!res) *err = (addr && (type & MEM_RESERVE) && errno == EEXIST ? 487 /* ERROR_INVALID_ADDRESS */ : errno == ENOTSUP ? 50 /* ERROR_NOT_SUPPORTED */ : ERROR_NOT_ENOUGH_MEMORY);
     return res;
 }
+bool tt_trace_budget(unsigned *n, const char *what);   /* process.cpp */
+static unsigned vfree_traces;   /* VirtualFree's decommit and release lines (TITANIA_DEBUG=2) */
 static __attribute__((noinline, cold)) void trace_valloc_fail(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD err, const void *ra)
 {
-    if (tt_code_is_titania(ra)) return;
+    static unsigned n;   /* (a hook engine probes for free memory near a module with failing calls) */
+    if (tt_code_is_titania(ra) || !tt_trace_budget(&n, "VirtualAlloc failures")) return;
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
     tt_code_name(ra, c, sizeof c);
@@ -2195,7 +2198,7 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
         if (!size) {
             if (a_pg != ab) { mem_lock_leave(); return (NTSTATUS)0xC000009F; }             /* STATUS_FREE_VM_NOT_AT_BASE */
             if (n->r.flags & 2) { awe_released_base = ab; awe_released_size = total; }
-            if (tt_debug > 1) TT_TRACE("VirtualFree(%p): release %p+%#zx (region %p+%#zx type %#x)\n", addr, ab, total, n->r.base, n->r.size, n->r.type);
+            if (tt_debug > 1 && tt_trace_budget(&vfree_traces, "VirtualFree")) TT_TRACE("VirtualFree(%p): release %p+%#zx (region %p+%#zx type %#x)\n", addr, ab, total, n->r.base, n->r.size, n->r.type);
             extern void tt_write_watch_remove(void *base);
             tt_write_watch_remove(ab);
             for (region_node *k = first; k && k->r.alloc_base == ab; ) { region_node *nxt = region_next(k); region_erase(k); k = nxt; }
@@ -2254,7 +2257,7 @@ NTSTATUS tt_virtual_free(void *addr, SIZE_T size, DWORD type, void **out_base, S
         extern void tt_write_watch_rearm(void *addr, size_t size);
         tt_write_watch_rearm(a, size);   /* a watched range keeps its watch on the new pages */
         region_set(a, size, 0, MEM_RESERVE);   /* reserved pages have no protection */
-        if (tt_debug >= 2) TT_TRACE("VirtualFree(%p): decommit %p+%#zx (req %#zx)\n", addr, a, (size_t)size, (size_t)req_size);
+        if (tt_debug >= 2 && tt_trace_budget(&vfree_traces, "VirtualFree")) TT_TRACE("VirtualFree(%p): decommit %p+%#zx (req %#zx)\n", addr, a, (size_t)size, (size_t)req_size);
         wb_base = a; wb_size = size;
     }
     mem_lock_leave();
@@ -2281,7 +2284,8 @@ bool tt_vm_awe_validate_range(const void *addr, size_t size)
 }
 static __attribute__((noinline, cold)) void trace_vfree_fail(void *addr, SIZE_T size, DWORD type, NTSTATUS st, DWORD err, const void *ra)
 {
-    if (tt_code_is_titania(ra)) return;
+    static unsigned n;
+    if (tt_code_is_titania(ra) || !tt_trace_budget(&n, "VirtualFree failures")) return;
     void tt_code_name(const void *pc, char *out, size_t n);
     char c[96];
     tt_code_name(ra, c, sizeof c);

@@ -51,6 +51,15 @@ void tt_log(const char *fmt, ...)
     int log_fd = tt_log_fd();
     if (write(log_fd >= 0 ? log_fd : 2, out, m) < 0) {}
 }
+/* a trace of a path a program can run in a tight loop (an anti-cheat's sweep over pids or memory: tens of MB of log):
+ * true for the first 200 lines of counter n, then one line saying the rest of `what` are not logged */
+bool tt_trace_budget(unsigned *n, const char *what)
+{
+    if (__atomic_load_n(n, __ATOMIC_RELAXED) > 200) return false;
+    unsigned k = __atomic_fetch_add(n, 1, __ATOMIC_RELAXED);
+    if (k == 200) tt_log("%s: further lines are not logged\n", what);
+    return k < 200;
+}
 int tt_process::log_fd_cached = -2;
 int tt_process::tt_log_fd(void)
 {
