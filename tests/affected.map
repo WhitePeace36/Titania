@@ -608,3 +608,5 @@ tests/wave_836.c          ^wave_836\b
 src/spawn.cpp             ^wave_836\b
 src/misc.cpp              ^wave_836\b
 src/proton_ntdll.cpp      ^wave_836\b
+# Wave 839 (Battle.net CEF): kernel32 DuplicateHandle records the NTSTATUS (TEB LastStatusValue) of a dead-peer failure
+tests/wave_839.c          ^wave_839\b

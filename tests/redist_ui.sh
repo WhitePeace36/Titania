@@ -70,6 +70,7 @@ ck "offline without a cached installer: the reason, Retry, then Cancel: the prog
     grep -q "^ui: Failed: the download failed (offline? curl exit code 37) and no installer of it is cached. Retry, or later: titania --install-vcredist $P$" "$T/err" &&
     [ "$(grep -c "^ui: asking: Retry or Cancel$" "$T/err")" -eq 2 ] && grep -q "^ui: retry$" "$T/err" && grep -q "^ui: result 1$" "$T/err" &&
     grep -q "the runtimes were not installed" "$T/err" && grep -q "cannot load dependency vcruntime140.dll" "$T/err" || { cat "$T/err"; false; }'
+ck "...the long reason with the retry command gets a status row tall enough for all its lines (bug: clipped at 30 px)" '[ "$(grep "^ui: layout:" "$T/err" | tail -n 1 | cut -d" " -f3)" -gt 30 ] || { grep "^ui: layout:" "$T/err"; false; }'
 ck "...Retry ran the install again; foreground attempts leave the background retry budget alone (review 267 L3)" 'grep -q "^attempts=0$" "$P/vcredist.state" && lstate "$P" vc2015 failed'
 # that failure is recent: the next start does not try on its own, the window shows the failure with Retry; now the
 # installer is reachable again and Retry installs it

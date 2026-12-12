@@ -2012,6 +2012,7 @@ run "wave_834 (Wave 834: x64 KiUserExceptionDispatcher MACHINE_FRAME at rsp + 0x
 run "wave_834 offstack (NtTerminateProcess on a heap stack outside the TEB's bounds: TITANIA_DEBUG=1's exit trace scans 4 KiB of it)" "innermost first): wave_834.exe+" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_DEBUG=1 ../titania wave_834.exe offstack
 run "wave_837 (Wave 837: every loaded builtin's FullDllName a PE file of its architecture on disk (xinput1_3, winevulkan, atiadlxx, wbem\\wbemprox), NtCreateFile/NtOpenFile of \\??\\C: with FILE_NON_DIRECTORY_FILE open the volume)" "WAVE_837 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_837.exe
 run "wave_836 (Wave 836: a top-level process's parent is 0 or openable, never a hidden host pid; OutputDebugStringA/W raise DBG_PRINTEXCEPTION_C / _WIDE_C to vectored handlers)" "WAVE_836 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_836.exe
+run "wave_839 (Wave 839: Battle.net CEF: DuplicateHandle from a process another handle just terminated fails ERROR_ACCESS_DENIED with RtlGetLastNtStatus STATUS_PROCESS_IS_TERMINATING (mojo TransferHandle), the handle signalled with its exit code; CreateProcess/DuplicateHandle/OpenProcess handles, dead target, live bad handle)" "WAVE_839 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_839.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

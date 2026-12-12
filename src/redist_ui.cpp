@@ -194,11 +194,12 @@ Fns w;
 
 enum { ID_RETRY = 4 /* IDRETRY */, ID_CANCEL = 2 /* IDCANCEL: Esc too */, T_POLL = 1, T_CLOSE = 2 };
 enum : DWORD { WS_CHILD = 0x40000000, WS_VISIBLE = 0x10000000, WS_CAPTION = 0x00C00000, WS_SYSMENU = 0x00080000, WS_MINIMIZEBOX = 0x00020000,
-               WS_TABSTOP = 0x00010000, BS_DEFPUSHBUTTON = 1, PBS_SMOOTH = 1, PBS_MARQUEE = 8 };
+               WS_TABSTOP = 0x00010000, BS_DEFPUSHBUTTON = 1, PBS_SMOOTH = 1, PBS_MARQUEE = 8, SS_NOPREFIX = 0x80,
+               STYLE = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX };
 enum : UINT { WM_DESTROY = 0x2, WM_CLOSE = 0x10, WM_SETFONT = 0x30, WM_COMMAND = 0x111, WM_TIMER = 0x113,
               PBM_SETPOS = 0x402, PBM_SETRANGE32 = 0x406, PBM_SETMARQUEE = 0x40A, GWL_STYLE_ = (UINT)-16 };
 
-constexpr int W = 560, M = 16, ROW = 50;
+constexpr int W = 560, M = 16, ST_MIN = 30;   /* a status row: at least two lines */
 
 struct Ui {
     Model model;
@@ -206,6 +207,7 @@ struct Ui {
     std::string prefix, self;
     HWND wnd = nullptr, header = nullptr, current = nullptr, bar_cur = nullptr, bar_all = nullptr, retry = nullptr, cancel = nullptr, overall_lbl = nullptr;
     std::vector<HWND> lbl, st;
+    std::vector<int> st_h;   /* each status row's height: its wrapped text (a failure's reason and retry command) */
     HANDLE font = nullptr, bold = nullptr;
     pid_t child = -1;
     int fd = -1;
@@ -238,13 +240,11 @@ struct Ui {
         if (font && api<getobj_t>("gdi32", "GetObjectW")(font, sizeof lf, &lf)) { lf.weight = 700; bold = api<mkfont_t>("gdi32", "CreateFontIndirectW")(&lf); }
         if (!bold) bold = font;
         int n = (int)model.items.size();
-        int y_items = 74, y_cur = y_items + n * ROW + 6, y_all = y_cur + 46, y_btn = y_all + 46, h = y_btn + 26 + M;
-        RECT r = { 0, 0, W, h };
-        DWORD style = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-        api<BOOL (WINAPI *)(RECT *, DWORD, BOOL, DWORD)>("user32", "AdjustWindowRectEx")(&r, style, FALSE, 0);
+        st_h.assign(n, ST_MIN);
+        int ww, wh;
+        frame(&ww, &wh);
         int sw = api<int (WINAPI *)(int)>("user32", "GetSystemMetrics")(0), sh = api<int (WINAPI *)(int)>("user32", "GetSystemMetrics")(1);
-        int ww = r.right - r.left, wh = r.bottom - r.top;
-        wnd = w.create(0, tt::U16("RedistSetupWindow"), tt::U16("Titania: installing Microsoft components"), style,
+        wnd = w.create(0, tt::U16("RedistSetupWindow"), tt::U16("Titania: installing Microsoft components"), STYLE,
                        sw > ww ? (sw - ww) / 2 : 0, sh > wh ? (sh - wh) / 3 : 0, ww, wh, nullptr, nullptr, nullptr, nullptr);
         if (!wnd) return;
         std::string head = model.program.empty() ? "These Microsoft components are installed into this prefix:"
@@ -254,20 +254,77 @@ struct Ui {
         child_wnd("STATIC", "Downloaded from Microsoft, signature-checked and installed once; the program starts when they are installed.",
                   0, M, 34, W - 2 * M, 32, -1);
         for (int i = 0; i < n; i++) {
-            lbl.push_back(child_wnd("STATIC", model.title(model.items[i]), 0, M, y_items + i * ROW, W - 2 * M, 18, -1, true));
-            st.push_back(child_wnd("STATIC", model.status(model.items[i]), 0, M + 14, y_items + i * ROW + 18, W - 2 * M - 14, 30, -1));
+            lbl.push_back(child_wnd("STATIC", model.title(model.items[i]), 0, 0, 0, 0, 0, -1, true));
+            st.push_back(child_wnd("STATIC", model.status(model.items[i]), SS_NOPREFIX, 0, 0, 0, 0, -1));
         }
-        current = child_wnd("STATIC", "", 0, M, y_cur, W - 2 * M, 18, -1);
-        bar_cur = child_wnd("msctls_progress32", "", PBS_SMOOTH, M, y_cur + 20, W - 2 * M, 16, -1);
-        overall_lbl = child_wnd("STATIC", "Overall", 0, M, y_all, W - 2 * M, 18, -1);
-        bar_all = child_wnd("msctls_progress32", "", PBS_SMOOTH, M, y_all + 20, W - 2 * M, 16, -1);
+        current = child_wnd("STATIC", "", 0, 0, 0, 0, 0, -1);
+        bar_cur = child_wnd("msctls_progress32", "", PBS_SMOOTH, 0, 0, 0, 0, -1);
+        overall_lbl = child_wnd("STATIC", "Overall", 0, 0, 0, 0, 0, -1);
+        bar_all = child_wnd("msctls_progress32", "", PBS_SMOOTH, 0, 0, 0, 0, -1);
         w.send(bar_cur, PBM_SETRANGE32, 0, 1000);
         w.send(bar_all, PBM_SETRANGE32, 0, 1000);
-        retry = child_wnd("BUTTON", "&Retry", WS_TABSTOP | BS_DEFPUSHBUTTON, W - M - 2 * 96 - 8, y_btn, 96, 26, ID_RETRY);
-        cancel = child_wnd("BUTTON", "Cancel", WS_TABSTOP, W - M - 96, y_btn, 96, 26, ID_CANCEL);
+        retry = child_wnd("BUTTON", "&Retry", WS_TABSTOP | BS_DEFPUSHBUTTON, 0, 0, 0, 0, ID_RETRY);
+        cancel = child_wnd("BUTTON", "Cancel", WS_TABSTOP, 0, 0, 0, 0, ID_CANCEL);
         w.show(retry, 0);
+        layout(false);
         w.show(wnd, 1 /* SW_SHOWNORMAL */);
         api<BOOL (WINAPI *)(HWND)>("user32", "SetForegroundWindow")(wnd);
+    }
+    /* the window's size for the current rows (client height: the rows, the two bars, the buttons) */
+    int client_h() const
+    {
+        int h = 74;
+        for (int x : st_h) h += 18 + x + 2;
+        return h + 6 + 46 + 46 + 26 + M;
+    }
+    void frame(int *ww, int *wh) const
+    {
+        RECT r = { 0, 0, W, client_h() };
+        api<BOOL (WINAPI *)(RECT *, DWORD, BOOL, DWORD)>("user32", "AdjustWindowRectEx")(&r, STYLE, FALSE, 0);
+        *ww = r.right - r.left; *wh = r.bottom - r.top;
+    }
+    void layout(bool resize)
+    {
+        typedef BOOL (WINAPI *move_t)(HWND, int, int, int, int, BOOL);
+        move_t mv = api<move_t>("user32", "MoveWindow");
+        int y = 74;
+        for (size_t i = 0; i < st.size(); i++) {
+            mv(lbl[i], M, y, W - 2 * M, 18, TRUE);
+            mv(st[i], M + 14, y + 18, W - 2 * M - 14, st_h[i], TRUE);
+            y += 18 + st_h[i] + 2;
+        }
+        int y_cur = y + 6, y_all = y_cur + 46, y_btn = y_all + 46;
+        mv(current, M, y_cur, W - 2 * M, 18, TRUE);
+        mv(bar_cur, M, y_cur + 20, W - 2 * M, 16, TRUE);
+        mv(overall_lbl, M, y_all, W - 2 * M, 18, TRUE);
+        mv(bar_all, M, y_all + 20, W - 2 * M, 16, TRUE);
+        mv(retry, W - M - 2 * 96 - 8, y_btn, 96, 26, TRUE);
+        mv(cancel, W - M - 96, y_btn, 96, 26, TRUE);
+        if (resize) {
+            int ww, wh;
+            frame(&ww, &wh);
+            api<BOOL (WINAPI *)(HWND, HWND, int, int, int, int, UINT)>("user32", "SetWindowPos")(wnd, nullptr, 0, 0, ww, wh, 0x16 /* SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE */);
+        }
+        if (trace) {
+            std::string t = "ui: layout:";
+            for (int x : st_h) t += " " + std::to_string(x);
+            fprintf(stderr, "%s\n", t.c_str());
+        }
+    }
+    /* the height status row i needs for s (as the STATIC draws it: word-wrapped, no prefix) */
+    int measure(size_t i, const std::string &s)
+    {
+        typedef HANDLE (WINAPI *getdc_t)(HWND);
+        typedef HANDLE (WINAPI *select_t)(HANDLE, HANDLE);
+        HANDLE dc = api<getdc_t>("user32", "GetDC")(st[i]);
+        if (!dc) return st_h[i];
+        HANDLE old = api<select_t>("gdi32", "SelectObject")(dc, font);
+        RECT r = { 0, 0, W - 2 * M - 14, 0 };
+        int h = api<int (WINAPI *)(HANDLE, const WCHAR *, int, RECT *, UINT)>("user32", "DrawTextW")(dc, tt::U16(s.c_str()), -1, &r,
+                    0x10 | 0x40 | 0x400 | 0x800 /* DT_WORDBREAK|DT_EXPANDTABS|DT_CALCRECT|DT_NOPREFIX */);
+        api<select_t>("gdi32", "SelectObject")(dc, old);
+        api<int (WINAPI *)(HWND, HANDLE)>("user32", "ReleaseDC")(st[i], dc);
+        return h > 0 && r.bottom + 2 > ST_MIN ? r.bottom + 2 : ST_MIN;
     }
     void set_marquee(bool on)
     {
@@ -281,10 +338,15 @@ struct Ui {
     }
     void refresh()
     {
+        bool grew = false;
         for (size_t i = 0; i < model.items.size() && i < st.size(); i++) {
+            std::string s = model.status(model.items[i]);
             text(lbl[i], model.title(model.items[i]), (int)(2 * i));
-            text(st[i], model.status(model.items[i]), (int)(2 * i + 1));
+            text(st[i], s, (int)(2 * i + 1));
+            int h = measure(i, s);
+            if (h > st_h[i]) { st_h[i] = h; grew = true; }   /* only grows: a window that shrinks back and forth jumps */
         }
+        if (grew) layout(true);
         int slot = (int)(2 * model.items.size());
         const Item *a = model.active();
         if (a) {
