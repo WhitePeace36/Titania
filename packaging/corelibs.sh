@@ -1,0 +1,241 @@
+#!/bin/sh
+# Titania's own copies of the host libraries whose ABI differs between distributions and Steam runtimes,
+# for x86_64 and i386, built from pinned, sha256-checked release tarballs:
+#
+#   packaging/corelibs.sh OUTDIR [COMPONENT...]   (default: openssl icu libxml2 libxslt libjpeg-turbo fonts)
+#
+#   openssl        OUTDIR/openssl/{x86_64,i386}/lib/lib{ssl,crypto}.a, OUTDIR/openssl/include, LICENSE.txt:
+#                  static, linked into the runtime; the legacy provider is inside libcrypto.a (no-module), so
+#                  OSSL_PROVIDER_load(NULL, "legacy") needs no host ossl-modules/legacy.so
+#   icu            OUTDIR/lib/{x86_64,i386}/libicu{uc,i18n,data}.so.78, OUTDIR/include/unicode: libstdc++ linked in
+#                  and hidden (src/hostlibs.cpp: nothing loaded into a game may pull in libstdc++.so, EAC)
+#   libxml2        OUTDIR/lib/<arch>/libxml2.so.16, OUTDIR/include/libxml2
+#   libxslt        OUTDIR/lib/<arch>/libxslt.so.1 (needs this libxml2: build libxml2 first), OUTDIR/include/libxslt
+#   libjpeg-turbo  OUTDIR/lib/<arch>/libturbojpeg.so.0 (src/wic_codecs.cpp dlopens it, no headers needed)
+#   fonts          OUTDIR/fonts/Liberation{Sans,Serif,Mono}-*.ttf (metric-compatible Arial, Times New Roman, Courier New)
+#
+# Every shared library is one file named by its soname, stripped, with RUNPATH $ORIGIN (they find each other in
+# their directory), no text relocations and no libstdc++.so; licences are OUTDIR/lib/LICENSE.<component>*,
+# OUTDIR/openssl/LICENSE.txt and OUTDIR/fonts/LICENSE. Built on the host: the libraries need the host's glibc or newer.
+# Downloads are kept in CORELIBS_CACHE (default OUTDIR/.cache): put the tarballs there to build offline. A component
+# is rebuilt when OUTDIR/.stamp.<component> differs from this script's sha256 (the pins and recipes are all here);
+# OUTDIR/.files.<component> lists its files, OUTDIR/VERSIONS what is there. Ship only fonts, lib, include, openssl.
+# JOBS (default 4) parallel jobs. Needs gcc/g++ with multilib (-m32), perl, make, cmake, curl; nasm for
+# libjpeg-turbo's SIMD code (without it the C code: correct, slower).
+# Security: bump the pins when the upstream point releases ship (OpenSSL 4.1.x, ICU 78.x, libxml2 2.15.x, ...).
+set -eu
+OPENSSL_VERSION=4.1.1
+OPENSSL_URL=https://github.com/openssl/openssl/releases/download/openssl-$OPENSSL_VERSION/openssl-$OPENSSL_VERSION.tar.gz
+OPENSSL_SHA256=cb6a1080edd2f71fd0cf785d57df479fe67998aa166151f407cb50e50db8fc62
+ICU_VERSION=78.3
+ICU_URL=https://github.com/unicode-org/icu/releases/download/release-$ICU_VERSION/icu4c-$ICU_VERSION-sources.tgz
+ICU_SHA256=3a2e7a47604ba702f345878308e6fefeca612ee895cf4a5f222e7955fabfe0c0
+LIBXML2_VERSION=2.15.4
+LIBXML2_URL=https://download.gnome.org/sources/libxml2/2.15/libxml2-$LIBXML2_VERSION.tar.xz
+LIBXML2_SHA256=98087fd181d9070724f3fbc65c7377db03038eb92bd882374daff44940138821
+LIBXSLT_VERSION=1.1.45
+LIBXSLT_URL=https://download.gnome.org/sources/libxslt/1.1/libxslt-$LIBXSLT_VERSION.tar.xz
+LIBXSLT_SHA256=9acfe68419c4d06a45c550321b3212762d92f41465062ca4ea19e632ee5d216e
+LIBJPEG_TURBO_VERSION=3.2.1
+LIBJPEG_TURBO_URL=https://github.com/libjpeg-turbo/libjpeg-turbo/releases/download/$LIBJPEG_TURBO_VERSION/libjpeg-turbo-$LIBJPEG_TURBO_VERSION.tar.gz
+LIBJPEG_TURBO_SHA256=c27ad72a68da151177929aa969ae773a2da5ac2af9ce946079314fdac8cece7f
+LIBERATION_VERSION=2.1.5
+LIBERATION_URL=https://github.com/liberationfonts/liberation-fonts/files/7261482/liberation-fonts-ttf-$LIBERATION_VERSION.tar.gz
+LIBERATION_SHA256=7191c669bf38899f73a2094ed00f7b800553364f90e2637010a69c0e268f25d0
+
+out=${1:?usage: corelibs.sh OUTDIR [openssl icu libxml2 libxslt libjpeg-turbo fonts]}
+shift
+[ $# -gt 0 ] || set -- openssl icu libxml2 libxslt libjpeg-turbo fonts
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+cache=${CORELIBS_CACHE:-$out/.cache}
+mkdir -p "$cache"
+jobs=${JOBS:-4}
+stamp=$(sha256sum <"$0" | cut -d' ' -f1)
+unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS   # the host's (makepkg's) flags are for 64-bit code; each build sets its own
+
+die() { echo "corelibs.sh: $*" >&2; exit 1; }
+# built C: OUTDIR has component C from this version of the script
+built() { [ "$(cat "$out/.stamp.$1" 2>/dev/null)" = "$stamp" ]; }
+# run CMD...: into the component's log, its tail on failure
+run() { "$@" >>"$log" 2>&1 || { tail -n 30 "$log" >&2; die "$c: $1 failed (log $log)"; }; }
+# unpack URL SHA256: the tarball, downloaded once into the cache and checked every time, unpacked into $src
+unpack() {
+    f=$cache/${1##*/}
+    [ -f "$f" ] || { curl -sSfL -o "$f.part" "$1" && mv -f "$f.part" "$f"; } || die "cannot download $1"
+    echo "$2  $f" | sha256sum -c --quiet - >/dev/null 2>&1 || die "checksum mismatch: $f (expected $2)"
+    src=$w/src
+    rm -rf "$src"
+    mkdir -p "$src"
+    tar -C "$src" --strip-components=1 -xf "$f"
+}
+# arch A: compiler and configure settings for A, its build dir $b and install root $i (both fresh)
+arch() {
+    a=$1 b=$w/build-$1 i=$w/inst-$1
+    case $a in
+        x86_64) cc=gcc cxx=g++ host=x86_64-pc-linux-gnu ;;
+        i386) cc='gcc -m32' cxx='g++ -m32' host=i686-pc-linux-gnu ;;
+    esac
+    rm -rf "$b" "$i"
+    mkdir -p "$b" "$i"
+}
+# autotools ARGS...: configure $src out of tree (with $ldflags), make and install into $i
+# RUNPATH $ORIGIN from an ld response file: no make, libtool or pkgdata (system()) level can expand the $ in it;
+# libgcc linked in (gcc's i386 links record libgcc_s.so.1 even when nothing in it is used)
+autotools() {
+    echo '-rpath=$ORIGIN' >"$w/rpath.ld"
+    (cd "$b" && run env CC="$cc" CXX="$cxx" CFLAGS=-O2 CXXFLAGS=-O2 LDFLAGS="$ldflags -static-libgcc -Wl,--as-needed -Wl,@$w/rpath.ld" \
+        "$src/configure" --host="$host" --prefix=/usr --libdir=/usr/lib --sysconfdir=/etc "$@" &&
+     run make -j"$jobs" && run make install DESTDIR="$i")
+}
+# headers DIR DEST: the first architecture's headers go to $s/DEST, the next one's must be the same (one include dir)
+headers() {
+    if [ -d "$s/$2" ]; then diff -r "$1" "$s/$2" >/dev/null || die "$c: headers in $1 differ between architectures"
+    else mkdir -p "$s/${2%/*}" && cp -r "$1" "$s/$2"; fi
+}
+# libs NAME...: $i/usr/lib/NAME.so into $s/lib/$a under its soname, stripped and checked
+libs() {
+    mkdir -p "$s/lib/$a"
+    for l in "$@"; do
+        n=$(readelf -d "$i/usr/lib/$l.so" | sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p')
+        [ -n "$n" ] || die "$l.so ($a) has no soname"
+        cp -L "$i/usr/lib/$l.so" "$s/lib/$a/$n"
+        strip --strip-unneeded "$s/lib/$a/$n"
+        d=$(readelf -d "$s/lib/$a/$n")
+        case $d in *TEXTREL*) die "$n ($a) has text relocations" ;; *'libstdc++'*) die "$n ($a) needs libstdc++.so" ;; esac
+        printf '%s\n' "$d" | grep -q 'RUNPATH.*\[\$ORIGIN\]' || die "$n ($a) has no RUNPATH \$ORIGIN"
+    done
+}
+
+build_openssl() {
+    unpack "$OPENSSL_URL" "$OPENSSL_SHA256"
+    for t in x86_64:linux-x86_64 i386:linux-x86; do
+        arch "${t%%:*}"
+        # asm on both: OpenSSL's x86 perlasm is position-independent with -fPIC (checked below: no TEXTREL in a PIE)
+        (cd "$b" && run env CC=gcc perl "$w/src/Configure" "${t#*:}" no-shared no-module enable-legacy no-tests no-apps \
+            no-docs -fPIC --prefix=/usr --libdir=lib --openssldir=/etc/ssl &&
+         run make -j"$jobs" && run make install_dev DESTDIR="$i")
+        mkdir -p "$s/openssl/$a/lib"
+        cp "$i/usr/lib/libssl.a" "$i/usr/lib/libcrypto.a" "$s/openssl/$a/lib/"
+        # the legacy provider is built in: a legacy-only digest works without any module file
+        cat >"$b/legacy.c" <<'EOF'
+#include <openssl/evp.h>
+#include <openssl/provider.h>
+int main(void) { return !(OSSL_PROVIDER_load(NULL, "legacy") && EVP_MD_fetch(NULL, "MD4", NULL)); }
+EOF
+        run $cc -fPIE -pie -I"$i/usr/include" -o "$b/legacy" "$b/legacy.c" "$i/usr/lib/libcrypto.a" \
+            $(sed -n 's/^Libs.private: *//p' "$i/usr/lib/pkgconfig/libcrypto.pc")
+        ! readelf -d "$b/legacy" | grep -q TEXTREL || die "libcrypto.a ($a) has text relocations"
+        "$b/legacy" || die "libcrypto.a ($a): OSSL_PROVIDER_load(NULL, \"legacy\") failed"
+        # the one per-architecture header: a wrapper below picks it
+        mv "$i/usr/include/openssl/configuration.h" "$w/configuration-$a.h"
+        headers "$i/usr/include" openssl/include
+    done
+    mv "$w"/configuration-*.h "$s/openssl/include/openssl/"
+    printf '%s\n' '#if defined(__x86_64__)' '#include <openssl/configuration-x86_64.h>' '#elif defined(__i386__)' \
+        '#include <openssl/configuration-i386.h>' '#else' '#error "no OpenSSL configuration for this architecture"' '#endif' \
+        >"$s/openssl/include/openssl/configuration.h"
+    cp "$w/src/LICENSE.txt" "$s/openssl/LICENSE.txt"
+}
+
+build_icu() {
+    unpack "$ICU_URL" "$ICU_SHA256"
+    src=$src/source
+    # libstdc++ linked in, its symbols not exported
+    ldflags='-static-libstdc++ -Wl,--exclude-libs,ALL'
+    for a in x86_64 i386; do
+        # i386 uses the x86_64 build's tools (genrb, pkgdata): built first, kept until here
+        cross=
+        [ "$a" = i386 ] && cross=--with-cross-build=$w/build-x86_64
+        arch "$a"
+        autotools --disable-samples --disable-tests --disable-extras --disable-layoutex --disable-icuio \
+            --disable-static --enable-shared $cross
+        libs libicudata libicuuc libicui18n
+        headers "$i/usr/include/unicode" include/unicode
+    done
+    cp "$w/src/LICENSE" "$s/lib/LICENSE.icu"
+}
+
+build_libxml2() {
+    unpack "$LIBXML2_URL" "$LIBXML2_SHA256"
+    for a in x86_64 i386; do
+        arch "$a"
+        # all XML features (libxml2's defaults); no zlib: MSXML never decompresses input, 2.15 has it off by default
+        autotools --disable-static --enable-shared --without-python --without-icu --without-zlib
+        libs libxml2
+        headers "$i/usr/include/libxml2" include/libxml2
+    done
+    cp "$w/src/Copyright" "$s/lib/LICENSE.libxml2"
+}
+
+build_libxslt() {
+    built libxml2 || die "libxslt needs this script's libxml2 in $out: build libxml2 first"
+    unpack "$LIBXSLT_URL" "$LIBXSLT_SHA256"
+    for a in x86_64 i386; do
+        arch "$a"
+        # against the bundled libxml2 only (a link name for -lxml2), never the host's
+        mkdir -p "$b/xml2"
+        ln -s "$out/lib/$a/libxml2.so.16" "$b/xml2/libxml2.so"
+        autotools --disable-static --enable-shared --without-python --without-crypto --without-plugins \
+            LIBXML_CFLAGS="-I$out/include/libxml2" LIBXML_LIBS="-L$b/xml2 -lxml2"
+        libs libxslt
+        readelf -d "$s/lib/$a/libxslt.so.1" | grep -q 'NEEDED.*\[libxml2\.so\.16\]' || die "libxslt.so.1 ($a) does not need libxml2.so.16"
+        headers "$i/usr/include/libxslt" include/libxslt
+    done
+    cp "$w/src/Copyright" "$s/lib/LICENSE.libxslt"
+}
+
+build_libjpeg_turbo() {
+    unpack "$LIBJPEG_TURBO_URL" "$LIBJPEG_TURBO_SHA256"
+    # its CMakeLists sets the install RPATH to the libdir whatever the caller says (libs() checks the result)
+    sed -i 's/set(CMAKE_INSTALL_RPATH ${CMAKE_INSTALL_FULL_LIBDIR})/set(CMAKE_INSTALL_RPATH "$ORIGIN")/' "$src/CMakeLists.txt"
+    # shortcut: SIMD only when nasm is installed (libjpeg-turbo's own fallback); require it (REQUIRE_SIMD) once
+    # every build host has nasm
+    for a in x86_64 i386; do
+        arch "$a"
+        set -- -DCMAKE_BUILD_TYPE=Release
+        [ "$a" = i386 ] && set -- "$@" -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=i386
+        run env CC="$cc" cmake -S "$w/src" -B "$b" "$@" -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=lib \
+            -DENABLE_STATIC=OFF -DENABLE_SHARED=ON -DWITH_TURBOJPEG=ON -DWITH_JAVA=OFF
+        run cmake --build "$b" -j "$jobs"
+        run env DESTDIR="$i" cmake --install "$b"
+        libs libturbojpeg
+    done
+    cp "$w/src/LICENSE.md" "$s/lib/LICENSE.libjpeg-turbo"
+    cp "$w/src/README.ijg" "$s/lib/LICENSE.libjpeg-turbo.ijg"   # the IJG licence LICENSE.md refers to
+}
+
+build_fonts() {
+    unpack "$LIBERATION_URL" "$LIBERATION_SHA256"
+    mkdir -p "$s/fonts"
+    cp "$w/src"/Liberation*.ttf "$w/src/LICENSE" "$s/fonts/"
+}
+
+for c in "$@"; do
+    case $c in openssl | icu | libxml2 | libxslt | libjpeg-turbo | fonts) ;; *) die "unknown component $c" ;; esac
+    ! built "$c" || continue
+    w=$out/.work/$c s=$out/.work/$c/stage log=$out/.work/$c.log ldflags=
+    rm -rf "$w" "$log"
+    mkdir -p "$s"
+    echo "corelibs: building $c (log $log)"
+    "build_$(echo "$c" | tr - _)"
+    # replace the component's previous files (its list) with the new ones
+    if [ -f "$out/.files.$c" ]; then (cd "$out" && xargs rm -f <".files.$c"); fi
+    (cd "$s" && find . ! -type d) >"$out/.files.$c"
+    cp -R "$s/." "$out/"
+    echo "$stamp" >"$out/.stamp.$c"
+    rm -rf "$w" "$log"
+done
+rmdir "$out/.work" 2>/dev/null || true
+
+# only what OUTDIR has from this script (a partial build keeps what an earlier run made)
+{
+    built openssl && printf 'OpenSSL %s (sha256 %s), Apache-2.0, static\n' "$OPENSSL_VERSION" "$OPENSSL_SHA256"
+    built icu && printf 'ICU %s (sha256 %s), Unicode-3.0\n' "$ICU_VERSION" "$ICU_SHA256"
+    built libxml2 && printf 'libxml2 %s (sha256 %s), MIT\n' "$LIBXML2_VERSION" "$LIBXML2_SHA256"
+    built libxslt && printf 'libxslt %s (sha256 %s), MIT\n' "$LIBXSLT_VERSION" "$LIBXSLT_SHA256"
+    built libjpeg-turbo && printf 'libjpeg-turbo %s (sha256 %s), BSD-3-Clause AND IJG AND Zlib\n' "$LIBJPEG_TURBO_VERSION" "$LIBJPEG_TURBO_SHA256"
+    built fonts && printf 'Liberation fonts %s (sha256 %s), OFL-1.1\n' "$LIBERATION_VERSION" "$LIBERATION_SHA256"
+    :
+} >"$out/VERSIONS"
+echo "corelibs: $(tr '\n' ';' <"$out/VERSIONS") in $out"
