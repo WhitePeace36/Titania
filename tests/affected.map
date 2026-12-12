@@ -204,6 +204,7 @@ src/xusb.cpp            ^(xusb|gameinput)
 src/xinput.cpp          ^(xusb|gameinput|xinput|dinput)
 src/devenum.cpp         ^(xusb|gameinput|hid|display|setupapi)
 src/audio*.cpp          ^(audio|winmm|dsound|xaudio2|midi|mci|mfsession|avrt)
+src/dsound*             ^(wave_833)\b
 src/midi_synth.cpp      ^(midi|mci|winmm)
 src/display.cpp         ^(display|dpi|dwm|dxcore|vkinfo|d3d|window|nonclient)
 src/d3dkmt.cpp          ^(dxcore|display|dwm|vkinfo|vk_external_win32_502|vk_keyed_mutex_xproc_503|kmt_keyed_mutex_shm_506|d3d)
@@ -282,7 +283,7 @@ tests/p2_ui_435.c       ^p2_ui_435\b
 src/xmllite.cpp         ^(p2_web_436|script_task_612|export_parity|builtin)\b
 src/hlink.cpp           ^(p2_web_436|urlmon|export_parity|builtin)\b
 src/p2_web_ext.cpp      ^(p2_web_436|p2_2_web_xml_script_486|eat_sparse_p3_470|urlmon|export_parity|builtin)\b
-src/p2_web_script_classes.cpp ^(p2_2_web_xml_script_486|p2_web_436|script_task_612|msxml|export_parity|builtin)\b
+src/p2_web_script_classes.cpp ^(p2_2_web_xml_script_486|p2_web_436|script_task_612|wave_833|msxml|export_parity|builtin)\b
 tests/script_task_612.c ^script_task_612\b
 tests/p2_2_web_xml_script_486.c ^p2_2_web_xml_script_486\b
 tests/p2_web_436.c      ^p2_web_436\b

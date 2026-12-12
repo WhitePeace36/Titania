@@ -1210,6 +1210,40 @@ HRESULT create_fx(const GUID &clsid, tt::IUnknown **obj, FxCore **core)
 {
     return create_fx_agg(nullptr, clsid, nullptr, obj, core);
 }
+
+/* An application's own effect (Windows): the DMO registered under its CLSID, with the buffer's format as input
+ * and output type; DirectSound needs it to process in place (IMediaObjectInPlace) */
+HRESULT app_dmo_create(const GUID &clsid, const BYTE *wfx, size_t n, tt::IUnknown **mo_out, tt::IUnknown **ip_out)
+{
+    *mo_out = *ip_out = nullptr;
+    typedef HRESULT (WINAPI *cci_t)(const GUID *, tt::IUnknown *, DWORD, const GUID *, void **);
+    static void *cci_slot;
+    auto cci = (cci_t)tt_cached_builtin(&cci_slot, "ole32", "CoCreateInstance");
+    if (!cci || n < sizeof(WAVEFORMATEX)) return REGDB_E_CLASSNOTREG;
+    IMediaObject *mo = nullptr;
+    HRESULT hr = cci(&clsid, nullptr, 1 /* CLSCTX_INPROC_SERVER */, &IID_IMediaObject_, (void **)&mo);
+    if (hr < 0 || !mo) return hr < 0 ? hr : E_NOINTERFACE;
+    WAVEFORMATEX f;
+    memcpy(&f, wfx, sizeof f);
+    GUID sub = MEDIASUBTYPE_PCM_;
+    if (f.wFormatTag == 0xFFFE /* WAVE_FORMAT_EXTENSIBLE */ && n >= 40) memcpy(&sub, wfx + 24, sizeof sub);
+    else sub.d1 = f.wFormatTag;
+    DMO_MEDIA_TYPE mt = { MEDIATYPE_Audio_, sub, TRUE, FALSE, f.nBlockAlign, FORMAT_WaveFormatEx_, nullptr,
+                          (ULONG)n, const_cast<BYTE *>(wfx) };
+    hr = mo->SetInputType(0, &mt, 0);
+    if (hr >= 0) {
+        mt.lSampleSize = 1;   /* Windows gives the output type a sample size of 1 (Wine's dsound8.c) */
+        hr = mo->SetOutputType(0, &mt, 0);
+    }
+    IMediaObjectInPlace *ip = nullptr;
+    if (hr >= 0) hr = mo->QueryInterface(IID_IMediaObjectInPlace_, (void **)&ip);
+    if (hr < 0 || !ip) { mo->Release(); return hr < 0 ? hr : E_NOINTERFACE; }
+    *mo_out = mo;
+    *ip_out = ip;
+    return S_OK;
+}
+void app_dmo_discontinuity(tt::IUnknown *mo) { static_cast<IMediaObject *>(mo)->Discontinuity(0); }
+void app_dmo_process(tt::IUnknown *ip, BYTE *data, ULONG bytes) { static_cast<IMediaObjectInPlace *>(ip)->Process(bytes, data, 0, 0); }
 } // namespace tt_ds
 
 /* the standard effects as COM classes (dsdmo.dll on Windows: their GUIDs are the CLSIDs) */

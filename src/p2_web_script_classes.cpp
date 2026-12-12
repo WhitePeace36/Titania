@@ -6593,6 +6593,17 @@ public:
         pthread_mutex_unlock(&mu_);
     }
 
+    /* a variable of this scope itself (not a function, not inherited, not a builtin such as Err: those are not
+     * enumerable) */
+    bool has_var(const std::u16string &nm)
+    {
+        pthread_mutex_lock(&mu_);
+        int idx = find_prop_locked(nm, is_vbs());
+        bool ok = idx >= 0 && !props_[(size_t)idx].is_func && props_[(size_t)idx].enumerable;
+        pthread_mutex_unlock(&mu_);
+        return ok;
+    }
+
     bool get_member(const std::u16string &nm, VARIANT *out, bool ci_override = false, int depth = 0)
     {
         if (depth > 8) return false;
@@ -6689,6 +6700,8 @@ public:
         HRESULT hr = GetDispID(const_cast<BSTR>(reinterpret_cast<const WCHAR *>(nm.c_str())),
                                is_vbs() ? 0x8u /* fdexNameCaseInsensitive */ : 0u, &id);
         rgDispId[0] = id;
+        /* VBScript has no DISPIDs for argument names: they stay DISPID_UNKNOWN (Windows) */
+        if (SUCCEEDED(hr) && cNames > 1 && is_vbs()) hr = DISP_E_UNKNOWNNAME;
         return hr;
     }
     HRESULT WINAPI Invoke(DISPID id, const GUID &, LCID lcid, WORD wFlags, DISPPARAMS *pdp,
@@ -7185,6 +7198,42 @@ static inline bool script_is_ident_char(char16_t c)
 {
     return script_is_ident_start(c) || (c >= '0' && c <= '9');
 }
+
+/* VBScript passes a plain variable argument of a host (external IDispatch) call by reference: the host gets
+ * VT_BYREF|VT_VARIANT pointing at the value, and what it stores there goes back into the variable (Windows;
+ * bug: values were passed, so hosts saw e.g. VT_I2 where Windows gives VT_BYREF|VT_VARIANT -> VT_I2). */
+struct VbsHostRefs {
+    struct Ref { size_t arg; std::u16string name; ComBox<ScriptDispatchObj> owner; };
+    std::vector<Ref> refs;
+    /* `expr` is argument `index`: remember it when it names a variable of `scope` or of the global scope */
+    void note(ScriptDispatchObj *scope, const std::shared_ptr<ScriptRuntimeState> &st, const std::u16string &expr, size_t index)
+    {
+        if (!scope || expr.empty() || !script_is_ident_start(expr[0])) return;
+        for (char16_t c : expr) if (!script_is_ident_char(c)) return;
+        ComBox<ScriptDispatchObj> owner;
+        if (scope->has_var(expr)) {
+            scope->AddRef();
+            owner = adopt_com(scope);
+        } else if (st) {
+            pthread_mutex_lock(&st->mu);
+            ComBox<ScriptDispatchObj> gs = st->global_scope.lock();
+            pthread_mutex_unlock(&st->mu);
+            if (gs && gs->ptr->has_var(expr)) owner = gs;
+        }
+        if (owner) refs.push_back({ index, expr, owner });
+    }
+    /* the arguments as the host sees them; `args` must outlive the call */
+    std::vector<VARIANT> pass(std::vector<VARIANT> &args) const
+    {
+        std::vector<VARIANT> out(args);
+        for (const Ref &r : refs) { out[r.arg].vt = VT_BYREF | VT_VARIANT; out[r.arg].pvarVal = &args[r.arg]; }
+        return out;
+    }
+    void write_back(const std::vector<VARIANT> &args) const
+    {
+        for (const Ref &r : refs) r.owner->ptr->set_member(r.name, args[r.arg], false);
+    }
+};
 
 /* after_cond: the '/' follows the ')' closing an if/while/for/with condition, where a regex starts a statement */
 static size_t script_skip_js_regex(const std::u16string &s, size_t i, bool after_cond = false)
@@ -10186,6 +10235,27 @@ static bool script_vbs_const_lookup(const std::u16string &t, VARIANT *out)
     if (script_ieq(t, u"vbarray")) return set_i2(8192);
     if (script_ieq(t, u"vbbinarycompare")) return set_i2(0);
     if (script_ieq(t, u"vbtextcompare")) return set_i2(1);
+    if (script_ieq(t, u"vbdatabasecompare")) return set_i2(2);
+    if (script_ieq(t, u"vbokonly") || script_ieq(t, u"vbdefaultbutton1") || script_ieq(t, u"vbapplicationmodal")) return set_i2(0);
+    if (script_ieq(t, u"vbokcancel") || script_ieq(t, u"vbok")) return set_i2(1);
+    if (script_ieq(t, u"vbabortretryignore") || script_ieq(t, u"vbcancel")) return set_i2(2);
+    if (script_ieq(t, u"vbyesnocancel") || script_ieq(t, u"vbabort")) return set_i2(3);
+    if (script_ieq(t, u"vbyesno") || script_ieq(t, u"vbretry")) return set_i2(4);
+    if (script_ieq(t, u"vbretrycancel") || script_ieq(t, u"vbignore")) return set_i2(5);
+    if (script_ieq(t, u"vbyes")) return set_i2(6);
+    if (script_ieq(t, u"vbno")) return set_i2(7);
+    if (script_ieq(t, u"vbcritical")) return set_i2(16);
+    if (script_ieq(t, u"vbquestion")) return set_i2(32);
+    if (script_ieq(t, u"vbexclamation")) return set_i2(48);
+    if (script_ieq(t, u"vbinformation")) return set_i2(64);
+    if (script_ieq(t, u"vbdefaultbutton2")) return set_i2(256);
+    if (script_ieq(t, u"vbdefaultbutton3")) return set_i2(512);
+    if (script_ieq(t, u"vbdefaultbutton4")) return set_i2(768);
+    if (script_ieq(t, u"vbsystemmodal")) return set_i2(4096);
+    if (script_ieq(t, u"vbmsgboxhelpbutton")) return set_i4(16384);
+    if (script_ieq(t, u"vbmsgboxsetforeground")) return set_i4(65536);
+    if (script_ieq(t, u"vbmsgboxright")) return set_i4(524288);
+    if (script_ieq(t, u"vbmsgboxrtlreading")) return set_i4(1048576);
     if (script_ieq(t, u"vbtrue")) return set_i2(-1);
     if (script_ieq(t, u"vbfalse")) return set_i2(0);
     if (script_ieq(t, u"vbusedefault")) return set_i2(-2);
@@ -10321,7 +10391,8 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
     /* Conversions */
     if (script_ieq(name, u"cstr") && args.size() == 1) {
         auto vct = lookup_fn<HRESULT (WINAPI *)(VARIANT *, const VARIANT *, USHORT, VARTYPE)>("oleaut32", "VariantChangeType");
-        if (out && vct && SUCCEEDED(vct(out, &args[0], 0, VT_BSTR))) return true;
+        /* Booleans become "True"/"False" in the user's language (Windows; bug: "-1") */
+        if (out && vct && SUCCEEDED(vct(out, &args[0], 0x10 /* VARIANT_LOCALBOOL */, VT_BSTR))) return true;
         return ret_bstr(a_str(0));
     }
     if (script_ieq(name, u"cbool") && args.size() == 1) return ret_bool(script_to_bool(args[0], true));
@@ -10506,13 +10577,39 @@ static bool script_eval_vbs_builtin(ScriptDispatchObj *scope, const std::shared_
         return ret_bstr(s);
     }
     if (script_ieq(name, u"asc") || script_ieq(name, u"ascw")) {
+        if (!args.empty() && args[0].vt == VT_NULL) return vbs_err(94, u"Invalid use of Null");
         std::u16string s = a_str(0);
         if (s.empty()) return vbs_err(5, u"Invalid procedure call or argument");
-        return ret_i2((SHORT)(uint16_t)s[0]);
+        if (script_ieq(name, u"ascw")) return ret_i2((SHORT)(uint16_t)s[0]);
+        /* Asc: the character's code in the ANSI code page, lead byte first for a double-byte one (Windows) */
+        auto w2mb = lookup_fn<int (WINAPI *)(UINT, DWORD, const WCHAR *, int, char *, int, const char *, BOOL *)>("kernel32", "WideCharToMultiByte");
+        char b[2] = {};
+        int n = w2mb ? w2mb(0 /* CP_ACP */, 0, reinterpret_cast<const WCHAR *>(s.data()), 1, b, 2, nullptr, nullptr) : 0;
+        if (n == 2) return ret_i2((SHORT)((BYTE)b[0] << 8 | (BYTE)b[1]));
+        return ret_i2(n == 1 ? (SHORT)(BYTE)b[0] : (SHORT)(uint16_t)s[0]);
     }
     if (script_ieq(name, u"chr") || script_ieq(name, u"chrw")) {
-        LONG c = script_double_to_long(a_num(0));
+        /* the code is rounded half to even; Chr takes a code of the ANSI code page, ChrW a UTF-16 unit (Windows) */
+        double dv = std::nearbyint(a_num(0));
+        if (!(dv >= -32768.0 && dv <= 65535.0)) return vbs_err(5, u"Invalid procedure call or argument");
+        LONG c = (LONG)dv;
         char16_t ch = (char16_t)(c & 0xFFFF);
+        if (script_ieq(name, u"chr")) {
+            struct CPINFO_ { UINT MaxCharSize; BYTE DefaultChar[2], LeadByte[12]; } cpi = {};
+            auto cpinfo = lookup_fn<BOOL (WINAPI *)(UINT, CPINFO_ *)>("kernel32", "GetCPInfo");
+            auto mb2w = lookup_fn<int (WINAPI *)(UINT, DWORD, const char *, int, WCHAR *, int)>("kernel32", "MultiByteToWideChar");
+            if (!cpinfo || !mb2w || !cpinfo(0 /* CP_ACP */, &cpi)) cpi.MaxCharSize = 1;
+            uint16_t code = (uint16_t)(c & 0xFFFF);
+            if (cpi.MaxCharSize == 1 && (c < 0 || c > 255)) return vbs_err(5, u"Invalid procedure call or argument");
+            char b[2] = { (char)(code >> 8), (char)code };
+            WCHAR wc = 0;
+            int n = code > 0xFF ? (mb2w ? mb2w(0, 0, b, 2, &wc, 1) : 0) : (mb2w ? mb2w(0, 0, b + 1, 1, &wc, 1) : 0);
+            if (n != 1) {
+                if (code > 0xFF) return vbs_err(5, u"Invalid procedure call or argument");
+                wc = code;
+            }
+            ch = (char16_t)wc;
+        }
         if (out) { out->vt = VT_BSTR; out->bstrVal = tt_SysAllocStringLen(reinterpret_cast<const WCHAR *>(&ch), 1); }
         return true;
     }
@@ -12210,6 +12307,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             std::u16string callee = script_trim(t.substr(0, last_lpar));
             std::u16string argstr = script_trim(t.substr(last_lpar + 1, t.size() - last_lpar - 2));
             std::vector<VARIANT> args;
+            VbsHostRefs hrefs;
             if (!argstr.empty()) {
                 std::vector<std::u16string> raw_args;
                 script_split_top(argstr, ',', raw_args, vbs);
@@ -12224,6 +12322,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                             for (auto &x : args) tt_VariantClear(&x);
                             return ehr;
                         }
+                        if (vbs) hrefs.note(scope, st, tra, args.size());
                     }
                     args.push_back(av);
                 }
@@ -12269,7 +12368,9 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                                 handled = true;
                             } else if (probe_com_vtable(mfn.pdispVal, 7)) {
                                 WORD cf = want_res ? (DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_) : DISPATCH_METHOD_;
-                                hr = script_call_external_disp(st, mfn.pdispVal, &base, args, cf, want_res ? out : nullptr, nullptr);
+                                std::vector<VARIANT> ha = hrefs.pass(args);
+                                hr = script_call_external_disp(st, mfn.pdispVal, &base, ha, cf, want_res ? out : nullptr, nullptr);
+                                hrefs.write_back(args);
                                 handled = true;
                             }
                         }
@@ -12277,8 +12378,9 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                         bsd->Release();
                     }
                     if (!handled) {
-                        std::vector<VARIANT> rev(args.size());
-                        for (size_t i = 0; i < args.size(); i++) rev[i] = args[args.size() - 1 - i];
+                        std::vector<VARIANT> ha = hrefs.pass(args);
+                        std::vector<VARIANT> rev(ha.size());
+                        for (size_t i = 0; i < ha.size(); i++) rev[i] = ha[ha.size() - 1 - i];
                         DISPPARAMS dp = {};
                         dp.rgvarg = rev.empty() ? nullptr : rev.data();
                         dp.cArgs = (UINT)rev.size();
@@ -12305,6 +12407,7 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                         if (ei.bstrSource) tt_SysFreeString(ei.bstrSource);
                         if (ei.bstrDescription) tt_SysFreeString(ei.bstrDescription);
                         if (ei.bstrHelpFile) tt_SysFreeString(ei.bstrHelpFile);
+                        hrefs.write_back(args);
                         handled = true;
                     }
                 }
@@ -12323,7 +12426,9 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                 }
             }
             bool host_found = false;
-            HRESULT hr = script_invoke_host_global(st, callee, args, want_res ? out : nullptr, &host_found);
+            std::vector<VARIANT> ha = hrefs.pass(args);
+            HRESULT hr = script_invoke_host_global(st, callee, ha, want_res ? out : nullptr, &host_found);
+            if (host_found) hrefs.write_back(args);
             if (!host_found && scope) {
                 VARIANT fn; tt_VariantInit(&fn);
                 if (SUCCEEDED(script_eval_expr(scope, st, callee, &fn, depth + 1))) {
@@ -12343,7 +12448,8 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                             static_cast<ScriptDispatchObj *>(raw)->Release();
                         } else {
                             WORD cf = want_res ? (DISPATCH_METHOD_ | DISPATCH_PROPERTYGET_) : DISPATCH_METHOD_;
-                            hr = script_call_external_disp(st, fn.pdispVal, nullptr, args, cf, want_res ? out : nullptr, nullptr);
+                            hr = script_call_external_disp(st, fn.pdispVal, nullptr, ha, cf, want_res ? out : nullptr, nullptr);
+                            hrefs.write_back(args);
                         }
                     }
                 }
@@ -13477,6 +13583,7 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                 continue;
             }
             std::vector<VARIANT> args;
+            VbsHostRefs hrefs;
             if (!argstr.empty()) {
                 std::vector<std::u16string> ra;
                 script_split_top(argstr, ',', ra, true);
@@ -13487,6 +13594,7 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
                     else {
                         HRESULT ehr = script_eval_expr(scope, st, ta, &av, depth + 1);
                         if (FAILED(ehr)) { tt_VariantClear(&av); for (auto &x : args) tt_VariantClear(&x); return ehr; }
+                        hrefs.note(scope, st, ta, args.size());
                     }
                     args.push_back(av);
                 }
@@ -13504,7 +13612,9 @@ static HRESULT vbs_eval_lines(ScriptDispatchObj *scope, const std::shared_ptr<Sc
             bool handled = script_eval_vbs_builtin(scope, st, nm, args, nullptr, &hr, depth);
             if (!handled) {
                 bool host_found = false;
-                hr = script_invoke_host_global(st, nm, args, nullptr, &host_found);
+                std::vector<VARIANT> ha = hrefs.pass(args);
+                hr = script_invoke_host_global(st, nm, ha, nullptr, &host_found);
+                if (host_found) hrefs.write_back(args);
                 if (!host_found) {
                     VARIANT fn; tt_VariantInit(&fn);
                     bool got = scope->get_member(nm, &fn);
@@ -14116,6 +14226,9 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         }
     };
 
+    /* the script engines (VBScript and JScript) support INTERFACESAFE_FOR_UNTRUSTED_DATA, INTERFACE_USES_DISPEX and
+     * INTERFACE_USES_SECURITY_MANAGER, and always use IDispatchEx (Windows; Wine's vbscript.c/jscript.c tests) */
+    static constexpr DWORD SAFETY_DISPEX = 0x4, SAFETY_SUPPORTED = 0x2 | SAFETY_DISPEX | 0x8;
     class SafetyTearOff final : public IObjectSafety_ {
         ActiveScriptEngineObj *p_;
     public:
@@ -14130,7 +14243,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
             if (!supp || !en || !tt_mem_writable(supp, sizeof(DWORD)) || !tt_mem_writable(en, sizeof(DWORD)))
                 return E_POINTER;
             pthread_mutex_lock(&p_->mu_);
-            *supp = 0x3; /* INTERFACESAFE_FOR_UNTRUSTED_CALLER | INTERFACESAFE_FOR_UNTRUSTED_DATA */
+            *supp = SAFETY_SUPPORTED;
             *en = p_->safety_opts_;
             pthread_mutex_unlock(&p_->mu_);
             return S_OK;
@@ -14139,9 +14252,9 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         {
             const GUID *p = tt_refiid_ptr(riid);
             if (!p || !tt_mem_readable(p, sizeof(GUID))) return E_INVALIDARG;
-            if (mask & ~0xFu) return E_FAIL;
+            if (mask & ~SAFETY_SUPPORTED) return E_FAIL;
             pthread_mutex_lock(&p_->mu_);
-            p_->safety_opts_ = (p_->safety_opts_ & ~mask) | (en & mask);
+            p_->safety_opts_ = (p_->safety_opts_ & ~mask) | (en & mask) | SAFETY_DISPEX;
             pthread_mutex_unlock(&p_->mu_);
             return S_OK;
         }
@@ -14375,7 +14488,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
     ComBox<ScriptDispatchObj> global_disp_;
     LONG state_ = 0; /* SCRIPTSTATE_UNINITIALIZED */
     bool init_new_called_ = false;
-    DWORD safety_opts_ = 0;
+    DWORD safety_opts_ = SAFETY_DISPEX;
     ParseTearOff parse_{ this };
     ParseProcTearOff parse_proc_{ this };
     SafetyTearOff safety_{ this };

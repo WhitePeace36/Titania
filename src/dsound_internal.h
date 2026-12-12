@@ -341,6 +341,10 @@ void dmo_attach(DmoState *d, const BYTE *wfx, size_t n, unsigned mix_rate);
 void dmo_detach(DmoState *d);
 /* the standard effects: a COM object answering IUnknown and its parameter interface */
 HRESULT create_fx(const GUID &clsid, tt::IUnknown **obj, FxCore **core);
+/* an application's own effect: its DMO (IMediaObject, IMediaObjectInPlace) set to the buffer's format wfx */
+HRESULT app_dmo_create(const GUID &clsid, const BYTE *wfx, size_t n, tt::IUnknown **mo, tt::IUnknown **inplace);
+void app_dmo_discontinuity(tt::IUnknown *mo);
+void app_dmo_process(tt::IUnknown *inplace, BYTE *data, ULONG bytes);
 
 /* ------------------------------------------------------------------ device and buffers */
 
@@ -352,7 +356,11 @@ struct Shared {   /* sound data shared by a buffer and its duplicates */
     std::vector<std::pair<DWORD, DWORD>> regions;   /* locked pieces (offset, bytes): Lock/Unlock track them like Windows */
     ~Shared() { free(mem); }
 };
-struct FxSlot { GUID clsid; tt::IUnknown *obj; FxCore *core; };
+/* a standard effect (core) or an application's DMO (inplace: its IMediaObjectInPlace, obj its IMediaObject) */
+struct FxSlot {
+    GUID clsid; tt::IUnknown *obj; FxCore *core; tt::IUnknown *inplace;
+    void release() { if (core && core->dmo) dmo_detach(core->dmo); if (inplace) inplace->Release(); obj->Release(); }
+};
 struct Listener { DS3DLISTENER cur, pend; bool dirty = false; };
 class Buffer;
 class CaptureBuffer;
@@ -551,6 +559,10 @@ public:
     bool dirty3d = false;
     std::vector<DSBPOSITIONNOTIFY> notifies;   /* sorted, DSBPN_OFFSETSTOP first */
     std::vector<FxSlot> fx;
+    std::vector<BYTE> fxdata;          /* application effects: the processed copy of the data the mixer reads */
+    uint64_t fx_start = 0, fx_count = 0;   /* frames of fxdata processed from fx_start on (wrapping) */
+    pthread_mutex_t fx_lock = PTHREAD_MUTEX_INITIALIZER;   /* SetFX vs Play: fx stays put while Play calls its DMOs
+                                                            * outside the device lock; taken before dev->lock */
     Notify notify_if{ this };
     Buffer3D b3d_if{ this };
     Listener3D lis_if{ this };
@@ -561,9 +573,9 @@ public:
     {
         if (!fx.empty()) {   /* under the device lock: a parameter change in progress on another thread ends first */
             tt::ScopedLock l(dev->lock);
-            for (FxSlot &s : fx) s.core->set_lock(nullptr);
+            for (FxSlot &s : fx) if (s.core) s.core->set_lock(nullptr);
         }
-        for (FxSlot &s : fx) { if (s.core->dmo) dmo_detach(s.core->dmo); s.obj->Release(); }
+        for (FxSlot &s : fx) s.release();
         if (data && !__atomic_sub_fetch(&data->refs, 1, __ATOMIC_ACQ_REL)) delete data;
         dev->release();
     }
@@ -573,6 +585,7 @@ public:
     DWORD nframes() const { return data ? data->len / fmt.block : 0; }
     bool is3d() const { return (flags & DSBCAPS_CTRL3D) && cur3d.dwMode != DS3DMODE_DISABLE; }
     void recalc();                       /* device lock held */
+    const BYTE *app_fx_source(uint64_t need);   /* device lock held */
     DWORD play_cursor_locked();
     void stop_locked(bool to_play_cursor);
     void mix(float *acc, UINT32 frames);

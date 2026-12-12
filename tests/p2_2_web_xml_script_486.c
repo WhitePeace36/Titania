@@ -1199,9 +1199,11 @@ static void test_activescript_and_scriptcontrol(void)
         }
         if (os) {
             DWORD supp = 0, en = 0;
-            CHECK(os->lpVtbl->GetInterfaceSafetyOptions(os, &IID_IActiveScript_, &supp, &en) == S_OK && (supp & 3) == 3);
-            CHECK(os->lpVtbl->SetInterfaceSafetyOptions(os, &IID_IActiveScript_, 3, 1) == S_OK);
-            CHECK(os->lpVtbl->GetInterfaceSafetyOptions(os, &IID_IActiveScript_, &supp, &en) == S_OK && en == 1);
+            /* Windows: untrusted data, IDispatchEx, security manager; not INTERFACESAFE_FOR_UNTRUSTED_CALLER (E_FAIL) */
+            CHECK(os->lpVtbl->GetInterfaceSafetyOptions(os, &IID_IActiveScript_, &supp, &en) == S_OK && supp == 0xe && en == 4);
+            CHECK(os->lpVtbl->SetInterfaceSafetyOptions(os, &IID_IActiveScript_, 3, 1) == E_FAIL);
+            CHECK(os->lpVtbl->SetInterfaceSafetyOptions(os, &IID_IActiveScript_, 2, 2) == S_OK);
+            CHECK(os->lpVtbl->GetInterfaceSafetyOptions(os, &IID_IActiveScript_, &supp, &en) == S_OK && en == 6);
             os->lpVtbl->Release(os);
         }
         if (pp2) IUnknown_Release(pp2);

@@ -31,11 +31,11 @@
  * their parameter interfaces and Windows' parameter ranges; they run on the buffer's signal after
  * rate conversion. They are DMOs as in dsdmo.dll (IMediaObject, IMediaObjectInPlace, IMediaParams,
  * IMediaParamInfo; COM classes under their GUIDs, not aggregatable here: Windows' are, for
- * DirectShow's DMO wrapper; parameter envelopes are not supported). Other effect GUIDs fail with REGDB_E_CLASSNOTREG/DSFXR_UNKNOWN: Windows would
- * create an application's own DMO registered under that CLSID, set the buffer's format as its input
- * and output type and run it on the buffer's data at the buffer's rate, before mixing (calling
- * Discontinuity on Play). That needs the effects moved ahead of rate conversion, into a processed
- * copy of the data in the buffer's format; not done. The standard effects attached to a buffer
+ * DirectShow's DMO wrapper; parameter envelopes are not supported). Other effect GUIDs are an
+ * application's own DMO registered under that CLSID (REGDB_E_CLASSNOTREG/DSFXR_UNKNOWN when there is
+ * none): it gets the buffer's format as input and output type and processes the buffer's data in place
+ * at the buffer's rate, in a processed copy read by the mixer (Buffer::app_fx_source), with
+ * Discontinuity on Play. The standard effects attached to a buffer
  * report the buffer's format as their DMO types and take no other while attached.
  *
  * Capture (IDirectSoundCapture/IDirectSoundCaptureBuffer8): a WASAPI capture stream in the
@@ -563,6 +563,31 @@ void Buffer::stop_locked(bool to_play_cursor)
     fire_stop(dev, notifies);
 }
 
+/* Application effects (DMOs) work on the buffer's own data, in its format (Windows): the frames the mixer is about
+ * to read are copied to fxdata and processed there in place, each once and in play order, `need` frames from the
+ * play position on. A jump (SetCurrentPosition, a new Play) starts over. -> what the mixer reads.
+ * shortcut: the DMO runs under the device lock, so one that calls this device's DirectSound from Process deadlocks;
+ * move processing out of the lock if an application needs that. */
+const BYTE *Buffer::app_fx_source(uint64_t need)
+{
+    const uint64_t n = nframes(), cur = pos >> 32;
+    if (!n || cur >= n) return fxdata.data();
+    const uint64_t played = cur >= fx_start ? cur - fx_start : cur + n - fx_start;
+    fx_count = played > fx_count ? 0 : fx_count - played;
+    fx_start = cur;
+    if (need > n) need = n;
+    while (fx_count < need) {
+        uint64_t at = fx_start + fx_count;
+        if (at >= n) { if (!looping) break; at -= n; }   /* a one-shot buffer has nothing past its end */
+        uint64_t len = n - at < need - fx_count ? n - at : need - fx_count;
+        BYTE *p = fxdata.data() + (size_t)at * fmt.block;
+        memcpy(p, data->mem + (size_t)at * fmt.block, (size_t)len * fmt.block);
+        for (FxSlot &s : fx) if (s.inplace) app_dmo_process(s.inplace, p, (ULONG)(len * fmt.block));
+        fx_count += len;
+    }
+    return fxdata.data();
+}
+
 /* resamples this buffer into dev->tmp (source channels), runs its effects and adds it to acc */
 void Buffer::mix(float *acc, UINT32 frames)
 {
@@ -570,7 +595,8 @@ void Buffer::mix(float *acc, UINT32 frames)
     if (!n) { playing = false; return; }
     const unsigned ch = fmt.ch, block = fmt.block, bytes = fmt.bytes;
     const SampleKind kind = fmt.kind;
-    const BYTE *mem = data->mem;
+    const BYTE *mem = fxdata.empty() ? data->mem
+        : app_fx_source(step == ONE ? frames : (((uint64_t)frames * step + (pos & 0xFFFFFFFFu)) >> 32) + 3);
     float *t = dev->tmp.data();
     const uint64_t start = pos, endfp = n << 32;
     uint64_t p = pos, unwrapped = pos;
@@ -617,7 +643,7 @@ void Buffer::mix(float *acc, UINT32 frames)
         }
     }
     if (produced < frames) memset(t + (size_t)produced * ch, 0, (size_t)(frames - produced) * ch * sizeof(float));
-    for (FxSlot &s : fx) s.core->process(t, frames);
+    for (FxSlot &s : fx) if (s.core) s.core->process(t, frames);
     for (unsigned o = 0; o < dev->ch; o++) {
         const float *row = mat[o];
         bool any = false;
@@ -841,6 +867,8 @@ HRESULT WINAPI Buffer::Unlock(void *p1, DWORD n1, void *p2, DWORD n2)
 HRESULT WINAPI Buffer::Play(DWORD r1, DWORD prio, DWORD pflags)
 {
     (void)r1;
+    tt::ScopedLock fl(fx_lock);
+    bool started = false;
     {
         tt::ScopedLock l(dev->lock);
         if (primary) {
@@ -851,9 +879,14 @@ HRESULT WINAPI Buffer::Play(DWORD r1, DWORD prio, DWORD pflags)
         if (prio && !(flags & DSBCAPS_LOCDEFER)) return DSERR_INVALIDPARAM;
         if (lost || dev->dead) return DSERR_BUFFERLOST;
         looping = pflags & DSBPLAY_LOOPING;
-        if (!playing) { playing = true; dev_mixed = 0; }
+        if (!playing) {
+            playing = true; dev_mixed = 0; fx_count = 0;
+            started = true;
+        }
         acquired = true;
     }
+    /* application effects: a new Play is a discontinuity; their code runs outside the device lock */
+    if (started) for (FxSlot &s : fx) if (s.inplace) app_dmo_discontinuity(s.obj);
     return DS_OK_;
 }
 
@@ -944,6 +977,7 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
     if (primary) return DSERR_CONTROLUNAVAIL;
     if ((count && !desc) || (!count && (desc || results))) return DSERR_INVALIDPARAM;
     if (!(flags & DSBCAPS_CTRLFX)) return DSERR_CONTROLUNAVAIL;
+    tt::ScopedLock fl(fx_lock);   /* no Play in between: it would start the buffer with the effects half set */
     {
         tt::ScopedLock l(dev->lock);
         if (playing || data->locked > 0) return DSERR_INVALIDCALL;
@@ -951,15 +985,16 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
     std::vector<FxSlot> slots;
     HRESULT hr = DS_OK_;
     for (DWORD i = 0; i < count; i++) {
-        FxSlot s = { desc[i].guidDSFXClass, nullptr, nullptr };
+        FxSlot s = { desc[i].guidDSFXClass, nullptr, nullptr, nullptr };
         HRESULT r = create_fx(desc[i].guidDSFXClass, &s.obj, &s.core);
-        if (r == S_OK && (desc[i].dwFlags & 0x1 /* DSFX_LOCHARDWARE */)) { s.obj->Release(); r = DSERR_FXUNAVAILABLE; }
+        if (r == REGDB_E_CLASSNOTREG) r = app_dmo_create(desc[i].guidDSFXClass, wfx.data(), wfx.size(), &s.obj, &s.inplace);
+        if (r == S_OK && (desc[i].dwFlags & 0x1 /* DSFX_LOCHARDWARE */)) { s.release(); r = DSERR_FXUNAVAILABLE; }
         if (r != S_OK) {
             if (hr == DS_OK_) hr = r;
             if (results) results[i] = (r == REGDB_E_CLASSNOTREG || r == (HRESULT)0x80040205 /* DMO_E_TYPE_NOT_ACCEPTED */) ? DSFXR_UNKNOWN : DSFXR_FAILED;
             continue;
         }
-        s.core->configure(dev->rate, fmt.ch);
+        if (s.core) s.core->configure(dev->rate, fmt.ch);
         if (results) results[i] = DSFXR_LOCSOFTWARE;
         slots.push_back(s);
     }
@@ -967,26 +1002,33 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         /* none are created: the effects that would have worked report DSFXR_PRESENT, the failed ones keep their
          * reason; the buffer is left without effects, its previous ones are gone too (Windows; bug: they stayed) */
         for (DWORD i = 0; results && i < count; i++) if (results[i] == DSFXR_LOCSOFTWARE) results[i] = DSFXR_PRESENT;
-        for (FxSlot &s : slots) s.obj->Release();
+        for (FxSlot &s : slots) s.release();
         slots.clear();
     }
     std::vector<FxSlot> old;
-    for (FxSlot &s : slots) if (s.core->dmo) dmo_attach(s.core->dmo, wfx.data(), wfx.size(), dev->rate);   /* outside the device lock (lock order) */
+    std::vector<BYTE> copy;
+    for (FxSlot &s : slots) {
+        if (s.core && s.core->dmo) dmo_attach(s.core->dmo, wfx.data(), wfx.size(), dev->rate);   /* outside the device lock (lock order) */
+        if (s.inplace && copy.empty()) copy.resize(data->len);
+    }
     {
         tt::ScopedLock l(dev->lock);
         for (FxSlot &s : slots) {
+            if (!s.core) continue;
             if (!s.core->pin) { dev->addref(); s.core->pin = dev; }   /* the device outlives every lock read of the core */
             s.core->set_lock(&dev->lock);
         }
         old.swap(fx);
         fx.swap(slots);
-        for (FxSlot &s : old) s.core->set_lock(nullptr);
+        fxdata.swap(copy);
+        fx_count = 0;
+        for (FxSlot &s : old) if (s.core) s.core->set_lock(nullptr);
     }
     if (!old.empty()) {
         size_t slot = fx_inflight_slot(this);
         while (__atomic_load_n(&g_fx_getobj_inflight[slot], __ATOMIC_ACQUIRE) != 0) sched_yield();
     }
-    for (FxSlot &s : old) { if (s.core->dmo) dmo_detach(s.core->dmo); s.obj->Release(); }
+    for (FxSlot &s : old) s.release();
     return hr;
 }
 

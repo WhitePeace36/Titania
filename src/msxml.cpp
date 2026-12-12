@@ -615,6 +615,7 @@ struct Document;
 IXMLDOMNode *create_doctype_node(xmlNodePtr n, Document *d);
 
 IXMLDOMNode *wrap(xmlNodePtr n, Document *doc);   /* +1 reference */
+static std::string xdr_datatype(Document *d, xmlNodePtr n);   /* msx_lock held */
 static xmlNodePtr unwrap_locked(IXMLDOMNode *n);  /* the node behind one of our wrappers, or NULL (msx_lock held, no COM calls) */
 /* probes a COM pointer for IXMLDOMNode OUTSIDE msx_lock so locked paths never call QueryInterface/Release */
 struct NodeProbe {
@@ -861,7 +862,7 @@ template <class I> struct NodeImpl : I {
         if (!e) return "";
         xmlChar *d = xmlGetNsProp(e, (const xmlChar *)"dt", (const xmlChar *)"urn:schemas-microsoft-com:datatypes");
         std::string s = d ? (const char *)d : ""; xmlFree(d);
-        return s;
+        return s.empty() ? xdr_datatype(doc, node) : s;
     }
     HRESULT WINAPI get_nodeTypedValue(VARIANT *v) override;
     HRESULT WINAPI put_nodeTypedValue(VARIANT v) override;
@@ -3502,6 +3503,56 @@ template <class I> HRESULT WINAPI NodeImpl<I>::get_text(BSTR *out)
 }
 /* typed values: dt:dt="bin.base64" etc. (urn:schemas-microsoft-com:datatypes) */
 static const char b64c[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+/* ISO 8601 text of the types date, dateTime, time (and their .tz forms) -> a VARIANT date.
+ * shortcut: the .tz offset is checked, not applied (the stated wall time is kept); apply it if a program needs UTC. */
+static bool xml_date_value(const std::string &s, const std::string &dt, double *out)
+{
+    size_t i = 0;
+    auto num = [&](int digits, int *v) {
+        if (s.size() - i < (size_t)digits) return false;
+        int r = 0;
+        for (int k = 0; k < digits; k++) { char c = s[i + k]; if (c < '0' || c > '9') return false; r = r * 10 + (c - '0'); }
+        i += (size_t)digits; *v = r; return true;
+    };
+    auto lit = [&](char c) { if (i < s.size() && s[i] == c) { i++; return true; } return false; };
+    bool want_date = !dt.compare(0, 4, "date"), want_time = dt.compare(0, 4, "date") || !dt.compare(0, 8, "dateTime");
+    int y = 1899, mo = 12, d = 30, h = 0, mi = 0, sec = 0;
+    double frac = 0;
+    if (want_date) {
+        if (!num(4, &y) || !lit('-') || !num(2, &mo) || !lit('-') || !num(2, &d)) return false;
+        if (want_time && !lit('T')) want_time = false;   /* a dateTime may be only a date */
+    }
+    if (want_time) {
+        if (!num(2, &h) || !lit(':') || !num(2, &mi)) return false;
+        if (lit(':')) {
+            if (!num(2, &sec)) return false;
+            if (lit('.')) {
+                double scale = 0.1;
+                size_t st = i;
+                for (; i < s.size() && s[i] >= '0' && s[i] <= '9'; i++, scale /= 10) frac += (s[i] - '0') * scale;
+                if (i == st) return false;
+            }
+        }
+    }
+    if (dt.size() > 3 && !dt.compare(dt.size() - 3, 3, ".tz") && i < s.size() && !lit('Z')) {
+        int th = 0, tm = 0;
+        if (!(lit('+') || lit('-')) || !num(2, &th) || !lit(':') || !num(2, &tm) || th > 14 || tm > 59) return false;
+    }
+    static const int mdays[] = { 31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
+    if (i != s.size() || mo < 1 || mo > 12 || d < 1 || d > mdays[mo - 1] || h > 23 || mi > 59 || sec > 59) return false;
+    if (mo == 2 && d == 29 && !(y % 4 == 0 && (y % 100 != 0 || y % 400 == 0))) return false;
+    /* days from 1899-12-30 (days-from-civil) */
+    auto days = [](int yy, int mm, int dd) {
+        yy -= mm <= 2;
+        long era = (yy >= 0 ? yy : yy - 399) / 400;
+        long yoe = yy - era * 400, doy = (153 * (mm + (mm > 2 ? -3 : 9)) + 2) / 5 + dd - 1, doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        return era * 146097 + doe;
+    };
+    double day = (double)(days(y, mo, d) - days(1899, 12, 30));
+    double t = (h * 3600 + mi * 60 + sec + frac) / 86400.0;
+    *out = day >= 0 ? day + t : day - t;   /* VT_DATE: the fraction counts away from day 0 */
+    return true;
+}
 template <class I> HRESULT WINAPI NodeImpl<I>::get_nodeTypedValue(VARIANT *v)
 {
     if (!v) return E_INVALIDARG;
@@ -3537,6 +3588,19 @@ template <class I> HRESULT WINAPI NodeImpl<I>::get_nodeTypedValue(VARIANT *v)
         if (!sa) return E_OUTOFMEMORY;
         if (!bytes.empty()) memcpy(sa->pvData, bytes.data(), bytes.size());
         v->vt = VT_ARRAY | VT_UI1; v->parray = sa;
+        return S_OK;
+    }
+    if (dt == "i8" || dt == "ui8") { v->vt = VT_NULL; return S_OK; }   /* no typed value for these (Windows) */
+    if (dt == "char") {   /* the character's code (Windows) */
+        WCHAR *w = tt_u2w(s.c_str(), (int)s.size());
+        v->vt = VT_I4; v->lVal = w ? (LONG)w[0] : 0;
+        free(w);
+        return S_OK;
+    }
+    if (dt == "date" || dt == "dateTime" || dt == "dateTime.tz" || dt == "time" || dt == "time.tz") {
+        double dd = 0;
+        if (!xml_date_value(s, dt, &dd)) return DISP_E_TYPEMISMATCH;
+        v->vt = VT_DATE; v->date = dd;
         return S_OK;
     }
     VARIANT str; tt_VariantInit(&str); str.vt = VT_BSTR; str.bstrVal = bstr8n(s);
@@ -3610,7 +3674,8 @@ template <class I> HRESULT WINAPI NodeImpl<I>::get_xml(BSTR *out)
 
 /* XSLPattern (the default selection language of msxml 2.x/3.0 documents) matches element names by
  * their qualified name, whatever their namespace: "UX" finds <UX xmlns="urn:x"> (WiX Burn's manifest
- * reader relies on it). As XPath, every element name test becomes *[name()='qname']. */
+ * reader relies on it). As XPath, every element name test becomes *[name()='qname'], except a prefix
+ * registered in SelectionNamespaces, which selects by namespace as in XPath. */
 static void xsl_nodetype_fn(xmlXPathParserContextPtr ctxt, int nargs)
 {
     if (nargs != 0) { xmlXPathSetArityError(ctxt); return; }
@@ -3719,9 +3784,19 @@ static void xsl_cmp_fn(xmlXPathParserContextPtr ctxt, int nargs)
     valuePush(ctxt, xmlXPathNewBoolean(res));
 }
 
-static std::string xsl_pattern_to_xpath(const std::string &e, bool *bad = nullptr, int depth = 0);
+static std::string xsl_pattern_to_xpath(const std::string &e, const std::string &ns, bool *bad = nullptr, int depth = 0);
 
-static bool xsl_try_rewrite_cmp(const std::string &pred, std::string &out_xp, bool *bad, int depth)
+/* is `prefix` declared in SelectionNamespaces ("xmlns:a='uri' xmlns:b=\"uri\"")? Such a prefix selects by namespace
+ * as in XPath and takes precedence over the document's own prefixes (Windows); any other is matched by qname */
+static bool xsl_ns_registered(const std::string &ns, const std::string &prefix)
+{
+    const std::string key = "xmlns:" + prefix + "=";
+    for (size_t p = ns.find(key); p != std::string::npos; p = ns.find(key, p + 1))
+        if (!p || isspace((unsigned char)ns[p - 1])) return true;
+    return false;
+}
+
+static bool xsl_try_rewrite_cmp(const std::string &pred, const std::string &ns, std::string &out_xp, bool *bad, int depth)
 {
     std::string s = pred;
     size_t a = 0, b = s.size();
@@ -3804,14 +3879,14 @@ static bool xsl_try_rewrite_cmp(const std::string &pred, std::string &out_xp, bo
     if (!need_custom) return false;
 
     bool b1 = false, b2 = false;
-    std::string lxp = xsl_pattern_to_xpath(lhs, &b1, depth + 1);
-    std::string rxp = xsl_pattern_to_xpath(rhs, &b2, depth + 1);
+    std::string lxp = xsl_pattern_to_xpath(lhs, ns, &b1, depth + 1);
+    std::string rxp = xsl_pattern_to_xpath(rhs, ns, &b2, depth + 1);
     if ((b1 || b2) && bad) *bad = true;
     out_xp = "__xsl_cmp(" + lxp + "," + rxp + ",'" + op_norm + "'," + (ci_mode ? "1" : "0") + "," + (all_mode ? "1" : "0") + ")";
     return true;
 }
 
-static std::string xsl_pattern_to_xpath(const std::string &e, bool *bad, int depth)
+static std::string xsl_pattern_to_xpath(const std::string &e, const std::string &ns, bool *bad, int depth)
 {
     if (depth > 64) { if (bad) *bad = true; return ""; }
     std::string o;
@@ -3865,7 +3940,7 @@ static std::string xsl_pattern_to_xpath(const std::string &e, bool *bad, int dep
                         end++;
                     }
                     bool sub_bad = false;
-                    std::string inner = xsl_pattern_to_xpath(e.substr(start, end - start), &sub_bad, depth + 1);
+                    std::string inner = xsl_pattern_to_xpath(e.substr(start, end - start), ns, &sub_bad, depth + 1);
                     if (sub_bad && bad) *bad = true;
                     o += "not(" + inner + ")";
                     i = end; prev = ')';
@@ -3897,7 +3972,7 @@ static std::string xsl_pattern_to_xpath(const std::string &e, bool *bad, int dep
             }
             if (dep == 0) {
                 bool sub_bad = false;
-                std::string inner = xsl_pattern_to_xpath(e.substr(i + 1, j - i - 2), &sub_bad, depth + 1);
+                std::string inner = xsl_pattern_to_xpath(e.substr(i + 1, j - i - 2), ns, &sub_bad, depth + 1);
                 if (sub_bad && bad) *bad = true;
                 o += inner;
                 i = j; prev = 'a';
@@ -3921,7 +3996,7 @@ static std::string xsl_pattern_to_xpath(const std::string &e, bool *bad, int dep
             if (dep == 0) {
                 std::string pbody = e.substr(i + 1, rb - i - 2);
                 std::string rewritten;
-                if (xsl_try_rewrite_cmp(pbody, rewritten, bad, depth + 1)) {
+                if (xsl_try_rewrite_cmp(pbody, ns, rewritten, bad, depth + 1)) {
                     o += "[" + rewritten + "]";
                     i = rb; prev = ']';
                     continue;
@@ -3973,6 +4048,13 @@ static std::string xsl_pattern_to_xpath(const std::string &e, bool *bad, int dep
             size_t j = i;
             while (j < e.size() && (isalnum((unsigned char)e[j]) || e[j] == '_' || e[j] == '-' || e[j] == '.' || (e[j] == ':' && j + 1 < e.size() && e[j + 1] != ':'))) j++;
             std::string name = e.substr(i, j - i);
+            const size_t colon = name.find(':');
+            if (colon == name.size() - 1 && j < e.size() && e[j] == '*') {   /* p:* */
+                const std::string pre = name.substr(0, colon);
+                o += xsl_ns_registered(ns, pre) ? name + "*" : "*[starts-with(name(),'" + name + "')]";
+                i = j + 1; prev = 'a';
+                continue;
+            }
             size_t k = j;
             while (k < e.size() && isspace((unsigned char)e[k])) k++;
             bool func = k < e.size() && e[k] == '(';
@@ -4022,7 +4104,8 @@ static std::string xsl_pattern_to_xpath(const std::string &e, bool *bad, int dep
                     }
                 }
             }
-            if (attr && name.find(':') != std::string::npos) o += "*[name()='" + name + "']";   /* @p:n */
+            if (colon != std::string::npos && !func && !axis && xsl_ns_registered(ns, name.substr(0, colon))) o += name;
+            else if (attr && colon != std::string::npos) o += "*[name()='" + name + "']";   /* @p:n */
             else if (func || axis || attr || op) o += name;
             else o += "*[name()='" + name + "']";
             i = j; prev = 'a';
@@ -4046,7 +4129,7 @@ static std::vector<xmlNodePtr> xpath(Document *doc, xmlNodePtr ctx, const std::s
 {
     std::vector<xmlNodePtr> out;
     bool bad_pat = false;
-    std::string expr = doc->sel_lang == "XSLPattern" ? xsl_pattern_to_xpath(expr_in, &bad_pat) : expr_in;
+    std::string expr = doc->sel_lang == "XSLPattern" ? xsl_pattern_to_xpath(expr_in, doc->sel_ns, &bad_pat) : expr_in;
     if (bad_pat) { *hr = E_FAIL; return out; }
     xmlXPathContextPtr x = xmlXPathNewContext(doc->xdoc);
     x->node = ctx;
@@ -5307,6 +5390,7 @@ struct IXMLDOMSchemaCollection2 : IXMLDOMSchemaCollection {
 #undef M
 struct SchemaCache;
 SchemaCache *our_cache(IUnknown *u);
+static LONG xdr_validate(xmlDocPtr schema, xmlNodePtr el, std::string *why);
 struct ValidationMsg { std::string msg; };
 struct SchemaCache final : IXMLDOMSchemaCollection2 {
     LONG refs = 1; int ver;
@@ -5510,7 +5594,8 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
         xmlNodePtr root = n->type == XML_DOCUMENT_NODE ? xmlDocGetRootElement((xmlDocPtr)n) : n;
         if (!root) return 1;
         Entry *e = find((root->type == XML_ELEMENT_NODE || root->type == XML_ATTRIBUTE_NODE) && root->ns && root->ns->href ? (const char *)root->ns->href : "");
-        if (!e || !e->schema) return 1;
+        if (!e) return 1;
+        if (!e->schema) return e->doc && root->type == XML_ELEMENT_NODE ? xdr_validate(e->doc, root, why) : 1;
         xmlSchemaValidCtxtPtr vc = xmlSchemaNewValidCtxt(e->schema);
         if (!vc) return (LONG)E_OUTOFMEMORY;
         ValidationMsg m;
@@ -5528,6 +5613,192 @@ struct SchemaCache final : IXMLDOMSchemaCollection2 {
 };
 std::unordered_set<const void *> *SchemaCache::caches;
 SchemaCache *our_cache(IUnknown *u) { return u && SchemaCache::caches && SchemaCache::caches->count(u) ? (SchemaCache *)u : NULL; }
+
+/* An XDR schema (urn:schemas-microsoft-com:xml-data) in the document's schema cache, under the node's namespace, gives
+ * elements and attributes their data type: dt:type of their ElementType/AttributeType or of its <datatype> child.
+ * The XML 1.0 types (string, id, nmtoken, entity, ...) are no data type to MSXML (Wine's Windows-verified schema.c). */
+static const char XDR_NS[] = "urn:schemas-microsoft-com:xml-data", DT_NS[] = "urn:schemas-microsoft-com:datatypes";
+static xmlNodePtr xdr_decl(xmlNodePtr parent, const char *kind, const xmlChar *name)
+{
+    for (xmlNodePtr c = parent ? parent->children : NULL; c; c = c->next) {
+        if (c->type != XML_ELEMENT_NODE || !c->ns || !c->ns->href || strcmp((const char *)c->ns->href, XDR_NS) ||
+            strcmp((const char *)c->name, kind)) continue;
+        xmlChar *nm = xmlGetProp(c, (const xmlChar *)"name");
+        bool hit = nm && !xmlStrcmp(nm, name);
+        xmlFree(nm);
+        if (hit) return c;
+    }
+    return NULL;
+}
+static std::string xdr_type_of(xmlNodePtr decl)
+{
+    xmlChar *t = decl ? xmlGetNsProp(decl, (const xmlChar *)"type", (const xmlChar *)DT_NS) : NULL;
+    for (xmlNodePtr c = decl && !t ? decl->children : NULL; c && !t; c = c->next)
+        if (c->type == XML_ELEMENT_NODE && !strcmp((const char *)c->name, "datatype"))
+            t = xmlGetNsProp(c, (const xmlChar *)"type", (const xmlChar *)DT_NS);
+    std::string s = t ? (const char *)t : "";
+    xmlFree(t);
+    static const char *const xml_types[] = { "string", "id", "idref", "idrefs", "nmtoken", "nmtokens", "entity", "entities",
+                                              "notation", "enumeration" };
+    for (const char *x : xml_types) if (s == x) return "";
+    return s;
+}
+/* XDR validation (MSXML 3): every element needs an ElementType; its content (empty, textOnly, eltOnly, mixed) and
+ * content model (<element>s and <group>s, order seq/one/many, minOccurs/maxOccurs) must match its child elements;
+ * an open model (the default) takes further declared elements after the model; required attributes must be there
+ * and a closed model takes no undeclared attribute.
+ * shortcut: dt:type values are not checked; check them when a program needs invalid values rejected. */
+static std::string xdr_attr(xmlNodePtr d, const char *name, const char *def)
+{
+    xmlChar *v = xmlGetProp(d, (const xmlChar *)name);
+    std::string s = v ? (const char *)v : def;
+    xmlFree(v);
+    return s;
+}
+static bool xdr_is(xmlNodePtr c, const char *kind)
+{
+    return c->type == XML_ELEMENT_NODE && c->ns && c->ns->href && !strcmp((const char *)c->ns->href, XDR_NS) &&
+           !strcmp((const char *)c->name, kind);
+}
+typedef std::vector<char> XdrSet;   /* positions in the child element list (0..n) a particle can end at */
+static void xdr_group_once(xmlNodePtr g, const std::string &order, const std::vector<const xmlChar *> &kids, size_t pos, XdrSet &out, int depth);
+/* `p` (an <element> or <group>) matched from pos, minOccurs to maxOccurs times */
+static void xdr_particle(xmlNodePtr p, const std::vector<const xmlChar *> &kids, size_t pos, XdrSet &out, int depth)
+{
+    std::string mn = xdr_attr(p, "minOccurs", "1"), mx = xdr_attr(p, "maxOccurs", "1");
+    size_t lo = (size_t)atoi(mn.c_str()), hi = mx == "*" ? kids.size() + 1 : (size_t)atoi(mx.c_str());
+    XdrSet cur(kids.size() + 1, 0);
+    cur[pos] = 1;
+    if (lo == 0) out[pos] = 1;
+    std::string type = xdr_is(p, "element") ? xdr_attr(p, "type", "") : "";
+    std::string order = xdr_attr(p, "order", "seq");
+    for (size_t i = 1; i <= hi; i++) {   /* round i: the positions after i occurrences */
+        XdrSet next(kids.size() + 1, 0);
+        bool any = false;
+        for (size_t c = 0; c <= kids.size(); c++) {
+            if (!cur[c]) continue;
+            if (xdr_is(p, "element")) {
+                if (c < kids.size() && type == (const char *)kids[c]) next[c + 1] = 1, any = true;
+                continue;
+            }
+            XdrSet r(kids.size() + 1, 0);
+            xdr_group_once(p, order, kids, c, r, depth + 1);
+            for (size_t e = c; e <= kids.size(); e++) if (r[e]) next[e] = 1, any = true;
+        }
+        if (!any || next == cur) {   /* no match, or nothing new: later rounds give the same */
+            if (any) for (size_t e = 0; e <= kids.size(); e++) if (next[e]) out[e] = 1;   /* a fixed point: also round lo's */
+            break;
+        }
+        if (i >= lo) for (size_t e = 0; e <= kids.size(); e++) if (next[e]) out[e] = 1;
+        cur.swap(next);
+    }
+}
+static void xdr_group_once(xmlNodePtr g, const std::string &order, const std::vector<const xmlChar *> &kids, size_t pos, XdrSet &out, int depth)
+{
+    if (depth > 64) return;   /* nested groups beyond any real schema */
+    std::vector<xmlNodePtr> parts;
+    for (xmlNodePtr c = g->children; c; c = c->next) if (xdr_is(c, "element") || xdr_is(c, "group")) parts.push_back(c);
+    size_t n = kids.size();
+    if (order == "one") {
+        for (xmlNodePtr p : parts) xdr_particle(p, kids, pos, out, depth);
+        return;
+    }
+    if (order == "many") {   /* the parts in any order, any number of times */
+        XdrSet seen(n + 1, 0);
+        std::vector<size_t> todo{ pos };
+        seen[pos] = 1;
+        while (!todo.empty()) {
+            size_t c = todo.back(); todo.pop_back();
+            for (xmlNodePtr p : parts) {
+                XdrSet r(n + 1, 0);
+                xdr_particle(p, kids, c, r, depth);
+                for (size_t e = 0; e <= n; e++) if (r[e] && !seen[e]) { seen[e] = 1; todo.push_back(e); }
+            }
+        }
+        for (size_t e = 0; e <= n; e++) if (seen[e]) out[e] = 1;
+        return;
+    }
+    XdrSet cur(n + 1, 0);   /* seq */
+    cur[pos] = 1;
+    for (xmlNodePtr p : parts) {
+        XdrSet next(n + 1, 0);
+        for (size_t c = 0; c <= n; c++) if (cur[c]) xdr_particle(p, kids, c, next, depth);
+        cur.swap(next);
+    }
+    for (size_t e = 0; e <= n; e++) if (cur[e]) out[e] = 1;
+}
+static bool xdr_element(xmlNodePtr root, xmlNodePtr el, std::string *why, int depth)
+{
+    std::string name = (const char *)el->name;
+    xmlNodePtr et = xdr_decl(root, "ElementType", el->name);
+    if (!et) { *why = "Element '" + name + "' is used but not declared in the DTD/Schema."; return false; }
+    if (depth > 256) { *why = "Element '" + name + "' is nested too deeply to validate."; return false; }
+    xmlChar *dt = xmlGetNsProp(et, (const xmlChar *)"type", (const xmlChar *)DT_NS);
+    std::string content = xdr_attr(et, "content", dt ? "textOnly" : "mixed"), model = xdr_attr(et, "model", "open");   /* a typed element holds text */
+    xmlFree(dt);
+    std::vector<xmlNodePtr> kids;
+    std::vector<const xmlChar *> names;
+    bool text = false;
+    for (xmlNodePtr c = el->children; c; c = c->next) {
+        if (c->type == XML_ELEMENT_NODE) { kids.push_back(c); names.push_back(c->name); }
+        else if ((c->type == XML_TEXT_NODE || c->type == XML_CDATA_SECTION_NODE) && c->content &&
+                 strspn((const char *)c->content, " \t\r\n") != strlen((const char *)c->content)) text = true;
+        else if (c->type == XML_ENTITY_REF_NODE) text = true;
+    }
+    std::string bad = "Element content is invalid according to the DTD/Schema.";
+    if ((content == "empty" && text) || (content == "eltOnly" && text)) { *why = bad; return false; }
+    XdrSet ends(names.size() + 1, 0);
+    if (content == "eltOnly" || content == "mixed")
+        xdr_group_once(et, xdr_attr(et, "order", content == "mixed" ? "many" : "seq"), names, 0, ends, 0);
+    else ends[0] = 1;   /* empty, textOnly: no modelled elements */
+    bool ok = ends[names.size()] != 0;
+    for (size_t e = 0; !ok && model == "open" && e < names.size(); e++) {   /* declared extras after the model */
+        if (!ends[e]) continue;
+        size_t k = e;
+        while (k < names.size() && xdr_decl(root, "ElementType", names[k])) k++;
+        ok = k == names.size();
+    }
+    if (!ok) { *why = bad; return false; }
+    for (xmlNodePtr c = et->children; c; c = c->next) {
+        if (!xdr_is(c, "attribute") || xdr_attr(c, "required", "no") != "yes") continue;
+        std::string t = xdr_attr(c, "type", "");
+        if (!xmlHasProp(el, (const xmlChar *)t.c_str())) { *why = "Required attribute '" + t + "' is missing."; return false; }
+    }
+    for (xmlAttrPtr a = model == "closed" ? el->properties : NULL; a; a = a->next) {
+        if (a->ns) continue;
+        bool declared = false;
+        for (xmlNodePtr c = et->children; c && !declared; c = c->next)
+            declared = xdr_is(c, "attribute") && xdr_attr(c, "type", "") == (const char *)a->name;
+        if (!declared) { *why = "Attribute '" + std::string((const char *)a->name) + "' is not declared."; return false; }
+    }
+    for (xmlNodePtr k : kids)   /* elements of other namespaces belong to other schemas */
+        if ((k->ns ? (const char *)k->ns->href : "") == std::string(el->ns ? (const char *)el->ns->href : "") &&
+            !xdr_element(root, k, why, depth + 1)) return false;
+    return true;
+}
+static LONG xdr_validate(xmlDocPtr schema, xmlNodePtr el, std::string *why)
+{
+    xmlNodePtr root = xmlDocGetRootElement(schema);
+    if (!root) return 1;
+    std::string w;
+    if (xdr_element(root, el, &w, 0)) return 0;
+    if (why) *why = w;
+    return (LONG)0xC00CE225;   /* E_XML_INVALID */
+}
+
+static std::string xdr_datatype(Document *d, xmlNodePtr n)
+{
+    SchemaCache *c = d ? our_cache(d->schemas) : NULL;
+    xmlNodePtr el = n->type == XML_ATTRIBUTE_NODE ? n->parent : n;
+    if (!c || !el || !n->name) return "";
+    SchemaCache::Entry *e = c->find(el->ns && el->ns->href ? (const char *)el->ns->href : "");
+    xmlNodePtr root = e && e->doc && !e->schema ? xmlDocGetRootElement(e->doc) : NULL;
+    if (!root) return "";
+    xmlNodePtr et = xdr_decl(root, "ElementType", el->name);
+    if (n->type == XML_ELEMENT_NODE) return xdr_type_of(et);
+    xmlNodePtr at = xdr_decl(et, "AttributeType", n->name);
+    return xdr_type_of(at ? at : xdr_decl(root, "AttributeType", n->name));
+}
 HRESULT WINAPI Document::get_schemas(VARIANT *v)
 {
     if (!v) return E_INVALIDARG;
