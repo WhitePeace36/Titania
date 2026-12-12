@@ -1001,8 +1001,9 @@ void *tt_builtin_lookup(const char *dll, const char *func)
     return fn;
 }
 /* builtin export tables are fixed after the constructors ran (exceptions: ntdll's unnamed_register in
- * tt_syscall_init, and win32u's table registered from a constructor and filled lazily in tt_win32u_init
- * before win32u is ever looked up): lookups (misses too) are memoised.
+ * tt_syscall_init, and win32u's table registered from a constructor and filled in tt_win32u_init when win32u is
+ * loaded (with user32/gdi32/shlwapi, or by name) or its image read, before win32u is ever looked up): lookups
+ * (misses too) are memoised.
  * The scan below is linear over every table of a group; GetProcAddress on a builtin cost ~25 us,
  * and games call it per frame (Godot probes hid.dll every other frame). */
 static void *builtin_lookup_scan(const char *dll, const char *func);

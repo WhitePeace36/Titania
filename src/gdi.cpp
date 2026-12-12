@@ -504,7 +504,6 @@ gdi_bitmap *tt_gdi::new_bitmap(int w, int h, int bpp)
     b->pal_id = gdi_new_pal_id();
     return b;
 }
-static bool row_bits(int bpp) { return bpp == 1 || bpp == 4 || bpp == 8 || bpp == 16 || bpp == 24 || bpp == 32; }
 static inline bool std_16_masks(const uint32_t m[4], bool *r565)
 {
     if (m[3]) return false;

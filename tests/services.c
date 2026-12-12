@@ -839,8 +839,8 @@ static void test_kernel_driver(SC_HANDLE scm)
     DeleteFileW(bad_pe); DeleteFileW(trunc_pe); DeleteFileW(x86_pe); DeleteFileW(x64_pe);
 }
 
-/* the running standard services report the PID of a real process, the shared svchost.exe: listed by Toolhelp, opened,
- * its image \svchost.exe (bug: invented PIDs, 900 + 4n, that no process had) */
+/* the running standard services report the PID of a real process, the shared svchost.exe: listed by Toolhelp with no
+ * parent, opened, its image \svchost.exe (bug: invented PIDs, 900 + 4n, that no process had) */
 static void test_service_pids(SC_HANDLE scm)
 {
     DWORD need = 0, cnt = 0, checked = 0;
@@ -852,7 +852,11 @@ static void test_service_pids(SC_HANDLE scm)
         DWORD pid = e[i].ServiceStatusProcess.dwProcessId;
         PROCESSENTRY32W pe = { sizeof pe }; int listed = 0;
         for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe))
-            if (pe.th32ProcessID == pid && !_wcsicmp(pe.szExeFile, L"svchost.exe")) listed++;
+            if (pe.th32ProcessID == pid && !_wcsicmp(pe.szExeFile, L"svchost.exe")) {
+                listed++;
+                /* services.exe's child on Windows, never ours (rev-829: listed as the child of the program that queried first) */
+                if (pe.th32ParentProcessID != 0) { printf("FAIL service %ls: svchost.exe parent %lu (ours %lu), want 0\n", e[i].lpServiceName, pe.th32ParentProcessID, GetCurrentProcessId()); fails++; }
+            }
         HANDLE ph = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
         WCHAR img[MAX_PATH]; DWORD il = MAX_PATH;
         BOOL named = ph && QueryFullProcessImageNameW(ph, 0, img, &il) && il > 12 && !_wcsicmp(img + il - 12, L"\\svchost.exe");

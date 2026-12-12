@@ -1023,11 +1023,22 @@ static bool console_has_tty(void)
            tt_console_tty_kind(tt_std_handle(1)) != 0 ||
            tt_console_tty_kind(tt_std_handle(2)) != 0;
 }
+/* a console program (IMAGE_SUBSYSTEM_WINDOWS_CUI) has a console from its start, redirected stdio or not, unless its
+ * creator started it without one (DETACHED_PROCESS / CREATE_NO_WINDOW); a GUI program only with a terminal as stdio
+ * or once it allocates or attaches one (its host SIGINT is the default end, kernel32_more.cpp ctrl_signal) */
+static bool console_from_start(void)
+{
+    if (console_has_tty()) return true;
+    if (tt_spawn_info && (tt_spawn_info->flags & TT_SPAWN_NO_CONSOLE)) return false;
+    ULONG subsystem = 0;
+    if (tt_peb) memcpy(&subsystem, tt_peb + PEB_OSMajorVersion + 0x10 /* ImageSubsystem */, sizeof subsystem);
+    return subsystem == 3 /* IMAGE_SUBSYSTEM_WINDOWS_CUI */;
+}
 static void console_ensure_init_locked(void)
 {
     if (!console_attach_init) {
         console_attach_init = true;
-        set_console_attached(console_has_tty());
+        set_console_attached(console_from_start());
     }
 }
 /* the process has a console (initialised before the Ctrl+C service thread reads tt_has_console) */

@@ -206,7 +206,8 @@ void tt_proclist_register_child(pid_t pid, DWORD tid, const char *unix_exe, cons
 {
     std::string f = entry_file((DWORD)pid);
     if (f.empty()) return;   /* (ended already, or no directory) */
-    tt_procinfo p{ (DWORD)pid, (DWORD)getpid(), one_line(tt_unix_to_win(unix_exe)), one_line(cmdline ? tt_w2u(cmdline, -1) : nullptr) };
+    /* a session-0 child of a user-session process is a service host the SCM ran for it: no parent (spawn.cpp tt_parent_pid) */
+    tt_procinfo p{ (DWORD)pid, session0 && !tt_session0 ? 0u : (DWORD)getpid(), one_line(tt_unix_to_win(unix_exe)), one_line(cmdline ? tt_w2u(cmdline, -1) : nullptr) };
     p.main_tid = tid;
     p.session = session0 ? 0 : 1;
     p.create_time = creation_time(pid);

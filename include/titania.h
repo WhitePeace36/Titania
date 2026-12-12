@@ -1642,6 +1642,7 @@ bool tt_wl_child_token_end(void *h, char *buf, size_t cap);   /* collect it (or 
 #define TT_SPAWN_DEBUG 32                     /* created with DEBUG_PROCESS / DEBUG_ONLY_THIS_PROCESS: waits for its debugger's port */
 #define TT_SPAWN_DEBUG_ONLY_THIS 64           /* DEBUG_ONLY_THIS_PROCESS: its own children are not debugged with it */
 #define TT_SPAWN_SESSION0 128                 /* a session-0 parent's child without CreateProcessAsUser's token: session 0 too */
+#define TT_SPAWN_NO_CONSOLE 256               /* DETACHED_PROCESS / CREATE_NO_WINDOW: a console program starts without our console */
 /* access tokens across CreateProcess (security.cpp): the blob of the token a child starts with (CreateProcessAsUser's,
  * else ours when it is restricted; 0: the default token), and the child's side */
 uint32_t tt_spawn_token_blob(uint8_t *buf, uint32_t cap);

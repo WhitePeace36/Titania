@@ -543,16 +543,17 @@ run_serial "kernelext ctrl (Ctrl+C default handler ends by SIGINT, a second SIGI
     rm -f ctrl-slow-ready ctrl-slow-busy
     if [ $r = 130 ] && [ $e -lt 5 ]; then echo CTRL SIGINT OK; else echo "second SIGINT: status $r after ${e}s"; fi'
 # a host SIGINT reaches the handlers only of a process with a console; without one it is the default end (SIGINT:
-# STATUS_CONTROL_C_EXIT), no handler runs (bug: a GUI game's crash reporter took Steam's stop for a crash)
+# STATUS_CONTROL_C_EXIT), no handler runs (bug: a GUI game's crash reporter took Steam's stop for a crash). A console
+# program has its console with stdio redirected too (rev-829: it lost its Ctrl+C when not on a terminal).
 run_serial "kernelext ctrl (a host SIGINT: the handlers with a console, the default end without one)" "CTRL CONSOLE OK" bash -c '
     set -m
     for m in nocon con; do
         rm -f ctrl-sig-ready
-        env TITANIA_STRICT=1 ../titania kernelext.exe ctrl sig-$m & p=$!
+        env TITANIA_STRICT=1 ../titania kernelext.exe ctrl sig-$m </dev/null >ctrl-sig-$m.log 2>&1 & p=$!
         i=0; while [ ! -e ctrl-sig-ready ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done
         kill -INT $p; wait $p; eval "r_$m=\$?"
     done
-    rm -f ctrl-sig-ready
+    rm -f ctrl-sig-ready; cat ctrl-sig-nocon.log ctrl-sig-con.log; rm -f ctrl-sig-nocon.log ctrl-sig-con.log
     if [ $r_nocon = 130 ] && [ $r_con = 42 ]; then echo CTRL CONSOLE OK; else echo "no console: status $r_nocon (want 130), console: $r_con (want 42)"; fi'
 par_group kernelext
 run "kernelext geo (GeoIDs: GetGeoInfo/Ex, EnumSystemGeoID, the user's nation from the host locale in HKCU Geo, Set/GetUserGeoID/Name)" "KERNELEXT GEO OK" env TITANIA_LOCALE=de-DE TITANIA_UI_LANGUAGE=en-US TITANIA_STRICT=1 ../titania kernelext.exe geo

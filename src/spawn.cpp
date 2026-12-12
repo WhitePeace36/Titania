@@ -51,6 +51,9 @@ static uint64_t parent_start;   /* the creator's (tt_spawn_info->parent_pid's) s
 uint32_t tt_parent_pid(void)
 {
     if (tt_spawn_info && tt_spawn_info->parent_pid) return tt_spawn_info->parent_pid;
+    /* a session-0 process no CreateProcess started: a service host the SCM ran (services.cpp spawn_service_host), on
+     * Windows services.exe's child, never the program whose call started it (rev-829: svchost.exe listed as the game's) */
+    if (tt_session0) return 0;
     return initial_ppid ? initial_ppid : (uint32_t)getppid();
 }
 uint32_t tt_host_parent_pid(uint64_t *start)
@@ -1417,6 +1420,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     sh->ctrl_group = opt.new_group ? 0 : tt_console_ctrl_group();
     sh->parent_pid = (uint32_t)getpid();
     if (opt.new_group || tt_ctrl_c_ignored()) sh->flags |= TT_SPAWN_CTRL_C_OFF;
+    if (opt.no_window_or_detached) sh->flags |= TT_SPAWN_NO_CONSOLE;
     uint32_t paths_base = inh_off + (uint32_t)(inh.size() * sizeof(tt_inherit_entry));
     for (tt_inherit_entry &e : inh) if (e.path_off) e.path_off = paths_base + e.path_off - 1;
     if (!inh.empty()) memcpy((BYTE *)sh + inh_off, inh.data(), inh.size() * sizeof(tt_inherit_entry));

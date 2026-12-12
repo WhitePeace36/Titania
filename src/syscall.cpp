@@ -297,9 +297,10 @@ static void *w32_unimpl_export(unsigned i)
 extern "C" char tt_wow64_transition[];
 static void *w32_wow64_transition = tt_wow64_transition;   /* WOW64's win32u has its own Wow64Transition */
 #endif
-/* win32u.dll's export table is registered cheaply from a constructor and populated lazily on the first load or
- * system32 image read of win32u (tt_win32u_init), so processes that never touch win32u pay zero startup cost
- * (review 271 M2, L4). */
+/* win32u.dll's export table is registered cheaply from a constructor and populated on the first load or system32
+ * image read of win32u (tt_win32u_init): console programs without user32/gdi32 never pay it (review 271 M2, L4).
+ * Loading user32, gdi32 or shlwapi loads win32u with them, as on Windows 10+ (loader.cpp tt_load_library): under 1 ms
+ * at their start (rev-829: ~0.8 ms x64, ~0.65 ms x86), not worth a second lazy stage for the system-call table. */
 static tt_export w32_exports[NW32 + 1];
 static tt_export_table w32_export_tab = { "win32u", w32_exports, 0, NULL };
 __attribute__((constructor)) static void w32_export_tab_register(void) { tt_register_exports(&w32_export_tab); }

@@ -410,7 +410,7 @@ ws subst_for(const ws &s, const std::vector<std::pair<char16_t, ws>> &vars)
     auto get = [&](char16_t ch, const ws **v) { for (auto &p : vars) if (p.first == ch) { *v = &p.second; return true; } return false; };
     ws r;
     for (size_t i = 0; i < s.size(); i++) {
-        const ws *v;
+        const ws *v = nullptr;
         if (s[i] == '%' && i + 1 < s.size()) {
             if (get(s[i + 1], &v)) { r += *v; i++; continue; }
             if (s[i + 1] == '~') {

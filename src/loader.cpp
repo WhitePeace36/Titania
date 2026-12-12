@@ -4130,7 +4130,9 @@ tt_module *tt_load_library(const char *name, DWORD *err)
         else if (!strcmp(lname, "shell32")) { ensure_fwd_target("shcore"); ensure_fwd_target("windows.storage"); }
         else if (!strcmp(lname, "icmp")) { ensure_fwd_target("iphlpapi"); }
         else if (!strcmp(lname, "imagehlp")) { ensure_fwd_target("dbghelp"); }
-        /* user32 and gdi32 import win32u (their system calls) on Windows 10+: it is in every process that has them */
+        /* user32 and gdi32 import win32u (their system calls) on Windows 10+: it is in every process that has them.
+         * shlwapi too: it brings user32 in through ensure_fwd_target above, which does not come back through here.
+         * Fills win32u's system-call table (tt_win32u_init): ~0.8 ms (x64), ~0.65 ms (x86) at start (rev-829) */
         if (!strcmp(lname, "user32") || !strcmp(lname, "gdi32") || !strcmp(lname, "shlwapi")) ensure_fwd_target("win32u");
     }
     pthread_mutex_unlock(&tt_loader_lock);

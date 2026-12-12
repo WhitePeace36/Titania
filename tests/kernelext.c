@@ -3472,15 +3472,22 @@ static int ctrl_child(const char *mode)
         return pid;
     }
     if (!strcmp(mode, "sig-nocon") || !strcmp(mode, "sig-con")) {   /* run_tests.sh: a host SIGINT, a console or none */
-        if (mode[4] == 'n') FreeConsole(); else AllocConsole();
+        /* a console program has its console with redirected stdio too (bug: only a terminal counted); FreeConsole ends it */
+        if (mode[4] == 'n') CHECK(FreeConsole());
+        else { SetLastError(0); CHECK(!AllocConsole() && GetLastError() == ERROR_ACCESS_DENIED); }   /* it has one already */
+        if (fails) return 9;
         SetConsoleCtrlHandler(ctrl_exit42, TRUE);
         HANDLE f = CreateFileA("ctrl-sig-ready", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
         if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
         Sleep(15000);
         return 8;
     }
+    if (!strcmp(mode, "alloc")) {             /* 6: had no console (AllocConsole made one), 7: had one already */
+        SetLastError(0);
+        if (AllocConsole()) return 6;
+        return GetLastError() == ERROR_ACCESS_DENIED ? 7 : 8;
+    }
     if (!strcmp(mode, "slow")) {              /* run_tests.sh: a second host SIGINT while the handler hangs */
-        AllocConsole();                       /* (a console program: host signals are its Ctrl+C) */
         SetConsoleCtrlHandler(ctrl_slow, TRUE);
         HANDLE f = CreateFileA("ctrl-slow-ready", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
         if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
@@ -3537,6 +3544,28 @@ static void test_console_ctrl(void)
     /* only CTRL_C_EVENT and CTRL_BREAK_EVENT can be generated */
     SetLastError(0xdeadbeef);
     CHECK(!GenerateConsoleCtrlEvent(CTRL_CLOSE_EVENT, 0) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* a console program has a console with redirected stdio (not on a terminal); DETACHED_PROCESS and CREATE_NO_WINDOW
+     * start it without one (rev-829: only a terminal counted, so a redirected console program lost its Ctrl+C) */
+    {
+        SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+        HANDLE nul = CreateFileA("NUL", GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, NULL);
+        CHECK(nul != INVALID_HANDLE_VALUE);
+        static const DWORD fl[3] = { 0, DETACHED_PROCESS, CREATE_NO_WINDOW }, want[3] = { 7, 6, 6 };
+        for (int i = 0; i < 3 && nul != INVALID_HANDLE_VALUE; i++) {
+            char exe[MAX_PATH], cmd[MAX_PATH + 32];
+            GetModuleFileNameA(NULL, exe, sizeof exe);
+            snprintf(cmd, sizeof cmd, "\"%s\" ctrl alloc", exe);
+            STARTUPINFOA si = { sizeof si }; PROCESS_INFORMATION pi;
+            si.dwFlags = STARTF_USESTDHANDLES; si.hStdInput = si.hStdOutput = si.hStdError = nul;
+            DWORD code = 0xFFFFFFFF;
+            if (CreateProcessA(NULL, cmd, NULL, NULL, TRUE, fl[i], NULL, NULL, &si, &pi)) {
+                if (WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code);
+                CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+            }
+            if (code != want[i]) { printf("FAIL console of a redirected child, flags %#lx: %lu, want %lu\n", fl[i], code, want[i]); fails++; }
+        }
+        if (nul != INVALID_HANDLE_VALUE) CloseHandle(nul);
+    }
     /* no handler left: the default handler ends the process with STATUS_CONTROL_C_EXIT */
     CHECK(run_self("ctrl default", NULL, NULL) == STATUS_CONTROL_C_EXIT);
     /* FatalAppExit ends the process with STATUS_FATAL_APP_EXIT (it was unresolved) */

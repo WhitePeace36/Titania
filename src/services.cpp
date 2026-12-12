@@ -1321,11 +1321,14 @@ static DWORD shared_host_running(int lock)
 static DWORD shared_host_pid(void)
 {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    static DWORD pid; static uint64_t start; static bool failed;
+    static DWORD pid; static uint64_t start, retry_at; static bool failed;
     tt::ScopedLock l(mu);
     if (pid && tt_proc_start((pid_t)pid) == start) return pid;
     pid = 0;
     if (failed || !tt_prefix) return 0;   /* (no retry from a process whose start failed: no svchost.exe to run) */
+    /* a lookup that found no host (its pid file never validated) is not repeated for 5 s: each one waits up to 1 s, and
+     * EnumServicesStatusEx asks once per service (rev-829) */
+    if (tt_monotonic_100ns() < retry_at) return 0;
     int fd = open((dir() + "/svchost.lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (fd >= 0 && fd < 10) { int f2 = fcntl(fd, F_DUPFD_CLOEXEC, 10); close(fd); fd = f2; }   /* (never the child's 0-3) */
     if (fd < 0) return 0;
@@ -1347,6 +1350,7 @@ static DWORD shared_host_pid(void)
     }
     close(fd);   /* (the host's descriptor keeps the lock) */
     start = pid ? tt_proc_start((pid_t)pid) : 0;
+    if (!pid) retry_at = tt_monotonic_100ns() + 5 * 10000000ull;
     return pid;
 }
 extern bool tt_sched_running(void) __attribute__((weak));   /* taskschd_engine.cpp */

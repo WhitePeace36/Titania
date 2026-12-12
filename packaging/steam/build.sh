@@ -101,19 +101,31 @@ do_build() {
     # the host's vkd3d HLSL compiler (d3dcompiler_*.dll: d3dcompiler.cpp loads ../vkd3d/<x64|x86> when the game's
     # host has none, as Steam's runtime-less hosts often lack lib32-vkd3d); vkd3d is LGPL-2.1-or-later,
     # SPIRV-Tools Apache-2.0, both unmodified shared libraries
-    for a in x64:/usr/lib x86:/usr/lib32; do
-        ldir=${a#*:}; vdir=$tmp/titania/vkd3d/${a%%:*}
-        [ -f "$ldir/libvkd3d-utils.so.1" ] || continue
+    # (Arch-style /usr/lib, /usr/lib32 first, then Debian-style multiarch directories)
+    for a in x64:/usr/lib:/usr/lib/x86_64-linux-gnu x86:/usr/lib32:/usr/lib/i386-linux-gnu; do
+        vdir=$tmp/titania/vkd3d/${a%%:*} ldir=
+        for c in $(printf '%s' "${a#*:}" | tr : ' '); do
+            if [ -f "$c/libvkd3d-utils.so.1" ]; then ldir=$c; break; fi
+        done
+        [ -n "$ldir" ] || continue
         mkdir -p "$vdir"
         for l in libvkd3d-utils.so.1 libvkd3d-shader.so.1 libvkd3d.so.1 libSPIRV-Tools-shared.so; do
             if [ -f "$ldir/$l" ]; then command cp -fL -- "$ldir/$l" "$vdir/$l"; fi
         done
     done
     if [ -d "$tmp/titania/vkd3d" ]; then
+        mkdir -p "$tmp/titania/vkd3d/LICENSES"
         printf '%s\n' 'libvkd3d*.so.1: vkd3d (https://gitlab.winehq.org/wine/vkd3d), LGPL-2.1-or-later' \
-            'libSPIRV-Tools-shared.so: SPIRV-Tools (https://github.com/KhronosGroup/SPIRV-Tools), Apache-2.0' >"$tmp/titania/vkd3d/LICENSES"
+            'libSPIRV-Tools-shared.so: SPIRV-Tools (https://github.com/KhronosGroup/SPIRV-Tools), Apache-2.0' >"$tmp/titania/vkd3d/LICENSES/README"
+        # the licence texts themselves, where the host has them (the package's own, else Arch's SPDX or Debian's common ones)
+        for f in /usr/share/licenses/vkd3d/LICENSE /usr/share/licenses/vkd3d/COPYING /usr/share/licenses/spdx/LGPL-2.1-or-later.txt /usr/share/common-licenses/LGPL-2.1; do
+            if [ -f "$f" ]; then command cp -fL -- "$f" "$tmp/titania/vkd3d/LICENSES/vkd3d-LGPL-2.1.txt"; break; fi
+        done
+        for f in /usr/share/licenses/spirv-tools/LICENSE /usr/share/licenses/spirv-tools/LICENSE.txt /usr/share/licenses/spdx/Apache-2.0.txt /usr/share/common-licenses/Apache-2.0; do
+            if [ -f "$f" ]; then command cp -fL -- "$f" "$tmp/titania/vkd3d/LICENSES/SPIRV-Tools-Apache-2.0.txt"; break; fi
+        done
     else
-        echo "steam-tool: no host libvkd3d-utils.so.1 in /usr/lib or /usr/lib32: D3DCompile needs the game host's vkd3d" >&2
+        echo "steam-tool: no host libvkd3d-utils.so.1 in /usr/lib(32) or the multiarch directories: D3DCompile needs the game host's vkd3d" >&2
     fi
     # debug info stays in build/ (coredumpctl there); the package ships without it (315 -> 94 MB)
     if [ "${STRIP:-1}" != 0 ] && command -v strip >/dev/null 2>&1; then
