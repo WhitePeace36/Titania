@@ -683,7 +683,14 @@ NTSTATUS tt_dup_error_status(DWORD err)
     if (err == ERROR_ACCESS_DENIED) return tt_hb_peer_dead ? (NTSTATUS)0xC000010A /* STATUS_PROCESS_IS_TERMINATING */ : (NTSTATUS)0xC0000022;
     if (err == ERROR_NOT_ENOUGH_MEMORY) return (NTSTATUS)0xC0000017;     /* STATUS_NO_MEMORY */
     if (err == ERROR_TOO_MANY_OPEN_FILES) return (NTSTATUS)0xC000011F;   /* STATUS_TOO_MANY_OPENED_FILES */
+    if (err == 1008 /* ERROR_NO_TOKEN */) return (NTSTATUS)0xC000007C;    /* STATUS_NO_TOKEN */
+    if (err == 998 /* ERROR_NOACCESS */) return (NTSTATUS)0xC0000005;     /* STATUS_ACCESS_VIOLATION */
     return (NTSTATUS)0xC0000008;                                         /* STATUS_INVALID_HANDLE */
+}
+/* the TEB's LastStatusValue (RtlGetLastNtStatus), as BaseSetLastNTError records it next to the error code */
+static void set_last_ntstatus(NTSTATUS st)
+{
+    if (tt_thread_has_teb()) TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = st;
 }
 static WINAPI BOOL tt_DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst, DWORD access, BOOL inherit, DWORD opts)
 {
@@ -691,13 +698,14 @@ static WINAPI BOOL tt_DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *
         NTSTATUS pst = 0;
         if (!tt_probe_write_range(dst, sizeof(HANDLE), &pst)) {
             tt_set_last_error(998 /* ERROR_NOACCESS */);
+            set_last_ntstatus((NTSTATUS)0xC0000005);   /* STATUS_ACCESS_VIOLATION */
             return FALSE;
         }
     }
     bool ok = tt_duplicate_handle_internal(sp, src, tp, dst, access, inherit, opts);
     /* BaseSetLastNTError: Windows records the status too, and Chromium's mojo TransferHandle tolerates a dead peer only
      * as ERROR_ACCESS_DENIED with RtlGetLastNtStatus() == STATUS_PROCESS_IS_TERMINATING (else PLOG(FATAL): Battle.net) */
-    if (!ok && tt_thread_has_teb()) TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = tt_dup_error_status(tt_get_last_error());
+    if (!ok) set_last_ntstatus(tt_dup_error_status(tt_get_last_error()));
     if (__builtin_expect(!ok && tt_debug >= 2, 0)) {
         HANDLE self = (HANDLE)(LONG_PTR)-1;
         if (sp != self || (tp && tp != self)) {

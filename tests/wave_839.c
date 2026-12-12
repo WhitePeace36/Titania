@@ -16,6 +16,9 @@ static int fails;
 
 #define ST_PROCESS_IS_TERMINATING ((LONG)0xC000010A)
 #define ST_INVALID_HANDLE ((LONG)0xC0000008)
+#define ST_ACCESS_VIOLATION ((LONG)0xC0000005)
+#define ST_ACCESS_DENIED ((LONG)0xC0000022)
+#define ST_NO_TOKEN ((LONG)0xC000007C)
 #define NHANDLES 8
 
 static LONG (WINAPI *pRtlGetLastNtStatus)(void);
@@ -110,6 +113,38 @@ static void race(BOOL use_open)
     CloseHandle(pi.hProcess);
 }
 
+/* rev-839: the status next to the other error codes, and a success leaves it alone */
+static void statuses(void)
+{
+    HANDLE self = GetCurrentProcess(), ev = CreateEventW(NULL, TRUE, FALSE, NULL), h = NULL;
+    SetLastError(0);
+    CHECK(!DuplicateHandle(self, ev, self, (HANDLE *)(ULONG_PTR)1, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    CHECK(GetLastError() == ERROR_NOACCESS && pRtlGetLastNtStatus() == ST_ACCESS_VIOLATION);
+    /* the current-thread-token pseudo handle on a thread that is not impersonating */
+    SetLastError(0);
+    CHECK(!DuplicateHandle(self, (HANDLE)(LONG_PTR)-5, self, &h, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    CHECK(GetLastError() == ERROR_NO_TOKEN && pRtlGetLastNtStatus() == ST_NO_TOKEN && h == NULL);
+    CHECK(DuplicateHandle(self, ev, self, &h, 0, FALSE, DUPLICATE_SAME_ACCESS) && h);
+    CHECK(pRtlGetLastNtStatus() == ST_NO_TOKEN);
+    CloseHandle(h);
+    /* a live process handle without PROCESS_DUP_HANDLE: plain access denied, not a dying peer */
+    PROCESS_INFORMATION pi;
+    ULONG_PTR v[NHANDLES];
+    if (!spawn(&pi, v)) { CHECK(!"spawn"); CloseHandle(ev); return; }
+    HANDLE lim = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pi.dwProcessId);
+    CHECK(lim != NULL);
+    h = NULL;
+    SetLastError(0);
+    CHECK(!DuplicateHandle(lim, (HANDLE)v[0], self, &h, 0, FALSE, DUPLICATE_SAME_ACCESS));
+    CHECK(GetLastError() == ERROR_ACCESS_DENIED && pRtlGetLastNtStatus() == ST_ACCESS_DENIED && h == NULL);
+    TerminateProcess(pi.hProcess, 0);
+    WaitForSingleObject(pi.hProcess, 5000);
+    CloseHandle(lim);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    CloseHandle(ev);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "child")) return child();
@@ -117,6 +152,7 @@ int main(int argc, char **argv)
     pRtlGetLastNtStatus = (LONG (WINAPI *)(void))GetProcAddress(nt, "RtlGetLastNtStatus");
     pNtDuplicateObject = (LONG (WINAPI *)(HANDLE, HANDLE, HANDLE, HANDLE *, ACCESS_MASK, ULONG, ULONG))GetProcAddress(nt, "NtDuplicateObject");
     if (!pRtlGetLastNtStatus || !pNtDuplicateObject) { fprintf(stderr, "FAIL: ntdll exports\n"); return 1; }
+    statuses();
     for (int i = 0; i < 4; i++) { race(FALSE); race(TRUE); }
     if (fails) { fprintf(stderr, "WAVE_839 FAILED (%d)\n", fails); return 1; }
     printf("WAVE_839 OK\n");
