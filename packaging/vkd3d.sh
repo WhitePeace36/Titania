@@ -23,7 +23,7 @@ SPIRV_SHA256=1c47ca6342ebe86f57b46b8dbeb266fa655a1ca8e10d07e45370ff2d9c36312e
 
 top=$(cd "$(dirname "$0")/.." && pwd)
 out=${1:-$top/deps}
-arches=${2:-${ARCH:-all}}
+arches=${2:-all}
 case $arches in all) arches='x64 x86' ;; x64|x86) ;; *) echo "usage: vkd3d.sh [OUTDIR] [x64|x86|all]" >&2; exit 1 ;; esac
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
@@ -33,7 +33,8 @@ work=$(cd "$work" && pwd)
 stamp="$VKD3D_SHA256 spirv=$SPIRV_SHA256 $(sha256sum <"$0" | cut -d' ' -f1)"
 
 fetch() {   # URL SHA256 FILE
-    [ -f "$3" ] || { curl -sSfL -o "$3.part" "$1" && mv -f "$3.part" "$3"; }
+    [ -f "$3" ] || { curl -sSfL -o "$3.part" "$1" && mv -f "$3.part" "$3"; } \
+        || { echo "vkd3d.sh: download of $1 failed" >&2; exit 1; }
     echo "$2  $3" | sha256sum -c --quiet - || { rm -f "$3"; echo "vkd3d.sh: $3 checksum mismatch" >&2; exit 1; }
 }
 
@@ -66,7 +67,7 @@ for a in $todo; do
     # No -DVKD3D_NO_TRACE_MESSAGES: 2.1 does not compile with it (TRACE_(ch)(...) vs. its TRACE_(ch, ...) stub).
     (cd "$b" && env -u CFLAGS -u CXXFLAGS -u LDFLAGS -u CPPFLAGS PKG_CONFIG_LIBDIR= PKG_CONFIG_PATH= \
         PERL5LIB="$work/perl5lib${PERL5LIB:+:$PERL5LIB}" \
-        nice -n 10 "$src/configure" --prefix=/usr --disable-static --disable-tests --disable-demos --disable-doxygen-doc \
+        nice -n 10 "$src/configure" --prefix=/usr --libdir=/usr/lib --disable-static --disable-tests --disable-demos --disable-doxygen-doc \
         --without-spirv-tools --without-ncurses --without-xcb --without-opengl "$@" \
         CFLAGS=-O2 SONAME_LIBVULKAN=libvulkan.so.1 LDFLAGS='-Wl,-rpath,\$$ORIGIN' \
         CPPFLAGS="-I$top/third_party/vulkan -I$spirv/include -DVKD3D_NO_DEBUG_MESSAGES" &&
