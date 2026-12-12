@@ -4154,7 +4154,9 @@ tt_module *tt_load_library(const char *name, DWORD *err)
      * before its DComp device: review 107 R-L7). A load-time import (or a load from a DllMain at process start: this
      * runs inside the start's pthread_once, LoadLibrary would wait for it): at its first DComp device. */
     if (new_builtin && !strcmp(lname, "dcomp") && __atomic_load_n(&processes_attached, __ATOMIC_ACQUIRE)) { extern void tt_dcomp_attach(void); tt_dcomp_attach(); }
-    if (sys_file) { extern void tt_builtin_image_ensure(const char *lname); tt_builtin_image_ensure(lname); }   /* builtin_programs.cpp */
+    /* builtin_programs.cpp. After this load's unlock, but tt_loader_lock is recursive: a nested load (an import) still
+     * runs this under the outer load's lock; a fast check for nearly every builtin (image_dlls, the cached stamp) */
+    if (sys_file) { extern void tt_builtin_image_ensure(const char *lname); tt_builtin_image_ensure(lname); }
     return m;
 }
 

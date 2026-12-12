@@ -703,25 +703,53 @@ bool tt_builtin_in_wbem(const char *lname)
     return false;
 }
 
+/* this process's system32 (x86: SysWOW64), the mtime of tt_builtin_images_install's stamp (an update rewrites it) and
+ * whether files can be written there: once per process (rev-837: ~500 system calls per start otherwise) */
+struct ImageDir { char sys[4096]; timespec stamp; bool writable; };
+static const ImageDir &image_dir()
+{
+    static const ImageDir d = [] {
+        ImageDir r{};
+        if (!tt_prefix || !*tt_prefix_path(r.sys, sizeof r.sys, nullptr, TT_64 ? "drive_c/windows/system32" : "drive_c/windows/SysWOW64"))
+            return r;
+        char stamp[4200];
+        snprintf(stamp, sizeof stamp, "%s/.titania-images-%d", tt_prefix, TT_64 ? 64 : 32);
+        struct stat st;
+        if (!stat(stamp, &st)) r.stamp = st.st_mtim;
+        r.writable = !access(r.sys, W_OK);
+        return r;
+    }();
+    return d;
+}
+
 /* The image file of the builtin lname (lowercase, no .dll) just loaded, where its FullDllName names it, when no file of
  * that name is there: programs open every loaded module's file (bug: XignCode's integrity scan failed on xinput1_3,
  * winevulkan and atiadlxx, error E019100B in Black Desert). Only once loaded: a fresh prefix still has no xinput1_1-1_3
  * for the DirectX installer, no atiadlxx without an AMD GPU. A file there (a native DLL) stays; an unwritable prefix:
- * nothing, the load goes on. */
+ * nothing, the load goes on. One of ours older than the images' stamp (written by a runtime before an update) or empty
+ * (a crash while writing) is written again (rev-837). */
 void tt_builtin_image_ensure(const char *lname)
 {
     extern bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out);   /* loader.cpp */
-    extern bool tt_syscall_stubs_active(void);
+    for (const char *d : image_dlls) if (!strcmp(lname, d)) return;   /* tt_builtin_images_install keeps those current */
+    for (const char *d : wbem_image_dlls) if (!strcmp(lname, d)) return;
     for (const char *d : stub_dlls) if (!strcmp(lname, d)) return;   /* their stub file, never an image */
     for (const char *d : resource_dlls) if (!strcmp(lname, d)) return;
-    if (TT_64 && !strcmp(lname, "ntdll") && !tt_syscall_stubs_active()) return;   /* its file needs the stubs */
-    char rel[256], p[4096];
-    if ((size_t)snprintf(rel, sizeof rel, "drive_c/windows/%s/%s%s", TT_64 ? "system32" : "SysWOW64",
-                         tt_builtin_in_wbem(lname) ? "wbem/" : "", image_file(lname).c_str()) >= sizeof rel) return;
+    const ImageDir &dir = image_dir();
+    if (!dir.writable) return;   /* a read-only prefix: no image built for nothing */
+    char p[4096];
     struct stat st;
-    if (!*tt_prefix_path(p, sizeof p, nullptr, rel) || !lstat(p, &st)) return;   /* in any case: a native DLL is found */
+    if (!*tt_prefix_path(p, sizeof p, dir.sys, image_file(lname).c_str())) return;   /* in any case: a native DLL is found */
+    bool had = !lstat(p, &st);
+    if (had) {
+        if (!S_ISREG(st.st_mode)) return;   /* a symbolic link or anything else: not ours */
+        bool older = st.st_mtim.tv_sec < dir.stamp.tv_sec ||
+                     (st.st_mtim.tv_sec == dir.stamp.tv_sec && st.st_mtim.tv_nsec < dir.stamp.tv_nsec);
+        if (st.st_size > 0 && (!older || !file_is_image(p))) return;   /* current, or a native DLL */
+    }
     std::vector<uint8_t> img;
-    if (tt_builtin_image_file(lname, img)) write_image(p, img);
+    /* an unchanged image keeps its old mtime in write_image: touched, so the next start takes the fast path */
+    if (tt_builtin_image_file(lname, img) && write_image(p, img) && had) utimensat(AT_FDCWD, p, nullptr, AT_SYMLINK_NOFOLLOW);
 }
 
 /* titania --builtin NAME (Wine's command line, the Steam tool's files/bin/wine): the stub of the builtin program NAME
