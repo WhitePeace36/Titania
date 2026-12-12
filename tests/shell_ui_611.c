@@ -694,13 +694,15 @@ static void test_rsrc_write_filter(void)
         rec.ExceptionInformation[1] = best_base;
         CHECK(UnhandledExceptionFilter(&ep) != EXCEPTION_CONTINUE_EXECUTION, ".rsrc read fault ignored");
 
-        /* Write fault on page 0: succeeds, preserves LastError, changes ONLY page 0 */
+        /* Write fault on page 0: succeeds, preserves LastError, changes ONLY page 0. An image page made writable reads
+         * back as PAGE_WRITECOPY until written (PAGE_EXECUTE_WRITECOPY for RWX): Windows, Wine's kernel32 loader.c
+         * test_VirtualProtect on SEC_IMAGE */
         rec.ExceptionInformation[0] = 1; /* write */
         SetLastError(0x12345u);
         CHECK(UnhandledExceptionFilter(&ep) == EXCEPTION_CONTINUE_EXECUTION, ".rsrc page 0 write handled");
         CHECK(GetLastError() == 0x12345u, ".rsrc filter preserves LastError=%#lx", GetLastError());
-        CHECK(VirtualQuery((void *)p0, &mbi, sizeof(mbi)) == sizeof(mbi) && (mbi.Protect & 0xFF) == PAGE_READWRITE,
-              ".rsrc page 0 now PAGE_READWRITE prot=%#lx", mbi.Protect);
+        CHECK(VirtualQuery((void *)p0, &mbi, sizeof(mbi)) == sizeof(mbi) && (mbi.Protect & 0xFF) == PAGE_WRITECOPY,
+              ".rsrc page 0 now PAGE_WRITECOPY prot=%#lx", mbi.Protect);
 
         /* Second write fault on already-writable page 0 must NOT continue */
         CHECK(UnhandledExceptionFilter(&ep) != EXCEPTION_CONTINUE_EXECUTION, ".rsrc page 0 already writable");
@@ -713,8 +715,8 @@ static void test_rsrc_write_filter(void)
                 CHECK((orig1 & 0xFF) == PAGE_READONLY, ".rsrc page 1 stayed PAGE_READONLY prot=%#lx", orig1);
                 rec.ExceptionInformation[1] = p1;
                 CHECK(UnhandledExceptionFilter(&ep) == EXCEPTION_CONTINUE_EXECUTION, ".rsrc page 1 write handled");
-                CHECK(VirtualQuery((void *)p1, &mbi, sizeof(mbi)) == sizeof(mbi) && (mbi.Protect & 0xFF) == PAGE_READWRITE,
-                      ".rsrc page 1 now PAGE_READWRITE prot=%#lx", mbi.Protect);
+                CHECK(VirtualQuery((void *)p1, &mbi, sizeof(mbi)) == sizeof(mbi) && (mbi.Protect & 0xFF) == PAGE_WRITECOPY,
+                      ".rsrc page 1 now PAGE_WRITECOPY prot=%#lx", mbi.Protect);
                 VirtualProtect((void *)p1, 0x1000, orig1, &oldp);
             }
         }
@@ -723,8 +725,8 @@ static void test_rsrc_write_filter(void)
         if (VirtualProtect((void *)p0, 0x1000, PAGE_EXECUTE_READ, &oldp)) {
             rec.ExceptionInformation[1] = best_base;
             CHECK(UnhandledExceptionFilter(&ep) == EXCEPTION_CONTINUE_EXECUTION, ".rsrc RX write handled");
-            CHECK(VirtualQuery((void *)p0, &mbi, sizeof(mbi)) == sizeof(mbi) && (mbi.Protect & 0xFF) == PAGE_EXECUTE_READWRITE,
-                  ".rsrc RX preserved -> RWX prot=%#lx", mbi.Protect);
+            CHECK(VirtualQuery((void *)p0, &mbi, sizeof(mbi)) == sizeof(mbi) && (mbi.Protect & 0xFF) == PAGE_EXECUTE_WRITECOPY,
+                  ".rsrc RX preserved -> RWX (EXECUTE_WRITECOPY) prot=%#lx", mbi.Protect);
         }
         VirtualProtect((void *)p0, 0x1000, orig0, &oldp);
     }

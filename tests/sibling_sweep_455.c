@@ -192,7 +192,9 @@ static void test_nt_precedence_and_handles(void)
     CHECK_EQ(pWaitM(1, &badh, 0, FALSE, (const LONGLONG *)badp), ST_ACCESS_VIOLATION);
     CHECK_EQ(pWaitM(1, &badh, 0, FALSE, NULL), ST_INVALID_HANDLE);
 
-    /* M2 + L2: File I/O handle-before-probe, untouched IOSB on handle error, std handle rejected */
+    /* M2 + L2: file information calls check class and length, then probe the IOSB and buffer, before the handle (golden
+     * p7.ntinfo.qif/sif.*.bogus_h_wlen: the length before the handle; Windows' NtQueryInformationFile probes in that same
+     * block; Titania since 8dcde694); untouched IOSB on handle error, std handle rejected */
     typedef NTSTATUS (WINAPI *qif_t)(HANDLE, IOSB_ *, void *, ULONG, int);
     typedef NTSTATUS (WINAPI *qdf_t)(HANDLE, HANDLE, void *, void *, IOSB_ *, void *, ULONG, int, BOOLEAN, USTR_ *, BOOLEAN);
     qif_t pQif  = (qif_t)(void *)GetProcAddress(nt, "NtQueryInformationFile");
@@ -200,9 +202,9 @@ static void test_nt_precedence_and_handles(void)
     qif_t pQvif = (qif_t)(void *)GetProcAddress(nt, "NtQueryVolumeInformationFile");
     qdf_t pQdf  = (qdf_t)(void *)GetProcAddress(nt, "NtQueryDirectoryFile");
     CHECK(pQif && pSif && pQvif && pQdf);
-    CHECK_EQ(pQif(badh, (IOSB_ *)badp, badp, 32, 5), ST_INVALID_HANDLE);
-    CHECK_EQ(pSif(badh, (IOSB_ *)badp, badp, 8, 14), ST_INVALID_HANDLE);
-    CHECK_EQ(pQvif(badh, (IOSB_ *)badp, badp, 8, 4), ST_INVALID_HANDLE);
+    CHECK_EQ(pQif(badh, (IOSB_ *)badp, badp, 32, 5), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pSif(badh, (IOSB_ *)badp, badp, 8, 14), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pQvif(badh, (IOSB_ *)badp, badp, 8, 4), ST_ACCESS_VIOLATION);
     CHECK_EQ(pQdf(badh, NULL, NULL, NULL, (IOSB_ *)badp, badp, 64, 1, TRUE, NULL, TRUE), ST_INVALID_HANDLE);
     IOSB_ sentinel = { (LONG)0x11223344, (ULONG_PTR)0x55667788 };
     BYTE fbuf[64];
@@ -224,7 +226,7 @@ static void test_nt_precedence_and_handles(void)
     qsec_t pQsec = (qsec_t)(void *)GetProcAddress(nt, "NtQuerySecurityObject");
     CHECK(pQit && pQvk && pRvm && pQtok && pQsec);
     CHECK_EQ(pQit(badh, 0, badp, 48, (ULONG *)badp), ST_ACCESS_VIOLATION);
-    CHECK_EQ(pQit(badh, 0, qok, 48, &qrl), ST_INVALID_HANDLE);
+    CHECK_EQ(pQit(badh, 0, qok, sizeof(void *) == 8 ? 48 : 28, &qrl), ST_INVALID_HANDLE);   /* THREAD_BASIC_INFORMATION's size */
     CHECK_EQ(pQvk(badh, (USTR_ *)badp, 2, badp, 16, (ULONG *)badp), ST_ACCESS_VIOLATION);
     CHECK_EQ(pQvk(badh, NULL, 2, qok, 16, &qrl), ST_INVALID_HANDLE);
     CHECK_EQ(pRvm(badh, &fbuf, fbuf, 4, (SIZE_T *)badp), ST_ACCESS_VIOLATION);
@@ -737,13 +739,14 @@ static void test_round2_regressions(void)
         CHECK_EQ(pLdrLoad(NULL, (ULONG *)(uintptr_t)0x100, &uver, &hmod), ST_ACCESS_VIOLATION);
     }
 
-    /* M1: NtNotifyChangeDirectoryFile validates handle before probing iosb/buf */
+    /* M1: NtNotifyChangeDirectoryFile probes the IOSB before the handle (Wine ntdll change.c: all NULL ->
+     * STATUS_ACCESS_VIOLATION) */
     typedef NTSTATUS (WINAPI *nt_ncdf_t)(HANDLE, HANDLE, void *, void *, IOSB_ *, void *, ULONG, ULONG, BOOLEAN);
     nt_ncdf_t pNcdf = (nt_ncdf_t)(void *)GetProcAddress(nt, "NtNotifyChangeDirectoryFile");
     CHECK(pNcdf != NULL);
     if (pNcdf) {
-        CHECK_EQ(pNcdf((HANDLE)(uintptr_t)0xDEAD0, NULL, NULL, NULL, NULL, (void *)(uintptr_t)0x100, 64, 1, FALSE), ST_INVALID_HANDLE);
-        CHECK_EQ(pNcdf((HANDLE)(INT_PTR)-1, NULL, NULL, NULL, NULL, (void *)(uintptr_t)0x100, 64, 1, FALSE), ST_OBJECT_TYPE_MISMATCH);
+        CHECK_EQ(pNcdf((HANDLE)(uintptr_t)0xDEAD0, NULL, NULL, NULL, NULL, (void *)(uintptr_t)0x100, 64, 1, FALSE), ST_ACCESS_VIOLATION);
+        CHECK_EQ(pNcdf((HANDLE)(INT_PTR)-1, NULL, NULL, NULL, NULL, (void *)(uintptr_t)0x100, 64, 1, FALSE), ST_ACCESS_VIOLATION);
     }
 
     /* L1: NtFreeVirtualMemory with base/size inside freed range returns STATUS_ACCESS_VIOLATION (no SIGSEGV) */

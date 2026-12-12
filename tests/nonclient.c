@@ -626,13 +626,22 @@ static void test_menu_bar(void)
     post_key(WM_SYSKEYUP, VK_MENU, (1 << 29) | (1u << 30) | (1u << 31));
     post_key(WM_KEYDOWN, VK_RIGHT, 0);
     post_key(WM_KEYDOWN, VK_DOWN, 0);   /* opens Edit, its first item (Copy, greyed) selected */
-    post_key(WM_KEYDOWN, VK_RETURN, 0); /* a greyed item does nothing */
     post_key(WM_KEYDOWN, VK_DOWN, 0);
     post_key(WM_KEYDOWN, VK_RETURN, 0);
     pump();
     i = log_find(top, WM_SYSCOMMAND, 0); CHECK(i >= 0 && logv[i].wp == SC_KEYMENU && logv[i].lp == 0);
     CHECK(command_id() == 202);
     i = log_find(top, WM_INITMENUPOPUP, 0); CHECK(i >= 0 && logv[i].wp == (WPARAM)edit_menu && LOWORD(logv[i].lp) == 1);
+    /* choosing a greyed item ends the menu without a command (Wine user32 menu.c menu_tests: Alt, M, then D for
+     * "&Disabled" leaves no menu) */
+    log_clear();
+    post_key(WM_SYSKEYDOWN, VK_MENU, 1 << 29);
+    post_key(WM_SYSKEYUP, VK_MENU, (1 << 29) | (1u << 30) | (1u << 31));
+    post_key(WM_KEYDOWN, VK_RIGHT, 0);
+    post_key(WM_KEYDOWN, VK_DOWN, 0);   /* Copy, greyed */
+    post_key(WM_KEYDOWN, VK_RETURN, 0);
+    pump();
+    CHECK(command_id() == -1 && log_find(top, WM_EXITMENULOOP, 0) >= 0 && FindWindowW(L"#32768", NULL) == NULL);
     /* Alt+letter opens that menu; a letter in it opens a submenu (selecting its first item), Enter chooses */
     log_clear();
     post_key(WM_SYSCHAR, 'e', 1 << 29);

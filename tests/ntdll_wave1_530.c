@@ -314,9 +314,11 @@ static void test_pdata_and_unwind(void)
                   "%s pdata[%lu] outside .text", mnames[m], (unsigned long)i);
             CHECK(rf[i].UnwindData >= rdata->VirtualAddress && rf[i].UnwindData + 4 <= rdata->VirtualAddress + rdata->Misc.VirtualSize,
                   "%s pdata[%lu] unwind outside .rdata", mnames[m], (unsigned long)i);
+            /* version 1, no handler, no frame register; a leaf, or a real prolog inside the function (the framed
+               thread-entry / TLS / BaseThreadInitThunk trampolines: 6bb0e0ee, 79c8b2f7) */
             const BYTE *uw = base + rf[i].UnwindData;
-            CHECK(uw[0] == 0x01 && uw[1] == 0x00 && uw[2] == 0x00 && uw[3] == 0x00,
-                  "%s pdata[%lu] bad leaf UNWIND_INFO %02x %02x %02x %02x",
+            CHECK(uw[0] == 0x01 && uw[3] == 0x00 && (uw[2] == 0 ? uw[1] == 0 : uw[1] <= rf[i].EndAddress - rf[i].BeginAddress),
+                  "%s pdata[%lu] bad UNWIND_INFO %02x %02x %02x %02x",
                   mnames[m], (unsigned long)i, uw[0], uw[1], uw[2], uw[3]);
             prev_end = rf[i].EndAddress;
             if (g_fail > 20) break;

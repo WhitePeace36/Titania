@@ -266,14 +266,16 @@ static void test_thread_info(void)
     /* cls=1: ThreadTimes (KERNEL_USER_TIMES, 32 bytes) */
     KUT_ kut;
     memset(&kut, 0, sizeof kut);
-    CHECK(pQit(cur, 1, &kut, 16, &ret) == (NTSTATUS_)0xC0000004 && ret == 32);
+    /* a wrong length: ReturnLength untouched on x64, 0 from WOW64 (golden p7.ntinfo.qit.c1/c23.valid_wlen) */
+    CHECK(pQit(cur, 1, &kut, 16, &ret) == (NTSTATUS_)0xC0000004 && ret == 0);
     ret = 0;
     CHECK(pQit(cur, 1, &kut, sizeof(kut), &ret) == 0 && ret == 32 && kut.CreateTime != 0);
 
     /* cls=23: ThreadCycleTime (THREAD_CYCLE_TIME_INFORMATION, 16 bytes) */
     TCTI_ tcti;
     memset(&tcti, 0, sizeof tcti);
-    CHECK(pQit(cur, 23, &tcti, 8, &ret) == (NTSTATUS_)0xC0000004 && ret == 16);
+    ret = 0;
+    CHECK(pQit(cur, 23, &tcti, 8, &ret) == (NTSTATUS_)0xC0000004 && ret == 0);
     ret = 0;
     CHECK(pQit(cur, 23, &tcti, sizeof(tcti), &ret) == 0 && ret == 16 && tcti.AccumulatedCycles > 0);
 

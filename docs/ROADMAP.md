@@ -10,8 +10,8 @@ This is a living snapshot of Titania's Windows compatibility status (anchored at
 
 ### Standalone Windows `10.0.26100` Ground-Truth Oracle
 - **Suite**: `tests/win_oracle/` (`errcode_oracle.c` + `run_oracle.py`, golden TSVs captured live on Windows Server 2025 / Windows 11 24H2 `10.0.26100` via `.github/workflows/win-probe.yml`).
-- **Scope**: **5,837 deterministic dual-arch (x64 & i386) probes** (Passes 1–14) covering core OS/NT syscalls and `ntdll` stub prologues, `KUSER_SHARED_DATA`/`PEB`/`TEB` ABI, ordinal-only exports, Win32/NT, COM/WinRT, UCRT, UI, Crypto, Networking, Media, WMI, MSI, DirectX (DXVK + VKD3D-Proton), Pass 7's 480 systemic probes, and the Pass 8–14 Oracle Mastery families (loader, heap/VM placeholders, console, topology, WOW64, ETW, power, user32/GDI, COM, sockets, NTLM, CNG, IDN, compression).
-- **Verified scores (`1b41eb61` + Wave 822, `5,837` probes)**:
+- **Scope**: **5,837 x64 / 5,826 x86 deterministic probes** (Passes 1–14) covering core OS/NT syscalls and `ntdll` stub prologues, `KUSER_SHARED_DATA`/`PEB`/`TEB` ABI, ordinal-only exports, Win32/NT, COM/WinRT, UCRT, UI, Crypto, Networking, Media, WMI, MSI, DirectX (DXVK + VKD3D-Proton), Pass 7's 480 systemic probes, and the Pass 8–14 Oracle Mastery families (loader, heap/VM placeholders, console, topology, WOW64, ETW, power, user32/GDI, COM, sockets, NTLM, CNG, IDN, compression).
+- **Verified scores (measured at `1b41eb61`)**:
   - **x64**: exact **5,593 / 5,837 (95.8%)**, `ret_match` **5,739 / 5,837 (98.3%)**, **contract 5,733 / 5,837 (98.2%)** — Titania-side **5,692 / 5,784 (98.4%)**, only `5` contract `gle_diff` left; the remaining `ret_diff` are intentional NULL-crash safety guards, DXVK/VKD3D-Proton (`ext_dx`), host/CI-specific probes, and documented architectural items.
   - **x86**: exact **5,513 / 5,826 (94.6%)**, `ret_match` **5,698 / 5,826 (97.8%)**, **contract 5,649 / 5,826 (97.0%)** — Titania-side **5,608 / 5,773 (97.1%)**.
 

@@ -251,8 +251,10 @@ static void test_com_dialogs(void)
 {
     IFileOpenDialog *od = NULL;
     CHECK(CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOpenDialog, (void **)&od) == S_OK && od);
-    void *cust = (void *)1;
-    CHECK(IFileOpenDialog_QueryInterface(od, &IID_IFileDialogCustomize, &cust) == E_NOINTERFACE && !cust);
+    /* Windows' FileOpenDialog implements IFileDialogCustomize (documented; Titania since 8cffbec2) */
+    IUnknown *cust = NULL;
+    CHECK(IFileOpenDialog_QueryInterface(od, &IID_IFileDialogCustomize, (void **)&cust) == S_OK && cust);
+    if (cust) IUnknown_Release(cust);
     COMDLG_FILTERSPEC types[2] = { { L"Images", L"*.png;*.jpg" }, { L"All", L"*.*" } };
     CHECK(IFileOpenDialog_SetFileTypes(od, 2, types) == S_OK);
     CHECK(IFileOpenDialog_SetFileTypes(od, 2, types) == E_UNEXPECTED);

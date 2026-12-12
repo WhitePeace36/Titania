@@ -314,7 +314,9 @@ static void cmd_maps(int named)
     /* review 102 F3: the whole image can be made executable (packers, hook libraries), also from a noexec mount */
     DWORD old = 0;
     CHECK(VirtualProtect((void *)base, nt->OptionalHeader.SizeOfImage, PAGE_EXECUTE_READWRITE, &old) && old == PAGE_READONLY);
-    CHECK(VirtualQuery(base, &mbi, sizeof mbi) && mbi.Protect == PAGE_EXECUTE_READWRITE);
+    /* an image page asked for PAGE_EXECUTE_READWRITE reads back PAGE_EXECUTE_WRITECOPY (Wine kernel32 loader.c
+       test_VirtualProtect table, 0x40 row) */
+    CHECK(VirtualQuery(base, &mbi, sizeof mbi) && mbi.Protect == PAGE_EXECUTE_WRITECOPY);
 }
 
 /* eacpid 0|1: the record of the Windows pid EOS Easy Anti-Cheat's bootstrapper reads for a game it started (Proton:

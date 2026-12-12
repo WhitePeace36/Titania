@@ -1062,8 +1062,8 @@ static void ssl_ca_bundle_init(const char *prefix)
     char fast[PATH_MAX];
     struct stat st;
     int fn = snprintf(fast, sizeof fast, "%s/drive_c/Program Files/Common Files/SSL/cert.pem", prefix);
-    if (fn > 0 && fn < (int)sizeof fast && !stat(fast, &st))
-        return;
+    if (fn <= 0 || fn >= (int)sizeof fast || !stat(fast, &st))
+        return;   /* present, or a prefix too long for the path: nothing made in it */
     const char *ca_paths[] = {
         getenv("SSL_CERT_FILE"),
         "/etc/ssl/certs/ca-certificates.crt",

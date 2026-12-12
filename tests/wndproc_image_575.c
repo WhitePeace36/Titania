@@ -198,7 +198,9 @@ static void test_subclass(HMODULE cc)
         during = (WNDPROC)GetWindowLongPtrW(h, GWLP_WNDPROC);
         CHECK(in_image((const void *)during, cc));
         CHECK(in_image((const void *)GetWindowLongPtrA(h, GWLP_WNDPROC), cc));
-        CHECK(IsWindowUnicode(h) == (kind == 1));
+        /* comctl32's subclass procedure is Unicode: an ANSI window turns Unicode (Wine comctl32 subclass.c
+           check_unicode EXPECT_UNICODE after SetWindowSubclass; bb11b860) */
+        CHECK(IsWindowUnicode(h));
         CHECK(GetWindowSubclass(h, ssub_proc, 7, &ref) && ref == 0x575);
         ssub_seen = 0;
         CHECK(SendMessageA(h, WM_GETTEXTLENGTH, 0, 0) == 3 && ssub_seen == 1);

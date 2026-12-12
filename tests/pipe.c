@@ -1242,7 +1242,8 @@ static void test_nt_layer(void)
     CHECK(qi(srv, &io, &local, sizeof local, 24) == 0 && local.state == 1 /* disconnected */);
     CHECK(fsctl(cli, NULL, NULL, NULL, &io, 0x11400C, NULL, 0, &pk, sizeof pk) == (LONG)0xC00000B0);   /* STATUS_PIPE_DISCONNECTED */
     CloseHandle(cli);
-    CHECK(fsctl(dir, NULL, NULL, NULL, &io, 0x110008, NULL, 0, NULL, 0) == (LONG)0xC0000010);   /* not on the directory */
+    /* not on the directory: STATUS_ILLEGAL_FUNCTION (Wine ntdll pipe.c subtest_empty_name_pipe_operations; 41648048) */
+    CHECK(fsctl(dir, NULL, NULL, NULL, &io, 0x110008, NULL, 0, NULL, 0) == (LONG)0xC00000AF);
     CloseHandle(srv);
     ustr(&us, L"\\Device\\NamedPipe\\titania_no_such_pipe");
     CHECK(nopen(&cli, GENERIC_READ | SYNCHRONIZE, &oa, &io, 0, 0x20) == (LONG)0xC0000034);   /* STATUS_OBJECT_NAME_NOT_FOUND */

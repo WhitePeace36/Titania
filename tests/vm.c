@@ -1249,14 +1249,16 @@ static void test_protect_values(void)
         NTSTATUS st = ntp(GetCurrentProcess(), &base, &size, prot, &nold);
         if (st != (NTSTATUS)0xC0000045) printf("NtProtectVirtualMemory(%#lx): %#lx\n", prot, st);
         CHECK(st == (NTSTATUS)0xC0000045 /* STATUS_INVALID_PAGE_PROTECTION */ && nold == 0xdeadbeef && base == p + 0x1000 && size == 0x1000);
-        /* VirtualAlloc: a new allocation, and a commit of reserved pages */
+        /* VirtualAlloc: a new allocation, and a commit of reserved pages; PAGE_GRAPHICS_* bits (0xF000) are checked
+           first: ERROR_NOT_SUPPORTED (golden k32.VirtualAlloc.bad_prot, 0xFFFF -> 50; 1a97786c) */
+        DWORD want = (prot & 0xF000) ? ERROR_NOT_SUPPORTED : ERROR_INVALID_PARAMETER;
         SetLastError(0xdeadbeef);
         void *q = VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, prot);
         if (q) printf("VirtualAlloc(%#lx) succeeded\n", prot);
-        CHECK(!q && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(!q && GetLastError() == want);
         if (q) VirtualFree(q, 0, MEM_RELEASE);
         SetLastError(0xdeadbeef);
-        CHECK(!VirtualAllocEx(GetCurrentProcess(), NULL, 0x1000, MEM_RESERVE, prot) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(!VirtualAllocEx(GetCurrentProcess(), NULL, 0x1000, MEM_RESERVE, prot) && GetLastError() == want);
     }
     /* the pages did not change */
     CHECK(VirtualQuery(p + 0x1000, &mbi, sizeof mbi) == sizeof mbi && mbi.Protect == PAGE_READWRITE && mbi.RegionSize == 0x2000);
@@ -2653,9 +2655,11 @@ static void test_topic373_elf_mapped_and_heapsize(void)
                 if (rw_v) {
                     void *pb = rw_v; SIZE_T ps = 0x1000; ULONG oldp = 0;
                     CHECK_EQ(pNtProtectVirtualMemory(self, &pb, &ps, PAGE_EXECUTE_READWRITE, &oldp), (NTSTATUS)0xC000004E);
-                    /* M1: shared FILE_MAP_WRITE view must reject PAGE_WRITECOPY / PAGE_EXECUTE_WRITECOPY */
+                    /* PAGE_WRITECOPY needs only read access: allowed on a FILE_MAP_WRITE view; PAGE_EXECUTE_WRITECOPY
+                     * needs execute (Wine kernel32 virtual.c test_mapping(INVALID_HANDLE_VALUE, SEC_COMMIT),
+                     * is_compatible_protection) */
                     pb = rw_v; ps = 0x1000;
-                    CHECK_EQ(pNtProtectVirtualMemory(self, &pb, &ps, PAGE_WRITECOPY, &oldp), (NTSTATUS)0xC000004E);
+                    CHECK_EQ(pNtProtectVirtualMemory(self, &pb, &ps, PAGE_WRITECOPY, &oldp), 0);
                     pb = rw_v; ps = 0x1000;
                     CHECK_EQ(pNtProtectVirtualMemory(self, &pb, &ps, PAGE_EXECUTE_WRITECOPY, &oldp), (NTSTATUS)0xC000004E);
                     /* Downgrading to PAGE_READONLY is allowed */

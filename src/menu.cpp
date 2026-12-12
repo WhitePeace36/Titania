@@ -246,7 +246,10 @@ static item *find_item(menu *m, UINT pos, bool bypos, menu **owner = nullptr, in
     item *popup = nullptr;
     for (size_t k = 0; k < m->items.size(); k++) {
         item &i = m->items[k];
-        if (menu *s = depth < 2 * MAX_MENU_DEPTH ? sub_of(i) : nullptr) if (item *r = find_item(s, pos, false, owner, index, depth + 1)) return r;
+        /* only live submenus: a destroyed one's items are gone for command lookups (GetMenuState by command: -1),
+         * though the item keeps it locked for menu tracking (sub_of) */
+        menu *live = i.sub ? get_menu(i.sub) : nullptr;
+        if (menu *s = depth < 2 * MAX_MENU_DEPTH ? live : nullptr) if (item *r = find_item(s, pos, false, owner, index, depth + 1)) return r;
         if (i.id != pos) continue;
         if (i.sub) { if (!popup) popup = &i; continue; }
         popup = &i;

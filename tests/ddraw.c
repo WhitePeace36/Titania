@@ -1697,6 +1697,7 @@ static int test_shells(void)
         hr_is(IDirect3D7_EvictManagedTextures(d3d), D3D_OK);
         IDirectDrawSurface7 *rt = mk7(dd, 0, DDSCAPS_OFFSCREENPLAIN | DDSCAPS_3DDEVICE | DDSCAPS_SYSTEMMEMORY, 64, 64, 0, DD_OK);
         IDirectDrawSurface7 *plain = mk7(dd, 0, DDSCAPS_OFFSCREENPLAIN | DDSCAPS_SYSTEMMEMORY, 64, 64, 0, DD_OK);
+        base = refs((IUnknown *)dd);   /* IDirectDraw7 surfaces hold the DirectDraw object (Wine ddraw refcount.c) */
         IDirect3DDevice7 *dev = (IDirect3DDevice7 *)0x1;
         hr_is(IDirect3D7_CreateDevice(d3d, &IID_IDirect3DHALDevice, rt, NULL), DDERR_INVALIDPARAMS);
         hr_is(IDirect3D7_CreateDevice(d3d, &IID_IDirect3D7, rt, &dev), DDERR_INVALIDPARAMS);   /* not a device type */

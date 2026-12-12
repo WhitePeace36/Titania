@@ -272,7 +272,9 @@ static void ll_cases(DWORD owner)
     MSG m; POINT was, now;
     drain(); clear();
     key('K', FALSE, 0x99);
-    CHECK(kl.n == 1 && kl.code == HC_ACTION && kl.wp == WM_KEYDOWN && kl.tid == owner && kl.kb.vkCode == 'K' && kl.kb.scanCode && kl.kb.flags == LLKHF_INJECTED && kl.kb.dwExtraInfo == 0x99);
+    /* the hook sees the caller's wScan (0 here), not one made up from the key: Windows, Wine's user32 input.c
+     * test_SendInput_keyboard_messages (wScan i + 1 -> hook scan i + 1); 60b543f6 */
+    CHECK(kl.n == 1 && kl.code == HC_ACTION && kl.wp == WM_KEYDOWN && kl.tid == owner && kl.kb.vkCode == 'K' && !kl.kb.scanCode && kl.kb.flags == LLKHF_INJECTED && kl.kb.dwExtraInfo == 0x99);
     CHECK(!(kl_async & 0x8000) && (GetAsyncKeyState('K') & 0x8000));   /* the hook comes before the key state changes */
     key('K', TRUE, 0);
     CHECK(kl.n == 2 && kl.wp == WM_KEYUP && kl.kb.flags == (LLKHF_INJECTED | LLKHF_UP));

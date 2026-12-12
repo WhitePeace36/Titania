@@ -317,10 +317,10 @@ Beyond the native suite, compatibility is tracked continuously against three aut
 [docs/ROADMAP.md](docs/ROADMAP.md) for the full compliance roadmap):
 
 - **Windows `10.0.26100` ground-truth oracle** (`tests/win_oracle/`, captured live on Windows Server 2025 /
-  Windows 11 24H2 via `.github/workflows/win-probe.yml`): **5,837** deterministic dual-arch (x64 & i386) probes
+  Windows 11 24H2 via `.github/workflows/win-probe.yml`): **5,837 x64 / 5,826 x86** deterministic probes
   (Passes 1–14) covering `ntdll` syscall prologues, `KUSER_SHARED_DATA`/`PEB`/`TEB` ABI, ordinals, Win32/NT,
   COM/WinRT, UCRT, UI, Crypto, Net, Media, WMI, MSI, compression and DirectX (DXVK + VKD3D-Proton). Current score
-  (`1b41eb61` + Wave 822): **x64 contract `5,733/5,837` (98.2%; exact `5,593` = 95.8%, Titania-side `5,692/5,784`
+  (measured at `1b41eb61`): **x64 contract `5,733/5,837` (98.2%; exact `5,593` = 95.8%, Titania-side `5,692/5,784`
   = 98.4%)**, **x86 contract `5,649/5,826` (97.0%; exact `5,513` = 94.6%, Titania-side `5,608/5,773` = 97.1%)**.
 - **Hardening blitz** (Waves 815, 818, 819, 821, 822): 15 independent XHigh audits in 3 rounds, every finding fixed
   with sibling scans and regression tests (networking, Vulkan swapchain teardown, VM seqlock, i386 `DT_RELR` without

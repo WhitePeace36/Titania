@@ -334,7 +334,8 @@ void tt_win32u_init(void)
         const tt_export *ext = tt_win32u_ext_table(&ext_n);
         for (size_t k = 0; k < ext_n; k++) {
             int i = w32_index(ext[k].name);
-            if (i < 0 || w32_list[i].nargs < 0 || !ext[k].fn) { tt_log("syscall: win32u_ext!%s: missing from table\n", ext[k].name); continue; }
+            if (i < 0) continue;   /* not in the service table (data, ABI_Get_*, Windows 11 calls): a plain export of its TT_EXPORTS */
+            if (w32_list[i].nargs < 0 || !ext[k].fn) { tt_log("syscall: win32u_ext!%s: missing from table\n", ext[k].name); continue; }
             tt_w32_syscall_nargs[i] = (uint8_t)w32_list[i].nargs;
             __atomic_store_n(&tt_w32_syscall_fn[i], ext[k].fn, __ATOMIC_RELEASE);
             ext_owned[i] = true;

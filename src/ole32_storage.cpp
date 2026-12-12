@@ -839,7 +839,8 @@ public:
             static const uint8_t SIG[8] = { 0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1 };
             uint8_t sig[8] = {};
             size_t got = 0;
-            if (doc->bk->read(0, sig, 8, &got) < 0 || got != 8 || memcmp(sig, SIG, 8) != 0)
+            /* a header overwritten under us; a read fault goes on to the commit's own read-back handling */
+            if (doc->bk->read(0, sig, 8, &got) >= 0 && (got != 8 || memcmp(sig, SIG, 8) != 0))
                 return cfb::STG_E_INVALIDHEADER;
         }
         if (f.changed_on_disk()) {

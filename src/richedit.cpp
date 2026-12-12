@@ -314,7 +314,9 @@ void re_ole_set_callback(re *e, void *cb);
 LRESULT re_selection_type(re *e);
 
 re *get(HWND h) { return ctl_get<re>(h); }
-bool unicode_window(HWND h) { tt_window *w = tt_window_get(h); return !w || w->unicode; }
+/* the kind dispatch hands our procedure its messages in (IsWindowUnicode; bug: the creation kind read W text as ANSI
+ * once a program subclassed an A-made control with SetWindowLongPtrW) */
+bool unicode_window(HWND h) { tt_window *w = tt_window_get(h); return !w || w->proc_unicode; }
 bool multiline(HWND h) { return !h || (style_of(h) & ES_MULTILINE) != 0; }
 bool is_multiline(const re *e) { return e->windowless ? (e->wl_props & 2 /* TXTBIT_MULTILINE */) != 0 : multiline(e->hwnd); }
 bool readonly(HWND h) { return h && (style_of(h) & ES_READONLY) != 0; }

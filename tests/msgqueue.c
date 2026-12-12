@@ -76,10 +76,13 @@ static void test_GetQueueStatus(void)
     CHECKQ(QS_ALL, MAKELONG(QS_SENDMESSAGE, QS_SENDMESSAGE | QS_PAINT | QS_POSTMESSAGE | QS_KEY));
     CHECKQ(QS_KEY | QS_SENDMESSAGE, MAKELONG(0, QS_SENDMESSAGE | QS_KEY));   /* the flags pick the bits */
 
-    /* PM_QS_POSTMESSAGE: only posted messages, though input came first; the sent one runs anyway */
+    /* PM_QS_POSTMESSAGE: only posted messages, though input came first; the sent one runs anyway and that call
+     * returns FALSE (Windows: Wine user32 msg.c test_PeekMessage; d133ddd4) */
     user_msgs = 0;
-    CHECK(PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE | PM_QS_POSTMESSAGE) && msg.message == WM_CHAR && msg.wParam == 'z');
+    CHECK(!PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE | PM_QS_POSTMESSAGE));
     CHECK(user_msgs == 1);
+    CHECKQ(QS_ALL, MAKELONG(0, QS_PAINT | QS_POSTMESSAGE | QS_KEY));
+    CHECK(PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE | PM_QS_POSTMESSAGE) && msg.message == WM_CHAR && msg.wParam == 'z');
     CHECKQ(QS_ALL, MAKELONG(0, QS_PAINT | QS_KEY));
     CHECK(!PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE | PM_QS_POSTMESSAGE));
     CHECK(!PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE | PM_QS_SENDMESSAGE));       /* nothing sent waits */

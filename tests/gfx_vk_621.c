@@ -895,8 +895,9 @@ static void test_d3d10_stateblock_and_effect(void)
     T_Blob *blob = (T_Blob *)(uintptr_t)0xdeadbeef;
     T_Blob *err = (T_Blob *)(uintptr_t)0xdeadbeef;
 
+    /* fx_4_0 through D3DCompile: a NULL source is E_FAIL on Windows 10.0.26100 (golden p4.gfx.d3dcompiler.Compile.null_src; 7ea3f923) */
     hr = pCompileFX1(NULL, 0, NULL, NULL, NULL, 0, 0, &blob, &err);
-    CHECK(hr == E_INVALIDARG && blob == NULL && err == NULL, "CompileEffect(NULL) hr=%#lx", (unsigned long)hr);
+    CHECK(hr == E_FAIL && blob == NULL && err == NULL, "CompileEffect(NULL) hr=%#lx", (unsigned long)hr);
 
     blob = NULL;
     hr = pCompileFX1(ok_fx, strlen(ok_fx), NULL, NULL, NULL, 0, 0, &blob, NULL);

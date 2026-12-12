@@ -194,7 +194,9 @@ static void test_ntdll(void)
     CHECK(pRtlLookupAtomInAtomTable(t, L"beta", &b) == ST_NAME_NOT_FOUND);
     CHECK(pRtlAddAtomToAtomTable(t, L"#99", &b) == 0 && b == 99);
     CHECK(pRtlAddAtomToAtomTable(t, L"", &b) == ST_NAME_INVALID);
-    CHECK(pRtlAddAtomToAtomTable(t, (LPCWSTR)MAKEINTATOM(0xC123), &b) == ST_INVALID_PARAMETER);
+    /* 0xC000 and up is no integer atom: read as a string pointer, an access violation on Windows (Wine's ntdll atom.c
+     * row {(PWSTR)49152, STATUS_ACCESS_VIOLATION}; 68c55239) */
+    CHECK(pRtlAddAtomToAtomTable(t, (LPCWSTR)MAKEINTATOM(0xC123), &b) == (NTSTATUS)0xC0000005);
     ULONG ref = 0, pin = 9, len; WCHAR name[32];
     len = sizeof name;
     CHECK(pRtlQueryAtomInAtomTable(t, a, &ref, &pin, name, &len) == 0 && ref == 2 && pin == 0 && len == 10 && !wcscmp(name, L"Alpha"));

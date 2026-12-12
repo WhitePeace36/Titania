@@ -269,6 +269,8 @@ WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx,
     bool resized = old.right - old.left != w->rect.right - w->rect.left || old.bottom - old.top != w->rect.bottom - w->rect.top;
     RECT old_client = w->client;
     bool old_custom = w->custom_frame;
+    /* SetWindowLong already recomputed the client (frame_dirty): the program has not seen that size in a WM_SIZE yet */
+    const bool client_pending = w->frame_dirty;
     if (resized || (flags & SWP_FRAMECHANGED) || w->frame_dirty) {
         WINDOWPOS ncp_wp = { h, wp.hwndInsertAfter, w->rect.left, w->rect.top,
                              w->rect.right - w->rect.left, w->rect.bottom - w->rect.top, flags };
@@ -300,7 +302,7 @@ WINAPI BOOL tt_user32::tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx,
                               (old_client.bottom - old_client.top != w->client.bottom - w->client.top);
         UINT wp_flags = flags;
         if (!moved) wp_flags |= SWP_NOMOVE; else wp_flags &= ~(UINT)SWP_NOMOVE;
-        if (!resized && !client_resized && !show_size) wp_flags |= SWP_NOSIZE; else wp_flags &= ~(UINT)SWP_NOSIZE;
+        if (!resized && !client_resized && !show_size && !client_pending) wp_flags |= SWP_NOSIZE; else wp_flags &= ~(UINT)SWP_NOSIZE;
         tt_user32_send_windowposchanged(w, wp_flags);
         if (!tt_window_get(h) || w->destroyed) return TRUE;
     }

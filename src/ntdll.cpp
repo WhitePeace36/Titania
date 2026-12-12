@@ -2768,7 +2768,13 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         return ST_INVALID_INFO_CLASS;
     }
     if (fixed_need && len != fixed_need) {
-        if (ret && cls == 0 && !TT_64) memcpy(ret, &fixed_need, sizeof fixed_need);
+        /* x64 leaves ReturnLength alone; a 32-bit caller gets what Windows' WOW64 thunk writes back: the 32-bit size of
+         * ThreadBasicInformation, the 64-bit call's 0 less the pointer-size difference (Win32StartAddress), 0 for the
+         * classes it queries into a buffer of its own (Times, CycleTime) (golden p7.ntinfo.qit.c*.valid_wlen) */
+        if (ret && !TT_64 && (cls == 0 || cls == 1 || cls == 9 || cls == 23)) {
+            ULONG v = cls == 0 ? fixed_need : cls == 9 ? 0xFFFFFFFCu : 0;
+            memcpy(ret, &v, sizeof v);
+        }
         return ST_INFO_LENGTH_MISMATCH;
     }
     if (probe_guest && len) {
@@ -4319,8 +4325,8 @@ static NTSTATUS_ nt_query_license_value_impl(const UNICODE_STRING *name, ULONG *
         return answer_val(1 /* REG_SZ */, empty_val, (ULONG)sizeof empty_val);
     }
     if (eq_ascii_ci("Kernel-MUI-Number-Allowed")) {
-        ULONG one = 1;
-        return answer_val(4 /* REG_DWORD */, &one, sizeof one);
+        ULONG n = 1000;   /* Professional (Kernel-ProductInfo 0x30); only Single Language editions allow 1 */
+        return answer_val(4 /* REG_DWORD */, &n, sizeof n);
     }
     return ST_OBJECT_NAME_NOT_FOUND;
 }

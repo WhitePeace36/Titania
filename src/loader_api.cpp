@@ -515,15 +515,17 @@ static WINAPI HMODULE u8_GetModuleHandle(LPCSTR name, const void *caller = NULL,
 }
 static WINAPI HMODULE tt_GetModuleHandleW(LPCWSTR name)
 {
+    /* read at entry: GCC splits the named path into a .part function whose return address is this one */
+    const void *ra = __builtin_return_address(0);
     if (!name) {
         HMODULE h = (HMODULE)tt_main_module->base;
         if (__builtin_expect(tt_trace_syscalls, 0))
-            trace_gmh("GetModuleHandleW", NULL, h, __builtin_return_address(0));
+            trace_gmh("GetModuleHandleW", NULL, h, ra);
         return h;
     }
     char buf[520], *s = buf;   /* no heap allocation for a name or a MAX_PATH path (programs call this per frame) */
     if (tt_utf16_to_utf8(name, -1, buf, sizeof buf) < 0) s = tt_w2u(name, -1);
-    HMODULE h = u8_GetModuleHandle(s, __builtin_return_address(0), "GetModuleHandleW");
+    HMODULE h = u8_GetModuleHandle(s, ra, "GetModuleHandleW");
     if (s != buf) free(s);
     return h;
 }

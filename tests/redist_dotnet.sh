@@ -101,10 +101,11 @@ fwd_checks() {
 ck "$1: forwarded exports get every argument and give back the result: CorBindToRuntimeHost (8 arguments), GetCORVersion; _CorImageUnloading returns" '
     has "^CorBindToRuntimeHost 00000001 5a5a 80070057 80004003$" && has "^GetCORVersion 00000000 v4.0.30319 11 8007007a 11 80004003$" &&
     has "^_CorImageUnloading returned$" || { echo "rc=$rc $out"; false; }'
+# a NULL out pointer is E_INVALIDARG on Windows 26100 (golden ole32.CoCreateInstance.null_ppv, both arches)
 ck "$1: the CLR's COM classes (CorRuntimeHost, CLRRuntimeHost, CorMetaDataDispenser...) go to system32\\mscoree.dll, then mscoreei.dll; others are not registered" '
     all=1; for c in "cb2f6723 3e" "90f1a06e 02" "90f1a06e 01" "e5cb7a31 d8" "1ec2de53 0c"; do
         has "^fake DllGetClassObject $c$" && has "^CoCreateInstance $c 80040111 null$" || all=0; done
-    [ $all = 1 ] && has "^CoCreateInstance cb2f6723 3f 80040154 null$" && has "^CoCreateInstance null out 80004003$" || { echo "rc=$rc $out"; false; }'
+    [ $all = 1 ] && has "^CoCreateInstance cb2f6723 3f 80040154 null$" && has "^CoCreateInstance null out 80070057$" || { echo "rc=$rc $out"; false; }'
 }
 fwd_checks 64-bit
 ck "an export the installed mscoreei.dll lacks fails with CLR_E_SHIM_RUNTIMELOAD (64-bit)" 'file -L "$B/tests/redist_clr.exe" | grep -q "PE32 " || has "^CLRCreateInstance 80131700$"'

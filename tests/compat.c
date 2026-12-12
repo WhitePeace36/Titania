@@ -959,7 +959,8 @@ static void test_topology(void)
     ga.Mask = 1;
     SetLastError(0); CHECK(!SetThreadGroupAffinity((HANDLE)(ULONG_PTR)0xdead0, &ga, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0); CHECK(!GetThreadGroupAffinity((HANDLE)(ULONG_PTR)0xdead0, &prev) && GetLastError() == ERROR_INVALID_HANDLE);
-    SetLastError(0); CHECK(!SetThreadGroupAffinity(GetCurrentThread(), NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    /* NtSetInformationThread probes the buffer: ERROR_NOACCESS (93eab492, threads.c) */
+    SetLastError(0); CHECK(!SetThreadGroupAffinity(GetCurrentThread(), NULL, NULL) && GetLastError() == ERROR_NOACCESS);
     /* NUMA: node 0 or no preference; past the highest node fails */
     void *p = VirtualAllocExNuma(GetCurrentProcess(), NULL, 4096, MEM_RESERVE, PAGE_NOACCESS, 0);
     CHECK(p && VirtualFree(p, 0, MEM_RELEASE));
@@ -1250,7 +1251,8 @@ static void test_misc(void)
     void *fn = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "SetUnhandledExceptionFilter");
     DWORD old = 0, old2 = 0;
     CHECK(fn && VirtualProtect(fn, 5, PAGE_EXECUTE_READWRITE, &old) && (old == PAGE_EXECUTE_READ || old == PAGE_EXECUTE_READWRITE));
-    CHECK(VirtualProtect(fn, 5, old, &old2) && old2 == PAGE_EXECUTE_READWRITE);
+    /* an image page asked for RWX reads back as copy-on-write until written (Wine kernel32 loader.c test_VirtualProtect) */
+    CHECK(VirtualProtect(fn, 5, old, &old2) && old2 == PAGE_EXECUTE_WRITECOPY);
     SetUnhandledExceptionFilter(NULL);   /* still callable */
     /* forwarder DLLs */
     HMODULE shf = LoadLibraryA("shfolder.dll");

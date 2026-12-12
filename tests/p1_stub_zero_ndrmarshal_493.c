@@ -853,7 +853,9 @@ static void test_p2_p4_doc_wine(void)
                 LPCWSTR val = NULL;
                 CHECK(pGetV(L"urn:test493", L"Action", el, &val) == S_OK && val && wcscmp(val, L"DoThing") == 0,
                       "WSDXMLGetValueFromAny found value");
-                CHECK(pGetV(L"urn:test493", L"Other", el, &val) == E_FAIL && val == NULL,
+                /* E_FAIL leaves *ppszValue untouched (Wine wsdapi xml.c:351-355; 76cea3f3) */
+                LPCWSTR prev = val;
+                CHECK(pGetV(L"urn:test493", L"Other", el, &val) == E_FAIL && val == prev,
                       "WSDXMLGetValueFromAny missing -> E_FAIL");
                 pClean(el);
             }

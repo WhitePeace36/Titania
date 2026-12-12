@@ -456,7 +456,8 @@ static void test_finished_frames(void)
     MSG m; while (PeekMessageW(&m, NULL, 0, 0, PM_REMOVE)) DispatchMessageW(&m);
     wait_ms(100);   /* the compositor may still hold the buffers: the frame is committed on their release */
     CHECK(frames(top, -1, 0, NULL, NULL, 0) == 1);
-    /* a progress bar step repaints only the stretch that changed */
+    /* a progress bar step repaints the bar (its whole client rect, as Windows: Wine comctl32 progress.c test_redraw,
+     * last_paint_rect == client_rect), not the window around it */
     void (WINAPI *init_cc)(void) = (void (WINAPI *)(void))GetProcAddress(LoadLibraryW(L"comctl32.dll"), "InitCommonControls");
     if (init_cc) init_cc();
     HWND pb = CreateWindowExW(0, L"msctls_progress32", NULL, WS_CHILD | WS_VISIBLE | PBS_SMOOTH, 20, 20, 200, 20, top, NULL, NULL, NULL);
@@ -466,7 +467,7 @@ static void test_finished_frames(void)
     SendMessageW(pb, PBM_SETPOS, 60, 0);
     wait_ms(100);   /* a frame the compositor's held buffers delayed */
     n = frames(top, -1, 0, pix, dmg, 64);
-    CHECK(n == 1 && dmg[0].right - dmg[0].left < 40 && dmg[0].left >= 110);   /* not the whole 200-pixel bar */
+    CHECK(n == 1 && dmg[0].left >= 20 && dmg[0].right <= 220 && dmg[0].top >= 20 && dmg[0].bottom <= 40);   /* the bar at 20,20 200x20 */
     DestroyWindow(top);
 }
 

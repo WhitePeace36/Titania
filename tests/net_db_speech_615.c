@@ -567,12 +567,13 @@ static void test_oledb32(void)
         hr = vt->GetPropertyInfo(props, 0, NULL, &cSets, &sets, &desc);
         CHECK(hr == S_OK && cSets >= 1 && sets != NULL && sets[0].cPropertyInfos >= 1 && desc != NULL,
               "MSDASQL GetPropertyInfo hr=%08lx cSets=%lu sets=%p", (unsigned long)hr, (unsigned long)cSets, (void *)sets);
-        /* H2: element [1] only lines up when DBPROPINFO is pack(2) on i386 (30-byte stride) */
-        if (sets && sets[0].rgPropertyInfos && sets[0].cPropertyInfos >= 2) {
-            MY_DBPROPINFO *pi = &sets[0].rgPropertyInfos[1];
+        /* H2: element [11] only lines up when DBPROPINFO is pack(2) on i386 (30-byte stride); DBPROP_INIT_CATALOG
+           is 12th of 14 in the Windows order (Wine msdasql provider.c test_Properties) */
+        if (sets && sets[0].rgPropertyInfos && sets[0].cPropertyInfos >= 12) {
+            MY_DBPROPINFO *pi = &sets[0].rgPropertyInfos[11];
             CHECK(pi->dwPropertyID == 0xE9 /* DBPROP_INIT_CATALOG */ && pi->vtType == VT_BSTR &&
                   pi->pwszDescription && wcscmp(pi->pwszDescription, L"Initial Catalog") == 0,
-                  "DBPROPINFO[1] layout id=%lx vt=%u", (unsigned long)pi->dwPropertyID, pi->vtType);
+                  "DBPROPINFO[11] layout id=%lx vt=%u", (unsigned long)pi->dwPropertyID, pi->vtType);
         }
         if (sets) {
             if (sets[0].rgPropertyInfos) CoTaskMemFree(sets[0].rgPropertyInfos);

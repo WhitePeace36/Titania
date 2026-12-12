@@ -609,8 +609,9 @@ static void test_ntdll_kernel32(void)
               "VirtualProtect(unmapped) err=%lu", (unsigned long)GetLastError());
 
         SetLastError(0);
-        CHECK(VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, 0x9999) == NULL &&
-              GetLastError() == ERROR_INVALID_PARAMETER,
+        /* bits 0xF000 (graphics protections) on Windows 10.0.26100: ERROR_NOT_SUPPORTED (golden k32.VirtualAlloc.bad_prot) */
+        CHECK(VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, 0xFFFF) == NULL &&
+              GetLastError() == ERROR_NOT_SUPPORTED,
               "VirtualAlloc(bad protect) err=%lu", (unsigned long)GetLastError());
 
         void *p = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);

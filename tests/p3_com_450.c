@@ -381,18 +381,21 @@ static void test_rpcrt4(HMODULE rpc)
                     PMIDL_STUB_MESSAGE pStubMsg;
                     const unsigned char *pReserve;
                     ULONG Signature;
+                    int CBType; /* USER_MARSHAL_CB layout; Buffer is only reported for MARSHALL/UNMARSHALL */
+                    const unsigned char *pFormat, *pTypeFormat;
                 } cb;
-                cb.Flags = 0;
+                memset(&cb, 0, sizeof(cb));
                 cb.pStubMsg = &sm;
-                cb.pReserve = NULL;
                 cb.Signature = 0x55535243u; /* 'USRC' */
+                cb.CBType = 1;              /* USER_MARSHAL_CB_MARSHALL (Wine ndr_marshall.c test_NdrGetUserMarshalInfo) */
                 memset(&info, 0, sizeof(info));
                 CHECK(pGUMI(&cb.Flags, 1, &info) == RPC_S_OK && info.Buffer == sm.Buffer && info.BufferSize == 56,
                       "NdrGetUserMarshalInfo 'USRC' failed: buf=%p sz=%lu", info.Buffer, (unsigned long)info.BufferSize);
-                /* Plain stack ULONG must not fault */
+                /* Plain stack ULONG (no 'USRC' signature) must not fault: RPC_S_INVALID_ARG
+                   (Wine ndr_marshall.c test_NdrGetUserMarshalInfo Signature=0 row; 9cde800f) */
                 ULONG plain_fl = 0;
                 memset(&info, 0, sizeof(info));
-                CHECK(pGUMI(&plain_fl, 1, &info) == RPC_S_OK && info.Buffer == NULL, "NdrGetUserMarshalInfo plain ULONG failed");
+                CHECK(pGUMI(&plain_fl, 1, &info) == RPC_S_INVALID_ARG && info.Buffer == NULL, "NdrGetUserMarshalInfo plain ULONG failed");
             }
         }
 

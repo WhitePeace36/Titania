@@ -299,7 +299,8 @@ static void test_windows_storage(void)
                         if (statics) {
                             IRandomAccessStreamReferenceStatics_vtbl *sv = *(IRandomAccessStreamReferenceStatics_vtbl **)statics;
                             void *refObj = NULL;
-                            CHECK(sv->CreateFromStream(statics, (void *)(uintptr_t)0x10, &refObj) == E_INVALIDARG, "CreateFromStream bad stream ptr (H4)");
+                            /* an unreadable stream is rejected like NULL: E_POINTER (Wine windows.storage storage.c:186-187; d12e8e08) */
+                            CHECK(sv->CreateFromStream(statics, (void *)(uintptr_t)0x10, &refObj) == E_POINTER && !refObj, "CreateFromStream bad stream ptr (H4)");
                             CHECK(sv->CreateFromStream(statics, ras, &refObj) == S_OK && refObj, "CreateFromStream");
                             if (refObj) {
                                 IRandomAccessStreamReference_vtbl *refv = *(IRandomAccessStreamReference_vtbl **)refObj;

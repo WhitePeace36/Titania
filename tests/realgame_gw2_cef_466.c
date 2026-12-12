@@ -497,7 +497,8 @@ static void test_crypt_acquire_context(void)
         CHECK(CryptGenRandom(p, sizeof rnd, rnd) && memcmp(rnd, zero, sizeof rnd) != 0,
               "CryptGenRandom on optional-default prov failed");
         HCRYPTHASH h = 0;
-        CHECK(CryptCreateHash(p, CALG_SHA_256, 0, 0, &h) && h, "CryptCreateHash on optional-default prov failed");
+        /* SHA-1: the PROV_RSA_FULL providers have no SHA-256 (Wine rsaenh.c test_hmac_info; Titania since eb94eac9) */
+        CHECK(CryptCreateHash(p, CALG_SHA1, 0, 0, &h) && h, "CryptCreateHash on optional-default prov failed");
         if (h) CryptDestroyHash(h);
         CHECK(CryptReleaseContext(p, 0), "CryptReleaseContext failed");
     }

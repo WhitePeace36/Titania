@@ -991,7 +991,9 @@ static void test_msi(void)
     /* Feature & Component state */
     int fstate = -99;
     CHECK(pQfEx(prod, NULL, 4, "Core", &fstate) == ERROR_SUCCESS && fstate == 3 /* INSTALLSTATE_LOCAL */, "MsiQueryFeatureStateExA");
-    CHECK(pUseA(prod, "Core", 0, 0) == 3, "MsiUseFeatureExA");
+    /* MsiUseFeatureEx reports MsiQueryFeatureState: the 1-char UserData value "1" (< 20 chars) is
+       INSTALLSTATE_BADCONFIG (Wine msi.c test_MsiQueryFeatureState, 19-char row; 41648048) */
+    CHECK(pUseA(prod, "Core", 0, 0) == -6, "MsiUseFeatureExA");
     int cstate = -99;
     CHECK(pQcEx(prod, NULL, 4, comp, &cstate) == 1607 /* ERROR_UNKNOWN_COMPONENT */, "MsiQueryComponentStateA unknown comp");
     FreeLibrary(hm);

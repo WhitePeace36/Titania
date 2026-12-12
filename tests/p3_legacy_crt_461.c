@@ -865,8 +865,9 @@ int main(int argc, char **argv)
     /* M1: msvcrt must NEVER leak crtdll/msvcrtd/msvcr70/msvcr71 private exports */
     CHECK(GetProcAddress(hMsvc, "_HUGE_dll") == NULL, "M1: msvcrt!_HUGE_dll == NULL");
     CHECK(GetProcAddress(hMsvc, "__GetMainArgs") == NULL, "M1: msvcrt!__GetMainArgs == NULL");
-    CHECK(GetProcAddress(hMsvc, "_CrtDbgReport") == NULL, "M1: msvcrt!_CrtDbgReport == NULL");
-    CHECK(GetProcAddress(hMsvc, "_malloc_dbg") == NULL, "M1: msvcrt!_malloc_dbg == NULL");
+    /* Windows' msvcrt.dll has the debug CRT's names (Wine msvcrt.spec lists them; 251e6bd2): only its siblings lack them */
+    CHECK(GetProcAddress(hMsvc, "_CrtDbgReport") != NULL, "msvcrt!_CrtDbgReport");
+    CHECK(GetProcAddress(hMsvc, "_malloc_dbg") != NULL, "msvcrt!_malloc_dbg");
     CHECK(GetProcAddress(hMsvc, "_set_security_error_handler") == NULL, "M1: msvcrt!_set_security_error_handler == NULL");
     CHECK(GetProcAddress(hMsvc, "?swprintf@@YAHPAGIPBGZZ") == NULL, "M1: msvcrt!?swprintf == NULL");
 

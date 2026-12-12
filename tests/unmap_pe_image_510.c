@@ -367,7 +367,9 @@ static void test_negative_and_safety(void)
                     DWORD oldp = 0;
                     CHECK(!VirtualProtect(iv, 0x1000, PAGE_READWRITE, &oldp), "t3d VirtualProtect blocked on SEC_IMAGE|SEC_NO_CHANGE");
                     SetLastError(0xdeadbeef);
-                    CHECK(VirtualAlloc(iv, 0x1000, MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == ERROR_INVALID_PARAMETER,
+                    /* an image view refuses every commit with ERROR_ACCESS_DENIED (Wine kernel32 virtual.c
+                       test_mapping(SEC_IMAGE) "VirtualAlloc should fail" row; 2a7a18c6) */
+                    CHECK(VirtualAlloc(iv, 0x1000, MEM_COMMIT, PAGE_READWRITE) == NULL && GetLastError() == ERROR_ACCESS_DENIED,
                           "t3d VirtualAlloc(MEM_COMMIT) blocked on SEC_IMAGE|SEC_NO_CHANGE gle=%lu", GetLastError());
                     CHECK(UnmapViewOfFile(iv + 0x1000), "t3d UnmapViewOfFile(SEC_IMAGE interior) gle=%lu", GetLastError());
                     MEMORY_BASIC_INFORMATION mbi;

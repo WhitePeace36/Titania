@@ -2089,6 +2089,14 @@ static void test_find_chain(void)
 
 /* ================================================================== private keys: CryptoAPI containers, NCrypt, certificates, PFX */
 static void rev(BYTE *d, DWORD n) { for (DWORD i = 0; i < n / 2; i++) { BYTE t = d[i]; d[i] = d[n - 1 - i]; d[n - 1 - i] = t; } }
+/* the PROV_RSA_FULL providers have no SHA-256 (Microsoft's CSP algorithm tables; Wine rsaenh.c test_hmac_info; Titania
+ * since eb94eac9): the RSA AES provider opens the same key container, as .NET does for such keys */
+static HCRYPTPROV aes_twin(HCRYPTPROV p)
+{
+    char c[256]; DWORD cl = sizeof c; HCRYPTPROV a = 0;
+    if (!CryptGetProvParam(p, PP_CONTAINER, (BYTE *)c, &cl, 0) || !CryptAcquireContextA(&a, c, NULL, PROV_RSA_AES, 0)) return 0;
+    return a;
+}
 static void test_capi_rsa(void)
 {
     HCRYPTPROV p = 0, v = 0;
@@ -2101,7 +2109,9 @@ static void test_capi_rsa(void)
     CHECKERR(CryptAcquireContextW(&p2, cont, NULL, PROV_RSA_FULL, 0x1000000), NTE_BAD_FLAGS);
     CHECKERR(CryptAcquireContextW(&p2, cont, NULL, 0, 0), NTE_BAD_PROV_TYPE);
     CHECKERR(CryptAcquireContextW(&p2, cont, L"No Such Provider", PROV_RSA_FULL, 0), NTE_KEYSET_NOT_DEF);
-    CHECKERR(CryptAcquireContextW(&p2, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT | CRYPT_NEWKEYSET), NTE_BAD_FLAGS);
+    /* VERIFYCONTEXT wins over NEWKEYSET (golden advapi.CryptAcquireContextW.verify_and_new: TRUE) */
+    CHECK(CryptAcquireContextW(&p2, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT | CRYPT_NEWKEYSET) && p2);
+    if (p2) CryptReleaseContext(p2, 0);
     CHECKERR(CryptAcquireContextW(NULL, cont, NULL, PROV_RSA_FULL, 0), ERROR_INVALID_PARAMETER);
     char name[64]; DWORD nl = sizeof name;
     CHECK(CryptGetProvParam(p, PP_CONTAINER, (BYTE *)name, &nl, 0) && !strcmp(name, "titania-capi-test"));
@@ -2138,7 +2148,8 @@ static void test_capi_rsa(void)
     CHECKERR(CryptExportKey(k, 0, 99, 0, pub2, &publ2), NTE_BAD_TYPE);
     /* sign with the container key, verify with the exported public key in another provider */
     HCRYPTHASH h = 0; BYTE sig[512]; DWORD sl = sizeof sig;
-    CHECK(CryptCreateHash(p, CALG_SHA_256, 0, 0, &h) && CryptHashData(h, (const BYTE *)"abc", 3, 0));
+    CHECKERR(CryptCreateHash(p, CALG_SHA_256, 0, 0, &h), NTE_BAD_ALGID);   /* see aes_twin */
+    CHECK(CryptCreateHash(p, CALG_SHA1, 0, 0, &h) && CryptHashData(h, (const BYTE *)"abc", 3, 0));
     CHECKERR(CryptSignHashW(h, AT_KEYEXCHANGE, NULL, 0, sig, &sl), NTE_NO_KEY);   /* no exchange key */
     CHECKERR(CryptSignHashW(h, AT_SIGNATURE, NULL, 0x100, sig, &sl), NTE_BAD_FLAGS);
     sl = 0; CHECK(CryptSignHashW(h, AT_SIGNATURE, NULL, 0, NULL, &sl) && sl == 128);
@@ -2189,9 +2200,10 @@ static void test_capi_rsa(void)
     BYTE *kb = NULL; DWORD kbl = 0;
     CHECK(CryptDecodeObjectEx(X509_ASN_ENCODING, PKCS_RSA_PRIVATE_KEY, fx_leaf_rsa, sizeof fx_leaf_rsa, CRYPT_DECODE_ALLOC_FLAG, NULL, &kb, &kbl));
     HCRYPTKEY ik = 0;
-    CHECK(kb && CryptImportKey(p, kb, kbl, 0, CRYPT_EXPORTABLE, &ik));
+    HCRYPTPROV pa = aes_twin(p);
+    CHECK(pa && kb && CryptImportKey(pa, kb, kbl, 0, CRYPT_EXPORTABLE, &ik));
     LocalFree(kb);
-    CHECK(CryptCreateHash(p, CALG_SHA_256, 0, 0, &h) && CryptHashData(h, (const BYTE *)"abc", 3, 0));
+    CHECK(CryptCreateHash(pa, CALG_SHA_256, 0, 0, &h) && CryptHashData(h, (const BYTE *)"abc", 3, 0));
     sl = sizeof sig;
     CHECK(CryptSignHashW(h, AT_KEYEXCHANGE, NULL, 0, sig, &sl) && sl == sizeof fx_leaf_sig);
     rev(sig, sl);
@@ -2206,6 +2218,7 @@ static void test_capi_rsa(void)
     CHECK(CryptGetKeyParam(ck, KP_ALGID, (BYTE *)&alg, &al, 0) && alg == CALG_RSA_KEYX);
     CHECKERR(CryptImportPublicKeyInfo(v, 0, &leaf->pCertInfo->SubjectPublicKeyInfo, &ck), ERROR_FILE_NOT_FOUND);
     CryptDestroyKey(ck); CryptDestroyHash(h); CryptDestroyKey(ik);
+    if (pa) CryptReleaseContext(pa, 0);
     CertFreeCertificateContext(leaf);
     /* CryptSetProvParam */
     CHECK(CryptSetProvParam(0, PP_CLIENT_HWND, (const BYTE *)&p, 0));   /* no handle needed */
@@ -2455,10 +2468,12 @@ static void test_pfx(void)
     CHECK(leaf && CryptAcquireCertificatePrivateKey(leaf, CRYPT_ACQUIRE_COMPARE_KEY_FLAG, NULL, &h, &spec, &fr) && spec == AT_KEYEXCHANGE);
     /* the imported key signs exactly what OpenSSL signed */
     HCRYPTHASH hh = 0; BYTE sig[512]; DWORD sl = sizeof sig;
-    CHECK(h && CryptCreateHash(h, CALG_SHA_256, 0, 0, &hh) && CryptHashData(hh, (const BYTE *)"abc", 3, 0) && CryptSignHashW(hh, AT_KEYEXCHANGE, NULL, 0, sig, &sl));
+    HCRYPTPROV ha = h ? aes_twin(h) : 0;
+    CHECK(ha && CryptCreateHash(ha, CALG_SHA_256, 0, 0, &hh) && CryptHashData(hh, (const BYTE *)"abc", 3, 0) && CryptSignHashW(hh, AT_KEYEXCHANGE, NULL, 0, sig, &sl));
     rev(sig, sl);
     CHECK(sl == sizeof fx_leaf_sig && !memcmp(sig, fx_leaf_sig, sl));
     if (hh) CryptDestroyHash(hh);
+    if (ha) CryptReleaseContext(ha, 0);
     if (fr) CryptReleaseContext(h, 0);
     /* export again with a new password, import that */
     CRYPT_DATA_BLOB out = { 0, NULL };
@@ -3661,8 +3676,10 @@ static DWORD sign_sha256(HCRYPTPROV_OR_NCRYPT_KEY_HANDLE kh, DWORD spec, const B
         return NCryptSignHash(kh, &pad, hash, 32, sig, max, &sl, BCRYPT_PAD_PKCS1) == 0 ? sl : 0;
     }
     HCRYPTHASH hh = 0; BOOL ok;
-    ok = CryptCreateHash(kh, CALG_SHA_256, 0, 0, &hh) && CryptSetHashParam(hh, HP_HASHVAL, hash, 0) && CryptSignHashW(hh, spec, NULL, 0, sig, &sl);
+    HCRYPTPROV a = aes_twin(kh);
+    ok = a && CryptCreateHash(a, CALG_SHA_256, 0, 0, &hh) && CryptSetHashParam(hh, HP_HASHVAL, hash, 0) && CryptSignHashW(hh, spec, NULL, 0, sig, &sl);
     if (hh) CryptDestroyHash(hh);
+    if (a) CryptReleaseContext(a, 0);
     if (!ok) return 0;
     for (DWORD i = 0; i < sl / 2; i++) { BYTE t = sig[i]; sig[i] = sig[sl - 1 - i]; sig[sl - 1 - i] = t; }   /* CSP signatures are little-endian */
     return sl;

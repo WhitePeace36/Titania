@@ -38,6 +38,14 @@ bool tt_loader::is_per_dll_export(const char *n)
     for (const char *x : names) if (!strcmp(n, x)) return true;
     return false;
 }
+/* _Crt*, *_dbg and the _crt* data: Windows' msvcrt.dll exports the debug CRT's names (Wine msvcrt.spec), crtdll,
+ * msvcr70/71, msvcrt20/40 and the UCRT do not, so they do not inherit them from msvcrt's tables (msvcrtd does) */
+bool tt_loader::msvcrt_debug_name(const char *n)
+{
+    size_t l = n ? strlen(n) : 0;
+    return l && (!strncmp(n, "_Crt", 4) || !strcmp(n, "_crtAssertBusy") || !strcmp(n, "_crtBreakAlloc") ||
+                 !strcmp(n, "_crtDbgFlag") || (l > 4 && !strcmp(n + l - 4, "_dbg")));
+}
 /* the builtin export at exactly this address (dbghelp symbols for builtin functions); prefer canonical core
  * DLLs over secondary alias tables (e.g. kernel32!CreateFileW over crypt32!CreateFileU regardless of init order) */
 const char *tt_builtin_symbol(const void *addr, const char **dll)
@@ -1041,14 +1049,16 @@ static void *builtin_lookup_scan(const char *dll, const char *func)
     }
     bool per_dll = is_per_dll_export(func);
     bool ntdll_block_k32 = !strcmp(lname, "ntdll") &&
-        !((!strncmp(func, "Nt", 2) && func[2] >= 'A' && func[2] <= 'Z') ||
+        (!strcmp(func, "NtVdm64CreateProcessInternalW") || !strcmp(func, "ZwVdm64CreateProcessInternalW") ||   /* kernel32's */
+         !((!strncmp(func, "Nt", 2) && func[2] >= 'A' && func[2] <= 'Z') ||
           (!strncmp(func, "Rtl", 3) && func[3] >= 'A' && func[3] <= 'Z') ||
           (!strncmp(func, "Zw", 2) && func[2] >= 'A' && func[2] <= 'Z') ||
           !strcmp(func, "VerSetConditionMask") ||
           !strcmp(func, "__C_specific_handler") ||
           !strcmp(func, "_local_unwind") ||
-          !strncmp(func, "MD4", 3) || !strncmp(func, "MD5", 3) || !strncmp(func, "A_SHA", 5));
-    if (group && !ord && !per_dll && !ntdll_block_k32 && strcmp(group, lname))
+          !strncmp(func, "MD4", 3) || !strncmp(func, "MD5", 3) || !strncmp(func, "A_SHA", 5)));
+    bool crt_debug_only = group && !strcmp(group, "msvcrt") && strcmp(lname, "msvcrtd") && tt_loader::msvcrt_debug_name(func);
+    if (group && !ord && !per_dll && !ntdll_block_k32 && !crt_debug_only && strcmp(group, lname))
         for (tt_export_table *t = export_tables; t; t = t->next) {
             if (strcmp(t->dll, group)) continue;
             for (size_t i = 0; i < t->count; i++)

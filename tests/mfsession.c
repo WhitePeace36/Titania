@@ -789,7 +789,10 @@ static void test_sinks_basic(void)
     }
     MFCreatePresentationClock(&clock);
     CHECK(IMFMediaSink_SetPresentationClock(sink, clock) == S_OK && g.clocks == 1 && g.clock == clock);
-    CHECK(IMFActivate_ShutdownObject(act) == S_OK && g.shutdowns == 1);
+    /* the activate's shutdown leaves the sink running; the sink needs its own (Wine mf.c test_sample_grabber) */
+    CHECK(IMFActivate_ShutdownObject(act) == S_OK);
+    CHECK(IMFMediaSink_GetStreamSinkCount(sink, &n) == S_OK);
+    CHECK(IMFMediaSink_Shutdown(sink) == S_OK && g.shutdowns == 1);
     CHECK(IMFMediaSink_GetStreamSinkCount(sink, &n) == MF_E_SHUTDOWN);
     CHECK(IMFMediaSink_Shutdown(sink) == MF_E_SHUTDOWN);
     CHECK(IMFStreamSink_Flush(ss) == MF_E_STREAMSINK_REMOVED);
@@ -2784,7 +2787,8 @@ static void check_archive_sink_lifecycle(IMFMediaSink *sink, DWORD expected_stre
     if (!ss) return;
 
     CHECK(IMFStreamSink_GetIdentifier(ss, NULL) == E_POINTER);
-    CHECK(IMFStreamSink_GetIdentifier(ss, &id) == S_OK && id == 0);
+    /* the MPEG-4 family numbers video 1, audio 2 (Wine mf.c test_mpeg4_media_sink; 5c23a24b); audio-only sinks 0 */
+    CHECK(IMFStreamSink_GetIdentifier(ss, &id) == S_OK && id == (IsEqualGUID(first_major, &MFMediaType_Video) ? 1u : 0u));
     CHECK(IMFMediaSink_GetStreamSinkById(sink, id, &ss2) == S_OK && ss2 == ss);
     if (ss2) IMFStreamSink_Release(ss2);
     CHECK(IMFStreamSink_GetMediaSink(ss, &back) == S_OK && back == sink);
@@ -3008,6 +3012,7 @@ typedef struct {
     HRESULT reent_caps_hr;
     HRESULT reent_flags_hr;
     HANDLE done;
+    IMFMediaEventGenerator *gen;
 } ReentSeqCb;
 
 static HRESULT WINAPI rsc_qi(IMFAsyncCallback *t, REFIID iid, void **out)
@@ -3029,8 +3034,11 @@ static HRESULT WINAPI rsc_params(IMFAsyncCallback *t, DWORD *f, DWORD *q)
 }
 static HRESULT WINAPI rsc_invoke(IMFAsyncCallback *t, IMFAsyncResult *r)
 {
-    (void)r;
     ReentSeqCb *c = (ReentSeqCb *)t;
+    /* the request stays subscribed until EndGetEvent: later GetEvent calls fail with MF_E_MULTIPLE_SUBSCRIBERS
+       (Wine mfplat.c testcallback_Invoke, win8+) */
+    IMFMediaEvent *e = NULL;
+    if (c->gen && SUCCEEDED(IMFMediaEventGenerator_EndGetEvent(c->gen, r, &e)) && e) IMFMediaEvent_Release(e);
     if (c->done) SetEvent(c->done);
     return S_OK;
 }
@@ -3073,7 +3081,9 @@ static void test_archive_sinks_basic(void)
     CHECK(pMPEG4(bs, h264, aac, NULL) == E_POINTER);
     CHECK(pMPEG4(NULL, h264, aac, &sink) == E_INVALIDARG && !sink);
     sink = (IMFMediaSink *)1;
-    CHECK(pMPEG4(bs, NULL, NULL, &sink) == E_INVALIDARG && !sink);
+    /* no streams is a sink without streams (Wine mf.c test_mpeg4_media_sink; E_INVALIDARG was broken()) */
+    CHECK(pMPEG4(bs, NULL, NULL, &sink) == S_OK && sink);
+    if (sink && sink != (IMFMediaSink *)1) { DWORD n0 = 9; CHECK(IMFMediaSink_GetStreamSinkCount(sink, &n0) == S_OK && n0 == 0); IMFMediaSink_Release(sink); }
     sink = (IMFMediaSink *)1;
     CHECK(pMPEG4(bs, rgb, NULL, &sink) == MF_E_INVALIDMEDIATYPE && !sink);
     CHECK(pFMPEG4(bs, h264, NULL, NULL) == E_POINTER);
@@ -3280,7 +3290,7 @@ static void test_sequencer_source(void)
 
     /* H1: synchronous reentrancy from IMFAsyncCallback::GetParameters during UpdateTopology must not deadlock */
     {
-        ReentSeqCb rsc = { { &rsc_vtbl }, 1, ms, seq, id2, 0, E_FAIL, E_FAIL, CreateEventW(NULL, FALSE, FALSE, NULL) };
+        ReentSeqCb rsc = { { &rsc_vtbl }, 1, ms, seq, id2, 0, E_FAIL, E_FAIL, CreateEventW(NULL, FALSE, FALSE, NULL), gen };
         CHECK(IMFMediaEventGenerator_BeginGetEvent(gen, &rsc.iface, NULL) == S_OK);
         CHECK(seq->lpVtbl->UpdateTopology(seq, 99999, t3) == MF_E_SEQUENCER_UNKNOWN_SEGMENT_ID);
         CHECK(seq->lpVtbl->UpdateTopology(seq, id2, NULL) == E_POINTER);

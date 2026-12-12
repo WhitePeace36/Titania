@@ -621,10 +621,11 @@ static void test_ntdll_subsystems(void)
     HANDLE hdir2 = NULL;
     CHECK(pCDir(&hdir2, 0xF000F, &oa) == 0 && hdir2 != NULL, "M4 non-permanent dir recreated after close");
     CloseHandle(hdir2);
-    /* M4: Invalid RootDirectory rejected even with NULL ObjectName */
+    /* M4: a RootDirectory with a NULL ObjectName is STATUS_OBJECT_NAME_INVALID before the root is looked at (Wine ntdll
+     * om.c: attr2 with RootDirectory 0xdeadbeef and no name, and NtOpenDirectoryObject with a root and no name) */
     OBJECT_ATTRIBUTES bad_oa;
     InitializeObjectAttributes(&bad_oa, NULL, 0, (HANDLE)(LONG_PTR)-1, NULL);
-    CHECK(pCDir(&hdir2, 0xF000F, &bad_oa) == (NTSTATUS)0xC0000024, "M4 bad RootDirectory with NULL name");
+    CHECK(pCDir(&hdir2, 0xF000F, &bad_oa) == (NTSTATUS)0xC0000033, "M4 bad RootDirectory with NULL name");
 
     /* IOCP + Reserve + Open + Query + SetEx */
     typedef NTSTATUS (WINAPI *ciocp_t)(HANDLE *, DWORD, OBJECT_ATTRIBUTES *, ULONG);

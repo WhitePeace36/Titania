@@ -779,6 +779,14 @@ WINAPI BOOL tt_user32::tt_DestroyWindow(HWND h)
     return destroy_window(w, DESTROY_CALL);
 }
 
+/* whether the keyboard focus is on top or one of its children */
+static bool focus_within(HWND top)
+{
+    tt_window *x = tt_window_get(__atomic_load_n(&focus_hwnd, __ATOMIC_ACQUIRE));
+    for (int d = 0; d < 1024 && x; d++, x = tt_is_child(x) ? tt_window_get(x->parent) : nullptr)
+        if (x->hwnd == top) return true;
+    return false;
+}
 BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_out)
 {
     tt_window *w = tt_window_get(h);
@@ -888,14 +896,19 @@ BOOL tt_user32::show_window(HWND h, int cmd, bool from_swp, bool *size_needed_ou
     if (show && !was && !(tt_is_child(w)) && activate && !(hooked(WH_CBT_) && active_hwnd != h && (cbt_refuses_activation(h, false) || w->destroyed))) {
         HWND prev = active_hwnd;
         bool focus = !(hooked(WH_CBT_) && focus_hwnd != h && call_hooks(WH_CBT_, HCBT_SETFOCUS_, (WPARAM)h, (LPARAM)focus_hwnd));
-        if (focus && focus_hwnd && !tt_window_get(focus_hwnd)) tt_xembed_take_focus(focus_hwnd);   /* an embedded child of another process had it */
         set_active(w);
-        if (focus) { __atomic_store_n(&focus_hwnd, h, __ATOMIC_RELEASE); tt_imm_window_active(w); }
         if (!w->wl) tt_wnf_foreground(true);   /* no compositor to decide (with one, its keyboard focus does: tt_user_on_focus) */
         call_wndproc(w, WM_ACTIVATEAPP, TRUE, 0);
         call_wndproc(w, WM_NCACTIVATE, TRUE, 0);
         call_wndproc(w, WM_ACTIVATE, w->minimized ? 0x10001 : 1, (LPARAM)prev);   /* HIWORD: fMinimized */
-        if (focus) call_wndproc(w, WM_SETFOCUS, (WPARAM)prev, 0);
+        /* the focus moves to it after WM_ACTIVATE, unless already inside it: a dialog's WM_ACTIVATE puts it back on the
+         * control its WM_INITDIALOG chose (bug: set before, and WM_SETFOCUS then moved it to the first tab stop) */
+        if (focus && w == tt_window_get(h) && __atomic_load_n(&active_hwnd, __ATOMIC_ACQUIRE) == h && !focus_within(h)) {
+            if (focus_hwnd && !tt_window_get(focus_hwnd)) tt_xembed_take_focus(focus_hwnd);   /* an embedded child of another process had it */
+            __atomic_store_n(&focus_hwnd, h, __ATOMIC_RELEASE);
+            tt_imm_window_active(w);
+            call_wndproc(w, WM_SETFOCUS, (WPARAM)prev, 0);
+        }
     }
     if (show != was) {
         if (struct tt_wl_window *aww = gl_ancestor_wl(w)) tt_wl_sync_gl_children(aww);

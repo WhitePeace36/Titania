@@ -18733,7 +18733,16 @@ class LiveSAXLocatorObj final : public ISAXLocator_ {
         LiveSAXLocatorObj *p_;
     public:
         explicit AttrsTearOff(LiveSAXLocatorObj *p) : p_(p) {}
-        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override { return p_->QueryInterface(iid, out); }
+        HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
+        {
+            /* the locator hands out the reader's IDispatch(Ex); the attributes have none on Windows (Wine msxml3
+             * saxreader.c, startElement's check_interface) */
+            HRESULT hr = S_OK;
+            const GUID *riid = tt_refiid_ptr(iid);
+            if (!probe_qi_args(riid, out, &hr)) return hr;
+            if (*riid == IID_IDispatch_ || *riid == IID_IDispatchEx_) return E_NOINTERFACE;
+            return p_->QueryInterface(iid, out);
+        }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
         ULONG WINAPI Release() override { return p_->Release(); }
         HRESULT WINAPI getLength(int32_t *n) override { return p_->attrs_->ptr->sax_iface()->getLength(n); }

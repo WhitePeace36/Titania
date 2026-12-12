@@ -439,6 +439,7 @@ static bool not_ntdll_only(const char *n) { return !is_ntdll_only(n); }
 static bool not_advapi32_lacks(const char *n) { return !advapi32_lacks(n); }
 static bool ntdll_k32_name(const char *n)
 {
+    if (!strcmp(n, "NtVdm64CreateProcessInternalW")) return false;   /* kernel32's own export, not ntdll's */
     return (!strncmp(n, "Nt", 2) && n[2] >= 'A' && n[2] <= 'Z') ||
            (!strncmp(n, "Rtl", 3) && n[3] >= 'A' && n[3] <= 'Z') ||
            (!strncmp(n, "Zw", 2) && n[2] >= 'A' && n[2] <= 'Z') ||
@@ -744,7 +745,8 @@ static void visit_nonbase_sources(const char *lname, F &&fn)
     fn(lname, !strcmp(lname, "advapi32") ? not_advapi32_lacks : (bool (*)(const char *))nullptr);
     const char *grp = builtin_group(lname, false);
     if (grp && !strcmp(grp, "msvcrt") && strcmp(lname, "msvcrt") != 0) {
-        fn("msvcrt", nullptr);
+        if (!strcmp(lname, "msvcrtd")) fn("msvcrt", nullptr);
+        else fn("msvcrt", [](const char *n) { return !tt_loader::msvcrt_debug_name(n); });
         if (!strcmp(lname, "msvcrt40") || !strcmp(lname, "msvcrt20")) fn("msvcirt", nullptr);
     }
     else if (!strcmp(lname, "d3dcompiler_46") || !strcmp(lname, "d3dcompiler_47")) fn("d3dcompiler", nullptr);

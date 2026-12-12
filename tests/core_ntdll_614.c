@@ -451,10 +451,11 @@ static void test_kiuser_exception_dispatcher(void)
     CHECK(*hook == NULL, "Wow64PrepareForException hook=%p", *hook);
     /* Wave 647: Windows 10/11 x64 sequence without sub/add rsp,0x20 (CONTEXT P1Home..P6Home is shadow space)
      * followed by E8 rel32 call to in-image RtlDispatchException thunk */
+    /* mov rcx/rdx, rsp in the Windows ntdll encoding (48 8B CC / 48 8B D4; 6bb0e0ee) */
     static const BYTE want_mid[] = {
         0x48, 0x85, 0xC0, 0x74, 0x0F,
-        0x48, 0x89, 0xE1, 0x48, 0x81, 0xC1, 0xF0, 0x04, 0x00, 0x00,
-        0x48, 0x89, 0xE2, 0xFF, 0xD0,
+        0x48, 0x8B, 0xCC, 0x48, 0x81, 0xC1, 0xF0, 0x04, 0x00, 0x00,
+        0x48, 0x8B, 0xD4, 0xFF, 0xD0,
     };
     CHECK(!memcmp(code + 8, want_mid, sizeof want_mid) && code[0x29] == 0xE8,
           "KUED call sequence mismatch (%02x %02x ... call=%02x)", code[8], code[9], code[0x29]);

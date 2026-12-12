@@ -3531,17 +3531,20 @@ static void test_csp_dll(const char *dll_name, DWORD default_prov_type)
 
     HCRYPTHASH hHash = 0, hHashDup = 0, hManual = 0;
     const BYTE msg[] = "Titania CSP Topic 405 message";
-    CHECK(pCreateHash(hProv, CALG_SHA_256, 0, 0, &hHash) && hHash != 0, "%s CPCreateHash(SHA256)", dll_name);
+    /* SHA-1 in rsabase: the PROV_RSA_FULL providers have no SHA-256 (Wine rsaenh.c test_hmac_info; Titania since eb94eac9) */
+    const ALG_ID halg = default_prov_type == PROV_RSA_AES ? CALG_SHA_256 : CALG_SHA1;
+    const DWORD hlen = default_prov_type == PROV_RSA_AES ? 32 : 20;
+    CHECK(pCreateHash(hProv, halg, 0, 0, &hHash) && hHash != 0, "%s CPCreateHash", dll_name);
     CHECK(pHashData(hProv, hHash, msg, (DWORD)(sizeof msg - 1), 0), "%s CPHashData", dll_name);
     CHECK(pDupHash(hProv, hHash, NULL, 0, &hHashDup) && hHashDup != 0, "%s CPDuplicateHash", dll_name);
     BYTE digest[32] = { 0 }; DWORD dlen = sizeof digest;
-    CHECK(pGetHashParam(hProv, hHashDup, HP_HASHVAL, digest, &dlen, 0) && dlen == 32, "%s CPGetHashParam(HP_HASHVAL)", dll_name);
-    CHECK(pCreateHash(hProv, CALG_SHA_256, 0, 0, &hManual) && pSetHashParam(hProv, hManual, HP_HASHVAL, digest, 0),
+    CHECK(pGetHashParam(hProv, hHashDup, HP_HASHVAL, digest, &dlen, 0) && dlen == hlen, "%s CPGetHashParam(HP_HASHVAL)", dll_name);
+    CHECK(pCreateHash(hProv, halg, 0, 0, &hManual) && pSetHashParam(hProv, hManual, HP_HASHVAL, digest, 0),
           "%s CPSetHashParam(HP_HASHVAL)", dll_name);
 
     BYTE sig[256] = { 0 }; DWORD sig_len = sizeof sig;
     CHECK(pSignHash(hProv, hHash, AT_SIGNATURE, L"wide-desc", 0, sig, &sig_len) && sig_len == 128,
-          "%s CPSignHash(SHA256, 1024-bit)", dll_name);
+          "%s CPSignHash(1024-bit)", dll_name);
     CHECK(pVerifySig(hProv, hHash, sig, sig_len, hPubKey, L"wide-desc", 0),
           "%s CPVerifySignature valid", dll_name);
     CHECK(pVerifySig(hProv, hManual, sig, sig_len, hPubKey, NULL, 0),
@@ -3574,8 +3577,8 @@ static void test_csp_dll(const char *dll_name, DWORD default_prov_type)
 
     HCRYPTHASH hSkHash = 0;
     BYTE sk_dig[32] = { 0 }; DWORD sk_dlen = sizeof sk_dig;
-    CHECK(pCreateHash(hProv, CALG_SHA_256, 0, 0, &hSkHash) && pHashSessionKey(hProv, hSkHash, hAes, 0) &&
-          pGetHashParam(hProv, hSkHash, HP_HASHVAL, sk_dig, &sk_dlen, 0) && sk_dlen == 32,
+    CHECK(pCreateHash(hProv, halg, 0, 0, &hSkHash) && pHashSessionKey(hProv, hSkHash, hAes, 0) &&
+          pGetHashParam(hProv, hSkHash, HP_HASHVAL, sk_dig, &sk_dlen, 0) && sk_dlen == hlen,
           "%s CPHashSessionKey", dll_name);
 
     /* 5. Provider/handle mismatch rejection across all CP* calls */
@@ -3717,17 +3720,21 @@ static void test_csp_review_regressions(void)
         CHECK(pGenKey(hp, AT_SIGNATURE, 1024u << 16, &hk) && hk, "C1a: gen RSA sig key");
         CHECK(pCreateHash(hp, CALG_SHA_256, 0, 0, &hh) && hh, "C1a: create hash");
         CHECK(pHashData(hp, hh, (const BYTE *)"c1-test", 7, 0), "C1a: hash data");
+        BYTE sig[256]; DWORD sl = sizeof sig;
+        CHECK(CryptSignHashW(hh, AT_SIGNATURE, NULL, 0, sig, &sl) && sl == 128, "C1a: CryptSignHashW while context alive");
+        CHECK(CryptDestroyKey(hk), "C1a: CryptDestroyKey");
         CHECK(CryptContextAddRef(hp, NULL, 0), "C1a: CryptContextAddRef");
         CHECK(pRelease(hp, 0), "C1a: 1st CPReleaseContext (handles 2->1)");
         CHECK(pRelease(hp, 0), "C1a: 2nd CPReleaseContext (handles 1->0, erased from live set)");
         CHECK(!pRelease(hp, 0) && GetLastError() == (DWORD)NTE_BAD_UID,
-              "C1a: 3rd CPReleaseContext rejected while hash alive (no UAF)");
-        /* Hash still holds internal provider ref and can sign + cleanly destroy */
-        BYTE sig[256]; DWORD sl = sizeof sig;
-        CHECK(CryptSignHashW(hh, AT_SIGNATURE, NULL, 0, sig, &sl) && sl == 128,
-              "C1a: CryptSignHashW still works after provider handle released");
-        CHECK(CryptDestroyKey(hk), "C1a: CryptDestroyKey");
-        CHECK(CryptDestroyHash(hh), "C1a: CryptDestroyHash frees last provider ref cleanly");
+              "C1a: 3rd CPReleaseContext rejected (no UAF)");
+        /* the last release destroys the context's hashes; later use fails cleanly (Windows: Wine advapi32
+         * crypt.c test_incorrect_api_usage, ERROR_INVALID_PARAMETER; Titania since eb94eac9) */
+        sl = sizeof sig;
+        CHECK(!CryptSignHashW(hh, AT_SIGNATURE, NULL, 0, sig, &sl) && GetLastError() == ERROR_INVALID_PARAMETER,
+              "C1a: CryptSignHashW on a hash destroyed with its context");
+        CHECK(!CryptDestroyHash(hh) && GetLastError() == ERROR_INVALID_PARAMETER,
+              "C1a: CryptDestroyHash on a hash destroyed with its context");
     }
 
     /* C1b: Multi-threaded concurrent CPDestroyKey / CPDestroyHash / CPGet*Param stress */

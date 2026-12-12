@@ -41,7 +41,10 @@ static void sync_tests(HINTERNET s)
     /* GET with header queries */
     HINTERNET r = HttpOpenRequestA(c, "GET", "/hello", NULL, NULL, NULL, INTERNET_FLAG_RELOAD, 0);
     CHECK(r, "HttpOpenRequest");
-    CHECK(HttpQueryInfoA(r, HTTP_QUERY_STATUS_CODE, (char[16]){0}, &(DWORD){16}, NULL) == FALSE && GetLastError() == ERROR_INTERNET_INCORRECT_HANDLE_STATE, "query before send");
+    /* the status code before the request is sent: "0" (Windows: Wine's wininet http.c test_status_code(hor, 0) before
+     * HttpSendRequest; 6ef77e7e) */
+    char st0[16] = "x"; DWORD st0n = sizeof st0;
+    CHECK(HttpQueryInfoA(r, HTTP_QUERY_STATUS_CODE, st0, &st0n, NULL) && !strcmp(st0, "0") && st0n == 1, "query before send '%s' %lu", st0, st0n);
     CHECK(HttpSendRequestA(r, "X-Hello: 1\r\n", (DWORD)-1, NULL, 0), "HttpSendRequest");
     CHECK(status_of(r) == 200, "status %lu", status_of(r));
     char buf[512]; len = sizeof buf;

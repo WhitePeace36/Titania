@@ -806,7 +806,7 @@ static void test_ldr(void)
     /* modules: entry for an address, enumeration, module information, add-ref */
     LDR_ENTRY_ *e = NULL;
     CHECK(pLdrFindEntryForAddress((char *)self + 0x1000, &e) == 0 && e && e->DllBase == self);
-    CHECK(pLdrFindEntryForAddress((void *)0x10, &e) == (NTSTATUS)0x8000001A);                /* STATUS_NO_MORE_ENTRIES */
+    CHECK(pLdrFindEntryForAddress((void *)0x10, &e) == (NTSTATUS)0xC0000135);   /* DLL_NOT_FOUND: golden p7.ldr.find_entry.invalid_addr */
     CHECK(pLdrEnumerateLoadedModules(NULL, enum_cb, NULL) == 0 && enum_count >= 3 && enum_saw_self);
     enum_count = 0;
     CHECK(pLdrEnumerateLoadedModules(NULL, enum_cb, (void *)1) == 0 && enum_count == 2);      /* stop */

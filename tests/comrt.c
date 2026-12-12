@@ -1009,8 +1009,13 @@ static void test_winrt_runtime(void)
         CHECK(pWindowsGetStringRawBuffer((HSTRX)&ref, &n) == ref.ptr && n == 3);
         CHECK(pWindowsGetStringLen((HSTRX)&ref) == 3);
         void *f = (void *)1;
+        /* no apartment: CO_E_NOTINITIALIZED (Wine combase roapi.c test_ActivationFactories); in one the name is read */
+        CHECK_HR(pRoGetActivationFactory((HSTRX)&ref, &IID_IUnknown, &f), CO_E_NOTINITIALIZED);
+        CoInitializeEx(NULL, COINIT_MULTITHREADED);
+        f = (void *)1;
         CHECK_HR(pRoGetActivationFactory((HSTRX)&ref, &IID_IUnknown, &f), REGDB_E_CLASSNOTREG);   /* no such class, no abort */
         CHECK(f == NULL);
+        CoUninitialize();
         HSTRX dup = NULL;
         CHECK_HR(pWindowsDuplicateString((HSTRX)&ref, &dup), S_OK);   /* a reference becomes a copy */
         CHECK(dup && dup != (HSTRX)&ref && pWindowsGetStringRawBuffer(dup, &n) != ref.ptr && n == 3);

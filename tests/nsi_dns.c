@@ -922,7 +922,11 @@ static void test_dnsapi(void)
                 memcpy(pkt3, hdr, sizeof hdr);
                 /* remaining ntxt bytes are 0x00 (ntxt empty TXT strings) */
                 recs = NULL;
-                CHECK(fnExtractW(pkt3, (WORD)p3len, &recs) == DNS_INFO_NO_RECORDS && recs == NULL);
+                /* the record is dropped; a message that yields no record is still a success with an empty list, as on
+                 * Windows (Wine's dnsapi record.c, msg_question_srv: 0, no record; 4aac7474) */
+                DNS_STATUS e3 = fnExtractW(pkt3, (WORD)p3len, &recs);
+                if (e3 || recs) printf("pkt3: status %ld, recs %p\n", (long)e3, (void *)recs);
+                CHECK(e3 == 0 && recs == NULL);
                 if (recs) fnFree(recs, DnsFreeRecordList);
                 free(pkt3);
             }

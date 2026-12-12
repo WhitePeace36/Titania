@@ -24,7 +24,7 @@ typedef struct { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; SI
 /* Windows 10 2004-22H2 numbers (the same on every x64 build since Windows 8 for these) */
 enum { N_WAIT_SINGLE = 0x04, N_CLOSE = 0x0F, N_ALLOC = 0x18, N_QUERY_PROCESS = 0x19, N_FREE = 0x1E, N_QUERY_VM = 0x23,
        N_COMMIT_COMPLETE = 0x96 /* NtCommitComplete (implemented in Wave 8) */, N_YIELD = 0x46,
-       N_OUT_OF_RANGE = 0x1DA /* 474: first slot past 0x000..0x1D9 (all 474 ntdll syscalls implemented) */ };
+       N_OUT_OF_RANGE = 0x1E9 /* first slot past 0x000..0x1E8: 19045's 474 + the 15 Windows 11 calls (dbcdfe89) */ };
 
 static unsigned char *code;   /* RWX scratch for generated stubs */
 static void *emit(size_t at, const unsigned char *b, size_t n)
@@ -138,7 +138,7 @@ static void test_calls(const char *how, void *(*make)(size_t, DWORD))
     /* NtYieldExecution: no arguments */
     st = ((f0)make(6, N_YIELD))();
     CHECK(st == ST_SUCCESS || st == 0x40000024 /* STATUS_NO_YIELD_PERFORMED */);
-    /* a number past the table (0x1DA = first past 474/474, 0x0FFF, 0x1FFF): STATUS_INVALID_SYSTEM_SERVICE */
+    /* a number past the table (0x1E9 = first past it, 0x0FFF, 0x1FFF): STATUS_INVALID_SYSTEM_SERVICE */
     CHECKX(((f0)make(7, N_OUT_OF_RANGE))(), ST_INVALID_SYSTEM_SERVICE);
     CHECKX(((f0)make(7, 0x0FFF))(), ST_INVALID_SYSTEM_SERVICE);
     CHECKX(((f0)make(7, 0x1FFF))(), ST_INVALID_SYSTEM_SERVICE);
@@ -249,7 +249,7 @@ static void test_stubs(void)
         if (!strncmp(en, "Zw", 2)) zw[nz++] = b + funcs[ords[i]];
     }
     for (size_t i = 1; i < nz; i++) for (size_t j = i; j && zw[j - 1] > zw[j]; j--) { unsigned char *t = zw[j]; zw[j] = zw[j - 1]; zw[j - 1] = t; }
-    CHECKX(nz, 474);   /* Windows 10 19045: all 474/474 numbers 0x000..0x1D9 wired */
+    CHECKX(nz, 489);   /* 19045's 474 numbers 0x000..0x1D9 + the 15 Windows 11 calls ntdll exports (0x1DA..0x1E8) */
     int bad = 0;
     for (size_t i = 0; i < nz; i++) {
         DWORD num;
@@ -959,20 +959,21 @@ static void test_win32u(void)
         found1 = found2 = 0;
         for (ULONG i = 0; i < tgot; i++) { if (tbuf[i] == w1) found1 = 1; if (tbuf[i] == w2) found2 = 1; }
         CHECK(found1 && found2);
-        /* child enumeration: children=FALSE -> direct child only (ch); children=TRUE -> descendants (ch + gc) */
+        /* Windows (Wine win32u.c test_NtUserBuildHwndList; Titania since 4b057bf2): children=FALSE -> the window and
+         * its following siblings; children=TRUE -> the descendants in tree order; HWND_BOTTOM ends every list */
         HWND cbuf[8];
         ULONG cgot = 0;
-        CHECKX(bhl(NULL, w1, FALSE, TRUE, 0, 8, cbuf, &cgot), ST_SUCCESS);
-        CHECK(cgot == 1 && cbuf[0] == ch);
+        CHECKX(bhl(NULL, ch, FALSE, TRUE, 0, 8, cbuf, &cgot), ST_SUCCESS);
+        CHECK(cgot == 2 && cbuf[0] == ch && cbuf[1] == HWND_BOTTOM);
         cgot = 0;
         CHECKX(bhl(NULL, w1, TRUE, TRUE, 0, 8, cbuf, &cgot), ST_SUCCESS);
-        CHECK(cgot == 2 && ((cbuf[0] == ch && cbuf[1] == gc) || (cbuf[0] == gc && cbuf[1] == ch)));
+        CHECK(cgot == 3 && cbuf[0] == ch && cbuf[1] == gc && cbuf[2] == HWND_BOTTOM);
         /* error/misuse paths: NULL needed, non-zero max_count with NULL list, invalid parent handle */
         CHECKX(bhl(NULL, NULL, FALSE, TRUE, 0, 0, NULL, NULL), (NTSTATUS)0xC000000D);
         CHECKX(bhl(NULL, NULL, FALSE, TRUE, 0, 4, NULL, &cgot), (NTSTATUS)0xC000000D);
         cgot = 0xdeadbeef;
         CHECKX(bhl(NULL, (HWND)(ULONG_PTR)0xdeadbeef, TRUE, TRUE, 0, 8, cbuf, &cgot), ST_INVALID_HANDLE);
-        CHECK(cgot == 0);
+        CHECK(cgot == 0xdeadbeef);   /* a bad handle leaves the count, as for a bad desktop (same Wine test) */
 
         DestroyWindow(gc); DestroyWindow(ch); DestroyWindow(w2); DestroyWindow(w1);
         UnregisterClassW(L"TitaniaW32UTestCls", wc.hInstance);

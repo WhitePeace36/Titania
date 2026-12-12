@@ -284,14 +284,16 @@ INT_PTR WINAPI box_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 /* this dialog's procedure as a program reads it (DWLP_DLGPROC): a thunk in the owning DLL's image */
 TT_IMAGE_PROCS("user32", dlgproc_msgbox, (void *)box_proc)
 
-/* the dialog template: icon, text, buttons (positions come from layout()) */
+/* the dialog template (DLGTEMPLATEEX: a DWORD control ID, so the text keeps ID 0xFFFF that GetDlgItem(box, 0xffff)
+ * finds; a DLGTEMPLATE's WORD 0xFFFF is -1): icon, text, buttons (positions come from layout()) */
 void put_w(std::vector<WORD> &t, const char16_t *s) { do t.push_back(*s); while (*s++); }
 void put_item(std::vector<WORD> &t, DWORD style, WORD id, WORD cls, const char16_t *text)
 {
     while (t.size() & 1) t.push_back(0);   /* DWORD aligned */
     style |= 0x50000000;                   /* WS_CHILD | WS_VISIBLE */
-    t.push_back((WORD)style); t.push_back((WORD)(style >> 16)); t.push_back(0); t.push_back(0);
-    t.push_back(0); t.push_back(0); t.push_back(1); t.push_back(1); t.push_back(id);
+    t.push_back(0); t.push_back(0); t.push_back(0); t.push_back(0);   /* help ID, extended style */
+    t.push_back((WORD)style); t.push_back((WORD)(style >> 16));
+    t.push_back(0); t.push_back(0); t.push_back(1); t.push_back(1); t.push_back(id); t.push_back(0);
     t.push_back(0xFFFF); t.push_back(cls);
     put_w(t, text);
     t.push_back(0);
@@ -337,11 +339,12 @@ int show_box(const MSGBOXPARAMSW_ *p, DWORD timeout)
     if (!sysmodal) style |= 0x80;   /* DS_MODALFRAME: WS_EX_DLGMODALFRAME, which a system modal box lacks */
     DWORD ex = 0x10000 /* WS_EX_CONTROLPARENT */ | 0x100 /* WS_EX_WINDOWEDGE */;
     if ((type & MB_TOPMOST_) || sysmodal) ex |= 0x8 /* WS_EX_TOPMOST */;
-    t.push_back((WORD)style); t.push_back((WORD)(style >> 16)); t.push_back((WORD)ex); t.push_back((WORD)(ex >> 16));
+    t.push_back(1); t.push_back(0xFFFF); t.push_back(0); t.push_back(0);   /* DLGTEMPLATEEX version 1, help ID */
+    t.push_back((WORD)ex); t.push_back((WORD)(ex >> 16)); t.push_back((WORD)style); t.push_back((WORD)(style >> 16));
     t.push_back((WORD)((icon ? 1 : 0) + 1 + m.nb)); t.push_back(0); t.push_back(0); t.push_back(100); t.push_back(50);
     t.push_back(0); t.push_back(0);   /* no menu, the dialog class */
     put_w(t, m.caption.c_str());
-    t.push_back(8); put_w(t, u"MS Shell Dlg");
+    t.push_back(8); t.push_back(400 /* FW_NORMAL */); t.push_back(0x0100 /* not italic, DEFAULT_CHARSET */); put_w(t, u"MS Shell Dlg");
     if (icon) put_item(t, 0x3 /* SS_ICON */, ID_ICON, 0x82, u"");
     put_item(t, 0x80 /* SS_NOPREFIX */ | 0x2000 /* SS_EDITCONTROL */, ID_TEXT, 0x82, m.text.c_str());
     for (int i = 0; i < m.nb; i++) put_item(t, 0x10000 /* WS_TABSTOP */ | (i == 0 ? 0x20000u /* WS_GROUP */ : 0u), (WORD)m.b[i].id, 0x80, m.b[i].text);

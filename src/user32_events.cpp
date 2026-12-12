@@ -348,11 +348,15 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcA(HWND h, UINT m, WPARAM wp, LPARAM lp
 static LRESULT call_window_proc(WNDPROC p, HWND h, UINT m, WPARAM wp, LPARAM lp, bool unicode)
 {
     bool kind = unicode;
-    if (proc_is_handle((const void *)p) && !proc_from_handle((const void *)p, &p, &kind)) return 0;
+    const bool handle = proc_is_handle((const void *)p);
+    if (handle && !proc_from_handle((const void *)p, &p, &kind)) return 0;
     if (!p) return 0;
     tt_window *win = tt_window_get(h);   /* the procedure runs in the window's DPI context */
     auto call = [&](UINT m2, WPARAM a, LPARAM b) -> LRESULT { return win ? call_proc_in_ctx(win, p, h, m2, a, b) : p(h, m2, a, b); };
     if (xlate_msg(m)) {
+        /* Titania's procedure is one image address for both kinds: the window's own, called through it, takes the
+         * kind dispatch gives it, not the caller's (bug: CallWindowProcA on a RichEdit20W window got UTF-16 text) */
+        if (!handle && win && runtime_proc((const void *)p) && proc_in(p) == win->proc) kind = win->proc_unicode;
         bool to = takes_unicode(win, (const void *)p, kind, m);
         if (to != unicode) return translate(win, m, wp, lp, to, MAP_CALL, call);
     }

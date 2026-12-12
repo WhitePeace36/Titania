@@ -61,13 +61,13 @@ static DWORD WINAPI hide_thread_worker(LPVOID unused)
     memset(buf, 0xAA, sizeof buf);
     ret = 0xDEAD;
     CHECK(pNtQIT((HANDLE)(INT_PTR)-2, 17, buf, 4, &ret) == ST_INFO_LENGTH_MISMATCH, "QIT(17) len=4 -> MISMATCH");
-    CHECK(ret == 1, "QIT(17) len=4 retlen==1");
+    CHECK(ret == 0xDEAD, "QIT(17) len=4 leaves retlen");   /* golden p7.ntinfo.qit.c17.valid_wlen: rl=UNCHANGED */
     CHECK(buf[0] == 0xAA && buf[1] == 0xAA, "QIT(17) len=4 must not touch buf");
 
     ret = 0xDEAD;
-    CHECK(pNtQIT((HANDLE)(INT_PTR)-2, 17, buf, 0, &ret) == ST_INFO_LENGTH_MISMATCH && ret == 1, "QIT(17) len=0 -> MISMATCH");
+    CHECK(pNtQIT((HANDLE)(INT_PTR)-2, 17, buf, 0, &ret) == ST_INFO_LENGTH_MISMATCH && ret == 0xDEAD, "QIT(17) len=0 -> MISMATCH");
     ret = 0xDEAD;
-    CHECK(pNtQIT((HANDLE)(INT_PTR)-2, 17, buf, 2, &ret) == ST_INFO_LENGTH_MISMATCH && ret == 1, "QIT(17) len=2 -> MISMATCH");
+    CHECK(pNtQIT((HANDLE)(INT_PTR)-2, 17, buf, 2, &ret) == ST_INFO_LENGTH_MISMATCH && ret == 0xDEAD, "QIT(17) len=2 -> MISMATCH");
 
     /* Exact len=1 succeeds, initially 0 */
     buf[0] = 0x77;
@@ -78,7 +78,7 @@ static DWORD WINAPI hide_thread_worker(LPVOID unused)
     CHECK(pNtSIT((HANDLE)(INT_PTR)-2, 17, buf, 1) == ST_INFO_LENGTH_MISMATCH, "SIT(17) len=1 -> MISMATCH");
     CHECK(pNtSIT((HANDLE)(INT_PTR)-2, 17, NULL, 0) == ST_SUCCESS, "SIT(17) len=0 -> SUCCESS");
     ret = 0;
-    CHECK(pNtQIT((HANDLE)(INT_PTR)-2, 17, buf, 4, &ret) == ST_INFO_LENGTH_MISMATCH && ret == 1, "QIT(17) hidden len=4 -> MISMATCH");
+    CHECK(pNtQIT((HANDLE)(INT_PTR)-2, 17, buf, 4, &ret) == ST_INFO_LENGTH_MISMATCH && ret == 0, "QIT(17) hidden len=4 -> MISMATCH");
     buf[0] = 0;
     ret = 0;
     CHECK(pNtQIT((HANDLE)(INT_PTR)-2, 17, buf, 1, &ret) == ST_SUCCESS && ret == 1 && buf[0] == 1, "QIT(17) hidden len=1 -> 1");
@@ -116,10 +116,13 @@ static void test_exact_lengths(HMODULE nt)
     };
     for (size_t i = 0; i < sizeof(thr_cases) / sizeof(thr_cases[0]); i++) {
         ULONG sz = thr_cases[i].sz;
+        /* a wrong length leaves ReturnLength alone on x64; WOW64 writes the 32-bit basic size, 0 - 4 for the start
+         * address (golden p7.ntinfo.qit.c*.valid_wlen) */
+        ULONG miss = sizeof(void *) == 8 ? 0 : thr_cases[i].cls == 0 ? sz : thr_cases[i].cls == 9 ? 0xFFFFFFFCu : 0;
         ret = 0;
-        CHECK(pNtQIT((HANDLE)(INT_PTR)-2, thr_cases[i].cls, buf, sz - 1, &ret) == ST_INFO_LENGTH_MISMATCH && ret == sz, thr_cases[i].name);
+        CHECK(pNtQIT((HANDLE)(INT_PTR)-2, thr_cases[i].cls, buf, sz - 1, &ret) == ST_INFO_LENGTH_MISMATCH && ret == miss, thr_cases[i].name);
         ret = 0;
-        CHECK(pNtQIT((HANDLE)(INT_PTR)-2, thr_cases[i].cls, buf, sz + 4, &ret) == ST_INFO_LENGTH_MISMATCH && ret == sz, thr_cases[i].name);
+        CHECK(pNtQIT((HANDLE)(INT_PTR)-2, thr_cases[i].cls, buf, sz + 4, &ret) == ST_INFO_LENGTH_MISMATCH && ret == miss, thr_cases[i].name);
         ret = 0;
         CHECK(pNtQIT((HANDLE)(INT_PTR)-2, thr_cases[i].cls, buf, sz, &ret) == ST_SUCCESS && ret == sz, thr_cases[i].name);
     }
@@ -138,10 +141,11 @@ static void test_exact_lengths(HMODULE nt)
     };
     for (size_t i = 0; i < sizeof(proc_cases) / sizeof(proc_cases[0]); i++) {
         ULONG sz = proc_cases[i].sz;
+        /* a wrong length leaves ReturnLength alone (golden p7.ntinfo.qip.c26/c29.valid_wlen: rl=UNCHANGED) */
         ret = 0;
-        CHECK(pNtQIP((HANDLE)(INT_PTR)-1, proc_cases[i].cls, buf, sz - 1, &ret) == ST_INFO_LENGTH_MISMATCH && ret == sz, proc_cases[i].name);
+        CHECK(pNtQIP((HANDLE)(INT_PTR)-1, proc_cases[i].cls, buf, sz - 1, &ret) == ST_INFO_LENGTH_MISMATCH && ret == 0, proc_cases[i].name);
         ret = 0;
-        CHECK(pNtQIP((HANDLE)(INT_PTR)-1, proc_cases[i].cls, buf, sz + 4, &ret) == ST_INFO_LENGTH_MISMATCH && ret == sz, proc_cases[i].name);
+        CHECK(pNtQIP((HANDLE)(INT_PTR)-1, proc_cases[i].cls, buf, sz + 4, &ret) == ST_INFO_LENGTH_MISMATCH && ret == 0, proc_cases[i].name);
         ret = 0;
         CHECK(pNtQIP((HANDLE)(INT_PTR)-1, proc_cases[i].cls, buf, sz, &ret) == ST_SUCCESS && ret == sz, proc_cases[i].name);
     }
@@ -149,16 +153,19 @@ static void test_exact_lengths(HMODULE nt)
     /* ProcessBasicInformation (0) remains compatible with exact and extended sizes */
     ULONG pbi_sz = sizeof(void *) == 8 ? 48 : 24;
     CHECK(pNtQIP((HANDLE)(INT_PTR)-1, 0, buf, pbi_sz, &ret) == ST_SUCCESS && ret == pbi_sz, "ProcessBasicInformation exact");
-    CHECK(pNtQIP((HANDLE)(INT_PTR)-1, 0, buf, pbi_sz + 16, &ret) == ST_SUCCESS && ret == pbi_sz, "ProcessBasicInformation extended");
+    /* PROCESS_EXTENDED_BASIC_INFORMATION: 64 bytes on x64, 32 on x86; any other length is STATUS_INFO_LENGTH_MISMATCH
+     * (Windows: Wine ntdll info.c test_query_process_basic) */
+    CHECK(pNtQIP((HANDLE)(INT_PTR)-1, 0, buf, sizeof(void *) == 8 ? 64 : 32, &ret) == ST_SUCCESS && ret == pbi_sz, "ProcessBasicInformation extended");
 
     /* NtQueryObject(ObjectBasicInformation=0): exact 56 */
     HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
     CHECK(ev != NULL, "CreateEventW");
     if (ev) {
+        /* a wrong length: ReturnLength untouched (x64) or 0 (WOW64) (golden p7.ntinfo.qobj.c0.valid_wlen) */
         ret = 0;
-        CHECK(pNtQO(ev, 0, buf, 52, &ret) == ST_INFO_LENGTH_MISMATCH && ret == 56, "ObjectBasicInfo len=52");
+        CHECK(pNtQO(ev, 0, buf, 52, &ret) == ST_INFO_LENGTH_MISMATCH && ret == 0, "ObjectBasicInfo len=52");
         ret = 0;
-        CHECK(pNtQO(ev, 0, buf, 60, &ret) == ST_INFO_LENGTH_MISMATCH && ret == 56, "ObjectBasicInfo len=60");
+        CHECK(pNtQO(ev, 0, buf, 60, &ret) == ST_INFO_LENGTH_MISMATCH && ret == 0, "ObjectBasicInfo len=60");
         ret = 0;
         CHECK(pNtQO(ev, 0, buf, 56, &ret) == ST_SUCCESS && ret == 56, "ObjectBasicInfo len=56");
         CloseHandle(ev);

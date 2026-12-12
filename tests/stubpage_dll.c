@@ -24,9 +24,9 @@ __declspec(dllexport) DWORD call_stdcall_stub(void)
  * builtin exports are not implemented (pick another if one gets implemented: titania --resolve reads "dll!name" lines
  * and prints the unimplemented ones; one with arguments needs its size in src/stub_args.inc for i386). Outputs stay untouched; the last error is ERROR_CALL_NOT_IMPLEMENTED (void
  * functions leave it alone). */
-__declspec(dllimport) HRESULT WINAPI SHCreateSessionKey(REGSAM, HKEY *);
-__declspec(dllimport) NTSTATUS WINAPI NtWow64GetNativeSystemInformation(ULONG, void *, ULONG, ULONG *);
-__declspec(dllimport) UINT WINAPI MsiVerifyDiskSpace(void);
+__declspec(dllimport) HRESULT WINAPI SHCreateDefClassObject(REFIID, void **, void *, DWORD *, REFIID);
+__declspec(dllimport) NTSTATUS WINAPI NtWow64AllocateVirtualMemory64(HANDLE, ULONG64 *, ULONG64, ULONG64 *, ULONG, ULONG);
+__declspec(dllimport) DWORD WINAPI RasSrvCleanupService(void);
 __declspec(dllimport) void WINAPI DisposeLZ32Handle(DWORD);
 __declspec(dllimport) HANDLE WINAPI DosFileHandleToWin32Handle(DWORD);
 __declspec(dllimport) DWORD WINAPI GetProcessDword(DWORD, LONG);
@@ -45,12 +45,13 @@ static void expect(unsigned long long got, unsigned long long want, DWORD le, in
 #define EXPECT(call, want, le) do { SetLastError(0xdead); expect((unsigned long long)(call), want, le, __LINE__); } while (0)
 __declspec(dllexport) int stub_kinds(void)
 {
-    HKEY hk = (HKEY)(ULONG_PTR)0x5a5a;
+    static const GUID nil_iid;
+    void *hk = (void *)(ULONG_PTR)0x5a5a;
     for (int i = 0; i < 2; i++) {   /* twice: the second call (no log line) fails the same way */
-        EXPECT((ULONG)SHCreateSessionKey(KEY_READ, &hk), 0x80004001 /* E_NOTIMPL */, ERROR_CALL_NOT_IMPLEMENTED);
-        SCHECK(hk == (HKEY)(ULONG_PTR)0x5a5a);
-        EXPECT((ULONG)NtWow64GetNativeSystemInformation(0, NULL, 0, NULL), 0xC0000002 /* STATUS_NOT_IMPLEMENTED */, ERROR_CALL_NOT_IMPLEMENTED);
-        EXPECT(MsiVerifyDiskSpace(), ERROR_CALL_NOT_IMPLEMENTED, ERROR_CALL_NOT_IMPLEMENTED);
+        EXPECT((ULONG)SHCreateDefClassObject(&nil_iid, &hk, NULL, NULL, &nil_iid), 0x80004001 /* E_NOTIMPL */, ERROR_CALL_NOT_IMPLEMENTED);
+        SCHECK(hk == (void *)(ULONG_PTR)0x5a5a);
+        EXPECT((ULONG)NtWow64AllocateVirtualMemory64(NULL, NULL, 0, NULL, 0, 0), 0xC0000002 /* STATUS_NOT_IMPLEMENTED */, ERROR_CALL_NOT_IMPLEMENTED);
+        EXPECT(RasSrvCleanupService(), ERROR_CALL_NOT_IMPLEMENTED, ERROR_CALL_NOT_IMPLEMENTED);
         EXPECT((ULONG_PTR)DosFileHandleToWin32Handle(3), (ULONG_PTR)INVALID_HANDLE_VALUE, ERROR_CALL_NOT_IMPLEMENTED);
         EXPECT((ULONG_PTR)TtApisetDosHandle(3), (ULONG_PTR)INVALID_HANDLE_VALUE, ERROR_CALL_NOT_IMPLEMENTED);
         EXPECT(GetProcessDword(0, 0), 0, ERROR_CALL_NOT_IMPLEMENTED);
@@ -64,7 +65,7 @@ __declspec(dllexport) int stub_kinds(void)
     /* i386: the 32-bit return in eax is the whole value (INVALID_HANDLE_VALUE's 0xFFFFFFFF), the stubs pop their arguments
      * (a wrong ESP after any call above would have crashed or failed the guard) */
     volatile DWORD guard = 0x5a5a5a5a;
-    EXPECT((ULONG)NtWow64GetNativeSystemInformation(0, NULL, 0, NULL), 0xC0000002, ERROR_CALL_NOT_IMPLEMENTED);
+    EXPECT((ULONG)NtWow64AllocateVirtualMemory64(NULL, NULL, 0, NULL, 0, 0), 0xC0000002, ERROR_CALL_NOT_IMPLEMENTED);
     SCHECK(guard == 0x5a5a5a5a);
 #endif
     return stub_fails;

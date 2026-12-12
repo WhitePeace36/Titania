@@ -567,7 +567,7 @@ static void cpu(void)
     if (sizeof(void *) == 4) {
         CHECK(wow && si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_INTEL && si.dwProcessorType == PROCESSOR_INTEL_PENTIUM);
         CHECK((ULONG_PTR)si.lpMaximumApplicationAddress == 0x7FFEFFFF || (ULONG_PTR)si.lpMaximumApplicationAddress == 0xFFFEFFFF);
-        CHECK((ULONG_PTR)ni.lpMaximumApplicationAddress == (ULONG_PTR)si.lpMaximumApplicationAddress);   /* WOW64: truncated, as Windows */
+        CHECK((ULONG_PTR)ni.lpMaximumApplicationAddress == 0xFFFEFFFF);   /* the 64-bit limit cut to 32 bits: golden p10.wow64.sysinfo.max_addr_low32 */
         CHECK(GetEnvironmentVariableA("PROCESSOR_ARCHITECTURE", a, sizeof a) && !strcmp(a, "x86"));
         CHECK(GetEnvironmentVariableA("PROCESSOR_ARCHITEW6432", a, sizeof a) && !strcmp(a, "AMD64"));
     } else {

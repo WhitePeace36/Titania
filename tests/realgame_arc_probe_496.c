@@ -33,6 +33,8 @@ typedef struct {
 #define ST_DATATYPE_MISALIGN    ((NTSTATUS)0x80000002)
 #define ST_ACCESS_VIOLATION     ((NTSTATUS)0xC0000005)
 #define ST_INVALID_HANDLE       ((NTSTATUS)0xC0000008)
+#define ST_INVALID_INFO_CLASS   ((NTSTATUS)0xC0000003)
+#define ST_INFO_LENGTH_MISMATCH ((NTSTATUS)0xC0000004)
 #define ST_OBJECT_TYPE_MISMATCH ((NTSTATUS)0xC0000024)
 #define ST_INVALID_PARAM_1      ((NTSTATUS)0xC00000EF)
 
@@ -271,7 +273,9 @@ static void test_group_a3_to_a7(HMODULE nt)
     CHECK_EQ(pWVM(badh, okbuf, okbuf, 4, (SIZE_T *)badp), ST_ACCESS_VIOLATION);
     CHECK_EQ(pWVM(badh, okbuf, okbuf, 4, NULL), ST_INVALID_HANDLE);
     CHECK_EQ(pQSec(badh, 0, badp, 24, NULL), ST_ACCESS_VIOLATION);
-    CHECK_EQ(pQSec(badh, 0, badp, 0, NULL), ST_INVALID_HANDLE); /* len == 0 */
+    /* len == 0: the length check comes before the handle (Windows' NtQuerySection: class and length before
+     * ObReferenceObjectByHandle; Titania since 8dcde694) */
+    CHECK_EQ(pQSec(badh, 0, badp, 0, NULL), ST_INFO_LENGTH_MISMATCH);
     CHECK_EQ(pQSec(badh, 0, okbuf, 24, &vret), ST_INVALID_HANDLE);
     ULONG pf_flags = 0;
     CHECK_EQ(pSIVM(badh, 0, 1, badp, &pf_flags, sizeof pf_flags), ST_ACCESS_VIOLATION);
@@ -295,9 +299,9 @@ static void test_group_a3_to_a7(HMODULE nt)
     NtSetContextThread_t pSCT = GETNT(NtSetContextThread);
     CHECK(pQIT && pSIT && pSusp && pRes && pARes && pGCT && pSCT);
 
-    CHECK_EQ(pQIT(badh, 0, badp, 48, NULL), ST_ACCESS_VIOLATION);
-    CHECK_EQ(pQIT(badh, 0, badp, 0, NULL), ST_INVALID_HANDLE); /* len == 0 */
-    CHECK_EQ(pSIT(badh, 0, badp, 8), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pQIT(badh, 0, badp, sizeof(void *) == 8 ? 48 : 28, NULL), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pQIT(badh, 0, badp, 0, NULL), ST_INFO_LENGTH_MISMATCH);   /* golden p7.ntinfo.qit.c0.bogus_h_null0 */
+    CHECK_EQ(pSIT(badh, 0, badp, 8), ST_INVALID_INFO_CLASS);           /* golden p7.ntinfo.sit.c0.bogus_h_wlen */
     CHECK_EQ(pSIT(badh, 17, NULL, 0), ST_INVALID_HANDLE);
     CHECK_EQ(pSusp(badh, (ULONG *)badp), ST_ACCESS_VIOLATION);
     CHECK_EQ(pSusp(badh, NULL), ST_INVALID_HANDLE);
@@ -337,7 +341,7 @@ static void test_group_a3_to_a7(HMODULE nt)
     CHECK_EQ(pEVK(badh, 0, 0, badp, 32, &rl), ST_ACCESS_VIOLATION);
     CHECK_EQ(pEK(badh, 0, 0, badp, 32, &rl), ST_ACCESS_VIOLATION);
     CHECK_EQ(pQK(badh, 0, badp, 32, &rl), ST_ACCESS_VIOLATION);
-    CHECK_EQ(pQK(badh, 0, badp, 0, NULL), ST_INVALID_HANDLE); /* len == 0 */
+    CHECK_EQ(pQK(badh, 0, badp, 0, NULL), ST_ACCESS_VIOLATION);   /* NtQueryKey probes ResultLength first (not optional) */
     CHECK_EQ(pSIK(badh, 1, badp, 4), ST_ACCESS_VIOLATION);
     CHECK_EQ(pRK(badh, (USTR_ *)badp), ST_ACCESS_VIOLATION);
     CHECK_EQ(pNCMK(badh, 0, NULL, NULL, NULL, NULL, (IOSB_ *)badp, 1, FALSE, NULL, 0, FALSE), ST_ACCESS_VIOLATION);
@@ -414,14 +418,16 @@ static void test_group_b_preserved(HMODULE nt)
     NtLockFile_t pLF = GETNT(NtLockFile);
     CHECK(pQIP && pSIP && pRF && pWF && pQIF && pSIF && pFBF && pCIF && pLF);
 
-    /* Group B MUST stay handle-before-probe (matching Windows 10/11) */
-    CHECK_EQ(pQIP(NULL, 30, NULL, sizeof(HANDLE), &rl), ST_INVALID_HANDLE);
-    CHECK_EQ(pQIP(badh, 0, badp, 48, (ULONG *)badp), ST_INVALID_HANDLE);
-    CHECK_EQ(pSIP(badh, 31, badp, 4), ST_INVALID_HANDLE);
+    /* the process and file information calls probe before the handle (golden
+     * ntdll.NtQueryInformationProcess.bad_buf_before_handle: 0xC0000005; p7.ntinfo.sip/qif/sif: the length, then the
+     * probe; Titania since 8dcde694); the I/O calls below stay handle-before-probe */
+    CHECK_EQ(pQIP(NULL, 30, NULL, sizeof(HANDLE), &rl), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pQIP(badh, 0, badp, 48, (ULONG *)badp), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pSIP(badh, 31, badp, 4), ST_ACCESS_VIOLATION);
     CHECK_EQ(pRF(badh, NULL, NULL, NULL, (IOSB_ *)badp, badp, 16, NULL, NULL), ST_INVALID_HANDLE);
     CHECK_EQ(pWF(badh, NULL, NULL, NULL, (IOSB_ *)badp, badp, 16, NULL, NULL), ST_INVALID_HANDLE);
-    CHECK_EQ(pQIF(badh, (IOSB_ *)badp, badp, 32, 5), ST_INVALID_HANDLE);
-    CHECK_EQ(pSIF(badh, (IOSB_ *)badp, badp, 8, 14), ST_INVALID_HANDLE);
+    CHECK_EQ(pQIF(badh, (IOSB_ *)badp, badp, 32, 5), ST_ACCESS_VIOLATION);
+    CHECK_EQ(pSIF(badh, (IOSB_ *)badp, badp, 8, 14), ST_ACCESS_VIOLATION);
     CHECK_EQ(pFBF(badh, (IOSB_ *)badp), ST_INVALID_HANDLE);
     CHECK_EQ(pCIF(badh, (IOSB_ *)badp), ST_INVALID_HANDLE);
     CHECK_EQ(pLF(badh, NULL, NULL, NULL, (IOSB_ *)badp, (const LARGE_INTEGER *)badp, (const LARGE_INTEGER *)badp, 0, FALSE, FALSE), ST_INVALID_HANDLE);

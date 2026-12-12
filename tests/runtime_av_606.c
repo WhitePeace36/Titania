@@ -577,8 +577,9 @@ static void test_oledb32(void)
     dst = (BSTR)(uintptr_t)0x1234;
     dlen = 33;
     hr = dc->lpVtbl->DataConvert(dc, 12, 8, 0, &dlen, &v, &dst, sizeof(dst), 0, &dstat, 0, 0, 0);
-    CHECK(hr == S_OK && dstat == 3 && dlen == 0 && dst == NULL,
-          "DataConvert(VARIANT VT_NULL -> BSTR) -> DBSTATUS_S_ISNULL + zeroed dst/len");
+    /* Windows leaves dst and the length alone (Wine oledb32 convert.c test_converttobstr: 0x1234 / 33 kept) */
+    CHECK(hr == S_OK && dstat == 3 && dlen == 33 && dst == (BSTR)(uintptr_t)0x1234,
+          "DataConvert(VARIANT VT_NULL -> BSTR) -> DBSTATUS_S_ISNULL, dst/len untouched");
 
     /* M2: VT_I1 -> BSTR, fixed-length cbDstMaxLength ignored, GetConversionSize -> BSTR */
     VariantInit(&v);

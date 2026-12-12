@@ -1104,7 +1104,7 @@ static void test_sync_objects(void)
     struct { LARGE_INTEGER left; BOOLEAN state; } ti;
     BOOLEAN bprev = 9;
     us(&name, L"\\Sessions\\1\\BaseNamedObjects\\tt_nt_timer");
-    CHECK(pNtCreateTimer(&h, TIMER_ALL_ACCESS, &oa, 2) == ST_INVALID_PARAMETER);
+    CHECK(pNtCreateTimer(&h, TIMER_ALL_ACCESS, &oa, 2) == (NTSTATUS)0xC00000F2);   /* _PARAMETER_4: golden ntdll.NtCreateTimer.bad_type */
     CHECK(pNtCreateTimer(&h, TIMER_ALL_ACCESS, &oa, 0 /* NotificationTimer */) == 0);
     CHECK(pNtQueryTimer(h, 0, &ti, sizeof ti, &ret) == 0 && ti.left.QuadPart == 0 && !ti.state && ret == 16);
     LARGE_INTEGER due; due.QuadPart = -50 * 10000;   /* 50 ms */
@@ -3731,7 +3731,7 @@ static DWORD WINAPI alert_resume_worker(void *arg)
     struct alert_resume_ctx *ac = (struct alert_resume_ctx *)arg;
     NTF(NTSTATUS, NtTestAlert, void);
     NTF(NTSTATUS, NtWaitForAlertByThreadId, void *, LARGE_INTEGER *);
-    /* 1. Initial NtAlertResumeThread woke us from CREATE_SUSPENDED and set user-mode alert state */
+    /* 1. Initial NtAlertResumeThread woke us from CREATE_SUSPENDED; the loader's NtTestAlert already took the alert */
     ac->st_test1 = pNtTestAlert ? pNtTestAlert() : -1;
     ac->st_test2 = pNtTestAlert ? pNtTestAlert() : -1;
     /* 2. Block in alertable wait; parent calls NtAlertResumeThread to wake us with STATUS_ALERTED */
@@ -3876,7 +3876,9 @@ static void test_thread_process_io_syscalls(void)
     CHECK(pNtAlertResumeThread(wt, &prev2) == 0 && prev2 == 0);
     SetEvent(ac.alerted_ev);
     CHECK(WaitForSingleObject(wt, 5000) == WAIT_OBJECT_0);
-    CHECK(ac.st_test1 == 0x101 /* STATUS_ALERTED */);
+    /* the never-started thread's alert is consumed by LdrInitializeThunk's NtTestAlert before the start routine
+     * (Windows' Early-Bird APC delivery; Titania since 11b14c17 thread_early_apcs) */
+    CHECK(ac.st_test1 == 0 /* STATUS_SUCCESS */);
     CHECK(ac.st_test2 == 0 /* STATUS_SUCCESS */);
     CHECK(ac.st_wait == 0x101 /* STATUS_ALERTED */);
     CHECK(ac.st_bytid == 0x102 /* STATUS_TIMEOUT: not woken by NtAlertResumeThread */);

@@ -120,6 +120,7 @@ extern tt_export_table *export_tables;
 extern tt_image_proc_table *image_proc_tables;   /* fixed once the constructors ran */
 bool hidden_export(const char *n);
 bool is_per_dll_export(const char *n);
+bool msvcrt_debug_name(const char *n);   /* msvcrt.dll's debug-CRT exports, which its CRT siblings lack */
 bool i386_only_export(const char *lname, const char *n);
 const char *import_dll_name(tt_module *m, const char *dll);
 bool in_system_dir(const char *unix_path);

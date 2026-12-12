@@ -514,9 +514,12 @@ static void test_qasf_and_qdvd(void)
             memset(&got_mt, 0x22, sizeof(got_mt));
             CHECK_HR(fs->lpVtbl->GetCurFile(fs, &cur, &got_mt), S_OK, "AsfReader GetCurFile");
             CHECK(cur != NULL && wcscmp(cur, L"nonexistent_618.wmv") == 0, "AsfReader kept original filename");
-            CHECK(IsEqualGUID(&got_mt.majortype, &T_GUID_NULL) && got_mt.cbFormat == 0 &&
-                  got_mt.pbFormat == NULL && IsEqualGUID(&got_mt.formattype, &T_GUID_NULL),
-                  "AsfReader GetCurFile clears all mt fields incl pbFormat/formattype (M7)");
+            /* Windows clears the type, sample size, pUnk and cbFormat but leaves formattype (Wine qasf asfreader.c
+             * test_filesourcefilter: expect_mt is the 0x22 fill with only those fields reset) */
+            GUID fill; memset(&fill, 0x22, sizeof fill);
+            CHECK(IsEqualGUID(&got_mt.majortype, &T_GUID_NULL) && IsEqualGUID(&got_mt.subtype, &T_GUID_NULL) &&
+                  got_mt.lSampleSize == 0 && got_mt.pUnk == NULL && got_mt.cbFormat == 0 && IsEqualGUID(&got_mt.formattype, &fill),
+                  "AsfReader GetCurFile clears type/size/pUnk/cbFormat, keeps formattype");
             if (cur) CoTaskMemFree(cur);
 
             CHECK_HR(asf->lpVtbl->Pause(asf), E_FAIL, "AsfReader Pause before graph join");

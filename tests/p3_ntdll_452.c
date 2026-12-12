@@ -843,9 +843,11 @@ static void test_review_regressions(void)
               "C1: XPRESS dp+len 32-bit overflow rejected");
         CHECK(pDecompFrag(3, out, 0x100, bad_xpress, sizeof(bad_xpress), 0xFFFFFFF0u, &flen, NULL) == (NTSTATUS)0xC000000D,
               "C1: RtlDecompressFragment offset+size wrap rejected");
+        /* M7: Windows ignores the chunk signature bits (Wine's ntdll rtl.c test_RtlDecompressBuffer, "uncompressed chunk
+         * with invalid magic": STATUS_SUCCESS); the chunk size still bounds the copy */
         BYTE bad_lznt1[4] = { 0x01, 0x40, 'x', 'y' }; /* signature bits != 0x3000 */
-        CHECK(pDecomp(2 /* LZNT1 */, out, sizeof(out), bad_lznt1, sizeof(bad_lznt1), &flen) == (NTSTATUS)0xC0000242,
-              "M7: LZNT1 invalid chunk signature rejected");
+        CHECK(pDecomp(2 /* LZNT1 */, out, sizeof(out), bad_lznt1, sizeof(bad_lznt1), &flen) == 0 && flen == 2 &&
+              out[0] == 'x' && out[1] == 'y', "M7: LZNT1 chunk with another signature decoded like Windows");
 
         /* "ABCD" + match(dist 4, len 8) + EOF: a fragment ending inside the match keeps the bytes that fit */
         BYTE x[4 + 4 + 2] = { 0xFF, 0xFF, 0xFF, 0x0F, 'A', 'B', 'C', 'D', (3 << 3) | 5, 0 };
@@ -992,7 +994,8 @@ static void test_review_regressions(void)
             DWORD huge_len = 0xFFFFFFFCu; ULONG rtype = 0; BYTE outb[16] = {0};
             CHECK(pQryValKey(hk, &rtype, outb, &huge_len, NULL) == 0 && huge_len == 8 && outb[7] == 8,
                   "C5: RtlpNtQueryValueKey huge cap does not wrap");
-            /* H6: direct binary overflow check (cap=10 < 8+8=16 -> STATUS_BUFFER_TOO_SMALL, canary intact) */
+            /* H6: direct binary overflow check (cap=10 < 8+8=16): nothing written, and the call still succeeds as on
+             * Windows (Wine's ntdll reg.c test_RtlQueryRegistryValues, direct_typed with size_limit 1: STATUS_SUCCESS) */
             struct { void *cb; ULONG flags; const WCHAR *name; void *ctx; ULONG dt; void *dd; ULONG dl; } tbl[3];
             memset(tbl, 0, sizeof(tbl));
             BYTE binbuf[32]; memset(binbuf, 0xCC, sizeof(binbuf));
@@ -1000,9 +1003,9 @@ static void test_review_regressions(void)
             tbl[0].flags = 0x20u; /* DIRECT */
             tbl[0].name = L"BinVal";
             tbl[0].ctx = binbuf;
-            CHECK(pQryVals(0x40000000u, (const WCHAR *)hk, tbl, NULL, NULL) == (NTSTATUS)0xC0000023,
-                  "H6: direct binary cap=10 for 8B data returns STATUS_BUFFER_TOO_SMALL");
-            CHECK(binbuf[10] == 0xCC && binbuf[15] == 0xCC, "H6: no 8-byte binary buffer overflow");
+            NTSTATUS qst = pQryVals(0x40000000u, (const WCHAR *)hk, tbl, NULL, NULL);
+            CHECK(qst == 0, "H6: direct binary cap=10 for 8B data returns STATUS_SUCCESS (%#lx)", (unsigned long)qst);
+            CHECK(binbuf[4] == 0xCC && binbuf[10] == 0xCC && binbuf[15] == 0xCC, "H6: no 8-byte binary buffer overflow");
             /* H6: RTL_QUERY_REGISTRY_SUBKEY relative to topkey */
             DWORD sub_out = 0;
             memset(tbl, 0, sizeof(tbl));

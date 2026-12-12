@@ -123,6 +123,9 @@ static bool hint_byte(int fd, short type, uint32_t b, uint32_t n = 1)
  * first touch when tmpfs has no room for it. Any error: false, the caller goes on without the file. */
 bool tt_fd_fill(int fd, size_t size)
 {
+    /* already backed: no fallocate, which would touch the file's mtime at every start */
+    struct stat st;
+    if (!fstat(fd, &st) && st.st_size >= (off_t)size && (size_t)st.st_blocks * 512 >= size) return true;
     int e;
     do e = posix_fallocate(fd, 0, (off_t)size); while (e == EINTR);
     if (e) { errno = e; return false; }

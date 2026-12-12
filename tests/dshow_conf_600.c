@@ -890,11 +890,22 @@ static void test_audiorecord_pause(void)
                 CHECK(SUCCEEDED(IMediaControl_Run(mc)), "Run %d", i);
                 Sleep(100);   /* the worker fills the renderer, which then holds it in Receive once paused */
                 DWORD t0 = GetTickCount();
+                if (i == 2) {
+                    /* pause only the renderer first so the worker is surely blocked inside Receive */
+                    CHECK(SUCCEEDED(IBaseFilter_Pause(nr)), "renderer Pause");
+                    Sleep(60);
+                    t0 = GetTickCount();
+                    CHECK(SUCCEEDED(IBaseFilter_Pause(ar)), "AudioRecord Pause");
+                    CHECK(GetTickCount() - t0 < 2000, "AudioRecord Pause returned promptly (%lu ms)", GetTickCount() - t0);
+                    break;
+                }
                 CHECK(SUCCEEDED(IMediaControl_Pause(mc)), "Pause %d", i);
                 CHECK(GetTickCount() - t0 < 2000, "Pause %d returned promptly (%lu ms)", i, GetTickCount() - t0);
                 Sleep(50);
             }
+            DWORD t1 = GetTickCount();
             CHECK(SUCCEEDED(IMediaControl_Stop(mc)), "Stop");
+            CHECK(GetTickCount() - t1 < 2000, "Stop returned promptly (%lu ms)", GetTickCount() - t1);
             SetEvent(done);
             WaitForSingleObject(wd, INFINITE);
             CloseHandle(wd);

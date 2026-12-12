@@ -231,13 +231,14 @@ static void dump(void)
             sl = sizeof sid; dl = sizeof dom;
             SetLastError(0xdeadbeef);
             CHECK(!LookupAccountNameA(NULL, "no-such-user-here", sid, &sl, dom, &dl, &use) && GetLastError() == ERROR_NONE_MAPPED);
-            /* LookupAccountNameA (bug: unresolved): a short domain buffer asks for its size, a NULL name is invalid */
+            /* LookupAccountNameA (bug: unresolved): a short domain buffer asks for its size */
             sl = sizeof sid; dl = 1;
             SetLastError(0xdeadbeef);
             CHECK(!LookupAccountNameA(NULL, un, sid, &sl, dom, &dl, &use) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && dl == strlen(a) + 1);
             sl = sizeof sid; dl = sizeof dom;
             SetLastError(0xdeadbeef);
-            CHECK(!LookupAccountNameA(NULL, NULL, sid, &sl, dom, &dl, &use) && GetLastError() == ERROR_INVALID_PARAMETER);
+            /* a NULL name is the computer's domain account (Wine advapi32 security.c test_LookupAccountName: SidTypeDomain) */
+            CHECK(LookupAccountNameA(NULL, NULL, sid, &sl, dom, &dl, &use) && use == SidTypeDomain);
         }
         CHECK(strlen(a) >= 1 && strlen(a) <= 15 && strspn(a, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-") == strlen(a));
         wmi_one(L"Win32_ComputerSystem", "HypervisorPresent", a, sizeof a);

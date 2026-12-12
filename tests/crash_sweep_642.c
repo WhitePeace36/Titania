@@ -851,7 +851,12 @@ static void test_dmime(void)
         CHECK(pv->Init(perf, NULL, NULL, NULL) == S_OK, "Performance::Init failed");
         CHECK(pv->PlaySegment(perf, seg, 0, 1000, NULL) == S_OK, "PlaySegment failed");
 
-        CHECK(tool.count == 4, "expected 4 dispatched msgs, got %lu", (unsigned long)tool.count);
+        /* start DIRTY, PATCH, NOTE, MIDI, then the segment-end DIRTY (Wine dmime.c test_sequence_track and
+           test_wave_pmsg: a DIRTY follows the last event; 02426c52) */
+        CHECK(tool.count == 5, "expected 5 dispatched msgs, got %lu", (unsigned long)tool.count);
+        if (tool.count >= 5)
+            CHECK(tool.types[4] == 0x0B && tool.mt[4] > 1124, "msg4 expected end DIRTY got %#lx@%ld",
+                  (unsigned long)tool.types[4], (long)tool.mt[4]);
         if (tool.count >= 4) {
             CHECK(tool.types[0] == 0x0B && tool.mt[0] == 1000, "msg0 expected DIRTY@1000 got %#lx@%ld", (unsigned long)tool.types[0], (long)tool.mt[0]);
             CHECK(tool.types[1] == 0x07 && tool.mt[1] == 1023 && tool.b1[1] == 0x30,

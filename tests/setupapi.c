@@ -468,7 +468,8 @@ static int cab_files, cab_info;
 static char cab_target[MAX_PATH];
 static UINT WINAPI cab_cb(void *ctx, UINT n, UINT_PTR p1, UINT_PTR p2)
 {
-    if (n == SPFILENOTIFY_CABINETINFO) { CABINET_INFO_A *ci = (CABINET_INFO_A *)p1; cab_info += ci->SetId == 0x1234 && !strcmp(ci->CabinetFile, "it.cab"); return 0; }
+    /* CabinetFile names the next cabinet of a set: empty for a lone one (Wine setupapi setupcab.c simple_callbackA) */
+    if (n == SPFILENOTIFY_CABINETINFO) { CABINET_INFO_A *ci = (CABINET_INFO_A *)p1; cab_info += ci->SetId == 0x1234 && !ci->CabinetFile[0]; return 0; }
     if (n == SPFILENOTIFY_FILEINCABINET) {
         FILE_IN_CABINET_INFO_A *fi = (FILE_IN_CABINET_INFO_A *)p1;
         cab_files++;
@@ -2808,7 +2809,8 @@ static void test_topic426_setupapi(void)
 
         /* Non-Ex allocates via LocalAlloc; Ex accepts optional NULL size/type out params (review #3) */
         req = 0;
-        CHECK(SetupGetFileCompressionInfoExW(L"" T "\\comp_plain.txt", NULL, 0, &req, NULL, NULL, NULL) && req > 10);
+        /* a size query fails but reports the length (Wine setupapi misc.c test_SetupGetFileCompressionInfoEx) */
+        CHECK(!SetupGetFileCompressionInfoExW(L"" T "\\comp_plain.txt", NULL, 0, &req, NULL, NULL, NULL) && req > 10);
         WCHAR *alloc_name = NULL;
         CHECK(SetupGetFileCompressionInfoW(L"" T "\\comp_plain.txt", &alloc_name, &ssz, &dsz, &ctype) == 0 &&
               alloc_name != NULL && ctype == FILE_COMPRESSION_NONE);

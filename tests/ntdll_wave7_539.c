@@ -341,8 +341,9 @@ static void test_registry(void)
             CHECK((BYTE *)e->KeyName.Buffer >= qbuf && (BYTE *)e->KeyName.Buffer + e->KeyName.Length <= qbuf + req2);
             WCHAR n[512] = { 0 };
             memcpy(n, e->KeyName.Buffer, e->KeyName.Length < sizeof n - 2 ? e->KeyName.Length : sizeof n - 2);
-            if (!_wcsicmp(n, L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet")) saw_ccs = 1;
-            if (!_wcsicmp(n, L"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control")) saw_ctl = 1;
+            /* CurrentControlSet is a REG_LINK (0af0904c): a key opened through it is the target key, named by its target */
+            if (!_wcsicmp(n, L"\\REGISTRY\\MACHINE\\SYSTEM\\ControlSet001")) saw_ccs = 1;
+            if (!_wcsicmp(n, L"\\REGISTRY\\MACHINE\\SYSTEM\\ControlSet001\\Control")) saw_ctl = 1;
         }
         CHECK(saw_ccs && saw_ctl);
         CHECKX(pQx(&oa_sys, 8, qbuf, &req2), ST_BUFFER_TOO_SMALL);
@@ -504,25 +505,27 @@ static void test_registry(void)
     /* a real load and unload of a saved hive (SeRestorePrivilege; RegSaveKey needs SeBackupPrivilege) */
     if (backup && restore && RegSaveKeyW(lo, hive, NULL) == 0) {
         ext[1].Type = 3; ext[1].Handle = (HANDLE)(LONG_PTR)-4;   /* NtCurrentProcessToken() */
+        /* a root handle only with REG_APP_HIVE: STATUS_INVALID_PARAMETER_7, as NtLoadKeyEx on Windows (Wine's ntdll
+         * reg.c test_NtLoadKeyEx, "roothandle parameter with no flags") */
         root = NULL;
-        CHECKX(pL3(&oa_tgt, &oa_src, 0, ext, 2, KEY_READ, &root, NULL), ST_SUCCESS);
-        CHECK(root != NULL);
-        if (root) {
+        CHECKX(pL3(&oa_tgt, &oa_src, 0, ext, 2, KEY_READ, &root, NULL), (NTSTATUS)0xC00000F5);
+        CHECKX(pL3(&oa_tgt, &oa_src, 0, ext, 2, KEY_READ, NULL, NULL), ST_SUCCESS);
+        HKEY loaded = NULL;
+        CHECKX(RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"Wave7Hive", 0, KEY_READ, &loaded), 0);
+        if (loaded) {
             DWORD v = 0, sz = 4;
-            CHECKX(RegQueryValueExW((HKEY)root, L"C", NULL, NULL, (BYTE *)&v, &sz), 0);
+            CHECKX(RegQueryValueExW(loaded, L"C", NULL, NULL, (BYTE *)&v, &sz), 0);
             CHECKX(v, 3);
-            pClose(root);
+            RegCloseKey(loaded);
         }
         typedef NTSTATUS (WINAPI *unload_t)(OA_ *);
         CHECKX(((unload_t)ntn("UnloadKey"))(&oa_tgt), ST_SUCCESS);
         ext[1].Type = 3; ext[1].Handle = (HANDLE)(LONG_PTR)-6;   /* NtCurrentThreadEffectiveToken() */
-        root = NULL;
-        CHECKX(pL3(&oa_tgt, &oa_src, 0, ext, 2, KEY_READ, &root, NULL), ST_SUCCESS);
-        if (root) pClose(root);
+        CHECKX(pL3(&oa_tgt, &oa_src, 0, ext, 2, KEY_READ, NULL, NULL), ST_SUCCESS);
         CHECKX(((unload_t)ntn("UnloadKey"))(&oa_tgt), ST_SUCCESS);
     } else if (!restore) {
         ext[1].Type = 3; ext[1].Handle = (HANDLE)(LONG_PTR)-4;
-        CHECKX(pL3(&oa_tgt, &oa_src, 0, ext, 2, KEY_READ, &root, NULL), ST_PRIVILEGE_NOT_HELD);
+        CHECKX(pL3(&oa_tgt, &oa_src, 0, ext, 2, KEY_READ, NULL, NULL), ST_PRIVILEGE_NOT_HELD);
     }
     DeleteFileW(hive);
     CloseHandle(ev);

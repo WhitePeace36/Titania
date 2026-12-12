@@ -406,7 +406,8 @@ static void test_writer_args(void)
     CHECK(MFCreateSinkWriterFromURL(L"out.mp4", NULL, attrs, &w) == E_INVALIDARG && !w);
     IMFAttributes_Release(attrs);
     CHECK(MFCreateSinkWriterFromMediaSink(NULL, NULL, &w) == E_INVALIDARG && !w);
-    CHECK(MFCreateSinkWriterFromMediaSink(NULL, NULL, NULL) == E_POINTER);
+    /* E_INVALIDARG, not E_POINTER (Wine mfreadwrite mfplat.c test_sink_writer_create; Titania since 5c23a24b) */
+    CHECK(MFCreateSinkWriterFromMediaSink(NULL, NULL, NULL) == E_INVALIDARG);
 }
 
 /* ------------------------------------------------------------------ sink writer: MP4 files */

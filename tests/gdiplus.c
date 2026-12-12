@@ -4197,9 +4197,10 @@ static void test_region_data(void)
     memcpy(m, d, n); m[16] = 9;      /* an unknown node */
     EXPECT(GdipCreateRegionRgnData(m, (INT)n, &bad), InvalidParameter);
     free(m);
-    /* a size field below the header's 8 bytes: InvalidParameter, not a read 4 GiB past the data */
-    static const BYTE tiny[16] = { 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x10, 0xc0, 0xdb, 0, 0, 0, 0 };
-    EXPECT(GdipCreateRegionRgnData(tiny, 16, &bad), InvalidParameter);
+    /* a size field below the header's 8 bytes (an otherwise valid EMPTY region follows):
+       InvalidParameter, not a read 4 GiB past the data */
+    static const BYTE tiny[20] = { 0, 0, 0, 0, 0, 0, 0, 0, 0x02, 0x10, 0xc0, 0xdb, 0, 0, 0, 0, 0x02, 0, 0, 0x10 };
+    EXPECT(GdipCreateRegionRgnData(tiny, 20, &bad), InvalidParameter);
     CHECK(bad == (GpRegion *)0xdeadbeef);
     free(d);
     /* a rect with NaN, a path claiming more points than it has, a relative path */

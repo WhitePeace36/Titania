@@ -918,7 +918,9 @@ int main(int argc, char **argv)
         CHECK(size, "GetFileVersionInfoSizeA");
         if (size) {
             SetLastError(0);
-            CHECK(size("amdlibs\\403\\" AGS_NAME, &dummy) == 0 && GetLastError() == 1813, "4.0.3 DLL: no version resource (%lu)", GetLastError());
+            /* it has no resource directory at all: ERROR_RESOURCE_DATA_NOT_FOUND, as for any file without resources on
+             * Windows 10.0.26100 (golden p13.res.ver.size_text_file / size_dir: 0x714; 850f5f03) */
+            CHECK(size("amdlibs\\403\\" AGS_NAME, &dummy) == 0 && GetLastError() == 1812, "4.0.3 DLL: no version resource (%lu)", GetLastError());
             CHECK(size("amdlibs\\541\\" AGS_NAME, &dummy) > 0, "5.4.1 DLL: its version resource");
         }
     }

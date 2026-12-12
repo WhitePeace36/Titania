@@ -244,11 +244,12 @@ static int mb_run(const WCHAR *text, const WCHAR *caption, UINT type, HWND owner
 static int refuse_create(int c, WPARAM w, LPARAM l) { return c == HCBT_CREATEWND; }
 static LRESULT CALLBACK cbt_refuse(int c, WPARAM w, LPARAM l) { return refuse_create(c, w, l) ? 1 : CallNextHookEx(NULL, c, w, l); }
 static int creates;
-static LRESULT CALLBACK cbt_count(int c, WPARAM w, LPARAM l) { if (c == HCBT_CREATEWND) creates++; return CallNextHookEx(NULL, c, w, l); }
+static LRESULT CALLBACK cwp_count(int c, WPARAM w, LPARAM l) { if (((CWPSTRUCT *)l)->message == WM_CREATE) creates++; return CallNextHookEx(NULL, c, w, l); }
 static void test_msgbox_auto(void)
 {
-    /* TITANIA_MSGBOX=auto: logged and answered at once, nothing created; the errors stay */
-    HHOOK hk = SetWindowsHookExW(WH_CBT, cbt_count, NULL, GetCurrentThreadId());
+    /* TITANIA_MSGBOX=auto: logged and answered at once, nothing created; the errors stay. Counted with WH_CALLWNDPROC:
+     * a WH_CBT hook means the program closes its boxes itself, so they are shown (ea24b2e4) */
+    HHOOK hk = SetWindowsHookExW(WH_CALLWNDPROC, cwp_count, NULL, GetCurrentThreadId());
     creates = 0;
     CHECK(MessageBoxW(NULL, L"t", L"auto", MB_OK) == IDOK);
     CHECK(MessageBoxW(NULL, L"t", L"auto", MB_OKCANCEL | MB_DEFBUTTON2) == IDOK);
@@ -525,7 +526,8 @@ int main(int argc, char **argv)
 
     /* ---- DialogBoxIndirectParamW ---- */
     SetLastError(0);
-    CHECK(DialogBoxIndirectParamW(inst, build_template(0), (HWND)(ULONG_PTR)0xdead0, end_in_init, 0) == -1 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
+    /* an invalid owner: 0, not -1 (Wine user32 dialog.c test_DialogBoxParam: -1 is broken()) */
+    CHECK(DialogBoxIndirectParamW(inst, build_template(0), (HWND)(ULONG_PTR)0xdead0, end_in_init, 0) == 0 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);
     SetLastError(0);
     CHECK(DialogBoxIndirectParamW(inst, NULL, top, end_in_init, 0) == -1 && GetLastError() == ERROR_INVALID_PARAMETER);
     /* review 300 H1: unmapped, invalid-version EX, or truncated templates fail cleanly instead of crashing */
@@ -627,7 +629,8 @@ int main(int argc, char **argv)
     /* ---- GetNextDlgTabItem / GetNextDlgGroupItem ---- */
     SetLastError(0);
     CHECK(GetNextDlgTabItem(top, ok, FALSE) == NULL && GetLastError() == ERROR_INVALID_WINDOW_HANDLE);   /* ok is not top's child */
-    CHECK(GetNextDlgTabItem(d, NULL, FALSE) == ed && GetNextDlgTabItem(d, NULL, TRUE) == cancel);
+    /* from no control: forward the first tab stop, backward nothing (Wine dialog.c test_GetNextDlgItem tests 2 and 6) */
+    CHECK(GetNextDlgTabItem(d, NULL, FALSE) == ed && GetNextDlgTabItem(d, NULL, TRUE) == NULL);
     CHECK(GetNextDlgTabItem(d, ed, FALSE) == ok && GetNextDlgTabItem(d, cancel, FALSE) == ed && GetNextDlgTabItem(d, ed, TRUE) == cancel);
     EnableWindow(ok, FALSE);
     CHECK(GetNextDlgTabItem(d, ed, FALSE) == cancel);                                        /* disabled controls are skipped */

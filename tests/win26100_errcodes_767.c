@@ -629,9 +629,11 @@ static void test_group4_oledb_crypt_pipe_stg_dirwatch(void)
                 if (flags[i] == 0x2u) continue; /* CRYPT_STRING_BINARY has no text decode */
 
                 BYTE dec[32]; DWORD dec_sz = 2;
+                /* base64 into a short buffer on Windows 10.0.26100: ERROR_INVALID_DATA (golden crypt32.CryptStringToBinaryW.small_buf) */
+                DWORD want = flags[i] <= 0x1u ? ERROR_INVALID_DATA : ERROR_MORE_DATA;
                 SetLastError(0);
-                CHECK(!pS2B(buf, 0, flags[i], dec, &dec_sz, NULL, NULL) && GetLastError() == ERROR_MORE_DATA,
-                      "S2B ERROR_MORE_DATA flag=%#lx err=%lu", (unsigned long)flags[i], (unsigned long)GetLastError());
+                CHECK(!pS2B(buf, 0, flags[i], dec, &dec_sz, NULL, NULL) && GetLastError() == want,
+                      "S2B short buffer flag=%#lx err=%lu", (unsigned long)flags[i], (unsigned long)GetLastError());
                 dec_sz = sizeof(dec);
                 CHECK(pS2B(buf, 0, flags[i], dec, &dec_sz, NULL, NULL) &&
                       dec_sz == sizeof(raw) && memcmp(dec, raw, sizeof(raw)) == 0,

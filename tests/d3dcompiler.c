@@ -125,7 +125,7 @@ static int nolib_tests(HMODULE m, HMODULE m46)
     CHECK(c(imgui_ps, sizeof imgui_ps - 1, NULL, NULL, NULL, "main", "ps_4_0", 0, 0, &code, NULL) == nf && !code);
     code = err = BAD;
     CHECK(c(imgui_vs, sizeof imgui_vs - 1, NULL, NULL, NULL, "main", NULL, 0, 0, &code, &err) == E_INVALIDARG && !code && !err); /* no target */
-    CHECK(c(NULL, 0, NULL, NULL, NULL, "main", "vs_4_0", 0, 0, &code, NULL) == E_INVALIDARG);
+    CHECK(c(NULL, 0, NULL, NULL, NULL, "main", "vs_4_0", 0, 0, &code, NULL) == E_FAIL);   /* golden p4.gfx.d3dcompiler.Compile.null_src */
     code = err = BAD;
     CHECK(c2(sm5_ps, sizeof sm5_ps - 1, "sm5.hlsl", NULL, D3D_COMPILE_STANDARD_FILE_INCLUDE, "main", "ps_5_0", 0, 0, 0, NULL, 0, &code, &err) == nf
           && !code && !err);
@@ -134,9 +134,11 @@ static int nolib_tests(HMODULE m, HMODULE m46)
     CHECK(pp(imgui_vs, sizeof imgui_vs - 1, NULL, NULL, NULL, NULL, NULL) == E_INVALIDARG);
     {   unsigned char dxbc[64] = "DXBC";
         void *r = (void *)BAD;
-        CHECK(rf(dxbc, sizeof dxbc, &IID_Refl47, &r) == nf && !r);
+        /* a malformed container or one shorter than a DXBC header: D3DERR_INVALIDCALL before any library (Wine
+         * d3dcompiler_43 reflection.c test_reflection_references, D3D_COMPILER_VERSION 47) */
+        CHECK(rf(dxbc, sizeof dxbc, &IID_Refl47, &r) == (HRESULT)0x8876086c && !r);
         r = (void *)BAD;
-        CHECK(rf(dxbc, 31, &IID_Refl47, &r) == E_INVALIDARG && !r);   /* shorter than a DXBC header */
+        CHECK(rf(dxbc, 31, &IID_Refl47, &r) == (HRESULT)0x8876086c && !r);
         code = BAD;
         CHECK(da(dxbc, sizeof dxbc, 0, NULL, &code) == nf && !code);
         CHECK(da(dxbc, sizeof dxbc, 0, NULL, NULL) == E_INVALIDARG); }

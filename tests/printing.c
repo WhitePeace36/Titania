@@ -746,12 +746,14 @@ static void draw_page(HDC dc)
     for (int i = 0; i < 16; i++) px[i] = i & 1 ? 0x0000FF : 0x00FF00;
     BITMAPINFO bi = { { sizeof(BITMAPINFOHEADER), 4, -4, 1, 32, BI_RGB } };
     CHECK(StretchDIBits(dc, 100, 1400, 800, 800, 0, 0, 4, 4, px, &bi, DIB_RGB_COLORS, SRCCOPY) == 4);
-    /* Topic 363 M5: StretchDIBits metafile branch must guard abs(INT_MIN) UB */
+    /* Topic 363 M5: an INT_MIN source height on a metafile DC is no abs(INT_MIN) UB. The result is the DIB's
+     * scan lines (|biHeight| for SRCCOPY), not the source height: Wine's gdi32 metafile.c test_emf_StretchDIBits
+     * (src height 3, biHeight 4 -> 4 on Windows); d623fe56 */
     {
         HDC mdc = CreateEnhMetaFileW(NULL, NULL, NULL, NULL);
         CHECK(mdc != NULL);
         if (mdc) {
-            CHECK(StretchDIBits(mdc, 0, 0, 4, 4, 0, 0, 4, (-2147483647 - 1), px, &bi, DIB_RGB_COLORS, SRCCOPY) == 2147483647);
+            CHECK(StretchDIBits(mdc, 0, 0, 4, 4, 0, 0, 4, (-2147483647 - 1), px, &bi, DIB_RGB_COLORS, SRCCOPY) == 4);
             HENHMETAFILE emf = CloseEnhMetaFile(mdc);
             if (emf) DeleteEnhMetaFile(emf);
         }

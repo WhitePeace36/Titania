@@ -1160,8 +1160,16 @@ static void test_review_regressions(void)
                 const IInStrmVtbl_t *iv = *(const IInStrmVtbl_t **)inp0;
                 TestBuf tb = { &g_tb_vtbl, &g_tba_vtbl, 1, 4, 0, {0} };
                 void *op = NULL;
-                /* M2: count > cap must return E_INVALIDARG */
-                CHECK(iv->ReadAsync(inp0, &tb, 10, 0, &op) == E_INVALIDARG && op == NULL, "M2 count > cap E_INVALIDARG");
+                /* M2: count > cap returns S_OK with an Error op whose GetResults is E_INVALIDARG
+                   (Wine windows.storage storage.c:416; d12e8e08) */
+                CHECK(iv->ReadAsync(inp0, &tb, 10, 0, &op) == S_OK && op != NULL, "M2 count > cap op");
+                if (op) {
+                    void *rb = NULL;
+                    const IAsyncOpProgVtbl_t *ov = *(const IAsyncOpProgVtbl_t **)op;
+                    CHECK(ov->GetResults(op, &rb) == E_INVALIDARG && rb == NULL, "M2 count > cap E_INVALIDARG");
+                    ov->Release(op);
+                    op = NULL;
+                }
                 /* H5: valid ReadAsync + self-releasing put_Completed handler */
                 CHECK(iv->ReadAsync(inp0, &tb, 3, 0, &op) == S_OK && op != NULL, "H5/H6 ReadAsync(3)");
                 if (op) {

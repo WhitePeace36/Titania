@@ -257,13 +257,14 @@ static void test_urlmon_uri_persist(void)
             IStream_Seek(stm, z, STREAM_SEEK_CUR, &sz);
             CHECK(IPersistStream_GetSizeMax(ps, &maxsz) == S_OK && sz.LowPart + 2 == maxsz.LowPart,
                   "IUri GetSizeMax mismatch sz=%lu max=%lu", (unsigned long)sz.LowPart, (unsigned long)maxsz.LowPart);
-            /* Finding 3: verify wire format has { props_count=1, prop_id=11 (RAW_URI), str_bytes } after 7-DWORD header */
+            /* Finding 3: verify wire format has { props_count, prop_id=11 (RAW_URI) first, str_bytes } after 7-DWORD header;
+               http saves RAW_URI, HOST, PATH, PORT, SCHEME_NAME = 5 (Wine urlmon uri.c test_IPersistStream props_no) */
             IStream_Seek(stm, z, STREAM_SEEK_SET, NULL);
             DWORD hdr[7] = {0}, phdr[3] = {0};
             ULONG rd = 0;
             CHECK(IStream_Read(stm, hdr, sizeof(hdr), &rd) == S_OK && rd == sizeof(hdr), "Read Uri Save hdr");
             CHECK(IStream_Read(stm, phdr, sizeof(phdr), &rd) == S_OK && rd == sizeof(phdr), "Read Uri Save prop_hdr");
-            CHECK(phdr[0] == 1 && phdr[1] == 11 /* Uri_PROPERTY_RAW_URI */ && phdr[2] == (24u * sizeof(WCHAR)),
+            CHECK(phdr[0] == 5 && phdr[1] == 11 /* Uri_PROPERTY_RAW_URI */ && phdr[2] == (24u * sizeof(WCHAR)),
                   "Uri Save prop_hdr mismatch count=%lu id=%lu bytes=%lu",
                   (unsigned long)phdr[0], (unsigned long)phdr[1], (unsigned long)phdr[2]);
             WCHAR rawbuf[64];

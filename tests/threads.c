@@ -816,9 +816,11 @@ static int process_info_tests(void)
     const LONG icb_set = (LONG)0xC00000BB;
 #endif
     BYTE icb_big[32] = { 0 };
-    PCHECK(sip(self, 40, &icb, sizeof icb) == icb_set);
-    PCHECK(sip(self, 40, &icb.cb, sizeof icb.cb) == icb_set);
-    PCHECK(sip(full, 40, &icb.cb, sizeof icb.cb) == icb_set);
+    /* clearing (a NULL callback, as the struct or a bare pointer) succeeds on 32-bit too (golden x86
+       p7.exc.instr_cb.clear_null / x86_ptr_null; 8dcde694) */
+    PCHECK(sip(self, 40, &icb, sizeof icb) == 0);
+    PCHECK(sip(self, 40, &icb.cb, sizeof icb.cb) == 0);
+    PCHECK(sip(full, 40, &icb.cb, sizeof icb.cb) == 0);
     PCHECK(sip(self, 40, &icb, 2) == (LONG)0xC0000004);
     PCHECK(sip(self, 40, &icb, sizeof(void *) - 1) == (LONG)0xC0000004);
     PCHECK(sip(self, 40, icb_big, sizeof icb + 1) == icb_set);          /* Windows 10 / Wine accept any len >= sizeof(void *) */
@@ -837,7 +839,7 @@ static int process_info_tests(void)
         PCHECK(sip(child, 40, &icb, sizeof icb) == (LONG)0xC0000061);
         PCHECK(sip(child, 40, &icb, 3) == (LONG)0xC0000004);
         if (enable_privilege("SeDebugPrivilege", TRUE)) {
-            PCHECK(sip(child, 40, &icb, sizeof icb) == icb_set);
+            PCHECK(sip(child, 40, &icb, sizeof icb) == 0);   /* clearing, as above */
             enable_privilege("SeDebugPrivilege", FALSE);
         }
         /* another process's settings are kept there and read back, ours stay (bug: its hints were dropped and read as
