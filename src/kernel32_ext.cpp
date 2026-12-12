@@ -2783,36 +2783,21 @@ static WINAPI BOOL tt_QueryMemoryResourceNotification(HANDLE h, BOOL *state)
 }
 
 /* ------------------------------------------------------------------ extended processor state (XState) */
-/* Contexts carry the legacy x87/SSE state (FXSAVE in CONTEXT.FltSave); thread and exception contexts
- * hold no YMM state, so only features 0 and 1 are enabled and CONTEXT_XSTATE is refused. Callers such as
- * CoreCLR and debuggers that see bit 2 build CONTEXT_XSTATE buffers and expect YMM in Get/SetThreadContext.
- * shortcut: AVX (bit 2) not reported although Windows does on AVX hosts, until thread/exception contexts
- * capture and restore the YMM upper halves. */
+/* InitializeContext and the rest of the XState layer: ntdll_rtl_ext.cpp */
 #define CONTEXT_XSTATE_ (CONTEXT_ARCH | 0x40)
-static WINAPI DWORD64 tt_GetEnabledXStateFeatures(void) { return 3; }
-static WINAPI ULONG64 tt_RtlGetEnabledExtendedFeatures(ULONG64 mask) { return mask & 3; }
-static BOOL init_context(void *buf, DWORD flags, CONTEXT **ctx, DWORD *len)
-{
-    if (!len) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if ((flags & CONTEXT_XSTATE_) == CONTEXT_XSTATE_) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);
-    DWORD need = sizeof(CONTEXT) + 15;
-    if (!buf || *len < need) { *len = need; return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
-    CONTEXT *c = (CONTEXT *)(((uintptr_t)buf + 15) & ~(uintptr_t)15);
-    memset(c, 0, sizeof *c);
-    c->ContextFlags = flags;
-    if (ctx) *ctx = c;
-    return TRUE;
-}
-static WINAPI BOOL tt_InitializeContext(void *buf, DWORD flags, CONTEXT **ctx, DWORD *len) { return init_context(buf, flags, ctx, len); }
-static WINAPI BOOL tt_InitializeContext2(void *buf, DWORD flags, CONTEXT **ctx, DWORD *len, ULONG64 mask) { (void)mask; return init_context(buf, flags, ctx, len); }
 /* copies the parts named by flags (CONTROL 1, INTEGER 2, SEGMENTS 4, FLOATING_POINT 8, DEBUG 0x10) */
 static WINAPI BOOL tt_CopyContext(CONTEXT *d, DWORD flags, const CONTEXT *s)
 {
     if (!d || !s) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if ((flags & CONTEXT_XSTATE_) == CONTEXT_XSTATE_) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);
+    if ((flags & CONTEXT_XSTATE_) == CONTEXT_XSTATE_ && !(tt_xstate_flags() & TT_XS_AVX)) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);
     if ((flags & CONTEXT_ARCH) != CONTEXT_ARCH) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if ((s->ContextFlags & CONTEXT_ARCH) != CONTEXT_ARCH) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     DWORD eff = flags & s->ContextFlags;
+    if ((eff & CONTEXT_XSTATE_) == CONTEXT_XSTATE_) {   /* with the XSTATE behind both CONTEXT_EXs: ntdll's RtlCopyContext */
+        extern NTSTATUS tt_xstate_copy_context(CONTEXT *dst, DWORD flags, CONTEXT *src);
+        NTSTATUS st = tt_xstate_copy_context(d, flags, (CONTEXT *)s);
+        return st ? set_error_ret(st == (NTSTATUS)0x80000005 ? ERROR_MORE_DATA : st == (NTSTATUS)0xC00000BB ? ERROR_NOT_SUPPORTED : ERROR_INVALID_PARAMETER, FALSE) : TRUE;
+    }
     DWORD f = eff & ~(DWORD)CONTEXT_ARCH;
 #ifdef __x86_64__
     if (f & 1) { d->SegCs = s->SegCs; d->SegSs = s->SegSs; d->EFlags = s->EFlags; d->Rsp = s->Rsp; d->Rip = s->Rip; }
@@ -2915,44 +2900,13 @@ TT_EXPORTS("kernel32", isbad, TT_X(IsBadReadPtr), TT_X(IsBadWritePtr), TT_X(IsBa
 
 /* SetThreadContext (process.cpp): the parts named by flags */
 void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags) { tt_CopyContext(d, flags, s); }
-/* feature 0: the x87 part of FltSave, feature 1: the XMM registers */
-static WINAPI void *tt_LocateXStateFeature(CONTEXT *c, DWORD feature, DWORD *len)
-{
-    if (!c) return NULL;
-#ifdef __x86_64__
-    if (feature == 0) { if (len) *len = 160; return &c->FltSave; }
-    if (feature == 1) { if (len) *len = 256; return c->FltSave.XmmRegisters; }
-#else   /* the FXSAVE image in ExtendedRegisters: x87 part, then 8 XMM registers at 160 */
-    if (feature == 0) { if (len) *len = 160; return c->ExtendedRegisters; }
-    if (feature == 1) { if (len) *len = 128; return c->ExtendedRegisters + 160; }
-#endif
-    if (len) *len = 0;
-    return NULL;
-}
-static WINAPI BOOL tt_SetXStateFeaturesMask(CONTEXT *c, DWORD64 mask) { (void)c; return (mask & ~3ull) ? set_error_ret(ERROR_NOT_SUPPORTED, FALSE) : TRUE; }
-static WINAPI BOOL tt_GetXStateFeaturesMask(CONTEXT *c, DWORD64 *mask)
-{
-    if (!c || !mask) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if ((c->ContextFlags & CONTEXT_ARCH) != CONTEXT_ARCH) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-#ifdef __x86_64__
-    *mask = (c->ContextFlags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT ? 3 : 0;
-#else
-    bool has_fp = (c->ContextFlags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT;
-    bool has_ext = (c->ContextFlags & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS;
-    *mask = (DWORD64)((has_fp ? 1 : 0) | (has_ext ? 3 : 0));
-#endif
-    return TRUE;
-}
-
 TT_EXPORTS("kernel32", kernel32_runtime,
     TT_X(GetNumaHighestNodeNumber), TT_X(GetNumaProcessorNode), TT_X(GetNumaProcessorNodeEx), TT_X(GetNumaNodeProcessorMask),
     TT_X(GetNumaNodeProcessorMaskEx), TT_X(GetNumaAvailableMemoryNode), TT_X(GetNumaProcessorMap), TT_X(GetNumaAvailableMemory), TT_X(GetNumaAvailableMemoryNodeEx), TT_X(GetNumaProximityNodeEx), TT_X(GetNumaProximityNode), TT_X(GetNumaNodeNumberFromHandle),
     TT_X(VirtualAllocExNuma), TT_X(WerRegisterRuntimeExceptionModule), TT_X(WerUnregisterRuntimeExceptionModule), TT_X(WerSetFlags),
     TT_X(WerRegisterCustomMetadata), TT_X(WerUnregisterCustomMetadata), TT_X(QuirkIsEnabled),
     TT_X(WerRegisterMemoryBlock), TT_X(WerUnregisterMemoryBlock), TT_X(WerRegisterFile), TT_X(WerUnregisterFile), TT_X(WerGetFlags), TT_X(CreateMemoryResourceNotification),
-    TT_X(QueryMemoryResourceNotification), TT_X(GetEnabledXStateFeatures), TT_X(InitializeContext), TT_X(InitializeContext2),
-    TT_X(CopyContext), TT_X(LocateXStateFeature), TT_X(SetXStateFeaturesMask), TT_X(GetXStateFeaturesMask))
-TT_EXPORTS("ntdll", ntdll_runtime, TT_X(RtlGetEnabledExtendedFeatures))
+    TT_X(QueryMemoryResourceNotification), TT_X(CopyContext))
 
 /* ------------------------------------------------------------------ process/thread information classes */
 

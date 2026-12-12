@@ -359,9 +359,15 @@ static LONG CALLBACK bp_veh(EXCEPTION_POINTERS *ep)
         veh_layout_ok = ((ULONG_PTR)c & 15) == 0 && c->Rip == ep->ContextRecord->Rip && r->ExceptionCode == EXCEPTION_BREAKPOINT
                         && r->ExceptionAddress == ep->ExceptionRecord->ExceptionAddress;
         veh_ctx_same = c == ep->ContextRecord && r == ep->ExceptionRecord;
-        /* the CONTEXT_EX after it, as Windows' kernel fills it without XSTATE: All, Legacy, XState (offset, length) */
+        /* the CONTEXT_EX after it, as Windows' kernel fills it: All, Legacy, XState (offset, length). Without XSTATE
+         * (no AVX) an empty XState; with it (CONTEXT_XSTATE, Wine's test_extended_context_handler) the 64-aligned
+         * XSTATE behind the EXCEPTION_RECORD, with room for the AVX area */
         const LONG *x = (const LONG *)(c + 1);
-        veh_ctx_ex_ok = x[0] == -0x4d0 && x[1] == 0x4d0 + 24 && x[2] == -0x4d0 && x[3] == 0x4d0 && x[4] == 0 && x[5] == 25;
+        if ((c->ContextFlags & 0x100040) == 0x100040)
+            veh_ctx_ex_ok = x[0] == -0x4d0 && x[1] == 0x4d0 + x[4] + x[5] && x[2] == -0x4d0 && x[3] == 0x4d0 &&
+                            x[4] >= 0x20 + 0x98 && !(((ULONG_PTR)(c + 1) + x[4]) & 63) && x[5] >= 64 + 256;
+        else
+            veh_ctx_ex_ok = x[0] == -0x4d0 && x[1] == 0x4d0 + 24 && x[2] == -0x4d0 && x[3] == 0x4d0 && x[4] == 0 && x[5] == 25;
     }
     ep->ContextRecord->Rip++;
     return EXCEPTION_CONTINUE_EXECUTION;

@@ -938,7 +938,7 @@ static void pe_xmm_frame(pe_walk *w, struct _Unwind_Context *uc, uintptr_t ip, b
  * outer one, as on Windows, and a fiber that goes on on another thread finds its own. state: generation << 2 | 0 free,
  * 1 being written or applied, 2 pending. Only the thread that runs the stack arms, shows and applies a record. */
 struct alignas(16) pe_ctx16 { CONTEXT c; };
-struct pe_rec { pe_ctx16 set, shown; uintptr_t *slot, ra; uint32_t state; };
+struct pe_rec { pe_ctx16 set, shown; uintptr_t *slot, ra; uint32_t state; uint8_t ymm; alignas(16) uint8_t ymmh[256]; };   /* ymm: the Set's YMM upper halves (ymmh) load too */
 enum { PE_RECS = 16 };
 static pe_rec *pe_recs;   /* allocated with the first suspension (suspend_begin) */
 static bool pe_rec_take(pe_rec *r, uint32_t v, uint32_t to) { return __atomic_compare_exchange_n(&r->state, &v, (v & ~3u) | to, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED); }
@@ -1191,6 +1191,7 @@ static void pe_show(tt_thread *t, const pe_walk *w, CONTEXT *c)
         DWORD f = c->ContextFlags;
         memcpy(c, &r->set.c, sizeof *c);
         c->ContextFlags = f;
+        if (r->ymm) { memcpy(t->susp_ymmh, r->ymmh, 256); t->susp_ymm = 1; }
         t->susp_pe_slot = w->slot; t->susp_pe_ra = r->ra; t->susp_pe_rec = w->rec;
     } else {
 #ifdef __x86_64__
@@ -1249,13 +1250,14 @@ static bool pe_changed(const CONTEXT *set, const CONTEXT *shown)
 static void pe_arm(tt_thread *t, void *uc)
 {
     pe_rec *tab = __atomic_load_n(&pe_recs, __ATOMIC_ACQUIRE);
-    if (!tab || !pe_changed(t->susp_ctx, t->susp_shown)) return;   /* a round trip: nothing to do */
+    if (!tab || (!pe_changed(t->susp_ctx, t->susp_shown) && !(t->susp_ymm & 2))) return;   /* a round trip: nothing to do */
     uintptr_t *slot = t->susp_pe_slot;
     if (t->susp_pe_pend) {   /* still pending there: the context set is replaced (it applies against the first view) */
         pe_rec *r = &tab[t->susp_pe_rec];
         uint32_t v = __atomic_load_n(&r->state, __ATOMIC_ACQUIRE);
         if ((v & 3) == 2 && r->slot == slot && pe_rec_take(r, v, 1)) {
             memcpy(&r->set.c, t->susp_ctx, sizeof r->set.c);
+            if (t->susp_ymm & 2) { memcpy(r->ymmh, t->susp_ymmh, 256); r->ymm = 1; }
             __atomic_store_n(&r->state, (v & ~3u) | 2, __ATOMIC_RELEASE);
         }
         return;
@@ -1268,6 +1270,8 @@ static void pe_arm(tt_thread *t, void *uc)
     r->slot = slot; r->ra = t->susp_pe_ra;
     memcpy(&r->shown.c, t->susp_shown, sizeof r->shown.c);
     memcpy(&r->set.c, t->susp_ctx, sizeof r->set.c);
+    r->ymm = t->susp_ymm & 2 ? 1 : 0;
+    if (r->ymm) memcpy(r->ymmh, t->susp_ymmh, 256);
     *slot = (uintptr_t)tt_pe_ret_tramp;
     __atomic_store_n(&r->state, (gen & ~3u) | 2, __ATOMIC_RELEASE);
 }
@@ -1304,8 +1308,12 @@ extern "C" bool tt_pe_ret_apply(void *uc)
     tt_ucontext_to_context(uc, &live);
     CTX_PC(&live) = r->ra;
     pe_apply(&live, &r->set.c, &r->shown.c);
+    alignas(16) uint8_t ymmh[256];
+    bool ymm = r->ymm;
+    if (ymm) memcpy(ymmh, r->ymmh, 256);
     __atomic_store_n(&r->state, bv & ~3u, __ATOMIC_RELEASE);
     tt_context_to_ucontext(&live, uc);
+    if (uint8_t *y = ymm ? tt_uc_ymmh(uc, true) : NULL) memcpy(y, ymmh, 256);
     { extern void tt_syscall_pc_set(uintptr_t pc); tt_syscall_pc_set(UC_PC(uc)); }
     return true;
 }
@@ -1332,6 +1340,13 @@ static void __attribute__((noreturn)) term_deferred_entry(void)
         futex_op(&t->susp_req, FUTEX_WAIT_PRIVATE, (int)r, NULL);
     }
 }
+/* the YMM upper halves where it stopped, with its context (susp_ctx_lock) */
+static void susp_ymm_take(tt_thread *t, void *ucv)
+{
+    const uint8_t *y = tt_uc_ymmh(ucv, false);
+    if (y) memcpy(t->susp_ymmh, y, 256);
+    t->susp_ymm = y ? 1 : 0;
+}
 static void suspend_handler(int sig, siginfo_t *si, void *ucv)
 {
     if (si && tt_signal_foreign(sig, si, ucv)) return;
@@ -1349,6 +1364,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
             susp_ctx_lock(t);
             if (!t->susp_dirty && !t->susp_seen) {   /* what GetThreadContext shows if it never gets out */
                 tt_ucontext_to_context(ucv, t->susp_ctx);
+                susp_ymm_take(t, ucv);
                 bool at_so = so_show_return(t, ucv);
                 t->susp_pe = false;
                 if (pe && t->susp_shown) pe_show(t, &pw, t->susp_ctx);
@@ -1384,7 +1400,7 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
      * stop replaced it but kept the merge, so two GetThreadContext calls returned different contexts and a register
      * set to a value equal to the stale one (often 0) was dropped.) */
     bool fresh = !t->susp_dirty && !t->susp_seen;
-    if (fresh) { tt_ucontext_to_context(ucv, t->susp_ctx); t->susp_rgn = t->susp_pe = false; }
+    if (fresh) { tt_ucontext_to_context(ucv, t->susp_ctx); susp_ymm_take(t, ucv); t->susp_rgn = t->susp_pe = false; }
     bool at_overflow_return = fresh && so_show_return(t, ucv);
     if (fresh && pe && t->susp_shown) { pe_show(t, &pw, t->susp_ctx); memcpy(t->susp_shown, t->susp_ctx, sizeof *t->susp_shown); }
     else if (fresh && !at_overflow_return && t->susp_shown && mask_host_context(t, ucv, t->susp_ctx)) {
@@ -1439,8 +1455,11 @@ static void suspend_handler(int sig, siginfo_t *si, void *ucv)
         context_merge(&now, t->susp_ctx, t->susp_shown);
         tt_context_to_ucontext(&now, ucv);
     } else if (dirty) tt_context_to_ucontext(t->susp_ctx, ucv);
+    if (dirty && !at_pe && (t->susp_ymm & 2))   /* a Set's YMM upper halves: the frame it goes on with */
+        if (uint8_t *y = tt_uc_ymmh(ucv, true)) memcpy(y, t->susp_ymmh, 256);
     pe_unreserve(t);   /* not armed (a round trip) */
     t->susp_dirty = t->susp_rgn = t->susp_seen = t->susp_pe = false;
+    t->susp_ymm = 0;
     susp_ctx_unlock(t);
     if (dirty && !at_pe) {
         /* (moved out of tt_sud_host_entry's window: its resume slot is given up, the selector must not stay at ALLOW) */
@@ -1986,15 +2005,23 @@ static WINAPI BOOL tt_GetThreadPriorityBoost(HANDLE h, BOOL *disabled)
  * (a running thread is stopped for the copy, as the registers would be stale anyway) */
 /* another thread's context: 0 or a Win32 error (no TEB needed: the handle broker does this for the parent on our
  * main thread) */
-static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set);
-/* ... and its debug registers (CONTEXT_DEBUG_REGISTERS: Dr0-3/Dr7 are its hardware breakpoints, debugapi.cpp) */
-DWORD tt_process::thread_context(tt_thread *t, CONTEXT *c, bool set)
+static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm);
+/* ... and its debug registers (CONTEXT_DEBUG_REGISTERS: Dr0-3/Dr7 are its hardware breakpoints, debugapi.cpp).
+ * ymm: a CONTEXT_XSTATE call's YMM upper halves (tt_ymm) */
+DWORD tt_process::thread_context(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm)
 {
-    DWORD err = thread_context_regs(t, c, set);
+    DWORD err = thread_context_regs(t, c, set, ymm);
     if (!err && (c->ContextFlags & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) { if (set) tt_dr_set(t, c); else tt_dr_get(t, c); }
     return err;
 }
-static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set)
+/* a Get's YMM upper halves from the thread's (state 1), a Set's into them (pending: applied where it goes on) */
+static void ymm_xfer(tt_thread *t, tt_ymm *ymm, bool set)
+{
+    if (!ymm) return;
+    if (!set) { ymm->state = t->susp_ymm ? 1 : 0; if (ymm->state) memcpy(ymm->h, t->susp_ymmh, 256); }
+    else if (ymm->state) { memcpy(t->susp_ymmh, ymm->h, 256); t->susp_ymm = 3; }
+}
+static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm)
 {
     struct TempResume {
         tt_thread *t; bool active = false;
@@ -2018,8 +2045,9 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set)
             extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
             /* only the parts asked for. (Bug: the whole context was copied whatever ContextFlags said.) */
             if (!set) {
-                if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(c, s, f & ~(DWORD)0x40 /* no XSTATE part in it */);
+                if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(c, s, f & ~(DWORD)0x40 /* the XSTATE part: ymm */);
                 c->ContextFlags = f;
+                ymm_xfer(t, ymm, false);
             }
             else if (!t->init_ctx && !(t->init_ctx = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15))) unstarted = false;
             else {
@@ -2027,6 +2055,7 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set)
                 DWORD all = t->init_ctx->ContextFlags;
                 if ((f & CONTEXT_ARCH) != CONTEXT_ARCH) f = 0;   /* Set without this architecture's bit applies nothing and succeeds; this rests on the kernel's structure (each part is tested against its full constant), not on a recorded Windows run */
                 if (f) tt_context_copy(t->init_ctx, c, f & ~(DWORD)0x40);
+                if (f) ymm_xfer(t, ymm, true);   /* loaded at its start (thread_trampoline) */
                 t->init_ctx->ContextFlags = all;
             }
         }
@@ -2066,6 +2095,7 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set)
         err = ERROR_NOT_SUPPORTED;
     } else if (!set) {
         mine = *t->susp_ctx;
+        ymm_xfer(t, ymm, false);
         if (t->susp_rgn) t->susp_seen = true;
     } else {
         CONTEXT *s = t->susp_ctx;
@@ -2079,9 +2109,10 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set)
         if (sf) tt_context_copy(s, &mine, sf);
         /* (bug: a second call with other flags replaced the first one's, whose registers were then not applied) */
         s->ContextFlags = had | sf;
+        bool ymm_set = f && ymm && ymm->state;
         /* applies on the return to the program: a record for it now, or the Set fails (more than PE_RECS pending) */
-        if (resv && pe_changed(s, t->susp_shown) && !pe_reserve(t)) { memcpy(s, &keep, sizeof keep); err = ERROR_NO_SYSTEM_RESOURCES; }
-        else t->susp_dirty = true;
+        if (resv && (pe_changed(s, t->susp_shown) || ymm_set) && !pe_reserve(t)) { memcpy(s, &keep, sizeof keep); err = ERROR_NO_SYSTEM_RESOURCES; }
+        else { t->susp_dirty = true; if (ymm_set) ymm_xfer(t, ymm, true); }
     }
     susp_ctx_unlock(t);
     pthread_mutex_unlock(&suspend_lock);
@@ -2093,11 +2124,13 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set)
     }
     return err;
 }
-BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self)
+BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt_ymm *ymm)
 {
     tt::Ref href; tt_thread *t = thread_from_handle(h, href);
     if (!t && href && tt_thread_obj_remote(href.get()) && c) {   /* a child's primary thread, another process's */
         if (!tt_process_access_ok(h, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        /* shortcut: no YMM upper halves across processes (a Get reports them in their initial state, a Set's are not
+         * loaded); upgrade when a debugger of another process needs them (the broker would carry them) */
         return tt_rthread_context(href.get(), c, set);
     }
     if (!t || !c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -2111,13 +2144,17 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self)
              * are the thread's hardware breakpoints. The control, integer and floating point parts are what the
              * call returns to the program with: they go into the frame captured at the call's entry (self), which
              * the entry then leaves through. Without one (32-bit; a caller inside the runtime) these stay
-             * ERROR_NOT_SUPPORTED, and nothing is applied. Segments and the XSTATE part are accepted and left as
-             * they are. */
+             * ERROR_NOT_SUPPORTED, and nothing is applied. Segments are accepted and left as they are. The XSTATE
+             * part's YMM upper halves go into the frame (x64: the entry loads them on the way out) or, 32-bit, into
+             * the registers. */
             DWORD parts = (f & CONTEXT_ARCH) == CONTEXT_ARCH ? f & ~(DWORD)CONTEXT_ARCH : 0;
             DWORD regs = parts & (TT_64 ? 0x0Bu : 0x2Bu);   /* control, integer, floating point (32-bit: + extended registers) */
             if (regs && !self) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
             if (parts & 0x10) tt_dr_set(t, c);
-            if ((parts & 0x40) && tt_debug) tt_log("SetThreadContext on the calling thread: the XSTATE part (AVX state) is not applied\n");
+            if ((parts & 0x40) && ymm && ymm->state) {
+                if (self) memcpy(self->ymmh, ymm->h, 256);
+                else tt_ymmh_load(ymm->h);
+            }
 #ifdef __x86_64__
             if (regs) {
                 CONTEXT *d = &self->ctx;
@@ -2144,9 +2181,14 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self)
         if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(c, src, f & ~(DWORD)0x50 /* debug: below; no XSTATE part */);
         c->ContextFlags = f;
         if ((f & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) tt_dr_get(t, c);
+        if (ymm) {   /* the YMM upper halves as the call found them (x64: its entry took them), else as they are now */
+            if (self) memcpy(ymm->h, self->ymmh, 256);
+            else tt_ymmh_save(ymm->h);
+            ymm->state = 1;
+        }
         return TRUE;
     }
-    DWORD err = thread_context(t, c, set);
+    DWORD err = thread_context(t, c, set, ymm);
     if (err) { tt_set_last_error(err); return FALSE; }
     return TRUE;
 }

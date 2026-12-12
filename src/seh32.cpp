@@ -337,8 +337,12 @@ static bool float_save_nonempty(const FLOATING_SAVE_AREA *fpu)
 {
     return (fpu->ControlWord | fpu->StatusWord | fpu->TagWord) != 0;
 }
-static void __attribute__((noreturn)) restore_context(CONTEXT *c, const FLOATING_SAVE_AREA *orig_fp = nullptr)
+/* xs: where the CONTEXT_XSTATE part is (the program's context a copy c was made of; NULL: c) */
+static void __attribute__((noreturn)) restore_context(CONTEXT *c, const FLOATING_SAVE_AREA *orig_fp = nullptr, const CONTEXT *xs = nullptr)
 {
+    alignas(16) uint8_t ymmh_buf[256];
+    NTSTATUS xst;
+    const uint8_t *ymmh = tt_xstate_ymm_in(xs ? xs : c, ymmh_buf, &xst);   /* the YMM upper halves to load, if any */
     tt_seh_frames_left(c->Esp);
     {
         uint8_t *teb = tt_teb();
@@ -363,6 +367,7 @@ static void __attribute__((noreturn)) restore_context(CONTEXT *c, const FLOATING
         __asm__ volatile("fxrstor %0" : : "m"(fx));
     }
     if ((c->ContextFlags & (CONTEXT_i386 | 0x10u)) == (CONTEXT_i386 | 0x10u)) tt_dr_restore(c);   /* (inline: every restore passes here) */
+    if (ymmh) tt_ymmh_load(ymmh);   /* last: no host code after it (the fxrstor above kept them) */
     if (c->EFlags & 0x10100u) tt_restore_context32_iret(c);   /* TF/RF: iretl (seh.cpp) */
     tt_restore_context32(c);
 }
@@ -704,6 +709,15 @@ void tt_ucontext_to_context(const void *ucv, CONTEXT *c)
         }
     }
 }
+/* the YMM upper halves in a signal frame's XSAVE image, behind the FSAVE header and the FXSAVE image (NULL: none there;
+ * reading, also: initial state). A ucontext of getcontext has its FSAVE image inside (__fpregs_mem), nothing after it. */
+uint8_t *tt_uc_ymmh(void *ucv, bool write)
+{
+    ucontext_t *uc = (ucontext_t *)ucv;
+    uint8_t *fp = (uint8_t *)uc->uc_mcontext.fpregs;
+    if (!fp || fp == (uint8_t *)&uc->__fpregs_mem || *(const uint16_t *)(fp + 110) == 0xffff) return NULL;
+    return tt_fx_ymmh(fp + 112, write);
+}
 /* SetThreadContext on a suspended thread: the parts named by ContextFlags go back into the signal frame */
 void tt_context_to_ucontext(const CONTEXT *c, void *ucv)
 {
@@ -731,10 +745,11 @@ void tt_context_to_ucontext(const CONTEXT *c, void *ucv)
     }
 }
 
-struct fault_frame { EXCEPTION_RECORD *rec_arg; CONTEXT *ctx_arg; EXCEPTION_RECORD rec; CONTEXT ctx; };
+/* with AVX the CONTEXT_EX after the CONTEXT and the XSTATE behind it (tt_xstate_fault) */
+struct fault_frame { EXCEPTION_RECORD *rec_arg; CONTEXT *ctx_arg; EXCEPTION_RECORD rec; CONTEXT ctx; LONG ex[6]; alignas(64) uint8_t xs[320]; };
 static_assert(offsetof(fault_frame, rec_arg) == 0x00 && offsetof(fault_frame, ctx_arg) == 0x04 &&
-              offsetof(fault_frame, rec) == 0x08 && offsetof(fault_frame, ctx) == 0x58,
-              "KiUserExceptionDispatcher's i386 stack");
+              offsetof(fault_frame, rec) == 0x08 && offsetof(fault_frame, ctx) == 0x58 && offsetof(fault_frame, ex) == 0x324 &&
+              offsetof(fault_frame, xs) == 0x340, "KiUserExceptionDispatcher's i386 stack");
 static struct sigaction prev_actions[32];
 
 /* entered with a fake return address on the faulting thread's stack (cdecl) */
@@ -1206,7 +1221,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     }
     uintptr_t esp = (uintptr_t)g[REG_ESP];
     /* Windows i386 ABI has zero red zone; keep 16-byte alignment for KiUserExceptionDispatcher */
-    uintptr_t ff_addr = (esp >= sizeof(fault_frame)) ? ((esp - sizeof(fault_frame)) & ~(uintptr_t)15u) : 0;
+    uintptr_t ff_addr = (esp >= sizeof(fault_frame)) ? ((esp - sizeof(fault_frame)) & ~(uintptr_t)63u) : 0;   /* (the XSTATE: 64-aligned) */
     fault_frame *ff = (fault_frame *)ff_addr;
     void *kued = __atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
     if (!fault_frame_writable32(ff_addr, sizeof(fault_frame), tt_current())) {
@@ -1351,6 +1366,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
                (unsigned)w[8], (unsigned)w[9], (unsigned)w[10], (unsigned)w[11], (unsigned)w[12], (unsigned)w[13], (unsigned)w[14], (unsigned)w[15]);
     }
     ff->rec_arg = &ff->rec; ff->ctx_arg = &ff->ctx;
+    tt_xstate_fault(&ff->ctx, ff->xs, tt_uc_ymmh(uc, false));   /* with AVX: CONTEXT_XSTATE, the YMM upper halves */
     g[REG_EFL] &= ~(greg_t)0x40500;
     g[REG_ESP] = (greg_t)(uintptr_t)ff;
     g[REG_EIP] = (greg_t)(uintptr_t)kued;
@@ -1370,6 +1386,7 @@ void tt_seh_init(void)
         uint32_t m = 0; memcpy(&m, fx + 28, 4);
         if (m) host_mxcsr_mask = m;
     }
+    (void)tt_xstate_flags();   /* known before any fault (signal handlers read it) */
     (void)tt_process::tt_log_fd();
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
@@ -1414,7 +1431,7 @@ static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc
         return (NTSTATUS)0xC0000005;
     if (test_alert) { typedef NTSTATUS (WINAPI *test_t)(void); if (test_t t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert")) t(); }
     else if (deliver_apc) tt_run_apcs();
-    restore_context(&local_ctx);
+    restore_context(&local_ctx, nullptr, ctx);   /* (the XSTATE part: behind the program's context) */
 }
 extern "C" WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert)
 {

@@ -3,9 +3,9 @@
  *     - TitaniaXpTest(NULL, 4) returns 0x3FF on BOTH x86-64 and i386 (previously -1 on i386).
  *     - TitaniaXpTest(NULL, 1) (DRM syncobj helpers) returns 0xFFF (or -1 if no renderD* node in sandbox).
  *  2. AION 2 SEH fault_frame Windows ABI parity & unwritable-stack hardening (x86-64 + i386):
- *     - Zero red-zone waste: fault_frame is placed directly below RSP/ESP (16-byte aligned), verified
+ *     - Zero red-zone waste: fault_frame is placed directly below RSP/ESP (64-byte aligned for its XSTATE), verified
  *       both in VEH (frame offset < sizeof(fault_frame) + 16) and on x64 on an exact 2-page stack
- *       [PAGE_NOACCESS, PAGE_READWRITE] with RSP = high_page + 0x590 + 0x40 via instrumentation callback.
+ *       [PAGE_NOACCESS, PAGE_READWRITE] with RSP = high_page + 0x700 + 0x40 via instrumentation callback.
  *     - Unwritable guest stack child-process tests:
  *       * SP in PAGE_NOACCESS -> exits cleanly with STATUS_ACCESS_VIOLATION (0xC0000005).
  *       * SP at high_page + 0x40 (< sizeof(fault_frame) above PAGE_NOACCESS) -> exits cleanly
@@ -170,18 +170,20 @@ static void test_fault_frame_placement_and_guard(void)
         CHECK_EQ(g_veh_code, EXCEPTION_ACCESS_VIOLATION);
         CHECK_EQ(g_veh_sp, (uintptr_t)top);
 #ifdef _WIN64
-        /* x64 fault_frame: CONTEXT (0x4d0) + CONTEXT_EX+pad (0x20) + EXCEPTION_RECORD (0x98) -> 0x590 aligned 16 */
-        CHECK((g_veh_ctx_ptr & 15) == 0, "x64 CONTEXT not 16-byte aligned: 0x%llx", (unsigned long long)g_veh_ctx_ptr);
+        /* x64 fault_frame: CONTEXT (0x4d0) + CONTEXT_EX+pad (0x20) + EXCEPTION_RECORD (0x98) to 0x5c0, then the
+         * XSTATE (0x140, Windows' place for it): 0x700, aligned 64 for the XSTATE (Wave 824) */
+        CHECK((g_veh_ctx_ptr & 63) == 0, "x64 CONTEXT not 64-byte aligned: 0x%llx", (unsigned long long)g_veh_ctx_ptr);
         uintptr_t delta = (uintptr_t)top - g_veh_ctx_ptr;
-        CHECK(delta >= 0x588 && delta <= 0x5A0, "x64 fault_frame delta 0x%llx outside [0x588, 0x5A0] (red-zone waste?)",
+        CHECK(delta >= 0x700 && delta < 0x740, "x64 fault_frame delta 0x%llx outside [0x700, 0x740) (red-zone waste?)",
               (unsigned long long)delta);
         CHECK_EQ(g_veh_rec_ptr - g_veh_ctx_ptr, 0x4f0);
 #else
-        /* i386 fault_frame: rec_arg(4) + ctx_arg(4) + EXCEPTION_RECORD(0x50) + CONTEXT(0x2cc) -> 0x324, aligned 16 */
+        /* i386 fault_frame: rec_arg(4) + ctx_arg(4) + EXCEPTION_RECORD(0x50) + CONTEXT(0x2cc) -> 0x324, its
+         * CONTEXT_EX and the XSTATE (0x140) at 0x340: 0x480, aligned 64 for the XSTATE (Wave 824) */
         uintptr_t ff_base = g_veh_rec_ptr - 8;
-        CHECK((ff_base & 15) == 0, "i386 fault_frame not 16-byte aligned: 0x%lx", (unsigned long)ff_base);
+        CHECK((ff_base & 63) == 0, "i386 fault_frame not 64-byte aligned: 0x%lx", (unsigned long)ff_base);
         uintptr_t delta = (uintptr_t)top - ff_base;
-        CHECK(delta >= 0x320 && delta <= 0x340, "i386 fault_frame delta 0x%lx outside [0x320, 0x340] (red-zone waste?)",
+        CHECK(delta >= 0x480 && delta < 0x4c0, "i386 fault_frame delta 0x%lx outside [0x480, 0x4c0) (red-zone waste?)",
               (unsigned long)delta);
 #endif
         VirtualFree(mem, 0, MEM_RELEASE);
@@ -219,7 +221,7 @@ static void test_fault_frame_placement_and_guard(void)
 
 #ifdef _WIN64
     /* 2c. x64 exact 2-page tight stack [4 KiB PAGE_NOACCESS, 4 KiB PAGE_READWRITE]:
-     * RSP = high_page + 0x590 + 0x40 -> ff lands at high_page + 0x40 (inside high_page).
+     * RSP = high_page + 0x700 (the frame with its XSTATE, Wave 824) + 0x40 -> ff lands at high_page + 0x40 (inside high_page).
      * Old code (RSP - 256 - sizeof(fault_frame)) & ~63 put ff at high_page - 0xC0 inside PAGE_NOACCESS! */
     typedef LONG (WINAPI *sip_fn)(HANDLE, ULONG, void *, ULONG);
     typedef struct { ULONG version, reserved; void *cb; } ICB;
@@ -234,7 +236,7 @@ static void test_fault_frame_placement_and_guard(void)
             DWORD oldp = 0;
             CHECK(VirtualProtect(two, 4096, PAGE_NOACCESS, &oldp), "VirtualProtect low page failed");
             BYTE *high = two + 4096;
-            BYTE *tight_sp = high + 0x590 + 0x40;
+            BYTE *tight_sp = high + 0x700 + 0x40;
 
             g_tight_kued = (uintptr_t)kued;
             g_tight_hits = 0;

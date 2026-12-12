@@ -571,7 +571,8 @@ static void test_time_context_heap_tp_actctx_misc(void)
     CHECK(pInitExt(xbuf, xflags, &cex) == 0 && cex != NULL, "RtlInitializeExtendedContext");
     ULONG leg_len = 0;
     CONTEXT *lc = (CONTEXT *)pLocLeg(cex, &leg_len);
-    CHECK(lc != NULL && leg_len == sizeof(CONTEXT), "RtlLocateLegacyContext");
+    /* (32-bit without CONTEXT_EXTENDED_REGISTERS: the legacy part ends at ExtendedRegisters, 0xcc, as Windows) */
+    CHECK(lc != NULL && leg_len == (sizeof(void *) == 8 ? sizeof(CONTEXT) : 0xcc), "RtlLocateLegacyContext");
     pSetMask(cex, 0x4);
     CHECK(pGetMask(cex) == 0x4, "RtlSet/GetExtendedFeaturesMask");
     CONTEXT c1 = {0}, c2 = {0};

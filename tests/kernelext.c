@@ -6248,9 +6248,296 @@ static void test_xstate_consistency_817(void)
         CHECK(!pSetMask(c, 4) && GetLastError() == ERROR_NOT_SUPPORTED);
         CHECK(pSetMask(c, 3));
         DWORD n = 1;
-        CHECK(pLocate(c, 2, &n) == NULL && n == 0);
+        CHECK(pLocate(c, 2, &n) == NULL && n == 1);   /* (no XSTATE in it: the length is left, as Windows) */
         CHECK(pLocate(c, 1, &n) != NULL && n == (sizeof(void *) == 8 ? 256u : 128u));
     }
+}
+
+/* Wave 824: both CONTEXT layouts (x64, x86) in ntdll's extended context functions, as Windows takes them in either
+ * process (a debugger of a WOW64 thread): length, InitializeExtendedContext (only the flags written), RtlCopyContext
+ * by parts and its errors; KUSER_SHARED_DATA.XState as GetEnabledXStateFeatures reports it. */
+static void test_ctx_layouts_824(void)
+{
+    HMODULE nt = GetModuleHandleA("ntdll.dll");
+    NTSTATUS (WINAPI *pLen)(ULONG, ULONG *) = (void *)GetProcAddress(nt, "RtlGetExtendedContextLength");
+    NTSTATUS (WINAPI *pInitEx)(void *, ULONG, void **) = (void *)GetProcAddress(nt, "RtlInitializeExtendedContext");
+    NTSTATUS (WINAPI *pCopy)(void *, DWORD, void *) = (void *)GetProcAddress(nt, "RtlCopyContext");
+    NTSTATUS (WINAPI *pCopyEx)(void *, ULONG, void *) = (void *)GetProcAddress(nt, "RtlCopyExtendedContext");
+    DWORD64 (WINAPI *pGetEnabled)(void) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "GetEnabledXStateFeatures");
+    CHECK(pLen && pInitEx && pCopy && pCopyEx && pGetEnabled);
+    if (!pLen || !pInitEx || !pCopy || !pCopyEx || !pGetEnabled) return;
+    static const struct { ULONG arch, size, legacy, align, flags_off, int_off; } L[2] = {
+        { 0x100000, 0x4d0, 0x4d0, 15, 0x30, 0x78 /* Rax */ },
+        { 0x10000, 0x2cc, 0xcc, 3, 0, 0xb0 /* Eax */ },
+    };
+    const NTSTATUS inval = (NTSTATUS)0xC000000D;
+    static __attribute__((aligned(16))) BYTE a[0x1000], b[0x1000];
+    for (int i = 0; i < 2; i++) {
+        ULONG len = 0xdead, arch = L[i].arch, fo = L[i].flags_off, io = L[i].int_off;
+        CHECK(pLen(arch | 2, &len) == 0 && len == L[i].size + 0x20 + L[i].align);
+        len = 0xdead;
+        CHECK(pLen(arch | 0x100, &len) == inval && len == 0xdead);
+        memset(a, 0xcc, sizeof a);
+        memset(b, 0xdd, sizeof b);
+        void *ea = NULL, *eb = NULL;
+        CHECK(pInitEx(a, arch | 2, &ea) == 0 && (BYTE *)ea == a + L[i].size);
+        CHECK(*(DWORD *)(a + fo) == (arch | 2) && a[io] == 0xcc);   /* only the flags: the registers are left */
+        CHECK(ea && ((LONG *)ea)[2] == -(LONG)L[i].size && ((DWORD *)ea)[3] == L[i].legacy);   /* its Legacy chunk */
+        CHECK(pInitEx(b, arch | 2, &eb) == 0);
+        *(DWORD *)(b + fo) = arch;
+        memset(a + io, 0x11, 4);
+        CHECK(pCopy(b, arch | 2, a) == 0 && !memcmp(b + io, a + io, 4) && *(DWORD *)(b + fo) == (arch | 2));
+        CHECK(pCopy(b, arch | 2 | 0x100, a) == inval);   /* a part no CONTEXT has */
+        *(DWORD *)(b + fo) = 0;
+        CHECK(pCopy(b, arch | 2, a) == inval && *(DWORD *)(b + fo) == 0);   /* a destination of no architecture */
+        CHECK(pCopyEx(eb, arch | 2 | 0x100, ea) == inval);
+    }
+    ULONG len = 0xdead;
+    CHECK(pLen(0x110000 | 2, &len) == inval && len == 0xdead);   /* two architectures */
+    CHECK(*(volatile ULONG64 *)(ULONG_PTR)0x7ffe03d8 == pGetEnabled());   /* KUSER_SHARED_DATA.XState.EnabledFeatures */
+}
+
+/* Wave 824: AVX in contexts. The XState layout (InitializeContext{,2}, LocateXStateFeature, the masks, CopyContext),
+ * a suspended thread's live YMM upper halves through Get/SetThreadContext (and kept when a Set has no AVX in it),
+ * the calling thread's, and an exception's context: CONTEXT_XSTATE with the YMM upper halves, loaded on continue. */
+#ifdef _WIN64
+#define YMM_N 16
+#define XS_ARCH CONTEXT_AMD64
+#else
+#define YMM_N 8
+#define XS_ARCH CONTEXT_i386
+#endif
+#define XS_FLAG (XS_ARCH | 0x40)
+#define XS_FULL (XS_ARCH | 0x7)
+typedef struct { DWORD64 Mask, CompactionMask, Reserved[6]; } xs_hdr;
+typedef struct { struct { LONG Offset; DWORD Length; } All, Legacy, XState; } xs_cex;   /* CONTEXT_EX's chunks */
+static __attribute__((aligned(32))) unsigned char ymm_in[YMM_N][32], ymm_out[YMM_N][32];
+static volatile LONG ymm_ready, ymm_go;
+/* the registers' upper halves only (the CONTEXT has the lower ones) */
+static void ymm_fill(unsigned char (*v)[32], unsigned seed)
+{
+    for (int r = 0; r < YMM_N; r++) for (int i = 0; i < 32; i++) v[r][i] = (unsigned char)(seed + r * 32 + i);
+}
+#ifdef _WIN64
+#define YMM_ALL(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11) X(12) X(13) X(14) X(15)
+#define YMM_CLOB , "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"
+#else
+#define YMM_ALL(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7)
+#define YMM_CLOB   /* (no SSE in 32-bit test code: the compiler keeps nothing in them) */
+#endif
+#define YMM_LD(n) "vmovdqu " #n "*32(%0), %%ymm" #n "\n"
+#define YMM_ST(n) "vmovdqu %%ymm" #n ", " #n "*32(%2)\n"
+/* loads ymm_in, says so, spins without a call until ymm_go, stores the registers into ymm_out */
+static DWORD WINAPI ymm_worker(void *arg)
+{
+    (void)arg;
+    __asm__ volatile(YMM_ALL(YMM_LD)
+                     "movl $1, (%1)\n"
+                     "1: pause\n cmpl $0, (%3)\n je 1b\n"
+                     YMM_ALL(YMM_ST)
+                     "vzeroupper\n"
+                     : : "r"(ymm_in), "r"(&ymm_ready), "r"(ymm_out), "r"(&ymm_go) : "memory" YMM_CLOB);
+    return 0;
+}
+static unsigned char *xs_ctx(DWORD flags, ULONG64 mask, CONTEXT **c)
+{
+    BOOL (WINAPI *pInit2)(void *, DWORD, CONTEXT **, DWORD *, ULONG64) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "InitializeContext2");
+    DWORD len = 0;
+    if (pInit2(NULL, flags, NULL, &len, mask) || GetLastError() != ERROR_INSUFFICIENT_BUFFER) return NULL;
+    unsigned char *buf = malloc(len);
+    if (buf && !pInit2(buf, flags, c, &len, mask)) { free(buf); buf = NULL; }
+    return buf;
+}
+static LONG CALLBACK xs_veh(EXCEPTION_POINTERS *ep)
+{
+    if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_BREAKPOINT) return EXCEPTION_CONTINUE_SEARCH;
+    CONTEXT *c = ep->ContextRecord;
+    void *(WINAPI *pLocate)(CONTEXT *, DWORD, DWORD *) = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), "LocateXStateFeature");
+    DWORD n = 0;
+    unsigned char *y = (c->ContextFlags & XS_FLAG) == XS_FLAG ? pLocate(c, 2, &n) : NULL;
+    xs_hdr *h = y ? (xs_hdr *)(y - 64) : NULL;
+    ymm_ready = y && n == 256 && (h->Mask & 4) && !((ULONG_PTR)h & 63) && !memcmp(y, ymm_in[0] + 16, 16);
+    if (y) for (int r = 0; r < YMM_N; r++) memset(y + r * 16, 0x40 + r, 16);   /* what the thread goes on with */
+#ifdef _WIN64
+    if (*(BYTE *)c->Rip == 0xcc) c->Rip++;
+#else
+    if (*(BYTE *)c->Eip == 0xcc) c->Eip++;
+#endif
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+static void test_xstate_avx_824(void)
+{
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    DWORD64 (WINAPI *pGetEnabled)(void) = (void *)GetProcAddress(k32, "GetEnabledXStateFeatures");
+    BOOL (WINAPI *pInit)(void *, DWORD, CONTEXT **, DWORD *) = (void *)GetProcAddress(k32, "InitializeContext");
+    BOOL (WINAPI *pSetMask)(CONTEXT *, DWORD64) = (void *)GetProcAddress(k32, "SetXStateFeaturesMask");
+    BOOL (WINAPI *pGetMask)(CONTEXT *, DWORD64 *) = (void *)GetProcAddress(k32, "GetXStateFeaturesMask");
+    void *(WINAPI *pLocate)(CONTEXT *, DWORD, DWORD *) = (void *)GetProcAddress(k32, "LocateXStateFeature");
+    BOOL (WINAPI *pCopy)(CONTEXT *, DWORD, CONTEXT *) = (void *)GetProcAddress(k32, "CopyContext");
+    NTSTATUS (WINAPI *pRtlLen)(ULONG, ULONG *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlGetExtendedContextLength");
+    CHECK(pGetEnabled && pInit && pSetMask && pGetMask && pLocate && pCopy && pRtlLen);
+    if (!pGetEnabled || !pInit || !pSetMask || !pGetMask || !pLocate || !pCopy || !pRtlLen) return;
+    unsigned ca, cb, cc, cd, xlo = 0, xhi = 0;
+    __asm__ volatile("cpuid" : "=a"(ca), "=b"(cb), "=c"(cc), "=d"(cd) : "a"(1), "c"(0));
+    if (cc & (1u << 27)) __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));   /* OSXSAVE: XCR0 */
+    BOOL avx_cpu = (cc & (1u << 28)) && (xlo & 6) == 6;
+    CHECK(!!(pGetEnabled() & 4) == avx_cpu);
+    CHECK(!!(pGetEnabled() & 4) == !!IsProcessorFeaturePresent(39 /* PF_AVX_INSTRUCTIONS_AVAILABLE */));
+    if (!(pGetEnabled() & 4)) { printf("kernelext: no AVX, XState round trips skipped\n"); return; }
+
+    /* the layout and its errors */
+    ULONG rl = 0;
+    DWORD len = 0xdead;
+    CHECK(pRtlLen(XS_FULL | XS_FLAG, &rl) == 0);
+    SetLastError(0);
+    CHECK(!pInit(NULL, XS_FULL | XS_FLAG, NULL, &len) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len == rl);
+    len = 0xdead;
+    SetLastError(0);
+    CHECK(!pInit(NULL, 0x7 | 0x40, NULL, &len) && GetLastError() == ERROR_INVALID_PARAMETER && len == 0xdead);   /* no architecture */
+    SetLastError(0);
+    CHECK(!pInit(NULL, XS_FULL, NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    static __attribute__((aligned(64))) unsigned char buf[8192];
+    CONTEXT *c = (CONTEXT *)(ULONG_PTR)1;
+    len = rl - 1;
+    SetLastError(0);
+    CHECK(!pInit(buf, XS_FULL | XS_FLAG, &c, &len) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && len == rl && c == (CONTEXT *)(ULONG_PTR)1);
+    len = sizeof buf;
+    CHECK(pInit(buf + 3, XS_FULL | XS_FLAG, &c, &len) && len == rl && !((ULONG_PTR)c & (sizeof(void *) == 8 ? 15 : 3)));
+    DWORD n = 0;
+    unsigned char *y = pLocate(c, 2, &n);
+    xs_hdr *h = (xs_hdr *)(y - 64);
+    CHECK(y && n == 256 && !((ULONG_PTR)h & 63) && y + 256 <= buf + 3 + rl);
+    CHECK(h->Mask == 0 && (h->CompactionMask == 0 || h->CompactionMask == (0x8000000000000000ull | 7)));
+    CHECK(pLocate(c, 1, &n) != NULL && n == YMM_N * 16u && pLocate(c, 0, &n) != NULL && n == 160);
+    CHECK(pLocate(c, 3, &n) == NULL);   /* MPX: not enabled */
+    DWORD64 m = 0;
+    CHECK(pSetMask(c, 4) && pGetMask(c, &m) && (m & 4) && h->Mask == 4);
+    CHECK(pSetMask(c, 4 | (1ull << 5)) && h->Mask == 4);   /* AVX-512 is not enabled: masked off, as Windows */
+    CHECK(pSetMask(c, 0) && h->Mask == 0 && pGetMask(c, &m) && !(m & 4));
+    /* InitializeContext2 without AVX in the compaction mask: no room for it */
+    CONTEXT *c2 = NULL;
+    unsigned char *b2 = xs_ctx(XS_FULL | XS_FLAG, 3, &c2);
+    n = 0;
+    CHECK(b2 && c2 && pLocate(c2, 2, &n) == NULL && n == 256);
+    free(b2);
+    /* a context without CONTEXT_XSTATE takes no XSTATE feature */
+    CONTEXT *plain = NULL;
+    len = sizeof buf;
+    static unsigned char pbuf[4096];
+    CHECK(pInit(pbuf, XS_FULL, &plain, &len) && plain);
+    n = 0x1234;
+    SetLastError(0);
+    CHECK(plain && !pSetMask(plain, 4) && GetLastError() == ERROR_NOT_SUPPORTED);
+    CHECK(plain && pLocate(plain, 2, &n) == NULL && n == 0x1234);
+    /* CopyContext: the AVX part with it; a destination without XSTATE is too small */
+    CONTEXT *d = NULL;
+    unsigned char *db = xs_ctx(XS_FULL | XS_FLAG, ~0ull, &d);
+    CHECK(db && d);
+    if (db && d) {
+        pSetMask(c, 4);
+        memset(y, 0x5a, 256);
+        CHECK(pCopy(d, XS_FULL | XS_FLAG, c));
+        unsigned char *dy = pLocate(d, 2, &n);
+        CHECK(dy && ((xs_hdr *)(dy - 64))->Mask == 4 && dy[0] == 0x5a && dy[255] == 0x5a);
+        SetLastError(0);
+        CHECK(plain && !pCopy(plain, XS_FULL | XS_FLAG, c) && GetLastError() == ERROR_MORE_DATA);
+        free(db);
+    }
+
+    /* a suspended thread: its live YMM upper halves, as a CoreCLR-style context (InitializeContext2) shows them */
+    ymm_fill(ymm_in, 1);
+    ymm_ready = ymm_go = 0;
+    HANDLE th = CreateThread(NULL, 0, ymm_worker, NULL, 0, NULL);
+    CHECK(th != NULL);
+    if (!th) return;
+    while (!ymm_ready) Sleep(1);
+    CHECK(SuspendThread(th) == 0);
+    CONTEXT *tc = NULL;
+    unsigned char *tb = xs_ctx(CONTEXT_FULL | XS_FLAG, 7, &tc);
+    CHECK(tb && tc && pSetMask(tc, 4));
+    unsigned char *ty = tb && tc ? pLocate(tc, 2, &n) : NULL;
+    CHECK(ty != NULL);
+    if (!ty) { ymm_go = 1; ResumeThread(th); WaitForSingleObject(th, 5000); CloseHandle(th); free(tb); return; }
+    xs_hdr *th_h = (xs_hdr *)(ty - 64);
+    CHECK(GetThreadContext(th, tc) && (th_h->Mask & 4));
+    int same = 1;
+    for (int r = 0; r < YMM_N; r++) same &= !memcmp(ty + r * 16, ymm_in[r] + 16, 16);
+    CHECK(same);
+    /* a Set without CONTEXT_XSTATE, or with it and no AVX in the Mask, leaves them */
+    tc->ContextFlags = CONTEXT_INTEGER;
+    CHECK(SetThreadContext(th, tc));
+    tc->ContextFlags = CONTEXT_FULL | XS_FLAG;
+    th_h->Mask = 0;
+    memset(ty, 0, 256);
+    CHECK(SetThreadContext(th, tc));
+    memset(ty, 0xee, 256);
+    th_h->Mask = 4;
+    th_h->CompactionMask = th_h->CompactionMask ? 0x8000000000000004ull : 0;
+    CHECK(GetThreadContext(th, tc) && (th_h->Mask & 4) && !memcmp(ty, ymm_in[0] + 16, 16));
+    /* a Set with AVX: the thread goes on with these */
+    unsigned char want[YMM_N][16];
+    for (int r = 0; r < YMM_N; r++) memset(want[r], 0x70 + r, 16);
+    memcpy(ty, want, sizeof want);
+    th_h->Mask = 4;
+    CHECK(SetThreadContext(th, tc));
+    memset(ty, 0, 256);
+    CHECK(GetThreadContext(th, tc) && (th_h->Mask & 4) && !memcmp(ty, want, sizeof want));
+    /* too small an XSTATE: ERROR_MORE_DATA with the header written; too large: ERROR_INVALID_PARAMETER */
+    xs_cex *tex = (xs_cex *)(tc + 1);
+    DWORD keep = tex->XState.Length;
+    tex->XState.Length = 64;
+    SetLastError(0);
+    CHECK(!GetThreadContext(th, tc) && GetLastError() == ERROR_MORE_DATA && (th_h->Mask & 4));
+    tex->XState.Length = keep + 64;
+    SetLastError(0);
+    CHECK(!GetThreadContext(th, tc) && GetLastError() == ERROR_INVALID_PARAMETER);
+    SetLastError(0);
+    CHECK(!SetThreadContext(th, tc) && GetLastError() == ERROR_INVALID_PARAMETER);
+    tex->XState.Length = keep;
+    ymm_go = 1;
+    CHECK(ResumeThread(th) == 1);
+    CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0);
+    CloseHandle(th);
+    same = 1;
+    for (int r = 0; r < YMM_N; r++) same &= !memcmp(ymm_out[r] + 16, want[r], 16) && !memcmp(ymm_out[r], ymm_in[r], 16);
+    CHECK(same);
+
+    /* the calling thread: GetThreadContext reports and keeps them (as a system call does) */
+    memset(ty, 0, 256);
+    th_h->Mask = 4;
+    th_h->CompactionMask = th_h->CompactionMask ? 0x8000000000000004ull : 0;
+    tc->ContextFlags = CONTEXT_FULL | XS_FLAG;
+    ymm_fill(ymm_in, 9);
+    BOOL ok;
+    __asm__ volatile("vmovdqu (%0), %%ymm0" : : "r"(ymm_in[0]) : "memory" YMM_CLOB);
+    ok = GetThreadContext(GetCurrentThread(), tc);
+    CHECK(ok && (th_h->Mask & 4));
+#ifdef _WIN64
+    CHECK(!memcmp(ty, ymm_in[0] + 16, 16));   /* (32-bit: the runtime's code ran before it looked) */
+#endif
+    __asm__ volatile("vzeroupper" ::: "memory" YMM_CLOB);
+    free(tb);
+
+    /* an exception: its context has CONTEXT_XSTATE with the YMM upper halves; a handler's change applies on continue */
+    void *veh = AddVectoredExceptionHandler(1, xs_veh);
+    CHECK(veh != NULL);
+    ymm_fill(ymm_in, 33);
+    ymm_ready = 0;
+    __asm__ volatile(YMM_ALL(YMM_LD)
+                     "int3\n"
+                     "nop\n"
+                     YMM_ALL(YMM_ST)
+                     "vzeroupper\n"
+                     : : "r"(ymm_in), "r"(0), "r"(ymm_out) : "memory" YMM_CLOB);
+    RemoveVectoredExceptionHandler(veh);
+    CHECK(ymm_ready);
+    same = 1;
+    for (int r = 0; r < YMM_N; r++) {
+        unsigned char v[16];
+        memset(v, 0x40 + r, 16);
+        same &= !memcmp(ymm_out[r] + 16, v, 16) && !memcmp(ymm_out[r], ymm_in[r], 16);
+    }
+    CHECK(same);
 }
 
 static void test_context_and_ordinals_364(void)
@@ -7230,6 +7517,8 @@ int main(int argc, char **argv)
     test_wave_b1_core();
     test_context_and_ordinals_364();
     test_xstate_consistency_817();
+    test_xstate_avx_824();
+    test_ctx_layouts_824();
     if (!fails) printf("KERNELEXT OK\n");
     return fails;
 }

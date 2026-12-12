@@ -936,7 +936,8 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3, 
 /* step_at_rip: with the trap flag in the context the single step is reported at Rip itself, before its first
  * instruction, as a system call's return does it (SetThreadContext on the calling thread); NtContinue and
  * RtlRestoreContext step one instruction (Wine's ntdll exception tests, test_single_step_address). */
-static void __attribute__((noreturn)) restore_context(CONTEXT *ctx, EXCEPTION_RECORD *rec, bool step_at_rip)
+/* ymmh: the YMM upper halves to load (tt_xstate_ymm_in), NULL: they stay as they are */
+static void __attribute__((noreturn)) restore_context(CONTEXT *ctx, EXCEPTION_RECORD *rec, bool step_at_rip, const uint8_t *ymmh)
 {
     alignas(16) CONTEXT safe_ctx;
     memcpy(&safe_ctx, ctx, sizeof safe_ctx);
@@ -992,12 +993,20 @@ static void __attribute__((noreturn)) restore_context(CONTEXT *ctx, EXCEPTION_RE
      * the flags so that the trap comes after the first instruction there (a popf would trap one instruction early) */
     if ((safe_ctx.ContextFlags & (CONTEXT_AMD64 | 0x10u)) == (CONTEXT_AMD64 | 0x10u)) tt_dr_restore(&safe_ctx);   /* debug registers the handler (or a debugger) changed in the context */
     tt_syscall_pc_set((uintptr_t)safe_ctx.Rip);
+    /* last before the asm, no host code after it: its fxrstor sets the lower halves and keeps these */
+    if (ymmh) tt_ymmh_load(ymmh);
     /* M-1: always restore via iretq on the current stack so 0 bytes below safe_ctx.Rsp are ever written
      * (and TF/RF single-step/HW-breakpoint semantics work uniformly for every NtContinue/RtlRestoreContext). */
     tt_restore_context_iret(&safe_ctx, step_at_rip && (safe_ctx.EFlags & 0x100));
 }
-extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *rec) { restore_context(ctx, rec, false); }
-void __attribute__((noreturn)) tt_restore_context_step(CONTEXT *ctx) { restore_context(ctx, NULL, true); }   /* syscall.cpp */
+/* a CONTEXT_XSTATE context's YMM upper halves (the XSTATE behind its CONTEXT_EX) go back with it */
+extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *ctx, EXCEPTION_RECORD *rec)
+{
+    alignas(16) uint8_t ymmh[256];
+    NTSTATUS st;
+    restore_context(ctx, rec, false, tt_xstate_ymm_in(ctx, ymmh, &st));
+}
+void __attribute__((noreturn)) tt_restore_context_step(CONTEXT *ctx, const uint8_t *ymmh) { restore_context(ctx, NULL, true, ymmh); }   /* syscall.cpp */
 
 static bool stack_ok(DWORD64 frame)
 {
@@ -1692,11 +1701,13 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
      * tag 2 tracks Windows x64 NestedFrame + runaway guard for nested Phase-1 exceptions. */
     dispatch_frame df;
     df.raise_ctx = *orig;
+    df.raise_ctx.ContextFlags &= ~0x40u;   /* copies have no XSTATE behind them (unwind contexts never do, as on Windows) */
     df.p1_caller = NULL;
     df.nested_frame = 0;
     df.nested_in = false;
     if (ddepth < MAX_NEST) dstack[ddepth++] = (CONTEXT *)((uintptr_t)&df | 2);
     CONTEXT ctx = *orig, next;
+    ctx.ContextFlags &= ~0x40u;
     /* A fault of host code: the host frames come first. A tt_seh_guard among them (host code only between the fault and
      * the guard: marshalling that reads the program's pointers) takes it at the guard's own nesting, then the program's
      * frames from 'resume'. Bug: 'resume' counted as a nesting level, so such a guard never matched and the handlers
@@ -2044,10 +2055,11 @@ static CDECL EXCEPTION_DISPOSITION crt___C_specific_handler(EXCEPTION_RECORD *re
 /* ------------------------------------------------------------------ hardware faults */
 
 /* Windows' layout at KiUserExceptionDispatcher (code that reads it from an instrumentation callback, instrcb.cpp): the
- * CONTEXT at rsp, a CONTEXT_EX after it, the EXCEPTION_RECORD at rsp + 0x4f0 */
+ * CONTEXT at rsp, a CONTEXT_EX after it, the EXCEPTION_RECORD at rsp + 0x4f0, with AVX the XSTATE behind it */
 struct ctx_ex_part { LONG Offset; DWORD Length; };
-typedef struct { CONTEXT ctx; struct ctx_ex_part all, legacy, xstate; DWORD64 pad; EXCEPTION_RECORD rec; } fault_frame;
-static_assert(sizeof(CONTEXT) == 0x4d0 && offsetof(fault_frame, rec) == FAULT_FRAME_REC && FAULT_FRAME_REC == 0x4f0, "KiUserExceptionDispatcher's stack");
+typedef struct { CONTEXT ctx; struct ctx_ex_part all, legacy, xstate; DWORD64 pad; EXCEPTION_RECORD rec; alignas(64) uint8_t xs[320]; } fault_frame;
+static_assert(sizeof(CONTEXT) == 0x4d0 && offsetof(fault_frame, rec) == FAULT_FRAME_REC && FAULT_FRAME_REC == 0x4f0 &&
+              offsetof(fault_frame, xs) == 0x5c0, "KiUserExceptionDispatcher's stack");
 
 /* (a breakpoint from the signal handler is an int3: the debugger sees the instruction pointer after it) */
 extern "C" void tt_dispatch_signal(EXCEPTION_RECORD *rec, CONTEXT *ctx) { dispatch_exception(rec, ctx, rec->ExceptionCode == (DWORD)STATUS_BREAKPOINT && rec->NumberParameters == 1); }
@@ -2062,6 +2074,14 @@ extern "C" void tt_ucontext_force_cs64(void *ucv) { ucontext_set_cs((ucontext_t 
 
 static void ucontext_to_context(const ucontext_t *uc, CONTEXT *c);
 void tt_ucontext_to_context(const void *uc, CONTEXT *c) { ucontext_to_context((const ucontext_t *)uc, c); }
+/* the YMM upper halves in a signal frame's XSAVE image (NULL: none there; reading, also: initial state). A ucontext
+ * of getcontext has its FXSAVE image inside (__fpregs_mem) and nothing after it. */
+uint8_t *tt_uc_ymmh(void *ucv, bool write)
+{
+    ucontext_t *uc = (ucontext_t *)ucv;
+    uint8_t *fx = (uint8_t *)uc->uc_mcontext.fpregs;
+    return fx && fx != (uint8_t *)&uc->__fpregs_mem ? tt_fx_ymmh(fx, write) : NULL;
+}
 /* SetThreadContext on a suspended thread: the parts named by ContextFlags go back into the signal frame */
 void tt_context_to_ucontext(const CONTEXT *c, void *ucv)
 {
@@ -2592,7 +2612,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     /* host code has a red zone (SysV), and its fault's frame has the caller's context above it */
     uintptr_t ff_top = (uintptr_t)rsp;
     if (host_fault) ff_top = rsp >= 128 + sizeof(CONTEXT) ? ((ff_top - 128) & ~(uintptr_t)15u) - sizeof(CONTEXT) : 0;
-    uintptr_t ff_addr = (ff_top >= sizeof(fault_frame)) ? ((ff_top - sizeof(fault_frame)) & ~(uintptr_t)15u) : 0;
+    uintptr_t ff_addr = (ff_top >= sizeof(fault_frame)) ? ((ff_top - sizeof(fault_frame)) & ~(uintptr_t)63u) : 0;   /* (the XSTATE: 64-aligned) */
     fault_frame *ff = (fault_frame *)ff_addr;
     size_t ff_len = host_fault ? ff_top + sizeof(CONTEXT) - ff_addr : sizeof(fault_frame);
     void *kued = __atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
@@ -2741,6 +2761,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     ff->legacy = { -(LONG)sizeof(CONTEXT), (DWORD)sizeof(CONTEXT) };
     ff->xstate = { 0, 25 };
     ff->pad = 0;
+    tt_xstate_fault(&ff->ctx, ff->xs, tt_uc_ymmh(uc, false));   /* with AVX: CONTEXT_XSTATE, the YMM upper halves */
     /* continue in KiUserExceptionDispatcher on the faulting thread's own stack, the CONTEXT at rsp. With an
      * instrumentation callback (instrcb.cpp) through it first, r10 = the dispatcher, as Windows' kernel goes there; not
      * for a fault of the callback's own first instruction (gone, or a breakpoint there): Windows would call it again for
@@ -3061,6 +3082,7 @@ void tt_seh_init(void)
         uint32_t m = 0; memcpy(&m, fx + 28, 4);
         if (m) host_mxcsr_mask = m;
     }
+    (void)tt_xstate_flags();   /* known before any context call (seh_asm.S reads it) */
     (void)tt_process::tt_log_fd();
     {
         struct sigaction sd; memset(&sd, 0, sizeof sd);
@@ -3094,13 +3116,14 @@ static NTSTATUS nt_continue_impl(CONTEXT *ctx, bool test_alert, bool deliver_apc
     alignas(16) CONTEXT local_ctx;
     if (!tt_seh_safe_read((uintptr_t)ctx, &local_ctx, sizeof local_ctx))
         return (NTSTATUS)0xC0000005;
+    alignas(16) uint8_t ymmh_buf[256];   /* CONTEXT_XSTATE: the XSTATE behind the program's context, read before APCs run */
+    const uint8_t *ymmh = tt_xstate_ymm_in(ctx, ymmh_buf, &pst);
     if (__builtin_expect(tt_ldr_init_host != nullptr, 0)) {
-        if (CONTEXT *resume = tt_instr_ldr_continue(ctx, cur_sp, ddepth))
-            memcpy(&local_ctx, resume, sizeof local_ctx);
+        if (CONTEXT *resume = tt_instr_ldr_continue(ctx, cur_sp, ddepth)) { memcpy(&local_ctx, resume, sizeof local_ctx); ymmh = NULL; }
     }
     if (test_alert) { typedef NTSTATUS (WINAPI *test_t)(void); if (test_t t = (test_t)tt_builtin_lookup("ntdll", "NtTestAlert")) t(); }
     else if (deliver_apc) tt_run_apcs();
-    tt_RtlRestoreContext(&local_ctx, NULL);
+    restore_context(&local_ctx, NULL, false, ymmh);
 }
 extern "C" WINAPI NTSTATUS tt_NtContinue(CONTEXT *ctx, BOOLEAN alert)
 {

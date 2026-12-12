@@ -596,9 +596,11 @@ static NTSTATUS nt_get_context_thread_impl(HANDLE h, void *ctx, bool probe_ctx, 
     CONTEXT local;
     memcpy(&local, ctx, sizeof local);
     KeepLastError keep;
-    if (!tt_thread_context(h, &local, false, self)) return last_status();
+    tt_ymm y; y.state = 0;   /* CONTEXT_XSTATE: the YMM upper halves into the XSTATE behind the caller's context */
+    bool xs = (local.ContextFlags & (CONTEXT_ARCH | 0x40)) == (CONTEXT_ARCH | 0x40) && (tt_xstate_flags() & TT_XS_AVX);
+    if (!tt_thread_context(h, &local, false, self, xs ? &y : nullptr)) return last_status();
     memcpy(ctx, &local, sizeof local);
-    return ST_SUCCESS;
+    return xs ? tt_xstate_get((CONTEXT *)ctx, y.state ? y.h : nullptr) : ST_SUCCESS;
 }
 NTSTATUS tt_nt_get_context_thread_internal(HANDLE ht, CONTEXT *ctx)
 {
@@ -616,10 +618,14 @@ static NTSTATUS nt_set_context_thread_impl(HANDLE h, const void *ctx, bool probe
     tt::Ref r;
     if (NTSTATUS st = thread_ref(h, r)) return st;
     if (!tt_process_access_ok(h, 0x10 /* THREAD_SET_CONTEXT */)) return ST_ACCESS_DENIED;
+    tt_ymm y;   /* CONTEXT_XSTATE with AVX in its Mask: the YMM upper halves to load (checked before anything applies) */
+    NTSTATUS xst;
+    y.state = tt_xstate_ymm_in((const CONTEXT *)ctx, y.h, &xst) != nullptr;
+    if (xst) return xst;
     CONTEXT local;
     memcpy(&local, ctx, sizeof local);
     KeepLastError keep;
-    return tt_thread_context(h, &local, true, self) ? ST_SUCCESS : last_status();
+    return tt_thread_context(h, &local, true, self, y.state ? &y : nullptr) ? ST_SUCCESS : last_status();
 }
 #ifdef __x86_64__
 /* x64: the exports are seh_asm.S's entries (SELF_CTX_ENTRY). They capture the caller's frame, which is the calling

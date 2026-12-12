@@ -425,6 +425,7 @@ void tt_kuser_init(void)
     put<uint32_t>(0x2D8, 1);                        /* ActiveConsoleId */
     put<uint32_t>(0x2E8, (uint32_t)(tt_phys_total() / 4096));   /* NumberOfPhysicalPages */
     put<uint64_t>(0x2F8, 0xC3);                     /* TestRetInstruction: ret */
+    { extern void tt_xstate_config_to(uint8_t *); tt_xstate_config_to(rw + 0x3D8); }   /* XState (824 bytes, to 0x710) */
     put<int64_t>(0x300, 10000000);                  /* QpcFrequency */
     /* per boot, the same in every process, as on Windows (was random per process): from the host's boot id */
     uint32_t cookie = 0;

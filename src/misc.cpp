@@ -1719,11 +1719,15 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
 }
+DWORD tt_ntstatus_to_dos_error(NTSTATUS s);   /* kernel32.cpp */
 static BOOL get_thread_context(HANDLE h, CONTEXT *c, tt_self_context *self)
 {
     NTSTATUS pst;   /* as NtGetContextThread probes it: a bad or misaligned pointer is ERROR_NOACCESS */
     if (!c || !tt_probe_write_aligned(c, sizeof *c, TT_64 ? 16 : 4, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    BOOL ok = tt_thread_context(h, c, false, self);
+    tt_ymm y; y.state = 0;   /* CONTEXT_XSTATE: the YMM upper halves into the XSTATE behind it */
+    bool xs = (c->ContextFlags & (CONTEXT_ARCH | 0x40)) == (CONTEXT_ARCH | 0x40) && (tt_xstate_flags() & TT_XS_AVX);
+    BOOL ok = tt_thread_context(h, c, false, self, xs ? &y : nullptr);
+    if (ok && xs) if (NTSTATUS st = tt_xstate_get(c, y.state ? y.h : nullptr)) { tt_set_last_error(tt_ntstatus_to_dos_error(st)); ok = FALSE; }
     if (__builtin_expect(tt_debug >= 2, 0)) tt_log("GetThreadContext(%p, flags=%#x) -> %d err=%u\n", h, (unsigned)c->ContextFlags, ok, ok ? 0u : (unsigned)tt_get_last_error());
     return ok;
 }
@@ -1732,7 +1736,11 @@ static BOOL set_thread_context(HANDLE h, const CONTEXT *c, tt_self_context *self
     NTSTATUS pst;   /* as NtSetContextThread probes it (bug: a bad pointer was read) */
     if (!c || !tt_probe_read_aligned(c, sizeof *c, TT_64 ? 16 : 4, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (h == (HANDLE)(LONG_PTR)-2 && c->ContextFlags == (CONTEXT_ARCH | 0x10u)) { tt_dr_set(tt_current(), c); return TRUE; }   /* its own debug registers */
-    BOOL ok = tt_thread_context(h, (CONTEXT *)c, true, self);
+    tt_ymm y;   /* CONTEXT_XSTATE with AVX in its Mask: the YMM upper halves to load (checked before anything applies) */
+    NTSTATUS xst;
+    y.state = tt_xstate_ymm_in(c, y.h, &xst) != nullptr;
+    if (xst) { tt_set_last_error(tt_ntstatus_to_dos_error(xst)); return FALSE; }
+    BOOL ok = tt_thread_context(h, (CONTEXT *)c, true, self, y.state ? &y : nullptr);
     if (__builtin_expect(tt_debug >= 2, 0)) tt_log("SetThreadContext(%p, flags=%#x) -> %d err=%u\n", h, (unsigned)c->ContextFlags, ok, ok ? 0u : (unsigned)tt_get_last_error());
     return ok;
 }

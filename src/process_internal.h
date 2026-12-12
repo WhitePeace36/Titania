@@ -86,7 +86,7 @@ bool suspend_signal(tt_thread *t);
 DWORD suspend_thread(tt_thread *t, bool locked, DWORD *err = NULL);
 void suspend_wait(tt_thread *t, uint32_t gen, uint64_t start, uint64_t seen);
 void susp_release(tt_thread *t);
-DWORD thread_context(tt_thread *t, CONTEXT *c, bool set);
+DWORD thread_context(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm = nullptr);
 tt_thread *thread_from_handle(HANDLE h, tt::Ref &ref);
 bool thread_from_handle_ok(HANDLE h);
 void thread_list_remove(tt_thread *t);

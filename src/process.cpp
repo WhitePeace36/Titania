@@ -996,6 +996,14 @@ extern "C" WINAPI void __attribute__((noreturn)) tt_RtlRestoreContext(CONTEXT *,
 #else
 extern "C" void __attribute__((noreturn)) tt_restore_context32_iret(CONTEXT *);
 #endif
+/* the YMM upper halves a SetThreadContext gave the thread before its start (process_suspend.cpp), at its entry call.
+ * shortcut: host code on the way to the entry (tt_call_entry's, thread_start_at's) may still clear them (glibc's
+ * vzeroupper); upgrade if a program needs them at its first instruction. */
+static void start_ymm(tt_thread *t)
+{
+    if (t->susp_ymm & 2) tt_ymmh_load(t->susp_ymmh);
+    t->susp_ymm = 0;
+}
 static void __attribute__((noreturn)) thread_start_at(const CONTEXT *c)
 {
     if (c->EFlags & 0x10100u) {
@@ -1218,6 +1226,7 @@ static void *thread_trampoline(void *p)
                     if (moved) {
                         /* on the stack this thread was given, a return ends the thread (Windows has no return address there) */
                         if ((uintptr_t)ic->TT_CTX_SP == t->init_sp) *(void **)t->init_sp = (void *)tt_thread_start_ret;
+                        start_ymm(t);
                         thread_start_at(ic);
                     } else if (ic->EFlags & 0x100u) {
                         alignas(16) CONTEXT sc = *ic;
@@ -1233,6 +1242,7 @@ static void *thread_trampoline(void *p)
                         sc.Eip = (DWORD)(uintptr_t)start;
                         sc.Esp = (DWORD)sp;
 #endif
+                        start_ymm(t);
                         thread_start_at(&sc);
                     }
                 }
@@ -1240,14 +1250,18 @@ static void *thread_trampoline(void *p)
                 if (!is_host_titania_code((const void *)start)) {
                     if (void *ew = tt_ntdll_entry_thunk()) {
                         memset((void *)t->init_sp, 0, 0x100);
+                        start_ymm(t);
                         code = tt_call_guest_thread_x64(ew, (void *)start, arg, tt_k32_btit_thunk(), t->init_sp, &guest_entry_host_rsp);
                     } else {
+                        start_ymm(t);
                         code = tt_call_entry(start, arg, t->crt_kind ? TT_ENTRY_BEGINTHREAD : TT_ENTRY_THREAD);
                     }
                 } else {
+                    start_ymm(t);
                     code = tt_call_entry(start, arg, t->crt_kind ? TT_ENTRY_BEGINTHREAD : TT_ENTRY_THREAD);
                 }
 #else
+                start_ymm(t);
                 code = tt_call_entry(start, arg, t->crt_kind ? TT_ENTRY_BEGINTHREAD : TT_ENTRY_THREAD);
 #endif
                 if (t->crt_kind == 2) { tt_crt_close_own(t); code = 0; }

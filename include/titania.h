@@ -565,6 +565,8 @@ typedef struct tt_thread {
     uint32_t susp_req;              /* suspend request generation */
     uint32_t susp_in;               /* 1 while the thread sits in the suspend handler with susp_ctx saved */
     CONTEXT *susp_ctx;              /* its registers while suspended (16-byte aligned) */
+    alignas(16) uint8_t susp_ymmh[256]; /* ... their YMM upper halves (also an unstarted thread's, set before its start) */
+    uint8_t susp_ymm;               /* 1: susp_ymmh holds them (0: initial state), 2: a SetThreadContext changed them */
     bool susp_dirty;                /* SetThreadContext changed susp_ctx: apply on resume */
     bool susp_rgn;                  /* this suspension's context was taken inside a no-suspend region (susp_shown) */
     bool susp_seen;                 /* a GetThreadContext returned this suspension's in-region context (it stays the view) */
@@ -1834,8 +1836,20 @@ void tt_dr_set(tt_thread *t, const CONTEXT *c);   /* the debug registers of a co
 /* The calling thread's own context as its GetThreadContext / SetThreadContext call (Nt or kernel32) returns to the
  * program: x64 captures it at the call's entry (seh_asm.S SELF_CTX_ENTRY, syscall.cpp tt_self_context_init); 32-bit
  * has none (NULL). apply: a SetThreadContext changed it, the call leaves through tt_self_context_leave. */
-struct tt_self_context { CONTEXT ctx; uint64_t apply; uint64_t raw_frame; };
-BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self = nullptr);   /* process_suspend.cpp */
+struct tt_self_context { CONTEXT ctx; uint64_t apply; uint64_t raw_frame; alignas(16) uint8_t ymmh[256]; };   /* ymmh: YMM upper halves at entry (TT_XS_AVX) */
+/* the YMM upper halves of a CONTEXT_XSTATE call: Get fills h (state 1; 0: initial state), Set loads h when state is 1 */
+struct tt_ymm { alignas(16) uint8_t h[256]; int state; };
+BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self = nullptr, tt_ymm *ymm = nullptr);   /* process_suspend.cpp */
+/* XState (ntdll_rtl_ext.cpp): AVX (the YMM upper halves) in thread and exception contexts */
+enum { TT_XS_AVX = 1, TT_XS_COMPACT = 2, TT_XS_DONE = 0x80 };
+uint8_t tt_xstate_flags(void);                                           /* TT_XS_*: the host saves YMM, XSAVEC */
+NTSTATUS tt_xstate_get(CONTEXT *c, const uint8_t *ymmh);                 /* a Get's XSTATE part (ymmh NULL: initial) */
+const uint8_t *tt_xstate_ymm_in(const CONTEXT *c, uint8_t *out, NTSTATUS *st);   /* a Set's: what to load, or NULL */
+uint8_t *tt_fx_ymmh(uint8_t *fx, bool write);                            /* a signal frame's AVX area */
+uint8_t *tt_uc_ymmh(void *uc, bool write);                               /* ... of a ucontext (seh.cpp, seh32.cpp) */
+void tt_xstate_fault(CONTEXT *c, uint8_t *xs, const uint8_t *ymmh);      /* a fault's context: CONTEXT_XSTATE */
+void tt_ymmh_save(uint8_t *p);                                           /* the live registers */
+void tt_ymmh_load(const uint8_t *p);
 #ifdef __x86_64__
 void tt_self_context_init(tt_self_context *self);
 void __attribute__((noreturn)) tt_self_context_leave(tt_self_context *self, uint64_t rax);

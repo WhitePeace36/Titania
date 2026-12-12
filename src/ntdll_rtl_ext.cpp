@@ -25,12 +25,11 @@
 #include "timezones.h"
 #include "cab.h"
 #include <algorithm>
+#include <cpuid.h>
 #include <atomic>
 #include <map>
 #include <string>
 #include <vector>
-
-extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
 
 BOOL tt_processor_feature(DWORD f);   /* kernel32_sysinfo.cpp */
 namespace {
@@ -364,12 +363,16 @@ static const XSTATE_CONFIGURATION_ *default_xstate_config(void)
 {
     static XSTATE_CONFIGURATION_ cfg = []() {
         XSTATE_CONFIGURATION_ c = {};
-        c.EnabledFeatures = tt_processor_feature(39) ? 0x7ull : 0x3ull; /* buffer layout incl. the AVX area when XCR0 has YMM; thread contexts carry none (GetEnabledXStateFeatures: 3) */
+        c.EnabledFeatures = (tt_xstate_flags() & TT_XS_AVX) ? 0x7ull : 0x3ull;   /* AVX when XCR0 has YMM, as Windows */
         c.EnabledVolatileFeatures = c.EnabledFeatures;
         c.Size = 512 + 64 + 256; /* FXSAVE + XSAVE_AREA_HEADER + YMM_Hi */
         c.Features[0] = { 0, 160 };
         c.Features[1] = { 160, 256 };
         c.Features[2] = { 576, 256 };
+        unsigned a = 0, b = 0, cx = 0, d = 0;
+        if (__get_cpuid_count(0xd, 1, &a, &b, &cx, &d)) c.ControlFlags = (a & 1) | (a & 2);   /* OptimizedSave (XSAVEOPT), CompactionEnabled (XSAVEC) */
+        c.AllFeatureSize = c.Size;
+        c.AllFeatures[0] = 160; c.AllFeatures[1] = 256; c.AllFeatures[2] = 256;
         return c;
     }();
     return &cfg;
@@ -1395,19 +1398,188 @@ static WINAPI NTSTATUS tt_RtlSetTimeZoneInformation(const void *tz)
 }
 
 /* ================================================================== Extended Context */
+/* XState: features 0/1 (x87, SSE) live in the CONTEXT itself, AVX (2: the upper halves of YMM0-15, YMM0-7 in 32-bit
+ * code, the same 256-byte area) in the XSTATE behind the CONTEXT_EX that follows the CONTEXT. CONTEXT_XSTATE is
+ * supported when the host saves YMM (XCR0), as Windows enables it. With XSAVEC (CPUID 0xD.1 EAX bit 1) Windows uses
+ * the compacted format: CompactionMask is bit 63 and the features the buffer holds (offsets of 0-2 are the same). */
+constexpr ULONG kXState = CONTEXT_ARCH | 0x40u;
+constexpr ULONG kXsMin = sizeof(XSAVE_AREA_HEADER_), kXsAvx = 576 - 512, kXsFull = kXsAvx + 256;
+constexpr ULONG64 kCompacted = 1ull << 63;
+
+extern "C" __attribute__((visibility("hidden"))) uint8_t tt_xstate_avx;   /* seh_asm.S reads TT_XS_AVX */
+uint8_t tt_xstate_avx;
+/* computed once on any thread (cpuid/xgetbv only: also from a signal handler); TT_XS_DONE marks it known */
+uint8_t tt_xstate_flags(void)
+{
+    uint8_t f = __atomic_load_n(&tt_xstate_avx, __ATOMIC_RELAXED);
+    if (__builtin_expect(f, 1)) return f;
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    f = TT_XS_DONE;
+    if (tt_processor_feature(39 /* PF_AVX_INSTRUCTIONS_AVAILABLE: AVX with YMM in XCR0 */)) {
+        f |= TT_XS_AVX;
+        if (__get_cpuid_count(0xd, 1, &a, &b, &c, &d) && (a & 2)) f |= TT_XS_COMPACT;
+    }
+    __atomic_store_n(&tt_xstate_avx, f, __ATOMIC_RELAXED);
+    return f;
+}
+/* KUSER_SHARED_DATA.XState (kuser.cpp): what Windows' kernel publishes there, read by programs directly */
+void tt_xstate_config_to(uint8_t *dst) { memcpy(dst, default_xstate_config(), sizeof(XSTATE_CONFIGURATION_)); }
+static ULONG xs_max_len(void) { return xstate_total_size(default_xstate_config(), ~0ull); }
+
+/* the XSTATE of a CONTEXT_XSTATE context (behind its CONTEXT_EX), checked as the kernel checks it: NULL with *st set
+ * when its XState is out of range, NULL with success when no CONTEXT_EX follows the CONTEXT (its XSTATE part is left
+ * out). shortcut: Windows' kernel likely fails that plain CONTEXT too (STATUS_INVALID_PARAMETER); programs that set the
+ * flag on one keep working (wave_810), upgrade if one depends on the error. */
+static XSAVE_AREA_HEADER_ *ctx_xstate(const CONTEXT *c, ULONG *len, NTSTATUS *st)
+{
+    const CONTEXT_EX_ *exp = (const CONTEXT_EX_ *)(c + 1);
+    CONTEXT_EX_ ex;
+    if (!tt_probe_read_val(exp, &ex, st)) return nullptr;
+    if (ex.Legacy.Offset != -(LONG)sizeof(CONTEXT) || ex.All.Offset != -(LONG)sizeof(CONTEXT)) return nullptr;
+    if (ex.XState.Offset < (LONG)sizeof(CONTEXT_EX_) || ex.XState.Length < kXsMin || ex.XState.Length > xs_max_len()) {
+        *st = ST_INVALID_PARAMETER;
+        return nullptr;
+    }
+    XSAVE_AREA_HEADER_ *xs = (XSAVE_AREA_HEADER_ *)((BYTE *)exp + ex.XState.Offset);
+    if (!tt_probe_read_range(xs, ex.XState.Length, st)) return nullptr;
+    *len = ex.XState.Length;
+    return xs;
+}
+/* Get{Thread}Context's XSTATE part: the features the caller asks for (CompactionMask when compacted, Mask otherwise)
+ * that are not in their initial state. ymmh: the 256 bytes of YMM upper halves, NULL or all zero: initial (as XSAVEOPT
+ * reports it). BUFFER_OVERFLOW: the header is written, the area did not fit (ERROR_MORE_DATA). */
+NTSTATUS tt_xstate_get(CONTEXT *c, const uint8_t *ymmh)
+{
+    if (!(tt_xstate_flags() & TT_XS_AVX)) return ST_SUCCESS;
+    NTSTATUS st = ST_SUCCESS;
+    ULONG len = 0;
+    XSAVE_AREA_HEADER_ *xs = ctx_xstate(c, &len, &st);
+    if (!xs) return st;
+    bool compact = tt_xstate_flags() & TT_XS_COMPACT;
+    XSAVE_AREA_HEADER_ h;
+    memcpy(&h, xs, sizeof h);
+    ULONG64 want = (compact ? h.CompactionMask : h.Mask) & 4;
+    bool used = false;
+    for (unsigned i = 0; ymmh && i < 256 && !used; i++) used = ymmh[i] != 0;
+    memset(&h, 0, sizeof h);
+    h.Mask = used ? want : 0;
+    h.CompactionMask = compact ? kCompacted | want : 0;
+    if (!tt_probe_write_val(xs, h, &st)) return st;
+    if (!h.Mask) return ST_SUCCESS;
+    if (len < kXsFull) return ST_BUFFER_OVERFLOW;
+    if (!tt_probe_write_range((BYTE *)xs + kXsAvx, 256, &st)) return st;
+    memcpy((BYTE *)xs + kXsAvx, ymmh, 256);
+    return ST_SUCCESS;
+}
+/* Set{Thread}Context / NtContinue's XSTATE part: the YMM upper halves to load into out, or NULL (*st an error, or
+ * nothing to load). Only a Mask with AVX loads them (and, compacted, a CompactionMask that holds AVX): a context
+ * without the AVX bit leaves the thread's YMM state as it is. */
+const uint8_t *tt_xstate_ymm_in(const CONTEXT *c, uint8_t *out, NTSTATUS *st)
+{
+    *st = ST_SUCCESS;
+    DWORD f;
+    if (!tt_probe_read_val(&c->ContextFlags, &f, st) || (f & kXState) != kXState || !(tt_xstate_flags() & TT_XS_AVX)) return nullptr;
+    ULONG len = 0;
+    const XSAVE_AREA_HEADER_ *xs = ctx_xstate(c, &len, st);
+    if (!xs) return nullptr;
+    XSAVE_AREA_HEADER_ h;
+    memcpy(&h, xs, sizeof h);
+    if (!(h.Mask & 4) || ((h.CompactionMask & kCompacted) && !(h.CompactionMask & 4))) return nullptr;
+    if (len < kXsFull) { *st = ST_BUFFER_OVERFLOW; return nullptr; }
+    memcpy(out, (const BYTE *)xs + kXsAvx, 256);
+    return out;
+}
+/* a signal frame's XSAVE image, fx its FXSAVE part (Linux' _fpx_sw_bytes at 464 tell what follows): the AVX area,
+ * NULL when the frame has none (or, for reading, AVX is in its initial state). write: marks AVX as present. */
+uint8_t *tt_fx_ymmh(uint8_t *fx, bool write)
+{
+    if (!fx || !(tt_xstate_flags() & TT_XS_AVX)) return nullptr;
+    uint32_t magic, size;
+    uint64_t feat, bv;
+    memcpy(&magic, fx + 464, 4); memcpy(&feat, fx + 472, 8); memcpy(&size, fx + 480, 4);
+    if (magic != 0x46505853u /* FP_XSTATE_MAGIC1 */ || !(feat & 4) || size < 512 + kXsFull) return nullptr;
+    memcpy(&bv, fx + 512, 8);   /* XSTATE_BV: the features the image holds */
+    if (write) { bv |= 4; memcpy(fx + 512, &bv, 8); }
+    return (bv & 4) ? fx + 512 + kXsAvx : nullptr;
+}
+/* a fault's context gets its XSTATE (the signal frame's YMM upper halves, NULL: initial state) at xs, 64-aligned behind
+ * the CONTEXT_EX that follows the CONTEXT: CONTEXT_XSTATE, as Windows' kernel gives it to exception handlers */
+void tt_xstate_fault(CONTEXT *c, uint8_t *xs, const uint8_t *ymmh)
+{
+    if (!(tt_xstate_flags() & TT_XS_AVX)) return;
+    CONTEXT_EX_ *ex = (CONTEXT_EX_ *)(c + 1);
+    XSAVE_AREA_HEADER_ h = {};
+    h.Mask = ymmh ? 4 : 0;
+    h.CompactionMask = (tt_xstate_flags() & TT_XS_COMPACT) ? kCompacted | 4 : 0;
+    memcpy(xs, &h, sizeof h);
+    if (ymmh) memcpy(xs + kXsAvx, ymmh, 256);
+    ex->Legacy = { -(LONG)sizeof(CONTEXT), (ULONG)sizeof(CONTEXT) };
+    ex->XState = { (LONG)(xs - (uint8_t *)ex), kXsFull };
+    ex->All = { -(LONG)sizeof(CONTEXT), (ULONG)sizeof(CONTEXT) + (ULONG)ex->XState.Offset + kXsFull };
+    c->ContextFlags |= kXState;
+}
+/* the live upper halves of YMM0-15 (YMM0-7 in 32-bit code); only with TT_XS_AVX. No host code may run between a
+ * load and the return to the program: glibc's AVX string functions end with vzeroupper. */
+#ifdef __x86_64__
+#define TT_YMM_EACH(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7) X(8) X(9) X(10) X(11) X(12) X(13) X(14) X(15)
+#else
+#define TT_YMM_EACH(X) X(0) X(1) X(2) X(3) X(4) X(5) X(6) X(7)
+#endif
+#define TT_YMM_SAVE(n) "vextractf128 $1, %%ymm" #n ", " #n "*16(%0)\n"
+#define TT_YMM_LOAD(n) "vinsertf128 $1, " #n "*16(%0), %%ymm" #n ", %%ymm" #n "\n"
+__attribute__((noinline)) void tt_ymmh_save(uint8_t *p) { __asm__ volatile(TT_YMM_EACH(TT_YMM_SAVE) : : "r"(p) : "memory"); }
+__attribute__((noinline)) void tt_ymmh_load(const uint8_t *p) { __asm__ volatile(TT_YMM_EACH(TT_YMM_LOAD) : : "r"(p) : "memory"); }
+
+/* the two CONTEXT layouts both architectures' Rtl*ExtendedContext and InitializeContext take (x64 and x86, as
+ * Windows: a 64-bit debugger builds a WOW64 thread's). CONTEXT_EX counts 0x20 bytes for both (Windows 11). */
+/* ranges: where each part of the CONTEXT starts (the flag that copies it, 0: none), up to its size (RtlCopyContext) */
+struct ctx_range { USHORT start, flag; };
+static const ctx_range kRangesAmd64[] = {
+    { 0x34, 0x8 } /* MxCsr */, { 0x38, 0x1 } /* SegCs */, { 0x3a, 0x4 } /* SegDs-Gs */, { 0x42, 0x1 } /* SegSs, EFlags */,
+    { 0x48, 0x10 } /* Dr0-7 */, { 0x78, 0x2 } /* Rax-Rbx */, { 0x98, 0x1 } /* Rsp */, { 0xa0, 0x2 } /* Rbp-R15 */,
+    { 0xf8, 0x1 } /* Rip */, { 0x100, 0x8 } /* FltSave: x87, XMM0-15 */, { 0x2a0, 0 }, { 0x4b0, 0x10 } /* last branch */, { 0x4d0, 0 },
+};
+static const ctx_range kRangesI386[] = {
+    { 0x04, 0x10 } /* Dr0-7 */, { 0x1c, 0x8 } /* FloatSave */, { 0x8c, 0x4 } /* SegGs-Ds */, { 0x9c, 0x2 } /* Edi-Eax */,
+    { 0xb4, 0x1 } /* Ebp-SegSs */, { 0xcc, 0x20 } /* ExtendedRegisters: x87, XMM0-7 */, { 0x1ec, 0 }, { 0x2cc, 0 },
+};
+struct ctx_layout { ULONG arch, supported, size, legacy, align, flags_off; const ctx_range *ranges; };
+static const ctx_layout kLayouts[] = {
+    { 0x00100000u, 0xf800005fu, 0x4d0, 0x4d0, 15, 0x30, kRangesAmd64 },   /* CONTEXT_AMD64: all parts, XSTATE */
+    { 0x00010000u, 0xf800007fu, 0x2cc, 0xcc, 3, 0, kRangesI386 },        /* CONTEXT_i386: legacy part ends at ExtendedRegisters */
+};
+/* the parts flags names, from s to d (both of layout l); d's flags get them */
+static void ctx_copy_ranges(BYTE *d, const BYTE *s, ULONG flags, const ctx_layout *l)
+{
+    ULONG start = 0, df;
+    for (const ctx_range *r = l->ranges;; r++) {
+        if (r->flag & flags) { if (!start) start = r->start; }
+        else if (start) { memcpy(d + start, s + start, r->start - start); start = 0; }
+        if (r->start == l->size) break;
+    }
+    memcpy(&df, d + l->flags_off, 4);
+    df |= flags;
+    memcpy(d + l->flags_off, &df, 4);
+}
+constexpr ULONG kCtxExLen = 0x20;
+static_assert(sizeof(CONTEXT) == (TT_64 ? 0x4d0 : 0x2cc), "CONTEXT layout");
+/* flags' layout, or NULL: no architecture, two of them, or a part that layout has not */
+static const ctx_layout *ctx_layout_of(ULONG flags)
+{
+    for (const ctx_layout &l : kLayouts)
+        if ((flags & 0x001F0000u) == l.arch) return (flags & ~(l.supported | l.arch)) ? nullptr : &l;
+    return nullptr;
+}
 
 static WINAPI NTSTATUS tt_RtlGetExtendedContextLength2(ULONG flags, ULONG *len, ULONG64 compaction_mask)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!len) return ST_INVALID_PARAMETER;
-    const ULONG arch_bits = CONTEXT_ARCH;
-    if ((flags & 0x001F0000u) && (flags & 0x001F0000u) != arch_bits) return ST_INVALID_PARAMETER;
-    constexpr ULONG kXState = CONTEXT_ARCH | 0x40u;
-    ULONG base = (ULONG)sizeof(CONTEXT) + (ULONG)sizeof(CONTEXT_EX_);
-    ULONG need = base + 16u;
-    if ((flags & kXState) == kXState) {
-        const XSTATE_CONFIGURATION_ *cfg = default_xstate_config();
-        need = base + 63u + xstate_total_size(cfg, compaction_mask);
+    const ctx_layout *l = ctx_layout_of(flags);
+    if (!len || !l) return ST_INVALID_PARAMETER;
+    ULONG need = l->size + kCtxExLen + l->align;   /* room to align the CONTEXT (16, 4) */
+    if ((flags & (l->arch | 0x40u)) == (l->arch | 0x40u)) {
+        if (!(tt_xstate_flags() & TT_XS_AVX)) return ST_NOT_SUPPORTED;
+        need = l->size + kCtxExLen + 63u + xstate_total_size(default_xstate_config(), compaction_mask);
     }
     if (!tt_probe_write_val(len, need, &st)) return st;
     return ST_SUCCESS;
@@ -1421,31 +1593,31 @@ static WINAPI NTSTATUS tt_RtlGetExtendedContextLength(ULONG flags, ULONG *len)
 static WINAPI NTSTATUS tt_RtlInitializeExtendedContext2(void *buf, ULONG flags, CONTEXT_EX_ **out_ex, ULONG64 compaction_mask)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!buf || !out_ex) return ST_INVALID_PARAMETER;
-    if ((flags & 0x001F0000u) && (flags & 0x001F0000u) != CONTEXT_ARCH) return ST_INVALID_PARAMETER;
-    constexpr ULONG kAlign = TT_64 ? 15u : 3u;
-    BYTE *aligned = (BYTE *)(((uintptr_t)buf + kAlign) & ~(uintptr_t)kAlign);
-    if (!tt_probe_write_range(aligned, sizeof(CONTEXT) + sizeof(CONTEXT_EX_), &st)) return st;
-    CONTEXT *ctx = (CONTEXT *)aligned;
-    memset(ctx, 0, sizeof(CONTEXT));
-    ctx->ContextFlags = flags;
-    CONTEXT_EX_ *ex = (CONTEXT_EX_ *)(aligned + sizeof(CONTEXT));
-    ex->Legacy.Offset = ex->All.Offset = -(LONG)sizeof(CONTEXT);
-    ex->Legacy.Length = (ULONG)sizeof(CONTEXT);
-    constexpr ULONG kXState = CONTEXT_ARCH | 0x40u;
-    if ((flags & kXState) == kXState) {
+    const ctx_layout *l = ctx_layout_of(flags);
+    if (!buf || !out_ex || !l) return ST_INVALID_PARAMETER;
+    bool xstate = (flags & (l->arch | 0x40u)) == (l->arch | 0x40u);
+    if (xstate && !(tt_xstate_flags() & TT_XS_AVX)) return ST_NOT_SUPPORTED;
+    BYTE *aligned = (BYTE *)(((uintptr_t)buf + l->align) & ~(uintptr_t)l->align);
+    if (!tt_probe_write_range(aligned, l->size + sizeof(CONTEXT_EX_), &st)) return st;
+    /* only the flags: the registers stay as the caller left them (Windows) */
+    memcpy(aligned + l->flags_off, &flags, sizeof flags);
+    CONTEXT_EX_ *ex = (CONTEXT_EX_ *)(aligned + l->size);
+    ex->Legacy.Offset = ex->All.Offset = -(LONG)l->size;
+    ex->Legacy.Length = (flags & 0x20u) ? l->size : l->legacy;
+    if (xstate) {
         const XSTATE_CONFIGURATION_ *cfg = default_xstate_config();
-        BYTE *xs = (BYTE *)(((uintptr_t)ex + sizeof(CONTEXT_EX_) + 63u) & ~(uintptr_t)63u);
+        BYTE *xs = (BYTE *)(((uintptr_t)ex + kCtxExLen + 63u) & ~(uintptr_t)63u);
         ULONG xs_len = xstate_total_size(cfg, compaction_mask);
         if (!tt_probe_write_range(xs, xs_len, &st)) return st;
         memset(xs, 0, xs_len);
+        if (tt_xstate_flags() & TT_XS_COMPACT) ((XSAVE_AREA_HEADER_ *)xs)->CompactionMask = kCompacted | (compaction_mask & cfg->EnabledFeatures);
         ex->XState.Offset = (LONG)(xs - (BYTE *)ex);
         ex->XState.Length = xs_len;
-        ex->All.Length = (ULONG)sizeof(CONTEXT) + (ULONG)ex->XState.Offset + xs_len;
+        ex->All.Length = l->size + (ULONG)ex->XState.Offset + xs_len;
     } else {
-        ex->XState.Offset = 33;
+        ex->XState.Offset = kCtxExLen + 1;
         ex->XState.Length = 0;
-        ex->All.Length = (ULONG)(sizeof(CONTEXT) + sizeof(CONTEXT_EX_));
+        ex->All.Length = l->size + kCtxExLen;
     }
     if (!tt_probe_write_val(out_ex, ex, &st)) return st;
     return ST_SUCCESS;
@@ -1510,23 +1682,32 @@ static WINAPI ULONG64 tt_RtlGetExtendedFeaturesMask(CONTEXT_EX_ *ex)
 static WINAPI NTSTATUS tt_RtlCopyExtendedContext(CONTEXT_EX_ *dst, ULONG flags, CONTEXT_EX_ *src)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!dst || !src) return ST_INVALID_PARAMETER;
+    const ctx_layout *l = ctx_layout_of(flags);
+    if (!dst || !src || !l) return ST_INVALID_PARAMETER;
+    bool xstate = (flags & (l->arch | 0x40u)) == (l->arch | 0x40u);
+    if (xstate && !(tt_xstate_flags() & TT_XS_AVX)) return ST_NOT_SUPPORTED;
+    /* the CONTEXT right before its CONTEXT_EX (RtlCopyContext's may have none: only the XSTATE part reads them) */
+    BYTE *dc = (BYTE *)dst - l->size;
+    const BYTE *sc = (const BYTE *)src - l->size;
+    if (!tt_probe_write_range(dc, l->size, &st) || !tt_probe_read_range(sc, l->size, &st)) return st;
+    ctx_copy_ranges(dc, sc, flags, l);   /* the legacy parts (the XSTATE part: below) */
+    if (!xstate) return ST_SUCCESS;
     if (!tt_probe_read_range(src, sizeof(CONTEXT_EX_), &st) || !tt_probe_read_range(dst, sizeof(CONTEXT_EX_), &st)) return st;
-    CONTEXT *dc = (CONTEXT *)tt_RtlLocateLegacyContext(dst, nullptr);
-    CONTEXT *sc = (CONTEXT *)tt_RtlLocateLegacyContext(src, nullptr);
-    if (!dc || !sc) return ST_INVALID_PARAMETER;
-    if (!tt_probe_write_range(dc, sizeof(CONTEXT), &st) || !tt_probe_read_range(sc, sizeof(CONTEXT), &st)) return st;
-    tt_context_copy(dc, sc, flags);
-    constexpr ULONG kXState = CONTEXT_ARCH | 0x40u;
-    if ((flags & kXState) == kXState) {
-        if (dst->XState.Length < sizeof(XSAVE_AREA_HEADER_)) return ST_BUFFER_OVERFLOW;
-        if (src->XState.Length >= sizeof(XSAVE_AREA_HEADER_)) {
-            ULONG copy_len = dst->XState.Length < src->XState.Length ? dst->XState.Length : src->XState.Length;
-            BYTE *dxs = (BYTE *)dst + dst->XState.Offset;
-            const BYTE *sxs = (const BYTE *)src + src->XState.Offset;
-            if (!tt_probe_read_range(sxs, copy_len, &st) || !tt_probe_write_range(dxs, copy_len, &st)) return st;
-            memcpy(dxs, sxs, copy_len);
-        }
+    if (dst->XState.Length < kXsMin) return ST_BUFFER_OVERFLOW;
+    /* as Windows: the source's features in the destination's header, the AVX area when both hold it */
+    BYTE *dxs = (BYTE *)dst + dst->XState.Offset;
+    const BYTE *sxs = (const BYTE *)src + src->XState.Offset;
+    XSAVE_AREA_HEADER_ h = {};
+    if (src->XState.Length >= kXsMin && !tt_probe_read_val((const XSAVE_AREA_HEADER_ *)sxs, &h, &st)) return st;
+    ULONG64 en = default_xstate_config()->EnabledFeatures;
+    bool avx = (h.Mask & 4) && src->XState.Length >= kXsFull && dst->XState.Length >= kXsFull;
+    XSAVE_AREA_HEADER_ d = {};
+    d.Mask = h.Mask & en & ~3ull & (avx ? ~0ull : ~4ull);
+    d.CompactionMask = (tt_xstate_flags() & TT_XS_COMPACT) ? kCompacted | (h.CompactionMask & en) : 0;
+    if (!tt_probe_write_val((XSAVE_AREA_HEADER_ *)dxs, d, &st)) return st;
+    if (avx) {
+        if (!tt_probe_read_range(sxs + kXsAvx, 256, &st) || !tt_probe_write_range(dxs + kXsAvx, 256, &st)) return st;
+        memmove(dxs + kXsAvx, sxs + kXsAvx, 256);
     }
     return ST_SUCCESS;
 }
@@ -1534,19 +1715,82 @@ static WINAPI NTSTATUS tt_RtlCopyExtendedContext(CONTEXT_EX_ *dst, ULONG flags, 
 static WINAPI NTSTATUS tt_RtlCopyContext(CONTEXT *dst, DWORD flags, CONTEXT *src)
 {
     NTSTATUS st = ST_SUCCESS;
-    if (!dst || !src) return ST_INVALID_PARAMETER;
-    if (!tt_probe_write_range(dst, sizeof(CONTEXT), &st) || !tt_probe_read_range(src, sizeof(CONTEXT), &st)) return st;
-    if ((flags & 0x001F0000u) && (flags & 0x001F0000u) != CONTEXT_ARCH) return ST_INVALID_PARAMETER;
-    constexpr ULONG kXState = CONTEXT_ARCH | 0x40u;
-    DWORD eff = flags & src->ContextFlags;
-    if ((eff & kXState) == kXState && (dst->ContextFlags & kXState) != kXState) return ST_BUFFER_OVERFLOW;
-    if ((eff & kXState) == kXState) {
-        return tt_RtlCopyExtendedContext((CONTEXT_EX_ *)((BYTE *)dst + sizeof(CONTEXT)), eff,
-                                         (CONTEXT_EX_ *)((BYTE *)src + sizeof(CONTEXT)));
-    }
-    tt_context_copy(dst, src, eff);
-    return ST_SUCCESS;
+    if ((flags & 0x40u) && !(tt_xstate_flags() & TT_XS_AVX)) return ST_NOT_SUPPORTED;
+    const ctx_layout *l = ctx_layout_of(flags);
+    DWORD df, sf;
+    if (!dst || !src || !l) return ST_INVALID_PARAMETER;
+    if (!tt_probe_read_val((const DWORD *)((BYTE *)dst + l->flags_off), &df, &st) ||
+        !tt_probe_read_val((const DWORD *)((BYTE *)src + l->flags_off), &sf, &st)) return st;
+    /* both contexts of that layout; the parts both have, the XSTATE one only into a context with room for it */
+    if ((df & 0x001F0000u) != l->arch || (sf & 0x001F0000u) != l->arch) return ST_INVALID_PARAMETER;
+    DWORD eff = flags & sf;
+    if (eff & ~df & 0x40u) return ST_BUFFER_OVERFLOW;
+    return tt_RtlCopyExtendedContext((CONTEXT_EX_ *)((BYTE *)dst + l->size), eff, (CONTEXT_EX_ *)((BYTE *)src + l->size));
 }
+/* kernel32's CopyContext with the XSTATE part (kernel32_ext.cpp) */
+NTSTATUS tt_xstate_copy_context(CONTEXT *dst, DWORD flags, CONTEXT *src) { return tt_RtlCopyContext(dst, flags, src); }
+
+/* ---- kernel32's XState layer over these, as kernelbase's (Wine's ntdll exception tests describe Windows') */
+static BOOL xs_fail(NTSTATUS st)
+{
+    tt_set_last_error(st == ST_NOT_SUPPORTED ? ERROR_NOT_SUPPORTED : st == ST_BUFFER_OVERFLOW ? ERROR_MORE_DATA : ERROR_INVALID_PARAMETER);
+    return FALSE;
+}
+static WINAPI DWORD64 tt_GetEnabledXStateFeatures(void) { return default_xstate_config()->EnabledFeatures; }
+static WINAPI ULONG64 tt_RtlGetEnabledExtendedFeatures(ULONG64 mask) { return mask & default_xstate_config()->EnabledFeatures; }
+/* the buffer: an aligned CONTEXT, its CONTEXT_EX and (CONTEXT_XSTATE) the 64-aligned XSTATE; *len its size */
+static WINAPI BOOL tt_InitializeContext2(void *buf, DWORD flags, CONTEXT **ctx, DWORD *len, ULONG64 mask)
+{
+    ULONG need = 0;
+    if (!len) return xs_fail(ST_INVALID_PARAMETER);
+    if (NTSTATUS st = tt_RtlGetExtendedContextLength2(flags, &need, mask)) return xs_fail(st);
+    if (!buf || *len < need) { *len = need; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    CONTEXT_EX_ *ex = nullptr;
+    if (NTSTATUS st = tt_RtlInitializeExtendedContext2(buf, flags, &ex, mask)) return xs_fail(st);
+    if (ctx) *ctx = (CONTEXT *)((BYTE *)ex + ex->Legacy.Offset);
+    *len = need;
+    return TRUE;
+}
+static WINAPI BOOL tt_InitializeContext(void *buf, DWORD flags, CONTEXT **ctx, DWORD *len) { return tt_InitializeContext2(buf, flags, ctx, len, ~0ull); }
+/* feature 0: the x87 part of the FXSAVE image, 1: its XMM registers, 2 and up: the XSTATE (CONTEXT_XSTATE only) */
+static WINAPI void *tt_LocateXStateFeature(CONTEXT *c, DWORD feature, DWORD *len)
+{
+    if (!c || (c->ContextFlags & CONTEXT_ARCH) != CONTEXT_ARCH) return NULL;
+    if (feature >= 2)
+        return (c->ContextFlags & kXState) == kXState ? tt_RtlLocateExtendedFeature((CONTEXT_EX_ *)(c + 1), feature, (ULONG *)len) : NULL;
+#ifdef __x86_64__
+    BYTE *fx = (BYTE *)&c->FltSave;
+#else
+    BYTE *fx = c->ExtendedRegisters;
+#endif
+    if (len) *len = feature ? (TT_64 ? 256 : 128) : 160;
+    return feature ? fx + 160 : fx;
+}
+/* features 0/1 are the floating-point part of the flags (32-bit: the extended registers), the others the XSTATE's
+ * Mask; a context without CONTEXT_XSTATE takes none of those */
+static WINAPI BOOL tt_SetXStateFeaturesMask(CONTEXT *c, DWORD64 mask)
+{
+    if (!c || (c->ContextFlags & CONTEXT_ARCH) != CONTEXT_ARCH) return xs_fail(ST_INVALID_PARAMETER);
+    if (mask & 3) c->ContextFlags |= TT_64 ? CONTEXT_ARCH | 0x8u : CONTEXT_ARCH | 0x20u;
+    if ((c->ContextFlags & kXState) != kXState) return (mask & ~3ull) ? xs_fail(ST_NOT_SUPPORTED) : TRUE;
+    tt_RtlSetExtendedFeaturesMask((CONTEXT_EX_ *)(c + 1), mask);
+    return TRUE;
+}
+static WINAPI BOOL tt_GetXStateFeaturesMask(CONTEXT *c, DWORD64 *mask)
+{
+    if (!c || !mask || (c->ContextFlags & CONTEXT_ARCH) != CONTEXT_ARCH) return xs_fail(ST_INVALID_PARAMETER);
+#ifdef __x86_64__
+    *mask = (c->ContextFlags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT ? 3 : 0;
+#else
+    bool has_fp = (c->ContextFlags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT;
+    bool has_ext = (c->ContextFlags & CONTEXT_EXTENDED_REGISTERS) == CONTEXT_EXTENDED_REGISTERS;
+    *mask = (DWORD64)((has_fp ? 1 : 0) | (has_ext ? 3 : 0));
+#endif
+    if ((c->ContextFlags & kXState) == kXState) *mask |= tt_RtlGetExtendedFeaturesMask((CONTEXT_EX_ *)(c + 1));
+    return TRUE;
+}
+TT_EXPORTS("kernel32", ntdll_rtl_xstate_k32, TT_X(GetEnabledXStateFeatures), TT_X(InitializeContext), TT_X(InitializeContext2),
+    TT_X(LocateXStateFeature), TT_X(SetXStateFeaturesMask), TT_X(GetXStateFeaturesMask))
 
 /* ================================================================== Wow64 exports */
 
@@ -2123,7 +2367,7 @@ TT_EXPORTS("ntdll", ntdll_rtl_ext,
     TT_X(RtlInitializeExtendedContext), TT_X(RtlInitializeExtendedContext2),
     TT_X(RtlLocateLegacyContext), TT_X(RtlLocateExtendedFeature), TT_X(RtlLocateExtendedFeature2),
     TT_X(RtlSetExtendedFeaturesMask), TT_X(RtlGetExtendedFeaturesMask),
-    TT_X(RtlCopyContext), TT_X(RtlCopyExtendedContext),
+    TT_X(RtlCopyContext), TT_X(RtlCopyExtendedContext), TT_X(RtlGetEnabledExtendedFeatures),
     TT_X(RtlWow64EnableFsRedirection), TT_X(RtlWow64EnableFsRedirectionEx),
     TT_X(RtlWow64GetCurrentMachine), TT_X(RtlWow64IsWowGuestMachineSupported),
     TT_X(RtlWow64GetCpuAreaInfo), TT_X(RtlWow64GetCurrentCpuArea),

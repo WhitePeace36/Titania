@@ -1365,7 +1365,8 @@ bool tt_syscall_step_stub(void *ucv)
  * system call's return leaves (rax the result, rcx = Rip, r11 = the flags, the other volatile ones cleared), through
  * the instrumentation callback when one is set, a single step (TF in the flags) reported at Rip itself. */
 extern "C" char tt_instr_nt_entry[], tt_instr_nt_entry_end[], tt_self_ctx_ret[];
-extern void __attribute__((noreturn)) tt_restore_context_step(CONTEXT *ctx);   /* seh.cpp */
+extern void __attribute__((noreturn)) tt_restore_context_step(CONTEXT *ctx, const uint8_t *ymmh);   /* seh.cpp */
+static_assert(offsetof(tt_self_context, ymmh) == 0x4e0 && sizeof(tt_self_context) == 0x5e0, "seh_asm.S SELF_CTX_ENTRY's frame");
 extern "C" __attribute__((visibility("hidden"))) void *tt_instr_callback;        /* instrcb.cpp */
 static int self_ctx_stub = -1;   /* NtGetContextThread's stub index, looked up once the stubs are on */
 void tt_self_context_init(tt_self_context *self)
@@ -1403,7 +1404,7 @@ void tt_self_context_leave(tt_self_context *self, uint64_t rax)
     /* the call returns like every system call: through the instrumentation callback when one is set (r10 = where
      * the thread goes on), unlike NtContinue */
     if (void *cb = __atomic_load_n(&tt_instr_callback, __ATOMIC_ACQUIRE)) { c->R10 = c->Rip; c->Rcx = c->Rip = (DWORD64)(uintptr_t)cb; }   /* rcx = where the syscall returns: the callback */
-    tt_restore_context_step(c);
+    tt_restore_context_step(c, (tt_xstate_flags() & TT_XS_AVX) ? self->ymmh : NULL);   /* (as the entry's own return would) */
 }
 /* host code's system call made inside the SIGSYS handler: what goes on after it is pc, its result in rax (rcx and r11
  * as the instruction leaves them). rt_sigprocmask acts on the mask the handler's return puts back; a new thread or

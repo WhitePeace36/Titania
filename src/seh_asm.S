@@ -245,7 +245,45 @@ tt_restore_context_iret:
  * (where Windows' stub stands at its "syscall"), Rip = the return address (tt_self_context_init makes the address
  * the program sees of it), rax and the volatile registers 0. That is the calling thread's own context as the call
  * returns: read by Get, changed by Set, which then leaves through it (tt_self_context_leave). tt_self_ctx_ret: the
- * "ret" such a context names when ntdll has no system call stubs. */
+ * "ret" such a context names when ntdll has no system call stubs. With AVX (tt_xstate_avx bit 0) self->ymmh holds the
+ * YMM upper halves as the call found them, and the call returns with what is there then (a Set's, or the same): a
+ * system call keeps them, the runtime's code between does not (glibc's vzeroupper). */
+.macro YMMH op, base
+    \op $1, %ymm0, 0x000+\base
+    \op $1, %ymm1, 0x010+\base
+    \op $1, %ymm2, 0x020+\base
+    \op $1, %ymm3, 0x030+\base
+    \op $1, %ymm4, 0x040+\base
+    \op $1, %ymm5, 0x050+\base
+    \op $1, %ymm6, 0x060+\base
+    \op $1, %ymm7, 0x070+\base
+    \op $1, %ymm8, 0x080+\base
+    \op $1, %ymm9, 0x090+\base
+    \op $1, %ymm10, 0x0a0+\base
+    \op $1, %ymm11, 0x0b0+\base
+    \op $1, %ymm12, 0x0c0+\base
+    \op $1, %ymm13, 0x0d0+\base
+    \op $1, %ymm14, 0x0e0+\base
+    \op $1, %ymm15, 0x0f0+\base
+.endm
+.macro YMMH_LOAD base
+    vinsertf128 $1, 0x000+\base, %ymm0, %ymm0
+    vinsertf128 $1, 0x010+\base, %ymm1, %ymm1
+    vinsertf128 $1, 0x020+\base, %ymm2, %ymm2
+    vinsertf128 $1, 0x030+\base, %ymm3, %ymm3
+    vinsertf128 $1, 0x040+\base, %ymm4, %ymm4
+    vinsertf128 $1, 0x050+\base, %ymm5, %ymm5
+    vinsertf128 $1, 0x060+\base, %ymm6, %ymm6
+    vinsertf128 $1, 0x070+\base, %ymm7, %ymm7
+    vinsertf128 $1, 0x080+\base, %ymm8, %ymm8
+    vinsertf128 $1, 0x090+\base, %ymm9, %ymm9
+    vinsertf128 $1, 0x0a0+\base, %ymm10, %ymm10
+    vinsertf128 $1, 0x0b0+\base, %ymm11, %ymm11
+    vinsertf128 $1, 0x0c0+\base, %ymm12, %ymm12
+    vinsertf128 $1, 0x0d0+\base, %ymm13, %ymm13
+    vinsertf128 $1, 0x0e0+\base, %ymm14, %ymm14
+    vinsertf128 $1, 0x0f0+\base, %ymm15, %ymm15
+.endm
 .macro SELF_CTX_ENTRY name, impl
     .globl \name
     .type \name, @function
@@ -257,8 +295,11 @@ tt_restore_context_iret:
     movq %rsp, %rbp
     .cfi_def_cfa_register %rbp
     andq $-16, %rsp
-    subq $0x510, %rsp                  /* 0x20 home, 0x10 free, tt_self_context (0x4d0 + 0x10) */
-    leaq 0x30(%rsp), %rax
+    subq $0x610, %rsp                  /* 0x20 home, 0x10 free, tt_self_context (0x4d0 + 0x10 + ymmh 0x100) */
+    testb $1, tt_xstate_avx(%rip)
+    jz 1f
+    YMMH vextractf128, 0x510(%rsp)
+1:  leaq 0x30(%rsp), %rax
     SAVE_REGS
     movq $0, 0x80(%rax)
     movq $0, 0x88(%rax)
@@ -272,7 +313,10 @@ tt_restore_context_iret:
     movq %r10, 0xf8(%rax)
     movq %rax, %r8
     call \impl
-    movq %rbp, %rsp
+    testb $1, tt_xstate_avx(%rip)
+    jz 2f
+    YMMH_LOAD 0x510(%rsp)
+2:  movq %rbp, %rsp
     popq %rbp
     .cfi_def_cfa %rsp, 8
     ret

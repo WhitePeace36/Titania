@@ -194,8 +194,9 @@ numbers from ntdll's stubs, run copies of them or jump to the `syscall` inside o
   are perf breakpoints; control, integer (non-volatile only, a system call frame) and floating point go into the
   frame and the call leaves through it (`tt_self_context_leave`, rax = STATUS_SUCCESS), through the
   instrumentation callback when one is set; with TF the step is reported at the new Rip itself. A Rip that is
-  no address raises the access violation { 0, -1 } there (NtContinue too). Segments and XSTATE are accepted and
-  ignored (XSTATE: a `TITANIA_DEBUG` line). 32-bit: no frame, those parts stay ERROR_NOT_SUPPORTED.
+  no address raises the access violation { 0, -1 } there (NtContinue too). Segments are accepted and ignored; the
+  XSTATE part's YMM upper halves are saved at the entry and loaded on the way out (see XState below). 32-bit: no
+  frame, those parts stay ERROR_NOT_SUPPORTED (XSTATE: the live registers).
 - **Stubs**: ntdll's `Nt`/`Zw` exports (x86-64; imports, GetProcAddress and the export directory agree) are
   32-byte stubs after the thunks, one per number (unimplemented ones too, exported, so sorting the Zw exports by
   address gives the numbers), with Windows' bytes up to `syscall; ret`;
@@ -282,6 +283,15 @@ A complete x64 SEH implementation:
   `RtlDispatchException`/`RtlpExecuteHandlerForUnwind`. One subtlety: handlers may pass the
   dispatcher's context record back as `RtlUnwindEx` scratch space, so the dispatcher keeps a
   private copy.
+- **XState (AVX)** (`src/ntdll_rtl_ext.cpp`): with YMM in XCR0 the enabled features are 7 (else 3), also in
+  `KUSER_SHARED_DATA.XState`. `InitializeContext{,2}`, `LocateXStateFeature`, the feature masks and
+  `Rtl*ExtendedContext`/`RtlCopyContext` take both CONTEXT layouts (x64, x86), with Windows' lengths, a 64-aligned
+  XSTATE (compacted: `CompactionMask` bit 63, XSAVEC). Thread contexts carry the YMM upper halves: a suspended
+  thread's from its signal frame's XSAVE image (`tt_uc_ymmh`), the calling thread's from the entry (x64) or the
+  registers (32-bit), a fault's in its context (`CONTEXT_XSTATE`, the XSTATE in the frame at 0x5c0 / 0x340); Set,
+  NtContinue and RtlRestoreContext load them only when the XSTATE `Mask` has AVX (a `Mask` of 0 keeps the thread's,
+  not Windows' INIT state), last before the return to the program (glibc's AVX code ends with `vzeroupper`).
+  Not carried: another process's threads, a thread stopped inside the runtime (its live registers).
 - **Hardware faults** (`SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGTRAP`) in PE code become SEH
   exceptions. The handler runs on the alternate stack, builds `EXCEPTION_RECORD`+`CONTEXT`
   on the faulting thread's stack, and redirects the thread into the dispatcher.
