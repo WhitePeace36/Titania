@@ -4236,7 +4236,12 @@ static bool xslt_load()
 {
     if (xslt.tried) return xslt.ok;
     xslt.tried = true;
+#ifdef TT_BUNDLED_XML
     void *h = tt_bundled_dlopen("libxslt.so.1", RTLD_NOW | RTLD_LOCAL);
+#else
+    /* host libxml2 build: the host's libxslt, linked against the same libxml2 soname as hostlibs' (one libxml2 per process) */
+    void *h = dlopen("libxslt.so.1", RTLD_NOW | RTLD_LOCAL);
+#endif
     if (!h) return false;
     /* the structure fields read below (maxTemplateDepth, state, errors, the xsl:output fields) are laid out
      * as in the build host's headers since 1.1.34; an older library is not used (transforms: E_NOTIMPL) */

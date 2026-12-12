@@ -72,7 +72,7 @@ DEPS_SSL  := $(wildcard $(DEPS)/openssl/$(ARCH)/lib/libssl.a $(DEPS)/openssl/$(A
 DEPS_LIBS := $(foreach l,libicuuc libicui18n libxml2,$(firstword $(wildcard $(DEPS)/lib/$(ARCH)/$(l).so.*)))
 SSL_PC    := $(if $(word 2,$(DEPS_SSL)),,libcrypto libssl)
 XMLICU_PC := $(if $(word 3,$(DEPS_LIBS)),,libxml-2.0 icu-uc icu-i18n)
-DEPS_INC  := $(if $(SSL_PC),,-isystem $(DEPS)/openssl/include) $(if $(XMLICU_PC),,-isystem $(DEPS)/include -isystem $(DEPS)/include/libxml2)
+DEPS_INC  := $(if $(SSL_PC),,-isystem $(DEPS)/openssl/include) $(if $(XMLICU_PC),,-DTT_BUNDLED_XML -isystem $(DEPS)/include -isystem $(DEPS)/include/libxml2)
 SSL_LIBS  := $(if $(SSL_PC),,$(DEPS)/openssl/$(ARCH)/lib/libssl.a $(DEPS)/openssl/$(ARCH)/lib/libcrypto.a -Wl,--exclude-libs,libssl.a:libcrypto.a)
 
 CFLAGS  ?= -O2 -g
@@ -126,6 +126,12 @@ CXXFLAGS += -DTT_HAVE_FFMPEG $(shell $(PKGLIBS) --cflags $(FFMPEG))
 else ifeq ($(ARCH)$(shell pkg-config --exists $(FFMPEG) && echo y),i386y)
 CXXFLAGS += -DTT_HAVE_FFMPEG $(shell pkg-config --cflags $(FFMPEG))
 endif
+# objects rebuild when the bundled headers/libraries change or the build switches between them and the host's (either
+# way): the stamp records the active mode and is rewritten only when it differs, so unchanged builds stay no-ops
+DEPS_MODE := $(SSL_PC)|$(XMLICU_PC)|$(wildcard $(FFMPEG_INC)/libavcodec/avcodec.h)
+$(BUILD)/.deps-mode: FORCE | $(BUILD)
+	@printf '%s\n' '$(DEPS_MODE)' | cmp -s - $@ || printf '%s\n' '$(DEPS_MODE)' > $@
+FORCE:
 
 # Wayland protocols used by the windowing layer (all standard or staging; see docs/arch/wayland.md)
 PROTOCOLS := \
@@ -169,6 +175,7 @@ GLU_C   := $(wildcard third_party/glu/wine/*.c)
 GLU_CC  := $(wildcard third_party/glu/libnurbs/*/*.cc)
 GLU_OBJS := $(GLU_C:third_party/glu/wine/%.c=$(BUILD)/glu/%.o) $(GLU_CC:third_party/glu/libnurbs/%.cc=$(BUILD)/glu/%.o)
 OBJS := $(SRCS:src/%.cpp=$(BUILD)/%.o) $(BUILD)/seh_asm.o $(PROTO_C:%.c=%.o) $(GLU_OBJS)
+$(OBJS): $(DEPS_SSL) $(DEPS_LIBS) $(wildcard $(FFMPEG_INC)/libavcodec/version_major.h) $(BUILD)/.deps-mode
 
 # plain `make` builds the runtime for $(ARCH) (default x86_64); `make all` builds everything
 .DEFAULT_GOAL := runtime
@@ -1060,5 +1067,5 @@ compile-commands: $(PROTO_H) $(BUILD)/codepage_tables.inc $(BUILD)/skeleton.inc 
 
 clean:
 	rm -rf $(BUILD)
-.PHONY: all runtime ubsan asan all32 clean compile-commands d2d1-shaders check check32 check-affected check32-affected test-bins install uninstall deps steam-tool steam-tool-install steam-tool-uninstall
+.PHONY: FORCE all runtime ubsan asan all32 clean compile-commands d2d1-shaders check check32 check-affected check32-affected test-bins install uninstall deps steam-tool steam-tool-install steam-tool-uninstall
 include tests/fuzz/fuzz.mk

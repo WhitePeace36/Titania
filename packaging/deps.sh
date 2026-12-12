@@ -1,6 +1,6 @@
 #!/bin/sh
 # Everything Titania ships besides itself (`make deps`, the first step of `make all`), installed by `make install` under
-# <libdir>/titania and used before an installed Proton's or the host's copies (src/proton.cpp, src/bundled.cpp):
+# <libdir>/titania and used before an installed Proton's or the host's copies (src/proton.cpp):
 #   - DXVK built from source at a pinned master commit (after 3.2: the first one that starts the
 #     submission queue threads only after the queue is initialised; no release has that fix yet);
 #   - VKD3D-Proton 3.1, the release build (sha256-checked);
