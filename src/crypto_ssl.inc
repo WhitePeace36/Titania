@@ -543,7 +543,13 @@ static WINAPI LONG tt_SslGetKeyProperty(ULONG_PTR h_key, const WCHAR *prop, BYTE
     std::string pu = cng_upper(ps);
     LONG rc = NTE_NOT_SUPPORTED__;
     if (pu == "LENGTH" || pu == "KEY LENGTH") {
-        DWORD bits = k->pkey ? (DWORD)EVP_PKEY_get_bits(k->pkey) : (DWORD)(k->secret.size() * 8);
+        DWORD bits = 0;
+        if (k->pkey) {
+            DWORD b = (DWORD)EVP_PKEY_get_bits(k->pkey);
+            bits = (EVP_PKEY_get_base_id(k->pkey) == EVP_PKEY_RSA) ? ((b + 7u) & ~7u) : b;
+        } else {
+            bits = (DWORD)(k->secret.size() * 8);
+        }
         DWORD *v = (DWORD *)tt_local_alloc(sizeof(DWORD), true);
         if (!v) rc = NTE_NO_MEMORY__;
         else { *v = bits; *ppb_out = (BYTE *)v; *pcb_out = sizeof(DWORD); rc = 0; }

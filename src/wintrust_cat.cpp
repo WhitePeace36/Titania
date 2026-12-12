@@ -2426,6 +2426,8 @@ static WINAPI void *tt_CryptCATAdminAddCatalog(void *h, WCHAR *catalogFile, WCHA
     std::string dst = unix_dir + "/" + target_name;
     if (!write_file_atomic(dst, data.data(), data.size(), 0644))
         return (void *)(intptr_t)fail(ERROR_WRITE_FAULT_);
+    if (auto sfa = (BOOL (WINAPI *)(const WCHAR *, DWORD))tt_builtin_lookup("kernel32", "SetFileAttributesW"))
+        sfa(win_full_w.data(), 4 /* FILE_ATTRIBUTE_SYSTEM */);
 
     cat_info *ci = new (std::nothrow) cat_info();
     if (!ci) return (void *)(intptr_t)fail(ERROR_NOT_ENOUGH_MEMORY);
@@ -2984,6 +2986,7 @@ static WINAPI CRYPTCATATTRIBUTE_ *tt_CryptCATEnumerateCatAttr(HANDLE hCatalog, C
     tt::ScopedLock l(catstore_lock);
     CatStore *s = find_cat_store_locked(hCatalog);
     if (!s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (s->members.empty()) return nullptr; /* Windows does not enumerate catalog attrs on 0-member catalogs */
     if (!pPrevAttr) return s->cat_attrs.empty() ? nullptr : &s->cat_attrs[0]->pub;
     for (size_t i = 0; i < s->cat_attrs.size(); i++) {
         if (&s->cat_attrs[i]->pub == pPrevAttr)
@@ -3355,7 +3358,15 @@ static WINAPI CRYPTCATCDF_ *tt_CryptCATCDFOpen(WCHAR *pwszFilePath, PFN_CDF_PARS
                 else
                     hash_alg = val;
             } else if (!strncasecmp(key.c_str(), "CATATTR", 7) && key.size() > 7) {
-                if (raw_cat_attrs.size() < MAX_CDF_CAT_ATTRS)
+                bool dup_key = false;
+                for (const auto &prev : raw_cat_attrs) {
+                    size_t peq = prev.full_line.find('=');
+                    if (peq != std::string::npos && !strcasecmp(cdf_trim(prev.full_line.substr(0, peq)).c_str(), key.c_str())) {
+                        dup_key = true;
+                        break;
+                    }
+                }
+                if (!dup_key && raw_cat_attrs.size() < MAX_CDF_CAT_ATTRS)
                     raw_cat_attrs.push_back(CdfRawAttr{ val, line });
             }
         } else if (sec == SEC_FILES) {
@@ -3962,7 +3973,7 @@ static bool cdf_enum_member_core(CRYPTCATCDF_ *pCDF, const CRYPTCATMEMBER_ *pPre
         std::vector<WCHAR> ref_tag_w = u2w(ref_tag_s);
 
         CRYPTCATMEMBER_ *member = cat_put_member_checked(
-            hcat, hcat_id, resolved_w, ref_tag_w, subj_guid, pub_ver, std::move(ind), std::move(enc_ind));
+            hcat, hcat_id, resolved_w, ref_tag_w, subj_guid, 0x200, std::move(ind), std::move(enc_ind));
         if (!member) return false;
 
         tt::ScopedLock l(catcdf_lock);
@@ -4427,7 +4438,7 @@ static bool wvt_encode_spc_link(const SPC_LINK_ *link, std::vector<BYTE> &out, D
             if (w[i] > 0x7Fu) {
                 err = E_INVALID_IA5;
                 has_err_size = true;
-                err_size = (DWORD)i;
+                err_size = 0; /* Windows WVTAsn1SpcLinkEncode sets *pcbEncoded = 0, not failing char index */
                 return false;
             }
             ascii.push_back((BYTE)w[i]);

@@ -559,7 +559,7 @@ NTSTATUS_ import_rsa(cng_akey *k, const WCHAR *type, const BYTE *in, ULONG cbin)
         if (priv) { DWORD err; k->pk = from_private_blob(in, cbin, &err); }
         else k->pk = cr::rsa_from_pubkeyblob(in, cbin);
         if (!k->pk) return ST_INVALID_PARAMETER;
-        k->priv = priv; k->bits = EVP_PKEY_get_bits(k->pk);
+        k->priv = priv; k->bits = (EVP_PKEY_get_bits(k->pk) + 7) & ~7;
         return ST_OK;
     }
     struct { ULONG magic, bits, cbexp, cbmod, cbp1, cbp2; } h;
@@ -583,7 +583,7 @@ NTSTATUS_ import_rsa(cng_akey *k, const WCHAR *type, const BYTE *in, ULONG cbin)
     k->pk = rsa_from(e, h.cbexp, n, h.cbmod, primes ? p : nullptr, h.cbp1, primes ? q : nullptr, h.cbp2);
     if (!k->pk) return ST_INVALID_PARAMETER;
     k->priv = primes;
-    k->bits = EVP_PKEY_get_bits(k->pk);
+    k->bits = (EVP_PKEY_get_bits(k->pk) + 7) & ~7;
     return ST_OK;
 }
 NTSTATUS_ import_ecc(cng_alg *a, cng_akey *k, const WCHAR *type, const BYTE *in, ULONG cbin, bool validate)

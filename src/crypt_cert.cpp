@@ -649,7 +649,7 @@ static WINAPI BOOL tt_CryptImportPublicKeyInfoEx2(DWORD enc, const SPKI *spki, D
         BIGNUM *nn = nullptr, *e = nullptr;
         EVP_PKEY_get_bn_param(k, OSSL_PKEY_PARAM_RSA_N, &nn); EVP_PKEY_get_bn_param(k, OSSL_PKEY_PARAM_RSA_E, &e);
         DWORD ml = (DWORD)BN_num_bytes(nn), el = (DWORD)BN_num_bytes(e);
-        DWORD h[6] = { 0x31415352, (DWORD)EVP_PKEY_get_bits(k), el, ml, 0, 0 };
+        DWORD h[6] = { 0x31415352, ml * 8, el, ml, 0, 0 };
         blob.resize(24 + el + ml);
         memcpy(blob.data(), h, 24); BN_bn2bin(e, blob.data() + 24); BN_bn2bin(nn, blob.data() + 24 + el);
         BN_free(nn); BN_free(e);

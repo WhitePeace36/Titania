@@ -651,6 +651,7 @@ DEC(dec_basic2)
     der_reader r(t.v, t.len); tlv x; DWORD v;
     if (r.opt(T_BOOL, x)) { if (x.len != 1) return c.fail(E_ASN1_CORRUPT); if (b) b->fCA = x.v[0] != 0; }
     if (r.opt(T_INT, x)) { if (!d_u32_value(c, x, &v)) return false; if (b) { b->fPathLenConstraint = TRUE; b->dwPathLenConstraint = v; } }
+    if (r.more()) return c.fail(E_ASN1_CORRUPT);
     return !r.err || c.fail(r.err);
 }
 DEC(dec_bits) { if (t.tag != T_BITS) return c.fail(E_ASN1_BADTAG); return d_bits(c, t, c.pk.alloc<BITBLOB>()); }
@@ -1802,7 +1803,6 @@ ENC(enc_cms_signer_info, CMS_SIGNER_INFO)
         if (!blob_ok(c, s.SignerId.KeyId)) return false;
         der_put(v, 0x80, s.SignerId.KeyId.pbData, s.SignerId.KeyId.cbData);
     } else return c.fail(E_INVALIDARG_);
-    if (!s.HashAlgorithm.pszObjId) return c.fail(E_INVALIDARG_);
     if (!e_signer_common(c, s.HashAlgorithm, s.AuthAttrs, s.HashEncryptionAlgorithm, s.EncryptedHash, s.UnauthAttrs, v)) return false;
     der_put(o, T_SEQ, v);
     return true;
@@ -2112,23 +2112,130 @@ void *decode_alloc(const char *type, const BYTE *d, size_t n, DWORD *err, DWORD 
 }
 } // namespace cr
 
+static const char *find_wvt_coder(const char *type, bool enc)
+{
+    if (!type) return nullptr;
+    uintptr_t id = (uintptr_t)type;
+    if ((id >> 16) == 0) {
+        switch (id) {
+        case 2000: return enc ? "WVTAsn1SpcSpAgencyInfoEncode"        : "WVTAsn1SpcSpAgencyInfoDecode";
+        case 2001: return enc ? "WVTAsn1SpcMinimalCriteriaInfoEncode" : "WVTAsn1SpcMinimalCriteriaInfoDecode";
+        case 2002: return enc ? "WVTAsn1SpcFinancialCriteriaInfoEncode" : "WVTAsn1SpcFinancialCriteriaInfoDecode";
+        case 2003: return enc ? "WVTAsn1SpcIndirectDataContentEncode" : "WVTAsn1SpcIndirectDataContentDecode";
+        case 2004: return enc ? "WVTAsn1SpcPeImageDataEncode"         : "WVTAsn1SpcPeImageDataDecode";
+        case 2005:
+        case 2008:
+        case 2009: return enc ? "WVTAsn1SpcLinkEncode"                : "WVTAsn1SpcLinkDecode";
+        case 2006: return enc ? "WVTAsn1SpcStatementTypeEncode"       : "WVTAsn1SpcStatementTypeDecode";
+        case 2007: return enc ? "WVTAsn1SpcSpOpusInfoEncode"          : "WVTAsn1SpcSpOpusInfoDecode";
+        case 2130: return enc ? "WVTAsn1SpcSigInfoEncode"             : "WVTAsn1SpcSigInfoDecode";
+        case 2221: return enc ? "WVTAsn1CatNameValueEncode"           : "WVTAsn1CatNameValueDecode";
+        case 2222: return enc ? "WVTAsn1CatMemberInfoEncode"          : "WVTAsn1CatMemberInfoDecode";
+        case 2223: return enc ? "WVTAsn1CatMemberInfo2Encode"         : "WVTAsn1CatMemberInfo2Decode";
+        default: return nullptr;
+        }
+    }
+    struct WvtOid { const char *oid; const char *enc_fn; const char *dec_fn; };
+    static const WvtOid tbl[] = {
+        { "1.3.6.1.4.1.311.2.1.4",  "WVTAsn1SpcIndirectDataContentEncode",   "WVTAsn1SpcIndirectDataContentDecode" },
+        { "1.3.6.1.4.1.311.2.1.10", "WVTAsn1SpcSpAgencyInfoEncode",          "WVTAsn1SpcSpAgencyInfoDecode" },
+        { "1.3.6.1.4.1.311.2.1.11", "WVTAsn1SpcStatementTypeEncode",         "WVTAsn1SpcStatementTypeDecode" },
+        { "1.3.6.1.4.1.311.2.1.12", "WVTAsn1SpcSpOpusInfoEncode",            "WVTAsn1SpcSpOpusInfoDecode" },
+        { "1.3.6.1.4.1.311.2.1.15", "WVTAsn1SpcPeImageDataEncode",           "WVTAsn1SpcPeImageDataDecode" },
+        { "1.3.6.1.4.1.311.2.1.18", "WVTAsn1SpcLinkEncode",                  "WVTAsn1SpcLinkDecode" },
+        { "1.3.6.1.4.1.311.2.1.19", "WVTAsn1SpcLinkEncode",                  "WVTAsn1SpcLinkDecode" },
+        { "1.3.6.1.4.1.311.2.1.20", "WVTAsn1SpcLinkEncode",                  "WVTAsn1SpcLinkDecode" },
+        { "1.3.6.1.4.1.311.2.1.25", "WVTAsn1SpcLinkEncode",                  "WVTAsn1SpcLinkDecode" },
+        { "1.3.6.1.4.1.311.2.1.26", "WVTAsn1SpcMinimalCriteriaInfoEncode",   "WVTAsn1SpcMinimalCriteriaInfoDecode" },
+        { "1.3.6.1.4.1.311.2.1.27", "WVTAsn1SpcFinancialCriteriaInfoEncode", "WVTAsn1SpcFinancialCriteriaInfoDecode" },
+        { "1.3.6.1.4.1.311.2.1.28", "WVTAsn1SpcLinkEncode",                  "WVTAsn1SpcLinkDecode" },
+        { "1.3.6.1.4.1.311.2.1.30", "WVTAsn1SpcSigInfoEncode",               "WVTAsn1SpcSigInfoDecode" },
+        { "1.3.6.1.4.1.311.2.4.2",  "WVTAsn1IntentToSealAttributeEncode",    "WVTAsn1IntentToSealAttributeDecode" },
+        { "1.3.6.1.4.1.311.2.4.3",  "WVTAsn1SealingSignatureAttributeEncode","WVTAsn1SealingSignatureAttributeDecode" },
+        { "1.3.6.1.4.1.311.2.4.4",  "WVTAsn1SealingTimestampAttributeEncode","WVTAsn1SealingTimestampAttributeDecode" },
+        { "1.3.6.1.4.1.311.12.2.1", "WVTAsn1CatNameValueEncode",             "WVTAsn1CatNameValueDecode" },
+        { "1.3.6.1.4.1.311.12.2.2", "WVTAsn1CatMemberInfoEncode",            "WVTAsn1CatMemberInfoDecode" },
+        { "1.3.6.1.4.1.311.12.2.3", "WVTAsn1CatMemberInfo2Encode",           "WVTAsn1CatMemberInfo2Decode" },
+    };
+    for (const auto &e : tbl) {
+        if (!strcmp(type, e.oid)) return enc ? e.enc_fn : e.dec_fn;
+    }
+    return nullptr;
+}
+
+static void *lookup_nonex_coder(const char *set_name, DWORD enc, const char *type, bool is_encode)
+{
+    if (void *f = installed_coder(set_name, enc, type)) return f;
+    if (valid_encoding(enc)) {
+        if (const char *wvt = find_wvt_coder(type, is_encode))
+            return tt_builtin_lookup("wintrust", wvt);
+    }
+    return nullptr;
+}
+
+static bool read_encode_para(ENCODE_PARA *para, void *(WINAPI **alloc_fn)(size_t), void (WINAPI **free_fn)(void *))
+{
+    *alloc_fn = nullptr;
+    *free_fn = nullptr;
+    if (!para) return true;
+    if (!tt_mem_readable(para, sizeof(DWORD))) return false;
+    if (para->cbSize >= offsetof(ENCODE_PARA, pfnAlloc) + sizeof(para->pfnAlloc)) {
+        if (!tt_mem_readable(para, offsetof(ENCODE_PARA, pfnAlloc) + sizeof(para->pfnAlloc))) return false;
+        *alloc_fn = para->pfnAlloc;
+    }
+    if (para->cbSize >= offsetof(ENCODE_PARA, pfnFree) + sizeof(para->pfnFree)) {
+        if (!tt_mem_readable(para, offsetof(ENCODE_PARA, pfnFree) + sizeof(para->pfnFree))) return false;
+        *free_fn = para->pfnFree;
+    }
+    return true;
+}
+
 static WINAPI BOOL tt_CryptEncodeObjectEx(DWORD enc, const char *type, const void *info, DWORD flags, ENCODE_PARA *para, void *out, DWORD *len)
 {
     if (!out && !len) return fail(ERROR_INVALID_PARAMETER);
     if (len && !tt_mem_writable(len, sizeof *len)) return fail(ERROR_INVALID_PARAMETER);
+    if (flags & 0x8000 /* CRYPT_ENCODE_ALLOC_FLAG */) {
+        if (!out || !tt_mem_writable(out, sizeof(BYTE *))) return fail(ERROR_INVALID_PARAMETER);
+        *(BYTE **)out = nullptr;
+    }
     if (((uintptr_t)type >> 16)) {
         size_t tlen = 0;
         if (!tt_safe_strnlen(type, 1, 512, &tlen) || tlen >= 512) return fail(ERROR_INVALID_PARAMETER);
     }
     tt_set_last_error(0);
-    if (flags & 0x8000 /* CRYPT_ENCODE_ALLOC_FLAG */) {
-        if (!out || !tt_mem_writable(out, sizeof(BYTE *))) return fail(ERROR_INVALID_PARAMETER);
-        *(BYTE **)out = nullptr;
-    }
     const coder *cd = valid_encoding(enc) ? find_coder(type) : nullptr;
     if (!cd || !cd->enc) {
         typedef BOOL (WINAPI *encex_t)(DWORD, const char *, const void *, DWORD, ENCODE_PARA *, void *, DWORD *);
+        typedef BOOL (WINAPI *enc_t)(DWORD, const char *, const void *, BYTE *, DWORD *);
         if (void *f = installed_coder("CryptDllEncodeObjectEx", enc, type)) return ((encex_t)f)(enc, type, info, flags, para, out, len);
+        if (void *f = lookup_nonex_coder("CryptDllEncodeObject", enc, type, true)) {
+            auto fn = (enc_t)f;
+            if (!(flags & 0x8000)) {
+                if (!len) return fail(ERROR_INVALID_PARAMETER);
+                return fn(enc, type, info, (BYTE *)out, len);
+            }
+            DWORD need = 0;
+            if (!fn(enc, type, info, nullptr, &need)) {
+                if (len) *len = need;
+                return FALSE;
+            }
+            void *(WINAPI *alloc_fn)(size_t) = nullptr;
+            void (WINAPI *free_fn)(void *) = nullptr;
+            if (!read_encode_para(para, &alloc_fn, &free_fn)) return fail(E_ACCESS_VIOLATION);
+            BYTE *b = alloc_fn ? (BYTE *)alloc_fn(need ? need : 1) : (BYTE *)tt_local_alloc(need ? need : 1, false);
+            if (!b) return fail(14 /* ERROR_OUTOFMEMORY */);
+            DWORD got = need;
+            if (!fn(enc, type, info, b, &got)) {
+                DWORD err = tt_get_last_error();
+                if (!alloc_fn) tt_heap_free(b);
+                else if (free_fn) free_fn(b);
+                if (len) *len = got;
+                return fail(err);
+            }
+            *(BYTE **)out = b;
+            if (len) *len = got;
+            return TRUE;
+        }
         if (tt_debug) TT_TRACE("CryptEncodeObjectEx: no encoder for %s\n", (uintptr_t)type >> 16 ? type : "(id)");
         return fail(ERROR_FILE_NOT_FOUND);
     }
@@ -2141,13 +2248,8 @@ static WINAPI BOOL tt_CryptEncodeObjectEx(DWORD enc, const char *type, const voi
     if (flags & 0x8000) {
         size_t alloc_sz = o.size() ? o.size() : 1;
         void *(WINAPI *alloc_fn)(size_t) = nullptr;
-        if (para) {
-            if (!tt_mem_readable(para, sizeof(DWORD))) return fail(E_ACCESS_VIOLATION);
-            if (para->cbSize >= offsetof(ENCODE_PARA, pfnAlloc) + sizeof(para->pfnAlloc)) {
-                if (!tt_mem_readable(para, offsetof(ENCODE_PARA, pfnAlloc) + sizeof(para->pfnAlloc))) return fail(E_ACCESS_VIOLATION);
-                alloc_fn = para->pfnAlloc;
-            }
-        }
+        void (WINAPI *free_fn)(void *) = nullptr;
+        if (!read_encode_para(para, &alloc_fn, &free_fn)) return fail(E_ACCESS_VIOLATION);
         BYTE *b = alloc_fn ? (BYTE *)alloc_fn(alloc_sz) : (BYTE *)tt_local_alloc(alloc_sz, false);
         if (!b) return fail(14 /* ERROR_OUTOFMEMORY */);
         if (!o.empty()) memcpy(b, o.data(), o.size());
@@ -2175,7 +2277,33 @@ static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD enc, const char *type, const BYT
     const coder *cd = valid_encoding(enc) ? find_coder(type) : nullptr;
     if (!cd || !cd->dec) {
         typedef BOOL (WINAPI *decex_t)(DWORD, const char *, const BYTE *, DWORD, DWORD, ENCODE_PARA *, void *, DWORD *);
+        typedef BOOL (WINAPI *dec_t)(DWORD, const char *, const BYTE *, DWORD, DWORD, void *, DWORD *);
         if (void *f = installed_coder("CryptDllDecodeObjectEx", enc, type)) return ((decex_t)f)(enc, type, d, n, flags, para, out, len);
+        if (void *f = lookup_nonex_coder("CryptDllDecodeObject", enc, type, false)) {
+            auto fn = (dec_t)f;
+            DWORD sub_flags = flags & ~0x8000u;
+            if (!(flags & 0x8000)) {
+                if (!len) return fail(ERROR_INVALID_PARAMETER);
+                return fn(enc, type, d, n, sub_flags, out, len);
+            }
+            DWORD need = 0;
+            if (!fn(enc, type, d, n, sub_flags, nullptr, &need)) return FALSE;
+            void *(WINAPI *alloc_fn)(size_t) = nullptr;
+            void (WINAPI *free_fn)(void *) = nullptr;
+            if (!read_encode_para(para, &alloc_fn, &free_fn)) return fail(E_ACCESS_VIOLATION);
+            BYTE *b = alloc_fn ? (BYTE *)alloc_fn(need ? need : 1) : (BYTE *)tt_local_alloc(need ? need : 1, true);
+            if (!b) return fail(14 /* ERROR_OUTOFMEMORY */);
+            DWORD got = need;
+            if (!fn(enc, type, d, n, sub_flags, b, &got)) {
+                DWORD err = tt_get_last_error();
+                if (!alloc_fn) tt_heap_free(b);
+                else if (free_fn) free_fn(b);
+                return fail(err);
+            }
+            *(BYTE **)out = b;
+            if (len) *len = got;
+            return TRUE;
+        }
         if (tt_debug) TT_TRACE("CryptDecodeObjectEx: no decoder for %s\n", (uintptr_t)type >> 16 ? type : "(id)");
         return fail(ERROR_FILE_NOT_FOUND);
     }
@@ -2199,13 +2327,8 @@ static WINAPI BOOL tt_CryptDecodeObjectEx(DWORD enc, const char *type, const BYT
         if (!tt_mem_writable(out, sizeof(void *))) return fail(E_ACCESS_VIOLATION);
         if (len && !tt_mem_writable(len, sizeof *len)) return fail(E_ACCESS_VIOLATION);
         void *(WINAPI *alloc_fn)(size_t) = nullptr;
-        if (para) {
-            if (!tt_mem_readable(para, sizeof(DWORD))) return fail(E_ACCESS_VIOLATION);
-            if (para->cbSize >= offsetof(ENCODE_PARA, pfnAlloc) + sizeof(para->pfnAlloc)) {
-                if (!tt_mem_readable(para, offsetof(ENCODE_PARA, pfnAlloc) + sizeof(para->pfnAlloc))) return fail(E_ACCESS_VIOLATION);
-                alloc_fn = para->pfnAlloc;
-            }
-        }
+        void (WINAPI *free_fn)(void *) = nullptr;
+        if (!read_encode_para(para, &alloc_fn, &free_fn)) return fail(E_ACCESS_VIOLATION);
         BYTE *b = alloc_fn ? (BYTE *)alloc_fn(need) : (BYTE *)tt_local_alloc(need ? need : 1, true);
         if (!b) return fail(14 /* ERROR_OUTOFMEMORY */);
         run_decoder(cd, d, n, flags, b, need, &need, &err);
@@ -3080,6 +3203,15 @@ static WINAPI BOOL tt_CryptGetOIDFunctionAddress(void *set, DWORD enc, const cha
                     *hfunc = alloc_func_addr(lib, true);
                     return TRUE;
                 }
+            }
+        }
+    }
+    if (valid_encoding(enc) && (!set_name.compare("CryptDllEncodeObject") || !set_name.compare("CryptDllDecodeObject"))) {
+        if (const char *wvt = find_wvt_coder(oid, set_name == "CryptDllEncodeObject")) {
+            if (void *addr = tt_builtin_lookup("wintrust", wvt)) {
+                *fn = addr;
+                *hfunc = alloc_func_addr(nullptr, false);
+                return TRUE;
             }
         }
     }

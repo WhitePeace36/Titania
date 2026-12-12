@@ -214,25 +214,28 @@ bool read_subject_bytes(const SIP_SUBJECTINFO_ *si, std::vector<unsigned char> &
     return false;
 }
 
+bool write_handle_all(HANDLE hf, const std::vector<unsigned char> &data)
+{
+    typedef DWORD (WINAPI *seek_t)(HANDLE, LONG, LONG *, DWORD);
+    typedef BOOL (WINAPI *write_t)(HANDLE, const void *, DWORD, DWORD *, void *);
+    typedef BOOL (WINAPI *eof_t)(HANDLE);
+    auto pseek = (seek_t)tt_builtin_lookup("kernel32", "SetFilePointer");
+    auto pwrite = (write_t)tt_builtin_lookup("kernel32", "WriteFile");
+    auto peof = (eof_t)tt_builtin_lookup("kernel32", "SetEndOfFile");
+    if (pseek(hf, 0, nullptr, 0) == 0xFFFFFFFF && tt_get_last_error() != 0) return false;
+    size_t pos = 0;
+    while (pos < data.size()) {
+        DWORD chunk = (DWORD)std::min<size_t>(data.size() - pos, 65536), wrote = 0;
+        if (!pwrite(hf, data.data() + pos, chunk, &wrote, nullptr) || !wrote) return false;
+        pos += wrote;
+    }
+    return peof(hf) != FALSE;
+}
+
 bool write_subject_bytes(const SIP_SUBJECTINFO_ *si, const std::vector<unsigned char> &data)
 {
     if (!si) return false;
-    if (si->hFile && si->hFile != (HANDLE)(intptr_t)-1) {
-        typedef DWORD (WINAPI *seek_t)(HANDLE, LONG, LONG *, DWORD);
-        typedef BOOL (WINAPI *write_t)(HANDLE, const void *, DWORD, DWORD *, void *);
-        typedef BOOL (WINAPI *eof_t)(HANDLE);
-        auto pseek = (seek_t)tt_builtin_lookup("kernel32", "SetFilePointer");
-        auto pwrite = (write_t)tt_builtin_lookup("kernel32", "WriteFile");
-        auto peof = (eof_t)tt_builtin_lookup("kernel32", "SetEndOfFile");
-        if (pseek(si->hFile, 0, nullptr, 0) == 0xFFFFFFFF && tt_get_last_error() != 0) return false;
-        size_t pos = 0;
-        while (pos < data.size()) {
-            DWORD chunk = (DWORD)std::min<size_t>(data.size() - pos, 65536), wrote = 0;
-            if (!pwrite(si->hFile, data.data() + pos, chunk, &wrote, nullptr) || !wrote) return false;
-            pos += wrote;
-        }
-        return peof(si->hFile) != FALSE;
-    }
+    if (si->hFile && si->hFile != (HANDLE)(intptr_t)-1) return write_handle_all(si->hFile, data);
     size_t fn_len = 0;
     if (si->pwsFileName && tt_safe_cwcsnlen(si->pwsFileName, 32768, &fn_len) && fn_len > 0) {
         std::string w8 = w2u(si->pwsFileName);
@@ -569,6 +572,36 @@ static WINAPI BOOL tt_CryptSIPLoad(const GUID_ *pgSubject, DWORD dwFlags, SIP_DI
     return TRUE;
 }
 
+static bool pe_get_cert_entry(const std::vector<unsigned char> &f, DWORD index,
+                              uint32_t *entry_len_out, std::vector<unsigned char> *payload_out,
+                              bool *has_table_out = nullptr)
+{
+    if (has_table_out) *has_table_out = false;
+    size_t dir = 0;
+    if (!pe_sec_dir_offset(f, nullptr, nullptr, &dir)) return false;
+    uint32_t off = rd32_s(f, dir), len = rd32_s(f, dir + 4);
+    if (!off || len < 8 || len > f.size() || (size_t)off != f.size() - len || off < dir + 8) return false;
+    if (has_table_out) *has_table_out = true;
+    size_t cur = off, end = (size_t)off + len;
+    DWORD idx = 0;
+    while (cur + 8 <= end) {
+        uint32_t wl = rd32_s(f, cur);
+        if (wl < 8 || wl > end - cur) return false;
+        size_t adv = ((size_t)wl + 7u) & ~7u;
+        if (adv > end - cur) adv = end - cur;
+        if (idx == index) {
+            uint16_t ctype = (uint16_t)(f[cur + 6] | ((uint16_t)f[cur + 7] << 8));
+            if (ctype != 2 /* WIN_CERT_TYPE_PKCS_SIGNED_DATA */) return false;
+            if (entry_len_out) *entry_len_out = (uint32_t)(((size_t)wl + 7u) & ~7u);
+            if (payload_out) payload_out->assign(f.begin() + cur + 8, f.begin() + cur + wl);
+            return true;
+        }
+        cur += adv;
+        idx++;
+    }
+    return false;
+}
+
 static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, DWORD *pdwEncodingType, DWORD dwIndex, DWORD *pcbSignedDataMsg, BYTE *pbSignedDataMsg)
 {
     if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) ||
@@ -576,7 +609,6 @@ static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
         !pdwEncodingType || !tt_mem_writable(pdwEncodingType, sizeof *pdwEncodingType) ||
         !pcbSignedDataMsg || !tt_mem_writable(pcbSignedDataMsg, sizeof *pcbSignedDataMsg))
         return fail(ERROR_INVALID_PARAMETER);
-    if (dwIndex != 0) return fail(E_NO_MATCH);
 
     /* Custom SIP provider delegation (avoid recursing into our own builtin) */
     if (pSubjectInfo->pgSubjectType && tt_mem_readable(pSubjectInfo->pgSubjectType, sizeof *pSubjectInfo->pgSubjectType) &&
@@ -592,15 +624,26 @@ static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
 
     std::vector<unsigned char> sig;
     bool has_sig = false;
+    bool is_pe = false;
+    uint32_t pe_entry_len = 0;
     std::vector<unsigned char> f;
     bool has_file = read_subject_bytes(pSubjectInfo, f);
     if (has_file) {
-        if (is_catalog_bytes(f)) {
+        if (is_pe_file(f)) {
+            is_pe = true;
+            bool has_table = false;
+            has_sig = pe_get_cert_entry(f, dwIndex, &pe_entry_len, &sig, &has_table);
+            if (!has_sig) return fail(has_table && dwIndex > 0 ? E_NO_MATCH : TRUST_E_NOSIGNATURE_);
+        } else if (dwIndex != 0) {
+            return fail(E_NO_MATCH);
+        } else if (is_catalog_bytes(f)) {
             sig = f;
             has_sig = true;
         } else {
             has_sig = file_signature(f, &sig);
         }
+    } else if (dwIndex != 0) {
+        return fail(E_NO_MATCH);
     }
     if (!has_sig && pSubjectInfo->dwUnionChoice == 3 /* MSSIP_ADDINFO_BLOB */ &&
         pSubjectInfo->psBlob && tt_mem_readable(pSubjectInfo->psBlob, sizeof *pSubjectInfo->psBlob) &&
@@ -615,18 +658,19 @@ static WINAPI BOOL tt_CryptSIPGetSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
     if (!has_file && !has_sig) return fail(ERROR_FILE_NOT_FOUND_);
     if (!has_sig || sig.empty()) return fail(TRUST_E_NOSIGNATURE_);
 
-    *pdwEncodingType = 0x10001; /* X509_ASN_ENCODING | PKCS_7_ASN_ENCODING */
     if (sig.size() > UINT32_MAX) return fail(ERROR_INVALID_DATA);
     DWORD need = (DWORD)sig.size();
     if (!pbSignedDataMsg) {
-        *pcbSignedDataMsg = need;
+        /* Windows ImageGetCertificateData size query returns the aligned WIN_CERTIFICATE size and leaves *pdwEncodingType untouched. */
+        *pcbSignedDataMsg = is_pe ? pe_entry_len : need;
         return TRUE;
     }
     if (*pcbSignedDataMsg < need) {
-        *pcbSignedDataMsg = need;
+        *pcbSignedDataMsg = is_pe ? pe_entry_len : need;
         return fail(ERROR_INSUFFICIENT_BUFFER_);
     }
     if (!tt_mem_writable(pbSignedDataMsg, need)) return fail(ERROR_INVALID_PARAMETER);
+    *pdwEncodingType = 0x10001; /* X509_ASN_ENCODING | PKCS_7_ASN_ENCODING */
     memcpy(pbSignedDataMsg, sig.data(), need);
     *pcbSignedDataMsg = need;
     return TRUE;
@@ -653,43 +697,104 @@ static WINAPI BOOL tt_CryptSIPPutSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo, D
         return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
     }
 
+    HANDLE target_h = nullptr;
+    bool opened_target = false;
+    bool have_hfile = pSubjectInfo->hFile && pSubjectInfo->hFile != (HANDLE)(intptr_t)-1;
+    if (have_hfile) {
+        target_h = pSubjectInfo->hFile;
+    } else {
+        size_t fn_len = 0;
+        if (!pSubjectInfo->pwsFileName || !tt_safe_cwcsnlen(pSubjectInfo->pwsFileName, 32768, &fn_len) || fn_len == 0)
+            return fail(3 /* ERROR_PATH_NOT_FOUND */);
+        typedef HANDLE (WINAPI *cf_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE);
+        auto pcf = (cf_t)tt_builtin_lookup("kernel32", "CreateFileW");
+        target_h = pcf(pSubjectInfo->pwsFileName, 0xC0000000 /* GENERIC_READ|GENERIC_WRITE */,
+                       3 /* FILE_SHARE_READ|FILE_SHARE_WRITE */, nullptr, 3 /* OPEN_EXISTING */, 0, nullptr);
+        if (!target_h || target_h == (HANDLE)(intptr_t)-1)
+            return fail(tt_get_last_error());
+        opened_target = true;
+    }
+    auto close_target = [&]() {
+        if (opened_target) ((BOOL (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "CloseHandle"))(target_h);
+    };
+
     std::vector<unsigned char> f;
-    if (!read_subject_bytes(pSubjectInfo, f)) return fail(ERROR_FILE_NOT_FOUND_);
+    if (!read_handle_all(target_h, f)) {
+        DWORD err = tt_get_last_error();
+        close_target();
+        return fail(err ? err : ERROR_FILE_NOT_FOUND_);
+    }
 
     if (is_pe_file(f)) {
         size_t dir = 0;
-        if (!pe_sec_dir_offset(f, nullptr, nullptr, &dir)) return fail(ERROR_INVALID_DATA);
-        /* Remove trailing old certificate table if it sits at EOF */
+        if (!pe_sec_dir_offset(f, nullptr, nullptr, &dir)) { close_target(); return fail(ERROR_INVALID_DATA); }
         uint32_t old_off = rd32_s(f, dir), old_len = rd32_s(f, dir + 4);
-        if (old_off && old_len && old_len <= f.size() && (size_t)old_off == f.size() - old_len && old_off >= dir + 8)
-            f.resize(old_off);
-        /* Pad file to 8-byte boundary */
-        while (f.size() & 7) f.push_back(0);
+        uint32_t cert_table_off = 0;
+        DWORD new_index = 0;
+        bool append_existing = (old_off && old_len >= 8 && old_len <= f.size() &&
+                                (size_t)old_off == f.size() - old_len && old_off >= dir + 8);
+        if (append_existing) {
+            size_t cur = old_off, end = (size_t)old_off + old_len;
+            while (cur + 8 <= end) {
+                uint32_t wl = rd32_s(f, cur);
+                if (wl < 8 || wl > end - cur) { append_existing = false; break; }
+                size_t adv = ((size_t)wl + 7u) & ~7u;
+                if (adv > end - cur) adv = end - cur;
+                cur += adv;
+                new_index++;
+            }
+            if (cur != end) append_existing = false;
+            if (append_existing) cert_table_off = old_off;
+        }
+        if (append_existing) {
+            while ((f.size() - cert_table_off) & 7) f.push_back(0);
+        } else {
+            while (f.size() & 7) f.push_back(0);
+        }
         uint64_t entry_len64 = ((uint64_t)8 + cbSignedDataMsg + 7) & ~7ull;
-        if (entry_len64 > UINT32_MAX || (uint64_t)f.size() > (uint64_t)UINT32_MAX - entry_len64)
+        if (entry_len64 > UINT32_MAX || (uint64_t)f.size() > (uint64_t)UINT32_MAX - entry_len64) {
+            close_target();
             return fail(ERROR_INVALID_DATA);
+        }
         uint32_t cert_off = (uint32_t)f.size();
         uint32_t entry_len = (uint32_t)entry_len64;
         f.resize((size_t)cert_off + entry_len, 0);
-        wr32(f, cert_off, 8 + cbSignedDataMsg);       /* WIN_CERTIFICATE.dwLength */
+        wr32(f, cert_off, entry_len);                  /* WIN_CERTIFICATE.dwLength (8-byte aligned) */
         wr16(f, cert_off + 4, 0x0200);                 /* WIN_CERT_REVISION_2_0 */
         wr16(f, cert_off + 6, 2);                      /* WIN_CERT_TYPE_PKCS_SIGNED_DATA */
         memcpy(f.data() + cert_off + 8, pbSignedDataMsg, cbSignedDataMsg);
-        wr32(f, dir, cert_off);
-        wr32(f, dir + 4, entry_len);
-        if (!write_subject_bytes(pSubjectInfo, f)) return fail(ERROR_ACCESS_DENIED);
-        *pdwIndex = 0;
+        if (append_existing) {
+            wr32(f, dir, cert_table_off);
+            wr32(f, dir + 4, (uint32_t)(f.size() - cert_table_off));
+        } else {
+            wr32(f, dir, cert_off);
+            wr32(f, dir + 4, entry_len);
+            new_index = 0;
+        }
+        if (!write_handle_all(target_h, f)) {
+            DWORD err = tt_get_last_error();
+            close_target();
+            return fail(have_hfile && err == ERROR_ACCESS_DENIED ? ERROR_INVALID_PARAMETER : (err ? err : ERROR_ACCESS_DENIED));
+        }
+        close_target();
+        *pdwIndex = new_index;
         return TRUE;
     }
 
     if ((pSubjectInfo->pgSubjectType && tt_mem_readable(pSubjectInfo->pgSubjectType, sizeof *pSubjectInfo->pgSubjectType) &&
          guid_eq(*pSubjectInfo->pgSubjectType, GUID_SIP_CAT)) || is_catalog_bytes(f)) {
         std::vector<unsigned char> out(pbSignedDataMsg, pbSignedDataMsg + cbSignedDataMsg);
-        if (!write_subject_bytes(pSubjectInfo, out)) return fail(ERROR_ACCESS_DENIED);
+        if (!write_handle_all(target_h, out)) {
+            DWORD err = tt_get_last_error();
+            close_target();
+            return fail(err ? err : ERROR_ACCESS_DENIED);
+        }
+        close_target();
         *pdwIndex = 0;
         return TRUE;
     }
 
+    close_target();
     return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
 }
 
@@ -698,7 +803,6 @@ static WINAPI BOOL tt_CryptSIPRemoveSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo
     if (!pSubjectInfo || !tt_mem_readable(pSubjectInfo, sizeof *pSubjectInfo) ||
         pSubjectInfo->cbSize < sizeof *pSubjectInfo)
         return fail(ERROR_INVALID_PARAMETER);
-    if (dwIndex != 0) return fail(E_NO_MATCH);
 
     if (pSubjectInfo->pgSubjectType && tt_mem_readable(pSubjectInfo->pgSubjectType, sizeof *pSubjectInfo->pgSubjectType) &&
         !is_builtin_sip(*pSubjectInfo->pgSubjectType)) {
@@ -715,11 +819,36 @@ static WINAPI BOOL tt_CryptSIPRemoveSignedDataMsg(SIP_SUBJECTINFO_ *pSubjectInfo
     if (!read_subject_bytes(pSubjectInfo, f)) return fail(ERROR_FILE_NOT_FOUND_);
     if (!is_pe_file(f)) return fail(TRUST_E_SUBJECT_FORM_UNKNOWN_);
 
-    size_t dir = 0; uint32_t off = 0, len = 0;
-    if (!pe_signature(f, &dir, &off, &len, nullptr)) return fail(TRUST_E_NOSIGNATURE_);
-    wr32(f, dir, 0);
-    wr32(f, dir + 4, 0);
-    if (len <= f.size() && (size_t)off == f.size() - len) f.resize(off);
+    size_t dir = 0;
+    if (!pe_sec_dir_offset(f, nullptr, nullptr, &dir)) return fail(TRUST_E_NOSIGNATURE_);
+    uint32_t off = rd32_s(f, dir), len = rd32_s(f, dir + 4);
+    if (!off || len < 8 || len > f.size() || (size_t)off != f.size() - len || off < dir + 8)
+        return fail(TRUST_E_NOSIGNATURE_);
+
+    std::vector<unsigned char> kept;
+    size_t cur = off, end = (size_t)off + len;
+    DWORD idx = 0;
+    bool removed = false;
+    while (cur + 8 <= end) {
+        uint32_t wl = rd32_s(f, cur);
+        if (wl < 8 || wl > end - cur) return fail(TRUST_E_NOSIGNATURE_);
+        size_t adv = ((size_t)wl + 7u) & ~7u;
+        if (adv > end - cur) adv = end - cur;
+        if (idx == dwIndex) removed = true;
+        else kept.insert(kept.end(), f.begin() + cur, f.begin() + cur + adv);
+        cur += adv;
+        idx++;
+    }
+    if (!removed) return fail(E_NO_MATCH);
+    f.resize(off);
+    if (kept.empty()) {
+        wr32(f, dir, 0);
+        wr32(f, dir + 4, 0);
+    } else {
+        f.insert(f.end(), kept.begin(), kept.end());
+        wr32(f, dir, off);
+        wr32(f, dir + 4, (uint32_t)kept.size());
+    }
     return write_subject_bytes(pSubjectInfo, f) ? TRUE : fail(ERROR_ACCESS_DENIED);
 }
 

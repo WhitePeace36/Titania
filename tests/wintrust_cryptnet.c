@@ -676,9 +676,9 @@ static void test_sip(const WCHAR *tmp_dir, const WCHAR *self_exe)
     /* VerifyIndirectData must STILL pass after attaching signature because Authenticode excludes security dir */
     CHECK(CryptSIPVerifyIndirectData(&si, ind), "SIP verify indirect still valid after PutSignedDataMsg");
     DWORD enc = 0, sig_len = 0;
-    CHECK(CryptSIPGetSignedDataMsg(&si, &enc, 0, &sig_len, NULL) && sig_len == sizeof fake_sig && enc == (X509_ASN_ENCODING | PKCS_7_ASN_ENCODING), "SIP GetSignedDataMsg size");
+    CHECK(CryptSIPGetSignedDataMsg(&si, &enc, 0, &sig_len, NULL) && sig_len == 8 + sizeof fake_sig && enc == 0, "SIP GetSignedDataMsg size");
     BYTE got_sig[64] = { 0 };
-    CHECK(CryptSIPGetSignedDataMsg(&si, &enc, 0, &sig_len, got_sig) && sig_len == sizeof fake_sig && !memcmp(got_sig, fake_sig, sizeof fake_sig), "SIP GetSignedDataMsg data");
+    CHECK(CryptSIPGetSignedDataMsg(&si, &enc, 0, &sig_len, got_sig) && enc == (X509_ASN_ENCODING | PKCS_7_ASN_ENCODING) && sig_len == sizeof fake_sig && !memcmp(got_sig, fake_sig, sizeof fake_sig), "SIP GetSignedDataMsg data");
     CHECK(CryptSIPRemoveSignedDataMsg(&si, 0), "SIP RemoveSignedDataMsg");
     sig_len = 0;
     CHECK(!CryptSIPGetSignedDataMsg(&si, &enc, 0, &sig_len, NULL) && GetLastError() == (DWORD)TRUST_E_NOSIGNATURE, "SIP Get after Remove fails");
@@ -5348,7 +5348,7 @@ static void test_wintrust_428(const WCHAR *tmp_dir)
 
         lnk.pwszUrl = (LPWSTR)nihongo;
         sz = 99;
-        CHECK(!pLnkEnc(X509_ASN_ENCODING, NULL, &lnk, buf, &sz) && GetLastError() == CRYPT_E_INVALID_IA5_STRING && sz == 7, "428: LinkEnc bad IA5");
+        CHECK(!pLnkEnc(X509_ASN_ENCODING, NULL, &lnk, buf, &sz) && GetLastError() == CRYPT_E_INVALID_IA5_STRING && sz == 0, "428: LinkEnc bad IA5");
 
         lnk.pwszUrl = url;
         sz = sizeof buf;
@@ -5951,7 +5951,7 @@ static void test_wintrust_428(const WCHAR *tmp_dir)
             CHECK(!pOpDec(X509_ASN_ENCODING, NULL, emptyOpusProg, sizeof emptyOpusProg, 0, NULL, &dsz) &&
                   GetLastError() == 0x80093102u, "428: OpusDec rejects empty A0 00 wrapper");
         }
-        /* IA5 error reports 0-based index of failing character in *pcbEncoded */
+        /* Windows WVTAsn1SpcLinkEncode sets *pcbEncoded == 0 on IA5 error (unlike crypt32 string encoders) */
         if (pLnkEnc) {
             static const WCHAR badAt7[] = { 'h','t','t','p',':','/','/', 0x00E9, 0 };
             SPC_LINK lnk7;
@@ -5961,8 +5961,8 @@ static void test_wintrust_428(const WCHAR *tmp_dir)
             BYTE eb[64];
             DWORD esz = sizeof eb;
             CHECK(!pLnkEnc(X509_ASN_ENCODING, NULL, &lnk7, eb, &esz) &&
-                  GetLastError() == CRYPT_E_INVALID_IA5_STRING && esz == 7,
-                  "428: LinkEnc bad IA5 at index 7 sets *pcbEncoded==7 (got %lu)", (unsigned long)esz);
+                  GetLastError() == CRYPT_E_INVALID_IA5_STRING && esz == 0,
+                  "428: LinkEnc bad IA5 sets *pcbEncoded==0 (got %lu)", (unsigned long)esz);
         }
         /* Non-minimal OID subidentifier (0x80) rejected with CRYPT_E_ASN1_CORRUPT */
         if (pIdDec) {

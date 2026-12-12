@@ -209,24 +209,25 @@ static void test_mssip32(void)
           "GetSignedDataMsg(dwIndex=1) -> CRYPT_E_NO_MATCH");
 
     sig_len = 0; enc = 0;
-    CHECK(pGet(&si, &enc, 0, &sig_len, NULL) && sig_len == sizeof dummy_sig &&
-          enc == (X509_ASN_ENCODING | PKCS_7_ASN_ENCODING),
+    CHECK(pGet(&si, &enc, 0, &sig_len, NULL) && sig_len == 8 + sizeof dummy_sig &&
+          enc == 0,
           "GetSignedDataMsg size query (pb==NULL)");
 
     BYTE got_sig[64];
     DWORD zero_cb = 0;
     SetLastError(0);
     CHECK(!pGet(&si, &enc, 0, &zero_cb, got_sig) &&
-          GetLastError() == ERROR_INSUFFICIENT_BUFFER && zero_cb == sizeof dummy_sig,
+          GetLastError() == ERROR_INSUFFICIENT_BUFFER && zero_cb == 8 + sizeof dummy_sig,
           "GetSignedDataMsg buffer-too-small (cb==0)");
     DWORD tiny_cb = 4;
     SetLastError(0);
     CHECK(!pGet(&si, &enc, 0, &tiny_cb, got_sig) &&
-          GetLastError() == ERROR_INSUFFICIENT_BUFFER && tiny_cb == sizeof dummy_sig,
+          GetLastError() == ERROR_INSUFFICIENT_BUFFER && tiny_cb == 8 + sizeof dummy_sig,
           "GetSignedDataMsg buffer-too-small (cb==4)");
     DWORD ok_cb = sizeof got_sig;
     memset(got_sig, 0, sizeof got_sig);
-    CHECK(pGet(&si, &enc, 0, &ok_cb, got_sig) && ok_cb == sizeof dummy_sig &&
+    CHECK(pGet(&si, &enc, 0, &ok_cb, got_sig) &&
+          enc == (X509_ASN_ENCODING | PKCS_7_ASN_ENCODING) && ok_cb == sizeof dummy_sig &&
           memcmp(got_sig, dummy_sig, sizeof dummy_sig) == 0,
           "GetSignedDataMsg real read matches bytes");
 

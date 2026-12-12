@@ -200,7 +200,7 @@ cng_akey *akey_of(EVP_PKEY *pk, const std::string &alg)
     if (a->kind == AK_ECDH || a->kind == AK_ECDSA) {
         a->curve = curve_from_pkey(pk);
         a->bits = a->curve >= 0 ? curve_bits(a->curve) : EVP_PKEY_get_bits(pk);
-    } else a->bits = EVP_PKEY_get_bits(pk);
+    } else a->bits = (a->kind == AK_RSA) ? ((EVP_PKEY_get_bits(pk) + 7) & ~7) : EVP_PKEY_get_bits(pk);
     BIGNUM *d = nullptr;
     if (EVP_PKEY_is_a(pk, "X25519")) { unsigned char raw[32]; size_t l = 32; a->priv = EVP_PKEY_get_raw_private_key(pk, raw, &l) == 1; OPENSSL_cleanse(raw, sizeof raw); }
     else a->priv = EVP_PKEY_get_bn_param(pk, a->kind == AK_RSA ? OSSL_PKEY_PARAM_RSA_D : OSSL_PKEY_PARAM_PRIV_KEY, &d);

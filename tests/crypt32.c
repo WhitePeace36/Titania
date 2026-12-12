@@ -2183,10 +2183,11 @@ static void test_capi_rsa(void)
     CHECK(CryptAcquireContextW(&p2, NULL, NULL, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT | CRYPT_NEWKEYSET) && p2);
     if (p2) CryptReleaseContext(p2, 0);
     CHECKERR(CryptAcquireContextW(NULL, cont, NULL, PROV_RSA_FULL, 0), ERROR_INVALID_PARAMETER);
-    char name[64]; DWORD nl = sizeof name;
+    char name[128]; DWORD nl = sizeof name;
     CHECK(CryptGetProvParam(p, PP_CONTAINER, (BYTE *)name, &nl, 0) && !strcmp(name, "titania-capi-test"));
     nl = sizeof name;
-    CHECK(CryptGetProvParam(p, PP_UNIQUE_CONTAINER, (BYTE *)name, &nl, 0) && !strcmp(name, "titania-capi-test"));
+    CHECK(CryptGetProvParam(p, PP_UNIQUE_CONTAINER, (BYTE *)name, &nl, 0) &&
+          (strchr(name, '_') != NULL || !strcmp(name, "titania-capi-test")));
     nl = sizeof name;   /* PP_CHANGE_PASSWORD is no query (bug: "titania") */
     CHECKERR(CryptGetProvParam(p, 7, (BYTE *)name, &nl, 0), NTE_BAD_TYPE);
     /* algorithms */

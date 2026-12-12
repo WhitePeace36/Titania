@@ -619,3 +619,15 @@ src/misc.cpp              ^runtime_invariants\b
 src/proton_ntdll.cpp      ^runtime_invariants\b
 src/debugapi.cpp          ^runtime_invariants\b
 src/instrcb.cpp           ^runtime_invariants\b
+# Wave 843: rsaenh/bcrypt/wintrust/crypt32 conformance & sibling fixes
+tests/wave_843.c          ^wave_843\b
+src/crypto.cpp            ^wave_843\b
+src/crypto_capi_rsa.inc   ^wave_843\b
+src/crypto_cng_asym.inc   ^wave_843\b
+src/crypto_ncrypt.inc     ^wave_843\b
+src/crypto_ssl.inc        ^wave_843\b
+src/crypt_asn1.cpp        ^wave_843\b
+src/crypt_cert.cpp        ^wave_843\b
+src/crypt_msg.cpp         ^wave_843\b
+src/crypt_sip.cpp         ^wave_843\b
+src/wintrust_cat.cpp      ^wave_843\b

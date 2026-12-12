@@ -668,16 +668,15 @@ bool is_pe_file(const std::vector<unsigned char> &f)
     if (magic == 0x20b) return f.size() - (size_t)pe >= 24 + 112;
     return magic == 0x10b;
 }
-/* Overflow-safe PE security directory locator (checks NumberOfRvaAndSizes >= 5) */
+/* Overflow-safe PE security directory locator (checks SizeOfOptionalHeader covers DataDirectory[4]) */
 bool pe_sec_dir_offset(const std::vector<unsigned char> &f, size_t *pe_out, size_t *cks_out, size_t *dir_out)
 {
     if (!is_pe_file(f)) return false;
     size_t pe = (size_t)rd32(f, 0x3c);
     uint16_t magic = rd16(f, pe + 24);
     size_t opt_fixed = (magic == 0x20b) ? 112 : 96;
-    if (f.size() - pe < 24 + opt_fixed + 5 * 8) return false;
-    uint32_t num_rva = rd32(f, pe + 24 + opt_fixed - 4);
-    if (num_rva < 5) return false;
+    uint16_t opt_sz = rd16(f, pe + 20);
+    if (opt_sz < opt_fixed + 5 * 8 || f.size() - pe < 24 + opt_fixed + 5 * 8) return false;
     if (pe_out) *pe_out = pe;
     if (cks_out) *cks_out = pe + 24 + 64;
     if (dir_out) *dir_out = pe + 24 + opt_fixed + 4 * 8;
