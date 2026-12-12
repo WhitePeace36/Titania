@@ -4,7 +4,7 @@
  *      th32ParentProcessID) is 0 or a process OpenProcess opens, never a hidden host pid (THE FINALS, ARC Raiders
  *      walked it up and crashed on the failed open); a child of ours reports us.
  *   2. OutputDebugStringA/W raise DBG_PRINTEXCEPTION_C / DBG_PRINTEXCEPTION_WIDE_C as Windows does (Black Ops 4):
- *      the parameters a vectored handler sees, EXCEPTION_CONTINUE_EXECUTION ending it, NULL strings.
+ *      the parameters a vectored handler sees, EXCEPTION_CONTINUE_EXECUTION ending it, NULL and unreadable strings.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -119,10 +119,16 @@ static void test_ods(void)
 
     nev = 0; continue_code = 0;
     OutputDebugStringA(NULL);
-    CHECK(nev <= 1 && (!nev || ev[0].info[0] == 1), "A(NULL): no fault");
+    CHECK(nev == 1 && ev[0].code == 0x40010006 && ev[0].info[0] == 1 && !ev[0].a[0], "A(NULL): {1, \"\"}");
     nev = 0;
     OutputDebugStringW(NULL);
-    CHECK(nev <= 2, "W(NULL): no fault");
+    CHECK(nev == 2 && ev[0].code == 0x4001000A && ev[1].code == 0x40010006, "W(NULL): as W(L\"\")");
+    /* misuse: an unreadable string returns quietly, nothing raised */
+    nev = 0;
+    OutputDebugStringA((LPCSTR)(uintptr_t)1);
+    CHECK(nev == 0, "A(unreadable): nothing raised");
+    OutputDebugStringW((LPCWSTR)(uintptr_t)1);
+    CHECK(nev == 0, "W(unreadable): nothing raised");
     RemoveVectoredExceptionHandler(h);
     OutputDebugStringA("no handler");   /* nobody takes it: the function's own frame does */
     OutputDebugStringW(hi);

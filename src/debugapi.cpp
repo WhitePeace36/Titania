@@ -453,7 +453,7 @@ void *port_main(void *arg)
 /* An event from the calling thread: sent, then the thread waits for the debugger's answer. ctx: the thread's context
  * at the event (GetThreadContext shows it; SetThreadContext changes it). The status, or what goes without a
  * debugger. */
-uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1)
+uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1, bool *delivered = nullptr)
 {
     struct img_close { int fd; ~img_close() { if (fd >= 0) close(fd); } } img_owner = { img_fd };   /* (sent with every try) */
     tt_thread *self = tt_thread_has_teb() ? tt_current() : NULL;
@@ -490,6 +490,7 @@ uint32_t send_event(dbg_msg *m, CONTEXT *ctx, int img_fd = -1)
         bool sent = send_rec(fd, *m, img_fd);
         if (!sent && !complete(&w, none)) sent = true;   /* (a detach meanwhile ended it: its status) */
         if (sent) while (!__atomic_load_n(&w.done, __ATOMIC_ACQUIRE)) tt_futex_wait(&w.done, 0, NULL);
+        if (sent && delivered) *delivered = true;
         if (alarm_left) alarm(alarm_left);
         if (self && ctx) { pthread_mutex_lock(&state_lock); __atomic_store_n(&self->dbg_ctx, (CONTEXT *)NULL, __ATOMIC_RELEASE); pthread_mutex_unlock(&state_lock); }
         if (w.status != DBG_REPLY_LATER_) return w.status;
@@ -680,9 +681,10 @@ bool tt_dbg_output(const char *a, const WCHAR *w)
     m.a[0] = (uint64_t)(uintptr_t)a; m.a[1] = strlen(a) + 1;
     if (w) { m.a[2] = (uint64_t)(uintptr_t)w; size_t n = 0; while (w[n]) n++; m.a[3] = n + 1; }
     alignas(16) CONTEXT c; capture(&c);
-    uint32_t st = send_event(&m, &c);
+    bool sent = false;   /* (a hidden thread or no port: no debugger took it, the string is raised) */
+    uint32_t st = send_event(&m, &c, -1, &sent);
     free(conv);
-    return st != 0;
+    return sent && st != 0;
 }
 /* the start of a process created with DEBUG_PROCESS (before any DllMain): the port, then the events */
 void tt_dbg_process_start(tt_module *main)

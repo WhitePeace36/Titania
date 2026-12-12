@@ -57,8 +57,12 @@ uint32_t tt_parent_pid(void)
     /* a top-level process: the process that started us only while a program can open it (a Titania process, or a host
      * one proclist.cpp shows on purpose), else none, as under Proton. Bug: the id of a hidden host process sent a walk up
      * InheritedFromUniqueProcessId into a failing OpenProcess (THE FINALS, ARC Raiders: crash on the NULL result) */
-    uint32_t pp = initial_ppid ? initial_ppid : (uint32_t)getppid();
-    return tt_process_scope(pp) != TT_SCOPE_NONE ? pp : 0;
+    /* computed once: immutable like Windows' InheritedFromUniqueProcessId, and no syscalls on later calls */
+    static const uint32_t top = [] {
+        uint32_t pp = initial_ppid ? initial_ppid : (uint32_t)getppid();
+        return tt_process_scope(pp) != TT_SCOPE_NONE ? pp : 0u;
+    }();
+    return top;
 }
 uint32_t tt_host_parent_pid(uint64_t *start)
 {

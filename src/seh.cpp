@@ -1615,7 +1615,8 @@ static void dispatch_exception(EXCEPTION_RECORD *rec, CONTEXT *orig, bool int3 =
         host_fault_ctx = NULL;
     }
     if (region.count && tt_suspend_pending) tt_nosuspend_leave_slow();
-    const bool shown = tt_debug && tt_exc_log_this(rec);   /* (a repeat's walk lines go with its first lines) */
+    /* (not OutputDebugString's own: debug_string logs the text; W+A calls in turn defeated the repeat suppression) */
+    const bool shown = tt_debug && rec->ExceptionCode != 0x40010006 && rec->ExceptionCode != 0x4001000A && tt_exc_log_this(rec);   /* (a repeat's walk lines go with its first lines) */
     if (shown) {
         tt::module_loc loc = tt::locate_module_by_addr(rec->ExceptionAddress);
         char where[224] = "";
