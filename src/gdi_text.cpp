@@ -2221,7 +2221,7 @@ std::u16string expand_tabs(const std::u16string &s, int tabchars)
     return o;
 }
 /* the first n characters of s as drawn (prefixes stripped, tabs expanded); src[i]: the index in s of shown char i */
-std::u16string visible(const std::u16string &s, size_t n, bool prefixes, int tabchars, std::vector<size_t> &src)
+std::u16string visible(std::u16string_view s, size_t n, bool prefixes, int tabchars, std::vector<size_t> &src)
 {
     std::u16string o; src.clear();
     for (size_t i = 0; i < n; i++) {
@@ -2277,7 +2277,7 @@ static WINAPI int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, D
              * candidate head was measured again, cubic in the paragraph: a long text froze the UI) */
             std::vector<size_t> src;
             for (std::u16string &l : lines) {
-                std::u16string rest = l;
+                std::u16string_view rest = l;   /* a view walked down the line: no copy of the rest per line */
                 while (!rest.empty()) {
                     std::u16string vis;
                     int fit = 0;
@@ -2289,14 +2289,14 @@ static WINAPI int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, D
                         if (!extent(h, (const WCHAR *)vis.c_str(), (int)vis.size(), false, maxw < 0 ? 0 : maxw, &fit, nullptr, &sz)) fit = (int)vis.size();
                         if ((size_t)fit < vis.size() || m == rest.size()) break;
                     }
-                    if ((size_t)fit >= vis.size()) { wrapped.push_back(rest); break; }
+                    if ((size_t)fit >= vis.size()) { wrapped.emplace_back(rest); break; }
                     size_t lim = src[(size_t)fit];   /* rest[0, lim) fits; rest[lim] does not */
                     size_t sp = lim + 1;
                     while (sp > 0 && rest[sp - 1] != u' ') sp--;
-                    if (!sp) {   /* no space fits: cut the word */
-                        size_t cut = std::max<size_t>(lim, 1);
-                        wrapped.push_back(rest.substr(0, cut)); rest = rest.substr(cut);
-                    } else { wrapped.push_back(rest.substr(0, sp - 1)); rest = rest.substr(sp); }
+                    if (!sp) {   /* no space fits: cut the word after its last fitting character (a prefix '&' stays with its own) */
+                        size_t cut = src[fit ? (size_t)fit - 1 : 0] + 1;
+                        wrapped.emplace_back(rest.substr(0, cut)); rest.remove_prefix(cut);
+                    } else { wrapped.emplace_back(rest.substr(0, sp - 1)); rest.remove_prefix(sp); }
                 }
                 if (l.empty()) wrapped.push_back(l);
             }

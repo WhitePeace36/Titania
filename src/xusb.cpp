@@ -502,21 +502,26 @@ bool tt_xusb_cancel_sync(uint64_t thread)
 void tt_xusb_thread_gone(uint64_t thread)
 {
     if (!thread || !__atomic_load_n(&xs.open, __ATOMIC_RELAXED)) return;
-    /* completed under xs.lock, as the worker does: a handle being released (it takes xs.lock) is not completed after */
-    tt::ScopedLock l(xs.lock);
-    for (tt_xusbh *h : xs.handles) {
-        for (size_t i = 0; i < h->syncs.size(); )
-            if (h->syncs[i]->issuer == thread) h->syncs.erase(h->syncs.begin() + (long)i); else i++;
-        if (h->obj->port) continue;
-        for (size_t i = 0; i < h->pending.size(); )
-            if (h->pending[i].issuer == thread) {
-                tt_xusbh::pend p = h->pending[i];
-                h->pending.erase(h->pending.begin() + (long)i);
-                p.nt.apc = nullptr;   /* (the thread never runs it; bug: queued anyway, it and its record leaked. Windows does not deliver it either) */
-                complete(h->obj, p, ST_CANCELLED, 0);
-            }
-            else i++;
+    /* collected under xs.lock, completed after it with a reference on the handle (it cannot be released meanwhile):
+     * completing drops the event's and thread's references, whose destroy may come back here (bug: completed under
+     * xs.lock, a self-deadlock); a handle already being destroyed completes its own in tt_xusb_release */
+    std::vector<std::pair<tt_object *, tt_xusbh::pend>> hit;
+    {
+        tt::ScopedLock l(xs.lock);
+        for (tt_xusbh *h : xs.handles) {
+            for (size_t i = 0; i < h->syncs.size(); )
+                if (h->syncs[i]->issuer == thread) h->syncs.erase(h->syncs.begin() + (long)i); else i++;
+            if (h->obj->port) continue;
+            for (size_t i = 0; i < h->pending.size(); )
+                if (h->pending[i].issuer == thread && tt_object_try_ref(h->obj)) {
+                    hit.push_back({ h->obj, h->pending[i] });
+                    h->pending.erase(h->pending.begin() + (long)i);
+                    hit.back().second.nt.apc = nullptr;   /* (the thread never runs it; bug: queued anyway, it and its record leaked. Windows does not deliver it either) */
+                }
+                else i++;
+        }
     }
+    for (auto &p : hit) { complete(p.first, p.second, ST_CANCELLED, 0); tt_object_release(p.first); }
 }
 
 BOOL tt_xusb_ioctl(tt_object *o, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *ret, void *ov)

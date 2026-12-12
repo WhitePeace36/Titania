@@ -980,6 +980,7 @@ bool tt_dir_case_exact(int dfd)
     if (dfd < 0 || fstatfs(dfd, &sf)) return false;
     switch ((unsigned long)sf.f_type) {
     case 0x4d44: case 0x2011BAB0: case 0xFF534D42: case 0xFE534D42: case 0x65735546:   /* MSDOS EXFAT CIFS SMB2 FUSE */
+    case 0x7366746e: case 0x5346544e:   /* ntfs3 (may be mounted nocase), ntfs */
         return false;
     }
     int fl = 0;

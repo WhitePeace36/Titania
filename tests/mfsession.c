@@ -2493,6 +2493,48 @@ static void test_audit_a4b_basic(void)
         }
     }
 
+    /* rev-821: a sample longer than the WASAPI buffer is written in pieces; Shutdown mid-sample ends that loop at
+     * once instead of waiting for the whole 3 s sample to play out */
+    {
+        IMFMediaSink *sink = NULL;
+        if (MFCreateAudioRenderer(NULL, &sink) == S_OK && sink) {
+            IMFStreamSink *ss = NULL;
+            IMFMediaTypeHandler *h = NULL;
+            IMFMediaType *mt = NULL;
+            IMFPresentationClock *clock = NULL;
+            IMFPresentationTimeSource *ts = NULL;
+            UINT32 ba = 8, rate = 48000;
+            CHECK(IMFMediaSink_GetStreamSinkByIndex(sink, 0, &ss) == S_OK && ss);
+            CHECK(IMFStreamSink_GetMediaTypeHandler(ss, &h) == S_OK && h);
+            CHECK(IMFMediaTypeHandler_GetMediaTypeByIndex(h, 0, &mt) == S_OK && mt);
+            CHECK(IMFMediaTypeHandler_SetCurrentMediaType(h, mt) == S_OK);
+            IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_BLOCK_ALIGNMENT, &ba);
+            IMFMediaType_GetUINT32(mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND, &rate);
+            CHECK(MFCreatePresentationClock(&clock) == S_OK && MFCreateSystemTimeSource(&ts) == S_OK);
+            CHECK(IMFPresentationClock_SetTimeSource(clock, ts) == S_OK);
+            CHECK(IMFMediaSink_SetPresentationClock(sink, clock) == S_OK);
+            CHECK(IMFPresentationClock_Start(clock, 0) == S_OK);
+            DWORD bytes = ba * rate * 3;
+            BYTE *pcm = (BYTE *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, bytes);
+            if (pcm) {
+                IMFSample *s = make_sample(pcm, bytes, 0, 30000000);
+                CHECK(IMFStreamSink_ProcessSample(ss, s) == S_OK);
+                IMFSample_Release(s);
+                HeapFree(GetProcessHeap(), 0, pcm);
+            }
+            Sleep(300);   /* the presenter is inside the chunked render now (or dropped it without a device) */
+            DWORD t0 = GetTickCount();
+            CHECK(IMFMediaSink_Shutdown(sink) == S_OK);
+            CHECK(GetTickCount() - t0 < 1000);
+            IMFPresentationTimeSource_Release(ts);
+            IMFPresentationClock_Release(clock);
+            IMFMediaType_Release(mt);
+            IMFMediaTypeHandler_Release(h);
+            IMFStreamSink_Release(ss);
+            IMFMediaSink_Release(sink);
+        }
+    }
+
     /* High #14b: Session released without Shutdown() must not leak via EventListener cycle,
      * and BeginGetEvent failure must not leak EventListener/Session/source. */
     for (int mode = 0; mode < 2; mode++) {

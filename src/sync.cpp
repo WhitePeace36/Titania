@@ -127,6 +127,17 @@ void tt_object_release(tt_object *o)
     if (o && __atomic_sub_fetch(&o->refs, 1, __ATOMIC_ACQ_REL) == 0) object_destroy(o);
 }
 
+/* a reference unless the object is already being destroyed (refs 0): for objects found in a list their destroy
+ * unlists them from (the memory is recycled, never freed, so the read is safe) */
+bool tt_object_try_ref(tt_object *o)
+{
+    if (!o) return false;
+    int r = __atomic_load_n(&o->refs, __ATOMIC_RELAXED);
+    while (r > 0)
+        if (__atomic_compare_exchange_n(&o->refs, &r, r + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return true;
+    return false;
+}
+
 HANDLE tt_handle_alloc(tt_object *o) { return tt_handle_alloc_access(o, 0); }
 static void handle_count_drop(tt_object *o);
 /* reserved: named_find already counted the handle (dropped again when no slot is free) */

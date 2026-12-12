@@ -1844,9 +1844,48 @@ static void test_topic_390_gdi(void)
     DeleteDC(dc);
 }
 
+/* rev-821: on 8/16/24 bpp only the reach rectangle of a drawing is converted: wide lines, Rectangle, Ellipse and
+ * DrawFocusRect still draw all of what they reach, nothing outside it changes */
+static void test_lowbpp_shapes(void)
+{
+    static const WORD depths[] = { 8, 16, 24 };
+    for (int d = 0; d < 3; d++) {
+        struct { BITMAPINFOHEADER h; RGBQUAD pal[256]; } bi = { { sizeof(BITMAPINFOHEADER), 64, -64, 1, depths[d], BI_RGB } };
+        for (int i = 0; i < 256; i++) bi.pal[i] = (RGBQUAD){ (BYTE)i, (BYTE)i, (BYTE)i, 0 };   /* gray: index i ^ 0xFF inverts */
+        if (depths[d] == 8) bi.h.biClrUsed = 256;
+        void *bits = NULL;
+        HBITMAP bm = CreateDIBSection(NULL, (BITMAPINFO *)&bi, DIB_RGB_COLORS, &bits, NULL, 0);
+        HDC dc = CreateCompatibleDC(NULL);
+        CHECK(bm && bits && dc);
+        if (!bm || !dc) { if (bm) DeleteObject(bm); if (dc) DeleteDC(dc); continue; }
+        HGDIOBJ obm = SelectObject(dc, bm);
+        RECT all = { 0, 0, 64, 64 };
+        FillRect(dc, &all, (HBRUSH)GetStockObject(WHITE_BRUSH));
+#define DARK(x, y) (GetRValue(GetPixel(dc, x, y)) < 0x80)
+        HPEN wide = CreatePen(PS_SOLID, 7, RGB(0, 0, 0));
+        HGDIOBJ op = SelectObject(dc, wide);
+        MoveToEx(dc, 10, 10, NULL); LineTo(dc, 50, 10);
+        CHECK(DARK(30, 7) && DARK(30, 10) && DARK(30, 13) && !DARK(30, 16));   /* the full 7 px width */
+        SelectObject(dc, op); DeleteObject(wide);
+        Rectangle(dc, 5, 30, 25, 50);
+        CHECK(DARK(5, 40) && DARK(24, 40) && DARK(15, 30) && DARK(15, 49) && !DARK(15, 40) && !DARK(25, 40));
+        Ellipse(dc, 35, 30, 59, 54);
+        CHECK(!DARK(47, 42) && (DARK(35, 42) || DARK(36, 42)) && (DARK(57, 42) || DARK(58, 42)) && !DARK(34, 42));
+        RECT fr = { 30, 56, 50, 62 };
+        DrawFocusRect(dc, &fr);
+        int dots = 0;
+        for (int x = 30; x < 50; x++) dots += DARK(x, 56) + DARK(x, 61);
+        CHECK(dots >= 10 && !DARK(40, 58) && !DARK(29, 56) && !DARK(50, 61));
+        CHECK(!DARK(63, 0) && !DARK(0, 63) && !DARK(63, 63) && !DARK(0, 20));   /* far away: untouched */
+#undef DARK
+        SelectObject(dc, obm); DeleteObject(bm); DeleteDC(dc);
+    }
+}
+
 int main(void)
 {
     test_ext_create_region();
+    test_lowbpp_shapes();
     /* stock objects */
     HGDIOBJ wb = GetStockObject(WHITE_BRUSH);
     CHECK(wb && GetObjectType(wb) == OBJ_BRUSH && GetObjectType(GetStockObject(BLACK_PEN)) == OBJ_PEN && GetObjectType(GetStockObject(SYSTEM_FONT)) == OBJ_FONT);

@@ -1210,9 +1210,23 @@ static void test_open_thread_access(void)
     CHECK(SuspendThread(s) == 0);
     CHECK(GetThreadContext(s, &c));
     CHECK(ResumeThread(s) == 1);
+    /* rev-821: opens of a live thread of another process share one object (bug: each its own pidfd and monitor
+     * entry kept until the thread ended: a polling tool ran out of fds); every open still sees the thread end */
+    NTSTATUS (WINAPI *cmp)(HANDLE, HANDLE) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtCompareObjects");
+    HANDLE w1 = OpenThread(SYNCHRONIZE, FALSE, pi.dwThreadId), w2 = OpenThread(SYNCHRONIZE, FALSE, pi.dwThreadId);
+    CHECK(w1 && w2 && w1 != w2);
+    if (cmp && w1 && w2) CHECK(cmp(w1, w2) == 0);
+    for (int i = 0; i < 2000; i++) {
+        HANDLE x = OpenThread(SYNCHRONIZE, FALSE, pi.dwThreadId);
+        if (!x) { CHECK(x != NULL); printf("open_thread_access: open %d failed (%lu)\n", i, GetLastError()); break; }
+        CloseHandle(x);
+    }
+    CHECK(WaitForSingleObject(w1, 0) == WAIT_TIMEOUT);
     SetEvent(go);
     DWORD code = 0;
     CHECK(WaitForSingleObject(pi.hProcess, 10000) == WAIT_OBJECT_0 && GetExitCodeProcess(pi.hProcess, &code) && code == 2);
+    CHECK(WaitForSingleObject(w1, 5000) == WAIT_OBJECT_0 && WaitForSingleObject(w2, 5000) == WAIT_OBJECT_0);
+    CloseHandle(w1); CloseHandle(w2);
     CloseHandle(q); CloseHandle(s); CloseHandle(ready); CloseHandle(go); CloseHandle(pi.hProcess); CloseHandle(pi.hThread);
 }
 

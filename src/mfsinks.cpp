@@ -163,6 +163,7 @@ public:
     virtual void clock_set(IMFPresentationClock_ *) {}
     virtual bool time_source() { return false; }       /* the sink is a presentation time source (the audio renderer) */
     virtual void shutdown() {}
+    virtual void abort() {}   /* Shutdown began (sink lock held): end an in-flight render() promptly */
     virtual HRESULT service(const GUID &, const GUID &, void **out) { *out = nullptr; return MF_E_UNSUPPORTED_SERVICE; }
 };
 
@@ -613,6 +614,7 @@ public:
             timer_active_ = false;
             timer_gen_++;
             wake();
+            r_->abort();   /* a long chunked render() would otherwise hold this wait for the whole sample */
             bool self = has_presenter_tid_ && pthread_equal(pthread_self(), presenter_tid_);
             for (pthread_t tid : render_tids_) {
                 if (pthread_equal(pthread_self(), tid)) { self = true; break; }
@@ -1445,7 +1447,8 @@ public:
         LONGLONG t = 0;
         s->GetSampleTime(&t);
         /* in pieces of the buffer's free room: a sample longer than the buffer (over a second) never fits at once;
-         * lock_ is dropped while the queued audio plays, so Shutdown and the clock calls are never held up */
+         * lock_ is dropped while the queued audio plays so the clock calls are not held up; Shutdown ends the loop
+         * through abort(), a device error (unplugged) ends it at once */
         UINT done = 0, frames = 0, bpf = 0;
         for (;;) {
             {
@@ -1455,10 +1458,11 @@ public:
                 if (!bpf) { bpf = in_bits_ / 8 * channels_; frames = len / bpf; }
                 else if (bpf != in_bits_ / 8 * channels_) break;   /* the type changed between pieces */
                 UINT32 pad = 0;
-                client_->GetCurrentPadding(&pad);
+                if (client_->GetCurrentPadding(&pad) < 0) break;
                 UINT n = std::min(frames - done, bufsize_ > pad ? bufsize_ - pad : 0u);
                 BYTE *dst = nullptr;
-                if (n && render_->GetBuffer(n, &dst) >= 0) {
+                if (n && render_->GetBuffer(n, &dst) < 0) break;
+                if (n) {
                     float *o = (float *)dst;
                     float g = mute_ ? 0.0f : master_;
                     for (UINT i = 0; i < n; i++)
@@ -1507,6 +1511,7 @@ public:
     void clock_restart() override { }
     void clock_rate(float r) override { tt::ScopedLock l(lock_); clock_rate_ = r; }
     bool time_source() override { return true; }
+    void abort() override { tt::ScopedLock l(lock_); shut_down_ = true; }
     void shutdown() override
     {
         tt::ScopedLock l(lock_);

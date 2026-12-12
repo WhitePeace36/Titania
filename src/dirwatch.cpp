@@ -195,16 +195,6 @@ struct dw_completion {
     void *nt_apc_ctx = nullptr;
     uint32_t nt_gen = 0;
 };
-static bool try_ref_object(tt_object *o)
-{
-    if (!o) return false;
-    int r = __atomic_load_n(&o->refs, __ATOMIC_RELAXED);
-    while (r > 0) {
-        if (__atomic_compare_exchange_n(&o->refs, &r, r + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
-            return true;
-    }
-    return false;
-}
 static dw_completion finish_req_locked(tt_object *owner, dw_req &r, NTSTATUS status, DWORD bytes,
                                        bool owner_pinned, bool signal_owner);
 
@@ -218,7 +208,7 @@ static void deliver_locked(tt_dirwatch *w, std::vector<dw_completion> *comps, bo
         bool want_sig = (r.nt_iosb && !r.nt_event && w->owner != nullptr);
         bool pinned = false;
         if (take_owner_ref && !r.sync_done && w->owner && ((!(r.cb && r.thread) && r.ov) || want_sig)) {
-            if (!try_ref_object(w->owner)) return;
+            if (!tt_object_try_ref(w->owner)) return;
             pinned = true;
         }
         DWORD used = 0;

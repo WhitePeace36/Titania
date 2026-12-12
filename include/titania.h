@@ -1557,6 +1557,7 @@ void tt_dir_created(const char *unix_path, const void *sa);
 void tt_key_created(HANDLE k, const void *sa);
 tt_object *tt_handle_get(HANDLE h, int type);   /* type 0 = any; adds a reference */
 void tt_object_release(tt_object *o);
+bool tt_object_try_ref(tt_object *o);   /* false: already being destroyed */
 tt_object *tt_object_new(int type);
 bool tt_handle_close(HANDLE h);
 bool tt_handle_close_if(HANDLE h, tt_object *expect);   /* only while h still refers to expect */

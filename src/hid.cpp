@@ -1660,21 +1660,25 @@ bool tt_hid_cancel_sync(uint64_t thread)
 void tt_hid_thread_gone(uint64_t thread)
 {
     if (!thread || !__atomic_load_n(&hid_list.open, __ATOMIC_RELAXED)) return;
-    /* completed under hid_list.lock: a handle being released (it unlists first) is not completed after */
-    tt::ScopedLock l(hid_list.lock);
-    for (tt_hidh *h : hid_list.handles) {
-        std::vector<tt_hidh::pend> hit;
-        pthread_mutex_lock(&h->m);
-        for (size_t i = 0; i < h->syncs.size(); )
-            if (h->syncs[i]->issuer == thread) h->syncs.erase(h->syncs.begin() + (long)i); else i++;
-        if (!h->obj->port) {
-            for (size_t i = 0; i < h->pending.size(); )
-                if (h->pending[i].issuer == thread) { hit.push_back(h->pending[i]); h->pending.erase(h->pending.begin() + (long)i); }
-                else i++;
+    /* collected under the locks, completed after them with a reference on the handle (it cannot be released
+     * meanwhile): completion (event, port, waiters) may come back into hid_list.lock (bug: completed under it, a
+     * self-deadlock); a handle already being destroyed completes its own in tt_hid_release */
+    std::vector<std::pair<tt_object *, tt_hidh::pend>> hit;
+    {
+        tt::ScopedLock l(hid_list.lock);
+        for (tt_hidh *h : hid_list.handles) {
+            pthread_mutex_lock(&h->m);
+            for (size_t i = 0; i < h->syncs.size(); )
+                if (h->syncs[i]->issuer == thread) h->syncs.erase(h->syncs.begin() + (long)i); else i++;
+            if (!h->obj->port) {
+                for (size_t i = 0; i < h->pending.size(); )
+                    if (h->pending[i].issuer == thread && tt_object_try_ref(h->obj)) { hit.push_back({ h->obj, h->pending[i] }); h->pending.erase(h->pending.begin() + (long)i); }
+                    else i++;
+            }
+            pthread_mutex_unlock(&h->m);
         }
-        pthread_mutex_unlock(&h->m);
-        for (auto &p : hit) tt_overlapped_complete(h->obj, p.ov, ST_CANCELLED, 0, false);
     }
+    for (auto &p : hit) { tt_overlapped_complete(p.first, p.second.ov, ST_CANCELLED, 0, false); tt_object_release(p.first); }
 }
 
 /* a report transfer through hidraw: write() for output reports, HIDIOC* for the rest */
