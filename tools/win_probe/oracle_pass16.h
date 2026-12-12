@@ -2919,7 +2919,6 @@ static P16_NOINLINE void p16_sys_exc_probes(void)
             CONTEXT ctx;
             memset(&er, 0, sizeof(er));
             memset(&ctx, 0, sizeof(ctx));
-            pCap(&ctx);
             er.ExceptionCode = 0xE0160003u;
             er.ExceptionFlags = 0;
             er.NumberParameters = 2;
@@ -2930,12 +2929,14 @@ static P16_NOINLINE void p16_sys_exc_probes(void)
             g_p16_exc_mode = 3;
 #ifdef _MSC_VER
             __try {
+                pCap(&ctx);
                 pNtRE(&er, &ctx, TRUE);
             } __except(EXCEPTION_EXECUTE_HANDLER) {
             }
 #else
             P16_DISARM();
             if (setjmp(g_p16_exc_jmp) == 0) {
+                pCap(&ctx);
                 pNtRE(&er, &ctx, TRUE);
             }
 #endif

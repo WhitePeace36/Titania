@@ -620,18 +620,20 @@ static void p17_sync_initonce_barrier(void)
             th[0] = CreateThread(NULL, 0, p17_barrier_worker, &bc, 0, NULL);
             th[1] = CreateThread(NULL, 0, p17_barrier_worker, &bc, 0, NULL);
             PROBE_BEGIN("p17.sync.barrier.enter_3threads");
-                if (pEnterBar(&bar, 0)) InterlockedIncrement(&bc.true_p1);
-                else InterlockedIncrement(&bc.false_p1);
-                if (pEnterBar(&bar, 0)) InterlockedIncrement(&bc.true_p2);
-                else InterlockedIncrement(&bc.false_p2);
-                WaitForMultipleObjects(2, th, TRUE, 1500);
+                if (th[0] && th[1]) {
+                    if (pEnterBar(&bar, 0)) InterlockedIncrement(&bc.true_p1);
+                    else InterlockedIncrement(&bc.false_p1);
+                    if (pEnterBar(&bar, 0)) InterlockedIncrement(&bc.true_p2);
+                    else InterlockedIncrement(&bc.false_p2);
+                    WaitForMultipleObjects(2, th, TRUE, 1500);
+                }
                 _ret = (bc.true_p1 == 1 && bc.false_p1 == 2 && bc.true_p2 == 1 && bc.false_p2 == 2) ? 1u : 0u;
                 snprintf(_extra, sizeof(_extra), "p1=%ld/%ld p2=%ld/%ld",
                          (long)bc.true_p1, (long)bc.false_p1, (long)bc.true_p2, (long)bc.false_p2);
                 SetLastError(GLE_SENTINEL);
             PROBE_END();
-            CloseHandle(th[0]);
-            CloseHandle(th[1]);
+            if (th[0]) CloseHandle(th[0]);
+            if (th[1]) CloseHandle(th[1]);
 
             PROBE_BEGIN("p17.sync.barrier.delete");
                 BOOL ok = pDelBar(&bar);
@@ -2236,7 +2238,15 @@ static void p17_pipe_all(void)
                 BOOL rw = FALSE;
                 if (gor && hc != INVALID_HANDLE_VALUE) {
                     WriteFile(hc, "REUSE", 5, &nw, NULL);
-                    rw = ReadFile(hs, rb, 5, &nr, NULL) && nr == 5 && memcmp(rb, "REUSE", 5) == 0;
+                    ResetEvent(ov.hEvent);
+                    BOOL rok = ReadFile(hs, rb, 5, &nr, &ov);
+                    if (!rok && GetLastError() == ERROR_IO_PENDING) {
+                        if (WaitForSingleObject(ov.hEvent, 1500) == WAIT_OBJECT_0)
+                            rok = GetOverlappedResult(hs, &ov, &nr, FALSE);
+                        else
+                            CancelIo(hs);
+                    }
+                    rw = rok && nr == 5 && memcmp(rb, "REUSE", 5) == 0;
                 }
                 _ret = (gor && rw) ? 1u : 0u;
                 SetLastError(GLE_SENTINEL);
