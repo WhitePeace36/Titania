@@ -4424,7 +4424,7 @@ static void test_known_dlls(void)
         if (!sec) continue;
         struct { void *Base; ULONG Attrs; LARGE_INTEGER Size; } sbi = { 0 };
         SIZE_T sret = 0;
-        CHECK(pNtQuerySection(sec, 0, &sbi, sizeof sbi, &sret) == 0 && sbi.Attrs == 0x1000000 /* SEC_IMAGE */ && sbi.Size.QuadPart >= 0x1000);
+        CHECK(pNtQuerySection(sec, 0, &sbi, sizeof sbi, &sret) == 0 && sbi.Attrs == 0x1800000 /* SEC_IMAGE | SEC_FILE: Windows-run Wine kernel32/tests/loader.c:625 */ && sbi.Size.QuadPart >= 0x1000);
         if (i == 4) {
             /* Topic 340 + 345: \KnownDlls\user32.dll must carry full PE sections matching in-memory user32.dll */
             HMODULE u32 = GetModuleHandleA("user32.dll");
@@ -6229,11 +6229,11 @@ static void test_topic382_syscalls(void)
         CHECK(pNtCmpObj(ev1, ev1) == 0);
         CHECK(pZwCmpObj(ev1, ev1_dup) == 0);
         CHECK(pNtCmpObj(ev1, (HANDLE)((ULONG_PTR)ev1 | 2)) == 0);
-        CHECK(pNtCmpObj(ev1, ev2) == (NTSTATUS)0xC00001A4);
+        CHECK(pNtCmpObj(ev1, ev2) == (NTSTATUS)0xC00001AC);   /* STATUS_NOT_SAME_OBJECT (Windows-run Wine ntdll/om.c:2662) */
         /* Process & thread pseudo-handles */
         CHECK(pNtCmpObj((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-1) == 0);
         CHECK(pNtCmpObj((HANDLE)(INT_PTR)-2, (HANDLE)(INT_PTR)-2) == 0);
-        CHECK(pNtCmpObj((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-2) == (NTSTATUS)0xC00001A4);
+        CHECK(pNtCmpObj((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-2) == (NTSTATUS)0xC00001AC);
         HANDLE self_p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
         HANDLE self_t = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentThreadId());
         if (self_p) { CHECK(pNtCmpObj((HANDLE)(INT_PTR)-1, self_p) == 0); CloseHandle(self_p); }
@@ -6243,7 +6243,7 @@ static void test_topic382_syscalls(void)
         if (OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &ptok)) {
             CHECK(pNtCmpObj((HANDLE)(INT_PTR)-4, ptok) == 0);
             if (DuplicateTokenEx(ptok, TOKEN_ALL_ACCESS, NULL, SecurityImpersonation, TokenImpersonation, &dtok)) {
-                CHECK(pNtCmpObj((HANDLE)(INT_PTR)-4, dtok) == (NTSTATUS)0xC00001A4);
+                CHECK(pNtCmpObj((HANDLE)(INT_PTR)-4, dtok) == (NTSTATUS)0xC00001AC);
                 CloseHandle(dtok);
             }
             CloseHandle(ptok);
@@ -6428,7 +6428,7 @@ static void test_topic382_syscalls(void)
             /* 0x009b NtCompareObjects */
             NTSTATUS (WINAPI *sc_cmpobj)(HANDLE, HANDLE) = MK_SC(3, 0x009b);
             CHECK(sc_cmpobj((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-1) == 0);
-            CHECK(sc_cmpobj((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-2) == (NTSTATUS)0xC00001A4);
+            CHECK(sc_cmpobj((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-2) == (NTSTATUS)0xC00001AC);
             /* 0x009d NtCompareTokens */
             NTSTATUS (WINAPI *sc_cmptok)(HANDLE, HANDLE, BOOLEAN *) = MK_SC(4, 0x009d);
             BOOLEAN eq = 0;

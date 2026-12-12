@@ -336,8 +336,12 @@ static WINAPI BOOL tt_InitializeSynchronizationBarrier(BARRIER *b, LONG count, L
     if (count <= 0 || spin < -1 || tt_RtlInitBarrier(b, count, spin)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     return TRUE;
 }
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 static WINAPI TT_NOSP BOOL tt_EnterSynchronizationBarrier(BARRIER *b, DWORD flags)
 {
+    /* Windows raises STATUS_INVALID_PARAMETER (RtlRaiseStatus) for an unknown flag */
+    if (__builtin_expect(flags & ~(SPIN_ONLY | BLOCK_ONLY | NO_DELETE), 0))
+        tt_RaiseException(0xC000000D, 1 /* EXCEPTION_NONCONTINUABLE */, 0, NULL);
     ULONG rtl_flags = (flags & (SPIN_ONLY | BLOCK_ONLY)) | ((flags & NO_DELETE) ? 0u : RTL_WAIT_ON_DELETE);
     return tt_RtlBarrier(b, rtl_flags);
 }

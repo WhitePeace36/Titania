@@ -585,3 +585,12 @@ src/iocp.cpp            ^followups_589\b
 src/credman.cpp         ^followups_589\b
 tests/runtime_av_605.c  ^runtime_av_605\b
 tests/bench.c           NONE
+# Wave 830 (Wine kernel32/ntdll/advapi32 conformance): the regression test of what these files took on
+tests/wave_830.c          ^wave_830\b
+src/rtl_env.cpp           ^wave_830\b
+src/rtl_sync.cpp          ^wave_830\b
+src/file.cpp              ^wave_830\b
+src/spawn.cpp             ^wave_830\b
+src/ntdll_syscalls_ext.cpp ^wave_830\b
+src/advapi32_sec_audit_ext.cpp ^wave_830\b
+gen/gen_ntstatus_map.py   NONE

@@ -269,6 +269,19 @@ bool tt_handle_install(HANDLE h, tt_object *o, uint8_t flags)
     pthread_mutex_unlock(&handle_lock);
     return ok;
 }
+/* o (one reference taken) replaces expect at h in one step: the object's handle count never passes 0 on the way, so
+ * DUPLICATE_CLOSE_SOURCE of its last handle runs no last-close cleanup; false: h is not expect's or is protected */
+static bool handle_replace(HANDLE h, tt_object *expect, tt_object *o, uint8_t flags, DWORD access)
+{
+    uintptr_t v = (uintptr_t)h;
+    if (v / 4 >= MAX_HANDLES || v < 4) return false;
+    pthread_mutex_lock(&handle_lock);
+    bool ok = handles[v / 4] == expect && !(handle_flags[v / 4] & 2);
+    if (ok) { handle_flags[v / 4] = flags; handle_access[v / 4] = grant(o, access); __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL); __atomic_store_n(&handles[v / 4], o, __ATOMIC_RELEASE); }
+    pthread_mutex_unlock(&handle_lock);
+    if (ok) { handle_count_drop(expect); tt_object_release(expect); }
+    return ok;
+}
 int tt_handle_enum(HANDLE *out, int max, bool inheritable_only)
 {
     int n = 0;
@@ -633,7 +646,12 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
 
     if ((!dst && tpid == me) || !tpid) tt_object_release(o);
     else if (tpid == me) {
-        HANDLE nh = handle_alloc_flags_access(o, inherit ? 1 : 0, want);
+        /* DUPLICATE_SAME_ATTRIBUTES: the source's inherit and protect-from-close flags */
+        uint8_t flags = (opts & 4) && spid == me ? (uint8_t)(tt_handle_flags(src) & 3) : inherit ? 1 : 0;
+        HANDLE nh = nullptr;
+        /* DUPLICATE_CLOSE_SOURCE in our own process: the copy takes the source's value (Windows) */
+        if (close_src && spid == me && src_hold && handle_replace(src, src_hold.get(), o, flags, want)) { close_src = false; nh = src; }
+        if (!nh) nh = handle_alloc_flags_access(o, flags, want);
         if (!nh) { tt_object_release(o); return fail(ERROR_NOT_ENOUGH_MEMORY); }
         memcpy(dst, &nh, sizeof nh);
     } else {   /* into another process: through a temporary handle of ours */
@@ -1515,6 +1533,8 @@ static WINAPI __attribute__((noinline)) TT_NOSP DWORD wait_core(tt_object **objs
 
     /* one try without queueing (skip_try: the caller just tried; queueing checks again) */
     if (!sig && !skip_try) {
+        /* Windows: a queued user APC ends an alertable wait before a signaled object is taken (it stays signaled) */
+        if (alertable && apc_pending(me)) { q.signaled = Q_ALERTED; goto done; }
         if (all) { if (count) { all_lock(&al); all_try_locked(&q); all_unlock(&al); } }
         else for (DWORD i = 0; i < count && q.signaled == Q_PENDING; i++) if (obj_maybe_signaled(objs[i], q.tid)) any_try(&q, i);
         if (q.signaled != Q_PENDING) goto done;
@@ -1840,7 +1860,8 @@ static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool ker
     bool tried = false;
     if (!o->sh) {
         tt_thread *me = tt_current();
-        if (obj_maybe_signaled(o, me->tid)) {
+        bool apc_first = alertable && apc_pending(me);   /* wait_core ends the wait for it before taking the object */
+        if (!apc_first && obj_maybe_signaled(o, me->tid)) {
             olock(o);
             if (obj_signaled(o, me->tid)) {
                 bool ab = obj_abandoned(o);
@@ -1852,7 +1873,7 @@ static TT_AI DWORD wait_single(HANDLE h, DWORD timeout, bool alertable, bool ker
             ounlock(o);
         }
         if (timeout == 0 && !(alertable && (apc_pending(me) || alert_pending(me)))) { oref_drop(o); return WAIT_TIMEOUT; }
-        tried = timeout != 0;   /* wait_core queues and checks under one lock */
+        tried = timeout != 0 && !apc_first;   /* wait_core queues and checks under one lock */
     }
     DWORD err = 0;
     struct timespec ts, end = {};
@@ -1898,7 +1919,8 @@ WINAPI TT_NOSP NTSTATUS tt_wait_single_nt(HANDLE h, bool alertable, const LONGLO
     bool tried = false;
     if (!o->sh) {
         tt_thread *me = tt_current();
-        if (obj_maybe_signaled(o, me->tid)) {
+        bool apc_first = alertable && apc_pending(me);   /* wait_core ends the wait for it before taking the object */
+        if (!apc_first && obj_maybe_signaled(o, me->tid)) {
             olock(o);
             if (obj_signaled(o, me->tid)) {
                 bool ab = obj_abandoned(o);
@@ -1914,7 +1936,7 @@ WINAPI TT_NOSP NTSTATUS tt_wait_single_nt(HANDLE h, bool alertable, const LONGLO
             oref_drop(o);
             return (NTSTATUS)WAIT_TIMEOUT;
         }
-        tried = !immediate;
+        tried = !immediate && !apc_first;
     }
     DWORD err = 0;
     DWORD r = wait_core(&o, 1, false, prel, alertable, NULL, NULL, &err, tried);

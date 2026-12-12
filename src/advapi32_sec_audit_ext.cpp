@@ -45,6 +45,8 @@
 #include <type_traits>
 #include <vector>
 
+DWORD tt_ntstatus_to_dos_error(NTSTATUS s);   /* kernel32.cpp */
+
 namespace {
 
 /* ------------------------------------------------------------------ constants & helpers */
@@ -125,31 +127,8 @@ static Fn lookup_api(const char *dll, const char *name)
     return reinterpret_cast<Fn>(tt_builtin_lookup(dll, name));
 }
 
-static DWORD ntstatus_to_win32_sec(NTSTATUS st)
-{
-    switch ((DWORD)st) {
-    case 0x00000000u: return ERR_SUCCESS_;
-    case 0x80000001u: return ERR_NOACCESS_;
-    case 0xC0000005u: return ERR_NOACCESS_;
-    case 0xC0000008u: return ERR_INVALID_HANDLE_;
-    case 0xC000000Du: return ERR_INVALID_PARAMETER_;
-    case 0xC0000017u: return ERR_NOT_ENOUGH_MEMORY_;
-    case 0xC0000022u: return ERR_ACCESS_DENIED_;
-    case 0xC0000023u: return ERR_INSUFFICIENT_BUFFER_;
-    case 0xC0000024u: return ERR_INVALID_HANDLE_;
-    case 0xC0000058u: return ERR_UNKNOWN_REVISION_;
-    case 0xC000005Cu: return ERR_NO_IMPERSONATION_TOKEN_;
-    case 0xC0000061u: return ERR_PRIVILEGE_NOT_HELD_;
-    case 0xC0000077u: return ERR_INVALID_ACL_;
-    case 0xC0000078u: return ERR_INVALID_SID_;
-    case 0xC0000079u: return ERR_INVALID_SECURITY_DESCR_;
-    case 0xC000007Cu: return ERR_NO_TOKEN_;
-    case 0xC00000A5u: return ERR_BAD_IMPERSONATION_LEVEL_;
-    case 0xC00000E6u: return ERR_GENERIC_NOT_MAPPED_;
-    case 0xC00000E7u: return ERR_BAD_DESCRIPTOR_FORMAT_;
-    default:          return ERR_INVALID_PARAMETER_;
-    }
-}
+/* BaseSetLastNTError: Windows' table (bug: a short list here sent every other status to ERROR_INVALID_PARAMETER) */
+static DWORD ntstatus_to_win32_sec(NTSTATUS st) { return tt_ntstatus_to_dos_error(st); }
 
 static bool safe_read_astr(const char *s, size_t max_chars, std::string &out)
 {

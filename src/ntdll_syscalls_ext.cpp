@@ -2263,8 +2263,9 @@ static WINAPI NTSTATUS tt_NtSystemDebugControl(ULONG cmd, const void *in_buf, UL
 {
     (void)cmd;
     /* Windows gates every user-mode command on an enabled SeDebugPrivilege before it looks at the buffers or the
-     * kernel debugger: anti-cheats probe this call to tell an elevated debugging session from a plain one */
-    if (!tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
+     * kernel debugger (STATUS_ACCESS_DENIED: Wine's ntdll info.c test_system_debug_control, run on Windows): anti-cheats
+     * probe this call to tell an elevated debugging session from a plain one */
+    if (!tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_ACCESS_DENIED;
     NTSTATUS st = 0;
     if (in_len && !probe_rd(in_buf, in_len, &st)) return st;
     if (out_len && !probe_wr(out_buf, out_len, &st)) return st;
@@ -2588,6 +2589,8 @@ static WINAPI NTSTATUS tt_RtlWow64GetThreadSelectorEntry(HANDLE thread_h, THREAD
         if (!r) return ST_INVALID_HANDLE;
         if (r->type != TT_OBJ_THREAD) return ST_OBJECT_TYPE_MISMATCH;
     }
+    /* no LDT in a Titania process: an LDT selector is STATUS_UNSUCCESSFUL (Windows), info and ret_len untouched */
+    if (sel & 4) return ST_UNSUCCESSFUL;
     BYTE entry[8] = {};
     /* Flat 4GB 32-bit user code/data segment descriptors (0x23 CS, 0x2B DS/ES/SS) */
     if (flat) {
@@ -2597,7 +2600,7 @@ static WINAPI NTSTATUS tt_RtlWow64GetThreadSelectorEntry(HANDLE thread_h, THREAD
         entry[6] = 0xCF;                  /* G=1, D/B=1, LimitHi=0xF */
     }
     memcpy(info->Entry, entry, sizeof entry);
-    if (ret_len) { ULONG rl = sizeof(THREAD_DESC_INFO_); memcpy(ret_len, &rl, sizeof rl); }
+    if (ret_len) { ULONG rl = sizeof entry; memcpy(ret_len, &rl, sizeof rl); }   /* the descriptor's size (Windows) */
     return ST_OK;
 }
 

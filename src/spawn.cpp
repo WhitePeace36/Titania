@@ -214,6 +214,7 @@ static bool fd_at_least(int &fd, int top)
     fd = n;
     return true;
 }
+void tt_std_handle_adopt(int i, HANDLE h);   /* file.cpp */
 /* *fd_out is -2 on false when the object could be exported but its fd not copied (out of descriptors) */
 static bool object_export_obj(HANDLE h, tt_object *o, tt_inherit_entry *e, int *fd_out, std::string *path)
 {
@@ -687,8 +688,12 @@ void tt_spawn_child_init(void)
         else if (!tt_handle_install((HANDLE)(uintptr_t)e->handle, o, 1)) {
             TT_TRACE("inherited handle %#x: the value is taken already\n", e->handle);
             tt_object_release(o);
+        } else {
+            if (e->pad) tt_handle_set_access((HANDLE)(uintptr_t)e->handle, e->pad);
+            if (tt_spawn_info->flags & TT_SPAWN_HAS_STD)
+                for (int s = 0; s < 3; s++)
+                    if (tt_spawn_info->std_inherit[s] == e->handle) tt_std_handle_adopt(s, (HANDLE)(uintptr_t)e->handle);
         }
-        else if (e->pad) tt_handle_set_access((HANDLE)(uintptr_t)e->handle, e->pad);
     }
     if (need_crt_fds) {   /* CRT descriptors at their numbers, from the handles just installed */
         tt_crt_inherit_fds((const BYTE *)m + tt_spawn_info->reserved2_off, tt_spawn_info->reserved2_size);
@@ -1333,6 +1338,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
 
     /* inherited handles: the explicit PROC_THREAD_ATTRIBUTE_HANDLE_LIST / PS_ATTRIBUTE_HANDLE_LIST or every inheritable one */
     std::vector<tt_inherit_entry> inh;
+    uint32_t std_inherit[3] = {};   /* the inherited entries that are the child's std handles */
     std::vector<int> inh_fds;        /* temporary high copies, one per fd_slot */
     std::string inh_paths;           /* NUL-separated, offsets relative to the table end */
     auto close_inh_fds = [&inh_fds]() { for (int f : inh_fds) close(f); inh_fds.clear(); };
@@ -1356,6 +1362,14 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
             if (!path.empty()) { e.path_off = (uint32_t)inh_paths.size() + 1; inh_paths += path; inh_paths += '\0'; }
             if (fd >= 0) { e.fd_slot = (uint32_t)inh_fds.size(); inh_fds.push_back(fd); }
             inh.push_back(e);
+        }
+        /* the std handles the child inherits are its std handles at the same values (Windows: the PEB's StdInput... are
+         * the parent's values, the handles inherited with their attributes; bug: the child made its own handles of fds 0-2) */
+        for (int i = 0; i < 3; i++) {
+            HANDLE sv = opt.use_std_handles ? opt.std_handles[i] : opt.inherit_std_handles ? tt_std_handle(i) : nullptr;
+            if (sv == (HANDLE)(LONG_PTR)-10 || sv == (HANDLE)(LONG_PTR)-11 || sv == (HANDLE)(LONG_PTR)-12) sv = tt_std_handle(-(int)(LONG_PTR)sv - 10);
+            sv = tt_handle_untag(sv);
+            for (tt_inherit_entry &e : inh) if (sv && e.handle == (uint32_t)(uintptr_t)sv) std_inherit[i] = e.handle;
         }
         /* the child's dup2s into 3.. (the page, then these, then the end pipe) run in order: none of ours below them */
         for (int &f : inh_fds)
@@ -1421,6 +1435,8 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     sh->parent_pid = (uint32_t)getpid();
     if (opt.new_group || tt_ctrl_c_ignored()) sh->flags |= TT_SPAWN_CTRL_C_OFF;
     if (opt.no_window_or_detached) sh->flags |= TT_SPAWN_NO_CONSOLE;
+    memcpy(sh->std_inherit, std_inherit, sizeof std_inherit);
+    sh->flags |= TT_SPAWN_HAS_STD;
     uint32_t paths_base = inh_off + (uint32_t)(inh.size() * sizeof(tt_inherit_entry));
     for (tt_inherit_entry &e : inh) if (e.path_off) e.path_off = paths_base + e.path_off - 1;
     if (!inh.empty()) memcpy((BYTE *)sh + inh_off, inh.data(), inh.size() * sizeof(tt_inherit_entry));

@@ -30,124 +30,22 @@ static WINAPI BOOL tt_SetThreadErrorMode(DWORD m, DWORD *old)
     thread_error_mode = m;
     return TRUE;
 }
-/* NTSTATUS -> Win32 error for the statuses Titania and applications produce; Windows answers
- * ERROR_MR_MID_NOT_FOUND (317) for unmapped codes. FACILITY_NTWIN32 statuses carry the error itself. */
+/* NTSTATUS -> Win32 error with Windows' table; ERROR_MR_MID_NOT_FOUND (317) for unmapped codes */
+#include "ntstatus_map.inc"
 DWORD tt_ntstatus_to_dos_error(NTSTATUS s)
 {
-    static const struct { DWORD st; WORD err; } map[] = {
-        { 0x00000103, 997 },  /* PENDING -> IO_PENDING */
-        { 0x80000002, 998 },  /* DATATYPE_MISALIGNMENT -> NOACCESS */
-        { 0x80000005, 234 },  /* BUFFER_OVERFLOW -> MORE_DATA */
-        { 0x80000006, 18 },   /* NO_MORE_FILES */
-        { 0x80000011, 170 },  /* DEVICE_BUSY -> BUSY */
-        { 0x8000001A, 259 },  /* NO_MORE_ENTRIES -> NO_MORE_ITEMS */
-        { 0xC0000001, 31 },   /* UNSUCCESSFUL -> GEN_FAILURE */
-        { 0xC0000002, 1 },    /* NOT_IMPLEMENTED -> INVALID_FUNCTION */
-        { 0xC0000003, 87 },   /* INVALID_INFO_CLASS -> INVALID_PARAMETER */
-        { 0xC0000004, 24 },   /* INFO_LENGTH_MISMATCH -> BAD_LENGTH */
-        { 0xC0000005, 998 },  /* ACCESS_VIOLATION -> NOACCESS */
-        { 0xC0000008, 6 },    /* INVALID_HANDLE */
-        { 0xC000000B, 87 }, /* INVALID_CID -> INVALID_PARAMETER */
-        { 0xC000000D, 87 },   /* INVALID_PARAMETER */
-        { 0xC000000E, 2 },    /* NO_SUCH_DEVICE -> FILE_NOT_FOUND */
-        { 0xC000000F, 2 },    /* NO_SUCH_FILE -> FILE_NOT_FOUND */
-        { 0xC0000010, 1 },    /* INVALID_DEVICE_REQUEST -> INVALID_FUNCTION */
-        { 0xC0000011, 38 },   /* END_OF_FILE -> HANDLE_EOF */
-        { 0xC0000017, 8 },    /* NO_MEMORY -> NOT_ENOUGH_MEMORY */
-        { 0xC0000018, 487 }, /* CONFLICTING_ADDRESSES -> INVALID_ADDRESS */
-        { 0xC0000019, 487 }, /* NOT_MAPPED_VIEW -> INVALID_ADDRESS */
-        { 0xC000001A, 87 }, /* UNABLE_TO_FREE_VM -> INVALID_PARAMETER */
-        { 0xC000001F, 5 }, /* INVALID_VIEW_SIZE -> ACCESS_DENIED */
-        { 0xC0000022, 5 },    /* ACCESS_DENIED */
-        { 0xC0000023, 122 },  /* BUFFER_TOO_SMALL -> INSUFFICIENT_BUFFER */
-        { 0xC0000024, 6 },    /* OBJECT_TYPE_MISMATCH -> INVALID_HANDLE */
-        { 0xC000002A, 158 }, /* NOT_LOCKED */
-        { 0xC000002D, 487 }, /* NOT_COMMITTED -> INVALID_ADDRESS */
-        { 0xC0000033, 123 },  /* OBJECT_NAME_INVALID -> INVALID_NAME */
-        { 0xC0000034, 2 },    /* OBJECT_NAME_NOT_FOUND -> FILE_NOT_FOUND */
-        { 0xC0000035, 183 },  /* OBJECT_NAME_COLLISION -> ALREADY_EXISTS */
-        { 0xC0000039, 161 },  /* OBJECT_PATH_INVALID -> BAD_PATHNAME */
-        { 0xC000003A, 3 },    /* OBJECT_PATH_NOT_FOUND -> PATH_NOT_FOUND */
-        { 0xC000003B, 161 },  /* OBJECT_PATH_SYNTAX_BAD -> BAD_PATHNAME */
-        { 0xC0000040, 8 }, /* SECTION_TOO_BIG -> NOT_ENOUGH_MEMORY */
-        { 0xC0000043, 32 },   /* SHARING_VIOLATION */
-        { 0xC0000044, 1816 }, /* QUOTA_EXCEEDED -> NOT_ENOUGH_QUOTA */
-        { 0xC0000045, 87 }, /* INVALID_PAGE_PROTECTION -> INVALID_PARAMETER */
-        { 0xC0000046, 288 },  /* MUTANT_NOT_OWNED -> NOT_OWNER */
-        { 0xC0000047, 298 },  /* SEMAPHORE_LIMIT_EXCEEDED -> TOO_MANY_POSTS */
-        { 0xC000004E, 87 }, /* SECTION_PROTECTION -> INVALID_PARAMETER */
-        { 0xC0000054, 33 },   /* FILE_LOCK_CONFLICT -> LOCK_VIOLATION */
-        { 0xC0000055, 33 },   /* LOCK_NOT_GRANTED -> LOCK_VIOLATION */
-        { 0xC0000056, 5 },    /* DELETE_PENDING -> ACCESS_DENIED */
-        { 0xC000005F, 1312 }, /* NO_SUCH_LOGON_SESSION */
-        { 0xC0000061, 1314 }, /* PRIVILEGE_NOT_HELD */
-        { 0xC000006D, 1326 }, /* LOGON_FAILURE */
-        { 0xC0000073, 1332 }, /* NONE_MAPPED */
-        { 0xC000007E, 158 },  /* RANGE_NOT_LOCKED -> NOT_LOCKED */
-        { 0xC000007F, 112 },  /* DISK_FULL */
-        { 0xC0000098, 1006 }, /* FILE_INVALID */
-        { 0xC000009A, 1450 }, /* INSUFFICIENT_RESOURCES -> NO_SYSTEM_RESOURCES */
-        { 0xC000009D, 1167 }, /* DEVICE_NOT_CONNECTED */
-        { 0xC00000A0, 487 },  /* MEMORY_NOT_ALLOCATED -> INVALID_ADDRESS */
-        { 0xC00000A1, 1453 }, /* WORKING_SET_QUOTA */
-        { 0xC00000AE, 231 },  /* PIPE_BUSY */
-        { 0xC00000B0, 233 },  /* PIPE_DISCONNECTED */
-        { 0xC00000B1, 232 },  /* PIPE_CLOSING -> NO_DATA */
-        { 0xC00000B2, 535 },  /* PIPE_CONNECTED */
-        { 0xC00000B3, 536 },  /* PIPE_LISTENING */
-        { 0xC00000B4, 1 },    /* INVALID_READ_MODE -> INVALID_FUNCTION */
-        { 0xC00000B5, 121 },  /* IO_TIMEOUT -> SEM_TIMEOUT */
-        { 0xC00000BA, 5 },    /* FILE_IS_A_DIRECTORY -> ACCESS_DENIED */
-        { 0xC00000BB, 50 },   /* NOT_SUPPORTED */
-        { 0xC00000CC, 67 },   /* BAD_NETWORK_NAME */
-        { 0xC00000D4, 17 },   /* NOT_SAME_DEVICE */
-        { 0xC00000D9, 232 },  /* PIPE_EMPTY -> NO_DATA */
-        { 0xC00000E8, 1784 }, /* INVALID_USER_BUFFER */
-        { 0xC00000EF, 87 }, /* INVALID_PARAMETER_1 */
-        { 0xC00000F0, 87 }, /* INVALID_PARAMETER_2 */
-        { 0xC00000F1, 87 }, /* INVALID_PARAMETER_3 */
-        { 0xC00000F2, 87 }, /* INVALID_PARAMETER_4 */
-        { 0xC00000F3, 87 }, /* INVALID_PARAMETER_5 */
-        { 0xC00000F4, 87 }, /* INVALID_PARAMETER_6 */
-        { 0xC00000F5, 87 }, /* INVALID_PARAMETER_7 */
-        { 0xC00000F6, 87 }, /* INVALID_PARAMETER_8 */
-        { 0xC00000FD, 1001 }, /* STACK_OVERFLOW */
-        { 0xC0000101, 145 },  /* DIRECTORY_NOT_EMPTY -> DIR_NOT_EMPTY */
-        { 0xC0000103, 267 },  /* NOT_A_DIRECTORY -> DIRECTORY */
-        { 0xC000010A, 5 },    /* PROCESS_IS_TERMINATING -> ACCESS_DENIED */
-        { 0xC000011E, 1006 }, /* MAPPED_FILE_SIZE_ZERO -> FILE_INVALID */
-        { 0xC000011F, 4 },    /* TOO_MANY_OPENED_FILES -> TOO_MANY_OPEN_FILES */
-        { 0xC0000120, 995 },  /* CANCELLED -> OPERATION_ABORTED */
-        { 0xC0000121, 5 },    /* CANNOT_DELETE -> ACCESS_DENIED */
-        { 0xC0000135, 126 },  /* DLL_NOT_FOUND -> MOD_NOT_FOUND */
-        { 0xC0000138, 182 },  /* ORDINAL_NOT_FOUND -> INVALID_ORDINAL */
-        { 0xC0000139, 127 },  /* ENTRYPOINT_NOT_FOUND -> PROC_NOT_FOUND */
-        { 0xC0000141, 487 }, /* INVALID_ADDRESS */
-        { 0xC000014B, 109 },  /* PIPE_BROKEN -> BROKEN_PIPE */
-        { 0xC0000184, 31 },   /* INVALID_DEVICE_STATE -> GEN_FAILURE */
-        { 0xC0000194, 1131 }, /* POSSIBLE_DEADLOCK */
-        { 0xC00001A4, 1656 }, /* NOT_SAME_OBJECT */
-        { 0xC0000206, 1784 }, /* INVALID_BUFFER_SIZE -> INVALID_USER_BUFFER */
-        { 0xC000020A, 52 },   /* ADDRESS_ALREADY_EXISTS -> DUP_NAME */
-        { 0xC000020C, 64 },   /* CONNECTION_DISCONNECTED -> NETNAME_DELETED */
-        { 0xC000020D, 64 },   /* CONNECTION_RESET -> NETNAME_DELETED */
-        { 0xC0000220, 1132 }, /* MAPPED_ALIGNMENT */
-        { 0xC0000225, 1168 }, /* NOT_FOUND */
-        { 0xC0000236, 1225 }, /* CONNECTION_REFUSED */
-        { 0xC000023A, 1229 }, /* CONNECTION_INVALID */
-        { 0xC000023C, 1231 }, /* NETWORK_UNREACHABLE */
-        { 0xC000023D, 1232 }, /* HOST_UNREACHABLE */
-        { 0xC0000241, 1236 }, /* CONNECTION_ABORTED */
-        { 0xC0000275, 4390 }, /* NOT_A_REPARSE_POINT */
-        { 0xC0000276, 4393 }, /* IO_REPARSE_TAG_INVALID -> REPARSE_TAG_INVALID */
-        { 0xC0000277, 4394 }, /* IO_REPARSE_TAG_MISMATCH -> REPARSE_TAG_MISMATCH */
-        { 0xC0000278, 4392 }, /* IO_REPARSE_DATA_INVALID -> INVALID_REPARSE_DATA */
-    };
-    DWORD u = (DWORD)s;
-    if (!u) return 0;
-    if ((u & 0xFFFF0000) == 0xC0070000 || (u & 0xFFFF0000) == 0x80070000) return u & 0xFFFF;   /* FACILITY_NTWIN32 / HRESULT_FROM_WIN32 */
-    size_t lo = 0, hi = sizeof map / sizeof *map;
-    while (lo < hi) { size_t m = (lo + hi) / 2; if (map[m].st == u) return map[m].err; if (map[m].st < u) lo = m + 1; else hi = m; }
+    uint32_t u = (uint32_t)s;
+    if (!u || (u & 0x20000000)) return u;                     /* customer codes pass through */
+    if ((u & 0xF0000000) == 0xD0000000) u &= ~0x10000000u;    /* 0xD... is 0xC... */
+    uint32_t hi = u >> 16;
+    if (hi == 0xC001 || hi == 0x8007 || hi == 0xC007) return u & 0xFFFF;   /* FACILITY_NTWIN32 / HRESULT_FROM_WIN32 */
+    size_t lo = 0, n = sizeof nt2dos_ranges / sizeof *nt2dos_ranges;
+    while (lo < n) {
+        size_t m = (lo + n) / 2;
+        if (u < nt2dos_ranges[m].start) n = m;
+        else if (u > nt2dos_ranges[m].end) lo = m + 1;
+        else return nt2dos_errors[nt2dos_ranges[m].offset + (u - nt2dos_ranges[m].start)];
+    }
     return 317;   /* ERROR_MR_MID_NOT_FOUND */
 }
 static WINAPI DWORD tt_RtlNtStatusToDosError(NTSTATUS s)

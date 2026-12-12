@@ -715,8 +715,9 @@ static void test_apcs(void)
     CHECK(QueueUserAPC(count_apc, GetCurrentThread(), 0));
     CHECK(apc_count == 0);
     CHECK(WaitForSingleObject(ev, 0) == WAIT_TIMEOUT && apc_count == 0);              /* not alertable */
-    CHECK(WaitForSingleObjectEx(sig, 0, TRUE) == WAIT_OBJECT_0 && apc_count == 0);    /* a signaled object comes first */
-    CHECK(WaitForSingleObjectEx(ev, 1000, TRUE) == WAIT_IO_COMPLETION && apc_count == 1);
+    /* a queued APC comes before a signaled object, which stays signaled (Windows-run Wine kernel32/tests/file.c:3972) */
+    CHECK(WaitForSingleObjectEx(sig, 0, TRUE) == WAIT_IO_COMPLETION && apc_count == 1);
+    CHECK(WaitForSingleObjectEx(sig, 0, TRUE) == WAIT_OBJECT_0 && apc_count == 1);
     CHECK(WaitForSingleObjectEx(ev, 0, TRUE) == WAIT_TIMEOUT);
     CHECK(QueueUserAPC(count_apc, GetCurrentThread(), 0) && QueueUserAPC(count_apc, GetCurrentThread(), 0));
     CHECK(SleepEx(1000, TRUE) == WAIT_IO_COMPLETION && apc_count == 3);              /* all queued APCs run */

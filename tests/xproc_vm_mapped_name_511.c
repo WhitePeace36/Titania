@@ -348,9 +348,11 @@ int main(int argc, char **argv)
         SetLastError(0xdeadbeef);
         CHECK(pK32GMFW(hChild, c_pfview, wbuf, 2048) == 0 && GetLastError() == ERROR_FILE_INVALID,
               "K32GetMappedFileNameW remote pagefile -> ERROR_FILE_INVALID (err=%lu)", (unsigned long)GetLastError());
+        /* private memory: STATUS_INVALID_ADDRESS (Wine ntdll/tests/info.c:3218), which Windows reports as
+         * ERROR_UNEXP_NET_ERR (Windows-run psapi/tests/psapi_main.c:885) */
         SetLastError(0xdeadbeef);
-        CHECK(pK32GMFW(hChild, c_priv, wbuf, 2048) == 0 && GetLastError() == ERROR_INVALID_ADDRESS,
-              "K32GetMappedFileNameW remote private -> ERROR_INVALID_ADDRESS (err=%lu)", (unsigned long)GetLastError());
+        CHECK(pK32GMFW(hChild, c_priv, wbuf, 2048) == 0 && GetLastError() == ERROR_UNEXP_NET_ERR,
+              "K32GetMappedFileNameW remote private -> ERROR_UNEXP_NET_ERR (err=%lu)", (unsigned long)GetLastError());
 
         /* Invalid handle MUST NOT ignore p and return caller's own module! */
         SetLastError(0xdeadbeef);

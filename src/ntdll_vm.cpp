@@ -783,6 +783,12 @@ static NTSTATUS create_section(HANDLE *out, DWORD access, const OA *oa, const LA
             return finish(got == 2 && mz[0] == 'M' && mz[1] == 'Z' ? ST_INVALID_IMAGE_FORMAT : ST_INVALID_IMAGE_NOT_MZ);
         }
         if (tt::Ref mo = tt::handle(h, TT_OBJ_MAPPING)) {
+            /* a MaximumSize past the image's pages: STATUS_SECTION_TOO_BIG (Windows) */
+            if (max_val > (int64_t)((__atomic_load_n(&mo->u.mapping.size, __ATOMIC_ACQUIRE) + 0xFFF) & ~(uint64_t)0xFFF)) {
+                mo = tt::Ref();
+                tt_handle_close(h);
+                return finish(ST_SECTION_TOO_BIG);
+            }
             forget_known_sec(mo.get());
             if (attrs & SEC_NO_CHANGE) mo->u.mapping.prot |= SEC_NO_CHANGE;
         }

@@ -346,8 +346,8 @@ static void test_debug_control(void)
     BOOLEAN was = FALSE;
     NTSTATUS off = adj(20 /* SeDebugPrivilege */, FALSE, FALSE, &was);
     /* the privilege comes first: bad buffers do not matter yet */
-    CHECKX(sdc(0, NULL, 0, NULL, 0, NULL), ST_PRIVILEGE_NOT_HELD);
-    CHECKX(zsdc(0, (void *)(ULONG_PTR)0x10, 16, ro_page, 16, NULL), ST_PRIVILEGE_NOT_HELD);
+    CHECKX(sdc(0, NULL, 0, NULL, 0, NULL), ST_ACCESS_DENIED);   /* Windows-run Wine ntdll info.c:4316 */
+    CHECKX(zsdc(0, (void *)(ULONG_PTR)0x10, 16, ro_page, 16, NULL), ST_ACCESS_DENIED);
     if (off == ST_SUCCESS && adj(20, TRUE, FALSE, &was) == ST_SUCCESS) {   /* an elevated token holds it */
         CHECKX(sdc(0, NULL, 0, NULL, 0, NULL), ST_DEBUGGER_INACTIVE);
         CHECKX(sdc(0, (void *)(ULONG_PTR)0x10, 16, NULL, 0, NULL), ST_AV);
@@ -355,7 +355,7 @@ static void test_debug_control(void)
         arm_guard(guard_page);
         CHECKX(sdc(0, guard_page, 16, NULL, 0, NULL), ST_GUARD);
         adj(20, FALSE, FALSE, &was);
-        CHECKX(sdc(0, NULL, 0, NULL, 0, NULL), ST_PRIVILEGE_NOT_HELD);
+        CHECKX(sdc(0, NULL, 0, NULL, 0, NULL), ST_ACCESS_DENIED);
     } else printf("note: SeDebugPrivilege not held (not elevated): enabled path skipped\n");
 }
 

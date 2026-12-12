@@ -118,6 +118,15 @@ HANDLE tt_std_handle(int fd)
     return std_handles[fd];
 }
 
+/* a child's std handle is the handle it inherited at the parent's value (spawn.cpp), as on Windows */
+void tt_std_handle_adopt(int i, HANDLE h)
+{
+    if (i < 0 || i > 2) return;
+    tt::ScopedLock l(std_handles_lock);
+    std_handles[i] = h;
+    std_handles_set[i] = true;
+}
+
 static WINAPI HANDLE tt_GetStdHandle(DWORD n)
 {
     switch (n) {

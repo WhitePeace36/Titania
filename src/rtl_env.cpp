@@ -78,21 +78,6 @@ NTSTATUS free_block(WCHAR *env)
     if (env) tt_heap_free(env);
     return ST_SUCCESS;
 }
-/* %NAME% replaced by its value; unknown names and an unfinished % stay as they are */
-ustring expand(const WCHAR *env, const char16_t *s, size_t n)
-{
-    ustring out, v;
-    for (size_t i = 0; i < n; ) {
-        if (s[i] != u'%') { out += s[i++]; continue; }
-        size_t j = i + 1;
-        while (j < n && s[j] != u'%') j++;
-        if (j >= n) { out.append(s + i, n - i); break; }
-        if (j > i + 1 && find(env, s + i + 1, j - i - 1, v)) { out += v; i = j + 1; }
-        else { out.append(s + i, j - i); i = j; }   /* keep "%name"; the closing % may open the next one */
-    }
-    return out;
-}
-
 } // namespace
 
 static WINAPI NTSTATUS tt_RtlCreateEnvironment(BOOLEAN inherit, WCHAR **env)
@@ -201,34 +186,58 @@ static WINAPI NTSTATUS tt_RtlSetEnvironmentVariable(WCHAR **env, const UNICODE_S
     return ST_SUCCESS;
 }
 
-/* count, *len: characters with the NUL; too small: as much as fits, NUL-terminated, BUFFER_TOO_SMALL */
+/* %NAME% replaced by its value (unknown names and an unfinished % stay as they are), into dst (count characters)
+ * the way Windows fills a buffer that is too small: text is cut one character
+ * short without a NUL, a variable's value goes in whole or not at all with a NUL right after it (or where it would
+ * start). count: what is left of dst. Returns the size needed in characters with the NUL. */
+static size_t expand_into(const WCHAR *env, const char16_t *s, size_t n, WCHAR *dst, size_t &count)
+{
+    size_t total = 1;
+    ustring v;
+    auto put = [&](const char16_t *p, size_t len, bool var) {
+        total += len;
+        if (!count) return;
+        size_t copy = len;
+        if (var) { if (count <= copy) copy = 0; if (dst) dst[copy] = 0; }
+        else if (count <= copy) copy = count - 1;
+        if (dst) { memcpy(dst, p, copy * 2); dst += copy; }
+        count -= len < count ? len : count;
+    };
+    for (size_t i = 0; i < n; ) {
+        size_t j = i + 1;
+        if (s[i] != u'%') {
+            while (j < n && s[j] != u'%') j++;
+            put(s + i, j - i, false);
+            i = j;
+            continue;
+        }
+        while (j < n && s[j] != u'%') j++;
+        if (j >= n) { put(s + i, n - i, false); break; }
+        if (j > i + 1 && find(env, s + i + 1, j - i - 1, v)) { put(v.data(), v.size(), true); i = j + 1; }
+        else { put(s + i, j - i, false); i = j; }   /* keep "%name"; the closing % may open the next one */
+    }
+    if (count && dst) *dst = 0;
+    return total;
+}
+
+/* count, *len: characters with the NUL; too small: what fits (expand_into), STATUS_BUFFER_TOO_SMALL */
 static WINAPI NTSTATUS tt_RtlExpandEnvironmentStrings(const WCHAR *env, const WCHAR *src, SIZE_T src_len, WCHAR *dst, SIZE_T count, SIZE_T *len)
 {
     if (src_len && !src) return ST_ACCESS_VIOLATION;
-    ustring r = expand(env, (const char16_t *)src, src_len);
-    if (len) *len = r.size() + 1;
-    if (dst && count) {
-        size_t n = r.size() < count ? r.size() : count - 1;
-        memcpy(dst, r.data(), n * 2);
-        dst[n] = 0;
-    }
-    return r.size() + 1 <= count ? ST_SUCCESS : ST_BUFFER_TOO_SMALL;
+    size_t left = count;
+    size_t need = expand_into(env, (const char16_t *)src, src_len, dst, left);
+    if (len) *len = need;
+    return left ? ST_SUCCESS : ST_BUFFER_TOO_SMALL;
 }
 /* *len: bytes with the NUL; dst->Length without it */
 static WINAPI NTSTATUS tt_RtlExpandEnvironmentStrings_U(const WCHAR *env, const UNICODE_STRING *src, UNICODE_STRING *dst, ULONG *len)
 {
     if (!src || !dst) return ST_ACCESS_VIOLATION;
-    ustring r = expand(env, (const char16_t *)src->Buffer, src->Length / 2);
-    if (len) *len = (ULONG)((r.size() + 1) * 2);
-    if (r.size() + 1 > MAX_USTR_CHARS) return ST_BUFFER_TOO_SMALL;
-    size_t cap = dst->MaximumLength / 2;
-    if (dst->Buffer && cap) {
-        size_t n = r.size() < cap ? r.size() : cap - 1;
-        memcpy(dst->Buffer, r.data(), n * 2);
-        dst->Buffer[n] = 0;
-    }
-    if (r.size() + 1 > cap) return ST_BUFFER_TOO_SMALL;
-    dst->Length = (USHORT)(r.size() * 2);
+    size_t left = dst->MaximumLength / 2;
+    size_t need = expand_into(env, (const char16_t *)src->Buffer, src->Length / 2, dst->Buffer, left);
+    if (len) *len = (ULONG)(need * 2);
+    if (!left || need > MAX_USTR_CHARS) return ST_BUFFER_TOO_SMALL;
+    dst->Length = (USHORT)((need - 1) * 2);
     return ST_SUCCESS;
 }
 

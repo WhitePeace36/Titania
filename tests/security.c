@@ -5490,7 +5490,7 @@ int main(int argc, char **argv)
                 CHECK(s_uuid(&ut, &ur, &usq, usd) == 0 && ut.QuadPart > 0 && ur > 0);
                 NTSTATUS (WINAPI *s_cmpobj)(HANDLE, HANDLE) = MK_S382(3, 0x009b);
                 CHECK(s_cmpobj((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-1) == 0);
-                CHECK(s_cmpobj((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-2) == (NTSTATUS)0xC00001A4);
+                CHECK(s_cmpobj((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-2) == (NTSTATUS)0xC00001AC);
                 NTSTATUS (WINAPI *s_cmptok)(HANDLE, HANDLE, BOOLEAN *) = MK_S382(4, 0x009d);
                 BOOLEAN eq = 0; CHECK(s_cmptok((HANDLE)(INT_PTR)-4, (HANDLE)(INT_PTR)-4, &eq) == 0 && eq == TRUE);
                 NTSTATUS (WINAPI *s_contex)(CONTEXT *, void *) = MK_S382(5, 0x00a1);

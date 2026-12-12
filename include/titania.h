@@ -1625,6 +1625,7 @@ struct tt_spawn_shared {
      * writes with SetThreadToken before the first ResumeThread (imp_size stored last) */
     uint32_t token_off, token_size;
     uint32_t imp_off, imp_cap, imp_size;
+    uint32_t std_inherit[3];                  /* with TT_SPAWN_HAS_STD: the inherited handles that are the child's std handles (0: none) */
 };
 static_assert(offsetof(struct tt_spawn_shared, main_teb) == 88 && offsetof(struct tt_spawn_shared, ctx) == 96 &&
               offsetof(struct tt_spawn_shared, main_peb) == 1376 && offsetof(struct tt_spawn_shared, main_seq) == 1384 &&
@@ -1643,6 +1644,7 @@ bool tt_wl_child_token_end(void *h, char *buf, size_t cap);   /* collect it (or 
 #define TT_SPAWN_DEBUG_ONLY_THIS 64           /* DEBUG_ONLY_THIS_PROCESS: its own children are not debugged with it */
 #define TT_SPAWN_SESSION0 128                 /* a session-0 parent's child without CreateProcessAsUser's token: session 0 too */
 #define TT_SPAWN_NO_CONSOLE 256               /* DETACHED_PROCESS / CREATE_NO_WINDOW: a console program starts without our console */
+#define TT_SPAWN_HAS_STD 512                  /* the parent's page has std_inherit */
 /* access tokens across CreateProcess (security.cpp): the blob of the token a child starts with (CreateProcessAsUser's,
  * else ours when it is restricted; 0: the default token), and the child's side */
 uint32_t tt_spawn_token_blob(uint8_t *buf, uint32_t cap);

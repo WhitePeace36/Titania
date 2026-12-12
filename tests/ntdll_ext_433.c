@@ -813,7 +813,7 @@ static void test_ntdll_subsystems(void)
     CHECK(pAux(0, NULL, &t_val, NULL) == (NTSTATUS)0xC0000005, "NtConvertAux NULL -> ACCESS_VIOLATION");
     CHECK(pAux(0, &f_val, &t_val, NULL) == (NTSTATUS)0xC00000BB, "NtConvertAux -> NOT_SUPPORTED");
     /* Topic 528: SeDebugPrivilege (held disabled by an elevated token, absent otherwise) is checked first */
-    CHECK(pSDC(0, NULL, 0, NULL, 0, NULL) == (NTSTATUS)0xC0000061, "NtSystemDebugControl without SeDebugPrivilege -> PRIVILEGE_NOT_HELD");
+    CHECK(pSDC(0, NULL, 0, NULL, 0, NULL) == (NTSTATUS)0xC0000022, "NtSystemDebugControl without SeDebugPrivilege -> ACCESS_DENIED (Wine info.c:4316 on Windows)");
 
     /* H2: NtQuerySystemEnvironmentValueEx path traversal rejected */
     typedef NTSTATUS (WINAPI *qsevx_t)(UNICODE_STRING *, GUID *, void *, ULONG *, ULONG *);

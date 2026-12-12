@@ -60,7 +60,7 @@ constexpr NTSTATUS_ ST_SUCCESS = 0, ST_BUFFER_OVERFLOW = (NTSTATUS_)0x80000005, 
     ST_OBJECT_PATH_NOT_FOUND = (NTSTATUS_)0xC000003A, ST_OBJECT_PATH_SYNTAX_BAD = (NTSTATUS_)0xC000003B,
     ST_SHARING_VIOLATION = (NTSTATUS_)0xC0000043, ST_FILE_IS_A_DIRECTORY = (NTSTATUS_)0xC00000BA,
     ST_NOT_A_DIRECTORY = (NTSTATUS_)0xC0000103, ST_DIRECTORY_NOT_EMPTY = (NTSTATUS_)0xC0000101,
-    ST_CANNOT_DELETE = (NTSTATUS_)0xC0000121, ST_NOT_SAME_OBJECT = (NTSTATUS_)0xC00001A4, ST_PORT_NOT_SET = (NTSTATUS_)0xC0000353,
+    ST_CANNOT_DELETE = (NTSTATUS_)0xC0000121, ST_NOT_SAME_OBJECT = (NTSTATUS_)0xC00001AC, ST_PORT_NOT_SET = (NTSTATUS_)0xC0000353,
     ST_TIMEOUT = 0x102, ST_NOT_SUPPORTED = (NTSTATUS_)0xC00000BB;
 
 template <class F> F k32(const char *dll, const char *name) { return (F)tt_builtin_lookup(dll, name); }
@@ -5163,8 +5163,13 @@ static WINAPI NTSTATUS_ tt_NtQuerySection(HANDLE h, int cls, void *buf, SIZE_T l
     }
     SBI sbi = {};
     sbi.BaseAddress = NULL;
-    sbi.AllocationAttributes = (o->u.mapping.prot & 0x1000000) ? 0x1000000 /* SEC_IMAGE */ : 0x8000000 /* SEC_COMMIT */;
+    bool image = (o->u.mapping.prot & 0x1000000) != 0;
+    sbi.AllocationAttributes = image ? 0x1800000 /* SEC_IMAGE | SEC_FILE */ : 0x8000000 /* SEC_COMMIT */;
     sbi.MaximumSize = (LONGLONG)__atomic_load_n(&o->u.mapping.size, __ATOMIC_ACQUIRE);
+    /* an image section is SizeOfImage in whole pages (Windows).
+     * shortcut: a smaller MaximumSize given to NtCreateSection is not what is reported; upgrade when the mapping
+     * object keeps it apart from the size its views use */
+    if (image) sbi.MaximumSize = (sbi.MaximumSize + 0xFFF) & ~(LONGLONG)0xFFF;
     memcpy(buf, &sbi, sizeof sbi);
     if (ret) memcpy(ret, &need, sizeof need);
     return ST_SUCCESS;
