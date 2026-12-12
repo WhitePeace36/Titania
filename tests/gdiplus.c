@@ -2108,7 +2108,7 @@ static void test_path_draw(void)
     EXPECT(GdipGraphicsClear(g, 0), Ok);
     EXPECT(GdipDrawArc(g, pen, 2, 2, 16, 16, 180, 180), Ok);
     CHECK(pixel(b, 10, 2) == 0xff0000ff && pixel(b, 10, 18) == 0);
-    EXPECT(GdipDrawArc(g, pen, 2, 2, 0, 16, 180, 180), Ok);
+    EXPECT(GdipDrawArc(g, pen, 2, 2, 0, 16, 180, 180), InvalidParameter);   /* Windows (Wine gdiplus:graphics test_GdipDrawArc) */
     EXPECT(GdipDrawArc(g, NULL, 2, 2, 16, 16, 180, 180), InvalidParameter);
     /* DrawPie: the two radii */
     EXPECT(GdipGraphicsClear(g, 0), Ok);
@@ -4139,7 +4139,8 @@ static void test_region_data(void)
     GpRegion *pr = NULL;
     EXPECT(GdipCreateRegionPath(p, &pr), Ok);
     d = region_data(pr, &n);
-    CHECK(n == 16 + 8 + 28 && dw(d, 4) == 0x10000001 && dw(d, 5) == 28 && dw(d, 6) == 0xdbc01001 && dw(d, 7) == 3 && dw(d, 8) == 0x4000);
+    /* the path's version is the region's 0xdbc01002 (Windows 10; 0xdbc01001 only on old versions, Wine gdiplus:region) */
+    CHECK(n == 16 + 8 + 28 && dw(d, 4) == 0x10000001 && dw(d, 5) == 28 && dw(d, 6) == 0xdbc01002 && dw(d, 7) == 3 && dw(d, 8) == 0x4000);
     if (n == 52) {
         SHORT xy[6];
         memcpy(xy, d + 36, 12);

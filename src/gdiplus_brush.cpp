@@ -431,7 +431,12 @@ static WINAPI GpStatus tt_GdipGetNearestColor(GpGraphics *g, ARGB *c)
 {
     if (!g || !c) return InvalidParameter;
     GP_LOCK(g);
-    if (!g->hdc) return Ok;   /* bitmaps hold every colour */
+    if (!g->hdc) {   /* a bitmap: its 16 bpp RGB formats keep the high bits of each channel, opaque (Windows) */
+        INT f = g->bmp ? (INT)g->bmp->fmt : 0;
+        if (f == PF_16bppRGB565) *c = 0xff000000 | (*c & 0xf8fcf8);
+        else if (f == PF_16bppRGB555) *c = 0xff000000 | (*c & 0xf8f8f8);
+        return Ok;   /* the other formats hold every colour */
+    }
     auto caps = (int (WINAPI *)(HDC, int))gp_api("gdi32", "GetDeviceCaps");
     auto nearest = (DWORD (WINAPI *)(HDC, DWORD))gp_api("gdi32", "GetNearestColor");
     if (caps(g->hdc, 12 /* BITSPIXEL */) > 8) return Ok;
@@ -445,7 +450,7 @@ static WINAPI GpStatus tt_GdipGetNearestColor(GpGraphics *g, ARGB *c)
 static GpStatus begin_container(GpGraphics *g, UINT *state)
 {
     *state = g->next_state++;
-    g->saved.push_back({ *state, g->st });
+    g->saved.push_back({ *state, true, g->st });
     /* the container starts with an identity world transform and default quality settings; its drawing composes with
      * the outer transform and stays inside the outer clip */
     GpState &s = g->st;
@@ -488,8 +493,8 @@ static WINAPI GpStatus tt_GdipEndContainer(GpGraphics *g, UINT state)
     if (!g) return InvalidParameter;
     GP_LOCK(g);
     for (size_t i = g->saved.size(); i-- > 0;)
-        if (g->saved[i].first == state) { g->st = g->saved[i].second; g->saved.resize(i); return Ok; }
-    return Ok;   /* Windows: an unknown container is ignored */
+        if (g->saved[i].id == state && g->saved[i].container) { g->st = g->saved[i].st; g->saved.resize(i); return Ok; }
+    return Ok;   /* Windows: an unknown container, or a SaveGraphics state, is ignored */
 }
 /* a comment record: only metafiles keep them */
 static WINAPI GpStatus tt_GdipComment(GpGraphics *g, UINT size, const BYTE *data)

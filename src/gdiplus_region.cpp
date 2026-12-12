@@ -282,7 +282,8 @@ RTree gp::rn_rect(REAL x, REAL y, REAL w, REAL h)
     return mk(std::move(n));
 }
 RTree gp::rn_path(const GpPath &p) { RNode n; n.kind = RN_PATH; n.path = p; return mk(std::move(n)); }
-RTree gp::rn_combine(const RTree &a, const RTree &b, int op)
+/* literal: keep both rectangles of an intersection, as Windows records a region's combines (GdipGetRegionData) */
+RTree gp::rn_combine(const RTree &a, const RTree &b, int op, bool literal)
 {
     int ka = a->kind, kb = b->kind;
     switch (op) {
@@ -290,7 +291,7 @@ RTree gp::rn_combine(const RTree &a, const RTree &b, int op)
     case CombineModeIntersect:
         if (ka == RN_EMPTY || kb == RN_INFINITE) return a;
         if (kb == RN_EMPTY || ka == RN_INFINITE) return b;
-        if (ka == RN_RECT && kb == RN_RECT) {   /* nested clip rectangles stay one rectangle */
+        if (!literal && ka == RN_RECT && kb == RN_RECT) {   /* nested clip rectangles stay one rectangle */
             REAL x0 = std::max(a->rc.X, b->rc.X), y0 = std::max(a->rc.Y, b->rc.Y);
             REAL x1 = std::min(a->rc.X + a->rc.Width, b->rc.X + b->rc.Width), y1 = std::min(a->rc.Y + a->rc.Height, b->rc.Y + b->rc.Height);
             if (x1 <= x0 || y1 <= y0) return rn_empty();
@@ -326,6 +327,7 @@ RTree gp::rn_combine(const RTree &a, const RTree &b, int op)
     n.kind = RN_COMBINE;
     n.op = !swap ? op : op == CombineModeExclude ? CombineModeComplement : op == CombineModeComplement ? CombineModeExclude : op;
     n.a = swap ? b : a; n.b = swap ? a : b;
+    n.swapped = swap;
     n.size = (UINT)std::min<unsigned long long>((unsigned long long)a->size + b->size + 1, UINT_MAX);
     return mk(std::move(n));
 }
@@ -532,12 +534,7 @@ RTree from_hrgn(HANDLE h, GpStatus *st)
     *st = Ok;
     if (!hdr.nCount) return rn_empty();
     const BYTE *rp = buf.data() + hdr.dwSize;
-    if (hdr.nCount == 1) {
-        RECT_ r;
-        memcpy(&r, rp, sizeof r);
-        return rn_rect((REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top));
-    }
-    GpPath p;
+    GpPath p;   /* a path of its rectangles, also for one (Windows: GdipGetRegionData gives RegionDataPath) */
     for (DWORD i = 0; i < hdr.nCount; i++) {
         RECT_ r;
         memcpy(&r, rp + i * sizeof r, sizeof r);
@@ -619,25 +616,25 @@ static WINAPI GpStatus tt_GdipSetEmpty(GpRegion *r) { if (!r) return InvalidPara
 static WINAPI GpStatus tt_GdipCombineRegionRect(GpRegion *r, const GpRectF *rc, INT mode)
 {
     if (!r || !rc || !mode_ok(mode)) return InvalidParameter;
-    r->t = rn_combine(r->t, rn_rect(rc->X, rc->Y, rc->Width, rc->Height), mode);
+    r->t = rn_combine(r->t, rn_rect(rc->X, rc->Y, rc->Width, rc->Height), mode, true);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipCombineRegionRectI(GpRegion *r, const GpRect *rc, INT mode)
 {
     if (!r || !rc || !mode_ok(mode)) return InvalidParameter;
-    r->t = rn_combine(r->t, rn_rect((REAL)rc->X, (REAL)rc->Y, (REAL)rc->Width, (REAL)rc->Height), mode);
+    r->t = rn_combine(r->t, rn_rect((REAL)rc->X, (REAL)rc->Y, (REAL)rc->Width, (REAL)rc->Height), mode, true);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipCombineRegionPath(GpRegion *r, GpPath *p, INT mode)
 {
     if (!r || !p || !mode_ok(mode)) return InvalidParameter;
-    r->t = rn_combine(r->t, rn_path(*p), mode);
+    r->t = rn_combine(r->t, rn_path(*p), mode, true);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipCombineRegionRegion(GpRegion *r, GpRegion *r2, INT mode)
 {
     if (!r || !r2 || !mode_ok(mode)) return InvalidParameter;
-    r->t = rn_combine(r->t, r2->t, mode);
+    r->t = rn_combine(r->t, r2->t, mode, true);
     return Ok;
 }
 /* Windows ignores the Graphics' transforms for the bounds */
@@ -738,9 +735,9 @@ static WINAPI GpStatus tt_GdipGetRegionScansI(GpRegion *r, GpRect *out, INT *n, 
  * it), DWORD version 0xdbc01002, DWORD child count (2 per combine) } and the nodes in prefix order: a combine node is
  * its CombineMode (1..5) followed by its left and right operand, a leaf is RegionDataRect + x, y, w, h (REAL),
  * RegionDataPath + DWORD size + an EMF+ path (version, count, flags, points as REAL or, flag 0x4000, as int16_t pairs,
- * types, padding to 4 bytes), RegionDataEmptyRect or RegionDataInfiniteRect. The tree written is Titania's (already
- * simplified, operands possibly swapped with Exclude <-> Complement): the same region, not always the same nodes as
- * the sequence of calls that built it would give on Windows. */
+ * types, padding to 4 bytes), RegionDataEmptyRect or RegionDataInfiniteRect. The tree written is the one the combine
+ * calls built (operands kept swapped for the walks go back to call order); only combines with an empty or infinite
+ * operand and with the region itself are already folded. */
 namespace {
 enum : DWORD { RGN_VERSION = 0xdbc01002, RGNDATA_RECT = 0x10000000, RGNDATA_PATH = 0x10000001, RGNDATA_EMPTY = 0x10000002,
                RGNDATA_INFINITE = 0x10000003, PATH_COMPRESSED = 0x4000, PATH_RELATIVE = 0x0800 };
@@ -766,7 +763,10 @@ template<class F> bool prefix_walk(const RTree &t, F f)
         st.pop_back();
         if (!budget--) return false;
         f(n);
-        if (n->kind == RN_COMBINE) { st.push_back(n->b.get()); st.push_back(n->a.get()); }
+        if (n->kind == RN_COMBINE) {   /* the operands in the order of the call that combined them */
+            const RNode *first = n->swapped ? n->b.get() : n->a.get(), *second = n->swapped ? n->a.get() : n->b.get();
+            st.push_back(second); st.push_back(first);
+        }
     }
     return true;
 }
@@ -818,7 +818,8 @@ static WINAPI GpStatus tt_GdipGetRegionData(GpRegion *r, BYTE *buf, UINT size, U
     put32(w, (DWORD)sz - 8); put32(w, 0); put32(w, RGN_VERSION); put32(w, children);
     prefix_walk(r->t, [&](const RNode *n) {
         switch (n->kind) {
-        case RN_COMBINE: put32(w, (DWORD)n->op); break;
+        case RN_COMBINE: put32(w, (DWORD)(!n->swapped ? n->op : n->op == CombineModeExclude ? CombineModeComplement :
+                                            n->op == CombineModeComplement ? CombineModeExclude : n->op)); break;
         case RN_RECT: put32(w, RGNDATA_RECT); putf(w, n->rc.X); putf(w, n->rc.Y); putf(w, n->rc.Width); putf(w, n->rc.Height); break;
         case RN_EMPTY: put32(w, RGNDATA_EMPTY); break;
         case RN_INFINITE: put32(w, RGNDATA_INFINITE); break;
@@ -831,7 +832,7 @@ static WINAPI GpStatus tt_GdipGetRegionData(GpRegion *r, BYTE *buf, UINT size, U
              * the reader decides it (Wine's EMF+ reader too makes FillModeAlternate paths), so a FillModeWinding path's
              * region comes back from its data with the alternate rule, as on Windows */
             put32(w, RGNDATA_PATH); put32(w, psz);
-            put32(w, 0xdbc01001); put32(w, cnt); put32(w, c16 ? (DWORD)PATH_COMPRESSED : 0);
+            put32(w, RGN_VERSION); put32(w, cnt); put32(w, c16 ? (DWORD)PATH_COMPRESSED : 0);
             for (const GpPointF &q : p.pts) {
                 if (c16) { int16_t xy[2] = { (int16_t)q.X, (int16_t)q.Y }; memcpy(w, xy, 4); w += 4; }
                 else { putf(w, q.X); putf(w, q.Y); }
@@ -885,6 +886,7 @@ static GpStatus parse_region_data(const BYTE *d, size_t n, RTree &out)
             if (!get32(psz) || psz > n - pos || psz < 12) return InvalidParameter;
             size_t end = pos + psz;
             if (!get32(ver) || !get32(cnt) || !get32(flags) || (ver & 0xfffff000) != 0xdbc01000 || (flags & PATH_RELATIVE)) return InvalidParameter;
+            if (!cnt) return GenericError;   /* Windows makes no region of an empty path (Wine gdiplus:region) */
             size_t ps = flags & PATH_COMPRESSED ? 4 : 8;
             if (cnt > (end - pos) / (ps + 1)) return InvalidParameter;
             GpPath p;
@@ -910,7 +912,7 @@ static GpStatus parse_region_data(const BYTE *d, size_t n, RTree &out)
             if (st.empty()) { out = std::move(leaf); return Ok; }
             Frame &f = st.back();
             if (!f.has_left) { f.left = std::move(leaf); f.has_left = true; break; }
-            leaf = rn_combine(f.left, leaf, f.op);
+            leaf = rn_combine(f.left, leaf, f.op, true);
             st.pop_back();
         }
     }

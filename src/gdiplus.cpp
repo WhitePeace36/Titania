@@ -766,15 +766,23 @@ static WINAPI GpStatus tt_GdipCreateBitmapFromHBITMAP(HANDLE hbm, HANDLE hpal, G
         return InvalidParameter;
     *out = nullptr;
     INT w = bm.bmWidth, h = bm.bmHeight < 0 ? -bm.bmHeight : bm.bmHeight;
-    PixelFormat fmt = bm.bmBitsPixel == 32 ? PF_32bppRGB : bm.bmBitsPixel == 16 ? PF_16bppRGB555 : PF_24bppRGB;
+    /* Windows keeps 1, 4 and 8 bpp bitmaps indexed, with the bitmap's colour table as the palette */
+    WORD bpp = bm.bmBitsPixel;
+    PixelFormat fmt = bpp == 1 ? PF_1bppIndexed : bpp == 4 ? PF_4bppIndexed : bpp == 8 ? PF_8bppIndexed :
+                      bpp == 32 ? PF_32bppRGB : bpp == 16 ? PF_16bppRGB555 : PF_24bppRGB;
     GpBitmap *b = nullptr;
     GpStatus st = gp_bitmap_new((UINT)w, (UINT)h, fmt, &b);
     if (st != Ok) return st;
-    BIH bi = { sizeof bi, w, -h, 1, (WORD)gp_bpp(fmt), 0, 0, 0, 0, 0, 0 };
+    struct { BIH h; DWORD colors[256]; } bi = { { sizeof(BIH), w, -h, 1, (WORD)gp_bpp(fmt), 0, 0, 0, 0, 0, 0 }, {} };
     HDC dc = api<HDC (WINAPI *)(HDC)>("gdi32", "CreateCompatibleDC")(nullptr);
     int got = api<int (WINAPI *)(HDC, HANDLE, UINT, UINT, void *, void *, UINT)>("gdi32", "GetDIBits")(dc, hbm, 0, (UINT)h, b->bits, &bi, 0);
     api<BOOL (WINAPI *)(HDC)>("gdi32", "DeleteDC")(dc);
     if (got != h) { delete b; return GenericError; }
+    if (gp_bpp(fmt) <= 8) {
+        b->pal.resize(1u << gp_bpp(fmt));
+        for (size_t i = 0; i < b->pal.size(); i++) b->pal[i] = 0xff000000 | (bi.colors[i] & 0xffffff);   /* RGBQUAD: B, G, R */
+        b->palflags = 0;
+    }
     *out = b;
     return Ok;
 }

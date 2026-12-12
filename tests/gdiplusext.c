@@ -711,7 +711,9 @@ static void test_fonts_text(void)
     RectF box;
     EXPECT(GdipMeasureDriverString(g, (const UINT16 *)L"AB", 2, font, pos, DriverStringOptionsCmapLookup, NULL, &box), Ok);
     CHECK(box.X >= 9 && box.Width > 20 && box.Y < 30 && box.Y + box.Height > 30);
-    EXPECT(GdipMeasureDriverString(g, (const UINT16 *)L"AB", 2, font, pos, 0x100, NULL, &box), InvalidParameter);
+    /* unknown option bits are ignored (Windows: Wine gdiplus:graphics test_GdipMeasureDriverString, flag 0x100) */
+    EXPECT(GdipMeasureDriverString(g, (const UINT16 *)L"AB", 2, font, pos, 0x100, NULL, &box), Ok);
+    EXPECT(GdipMeasureDriverString(g, (const UINT16 *)L"AB", -2, font, pos, 0, NULL, &box), InvalidParameter);
     GpSolidFill *black = NULL;
     GdipCreateSolidFill(0xff000000, &black);
     EXPECT(GdipDrawDriverString(g, (const UINT16 *)L"AB", 2, font, (GpBrush *)black, pos, DriverStringOptionsCmapLookup, NULL), Ok);
@@ -902,6 +904,188 @@ static void test_metafiles(void)
     DeleteDC(ref);
 }
 
+/* Wave 831 regressions, each against Windows as Wine's gdiplus conformance tests record it */
+static void test_wine_contracts(void)
+{
+    /* region data keeps the combine tree as called (rect & rect is not merged) and writes paths as 0xdbc01002 */
+    GpRegion *rg = NULL;
+    GpRectF r1 = { 0, 0, 10, 10 }, r2 = { 5, 5, 10, 10 };
+    UINT size = 0;
+    EXPECT(GdipCreateRegionRect(&r1, &rg), Ok);
+    EXPECT(GdipCombineRegionRect(rg, &r2, CombineModeIntersect), Ok);
+    EXPECT(GdipGetRegionDataSize(rg, &size), Ok);
+    CHECK(size == 60);   /* header 16, combine op 4, two rect nodes of 20 */
+    GdipDeleteRegion(rg);
+    GpPath *path = NULL;
+    GdipCreatePath(FillModeAlternate, &path);
+    GdipAddPathRectangle(path, 1, 2, 3, 4);
+    EXPECT(GdipCreateRegionPath(path, &rg), Ok);
+    BYTE buf[256] = { 0 };
+    UINT got = 0;
+    EXPECT(GdipGetRegionData(rg, buf, sizeof buf, &got), Ok);
+    DWORD v = 0;
+    memcpy(&v, buf + 24, 4);
+    CHECK(got > 28 && v == 0xdbc01002);
+    GdipDeleteRegion(rg);
+    /* an HRGN, even a single rectangle, converts to a path node */
+    HRGN h = CreateRectRgn(0, 0, 10, 10);
+    EXPECT(GdipCreateRegionHrgn(h, &rg), Ok);
+    EXPECT(GdipGetRegionData(rg, buf, sizeof buf, &got), Ok);
+    memcpy(&v, buf + 16, 4);
+    CHECK(v == 0x10000001 /* RegionDataPath */);
+    GdipDeleteRegion(rg);
+    DeleteObject(h);
+
+    /* world bounds: fewer than 2 points have none; a 2-point line widens by half the pen */
+    GpRectF b;
+    GpPen *pen = NULL;
+    GdipCreatePen1(0xff000000, 4, UnitPixel, &pen);
+    GdipResetPath(path);
+    GdipAddPathLine(path, 0, 0, 10, 0);
+    EXPECT(GdipGetPathWorldBounds(path, &b, NULL, pen), Ok);
+    CHECK(fabsf(b.Y + 2) < 0.01f && fabsf(b.Height - 4) < 0.01f);
+    GdipDeletePath(path);
+
+    GpBitmap *bmp = NULL;
+    GpGraphics *g = NULL;
+    EXPECT(GdipCreateBitmapFromScan0(16, 16, 0, PixelFormat32bppARGB, NULL, &bmp), Ok);
+    EXPECT(GdipGetImageGraphicsContext((GpImage *)bmp, &g), Ok);
+    /* SaveGraphics and BeginContainer states do not end each other */
+    GraphicsContainer c = 0;
+    GraphicsState st = 0;
+    REAL scale = 0;
+    EXPECT(GdipSetPageScale(g, 2), Ok);
+    EXPECT(GdipBeginContainer2(g, &c), Ok);
+    EXPECT(GdipSetPageScale(g, 3), Ok);
+    EXPECT(GdipRestoreGraphics(g, c), Ok);
+    GdipGetPageScale(g, &scale);
+    CHECK(scale == 3);
+    EXPECT(GdipSaveGraphics(g, &st), Ok);
+    EXPECT(GdipSetPageScale(g, 4), Ok);
+    EXPECT(GdipEndContainer(g, st), Ok);
+    GdipGetPageScale(g, &scale);
+    CHECK(scale == 4);
+    EXPECT(GdipRestoreGraphics(g, st), Ok);
+    GdipGetPageScale(g, &scale);
+    CHECK(scale == 3);
+    EXPECT(GdipEndContainer(g, c), Ok);
+    GdipGetPageScale(g, &scale);
+    CHECK(scale == 2);
+    /* a graphics with its DC out reports ObjectBusy before checking the value */
+    HDC hdc = NULL;
+    EXPECT(GdipGetDC(g, &hdc), Ok);
+    EXPECT(GdipSetPageScale(g, -1), ObjectBusy);
+    EXPECT(GdipSetSmoothingMode(g, (SmoothingMode)1000), ObjectBusy);
+    EXPECT(GdipReleaseDC(g, hdc), Ok);
+    EXPECT(GdipSetPageScale(g, -1), InvalidParameter);
+    /* closed curves of 1 and 2 points fill (nothing / a lens); integer wrappers report a negative count as OutOfMemory */
+    GpSolidFill *br = NULL;
+    GdipCreateSolidFill(0xff00ff00, &br);
+    GpPointF pf[2] = { { 1, 1 }, { 10, 10 } };
+    GpPoint pi[2] = { { 1, 1 }, { 10, 10 } };
+    EXPECT(GdipFillClosedCurve2(g, (GpBrush *)br, pf, 1, 0.5f, FillModeAlternate), Ok);
+    EXPECT(GdipFillClosedCurve2(g, (GpBrush *)br, pf, 2, 0.5f, FillModeAlternate), Ok);
+    EXPECT(GdipFillClosedCurve2(g, (GpBrush *)br, pf, 0, 0.5f, FillModeAlternate), InvalidParameter);
+    EXPECT(GdipFillClosedCurve2I(g, (GpBrush *)br, pi, -1, 0.5f, FillModeAlternate), OutOfMemory);
+    EXPECT(GdipDrawBeziersI(g, pen, pi, -1), OutOfMemory);
+    EXPECT(GdipDrawCurve2I(g, pen, pi, -1, 0.5f), OutOfMemory);
+    EXPECT(GdipDrawClosedCurve2I(g, pen, pi, -1, 0.5f), OutOfMemory);
+    EXPECT(GdipDrawBeziersI(g, pen, pi, 0), InvalidParameter);
+    EXPECT(GdipDrawBeziersI(g, pen, NULL, 4), InvalidParameter);
+    GdipDeleteBrush((GpBrush *)br);
+    /* a rotated world: GetLogFontW reports the baseline angle as escapement */
+    GpFontFamily *fam = NULL, *fam2 = NULL, *fam3 = NULL;
+    GpFont *font = NULL;
+    LOGFONTW lf;
+    EXPECT(GdipGetGenericFontFamilySansSerif(&fam), Ok);
+    EXPECT(GdipCreateFont(fam, 12, FontStyleRegular, UnitPixel, &font), Ok);
+    EXPECT(GdipRotateWorldTransform(g, 90, MatrixOrderPrepend), Ok);
+    EXPECT(GdipGetLogFontW(font, g, &lf), Ok);
+    CHECK(lf.lfEscapement == 2700 && lf.lfOrientation == 2700);
+    /* family objects are shared: clones and GetFamily hand out the same one, deleting it keeps it alive */
+    EXPECT(GdipCloneFontFamily(fam, &fam2), Ok);
+    CHECK(fam2 == fam);
+    EXPECT(GdipGetFamily(font, &fam3), Ok);
+    CHECK(fam3 == fam);
+    EXPECT(GdipDeleteFontFamily(fam2), Ok);
+    EXPECT(GdipDeleteFontFamily(fam3), Ok);
+    WCHAR fname[LF_FACESIZE] = { 0 };
+    EXPECT(GdipGetFamilyName(fam, fname, LANG_NEUTRAL), Ok);   /* the first reference still holds it */
+    CHECK(fname[0] != 0);
+    EXPECT(GdipDeleteFontFamily(NULL), InvalidParameter);
+    EXPECT(GdipCloneFontFamily(NULL, &fam2), InvalidParameter);
+    CHECK(fam2 == NULL);
+    /* a family of a private collection outlives the collection until its last delete (Wine gdiplus:font) */
+    WCHAR fdir[MAX_PATH], fpath[MAX_PATH];
+    WIN32_FIND_DATAW fd;
+    GetWindowsDirectoryW(fdir, MAX_PATH);
+    lstrcatW(fdir, L"\\Fonts\\");
+    lstrcpyW(fpath, fdir); lstrcatW(fpath, L"*.ttf");
+    HANDLE fh = FindFirstFileW(fpath, &fd);
+    if (fh != INVALID_HANDLE_VALUE) {
+        FindClose(fh);
+        lstrcpyW(fpath, fdir); lstrcatW(fpath, fd.cFileName);
+        GpFontCollection *priv = NULL;
+        GpFontFamily *pf = NULL, *pc = NULL;
+        INT nf = 0;
+        EXPECT(GdipNewPrivateFontCollection(&priv), Ok);
+        if (GdipPrivateAddFontFile(priv, fpath) == Ok && GdipGetFontCollectionFamilyList(priv, 1, &pf, &nf) == Ok && nf == 1) {
+            EXPECT(GdipCloneFontFamily(pf, &pc), Ok);
+            CHECK(pc == pf);
+            EXPECT(GdipDeleteFontFamily(pf), Ok);
+            EXPECT(GdipDeletePrivateFontCollection(&priv), Ok);
+            EXPECT(GdipGetFamilyName(pc, fname, LANG_NEUTRAL), Ok);
+            EXPECT(GdipDeleteFontFamily(pc), Ok);
+        } else EXPECT(GdipDeletePrivateFontCollection(&priv), Ok);
+    }
+    GdipDeleteFont(font);
+    GdipDeleteGraphics(g);
+    GdipDisposeImage((GpImage *)bmp);
+    GdipDeletePen(pen);
+
+    /* 16 bpp RGB bitmaps: the nearest colour drops the low channel bits and is opaque */
+    static const struct { PixelFormat f; ARGB want; } nc[] = {
+        { PixelFormat16bppRGB565, 0xff103450 }, { PixelFormat16bppRGB555, 0xff103050 }, { PixelFormat32bppARGB, 0x80123456 } };
+    for (unsigned i = 0; i < sizeof nc / sizeof nc[0]; i++) {
+        bmp = NULL; g = NULL;
+        EXPECT(GdipCreateBitmapFromScan0(4, 4, 0, nc[i].f, NULL, &bmp), Ok);
+        EXPECT(GdipGetImageGraphicsContext((GpImage *)bmp, &g), Ok);
+        ARGB col = 0x80123456;
+        EXPECT(GdipGetNearestColor(g, &col), Ok);
+        CHECK(col == nc[i].want);
+        GdipDeleteGraphics(g);
+        GdipDisposeImage((GpImage *)bmp);
+    }
+
+    /* an 8 bpp DIB section becomes an indexed bitmap with its colour table, opaque */
+    struct { BITMAPINFOHEADER h; RGBQUAD pal[256]; } bi = { { sizeof(BITMAPINFOHEADER), 4, 4, 1, 8, BI_RGB } };
+    bi.pal[1].rgbRed = 0x12; bi.pal[1].rgbGreen = 0x34; bi.pal[1].rgbBlue = 0x56;
+    void *bits = NULL;
+    HBITMAP hb = CreateDIBSection(NULL, (BITMAPINFO *)&bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    PixelFormat pfmt = 0;
+    bmp = NULL;
+    EXPECT(GdipCreateBitmapFromHBITMAP(hb, NULL, &bmp), Ok);
+    GdipGetImagePixelFormat((GpImage *)bmp, &pfmt);
+    CHECK(pfmt == PixelFormat8bppIndexed);
+    INT psize = 0;
+    EXPECT(GdipGetImagePaletteSize((GpImage *)bmp, &psize), Ok);
+    BYTE pbuf[sizeof(ColorPalette) + 256 * sizeof(ARGB)];
+    ColorPalette *cp = (ColorPalette *)pbuf;
+    if (psize > 0 && psize <= (INT)sizeof pbuf) {
+        EXPECT(GdipGetImagePalette((GpImage *)bmp, cp, psize), Ok);
+        CHECK(cp->Count >= 2 && cp->Entries[1] == 0xff123456);
+    } else CHECK(0);
+    GdipDisposeImage((GpImage *)bmp);
+    DeleteObject(hb);
+    hb = CreateBitmap(4, 4, 1, 1, NULL);
+    bmp = NULL;
+    EXPECT(GdipCreateBitmapFromHBITMAP(hb, NULL, &bmp), Ok);
+    GdipGetImagePixelFormat((GpImage *)bmp, &pfmt);
+    CHECK(pfmt == PixelFormat1bppIndexed);
+    GdipDisposeImage((GpImage *)bmp);
+    DeleteObject(hb);
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -922,6 +1106,7 @@ int main(void)
     test_fonts_text();
     test_metafiles();
     test_encoder_params();
+    test_wine_contracts();
     GdiplusShutdown(tok);
     if (!fails) printf("GDIPLUSEXT OK\n");
     return fails != 0;

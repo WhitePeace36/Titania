@@ -922,6 +922,7 @@ static BOOL arc_shape(HDC h, int l, int t, int r, int b, int xs, int ys, int xe,
         }
         return TRUE;
     }
+    if (kind < 3 && (l == r || t == b)) return TRUE;   /* Windows: an empty bounding box draws nothing */
     figure f;
     if (kind == 3) { double x, y; dev(dc, dc->s.cur_x, dc->s.cur_y, &x, &y); f.x.push_back(x); f.y.push_back(y); }
     ellipse_points(dc, dl, dt, dr, db, a0, sw, f.x, f.y);

@@ -21,7 +21,13 @@ struct LOGFONTW_ { LONG lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight
                    lfOutPrecision, lfClipPrecision, lfQuality, lfPitchAndFamily; WCHAR lfFaceName[32]; };
 struct LOGFONTA_ { LONG lfHeight, lfWidth, lfEscapement, lfOrientation, lfWeight; BYTE lfItalic, lfUnderline, lfStrikeOut, lfCharSet,
                    lfOutPrecision, lfClipPrecision, lfQuality, lfPitchAndFamily; char lfFaceName[32]; };
-struct TEXTMETRIC_ { LONG tmHeight, tmAscent, tmDescent, tmInternalLeading, tmExternalLeading; BYTE rest[64]; };
+struct TEXTMETRIC_ {   /* TEXTMETRICW */
+    LONG tmHeight, tmAscent, tmDescent, tmInternalLeading, tmExternalLeading, tmAveCharWidth, tmMaxCharWidth, tmWeight;
+    LONG tmOverhang, tmDigitizedAspectX, tmDigitizedAspectY;
+    WCHAR tmFirstChar, tmLastChar, tmDefaultChar, tmBreakChar;
+    BYTE tmItalic, tmUnderlined, tmStruckOut, tmPitchAndFamily, tmCharSet;
+};
+static_assert(sizeof(TEXTMETRIC_) == 60 && offsetof(TEXTMETRIC_, tmCharSet) == 56, "TEXTMETRICW layout");
 struct BIH { DWORD biSize; LONG biWidth, biHeight; WORD biPlanes, biBitCount; DWORD biCompression, biSizeImage; LONG xppm, yppm; DWORD biClrUsed, biClrImportant; };
 
 struct Gdi {
@@ -1344,8 +1350,9 @@ GP_GET(GetPageUnit, page_unit)
 static WINAPI GpStatus tt_GdipGetTextContrast(GpGraphics *g, UINT *v) { if (!g || !v) return InvalidParameter; GP_LOCK(g); *v = (UINT)g->st.text_contrast; return Ok; }
 static GpStatus set_state(GpGraphics *g, INT v, INT lo, INT hi, INT &field)
 {
-    if (!g || v < lo || v > hi) return InvalidParameter;
-    GP_LOCK(g);
+    if (!g) return InvalidParameter;
+    GP_LOCK(g);   /* Windows: ObjectBusy before the value is checked */
+    if (v < lo || v > hi) return InvalidParameter;
     field = v;
     return Ok;
 }
@@ -1370,8 +1377,9 @@ static WINAPI GpStatus tt_GdipSetTextContrast(GpGraphics *g, UINT v)
 static WINAPI GpStatus tt_GdipSetPageUnit(GpGraphics *g, INT v) { return set_state(g, v, 1, 6, g ? g->st.page_unit : v); }
 static WINAPI GpStatus tt_GdipSetPageScale(GpGraphics *g, REAL v)
 {
-    if (!g || !(v > 0) || v > 1e9f) return InvalidParameter;
-    GP_LOCK(g);
+    if (!g) return InvalidParameter;
+    GP_LOCK(g);   /* Windows: ObjectBusy before the value is checked */
+    if (!(v > 0) || v > 1e9f) return InvalidParameter;
     g->st.page_scale = v;
     return Ok;
 }
@@ -1384,15 +1392,15 @@ static WINAPI GpStatus tt_GdipSaveGraphics(GpGraphics *g, UINT *state)
 {
     if (!g || !state) return InvalidParameter; GP_LOCK(g);
     *state = g->next_state++;
-    g->saved.push_back({ *state, g->st });
+    g->saved.push_back({ *state, false, g->st });
     return Ok;
 }
 static WINAPI GpStatus tt_GdipRestoreGraphics(GpGraphics *g, UINT state)
 {
     if (!g) return InvalidParameter; GP_LOCK(g);
     for (size_t i = g->saved.size(); i-- > 0;)
-        if (g->saved[i].first == state) { g->st = g->saved[i].second; g->saved.resize(i); return Ok; }
-    return Ok;   /* Windows: an unknown state is ignored */
+        if (g->saved[i].id == state && !g->saved[i].container) { g->st = g->saved[i].st; g->saved.resize(i); return Ok; }
+    return Ok;   /* Windows: an unknown state, or a BeginContainer one, is ignored */
 }
 
 /* ---------------------------------------------------------------- transforms */
@@ -2316,15 +2324,12 @@ bool family_exists(const WCHAR *name)
     for (size_t i = 0; i <= n; i++) if (lower(face[i]) != lower(lf.lfFaceName[i])) return false;
     return true;
 }
-GpFontFamily *new_family(const WCHAR *name)
-{
-    GpFontFamily *f = new GpFontFamily();
-    for (size_t i = 0; i < 31 && name[i]; i++) f->name[i] = name[i];
-    return f;
-}
 }
 bool gp_collection_has(const GpFontCollection *c, const WCHAR *name, WCHAR canon[32]);
 bool gp_collection_private(const GpFontCollection *c);
+GpFontFamily *gp_collection_family(const GpFontCollection *c, const WCHAR *name);
+void gp_family_addref(GpFontFamily *f);
+void gp_family_release(GpFontFamily *f);
 static WINAPI GpStatus tt_GdipCreateFontFamilyFromName(const WCHAR *name, const GpFontCollection *collection, GpFontFamily **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
@@ -2335,13 +2340,12 @@ static WINAPI GpStatus tt_GdipCreateFontFamilyFromName(const WCHAR *name, const 
         /* a private collection: only its own families (GDI finds them by name: FR_PRIVATE) */
         WCHAR canon[32];
         if (!name[0] || !gp_collection_has(collection, name, canon)) return FontFamilyNotFound;
-        *out = new_family(canon);
-        (*out)->coll = collection;
-        return Ok;
+        *out = gp_collection_family(collection, canon);
+        return *out ? Ok : OutOfMemory;
     }
     if (!name[0] || !family_exists(name)) return FontFamilyNotFound;
-    *out = new_family(name);
-    return Ok;
+    *out = gp_collection_family(nullptr, name);
+    return *out ? Ok : OutOfMemory;
 }
 static GpStatus generic_family(const char *a, const char *b, GpFontFamily **out)
 {
@@ -2354,14 +2358,22 @@ static GpStatus generic_family(const char *a, const char *b, GpFontFamily **out)
         n[i] = 0;
         if (family_exists(n)) break;
     }
-    *out = new_family(n);
-    return Ok;
+    *out = gp_collection_family(nullptr, n);
+    return *out ? Ok : OutOfMemory;
 }
 static WINAPI GpStatus tt_GdipGetGenericFontFamilySansSerif(GpFontFamily **out) { return generic_family("Microsoft Sans Serif", "Arial", out); }
 static WINAPI GpStatus tt_GdipGetGenericFontFamilySerif(GpFontFamily **out) { return generic_family("Times New Roman", "Times New Roman", out); }
 static WINAPI GpStatus tt_GdipGetGenericFontFamilyMonospace(GpFontFamily **out) { return generic_family("Courier New", "Courier New", out); }
-static WINAPI GpStatus tt_GdipCloneFontFamily(GpFontFamily *f, GpFontFamily **out) { if (!out) return InvalidParameter; *out = nullptr; if (!f) return InvalidParameter; *out = new (std::nothrow) GpFontFamily(*f); return *out ? Ok : OutOfMemory; }
-static WINAPI GpStatus tt_GdipDeleteFontFamily(GpFontFamily *f) { if (!f) return InvalidParameter; delete f; return Ok; }
+/* family objects are shared and counted (gp_collection_family): a clone is the same object with one more reference */
+static WINAPI GpStatus tt_GdipCloneFontFamily(GpFontFamily *f, GpFontFamily **out)
+{
+    if (!out) return InvalidParameter;
+    *out = f;
+    if (!f) return InvalidParameter;
+    gp_family_addref(f);
+    return Ok;
+}
+static WINAPI GpStatus tt_GdipDeleteFontFamily(GpFontFamily *f) { if (!f) return InvalidParameter; gp_family_release(f); return Ok; }
 static WINAPI GpStatus tt_GdipGetFamilyName(const GpFontFamily *f, WCHAR *name, WORD lang)
 {
     (void)lang;
@@ -2420,7 +2432,12 @@ static WINAPI GpStatus tt_GdipDeleteFont(GpFont *f) { if (!f) return InvalidPara
 static WINAPI GpStatus tt_GdipGetFontSize(GpFont *f, REAL *s) { if (!f || !s) return InvalidParameter; *s = f->size; return Ok; }
 static WINAPI GpStatus tt_GdipGetFontStyle(GpFont *f, INT *s) { if (!f || !s) return InvalidParameter; *s = f->style; return Ok; }
 static WINAPI GpStatus tt_GdipGetFontUnit(GpFont *f, INT *u) { if (!f || !u) return InvalidParameter; *u = f->unit; return Ok; }
-static WINAPI GpStatus tt_GdipGetFamily(GpFont *f, GpFontFamily **out) { if (!f || !out) return InvalidParameter; *out = new (std::nothrow) GpFontFamily(f->family); return *out ? Ok : OutOfMemory; }
+static WINAPI GpStatus tt_GdipGetFamily(GpFont *f, GpFontFamily **out)
+{
+    if (!f || !out) return InvalidParameter;
+    *out = gp_collection_family(f->family.coll, f->family.name);
+    return *out ? Ok : OutOfMemory;
+}
 
 namespace {
 /* the em size in device pixels and the world -> device scale of the text */
@@ -2561,7 +2578,7 @@ static WINAPI GpStatus tt_GdipDrawDriverString(GpGraphics *g, const WORD *text, 
 {
     if (!g || !text || !font || !brush || !pos) return InvalidParameter;
     if (n == -1) { n = 0; while (text[n]) n++; }
-    if (n < 0 || (flags & ~7)) return InvalidParameter;
+    if (n < 0) return InvalidParameter;   /* Windows ignores unknown option bits (0x10, 0x100) */
     if (flags & 2 /* Vertical */) return NotImplemented;   /* Windows: unsupported too */
     GP_LOCK(g);
     if (!n) return Ok;
@@ -2670,20 +2687,27 @@ static WINAPI GpStatus tt_GdipMeasureString(GpGraphics *g, const WCHAR *s, INT n
     return Ok;
 }
 
-static WINAPI GpStatus tt_GdipGetFontHeight(const GpFont *font, const GpGraphics *g, REAL *h)
+/* the GDI text metrics of font at em pixels; false: no DC */
+static bool font_tm(const GpFont *font, REAL em, TEXTMETRIC_ *tm)
 {
-    if (!font || !h) return InvalidParameter; GP_LOCK((GpGraphics *)g);
     const Gdi &f = gdi();
-    REAL scale = 1, em = g ? font_px(g, font, &scale) : font_px_dc(nullptr, font);
     HDC dc = f.CreateCompatibleDC(nullptr);
-    if (!dc) return OutOfMemory;
+    if (!dc) return false;
     HANDLE hf = make_font(font, em, 4);
     HANDLE old = f.SelectObject(dc, hf);
-    TEXTMETRIC_ tm = {};
-    f.GetTextMetricsW(dc, &tm);
+    *tm = {};
+    f.GetTextMetricsW(dc, tm);
     f.SelectObject(dc, old);
     if (hf) f.DeleteObject(hf);
     f.DeleteDC(dc);
+    return true;
+}
+static WINAPI GpStatus tt_GdipGetFontHeight(const GpFont *font, const GpGraphics *g, REAL *h)
+{
+    if (!font || !h) return InvalidParameter; GP_LOCK((GpGraphics *)g);
+    REAL scale = 1, em = g ? font_px(g, font, &scale) : font_px_dc(nullptr, font);
+    TEXTMETRIC_ tm;
+    if (!font_tm(font, em, &tm)) return OutOfMemory;
     REAL px = (REAL)(tm.tmHeight + tm.tmExternalLeading);
     *h = px / scale;
     return Ok;
@@ -2694,9 +2718,14 @@ static WINAPI GpStatus tt_GdipGetLogFontW(GpFont *font, GpGraphics *g, LOGFONTW_
     REAL scale, em = font_px(g, font, &scale);
     memset(lf, 0, sizeof *lf);
     lf->lfHeight = -(LONG)lrintf(em);
+    /* the baseline's direction on the device (world transform), as GDI's tenths of a degree counter-clockwise */
+    GpMatrix dm = device_matrix(g);
+    LONG esc = (LONG)lrint(-atan2((double)dm.m[1], (double)dm.m[0]) / M_PI * 1800.0);
+    lf->lfEscapement = lf->lfOrientation = esc < 0 ? esc + 3600 : esc;
     lf->lfWeight = font->style & 1 ? 700 : 400;
     lf->lfItalic = (font->style & 2) != 0; lf->lfUnderline = (font->style & 4) != 0; lf->lfStrikeOut = (font->style & 8) != 0;
-    lf->lfCharSet = 1;
+    TEXTMETRIC_ tm;
+    lf->lfCharSet = font_tm(font, em, &tm) ? tm.tmCharSet : 1;   /* the face's own (Windows: SYMBOL_CHARSET for Symbol) */
     memcpy(lf->lfFaceName, font->family.name, sizeof lf->lfFaceName);
     return Ok;
 }

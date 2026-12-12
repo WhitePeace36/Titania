@@ -696,9 +696,14 @@ static WINAPI GpStatus tt_GdipGetPathWorldBounds(GpPath *p, GpRectF *r, const Gp
 {
     if (!p || !r) return InvalidParameter;
     FpMaskGuard fp_guard;
+    if (p->pts.size() < 2) { *r = {}; return Ok; }   /* Windows: a single point has empty bounds, also with a pen */
     if (!path_bounds(*p, m, r)) return Ok;
     if (pen) {
-        REAL hw = widen_width(pen) / 2;
+        /* Windows' conservative margin, not the outline's bounds: a miter may reach miter_limit half-widths once there
+         * is a join, an anchor end cap (LineCap*Anchor) 2.2 widths (Wine gdiplus:graphicspath test_worldbounds) */
+        REAL w = widen_width(pen), hw = w / 2;
+        if (p->pts.size() > 2) hw = std::max(hw, w * pen->miter_limit / 2);
+        if (pen->end_cap & 0x10 /* LineCapNoAnchor and the other anchors */) hw = std::max(hw, w * 2.2f);
         if (m) hw *= sqrtf(fabsf(m->m[0] * m->m[3] - m->m[1] * m->m[2]));
         r->X -= hw; r->Y -= hw; r->Width += 2 * hw; r->Height += 2 * hw;
     }
@@ -792,7 +797,7 @@ static WINAPI GpStatus tt_GdipDrawArc(GpGraphics *g, GpPen *pen, REAL x, REAL y,
     if (st != Ok) return st;
     GP_LOCK(g);
     GpPath p;
-    if (tt_GdipAddPathArc(&p, x, y, w, h, start, sweep) != Ok) return Ok;   /* a degenerate ellipse draws nothing */
+    if ((st = tt_GdipAddPathArc(&p, x, y, w, h, start, sweep)) != Ok) return st;   /* Windows: a degenerate ellipse fails */
     return draw_path(g, pen, p);
 }
 static WINAPI GpStatus tt_GdipDrawArcI(GpGraphics *g, GpPen *pen, INT x, INT y, INT w, INT h, REAL start, REAL sweep) { return tt_GdipDrawArc(g, pen, (REAL)x, (REAL)y, (REAL)w, (REAL)h, start, sweep); }
@@ -827,7 +832,8 @@ static WINAPI GpStatus tt_GdipDrawBeziers(GpGraphics *g, GpPen *pen, const GpPoi
 }
 static WINAPI GpStatus tt_GdipDrawBeziersI(GpGraphics *g, GpPen *pen, const GpPoint *pts, INT n)
 {
-    if (!pts || n <= 0) return InvalidParameter;
+    if (!pts || !n) return InvalidParameter;
+    if (n < 0) return OutOfMemory;   /* Windows: converting -n points fails to allocate */
     std::vector<GpPointF> f = to_f(pts, n);
     return tt_GdipDrawBeziers(g, pen, f.data(), n);
 }
@@ -857,13 +863,15 @@ static WINAPI GpStatus tt_GdipDrawCurve2(GpGraphics *g, GpPen *pen, const GpPoin
 static WINAPI GpStatus tt_GdipDrawCurve(GpGraphics *g, GpPen *pen, const GpPointF *pts, INT n) { return tt_GdipDrawCurve2(g, pen, pts, n, 0.5f); }
 static WINAPI GpStatus tt_GdipDrawCurve3I(GpGraphics *g, GpPen *pen, const GpPoint *pts, INT n, INT off, INT nseg, REAL tension)
 {
-    if (!pts || n <= 0) return InvalidParameter;
+    if (!pts || !n) return InvalidParameter;
+    if (n < 0) return OutOfMemory;   /* Windows: converting -n points fails to allocate */
     std::vector<GpPointF> f = to_f(pts, n);
     return tt_GdipDrawCurve3(g, pen, f.data(), n, off, nseg, tension);
 }
 static WINAPI GpStatus tt_GdipDrawCurve2I(GpGraphics *g, GpPen *pen, const GpPoint *pts, INT n, REAL tension)
 {
-    if (!pts || n <= 0) return InvalidParameter;
+    if (!pts || !n) return InvalidParameter;
+    if (n < 0) return OutOfMemory;   /* Windows: converting -n points fails to allocate */
     std::vector<GpPointF> f = to_f(pts, n);
     return tt_GdipDrawCurve2(g, pen, f.data(), n, tension);
 }
@@ -880,7 +888,8 @@ static WINAPI GpStatus tt_GdipDrawClosedCurve2(GpGraphics *g, GpPen *pen, const 
 static WINAPI GpStatus tt_GdipDrawClosedCurve(GpGraphics *g, GpPen *pen, const GpPointF *pts, INT n) { return tt_GdipDrawClosedCurve2(g, pen, pts, n, 0.5f); }
 static WINAPI GpStatus tt_GdipDrawClosedCurve2I(GpGraphics *g, GpPen *pen, const GpPoint *pts, INT n, REAL tension)
 {
-    if (!pts || n <= 0) return InvalidParameter;
+    if (!pts || !n) return InvalidParameter;
+    if (n < 0) return OutOfMemory;   /* Windows: converting -n points fails to allocate */
     std::vector<GpPointF> f = to_f(pts, n);
     return tt_GdipDrawClosedCurve2(g, pen, f.data(), n, tension);
 }
@@ -891,15 +900,20 @@ static WINAPI GpStatus tt_GdipFillClosedCurve2(GpGraphics *g, GpBrush *b, const 
     if (st != Ok) return st;
     GP_LOCK(g);
     if (fill != FillModeAlternate && fill != FillModeWinding) return InvalidParameter;
+    if (!pts || n <= 0) return InvalidParameter;
+    if (n == 1) return Ok;   /* Windows: nothing to fill; two points fill the lens of their closed curve */
     GpPath p;
     p.fill = fill;
-    if ((st = tt_GdipAddPathClosedCurve2(&p, pts, n, tension)) != Ok) return st;
+    std::vector<GpPointF> bz;
+    curve_beziers(pts, n, 0, n, tension, true, bz);
+    add_closed(&p, bz.data(), (INT)bz.size(), PathPointTypeBezier);
     return fill_path(g, b, p);
 }
 static WINAPI GpStatus tt_GdipFillClosedCurve(GpGraphics *g, GpBrush *b, const GpPointF *pts, INT n) { return tt_GdipFillClosedCurve2(g, b, pts, n, 0.5f, FillModeAlternate); }
 static WINAPI GpStatus tt_GdipFillClosedCurve2I(GpGraphics *g, GpBrush *b, const GpPoint *pts, INT n, REAL tension, INT fill)
 {
-    if (!pts || n <= 0) return InvalidParameter;
+    if (!pts || !n) return InvalidParameter;
+    if (n < 0) return OutOfMemory;   /* Windows: converting -n points fails to allocate */
     std::vector<GpPointF> f = to_f(pts, n);
     return tt_GdipFillClosedCurve2(g, b, f.data(), n, tension, fill);
 }

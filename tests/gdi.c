@@ -1846,6 +1846,37 @@ static void test_topic_390_gdi(void)
 
 /* rev-821: on 8/16/24 bpp only the reach rectangle of a drawing is converted: wide lines, Rectangle, Ellipse and
  * DrawFocusRect still draw all of what they reach, nothing outside it changes */
+/* Arc/Chord/Pie with an empty bounding box draw nothing (Windows, Wine gdi32:dc/path); GetBoundsRect keeps DCB_SET
+ * when a smaller bitmap clips the accumulated bounds to an inverted rectangle (Wine gdi32:dc test_boundsrect) */
+static void test_empty_arc_bounds(void)
+{
+    HDC dc; HBITMAP bm;
+    DWORD *p = dib(&dc, &bm, 16, 16, TRUE);
+    if (!p) { CHECK(0); return; }
+    clear(p, 16 * 16, 0xFFFFFF);
+    SelectObject(dc, GetStockObject(BLACK_PEN)); SelectObject(dc, GetStockObject(BLACK_BRUSH));
+    CHECK(Arc(dc, 2, 8, 12, 8, 0, 0, 0, 0));
+    CHECK(Chord(dc, 8, 2, 8, 12, 0, 0, 0, 0));
+    CHECK(Pie(dc, 2, 8, 12, 8, 0, 0, 0, 0));
+    int dirty = 0;
+    for (int i = 0; i < 16 * 16; i++) dirty += (p[i] & 0xFFFFFF) != 0xFFFFFF;
+    CHECK(dirty == 0);
+    CHECK(Arc(dc, 2, 2, 12, 12, 0, 0, 0, 0));   /* a real box still draws */
+    dirty = 0;
+    for (int i = 0; i < 16 * 16; i++) dirty += (p[i] & 0xFFFFFF) != 0xFFFFFF;
+    CHECK(dirty > 0);
+
+    RECT set = { 10, 12, 14, 15 }, got;
+    SetBoundsRect(dc, &set, DCB_SET);
+    HBITMAP one = CreateCompatibleBitmap(dc, 1, 1);
+    HGDIOBJ old = SelectObject(dc, one);
+    CHECK(GetBoundsRect(dc, &got, 0) == DCB_SET);
+    CHECK(got.left == 10 && got.top == 12 && got.right == 1 && got.bottom == 1);
+    SelectObject(dc, old);
+    DeleteObject(one);
+    DeleteDC(dc); DeleteObject(bm);
+}
+
 static void test_lowbpp_shapes(void)
 {
     static const WORD depths[] = { 8, 16, 24 };
@@ -1886,6 +1917,7 @@ int main(void)
 {
     test_ext_create_region();
     test_lowbpp_shapes();
+    test_empty_arc_bounds();
     /* stock objects */
     HGDIOBJ wb = GetStockObject(WHITE_BRUSH);
     CHECK(wb && GetObjectType(wb) == OBJ_BRUSH && GetObjectType(GetStockObject(BLACK_PEN)) == OBJ_PEN && GetObjectType(GetStockObject(SYSTEM_FONT)) == OBJ_FONT);

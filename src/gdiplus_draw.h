@@ -116,7 +116,9 @@ struct GpPen {
     INT align = 0;                    /* PenAlignmentCenter 0, Inset 1 */
 };
 struct GpFontCollection;
-struct GpFontFamily { WCHAR name[32] = {}; const GpFontCollection *coll = nullptr; };
+/* refs/owner: the shared family object's hand-outs and the collection listing it (gp_collection_family); a GpFont's
+ * copy ignores them */
+struct GpFontFamily { WCHAR name[32] = {}; const GpFontCollection *coll = nullptr; int refs = 0; GpFontCollection *owner = nullptr; };
 struct GpFont { GpFontFamily family; REAL size = 0; INT style = 0, unit = UnitPoint; };
 struct GpStringFormat {
     INT flags = 0, align = 0, line_align = 0, hotkey = 0, trimming = 1; bool typographic = false;
@@ -162,6 +164,7 @@ struct RNode {
     int op = 0;               /* RN_COMBINE: a op b */
     RTree a, b;
     UINT size = 1;            /* nodes in this tree (saturating): rn_combine keeps the larger operand on the left */
+    bool swapped = false;     /* RN_COMBINE: a and b (and Exclude/Complement) swapped against the call that made it */
     /* a CombineRegion chain is a left-deep tree as deep as the number of combines: destruction is iterative */
     RNode() = default;
     RNode(RNode &&) = default;
@@ -196,7 +199,8 @@ struct GpGraphics {
     HWND hwnd = nullptr;      /* GdipCreateFromHWND: hdc came from GetDC */
     GpBitmap *bmp = nullptr;
     GpState st;
-    std::vector<std::pair<UINT, GpState>> saved;
+    struct Saved { UINT id; bool container; GpState st; };   /* container: BeginContainer, else SaveGraphics */
+    std::vector<Saved> saved;
     UINT next_state = 1;
     REAL dpix = 96, dpiy = 96;
     /* the HDC staging DIB */
@@ -291,7 +295,7 @@ RTree rn_rect(REAL x, REAL y, REAL w, REAL h);
 RTree rn_path(const GpPath &p);
 RTree rn_infinite();
 RTree rn_empty();
-RTree rn_combine(const RTree &a, const RTree &b, int op);
+RTree rn_combine(const RTree &a, const RTree &b, int op, bool literal = false);
 RTree rn_transform(const RTree &t, const GpMatrix &m);
 /* rasterises t through m inside the window win (x0, y0, x1, y1) */
 void rasterise(const RTree &t, const GpMatrix &m, const INT win[4], Bands &out);
