@@ -243,10 +243,7 @@ run "hello (CRT, printf, env, modules, exit code)" "kernel32=yes" ../titania hel
 run "bigexe (a program with 3.5 GiB appended after its sections loads: only headers and sections are mapped)" "BIGEXE OK" sh ../../tests/bigexe.sh "$PWD/$B"
 [ "$B" = build ] && run "install (make install/uninstall into a DESTDIR: manifest, layout, 32-bit hand-over, --clean-cache, image cache kept)" "INSTALL OK" sh ../../tests/install.sh "$PWD/$B"
 [ "$B" = build ] && run "steam tool (make steam-tool: .vdf files, proton verbs/env, Wine-prefix guard, install/uninstall, a program through it)" "STEAM TOOL OK" sh ../../tests/steam_tool.sh "$PWD/$B"
-case $B in build32*) SCA=i386 ;; *) SCA=x86_64 ;; esac
-if [ -f "deps/openssl/$SCA/lib/libcrypto.a" ]; then
-    run "self_contained (static private OpenSSL, ICU/libturbojpeg/vkd3d/FFmpeg/fonts from deps/ first, strict steam tool)" "SELF CONTAINED OK" sh ../../tests/self_contained.sh "$PWD/$B"
-else skip "self_contained" "no deps/ for $SCA (make deps)"; fi
+run "self_contained (steam tool refuses a runtime needing host libxkbcommon/OpenSSL, runs with host libxkbcommon hidden; with deps/: static private OpenSSL, ICU/libxml2/libxslt/libturbojpeg/vkd3d/FFmpeg/fonts from deps/ first, strict steam tool)" "SELF CONTAINED OK" sh ../../tests/self_contained.sh "$PWD/$B"
 [ "$B" = build ] && run "lutris tool (the Steam tool as a Lutris Proton version: files/bin/wine & co., Wine's program names through umu, Lutris' own code against it)" "LUTRIS TOOL OK" sh ../../tests/lutris_tool.sh "$PWD/$B"
 [ "$B" = build ] && [ -x build32/titania ] && run "d7vk (Titania's d7vk is ddraw.dll for 32-bit programs by default, before Proton's; the builtin with TITANIA_BUNDLED=0, PROTON_NO_D7VK, for 64-bit; a program's own ddraw.dll wins)" "D7VK OK" env WAYLAND_DISPLAY=titania-none-$$ D7VK_DEPS="${TITANIA_D7VK_DEPS:-$PWD/deps}" sh ../../tests/d7vk.sh "$PWD/$B"
 { [ "$B" = build ] || [ -x build/titania ]; } && run "lsteamclient_bundled (Titania's lsteamclient is the Steam bridge, before an installed Proton's; TITANIA_BUNDLED=0, PROTON_DISABLE_LSTEAMCLIENT, TITANIA_WINE_DLLS)" "LSTEAMCLIENT BUNDLED OK" sh ../../tests/lsteamclient_bundled.sh "$PWD/$B"
@@ -2013,6 +2010,8 @@ run "wave_834 offstack (NtTerminateProcess on a heap stack outside the TEB's bou
 run "wave_837 (Wave 837: every loaded builtin's FullDllName a PE file of its architecture on disk (xinput1_3, winevulkan, atiadlxx, wbem\\wbemprox), NtCreateFile/NtOpenFile of \\??\\C: with FILE_NON_DIRECTORY_FILE open the volume)" "WAVE_837 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_837.exe
 run "wave_836 (Wave 836: a top-level process's parent is 0 or openable, never a hidden host pid; OutputDebugStringA/W raise DBG_PRINTEXCEPTION_C / _WIDE_C to vectored handlers)" "WAVE_836 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_836.exe
 run "wave_839 (Wave 839: Battle.net CEF: DuplicateHandle from a process another handle just terminated fails ERROR_ACCESS_DENIED with RtlGetLastNtStatus STATUS_PROCESS_IS_TERMINATING (mojo TransferHandle), the handle signalled with its exit code; CreateProcess/DuplicateHandle/OpenProcess handles, dead target, live bad handle)" "WAVE_839 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_839.exe
+run "runtime_invariants (Wave 840: every loaded builtin's FullDllName an image of its architecture on disk, parent 0 or openable with an image name (top-level and child), dispatcher .pdata machine frames and OutputDebugString exceptions, volume/device opens consistent, TerminateProcess vs DuplicateHandle dead-peer status)" "RUNTIME INVARIANTS OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania runtime_invariants.exe
+run "runtime_invariants log budget (Wave 840: TITANIA_DEBUG=2, a child's 400 failing OpenProcess calls log at most 200 lines and one closing line)" "LOG BUDGET OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_DEBUG=2 ../titania runtime_invariants.exe logbudget
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

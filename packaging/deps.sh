@@ -36,6 +36,8 @@
 # PKGBUILD's prepare() runs this script for it).
 # Needs git, curl, meson (>= 1.0), ninja, glslang, mingw-w64 (x86_64 and i686), gcc multilib (-m32),
 # a host C++20 compiler, python3, zstd, and what packaging/{vkd3d,corelibs}.sh list.
+# The tools of the components still to build are checked first (packaging/prereq.sh): one message with install
+# commands lists all that are missing, before anything is downloaded or built.
 set -eu
 DXVK_VERSION=3.2-git736e80b
 DXVK_COMMIT=736e80bedeb48a74c882fef0f96745eacd694b4e   # master, first commit with the upstream queue-thread fix; its submodules are pinned by it
@@ -72,9 +74,37 @@ out=$(cd "$out" && pwd)   # package-release.sh runs from the DXVK tree
 work=$out/.work
 mkdir -p "$work"
 want() { [ -z "${DEPS_ONLY:-}" ] && return 0; case " $DEPS_ONLY " in *" $1 "*) return 0 ;; esac; return 1; }
+# stale_<component>: deps/ lacks it or has another version (the build blocks below and the tool check use them)
+stale_dxvk() { [ ! -f "$out/dxvk/x64/d3d11.dll" ] || [ "$(cat "$out/dxvk/.commit" 2>/dev/null)" != "$DXVK_COMMIT" ]; }
+stale_vkd3d() { [ ! -f "$out/vkd3d-proton/x64/d3d12.dll" ] || [ "$(cat "$out/vkd3d-proton/.sha256" 2>/dev/null)" != "$VKD3D_SHA256" ]; }
+# FFmpeg: rebuilt when the tarball, the x264 commit or the configuration (packaging/ffmpeg.sh, FFMPEG_X86ASM, nasm
+# installed or not: x86_64's SIMD code) changes
+ffstamp="$FFMPEG_SHA256 x264=$X264_COMMIT $(sha256sum <"$top/packaging/ffmpeg.sh" | cut -d' ' -f1) x86asm=${FFMPEG_X86ASM:-auto} nasm=$(command -v nasm >/dev/null && echo 1 || echo 0)"
+stale_ffmpeg() { [ ! -f "$out/ffmpeg/i386/VERSION" ] || [ ! -f "$out/ffmpeg/x86_64/VERSION" ] || [ "$(cat "$out/ffmpeg/.stamp" 2>/dev/null)" != "$ffstamp" ]; }
+stale_nvapi() { [ ! -f "$out/dxvk-nvapi/x64/nvapi64.dll" ] || [ "$(cat "$out/dxvk-nvapi/.commit" 2>/dev/null)" != "$DXVK_NVAPI_COMMIT" ]; }
+stale_d7vk() { [ ! -f "$out/d7vk/x32/ddraw.dll" ] || [ "$(cat "$out/d7vk/.sha256" 2>/dev/null)" != "$D7VK_SHA256" ]; }
+# lsteamclient: its build recipe is inline below, a change to this script rebuilds too
+lsstamp="$LSTEAMCLIENT_COMMIT $(sha256sum <"$top/packaging/deps.sh" | cut -d' ' -f1)"
+stale_lsteamclient() { [ ! -f "$out/lsteamclient/x86_64-windows/lsteamclient.dll" ] || [ "$(cat "$out/lsteamclient/.stamp" 2>/dev/null)" != "$lsstamp" ]; }
+
+# every build tool the components still to build need (vkd3d.sh and corelibs.sh name theirs), checked before any
+# download: one message for all that are missing
+mingw='x86_64-w64-mingw32-gcc x86_64-w64-mingw32-g++ i686-w64-mingw32-gcc i686-w64-mingw32-g++'
+need=
+! want dxvk || ! stale_dxvk || need="$need git meson ninja glslangValidator $mingw"
+! want vkd3d || ! stale_vkd3d || need="$need curl tar zstd"
+! want ffmpeg || ! stale_ffmpeg || need="$need curl tar xz git make gcc m32"
+! want nvapi || ! stale_nvapi || need="$need git meson ninja g++ $mingw"
+! want d7vk || ! stale_d7vk || need="$need curl python3"
+! want lsteamclient || ! stale_lsteamclient || need="$need git g++ m32 static-libstdc++ nm $mingw x86_64-w64-mingw32-objdump i686-w64-mingw32-objdump"
+: >"$work/prereq.need"
+! want vkd3d-shader || PREREQ_COLLECT=$work/prereq.need sh "$top/packaging/vkd3d.sh" "$out" all
+! want corelibs || PREREQ_COLLECT=$work/prereq.need sh "$top/packaging/corelibs.sh" "$out"
+. "$top/packaging/prereq.sh"
+prereq_check deps.sh $need $(cat "$work/prereq.need")
 
 # ---- DXVK ----
-if want dxvk && { [ ! -f "$out/dxvk/x64/d3d11.dll" ] || [ "$(cat "$out/dxvk/.commit" 2>/dev/null)" != "$DXVK_COMMIT" ]; }; then
+if want dxvk && stale_dxvk; then
     src=$work/dxvk
     if [ ! -d "$src/.git" ]; then git clone --quiet "$DXVK_URL" "$src"; fi
     git -C "$src" fetch --quiet origin "$DXVK_COMMIT" 2>/dev/null || true
@@ -91,7 +121,7 @@ if want dxvk && { [ ! -f "$out/dxvk/x64/d3d11.dll" ] || [ "$(cat "$out/dxvk/.com
 fi
 
 # ---- VKD3D-Proton ----
-if want vkd3d && { [ ! -f "$out/vkd3d-proton/x64/d3d12.dll" ] || [ "$(cat "$out/vkd3d-proton/.sha256" 2>/dev/null)" != "$VKD3D_SHA256" ]; }; then
+if want vkd3d && stale_vkd3d; then
     tarball=$work/vkd3d-proton-$VKD3D_VERSION.tar.zst
     [ -f "$tarball" ] || curl -sSfL -o "$tarball" "$VKD3D_URL"
     echo "$VKD3D_SHA256  $tarball" | sha256sum -c --quiet - || { rm -f "$tarball"; echo "deps.sh: VKD3D-Proton checksum mismatch" >&2; exit 1; }
@@ -106,10 +136,7 @@ fi
 if want vkd3d-shader; then sh "$top/packaging/vkd3d.sh" "$out" all; fi
 
 # ---- FFmpeg (with x264), x86_64 and i386 ----
-# rebuilt when the tarball, the x264 commit or the configuration (packaging/ffmpeg.sh, FFMPEG_X86ASM, nasm installed or
-# not: x86_64's SIMD code) changes
-ffstamp="$FFMPEG_SHA256 x264=$X264_COMMIT $(sha256sum <"$top/packaging/ffmpeg.sh" | cut -d' ' -f1) x86asm=${FFMPEG_X86ASM:-auto} nasm=$(command -v nasm >/dev/null && echo 1 || echo 0)"
-if want ffmpeg && { [ ! -f "$out/ffmpeg/i386/VERSION" ] || [ ! -f "$out/ffmpeg/x86_64/VERSION" ] || [ "$(cat "$out/ffmpeg/.stamp" 2>/dev/null)" != "$ffstamp" ]; }; then
+if want ffmpeg && stale_ffmpeg; then
     tarball=$work/ffmpeg-$FFMPEG_VERSION.tar.xz
     if [ ! -f "$tarball" ]; then curl -sSfL -o "$tarball.part" "$FFMPEG_URL" && mv -f "$tarball.part" "$tarball"; fi
     echo "$FFMPEG_SHA256  $tarball" | sha256sum -c --quiet - || { rm -f "$tarball"; echo "deps.sh: FFmpeg checksum mismatch" >&2; exit 1; }
@@ -135,7 +162,7 @@ if want ffmpeg && { [ ! -f "$out/ffmpeg/i386/VERSION" ] || [ ! -f "$out/ffmpeg/x
 fi
 
 # ---- dxvk-nvapi ----
-if want nvapi && { [ ! -f "$out/dxvk-nvapi/x64/nvapi64.dll" ] || [ "$(cat "$out/dxvk-nvapi/.commit" 2>/dev/null)" != "$DXVK_NVAPI_COMMIT" ]; }; then
+if want nvapi && stale_nvapi; then
     src=$work/dxvk-nvapi
     if [ ! -d "$src/.git" ]; then git clone --quiet "$DXVK_NVAPI_URL" "$src"; fi
     # the network only when the clone lacks the pinned commit
@@ -159,7 +186,7 @@ if want nvapi && { [ ! -f "$out/dxvk-nvapi/x64/nvapi64.dll" ] || [ "$(cat "$out/
 fi
 
 # ---- d7vk ----
-if want d7vk && { [ ! -f "$out/d7vk/x32/ddraw.dll" ] || [ "$(cat "$out/d7vk/.sha256" 2>/dev/null)" != "$D7VK_SHA256" ]; }; then
+if want d7vk && stale_d7vk; then
     zip=$work/d7vk-v$D7VK_VERSION.zip lic=$work/d7vk-LICENSE-$D7VK_COMMIT
     if [ ! -f "$zip" ]; then curl -sSfL -o "$zip.part" "$D7VK_URL" && mv -f "$zip.part" "$zip"; fi
     echo "$D7VK_SHA256  $zip" | sha256sum -c --quiet - || { rm -f "$zip"; echo "deps.sh: d7vk checksum mismatch" >&2; exit 1; }
@@ -188,9 +215,7 @@ sparse() {
 }
 # compiles the sources named on stdin into <objdir>, $(nproc) at a time: lsc_cc <objdir> <compiler> <flags...>
 lsc_cc() { O=$1; shift; O=$O xargs -P "$(nproc)" -I{} sh -c 'f=$0; "$@" -c -o "$O/${f##*/}.o" "$f"' {} "$@"; }
-# the build recipe is inline below: a change to this script rebuilds too
-lsstamp="$LSTEAMCLIENT_COMMIT $(sha256sum <"$top/packaging/deps.sh" | cut -d' ' -f1)"
-if want lsteamclient && { [ ! -f "$out/lsteamclient/x86_64-windows/lsteamclient.dll" ] || [ "$(cat "$out/lsteamclient/.stamp" 2>/dev/null)" != "$lsstamp" ]; }; then
+if want lsteamclient && stale_lsteamclient; then
     psrc=$work/proton wsrc=$work/wine-proton
     sparse "$psrc" "$LSTEAMCLIENT_URL" "$LSTEAMCLIENT_COMMIT" /lsteamclient/
     sum=$(git -c core.abbrev=no -C "$psrc" archive --format tar "$LSTEAMCLIENT_COMMIT" lsteamclient | sha256sum | cut -d' ' -f1)

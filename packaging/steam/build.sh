@@ -31,7 +31,8 @@
 #   Titania-<version>/version, LICENSE, VERSIONS   (VERSIONS: deps/VERSIONS, the pins of all of these)
 #
 # Variables: VERSION (default: the runtime's version + git commit), BUILD (build), BUILD32 (build32),
-# DEPS (deps), ALLOW_PARTIAL (0: every component above but dxvk-nvapi and d7vk must be in DEPS; 1: package what is
+# DEPS (deps), ALLOW_PARTIAL (0: every component above but dxvk-nvapi and d7vk must be in DEPS and the runtimes must not
+# need the host's libxkbcommon, libssl or libcrypto; 1: package what is
 # there, for development and tests: the rest comes from the game's host or an installed Proton), NAME (Titania-$VERSION: the directory and Steam's internal tool name),
 # DISPLAY_NAME (what Steam's compatibility menu shows; default "Titania <version> (g<commit>)", from VERSION), STRIP (0 keeps the runtimes' debug info),
 # STEAM_TOOL_REPLACE (1: install removes the other Titania-* tool directories this script installed).
@@ -82,6 +83,15 @@ do_build() {
     if [ -n "$missing" ]; then
         [ "${ALLOW_PARTIAL:-0}" = 1 ] || die "$d lacks$missing: run make deps (ALLOW_PARTIAL=1 packages without them)"
         echo "steam-tool: $d lacks$missing (ALLOW_PARTIAL=1): those come from the game's host or an installed Proton" >&2
+    fi
+    # a runtime linked before make deps needs the host's libxkbcommon / OpenSSL: exit code 127 on a PC without them
+    if [ "${ALLOW_PARTIAL:-0}" != 1 ]; then
+        command -v readelf >/dev/null 2>&1 || die "readelf (binutils) missing: cannot check the runtimes' libraries"
+        for f in "$b/titania" "$b32/titania"; do
+            [ -f "$f" ] || continue
+            host=$(readelf -d "$f" | sed -n 's/.*(NEEDED).*\[\(lib\(xkbcommon\|ssl\|crypto\)\.so[^]]*\)\].*/\1/p' | tr '\n' ' ')
+            [ -z "$host" ] || die "$f needs the host's ${host% }: rebuild it after make deps (ALLOW_PARTIAL=1 packages it anyway)"
+        done
     fi
     dst=$out/$NAME
     tmp=$out/.$NAME.tmp

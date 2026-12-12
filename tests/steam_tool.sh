@@ -14,6 +14,11 @@ export HOME=$T/home XDG_DATA_HOME=$T/data XDG_CACHE_HOME=$T/cache TITANIA_VCREDI
 unset TITANIA_SHORTCUTS TITANIA_PREFIX TITANIA_LOG PROTON_LOG UMU_ID PROTON_DISABLE_LSTEAMCLIENT STEAM_RUNTIME SteamAppId SteamGameId
 mkdir -p "$HOME"
 B32=${B%/build}/build32
+# runtimes linked without make deps need the host's libxkbcommon/OpenSSL: build.sh packages them only with ALLOW_PARTIAL=1
+# (tests/self_contained.sh checks that refusal)
+for f in "$B/titania" "$B32/titania"; do
+    [ -f "$f" ] && readelf -d "$f" | grep -qE 'NEEDED.*\[lib(xkbcommon|ssl|crypto)\.so' && export ALLOW_PARTIAL=1
+done
 st() { BUILD=$B BUILD32=$B32 DEPS=$T/deps VERSION=9.9-test sh packaging/steam/build.sh "$@"; }
 
 # stand-ins for make deps
@@ -49,7 +54,7 @@ ck "vkd3d, 64-bit FFmpeg, lib, fonts, lsteamclient, licences and VERSIONS packag
     [ -f "$P/titania/fonts/LICENSE" ] && [ -f "$P/titania/lsteamclient/x86_64-windows/standin.dll" ] && [ -f "$P/titania/LICENSE.openssl" ] &&
     [ "$(cat "$P/VERSIONS")" = "DXVK test" ]'
 ck "build-time parts of deps/ not packaged (static OpenSSL, headers)" '[ ! -e "$P/titania/openssl" ] && [ ! -e "$P/titania/include" ]'
-ck "deps/ without all components refused (ALLOW_PARTIAL=1 needed)" '! BUILD=$B DEPS=$T/partial VERSION=9.9-part sh packaging/steam/build.sh build "$T/part" 2>"$T/part.err" &&
+ck "deps/ without all components refused (ALLOW_PARTIAL=1 needed)" '! BUILD=$B DEPS=$T/partial ALLOW_PARTIAL=0 VERSION=9.9-part sh packaging/steam/build.sh build "$T/part" 2>"$T/part.err" &&
     grep -q "lacks vkd3d/x64 vkd3d/x86 ffmpeg/x86_64/VERSION ffmpeg/i386/VERSION lib/x86_64 lib/i386 fonts lsteamclient/LICENSE: run make deps" "$T/part.err" &&
     [ ! -e "$T/part/Titania-9.9-part" ] && [ ! -e "$T/part/.Titania-9.9-part.tmp" ]'
 ck "ALLOW_PARTIAL=1 packages a partial deps/" 'BUILD=$B DEPS=$T/partial ALLOW_PARTIAL=1 VERSION=9.9-part sh packaging/steam/build.sh build "$T/part" >/dev/null 2>&1 &&

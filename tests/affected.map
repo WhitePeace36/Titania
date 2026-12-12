@@ -610,3 +610,12 @@ src/misc.cpp              ^wave_836\b
 src/proton_ntdll.cpp      ^wave_836\b
 # Wave 839 (Battle.net CEF): kernel32 DuplicateHandle records the NTSTATUS (TEB LastStatusValue) of a dead-peer failure
 tests/wave_839.c          ^wave_839\b
+# Wave 840 (whole-runtime parity invariants): builtin backing files, parent pids, dispatcher unwind, ODS, device opens,
+# dead-peer DuplicateHandle, log budget
+tests/runtime_invariants.c ^runtime_invariants\b
+src/builtin_programs.cpp  ^runtime_invariants\b
+src/spawn.cpp             ^runtime_invariants\b
+src/misc.cpp              ^runtime_invariants\b
+src/proton_ntdll.cpp      ^runtime_invariants\b
+src/debugapi.cpp          ^runtime_invariants\b
+src/instrcb.cpp           ^runtime_invariants\b

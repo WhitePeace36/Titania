@@ -41,6 +41,9 @@ fetch() {   # URL SHA256 FILE
 todo=
 for a in $arches; do [ "$(cat "$out/vkd3d/$a/.stamp" 2>/dev/null)" = "$stamp" ] || todo="$todo $a"; done
 [ -n "$todo" ] || exit 0
+. "$top/packaging/prereq.sh"
+case " $todo " in *" x86 "*) m32=m32 ;; *) m32= ;; esac
+prereq_check vkd3d.sh curl tar xz gcc make flex bison perl pkg-config $m32
 
 fetch "$VKD3D_URL" "$VKD3D_SHA256" "$work/vkd3d-$VKD3D_VERSION.tar.xz"
 fetch "$SPIRV_URL" "$SPIRV_SHA256" "$work/SPIRV-Headers-$SPIRV_VERSION.tar.gz"

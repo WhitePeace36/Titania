@@ -261,6 +261,22 @@ build_fonts() {
     cp "$w/src"/Liberation*.ttf "$w/src/LICENSE" "$s/fonts/"
 }
 
+# the build tools of the components still to build, checked before any download
+need=
+for c in "$@"; do
+    ! built "$c" || continue
+    case $c in
+        openssl) need="$need perl make gcc m32 readelf" ;;
+        xkbcommon) need="$need meson ninja bison gcc m32 readelf" ;;
+        icu) need="$need make gcc g++ m32 static-libstdc++ readelf strip" ;;
+        libxml2 | libxslt) need="$need make gcc m32 xz readelf strip" ;;
+        libjpeg-turbo) need="$need cmake make gcc m32 readelf strip" ;;
+    esac
+    need="$need curl tar"
+done
+. "$(dirname "$0")/prereq.sh"
+prereq_check corelibs.sh $need
+
 for c in "$@"; do
     case $c in openssl | xkbcommon | icu | libxml2 | libxslt | libjpeg-turbo | fonts) ;; *) die "unknown component $c" ;; esac
     ! built "$c" || continue
