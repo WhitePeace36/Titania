@@ -971,6 +971,7 @@ struct HttpConn {
 
     /* Receive pipeline */
     std::string rx_buf;
+    size_t hdr_scan = 0;               /* rx_buf searched up to here for the header block's end */
 
     /* Current request state */
     ReqState req_state = ReqState::ReadingHeaders;
@@ -1022,6 +1023,7 @@ struct HttpConn {
 
     void reset_request() {
         req_state = ReqState::ReadingHeaders;
+        hdr_scan = 0;
         queue = nullptr;
         req_id = 0;
         url_context = 0;
@@ -1931,7 +1933,14 @@ int try_parse_headers_locked(HttpConn *conn)
     if (maj == 0) return -1;
     if (maj != 1) return -2;
 
-    /* Step 2: header lines (validate incrementally so invalid lines fail immediately) */
+    /* the header block's end, searched from where the last call stopped: its lines are parsed once it is all there
+     * (bug: every recv re-parsed every line under g_mu, quadratic in a slow sender's headers) */
+    if (buf.find("\r\n\r\n", std::max(conn->hdr_scan, line_end)) == std::string::npos) {
+        conn->hdr_scan = buf.size() >= 3 ? buf.size() - 3 : 0;
+        return buf.size() > MAX_HEADER_BYTES ? -1 : 0;
+    }
+
+    /* Step 2: header lines */
     size_t pos = line_end + 2;
     struct RawHdr { size_t n_off, n_len, v_off, v_len; };
     std::vector<RawHdr> hdrs;

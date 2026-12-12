@@ -123,6 +123,25 @@ static void test_2d_buffer(void)
     CHECK(IMF2DBuffer2_ContiguousCopyTo(c2, img, 24) == S_OK && !memcmp(img, big, 24));
     IMF2DBuffer2_Release(c2); IMFMediaBuffer_Release(c);
     IMF2DBuffer2_Release(b2); IMFMediaBuffer_Release(b);
+    {   /* another shape of the same contiguous length: 128 rows at the 4096-byte pitch would overrun the 8 KiB
+           destination (bug: heap overflow); the same shape copies */
+        IMFMediaBuffer *tall = NULL, *wide = NULL, *wide_up = NULL, *same = NULL;
+        IMF2DBuffer2 *t2 = NULL, *w2 = NULL, *wu2 = NULL, *s2 = NULL;
+        CHECK(p2d(16, 128, D3DFMT_X8R8G8B8, FALSE, &tall) == S_OK && p2d(1024, 2, D3DFMT_X8R8G8B8, FALSE, &wide) == S_OK &&
+              p2d(1024, 2, D3DFMT_X8R8G8B8, TRUE, &wide_up) == S_OK && p2d(16, 128, D3DFMT_X8R8G8B8, FALSE, &same) == S_OK);
+        IMFMediaBuffer_QueryInterface(tall, &IID_IMF2DBuffer2, (void **)&t2);
+        IMFMediaBuffer_QueryInterface(wide, &IID_IMF2DBuffer2, (void **)&w2);
+        IMFMediaBuffer_QueryInterface(wide_up, &IID_IMF2DBuffer2, (void **)&wu2);
+        IMFMediaBuffer_QueryInterface(same, &IID_IMF2DBuffer2, (void **)&s2);
+        DWORD tl = 0, wl = 0;
+        CHECK(IMF2DBuffer2_GetContiguousLength(t2, &tl) == S_OK && IMF2DBuffer2_GetContiguousLength(w2, &wl) == S_OK && tl == wl);
+        CHECK(IMF2DBuffer2_Copy2DTo(t2, w2) == E_INVALIDARG);
+        CHECK(IMF2DBuffer2_Copy2DTo(t2, wu2) == E_INVALIDARG);   /* (the flipping copy) */
+        CHECK(IMF2DBuffer2_Lock2D(w2, &q, &pitch) == S_OK && IMF2DBuffer2_Unlock2D(w2) == S_OK);   /* left unlocked */
+        CHECK(IMF2DBuffer2_Copy2DTo(t2, s2) == S_OK);
+        IMF2DBuffer2_Release(t2); IMF2DBuffer2_Release(w2); IMF2DBuffer2_Release(wu2); IMF2DBuffer2_Release(s2);
+        IMFMediaBuffer_Release(tall); IMFMediaBuffer_Release(wide); IMFMediaBuffer_Release(wide_up); IMFMediaBuffer_Release(same);
+    }
 
     /* bottom-up: scanline 0 is the last row in memory, the pitch negative */
     CHECK(p2d(2, 3, D3DFMT_X8R8G8B8, TRUE, &b) == S_OK);

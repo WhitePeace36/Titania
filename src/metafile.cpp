@@ -548,7 +548,8 @@ HDC make_dc(gdi_mf *m, HDC ref = nullptr)
     gdi_dc *dc = gdi_new_metadc(m->emf);
     dc->mf = m;
     HDC h = (HDC)gdi_add(dc);
-    if (h && m->emf && ref) tt_gdi_copy_ref_caps(h, ref);
+    if (!h) return nullptr;   /* gdi_add freed the DC and m with it (tt_mf_discard) */
+    if (m->emf && ref) tt_gdi_copy_ref_caps(h, ref);
     m->hdc = h;
     live.push_back(m);
     return h;

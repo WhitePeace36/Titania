@@ -32,6 +32,11 @@ TT_GUID(IID_ID3D10ShaderReflection_, 0xd40e20b6, 0xf8f7, 0x42ad, 0xab, 0x20, 0x4
 TT_GUID(IID_ID3D11ShaderReflection_, 0x8d536ca1, 0x0cca, 0x4956, 0xa8, 0x37, 0x78, 0x69, 0x63, 0x75, 0x55, 0x84);
 TT_GUID(IID_ID3D10Blob_, 0x8ba5fb08, 0x5195, 0x40e2, 0xac, 0x58, 0x0d, 0x98, 0x9c, 0x3a, 0x01, 0x02);
 
+/* a caller's pointer checked without a syscall (tt_mem_readable/writable cost a process_vm_readv each, ~27 per
+ * effect pass Apply through the getters it calls) */
+static inline bool user_readable(const void *p, size_t n) { NTSTATUS st; return tt_probe_read_range(p, n, &st); }
+static inline bool user_writable(void *p, size_t n) { NTSTATUS st; return tt_probe_write_range(p, n, &st); }
+
 /* NOT in an anonymous namespace: with internal linkage GCC sees that no class in this file
  * overrides these methods and devirtualises calls on DXVK's objects to __cxa_pure_virtual */
 namespace d3d10_ifaces {
@@ -131,7 +136,7 @@ static WINAPI HRESULT tt_D3D10CreateDeviceAndSwapChain1(IDXGIObject *a, UINT typ
 
 static WINAPI HRESULT tt_D3D10CreateBlob(SIZE_T n, ID3D10Blob **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
+    if (!out || !user_writable(out, sizeof(void *))) return E_INVALIDARG;
     Blob *b = new (std::nothrow) Blob(n);
     if (b && !b->data) { b->Release(); b = nullptr; }
     *out = b;
@@ -323,7 +328,7 @@ struct StateBlock final : tt::Com<StateBlock, ID3D10StateBlock> {
     HRESULT WINAPI ReleaseAllDeviceObjects() override { release(); return S_OK; }
     HRESULT WINAPI GetDevice(tt::IUnknown **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        if (!out || !user_writable(out, sizeof(void *))) return E_POINTER;
         dev->AddRef();
         *out = dev;
         return S_OK;
@@ -332,9 +337,9 @@ struct StateBlock final : tt::Com<StateBlock, ID3D10StateBlock> {
 }
 static WINAPI HRESULT tt_D3D10CreateStateBlock(tt::IUnknown *dev, D3D10_STATE_BLOCK_MASK_ *mask, ID3D10StateBlock **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+    if (!out || !user_writable(out, sizeof(void *))) return E_POINTER;
     *out = nullptr;
-    if (!dev || !tt_mem_readable(dev, sizeof(void *)) || !mask || !tt_mem_readable(mask, sizeof(D3D10_STATE_BLOCK_MASK_)))
+    if (!dev || !user_readable(dev, sizeof(void *)) || !mask || !user_readable(mask, sizeof(D3D10_STATE_BLOCK_MASK_)))
         return E_INVALIDARG;
     StateBlock *sb = new (std::nothrow) StateBlock(dev, *mask);
     if (!sb) return E_OUTOFMEMORY;
@@ -686,7 +691,7 @@ struct EffectTypeImpl final : ID3D10EffectType_ {
     HRESULT WINAPI GetDesc(D3D10_EFFECT_TYPE_DESC_ *d) override
     {
         if (!valid) return E_FAIL;
-        if (!d || !tt_mem_writable(d, sizeof(*d))) return E_INVALIDARG;
+        if (!d || !user_writable(d, sizeof(*d))) return E_INVALIDARG;
         d->TypeName = type_name.c_str();
         d->Class = cls;
         d->Type = ty;
@@ -919,7 +924,7 @@ struct EffectVarImpl final : ID3D10EffectVariable_ {
     HRESULT WINAPI GetDesc(D3D10_EFFECT_VARIABLE_DESC_ *d) override
     {
         if (!valid) return E_FAIL;
-        if (!d || !tt_mem_writable(d, sizeof(*d))) return E_INVALIDARG;
+        if (!d || !user_writable(d, sizeof(*d))) return E_INVALIDARG;
         d->Name = name.c_str();
         d->Semantic = semantic.empty() ? nullptr : semantic.c_str();
         d->Flags = flags;
@@ -974,7 +979,7 @@ struct EffectVarImpl final : ID3D10EffectVariable_ {
     HRESULT WINAPI SetRawValue(void *src, UINT offset, UINT count) override
     {
         if (!valid) return E_FAIL;
-        if (!src || (count && !tt_mem_readable(src, count))) return E_INVALIDARG;
+        if (!src || (count && !user_readable(src, count))) return E_INVALIDARG;
         size_t avail = 0;
         BYTE *dst = storage(&avail);
         if (!dst || offset > avail || count > avail - offset) return E_INVALIDARG;
@@ -984,7 +989,7 @@ struct EffectVarImpl final : ID3D10EffectVariable_ {
     HRESULT WINAPI GetRawValue(void *dst, UINT offset, UINT count) override
     {
         if (!valid) return E_FAIL;
-        if (!dst || (count && !tt_mem_writable(dst, count))) return E_INVALIDARG;
+        if (!dst || (count && !user_writable(dst, count))) return E_INVALIDARG;
         size_t avail = 0;
         BYTE *src = storage(&avail);
         if (!src || offset > avail || count > avail - offset) return E_INVALIDARG;
@@ -1038,7 +1043,7 @@ struct EffectPassImpl final : ID3D10EffectPass_ {
     HRESULT get_shader_desc(int stage, D3D10_PASS_SHADER_DESC_ *d)
     {
         if (!valid) return E_FAIL;
-        if (!d || !tt_mem_writable(d, sizeof(*d))) return E_INVALIDARG;
+        if (!d || !user_writable(d, sizeof(*d))) return E_INVALIDARG;
         d->pShaderVariable = shader_var[stage] ? &shader_var[stage]->shader_v : &invalid_var()->shader_v;
         d->ShaderIndex = shader_var[stage] ? shader_idx[stage] : 0;
         return S_OK;
@@ -1057,7 +1062,7 @@ struct EffectPassImpl final : ID3D10EffectPass_ {
     HRESULT WINAPI ComputeStateBlockMask(void *m) override
     {
         if (!valid) return E_FAIL;
-        if (!m || !tt_mem_writable(m, sizeof(D3D10_STATE_BLOCK_MASK_))) return E_INVALIDARG;
+        if (!m || !user_writable(m, sizeof(D3D10_STATE_BLOCK_MASK_))) return E_INVALIDARG;
         auto *mask = (D3D10_STATE_BLOCK_MASK_ *)m;
         if (has_shader[0]) mask->VS = 1;
         if (has_shader[1]) mask->GS = 1;
@@ -1078,7 +1083,7 @@ struct EffectTechniqueImpl final : ID3D10EffectTechnique_ {
     HRESULT WINAPI GetDesc(D3D10_TECHNIQUE_DESC_ *d) override
     {
         if (!valid) return E_FAIL;
-        if (!d || !tt_mem_writable(d, sizeof(*d))) return E_INVALIDARG;
+        if (!d || !user_writable(d, sizeof(*d))) return E_INVALIDARG;
         d->Name = name.c_str();
         d->Passes = (UINT)passes.size();
         d->Annotations = (UINT)annotations.size();
@@ -1098,7 +1103,7 @@ struct EffectTechniqueImpl final : ID3D10EffectTechnique_ {
         for (auto *p : passes) if (p->name == n) return p;
         return invalid_pass();
     }
-    HRESULT WINAPI ComputeStateBlockMask(void *m) override { if (!valid) return E_FAIL; if (m && tt_mem_writable(m, sizeof(D3D10_STATE_BLOCK_MASK_))) memset(m, 0, sizeof(D3D10_STATE_BLOCK_MASK_)); return S_OK; }
+    HRESULT WINAPI ComputeStateBlockMask(void *m) override { if (!valid) return E_FAIL; if (m && user_writable(m, sizeof(D3D10_STATE_BLOCK_MASK_))) memset(m, 0, sizeof(D3D10_STATE_BLOCK_MASK_)); return S_OK; }
 };
 
 static EffectTypeImpl *invalid_type() { static EffectTypeImpl s; return &s; }
@@ -1168,10 +1173,10 @@ struct EffectImpl final : tt::Com<EffectImpl, ID3D10Effect_> {
     }
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
+        if (!out || !user_writable(out, sizeof(*out))) return E_POINTER;
         *out = nullptr;
         const GUID *piid = tt_refiid_ptr(iid);
-        if (!piid || !tt_mem_readable(piid, sizeof(GUID))) return E_INVALIDARG;
+        if (!piid || !user_readable(piid, sizeof(GUID))) return E_INVALIDARG;
         if (is_pool) {
             /* Real Windows d3d10.dll returns E_NOINTERFACE for IID_IUnknown and IID_ID3D10Effect on ID3D10EffectPool
              * (verified by Wine d3d10:effect effect.c:6846-6869). */
@@ -1184,14 +1189,14 @@ struct EffectImpl final : tt::Com<EffectImpl, ID3D10Effect_> {
     BOOL WINAPI IsPool() override { return is_pool ? TRUE : FALSE; }
     HRESULT WINAPI GetDevice(void **out) override
     {
-        if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+        if (!out || !user_writable(out, sizeof(*out))) return E_INVALIDARG;
         *out = dev;
         if (dev) dev->AddRef();
         return S_OK;
     }
     HRESULT WINAPI GetDesc(D3D10_EFFECT_DESC_ *d) override
     {
-        if (!d || !tt_mem_writable(d, sizeof(*d))) return E_INVALIDARG;
+        if (!d || !user_writable(d, sizeof(*d))) return E_INVALIDARG;
         d->IsChildEffect = is_child ? TRUE : FALSE;
         d->ConstantBuffers = (UINT)cbuffers.size();
         d->SharedConstantBuffers = shared_cbs;
@@ -1248,7 +1253,7 @@ HRESULT WINAPI CbView::SetConstantBuffer(void *buf)
 HRESULT WINAPI CbView::GetConstantBuffer(void **buf)
 {
     if (!ok || !v->valid) return E_FAIL;
-    if (!buf || !tt_mem_writable(buf, sizeof(*buf))) return E_INVALIDARG;
+    if (!buf || !user_writable(buf, sizeof(*buf))) return E_INVALIDARG;
     *buf = nullptr;
     if (v->is_tbuffer) return D3DERR_INVALIDCALL_;
     if (!v->d3d_buf && v->owner && v->owner->dev && v->type) {
@@ -1281,7 +1286,7 @@ HRESULT WINAPI CbView::SetTextureBuffer(void *srv)
 HRESULT WINAPI CbView::GetTextureBuffer(void **srv)
 {
     if (!ok || !v->valid) return E_FAIL;
-    if (!srv || !tt_mem_writable(srv, sizeof(*srv))) return E_INVALIDARG;
+    if (!srv || !user_writable(srv, sizeof(*srv))) return E_INVALIDARG;
     *srv = nullptr;
     if (!v->is_tbuffer) return D3DERR_INVALIDCALL_;
     if (!v->d3d_tbuf) return E_FAIL;
@@ -1333,7 +1338,7 @@ static HRESULT fx_vec_xfer(EffectVarImpl *v, bool ok, void *d, UINT caller_ty, U
     if (n == 0) return S_OK;
     if (!d || comps == 0 || comps > 4 || n > 0x04000000u || off > 0x04000000u) return E_INVALIDARG;
     size_t caller_bytes = (size_t)n * comps * 4u;
-    if (write ? !tt_mem_readable(d, caller_bytes) : !tt_mem_writable(d, caller_bytes)) return E_INVALIDARG;
+    if (write ? !user_readable(d, caller_bytes) : !user_writable(d, caller_bytes)) return E_INVALIDARG;
     size_t avail = 0;
     BYTE *base = v->storage(&avail);
     if (!base) return E_INVALIDARG;
@@ -1362,7 +1367,7 @@ static HRESULT fx_matrix_xfer(EffectVarImpl *v, bool ok, float *d, UINT off, UIN
     if (rows == 0 || rows > 4 || cols == 0 || cols > 4) return E_FAIL;
     size_t max_fi = (size_t)(n - 1) * 16u + (transpose ? ((size_t)(cols - 1) * 4u + (rows - 1)) : ((size_t)(rows - 1) * 4u + (cols - 1)));
     size_t caller_bytes = (max_fi + 1u) * 4u;
-    if (write ? !tt_mem_readable(d, caller_bytes) : !tt_mem_writable(d, caller_bytes)) return E_INVALIDARG;
+    if (write ? !user_readable(d, caller_bytes) : !user_writable(d, caller_bytes)) return E_INVALIDARG;
     size_t avail = 0;
     BYTE *base = v->storage(&avail);
     if (!base) return E_INVALIDARG;
@@ -1423,14 +1428,14 @@ HRESULT WINAPI MatrixView::GetMatrixTransposeArray(float *d, UINT off, UINT n) {
 HRESULT WINAPI StringView::GetString(const char **str)
 {
     if (!ok || !v->valid) return E_FAIL;
-    if (!str || !tt_mem_writable(str, sizeof(*str))) return E_INVALIDARG;
+    if (!str || !user_writable(str, sizeof(*str))) return E_INVALIDARG;
     *str = v->strings.empty() ? "" : v->strings[0].c_str();
     return S_OK;
 }
 HRESULT WINAPI StringView::GetStringArray(const char **strs, UINT off, UINT n)
 {
     if (!ok || !v->valid) return E_FAIL;
-    if (!strs || (n && (n > SIZE_MAX / sizeof(*strs) || !tt_mem_writable(strs, (size_t)n * sizeof(*strs))))) return E_INVALIDARG;
+    if (!strs || (n && (n > SIZE_MAX / sizeof(*strs) || !user_writable(strs, (size_t)n * sizeof(*strs))))) return E_INVALIDARG;
     if (off > v->strings.size() || n > v->strings.size() - off) return E_INVALIDARG;
     for (UINT i = 0; i < n; i++) strs[i] = v->strings[off + i].c_str();
     return S_OK;
@@ -1442,7 +1447,7 @@ static HRESULT set_res_arr(EffectVarImpl *v, void **in, UINT off, UINT n)
         off += v->res_index;
         v = v->res_owner;
     }
-    if (n && (!in || n > SIZE_MAX / sizeof(*in) || !tt_mem_readable(in, (size_t)n * sizeof(*in)))) return E_INVALIDARG;
+    if (n && (!in || n > SIZE_MAX / sizeof(*in) || !user_readable(in, (size_t)n * sizeof(*in)))) return E_INVALIDARG;
     if (v->resources.empty()) v->resources.resize(std::min<UINT>(std::max<UINT>(1u, v->type ? v->type->elements : 1u), 4096u), nullptr);
     if (off > v->resources.size() || n > v->resources.size() - off) return E_INVALIDARG;
     for (UINT i = 0; i < n; i++) {
@@ -1459,7 +1464,7 @@ static HRESULT get_res_arr(EffectVarImpl *v, void **out, UINT off, UINT n)
         off += v->res_index;
         v = v->res_owner;
     }
-    if (n && (!out || n > SIZE_MAX / sizeof(*out) || !tt_mem_writable(out, (size_t)n * sizeof(*out)))) return E_INVALIDARG;
+    if (n && (!out || n > SIZE_MAX / sizeof(*out) || !user_writable(out, (size_t)n * sizeof(*out)))) return E_INVALIDARG;
     if (v->resources.empty()) v->resources.resize(std::min<UINT>(std::max<UINT>(1u, v->type ? v->type->elements : 1u), 4096u), nullptr);
     if (off > v->resources.size() || n > v->resources.size() - off) return E_INVALIDARG;
     for (UINT i = 0; i < n; i++) {
@@ -1504,7 +1509,7 @@ static bool find_dxbc_chunk(const BYTE *data, SIZE_T len, const char tag[4], con
 static HRESULT read_sig_elem(const std::vector<BYTE> &blob, const char tag[4], UINT elem, void *out)
 {
     struct SigDesc10 { const char *SemanticName; UINT SemanticIndex, Register, SystemValueType, ComponentType; BYTE Mask, ReadWriteMask; };
-    if (!out || !tt_mem_writable(out, sizeof(SigDesc10))) return E_INVALIDARG;
+    if (!out || !user_writable(out, sizeof(SigDesc10))) return E_INVALIDARG;
     const BYTE *c = nullptr;
     UINT csz = 0;
     if (!find_dxbc_chunk(blob.data(), blob.size(), tag, &c, &csz) || csz < 8) return E_INVALIDARG;
@@ -1550,7 +1555,7 @@ HRESULT WINAPI ShaderView::GetOutputSignatureElementDesc(UINT idx, UINT elem, vo
 HRESULT WINAPI ShaderView::GetShaderDesc(UINT idx, D3D10_EFFECT_SHADER_DESC_ *d)
 {
     if (!ok || !v->valid || !v->owner) return E_FAIL;
-    if (!d || !tt_mem_writable(d, sizeof(*d))) return E_INVALIDARG;
+    if (!d || !user_writable(d, sizeof(*d))) return E_INVALIDARG;
     memset(d, 0, sizeof(*d));
     size_t pos = (size_t)v->shader_base + idx;
     if (pos >= v->owner->shaders.size()) return E_INVALIDARG;
@@ -1575,7 +1580,7 @@ HRESULT WINAPI ShaderView::GetShaderDesc(UINT idx, D3D10_EFFECT_SHADER_DESC_ *d)
 static HRESULT get_or_create_shader(EffectVarImpl *v, UINT idx, UINT expect_ty, unsigned create_slot, void **out)
 {
     if (!v || !v->valid || !v->owner) return E_FAIL;
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+    if (!out || !user_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
     size_t pos = (size_t)v->shader_base + idx;
     if (pos >= v->owner->shaders.size()) return E_INVALIDARG;
@@ -1601,7 +1606,7 @@ HRESULT WINAPI ShaderView::GetPixelShader(UINT idx, void **s) { return ok ? get_
 HRESULT WINAPI BlendView::GetBackingStore(UINT idx, void *out)
 {
     if (!ok || !v->valid || !v->owner) return E_FAIL;
-    if (!out || !tt_mem_writable(out, sizeof(D3D10_BLEND_DESC_))) return E_INVALIDARG;
+    if (!out || !user_writable(out, sizeof(D3D10_BLEND_DESC_))) return E_INVALIDARG;
     size_t pos = (size_t)v->state_base + idx;
     if (pos >= v->owner->blend_descs.size()) return E_INVALIDARG;
     const D3D10_BLEND_DESC1_ &src = v->owner->blend_descs[pos];
@@ -1623,7 +1628,7 @@ HRESULT WINAPI BlendView::GetBackingStore(UINT idx, void *out)
 HRESULT WINAPI BlendView::GetBlendState(UINT idx, void **out)
 {
     if (!ok || !v->valid || !v->owner) return E_FAIL;
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+    if (!out || !user_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
     size_t pos = (size_t)v->state_base + idx;
     if (pos >= v->owner->blend_descs.size()) return E_INVALIDARG;
@@ -1652,7 +1657,7 @@ template <class Desc>
 static HRESULT get_simple_state(EffectVarImpl *v, UINT idx, const std::vector<Desc> &descs, std::vector<void *> &cache, unsigned slot, void **out)
 {
     if (!v || !v->valid || !v->owner) return E_FAIL;
-    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
+    if (!out || !user_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
     size_t pos = (size_t)v->state_base + idx;
     if (pos >= descs.size()) return E_INVALIDARG;
@@ -1671,7 +1676,7 @@ static HRESULT get_simple_state(EffectVarImpl *v, UINT idx, const std::vector<De
 HRESULT WINAPI DsView::GetBackingStore(UINT idx, void *out)
 {
     if (!ok || !v->valid || !v->owner) return E_FAIL;
-    if (!out || !tt_mem_writable(out, sizeof(D3D10_DEPTH_STENCIL_DESC_))) return E_INVALIDARG;
+    if (!out || !user_writable(out, sizeof(D3D10_DEPTH_STENCIL_DESC_))) return E_INVALIDARG;
     size_t pos = (size_t)v->state_base + idx;
     if (pos >= v->owner->ds_descs.size()) return E_INVALIDARG;
     memcpy(out, &v->owner->ds_descs[pos], sizeof(D3D10_DEPTH_STENCIL_DESC_));
@@ -1684,7 +1689,7 @@ HRESULT WINAPI DsView::GetDepthStencilState(UINT idx, void **out)
 HRESULT WINAPI RsView::GetBackingStore(UINT idx, void *out)
 {
     if (!ok || !v->valid || !v->owner) return E_FAIL;
-    if (!out || !tt_mem_writable(out, sizeof(D3D10_RASTERIZER_DESC_))) return E_INVALIDARG;
+    if (!out || !user_writable(out, sizeof(D3D10_RASTERIZER_DESC_))) return E_INVALIDARG;
     size_t pos = (size_t)v->state_base + idx;
     if (pos >= v->owner->rs_descs.size()) return E_INVALIDARG;
     memcpy(out, &v->owner->rs_descs[pos], sizeof(D3D10_RASTERIZER_DESC_));
@@ -1697,7 +1702,7 @@ HRESULT WINAPI RsView::GetRasterizerState(UINT idx, void **out)
 HRESULT WINAPI SamplerView::GetBackingStore(UINT idx, void *out)
 {
     if (!ok || !v->valid || !v->owner) return E_FAIL;
-    if (!out || !tt_mem_writable(out, sizeof(D3D10_SAMPLER_DESC_))) return E_INVALIDARG;
+    if (!out || !user_writable(out, sizeof(D3D10_SAMPLER_DESC_))) return E_INVALIDARG;
     size_t pos = (size_t)v->state_base + idx;
     if (pos >= v->owner->sampler_descs.size()) return E_INVALIDARG;
     memcpy(out, &v->owner->sampler_descs[pos], sizeof(D3D10_SAMPLER_DESC_));
@@ -1710,7 +1715,7 @@ HRESULT WINAPI SamplerView::GetSampler(UINT idx, void **out)
 HRESULT WINAPI EffectPassImpl::GetDesc(D3D10_PASS_DESC_ *d)
 {
     if (!valid) return E_FAIL;
-    if (!d || !tt_mem_writable(d, sizeof(*d))) return E_INVALIDARG;
+    if (!d || !user_writable(d, sizeof(*d))) return E_INVALIDARG;
     memset(d, 0, sizeof(*d));
     d->Name = name.c_str();
     d->Annotations = (UINT)annotations.size();
@@ -2437,15 +2442,15 @@ static HRESULT parse_fx10(const BYTE *data, SIZE_T len, void *dev, bool is_pool,
 static WINAPI HRESULT tt_D3D10CreateEffectFromMemory(void *data, SIZE_T len, UINT fx_flags, void *dev, void *pool, void **out)
 {
     if (out) {
-        if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        if (!user_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
     }
     if (!data || !len || !dev || !out) return D3DERR_INVALIDCALL_;
     bool want_child = (fx_flags & 1u /* D3D10_EFFECT_COMPILE_CHILD_EFFECT */) != 0;
     if (want_child != (pool != nullptr)) return E_INVALIDARG;
-    if (!tt_mem_readable(dev, sizeof(void *))) return E_NOTIMPL;
-    if (pool && !tt_mem_readable(pool, sizeof(void *))) return E_INVALIDARG;
-    if (!tt_mem_readable(data, len)) return E_FAIL;
+    if (!user_readable(dev, sizeof(void *))) return E_NOTIMPL;
+    if (pool && !user_readable(pool, sizeof(void *))) return E_INVALIDARG;
+    if (!user_readable(data, len)) return E_FAIL;
     d3d10_fx::EffectImpl *pfx = nullptr;
     if (pool) {
         auto *ep = static_cast<d3d10_fx::ID3D10EffectPool_ *>(pool);
@@ -2461,12 +2466,12 @@ static WINAPI HRESULT tt_D3D10CreateEffectPoolFromMemory(void *data, SIZE_T len,
 {
     (void)fx_flags;
     if (out) {
-        if (!tt_mem_writable(out, sizeof(void *))) return E_POINTER;
+        if (!user_writable(out, sizeof(void *))) return E_POINTER;
         *out = nullptr;
     }
     if (!data || !len || !dev || !out) return D3DERR_INVALIDCALL_;
-    if (!tt_mem_readable(dev, sizeof(void *))) return E_NOTIMPL;
-    if (!tt_mem_readable(data, len)) return E_FAIL;
+    if (!user_readable(dev, sizeof(void *))) return E_NOTIMPL;
+    if (!user_readable(data, len)) return E_FAIL;
     d3d10_fx::EffectImpl *fx = nullptr;
     HRESULT hr = d3d10_fx::parse_fx10((const BYTE *)data, len, dev, true, nullptr, &fx);
     if (hr < 0) return hr;
@@ -2489,11 +2494,11 @@ static WINAPI HRESULT tt_D3D10CompileEffectFromMemory(void *src, SIZE_T n, const
                                                       UINT fx_flags, void **effect, void **errors)
 {
     if (effect) {
-        if (!tt_mem_writable(effect, sizeof(void *))) return E_INVALIDARG;
+        if (!user_writable(effect, sizeof(void *))) return E_INVALIDARG;
         *effect = nullptr;
     }
     if (errors) {
-        if (!tt_mem_writable(errors, sizeof(void *))) return E_INVALIDARG;
+        if (!user_writable(errors, sizeof(void *))) return E_INVALIDARG;
         *errors = nullptr;
     }
     auto fn = d3dc<HRESULT (WINAPI *)(const void *, SIZE_T, const char *, const void *, void *, const char *, const char *, UINT, UINT, void **, void **)>("D3DCompile");
@@ -2583,7 +2588,7 @@ struct Refl10 final : tt::Com<Refl10, tt::IUnknown> {
     {
         struct bind_desc10 { const char *Name; UINT Type, BindPoint, BindCount, uFlags, ReturnType, Dimension, NumSamples; };
         HRESULT hr = in->GetResourceBindingDesc(i, d);
-        if (hr >= 0 && d && tt_mem_writable(d, sizeof(bind_desc10))) ((bind_desc10 *)d)->uFlags = 0;
+        if (hr >= 0 && d && user_writable(d, sizeof(bind_desc10))) ((bind_desc10 *)d)->uFlags = 0;
         return hr;
     }
     virtual HRESULT WINAPI GetInputParameterDesc(UINT i, void *d)
@@ -2616,7 +2621,7 @@ static WINAPI HRESULT tt_D3D10ReflectShader(const void *code, SIZE_T n, void **o
 {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
-    if (!code || !tt_mem_readable(code, n) || !d3d10_fx::find_dxbc_chunk((const BYTE *)code, n, "RDEF", nullptr, nullptr))
+    if (!code || !user_readable(code, n) || !d3d10_fx::find_dxbc_chunk((const BYTE *)code, n, "RDEF", nullptr, nullptr))
         return E_INVALIDARG;
     Refl11 *r = nullptr;
     HRESULT hr = d3dc<HRESULT (WINAPI *)(const void *, SIZE_T, const GUID &, void **)>("D3DReflect")(code, n, IID_ID3D11ShaderReflection_, (void **)&r);

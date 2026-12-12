@@ -109,6 +109,64 @@ static DWORD WINAPI mock_ldap_server(void *arg)
     return 0;
 }
 
+/* the server answers a search with the first bytes of a reply and nothing more, waits until the client drops that
+ * connection, then answers a compare on a new one */
+static DWORD WINAPI mock_ldap_partial(void *arg)
+{
+    struct mock_srv *ms = (struct mock_srv *)arg;
+    unsigned char buf[1024];
+    SOCKET c = accept(ms->listen_sock, NULL, NULL);
+    if (c == INVALID_SOCKET) return 1;
+    if (recv_ber_msg(c, buf, sizeof(buf)) > 0) {
+        static const unsigned char part[] = { 0x30, 0x3b, 0x02, 0x01, 0x01, 0x64 };   /* a SearchResultEntry's start */
+        send(c, (const char *)part, sizeof(part), 0);
+    }
+    while (recv(c, (char *)buf, sizeof buf, 0) > 0) {}   /* (a request on this connection now is never answered) */
+    closesocket(c);
+    c = accept(ms->listen_sock, NULL, NULL);
+    if (c == INVALID_SOCKET) return 1;
+    int n = recv_ber_msg(c, buf, sizeof(buf));
+    if (n > 5 && buf[2] == 0x02 && buf[3] == 0x01 && buf[5] == 0x6E) {   /* CompareRequest: compareTrue */
+        unsigned char resp[] = { 0x30, 0x0c, 0x02, 0x01, buf[4], 0x6f, 0x07, 0x0a, 0x01, 0x06, 0x04, 0x00, 0x04, 0x00 };
+        send(c, (const char *)resp, sizeof(resp), 0);
+    }
+    recv_ber_msg(c, buf, sizeof(buf));
+    closesocket(c);
+    return 0;
+}
+
+/* a reply that times out half read leaves the connection out of step: it is dropped and the next call reconnects
+ * (bug: the rest of the old reply, or the next one's bytes, were read as headers for good) */
+static void test_partial_reply_reconnects(void)
+{
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    struct mock_srv ms;
+    struct sockaddr_in sa = { 0 };
+    int salen = sizeof(sa);
+    ms.listen_sock = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(ms.listen_sock, (struct sockaddr *)&sa, sizeof(sa)) == 0);
+    getsockname(ms.listen_sock, (struct sockaddr *)&sa, &salen);
+    ms.port = ntohs(sa.sin_port);
+    CHECK(listen(ms.listen_sock, 2) == 0);
+    HANDLE th = CreateThread(NULL, 0, mock_ldap_partial, &ms, 0, NULL);
+    LDAP *ld = ldap_initA("127.0.0.1", ms.port);
+    CHECK(ld != NULL);
+    if (ld) {
+        struct l_timeval tv = { 1, 0 };
+        LDAPMessage *res = NULL;
+        CHECK(ldap_search_stA(ld, "dc=test", LDAP_SCOPE_SUBTREE, "(cn=alice)", NULL, 0, &tv, &res) == LDAP_TIMEOUT);
+        if (res) ldap_msgfree(res);
+        CHECK(ldap_compare_sA(ld, "cn=alice,dc=test", "cn", "alice") == LDAP_COMPARE_TRUE);
+        CHECK(ldap_unbind_s(ld) == LDAP_SUCCESS);
+    }
+    if (th) { CHECK(WaitForSingleObject(th, 10000) == WAIT_OBJECT_0); CloseHandle(th); }
+    closesocket(ms.listen_sock);
+    WSACleanup();
+}
+
 static void test_ordinals(void)
 {
     HMODULE h = LoadLibraryA("wldap32.dll");
@@ -497,6 +555,7 @@ int main(void)
     test_utf8_and_dn_helpers();
     test_controls_and_options();
     test_network_and_wire();
+    test_partial_reply_reconnects();
     if (!fails) printf("WLDAP32 OK\n");
     return fails != 0;
 }

@@ -776,8 +776,8 @@ static HDC window_dc(HWND hwnd, bool whole, DWORD flags = DCX_USESTYLE_)
     dc->hwnd = hwnd; dc->whole_window = whole;
     place_window_dc(dc, flags);
     HDC h = (HDC)gdi_add(dc);
-    if (is_own) own_dcs.push_back({ hwnd, h });
-    else if (is_cls) class_dcs.push_back({ w->cls->serial, h });
+    if (h && is_own) own_dcs.push_back({ hwnd, h });
+    else if (h && is_cls) class_dcs.push_back({ w->cls->serial, h });
     return h;
 }
 static WINAPI HDC tt_GetDC(HWND h) { return window_dc(h, false); }

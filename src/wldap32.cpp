@@ -1017,6 +1017,11 @@ static void set_sock_timeout(int fd, int optname, int ms)
     setsockopt(fd, SOL_SOCKET, optname, &tv, sizeof(tv));
 }
 
+/* shortcut: an "asynchronous" operation (ldap_search, ldap_modify_ext, ...) runs synchronously under the session
+ * lock and its reply is parked for ldap_result, so it blocks its caller; without a caller's timeout it waits at most
+ * this long (it was up to the search time limit, 300 s). Upgrade to a reader per session (requests on the wire,
+ * replies matched by msgid) when a program needs several operations in flight. */
+constexpr int ASYNC_WAIT_MS = 3000;
 static int timeout_to_ms(const LDAP_TIMEVAL_ *tv, int def_ms)
 {
     if (!tv) return def_ms;
@@ -1194,7 +1199,10 @@ static ULONG session_send_all_locked(LdapSession *s, const uint8_t *buf, size_t 
         else n = send(s->sock, buf + off, len - off, MSG_NOSIGNAL);
         if (n <= 0) {
             if (!s->ssl && errno == EINTR) continue;
-            if (!s->ssl && (errno == EAGAIN || errno == EWOULDBLOCK)) return LDAP_TIMEOUT;
+            if (!s->ssl && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (off) session_close_transport_locked(s);   /* half a request sent: the stream is out of step */
+                return LDAP_TIMEOUT;
+            }
             session_close_transport_locked(s);
             return LDAP_SERVER_DOWN;
         }
@@ -1257,10 +1265,16 @@ static ULONG session_recv_ber_deadline_locked(LdapSession *s, int64_t deadline, 
         return LDAP_SUCCESS;
     }
 
+    /* the first byte alone: a timeout before it leaves the stream in step. Once it is read the message is partly
+     * consumed, so any failure drops the connection and the next call reconnects (bug: the rest of a timed-out reply
+     * was read as the next reply's header, garbage for good) */
     uint8_t hdr[2];
-    ULONG rc = session_recv_exact_deadline_locked(s, hdr, 2, deadline);
+    ULONG rc = session_recv_exact_deadline_locked(s, hdr, 1, deadline);
     if (rc != LDAP_SUCCESS) return rc;
-    if (hdr[0] != 0x30) return LDAP_DECODING_ERROR;
+    auto broken = [&](ULONG e) { session_close_transport_locked(s); return e; };
+    if (hdr[0] != 0x30) return broken(LDAP_DECODING_ERROR);
+    rc = session_recv_exact_deadline_locked(s, hdr + 1, 1, deadline);
+    if (rc != LDAP_SUCCESS) return broken(rc);
     out.push_back(hdr[0]);
     out.push_back(hdr[1]);
     size_t body_len = 0;
@@ -1268,23 +1282,23 @@ static ULONG session_recv_ber_deadline_locked(LdapSession *s, int64_t deadline, 
         body_len = hdr[1];
     } else {
         unsigned nbytes = hdr[1] & 0x7Fu;
-        if (nbytes == 0 || nbytes > 4) return LDAP_DECODING_ERROR;
+        if (nbytes == 0 || nbytes > 4) return broken(LDAP_DECODING_ERROR);
         uint8_t lbuf[4];
         rc = session_recv_exact_deadline_locked(s, lbuf, nbytes, deadline);
-        if (rc != LDAP_SUCCESS) return rc;
+        if (rc != LDAP_SUCCESS) return broken(rc);
         for (unsigned i = 0; i < nbytes; i++) {
             out.push_back(lbuf[i]);
             body_len = (body_len << 8) | lbuf[i];
         }
     }
-    if (body_len > BER_MAX_BYTES) return LDAP_RESULTS_TOO_LARGE;
+    if (body_len > BER_MAX_BYTES) return broken(LDAP_RESULTS_TOO_LARGE);
     size_t old_sz = out.size();
     size_t total_sz = 0;
-    if (!tt::checked_add(old_sz, body_len, &total_sz)) return LDAP_DECODING_ERROR;
+    if (!tt::checked_add(old_sz, body_len, &total_sz)) return broken(LDAP_DECODING_ERROR);
     out.resize(total_sz);
     if (body_len > 0) {
         rc = session_recv_exact_deadline_locked(s, out.data() + old_sz, body_len, deadline);
-        if (rc != LDAP_SUCCESS) return rc;
+        if (rc != LDAP_SUCCESS) return broken(rc);
     }
     return LDAP_SUCCESS;
 }
@@ -1947,7 +1961,7 @@ static ULONG do_bind(LDAP_ *ld, const std::string &dn, const std::string &cred, 
         return sync ? LDAP_ENCODING_ERROR : (out_msgid ? LDAP_ENCODING_ERROR : ~0u);
     }
     LDAPMessage_ *resp = nullptr;
-    ULONG rc = session_transact_locked(s.get(), msgid, wire, false, 5000, &resp);
+    ULONG rc = session_transact_locked(s.get(), msgid, wire, false, sync ? 5000 : ASYNC_WAIT_MS, &resp);
     if (sync) {
         if (out_srv_cred) {
             *out_srv_cred = nullptr;
@@ -2007,6 +2021,7 @@ static ULONG do_search(LDAP_ *ld, const std::string &base, ULONG scope, const st
         return sync ? LDAP_ENCODING_ERROR : (out_msgid ? LDAP_ENCODING_ERROR : ~0u);
     }
     int ms = timeout_to_ms(tv, s->pub.ld_timelimit ? (int)(s->pub.ld_timelimit * 1000) : 10000);
+    if (!sync && !tv) ms = std::min(ms, ASYNC_WAIT_MS);   /* (see ASYNC_WAIT_MS) */
     LDAPMessage_ *chain = nullptr;
     ULONG rc = session_transact_locked(s.get(), msgid, wire, true, ms, &chain);
     if (sync) {
@@ -2136,7 +2151,7 @@ static ULONG do_add(LDAP_ *ld, const std::string &dn, const std::vector<ModItem>
         return sync ? LDAP_ENCODING_ERROR : (out_msgid ? LDAP_ENCODING_ERROR : ~0u);
     }
     LDAPMessage_ *resp = nullptr;
-    ULONG rc = session_transact_locked(s.get(), msgid, wire, false, 5000, &resp);
+    ULONG rc = session_transact_locked(s.get(), msgid, wire, false, sync ? 5000 : ASYNC_WAIT_MS, &resp);
     if (sync) { free_ldap_msg_chain_untracked(resp); return rc; }
     if (rc == LDAP_SUCCESS || resp) {
         if (resp) s->pending[msgid] = resp;
@@ -2170,7 +2185,7 @@ static ULONG do_modify(LDAP_ *ld, const std::string &dn, const std::vector<ModIt
         return sync ? LDAP_ENCODING_ERROR : (out_msgid ? LDAP_ENCODING_ERROR : ~0u);
     }
     LDAPMessage_ *resp = nullptr;
-    ULONG rc = session_transact_locked(s.get(), msgid, wire, false, 5000, &resp);
+    ULONG rc = session_transact_locked(s.get(), msgid, wire, false, sync ? 5000 : ASYNC_WAIT_MS, &resp);
     if (sync) { free_ldap_msg_chain_untracked(resp); return rc; }
     if (rc == LDAP_SUCCESS || resp) {
         if (resp) s->pending[msgid] = resp;
@@ -2196,7 +2211,7 @@ static ULONG do_delete(LDAP_ *ld, const std::string &dn, const std::vector<Parse
         return sync ? LDAP_ENCODING_ERROR : (out_msgid ? LDAP_ENCODING_ERROR : ~0u);
     }
     LDAPMessage_ *resp = nullptr;
-    ULONG rc = session_transact_locked(s.get(), msgid, wire, false, 5000, &resp);
+    ULONG rc = session_transact_locked(s.get(), msgid, wire, false, sync ? 5000 : ASYNC_WAIT_MS, &resp);
     if (sync) { free_ldap_msg_chain_untracked(resp); return rc; }
     if (rc == LDAP_SUCCESS || resp) {
         if (resp) s->pending[msgid] = resp;
@@ -2227,7 +2242,7 @@ static ULONG do_rename(LDAP_ *ld, const std::string &dn, const std::string &newr
         return sync ? LDAP_ENCODING_ERROR : (out_msgid ? LDAP_ENCODING_ERROR : ~0u);
     }
     LDAPMessage_ *resp = nullptr;
-    ULONG rc = session_transact_locked(s.get(), msgid, wire, false, 5000, &resp);
+    ULONG rc = session_transact_locked(s.get(), msgid, wire, false, sync ? 5000 : ASYNC_WAIT_MS, &resp);
     if (sync) { free_ldap_msg_chain_untracked(resp); return rc; }
     if (rc == LDAP_SUCCESS || resp) {
         if (resp) s->pending[msgid] = resp;
@@ -2259,7 +2274,7 @@ static ULONG do_compare(LDAP_ *ld, const std::string &dn, const std::string &att
         return sync ? LDAP_ENCODING_ERROR : (out_msgid ? LDAP_ENCODING_ERROR : ~0u);
     }
     LDAPMessage_ *resp = nullptr;
-    ULONG rc = session_transact_locked(s.get(), msgid, wire, false, 5000, &resp);
+    ULONG rc = session_transact_locked(s.get(), msgid, wire, false, sync ? 5000 : ASYNC_WAIT_MS, &resp);
     if (sync) { free_ldap_msg_chain_untracked(resp); return rc; }
     if (rc == LDAP_SUCCESS || resp) {
         if (resp) s->pending[msgid] = resp;
@@ -2297,7 +2312,7 @@ static ULONG do_extended_op(LDAP_ *ld, const std::string &oid, const BERVAL_ *da
     }
     if (!wrap_ldap_message(msgid, 0x77, body, ctrls, wire)) { set_ldap_err(&s->pub, LDAP_ENCODING_ERROR); return LDAP_ENCODING_ERROR; }
     LDAPMessage_ *resp = nullptr;
-    ULONG rc = session_transact_locked(s.get(), msgid, wire, false, 5000, &resp);
+    ULONG rc = session_transact_locked(s.get(), msgid, wire, false, sync ? 5000 : ASYNC_WAIT_MS, &resp);
     if (sync) {
         if (resp && resp->lm_ber) {
             auto *md = (MsgData *)resp->lm_ber;

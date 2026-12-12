@@ -591,6 +591,9 @@ gdi_face *face_for(gdi_font *font, gdi_dc *dc)
     gdi_face *f = resolve(font->lf, sy, sx);
     if (!f) return nullptr;
     f->refs++;
+    /* a few scales per font: zooming (SetWorldTransform, MM_ANISOTROPIC) makes a new one per step, and each held a
+     * face and its glyphs for the font's life (the request cache above still keeps the recent ones) */
+    if (cache.size() >= 8) { release_face(cache.front().face); cache.erase(cache.begin()); }
     cache.push_back({ sy, sx, f });
     return f;
 }
@@ -1592,13 +1595,27 @@ static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR
     if ((align & 6) == 6) px -= width / 2; else if (align & 2) px -= width;
     int baseline = (align & 24) == 24 ? py : (align & 8) ? py - m.descent : py + m.ascent;
     if (align & 1) { double lx, ly; gdi_dp_to_lp(dc, (align & 6) == 2 ? px : px + width, py, &lx, &ly); dc->s.cur_x = lx; }
-    gdi_view v;
-    if (!gdi_begin(dc, &v)) return TRUE;
-    pixman_region32_t clip; gdi_clip_region(dc, &clip);
     int sx0 = dc->origin.x, sy0 = dc->origin.y;
-    RECT touched = { 1 << 30, 1 << 30, -(1 << 30), -(1 << 30) };
     RECT drc = {};
     if (rc) drc = gdi_rect_to_dev(dc, rc);
+    /* the pixels the text can reach (an 8/16/24 bpp bitmap converts only those, not all of it on every call): the
+     * pen's path a em wider each side (overhangs, underline), and the opaque rectangle */
+    int64_t xlo = 0, xhi = 0, ylo = 0, yhi = 0, cx = 0, cy = 0;
+    for (size_t k = 0; k < adv.size(); k++) {
+        cx += adv[k]; if (!advy.empty()) cy += advy[k];
+        xlo = std::min(xlo, cx); xhi = std::max(xhi, cx); ylo = std::min(ylo, cy); yhi = std::max(yhi, cy);
+    }
+    auto c30 = [](int64_t q) { return (LONG)std::clamp<int64_t>(q, -(1 << 30), 1 << 30); };
+    RECT need = { c30(px + xlo - m.em + sx0), c30(baseline - m.ascent + ylo - m.em + sy0),
+                  c30(px + xhi + m.em + sx0), c30(baseline + m.descent + yhi + m.em + sy0) };
+    if (rc && (opts & 2 /* ETO_OPAQUE */)) {
+        need.left = std::min<LONG>(need.left, drc.left + sx0); need.top = std::min<LONG>(need.top, drc.top + sy0);
+        need.right = std::max<LONG>(need.right, drc.right + sx0); need.bottom = std::max<LONG>(need.bottom, drc.bottom + sy0);
+    }
+    gdi_view v;
+    if (!gdi_begin(dc, &v, &need)) return TRUE;
+    pixman_region32_t clip; gdi_clip_region(dc, &clip);
+    RECT touched = { 1 << 30, 1 << 30, -(1 << 30), -(1 << 30) };
     if (rc && (opts & 4 /* ETO_CLIPPED */)) {
         pixman_region32_t r; pixman_region32_init_rect(&r, drc.left + sx0, drc.top + sy0, (unsigned)std::max<LONG>(0, drc.right - drc.left), (unsigned)std::max<LONG>(0, drc.bottom - drc.top));
         pixman_region32_intersect(&clip, &clip, &r); pixman_region32_fini(&r);
@@ -2203,6 +2220,19 @@ std::u16string expand_tabs(const std::u16string &s, int tabchars)
     for (char16_t c : s) { if (c == u'\t') { size_t n = tabchars - o.size() % tabchars; o.append(n, u' '); } else o += c; }
     return o;
 }
+/* the first n characters of s as drawn (prefixes stripped, tabs expanded); src[i]: the index in s of shown char i */
+std::u16string visible(const std::u16string &s, size_t n, bool prefixes, int tabchars, std::vector<size_t> &src)
+{
+    std::u16string o; src.clear();
+    for (size_t i = 0; i < n; i++) {
+        char16_t c = s[i];
+        if (prefixes && c == u'&' && i + 1 < s.size()) { if (s[i + 1] != u'&') continue; i++; }
+        size_t k = c == u'\t' && tabchars ? tabchars - o.size() % tabchars : 1;
+        o.append(k, c == u'\t' && tabchars ? u' ' : c);
+        src.insert(src.end(), k, i);
+    }
+    return o;
+}
 struct DRAWTEXTPARAMS_ { UINT cbSize; int iTabLength, iLeftMargin, iRightMargin; UINT uiLengthDrawn; };
 }
 static WINAPI int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, DRAWTEXTPARAMS_ *params)
@@ -2243,24 +2273,30 @@ static WINAPI int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, D
         }
         if (fmt & DT_WORDBREAK) {   /* wrap at spaces (or inside a word too long for the line) */
             std::vector<std::u16string> wrapped;
+            /* one measurement per line: the characters that fit, then back to the last space among them (bug: every
+             * candidate head was measured again, cubic in the paragraph: a long text froze the UI) */
+            std::vector<size_t> src;
             for (std::u16string &l : lines) {
                 std::u16string rest = l;
                 while (!rest.empty()) {
-                    int u; std::u16string vis = (fmt & DT_NOPREFIX) ? rest : strip_prefix(rest, &u);
-                    if (fmt & DT_EXPANDTABS) vis = expand_tabs(vis, tabchars);
-                    if (text_width(h, vis) <= maxw) { wrapped.push_back(rest); break; }
-                    size_t cut = rest.size();
-                    for (size_t k = rest.size(); k > 0; k--) {
-                        if (rest[k - 1] != u' ') continue;
-                        std::u16string head = rest.substr(0, k - 1);
-                        std::u16string hv = (fmt & DT_NOPREFIX) ? head : strip_prefix(head, &u);
-                        if (text_width(h, hv) <= maxw) { cut = k; break; }
+                    std::u16string vis;
+                    int fit = 0;
+                    for (size_t win = 256;; win *= 2) {   /* a window of the rest, grown while all of it fits */
+                        size_t m = std::min(win, rest.size());
+                        if (m < rest.size() && rest[m - 1] == u'&') m++;   /* never split a prefix from its character */
+                        vis = visible(rest, m, !(fmt & DT_NOPREFIX), (fmt & DT_EXPANDTABS) ? tabchars : 0, src);
+                        SIZE sz;
+                        if (!extent(h, (const WCHAR *)vis.c_str(), (int)vis.size(), false, maxw < 0 ? 0 : maxw, &fit, nullptr, &sz)) fit = (int)vis.size();
+                        if ((size_t)fit < vis.size() || m == rest.size()) break;
                     }
-                    if (cut == rest.size()) {   /* no space fits: cut the word */
-                        cut = 1;
-                        while (cut < rest.size() && text_width(h, rest.substr(0, cut + 1)) <= maxw) cut++;
+                    if ((size_t)fit >= vis.size()) { wrapped.push_back(rest); break; }
+                    size_t lim = src[(size_t)fit];   /* rest[0, lim) fits; rest[lim] does not */
+                    size_t sp = lim + 1;
+                    while (sp > 0 && rest[sp - 1] != u' ') sp--;
+                    if (!sp) {   /* no space fits: cut the word */
+                        size_t cut = std::max<size_t>(lim, 1);
                         wrapped.push_back(rest.substr(0, cut)); rest = rest.substr(cut);
-                    } else { wrapped.push_back(rest.substr(0, cut - 1)); rest = rest.substr(cut); }
+                    } else { wrapped.push_back(rest.substr(0, sp - 1)); rest = rest.substr(sp); }
                 }
                 if (l.empty()) wrapped.push_back(l);
             }
@@ -2274,7 +2310,11 @@ static WINAPI int tt_DrawTextExW(HDC h, LPWSTR str, int n, RECT *rc, UINT fmt, D
         if (fmt & DT_EXPANDTABS) s = expand_tabs(s, tabchars);
         if ((fmt & (DT_END_ELLIPSIS | DT_WORD_ELLIPSIS | DT_PATH_ELLIPSIS)) && text_width(h, s) > maxw) {
             std::u16string e = u"...";
-            while (!s.empty() && text_width(h, s + e) > maxw) s.pop_back();
+            int ew = text_width(h, e), fit = 0;   /* one measurement: what fits beside the ellipsis */
+            SIZE sz;
+            if (maxw - ew >= 0 && extent(h, (const WCHAR *)s.c_str(), (int)s.size(), false, maxw - ew, &fit, nullptr, &sz))
+                s.resize((size_t)fit);
+            else s.clear();
             s += e;
             if ((fmt & DT_MODIFYSTRING) && n < 0 && lines.size() == 1) { size_t k = 0; for (; k < s.size() && k + 1 < text.size() + 4; k++) str[k] = s[k]; str[k] = 0; }
         }

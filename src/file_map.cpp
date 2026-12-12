@@ -221,7 +221,7 @@ static HANDLE named_section(const char *nm, char *pn, int file_fd, uint64_t size
         if (ex->type != TT_OBJ_MAPPING) { tt_object_release(ex); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
         HANDLE h = alloc_handle_sa_access(ex, sa, access);   /* (takes the reference) */
         if (h) tt_set_last_error(ERROR_ALREADY_EXISTS);
-        else tt_object_release(ex);
+        else { tt_object_release(ex); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
         return h;
     }
     tt_named_sec s; DWORD err = 0;
@@ -230,7 +230,7 @@ static HANDLE named_section(const char *nm, char *pn, int file_fd, uint64_t size
     if (!s.existed) tt_object_created(o, sa);
     HANDLE h = alloc_handle_sa_access(o, sa, access);
     if (h) tt_set_last_error(s.existed ? ERROR_ALREADY_EXISTS : 0);
-    else tt_object_release(o);
+    else { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
     return h;
 }
 static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name, DWORD access)
@@ -266,7 +266,9 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
         o->u.mapping.fd = ifd; o->u.mapping.size = l.image_size; o->u.mapping.prot = prot;
         tt_object_created(o, sa);
         tt_set_last_error(0);
-        return alloc_handle_sa_access(o, sa, access);
+        HANDLE h = alloc_handle_sa_access(o, sa, access);
+        if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }   /* handle table full: no leak */
+        return h;
     }
     uint64_t size = ((uint64_t)hi << 32) | lo;
     int fd;
@@ -346,7 +348,9 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
     if (prot & S_RESERVE) o->u.mapping.rsec = tt_memory_section_new(size);
     tt_object_created(o, sa);
     tt_set_last_error(0);
-    return alloc_handle_sa_access(o, sa, access);
+    HANDLE h = alloc_handle_sa_access(o, sa, access);
+    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }   /* handle table full: no leak */
+    return h;
 }
 WINAPI HANDLE tt_file::u8_CreateFileMapping(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name)
 {

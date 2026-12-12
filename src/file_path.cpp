@@ -2,6 +2,8 @@
  * FindFirstFile, the A functions (split from file.cpp) */
 #include "file_internal.h"
 #include "nls.h"
+#include <sys/ioctl.h>
+#include <linux/fs.h>
 
 /* ------------------------------------------------------------------ path-based APIs */
 
@@ -969,6 +971,20 @@ bool tt_dir_case_alias(const char *dir, const struct dirent *e)
     if (e->d_type == DT_UNKNOWN && (lstat(full, &st) || !S_ISLNK(st.st_mode))) return false;   /* no d_type (some FUSE, NFS) */
     return case_alias_target(full, e->d_name) && !stat(full, &st);   /* a dangling pair (Foo -> foo, foo -> Foo) stays */
 }
+/* true when names in the directory open as dfd compare exactly (byte for byte): a case-folding file system (FAT,
+ * exFAT, SMB, FUSE of any kind) or a casefold (+F) ext4/f2fs directory also opens a name typed in another case,
+ * so a literal-name lookup there would report the caller's casing instead of the on-disk one Windows shows */
+bool tt_dir_case_exact(int dfd)
+{
+    struct statfs sf;
+    if (dfd < 0 || fstatfs(dfd, &sf)) return false;
+    switch ((unsigned long)sf.f_type) {
+    case 0x4d44: case 0x2011BAB0: case 0xFF534D42: case 0xFE534D42: case 0x65735546:   /* MSDOS EXFAT CIFS SMB2 FUSE */
+        return false;
+    }
+    int fl = 0;
+    return ioctl(dfd, FS_IOC_GETFLAGS, &fl) || !(fl & 0x40000000);   /* FS_CASEFOLD_FL; no flags support: no casefold */
+}
 /* the unix path inside the prefix, or NULL: "<prefix>" + rest, rest starting with '/' */
 static const char *in_prefix(const char *u)
 {
@@ -1247,9 +1263,9 @@ static tt_object *find_open(const char *wpat)
     o->u.find.pattern = strdup(q.c_str());
     /* A literal name (no wildcard, no '~' a short name could match): the entry itself by its case-insensitively
      * resolved path, one stat instead of reading the whole directory (a game probing files in a folder of
-     * thousands). Not for links (a case alias is left out of listings), a redirected path, or a name whose case
-     * differs beyond ASCII: those take the scan. */
-    if (q == pat && *pat && strcmp(pat, ".") && strcmp(pat, "..") && !strpbrk(pat, "*?<>\"~")) {
+     * thousands). Not for links (a case alias is left out of listings), a redirected path, a name whose case differs
+     * beyond ASCII, or a case-folding folder (only the listing has the on-disk casing): those take the scan. */
+    if (q == pat && *pat && strcmp(pat, ".") && strcmp(pat, "..") && !strpbrk(pat, "*?<>\"~") && tt_dir_case_exact(dirfd(d))) {
         char *full = tt_win_to_unix(wpat);
         const char *base = full ? strrchr(full, '/') : nullptr;
         size_t dl = strlen(ud);

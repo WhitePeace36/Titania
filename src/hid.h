@@ -51,7 +51,9 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags);           /* NU
 BOOL tt_hid_read(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ov);
 BOOL tt_hid_write(tt_object *o, const void *buf, DWORD n, DWORD *written, void *ov);
 BOOL tt_hid_ioctl(tt_object *o, DWORD code, void *in, DWORD in_len, void *out, DWORD out_len, DWORD *ret, void *ov);
-bool tt_hid_cancel(tt_object *o, void *ov, tt_thread *only = nullptr);                                /* false when nothing matched */
+bool tt_hid_cancel(tt_object *o, void *ov, tt_thread *only = nullptr, bool syncs = false);   /* false when nothing matched; syncs: synchronous reads too */
+bool tt_hid_cancel_sync(uint64_t thread);                                  /* CancelSynchronousIo (a thread's serial) */
+void tt_hid_thread_gone(uint64_t thread);                                  /* the thread ended: its reads are cancelled */
 void tt_hid_release(tt_object *o);
 int tt_hid_handle_dev(tt_object *o);                                       /* device index of a HID handle */
 /* XUSB devices (src/xusb.cpp): XInput pads as the XUSB driver shows them; devenum.cpp lists their interface */

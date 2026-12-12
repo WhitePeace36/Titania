@@ -10,6 +10,7 @@
 #include "mf_attr.h"
 #include "mf_dxva_ifaces.h"
 #include <vector>
+#include <algorithm>
 #include <new>
 
 using namespace tt_mfattr;
@@ -240,7 +241,21 @@ HRESULT WINAPI TwoD::Copy2DTo(IMF2DBuffer2_ *dst)
     HRESULT hr = b->lock2d(LOCK_READ, &s, &sp, &sstart, nullptr);
     if (hr < 0) return hr;
     if ((hr = dst->Lock2DSize(LOCK_WRITE, &d, &dp, &dstart, &n)) >= 0) {
-        if ((sp < 0) == (dp < 0)) b->copy_image(dstart, (UINT)(dp < 0 ? -dp : dp), sstart, b->pitch_);
+        /* the destination's pitch and size are its own (another format or shape, or an app's buffer): every written
+         * byte must lie in [dstart, dstart + n), or the copy would run past (or before) its allocation */
+        int64_t adp = dp < 0 ? -(int64_t)dp : dp, w = b->width_, h = b->height_;
+        bool same = (sp < 0) == (dp < 0), fits;
+        if (same && b->planar420_)   /* luma rows, then chroma rows at half the pitch */
+            fits = !h || (adp * h + adp / 2 * (h - 1) + w / 2 <= (int64_t)n && adp * (h - 1) + w <= (int64_t)n);
+        else if (same) {
+            int64_t rows = w ? b->plane_size_ / w : 0;
+            fits = !rows || adp * (rows - 1) + w <= (int64_t)n;
+        } else {   /* flips: rows written from d by dp, possibly downwards */
+            int64_t first = d - dstart, last = first + (int64_t)dp * (h ? h - 1 : 0);
+            fits = !h || (std::min(first, last) >= 0 && std::max(first, last) + w <= (int64_t)n);
+        }
+        if (!fits) hr = E_INVALIDARG;
+        else if (same) b->copy_image(dstart, (UINT)adp, sstart, b->pitch_);
         else for (UINT i = 0; i < b->height_; i++) memcpy(d + (LONGLONG)dp * i, s + (LONGLONG)sp * i, b->width_);   /* flips: RGB only */
         dst->Unlock2D();
     }

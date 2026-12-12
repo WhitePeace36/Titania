@@ -874,7 +874,7 @@ static bool cancel_all_kinds(tt_object *o, OVERLAPPED_ *ov, tt_thread *only)
     if (o->type != TT_OBJ_FILE) return any;
     if (o->u.file.sock && tt_sock_cancel(o, ov, only)) any = true;
     if (o->u.file.watch && tt_dirwatch_cancel(o, ov, only)) any = true;
-    if (o->u.file.hid && tt_hid_cancel(o, ov, only)) any = true;
+    if (o->u.file.hid && tt_hid_cancel(o, ov, only, true)) any = true;   /* (as xusb) */
     if (o->u.file.xusb && tt_xusb_cancel(o, ov, only, true)) any = true;   /* CancelIoEx(h, NULL) ends synchronous waits too */
     if (o->u.file.comm && tt_comm_cancel(o, ov, only)) any = true;
     if (tt_flocks_cancel(o, ov, only)) any = true;
@@ -1082,10 +1082,10 @@ static NTSTATUS cancel_sync(HANDLE th, void *iosb)
         if (t && __atomic_load_n(&t->finished, __ATOMIC_ACQUIRE)) t = nullptr;
         serial = t ? t->serial : 0;
     }
-    /* XUSB device waits (topic 176) have their own cancellation; with an IOSB filter they are reached once
+    /* XUSB device waits (topic 176) and synchronous HID reads have their own cancellation; with an IOSB filter they are reached once
        NtDeviceIoControlFile has a SyncIoBlock. */
     bool any = t && sio_cancel(t, iosb);
-    if (!iosb) any |= tt_xusb_cancel_sync(serial);
+    if (!iosb) { any |= tt_xusb_cancel_sync(serial); any |= tt_hid_cancel_sync(serial); }
     return any ? 0 : (NTSTATUS)0xC0000225;
 }
 /* CancelSynchronousIo: the synchronous I/O the thread is blocked in (pipes, FIFOs, terminals, synchronous sockets'

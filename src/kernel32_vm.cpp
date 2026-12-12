@@ -2565,7 +2565,7 @@ NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
             hnoacc_add_locked(lo_a, hi_a);
         }
         mem_lock_leave();
-        tt_protect_put_out(old, &cur, sizeof cur, a, len, np);   /* probed up front */
+        tt_protect_put_out(old, &cur, sizeof cur, a, len, guard ? (np | 0x100u) : np);   /* probed up front; never on a fresh guard */
         TT_TRACE("VirtualProtect(%p, %#zx) on host memory: %#x -> %#x%s\n", addr, size, cur, np, guard ? " guard" : "");
         return 0;
     }

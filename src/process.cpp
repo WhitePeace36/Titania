@@ -1308,6 +1308,7 @@ static void *thread_trampoline(void *p)
     if (t->dr7) tt_dr_clear(t);   /* its hardware breakpoints */
     if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);   /* its Winsock pin table (and what an unwind left in it) */
     { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }   /* its pending device waits (xusb.cpp) */
+    { extern void tt_hid_thread_gone(uint64_t); tt_hid_thread_gone(t->serial); }   /* (hid.cpp) */
     { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }   /* user32: message queue, raw input scratch */
     { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }   /* NtRegisterThreadTerminatePort: LPC_CLIENT_DIED */
     tt_fiber_thread_exiting(t, (uintptr_t)__builtin_frame_address(0));
@@ -1374,6 +1375,7 @@ extern "C" void __attribute__((noreturn)) tt_thread_exit_off_stack(tt_thread *t,
         if (t->dr7) tt_dr_clear(t);
         if (t->sock_pins || t->sock_waiters) tt_sock_thread_gone(t);
         { extern void tt_xusb_thread_gone(uint64_t); tt_xusb_thread_gone(t->serial); }
+        { extern void tt_hid_thread_gone(uint64_t); tt_hid_thread_gone(t->serial); }
         { extern void tt_user_thread_exit(tt_thread *); tt_user_thread_exit(t); }
         { extern void tt_port_thread_exit(tt_thread *); tt_port_thread_exit(t); }
         thread_list_remove(t);

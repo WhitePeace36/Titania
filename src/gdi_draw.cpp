@@ -25,7 +25,8 @@ typedef std::vector<figure> figures;
 struct painter {
     gdi_dc *dc; gdi_view v; pixman_region32_t clip; bool ok = false;
     int bx0 = 1 << 30, by0 = 1 << 30, bx1 = -(1 << 30), by1 = -(1 << 30);
-    explicit painter(gdi_dc *d) : dc(d) { ok = gdi_begin(dc, &v); if (ok) gdi_clip_region(dc, &clip); }
+    /* need: the surface pixels the drawing can reach (an 8/16/24 bpp bitmap converts only those, not all of it) */
+    explicit painter(gdi_dc *d, const RECT *need = nullptr) : dc(d) { ok = gdi_begin(dc, &v, need); if (ok) gdi_clip_region(dc, &clip); }
     ~painter()
     {
         if (!ok) return;
@@ -75,6 +76,21 @@ pen_info pen_of(gdi_dc *dc)
         }
     }
     return pi;
+}
+
+/* the surface rectangle a fill and stroke of figs can reach: their bounds, the pen's width around them (a miter join
+ * reaches further, as stroke's touched box) */
+RECT figs_need(gdi_dc *dc, const figures &figs)
+{
+    double x0 = 1e18, y0 = 1e18, x1 = -1e18, y1 = -1e18;
+    for (const figure &f : figs)
+        for (size_t i = 0; i < f.x.size(); i++) { x0 = std::min(x0, f.x[i]); x1 = std::max(x1, f.x[i]); y0 = std::min(y0, f.y[i]); y1 = std::max(y1, f.y[i]); }
+    if (x1 < x0) return RECT{ 0, 0, 0, 0 };
+    pen_info pi = pen_of(dc);
+    double m = std::min(pi.null ? 0.0 : pi.width, (double)(1 << 24)) + 2;
+    if (pi.join == 2 /* PS_JOIN_MITER */) m *= 8;
+    auto c = [](double v) { return (LONG)std::clamp(v, (double)(INT_MIN / 2), (double)(INT_MAX / 2)); };
+    return RECT{ c(floor(x0 - m) + dc->origin.x), c(floor(y0 - m) + dc->origin.y), c(ceil(x1 + m) + 1 + dc->origin.x), c(ceil(y1 + m) + 1 + dc->origin.y) };
 }
 
 /* ---- cosmetic lines */
@@ -469,7 +485,8 @@ figures path_figures(const gdi_path &p)
 BOOL emit(gdi_dc *dc, const figures &figs, bool filled, bool winding = false)
 {
     if (recording(dc)) { path_add(dc, figs); return TRUE; }
-    painter pt(dc);
+    RECT need = figs_need(dc, figs);
+    painter pt(dc, &need);
     if (!pt.ok) return TRUE;
     if (filled) fill(dc, pt, figs, winding);
     stroke(dc, pt, figs);
@@ -755,11 +772,12 @@ static WINAPI BOOL tt_Rectangle(HDC h, int l, int t, int r, int b)
     normalize(dc, &l, &t, &r, &b, false);
     if (l == r && t == b) {
         /* 1x1 rectangle in GM_COMPATIBLE: draw a single pixel with the pen (or brush if null pen) */
-        painter pt(dc);
-        if (!pt.ok) return TRUE;
         double dx, dy; dev(dc, l, t, &dx, &dy);
         auto clampi = [](long long v) { return (int)std::max<long long>(INT_MIN / 2, std::min<long long>(INT_MAX / 2, v)); };
         int px = clampi(llrnd(dx) + dc->origin.x), py = clampi(llrnd(dy) + dc->origin.y);
+        RECT need = { px, py, px + 1, py + 1 };
+        painter pt(dc, &need);
+        if (!pt.ok) return TRUE;
         gdi_paint p;
         if (gdi_pen_paint(dc, &p) || gdi_brush_paint(dc, &p)) {
             gdi_paint_pixel(&pt.v, &pt.clip, &p, px, py);
@@ -768,7 +786,8 @@ static WINAPI BOOL tt_Rectangle(HDC h, int l, int t, int r, int b)
         return TRUE;
     }
     figure f = rect_figure(dc, l, t, r, b);
-    painter pt(dc);
+    RECT need = figs_need(dc, { f });
+    painter pt(dc, &need);
     if (!pt.ok) return TRUE;
     fill(dc, pt, { f }, false);
     stroke(dc, pt, { f });
@@ -855,7 +874,8 @@ static WINAPI BOOL tt_RoundRect(HDC h, int l, int t, int r, int b, int ew, int e
     double ry = (double)std::min<int64_t>(aeh, (int64_t)b - t) / 2.0;
     if (rx < 1 || ry < 1) {
         figure f = rect_figure(dc, l, t, r, b);
-        painter pt(dc);
+        RECT need = figs_need(dc, { f });
+        painter pt(dc, &need);
         if (!pt.ok) return TRUE;
         fill(dc, pt, { f }, false);
         stroke(dc, pt, { f });
@@ -972,7 +992,8 @@ static BOOL path_op(HDC h, bool do_fill, bool do_stroke)
     if (!dc) return FALSE;
     figures figs;
     if (!take_path(dc, &figs)) return FALSE;
-    painter pt(dc);
+    RECT need = figs_need(dc, figs);
+    painter pt(dc, &need);
     if (!pt.ok) return TRUE;
     if (do_fill) { for (figure &f : figs) f.closed = true; fill(dc, pt, figs, dc->s.polyfill == 2); }
     if (do_stroke) stroke(dc, pt, figs);

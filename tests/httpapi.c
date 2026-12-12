@@ -1244,6 +1244,27 @@ static void test_error_responses_and_smuggling_h1_h7_m5(void)
         closesocket(s);
     }
 
+    /* headers in small pieces (the blank line split too) parse as one request; a bad header line in them still gets
+     * 400 once the block is complete (the block's end is searched from where the last read stopped) */
+    for (int bad = 0; bad < 2; bad++) {
+        SOCKET s = connect_loopback(port);
+        CHECK(s != INVALID_SOCKET);
+        char wire[2048];
+        int n = snprintf(wire, sizeof wire, "GET /nope HTTP/1.1\r\nHost: 127.0.0.1:%u\r\n%sX-Pad: ", (unsigned)port, bad ? "Bad Header\r\n" : "");
+        for (int i = 0; i < 1500; i++) wire[n++] = 'a';
+        memcpy(wire + n, "\r\n\r\n", 4); n += 4;
+        for (int off = 0; off < n; ) {
+            int k = n - off < 7 ? n - off : 7;
+            CHECK(send_all(s, wire + off, k) == k);
+            off += k;
+            if (off % 70 == 0) Sleep(1);
+        }
+        char rbuf[512];
+        int rn = recv_until_eof_or_full(s, rbuf, sizeof rbuf);
+        CHECK(rn > 0 && strncmp(rbuf, bad ? "HTTP/1.1 400 " : "HTTP/1.1 404 ", 13) == 0);
+        closesocket(s);
+    }
+
     /* H1: 503 Service Unavailable on unbound v2 URL group */
     HTTPAPI_VERSION v2 = HTTPAPI_VERSION_2;
     HTTP_SERVER_SESSION_ID sid = 0;

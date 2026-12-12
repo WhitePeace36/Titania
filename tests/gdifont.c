@@ -932,6 +932,89 @@ static void test_metrics_ansi(void)
     DeleteDC(dc);
 }
 
+/* DrawText DT_WORDBREAK / DT_END_ELLIPSIS on a long paragraph: the greedy word wrap, and fast (bug: every candidate
+ * line was measured again, cubic in the text: seconds to minutes for a few thousand words) */
+static void test_drawtext_long(void)
+{
+    HDC dc = dib_dc(64, 64, NULL);
+    HGDIOBJ old = SelectObject(dc, font(-12, 400, FALSE, L"Arial"));
+    static const WCHAR *words[] = { L"a", L"bb", L"ccc", L"dddd", L"eeeeeeeeee", L"ff" };
+    enum { N = 6000 };
+    static WCHAR text[N * 12];
+    int len = 0;
+    for (int i = 0; i < N; i++) {
+        if (i) text[len++] = L' ';
+        for (const WCHAR *w = words[i % 6]; *w; w++) text[len++] = *w;
+    }
+    text[len] = 0;
+    const int maxw = 150;
+    /* the expected line count, word by word */
+    static WCHAR line[N * 12];
+    int lines = 1, ll = 0;
+    for (int i = 0; i < N; i++) {
+        const WCHAR *w = words[i % 6];
+        int wl = lstrlenW(w), cl = ll;
+        if (cl) line[cl++] = L' ';
+        memcpy(line + cl, w, wl * sizeof(WCHAR)); cl += wl;
+        SIZE sz;
+        GetTextExtentPoint32W(dc, line, cl, &sz);
+        if (ll && sz.cx > maxw) { lines++; memcpy(line, w, wl * sizeof(WCHAR)); ll = wl; }
+        else ll = cl;
+    }
+    TEXTMETRICW tm; GetTextMetricsW(dc, &tm);
+    RECT r = { 0, 0, maxw, 0 };
+    ULONGLONG t0 = GetTickCount64();
+    int h = DrawTextW(dc, text, len, &r, DT_CALCRECT | DT_WORDBREAK);
+    ULONGLONG ms = GetTickCount64() - t0;
+    CHECK(h == lines * tm.tmHeight && r.bottom == h && r.right <= maxw && r.right > maxw / 2);
+    CHECK(ms < 3000);
+    if (ms >= 3000) printf("DrawText DT_WORDBREAK of %d chars took %llu ms\n", len, (unsigned long long)ms);
+    /* the ellipsis: what fits beside "..." in one measurement */
+    WCHAR one[512]; SIZE full, cut;
+    memcpy(one, text, 400 * sizeof(WCHAR)); one[400] = 0;
+    RECT e = { 0, 0, maxw, 0 };
+    t0 = GetTickCount64();
+    CHECK(DrawTextExW(dc, one, -1, &e, DT_CALCRECT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_MODIFYSTRING, NULL) == tm.tmHeight);
+    CHECK(GetTickCount64() - t0 < 1000);
+    int ol = lstrlenW(one);
+    CHECK(ol > 3 && ol < 400 && !memcmp(one + ol - 3, L"...", 6) && !memcmp(one, text, (ol - 3) * sizeof(WCHAR)));
+    GetTextExtentPoint32W(dc, one, ol, &cut);
+    GetTextExtentPoint32W(dc, text, ol - 2, &full);   /* one character more would not have fit */
+    SIZE dots; GetTextExtentPoint32W(dc, L"...", 3, &dots);
+    CHECK(cut.cx <= maxw && full.cx + dots.cx > maxw);
+    DeleteObject(SelectObject(dc, old));
+    DeleteDC(dc);
+}
+
+/* TextOut and shapes on a 24 bpp bitmap draw what they should and touch nothing far away (the reach rectangle);
+ * fast, since only that part is converted (bug: the whole bitmap was, both ways, on every call) */
+static void test_lowbpp_reach(void)
+{
+    BITMAPINFO bi = { 0 };
+    bi.bmiHeader.biSize = sizeof bi.bmiHeader; bi.bmiHeader.biWidth = 2048; bi.bmiHeader.biHeight = -2048;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 24; bi.bmiHeader.biCompression = BI_RGB;
+    BYTE *p = NULL;
+    HBITMAP bm = CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, (void **)&p, NULL, 0);
+    HDC dc = CreateCompatibleDC(NULL);
+    HGDIOBJ obm = SelectObject(dc, bm), of = SelectObject(dc, font(-16, 400, FALSE, L"Arial"));
+    CHECK(p != NULL);
+    if (!p) return;
+    const int stride = 2048 * 3;
+    memset(p, 0xFF, (size_t)stride * 2048);
+    SetBkMode(dc, TRANSPARENT); SetTextColor(dc, RGB(0, 0, 0));
+    ULONGLONG t0 = GetTickCount64();
+    for (int i = 0; i < 200; i++) TextOutW(dc, 100, 100, L"Wg", 2);
+    for (int i = 0; i < 200; i++) { Rectangle(dc, 300, 300, 320, 320); DrawFocusRect(dc, &(RECT){ 400, 400, 420, 420 }); }
+    ULONGLONG ms = GetTickCount64() - t0;
+    CHECK(ms < 3000);
+    int dark = 0;
+    for (int y = 100; y < 130; y++) for (int x = 100; x < 140; x++) dark += p[(size_t)y * stride + x * 3] < 0x80;
+    CHECK(dark > 10);   /* the text is there */
+    CHECK(p[(size_t)300 * stride + 300 * 3] == 0 && p[(size_t)310 * stride + 310 * 3] == 0xFF);   /* the frame, the white fill */
+    CHECK(p[(size_t)2000 * stride + 2000 * 3] == 0xFF && p[(size_t)99 * stride + 1000 * 3] == 0xFF);   /* far away: untouched */
+    DeleteObject(SelectObject(dc, of)); SelectObject(dc, obm); DeleteObject(bm); DeleteDC(dc);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "bench")) return run_bench();
@@ -951,6 +1034,8 @@ int main(int argc, char **argv)
     test_glyph_bitmaps();
     test_huge_sizes();
     test_metrics_ansi();
+    test_drawtext_long();
+    test_lowbpp_reach();
     test_substitutes();
     subst_cleanup();
     printf(fails ? "GDIFONT FAILED (%d)\n" : "GDIFONT OK\n", fails);

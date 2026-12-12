@@ -1129,7 +1129,7 @@ static bool sock_write_all(int fd, SSL *ssl, const BYTE *data, size_t len, int t
         } else {
             ssize_t n = send(fd, data + sent, len - sent, MSG_NOSIGNAL);
             if (n > 0) sent += (size_t)n;
-            else if (n < 0 && errno == EINTR) continue;
+            else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;   /* (non-blocking: poll again) */
             else return false;
         }
     }
@@ -1163,7 +1163,26 @@ static ssize_t sock_read_some(int fd, SSL *ssl, BYTE *buf, size_t maxLen, int ti
     while (true) {
         ssize_t n = recv(fd, buf, maxLen, 0);
         if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {   /* (non-blocking: a wakeup without data) */
+            if (!sock_wait_io(fd, POLLIN, timeoutMs)) return -2;
+            continue;
+        }
         return n;
+    }
+}
+
+/* the TLS handshake on a non-blocking socket, each wait bounded by the timeout (bug: a blocking SSL_connect hung on a
+ * silent server, and nothing could end it) */
+static bool ssl_connect_nb(int fd, SSL *ssl, int timeoutMs) {
+    for (;;) {
+        ERR_clear_error();
+        int r = SSL_connect(ssl);
+        if (r == 1) return true;
+        int err = SSL_get_error(ssl, r);
+        ERR_clear_error();
+        if (err == SSL_ERROR_WANT_READ) { if (!sock_wait_io(fd, POLLIN, timeoutMs)) return false; }
+        else if (err == SSL_ERROR_WANT_WRITE) { if (!sock_wait_io(fd, POLLOUT, timeoutMs)) return false; }
+        else return false;
     }
 }
 
@@ -1177,7 +1196,11 @@ static bool sock_read_exact(int fd, SSL *ssl, BYTE *buf, size_t len, int timeout
     return true;
 }
 
-static int tcp_connect_host(const std::string &host, USHORT port, int timeoutMs, WS_IP_VERSION ipVer) {
+/* the socket a channel's connect waits on (-1: none), so an abort or close can shut it down at once, also with
+ * timeouts disabled; false: the channel is aborted (nothing published) */
+static bool channel_set_connect_fd(WS_CHANNEL *ch, int fd);
+/* sockets stay non-blocking: every wait is a poll that an abort's shutdown() ends */
+static int tcp_connect_host(WS_CHANNEL *ch, const std::string &host, USHORT port, int timeoutMs, WS_IP_VERSION ipVer) {
     struct addrinfo hints{};
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_family = (ipVer == WS_IP_VERSION_4) ? AF_INET : (ipVer == WS_IP_VERSION_6) ? AF_INET6 : AF_UNSPEC;
@@ -1194,6 +1217,7 @@ static int tcp_connect_host(const std::string &host, USHORT port, int timeoutMs,
     for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
         int s = socket(ai->ai_family, ai->ai_socktype | SOCK_NONBLOCK | SOCK_CLOEXEC, ai->ai_protocol);
         if (s < 0) continue;
+        if (!channel_set_connect_fd(ch, s)) { close(s); break; }
         int rc = connect(s, ai->ai_addr, ai->ai_addrlen);
         if (rc == 0) {
             fd = s;
@@ -1208,12 +1232,11 @@ static int tcp_connect_host(const std::string &host, USHORT port, int timeoutMs,
                 }
             }
         }
+        channel_set_connect_fd(ch, -1);
         close(s);
     }
     freeaddrinfo(res);
-    if (fd >= 0) {
-        int flags = fcntl(fd, F_GETFL, 0);
-        if (flags >= 0) fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+    if (fd >= 0) {   /* (still published: the caller unpublishes it once the handshake is done) */
         int one = 1;
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     }
@@ -1336,6 +1359,7 @@ struct WS_CHANNEL {
     USHORT port = 80;
     std::string path = "/";
     int sockFd = -1;
+    int connectFd = -1;                /* a connect or handshake in progress (channel_set_connect_fd) */
     SSL_CTX *sslCtx = nullptr;
     SSL *ssl = nullptr;
     struct sockaddr_storage udpPeer{};
@@ -1436,6 +1460,7 @@ static void channel_abort_native(WS_CHANNEL *ch) {
     ch->aborted = true;
     ch->state = WS_CHANNEL_STATE_FAULTED;
     if (ch->sockFd >= 0) shutdown(ch->sockFd, SHUT_RDWR);
+    if (ch->connectFd >= 0) shutdown(ch->connectFd, SHUT_RDWR);
     if (ch->activeIo == 0) channel_close_socket_locked(ch);
     pthread_mutex_unlock(&ch->lock);
 }
@@ -1632,6 +1657,7 @@ void WINAPI WsFreeChannel(WS_CHANNEL *channel) {
     pthread_mutex_lock(&channel->lock);
     channel->aborted = true;
     if (channel->sockFd >= 0) shutdown(channel->sockFd, SHUT_RDWR);
+    if (channel->connectFd >= 0) shutdown(channel->connectFd, SHUT_RDWR);
     while (channel->activeIo > 0) pthread_cond_wait(&channel->cond, &channel->lock);
     channel_close_socket_locked(channel);
     pthread_mutex_unlock(&channel->lock);
@@ -1757,17 +1783,37 @@ static HRESULT channel_parse_url(WS_CHANNEL *ch, const WS_STRING &urlStr, WS_ERR
     return hr;
 }
 
+static bool channel_set_connect_fd(WS_CHANNEL *ch, int fd) {
+    pthread_mutex_lock(&ch->lock);
+    bool ok = fd < 0 || !ch->aborted;
+    if (ok) ch->connectFd = fd;
+    pthread_mutex_unlock(&ch->lock);
+    return ok;
+}
+
 static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error) {
+    /* counted as an I/O: WsCloseChannel / WsFreeChannel shut the connect down and wait for it to give up */
+    ChannelIoScope connecting;
+    pthread_mutex_lock(&ch->lock);
+    if (ch->aborted) { pthread_mutex_unlock(&ch->lock); return WS_E_OPERATION_ABORTED; }
+    ++ch->activeIo;
+    connecting.ch = ch; connecting.active = true;
+    pthread_mutex_unlock(&ch->lock);
     int timeout = ch->enableTimeouts ? (int)ch->connectTimeout : -1;
-    int fd = tcp_connect_host(ch->host, ch->port, timeout, ch->ipVersion);
-    if (fd < 0) return WS_E_ENDPOINT_UNREACHABLE;
+    int fd = tcp_connect_host(ch, ch->host, ch->port, timeout, ch->ipVersion);
+    if (fd < 0) {
+        pthread_mutex_lock(&ch->lock);
+        bool aborted = ch->aborted;
+        pthread_mutex_unlock(&ch->lock);
+        return aborted ? WS_E_OPERATION_ABORTED : WS_E_ENDPOINT_UNREACHABLE;
+    }
 
     SSL_CTX *ctx = nullptr;
     SSL *ssl = nullptr;
     auto cleanup_local = [&]() {
         if (ssl) { ERR_clear_error(); SSL_shutdown(ssl); SSL_free(ssl); ERR_clear_error(); ssl = nullptr; }
         if (ctx) { SSL_CTX_free(ctx); ctx = nullptr; }
-        if (fd >= 0) { close(fd); fd = -1; }
+        if (fd >= 0) { channel_set_connect_fd(ch, -1); close(fd); fd = -1; }
     };
 
     if (ch->binding == WS_HTTP_CHANNEL_BINDING && ch->scheme == WS_URL_HTTPS_SCHEME_TYPE) {
@@ -1790,9 +1836,7 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error)
             X509_VERIFY_PARAM_set1_host(SSL_get0_param(ssl), cleanHost.c_str(), cleanHost.size());
         }
         SSL_set_fd(ssl, fd);
-        ERR_clear_error();
-        if (SSL_connect(ssl) != 1) {
-            ERR_clear_error();
+        if (!ssl_connect_nb(fd, ssl, timeout)) {
             cleanup_local();
             return WS_E_SECURITY_VERIFICATION_FAILURE;
         }
@@ -1827,6 +1871,7 @@ static HRESULT channel_tcp_connect_and_preamble(WS_CHANNEL *ch, WS_ERROR *error)
         cleanup_local();
         return WS_E_OPERATION_ABORTED;
     }
+    ch->connectFd = -1;
     ch->sockFd = fd;
     ch->sslCtx = ctx;
     ch->ssl = ssl;
@@ -1899,6 +1944,7 @@ HRESULT WINAPI WsCloseChannel(WS_CHANNEL *channel, const WS_ASYNC_CONTEXT *async
     pthread_mutex_lock(&channel->lock);
     channel->aborted = true;
     if (channel->sockFd >= 0) shutdown(channel->sockFd, SHUT_RDWR);
+    if (channel->connectFd >= 0) shutdown(channel->connectFd, SHUT_RDWR);
     while (channel->activeIo > 0) pthread_cond_wait(&channel->cond, &channel->lock);
     channel_close_socket_locked(channel);
     channel->state = WS_CHANNEL_STATE_CLOSED;
@@ -2621,7 +2667,9 @@ HRESULT WINAPI WsOpenListener(WS_LISTENER *listener, const WS_STRING *url,
     struct addrinfo *res = nullptr;
     if (getaddrinfo(node, pbuf, &hints, &res) != 0 || !res) return WS_E_ADDRESS_NOT_AVAILABLE;
 
-    int fd = socket(res->ai_family, (isUdp ? SOCK_DGRAM : SOCK_STREAM) | SOCK_CLOEXEC, res->ai_protocol);
+    /* TCP: non-blocking, so a second acceptor that lost the race for a connection polls again instead of blocking in
+     * accept4 (WsCloseListener could not end it); UDP stays blocking (its dup shares the flag) */
+    int fd = socket(res->ai_family, (isUdp ? SOCK_DGRAM : SOCK_STREAM | SOCK_NONBLOCK) | SOCK_CLOEXEC, res->ai_protocol);
     if (fd < 0) { freeaddrinfo(res); return WS_E_ADDRESS_NOT_AVAILABLE; }
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
@@ -2811,7 +2859,7 @@ HRESULT WINAPI WsAcceptChannel(WS_LISTENER *listener, WS_CHANNEL *channel,
             break;
         }
         if (pfds[0].revents & POLLIN) {
-            int cfd = accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC);
+            int cfd = accept4(lfd, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
             if (cfd < 0) {
                 if (errno == EINTR || errno == EAGAIN) continue;
                 acceptHr = WS_E_OPERATION_ABORTED;

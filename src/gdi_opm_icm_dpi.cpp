@@ -1224,11 +1224,7 @@ static HGDIOBJ create_dx_surface_bitmap_common(HDC hdc, UINT uiWidth, UINT uiHei
             return nullptr;
         }
         hb = gdi_add(b);
-        if (!hb) {
-            destroy(b);
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return nullptr;
-        }
+        if (!hb) return nullptr;   /* gdi_add freed b, ERROR_NOT_ENOUGH_MEMORY */
         bm_obj = b;
     }
     prune_stale_gdi_map(g_dx_surface_bitmaps, G_BITMAP);

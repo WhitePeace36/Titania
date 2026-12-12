@@ -82,16 +82,16 @@ static WINAPI BOOL tt_DrawFocusRect(HDC h, const RECT *r)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !r) return FALSE;
-    gdi_view v;
-    if (!gdi_begin(dc, &v)) return TRUE;
     RECT d = gdi_rect_to_dev(dc, r);
+    int ox = dc->origin.x, oy = dc->origin.y;
+    RECT ch = { d.left + ox, d.top + oy, d.right + ox, d.bottom + oy };
+    gdi_view v;
+    if (!gdi_begin(dc, &v, &ch)) return TRUE;   /* only the frame's box (an 8/16/24 bpp bitmap converts just that) */
     pixman_region32_t clip; gdi_clip_region(dc, &clip);
     gdi_paint p; p.color = 0xFFFFFF; p.rop2 = 7;   /* dotted, XOR */
-    int ox = dc->origin.x, oy = dc->origin.y;
     for (int x = d.left; x < d.right; x++) if (!((x - d.left) & 1)) { gdi_paint_pixel(&v, &clip, &p, x + ox, d.top + oy); gdi_paint_pixel(&v, &clip, &p, x + ox, d.bottom - 1 + oy); }
     for (int y = d.top + 1; y < d.bottom - 1; y++) if (!((y - d.top) & 1)) { gdi_paint_pixel(&v, &clip, &p, d.left + ox, y + oy); gdi_paint_pixel(&v, &clip, &p, d.right - 1 + ox, y + oy); }
     pixman_region32_fini(&clip);
-    RECT ch = { d.left + ox, d.top + oy, d.right + ox, d.bottom + oy };
     gdi_end(dc, &ch);
     return TRUE;
 }

@@ -1432,7 +1432,8 @@ public:
         LONGLONG lead = (LONGLONG)pad * 10000000 / rate_;   /* what is queued plays before this sample */
         if (t + d < now - 2000000) return DROP;              /* 200 ms late (after a seek) */
         UINT frames = len / (in_bits_ / 8 * channels_);
-        if (t > now + lead + 200000 || pad + frames > bufsize_) { *wait = 5; return WAIT; }
+        /* a sample bigger than the whole buffer is written in pieces (render): it waits only for an empty buffer */
+        if (t > now + lead + 200000 || (frames > bufsize_ ? pad > 0 : pad + frames > bufsize_)) { *wait = 5; return WAIT; }
         return RENDER;
     }
     void render(IMFSample_ *s) override
@@ -1443,24 +1444,37 @@ public:
         if (b->Lock(&p, nullptr, &len) < 0) { b->Release(); return; }
         LONGLONG t = 0;
         s->GetSampleTime(&t);
-        {
-            tt::ScopedLock l(lock_);
-            if (!shut_down_ && client_ && render_ && p) {
-                UINT frames = len / (in_bits_ / 8 * channels_);
+        /* in pieces of the buffer's free room: a sample longer than the buffer (over a second) never fits at once;
+         * lock_ is dropped while the queued audio plays, so Shutdown and the clock calls are never held up */
+        UINT done = 0, frames = 0, bpf = 0;
+        for (;;) {
+            {
+                tt::ScopedLock l(lock_);
+                if (shut_down_ || !client_ || !render_ || !p) break;
+                if (done && !playing_) break;   /* paused or stopped mid-sample: the rest is dropped, never waited for */
+                if (!bpf) { bpf = in_bits_ / 8 * channels_; frames = len / bpf; }
+                else if (bpf != in_bits_ / 8 * channels_) break;   /* the type changed between pieces */
+                UINT32 pad = 0;
+                client_->GetCurrentPadding(&pad);
+                UINT n = std::min(frames - done, bufsize_ > pad ? bufsize_ - pad : 0u);
                 BYTE *dst = nullptr;
-                if (frames && render_->GetBuffer(frames, &dst) >= 0) {
+                if (n && render_->GetBuffer(n, &dst) >= 0) {
                     float *o = (float *)dst;
                     float g = mute_ ? 0.0f : master_;
-                    for (UINT i = 0; i < frames; i++)
+                    for (UINT i = 0; i < n; i++)
                         for (UINT c = 0; c < channels_; c++) {
-                            float v = in_float_ ? ((float *)p)[i * channels_ + c] : ((int16_t *)p)[i * channels_ + c] / 32768.0f;
-                            o[i * channels_ + c] = v * g * chan_[c];
+                            size_t k = (size_t)(done + i) * channels_ + c;
+                            float v = in_float_ ? ((float *)p)[k] : ((int16_t *)p)[k] / 32768.0f;
+                            o[(size_t)i * channels_ + c] = v * g * chan_[c];
                         }
-                    render_->ReleaseBuffer(frames, 0);
+                    render_->ReleaseBuffer(n, 0);
                     if (!playing_) { client_->Start(); playing_ = true; }
-                    end_ = t + (LONGLONG)frames * 10000000 / rate_;
+                    done += n;
+                    end_ = t + (LONGLONG)done * 10000000 / rate_;
                 }
+                if (done >= frames) break;
             }
+            usleep(5000);
         }
         b->Unlock();
         b->Release();

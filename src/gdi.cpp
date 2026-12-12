@@ -88,12 +88,22 @@ DWORD gdi_object_count(bool peak)
     DWORD n = gdi_live_locked();
     return peak && gdi_peak > n ? gdi_peak : n;
 }
+static bool type_matches(int want, int have);
+/* the object gets a handle; with the table full it is freed (every caller would leak it) and NULL comes back */
 HGDIOBJ gdi_add(gdi_obj *o)
 {
     gdi_guard g;
     uint32_t i;
     if (!free_slots.empty()) { i = free_slots.back(); free_slots.pop_back(); }
-    else { i = (uint32_t)table.size(); if (i >= GDI_MAX_HANDLES) return nullptr; table.push_back(nullptr); gens.push_back(0); }
+    else {
+        i = (uint32_t)table.size();
+        if (i >= GDI_MAX_HANDLES) {
+            if (type_matches(G_DC, o->type)) dc_free(static_cast<gdi_dc *>(o)); else destroy(o);
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        table.push_back(nullptr); gens.push_back(0);
+    }
     table[i] = o;
     if (o->stock) stock_count++;
     if (DWORD n = gdi_live_locked(); n > gdi_peak) gdi_peak = n;
@@ -892,8 +902,9 @@ static WINAPI HGDIOBJ tt_CreateDIBSection(HDC hdc, const BIH *bi, UINT usage, vo
     memcpy(b->pal, d.pal, sizeof b->pal); b->ncolors = d.ncolors;
     memcpy(b->masks, d.masks, sizeof b->masks); b->bitfields = d.bitfields;
     b->pal_id = gdi_new_pal_id();
-    if (bits) *bits = mem;
-    return gdi_add(b);
+    HGDIOBJ h = gdi_add(b);   /* (frees b and its memory when it fails) */
+    if (h && bits) *bits = mem;
+    return h;
 }
 static WINAPI HGDIOBJ tt_CreateDIBitmap(HDC hdc, const BIH *bih, DWORD init, const void *bits, const BIH *bi, UINT usage)
 {

@@ -1417,12 +1417,20 @@ struct tt_hidh {
     uint32_t nbuf, head, count;
     struct pend { void *ov; uint8_t *buf; uint64_t issuer /* tt_issuer() */; };
     std::vector<pend> pending;
+    struct sync { uint64_t issuer; bool cancelled; };   /* a synchronous ReadFile (on its caller's stack) */
+    std::vector<sync *> syncs;
     bool dead, stop;
     int stop_fd;
     pthread_t th;
     bool th_started;
 };
 typedef struct { ULONG_PTR Internal, InternalHigh; DWORD Offset, OffsetHigh; HANDLE hEvent; } OVL;
+/* the open handles, for CancelSynchronousIo and thread exits (as xusb.cpp); lock order: hid_list.lock, then h->m */
+static struct {
+    pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    std::vector<tt_hidh *> handles;
+    int open;   /* (atomic) thread exits skip the lock while there are none */
+} hid_list;
 
 static bool has_id(const uint8_t *set, unsigned id) { return set[id / 8] & (1 << (id % 8)); }
 
@@ -1525,9 +1533,16 @@ HANDLE tt_hid_open(const char *path, DWORD access, DWORD flags)
     h->obj = o;
     if (fd >= 0 && rd && h->len[0]) {
         h->stop_fd = eventfd(0, EFD_CLOEXEC);
-        pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 64 << 10);
-        h->th_started = pthread_create(&h->th, &a, reader, h) == 0;
-        pthread_attr_destroy(&a);
+        if (h->stop_fd >= 0) {   /* (without it the reader could never be stopped: the close hung in the join) */
+            pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 64 << 10);
+            h->th_started = pthread_create(&h->th, &a, reader, h) == 0;
+            pthread_attr_destroy(&a);
+        }
+    }
+    {
+        tt::ScopedLock l(hid_list.lock);
+        hid_list.handles.push_back(h);
+        __atomic_add_fetch(&hid_list.open, 1, __ATOMIC_RELAXED);
     }
     tt_set_last_error(0);
     return tt_handle_alloc(o);
@@ -1537,6 +1552,12 @@ void tt_hid_release(tt_object *o)
 {
     tt_hidh *h = o->u.file.hid;
     if (!h) return;
+    {
+        tt::ScopedLock l(hid_list.lock);
+        for (size_t i = 0; i < hid_list.handles.size(); i++)
+            if (hid_list.handles[i] == h) { hid_list.handles.erase(hid_list.handles.begin() + (long)i); break; }
+        __atomic_sub_fetch(&hid_list.open, 1, __ATOMIC_RELAXED);
+    }
     if (h->th_started) {
         pthread_mutex_lock(&h->m); h->stop = true; pthread_mutex_unlock(&h->m);
         uint64_t one = 1;
@@ -1572,7 +1593,18 @@ BOOL tt_hid_read(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp)
         tt_set_last_error(997 /* ERROR_IO_PENDING */);
         return FALSE;
     }
-    while (!h->count && !h->dead) pthread_cond_wait(&h->c, &h->m);
+    /* synchronous: until a report, an unplug or a cancel (CancelSynchronousIo, CancelIoEx; bug: nothing but input or
+     * an unplug ended it, a thread stuck in it held up the program's exit) */
+    tt_hidh::sync me = { tt_issuer(), false };
+    h->syncs.push_back(&me);
+    while (!h->count && !h->dead && !me.cancelled) pthread_cond_wait(&h->c, &h->m);
+    for (size_t i = 0; i < h->syncs.size(); i++) if (h->syncs[i] == &me) { h->syncs.erase(h->syncs.begin() + (long)i); break; }
+    if (me.cancelled) {
+        pthread_mutex_unlock(&h->m);
+        if (ov) tt_overlapped_complete(o, ov, ST_CANCELLED, 0, false);
+        tt_set_last_error(995 /* ERROR_OPERATION_ABORTED */);
+        return FALSE;
+    }
     if (!h->count) {
         pthread_mutex_unlock(&h->m);
         if (ov) tt_overlapped_complete(o, ov, ST_NOT_CONNECTED, 0, false);
@@ -1588,17 +1620,61 @@ BOOL tt_hid_read(tt_object *o, void *buf, DWORD n, DWORD *nread, void *ovp)
     return TRUE;
 }
 
-bool tt_hid_cancel(tt_object *o, void *ov, tt_thread *only)
+/* the pending reads that match (all, the one with ov, or those `only` issued) end with STATUS_CANCELLED; with syncs
+ * also the synchronous reads that match (CancelIoEx(h, NULL), not the last CloseHandle) */
+bool tt_hid_cancel(tt_object *o, void *ov, tt_thread *only, bool syncs)
 {
     tt_hidh *h = o->u.file.hid;
     std::vector<tt_hidh::pend> hit;
+    bool any = false;
     pthread_mutex_lock(&h->m);
     for (size_t i = 0; i < h->pending.size(); )
         if ((!ov || h->pending[i].ov == ov) && (!only || h->pending[i].issuer == only->serial)) { hit.push_back(h->pending[i]); h->pending.erase(h->pending.begin() + i); }
         else i++;
+    if (syncs && !ov)
+        for (tt_hidh::sync *s : h->syncs) if (!s->cancelled && (!only || s->issuer == only->serial)) { s->cancelled = true; any = true; }
+    if (any) pthread_cond_broadcast(&h->c);
     pthread_mutex_unlock(&h->m);
     for (auto &p : hit) tt_overlapped_complete(o, p.ov, ST_CANCELLED, 0, false);
-    return !hit.empty();
+    return any || !hit.empty();
+}
+
+/* CancelSynchronousIo: the synchronous read the thread (its serial) is in */
+bool tt_hid_cancel_sync(uint64_t thread)
+{
+    if (!thread || !__atomic_load_n(&hid_list.open, __ATOMIC_RELAXED)) return false;
+    bool any = false;
+    tt::ScopedLock l(hid_list.lock);
+    for (tt_hidh *h : hid_list.handles) {
+        pthread_mutex_lock(&h->m);
+        bool hit = false;
+        for (tt_hidh::sync *s : h->syncs) if (s->issuer == thread && !s->cancelled) { s->cancelled = true; hit = true; }
+        if (hit) { pthread_cond_broadcast(&h->c); any = true; }
+        pthread_mutex_unlock(&h->m);
+    }
+    return any;
+}
+
+/* a thread ended (or was terminated): its pending reads end with STATUS_CANCELLED unless their handle is bound to a
+ * completion port (as xusb.cpp); a terminated thread's synchronous read is unlisted (it never comes back to it) */
+void tt_hid_thread_gone(uint64_t thread)
+{
+    if (!thread || !__atomic_load_n(&hid_list.open, __ATOMIC_RELAXED)) return;
+    /* completed under hid_list.lock: a handle being released (it unlists first) is not completed after */
+    tt::ScopedLock l(hid_list.lock);
+    for (tt_hidh *h : hid_list.handles) {
+        std::vector<tt_hidh::pend> hit;
+        pthread_mutex_lock(&h->m);
+        for (size_t i = 0; i < h->syncs.size(); )
+            if (h->syncs[i]->issuer == thread) h->syncs.erase(h->syncs.begin() + (long)i); else i++;
+        if (!h->obj->port) {
+            for (size_t i = 0; i < h->pending.size(); )
+                if (h->pending[i].issuer == thread) { hit.push_back(h->pending[i]); h->pending.erase(h->pending.begin() + (long)i); }
+                else i++;
+        }
+        pthread_mutex_unlock(&h->m);
+        for (auto &p : hit) tt_overlapped_complete(h->obj, p.ov, ST_CANCELLED, 0, false);
+    }
 }
 
 /* a report transfer through hidraw: write() for output reports, HIDIOC* for the rest */

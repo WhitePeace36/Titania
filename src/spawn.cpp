@@ -791,8 +791,11 @@ static DWORD exit_code_of(tt_object *o, const siginfo_t *si, bool have_si)
     tt_spawn_shared *sh = o->u.process.shared;
     if (sh) {
         uint32_t e;
-        while ((e = __atomic_load_n(&sh->exited, __ATOMIC_ACQUIRE)) == 2) sched_yield();   /* a claimed end is publishing its code */
-        if (e) return sh->exit_code;
+        /* a claimed end is publishing its code; bounded: a claimer that died (or was stopped) between claim and publish
+         * would spin the monitor forever, then the wait status stands */
+        int spins = 0;
+        while ((e = __atomic_load_n(&sh->exited, __ATOMIC_ACQUIRE)) == 2 && spins++ < 1000) sched_yield();
+        if (e && e != 2) return sh->exit_code;
     }
     if (!have_si) return 0;   /* not our child: Windows would know, Linux does not tell */
     if (si->si_code == CLD_EXITED) return (DWORD)si->si_status;
@@ -815,9 +818,20 @@ static void rthread_signal(tt_object *t, DWORD code)
     if (!t->u.thread.ended) { t->u.thread.exit_code = code; __atomic_store_n(&t->u.thread.ended, true, __ATOMIC_RELEASE); tt_obj_wake_locked(t); }
     tt_obj_unlock(t);
 }
+/* live OpenThread objects of other processes' threads, so another open of the same thread shares one (bug: every
+ * OpenThread / NtGetNextThread opened a new thread pidfd and monitor entry: a polling tool ran out of fds). Listed
+ * while the monitor holds them (its reference keeps them alive); unlisted before their end fd closes. */
+static pthread_mutex_t rthreads_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::vector<tt_object *> rthreads_live;
+static void rthread_unlist(tt_object *t)
+{
+    tt::ScopedLock l(rthreads_lock);
+    for (tt_object *&x : rthreads_live) if (x == t) { x = rthreads_live.back(); rthreads_live.pop_back(); break; }
+}
 /* the monitor: the end pipe is readable or closed. Takes over the monitor's reference. */
 static void rthread_end_seen(tt_object *t)
 {
+    if (t->u.thread.byid) rthread_unlist(t);
     epoll_ctl(monitor_epoll, EPOLL_CTL_DEL, t->u.thread.end_fd, NULL);
     close(t->u.thread.end_fd);
     t->u.thread.end_fd = -1;
@@ -1894,6 +1908,21 @@ HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access)
         return NULL;
     }
     tt_spawn_wait_setup(ph);
+    {   /* already open and still running: the same object, another handle */
+        tt_object *t = nullptr;
+        {
+            tt::ScopedLock l(rthreads_lock);
+            for (tt_object *x : rthreads_live)
+                if (x->u.thread.proc == po.get() && x->u.thread.tid == tid && !__atomic_load_n(&x->u.thread.ended, __ATOMIC_ACQUIRE) &&
+                    !pidfd_readable(x->u.thread.end_fd, 0)) { t = x; __atomic_add_fetch(&t->refs, 1, __ATOMIC_ACQ_REL); break; }
+        }
+        if (t) {
+            tt_handle_close(ph);
+            HANDLE h = tt_handle_alloc_access(t, access);
+            if (!h) { tt_object_release(t); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
+            return h;
+        }
+    }
     tt_rthread_info info = {}; DWORD out;
     DWORD err = tt_hbroker_tthread((pid_t)pid, tid, TT_MT_INFO, 0, NULL, 0, 0, &out, &info, NULL, NULL);
     if (err || info.ended) { tt_handle_close(ph); tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* not a (live) thread of a Titania process */
@@ -1908,7 +1937,9 @@ HANDLE tt_rthread_open_access(DWORD pid, DWORD tid, DWORD access)
     if (t->u.thread.end_fd >= 0) {
         int fl = fcntl(t->u.thread.end_fd, F_GETFD); if (fl >= 0) fcntl(t->u.thread.end_fd, F_SETFD, fl | FD_CLOEXEC);
         monitor_start();
+        tt::ScopedLock l(rthreads_lock);   /* (listed before the monitor can see it end and unlist it) */
         monitor_add_thread(t);
+        if (t->u.thread.end_fd >= 0) rthreads_live.push_back(t);
     }
     HANDLE h = tt_handle_alloc_access(t, access);
     if (!h) { tt_object_release(t); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
@@ -2827,27 +2858,36 @@ NTSTATUS job_query(HANDLE jh, ULONG cls, void *info, ULONG len, ULONG *ret, bool
         if (ret) memcpy(ret, &n, sizeof n);
         return J_SUCCESS;
     };
-    tt::ScopedLock l(job_lock);
+    /* the job's values are read under job_lock, the caller's buffer is written after it is dropped (a fault or a
+     * blocking page there never holds up every other job call) */
+    DWORD tot = 0, act = 0, lf = 0, apl = 0, ui = 0;
+    std::vector<ULONG_PTR> pids;
+    if (j) {
+        tt::ScopedLock l(job_lock);
+        tot = j->total; act = (DWORD)j->procs.size() + j->has_self;
+        lf = j->limit_flags; apl = j->active_process_limit; ui = j->ui;
+        if (cls == 3) {
+            if (j->has_self) pids.push_back((ULONG_PTR)getpid());
+            for (tt_object *o : j->procs) pids.push_back((ULONG_PTR)o->u.process.pid);
+        }
+    }
     NTSTATUS st;
     switch (cls) {
     case 1: case 8:   /* basic accounting (48 bytes: TotalProcesses at 36, ActiveProcesses at 40), + IO_COUNTERS (48) */
         if ((st = exact(cls == 1 ? 48 : 96))) return st;
         if (j) {
-            DWORD tot = j->total, act = (DWORD)j->procs.size() + j->has_self;
             memcpy(b + 36, &tot, sizeof tot);
             memcpy(b + 40, &act, sizeof act);
         }
         return J_SUCCESS;
-    case 2: if ((st = exact(JOB_BASIC_LIMIT))) return st; if (j) { DWORD lf = j->limit_flags, apl = j->active_process_limit; memcpy(b + 16, &lf, sizeof lf); memcpy(b + JOB_ACTIVE_LIMIT_OFF, &apl, sizeof apl); } return J_SUCCESS;
-    case 9: if ((st = exact(JOB_EXT_LIMIT))) return st; if (j) { DWORD lf = j->limit_flags, apl = j->active_process_limit; memcpy(b + 16, &lf, sizeof lf); memcpy(b + JOB_ACTIVE_LIMIT_OFF, &apl, sizeof apl); } return J_SUCCESS;
-    case 4: if ((st = exact(4))) return st; if (j) { DWORD ui = j->ui; memcpy(b, &ui, sizeof ui); } return J_SUCCESS;
+    case 2: if ((st = exact(JOB_BASIC_LIMIT))) return st; if (j) { memcpy(b + 16, &lf, sizeof lf); memcpy(b + JOB_ACTIVE_LIMIT_OFF, &apl, sizeof apl); } return J_SUCCESS;
+    case 9: if ((st = exact(JOB_EXT_LIMIT))) return st; if (j) { memcpy(b + 16, &lf, sizeof lf); memcpy(b + JOB_ACTIVE_LIMIT_OFF, &apl, sizeof apl); } return J_SUCCESS;
+    case 4: if ((st = exact(4))) return st; if (j) memcpy(b, &ui, sizeof ui); return J_SUCCESS;
     case 3: {   /* JOBOBJECT_BASIC_PROCESS_ID_LIST: the running members */
         const ULONG E = sizeof(ULONG_PTR), H = 2 * sizeof(DWORD) > E ? 2 * sizeof(DWORD) : E;
         if (len < H + E) return J_INFO_LENGTH_MISMATCH;   /* the header and one entry */
-        DWORD n = j ? (DWORD)j->procs.size() + j->has_self : 0, fit = (len - H) / E, k = 0;
-        BYTE *ids = b + H;
-        if (j && j->has_self && k < fit) { ULONG_PTR pid = (ULONG_PTR)getpid(); memcpy(ids + k * E, &pid, E); k++; }
-        if (j) for (tt_object *o : j->procs) if (k < fit) { ULONG_PTR pid = (ULONG_PTR)o->u.process.pid; memcpy(ids + k * E, &pid, E); k++; }
+        DWORD n = (DWORD)pids.size(), fit = (len - H) / E, k = std::min(n, fit);
+        if (k) memcpy(b + H, pids.data(), (size_t)k * E);
         memcpy(b, &n, sizeof n);
         memcpy(b + sizeof(DWORD), &k, sizeof k);
         ULONG written = H + E * k;

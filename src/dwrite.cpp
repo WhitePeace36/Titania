@@ -1739,7 +1739,15 @@ HRESULT build_analysis(const DWRITE_GLYPH_RUN_ *run, FLOAT ppd, const DWRITE_MAT
         int flags = FT_LOAD_NO_BITMAP | FT_LOAD_NO_HINTING | (aliased ? FT_LOAD_TARGET_MONO : FT_LOAD_TARGET_NORMAL);
         if (!FT_Load_Glyph(f, run->glyphIndices[i], flags)) {
             if (ff->sims & 1 && f->glyph->format == FT_GLYPH_FORMAT_OUTLINE) FT_Outline_Embolden(&f->glyph->outline, (FT_Pos)(px * 64 / 24));
-            if (!FT_Render_Glyph(f->glyph, aliased ? FT_RENDER_MODE_MONO : FT_RENDER_MODE_NORMAL)) {
+            /* a transform that scales the glyph to more than 4096x4096 pixels: not rasterized (the bitmap and its copy
+             * ran out of memory, an abort); the advance still counts */
+            bool huge = false;
+            if (f->glyph->format == FT_GLYPH_FORMAT_OUTLINE) {
+                FT_BBox cb;
+                FT_Outline_Get_CBox(&f->glyph->outline, &cb);
+                huge = ((double)cb.xMax - cb.xMin) / 64 * (((double)cb.yMax - cb.yMin) / 64) > 4096.0 * 4096.0;
+            }
+            if (!huge && !FT_Render_Glyph(f->glyph, aliased ? FT_RENDER_MODE_MONO : FT_RENDER_MODE_NORMAL)) {
                 FT_Bitmap &bm = f->glyph->bitmap;
                 GlyphBitmap g;
                 g.x = (int)ix + f->glyph->bitmap_left; g.y = (int)iy - f->glyph->bitmap_top; g.w = (int)bm.width; g.h = (int)bm.rows;

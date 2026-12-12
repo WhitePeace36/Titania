@@ -5432,6 +5432,135 @@ static void test_mf_ext_429(void)
     test_mfext_asf429(mf);
 }
 
+/* ---- an asynchronous source reader (MF_SOURCE_READER_ASYNC_CALLBACK) over an application's media source: samples come
+ * through OnReadSample, Flush through OnFlush (bug: the callback was ignored, ReadSample blocked like a synchronous one) */
+static const GUID kNullGuid;
+typedef struct AppStream { IMFMediaStreamVtbl *lpVtbl; LONG refs; IMFMediaEventQueue *q; IMFStreamDescriptor *sd; LONGLONG t; } AppStream;
+typedef struct AppSource { IMFMediaSourceVtbl *lpVtbl; LONG refs; IMFMediaEventQueue *q; IMFPresentationDescriptor *pd; AppStream *st; } AppSource;
+static HRESULT WINAPI ast_qi(IMFMediaStream *s, REFIID r, void **o)
+{
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IMFMediaEventGenerator) || IsEqualIID(r, &IID_IMFMediaStream)) {
+        *o = s; IMFMediaStream_AddRef(s); return S_OK;
+    }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI ast_addref(IMFMediaStream *s) { return (ULONG)InterlockedIncrement(&((AppStream *)s)->refs); }
+static ULONG WINAPI ast_release(IMFMediaStream *s) { return (ULONG)InterlockedDecrement(&((AppStream *)s)->refs); }
+static HRESULT WINAPI ast_getevent(IMFMediaStream *s, DWORD f, IMFMediaEvent **e) { return IMFMediaEventQueue_GetEvent(((AppStream *)s)->q, f, e); }
+static HRESULT WINAPI ast_begin(IMFMediaStream *s, IMFAsyncCallback *c, IUnknown *st) { return IMFMediaEventQueue_BeginGetEvent(((AppStream *)s)->q, c, st); }
+static HRESULT WINAPI ast_end(IMFMediaStream *s, IMFAsyncResult *r, IMFMediaEvent **e) { return IMFMediaEventQueue_EndGetEvent(((AppStream *)s)->q, r, e); }
+static HRESULT WINAPI ast_queue(IMFMediaStream *s, MediaEventType t, REFGUID g, HRESULT h, const PROPVARIANT *v) { return IMFMediaEventQueue_QueueEventParamVar(((AppStream *)s)->q, t, g, h, v); }
+static HRESULT WINAPI ast_source(IMFMediaStream *s, IMFMediaSource **o) { (void)s; *o = NULL; return E_NOTIMPL; }
+static HRESULT WINAPI ast_sd(IMFMediaStream *s, IMFStreamDescriptor **o) { *o = ((AppStream *)s)->sd; IMFStreamDescriptor_AddRef(*o); return S_OK; }
+static HRESULT WINAPI ast_request(IMFMediaStream *s, IUnknown *token)
+{
+    AppStream *a = (AppStream *)s;
+    (void)token;
+    IMFSample *smp = NULL; IMFMediaBuffer *b = NULL;
+    if (MFCreateSample(&smp) != S_OK) return E_FAIL;
+    MFCreateMemoryBuffer(64, &b);
+    IMFMediaBuffer_SetCurrentLength(b, 64);
+    IMFSample_AddBuffer(smp, b); IMFMediaBuffer_Release(b);
+    IMFSample_SetSampleTime(smp, a->t); IMFSample_SetSampleDuration(smp, 100000);
+    a->t += 100000;
+    HRESULT hr = IMFMediaEventQueue_QueueEventParamUnk(a->q, MEMediaSample, &kNullGuid, S_OK, (IUnknown *)smp);
+    IMFSample_Release(smp);
+    return hr;
+}
+static IMFMediaStreamVtbl app_stream_vtbl = { ast_qi, ast_addref, ast_release, ast_getevent, ast_begin, ast_end, ast_queue, ast_source, ast_sd, ast_request };
+static HRESULT WINAPI asr_qi(IMFMediaSource *s, REFIID r, void **o)
+{
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IMFMediaEventGenerator) || IsEqualIID(r, &IID_IMFMediaSource)) {
+        *o = s; IMFMediaSource_AddRef(s); return S_OK;
+    }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI asr_addref(IMFMediaSource *s) { return (ULONG)InterlockedIncrement(&((AppSource *)s)->refs); }
+static ULONG WINAPI asr_release(IMFMediaSource *s) { return (ULONG)InterlockedDecrement(&((AppSource *)s)->refs); }
+static HRESULT WINAPI asr_getevent(IMFMediaSource *s, DWORD f, IMFMediaEvent **e) { return IMFMediaEventQueue_GetEvent(((AppSource *)s)->q, f, e); }
+static HRESULT WINAPI asr_begin(IMFMediaSource *s, IMFAsyncCallback *c, IUnknown *st) { return IMFMediaEventQueue_BeginGetEvent(((AppSource *)s)->q, c, st); }
+static HRESULT WINAPI asr_end(IMFMediaSource *s, IMFAsyncResult *r, IMFMediaEvent **e) { return IMFMediaEventQueue_EndGetEvent(((AppSource *)s)->q, r, e); }
+static HRESULT WINAPI asr_queue(IMFMediaSource *s, MediaEventType t, REFGUID g, HRESULT h, const PROPVARIANT *v) { return IMFMediaEventQueue_QueueEventParamVar(((AppSource *)s)->q, t, g, h, v); }
+static HRESULT WINAPI asr_chars(IMFMediaSource *s, DWORD *c) { (void)s; *c = 0; return S_OK; }
+static HRESULT WINAPI asr_pd(IMFMediaSource *s, IMFPresentationDescriptor **o) { return IMFPresentationDescriptor_Clone(((AppSource *)s)->pd, o); }
+static HRESULT WINAPI asr_start(IMFMediaSource *s, IMFPresentationDescriptor *pd, const GUID *fmt, const PROPVARIANT *pos)
+{
+    AppSource *a = (AppSource *)s;
+    (void)pd; (void)fmt; (void)pos;
+    IMFMediaEventQueue_QueueEventParamUnk(a->q, MENewStream, &kNullGuid, S_OK, (IUnknown *)a->st);
+    PROPVARIANT v; PropVariantInit(&v);
+    return IMFMediaEventQueue_QueueEventParamVar(a->q, MESourceStarted, &kNullGuid, S_OK, &v);
+}
+static HRESULT WINAPI asr_stop(IMFMediaSource *s) { (void)s; return S_OK; }
+static HRESULT WINAPI asr_pause(IMFMediaSource *s) { (void)s; return S_OK; }
+static HRESULT WINAPI asr_shutdown(IMFMediaSource *s) { (void)s; return S_OK; }
+static IMFMediaSourceVtbl app_source_vtbl = { asr_qi, asr_addref, asr_release, asr_getevent, asr_begin, asr_end, asr_queue, asr_chars, asr_pd, asr_start, asr_stop, asr_pause, asr_shutdown };
+
+typedef struct AsyncReadCb { IMFSourceReaderCallbackVtbl *lpVtbl; LONG refs; HANDLE got_sample, got_flush; HRESULT hr; DWORD flags; LONG samples; } AsyncReadCb;
+static HRESULT WINAPI arc_qi(IMFSourceReaderCallback *s, REFIID r, void **o)
+{
+    if (IsEqualIID(r, &IID_IUnknown) || IsEqualIID(r, &IID_IMFSourceReaderCallback)) { *o = s; IMFSourceReaderCallback_AddRef(s); return S_OK; }
+    *o = NULL; return E_NOINTERFACE;
+}
+static ULONG WINAPI arc_addref(IMFSourceReaderCallback *s) { return (ULONG)InterlockedIncrement(&((AsyncReadCb *)s)->refs); }
+static ULONG WINAPI arc_release(IMFSourceReaderCallback *s) { return (ULONG)InterlockedDecrement(&((AsyncReadCb *)s)->refs); }
+static HRESULT WINAPI arc_onread(IMFSourceReaderCallback *s, HRESULT hr, DWORD idx, DWORD flags, LONGLONG ts, IMFSample *smp)
+{
+    AsyncReadCb *c = (AsyncReadCb *)s;
+    (void)idx; (void)ts;
+    c->hr = hr; c->flags = flags;
+    if (smp) InterlockedIncrement(&c->samples);
+    SetEvent(c->got_sample);
+    return S_OK;
+}
+static HRESULT WINAPI arc_onflush(IMFSourceReaderCallback *s, DWORD idx) { (void)idx; SetEvent(((AsyncReadCb *)s)->got_flush); return S_OK; }
+static HRESULT WINAPI arc_onevent(IMFSourceReaderCallback *s, DWORD idx, IMFMediaEvent *e) { (void)s; (void)idx; (void)e; return S_OK; }
+static IMFSourceReaderCallbackVtbl async_read_cb_vtbl = { arc_qi, arc_addref, arc_release, arc_onread, arc_onflush, arc_onevent };
+
+static void test_async_app_source_reader(void)
+{
+    IMFMediaType *mt = NULL; IMFStreamDescriptor *sd = NULL; IMFPresentationDescriptor *pd = NULL;
+    CHECK(MFCreateMediaType(&mt) == S_OK);
+    IMFMediaType_SetGUID(mt, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+    IMFMediaType_SetGUID(mt, &MF_MT_SUBTYPE, &MFAudioFormat_Float);
+    IMFMediaType_SetUINT32(mt, &MF_MT_AUDIO_NUM_CHANNELS, 2);
+    IMFMediaType_SetUINT32(mt, &MF_MT_AUDIO_SAMPLES_PER_SECOND, 48000);
+    IMFMediaType_SetUINT32(mt, &MF_MT_AUDIO_BITS_PER_SAMPLE, 32);
+    CHECK(MFCreateStreamDescriptor(0, 1, &mt, &sd) == S_OK);
+    CHECK(MFCreatePresentationDescriptor(1, &sd, &pd) == S_OK);
+    CHECK(IMFPresentationDescriptor_SelectStream(pd, 0) == S_OK);
+    AppStream st = { &app_stream_vtbl, 1, NULL, sd, 0 };
+    AppSource src = { &app_source_vtbl, 1, NULL, pd, &st };
+    CHECK(MFCreateEventQueue(&st.q) == S_OK && MFCreateEventQueue(&src.q) == S_OK);
+    AsyncReadCb cb = { &async_read_cb_vtbl, 1, CreateEventW(NULL, FALSE, FALSE, NULL), CreateEventW(NULL, FALSE, FALSE, NULL), E_FAIL, 0, 0 };
+    IMFAttributes *a = NULL;
+    CHECK(MFCreateAttributes(&a, 1) == S_OK);
+    CHECK(IMFAttributes_SetUnknown(a, &MF_SOURCE_READER_ASYNC_CALLBACK, (IUnknown *)&cb) == S_OK);
+    IMFSourceReader *r = NULL;
+    CHECK(MFCreateSourceReaderFromMediaSource((IMFMediaSource *)&src, a, &r) == S_OK && r);
+    if (r) {
+        DWORD idx = 0, flags = 0; LONGLONG ts = 0; IMFSample *smp = NULL;
+        CHECK(IMFSourceReader_ReadSample(r, 0, 0, &idx, &flags, &ts, &smp) == MF_E_INVALIDREQUEST);   /* outputs: synchronous only */
+        CHECK(IMFSourceReader_ReadSample(r, 5, 0, NULL, NULL, NULL, NULL) == MF_E_INVALIDSTREAMNUMBER);
+        CHECK(IMFSourceReader_ReadSample(r, 0, 0, NULL, NULL, NULL, NULL) == S_OK);   /* returns at once */
+        CHECK(WaitForSingleObject(cb.got_sample, 5000) == WAIT_OBJECT_0);
+        CHECK(cb.hr == S_OK && cb.samples == 1 && !(cb.flags & MF_SOURCE_READERF_ERROR));
+        CHECK(IMFSourceReader_Flush(r, 7) == MF_E_INVALIDSTREAMNUMBER);
+        CHECK(IMFSourceReader_Flush(r, MF_SOURCE_READER_ALL_STREAMS) == S_OK);
+        CHECK(WaitForSingleObject(cb.got_flush, 5000) == WAIT_OBJECT_0);
+        CHECK(IMFSourceReader_ReadSample(r, MF_SOURCE_READER_ANY_STREAM, 0, NULL, NULL, NULL, NULL) == S_OK);   /* reads again after it */
+        CHECK(WaitForSingleObject(cb.got_sample, 5000) == WAIT_OBJECT_0 && cb.samples == 2);
+        IMFSourceReader_Release(r);
+    }
+    IMFAttributes_Release(a);
+    for (int i = 0; i < 200 && cb.refs != 1; i++) Sleep(10);   /* the worker may drop the reader's last reference just after OnReadSample */
+    CHECK(cb.refs == 1);   /* the reader let go of its callback */
+    IMFMediaEventQueue_Shutdown(st.q); IMFMediaEventQueue_Release(st.q);
+    IMFMediaEventQueue_Shutdown(src.q); IMFMediaEventQueue_Release(src.q);
+    CloseHandle(cb.got_sample); CloseHandle(cb.got_flush);
+    IMFPresentationDescriptor_Release(pd); IMFStreamDescriptor_Release(sd); IMFMediaType_Release(mt);
+}
+
 int main(int argc, char **argv)
 {
     IMFSourceReader *r = (IMFSourceReader *)1;
@@ -5455,6 +5584,7 @@ int main(int argc, char **argv)
     test_sample_copy_to_buffer_safety();
     test_dxgi_buffer_staging_fastpath();
     test_mf_ext_429();
+    test_async_app_source_reader();
     if (argc > 1 && !strcmp(argv[1], "media")) { test_reader(); test_reader_strict_stream(); test_reader_unread_stream(); test_audio_mft_fifo_edges(); }
     CHECK(MFShutdown() == S_OK);
     if (!fails) printf(argc > 1 ? "MFPLAT MEDIA OK\n" : "MFPLAT OK\n");

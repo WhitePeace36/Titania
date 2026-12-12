@@ -684,6 +684,44 @@ static void test_reports(void)
     CloseHandle(c);
 }
 
+/* a synchronous ReadFile with no report coming ends by CancelSynchronousIo / CancelIoEx from another thread with
+ * ERROR_OPERATION_ABORTED (bug: nothing but input or an unplug ended it; a thread stuck there held up the exit) */
+struct sync_read { HANDLE h; BOOL ok; DWORD err; };
+static DWORD WINAPI sync_read_thread(void *p)
+{
+    struct sync_read *s = p;
+    BYTE r[16]; DWORD n = 0;
+    SetLastError(0xdeadbeef);
+    s->ok = ReadFile(s->h, r, sizeof r, &n, NULL);
+    s->err = GetLastError();
+    return 0;
+}
+static void test_sync_read_cancel(void)
+{
+    HANDLE h = CreateFileW(pad_path, GENERIC_READ | GENERIC_WRITE, 3, NULL, OPEN_EXISTING, 0, NULL);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    if (h == INVALID_HANDLE_VALUE) return;
+    Sleep(100);
+    CHECK(HidD_FlushQueue(h));
+    for (int how = 0; how < 2; how++) {
+        struct sync_read s = { h, TRUE, 0 };
+        HANDLE t = CreateThread(NULL, 0, sync_read_thread, &s, 0, NULL);
+        CHECK(WaitForSingleObject(t, 300) == WAIT_TIMEOUT);   /* blocked in the read */
+        if (how == 0) CHECK(CancelSynchronousIo(t));
+        else CHECK(CancelIoEx(h, NULL));
+        CHECK(WaitForSingleObject(t, 3000) == WAIT_OBJECT_0);
+        CHECK(!s.ok && s.err == ERROR_OPERATION_ABORTED);
+        SetLastError(0xdeadbeef);
+        CHECK(!CancelSynchronousIo(t) && GetLastError() == ERROR_NOT_FOUND);   /* nothing left to cancel */
+        CloseHandle(t);
+    }
+    /* the handle still reads: a report after the cancels */
+    BYTE out[2] = { 0, 0x66 }, r[16]; DWORD n = 0;
+    CHECK(WriteFile(h, out, 2, &n, NULL) && n == 2);
+    CHECK(ReadFile(h, r, sizeof r, &n, NULL) && n == 5 && r[1] == 0x66);
+    CloseHandle(h);
+}
+
 /* ------------------------------------------------------------------ HidP_* on the gamepad's preparsed data */
 
 static void test_hidp(void)
@@ -1338,6 +1376,7 @@ int main(int argc, char **argv)
     test_cfgmgr32();
     test_hidd();
     test_reports();
+    test_sync_read_cancel();
     test_hidp();
     test_i8042();
     test_winusb();

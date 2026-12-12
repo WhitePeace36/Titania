@@ -344,15 +344,16 @@ void run_rumble_jobs(const std::vector<RumbleJob> &jobs)
         if (wake_fd >= 0) { uint64_t one = 1; (void)!write(wake_fd, &one, 8); }
     }
 }
-/* the pad's vibration changed (xi.lock held): written now (via jobs), dropped when the motors already have it,
- * or left to the input thread when the last write was less than RUMBLE_MIN_MS ago or an ioctl is in flight */
+/* the pad's vibration changed (xi.lock held): dropped when the motors already have it, else left to the input thread
+ * (a real pad's EVIOCSFF can block: on a uinput pad, Steam's virtual ones, it waits for the owning process; bug:
+ * XInputSetState stalled the game thread there). Written now (via jobs) only without an input thread to wake. */
 void rumble_locked(Pad &p, std::vector<RumbleJob> &jobs, bool xinput = true)
 {
     /* XInputEnable(FALSE) and the Steam overlay only silence XInput's own requests; the game's value stays in p.vib */
     bool on = !xinput || (xi.enabled && !(__atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED) & 1));
     WORD strong = on ? p.vib.wLeftMotorSpeed : 0, weak = on ? p.vib.wRightMotorSpeed : 0;
     if (!p.ff_busy && p.ff_sent && strong == p.ff_s && weak == p.ff_w) { p.ff_pend = false; return; }
-    if (p.ff_busy || (p.ff_sent && now_ms() - p.ff_sent_at < RUMBLE_MIN_MS)) {
+    if (p.ff_busy || (p.ff_sent && now_ms() - p.ff_sent_at < RUMBLE_MIN_MS) || (p.ff && !p.synthetic && xi.wake >= 0)) {
         bool kick = !p.ff_pend && !p.ff_busy;
         p.ff_pend = true; p.ff_ps = strong; p.ff_pw = weak;
         uint64_t one = 1;
@@ -636,8 +637,8 @@ void start()
     xi.wake = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     scan_dir();
     pthread_t th;
-    pthread_create(&th, nullptr, input_thread, nullptr);
-    pthread_detach(th);
+    if (pthread_create(&th, nullptr, input_thread, nullptr)) { if (xi.wake >= 0) close(xi.wake); xi.wake = -1; }   /* rumble then written directly */
+    else pthread_detach(th);
 }
 
 Pad *pad_locked(DWORD i)

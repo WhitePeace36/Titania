@@ -2401,11 +2401,7 @@ static WINAPI HGDIOBJ tt_GdiCreateLocalBitmap(HGDIOBJ hbm)
         return nullptr;
     }
     HGDIOBJ h = gdi_add(b);
-    if (!h) {
-        destroy(b);
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return nullptr;
-    }
+    if (!h) return nullptr;   /* gdi_add freed it, ERROR_NOT_ENOUGH_MEMORY */
     return h;
 }
 
@@ -2431,11 +2427,7 @@ static WINAPI HGDIOBJ tt_GdiCreateLocalFont(HGDIOBJ hfont)
     f->lf.lfHeight = -16;
     f->lf.lfWeight = 400;
     HGDIOBJ h = gdi_add(f);
-    if (!h) {
-        destroy(f);
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return nullptr;
-    }
+    if (!h) return nullptr;   /* gdi_add freed it, ERROR_NOT_ENOUGH_MEMORY */
     return h;
 }
 
@@ -2453,11 +2445,7 @@ static WINAPI HGDIOBJ tt_GdiCreateLocalPalette(HGDIOBJ hpal)
     p->type = G_PAL;
     p->entries = { 0x00000000u, 0x00FFFFFFu };
     HGDIOBJ h = gdi_add(p);
-    if (!h) {
-        destroy(p);
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return nullptr;
-    }
+    if (!h) return nullptr;   /* gdi_add freed it, ERROR_NOT_ENOUGH_MEMORY */
     return h;
 }
 
@@ -2474,11 +2462,7 @@ static WINAPI HGDIOBJ tt_GdiCreateLocalRegion(HGDIOBJ hrgn)
     }
     r->type = G_REGION;
     HGDIOBJ h = gdi_add(r);
-    if (!h) {
-        destroy(r);
-        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-        return nullptr;
-    }
+    if (!h) return nullptr;   /* gdi_add freed it, ERROR_NOT_ENOUGH_MEMORY */
     return h;
 }
 

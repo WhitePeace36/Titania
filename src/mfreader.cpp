@@ -25,6 +25,40 @@
 
 constexpr DWORD FIRST_VIDEO = 0xFFFFFFFC, FIRST_AUDIO = 0xFFFFFFFD, ALL_STREAMS = 0xFFFFFFFE, MEDIASOURCE = 0xFFFFFFFF;
 enum : DWORD { RF_ERROR = 1, RF_ENDOFSTREAM = 2, RF_CURRENTMEDIATYPECHANGED = 0x20 };
+namespace {
+struct ReadRequest { DWORD stream, flags; bool flush; };   /* flush: an asynchronous Flush, run in order */
+/* Asynchronous mode (MF_SOURCE_READER_ASYNC_CALLBACK) of both readers: their queued reads and flushes run in order on
+ * one MF work item at a time and answer through OnReadSample / OnFlush. R has lock_, callback_, requests_, worker_,
+ * flushes_, flush_locked(stream) and read_one(...) (takes lock_ itself). */
+template <class R> void async_worker(void *p)
+{
+    R *r = (R *)p;
+    for (;;) {
+        ReadRequest q;
+        {
+            tt::ScopedLock l(r->lock_);
+            if (r->requests_.empty()) { r->worker_ = false; break; }
+            q = r->requests_.front();
+            r->requests_.pop_front();
+        }
+        if (q.flush) {   /* after the reads before it, before those after it; OnFlush on this thread */
+            { tt::ScopedLock l(r->lock_); r->flush_locked(q.stream); r->flushes_--; }
+            r->callback_->OnFlush(q.stream);
+            continue;
+        }
+        DWORD actual = 0, flags = 0; LONGLONG ts = 0; IMFSample_ *s = nullptr;
+        HRESULT hr = r->read_one(q.stream, q.flags, &actual, &flags, &ts, &s);
+        r->callback_->OnReadSample(hr, actual, flags, ts, s);
+        if (s) s->Release();
+    }
+    r->Release();
+}
+/* under r->lock_: a worker for the queue unless one runs */
+template <class R> void async_kick_locked(R *r)
+{
+    if (!r->worker_) { r->worker_ = true; r->AddRef(); tt_mf_queue_work(async_worker<R>, r); }
+}
+}   /* namespace */
 
 #ifdef TT_HAVE_FFMPEG
 static bool guid_eq(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
@@ -61,8 +95,6 @@ static const GUID *decoder_mft_clsid(const GUID &sub)
     if (guid_eq(sub, MFAudioFormat_WMAudioV8)) return &CLSID_CWMADecMediaObject;
     return nullptr;
 }
-
-struct ReadRequest { DWORD stream, flags; bool flush; };   /* flush: an asynchronous Flush, run in order */
 
 class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceReaderEx_> {
     pthread_mutex_t lock_ = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
@@ -253,30 +285,13 @@ class SourceReader final : public tt::Com<SourceReader, tt_mf_ifaces::IMFSourceR
         return S_OK;
     }
 
-    static void worker(void *p)
+    HRESULT read_one(DWORD index, DWORD flags, DWORD *actual, DWORD *sflags, LONGLONG *ts, IMFSample_ **sample)
     {
-        SourceReader *r = (SourceReader *)p;
-        for (;;) {
-            ReadRequest q;
-            {
-                tt::ScopedLock l(r->lock_);
-                if (r->requests_.empty()) { r->worker_ = false; break; }
-                q = r->requests_.front();
-                r->requests_.pop_front();
-            }
-            if (q.flush) {   /* after the reads before it, before those after it; OnFlush on this thread */
-                { tt::ScopedLock l(r->lock_); r->flush_locked(q.stream); r->flushes_--; }
-                r->callback_->OnFlush(q.stream);
-                continue;
-            }
-            DWORD actual, flags; LONGLONG ts; IMFSample_ *s;
-            HRESULT hr;
-            { tt::ScopedLock l(r->lock_); hr = r->read_locked(q.stream, q.flags, &actual, &flags, &ts, &s); }
-            r->callback_->OnReadSample(hr, actual, flags, ts, s);
-            if (s) s->Release();
-        }
-        r->Release();
+        tt::ScopedLock l(lock_);
+        return read_locked(index, flags, actual, sflags, ts, sample);
     }
+    template <class R> friend void async_worker(void *);
+    template <class R> friend void async_kick_locked(R *);
 
 public:
     AVFormatContext *format() const { return fmt_; }
@@ -503,7 +518,7 @@ public:
             if (index != ALL_STREAMS && !stream(index)) return MF_E_INVALIDSTREAMNUMBER;
             if (flushes_) return MF_E_NOTACCEPTING;   /* a flush is pending */
             requests_.push_back({ index, flags, false });
-            if (!worker_) { worker_ = true; AddRef(); tt_mf_queue_work(worker, this); }
+            async_kick_locked(this);
             return S_OK;
         }
         if (!sflags || !sample) return E_POINTER;
@@ -537,7 +552,7 @@ public:
         requests_.swap(keep);
         requests_.push_back({ index, 0, true });
         flushes_++;
-        if (!worker_) { worker_ = true; AddRef(); tt_mf_queue_work(worker, this); }
+        async_kick_locked(this);
         return S_OK;
     }
     class ReaderMediaSource final : public tt::Com<ReaderMediaSource, IMFMediaSource_> {
@@ -907,6 +922,13 @@ class GenericSourceReader final : public tt::Com<GenericSourceReader, tt_mf_ifac
     uint64_t restart_gen_ = 0;
     bool has_pending_pos_ = false;
     LONGLONG pending_pos_ = 0;
+    IMFSourceReaderCallback_ *callback_ = nullptr;   /* asynchronous mode */
+    std::deque<ReadRequest> requests_;
+    bool worker_ = false;
+    int flushes_ = 0;                                /* asynchronous flushes queued, not yet done */
+    template <class R> friend void async_worker(void *);
+    template <class R> friend void async_kick_locked(R *);
+    void flush_locked(DWORD) {}                      /* samples are pulled from the source per read: nothing queued here */
 
     HRESULT ensure_started()
     {
@@ -1044,6 +1066,7 @@ public:
             if (s.native) s.native->Release();
             if (s.sd) s.sd->Release();
         }
+        if (callback_) callback_->Release();
         if (d3d_mgr_) d3d_mgr_->Release();
         if (pd_) pd_->Release();
         if (source_) {
@@ -1064,6 +1087,8 @@ public:
         if (attrs && attrs->GetUINT32(kDisconnectOnShutdown, &dis) >= 0 && dis)
             want_shutdown = false;
         if (attrs) attrs->GetUnknown(MF_SOURCE_READER_D3D_MANAGER, IID_IUnknown, (void **)&d3d_mgr_);
+        if (attrs) attrs->GetUnknown(MF_SOURCE_READER_ASYNC_CALLBACK, IID_IMFSourceReaderCallback, (void **)&callback_);
+        if (callback_ && !tt_mf_ifaces::probe_vtable(callback_, 6)) callback_ = nullptr;   /* not a callback: never called */
         source_ = src;
         source_->AddRef();
         HRESULT hr = source_->CreatePresentationDescriptor(&pd_);
@@ -1441,6 +1466,7 @@ public:
     {
         (void)format;
         tt::ScopedLock l(lock_);
+        if (!requests_.empty()) return MF_E_INVALIDREQUEST;   /* reads pending (asynchronous mode) */
         for (auto &s : streams_) { s.eos = false; s.has_ts = false; s.last_ts = 0; }
         need_restart_ = true;
         restart_gen_++;
@@ -1449,6 +1475,19 @@ public:
         return S_OK;
     }
     HRESULT WINAPI ReadSample(DWORD index, DWORD flags, DWORD *actual, DWORD *stream_flags, LONGLONG *ts, IMFSample_ **sample) override
+    {
+        if (callback_) {   /* asynchronous: the answer comes through OnReadSample */
+            if (actual || stream_flags || ts || sample) return MF_E_INVALIDREQUEST;
+            tt::ScopedLock l(lock_);
+            if (index != ALL_STREAMS && !stream_of(index)) return MF_E_INVALIDSTREAMNUMBER;
+            if (flushes_) return MF_E_NOTACCEPTING;   /* a flush is pending */
+            requests_.push_back({ index, flags, false });
+            async_kick_locked(this);
+            return S_OK;
+        }
+        return read_one(index, flags, actual, stream_flags, ts, sample);
+    }
+    HRESULT read_one(DWORD index, DWORD flags, DWORD *actual, DWORD *stream_flags, LONGLONG *ts, IMFSample_ **sample)
     {
         if (actual) *actual = 0;
         if (stream_flags) *stream_flags = 0;
@@ -1744,7 +1783,19 @@ public:
     HRESULT WINAPI Flush(DWORD index) override
     {
         tt::ScopedLock l(lock_);
-        if (index != ALL_STREAMS && !stream_of(index)) return MF_E_INVALIDSTREAMNUMBER;
+        DWORD real = index;
+        StreamInfo *target = index == ALL_STREAMS ? nullptr : stream_of(index, &real);
+        if (index != ALL_STREAMS && !target) return MF_E_INVALIDSTREAMNUMBER;
+        if (!callback_) return S_OK;
+        if (flushes_) return MF_E_INVALIDREQUEST;   /* one flush at a time */
+        /* as SourceReader::Flush: the stream's queued reads are dropped without OnReadSample, then OnFlush */
+        std::deque<ReadRequest> keep;
+        for (const ReadRequest &q : requests_)
+            if (target && q.stream != ALL_STREAMS && stream_of(q.stream) != target) keep.push_back(q);
+        requests_.swap(keep);
+        requests_.push_back({ real, 0, true });
+        flushes_++;
+        async_kick_locked(this);
         return S_OK;
     }
     HRESULT WINAPI GetServiceForStream(DWORD index, const GUID &service, const GUID &iid, void **out) override

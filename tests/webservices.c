@@ -957,6 +957,116 @@ static void test_round2_regressions(HMODULE hMod) {
     WsFreeHeap(heap);
 }
 
+/* an HTTPS request to a server that accepts the connection and never answers, timeouts disabled: WsAbortChannel ends
+ * it (bug: the socket went blocking and SSL_connect waited for good, nothing could reach it) */
+typedef struct { WS_CHANNEL *ch; HRESULT hr; } SilentCallCtx;
+static DWORD WINAPI silent_request_thread(LPVOID param) {
+    SilentCallCtx *c = (SilentCallCtx *)param;
+    WS_XML_STRING act = WS_XML_STRING_VALUE("urn:titania:Add"), loc = WS_XML_STRING_VALUE("AddReq");
+    WS_XML_STRING ns = WS_XML_STRING_VALUE("urn:titania:calc");
+    WS_ELEMENT_DESCRIPTION body = { &loc, &ns, WS_INT32_TYPE, NULL };
+    WS_MESSAGE_DESCRIPTION desc = { &act, &body };
+    WS_MESSAGE *reqM = NULL, *repM = NULL;
+    WsCreateMessageForChannel(c->ch, NULL, 0, &reqM, NULL);
+    WsCreateMessageForChannel(c->ch, NULL, 0, &repM, NULL);
+    int in = 1, out = 0;
+    c->hr = WsRequestReply(c->ch, reqM, &desc, WS_WRITE_REQUIRED_VALUE, &in, sizeof(in),
+                           repM, &desc, WS_READ_REQUIRED_VALUE, NULL, &out, sizeof(out), NULL, NULL);
+    WsFreeMessage(repM);
+    WsFreeMessage(reqM);
+    return 0;
+}
+static void test_abort_ends_silent_handshake(void) {
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    SOCKET ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in sa = { 0 };
+    int salen = sizeof(sa);
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    CHECK(bind(ls, (struct sockaddr *)&sa, sizeof(sa)) == 0 && listen(ls, 4) == 0, "silent server");
+    getsockname(ls, (struct sockaddr *)&sa, &salen);
+    WCHAR url[128];
+    swprintf(url, 128, L"https://127.0.0.1:%u/calc", (unsigned)ntohs(sa.sin_port));
+    BOOL timeouts = FALSE;
+    WS_CHANNEL_PROPERTY prop = { WS_CHANNEL_PROPERTY_ENABLE_TIMEOUTS, &timeouts, sizeof(timeouts) };
+    WS_CHANNEL *ch = NULL;
+    CHECK(WsCreateChannel(WS_CHANNEL_TYPE_REQUEST, WS_HTTP_CHANNEL_BINDING, &prop, 1, NULL, &ch, NULL) == S_OK, "WsCreateChannel (no timeouts)");
+    WS_ENDPOINT_ADDRESS ep = { { (ULONG)wcslen(url), url }, NULL, NULL, NULL };
+    CHECK(ch && WsOpenChannel(ch, &ep, NULL, NULL) == S_OK, "WsOpenChannel https");
+    if (ch) {
+        SilentCallCtx c = { ch, S_OK };
+        HANDLE th = CreateThread(NULL, 0, silent_request_thread, &c, 0, NULL);
+        CHECK(WaitForSingleObject(th, 500) == WAIT_TIMEOUT, "the request waits in the handshake");
+        HRESULT (WINAPI *abort_ch)(WS_CHANNEL *, WS_ERROR *) =
+            (HRESULT (WINAPI *)(WS_CHANNEL *, WS_ERROR *))(void *)GetProcAddress(GetModuleHandleA("webservices.dll"), "WsAbortChannel");
+        CHECK(abort_ch && abort_ch(ch, NULL) == S_OK, "WsAbortChannel");
+        CHECK(WaitForSingleObject(th, 5000) == WAIT_OBJECT_0, "WsAbortChannel ended the handshake");
+        CHECK(FAILED(c.hr), "aborted request failed: 0x%08lx", (unsigned long)c.hr);
+        CloseHandle(th);
+        WsFreeChannel(ch);
+    }
+    closesocket(ls);
+    WSACleanup();
+}
+
+/* two acceptors on one listener, one connection: the one that loses it keeps waiting, and WsAbortListener ends it
+ * (bug: the listening socket was blocking, the loser could sit in accept4 where no abort reached it) */
+typedef struct { WS_LISTENER *l; HRESULT hr; WS_CHANNEL *ch; } AcceptCtx;
+static DWORD WINAPI accept_thread(LPVOID param) {
+    AcceptCtx *a = (AcceptCtx *)param;
+    if (FAILED(a->hr = WsCreateChannelForListener(a->l, NULL, 0, &a->ch, NULL))) return 0;
+    a->hr = WsAcceptChannel(a->l, a->ch, NULL, NULL);
+    return 0;
+}
+static void test_dual_acceptor_abort(void) {
+    WS_LISTENER *l = NULL;
+    CHECK(WsCreateListener(WS_CHANNEL_TYPE_REPLY, WS_HTTP_CHANNEL_BINDING, NULL, 0, NULL, &l, NULL) == S_OK, "WsCreateListener");
+    if (!l) return;
+    HRESULT hr = E_FAIL;
+    USHORT port = 0;
+    WCHAR url[128];
+    for (USHORT p = 19300; p < 19350 && FAILED(hr); ++p) {
+        swprintf(url, 128, L"http://127.0.0.1:%u/dual", (unsigned)p);
+        WS_STRING u = { (ULONG)wcslen(url), url };
+        hr = WsOpenListener(l, &u, NULL, NULL);
+        if (SUCCEEDED(hr)) port = p; else WsResetListener(l, NULL);
+    }
+    CHECK(SUCCEEDED(hr), "WsOpenListener dual: 0x%08lx", (unsigned long)hr);
+    if (FAILED(hr)) { WsFreeListener(l); return; }
+    AcceptCtx a[2] = { { l, S_OK, NULL }, { l, S_OK, NULL } };
+    HANDLE th[2] = { CreateThread(NULL, 0, accept_thread, &a[0], 0, NULL), CreateThread(NULL, 0, accept_thread, &a[1], 0, NULL) };
+    Sleep(200);
+    WSADATA wsa;
+    WSAStartup(MAKEWORD(2, 2), &wsa);
+    SOCKET c = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    struct sockaddr_in sa = { 0 };
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = htons(port);
+    CHECK(connect(c, (struct sockaddr *)&sa, sizeof(sa)) == 0, "connect to the listener");
+    DWORD first = WaitForMultipleObjects(2, th, FALSE, 5000);
+    CHECK(first == WAIT_OBJECT_0 || first == WAIT_OBJECT_0 + 1, "one acceptor took the connection");
+    if (first <= WAIT_OBJECT_0 + 1) {
+        int w = (int)(first - WAIT_OBJECT_0);
+        CHECK(a[w].hr == S_OK, "accepted: 0x%08lx", (unsigned long)a[w].hr);
+        CHECK(WaitForSingleObject(th[!w], 300) == WAIT_TIMEOUT, "the other one still waits");
+    }
+    HRESULT (WINAPI *abort_l)(WS_LISTENER *, WS_ERROR *) =
+        (HRESULT (WINAPI *)(WS_LISTENER *, WS_ERROR *))(void *)GetProcAddress(GetModuleHandleA("webservices.dll"), "WsAbortListener");
+    CHECK(abort_l && abort_l(l, NULL) == S_OK, "WsAbortListener");
+    CHECK(WaitForMultipleObjects(2, th, TRUE, 5000) == WAIT_OBJECT_0, "both acceptors returned");
+    CHECK(FAILED(a[0].hr) != FAILED(a[1].hr), "one accepted, one aborted");
+    for (int i = 0; i < 2; i++) {
+        CloseHandle(th[i]);
+        if (a[i].ch) { WsCloseChannel(a[i].ch, NULL, NULL); WsFreeChannel(a[i].ch); }
+    }
+    closesocket(c);
+    WSACleanup();
+    WsCloseListener(l, NULL, NULL);
+    WsFreeListener(l);
+}
+
 int main(void) {
     HMODULE hMod = LoadLibraryA("webservices.dll");
     test_all_exports(hMod);
@@ -968,6 +1078,8 @@ int main(void) {
     test_loopback_channel_and_proxy(WS_TCP_CHANNEL_BINDING, L"net.tcp://127.0.0.1:%u/calc", 19200);
     test_metadata_security_and_async(hMod);
     test_round2_regressions(hMod);
+    test_abort_ends_silent_handshake();
+    test_dual_acceptor_abort();
 
     if (g_fails == 0) {
         printf("WEBSERVICES OK\n");

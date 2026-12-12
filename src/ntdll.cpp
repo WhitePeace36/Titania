@@ -1442,7 +1442,13 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
             for (const char *n : { ".", ".." }) if (wild_match(c.mask, n)) c.names.push_back(n);
         } else if (std::string lit; !c.mask.empty() && c.mask.find_first_of(u"*?<>\"~\\/") == std::u16string::npos &&
                    c.mask != u"." && c.mask != u".." && !(lit = utf8(c.mask)).empty() &&
-                   [&] { struct stat ls; return !lstat((std::string(o->u.file.path) + "/" + lit).c_str(), &ls) && !S_ISLNK(ls.st_mode); }()) {
+                   [&] {
+                       extern bool tt_dir_case_exact(int dfd);   /* file_path.cpp: not a case-folding directory */
+                       int dfd = open(o->u.file.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NONBLOCK);
+                       bool exact = tt_dir_case_exact(dfd);
+                       if (dfd >= 0) close(dfd);
+                       struct stat ls;
+                       return exact && !lstat((std::string(o->u.file.path) + "/" + lit).c_str(), &ls) && !S_ISLNK(ls.st_mode); }()) {
             /* a literal name that exists in this case (not a link: a case alias is left out of listings): the entry
              * itself, one stat instead of reading the whole directory; any other case takes the scan */
             c.names.push_back(lit);
