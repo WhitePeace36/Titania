@@ -366,6 +366,9 @@ class Buffer;
 class CaptureBuffer;
 
 const DS3DLISTENER default_listener = { sizeof(DS3DLISTENER), { 0, 0, 0 }, { 0, 0, 0 }, { 0, 0, 1 }, { 0, 1, 0 }, 1.0f, 1.0f, 1.0f };
+/* an application effect run by the mixer with the device lock dropped: up to two pieces (a wrap) of b's fxdata */
+struct FxJob { Buffer *b; uint32_t gen; uint64_t frames; BYTE *p[2]; ULONG bytes[2]; };
+
 const DS3DBUFFER default_3d = { sizeof(DS3DBUFFER), { 0, 0, 0 }, { 0, 0, 0 }, 360, 360, { 0, 0, 1 }, 0, 1.0f, DS3D_DEFAULTMAXDISTANCE, DS3DMODE_NORMAL };
 
 struct Device {
@@ -393,6 +396,8 @@ struct Device {
     HANDLE pend[64];                 /* notification events to signal after the lock is dropped */
     unsigned npend = 0;
     UINT64 mixed = 0;                /* device frames mixed */
+    std::vector<FxJob> fx_jobs;      /* reserved by SetFX (one per buffer with application effects), never grown by the mixer */
+    bool fx_inflight = false;        /* atomic, set under the lock: the mixer uses fx_jobs and their buffers' fx/fxdata unlocked */
 
     Device() { for (float &m : master) m = 1.0f; lis.cur = lis.pend = default_listener; }
     void addref() { __atomic_add_fetch(&refs, 1, __ATOMIC_ACQ_REL); }
@@ -400,6 +405,8 @@ struct Device {
     HRESULT open(IMMDevice_ *dev);
     void shutdown();
     void mix_locked(float *out, UINT32 frames);
+    void run_app_fx(UINT32 frames);   /* lock held; dropped while the DMOs run */
+    void drop_fx_jobs();              /* unlocked */
     void queue_event(HANDLE h)
     {
         if (!h) return;
@@ -561,6 +568,8 @@ public:
     std::vector<FxSlot> fx;
     std::vector<BYTE> fxdata;          /* application effects: the processed copy of the data the mixer reads */
     uint64_t fx_start = 0, fx_count = 0;   /* frames of fxdata processed from fx_start on (wrapping) */
+    uint64_t fx_pending = 0;               /* frames after those the mixer is processing unlocked */
+    uint32_t fx_gen = 0;                   /* bumped when fxdata's processed frames go stale (Play, Unlock): drops pending ones */
     pthread_mutex_t fx_lock = PTHREAD_MUTEX_INITIALIZER;   /* SetFX vs Play: fx stays put while Play calls its DMOs
                                                             * outside the device lock; taken before dev->lock */
     Notify notify_if{ this };
@@ -580,12 +589,24 @@ public:
         dev->release();
     }
     void iface_up() { __atomic_add_fetch(&ifaces_, 1, __ATOMIC_ACQ_REL); }
+    bool iface_try_up()   /* not once it reached 0: the buffer is being deleted */
+    {
+        LONG v = __atomic_load_n(&ifaces_, __ATOMIC_RELAXED);
+        while (v > 0) if (__atomic_compare_exchange_n(&ifaces_, &v, v + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return true;
+        return false;
+    }
     void iface_down();
 
     DWORD nframes() const { return data ? data->len / fmt.block : 0; }
     bool is3d() const { return (flags & DSBCAPS_CTRL3D) && cur3d.dwMode != DS3DMODE_DISABLE; }
     void recalc();                       /* device lock held */
-    const BYTE *app_fx_source(uint64_t need);   /* device lock held */
+    uint64_t fx_need(UINT32 frames) const   /* source frames mixing `frames` device frames reads (resampler lookahead) */
+    {
+        return step == ONE ? frames : (((uint64_t)frames * step + (pos & 0xFFFFFFFFu)) >> 32) + 3;
+    }
+    uint64_t app_fx_want(uint64_t need);          /* device lock held */
+    bool app_fx_queue(uint64_t need, FxJob &j);   /* device lock held */
+    void app_fx_trim(DWORD off, DWORD bytes);     /* device lock held */
     DWORD play_cursor_locked();
     void stop_locked(bool to_play_cursor);
     void mix(float *acc, UINT32 frames);

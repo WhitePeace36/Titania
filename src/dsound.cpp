@@ -34,7 +34,7 @@
  * DirectShow's DMO wrapper; parameter envelopes are not supported). Other effect GUIDs are an
  * application's own DMO registered under that CLSID (REGDB_E_CLASSNOTREG/DSFXR_UNKNOWN when there is
  * none): it gets the buffer's format as input and output type and processes the buffer's data in place
- * at the buffer's rate, in a processed copy read by the mixer (Buffer::app_fx_source), with
+ * at the buffer's rate, in a processed copy read by the mixer (Device::run_app_fx, outside the device lock), with
  * Discontinuity on Play. The standard effects attached to a buffer
  * report the buffer's format as their DMO types and take no other while attached.
  *
@@ -54,6 +54,7 @@ namespace tt_ds {
 namespace {
 LONG g_fx_getobj_inflight[64] = {};
 inline size_t fx_inflight_slot(const void *p) { return ((uintptr_t)p >> 4) & 63u; }
+thread_local bool t_mixer;   /* this is a device's mixer thread (application effects run on it) */
 }
 
 /* ------------------------------------------------------------------ kernel32 */
@@ -392,6 +393,7 @@ HRESULT Device::open(IMMDevice_ *dev)
     addref();   /* the mixer thread's reference, dropped in shutdown() */
     thread = start_thread([](void *p) WINAPI -> DWORD {
         Device *d = (Device *)p;
+        t_mixer = true;
         tt_mmcss_scope mmcss("Audio");
         HANDLE hs[2] = { d->quit, d->event };
         for (;;) {
@@ -400,14 +402,16 @@ HRESULT Device::open(IMMDevice_ *dev)
             UINT32 pad = 0;
             if (!d->dead && d->client->GetCurrentPadding(&pad) == S_OK && pad < d->bufsize) {
                 UINT32 n = d->bufsize - pad;
+                d->run_app_fx(n);
                 BYTE *out = nullptr;
-                if (d->render->GetBuffer(n, &out) == S_OK) {
+                if (!d->dead && d->render->GetBuffer(n, &out) == S_OK) {
                     d->mix_locked((float *)out, n);
                     d->render->ReleaseBuffer(n, 0);
                 }
             }
             if (d->npend) d->flush_events();
             pthread_mutex_unlock(&d->lock);
+            d->drop_fx_jobs();
         }
         return 0;
     }, this);
@@ -565,27 +569,83 @@ void Buffer::stop_locked(bool to_play_cursor)
 
 /* Application effects (DMOs) work on the buffer's own data, in its format (Windows): the frames the mixer is about
  * to read are copied to fxdata and processed there in place, each once and in play order, `need` frames from the
- * play position on. A jump (SetCurrentPosition, a new Play) starts over. -> what the mixer reads.
- * shortcut: the DMO runs under the device lock, so one that calls this device's DirectSound from Process deadlocks;
- * move processing out of the lock if an application needs that. */
-const BYTE *Buffer::app_fx_source(uint64_t need)
+ * play position on. A jump (SetCurrentPosition, a new Play) starts over. They are the application's code, so they
+ * run with the device lock dropped (Device::run_app_fx): one may call DirectSound from Process.
+ * Drops what was played from the processed frames -> how many must be processed from fx_start on to mix. */
+uint64_t Buffer::app_fx_want(uint64_t need)
 {
     const uint64_t n = nframes(), cur = pos >> 32;
-    if (!n || cur >= n) return fxdata.data();
+    if (!n || cur >= n) return 0;
     const uint64_t played = cur >= fx_start ? cur - fx_start : cur + n - fx_start;
     fx_count = played > fx_count ? 0 : fx_count - played;
     fx_start = cur;
     if (need > n) need = n;
-    while (fx_count < need) {
-        uint64_t at = fx_start + fx_count;
-        if (at >= n) { if (!looping) break; at -= n; }   /* a one-shot buffer has nothing past its end */
-        uint64_t len = n - at < need - fx_count ? n - at : need - fx_count;
-        BYTE *p = fxdata.data() + (size_t)at * fmt.block;
-        memcpy(p, data->mem + (size_t)at * fmt.block, (size_t)len * fmt.block);
-        for (FxSlot &s : fx) if (s.inplace) app_dmo_process(s.inplace, p, (ULONG)(len * fmt.block));
-        fx_count += len;
+    if (!looping && need > n - cur) need = n - cur;   /* a one-shot buffer has nothing past its end */
+    return need;
+}
+
+/* copies the frames still to process into fxdata as job j (at most two pieces: need <= the buffer) -> any? */
+bool Buffer::app_fx_queue(uint64_t need, FxJob &j)
+{
+    const uint64_t n = nframes(), want = app_fx_want(need);
+    j = FxJob{ this, fx_gen, 0, { nullptr, nullptr }, { 0, 0 } };
+    for (int k = 0; k < 2 && fx_count + j.frames < want; k++) {
+        const uint64_t at = (fx_start + fx_count + j.frames) % n, rest = want - fx_count - j.frames;
+        const uint64_t len = n - at < rest ? n - at : rest;
+        j.p[k] = fxdata.data() + (size_t)at * fmt.block;
+        j.bytes[k] = (ULONG)(len * fmt.block);
+        memcpy(j.p[k], data->mem + (size_t)at * fmt.block, j.bytes[k]);
+        j.frames += len;
     }
-    return fxdata.data();
+    return j.frames != 0;
+}
+
+/* Unlock of [off, off + bytes): data written over frames already processed (or in flight) ahead of the play position
+ * is processed again from its first frame on (bug: up to the resampler's lookahead of old frames played) */
+void Buffer::app_fx_trim(DWORD off, DWORD bytes)
+{
+    const uint64_t n = nframes(), done = fx_count + fx_pending;
+    if (!n || !done) return;
+    const uint64_t rs = off / fmt.block, rl = ((uint64_t)off + bytes + fmt.block - 1) / fmt.block - rs;
+    const uint64_t d = (fx_start + n - rs) % n < rl ? 0 : (rs + n - fx_start) % n;   /* 0: it covers fx_start */
+    if (d >= done) return;
+    if (d < fx_count) fx_count = d;
+    fx_gen++;   /* the frames in flight come after d: stale too */
+}
+
+/* Under the lock each playing buffer's frames to process are copied and the buffer pinned (fx_inflight keeps SetFX
+ * off fx, fxdata and fx_jobs); unlocked the DMOs process them; relocked they count as processed unless they went
+ * stale meanwhile (fx_gen). Lock held on entry and return; no allocation (fx_jobs is reserved by SetFX). */
+void Device::run_app_fx(UINT32 frames)
+{
+    if (level == DSSCL_WRITEPRIMARY) return;
+    for (Buffer *b : buffers) {
+        if (!b->playing || b->fxdata.empty() || fx_jobs.size() == fx_jobs.capacity()) continue;
+        FxJob j;
+        if (!b->app_fx_queue(b->fx_need(frames), j) || !b->iface_try_up()) continue;
+        b->fx_pending = j.frames;
+        fx_jobs.push_back(j);
+    }
+    if (fx_jobs.empty()) return;
+    __atomic_store_n(&fx_inflight, true, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&lock);
+    for (FxJob &j : fx_jobs)
+        for (int k = 0; k < 2 && j.bytes[k]; k++)
+            for (FxSlot &s : j.b->fx) if (s.inplace) app_dmo_process(s.inplace, j.p[k], j.bytes[k]);
+    pthread_mutex_lock(&lock);
+    for (FxJob &j : fx_jobs) {
+        if (j.gen == j.b->fx_gen) j.b->fx_count += j.frames;
+        j.b->fx_pending = 0;
+    }
+}
+
+/* after the lock is dropped: the last reference deletes a buffer, which takes the lock */
+void Device::drop_fx_jobs()
+{
+    if (fx_jobs.empty()) return;
+    for (FxJob &j : fx_jobs) j.b->iface_down();
+    fx_jobs.clear();
+    __atomic_store_n(&fx_inflight, false, __ATOMIC_RELEASE);
 }
 
 /* resamples this buffer into dev->tmp (source channels), runs its effects and adds it to acc */
@@ -595,8 +655,11 @@ void Buffer::mix(float *acc, UINT32 frames)
     if (!n) { playing = false; return; }
     const unsigned ch = fmt.ch, block = fmt.block, bytes = fmt.bytes;
     const SampleKind kind = fmt.kind;
-    const BYTE *mem = fxdata.empty() ? data->mem
-        : app_fx_source(step == ONE ? frames : (((uint64_t)frames * step + (pos & 0xFFFFFFFFu)) >> 32) + 3);
+    const BYTE *mem = data->mem;
+    if (!fxdata.empty()) {
+        if (fx_count < app_fx_want(fx_need(frames))) return;   /* not processed yet (started or moved while the effects ran) */
+        mem = fxdata.data();
+    }
     float *t = dev->tmp.data();
     const uint64_t start = pos, endfp = n << 32;
     uint64_t p = pos, unwrapped = pos;
@@ -857,6 +920,7 @@ HRESULT WINAPI Buffer::Unlock(void *p1, DWORD n1, void *p2, DWORD n2)
         size_t i = 0;
         while (i < data->regions.size() && data->mem + data->regions[i].first != (BYTE *)p) i++;
         if (i == data->regions.size()) return DSERR_INVALIDPARAM;   /* starts no locked piece */
+        if (!fxdata.empty()) app_fx_trim(data->regions[i].first, data->regions[i].second);
         data->locked -= (LONG)data->regions[i].second;
         data->regions.erase(data->regions.begin() + (long)i);
     }
@@ -880,7 +944,7 @@ HRESULT WINAPI Buffer::Play(DWORD r1, DWORD prio, DWORD pflags)
         if (lost || dev->dead) return DSERR_BUFFERLOST;
         looping = pflags & DSBPLAY_LOOPING;
         if (!playing) {
-            playing = true; dev_mixed = 0; fx_count = 0;
+            playing = true; dev_mixed = 0; fx_count = 0; fx_gen++;
             started = true;
         }
         acquired = true;
@@ -977,7 +1041,6 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
     if (primary) return DSERR_CONTROLUNAVAIL;
     if ((count && !desc) || (!count && (desc || results))) return DSERR_INVALIDPARAM;
     if (!(flags & DSBCAPS_CTRLFX)) return DSERR_CONTROLUNAVAIL;
-    tt::ScopedLock fl(fx_lock);   /* no Play in between: it would start the buffer with the effects half set */
     {
         tt::ScopedLock l(dev->lock);
         if (playing || data->locked > 0) return DSERR_INVALIDCALL;
@@ -1011,8 +1074,28 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         if (s.core && s.core->dmo) dmo_attach(s.core->dmo, wfx.data(), wfx.size(), dev->rate);   /* outside the device lock (lock order) */
         if (s.inplace && copy.empty()) copy.resize(data->len);
     }
+    /* fx, fxdata and fx_jobs change only while the mixer runs no effects unlocked. fx_lock keeps Play out until the
+     * effects are set (it would start the buffer with them half set); not held while waiting: an effect's Process
+     * may call Play. */
+    for (;;) {
+        pthread_mutex_lock(&fx_lock);
+        pthread_mutex_lock(&dev->lock);
+        if (!__atomic_load_n(&dev->fx_inflight, __ATOMIC_ACQUIRE)) break;
+        pthread_mutex_unlock(&dev->lock);
+        pthread_mutex_unlock(&fx_lock);
+        if (t_mixer) {   /* from an effect's own code on the mixer thread: waiting would never end */
+            for (FxSlot &s : slots) s.release();
+            return DSERR_INVALIDCALL;
+        }
+        sched_yield();
+    }
+    if (playing || data->locked > 0) {   /* played or locked since the check above */
+        pthread_mutex_unlock(&dev->lock);
+        pthread_mutex_unlock(&fx_lock);
+        for (FxSlot &s : slots) s.release();
+        return DSERR_INVALIDCALL;
+    }
     {
-        tt::ScopedLock l(dev->lock);
         for (FxSlot &s : slots) {
             if (!s.core) continue;
             if (!s.core->pin) { dev->addref(); s.core->pin = dev; }   /* the device outlives every lock read of the core */
@@ -1023,12 +1106,17 @@ HRESULT WINAPI Buffer::SetFX(DWORD count, DSEFFECTDESC *desc, DWORD *results)
         fxdata.swap(copy);
         fx_count = 0;
         for (FxSlot &s : old) if (s.core) s.core->set_lock(nullptr);
+        size_t k = 0;   /* a job per buffer with application effects */
+        for (Buffer *b : dev->buffers) k += !b->fxdata.empty();
+        if (dev->fx_jobs.capacity() < k) dev->fx_jobs.reserve(k);
+        pthread_mutex_unlock(&dev->lock);
     }
     if (!old.empty()) {
         size_t slot = fx_inflight_slot(this);
         while (__atomic_load_n(&g_fx_getobj_inflight[slot], __ATOMIC_ACQUIRE) != 0) sched_yield();
     }
     for (FxSlot &s : old) s.release();
+    pthread_mutex_unlock(&fx_lock);
     return hr;
 }
 

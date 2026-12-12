@@ -7203,7 +7203,7 @@ static inline bool script_is_ident_char(char16_t c)
  * VT_BYREF|VT_VARIANT pointing at the value, and what it stores there goes back into the variable (Windows;
  * bug: values were passed, so hosts saw e.g. VT_I2 where Windows gives VT_BYREF|VT_VARIANT -> VT_I2). */
 struct VbsHostRefs {
-    struct Ref { size_t arg; std::u16string name; ComBox<ScriptDispatchObj> owner; };
+    struct Ref { size_t arg; std::u16string name; ComBox<ScriptDispatchObj> owner; VARIANT before; };
     std::vector<Ref> refs;
     /* `expr` is argument `index`: remember it when it names a variable of `scope` or of the global scope */
     void note(ScriptDispatchObj *scope, const std::shared_ptr<ScriptRuntimeState> &st, const std::u16string &expr, size_t index)
@@ -7220,18 +7220,23 @@ struct VbsHostRefs {
             pthread_mutex_unlock(&st->mu);
             if (gs && gs->ptr->has_var(expr)) owner = gs;
         }
-        if (owner) refs.push_back({ index, expr, owner });
+        if (owner) refs.push_back({ index, expr, owner, {} });
     }
     /* the arguments as the host sees them; `args` must outlive the call */
-    std::vector<VARIANT> pass(std::vector<VARIANT> &args) const
+    std::vector<VARIANT> pass(std::vector<VARIANT> &args)
     {
         std::vector<VARIANT> out(args);
-        for (const Ref &r : refs) { out[r.arg].vt = VT_BYREF | VT_VARIANT; out[r.arg].pvarVal = &args[r.arg]; }
+        for (Ref &r : refs) {
+            memcpy(&r.before, &args[r.arg], sizeof(VARIANT));
+            out[r.arg].vt = VT_BYREF | VT_VARIANT; out[r.arg].pvarVal = &args[r.arg];
+        }
         return out;
     }
+    /* only what the host changed: the variable may have been set meanwhile by script the host called back into */
     void write_back(const std::vector<VARIANT> &args) const
     {
-        for (const Ref &r : refs) r.owner->ptr->set_member(r.name, args[r.arg], false);
+        for (const Ref &r : refs)
+            if (memcmp(&args[r.arg], &r.before, sizeof(VARIANT))) r.owner->ptr->set_member(r.name, args[r.arg], false);
     }
 };
 

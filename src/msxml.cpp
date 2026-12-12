@@ -3605,7 +3605,7 @@ template <class I> HRESULT WINAPI NodeImpl<I>::get_nodeTypedValue(VARIANT *v)
     }
     VARIANT str; tt_VariantInit(&str); str.vt = VT_BSTR; str.bstrVal = bstr8n(s);
     /* Note: MSXML dt:dt="number" is returned as VT_BSTR, NOT VT_R8 (Wine msxml3:domdoc.c:7124). */
-    VARTYPE to = dt == "int" || dt == "i4" ? VT_I4 : dt == "i1" ? VT_I1 : dt == "i2" ? VT_I2 : dt == "i8" ? VT_I8 :
+    VARTYPE to = dt == "int" || dt == "i4" ? VT_I4 : dt == "i1" ? VT_I1 : dt == "i2" ? VT_I2 :
                  dt == "ui1" ? VT_UI1 : dt == "ui2" ? VT_UI2 : dt == "ui4" ? VT_UI4 : dt == "boolean" ? VT_BOOL :
                  dt == "fixed.14.4" ? VT_CY : dt == "r8" || dt == "float" ? VT_R8 : dt == "r4" ? VT_R4 : VT_BSTR;
     if (to == VT_BOOL) { bool b = s == "1" || s == "true"; tt_VariantClear(&str); v->vt = VT_BOOL; v->boolVal = b ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
@@ -5660,36 +5660,43 @@ static bool xdr_is(xmlNodePtr c, const char *kind)
     return c->type == XML_ELEMENT_NODE && c->ns && c->ns->href && !strcmp((const char *)c->ns->href, XDR_NS) &&
            !strcmp((const char *)c->name, kind);
 }
-typedef std::vector<char> XdrSet;   /* positions in the child element list (0..n) a particle can end at */
+typedef std::vector<size_t> XdrSet;   /* positions in the child element list (0..n) a particle can end at: sorted, unique */
+static bool xdr_add(XdrSet &s, size_t e)   /* -> whether e is new */
+{
+    auto it = std::lower_bound(s.begin(), s.end(), e);
+    if (it != s.end() && *it == e) return false;
+    s.insert(it, e);
+    return true;
+}
+static void xdr_merge(XdrSet &s, const XdrSet &add) { for (size_t e : add) xdr_add(s, e); }
 static void xdr_group_once(xmlNodePtr g, const std::string &order, const std::vector<const xmlChar *> &kids, size_t pos, XdrSet &out, int depth);
-/* `p` (an <element> or <group>) matched from pos, minOccurs to maxOccurs times */
+/* `p` (an <element> or <group>) matched from pos, minOccurs to maxOccurs times; each round costs what it reaches, so
+ * maxOccurs="*" over n children is O(n) (bug: O(n^2), a position array per round) */
 static void xdr_particle(xmlNodePtr p, const std::vector<const xmlChar *> &kids, size_t pos, XdrSet &out, int depth)
 {
     std::string mn = xdr_attr(p, "minOccurs", "1"), mx = xdr_attr(p, "maxOccurs", "1");
     size_t lo = (size_t)atoi(mn.c_str()), hi = mx == "*" ? kids.size() + 1 : (size_t)atoi(mx.c_str());
-    XdrSet cur(kids.size() + 1, 0);
-    cur[pos] = 1;
-    if (lo == 0) out[pos] = 1;
-    std::string type = xdr_is(p, "element") ? xdr_attr(p, "type", "") : "";
+    XdrSet cur{ pos };
+    if (lo == 0) xdr_add(out, pos);
+    const bool element = xdr_is(p, "element");
+    std::string type = element ? xdr_attr(p, "type", "") : "";
     std::string order = xdr_attr(p, "order", "seq");
     for (size_t i = 1; i <= hi; i++) {   /* round i: the positions after i occurrences */
-        XdrSet next(kids.size() + 1, 0);
-        bool any = false;
-        for (size_t c = 0; c <= kids.size(); c++) {
-            if (!cur[c]) continue;
-            if (xdr_is(p, "element")) {
-                if (c < kids.size() && type == (const char *)kids[c]) next[c + 1] = 1, any = true;
+        XdrSet next;
+        for (size_t c : cur) {
+            if (element) {
+                if (c < kids.size() && type == (const char *)kids[c]) xdr_add(next, c + 1);
                 continue;
             }
-            XdrSet r(kids.size() + 1, 0);
+            XdrSet r;
             xdr_group_once(p, order, kids, c, r, depth + 1);
-            for (size_t e = c; e <= kids.size(); e++) if (r[e]) next[e] = 1, any = true;
+            xdr_merge(next, r);
         }
-        if (!any || next == cur) {   /* no match, or nothing new: later rounds give the same */
-            if (any) for (size_t e = 0; e <= kids.size(); e++) if (next[e]) out[e] = 1;   /* a fixed point: also round lo's */
+        if (next.empty() || next == cur) {   /* no match, or nothing new: later rounds give the same */
+            xdr_merge(out, next);   /* a fixed point: also round lo's */
             break;
         }
-        if (i >= lo) for (size_t e = 0; e <= kids.size(); e++) if (next[e]) out[e] = 1;
+        if (i >= lo) xdr_merge(out, next);
         cur.swap(next);
     }
 }
@@ -5698,34 +5705,31 @@ static void xdr_group_once(xmlNodePtr g, const std::string &order, const std::ve
     if (depth > 64) return;   /* nested groups beyond any real schema */
     std::vector<xmlNodePtr> parts;
     for (xmlNodePtr c = g->children; c; c = c->next) if (xdr_is(c, "element") || xdr_is(c, "group")) parts.push_back(c);
-    size_t n = kids.size();
     if (order == "one") {
         for (xmlNodePtr p : parts) xdr_particle(p, kids, pos, out, depth);
         return;
     }
     if (order == "many") {   /* the parts in any order, any number of times */
-        XdrSet seen(n + 1, 0);
+        XdrSet seen{ pos };
         std::vector<size_t> todo{ pos };
-        seen[pos] = 1;
         while (!todo.empty()) {
             size_t c = todo.back(); todo.pop_back();
             for (xmlNodePtr p : parts) {
-                XdrSet r(n + 1, 0);
+                XdrSet r;
                 xdr_particle(p, kids, c, r, depth);
-                for (size_t e = 0; e <= n; e++) if (r[e] && !seen[e]) { seen[e] = 1; todo.push_back(e); }
+                for (size_t e : r) if (xdr_add(seen, e)) todo.push_back(e);
             }
         }
-        for (size_t e = 0; e <= n; e++) if (seen[e]) out[e] = 1;
+        xdr_merge(out, seen);
         return;
     }
-    XdrSet cur(n + 1, 0);   /* seq */
-    cur[pos] = 1;
+    XdrSet cur{ pos };   /* seq */
     for (xmlNodePtr p : parts) {
-        XdrSet next(n + 1, 0);
-        for (size_t c = 0; c <= n; c++) if (cur[c]) xdr_particle(p, kids, c, next, depth);
+        XdrSet next;
+        for (size_t c : cur) xdr_particle(p, kids, c, next, depth);
         cur.swap(next);
     }
-    for (size_t e = 0; e <= n; e++) if (cur[e]) out[e] = 1;
+    xdr_merge(out, cur);
 }
 static bool xdr_element(xmlNodePtr root, xmlNodePtr el, std::string *why, int depth)
 {
@@ -5747,16 +5751,15 @@ static bool xdr_element(xmlNodePtr root, xmlNodePtr el, std::string *why, int de
     }
     std::string bad = "Element content is invalid according to the DTD/Schema.";
     if ((content == "empty" && text) || (content == "eltOnly" && text)) { *why = bad; return false; }
-    XdrSet ends(names.size() + 1, 0);
+    XdrSet ends;
     if (content == "eltOnly" || content == "mixed")
         xdr_group_once(et, xdr_attr(et, "order", content == "mixed" ? "many" : "seq"), names, 0, ends, 0);
-    else ends[0] = 1;   /* empty, textOnly: no modelled elements */
-    bool ok = ends[names.size()] != 0;
-    for (size_t e = 0; !ok && model == "open" && e < names.size(); e++) {   /* declared extras after the model */
-        if (!ends[e]) continue;
-        size_t k = e;
-        while (k < names.size() && xdr_decl(root, "ElementType", names[k])) k++;
-        ok = k == names.size();
+    else ends.push_back(0);   /* empty, textOnly: no modelled elements */
+    bool ok = !ends.empty() && ends.back() == names.size();
+    if (!ok && model == "open" && !ends.empty()) {   /* declared extras after the model: from the latest end on */
+        size_t k = names.size();
+        while (k > ends.back() && xdr_decl(root, "ElementType", names[k - 1])) k--;
+        ok = k == ends.back();
     }
     if (!ok) { *why = bad; return false; }
     for (xmlNodePtr c = et->children; c; c = c->next) {

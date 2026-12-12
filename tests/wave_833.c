@@ -6,7 +6,8 @@
  *   2. msxml3: XSLPattern with SelectionNamespaces prefixes; XDR schemas in a schema cache give elements their data type (dt:type) and typed values (date, char,
  *      i8), and validate documents (declared elements, content models, open/closed model, required attributes)
  *   3. dsound: an application's own effect DMO in SetFX (types, in-place processing of the buffer's data,
- *      Discontinuity on Play, a rejected type, no in-place interface, an unknown CLSID) */
+ *      Discontinuity on Play, a rejected type, no in-place interface, an unknown CLSID, an effect calling DirectSound
+ *      on its own buffer from Process: no deadlock) */
 #define COBJMACROS
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -20,6 +21,7 @@
 #include <mmreg.h>
 #include <dsound.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <wchar.h>
 
@@ -33,6 +35,7 @@ static const GUID clsid_jscript = { 0xf414c260, 0x6ac0, 0x11cf, { 0xb6, 0xd1, 0x
 
 static VARTYPE host_vt, host_inner_vt;   /* what the last host call got */
 static int host_calls, script_errors;
+static IDispatch *host_script;   /* the script's global dispatch, for cb() */
 
 static HRESULT WINAPI host_QI(IDispatch *d, REFIID riid, void **out)
 {
@@ -48,6 +51,7 @@ static HRESULT WINAPI host_GetIDsOfNames(IDispatch *d, REFIID r, LPOLESTR *n, UI
 {
     (void)d; (void)r; (void)c; (void)l;
     if (!_wcsicmp(n[0], L"rec")) { *id = 1; return S_OK; }
+    if (!_wcsicmp(n[0], L"cb")) { *id = 2; return S_OK; }
     *id = DISPID_UNKNOWN;
     return DISP_E_UNKNOWNNAME;
 }
@@ -55,6 +59,15 @@ static HRESULT WINAPI host_GetIDsOfNames(IDispatch *d, REFIID r, LPOLESTR *n, UI
 static HRESULT WINAPI host_Invoke(IDispatch *d, DISPID id, REFIID r, LCID l, WORD f, DISPPARAMS *p, VARIANT *res, EXCEPINFO *e, UINT *ae)
 {
     (void)d; (void)r; (void)l; (void)f; (void)e; (void)ae;
+    if (id == 2) {   /* cb(arg): calls the script's SetX back and leaves its argument alone */
+        LPOLESTR nm = (LPOLESTR)L"SetX";
+        DISPID sid;
+        DISPPARAMS none = { NULL, NULL, 0, 0 };
+        CHECK(host_script && IDispatch_GetIDsOfNames(host_script, &IID_NULL, &nm, 1, 0, &sid) == S_OK);
+        if (host_script) CHECK_HR(IDispatch_Invoke(host_script, sid, &IID_NULL, 0, DISPATCH_METHOD, &none, NULL, NULL, NULL), S_OK);
+        if (res) VariantInit(res);
+        return S_OK;
+    }
     if (id != 1) return DISP_E_MEMBERNOTFOUND;
     host_calls++;
     host_vt = p->cArgs ? V_VT(&p->rgvarg[0]) : VT_EMPTY;
@@ -198,6 +211,13 @@ static void test_vbscript(void)
     CHECK(host_vt == VT_I2);
     CHECK_HR(vbs_run(L"Call rec(Err)\n"), S_OK);
     CHECK(host_vt == VT_DISPATCH);
+    /* the host left its argument alone: the variable keeps what script it called back set (bug: the value
+     * from before the call was written back over it) */
+    CHECK(IActiveScript_GetScriptDispatch(sc, NULL, &host_script) == S_OK && host_script);
+    CHECK_HR(vbs_run(L"Sub SetX\nx = 42\nEnd Sub\nx = 5\nCall cb(x)\n"), S_OK);
+    check_i(L"x", VT_I2, 42, __LINE__);
+    if (host_script) IDispatch_Release(host_script);
+    host_script = NULL;
 
     /* constants */
     check_i(L"vbCritical", VT_I2, 16, __LINE__);
@@ -392,6 +412,21 @@ static void test_xdr(void)
     CHECK_HR(validate(L"<shut><a/><e/></shut>", c), S_FALSE);             /* closed model */
     CHECK_HR(validate(L"<shut x='1'><a/></shut>", c), S_FALSE);           /* closed: undeclared attribute */
     CHECK_HR(validate(L"<nope/>", c), S_FALSE);                           /* root not declared */
+    {   /* maxOccurs='*' over many children, then a declared extra: linear (bug: quadratic, seconds) */
+        enum { N = 50000 };
+        WCHAR *big = (WCHAR *)malloc((N * 4 + 64) * sizeof(WCHAR)), *w = big;
+        if (big) {
+            DWORD t0;
+            wcscpy(w, L"<top id='1'><a/><a/>");
+            w += wcslen(w);
+            for (int i = 0; i < N; i++) { memcpy(w, L"<b/>", 4 * sizeof(WCHAR)); w += 4; }
+            wcscpy(w, L"<e/></top>");
+            t0 = GetTickCount();
+            CHECK_HR(validate(big, c), S_OK);
+            CHECK(GetTickCount() - t0 < 3000);
+            free(big);
+        }
+    }
     /* data types and typed values from the schema */
     d = doc_from(L"<r xmlns='urn:x-schema:w833'><i>-42</i><d>1998-02-01</d><t>1998-02-01T12:34:56</t><c>u</c>"
                  L"<l>5</l><s>text</s><bad>1998-13-01</bad></r>");
@@ -445,7 +480,8 @@ struct DmoObj { const DmoVtbl *vt; const InPlaceVtbl *ip; LONG refs; BOOL inplac
 static WAVEFORMATEX dmo_in;
 static ULONG dmo_in_sample, dmo_out_sample;
 static int dmo_set_in, dmo_set_out, dmo_discont;
-static HANDLE dmo_processed;
+static HANDLE dmo_processed, dmo_reentered;
+static IDirectSoundBuffer8 *volatile dmo_reenter;
 
 static HRESULT WINAPI dmo_qi(void *p, REFIID riid, void **out)
 {
@@ -488,6 +524,14 @@ static HRESULT WINAPI ip_process(void *p, ULONG size, BYTE *data, LONGLONG start
     CHECK(!start && !flags);
     for (ULONG i = 0; i + 4 <= size; i++)
         if (!memcmp(data + i, "\xad\x10\xda\x7a", 4)) { SetEvent(dmo_processed); break; }
+    IDirectSoundBuffer8 *b = dmo_reenter;
+    if (b) {   /* the application's code: DirectSound on the same buffer (bug: deadlock, Process ran under the device lock) */
+        DWORD play = ~0u, write = ~0u, st = 0;
+        if (IDirectSoundBuffer8_GetCurrentPosition(b, &play, &write) == DS_OK && play != ~0u
+            && IDirectSoundBuffer8_GetStatus(b, &st) == DS_OK && (st & DSBSTATUS_PLAYING)
+            && IDirectSoundBuffer8_SetVolume(b, -100) == DS_OK)
+            SetEvent(dmo_reentered);
+    }
     return S_FALSE;
 }
 static DmoVtbl dmo_vtbl;
@@ -512,7 +556,7 @@ static IClassFactory cf_a = { (IClassFactoryVtbl *)&cf_vtbl_a }, cf_b = { (IClas
 static IDirectSoundBuffer8 *fx_buffer(IDirectSound8 *ds, WORD bits)
 {
     WAVEFORMATEX w = { WAVE_FORMAT_PCM, 1, 22050, 22050 * bits / 8, (WORD)(bits / 8), bits, 0 };
-    DSBUFFERDESC bd = { sizeof bd, DSBCAPS_CTRLFX | DSBCAPS_GLOBALFOCUS, 22050 * bits / 8, 0, &w, { 0 } };
+    DSBUFFERDESC bd = { sizeof bd, DSBCAPS_CTRLFX | DSBCAPS_CTRLVOLUME | DSBCAPS_GLOBALFOCUS, 22050 * bits / 8, 0, &w, { 0 } };
     IDirectSoundBuffer *b = NULL;
     IDirectSoundBuffer8 *b8 = NULL;
     if (IDirectSound8_CreateSoundBuffer(ds, &bd, &b, NULL) != DS_OK || !b) { CHECK(!"CreateSoundBuffer"); return NULL; }
@@ -533,6 +577,7 @@ static void test_dsound_dmo(void)
     dmo_vtbl.QI = dmo_qi; dmo_vtbl.AddRef = dmo_addref; dmo_vtbl.Release = dmo_release;
     dmo_vtbl.m[5] = (void *)dmo_setin; dmo_vtbl.m[6] = (void *)dmo_setout; dmo_vtbl.m[14] = (void *)dmo_discontinuity;
     dmo_processed = CreateEventA(NULL, TRUE, FALSE, NULL);
+    dmo_reentered = CreateEventA(NULL, TRUE, FALSE, NULL);
     CHECK(CoRegisterClassObject(&clsid_dmo, (IUnknown *)&cf_a, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &ca) == S_OK);
     CHECK(CoRegisterClassObject(&clsid_dmo_noinplace, (IUnknown *)&cf_b, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &cb) == S_OK);
     if (DirectSoundCreate8(NULL, &ds, NULL) != DS_OK || !ds) { CHECK(!"DirectSoundCreate8"); goto done; }
@@ -579,11 +624,21 @@ static void test_dsound_dmo(void)
         CHECK(dmo_a.refs == 1);
         IDirectSoundBuffer8_Release(b);
     }
+    if ((b = fx_buffer(ds, 8))) {
+        CHECK_HR(IDirectSoundBuffer8_SetFX(b, 1, &fx, &res), DS_OK);
+        dmo_reenter = b;
+        CHECK_HR(IDirectSoundBuffer8_Play(b, 0, 0, DSBPLAY_LOOPING), DS_OK);
+        CHECK(WaitForSingleObject(dmo_reentered, 2000) == WAIT_OBJECT_0);
+        CHECK_HR(IDirectSoundBuffer8_Stop(b), DS_OK);
+        dmo_reenter = NULL;
+        IDirectSoundBuffer8_Release(b);   /* the mixer may still hold it: it goes when the mixer is done */
+    }
     IDirectSound8_Release(ds);
 done:
     if (ca) CoRevokeClassObject(ca);
     if (cb) CoRevokeClassObject(cb);
     CloseHandle(dmo_processed);
+    CloseHandle(dmo_reentered);
 }
 
 int main(void)
