@@ -17,7 +17,7 @@ trap 'rm -rf "$T"' EXIT
 fails=0
 ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
 export HOME=$T/home XDG_DATA_HOME=$T/data XDG_CACHE_HOME=$T/cache TITANIA_PREFIX=$T/prefix TITANIA_VCREDIST=0
-unset TITANIA_FFMPEG TITANIA_FFMPEG_PATH TITANIA_VKD3D_PATH TITANIA_LOG LD_LIBRARY_PATH
+unset TITANIA_FFMPEG TITANIA_FFMPEG_PATH TITANIA_VKD3D_PATH TITANIA_LOG LD_LIBRARY_PATH ALLOW_PARTIAL
 mkdir -p "$HOME"
 
 # ---- the Steam tool refuses a runtime linked before make deps (exit code 127 on a PC without the host's libraries) ----

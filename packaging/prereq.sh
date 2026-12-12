@@ -38,9 +38,13 @@ prereq_check() {
                 rm -f "$pq_f"
                 [ $pq_ok = 0 ] || continue ;;
             static-libstdc++)
-                case $(g++ -print-file-name=libstdc++.a 2>/dev/null):$(g++ -m32 -print-file-name=libstdc++.a 2>/dev/null) in
-                    /*:/*) continue ;;
-                esac ;;
+                pq_f=$(mktemp)
+                pq_ok=0
+                printf 'int main(){}\n' | g++ -x c++ - -static-libstdc++ -o "$pq_f" >/dev/null 2>&1 &&
+                    printf 'int main(){}\n' | g++ -m32 -x c++ - -static-libstdc++ -o "$pq_f" >/dev/null 2>&1 &&
+                    pq_ok=1
+                rm -f "$pq_f"
+                [ $pq_ok = 0 ] || continue ;;
             *) ! command -v "$pq_t" >/dev/null 2>&1 || continue ;;
         esac
         pq_miss="$pq_miss $pq_t"

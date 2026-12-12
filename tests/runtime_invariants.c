@@ -272,10 +272,11 @@ static void test_dispatch(void)
 /* ---- 4: volume and device paths ---- */
 static void test_devices(void)
 {
-    WCHAR vol[64], vols[64];
+    WCHAR vol[64], vols[64] = L"";
     const WCHAR *paths[6] = { L"\\??\\C:", L"\\??\\C:\\", NULL, NULL, L"\\??\\PhysicalDrive0", L"\\??\\NUL" };
-    CHECK(GetVolumeNameForVolumeMountPointW(L"C:\\", vols, 64) && wcslen(vols) == 49, "volume name of C:");
-    if (wcslen(vols) == 49) {   /* "\\?\Volume{G}\" -> "\??\Volume{G}\" and "\??\Volume{G}" */
+    BOOL got_vol = GetVolumeNameForVolumeMountPointW(L"C:\\", vols, 64);
+    CHECK(got_vol && wcslen(vols) == 49, "volume name of C:");
+    if (got_vol && wcslen(vols) == 49) {   /* "\\?\Volume{G}\" -> "\??\Volume{G}\" and "\??\Volume{G}" */
         vols[1] = L'?';
         wcscpy(vol, vols);
         vol[48] = 0;
