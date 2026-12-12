@@ -615,10 +615,9 @@ static NTSTATUS decompress_impl(USHORT format, BYTE *uncompressed, ULONG uncompr
         if (offset > UINT32_MAX - uncompressed_size) return ST_INVALID_PARAMETER;
         /* a fragment decodes the stream up to its end and keeps the tail; a buffer must fit completely */
         std::vector<uint8_t> out;
-        bool overflow = false;
-        if (!tt_xca_decompress(fmt, compressed, compressed_size, (size_t)offset + uncompressed_size, out, &overflow) &&
-            !(is_fragment && overflow))
-            return ST_BAD_COMPRESSION_BUFFER;
+        tt_xca_result r = tt_xca_decompress(fmt, compressed, compressed_size, (size_t)offset + uncompressed_size, out);
+        if (r == TT_XCA_NO_MEMORY) return ST_NO_MEMORY;
+        if (r != TT_XCA_OK && !(is_fragment && r == TT_XCA_FULL)) return ST_BAD_COMPRESSION_BUFFER;
         out_len = out.size() > offset ? (ULONG)(out.size() - offset) : 0;
         if (out_len) memcpy(uncompressed, out.data() + offset, out_len);
     }

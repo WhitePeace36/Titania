@@ -229,8 +229,8 @@ void add_module(sym_process *p, tt_module *m)
 }
 void refresh_modules(sym_process *p)
 {
-    tt::ScopedLock l(tt_loader_lock);   /* FreeLibrary frees modules under it */
-    for (tt_module *m = tt_modules; m; m = m->next) if (m->base) add_module(p, m);
+    tt::ModListRead rd;   /* FreeLibrary frees no module while it is held; the loader lock would wait for a DllMain */
+    TT_FOR_EACH_MODULE(m) if (m->base) add_module(p, m);
 }
 void load_symbols(module_info &mi)
 {
@@ -4285,14 +4285,15 @@ static WINAPI BOOL tt_EnumerateLoadedModules64(HANDLE process, enum_mod64_t cb, 
     if (!cb) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     if (!is_self(process)) { tt_set_last_error(ERROR_NOT_SUPPORTED_); return FALSE; }
     std::vector<std::pair<std::string, std::pair<uint64_t, ULONG>>> list;
-    tt::ScopedLock l(tt_loader_lock);   /* FreeLibrary frees modules under it */
-    for (tt_module *m = tt_modules; m; m = m->next) {
-        if (!m->base) continue;
-        char *p = m->win_path ? tt_w2u(m->win_path, -1) : nullptr;
-        list.push_back({ p ? p : m->name, { (DWORD64)m->base, (ULONG)m->size } });
-        free(p);
+    {
+        tt::ModListRead rd;   /* FreeLibrary frees no module while it is held; the callbacks run outside it */
+        TT_FOR_EACH_MODULE(m) {
+            if (!m->base) continue;
+            char *p = m->win_path ? tt_w2u(m->win_path, -1) : nullptr;
+            list.push_back({ p ? p : m->name, { (DWORD64)m->base, (ULONG)m->size } });
+            free(p);
+        }
     }
-    l.unlock();   /* the callbacks run without it */
     for (auto &e : list) if (!cb(e.first.c_str(), e.second.first, e.second.second, ctx)) break;
     return TRUE;
 }
@@ -4680,8 +4681,8 @@ static WINAPI BOOL tt_MiniDumpWriteDump(HANDLE process, DWORD pid, HANDLE file, 
 #endif
             threads.push_back(std::move(t));
         }
-        tt::ScopedLock l(tt_loader_lock);   /* FreeLibrary frees modules under it */
-        for (tt_module *m = tt_modules; m; m = m->next) {
+        tt::ModListRead rd;   /* FreeLibrary frees no module while it is held */
+        TT_FOR_EACH_MODULE(m) {
             if (!m->base) continue;
             module_dump r = {};
             r.base = (ULONG64)m->base; r.size = (ULONG32)m->size;

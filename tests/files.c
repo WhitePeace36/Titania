@@ -1959,6 +1959,17 @@ static void test_rename(void)
     SCHECK(MoveFileA("ren_CASE.bin", "ren_CASE.bin") && exists("ren_CASE.bin"));
     SCHECK(MoveFileW(L"ren_cdir", L"REN_CDIR"));
     fh = FindFirstFileA("ren_cdir", &fd); SCHECK(fh != INVALID_HANDLE_VALUE && !strcmp(fd.cFileName, "REN_CDIR") && (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)); FindClose(fh);
+    /* a literal name (wave 819: one stat, no directory scan): exactly one entry, its size; a missing one
+     * ERROR_FILE_NOT_FOUND, in a missing directory ERROR_PATH_NOT_FOUND */
+    fh = FindFirstFileA("REN_CASE.bin", &fd);
+    SCHECK(fh != INVALID_HANDLE_VALUE && !strcmp(fd.cFileName, "ren_CASE.bin") && !(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY));
+    SetLastError(0);
+    SCHECK(fh != INVALID_HANDLE_VALUE && !FindNextFileA(fh, &fd) && GetLastError() == ERROR_NO_MORE_FILES);
+    FindClose(fh);
+    SetLastError(0);
+    SCHECK(FindFirstFileA("ren_cdir\\no_such.bin", &fd) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
+    SetLastError(0);
+    SCHECK(FindFirstFileA("ren_no_dir\\no_such.bin", &fd) == INVALID_HANDLE_VALUE && GetLastError() == ERROR_PATH_NOT_FOUND);
     make_file("ren_other.bin");
     SetLastError(0);
     SCHECK(!MoveFileA("ren_other.bin", "REN_CASE.BIN") && GetLastError() == ERROR_ALREADY_EXISTS && exists("ren_other.bin"));   /* another file's name */

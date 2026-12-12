@@ -128,7 +128,9 @@ void tt_object_release(tt_object *o)
 }
 
 HANDLE tt_handle_alloc(tt_object *o) { return tt_handle_alloc_access(o, 0); }
-static HANDLE handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access)
+static void handle_count_drop(tt_object *o);
+/* reserved: named_find already counted the handle (dropped again when no slot is free) */
+static HANDLE handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD access, bool reserved = false)
 {
     pthread_mutex_lock(&handle_lock);
     for (int n = 0; n < MAX_HANDLES; n++) {
@@ -137,13 +139,14 @@ static HANDLE handle_alloc_flags_access(tt_object *o, uint8_t flags, DWORD acces
         handle_flags[i] = flags;
         handle_access[i] = grant(o, access);
         count_handle(1);
-        __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
+        if (!reserved) __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
         __atomic_store_n(&handles[i], o, __ATOMIC_RELEASE);
         handle_hint = i + 1;
         pthread_mutex_unlock(&handle_lock);
         return (HANDLE)(uintptr_t)(i * 4);
     }
     pthread_mutex_unlock(&handle_lock);
+    if (reserved) handle_count_drop(o);
     return NULL;
 }
 HANDLE tt_handle_alloc_access(tt_object *o, DWORD access) { return handle_alloc_flags_access(o, 0, access); }
@@ -194,16 +197,20 @@ static NTSTATUS handle_close_impl(HANDLE h, tt_object *expect)
     __atomic_store_n(&handles[v / 4], (tt_object *)NULL, __ATOMIC_RELEASE);
     count_handle(-1);
     pthread_mutex_unlock(&handle_lock);
-    /* the last handle: Windows cleans the object up (pending I/O ends cancelled; threads waiting
-     * on a completion port return), even while references (pending operations) keep it alive */
-    if (__atomic_sub_fetch(&o->handles, 1, __ATOMIC_ACQ_REL) == 0) {
-        if (o->type == TT_OBJ_FILE || o->type == TT_OBJ_SOCKET) tt_io_last_close(o);
-        else if (o->type == TT_OBJ_IOCP) tt_iocp_last_close(o);
-        else if (o->type == TT_OBJ_CUSTOM && o->u.custom.last_close) o->u.custom.last_close(o->u.custom.data);
-        if (o->name || (o->type == TT_OBJ_MAPPING && o->u.mapping.held)) name_last_close(o);   /* (an inherited named section: no name, a hold) */
-    }
+    handle_count_drop(o);
     tt_object_release(o);
     return 0;
+}
+static bool handle_count_dec(tt_object *o);
+/* the last handle: Windows cleans the object up (pending I/O ends cancelled; threads waiting
+ * on a completion port return), even while references (pending operations) keep it alive */
+static void handle_count_drop(tt_object *o)
+{
+    if (!handle_count_dec(o)) return;
+    if (o->type == TT_OBJ_FILE || o->type == TT_OBJ_SOCKET) tt_io_last_close(o);
+    else if (o->type == TT_OBJ_IOCP) tt_iocp_last_close(o);
+    else if (o->type == TT_OBJ_CUSTOM && o->u.custom.last_close) o->u.custom.last_close(o->u.custom.data);
+    if (o->name || (o->type == TT_OBJ_MAPPING && o->u.mapping.held)) name_last_close(o);   /* (an inherited named section: no name, a hold) */
 }
 bool tt_handle_close_if(HANDLE h, tt_object *expect) { return handle_close_impl(h, expect) == 0; }
 NTSTATUS tt_handle_close_if_nt(HANDLE h, tt_object *expect) { return handle_close_impl(h, expect); }
@@ -738,7 +745,22 @@ static void named_unregister(tt_object *o)
     }
     pthread_mutex_unlock(&named_lock);
 }
-static tt_object *named_find(const char *name, int type)
+/* A named object's handle count drops to 0 under named_lock, together with its name: a named_find that reserves a
+ * handle (n -> n + 1 under the same lock) either comes first, and this is not the last handle, or finds no name
+ * (bug: an OpenEvent racing the last CloseHandle got a handle to an object already out of the namespace).
+ * true: the last handle */
+static bool handle_count_dec(tt_object *o)
+{
+    if (!o->name) return __atomic_sub_fetch(&o->handles, 1, __ATOMIC_ACQ_REL) == 0;
+    tt::ScopedLock l(named_lock);
+    if (__atomic_sub_fetch(&o->handles, 1, __ATOMIC_ACQ_REL)) return false;
+    auto it = named_index.find(o->name);
+    if (it != named_index.end() && it->second == o) named_index.erase(it);   /* (the rest in name_last_close) */
+    return true;
+}
+/* reserve: an object of that type (a timer: with that is_ir_timer) also counts the handle the caller makes with
+ * handle_alloc_flags_access(..., true); another type gets no count */
+static tt_object *named_find(const char *name, int type, int reserve = 0, bool ir = false)
 {
     if (!name) return NULL;
     tt_object *r = NULL;
@@ -748,7 +770,10 @@ static tt_object *named_find(const char *name, int type)
         tt_object *o = it->second;
         auto n = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
         while (n > 0 && !__atomic_compare_exchange_n(&o->refs, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-        if (n > 0) r = o;
+        if (n > 0) {
+            if (reserve && o->type == reserve && (reserve != TT_OBJ_TIMER || o->u.timer.is_ir_timer == ir)) __atomic_add_fetch(&o->handles, 1, __ATOMIC_ACQ_REL);
+            r = o;
+        }
     }
     pthread_mutex_unlock(&named_lock);
     return r;
@@ -1262,15 +1287,23 @@ static WINAPI bool signal_apply_locked(tt_object *o, tt_thread *me, DWORD *err, 
 }
 
 /* ---- APCs ---- */
-struct tt_apc { void (WINAPI *fn)(ULONG_PTR); ULONG_PTR arg; struct tt_apc *next; };
+/* the queue's head keeps its tail: appending is O(1) without a field in tt_thread */
+struct tt_apc { void (WINAPI *fn)(ULONG_PTR); ULONG_PTR arg; struct tt_apc *next, *tail; };
+/* a no-suspend region: SuspendThread never stops a thread holding a thread's APC lock (the target's own waits and
+ * every other queuer would wait for it) */
+static TT_AI void apc_lock(tt_thread *t) { tt_nosuspend_enter(); lk(&t->apc_lock); }
+static TT_AI void apc_unlock(tt_thread *t) { unlk(&t->apc_lock); tt_nosuspend_leave(); }
 
 static WINAPI __attribute__((noinline)) void run_apcs(tt_thread *t)
 {
     for (;;) {
-        lk(&t->apc_lock);
+        apc_lock(t);
         struct tt_apc *a = t->apcs;
-        if (a) t->apcs = a->next;
-        unlk(&t->apc_lock);
+        if (a) {
+            if (a->next) a->next->tail = a->tail;
+            __atomic_store_n(&t->apcs, a->next, __ATOMIC_RELEASE);
+        }
+        apc_unlock(t);
         if (!a) return;
 #ifdef __x86_64__
         /* through ntdll!KiUserApcDispatcher, as Windows delivers it: its hooks and the instrumentation callback see it
@@ -1289,19 +1322,23 @@ static TT_AI bool alert_take(tt_thread *t) { return __atomic_exchange_n(&t->user
 
 void tt_sock_apc_kick(tt_thread *t);   /* ws2_32.cpp */
 /* also from native threads (socket completion routines, timers): touches no TEB */
-void tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
+bool tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg)
 {
-    struct tt_apc *a = ((tt_apc*)calloc(1, sizeof *a)); a->fn = fn; a->arg = arg;
-    lk(&t->apc_lock);
-    struct tt_apc **pp = &t->apcs; while (*pp) pp = &(*pp)->next;
-    __atomic_store_n(pp, a, __ATOMIC_RELEASE);
-    unlk(&t->apc_lock);
+    struct tt_apc *a = ((tt_apc*)calloc(1, sizeof *a));
+    if (!a) return false;
+    a->fn = fn; a->arg = arg; a->tail = a;
+    apc_lock(t);
+    struct tt_apc *head = t->apcs;
+    if (head) { head->tail->next = a; head->tail = a; }
+    else __atomic_store_n(&t->apcs, a, __ATOMIC_RELEASE);
+    apc_unlock(t);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* pairs with the waiter's sock_wait store before it looks at apcs */
     /* (The kick may land after the waiter cleared sock_wait: SIG_SOCKWAKE stays blocked outside the
        Winsock ppolls, so it costs one spurious EINTR in the thread's next Winsock wait, which retries.
        Nothing may unblock that signal elsewhere.) */
     if (__atomic_load_n(&t->sock_wait, __ATOMIC_RELAXED)) tt_sock_apc_kick(t);
     tt_thread_wake(t);
+    return true;
 }
 void tt_alert_thread(tt_thread *t)
 {
@@ -2013,7 +2050,7 @@ static WINAPI DWORD tt_QueueUserAPC(void (WINAPI *fn)(ULONG_PTR), HANDLE th, ULO
     if (!tt_process_access_ok(th, 0x10 /* THREAD_SET_CONTEXT */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
     if (!o->u.thread.t) { tt_set_last_error(ERROR_NOT_SUPPORTED); return 0; }   /* a child's primary thread: no APCs into another process */
     if (o->u.thread.t->finished) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return 0; }   /* STATUS_UNSUCCESSFUL */
-    tt_queue_apc(o->u.thread.t, fn, arg);
+    if (!tt_queue_apc(o->u.thread.t, fn, arg)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
     return 1;
 }
 
@@ -2253,11 +2290,11 @@ static HANDLE create_named_(tt_object *o, const char *name, int type, const void
     if (DWORD e = tt_sa_check(sa)) { tt_object_release(o); tt_set_last_error(e); return NULL; }
     if (!name || !*name) { tt_object_created(o, sa); tt_set_last_error(0); return handle_alloc_flags_access(o, flags, tracked_access); }
     bool is_ir = (type == TT_OBJ_TIMER) && o->u.timer.is_ir_timer;
-    tt_object *ex = named_find(name, 0);
-    if (ex && (ex->type != type || (type == TT_OBJ_TIMER && ex->u.timer.is_ir_timer != is_ir))) {
+    tt_object *ex = named_find(name, 0, type, is_ir);
+    if (ex && (ex->type != type || (type == TT_OBJ_TIMER && ex->u.timer.is_ir_timer != is_ir))) {   /* (not reserved) */
         tt_object_release(ex); tt_object_release(o); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL;
     }
-    if (ex) { tt_object_release(o); HANDLE h = handle_alloc_flags_access(ex, flags, tracked_access); tt_set_last_error(ERROR_ALREADY_EXISTS); return h; }
+    if (ex) { tt_object_release(o); HANDLE h = handle_alloc_flags_access(ex, flags, tracked_access, true); tt_set_last_error(ERROR_ALREADY_EXISTS); return h; }
     bool existed = false; DWORD err = 0;
     tt_object *sh = tt_shobj_named(type, name, o, true, &existed, &err);
     tt_object_release(o);
@@ -2271,16 +2308,17 @@ static HANDLE create_named_(tt_object *o, const char *name, int type, const void
 static HANDLE open_named_(const char *name, int type, BOOL inherit, DWORD tracked_access)
 {
     if (!name || !*name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    tt_object *o = named_find(name, 0);
-    if (o && (o->type != type || (type == TT_OBJ_TIMER && o->u.timer.is_ir_timer))) {
+    tt_object *o = named_find(name, 0, type, false);
+    if (o && (o->type != type || (type == TT_OBJ_TIMER && o->u.timer.is_ir_timer))) {   /* (not reserved) */
         tt_object_release(o); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL;
     }
+    bool reserved = o != NULL;
     if (!o) {
         bool existed; DWORD err = ERROR_FILE_NOT_FOUND;
         o = tt_shobj_named(type, name, NULL, false, &existed, &err);
         if (!o) { tt_set_last_error(err); return NULL; }
     }
-    return handle_alloc_flags_access(o, inherit ? 1 : 0, tracked_access);
+    return handle_alloc_flags_access(o, inherit ? 1 : 0, tracked_access, reserved);
 }
 
 /* TITANIA_DEBUG=1: the named kernel objects a program opens, and the ones it creates that already exist or fail (a protector
@@ -3595,12 +3633,19 @@ static WINAPI NTSTATUS tt_RtlpUnWaitCriticalSection(CRITICAL_SECTION *cs)
 /* 32-bit state in the first half of the pointer-sized lock (fits 32-bit i386 SRWLOCK too):
  *  bit  0      = SRW_EXCL: exclusive owner active
  *  bit  1      = SRW_SWAIT: shared reader(s) sleeping on SRW_BIT_SHARED
- *  bits 2..15  = SRW_WWAIT count (14 bits): queued exclusive writers sleeping on SRW_BIT_EXCL
+ *  bit  2      = SRW_RTURN: the sleeping readers' turn (writers wait)
+ *  bits 3..15  = SRW_WWAIT count (13 bits): queued exclusive writers sleeping on SRW_BIT_EXCL
  *  bits 16..31 = SRW_SHARED count (16 bits): active shared readers
  *
  * Writer fairness & selective wake:
  *  - Shared acquirers (including TryAcquireSRWLockShared) yield whenever SRW_WWAIT != 0,
  *    preventing continuous readers from starving a queued writer.
+ *  - Reader fairness: an exclusive release with both readers sleeping and writers waiting gives the readers a
+ *    turn (SRW_RTURN, readers woken, no writer): readers that have slept enter despite SRW_WWAIT, writers stay
+ *    out until the last of them leaves (it clears SRW_RTURN and wakes a writer). So writer after writer cannot
+ *    starve the readers (a render thread reading shared state), as on Windows, whose SRW lock queues in order.
+ *    A turn nobody took (no reader was asleep any more, or one was terminated) is cleared by the releaser or,
+ *    after 2 ms, by a waiting writer.
  *  - Exclusive waiters sleep on futex bitset SRW_BIT_EXCL; shared waiters sleep on SRW_BIT_SHARED.
  *    Releasing to a waiting writer wakes exactly 1 writer (no thundering herd); releasing with no
  *    waiting writers clears SRW_SWAIT and wakes all shared readers.
@@ -3608,8 +3653,9 @@ static WINAPI NTSTATUS tt_RtlpUnWaitCriticalSection(CRITICAL_SECTION *cs)
  *    reader only ever needs to wake an exclusive writer (never shared readers). */
 #define SRW_EXCL        1u
 #define SRW_SWAIT       2u
-#define SRW_WWAIT_ONE   (1u << 2)
-#define SRW_WWAIT_MASK  (0x3FFFu << 2)
+#define SRW_RTURN       4u
+#define SRW_WWAIT_ONE   (1u << 3)
+#define SRW_WWAIT_MASK  (0x1FFFu << 3)
 #define SRW_SHARED_ONE  (1u << 16)
 #define SRW_SHARED_MASK (0xFFFFu << 16)
 #define SRW_BIT_EXCL    1u
@@ -3620,6 +3666,15 @@ TT_COLD_FN static uintptr_t cold_srw_wait_excl(uintptr_t a, uintptr_t v)
 {
     syscall(SYS_futex, (uint32_t *)a, FUTEX_WAIT_BITSET_PRIVATE, (uint32_t)v, NULL, NULL, SRW_BIT_EXCL);
     return 0;
+}
+/* a writer waiting through a readers' turn (on SRW_BIT_EXCL, so the readers' wake does not count it): 1 if 2 ms passed */
+TT_COLD_FN static uintptr_t cold_srw_wait_excl_turn(uintptr_t a, uintptr_t v)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);   /* FUTEX_WAIT_BITSET takes an absolute time */
+    ts.tv_nsec += 2000000;
+    if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
+    return syscall(SYS_futex, (uint32_t *)a, FUTEX_WAIT_BITSET_PRIVATE, (uint32_t)v, &ts, NULL, SRW_BIT_EXCL) < 0 && errno == ETIMEDOUT;
 }
 TT_COLD_FN static uintptr_t cold_srw_wait_shared(uintptr_t a, uintptr_t v)
 {
@@ -3633,8 +3688,8 @@ TT_COLD_FN static uintptr_t cold_srw_wake_excl(uintptr_t a, uintptr_t)
 }
 TT_COLD_FN static uintptr_t cold_srw_wake_shared(uintptr_t a, uintptr_t)
 {
-    syscall(SYS_futex, (uint32_t *)a, FUTEX_WAKE_BITSET_PRIVATE, INT32_MAX, NULL, NULL, SRW_BIT_SHARED);
-    return 0;
+    long n = syscall(SYS_futex, (uint32_t *)a, FUTEX_WAKE_BITSET_PRIVATE, INT32_MAX, NULL, NULL, SRW_BIT_SHARED);
+    return n > 0 ? (uintptr_t)n : 0;   /* the readers woken */
 }
 
 static WINAPI void tt_InitializeSRWLock(SRWLOCK *l) { if (l) l->Ptr = NULL; }
@@ -3647,7 +3702,7 @@ TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_excl_slow(uintptr_t lp, uintptr_
     uint32_t *s = (uint32_t *)lp;
     for (int spin = 0; spin < 400; spin++) {
         uint32_t v = __atomic_load_n(s, __ATOMIC_RELAXED);
-        if ((v & (SRW_EXCL | SRW_SHARED_MASK)) == 0) {
+        if ((v & (SRW_EXCL | SRW_SHARED_MASK | SRW_RTURN)) == 0) {
             if (__atomic_compare_exchange_n(s, &v, v | SRW_EXCL, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
             continue;
         }
@@ -3656,7 +3711,7 @@ TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_excl_slow(uintptr_t lp, uintptr_
     bool registered = false;
     for (;;) {
         uint32_t v = __atomic_load_n(s, __ATOMIC_RELAXED);
-        if ((v & (SRW_EXCL | SRW_SHARED_MASK)) == 0) {
+        if ((v & (SRW_EXCL | SRW_SHARED_MASK | SRW_RTURN)) == 0) {
             uint32_t nv = (registered ? v - SRW_WWAIT_ONE : v) | SRW_EXCL;
             if (__atomic_compare_exchange_n(s, &v, nv, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
             continue;
@@ -3667,15 +3722,20 @@ TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_excl_slow(uintptr_t lp, uintptr_
             registered = true;
             v += SRW_WWAIT_ONE;
         }
+        if ((v & (SRW_EXCL | SRW_SHARED_MASK | SRW_RTURN)) == SRW_RTURN) {   /* a turn no reader has entered yet */
+            if (TT_COLD_CALL(cold_srw_wait_excl_turn, s, v)) __atomic_compare_exchange_n(s, &v, v & ~SRW_RTURN, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+            continue;
+        }
         TT_COLD_CALL(cold_srw_wait_excl, s, v);
     }
 }
 TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_shared_slow(uintptr_t lp, uintptr_t)
 {
     uint32_t *s = (uint32_t *)lp;
+    bool slept = false;   /* a reader that has slept may enter in a readers' turn */
     for (int spin = 0;; spin += spin < 400) {   /* saturates: retries after waits never overflow it */
         uint32_t v = __atomic_load_n(s, __ATOMIC_RELAXED);
-        if (!(v & (SRW_EXCL | SRW_WWAIT_MASK))) {
+        if (!(v & SRW_EXCL) && (!(v & SRW_WWAIT_MASK) || (slept && (v & SRW_RTURN)))) {
             if ((v & SRW_SHARED_MASK) == SRW_SHARED_MASK) { __builtin_ia32_pause(); continue; }
             if (__atomic_compare_exchange_n(s, &v, v + SRW_SHARED_ONE, true, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) return 0;
             continue;
@@ -3686,6 +3746,7 @@ TT_COLD_FN static TT_NOSP uintptr_t srw_acquire_shared_slow(uintptr_t lp, uintpt
             v |= SRW_SWAIT;
         }
         TT_COLD_CALL(cold_srw_wait_shared, s, v);
+        slept = true;
     }
 }
 
@@ -3711,7 +3772,14 @@ static WINAPI void tt_ReleaseSRWLockExclusive(SRWLOCK *l)
     uint32_t v = SRW_EXCL;
     if (__atomic_compare_exchange_n(s, &v, 0, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) return;
     for (;;) {
-        if (v & SRW_WWAIT_MASK) {
+        if ((v & SRW_WWAIT_MASK) && (v & SRW_SWAIT)) {   /* readers asleep and writers waiting: the readers' turn */
+            if (__atomic_compare_exchange_n(s, &v, (v & ~(SRW_EXCL | SRW_SWAIT)) | SRW_RTURN, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+                if (TT_COLD_CALL(cold_srw_wake_shared, s, 0)) return;
+                v = __atomic_and_fetch(s, ~SRW_RTURN, __ATOMIC_RELEASE);   /* nobody was asleep any more: the writers' */
+                if (!(v & (SRW_EXCL | SRW_SHARED_MASK)) && (v & SRW_WWAIT_MASK)) TT_COLD_CALL(cold_srw_wake_excl, s, 0);
+                return;
+            }
+        } else if (v & SRW_WWAIT_MASK) {
             if (__atomic_compare_exchange_n(s, &v, v & ~SRW_EXCL, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
                 TT_COLD_CALL(cold_srw_wake_excl, s, 0);
                 return;
@@ -3728,13 +3796,14 @@ static WINAPI void tt_ReleaseSRWLockShared(SRWLOCK *l)
 {
     uint32_t *s = (uint32_t *)l;
     uint32_t v = __atomic_sub_fetch(s, SRW_SHARED_ONE, __ATOMIC_RELEASE);
+    if ((v & SRW_SHARED_MASK) == 0 && (v & SRW_RTURN)) v = __atomic_and_fetch(s, ~SRW_RTURN, __ATOMIC_RELEASE);   /* the readers' turn ends */
     if ((v & SRW_SHARED_MASK) == 0 && (v & SRW_WWAIT_MASK))
         TT_COLD_CALL(cold_srw_wake_excl, s, 0);
 }
 static WINAPI BOOLEAN tt_TryAcquireSRWLockExclusive(SRWLOCK *l)
 {
     uint32_t *s = (uint32_t *)l, v = __atomic_load_n(s, __ATOMIC_RELAXED);
-    return (v & (SRW_EXCL | SRW_SHARED_MASK)) == 0 &&
+    return (v & (SRW_EXCL | SRW_SHARED_MASK | SRW_RTURN)) == 0 &&
            __atomic_compare_exchange_n(s, &v, v | SRW_EXCL, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
 }
 static WINAPI BOOLEAN tt_TryAcquireSRWLockShared(SRWLOCK *l)

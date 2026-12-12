@@ -209,7 +209,7 @@ typedef struct {
 } WNDCLASSEXW;
 typedef struct { UINT style; WNDPROC lpfnWndProc; int cbClsExtra, cbWndExtra; HINSTANCE hInstance; HICON hIcon; HCURSOR hCursor; HBRUSH hbrBackground; const void *lpszMenuName; const void *lpszClassName; } WNDCLASSW;
 
-#define HMONITOR_OF(i) ((HMONITOR)(uintptr_t)(0x6D000 + (i)))
+#define HMONITOR_OF(i) ((HMONITOR)(uintptr_t)(0x6D000 + tt_wl_monitor(i)->id))   /* the monitor at position i now */
 typedef struct {
     void *lpCreateParams; HINSTANCE hInstance; HMENU hMenu; HWND hwndParent;
     int cy, cx, y, x; LONG style; const void *lpszName; const void *lpszClass; DWORD dwExStyle;
@@ -361,6 +361,7 @@ extern WCHAR input_dead;
 extern bool altgr_ctrl;
 extern bool alt_alone;
 extern uint8_t key_state[256];
+extern uint8_t key_pressed_async[256];   /* went down since the last GetAsyncKeyState (its bit 0) */
 volatile uint64_t *last_input_word(void);
 extern __thread DWORD last_msg_time;
 bool lb_strings(tt_window *w, UINT m);

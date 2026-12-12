@@ -108,12 +108,18 @@ static void xo_name(void *d, struct zxdg_output_v1 *x, const char *n) {}
 static void xo_desc(void *d, struct zxdg_output_v1 *x, const char *n) {}
 static const struct zxdg_output_v1_listener xdg_output_listener = { xo_pos, xo_size, xo_done, xo_name, xo_desc };
 
+static uint32_t next_monitor_id;   /* (wl_display thread) tt_monitor.id: not reused while its monitor is there */
 static void add_output(struct wl_output *o, uint32_t name)
 {
     if (wl.nmonitors >= 16) return;
     /* heap-allocated so KDE primary-monitor swaps and hotplug removals keep listener user_data stable */
     tt_monitor *m = new tt_monitor{};
     m->output = o; m->scale = 1.0;
+    for (bool used = true; used;) {
+        m->id = next_monitor_id++ & 0xFFF;
+        used = false;
+        for (int k = 0; k < wl.nmonitors; k++) used |= wl.monitors[k]->id == m->id;
+    }
     m->primary = wl.nmonitors == 0;   /* Wayland has no primary output: first one wins (KDE: see docs) */
     int num = 1;
     for (; num <= 16; num++) {
@@ -148,6 +154,14 @@ int tt_wl_monitor_count(void)
     tt_wl_available();
     tt::ScopedLock lk(mon_lock);
     return wl.nmonitors ? wl.nmonitors : 1;
+}
+int tt_wl_monitor_by_id(uint32_t id)
+{
+    tt_wl_available();
+    tt::ScopedLock lk(mon_lock);
+    if (!wl.nmonitors) return id == 0 ? 0 : -1;   /* the headless monitor */
+    for (int i = 0; i < wl.nmonitors; i++) if (wl.monitors[i]->id == id) return i;
+    return -1;
 }
 tt_monitor *tt_wl_monitor(int i)
 {

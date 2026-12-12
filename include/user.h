@@ -144,6 +144,7 @@ typedef struct {
     int emu_bpp;               /* its colour depth (DirectDraw's 8/16-bit modes; 0 = 32): this process only */
     bool primary;
     void *output;              /* struct wl_output* */
+    uint32_t id;               /* stable for the output's life (its HMONITOR): positions shift on hotplug and primary swaps */
 } tt_monitor;
 
 /* vertical blank timing per monitor (src/vblank.cpp): wp_presentation feedback, else a grid of
@@ -189,6 +190,7 @@ void    tt_pace_restart(tt_pace *p);                                  /* start o
 bool  tt_wl_available(void);
 int   tt_wl_monitor_count(void);
 tt_monitor *tt_wl_monitor(int i);
+int   tt_wl_monitor_by_id(uint32_t id);   /* the monitor's position now, -1: gone */
 void  tt_wl_lock(void);
 void  tt_wl_unlock(void);
 struct tt_wl_window *tt_wl_create_toplevel(tt_window *w);

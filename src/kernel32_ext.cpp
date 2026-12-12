@@ -1280,17 +1280,16 @@ static WINAPI HANDLE tt_CreateToolhelp32Snapshot(DWORD flags, DWORD pid)
                 for (const MODULEENTRY32W_ &e : rmods) s->mods[s->nmods++] = e;
             }
         } else {
-            pthread_mutex_lock(&tt_loader_lock);
-            int n = 0; for (tt_module *m = tt_modules; m; m = m->next) n++;
+            tt::ModListRead rd;   /* FreeLibrary frees no module while it is held; a load may add one: n bounds the copy */
+            int n = 0; TT_FOR_EACH_MODULE(m) n++;
             s->mods = (MODULEENTRY32W_ *)calloc(n ? n : 1, sizeof *s->mods);
-            for (tt_module *m = tt_modules; m; m = m->next) {
+            for (tt_module *m = s->mods ? tt_modlist_first() : nullptr; m && s->nmods < n; m = tt_modlist_next(m)) {
                 MODULEENTRY32W_ &e = s->mods[s->nmods++];
                 e.dwSize = sizeof e; e.th32ModuleID = 1; e.th32ProcessID = (DWORD)getpid(); e.GlblcntUsage = e.ProccntUsage = 0xFFFF;
                 e.modBaseAddr = m->base; e.modBaseSize = (DWORD)m->size; e.hModule = (HMODULE)m->base;
                 if (m->win_path) { copy_wstr(e.szExePath, m->win_path, 260); copy_wstr(e.szModule, base_name(m->win_path), 256); }
                 else { wide_from_ascii(e.szModule, m->name, 256); wide_from_ascii(e.szExePath, m->name, 260); }
             }
-            pthread_mutex_unlock(&tt_loader_lock);
         }
     }
     if (flags & 0x4) {   /* TH32CS_SNAPTHREAD: the threads of every process (bug: only this one's), whatever pid says */
@@ -1600,8 +1599,8 @@ static WINAPI BOOL tt_K32EnumProcessModulesEx(HANDLE p, HMODULE *mods, DWORD cb,
     if (!psapi_check_proc(p)) return FALSE;
     std::vector<HMODULE> list;
     {
-        tt::ScopedLock l(tt_loader_lock);
-        for (tt_module *m = tt_modules; m; m = m->next) list.push_back((HMODULE)m->base);
+        tt::ModListRead rd;   /* not the loader lock: that would wait for a DllMain on another thread */
+        TT_FOR_EACH_MODULE(m) list.push_back((HMODULE)m->base);
     }
     NTSTATUS pst = 0;
     DWORD fill = std::min<DWORD>(cb / (DWORD)sizeof(HMODULE), (DWORD)list.size()) * (DWORD)sizeof(HMODULE);
@@ -1645,17 +1644,20 @@ static WINAPI BOOL tt_K32EnumProcesses(DWORD *pids, DWORD cb, DWORD *needed)
 }
 struct PROCESS_MEMORY_COUNTERS_EX_ { DWORD cb, PageFaultCount; SIZE_T PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage,
     QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage, PrivateUsage; };
-static SIZE_T status_kb_pid(pid_t pid, const char *key)
+/* the values (bytes) of n keys of /proc/<pid>/status (pid 0: this process), read once; a missing key: 0 */
+static void status_kb_pid(pid_t pid, const char *const *keys, SIZE_T *out, int n)
 {
     char p[48];
     if (pid) snprintf(p, sizeof p, "/proc/%d/status", (int)pid);
     else snprintf(p, sizeof p, "/proc/self/status");
+    for (int i = 0; i < n; i++) out[i] = 0;
     FILE *f = fopen(p, "r");
-    if (!f) return 0;
-    char line[256]; SIZE_T v = 0; size_t kl = strlen(key);
-    while (fgets(line, sizeof line, f)) if (!strncmp(line, key, kl)) { v = strtoull(line + kl, NULL, 10) * 1024; break; }
+    if (!f) return;
+    char line[256];
+    while (fgets(line, sizeof line, f))
+        for (int i = 0; i < n; i++)
+            if (size_t kl = strlen(keys[i]); !strncmp(line, keys[i], kl)) { out[i] = strtoull(line + kl, NULL, 10) * 1024; break; }
     fclose(f);
-    return v;
 }
 static DWORD proc_page_faults(pid_t pid)
 {
@@ -1698,9 +1700,12 @@ static WINAPI BOOL tt_K32GetProcessMemoryInfo(HANDLE p, PROCESS_MEMORY_COUNTERS_
     PROCESS_MEMORY_COUNTERS_EX_ m = {};
     m.cb = cb >= sizeof m ? (DWORD)sizeof m : cb;
     m.PageFaultCount = proc_page_faults(pid);
-    m.WorkingSetSize = status_kb_pid(pid, "VmRSS:"); m.PeakWorkingSetSize = status_kb_pid(pid, "VmHWM:");
-    m.PagefileUsage = m.PrivateUsage = status_kb_pid(pid, "RssAnon:") + status_kb_pid(pid, "VmSwap:");
-    m.PeakPagefileUsage = status_kb_pid(pid, "VmPeak:");
+    static const char *const keys[] = { "VmRSS:", "VmHWM:", "RssAnon:", "VmSwap:", "VmPeak:" };
+    SIZE_T v[5];
+    status_kb_pid(pid, keys, v, 5);
+    m.WorkingSetSize = v[0]; m.PeakWorkingSetSize = v[1];
+    m.PagefileUsage = m.PrivateUsage = v[2] + v[3];
+    m.PeakPagefileUsage = v[4];
     memcpy(c, &m, m.cb);
     return TRUE;
 }
@@ -3766,17 +3771,19 @@ static WINAPI DWORD tt_OfferVirtualMemory(void *addr, SIZE_T size, int priority)
     return priority < 1 || priority > 4 ? ERROR_INVALID_PARAMETER : tt_vm_reuse(addr, size, true, false);
 }
 static WINAPI DWORD tt_ReclaimVirtualMemory(const void *addr, SIZE_T size) { return tt_vm_reuse((void *)addr, size, true, false); }
-/* SYSTEM_POWER_STATUS from /sys/class/power_supply: AC line, battery level and charging state */
-static WINAPI BOOL tt_GetSystemPowerStatus(BYTE *st)
+/* SYSTEM_POWER_STATUS bytes 0-3 from /sys/class/power_supply: AC line, battery level and charging state. Only
+ * system supplies count: a "Device" scope supply is a peripheral's battery (headset, mouse, controller) whose HID
+ * capacity read can block for seconds */
+static uint32_t power_status_read()
 {
-    if (!st) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    memset(st, 0, 12);
+    BYTE st[4] = {};
     int ac = -1, percent = -1; bool charging = false, battery = false;
     DIR *d = opendir("/sys/class/power_supply");
     for (struct dirent *e; d && (e = readdir(d));) {
         if (e->d_name[0] == '.') continue;
         std::string base = std::string("/sys/class/power_supply/") + e->d_name + "/";
         auto rd = [&](const char *f) { std::string v; FILE *fp = fopen((base + f).c_str(), "r"); char b[64]; if (fp) { if (fgets(b, sizeof b, fp)) v = b; fclose(fp); } while (!v.empty() && (v.back() == '\n' || v.back() == ' ')) v.pop_back(); return v; };
+        if (rd("scope") == "Device") continue;
         std::string type = rd("type");
         if (type == "Mains") { std::string o = rd("online"); if (!o.empty()) ac = (ac == 1) ? 1 : atoi(o.c_str()); }
         else if (type == "Battery") { battery = true; std::string c = rd("capacity"); if (!c.empty()) percent = atoi(c.c_str()); charging = rd("status") == "Charging"; }
@@ -3786,7 +3793,31 @@ static WINAPI BOOL tt_GetSystemPowerStatus(BYTE *st)
     if (!battery) st[1] = 128;                                              /* BatteryFlag: no battery */
     else st[1] = (BYTE)((percent >= 66 ? 1 : percent < 33 ? (percent < 5 ? 4 : 2) : 0) | (charging ? 8 : 0));
     st[2] = (BYTE)(battery && percent >= 0 ? percent : 255);                /* BatteryLifePercent */
-    *(DWORD *)(st + 4) = 0xFFFFFFFF; *(DWORD *)(st + 8) = 0xFFFFFFFF;       /* lifetimes unknown */
+    uint32_t v; memcpy(&v, st, 4);
+    return v;
+}
+/* Games poll this per frame: the sysfs scan is cached for 1 s. Snapshot = refresh tick (ms, never 0) << 32 | bytes
+ * 0-3; one thread refreshes, the others return the last snapshot instead of waiting (only the very first call waits) */
+static std::atomic<uint64_t> power_snap{0};
+static pthread_mutex_t power_refresh = PTHREAD_MUTEX_INITIALIZER;
+static WINAPI BOOL tt_GetSystemPowerStatus(BYTE *st)
+{
+    if (!st) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    uint64_t s = power_snap.load(std::memory_order_acquire);
+    uint32_t now = (uint32_t)tt_tick_ms() | 1;
+    if (!(s >> 32) || now - (uint32_t)(s >> 32) >= 1000) {
+        if (!(s >> 32) ? !pthread_mutex_lock(&power_refresh) : !pthread_mutex_trylock(&power_refresh)) {
+            s = power_snap.load(std::memory_order_acquire);
+            if (!(s >> 32) || now - (uint32_t)(s >> 32) >= 1000) {
+                s = (uint64_t)now << 32 | power_status_read();
+                power_snap.store(s, std::memory_order_release);
+            }
+            pthread_mutex_unlock(&power_refresh);
+        }
+    }
+    uint32_t v = (uint32_t)s, unknown = 0xFFFFFFFF;
+    memcpy(st, &v, 4);
+    memcpy(st + 4, &unknown, 4); memcpy(st + 8, &unknown, 4);              /* lifetimes unknown */
     return TRUE;
 }
 

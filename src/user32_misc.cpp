@@ -965,7 +965,7 @@ void tt_user_xembed_input(HWND eh, const tt_xp_msg *m)
     WPARAM wp = (WPARAM)m->flags;
     static const struct { WPARAM mk; uint8_t vk; } bt[] = { { 1, 1 }, { 2, 2 }, { 0x10, 4 }, { 0x20, 5 }, { 0x40, 6 } };
     for (auto &b : bt) {
-        if (wp & b.mk) __atomic_or_fetch(&key_state[b.vk], 0x80, __ATOMIC_RELAXED);
+        if (wp & b.mk) { if (!(__atomic_fetch_or(&key_state[b.vk], 0x80, __ATOMIC_RELAXED) & 0x80)) __atomic_store_n(&key_pressed_async[b.vk], 1, __ATOMIC_RELAXED); }
         else __atomic_and_fetch(&key_state[b.vk], (uint8_t)~0x80, __ATOMIC_RELAXED);
     }
     bool wheel = msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL;

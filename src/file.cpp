@@ -84,7 +84,7 @@ void tt_file_object_destroy(tt_object *o)
         free(o->u.file.path);
     } else if (o->type == TT_OBJ_FIND) {
         if (o->u.find.dir) closedir(((DIR*)o->u.find.dir));
-        free(o->u.find.dirpath); free(o->u.find.pattern);
+        free(o->u.find.dirpath); free(o->u.find.pattern); free(o->u.find.first);
     } else if (o->type == TT_OBJ_MAPPING) {
         extern void tt_known_sec_forget(tt_object *o);
         tt_known_sec_forget(o);

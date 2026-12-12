@@ -218,7 +218,7 @@ typedef struct { int q, r; } div_t32;
 static CDECL uint64_t tt_div(int a, int b) { div_t32 d = { a / b, a % b }; uint64_t r; memcpy(&r, &d, 8); return r; }
 static CDECL uint64_t tt_ldiv(LONG a, LONG b) { return tt_div(a, b); }
 
-static uint32_t rand_state = 1;
+static __thread uint32_t rand_state = 1;   /* per thread, as the CRT's _holdrand: each thread's sequence starts at seed 1 */
 static CDECL void tt_srand(unsigned s) { rand_state = s; }
 static CDECL int tt_rand(void) { rand_state = rand_state * 214013 + 2531011; return (rand_state >> 16) & 0x7FFF; }
 static CDECL int tt_rand_s(unsigned *v)

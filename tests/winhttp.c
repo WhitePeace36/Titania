@@ -280,7 +280,7 @@ static void close_latency_test(void)
     QueryPerformanceCounter(&t1);
     double ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)f.QuadPart;
     CHECK(w == WAIT_OBJECT_0 && ms < 250.0, "close of a waiting request: HANDLE_CLOSING after %.0f ms", ms);
-    /* the session's keep-alive connections are untouched by the cancel: two requests after it on the same session
+    /* the session still works after the cancel: two more requests on it succeed
      * (bug: the cancel shut down a socket libcurl had already put back in the shared pool) */
     for (int i = 0; i < 2; i++) {
         ResetEvent(cl_closed);

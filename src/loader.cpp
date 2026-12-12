@@ -26,6 +26,43 @@ static ssize_t pread_eintr(int fd, void *buf, size_t n, off_t off)
 }
 tt_module *tt_modules, *tt_main_module;
 unsigned tt_modlist_epoch, tt_modlist_readers[2];
+tt_modtab *tt_modtab_cur;
+unsigned tt_modtab_seq;
+static bool modtab_off;   /* a table could not be allocated: lookups walk the list for good */
+/* adds or removes m's range in tt_modtab_cur (include/titania.h; loader lock held) */
+static void modtab_update(tt_module *m, bool add)
+{
+    if (modtab_off || !m->base || !m->size) return;   /* (no range: never found by address) */
+    tt_modtab *t = tt_modtab_cur;
+    uintptr_t b = (uintptr_t)m->base;
+    unsigned n = t ? t->n : 0, i = 0;
+    while (i < n && t->r[i].base < b) i++;   /* (linear: loads are rare next to lookups) */
+    if (add && (!t || n == t->cap)) {
+        unsigned cap = t ? t->cap * 2 : 64;
+        tt_modtab *nt = (tt_modtab *)malloc(sizeof(tt_modtab) + cap * sizeof(tt_modrange));
+        if (!nt) { modtab_off = true; __atomic_store_n(&tt_modtab_cur, (tt_modtab *)NULL, __ATOMIC_RELEASE); return; }
+        nt->cap = cap; nt->n = n;
+        if (n) memcpy(nt->r, t->r, n * sizeof(tt_modrange));
+        __atomic_store_n(&tt_modtab_cur, nt, __ATOMIC_RELEASE);   /* the old table is not freed: a reader may be in it */
+        t = nt;
+    }
+    if (!add) {
+        while (i < n && t->r[i].base == b && t->r[i].mod != m) i++;
+        if (i == n || t->r[i].mod != m) return;
+    }
+    unsigned s = tt_modtab_seq;
+    __atomic_store_n(&tt_modtab_seq, s + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    if (add) {
+        memmove(&t->r[i + 1], &t->r[i], (n - i) * sizeof(tt_modrange));
+        t->r[i] = { b, b + m->size, m };
+        __atomic_store_n(&t->n, n + 1, __ATOMIC_RELAXED);
+    } else {
+        memmove(&t->r[i], &t->r[i + 1], (n - i - 1) * sizeof(tt_modrange));
+        __atomic_store_n(&t->n, n - 1, __ATOMIC_RELAXED);
+    }
+    __atomic_store_n(&tt_modtab_seq, s + 2, __ATOMIC_RELEASE);
+}
 pthread_mutex_t tt_loader_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;
 static bool processes_attached;   /* tt_process_attach_all has run (the program runs) */
 static bool loading_exe_imports;
@@ -103,6 +140,7 @@ static void module_link(tt_module *m)
     tt_module **pp = &tt_modules;
     while (*pp) pp = &(*pp)->next;
     __atomic_store_n(pp, m, __ATOMIC_RELEASE);   /* readers walk without the loader lock */
+    modtab_update(m, true);
     ldr_init();
     LDR_DATA_TABLE_ENTRY *e = ((LDR_DATA_TABLE_ENTRY*)calloc(1, sizeof *e));
     e->DllBase = m->base; e->EntryPoint = m->entry; e->SizeOfImage = (ULONG)m->size;
@@ -162,7 +200,7 @@ void tt_loader::modlist_synchronize(void)
  * again, never attached, its mapping stays). Its next pointer stays, so a reader on it walks on. */
 void tt_loader::module_unlink(tt_module *m)
 {
-    for (tt_module **pp = &tt_modules; *pp; pp = &(*pp)->next) if (*pp == m) { __atomic_store_n(pp, m->next, __ATOMIC_RELEASE); break; }
+    for (tt_module **pp = &tt_modules; *pp; pp = &(*pp)->next) if (*pp == m) { __atomic_store_n(pp, m->next, __ATOMIC_RELEASE); modtab_update(m, false); break; }
     if (m->ldr) {
         LIST_ENTRY *ls[5] = { &m->ldr->InLoadOrderLinks, &m->ldr->InMemoryOrderLinks, &m->ldr->InInitializationOrderLinks,
                               &m->ldr->HashLinks, &m->ldr->NodeModuleLink };

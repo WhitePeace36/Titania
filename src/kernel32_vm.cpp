@@ -2457,6 +2457,16 @@ static void query_from_page(const void *addr, MEMORY_BASIC_INFORMATION *mbi);
 static void host_guard_scan(MEMORY_BASIC_INFORMATION *mbi);
 extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);
 /* VirtualProtect / NtProtectVirtualMemory core: returns exact Windows NTSTATUS (no TEB needed). */
+/* An output of a protection change, written once the change is made: a fault (a page just made read-only) is ignored,
+ * the change stands, like Windows; one on a page just made PAGE_GUARD is not written at all (the write would consume
+ * the new guard). Also NtProtectVirtualMemory's (ntdll.cpp). */
+void tt_protect_put_out(void *dst, const void *src, size_t n, const void *a, size_t len, DWORD prot)
+{
+    uintptr_t d = (uintptr_t)dst, lo = (uintptr_t)a;
+    if ((prot & 0x100 /* PAGE_GUARD */) && d < lo + len && d + n > lo) return;
+    NTSTATUS st = 0;
+    if (tt_probe_write_range(dst, n, &st)) memcpy(dst, src, n);
+}
 NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 {
     vm_change changed_;   /* (when it returns) */
@@ -2555,7 +2565,7 @@ NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
             hnoacc_add_locked(lo_a, hi_a);
         }
         mem_lock_leave();
-        (void)tt_probe_write_val(old, cur, &old_st);   /* probed up front; a fault now (old on a page just made read-only) is ignored, like Windows */
+        tt_protect_put_out(old, &cur, sizeof cur, a, len, np);   /* probed up front */
         TT_TRACE("VirtualProtect(%p, %#zx) on host memory: %#x -> %#x%s\n", addr, size, cur, np, guard ? " guard" : "");
         return 0;
     }
@@ -2635,7 +2645,7 @@ NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
     }
     region_ensure_slack_locked();
     mem_lock_leave();
-    (void)tt_probe_write_val(old, old_prot, &old_st);   /* (as above: the protection changed, so success) */
+    tt_protect_put_out(old, &old_prot, sizeof old_prot, a, len, prot);   /* (as above) */
     return 0;
 }
 DWORD tt_protect_nt_to_win(NTSTATUS st)

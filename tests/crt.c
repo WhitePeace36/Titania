@@ -173,6 +173,9 @@ static DWORD WINAPI env_mut_worker(void *arg)
     }
     return 0;
 }
+/* rand's seed is per thread (the CRT's per-thread data): a new thread starts from seed 1, whatever another
+ * thread seeded (wave 819; bug: one process-wide unsynchronised seed) */
+static DWORD WINAPI rand_worker(void *p) { int *out = (int *)p; for (int i = 0; i < 3; i++) out[i] = rand(); return 0; }
 static int g_exit_count;
 static void __cdecl exit_counter_fn(void) { g_exit_count++; }
 static void __cdecl exit_report_fn(void) { printf("ONEXIT=%d\n", g_exit_count); fflush(stdout); }
@@ -532,6 +535,17 @@ int main(int argc, char **argv) {
             CHECK(ec == 0 && strstr(out, "ONEXIT=300") != NULL);
             CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
         }
+    }
+    {
+        int ref[3], th[3] = { 0 };
+        srand(1); for (int i = 0; i < 3; i++) ref[i] = rand();
+        srand(12345); (void)rand();
+        HANDLE t = CreateThread(NULL, 0, rand_worker, th, 0, NULL);
+        CHECK(t && WaitForSingleObject(t, 5000) == WAIT_OBJECT_0);
+        if (t) CloseHandle(t);
+        int next = rand();
+        CHECK(!memcmp(ref, th, sizeof ref));   /* the thread's own seed 1 */
+        srand(12345); (void)rand(); CHECK(rand() == next);   /* this thread's sequence not advanced by the other's draws */
     }
     if (!fails) printf("CRT OK\n");
     return fails;

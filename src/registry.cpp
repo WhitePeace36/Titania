@@ -191,6 +191,7 @@ struct Registry {
         off_t log_off = 0;               /* how much of it is in the live tree */
         ino_t checked_ino = 0;           /* the log ensure_log found fit for appending */
         bool wrote = false;              /* this process appended to the log since the last compaction */
+        dev_t wrote_dev = 0; ino_t wrote_ino = 0;   /* the log it last appended to (a compaction makes a new file) */
         std::string pending;             /* records of the current write, appended when it ends */
     } hv[2];
     char boot_id[40] = "";
@@ -1020,7 +1021,7 @@ void flush_pending(int hive)
     }
     if (!write_all(h.log_fd, recs)) { tt_log("registry: cannot append to %s: %s\n", log_path(hive).c_str(), strerror(errno)); return; }
     h.log_off = st.st_size + (off_t)recs.size();
-    h.wrote = true;
+    h.wrote = true; h.wrote_dev = h.log_dev; h.wrote_ino = h.log_ino;
     bump(hive);
     if (h.log_off >= COMPACT_AT) compact(hive);
 }
@@ -4241,15 +4242,21 @@ bool tt_key_dup_access(HANDLE src, DWORD granted, DWORD access, DWORD opts, DWOR
 }
 
 /* whether a log holds changes the snapshot lacks (more than its header, the volatile keys carried
- * over and the "#" line after them) */
+ * over and the "#" line after them): only that head is read, the file size says the rest */
 static bool log_has_changes(int hive)
 {
     int fd = open(log_path(hive).c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
-    std::string s = read_from(fd, 0);
+    struct stat st;
+    std::string s;
+    char b[65536];
+    ssize_t n;
+    size_t base = std::string::npos;
+    if (!fstat(fd, &st))
+        while (base == std::string::npos && ((n = pread(fd, b, sizeof b, (off_t)s.size())) > 0 || (n < 0 && errno == EINTR)))
+            if (n > 0) { s.append(b, (size_t)n); base = s.find("\n#\n", s.size() > (size_t)n + 2 ? s.size() - (size_t)n - 2 : 0); }
     close(fd);
-    size_t base = s.find("\n#\n");
-    if (base != std::string::npos) return s.size() > base + 3;
+    if (base != std::string::npos) return (size_t)st.st_size > base + 3;
     size_t nl = s.find('\n');
     return nl != std::string::npos && s.size() > nl + 1;
 }
@@ -4375,6 +4382,11 @@ void tt_registry_save(void)
     save_mounts();
     for (int h = 0; h < 2; h++) {
         if (!reg.hv[h].wrote && reg.hv[h].log_off < COMPACT_AT) continue;
+        /* epoch skip: another process compacted after this one's last append (a new log, not yet large), so this
+         * process's changes are in that snapshot already: no rewrite, no reload in the other processes */
+        struct stat st;
+        if (reg.hv[h].wrote && !stat(log_path(h).c_str(), &st) && st.st_size < COMPACT_AT &&
+            (st.st_ino != reg.hv[h].wrote_ino || st.st_dev != reg.hv[h].wrote_dev)) continue;
         Txn t(h);
         if (log_has_changes(h)) compact(h);
     }
@@ -4482,11 +4494,17 @@ static WINAPI LONG tt_RegCloseKey(HANDLE k)
 static WINAPI LONG tt_RegFlushKey(HANDLE k)
 {
     TT_REG_CALL;
-    tt::ScopedLock l(reg.lock);
-    Key *key = key_of(k);
-    if (!key) return no_key();
-    if (reg.hv[key->hive].log_fd >= 0) fdatasync(reg.hv[key->hive].log_fd);
-    save_mounts();
+    int fd = -1;
+    {
+        tt::ScopedLock l(reg.lock);
+        Key *key = key_of(k);
+        if (!key) return no_key();
+        if (reg.hv[key->hive].log_fd >= 0) fd = fcntl(reg.hv[key->hive].log_fd, F_DUPFD_CLOEXEC, 0);
+        save_mounts();
+    }
+    /* the sync without the registry lock (it can take 10-500 ms): other threads' registry calls go on. A dup, so a
+     * compaction meanwhile closing the log cannot make it sync another file */
+    if (fd >= 0) { fdatasync(fd); close(fd); }
     return ERROR_SUCCESS;
 }
 static WINAPI LONG tt_RegOpenCurrentUser(DWORD sam, HANDLE *out) { TT_REG_CALL_ARGS(out_ok(out)); return open_key(HKEY_CURRENT_USER, u"", true, out, nullptr, false, sam); }   /* a handle of its own */

@@ -674,7 +674,7 @@ RAWINPUT tt_user32::raw_ring[RAW_RING];
 uint32_t tt_user32::raw_tag[RAW_RING];                          /* the entry's sequence number; 0: free or taken */
 static uint32_t raw_next = 1;
 pthread_mutex_t tt_user32::raw_lock = PTHREAD_MUTEX_INITIALIZER;
-static double raw_acc_x, raw_acc_y;
+static __thread double raw_acc_x, raw_acc_y;   /* the sub-count remainder of the thread delivering the motion */
 __thread bool tt_user32::in_send_input;                         /* raw input from SendInput carries its dwExtraInfo */
 __thread bool tt_user32::in_system_cursor_move;                 /* SetCursorPos / ClipCursor generated WM_MOUSEMOVE */
 __thread uint32_t tt_user32::cur_input_src_device;              /* per-thread GetCurrentInputMessageSource deviceType */
@@ -860,6 +860,7 @@ static uint8_t generic_vk(uint8_t vk) { return vk == 0xA0 || vk == 0xA1 ? 0x10 :
 void tt_user32::set_key_state(uint8_t vk, bool down)
 {
     if (down) {
+        __atomic_store_n(&key_pressed_async[vk], 1, __ATOMIC_RELAXED);
         uint8_t prev = __atomic_fetch_or(&key_state[vk], 0x80, __ATOMIC_RELAXED);
         if (!(prev & 0x80) && (vk == 0x14 || vk == 0x90 || vk == 0x91))
             __atomic_xor_fetch(&key_state[vk], 1, __ATOMIC_RELAXED);
@@ -869,8 +870,10 @@ void tt_user32::set_key_state(uint8_t vk, bool down)
     uint8_t g = generic_vk(vk);
     if (g != vk) {   /* the generic modifier VKs mirror L/R */
         uint8_t l = g == 0x10 ? 0xA0 : g == 0x11 ? 0xA2 : 0xA4;
-        if ((__atomic_load_n(&key_state[l], __ATOMIC_RELAXED) | __atomic_load_n(&key_state[l + 1], __ATOMIC_RELAXED)) & 0x80)
+        if ((__atomic_load_n(&key_state[l], __ATOMIC_RELAXED) | __atomic_load_n(&key_state[l + 1], __ATOMIC_RELAXED)) & 0x80) {
+            if (down) __atomic_store_n(&key_pressed_async[g], 1, __ATOMIC_RELAXED);
             __atomic_or_fetch(&key_state[g], 0x80, __ATOMIC_RELAXED);
+        }
         else
             __atomic_and_fetch(&key_state[g], (uint8_t)~0x80, __ATOMIC_RELAXED);
     }
@@ -1284,7 +1287,7 @@ static void pointer_button(tt_window *w, const mouse_button &b, bool down)
 {
     if (ll_waits(LL_MOUSE) && ll_defer({ [](const ll_event &e) { pointer_button(alive(e.w), { e.a, (uint8_t)e.b, (WORD)e.c, 0 }, e.d); }, w, b.msg, b.vk, b.x, down }, LL_MOUSE)) return;
     if (hooked(WH_MOUSE_LL_) && ll_mouse_eaten(b.msg, cursor_pos_get(), b.x)) return;
-    if (down) __atomic_or_fetch(&key_state[b.vk], 0x80, __ATOMIC_RELAXED);
+    if (down) { __atomic_store_n(&key_pressed_async[b.vk], 1, __ATOMIC_RELAXED); __atomic_or_fetch(&key_state[b.vk], 0x80, __ATOMIC_RELAXED); }
     else __atomic_and_fetch(&key_state[b.vk], (uint8_t)~0x80, __ATOMIC_RELAXED);
     post_mouse(w, b.msg, (WPARAM)b.x << 16);
 }

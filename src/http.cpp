@@ -763,6 +763,8 @@ unsigned ossl_sync_trust()
 
 /* the transfer on its own multi handle, which tt_http_cancel wakes (curl_multi_wakeup). A WebSocket upgrade keeps
  * curl_easy_perform: its connection must outlive the transfer, and a cleaned-up multi handle closes it. */
+/* shortcut: a cancel during a WebSocket upgrade handshake waits for curl_easy_perform's progress poll (up to 1 s);
+ * keep the multi handle alive past the transfer if that delay matters. */
 CURLcode perform(tt_http_req *r, CURL *h)
 {
     CURLM *m = cu.multi_init && !r->websocket ? cu.multi_init() : nullptr;

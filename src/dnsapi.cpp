@@ -781,11 +781,20 @@ static WINAPI BOOL tt_DnsNameCompare_A(const char *a, const char *b)
     if (!a || !b) return !a && !b;
     return name_eq(to16(a, CS_ANSI).c_str(), to16(b, CS_ANSI).c_str());
 }
-/* Titania keeps no resolver cache (every query goes to the host resolver): flushing it always works */
-static WINAPI BOOL tt_DnsFlushResolverCache(void) { return TRUE; }
-static WINAPI BOOL tt_DnsFlushResolverCacheEntry_A(const char *name) { return name != nullptr; }
-static WINAPI BOOL tt_DnsFlushResolverCacheEntry_UTF8(const char *name) { return name != nullptr; }
-static WINAPI BOOL tt_DnsFlushResolverCacheEntry_W(const WCHAR *name) { return name != nullptr; }
+/* the resolver cache is Winsock's getaddrinfo cache (ws2_32_dns.cpp); flushing it always works. DNS names are
+ * ASCII (punycode), so the ANSI, UTF-8 and UTF-16 forms of a cached name are the same bytes */
+static WINAPI BOOL tt_DnsFlushResolverCache(void) { tt_dns_cache_flush(nullptr); return TRUE; }
+static WINAPI BOOL tt_DnsFlushResolverCacheEntry_A(const char *name) { if (name) tt_dns_cache_flush(name); return name != nullptr; }
+static WINAPI BOOL tt_DnsFlushResolverCacheEntry_UTF8(const char *name) { if (name) tt_dns_cache_flush(name); return name != nullptr; }
+static WINAPI BOOL tt_DnsFlushResolverCacheEntry_W(const WCHAR *name)
+{
+    if (!name) return FALSE;
+    char a[256]; size_t n = 0;
+    for (; name[n] && n < sizeof a - 1; n++) a[n] = name[n] < 0x80 ? (char)name[n] : '?';   /* a non-ASCII name is never cached */
+    a[n] = 0;
+    if (!name[n]) tt_dns_cache_flush(a);   /* longer than a DNS name: not cached either */
+    return TRUE;
+}
 /* the cache table: Windows' cache always holds the hosts file's names; here they are all it holds
  * (A/AAAA per name, as /etc/hosts lists them). Freed with DnsFree(..., DnsFreeFlat) or entry by entry. */
 struct DNS_CACHE_ENTRY_ { DNS_CACHE_ENTRY_ *pNext; WCHAR *pszName; WORD wType, wDataLength; ULONG dwFlags; };

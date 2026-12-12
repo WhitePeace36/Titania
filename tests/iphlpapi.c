@@ -1498,10 +1498,80 @@ static void test_iphlpapi_427(void)
 }
 
 
+/* the resolver cache (wave 819): a repeated lookup answers from it with a list of its own (freed independently, in
+ * any order), a flush (all, or one name in any case or with a trailing dot) empties it, and lookups work after */
+static int same_list(const struct addrinfo *a, const struct addrinfo *b)
+{
+    for (; a && b; a = a->ai_next, b = b->ai_next) {
+        if (a == b || a->ai_addr == b->ai_addr || a->ai_family != b->ai_family || a->ai_socktype != b->ai_socktype ||
+            a->ai_protocol != b->ai_protocol || a->ai_addrlen != b->ai_addrlen || memcmp(a->ai_addr, b->ai_addr, a->ai_addrlen))
+            return 0;
+        if (!a->ai_canonname != !b->ai_canonname || (a->ai_canonname && (a->ai_canonname == b->ai_canonname || strcmp(a->ai_canonname, b->ai_canonname))))
+            return 0;
+    }
+    return !a && !b;
+}
+static void test_dns_cache(void)
+{
+    HMODULE d = LoadLibraryA("dnsapi.dll");
+    BOOL (WINAPI *flush)(void) = (void *)GetProcAddress(d, "DnsFlushResolverCache");
+    BOOL (WINAPI *flushA)(PCSTR) = (void *)GetProcAddress(d, "DnsFlushResolverCacheEntry_A");
+    BOOL (WINAPI *flushW)(PCWSTR) = (void *)GetProcAddress(d, "DnsFlushResolverCacheEntry_W");
+    CHECK(flush && flushA && flushW);
+    if (!flush || !flushA || !flushW) return;
+    struct addrinfo hints = { 0 }, *r[4] = { 0 };
+    hints.ai_flags = AI_CANONNAME; hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;
+    CHECK(getaddrinfo("localhost", "80", &hints, &r[0]) == 0 && r[0] && r[0]->ai_canonname);
+    CHECK(getaddrinfo("LOCALHOST", "80", &hints, &r[1]) == 0 && same_list(r[0], r[1]));   /* the cached copy */
+    CHECK(getaddrinfo("localhost", "80", &hints, &r[2]) == 0 && same_list(r[0], r[2]));
+    freeaddrinfo(r[1]);   /* out of order: each list is the caller's own */
+    CHECK(flushA("LocalHost."));
+    CHECK(getaddrinfo("localhost", "80", &hints, &r[3]) == 0 && same_list(r[0], r[3]));
+    freeaddrinfo(r[0]); freeaddrinfo(r[3]);
+    CHECK(flush());
+    CHECK(flushW(L"localhost") && !flushW(NULL) && !flushA(NULL));
+    CHECK(getaddrinfo("localhost", "80", &hints, &r[0]) == 0 && same_list(r[0], r[2]));
+    freeaddrinfo(r[0]); freeaddrinfo(r[2]);
+    /* a name that does not exist fails again from the (short) negative entry with the same error */
+    int e1 = getaddrinfo("tt-w819-no-such-host.invalid", NULL, &hints, &r[0]);
+    int e2 = getaddrinfo("tt-w819-no-such-host.invalid", NULL, &hints, &r[1]);
+    CHECK(e1 != 0 && e2 == e1);
+    CHECK(flush());
+}
+
+/* the process's host tasks (threads), counted from /proc via Z: */
+static int task_count(void)
+{
+    WIN32_FIND_DATAA fd; int n = 0;
+    HANDLE h = FindFirstFileA("Z:\\proc\\self\\task\\*", &fd);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    do if (fd.cFileName[0] >= '0' && fd.cFileName[0] <= '9') n++; while (FindNextFileA(h, &fd));
+    FindClose(h);
+    return n;
+}
+
+/* the adapter queries watch for changes without a thread of their own (rev-818: a netlink socket polled by the caller) */
+static void test_queries_spawn_no_threads(void)
+{
+    int before = task_count();
+    for (int i = 0; i < 3; i++) {
+        ULONG sz = 0;
+        GetAdaptersAddresses(AF_UNSPEC, 0, NULL, NULL, &sz);
+        sz = 0; GetAdaptersInfo(NULL, &sz);
+        MIB_IF_TABLE2 *t = NULL;
+        if (GetIfTable2(&t) == NO_ERROR) FreeMibTable(t);
+    }
+    int after = task_count();
+    CHECK(before > 0 && after == before);
+    if (after != before) printf("tasks %d -> %d\n", before, after);
+}
+
 int main(int argc, char **argv)
 {
     WSADATA d; WSAStartup(MAKEWORD(2, 2), &d);
     if (argc > 1 && !strcmp(argv[1], "listen")) return listen_child();
+    test_queries_spawn_no_threads();
+    test_dns_cache();
     ULONG size = 0;
     CHECK(GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_PREFIX | GAA_FLAG_INCLUDE_GATEWAYS, NULL, NULL, &size) == ERROR_BUFFER_OVERFLOW && size > sizeof(IP_ADAPTER_ADDRESSES));
     IP_ADAPTER_ADDRESSES *aa = (IP_ADAPTER_ADDRESSES *)malloc(size);

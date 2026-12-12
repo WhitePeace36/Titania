@@ -169,7 +169,7 @@ static WINAPI HMODULE u8_LoadLibraryEx(LPCSTR name, HANDLE f, DWORD flags) {
      * LOAD_LIBRARY_SEARCH_* and a full path loads (Windows 26100 oracle p10.ldr.loadex.path.0x108). */
     bool qualified = ((isalpha((unsigned char)name[0]) && name[1] == ':' && (name[2] == '\\' || name[2] == '/')) ||
                               name[0] == '\\' || name[0] == '/');
-    auto is_loaded = [&] { tt::ScopedLock l(tt_loader_lock); return tt::find_module_by_name_locked(name) != nullptr; };
+    auto is_loaded = [&] { return tt::with_module_by_name(name, [](tt_module *m) { return m != nullptr; }); };
     if (((flags & 8) && (flags & 0x1f00) && !qualified) ||
         ((flags & 0x100) && !qualified && !(!strpbrk(name, "\\/:") && is_loaded()) /* (Windows looks at the loaded modules first) */)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     char *dir = nullptr;
@@ -521,9 +521,10 @@ static WINAPI HMODULE tt_GetModuleHandleW(LPCWSTR name)
             trace_gmh("GetModuleHandleW", NULL, h, __builtin_return_address(0));
         return h;
     }
-    char *s = tt_w2u(name, -1);
+    char buf[520], *s = buf;   /* no heap allocation for a name or a MAX_PATH path (programs call this per frame) */
+    if (tt_utf16_to_utf8(name, -1, buf, sizeof buf) < 0) s = tt_w2u(name, -1);
     HMODULE h = u8_GetModuleHandle(s, __builtin_return_address(0), "GetModuleHandleW");
-    free(s);
+    if (s != buf) free(s);
     return h;
 }
 void tt_trace_builtin_probe(const char *api, const void *addr, const void *caller);   /* loader.cpp (TITANIA_DEBUG=1) */
@@ -551,19 +552,26 @@ static BOOL module_handle_ex(DWORD flags, const void *name, bool wide, HMODULE *
         u8 = wide ? tt_w2u((const WCHAR *)name, (int)slen) : tt_a2u((const char *)name, (int)slen, tt_acp);
         if (!u8) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     }
-    /* Lookup and pin/refcount atomically under tt_loader_lock so concurrent FreeLibrary cannot unload m in between. */
-    pthread_mutex_lock(&tt_loader_lock);
     HMODULE h = (flags & 4 /* FROM_ADDRESS */) ? (HMODULE)module_base_by_addr(name)
                                                : u8_GetModuleHandle(u8);
-    tt_module *m = h ? tt::find_module_by_addr_locked(h) : NULL;
-    if (m && m->base == (uint8_t *)h) {
-        if (flags & 1 /* PIN */) m->pinned = true;
-        else if (!(flags & 2 /* UNCHANGED_REFCOUNT */)) m->refcount++;
-        tt_module_sync_loadcount(m);
-    } else {
-        h = NULL;
+    /* checked again where FreeLibrary cannot unload it in between: a plain lookup (UNCHANGED_REFCOUNT) in a module
+     * list read section, so it never waits for a DllMain running on another thread; a pin or reference under the
+     * loader lock, which orders reference counts with FreeLibrary */
+    if (h && (flags & 3) == 2 /* UNCHANGED_REFCOUNT */) {
+        tt::ModListRead rd;
+        tt_module *m = tt::find_module_by_addr_locked(h);
+        if (!m || m->base != (uint8_t *)h) h = NULL;
+    } else if (h) {
+        tt::ScopedLock l(tt_loader_lock);
+        tt_module *m = tt::find_module_by_addr_locked(h);
+        if (m && m->base == (uint8_t *)h) {
+            if (flags & 1 /* PIN */) m->pinned = true;
+            else m->refcount++;
+            tt_module_sync_loadcount(m);
+        } else {
+            h = NULL;
+        }
     }
-    pthread_mutex_unlock(&tt_loader_lock);
     if (!(flags & 4) && __builtin_expect(tt_trace_syscalls || (!h && tt_debug >= 2), 0))
         trace_gmh(wide ? "GetModuleHandleExW" : "GetModuleHandleExA", u8, h, caller);
     free(u8);

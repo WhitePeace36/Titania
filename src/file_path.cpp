@@ -1160,22 +1160,34 @@ static bool find_match_dos(const char *mask, const char *name)
     char sh[16];
     return make_dos_short(name, sh) && fsrtl_match_u8(mask, sh);
 }
+/* an entry found: its name, stat and the find_* details fill_find_meta reads */
+static void find_entry(tt_object *o, const char *d_name, unsigned char d_type, char *name, size_t n, struct stat *st)
+{
+    snprintf(name, n, "%s", d_name);
+    char full[PATH_MAX]; snprintf(full, sizeof full, "%s/%s", o->u.find.dirpath, d_name);
+    find_reparse = 0;
+    if (d_type == DT_LNK || d_type == DT_UNKNOWN) {
+        if (tt_stat_birth(AT_FDCWD, full, AT_SYMLINK_NOFOLLOW, st, &find_birth)) { memset(st, 0, sizeof *st); find_birth = st->st_ctim; }
+        else if (S_ISLNK(st->st_mode)) find_reparse = link_reparse(tt_link_kind(full, st, &find_birth));   /* a dangling one: the link */
+    } else if (tt_stat_birth(AT_FDCWD, full, 0, st, &find_birth) != 0) { memset(st, 0, sizeof *st); find_birth = st->st_ctim; }
+    snprintf(find_full_path, sizeof find_full_path, "%s", full);
+}
 static bool find_next(tt_object *o, char *name, size_t n, struct stat *st)
 {
     struct dirent *de;
-    if (!o->u.find.dir) return false;   /* a FindFirstStreamW handle */
+    if (!o->u.find.dir) {   /* a literal name (find_open), or a FindFirstStreamW handle */
+        char *one = (char *)o->u.find.first;
+        if (!one) return false;
+        o->u.find.first = nullptr;
+        find_entry(o, one, DT_UNKNOWN, name, n, st);
+        free(one);
+        return true;
+    }
     while ((de = readdir(((DIR*)o->u.find.dir)))) {
         if (!find_match_dos(o->u.find.pattern, de->d_name)) continue;
         if (tt_dir_case_alias(o->u.find.dirpath, de)) continue;
         if (strchr(de->d_name, '\\')) continue;   /* no Windows path names it: "..\\.." would lead a program's delete elsewhere */
-        snprintf(name, n, "%s", de->d_name);
-        char full[PATH_MAX]; snprintf(full, sizeof full, "%s/%s", o->u.find.dirpath, de->d_name);
-        find_reparse = 0;
-        if (de->d_type == DT_LNK || de->d_type == DT_UNKNOWN) {
-            if (tt_stat_birth(AT_FDCWD, full, AT_SYMLINK_NOFOLLOW, st, &find_birth)) { memset(st, 0, sizeof *st); find_birth = st->st_ctim; }
-            else if (S_ISLNK(st->st_mode)) find_reparse = link_reparse(tt_link_kind(full, st, &find_birth));   /* a dangling one: the link */
-        } else if (tt_stat_birth(AT_FDCWD, full, 0, st, &find_birth) != 0) { memset(st, 0, sizeof *st); find_birth = st->st_ctim; }
-        snprintf(find_full_path, sizeof find_full_path, "%s", full);
+        find_entry(o, de->d_name, de->d_type, name, n, st);
         return true;
     }
     return false;
@@ -1233,6 +1245,25 @@ static tt_object *find_open(const char *wpat)
     o->u.find.dir = d; o->u.find.dirpath = ud;
     std::string q = win32_find_mask(pat);
     o->u.find.pattern = strdup(q.c_str());
+    /* A literal name (no wildcard, no '~' a short name could match): the entry itself by its case-insensitively
+     * resolved path, one stat instead of reading the whole directory (a game probing files in a folder of
+     * thousands). Not for links (a case alias is left out of listings), a redirected path, or a name whose case
+     * differs beyond ASCII: those take the scan. */
+    if (q == pat && *pat && strcmp(pat, ".") && strcmp(pat, "..") && !strpbrk(pat, "*?<>\"~")) {
+        char *full = tt_win_to_unix(wpat);
+        const char *base = full ? strrchr(full, '/') : nullptr;
+        size_t dl = strlen(ud);
+        while (dl > 1 && ud[dl - 1] == '/') dl--;
+        struct stat st;
+        if (base && (size_t)(base - full) == dl && !strncmp(full, ud, dl) && !strcasecmp(base + 1, pat)) {
+            int r = lstat(full, &st);
+            if (r ? errno == ENOENT || errno == ENOTDIR : !S_ISLNK(st.st_mode)) {
+                closedir(d); o->u.find.dir = nullptr;
+                o->u.find.first = r ? nullptr : strdup(base + 1);   /* none: ERROR_FILE_NOT_FOUND */
+            }
+        }
+        free(full);
+    }
     return o;
 }
 static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)

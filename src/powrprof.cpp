@@ -332,10 +332,15 @@ bool on_battery_machine()
     if (!d) return false;
     bool bat = false;
     while (dirent *e = readdir(d)) {
-        std::string t = std::string("/sys/class/power_supply/") + e->d_name + "/type";
-        FILE *f = fopen(t.c_str(), "r");
-        if (!f) continue;
+        std::string base = std::string("/sys/class/power_supply/") + e->d_name;
         char b[32] = "";
+        if (FILE *f = fopen((base + "/scope").c_str(), "r")) {      /* "Device": a peripheral's battery, not the machine's */
+            bool dev = fgets(b, sizeof b, f) && !strncmp(b, "Device", 6);
+            fclose(f);
+            if (dev) continue;
+        }
+        FILE *f = fopen((base + "/type").c_str(), "r");
+        if (!f) continue;
         if (fgets(b, sizeof b, f) && !strncmp(b, "Battery", 7)) bat = true;
         fclose(f);
     }

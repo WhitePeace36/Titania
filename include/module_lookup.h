@@ -41,6 +41,21 @@ static inline void module_lname_normalize(const char *in, char *out, size_t outs
 static inline tt_module *find_module_by_addr_locked(const void *addr)
 {
     uintptr_t a = (uintptr_t)addr;
+    for (int tries = 0; tries < 4; tries++) {   /* (bounded: a signal handler on a thread that is changing it) */
+        unsigned s = __atomic_load_n(&tt_modtab_seq, __ATOMIC_ACQUIRE);
+        const tt_modtab *t = __atomic_load_n(&tt_modtab_cur, __ATOMIC_ACQUIRE);
+        if (!t) break;
+        if (s & 1) { __builtin_ia32_pause(); continue; }
+        unsigned lo = 0, hi = __atomic_load_n(&t->n, __ATOMIC_RELAXED);
+        if (hi > t->cap) hi = t->cap;
+        while (lo < hi) {   /* the first range whose base is above a */
+            unsigned mid = lo + (hi - lo) / 2;
+            if (__atomic_load_n(&t->r[mid].base, __ATOMIC_RELAXED) <= a) lo = mid + 1; else hi = mid;
+        }
+        tt_module *m = lo && a < __atomic_load_n(&t->r[lo - 1].end, __ATOMIC_RELAXED) ? __atomic_load_n(&t->r[lo - 1].mod, __ATOMIC_RELAXED) : NULL;
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&tt_modtab_seq, __ATOMIC_RELAXED) == s) return m;
+    }
     TT_FOR_EACH_MODULE(m) {
         uintptr_t lo = (uintptr_t)m->base;
         if (a >= lo && a - lo < m->size) return m;
@@ -50,10 +65,10 @@ static inline tt_module *find_module_by_addr_locked(const void *addr)
 
 static inline tt_module *find_module_by_lname_locked(const char *want)
 {
-    char have[64];
-    TT_FOR_EACH_MODULE(m) {
-        module_lname_normalize(m->name, have, sizeof have);
-        if (!strcmp(want, have)) return m;
+    size_t wl = strlen(want);
+    TT_FOR_EACH_MODULE(m) {   /* m->name is the lower-case base name already: normalized, it only loses ".dll" */
+        if (strncmp(m->name, want, wl)) continue;
+        if (!m->name[wl] || (wl && !strcmp(m->name + wl, ".dll"))) return m;
     }
     return NULL;
 }

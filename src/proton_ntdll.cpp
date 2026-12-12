@@ -158,6 +158,21 @@ static WINAPI NTSTATUS tt___wine_get_unix_env(const char *name, char *val, unsig
     memcpy(val, s, n);
     return ST_SUCCESS;
 }
+/* A new name, without setenv: adding one reallocates environ, and glibc before 2.40 frees the old array while other
+ * threads (Mesa, DXVK, libc) may be in getenv on it. The new array replaces it and the old one stays allocated, as
+ * glibc 2.40 does. Replacing a value (setenv) and unsetenv change the array in place. */
+static bool env_add(const char *name, const char *val)
+{
+    size_t n = 0, nl = strlen(name), vl = strlen(val);
+    while (environ && environ[n]) n++;
+    char **nv = (char **)malloc((n + 2) * sizeof *nv), *kv = (char *)malloc(nl + vl + 2);
+    if (!nv || !kv) { free(nv); free(kv); return false; }
+    memcpy(kv, name, nl); kv[nl] = '='; memcpy(kv + nl + 1, val, vl + 1);
+    if (n) memcpy(nv, environ, n * sizeof *nv);
+    nv[n] = kv; nv[n + 1] = nullptr;
+    __atomic_store_n(&environ, nv, __ATOMIC_RELEASE);
+    return true;
+}
 static WINAPI NTSTATUS tt___wine_set_unix_env(const char *name, const char *val)
 {
     if (!name || !*name || strchr(name, '=')) return ST_INVALID_PARAMETER;
@@ -166,7 +181,8 @@ static WINAPI NTSTATUS tt___wine_set_unix_env(const char *name, const char *val)
      * Proton's components only set their own variables (DXVK_*, VKD3D_*, ...). */
     if (!strncasecmp(name, "TITANIA_", 8)) return ST_ACCESS_DENIED;
     tt::ScopedLock l(tt_unix_env_lock);
-    if (!val) unsetenv(name); else if (setenv(name, val, 1)) return ST_NO_MEMORY;
+    if (!val) unsetenv(name);
+    else if (getenv(name) ? setenv(name, val, 1) : !env_add(name, val)) return ST_NO_MEMORY;
     return ST_SUCCESS;
 }
 static WINAPI NTSTATUS tt_wine_nt_to_unix_file_name(const OBJECT_ATTRIBUTES_ *attr, char *name, ULONG *size, UINT disposition)

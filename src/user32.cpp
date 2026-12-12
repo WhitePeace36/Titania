@@ -252,6 +252,7 @@ int tt_user32::show_cursor_count = 0;
 HCURSOR tt_user32::current_cursor = (HCURSOR)(uintptr_t)32512;
 RECT tt_user32::clip_rect; bool tt_user32::clip_active;
 uint8_t tt_user32::key_state[256];             /* bit 7 = down, bit 0 = toggled */
+uint8_t tt_user32::key_pressed_async[256];
 __thread int tt_user32::thread_dpi_hosting;
 
 /* This process's live windows, in creation order: every walk over "all windows" (children, siblings,
@@ -740,7 +741,9 @@ RECT tt_user32::monitor_rect(int i)
 }
 /* src/amd_gpu.cpp: a monitor's desktop rectangle as GetMonitorInfo reports it to this process */
 RECT tt_user_monitor_rect(int i) { return monitor_rect(i); }
-int tt_user32::monitor_index(HMONITOR h) { uintptr_t v = (uintptr_t)h; return (v >= 0x6D000 && v < 0x6D000 + 16) ? (int)(v - 0x6D000) : -1; }
+/* an HMONITOR is its monitor's stable id (tt_monitor.id): a handle a program kept (DXGI outputs) still names the same
+ * monitor after another one was unplugged or became primary, and a removed monitor's handle stays invalid */
+int tt_user32::monitor_index(HMONITOR h) { uintptr_t v = (uintptr_t)h; return (v >= 0x6D000 && v < 0x6D000 + 0x1000) ? tt_wl_monitor_by_id((uint32_t)(v - 0x6D000)) : -1; }
 
 /* the monitor with the largest part of r, else (on_screen: false) the nearest one. An empty rectangle counts as the
  * point at its left top corner, as on Windows */

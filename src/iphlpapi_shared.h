@@ -113,3 +113,5 @@ DWORD nsi_request_change(uint32_t mod_tag, uint32_t table, void *ovr, HANDLE *ha
 DWORD nsi_cancel_change(void *ovr);
 
 } // namespace tt_net
+
+void tt_dns_cache_flush(const char *host);   /* ws2_32_dns.cpp: drop cached getaddrinfo results for host (nullptr: all) */

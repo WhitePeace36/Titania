@@ -1014,6 +1014,7 @@ typedef LONG (WINAPI *veh_fn)(EXCEPTION_POINTERS *);
 typedef struct veh { veh_fn fn; uint64_t id; struct veh *next; } veh;
 static veh *veh_list, *vch_list;
 static uint64_t veh_next_id;
+static unsigned veh_gen;   /* bumped (veh_lock) by every add and remove: call_veh's snapshot is current while it stays */
 static pthread_mutex_t veh_lock = PTHREAD_MUTEX_INITIALIZER;
 static veh_fn top_filter;
 
@@ -1024,6 +1025,7 @@ static void *add_veh(veh **list, ULONG first, veh_fn fn)
     v->fn = fn;
     pthread_mutex_lock(&veh_lock);
     v->id = ++veh_next_id;
+    __atomic_store_n(&veh_gen, veh_gen + 1, __ATOMIC_RELEASE);
     if (first || !*list) { v->next = *list; __atomic_store_n(list, v, __ATOMIC_RELEASE); }
     else { veh *p = *list; while (p->next) p = p->next; p->next = v; }
     pthread_mutex_unlock(&veh_lock);
@@ -1035,6 +1037,7 @@ static ULONG remove_veh(veh **list, void *h)
     pthread_mutex_lock(&veh_lock);
     for (veh **pp = list; *pp; pp = &(*pp)->next) if (*pp == h) {
         veh *next = (*pp)->next;
+        __atomic_store_n(&veh_gen, veh_gen + 1, __ATOMIC_RELEASE);
         if (pp == list) __atomic_store_n(list, next, __ATOMIC_RELEASE);
         else *pp = next;
         pthread_mutex_unlock(&veh_lock);
@@ -1196,40 +1199,41 @@ static WINAPI LONG tt_UnhandledExceptionFilter(EXCEPTION_POINTERS *ep)
     return 1 /* EXCEPTION_EXECUTE_HANDLER */;
 }
 
+/* One snapshot of the handlers (functions and ids) under the lock, then the calls without it. A handler removed
+ * meanwhile is not called: while veh_gen is unchanged the snapshot is the list, else the id is looked up again
+ * (was: a lookup under the lock for every handler, O(n^2)) */
 static LONG call_veh(veh **list, EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
     if (!__atomic_load_n(list, __ATOMIC_ACQUIRE)) return 0;
-    uint64_t stack_ids[64];
-    uint64_t *ids = stack_ids;
+    struct entry { veh_fn fn; uint64_t id; };
+    entry stack_snap[32];   /* no heap allocation unless more handlers than this */
+    entry *snap = stack_snap;
     size_t n = 0;
-    veh_fn first_fn = NULL;
     pthread_mutex_lock(&veh_lock);
     for (veh *v = *list; v; v = v->next) n++;
     if (!n) { pthread_mutex_unlock(&veh_lock); return 0; }
-    if (n > 64) {
-        ids = (uint64_t *)malloc(n * sizeof(uint64_t));
-        if (!ids) { ids = stack_ids; n = 64; }
+    if (n > 32) {
+        snap = (entry *)malloc(n * sizeof(entry));
+        if (!snap) { snap = stack_snap; n = 32; }
     }
     size_t k = 0;
-    for (veh *v = *list; v && k < n; v = v->next, k++) {
-        ids[k] = v->id;
-        if (k == 0) first_fn = v->fn;
-    }
+    for (veh *v = *list; v && k < n; v = v->next, k++) snap[k] = { v->fn, v->id };
+    unsigned gen = veh_gen;
     pthread_mutex_unlock(&veh_lock);
     EXCEPTION_POINTERS ep = { rec, ctx };
-    for (size_t i = 0; i < k; i++) {
-        veh_fn fn = first_fn;
-        if (i > 0) {
+    LONG r = 0;
+    for (size_t i = 0; i < k && !r; i++) {
+        veh_fn fn = snap[i].fn;
+        if (i > 0 && __atomic_load_n(&veh_gen, __ATOMIC_ACQUIRE) != gen) {   /* added or removed by a handler (or thread) */
             fn = NULL;
             pthread_mutex_lock(&veh_lock);
-            for (veh *v = *list; v; v = v->next) if (v->id == ids[i]) { fn = v->fn; break; }
+            for (veh *v = *list; v; v = v->next) if (v->id == snap[i].id) { fn = v->fn; break; }
             pthread_mutex_unlock(&veh_lock);
         }
-        if (!fn) continue;
-        if (fn(&ep) == -1) { if (ids != stack_ids) free(ids); return -1; }
+        if (fn && fn(&ep) == -1) r = -1;
     }
-    if (ids != stack_ids) free(ids);
-    return 0;
+    if (snap != stack_snap) free(snap);
+    return r;
 }
 
 /* ------------------------------------------------------------------ phase 1 */
@@ -2247,7 +2251,7 @@ static size_t crash_append_hex2(char *buf, size_t cap, size_t pos, uint8_t v)
 }
 static void crash_write_line(int fd, const char *text, size_t n, bool dup_stderr = false)
 {
-    char out[640];
+    char out[1152];   /* (a stack dump line: up to 1024) */
     size_t p = tt_log_stamp(out);
     p = crash_append_str(out, sizeof out, p, "[titania:");
     p = crash_append_dec(out, sizeof out, p, (int64_t)syscall(SYS_gettid));
@@ -2804,7 +2808,33 @@ void tt_fault_exec(void *ucv)
 #define SIG_STACKDUMP (SIGRTMIN + 6)
 /* a thread interrupted in Titania's own code: walk host frames with their DWARF CFI up to the
  * first PE frame and recover the registers the PE unwinder needs there */
-struct host_walk { CONTEXT *ctx; char *line; int *len; int cap; DWORD64 prev_cfa; bool found; int frames; };
+struct host_walk { CONTEXT *ctx; char *line; int *len; int cap; DWORD64 prev_cfa; bool found; int frames; bool signal_safe; };
+#ifdef DLFO_STRUCT_HAS_EH_DBASE
+extern "C" int _dl_find_object(void *pc, struct dl_find_object *result) __attribute__((weak));   /* glibc 2.35+ */
+#endif
+/* " <object:+offset>" for a host frame without dladdr (which takes the loader lock; an interrupted thread may hold
+ * it): _dl_find_object where glibc has it, else the address. Async-signal-safe. */
+static void host_frame_safe(DWORD64 ip, char *line, int *len, int cap)
+{
+    size_t p = (size_t)*len;
+#ifdef DLFO_STRUCT_HAS_EH_DBASE
+    struct dl_find_object fo;
+    if (_dl_find_object && !_dl_find_object((void *)ip, &fo) && fo.dlfo_link_map && fo.dlfo_link_map->l_name) {
+        const char *n = fo.dlfo_link_map->l_name, *fn = strrchr(n, '/');
+        p = crash_append_str(line, (size_t)cap, p, " <");
+        p = crash_append_str(line, (size_t)cap, p, *n ? (fn ? fn + 1 : n) : "titania");
+        p = crash_append_str(line, (size_t)cap, p, ":0x");
+        p = crash_append_hex(line, (size_t)cap, p, ip - (DWORD64)(uintptr_t)fo.dlfo_map_start);
+        p = crash_append_str(line, (size_t)cap, p, ">");
+        *len = (int)p;
+        return;
+    }
+#endif
+    p = crash_append_str(line, (size_t)cap, p, " <0x");
+    p = crash_append_hex(line, (size_t)cap, p, ip);
+    p = crash_append_str(line, (size_t)cap, p, ">");
+    *len = (int)p;
+}
 static _Unwind_Reason_Code host_frame(struct _Unwind_Context *uc, void *arg)
 {
     host_walk *w = (host_walk *)arg;
@@ -2820,7 +2850,9 @@ static _Unwind_Reason_Code host_frame(struct _Unwind_Context *uc, void *arg)
         w->found = true;
         return _URC_END_OF_STACK;
     }
-    {
+    if (w->signal_safe) {
+        if (*w->len < w->cap - 80) host_frame_safe(ip, w->line, w->len, w->cap);
+    } else {
         Dl_info di;
         if (*w->len < w->cap - 80 && dladdr((void *)ip, &di) && di.dli_fname) {
             const char *fn = strrchr(di.dli_fname, 0x2f);
@@ -2838,10 +2870,15 @@ static void pe_frames(CONTEXT ctx, char *line, int *len, int cap)
 {
     for (int depth = 0; depth < 24 && *len < cap - 64; depth++) {
         tt::module_loc loc = tt::locate_module_by_addr_signal((void *)ctx.Rip);
-        int r;
-        if (loc.found) r = snprintf(line + *len, (size_t)(cap - *len), " %s+%#llx", loc.name, (unsigned long long)(ctx.Rip - (DWORD64)loc.base));
-        else r = snprintf(line + *len, (size_t)(cap - *len), " %#llx", (unsigned long long)ctx.Rip);
-        if (r > 0) *len += r < cap - *len ? r : cap - *len - 1;
+        size_t p = (size_t)*len;   /* (no snprintf: also called from the SIG_STACKDUMP handler) */
+        if (loc.found) {
+            p = crash_append_str(line, (size_t)cap, crash_append_str(line, (size_t)cap, p, " "), loc.name);
+            p = crash_append_hex(line, (size_t)cap, crash_append_str(line, (size_t)cap, p, "+0x"), ctx.Rip - (DWORD64)loc.base);
+        } else {
+            p = crash_append_hex(line, (size_t)cap, crash_append_str(line, (size_t)cap, p, " 0x"), ctx.Rip);
+        }
+        line[p] = 0;
+        *len = (int)p;
         DWORD64 base; bool known;
         lookup_entry(ctx.Rip, &base, &known, false);
         if (!known) break;
@@ -2858,18 +2895,22 @@ static void stackdump_handler(int sig, siginfo_t *si, void *ucv)
     unsigned long gs = 0;
     syscall(SYS_arch_prctl, ARCH_GET_GS, &gs);
     if (!gs) return;
+    /* async-signal-safe: the thread may be stopped anywhere (in malloc, in the dynamic loader): no snprintf, tt_log
+     * or dladdr, the line goes out with write */
     CONTEXT ctx; ucontext_to_context((ucontext_t *)ucv, &ctx);
-    char line[1024]; int len = snprintf(line, sizeof line, "thread %d:", (int)syscall(SYS_gettid));
+    char line[1024];
+    int len = (int)crash_append_str(line, sizeof line, 0, "stack:");
     DWORD64 base0; bool known0;
     lookup_entry(ctx.Rip, &base0, &known0, false);
     if (!known0) {
-        len += snprintf(line + len, sizeof line - len, " (in titania %#llx)", (unsigned long long)ctx.Rip);
-        host_walk w = { &ctx, line, &len, (int)sizeof line, 0, false, 0 };
+        len = (int)crash_append_hex(line, sizeof line, crash_append_str(line, sizeof line, (size_t)len, " (in titania 0x"), ctx.Rip);
+        len = (int)crash_append_str(line, sizeof line, (size_t)len, ")");
+        host_walk w = { &ctx, line, &len, (int)sizeof line, 0, false, 0, true };
         _Unwind_Backtrace(host_frame, &w);
-        if (!w.found) { tt_log("%s\n", line); return; }
+        if (!w.found) { crash_write_line(tt_process::tt_log_fd_cached(), line, (size_t)len); return; }
     }
     pe_frames(ctx, line, &len, (int)sizeof line);
-    tt_log("%s\n", line);
+    crash_write_line(tt_process::tt_log_fd_cached(), line, (size_t)len);
 }
 static volatile sig_atomic_t fatal_crash_sig;
 static int crash_phase2_busy;

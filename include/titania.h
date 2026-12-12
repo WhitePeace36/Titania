@@ -1087,6 +1087,15 @@ static inline void tt_modlist_read_end(unsigned e) { __atomic_fetch_sub(&tt_modl
 static inline tt_module *tt_modlist_first(void) { return __atomic_load_n(&tt_modules, __ATOMIC_ACQUIRE); }
 static inline tt_module *tt_modlist_next(const tt_module *m) { return __atomic_load_n(&m->next, __ATOMIC_ACQUIRE); }
 #define TT_FOR_EACH_MODULE(m) for (tt_module *m = tt_modlist_first(); m; m = tt_modlist_next(m))
+/* The linked modules' ranges sorted by base, for address lookups in a read section (tt::find_module_by_addr_locked:
+ * a binary search instead of a walk over hundreds of modules on every unwind). Changed in place with the list under
+ * tt_loader_lock inside a sequence count (odd while it changes); a reader retries or walks the list. A full table
+ * is replaced by one twice its size; the old one stays allocated (a reader may still be in it). NULL: not built
+ * (out of memory), walk the list. */
+struct tt_modrange { uintptr_t base, end; tt_module *mod; };
+struct tt_modtab { unsigned cap, n; tt_modrange r[]; };
+extern tt_modtab *tt_modtab_cur;
+extern unsigned tt_modtab_seq;
 #ifdef __cplusplus
 /* (a no-suspend region: FreeLibrary waits for the readers, and a reader stopped for good held it up for good) */
 namespace tt { struct ModListRead { unsigned e; ModListRead() : e((tt_nosuspend_enter(), tt_modlist_read_begin())) {} ~ModListRead() { tt_modlist_read_end(e); tt_nosuspend_leave(); }
@@ -1362,7 +1371,7 @@ void tt_event_set(tt_object *o);              /* SetEvent: any thread, local or 
 void tt_event_reset(tt_object *o);            /* ResetEvent: any thread */
 bool tt_event_op_prev(tt_object *o, int op);  /* NtSet/Reset/PulseEvent (op 0/1/2): the state before */
 extern uint32_t tt_steam_overlay_gen;         /* odd while __wine_steamclient_GameOverlayActivated is signaled, +1 per open/close (sync.cpp) */
-void tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg);   /* native threads too */
+bool tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg);   /* native threads too; false: out of memory */
 void tt_alert_thread(tt_thread *t);                                             /* NtAlertResumeThread: user-mode alert */
 void tt_run_apcs(void);                                                         /* drain calling thread's queued user APCs without touching user_alerted */
 /* No-suspend regions. SuspendThread (and TerminateThread, which stops its target first) does not stop a
@@ -2020,7 +2029,8 @@ void tt_wnf_foreground(bool set);   /* a window of ours became the foreground on
 enum { TT_MS_WINDOW, TT_MS_FRAME_GDI, TT_MS_FRAME_GL, TT_MS_FRAME_REMOTE, TT_MS_FRAME_REMOTE_SYNC, TT_MS_COUNT };
 void tt_milestone(int kind, const char *what);
 #define TT_TRACE(...) do { if (tt_debug) tt_log(__VA_ARGS__); } while (0)
-#define TT_FIXME(...) do { static int once_; if (!once_++) tt_log("fixme: " __VA_ARGS__); } while (0)
+/* once per site; a plain load first, so a FIXME hit every frame on many threads writes nothing (was once_++ per call) */
+#define TT_FIXME(...) do { static int once_; if (!__atomic_load_n(&once_, __ATOMIC_RELAXED) && !__atomic_exchange_n(&once_, 1, __ATOMIC_RELAXED)) tt_log("fixme: " __VA_ARGS__); } while (0)
 /* CLOCK_MONOTONIC in 100 ns: stops while the host is suspended. The clock of relative waits and of the unbiased
  * interrupt time; also what the compositor (wp_presentation), the Vulkan drivers and the vblank grid count in. */
 uint64_t tt_monotonic_100ns(void);

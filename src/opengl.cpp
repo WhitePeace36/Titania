@@ -191,9 +191,7 @@ static void *wrap_gl_win32_get(const char *name, void *p)
 
 static void gl_init()
 {
-    /* Windows drivers accept "#extension" after code in a shader (Unigine Heaven/Valley rely on it);
-     * Mesa rejects it unless this driconf option is on. The user's environment wins. */
-    setenv("allow_glsl_extension_directive_midshader", "true", 0);
+    /* (Mesa's allow_glsl_extension_directive_midshader: set by main() before any thread, process.cpp) */
     void *egl = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!egl) { TT_FIXME("OpenGL: libEGL.so.1 not found (%s)\n", dlerror()); return; }
 #define X(n) h_##n = (decltype(h_##n))dlsym(egl, #n);

@@ -171,11 +171,14 @@ void tt_user_dinput_exclusive_mouse(bool on)
     update_pointer_mode();
 }
 
-/* a virtual key outside 0..255: 0 with ERROR_INVALID_PARAMETER (Windows) */
+/* a virtual key outside 0..255: 0 with ERROR_INVALID_PARAMETER (Windows). Bit 0: pressed since the last call, taken
+ * with one exchange, so a tap between two polls (a load hitch) is still seen; read first, a key not pressed costs no
+ * write */
 static WINAPI SHORT tt_GetAsyncKeyState(int vk)
 {
     if ((unsigned)vk >= 256) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    return (__atomic_load_n(&key_state[vk], __ATOMIC_RELAXED) & 0x80) ? (SHORT)0x8000 : 0;
+    SHORT tap = __atomic_load_n(&key_pressed_async[vk], __ATOMIC_RELAXED) && __atomic_exchange_n(&key_pressed_async[vk], 0, __ATOMIC_RELAXED);
+    return (SHORT)(((__atomic_load_n(&key_state[vk], __ATOMIC_RELAXED) & 0x80) ? 0x8000 : 0) | tap);
 }
 static WINAPI SHORT tt_GetKeyState(int vk) { if ((unsigned)vk >= 256) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; } uint8_t v = __atomic_load_n(&key_state[vk], __ATOMIC_RELAXED); return (SHORT)(((v & 0x80) ? 0xFF80 : 0) | (v & 1)); }
 static WINAPI BOOL tt_GetKeyboardState(BYTE *s) { if (!s) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } for (int i = 0; i < 256; i++) s[i] = __atomic_load_n(&key_state[i], __ATOMIC_RELAXED); return TRUE; }

@@ -286,7 +286,13 @@ static bool has_battery(void)
     bool r = false;
     if (DIR *d = opendir("/sys/class/power_supply")) {
         while (dirent *e = readdir(d)) {
-            char p[300]; snprintf(p, sizeof p, "/sys/class/power_supply/%s/type", e->d_name);
+            char p[300]; snprintf(p, sizeof p, "/sys/class/power_supply/%s/scope", e->d_name);
+            if (FILE *f = fopen(p, "r")) {                          /* "Device": a peripheral's battery, not the machine's */
+                char t[32] = ""; bool dev = fgets(t, sizeof t, f) && !strncmp(t, "Device", 6);
+                fclose(f);
+                if (dev) continue;
+            }
+            snprintf(p, sizeof p, "/sys/class/power_supply/%s/type", e->d_name);
             if (FILE *f = fopen(p, "r")) {
                 char t[32] = ""; if (fgets(t, sizeof t, f) && !strncmp(t, "Battery", 7)) r = true;
                 fclose(f);

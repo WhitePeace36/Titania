@@ -268,6 +268,18 @@ static void test_minidump(void)
     SetLastError(0xdeadbeef);
     CHECK(!MiniDumpWriteDump(proc, GetCurrentProcessId(), INVALID_HANDLE_VALUE, MiniDumpNormal, NULL, NULL, NULL) && GetLastError() == HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE));
     CHECK(!MiniDumpWriteDump(proc, GetCurrentProcessId() + 4, f, MiniDumpNormal, NULL, NULL, NULL));
+    {   /* a failed write is an HRESULT like the other failures: a read-only handle gives 0x80070005 */
+        char ro[MAX_PATH]; GetTempPathA(sizeof ro, ro); strcat(ro, "titania-test-ro.dmp");
+        HANDLE w = CreateFileA(ro, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        CloseHandle(w);
+        HANDLE r = CreateFileA(ro, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(r != INVALID_HANDLE_VALUE);
+        SetLastError(0xdeadbeef);
+        CHECK(!MiniDumpWriteDump(proc, GetCurrentProcessId(), r, MiniDumpNormal, NULL, NULL, NULL) &&
+              GetLastError() == 0x80070005 /* HRESULT_FROM_WIN32(ERROR_ACCESS_DENIED) */);
+        CloseHandle(r);
+        DeleteFileA(ro);
+    }
     DWORD sz = GetFileSize(f, NULL);
     HANDLE map = CreateFileMappingA(f, NULL, PAGE_READONLY, 0, 0, NULL);
     BYTE *base = map ? MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0) : NULL;
@@ -2671,6 +2683,17 @@ static void test_dbghelp_816(void)
         DWORD64 want = plus ? 0x31000000 : 0x30000000, ib = SymLoadModuleEx(proc, NULL, img, NULL, 0, 0, NULL, 0);
         CHECK(ib == want);
         if (ib) CHECK(SymUnloadModule64(proc, ib));
+    }
+    /* bad headers: no "MZ", or an e_lfanew that would wrap past the buffer on i386 -> ERROR_BAD_EXE_FORMAT */
+    for (int bad = 0; bad < 2; bad++) {
+        build_pe(0);
+        if (bad) { DWORD lf = 0xFFFFFFF0u; memcpy(b + 0x3C, &lf, 4); } else b[0] = 'X';
+        HANDLE f = CreateFileA(img, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        DWORD w = 0;
+        CHECK(f != INVALID_HANDLE_VALUE && WriteFile(f, b, 0x400, &w, NULL) && w == 0x400);
+        CloseHandle(f);
+        SetLastError(0xdeadbeef);
+        CHECK(SymLoadModuleEx(proc, NULL, img, NULL, 0, 0, NULL, 0) == 0 && GetLastError() == ERROR_BAD_EXE_FORMAT);
     }
     DeleteFileA(img);
     SymSetSearchPath(proc, old);

@@ -337,6 +337,8 @@ static void test_hotkeys(void)
     memset(&hk, 0, sizeof hk);
     key(VK_SHIFT, TRUE); key('K', FALSE); key('K', TRUE); key(VK_CONTROL, TRUE); hk_drain();
     CHECK(hk.hotkeys == 0 && hk.keydown == 1 && hk.vk_down == 'K');
+    /* GetAsyncKeyState bit 0: a tap between two calls is seen once (taken atomically), then cleared */
+    CHECK(GetAsyncKeyState('K') == 1 && GetAsyncKeyState('K') == 0);
     /* auto-repeat fires again, unless MOD_NOREPEAT */
     CHECK(RegisterHotKey(w, 6, MOD_CONTROL | MOD_NOREPEAT, 'L'));
     memset(&hk, 0, sizeof hk);

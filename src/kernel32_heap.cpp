@@ -697,6 +697,7 @@ struct lfh_slab {
     uint32_t used;         /* slots handed out (live + thread-cached) */
     void *free_head;       /* singly-linked freelist of freed slots in this slab */
     bool in_avail;
+    bool dirty;            /* reused from the empty-slab pool: never-used slots are not zero */
 };
 static const size_t LFH_SLAB_HDR = (sizeof(lfh_slab) + 15) & ~(size_t)15;
 static_assert(LFH_SLAB_HDR + 3 * (LFH_SLOT_HDR + LFH_MAX_SIZE) <= LFH_SLAB_SIZE, "LFH 16 KiB slab layout");
@@ -717,8 +718,11 @@ struct lfh_state {
     pthread_mutex_t slabs_lock;
     lfh_slab *slabs_head;
     lfh_slab *slabs_tail;
+    lfh_slab *pool;        /* empty slabs kept for reuse (slabs_lock), linked by next_avail */
+    uint32_t npool;
     lfh_class cls[LFH_NCLASSES];
 };
+static const uint32_t LFH_POOL_MAX = 32;   /* 2 MiB */
 
 static inline size_t lfh_slab_sig(const lfh_slab *s) { return (size_t)0x4C4648534C414253ull ^ (size_t)(uintptr_t)s; }
 static inline lfh_slab *lfh_slab_of(const void *p) { return (lfh_slab *)((uintptr_t)p & ~(uintptr_t)(LFH_SLAB_SIZE - 1)); }
@@ -816,11 +820,27 @@ static __attribute__((noinline, cold)) void lfh_unlink_slabs(lfh_state *lfh, lfh
     }
     pthread_mutex_unlock(&lfh->slabs_lock);
 }
+/* Empty slabs go to a small pool instead of VirtualFree: a program that frees and allocates a class's last blocks
+ * every frame maps and unmaps nothing (each unmap is a TLB shootdown and a VM update under mem_lock). The pages
+ * after the header (which holds the pool link) go back to the kernel lazily (MADV_FREE: their contents may survive,
+ * so a reused slab is dirty; MADV_DONTNEED where MADV_FREE is missing). A full pool: VirtualFree. */
 static __attribute__((noinline, cold)) void lfh_free_unlinked_slabs(lfh_slab *dead)
 {
     while (dead) {
         lfh_slab *next = dead->next_avail;
-        tt_virtual_free(dead, 0, MEM_RELEASE);
+        lfh_state *lfh = dead->heap->lfh;
+        bool pooled = false;
+        if (__atomic_load_n(&lfh->npool, __ATOMIC_RELAXED) < LFH_POOL_MAX) {
+            uint8_t *rest = (uint8_t *)dead + 4096;   /* before it is published: a reuser's writes must not be dropped */
+            if (madvise(rest, LFH_SLAB_SIZE - 4096, MADV_FREE)) madvise(rest, LFH_SLAB_SIZE - 4096, MADV_DONTNEED);
+            pthread_mutex_lock(&lfh->slabs_lock);
+            if ((pooled = lfh->npool < LFH_POOL_MAX)) {
+                dead->next_avail = lfh->pool; lfh->pool = dead; lfh->npool++;
+                __atomic_store_n(&dead->sig, ~lfh_slab_sig(dead), __ATOMIC_RELEASE);   /* no block of its: a stale pointer is bad, never a glibc chunk */
+            }
+            pthread_mutex_unlock(&lfh->slabs_lock);
+        }
+        if (!pooled) tt_virtual_free(dead, 0, MEM_RELEASE);
         dead = next;
     }
 }
@@ -915,15 +935,22 @@ retry:
         if (heap_locked) xh_leave(h, (xh_held)heap_locked);
         ((size_t *)p)[-2] = n;
         __atomic_store_n(&((size_t *)p)[-1], heap_magic(p), __ATOMIC_RELEASE);
-        if (zero && !fresh) heap_zero(p, (n + sizeof(void *) - 1) & ~(sizeof(void *) - 1));
+        if (zero && (!fresh || s->dirty)) heap_zero(p, (n + sizeof(void *) - 1) & ~(sizeof(void *) - 1));
         return p;
     }
     pthread_mutex_unlock(&c->lock);
     if (__builtin_expect(dead != NULL, 0)) lfh_retire_slabs_ctx(h, dead, heap_locked);
 
-    /* Allocate a fresh 64 KiB OS-zeroed slab (outside slabs_lock and cls->lock). */
+    /* An empty slab from the pool, else a fresh 64 KiB OS-zeroed one (outside slabs_lock and cls->lock). */
+    lfh_slab *ns = NULL;
+    if (__atomic_load_n(&lfh->pool, __ATOMIC_RELAXED)) {
+        pthread_mutex_lock(&lfh->slabs_lock);
+        if ((ns = lfh->pool)) { lfh->pool = ns->next_avail; lfh->npool--; }
+        pthread_mutex_unlock(&lfh->slabs_lock);
+    }
+    bool dirty = ns != NULL;
     DWORD err = 0;
-    lfh_slab *ns = (lfh_slab *)tt_virtual_alloc(NULL, LFH_SLAB_SIZE, MEM_RESERVE | MEM_COMMIT, 0x04 /* PAGE_READWRITE */, &err);
+    if (!ns) ns = (lfh_slab *)tt_virtual_alloc(NULL, LFH_SLAB_SIZE, MEM_RESERVE | MEM_COMMIT, 0x04 /* PAGE_READWRITE */, &err);
     if (!ns) {
         if (heap_locked) xh_leave(h, (xh_held)heap_locked);
         return NULL;
@@ -937,9 +964,11 @@ retry:
     ns->used = 1;
     ns->free_head = NULL;
     ns->in_avail = false;
-    void *p = lfh_slot_user(ns, 0);   /* brand-new OS-zeroed slot; populate header before publishing slab */
+    ns->dirty = dirty;
+    void *p = lfh_slot_user(ns, 0);   /* brand-new slot; populate header before publishing slab */
     ((size_t *)p)[-2] = n;
     ((size_t *)p)[-1] = heap_magic(p);
+    if (zero && dirty) heap_zero(p, (n + sizeof(void *) - 1) & ~(sizeof(void *) - 1));
     __atomic_store_n(&ns->sig, lfh_slab_sig(ns), __ATOMIC_RELEASE);
 
     pthread_mutex_lock(&lfh->slabs_lock);
@@ -1266,7 +1295,7 @@ __attribute__((noinline)) static heap_kind glibc_chunk(const void *p, size_t w)
     /* Never misclassify an interior or freed pointer inside an LFH slab as a host glibc malloc chunk. */
     if (lfh_slab *s = lfh_slab_of(p)) {
         size_t sw = 0;
-        if (peek_inline(&s->sig, &sw) && sw == lfh_slab_sig(s)) return HEAP_BAD;
+        if (peek_inline(&s->sig, &sw) && (sw == lfh_slab_sig(s) || sw == ~lfh_slab_sig(s))) return HEAP_BAD;   /* (~: a pooled slab) */
     }
     /* A thread's own stack is never a glibc malloc chunk (prevents stack-adjacent values like MEM_PRIVATE
      * 0x20000 from false-matching an adjacent mapping 128 KiB past the stack top). */

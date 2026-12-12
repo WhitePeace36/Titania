@@ -1531,15 +1531,18 @@ bool xpress_decompress_raw(const uint8_t *in, size_t in_size, size_t max_out, st
                     len += 7;
                 }
             }
-            if (max_out < 3 || len > max_out - 3) { *err = COMP_ERR_BAD_BUFFER; return false; }
+            if (len > SIZE_MAX - 3) { *err = COMP_ERR_BAD_BUFFER; return false; } /* i386: 32-bit length wrap */
             len += 3;
             if (dist == 0 || dist > out.size()) { *err = COMP_ERR_BAD_BUFFER; return false; }
-            if (len > max_out - out.size()) { *err = COMP_ERR_NOT_ENOUGH_MEMORY; return false; }
+            /* a match past max_out still fills the buffer up to its end (fragment callers keep that tail) */
+            bool full = len > max_out - out.size();
+            if (full) len = max_out - out.size();
             size_t old_sz = out.size();
             out.resize(old_sz + len);
             uint8_t *base = out.data();
             for (size_t k = 0; k < len; k++)
                 base[old_sz + k] = base[old_sz + k - dist];
+            if (full) { *err = COMP_ERR_NOT_ENOUGH_MEMORY; return false; }
         }
     }
     return true;
@@ -1941,16 +1944,18 @@ bool xhuff_decompress_raw(const uint8_t *in, size_t in_size, size_t max_out, std
                 uint32_t dextra = 0;
                 if (!consume_bits(dbits, &dextra)) { *err = COMP_ERR_BAD_BUFFER; return false; }
                 size_t dist = ((size_t)1u << dbits) + (size_t)dextra;
-                if (max_out < 3 || len_m3 > max_out - 3) { *err = COMP_ERR_BAD_BUFFER; return false; }
+                if (len_m3 > SIZE_MAX - 3) { *err = COMP_ERR_BAD_BUFFER; return false; } /* i386: 32-bit length wrap */
                 size_t len = len_m3 + 3;
                 /* [MS-XCA] 2.2.4: the window is the whole output so far (earlier chunks too), a match may cross the chunk end */
                 if (dist == 0 || dist > out.size() || out.size() - chunk_start >= XHUFF_CHUNK_SIZE) { *err = COMP_ERR_BAD_BUFFER; return false; }
-                if (len > max_out - out.size()) { *err = COMP_ERR_NOT_ENOUGH_MEMORY; return false; }
+                bool full = len > max_out - out.size(); /* fill up to max_out, like xpress above */
+                if (full) len = max_out - out.size();
                 size_t old_sz = out.size();
                 out.resize(old_sz + len);
                 uint8_t *base = out.data();
                 for (size_t k = 0; k < len; k++)
                     base[old_sz + k] = base[old_sz + k - dist];
+                if (full) { *err = COMP_ERR_NOT_ENOUGH_MEMORY; return false; }
             }
         }
         if (!saw_eof) { *err = COMP_ERR_BAD_BUFFER; return false; }
@@ -2251,14 +2256,16 @@ bool tt_xca_compress(unsigned format, const uint8_t *in, size_t n, bool max_effo
     return (format == COMP_ALG_XPRESS || format == COMP_ALG_XPRESS_HUFF) && compress_raw_algo(format, in, n, max_effort, out);
 }
 
-bool tt_xca_decompress(unsigned format, const uint8_t *in, size_t n, size_t max_out, std::vector<uint8_t> &out, bool *overflow)
+tt_xca_result tt_xca_decompress(unsigned format, const uint8_t *in, size_t n, size_t max_out, std::vector<uint8_t> &out)
 {
     DWORD err = 0;
-    *overflow = false;
-    if (format != COMP_ALG_XPRESS && format != COMP_ALG_XPRESS_HUFF) return false;
-    if (decompress_raw_algo(format, in, n, max_out, out, &err)) return true;
-    *overflow = err == COMP_ERR_NOT_ENOUGH_MEMORY;
-    return false;
+    if (format != COMP_ALG_XPRESS && format != COMP_ALG_XPRESS_HUFF) return TT_XCA_BAD;
+    /* shortcut: the output is staged in a vector, so cap it like the Compression API (a 3 GiB max_out
+     * would abort i386 on one long match); decode into the caller's buffer if >256 MiB streams matter */
+    size_t lim = std::min(max_out, COMP_MAX_IO_SIZE);
+    if (decompress_raw_algo(format, in, n, lim, out, &err)) return TT_XCA_OK;
+    if (err != COMP_ERR_NOT_ENOUGH_MEMORY) return TT_XCA_BAD;
+    return lim == max_out ? TT_XCA_FULL : TT_XCA_NO_MEMORY;
 }
 
 static WINAPI BOOL tt_CreateCompressor(DWORD Algorithm, COMPRESS_ALLOCATION_ROUTINES_ *AllocationRoutines, void **CompressorHandle)

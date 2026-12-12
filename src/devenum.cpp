@@ -1520,11 +1520,40 @@ bool tt_hid_path_lookup(const char *path, int *dev, int *coll)
     return true;
 }
 
+/* Pads whose rescan found no hidraw node (none, or one it cannot read: EACCES): no rescan of every /dev/hidraw* on
+ * each call for them (programs ask for a pad's path per frame) until a hidraw node changes (sync_dirty_gen) or,
+ * without the inotify watcher, 2 s have passed */
+struct hid_miss { uint32_t key, gen; uint64_t at_ms; };
+static hid_miss hid_misses[8];
+static unsigned hid_miss_next;
+static pthread_mutex_t hid_miss_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool hid_miss_fresh(uint32_t key)
+{
+    tt::ScopedLock l(hid_miss_lock);
+    uint32_t gen = __atomic_load_n(&sync_dirty_gen, __ATOMIC_ACQUIRE);
+    for (const hid_miss &m : hid_misses)
+        if (m.key == key && m.at_ms) return m.gen == gen && (__atomic_load_n(&watcher_active, __ATOMIC_ACQUIRE) || sync_now_ms() - m.at_ms < 2000);
+    return false;
+}
+static void hid_miss_note(uint32_t key, uint32_t gen)
+{
+    tt::ScopedLock l(hid_miss_lock);
+    hid_miss *slot = &hid_misses[hid_miss_next % 8];
+    for (hid_miss &m : hid_misses) if (m.key == key) slot = &m;
+    if (slot == &hid_misses[hid_miss_next % 8]) hid_miss_next++;
+    *slot = { key, gen, sync_now_ms() | 1 };
+}
 /* the hidraw device of a pad (rescanned when it is not known yet), or NULL */
 static tt_hid_dev *pad_hid(const tt_joy_info *j)
 {
     int di = hid_of_input(j->syspath, tt_hid_count());
-    if (di < 0 && *j->syspath) di = hid_of_input(j->syspath, tt_hid_refresh());
+    if (di < 0 && *j->syspath) {
+        uint32_t key = fnv(j->syspath), gen = __atomic_load_n(&sync_dirty_gen, __ATOMIC_ACQUIRE);
+        if (!hid_miss_fresh(key)) {
+            di = hid_of_input(j->syspath, tt_hid_refresh());
+            if (di < 0) hid_miss_note(key, gen);
+        }
+    }
     tt_hid_dev *d = di >= 0 ? tt_hid_get(di) : nullptr;
     return d && d->ncoll > 0 ? d : nullptr;
 }

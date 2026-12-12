@@ -4051,6 +4051,10 @@ static void test_compression_fsctl(void)
     CHECK(!DeviceIoControl(f, FSCTL_SET_COMPRESSION, &fmt, 1, NULL, 0, &r, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);             /* too short */
     SetLastError(0xdeadbeef);
     CHECK(!DeviceIoControl(f, FSCTL_GET_COMPRESSION, NULL, 0, &got, 1, &r, NULL) && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
+    SetLastError(0xdeadbeef);   /* bad buffers: ERROR_NOACCESS, no crash */
+    CHECK(!DeviceIoControl(f, FSCTL_SET_COMPRESSION, (void *)0x1234, sizeof fmt, NULL, 0, &r, NULL) && GetLastError() == ERROR_NOACCESS);
+    SetLastError(0xdeadbeef);
+    CHECK(!DeviceIoControl(f, FSCTL_GET_COMPRESSION, NULL, 0, (void *)0x1234, sizeof got, &r, NULL) && GetLastError() == ERROR_NOACCESS);
     CloseHandle(f);
     /* Bug (review 75 F9): a handle without write access changed the flag. FSCTL_SET_COMPRESSION needs
      * FILE_READ_DATA | FILE_WRITE_DATA (its control code's access bits); Windows: ERROR_ACCESS_DENIED */

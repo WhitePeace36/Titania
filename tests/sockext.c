@@ -1786,7 +1786,7 @@ static void socket_notifications(void)
     CHECK(psn_reg(port, g, (void *)0x91, SOCK_NOTIFY_REGISTER_EVENT_OUT | SOCK_NOTIFY_REGISTER_EVENT_HANGUP, SOCK_NOTIFY_OP_ENABLE, SOCK_NOTIFY_TRIGGER_ONESHOT | SOCK_NOTIFY_TRIGGER_LEVEL) == 0);
     CHECK(connect(g, (struct sockaddr *)&a, sizeof a) == SOCKET_ERROR && WSAGetLastError() == WSAEWOULDBLOCK);
     UINT32 gev = psn_next(port, (void *)0x91, 5000);
-    CHECK((gev & SOCK_NOTIFY_EVENT_ERR) && !(gev & SOCK_NOTIFY_EVENT_OUT));
+    CHECK(gev == SOCK_NOTIFY_EVENT_ERR);
     CHECK(psn_reg(port, g, NULL, 0, SOCK_NOTIFY_OP_REMOVE, 0) == 0);
     CHECK(psn_next(port, (void *)0x91, 2000) == SOCK_NOTIFY_EVENT_REMOVE);
     closesocket(g);

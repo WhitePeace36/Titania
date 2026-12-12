@@ -1440,6 +1440,12 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
         if (o->u.file.link == TT_FILE_LINK) {   /* a directory link opened as itself: an empty directory, never the target's entries */
             if (!(tt_file_link_stat(o.get(), nullptr) & 0x10)) return io->Status = ST_NOT_A_DIRECTORY;
             for (const char *n : { ".", ".." }) if (wild_match(c.mask, n)) c.names.push_back(n);
+        } else if (std::string lit; !c.mask.empty() && c.mask.find_first_of(u"*?<>\"~\\/") == std::u16string::npos &&
+                   c.mask != u"." && c.mask != u".." && !(lit = utf8(c.mask)).empty() &&
+                   [&] { struct stat ls; return !lstat((std::string(o->u.file.path) + "/" + lit).c_str(), &ls) && !S_ISLNK(ls.st_mode); }()) {
+            /* a literal name that exists in this case (not a link: a case alias is left out of listings): the entry
+             * itself, one stat instead of reading the whole directory; any other case takes the scan */
+            c.names.push_back(lit);
         } else {
             DIR *d = opendir(o->u.file.path);
             if (!d && errno == ENOTDIR) return ST_INVALID_PARAMETER;   /* a file: the IOSB stays (Windows) */
@@ -3781,26 +3787,14 @@ static NTSTATUS_ nt_protect_virtual_memory(HANDLE p, void **base, SIZE_T *size, 
         if (st) return (NTSTATUS_)st;
         out_old = (ULONG)o;
     }
-    if (!pid) {
-        /* If protection just removed write access or installed PAGE_GUARD on pages holding the
-         * output pointers, fail with STATUS_ACCESS_VIOLATION instead of faulting in host code or
-         * consuming the new PAGE_GUARD. */
-        DWORD bp = prot & 0xFF;
-        bool denies_write = (prot & 0x100 /* PAGE_GUARD */) ||
-                            (bp != 0x04 && bp != 0x08 && bp != 0x40 && bp != 0x80);
-        if (denies_write) {
-            auto overlaps = [&](const void *ptr, size_t n) {
-                uintptr_t a = (uintptr_t)ptr, e = a + n;
-                return e > aligned_base && a < aligned_base + aligned_size;
-            };
-            if (overlaps(base, sizeof *base) || overlaps(size, sizeof *size) || overlaps(old, sizeof *old))
-                return ST_ACCESS_VIOLATION;
-        }
-    }
+    /* the outputs were probed up front; one on a page just made read-only or PAGE_GUARD is skipped: the protection
+     * changed, so success, as VirtualProtect and Windows (bug: STATUS_ACCESS_VIOLATION for a change that stood) */
+    extern void tt_protect_put_out(void *dst, const void *src, size_t n, const void *a, size_t len, DWORD prot);   /* kernel32_vm.cpp */
     void *wb_base = (void *)aligned_base;
-    memcpy(base, &wb_base, sizeof wb_base);
-    memcpy(size, &aligned_size, sizeof aligned_size);
-    memcpy(old, &out_old, sizeof out_old);
+    const void *range = pid ? nullptr : wb_base;   /* (another process's range is not ours) */
+    tt_protect_put_out(base, &wb_base, sizeof wb_base, range, pid ? 0 : aligned_size, prot);
+    tt_protect_put_out(size, &aligned_size, sizeof aligned_size, range, pid ? 0 : aligned_size, prot);
+    tt_protect_put_out(old, &out_old, sizeof out_old, range, pid ? 0 : aligned_size, prot);
     return ST_SUCCESS;
 }
 static __attribute__((noinline, cold)) void trace_protect_vm_fail(HANDLE p, void *base, SIZE_T size, ULONG prot, NTSTATUS_ st, const void *ra)

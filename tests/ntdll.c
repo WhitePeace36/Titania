@@ -4956,19 +4956,21 @@ static void test_topic340_parity(void)
         CHECK(pNtProtectVirtualMemory(GetCurrentProcess(), &pb, &z, PAGE_READWRITE, &oldp) == (NTSTATUS)0xC000000D);
         CHECK(pNtProtectVirtualMemory(GetCurrentProcess(), &pb, &ps, 0x12345678u, &oldp) == (NTSTATUS)0xC0000045);
         CHECK(GetLastError() == 0x13572468u);
-        /* L1: output pointer inside the page being made PAGE_READONLY or PAGE_GUARD returns STATUS_ACCESS_VIOLATION
-         * without crashing host code or silently consuming the new PAGE_GUARD */
+        /* L1: output pointer inside the page being made PAGE_READONLY or PAGE_GUARD: the protection changed, so success
+         * with the write skipped (as VirtualProtect and Windows), without crashing host code or consuming the new PAGE_GUARD
+         * (bug: STATUS_ACCESS_VIOLATION for a change that had happened) */
         {
             ULONG *in_page_old = (ULONG *)(mem + 0x100);
             *in_page_old = 0xCAFEBABEu;
             pb = mem; ps = 0x1000;
-            CHECK(pNtProtectVirtualMemory(GetCurrentProcess(), &pb, &ps, PAGE_READONLY, in_page_old) == (NTSTATUS)0xC0000005);
+            CHECK(pNtProtectVirtualMemory(GetCurrentProcess(), &pb, &ps, PAGE_READONLY, in_page_old) == 0);
+            CHECK(*in_page_old == 0xCAFEBABEu);
             MEMORY_BASIC_INFORMATION mbi;
             CHECK(VirtualQuery(mem, &mbi, sizeof mbi) == sizeof mbi && mbi.Protect == PAGE_READONLY);
             pb = mem; ps = 0x1000;
             CHECK(pNtProtectVirtualMemory(GetCurrentProcess(), &pb, &ps, PAGE_READWRITE, &oldp) == 0 && oldp == PAGE_READONLY);
             pb = mem; ps = 0x1000;
-            CHECK(pNtProtectVirtualMemory(GetCurrentProcess(), &pb, &ps, PAGE_READWRITE | PAGE_GUARD, in_page_old) == (NTSTATUS)0xC0000005);
+            CHECK(pNtProtectVirtualMemory(GetCurrentProcess(), &pb, &ps, PAGE_READWRITE | PAGE_GUARD, in_page_old) == 0);
             CHECK(VirtualQuery(mem, &mbi, sizeof mbi) == sizeof mbi && mbi.Protect == (PAGE_READWRITE | PAGE_GUARD));
             pb = mem; ps = 0x1000;
             CHECK(pNtProtectVirtualMemory(GetCurrentProcess(), &pb, &ps, PAGE_READWRITE, &oldp) == 0);

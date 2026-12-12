@@ -1720,6 +1720,32 @@ std::unordered_map<std::string, bool> known_names;   /* GetTextFace: is a name a
 unsigned known_generation;
 
 int style_order(const enum_face &f) { return (f.weight > 550 ? 2 : 0) + (f.italic ? 1 : 0); }
+/* the host's scalable faces, listed from fontconfig once: an AddFontResource changes only the private fonts (an
+ * installer adding 100 fonts between enumerations listed every host font 100 times). shortcut: fonts installed on
+ * the host while the program runs are not seen, as fontconfig's loaded configuration does not see them either */
+struct host_face { std::string family, style, full, path; int index, weight; bool italic; };
+std::vector<host_face> list_host_faces()
+{
+    std::vector<host_face> list;
+    FcPattern *pat = FcPatternCreate();
+    FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
+    FcObjectSet *os = FcObjectSetBuild(FC_FAMILY, FC_STYLE, FC_FULLNAME, FC_FILE, FC_INDEX, FC_WEIGHT, FC_SLANT, (char *)nullptr);
+    FcFontSet *set = FcFontList(nullptr, pat, os);
+    FcObjectSetDestroy(os); FcPatternDestroy(pat);
+    for (int i = 0; set && i < set->nfont; i++) {
+        FcPattern *p = set->fonts[i];
+        FcChar8 *fam = nullptr, *style = nullptr, *full = nullptr, *file = nullptr; int index = 0, weight = FC_WEIGHT_REGULAR, slant = FC_SLANT_ROMAN;
+        if (FcPatternGetString(p, FC_FAMILY, 0, &fam) != FcResultMatch || FcPatternGetString(p, FC_FILE, 0, &file) != FcResultMatch) continue;
+        FcPatternGetString(p, FC_STYLE, 0, &style); FcPatternGetString(p, FC_FULLNAME, 0, &full);
+        FcPatternGetInteger(p, FC_INDEX, 0, &index); FcPatternGetInteger(p, FC_WEIGHT, 0, &weight); FcPatternGetInteger(p, FC_SLANT, 0, &slant);
+        if (index >> 16) continue;   /* named instances of variable fonts: the default instance stands for them */
+        std::string st = style ? (const char *)style : "Regular", fn = full ? (const char *)full : st == "Regular" ? (const char *)fam : std::string((const char *)fam) + " " + st;
+        list.push_back({ (const char *)fam, st, fn, (const char *)file, index, (int)FcWeightToOpenType(weight), slant != FC_SLANT_ROMAN });
+    }
+    if (set) FcFontSetDestroy(set);
+    return list;
+}
+const std::vector<host_face> &host_faces() { static const std::vector<host_face> list = list_host_faces(); return list; }
 void build_enum_list()
 {
     if (enum_generation == font_generation) return;
@@ -1746,22 +1772,7 @@ void build_enum_list()
         std::string style = p.weight > 550 ? (p.italic ? "Bold Italic" : "Bold") : (p.italic ? "Italic" : "Regular");
         add(p.family, style, style == "Regular" ? p.family : p.family + " " + style, p.path, p.index, p.weight, p.italic);
     }
-    FcPattern *pat = FcPatternCreate();
-    FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
-    FcObjectSet *os = FcObjectSetBuild(FC_FAMILY, FC_STYLE, FC_FULLNAME, FC_FILE, FC_INDEX, FC_WEIGHT, FC_SLANT, (char *)nullptr);
-    FcFontSet *set = FcFontList(nullptr, pat, os);
-    FcObjectSetDestroy(os); FcPatternDestroy(pat);
-    for (int i = 0; set && i < set->nfont; i++) {
-        FcPattern *p = set->fonts[i];
-        FcChar8 *fam = nullptr, *style = nullptr, *full = nullptr, *file = nullptr; int index = 0, weight = FC_WEIGHT_REGULAR, slant = FC_SLANT_ROMAN;
-        if (FcPatternGetString(p, FC_FAMILY, 0, &fam) != FcResultMatch || FcPatternGetString(p, FC_FILE, 0, &file) != FcResultMatch) continue;
-        FcPatternGetString(p, FC_STYLE, 0, &style); FcPatternGetString(p, FC_FULLNAME, 0, &full);
-        FcPatternGetInteger(p, FC_INDEX, 0, &index); FcPatternGetInteger(p, FC_WEIGHT, 0, &weight); FcPatternGetInteger(p, FC_SLANT, 0, &slant);
-        if (index >> 16) continue;   /* named instances of variable fonts: the default instance stands for them */
-        std::string st = style ? (const char *)style : "Regular", fn = full ? (const char *)full : st == "Regular" ? (const char *)fam : std::string((const char *)fam) + " " + st;
-        add((const char *)fam, st, fn, (const char *)file, index, (int)FcWeightToOpenType(weight), slant != FC_SLANT_ROMAN);
-    }
-    if (set) FcFontSetDestroy(set);
+    for (const host_face &h : host_faces()) add(h.family, h.style, h.full, h.path, h.index, h.weight, h.italic);
     std::sort(enum_families.begin(), enum_families.end(), [](const enum_family &a, const enum_family &b) { return a.lname < b.lname; });
     for (enum_family &f : enum_families)
         std::stable_sort(f.faces.begin(), f.faces.end(), [](const enum_face &a, const enum_face &b) { return style_order(a) < style_order(b); });

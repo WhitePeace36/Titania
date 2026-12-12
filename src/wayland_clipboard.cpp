@@ -191,6 +191,7 @@ static void *drop_reader(void *p)
         ssize_t n = read(j->fd, buf, sizeof buf);
         if (n < 0 && errno == EINTR) continue;
         if (n <= 0) break;
+        if (data.size() + (size_t)n > (16u << 20)) { data.clear(); break; }   /* a file list past 16 MiB: a broken or hostile source, no drop */
         data.append(buf, (size_t)n);
     }
     close(j->fd);

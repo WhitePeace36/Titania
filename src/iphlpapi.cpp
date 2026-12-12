@@ -106,7 +106,7 @@ pthread_mutex_t ifc_cache_lock = PTHREAD_MUTEX_INITIALIZER;
 std::vector<ifc> ifc_cache_list;
 uint64_t ifc_cache_ms = 0;
 uint32_t ifc_dirty_gen = 1, ifc_clean_gen = 0;
-void ifc_cache_invalidate() { __atomic_add_fetch(&ifc_dirty_gen, 1, __ATOMIC_RELEASE); }
+void ifc_cache_invalidate() { __atomic_add_fetch(&ifc_dirty_gen, 1, __ATOMIC_RELEASE); tt_dns_cache_flush(nullptr); }   /* addresses or routes changed: names may resolve differently */
 /* A netlink socket bound to the link, address and route groups that only this reads, no thread: any message (or
  * ENOBUFS, some lost) since the last call is a change, which bumps ifc_dirty_gen. While it works the snapshot and the
  * route lookups stay valid until a change, without the TTL (bug: rebuilt every 250 ms, 0.15-3 ms each); adapter
@@ -123,10 +123,12 @@ bool ifc_watch()
     if (fd < 0) return false;
     bool changed = false;
     char buf[256];   /* (only the arrival counts: a longer message is dropped whole) */
-    for (;;) {
+    int i = 0;
+    for (; i < 1024; i++) {   /* bounded: a netlink storm must not hold the caller; the rest is read next time */
         if (recv(fd, buf, sizeof buf, MSG_DONTWAIT) >= 0 || errno == ENOBUFS) changed = true;
         else if (errno != EINTR) break;
     }
+    if (i == 1024) changed = true;
     if (changed) ifc_cache_invalidate();
     return true;
 }

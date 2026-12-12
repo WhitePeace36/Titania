@@ -846,6 +846,25 @@ static void test_review_regressions(void)
         BYTE bad_lznt1[4] = { 0x01, 0x40, 'x', 'y' }; /* signature bits != 0x3000 */
         CHECK(pDecomp(2 /* LZNT1 */, out, sizeof(out), bad_lznt1, sizeof(bad_lznt1), &flen) == (NTSTATUS)0xC0000242,
               "M7: LZNT1 invalid chunk signature rejected");
+
+        /* "ABCD" + match(dist 4, len 8) + EOF: a fragment ending inside the match keeps the bytes that fit */
+        BYTE x[4 + 4 + 2] = { 0xFF, 0xFF, 0xFF, 0x0F, 'A', 'B', 'C', 'D', (3 << 3) | 5, 0 };
+        memset(out, 0, sizeof(out)); flen = 0;
+        CHECK(pDecompFrag(3, out, 8, x, sizeof(x), 0, &flen, NULL) == 0 && flen == 8 && !memcmp(out, "ABCDABCD", 8),
+              "XPRESS fragment ending inside a match keeps its head (flen=%lu)", (unsigned long)flen);
+        memset(out, 0, sizeof(out)); flen = 0;
+        CHECK(pDecompFrag(3, out, 4, x, sizeof(x), 6, &flen, NULL) == 0 && flen == 4 && !memcmp(out, "CDAB", 4),
+              "XPRESS fragment at offset inside a match (flen=%lu)", (unsigned long)flen);
+        CHECK(pDecomp(3, out, 8, x, sizeof(x), &flen) == (NTSTATUS)0xC0000242, "XPRESS buffer too small for the match");
+
+        /* one ~2 GiB match at a 3 GiB fragment offset: STATUS_NO_MEMORY, not an aborting 2 GiB staging vector */
+        ULONG huge = 0x7FFFFFF0u;
+        BYTE big[sizeof(bad_xpress)];
+        memcpy(big, bad_xpress, sizeof(big));
+        ULONG all = 0x0FFFFFFFu; memcpy(big, &all, 4);
+        memcpy(big + 14, &huge, 4);
+        CHECK(pDecompFrag(3, out, 0x10, big, sizeof(big), 0xC0000000u, &flen, NULL) == (NTSTATUS)0xC0000017,
+              "XPRESS huge match at huge fragment offset -> STATUS_NO_MEMORY");
     }
 
     /* C2/C3/C4: Security Descriptor regressions */

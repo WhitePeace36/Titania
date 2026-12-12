@@ -69,6 +69,7 @@ typedef LONG (WINAPI *veh_fn)(EXCEPTION_POINTERS *);
 struct veh { veh_fn fn; uint64_t id; veh *next; };
 static veh *veh_list, *vch_list;
 static uint64_t veh_next_id;
+static unsigned veh_gen;   /* bumped (veh_lock) by every add and remove: call_veh's snapshot is current while it stays */
 static pthread_mutex_t veh_lock = PTHREAD_MUTEX_INITIALIZER;
 static veh_fn top_filter;
 
@@ -79,6 +80,7 @@ static void *add_veh(veh **list, ULONG first, veh_fn fn)
     v->fn = fn;
     pthread_mutex_lock(&veh_lock);
     v->id = ++veh_next_id;
+    __atomic_store_n(&veh_gen, veh_gen + 1, __ATOMIC_RELEASE);
     if (first || !*list) { v->next = *list; __atomic_store_n(list, v, __ATOMIC_RELEASE); }
     else { veh *t = *list; while (t->next) t = t->next; t->next = v; }
     pthread_mutex_unlock(&veh_lock);
@@ -91,6 +93,7 @@ static ULONG remove_veh(veh **list, void *h)
     for (veh **p = list; *p; p = &(*p)->next)
         if (*p == h) {
             veh *next = (*p)->next;
+            __atomic_store_n(&veh_gen, veh_gen + 1, __ATOMIC_RELEASE);
             if (p == list) __atomic_store_n(list, next, __ATOMIC_RELEASE);
             else *p = next;
             pthread_mutex_unlock(&veh_lock);
@@ -100,40 +103,41 @@ static ULONG remove_veh(veh **list, void *h)
     pthread_mutex_unlock(&veh_lock);
     return 0;
 }
+/* One snapshot of the handlers (functions and ids) under the lock, then the calls without it. A handler removed
+ * meanwhile is not called: while veh_gen is unchanged the snapshot is the list, else the id is looked up again
+ * (was: a lookup under the lock for every handler, O(n^2)) */
 static LONG call_veh(veh **list, EXCEPTION_RECORD *rec, CONTEXT *ctx)
 {
     if (!__atomic_load_n(list, __ATOMIC_ACQUIRE)) return 0;
-    uint64_t stack_ids[64];
-    uint64_t *ids = stack_ids;
+    struct entry { veh_fn fn; uint64_t id; };
+    entry stack_snap[32];   /* no heap allocation unless more handlers than this */
+    entry *snap = stack_snap;
     size_t n = 0;
-    veh_fn first_fn = NULL;
     pthread_mutex_lock(&veh_lock);
     for (veh *v = *list; v; v = v->next) n++;
     if (!n) { pthread_mutex_unlock(&veh_lock); return 0; }
-    if (n > 64) {
-        ids = (uint64_t *)malloc(n * sizeof(uint64_t));
-        if (!ids) { ids = stack_ids; n = 64; }
+    if (n > 32) {
+        snap = (entry *)malloc(n * sizeof(entry));
+        if (!snap) { snap = stack_snap; n = 32; }
     }
     size_t k = 0;
-    for (veh *v = *list; v && k < n; v = v->next, k++) {
-        ids[k] = v->id;
-        if (k == 0) first_fn = v->fn;
-    }
+    for (veh *v = *list; v && k < n; v = v->next, k++) snap[k] = { v->fn, v->id };
+    unsigned gen = veh_gen;
     pthread_mutex_unlock(&veh_lock);
     EXCEPTION_POINTERS ep = { rec, ctx };
-    for (size_t i = 0; i < k; i++) {
-        veh_fn fn = first_fn;
-        if (i > 0) {
+    LONG r = 0;
+    for (size_t i = 0; i < k && !r; i++) {
+        veh_fn fn = snap[i].fn;
+        if (i > 0 && __atomic_load_n(&veh_gen, __ATOMIC_ACQUIRE) != gen) {   /* added or removed by a handler (or thread) */
             fn = NULL;
             pthread_mutex_lock(&veh_lock);
-            for (veh *v = *list; v; v = v->next) if (v->id == ids[i]) { fn = v->fn; break; }
+            for (veh *v = *list; v; v = v->next) if (v->id == snap[i].id) { fn = v->fn; break; }
             pthread_mutex_unlock(&veh_lock);
         }
-        if (!fn) continue;
-        if (fn(&ep) == -1) { if (ids != stack_ids) free(ids); return -1; }
+        if (fn && fn(&ep) == -1) r = -1;
     }
-    if (ids != stack_ids) free(ids);
-    return 0;
+    if (snap != stack_snap) free(snap);
+    return r;
 }
 static WINAPI void *tt_AddVectoredExceptionHandler(ULONG first, veh_fn fn) { return add_veh(&veh_list, first, fn); }
 static WINAPI ULONG tt_RemoveVectoredExceptionHandler(void *h) { return remove_veh(&veh_list, h); }

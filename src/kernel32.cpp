@@ -1227,9 +1227,20 @@ static WINAPI BOOL tt_GetProcessDEPPolicy(HANDLE h, DWORD *flags, BOOL *permanen
 }
 static WINAPI int tt_GetSystemDEPPolicy(void) { return 1; }       /* AlwaysOn */
 
-/* bcrypt / advapi32 RNG used by CRTs and DXVK's hashing seeds */
-static WINAPI BOOLEAN tt_SystemFunction036(void *buf, ULONG n) { return syscall(SYS_getrandom, buf, n, 0) == (long)n; }
-static WINAPI BOOL tt_ProcessPrng(BYTE *buf, SIZE_T n) { return syscall(SYS_getrandom, buf, n, 0) == (long)n; }
+/* bcrypt / advapi32 RNG used by CRTs and DXVK's hashing seeds. getrandom until all n bytes are there: a request over
+ * 32 MiB returns short and a signal can interrupt a large one (bug: either failed the call). A bad buffer: FALSE */
+static bool fill_random(void *buf, size_t n)
+{
+    for (uint8_t *p = (uint8_t *)buf; n;) {
+        long r = syscall(SYS_getrandom, p, n, 0);
+        if (r > 0) { p += r; n -= (size_t)r; }
+        else if (r < 0 && errno == EINTR) continue;
+        else return false;
+    }
+    return true;
+}
+static WINAPI BOOLEAN tt_SystemFunction036(void *buf, ULONG n) { return fill_random(buf, n); }
+static WINAPI BOOL tt_ProcessPrng(BYTE *buf, SIZE_T n) { return fill_random(buf, n); }
 
 TT_EXPORTS("kernel32", k32misc, TT_X(GetLastError), TT_X(SetLastError), TT_X(RestoreLastError), TT_X(SetErrorMode), TT_X(GetErrorMode),
     TT_X(GetThreadErrorMode), TT_X(SetThreadErrorMode), TT_X(RtlNtStatusToDosError), TT_X(QueryPerformanceCounter), TT_X(QueryPerformanceFrequency),
