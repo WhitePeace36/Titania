@@ -171,7 +171,7 @@ static WINAPI int tt_CombineRgn(HGDIOBJ hd, HGDIOBJ ha, HGDIOBJ hb, int mode)
 {
     gdi_guard g;
     gdi_region *d = get_region(hd), *a = get_region(ha), *b = get_region(hb);
-    if (!d || !a || (mode != 5 && !b)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (!d || !a || (mode != 5 && !b)) { if (TT_64) tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }   /* (win32k's error: WOW64 leaves it alone) */
     switch (mode) {
     case 1: pixman_region32_intersect(&d->r, &a->r, &b->r); break;   /* RGN_AND */
     case 2: pixman_region32_union(&d->r, &a->r, &b->r); break;       /* RGN_OR */
@@ -208,7 +208,7 @@ static WINAPI int tt_GetRgnBox(HGDIOBJ h, RECT *out)
     else *out = { e->x1, e->y1, e->x2, e->y2 };
     return region_type(&r->r);
 }
-static WINAPI BOOL tt_PtInRegion(HGDIOBJ h, int x, int y) { gdi_guard g; gdi_region *r = get_region(h); if (!r) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } return pixman_region32_contains_point(&r->r, x, y, nullptr); }
+static WINAPI BOOL tt_PtInRegion(HGDIOBJ h, int x, int y) { gdi_guard g; gdi_region *r = get_region(h); if (!r) { if (TT_64) tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } return pixman_region32_contains_point(&r->r, x, y, nullptr); }
 static WINAPI BOOL tt_RectInRegion(HGDIOBJ h, const RECT *rc)
 {
     gdi_guard g; gdi_region *r = get_region(h);
@@ -221,7 +221,7 @@ typedef struct { DWORD dwSize, iType, nCount, nRgnSize; RECT rcBound; } RGNDATAH
 static WINAPI DWORD tt_GetRegionData(HGDIOBJ h, DWORD size, void *out)
 {
     gdi_guard g; gdi_region *r = get_region(h);
-    if (!r) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (!r) { if (TT_64) tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }   /* (WOW64 leaves the error alone) */
     int n; pixman_box32_t *b = pixman_region32_rectangles(&r->r, &n);
     DWORD need = (DWORD)(sizeof(RGNDATAHEADER_) + n * sizeof(RECT));
     if (!out) return need;
@@ -395,7 +395,7 @@ static WINAPI int tt_OffsetClipRgn(HDC h, int x, int y)
 static WINAPI int tt_GetClipBox(HDC h, RECT *out)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (!dc) { if (TT_64) tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }   /* (WOW64 leaves the error alone) */
     if (!out || dc->type == G_METADC) return 0;
     pixman_region32_t c; gdi_clip_region(dc, &c);
     int t = region_type(&c);

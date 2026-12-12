@@ -687,12 +687,14 @@ WINAPI __attribute__((noinline, cold)) void start_slow()
     pthread_once(&xi.once, start);
     __atomic_store_n(&xi_started, 1, __ATOMIC_RELEASE);
 }
+/* an empty slot: xinput1_4's device lookup leaves the last error 0 (oracle), only the bad-argument check comes before it */
+WINAPI __attribute__((noinline, cold)) DWORD no_pad() { tt_set_last_error(0); return ERROR_DEVICE_NOT_CONNECTED; }
 WINAPI __attribute__((noinline, cold)) DWORD state_locked(DWORD i, XINPUT_STATE *s, bool ex)
 {
     pthread_mutex_lock(&xi.lock);                            /* publish() runs under it: never half-written here */
     Snap c = snap[i];
     pthread_mutex_unlock(&xi.lock);
-    if (!c.connected) return ERROR_DEVICE_NOT_CONNECTED;
+    if (!c.connected) return no_pad();
     /* the overlay's opens and closes count as packets: a game that skips unchanged packets sees the neutral pad */
     uint32_t ov = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED);
     if (__builtin_expect(ov & 1, 0)) {
@@ -725,7 +727,7 @@ inline __attribute__((always_inline)) DWORD get_state(DWORD i, XINPUT_STATE *s, 
         if (spin >= 100) return state_locked(i, s, ex);   /* no local's address escapes: no stack protector call either */
         __builtin_ia32_pause();
     }
-    if (!c.connected) return ERROR_DEVICE_NOT_CONNECTED;
+    if (!c.connected) return no_pad();
     /* the overlay's opens and closes count as packets: a game that skips unchanged packets sees the neutral pad */
     uint32_t ov = __atomic_load_n(&tt_steam_overlay_gen, __ATOMIC_RELAXED);
     if (__builtin_expect(ov & 1, 0)) {

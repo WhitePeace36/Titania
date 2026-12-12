@@ -327,9 +327,11 @@ static std::string compute_user_sid(void)
     opt_t opt = k32<opt_t>("advapi32", "OpenProcessToken"); gti_t gti = k32<gti_t>("advapi32", "GetTokenInformation");
     cs_t cs = k32<cs_t>("advapi32", "ConvertSidToStringSidA");
     HANDLE t = NULL; BYTE buf[256]; DWORD l; char *s = NULL;
+    DWORD saved = tt_get_last_error();   /* a registry call's lookup: the APIs' own errors are not its */
     if (opt && gti && cs && opt((HANDLE)(LONG_PTR)-1, 8, &t) && gti(t, 1, buf, sizeof buf, &l) && cs(*(void **)buf, &s)) { sid = s; tt_heap_free(s); }
     else sid = "S-1-5-21-0-0-0-1000";
     if (t) tt_handle_close(t);   /* (the token handle was leaked) */
+    tt_set_last_error(saved);
     return sid;
 }
 /* computed once (a thread-safe static: racing first calls neither assign nor destroy it twice) */

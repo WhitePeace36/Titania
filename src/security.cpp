@@ -1069,7 +1069,7 @@ static WINAPI BOOL tt_AllocateAndInitializeSid(const BYTE *auth, BYTE count, DWO
 static WINAPI void *tt_FreeSid(void *s) { tt_heap_free(s); return NULL; }
 static WINAPI BOOL tt_InitializeSid(BYTE *s, const BYTE *auth, BYTE count) { if (!s || !auth || count > 15) return FALSE; s[0] = 1; s[1] = count; memcpy(s + 2, auth, 6); memset(s + 8, 0, 4 * count); return TRUE; }
 static WINAPI DWORD tt_GetSidLengthRequired(BYTE count) { return 8 + 4 * count; }
-static WINAPI DWORD tt_GetLengthSid(const void *s) { return sid_valid(s) ? sid_len(s) : 0; }
+static WINAPI DWORD tt_GetLengthSid(const void *s) { tt_set_last_error(0); return sid_valid(s) ? sid_len(s) : 0; }   /* Windows clears GLE */
 static WINAPI BOOL tt_IsValidSid(const void *s) { if (!sid_valid(s)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; } return TRUE; }
 static WINAPI BOOL tt_EqualSid(const void *a, const void *b) { tt_set_last_error(0); return sid_eq(a, b); }
 static WINAPI BOOL tt_EqualPrefixSid(const void *a, const void *b)
@@ -1146,8 +1146,10 @@ static WINAPI BOOL tt_ConvertSidToStringSidW(const void *s, WCHAR **out)
     if (!sid_valid(s)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
     char *a = sid_string(s); size_t n = strlen(a);
     WCHAR *w = (WCHAR *)tt_local_alloc((n + 1) * 2, false);
+    if (!w) { free(a); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     for (size_t i = 0; i <= n; i++) w[i] = (WCHAR)a[i];
     free(a); *out = w;
+    tt_set_last_error(0);   /* the SDDL converters report ERROR_SUCCESS too */
     return TRUE;
 }
 static WINAPI BOOL tt_ConvertSidToStringSidA(const void *s, char **out)
@@ -1155,8 +1157,11 @@ static WINAPI BOOL tt_ConvertSidToStringSidA(const void *s, char **out)
     if (!s || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!sid_valid(s)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
     char *a = sid_string(s); size_t n = strlen(a);
-    char *r = (char *)tt_local_alloc(n + 1, false); memcpy(r, a, n + 1); free(a);
+    char *r = (char *)tt_local_alloc(n + 1, false);
+    if (!r) { free(a); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    memcpy(r, a, n + 1); free(a);
     *out = r;
+    tt_set_last_error(0);
     return TRUE;
 }
 

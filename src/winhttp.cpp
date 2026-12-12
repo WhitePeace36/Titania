@@ -2422,11 +2422,13 @@ static WINAPI BOOL tt_WinHttpTimeFromSystemTime(const tt_systemtime *st, WCHAR *
     char b[64]; tt_http_format_date(st, b);
     size_t i = 0; for (; b[i] && i < 61; i++) out[i] = (WCHAR)b[i];
     out[i] = 0;
+    tt_set_last_error(0);   /* WinHTTP reports ERROR_SUCCESS on success */
     return TRUE;
 }
 static WINAPI BOOL tt_WinHttpTimeToSystemTime(const WCHAR *s, tt_systemtime *st)
 {
     if (!s || !st || !tt_http_parse_date(u8(s).c_str(), st)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_set_last_error(0);
     return TRUE;
 }
 

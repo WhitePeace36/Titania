@@ -60,7 +60,10 @@ static WINAPI BOOL tt_ConvertStringSidToSidA(const char *s, void **out)
     const char *p = s;
     if (!sddl_sid(p, &b) || *p) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
     DWORD l = sid_len(b.b);
-    *out = tt_local_alloc(l, false); memcpy(*out, b.b, l);
+    void *m = tt_local_alloc(l, false);
+    if (!m) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    memcpy(m, b.b, l); *out = m;
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_ConvertStringSidToSidW(const WCHAR *s, void **out)
@@ -238,6 +241,7 @@ static BOOL sddl_to_sd(const char *s, DWORD rev, void **out, ULONG *len)
     memcpy(b, sd.data(), sd.size());
     *out = b;
     if (len) *len = (ULONG)sd.size();
+    tt_set_last_error(0);   /* Windows' SDDL converters end with SetLastError(err), ERROR_SUCCESS included */
     return TRUE;
 }
 static WINAPI BOOL tt_ConvertStringSecurityDescriptorToSecurityDescriptorA(const char *s, DWORD rev, void **out, ULONG *len) { return sddl_to_sd(s, rev, out, len); }

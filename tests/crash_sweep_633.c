@@ -721,6 +721,16 @@ static void test_jscript_fixes(void)
         g_site_errs = 0;
         CHECK(parse->lpVtbl->ParseScriptText(parse, L"var s = '('; if (s) /[(]/.test(s); while (0) /[(]/;", NULL, NULL, NULL, 0, 0, 0, NULL, NULL) == S_OK &&
               !g_site_errs, "JScript regex after an if/while condition");
+        {   /* the regex is the whole if body: the statement after it still runs */
+            VARIANT yv;
+            VariantInit(&yv);
+            g_site_errs = 0;
+            CHECK(parse->lpVtbl->ParseScriptText(parse, L"var y = 0; if (0) /[(]/.test(s); y = 1; if (y) { var z = /[}]/; }", NULL, NULL, NULL, 0, 0, 0, NULL, NULL) == S_OK &&
+                  !g_site_errs, "JScript if body that is a regex statement");
+            CHECK(parse->lpVtbl->ParseScriptText(parse, L"y", NULL, NULL, NULL, 0, 0, SCRIPTTEXT_ISEXPRESSION, &yv, NULL) == S_OK &&
+                  V_VT(&yv) == VT_I4 && V_I4(&yv) == 1, "JScript statement after a regex if body runs (y == 1)");
+            VariantClear(&yv);
+        }
         /* a site that does not take the error (E_FAIL): the error itself, not SCRIPT_E_REPORTED */
         g_site_ret = E_FAIL;
         g_site_errs = 0;

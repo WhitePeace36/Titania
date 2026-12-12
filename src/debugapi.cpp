@@ -2044,7 +2044,9 @@ void tt_dr_trap(CONTEXT *c, const void *siginfo)
         if (data >= 1 && data <= 4) dr6 |= 1u << (data - 1);
     } else dr6 |= 0x4000;   /* BS */
     tt_thread *t = tt_thread_has_teb() ? tt_current() : NULL;
-    if (t) { t->dr6 = dr6; tt_dr_get(t, c); }
+    /* Windows' kernel hands the debug registers to a context only while one is armed (DebugActive): a trap-flag step
+     * of a thread without breakpoints reports Dr6 0, no BS (oracle) */
+    if (t) { t->dr6 = (t->dr7 & 0xFFu) ? dr6 : 0; tt_dr_get(t, c); }
     else c->Dr6 = dr6;
 #ifdef __x86_64__
     c->ContextFlags |= CONTEXT_AMD64 | 0x10;

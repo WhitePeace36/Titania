@@ -457,6 +457,7 @@ static WINAPI BOOL tt_ConvertSecurityDescriptorToStringSecurityDescriptorW(const
     for (size_t i = 0; i <= o.size(); i++) w[i] = (WCHAR)(BYTE)o.c_str()[i];
     *out = w;
     if (len) *len = (ULONG)o.size() + 1;
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_ConvertSecurityDescriptorToStringSecurityDescriptorA(const SD_ *sd, DWORD rev, DWORD what, char **out, ULONG *len)
@@ -468,6 +469,7 @@ static WINAPI BOOL tt_ConvertSecurityDescriptorToStringSecurityDescriptorA(const
     memcpy(a, o.c_str(), o.size() + 1);
     *out = a;
     if (len) *len = (ULONG)o.size() + 1;
+    tt_set_last_error(0);
     return TRUE;
 }
 

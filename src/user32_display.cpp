@@ -1189,6 +1189,8 @@ WINAPI int tt_user32::tt_GetSystemMetrics(int i)
     case 80: return tt_wl_monitor_count();             /* SM_CMONITORS */
     case 81: return 1;                                 /* SM_SAMEDISPLAYFORMAT */
     case 82: return 1;                                 /* SM_IMMENABLED */
+    case 87: tt_set_last_error(ERROR_FILE_NOT_FOUND); return 0;   /* SM_MEDIACENTER: Windows 10/11 look up the Media Center
+                                                                     * registry value, which is gone; its error stays (oracle) */
     case 92: return 4;                                 /* SM_CXPADDEDBORDER */
     case 0x1000: return 0;                             /* SM_REMOTESESSION */
     default:

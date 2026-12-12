@@ -1966,7 +1966,10 @@ BOOL tt_rthread_context_machine(tt_object *t, void *c, uint32_t size, uint32_t m
     /* a child that has not started (CREATE_SUSPENDED) has no broker yet: its initial context, as tt_rthread_context
      * reads it (bug: ERROR_ACCESS_DENIED for Wow64GetThreadContext on a new 32-bit child) */
     tt_spawn_shared *sh = t->u.thread.byid ? nullptr : t->u.thread.proc->u.process.shared;
-    if (machine == 0x14Cu && sh && sh->ctx_machine == machine && size >= 0x2CC && rthread_state_wait(t) == TT_MAIN_READY) {
+    /* wait for the child to publish its initial context before reading ctx_machine (bug: read first, a just-created
+     * 32-bit child still had 0 there and the call went to a broker that does not run yet: ERROR_ACCESS_DENIED) */
+    if (machine == 0x14Cu && sh && size >= 0x2CC && rthread_state_wait(t) == TT_MAIN_READY) {
+        if (sh->ctx_machine != machine) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }   /* not a thread of that kind */
         DWORD f;   /* ContextFlags (offset 0) stay as they are on both sides */
         memcpy(&f, c, sizeof f);
         if (!set) { x86_context_copy((uint8_t *)c, sh->ctx, f); return TRUE; }

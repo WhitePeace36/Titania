@@ -1271,7 +1271,8 @@ static LONG CALLBACK hw_veh(EXCEPTION_POINTERS *ep)
     if (ep->ExceptionRecord->ExceptionCode != EXCEPTION_SINGLE_STEP) return EXCEPTION_CONTINUE_SEARCH;
     if ((c->Dr6 & 1) && (void *)PC(*c) == hw_target) { hw_hits++; c->EFlags |= 0x10000; return EXCEPTION_CONTINUE_EXECUTION; }   /* RF: run it once */
     if (c->Dr6 & 2) { data_hits++; return EXCEPTION_CONTINUE_EXECUTION; }
-    if (c->Dr6 & 0x4000) { tf_hits++; CHECK(!(c->EFlags & 0x100)); return EXCEPTION_CONTINUE_EXECUTION; }
+    /* the trap flag with no breakpoint armed: Windows reports the debug registers 0 (no BS; oracle p7.exc.tf_single_step) */
+    if (!(c->Dr7 & 0xFF)) { tf_hits++; CHECK(!(c->EFlags & 0x100) && c->Dr6 == 0); return EXCEPTION_CONTINUE_EXECUTION; }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 static int __attribute__((noinline)) hw_fn(int x) { __asm__ volatile(""); return x + 1; }

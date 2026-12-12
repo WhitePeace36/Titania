@@ -1977,6 +1977,7 @@ bool compress_raw_algo(DWORD algo, const uint8_t *in, size_t in_size, uint32_t l
     case COMP_ALG_MSZIP:       return mszip_compress_raw(in, in_size, level, out);
     case COMP_ALG_XPRESS:      return xpress_compress_raw(in, in_size, level, out);
     case COMP_ALG_XPRESS_HUFF: return xhuff_compress_raw(in, in_size, level, out);
+    case COMP_ALG_LZMS:        return tt_lzms_compress(in, in_size, level != 0, out);
     default:                   return false;
     }
 }
@@ -1991,16 +1992,20 @@ bool decompress_raw_algo(DWORD algo, const uint8_t *in, size_t in_size, size_t m
     case COMP_ALG_MSZIP:       return mszip_decompress_raw(in, in_size, max_out, out, err);
     case COMP_ALG_XPRESS:      return xpress_decompress_raw(in, in_size, max_out, out, err);
     case COMP_ALG_XPRESS_HUFF: return xhuff_decompress_raw(in, in_size, max_out, out, err);
+    case COMP_ALG_LZMS:        /* an LZMS block does not record its size: max_out is the exact size */
+        if (tt_lzms_decompress(in, in_size, max_out, out)) return true;
+        *err = COMP_ERR_BAD_BUFFER;
+        return false;
     default:                   *err = COMP_ERR_NOT_SUPPORTED; return false;
     }
 }
 
 /*
  * Buffer Mode container (24-byte header + framed raw blocks; COMPRESS_RAW uses the direct
- * interoperable [MS-MCI] MSZIP and [MS-XCA] XPRESS / XPRESS_HUFF wire formats):
+ * interoperable [MS-MCI] MSZIP, [MS-XCA] XPRESS / XPRESS_HUFF and LZMS (src/lzms.cpp) wire formats):
  *   0..3:   0x0A, 0x51, 0xE5, 0xC0 (signature)
  *   4..5:   uint16_t hdr_size = 0x0018 (24)
- *   6:      uint8_t  algo (2=MSZIP, 3=XPRESS, 4=XPRESS_HUFF)
+ *   6:      uint8_t  algo (2=MSZIP, 3=XPRESS, 4=XPRESS_HUFF, 5=LZMS)
  *   7:      uint8_t  flags = 0
  *   8..15:  uint64_t total_uncomp
  *   16..19: uint32_t block_size
@@ -2169,10 +2174,6 @@ BOOL create_comp_obj(DWORD algorithm, COMPRESS_ALLOCATION_ROUTINES_ *routines, v
     DWORD base_algo = algorithm & 0xFFu;
     if (base_algo == COMP_ALG_INVALID || base_algo > COMP_ALG_LZMS) {
         tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    if (base_algo == COMP_ALG_LZMS) {
-        tt_set_last_error(COMP_ERR_NOT_SUPPORTED);
         return FALSE;
     }
 
@@ -2504,8 +2505,11 @@ static WINAPI BOOL tt_Decompress(void *DecompressorHandle, const void *Compresse
 
     std::vector<uint8_t> out;
     DWORD err = COMP_ERR_BAD_BUFFER;
+    /* raw LZMS decodes exactly UncompressedBufferSize bytes (the caller keeps the original size) */
+    size_t raw_max = obj->algo == COMP_ALG_LZMS ? (size_t)UncompressedBufferSize : COMP_MAX_IO_SIZE;
+    if (raw_max > COMP_MAX_IO_SIZE) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
     bool ok = obj->raw
-        ? decompress_raw_algo(obj->algo, (const uint8_t *)CompressedData, (size_t)CompressedDataSize, COMP_MAX_IO_SIZE, out, &err)
+        ? decompress_raw_algo(obj->algo, (const uint8_t *)CompressedData, (size_t)CompressedDataSize, raw_max, out, &err)
         : decompress_buffer_mode(obj->algo, (const uint8_t *)CompressedData, (size_t)CompressedDataSize, COMP_MAX_IO_SIZE, out, &err);
     if (!ok) {
         tt_set_last_error(err);

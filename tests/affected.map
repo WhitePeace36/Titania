@@ -241,6 +241,7 @@ src/crypto.cpp          ^(wintrust_cryptnet|crypt32|bcrypt|ncrypt|security|expor
 src/crypto_capi_rsa.inc ^(wintrust_cryptnet|crypt32|bcrypt|ncrypt|security|export_parity|builtin|realgame_gw2_cef_466)\b
 src/gamingtcui.cpp      ^(wintrust_cryptnet|export_parity|builtin)\b
 src/cabinet.cpp         ^(dbghelp|msi|p3_ntdll_452|export_parity|builtin)\b
+src/lzms.cpp            ^(dbghelp)\b
 src/rstrtmgr.cpp        ^(msi|export_parity|builtin)\b
 src/wer.cpp             ^(dbghelp|export_parity|builtin)\b
 src/coremessaging.cpp   ^(propsys|eat_sparse_p3_470|comrt|export_parity|builtin)\b

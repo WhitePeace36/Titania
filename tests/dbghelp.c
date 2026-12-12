@@ -1133,6 +1133,72 @@ static void test_cabinet_roundtrip(
     CHECK(!pCloseD(hd) && GetLastError() == ERROR_INVALID_HANDLE);
 }
 
+/* LZMS block mode (COMPRESS_RAW): the block does not record its size, Decompress gets the exact original size */
+static void test_cabinet_lzms_raw(pfn_CreateCompressor pCreateC, pfn_Compress pCompress, pfn_CloseCompressor pCloseC,
+                                  pfn_CreateDecompressor pCreateD, pfn_Decompress pDecompress, pfn_CloseDecompressor pCloseD,
+                                  const BYTE *big, SIZE_T big_len)
+{
+    COMPRESSOR_HANDLE hc = NULL;
+    DECOMPRESSOR_HANDLE hd = NULL;
+    CHECK(pCreateC(COMPRESS_ALGORITHM_LZMS | COMPRESS_RAW, NULL, &hc) && hc);
+    CHECK(pCreateD(COMPRESS_ALGORITHM_LZMS | COMPRESS_RAW, NULL, &hd) && hd);
+    BYTE *src = (BYTE *)malloc(big_len), *cbuf = (BYTE *)malloc(big_len * 2 + 64), *ubuf = (BYTE *)malloc(big_len + 64);
+    CHECK(src && cbuf && ubuf);
+    if (!hc || !hd || !src || !cbuf || !ubuf) goto out;
+    /* x86-like code (E8 calls to a few shared targets) exercises the address filter */
+    for (SIZE_T i = 0; i < big_len; i++) src[i] = big[i];
+    for (SIZE_T i = 64; i + 5 < big_len / 2; i += 9) {
+        DWORD rel = (DWORD)(0x4000 - i);
+        src[i] = 0xE8;
+        memcpy(src + i + 1, &rel, 4);
+    }
+    static const SIZE_T sizes[] = { 0, 1, 2, 3, 17, 18, 100, 4096, 98304 };
+    for (size_t k = 0; k < sizeof(sizes) / sizeof(sizes[0]); k++) {
+        SIZE_T n = sizes[k] <= big_len ? sizes[k] : big_len, c = 0, u = 0;
+        CHECK(pCompress(hc, src, n, cbuf, big_len * 2 + 64, &c) && c >= 4 && !(c & 1));
+        memset(ubuf, 0xCC, n + 64);
+        CHECK(pDecompress(hd, cbuf, c, ubuf, n, &u) && u == n && !memcmp(ubuf, src, n));
+        if (n == 98304) CHECK(c < n);
+    }
+    {
+        SIZE_T n = 4096, c = 0, u = 0;
+        CHECK(pCompress(hc, src, n, cbuf, big_len * 2 + 64, &c));
+        /* too small an output buffer for the compressed block */
+        SIZE_T c2 = 0;
+        SetLastError(0);
+        CHECK(!pCompress(hc, src, n, cbuf, c - 1, &c2) && GetLastError() == ERROR_INSUFFICIENT_BUFFER && c2 == c);
+        /* truncated, odd-sized, too short and junk blocks */
+        SetLastError(0);
+        CHECK(!pDecompress(hd, cbuf, c / 2 & ~(SIZE_T)1, ubuf, n, &u) && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER);
+        SetLastError(0);
+        CHECK(!pDecompress(hd, cbuf, c - 1, ubuf, n, &u) && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER);
+        SetLastError(0);
+        CHECK(!pDecompress(hd, cbuf, 2, ubuf, n, &u) && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER);
+        SetLastError(0);
+        CHECK(!pDecompress(hd, big, 64, ubuf, n, &u) && GetLastError() == ERROR_BAD_COMPRESSION_BUFFER);
+        /* a claimed size above the 256 MiB limit fails without allocating it */
+        SetLastError(0);
+        CHECK(!pDecompress(hd, cbuf, c, ubuf, (SIZE_T)1 << 30, &u) && GetLastError() == ERROR_NOT_ENOUGH_MEMORY);
+        /* bit flips and wrong sizes: success or ERROR_BAD_COMPRESSION_BUFFER, never a crash or hang */
+        DWORD rng = 0xC0FFEEu;
+        BYTE *fz = (BYTE *)malloc(c);
+        for (int it = 0; fz && it < 2000; it++) {
+            memcpy(fz, cbuf, c);
+            for (int f = 0; f <= it % 6; f++) { rng = rng * 1664525u + 1013904223u; fz[(rng >> 8) % c] ^= (BYTE)(1 + (rng >> 24) % 255); }
+            SetLastError(0);
+            BOOL ok = pDecompress(hd, fz, c, ubuf, n + (it % 3) * 32, &u);
+            CHECK(ok || GetLastError() == ERROR_BAD_COMPRESSION_BUFFER);
+        }
+        free(fz);
+    }
+out:
+    free(src);
+    free(cbuf);
+    free(ubuf);
+    if (hc) CHECK(pCloseC(hc));
+    if (hd) CHECK(pCloseD(hd));
+}
+
 static void test_cabinet_compress(void)
 {
     HMODULE cab = LoadLibraryA("cabinet.dll");
@@ -1200,6 +1266,7 @@ static void test_cabinet_compress(void)
             COMPRESS_ALGORITHM_XPRESS | COMPRESS_RAW,
             COMPRESS_ALGORITHM_XPRESS_HUFF,
             COMPRESS_ALGORITHM_XPRESS_HUFF | COMPRESS_RAW,
+            COMPRESS_ALGORITHM_LZMS,
         };
         for (size_t i = 0; i < sizeof(algos) / sizeof(algos[0]); i++) {
             int is_mszip_raw = (algos[i] == (COMPRESS_ALGORITHM_MSZIP | COMPRESS_RAW));
@@ -1440,8 +1507,7 @@ static void test_cabinet_compress(void)
             CHECK(pCloseC(hbad));
             hbad = NULL;
         }
-        SetLastError(0);
-        CHECK(!pCreateC(COMPRESS_ALGORITHM_LZMS, NULL, &hbad) && GetLastError() == ERROR_NOT_SUPPORTED);
+        test_cabinet_lzms_raw(pCreateC, pCompress, pCloseC, pCreateD, pDecompress, pCloseD, big_buf, 98304);
         SetLastError(0);
         CHECK(!pCreateC(COMPRESS_ALGORITHM_MSZIP | 0x40000000u, NULL, &hbad) && GetLastError() == ERROR_INVALID_PARAMETER);
     }

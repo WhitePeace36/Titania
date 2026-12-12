@@ -12424,13 +12424,16 @@ static bool js_read_balanced(const std::u16string &code, size_t &i, char16_t ope
         if (c == '"' || c == '\'') { q = c; continue; }
         if (c == '/' && i + 1 < n && code[i + 1] == '/') { while (i < n && code[i] != '\n') i++; continue; }
         if (c == '/' && i + 1 < n && code[i + 1] == '*') { i += 2; while (i + 1 < n && !(code[i] == '*' && code[i + 1] == '/')) i++; if (i + 1 < n) i++; continue; }
+        if (c == '/') { size_t r = script_skip_js_regex(code, i); if (r != std::u16string::npos) { i = r; continue; } }
         if (c == open_c) d++;
         else if (c == close_c) { if (--d == 0) { if (inner) *inner = code.substr(start, i - start); i++; return true; } }
     }
     return false;
 }
 
-static std::u16string js_read_stmt(const std::u16string &code, size_t &i, int depth = 0)
+/* cond_close: index of the ')' closing the if/while/for/with condition this statement is the body of; a '/'
+ * right after it starts a regex (the js_validate_compile rule) */
+static std::u16string js_read_stmt(const std::u16string &code, size_t &i, int depth = 0, size_t cond_close = std::u16string::npos)
 {
     if (depth > 48) { i = code.size(); return u""; }
     js_skip_ws_comments(code, i);
@@ -12451,7 +12454,7 @@ static std::u16string js_read_stmt(const std::u16string &code, size_t &i, int de
         while (i < n && script_is_ident_char(code[i])) i++;
         std::u16string hdr;
         if (js_read_balanced(code, i, '(', ')', &hdr)) {
-            (void)js_read_stmt(code, i, depth + 1);
+            (void)js_read_stmt(code, i, depth + 1, i - 1);
             if (is_if) {
                 size_t save = i;
                 js_skip_ws_comments(code, i);
@@ -12474,6 +12477,12 @@ static std::u16string js_read_stmt(const std::u16string &code, size_t &i, int de
         if (c == '"' || c == '\'') { q = c; i++; continue; }
         if (c == '/' && i + 1 < n && code[i + 1] == '/') { while (i < n && code[i] != '\n') i++; continue; }
         if (c == '/' && i + 1 < n && code[i + 1] == '*') { i += 2; while (i + 1 < n && !(code[i] == '*' && code[i + 1] == '/')) i++; i = (i + 1 < n) ? i + 2 : n; continue; }
+        if (c == '/') {   /* brackets and quotes inside a regex literal are not structure */
+            size_t p = i;
+            while (p > 0 && (code[p - 1] == ' ' || code[p - 1] == '\t' || code[p - 1] == '\r' || code[p - 1] == '\n')) p--;
+            size_t r = script_skip_js_regex(code, i, p > 0 && p - 1 == cond_close);
+            if (r != std::u16string::npos) { i = r + 1; continue; }
+        }
         if (c == '(') par++; else if (c == ')' && par > 0) par--;
         else if (c == '[') brk++; else if (c == ']' && brk > 0) brk--;
         else if (c == '{') brc++; else if (c == '}' && brc > 0) brc--;
@@ -13608,7 +13617,7 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
             i += 2;
             std::u16string cond_s;
             if (js_read_balanced(code, i, '(', ')', &cond_s)) {
-                std::u16string then_s = js_read_stmt(code, i);
+                std::u16string then_s = js_read_stmt(code, i, 0, i - 1);
                 std::u16string else_s;
                 size_t save = i;
                 js_skip_ws_comments(code, i);
@@ -13633,7 +13642,7 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
             i += 5;
             std::u16string cond_s;
             if (js_read_balanced(code, i, '(', ')', &cond_s)) {
-                std::u16string body_s = js_read_stmt(code, i);
+                std::u16string body_s = js_read_stmt(code, i, 0, i - 1);
                 for (int iter = 0; iter < 100000; iter++) {
                     VARIANT cv; tt_VariantInit(&cv);
                     HRESULT hr = script_eval_expr(scope, st, cond_s, &cv, depth + 1);
@@ -13685,7 +13694,7 @@ static HRESULT script_eval_block_flow(ScriptDispatchObj *scope, const std::share
             i += 3;
             std::u16string hdr;
             if (js_read_balanced(code, i, '(', ')', &hdr)) {
-                std::u16string body_s = js_read_stmt(code, i);
+                std::u16string body_s = js_read_stmt(code, i, 0, i - 1);
                 std::vector<std::u16string> hparts;
                 script_split_top(hdr, ';', hparts, false);
                 if (hparts.size() == 3) {

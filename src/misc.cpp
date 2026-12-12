@@ -462,14 +462,16 @@ static WINAPI LPWSTR *tt_CommandLineToArgvW(LPCWSTR cl, int *argc)
         self[l < MAX_PATH ? l : MAX_PATH] = 0;
         size_t n = tt_wcslen(self);
         WCHAR **argv = (WCHAR **)tt_local_alloc(sizeof(WCHAR *) * 2 + (n + 1) * 2, false);
+        if (!argv) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
         argv[0] = (WCHAR *)(argv + 2); memcpy(argv[0], self, (n + 1) * 2); argv[1] = NULL;
         *argc = 1;
+        tt_set_last_error(0);   /* Windows reports success as 0 (oracle) */
         return argv;
     }
     /* the caller frees the result with LocalFree. Bug: "" inside quotes stayed inside (the UCRT's rule), so
      * "a""b c" was one argument where Windows makes two, and """ outside quotes opened a quoted string */
     WCHAR **argv = tt_cmdline_to_argv(cl, false, argc, local_alloc_fixed, NULL);
-    if (!argv) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+    tt_set_last_error(argv ? 0 : ERROR_NOT_ENOUGH_MEMORY);
     return argv;
 }
 static WINAPI BOOL tt_IsUserAnAdmin(void) { return tt_elevated; }

@@ -215,6 +215,9 @@ HANDLE tt_file::create_file(const char *wpath, DWORD acc, DWORD share, DWORD dis
 }
 static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD disp, DWORD flags, bool strict_trunc)
 {
+    /* a successful open reports 0 (ERROR_ALREADY_EXISTS where the path below says so), device opens (NUL, console,
+     * pipes, mailslots, HID, COM, disks) included: Windows sets it after every NtCreateFile success */
+    tt_set_last_error(0);
     /* a DOS device name ("NUL", "C:\\dir\\nul", "CON", "COM1:", "CONIN$"; Windows 11 rules, rtl_path.cpp), the same
      * name GetFullPathName gives. (Bug: only bare "NUL" was known, so CreateFile("C:\\dir\\nul"), "CON" or "nul:"
      * made host files while GetFullPathName named the device.) */
@@ -1231,7 +1234,7 @@ static WINAPI DWORD tt_SetFilePointer(HANDLE h, LONG lo, LONG *hi, DWORD method)
     LONGLONG d = hi ? ((LONGLONG)*hi << 32) | (DWORD)lo : lo, np;
     if (!tt_SetFilePointerEx(h, d, &np, method)) return 0xFFFFFFFF;
     if (hi) *hi = (LONG)(np >> 32);
-    tt_set_last_error(0);
+    if ((DWORD)np == 0xFFFFFFFF) tt_set_last_error(0);   /* tells a valid INVALID_SET_FILE_POINTER apart; else GLE stays */
     return (DWORD)np;
 }
 static WINAPI BOOL tt_GetFileSizeEx(HANDLE h, LONGLONG *sz)
