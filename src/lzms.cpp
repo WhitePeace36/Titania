@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <new>
 
 namespace {
 
@@ -222,10 +223,12 @@ void rep_push_explicit(T q[4])
 
 constexpr int32_t X86_ID_WINDOW = 65535, X86_MAX_TRANSLATION = 1023;
 
-void x86_filter(uint8_t *data, size_t size, bool undo)
+/* false only when its 256 KiB table cannot be allocated */
+bool x86_filter(uint8_t *data, size_t size, bool undo)
 {
-    if (size <= 17) return;
-    std::unique_ptr<int32_t[]> last_use(new int32_t[65536]);
+    if (size <= 17) return true;
+    std::unique_ptr<int32_t[]> last_use(new (std::nothrow) int32_t[65536]);
+    if (!last_use) return false;
     for (int i = 0; i < 65536; i++) last_use[i] = -X86_ID_WINDOW - 1;
     int32_t last_x86 = -X86_MAX_TRANSLATION - 1;
     const size_t tail = size - 16;          /* no opcode in the last 16 bytes is translated */
@@ -264,6 +267,7 @@ void x86_filter(uint8_t *data, size_t size, bool undo)
         last_use[target] = i;
         p += nbytes + 4;
     }
+    return true;
 }
 
 /* ---- decoder ---- */
@@ -352,12 +356,11 @@ struct DecodeState {
 
 } // namespace
 
-bool tt_lzms_decompress(const uint8_t *in, size_t in_size, size_t out_size, std::vector<uint8_t> &out)
+bool tt_lzms_decompress(const uint8_t *in, size_t in_size, uint8_t *o, size_t out_size)
 {
-    out.clear();
     if ((in_size & 1) || in_size < 4 || out_size > MAX_BLOCK) return false;
-    out.resize(out_size);
-    std::unique_ptr<DecodeState> st(new DecodeState(out_size));
+    std::unique_ptr<DecodeState> st(new (std::nothrow) DecodeState(out_size));
+    if (!st) return false;
     Model &m = st->m;
     Codes &cd = st->codes;
     RangeIn rc(in, in_size);
@@ -365,7 +368,6 @@ bool tt_lzms_decompress(const uint8_t *in, size_t in_size, size_t out_size, std:
     uint32_t lz_q[4] = { 1, 2, 3, 4 };
     uint64_t delta_q[4] = { 1, 2, 3, 4 };   /* power << 32 | raw offset */
     unsigned prev = 0;                      /* previous item: 0 literal, 1 LZ, 2 delta */
-    uint8_t *o = out.data();
     size_t pos = 0;
     while (pos < out_size) {
         /* The forwards and backwards streams never overlap in a valid block (2 units of range-coder
@@ -421,8 +423,7 @@ bool tt_lzms_decompress(const uint8_t *in, size_t in_size, size_t out_size, std:
             o[pos] = (uint8_t)(o[pos - offset] + o[pos - span] - o[pos - offset - span]);
     }
     if (rc.pos + (bs.used_bits + 15) / 16 * 2 > in_size + 4) return false;
-    x86_filter(o, out_size, true);
-    return true;
+    return x86_filter(o, out_size, true);
 }
 
 /* ---- encoder ---- */
@@ -512,9 +513,10 @@ bool tt_lzms_compress(const uint8_t *in, size_t n, bool max_effort, std::vector<
     out.clear();
     if (n > MAX_BLOCK) return false;
     std::vector<uint8_t> buf(in, in + n);
-    x86_filter(buf.data(), n, false);
+    if (!x86_filter(buf.data(), n, false)) return false;
     const uint8_t *d = buf.data();
-    std::unique_ptr<EncodeState> st(new EncodeState(n));
+    std::unique_ptr<EncodeState> st(new (std::nothrow) EncodeState(n));
+    if (!st) return false;
     Model &m = st->m;
     Codes &cd = st->codes;
     RangeOut rc(out);

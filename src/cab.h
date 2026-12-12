@@ -67,6 +67,7 @@ bool tt_xca_compress(unsigned format, const uint8_t *in, size_t n, bool max_effo
 tt_xca_result tt_xca_decompress(unsigned format, const uint8_t *in, size_t n, size_t max_out, std::vector<uint8_t> &out);
 
 /* LZMS raw blocks (src/lzms.cpp) of the Compression API's COMPRESS_ALGORITHM_LZMS. A block does not record its
- * size: decompress yields exactly out_size bytes (<= 1 GiB); false on corrupt or truncated data. */
+ * size: decompress writes exactly out_size bytes (<= 1 GiB) to out (garbage on failure); false on corrupt or
+ * truncated data, or when its small working state cannot be allocated. */
 bool tt_lzms_compress(const uint8_t *in, size_t n, bool max_effort, std::vector<uint8_t> &out);
-bool tt_lzms_decompress(const uint8_t *in, size_t in_size, size_t out_size, std::vector<uint8_t> &out);
+bool tt_lzms_decompress(const uint8_t *in, size_t in_size, uint8_t *out, size_t out_size);

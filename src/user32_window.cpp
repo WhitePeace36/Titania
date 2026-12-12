@@ -761,7 +761,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     pthread_mutex_unlock(&win_lock);
     tt_xwin_free(h);
     tt_imm_window_destroyed();
-    if (how == DESTROY_CALL && !tt_is_child(w) && !w->message_only) tt_set_last_error(0);   /* as its creation (oracle): a top-level window's DestroyWindow clears the error, a child's leaves it */
+    if (how == DESTROY_CALL && !tt_is_child(w) && !w->message_only) tt_set_last_error(0);   /* as its creation (oracle p6.ui.comctl32.TreeView/TabControl.get_count): a top-level window's DestroyWindow clears the error, a child's leaves it */
     return TRUE;
 }
 bool tt_thread_has_window(HWND except)

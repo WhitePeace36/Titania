@@ -1992,10 +1992,14 @@ bool decompress_raw_algo(DWORD algo, const uint8_t *in, size_t in_size, size_t m
     case COMP_ALG_MSZIP:       return mszip_decompress_raw(in, in_size, max_out, out, err);
     case COMP_ALG_XPRESS:      return xpress_decompress_raw(in, in_size, max_out, out, err);
     case COMP_ALG_XPRESS_HUFF: return xhuff_decompress_raw(in, in_size, max_out, out, err);
-    case COMP_ALG_LZMS:        /* an LZMS block does not record its size: max_out is the exact size */
-        if (tt_lzms_decompress(in, in_size, max_out, out)) return true;
-        *err = COMP_ERR_BAD_BUFFER;
-        return false;
+    case COMP_ALG_LZMS: {      /* an LZMS block does not record its size: max_out is the exact size */
+        /* nothrow scratch: a tiny corrupt block may claim 256 MiB (-fno-exceptions: a failed vector allocation aborts) */
+        std::unique_ptr<uint8_t, decltype(&free)> buf((uint8_t *)malloc(max_out ? max_out : 1), &free);
+        if (!buf) { *err = COMP_ERR_NOT_ENOUGH_MEMORY; return false; }
+        if (!tt_lzms_decompress(in, in_size, buf.get(), max_out)) { *err = COMP_ERR_BAD_BUFFER; return false; }
+        out.assign(buf.get(), buf.get() + max_out);
+        return true;
+    }
     default:                   *err = COMP_ERR_NOT_SUPPORTED; return false;
     }
 }
@@ -2503,13 +2507,23 @@ static WINAPI BOOL tt_Decompress(void *DecompressorHandle, const void *Compresse
         if (!work.ptr) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
     }
 
+    /* raw LZMS decodes exactly UncompressedBufferSize bytes (the caller keeps the original size), in place */
+    if (obj->raw && obj->algo == COMP_ALG_LZMS) {
+        DWORD lerr = 0;
+        if (UncompressedBufferSize > COMP_MAX_IO_SIZE) lerr = COMP_ERR_NOT_ENOUGH_MEMORY;
+        else if (UncompressedBufferSize && !tt_mem_writable(UncompressedBuffer, (size_t)UncompressedBufferSize)) lerr = COMP_ERR_NOACCESS;
+        else if (!tt_lzms_decompress((const uint8_t *)CompressedData, (size_t)CompressedDataSize, (uint8_t *)UncompressedBuffer,
+                                     (size_t)UncompressedBufferSize)) lerr = COMP_ERR_BAD_BUFFER;
+        else if (!UncompressedBuffer) { *UncompressedDataSize = 0; lerr = COMP_ERR_INSUFFICIENT_BUF; }
+        else *UncompressedDataSize = UncompressedBufferSize;
+        if (lerr) tt_set_last_error(lerr);
+        return !lerr;
+    }
+
     std::vector<uint8_t> out;
     DWORD err = COMP_ERR_BAD_BUFFER;
-    /* raw LZMS decodes exactly UncompressedBufferSize bytes (the caller keeps the original size) */
-    size_t raw_max = obj->algo == COMP_ALG_LZMS ? (size_t)UncompressedBufferSize : COMP_MAX_IO_SIZE;
-    if (raw_max > COMP_MAX_IO_SIZE) { tt_set_last_error(COMP_ERR_NOT_ENOUGH_MEMORY); return FALSE; }
     bool ok = obj->raw
-        ? decompress_raw_algo(obj->algo, (const uint8_t *)CompressedData, (size_t)CompressedDataSize, raw_max, out, &err)
+        ? decompress_raw_algo(obj->algo, (const uint8_t *)CompressedData, (size_t)CompressedDataSize, COMP_MAX_IO_SIZE, out, &err)
         : decompress_buffer_mode(obj->algo, (const uint8_t *)CompressedData, (size_t)CompressedDataSize, COMP_MAX_IO_SIZE, out, &err);
     if (!ok) {
         tt_set_last_error(err);

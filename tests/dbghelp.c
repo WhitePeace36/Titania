@@ -1056,7 +1056,7 @@ typedef BOOL (WINAPI *pfn_CloseCompressor)(COMPRESSOR_HANDLE);
 typedef BOOL (WINAPI *pfn_CreateDecompressor)(DWORD, PCOMPRESS_ALLOCATION_ROUTINES, PDECOMPRESSOR_HANDLE);
 typedef BOOL (WINAPI *pfn_SetDecompressorInformation)(DECOMPRESSOR_HANDLE, COMPRESS_INFORMATION_CLASS, PVOID, SIZE_T);
 typedef BOOL (WINAPI *pfn_QueryDecompressorInformation)(DECOMPRESSOR_HANDLE, COMPRESS_INFORMATION_CLASS, PVOID, SIZE_T);
-typedef BOOL (WINAPI *pfn_Decompress)(DECOMPRESSOR_HANDLE, PVOID, SIZE_T, PVOID, SIZE_T, PSIZE_T);
+typedef BOOL (WINAPI *pfn_Decompress)(DECOMPRESSOR_HANDLE, LPCVOID, SIZE_T, PVOID, SIZE_T, PSIZE_T);
 typedef BOOL (WINAPI *pfn_ResetDecompressor)(DECOMPRESSOR_HANDLE);
 typedef BOOL (WINAPI *pfn_CloseDecompressor)(DECOMPRESSOR_HANDLE);
 
@@ -1195,6 +1195,80 @@ out:
     free(src);
     free(cbuf);
     free(ubuf);
+    if (hc) CHECK(pCloseC(hc));
+    if (hd) CHECK(pCloseD(hd));
+}
+
+/* A raw LZMS block made by wimlib 1.14.4 (wimlib_compress, level 50) from lzms_fixture_input(): text repeats
+ * plus E8/E9 rel32 targets for the x86 filter. Independent of Titania's encoder. */
+#define LZMS_FIXTURE_LEN 512
+static const unsigned char lzms_wimlib_block[] = {
+    0x04, 0x00, 0x32, 0xf9, 0x3c, 0xe8, 0x98, 0x40, 0x6b, 0x89, 0xcd, 0x65, 0x94, 0x04, 0x6e, 0x8a,
+    0x03, 0x6b, 0x35, 0xcb, 0x15, 0xe2, 0x0e, 0xfb, 0x45, 0x42, 0x40, 0xc4, 0x00, 0x00, 0x90, 0xee,
+    0x85, 0x72, 0xb4, 0xfe, 0xd2, 0xcb, 0x11, 0x31, 0x34, 0xd2, 0x6a, 0x4d, 0x2f, 0xed, 0xc3, 0xa8,
+    0xc8, 0xca, 0x61, 0x3b, 0xbd, 0x4c, 0x0e, 0x03, 0x21, 0xad, 0x84, 0xf4, 0x92, 0x17, 0xe6, 0x42,
+    0x5a, 0x37, 0xe9, 0xe5, 0x23, 0xec, 0x8c, 0xb4, 0xd2, 0x97, 0xa5, 0x97, 0x62, 0x2a, 0x08, 0x00,
+    0xf4, 0x37, 0xd2, 0x9a, 0x4c, 0x2f, 0x2b, 0x2c, 0x55, 0x74, 0x32, 0xd2, 0xf2, 0x0e, 0x4e, 0x27,
+    0xd1, 0x53, 0x01, 0x00, 0x3c, 0x60, 0xa3, 0x83, 0xe4, 0xe9, 0x85, 0xb1, 0x59, 0xe6, 0x74, 0x20,
+    0x72, 0x65, 0x76, 0x6f, 0x20, 0x73, 0x70, 0x6d, 0x75, 0x6a, 0x20, 0x78, 0x6f, 0x66, 0x20, 0x6e,
+    0x77, 0x6f, 0x72, 0x62, 0x20, 0x6b, 0x63, 0x69, 0x75, 0x71, 0x20, 0x65, 0x68, 0x54,
+};
+
+static void lzms_fixture_input(BYTE *p)
+{
+    static const char t[] = "The quick brown fox jumps over the lazy dog. ";
+    for (unsigned i = 0; i < LZMS_FIXTURE_LEN; i++) p[i] = (BYTE)t[i % (sizeof(t) - 1)];
+    for (unsigned i = 40; i + 5 < 400; i += 23) {
+        DWORD rel = 0x1000u - i;
+        p[i] = (i & 1) ? 0xE9 : 0xE8;
+        memcpy(p + i + 1, &rel, 4);
+    }
+}
+
+/* wimlib interop, buffer-mode LZMS output buffers above 256 MiB, and a tiny stream claiming 256 MiB */
+static void test_cabinet_lzms_interop(pfn_CreateCompressor pCreateC, pfn_Compress pCompress, pfn_CloseCompressor pCloseC,
+                                      pfn_CreateDecompressor pCreateD, pfn_Decompress pDecompress, pfn_CloseDecompressor pCloseD)
+{
+    BYTE want[LZMS_FIXTURE_LEN], got[LZMS_FIXTURE_LEN + 16];
+    SIZE_T u = 0, c = 0;
+    DECOMPRESSOR_HANDLE hd = NULL;
+    lzms_fixture_input(want);
+    CHECK(pCreateD(COMPRESS_ALGORITHM_LZMS | COMPRESS_RAW, NULL, &hd) && hd);
+    if (hd) {
+        memset(got, 0xCC, sizeof(got));
+        CHECK(pDecompress(hd, lzms_wimlib_block, sizeof(lzms_wimlib_block), got, LZMS_FIXTURE_LEN, &u) &&
+              u == LZMS_FIXTURE_LEN && !memcmp(got, want, LZMS_FIXTURE_LEN) && got[LZMS_FIXTURE_LEN] == 0xCC);
+        CHECK(pCloseD(hd));
+    }
+
+    COMPRESSOR_HANDLE hc = NULL;
+    hd = NULL;
+    CHECK(pCreateC(COMPRESS_ALGORITHM_LZMS, NULL, &hc) && hc);
+    CHECK(pCreateD(COMPRESS_ALGORITHM_LZMS, NULL, &hd) && hd);
+    if (!hc || !hd) goto out;
+    {
+        BYTE cbuf[1024];
+        CHECK(pCompress(hc, want, LZMS_FIXTURE_LEN, cbuf, sizeof(cbuf), &c) && c > 24);
+        /* buffer mode records its size: an output buffer above the 256 MiB raw-mode limit is fine (only u bytes
+         * are written, so the claimed size may exceed the real allocation here) */
+        memset(got, 0, sizeof(got));
+        CHECK(pDecompress(hd, cbuf, c, got, (SIZE_T)1 << 30, &u) && u == LZMS_FIXTURE_LEN && !memcmp(got, want, u));
+
+        /* 36 bytes: header and one block claiming 256 MiB with a 4-byte junk payload; an error, not an abort */
+        BYTE bomb[36] = { 0x0A, 0x51, 0xE5, 0xC0, 0x18, 0x00, 0x05, 0x00 };
+        DWORD huge = 256u << 20, one = 1, four = 4;
+        memcpy(bomb + 8, &huge, 4);         /* total_uncomp (64-bit, high half 0) */
+        memcpy(bomb + 16, &huge, 4);        /* block_size */
+        memcpy(bomb + 20, &one, 4);         /* nblocks */
+        memcpy(bomb + 24, &huge, 4);        /* ulen */
+        memcpy(bomb + 28, &four, 4);        /* clen */
+        SetLastError(0);
+        u = 0;
+        BOOL ok = pDecompress(hd, bomb, sizeof(bomb), got, sizeof(got), &u);
+        DWORD gle = GetLastError();
+        CHECK(!ok && (gle == ERROR_BAD_COMPRESSION_BUFFER || gle == ERROR_NOT_ENOUGH_MEMORY));
+    }
+out:
     if (hc) CHECK(pCloseC(hc));
     if (hd) CHECK(pCloseD(hd));
 }
@@ -1508,6 +1582,7 @@ static void test_cabinet_compress(void)
             hbad = NULL;
         }
         test_cabinet_lzms_raw(pCreateC, pCompress, pCloseC, pCreateD, pDecompress, pCloseD, big_buf, 98304);
+        test_cabinet_lzms_interop(pCreateC, pCompress, pCloseC, pCreateD, pDecompress, pCloseD);
         SetLastError(0);
         CHECK(!pCreateC(COMPRESS_ALGORITHM_MSZIP | 0x40000000u, NULL, &hbad) && GetLastError() == ERROR_INVALID_PARAMETER);
     }
