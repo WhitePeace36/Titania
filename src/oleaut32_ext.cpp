@@ -152,7 +152,7 @@ static WINAPI HRESULT tt_VarDateFromUdateEx(UDATE_ *pudateIn, LCID lcid, ULONG d
     long extra_days = 0;
     if (!(dwFlags & 1 /* VAR_TIMEVALUEONLY */)) {
         long year = st.wYear;
-        if (year < 100) year += (year <= 29) ? 2000 : 1900;
+        if (year < 100) year += (year <= 49) ? 2000 : 1900;   /* Windows 1903+ two-digit cutoff */
         if (year < 100 || year > 9999) return E_INVALIDARG;
 
         /* Windows allows month/day/hour/minute/second rollover in VarDateFromUdate */

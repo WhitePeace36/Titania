@@ -228,23 +228,9 @@ uint32_t g_vrip_count = 0;
 uint32_t g_vtag_count = 0;
 
 /* Guest-accessible read-only MB_GetString table (11 standard button strings) */
-constexpr UINT MB_STRING_COUNT_ = 11u;
+constexpr UINT MB_STRING_COUNT_ = sizeof tt_mb_button_text / sizeof *tt_mb_button_text;
 uint32_t g_mb_strings_ready = 0;
 const WCHAR *g_mb_string_ptrs[MB_STRING_COUNT_] = {};
-
-static const char16_t *const k_mb_default_strings[MB_STRING_COUNT_] = {
-    u"OK",
-    u"Cancel",
-    u"&Abort",
-    u"&Retry",
-    u"&Ignore",
-    u"&Yes",
-    u"&No",
-    u"&Close",
-    u"Help",
-    u"&Try Again",
-    u"&Continue",
-};
 
 /* ---- Utility helpers ---- */
 template <class F>
@@ -438,7 +424,7 @@ static bool init_mb_strings_once(void)
         WCHAR *dst = (WCHAR *)page;
         for (UINT i = 0; i < MB_STRING_COUNT_; i++) {
             local_ptrs[i] = dst;
-            const char16_t *src = k_mb_default_strings[i];
+            const char16_t *src = tt_mb_button_text[i];
             while (*src) *dst++ = (WCHAR)*src++;
             *dst++ = 0;
         }

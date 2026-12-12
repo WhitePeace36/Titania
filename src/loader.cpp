@@ -1973,10 +1973,9 @@ extern "C" bool tt_lazy_export_dir(const void *addr, size_t len)
 /* user32's string bundle 51 (ids 800-815): the MessageBox button texts programs load with LoadString(user32, 800..810) */
 static std::vector<uint8_t> user32_button_strings()
 {
-    static const char16_t *const s[16] = { u"OK", u"Cancel", u"&Abort", u"&Retry", u"&Ignore", u"&Yes", u"&No", u"&Close",
-                                           u"Help", u"&Try Again", u"&Continue" };
     std::vector<uint8_t> b;
-    for (const char16_t *t : s) {
+    for (int i = 0; i < 16; i++) {
+        const char16_t *t = i < 11 ? tt_mb_button_text[i] : nullptr;
         uint16_t n = t ? (uint16_t)std::char_traits<char16_t>::length(t) : 0;
         b.insert(b.end(), (const uint8_t *)&n, (const uint8_t *)&n + 2);
         if (n) b.insert(b.end(), (const uint8_t *)t, (const uint8_t *)(t + n));

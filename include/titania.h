@@ -2165,6 +2165,7 @@ struct tt_exc_bt_guard {
     ~tt_exc_bt_guard() { pop(); }
 };
 bool tt_msgbox_auto(void);                     /* user32: message boxes answer themselves (TITANIA_MSGBOX, headless) */
+extern const char16_t *const tt_mb_button_text[11];   /* msgbox.cpp: button texts of IDOK (1) .. IDCONTINUE (11), user32 strings 800-810 */
 void tt_registry_save(void);                  /* flush dirty hives (called at exit) */
 UINT tt_user_atom_add(const WCHAR *name);        /* atom.cpp: the session's user atom table (RegisterWindowMessage, clipboard formats) */
 int  tt_user_atom_name(UINT atom, WCHAR *buf, int n);   /* its name (0 + ERROR_INVALID_HANDLE if unknown) */

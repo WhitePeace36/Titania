@@ -485,7 +485,10 @@ static void test_lockbits(void)
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++)
         EXPECT(GdipBitmapLockBits(b, &bad[i], ImageLockModeRead, PixelFormat32bppARGB, &bd), InvalidParameter);
     EXPECT(GdipBitmapLockBits(b, NULL, ImageLockModeRead, 0, &bd), InvalidParameter);
-    EXPECT(GdipBitmapLockBits(b, NULL, ImageLockModeRead, PixelFormat64bppPARGB, &bd), NotImplemented);   /* 64bppARGB locks (Windows) */
+    EXPECT(GdipBitmapLockBits(b, NULL, ImageLockModeRead, PixelFormat64bppPARGB, &bd), NotImplemented);
+    EXPECT(GdipBitmapLockBits(b, NULL, ImageLockModeRead, PixelFormat64bppARGB, &bd), Ok);   /* 64bppARGB locks (Windows) */
+    CHECK(bd.PixelFormat == PixelFormat64bppARGB && bd.Scan0 && bd.Stride >= 8 * (INT)bd.Width);
+    EXPECT(GdipBitmapUnlockBits(b, &bd), Ok);
     EXPECT(GdipBitmapLockBits(b, NULL, ImageLockModeRead, PixelFormat8bppIndexed, &bd), NotImplemented);   /* no quantising */
     EXPECT(GdipBitmapLockBits(NULL, NULL, ImageLockModeRead, PixelFormat32bppARGB, &bd), InvalidParameter);
     EXPECT(GdipBitmapLockBits(b, NULL, ImageLockModeRead, PixelFormat32bppARGB, NULL), InvalidParameter);
@@ -4464,6 +4467,17 @@ int main(void)
     EXPECT(GdipCreateSolidFill(0xFF000000, &pre), GdiplusNotInitialized);
     EXPECT(GdipCreatePath(FillModeAlternate, &pre_path), GdiplusNotInitialized);
     CHECK(!pre && !pre_path);
+    GpFontFamily *pre_ff = NULL;
+    GpStringFormat *pre_sf = NULL;
+    GpMetafile *pre_mf = NULL;
+    HDC pre_dc = CreateCompatibleDC(NULL);
+    EXPECT(GdipGetGenericFontFamilySansSerif(&pre_ff), GdiplusNotInitialized);
+    EXPECT(GdipGetGenericFontFamilyMonospace(&pre_ff), GdiplusNotInitialized);
+    EXPECT(GdipStringFormatGetGenericDefault(&pre_sf), GdiplusNotInitialized);
+    EXPECT(GdipStringFormatGetGenericTypographic(&pre_sf), GdiplusNotInitialized);
+    EXPECT(GdipRecordMetafile(pre_dc, EmfTypeEmfPlusDual, NULL, MetafileFrameUnitGdi, NULL, &pre_mf), GdiplusNotInitialized);
+    CHECK(!pre_ff && !pre_sf && !pre_mf);
+    DeleteDC(pre_dc);
     if (GdiplusStartup(&tok, &in, NULL) != Ok) { printf("FAIL: GdiplusStartup\n"); return 1; }
     test_startup();
     test_unimplemented();

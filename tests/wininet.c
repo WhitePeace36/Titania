@@ -430,6 +430,14 @@ static void crack_tests(void)
             CHECK(InternetCanonicalizeUrlW(dots[i].in, cout, &dl, dots[i].f) && !wcscmp(cout, dots[i].want) && dl == (DWORD)wcslen(dots[i].want),
                   "CanonicalizeUrlW dots %d '%ls'", i, cout);
         }
+        /* no path before the query/fragment: a '/' in them is not a path to drop dot segments from */
+        static const WCHAR *const nopath[] = { L"http://h?x=/../y", L"http://h#/a/../b" };
+        for (int i = 0; i < 2; i++) {
+            DWORD dl = 128;
+            memset(cout, 0, sizeof cout);
+            CHECK(InternetCanonicalizeUrlW(nopath[i], cout, &dl, 0) && wcsstr(cout, nopath[i] + 8),
+                  "CanonicalizeUrlW no path %d '%ls'", i, cout);
+        }
     }
 }
 

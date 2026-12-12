@@ -5893,7 +5893,7 @@ struct ScriptRuntimeState {
     bool closed = false;
     bool is_vbscript = false;
     bool option_explicit = false;
-    uint32_t errors_reported = 0;   /* OnScriptError calls (under mu): ParseScriptText then returns SCRIPT_E_REPORTED */
+    uint32_t errors_reported = 0;   /* errors the site took (under mu): ParseScriptText then returns SCRIPT_E_REPORTED */
     uint32_t invoke_version = 0;
     LCID lcid = 0x0409;
     LONG err_number = 0;
@@ -7140,14 +7140,15 @@ static inline bool script_is_ident_char(char16_t c)
     return script_is_ident_start(c) || (c >= '0' && c <= '9');
 }
 
-static size_t script_skip_js_regex(const std::u16string &s, size_t i)
+/* after_cond: the '/' follows the ')' closing an if/while/for/with condition, where a regex starts a statement */
+static size_t script_skip_js_regex(const std::u16string &s, size_t i, bool after_cond = false)
 {
     if (i >= s.size() || s[i] != '/' || i + 1 >= s.size() || s[i + 1] == '/' || s[i + 1] == '*')
         return std::u16string::npos;
     /* Only treat '/' as regex start when preceded by expression-start / operator / keyword */
     size_t p = i;
     while (p > 0 && (s[p - 1] == ' ' || s[p - 1] == '\t' || s[p - 1] == '\r' || s[p - 1] == '\n')) p--;
-    if (p > 0) {
+    if (p > 0 && !after_cond) {
         char16_t pc = s[p - 1];
         bool ok_prev = (pc == '(' || pc == '[' || pc == '{' || pc == ',' || pc == ';' ||
                         pc == '=' || pc == ':' || pc == '?' || pc == '!' || pc == '&' ||
@@ -7227,6 +7228,16 @@ static DWORD script_host_grfdex(const std::shared_ptr<ScriptRuntimeState> &st, D
     return base | ((iv & 0xFu) << 28);
 }
 
+/* the site took the error (S_OK, or E_NOTIMPL as Windows counts it): ParseScriptText then says SCRIPT_E_REPORTED */
+static bool script_note_reported(const std::shared_ptr<ScriptRuntimeState> &st, HRESULT ohr)
+{
+    if (ohr != S_OK && ohr != E_NOTIMPL) return false;
+    pthread_mutex_lock(&st->mu);
+    st->errors_reported++;
+    pthread_mutex_unlock(&st->mu);
+    return true;
+}
+
 static HRESULT script_raise_error(const std::shared_ptr<ScriptRuntimeState> &st, HRESULT scode,
                                   const std::u16string &src, bool has_src,
                                   const std::u16string &desc, bool has_desc,
@@ -7250,7 +7261,6 @@ static HRESULT script_raise_error(const std::shared_ptr<ScriptRuntimeState> &st,
             outer_resume = (st->resume_next_depth > 0);
         }
         site_ref = st->site;
-        if (site_ref && !resume_next && !outer_resume) st->errors_reported++;
         pthread_mutex_unlock(&st->mu);
     }
     if (resume_next) return S_OK;
@@ -7258,7 +7268,7 @@ static HRESULT script_raise_error(const std::shared_ptr<ScriptRuntimeState> &st,
     if (site_ref) {
         auto *err = new (std::nothrow) ActiveScriptErrorObj(scode, src, has_src, desc, has_desc, help_file, help_ctx, {}, 0, 0, src_ctx);
         if (err) {
-            site_ref->ptr->OnScriptError(static_cast<IUnknown *>(err));
+            script_note_reported(st, site_ref->ptr->OnScriptError(static_cast<IUnknown *>(err)));
             err->Release();
         }
     }
@@ -7285,7 +7295,6 @@ static HRESULT script_raise_compile_error(const std::shared_ptr<ScriptRuntimeSta
             st->err_help_ctx = 0;
         }
         site_ref = st->site;
-        if (site_ref) st->errors_reported++;
         pthread_mutex_unlock(&st->mu);
     }
     if (site_ref) {
@@ -7294,7 +7303,7 @@ static HRESULT script_raise_compile_error(const std::shared_ptr<ScriptRuntimeSta
         if (err) {
             HRESULT ohr = site_ref->ptr->OnScriptError(static_cast<IUnknown *>(err));
             err->Release();
-            if (ohr == S_OK || ohr == E_NOTIMPL) return (HRESULT)0x80020101u; /* SCRIPT_E_REPORTED */
+            if (script_note_reported(st, ohr)) return (HRESULT)0x80020101u; /* SCRIPT_E_REPORTED */
         }
     }
     return scode;
@@ -13950,6 +13959,7 @@ static HRESULT script_eval_block(ScriptDispatchObj *scope, const std::shared_ptr
 static HRESULT js_validate_compile(const std::shared_ptr<ScriptRuntimeState> &rt, const std::u16string &code)
 {
     std::u16string open;
+    size_t cond_close = std::u16string::npos;
     ULONG line = 0;
     size_t line_start = 0;
     auto fail = [&](uint32_t code_no, size_t at) {
@@ -13977,11 +13987,24 @@ static HRESULT js_validate_compile(const std::shared_ptr<ScriptRuntimeState> &rt
             i = e + 1;
             continue;
         }
-        if (c == '/') { size_t r = script_skip_js_regex(code, i); if (r != std::u16string::npos) { i = r; continue; } }
-        if (c == '(' || c == '[' || c == '{') open.push_back(c);
+        if (c == '/') {
+            size_t p = i;
+            while (p > 0 && (code[p - 1] == ' ' || code[p - 1] == '\t' || code[p - 1] == '\r' || code[p - 1] == '\n')) p--;
+            size_t r = script_skip_js_regex(code, i, p > 0 && p - 1 == cond_close);
+            if (r != std::u16string::npos) { i = r; continue; }
+        }
+        if (c == '(') {   /* 'c': the condition of if/while/for/with, after whose ')' a '/' starts a regex */
+            size_t p = i, w;
+            while (p > 0 && (code[p - 1] == ' ' || code[p - 1] == '\t' || code[p - 1] == '\r' || code[p - 1] == '\n')) p--;
+            for (w = p; w > 0 && script_is_ident_char(code[w - 1]); w--) {}
+            std::u16string_view kw(code.data() + w, p - w);
+            open.push_back(kw == u"if" || kw == u"while" || kw == u"for" || kw == u"with" ? u'c' : u'(');
+        } else if (c == '[' || c == '{') open.push_back(c);
         else if (c == ')' || c == ']' || c == '}') {
             char16_t want = c == ')' ? '(' : c == ']' ? '[' : '{';
-            if (open.empty() || open.back() != want) return fail(1002, i);
+            char16_t got = open.empty() ? 0 : open.back() == u'c' ? u'(' : open.back();
+            if (got != want) return fail(1002, i);
+            if (open.back() == u'c') cond_close = i;
             open.pop_back();
         }
     }
@@ -15477,6 +15500,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         rt_->cur_src_ctx = prev_ctx;
         rt_->cur_start_line = prev_sl;
         bool reported = rt_->errors_reported != reported_before;
+        rt_->errors_reported = reported_before;   /* this call's reports are its own: a caller's ParseScriptText does not see them */
         pthread_mutex_unlock(&rt_->mu);
         if (FAILED(hr) && reported) hr = (HRESULT)0x80020101u;   /* SCRIPT_E_REPORTED: the site has had the error */
         Release();

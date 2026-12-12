@@ -2055,8 +2055,8 @@ static WINAPI BOOL tt_InternetTimeToSystemTimeW(const WCHAR *s, tt_systemtime *s
 static std::string drop_dot_segments(const std::string &u)
 {
     size_t p = u.find("://");
-    size_t ps = p == std::string::npos ? p : u.find('/', p + 3);
-    if (ps == std::string::npos) return u;
+    size_t ps = p == std::string::npos ? p : u.find_first_of("/?#", p + 3);
+    if (ps == std::string::npos || u[ps] != '/') return u;   /* no path: a '/' in the query or fragment is not one */
     size_t pe = u.find_first_of("?#", ps);
     if (pe == std::string::npos) pe = u.size();
     std::vector<std::string> segs;

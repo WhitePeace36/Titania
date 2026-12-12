@@ -2345,6 +2345,7 @@ static WINAPI GpStatus tt_GdipCreateFontFamilyFromName(const WCHAR *name, const 
 }
 static GpStatus generic_family(const char *a, const char *b, GpFontFamily **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     WCHAR n[32] = {};
     for (const char *pick : { a, b }) {
@@ -2731,12 +2732,14 @@ static GpStringFormat *generic_typographic_fmt()
 }
 static WINAPI GpStatus tt_GdipStringFormatGetGenericDefault(GpStringFormat **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = generic_default_fmt();
     return Ok;
 }
 static WINAPI GpStatus tt_GdipStringFormatGetGenericTypographic(GpStringFormat **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = generic_typographic_fmt();
     return Ok;

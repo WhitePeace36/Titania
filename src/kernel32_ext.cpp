@@ -2770,13 +2770,14 @@ static WINAPI BOOL tt_QueryMemoryResourceNotification(HANDLE h, BOOL *state)
 }
 
 /* ------------------------------------------------------------------ extended processor state (XState) */
-/* The enabled features are what the OS turned on in XCR0, as on Windows: x87, SSE and AVX when the host
- * saves the YMM registers (the PF_AVX_INSTRUCTIONS_AVAILABLE test). Contexts carry only the legacy
- * x87/SSE state (FXSAVE in CONTEXT.FltSave), so CONTEXT_XSTATE stays refused. */
+/* Contexts carry the legacy x87/SSE state (FXSAVE in CONTEXT.FltSave); thread and exception contexts
+ * hold no YMM state, so only features 0 and 1 are enabled and CONTEXT_XSTATE is refused. Callers such as
+ * CoreCLR and debuggers that see bit 2 build CONTEXT_XSTATE buffers and expect YMM in Get/SetThreadContext.
+ * shortcut: AVX (bit 2) not reported although Windows does on AVX hosts, until thread/exception contexts
+ * capture and restore the YMM upper halves. */
 #define CONTEXT_XSTATE_ (CONTEXT_ARCH | 0x40)
-extern BOOL tt_processor_feature(DWORD f);
-static WINAPI DWORD64 tt_GetEnabledXStateFeatures(void) { return tt_processor_feature(39 /* PF_AVX_INSTRUCTIONS_AVAILABLE */) ? 7 : 3; }
-static WINAPI ULONG64 tt_RtlGetEnabledExtendedFeatures(ULONG64 mask) { return mask & tt_GetEnabledXStateFeatures(); }
+static WINAPI DWORD64 tt_GetEnabledXStateFeatures(void) { return 3; }
+static WINAPI ULONG64 tt_RtlGetEnabledExtendedFeatures(ULONG64 mask) { return mask & 3; }
 static BOOL init_context(void *buf, DWORD flags, CONTEXT **ctx, DWORD *len)
 {
     if (!len) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);

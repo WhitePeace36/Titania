@@ -26,6 +26,10 @@
 using namespace tt_ui;
 void tt_relay_dump(int n);   /* TITANIA_RELAY: the calls that led to a message box */
 
+/* the button texts by ID - 1 (IDOK .. IDCONTINUE): the dialog's, MB_GetString's and user32's string bundle 51 */
+const char16_t *const tt_mb_button_text[11] = { u"OK", u"Cancel", u"&Abort", u"&Retry", u"&Ignore", u"&Yes", u"&No", u"&Close",
+                                                u"Help", u"&Try Again", u"&Continue" };
+
 namespace {
 
 enum { IDOK_ = 1, IDCANCEL_ = 2, IDABORT_ = 3, IDRETRY_ = 4, IDIGNORE_ = 5, IDYES_ = 6, IDNO_ = 7, IDHELP_ = 9, IDTRYAGAIN_ = 10,
@@ -41,12 +45,12 @@ struct MSGBOXPARAMSW_ { UINT cbSize; HWND hwndOwner; HINSTANCE hInstance; LPCWST
 struct HELPINFO_ { UINT cbSize; int iContextType, iCtrlId; HANDLE hItemHandle; DWORD_PTR dwContextId; POINT MousePos; };
 
 struct button { int id; const char16_t *text; };
+button btn(int id) { return { id, tt_mb_button_text[id - 1] }; }
 /* the buttons of each MB_TYPEMASK value, left to right */
 int buttons_of(UINT type, button *out)
 {
-    static const button OK = { IDOK_, u"OK" }, CANCEL = { IDCANCEL_, u"Cancel" }, ABORT = { IDABORT_, u"&Abort" }, RETRY = { IDRETRY_, u"&Retry" },
-                        IGNORE = { IDIGNORE_, u"&Ignore" }, YES = { IDYES_, u"&Yes" }, NO = { IDNO_, u"&No" }, TRY = { IDTRYAGAIN_, u"&Try Again" },
-                        CONT = { IDCONTINUE_, u"&Continue" };
+    const button OK = btn(IDOK_), CANCEL = btn(IDCANCEL_), ABORT = btn(IDABORT_), RETRY = btn(IDRETRY_), IGNORE = btn(IDIGNORE_),
+                 YES = btn(IDYES_), NO = btn(IDNO_), TRY = btn(IDTRYAGAIN_), CONT = btn(IDCONTINUE_);
     int n = 0;
     switch (type & MB_TYPEMASK_) {
     case 0: out[n++] = OK; break;
@@ -58,7 +62,7 @@ int buttons_of(UINT type, button *out)
     case 6: out[n++] = CANCEL; out[n++] = TRY; out[n++] = CONT; break;
     default: return 0;
     }
-    if (type & MB_HELP_) out[n++] = { IDHELP_, u"Help" };
+    if (type & MB_HELP_) out[n++] = btn(IDHELP_);
     return n;
 }
 int auto_answer(UINT type)

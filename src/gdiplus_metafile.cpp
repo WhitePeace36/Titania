@@ -478,15 +478,18 @@ static GpStatus record(const WCHAR *file, IStream_ *stream, HDC ref, INT type, c
 static GpRectF rectf(const GpRect *r) { return GpRectF{ (REAL)r->X, (REAL)r->Y, (REAL)r->Width, (REAL)r->Height }; }
 static WINAPI GpStatus tt_GdipRecordMetafile(HDC ref, INT type, const GpRectF *fr, INT unit, const WCHAR *desc, GpBitmap **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     return record(nullptr, nullptr, ref, type, fr, unit, desc, out);
 }
 static WINAPI GpStatus tt_GdipRecordMetafileI(HDC ref, INT type, const GpRect *fr, INT unit, const WCHAR *desc, GpBitmap **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     GpRectF f; if (fr) f = rectf(fr);
     return record(nullptr, nullptr, ref, type, fr ? &f : nullptr, unit, desc, out);
 }
 static WINAPI GpStatus tt_GdipRecordMetafileFileName(const WCHAR *file, HDC ref, INT type, const GpRectF *fr, INT unit, const WCHAR *desc, GpBitmap **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = nullptr;
     if (!file) return InvalidParameter;
@@ -494,6 +497,7 @@ static WINAPI GpStatus tt_GdipRecordMetafileFileName(const WCHAR *file, HDC ref,
 }
 static WINAPI GpStatus tt_GdipRecordMetafileFileNameI(const WCHAR *file, HDC ref, INT type, const GpRect *fr, INT unit, const WCHAR *desc, GpBitmap **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = nullptr;
     if (!file) return InvalidParameter;
@@ -502,6 +506,7 @@ static WINAPI GpStatus tt_GdipRecordMetafileFileNameI(const WCHAR *file, HDC ref
 }
 static WINAPI GpStatus tt_GdipRecordMetafileStream(IStream_ *s, HDC ref, INT type, const GpRectF *fr, INT unit, const WCHAR *desc, GpBitmap **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = nullptr;
     if (!s) return InvalidParameter;
@@ -509,6 +514,7 @@ static WINAPI GpStatus tt_GdipRecordMetafileStream(IStream_ *s, HDC ref, INT typ
 }
 static WINAPI GpStatus tt_GdipRecordMetafileStreamI(IStream_ *s, HDC ref, INT type, const GpRect *fr, INT unit, const WCHAR *desc, GpBitmap **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
     *out = nullptr;
     if (!s) return InvalidParameter;

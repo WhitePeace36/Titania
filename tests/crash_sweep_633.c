@@ -608,6 +608,7 @@ static HRESULT WINAPI ms_st(IActiveScriptSite *s, const VARIANT *v, const EXCEPI
 static HRESULT WINAPI ms_sc(IActiveScriptSite *s, SCRIPTSTATE st) { (void)s; (void)st; return S_OK; }
 static int g_site_errs;
 static SCODE g_site_scode;
+static HRESULT g_site_ret = S_OK;   /* what OnScriptError answers */
 static HRESULT WINAPI ms_err(IActiveScriptSite *s, IActiveScriptError *e)
 {
     EXCEPINFO ei;
@@ -618,7 +619,7 @@ static HRESULT WINAPI ms_err(IActiveScriptSite *s, IActiveScriptError *e)
         g_site_scode = ei.scode;
         SysFreeString(ei.bstrSource); SysFreeString(ei.bstrDescription); SysFreeString(ei.bstrHelpFile);
     }
-    return S_OK;
+    return g_site_ret;
 }
 /* ParseScriptText of code that fails: SCRIPT_E_REPORTED after one OnScriptError with that scode (Windows 26100) */
 static void check_reported(IActiveScriptParse *parse, const WCHAR *code, SCODE want, const char *what)
@@ -717,6 +718,19 @@ static void test_jscript_fixes(void)
         g_site_errs = 0;
         CHECK(parse->lpVtbl->ParseScriptText(parse, L"var re = /[(]/; var t = '({['; // )", NULL, NULL, NULL, 0, 0, 0, NULL, NULL) == S_OK && !g_site_errs,
               "JScript brackets in a regex, a string and a comment");
+        g_site_errs = 0;
+        CHECK(parse->lpVtbl->ParseScriptText(parse, L"var s = '('; if (s) /[(]/.test(s); while (0) /[(]/;", NULL, NULL, NULL, 0, 0, 0, NULL, NULL) == S_OK &&
+              !g_site_errs, "JScript regex after an if/while condition");
+        /* a site that does not take the error (E_FAIL): the error itself, not SCRIPT_E_REPORTED */
+        g_site_ret = E_FAIL;
+        g_site_errs = 0;
+        hr = parse->lpVtbl->ParseScriptText(parse, L"(", NULL, NULL, NULL, 0, 0, 0, NULL, NULL);
+        CHECK(hr == 0x800A03EA && g_site_errs == 1, "JScript syntax error the site refused");
+        g_site_errs = 0;
+        hr = parse->lpVtbl->ParseScriptText(parse, L"throw 5", NULL, NULL, NULL, 0, 0, 0, NULL, NULL);
+        CHECK(FAILED(hr) && hr != 0x80020101 && g_site_errs == 1, "JScript uncaught throw the site refused");
+        g_site_ret = S_OK;
+        check_reported(parse, L"(", 0x800A03EA, "JScript syntax error after a refused one");
 
         parse->lpVtbl->Release(parse);
     }

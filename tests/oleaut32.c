@@ -592,6 +592,15 @@ int main(void)
     /* OLE dates: 1899-12-30 is 0, negative dates count the fraction forward */
     SYSTEMTIME st = { 2000, 1, 0, 1, 12, 0, 0, 0 }; DATE d;
     CHECK(SystemTimeToVariantTime(&st, &d) && d == 36526.5);
+    /* two-digit years: 0..49 are 2000..2049, 50..99 are 1950..1999 (Windows 1903+) */
+    CHECK(ymd(30, 1, 1, 0, 0, 0) == ymd(2030, 1, 1, 0, 0, 0) && ymd(49, 1, 1, 0, 0, 0) == ymd(2049, 1, 1, 0, 0, 0));
+    CHECK(ymd(50, 1, 1, 0, 0, 0) == ymd(1950, 1, 1, 0, 0, 0));
+    {
+        UDATE ud = { { 49, 1, 0, 1 }, 0 }; DATE ud_d = 0;
+        CHECK(VarDateFromUdate(&ud, 0, &ud_d) == S_OK && ud_d == ymd(2049, 1, 1, 0, 0, 0));
+        ud.st.wYear = 30;
+        CHECK(VarDateFromUdate(&ud, 0, &ud_d) == S_OK && ud_d == ymd(2030, 1, 1, 0, 0, 0));
+    }
     CHECK(VariantTimeToSystemTime(-1.25, &st) && st.wYear == 1899 && st.wMonth == 12 && st.wDay == 29 && st.wHour == 6);
     CHECK(VariantTimeToSystemTime(0.0, &st) && st.wYear == 1899 && st.wMonth == 12 && st.wDay == 30 && st.wDayOfWeek == 6);
 

@@ -364,7 +364,7 @@ static const XSTATE_CONFIGURATION_ *default_xstate_config(void)
 {
     static XSTATE_CONFIGURATION_ cfg = []() {
         XSTATE_CONFIGURATION_ c = {};
-        c.EnabledFeatures = tt_processor_feature(39) ? 0x7ull : 0x3ull; /* x87 + SSE (+ AVX when XCR0 has YMM), as GetEnabledXStateFeatures */
+        c.EnabledFeatures = tt_processor_feature(39) ? 0x7ull : 0x3ull; /* buffer layout incl. the AVX area when XCR0 has YMM; thread contexts carry none (GetEnabledXStateFeatures: 3) */
         c.EnabledVolatileFeatures = c.EnabledFeatures;
         c.Size = 512 + 64 + 256; /* FXSAVE + XSAVE_AREA_HEADER + YMM_Hi */
         c.Features[0] = { 0, 160 };

@@ -108,8 +108,8 @@ static WINAPI INT tt_SystemTimeToVariantTime(const SYSTEMTIME_ *st, DATE *out)
 {
     if (!st || !out || st->wYear > 9999 || !st->wMonth || st->wMonth > 12 || !st->wDay || st->wDay > 31 ||
         st->wHour > 23 || st->wMinute > 59 || st->wSecond > 59) return FALSE;
-    /* a two-digit year is 1930..2029, as VarDateFromUdate (Windows 26100: year 29 is 2029) */
-    long year = st->wYear < 100 ? st->wYear + (st->wYear <= 29 ? 2000 : 1900) : st->wYear;
+    /* a two-digit year is 1950..2049 (Windows 1903+ cutoff 49, as VarDateFromStr; 26100: year 29 is 2029) */
+    long year = st->wYear < 100 ? st->wYear + (st->wYear <= 49 ? 2000 : 1900) : st->wYear;
     long days = days_from_civil(year, st->wMonth, st->wDay) - OLE_EPOCH;
     double frac = (st->wHour * 3600.0 + st->wMinute * 60.0 + st->wSecond) / 86400.0;
     *out = days >= 0 ? days + frac : days - frac;

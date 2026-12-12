@@ -5005,7 +5005,7 @@ std::vector<unsigned char> smbios_table()
 }
 #define FW_RSMB 0x52534D42u   /* 'RSMB' */
 #define FW_ACPI 0x41435049u   /* 'ACPI' */
-/* ACPI: the host's tables, an id being the table's 4-byte signature as a DWORD (sysfs names a second SSDT "SSDT2") */
+/* ACPI: the host's tables, an id being the table's 4-byte signature as a DWORD (sysfs numbers several of a kind "SSDT1".."SSDTn") */
 static std::vector<DWORD> acpi_ids(void)
 {
     std::vector<DWORD> ids;
@@ -5023,7 +5023,9 @@ static bool acpi_table(DWORD id, std::vector<unsigned char> &t)
     memcpy(name, &id, 4); name[4] = 0;
     for (int i = 0; i < 4; i++)
         if (char c = name[i]; !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) { tt_set_last_error(1168 /* ERROR_NOT_FOUND */); return false; }
-    int fd = open(tt_fp::host_path((std::string("/sys/firmware/acpi/tables/") + name).c_str()).c_str(), O_RDONLY | O_CLOEXEC);
+    std::string path = std::string("/sys/firmware/acpi/tables/") + name;
+    int fd = open(tt_fp::host_path(path.c_str()).c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0 && errno == ENOENT) fd = open(tt_fp::host_path((path + "1").c_str()).c_str(), O_RDONLY | O_CLOEXEC);   /* several of a kind: SSDT1..SSDTn, no bare SSDT */
     if (fd < 0) { tt_set_last_error(errno == ENOENT ? 1168 : tt_errno_to_win(errno)); return false; }   /* not root: access denied */
     unsigned char chunk[4096];
     for (ssize_t n; (n = read(fd, chunk, sizeof chunk)) != 0; ) {

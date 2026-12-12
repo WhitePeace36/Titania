@@ -6200,6 +6200,55 @@ static void test_wave_b1_core(void)
     }
 }
 
+/* rev-817: the enabled XState features and what the context APIs accept agree: AVX (bit 2) is reported
+ * only when InitializeContext{,2} take CONTEXT_XSTATE and LocateXStateFeature finds the YMM area. */
+static void test_xstate_consistency_817(void)
+{
+    HMODULE k32 = GetModuleHandleA("kernel32.dll");
+    DWORD64 (WINAPI *pGetEnabled)(void) = (void *)GetProcAddress(k32, "GetEnabledXStateFeatures");
+    ULONG64 (WINAPI *pRtlEnabled)(ULONG64) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "RtlGetEnabledExtendedFeatures");
+    BOOL (WINAPI *pInit)(void *, DWORD, CONTEXT **, DWORD *) = (void *)GetProcAddress(k32, "InitializeContext");
+    BOOL (WINAPI *pInit2)(void *, DWORD, CONTEXT **, DWORD *, ULONG64) = (void *)GetProcAddress(k32, "InitializeContext2");
+    BOOL (WINAPI *pSetMask)(CONTEXT *, DWORD64) = (void *)GetProcAddress(k32, "SetXStateFeaturesMask");
+    void *(WINAPI *pLocate)(CONTEXT *, DWORD, DWORD *) = (void *)GetProcAddress(k32, "LocateXStateFeature");
+    CHECK(pGetEnabled && pRtlEnabled && pInit && pInit2 && pSetMask && pLocate);
+    if (!pGetEnabled || !pRtlEnabled || !pInit || !pInit2 || !pSetMask || !pLocate) return;
+#ifdef _WIN64
+    const DWORD XSTATE = CONTEXT_AMD64 | 0x40, FULL = CONTEXT_AMD64 | 0xB;
+#else
+    const DWORD XSTATE = CONTEXT_i386 | 0x40, FULL = CONTEXT_i386 | 0x7;
+#endif
+    DWORD64 en = pGetEnabled();
+    CHECK((en & 3) == 3);
+    CHECK(pRtlEnabled(~0ull) == en);
+    CHECK(pRtlEnabled(4) == (en & 4));
+    static char buf[sizeof(CONTEXT) + 4096];
+    CONTEXT *c = NULL;
+    DWORD len = sizeof buf;
+    BOOL ok = pInit(buf, FULL | XSTATE, &c, &len);
+    len = sizeof buf;
+    BOOL ok2 = pInit2(buf, FULL | XSTATE, &c, &len, ~0ull);
+    if (en & 4) {
+        CHECK(ok && ok2 && c);
+        CHECK(c && pSetMask(c, 4));
+        DWORD n = 0;
+        CHECK(c && pLocate(c, 2, &n) != NULL && n == 256);
+    } else {
+        CHECK(!ok && !ok2 && GetLastError() == ERROR_NOT_SUPPORTED);
+        CONTEXT plain;
+        c = NULL;
+        len = sizeof buf;
+        CHECK(pInit(buf, FULL, &c, &len) && c);
+        if (!c) c = &plain;
+        SetLastError(0);
+        CHECK(!pSetMask(c, 4) && GetLastError() == ERROR_NOT_SUPPORTED);
+        CHECK(pSetMask(c, 3));
+        DWORD n = 1;
+        CHECK(pLocate(c, 2, &n) == NULL && n == 0);
+        CHECK(pLocate(c, 1, &n) != NULL && n == (sizeof(void *) == 8 ? 256u : 128u));
+    }
+}
+
 static void test_context_and_ordinals_364(void)
 {
     /* Topic 364 M2: CopyContext CONTEXT_ARCH + src intersection, GetXStateFeaturesMask per-arch,
@@ -7176,6 +7225,7 @@ int main(int argc, char **argv)
     test_toolhelp_heap_and_k32();
     test_wave_b1_core();
     test_context_and_ordinals_364();
+    test_xstate_consistency_817();
     if (!fails) printf("KERNELEXT OK\n");
     return fails;
 }
