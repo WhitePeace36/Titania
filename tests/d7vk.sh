@@ -21,7 +21,7 @@ ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
 export HOME=$T/home XDG_DATA_HOME=$T/data XDG_CACHE_HOME=$T/cache TITANIA_VCREDIST=0 TITANIA_PREFIX=$T/prefix
 unset TITANIA_DLL_PATH TITANIA_BUNDLED PROTON_NO_D7VK TITANIA_DLLOVERRIDES
 mkdir -p "$HOME"
-inst() { DESTDIR=$1 PREFIX=/usr BUILD=$B BUILD32=$B32 DEPS=$2 sh packaging/install.sh "$3"; }
+inst() { DESTDIR=$1 PREFIX=/usr BUILD=$B BUILD32=$B32 DEPS=$2 ALLOW_PARTIAL=1 sh packaging/install.sh "$3"; }
 # the real d7vk installed into $T/dest2 (dummy DXVK/VKD3D-Proton beside it)
 real_install() {
     mkdir -p "$T/real/dxvk/x64" "$T/real/vkd3d-proton/x64"

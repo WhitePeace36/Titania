@@ -34,10 +34,23 @@
 #include <unordered_map>
 #include <new>
 
+std::string tt_bundled_path(const char *sub);   /* proton.cpp: Titania's own copy next to the runtime, or "" */
+std::string tt_proton_fonts_dir(void);          /* proton.cpp */
+
 namespace {
 FT_Library ft;
 pthread_once_t ft_once = PTHREAD_ONCE_INIT;
-void ft_init() { FT_Init_FreeType(&ft); FcInit(); }
+/* Titania's own Liberation fonts (packaging/corelibs.sh: metric-compatible Arial, Times New Roman, Courier New) join
+ * fontconfig's (GDI and DirectWrite ask it): the replacements exist without the host's ttf-liberation */
+void ft_init()
+{
+    FT_Init_FreeType(&ft);
+    FcInit();
+    std::string own = tt_bundled_path("fonts");
+    if (own.empty()) return;
+    if (FcConfigAppFontAddDir(nullptr, (const FcChar8 *)own.c_str())) TT_TRACE("fonts: Titania's own %s\n", own.c_str());
+    else tt_log("fonts: cannot add %s\n", own.c_str());
+}
 
 /* Fonts the program added. A memory resource (AddFontMemResourceEx) keeps one copy of its data,
  * shared by its faces and by the open FT_Faces made from it. */
@@ -705,14 +718,15 @@ extern "C++" void tt_fonts_dir_sync(void)
     time_t newest = 0;
     const char *home = getenv("HOME");
     std::string hosts[] = { "/usr/share/fonts", "/usr/local/share/fonts", home ? std::string(home) + "/.local/share/fonts" : "", home ? std::string(home) + "/.fonts" : "" };
-    extern std::string tt_proton_fonts_dir(void);
-    std::string pf = tt_proton_fonts_dir();
+    /* Titania's own Liberation fonts, then Proton's metric-compatible arial.ttf, times.ttf, msgothic.ttc ...: the first
+     * of a name stays */
+    std::string own[] = { tt_bundled_path("fonts"), tt_proton_fonts_dir() };
     for (auto &h : hosts) { struct stat hs; if (!h.empty() && !stat(h.c_str(), &hs) && hs.st_mtime > newest) newest = hs.st_mtime; }
-    { struct stat ps; if (!pf.empty() && !stat(pf.c_str(), &ps) && ps.st_mtime > newest) newest = ps.st_mtime; }
+    for (auto &pf : own) { struct stat ps; if (!pf.empty() && !stat(pf.c_str(), &ps) && ps.st_mtime > newest) newest = ps.st_mtime; }
     if (have && st.st_mtime >= newest) return;
     mkdir(dir, 0755);
     int linked = 0;
-    if (!pf.empty()) if (DIR *d = opendir(pf.c_str())) {   /* Proton's metric-compatible arial.ttf, times.ttf, msgothic.ttc ... */
+    for (auto &pf : own) if (!pf.empty()) if (DIR *d = opendir(pf.c_str())) {
         while (dirent *e = readdir(d)) {
             const char *ext = strrchr(e->d_name, '.');
             if (!ext || (strcasecmp(ext, ".ttf") && strcasecmp(ext, ".ttc") && strcasecmp(ext, ".otf"))) continue;

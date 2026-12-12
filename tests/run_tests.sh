@@ -78,7 +78,7 @@ export TITANIA_TEST_ENV=1
 unset WAYLAND_SOCKET
 # FFmpeg for the media tests (src/ffmpeg_libs.h): the 32-bit runtime takes TITANIA_FFMPEG_PATH, else Titania's own
 # 32-bit build next to the DXVK in TITANIA_DLL_PATH (<deps>/dxvk/x32 -> <deps>/ffmpeg/i386: make deps' layout, the
-# shared titania-built deps), else what the runtime finds itself (the system's multilib FFmpeg, deps/ffmpeg/i386).
+# shared titania-built deps), else what the runtime finds itself (Titania's own deps/ffmpeg/<arch>, else the system's).
 # The tests that decode run when `titania --ffmpeg` finds one.
 if [ "$B" = build32 ] && [ -z "$TITANIA_FFMPEG_PATH" ]; then
     oifs=$IFS; IFS=:
@@ -243,9 +243,13 @@ run "hello (CRT, printf, env, modules, exit code)" "kernel32=yes" ../titania hel
 run "bigexe (a program with 3.5 GiB appended after its sections loads: only headers and sections are mapped)" "BIGEXE OK" sh ../../tests/bigexe.sh "$PWD/$B"
 [ "$B" = build ] && run "install (make install/uninstall into a DESTDIR: manifest, layout, 32-bit hand-over, --clean-cache, image cache kept)" "INSTALL OK" sh ../../tests/install.sh "$PWD/$B"
 [ "$B" = build ] && run "steam tool (make steam-tool: .vdf files, proton verbs/env, Wine-prefix guard, install/uninstall, a program through it)" "STEAM TOOL OK" sh ../../tests/steam_tool.sh "$PWD/$B"
+case $B in build32*) SCA=i386 ;; *) SCA=x86_64 ;; esac
+if [ -f "deps/openssl/$SCA/lib/libcrypto.a" ]; then
+    run "self_contained (static private OpenSSL, ICU/libturbojpeg/vkd3d/FFmpeg/fonts from deps/ first, strict steam tool)" "SELF CONTAINED OK" sh ../../tests/self_contained.sh "$PWD/$B"
+else skip "self_contained" "no deps/ for $SCA (make deps)"; fi
 [ "$B" = build ] && run "lutris tool (the Steam tool as a Lutris Proton version: files/bin/wine & co., Wine's program names through umu, Lutris' own code against it)" "LUTRIS TOOL OK" sh ../../tests/lutris_tool.sh "$PWD/$B"
 [ "$B" = build ] && [ -x build32/titania ] && run "d7vk (Titania's d7vk is ddraw.dll for 32-bit programs by default, before Proton's; the builtin with TITANIA_BUNDLED=0, PROTON_NO_D7VK, for 64-bit; a program's own ddraw.dll wins)" "D7VK OK" env WAYLAND_DISPLAY=titania-none-$$ D7VK_DEPS="${TITANIA_D7VK_DEPS:-$PWD/deps}" sh ../../tests/d7vk.sh "$PWD/$B"
-{ [ "$B" = build ] || [ -x build/titania ]; } && run "lsteamclient_bundled (Titania's lsteamclient is the Steam bridge without an installed Proton's; Proton's wins; TITANIA_BUNDLED=0, PROTON_DISABLE_LSTEAMCLIENT, TITANIA_WINE_DLLS)" "LSTEAMCLIENT BUNDLED OK" sh ../../tests/lsteamclient_bundled.sh "$PWD/$B"
+{ [ "$B" = build ] || [ -x build/titania ]; } && run "lsteamclient_bundled (Titania's lsteamclient is the Steam bridge, before an installed Proton's; TITANIA_BUNDLED=0, PROTON_DISABLE_LSTEAMCLIENT, TITANIA_WINE_DLLS)" "LSTEAMCLIENT BUNDLED OK" sh ../../tests/lsteamclient_bundled.sh "$PWD/$B"
 [ "$B" = build ] && run "nvapi (Titania's dxvk-nvapi before Proton's, hidden unless NVIDIA or PROTON_FORCE_NVAPI, DXVK/dxvk-nvapi env, nvngx links into system32, NGXCore)" "NVAPI OK" env NVAPI_DEPS="${TITANIA_NVAPI_DEPS:-$PWD/deps}" sh ../../tests/nvapi.sh "$PWD/$B"
 [ "$B" = build ] && run "shortcuts (.lnk -> menu entries with icons, removed with the .lnk/prefix/runtime, titania --open, sweep)" "SHORTCUTS OK" sh ../../tests/shortcuts.sh "$PWD/$B" "$PWD/build32"
 run "crt (setjmp/longjmp, Unicode wide ctype, strict imports, i386 math helpers from every stack alignment)" "CRT OK" env TITANIA_STRICT=1 TITANIA_TEST_HOOKS=1 ../titania crt.exe
@@ -370,15 +374,16 @@ if [ -n "$fsl" ]; then
 else skip "midi on FluidSynth" "install fluidsynth (libfluidsynth.so.3) for this architecture"; fi
 run_serial "winmm timers raise the KUSER_SHARED_DATA tick for their lifetime (TITANIA_TICK_MS=15.625, a 1 ms timeSetEvent)" "WINMM KUSER OK" env TITANIA_STRICT=1 TITANIA_TICK_MS=15.625 ../titania winmm.exe kuser
 run "d3d10 (state-block mask helpers, shader compile/preprocess/disassemble/signature blobs/reflection in d3d10 and d3d10_1)" "D3D10 OK" env TITANIA_STRICT=1 ../titania d3d10.exe
-# d3dcompiler needs vkd3d's libvkd3d-utils.so.1 for this runtime's architecture (32-bit: lib32-vkd3d), or
-# TITANIA_VKD3D_PATH=<directory> with one in it
+# d3dcompiler needs vkd3d's libvkd3d-utils.so.1 for this runtime's architecture: Titania's own (deps/vkd3d, make deps),
+# the distribution's (32-bit: lib32-vkd3d), or TITANIA_VKD3D_PATH=<directory> with one in it
 vku=
 if [ -n "$TITANIA_VKD3D_PATH" ] && [ "$TITANIA_VKD3D_PATH" != 0 ]; then
     [ -e "$TITANIA_VKD3D_PATH/libvkd3d-utils.so.1" ] && vku="$TITANIA_VKD3D_PATH/libvkd3d-utils.so.1"   # (may hold spaces)
 else
-    if [ "$B" = build32 ]; then VKU="/usr/lib32/libvkd3d-utils.so.1 /usr/lib/i386-linux-gnu/libvkd3d-utils.so.1"
-    else VKU="/usr/lib/libvkd3d-utils.so.1 /usr/lib/x86_64-linux-gnu/libvkd3d-utils.so.1"; fi
+    if [ "$B" = build32 ]; then VKU="/usr/lib32/libvkd3d-utils.so.1 /usr/lib/i386-linux-gnu/libvkd3d-utils.so.1"; VKA=x86
+    else VKU="/usr/lib/libvkd3d-utils.so.1 /usr/lib/x86_64-linux-gnu/libvkd3d-utils.so.1"; VKA=x64; fi
     for f in $VKU; do [ -e "$f" ] && vku=$f; done
+    if [ -e "deps/vkd3d/$VKA/libvkd3d-utils.so.1" ]; then vku="deps/vkd3d/$VKA/libvkd3d-utils.so.1"; fi
 fi
 par_group d3dcompiler
 if [ -n "$vku" ] && [ "$TITANIA_VKD3D_PATH" != 0 ]; then
@@ -488,8 +493,11 @@ run "mfplat (Media Foundation attributes, media types, buffers, samples, async r
 run "rtworkq (Real-Time Work Queue builtin: serial/shared queues, waits, timers, periodic callbacks, MMCSS, join, deadlines)" "RTWORKQ OK" env TITANIA_STRICT=1 ../titania rtworkq.exe
 run "dxva2 (Direct3D 9 device manager, video services without decoders, physical monitors without DDC/CI)" "DXVA2 OK" env TITANIA_STRICT=1 ../titania dxva2.exe
 run "mfwriter (2D buffers, MFCreateMediaBufferFromMediaType, tracked samples, video sample allocator, sink writer arguments)" "MFWRITER OK" env TITANIA_STRICT=1 ../titania mfwriter.exe
-# where FFmpeg comes from: TITANIA_FFMPEG=0, TITANIA_FFMPEG_PATH (the 32-bit deps, or the 64-bit system's directory), no half sets
-FFDIR=${TITANIA_FFMPEG_PATH:-}; [ -z "$FFDIR" ] && [ "$B" = build ] && [ -n "$HAVE_AV" ] && [ -d /usr/lib ] && ls /usr/lib/libavcodec.so.* >/dev/null 2>&1 && FFDIR=/usr/lib
+# where FFmpeg comes from: TITANIA_FFMPEG=0, TITANIA_FFMPEG_PATH (the 32-bit deps, this arch's deps/ffmpeg, or the 64-bit
+# system's directory), no half sets
+FFDIR=${TITANIA_FFMPEG_PATH:-}; case $B in build32*) FFA=i386 ;; *) FFA=x86_64 ;; esac
+[ -z "$FFDIR" ] && [ -f "deps/ffmpeg/$FFA/VERSION" ] && FFDIR=$PWD/deps/ffmpeg/$FFA
+[ -z "$FFDIR" ] && [ "$B" = build ] && [ -n "$HAVE_AV" ] && [ -d /usr/lib ] && ls /usr/lib/libavcodec.so.* >/dev/null 2>&1 && FFDIR=/usr/lib
 run "ffmpeg libraries (titania --ffmpeg: TITANIA_FFMPEG=0, TITANIA_FFMPEG_PATH first, fall-through, never a half set)" "FFMPEG LIBS OK" sh ../../tests/ffmpeg_libs.sh "$PWD/$RT" "$FFDIR"
 # the source reader decodes with FFmpeg: test clips made by ffmpeg(1), in a runtime that has FFmpeg (HAVE_AV)
 #@ mfmedia

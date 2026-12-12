@@ -42,7 +42,9 @@ Layout:
 | `titania/{dxvk,vkd3d-proton}/` | Titania's own DXVK and VKD3D-Proton (`make deps`) |
 | `titania/dxvk-nvapi/` | Titania's own dxvk-nvapi (NVIDIA GPUs) with its MIT `LICENSE` (`make deps`) |
 | `titania/d7vk/` | Titania's own d7vk (32-bit `ddraw.dll`, Direct3D 3-7) with its Zlib `LICENSE` (`make deps`) |
-| `version`, `VERSIONS-d3d`, `LICENSE` | build version, DXVK/VKD3D-Proton pins, licence |
+| `titania/{vkd3d,ffmpeg,lib,fonts,lsteamclient}/` | Titania's own HLSL compiler, FFmpeg, ICU/libxml2/libxslt/libturbojpeg, Liberation fonts and Steam client bridge, with their licences (`make deps`; required unless `ALLOW_PARTIAL=1`) |
+| `titania/LICENSE.openssl` | the licence of the OpenSSL linked into the runtimes |
+| `version`, `VERSIONS`, `LICENSE` | build version, pins of everything Titania ships, licence |
 
 ## The `proton` entry point
 
@@ -82,8 +84,8 @@ The verb contract is Proton's (`proton <verb> args`):
   fresh compatdata.
 - `SteamAppId`, `SteamGameId`, `STEAM_COMPAT_*` pass through. The runtime itself connects a Steam
   game to the running Linux Steam client (`src/steam.cpp`: the registry keys Proton's `steam.exe`
-  writes, the client DLLs redirected to an installed Proton's `lsteamclient`, else to the tool's own
-  build from Proton's source, `titania/lsteamclient`, `packaging/deps.sh`).
+  writes, the client DLLs redirected to the tool's own `lsteamclient`, built from Proton's source
+  (`titania/lsteamclient`, `packaging/deps.sh`), else to an installed Proton's).
 - Steam without a container runs tools with its scout runtime in `LD_LIBRARY_PATH`. Titania is built
   against the host's libraries, so the script restores `SYSTEM_LD_LIBRARY_PATH`/`SYSTEM_PATH` (the
   user's values the Steam runtime keeps). `LD_PRELOAD` (the Steam overlay) stays. With

@@ -1,0 +1,66 @@
+#!/bin/sh
+# Titania built and run against its own deps/ (make deps; Makefile DEPS_*, src/proton.cpp tt_bundled_path): the runtime
+# links its static OpenSSL (no libssl/libcrypto.so needed, none of its symbols exported, no text relocations) and loads
+# its own ICU, libturbojpeg, vkd3d, FFmpeg and fonts before the host's; the Steam tool packages that deps/ and refuses
+# one that lacks a component (ALLOW_PARTIAL=1 aside). Needs a complete deps/ for the build's architecture.
+# Run from the repository root: tests/self_contained.sh <build-dir>. Prints SELF CONTAINED OK.
+cd "$(dirname "$0")/.." || exit 1
+B=${1:-build}
+case $B in /*) ;; *) B=$PWD/$B ;; esac
+case ${B##*/} in build32*) A=i386 V=x86 ;; *) A=x86_64 V=x64 ;; esac
+D=$PWD/deps
+T=$(mktemp -d) || exit 1
+trap 'rm -rf "$T"' EXIT
+fails=0
+ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
+export HOME=$T/home XDG_DATA_HOME=$T/data XDG_CACHE_HOME=$T/cache TITANIA_PREFIX=$T/prefix TITANIA_VCREDIST=0
+unset TITANIA_FFMPEG TITANIA_FFMPEG_PATH TITANIA_VKD3D_PATH TITANIA_LOG LD_LIBRARY_PATH
+mkdir -p "$HOME"
+
+# ---- the binary: OpenSSL inside and private ----
+dyn=$(readelf -dW "$B/titania")
+ck "no libssl.so / libcrypto.so needed" '! printf "%s" "$dyn" | grep -E "NEEDED.*lib(ssl|crypto)\.so"'
+ck "no text relocations" '! printf "%s" "$dyn" | grep TEXTREL'
+ck "no OpenSSL symbol exported" '! nm -D --defined-only "$B/titania" | grep -E " (EVP|SSL|OPENSSL|OSSL|X509|CRYPTO|BIO|RSA)_"'
+ver=$(sed -n 's/^OPENSSL_VERSION=//p' packaging/corelibs.sh)
+ck "the bundled OpenSSL $ver is linked in" 'grep -qa "OpenSSL $ver " "$B/titania"'
+# no host openssl.cnf is read (src/crypto.cpp: a broken one would fail every algorithm) and the legacy provider (RC4,
+# MD4, DESX in bcrypt.exe) is built in: no ossl-modules directory needed
+printf 'config_diagnostics = 1\nopenssl_conf = broken\n[broken]\nproviders = nosuch\n[nosuch]\nmodule = /nonexistent.so\nactivate = 1\n' >"$T/bad.cnf"
+out=$(cd "$B/tests" && OPENSSL_CONF=$T/bad.cnf OPENSSL_MODULES=$T/none TITANIA_STRICT=1 timeout 120 "$B/titania" bcrypt.exe 2>&1)
+ck "CNG with a broken host openssl.cnf and no ossl-modules" 'printf "%s" "$out" | grep -q "BCRYPT OK" || { printf "%s\n" "$out" | tail -5; false; }'
+
+# ---- run time: the libraries come from deps/ (LD_DEBUG names every object the loader initialises) ----
+# run <log> <program> <args...>: in $B/tests, the loader's file log to $T/<log>.*
+run() { l=$1; shift; (cd "$B/tests" && LD_DEBUG=files LD_DEBUG_OUTPUT="$T/$l" timeout 120 "$B/titania" "$@" >"$T/$l.out" 2>&1); }
+inits() { cat "$T/$1".[0-9]* 2>/dev/null | sed -n 's/.*calling init: //p'; }
+own() { inits "$1" | grep -qF "/../deps/$2"; }
+host() { inits "$1" | grep -v "/../deps/" | grep -q "/$2"; }
+run icu icu.exe
+ck "ICU from deps/lib/$A, not the host's" 'own icu "lib/$A/libicuuc.so." && own icu "lib/$A/libicui18n.so." && ! host icu libicuuc.so ||
+    { inits icu | grep -i icu; false; }'
+run wic wic.exe
+ck "libturbojpeg from deps/lib/$A (WIC JPEG)" 'own wic "lib/$A/libturbojpeg.so.0" && ! host wic libturbojpeg.so || { inits wic | grep -i jpeg; false; }'
+run d3dc d3dcompiler.exe
+ck "vkd3d from deps/vkd3d/$V (D3DCompile)" 'own d3dc "vkd3d/$V/libvkd3d-utils.so.1" && own d3dc "vkd3d/$V/libvkd3d-shader.so.1" && ! host d3dc libvkd3d ||
+    { inits d3dc | grep -i vkd3d; tail -5 "$T/d3dc.out"; false; }'
+out=$("$B/titania" --ffmpeg 2>&1)
+ck "FFmpeg from deps/ffmpeg/$A" 'printf "%s" "$out" | grep -q "(all) from .*/deps/ffmpeg/$A\$" || { echo "$out"; false; }'
+run hello hello.exe
+F=$T/prefix/drive_c/windows/Fonts/LiberationSans-Regular.ttf
+ck "C:\\windows\\Fonts has Titania's Liberation fonts" '[ "$(readlink -f "$F")" = "$(readlink -f "$D/fonts/LiberationSans-Regular.ttf")" ] || { ls -l "$F"; false; }'
+
+# ---- the Steam tool: the real deps/ is complete; without one component it is refused ----
+if [ "$A" = x86_64 ]; then
+    st() { BUILD=$B BUILD32=${B%/build}/build32 VERSION=9.9-sc STRIP=0 sh packaging/steam/build.sh build "$T/$1"; }
+    DEPS=$D st out >"$T/st.log" 2>&1
+    ck "steam tool from the real deps/ (strict)" '[ $? -eq 0 ] && [ -f "$T/out/Titania-9.9-sc/titania/fonts/LiberationSans-Regular.ttf" ] &&
+        [ -f "$T/out/Titania-9.9-sc/titania/lib/$A/libxslt.so.1" ] && [ -f "$T/out/Titania-9.9-sc/titania/vkd3d/x86/libvkd3d-utils.so.1" ] &&
+        [ -z "$(find "$T/out/Titania-9.9-sc/titania" -name ".*")" ] || { cat "$T/st.log"; false; }'
+    rm -rf "$T/out"
+    mkdir -p "$T/nofonts" && for c in "$D"/*; do [ "${c##*/}" = fonts ] || ln -s "$c" "$T/nofonts/"; done
+    DEPS=$T/nofonts st part >"$T/part.log" 2>&1
+    ck "steam tool without deps/fonts refused" '[ $? -ne 0 ] && grep -q "lacks fonts: run make deps" "$T/part.log" && [ ! -e "$T/part/Titania-9.9-sc" ] ||
+        { cat "$T/part.log"; false; }'
+fi
+[ $fails -eq 0 ] && echo "SELF CONTAINED OK"

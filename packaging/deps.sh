@@ -1,16 +1,18 @@
 #!/bin/sh
-# Titania's own Direct3D translation layers (`make deps`), installed by `make install` under
-# <libdir>/titania and used before an installed Proton's copies (src/proton.cpp):
+# Everything Titania ships besides itself (`make deps`, the first step of `make all`), installed by `make install` under
+# <libdir>/titania and used before an installed Proton's or the host's copies (src/proton.cpp, src/bundled.cpp):
 #   - DXVK built from source at a pinned master commit (after 3.2: the first one that starts the
 #     submission queue threads only after the queue is initialised; no release has that fix yet);
 #   - VKD3D-Proton 3.1, the release build (sha256-checked);
-#   - a minimal 32-bit FFmpeg (packaging/ffmpeg.sh, GPL-2.0-or-later with libx264) from the release
+#   - Wine's vkd3d (packaging/vkd3d.sh, LGPL-2.1-or-later): the HLSL compiler behind d3dcompiler (src/d3dcompiler.cpp);
+#   - a minimal FFmpeg for x86_64 and i386 (packaging/ffmpeg.sh, GPL-2.0-or-later with libx264) from the release
 #     tarball (sha256-checked) and x264 from its stable branch at a pinned commit (the commit's tree
-#     sha256-checked), for 32-bit programs when the system has no usable multilib FFmpeg (the
-#     system's is preferred: it gets the distribution's security updates). The 32-bit runtime is
-#     built against its headers (deps/ffmpeg/include), else the host's: keep the same major (9.x).
+#     sha256-checked). Both runtimes are built against its headers (deps/ffmpeg/include) and load it first
+#     (src/mfav.cpp); x86_64 gets the nasm SIMD code when nasm is installed (installing it rebuilds).
 #     Security: the pins follow FFmpeg's 9.1.x point releases and x264's stable branch; bump them
 #     (here, PKGBUILD, .SRCINFO) when one ships.
+#   - OpenSSL (static, linked into the runtime), ICU, libxml2, libxslt, libjpeg-turbo and the Liberation fonts
+#     (packaging/corelibs.sh): deps/{openssl,lib,include,fonts}.
 #   - dxvk-nvapi 0.9.3 (MIT) built from source at its release tag (NVAPI for DXVK/VKD3D-Proton: DLSS,
 #     Reflex, used on NVIDIA GPUs only, src/proton.cpp): nvapi64.dll, nvofapi64.dll, nvapi.dll and its
 #     Vulkan Reflex layer (a host library, opt-in with DXVK_NVAPI_VKREFLEX=1). The commit's tree is
@@ -24,15 +26,16 @@
 #     that Proton commit pins (its wine submodule): the PE half lsteamclient.dll (mingw, UCRT) and the Linux half
 #     lsteamclient.so (static libstdc++/libgcc), for 64- and 32-bit programs. Used when no installed Proton has
 #     one (src/proton.cpp); the Linux half loads the running Steam client's steamclient.so.
-# Output: deps/dxvk/{x64,x32}, deps/vkd3d-proton/{x64,x86}, deps/ffmpeg/{i386,include},
+# Output: deps/dxvk/{x64,x32}, deps/vkd3d-proton/{x64,x86}, deps/vkd3d/{x64,x86}, deps/ffmpeg/{x86_64,i386,include},
 # deps/dxvk-nvapi/{x64,x32,layer,LICENSE}, deps/d7vk/{x32,LICENSE},
-# deps/lsteamclient/{{x86_64,i386}-{windows,unix},LICENSE} and deps/VERSIONS (repository root).
-# DEPS_ONLY="d7vk ..." makes only those (dxvk vkd3d ffmpeg nvapi d7vk lsteamclient), e.g. for a test. Downloads
-# and git clones are kept in deps/.work: a rebuild needs no network.
+# deps/lsteamclient/{{x86_64,i386}-{windows,unix},LICENSE}, deps/{openssl,lib,include,fonts} and deps/VERSIONS
+# (repository root). DEPS_ONLY="d7vk ..." makes only those (dxvk vkd3d ffmpeg nvapi d7vk lsteamclient vkd3d-shader
+# corelibs; vkd3d is VKD3D-Proton), e.g. for a test. Downloads, git clones and the build scripts' bookkeeping are kept
+# in deps/.work (never shipped): a rebuild needs no network.
 # The same pins are in packaging/arch/PKGBUILD and .SRCINFO: change them together (lsteamclient's are here only: the
 # PKGBUILD's prepare() runs this script for it).
 # Needs git, curl, meson (>= 1.0), ninja, glslang, mingw-w64 (x86_64 and i686), gcc multilib (-m32),
-# a host C++20 compiler, python3, zstd.
+# a host C++20 compiler, python3, zstd, and what packaging/{vkd3d,corelibs}.sh list.
 set -eu
 DXVK_VERSION=3.2-git736e80b
 DXVK_COMMIT=736e80bedeb48a74c882fef0f96745eacd694b4e   # master, first commit with the upstream queue-thread fix; its submodules are pinned by it
@@ -99,10 +102,14 @@ if want vkd3d && { [ ! -f "$out/vkd3d-proton/x64/d3d12.dll" ] || [ "$(cat "$out/
     echo "$VKD3D_SHA256" >"$out/vkd3d-proton/.sha256"
 fi
 
-# ---- 32-bit FFmpeg (with x264) ----
-# rebuilt when the tarball, the x264 commit or the configuration (packaging/ffmpeg.sh, FFMPEG_X86ASM) changes
-ffstamp="$FFMPEG_SHA256 x264=$X264_COMMIT $(sha256sum <"$top/packaging/ffmpeg.sh" | cut -d' ' -f1) x86asm=${FFMPEG_X86ASM:-0}"
-if want ffmpeg && { [ ! -f "$out/ffmpeg/i386/VERSION" ] || [ "$(cat "$out/ffmpeg/.stamp" 2>/dev/null)" != "$ffstamp" ]; }; then
+# ---- Wine's vkd3d (HLSL compiler; its own stamp per arch) ----
+if want vkd3d-shader; then sh "$top/packaging/vkd3d.sh" "$out" all; fi
+
+# ---- FFmpeg (with x264), x86_64 and i386 ----
+# rebuilt when the tarball, the x264 commit or the configuration (packaging/ffmpeg.sh, FFMPEG_X86ASM, nasm installed or
+# not: x86_64's SIMD code) changes
+ffstamp="$FFMPEG_SHA256 x264=$X264_COMMIT $(sha256sum <"$top/packaging/ffmpeg.sh" | cut -d' ' -f1) x86asm=${FFMPEG_X86ASM:-auto} nasm=$(command -v nasm >/dev/null && echo 1 || echo 0)"
+if want ffmpeg && { [ ! -f "$out/ffmpeg/i386/VERSION" ] || [ ! -f "$out/ffmpeg/x86_64/VERSION" ] || [ "$(cat "$out/ffmpeg/.stamp" 2>/dev/null)" != "$ffstamp" ]; }; then
     tarball=$work/ffmpeg-$FFMPEG_VERSION.tar.xz
     if [ ! -f "$tarball" ]; then curl -sSfL -o "$tarball.part" "$FFMPEG_URL" && mv -f "$tarball.part" "$tarball"; fi
     echo "$FFMPEG_SHA256  $tarball" | sha256sum -c --quiet - || { rm -f "$tarball"; echo "deps.sh: FFmpeg checksum mismatch" >&2; exit 1; }
@@ -117,10 +124,10 @@ if want ffmpeg && { [ ! -f "$out/ffmpeg/i386/VERSION" ] || [ "$(cat "$out/ffmpeg
     rm -rf "$work/ffmpeg" "$work/ffmpeg-out" "$work/ffmpeg-new"
     mkdir -p "$work/ffmpeg"
     tar -C "$work/ffmpeg" -xf "$tarball"
-    sh "$top/packaging/ffmpeg.sh" "$work/ffmpeg/ffmpeg-$FFMPEG_VERSION" "$work/ffmpeg-out" "$xsrc"
+    sh "$top/packaging/ffmpeg.sh" "$work/ffmpeg/ffmpeg-$FFMPEG_VERSION" "$work/ffmpeg-out" "$xsrc" all
     # the working copy stays until the new one is complete
     mkdir -p "$work/ffmpeg-new"
-    mv "$work/ffmpeg-out/i386" "$work/ffmpeg-out/include" "$work/ffmpeg-new/"
+    mv "$work/ffmpeg-out/x86_64" "$work/ffmpeg-out/i386" "$work/ffmpeg-out/include" "$work/ffmpeg-new/"
     echo "$ffstamp" >"$work/ffmpeg-new/.stamp"
     rm -rf "$out/ffmpeg"
     mv "$work/ffmpeg-new" "$out/ffmpeg"
@@ -237,14 +244,20 @@ if want lsteamclient && { [ ! -f "$out/lsteamclient/x86_64-windows/lsteamclient.
     rm -rf lsteamclient-obj
 fi
 
+# ---- OpenSSL, ICU, libxml2, libxslt, libjpeg-turbo, Liberation fonts (their own stamps) ----
+if want corelibs; then sh "$top/packaging/corelibs.sh" "$out"; fi
+
 # only what $out has (DEPS_ONLY builds a part; what an earlier run made stays)
 {
     [ -d "$out/dxvk" ] && printf 'DXVK %s (%s)\n' "$DXVK_VERSION" "$DXVK_COMMIT"
     [ -d "$out/vkd3d-proton" ] && printf 'VKD3D-Proton %s (sha256 %s)\n' "$VKD3D_VERSION" "$VKD3D_SHA256"
-    [ -d "$out/ffmpeg" ] && printf 'FFmpeg %s i386 (sha256 %s) with x264 %s, GPL-2.0-or-later\n' "$FFMPEG_VERSION" "$FFMPEG_SHA256" "$X264_COMMIT"
+    for a in x64 x86; do if [ -f "$out/vkd3d/$a/VERSION" ]; then head -n 1 "$out/vkd3d/$a/VERSION"; fi; done
+    for a in x86_64 i386; do if [ -f "$out/ffmpeg/$a/VERSION" ]; then
+        printf 'FFmpeg %s %s (sha256 %s) with x264 %s, GPL-2.0-or-later\n' "$FFMPEG_VERSION" "$a" "$FFMPEG_SHA256" "$X264_COMMIT"; fi; done
     [ -d "$out/dxvk-nvapi" ] && printf 'dxvk-nvapi %s (%s, MIT)\n' "$DXVK_NVAPI_VERSION" "$DXVK_NVAPI_COMMIT"
     [ -d "$out/d7vk" ] && printf 'd7vk %s (sha256 %s, Zlib)\n' "$D7VK_VERSION" "$D7VK_SHA256"
     [ -d "$out/lsteamclient" ] && printf 'lsteamclient from Proton %s (%s, Steamworks SDK licence, winecrt0 LGPL-2.1-or-later)\n' "$LSTEAMCLIENT_VERSION" "$LSTEAMCLIENT_COMMIT"
+    cat "$work/corelibs/VERSIONS" 2>/dev/null || :
     :
 } >"$out/VERSIONS"
 echo "deps: $(cat "$out/VERSIONS" | tr '\n' ';') in $out"

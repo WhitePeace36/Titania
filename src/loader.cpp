@@ -3439,7 +3439,7 @@ std::vector<std::string> tt_dll_dirs_copy(void)
 
 /* Fallback for system DLLs Titania does not provide: Wine's PE builds of DLLs that work without
  * Wine's Unix side (pure Windows code on top of APIs Titania implements). Directories: the
- * colon-separated TITANIA_WINE_DLLS, else an installed Proton's and Titania's own lsteamclient (tt_proton_wine_dirs),
+ * colon-separated TITANIA_WINE_DLLS, else Titania's own lsteamclient and an installed Proton's (tt_proton_wine_dirs),
  * else a system Wine (/usr/lib/wine/<arch>-windows, lib64, /opt/wine*). Only the listed DLLs are taken from there. */
 int tt_proton_search(const char *fname, char *out, size_t n);
 std::vector<std::string> tt_proton_wine_dirs(void);
@@ -3481,10 +3481,10 @@ static bool search_wine_dll(const char *fname, char *out, size_t outsz)
         free(copy);
         return false;
     }
-    for (const std::string &d : tt_proton_wine_dirs())   /* an installed Proton's Wine, then Titania's own lsteamclient */
+    for (const std::string &d : tt_proton_wine_dirs())   /* Titania's own lsteamclient, then an installed Proton's Wine */
         if (file_exists_ci(d.c_str(), fname, out, outsz)) {
             /* lsteamclient only with its own Linux half beside it: else unixlib.cpp would pair it with another build's
-             * (a WoW64-only Proton has no i386-unix one); the next directory (Titania's matched pair) serves it */
+             * (a WoW64-only Proton has no i386-unix one); the next directory serves it */
             std::string so = d.substr(0, d.rfind("-windows")) + "-unix/lsteamclient.so";
             if (!strcasecmp(fname, "lsteamclient.dll") && access(so.c_str(), F_OK)) { TT_TRACE("skipping %s: no %s\n", out, so.c_str()); continue; }
             TT_TRACE("using Proton's or Titania's %s\n", out);

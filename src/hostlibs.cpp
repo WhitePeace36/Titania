@@ -13,6 +13,9 @@
  * load per call. A slot starts at a resolver entry for its symbol (below), which loads the symbol's library once
  * (under a lock), looks the symbol up, fills its slot and goes on to it. A library or symbol that is missing ends the
  * process with a message naming it (as a missing linked library did, at start), not with a crash.
+ *
+ * Titania's own copy (packaging/corelibs.sh, lib/<arch>/<soname>: the build it was compiled and tested against, RUNPATH
+ * $ORIGIN) comes first; the host's library of the same soname only when there is none.
  */
 #include "titania.h"
 #include <dlfcn.h>
@@ -29,6 +32,7 @@ extern const char *const tt_hostlib_sonames[];
 extern const int tt_hostlib_nlibs;
 __attribute__((visibility("hidden"), used)) void *tt_hostlib_resolve(long i);
 }
+void *tt_bundled_dlopen(const char *soname, int flags);   /* proton.cpp */
 
 namespace {
 pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
@@ -51,7 +55,7 @@ void *library(long li, const char *sym)
     pthread_mutex_lock(&lock);
     if (!(h = handles[li])) {
         const char *so = tt_hostlib_sonames[li];
-        if (!(h = dlopen(so, RTLD_LAZY | RTLD_LOCAL))) fail(so, dlerror(), sym);   /* lazy, as a linked library binds */
+        if (!(h = tt_bundled_dlopen(so, RTLD_LAZY | RTLD_LOCAL))) fail(so, dlerror(), sym);   /* lazy, as a linked library binds */
         /* its variables (xmlFree): their values now, before any of its functions runs */
         for (int j = 0; j < tt_hostlib_nsyms; j++) {
             const tt_hostlib_sym &t = tt_hostlib_syms[j];

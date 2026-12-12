@@ -17,11 +17,13 @@
 # Every shared library is one file named by its soname, stripped, with RUNPATH $ORIGIN (they find each other in
 # their directory), no text relocations and no libstdc++.so; licences are OUTDIR/lib/LICENSE.<component>*,
 # OUTDIR/openssl/LICENSE.txt and OUTDIR/fonts/LICENSE. Built on the host: the libraries need the host's glibc or newer.
-# Downloads are kept in CORELIBS_CACHE (default OUTDIR/.cache): put the tarballs there to build offline. A component
-# is rebuilt when OUTDIR/.stamp.<component> differs from this script's sha256 (the pins and recipes are all here);
-# OUTDIR/.files.<component> lists its files, OUTDIR/VERSIONS what is there. Ship only fonts, lib, include, openssl.
-# JOBS (default 4) parallel jobs. Needs gcc/g++ with multilib (-m32), perl, make, cmake, curl; nasm for
-# libjpeg-turbo's SIMD code (without it the C code: correct, slower).
+# OUTDIR gets only fonts, lib, include and openssl; the bookkeeping is in OUTDIR/.work/corelibs ($st below): downloads
+# in CORELIBS_CACHE (default $st/cache: put the tarballs there to build offline), $st/stamp.<component> (rebuilt when it
+# differs from this script's sha256: the pins and recipes are all here), $st/files.<component> (its files) and
+# $st/VERSIONS (what OUTDIR has; packaging/deps.sh copies it into deps/VERSIONS).
+# JOBS (default 4) parallel jobs. Needs gcc/g++ with multilib (-m32) and static libstdc++ for both (ICU), binutils
+# (readelf, strip), perl, make, cmake, curl, xz; nasm for libjpeg-turbo's SIMD code (without it the C code: correct,
+# slower).
 # Security: bump the pins when the upstream point releases ship (OpenSSL 4.1.x, ICU 78.x, libxml2 2.15.x, ...).
 set -eu
 OPENSSL_VERSION=4.1.1
@@ -48,22 +50,24 @@ shift
 [ $# -gt 0 ] || set -- openssl icu libxml2 libxslt libjpeg-turbo fonts
 mkdir -p "$out"
 out=$(cd "$out" && pwd)
-cache=${CORELIBS_CACHE:-$out/.cache}
-mkdir -p "$cache"
+st=$out/.work/corelibs
+cache=${CORELIBS_CACHE:-$st/cache}
+mkdir -p "$st" "$cache"
 jobs=${JOBS:-4}
 stamp=$(sha256sum <"$0" | cut -d' ' -f1)
 unset CFLAGS CXXFLAGS CPPFLAGS LDFLAGS   # the host's (makepkg's) flags are for 64-bit code; each build sets its own
 
 die() { echo "corelibs.sh: $*" >&2; exit 1; }
 # built C: OUTDIR has component C from this version of the script
-built() { [ "$(cat "$out/.stamp.$1" 2>/dev/null)" = "$stamp" ]; }
+built() { [ "$(cat "$st/stamp.$1" 2>/dev/null)" = "$stamp" ]; }
 # run CMD...: into the component's log, its tail on failure
 run() { "$@" >>"$log" 2>&1 || { tail -n 30 "$log" >&2; die "$c: $1 failed (log $log)"; }; }
 # unpack URL SHA256: the tarball, downloaded once into the cache and checked every time, unpacked into $src
 unpack() {
     f=$cache/${1##*/}
     [ -f "$f" ] || { curl -sSfL -o "$f.part" "$1" && mv -f "$f.part" "$f"; } || die "cannot download $1"
-    echo "$2  $f" | sha256sum -c --quiet - >/dev/null 2>&1 || die "checksum mismatch: $f (expected $2)"
+    # a corrupt or truncated download goes, so the next run fetches it again
+    echo "$2  $f" | sha256sum -c --quiet - >/dev/null 2>&1 || { rm -f "$f"; die "checksum mismatch: $1 (expected $2)"; }
     src=$w/src
     rm -rf "$src"
     mkdir -p "$src"
@@ -83,7 +87,7 @@ arch() {
 # RUNPATH $ORIGIN from an ld response file: no make, libtool or pkgdata (system()) level can expand the $ in it;
 # libgcc linked in (gcc's i386 links record libgcc_s.so.1 even when nothing in it is used)
 autotools() {
-    echo '-rpath=$ORIGIN' >"$w/rpath.ld"
+    echo '-rpath=$ORIGIN --enable-new-dtags' >"$w/rpath.ld"
     (cd "$b" && run env CC="$cc" CXX="$cxx" CFLAGS=-O2 CXXFLAGS=-O2 LDFLAGS="$ldflags -static-libgcc -Wl,--as-needed -Wl,@$w/rpath.ld" \
         "$src/configure" --host="$host" --prefix=/usr --libdir=/usr/lib --sysconfdir=/etc "$@" &&
      run make -j"$jobs" && run make install DESTDIR="$i")
@@ -96,13 +100,19 @@ headers() {
 # libs NAME...: $i/usr/lib/NAME.so into $s/lib/$a under its soname, stripped and checked
 libs() {
     mkdir -p "$s/lib/$a"
+    case $a in x86_64) class=ELF64 ;; *) class=ELF32 ;; esac
     for l in "$@"; do
         n=$(readelf -d "$i/usr/lib/$l.so" | sed -n 's/.*(SONAME).*\[\(.*\)\]/\1/p')
         [ -n "$n" ] || die "$l.so ($a) has no soname"
         cp -L "$i/usr/lib/$l.so" "$s/lib/$a/$n"
         strip --strip-unneeded "$s/lib/$a/$n"
+        readelf -h "$s/lib/$a/$n" | grep -q "Class: *$class\$" || die "$n ($a) is not $class"
         d=$(readelf -d "$s/lib/$a/$n")
-        case $d in *TEXTREL*) die "$n ($a) has text relocations" ;; *'libstdc++'*) die "$n ($a) needs libstdc++.so" ;; esac
+        case $d in
+            *TEXTREL*) die "$n ($a) has text relocations" ;;
+            *'libstdc++'*) die "$n ($a) needs libstdc++.so" ;;
+            *libgcc_s*) die "$n ($a) needs libgcc_s.so" ;;
+        esac
         printf '%s\n' "$d" | grep -q 'RUNPATH.*\[\$ORIGIN\]' || die "$n ($a) has no RUNPATH \$ORIGIN"
     done
 }
@@ -196,6 +206,7 @@ build_libjpeg_turbo() {
         set -- -DCMAKE_BUILD_TYPE=Release
         [ "$a" = i386 ] && set -- "$@" -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=i386
         run env CC="$cc" cmake -S "$w/src" -B "$b" "$@" -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_SHARED_LINKER_FLAGS=-Wl,--enable-new-dtags \
             -DENABLE_STATIC=OFF -DENABLE_SHARED=ON -DWITH_TURBOJPEG=ON -DWITH_JAVA=OFF
         run cmake --build "$b" -j "$jobs"
         run env DESTDIR="$i" cmake --install "$b"
@@ -214,19 +225,18 @@ build_fonts() {
 for c in "$@"; do
     case $c in openssl | icu | libxml2 | libxslt | libjpeg-turbo | fonts) ;; *) die "unknown component $c" ;; esac
     ! built "$c" || continue
-    w=$out/.work/$c s=$out/.work/$c/stage log=$out/.work/$c.log ldflags=
+    w=$st/$c s=$st/$c/stage log=$st/$c.log ldflags=
     rm -rf "$w" "$log"
     mkdir -p "$s"
     echo "corelibs: building $c (log $log)"
     "build_$(echo "$c" | tr - _)"
     # replace the component's previous files (its list) with the new ones
-    if [ -f "$out/.files.$c" ]; then (cd "$out" && xargs rm -f <".files.$c"); fi
-    (cd "$s" && find . ! -type d) >"$out/.files.$c"
+    if [ -f "$st/files.$c" ]; then (cd "$out" && xargs rm -f <"$st/files.$c"); fi
+    (cd "$s" && find . ! -type d) >"$st/files.$c"
     cp -R "$s/." "$out/"
-    echo "$stamp" >"$out/.stamp.$c"
+    echo "$stamp" >"$st/stamp.$c"
     rm -rf "$w" "$log"
 done
-rmdir "$out/.work" 2>/dev/null || true
 
 # only what OUTDIR has from this script (a partial build keeps what an earlier run made)
 {
@@ -237,5 +247,5 @@ rmdir "$out/.work" 2>/dev/null || true
     built libjpeg-turbo && printf 'libjpeg-turbo %s (sha256 %s), BSD-3-Clause AND IJG AND Zlib\n' "$LIBJPEG_TURBO_VERSION" "$LIBJPEG_TURBO_SHA256"
     built fonts && printf 'Liberation fonts %s (sha256 %s), OFL-1.1\n' "$LIBERATION_VERSION" "$LIBERATION_SHA256"
     :
-} >"$out/VERSIONS"
-echo "corelibs: $(tr '\n' ';' <"$out/VERSIONS") in $out"
+} >"$st/VERSIONS"
+echo "corelibs: $(tr '\n' ';' <"$st/VERSIONS") in $out"

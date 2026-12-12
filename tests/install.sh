@@ -8,7 +8,8 @@ trap 'rm -rf "$T"' EXIT
 D=$T/dest
 fails=0
 ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
-inst() { DESTDIR=$D PREFIX=/usr BUILD=$B BUILD32=${B}32 DEPS=$T/deps sh packaging/install.sh "$@"; }
+# ALLOW_PARTIAL=1: the stand-ins below are not all of make deps (a real deps/ is required by default, checked below)
+inst() { DESTDIR=$D PREFIX=/usr BUILD=$B BUILD32=${B}32 DEPS=$T/deps ALLOW_PARTIAL=1 sh packaging/install.sh "$@"; }
 export XDG_CACHE_HOME=$T/cache XDG_DATA_HOME=$T/data HOME=$T/home
 
 # stand-ins for Titania's own DXVK / VKD3D-Proton (make deps) and for an installed Proton:
@@ -31,7 +32,11 @@ cp "$F" "$T/override/d3d11.dll"
 # a file of somebody else in the same tree must survive uninstall
 mkdir -p "$D/usr/bin" && echo other >"$D/usr/bin/other-tool"
 
+DESTDIR=$D PREFIX=/usr BUILD=$B BUILD32=${B}32 DEPS=$T/deps sh packaging/install.sh install >"$T/out0" 2>&1
+ck "without ALLOW_PARTIAL=1 a deps/ without all components is refused, nothing installed" '[ $? -ne 0 ] &&
+    grep -q "lacks.* vkd3d/x64.* lsteamclient/LICENSE: run make deps" "$T/out0" && [ ! -e "$D/usr/lib/titania" ]'
 inst install >"$T/out1" 2>&1; ck "install succeeds" '[ $? -eq 0 ]'
+ck "ALLOW_PARTIAL=1 names what is missing" 'grep -q "lacks.* fonts.*(ALLOW_PARTIAL=1)" "$T/out1"'
 M=$D/usr/lib/titania/install-manifest
 ck "manifest written" '[ -f "$M" ]'
 ck "binary symlink" '[ -L "$D/usr/bin/titania" ] && [ "$(readlink "$D/usr/bin/titania")" = /usr/lib/titania/x86_64/titania ]'
@@ -136,6 +141,8 @@ ck "PKGBUILD pins the FFmpeg of deps.sh and builds it with packaging/ffmpeg.sh" 
 ck ".SRCINFO pins the FFmpeg of deps.sh" 'grep -q "ffmpeg-$ff_ver.tar.xz$" packaging/arch/.SRCINFO && grep -q "$ff_sha" packaging/arch/.SRCINFO'
 ck "PKGBUILD pins the DXVK commit of deps.sh" '[ -n "$dxvk_commit" ] && grep -q "dxvk.git#commit=$dxvk_commit'"'"'" "$P" && grep -q "^_dxvk_version=$dxvk_ver$" "$P"'
 ck "PKGBUILD pins the VKD3D-Proton of deps.sh" 'grep -q "^_vkd3d_version=$vkd3d_ver$" "$P" && grep -q "$vkd3d_sha" "$P"'
+ck "PKGBUILD builds vkd3d and the core libraries with deps.sh, the runtimes against them" 'grep -q "DEPS_ONLY='"'"'lsteamclient vkd3d-shader corelibs'"'"'" "$P" &&
+    grep -q "make runtime DEPS=" "$P" && grep -q "make all32 DEPS=" "$P"'
 sums=$(bash -c '. "$1"; [ ${#source[@]} -eq ${#sha256sums[@]} ] && printf "%s\n" "${sha256sums[@]}" | grep -c "^SKIP$"' sh "./$P")
 ck "PKGBUILD checksums every source but Titania" '[ "$sums" = 1 ] && grep -q "^sha256sums=('"'"'SKIP'"'"'" "$P"'
 ck "PKGBUILD leaves the install manifest to make uninstall" 'grep -q "rm .*install-manifest" "$P"'

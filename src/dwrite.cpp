@@ -43,6 +43,8 @@
 #include <algorithm>
 #include <limits>
 
+void gdi_text_init(void);   /* gdi_text.cpp: FreeType + fontconfig with Titania's own fonts */
+
 
 /* ================================================================== font data */
 
@@ -290,7 +292,7 @@ pthread_once_t system_once = PTHREAD_ONCE_INIT;
 void build_system(void)
 {
     CollectionData *c = new CollectionData();
-    FcInit();
+    gdi_text_init();   /* FcInit with Titania's own fonts added (gdi_text.cpp) */
     FcPattern *pat = FcPatternCreate();
     FcPatternAddBool(pat, FC_SCALABLE, FcTrue);
     FcObjectSet *os = FcObjectSetBuild(FC_FAMILY, FC_STYLE, FC_FILE, FC_INDEX, FC_WEIGHT, FC_WIDTH, FC_SLANT, FC_FULLNAME, FC_POSTSCRIPT_NAME, (char *)0);

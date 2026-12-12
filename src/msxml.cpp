@@ -92,6 +92,7 @@ static std::string declared_encoding(const std::string &bytes, size_t s)
 
 using tt::IUnknown;
 HRESULT tt_msxml_read_stream(IUnknown *u, std::string *out);   /* a program's stream to its end (below) */
+void *tt_bundled_dlopen(const char *soname, int flags);         /* proton.cpp: Titania's own lib/<arch>/<soname>, else the host's */
 
 namespace msx {
 
@@ -4235,7 +4236,7 @@ static bool xslt_load()
 {
     if (xslt.tried) return xslt.ok;
     xslt.tried = true;
-    void *h = dlopen("libxslt.so.1", RTLD_NOW | RTLD_LOCAL);
+    void *h = tt_bundled_dlopen("libxslt.so.1", RTLD_NOW | RTLD_LOCAL);
     if (!h) return false;
     /* the structure fields read below (maxTemplateDepth, state, errors, the xsl:output fields) are laid out
      * as in the build host's headers since 1.1.34; an older library is not used (transforms: E_NOTIMPL) */

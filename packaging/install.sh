@@ -15,8 +15,12 @@
 #                                           game as "<its directory>/wine64-preloader", as in Proton's i386-unix
 #   $LIBDIR/titania/dxvk/{x64,x32}          Titania's own DXVK and VKD3D-Proton (deps/, make deps)
 #   $LIBDIR/titania/vkd3d-proton/{x64,x86}
-#   $LIBDIR/titania/ffmpeg/i386             Titania's 32-bit FFmpeg (GPL-2.0-or-later with libx264, deps/ffmpeg, make deps):
-#                                           used when the system has no 32-bit FFmpeg
+#   $LIBDIR/titania/vkd3d/{x64,x86}         Titania's own vkd3d (HLSL compiler for d3dcompiler, LGPL-2.1-or-later)
+#   $LIBDIR/titania/ffmpeg/{x86_64,i386}    Titania's own FFmpeg (GPL-2.0-or-later with libx264), used before the system's
+#   $LIBDIR/titania/lib/{x86_64,i386}       Titania's own ICU, libxml2, libxslt, libturbojpeg (licences: lib/LICENSE.*)
+#   $LIBDIR/titania/fonts                   the Liberation fonts (OFL-1.1, metric-compatible Arial, Times New Roman, Courier New)
+#   $LIBDIR/titania/LICENSE.openssl         the licence of the OpenSSL linked into the runtimes
+#   $LIBDIR/titania/VERSIONS                the versions of all of these (deps/VERSIONS)
 #   $LIBDIR/titania/dxvk-nvapi/{x64,x32,layer}  Titania's own dxvk-nvapi (NVIDIA GPUs) and its licence
 #   $LIBDIR/titania/d7vk/x32                Titania's own d7vk (Direct3D 3-7 for 32-bit programs) and its licence
 #   $LIBDIR/titania/lsteamclient/<arch>-{windows,unix}  Titania's own lsteamclient (Steam client bridge) and its licence
@@ -30,7 +34,8 @@
 # remove the image cache (`titania --clean-cache`) instead of deleting it.
 #
 # Variables: DESTDIR, PREFIX (/usr/local), BINDIR, LIBDIR, DATADIR, BUILD (build), BUILD32 (build32),
-# DEPS (deps).
+# DEPS (deps), ALLOW_PARTIAL (0: every component above must be in DEPS; 1: install what is there, for development and
+# tests: the rest falls back to the host's or an installed Proton's).
 set -eu
 
 cmd=${1:-}
@@ -93,6 +98,15 @@ tree() {   # src dst
 
 do_install() {
     [ -x "$BUILD/titania" ] || die "$BUILD/titania missing: run make first"
+    missing=
+    for c in dxvk/x64 vkd3d-proton/x64 vkd3d/x64 vkd3d/x86 ffmpeg/x86_64/VERSION ffmpeg/i386/VERSION lib/x86_64 lib/i386 fonts \
+             lsteamclient/LICENSE; do
+        [ -e "$DEPS/$c" ] || missing="$missing $c"
+    done
+    if [ -n "$missing" ]; then
+        [ "${ALLOW_PARTIAL:-0}" = 1 ] || die "$DEPS lacks$missing: run make deps (ALLOW_PARTIAL=1 installs without them)"
+        echo "install.sh: $DEPS lacks$missing (ALLOW_PARTIAL=1): those come from the host or an installed Proton" >&2
+    fi
     if [ -f "$DESTDIR$MANIFEST" ]; then
         # an earlier install: remove what it installed so renamed files do not linger
         do_uninstall quiet
@@ -123,19 +137,19 @@ do_install() {
         >"$desktop"
     file 644 "$desktop" "$DATADIR/applications/titania.desktop"
     rm -f "$desktop"
-    # Titania's own DXVK and VKD3D-Proton (packaging/deps.sh), found by the runtime at ../dxvk etc.
-    if [ -d "$DEPS/dxvk/x64" ] && [ -d "$DEPS/vkd3d-proton/x64" ]; then
-        tree "$DEPS/dxvk" "$TTLIB/dxvk"
-        tree "$DEPS/vkd3d-proton" "$TTLIB/vkd3d-proton"
-        if [ -f "$DEPS/VERSIONS" ]; then file 644 "$DEPS/VERSIONS" "$TTLIB/VERSIONS-d3d"; fi
-        # dxvk-nvapi (with its MIT licence), found at ../dxvk-nvapi; an older deps/ may lack it
-        if [ -f "$DEPS/dxvk-nvapi/x64/nvapi64.dll" ]; then
-            tree "$DEPS/dxvk-nvapi" "$TTLIB/dxvk-nvapi"
-        else
-            echo "install.sh: $DEPS/dxvk-nvapi missing (make deps): NVAPI (DLSS, Reflex) needs an installed Proton" >&2
-        fi
+    # Titania's own components (packaging/deps.sh), found by the runtime at ../<name> (src/proton.cpp tt_bundled_path);
+    # tree skips the build scripts' dot files (.stamp, .commit, ...)
+    for c in dxvk vkd3d-proton vkd3d lib fonts; do if [ -d "$DEPS/$c" ]; then tree "$DEPS/$c" "$TTLIB/$c"; fi; done
+    for a in x86_64 i386; do
+        if [ -f "$DEPS/ffmpeg/$a/VERSION" ]; then own_dir "$TTLIB/ffmpeg"; tree "$DEPS/ffmpeg/$a" "$TTLIB/ffmpeg/$a"; fi
+    done
+    if [ -f "$DEPS/openssl/LICENSE.txt" ]; then file 644 "$DEPS/openssl/LICENSE.txt" "$TTLIB/LICENSE.openssl"; fi
+    if [ -f "$DEPS/VERSIONS" ]; then file 644 "$DEPS/VERSIONS" "$TTLIB/VERSIONS"; fi
+    # dxvk-nvapi (with its MIT licence), found at ../dxvk-nvapi
+    if [ -f "$DEPS/dxvk-nvapi/x64/nvapi64.dll" ]; then
+        tree "$DEPS/dxvk-nvapi" "$TTLIB/dxvk-nvapi"
     else
-        echo "install.sh: $DEPS/dxvk or $DEPS/vkd3d-proton missing (make deps): Direct3D needs TITANIA_DLL_PATH or an installed Proton" >&2
+        echo "install.sh: $DEPS/dxvk-nvapi missing (make deps): NVAPI (DLSS, Reflex) needs an installed Proton" >&2
     fi
     # d7vk (with its Zlib licence), found by the runtime at ../d7vk; without it ddraw is the builtin's alone
     if [ -f "$DEPS/d7vk/x32/ddraw.dll" ]; then
@@ -143,19 +157,8 @@ do_install() {
     else
         echo "install.sh: $DEPS/d7vk missing (make deps): Direct3D 3-7 needs an installed Proton's d7vk" >&2
     fi
-    # lsteamclient (with its licence), found by the runtime at ../lsteamclient after an installed Proton's
-    if [ -f "$DEPS/lsteamclient/LICENSE" ]; then
-        tree "$DEPS/lsteamclient" "$TTLIB/lsteamclient"
-    else
-        echo "install.sh: $DEPS/lsteamclient missing (make deps): Steam games need an installed Proton's lsteamclient" >&2
-    fi
-    # Titania's 32-bit FFmpeg (packaging/ffmpeg.sh, with its licence), found by the runtime at ../ffmpeg/i386
-    if [ -f "$DEPS/ffmpeg/i386/VERSION" ]; then
-        own_dir "$TTLIB/ffmpeg"
-        tree "$DEPS/ffmpeg/i386" "$TTLIB/ffmpeg/i386"
-    elif [ -x "$BUILD32/titania" ]; then
-        echo "install.sh: $DEPS/ffmpeg/i386 missing (make deps): 32-bit programs need the system's 32-bit FFmpeg for video" >&2
-    fi
+    # lsteamclient (with its licence), found by the runtime at ../lsteamclient before an installed Proton's
+    if [ -f "$DEPS/lsteamclient/LICENSE" ]; then tree "$DEPS/lsteamclient" "$TTLIB/lsteamclient"; fi
     add "$MANIFEST"
     mkdir -p "$DESTDIR$TTLIB"
     cp "$tmpman" "$DESTDIR$MANIFEST"

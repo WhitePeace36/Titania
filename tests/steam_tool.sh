@@ -23,6 +23,13 @@ done
 mkdir -p "$T/deps/dxvk/.work" && echo junk >"$T/deps/dxvk/.work/x"
 echo "DXVK test" >"$T/deps/VERSIONS"
 mkdir -p "$T/deps/ffmpeg/i386" "$T/deps/ffmpeg/include" && for f in libavcodec.so.63 COPYING.LGPLv2.1 VERSION; do echo "$f" >"$T/deps/ffmpeg/i386/$f"; done
+# the rest of a complete deps/ (build.sh refuses less without ALLOW_PARTIAL=1); names the runtime does not load
+for f in vkd3d/x64/VERSION vkd3d/x86/VERSION vkd3d/x64/.stamp ffmpeg/x86_64/VERSION ffmpeg/x86_64/COPYING.GPLv2 lib/x86_64/standin.so \
+         lib/i386/standin.so lib/LICENSE.icu fonts/LICENSE lsteamclient/LICENSE lsteamclient/x86_64-windows/standin.dll \
+         openssl/LICENSE.txt openssl/x86_64/lib/libcrypto.a openssl/include/openssl/standin.h include/unicode/standin.h; do
+    mkdir -p "$(dirname "$T/deps/$f")" && echo "$f" >"$T/deps/$f"
+done
+mkdir -p "$T/partial" && command cp -a "$T/deps/dxvk" "$T/deps/vkd3d-proton" "$T/partial/"
 
 st build "$T/out" >"$T/build.log" 2>&1; ck "build succeeds" '[ $? -eq 0 ] || { cat "$T/build.log"; false; }'
 P=$T/out/Titania-9.9-test
@@ -36,6 +43,17 @@ ck "wine64-preloader is a hard link of the stripped 64-bit runtime (EOS Easy Ant
 ck "dxvk-nvapi packaged with its licence" '[ -f "$P/titania/dxvk-nvapi/x64/nvapi64.dll" ] && [ -f "$P/titania/dxvk-nvapi/x32/nvapi.dll" ] && [ -f "$P/titania/dxvk-nvapi/LICENSE" ]'
 ck "no hidden build leftovers copied from deps/" '[ ! -e "$P/titania/dxvk/.work" ]'
 ck "32-bit FFmpeg packaged with its licence, without headers" '[ -f "$P/titania/ffmpeg/i386/libavcodec.so.63" ] && [ -f "$P/titania/ffmpeg/i386/COPYING.LGPLv2.1" ] && [ ! -e "$P/titania/ffmpeg/include" ]'
+ck "vkd3d, 64-bit FFmpeg, lib, fonts, lsteamclient, licences and VERSIONS packaged, no build stamps" '[ -f "$P/titania/vkd3d/x64/VERSION" ] &&
+    [ -f "$P/titania/vkd3d/x86/VERSION" ] && [ ! -e "$P/titania/vkd3d/x64/.stamp" ] && [ -f "$P/titania/ffmpeg/x86_64/COPYING.GPLv2" ] &&
+    [ -f "$P/titania/lib/x86_64/standin.so" ] && [ -f "$P/titania/lib/i386/standin.so" ] && [ -f "$P/titania/lib/LICENSE.icu" ] &&
+    [ -f "$P/titania/fonts/LICENSE" ] && [ -f "$P/titania/lsteamclient/x86_64-windows/standin.dll" ] && [ -f "$P/titania/LICENSE.openssl" ] &&
+    [ "$(cat "$P/VERSIONS")" = "DXVK test" ]'
+ck "build-time parts of deps/ not packaged (static OpenSSL, headers)" '[ ! -e "$P/titania/openssl" ] && [ ! -e "$P/titania/include" ]'
+ck "deps/ without all components refused (ALLOW_PARTIAL=1 needed)" '! BUILD=$B DEPS=$T/partial VERSION=9.9-part sh packaging/steam/build.sh build "$T/part" 2>"$T/part.err" &&
+    grep -q "lacks vkd3d/x64 vkd3d/x86 ffmpeg/x86_64/VERSION ffmpeg/i386/VERSION lib/x86_64 lib/i386 fonts lsteamclient/LICENSE: run make deps" "$T/part.err" &&
+    [ ! -e "$T/part/Titania-9.9-part" ] && [ ! -e "$T/part/.Titania-9.9-part.tmp" ]'
+ck "ALLOW_PARTIAL=1 packages a partial deps/" 'BUILD=$B DEPS=$T/partial ALLOW_PARTIAL=1 VERSION=9.9-part sh packaging/steam/build.sh build "$T/part" >/dev/null 2>&1 &&
+    [ -f "$T/part/Titania-9.9-part/titania/dxvk/x64/d3d11.dll" ] && [ ! -e "$T/part/Titania-9.9-part/titania/fonts" ]'
 if [ -x "$B32/titania" ]; then ck "32-bit runtime packaged" '[ -x "$P/titania/i386/titania" ] && [ -f "$P/titania/i386/ntdll.so" ]'; fi
 
 # .vdf syntax: KeyValues text (quoted tokens, braces, // comments), balanced, and the keys Steam reads

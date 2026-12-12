@@ -18,15 +18,20 @@
 #   Titania-<version>/titania/i386/wine64-preloader       the 64-bit runtime (a 32-bit bootstrapper's 64-bit game)
 #   Titania-<version>/files/bin/wine              Wine's command line (Lutris' Proton versions, winetricks), with
 #                                                  wine64, wineserver, wineboot, ... as links to it (docs/STEAM.md)
-#   Titania-<version>/titania/{dxvk,vkd3d-proton}  Titania's own Direct3D layers (make deps)
-#   Titania-<version>/titania/ffmpeg/i386          Titania's 32-bit FFmpeg, GPL-2.0-or-later (make deps)
-#   Titania-<version>/titania/vkd3d/{x64,x86}      the host's vkd3d HLSL compiler (LGPL-2.1-or-later) and SPIRV-Tools (Apache-2.0)
-#   Titania-<version>/titania/dxvk-nvapi           Titania's own dxvk-nvapi with its licence (make deps)
-#   Titania-<version>/titania/d7vk                 Titania's own d7vk (32-bit ddraw.dll) with its licence (make deps)
-#   Titania-<version>/version, LICENSE, VERSIONS-d3d
+#   Titania-<version>/titania/{dxvk,vkd3d-proton}  Titania's own Direct3D layers (make deps, as all below)
+#   Titania-<version>/titania/vkd3d/{x64,x86}      Titania's own vkd3d HLSL compiler (LGPL-2.1-or-later)
+#   Titania-<version>/titania/ffmpeg/{x86_64,i386} Titania's own FFmpeg, GPL-2.0-or-later
+#   Titania-<version>/titania/lib/{x86_64,i386}    Titania's own ICU, libxml2, libxslt, libturbojpeg (licences: lib/LICENSE.*)
+#   Titania-<version>/titania/fonts                the Liberation fonts (OFL-1.1)
+#   Titania-<version>/titania/lsteamclient         Titania's own lsteamclient (Steam client bridge) with its licence
+#   Titania-<version>/titania/dxvk-nvapi           Titania's own dxvk-nvapi with its licence
+#   Titania-<version>/titania/d7vk                 Titania's own d7vk (32-bit ddraw.dll) with its licence
+#   Titania-<version>/titania/LICENSE.openssl      the licence of the OpenSSL linked into the runtimes
+#   Titania-<version>/version, LICENSE, VERSIONS   (VERSIONS: deps/VERSIONS, the pins of all of these)
 #
 # Variables: VERSION (default: the runtime's version + git commit), BUILD (build), BUILD32 (build32),
-# DEPS (deps), NAME (Titania-$VERSION: the directory and Steam's internal tool name),
+# DEPS (deps), ALLOW_PARTIAL (0: every component above but dxvk-nvapi and d7vk must be in DEPS; 1: package what is
+# there, for development and tests: the rest comes from the game's host or an installed Proton), NAME (Titania-$VERSION: the directory and Steam's internal tool name),
 # DISPLAY_NAME (what Steam's compatibility menu shows; default "Titania <version> (g<commit>)", from VERSION), STRIP (0 keeps the runtimes' debug info),
 # STEAM_TOOL_REPLACE (1: install removes the other Titania-* tool directories this script installed).
 set -eu
@@ -68,6 +73,15 @@ do_build() {
     out=$(abs "${1:-$BUILD/steam}")
     b=$(abs "$BUILD"); b32=$(abs "$BUILD32"); d=$(abs "$DEPS")
     [ -x "$b/titania" ] && [ -f "$b/ntdll.so" ] || die "$b/titania missing: run make first"
+    missing=
+    for c in dxvk/x64 vkd3d-proton/x64 vkd3d/x64 vkd3d/x86 ffmpeg/x86_64/VERSION ffmpeg/i386/VERSION lib/x86_64 lib/i386 fonts \
+             lsteamclient/LICENSE; do
+        [ -e "$d/$c" ] || missing="$missing $c"
+    done
+    if [ -n "$missing" ]; then
+        [ "${ALLOW_PARTIAL:-0}" = 1 ] || die "$d lacks$missing: run make deps (ALLOW_PARTIAL=1 packages without them)"
+        echo "steam-tool: $d lacks$missing (ALLOW_PARTIAL=1): those come from the game's host or an installed Proton" >&2
+    fi
     dst=$out/$NAME
     tmp=$out/.$NAME.tmp
     rm -rf "$tmp"
@@ -81,57 +95,16 @@ do_build() {
     else
         echo "steam-tool: $b32/titania not built (make all32): 32-bit games will not run" >&2
     fi
-    if [ -d "$d/dxvk/x64" ] && [ -d "$d/vkd3d-proton/x64" ]; then
-        for c in dxvk vkd3d-proton dxvk-nvapi d7vk lsteamclient; do
-            [ -d "$d/$c" ] || { echo "steam-tool: $d/$c missing (make deps)" >&2; continue; }
-            command cp -rf -- "$d/$c" "$tmp/titania/$c"
-            find "$tmp/titania/$c" -name '.*' -exec rm -rf {} + 2>/dev/null || true
-        done
-        [ -f "$d/VERSIONS" ] && cpf "$d/VERSIONS" "$tmp/VERSIONS-d3d" 644
-    else
-        echo "steam-tool: $d/dxvk or $d/vkd3d-proton missing (make deps): Direct3D falls back to an installed Proton's" >&2
-    fi
-    # Titania's 32-bit FFmpeg (with its licence): most hosts have no 32-bit FFmpeg
-    if [ -f "$d/ffmpeg/i386/VERSION" ]; then
-        mkdir -p "$tmp/titania/ffmpeg"
-        command cp -rf -- "$d/ffmpeg/i386" "$tmp/titania/ffmpeg/i386"
-    else
-        echo "steam-tool: $d/ffmpeg/i386 missing (make deps): 32-bit games need the system's 32-bit FFmpeg for video" >&2
-    fi
-    # the host's vkd3d HLSL compiler (d3dcompiler_*.dll: d3dcompiler.cpp loads ../vkd3d/<x64|x86> when the game's
-    # host has none, as Steam's runtime-less hosts often lack lib32-vkd3d); vkd3d is LGPL-2.1-or-later,
-    # SPIRV-Tools Apache-2.0, both unmodified shared libraries
-    # (Fedora-style /usr/lib64, Arch-style /usr/lib and /usr/lib32, Debian-style multiarch directories; each library of
-    # the right ELF class, byte 4: 2 = 64-bit, 1 = 32-bit, as Fedora's /usr/lib is 32-bit and Arch's 64-bit). The
-    # libraries' own other dependencies (libstdc++, libm, libc) are in every Steam runtime.
-    for a in x64:2:/usr/lib64:/usr/lib:/usr/lib/x86_64-linux-gnu x86:1:/usr/lib32:/usr/lib/i386-linux-gnu:/usr/lib; do
-        r=${a#*:} vdir=$tmp/titania/vkd3d/${a%%:*}
-        cls=${r%%:*}
-        for l in libvkd3d-utils.so.1 libvkd3d-shader.so.1 libvkd3d.so.1 libSPIRV-Tools-shared.so; do
-            for c in $(printf '%s' "${r#*:}" | tr : ' '); do
-                if [ -f "$c/$l" ] && [ "$(od -An -tu1 -j4 -N1 "$c/$l" | tr -d ' ')" = "$cls" ]; then
-                    mkdir -p "$vdir" && command cp -fL -- "$c/$l" "$vdir/$l"
-                    break
-                fi
-            done
-            [ -d "$vdir" ] || break   # no libvkd3d-utils.so.1 of this class: no copy for this architecture
-            [ -f "$vdir/$l" ] || echo "steam-tool: no ${a%%:*} $l on the host: the bundled vkd3d needs the game host's" >&2
-        done
+    # Titania's own components, found by the runtimes at ../<name> (src/proton.cpp tt_bundled_path); without the build
+    # scripts' dot files (.stamp, .commit, ...) and FFmpeg's headers
+    for c in dxvk vkd3d-proton vkd3d dxvk-nvapi d7vk lsteamclient lib fonts ffmpeg/x86_64 ffmpeg/i386; do
+        [ -d "$d/$c" ] || continue
+        mkdir -p "$(dirname "$tmp/titania/$c")"
+        command cp -rf -- "$d/$c" "$tmp/titania/$c"
     done
-    if [ -d "$tmp/titania/vkd3d" ]; then
-        mkdir -p "$tmp/titania/vkd3d/LICENSES"
-        printf '%s\n' 'libvkd3d*.so.1: vkd3d (https://gitlab.winehq.org/wine/vkd3d), LGPL-2.1-or-later' \
-            'libSPIRV-Tools-shared.so: SPIRV-Tools (https://github.com/KhronosGroup/SPIRV-Tools), Apache-2.0' >"$tmp/titania/vkd3d/LICENSES/README"
-        # the licence texts themselves, where the host has them (the package's own, else Arch's SPDX or Debian's common ones)
-        for f in /usr/share/licenses/vkd3d/LICENSE /usr/share/licenses/vkd3d/COPYING /usr/share/licenses/spdx/LGPL-2.1-or-later.txt /usr/share/common-licenses/LGPL-2.1; do
-            if [ -f "$f" ]; then command cp -fL -- "$f" "$tmp/titania/vkd3d/LICENSES/vkd3d-LGPL-2.1.txt"; break; fi
-        done
-        for f in /usr/share/licenses/spirv-tools/LICENSE /usr/share/licenses/spirv-tools/LICENSE.txt /usr/share/licenses/spdx/Apache-2.0.txt /usr/share/common-licenses/Apache-2.0; do
-            if [ -f "$f" ]; then command cp -fL -- "$f" "$tmp/titania/vkd3d/LICENSES/SPIRV-Tools-Apache-2.0.txt"; break; fi
-        done
-    else
-        echo "steam-tool: no host libvkd3d-utils.so.1 in /usr/lib(32) or the multiarch directories: D3DCompile needs the game host's vkd3d" >&2
-    fi
+    find "$tmp/titania" -name '.*' -exec rm -rf {} + 2>/dev/null || true
+    if [ -f "$d/openssl/LICENSE.txt" ]; then cpf "$d/openssl/LICENSE.txt" "$tmp/titania/LICENSE.openssl" 644; fi
+    if [ -f "$d/VERSIONS" ]; then cpf "$d/VERSIONS" "$tmp/VERSIONS" 644; fi
     # debug info stays in build/ (coredumpctl there); the package ships without it (315 -> 94 MB)
     if [ "${STRIP:-1}" != 0 ] && command -v strip >/dev/null 2>&1; then
         for f in "$tmp"/titania/*/titania "$tmp"/titania/*/ntdll.so; do [ -f "$f" ] && strip --strip-debug "$f"; done

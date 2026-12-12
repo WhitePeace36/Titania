@@ -1,7 +1,7 @@
 /*
  * FFmpeg's shared libraries, opened once per process (src/mfav.cpp) for Media Foundation, XAudio2
- * and MCI: TITANIA_FFMPEG_PATH, the distribution's (multilib for i386), else Titania's own build
- * (packaging/ffmpeg.sh) next to the runtime. The libraries come from one directory, with the headers'
+ * and MCI: TITANIA_FFMPEG_PATH, Titania's own build (packaging/ffmpeg.sh) next to the runtime, else the
+ * distribution's (multilib for i386). The libraries come from one directory, with the headers'
  * major version and at least their minor.
  */
 #pragma once

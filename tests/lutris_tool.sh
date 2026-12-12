@@ -19,7 +19,7 @@ B32=${B%/build}/build32
 NAME=Titania-9.9-lutris
 # where Lutris looks for Proton versions: its wine runner directory (settings.WINE_DIR)
 OUT=$T/data/lutris/runners/wine
-BUILD=$B BUILD32=$B32 DEPS=$T/deps VERSION=9.9-lutris sh packaging/steam/build.sh build "$OUT" >"$T/build.log" 2>&1
+BUILD=$B BUILD32=$B32 DEPS=$T/deps ALLOW_PARTIAL=1 VERSION=9.9-lutris sh packaging/steam/build.sh build "$OUT" >"$T/build.log" 2>&1
 ck "build succeeds" '[ $? -eq 0 ] || { cat "$T/build.log"; false; }'
 P=$OUT/$NAME
 ck "files/bin/wine and its siblings (links to it)" '[ -x "$P/files/bin/wine" ] && for w in wine64 wineserver wineboot winepath msiexec regedit winecfg; do

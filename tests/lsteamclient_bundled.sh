@@ -1,8 +1,8 @@
 #!/bin/sh
 # Titania's own lsteamclient (packaging/deps.sh, src/proton.cpp): installed (make install into a DESTDIR) under
-# <libdir>/titania/lsteamclient/<arch>-{windows,unix}, it is the Steam client bridge (loader.cpp steam_redirect) when
-# no installed Proton has one; an installed Proton's wins, TITANIA_BUNDLED=0 and PROTON_DISABLE_LSTEAMCLIENT=1 turn it
-# off, TITANIA_WINE_DLLS alone names where it is looked for. Stand-ins: tests/lsteamclient_dll.c as lsteamclient.dll,
+# <libdir>/titania/lsteamclient/<arch>-{windows,unix}, it is the Steam client bridge (loader.cpp steam_redirect), before
+# an installed Proton's (the fallback); TITANIA_BUNDLED=0 and PROTON_DISABLE_LSTEAMCLIENT=1 turn it off,
+# TITANIA_WINE_DLLS alone names where it is looked for. Stand-ins: tests/lsteamclient_dll.c as lsteamclient.dll,
 # unixtest.so as its Linux half (not loaded: the stand-in makes no unix call), no Steam needed.
 # tests/lsteamclient_bundled.sh <build-dir>: build (64-bit programs) or build32 (32-bit, needs build for the install)
 # prints LSTEAMCLIENT BUNDLED OK.
@@ -21,7 +21,7 @@ ck() { if eval "$2"; then :; else echo "FAIL: $1"; fails=$((fails+1)); fi; }
 export HOME=$T/home XDG_DATA_HOME=$T/data XDG_CACHE_HOME=$T/cache TITANIA_VCREDIST=0 TITANIA_PREFIX=$T/prefix
 unset TITANIA_DLL_PATH TITANIA_BUNDLED TITANIA_WINE_DLLS PROTON_DISABLE_LSTEAMCLIENT TITANIA_DLLOVERRIDES TITANIA_LOG
 mkdir -p "$HOME"
-inst() { DESTDIR=$T/dest PREFIX=/usr BUILD=$B64 BUILD32=$B32 DEPS=$T/deps sh packaging/install.sh "$1"; }
+inst() { DESTDIR=$T/dest PREFIX=/usr BUILD=$B64 BUILD32=$B32 DEPS=$T/deps ALLOW_PARTIAL=1 sh packaging/install.sh "$1"; }
 
 # a stand-in for make deps' lsteamclient, for an installed Proton and for TITANIA_WINE_DLLS
 lsc() { mkdir -p "$1/$A-windows" "$1/$A-unix" && cp "$B/tests/lsteamclient.dll" "$1/$A-windows/" && cp "$B/tests/$A-unix/unixtest.so" "$1/$A-unix/lsteamclient.so"; }
@@ -45,12 +45,15 @@ out=$(run "" TITANIA_PROTON=0)
 ck "TITANIA_PROTON=0: Titania's lsteamclient is the bridge" 'printf "%s" "$out" | grep -qx "STEAMCLIENT OK" && uses "$L/$A/../lsteamclient/$A-windows" || { echo "$out"; grep -i lsteamclient "$T/tt.log"; false; }'
 ck "TITANIA_DEBUG names Titania's lsteamclient" 'grep -q "bundled lsteamclient: .*lsteamclient/$A-windows" "$T/tt.log" || { grep -i lsteamclient "$T/tt.log"; false; }'
 out=$(run "" TITANIA_PROTON="$T/proton")
-ck "an installed Proton's lsteamclient wins" 'printf "%s" "$out" | grep -qx "STEAMCLIENT OK" && uses "$T/proton/files/lib/wine/$A-windows" || { echo "$out"; grep -i lsteamclient "$T/tt.log"; false; }'
+ck "Titania's own lsteamclient wins over an installed Proton's" 'printf "%s" "$out" | grep -qx "STEAMCLIENT OK" && uses "$L/$A/../lsteamclient/$A-windows" &&
+    ! uses "$T/proton/files/lib/wine/$A-windows" || { echo "$out"; grep -i lsteamclient "$T/tt.log"; false; }'
+out=$(run "" TITANIA_PROTON="$T/proton" TITANIA_BUNDLED=0)
+ck "without Titania's own, an installed Proton's lsteamclient is the fallback" 'printf "%s" "$out" | grep -qx "STEAMCLIENT OK" && uses "$T/proton/files/lib/wine/$A-windows" || { echo "$out"; grep -i lsteamclient "$T/tt.log"; false; }'
 # a Proton whose lsteamclient.dll has no Linux half of this architecture (a WoW64-only one has no i386-unix): its DLL
-# would pair with another build's .so, so Titania's matched pair serves
+# would pair with another build's .so, so it is skipped
 mkdir -p "$T/proton-nounix/files/lib/wine/$A-windows" && cp "$B/tests/lsteamclient.dll" "$T/proton-nounix/files/lib/wine/$A-windows/"
-out=$(run "" TITANIA_PROTON="$T/proton-nounix")
-ck "a Proton lsteamclient.dll without its .so: Titania's pair" 'printf "%s" "$out" | grep -qx "STEAMCLIENT OK" && uses "$L/$A/../lsteamclient/$A-windows" &&
+out=$(run "disabled" TITANIA_PROTON="$T/proton-nounix" TITANIA_BUNDLED=0)
+ck "a Proton lsteamclient.dll without its .so is not used" 'printf "%s" "$out" | grep -qx "STEAMCLIENT OK" && grep -q "lsteamclient.dll not found" "$T/tt.log" &&
     grep -q "skipping $T/proton-nounix/files/lib/wine/$A-windows/lsteamclient.dll: no" "$T/tt.log" || { echo "$out"; grep -i lsteamclient "$T/tt.log"; false; }'
 out=$(run "" TITANIA_PROTON=0 TITANIA_WINE_DLLS="$T/wine/$A-windows")
 ck "TITANIA_WINE_DLLS names the directory" 'printf "%s" "$out" | grep -qx "STEAMCLIENT OK" && uses "$T/wine/$A-windows" || { echo "$out"; grep -i lsteamclient "$T/tt.log"; false; }'

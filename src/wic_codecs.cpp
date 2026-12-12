@@ -21,6 +21,8 @@
 #include <algorithm>
 #include <new>
 
+void *tt_bundled_dlopen(const char *soname, int flags);   /* proton.cpp: Titania's own lib/<arch>/<soname>, else the host's */
+
 static inline uint16_t le16(const BYTE *p) { return (uint16_t)(p[0] | p[1] << 8); }
 static inline uint32_t le32(const BYTE *p) { return (uint32_t)(p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24); }
 static inline uint32_t be32(const BYTE *p) { return (uint32_t)p[0] << 24 | p[1] << 16 | p[2] << 8 | p[3]; }
@@ -933,7 +935,7 @@ static bool tj_load(void)
     if (s) return s > 0;
     tt::ScopedLock l(tj_lock);
     if (tj_state) return tj_state > 0;
-    void *h = dlopen("libturbojpeg.so.0", RTLD_NOW | RTLD_LOCAL);
+    void *h = tt_bundled_dlopen("libturbojpeg.so.0", RTLD_NOW | RTLD_LOCAL);
     bool ok = h;
     if (h) {
         tj.initd = (void *(*)(void))dlsym(h, "tjInitDecompress");

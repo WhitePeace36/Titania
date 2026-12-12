@@ -8,6 +8,8 @@
 #include <unistd.h>
 #include <limits.h>
 
+std::string tt_bundled_path(const char *sub);   /* proton.cpp: Titania's own copy next to the runtime, or "" */
+
 static bool guid_eq(const GUID &a, const GUID &b) { return !memcmp(&a, &b, sizeof a); }
 
 #define STR_(x) #x
@@ -65,9 +67,9 @@ static bool libs_from(const char *dir, int n, char *why, size_t why_len)
     snprintf(av_where, sizeof av_where, "%s", lib_first);
     return true;
 }
-/* TITANIA_FFMPEG=0: none. Else TITANIA_FFMPEG_PATH (an absolute directory), the distribution's (for
- * i386 its multilib FFmpeg), Titania's own build next to the runtime (packaging/ffmpeg.sh:
- * <libdir>/titania/ffmpeg/i386 installed, deps/ffmpeg/i386 in the build tree). The sonames are those
+/* TITANIA_FFMPEG=0: none. Else TITANIA_FFMPEG_PATH (an absolute directory), Titania's own build next to the
+ * runtime (packaging/ffmpeg.sh: <libdir>/titania/ffmpeg/<arch> installed, deps/ffmpeg/<arch> in the build tree: the
+ * build it was compiled and tested against), the distribution's (for i386 its multilib FFmpeg). The sonames are those
  * of the headers Titania was built with: FFmpeg's structures change with them. A place with all five
  * wins; only when none has them, the first with libavutil, libswresample and libavcodec (XAudio2's
  * compressed voices: split distribution packages). */
@@ -76,7 +78,7 @@ static void libs_load()
     const char *arch = TT_64 ? "x86_64" : "i386";
     const char *off = getenv("TITANIA_FFMPEG");
     if (off && !strcmp(off, "0")) { tt_log("FFmpeg disabled (TITANIA_FFMPEG=0): no video or compressed audio\n"); return; }
-    static char dirs[4][PATH_MAX], self[PATH_MAX], why[PATH_MAX * 2 + 128];
+    static char dirs[3][PATH_MAX], why[PATH_MAX * 2 + 128];
     int nd = 0, explicit_dir = -1;
     const char *env = getenv("TITANIA_FFMPEG_PATH");
     if (env && *env) {
@@ -85,14 +87,9 @@ static void libs_load()
         if (env[0] != '/') tt_log("TITANIA_FFMPEG_PATH=%s is not an absolute path: ignored\n", env);
         else if (snprintf(dirs[nd], PATH_MAX, "%s", env) < PATH_MAX) explicit_dir = nd++;
     }
+    std::string own = tt_bundled_path(TT_64 ? "ffmpeg/x86_64" : "ffmpeg/i386");
+    if (!own.empty() && snprintf(dirs[nd], PATH_MAX, "%s", own.c_str()) < PATH_MAX) nd++;
     dirs[nd++][0] = 0;
-    ssize_t n = readlink("/proc/self/exe", self, sizeof self - 1);
-    if (n > 0) {
-        self[n] = 0;
-        if (char *slash = strrchr(self, '/')) *slash = 0;
-        for (const char *base : { "/../ffmpeg/", "/../deps/ffmpeg/" })
-            if (snprintf(dirs[nd], PATH_MAX, "%s%s%s", self, base, arch) < PATH_MAX) nd++;
-    }
     for (int want : { (int)TT_AV_NLIBS, (int)TT_AV_CODEC })
         for (int d = 0; d < nd; d++) {
             if (libs_from(dirs[d], want, why, sizeof why)) {

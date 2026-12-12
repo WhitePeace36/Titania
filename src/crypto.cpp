@@ -44,6 +44,15 @@
 #include <new>
 #include <errno.h>
 
+/* OpenSSL (Titania's own static build, or the host's) without the host's openssl.cnf, before anything uses it: one
+ * written for another OpenSSL version, or the distribution's providers and policies, would change or break CryptoAPI,
+ * CNG and Schannel (the legacy provider is loaded explicitly, below). No atexit cleanup: a Windows process ends with its
+ * threads still running, and they may be inside OpenSSL. */
+__attribute__((constructor)) static void openssl_without_host_config(void)
+{
+    OPENSSL_init_crypto(OPENSSL_INIT_NO_LOAD_CONFIG | OPENSSL_INIT_NO_ATEXIT, nullptr);
+}
+
 /* RC2, RC4, single DES, DESX and MD4 live in OpenSSL's legacy provider: loaded on first need into a private
  * library context, so the rest of the process keeps OpenSSL's default algorithm set */
 namespace cr {

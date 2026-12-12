@@ -61,22 +61,36 @@ endif
 WLPROTO := $(shell pkg-config --variable=pkgdatadir wayland-protocols)
 WLSCAN  := $(shell pkg-config --variable=wayland_scanner wayland-scanner 2>/dev/null || echo wayland-scanner)
 
+# DEPS: where make deps puts (and make install takes) everything Titania ships (packaging/deps.sh);
+# packaging/arch/PKGBUILD overrides it
+DEPS    ?= deps
+# Titania's own static OpenSSL and its ICU + libxml2 (packaging/corelibs.sh, make deps: the first step of make all) when
+# deps/ has them for this ARCH, else the host's (a quick `make` without make deps): their headers (-isystem: not
+# Titania's warnings), OpenSSL linked in with its symbols kept private (never bound by or to a program's or the host's
+# OpenSSL), and the ICU/libxml2 sonames hostlibs.cpp loads (bundled copy first, then the host's)
+DEPS_SSL  := $(wildcard $(DEPS)/openssl/$(ARCH)/lib/libssl.a $(DEPS)/openssl/$(ARCH)/lib/libcrypto.a)
+DEPS_LIBS := $(foreach l,libicuuc libicui18n libxml2,$(firstword $(wildcard $(DEPS)/lib/$(ARCH)/$(l).so.*)))
+SSL_PC    := $(if $(word 2,$(DEPS_SSL)),,libcrypto libssl)
+XMLICU_PC := $(if $(word 3,$(DEPS_LIBS)),,libxml-2.0 icu-uc icu-i18n)
+DEPS_INC  := $(if $(SSL_PC),,-isystem $(DEPS)/openssl/include) $(if $(XMLICU_PC),,-isystem $(DEPS)/include -isystem $(DEPS)/include/libxml2)
+SSL_LIBS  := $(if $(SSL_PC),,$(DEPS)/openssl/$(ARCH)/lib/libssl.a $(DEPS)/openssl/$(ARCH)/lib/libcrypto.a -Wl,--exclude-libs,libssl.a:libcrypto.a)
+
 CFLAGS  ?= -O2 -g
 CXXFLAGS ?= $(CFLAGS)
 COMMON  := -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -Wno-misleading-indentation -Wno-missing-braces -Wno-format-truncation -fno-strict-aliasing \
            -Iinclude -Ithird_party/vulkan -I$(BUILD) -I$(BUILD)/proto -D_GNU_SOURCE -U_FORTIFY_SOURCE -D_GLIBCXX_ASSERTIONS $(ARCHFLAGS) -fasynchronous-unwind-tables \
-           $(shell $(PKGLIBS) --cflags wayland-client xkbcommon libcrypto libssl libxml-2.0 icu-uc icu-i18n freetype2 fontconfig pixman-1 libpng zlib)
+           $(DEPS_INC) $(shell $(PKGLIBS) --cflags wayland-client xkbcommon $(SSL_PC) $(XMLICU_PC) freetype2 fontconfig pixman-1 libpng zlib)
 # C++20 subset: no exceptions/RTTI across the Windows ABI (see docs/LANGUAGE.md)
 CXXFLAGS += -std=gnu++20 -fno-exceptions -fno-rtti $(COMMON) $(SANFLAGS)
 # libstdc++ is linked statically, and ICU and libxml2 (which need libstdc++.so) load with dlopen(RTLD_LOCAL) through
 # generated stubs (gen/gen_hostlibs.py, src/hostlibs.cpp): no libstdc++ in the process's global symbol scope, as under
 # Wine (EOS Easy Anti-Cheat's module binds its call_once there, docs/ANTICHEAT.md)
-LDLIBS  += $(ARCHFLAGS) $(SANFLAGS) -static-libstdc++ -lpthread -lm -ldl $(shell $(PKGLIBS) --libs wayland-client xkbcommon libcrypto libssl freetype2 fontconfig pixman-1 libpng zlib)
+LDLIBS  += $(ARCHFLAGS) $(SANFLAGS) -static-libstdc++ $(SSL_LIBS) -lpthread -lm -ldl $(shell $(PKGLIBS) --libs wayland-client xkbcommon $(SSL_PC) freetype2 fontconfig pixman-1 libpng zlib)
 # no text relocations (hosts with SELinux execmod denied or PaX refuse them; build32 had 27, src/msvcrt_math32.cpp), and
 # DT_RELR packed relative relocations where the linker has them (binutils >= 2.38: ~70% of ld.so's start-up work)
 LD_RELR := $(shell printf 'int main(void){return 0;}' | $(CC) $(ARCHFLAGS) -x c - -o /dev/null -Wl,-z,pack-relative-relocs -Wl,--fatal-warnings 2>/dev/null && echo -Wl,-z,pack-relative-relocs)
 LDLIBS  += -Wl,-z,text $(LD_RELR)
-HOSTLIB_FILES = $(addprefix $(shell $(PKGLIBS) --variable=libdir icu-uc)/,libicuuc.so libicui18n.so) $(shell $(PKGLIBS) --variable=libdir libxml-2.0)/libxml2.so
+HOSTLIB_FILES = $(if $(XMLICU_PC),$(addprefix $(shell $(PKGLIBS) --variable=libdir icu-uc)/,libicuuc.so libicui18n.so) $(shell $(PKGLIBS) --variable=libdir libxml-2.0)/libxml2.so,$(DEPS_LIBS))
 # PipeWire, the only audio backend (src/audio_pw.cpp): headers required, libpipewire is loaded with
 # dlopen (without it at run time audio uses the null endpoint)
 ifneq ($(filter-out clean uninstall steam-tool-uninstall,$(or $(MAKECMDGOALS),all)),)
@@ -101,15 +115,11 @@ endif
 # Media Foundation's source reader decodes with FFmpeg when this architecture has it (opened at run
 # time with the sonames of these headers, so the runtime also works without it)
 FFMPEG := libavformat libavcodec libswscale libswresample libavutil
-# DEPS: where make deps puts (and make install takes) DXVK, VKD3D-Proton and the 32-bit FFmpeg;
-# packaging/arch/PKGBUILD overrides it
-DEPS    ?= deps
-# i386: the headers of Titania's own 32-bit FFmpeg (packaging/ffmpeg.sh, make deps) first, so the runtime
-# asks for the sonames of the copy it ships (a newer-or-equal multilib FFmpeg of those sonames is still
-# preferred at run time, src/ffmpeg_libs.h); else a multilib FFmpeg's, else the 64-bit system's (FFmpeg's
-# headers are the same for both)
+# the headers of Titania's own FFmpeg (packaging/ffmpeg.sh, make deps) first, so the runtime asks for the
+# sonames of the copy it ships (and loads first, src/ffmpeg_libs.h); else the system's (i386: a multilib
+# FFmpeg's, else the 64-bit system's: FFmpeg's headers are the same for both)
 FFMPEG_INC ?= $(DEPS)/ffmpeg/include
-ifeq ($(ARCH)$(if $(wildcard $(FFMPEG_INC)/libavcodec/avcodec.h),y),i386y)
+ifneq ($(wildcard $(FFMPEG_INC)/libavcodec/avcodec.h),)
 CXXFLAGS += -DTT_HAVE_FFMPEG -I$(FFMPEG_INC)
 else ifeq ($(shell $(PKGLIBS) --exists $(FFMPEG) && echo y),y)
 CXXFLAGS += -DTT_HAVE_FFMPEG $(shell $(PKGLIBS) --cflags $(FFMPEG))
@@ -172,18 +182,18 @@ ubsan asan:
 all32:
 	$(MAKE) ARCH=i386 runtime
 
-# all in one go: 64- and 32-bit runtimes, both test suites' programs, and deps/
-# (Titania's own DXVK + VKD3D-Proton; skipped when already up to date)
+# all in one go: deps/ first (everything Titania ships; up-to-date parts are skipped), so both runtimes are built
+# against its headers and link its OpenSSL, then the 64- and 32-bit runtimes and both test suites' programs
 all:
+	$(MAKE) deps
 	$(MAKE) ARCH=x86_64 runtime test-bins
 	$(MAKE) ARCH=i386 runtime test-bins
-	$(MAKE) deps
 
-$(BUILD)/hostlibs_stubs.S: gen/gen_hostlibs.py $(OBJS)
+$(BUILD)/hostlibs_stubs.S: gen/gen_hostlibs.py $(OBJS) $(HOSTLIB_FILES)
 	python3 gen/gen_hostlibs.py $@ $(ARCH) nm $(HOSTLIB_FILES) -- $(OBJS)
 $(BUILD)/hostlibs_stubs.o: $(BUILD)/hostlibs_stubs.S
 	$(CC) $(ARCHFLAGS) -c -o $@ $<
-$(BUILD)/titania: $(OBJS) $(BUILD)/hostlibs_stubs.o src/unixlib.dynlist
+$(BUILD)/titania: $(OBJS) $(BUILD)/hostlibs_stubs.o src/unixlib.dynlist $(DEPS_SSL)
 	$(CXX) -o $@.tmp $(OBJS) $(BUILD)/hostlibs_stubs.o -Wl,--dynamic-list=src/unixlib.dynlist $(LDLIBS)
 	@# glibc carves static TLS out of every thread stack: native threads with 64 KiB stacks
 	@# (spawn.cpp's exit monitor, kuser, iocp) fail to start once it grows too far (a 16 KiB
@@ -1006,7 +1016,7 @@ LIBDIR  ?= $(PREFIX)/lib
 DATADIR ?= $(PREFIX)/share
 INSTALL_ENV = DESTDIR="$(DESTDIR)" PREFIX="$(PREFIX)" BINDIR="$(BINDIR)" LIBDIR="$(LIBDIR)" DATADIR="$(DATADIR)" \
               BUILD=build BUILD32=build32 DEPS="$(DEPS)"
-# Titania's own DXVK (patched) and VKD3D-Proton, pinned in packaging/deps.sh -> deps/
+# everything Titania ships, pinned in packaging/deps.sh -> deps/
 deps:
 	sh packaging/deps.sh $(DEPS)
 # installs build32/titania too when it exists (make all32 first), and deps/ when it exists (make deps)

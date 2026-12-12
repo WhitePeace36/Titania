@@ -30,7 +30,7 @@ done
 mkdir -p "$T/deps/dxvk-nvapi/layer" && echo MIT >"$T/deps/dxvk-nvapi/LICENSE" && echo '{}' >"$T/deps/dxvk-nvapi/layer/VkLayer_DXVK_NVAPI_reflex.json"
 mkdir -p "$T/proton/files/lib/wine/dxvk/x86_64-windows" "$T/proton/files/lib/wine/nvapi/x86_64-windows"
 cp "$F" "$T/proton/files/lib/wine/nvapi/x86_64-windows/nvapi64.dll"
-inst() { DESTDIR=$D PREFIX=/usr BUILD=$B BUILD32=$B32 DEPS=$T/deps sh packaging/install.sh "$@"; }
+inst() { DESTDIR=$D PREFIX=/usr BUILD=$B BUILD32=$B32 DEPS=$T/deps ALLOW_PARTIAL=1 sh packaging/install.sh "$@"; }
 inst install >"$T/inst.log" 2>&1; ck "install with dxvk-nvapi" '[ $? -eq 0 ] || { cat "$T/inst.log"; false; }'
 L=$D/usr/lib/titania
 ck "dxvk-nvapi installed with its licence and layer" '[ -f "$L/dxvk-nvapi/x64/nvapi64.dll" ] && [ -f "$L/dxvk-nvapi/x32/nvapi.dll" ] &&
@@ -153,7 +153,7 @@ rm -f "$S/nvngx.dll"
 # the real dxvk-nvapi (and DXVK, which it imports): only when a make deps output is given
 if [ -n "${NVAPI_DEPS:-}" ] && [ -f "$NVAPI_DEPS/dxvk-nvapi/x64/nvapi64.dll" ] && [ -f "$NVAPI_DEPS/dxvk/x64/dxgi.dll" ]; then
     inst uninstall >/dev/null 2>&1
-    DESTDIR=$D PREFIX=/usr BUILD=$B BUILD32=$B32 DEPS=$NVAPI_DEPS sh packaging/install.sh install >/dev/null 2>&1
+    DESTDIR=$D PREFIX=/usr BUILD=$B BUILD32=$B32 DEPS=$NVAPI_DEPS ALLOW_PARTIAL=1 sh packaging/install.sh install >/dev/null 2>&1
     real=AMD; grep -qs 0x10de /sys/class/drm/card*/device/vendor && real=NVIDIA
     out=$(rt TITANIA_NVNGX_DIR=0 "$L/x86_64/titania" nvapi.exe init 2>&1)
     if [ $real = NVIDIA ]; then
