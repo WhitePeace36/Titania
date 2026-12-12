@@ -120,12 +120,20 @@ static WINAPI BOOL tt_SetThreadStackGuarantee(ULONG *size)
     return TRUE;
 }
 struct GROUP_AFFINITY_ { ULONG_PTR Mask; WORD Group; WORD Reserved[3]; };
+DWORD tt_ntstatus_to_dos_error(NTSTATUS s);   /* kernel32.cpp */
+/* the groups as ProcessGroupInformation gives them (the handle checked: bug, any handle was taken); a count too small
+ * fails with ERROR_INSUFFICIENT_BUFFER and the count needed */
 static WINAPI BOOL tt_GetProcessGroupAffinity(HANDLE h, USHORT *count, USHORT *groups)
 {
-    (void)h;
     if (!count) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (*count < 1) { *count = 1; return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
-    *count = 1; groups[0] = 0;
+    USHORT g[1] = {};
+    ULONG got = 0;
+    NTSTATUS st = tt_nt_query_info_process_internal(h, 47 /* ProcessGroupInformation */, g, *count ? sizeof g : 0, &got);
+    if (st == (NTSTATUS)0xC0000023 /* STATUS_BUFFER_TOO_SMALL */) { *count = (USHORT)(got / 2); return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
+    if (st) return set_error_ret(tt_ntstatus_to_dos_error(st), FALSE);
+    if (!groups) return set_error_ret(ERROR_NOACCESS, FALSE);
+    *count = (USHORT)(got / 2);
+    memcpy(groups, g, got);
     return TRUE;
 }
 static WINAPI WORD tt_GetActiveProcessorGroupCount(void) { return 1; }

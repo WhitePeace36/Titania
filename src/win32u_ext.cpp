@@ -4183,7 +4183,11 @@ static WINAPI HWND tt_ABI_Get_ForegroundWindow(void)
 }
 static WINAPI void *tt_ABI_Get_apfnClientWorkerNtDll(void) { return g_abi_client_worker; }
 static WINAPI DWORD tt_ABI_Get_cbwndExtraInternal(void) { return 0; }
-static WINAPI uint64_t tt_ABI_Get_currentMonitorTopologyId(void) { return 1ull; }
+static WINAPI uint64_t tt_ABI_Get_currentMonitorTopologyId(void)
+{
+    W32_FN(UINT, "user32", GetCurrentMonitorTopologyId, void);   /* the id user32 bumps on a monitor change */
+    return fn ? fn() : 1ull;
+}
 static WINAPI const void *tt_ABI_Get_tooltipStrings(void) { return g_abi_tooltip_strings; }
 
 static WINAPI NTSTATUS tt_NtDCompositionCreateBufferCollection(HANDLE *pHandle)
@@ -4209,7 +4213,8 @@ static WINAPI NTSTATUS tt_NtDCompositionSendDwmLpcMessage(void *msg, ULONG size)
     return (NTSTATUS)0xC00000BBu /* STATUS_NOT_SUPPORTED */;
 }
 
-static WINAPI BOOL tt_NtUserCanCurrentThreadChangeForeground(void) { return TRUE; }
+/* the foreground permission is the compositor's activation token (user32 AllowSetForegroundWindow) */
+static WINAPI BOOL tt_NtUserCanCurrentThreadChangeForeground(void) { return tt_wl_may_activate() ? TRUE : FALSE; }
 
 static WINAPI BOOL tt_NtUserConvertToInterceptWindow(HWND hwnd, BOOL fConvert)
 {
@@ -4237,10 +4242,13 @@ static WINAPI BOOL tt_NtUserForceMaxTouchpadSensitivityForCurrentProcess(BOOL fF
     return TRUE;
 }
 
+/* the thread keyboard input goes to: the foreground window's; 0 while no window is in the foreground */
 static WINAPI DWORD tt_NtUserGetKeyboardInputThreadId(void)
 {
-    W32_FN(DWORD, "kernel32", GetCurrentThreadId);
-    return fn ? fn() : 0;
+    W32_FN2(HWND, "user32", GetForegroundWindow, void);
+    W32_FN2(DWORD, "user32", GetWindowThreadProcessId, HWND, DWORD *);
+    HWND fg = p_GetForegroundWindow ? p_GetForegroundWindow() : nullptr;
+    return fg && p_GetWindowThreadProcessId ? p_GetWindowThreadProcessId(fg, nullptr) : 0;
 }
 
 static WINAPI BOOL tt_NtUserGetLatestInputMessageData(void *data, ULONG size)
@@ -4281,6 +4289,8 @@ static WINAPI BOOL tt_NtUserGrantJobUIRestrictionException(HANDLE hJob, DWORD fl
     return TRUE;
 }
 
+/* Wayland gives a client no way to inject touchpad gestures: a valid request fails with ERROR_NOT_SUPPORTED (bug: it
+ * reported success and dropped the action) */
 static WINAPI BOOL tt_NtUserInjectTouchpadAction(const void *action, ULONG count)
 {
     NTSTATUS pst = 0;
@@ -4288,7 +4298,8 @@ static WINAPI BOOL tt_NtUserInjectTouchpadAction(const void *action, ULONG count
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    return TRUE;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
 }
 
 static WINAPI BOOL tt_NtUserIsInterceptWindow(HWND hwnd, BOOL *pfIntercept)

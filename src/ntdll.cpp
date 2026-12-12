@@ -2112,6 +2112,15 @@ static bool self_process(HANDLE h)
     tt::Ref r = tt::handle(h, TT_OBJ_PROCESS);
     return r && tt_process_is_self(r.get());
 }
+/* CPU time on clock c in cycles of the reported processor clock (as QueryIdleProcessorCycleTime counts); 0: no clock */
+static uint64_t cpu_cycles(clockid_t c)
+{
+    struct timespec ts;
+    if (clock_gettime(c, &ts)) return 0;
+    uint64_t mhz = tt_fp::cpu_mhz();
+    if (!mhz) mhz = 1000;
+    return (uint64_t)ts.tv_sec * mhz * 1000000ull + (uint64_t)ts.tv_nsec * mhz / 1000ull;
+}
 static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret, bool probe_guest = true)
 {
     if (probe_guest && ret) {
@@ -2121,6 +2130,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     /* Windows validates information class and fixed buffer length before referencing the handle */
     constexpr ULONG pbi_min = TT_64 ? 48u : 24u;
     constexpr ULONG vmc_sz = TT_64 ? 88u : 44u, vmc_ex_sz = TT_64 ? 96u : 48u, vmc_ex2_sz = TT_64 ? 112u : 64u;
+    constexpr ULONG dm_sz = TT_64 ? 40u : 36u, dm_ex_sz = TT_64 ? 48u : 40u;   /* PROCESS_DEVICEMAP_INFORMATION(_EX) */
     {
         ULONG expect = 0;
         switch (cls) {
@@ -2136,6 +2146,11 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         case 77: if (len != 12u) expect = 12u; break;
         case 88: if (len != 56u) expect = 56u; break;
         case 18: case 22: case 27: case 33: case 43: case 58: case 64: break;
+        case 23: if (len != dm_sz && len != dm_ex_sz) expect = dm_sz; break;
+        case 38: if (len != 16u) expect = 16u; break;
+        case 61: if (len != 1u) expect = 1u; break;
+        case 75: if (len != 4u) expect = 4u; break;
+        case 47: case 60: break;   /* variable length */
         default: return ST_INVALID_INFO_CLASS;
         }
         if (expect) return ST_INFO_LENGTH_MISMATCH;
@@ -2460,6 +2475,72 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         u->Length = (USHORT)(p.size() * 2); u->MaximumLength = (USHORT)(p.size() * 2 + 2); u->Buffer = s;
         return ST_SUCCESS;
     }
+    case 61: { if (!exact(1)) return ST_INFO_LENGTH_MISMATCH; b[0] = 0; return ST_SUCCESS; }   /* ProcessProtectionInformation: PS_PROTECTION, no process is protected */
+    case 75: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; ULONG v = 0; memcpy(b, &v, 4); return ST_SUCCESS; }   /* ProcessSubsystemInformation: SubsystemInformationTypeWin32 */
+    case 47: {   /* ProcessGroupInformation: the processor groups (USHORT) the process has threads in: group 0 */
+        if (!need(2)) return ST_BUFFER_TOO_SMALL;
+        b[0] = b[1] = 0;
+        return ST_SUCCESS;
+    }
+    case 38: {   /* ProcessCycleTime: PROCESS_CYCLE_TIME_INFORMATION { AccumulatedCycles, CurrentCycleCount (0) } */
+        if (!exact(16)) return ST_INFO_LENGTH_MISMATCH;
+        DWORD pid = (DWORD)getpid(), ppid, status;
+        if (!self_process(h)) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
+        clockid_t c = CLOCK_PROCESS_CPUTIME_ID;
+        /* shortcut: a process that has ended reports 0 cycles (Windows keeps its total), as Linux drops its clock */
+        uint64_t v[2] = { pid == (DWORD)getpid() || !clock_getcpuclockid((pid_t)pid, &c) ? cpu_cycles(c) : 0, 0 };
+        memcpy(b, v, 16);
+        return ST_SUCCESS;
+    }
+    case 23: {   /* ProcessDeviceMap: the drive letters (GetLogicalDrives) and each one's DRIVE_* type; _EX: Flags in */
+        if (!exact(len)) return ST_INFO_LENGTH_MISMATCH;
+        if (len == dm_ex_sz) {
+            ULONG f; memcpy(&f, b + dm_sz, 4);
+            if (f & ~1u /* PROCESS_LUID_DOSDEVICES_ONLY */) return ST_INVALID_PARAMETER;
+        }
+        FN(gld, "kernel32", GetLogicalDrives, DWORD (WINAPI *GetLogicalDrives_t)(void));
+        FN(gdt, "kernel32", GetDriveTypeW, UINT (WINAPI *GetDriveTypeW_t)(const WCHAR *));
+        if (!gld || !gdt) return ST_UNSUCCESSFUL;
+        DWORD saved = tt_get_last_error();
+        ULONG map = gld();
+        uint8_t types[32] = {};
+        for (int i = 0; i < 26; i++)
+            if (map & (1u << i)) { WCHAR root[4] = { (WCHAR)('A' + i), ':', '\\', 0 }; types[i] = (uint8_t)gdt(root); }
+        tt_set_last_error(saved);
+        memcpy(b, &map, 4);
+        memcpy(b + 4, types, sizeof types);
+        return ST_SUCCESS;
+    }
+    case 60: {   /* ProcessCommandLineInformation: UNICODE_STRING + the text; ours from the PEB (a program may change it, as
+                  * Windows reads it there), another Titania process's as it was started (the process list) */
+        DWORD pid = (DWORD)getpid(), ppid, status;
+        if (!self_process(h)) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
+        std::u16string cl;
+        if (pid == (DWORD)getpid()) {
+            const uint8_t *pp = nullptr;
+            UNICODE_STRING us = {};
+            NTSTATUS pst = 0;
+            if (tt_peb) memcpy(&pp, tt_peb + PEB_ProcessParameters, sizeof pp);
+            const uint8_t *usp = pp ? pp + offsetof(RTL_USER_PROCESS_PARAMETERS, CommandLine) : nullptr;
+            if (!usp || !tt_probe_read_range(usp, sizeof us, &pst)) return ST_UNSUCCESSFUL;
+            memcpy(&us, usp, sizeof us);
+            if (us.Length && !tt_probe_read_range(us.Buffer, us.Length, &pst)) return (NTSTATUS_)pst;
+            cl.assign((const char16_t *)us.Buffer, us.Length / 2);
+        } else {
+            tt_procinfo pi;
+            if (!tt_procinfo_of(pid, pi)) return ST_ACCESS_DENIED;   /* not a Titania process: no PEB to read */
+            WCHAR *w = tt_u2w(pi.cmd.c_str(), -1);
+            if (!w) return ST_NO_MEMORY;
+            cl = (const char16_t *)w; free(w);
+        }
+        if (cl.size() > 0x7FFF) cl.resize(0x7FFF);   /* (a UNICODE_STRING's limit) */
+        ULONG total = (ULONG)sizeof(UNICODE_STRING) + (ULONG)cl.size() * 2;
+        if (!need(total)) return ST_INFO_LENGTH_MISMATCH;
+        UNICODE_STRING *u = (UNICODE_STRING *)b; WCHAR *t = (WCHAR *)(b + sizeof(UNICODE_STRING));
+        memcpy(t, cl.data(), cl.size() * 2);
+        u->Length = u->MaximumLength = (USHORT)(cl.size() * 2); u->Buffer = t;
+        return ST_SUCCESS;
+    }
     case 49: {   /* ProcessConsoleHostProcess: ULONG_PTR console host PID/flags (0 when no conhost) */
         if (!exact(sizeof(ULONG_PTR))) return ST_INFO_LENGTH_MISMATCH;
         ULONG_PTR host = 0;
@@ -2764,6 +2845,9 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
     case 20: fixed_need = 4u; break;
     case 23: fixed_need = 16u; break;
     case 38: break; /* variable length */
+    case 16: case 24: case 33: case 35: case 42: fixed_need = 4u; break;
+    case 30: case 41: fixed_need = (ULONG)sizeof(ULONG_PTR) + 8u; break;   /* GROUP_AFFINITY */
+    case 49: if (!TT_64) return ST_INVALID_INFO_CLASS; fixed_need = 12u; break;   /* (WOW64 does not pass it on) */
     default:
         return ST_INVALID_INFO_CLASS;
     }
@@ -2791,12 +2875,10 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         t = href->u.thread.t;
         remote = !t && tt_thread_obj_remote(href.get());
         if (!t && !remote) return ST_INVALID_HANDLE;
-        DWORD want = (cls == 0 || cls == 1 || cls == 9 || cls == 20 || cls == 23 || cls == 38)
+        DWORD want = (cls == 0 || cls == 1 || cls == 9 || cls == 20 || cls == 23 || cls == 30 || cls == 33 || cls == 38 || cls == 41)
                      ? 0x0840u /* THREAD_QUERY_(LIMITED_)INFORMATION */
                      : 0x0040u /* THREAD_QUERY_INFORMATION */;
-        if (cls == 0 || cls == 1 || cls == 9 || cls == 12 || cls == 17 || cls == 20 || cls == 23 || cls == 38) {
-            if (!tt_process_access_ok(h, want)) return ST_ACCESS_DENIED;
-        }
+        if (!tt_process_access_ok(h, want)) return ST_ACCESS_DENIED;   /* (every class above) */
     }
     uint8_t *b = (uint8_t *)buf;
     auto exact = [&](ULONG n) { if (ret) memcpy(ret, &n, sizeof n); return len == n && b; };
@@ -2824,7 +2906,20 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         } else {
             o->AffinityMask = tt_thread_get_affinity(t);
         }
-        o->Priority = 8; o->BasePriority = 8;
+        /* BasePriority: the increment over the class's base (GetThreadPriority reads it; IDLE / TIME_CRITICAL as -16 / 16),
+         * Priority: the absolute one (bug: both always 8) */
+        o->Priority = 8; o->BasePriority = 0;
+        if (!remote) {
+            int inc = t->priority;
+            o->BasePriority = inc == 15 ? 16 : inc == -15 ? -16 : inc;
+            FN(gti, "kernel32", GetThreadInformation, BOOL (WINAPI *GetThreadInformation_t)(HANDLE, int, void *, DWORD));
+            ULONG abs_prio = 0;
+            if (gti && probe_guest) {   /* (internal callers may run on a thread without a TEB: no last error there) */
+                DWORD saved = tt_get_last_error();
+                if (gti(h, 1 /* ThreadAbsoluteCpuPriority */, &abs_prio, 4)) o->Priority = (LONG)abs_prio;
+                tt_set_last_error(saved);
+            }
+        }
         return ST_SUCCESS;
     }
     case 1: {   /* ThreadTimes: KERNEL_USER_TIMES (32 bytes) */
@@ -2867,19 +2962,45 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         struct TCTI { uint64_t AccumulatedCycles, CurrentCycleCount; };
         static_assert(sizeof(TCTI) == 16, "THREAD_CYCLE_TIME_INFORMATION");
         if (!exact(sizeof(TCTI))) return ST_INFO_LENGTH_MISMATCH;
+        /* its CPU time in cycles of the reported clock: ours, or another thread's through Linux's per-thread CPU clock of
+         * its tid (MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED)); bug: another thread got the TSC, a 3 GHz guess ours */
         uint64_t tsc = __builtin_ia32_rdtsc();
-        uint64_t acc = 0;
-        if (t == tt_current()) {
-            struct timespec ts;
-            if (!clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts))
-                acc = (uint64_t)ts.tv_sec * 3000000000ull + (uint64_t)ts.tv_nsec * 3ull;
-        }
-        if (!acc) acc = tsc ? tsc : 1ull;
+        pid_t tid = __atomic_load_n(&t->tid, __ATOMIC_ACQUIRE);
+        uint64_t acc = t == tt_current() ? cpu_cycles(CLOCK_THREAD_CPUTIME_ID)
+                     : tid > 0 && !t->finished ? cpu_cycles((clockid_t)((~(unsigned)tid << 3) | 6u)) : 0;
         TCTI info = { acc, t->finished ? 0ull : tsc };
         memcpy(b, &info, sizeof info);
         return ST_SUCCESS;
     }
     case 12: { if (!exact(4)) return ST_INFO_LENGTH_MISMATCH; ULONG v = 0; memcpy(b, &v, 4); return ST_SUCCESS; }                   /* ThreadAmILastThread */
+    /* the settings kernel32 keeps per thread (process_thread.cpp), read back as Windows reports them */
+    case 16: case 24: case 33: case 35: case 42: {
+        if (!exact(4)) return ST_INFO_LENGTH_MISMATCH;
+        ULONG v = 0;
+        if (cls == 24) { uint8_t mp = __atomic_load_n(&t->mem_priority, __ATOMIC_RELAXED); v = mp ? mp - 1u : 5u; }   /* ThreadPagePriority */
+        else if (cls == 33) v = (ULONG)__atomic_load_n(&t->ideal_cpu, __ATOMIC_RELAXED) << 16;   /* PROCESSOR_NUMBER { Group 0, Number } */
+        else if (cls == 35) {   /* ThreadSuspendCount: SuspendThread's (a debugger's freeze is none) plus CREATE_SUSPENDED's */
+            int c = __atomic_load_n(&t->susp_count, __ATOMIC_ACQUIRE) - __atomic_load_n(&t->dbg_frozen, __ATOMIC_RELAXED);
+            v = t->finished ? 0 : (ULONG)(c > 0 ? c : 0) + (__atomic_load_n(&t->suspended, __ATOMIC_RELAXED) ? 1u : 0u);
+        } else if (cls == 42) v = __atomic_load_n(&t->dyn_code_optout, __ATOMIC_RELAXED);   /* ThreadDynamicCodePolicyInfo */
+        /* 16 ThreadIsIoPending: Titania's I/O never depends on the issuing thread (GetThreadIOPendingFlag): 0 */
+        memcpy(b, &v, 4);
+        return ST_SUCCESS;
+    }
+    case 30: case 41: {   /* ThreadGroupInformation / ThreadActualGroupAffinity: GROUP_AFFINITY, all CPUs in group 0 */
+        struct GA { ULONG_PTR Mask; WORD Group, Reserved[3]; } ga = {};
+        if (!exact(sizeof ga)) return ST_INFO_LENGTH_MISMATCH;
+        extern ULONG_PTR tt_thread_get_affinity(const tt_thread *t);
+        ga.Mask = tt_thread_get_affinity(t);
+        memcpy(b, &ga, sizeof ga);
+        return ST_SUCCESS;
+    }
+    case 49: {   /* ThreadPowerThrottlingState: THREAD_POWER_THROTTLING_STATE v1 */
+        if (!exact(12)) return ST_INFO_LENGTH_MISMATCH;
+        ULONG v[3] = { 1, __atomic_load_n(&t->throttle[0], __ATOMIC_RELAXED), __atomic_load_n(&t->throttle[1], __ATOMIC_RELAXED) };
+        memcpy(b, v, 12);
+        return ST_SUCCESS;
+    }
     case 38: {   /* ThreadNameInformation: UNICODE_STRING + trailing WCHAR buffer */
         extern size_t tt_thread_copy_description(tt_thread *t, WCHAR *out, size_t cap);
         size_t avail = (b && len > sizeof(UNICODE_STRING)) ? (size_t)(len - sizeof(UNICODE_STRING)) / sizeof(WCHAR) : 0;
@@ -2930,6 +3051,50 @@ static WINAPI NTSTATUS_ tt_NtQueryInformationThread(HANDLE h, int cls, void *buf
     if (__builtin_expect((tt_debug && st != 0) || tt_debug >= 2, 0))
         trace_query_info_thread(h, cls, buf, len, st, __builtin_return_address(0));
     return st;
+}
+/* NtSetInformationThread's classes kernel32 keeps the state of (process_thread.cpp); sizes and the handle checked.
+ * The caller's last error is kept, kernel32's turned into the status. */
+static NTSTATUS_ set_thread_k32(HANDLE h, int cls, void *buf, ULONG len, bool probe_guest)
+{
+    FN(sti, "kernel32", SetThreadInformation, BOOL (WINAPI *SetThreadInformation_t)(HANDLE, int, void *, DWORD));
+    FN(stp, "kernel32", SetThreadPriority, BOOL (WINAPI *SetThreadPriority_t)(HANDLE, int));
+    FN(sip, "kernel32", SetThreadIdealProcessor, DWORD (WINAPI *SetThreadIdealProcessor_t)(HANDLE, DWORD));
+    FN(sipx, "kernel32", SetThreadIdealProcessorEx, BOOL (WINAPI *SetThreadIdealProcessorEx_t)(HANDLE, void *, void *));
+    FN(sga, "kernel32", SetThreadGroupAffinity, BOOL (WINAPI *SetThreadGroupAffinity_t)(HANDLE, const void *, void *));
+    if (!sti || !stp || !sip || !sipx || !sga) return ST_UNSUCCESSFUL;
+    uint8_t v[16] = {};
+    memcpy(v, buf, len < sizeof v ? len : sizeof v);
+    LONG l; memcpy(&l, v, 4);
+    DWORD saved = tt_get_last_error();
+    BOOL ok = FALSE;
+    NTSTATUS_ st = ST_SUCCESS;
+    switch (cls) {
+    case 3:   /* ThreadBasePriority: the increment -2..2, or -16 / 16 for IDLE / TIME_CRITICAL */
+        if (l != 16 && l != -16 && (l < -2 || l > 2)) { st = ST_INVALID_PARAMETER; break; }
+        ok = stp(h, l == 16 ? 15 : l == -16 ? -15 : l);
+        break;
+    case 25: ok = sti(h, 1 /* ThreadAbsoluteCpuPriority */, v, 4); break;   /* ThreadActualBasePriority */
+    case 24: ok = sti(h, 0 /* ThreadMemoryPriority */, v, 4); break;        /* ThreadPagePriority */
+    case 42: ok = sti(h, 2 /* ThreadDynamicCodePolicy */, v, 4); break;     /* ThreadDynamicCodePolicyInfo */
+    case 49: ok = sti(h, 3 /* ThreadPowerThrottling */, v, 12); break;      /* ThreadPowerThrottlingState */
+    case 30: ok = sga(h, v, nullptr); break;                                 /* ThreadGroupInformation */
+    case 13: {   /* ThreadIdealProcessor: the status is the previous one; MAXIMUM_PROCESSORS only asks */
+        DWORD prev = sip(h, (DWORD)l);
+        if (prev != (DWORD)-1) { tt_set_last_error(saved); return (NTSTATUS_)prev; }
+        break;
+    }
+    case 33: {   /* ThreadIdealProcessorEx: PROCESSOR_NUMBER in, the previous one back in the same buffer */
+        NTSTATUS pst = 0;
+        if (probe_guest && !tt_probe_write_range(buf, 4, &pst)) { st = (NTSTATUS_)pst; break; }
+        uint8_t prev[4] = {};
+        if ((ok = sipx(h, v, prev))) memcpy(buf, prev, 4);
+        break;
+    }
+    }
+    DWORD e = tt_get_last_error();
+    tt_set_last_error(saved);
+    if (st || ok) return st;
+    return e == ERROR_BAD_LENGTH ? ST_INFO_LENGTH_MISMATCH : win32_to_status(e);
 }
 static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len, bool probe_guest)
 {
@@ -3044,11 +3209,16 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
         std_(h, (const WCHAR *)n.c_str());
         return ST_SUCCESS;
     }
-    /* Whitelist documented settable Windows scheduling/affinity/priority/compatibility classes
-     * (never altering host Linux thread priorities); reject query-only and unrecognized classes. */
+    /* the settings kernel32 keeps per thread (process_thread.cpp; never the host's scheduling): set through it, so
+     * both read the same values back (bug: these reported success and dropped the value) */
     switch (cls) {
-    case 2: case 3: case 10: case 13: case 14: case 18: case 22: case 24:
-    case 25: case 33: case 36: case 42: case 43: case 50: case 53:
+    case 3: case 13: case 24: case 25: case 33: case 42: case 30: case 49:
+        return set_thread_k32(h, cls, buf, len, probe_guest);
+    }
+    /* the rest: accepted Windows classes Titania has no state for (never altering host Linux thread priorities) */
+    switch (cls) {
+    case 2: case 10: case 14: case 18: case 22:
+    case 36: case 43: case 50: case 53:
         if (len != 4) return ST_INFO_LENGTH_MISMATCH;
         return buf ? ST_SUCCESS : ST_ACCESS_VIOLATION;
     case 4: {   /* ThreadAffinityMask */
@@ -3075,7 +3245,7 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
     case 29:   /* ThreadWow64Context */
         if (len != 716) return ST_INFO_LENGTH_MISMATCH;
         return buf ? ST_SUCCESS : ST_ACCESS_VIOLATION;
-    case 30: case 41:   /* ThreadGroupInformation / ThreadActualGroupAffinity */
+    case 41:   /* ThreadActualGroupAffinity */
         if (len != sizeof(ULONG_PTR) + 8) return ST_INFO_LENGTH_MISMATCH;
         return buf ? ST_SUCCESS : ST_ACCESS_VIOLATION;
     case 39:   /* ThreadSelectedCpuSets */
@@ -3086,9 +3256,6 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
         return buf ? ST_SUCCESS : ST_ACCESS_VIOLATION;
     case 48:   /* ThreadManageWritesToExecutableMemory */
         if (len < 4) return ST_INFO_LENGTH_MISMATCH;
-        return buf ? ST_SUCCESS : ST_ACCESS_VIOLATION;
-    case 49:   /* ThreadPowerThrottlingState */
-        if (len != 12) return ST_INFO_LENGTH_MISMATCH;
         return buf ? ST_SUCCESS : ST_ACCESS_VIOLATION;
     default:
         return ST_INVALID_INFO_CLASS;

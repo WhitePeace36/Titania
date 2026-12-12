@@ -6,6 +6,7 @@
  */
 #include <emmintrin.h>
 #include "kernel32_internal.h"
+#include "nt_internal.h"
 #include "proclist.h"
 #include "module_lookup.h"
 #include "nls.h"
@@ -1190,8 +1191,20 @@ static WINAPI void tt_RtlMoveMemory(void *d, const void *s, SIZE_T n) { if (d &&
 static WINAPI void tt_RtlCopyMemory(void *d, const void *s, SIZE_T n) { if (d && s && n) memmove(d, s, n); }
 static WINAPI SIZE_T tt_RtlCompareMemory(const void *a, const void *b, SIZE_T n) { SIZE_T i = 0; while (i < n && ((const BYTE *)a)[i] == ((const BYTE *)b)[i]) i++; return i; }
 static WINAPI void tt_RtlInitUnicodeString(UNICODE_STRING *u, LPCWSTR s) { if (!u) return; u->Buffer = (WCHAR *)s; u->Length = (USHORT)(tt_wcslen(s) * 2); u->MaximumLength = s ? u->Length + 2 : 0; }
-static WINAPI BOOL tt_QueryThreadCycleTime(HANDLE h, ULONG64 *c) { (void)h; if (!c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } *c = __builtin_ia32_rdtsc(); return TRUE; }
-static WINAPI BOOL tt_QueryProcessCycleTime(HANDLE h, ULONG64 *c) { (void)h; if (!c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } *c = __builtin_ia32_rdtsc(); return TRUE; }
+/* QueryThreadCycleTime / QueryProcessCycleTime: the CPU time of the handle's thread or process in cycles, as
+ * ThreadCycleTime / ProcessCycleTime report it (bug: the TSC, whatever the handle) */
+static BOOL cycle_time(bool thread, HANDLE h, ULONG64 *c)
+{
+    if (!c) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    ULONG64 v[2] = {};
+    NTSTATUS st = thread ? tt_nt_query_info_thread_internal(h, 23, v, sizeof v, nullptr)
+                         : tt_nt_query_info_process_internal(h, 38, v, sizeof v, nullptr);
+    if (st) { tt_set_last_error(tt_ntstatus_to_dos_error(st)); return FALSE; }
+    *c = v[0];
+    return TRUE;
+}
+static WINAPI BOOL tt_QueryThreadCycleTime(HANDLE h, ULONG64 *c) { return cycle_time(true, h, c); }
+static WINAPI BOOL tt_QueryProcessCycleTime(HANDLE h, ULONG64 *c) { return cycle_time(false, h, c); }
 /* the installed memory in kB: at least what the system reports usable (tt_phys_total; Windows' installed figure is
  * the SMBIOS one, never below it); NULL fails with ERROR_INVALID_PARAMETER (bug: wrote through NULL) */
 static WINAPI BOOL tt_GetPhysicallyInstalledSystemMemory(ULONGLONG *kb)

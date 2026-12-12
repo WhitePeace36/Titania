@@ -333,6 +333,8 @@ void tt_win32u_init(void)
         size_t ext_n = 0;
         const tt_export *ext = tt_win32u_ext_table(&ext_n);
         for (size_t k = 0; k < ext_n; k++) {
+            /* data and helper exports (gDispatchTableValues, ABI_Get_*) are no system calls: exported as they are */
+            if (strncmp(ext[k].name, "Nt", 2)) continue;
             int i = w32_index(ext[k].name);
             if (i < 0) continue;   /* not in the service table (data, ABI_Get_*, Windows 11 calls): a plain export of its TT_EXPORTS */
             if (w32_list[i].nargs < 0 || !ext[k].fn) { tt_log("syscall: win32u_ext!%s: missing from table\n", ext[k].name); continue; }

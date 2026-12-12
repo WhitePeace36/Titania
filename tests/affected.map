@@ -373,7 +373,8 @@ tests/p3_crt_456.c      ^p3_crt_456\b
 src/avifil32.cpp        ^(sibling_com_ipa_457|export_parity)\b
 src/usrmarshal.cpp      ^(ole_wave1_573|sibling_com_ipa_457|marshal|rpcndr|comlocal)\b
 tests/sibling_com_ipa_457.c ^sibling_com_ipa_457\b
-src/win32u_ext.cpp      ^(p4_win32u_458|syscall|export_parity|gdi|user32ext|builtin)\b
+src/win32u_ext.cpp      ^(p4_win32u_458|syscall|export_parity|gdi|user32ext|builtin|wave_825)\b
+src/win32u_table.inc    ^(p4_win32u_458|syscall|instrcb|export_parity|wave_825)\b
 tests/p4_win32u_458.c   ^p4_win32u_458\b
 src/winsqlite3.cpp      ^(p4_db_459|export_parity|builtin)\b
 src/odbc32.cpp          ^(p4_db_459|export_parity|builtin)\b
@@ -504,6 +505,7 @@ tests/comctl32_v6_520.c ^comctl32_v6_520\b
 tests/game_blockers_535.c ^game_blockers_535\b
 src/ntdll_rtl_str_ext.cpp ^(ntdll_wave5_532|ntdll|rtl|p3_ntdll_452|export_parity|builtin)\b
 src/ntdll_rtl_range.cpp   ^(ntdll_wave5_532|ntdll|rtl|p3_ntdll_452|export_parity|builtin)\b
+src/ntdll_largeint.cpp  ^(wave_825|export_parity|wine_exports_514|builtin)\b
 src/rtl_tree.cpp          ^(ntdll_wave5_532|ntdll|rtl|export_parity|builtin)\b
 tests/ntdll_wave5_532.c   ^ntdll_wave5_532\b
 src/ntdll_csr.cpp       ^(ntdll_wave6_534|ntdll|rtl|p3_ntdll_452|export_parity|builtin)\b

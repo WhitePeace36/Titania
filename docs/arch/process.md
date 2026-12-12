@@ -205,7 +205,8 @@ numbers from ntdll's stubs, run copies of them or jump to the `syscall` inside o
   both x64 `mov r10, rcx; mov eax, <SSN>` and WOW64 i386 `mov eax, <SSN>` stub prologues match 19/19 `win_oracle`
   probes on `10.0.26100`), with argument counts.
 - **win32u.dll** (`src/win32u_table.inc`): Wine's `win32u.spec` subset of Windows 10/11's win32u exports and argument
-  counts, numbered `0x1000 + index` in C-locale name order (unlike ntdll's Windows SSNs; win32k numbers
+  counts, plus the Windows 11 `NtUser*`/`NtDComposition*` calls `win32u_ext.cpp` adds (its data and `ABI_Get_*`
+  exports are no system calls), numbered `0x1000 + index` in C-locale name order (unlike ntdll's Windows SSNs; win32k numbers
   shift between Windows builds and programs normally read them from the stubs; hard-coded win32k numbers are a
   known limit). Initialised lazily on the first load or system32 image read of `win32u` (`tt_win32u_init`: zero startup
   cost for processes that never touch it), with stubs as ntdll's (x86-64: in its image, export directory, system32 file;
