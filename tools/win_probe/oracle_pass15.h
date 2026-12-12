@@ -280,10 +280,12 @@ static P15_NOINLINE void p15_status_parity(const WCHAR *self_path)
         p15_seed_lsv(pSetLsv, (NTSTATUS)P15_LSV_SENTINEL);
         BOOL r = hDeadDup ? DuplicateHandle(hDeadDup, hChildAEv, cur, &out, 0, FALSE, DUPLICATE_SAME_ACCESS) : FALSE;
         DWORD gle = GetLastError();
-        char suf[32];
+        p15_fmt_lsv(_extra, sizeof(_extra), pGetLsv, "");
         DWORD w = hDeadDup ? WaitForSingleObject(hDeadDup, 0) : WAIT_FAILED;
-        snprintf(suf, sizeof(suf), " w=%lu", (unsigned long)w);
-        p15_fmt_lsv(_extra, sizeof(_extra), pGetLsv, suf);
+        {
+            size_t el = strlen(_extra);
+            snprintf(_extra + el, sizeof(_extra) - el, " w=%lu", (unsigned long)w);
+        }
         if (r && out) CloseHandle(out);
         _ret = r ? 1u : 0u;
         SetLastError(gle);
@@ -295,10 +297,12 @@ static P15_NOINLINE void p15_status_parity(const WCHAR *self_path)
         p15_seed_lsv(pSetLsv, (NTSTATUS)P15_LSV_SENTINEL);
         BOOL r = hDeadOpen ? DuplicateHandle(hDeadOpen, hChildAEv, cur, &out, 0, FALSE, DUPLICATE_SAME_ACCESS) : FALSE;
         DWORD gle = GetLastError();
-        char suf[32];
+        p15_fmt_lsv(_extra, sizeof(_extra), pGetLsv, "");
         DWORD w = hDeadOpen ? WaitForSingleObject(hDeadOpen, 0) : WAIT_FAILED;
-        snprintf(suf, sizeof(suf), " w=%lu", (unsigned long)w);
-        p15_fmt_lsv(_extra, sizeof(_extra), pGetLsv, suf);
+        {
+            size_t el = strlen(_extra);
+            snprintf(_extra + el, sizeof(_extra) - el, " w=%lu", (unsigned long)w);
+        }
         if (r && out) CloseHandle(out);
         _ret = r ? 1u : 0u;
         SetLastError(gle);
@@ -606,6 +610,7 @@ typedef struct {
 } P15_DBG_EV;
 
 static volatile int g_p15_dbg_active = 0;
+static volatile DWORD g_p15_dbg_tid = 0;
 static volatile int g_p15_dbg_cont_exec = 0;
 static volatile int g_p15_dbg_count = 0;
 static P15_DBG_EV g_p15_dbg_evs[4];
@@ -614,7 +619,8 @@ static const WCHAR *g_p15_dbg_exp_w = NULL;
 
 static LONG CALLBACK p15_dbg_veh(EXCEPTION_POINTERS *ep)
 {
-    if (!g_p15_dbg_active) return EXCEPTION_CONTINUE_SEARCH;
+    if (!g_p15_dbg_active || GetCurrentThreadId() != g_p15_dbg_tid)
+        return EXCEPTION_CONTINUE_SEARCH;
     EXCEPTION_RECORD *er = ep->ExceptionRecord;
     DWORD code = er->ExceptionCode;
     if (code != P15_DBG_PRINT_A && code != P15_DBG_PRINT_W && code != EXCEPTION_ACCESS_VIOLATION)
@@ -669,6 +675,7 @@ static void p15_dbg_fmt(char *buf, size_t cap)
 
 static P15_NOINLINE void p15_dbgstr_probes(void)
 {
+    g_p15_dbg_tid = GetCurrentThreadId();
     PVOID vh = AddVectoredExceptionHandler(1, p15_dbg_veh);
     if (!vh) return;
 
@@ -1086,26 +1093,39 @@ static P15_NOINLINE void p15_unwind_probes(void)
                 if (stub && pCap && pNtCont && pNtClose) {
                     /* Minimal passthrough instrumentation callback: `jmp r10` (preserves all regs & flags) */
                     stub[0] = 0x41; stub[1] = 0xFF; stub[2] = 0xE2;
+                    FlushInstructionCache(cur, stub, 3);
+                    volatile int icb_active = 0;
+                    P15_INSTR_CB_INFO clr_i = { 0, 0, NULL };
                     PROBE_BEGIN("p15.unwind.icb.set_cb_and_ntcontinue");
                         P15_INSTR_CB_INFO set_i = { 0, 0, stub };
-                        P15_INSTR_CB_INFO clr_i = { 0, 0, NULL };
                         NTSTATUS st_set = pSIP(cur, 40, &set_i, sizeof(set_i));
                         NTSTATUS st_sys = 0, st_clr = 0;
                         int cont_ok = 0;
                         if (st_set == 0) {
+                            icb_active = 1;
                             st_sys = pNtClose(NULL);
                             cont_ok = p15_ntcontinue_roundtrip(pCap, pNtCont);
                             st_clr = pSIP(cur, 40, &clr_i, sizeof(clr_i));
+                            if (st_clr == 0) icb_active = 0;
                         }
                         _ret = (uint32_t)st_set;
                         snprintf(_extra, sizeof(_extra), "sys=0x%lx cont=%d clr=0x%lx",
                                  (unsigned long)(uint32_t)st_sys, cont_ok, (unsigned long)(uint32_t)st_clr);
                         SetLastError(GLE_SENTINEL);
                     PROBE_END();
+                    if (icb_active) {
+                        if (pSIP(cur, 40, &clr_i, sizeof(clr_i)) == 0)
+                            icb_active = 0;
+                    }
+                    if (!icb_active) {
+                        Sleep(10);
+                        VirtualFree(stub, 0, MEM_RELEASE);
+                        stub = NULL;
+                    }
                 } else {
                     p15_skip("p15.unwind.icb.set_cb_and_ntcontinue", "no export");
+                    if (stub) VirtualFree(stub, 0, MEM_RELEASE);
                 }
-                if (stub) VirtualFree(stub, 0, MEM_RELEASE);
             }
 #else
             p15_skip("p15.unwind.icb.set_cb_and_ntcontinue", "x86");
@@ -1139,13 +1159,15 @@ static P15_NOINLINE void p15_vol_probes(void)
             BOOL ok = GetVolumeNameForVolumeMountPointW(L"C:\\", raw, (DWORD)P15_N(raw));
             _ret = ok ? 1u : 0u;
             if (ok && raw[0] == L'\\' && raw[1] == L'\\' && raw[2] == L'?' && raw[3] == L'\\') {
-                size_t len = wcslen(raw);
                 swprintf(vol_guid_slash, P15_N(vol_guid_slash), L"\\??\\%ls", raw + 4);
                 swprintf(vol_guid, P15_N(vol_guid), L"\\??\\%ls", raw + 4);
                 size_t gl = wcslen(vol_guid);
                 if (gl > 0 && vol_guid[gl - 1] == L'\\') vol_guid[gl - 1] = 0;
-                if (len > 4 && vol_guid_slash[wcslen(vol_guid_slash) - 1] != L'\\')
-                    wcscat(vol_guid_slash, L"\\");
+                size_t vl = wcslen(vol_guid_slash);
+                if (vl > 0 && vol_guid_slash[vl - 1] != L'\\' && vl + 1 < P15_N(vol_guid_slash)) {
+                    vol_guid_slash[vl] = L'\\';
+                    vol_guid_slash[vl + 1] = 0;
+                }
                 have_vol = TRUE;
             }
             SetLastError(GLE_SENTINEL);
@@ -1286,7 +1308,7 @@ static int p15_check_disk_pe(const WCHAR *path, WORD expected_machine, int *out_
     if (ok && nr >= 0x40 && hdr[0] == 'M' && hdr[1] == 'Z') {
         DWORD lfanew = 0;
         memcpy(&lfanew, hdr + 0x3C, 4);
-        if (lfanew + 6 <= nr && memcmp(hdr + lfanew, "PE\0\0", 4) == 0) {
+        if (lfanew <= nr && nr - lfanew >= 6 && memcmp(hdr + lfanew, "PE\0\0", 4) == 0) {
             WORD mach = 0;
             memcpy(&mach, hdr + lfanew + 4, 2);
             if (mach == expected_machine) match = 1;
