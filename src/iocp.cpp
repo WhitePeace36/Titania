@@ -1301,12 +1301,6 @@ static WINAPI NTSTATUS tt_NtCancelIoFileEx(HANDLE h, IOSB_ *req, IOSB_ *iosb)
 }
 /* Named IoCompletion registry + NtAllocateReserveObject ('R') */
 static LONG iocp_ref(HANDLE h, DWORD need_right, tt::Ref &o);
-static bool iocp_try_ref(tt_object *o)
-{
-    int n = __atomic_load_n(&o->refs, __ATOMIC_ACQUIRE);
-    while (n > 0 && !__atomic_compare_exchange_n(&o->refs, &n, n + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-    return n > 0;
-}
 namespace {
 constexpr int RESERVE_KIND = 'R';
 struct reserve_obj { ULONG type; }; /* 0 = UserApc, 1 = IoCompletion */
@@ -1381,7 +1375,7 @@ static WINAPI LONG tt_NtCreateIoCompletion(HANDLE *out, DWORD access, void *oa, 
                 if (__atomic_load_n(&e.obj->handles, __ATOMIC_ACQUIRE) <= 0) continue;
                 if (!(oa_copy.Attributes & 0x80 /* OBJ_OPENIF */))
                     return (LONG)0xC0000035; /* STATUS_OBJECT_NAME_COLLISION */
-                if (!iocp_try_ref(e.obj)) continue;
+                if (!tt_object_try_ref(e.obj)) continue;
                 HANDLE h = tt_handle_alloc_access(e.obj, map_iocp_access(access));
                 if (!h) { tt_object_release(e.obj); return (LONG)0xC0000017; }
                 if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
@@ -1436,7 +1430,7 @@ static WINAPI LONG tt_NtOpenIoCompletion(HANDLE *out, DWORD access, const void *
     for (const auto &e : named_iocps()) {
         if (iocp_norm_name(e.name, ci) == key) {
             if (__atomic_load_n(&e.obj->handles, __ATOMIC_ACQUIRE) <= 0) continue;
-            if (!iocp_try_ref(e.obj)) continue;
+            if (!tt_object_try_ref(e.obj)) continue;
             HANDLE h = tt_handle_alloc_access(e.obj, map_iocp_access(access));
             if (!h) { tt_object_release(e.obj); return (LONG)0xC0000017; }
             if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);
@@ -1720,7 +1714,7 @@ static WINAPI LONG tt_NtCreateWaitCompletionPacket(HANDLE *out, DWORD access, co
                 if (__atomic_load_n(&e.obj->handles, __ATOMIC_ACQUIRE) <= 0) continue;
                 if (!(oa_copy.Attributes & 0x80 /* OBJ_OPENIF */))
                     return (LONG)0xC0000035; /* STATUS_OBJECT_NAME_COLLISION */
-                if (!iocp_try_ref(e.obj)) continue;
+                if (!tt_object_try_ref(e.obj)) continue;
                 HANDLE h = tt_handle_alloc_access(e.obj, tracked);
                 if (!h) { tt_object_release(e.obj); return (LONG)0xC0000017; }
                 if (oa_copy.Attributes & 2) tt_handle_set_flags(h, 1, 1);

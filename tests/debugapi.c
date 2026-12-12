@@ -1213,8 +1213,15 @@ static void test_open_thread_access(void)
     /* rev-821: opens of a live thread of another process share one object (bug: each its own pidfd and monitor
      * entry kept until the thread ended: a polling tool ran out of fds); every open still sees the thread end */
     NTSTATUS (WINAPI *cmp)(HANDLE, HANDLE) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtCompareObjects");
-    HANDLE w1 = OpenThread(SYNCHRONIZE, FALSE, pi.dwThreadId), w2 = OpenThread(SYNCHRONIZE, FALSE, pi.dwThreadId);
+    /* ObjectBasicInformation: ULONG Attributes, GrantedAccess, HandleCount, PointerCount, ... (56 bytes); w1's
+     * PointerCount grows only when w2 opens the same object (NtCompareObjects alone cannot tell a missing export) */
+    NTSTATUS (WINAPI *qobj)(HANDLE, int, void *, ULONG, ULONG *) = (void *)GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQueryObject");
+    ULONG ob1[14] = { 0 }, ob2[14] = { 0 };
+    HANDLE w1 = OpenThread(SYNCHRONIZE, FALSE, pi.dwThreadId);
+    CHECK(qobj && w1 && qobj(w1, 0, ob1, sizeof ob1, NULL) == 0);
+    HANDLE w2 = OpenThread(SYNCHRONIZE, FALSE, pi.dwThreadId);
     CHECK(w1 && w2 && w1 != w2);
+    CHECK(qobj && w1 && qobj(w1, 0, ob2, sizeof ob2, NULL) == 0 && ob2[3] > ob1[3]);
     if (cmp && w1 && w2) CHECK(cmp(w1, w2) == 0);
     for (int i = 0; i < 2000; i++) {
         HANDLE x = OpenThread(SYNCHRONIZE, FALSE, pi.dwThreadId);

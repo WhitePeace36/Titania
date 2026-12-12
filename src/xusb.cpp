@@ -512,13 +512,15 @@ void tt_xusb_thread_gone(uint64_t thread)
             for (size_t i = 0; i < h->syncs.size(); )
                 if (h->syncs[i]->issuer == thread) h->syncs.erase(h->syncs.begin() + (long)i); else i++;
             if (h->obj->port) continue;
-            for (size_t i = 0; i < h->pending.size(); )
-                if (h->pending[i].issuer == thread && tt_object_try_ref(h->obj)) {
-                    hit.push_back({ h->obj, h->pending[i] });
-                    h->pending.erase(h->pending.begin() + (long)i);
-                    hit.back().second.nt.apc = nullptr;   /* (the thread never runs it; bug: queued anyway, it and its record leaked. Windows does not deliver it either) */
-                }
-                else i++;
+            for (size_t i = 0; i < h->pending.size(); ) {
+                if (h->pending[i].issuer != thread) { i++; continue; }
+                /* before the ref: a dying handle completes it in tt_xusb_release, also without the APC (the thread never
+                 * runs it; bug: queued anyway, it and its record leaked. Windows does not deliver it either) */
+                h->pending[i].nt.apc = nullptr;
+                if (!tt_object_try_ref(h->obj)) { i++; continue; }
+                hit.push_back({ h->obj, h->pending[i] });
+                h->pending.erase(h->pending.begin() + (long)i);
+            }
         }
     }
     for (auto &p : hit) { complete(p.first, p.second, ST_CANCELLED, 0); tt_object_release(p.first); }

@@ -932,6 +932,38 @@ static void test_metrics_ansi(void)
     DeleteDC(dc);
 }
 
+/* rev-821: a word cut by DT_WORDBREAK keeps a prefix '&' with the character it underlines (bug: "aaaa&" | "bbbb",
+ * the underline lost); drawn as the explicit lines "aaaa" | "&bbbb", not as "aaaa" | "bbbb" */
+static void draw_lines(DWORD **bits, const WCHAR *s, UINT fmt, int w)
+{
+    HDC dc = dib_dc(128, 64, bits);
+    HGDIOBJ old = SelectObject(dc, font(-16, 400, FALSE, L"Arial"));
+    PatBlt(dc, 0, 0, 128, 64, WHITENESS);
+    RECT r = { 0, 0, w, 64 };
+    DrawTextW(dc, s, -1, &r, fmt);
+    GdiFlush();
+    DeleteObject(SelectObject(dc, old));
+    DeleteDC(dc);   /* (the DIB stays: its bits are compared) */
+}
+static void test_drawtext_cut_prefix(void)
+{
+    HDC dc = dib_dc(8, 8, NULL);
+    HGDIOBJ old = SelectObject(dc, font(-16, 400, FALSE, L"Arial"));
+    SIZE a, b; TEXTMETRICW tm;
+    GetTextExtentPoint32W(dc, L"aaaa", 4, &a); GetTextExtentPoint32W(dc, L"bbbb", 4, &b); GetTextMetricsW(dc, &tm);
+    RECT r = { 0, 0, a.cx, 0 };
+    CHECK(DrawTextW(dc, L"aaaa&bbbb", -1, &r, DT_CALCRECT | DT_WORDBREAK) == 2 * tm.tmHeight);
+    CHECK(r.bottom == 2 * tm.tmHeight && r.right == (a.cx > b.cx ? a.cx : b.cx));
+    DeleteObject(SelectObject(dc, old));
+    DeleteDC(dc);
+    DWORD *cut, *want, *plain;
+    draw_lines(&cut, L"aaaa&bbbb", DT_WORDBREAK, a.cx);
+    draw_lines(&want, L"aaaa\r\n&bbbb", 0, a.cx);
+    draw_lines(&plain, L"aaaa\r\nbbbb", 0, a.cx);
+    CHECK(cut && want && plain && memcmp(want, plain, 128 * 64 * 4));   /* the underline shows */
+    CHECK(cut && want && !memcmp(cut, want, 128 * 64 * 4));
+}
+
 /* DrawText DT_WORDBREAK / DT_END_ELLIPSIS on a long paragraph: the greedy word wrap, and fast (bug: every candidate
  * line was measured again, cubic in the text: seconds to minutes for a few thousand words) */
 static void test_drawtext_long(void)
@@ -1035,6 +1067,7 @@ int main(int argc, char **argv)
     test_huge_sizes();
     test_metrics_ansi();
     test_drawtext_long();
+    test_drawtext_cut_prefix();
     test_lowbpp_reach();
     test_substitutes();
     subst_cleanup();

@@ -724,6 +724,37 @@ static void test_sync_read_cancel(void)
 
 /* ------------------------------------------------------------------ HidP_* on the gamepad's preparsed data */
 
+/* rev-821: the exit of the issuing thread cancels its overlapped read, except on a handle bound to a completion port */
+static DWORD CALLBACK issue_and_exit(void *ov)
+{
+    static BYTE r[2][16];
+    OVERLAPPED *o = ov;
+    return ReadFile(*(HANDLE *)(o + 1), r[o->Offset & 1], sizeof r[0], NULL, o) ? 0 : GetLastError();
+}
+static void test_thread_exit_cancel(void)
+{
+    struct { OVERLAPPED o; HANDLE h; } a = { { 0 } }, b = { { 0 } };
+    a.h = CreateFileW(pad_path, GENERIC_READ | GENERIC_WRITE, 3, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    b.h = CreateFileW(pad_path, GENERIC_READ | GENERIC_WRITE, 3, NULL, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, NULL);
+    CHECK(a.h != INVALID_HANDLE_VALUE && b.h != INVALID_HANDLE_VALUE);
+    HANDLE port = CreateIoCompletionPort(b.h, NULL, 5, 0);
+    CHECK(port != NULL);
+    CHECK(HidD_FlushQueue(a.h) && HidD_FlushQueue(b.h));
+    a.o.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL); b.o.hEvent = CreateEventW(NULL, TRUE, FALSE, NULL); b.o.Offset = 1;
+    DWORD code = 0;
+    HANDLE t = CreateThread(NULL, 0, issue_and_exit, &a, 0, NULL);
+    CHECK(WaitForSingleObject(t, 3000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == ERROR_IO_PENDING);
+    CloseHandle(t);
+    CHECK(WaitForSingleObject(a.o.hEvent, 3000) == WAIT_OBJECT_0 && a.o.Internal == 0xC0000120 /* STATUS_CANCELLED */);
+    t = CreateThread(NULL, 0, issue_and_exit, &b, 0, NULL);
+    CHECK(WaitForSingleObject(t, 3000) == WAIT_OBJECT_0 && GetExitCodeThread(t, &code) && code == ERROR_IO_PENDING);
+    CloseHandle(t);
+    CHECK(WaitForSingleObject(b.o.hEvent, 300) == WAIT_TIMEOUT && b.o.Internal == STATUS_PENDING);
+    CHECK(CancelIoEx(b.h, &b.o) && WaitForSingleObject(b.o.hEvent, 3000) == WAIT_OBJECT_0 && b.o.Internal == 0xC0000120);
+    CloseHandle(a.o.hEvent); CloseHandle(b.o.hEvent);
+    CloseHandle(a.h); CloseHandle(b.h); CloseHandle(port);
+}
+
 static void test_hidp(void)
 {
     HANDLE h = CreateFileW(pad_path, 0, 3, NULL, OPEN_EXISTING, 0, NULL);
@@ -1377,6 +1408,7 @@ int main(int argc, char **argv)
     test_hidd();
     test_reports();
     test_sync_read_cancel();
+    test_thread_exit_cancel();
     test_hidp();
     test_i8042();
     test_winusb();
