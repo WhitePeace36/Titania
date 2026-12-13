@@ -1503,8 +1503,7 @@ static void test_conv_case(void)
     CHECK(mbstowcs(w, NULL, 4) == (size_t)-1 && errno == EINVAL && ip_calls == 1);
     errno = 0;
     CHECK(wcstombs(a, NULL, 4) == (size_t)-1 && errno == EINVAL && mbsrtowcs(w, NULL, 4, NULL) == (size_t)-1 && wcsrtombs(a, NULL, 4, NULL) == (size_t)-1 && ip_calls == 4);
-    MBF(char *, setlocale, (int, const char *));
-    if (setlocale) setlocale(LC_ALL, ".utf8");   /* UTF-8 (the "C" locale is Windows' bytes) */
+    setlocale(LC_ALL, ".utf8");   /* UCRT UTF-8 (msvcrt.dll rejects .utf8 on Win11) */
     const char *src = "h\xC3\xA9llo", *p = src;
     CHECK(mbsrtowcs(NULL, &p, 0, NULL) == 5 && p == src);
     CHECK(mbsrtowcs(w, &p, 2, NULL) == 2 && w[0] == 'h' && w[1] == 0xE9 && p == src + 3);   /* stopped: *src past what was converted */
@@ -1519,7 +1518,7 @@ static void test_conv_case(void)
     CHECK(wcstombs_s(&r, a, sizeof a, L"a\x20AC", 2) == 0 && r == 2 && !strcmp(a, "a"));    /* count cuts the euro: it goes */
     CHECK(_wcstombs_s_l(&r, a, sizeof a, L"xy", _TRUNCATE, NULL) == 0 && r == 3 && !strcmp(a, "xy"));
     CHECK(_mbstowcs_s_l(&r, w, 8, "xy", _TRUNCATE, NULL) == 0 && r == 3 && !wcscmp(w, L"xy") && _mbstowcs_s_l(&r, w, 8, NULL, 1, NULL) == EINVAL);
-    if (setlocale) setlocale(LC_ALL, "C");
+    setlocale(LC_ALL, "C");
     /* case: only the bytes that change are written (a literal passes), ASCII only */
     CHECK(!strcmp(_strlwr((char *)"already lower"), "already lower") && !strcmp(_strupr((char *)"ALREADY UPPER 1"), "ALREADY UPPER 1"));
     strcpy(a, "MiXed\xC3\x89");
@@ -2252,10 +2251,10 @@ static void test_narrow_ints(void)
 static void test_mbr_stricmp(void)
 {
     MBF(size_t, mbrlen, (const char *, size_t, int *)); MBF(size_t, mbrtowc, (wchar_t *, const char *, size_t, int *));
-    MBF(char *, setlocale, (int, const char *)); MBF(int, _stricmp, (const char *, const char *)); MBF(int, _strnicmp, (const char *, const char *, size_t));
+    MBF(int, _stricmp, (const char *, const char *)); MBF(int, _strnicmp, (const char *, const char *, size_t));
     MBF(int, _stricmp_l, (const char *, const char *, void *)); MBF(int, _strnicmp_l, (const char *, const char *, size_t, void *));
     MBF(int, tolower, (int)); MBF(int *, _errno, (void)); MBF(void *, _set_invalid_parameter_handler, (void *));
-    if (!mbrlen || !mbrtowc || !setlocale || !_stricmp || !_strnicmp || !_stricmp_l || !_strnicmp_l || !tolower || !_errno || !_set_invalid_parameter_handler) return;
+    if (!mbrlen || !mbrtowc || !_stricmp || !_strnicmp || !_stricmp_l || !_strnicmp_l || !tolower || !_errno || !_set_invalid_parameter_handler) return;
     void *old_ip = _set_invalid_parameter_handler((void *)count_ip);
     int st = 0; wchar_t w = 0; int *perr = _errno();
     /* UTF-8: a character split over calls (bug: the state was ignored) */
@@ -2285,12 +2284,11 @@ static void test_mbr_stricmp(void)
     if (setlocale(LC_ALL, "Japanese_Japan.932")) {
         st = 0;
         CHECK(mbrlen("\x82\xa0", 2, &st) == 2 && st == 0);
-        CHECK(mbrlen("\x82", 1, &st) == (size_t)-2 && st != 0);
-        CHECK(mbrlen("\xa0", 1, &st) == 1 && st == 0);
-        /* mbrtowc agrees with mbrlen (bug: it decoded UTF-8): the same state, the code page's character
-         * (bug: U+FFFD for every double-byte character), half-width katakana mapped */
-        CHECK(mbrlen("\x82", 1, &st) == (size_t)-2 && mbrtowc(&w, "\xa0", 1, &st) == 1 && w == 0x3042 && st == 0);
-        CHECK(mbrtowc(&w, "\x82", 1, &st) == (size_t)-2 && mbrlen("\xa0", 1, &st) == 1 && st == 0);
+        CHECK(mbrlen("\x82", 1, &st) == (size_t)-2 && st == 0x82);
+        CHECK(mbrlen("\xa0", 1, &st) == 2 && st == 0);
+        /* Win11 msvcrt.dll: raw lead byte in state, returns total char width (2) when completing split DBCS */
+        CHECK(mbrlen("\x82", 1, &st) == (size_t)-2 && mbrtowc(&w, "\xa0", 1, &st) == 2 && w == 0x3042 && st == 0);
+        CHECK(mbrtowc(&w, "\x82", 1, &st) == (size_t)-2 && w == 0 && mbrlen("\xa0", 1, &st) == 2 && st == 0);
         CHECK(mbrtowc(&w, "\x82\xa0", 2, &st) == 2 && w == 0x3042 && mbrtowc(&w, "\xb1", 1, &st) == 1 && w == 0xff71);
         CHECK(mbrtowc(&w, "A", 1, &st) == 1 && w == 'A');
         st = 0x80000041; *perr = 0; CHECK(mbrlen("\xa0", 1, &st) == (size_t)-1 && *perr == 42 && st == 0);   /* 'A' is no lead byte */

@@ -1405,3 +1405,13 @@ src/gdiplus_metafile.cpp  ^(gdiplus|gdiplusext|wave_900)\b
 src/gdiplus_path.cpp      ^(gdiplus|gdiplusext|wave_886a|wave_900)\b
 src/gdiplus_region.cpp    ^(gdiplus|gdiplusext|wave_900)\b
 src/gdiplus_text.cpp      ^(gdiplus|gdiplusext|wave_900)\b
+
+tests/wave_903.c          ^wave_903\b
+src/crt_locale.cpp        ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903)\b
+src/msvcrt.cpp            ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903)\b
+src/msvcrt_ext.cpp        ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903)\b
+src/msvcrt_extra.cpp      ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903)\b
+src/msvcrt_fenv.cpp       ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903)\b
+src/msvcrt_io.cpp         ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903)\b
+src/msvcrt_mbcs.cpp       ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903)\b
+src/msvcrt_str.cpp        ^(crt|crtext|crtconf|p3_crt_456|p3_legacy_crt_461|wave_903)\b

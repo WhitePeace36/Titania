@@ -224,18 +224,22 @@ crt_locinfo *intern(const cat_spec *spec)   /* spec[1..5] */
     li->refcount = 1;
     bool same = true;
     for (int i = 2; i < 6; i++) if (spec[i].name != spec[1].name) same = false;
-    std::string composite;
-    if (same) composite = spec[1].name;
+    std::string composite, wcomposite;
+    if (same) { composite = narrow_in(spec[1].name, spec[1].cp); wcomposite = spec[1].name; }
     else {
         static const char *const names[6] = { "", "LC_COLLATE", "LC_CTYPE", "LC_MONETARY", "LC_NUMERIC", "LC_TIME" };
-        for (int i = 1; i < 6; i++) { if (i > 1) composite += ';'; composite += names[i]; composite += '='; composite += spec[i].name; }
+        for (int i = 1; i < 6; i++) {
+            if (i > 1) { composite += ';'; wcomposite += ';'; }
+            composite += names[i]; composite += '='; composite += narrow_in(spec[i].name, spec[i].cp);
+            wcomposite += names[i]; wcomposite += '='; wcomposite += spec[i].name;
+        }
     }
-    li->lc_category[0].locale = keep(composite); li->lc_category[0].wlocale = wkeep(composite);
+    li->lc_category[0].locale = keep(composite); li->lc_category[0].wlocale = wkeep(wcomposite);
     li->lc_category[0].refcount = li->lc_category[0].wrefcount = &immortal;
     for (int i = 1; i < 6; i++) {
         li->cat[i] = spec[i].loc; li->cp[i] = spec[i].loc ? spec[i].cp : c_locale_cp();
         li->lcid[i] = spec[i].loc ? tt_nls_lcid(spec[i].loc) : 0;
-        li->lc_category[i].locale = keep(spec[i].name); li->lc_category[i].wlocale = wkeep(spec[i].name);
+        li->lc_category[i].locale = keep(narrow_in(spec[i].name, spec[i].cp)); li->lc_category[i].wlocale = wkeep(spec[i].name);
         li->lc_category[i].refcount = li->lc_category[i].wrefcount = &immortal;
         li->locale_name[i] = spec[i].loc ? wkeepw(tt_nls_name(spec[i].loc)) : nullptr;
     }
@@ -374,28 +378,124 @@ void set_current(crt_locinfo *li)
     }
 }
 
-/* the setlocale name of one category */
-bool resolve(const char *s, cat_spec *out)
+/* legacy CRT language/country/3-letter aliases -> BCP-47 tag (formatted as Language_Country.CP) */
+const char *crt_alias_bcp47(const std::string &base)
 {
-    UINT cp; bool ok;
-    const tt_nls_locale *l = tt_nls_from_crt(s, &cp, &ok);
-    if (!ok) return false;
-    if (!l) { *out = cat_spec(); return true; }
-    out->loc = l; out->cp = cp;
-    std::string base = s, cps = cp == 65001 ? "utf8" : std::to_string(cp);
+    static const struct { const char *alias, *bcp; } tbl[] = {
+        { "american", "en-US" }, { "american english", "en-US" }, { "american-english", "en-US" },
+        { "english-american", "en-US" }, { "english-us", "en-US" }, { "english-usa", "en-US" },
+        { "enu", "en-US" }, { "us", "en-US" }, { "usa", "en-US" }, { "english", "en-US" },
+        { "australian", "en-AU" }, { "english-aus", "en-AU" }, { "ena", "en-AU" },
+        { "belgian", "nl-BE" }, { "dutch-belgian", "nl-BE" }, { "nlb", "nl-BE" },
+        { "canadian", "en-CA" }, { "english-can", "en-CA" }, { "enc", "en-CA" },
+        { "english-nz", "en-NZ" }, { "enz", "en-NZ" },
+        { "british", "en-GB" }, { "english-uk", "en-GB" }, { "eng", "en-GB" }, { "uk", "en-GB" },
+        { "chinese", "zh-CN" }, { "chinese-simplified", "zh-CN" }, { "chs", "zh-CN" },
+        { "chinese-traditional", "zh-TW" }, { "cht", "zh-TW" },
+        { "csy", "cs-CZ" }, { "czech", "cs-CZ" },
+        { "dan", "da-DK" }, { "danish", "da-DK" },
+        { "dea", "de-AT" }, { "german-austrian", "de-AT" },
+        { "des", "de-CH" }, { "german-swiss", "de-CH" }, { "swiss", "de-CH" },
+        { "deu", "de-DE" }, { "german", "de-DE" },
+        { "nld", "nl-NL" }, { "dutch", "nl-NL" },
+        { "ell", "el-GR" }, { "greek", "el-GR" },
+        { "esm", "es-MX" }, { "spanish-mexican", "es-MX" },
+        { "esn", "es-ES" }, { "esp", "es-ES" }, { "spanish-modern", "es-ES" }, { "spanish", "es-ES" },
+        { "fin", "fi-FI" }, { "finnish", "fi-FI" },
+        { "fra", "fr-FR" }, { "french", "fr-FR" },
+        { "frb", "fr-BE" }, { "french-belgian", "fr-BE" },
+        { "frc", "fr-CA" }, { "french-canadian", "fr-CA" },
+        { "frs", "fr-CH" }, { "french-swiss", "fr-CH" },
+        { "hun", "hu-HU" }, { "hungarian", "hu-HU" },
+        { "isl", "is-IS" }, { "icelandic", "is-IS" },
+        { "ita", "it-IT" }, { "italian", "it-IT" },
+        { "its", "it-CH" }, { "italian-swiss", "it-CH" },
+        { "jpn", "ja-JP" }, { "japanese", "ja-JP" },
+        { "kor", "ko-KR" }, { "korean", "ko-KR" },
+        { "nor", "nb-NO" }, { "norwegian", "nb-NO" }, { "norwegian-bokmal", "nb-NO" },
+        { "non", "nn-NO" }, { "norwegian-nynorsk", "nn-NO" },
+        { "plk", "pl-PL" }, { "polish", "pl-PL" },
+        { "ptb", "pt-BR" }, { "portuguese", "pt-BR" }, { "portuguese-brazil", "pt-BR" }, { "portuguese-brazilian", "pt-BR" },
+        { "ptg", "pt-PT" },
+        { "rus", "ru-RU" }, { "russian", "ru-RU" },
+        { "sky", "sk-SK" }, { "slovak", "sk-SK" },
+        { "sve", "sv-SE" }, { "swedish", "sv-SE" },
+        { "trk", "tr-TR" }, { "turkish", "tr-TR" },
+        /* Win10/11 canonical names that differ from ICU English names, so setlocale() round-trips */
+        { "chinese (simplified)_china", "zh-CN" }, { "chinese (simplified)_people's republic of china", "zh-CN" },
+        { "chinese (traditional)_taiwan", "zh-TW" },
+        { "korean_korea", "ko-KR" },
+        { "norwegian bokm\xc3\xa5l_norway", "nb-NO" }, { "norwegian bokm\xe5l_norway", "nb-NO" },
+        { "norwegian (bokm\xc3\xa5l)_norway", "nb-NO" }, { "norwegian (bokm\xe5l)_norway", "nb-NO" },
+        { "norwegian (bokmal)_norway", "nb-NO" },
+        { "norwegian-nynorsk_norway", "nn-NO" }, { "norwegian (nynorsk)_norway", "nn-NO" },
+        { "turkish_t\xc3\xbcrkiye", "tr-TR" }, { "turkish_t\xfcrkiye", "tr-TR" }, { "turkish_turkey", "tr-TR" },
+    };
+    for (const auto &e : tbl) if (!strcasecmp(base.c_str(), e.alias)) return e.bcp;
+    return nullptr;
+}
+/* Win10/11 CRT canonical "Language_Country" (UTF-8; narrowed to category CP in intern()) */
+std::string crt_canonical_name(const tt_nls_locale *l)
+{
+    std::string tag = u8(tt_nls_name(l));
+    if (tag == "zh-CN") return "Chinese (Simplified)_China";
+    if (tag == "zh-TW") return "Chinese (Traditional)_Taiwan";
+    if (tag == "ko-KR") return "Korean_Korea";
+    if (tag == "nb-NO") return "Norwegian Bokm\xc3\xa5l_Norway";
+    if (tag == "nn-NO") return "Norwegian-Nynorsk_Norway";
+    char n[300]; tt_nls_crt_name(l, n, sizeof n);
+    return n;
+}
+bool is_bcp47_like(const std::string &base)
+{
+    size_t dash = base.find('-');
+    if (dash != 2 && dash != 3) return false;
+    for (size_t i = 0; i < dash; i++) if (!isalpha((unsigned char)base[i])) return false;
+    size_t rest = base.size() - dash - 1;
+    if (rest < 2) return false;
+    for (size_t i = dash + 1; i < base.size(); i++) {
+        unsigned char c = (unsigned char)base[i];
+        if (!isalnum(c) && c != '-') return false;
+    }
+    return true;
+}
+bool valid_codepage(UINT cp)
+{
+    static void *slot;
+    using fn_t = BOOL (WINAPI *)(UINT);
+    auto fn = (fn_t)tt_cached_builtin(&slot, "kernel32", "IsValidCodePage");
+    return fn ? fn(cp) != 0 : true;
+}
+/* the setlocale name of one category */
+bool resolve(const char *s, cat_spec *out, bool ucrt)
+{
+    std::string orig = s, base = s, suffix;
     size_t dot = base.rfind('.');
     bool cp_given = dot != std::string::npos;
-    if (cp_given) base.resize(dot);
+    if (cp_given) { suffix = base.substr(dot); base.resize(dot); }
+    /* msvcrt.dll rejects UTF-8 codepage and BCP-47 tags; UCRT accepts both */
+    const char *alias = crt_alias_bcp47(base);
+    bool bcp = !alias && is_bcp47_like(base);
+    if (!ucrt && bcp) return false;
+    std::string query = alias ? (std::string(alias) + suffix) : orig;
+    UINT cp; bool ok;
+    const tt_nls_locale *l = tt_nls_from_crt(query.c_str(), &cp, &ok);
+    if (!ok) return false;
+    if (!l) { *out = cat_spec(); return true; }
+    if (!ucrt && cp == 65001) return false;
+    if (cp_given && cp != 65001 && !valid_codepage(cp)) return false;
+    out->loc = l; out->cp = cp;
+    std::string cps = cp == 65001 ? "utf8" : std::to_string(cp);
     size_t us = base.find('_');
     if ((us == 2 || us == 3) && base[0] >= 'a' && base[0] <= 'z' && base.size() == us + 3 && base[us + 1] >= 'A' && base[us + 1] <= 'Z' &&
         base[us + 2] >= 'A' && base[us + 2] <= 'Z')
         out->name = s;   /* "en_US.UTF-8": the name as given (not the legacy "deu_deu") */
-    else if (base.find('-') != std::string::npos) out->name = u8(tt_nls_name(l)) + (cp_given ? "." + cps : "");
-    else { char n[300]; tt_nls_crt_name(l, n, sizeof n); out->name = std::string(n) + "." + cps; }
+    else if (bcp) out->name = u8(tt_nls_name(l)) + (cp_given ? "." + cps : "");
+    else out->name = crt_canonical_name(l) + "." + cps;
     return true;
 }
 /* LC_ALL with "LC_COLLATE=...;LC_CTYPE=...", or one name for every category */
-bool apply(int cat, const char *s, cat_spec *spec)
+bool apply(int cat, const char *s, cat_spec *spec, bool ucrt)
 {
     if (cat == CRT_LC_ALL && !strncmp(s, "LC_", 3)) {
         static const char *const names[6] = { "", "LC_COLLATE=", "LC_CTYPE=", "LC_MONETARY=", "LC_NUMERIC=", "LC_TIME=" };
@@ -406,21 +506,21 @@ bool apply(int cat, const char *s, cat_spec *spec)
             std::string part = str.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
             int c = 0;
             for (int i = 1; i < 6; i++) if (!part.compare(0, strlen(names[i]), names[i])) c = i;
-            if (!c || !resolve(part.c_str() + strlen(names[c]), &spec[c])) return false;
+            if (!c || !resolve(part.c_str() + strlen(names[c]), &spec[c], ucrt)) return false;
             if (end == std::string::npos) break;
             pos = end + 1;
         }
         return true;
     }
     cat_spec one;
-    if (!resolve(s, &one)) return false;
+    if (!resolve(s, &one, ucrt)) return false;
     if (cat == CRT_LC_ALL) for (int i = 1; i < 6; i++) spec[i] = one;
     else spec[cat] = one;
     return true;
 }
 void spec_from(const crt_locinfo *li, cat_spec *spec)
 {
-    for (int i = 1; i < 6; i++) { spec[i].loc = li->cat[i]; spec[i].cp = li->cp[i]; spec[i].name = li->lc_category[i].locale; }
+    for (int i = 1; i < 6; i++) { spec[i].loc = li->cat[i]; spec[i].cp = li->cp[i]; spec[i].name = u8(li->lc_category[i].wlocale); }
 }
 } // namespace
 
@@ -437,7 +537,10 @@ const crt_lc_time_data *crt_time_data(void *locale) { return crt_locinfo_of(loca
 
 /* ================================================================== setlocale and friends */
 
-static CDECL char *tt_setlocale(int cat, const char *s)
+static std::atomic<bool> locale_ever_changed;
+namespace tt_crt { bool crt_locale_was_changed(void) { return locale_ever_changed.load(std::memory_order_acquire); } }
+
+static char *setlocale_(int cat, const char *s, bool ucrt)
 {
     if (cat < 0 || cat > 5) { crt_einval(); return nullptr; }
     crt_locinfo *cur = current();
@@ -445,15 +548,18 @@ static CDECL char *tt_setlocale(int cat, const char *s)
     __atomic_add_fetch(&crt_setlc_active, 1, __ATOMIC_ACQ_REL);
     cat_spec spec[6];
     spec_from(cur, spec);
-    if (!apply(cat, s, spec)) {
+    if (!apply(cat, s, spec, ucrt)) {
         __atomic_sub_fetch(&crt_setlc_active, 1, __ATOMIC_ACQ_REL);
         return nullptr;
     }
     crt_locinfo *li = intern(spec);
+    if (li != c_locale()) locale_ever_changed.store(true, std::memory_order_release);
     set_current(li);
     __atomic_sub_fetch(&crt_setlc_active, 1, __ATOMIC_ACQ_REL);
     return li->lc_category[cat].locale;
 }
+static CDECL char *tt_setlocale(int cat, const char *s) { return setlocale_(cat, s, false); }
+static CDECL char *ucrt_setlocale(int cat, const char *s) { return setlocale_(cat, s, true); }
 void crt_lconv_init_unsigned(void)
 {
     c_locale();
@@ -483,17 +589,19 @@ void tt_crt_locale_startup(void)
 __attribute__((constructor)) static void crt_locale_init_globals(void) { tt_crt_locale_startup(); }
 static CDECL unsigned int tt____setlc_active_func(void) { return __atomic_load_n(&crt_setlc_active, __ATOMIC_ACQUIRE); }
 static CDECL unsigned int *tt____unguarded_readlc_active_add_func(void) { return &crt_unguarded_readlc_active; }
-static CDECL WCHAR *tt__wsetlocale(int cat, const WCHAR *s)
+static WCHAR *wsetlocale_(int cat, const WCHAR *s, bool ucrt)
 {
     if (cat < 0 || cat > 5) { crt_einval(); return nullptr; }
-    if (s) { std::string a = u8(s); if (!tt_setlocale(cat, a.c_str())) return nullptr; }
+    if (s) { std::string a = u8(s); if (!setlocale_(cat, a.c_str(), ucrt)) return nullptr; }
     return current()->lc_category[cat].wlocale;
 }
-static crt_locale_struct *make_locale(int cat, const char *s)
+static CDECL WCHAR *tt__wsetlocale(int cat, const WCHAR *s) { return wsetlocale_(cat, s, false); }
+static CDECL WCHAR *ucrt__wsetlocale(int cat, const WCHAR *s) { return wsetlocale_(cat, s, true); }
+static crt_locale_struct *make_locale(int cat, const char *s, bool ucrt)
 {
     if (cat < 0 || cat > 5 || !s) { errno = EINVAL; return nullptr; }
     cat_spec spec[6];
-    if (!apply(cat, s, spec)) return nullptr;
+    if (!apply(cat, s, spec, ucrt)) return nullptr;
     crt_locale_struct *l = (crt_locale_struct *)tt_heap_alloc(sizeof *l, false);
     if (!l) return nullptr;
     l->locinfo = intern(spec); l->mbcinfo = &utf8_mbc;
@@ -501,11 +609,11 @@ static crt_locale_struct *make_locale(int cat, const char *s)
 }
 /* msvcrt.dll's: the same object with its own view of the locale data */
 static void *ms_locale(crt_locale_struct *l) { if (l) l->locinfo = (crt_locinfo *)&l->locinfo->ms.v; return l; }
-static CDECL void *ucrt__create_locale(int cat, const char *s) { return make_locale(cat, s); }
-static CDECL void *tt__create_locale(int cat, const char *s) { return ms_locale(make_locale(cat, s)); }
-static crt_locale_struct *wmake_locale(int cat, const WCHAR *s) { if (!s) { errno = EINVAL; return nullptr; } std::string a = u8(s); return make_locale(cat, a.c_str()); }
-static CDECL void *ucrt__wcreate_locale(int cat, const WCHAR *s) { return wmake_locale(cat, s); }
-static CDECL void *tt__wcreate_locale(int cat, const WCHAR *s) { return ms_locale(wmake_locale(cat, s)); }
+static CDECL void *ucrt__create_locale(int cat, const char *s) { return make_locale(cat, s, true); }
+static CDECL void *tt__create_locale(int cat, const char *s) { return ms_locale(make_locale(cat, s, false)); }
+static crt_locale_struct *wmake_locale(int cat, const WCHAR *s, bool ucrt) { if (!s) { errno = EINVAL; return nullptr; } std::string a = u8(s); return make_locale(cat, a.c_str(), ucrt); }
+static CDECL void *ucrt__wcreate_locale(int cat, const WCHAR *s) { return wmake_locale(cat, s, true); }
+static CDECL void *tt__wcreate_locale(int cat, const WCHAR *s) { return ms_locale(wmake_locale(cat, s, false)); }
 static CDECL void tt__free_locale(void *l) { if (l) tt_heap_free(l); }
 static crt_locale_struct *current_locale(void)
 {
@@ -703,7 +811,10 @@ static size_t xfrm(void *d, size_t n, const WCHAR *w, int wn, const tt_nls_local
     if ((size_t)need <= n && d) {
         if (wide) for (int i = 0; i < need; i++) ((WCHAR *)d)[i] = k[i];
         else memcpy(d, k, (size_t)need);
-    } else if (n) errno = ERANGE;
+    } else if (n) {
+        if (d) { if (wide) ((WCHAR *)d)[0] = 0; else ((char *)d)[0] = 0; }
+        errno = ERANGE;
+    }
     return (size_t)need - 1;
 }
 static CDECL size_t tt__strxfrm_l(char *d, const char *s, size_t n, void *loc)
@@ -712,7 +823,10 @@ static CDECL size_t tt__strxfrm_l(char *d, const char *s, size_t n, void *loc)
     crt_locinfo *li = crt_locinfo_of(loc);
     const tt_nls_locale *l = li->cat[CRT_LC_COLLATE];
     size_t len = strlen(s);
-    if (!l) { if (len < n) memcpy(d, s, len + 1); else if (n) errno = ERANGE; return len; }
+    if (!l) {
+        if (n) memcpy(d, s, len < n ? len + 1 : n);
+        return len;
+    }
     widened w(s, len);
     return xfrm(d, n, w.p, w.n, l, false);
 }
@@ -963,7 +1077,24 @@ static CDECL int tt___STRINGTOLD(void *v, char **endptr, const char *s, int flag
     memcpy(v, &x, 10);
     if (!ep || ep == s) return 4;
     if (__builtin_isinf(x)) return 2;
-    if ((x != 0.0L || err == ERANGE) && x > -3.36210314311209350626e-4932L && x < 3.36210314311209350626e-4932L) return 1;
+    /* Subnormals (x != 0) are not underflow; _LDBL12 has 16 extra mantissa bits (~5 decimal digits) before underflow. */
+    if (x == 0.0L && err == ERANGE) {
+        std::string t;
+        ms_number(s, nullptr, t);
+        size_t epos = t.find('e');
+        if (epos != std::string::npos) {
+            long long ev = strtoll(t.c_str() + epos + 1, nullptr, 10);
+            if (ev >= -4955 && ev <= 4955) {
+                t.resize(epos + 1);
+                t += std::to_string(ev + 5);
+                long double scaled = strtold(t.c_str(), nullptr);
+                errno = saved;
+                if (scaled != 0.0L) return 0;
+            }
+        }
+        errno = saved;
+        return 1;
+    }
     return 0;
 }
 
@@ -980,7 +1111,9 @@ static CDECL float ucrt_wcstof(const WCHAR *s, WCHAR **e) { return c99_wcsto<flo
 static CDECL float ucrt__wcstof_l(const WCHAR *s, WCHAR **e, void *l) { return c99_wcsto<float>(s, e, l); }
 static CDECL double ucrt__wtof(const WCHAR *s) { return c99_wcsto<double>(s, nullptr, nullptr); }
 static CDECL double ucrt__wtof_l(const WCHAR *s, void *l) { return c99_wcsto<double>(s, nullptr, l); }
-TT_EXPORTS("ucrtbase", ucrt_locale, { "_create_locale", (void *)ucrt__create_locale }, { "_wcreate_locale", (void *)ucrt__wcreate_locale }, { "_get_current_locale", (void *)ucrt__get_current_locale })
+TT_EXPORTS("ucrtbase", ucrt_locale,
+    { "setlocale", (void *)ucrt_setlocale }, { "_wsetlocale", (void *)ucrt__wsetlocale },
+    { "_create_locale", (void *)ucrt__create_locale }, { "_wcreate_locale", (void *)ucrt__wcreate_locale }, { "_get_current_locale", (void *)ucrt__get_current_locale })
 TT_EXPORTS("ucrtbase", ucrt_strtod,
     { "strtod", (void *)ucrt_strtod }, { "_strtod_l", (void *)ucrt__strtod_l }, { "strtof", (void *)ucrt_strtof }, { "_strtof_l", (void *)ucrt__strtof_l },
     { "strtold", (void *)ucrt_strtod }, { "_strtold_l", (void *)ucrt__strtod_l }, { "atof", (void *)ucrt_atof }, { "_atof_l", (void *)ucrt__atof_l },

@@ -9,6 +9,7 @@
  */
 #include "titania.h"
 #include "crt_locale.h"
+#include "nls.h"
 #include <errno.h>
 #include <string.h>
 #include <stdlib.h>
@@ -187,26 +188,32 @@ unsigned next(const unsigned char *s, size_t *len)
     return s[0];
 }
 /* the 932 conversions between full-width and ASCII, hiragana and katakana, upper and lower case */
-unsigned jis_lower(unsigned c)
+unsigned dbcs_case(unsigned c, bool upper)
 {
+    if (!mb_dbcs || c <= 0xff || c > 0xffff) return c;
     if (mb_cp == 932) {
-        if (c >= 0x8260 && c <= 0x8279) return c + 0x21;   /* Ａ..Ｚ -> ａ..ｚ */
-        if (c >= 0x839F && c <= 0x83B6) return c + 0x20;   /* Greek */
-        if (c >= 0x8440 && c <= 0x8460) return c + (c >= 0x844F ? 0x31 : 0x30);   /* Cyrillic */
+        if (!upper) {
+            if (c >= 0x8260 && c <= 0x8279) return c + 0x21;   /* Ａ..Ｚ -> ａ..ｚ */
+            if (c >= 0x839F && c <= 0x83B6) return c + 0x20;   /* Greek */
+            if (c >= 0x8440 && c <= 0x8460) return c + (c >= 0x844F ? 0x31 : 0x30);   /* Cyrillic */
+        } else {
+            if (c >= 0x8281 && c <= 0x829A) return c - 0x21;
+            if (c >= 0x83BF && c <= 0x83D6) return c - 0x20;
+            if (c >= 0x8470 && c <= 0x8491 && c != 0x847F) return c - (c >= 0x8480 ? 0x31 : 0x30);
+        }
+        return c;
     }
+    char in[2] = { (char)(c >> 8), (char)c }, out[4];
+    WCHAR w = 0, w2 = 0;
+    if (tt_mb_to_utf16((UINT)mb_cp, in, 2, &w, 1) != 1) return c;
+    tt_nls_case(nullptr, upper, &w, 1, &w2, 1);
+    if (w2 == w) return c;
+    if (tt_utf16_to_mb((UINT)mb_cp, &w2, 1, out, sizeof out) == 2)
+        return ((unsigned)(unsigned char)out[0] << 8) | (unsigned char)out[1];
     return c;
 }
-unsigned jis_upper(unsigned c)
-{
-    if (mb_cp == 932) {
-        if (c >= 0x8281 && c <= 0x829A) return c - 0x21;
-        if (c >= 0x83BF && c <= 0x83D6) return c - 0x20;
-        if (c >= 0x8470 && c <= 0x8491 && c != 0x847F) return c - (c >= 0x8480 ? 0x31 : 0x30);
-    }
-    return c;
-}
-unsigned to_lower(unsigned c) { if (c < 0x100) return (ctype(c) & M_SBUP) ? tt_crt_mbcasemap[c] : c; return jis_lower(c); }
-unsigned to_upper(unsigned c) { if (c < 0x100) return (ctype(c) & M_SBLOW) ? tt_crt_mbcasemap[c] : c; return jis_upper(c); }
+unsigned to_lower(unsigned c) { if (c < 0x100) return (ctype(c) & M_SBUP) ? tt_crt_mbcasemap[c] : c; return dbcs_case(c, false); }
+unsigned to_upper(unsigned c) { if (c < 0x100) return (ctype(c) & M_SBLOW) ? tt_crt_mbcasemap[c] : c; return dbcs_case(c, true); }
 size_t put_char(unsigned char *d, unsigned c) { if (c > 0xff) { d[0] = (unsigned char)(c >> 8); d[1] = (unsigned char)c; return 2; } d[0] = (unsigned char)c; return 1; }
 }
 static CDECL unsigned tt__mbctolower(unsigned c) { return to_lower(c); }
@@ -650,12 +657,19 @@ static CDECL unsigned char *tt__mbsncat_l(unsigned char *d, const unsigned char 
 static CDECL unsigned char *tt__mbsnbcat_l(unsigned char *d, const unsigned char *s, size_t n, void *) { return tt__mbsnbcat(d, s, n); }
 static CDECL int tt__mbsnbcat_s(unsigned char *d, size_t size, const unsigned char *s, size_t n)
 {
+    if (!d && !size && !s && !n) return 0;
     if (!d || !size) { fail_null(EINVAL_); return EINVAL_; }
     if (!s) { *d = 0; fail_null(EINVAL_); return EINVAL_; }
     size_t a = strnlen((const char *)d, size);
     if (a == size) { *d = 0; fail_null(EINVAL_); return EINVAL_; }
     size_t l = strnlen((const char *)s, n);
-    if (a + l >= size) { *d = 0; fail_null(ERANGE_); return ERANGE_; }
+    if (l >= size - a) {
+        /* MSVC copies bytes up to buffer full before clearing d[0] on ERANGE */
+        memcpy(d + a, s, size - a);
+        *d = 0;
+        fail_null(ERANGE_);
+        return ERANGE_;
+    }
     tt__mbsnbcat(d, s, n);
     return 0;
 }

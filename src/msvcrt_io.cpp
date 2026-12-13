@@ -50,9 +50,11 @@ constexpr int EF_UTF8 = 0x01, EF_UTF16 = 0x02, EF_CRIT_INIT = 0x04, EF_UNK_UNICO
 /* Titania's own: lookahead[0..1] hold a UTF-16 character (which may begin with the '\n' that otherwise
  * means "empty"), or the low surrogate of a character _read returned the first half of */
 constexpr int EF_LA_U16 = 0x10, EF_LOW_SURR = 0x20;
-/* FILE._flag */
+/* FILE._flag (msvcrt.dll vs UCRT __crt_stdio_stream_data) */
 constexpr int IOREAD = 0x1, IOWRT = 0x2, IONBF = 0x4, IOMYBUF = 0x8, IOEOF = 0x10, IOERR = 0x20, IOSTRG = 0x40, IORW = 0x80,
               IOUSERBUF = 0x100, IOCOMMIT = 0x4000;
+constexpr int UIOREAD = 0x1, UIOWRT = 0x2, UIORW = 0x4, UIOEOF = 0x8, UIOERR = 0x10,
+              UIOMYBUF = 0x40, UIOUSERBUF = 0x80, UIONBF = 0x400, UIOALLOC = 0x2000, UIOCOMMIT = 0x4000;
 constexpr int EOF_ = -1;
 constexpr unsigned short WEOF_ = 0xFFFF;
 constexpr int INTERNAL_BUFSIZ = 4096, STD_BUFSIZ = 512;
@@ -70,6 +72,10 @@ struct FILEm { char *_ptr; int _cnt; char *_base; int _flag; int _file; int _cha
 TT_ASSERT64(sizeof(FILEm) == 48, "FILE (x64)");
 static_assert(TT_64 || sizeof(FILEm) == 32, "FILE (x86)");
 struct file_crit { FILEm f; cs_t crit; };   /* msvcrt's _FILEX */
+/* UCRT's __crt_stdio_stream_data: _base precedes _cnt, and every stream has an inline CRITICAL_SECTION */
+struct FILEu { char *_ptr; char *_base; int _cnt; int _flag; int _file; int _charbuf; int _bufsiz; char *_tmpfname; cs_t crit; };
+TT_ASSERT64(offsetof(FILEu, _base) == 8 && offsetof(FILEu, _cnt) == 16 && offsetof(FILEu, _flag) == 20 && offsetof(FILEu, crit) == 48, "UCRT FILE (x64)");
+static_assert(TT_64 || (offsetof(FILEu, _base) == 4 && offsetof(FILEu, _cnt) == 8 && offsetof(FILEu, _flag) == 12 && offsetof(FILEu, crit) == 32), "UCRT FILE (x86)");
 
 /* ------------------------------------------------------------------ kernel32, keeping errno */
 struct SA { DWORD n; void *sd; BOOL inherit; };
@@ -161,7 +167,6 @@ int crt_fmode_ = 0, crt_commode_ = 0, crt_umask_ = 0;
 int max_streams = 512;
 bool io_ready;
 FILEm iob[IOB_ENTRIES];
-bool ucrt_streams;   /* a UCRT module asked for a standard stream: the UCRT's buffering rules */
 }
 extern "C" { ioinfo *tt_crt_pioinfo[MAX_FILES / FD_BLOCK]; }
 namespace {
@@ -1157,6 +1162,9 @@ static CDECL int tt__umask_s(int m, int *old)
 namespace {
 file_crit *fstreams;       /* slots IOB_ENTRIES.. (never freed: a closed FILE stays valid memory, as on Windows) */
 int stream_idx = 3;        /* slots below this have their critical section */
+FILEu *ufstreams;          /* UCRT streams 0..MAX_STREAMS-1 (0..2 = stdin/stdout/stderr) */
+int ustream_idx = 0;       /* slots below this have their critical section */
+int ufstreams_ready = 0;
 
 FILEm *get_file(int i)
 {
@@ -1179,18 +1187,60 @@ file_crit *ext_of(const void *f)
     if (a < b || a >= b + (MAX_STREAMS - IOB_ENTRIES) * sizeof(file_crit) || (a - b) % sizeof(file_crit)) return nullptr;
     return (file_crit *)f;
 }
+FILEu *ucrt_of(const void *f)
+{
+    FILEu *us = __atomic_load_n(&ufstreams, __ATOMIC_ACQUIRE);
+    if (!us) return nullptr;
+    uintptr_t a = (uintptr_t)f, b = (uintptr_t)us;
+    if (a < b || a >= b + (size_t)MAX_STREAMS * sizeof(FILEu) || (a - b) % sizeof(FILEu)) return nullptr;
+    return (FILEu *)f;
+}
+struct FView {
+    void *raw;
+    bool u;
+    explicit FView(void *p) : raw(p), u(ucrt_of(p) != nullptr) {}
+    char *&ptr() const { return u ? ((FILEu *)raw)->_ptr : ((FILEm *)raw)->_ptr; }
+    char *&base() const { return u ? ((FILEu *)raw)->_base : ((FILEm *)raw)->_base; }
+    int &cnt() const { return u ? ((FILEu *)raw)->_cnt : ((FILEm *)raw)->_cnt; }
+    int &flag() const { return u ? ((FILEu *)raw)->_flag : ((FILEm *)raw)->_flag; }
+    int &file() const { return u ? ((FILEu *)raw)->_file : ((FILEm *)raw)->_file; }
+    int &charbuf() const { return u ? ((FILEu *)raw)->_charbuf : ((FILEm *)raw)->_charbuf; }
+    int &bufsiz() const { return u ? ((FILEu *)raw)->_bufsiz : ((FILEm *)raw)->_bufsiz; }
+    char *&tmpfname() const { return u ? ((FILEu *)raw)->_tmpfname : ((FILEm *)raw)->_tmpfname; }
+    int fl_read() const { return u ? UIOREAD : IOREAD; }
+    int fl_wrt() const { return u ? UIOWRT : IOWRT; }
+    int fl_rw() const { return u ? UIORW : IORW; }
+    int fl_nbf() const { return u ? UIONBF : IONBF; }
+    int fl_mybuf() const { return u ? UIOMYBUF : IOMYBUF; }
+    int fl_userbuf() const { return u ? UIOUSERBUF : IOUSERBUF; }
+    int fl_eof() const { return u ? UIOEOF : IOEOF; }
+    int fl_err() const { return u ? UIOERR : IOERR; }
+    int fl_strg() const { return u ? 0 : IOSTRG; }
+    int fl_commit() const { return u ? UIOCOMMIT : IOCOMMIT; }
+    int mflags_to_native(int mf) const {
+        if (!u) return mf;
+        int uf = UIOALLOC;
+        if (mf & IOREAD) uf |= UIOREAD;
+        if (mf & IOWRT) uf |= UIOWRT;
+        if (mf & IORW) uf |= UIORW;
+        if (mf & IOCOMMIT) uf |= UIOCOMMIT;
+        return uf;
+    }
+};
 }
 
 static CDECL void tt__lock_file(void *f)
 {
     int k = iob_index(f);
     if (k >= 0) { crt_lock_n(STREAM_LOCKS + k); return; }
+    if (FILEu *u = ucrt_of(f)) { EnterCriticalSection_p()(&u->crit); return; }
     if (file_crit *e = ext_of(f)) EnterCriticalSection_p()(&e->crit);
 }
 static CDECL void tt__unlock_file(void *f)
 {
     int k = iob_index(f);
     if (k >= 0) { crt_unlock_n(STREAM_LOCKS + k); return; }
+    if (FILEu *u = ucrt_of(f)) { LeaveCriticalSection_p()(&u->crit); return; }
     if (file_crit *e = ext_of(f)) LeaveCriticalSection_p()(&e->crit);
 }
 namespace {
@@ -1223,11 +1273,61 @@ bool try_crit(cs_t *c)
     LeaveCriticalSection_p()(c);
     return true;
 }
-/* a free stream; the files lock is held */
-FILEm *alloc_fp(void)
+/* ensure UCRT stream array & std streams 0..2 are initialized; files_mutex held by caller or fast-path */
+void ensure_ucrt_iob_locked(void)
+{
+    if (__atomic_load_n(&ufstreams_ready, __ATOMIC_ACQUIRE)) return;
+    ensure_init();
+    FILEu *us = __atomic_load_n(&ufstreams, __ATOMIC_ACQUIRE);
+    if (!us) {
+        us = (FILEu *)calloc(MAX_STREAMS, sizeof(FILEu));
+        if (!us) return;
+        __atomic_store_n(&ufstreams, us, __ATOMIC_RELEASE);
+    }
+    for (int k = 0; k < 3; k++) {
+        us[k]._file = block0[k].handle == NO_CONSOLE_H ? NO_CONSOLE_FD : k;
+        us[k]._flag = (k == 0 ? UIOREAD : UIOWRT) | UIOALLOC;
+        us[k]._ptr = us[k]._base = nullptr;
+        us[k]._cnt = us[k]._bufsiz = 0;
+        us[k]._tmpfname = nullptr;
+        InitializeCriticalSection_p()(&us[k].crit);
+    }
+    ustream_idx = 3;
+    __atomic_store_n(&ufstreams_ready, 1, __ATOMIC_RELEASE);
+}
+void ensure_ucrt_iob(void)
+{
+    if (__atomic_load_n(&ufstreams_ready, __ATOMIC_ACQUIRE)) return;
+    FilesLock fl;
+    ensure_ucrt_iob_locked();
+}
+void *std_fp(int idx)
 {
     ensure_init();
-    for (int k = ucrt_streams ? 3 : 0; k < max_streams; k++) {
+    if (__atomic_load_n(&ufstreams_ready, __ATOMIC_ACQUIRE)) return &ufstreams[idx];
+    return &iob[idx];
+}
+/* a free stream; the files lock is held */
+void *alloc_fp(bool ucrt = false)
+{
+    ensure_init();
+    if (ucrt) {
+        ensure_ucrt_iob_locked();
+        FILEu *us = __atomic_load_n(&ufstreams, __ATOMIC_ACQUIRE);
+        if (!us) return nullptr;
+        for (int k = 3; k < max_streams; k++) {
+            if (!us[k]._flag) {
+                if (k < ustream_idx && !try_crit(&us[k].crit)) continue;
+                if (k >= ustream_idx) {
+                    for (int t = ustream_idx; t <= k; t++) InitializeCriticalSection_p()(&us[t].crit);
+                    ustream_idx = k + 1;
+                }
+                return &us[k];
+            }
+        }
+        return nullptr;
+    }
+    for (int k = __atomic_load_n(&ufstreams_ready, __ATOMIC_ACQUIRE) ? 3 : 0; k < max_streams; k++) {
         FILEm *f = get_file(k);
         if (!f) return nullptr;
         if (!f->_flag) {
@@ -1247,161 +1347,162 @@ FILEm *alloc_fp(void)
     }
     return nullptr;
 }
-int init_fp(FILEm *f, int fd, int flags)
+int init_fp(void *fp, int fd, int flags)
 {
     if (!(get_ioinfo_nolock(fd)->wxflag & WX_OPEN)) { *tt_crt_doserrno() = 0; return fail(EBADF_); }
-    f->_ptr = f->_base = nullptr;
-    f->_cnt = 0;
-    f->_file = fd;
-    f->_flag = flags;
-    f->_tmpfname = nullptr;
+    FView f(fp);
+    f.ptr() = f.base() = nullptr;
+    f.cnt() = 0;
+    f.file() = fd;
+    f.flag() = f.mflags_to_native(flags);
+    f.tmpfname() = nullptr;
     return 0;
 }
-ioinfo *fdinfo(const FILEm *f) { return get_ioinfo_nolock(f->_file); }
-bool is_text(const FILEm *f) { return fdinfo(f)->wxflag & WX_TEXT; }
+ioinfo *fdinfo(const FView &f) { return get_ioinfo_nolock(f.file()); }
+bool is_text(const FView &f) { return fdinfo(f)->wxflag & WX_TEXT; }
 
-int flush_buffer(FILEm *f)
+int flush_buffer(const FView &f)
 {
     int ret = 0;
-    if ((f->_flag & (IOREAD | IOWRT)) == IOWRT && (f->_flag & (IOMYBUF | IOUSERBUF))) {
-        int n = (int)(f->_ptr - f->_base);
-        const char *p = f->_base;
+    if ((f.flag() & (f.fl_read() | f.fl_wrt())) == f.fl_wrt() && (f.flag() & (f.fl_mybuf() | f.fl_userbuf()))) {
+        int n = (int)(f.ptr() - f.base());
+        const char *p = f.base();
         while (n > 0) {
-            int w = tt__write(f->_file, p, (unsigned)n);
-            if (w <= 0) { f->_flag |= IOERR; ret = EOF_; break; }
+            int w = tt__write(f.file(), p, (unsigned)n);
+            if (w <= 0) { f.flag() |= f.fl_err(); ret = EOF_; break; }
             p += w; n -= w;
         }
-        if (!ret && (f->_flag & IORW)) f->_flag &= ~IOWRT;
+        if (!ret && (f.flag() & f.fl_rw())) f.flag() &= ~f.fl_wrt();
     }
-    f->_ptr = f->_base;
-    f->_cnt = 0;
+    f.ptr() = f.base();
+    f.cnt() = 0;
     return ret;
 }
 /* a buffer for the stream; stdout on a terminal stays unbuffered, as stderr does on a terminal
  * (msvcrt.dll) or always (the UCRT) */
-bool alloc_buffer(FILEm *f)
+bool alloc_buffer(const FView &f)
 {
-    if ((f->_file == 1 || f->_file == 2) && tt__isatty(f->_file)) return false;
-    if (f->_file == 2 && ucrt_streams) return false;
-    f->_base = (char *)calloc(1, INTERNAL_BUFSIZ);
-    if (f->_base) { f->_bufsiz = INTERNAL_BUFSIZ; f->_flag |= IOMYBUF; }
-    else { f->_base = (char *)&f->_charbuf; f->_bufsiz = 2; f->_flag |= IONBF; }
-    f->_ptr = f->_base;
-    f->_cnt = 0;
+    if ((f.file() == 1 || f.file() == 2) && tt__isatty(f.file())) return false;
+    if (f.file() == 2 && (f.u || __atomic_load_n(&ufstreams_ready, __ATOMIC_ACQUIRE))) return false;
+    f.base() = (char *)calloc(1, INTERNAL_BUFSIZ);
+    if (f.base()) { f.bufsiz() = INTERNAL_BUFSIZ; f.flag() |= f.fl_mybuf(); }
+    else { f.base() = (char *)&f.charbuf(); f.bufsiz() = 2; f.flag() |= f.fl_nbf(); }
+    f.ptr() = f.base();
+    f.cnt() = 0;
     return true;
 }
 /* printf and friends on an unbuffered terminal stdout/stderr write once, through a temporary buffer */
 char std_buffers[2][STD_BUFSIZ];
-bool add_std_buffer(FILEm *f)
+bool add_std_buffer(const FView &f)
 {
-    if ((f->_file != 1 && f->_file != 2) || (f->_flag & (IONBF | IOMYBUF | IOUSERBUF)) || !tt__isatty(f->_file)) return false;
-    f->_ptr = f->_base = std_buffers[f->_file - 1];
-    f->_bufsiz = f->_cnt = STD_BUFSIZ;
-    f->_flag |= IOUSERBUF;
+    if ((f.file() != 1 && f.file() != 2) || (f.flag() & (f.fl_nbf() | f.fl_mybuf() | f.fl_userbuf())) || !tt__isatty(f.file())) return false;
+    f.ptr() = f.base() = std_buffers[f.file() - 1];
+    f.bufsiz() = f.cnt() = STD_BUFSIZ;
+    f.flag() |= f.fl_userbuf();
     return true;
 }
-void remove_std_buffer(FILEm *f)
+void remove_std_buffer(const FView &f)
 {
     flush_buffer(f);
-    f->_ptr = f->_base = nullptr;
-    f->_bufsiz = f->_cnt = 0;
-    f->_flag &= ~IOUSERBUF;
+    f.ptr() = f.base() = nullptr;
+    f.bufsiz() = f.cnt() = 0;
+    f.flag() &= ~f.fl_userbuf();
 }
-bool buffered(const FILEm *f) { return f->_flag & (IONBF | IOMYBUF | IOUSERBUF); }
+bool buffered(const FView &f) { return f.flag() & (f.fl_nbf() | f.fl_mybuf() | f.fl_userbuf()); }
 }
 
 static CDECL int tt__flsbuf(int c, void *fp);
 static CDECL int tt__filbuf(void *fp)
 {
-    FILEm *f = (FILEm *)fp;
-    if (!f) return fail_pmt(EINVAL_);
+    if (!fp) return fail_pmt(EINVAL_);
     ensure_init();
-    if (f->_flag & IOSTRG) return EOF_;
+    FView f(fp);
+    if (f.flag() & f.fl_strg()) return EOF_;
     if (!buffered(f)) alloc_buffer(f);
-    if (!(f->_flag & IOREAD)) {
-        if (f->_flag & IORW) f->_flag |= IOREAD;
+    if (!(f.flag() & f.fl_read())) {
+        if (f.flag() & f.fl_rw()) f.flag() |= f.fl_read();
         else return EOF_;
     }
     if (!buffered(f)) {
         unsigned char c;
-        int r = tt__read(f->_file, &c, 1);
-        if (r != 1) { f->_flag |= r == 0 ? IOEOF : IOERR; return EOF_; }
+        int r = tt__read(f.file(), &c, 1);
+        if (r != 1) { f.flag() |= r == 0 ? f.fl_eof() : f.fl_err(); return EOF_; }
         return c;
     }
-    f->_cnt = tt__read(f->_file, f->_base, (unsigned)f->_bufsiz);
-    if (f->_cnt <= 0) { f->_flag |= f->_cnt == 0 ? IOEOF : IOERR; f->_cnt = 0; return EOF_; }
-    f->_cnt--;
-    f->_ptr = f->_base + 1;
-    return *(unsigned char *)f->_base;
+    f.cnt() = tt__read(f.file(), f.base(), (unsigned)f.bufsiz());
+    if (f.cnt() <= 0) { f.flag() |= f.cnt() == 0 ? f.fl_eof() : f.fl_err(); f.cnt() = 0; return EOF_; }
+    f.cnt()--;
+    f.ptr() = f.base() + 1;
+    return *(unsigned char *)f.base();
 }
 static CDECL int tt__flsbuf(int c, void *fp)
 {
-    FILEm *f = (FILEm *)fp;
-    if (!f) return fail_pmt(EINVAL_);
+    if (!fp) return fail_pmt(EINVAL_);
     ensure_init();
+    FView f(fp);
     if (!buffered(f)) alloc_buffer(f);
-    if (!(f->_flag & IOWRT)) {
-        if (!(f->_flag & IORW)) { f->_flag |= IOERR; return fail(EBADF_); }
-        f->_flag |= IOWRT;
+    if (!(f.flag() & f.fl_wrt())) {
+        if (!(f.flag() & f.fl_rw())) { f.flag() |= f.fl_err(); return fail(EBADF_); }
+        f.flag() |= f.fl_wrt();
     }
-    if (f->_flag & IOREAD) {
-        if (!(f->_flag & IOEOF)) { f->_flag |= IOERR; return EOF_; }
-        f->_cnt = 0;
-        f->_ptr = f->_base;
-        f->_flag &= ~(IOREAD | IOEOF);
+    if (f.flag() & f.fl_read()) {
+        if (!(f.flag() & f.fl_eof())) { f.flag() |= f.fl_err(); return EOF_; }
+        f.cnt() = 0;
+        f.ptr() = f.base();
+        f.flag() &= ~(f.fl_read() | f.fl_eof());
     }
-    if (f->_flag & (IOMYBUF | IOUSERBUF)) {
-        if (f->_cnt <= 0) {
+    if (f.flag() & (f.fl_mybuf() | f.fl_userbuf())) {
+        if (f.cnt() <= 0) {
             /* append: _write seeks to the end before writing a full buffer; an empty one needs the seek
              * here, so that ftell counts from the end */
-            if (!f->_cnt && f->_ptr == f->_base && (fdinfo(f)->wxflag & WX_APPEND)) tt__lseeki64(f->_file, 0, 2);
+            if (!f.cnt() && f.ptr() == f.base() && (fdinfo(f)->wxflag & WX_APPEND)) tt__lseeki64(f.file(), 0, 2);
             int r = flush_buffer(f);
             if (r) return r;
-            f->_flag |= IOWRT;
-            f->_cnt = f->_bufsiz;
+            f.flag() |= f.fl_wrt();
+            f.cnt() = f.bufsiz();
         }
-        *f->_ptr++ = (char)c;
-        f->_cnt--;
+        *f.ptr()++ = (char)c;
+        f.cnt()--;
         return c & 0xff;
     }
     unsigned char cc = (unsigned char)c;
-    f->_cnt = 0;
-    if (tt__write(f->_file, &cc, 1) == 1) return c & 0xff;
-    f->_flag |= IOERR;
+    f.cnt() = 0;
+    if (tt__write(f.file(), &cc, 1) == 1) return c & 0xff;
+    f.flag() |= f.fl_err();
     return EOF_;
 }
 
 /* ---- character and block I/O (the _nolock forms do the work) */
 static CDECL int tt__fgetc_nolock(void *fp)
 {
-    FILEm *f = (FILEm *)fp;
-    if (!f) return fail_pmt(EINVAL_);
-    if (f->_cnt > 0) { f->_cnt--; return *(unsigned char *)f->_ptr++; }
-    return tt__filbuf(f);
+    if (!fp) return fail_pmt(EINVAL_);
+    FView f(fp);
+    if (f.cnt() > 0) { f.cnt()--; return *(unsigned char *)f.ptr()++; }
+    return tt__filbuf(fp);
 }
 static CDECL int tt__fputc_nolock(int c, void *fp)
 {
-    FILEm *f = (FILEm *)fp;
-    if (!f) return fail_pmt(EINVAL_);
-    if (f->_cnt > 0) { *f->_ptr++ = (char)c; f->_cnt--; return c & 0xff; }
-    return tt__flsbuf(c, f);
+    if (!fp) return fail_pmt(EINVAL_);
+    FView f(fp);
+    if (f.cnt() > 0) { *f.ptr()++ = (char)c; f.cnt()--; return c & 0xff; }
+    return tt__flsbuf(c, fp);
 }
 static CDECL size_t tt__fwrite_nolock(const void *p, size_t size, size_t n, void *fp)
 {
-    FILEm *f = (FILEm *)fp;
     if (!size || !n) return 0;
-    if (!f || !p) { fail_pmt(EINVAL_); return 0; }
+    if (!fp || !p) { fail_pmt(EINVAL_); return 0; }
     if (n > SIZE_MAX / size) { fail_pmt(EINVAL_); return 0; }
+    FView f(fp);
     size_t left = size * n, done = 0;
     int bufsize = 1;
-    if (buffered(f) || alloc_buffer(f)) bufsize = f->_bufsiz;
+    if (buffered(f) || alloc_buffer(f)) bufsize = f.bufsiz();
     const char *s = (const char *)p;
     while (left) {
-        if (f->_cnt < 0) { f->_flag |= IOERR; break; }
-        if (f->_cnt) {
-            size_t k = (size_t)f->_cnt > left ? left : (size_t)f->_cnt;
-            memcpy(f->_ptr, s, k);
-            f->_cnt -= (int)k; f->_ptr += k;
+        if (f.cnt() < 0) { f.flag() |= f.fl_err(); break; }
+        if (f.cnt()) {
+            size_t k = (size_t)f.cnt() > left ? left : (size_t)f.cnt();
+            memcpy(f.ptr(), s, k);
+            f.cnt() -= (int)k; f.ptr() += k;
             done += k; left -= k; s += k;
         } else if (left >= (size_t)bufsize) {
             size_t k = left / (size_t)bufsize * (size_t)bufsize;
@@ -1409,12 +1510,12 @@ static CDECL size_t tt__fwrite_nolock(const void *p, size_t size, size_t n, void
             if (flush_buffer(f) == EOF_) break;
             size_t want = k;
             while (want) {
-                int w = tt__write(f->_file, s, (unsigned)want);
-                if (w <= 0) { f->_flag |= IOERR; return done / size; }
+                int w = tt__write(f.file(), s, (unsigned)want);
+                if (w <= 0) { f.flag() |= f.fl_err(); return done / size; }
                 done += (size_t)w; left -= (size_t)w; s += w; want -= (size_t)w;
             }
         } else {
-            if (tt__flsbuf((unsigned char)*s, f) == EOF_) break;
+            if (tt__flsbuf((unsigned char)*s, fp) == EOF_) break;
             done++; left--; s++;
         }
     }
@@ -1422,38 +1523,38 @@ static CDECL size_t tt__fwrite_nolock(const void *p, size_t size, size_t n, void
 }
 static CDECL size_t tt__fread_nolock(void *p, size_t size, size_t n, void *fp)
 {
-    FILEm *f = (FILEm *)fp;
     if (!size || !n) return 0;
-    if (!f || !p) { fail_pmt(EINVAL_); return 0; }
+    if (!fp || !p) { fail_pmt(EINVAL_); return 0; }
     if (n > SIZE_MAX / size) { fail_pmt(EINVAL_); return 0; }
+    FView f(fp);
     size_t left = size * n, got = 0, pread = 0;
     char *d = (char *)p;
-    if (f->_cnt > 0) {
-        size_t k = left > (size_t)f->_cnt ? (size_t)f->_cnt : left;
-        memcpy(d, f->_ptr, k);
-        f->_cnt -= (int)k; f->_ptr += k;
+    if (f.cnt() > 0) {
+        size_t k = left > (size_t)f.cnt() ? (size_t)f.cnt() : left;
+        memcpy(d, f.ptr(), k);
+        f.cnt() -= (int)k; f.ptr() += k;
         got += k; left -= k; d += k;
-    } else if (!(f->_flag & IOREAD)) {
-        if (f->_flag & IORW) f->_flag |= IOREAD;
+    } else if (!(f.flag() & f.fl_read())) {
+        if (f.flag() & f.fl_rw()) f.flag() |= f.fl_read();
         else return 0;
     }
     if (left && !buffered(f)) alloc_buffer(f);
     while (left) {
         int r;
-        int bs = f->_bufsiz ? f->_bufsiz : INTERNAL_BUFSIZ;
-        if (!f->_cnt && left < (size_t)f->_bufsiz && (f->_flag & (IOMYBUF | IOUSERBUF))) {
-            r = tt__read(f->_file, f->_base, (unsigned)f->_bufsiz);
-            f->_ptr = f->_base;
-            if (r != -1) { f->_cnt = r; if ((size_t)r > left) r = (int)left; }
+        int bs = f.bufsiz() ? f.bufsiz() : INTERNAL_BUFSIZ;
+        if (!f.cnt() && left < (size_t)f.bufsiz() && (f.flag() & (f.fl_mybuf() | f.fl_userbuf()))) {
+            r = tt__read(f.file(), f.base(), (unsigned)f.bufsiz());
+            f.ptr() = f.base();
+            if (r != -1) { f.cnt() = r; if ((size_t)r > left) r = (int)left; }
             /* the buffer reached the end but this read did not: not at EOF yet */
-            if (r > 0 && r < f->_cnt) { fdinfo(f)->wxflag &= ~WX_ATEOF; f->_flag &= ~IOEOF; }
-            if (r > 0) { memcpy(d, f->_ptr, (size_t)r); f->_cnt -= r; f->_ptr += r; }
-        } else if (left > INT_MAX) r = tt__read(f->_file, d, INT_MAX);
-        else if (left < (size_t)bs) r = tt__read(f->_file, d, (unsigned)left);
-        else r = tt__read(f->_file, d, (unsigned)(left - left % (size_t)bs));
+            if (r > 0 && r < f.cnt()) { fdinfo(f)->wxflag &= ~WX_ATEOF; f.flag() &= ~f.fl_eof(); }
+            if (r > 0) { memcpy(d, f.ptr(), (size_t)r); f.cnt() -= r; f.ptr() += r; }
+        } else if (left > INT_MAX) r = tt__read(f.file(), d, INT_MAX);
+        else if (left < (size_t)bs) r = tt__read(f.file(), d, (unsigned)left);
+        else r = tt__read(f.file(), d, (unsigned)(left - left % (size_t)bs));
         if (r > 0) { pread += (size_t)r; left -= (size_t)r; d += r; }
-        if (fdinfo(f)->wxflag & WX_ATEOF) f->_flag |= IOEOF;
-        else if (r == -1) { f->_flag |= IOERR; pread = 0; left = 0; }
+        if (fdinfo(f)->wxflag & WX_ATEOF) f.flag() |= f.fl_eof();
+        else if (r == -1) { f.flag() |= f.fl_err(); pread = 0; left = 0; }
         if (r < 1) break;
     }
     got += pread;
@@ -1461,42 +1562,42 @@ static CDECL size_t tt__fread_nolock(void *p, size_t size, size_t n, void *fp)
 }
 static CDECL int tt__ungetc_nolock(int c, void *fp)
 {
-    FILEm *f = (FILEm *)fp;
-    if (!f) return fail_pmt(EINVAL_);
-    if (c == EOF_ || !((f->_flag & IOREAD) || ((f->_flag & IORW) && !(f->_flag & IOWRT)))) return EOF_;
-    if ((!buffered(f) && alloc_buffer(f)) || (!f->_cnt && f->_ptr == f->_base)) f->_ptr++;
-    if (f->_ptr > f->_base) {
-        f->_ptr--;
-        if (f->_flag & IOSTRG) { if (*f->_ptr != (char)c) { f->_ptr++; return EOF_; } }
-        else *f->_ptr = (char)c;
-        f->_cnt++;
-        f->_flag &= ~(IOERR | IOEOF);
-        f->_flag |= IOREAD;
+    if (!fp) return fail_pmt(EINVAL_);
+    FView f(fp);
+    if (c == EOF_ || !((f.flag() & f.fl_read()) || ((f.flag() & f.fl_rw()) && !(f.flag() & f.fl_wrt())))) return EOF_;
+    if ((!buffered(f) && alloc_buffer(f)) || (!f.cnt() && f.ptr() == f.base())) f.ptr()++;
+    if (f.ptr() > f.base()) {
+        f.ptr()--;
+        if (f.flag() & f.fl_strg()) { if (*f.ptr() != (char)c) { f.ptr()++; return EOF_; } }
+        else *f.ptr() = (char)c;
+        f.cnt()++;
+        f.flag() &= ~(f.fl_err() | f.fl_eof());
+        f.flag() |= f.fl_read();
         return c & 0xff;
     }
     return EOF_;
 }
 namespace {
 /* the stream's descriptor converts wide characters itself (binary or a Unicode text mode) */
-bool wide_raw(const FILEm *f) { ioinfo *i = fdinfo(f); return get_textmode(i) != TM_ANSI || !(i->wxflag & WX_TEXT); }
+bool wide_raw(const FView &f) { ioinfo *i = fdinfo(f); return get_textmode(i) != TM_ANSI || !(i->wxflag & WX_TEXT); }
 }
 /* fgetwc: two bytes in binary and Unicode modes, a multibyte character (UTF-8: the ANSI code page) in text mode */
 static CDECL unsigned short tt__fgetwc_nolock(void *fp)
 {
-    FILEm *f = (FILEm *)fp;
-    if (!f) { fail_pmt(EINVAL_); return WEOF_; }
+    if (!fp) { fail_pmt(EINVAL_); return WEOF_; }
+    FView f(fp);
     if (wide_raw(f)) {
         unsigned char b[2];
-        for (int k = 0; k < 2; k++) { int c = tt__fgetc_nolock(f); if (c == EOF_) return WEOF_; b[k] = (unsigned char)c; }
+        for (int k = 0; k < 2; k++) { int c = tt__fgetc_nolock(fp); if (c == EOF_) return WEOF_; b[k] = (unsigned char)c; }
         return (unsigned short)(b[0] | b[1] << 8);
     }
-    int c = tt__fgetc_nolock(f);
+    int c = tt__fgetc_nolock(fp);
     if (c == EOF_) return WEOF_;
     if (unsigned cp = crt_ctype_cp(nullptr); cp != 65001) {   /* the locale's encoding (bug: always UTF-8) */
         char mb[2] = { (char)c, 0 }; WCHAR w;
         int l = crt_mb_char(cp, mb, 1, &w);
         if (l == -2) {                                     /* a lead byte: its trail byte */
-            int d = tt__fgetc_nolock(f);
+            int d = tt__fgetc_nolock(fp);
             if (d == EOF_) return WEOF_;
             mb[1] = (char)d;
             l = crt_mb_char(cp, mb, 2, &w);
@@ -1509,9 +1610,9 @@ static CDECL unsigned short tt__fgetwc_nolock(void *fp)
     if (c < 0xc2 || c > 0xf4 || len == 1) return (unsigned short)c;   /* not a lead byte: the byte itself */
     char mb[4] = { (char)c };
     for (int k = 1; k < len; k++) {
-        int d = tt__fgetc_nolock(f);
+        int d = tt__fgetc_nolock(fp);
         if (d == EOF_) return WEOF_;
-        if ((d & 0xc0) != 0x80) { tt__ungetc_nolock(d, f); errno = 42 /* EILSEQ */; return WEOF_; }
+        if ((d & 0xc0) != 0x80) { tt__ungetc_nolock(d, fp); errno = 42 /* EILSEQ */; return WEOF_; }
         mb[k] = (char)d;
     }
     WCHAR w[2];
@@ -1521,14 +1622,14 @@ static CDECL unsigned short tt__fgetwc_nolock(void *fp)
 static CDECL int tt__fflush_nolock(void *fp);
 static CDECL unsigned short tt__fputwc_nolock(unsigned short wc, void *fp)
 {
-    FILEm *f = (FILEm *)fp;
-    if (!f) { fail_pmt(EINVAL_); return WEOF_; }
+    if (!fp) { fail_pmt(EINVAL_); return WEOF_; }
+    FView f(fp);
     if (!wide_raw(f)) {
         char mb[4];
         WCHAR w = wc;
         ioinfo *i = fdinfo(f);
         if (is_console(i)) {   /* a console: the character itself, as WriteConsoleW (the UCRT writes wide text to it so) */
-            if (tt__fflush_nolock(f)) return WEOF_;
+            if (tt__fflush_nolock(fp)) return WEOF_;
             DWORD done = 0;
             return WriteConsoleW_p()(i->handle, &w, 1, &done, nullptr) && done == 1 ? wc : WEOF_;
         }
@@ -1537,21 +1638,21 @@ static CDECL unsigned short tt__fputwc_nolock(unsigned short wc, void *fp)
         if (cp != 65001) n = crt_wc_char(cp, w, mb);   /* the locale's encoding (bug: always UTF-8) */
         else { if (w >= 0xD800 && w < 0xE000) { errno = 42; return WEOF_; } n = tt_utf16_to_utf8(&w, 1, mb, 4); }
         if (n <= 0) { errno = 42; return WEOF_; }
-        if (tt__fwrite_nolock(mb, (size_t)n, 1, f) != 1) return WEOF_;
+        if (tt__fwrite_nolock(mb, (size_t)n, 1, fp) != 1) return WEOF_;
         return wc;
     }
-    return tt__fwrite_nolock(&wc, 2, 1, f) == 1 ? wc : WEOF_;
+    return tt__fwrite_nolock(&wc, 2, 1, fp) == 1 ? wc : WEOF_;
 }
 static CDECL unsigned short tt__ungetwc_nolock(unsigned short wc, void *fp)
 {
-    FILEm *f = (FILEm *)fp;
-    if (!f) { fail_pmt(EINVAL_); return WEOF_; }
+    if (!fp) { fail_pmt(EINVAL_); return WEOF_; }
     if (wc == WEOF_) return WEOF_;
+    FView f(fp);
     unsigned char b[4];
     int n;
     if (wide_raw(f)) { b[0] = (unsigned char)wc; b[1] = (unsigned char)(wc >> 8); n = 2; }
     else { WCHAR w = wc; unsigned cp = crt_ctype_cp(nullptr); n = cp != 65001 ? crt_wc_char(cp, w, (char *)b) : tt_utf16_to_utf8(&w, 1, (char *)b, 4); if (n <= 0) return WEOF_; }
-    for (int k = n - 1; k >= 0; k--) if (tt__ungetc_nolock(b[k], f) != b[k]) return WEOF_;
+    for (int k = n - 1; k >= 0; k--) if (tt__ungetc_nolock(b[k], fp) != b[k]) return WEOF_;
     return wc;
 }
 
@@ -1563,32 +1664,32 @@ static CDECL unsigned short tt_fputwc(unsigned short c, void *f) { if (!f) { fai
 static CDECL unsigned short tt_ungetwc(unsigned short c, void *f) { if (!f) { fail_pmt(EINVAL_); return WEOF_; } FLock l(f); return tt__ungetwc_nolock(c, f); }
 static CDECL size_t tt_fwrite(const void *p, size_t s, size_t n, void *f) { if (!f) { if (s && n) fail_pmt(EINVAL_); return 0; } FLock l(f); return tt__fwrite_nolock(p, s, n, f); }
 static CDECL size_t tt_fread(void *p, size_t s, size_t n, void *f) { if (!f) { if (s && n) fail_pmt(EINVAL_); return 0; } FLock l(f); return tt__fread_nolock(p, s, n, f); }
-static CDECL int tt_getchar(void) { return tt_fgetc(&iob[0]); }
-static CDECL int tt_putchar(int c) { return tt_fputc(c, &iob[1]); }
-static CDECL int tt__getchar_nolock(void) { return tt__fgetc_nolock(&iob[0]); }
-static CDECL int tt__putchar_nolock(int c) { return tt__fputc_nolock(c, &iob[1]); }
-static CDECL unsigned short tt_getwchar(void) { return tt_fgetwc(&iob[0]); }
-static CDECL unsigned short tt_putwchar(unsigned short c) { return tt_fputwc(c, &iob[1]); }
-static CDECL unsigned short tt__getwchar_nolock(void) { return tt__fgetwc_nolock(&iob[0]); }
-static CDECL unsigned short tt__putwchar_nolock(unsigned short c) { return tt__fputwc_nolock(c, &iob[1]); }
+static CDECL int tt_getchar(void) { return tt_fgetc(std_fp(0)); }
+static CDECL int tt_putchar(int c) { return tt_fputc(c, std_fp(1)); }
+static CDECL int tt__getchar_nolock(void) { return tt__fgetc_nolock(std_fp(0)); }
+static CDECL int tt__putchar_nolock(int c) { return tt__fputc_nolock(c, std_fp(1)); }
+static CDECL unsigned short tt_getwchar(void) { return tt_fgetwc(std_fp(0)); }
+static CDECL unsigned short tt_putwchar(unsigned short c) { return tt_fputwc(c, std_fp(1)); }
+static CDECL unsigned short tt__getwchar_nolock(void) { return tt__fgetwc_nolock(std_fp(0)); }
+static CDECL unsigned short tt__putwchar_nolock(unsigned short c) { return tt__fputwc_nolock(c, std_fp(1)); }
 
 /* fread_s: the destination size is checked before anything lands past it */
 static CDECL size_t tt__fread_nolock_s(void *buf, size_t bufsize, size_t elsize, size_t count, void *fp)
 {
-    FILEm *f = (FILEm *)fp;
-    if (!f) { if (buf && bufsize) memset(buf, 0, bufsize); fail_pmt(EINVAL_); return 0; }
+    if (!fp) { if (buf && bufsize) memset(buf, 0, bufsize); fail_pmt(EINVAL_); return 0; }
     if (!elsize || !count) return 0;
     if (!buf) { fail_pmt(EINVAL_); return 0; }
     if (SIZE_MAX / count < elsize) { fail_pmt(EINVAL_); return 0; }
+    FView f(fp);
     size_t left = elsize * count, pos = 0;
     while (left) {
-        if (f->_cnt > 0) {
-            size_t k = left < (size_t)f->_cnt ? left : (size_t)f->_cnt;
+        if (f.cnt() > 0) {
+            size_t k = left < (size_t)f.cnt() ? left : (size_t)f.cnt();
             if (k > bufsize - pos) { memset(buf, 0, bufsize); fail_pmt(ERANGE_); return 0; }
-            tt__fread_nolock((char *)buf + pos, 1, k, f);
+            tt__fread_nolock((char *)buf + pos, 1, k, fp);
             pos += k; left -= k;
         } else {
-            int c = tt__filbuf(f);
+            int c = tt__filbuf(fp);
             if (c == EOF_) break;
             if (pos == bufsize) { memset(buf, 0, bufsize); fail_pmt(ERANGE_); return 0; }
             ((char *)buf)[pos++] = (char)c;
@@ -1633,44 +1734,45 @@ static CDECL WCHAR *tt_fgetws(WCHAR *s, int size, void *f)
 static CDECL int tt_fputs(const char *s, void *fp)
 {
     if (!s || !fp) return fail_pmt(EINVAL_);
-    FILEm *f = (FILEm *)fp;
-    FLock l(f);
+    FView f(fp);
+    FLock l(fp);
     size_t n = strlen(s);
     bool tmp = add_std_buffer(f);
-    int r = tt__fwrite_nolock(s, 1, n, f) == n ? 0 : EOF_;
+    int r = tt__fwrite_nolock(s, 1, n, fp) == n ? 0 : EOF_;
     if (tmp) remove_std_buffer(f);
     return r;
 }
 static CDECL int tt_fputws(const WCHAR *s, void *fp)
 {
     if (!s || !fp) return fail_pmt(EINVAL_);
-    FILEm *f = (FILEm *)fp;
-    FLock l(f);
+    FView f(fp);
+    FLock l(fp);
     size_t n = tt_wcslen(s);
-    if (!is_text(f)) return tt__fwrite_nolock(s, 2, n, f) == n ? 0 : EOF_;
+    if (!is_text(f)) return tt__fwrite_nolock(s, 2, n, fp) == n ? 0 : EOF_;
     bool tmp = add_std_buffer(f);
     bool ok = true;
-    for (size_t k = 0; k < n && ok; k++) ok = tt__fputwc_nolock(s[k], f) != WEOF_;
+    for (size_t k = 0; k < n && ok; k++) ok = tt__fputwc_nolock(s[k], fp) != WEOF_;
     if (tmp) remove_std_buffer(f);
     return ok ? 0 : (int)WEOF_;
 }
 static CDECL int tt_puts(const char *s)
 {
     if (!s) return fail_pmt(EINVAL_);
-    FILEm *f = &iob[1];
-    FLock l(f);
+    void *fp = std_fp(1);
+    FView f(fp);
+    FLock l(fp);
     size_t n = strlen(s);
     bool tmp = add_std_buffer(f);
-    int r = tt__fwrite_nolock(s, 1, n, f) == n && tt__fwrite_nolock("\n", 1, 1, f) == 1 ? 0 : EOF_;
+    int r = tt__fwrite_nolock(s, 1, n, fp) == n && tt__fwrite_nolock("\n", 1, 1, fp) == 1 ? 0 : EOF_;
     if (tmp) remove_std_buffer(f);
     return r;
 }
 static CDECL int tt__putws(const WCHAR *s)
 {
     if (!s) return fail_pmt(EINVAL_);
-    FILEm *f = &iob[1];
-    FLock l(f);
-    if (tt_fputws(s, f) || tt__fputwc_nolock('\n', f) == WEOF_) return (int)WEOF_;
+    void *fp = std_fp(1);
+    FLock l(fp);
+    if (tt_fputws(s, fp) || tt__fputwc_nolock('\n', fp) == WEOF_) return (int)WEOF_;
     return 0;
 }
 /* gets_s: a line from stdin without the newline (and without CRs); too long is an invalid parameter */
@@ -1680,8 +1782,9 @@ static CDECL char *tt_gets_s(char *buf, size_t len)
     char *start = buf;
     int c;
     {
-        FLock l(&iob[0]);
-        for (c = tt__fgetc_nolock(&iob[0]); len && c != EOF_ && c != '\n'; c = tt__fgetc_nolock(&iob[0]))
+        void *fp = std_fp(0);
+        FLock l(fp);
+        for (c = tt__fgetc_nolock(fp); len && c != EOF_ && c != '\n'; c = tt__fgetc_nolock(fp))
             if (c != '\r') { *buf++ = (char)c; len--; }
     }
     if (!len) { *start = 0; tt_crt_invalid_parameter(); errno = ERANGE_; return nullptr; }
@@ -1696,8 +1799,9 @@ static CDECL WCHAR *tt__getws_s(WCHAR *buf, size_t len)
     WCHAR *start = buf;
     unsigned short c;
     {
-        FLock l(&iob[0]);
-        for (c = tt__fgetwc_nolock(&iob[0]); len && c != WEOF_ && c != '\n'; c = tt__fgetwc_nolock(&iob[0]))
+        void *fp = std_fp(0);
+        FLock l(fp);
+        for (c = tt__fgetwc_nolock(fp); len && c != WEOF_ && c != '\n'; c = tt__fgetwc_nolock(fp))
             if (c != '\r') { *buf++ = c; len--; }
     }
     if (!len) { *start = 0; tt_crt_invalid_parameter(); errno = ERANGE_; return nullptr; }
@@ -1709,52 +1813,52 @@ static CDECL WCHAR *tt__getws(WCHAR *buf) { return tt__getws_s(buf, (size_t)-1);
 /* _getw/_putw: an int's bytes */
 static CDECL int tt__getw(void *fp)
 {
-    FILEm *f = (FILEm *)fp;
-    if (!f) return fail_pmt(EINVAL_);
-    FLock l(f);
+    if (!fp) return fail_pmt(EINVAL_);
+    FView f(fp);
+    FLock l(fp);
     int v; unsigned char *b = (unsigned char *)&v;
     for (size_t k = 0; k < sizeof v; k++) {
-        int c = tt__fgetc_nolock(f);
-        if (c == EOF_) { f->_flag |= IOEOF; return EOF_; }
+        int c = tt__fgetc_nolock(fp);
+        if (c == EOF_) { f.flag() |= f.fl_eof(); return EOF_; }
         b[k] = (unsigned char)c;
     }
     return v;
 }
 static CDECL int tt__putw(int v, void *fp)
 {
-    FILEm *f = (FILEm *)fp;
-    if (!f) return fail_pmt(EINVAL_);
-    FLock l(f);
-    if (tt__fwrite_nolock(&v, sizeof v, 1, f) == 1) return v;
-    f->_flag |= IOERR;
+    if (!fp) return fail_pmt(EINVAL_);
+    FView f(fp);
+    FLock l(fp);
+    if (tt__fwrite_nolock(&v, sizeof v, 1, fp) == 1) return v;
+    f.flag() |= f.fl_err();
     return EOF_;
 }
 
 /* printf's output (msvcrt_printf.cpp): narrow bytes, or wide characters converted as fputwc does */
 extern "C" int tt_crt_write_file(void *fp, const char *s, size_t n)
 {
-    FILEm *f = (FILEm *)fp;
-    if (!f) return fail_pmt(EINVAL_);
-    FLock l(f);
+    if (!fp) return fail_pmt(EINVAL_);
+    FView f(fp);
+    FLock l(fp);
     bool tmp = add_std_buffer(f);
-    int r = tt__fwrite_nolock(s, 1, n, f) == n ? (int)n : -1;
+    int r = tt__fwrite_nolock(s, 1, n, fp) == n ? (int)n : -1;
     if (tmp) remove_std_buffer(f);
     return r;
 }
 extern "C" int tt_crt_write_file_w(void *fp, const WCHAR *s, size_t n)
 {
-    FILEm *f = (FILEm *)fp;
-    if (!f) return fail_pmt(EINVAL_);
-    FLock l(f);
-    if (!is_text(f)) return tt__fwrite_nolock(s, 2, n, f) == n ? (int)n : -1;
+    if (!fp) return fail_pmt(EINVAL_);
+    FView f(fp);
+    FLock l(fp);
+    if (!is_text(f)) return tt__fwrite_nolock(s, 2, n, fp) == n ? (int)n : -1;
     if (ioinfo *i = fdinfo(f); !wide_raw(f) && is_console(i)) {   /* a console: the text in one WriteConsoleW (pairs stay together) */
-        if (tt__fflush_nolock(f)) return -1;
+        if (tt__fflush_nolock(fp)) return -1;
         DWORD done = 0;
         return n && !WriteConsoleW_p()(i->handle, s, (DWORD)n, &done, nullptr) ? -1 : (int)n;
     }
     bool tmp = add_std_buffer(f);
     int r = (int)n;
-    for (size_t k = 0; k < n; k++) if (tt__fputwc_nolock(s[k], f) == WEOF_) { r = -1; break; }
+    for (size_t k = 0; k < n; k++) if (tt__fputwc_nolock(s[k], fp) == WEOF_) { r = -1; break; }
     if (tmp) remove_std_buffer(f);
     return r;
 }
@@ -1780,13 +1884,13 @@ int64_t wide_out_bytes(const char *p, size_t n, textmode tm)
 }
 /* ccs=UTF-8 reading: the last read turned the file bytes before lowio into the buffer; read them again
  * and step over the UTF-8 characters (CRLF as one) the program has consumed, as the UCRT does */
-int64_t utf8_read_pos(FILEm *f, int64_t lowio)
+int64_t utf8_read_pos(const FView &f, int64_t lowio)
 {
-    IoLock l(f->_file);
+    IoLock l(f.file());
     ioinfo *i = l.i;
     if (i == &badioinfo) return fail(EBADF_);
-    int64_t start = lowio - u8_raw[f->_file];
-    size_t consumed = (size_t)(f->_ptr - f->_base) / 2;
+    int64_t start = lowio - u8_raw[f.file()];
+    size_t consumed = (size_t)(f.ptr() - f.base()) / 2;
     if (!consumed || start >= lowio) return start;
     DWORD n = (DWORD)(lowio - start), got = 0;
     char small[2048];
@@ -1813,34 +1917,34 @@ int64_t utf8_read_pos(FILEm *f, int64_t lowio)
 }
 static CDECL int64_t tt__ftelli64_nolock(void *fp)
 {
-    FILEm *f = (FILEm *)fp;
-    if (!f) return fail_pmt(EINVAL_);
-    int64_t pos = tt__telli64(f->_file);
+    if (!fp) return fail_pmt(EINVAL_);
+    FView f(fp);
+    int64_t pos = tt__telli64(f.file());
     if (pos == -1) return -1;
-    if (!(f->_flag & (IOMYBUF | IOUSERBUF))) return pos;
+    if (!(f.flag() & (f.fl_mybuf() | f.fl_userbuf()))) return pos;
     ioinfo *fi = fdinfo(f);
     bool text = fi->wxflag & WX_TEXT;
     textmode tm = text ? get_textmode(fi) : TM_ANSI;
     /* ANSI text: every '\n' was "\r\n" in the file; UTF-16 text the same in two-byte units */
     int step = tm == TM_UTF16 ? 2 : 1;
     auto is_nl = [&](const char *p) { return p[0] == '\n' && (step == 1 || p[1] == 0); };
-    if (f->_flag & IOWRT) {
-        if (tm != TM_ANSI) return pos + wide_out_bytes(f->_base, (size_t)(f->_ptr - f->_base), tm);
-        pos += f->_ptr - f->_base;
-        if (text) for (char *p = f->_base; p < f->_ptr; p++) if (*p == '\n') pos++;
-    } else if (!f->_cnt) {
+    if (f.flag() & f.fl_wrt()) {
+        if (tm != TM_ANSI) return pos + wide_out_bytes(f.base(), (size_t)(f.ptr() - f.base()), tm);
+        pos += f.ptr() - f.base();
+        if (text) for (char *p = f.base(); p < f.ptr(); p++) if (*p == '\n') pos++;
+    } else if (!f.cnt()) {
     } else if (tm == TM_UTF8) {
         return utf8_read_pos(f, pos);
-    } else if (tt__lseeki64(f->_file, 0, 2) == pos) {
-        pos -= f->_cnt;
-        if (text) for (int k = 0; k + step <= f->_cnt; k += step) if (is_nl(f->_ptr + k)) pos -= step;
+    } else if (tt__lseeki64(f.file(), 0, 2) == pos) {
+        pos -= f.cnt();
+        if (text) for (int k = 0; k + step <= f.cnt(); k += step) if (is_nl(f.ptr() + k)) pos -= step;
     } else {
-        if (tt__lseeki64(f->_file, pos, 0) != pos) return -1;
-        pos -= f->_bufsiz;
-        pos += f->_ptr - f->_base;
+        if (tt__lseeki64(f.file(), pos, 0) != pos) return -1;
+        pos -= f.bufsiz();
+        pos += f.ptr() - f.base();
         if (text) {
             if (fdinfo(f)->wxflag & WX_READNL) pos -= step;
-            for (char *p = f->_base; p + step <= f->_ptr; p += step) if (is_nl(p)) pos += step;
+            for (char *p = f.base(); p + step <= f.ptr(); p += step) if (is_nl(p)) pos += step;
         }
     }
     return pos;
@@ -1855,29 +1959,29 @@ static CDECL LONG tt__ftell_nolock(void *f)
 static CDECL LONG tt_ftell(void *f) { if (!f) return fail_pmt(EINVAL_); FLock l(f); return tt__ftell_nolock(f); }
 static CDECL int tt__fseeki64_nolock(void *fp, int64_t off, int whence)
 {
-    FILEm *f = (FILEm *)fp;
-    if (!f || whence < 0 || whence > 2) return fail_pmt(EINVAL_);
-    if (whence == 1 && (f->_flag & IOREAD)) {
-        int64_t cur = tt__ftelli64_nolock(f);
+    if (!fp || whence < 0 || whence > 2) return fail_pmt(EINVAL_);
+    FView f(fp);
+    if (whence == 1 && (f.flag() & f.fl_read())) {
+        int64_t cur = tt__ftelli64_nolock(fp);
         if (cur < 0) return -1;
         whence = 0;
         off += cur;
     }
     flush_buffer(f);
-    if (f->_flag & IORW) f->_flag &= ~(IOREAD | IOWRT);
-    f->_flag &= ~IOEOF;
-    return tt__lseeki64(f->_file, off, whence) == -1 ? -1 : 0;
+    if (f.flag() & f.fl_rw()) f.flag() &= ~(f.fl_read() | f.fl_wrt());
+    f.flag() &= ~f.fl_eof();
+    return tt__lseeki64(f.file(), off, whence) == -1 ? -1 : 0;
 }
 static CDECL int tt__fseeki64(void *f, int64_t off, int whence) { if (!f) return fail_pmt(EINVAL_); FLock l(f); return tt__fseeki64_nolock(f, off, whence); }
 static CDECL int tt__fseek_nolock(void *f, LONG off, int whence) { return tt__fseeki64_nolock(f, off, whence); }
 static CDECL int tt_fseek(void *f, LONG off, int whence) { return tt__fseeki64(f, off, whence); }
 static CDECL void tt_rewind(void *fp)
 {
-    FILEm *f = (FILEm *)fp;
-    if (!f) { fail_pmt(EINVAL_); return; }
-    FLock l(f);
-    tt__fseeki64_nolock(f, 0, 0);
-    f->_flag &= ~(IOERR | IOEOF);
+    if (!fp) { fail_pmt(EINVAL_); return; }
+    FView f(fp);
+    FLock l(fp);
+    tt__fseeki64_nolock(fp, 0, 0);
+    f.flag() &= ~(f.fl_err() | f.fl_eof());
 }
 static CDECL int tt_fgetpos(void *f, int64_t *pos)
 {
@@ -1888,51 +1992,51 @@ static CDECL int tt_fgetpos(void *f, int64_t *pos)
 static CDECL int tt_fsetpos(void *f, const int64_t *pos) { if (!f || !pos) return fail_pmt(EINVAL_); return tt__fseeki64(f, *pos, 0); }
 
 /* ---- state */
-static CDECL int tt_feof(void *f) { if (!f) return fail_pmt(EINVAL_), 0; return ((FILEm *)f)->_flag & IOEOF; }
-static CDECL int tt_ferror(void *f) { if (!f) return fail_pmt(EINVAL_), 0; return ((FILEm *)f)->_flag & IOERR; }
+static CDECL int tt_feof(void *fp) { if (!fp) return fail_pmt(EINVAL_), 0; FView f(fp); return f.flag() & f.fl_eof(); }
+static CDECL int tt_ferror(void *fp) { if (!fp) return fail_pmt(EINVAL_), 0; FView f(fp); return f.flag() & f.fl_err(); }
 namespace {
 /* clearerr also forgets the descriptor's end of file (FEOFLAG), as the CRT does: a program following a
  * growing file, or reading the console after Ctrl-Z, reads on */
-void clear_err_eof(FILEm *f)
+void clear_err_eof(const FView &f)
 {
-    f->_flag &= ~(IOERR | IOEOF);
-    if (f->_file < 0) return;
-    IoLock l(f->_file);
+    f.flag() &= ~(f.fl_err() | f.fl_eof());
+    if (f.file() < 0) return;
+    IoLock l(f.file());
     if (l.i != &badioinfo) l.i->wxflag &= ~WX_ATEOF;
 }
 }
-static CDECL void tt_clearerr(void *f) { if (!f) { fail_pmt(EINVAL_); return; } FLock l(f); clear_err_eof((FILEm *)f); }
-static CDECL int tt_clearerr_s(void *f) { if (!f) { fail_pmt(EINVAL_); return EINVAL_; } FLock l(f); clear_err_eof((FILEm *)f); return 0; }
-static CDECL int tt__fileno(void *f) { if (!f) return fail_pmt(EINVAL_); return ((FILEm *)f)->_file; }
+static CDECL void tt_clearerr(void *f) { if (!f) { fail_pmt(EINVAL_); return; } FLock l(f); clear_err_eof(FView(f)); }
+static CDECL int tt_clearerr_s(void *f) { if (!f) { fail_pmt(EINVAL_); return EINVAL_; } FLock l(f); clear_err_eof(FView(f)); return 0; }
+static CDECL int tt__fileno(void *f) { if (!f) return fail_pmt(EINVAL_); return FView(f).file(); }
 static CDECL int tt_setvbuf(void *fp, char *buf, int mode, size_t size)
 {
-    FILEm *f = (FILEm *)fp;
-    if (!f) return fail_pmt(EINVAL_);
+    if (!fp) return fail_pmt(EINVAL_);
     if (mode != 4 && mode != 0 && mode != 0x40) return fail_pmt(EINVAL_);   /* _IONBF, _IOFBF, _IOLBF */
     if (mode != 4 && (size < 2 || size > INT_MAX)) return fail_pmt(EINVAL_);
-    FLock l(f);
+    FView f(fp);
+    FLock l(fp);
     flush_buffer(f);
-    if (f->_flag & IOMYBUF) free(f->_base);
-    f->_flag &= ~(IONBF | IOMYBUF | IOUSERBUF);
-    f->_cnt = 0;
-    if (mode == 4) { f->_flag |= IONBF; f->_base = f->_ptr = (char *)&f->_charbuf; f->_bufsiz = 2; }
-    else if (buf) { f->_base = f->_ptr = buf; f->_flag |= IOUSERBUF; f->_bufsiz = (int)size; }
+    if (f.flag() & f.fl_mybuf()) free(f.base());
+    f.flag() &= ~(f.fl_nbf() | f.fl_mybuf() | f.fl_userbuf());
+    f.cnt() = 0;
+    if (mode == 4) { f.flag() |= f.fl_nbf(); f.base() = f.ptr() = (char *)&f.charbuf(); f.bufsiz() = 2; }
+    else if (buf) { f.base() = f.ptr() = buf; f.flag() |= f.fl_userbuf(); f.bufsiz() = (int)size; }
     else {
-        f->_base = f->_ptr = (char *)malloc(size);
-        if (!f->_base) { f->_bufsiz = 0; return -1; }
-        f->_flag |= IOMYBUF;
-        f->_bufsiz = (int)size;
+        f.base() = f.ptr() = (char *)malloc(size);
+        if (!f.base()) { f.bufsiz() = 0; return -1; }
+        f.flag() |= f.fl_mybuf();
+        f.bufsiz() = (int)size;
     }
     return 0;
 }
 static CDECL void tt_setbuf(void *f, char *buf) { tt_setvbuf(f, buf, buf ? 0 : 4, 512); }
 static CDECL int tt__get_stream_buffer_pointers(void *fp, char ***base, char ***ptr, int **count)
 {
-    FILEm *f = (FILEm *)fp;
-    if (!f) { fail_pmt(EINVAL_); return EINVAL_; }
-    if (base) *base = &f->_base;
-    if (ptr) *ptr = &f->_ptr;
-    if (count) *count = &f->_cnt;
+    if (!fp) { fail_pmt(EINVAL_); return EINVAL_; }
+    FView f(fp);
+    if (base) *base = &f.base();
+    if (ptr) *ptr = &f.ptr();
+    if (count) *count = &f.cnt();
     return 0;
 }
 
@@ -1941,8 +2045,8 @@ static CDECL int tt__fflush_nolock(void *fp);
 namespace {
 int flush_all(int mask)
 {
-    int n = 0, end;
-    { FilesLock fl; end = stream_idx < max_streams ? stream_idx : max_streams; }
+    int n = 0, end, uend;
+    { FilesLock fl; end = stream_idx < max_streams ? stream_idx : max_streams; uend = ustream_idx < max_streams ? ustream_idx : max_streams; }
     /* without the files lock (a stream's slot is never freed): a fault in a buffer the program gave setvbuf is the
      * program's access violation, and could not be raised with it held (bug: the process ended) */
     for (int k = 0; k < end; k++) {
@@ -1951,15 +2055,24 @@ int flush_all(int mask)
         FLock l(f);
         if (f->_flag & mask) { tt__fflush_nolock(f); n++; }
     }
+    if (FILEu *us = __atomic_load_n(&ufstreams, __ATOMIC_ACQUIRE)) {
+        int umask = ((mask & IOREAD) ? UIOREAD : 0) | ((mask & IOWRT) ? UIOWRT : 0);
+        for (int k = 0; k < uend; k++) {
+            FILEu *u = &us[k];
+            if (!(u->_flag & umask)) continue;
+            FLock l(u);
+            if (u->_flag & umask) { tt__fflush_nolock(u); n++; }
+        }
+    }
     return n;
 }
 }
 static CDECL int tt__fflush_nolock(void *fp)
 {
-    FILEm *f = (FILEm *)fp;
-    if (!f) { flush_all(IOWRT); return 0; }
+    if (!fp) { flush_all(IOWRT); return 0; }
+    FView f(fp);
     int r = flush_buffer(f);
-    if (!r && (f->_flag & IOCOMMIT)) r = tt__commit(f->_file) ? EOF_ : 0;
+    if (!r && (f.flag() & f.fl_commit())) r = tt__commit(f.file()) ? EOF_ : 0;
     return r;
 }
 static CDECL int tt_fflush(void *f) { if (!f) { flush_all(IOWRT); return 0; } FLock l(f); return tt__fflush_nolock(f); }
@@ -2022,6 +2135,19 @@ void tt_crt_flush_all_exit(int mode)
         if (io) LeaveCriticalSection_p()(&i->crit);
         if (ik >= 0) crt_unlock_n(STREAM_LOCKS + ik); else if (e) LeaveCriticalSection_p()(&e->crit);
     }
+    if (FILEu *us = __atomic_load_n(&ufstreams, __ATOMIC_ACQUIRE)) {
+        for (int k = 0; k < ustream_idx && k < max_streams; k++) {
+            FILEu *u = &us[k];
+            if (!(u->_flag & UIOWRT)) continue;
+            if (!exit_lock_cs(deadline, &u->crit)) continue;
+            ioinfo *i = (u->_flag & UIOWRT) ? get_ioinfo_nolock(u->_file) : &badioinfo;
+            bool io = false;
+            if (i != &badioinfo) { init_cs(i); io = exit_lock_cs(deadline, &i->crit); }
+            if (io || i == &badioinfo) tt__fflush_nolock(u);
+            if (io) LeaveCriticalSection_p()(&i->crit);
+            LeaveCriticalSection_p()(&u->crit);
+        }
+    }
     pthread_mutex_unlock(&files_mutex);
 }
 
@@ -2081,7 +2207,7 @@ int parse_mode(const WCHAR *mode, int *oflags, int *sflags, bool ucrt)
     if (*mode) return fail_pmt(EINVAL_);
     return 0;
 }
-FILEm *wfsopen(const WCHAR *path, const WCHAR *mode, int share, bool ucrt)
+void *wfsopen(const WCHAR *path, const WCHAR *mode, int share, bool ucrt)
 {
     int of, sf;
     if (!path || !mode) { fail_pmt(EINVAL_); return nullptr; }
@@ -2090,17 +2216,27 @@ FILEm *wfsopen(const WCHAR *path, const WCHAR *mode, int share, bool ucrt)
     FilesLock fl;
     int fd;
     if (tt_crt_wsopen(path, of, share, S_IREAD_ | S_IWRITE_, &fd, 0)) return nullptr;
-    FILEm *f = alloc_fp();
+    void *f = alloc_fp(ucrt);
     if (!f) { tt__close(fd); errno = EMFILE_; return nullptr; }
-    if (init_fp(f, fd, sf) < 0) { f->_flag = 0; tt__close(fd); return nullptr; }
+    if (init_fp(f, fd, sf) < 0) { FView(f).flag() = 0; tt__close(fd); return nullptr; }
     return f;
 }
-FILEm *fsopen_a(const char *path, const char *mode, int share, bool ucrt)
+void *fsopen_a(const char *path, const char *mode, int share, bool ucrt)
 {
     if (!path || !mode) { fail_pmt(EINVAL_); return nullptr; }
     WCHAR *p = crt_ctype_cp(nullptr) == 65001 ? tt_u2w(path, -1) : tt_acp2w(path, -1), *m = tt_u2w(mode, -1);
-    FILEm *f = wfsopen(p, m, share, ucrt);
+    void *f = wfsopen(p, m, share, ucrt);
     free(p); free(m);
+    return f;
+}
+void *wfdopen_(int fd, const WCHAR *mode, bool ucrt)
+{
+    int of, sf;
+    if (parse_mode(mode, &of, &sf, true) < 0) return nullptr;
+    FilesLock fl;
+    void *f = alloc_fp(ucrt);
+    if (!f) { errno = EMFILE_; return nullptr; }
+    if (init_fp(f, fd, sf) < 0) { FView(f).flag() = 0; return nullptr; }
     return f;
 }
 }
@@ -2120,7 +2256,7 @@ static CDECL int tt__wfopen_s(void **out, const WCHAR *p, const WCHAR *m)
     *out = wfsopen(p, m, SH_SECURE_, false);
     return *out ? 0 : errno;
 }
-/* the UCRT's versions know "x" */
+/* the UCRT's versions know "x" and allocate UCRT FILEu streams */
 static CDECL void *ucrt__wfsopen(const WCHAR *p, const WCHAR *m, int sh) { return wfsopen(p, m, sh, true); }
 static CDECL void *ucrt__fsopen(const char *p, const char *m, int sh) { return fsopen_a(p, m, sh, true); }
 static CDECL void *ucrt_fopen(const char *p, const char *m) { return fsopen_a(p, m, SH_DENYNO_, true); }
@@ -2137,41 +2273,41 @@ static CDECL int ucrt__wfopen_s(void **out, const WCHAR *p, const WCHAR *m)
     *out = wfsopen(p, m, SH_SECURE_, true);
     return *out ? 0 : errno;
 }
-static CDECL void *tt__wfdopen(int fd, const WCHAR *mode)
-{
-    int of, sf;
-    if (parse_mode(mode, &of, &sf, true) < 0) return nullptr;
-    FilesLock fl;
-    FILEm *f = alloc_fp();
-    if (!f) { errno = EMFILE_; return nullptr; }
-    if (init_fp(f, fd, sf) < 0) { f->_flag = 0; return nullptr; }
-    return f;
-}
+static CDECL void *tt__wfdopen(int fd, const WCHAR *mode) { return wfdopen_(fd, mode, false); }
+static CDECL void *ucrt__wfdopen(int fd, const WCHAR *mode) { return wfdopen_(fd, mode, true); }
 static CDECL void *tt__fdopen(int fd, const char *mode)
 {
     if (!mode) { fail_pmt(EINVAL_); return nullptr; }
     WCHAR *m = tt_u2w(mode, -1);
-    void *f = tt__wfdopen(fd, m);
+    void *f = wfdopen_(fd, m, false);
+    free(m);
+    return f;
+}
+static CDECL void *ucrt__fdopen(int fd, const char *mode)
+{
+    if (!mode) { fail_pmt(EINVAL_); return nullptr; }
+    WCHAR *m = tt_u2w(mode, -1);
+    void *f = wfdopen_(fd, m, true);
     free(m);
     return f;
 }
 static CDECL int tt__fclose_nolock(void *fp)
 {
-    FILEm *f = (FILEm *)fp;
-    if (!f) return fail_pmt(EINVAL_);
-    if (!(f->_flag & (IOREAD | IOWRT | IORW))) { f->_flag = 0; return EOF_; }
-    int flag = f->_flag;
-    char *tmpname = f->_tmpfname;
-    f->_tmpfname = nullptr;
-    if (f->_flag & IOWRT) tt__fflush_nolock(f);
-    if (f->_flag & IOMYBUF) free(f->_base);
-    f->_flag &= ~(IONBF | IOMYBUF | IOUSERBUF);   /* before _close, which may call the invalid-parameter handler: one that jumps out leaves a stream that can be used (no buffer) and closed again */
-    f->_ptr = f->_base = nullptr;   /* _bufsiz stays: the next stream in this slot reports it before buffering */
-    f->_cnt = 0;
-    int r = tt__close(f->_file);
-    f->_flag = 0;
+    if (!fp) return fail_pmt(EINVAL_);
+    FView f(fp);
+    if (!(f.flag() & (f.fl_read() | f.fl_wrt() | f.fl_rw()))) { f.flag() = 0; return EOF_; }
+    int flag = f.flag();
+    char *tmpname = f.tmpfname();
+    f.tmpfname() = nullptr;
+    if (f.flag() & f.fl_wrt()) tt__fflush_nolock(fp);
+    if (f.flag() & f.fl_mybuf()) free(f.base());
+    f.flag() &= ~(f.fl_nbf() | f.fl_mybuf() | f.fl_userbuf());   /* before _close, which may call the invalid-parameter handler: one that jumps out leaves a stream that can be used (no buffer) and closed again */
+    f.ptr() = f.base() = nullptr;   /* _bufsiz stays: the next stream in this slot reports it before buffering */
+    f.cnt() = 0;
+    int r = tt__close(f.file());
+    f.flag() = 0;
     free(tmpname);   /* tmpfile: _O_TEMPORARY deleted it with the handle */
-    return r == -1 || (flag & IOERR) ? EOF_ : 0;
+    return r == -1 || (flag & f.fl_err()) ? EOF_ : 0;
 }
 static CDECL int tt_fclose(void *f)
 {
@@ -2187,6 +2323,10 @@ static CDECL int tt__fcloseall(void)
         FILEm *f = get_file(k);
         if (f && f->_flag && !tt_fclose(f)) n++;
     }
+    if (FILEu *us = __atomic_load_n(&ufstreams, __ATOMIC_ACQUIRE)) {
+        for (int k = 3; k < ustream_idx && k < max_streams; k++)
+            if (us[k]._flag && !tt_fclose(&us[k])) n++;
+    }
     return n;
 }
 static CDECL int tt__rmtmp(void)
@@ -2197,21 +2337,24 @@ static CDECL int tt__rmtmp(void)
         FILEm *f = get_file(k);
         if (f && f->_tmpfname) { tt_fclose(f); n++; }
     }
+    if (FILEu *us = __atomic_load_n(&ufstreams, __ATOMIC_ACQUIRE)) {
+        for (int k = 3; k < ustream_idx && k < max_streams; k++)
+            if (us[k]._tmpfname) { tt_fclose(&us[k]); n++; }
+    }
     return n;
 }
 static CDECL void *tt__wfreopen(const WCHAR *path, const WCHAR *mode, void *fp)
 {
-    FILEm *f = (FILEm *)fp;
-    if (!f || !mode) { fail_pmt(EINVAL_); return nullptr; }
+    if (!fp || !mode) { fail_pmt(EINVAL_); return nullptr; }
     if (!path) { fail_pmt(EINVAL_); return nullptr; }   /* changing only the mode is not supported on Windows either */
     (void)tt_wcslen(path);   /* a bad pointer faults here, not with the lock held */
     int of, sf, fd, bad = parse_mode(mode, &of, &sf, true);
     FilesLock fl;
-    tt_fclose(f);
+    tt_fclose(fp);
     if (bad < 0) return nullptr;
     if (tt_crt_wsopen(path, of, SH_DENYNO_, S_IREAD_ | S_IWRITE_, &fd, 0)) return nullptr;
-    if (init_fp(f, fd, sf) < 0) { f->_flag = 0; tt__close(fd); return nullptr; }
-    return f;
+    if (init_fp(fp, fd, sf) < 0) { FView(fp).flag() = 0; tt__close(fd); return nullptr; }
+    return fp;
 }
 static CDECL void *tt_freopen(const char *path, const char *mode, void *f)
 {
@@ -2238,7 +2381,7 @@ static CDECL int tt__getmaxstdio(void) { return max_streams; }
 static int setmaxstdio(int n, int limit)
 {
     FilesLock fl;
-    if (n < IOB_ENTRIES || n > limit || n < stream_idx) return fail(EINVAL_);
+    if (n < IOB_ENTRIES || n > limit || n < stream_idx || n < ustream_idx) return fail(EINVAL_);
     return max_streams = n;
 }
 static CDECL int tt__setmaxstdio(int n) { return setmaxstdio(n, 2048); }
@@ -2246,7 +2389,7 @@ static CDECL int ucrt__setmaxstdio(int n) { return setmaxstdio(n, MAX_STREAMS); 
 
 /* tmpfile: a new binary update stream on a file in the temporary directory that goes away with its
  * handle (_O_TEMPORARY); the name is kept in _tmpfname for _rmtmp */
-static CDECL void *tt_tmpfile(void)
+static void *tmpfile_(bool ucrt)
 {
     typedef DWORD (WINAPI *gtp_t)(DWORD, WCHAR *);
     static gtp_t gtp;
@@ -2269,26 +2412,34 @@ static CDECL void *tt_tmpfile(void)
         int r = tt_crt_wsopen(path, O_CREAT_ | O_EXCL_ | O_BINARY_ | O_RDWR_ | O_TEMPORARY_, SH_DENYNO_, S_IREAD_ | S_IWRITE_, &fd, 0);
         if (r == EEXIST_) continue;
         if (r) return nullptr;
-        FILEm *f = alloc_fp();
+        void *f = alloc_fp(ucrt);
         if (!f) { tt__close(fd); errno = EMFILE_; return nullptr; }
-        if (init_fp(f, fd, IORW) < 0) { f->_flag = 0; tt__close(fd); return nullptr; }
-        f->_tmpfname = tt_w2u(path, -1);
+        if (init_fp(f, fd, IORW) < 0) { FView(f).flag() = 0; tt__close(fd); return nullptr; }
+        FView(f).tmpfname() = tt_w2u(path, -1);
         return f;
     }
     errno = EEXIST_;
     return nullptr;
 }
+static CDECL void *tt_tmpfile(void) { return tmpfile_(false); }
+static CDECL void *ucrt_tmpfile(void) { return tmpfile_(true); }
 static CDECL int tt_tmpfile_s(void **out)
 {
     if (!out) { fail_pmt(EINVAL_); return EINVAL_; }
-    *out = tt_tmpfile();
+    *out = tmpfile_(false);
+    return *out ? 0 : errno;
+}
+static CDECL int ucrt_tmpfile_s(void **out)
+{
+    if (!out) { fail_pmt(EINVAL_); return EINVAL_; }
+    *out = tmpfile_(true);
     return *out ? 0 : errno;
 }
 
 /* ---- the standard streams */
 static CDECL void *tt___iob_func(void) { ensure_init(); return iob; }
 static CDECL void *tt___acrt_iob_func(unsigned i) { ensure_init(); return i < 3 ? &iob[i] : nullptr; }
-static CDECL void *ucrt___acrt_iob_func(unsigned i) { ucrt_streams = true; return tt___acrt_iob_func(i); }
+static CDECL void *ucrt___acrt_iob_func(unsigned i) { ensure_ucrt_iob(); return i < 3 && ufstreams ? &ufstreams[i] : nullptr; }
 extern "C" void tt_crt_io_init(void) { ensure_init(); }
 
 /* perror: "s: message\n" straight to descriptor 2, after stderr's buffer */
@@ -2296,8 +2447,9 @@ static void perror_(const char *s, bool ucrt)
 {
     int e = errno;
     const char *msg = tt_crt::crt_strerror(e, ucrt);
-    FLock l(&iob[2]);
-    tt__fflush_nolock(&iob[2]);
+    void *errfp = std_fp(2);
+    FLock l(errfp);
+    tt__fflush_nolock(errfp);
     if (s && *s) { tt__write(2, s, (unsigned)strlen(s)); tt__write(2, ": ", 2); }
     tt__write(2, msg, (unsigned)strlen(msg));
     tt__write(2, "\n", 1);
@@ -2342,4 +2494,5 @@ TT_EXPORTS("msvcrt", crt_io,
 TT_EXPORTS("ucrtbase", ucrt_io,
     { "__acrt_iob_func", (void *)ucrt___acrt_iob_func }, { "fopen", (void *)ucrt_fopen }, { "_wfopen", (void *)ucrt__wfopen },
     { "fopen_s", (void *)ucrt_fopen_s }, { "_wfopen_s", (void *)ucrt__wfopen_s }, { "_fsopen", (void *)ucrt__fsopen }, { "_wfsopen", (void *)ucrt__wfsopen },
+    { "_fdopen", (void *)ucrt__fdopen }, { "_wfdopen", (void *)ucrt__wfdopen }, { "tmpfile", (void *)ucrt_tmpfile }, { "tmpfile_s", (void *)ucrt_tmpfile_s },
     { "_setmaxstdio", (void *)ucrt__setmaxstdio }, { "perror", (void *)ucrt_perror }, { "_wperror", (void *)ucrt__wperror })

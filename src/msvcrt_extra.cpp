@@ -39,9 +39,9 @@ L1(int, _iswdigit_l, iswdigit, int (CDECL *)(WCHAR), WCHAR) L1(int, _iswlower_l,
 L1(int, _iswprint_l, iswprint, int (CDECL *)(WCHAR), WCHAR) L1(int, _iswpunct_l, iswpunct, int (CDECL *)(WCHAR), WCHAR)
 L1(int, _iswspace_l, iswspace, int (CDECL *)(WCHAR), WCHAR) L1(int, _iswupper_l, iswupper, int (CDECL *)(WCHAR), WCHAR)
 L1(int, _iswxdigit_l, iswxdigit, int (CDECL *)(WCHAR), WCHAR)
-namespace tt_crt { int crt_case_compat(void *loc, const unsigned char *map, int c); }
-static CDECL int tt__tolower_l(int c, void *loc) { return tt_crt::crt_case_compat(loc, crt_case_of(loc, false), c); }
-static CDECL int tt__toupper_l(int c, void *loc) { return tt_crt::crt_case_compat(loc, crt_case_of(loc, true), c); }
+namespace tt_crt { int crt_case_compat(void *loc, const unsigned char *map, int c, bool upper); }
+static CDECL int tt__tolower_l(int c, void *loc) { return tt_crt::crt_case_compat(loc, crt_case_of(loc, false), c, false); }
+static CDECL int tt__toupper_l(int c, void *loc) { return tt_crt::crt_case_compat(loc, crt_case_of(loc, true), c, true); }
 static CDECL int tt_isctype(int c, int mask) { CRT(_isctype, int (CDECL *)(int, int)); return _isctype_(c, mask); }
 
 /* ================================================================== files */
@@ -607,8 +607,9 @@ static CDECL int tt_wcrtomb_s(size_t *ret, char *dst, size_t n, WCHAR wc, uint32
     if (ret) *ret = (size_t)-1;
     if (!dst && n) return invalid(EINVAL_);
     if (unsigned lcp = crt_ctype_cp(nullptr); lcp != 65001) {   /* bug: always UTF-8 */
+        *st = 0;
         char b[4]; int k = crt_wc_char(lcp, wc, b);
-        if (k < 0) return fail(EILSEQ_);
+        if (k < 0) { if (dst && n) dst[0] = '?'; return fail(EILSEQ_); }
         if (dst) { if ((size_t)k > n) { if (n) dst[0] = 0; return fail(ERANGE_); } memcpy(dst, b, (size_t)k); }
         if (ret) *ret = (size_t)k;
         return 0;
@@ -634,7 +635,7 @@ static int mbstowcs_s_l(size_t *ret, WCHAR *dst, size_t n, const char *src, size
 {
     if (ret) *ret = 0;
     if ((!dst && n) || (dst && !n) || !src) { if (dst && n) dst[0] = 0; return invalid(EINVAL_); }
-    size_t slen = strnlen(src, count == (size_t)-1 ? (size_t)-1 >> 1 : count);
+    size_t slen = !dst ? strlen(src) : strnlen(src, count == (size_t)-1 ? (size_t)-1 >> 1 : count);
     std::u16string w;
     unsigned cp = crt_ctype_cp(loc);
     if (cp == 65001) {

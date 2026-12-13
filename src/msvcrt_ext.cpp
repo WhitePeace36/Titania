@@ -270,8 +270,8 @@ static CDECL int tt__gcvt_s(char *buf, size_t size, double number, int digits)
     if (digits < 0 || (size_t)digits >= size) {
         buf[0] = 0;
         tt_crt_invalid_parameter();
-        errno = EINVAL;
-        return EINVAL;
+        errno = ERANGE;
+        return ERANGE;
     }
     int fmt_digits = digits > 350 ? 350 : digits;
     int len = snprintf(nullptr, 0, "%.*g", fmt_digits, number);
@@ -292,8 +292,7 @@ static CDECL int tt__gcvt_s(char *buf, size_t size, double number, int digits)
 static CDECL char *tt__gcvt(double number, int digits, char *buf)
 {
     if (!buf) { tt_crt_invalid_parameter(); errno = EINVAL; return nullptr; }
-    if (digits < 0) digits = 0;
-    if (digits > 350) digits = 350;
+    if (digits < 0 || digits >= 349) { tt_crt_invalid_parameter(); errno = ERANGE; return nullptr; }
     sprintf(buf, "%.*g", digits, number);
     const char *dp = crt_decimal_point(nullptr);
     if (dp && dp[0] && dp[0] != '.') {

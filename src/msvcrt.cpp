@@ -620,7 +620,7 @@ static CDECL int tt__heapchk(void) { return -2; /* _HEAPOK */ }
 extern int tt_stack_guard_reset(void);
 static CDECL int tt__resetstkoflw(void) { return tt_stack_guard_reset(); }
 
-static CDECL void *tt_memcpy(void *d, const void *s, size_t n) { return memcpy(d, s, n); }
+static CDECL void *tt_memcpy(void *d, const void *s, size_t n) { return memmove(d, s, n); }
 static CDECL void *tt_memmove(void *d, const void *s, size_t n) { return memmove(d, s, n); }
 static CDECL void *tt_memset(void *d, int c, size_t n) { return memset(d, c, n); }
 static CDECL int tt_memcmp(const void *a, const void *b, size_t n) { return memcmp(a, b, n); }
@@ -756,21 +756,36 @@ static CDECL WCHAR *tt__wgetdcwd(int drive, WCHAR *b, int n)
 }
 static int wcstombs_s_l(size_t *conv, char *d, size_t dn, const WCHAR *s, size_t n, void *loc)
 {
-    if (!s) { if (conv) *conv = 0; if (d && dn) d[0] = 0; return crt_einval(); }
+    if (conv) *conv = 0;
+    if (!s || (!d && dn) || (d && !dn)) { if (d && dn) d[0] = 0; return crt_einval(); }
     unsigned cp = crt_ctype_cp(loc);
+    /* Size query (d == NULL, dn == 0): ignore count (n); in "C" locale return wcslen + 1 without EILSEQ */
+    if (!d) {
+        if (!cp) {
+            if (conv) *conv = tt_wcslen_impl(s) + 1;
+            return 0;
+        }
+        size_t total = 0;
+        for (const WCHAR *p = s; *p; p++) {
+            char b[4]; int l = crt_wc_char(cp, *p, b);
+            if (l < 0) { errno = 42; return 42 /* EILSEQ */; }
+            total += (size_t)l;
+        }
+        if (conv) *conv = total + 1;
+        return 0;
+    }
     std::string u; std::vector<size_t> starts;   /* the locale's encoding (bug: always UTF-8) */
     for (const WCHAR *p = s; *p; p++) {
         char b[4]; int l = crt_wc_char(cp, *p, b);
-        if (l < 0) { if (conv) *conv = (size_t)-1; if (d && dn) d[0] = 0; errno = 42; return 42 /* EILSEQ */; }
+        if (l < 0) { d[0] = 0; errno = 42; return 42 /* EILSEQ */; }
         starts.push_back(u.size()); u.append(b, (size_t)l);
     }
     /* at most n bytes, whole characters only (bug: a UTF-8 sequence could be cut in half) */
     auto whole = [&](size_t k) { if (k >= u.size()) return k; size_t b = 0; for (size_t st : starts) { if (st > k) break; b = st; } return b; };
     if (n != (size_t)-1 && u.size() > n) u.resize(whole(n));
-    if (!d) { if (conv) *conv = u.size() + 1; return 0; }
     if (u.size() + 1 > dn) {
         if (n == (size_t)-1) { size_t k = whole(dn - 1); memcpy(d, u.data(), k); d[k] = 0; if (conv) *conv = k + 1; return 80 /* STRUNCATE */; }
-        d[0] = 0; return ERANGE;
+        d[0] = 0; errno = ERANGE; return ERANGE;
     }
     memcpy(d, u.c_str(), u.size() + 1);
     if (conv) *conv = u.size() + 1;

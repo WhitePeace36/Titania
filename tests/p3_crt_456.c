@@ -532,9 +532,9 @@ int main(int argc, char **argv)
         char gb[32];
         CHECK(p_gcvt(3.14159, 4, gb) == gb && strcmp(gb, "3.142") == 0, "_gcvt: '%s'", gb);
         CHECK(p_gcvt_s(gb, sizeof gb, -42.5, 4) == 0 && strcmp(gb, "-42.5") == 0, "_gcvt_s: '%s'", gb);
-        /* M5: _gcvt_s digits<0 or digits>=size -> EINVAL; formatted overflow -> ERANGE */
-        CHECK(p_gcvt_s(gb, sizeof gb, 1.0, -1) == EINVAL, "M5 _gcvt_s digits<0 -> EINVAL");
-        CHECK(p_gcvt_s(gb, 3, 12345.0, 5) == EINVAL, "M5 _gcvt_s digits>=size -> EINVAL");
+        /* Win11 26100 ucrtbase/msvcrt _gcvt_s: (size_t)digits >= size (incl. digits < 0) -> ERANGE */
+        CHECK(p_gcvt_s(gb, sizeof gb, 1.0, -1) == ERANGE, "M5 _gcvt_s digits<0 -> ERANGE");
+        CHECK(p_gcvt_s(gb, 3, 12345.0, 5) == ERANGE, "M5 _gcvt_s digits>=size -> ERANGE");
         CHECK(p_gcvt_s(gb, 4, 12345.0, 2) == ERANGE, "M5 _gcvt_s formatted len>=size -> ERANGE");
 
         /* __STRINGTOLD and $I10_OUTPUT */

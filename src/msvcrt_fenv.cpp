@@ -114,8 +114,8 @@ unsigned control87(unsigned nw, unsigned mask)
 #else
     unsigned x, s;
     control_both(nw, mask, &x, &s);
-    /* the SSE word has no precision/infinity bits; differing masks/rounding are ambiguous */
-    if ((x & (MCW_EM | MCW_RC)) != (s & (MCW_EM | MCW_RC))) x |= EM_AMBIGUOUS;
+    /* the SSE word has no precision/infinity bits; differing masks/rounding are ambiguous (x86 returns x87 | sse | _EM_AMBIGUOUS) */
+    if ((x & (MCW_EM | MCW_RC)) != (s & (MCW_EM | MCW_RC))) x |= s | EM_AMBIGUOUS;
     return x | (s & MCW_DN);
 #endif
 }
