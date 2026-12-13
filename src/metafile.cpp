@@ -658,7 +658,7 @@ static WINAPI HGDIOBJ tt_CloseMetaFile(HDC h) { return close_recording(h, false)
 /* rect: the picture's frame in .01 mm (NULL: from what is drawn); desc: "app\0title\0\0" */
 static WINAPI HDC tt_CreateEnhMetaFileW(HDC ref, const WCHAR *file, const RECT *r, const WCHAR *desc)
 {
-    if (ref && !gdi_get_dc(ref)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+    if (ref && !gdi_get_dc(ref)) return nullptr;
     gdi_mf *m = new_recorder(true, ref);
     m->file = w16(file);
     if (r) { m->frame = *r; m->have_frame = true; }
@@ -781,6 +781,7 @@ static WINAPI HGDIOBJ tt_CopyEnhMetaFileA(HGDIOBJ h, const char *file) { std::u1
 static WINAPI HGDIOBJ tt_GetMetaFileW(const WCHAR *file)
 {
     bytes d;
+    if (file && !file[0]) { tt_set_last_error(ERROR_INVALID_NAME); return nullptr; }
     if (!file || !read_file(file, &d)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return nullptr; }
     if (d.size() >= 22 && get32(d.data()) == 0x9AC6CDD7) d.erase(d.begin(), d.begin() + 22);
     if (!valid_wmf(d.data(), d.size())) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
@@ -790,6 +791,7 @@ static WINAPI HGDIOBJ tt_GetMetaFileA(const char *file) { std::u16string f = a16
 static WINAPI HGDIOBJ tt_GetEnhMetaFileW(const WCHAR *file)
 {
     bytes d;
+    if (file && !file[0]) { tt_set_last_error(ERROR_INVALID_NAME); return nullptr; }
     if (!file || !read_file(file, &d)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return nullptr; }
     if (!valid_emf(d.data(), d.size())) { tt_set_last_error(ERROR_INVALID_DATA); return nullptr; }
     return add_mf(G_ENHMETAFILE, std::move(d));
@@ -1004,7 +1006,7 @@ typedef int (WINAPI *mfenumproc_t)(HDC, HGDIOBJ *, const BYTE *, int, LPARAM);
 static BOOL enum_wmf(HDC h, HGDIOBJ hmf, mfenumproc_t fn, LPARAM lp)
 {
     bytes d;
-    { gdi_guard g; mf_obj *m = get_mf(hmf, G_METAFILE); if (!m) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } d = m->data; }
+    { gdi_guard g; mf_obj *m = get_mf(hmf, G_METAFILE); if (!m) return FALSE; d = m->data; }
     UINT nobjs = get16(&d[10]);
     std::vector<HGDIOBJ> table(nobjs + 1, nullptr);
     const gdi_fns &g = fns();
@@ -1033,7 +1035,7 @@ static WINAPI BOOL tt_EnumMetaFile(HDC h, HGDIOBJ hmf, mfenumproc_t fn, LPARAM l
 }
 static WINAPI BOOL tt_PlayMetaFile(HDC h, HGDIOBJ hmf)
 {
-    if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    { gdi_guard g; if (!gdi_get_dc(h)) return FALSE; if (!get_mf(hmf, G_METAFILE)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } }
     return enum_wmf(h, hmf, play_wmf_proc, 0);
 }
 

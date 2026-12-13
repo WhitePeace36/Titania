@@ -827,12 +827,13 @@ static void describe(int i, PFD *p)
 }
 static HWND format_window(HDC dc) { return tt_gdi_dc_window(dc); }
 
+static bool valid_dc(HDC dc);
 static WINAPI int tt_wglDescribePixelFormat(HDC dc, int i, UINT n, PFD *p)
 {
+    if (!valid_dc(dc)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (!gl_ready()) return 0;
     if (!p) return (int)fmts.size();
     if (i < 1 || i > (int)fmts.size() || n < sizeof(PFD)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    (void)dc;
     describe(i, p);
     return (int)fmts.size();
 }

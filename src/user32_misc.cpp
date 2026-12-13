@@ -516,8 +516,9 @@ static WINAPI BOOL tt_ChangeWindowMessageFilter(UINT m, DWORD f) { (void)m; if (
  * never written and any size or action accepted */
 static WINAPI BOOL tt_ChangeWindowMessageFilterEx(HWND h, UINT m, DWORD a, void *s)
 {
-    (void)h; (void)m;
-    if (a > 2 || (s && *(DWORD *)s != 8)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    (void)m;
+    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (a > 2 || (s && (!tt_mem_writable(s, 8) || *(DWORD *)s != 8))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (s) ((DWORD *)s)[1] = 0;
     return TRUE;
 }
@@ -1386,8 +1387,16 @@ static WINAPI BOOL tt_AttachThreadInput(DWORD from, DWORD to, BOOL attach)
     tt_set_last_error(ERROR_INVALID_PARAMETER);
     return FALSE;
 }
-static WINAPI BOOL tt_InvalidateRgn(HWND h, HANDLE rgn, BOOL erase) { return tt_RedrawWindow(h, NULL, rgn, RDW_INVALIDATE_ | (erase ? RDW_ERASE_ : 0)); }
-static WINAPI BOOL tt_ValidateRgn(HWND h, HANDLE rgn) { return tt_RedrawWindow(h, NULL, rgn, RDW_VALIDATE_ | RDW_NOCHILDREN_); }
+static WINAPI BOOL tt_InvalidateRgn(HWND h, HANDLE rgn, BOOL erase)
+{
+    if (!h || !tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    return tt_RedrawWindow(h, NULL, rgn, RDW_INVALIDATE_ | (erase ? RDW_ERASE_ : 0));
+}
+static WINAPI BOOL tt_ValidateRgn(HWND h, HANDLE rgn)
+{
+    if (!h || !tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    return tt_RedrawWindow(h, NULL, rgn, RDW_VALIDATE_ | RDW_NOCHILDREN_);
+}
 /* SubtractRect: a minus b when the rest is still a rectangle, else a itself */
 static WINAPI BOOL tt_SubtractRect(RECT *d, const RECT *a, const RECT *b)
 {

@@ -616,7 +616,7 @@ HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int c
         uintptr_t id = (uintptr_t)name;
         if (icon && id >= 32512 && id <= 32518) return stock_icon((WORD)id, cx, cy, flags);
         if (id >= 32512 && id < 32700) return (HANDLE)id;
-        tt_set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND_);
+        tt_set_last_error(icon ? 1813u /* ERROR_RESOURCE_TYPE_NOT_FOUND */ : ERROR_RESOURCE_NAME_NOT_FOUND_);
         return nullptr;
     }
     if (flags & LR_SHARED) if (HICON h = find_shared(m, name, icon, cx, cy)) return h;
@@ -627,14 +627,14 @@ HANDLE tt_cursoricon_load(HINSTANCE inst, LPCWSTR name, UINT type, int cx, int c
         int id = tt_LookupIconIdFromDirectoryEx(grp, icon, cx, cy, flags);
         DWORD isz = 0;
         const BYTE *img = id ? resource(m, (LPCWSTR)(uintptr_t)id, (LPCWSTR)(uintptr_t)(icon ? 3 : 1), &isz) : nullptr;
-        if (!img) { tt_set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND_); return nullptr; }
+        if (!img) return nullptr;
         h = from_resource_bits(img, isz, icon, cx, cy, flags);
     } else if (!icon) {                                       /* animated cursors */
         DWORD asz = 0;
         const BYTE *ani = resource(m, name, (LPCWSTR)(uintptr_t)21 /* RT_ANICURSOR */, &asz);
-        if (!ani) { tt_set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND_); return nullptr; }
+        if (!ani) return nullptr;
         h = from_file_data(ani, asz, false, cx, cy, flags);
-    } else { tt_set_last_error(ERROR_RESOURCE_NAME_NOT_FOUND_); return nullptr; }
+    } else { return nullptr; }
     if (icon_ref o = get_icon(h)) {
         pthread_mutex_lock(&icons_lock);
         o->module = m;

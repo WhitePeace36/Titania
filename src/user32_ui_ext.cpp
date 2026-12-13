@@ -150,19 +150,17 @@ static WINAPI BOOL tt_AnyPopup(void)
 
 static WINAPI UINT tt_ArrangeIconicWindows(HWND hWnd)
 {
-    typedef HWND (WINAPI *gdw_t)(void);
     typedef BOOL (WINAPI *gcr_t)(HWND, RECT *);
     typedef BOOL (WINAPI *ecw_t)(HWND, BOOL (WINAPI *)(HWND, LPARAM), LPARAM);
     typedef BOOL (WINAPI *swp_t)(HWND, HWND, int, int, int, int, UINT);
     typedef int (WINAPI *gsm_t)(int);
-    static void *s1, *s2, *s3, *s4, *s5;
-    auto pGdw = u_fn<gdw_t>(&s1, "user32", "GetDesktopWindow");
+    static void *s2, *s3, *s4, *s5;
     auto pGcr = u_fn<gcr_t>(&s2, "user32", "GetClientRect");
     auto pEcw = u_fn<ecw_t>(&s3, "user32", "EnumChildWindows");
     auto pSwp = u_fn<swp_t>(&s4, "user32", "SetWindowPos");
     auto pGsm = u_fn<gsm_t>(&s5, "user32", "GetSystemMetrics");
-    if (!hWnd && pGdw) hWnd = pGdw();
-    if (!tt_window_get(hWnd) || !pGcr || !pEcw || !pSwp) return 0;
+    if (!tt_window_get(hWnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (!pGcr || !pEcw || !pSwp) return 0;
     RECT cr = {};
     pGcr(hWnd, &cr);
     int cw = pGsm ? pGsm(47 /* SM_CXMINSPACING */) : 160;
@@ -229,6 +227,7 @@ static WINAPI WORD tt_CascadeWindows(HWND hwndParent, UINT wHow, const RECT *lpR
     auto pSwp = u_fn<swp_t>(&s3, "user32", "SetWindowPos");
     auto pGsm = u_fn<gsm_t>(&s4, "user32", "GetSystemMetrics");
     if (!hwndParent && pGdw) hwndParent = pGdw();
+    else if (hwndParent && !tt_window_get(hwndParent)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     RECT rc = { 0, 0, 800, 600 };
     if (lpRect && tt_mem_readable(lpRect, sizeof(RECT))) rc = *lpRect;
     else if (pGcr) pGcr(hwndParent, &rc);
@@ -259,6 +258,7 @@ static WINAPI WORD tt_TileWindows(HWND hwndParent, UINT wHow, const RECT *lpRect
     auto pGcr = u_fn<gcr_t>(&s2, "user32", "GetClientRect");
     auto pSwp = u_fn<swp_t>(&s3, "user32", "SetWindowPos");
     if (!hwndParent && pGdw) hwndParent = pGdw();
+    else if (hwndParent && !tt_window_get(hwndParent)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     RECT rc = { 0, 0, 800, 600 };
     if (lpRect && tt_mem_readable(lpRect, sizeof(RECT))) rc = *lpRect;
     else if (pGcr) pGcr(hwndParent, &rc);
@@ -564,6 +564,7 @@ BOOL dlg_dir_select_impl(HWND hDlg, std::u16string &out, int idCtl, bool combo)
 
 static WINAPI int tt_DlgDirListW(HWND hDlg, LPWSTR lpPathSpec, int nIDListBox, int nIDStaticPath, UINT uFileType)
 {
+    if (!tt_window_get(hDlg)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     std::u16string sp = lpPathSpec ? std::u16string((const char16_t *)lpPathSpec) : u"";
     int r = dlg_dir_list_impl(hDlg, sp, nIDListBox, nIDStaticPath, uFileType, false);
     if (r && lpPathSpec) copy_wstr_trunc(lpPathSpec, (int)sp.size() + 1, sp);
@@ -571,6 +572,7 @@ static WINAPI int tt_DlgDirListW(HWND hDlg, LPWSTR lpPathSpec, int nIDListBox, i
 }
 static WINAPI int tt_DlgDirListA(HWND hDlg, LPSTR lpPathSpec, int nIDListBox, int nIDStaticPath, UINT uFileType)
 {
+    if (!tt_window_get(hDlg)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     std::u16string sp = lpPathSpec ? acp_to_u16(lpPathSpec) : u"";
     int r = dlg_dir_list_impl(hDlg, sp, nIDListBox, nIDStaticPath, uFileType, false);
     if (r && lpPathSpec) { std::string a = u16_to_acp(sp); copy_astr_trunc(lpPathSpec, (int)a.size() + 1, a); }
@@ -578,6 +580,7 @@ static WINAPI int tt_DlgDirListA(HWND hDlg, LPSTR lpPathSpec, int nIDListBox, in
 }
 static WINAPI int tt_DlgDirListComboBoxW(HWND hDlg, LPWSTR lpPathSpec, int nIDComboBox, int nIDStaticPath, UINT uFileType)
 {
+    if (!tt_window_get(hDlg)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     std::u16string sp = lpPathSpec ? std::u16string((const char16_t *)lpPathSpec) : u"";
     int r = dlg_dir_list_impl(hDlg, sp, nIDComboBox, nIDStaticPath, uFileType, true);
     if (r && lpPathSpec) copy_wstr_trunc(lpPathSpec, (int)sp.size() + 1, sp);
@@ -585,6 +588,7 @@ static WINAPI int tt_DlgDirListComboBoxW(HWND hDlg, LPWSTR lpPathSpec, int nIDCo
 }
 static WINAPI int tt_DlgDirListComboBoxA(HWND hDlg, LPSTR lpPathSpec, int nIDComboBox, int nIDStaticPath, UINT uFileType)
 {
+    if (!tt_window_get(hDlg)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     std::u16string sp = lpPathSpec ? acp_to_u16(lpPathSpec) : u"";
     int r = dlg_dir_list_impl(hDlg, sp, nIDComboBox, nIDStaticPath, uFileType, true);
     if (r && lpPathSpec) { std::string a = u16_to_acp(sp); copy_astr_trunc(lpPathSpec, (int)a.size() + 1, a); }
@@ -592,6 +596,7 @@ static WINAPI int tt_DlgDirListComboBoxA(HWND hDlg, LPSTR lpPathSpec, int nIDCom
 }
 static WINAPI BOOL tt_DlgDirSelectExW(HWND hDlg, LPWSTR lpString, int chCount, int idListBox)
 {
+    if (!tt_window_get(hDlg)) { tt_set_last_error(1421 /* ERROR_CONTROL_ID_NOT_FOUND */); return FALSE; }
     std::u16string out;
     BOOL is_dir = dlg_dir_select_impl(hDlg, out, idListBox, false);
     copy_wstr_trunc(lpString, chCount, out);
@@ -599,6 +604,7 @@ static WINAPI BOOL tt_DlgDirSelectExW(HWND hDlg, LPWSTR lpString, int chCount, i
 }
 static WINAPI BOOL tt_DlgDirSelectExA(HWND hDlg, LPSTR lpString, int chCount, int idListBox)
 {
+    if (!tt_window_get(hDlg)) { tt_set_last_error(1421 /* ERROR_CONTROL_ID_NOT_FOUND */); return FALSE; }
     std::u16string out;
     BOOL is_dir = dlg_dir_select_impl(hDlg, out, idListBox, false);
     copy_astr_trunc(lpString, chCount, u16_to_acp(out));
@@ -606,6 +612,7 @@ static WINAPI BOOL tt_DlgDirSelectExA(HWND hDlg, LPSTR lpString, int chCount, in
 }
 static WINAPI BOOL tt_DlgDirSelectComboBoxExW(HWND hDlg, LPWSTR lpString, int cchOut, int idComboBox)
 {
+    if (!tt_window_get(hDlg)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     std::u16string out;
     BOOL is_dir = dlg_dir_select_impl(hDlg, out, idComboBox, true);
     copy_wstr_trunc(lpString, cchOut, out);
@@ -613,6 +620,7 @@ static WINAPI BOOL tt_DlgDirSelectComboBoxExW(HWND hDlg, LPWSTR lpString, int cc
 }
 static WINAPI BOOL tt_DlgDirSelectComboBoxExA(HWND hDlg, LPSTR lpString, int cchOut, int idComboBox)
 {
+    if (!tt_window_get(hDlg)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     std::u16string out;
     BOOL is_dir = dlg_dir_select_impl(hDlg, out, idComboBox, true);
     copy_astr_trunc(lpString, cchOut, u16_to_acp(out));
@@ -623,10 +631,14 @@ static WINAPI BOOL tt_DlgDirSelectComboBoxExA(HWND hDlg, LPSTR lpString, int cch
 
 static WINAPI BOOL tt_DrawAnimatedRects(HWND hwnd, int idAni, const RECT *lprcFrom, const RECT *lprcTo)
 {
-    (void)hwnd;
-    if (idAni != 3 /* IDANI_CAPTION */ || !lprcFrom || !lprcTo ||
-        !tt_mem_readable(lprcFrom, sizeof(RECT)) || !tt_mem_readable(lprcTo, sizeof(RECT)))
+    if (hwnd && !tt_window_get(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!lprcFrom || !lprcTo ||
+        !tt_mem_readable(lprcFrom, sizeof(RECT)) || !tt_mem_readable(lprcTo, sizeof(RECT))) {
+        tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
+    }
+    if (!hwnd) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (idAni != 3 /* IDANI_CAPTION */) return FALSE;
     return TRUE;
 }
 
@@ -663,7 +675,11 @@ static WINAPI HICON tt_InternalGetWindowIcon(HWND hwnd, UINT iconType)
 
 static WINAPI BOOL tt_DrawCaptionTempW(HWND hwnd, HDC hdc, const RECT *rect, HFONT hFont, HICON hIcon, LPCWSTR str, UINT uFlags)
 {
-    if (!hdc || !rect || !tt_mem_readable(rect, sizeof(RECT))) return FALSE;
+    typedef DWORD (WINAPI *got_t)(HGDIOBJ);
+    static void *s_got;
+    auto pGot = u_fn<got_t>(&s_got, "gdi32", "GetObjectType");
+    if (!hdc || (pGot && !pGot((HGDIOBJ)hdc))) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!rect || !tt_mem_readable(rect, sizeof(RECT))) return FALSE;
     typedef HBRUSH (WINAPI *gscb_t)(int);
     typedef DWORD (WINAPI *gsc_t)(int);
     typedef int (WINAPI *fr_t)(HDC, const RECT *, HBRUSH);
@@ -723,6 +739,7 @@ static WINAPI BOOL tt_DrawCaption(HWND hwnd, HDC hdc, const RECT *lprect, UINT f
 
 static WINAPI DWORD tt_CalcMenuBar(HWND hwnd, DWORD left, DWORD right, DWORD top, RECT *rect)
 {
+    if (!tt_window_get(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     typedef HMENU (WINAPI *gm_t)(HWND);
     typedef int (WINAPI *gsm_t)(int);
     static void *s1, *s2;
@@ -764,7 +781,8 @@ static WINAPI DWORD tt_DrawMenuBarTemp(HWND hwnd, HDC hdc, RECT *rect, HMENU hMe
 
 static WINAPI int tt_ExcludeUpdateRgn(HDC hDC, HWND hWnd)
 {
-    if (!hDC || !tt_window_get(hWnd)) return 0 /* ERROR */;
+    if (!tt_window_get(hWnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0 /* ERROR */; }
+    if (!hDC) return 0 /* ERROR */;
     typedef HGDIOBJ (WINAPI *crr_t)(int, int, int, int);
     typedef int (WINAPI *gur_t)(HWND, HGDIOBJ, BOOL);
     typedef int (WINAPI *escr_t)(HDC, HGDIOBJ, int);
@@ -856,6 +874,10 @@ static_assert(sizeof(ALTTABINFO_) == 40, "ALTTABINFO layout");
 
 static WINAPI BOOL tt_GetAltTabInfoW(HWND hwnd, int iItem, ALTTABINFO_ *pati, LPWSTR pszItemText, UINT cchItemText)
 {
+    if (!tt_window_get(hwnd)) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
     if (!pati || !tt_mem_writable(pati, sizeof(ALTTABINFO_)) || pati->cbSize != sizeof(ALTTABINFO_)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
@@ -1406,9 +1428,16 @@ static WINAPI HWND tt_GetProgmanWindow(void) { tt::ScopedLock l(uext_lock); retu
 static WINAPI HWND tt_SetProgmanWindow(HWND hwnd) { tt::ScopedLock l(uext_lock); g_progman_hwnd = hwnd; return hwnd; }
 static WINAPI HWND tt_GetTaskmanWindow(void) { tt::ScopedLock l(uext_lock); return g_taskman_hwnd; }
 static WINAPI HWND tt_SetTaskmanWindow(HWND hwnd) { tt::ScopedLock l(uext_lock); g_taskman_hwnd = hwnd; return hwnd; }
-static WINAPI BOOL tt_SetShellWindow(HWND hwnd) { tt::ScopedLock l(uext_lock); g_shell_hwnd = hwnd; return TRUE; }
+static WINAPI BOOL tt_SetShellWindow(HWND hwnd)
+{
+    if (!tt_window_get(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    tt::ScopedLock l(uext_lock);
+    g_shell_hwnd = hwnd;
+    return TRUE;
+}
 static WINAPI BOOL tt_SetShellWindowEx(HWND hwndShell, HWND hwndListView)
 {
+    if (!tt_window_get(hwndShell)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     tt::ScopedLock l(uext_lock);
     g_shell_hwnd = hwndShell;
     g_shell_lv_hwnd = hwndListView;

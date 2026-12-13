@@ -397,16 +397,21 @@ static LRESULT sbm(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 }
 static WINAPI int tt_SetScrollInfo(HWND h, int bar, const SCROLLINFO_ *si, BOOL redraw_now)
 {
+    if (!si) return 0;
+    UI("user32", GetDesktopWindow, HWND (WINAPI *)(void));
+    if (h == GetDesktopWindow_()) return 0;
+    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     if (bar == SB_CTL) return (int)sbm(h, 0x00E9 /* SBM_SETSCROLLINFO */, (WPARAM)redraw_now, (LPARAM)si);
     if (bar < 0 || bar > 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     return set_info(h, bar, si, redraw_now);
 }
 static BOOL get_info(HWND h, int bar, SCROLLINFO_ *si)
 {
-    if (!si) return FALSE;
+    if (!si) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     UI("user32", GetDesktopWindow, HWND (WINAPI *)(void));
     if (h == GetDesktopWindow_()) return FALSE;
     if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!tt_mem_readable(si, sizeof(DWORD) * 2)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (si->fMask & ~(SIF_ALL | SIF_DISABLENOSCROLL | SIF_RETURNPREV)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
@@ -591,8 +596,10 @@ static WINAPI BOOL tt_ScrollDC(HDC dc, int dx, int dy, const RECT *scroll, const
     UI("gdi32", GetRgnBox, int (WINAPI *)(HANDLE, RECT *));
     UI("gdi32", DeleteObject, BOOL (WINAPI *)(HANDLE));
     UI("user32", IntersectRect, BOOL (WINAPI *)(RECT *, const RECT *, const RECT *));
+    if ((scroll && !tt_mem_readable(scroll, sizeof(RECT))) || (clip && !tt_mem_readable(clip, sizeof(RECT))) ||
+        (upd && !tt_mem_writable(upd, sizeof(RECT)))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     RECT box;
-    if (!dc || GetClipBox_(dc, &box) == 0 /* ERROR */) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!dc || GetClipBox_(dc, &box) == 0 /* ERROR */) return FALSE;
     RECT src = scroll ? *scroll : box, cl = clip ? *clip : src;
     RECT moved; if (!IntersectRect_(&moved, &src, &cl)) moved = {};
     RECT dst = { moved.left + dx, moved.top + dy, moved.right + dx, moved.bottom + dy };

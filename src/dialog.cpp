@@ -787,7 +787,7 @@ const void *find_template(HINSTANCE inst, LPCWSTR name, bool ansi_name, size_t *
     FN("kernel32", void *(WINAPI *)(HANDLE), LockResource);
     FN("kernel32", DWORD (WINAPI *)(HINSTANCE, HANDLE), SizeofResource);
     HANDLE res = ansi_name ? FindResourceA_(inst, (LPCSTR)name, (LPCSTR)(ULONG_PTR)5) : FindResourceW_(inst, name, (LPCWSTR)(ULONG_PTR)5 /* RT_DIALOG */);
-    if (!res) { tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return nullptr; }
+    if (!res) return nullptr;
     HANDLE g = LoadResource_(inst, res);
     if (!g) return nullptr;
     if (size) *size = (size_t)SizeofResource_(inst, res);
@@ -1020,10 +1020,10 @@ static WINAPI BOOL tt_CheckRadioButton(HWND dlg, int first, int last, int check)
 }
 static WINAPI BOOL tt_MapDialogRect(HWND h, RECT *r)
 {
-    if (!r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     dlg_ref dr = info(h);
     dialog *d = dr.get();
     if (!d) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     r->left = dlu_x(d, r->left); r->right = dlu_x(d, r->right);
     r->top = dlu_y(d, r->top); r->bottom = dlu_y(d, r->bottom);
     return TRUE;

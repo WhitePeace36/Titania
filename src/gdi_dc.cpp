@@ -58,7 +58,7 @@ static WINAPI HDC tt_CreateCompatibleDC(HDC ref)
 {
     gdi_guard g;
     gdi_dc *rdc = ref ? gdi_get_dc(ref) : nullptr;
-    if (ref && (!rdc || rdc->type == G_METADC)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+    if (ref && (!rdc || rdc->type == G_METADC)) return nullptr;
     gdi_dc *dc = new_dc(0);
     if (rdc) dc->monitor = rdc->monitor;
     dc->surface = default_bitmap;
@@ -371,7 +371,7 @@ static WINAPI BOOL tt_SetMiterLimit(HDC h, float l, float *old)
     dc->s.miter = l;
     return TRUE;
 }
-static WINAPI BOOL tt_GetMiterLimit(HDC h, float *l) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || !l) return FALSE; *l = dc->s.miter; return TRUE; }
+static WINAPI BOOL tt_GetMiterLimit(HDC h, float *l) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || !l) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } *l = dc->s.miter; return TRUE; }
 static WINAPI BOOL tt_GetBrushOrgEx(HDC h, POINT *p) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc || !p) return FALSE; *p = dc->s.brush_org; return TRUE; }
 static WINAPI BOOL tt_SetBrushOrgEx(HDC h, int x, int y, POINT *old) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; if (old) *old = dc->s.brush_org; dc->s.brush_org = { x, y }; return TRUE; }
 static WINAPI BOOL tt_SetTextJustification(HDC h, int extra, int count) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; dc->s.break_extra = extra; dc->s.break_count = count; return TRUE; }
@@ -434,6 +434,7 @@ RECT gdi_rect_to_dev(const gdi_dc *dc, const RECT *lr)
 }
 static WINAPI BOOL tt_LPtoDP(HDC h, POINT *pts, int n)
 {
+    if (n == 0) return TRUE;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts) return FALSE;
     for (int i = 0; i < n; i++) { double x, y; gdi_lp_to_dp(dc, pts[i].x, pts[i].y, &x, &y); pts[i].x = (LONG)rnd(x); pts[i].y = (LONG)rnd(y); }
@@ -441,8 +442,9 @@ static WINAPI BOOL tt_LPtoDP(HDC h, POINT *pts, int n)
 }
 static WINAPI BOOL tt_DPtoLP(HDC h, POINT *pts, int n)
 {
+    if (n == 0) return TRUE;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !pts) return FALSE;
+    if (!dc || !pts) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     for (int i = 0; i < n; i++) { double x, y; gdi_dp_to_lp(dc, pts[i].x, pts[i].y, &x, &y); pts[i].x = (LONG)rnd(x); pts[i].y = (LONG)rnd(y); }
     return TRUE;
 }
@@ -947,6 +949,11 @@ static WINAPI HGDIOBJ tt_SelectObject(HDC h, HGDIOBJ obj)
 }
 static WINAPI HGDIOBJ tt_GetCurrentObject(HDC h, UINT type)
 {
+    if (type != G_PEN && type != G_EXTPEN && type != G_BRUSH && type != G_FONT &&
+        type != G_PAL && type != G_BITMAP && type != 14) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return nullptr;
@@ -958,7 +965,6 @@ static WINAPI HGDIOBJ tt_GetCurrentObject(HDC h, UINT type)
     case G_BITMAP: return dc->kind == 0 ? dc->s.bitmap : nullptr;
     case 14: return tt_gdi_get_colorspace(dc->handle); /* OBJ_COLORSPACE */
     }
-    tt_set_last_error(ERROR_INVALID_PARAMETER);
     return nullptr;
 }
 static WINAPI HGDIOBJ tt_SelectPalette(HDC h, HGDIOBJ pal, BOOL bg)

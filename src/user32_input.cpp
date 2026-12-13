@@ -843,12 +843,15 @@ static HANDLE load_bitmap(HINSTANCE inst, LPCWSTR name, int cx, int cy, UINT fla
     } else if (!inst && (uintptr_t)name >= 32734 && (uintptr_t)name <= 32767) {
         static const uint32_t zeros[16 * 16] = {};
         b = ((HANDLE (WINAPI *)(int, int, UINT, UINT, const void *))tt_builtin_lookup("gdi32", "CreateBitmap"))(16, 16, 1, 32, zeros);
+    } else if (!inst) {
+        tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */);
+        return NULL;
     } else {
         typedef HANDLE (WINAPI *find_t)(HMODULE, LPCWSTR, LPCWSTR);
         typedef HANDLE (WINAPI *load_t)(HMODULE, HANDLE);
         typedef DWORD (WINAPI *size_t_)(HMODULE, HANDLE);
         HANDLE r = ((find_t)tt_builtin_lookup("kernel32", "FindResourceW"))((HMODULE)inst, name, (LPCWSTR)(uintptr_t)2 /* RT_BITMAP */);
-        if (!r) { tt_set_last_error(1814 /* ERROR_RESOURCE_NAME_NOT_FOUND */); return NULL; }
+        if (!r) return NULL;
         const BYTE *data = (const BYTE *)((load_t)tt_builtin_lookup("kernel32", "LoadResource"))((HMODULE)inst, r);
         DWORD size = ((size_t_)tt_builtin_lookup("kernel32", "SizeofResource"))((HMODULE)inst, r);
         b = data ? dib_to_bitmap(data, size, dib_section) : NULL;

@@ -209,12 +209,12 @@ static WINAPI HANDLE tt_CreateColorSpaceA(const LOGCOLORSPACEA_ *lplcs)
 
 static WINAPI BOOL tt_DeleteColorSpace(HANDLE hcs)
 {
-    if (!hcs || hcs == (HANDLE)&stock_srgb_cs) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!hcs || hcs == (HANDLE)&stock_srgb_cs) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     color_space_obj *obj = nullptr;
     {
         tt::ScopedLock l(gdi_ext_lock);
         auto it = cs_table.find(hcs);
-        if (it == cs_table.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (it == cs_table.end()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         obj = it->second;
         cs_table.erase(it);
         for (auto &kv : dc_cs_map)
@@ -278,7 +278,11 @@ extern "C" void tt_gdi_ext_dc_erase(HDC hdc)
 
 static WINAPI BOOL tt_GetLogColorSpaceW(HANDLE hcs, LOGCOLORSPACEW_ *lpBuffer, DWORD nSize)
 {
-    if (!hcs || !lpBuffer || nSize < sizeof(LOGCOLORSPACEW_) || !tt_mem_writable(lpBuffer, sizeof(LOGCOLORSPACEW_))) {
+    if (nSize < sizeof(LOGCOLORSPACEW_)) {
+        tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */);
+        return FALSE;
+    }
+    if (!hcs || !lpBuffer || !tt_mem_writable(lpBuffer, sizeof(LOGCOLORSPACEW_))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -289,14 +293,18 @@ static WINAPI BOOL tt_GetLogColorSpaceW(HANDLE hcs, LOGCOLORSPACEW_ *lpBuffer, D
         auto it = cs_table.find(hcs);
         if (it != cs_table.end()) obj = it->second;
     }
-    if (!obj) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!obj) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *lpBuffer = obj->lcs;
     return TRUE;
 }
 
 static WINAPI BOOL tt_GetLogColorSpaceA(HANDLE hcs, LOGCOLORSPACEA_ *lpBuffer, DWORD nSize)
 {
-    if (!hcs || !lpBuffer || nSize < sizeof(LOGCOLORSPACEA_) || !tt_mem_writable(lpBuffer, sizeof(LOGCOLORSPACEA_))) {
+    if (nSize < sizeof(LOGCOLORSPACEA_)) {
+        tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */);
+        return FALSE;
+    }
+    if (!hcs || !lpBuffer || !tt_mem_writable(lpBuffer, sizeof(LOGCOLORSPACEA_))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -493,10 +501,7 @@ static WINAPI BOOL tt_EnableEUDC(BOOL enable)
 
 static WINAPI BOOL tt_FontIsLinked(HDC hdc)
 {
-    if (!valid_dc(hdc)) {
-        tt_set_last_error(ERROR_INVALID_HANDLE);
-        return FALSE;
-    }
+    if (!valid_dc(hdc)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!__atomic_load_n(&g_eudc_enabled, __ATOMIC_ACQUIRE))
         return FALSE;
     typedef int (WINAPI *gtfw_t)(HDC, int, WCHAR *);
@@ -768,7 +773,7 @@ static WINAPI DWORD tt_GetGlyphOutline(HDC hdc, UINT uChar, UINT fuFormat, void 
 
 static WINAPI BOOL tt_MirrorRgn(HWND hwnd, HGDIOBJ hrgn)
 {
-    if (!tt_window_get(hwnd) || !hrgn) return FALSE;
+    if (!tt_window_get(hwnd) || !hrgn) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     typedef BOOL (WINAPI *gwr_t)(HWND, RECT *);
     typedef DWORD (WINAPI *grd_t)(HGDIOBJ, DWORD, void *);
     typedef HGDIOBJ (WINAPI *crr_t)(int, int, int, int);

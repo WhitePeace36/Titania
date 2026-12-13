@@ -796,7 +796,7 @@ static WINAPI BOOL tt_Rectangle(HDC h, int l, int t, int r, int b)
 static WINAPI BOOL tt_Ellipse(HDC h, int l, int t, int r, int b)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return FALSE;
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (dc->mf) { tt_mf_rect(dc, MF_ELLIPSE, l, t, r, b); return TRUE; }
     if (recording(dc)) {
         double dl, dt, dr, db;
@@ -819,7 +819,7 @@ static WINAPI BOOL tt_Ellipse(HDC h, int l, int t, int r, int b)
 static WINAPI BOOL tt_RoundRect(HDC h, int l, int t, int r, int b, int ew, int eh)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return FALSE;
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (dc->mf) { tt_mf_roundrect(dc, l, t, r, b, ew, eh); return TRUE; }
     if (recording(dc)) {
         double dl, dt, dr, db;
@@ -893,7 +893,7 @@ static WINAPI BOOL tt_RoundRect(HDC h, int l, int t, int r, int b, int ew, int e
 static BOOL arc_shape(HDC h, int l, int t, int r, int b, int xs, int ys, int xe, int ye, int kind)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return FALSE;
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (dc->mf && kind < 3) { tt_mf_arc(dc, kind == 0 ? MF_ARC : kind == 1 ? MF_CHORD : MF_PIE, l, t, r, b, xs, ys, xe, ye); return TRUE; }
     if (l > r) std::swap(l, r);
     if (t > b) std::swap(t, b);
@@ -941,7 +941,7 @@ static WINAPI BOOL tt_ArcTo(HDC h, int l, int t, int r, int b, int xs, int ys, i
 static WINAPI BOOL tt_AngleArc(HDC h, int x, int y, DWORD radius, float start, float sweep)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return FALSE;
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     double rr = radius, a0 = start * M_PI / 180.0, sw = sweep * M_PI / 180.0;
     if (recording(dc)) {
         path_ensure_fig(dc);
@@ -961,22 +961,24 @@ static WINAPI BOOL tt_AngleArc(HDC h, int x, int y, DWORD radius, float start, f
 static WINAPI BOOL tt_BeginPath(HDC h)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return FALSE;
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     dc->path = gdi_path(); dc->path.open = true;
     return TRUE;
 }
 static WINAPI BOOL tt_EndPath(HDC h)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !dc->path.open) { tt_set_last_error(ERROR_CAN_NOT_COMPLETE); return FALSE; }
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!dc->path.open) { tt_set_last_error(ERROR_CAN_NOT_COMPLETE); return FALSE; }
     dc->path.open = false; dc->path.closed = true;
     return TRUE;
 }
-static WINAPI BOOL tt_AbortPath(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) return FALSE; dc->path = gdi_path(); return TRUE; }
+static WINAPI BOOL tt_AbortPath(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } dc->path = gdi_path(); return TRUE; }
 static WINAPI BOOL tt_CloseFigure(HDC h)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !dc->path.open) { tt_set_last_error(ERROR_CAN_NOT_COMPLETE); return FALSE; }
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!dc->path.open) { tt_set_last_error(ERROR_CAN_NOT_COMPLETE); return FALSE; }
     if (!dc->path.type.empty()) { dc->path.type.back() |= 1; path_mark_closed(dc); }
     return TRUE;
 }
@@ -990,7 +992,7 @@ static bool take_path(gdi_dc *dc, figures *out)
 static BOOL path_op(HDC h, bool do_fill, bool do_stroke)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return FALSE;
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     figures figs;
     if (!take_path(dc, &figs)) return FALSE;
     RECT need = figs_need(dc, figs);
@@ -1006,7 +1008,8 @@ static WINAPI BOOL tt_StrokeAndFillPath(HDC h) { return path_op(h, true, true); 
 static WINAPI BOOL tt_FlattenPath(HDC h)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !dc->path.closed) { tt_set_last_error(ERROR_CAN_NOT_COMPLETE); return FALSE; }
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!dc->path.closed) { tt_set_last_error(ERROR_CAN_NOT_COMPLETE); return FALSE; }
     figures figs = path_figures(dc->path);
     dc->path = gdi_path(); dc->path.open = true; path_add(dc, figs); dc->path.open = false; dc->path.closed = true;
     return TRUE;
@@ -1014,7 +1017,8 @@ static WINAPI BOOL tt_FlattenPath(HDC h)
 static WINAPI BOOL tt_WidenPath(HDC h)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !dc->path.closed) { tt_set_last_error(ERROR_CAN_NOT_COMPLETE); return FALSE; }
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!dc->path.closed) { tt_set_last_error(ERROR_CAN_NOT_COMPLETE); return FALSE; }
     figures figs = path_figures(dc->path);
     pen_info pi = pen_of(dc);
     double hw = std::max(pi.width, 1.0) / 2.0;

@@ -149,7 +149,11 @@ void tt_user32::wehooks_thread_exit(tt_thread *t)
     for (tt_wehook **p = &wehooks; *p;) if ((*p)->owner == t) wehook_kill(p); else p = &(*p)->next;
     pthread_mutex_unlock(&wehook_lock);
 }
-static WINAPI void tt_NotifyWinEvent(DWORD ev, HWND h, LONG obj, LONG child) { win_event(ev, h, obj, child); }
+static WINAPI void tt_NotifyWinEvent(DWORD ev, HWND h, LONG obj, LONG child)
+{
+    if (!tt_window_get(h)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+    win_event(ev, h, obj, child);
+}
 /* is there a hook (of any process) that an event `ev` of this thread would reach */
 static WINAPI BOOL tt_IsWinEventHookInstalled(DWORD ev)
 {
@@ -219,10 +223,14 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     const DWORD style0 = style;
     if (ex & 0x40 /* WS_EX_MDICHILD */) {   /* a child; a framed one unless the client has MDIS_ALLCHILDSTYLES */
         tt_window *client = tt_window_get(parent);
+        if (!client && parent != tt_GetDesktopWindow()) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
         if (client && (client->style & 1 /* MDIS_ALLCHILDSTYLES */) && !wcscmp_ci(client->cls->name, (const WCHAR *)u"mdiclient")) {
             if (style & WS_POPUP) return NULL;
         } else style = (style & ~WS_POPUP) | WS_VISIBLE | WS_CAPTION | WS_THICKFRAME | 0x000B0000 /* WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX */;
         style |= WS_CHILD | 0x04000000 /* WS_CLIPSIBLINGS */;
+    }
+    if (parent && parent != HWND_MESSAGE && parent != tt_GetDesktopWindow() && !tt_window_get(parent) && !tt_xwin_owner(parent, NULL)) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL;
     }
     /* cls_now: what the window takes from this registration of the class. Another thread may unregister it meanwhile,
      * and its struct then serves another class (bug: extra bytes of one, size and procedure of the other) */
@@ -943,7 +951,12 @@ static WINAPI BOOL tt_IsWindowVisible(HWND h)
     if (!w) { if (foreign(h, &xi)) return xi.visible; tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
     return shown_on_screen(w);
 }
-static WINAPI BOOL tt_IsWindowEnabled(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.enabled; return w->enabled; }
+static WINAPI BOOL tt_IsWindowEnabled(HWND h)
+{
+    tt_window *w = tt_window_get(h); tt_xwin_info xi;
+    if (!w) { if (foreign(h, &xi)) return xi.enabled; tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
+    return w->enabled;
+}
 /* EnableWindow: a window being disabled gets WM_CANCELMODE, and WM_ENABLE follows when the state
  * changes (controls repaint in their disabled look on it: check boxes kept their enabled glyph) */
 WINAPI BOOL tt_user32::tt_EnableWindow(HWND h, BOOL e)
@@ -975,9 +988,24 @@ WINAPI BOOL tt_user32::tt_EnableWindow(HWND h, BOOL e)
     }   /* input over embedded children */
     return !was;
 }
-static WINAPI BOOL tt_IsIconic(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.iconic; return w->minimized; }
-static WINAPI BOOL tt_IsZoomed(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.zoomed; return w->maximized && !w->minimized; }   /* (maximized: restore-to-maximized while minimized) */
-static WINAPI BOOL tt_IsWindowUnicode(HWND h) { tt_window *w = tt_window_get(h); tt_xwin_info xi; if (!w) return foreign(h, &xi) && xi.unicode; return w->proc_unicode; }
+static WINAPI BOOL tt_IsIconic(HWND h)
+{
+    tt_window *w = tt_window_get(h); tt_xwin_info xi;
+    if (!w) { if (foreign(h, &xi)) return xi.iconic; tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
+    return w->minimized;
+}
+static WINAPI BOOL tt_IsZoomed(HWND h)
+{
+    tt_window *w = tt_window_get(h); tt_xwin_info xi;
+    if (!w) { if (foreign(h, &xi)) return xi.zoomed; tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
+    return w->maximized && !w->minimized;   /* (maximized: restore-to-maximized while minimized) */
+}
+static WINAPI BOOL tt_IsWindowUnicode(HWND h)
+{
+    tt_window *w = tt_window_get(h); tt_xwin_info xi;
+    if (!w) { if (foreign(h, &xi)) return xi.unicode; tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
+    return w->proc_unicode;
+}
 /* the parent of any window, ours or another process's (NULL: none, or no such window) */
 static HWND any_parent(HWND h)
 {

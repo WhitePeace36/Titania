@@ -1630,7 +1630,8 @@ static WINAPI BOOL tt_UnregisterTouchWindow(HWND h)
 static WINAPI BOOL tt_IsTouchWindow(HWND h, ULONG *flags)
 {
     tt_window *w = tt_window_get(h);
-    uint8_t t = w ? __atomic_load_n(&w->touch, __ATOMIC_ACQUIRE) : 0;
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    uint8_t t = __atomic_load_n(&w->touch, __ATOMIC_ACQUIRE);
     if (flags) { ULONG f = t & ~TOUCH_REGISTERED; memcpy(flags, &f, sizeof f); }
     return t != 0;
 }
@@ -1654,6 +1655,7 @@ static WINAPI BOOL tt_GetTouchInputInfo(HANDLE hTouchInput, UINT cInputs, void *
 
 static WINAPI BOOL tt_CloseTouchInputHandle(HANDLE hTouchInput)
 {
+    if (!hTouchInput) return FALSE;
     pthread_mutex_lock(&pointer_lock);
     for (size_t i = 0; i < touch_handles.size(); i++) {
         if (touch_handles[i].handle == hTouchInput) {
@@ -1762,8 +1764,7 @@ static WINAPI BOOL tt_GetGestureExtraArgs(HANDLE hGestureInfo, UINT cbExtraArgs,
 
 static WINAPI BOOL tt_CloseGestureInfoHandle(HANDLE hGestureInfo)
 {
-    if (!hGestureInfo)
-        return no_touch_handle();
+    if (!hGestureInfo) return FALSE;
     pthread_mutex_lock(&gesture_lock);
     for (size_t i = 0; i < gesture_handles.size(); i++) {
         if (gesture_handles[i].handle == hGestureInfo) {

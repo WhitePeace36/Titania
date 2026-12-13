@@ -74,7 +74,8 @@ WINAPI int tt_gdi::tt_FrameRect(HDC h, const RECT *r, HGDIOBJ hb)
 static WINAPI BOOL tt_InvertRect(HDC h, const RECT *r)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !r) return FALSE;
+    if (!r) return FALSE;
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     gdi_paint p; p.color = 0; p.rop2 = 6;   /* R2_NOT */
     return fill_rect_with(dc, r, &p);
 }
@@ -126,8 +127,10 @@ static BOOL fill_region_logical(gdi_dc *dc, const pixman_region32_t *log_rgn, gd
 }
 static WINAPI BOOL tt_FillRgn(HDC h, HGDIOBJ rgn, HGDIOBJ hb)
 {
+    if (!rgn || !hb) return FALSE;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h); gdi_region *r = get_region(rgn);
-    if (!dc || !r) return FALSE;
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!r) return FALSE;
     gdi_paint p;
     if (!paint_for_brush(dc, hb, &p)) return TRUE;
     p.rop2 = dc->s.rop2;
@@ -143,8 +146,10 @@ static WINAPI BOOL tt_InvertRgn(HDC h, HGDIOBJ rgn)
 }
 static WINAPI BOOL tt_FrameRgn(HDC h, HGDIOBJ rgn, HGDIOBJ hb, int w, int hh)
 {
+    if (!rgn || !hb) return FALSE;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h); gdi_region *r = get_region(rgn);
-    if (!dc || !r || w <= 0 || hh <= 0) return FALSE;
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!r || w <= 0 || hh <= 0) return FALSE;
     /* the frame: the region minus itself shrunk by (w, h) in every direction */
     pixman_region32_t in, s;
     pixman_region32_init(&in); pixman_region32_copy(&in, &r->r);
@@ -540,6 +545,7 @@ static WINAPI BOOL tt_MaskBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx
 {
     if (mx < 0) mx = 0;
     if (my < 0) my = 0;
+    { gdi_guard g; if (!gdi_get_dc(hd)) return FALSE; }
     if (!mask) return tt_BitBlt(hd, x, y, w, h, hs, sx, sy, rop & 0xFFFFFF);
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hd), *sdc = gdi_get_dc(hs);
@@ -587,7 +593,8 @@ static WINAPI BOOL tt_MaskBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx
 static WINAPI BOOL tt_PlgBlt(HDC hd, const POINT *pts, HDC hs, int sx, int sy, int w, int h, HGDIOBJ mask, int mx, int my)
 {
     (void)mask; (void)mx; (void)my;
-    if (!pts) return FALSE;
+    if (!pts || !tt_mem_readable(pts, 3 * sizeof(POINT))) return FALSE;
+    { gdi_guard g; if (!gdi_get_dc(hd) || !gdi_get_dc(hs)) return FALSE; }
     /* the axis-aligned case; rotated parallelograms are not supported */
     if (pts[0].y == pts[1].y && pts[0].x == pts[2].x) return tt_StretchBlt(hd, pts[0].x, pts[0].y, pts[1].x - pts[0].x, pts[2].y - pts[0].y, hs, sx, sy, w, h, 0xCC0020);
     TT_FIXME("PlgBlt with rotation\n");
@@ -598,8 +605,12 @@ static WINAPI BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, 
 {
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hd), *sdc = gdi_get_dc(hs);
+    if (!dc || !sdc) {
+        if (w != 0 && h != 0 && sw != 0 && sh != 0) tt_set_last_error(ERROR_INVALID_HANDLE);
+        return FALSE;
+    }
     src_info si;
-    if (!dc || !sdc || sdc->mf || !source_of(dc, sdc, &si) || w < 0 || h < 0 || sw < 0 || sh < 0 ||
+    if (sdc->mf || !source_of(dc, sdc, &si) || w < 0 || h < 0 || sw < 0 || sh < 0 ||
         bf.BlendOp != 0 /* AC_SRC_OVER */ || (bf.AlphaFormat & ~1u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     double ax0, ay0, ax1, ay1;
     gdi_lp_to_dp(sdc, sx, sy, &ax0, &ay0);

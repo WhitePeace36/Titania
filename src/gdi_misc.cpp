@@ -34,11 +34,9 @@ static WINAPI HGDIOBJ tt_CreateDIBPatternBrush(HANDLE mem, UINT usage)
 }
 static WINAPI BOOL tt_FixBrushOrgEx(HDC h, int x, int y, POINT *old)
 {
-    (void)x; (void)y;
+    (void)x; (void)y; (void)old;
     gdi_guard g;
     if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (old && !tt_mem_writable(old, sizeof(POINT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    /* Obsolete since Windows 2000: validates DC/out-pointer, leaves *old untouched, returns FALSE. */
     return FALSE;
 }
 static WINAPI BOOL tt_UpdateColors(HDC h) { return gdi_get_dc(h) != nullptr; }   /* a true colour display: nothing to remap */
@@ -49,6 +47,7 @@ static WINAPI int tt_EnumObjects(HDC h, int type, int (WINAPI *proc)(void *, LPA
 {
     static const COLORREF colors[16] = { 0x000000, 0xFFFFFF, 0x0000FF, 0x00FF00, 0xFF0000, 0x00FFFF, 0xFF00FF, 0xFFFF00,
                                          0x000080, 0x008000, 0x008080, 0x800000, 0x800080, 0x808000, 0x808080, 0xC0C0C0 };
+    if (type != 1 && type != 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (!gdi_get_dc(h) || !proc) return 0;
     int ret = 0;
     if (type == 1 /* OBJ_PEN */) {
@@ -93,7 +92,7 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hd);
     dib_info d;
-    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (!dc) return 0;
     if (!bits || !dib_parse(bi, usage, dc, true, &d)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (!lines) return 0;
     if (dc->mf) {
@@ -192,7 +191,7 @@ static WINAPI BOOL tt_SetPixelV(HDC h, int x, int y, COLORREF c) { return tt_Set
 static WINAPI BOOL tt_ExtFloodFill(HDC h, int x, int y, COLORREF c, UINT type)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return FALSE;
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     gdi_view v;
     if (!gdi_begin(dc, &v)) return FALSE;
     gdi_paint p;
@@ -225,8 +224,10 @@ static WINAPI BOOL tt_FloodFill(HDC h, int x, int y, COLORREF c) { return tt_Ext
 /* ---- colour tables of the DIB section selected into a memory DC */
 WINAPI UINT tt_gdi::tt_GetDIBColorTable(HDC h, UINT start, UINT n, uint8_t *out)
 {
+    if (!n || !out) return 0;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || dc->kind != 0 || !dc->surface || !dc->surface->dib || dc->surface->bpp > 8 || !out) return 0;
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (dc->kind != 0 || !dc->surface || !dc->surface->dib || dc->surface->bpp > 8) return 0;
     UINT c = 0;
     for (; c < n && start + c < (UINT)dc->surface->ncolors; c++) {
         uint32_t p = dc->surface->pal[start + c];
@@ -236,8 +237,10 @@ WINAPI UINT tt_gdi::tt_GetDIBColorTable(HDC h, UINT start, UINT n, uint8_t *out)
 }
 WINAPI UINT tt_gdi::tt_SetDIBColorTable(HDC h, UINT start, UINT n, const uint8_t *in)
 {
+    if (!n || !in || !tt_mem_readable(in, 4) || n > 256) return 0;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || dc->kind != 0 || !dc->surface || !dc->surface->dib || dc->surface->bpp > 8 || !in) return 0;
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (dc->kind != 0 || !dc->surface || !dc->surface->dib || dc->surface->bpp > 8) return 0;
     UINT c = 0, max = 1u << dc->surface->bpp;
     dc->surface->inv_key.clear(); dc->surface->inv_idx.clear(); dc->surface->pal_id = gdi_new_pal_id();
     for (; c < n && start + c < max; c++) dc->surface->pal[start + c] = in[c * 4] | (uint32_t)in[c * 4 + 1] << 8 | (uint32_t)in[c * 4 + 2] << 16;
@@ -305,7 +308,7 @@ static WINAPI UINT tt_GetBoundsRect(HDC h, RECT *r, UINT flags)
     if (flags & 1u /* DCB_RESET */) dc->bounds = {};
     return ret;
 }
-static WINAPI BOOL tt_GdiComment(HDC h, UINT n, const BYTE *data) { (void)n; (void)data; return gdi_get_dc(h) != nullptr; }
+static WINAPI BOOL tt_GdiComment(HDC h, UINT n, const BYTE *data) { (void)h; (void)n; (void)data; return TRUE; }
 /* ---- printing on a printer DC (the jobs: winspool.cpp) */
 #define SP_ERROR_ (-1)
 #define SP_APPABORT_ (-2)
@@ -459,7 +462,7 @@ static WINAPI int tt_SetAbortProc(HDC h, void *fn)
     p->abort_proc = (int (WINAPI *)(HDC, int))fn;
     return 1;
 }
-static WINAPI BOOL tt_CancelDC(HDC h) { return gdi_get_dc(h) != nullptr; }
+static WINAPI BOOL tt_CancelDC(HDC h) { if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } return TRUE; }
 /* the printer escapes of 16-bit GDI, on today's calls (Escape(STARTDOC) also starts the first page, NEWFRAME
  * ends one and starts the next, ENDDOC ends the last); everything else: 0 (not implemented) */
 static bool print_escape_supported(int esc) { return (esc >= 1 && esc <= 2) || (esc >= 8 && esc <= 14); }
@@ -469,7 +472,8 @@ static WINAPI int tt_Escape(HDC h, int esc, int n, const void *in, void *out)
     {
         gdi_guard g;
         gdi_dc *dc = gdi_get_dc(h);
-        if (!dc || dc->kind != 6 || !dc->print) return 0;
+        if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+        if (dc->kind != 6 || !dc->print) return 0;
         m = dc->print->m;
     }
     switch (esc) {
@@ -499,7 +503,8 @@ static WINAPI int tt_ExtEscape(HDC h, int esc, int n, const void *in, int on, vo
     (void)on; (void)out;
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || dc->kind != 6 || !dc->print) return 0;
+    if (!dc) { if (n < 0x10000000) tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (dc->kind != 6 || !dc->print) return 0;
     if (esc == 8 && in && n >= 4) return print_escape_supported(*(const int *)in) ? 1 : 0;   /* QUERYESCSUPPORT */
     return 0;
 }
@@ -602,7 +607,8 @@ static WINAPI BOOL tt_GdiIsMetaPrintDC(HDC h)
 static WINAPI BOOL tt_GetColorAdjustment(HDC h, void *ca)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc || !ca) return FALSE;
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!ca) return FALSE;
     memcpy(ca, dc->color_adj, sizeof dc->color_adj);
     return TRUE;
 }
@@ -725,7 +731,9 @@ static void draw_button_glyph(HDC h, const RECT &r, bool radio, int check, UINT 
  * them as masks); other types as plain buttons. */
 static WINAPI BOOL tt_DrawFrameControl(HDC h, RECT *r, UINT type, UINT state)
 {
-    if (!r || type < 1 || type > 5) return FALSE;
+    if (!r) return FALSE;
+    { gdi_guard g; if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } }
+    if (type < 1 || type > 5) return FALSE;
     typedef DWORD (WINAPI *gsc_t)(int);
     static gsc_t gsc = (gsc_t)tt_builtin_lookup("user32", "GetSysColor");
     RECT rc = *r;

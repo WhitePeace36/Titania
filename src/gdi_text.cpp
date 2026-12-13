@@ -872,8 +872,9 @@ static WINAPI BOOL tt_GetTextMetricsA(HDC h, void *out)
 static bool known_family(const WCHAR *face);
 static WINAPI int tt_GetTextFaceW(HDC h, int n, LPWSTR out)
 {
+    if (!n && out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
-    if (!dc_font(h, &dc, &font, &f)) return 0;
+    if (!dc_font(h, &dc, &font, &f, false)) return 0;
     /* the requested name when it was a known family or a FontSubstitutes name (Windows reports
      * "MS Shell Dlg", not its substitute), else the matched one */
     std::u16string name;
@@ -888,6 +889,7 @@ static WINAPI int tt_GetTextFaceW(HDC h, int n, LPWSTR out)
 }
 static WINAPI int tt_GetTextFaceA(HDC h, int n, LPSTR out)
 {
+    if (!n && out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     WCHAR w[64];
     int r = tt_GetTextFaceW(h, 64, w);
     if (!r) return 0;
@@ -1235,7 +1237,7 @@ static WINAPI DWORD tt_GetKerningPairsW(HDC h, DWORD n, void *pairs)
 {
     if (!n && pairs) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
-    if (!dc_font(h, &dc, &font, &f)) return 0;
+    if (!dc_font(h, &dc, &font, &f, false)) return 0;
     std::vector<KERNINGPAIR_> all;
     kerning_pairs(f->main, all);
     if (!pairs) return (DWORD)all.size();
@@ -1284,7 +1286,7 @@ static WINAPI DWORD tt_GetFontLanguageInfo(HDC h)
 static WINAPI DWORD tt_GetFontUnicodeRanges(HDC h, void *gs)
 {
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
-    if (!dc_font(h, &dc, &font, &f)) return 0;
+    if (!dc_font(h, &dc, &font, &f, false)) return 0;
     /* GLYPHSET { cbThis, flAccel, cGlyphsSupported, cRanges, WCRANGE ranges[] { WCHAR wcLow; USHORT cGlyphs } } */
     std::vector<std::pair<uint32_t, uint32_t>> ranges;
     FT_UInt gi; FT_ULong c = FT_Get_First_Char(f->main.face, &gi);
@@ -2047,7 +2049,12 @@ static int enum_fonts(HDC h, const LOGFONTW_ *want, font_enum_w fn, LPARAM l, bo
     }
     return r;
 }
-static WINAPI int tt_EnumFontFamiliesExW(HDC h, const LOGFONTW_ *lf, font_enum_w fn, LPARAM l, DWORD flags) { (void)flags; return fn ? enum_fonts(h, lf, fn, l, true) : 0; }
+static WINAPI int tt_EnumFontFamiliesExW(HDC h, const LOGFONTW_ *lf, font_enum_w fn, LPARAM l, DWORD flags)
+{
+    (void)flags;
+    if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    return fn ? enum_fonts(h, lf, fn, l, true) : 0;
+}
 namespace { struct a_ctx { void *fn; LPARAM l; }; }
 static WINAPI int a_thunk(const ENUMLOGFONTEXW_ *e, const NEWTEXTMETRICEXW_ *tm, DWORD type, LPARAM l)
 {
@@ -2063,6 +2070,7 @@ static WINAPI int a_thunk(const ENUMLOGFONTEXW_ *e, const NEWTEXTMETRICEXW_ *tm,
 }
 static int enum_fonts_a(HDC h, const LOGFONTA_ *lf, void *fn, LPARAM l, bool ex)
 {
+    if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (!fn) return 0;
     LOGFONTW_ w = {}; if (lf) w = lf_from_a(lf);
     a_ctx c = { fn, l };
@@ -2071,6 +2079,7 @@ static int enum_fonts_a(HDC h, const LOGFONTA_ *lf, void *fn, LPARAM l, bool ex)
 static WINAPI int tt_EnumFontFamiliesExA(HDC h, const LOGFONTA_ *lf, void *fn, LPARAM l, DWORD flags) { (void)flags; return enum_fonts_a(h, lf, fn, l, true); }
 static WINAPI int tt_EnumFontFamiliesW(HDC h, LPCWSTR family, font_enum_w fn, LPARAM l)
 {
+    if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (family && !family[0]) return 1;
     LOGFONTW_ lf = {}; lf.lfCharSet = 1;
     if (family) for (int i = 0; i < 31 && family[i]; i++) lf.lfFaceName[i] = family[i];
@@ -2079,6 +2088,7 @@ static WINAPI int tt_EnumFontFamiliesW(HDC h, LPCWSTR family, font_enum_w fn, LP
 static WINAPI int tt_EnumFontsW(HDC h, LPCWSTR face, font_enum_w fn, LPARAM l) { return tt_EnumFontFamiliesW(h, face, fn, l); }
 static WINAPI int tt_EnumFontFamiliesA(HDC h, LPCSTR family, void *fn, LPARAM l)
 {
+    if (!gdi_get_dc(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (family && !family[0]) return 1;
     LOGFONTA_ lf = {}; lf.b[3] = 1;
     if (family) snprintf(lf.face, sizeof lf.face, "%s", family);
@@ -2150,8 +2160,13 @@ static char *font_unix_path(LPCWSTR name)
 #define FR_NOT_ENUM_ 0x20
 static WINAPI int tt_AddFontResourceExW(LPCWSTR name, DWORD flags, void *res)
 {
-    (void)res;
     if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    size_t len = 0;
+    if (!tt_safe_wcsnlen(name, 4096, &len)) return 0;
+    if (len == 0 || (flags & ~(FR_PRIVATE_ | FR_NOT_ENUM_)) || res != nullptr) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     char *u = font_unix_path(name);
     if (!u) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return 0; }
     gdi_guard g;
@@ -2161,13 +2176,29 @@ static WINAPI int tt_AddFontResourceExW(LPCWSTR name, DWORD flags, void *res)
     return r;
 }
 static WINAPI int tt_AddFontResourceW(LPCWSTR name) { return tt_AddFontResourceExW(name, 0, nullptr); }
-static WINAPI int tt_AddFontResourceA(LPCSTR name) { if (!name) return tt_AddFontResourceExW(nullptr, 0, nullptr); tt::A16 w(name); return tt_AddFontResourceExW(w.c_str(), 0, nullptr); }
-static WINAPI int tt_AddFontResourceExA(LPCSTR name, DWORD flags, void *res) { if (!name) return tt_AddFontResourceExW(nullptr, flags, res); tt::A16 w(name); return tt_AddFontResourceExW(w.c_str(), flags, res); }
+static WINAPI int tt_AddFontResourceA(LPCSTR name)
+{
+    size_t len = 0;
+    if (!name || !tt_safe_strnlen(name, 1, 4096, &len)) return 0;
+    tt::A16 w(name);
+    return tt_AddFontResourceExW(w.c_str(), 0, nullptr);
+}
+static WINAPI int tt_AddFontResourceExA(LPCSTR name, DWORD flags, void *res)
+{
+    size_t len = 0;
+    if (!name || !tt_safe_strnlen(name, 1, 4096, &len)) return 0;
+    tt::A16 w(name);
+    return tt_AddFontResourceExW(w.c_str(), flags, res);
+}
 /* the latest add of that file with the same FR_PRIVATE flag */
 static WINAPI BOOL tt_RemoveFontResourceExW(LPCWSTR name, DWORD flags, void *res)
 {
-    (void)res;
-    if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    size_t len = 0;
+    if (!name || !tt_safe_wcsnlen(name, 4096, &len)) return FALSE;
+    if (len == 0 || (flags & ~(FR_PRIVATE_ | FR_NOT_ENUM_)) || res != nullptr) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     char *u = font_unix_path(name);
     if (!u) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     gdi_guard g;
@@ -2179,8 +2210,20 @@ static WINAPI BOOL tt_RemoveFontResourceExW(LPCWSTR name, DWORD flags, void *res
     return TRUE;
 }
 static WINAPI BOOL tt_RemoveFontResourceW(LPCWSTR name) { return tt_RemoveFontResourceExW(name, 0, nullptr); }
-static WINAPI BOOL tt_RemoveFontResourceA(LPCSTR name) { if (!name) return tt_RemoveFontResourceExW(nullptr, 0, nullptr); tt::A16 w(name); return tt_RemoveFontResourceExW(w.c_str(), 0, nullptr); }
-static WINAPI BOOL tt_RemoveFontResourceExA(LPCSTR name, DWORD flags, void *res) { if (!name) return tt_RemoveFontResourceExW(nullptr, flags, res); tt::A16 w(name); return tt_RemoveFontResourceExW(w.c_str(), flags, res); }
+static WINAPI BOOL tt_RemoveFontResourceA(LPCSTR name)
+{
+    size_t len = 0;
+    if (!name || !tt_safe_strnlen(name, 1, 4096, &len)) return FALSE;
+    tt::A16 w(name);
+    return tt_RemoveFontResourceExW(w.c_str(), 0, nullptr);
+}
+static WINAPI BOOL tt_RemoveFontResourceExA(LPCSTR name, DWORD flags, void *res)
+{
+    size_t len = 0;
+    if (!name || !tt_safe_strnlen(name, 1, 4096, &len)) return FALSE;
+    tt::A16 w(name);
+    return tt_RemoveFontResourceExW(w.c_str(), flags, res);
+}
 /* private to the process and never enumerated */
 static WINAPI HANDLE tt_AddFontMemResourceEx(void *data, DWORD size, void *res, DWORD *count)
 {
@@ -2200,10 +2243,11 @@ static WINAPI HANDLE tt_AddFontMemResourceEx(void *data, DWORD size, void *res, 
 }
 static WINAPI BOOL tt_RemoveFontMemResourceEx(HANDLE h)
 {
+    if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     gdi_guard g;
     bool mem = false;
     for (const private_font &p : private_fonts) if (p.resource == (uintptr_t)h && p.mem) mem = true;
-    if (!h || !mem || !remove_resource((uintptr_t)h)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!mem || !remove_resource((uintptr_t)h)) return FALSE;
     return TRUE;
 }
 

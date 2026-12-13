@@ -1113,7 +1113,7 @@ static LRESULT dispatch_message(const MSG *m, bool unicode)
         return 0;
     }
     tt_window *w = tt_window_get(m->hwnd);
-    if (!w) return 0;
+    if (!w) { if (m->hwnd) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     if (w->thread != tt_ensure_thread()) {
         if (pointer_message(m->message, m->wParam, m->lParam)) tt_set_last_error(1159 /* ERROR_MESSAGE_SYNC_ONLY */);
         return 0;

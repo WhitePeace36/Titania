@@ -157,6 +157,7 @@ static LRESULT class_name_index(const tt_window *w)
 LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
     tt_window *w = tt_window_get(h);
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     switch (m) {
     case WM_NCCALCSIZE: if (w && lp) nc_calc(w, w->style, w->exstyle, (RECT *)lp); return 0;
     case 0x0085 /* WM_NCPAINT */: if (w) tt_nc_paint(h); return 0;
@@ -325,6 +326,7 @@ LRESULT WINAPI tt_user32::tt_DefWindowProcW(HWND h, UINT m, WPARAM wp, LPARAM lp
 }
 LRESULT WINAPI tt_user32::tt_DefWindowProcA(HWND h, UINT m, WPARAM wp, LPARAM lp)
 {
+    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     if (m == WM_GETTEXT) return title_text_a(h, (LPSTR)lp, (int)wp);
     if (m == WM_SETTEXT) {
         tt_window *w = tt_window_get(h);

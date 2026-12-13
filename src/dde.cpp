@@ -2450,7 +2450,6 @@ static WINAPI BOOL tt_DdeImpersonateClient(HANDLE hConv)
     pthread_mutex_unlock(&dde_lock);
 
     if (!ok) {
-        tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
     auto imp = (BOOL (WINAPI *)(DWORD))tt_builtin_lookup("advapi32", "ImpersonateSelf");

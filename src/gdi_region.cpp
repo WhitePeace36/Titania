@@ -169,6 +169,7 @@ static WINAPI HGDIOBJ tt_CreatePolyPolygonRgn(const POINT *pts, const INT *count
 static WINAPI HGDIOBJ tt_CreatePolygonRgn(const POINT *pts, int n, int mode) { return tt_CreatePolyPolygonRgn(pts, &n, 1, mode); }
 static WINAPI int tt_CombineRgn(HGDIOBJ hd, HGDIOBJ ha, HGDIOBJ hb, int mode)
 {
+    if (mode < 1 || mode > 5) { if (TT_64) tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     gdi_guard g;
     gdi_region *d = get_region(hd), *a = get_region(ha), *b = get_region(hb);
     if (!d || !a || (mode != 5 && !b)) { if (TT_64) tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }   /* (win32k's error: WOW64 leaves it alone) */
@@ -353,7 +354,7 @@ static WINAPI int tt_ExtSelectClipRgn(HDC h, HGDIOBJ rgn, int mode)
 {
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return 0;
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     gdi_region *r = get_region(rgn);
     return gdi_select_clip_region(dc, r ? &r->r : nullptr, mode, true);
 }
@@ -362,7 +363,7 @@ static int clip_rect_op(HDC h, int l, int t, int r, int b, bool exclude)
 {
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return 0;
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (dc->mf) tt_mf_rect(dc, exclude ? MF_EXCLUDE : MF_INTERSECT, l, t, r, b);
     RECT lr = { l, t, r, b }, d = gdi_rect_to_dev(dc, &lr);
     gdi_region tmp;
@@ -415,7 +416,7 @@ static tt_window *toplevel_of(tt_window *w);
 static WINAPI int tt_GetRandomRgn(HDC h, HGDIOBJ rgn, INT which)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return -1;
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return -1; }
     gdi_region *r = get_region(rgn);
     switch (which) {
     case 1:   /* CLIPRGN */
@@ -859,6 +860,7 @@ static WINAPI HDC tt_BeginPaint(HWND h, PAINTSTRUCT_ *ps)
 }
 static WINAPI BOOL tt_EndPaint(HWND h, const PAINTSTRUCT_ *ps)
 {
+    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!ps) return FALSE;
     tt_ReleaseDC(h, ps->hdc);
     return TRUE;

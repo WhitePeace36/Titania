@@ -1474,6 +1474,7 @@ static WINAPI BOOL tt_AddClipboardFormatListener(HWND h)
 }
 static WINAPI BOOL tt_RemoveClipboardFormatListener(HWND h)
 {
+    if (!is_valid_wnd(h)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
     tt::ScopedLock l(clip_lock);
     for (size_t k = 0; k < clip_listeners.size(); k++) if (clip_listeners[k] == h) { clip_listeners.erase(clip_listeners.begin() + (long)k); return TRUE; }
     tt_set_last_error(87);

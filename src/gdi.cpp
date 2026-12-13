@@ -387,7 +387,10 @@ typedef struct { WORD palVersion, palNumEntries; DWORD entries[1]; } LOGPALETTE_
 static WINAPI HGDIOBJ tt_CreatePalette(const LOGPALETTE_ *lp)
 {
     ensure_stock();
-    if (!lp) return nullptr;
+    if (!lp) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!tt_mem_readable(lp, 4)) return nullptr;
+    if (lp->palVersion != 0x0300 || lp->palNumEntries == 0) return nullptr;
+    if (!tt_mem_readable(lp->entries, (size_t)lp->palNumEntries * sizeof(DWORD))) return nullptr;
     gdi_palette *p = new (std::nothrow) gdi_palette();
     if (!p) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
     p->type = G_PAL;
@@ -415,7 +418,7 @@ static WINAPI UINT tt_GetPaletteEntries(HGDIOBJ h, UINT start, UINT n, DWORD *ou
 {
     gdi_guard g;
     gdi_palette *p = static_cast<gdi_palette *>(gdi_get(h, G_PAL));
-    if (!p) return 0;
+    if (!p) { if (!(n == 0 && out != nullptr)) tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     if (!out) return (UINT)p->entries.size();
     UINT c = 0;
     for (; c < n && start + c < p->entries.size(); c++) out[c] = p->entries[start + c];
@@ -435,7 +438,8 @@ static WINAPI BOOL tt_ResizePalette(HGDIOBJ h, UINT n)
 {
     gdi_guard g;
     gdi_palette *p = static_cast<gdi_palette *>(gdi_get(h, G_PAL));
-    if (!p || p->stock || !n || n > 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!p || p->stock) return FALSE;
+    if (!n || n > 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     p->entries.resize(n, 0);
     return TRUE;
 }
@@ -461,7 +465,7 @@ static WINAPI UINT tt_GetNearestPaletteIndex(HGDIOBJ h, COLORREF c)
 {
     gdi_guard g;
     gdi_palette *p = static_cast<gdi_palette *>(gdi_get(h, G_PAL));
-    if (!p || p->entries.empty()) return (UINT)-1;
+    if (!p || p->entries.empty()) { tt_set_last_error(ERROR_INVALID_HANDLE); return (UINT)-1; }
     UINT best = 0; int bd = 1 << 30;
     for (UINT i = 0; i < p->entries.size(); i++) {
         int dr = (int)(p->entries[i] & 0xFF) - (int)(c & 0xFF), dg = (int)((p->entries[i] >> 8) & 0xFF) - (int)((c >> 8) & 0xFF), db = (int)((p->entries[i] >> 16) & 0xFF) - (int)((c >> 16) & 0xFF);
@@ -728,7 +732,7 @@ static WINAPI LONG tt_GetBitmapBits(HGDIOBJ h, LONG n, void *out)
 {
     gdi_guard g;
     gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(h, G_BITMAP));
-    if (!b) return 0;
+    if (!b) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     long ws = (long)(((long long)b->w * b->bpp + 15) / 16) * 2;
     LONG total = (LONG)ws * b->h;
     if (!out) return total;
@@ -743,9 +747,10 @@ static WINAPI LONG tt_GetBitmapBits(HGDIOBJ h, LONG n, void *out)
 }
 static WINAPI LONG tt_SetBitmapBits(HGDIOBJ h, DWORD n, const void *in)
 {
+    if (!n || !in) return 0;
     gdi_guard g;
     gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(h, G_BITMAP));
-    if (!b || !in) return 0;
+    if (!b) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
     long ws = (long)(((long long)b->w * b->bpp + 15) / 16) * 2;
     DWORD done = 0;
     for (int y = 0; y < b->h && done < n; y++) {
@@ -755,8 +760,8 @@ static WINAPI LONG tt_SetBitmapBits(HGDIOBJ h, DWORD n, const void *in)
     }
     return (LONG)done;
 }
-static WINAPI BOOL tt_GetBitmapDimensionEx(HGDIOBJ h, SIZE *s) { gdi_guard g; gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(h, G_BITMAP)); if (!b || !s) return FALSE; *s = b->dim; return TRUE; }
-static WINAPI BOOL tt_SetBitmapDimensionEx(HGDIOBJ h, int x, int y, SIZE *old) { gdi_guard g; gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(h, G_BITMAP)); if (!b) return FALSE; if (old) *old = b->dim; b->dim = { x, y }; return TRUE; }
+static WINAPI BOOL tt_GetBitmapDimensionEx(HGDIOBJ h, SIZE *s) { if (!s) return FALSE; gdi_guard g; gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(h, G_BITMAP)); if (!b) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } *s = b->dim; return TRUE; }
+static WINAPI BOOL tt_SetBitmapDimensionEx(HGDIOBJ h, int x, int y, SIZE *old) { if (!h) return FALSE; gdi_guard g; gdi_bitmap *b = static_cast<gdi_bitmap *>(gdi_get(h, G_BITMAP)); if (!b) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } if (old) *old = b->dim; b->dim = { x, y }; return TRUE; }
 
 /* ---- DIBs: BITMAPINFO in, bitmaps out */
 /* the default colour tables of DIBs without one (GetDIBits of another depth) */

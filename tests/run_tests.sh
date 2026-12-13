@@ -2032,6 +2032,7 @@ run "wave_861 (Wave 861: Synthetic PE EAT overhaul: ordinals, generic DATA expor
 run "wave_856 (Wave 856: Win26100 Pass 25 oracle parity for comdlg32, dcomp, mscms, prntvpt, propsys/mfplat, richedit, shcore, msctf, uiautomationcore)" "WAVE_856 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_856.exe
 run "wave_857 (Wave 857: Pass 26 Win11 26100 parity: Secur32/Schannel WDigest/algs/cipher_strengths, Advapi32 EFS/LSA/Safer/TDH, WLDAP32 v2/dn2ufn/ufn2dn, NetAPI/MPR, CredUI/ImageHlp/LZ32/AppHelp)" "WAVE_857 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_857.exe
 run "wave_858 (Wave 858: Pass 26 KTM + NT Deep Win26100 parity: per-tx TxF file staging/commit/rollback/cleanup, KTM state-machine error codes 6704/6705/6715 & idempotent rollback, RtlQueryAtomInAtomTable NULL len AV, NtSetTimer2 STATUS_INVALID_PARAMETER_3, NtQueryWnfStateData NULL state AV & state-name format validation)" "WAVE_858 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_858.exe
+run "wave_862 (Wave 862: Win11 26100 matrix error-code parity for tapi32, winscard, gdi32, user32)" "WAVE_862 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_862.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

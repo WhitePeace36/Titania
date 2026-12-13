@@ -112,7 +112,7 @@ static WINAPI HANDLE tt_LoadAcceleratorsW(HINSTANCE inst, LPCWSTR name)
 {
     DWORD size = 0;
     const BYTE *p = (const BYTE *)resource(inst, name, RT_ACCELERATOR_, &size);
-    if (!p) { tt_set_last_error(1814); return nullptr; }
+    if (!p) return nullptr;
     std::vector<ACCEL_> e;
     for (DWORD off = 0; off + 8 <= size; off += 8) {   /* { WORD fFlags, wAnsi, wId, pad } */
         WORD f, key, id; memcpy(&f, p + off, 2); memcpy(&key, p + off + 2, 2); memcpy(&id, p + off + 4, 2);
@@ -148,7 +148,7 @@ static WINAPI BOOL tt_DestroyAcceleratorTable(HANDLE h)
 static WINAPI int tt_CopyAcceleratorTableW(HANDLE h, ACCEL_ *out, int n)
 {
     accel_table *a = get_accel(h);
-    if (!a) return 0;
+    if (!a) { tt_set_last_error(1403 /* ERROR_INVALID_ACCEL_HANDLE */); return 0; }
     if (!out) return (int)a->e.size();
     int c = n < (int)a->e.size() ? n : (int)a->e.size();
     for (int i = 0; i < c; i++) out[i] = a->e[i];
@@ -366,8 +366,9 @@ static int region_kind(const pixman_region32_t *r)
 }
 static WINAPI int tt_GetWindowRgn(HWND h, HANDLE rgn)
 {
+    if (!rgn) return 0;
     tt_window *w = tt_window_get(h);
-    if (!w) return 0;
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     pthread_mutex_lock(&tt_wrgn_lock);
     int k = !w->wrgn ? 0 /* ERROR: no window region */ : tt_gdi_region_set(rgn, w->wrgn) ? region_kind(w->wrgn) : 0;
     pthread_mutex_unlock(&tt_wrgn_lock);
@@ -375,8 +376,9 @@ static WINAPI int tt_GetWindowRgn(HWND h, HANDLE rgn)
 }
 static WINAPI int tt_GetWindowRgnBox(HWND h, RECT *r)
 {
+    if (!r) return 0;
     tt_window *w = tt_window_get(h);
-    if (!w || !r) return 0;
+    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     pthread_mutex_lock(&tt_wrgn_lock);
     int k = 0;
     RECT box;
@@ -385,8 +387,19 @@ static WINAPI int tt_GetWindowRgnBox(HWND h, RECT *r)
     if (k) *r = box;
     return k;
 }
-static WINAPI BOOL tt_GetWindowDisplayAffinity(HWND h, DWORD *a) { if (!tt_window_get(h) || !a) return FALSE; *a = 0; return TRUE; }
-static WINAPI BOOL tt_SetWindowDisplayAffinity(HWND h, DWORD a) { (void)a; return tt_window_get(h) != nullptr; }
+static WINAPI BOOL tt_GetWindowDisplayAffinity(HWND h, DWORD *a)
+{
+    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!a) return FALSE;
+    *a = 0;
+    return TRUE;
+}
+static WINAPI BOOL tt_SetWindowDisplayAffinity(HWND h, DWORD a)
+{
+    (void)a;
+    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    return TRUE;
+}
 static WINAPI BOOL tt_IsWindowArranged(HWND h)
 {
     tt_window *w = tt_window_get(h);

@@ -261,7 +261,7 @@ static item *find_item(menu *m, UINT pos, bool bypos, menu **owner = nullptr, in
 }
 static WINAPI HMENU tt_CreateMenu(void) { return menu_handle(new_menu(false)); }
 static WINAPI HMENU tt_CreatePopupMenu(void) { return menu_handle(new_menu(true)); }
-static WINAPI BOOL tt_IsMenu(HMENU h) { return get_menu(h) != nullptr; }
+static WINAPI BOOL tt_IsMenu(HMENU h) { if (!get_menu(h)) { tt_set_last_error(1401); return FALSE; } return TRUE; }
 static WINAPI BOOL tt_DestroyMenu(HMENU h)
 {
     menu *m = claim_menu(h);
@@ -319,19 +319,22 @@ static WINAPI int tt_GetMenuItemCount(HMENU h) { menu *m = get_menu(h); if (!m) 
 static WINAPI UINT tt_GetMenuItemID(HMENU h, int pos)
 {
     menu *m = get_menu(h);
-    if (!m || pos < 0 || (size_t)pos >= m->items.size()) return (UINT)-1;
+    if (!m) { tt_set_last_error(1401); return (UINT)-1; }
+    if (pos < 0 || (size_t)pos >= m->items.size()) return (UINT)-1;
     return m->items[pos].sub ? (UINT)-1 : m->items[pos].id;
 }
 static WINAPI HMENU tt_GetSubMenu(HMENU h, int pos)
 {
     menu *m = get_menu(h);
-    if (!m || pos < 0 || (size_t)pos >= m->items.size()) return nullptr;
+    if (!m) { tt_set_last_error(1401); return nullptr; }
+    if (pos < 0 || (size_t)pos >= m->items.size()) return nullptr;
     return m->items[pos].sub;
 }
 static WINAPI UINT tt_GetMenuState(HMENU h, UINT pos, UINT flags)
 {
     menu *m = get_menu(h);
-    item *i = m ? find_item(m, pos, flags & MF_BYPOSITION_) : nullptr;
+    if (!m) { tt_set_last_error(1401); return (UINT)-1; }
+    item *i = find_item(m, pos, flags & MF_BYPOSITION_);
     if (!i) return (UINT)-1;
     menu *sub = i->sub ? get_menu(i->sub) : nullptr;
     if (i->sub && !sub) return (UINT)-1;   /* destroyed */
@@ -341,7 +344,8 @@ static WINAPI UINT tt_GetMenuState(HMENU h, UINT pos, UINT flags)
 static WINAPI DWORD tt_CheckMenuItem(HMENU h, UINT pos, UINT flags)
 {
     menu *m = get_menu(h);
-    item *i = m ? find_item(m, pos, flags & MF_BYPOSITION_) : nullptr;
+    if (!m) { tt_set_last_error(1401); return (DWORD)-1; }
+    item *i = find_item(m, pos, flags & MF_BYPOSITION_);
     if (!i) return (DWORD)-1;
     DWORD old = i->state & 8;
     i->state = (i->state & ~8u) | (flags & 8);
@@ -402,7 +406,7 @@ static WINAPI int tt_GetMenuStringW(HMENU h, UINT pos, LPWSTR buf, int n, UINT f
 static WINAPI BOOL tt_SetMenuDefaultItem(HMENU h, UINT pos, UINT bypos)
 {
     menu *m = get_menu(h);
-    if (!m) return FALSE;
+    if (!m) { tt_set_last_error(1401); return FALSE; }
     for (item &i : m->items) i.state &= ~0x1000u;
     m->def = pos; m->def_bypos = bypos;
     if (pos == (UINT)-1) return TRUE;
@@ -415,7 +419,7 @@ static WINAPI UINT tt_GetMenuDefaultItem(HMENU h, UINT bypos, UINT flags)
 {
     (void)flags;
     menu *m = get_menu(h);
-    if (!m) return (UINT)-1;
+    if (!m) { tt_set_last_error(1401); return (UINT)-1; }
     for (size_t k = 0; k < m->items.size(); k++)
         if (m->items[k].state & 0x1000) return bypos ? (UINT)k : m->items[k].id;
     return (UINT)-1;
@@ -678,7 +682,7 @@ static WINAPI BOOL tt_SetMenuInfo(HMENU h, const MENUINFO_ *mi)
         for (item &i : m->items) if (i.sub) tt_SetMenuInfo(i.sub, mi);
     return TRUE;
 }
-static WINAPI HMENU tt_GetMenu(HWND h) { tt_window *w = tt_window_get(h); return w ? w->menu : nullptr; }
+static WINAPI HMENU tt_GetMenu(HWND h) { tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return nullptr; } return w->menu; }
 static WINAPI BOOL tt_SetMenu(HWND h, HMENU m)
 {
     tt_window *w = tt_window_get(h);
@@ -715,6 +719,7 @@ void tt_menu_window_destroyed(HWND h, HMENU menu)
 }
 static WINAPI HMENU tt_GetSystemMenu(HWND h, BOOL revert)
 {
+    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return nullptr; }
     tt::ScopedLock lk(sys_lock);
     for (size_t k = 0; k < sys.size(); k++)
         if (sys[k].first == h) {
@@ -722,7 +727,7 @@ static WINAPI HMENU tt_GetSystemMenu(HWND h, BOOL revert)
             tt_DestroyMenu(sys[k].second); sys.erase(sys.begin() + (long)k);
             return nullptr;
         }
-    if (revert || !tt_window_get(h)) return nullptr;
+    if (revert) return nullptr;
     HMENU m = tt_CreatePopupMenu();
     tt_AppendMenuW(m, 0, 0xF120, (LPCWSTR)u"&Restore");
     tt_AppendMenuW(m, 0, 0xF010, (LPCWSTR)u"&Move");
@@ -809,7 +814,7 @@ static WINAPI HMENU tt_LoadMenuW(HINSTANCE inst, LPCWSTR name)
 {
     DWORD size = 0;
     const void *t = resource(inst, name, RT_MENU_, &size);
-    if (!t) { tt_set_last_error(1814); return nullptr; }
+    if (!t) return nullptr;
     return menu_from_template(t, size);
 }
 HMENU tt_menu_load(HINSTANCE inst, const WCHAR *name) { return tt_LoadMenuW(inst, name); }
@@ -1772,7 +1777,7 @@ static WINAPI BOOL tt_HiliteMenuItem(HWND h, HMENU hm, UINT pos, UINT flags)
     return TRUE;
 }
 static WINAPI LONG tt_GetMenuCheckMarkDimensions(void) { return UI_MAKELONG(metric(71 /* SM_CXMENUCHECK */), metric(72)); }
-static WINAPI DWORD tt_GetMenuContextHelpId(HMENU h) { menu *m = get_menu(h); return m ? m->help : 0; }
+static WINAPI DWORD tt_GetMenuContextHelpId(HMENU h) { menu *m = get_menu(h); if (!m) { tt_set_last_error(1401); return 0; } return m->help; }
 static WINAPI BOOL tt_SetMenuContextHelpId(HMENU h, DWORD id) { menu *m = get_menu(h); if (!m) { tt_set_last_error(1401); return FALSE; } m->help = id; return TRUE; }
 static WINAPI BOOL tt_SetMenuItemBitmaps(HMENU h, UINT pos, UINT flags, HANDLE unchecked, HANDLE checked)
 {

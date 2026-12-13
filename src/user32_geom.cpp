@@ -108,10 +108,19 @@ static WINAPI int tt_GetWindowTextLengthA(HWND h) { tt_window *w = tt_window_get
 void tt_user32::OffsetRect_(RECT *r, int dx, int dy) { r->left += dx; r->right += dx; r->top += dy; r->bottom += dy; }
 static WINAPI BOOL tt_GetWindowRect(HWND h, RECT *r)
 {
-    if (!r || !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(r ? ERROR_NOACCESS_ : ERROR_INVALID_PARAMETER); return FALSE; }
-    if (h == tt_GetDesktopWindow()) { *r = monitor_rect(0); return TRUE; }
+    if (h == tt_GetDesktopWindow()) {
+        if (!r || !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(r ? ERROR_NOACCESS_ : ERROR_INVALID_PARAMETER); return FALSE; }
+        *r = monitor_rect(0); return TRUE;
+    }
     tt_window *w = tt_window_get(h); tt_xwin_info xi;
-    if (!w) { if (foreign(h, &xi)) { *r = xi.window; return TRUE; } tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!w) {
+        if (foreign(h, &xi)) {
+            if (!r || !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(r ? ERROR_NOACCESS_ : ERROR_INVALID_PARAMETER); return FALSE; }
+            *r = xi.window; return TRUE;
+        }
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE;
+    }
+    if (!r || !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(r ? ERROR_NOACCESS_ : ERROR_INVALID_PARAMETER); return FALSE; }
     *r = w->rect;
     if (tt_window *p = tt_window_get(w->parent)) { LONG x, y; client_origin(p, &x, &y); OffsetRect_(r, x, y); }   /* every ancestor, like ClientToScreen */
     else { LONG x = 0, y = 0; if (foreign_parent_origin(w, &x, &y)) OffsetRect_(r, x, y); }   /* an embedded child */
@@ -119,13 +128,19 @@ static WINAPI BOOL tt_GetWindowRect(HWND h, RECT *r)
 }
 static WINAPI BOOL tt_GetClientRect(HWND h, RECT *r)
 {
-    if (!r || !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(r ? ERROR_NOACCESS_ : ERROR_INVALID_PARAMETER); return FALSE; }
-    if (h == tt_GetDesktopWindow()) { RECT m = monitor_rect(0); *r = (RECT){ 0, 0, m.right - m.left, m.bottom - m.top }; return TRUE; }
+    if (h == tt_GetDesktopWindow()) {
+        if (!r || !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(r ? ERROR_NOACCESS_ : ERROR_INVALID_PARAMETER); return FALSE; }
+        RECT m = monitor_rect(0); *r = (RECT){ 0, 0, m.right - m.left, m.bottom - m.top }; return TRUE;
+    }
     tt_window *w = tt_window_get(h); tt_xwin_info xi;
     if (!w) {
-        if (foreign(h, &xi)) { *r = (RECT){ 0, 0, xi.client.right - xi.client.left, xi.client.bottom - xi.client.top }; return TRUE; }
+        if (foreign(h, &xi)) {
+            if (!r || !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(r ? ERROR_NOACCESS_ : ERROR_INVALID_PARAMETER); return FALSE; }
+            *r = (RECT){ 0, 0, xi.client.right - xi.client.left, xi.client.bottom - xi.client.top }; return TRUE;
+        }
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE;
     }
+    if (!r || !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(r ? ERROR_NOACCESS_ : ERROR_INVALID_PARAMETER); return FALSE; }
     *r = (RECT){ 0, 0, w->client.right - w->client.left, w->client.bottom - w->client.top };
     return TRUE;
 }
@@ -147,15 +162,19 @@ void tt_user32::client_origin(tt_window *w, LONG *x, LONG *y)
 }
 static WINAPI BOOL tt_ClientToScreen(HWND h, POINT *p)
 {
-    if (!p || !tt_mem_writable(p, sizeof *p)) { if (p) tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    if (h == tt_GetDesktopWindow()) return TRUE;
+    if (h == tt_GetDesktopWindow()) {
+        if (!p || !tt_mem_writable(p, sizeof *p)) { if (p) tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        return TRUE;
+    }
     tt_window *w = tt_window_get(h); tt_xwin_info xi;
     if (!w) {
         if (!foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+        if (!p || !tt_mem_writable(p, sizeof *p)) { if (p) tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         p->x = (xi.exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) ? (xi.client.right - p->x) : (xi.client.left + p->x);
         p->y += xi.client.top;
         return TRUE;
     }
+    if (!p || !tt_mem_writable(p, sizeof *p)) { if (p) tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     LONG x, y; client_origin(w, &x, &y);
     if (w->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) p->x = x + (w->client.right - w->client.left) - p->x;
     else p->x += x;
@@ -185,15 +204,19 @@ bool tt_xwin_local_info(HWND h, tt_xwin_info *i)
 }
 static WINAPI BOOL tt_ScreenToClient(HWND h, POINT *p)
 {
-    if (!p || !tt_mem_writable(p, sizeof *p)) { if (p) tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    if (h == tt_GetDesktopWindow()) return TRUE;
+    if (h == tt_GetDesktopWindow()) {
+        if (!p || !tt_mem_writable(p, sizeof *p)) { if (p) tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+        return TRUE;
+    }
     tt_window *w = tt_window_get(h); tt_xwin_info xi;
     if (!w) {
         if (!foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+        if (!p || !tt_mem_writable(p, sizeof *p)) { if (p) tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
         p->x = (xi.exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) ? (xi.client.right - p->x) : (p->x - xi.client.left);
         p->y -= xi.client.top;
         return TRUE;
     }
+    if (!p || !tt_mem_writable(p, sizeof *p)) { if (p) tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     LONG x, y; client_origin(w, &x, &y);
     if (w->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) p->x = x + (w->client.right - w->client.left) - p->x;
     else p->x -= x;
@@ -202,11 +225,18 @@ static WINAPI BOOL tt_ScreenToClient(HWND h, POINT *p)
 }
 static WINAPI int tt_MapWindowPoints(HWND from, HWND to, POINT *pts, UINT n)
 {
+    HWND desk = tt_GetDesktopWindow();
+    tt_window *wf = (from && from != desk) ? tt_window_get(from) : nullptr;
+    tt_window *wt = (to && to != desk) ? tt_window_get(to) : nullptr;
+    if ((from && from != desk && !wf) || (to && to != desk && !wt)) {
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return 0;
+    }
     if (n && (!pts || n > SIZE_MAX / sizeof *pts || !tt_mem_writable(pts, (size_t)n * sizeof *pts))) {
         tt_set_last_error(pts ? ERROR_NOACCESS_ : ERROR_INVALID_PARAMETER);
         return 0;
     }
-    LONG fx = 0, fy = 0, tx = 0, ty = 0; tt_window *wf = tt_window_get(from), *wt = tt_window_get(to);
+    LONG fx = 0, fy = 0, tx = 0, ty = 0;
     bool frtl = wf && (wf->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */);
     bool trtl = wt && (wt->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */);
     LONG fw = wf ? (wf->client.right - wf->client.left) : 0;
@@ -401,6 +431,8 @@ static WINAPI void tt_SwitchToThisWindow(HWND h, BOOL alt_tab)
         if (foreign(h, &xi) && xi.visible) {
             if (xi.iconic && alt_tab) tt_ShowWindow(h, SW_RESTORE);
             tt_BringWindowToTop(h);
+        } else {
+            tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         }
         return;
     }

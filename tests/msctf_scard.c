@@ -728,7 +728,7 @@ static void test_winscard(void)
     CHECK(pEstablish(99, NULL, NULL, &ctx) == (LONG)SCARD_E_INVALID_VALUE);
     CHECK(pEstablish(SCARD_SCOPE_USER, NULL, NULL, &ctx) == SCARD_S_SUCCESS && ctx != 0);
     CHECK(pIsValid(ctx) == SCARD_S_SUCCESS);
-    CHECK(pIsValid((SCARDCONTEXT)0xdeadbeef) == (LONG)SCARD_E_INVALID_HANDLE);
+    CHECK(pIsValid((SCARDCONTEXT)0xdeadbeef) == ERROR_INVALID_HANDLE);
 
     /* Empty DB -> SCARD_E_NO_READERS_AVAILABLE */
     DWORD cch = 0;
