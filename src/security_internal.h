@@ -129,6 +129,7 @@ struct token {
     bool other_session;          /* a token of the session (0, or the console's 1) this process is not in: TokenSessionId. A service
                                   * has the console's from WTSQueryUserToken: CreateProcessAsUser with it starts a session-1 child,
                                   * with any other token a session-0 one */
+    bool label_explicit;         /* SetKernelObjectSecurity(LABEL) cleared SE_SACL_AUTO_INHERITED */
 };
 inline DWORD token_session(const token *tk) { return tk->other_session ? !tt_session_id() : tt_session_id(); }
 struct out_buf { uint8_t *p; DWORD cap, len; };
@@ -204,7 +205,7 @@ eff_dacl compose_dacl(const BYTE *dacl, bool present, WORD ctrl, bool dyn, const
 bool dacl_final(const BYTE *dacl, bool present, WORD ctrl, bool dyn);
 eff_dacl default_dacl(const GENERIC_MAPPING_ *map);
 DWORD duplicate_token(HANDLE src, DWORD access, int level, int type, bool effective_only, HANDLE *out);
-std::vector<BYTE> finish_sd(sd_view v, DWORD what, const sid_buf *label);
+std::vector<BYTE> finish_sd(sd_view v, DWORD what, const sid_buf *label, bool sacl_autoinh = true);
 DWORD imp_kind(int level);
 DWORD info_bit(int i);
 void inherit_aces(const ACL_ *parent, bool container, const BYTE *owner, const BYTE *group, const GENERIC_MAPPING_ *map,

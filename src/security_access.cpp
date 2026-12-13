@@ -1944,13 +1944,13 @@ static void hw_profile(HW_PROFILE_INFOW_ *info)
 }
 static WINAPI BOOL tt_GetCurrentHwProfileW(HW_PROFILE_INFOW_ *info)
 {
-    if (!info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!info || !tt_mem_writable(info, sizeof *info)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     hw_profile(info);
     return TRUE;
 }
 static WINAPI BOOL tt_GetCurrentHwProfileA(HW_PROFILE_INFOA_ *info)
 {
-    if (!info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!info || !tt_mem_writable(info, sizeof *info)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     HW_PROFILE_INFOW_ w; hw_profile(&w);
     memset(info, 0, sizeof *info);
     info->dwDockInfo = w.dwDockInfo;

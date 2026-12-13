@@ -88,7 +88,8 @@ static WINAPI BOOL tt_MakeSelfRelativeSD(SD_ *abs, void *rel, DWORD *len)
     if (!b) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     bool fits = rel && *len >= n;
     if (fits) memcpy(rel, b, n);
-    *len = n; tt_heap_free(b);
+    else *len = n;
+    tt_heap_free(b);
     if (!fits) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     return TRUE;
 }
@@ -585,13 +586,17 @@ static WINAPI DWORD tt_SetEntriesInAclW(ULONG n, EXPLICIT_ACCESS_W_ *entries, AC
     std::vector<ace> deny, keep_deny, keep, grant, inherited;
     if (old) {
         BYTE *p = (BYTE *)(old + 1);
+        bool seen_non_deny = false;
         for (WORD i = 0; i < old->AceCount; i++, p += *(WORD *)(p + 2)) {
             ace a = { p[0], p[1], *(DWORD *)(p + 4), p + 8 };
             if (a.flags & 0x10 /* INHERITED_ACE */) { inherited.push_back(a); continue; }
             bool drop = false;
             for (ULONG k = 0; k < n && !drop; k++)
                 if ((entries[k].grfAccessMode == SET_ACCESS || (entries[k].grfAccessMode == REVOKE_ACCESS && a.type == 0)) && sid_eq(sids[k].b, a.sid)) drop = true;
-            if (!drop) (a.type == 1 ? keep_deny : keep).push_back(a);
+            if (!drop) {
+                if (a.type == 1 && !seen_non_deny) keep_deny.push_back(a);
+                else { seen_non_deny = true; keep.push_back(a); }
+            }
         }
     }
     for (ULONG i = 0; i < n; i++) {
@@ -761,14 +766,15 @@ static WINAPI DWORD tt_GetEffectiveRightsFromAclA(ACL_ *acl, TRUSTEE_W_ *t, DWOR
 /* GetWindowsAccountDomainSid: S-1-5-21-a-b-c of an account SID */
 static WINAPI BOOL tt_GetWindowsAccountDomainSid(const void *sid, void *dom, DWORD *size)
 {
-    if (!sid_valid(sid)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
-    if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!sid_readable_valid(sid)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
+    if (!size || !tt_mem_writable(size, sizeof *size)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     const BYTE *b = (const BYTE *)sid;
     static const BYTE nt[6] = { 0, 0, 0, 0, 0, 5 };
-    DWORD first; memcpy(&first, b + 8, 4);
+    DWORD first = 0;
+    if (b[1] >= 1) memcpy(&first, b + 8, 4);
     if (b[1] < 4 || memcmp(b + 2, nt, 6) || first != 21) { tt_set_last_error(1257 /* ERROR_NON_ACCOUNT_SID */); return FALSE; }
     if (*size < 24) { *size = 24; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!dom) { *size = 24; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!dom || !tt_mem_writable(dom, 24)) { *size = 24; tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     memcpy(dom, b, 24); ((BYTE *)dom)[1] = 4;
     *size = 24;
     return TRUE;

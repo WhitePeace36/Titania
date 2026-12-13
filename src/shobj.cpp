@@ -524,6 +524,8 @@ bool tt_shobj_promote(tt_object *o)
     tt_shared_page *p = (tt_shared_page *)mmap(NULL, PAGE_SIZE_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (p == MAP_FAILED) { close(fd); return false; }
     init_page(p, o->type, o);
+    extern void tt_object_sd_mirror_to_page(tt_object *o, void *page);
+    tt_object_sd_mirror_to_page(o, p);
     o->sh = new tt_shobj{ p, fd, NULL, file_id(fd) };
     reg_add(o, o->sh);
     return true;

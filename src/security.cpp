@@ -499,7 +499,7 @@ static tt_object *remote_thread(HANDLE th, tt::Ref &ref)
 static WINAPI BOOL tt_OpenThreadToken(HANDLE th, DWORD access, BOOL self, HANDLE *t)
 {
     (void)self;
-    if (!t) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (!t || !tt_mem_writable(t, sizeof *t)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     *t = NULL;
     tt::Ref href; tt_thread *thr = thread_of(th, href);
     tt::Ref rref; tt_object *rthr = !thr ? remote_thread(th, rref) : nullptr;
@@ -1099,7 +1099,7 @@ static WINAPI DWORD tt_GetLengthSid(const void *s)
     BYTE cnt = ((const BYTE *)s)[1];
     return cnt <= 15 ? 8u + 4u * cnt : 0u;
 }
-static WINAPI BOOL tt_IsValidSid(const void *s) { if (!sid_valid(s)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; } return TRUE; }
+static WINAPI BOOL tt_IsValidSid(const void *s) { if (!sid_readable_valid(s)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; } return TRUE; }
 static WINAPI BOOL tt_EqualSid(const void *a, const void *b)
 {
     tt_set_last_error(0);
@@ -1135,7 +1135,8 @@ static WINAPI BYTE *tt_GetSidSubAuthorityCount(void *s) { tt_set_last_error(0); 
 static WINAPI void *tt_GetSidIdentifierAuthority(void *s) { tt_set_last_error(0); return (BYTE *)s + 2; }
 static WINAPI BOOL tt_IsWellKnownSid(const void *s, int type)
 {
-    if (type == 21 /* WinLogonIdsSid: S-1-5-5-X-Y */) { const BYTE *b = (const BYTE *)s; DWORD r0; return sid_valid(s) && b[1] == 3 && !memcmp(b + 2, "\0\0\0\0\0\5", 6) && (memcpy(&r0, b + 8, 4), r0 == 5); }
+    if (!sid_readable_valid(s)) return FALSE;
+    if (type == 21 /* WinLogonIdsSid: S-1-5-5-X-Y */) { const BYTE *b = (const BYTE *)s; DWORD r0; return b[1] == 3 && !memcmp(b + 2, "\0\0\0\0\0\5", 6) && (memcpy(&r0, b + 8, 4), r0 == 5); }
     for (const wk &w : known) if (w.type == type) { sid_buf b = wk_sid(w); return sid_eq(s, b.b); }
     return FALSE;
 }
@@ -1189,7 +1190,8 @@ char *tt_user_sid_string(void) { sid_buf u = user_sid(); return sid_string(u.b);
 static WINAPI BOOL tt_ConvertSidToStringSidW(const void *s, WCHAR **out)
 {
     if (!s || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!sid_valid(s)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
+    if (!sid_readable_valid(s)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
+    if (!tt_mem_writable(out, sizeof *out)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     char *a = sid_string(s); size_t n = strlen(a);
     WCHAR *w = (WCHAR *)tt_local_alloc((n + 1) * 2, false);
     if (!w) { free(a); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -1201,7 +1203,8 @@ static WINAPI BOOL tt_ConvertSidToStringSidW(const void *s, WCHAR **out)
 static WINAPI BOOL tt_ConvertSidToStringSidA(const void *s, char **out)
 {
     if (!s || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!sid_valid(s)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
+    if (!sid_readable_valid(s)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; }
+    if (!tt_mem_writable(out, sizeof *out)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     char *a = sid_string(s); size_t n = strlen(a);
     char *r = (char *)tt_local_alloc(n + 1, false);
     if (!r) { free(a); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }

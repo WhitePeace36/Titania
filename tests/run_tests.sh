@@ -2062,6 +2062,7 @@ run "wave_886b (Wave 886B: x86 WoW64 NtQuery* parity, Win10+ BCP-47 transient lo
 run "wave_887 (Wave 887: Combined Wine Conformance Pass for oleaut32 — Win11 26100 parity)" "WAVE_887 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_887.exe
 run "wave_892 (Wave 892: combined comctl32 Wine conformance Win11 26100 pass)" "WAVE_892 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_892.exe
 run "wave_891 (Wave 891: gdi32 Wine conformance + Win11 26100 matrix OK->EXC zero-kill)" "WAVE_891 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_891.exe
+run "wave_893 (Wave 893: advapi32 Wine conformance Win11 26100 parity + advapi32 Matrix OK->EXC zero-kill)" "WAVE_893 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_893.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

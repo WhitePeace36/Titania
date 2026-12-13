@@ -352,9 +352,17 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }   /* handle table full: no leak */
     return h;
 }
+static DWORD prot_to_section_access(DWORD prot)
+{
+    DWORD page = prot & 0xFFu;
+    DWORD r = 0x000F0005u; /* STANDARD_RIGHTS_REQUIRED | SECTION_QUERY | SECTION_MAP_READ */
+    if (page == 0x04u || page == 0x40u) r |= 0x2u; /* SECTION_MAP_WRITE */
+    if (page == 0x20u || page == 0x40u || page == 0x80u) r |= 0x8u; /* SECTION_MAP_EXECUTE */
+    return r | TT_ACCESS_TRACKED_;
+}
 WINAPI HANDLE tt_file::u8_CreateFileMapping(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name)
 {
-    return create_file_mapping_u8(file, sa, prot, hi, lo, name, 0);
+    return create_file_mapping_u8(file, sa, prot, hi, lo, name, prot_to_section_access(prot));
 }
 static HANDLE open_section_u8(DWORD tracked_access, bool inherit, LPCSTR name)
 {

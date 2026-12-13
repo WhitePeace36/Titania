@@ -1117,13 +1117,15 @@ enum : int {
 };
 static WINAPI BOOLEAN tt_RtlIsTextUnicode(const void *buf, INT len, INT *flags)
 {
+    if (flags && !tt_mem_writable(flags, sizeof *flags)) return FALSE;
     int want = flags ? *flags : ~0, got = 0;
     if (!buf || len < 2) { if (flags) *flags = 0; return FALSE; }
     const BYTE *b = (const BYTE *)buf;
     if (len & 1) got |= TU_ODD_LENGTH;
     int bytes = len;
-    if (!b[bytes - 1]) bytes--;                                   /* a trailing terminator byte is not a NUL inside the text */
+    if (bytes <= 512 && tt_mem_readable(b + bytes - 1, 1) && !b[bytes - 1]) bytes--;   /* a trailing terminator byte is not a NUL inside the text */
     int n = bytes / 2 < 256 ? bytes / 2 : 256;                   /* Windows looks at the first 256 characters */
+    if (n && !tt_mem_readable(b, (size_t)n * 2)) { if (flags) *flags = 0; return FALSE; }
     auto ch = [&](int i) { return (WCHAR)(b[2 * i] | b[2 * i + 1] << 8); };
     auto rch = [&](int i) { return (WCHAR)(b[2 * i] << 8 | b[2 * i + 1]); };
     if (n && ch(0) == 0xFEFF) got |= TU_SIGNATURE;

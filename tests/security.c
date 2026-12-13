@@ -5283,7 +5283,7 @@ int main(int argc, char **argv)
         PSID owner = NULL, group = NULL; PACL dacl = NULL; PSECURITY_DESCRIPTOR ksd = NULL;
         CHECK(GetNamedSecurityInfoW(L"MACHINE\\SOFTWARE", SE_REGISTRY_KEY, OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                                     &owner, &group, &dacl, NULL, &ksd) == ERROR_SUCCESS && ksd);
-        CHECK(owner && IsWellKnownSid(owner, WinBuiltinAdministratorsSid) && group && IsWellKnownSid(group, WinLocalSystemSid));
+        CHECK(owner && IsWellKnownSid(owner, WinBuiltinAdministratorsSid) && group && IsWellKnownSid(group, WinBuiltinAdministratorsSid));
         CHECK(dacl && IsValidAcl(dacl) && dacl->AceCount == 3);
         ACCESS_ALLOWED_ACE *e = NULL;
         CHECK(GetAce(dacl, 0, (void **)&e) && e->Header.AceType == ACCESS_ALLOWED_ACE_TYPE && e->Mask == KEY_ALL_ACCESS && IsWellKnownSid(&e->SidStart, WinLocalSystemSid));

@@ -1611,7 +1611,7 @@ static WINAPI ULONG tt_EventWriteString(ULONGLONG h, UCHAR level, ULONGLONG keyw
 }
 static WINAPI BOOLEAN tt_EventEnabled(ULONGLONG h, const etw_event_descriptor *desc)
 {
-    if (!desc) return FALSE;
+    if (!h || !desc || !tt_mem_readable(desc, sizeof *desc)) return FALSE;
     etw_event_descriptor d;
     memcpy(&d, desc, sizeof d);
     return provider_enabled_check(h, d.Level, d.Keyword) ? TRUE : FALSE;
@@ -2368,7 +2368,10 @@ static bool wmi_block_valid(HANDLE h)
 static WINAPI ULONG tt_WmiOpenBlock(GUID *guid, ULONG access, HANDLE *handle)
 {
     (void)access;
-    if (!guid || !handle) return ERROR_INVALID_PARAMETER;
+    if (!guid || !handle || !tt_mem_readable(guid, sizeof *guid) || !tt_mem_writable(handle, sizeof *handle)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return ERROR_INVALID_PARAMETER;
+    }
     uint32_t tag;
     do { tag = __atomic_add_fetch(&wmi_block_seq, 1, __ATOMIC_RELAXED) & 0x7FFF; } while (!tag);
     for (uint32_t i = 0; i < MAX_WMI_BLOCKS; i++) {
@@ -2436,7 +2439,10 @@ static WINAPI ULONG tt_WmiNotificationRegistrationW(GUID *guid, BOOLEAN enable, 
 static WINAPI ULONG tt_WmiMofEnumerateResourcesA(HANDLE h, ULONG *count, void **res)
 {
     (void)h;
-    if (!count || !res) return ERROR_INVALID_PARAMETER;
+    if (!count || !res || !tt_mem_writable(count, sizeof *count) || !tt_mem_writable(res, sizeof *res)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return ERROR_INVALID_PARAMETER;
+    }
     *count = 0; *res = nullptr;
     return ERROR_SUCCESS;
 }

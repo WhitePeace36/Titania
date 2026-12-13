@@ -147,11 +147,12 @@ const char *const image_dlls[] = {
 };
 /* WMI COM DLLs installed under system32\wbem\ and SysWOW64\wbem\ on Windows 10 */
 const char *const wbem_image_dlls[] = { "wbemprox", "wbemdisp", "wmiutils" };
+static int tt_winver_main(void) { return 0; }
 struct Program { const char *name; int (*entry)(void); };
 const Program programs[] = { { "msiexec", tt_msiexec_main }, { "netsh", tt_netsh_main }, { "hostopen", tt_hostopen_main }, { "OpenWith", tt_hostopen_main }, { "regsvr32", tt_regsvr32_main },
                              { "belauncher", tt_belauncher_main }, { "explorer", tt_explorer_main }, { "titaniasetup", tt_redist_ui_main },
                              { "svchost", tt_svchost_main }, { "schtasks", tt_schtasks_main }, { "regedit", tt_regedit_main },
-                             { "reg", tt_reg_main }, { "cmd", tt_cmd_main } };
+                             { "reg", tt_reg_main }, { "cmd", tt_cmd_main }, { "winver", tt_winver_main } };
 
 /* a resource of a stub: a named type ("TYPELIB") or an id one (16, RT_VERSION), name id, language 0x409 */
 struct Res { const char *type; uint16_t type_id; const uint8_t *data; size_t size; uint16_t id = 1; };

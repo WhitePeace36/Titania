@@ -781,10 +781,11 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
     p->n = n; p->slot = slot; p->inst_fd = inst; p->listen_fd = ls; p->sock_id = (uint32_t)getpid(); p->server = true; p->message = message;
     p->nowait = pipe_mode & 1; p->read_mode = message ? (pipe_mode & 2) : 0; p->name = name;
     o->u.file.pipe = p;
-    DWORD granted = (access & 1 ? 0x120089u : 0) | (access & 2 ? 0x120116u : 0);
+    DWORD granted = (access & 1 ? 0x120089u : 0) | (access & 2 ? 0x120116u : 0)
+                  | (open_mode & (0x00040000u /* WRITE_DAC */ | 0x00080000u /* WRITE_OWNER */));
     o->u.file.access = granted;
     tt_object_created(o, sa);
-    HANDLE h = tt_handle_alloc_access(o, granted);
+    HANDLE h = tt_handle_alloc_access(o, granted | 0x00800000u);
     if (!h) {
         tt_object_release(o);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
@@ -958,6 +959,19 @@ void tt_pipe_set_alertable(tt_pipe *p, bool on)
 
 HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
 {
+    if (!name || !*name) {
+        DWORD granted = tt_file_access(access | 0x00100080u);
+        tt_object *o = tt_object_new(TT_OBJ_FILE);
+        if (!o) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+        o->u.file.fd = -1;
+        o->u.file.is_dir = true;
+        o->u.file.overlapped = (flags & 0x40000000) != 0;
+        o->u.file.access = granted;
+        HANDLE h = tt_handle_alloc_access(o, granted | 0x00800000u);
+        if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+        tt_set_last_error(0);
+        return h;
+    }
     ns *n = ns_open(pipe_base(name), false);
     if (!n) {
         if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("pipe_open_client('%s' acc=%#x) ns_open missing -> err=%u\n", name, (unsigned)access, (unsigned)ERROR_FILE_NOT_FOUND); errno = se; }
@@ -1012,7 +1026,7 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
     tt_pipe *p = new tt_pipe();
     p->n = n; p->slot = slot; p->gen = gen; p->message = message; p->name = name;   /* byte read mode until SetNamedPipeHandleState */
     o->u.file.pipe = p;
-    HANDLE h = tt_handle_alloc_access(o, granted);
+    HANDLE h = tt_handle_alloc_access(o, granted | 0x00800000u);
     if (!h) {
         tt_object_release(o);
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);

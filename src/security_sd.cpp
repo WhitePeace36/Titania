@@ -244,10 +244,25 @@ static BOOL sddl_to_sd(const char *s, DWORD rev, void **out, ULONG *len)
     tt_set_last_error(0);   /* Windows' SDDL converters end with SetLastError(err), ERROR_SUCCESS included */
     return TRUE;
 }
-static WINAPI BOOL tt_ConvertStringSecurityDescriptorToSecurityDescriptorA(const char *s, DWORD rev, void **out, ULONG *len) { return sddl_to_sd(s, rev, out, len); }
+static WINAPI BOOL tt_ConvertStringSecurityDescriptorToSecurityDescriptorA(const char *s, DWORD rev, void **out, ULONG *len)
+{
+    if (!s || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (rev != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
+    size_t slen = 0;
+    if (!tt_safe_cstrnlen(s, 65536, &slen) || !tt_mem_writable(out, sizeof *out) || (len && !tt_mem_writable(len, sizeof *len))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    return sddl_to_sd(s, rev, out, len);
+}
 static WINAPI BOOL tt_ConvertStringSecurityDescriptorToSecurityDescriptorW(const WCHAR *s, DWORD rev, void **out, ULONG *len)
 {
-    char *a = s ? tt_w2u(s, -1) : nullptr;
+    if (!s || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (rev != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
+    size_t slen = 0;
+    if (!tt_safe_cwcsnlen(s, 65536, &slen) || !tt_mem_writable(out, sizeof *out) || (len && !tt_mem_writable(len, sizeof *len))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+    }
+    char *a = tt_w2u(s, -1);
     BOOL r = sddl_to_sd(a, rev, out, len);
     free(a);
     return r;
@@ -321,14 +336,25 @@ WINAPI BOOL tt_sec::tt_LookupAccountNameW(const WCHAR *sys, const WCHAR *acct, v
     } else {
         char *a = tt_w2u(acct, -1), *bs = strrchr(a, '\\');
         const char *name = bs ? bs + 1 : a;
+        std::string dom_pref = bs ? std::string(a, (size_t)(bs - a)) : std::string();
+        auto dom_ok = [&](const char *expected) {
+            return !bs || dom_pref.empty() || !strcasecmp(dom_pref.c_str(), expected);
+        };
         const char *u = tt_user_name();
-        if (u && !strcasecmp(name, u)) { s = user_sid(); ok = true; }
-        else if (!strcasecmp(name, host.c_str())) { s = user_sid(); s.b[1] = 4; t = 3; ok = true; }
+        if (u && !strcasecmp(name, u) && dom_ok(host.c_str())) { s = user_sid(); ok = true; }
+        else if (!strcasecmp(name, host.c_str()) && dom_ok(host.c_str())) { s = user_sid(); s.b[1] = 4; t = 3; ok = true; }
         else {
             const char *canon = !strcasecmp(name, "LocalService") ? "LOCAL SERVICE"
                               : !strcasecmp(name, "NetworkService") ? "NETWORK SERVICE"
                               : !strcasecmp(name, "LocalSystem") ? "SYSTEM" : name;
-            for (const wk &w : known) if (!strcasecmp(canon, w.name)) { s = wk_sid(w); d = w.domain; t = w.use; ok = true; break; }
+            for (const wk &w : known) {
+                if (!strcasecmp(canon, w.name)) {
+                    if (!bs || (!w.domain[0] ? dom_pref.empty() : !strcasecmp(dom_pref.c_str(), w.domain))) {
+                        s = wk_sid(w); d = w.domain; t = w.use; ok = true;
+                    }
+                    break;
+                }
+            }
         }
         free(a);
     }
@@ -373,7 +399,8 @@ WINAPI BOOL tt_sec::tt_InitializeSecurityDescriptor(SD_ *sd, DWORD rev)
 static WINAPI BOOL tt_IsValidSecurityDescriptor(const SD_ *sd)
 {
     sd_view v;
-    if (!view_sd(sd, (size_t)-1, v)) { tt_set_last_error(1338 /* ERROR_INVALID_SECURITY_DESCR */); return FALSE; }
+    NTSTATUS pst = 0;
+    if (!sd || !probe_sd_read(sd, &pst) || !view_sd(sd, (size_t)-1, v)) { tt_set_last_error(1338 /* ERROR_INVALID_SECURITY_DESCR */); return FALSE; }
     return TRUE;
 }
 static WINAPI DWORD tt_GetSecurityDescriptorLength(const SD_ *sd)
@@ -485,7 +512,7 @@ static WINAPI BOOL tt_GetAce(ACL_ *acl, DWORD i, void **ace)
  * Framework 4) imports it and calls it at every start. */
 static WINAPI BOOL tt_DeleteAce(ACL_ *acl, DWORD i)
 {
-    if (!acl || acl->AclSize < sizeof(ACL_) || i >= acl->AceCount) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!acl || !tt_mem_readable(acl, sizeof(ACL_)) || acl->AclSize < sizeof(ACL_) || !tt_mem_writable(acl, acl->AclSize) || i >= acl->AceCount) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     BYTE *base = (BYTE *)(acl + 1), *end = (BYTE *)acl + acl->AclSize, *p = base, *at = nullptr;
     for (DWORD k = 0; k < acl->AceCount; k++) {
         if ((size_t)(end - p) < 4) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -505,8 +532,9 @@ static WINAPI BOOL tt_DeleteAce(ACL_ *acl, DWORD i)
  * revision 3; the ACL's revision is raised to the one given. */
 static WINAPI BOOL tt_AddAce(ACL_ *acl, DWORD rev, DWORD start, void *list, DWORD list_len)
 {
-    if (!acl || rev > 0xFFu || acl->AclRevision < 2 || acl->AclRevision > 4 || acl->AclSize < sizeof(ACL_) || !list) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!acl || !tt_mem_readable(acl, sizeof(ACL_)) || acl->AclSize < sizeof(ACL_) || !tt_mem_writable(acl, acl->AclSize) || rev > 0xFFu || acl->AclRevision < 2 || acl->AclRevision > 4 || !list) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (list_len > (DWORD)(acl->AclSize - sizeof(ACL_))) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (list_len && !tt_mem_readable(list, list_len)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     BYTE *l = (BYTE *)list, *p = l, *lend = l + list_len;
     DWORD add = 0;
     while (p < lend) {
@@ -582,7 +610,7 @@ std::vector<BYTE> tt_key_security(DWORD what, bool user)
         }
         put(0, o.b, sid_len(o.b));
     }
-    if (what & 2) put(1, system.b, sid_len(system.b));
+    if (what & 2) put(1, user ? system.b : admins.b, sid_len(user ? system.b : admins.b));
     if (what & 4) put(3, acl.data(), acl.size());
     return sd;
 }
@@ -957,7 +985,7 @@ DWORD tt_sec::write_sd(int fd, const char *upath, const sd_view &v, bool dyn)
 /* the final descriptor from its parts: only those in `what`. LABEL_SECURITY_INFORMATION (0x10)
  * without the SACL: a SACL of only the mandatory label ACEs, or none; `label` gives the label of a
  * token (its creator's integrity, NO_WRITE_UP) */
-std::vector<BYTE> tt_sec::finish_sd(sd_view v, DWORD what, const sid_buf *label)
+std::vector<BYTE> tt_sec::finish_sd(sd_view v, DWORD what, const sid_buf *label, bool sacl_autoinh)
 {
     std::vector<BYTE> lab;
     if ((what & 0x10) && (!(what & 8) || label)) {
@@ -976,7 +1004,7 @@ std::vector<BYTE> tt_sec::finish_sd(sd_view v, DWORD what, const sid_buf *label)
         }
         lab[0] = had || (v.part[2] && !label) ? acl_rev((const ACL_ *)v.part[2]) : 2; *(WORD *)&lab[2] = (WORD)lab.size(); *(WORD *)&lab[4] = n;
         v.ctrl &= (WORD)~part_ctrl[2];
-        if (n || had) { v.part[2] = lab.data(); v.ctrl |= label ? 0x810 /* + SE_SACL_AUTO_INHERITED, as Windows labels tokens */ : 0x10; } else v.part[2] = NULL;
+        if (n || had) { v.part[2] = lab.data(); v.ctrl |= (label && sacl_autoinh) ? 0x810 /* + SE_SACL_AUTO_INHERITED, as Windows labels tokens */ : 0x10; } else v.part[2] = NULL;
         what |= 8;
     }
     return build_sd(v, what);

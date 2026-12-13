@@ -1290,3 +1290,23 @@ src/gdi_misc.cpp          ^(gdi|stub_burn_476|wave_862|wave_891)\b
 src/gdi_ext.cpp           ^(gdi|gdi_opm_icm_555|stub_burn_476|wave_862|wave_891)\b
 src/gdi_text.cpp          ^(gdi|gdifont|wave_854|wave_862|wave_891)\b
 src/metafile.cpp          ^(gdi|gdi_font_emf_558|wave_862|wave_891)\b
+
+src/gdi.cpp               ^(gdi|oleaut32|wave_887)\b
+
+tests/wave_893.c          ^wave_893\b
+src/registry.cpp          ^(registry|wave_893)\b
+src/security.cpp          ^(security|wave_893)\b
+src/security_sd.cpp       ^(security|wave_893)\b
+src/security_aclapi.cpp   ^(security|wave_893)\b
+src/security_objects.cpp  ^(security|wave_893)\b
+src/security_access.cpp   ^(security|wave_893)\b
+src/credman.cpp           ^(credman|wave_893)\b
+src/etw.cpp               ^(etw|wave_893)\b
+src/services.cpp          ^(services|wave_893)\b
+src/rtl.cpp               ^(rtl|wave_893)\b
+src/sync.cpp              ^(sync|security|wave_893)\b
+src/pipe.cpp              ^(pipe|security|wave_893)\b
+src/file_map.cpp          ^(files|security|wave_893)\b
+src/file.cpp              ^(files|security|wave_893)\b
+src/spawn.cpp             ^(process|security|wave_893)\b
+src/builtin_programs.cpp  ^(builtinprog|wave_893)\b

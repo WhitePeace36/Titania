@@ -779,7 +779,9 @@ static WINAPI BOOL tt_CredGetSessionTypes(DWORD n, DWORD *persist)
 {
     static const DWORD max[CRED_TYPE_MAXIMUM] = { CRED_PERSIST_NONE, CRED_PERSIST_ENTERPRISE, CRED_PERSIST_ENTERPRISE, CRED_PERSIST_LOCAL_MACHINE,
                                                   CRED_PERSIST_ENTERPRISE, CRED_PERSIST_LOCAL_MACHINE, CRED_PERSIST_ENTERPRISE };
+    if (n > CRED_TYPE_MAXIMUM + 1000u) { tt_set_last_error(1783u /* RPC_X_BAD_STUB_DATA */); return FALSE; }
     if (!persist) { tt_set_last_error(n ? ERROR_INVALID_PARAMETER : 1780u /* RPC_X_NULL_REF_POINTER */); return FALSE; }
+    if (n && !tt_mem_writable(persist, (size_t)n * sizeof(DWORD))) { tt_set_last_error(998u /* ERROR_NOACCESS */); return FALSE; }
     for (DWORD i = 0; i < n; i++) persist[i] = i < CRED_TYPE_MAXIMUM ? max[i] : (DWORD)CRED_PERSIST_NONE;
     tt_set_last_error(0);
     return TRUE;

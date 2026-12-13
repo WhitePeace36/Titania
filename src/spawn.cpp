@@ -2282,6 +2282,7 @@ DWORD tt_process_rights(DWORD a)
     if (a & 0x20000000) r |= 0x20000 | 0x101001;         /* GENERIC_EXECUTE: SYNCHRONIZE, QUERY_LIMITED_INFORMATION, TERMINATE (review 106 R5) */
     if (r & 0x400) r |= 0x1000;
     if (r & 0x200) r |= 0x2000;
+    if ((r & 0x28) == 0x28) r |= 0x1000;   /* PROCESS_VM_OPERATION | PROCESS_VM_WRITE implies PROCESS_QUERY_LIMITED_INFORMATION (Win10+) */
     return r | TT_PROCESS_ACCESS_TRACKED;
 }
 static WINAPI BOOL tt_GetExitCodeProcess(HANDLE h, DWORD *code)

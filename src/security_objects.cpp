@@ -211,15 +211,38 @@ static const GENERIC_MAPPING_ *pseudo_mapping(HANDLE h, const tt_object *o)
     if (h == (HANDLE)(LONG_PTR)-2) return &thread;
     return object_mapping(o);
 }
-static std::vector<BYTE> kobj_sd(tt_object *o, const GENERIC_MAPPING_ *map, DWORD what, const sid_buf *label)
+/* Shared-page SD slot: bytes [2048..4096) of shobj's 4096-byte page hold [uint32_t len, uint8_t sd[<=2044]]
+ * (tt_shared_page uses bytes [0..64), identical layout on x86-64 and i386). */
+static constexpr size_t SHOBJ_SD_OFF_ = 2048, SHOBJ_SD_MAX_ = 2044;
+static std::vector<BYTE> kobj_read_sd(tt_object *o)
+{
+    std::vector<BYTE> st;
+    if (!o) return st;
+    tt_obj_lock(o);
+    if (o->sh && o->sh->p) {
+        BYTE *slot = (BYTE *)o->sh->p + SHOBJ_SD_OFF_;
+        uint32_t n = __atomic_load_n((uint32_t *)slot, __ATOMIC_ACQUIRE);
+        if (n >= 20 && n <= SHOBJ_SD_MAX_) {
+            tt_shobj_lock(o);
+            n = __atomic_load_n((uint32_t *)slot, __ATOMIC_ACQUIRE);
+            if (n >= 20 && n <= SHOBJ_SD_MAX_) st.assign(slot + 4, slot + 4 + n);
+            tt_shobj_unlock(o);
+        }
+    }
+    tt_obj_unlock(o);
+    if (!st.empty()) return st;
+    tt::ScopedLock l(objsd_lock);
+    if (o->sd) { DWORD n; memcpy(&n, o->sd, 4); st.assign((BYTE *)o->sd + 4, (BYTE *)o->sd + 4 + n); }
+    return st;
+}
+static std::vector<BYTE> kobj_sd(tt_object *o, const GENERIC_MAPPING_ *map, DWORD what, const sid_buf *label, bool sacl_autoinh = true)
 {
     TokRef t((HANDLE)(LONG_PTR)-6);
     sid_buf owner = token_owner_sid(t.t), group;
     { tt::ScopedLock l(t->lock); group = t->group; }
     eff_dacl d = default_dacl(map);
     sd_view v = { { owner.b, group.b, NULL, d.null ? NULL : d.acl.data() }, 0x4 };
-    std::vector<BYTE> st;
-    if (o) { tt::ScopedLock l(objsd_lock); if (o->sd) { DWORD n; memcpy(&n, o->sd, 4); st.assign((BYTE *)o->sd + 4, (BYTE *)o->sd + 4 + n); } }
+    std::vector<BYTE> st = kobj_read_sd(o);
     sd_view s;
     if (!st.empty() && view_sd((const SD_ *)st.data(), st.size(), s)) {
         for (int i = 0; i < 4; i++) {
@@ -227,18 +250,49 @@ static std::vector<BYTE> kobj_sd(tt_object *o, const GENERIC_MAPPING_ *map, DWOR
             if (has) { v.part[i] = s.part[i]; v.ctrl = (WORD)((v.ctrl & ~part_ctrl[i]) | (s.ctrl & part_ctrl[i])); }
         }
     }
-    return finish_sd(v, what, label);
+    return finish_sd(v, what, label, sacl_autoinh);
 }
-/* replaces o->sd with v (self-relative copy) */
+/* replaces o->sd with v (self-relative copy), and mirrors into shobj's shared page when shared */
 static void kobj_put(tt_object *o, const sd_view &v)
 {
     std::vector<BYTE> b = build_sd(v, 0xF);
     BYTE *n = (BYTE *)malloc(4 + b.size());   /* the length, then the descriptor */
     if (!n) return;
     DWORD sz = (DWORD)b.size(); memcpy(n, &sz, 4); memcpy(n + 4, b.data(), b.size());
+    void *old_sd = nullptr;
+    tt_obj_lock(o);
+    if (o->sh && o->sh->p) {
+        BYTE *slot = (BYTE *)o->sh->p + SHOBJ_SD_OFF_;
+        tt_shobj_lock(o);
+        if (b.size() <= SHOBJ_SD_MAX_) {
+            memcpy(slot + 4, b.data(), b.size());
+            __atomic_store_n((uint32_t *)slot, (uint32_t)b.size(), __ATOMIC_RELEASE);
+        } else {
+            __atomic_store_n((uint32_t *)slot, 0u, __ATOMIC_RELEASE);
+        }
+        tt_shobj_unlock(o);
+    }
+    {
+        tt::ScopedLock l(objsd_lock);
+        old_sd = o->sd;
+        o->sd = n;
+    }
+    tt_obj_unlock(o);
+    free(old_sd);
+}
+/* Mirror o->sd into a newly promoted shared page (called under tt_obj_lock(o) before o->sh is published). */
+void tt_object_sd_mirror_to_page(tt_object *o, void *page)
+{
+    if (!o || !page) return;
     tt::ScopedLock l(objsd_lock);
-    free(o->sd);
-    o->sd = n;
+    if (!o->sd) return;
+    DWORD n = 0;
+    memcpy(&n, o->sd, 4);
+    if (n >= 20 && n <= SHOBJ_SD_MAX_) {
+        BYTE *slot = (BYTE *)page + SHOBJ_SD_OFF_;
+        memcpy(slot + 4, (BYTE *)o->sd + 4, n);
+        __atomic_store_n((uint32_t *)slot, (uint32_t)n, __ATOMIC_RELEASE);
+    }
 }
 static DWORD kobj_store(tt_object *o, DWORD what, const SD_ *sd)
 {
@@ -337,6 +391,27 @@ void tt_object_created(tt_object *o, const void *sa)
         if (has) { v.part[i] = sp.v.part[i]; v.ctrl = (WORD)((v.ctrl & ~part_ctrl[i]) | (sp.v.ctrl & part_ctrl[i])); }
     }
     kobj_put(o, v);
+}
+/* access check against a kernel object's stored SD (0 if no custom SD or access allowed, else error) */
+DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out)
+{
+    if (granted_out) *granted_out = 0;
+    if (!o) return 0;
+    if ((desired & 0x01000000u /* ACCESS_SYSTEM_SECURITY */) && !priv_enabled(8 /* SeSecurityPrivilege */))
+        return 1314 /* ERROR_PRIVILEGE_NOT_HELD */;
+    if (thread_only) {
+        token *tk = thread_token(tt_current());
+        if (!tk) return 0;
+        token_unref(tk);
+    }
+    std::vector<BYTE> st = kobj_read_sd(o);
+    if (st.empty()) return 0;
+    sd_view v;
+    if (!view_sd((const SD_ *)st.data(), st.size(), v)) return 0;
+    DWORD granted = 0;
+    DWORD e = object_access((const SD_ *)st.data(), desired, object_mapping(o), &granted);
+    if (!e && granted_out) *granted_out = granted;
+    return e;
 }
 /* a Windows path's file: the Unix path, or the error */
 static DWORD file_path(const char *path, char **u, int *is_dir = nullptr)
@@ -572,7 +647,12 @@ static std::vector<BYTE> sd_for_handle(HANDLE h, int type, DWORD what, DWORD *er
     if (r && r->type != TT_OBJ_KEY) if (DWORD e = handle_sec_access(h, r.get(), what, false)) { *err = e; return {}; }
     if (is_file_object(r)) { tt::Malloc<char> fp(tt_file_path_dup(r.get())); return file_sd(r->u.file.fd, fp, what, err, r->u.file.is_dir); }
     if (r && r->type == TT_OBJ_KEY) return tt_key_sd(h, what, err);
-    if (is_token(h)) { sid_buf il = token_integrity(process_token()); return kobj_sd(r.get(), pseudo_mapping(h, r.get()), what, &il); }   /* a token object's label: the integrity of the process that made it (a linked token too) */
+    if (is_token(h)) {
+        sid_buf il = token_integrity(process_token());
+        bool auto_inh = true;
+        { TokRef tk(h); if (tk) { tt::ScopedLock l(tk->lock); auto_inh = !tk->label_explicit; } }
+        return kobj_sd(r.get(), pseudo_mapping(h, r.get()), what, &il, auto_inh);
+    }   /* a token object's label: the integrity of the process that made it (a linked token too) */
     return kobj_sd(r.get(), pseudo_mapping(h, r.get()), what, nullptr);
 }
 /* the object types GetSecurityInfo/SetSecurityInfo take for a handle (the WOW64 key views and the
@@ -640,14 +720,23 @@ static DWORD set_handle_sd(HANDLE h, int type, DWORD what, const SD_ *sd, bool a
     if (r && r->type != TT_OBJ_KEY) if (DWORD e = handle_sec_access(h, r.get(), what, true)) return e;
     if (is_file_object(r)) return store_sd(r->u.file.fd, NULL, what, sd, autoinh);
     if (r && r->type == TT_OBJ_KEY) return tt_key_store(h, what, sd, autoinh);
-    if (is_token(h)) { sd_view v; return check_set_sd(sd, what & 0xF, v); }   /* a token's descriptor does not change (Windows: success) */
+    if (is_token(h)) {
+        sd_view v;
+        if (DWORD e = check_set_sd(sd, what & 0xF, v)) return e;
+        if (what & 0x10 /* LABEL_SECURITY_INFORMATION */) {
+            TokRef tk(h);
+            if (tk) { tt::ScopedLock l(tk->lock); tk->label_explicit = true; }
+        }
+        return 0;
+    }   /* a token's descriptor does not change (Windows: success) */
     return kobj_store(r.get(), what, sd);
 }
 static WINAPI DWORD tt_SetSecurityInfo(HANDLE h, int type, DWORD what, void *o, void *g, void *d, void *s)
 {
     if (!h) return ERROR_INVALID_HANDLE;
     if (!handle_type_ok(type)) return ERROR_INVALID_PARAMETER;
-    if (((what & 1) && o && !sid_readable_valid(o)) || ((what & 2) && g && !sid_readable_valid(g)))
+    if (((what & 1) && o && !sid_readable_valid(o)) || ((what & 2) && g && !sid_readable_valid(g)) ||
+        ((what & 4) && d && !acl_readable_ok((const ACL_ *)d)) || ((what & 0x18) && s && !acl_readable_ok((const ACL_ *)s)))
         return ERROR_INVALID_PARAMETER;
     SD_ sd = sd_from_parts(what, o, g, d, s);
     DWORD e = set_handle_sd(h, type, what, &sd, true);
@@ -659,7 +748,8 @@ static DWORD set_named_security(const char *n, int type, DWORD what, void *o, vo
     if (!n) return ERROR_INVALID_PARAMETER;
     if (type <= 0 || type > 12) return ERROR_INVALID_PARAMETER;
     if (type == 3 /* SE_PRINTER */) { tt_set_last_error(1801u /* ERROR_INVALID_PRINTER_NAME */); return 1801u; }
-    if (((what & 1) && o && !sid_readable_valid(o)) || ((what & 2) && g && !sid_readable_valid(g)))
+    if (((what & 1) && o && !sid_readable_valid(o)) || ((what & 2) && g && !sid_readable_valid(g)) ||
+        ((what & 4) && d && !acl_readable_ok((const ACL_ *)d)) || ((what & 0x18) && s && !acl_readable_ok((const ACL_ *)s)))
         return ERROR_INVALID_PARAMETER;
     SD_ sd = sd_from_parts(what, o, g, d, s);
     if (is_registry_type(type)) {
@@ -679,8 +769,24 @@ static DWORD set_named_security(const char *n, int type, DWORD what, void *o, vo
     return e;
 }
 static WINAPI DWORD tt_SetNamedSecurityInfoW(WCHAR *n, int type, DWORD what, void *o, void *g, void *d, void *s)
-{ TT_REG_CALL; char *a = n ? tt_w2u(n, -1) : nullptr; DWORD r = set_named_security(a, type, what, o, g, d, s); free(a); return r; }
-static WINAPI DWORD tt_SetNamedSecurityInfoA(char *n, int type, DWORD what, void *o, void *g, void *d, void *s) { TT_REG_CALL; return set_named_security(tt::AU(n), type, what, o, g, d, s); }
+{
+    TT_REG_CALL;
+    if (type <= 0 || type > 12) return ERROR_INVALID_PARAMETER;
+    size_t nlen = 0;
+    if (!n || !tt_safe_cwcsnlen(n, 32768, &nlen)) return ERROR_INVALID_PARAMETER;
+    char *a = tt_w2u(n, -1);
+    DWORD r = set_named_security(a, type, what, o, g, d, s);
+    free(a);
+    return r;
+}
+static WINAPI DWORD tt_SetNamedSecurityInfoA(char *n, int type, DWORD what, void *o, void *g, void *d, void *s)
+{
+    TT_REG_CALL;
+    if (type <= 0 || type > 12) return ERROR_INVALID_PARAMETER;
+    size_t nlen = 0;
+    if (!n || !tt_safe_cstrnlen(n, 32768, &nlen)) return ERROR_INVALID_PARAMETER;
+    return set_named_security(tt::AU(n), type, what, o, g, d, s);
+}
 /* SetFileSecurity/SetKernelObjectSecurity: BOOL with the error in GetLastError */
 static BOOL set_file_security(const char *f, DWORD what, const SD_ *sd)
 {
@@ -753,9 +859,10 @@ WINAPI NTSTATUS_S tt_sec::tt_NtQuerySecurityObject(HANDLE h, DWORD what, BYTE *s
 /* GetFileSecurity/GetKernelObjectSecurity: copy into the caller's buffer, *need the size */
 static BOOL copy_sd(const std::vector<BYTE> &k, BYTE *sd, DWORD len, DWORD *need)
 {
-    if (!need) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (!need || !tt_mem_writable(need, sizeof *need)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     *need = (DWORD)k.size();
     if (!sd || len < k.size()) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!tt_mem_writable(sd, k.size())) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     memcpy(sd, k.data(), k.size());
     return TRUE;
 }
@@ -799,9 +906,10 @@ static DWORD assign_sd(const SD_ *parent, const SD_ *creator, bool container, DW
     if (token && !t) return t.err ? t.err : ERROR_INVALID_HANDLE;
     sd_view p = {}, c = {};
     bool bad_acl;
-    if (parent && !view_sd(parent, (size_t)-1, p, &bad_acl)) return bad_acl ? 1336 /* ERROR_INVALID_ACL */ : ERROR_INVALID_SECURITY_DESCR;
-    if (creator && !view_sd(creator, (size_t)-1, c, &bad_acl)) return bad_acl ? 1336 : ERROR_INVALID_SECURITY_DESCR;
-    if (!map) return ERROR_INVALID_PARAMETER;
+    NTSTATUS pst = 0;
+    if (parent && (!probe_sd_read(parent, &pst) || !view_sd(parent, (size_t)-1, p, &bad_acl))) return pst ? ERROR_INVALID_SECURITY_DESCR : (bad_acl ? 1336 /* ERROR_INVALID_ACL */ : ERROR_INVALID_SECURITY_DESCR);
+    if (creator && (!probe_sd_read(creator, &pst) || !view_sd(creator, (size_t)-1, c, &bad_acl))) return pst ? ERROR_INVALID_SECURITY_DESCR : (bad_acl ? 1336 : ERROR_INVALID_SECURITY_DESCR);
+    if (!map || !tt_mem_readable(map, sizeof *map)) return ERROR_INVALID_PARAMETER;
     acl_overflow = false;
     if (!t && (!c.part[0] || !c.part[1])) return t.err ? t.err : ERROR_NO_TOKEN;
     sid_buf to, tg;
@@ -850,9 +958,11 @@ static WINAPI BOOL tt_CreatePrivateObjectSecurityEx(SD_ *parent, SD_ *creator, v
 {
     (void)type;
     if (!out) { tt_set_last_error(998); return FALSE; }
-    *out = nullptr;
+    bool out_ok = tt_mem_writable(out, sizeof *out);
+    if (out_ok) *out = nullptr;
     std::vector<BYTE> b;
     if (DWORD e = assign_sd(parent, creator, container, flags, token, map, b)) { tt_set_last_error(e); return FALSE; }
+    if (!out_ok) { tt_set_last_error(998); return FALSE; }
     if (!(*out = heap_copy(b))) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     return TRUE;
 }
@@ -864,7 +974,8 @@ static WINAPI BOOL tt_DestroyPrivateObjectSecurity(void **sd) { if (sd && *sd) {
 static WINAPI BOOL tt_GetPrivateObjectSecurity(SD_ *obj, DWORD what, BYTE *out, DWORD len, DWORD *need)
 {
     sd_view v;
-    if (!obj || !view_sd(obj, (size_t)-1, v)) { tt_set_last_error(ERROR_INVALID_SECURITY_DESCR); return FALSE; }
+    NTSTATUS pst = 0;
+    if (!obj || !probe_sd_read(obj, &pst) || !view_sd(obj, (size_t)-1, v)) { tt_set_last_error(ERROR_INVALID_SECURITY_DESCR); return FALSE; }
     std::vector<BYTE> k = build_sd(v, what & 0xF);
     return copy_sd(k, out, len, need);
 }

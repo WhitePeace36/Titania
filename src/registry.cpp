@@ -3322,7 +3322,7 @@ bool type_allowed(DWORD flags, DWORD type)
     }
 }
 
-LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags, DWORD *type, void *data, DWORD *len, bool ansi)
+LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags, DWORD *type, void *data, DWORD *len, bool ansi, bool pad_small = true)
 {
     HANDLE k = h;
     HANDLE opened = nullptr;
@@ -3388,8 +3388,8 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
         if (!data) ret_need = need + 1;   /* RegGetValueA asks for one byte more than it writes (Windows) */
         else if (!(flags & 0x10000000) && raw_need > ret_need) ret_need = raw_need;
     }
-    /* When data buffer is smaller than raw stored string, Windows cannot inspect NUL termination and adds +unit */
-    if (data && !bad && *len < raw_stored && is_string_type(t)) {
+    /* When data buffer is smaller than raw stored string, Windows RegGetValue cannot inspect NUL termination and adds +unit */
+    if (pad_small && data && !bad && *len < raw_stored && is_string_type(t)) {
         DWORD pad_need = raw_stored + (ansi ? 1u : 2u);
         if (ret_need < pad_need) ret_need = pad_need;
     }
@@ -4564,7 +4564,7 @@ static WINAPI LONG tt_RegQueryValueExA(HANDLE k, LPCSTR n, DWORD *res, DWORD *t,
 static LONG query_default_value(HANDLE k, const char16_t *sub, void *d, LONG *l, bool ansi)
 {
     DWORD n = l ? (DWORD)*l : 0;
-    LONG r = get_value(k, sub, nullptr, 0x2, nullptr, d, l ? &n : nullptr, ansi);
+    LONG r = get_value(k, sub, nullptr, 0x2, nullptr, d, l ? &n : nullptr, ansi, false);
     if (r == ERROR_FILE_NOT_FOUND) {
         /* RegQueryValue returns empty string "" when the key exists but has no default value (Windows) */
         HANDLE opened = nullptr;

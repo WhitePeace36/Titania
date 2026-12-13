@@ -346,7 +346,8 @@ static DWORD map_sync_access(DWORD a, DWORD gr, DWORD gw, DWORD gx, DWORD ga)
     if (a & 0x80000000u) r |= gr;
     if (a & 0x40000000u) r |= gw;
     if (a & 0x20000000u) r |= gx;
-    if (a & (0x10000000u | 0x02000000u)) r |= ga;   /* GENERIC_ALL / MAXIMUM_ALLOWED */
+    if (a & 0x10000000u) r |= ga;   /* GENERIC_ALL */
+    if (a & 0x02000000u) r = (r | ga) & ga;   /* MAXIMUM_ALLOWED */
     return r | TT_ACCESS_TRACKED_;
 }
 static DWORD event_rights(DWORD a) { return map_sync_access(a, 0x00020001u, 0x00020002u, 0x00120000u, 0x001F0003u); }
@@ -358,7 +359,7 @@ static DWORD job_rights(DWORD a)   { return map_sync_access(a, 0x00020004u, 0x00
 /* the access a duplicate gets. Sections: never more than the source has. Regular files: what
  * was asked for, so a read-only duplicate of a read-write file reports (and is) read-only;
  * Chromium hands its code-cache files to renderers this way and checks NtQueryObject. */
-static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DWORD *want, HANDLE own_src = NULL)
+static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DWORD *want, HANDLE own_src = NULL, bool thread_only = false)
 {
     *want = 0;
     if (__builtin_expect(o->type == TT_OBJ_PROCESS && o->u.process.host, 0)) {   /* Windows checks a duplicate's new rights against the process */
@@ -369,7 +370,7 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
         extern bool tt_key_dup_access(HANDLE src, DWORD granted, DWORD access, DWORD opts, DWORD *want);
         return tt_key_dup_access(own_src, granted, access, opts, want);
     }
-    if (o->type == TT_OBJ_FILE && o->u.file.fd >= 0 && !o->u.file.pipe && !o->u.file.sock) {
+    if (o->type == TT_OBJ_FILE && !o->u.file.sock && (o->u.file.fd >= 0 || o->u.file.pipe || o->u.file.is_dir)) {
         if (opts & 2 /* DUPLICATE_SAME_ACCESS */ || (access & 0x02000000 /* MAXIMUM_ALLOWED */)) { *want = granted; return true; }
         DWORD have = granted ? (granted & ~TT_ACCESS_TRACKED_) : 0x001F01FFu;
         DWORD req = tt_file_access(access);
@@ -463,31 +464,36 @@ static bool dup_access(tt_object *o, DWORD granted, DWORD access, DWORD opts, DW
         *want = (opts & 2 /* DUPLICATE_SAME_ACCESS */) ? granted : tt_thread_rights(access);
         return true;
     }
-    if (o->type == TT_OBJ_EVENT) {
-        *want = (opts & 2 /* DUPLICATE_SAME_ACCESS */) ? granted : event_rights(access);
-        return true;
-    }
-    if (o->type == TT_OBJ_MUTEX) {
-        *want = (opts & 2 /* DUPLICATE_SAME_ACCESS */) ? granted : mutex_rights(access);
-        return true;
-    }
-    if (o->type == TT_OBJ_SEMAPHORE) {
-        *want = (opts & 2 /* DUPLICATE_SAME_ACCESS */) ? granted : sem_rights(access);
-        return true;
-    }
-    if (o->type == TT_OBJ_TIMER) {
-        *want = (opts & 2 /* DUPLICATE_SAME_ACCESS */) ? granted : timer_rights(access);
-        return true;
-    }
-    if (o->type == TT_OBJ_IOCP) {
-        *want = (opts & 2 /* DUPLICATE_SAME_ACCESS */) ? granted : iocp_rights(access);
+    if (o->type == TT_OBJ_EVENT || o->type == TT_OBJ_MUTEX || o->type == TT_OBJ_SEMAPHORE || o->type == TT_OBJ_TIMER || o->type == TT_OBJ_IOCP) {
+        DWORD m = o->type == TT_OBJ_EVENT ? event_rights(access)
+                : o->type == TT_OBJ_MUTEX ? mutex_rights(access)
+                : o->type == TT_OBJ_SEMAPHORE ? sem_rights(access)
+                : o->type == TT_OBJ_TIMER ? timer_rights(access) : iocp_rights(access);
+        if (opts & 2 /* DUPLICATE_SAME_ACCESS */) { *want = granted; return true; }
+        DWORD have = granted ? (granted & ~TT_ACCESS_TRACKED_) : 0x001FFFFFu;
+        extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
+        if (access & 0x02000000u /* MAXIMUM_ALLOWED */) {
+            DWORD granted_sd = 0;
+            if (!tt_object_access_check(o, access, thread_only, &granted_sd))
+                *want = (granted_sd ? (granted_sd | have) : (m & ~TT_ACCESS_TRACKED_)) | TT_ACCESS_TRACKED_;
+            else if (have)
+                *want = have | TT_ACCESS_TRACKED_;
+            else
+                return false;
+            return true;
+        }
+        DWORD req = m & ~TT_ACCESS_TRACKED_;
+        if ((req & ~have) && tt_object_access_check(o, req, thread_only, nullptr)) return false;
+        *want = m;
         return true;
     }
     if (o->type != TT_OBJ_MAPPING) return true;
     DWORD have = granted ? (granted & ~TT_ACCESS_TRACKED_) : 0xF001Fu;
     if (opts & 2 /* DUPLICATE_SAME_ACCESS */ || (access & 0x02000000 /* MAXIMUM_ALLOWED */)) { *want = granted; return true; }
     DWORD req = tt_section_access(access);
-    if (req & 0xFFFFu & ~have) return false;
+    DWORD prot_page = o->u.mapping.prot & 0xFFu;
+    DWORD cap = have | (((have & 0x2u) && (prot_page == 0x04u || prot_page == 0x40u)) ? 0x10u : 0u);
+    if (req & 0xFFFFu & ~cap) return false;
     *want = req | TT_ACCESS_TRACKED_;
     return true;
 }
@@ -598,7 +604,7 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
         close_src = false;   /* done over there */
     }
     DWORD want;
-    if (!dup_access(o, granted, access, opts, &want, spid == me ? src : NULL)) { tt_object_release(o); return fail(ERROR_ACCESS_DENIED); }
+    if (!dup_access(o, granted, access, opts, &want, spid == me ? src : NULL, tpid != me)) { tt_object_release(o); return fail(ERROR_ACCESS_DENIED); }
 
     if ((!dst && tpid == me) || !tpid) tt_object_release(o);
     else if (tpid == me) {
@@ -2371,7 +2377,7 @@ static HANDLE create_named_(tt_object *o, const char *name, int type, const void
     tt_set_last_error(existed ? ERROR_ALREADY_EXISTS : 0);
     return h;
 }
-static HANDLE open_named_(const char *name, int type, BOOL inherit, DWORD tracked_access)
+static HANDLE open_named_(const char *name, int type, BOOL inherit, DWORD tracked_access, DWORD raw_access)
 {
     if (!name || !*name) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return NULL; }
     tt_object *o = named_find(name, 0, type, false);
@@ -2384,6 +2390,23 @@ static HANDLE open_named_(const char *name, int type, BOOL inherit, DWORD tracke
         o = tt_shobj_named(type, name, NULL, false, &existed, &err);
         if (!o) { tt_set_last_nt_error(sync_named_nt(err)); return NULL; }
     }
+    DWORD req = tracked_access & ~TT_ACCESS_TRACKED_;
+    if (!req && !(raw_access & 0x01000000u /* ACCESS_SYSTEM_SECURITY */)) {
+        if (reserved) handle_count_drop(o);
+        tt_object_release(o);
+        tt_set_last_nt_error((NTSTATUS)0xC0000022);
+        return NULL;
+    }
+    extern DWORD tt_object_access_check(tt_object *o, DWORD desired, bool thread_only, DWORD *granted_out);
+    DWORD check_mask = (raw_access & 0x02000000u) ? raw_access : (req | (raw_access & 0x01000000u));
+    DWORD granted_sd = 0;
+    if (DWORD se = tt_object_access_check(o, check_mask, false, &granted_sd)) {
+        if (reserved) handle_count_drop(o);
+        tt_object_release(o);
+        tt_set_last_nt_error(sync_named_nt(se));
+        return NULL;
+    }
+    if ((raw_access & 0x02000000u) && granted_sd) tracked_access = granted_sd | TT_ACCESS_TRACKED_;
     return handle_alloc_flags_access(o, inherit ? 1 : 0, tracked_access, reserved);
 }
 
@@ -2479,11 +2502,11 @@ static HANDLE create_named(tt_object *o, const char *name, int type, const void 
     free(pn);
     return h;
 }
-static HANDLE open_named(const char *name, int type, BOOL inherit, DWORD tracked_access)
+static HANDLE open_named(const char *name, int type, BOOL inherit, DWORD tracked_access, DWORD raw_access)
 {
     DWORD e; char *pn = tt_pns_translate(name, &e);
     if (e) { tt_set_last_nt_error(sync_named_nt(e)); return NULL; }
-    HANDLE h = open_named_(pn ? pn : name, type, inherit, tracked_access);
+    HANDLE h = open_named_(pn ? pn : name, type, inherit, tracked_access, raw_access);
     free(pn);
     return h;
 }
@@ -2505,7 +2528,7 @@ static TT_TRACE_NI WINAPI HANDLE tt_CreateEventExA(void *sa, LPCSTR name, DWORD 
 { HANDLE h = u8_CreateEvent(sa, (flags & 1) != 0, (flags & 2) != 0, tt::AU(name), access); TRACE_OBJA("CreateEventExA", name, access, h, true); return h; }
 static TT_TRACE_NI WINAPI HANDLE tt_OpenEventA(DWORD access, BOOL inherit, LPCSTR name);
 static HANDLE u8_OpenEvent(DWORD access, BOOL inherit, LPCSTR name)
-{ return open_named(name, TT_OBJ_EVENT, inherit, event_rights(access)); }
+{ return open_named(name, TT_OBJ_EVENT, inherit, event_rights(access), access); }
 static TT_TRACE_NI WINAPI HANDLE tt_OpenEventW(DWORD access, BOOL inherit, LPCWSTR name)
 { char *n = tt_w2u(name, -1); HANDLE h = u8_OpenEvent(access, inherit, n); free(n); TRACE_OBJ("OpenEventW", name, access, h, false); return h; }
 
@@ -2558,12 +2581,12 @@ static TT_TRACE_NI WINAPI HANDLE tt_CreateMutexExW(void *sa, LPCWSTR name, DWORD
 { char *n = tt_w2u(name, -1); HANDLE h = u8_CreateMutex(sa, flags & 1, n, access); free(n); TRACE_OBJ("CreateMutexExW", name, access, h, true); return h; }
 static TT_TRACE_NI WINAPI HANDLE tt_OpenMutexW(DWORD a, BOOL i, LPCWSTR name)
 {
-    char *n = tt_w2u(name, -1); HANDLE h = open_named(n, TT_OBJ_MUTEX, i, mutex_rights(a)); free(n);
+    char *n = tt_w2u(name, -1); HANDLE h = open_named(n, TT_OBJ_MUTEX, i, mutex_rights(a), a); free(n);
     TRACE_OBJ("OpenMutexW", name, a, h, false);
     return h;
 }
-static HANDLE u8_OpenMutex(DWORD a, BOOL i, LPCSTR name) { return open_named(name, TT_OBJ_MUTEX, i, mutex_rights(a)); }
-static HANDLE u8_OpenSemaphore(DWORD a, BOOL i, LPCSTR name) { return open_named(name, TT_OBJ_SEMAPHORE, i, sem_rights(a)); }
+static HANDLE u8_OpenMutex(DWORD a, BOOL i, LPCSTR name) { return open_named(name, TT_OBJ_MUTEX, i, mutex_rights(a), a); }
+static HANDLE u8_OpenSemaphore(DWORD a, BOOL i, LPCSTR name) { return open_named(name, TT_OBJ_SEMAPHORE, i, sem_rights(a), a); }
 static TT_TRACE_NI WINAPI HANDLE tt_OpenSemaphoreW(DWORD a, BOOL i, LPCWSTR name)
 { char *n = tt_w2u(name, -1); HANDLE h = u8_OpenSemaphore(a, i, n); free(n); TRACE_OBJ("OpenSemaphoreW", name, a, h, false); return h; }
 static WINAPI BOOL tt_ReleaseMutex(HANDLE h)
@@ -3040,7 +3063,7 @@ static HANDLE open_timer(DWORD access, BOOL inherit, LPCWSTR name)
     if (!name) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return NULL; }
     if (!*name) { tt_set_last_nt_error((NTSTATUS)0xC0000034); return NULL; }
     char *n = tt_w2u(name, -1);
-    HANDLE h = open_named(n, TT_OBJ_TIMER, inherit, timer_rights(access));
+    HANDLE h = open_named(n, TT_OBJ_TIMER, inherit, timer_rights(access), access);
     free(n);
     return h;
 }

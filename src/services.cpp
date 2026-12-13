@@ -1624,9 +1624,11 @@ template <class C> static BOOL enum_services(HANDLE scm, bool ex, int level, DWO
 {
     if (ex && level != 0 /* SC_ENUM_PROCESS_INFO */) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
     if (!is_scm(scm)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!need || !count) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+    if (!need || !count || !tt_mem_writable(need, sizeof *need) || !tt_mem_writable(count, sizeof *count) ||
+        (resume && !tt_mem_writable(resume, sizeof *resume))) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
     *need = 0; *count = 0;
     if (!(type & 0x3B) || (type & ~0x13Fu) || state < 1 || state > 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (size && (!buf || !tt_mem_writable(buf, size))) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
     DWORD granted = tt_handle_access(scm);
     if (granted && !(granted & 0x4 /* SC_MANAGER_ENUMERATE_SERVICE */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     std::vector<view> pick;
@@ -1679,9 +1681,21 @@ template <class C> static BOOL enum_services(HANDLE scm, bool ex, int level, DWO
 }
 static std::string group_a(const char *g) { return a8(g); }
 static WINAPI BOOL tt_EnumServicesStatusExW(HANDLE scm, int level, DWORD type, DWORD state, BYTE *buf, DWORD size, DWORD *need, DWORD *count, DWORD *resume, const WCHAR *group)
-{ std::string g = w8(group); return enum_services<WCHAR>(scm, true, level, type, state, buf, size, need, count, resume, group ? &g : nullptr); }
+{
+    if (level != 0 /* SC_ENUM_PROCESS_INFO */) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
+    size_t glen = 0;
+    if (group && !tt_safe_cwcsnlen(group, 4096, &glen)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+    std::string g = w8(group);
+    return enum_services<WCHAR>(scm, true, level, type, state, buf, size, need, count, resume, group ? &g : nullptr);
+}
 static WINAPI BOOL tt_EnumServicesStatusExA(HANDLE scm, int level, DWORD type, DWORD state, BYTE *buf, DWORD size, DWORD *need, DWORD *count, DWORD *resume, const char *group)
-{ std::string g = group_a(group); return enum_services<char>(scm, true, level, type, state, buf, size, need, count, resume, group ? &g : nullptr); }
+{
+    if (level != 0 /* SC_ENUM_PROCESS_INFO */) { tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE; }
+    size_t glen = 0;
+    if (group && !tt_safe_cstrnlen(group, 4096, &glen)) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+    std::string g = group_a(group);
+    return enum_services<char>(scm, true, level, type, state, buf, size, need, count, resume, group ? &g : nullptr);
+}
 static WINAPI BOOL tt_EnumServicesStatusW(HANDLE scm, DWORD type, DWORD state, BYTE *buf, DWORD size, DWORD *need, DWORD *count, DWORD *resume)
 { return enum_services<WCHAR>(scm, false, 0, type, state, buf, size, need, count, resume, nullptr); }
 static WINAPI BOOL tt_EnumServicesStatusA(HANDLE scm, DWORD type, DWORD state, BYTE *buf, DWORD size, DWORD *need, DWORD *count, DWORD *resume)
@@ -1837,10 +1851,30 @@ static void *register_handler(const std::string &name, handler_ex hex, handler_p
     { tt::ScopedLock l(r->lock); r->hex = hex; r->h = h; r->ctx = ctx; }
     return r;
 }
-static WINAPI void *tt_RegisterServiceCtrlHandlerExW(const WCHAR *n, handler_ex h, void *ctx) { return register_handler(w8(n), h, nullptr, ctx); }
-static WINAPI void *tt_RegisterServiceCtrlHandlerExA(const char *n, handler_ex h, void *ctx) { return register_handler(a8(n), h, nullptr, ctx); }
-static WINAPI void *tt_RegisterServiceCtrlHandlerW(const WCHAR *n, handler_plain h) { return register_handler(w8(n), nullptr, h, nullptr); }
-static WINAPI void *tt_RegisterServiceCtrlHandlerA(const char *n, handler_plain h) { return register_handler(a8(n), nullptr, h, nullptr); }
+static WINAPI void *tt_RegisterServiceCtrlHandlerExW(const WCHAR *n, handler_ex h, void *ctx)
+{
+    size_t nl = 0;
+    if (n && !tt_safe_cwcsnlen(n, 4096, &nl)) { tt_set_last_error(0xC0000005u); return nullptr; }
+    return register_handler(w8(n), h, nullptr, ctx);
+}
+static WINAPI void *tt_RegisterServiceCtrlHandlerExA(const char *n, handler_ex h, void *ctx)
+{
+    size_t nl = 0;
+    if (n && !tt_safe_cstrnlen(n, 4096, &nl)) { tt_set_last_error(0xC0000005u); return nullptr; }
+    return register_handler(a8(n), h, nullptr, ctx);
+}
+static WINAPI void *tt_RegisterServiceCtrlHandlerW(const WCHAR *n, handler_plain h)
+{
+    size_t nl = 0;
+    if (n && !tt_safe_cwcsnlen(n, 4096, &nl)) { tt_set_last_error(0xC0000005u); return nullptr; }
+    return register_handler(w8(n), nullptr, h, nullptr);
+}
+static WINAPI void *tt_RegisterServiceCtrlHandlerA(const char *n, handler_plain h)
+{
+    size_t nl = 0;
+    if (n && !tt_safe_cstrnlen(n, 4096, &nl)) { tt_set_last_error(0xC0000005u); return nullptr; }
+    return register_handler(a8(n), nullptr, h, nullptr);
+}
 static WINAPI BOOL tt_SetServiceStatus(void *h, const DWORD *st)
 {
     running *cur = __atomic_load_n(&current, __ATOMIC_ACQUIRE);
