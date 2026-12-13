@@ -117,6 +117,10 @@ int main(void)
     CHECK(WSAIoctl(udp, SIO_KEEPALIVE_VALS, NULL, 0, NULL, 0, &cb, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEOPNOTSUPP && cb == 0);
     cb = 0xdeadbeef;
     CHECK(WSAIoctl(tcp, SIO_ADDRESS_LIST_QUERY, buf, 4, buf + 4, 4, &cb, NULL, NULL) == SOCKET_ERROR && WSAGetLastError() == WSAEINVAL && cb == 0);
+    /* FIONREAD has no IOC_IN: must not dereference unmapped input buffer */
+    ULONG avail = 0xdeadbeef;
+    cb = 0;
+    CHECK(WSAIoctl(tcp, FIONREAD, unmapped, 4, &avail, sizeof avail, &cb, NULL, NULL) == 0 && cb == 4 && avail == 0);
 
     /* 7. ioctlsocket parity: clears WSAGetLastError on success; unknown cmd -> WSAEOPNOTSUPP */
     u_long arg = 0;

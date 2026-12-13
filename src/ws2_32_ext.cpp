@@ -356,7 +356,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
     case FIONBIO_W: case FIONREAD_W: case SIOCATMARK_W: {
         if (code == FIONBIO_W && (!in || inl < 4)) return keep_fail(WSAEFAULT);
         if (code != FIONBIO_W && (!out || outl < 4)) return keep_fail(WSAEFAULT);   /* the count as it was */
-        ULONG v = in && inl >= 4 ? *(ULONG *)in : 0;
+        ULONG v = code == FIONBIO_W ? *(ULONG *)in : 0;
         if (tt_ioctlsocket(h, (LONG)code, &v)) return SOCKET_ERROR;
         if (code != FIONBIO_W) { *(ULONG *)out = v; return done(4); }
         return done(0);
@@ -603,10 +603,12 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         /* SOCKET_ADDRESS_LIST: the count, then the array at pointer alignment (bug: at 8, so 32-bit programs read
          * the count's padding as the first pointer) */
         DWORD need = (DWORD)(sizeof(void *) + addrs.size() * (sizeof(WS_SOCKET_ADDRESS) + alen));
+        if (need < 8) need = 8;
         /* Win11 26100 (x64 & WOW64 x86): non-zero outl < 8 returns WSAEINVAL with *ret = 0; else WSAEFAULT with need. */
         if (outl && outl < 8) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
         *ret = need;
         if (!out || outl < need) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        if (addrs.empty()) memset(out, 0, 8);
         *(INT *)out = (INT)addrs.size();
         WS_SOCKET_ADDRESS *sa = (WS_SOCKET_ADDRESS *)((char *)out + sizeof(void *));
         char *data = (char *)(sa + addrs.size());
