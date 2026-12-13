@@ -650,7 +650,7 @@ static void test_dib_info(void)
     q.biHeight = 4;
     CHECK(GetDIBits(dc, b4, 1, 2, out, (BITMAPINFO *)&q, DIB_RGB_COLORS) == 2 && out[0] == 0x030000 && out[1] == 0x020000);
     q.biHeight = 6;   /* taller than the bitmap: the rows it lacks are 0 */
-    CHECK(GetDIBits(dc, b4, 0, 2, out, (BITMAPINFO *)&q, DIB_RGB_COLORS) == 2 && out[0] == 0 && out[1] == 0);
+    CHECK(GetDIBits(dc, b4, 0, 2, out, (BITMAPINFO *)&q, DIB_RGB_COLORS) == 0 && out[0] == 0 && out[1] == 0);
     /* 8 bpp of a 32 bpp bitmap: Windows' default colour table (static colours, then a 3-3-2 cube) */
     struct { BITMAPINFOHEADER h; RGBQUAD c[256]; } q8 = { { sizeof(BITMAPINFOHEADER), 1, 1, 1, 8, BI_RGB } };
     BYTE o8[4];

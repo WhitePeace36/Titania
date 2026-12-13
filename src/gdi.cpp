@@ -701,8 +701,8 @@ typedef struct { LONG bmType, bmWidth, bmHeight, bmWidthBytes; WORD bmPlanes, bm
 static WINAPI HGDIOBJ tt_CreateBitmap(int w, int h, UINT planes, UINT bpp, const void *bits)
 {
     ensure_stock();
-    if (w < 0 || h < 0 || planes != 1 || bpp > 32) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (!w || !h) return stock[21];
+    if (w < 0 || h < 0 || planes != 1 || bpp > 32) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     int b = bpp <= 1 ? 1 : bpp <= 4 ? 4 : bpp <= 8 ? 8 : bpp <= 16 ? 16 : bpp <= 24 ? 24 : 32;
     gdi_bitmap *bm = new_bitmap(w, h, b);
     if (!bm) return nullptr;
@@ -713,7 +713,12 @@ static WINAPI HGDIOBJ tt_CreateBitmap(int w, int h, UINT planes, UINT bpp, const
     }
     return gdi_add(bm);
 }
-static WINAPI HGDIOBJ tt_CreateBitmapIndirect(const BITMAP_ *b) { return b ? tt_CreateBitmap(b->bmWidth, b->bmHeight, b->bmPlanes, b->bmBitsPixel, b->bmBits) : nullptr; }
+static WINAPI HGDIOBJ tt_CreateBitmapIndirect(const BITMAP_ *b)
+{
+    if (!b) return nullptr;
+    if (b->bmPlanes != 1 || b->bmBitsPixel > 32) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    return tt_CreateBitmap(b->bmWidth, b->bmHeight, b->bmPlanes, b->bmBitsPixel, b->bmBits);
+}
 static WINAPI HGDIOBJ tt_CreateCompatibleBitmap(HDC hdc, int w, int h)
 {
     ensure_stock();
@@ -864,12 +869,16 @@ static WINAPI HGDIOBJ tt_CreateDIBSection(HDC hdc, const BIH *bi, UINT usage, vo
     if (bits) *bits = nullptr;
     dib_info d;
     if (!bi) return nullptr;
-    if ((uintptr_t)bi >= 0x10000) {   /* no width: NULL and the error unchanged, as Windows */
-        struct { DWORD size; LONG w; } hdr;
-        memcpy(&hdr, bi, sizeof hdr);
-        if (hdr.size >= 40 && !hdr.w) return nullptr;
+    if ((uintptr_t)bi >= 0x10000) {   /* no width or compressed RLE: NULL and the error unchanged, as Windows */
+        BIH hdr = {};
+        DWORD bsz = 0; memcpy(&bsz, bi, sizeof bsz);
+        if (bsz >= 40) {
+            memcpy(&hdr, bi, sizeof hdr);
+            if (!hdr.biWidth || hdr.biCompression == 1 || hdr.biCompression == 2) return nullptr;
+        }
     }
     if (usage > 1 || (usage == 1 && !gdi_get_dc(hdc)) || !dib_parse(bi, usage, gdi_get_dc(hdc), false, &d)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (d.compression == 6 || (d.compression == 3 && usage == 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (!d.core) {
         BIH hdr;
         memcpy(&hdr, bi, sizeof hdr);
@@ -915,21 +924,19 @@ static WINAPI HGDIOBJ tt_CreateDIBitmap(HDC hdc, const BIH *bih, DWORD init, con
     if (!bih || (uintptr_t)bih < 0x10000) return nullptr;
     DWORD bsz = 0;
     memcpy(&bsz, bih, sizeof bsz);
-    LONG w, h; WORD bpp;
-    if (bsz == 12) { WORD core[4]; memcpy(core, (const uint8_t *)bih + 4, sizeof core); w = core[0]; h = core[1]; bpp = core[3]; }
+    if (bi && usage > 2 && bsz <= 124) return nullptr;
+    LONG w, h;
+    if (bsz == 12) { WORD core[4]; memcpy(core, (const uint8_t *)bih + 4, sizeof core); w = core[0]; h = core[1]; }
     else if (bsz >= 40) {
         BIH hdr; memcpy(&hdr, bih, sizeof hdr);
         if (hdr.biCompression == 4 /* BI_JPEG */ || hdr.biCompression == 5 /* BI_PNG */) return nullptr;
-        w = hdr.biWidth; h = hdr.biHeight == INT_MIN ? INT_MAX : hdr.biHeight < 0 ? -hdr.biHeight : hdr.biHeight; bpp = hdr.biBitCount;
+        w = hdr.biWidth; h = hdr.biHeight == INT_MIN ? INT_MAX : hdr.biHeight < 0 ? -hdr.biHeight : hdr.biHeight;
     }
     else return nullptr;
     if (w < 0) return nullptr;
-    HGDIOBJ hb = bpp == 1 ? tt_CreateBitmap((int)w, (int)h, 1, 1, nullptr) : tt_CreateCompatibleBitmap(hdc ? hdc : nullptr, (int)w, (int)h);
-    if (!hb) {   /* no DC: a display-compatible bitmap */
-        ensure_stock();
-        if (gdi_bitmap *nb = new_bitmap((int)w, (int)h, 32)) hb = gdi_add(nb);
-        else return nullptr;
-    }
+    if (!w || !h) { ensure_stock(); return stock[21]; }
+    HGDIOBJ hb = hdc ? tt_CreateCompatibleBitmap(hdc, (int)w, (int)h) : tt_CreateBitmap((int)w, (int)h, 1, 1, nullptr);
+    if (!hb) return nullptr;
     if ((init & 4 /* CBM_INIT */) && bits && bi) {
         bool oom = false;
         {
@@ -985,10 +992,9 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
     if (!bits && !bpp) {   /* describe the bitmap */
         if (core) { cw16[0] = (WORD)b->w; cw16[1] = (WORD)b->h; cw16[2] = 1; cw16[3] = (WORD)b->bpp; memcpy((uint8_t *)bi + 4, cw16, sizeof cw16); return b->h; }
         hdr.biWidth = b->w; hdr.biHeight = b->h; hdr.biPlanes = 1; hdr.biBitCount = (WORD)b->bpp;
-        hdr.biCompression = b->bitfields ? 3 : 0; hdr.biSizeImage = (DWORD)(b->stride * b->h);
+        hdr.biCompression = (b->bitfields || b->bpp == 16 || b->bpp == 32) ? 3 : 0; hdr.biSizeImage = (DWORD)(b->stride * b->h);
         hdr.biClrUsed = 0; hdr.biClrImportant = 0; hdr.biXPelsPerMeter = hdr.biYPelsPerMeter = 0;
         memcpy(bi, &hdr, sizeof hdr);
-        if (b->bitfields && bsz == 40) memcpy((uint8_t *)bi + 40, b->masks, 12);
         return b->h;
     }
     if (w <= 0 || !h) return 0;
@@ -1023,29 +1029,39 @@ static WINAPI int tt_GetDIBits(HDC hdc, HGDIOBJ hb, UINT start, UINT n, void *bi
         }
         if (!core) hdr.biClrUsed = 0;
     } else if (comp == 3 || comp == 6) {
-        memcpy(out.masks, (uint8_t *)bi + 40, (comp == 6 || bsz >= 56) ? 16 : 12);
+        DWORD m[4] = {};
+        memcpy(m, (uint8_t *)bi + 40, (comp == 6 || bsz >= 56) ? 16 : 12);
+        if (!bits || (!m[0] && !m[1] && !m[2])) {
+            if (b->bpp == (int)bpp && b->bitfields) memcpy(m, b->masks, 12);
+            else if (bpp == 32) { m[0] = 0xFF0000; m[1] = 0x00FF00; m[2] = 0x0000FF; }
+            else { m[0] = 0x7C00; m[1] = 0x03E0; m[2] = 0x001F; }
+            memcpy((uint8_t *)bi + 40, m, 12);
+        }
+        memcpy(out.masks, m, 16);
         out.bitfields = true;
     }
-    if (!core) { hdr.biClrImportant = 0; if (comp == 0 || comp == 3) hdr.biSizeImage = (DWORD)(stride64 * H); memcpy(bi, &hdr, sizeof hdr); }
-    if (!bits) return n ? (int)std::min<UINT>(n, (UINT)b->h) : 1;
+    if (!core) { hdr.biClrUsed = 0; hdr.biClrImportant = 0; if (comp == 0 || comp == 3) hdr.biSizeImage = (DWORD)(stride64 * H); memcpy(bi, &hdr, sizeof hdr); }
+    if (!bits) return 1;
     /* the rows: buffer row j is DIB scan line start + j (bottom-up) or row j + off (top-down) */
     long long lines = n, off;
     if (h > 0) { lines = std::min<long long>(lines, H - start); off = 0; }
     else { off = H - lines - start; if (off < 0) { off = 0; lines = H - start; } }
     std::vector<uint32_t> row((size_t)std::max(b->w, 1));
     int cw = (int)std::min<long long>(b->w, w);
+    long long copied = 0;
     for (long long j = 0; j < lines; j++) {
         long long src_y = h > 0 ? H - 1 - (start + j) : j + off;   /* the bitmap row (top-down) */
-        uint8_t *dst = (uint8_t *)bits + (h > 0 ? j : j) * (long long)stride;
+        uint8_t *dst = (uint8_t *)bits + j * (long long)stride;
         if (src_y < 0 || src_y >= b->h) { memset(dst, 0, (size_t)stride); continue; }
+        copied++;
         out.top = dst; out.pitch = stride;
-        if (cw < w) memset(dst, 0, (size_t)stride);
+        if (cw < w || bpp < 32) memset(dst, 0, (size_t)stride);
         if (bpp == 32 && b->bpp == 32 && (!b->bitfields || std_bgra_masks(b->masks)) && (!out.bitfields || std_bgra_masks(out.masks)))
             memcpy(dst, b->top + src_y * b->pitch, (size_t)cw * 4);   /* keep alpha */
         else { bitmap_to32(b, 0, (int)src_y, cw, 1, row.data(), cw); bitmap_from32(&out, 0, 0, cw, 1, row.data(), cw); }
     }
     out.top = nullptr;
-    return (int)lines;
+    return (int)copied;
 }
 extern "C" bool tt_gdi_rle_decode_mask(const dib_info *d, const void *bits, uint8_t **out_buf, uint8_t **out_mask)
 {
@@ -1270,10 +1286,13 @@ static int get_object(HGDIOBJ h, int n, void *out, bool ansi)
         if (b->dib && n >= (int)sizeof(DIBSECTION_)) {
             DIBSECTION_ ds = {};
             ds.dsBm = bm;
-            ds.dsBmih.biSize = 40; ds.dsBmih.biWidth = b->w; ds.dsBmih.biHeight = b->pitch < 0 ? b->h : -b->h; ds.dsBmih.biPlanes = 1;
+            ds.dsBmih.biSize = 40; ds.dsBmih.biWidth = b->w; ds.dsBmih.biHeight = b->h; ds.dsBmih.biPlanes = 1;
             ds.dsBmih.biBitCount = (WORD)b->bpp; ds.dsBmih.biCompression = b->bitfields ? 3 : 0; ds.dsBmih.biSizeImage = (DWORD)(b->stride * b->h);
             ds.dsBmih.biClrUsed = ds.dsBmih.biClrImportant = b->bpp <= 8 ? (DWORD)b->ncolors : 0;
-            memcpy(ds.dsBitfields, b->masks, 12);
+            if (b->bpp == 16 && !b->bitfields) {
+                ds.dsBmih.biCompression = 3 /* BI_BITFIELDS */;
+                ds.dsBitfields[0] = 0x7C00; ds.dsBitfields[1] = 0x03E0; ds.dsBitfields[2] = 0x001F;
+            } else memcpy(ds.dsBitfields, b->masks, 12);
             memcpy(out, &ds, sizeof ds);
             return sizeof ds;
         }

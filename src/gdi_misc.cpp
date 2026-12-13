@@ -73,7 +73,7 @@ static WINAPI int tt_StretchDIBits(HDC hd, int x, int y, int w, int h, int sx, i
         return rop == 0x00CC0020u ? (dm.h == INT_MIN ? INT_MAX : abs(dm.h)) : dm.h;
     }
     dib_info d;
-    if (!dc || !bits || !dib_parse(bi, usage, dc, true, &d)) return 0;
+    if (!dc || !bits || (sw < 0 && (int64_t)sx + sw < 0) || (sh < 0 && (int64_t)sy + sh < 0) || !dib_parse(bi, usage, dc, true, &d)) return 0;
     uint8_t *rle_buf = nullptr;
     if (d.compression == 1 || d.compression == 2) {
         if (!tt_gdi_rle_decode(&d, bits, &rle_buf)) return 0;
@@ -85,7 +85,9 @@ static WINAPI int tt_StretchDIBits(HDC hd, int x, int y, int w, int h, int sx, i
     blit(dc, x, y, w, h, &si, sx, top_y, sw, sh, rop, dc->s.stretch);
     view.top = nullptr;
     free(rle_buf);
-    return rop == 0x00CC0020u ? (d.h == INT_MIN ? INT_MAX : abs(d.h)) : d.h;
+    int ah = d.h == INT_MIN ? INT_MAX : abs(d.h);
+    if (rop == 0x00CC0020u && w == sw && h == sh && w > 0 && h > 0 && sy >= 0 && (int64_t)sy + sh < ah) return sy + sh;
+    return rop == 0x00CC0020u ? ah : d.h;
 }
 static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, int sx, int sy, UINT start, UINT lines, const void *bits, const BIH *bi, UINT usage)
 {
@@ -141,7 +143,11 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
     }
     /* 'bits' holds scan lines start..start+lines-1 (counted from the bottom for both bottom-up and top-down DIBs) */
     bool bottom_up = d.h > 0;
-    if (bottom_up) { if (start >= (UINT)d.h) return 0; lines = std::min<UINT>(lines, (UINT)d.h - start); }
+    if (bottom_up) {
+        long long end_line = std::min<long long>((long long)start + lines, std::min<long long>((long long)sy + (long long)h, (long long)d.h));
+        if (end_line <= (long long)start) return 0;
+        lines = (UINT)(end_line - start);
+    }
     if (lines > 0x7FFFFFFF) return 0;
     dib_info part = d;
     part.h = bottom_up ? (int)lines : -(int)lines;
@@ -149,7 +155,21 @@ static WINAPI int tt_SetDIBitsToDevice(HDC hd, int x, int y, DWORD w, DWORD h, i
     src_info si = dib_source(dc, &view);
     double top_y = (double)start + (double)lines - (double)sy - (double)h;
     if (w > 0x7FFFFFFF || h > 0x7FFFFFFF) { view.top = nullptr; return (int)lines; }
-    blit(dc, x, y, (int)w, (int)h, &si, sx, top_y, w, h, 0xCC0020, 1);
+    /* SetDIBitsToDevice transforms only destination (x,y); (w,h) are device pixels without mirroring. */
+    double dx0, dy0; gdi_lp_to_dp(dc, x, y, &dx0, &dy0);
+    int ox = (int)rnd(dx0), oy = (int)rnd(dy0);
+    if (dc->s.layout & 1 /* LAYOUT_RTL */) ox = ox + 1 - (int)w;
+    auto saved_wnd_ext = dc->s.wnd_ext, saved_vp_ext = dc->s.vp_ext;
+    auto saved_wnd_org = dc->s.wnd_org, saved_vp_org = dc->s.vp_org;
+    auto saved_world = dc->s.world;
+    DWORD saved_layout = dc->s.layout;
+    dc->s.wnd_ext = { 1, 1 }; dc->s.vp_ext = { 1, 1 };
+    dc->s.wnd_org = { 0, 0 }; dc->s.vp_org = { 0, 0 };
+    dc->s.world = {}; dc->s.layout = 0;
+    blit(dc, ox, oy, (int)w, (int)h, &si, sx, top_y, w, h, 0xCC0020, 1);
+    dc->s.wnd_ext = saved_wnd_ext; dc->s.vp_ext = saved_vp_ext;
+    dc->s.wnd_org = saved_wnd_org; dc->s.vp_org = saved_vp_org;
+    dc->s.world = saved_world; dc->s.layout = saved_layout;
     view.top = nullptr;
     return (int)lines;
 }

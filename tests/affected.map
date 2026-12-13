@@ -1265,7 +1265,6 @@ src/oleaut32_typelib.cpp  ^(typelib|oleaut32|wave_887)\b
 src/orpc.cpp              ^(marshal|oleaut32|wave_887)\b
 src/marshal.cpp           ^(marshal|oleaut32|wave_887)\b
 src/kernelbase_p3_ext.cpp ^(kernelbase_nls_549|oleaut32|wave_887)\b
-src/gdi.cpp               ^(gdi|oleaut32|wave_887)\b
 
 # Wave 892: combined comctl32 Wine conformance pass
 tests/wave_892.c          ^wave_892\b
@@ -1280,3 +1279,14 @@ src/updown.cpp            ^(comctl32|comctl32_conf_602|wave_892)\b
 src/monthcal.cpp          ^(comctl32|comctl32_conf_602|wave_892)\b
 src/propsheet.cpp         ^(comctl32|comctl32_conf_602|wave_892)\b
 src/syslink.cpp           ^(comctl32|comctl32_conf_602|wave_892)\b
+
+tests/wave_891.c          ^wave_891\b
+src/gdi.cpp               ^(gdi|oleaut32|wave_862|wave_887|wave_891)\b
+src/gdi_dc.cpp            ^(gdi|wave_862|wave_891)\b
+src/gdi_draw.cpp          ^(gdi|wave_862|wave_891)\b
+src/gdi_blit.cpp          ^(gdi|wave_854|wave_862|wave_883|wave_891)\b
+src/gdi_region.cpp        ^(gdi|wave_862|wave_891)\b
+src/gdi_misc.cpp          ^(gdi|stub_burn_476|wave_862|wave_891)\b
+src/gdi_ext.cpp           ^(gdi|gdi_opm_icm_555|stub_burn_476|wave_862|wave_891)\b
+src/gdi_text.cpp          ^(gdi|gdifont|wave_854|wave_862|wave_891)\b
+src/metafile.cpp          ^(gdi|gdi_font_emf_558|wave_862|wave_891)\b

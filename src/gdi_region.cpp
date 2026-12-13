@@ -147,9 +147,12 @@ static WINAPI HGDIOBJ tt_CreateRoundRectRgn(int l, int t, int r, int b, int ew, 
 static WINAPI HGDIOBJ tt_CreatePolyPolygonRgn(const POINT *pts, const INT *counts, int n, int mode)
 {
     if (!pts || !counts || n <= 0) return nullptr;
+    if (n > (1 << 26)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!tt_mem_readable(counts, (size_t)n * sizeof(INT))) return nullptr;
     long long total = 0;
     for (int i = 0; i < n; i++) { if (counts[i] < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; } total += counts[i]; }
     if (total > (1 << 26)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+    if (total > 0 && !tt_mem_readable(pts, (size_t)total * sizeof(POINT))) return nullptr;
     std::vector<double> x((size_t)total), y((size_t)total);
     bool outside = false;   /* points beyond Windows' 27-bit coordinate space give an empty region */
     for (long long i = 0; i < total; i++) {

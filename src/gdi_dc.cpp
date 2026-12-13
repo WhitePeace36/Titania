@@ -332,11 +332,12 @@ static WINAPI int tt_SetTextCharacterExtra(HDC h, int v)
     if (!dc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return (int)0x80000000; }
     int o = dc->s.charextra; dc->s.charextra = v; return o;
 }
-static WINAPI DWORD tt_GetLayout(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return dc ? dc->s.layout : 0xFFFFFFFFu; }
+static WINAPI DWORD tt_GetLayout(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); return (!dc || dc->type == G_METADC) ? 0xFFFFFFFFu : dc->s.layout; }
 static WINAPI DWORD tt_SetLayout(HDC h, DWORD v)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) return 0xFFFFFFFFu;
+    if (dc->type == G_METADC) { if (dc->mf) tt_mf_layout(dc, v); return 1 /* LAYOUT_RTL */; }
     DWORD o = dc->s.layout;
     dc->s.layout = v;
     if (v & 1 /* LAYOUT_RTL */) dc->s.mapmode = 8 /* MM_ANISOTROPIC */;
@@ -615,7 +616,7 @@ static WINAPI BOOL tt_ModifyWorldTransform(HDC h, const XFORM_ *x, DWORD mode)
 }
 static WINAPI BOOL tt_CombineTransform(XFORM_ *out, const XFORM_ *a, const XFORM_ *b)
 {
-    if (!out || !a || !b) return FALSE;
+    if (!out || !a || !b || !tt_mem_writable(out, sizeof *out) || !tt_mem_readable(a, sizeof *a) || !tt_mem_readable(b, sizeof *b)) return FALSE;
     gdi_xform r = mul({ a->eM11, a->eM12, a->eM21, a->eM22, a->eDx, a->eDy }, { b->eM11, b->eM12, b->eM21, b->eM22, b->eDx, b->eDy });
     *out = { (float)r.m11, (float)r.m12, (float)r.m21, (float)r.m22, (float)r.dx, (float)r.dy };
     return TRUE;

@@ -66,7 +66,7 @@ static inline bool brush_px(const gdi_paint *p, int x, int y, uint32_t *out)
     }
     int bx = ((px % b->pw) + b->pw) % b->pw, by = ((py % b->ph) + b->ph) % b->ph;
     uint32_t v = b->pattern[(size_t)by * b->pw + bx];
-    *out = b->mono ? (v ? p->bg : p->fg) : v & 0xFFFFFF;
+    *out = b->mono ? (v ? p->bg : p->fg) : v;
     return true;
 }
 

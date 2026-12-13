@@ -81,6 +81,7 @@ void end(gdi_mf *m, size_t start)
 /* EMF bounds: device coordinates of what the record covers */
 void grow(gdi_dc *dc, int x, int y)
 {
+    if (dc->path.open) return;
     G32(LPtoDP, BOOL (WINAPI *)(HDC, POINT *, int));
     POINT p = { x, y };
     LPtoDP_((HDC)dc->handle, &p, 1);
@@ -287,20 +288,48 @@ static void mf_dib_sizes(const void *bih, UINT usage, size_t *out_bmi, size_t *o
     *out_nbits = (comp == 1 || comp == 2) ? (size_t)img_sz : (*out_stride * ah);
     if (out_comp) *out_comp = comp;
 }
+static void emf_copy_bmi(bytes *out, const void *bih, UINT usage, size_t *out_stride, size_t *out_nbits, int *out_comp)
+{
+    uint32_t sz = get32((const uint8_t *)bih);
+    if (sz == 12) {
+        int w = get16((const uint8_t *)bih + 4), h = get16((const uint8_t *)bih + 6), bpp = get16((const uint8_t *)bih + 10);
+        size_t stride = (((size_t)w * (size_t)bpp + 31u) / 32u) * 4u;
+        BIH_ bi = {};
+        bi.biSize = sizeof bi; bi.biWidth = w; bi.biHeight = h; bi.biPlanes = 1; bi.biBitCount = (WORD)bpp;
+        bi.biSizeImage = (DWORD)(stride * (size_t)h);
+        out->assign((const uint8_t *)&bi, (const uint8_t *)&bi + sizeof bi);
+        if (bpp > 0 && bpp <= 8 && usage != 2) {
+            int nc = 1 << bpp;
+            const uint8_t *t = (const uint8_t *)bih + 12;
+            if (usage == 1) out->insert(out->end(), t, t + (size_t)nc * 2u);
+            else for (int i = 0; i < nc; i++) { uint8_t q[4] = { t[i * 3], t[i * 3 + 1], t[i * 3 + 2], 0 }; out->insert(out->end(), q, q + 4); }
+        }
+        *out_stride = stride; *out_nbits = stride * (size_t)h;
+        if (out_comp) *out_comp = 0;
+        return;
+    }
+    size_t bmi = 0;
+    mf_dib_sizes(bih, usage, &bmi, out_nbits, out_stride, out_comp);
+    const uint8_t *q = (const uint8_t *)bih;
+    out->assign(q, q + bmi);
+}
 void tt_mf_dib(gdi_dc *dc, int x, int y, int w, int h, int sx, int sy, int sw, int sh, const void *bits, const void *bih, UINT usage, DWORD rop)
 {
     gdi_mf *m = dc->mf; size_t s;
     size_t bmi = 0, nbits = 0, stride = 0;
-    mf_dib_sizes(bih, usage, &bmi, &nbits, &stride, nullptr);
     if (m->emf) {
+        bytes bmibuf;
+        emf_copy_bmi(&bmibuf, bih, usage, &stride, &nbits, nullptr);
+        bmi = bmibuf.size();
         size_t bmi_pad = (bmi + 3u) & ~3u;
         begin(m, 81, 0, &s);
         for (int v : { x, y, x + w - 1, y + h - 1, x, y, sx, sy, sw, sh }) put32(m->d, (uint32_t)v);
         put32(m->d, 80); put32(m->d, (uint32_t)bmi); put32(m->d, (uint32_t)(80 + bmi_pad)); put32(m->d, (uint32_t)nbits);
         put32(m->d, usage); put32(m->d, rop); put32(m->d, (uint32_t)w); put32(m->d, (uint32_t)h);
-        const uint8_t *q = (const uint8_t *)bih; m->d.insert(m->d.end(), q, q + bmi);
+        m->d.insert(m->d.end(), bmibuf.begin(), bmibuf.end());
         while (m->d.size() % 4) m->d.push_back(0);
     } else {
+        mf_dib_sizes(bih, usage, &bmi, &nbits, &stride, nullptr);
         begin(m, 0, 0x0F43, &s);
         put32(m->d, rop); put16(m->d, usage); put16(m->d, sh); put16(m->d, sw); put16(m->d, sy); put16(m->d, sx);
         put16(m->d, h); put16(m->d, w); put16(m->d, y); put16(m->d, x);
@@ -315,17 +344,25 @@ void tt_mf_setdibits(gdi_dc *dc, int x, int y, DWORD w, DWORD h, int sx, int sy,
     gdi_mf *m = dc->mf; size_t s;
     size_t bmi = 0, nbits = 0, stride = 0;
     int comp = 0;
-    mf_dib_sizes(bih, usage, &bmi, &nbits, &stride, &comp);
-    if (comp != 1 && comp != 2 && stride && lines) nbits = std::min(nbits, stride * (size_t)lines);
     if (m->emf) {
+        bytes bmibuf;
+        emf_copy_bmi(&bmibuf, bih, usage, &stride, &nbits, &comp);
+        bmi = bmibuf.size();
+        UINT rec_lines = lines;
+        if (comp != 1 && comp != 2 && stride && lines) {
+            if (h && lines > h) rec_lines = (UINT)h;
+            nbits = std::min(nbits, stride * (size_t)rec_lines);
+        }
         size_t bmi_pad = (bmi + 3u) & ~3u;
         begin(m, 80, 0, &s);
         for (int v : { x, y, x + (int)w - 1, y + (int)h - 1, x, y, sx, sy, (int)w, (int)h }) put32(m->d, (uint32_t)v);
         put32(m->d, 76); put32(m->d, (uint32_t)bmi); put32(m->d, (uint32_t)(76 + bmi_pad)); put32(m->d, (uint32_t)nbits);
-        put32(m->d, usage); put32(m->d, start); put32(m->d, lines);
-        const uint8_t *q = (const uint8_t *)bih; m->d.insert(m->d.end(), q, q + bmi);
+        put32(m->d, usage); put32(m->d, start); put32(m->d, rec_lines);
+        m->d.insert(m->d.end(), bmibuf.begin(), bmibuf.end());
         while (m->d.size() % 4) m->d.push_back(0);
     } else {
+        mf_dib_sizes(bih, usage, &bmi, &nbits, &stride, &comp);
+        if (comp != 1 && comp != 2 && stride && lines) nbits = std::min(nbits, stride * (size_t)lines);
         begin(m, 0, 0x0D33, &s);
         put16(m->d, usage); put16(m->d, lines); put16(m->d, start); put16(m->d, sy); put16(m->d, sx);
         put16(m->d, (int)h); put16(m->d, (int)w); put16(m->d, y); put16(m->d, x);
@@ -392,10 +429,72 @@ void tt_mf_text(gdi_dc *dc, int x, int y, UINT opts, const RECT *rc, const WCHAR
     }
     grow(dc, x, y);
 }
-/* a blit from a source DC: its pixels as a 32 bpp DIB */
-void tt_mf_blt(gdi_dc *dc, int x, int y, int w, int h, HDC src, int sx, int sy, int sw, int sh, DWORD rop)
+/* Pack a source DC's selected bitmap in its native DIB format (1/4/8bpp with color table,
+ * 16/32bpp with BI_BITFIELDS masks, 24bpp BI_RGB) plus the source DC's LP-to-DP transform. */
+static bool emf_pack_src_dib(gdi_dc *sdc, bytes *bmi_out, bytes *bits_out, XFORM_ *xf_out, COLORREF *bk_out)
+{
+    if (!sdc || !sdc->surface || !sdc->surface->top || sdc->surface->w <= 0 || sdc->surface->h <= 0) return false;
+    gdi_bitmap *b = sdc->surface;
+    double x0, y0, x1, y1, x2, y2;
+    gdi_lp_to_dp(sdc, 0, 0, &x0, &y0);
+    gdi_lp_to_dp(sdc, 1, 0, &x1, &y1);
+    gdi_lp_to_dp(sdc, 0, 1, &x2, &y2);
+    *xf_out = { (float)(x1 - x0), (float)(y1 - y0), (float)(x2 - x0), (float)(y2 - y0), (float)x0, (float)y0 };
+    *bk_out = sdc->s.bk;
+    uint32_t stride = (uint32_t)(((uint64_t)b->w * (uint64_t)b->bpp + 31u) / 32u * 4u);
+    uint32_t nbits = stride * (uint32_t)b->h;
+    BIH_ bi = {};
+    bi.biSize = sizeof bi; bi.biWidth = b->w; bi.biHeight = b->h; bi.biPlanes = 1; bi.biBitCount = (WORD)b->bpp;
+    bi.biCompression = (b->bpp == 16 || b->bpp == 32) ? 3u /* BI_BITFIELDS */ : 0u;
+    bi.biSizeImage = nbits;
+    bmi_out->assign((const uint8_t *)&bi, (const uint8_t *)&bi + sizeof bi);
+    if (b->bpp <= 8) {
+        int nc = 1 << b->bpp;
+        for (int i = 0; i < nc; i++) {
+            uint32_t c = i < b->ncolors ? b->pal[i] : 0;
+            uint8_t q[4] = { (uint8_t)c, (uint8_t)(c >> 8), (uint8_t)(c >> 16), 0 };
+            bmi_out->insert(bmi_out->end(), q, q + 4);
+        }
+    } else if (b->bpp == 16 || b->bpp == 32) {
+        DWORD m[3];
+        if (b->bitfields) { m[0] = b->masks[0]; m[1] = b->masks[1]; m[2] = b->masks[2]; }
+        else if (b->bpp == 32) { m[0] = 0xFF0000; m[1] = 0x00FF00; m[2] = 0x0000FF; }
+        else { m[0] = 0x7C00; m[1] = 0x03E0; m[2] = 0x001F; }
+        bmi_out->insert(bmi_out->end(), (const uint8_t *)m, (const uint8_t *)m + 12);
+    }
+    bits_out->assign(nbits, 0);
+    for (int y = 0; y < b->h; y++) {
+        const uint8_t *sr = b->top + (long)(b->h - 1 - y) * b->pitch;
+        memcpy(bits_out->data() + (size_t)y * stride, sr, std::min<size_t>(stride, (size_t)b->stride));
+    }
+    return true;
+}
+/* a blit from a source DC: native EMR_BITBLT/EMR_STRETCHBLT on EMF, 32-bpp DIB on WMF */
+void tt_mf_blt(gdi_dc *dc, int x, int y, int w, int h, HDC src, int sx, int sy, int sw, int sh, DWORD rop, bool stretch)
 {
     if (!src) { tt_mf_patblt(dc, x, y, w, h, rop); return; }
+    gdi_mf *m = dc->mf;
+    if (m->emf) {
+        gdi_dc *sdc = gdi_get_dc(src);
+        bytes bmi, bits; XFORM_ xf = {}; COLORREF bk = 0xFFFFFF;
+        if (!emf_pack_src_dib(sdc, &bmi, &bits, &xf, &bk)) return;
+        size_t s;
+        uint32_t hdr_sz = stretch ? 108u : 100u;
+        begin(m, stretch ? 77 /* EMR_STRETCHBLT */ : 76 /* EMR_BITBLT */, 0, &s);
+        for (int v : { x, y, x + w - 1, y + h - 1, x, y, w, h }) put32(m->d, (uint32_t)v);
+        put32(m->d, rop);
+        put32(m->d, (uint32_t)sx); put32(m->d, (uint32_t)sy);
+        const uint8_t *xp = (const uint8_t *)&xf; m->d.insert(m->d.end(), xp, xp + sizeof xf);
+        put32(m->d, bk); put32(m->d, 0 /* DIB_RGB_COLORS */);
+        put32(m->d, hdr_sz); put32(m->d, (uint32_t)bmi.size());
+        put32(m->d, hdr_sz + (uint32_t)bmi.size()); put32(m->d, (uint32_t)bits.size());
+        if (stretch) { put32(m->d, (uint32_t)sw); put32(m->d, (uint32_t)sh); }
+        m->d.insert(m->d.end(), bmi.begin(), bmi.end());
+        m->d.insert(m->d.end(), bits.begin(), bits.end());
+        end(m, s);
+        grow(dc, x, y); grow(dc, x + w - 1, y + h - 1);
+        return;
+    }
     G32(CreateCompatibleDC, HDC (WINAPI *)(HDC));
     G32(CreateDIBSection, HANDLE (WINAPI *)(HDC, const void *, UINT, void **, HANDLE, DWORD));
     G32(SelectObject, HGDIOBJ (WINAPI *)(HDC, HGDIOBJ));
@@ -422,44 +521,41 @@ bool tt_mf_alphablend(gdi_dc *dc, int x, int y, int w, int h, HDC src, int sx, i
     if (w <= 0 || h <= 0 || dsw <= 0 || dsh <= 0) return true;
     if (dsw > 16384 || dsh > 16384) return false;
     gdi_dc *sdc = gdi_get_dc(src);
-    COLORREF bk = sdc ? sdc->s.bk : 0xFFFFFF;
-    G32(CreateCompatibleDC, HDC (WINAPI *)(HDC));
-    G32(CreateDIBSection, HANDLE (WINAPI *)(HDC, const void *, UINT, void **, HANDLE, DWORD));
-    G32(SelectObject, HGDIOBJ (WINAPI *)(HDC, HGDIOBJ));
-    G32(StretchBlt, BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, int, int, DWORD));
-    G32(DeleteDC, BOOL (WINAPI *)(HDC));
-    G32(DeleteObject, BOOL (WINAPI *)(HGDIOBJ));
-    BIH_ bi = { sizeof bi, dsw, -dsh, 1, 32, 0, (DWORD)((size_t)dsw * (size_t)dsh * 4u), 0, 0, 0, 0 };
-    void *bits = nullptr;
-    HDC mem = CreateCompatibleDC_(nullptr);
-    HANDLE bmp = CreateDIBSection_(nullptr, &bi, 0, &bits, nullptr, 0);
-    if (!mem || !bmp || !bits) {
-        if (bmp) DeleteObject_(bmp);
-        if (mem) DeleteDC_(mem);
-        return false;
-    }
-    HGDIOBJ old = SelectObject_(mem, bmp);
-    StretchBlt_(mem, 0, 0, dsw, dsh, src, sx, sy, sw, sh, 0x00CC0020 /* SRCCOPY */);
-    SelectObject_(mem, old);
-    size_t nbits = (size_t)dsw * (size_t)dsh * 4u;
+    bytes bmi, bits; XFORM_ xf = {}; COLORREF bk = 0xFFFFFF;
+    if (!emf_pack_src_dib(sdc, &bmi, &bits, &xf, &bk)) return false;
     size_t s;
     begin(m, 114 /* EMR_ALPHABLEND */, 0, &s);
     for (int v : { x, y, x + w - 1, y + h - 1, x, y, w, h }) put32(m->d, (uint32_t)v);
     put32(m->d, bf);
-    put32(m->d, 0); put32(m->d, 0);
-    XFORM_ id = { 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
-    const uint8_t *xp = (const uint8_t *)&id; m->d.insert(m->d.end(), xp, xp + sizeof id);
+    put32(m->d, (uint32_t)sx); put32(m->d, (uint32_t)sy);
+    const uint8_t *xp = (const uint8_t *)&xf; m->d.insert(m->d.end(), xp, xp + sizeof xf);
     put32(m->d, bk); put32(m->d, 0 /* DIB_RGB_COLORS */);
-    put32(m->d, 108); put32(m->d, (uint32_t)sizeof bi);
-    put32(m->d, 108 + (uint32_t)sizeof bi); put32(m->d, (uint32_t)nbits);
-    put32(m->d, (uint32_t)dsw); put32(m->d, (uint32_t)dsh);
-    const uint8_t *bp = (const uint8_t *)&bi; m->d.insert(m->d.end(), bp, bp + sizeof bi);
-    const uint8_t *qp = (const uint8_t *)bits; m->d.insert(m->d.end(), qp, qp + nbits);
+    put32(m->d, 108); put32(m->d, (uint32_t)bmi.size());
+    put32(m->d, 108 + (uint32_t)bmi.size()); put32(m->d, (uint32_t)bits.size());
+    put32(m->d, (uint32_t)sw); put32(m->d, (uint32_t)sh);
+    m->d.insert(m->d.end(), bmi.begin(), bmi.end());
+    m->d.insert(m->d.end(), bits.begin(), bits.end());
     end(m, s);
     grow(dc, x, y); grow(dc, x + w - 1, y + h - 1);
-    DeleteObject_(bmp);
-    DeleteDC_(mem);
     return true;
+}
+void tt_mf_path(gdi_dc *dc, uint32_t rec_type, int arg, bool has_arg)
+{
+    gdi_mf *m = dc->mf;
+    if (!m || !m->emf) return;
+    size_t s;
+    begin(m, rec_type, 0, &s);
+    if (has_arg) put32(m->d, (uint32_t)arg);
+    end(m, s);
+}
+void tt_mf_layout(gdi_dc *dc, DWORD layout)
+{
+    gdi_mf *m = dc->mf;
+    if (!m || m->emf) return;
+    size_t s;
+    begin(m, 0, 0x0149 /* META_SETLAYOUT */, &s);
+    put32(m->d, layout);
+    end(m, s);
 }
 /* EMR_GRADIENTFILL as Windows writes it: the bounds of the vertices the meshes use (inclusive, so
  * right and bottom minus 1), every vertex, then the indexes (two per rectangle, Wine's layout; Windows
@@ -644,7 +740,7 @@ HGDIOBJ close_recording(HDC h, bool emf)
 }
 const uint8_t *wmf_records(const bytes &d, size_t *n) { if (d.size() < 18) { *n = 0; return nullptr; } size_t hs = get16(&d[2]) * 2u; *n = d.size() > hs ? d.size() - hs : 0; return d.data() + hs; }
 bool valid_wmf(const uint8_t *p, size_t n) { return n >= 18 && (get16(p) == 1 || get16(p) == 2) && get16(p + 2) == 9 && (get16(p + 4) == 0x300 || get16(p + 4) == 0x100); }
-bool valid_emf(const uint8_t *p, size_t n) { return n >= 88 && get32(p) == 1 && get32(p + 40) == 0x464D4520; }
+bool valid_emf(const uint8_t *p, size_t n) { return n >= 88 && !(n & 3) && get32(p) == 1 && get32(p + 40) == 0x464D4520 && !(get32(p + 48) & 3); }
 }
 
 static WINAPI HDC tt_CreateMetaFileW(const WCHAR *file)
@@ -817,6 +913,7 @@ struct gdi_fns {
     F(PolyBezier, BOOL (WINAPI *)(HDC, const POINT *, DWORD)); F(PolyBezierTo, BOOL (WINAPI *)(HDC, const POINT *, DWORD));
     F(PolylineTo, BOOL (WINAPI *)(HDC, const POINT *, DWORD)); F(PolyPolygon, BOOL (WINAPI *)(HDC, const POINT *, const int *, int));
     F(SetPixel, COLORREF (WINAPI *)(HDC, int, int, COLORREF)); F(PatBlt, BOOL (WINAPI *)(HDC, int, int, int, int, DWORD));
+    F(StretchBlt, BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, int, int, DWORD));
     F(StretchDIBits, int (WINAPI *)(HDC, int, int, int, int, int, int, int, int, const void *, const void *, UINT, DWORD));
     F(SelectObject, HGDIOBJ (WINAPI *)(HDC, HGDIOBJ)); F(DeleteObject, BOOL (WINAPI *)(HGDIOBJ)); F(GetStockObject, HGDIOBJ (WINAPI *)(int));
     F(CreatePen, HGDIOBJ (WINAPI *)(int, int, COLORREF)); F(CreateBrushIndirect, HGDIOBJ (WINAPI *)(const void *));
@@ -827,7 +924,7 @@ struct gdi_fns {
     F(ModifyWorldTransform, BOOL (WINAPI *)(HDC, const XFORM_ *, DWORD)); F(SetGraphicsMode, int (WINAPI *)(HDC, int));
     F(CombineTransform, BOOL (WINAPI *)(XFORM_ *, const XFORM_ *, const XFORM_ *)); F(SetMapperFlags, DWORD (WINAPI *)(HDC, DWORD));
     F(BeginPath, BOOL (WINAPI *)(HDC)); F(EndPath, BOOL (WINAPI *)(HDC)); F(CloseFigure, BOOL (WINAPI *)(HDC)); F(FillPath, BOOL (WINAPI *)(HDC));
-    F(StrokePath, BOOL (WINAPI *)(HDC)); F(StrokeAndFillPath, BOOL (WINAPI *)(HDC)); F(AbortPath, BOOL (WINAPI *)(HDC));
+    F(StrokePath, BOOL (WINAPI *)(HDC)); F(StrokeAndFillPath, BOOL (WINAPI *)(HDC)); F(AbortPath, BOOL (WINAPI *)(HDC)); F(SelectClipPath, BOOL (WINAPI *)(HDC, int));
     F(GdiGradientFill, BOOL (WINAPI *)(HDC, void *, ULONG, void *, ULONG, ULONG));
     F(GdiAlphaBlend, BOOL (WINAPI *)(HDC, int, int, int, int, HDC, int, int, int, int, BLENDFUNCTION_));
     F(CreateCompatibleDC, HDC (WINAPI *)(HDC)); F(DeleteDC, BOOL (WINAPI *)(HDC));
@@ -1091,6 +1188,7 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
     case 62: g.FillPath(h); break;
     case 63: g.StrokeAndFillPath(h); break;
     case 64: g.StrokePath(h); break;
+    case 67: g.SelectClipPath(h, L(0)); break;
     case 68: g.AbortPath(h); break;
     case 2: case 3: case 4: case 5: case 6: case 85: case 86: case 87: case 88: case 89: {   /* poly*, 32- and 16-bit points */
         bool small = type >= 85;
@@ -1172,10 +1270,28 @@ static WINAPI BOOL tt_PlayEnhMetaFileRecord(HDC h, HGDIOBJ *table, const void *r
         if (!cbbmi) { g.PatBlt(h, x, y, cx, cy, rop); break; }
         uint64_t cbbits = np > 22 ? (uint32_t)L(22) : 0;
         UINT usage = (UINT)L(18);
-        if (!dib_record_valid(rec, size, offbmi, cbbmi, offbits, cbbits, usage)) return FALSE;
-        const BIH_ *bi = (const BIH_ *)(rec + offbmi);
-        int sw = type == 77 && np > 24 ? L(23) : cx, sh = type == 77 && np > 24 ? L(24) : cy;
-        g.StretchDIBits(h, x, y, cx, cy, L(9), L(10), sw, sh, rec + offbits, bi, usage, rop);
+        BIH_ bi;
+        if (!dib_record_valid(rec, size, offbmi, cbbmi, offbits, cbbits, usage, &bi)) return FALSE;
+        uint64_t bh64 = (uint64_t)llabs((long long)bi.biHeight);
+        if (bi.biWidth > 16384 || bh64 > 16384) return FALSE;
+        int bw = bi.biWidth, bh = (int)bh64;
+        BIH_ dbi = { sizeof dbi, bw, -bh, 1, 32, 0, 0, 0, 0, 0, 0 };
+        void *bits = nullptr;
+        HDC mem = g.CreateCompatibleDC(nullptr);
+        HANDLE bmp = g.CreateDIBSection(nullptr, &dbi, 0, &bits, nullptr, 0);
+        if (mem && bmp) {
+            HGDIOBJ old = g.SelectObject(mem, bmp);
+            g.StretchDIBits(mem, 0, 0, bw, bh, 0, 0, bw, bh, rec + offbits, rec + offbmi, usage, 0x00CC0020);
+            g.SetBkColor(mem, (COLORREF)L(17));
+            XFORM_ xf; memcpy(&xf, p + 11 * 4, sizeof xf);
+            g.SetGraphicsMode(mem, 2 /* GM_ADVANCED */);
+            g.SetWorldTransform(mem, &xf);
+            int scx = (type == 77 && np > 24) ? L(23) : cx, scy = (type == 77 && np > 24) ? L(24) : cy;
+            g.StretchBlt(h, x, y, cx, cy, mem, L(9), L(10), scx, scy, rop);
+            g.SelectObject(mem, old);
+        }
+        if (bmp) g.DeleteObject(bmp);
+        if (mem) g.DeleteDC(mem);
         break;
     }
     case 84: {   /* EXTTEXTOUTW: bounds(4) graphicsmode exscale eyscale, EMRTEXT: x y nChars offString options rect(4) offDx */

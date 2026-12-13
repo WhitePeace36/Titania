@@ -56,7 +56,7 @@ void ft_init()
  * shared by its faces and by the open FT_Faces made from it. */
 struct mem_font { std::vector<uint8_t> data; int refs = 0; };
 struct private_font {
-    std::string family, path;   /* path: the Unix file (empty for memory fonts) */
+    std::string family, path, res_path;   /* path: font file for FreeType; res_path: registered path (e.g. .fot) */
     int index;
     mem_font *mem;
     bool enumerable;            /* a file added without FR_NOT_ENUM (memory fonts never are) */
@@ -208,7 +208,7 @@ struct gdi_face {
     int refs = 0;
 };
 namespace {
-struct font_cache { double sy, sx; gdi_face *face; };
+struct font_cache { double sy, sx; bool mono; gdi_face *face; };
 std::unordered_map<gdi_font *, std::vector<font_cache>> sized;   /* per font: the faces it was realized at */
 std::map<face_key, gdi_face *> faces;
 
@@ -599,15 +599,18 @@ gdi_face *face_for(gdi_font *font, gdi_dc *dc)
 {
     pthread_once(&ft_once, ft_init);
     double sy = dc ? gdi_scale_y(dc) : 1, sx = dc ? gdi_scale_x(dc) : 1;
+    bool force_mono = dc && !dc->mf && dc->surface && dc->surface->bpp <= 8;
     std::vector<font_cache> &cache = sized[font];
-    for (const font_cache &c : cache) if (c.sy == sy && c.sx == sx) return c.face;
-    gdi_face *f = resolve(font->lf, sy, sx);
+    for (const font_cache &c : cache) if (c.sy == sy && c.sx == sx && c.mono == force_mono) return c.face;
+    LOGFONTW_ lf = font->lf;
+    if (force_mono) lf.lfQuality = 3 /* NONANTIALIASED_QUALITY */;
+    gdi_face *f = resolve(lf, sy, sx);
     if (!f) return nullptr;
     f->refs++;
     /* a few scales per font: zooming (SetWorldTransform, MM_ANISOTROPIC) makes a new one per step, and each held a
      * face and its glyphs for the font's life (the request cache above still keeps the recent ones) */
     if (cache.size() >= 8) { release_face(cache.front().face); cache.erase(cache.begin()); }
-    cache.push_back({ sy, sx, f });
+    cache.push_back({ sy, sx, force_mono, f });
     return f;
 }
 gdi_face_impl *fallback_for(gdi_face *f, uint32_t ch)
@@ -999,15 +1002,21 @@ static UINT font_cp_of(HDC h)
 static bool cp_is_dbcs(UINT cp) { return cp == 932 || cp == 936 || cp == 949 || cp == 950 || cp == 1361; }
 static UINT cp_char_to_u16(UINT cp, UINT c)
 {
+    c &= 0xFFFFu;
     char b[2]; int n = 0;
-    if (c > 0xFF) b[n++] = (char)(c >> 8);
-    b[n++] = (char)c;
+    if (c > 0xFF && cp_is_dbcs(cp)) {
+        typedef BOOL (WINAPI *idlb_t)(UINT, BYTE);
+        static void *idlb_slot;
+        auto idlb = (idlb_t)tt_cached_builtin(&idlb_slot, "kernel32", "IsDBCSLeadByteEx");
+        if (idlb && idlb(cp, (BYTE)(c >> 8))) b[n++] = (char)(c >> 8);
+    }
+    b[n++] = (char)(c & 0xFF);
     WCHAR w[2];
     typedef int (WINAPI *m2w_t)(UINT, DWORD, const char *, int, WCHAR *, int);
     static void *m2w_slot;
     auto m2w = (m2w_t)tt_cached_builtin(&m2w_slot, "kernel32", "MultiByteToWideChar");
     if (m2w && m2w(cp, 0, b, n, w, 2) == 1) return w[0];
-    return tt_acp_to_utf16(b, n, w, 2) == 1 ? w[0] : c;
+    return tt_acp_to_utf16(b, n, w, 2) == 1 ? w[0] : (c & 0xFF);
 }
 /* the code range of GetCharWidth(32)A, GetCharABCWidthsA and their Float forms: single bytes in a
  * single-byte (or UTF-8) code page; in a double-byte one codes up to 0xFFFF that share the lead byte
@@ -1205,9 +1214,11 @@ static WINAPI int tt_GetTextCharsetInfo(HDC h, void *sig, DWORD flags)
 {
     (void)flags;
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
-    if (sig) memset(sig, 0, 24);
+    bool sig_ok = sig && tt_mem_writable(sig, 24);
+    if (sig_ok) memset(sig, 0, 24);
     if (!dc_font(h, &dc, &font, &f)) return 1 /* DEFAULT_CHARSET */;
-    if (sig) { DWORD s[6]; font_signature(f->main.face, s); memcpy(sig, s, 24); }
+    if (sig && !sig_ok) return 1 /* DEFAULT_CHARSET */;
+    if (sig_ok) { DWORD s[6]; font_signature(f->main.face, s); memcpy(sig, s, 24); }
     return realized_charset(f, font->lf.lfCharSet);
 }
 static WINAPI int tt_GetTextCharset(HDC h) { return tt_GetTextCharsetInfo(h, nullptr, 0); }
@@ -1316,7 +1327,13 @@ static WINAPI DWORD tt_GetFontUnicodeRanges(HDC h, void *gs)
     for (size_t i = 0; i < ranges.size(); i++) { WORD r[2] = { (WORD)ranges[i].first, (WORD)ranges[i].second }; memcpy(o + 16 + i * 4, r, 4); }
     return size;
 }
-static WINAPI BOOL tt_GetRasterizerCaps(void *st, UINT n) { if (st && n >= 6) { WORD v[3] = { 6, 3 /* TT_AVAILABLE | TT_ENABLED */, 0 }; memcpy(st, v, 6); } return TRUE; }
+static WINAPI BOOL tt_GetRasterizerCaps(void *st, UINT n)
+{
+    UINT copy = std::min<UINT>(n, 6);
+    if (!st || !tt_mem_writable(st, copy ? copy : 1)) return FALSE;
+    if (copy) { WORD v[3] = { 6, 3 /* TT_AVAILABLE | TT_ENABLED */, 0 }; memcpy(st, v, copy); }
+    return TRUE;
+}
 
 /* OUTLINETEXTMETRICW */
 typedef struct { BYTE b[10]; } PANOSE_;
@@ -1456,14 +1473,15 @@ int o_cubic(const FT_Vector *a, const FT_Vector *b, const FT_Vector *to, void *u
 }
 static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ *gm, DWORD n, void *buf, const MAT2_ *mat)
 {
-    (void)mat;
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
-    if (!gm || !dc_font(h, &dc, &font, &f)) return 0xFFFFFFFF;
+    if (!gm || !mat || !dc_font(h, &dc, &font, &f)) return 0xFFFFFFFF;
+    ch &= 0xFFFFu;
     FT_UInt gi; gdi_face_impl *fi;
     if (fmt & 0x80 /* GGO_GLYPH_INDEX */) { gi = ch; fi = &f->main; } else fi = char_face(f, ch, &gi);
     UINT kind = fmt & 0x7;
+    if (kind > 6) return 0xFFFFFFFF;
     bool unhinted = fmt & 0x100 /* GGO_UNHINTED */;
-    int load = unhinted ? FT_LOAD_NO_HINTING : FT_LOAD_DEFAULT;
+    int load = unhinted ? FT_LOAD_NO_HINTING : (FT_LOAD_DEFAULT | (fi->mono_render ? FT_LOAD_TARGET_MONO : FT_LOAD_TARGET_NORMAL));
     /* GGO_METRICS (layout code asks per character, per frame) comes from the face's box cache */
     uint32_t box_key = gi | (unhinted ? 0x80000000u : 0);
     auto cached = kind == 0 ? fi->boxes.find(box_key) : fi->boxes.end();
@@ -1475,21 +1493,26 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
         s = fi->face->glyph;
         FT_Outline_Get_CBox(&s->outline, &bb);
         adv = s->advance.x;
-        if (fi->boxes.size() >= max_glyphs) fi->boxes.clear();
-        fi->boxes[box_key] = { bb, adv };
+        if (kind == 0) {
+            if (fi->boxes.size() >= max_glyphs) fi->boxes.clear();
+            fi->boxes[box_key] = { bb, adv };
+        }
     }
+    GLYPHMETRICS_ out_gm = {};
     long x0 = bb.xMin >> 6, y0 = bb.yMin >> 6, x1 = (bb.xMax + 63) >> 6, y1 = (bb.yMax + 63) >> 6;
-    gm->gmBlackBoxX = (UINT)std::max(1L, x1 - x0); gm->gmBlackBoxY = (UINT)std::max(1L, y1 - y0);
-    gm->gmptGlyphOrigin = { (LONG)x0, (LONG)y1 };
-    gm->gmCellIncX = (short)((adv + 32) >> 6); gm->gmCellIncY = 0;
-    if (kind == 0) return 1;   /* GGO_METRICS */
+    out_gm.gmBlackBoxX = (UINT)std::max(1L, x1 - x0); out_gm.gmBlackBoxY = (UINT)std::max(1L, y1 - y0);
+    out_gm.gmptGlyphOrigin = { (LONG)x0, (LONG)y1 };
+    out_gm.gmCellIncX = (short)((adv + 32) >> 6); out_gm.gmCellIncY = 0;
+    if (kind == 0) { *gm = out_gm; return 1; }   /* GGO_METRICS */
     if (kind == 2 || kind == 3) {   /* GGO_NATIVE, GGO_BEZIER */
         outline_writer w; w.cubic = kind == 3;
         FT_Outline_Funcs fn = { o_move, o_line, o_conic, o_cubic, 0, 0 };
         FT_Outline_Decompose(&s->outline, &fn, &w);
-        if (!buf || !n) return (DWORD)w.out.size();
+        if (w.out.empty() && buf && n) return 0xFFFFFFFF;
+        if (!buf || !n) { *gm = out_gm; return (DWORD)w.out.size(); }
         if (n < w.out.size()) return 0xFFFFFFFF;
         memcpy(buf, w.out.data(), w.out.size());
+        *gm = out_gm;
         return (DWORD)w.out.size();
     }
     /* bitmaps: rows DWORD-aligned, top row first */
@@ -1499,15 +1522,17 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
     if ((double)(x1 - x0 + 2) * (double)(y1 - y0 + 2) > 4096.0 * 4096.0) return 0xFFFFFFFF;
     if (FT_Render_Glyph(s, mono ? FT_RENDER_MODE_MONO : FT_RENDER_MODE_NORMAL)) return 0xFFFFFFFF;
     FT_Bitmap &b = s->bitmap;
-    if (!b.width || !b.rows) {
-        gm->gmBlackBoxX = 1; gm->gmBlackBoxY = 1; gm->gmptGlyphOrigin = { 0, 0 };
+    if (!s->outline.n_contours || !b.width || !b.rows) {
+        if (buf && n) return 0xFFFFFFFF;
+        out_gm.gmBlackBoxX = 1; out_gm.gmBlackBoxY = 1; out_gm.gmptGlyphOrigin = { 0, 0 };
+        *gm = out_gm;
         return 0;
     }
     int bw = (int)b.width, bh = (int)b.rows;
-    gm->gmBlackBoxX = (UINT)bw; gm->gmBlackBoxY = (UINT)bh; gm->gmptGlyphOrigin = { s->bitmap_left, s->bitmap_top };
+    out_gm.gmBlackBoxX = (UINT)bw; out_gm.gmBlackBoxY = (UINT)bh; out_gm.gmptGlyphOrigin = { s->bitmap_left, s->bitmap_top };
     int pitch = mono ? ((bw + 31) / 32) * 4 : ((bw + 3) / 4) * 4;
     DWORD size = (DWORD)(pitch * bh);
-    if (!buf || !n) return size;
+    if (!buf || !n) { *gm = out_gm; return size; }
     if (n < size) return 0xFFFFFFFF;
     memset(buf, 0, size);
     for (int y = 0; y < (int)b.rows; y++)
@@ -1517,6 +1542,7 @@ static WINAPI DWORD tt_GetGlyphOutlineW(HDC h, UINT ch, UINT fmt, GLYPHMETRICS_ 
             if (mono) { if ((row[x / 8] >> (7 - x % 8)) & 1) o[x / 8] |= (uint8_t)(0x80 >> (x % 8)); }
             else o[x] = (uint8_t)((row[x] * levels + 127) / 255);
         }
+    *gm = out_gm;
     return size;
 }
 /* opengl.cpp: wglUseFontBitmaps */
@@ -1697,7 +1723,11 @@ static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR
 static WINAPI BOOL tt_ExtTextOutW(HDC h, int x, int y, UINT opts, const RECT *rc, LPCWSTR s, UINT n, const INT *dx) { return text_out(h, x, y, opts, rc, s ? s : (LPCWSTR)u"", s ? (int)n : 0, dx); }
 static WINAPI BOOL tt_ExtTextOutA(HDC h, int x, int y, UINT opts, const RECT *rc, LPCSTR s, UINT n, const INT *dx)
 {
-    if (n > 16u * 1024u * 1024u) { gdi_has_dc(h, true); return FALSE; }
+    if (!gdi_has_dc(h, true)) return FALSE;
+    if (n > 16u * 1024u * 1024u) return FALSE;
+    if (s && n && !tt_mem_readable(s, n)) return FALSE;
+    if (rc && !tt_mem_readable(rc, sizeof *rc)) return FALSE;
+    if (dx && n && !tt_mem_readable(dx, (size_t)n * ((opts & 0x2000u) ? 2u : 1u) * sizeof(INT))) return FALSE;
     std::string a(s ? s : "", s ? n : 0);
     tt::A16 w(a.c_str());
     int len = (int)tt_wcslen(w.c_str());
@@ -2123,13 +2153,29 @@ static bool face_style(FT_Face f, int *weight, bool *italic)
 static int add_faces(const char *unix_path, mem_font *mem, bool enumerable, uintptr_t resource, bool priv)
 {
     pthread_once(&ft_once, ft_init);
+    std::string load_path = unix_path ? unix_path : "";
+    if (!mem && unix_path) {
+        FILE *fp = fopen(unix_path, "rbe");
+        if (fp) {
+            uint8_t hdr[64] = {};
+            if (fread(hdr, 1, sizeof hdr, fp) == sizeof hdr && hdr[0] == 'M' && hdr[1] == 'Z' && hdr[4] == 'F' && hdr[5] == 'O' && hdr[6] == 'T' && hdr[7] == 0) {
+                char target[4096] = {};
+                size_t got = fread(target, 1, sizeof target - 1, fp);
+                target[got] = 0;
+                if (hdr[2]) enumerable = false;
+                char *tu = target[0] ? tt_win_to_unix(target) : nullptr;
+                if (tu) { load_path = tu; free(tu); }
+            }
+            fclose(fp);
+        }
+    }
     int added = 0;
     for (int i = 0; ; i++) {
         FT_Face f;
-        if (mem ? FT_New_Memory_Face(ft, mem->data.data(), (FT_Long)mem->data.size(), i, &f) : FT_New_Face(ft, unix_path, i, &f)) break;
+        if (mem ? FT_New_Memory_Face(ft, mem->data.data(), (FT_Long)mem->data.size(), i, &f) : FT_New_Face(ft, load_path.c_str(), i, &f)) break;
         int count = (int)f->num_faces;
         if (f->family_name && FT_IS_SCALABLE(f)) {
-            private_font p = { f->family_name, mem ? "" : unix_path, i, mem, enumerable, resource, 400, false, priv };
+            private_font p = { f->family_name, mem ? "" : load_path, mem ? "" : unix_path, i, mem, enumerable, resource, 400, false, priv };
             face_style(f, &p.weight, &p.italic);
             private_fonts.push_back(p);
             if (mem) mem->refs++;
@@ -2217,7 +2263,7 @@ static WINAPI BOOL tt_RemoveFontResourceExW(LPCWSTR name, DWORD flags, void *res
     gdi_guard g;
     uintptr_t found = 0;
     for (const private_font &p : private_fonts)
-        if (!p.mem && p.resource && p.path == u && p.priv == !!(flags & FR_PRIVATE_)) found = std::max(found, p.resource);
+        if (!p.mem && p.resource && p.res_path == u && p.priv == !!(flags & FR_PRIVATE_)) found = std::max(found, p.resource);
     free(u);
     if (!found || !remove_resource(found)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     return TRUE;

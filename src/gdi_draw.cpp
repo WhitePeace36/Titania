@@ -591,7 +591,7 @@ static WINAPI BOOL tt_PolyPolyline(HDC h, const POINT *pts, const DWORD *counts,
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc || !pts || !counts) return FALSE;
     figures figs;
-    for (DWORD i = 0; i < n; i++) { if (counts[i] < 2) return FALSE; figs.push_back(points_figure(dc, pts, (int)counts[i])); pts += counts[i]; }
+    for (DWORD i = 0; i < n; i++) { if (counts[i] < 2) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; } figs.push_back(points_figure(dc, pts, (int)counts[i])); pts += counts[i]; }
     return emit(dc, figs, false);
 }
 static WINAPI BOOL tt_Polygon(HDC h, const POINT *pts, int n)
@@ -962,6 +962,8 @@ static WINAPI BOOL tt_BeginPath(HDC h)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (dc->type == G_METADC) return FALSE;
+    if (dc->mf && dc->kind == 4) tt_mf_path(dc, 59 /* EMR_BEGINPATH */);
     dc->path = gdi_path(); dc->path.open = true;
     return TRUE;
 }
@@ -969,16 +971,28 @@ static WINAPI BOOL tt_EndPath(HDC h)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (dc->type == G_METADC) return FALSE;
     if (!dc->path.open) { tt_set_last_error(ERROR_CAN_NOT_COMPLETE); return FALSE; }
+    if (dc->mf && dc->kind == 4) tt_mf_path(dc, 60 /* EMR_ENDPATH */);
     dc->path.open = false; dc->path.closed = true;
     return TRUE;
 }
-static WINAPI BOOL tt_AbortPath(HDC h) { gdi_guard g; gdi_dc *dc = gdi_get_dc(h); if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } dc->path = gdi_path(); return TRUE; }
+static WINAPI BOOL tt_AbortPath(HDC h)
+{
+    gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
+    if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (dc->type == G_METADC) return FALSE;
+    if (dc->mf && dc->kind == 4) tt_mf_path(dc, 68 /* EMR_ABORTPATH */);
+    dc->path = gdi_path();
+    return TRUE;
+}
 static WINAPI BOOL tt_CloseFigure(HDC h)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (dc->type == G_METADC) return FALSE;
     if (!dc->path.open) { tt_set_last_error(ERROR_CAN_NOT_COMPLETE); return FALSE; }
+    if (dc->mf && dc->kind == 4) tt_mf_path(dc, 61 /* EMR_CLOSEFIGURE */);
     if (!dc->path.type.empty()) { dc->path.type.back() |= 1; path_mark_closed(dc); }
     return TRUE;
 }
@@ -1085,7 +1099,14 @@ extern int gdi_select_clip_region(gdi_dc *dc, pixman_region32_t *in_rgn, int mod
 static WINAPI BOOL tt_SelectClipPath(HDC h, int mode)
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(h);
-    if (!dc) return FALSE;
+    if (!dc || dc->type == G_METADC) return FALSE;
+    if (dc->mf && dc->kind == 4) {
+        if (mode < 1 || mode > 5) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!dc->path.closed) { tt_set_last_error(ERROR_CAN_NOT_COMPLETE); return FALSE; }
+        tt_mf_path(dc, 67 /* EMR_SELECTCLIPPATH */, mode, true);
+        dc->path = gdi_path();
+        return TRUE;
+    }
     figures figs;
     if (!take_path(dc, &figs)) return FALSE;
     if (figs.empty()) return FALSE;

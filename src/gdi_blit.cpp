@@ -345,6 +345,22 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
     bool same = src && src->b == db;
     gdi_paint pat; bool has_pat = rop_uses_pat(rop) && gdi_brush_paint(dc, &pat);
     int n; pixman_box32_t *bx = pixman_region32_rectangles(&clip, &n);
+    /* BLACKNESS / WHITENESS on paletted bitmaps write raw index 0 / max index (all 0s / all 1s), not palette-matched RGB */
+    if (!src && !has_pat && (r3 == 0x00 || r3 == 0xFF) && db->bpp <= 8) {
+        uint8_t idx = r3 == 0xFF ? (uint8_t)((1u << db->bpp) - 1u) : 0u;
+        for (int i = 0; i < n; i++) {
+            int x0 = std::max<int>(area.left, bx[i].x1), y0 = std::max<int>(area.top, bx[i].y1), x1 = std::min<int>(area.right, bx[i].x2), y1 = std::min<int>(area.bottom, bx[i].y2);
+            for (int yy = y0; yy < y1; yy++) {
+                uint8_t *drow = db->top + (long)yy * db->pitch;
+                if (db->bpp == 8) memset(drow + x0, idx, (size_t)std::max(0, x1 - x0));
+                else if (db->bpp == 4) for (int xx = x0; xx < x1; xx++) { uint8_t m = xx & 1 ? 0x0F : 0xF0; drow[xx / 2] = (uint8_t)((drow[xx / 2] & ~m) | (idx ? m : 0)); }
+                else for (int xx = x0; xx < x1; xx++) { uint8_t m = (uint8_t)(0x80 >> (xx & 7)); if (idx) drow[xx / 8] |= m; else drow[xx / 8] &= (uint8_t)~m; }
+            }
+        }
+        pixman_region32_fini(&clip);
+        gdi_touched(dc, &area);
+        return TRUE;
+    }
     /* paletted 1:1 copies between paletted bitmaps map indexes, without going through 32 bpp */
     if (src && !scaled && !flip_x && !flip_y && r3 == 0xCC && !same && !src->mono_ddb && !dst_mono && db->bpp == 8 && src->b->bpp <= 8) {
         uint8_t tmp[256], *map = tmp;
@@ -462,7 +478,7 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
             }
             if (src && src->to_mono) {   /* colour to mono: the background becomes white */
                 uint32_t *t = blit_row.data();
-                for (int k = 0; k < cnt; k++) t[k] = (S[k] & 0xFFFFFF) == src->src_bk ? 0xFFFFFF : 0;
+                for (int k = 0; k < cnt; k++) t[k] = S[k] == src->src_bk ? 0xFFFFFF : 0;
                 S = t;
             }
             if (r3 == 0xCC) { memcpy(row, S, (size_t)cnt * 4); continue; }
@@ -534,7 +550,12 @@ static WINAPI BOOL tt_StretchBlt(HDC hd, int x, int y, int w, int h, HDC hs, int
 {
     gdi_guard g; gdi_dc *dc = gdi_get_dc(hd);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (dc->mf) { if (rop_uses_src(rop) && !gdi_get_dc(hs)) return FALSE; tt_mf_blt(dc, x, y, w, h, rop_uses_src(rop) ? hs : nullptr, sx, sy, sw, sh, rop); return TRUE; }
+    if (dc->mf) {
+        gdi_dc *sdc = rop_uses_src(rop) ? gdi_get_dc(hs) : nullptr;
+        if (rop_uses_src(rop) && (!sdc || sdc->mf)) return FALSE;
+        tt_mf_blt(dc, x, y, w, h, rop_uses_src(rop) ? hs : nullptr, sx, sy, sw, sh, rop, true);
+        return TRUE;
+    }
     if (!rop_uses_src(rop)) return blit(dc, x, y, w, h, nullptr, 0, 0, 0, 0, rop, 0);
     gdi_dc *sdc = gdi_get_dc(hs);
     src_info si;
@@ -549,7 +570,12 @@ static WINAPI BOOL tt_BitBlt(HDC hd, int x, int y, int w, int h, HDC hs, int sx,
     if (rop & 0x80000000 /* NOMIRRORBITMAP */) rop &= ~0x80000000u;
     gdi_guard g; gdi_dc *dc = gdi_get_dc(hd);
     if (!dc) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (dc->mf) { if (rop_uses_src(rop) && !gdi_get_dc(hs)) return FALSE; tt_mf_blt(dc, x, y, w, h, rop_uses_src(rop) ? hs : nullptr, sx, sy, w, h, rop); return TRUE; }
+    if (dc->mf) {
+        gdi_dc *sdc = rop_uses_src(rop) ? gdi_get_dc(hs) : nullptr;
+        if (rop_uses_src(rop) && (!sdc || sdc->mf)) return FALSE;
+        tt_mf_blt(dc, x, y, w, h, rop_uses_src(rop) ? hs : nullptr, sx, sy, w, h, rop, false);
+        return TRUE;
+    }
     if (!rop_uses_src(rop)) return blit(dc, x, y, w, h, nullptr, 0, 0, 0, 0, rop, 0);
     gdi_dc *sdc = gdi_get_dc(hs);
     src_info si;
@@ -623,18 +649,21 @@ static WINAPI BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, 
 {
     gdi_guard g;
     gdi_dc *dc = gdi_get_dc(hd), *sdc = gdi_get_dc(hs);
-    if (!dc || !sdc) {
+    if (!dc) {
         if (w != 0 && h != 0 && sw != 0 && sh != 0) tt_set_last_error(ERROR_INVALID_HANDLE);
         return FALSE;
     }
+    if (!sdc) return FALSE;
     src_info si;
     if (sdc->mf || !source_of(dc, sdc, &si) || w < 0 || h < 0 || sw < 0 || sh < 0 ||
         bf.BlendOp != 0 /* AC_SRC_OVER */ || (bf.AlphaFormat & ~1u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if ((bf.AlphaFormat & 1) && !si.b->argb()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     double ax0, ay0, ax1, ay1;
     gdi_lp_to_dp(sdc, sx, sy, &ax0, &ay0);
     gdi_lp_to_dp(sdc, sx + sw, sy + sh, &ax1, &ay1);
-    double ax = std::min(ax0, ax1) + si.ox, ay = std::min(ay0, ay1) + si.oy;
-    double dsw = fabs(ax1 - ax0), dsh = fabs(ay1 - ay0);
+    if (ax1 < ax0 || ay1 < ay0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    double ax = ax0 + si.ox, ay = ay0 + si.oy;
+    double dsw = ax1 - ax0, dsh = ay1 - ay0;
     if (ax < 0 || ay < 0 || ax + dsw > si.b->w || ay + dsh > si.b->h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (dc->mf) {
         DWORD bfd = (DWORD)bf.BlendOp | ((DWORD)bf.BlendFlags << 8) | ((DWORD)bf.SourceConstantAlpha << 16) | ((DWORD)bf.AlphaFormat << 24);
@@ -646,8 +675,13 @@ static WINAPI BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, 
     }
     RECT lr = { x, y, x + w, y + h }, d = gdi_rect_to_dev(dc, &lr);
     int dw = d.right - d.left, dh = d.bottom - d.top;
-    if (dw <= 0 || dh <= 0) return TRUE;
     int ox = d.left + dc->origin.x, oy = d.top + dc->origin.y;
+    if (dc->surface == si.b && dw > 0 && dh > 0 && dsw > 0 && dsh > 0 &&
+        ox < ax + dsw && ax < ox + dw && oy < ay + dsh && ay < oy + dh) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (dw <= 0 || dh <= 0) return TRUE;
     pixman_region32_t clip; RECT area;
     if (!blit_area(dc, ox, oy, dw, dh, &clip, &area)) return TRUE;
     gdi_view v;
@@ -683,7 +717,7 @@ static WINAPI BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, 
                         o |= (r > 255 ? 255 : r) << c;
                     }
                 } else {
-                    for (int c = 0; c < 24; c += 8) {
+                    for (int c = 0; c < 32; c += 8) {
                         uint32_t sc = (S >> c) & 0xFF, dv = (D >> c) & 0xFF;
                         uint32_t r = (sc * ca + dv * (255 - ca) + 127) / 255;
                         o |= (r > 255 ? 255 : r) << c;

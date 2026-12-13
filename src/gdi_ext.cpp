@@ -8,6 +8,7 @@
 #include "gdi_internal.h"
 #include "user.h"
 #include <pthread.h>
+#include <sys/stat.h>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -91,7 +92,6 @@ color_space_obj stock_srgb_cs = []() {
 std::unordered_map<HANDLE, color_space_obj *> cs_table;
 std::unordered_map<HDC, HANDLE> dc_cs_map;
 std::unordered_map<HDC, std::u16string> dc_icm_profile;
-std::unordered_map<std::u16string, std::u16string> icm_reg_profiles;
 std::unordered_map<HANDLE, spool_handle_obj *> spool_table;
 std::unordered_map<HDC, virt_res> dc_virt_res;
 std::unordered_map<HGDIOBJ, HANDLE> g_obj_owners;
@@ -374,42 +374,44 @@ static WINAPI int tt_EnumICMProfilesA(HDC hdc, ICMENUMPROCA_ proc, LPARAM param)
 
 static WINAPI BOOL tt_UpdateICMRegKeyW(DWORD reserved, LPWSTR lpszCMID, LPWSTR lpszFileName, UINT command)
 {
-    (void)reserved;
-    std::u16string key = lpszCMID ? std::u16string((const char16_t *)lpszCMID) : u"";
-    std::u16string val = lpszFileName ? std::u16string((const char16_t *)lpszFileName) : u"";
-    tt::ScopedLock l(gdi_ext_lock);
-    switch (command) {
-    case 1 /* ICM_ADDPROFILE */:
-    case 4 /* ICM_SETDEFAULTPROFILE */:
-    case 5 /* ICM_REGISTERICMATCHER */:
-        if (val.empty()) return FALSE;
-        icm_reg_profiles[key] = val;
-        return TRUE;
-    case 2 /* ICM_DELETEPROFILE */:
-    case 6 /* ICM_UNREGISTERICMATCHER */:
-        icm_reg_profiles.erase(key);
-        return TRUE;
-    case 3 /* ICM_QUERYPROFILE */:
-    case 7 /* ICM_QUERYMATCH */:
-        return icm_reg_profiles.count(key) ? TRUE : FALSE;
-    default:
-        return FALSE;
-    }
+    (void)reserved; (void)lpszCMID; (void)lpszFileName; (void)command;
+    /* Obsolete since Windows Vista: Windows 11 always fails with ERROR_NOT_SUPPORTED. */
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
 }
 
 static WINAPI BOOL tt_UpdateICMRegKeyA(DWORD reserved, LPSTR lpszCMID, LPSTR lpszFileName, UINT command)
 {
-    std::u16string k = acp_to_u16(lpszCMID);
-    std::u16string v = acp_to_u16(lpszFileName);
-    return tt_UpdateICMRegKeyW(reserved, lpszCMID ? (LPWSTR)k.c_str() : nullptr, lpszFileName ? (LPWSTR)v.c_str() : nullptr, command);
+    (void)reserved; (void)lpszCMID; (void)lpszFileName; (void)command;
+    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    return FALSE;
 }
 
 /* ---- Scalable Font Resource, Escape, Aspect Ratio, EMF Pixel Format ---- */
 
 static WINAPI BOOL tt_CreateScalableFontResourceW(DWORD fdwHidden, LPCWSTR lpszFontRes, LPCWSTR lpszFontFile, LPCWSTR lpszCurrentPath)
 {
-    (void)fdwHidden; (void)lpszCurrentPath;
     if (!lpszFontRes || !lpszFontRes[0] || !lpszFontFile || !lpszFontFile[0]) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    std::u16string src_path;
+    if (lpszCurrentPath && lpszCurrentPath[0]) {
+        src_path = (const char16_t *)lpszCurrentPath;
+        char16_t last = src_path.back();
+        char16_t first = lpszFontFile[0];
+        if (last != u'\\' && last != u'/' && first != u'\\' && first != u'/') src_path.push_back(u'\\');
+        else if ((last == u'\\' || last == u'/') && (first == u'\\' || first == u'/')) src_path.pop_back();
+        src_path += (const char16_t *)lpszFontFile;
+    } else {
+        src_path = (const char16_t *)lpszFontFile;
+    }
+    tt::U8 src_u8((const WCHAR *)src_path.c_str());
+    char *unix_src = tt_win_to_unix(src_u8.c_str());
+    struct stat st = {};
+    bool exists = unix_src && !stat(unix_src, &st) && S_ISREG(st.st_mode);
+    free(unix_src);
+    if (!exists) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
@@ -421,14 +423,13 @@ static WINAPI BOOL tt_CreateScalableFontResourceW(DWORD fdwHidden, LPCWSTR lpszF
     auto pWf = g_fn<wf_t>(&s2, "kernel32", "WriteFile");
     auto pCh = g_fn<ch_t>(&s3, "kernel32", "CloseHandle");
     if (!pCf || !pWf || !pCh) return FALSE;
-    HANDLE h = pCf(lpszFontRes, 0x40000000u /* GENERIC_WRITE */, 0, nullptr, 2 /* CREATE_ALWAYS */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
+    HANDLE h = pCf(lpszFontRes, 0x40000000u /* GENERIC_WRITE */, 0, nullptr, 1 /* CREATE_NEW */, 0x80 /* FILE_ATTRIBUTE_NORMAL */, nullptr);
     if (h == (HANDLE)(intptr_t)-1) return FALSE;
     /* Minimal MZ/FOT header referencing font file path */
-    uint8_t hdr[64] = { 'M', 'Z' };
+    uint8_t hdr[64] = { 'M', 'Z', (uint8_t)(fdwHidden ? 1 : 0), 0, 'F', 'O', 'T', 0 };
     DWORD written = 0;
     pWf(h, hdr, sizeof hdr, &written, nullptr);
-    std::string path_a = u16_to_acp(std::u16string((const char16_t *)lpszFontFile));
-    if (!path_a.empty()) pWf(h, path_a.data(), (DWORD)path_a.size() + 1, &written, nullptr);
+    pWf(h, src_u8.c_str(), (DWORD)strlen(src_u8.c_str()) + 1, &written, nullptr);
     pCh(h);
     return TRUE;
 }

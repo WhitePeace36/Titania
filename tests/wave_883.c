@@ -275,7 +275,7 @@ static uint32_t ref_blend_px(uint32_t S, uint32_t D, uint32_t ca, int per_pixel)
             o |= (r > 255 ? 255 : r) << c;
         }
     } else {
-        for (int c = 0; c < 24; c += 8) {
+        for (int c = 0; c < 32; c += 8) {
             uint32_t sc = (S >> c) & 0xFF, dv = (D >> c) & 0xFF;
             uint32_t r = (sc * ca + dv * (255 - ca) + 127) / 255;
             o |= (r > 255 ? 255 : r) << c;
@@ -346,19 +346,22 @@ static void test_gdi_alphablend_and_blit(void)
     }
     CHECK(bad == 0, "1:1 AC_SRC_ALPHA clipped pixel mismatches: %d", bad);
 
-    /* Test C: same-bitmap overlapping AlphaBlend (must not alias) */
+    /* Test C: same-bitmap AlphaBlend (overlapping rejects per Win11, non-overlapping succeeds) */
     memcpy(dpx, orig_dst, (size_t)W * H * 4);
     bf.SourceConstantAlpha = 128;
     bf.AlphaFormat = 0;
-    CHECK(AlphaBlend(ddc, 4, 4, 24, 24, ddc, 2, 2, 24, 24, bf), "AlphaBlend(self overlap) failed");
+    SetLastError(0xdeadbeef);
+    CHECK(!AlphaBlend(ddc, 4, 4, 24, 24, ddc, 2, 2, 24, 24, bf) && GetLastError() == ERROR_INVALID_PARAMETER,
+          "AlphaBlend(self overlap) should fail with ERROR_INVALID_PARAMETER");
+    CHECK(AlphaBlend(ddc, 24, 0, 20, 20, ddc, 0, 0, 20, 20, bf), "AlphaBlend(self non-overlap) failed");
     bad = 0;
-    for (int y = 4; y < 28; y++) {
-        for (int x = 4; x < 28; x++) {
-            uint32_t exp = ref_blend_px(orig_dst[(y - 2) * W + (x - 2)], orig_dst[y * W + x], 128, 0);
+    for (int y = 0; y < 20; y++) {
+        for (int x = 24; x < 44; x++) {
+            uint32_t exp = ref_blend_px(orig_dst[y * W + (x - 24)], orig_dst[y * W + x], 128, 0);
             if (dpx[y * W + x] != exp) bad++;
         }
     }
-    CHECK(bad == 0, "self-overlap AlphaBlend pixel mismatches: %d", bad);
+    CHECK(bad == 0, "self non-overlap AlphaBlend pixel mismatches: %d", bad);
 
     /* Test D: scaled AlphaBlend (2x stretch) + repeated StretchBlt (TLS scratch reuse) */
     memcpy(dpx, orig_dst, (size_t)W * H * 4);
