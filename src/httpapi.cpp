@@ -2758,8 +2758,8 @@ bool tt_http_queue_cancel(tt_object *o, void *ov, tt_thread *only)
 
 static WINAPI ULONG tt_HttpInitialize(HTTPAPI_VERSION_ v, ULONG flags, void *reserved)
 {
-    if (reserved || (flags & ~7u) || !flags) return ERR_INVALID_PARAMETER;
     if (!((v.major == 1 && v.minor == 0) || (v.major == 2 && v.minor == 0))) return ERR_INVALID_DLL;
+    if (reserved || (flags & ~7u) || !flags) return ERR_INVALID_PARAMETER;
     pthread_mutex_lock(&g_mu);
     if (flags & HTTP_INIT_SERVER)
         __atomic_store_n(&g_server_init_count, g_server_init_count + 1, __ATOMIC_RELEASE);
@@ -2770,8 +2770,15 @@ static WINAPI ULONG tt_HttpInitialize(HTTPAPI_VERSION_ v, ULONG flags, void *res
 
 static WINAPI ULONG tt_HttpTerminate(ULONG flags, void *reserved)
 {
-    if (reserved || (flags & ~7u) || !flags) return ERR_INVALID_PARAMETER;
     pthread_mutex_lock(&g_mu);
+    if (!g_server_init_count && !g_config_init_count && !flags && !reserved) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_DLL_INIT_FAILED;
+    }
+    if (reserved || (flags & ~7u) || !flags) {
+        pthread_mutex_unlock(&g_mu);
+        return ERR_INVALID_PARAMETER;
+    }
     if ((flags & HTTP_INIT_SERVER) && g_server_init_count > 0)
         __atomic_store_n(&g_server_init_count, g_server_init_count - 1, __ATOMIC_RELEASE);
     if ((flags & HTTP_INIT_CONFIG) && g_config_init_count > 0) g_config_init_count--;
@@ -2785,6 +2792,12 @@ static WINAPI ULONG tt_HttpTerminate(ULONG flags, void *reserved)
 static ULONG set_or_update_service_config(HANDLE h, ULONG id, void *info, ULONG len, void *ov, bool update)
 {
     if (h || ov) return ERR_INVALID_PARAMETER;
+    {
+        pthread_mutex_lock(&g_mu);
+        bool cfg_init = g_config_init_count > 0;
+        pthread_mutex_unlock(&g_mu);
+        if (!cfg_init && !id && !info && !len) { tt_set_last_error(0); return ERR_INVALID_HANDLE; }
+    }
     if (id != HttpServiceConfigUrlAclInfo) return ERR_NOT_SUPPORTED;
     if (!info || len < sizeof(URLACL_SET)) return ERR_INVALID_PARAMETER;
     if (!tt_mem_readable(info, sizeof(URLACL_SET))) return ERR_NOACCESS;
@@ -2819,6 +2832,12 @@ static WINAPI ULONG tt_HttpSetServiceConfiguration(HANDLE h, ULONG id, void *inf
 static WINAPI ULONG tt_HttpDeleteServiceConfiguration(HANDLE h, ULONG id, void *info, ULONG len, void *ov)
 {
     if (h || ov) return ERR_INVALID_PARAMETER;
+    {
+        pthread_mutex_lock(&g_mu);
+        bool cfg_init = g_config_init_count > 0;
+        pthread_mutex_unlock(&g_mu);
+        if (!cfg_init && !id && !info && !len) { tt_set_last_error(0); return ERR_INVALID_HANDLE; }
+    }
     if (id != HttpServiceConfigUrlAclInfo) return ERR_NOT_SUPPORTED;
     if (!info || len < sizeof(URLACL_SET)) return ERR_INVALID_PARAMETER;
     if (!tt_mem_readable(info, sizeof(URLACL_SET))) return ERR_NOACCESS;
@@ -2837,8 +2856,9 @@ static WINAPI ULONG tt_HttpDeleteServiceConfiguration(HANDLE h, ULONG id, void *
 static WINAPI ULONG tt_HttpQueryServiceConfiguration(HANDLE h, ULONG id, void *in, ULONG inlen, void *out, ULONG outlen, ULONG *ret, void *ov)
 {
     if (h || ov) return ERR_INVALID_PARAMETER;
+    if (!in || !inlen) return ERR_INVALID_PARAMETER;
     if (id != HttpServiceConfigUrlAclInfo) return ERR_NOT_SUPPORTED;
-    if (!in || inlen < sizeof(URLACL_QUERY)) return ERR_INVALID_PARAMETER;
+    if (inlen < sizeof(URLACL_QUERY)) return ERR_INVALID_PARAMETER;
     if (!out && outlen) return ERR_INVALID_PARAMETER;
     if (!tt_mem_readable(in, sizeof(URLACL_QUERY))) return ERR_NOACCESS;
     if (out && outlen && !tt_mem_writable(out, outlen)) return ERR_NOACCESS;
@@ -2881,6 +2901,7 @@ static WINAPI ULONG tt_HttpQueryServiceConfiguration(HANDLE h, ULONG id, void *i
 
 static WINAPI ULONG tt_HttpCreateHttpHandle(HANDLE *out_handle, ULONG reserved)
 {
+    if (!__atomic_load_n(&g_server_init_count, __ATOMIC_ACQUIRE)) return ERR_DLL_INIT_FAILED;
     if (!out_handle || reserved) return ERR_INVALID_PARAMETER;
     if (!tt_mem_writable(out_handle, sizeof *out_handle)) return ERR_NOACCESS;
     pthread_mutex_lock(&g_mu);
@@ -2919,6 +2940,7 @@ static WINAPI ULONG tt_HttpCreateHttpHandle(HANDLE *out_handle, ULONG reserved)
 
 static WINAPI ULONG tt_HttpAddUrl(HANDLE queue, const WCHAR *url, void *reserved)
 {
+    if (!__atomic_load_n(&g_server_init_count, __ATOMIC_ACQUIRE)) return ERR_DLL_INIT_FAILED;
     if (reserved) return ERR_INVALID_PARAMETER;
     tt::Ref qobj = get_queue_obj(queue);
     if (!qobj) return ERR_INVALID_HANDLE;
@@ -2972,6 +2994,7 @@ static WINAPI ULONG tt_HttpAddUrl(HANDLE queue, const WCHAR *url, void *reserved
 
 static WINAPI ULONG tt_HttpRemoveUrl(HANDLE queue, const WCHAR *url)
 {
+    if (!__atomic_load_n(&g_server_init_count, __ATOMIC_ACQUIRE)) return ERR_DLL_INIT_FAILED;
     if (!queue) return ERR_INVALID_PARAMETER;
     tt::Ref qobj = get_queue_obj(queue);
     if (!qobj) return ERR_INVALID_HANDLE;
@@ -3035,6 +3058,11 @@ static WINAPI ULONG tt_HttpCreateServerSession(HTTPAPI_VERSION_ v, uint64_t *out
 static WINAPI ULONG tt_HttpCloseServerSession(uint64_t session_id)
 {
     pthread_mutex_lock(&g_mu);
+    if (!g_server_init_count) {
+        pthread_mutex_unlock(&g_mu);
+        tt_set_last_error(0);
+        return ERR_INVALID_HANDLE;
+    }
     HttpServerSession *s = find_session_locked(session_id);
     if (!s) {
         pthread_mutex_unlock(&g_mu);
@@ -3053,7 +3081,11 @@ static WINAPI ULONG tt_HttpCloseServerSession(uint64_t session_id)
 
 static WINAPI ULONG tt_HttpSetServerSessionProperty(uint64_t session_id, ULONG prop, void *info, ULONG len)
 {
-    if (!info || !len) return ERR_INVALID_PARAMETER;
+    if (!info || len < sizeof(ULONG)) return ERR_INVALID_PARAMETER;
+    if (!__atomic_load_n(&g_server_init_count, __ATOMIC_ACQUIRE)) {
+        tt_set_last_error(0);
+        return ERR_INVALID_HANDLE;
+    }
     if (!tt_mem_readable(info, len)) return ERR_NOACCESS;
     HTTP_STATE_INFO_ si = {};
     HTTP_QOS_SETTING_INFO_ qi = {};
@@ -3147,7 +3179,8 @@ static WINAPI ULONG tt_HttpCreateUrlGroup(uint64_t session_id, uint64_t *out_gro
     pthread_mutex_lock(&g_mu);
     if (!g_server_init_count) {
         pthread_mutex_unlock(&g_mu);
-        return ERR_DLL_INIT_FAILED;
+        tt_set_last_error(0);
+        return ERR_INVALID_HANDLE;
     }
     HttpServerSession *s = find_session_locked(session_id);
     if (!s) {
@@ -3172,6 +3205,11 @@ static WINAPI ULONG tt_HttpCreateUrlGroup(uint64_t session_id, uint64_t *out_gro
 static WINAPI ULONG tt_HttpCloseUrlGroup(uint64_t group_id)
 {
     pthread_mutex_lock(&g_mu);
+    if (!g_server_init_count) {
+        pthread_mutex_unlock(&g_mu);
+        tt_set_last_error(0);
+        return ERR_INVALID_HANDLE;
+    }
     HttpUrlGroup *g = find_group_locked(group_id);
     if (!g) {
         pthread_mutex_unlock(&g_mu);
@@ -3188,6 +3226,10 @@ static WINAPI ULONG tt_HttpCloseUrlGroup(uint64_t group_id)
 static WINAPI ULONG tt_HttpAddUrlToUrlGroup(uint64_t group_id, const WCHAR *url, uint64_t context, ULONG reserved)
 {
     if (reserved) return ERR_INVALID_PARAMETER;
+    if (!__atomic_load_n(&g_server_init_count, __ATOMIC_ACQUIRE)) {
+        tt_set_last_error(0);
+        return ERR_INVALID_HANDLE;
+    }
     ParsedUrl pu;
     ULONG pe = parse_url_prefix(url, pu);
     if (pe != NO_ERROR) return pe;
@@ -3234,6 +3276,11 @@ static WINAPI ULONG tt_HttpAddUrlToUrlGroup(uint64_t group_id, const WCHAR *url,
 static WINAPI ULONG tt_HttpRemoveUrlFromUrlGroup(uint64_t group_id, const WCHAR *url, ULONG flags)
 {
     if (flags & ~HTTP_URL_REMOVE_ALL) return ERR_INVALID_PARAMETER;
+    if ((flags & HTTP_URL_REMOVE_ALL) && url) return ERR_INVALID_PARAMETER;
+    if (!__atomic_load_n(&g_server_init_count, __ATOMIC_ACQUIRE)) {
+        tt_set_last_error(0);
+        return ERR_INVALID_HANDLE;
+    }
     ParsedUrl pu;
     if (!(flags & HTTP_URL_REMOVE_ALL)) {
         ULONG pe = parse_url_prefix(url, pu);
@@ -3273,7 +3320,11 @@ static WINAPI ULONG tt_HttpRemoveUrlFromUrlGroup(uint64_t group_id, const WCHAR 
 
 static WINAPI ULONG tt_HttpSetUrlGroupProperty(uint64_t group_id, ULONG prop, void *info, ULONG len)
 {
-    if (!info || !len) return ERR_INVALID_PARAMETER;
+    if (!info || len < sizeof(ULONG)) return ERR_INVALID_PARAMETER;
+    if (!__atomic_load_n(&g_server_init_count, __ATOMIC_ACQUIRE)) {
+        tt_set_last_error(0);
+        return ERR_INVALID_HANDLE;
+    }
     if (!tt_mem_readable(info, len)) return ERR_NOACCESS;
 
     /* Copy & validate caller memory and resolve any RequestQueueHandle outside g_mu (H3) */
@@ -3415,9 +3466,11 @@ static WINAPI ULONG tt_HttpCreateRequestQueue(HTTPAPI_VERSION_ v, const WCHAR *n
 {
     if (!out_handle) return ERR_INVALID_PARAMETER;
     if (!tt_mem_writable(out_handle, sizeof *out_handle)) return ERR_NOACCESS;
-    if (v.major != 2 || v.minor != 0) return ERR_REVISION_MISMATCH;
     if (flags & ~(HTTP_CREATE_RQ_OPEN_EXISTING | HTTP_CREATE_RQ_CONTROLLER)) return ERR_INVALID_PARAMETER;
+    if ((flags & HTTP_CREATE_RQ_OPEN_EXISTING) && (flags & HTTP_CREATE_RQ_CONTROLLER)) return ERR_INVALID_PARAMETER;
     if ((flags & HTTP_CREATE_RQ_OPEN_EXISTING) && !name) return ERR_INVALID_PARAMETER;
+    if (!__atomic_load_n(&g_server_init_count, __ATOMIC_ACQUIRE)) return ERR_DLL_INIT_FAILED;
+    if (v.major != 2 || v.minor != 0) return ERR_REVISION_MISMATCH;
 
     /* Copy & validate SECURITY_ATTRIBUTES before taking g_mu (H3) */
     struct SA_ { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; };
@@ -3525,8 +3578,9 @@ static WINAPI ULONG tt_HttpCreateRequestQueue(HTTPAPI_VERSION_ v, const WCHAR *n
 static WINAPI ULONG tt_HttpCloseRequestQueue(HANDLE queue)
 {
     tt::Ref qobj = get_queue_obj(queue);
-    if (!qobj) return ERR_INVALID_HANDLE;
-    return tt_handle_close_if(queue, qobj.get()) ? NO_ERROR : ERR_INVALID_HANDLE;
+    if (!qobj) { tt_set_last_error(ERR_INVALID_HANDLE); return ERR_INVALID_HANDLE; }
+    if (!tt_handle_close_if(queue, qobj.get())) { tt_set_last_error(ERR_INVALID_HANDLE); return ERR_INVALID_HANDLE; }
+    return NO_ERROR;
 }
 
 static WINAPI ULONG tt_HttpShutdownRequestQueue(HANDLE queue)
@@ -3695,11 +3749,12 @@ static WINAPI ULONG tt_HttpReceiveHttpRequest(HANDLE queue, uint64_t req_id, ULO
                                               void *req_buf, ULONG req_buf_len,
                                               ULONG *bytes_returned, void *ov)
 {
+    tt::Ref qobj = get_queue_obj(queue);
+    if (queue && !qobj) return ERR_INVALID_HANDLE;
+    if (!queue && !req_buf && !req_buf_len && !flags) { tt_set_last_error(0); return ERR_INVALID_HANDLE; }
     if (flags & ~(HTTP_RECV_REQ_COPY_BODY | HTTP_RECV_REQ_FLUSH_BODY)) return ERR_INVALID_PARAMETER;
     if ((flags & HTTP_RECV_REQ_COPY_BODY) && (flags & HTTP_RECV_REQ_FLUSH_BODY)) return ERR_INVALID_PARAMETER;
     if (!__atomic_load_n(&g_server_init_count, __ATOMIC_ACQUIRE)) return ERR_DLL_INIT_FAILED;
-
-    tt::Ref qobj = get_queue_obj(queue);
     if (!qobj) return ERR_INVALID_HANDLE;
     if (!req_buf) return ERR_INVALID_PARAMETER;
     if (req_buf_len < sizeof(HTTP_REQUEST_V1_)) return ERR_INSUFFICIENT_BUFFER;
@@ -3822,11 +3877,13 @@ static WINAPI ULONG tt_HttpReceiveRequestEntityBody(HANDLE queue, uint64_t req_i
                                                     void *buf, ULONG buf_len,
                                                     ULONG *bytes_returned, void *ov)
 {
+    tt::Ref qobj = get_queue_obj(queue);
+    if (!qobj) {
+        if (!queue && !buf && !buf_len && !flags) tt_set_last_error(0);
+        return ERR_INVALID_HANDLE;
+    }
     if (flags & ~HTTP_RECV_BODY_FILL_BUFFER) return ERR_INVALID_PARAMETER;
     if (!__atomic_load_n(&g_server_init_count, __ATOMIC_ACQUIRE)) return ERR_DLL_INIT_FAILED;
-
-    tt::Ref qobj = get_queue_obj(queue);
-    if (!qobj) return ERR_INVALID_HANDLE;
     if (!buf || !buf_len) return ERR_INVALID_PARAMETER;
     if (req_id == HTTP_NULL_ID_) return ERR_CONNECTION_INVALID;
 
@@ -4214,10 +4271,12 @@ static WINAPI ULONG tt_HttpSendResponseEntityBody(HANDLE queue, uint64_t req_id,
     if (flags & ~(HTTP_SEND_FLAG_DISCONNECT | HTTP_SEND_FLAG_MORE_DATA | HTTP_SEND_FLAG_BUFFER_DATA |
                   HTTP_SEND_FLAG_ENABLE_NAGLING | HTTP_SEND_FLAG_PROCESS_RANGES | HTTP_SEND_FLAG_OPAQUE))
         return ERR_INVALID_PARAMETER;
-    if (!__atomic_load_n(&g_server_init_count, __ATOMIC_ACQUIRE)) return ERR_DLL_INIT_FAILED;
-
     tt::Ref qobj = get_queue_obj(queue);
-    if (!qobj) return ERR_INVALID_HANDLE;
+    if (!qobj) {
+        if (!queue && !req_id && !flags && !chunk_count && !chunks_raw) tt_set_last_error(0);
+        return ERR_INVALID_HANDLE;
+    }
+    if (!__atomic_load_n(&g_server_init_count, __ATOMIC_ACQUIRE)) return ERR_DLL_INIT_FAILED;
     if (req_id == HTTP_NULL_ID_) return ERR_CONNECTION_INVALID;
 
     /* Probe caller output/overlapped pointers BEFORE taking g_mu (H3) */

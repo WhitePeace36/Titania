@@ -976,3 +976,18 @@ src/mpr.cpp               ^(netapi32|p2_sec_439|wave_857|wave_859b)\b
 src/kbdlayout.cpp         ^(keyboard|user32ext|wave_859b)\b
 src/ansi_compat.cpp       ^(ansicompat|user32ext|wave_859b)\b
 src/gdi_ddi_local_ext.cpp ^(gdi_ddi_local_561|wave_859b)\b
+
+# Wave 867 (Win11 26100 matrix error-code & GLE parity: ws2_32, winhttp, wtsapi32, mscms, powrprof, httpapi, msacm32, dwmapi, rsaenh)
+tests/wave_867.c          ^wave_867\b
+src/crypto.cpp            ^(security|wave_867)\b
+src/dwmapi_ext.cpp        ^(dwm|p3_ui_core_446|wave_867)\b
+src/misc.cpp              ^(dwm|p3_ui_core_446|wave_867)\b
+src/msacm.cpp             ^(msacm|wave_854|wave_867)\b
+src/httpapi.cpp           ^(httpapi|wave_855|wave_867)\b
+src/powrprof.cpp          ^(p3_kernel_sat_445|wtsapi|wave_856|wave_867)\b
+src/mscms.cpp             ^(p3_kernel_sat_445|wave_856|wave_867)\b
+src/session.cpp           ^(wtsapi|wave_853|wave_867)\b
+src/winhttp.cpp           ^(winhttp|winhttpws|wave_841|wave_867)\b
+src/ws2_32.cpp            ^(sockets|sockasync|sockmsg|sockext|sockrobust|wave_867)\b
+src/ws2_32_dns.cpp        ^(sockets|sockasync|sockmsg|sockext|sockrobust|wave_867)\b
+src/ws2_32_sock.cpp       ^(sockets|sockasync|sockmsg|sockext|sockrobust|wave_867)\b

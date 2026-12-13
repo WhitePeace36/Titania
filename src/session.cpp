@@ -994,6 +994,7 @@ static WINAPI BOOL tt_WTSRegisterSessionNotification(HWND h, DWORD flags)
 }
 static WINAPI BOOL tt_WTSUnRegisterSessionNotification(HWND h)
 {
+    if (!h || !tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::ScopedLock l(wts_lock);
     for (size_t i = 0; i < wts_regs.size(); i++)
         if (wts_regs[i].h == h) { if (!--wts_regs[i].count) wts_regs.erase(wts_regs.begin() + (long)i); return TRUE; }
@@ -1090,6 +1091,7 @@ HANDLE wts_open_server_impl(const std::string &name, bool has_name, bool is_ex)
         h = (uintptr_t)0x57540000u + ((uintptr_t)id << 2);
     } while (wts_srv_handles.count(h));
     wts_srv_handles[h] = { has_name ? name : computer_name(), is_ex };
+    tt_set_last_error(0);
     return (HANDLE)h;
 }
 bool wts_is_valid_server(HANDLE srv)
@@ -1382,11 +1384,13 @@ static WINAPI void tt_WTSCloseServer(HANDLE srv)
 /* the Ex forms name a server: WTS_CURRENT_SERVER_HANDLE (NULL) or a handle from WTSOpenServer{,Ex} */
 static WINAPI BOOL tt_WTSRegisterSessionNotificationEx(HANDLE srv, HWND h, DWORD flags)
 {
+    if (flags > 1 || !h || !tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     return tt_WTSRegisterSessionNotification(h, flags);
 }
 static WINAPI BOOL tt_WTSUnRegisterSessionNotificationEx(HANDLE srv, HWND h)
 {
+    if (!h || !tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     return tt_WTSUnRegisterSessionNotification(h);
 }
@@ -1472,6 +1476,7 @@ static void copy_wts_a(char *dst, size_t cap, const std::string &src)
 /* WTS_INFO_CLASS: strings are WCHAR, numbers DWORD (USHORT for protocol/product id, BYTE for IsRemoteSession) */
 static WINAPI BOOL tt_WTSQuerySessionInformationW(HANDLE srv, DWORD session, int cls, WCHAR **out, DWORD *bytes)
 {
+    if (cls < 0 || cls > 30) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!out || !bytes || !tt_mem_writable(out, sizeof *out) || !tt_mem_writable(bytes, sizeof *bytes)) {
         tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */);
@@ -1531,6 +1536,7 @@ static WINAPI BOOL tt_WTSQuerySessionInformationW(HANDLE srv, DWORD session, int
 }
 static WINAPI BOOL tt_WTSQuerySessionInformationA(HANDLE srv, DWORD session, int cls, char **out, DWORD *bytes)
 {
+    if (cls < 0 || cls > 30) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!out || !bytes || !tt_mem_writable(out, sizeof *out) || !tt_mem_writable(bytes, sizeof *bytes)) {
         tt_set_last_error(1784 /* ERROR_INVALID_USER_BUFFER */);
@@ -1653,10 +1659,10 @@ static WINAPI BOOL tt_WTSSendMessageA(HANDLE srv, DWORD session, LPSTR title, DW
  * Windows desktop; one block (WTS_SESSION_INFO array, then the names) freed with WTSFreeMemory */
 template <class C> static BOOL enum_sessions(HANDLE srv, DWORD reserved, DWORD version, void **out, DWORD *count)
 {
-    if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!out || !count || reserved || version != 1 || !tt_mem_writable(out, sizeof *out) || !tt_mem_writable(count, sizeof *count)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
+    if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     struct Info { DWORD id; C *name; DWORD state; };
     static const char *const names[2] = { "Services", "Console" };
     size_t sz = 2 * sizeof(Info) + (9 + 8) * sizeof(C);
@@ -1675,12 +1681,14 @@ static WINAPI BOOL tt_WTSEnumerateSessionsA(HANDLE srv, DWORD reserved, DWORD ve
 
 template <class C> static BOOL enum_sessions_ex(HANDLE srv, DWORD *level, DWORD filter, void **out, DWORD *count)
 {
-    if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!level || !out || !count || filter ||
+    if (filter) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!level || !out || !count ||
         !tt_mem_writable(level, sizeof *level) || !tt_mem_writable(out, sizeof *out) || !tt_mem_writable(count, sizeof *count)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
+        tt_set_last_error((!srv && !level && !out && !count) ? 1784u /* ERROR_INVALID_USER_BUFFER */ : ERROR_INVALID_PARAMETER);
+        return FALSE;
     }
     if (*level != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     auto s0 = wts_encode_str<C>("Services");
     auto s1 = wts_encode_str<C>("Console");
     auto su = wts_encode_str<C>(user_name());
@@ -1721,7 +1729,7 @@ static WINAPI BOOL tt_WTSEnumerateProcessesExW(HANDLE srv, DWORD *level, DWORD s
     if (!level || !tt_mem_writable(level, sizeof *level)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (*level == 0) return enum_processes_impl<WCHAR, false>(srv, session_id, out, count);
     if (*level == 1) return enum_processes_impl<WCHAR, true>(srv, session_id, out, count);
-    tt_set_last_error(ERROR_INVALID_PARAMETER);
+    tt_set_last_error(*level > 2 ? 1305u /* ERROR_UNKNOWN_REVISION */ : ERROR_INVALID_PARAMETER);
     return FALSE;
 }
 static WINAPI BOOL tt_WTSEnumerateProcessesExA(HANDLE srv, DWORD *level, DWORD session_id, void **out, DWORD *count)
@@ -1729,12 +1737,15 @@ static WINAPI BOOL tt_WTSEnumerateProcessesExA(HANDLE srv, DWORD *level, DWORD s
     if (!level || !tt_mem_writable(level, sizeof *level)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (*level == 0) return enum_processes_impl<char, false>(srv, session_id, out, count);
     if (*level == 1) return enum_processes_impl<char, true>(srv, session_id, out, count);
-    tt_set_last_error(ERROR_INVALID_PARAMETER);
+    tt_set_last_error(*level > 2 ? 1305u /* ERROR_UNKNOWN_REVISION */ : ERROR_INVALID_PARAMETER);
     return FALSE;
 }
 
 template <class C> static BOOL enum_servers_impl(const C *domain, DWORD reserved, DWORD version, void **out, DWORD *count)
 {
+    if (!domain && !reserved && !version && !out && !count) {
+        tt_set_last_error(1784u /* ERROR_INVALID_USER_BUFFER */); return FALSE;
+    }
     if (reserved || version != 1 || !out || !count ||
         !tt_mem_writable(out, sizeof *out) || !tt_mem_writable(count, sizeof *count)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
@@ -1801,7 +1812,9 @@ static WINAPI BOOL tt_WTSLogoffSession(HANDLE srv, DWORD session, BOOL wait)
 static WINAPI BOOL tt_WTSConnectSessionW(ULONG logon_id, ULONG target_logon_id, const WCHAR *password, BOOL wait)
 {
     (void)wait;
-    if (password) { size_t n = 0; if (!tt_safe_wcsnlen(password, 512, &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } }
+    if (!password) { tt_set_last_error(1780u /* RPC_X_NULL_REF_POINTER */); return FALSE; }
+    size_t n = 0;
+    if (!tt_safe_wcsnlen(password, 512, &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (!wts_is_valid_session(logon_id) || !wts_is_valid_session(target_logon_id)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return FALSE; }
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
@@ -1809,7 +1822,9 @@ static WINAPI BOOL tt_WTSConnectSessionW(ULONG logon_id, ULONG target_logon_id, 
 static WINAPI BOOL tt_WTSConnectSessionA(ULONG logon_id, ULONG target_logon_id, const char *password, BOOL wait)
 {
     (void)wait;
-    if (password) { size_t n = 0; if (!tt_safe_strnlen(password, 1, 512, &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; } }
+    if (!password) { tt_set_last_error(1780u /* RPC_X_NULL_REF_POINTER */); return FALSE; }
+    size_t n = 0;
+    if (!tt_safe_strnlen(password, 1, 512, &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (!wts_is_valid_session(logon_id) || !wts_is_valid_session(target_logon_id)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return FALSE; }
     tt_set_last_error(ERROR_NOT_SUPPORTED);
     return FALSE;
@@ -1818,6 +1833,7 @@ static WINAPI BOOL tt_WTSEnableChildSessions(BOOL enable)
 {
     tt::ScopedLock l(wts_srv_lock);
     wts_child_sessions_enabled = enable != 0;
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_WTSWaitSystemEvent(HANDLE srv, DWORD mask, DWORD *flags)
@@ -1838,34 +1854,30 @@ static WINAPI BOOL tt_WTSShutdownSystem(HANDLE srv, DWORD flag)
 }
 static WINAPI BOOL tt_WTSStartRemoteControlSessionW(const WCHAR *srv, ULONG session, BYTE vk, USHORT mod)
 {
-    (void)vk; (void)mod;
+    (void)session; (void)mod;
     if (srv) {
         size_t n = 0;
         if (!tt_safe_wcsnlen(srv, 512, &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        std::u16string w((const char16_t *)srv, n);
-        tt::U8 u8((const WCHAR *)w.c_str());
-        if (!wts_is_local_host(u8.c_str() ? u8.c_str() : "")) { tt_set_last_error(ERR_RPC_SERVER_UNAVAILABLE_); return FALSE; }
     }
-    if (!wts_is_valid_session(session)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return FALSE; }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    if (!vk && !mod) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_set_last_error(1u /* ERROR_INVALID_FUNCTION */);
     return FALSE;
 }
 static WINAPI BOOL tt_WTSStartRemoteControlSessionA(const char *srv, ULONG session, BYTE vk, USHORT mod)
 {
-    (void)vk; (void)mod;
+    (void)session; (void)mod;
     if (srv) {
         size_t n = 0;
         if (!tt_safe_strnlen(srv, 1, 512, &n)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-        if (!wts_is_local_host(std::string(srv, n))) { tt_set_last_error(ERR_RPC_SERVER_UNAVAILABLE_); return FALSE; }
     }
-    if (!wts_is_valid_session(session)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return FALSE; }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    if (!vk && !mod) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    tt_set_last_error(1u /* ERROR_INVALID_FUNCTION */);
     return FALSE;
 }
 static WINAPI BOOL tt_WTSStopRemoteControlSession(ULONG session)
 {
-    if (!wts_is_valid_session(session)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return FALSE; }
-    tt_set_last_error(ERROR_NOT_SUPPORTED);
+    if (session == 0) { tt_set_last_error(0); return TRUE; }
+    tt_set_last_error(ERROR_FILE_NOT_FOUND);
     return FALSE;
 }
 
@@ -2119,9 +2131,9 @@ std::unordered_map<ULONG_PTR, WtsVChan> g_wts_vchans;
 
 static WINAPI HANDLE tt_WTSVirtualChannelOpen(HANDLE srv, DWORD session, const char *name)
 {
-    if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     size_t n = 0;
     if (!name || !tt_safe_strnlen(name, 1, 16, &n) || n == 0 || n > 7) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!wts_is_valid_server(srv)) { tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
     if (!wts_is_valid_session(session)) { tt_set_last_error(ERR_CTX_WINSTATION_NOT_FOUND_); return nullptr; }
     tt_set_last_error(ERR_CTX_NOT_CONSOLE_);
     return nullptr;
@@ -2137,7 +2149,8 @@ static WINAPI HANDLE tt_WTSVirtualChannelOpenEx(DWORD session, const char *name,
 }
 static WINAPI BOOL tt_WTSVirtualChannelClose(HANDLE ch)
 {
-    if (!ch || ch == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!ch) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (ch == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt::ScopedLock lk(g_wts_vc_lock);
     auto it = g_wts_vchans.find((ULONG_PTR)ch);
     if (it == g_wts_vchans.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -2148,7 +2161,8 @@ static WINAPI BOOL tt_WTSVirtualChannelRead(HANDLE ch, ULONG timeout, char *buf,
 {
     (void)timeout;
     if (read && tt_mem_writable(read, sizeof *read)) *read = 0;
-    if (!ch || ch == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!ch) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (ch == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if ((sz && (!buf || !tt_mem_writable(buf, sz))) || !read || !tt_mem_writable(read, sizeof *read)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
@@ -2166,7 +2180,8 @@ static WINAPI BOOL tt_WTSVirtualChannelRead(HANDLE ch, ULONG timeout, char *buf,
 static WINAPI BOOL tt_WTSVirtualChannelWrite(HANDLE ch, char *buf, ULONG len, ULONG *written)
 {
     if (written && tt_mem_writable(written, sizeof *written)) *written = 0;
-    if (!ch || ch == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!ch) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (ch == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if ((len && (!buf || !tt_mem_readable(buf, len))) || !written || !tt_mem_writable(written, sizeof *written)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
@@ -2179,7 +2194,8 @@ static WINAPI BOOL tt_WTSVirtualChannelWrite(HANDLE ch, char *buf, ULONG len, UL
 }
 static WINAPI BOOL tt_WTSVirtualChannelPurgeInput(HANDLE ch)
 {
-    if (!ch || ch == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!ch) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (ch == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt::ScopedLock lk(g_wts_vc_lock);
     auto it = g_wts_vchans.find((ULONG_PTR)ch);
     if (it == g_wts_vchans.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -2188,7 +2204,8 @@ static WINAPI BOOL tt_WTSVirtualChannelPurgeInput(HANDLE ch)
 }
 static WINAPI BOOL tt_WTSVirtualChannelPurgeOutput(HANDLE ch)
 {
-    if (!ch || ch == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!ch) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (ch == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt::ScopedLock lk(g_wts_vc_lock);
     auto it = g_wts_vchans.find((ULONG_PTR)ch);
     if (it == g_wts_vchans.end()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -2199,7 +2216,8 @@ static WINAPI BOOL tt_WTSVirtualChannelQuery(HANDLE ch, DWORD cls, void **buf, D
 {
     if (buf && tt_mem_writable(buf, sizeof *buf)) *buf = nullptr;
     if (bytes && tt_mem_writable(bytes, sizeof *bytes)) *bytes = 0;
-    if (!ch || ch == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!ch) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (ch == INVALID_HANDLE_VALUE) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!buf || !bytes || !tt_mem_writable(buf, sizeof *buf) || !tt_mem_writable(bytes, sizeof *bytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE;
     }
@@ -2218,8 +2236,9 @@ static WINAPI BOOL tt_WTSVirtualChannelQuery(HANDLE ch, DWORD cls, void **buf, D
 static WINAPI BOOL tt_WTSQueryUserToken(ULONG session, HANDLE *out)
 {
     if (!out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    *out = nullptr;
     if (!tt_session0) { tt_set_last_error(1314 /* ERROR_PRIVILEGE_NOT_HELD */); return FALSE; }
+    if (!tt_mem_writable(out, sizeof *out)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    *out = nullptr;
     if (session == 0) { tt_set_last_error(1008 /* ERROR_NO_TOKEN */); return FALSE; }
     if (session != 1) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
     typedef BOOL (WINAPI *opt_t)(HANDLE, DWORD, HANDLE *);

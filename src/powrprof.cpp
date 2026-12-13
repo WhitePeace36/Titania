@@ -434,11 +434,12 @@ int scheme_index_locked(const GUID *scheme)
 
 DWORD lookup_setting_locked(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, bool ac, DWORD *out)
 {
-    if (root || !setting || !tt_mem_readable(setting, sizeof(*setting))) return ERROR_INVALID_PARAMETER;
+    if (!setting || !tt_mem_readable(setting, sizeof(*setting))) return ERROR_INVALID_PARAMETER;
     if (scheme && !tt_mem_readable(scheme, sizeof(*scheme))) return ERROR_INVALID_PARAMETER;
     if (sub && !tt_mem_readable(sub, sizeof(*sub))) return ERROR_INVALID_PARAMETER;
     int si = scheme_index_locked(scheme);
     if (si < 0) return ERROR_FILE_NOT_FOUND;
+    if (root) return ERROR_INVALID_PARAMETER;
     const GUID &sg = scheme ? *scheme : g_active_scheme_guid;
     if (pwr_ext().custom_schemes.count(sg)) {
         const auto &cmap = ac ? pwr_ext().custom_ac : pwr_ext().custom_dc;
@@ -623,11 +624,16 @@ static WINAPI BOOLEAN tt_CanUserWritePwrScheme(void) { return TRUE; }
 
 static WINAPI BOOLEAN tt_GetPwrCapabilities(SYSTEM_POWER_CAPABILITIES_ *cap)
 {
-    if (!cap || !tt_mem_writable(cap, sizeof(*cap))) {
+    if (!cap) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
+    if (!tt_mem_writable(cap, sizeof(*cap))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return FALSE;
+    }
     fill_capabilities(cap);
+    tt_set_last_error(0);
     return TRUE;
 }
 
@@ -642,16 +648,14 @@ static WINAPI BOOLEAN tt_GetPwrDiskSpindownRange(UINT *max_val, UINT *min_val)
     return TRUE;
 }
 
-static WINAPI BOOLEAN tt_IsPwrSuspendAllowed(void)   { return TRUE; }
-static WINAPI BOOLEAN tt_IsPwrHibernateAllowed(void) { return FALSE; }
-static WINAPI BOOLEAN tt_IsPwrShutdownAllowed(void)  { return TRUE; }
+static WINAPI BOOLEAN tt_IsPwrSuspendAllowed(void)   { tt_set_last_error(0); return TRUE; }
+static WINAPI BOOLEAN tt_IsPwrHibernateAllowed(void) { tt_set_last_error(0); return FALSE; }
+static WINAPI BOOLEAN tt_IsPwrShutdownAllowed(void)  { tt_set_last_error(0); return TRUE; }
 
 static WINAPI BOOLEAN tt_IsAdminOverrideActive(ADMINISTRATOR_POWER_POLICY_ *papp)
 {
-    if (!papp || !tt_mem_readable(papp, sizeof(*papp))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    if (!papp || !tt_mem_readable(papp, sizeof(*papp)))
         return FALSE;
-    }
     ADMINISTRATOR_POWER_POLICY_ copy = {};
     memcpy(&copy, papp, sizeof copy);
     /* Active only when non-default policy overrides are present and policy enforcement is enabled */
@@ -701,6 +705,7 @@ static WINAPI BOOLEAN tt_ReadGlobalPwrPolicy(GLOBAL_POWER_POLICY_ *pGlobal)
     tt::ScopedLock lk(g_pwr_lock);
     init_power_state_locked();
     *pGlobal = g_global_policy;
+    tt_set_last_error(0);
     return TRUE;
 }
 
@@ -806,6 +811,7 @@ static WINAPI BOOLEAN tt_GetCurrentPowerPolicies(GLOBAL_POWER_POLICY_ *pGlobal, 
     auto it = g_legacy_schemes.find(g_active_legacy_id);
     if (it != g_legacy_schemes.end()) *pPower = it->second.policy;
     else memset(pPower, 0, sizeof(*pPower));
+    tt_set_last_error(0);
     return TRUE;
 }
 
@@ -881,7 +887,8 @@ static WINAPI int tt_PowerDeterminePlatformRole(void)
 
 static WINAPI DWORD tt_PowerGetActiveScheme(HANDLE root, GUID **out)
 {
-    if (root || !out || !tt_mem_writable(out, sizeof(*out))) return ERROR_INVALID_PARAMETER;
+    (void)root;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return ERROR_INVALID_PARAMETER;
     GUID cur;
     {
         tt::ScopedLock lk(g_pwr_lock);
@@ -962,7 +969,7 @@ static WINAPI DWORD tt_PowerEnumerate(HANDLE root, const GUID *scheme, const GUI
 
 static WINAPI DWORD tt_PowerReadFriendlyName(HANDLE root, const GUID *scheme, const GUID *sub, const GUID *setting, BYTE *buf, DWORD *size)
 {
-    if (root || !size || !tt_mem_writable(size, sizeof(*size))) return ERROR_INVALID_PARAMETER;
+    if (!size || !tt_mem_writable(size, sizeof(*size))) return ERROR_INVALID_PARAMETER;
     if (scheme && !tt_mem_readable(scheme, sizeof(*scheme))) return ERROR_INVALID_PARAMETER;
     if (sub && !tt_mem_readable(sub, sizeof(*sub))) return ERROR_INVALID_PARAMETER;
     if (setting && !tt_mem_readable(setting, sizeof(*setting))) return ERROR_INVALID_PARAMETER;
@@ -973,7 +980,7 @@ static WINAPI DWORD tt_PowerReadFriendlyName(HANDLE root, const GUID *scheme, co
         if (it == tm.end() && scheme && (sub || setting))
             it = tm.find({ {}, pwr_norm(sub), pwr_norm(setting) });
         if (it != tm.end() && !it->second.friendly.empty())
-            return pwr_copy_out(it->second.friendly, buf, size);
+            return root ? ERROR_INVALID_PARAMETER : pwr_copy_out(it->second.friendly, buf, size);
     }
     const char *name = nullptr;
     if (setting) {
@@ -993,6 +1000,7 @@ static WINAPI DWORD tt_PowerReadFriendlyName(HANDLE root, const GUID *scheme, co
         else if (guid_eq(*scheme, GUID_POWER_SAVER)) name = "Power saver";
     }
     if (!name) return ERROR_FILE_NOT_FOUND;
+    if (root) return ERROR_INVALID_PARAMETER;
     WCHAR *w = tt_a2w(name, -1, 65001);
     if (!w) return ERROR_NOT_ENOUGH_MEMORY;
     DWORD need = (DWORD)(tt_wcslen(w) + 1) * sizeof(WCHAR);
@@ -1027,13 +1035,13 @@ static WINAPI DWORD tt_PowerRegisterSuspendResumeNotification(DWORD flags, HANDL
 
 static WINAPI DWORD tt_PowerUnregisterSuspendResumeNotification(HANDLE h)
 {
-    if (!h) return ERROR_INVALID_HANDLE;
+    if (!h || !tt_mem_readable(h, sizeof(PwrNotifyEntry))) return ERROR_INVALID_PARAMETER;
     auto *e = (PwrNotifyEntry *)h;
     {
         tt::ScopedLock lk(g_pwr_lock);
         auto it = g_live_pwr_notify.find(e);
         if (it == g_live_pwr_notify.end() || e->magic != PWR_NOTIFY_MAGIC || e->kind != 1)
-            return ERROR_INVALID_HANDLE;
+            return e->magic == PWR_NOTIFY_MAGIC ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER;
         g_live_pwr_notify.erase(it);
     }
     tt::kill_magic(e->magic);
@@ -1046,6 +1054,8 @@ static WINAPI DWORD tt_PowerSettingRegisterNotification(const GUID *setting, DWO
     if (!setting || !tt_mem_readable(setting, sizeof(*setting)) || !recipient || !reg_handle ||
         !tt_mem_writable(reg_handle, sizeof(*reg_handle)) || flags > 2)
         return ERROR_INVALID_PARAMETER;
+    if (flags == 1 /* DEVICE_NOTIFY_SERVICE_HANDLE */)
+        return 1083u /* ERROR_SERVICE_NOT_IN_EXE */;
     if (flags == 2 /* DEVICE_NOTIFY_CALLBACK */) {
         auto *p = (const DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS_ *)recipient;
         if (!tt_mem_readable(p, sizeof(*p)) || !p->Callback) return ERROR_INVALID_PARAMETER;
@@ -1062,13 +1072,13 @@ static WINAPI DWORD tt_PowerSettingRegisterNotification(const GUID *setting, DWO
 
 static WINAPI DWORD tt_PowerSettingUnregisterNotification(HANDLE h)
 {
-    if (!h) return ERROR_INVALID_HANDLE;
+    if (!h || !tt_mem_readable(h, sizeof(PwrNotifyEntry))) return ERROR_INVALID_PARAMETER;
     auto *e = (PwrNotifyEntry *)h;
     {
         tt::ScopedLock lk(g_pwr_lock);
         auto it = g_live_pwr_notify.find(e);
         if (it == g_live_pwr_notify.end() || e->magic != PWR_NOTIFY_MAGIC || e->kind != 2)
-            return ERROR_INVALID_HANDLE;
+            return e->magic == PWR_NOTIFY_MAGIC ? ERROR_INVALID_HANDLE : ERROR_INVALID_PARAMETER;
         g_live_pwr_notify.erase(it);
     }
     tt::kill_magic(e->magic);
@@ -1091,7 +1101,13 @@ static WINAPI HRESULT tt_PowerRegisterForEffectivePowerModeNotifications(ULONG v
         else if (guid_eq(g_active_scheme_guid, GUID_POWER_SAVER)) mode = 0; /* BatterySaver */
     }
     *reg_handle = (void *)e;
-    cb(mode, ctx);
+    struct MBI_ { void *Base; void *AllocBase; DWORD AllocProt; SIZE_T Size; DWORD State; DWORD Prot; DWORD Type; };
+    typedef SIZE_T (WINAPI *vq_t)(const void *, MBI_ *, SIZE_T);
+    static void *vq_slot_;
+    auto vq = (vq_t)tt_cached_builtin(&vq_slot_, "kernel32", "VirtualQuery");
+    MBI_ mbi = {};
+    if (vq && vq((const void *)cb, &mbi, sizeof mbi) && mbi.State == 0x1000 && (mbi.Prot & 0xF0u))
+        cb(mode, ctx);
     return S_OK;
 }
 

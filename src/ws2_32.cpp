@@ -171,6 +171,7 @@ static WINAPI int tt_WSAStartup(WORD ver, WS_WSADATA *d)
 {
     BYTE major = (BYTE)ver, minor = (BYTE)(ver >> 8);
     WORD agreed = major == 1 ? (minor ? 0x0101 : 0x0001) : major == 2 && minor <= 2 ? ver : 0x0202;
+    if (d && !tt_mem_writable(d, sizeof *d)) return WSAEFAULT;
     if (d) {
         d->wVersion = agreed;
         d->wHighVersion = 0x0202;

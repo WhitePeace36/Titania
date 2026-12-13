@@ -1518,10 +1518,15 @@ static bool dwm_is_desktop(HWND h)
 }
 static WINAPI LONG tt_DwmGetWindowAttribute(HWND h, DWORD a, void *v, DWORD n)
 {
-    if (!v) return E_INVALIDARG;
+    if (!v) {
+        if (!h && !a && !n) tt_set_last_error(0);
+        return E_INVALIDARG;
+    }
+    if (!a || (a > 39 && a != 1029)) return E_INVALIDARG;
+    if (a != 9 && ((a == 5 && n < 16) || (a != 5 && n < 4))) return E_INVALIDARG;
     tt_window *w = tt_window_get(h);
     if (!w && !dwm_is_desktop(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (LONG)0x80070006; }   /* E_HANDLE */
-    if (!a || (a > 39 && a != 1029)) return E_INVALIDARG;
+    if (n && !tt_mem_writable(v, n)) { tt_set_last_error(ERROR_NOACCESS); return (LONG)0x800703e6; }
     if (a == 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */) {
         if (w && (w->style & 0x40000000u /* WS_CHILD */)) return (LONG)0x80070006;   /* E_HANDLE */
         if (n < 16) return (LONG)0x8007007A;   /* E_NOT_SUFFICIENT_BUFFER */
@@ -1529,11 +1534,9 @@ static WINAPI LONG tt_DwmGetWindowAttribute(HWND h, DWORD a, void *v, DWORD n)
         return S_OK;
     }
     if (a == 5 /* DWMWA_CAPTION_BUTTON_BOUNDS */) {
-        if (n < 16) return E_INVALIDARG;
         memset(v, 0, n);
         return S_OK;
     }
-    if (n < 4) return E_INVALIDARG;
     memset(v, 0, n);
     if (a == 14 /* DWMWA_CLOAKED */ && w && w->dwm_cloaked) { DWORD app = 1; memcpy(v, &app, 4); }   /* DWM_CLOAKED_APP */
     return S_OK;
@@ -1546,9 +1549,10 @@ static WINAPI LONG tt_DwmGetWindowAttribute(HWND h, DWORD a, void *v, DWORD n)
  * server-side frame) */
 static WINAPI LONG tt_DwmSetWindowAttribute(HWND h, DWORD a, const void *v, DWORD n)
 {
+    if (!v || !a || (a > 39 && a != 1029) || a == 1 || a == 5 || a == 9 || a == 14 || a == 37 || n != 4) return E_INVALIDARG;
+    if (!tt_mem_readable(v, n)) { tt_set_last_error(ERROR_NOACCESS); return (LONG)0x800703e6; }
     tt_window *w = tt_window_get(h);
     if (!w && !dwm_is_desktop(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (LONG)0x80070006; }   /* E_HANDLE */
-    if (!a || (a > 39 && a != 1029) || a == 1 || a == 5 || a == 9 || a == 14 || a == 37 || !v || n != 4) return E_INVALIDARG;
     /* shortcut: the cloak is reported (DWMWA_CLOAKED) but the surface stays drawn; hide it when an app relies on that */
     if (a == 13 /* DWMWA_CLOAK */ && w) { BOOL on; memcpy(&on, v, 4); w->dwm_cloaked = on != 0; }
     return S_OK;
@@ -1557,8 +1561,8 @@ static WINAPI LONG tt_DwmSetWindowAttribute(HWND h, DWORD a, const void *v, DWOR
  * accepted margins change nothing on screen (no server-side frame to extend), as with the attributes above */
 static WINAPI LONG tt_DwmExtendFrameIntoClientArea(HWND h, const void *m)
 {
-    if (!m) return E_INVALIDARG;
     if (!tt_window_get(h) && !dwm_is_desktop(h)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return E_INVALIDARG; }
+    if (!m || !tt_mem_readable(m, 16)) return E_INVALIDARG;
     return S_OK;
 }
 /* MMCSS scheduling state of the process's DWM client: record per-process atomic MMCSS state for API parity
@@ -1666,8 +1670,13 @@ static WINAPI LONG tt_DwmGetColorizationColor(DWORD *c, BOOL *o) { if (!c || !o)
 /* DWM_BLURBEHIND: same checks as DwmExtendFrameIntoClientArea; the compositor draws no blur for it */
 static WINAPI LONG tt_DwmEnableBlurBehindWindow(HWND h, const void *b)
 {
-    if (!tt_window_get(h)) return (LONG)0x80070006;   /* E_HANDLE */
-    return b ? S_OK : E_INVALIDARG;
+    if (!b) {
+        if (!tt_window_get(h)) tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+        return E_INVALIDARG;
+    }
+    if (!h) return (LONG)0x80070006;   /* E_HANDLE */
+    if (!tt_window_get(h)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return E_INVALIDARG; }
+    return S_OK;
 }
 
 

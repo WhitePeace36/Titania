@@ -14,6 +14,7 @@ namespace {
 constexpr LONG DWM_S_OK = 0;
 constexpr LONG DWM_E_INVALIDARG = (LONG)0x80070057;
 constexpr LONG DWM_E_HANDLE = (LONG)0x80070006;
+constexpr LONG DWM_E_COMPOSITIONDISABLED = (LONG)0x80263001;
 
 #pragma pack(push, 1)
 struct DWM_THUMBNAIL_PROPERTIES_ {
@@ -70,7 +71,7 @@ const GUID local_mil_client_uuid = { 0x64776d63, 0x7469, 0x4100, { 0x80, 0x01, 0
 
 static WINAPI LONG tt_DwmAttachMilContent(HWND hwnd)
 {
-    if (!tt_window_get(hwnd)) return DWM_E_HANDLE;
+    if (!tt_window_get(hwnd)) return DWM_E_COMPOSITIONDISABLED;
     tt::ScopedLock l(dwm_lock);
     mil_attached.insert(hwnd);
     return DWM_S_OK;
@@ -78,7 +79,7 @@ static WINAPI LONG tt_DwmAttachMilContent(HWND hwnd)
 
 static WINAPI LONG tt_DwmDetachMilContent(HWND hwnd)
 {
-    if (!tt_window_get(hwnd)) return DWM_E_HANDLE;
+    if (!tt_window_get(hwnd)) return DWM_E_COMPOSITIONDISABLED;
     tt::ScopedLock l(dwm_lock);
     mil_attached.erase(hwnd);
     return DWM_S_OK;
@@ -86,23 +87,23 @@ static WINAPI LONG tt_DwmDetachMilContent(HWND hwnd)
 
 static WINAPI LONG tt_DwmEnableComposition(UINT uCompositionAction)
 {
-    /* Windows 8+: DWM composition is always enabled; valid actions 0 (disable) and 1 (enable) succeed */
-    if (uCompositionAction > 1u) return DWM_E_INVALIDARG;
+    /* Windows 8+: DWM composition is always enabled and DwmEnableComposition is a no-op returning S_OK. */
+    (void)uCompositionAction;
     return DWM_S_OK;
 }
 
 static WINAPI LONG tt_DwmGetGraphicsStreamClient(UINT uIndex, GUID *pClientUuid)
 {
-    if (!pClientUuid || !tt_mem_writable(pClientUuid, sizeof(GUID))) return DWM_E_INVALIDARG;
-    if (uIndex != 0) return DWM_E_INVALIDARG;
+    if (!pClientUuid || !tt_mem_writable(pClientUuid, sizeof(GUID))) return DWM_E_COMPOSITIONDISABLED;
+    if (uIndex != 0) return DWM_E_COMPOSITIONDISABLED;
     *pClientUuid = local_mil_client_uuid;
     return DWM_S_OK;
 }
 
 static WINAPI LONG tt_DwmGetGraphicsStreamTransformHint(UINT uIndex, MilMatrix3x2D_ *pTransform)
 {
-    if (!pTransform || !tt_mem_writable(pTransform, sizeof(MilMatrix3x2D_))) return DWM_E_INVALIDARG;
-    if (uIndex != 0) return DWM_E_INVALIDARG;
+    if (!pTransform || !tt_mem_writable(pTransform, sizeof(MilMatrix3x2D_))) return DWM_E_COMPOSITIONDISABLED;
+    if (uIndex != 0) return DWM_E_COMPOSITIONDISABLED;
     pTransform->S_11 = 1.0; pTransform->S_12 = 0.0;
     pTransform->S_21 = 0.0; pTransform->S_22 = 1.0;
     pTransform->DX = 0.0;   pTransform->DY = 0.0;
@@ -129,7 +130,8 @@ static WINAPI LONG tt_DwmGetTransportAttributes(BOOL *pfIsRemoting, BOOL *pfIsCo
 
 static WINAPI LONG tt_DwmInvalidateIconicBitmaps(HWND hwnd)
 {
-    if (!tt_window_get(hwnd)) return DWM_E_HANDLE;
+    if (!hwnd) return DWM_E_INVALIDARG;
+    if (!tt_window_get(hwnd)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return DWM_E_INVALIDARG; }
     tt::ScopedLock l(dwm_lock);
     iconics.erase(hwnd);
     return DWM_S_OK;
@@ -137,12 +139,12 @@ static WINAPI LONG tt_DwmInvalidateIconicBitmaps(HWND hwnd)
 
 static WINAPI LONG tt_DwmRegisterThumbnail(HWND hwndDest, HWND hwndSrc, HANDLE *phThumbnailId)
 {
-    if (!phThumbnailId || !tt_mem_writable(phThumbnailId, sizeof(HANDLE))) return DWM_E_INVALIDARG;
-    *phThumbnailId = nullptr;
-    if (!hwndDest || !hwndSrc || hwndDest == hwndSrc) return DWM_E_INVALIDARG;
-    tt_window *wd = tt_window_get(hwndDest);
-    tt_window *ws = tt_window_get(hwndSrc);
-    if (!wd || !ws) return DWM_E_HANDLE;
+    bool out_ok = phThumbnailId && tt_mem_writable(phThumbnailId, sizeof(HANDLE));
+    if (out_ok) *phThumbnailId = nullptr;
+    tt_window *wd = hwndDest ? tt_window_get(hwndDest) : nullptr;
+    tt_window *ws = hwndSrc ? tt_window_get(hwndSrc) : nullptr;
+    if (!wd || !ws) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return DWM_E_INVALIDARG; }
+    if (!out_ok || hwndDest == hwndSrc) return DWM_E_INVALIDARG;
     tt::ScopedLock l(dwm_lock);
     HANDLE id = (HANDLE)(next_thumb_id++);
     thumb_entry te = {};
@@ -185,7 +187,11 @@ static WINAPI LONG tt_DwmUpdateThumbnailProperties(HANDLE hThumbnailId, const DW
 
 static WINAPI LONG tt_DwmSetIconicLivePreviewBitmap(HWND hwnd, HANDLE hbmp, const POINT *pptClient, DWORD dwSITFlags)
 {
-    if (!tt_window_get(hwnd)) return DWM_E_HANDLE;
+    if (!hwnd) return DWM_E_INVALIDARG;
+    if (!tt_window_get(hwnd)) {
+        if (dwSITFlags) tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+        return DWM_E_INVALIDARG;
+    }
     if (!is_valid_bitmap(hbmp) || (dwSITFlags & ~1u)) return DWM_E_INVALIDARG;
     POINT pt = {};
     if (pptClient) {
@@ -203,7 +209,11 @@ static WINAPI LONG tt_DwmSetIconicLivePreviewBitmap(HWND hwnd, HANDLE hbmp, cons
 
 static WINAPI LONG tt_DwmSetIconicThumbnail(HWND hwnd, HANDLE hbmp, DWORD dwSITFlags)
 {
-    if (!tt_window_get(hwnd)) return DWM_E_HANDLE;
+    if (!hwnd) return DWM_E_INVALIDARG;
+    if (!tt_window_get(hwnd)) {
+        if (dwSITFlags) tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+        return DWM_E_INVALIDARG;
+    }
     if (!is_valid_bitmap(hbmp) || (dwSITFlags & ~1u)) return DWM_E_INVALIDARG;
     tt::ScopedLock l(dwm_lock);
     iconic_entry &ie = iconics[hwnd];

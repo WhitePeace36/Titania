@@ -14,6 +14,7 @@ static int socket_triple(int *af, int *type, int *proto)
     if (!*af && !*proto) return WSAEINVAL;
     if ((unsigned)*type > 5 /* SOCK_SEQPACKET */) return WSAESOCKTNOSUPPORT;
     if (!*af) *af = AF_INET;
+    if (*af == 1 /* AF_UNIX */ && *proto != 0) return WSAEPROTONOSUPPORT;
     if (*af != AF_INET /* 2 on Windows too */ && *af != WS_AF_INET6) return 0;
     if ((unsigned)*proto > 255) return WSAEPROTONOSUPPORT;   /* (the host: EINVAL) */
     if (!*type) {
@@ -58,6 +59,7 @@ static WINAPI SOCKET tt_WSASocketW(int af, int type, int proto, WSAPROTOCOL_INFO
 }
 static WINAPI SOCKET tt_WSASocketA(int af, int type, int proto, WSAPROTOCOL_INFOW_ *info, unsigned g, DWORD flags)
 {
+    if (info && !user_readable(info, offsetof(WSAPROTOCOL_INFOW_, szProtocol))) { set_wsa(WSAEFAULT); return INVALID_SOCKET; }
     /* the A layout differs only in szProtocol (at the end): the fields used here are shared */
     return tt_WSASocketW(af, type, proto, info, g, flags);
 }
@@ -1625,6 +1627,7 @@ WINAPI int tt_ws2::tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, 
  * IPV6_TCLASS, UDP_SEND_MSG_SIZE segmentation) */
 WINAPI int tt_ws2::tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent, WSAOV *ov, void *cb)
 {
+    if (not_started()) return SOCKET_ERROR;
     if (!m || !user_readable(m, sizeof *m)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (r.s->type == SOCK_STREAM) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
@@ -1656,6 +1659,7 @@ WINAPI int tt_ws2::tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent,
 }
 static WINAPI BOOL tt_WSAGetOverlappedResult(SOCKET h, WSAOV *ov, DWORD *bytes, BOOL wait, DWORD *flags)
 {
+    if (not_started()) return FALSE;
     /* bug: any handle value was accepted. Only the handle's kind is checked: adopting a file handle as a
        socket here would make Titania's pipes (Unix sockets) non-blocking */
     if (!tt::handle((HANDLE)h, TT_OBJ_FILE)) { set_wsa(WSAENOTSOCK); return FALSE; }

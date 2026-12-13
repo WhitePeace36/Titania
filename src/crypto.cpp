@@ -1930,6 +1930,7 @@ static WINAPI BOOL tt_CPGenRandom(ULONG_PTR hProv, DWORD dwLen, BYTE *pbBuffer)
 }
 static WINAPI BOOL tt_CPGenKey(ULONG_PTR hProv, DWORD Algid, DWORD dwFlags, ULONG_PTR *phKey)
 {
+    if ((dwFlags & 0xFFFFu) & ~0xC05Fu) return fail(NTE_BAD_FLAGS);
     auto p = cp_prov(hProv);
     if (!p) return FALSE;
     if (!phKey || !tt_mem_writable(phKey, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
@@ -1937,6 +1938,7 @@ static WINAPI BOOL tt_CPGenKey(ULONG_PTR hProv, DWORD Algid, DWORD dwFlags, ULON
 }
 static WINAPI BOOL tt_CPDeriveKey(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hBaseData, DWORD dwFlags, ULONG_PTR *phKey)
 {
+    if ((dwFlags & 0xFFFFu) & ~0x405Du) return fail(NTE_BAD_FLAGS);
     auto p = cp_prov(hProv);
     if (!p) return FALSE;
     auto h = cp_hash(p.get(), hBaseData);
@@ -1953,6 +1955,7 @@ static WINAPI BOOL tt_CPDestroyKey(ULONG_PTR hProv, ULONG_PTR hKey)
 }
 static WINAPI BOOL tt_CPDuplicateKey(ULONG_PTR hProv, ULONG_PTR hKey, DWORD *pdwReserved, DWORD dwFlags, ULONG_PTR *phKey)
 {
+    if (pdwReserved || dwFlags) return fail(ERROR_INVALID_PARAMETER);
     auto p = cp_prov(hProv);
     if (!p) return FALSE;
     auto k = cp_key(p.get(), hKey);
@@ -1962,23 +1965,27 @@ static WINAPI BOOL tt_CPDuplicateKey(ULONG_PTR hProv, ULONG_PTR hKey, DWORD *pdw
 }
 static WINAPI BOOL tt_CPExportKey(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hPubKey, DWORD dwBlobType, DWORD dwFlags, BYTE *pbData, DWORD *pdwDataLen)
 {
+    if (dwFlags & ~0xC6u) return fail(NTE_BAD_FLAGS);
+    if (!pdwDataLen) return fail(ERROR_INVALID_PARAMETER);
     auto p = cp_prov(hProv);
     if (!p) return FALSE;
     auto k = cp_key(p.get(), hKey);
     if (!k) return FALSE;
     auto pub = hPubKey ? cp_key(p.get(), hPubKey) : capi_ref<capi_key>();
     if (hPubKey && !pub) return FALSE;
-    if (!pdwDataLen || !tt_mem_writable(pdwDataLen, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
+    if (!tt_mem_writable(pdwDataLen, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
     return tt_CryptExportKey(hKey, hPubKey, dwBlobType, dwFlags, pbData, pdwDataLen);
 }
 static WINAPI BOOL tt_CPImportKey(ULONG_PTR hProv, const BYTE *pbData, DWORD dwDataLen, ULONG_PTR hPubKey, DWORD dwFlags, ULONG_PTR *phKey)
 {
+    if (dwFlags & ~0x41D3u) return fail(NTE_BAD_FLAGS);
+    if (!pbData || !phKey || dwDataLen < 8) return fail(ERROR_INVALID_PARAMETER);
     auto p = cp_prov(hProv);
     if (!p) return FALSE;
     auto pub = hPubKey ? cp_key(p.get(), hPubKey) : capi_ref<capi_key>();
     if (hPubKey && !pub) return FALSE;
-    if (!phKey || !tt_mem_writable(phKey, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
-    if (!pbData || (dwDataLen > 0 && !tt_mem_readable(pbData, dwDataLen))) return fail(ERROR_INVALID_PARAMETER);
+    if (!tt_mem_writable(phKey, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
+    if (!tt_mem_readable(pbData, dwDataLen)) return fail(ERROR_INVALID_PARAMETER);
     return tt_CryptImportKey(hProv, pbData, dwDataLen, hPubKey, dwFlags, phKey);
 }
 static WINAPI BOOL tt_CPGetUserKey(ULONG_PTR hProv, DWORD dwKeySpec, ULONG_PTR *phUserKey)
@@ -1990,6 +1997,7 @@ static WINAPI BOOL tt_CPGetUserKey(ULONG_PTR hProv, DWORD dwKeySpec, ULONG_PTR *
 }
 static WINAPI BOOL tt_CPGetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwParam, BYTE *pbData, DWORD *pdwDataLen, DWORD dwFlags)
 {
+    if (dwFlags) return fail(NTE_BAD_FLAGS);
     auto p = cp_prov(hProv);
     if (!p) return FALSE;
     auto k = cp_key(p.get(), hKey);
@@ -1999,6 +2007,7 @@ static WINAPI BOOL tt_CPGetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
 }
 static WINAPI BOOL tt_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwParam, const BYTE *pbData, DWORD dwFlags)
 {
+    if (dwFlags) return fail(NTE_BAD_FLAGS);
     auto p = cp_prov(hProv);
     if (!p) return FALSE;
     auto k = cp_key(p.get(), hKey);
@@ -2017,6 +2026,7 @@ static WINAPI BOOL tt_CPSetKeyParam(ULONG_PTR hProv, ULONG_PTR hKey, DWORD dwPar
 }
 static WINAPI BOOL tt_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash, BOOL Final, DWORD dwFlags, BYTE *pbData, DWORD *pdwDataLen, DWORD dwBufLen)
 {
+    if (dwFlags & ~0x40u) return fail(NTE_BAD_FLAGS);
     auto p = cp_prov(hProv);
     if (!p) return FALSE;
     auto k = cp_key(p.get(), hKey);
@@ -2028,6 +2038,7 @@ static WINAPI BOOL tt_CPEncrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
 }
 static WINAPI BOOL tt_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash, BOOL Final, DWORD dwFlags, BYTE *pbData, DWORD *pdwDataLen)
 {
+    if (dwFlags & ~0x40u) return fail(NTE_BAD_FLAGS);
     auto p = cp_prov(hProv);
     if (!p) return FALSE;
     auto k = cp_key(p.get(), hKey);
@@ -2039,6 +2050,7 @@ static WINAPI BOOL tt_CPDecrypt(ULONG_PTR hProv, ULONG_PTR hKey, ULONG_PTR hHash
 }
 static WINAPI BOOL tt_CPCreateHash(ULONG_PTR hProv, DWORD Algid, ULONG_PTR hKey, DWORD dwFlags, ULONG_PTR *phHash)
 {
+    if (dwFlags) return fail(NTE_BAD_FLAGS);
     auto p = cp_prov(hProv);
     if (!p) return FALSE;
     auto k = hKey ? cp_key(p.get(), hKey) : capi_ref<capi_key>();
@@ -2055,16 +2067,17 @@ static WINAPI BOOL tt_CPDestroyHash(ULONG_PTR hProv, ULONG_PTR hHash)
 }
 static WINAPI BOOL tt_CPDuplicateHash(ULONG_PTR hProv, ULONG_PTR hHash, DWORD *pdwReserved, DWORD dwFlags, ULONG_PTR *phHash)
 {
+    if (pdwReserved || dwFlags) return fail(ERROR_INVALID_PARAMETER);
     auto p = cp_prov(hProv);
     if (!p) return FALSE;
     auto h = cp_hash(p.get(), hHash);
     if (!h) return FALSE;
-    if (pdwReserved || dwFlags) return fail(ERROR_INVALID_PARAMETER);
     if (!phHash || !tt_mem_writable(phHash, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
     return tt_CryptDuplicateHash(hHash, pdwReserved, dwFlags, phHash);
 }
 static WINAPI BOOL tt_CPHashData(ULONG_PTR hProv, ULONG_PTR hHash, const BYTE *pbData, DWORD dwDataLen, DWORD dwFlags)
 {
+    if (dwFlags & ~1u) return fail(NTE_BAD_FLAGS);
     auto p = cp_prov(hProv);
     if (!p) return FALSE;
     auto h = cp_hash(p.get(), hHash);
@@ -2074,6 +2087,7 @@ static WINAPI BOOL tt_CPHashData(ULONG_PTR hProv, ULONG_PTR hHash, const BYTE *p
 }
 static WINAPI BOOL tt_CPHashSessionKey(ULONG_PTR hProv, ULONG_PTR hHash, ULONG_PTR hKey, DWORD dwFlags)
 {
+    if (dwFlags & ~1u) return fail(NTE_BAD_FLAGS);
     auto p = cp_prov(hProv);
     if (!p) return FALSE;
     auto h = cp_hash(p.get(), hHash);
@@ -2084,6 +2098,7 @@ static WINAPI BOOL tt_CPHashSessionKey(ULONG_PTR hProv, ULONG_PTR hHash, ULONG_P
 }
 static WINAPI BOOL tt_CPGetHashParam(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwParam, BYTE *pbData, DWORD *pdwDataLen, DWORD dwFlags)
 {
+    if (dwFlags) return fail(NTE_BAD_FLAGS);
     auto p = cp_prov(hProv);
     if (!p) return FALSE;
     auto h = cp_hash(p.get(), hHash);
@@ -2093,6 +2108,7 @@ static WINAPI BOOL tt_CPGetHashParam(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwP
 }
 static WINAPI BOOL tt_CPSetHashParam(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwParam, const BYTE *pbData, DWORD dwFlags)
 {
+    if (dwFlags) return fail(NTE_BAD_FLAGS);
     auto p = cp_prov(hProv);
     if (!p) return FALSE;
     auto h = cp_hash(p.get(), hHash);
@@ -2109,6 +2125,7 @@ static WINAPI BOOL tt_CPSetHashParam(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwP
 }
 static WINAPI BOOL tt_CPSignHash(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwKeySpec, const WCHAR *sDescription, DWORD dwFlags, BYTE *pbSignature, DWORD *pdwSigLen)
 {
+    if (dwFlags & ~(1u | 8u)) return fail(NTE_BAD_FLAGS);
     auto p = cp_prov(hProv);
     if (!p) return FALSE;
     auto h = cp_hash(p.get(), hHash);
@@ -2118,6 +2135,7 @@ static WINAPI BOOL tt_CPSignHash(ULONG_PTR hProv, ULONG_PTR hHash, DWORD dwKeySp
 }
 static WINAPI BOOL tt_CPVerifySignature(ULONG_PTR hProv, ULONG_PTR hHash, const BYTE *pbSignature, DWORD dwSigLen, ULONG_PTR hPubKey, const WCHAR *sDescription, DWORD dwFlags)
 {
+    if (dwFlags & ~(1u | 8u)) return fail(NTE_BAD_FLAGS);
     auto p = cp_prov(hProv);
     if (!p) return FALSE;
     auto h = cp_hash(p.get(), hHash);

@@ -618,11 +618,20 @@ DWORD drv_max_format(const Drv *d) { DWORD m = 0; for (unsigned i = 0; i < d->nt
 static WINAPI MMRESULT tt_acmStreamOpen(HANDLE *phas, HANDLE had, const void *wsrc, const void *wdst, const void *filter, DWORD_PTR cb, DWORD_PTR inst, DWORD flags)
 {
     (void)cb; (void)inst;
-    if (phas) *phas = nullptr;
-    if (!wsrc || !wdst) return MMSYSERR_INVALPARAM;
+    if (phas) {
+        if (!tt_mem_writable(phas, sizeof(HANDLE))) return MMSYSERR_INVALPARAM;
+        *phas = nullptr;
+    }
+    if (!wsrc || !wdst || !tt_mem_readable(wsrc, 16) || !tt_mem_readable(wdst, 16)) return MMSYSERR_INVALPARAM;
+    if (filter && !tt_mem_readable(filter, 4)) return MMSYSERR_INVALPARAM;
     if (flags & ~(OPEN_QUERY | OPEN_ASYNC | OPEN_NONREALTIME | CALLBACK_TYPEMASK)) return MMSYSERR_INVALFLAG;
     if ((flags & CALLBACK_TYPEMASK) && !(flags & OPEN_ASYNC)) return MMSYSERR_INVALFLAG;
     if (!phas && !(flags & OPEN_QUERY)) return MMSYSERR_INVALPARAM;
+    if (filter) {
+        DWORD fcb = 0;
+        memcpy(&fcb, filter, sizeof fcb);
+        if (fcb < 24 || !tt_mem_readable(filter, fcb)) return MMSYSERR_INVALPARAM;
+    }
     Drv *drv = nullptr;
     if (had && !(drv = drv_open(had))) return MMSYSERR_INVALHANDLE;
     Format s, d;
@@ -665,10 +674,10 @@ static WINAPI MMRESULT tt_acmStreamClose(HANDLE has, DWORD flags)
 }
 static WINAPI MMRESULT tt_acmStreamSize(HANDLE has, DWORD in, DWORD *out, DWORD flags)
 {
+    if (!out || !tt_mem_writable(out, sizeof(DWORD))) return MMSYSERR_INVALPARAM;
     StreamUse use(has);
     Stream *st = use.get();
     if (!st) return MMSYSERR_INVALHANDLE;
-    if (!out) return MMSYSERR_INVALPARAM;
     if (flags & ~1u) return MMSYSERR_INVALFLAG;
     *out = 0;
     return stream_size(st, in, out, !(flags & 1));
@@ -745,7 +754,7 @@ static WINAPI MMRESULT tt_acmFormatSuggest(HANDLE had, const void *wsrc, void *w
 {
     constexpr DWORD F_TAG = 0x10000, F_CH = 0x20000, F_RATE = 0x40000, F_BITS = 0x80000;
     if (flags & ~(F_TAG | F_CH | F_RATE | F_BITS)) return MMSYSERR_INVALFLAG;
-    if (!wsrc || !wdst) return MMSYSERR_INVALPARAM;
+    if (!wsrc || !wdst || !tt_mem_readable(wsrc, 16) || !tt_mem_writable(wdst, cb ? cb : 16)) return MMSYSERR_INVALPARAM;
     Drv *drv = nullptr;
     if (had && !(drv = drv_open(had))) return MMSYSERR_INVALHANDLE;
     WFX s = {}, d = {};
@@ -791,7 +800,6 @@ static WINAPI MMRESULT tt_acmMetrics(HANDLE hao, UINT metric, void *out)
     Drv *drv = hao ? drv_id(hao) : nullptr;
     if (hao && !drv) drv = drv_open(hao);
     if (hao && !drv && !stream_valid(hao)) return MMSYSERR_INVALHANDLE;   /* the handle first (Windows) */
-    if (!out) return MMSYSERR_INVALPARAM;
     DWORD v;
     switch (metric) {
     case 1: v = 4; break;                 /* ACM_METRIC_COUNT_DRIVERS: msadp32, imaadp32, msg711, the PCM converter */
@@ -815,6 +823,7 @@ static WINAPI MMRESULT tt_acmMetrics(HANDLE hao, UINT metric, void *out)
         break;
     default: return MMSYSERR_NOTSUPPORTED;
     }
+    if (!out || !tt_mem_writable(out, sizeof(DWORD))) return MMSYSERR_INVALPARAM;
     if (hao && metric < 50) return MMSYSERR_NOTSUPPORTED;   /* the counts are global */
     if (hao && !drv) return MMSYSERR_NOTSUPPORTED;          /* a stream has no format sizes of its own */
     *(DWORD *)out = v;
@@ -823,9 +832,10 @@ static WINAPI MMRESULT tt_acmMetrics(HANDLE hao, UINT metric, void *out)
 
 static MMRESULT tag_details(HANDLE had, ACMFORMATTAGDETAILSW_ *d, DWORD flags)
 {
+    if (flags & ~0xFu) return MMSYSERR_INVALFLAG;
+    if (!d || !tt_mem_writable(d, sizeof *d) || d->cbStruct < sizeof *d || !tt_mem_writable(d, d->cbStruct)) return MMSYSERR_INVALPARAM;
     Drv *drv = nullptr;
     if (had && !(drv = drv_open(had)) && !(drv = drv_id(had))) return MMSYSERR_INVALHANDLE;
-    if (flags & ~0xFu) return MMSYSERR_INVALFLAG;
     const TagInfo *t = nullptr;
     DWORD index = 0;
     switch (flags) {
@@ -857,12 +867,13 @@ static MMRESULT tag_details(HANDLE had, ACMFORMATTAGDETAILSW_ *d, DWORD flags)
 }
 static WINAPI MMRESULT tt_acmFormatTagDetailsW(HANDLE had, ACMFORMATTAGDETAILSW_ *d, DWORD flags)
 {
-    if (!d || d->cbStruct < sizeof *d) return MMSYSERR_INVALPARAM;
+    if (flags & ~0xFu) return MMSYSERR_INVALFLAG;
+    if (!d || !tt_mem_writable(d, sizeof *d) || d->cbStruct < sizeof *d || !tt_mem_writable(d, d->cbStruct)) return MMSYSERR_INVALPARAM;
     return tag_details(had, d, flags);
 }
 static WINAPI MMRESULT tt_acmFormatTagDetailsA(HANDLE had, ACMFORMATTAGDETAILSA_ *a, DWORD flags)
 {
-    if (!a || a->cbStruct < sizeof *a) return MMSYSERR_INVALPARAM;
+    if (!a || !tt_mem_writable(a, sizeof *a) || a->cbStruct < sizeof *a || !tt_mem_writable(a, a->cbStruct)) return MMSYSERR_INVALPARAM;
     ACMFORMATTAGDETAILSW_ w = {};
     w.cbStruct = sizeof w; w.dwFormatTagIndex = a->dwFormatTagIndex; w.dwFormatTag = a->dwFormatTag;
     if (MMRESULT r = tag_details(had, &w, flags)) return r;
@@ -874,9 +885,10 @@ static WINAPI MMRESULT tt_acmFormatTagDetailsA(HANDLE had, ACMFORMATTAGDETAILSA_
 
 static MMRESULT format_details(HANDLE had, DWORD *index, DWORD tag, DWORD *support, void *pwfx, DWORD cbwfx, char *text, DWORD flags)
 {
+    if (flags & ~0xFu) return MMSYSERR_INVALFLAG;
     Drv *drv = nullptr;
     if (had && !(drv = drv_open(had)) && !(drv = drv_id(had))) return MMSYSERR_INVALHANDLE;
-    if (!pwfx) return MMSYSERR_INVALPARAM;
+    if (!pwfx || !tt_mem_writable(pwfx, cbwfx ? cbwfx : 16)) return MMSYSERR_INVALPARAM;
     if (*support & ~0x1Fu) return MMSYSERR_INVALPARAM;
     const TagInfo *t = tag_info((WORD)tag);
     if (drv && t && !drv_has(drv, t->tag)) t = nullptr;   /* not one of this driver's tags */
@@ -906,7 +918,8 @@ static MMRESULT format_details(HANDLE had, DWORD *index, DWORD tag, DWORD *suppo
 }
 static WINAPI MMRESULT tt_acmFormatDetailsW(HANDLE had, ACMFORMATDETAILSW_ *d, DWORD flags)
 {
-    if (!d || d->cbStruct < sizeof *d) return MMSYSERR_INVALPARAM;
+    if (flags & ~0xFu) return MMSYSERR_INVALFLAG;
+    if (!d || !tt_mem_writable(d, sizeof *d) || d->cbStruct < sizeof *d || !tt_mem_writable(d, d->cbStruct)) return MMSYSERR_INVALPARAM;
     char text[128];
     if (MMRESULT r = format_details(had, &d->dwFormatIndex, d->dwFormatTag, &d->fdwSupport, d->pwfx, d->cbwfx, text, flags)) return r;
     to_w(d->szFormat, text, 128);
@@ -914,7 +927,7 @@ static WINAPI MMRESULT tt_acmFormatDetailsW(HANDLE had, ACMFORMATDETAILSW_ *d, D
 }
 static WINAPI MMRESULT tt_acmFormatDetailsA(HANDLE had, ACMFORMATDETAILSA_ *d, DWORD flags)
 {
-    if (!d || d->cbStruct < sizeof *d) return MMSYSERR_INVALPARAM;
+    if (!d || !tt_mem_writable(d, sizeof *d) || d->cbStruct < sizeof *d || !tt_mem_writable(d, d->cbStruct)) return MMSYSERR_INVALPARAM;
     char text[128];
     if (MMRESULT r = format_details(had, &d->dwFormatIndex, d->dwFormatTag, &d->fdwSupport, d->pwfx, d->cbwfx, text, flags)) return r;
     memcpy(d->szFormat, text, sizeof text);
@@ -952,15 +965,18 @@ template <class DstC, class SrcC> void convert_dd(DRIVERDETAILS_<DstC> &dst, con
     put(dst.szLicensing, src.szLicensing, 128);
     put(dst.szFeatures, src.szFeatures, 512);
 }
-template <class C> MMRESULT driver_details(HANDLE hadid, DRIVERDETAILS_<C> *dd, DWORD flags)
+template <class C> MMRESULT driver_details(HANDLE hadid, DRIVERDETAILS_<C> *dd, DWORD flags, bool check_dd_first)
 {
-    if (!dd || dd->cbStruct < 4) return MMSYSERR_INVALPARAM;
-    if (flags) return MMSYSERR_INVALFLAG;
+    if (check_dd_first && (!dd || !tt_mem_writable(dd, 4) || dd->cbStruct < 4 || !tt_mem_writable(dd, dd->cbStruct))) return MMSYSERR_INVALPARAM;
     {
         FuncDrvUse fdu(hadid);
         if (FuncDrv *fd = fdu.get()) {
+            if (flags) return MMSYSERR_INVALFLAG;
+            if (!dd || !tt_mem_writable(dd, 4) || dd->cbStruct < 4) return MMSYSERR_INVALPARAM;
+            DWORD cb = dd->cbStruct < sizeof(DRIVERDETAILS_<C>) ? dd->cbStruct : (DWORD)sizeof(DRIVERDETAILS_<C>);
+            if (!tt_mem_writable(dd, cb)) return MMSYSERR_INVALPARAM;
             DRIVERDETAILS_<C> o = {};
-            o.cbStruct = dd->cbStruct < sizeof o ? dd->cbStruct : sizeof o;
+            o.cbStruct = cb;
             MMRESULT r;
             if (fd->wide) {
                 DRIVERDETAILS_<WCHAR> tmp = {};
@@ -981,8 +997,12 @@ template <class C> MMRESULT driver_details(HANDLE hadid, DRIVERDETAILS_<C> *dd, 
     Drv *d = drv_id(hadid);
     if (!d) d = drv_open(hadid);
     if (!d) return MMSYSERR_INVALHANDLE;
+    if (flags) return MMSYSERR_INVALFLAG;
+    if (!dd || !tt_mem_writable(dd, 4) || dd->cbStruct < 4) return MMSYSERR_INVALPARAM;
+    DWORD cb = dd->cbStruct < sizeof(DRIVERDETAILS_<C>) ? dd->cbStruct : (DWORD)sizeof(DRIVERDETAILS_<C>);
+    if (!tt_mem_writable(dd, cb)) return MMSYSERR_INVALPARAM;
     DRIVERDETAILS_<C> o = {};
-    o.cbStruct = dd->cbStruct < sizeof o ? dd->cbStruct : sizeof o;
+    o.cbStruct = cb;
     o.fccType = 0x63647561;   /* 'audc' */
     o.wMid = 1; o.wPid = d->pid;   /* MM_MICROSOFT */
     o.vdwACM = 0x03320000; o.vdwDriver = 0x04000000;
@@ -1003,9 +1023,10 @@ template <class F> void each_driver(HANDLE had, F f)
 typedef BOOL (WINAPI *TAGCB)(HANDLE, void *, DWORD_PTR, DWORD);
 template <class T> MMRESULT tag_enum(HANDLE had, T *paftd, TAGCB cb, DWORD_PTR inst, DWORD flags, bool wide)
 {
-    if (!paftd || paftd->cbStruct < sizeof *paftd) return MMSYSERR_INVALPARAM;
+    if (wide && flags) return MMSYSERR_INVALFLAG;
+    if (!paftd || !tt_mem_writable(paftd, sizeof *paftd) || paftd->cbStruct < sizeof *paftd || !tt_mem_writable(paftd, paftd->cbStruct)) return MMSYSERR_INVALPARAM;
+    if (!wide && flags) return MMSYSERR_INVALFLAG;
     if (had && !drv_open(had)) return MMSYSERR_INVALHANDLE;
-    if (flags) return MMSYSERR_INVALFLAG;
     if (!cb) return MMSYSERR_INVALPARAM;
     bool pcm_done = false;
     each_driver(had, [&](Drv *d) {
@@ -1025,7 +1046,7 @@ constexpr DWORD FE_TAG = 0x10000, FE_CH = 0x20000, FE_RATE = 0x40000, FE_BITS = 
     FE_HARDWARE = 0x400000, FE_INPUT = 0x800000, FE_OUTPUT = 0x1000000;
 template <class T> MMRESULT format_enum(HANDLE had, T *pafd, TAGCB cb, DWORD_PTR inst, DWORD flags, bool wide)
 {
-    if (!pafd || pafd->cbStruct < sizeof *pafd) return MMSYSERR_INVALPARAM;
+    if (!pafd || !tt_mem_writable(pafd, sizeof *pafd) || pafd->cbStruct < sizeof *pafd || !tt_mem_writable(pafd, pafd->cbStruct)) return MMSYSERR_INVALPARAM;
     if (had && !drv_open(had)) return MMSYSERR_INVALHANDLE;
     if (!cb || !pafd->pwfx || pafd->fdwSupport) return MMSYSERR_INVALPARAM;
     if (flags & ~(FE_TAG | FE_CH | FE_RATE | FE_BITS | FE_CONVERT | FE_SUGGEST | FE_HARDWARE | FE_INPUT | FE_OUTPUT)) return MMSYSERR_INVALFLAG;
@@ -1073,11 +1094,12 @@ template <class T> MMRESULT format_enum(HANDLE had, T *pafd, TAGCB cb, DWORD_PTR
     });
     return MMSYSERR_NOERROR;
 }
-template <class T> MMRESULT filter_enum_check(HANDLE had, T *p, void *cb, DWORD flags, DWORD allowed)
+template <class T> MMRESULT filter_enum_check(HANDLE had, T *p, void *cb, DWORD flags, DWORD allowed, bool wide)
 {
-    if (!p || p->cbStruct < sizeof *p) return MMSYSERR_INVALPARAM;
+    if (wide && (flags & ~allowed)) return MMSYSERR_INVALFLAG;
+    if (!p || !tt_mem_writable(p, sizeof *p) || p->cbStruct < sizeof *p || !tt_mem_writable(p, p->cbStruct)) return MMSYSERR_INVALPARAM;
+    if (!wide && (flags & ~allowed)) return MMSYSERR_INVALFLAG;
     if (had && !drv_open(had)) return MMSYSERR_INVALHANDLE;
-    if (flags & ~allowed) return MMSYSERR_INVALFLAG;
     if (!cb) return MMSYSERR_INVALPARAM;
     return MMSYSERR_NOERROR;   /* the built-in drivers have no filters: nothing to enumerate */
 }
@@ -1093,11 +1115,11 @@ static WINAPI MMRESULT tt_acmDriverEnum(BOOL (WINAPI *cb)(HANDLE, DWORD_PTR, DWO
     }
     return MMSYSERR_NOERROR;
 }
-static WINAPI MMRESULT tt_acmDriverDetailsW(HANDLE hadid, DRIVERDETAILS_<WCHAR> *dd, DWORD flags) { return driver_details(hadid, dd, flags); }
-static WINAPI MMRESULT tt_acmDriverDetailsA(HANDLE hadid, DRIVERDETAILS_<char> *dd, DWORD flags) { return driver_details(hadid, dd, flags); }
+static WINAPI MMRESULT tt_acmDriverDetailsW(HANDLE hadid, DRIVERDETAILS_<WCHAR> *dd, DWORD flags) { return driver_details(hadid, dd, flags, false); }
+static WINAPI MMRESULT tt_acmDriverDetailsA(HANDLE hadid, DRIVERDETAILS_<char> *dd, DWORD flags) { return driver_details(hadid, dd, flags, true); }
 static WINAPI MMRESULT tt_acmDriverOpen(HANDLE *phad, HANDLE hadid, DWORD flags)
 {
-    if (!phad) return MMSYSERR_INVALPARAM;
+    if (!phad || !tt_mem_writable(phad, sizeof(HANDLE))) return MMSYSERR_INVALPARAM;
     Drv *d = drv_id(hadid);
     if (!d) return MMSYSERR_INVALHANDLE;
     if (flags) return MMSYSERR_INVALFLAG;
@@ -1111,10 +1133,10 @@ static WINAPI MMRESULT tt_acmDriverOpen(HANDLE *phad, HANDLE hadid, DWORD flags)
 }
 static WINAPI MMRESULT tt_acmDriverClose(HANDLE had, DWORD flags)
 {
-    if (flags) return MMSYSERR_INVALFLAG;
     std::lock_guard<std::mutex> l(lock);
     OpenDrv *o = (OpenDrv *)had;
     if (!open_drvs.count(o)) return MMSYSERR_INVALHANDLE;
+    if (flags) return MMSYSERR_INVALFLAG;
     for (Stream *st : streams) if (st->drvh == had && !st->closing) return ACMERR_BUSY;   /* streams still open on it */
     open_drvs.erase(o);
     tt::kill_magic(o->magic);
@@ -1140,7 +1162,7 @@ static WINAPI MMRESULT tt_acmDriverID(HANDLE hao, HANDLE *phadid, DWORD flags)
  * notification window of ACM_DRIVERADDF_NOTIFYHWND is accepted */
 static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, DWORD flags, bool wide)
 {
-    if (!phadid) return MMSYSERR_INVALPARAM;
+    if (!phadid || !tt_mem_writable(phadid, sizeof(HANDLE))) return MMSYSERR_INVALPARAM;
     if (flags & ~0xFu) return MMSYSERR_INVALFLAG;
     switch (flags & 7) {
     case 4: {   /* ACM_DRIVERADDF_NOTIFYHWND: lParam is the window, dwPriority the message */
@@ -1153,7 +1175,7 @@ static MMRESULT driver_add(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, D
         return MMSYSERR_NOERROR;
     }
     case 3: {   /* ACM_DRIVERADDF_FUNCTION */
-        if (!inst || !lp) return MMSYSERR_INVALPARAM;
+        if (!inst || !lp || !tt_mem_readable((const void *)(uintptr_t)lp, 1)) return MMSYSERR_INVALPARAM;
         auto proc = (ACMDRVPROC)(uintptr_t)lp;
         FuncDrv *fd = new (std::nothrow) FuncDrv;
         if (!fd) return MMSYSERR_NOMEM;
@@ -1206,17 +1228,21 @@ static WINAPI MMRESULT tt_acmDriverAddW(HANDLE *phadid, HANDLE inst, LPARAM lp, 
 static WINAPI MMRESULT tt_acmDriverAddA(HANDLE *phadid, HANDLE inst, LPARAM lp, DWORD prio, DWORD flags) { return driver_add(phadid, inst, lp, prio, flags, false); }
 static WINAPI MMRESULT tt_acmDriverRemove(HANDLE hadid, DWORD flags)
 {
-    if (flags) return MMSYSERR_INVALFLAG;
     FuncDrv *fd = nullptr;
     {
         std::unique_lock<std::mutex> l(lock);
-        if (notifies.count((Notify *)hadid)) { Notify *n = (Notify *)hadid; notifies.erase(n); tt::kill_magic(n->magic); delete n; return MMSYSERR_NOERROR; }
+        if (notifies.count((Notify *)hadid)) {
+            if (flags) return MMSYSERR_INVALFLAG;
+            Notify *n = (Notify *)hadid; notifies.erase(n); tt::kill_magic(n->magic); delete n; return MMSYSERR_NOERROR;
+        }
         if (func_drvs.count((FuncDrv *)hadid) && !((FuncDrv *)hadid)->removing) {
+            if (flags) return MMSYSERR_INVALFLAG;
             fd = (FuncDrv *)hadid;
             fd->removing = true;
             idle.wait(l, [fd] { return !fd->users; });
             func_drvs.erase(fd);
         } else if (drv_id(hadid)) {
+            if (flags) return MMSYSERR_INVALFLAG;
             return MMSYSERR_NOTSUPPORTED;   /* the built-in drivers stay */
         } else {
             return MMSYSERR_INVALHANDLE;
@@ -1250,9 +1276,9 @@ static WINAPI MMRESULT tt_acmDriverPriority(HANDLE hadid, DWORD prio, DWORD flag
 static WINAPI LRESULT tt_acmDriverMessage(HANDLE had, UINT msg, LPARAM a, LPARAM b)
 {
     (void)b;
-    if (!drv_open(had)) return MMSYSERR_INVALHANDLE;
     constexpr UINT DRV_CONFIGURE = 7, DRV_QUERYCONFIGURE = 8, DRV_USER = 0x4000, ACMDM_RESERVED_LOW = 0x6000, ACMDM_DRIVER_ABOUT = 0x600B;
     if ((msg < DRV_USER || msg >= ACMDM_RESERVED_LOW) && msg != ACMDM_DRIVER_ABOUT && msg != DRV_QUERYCONFIGURE && msg != DRV_CONFIGURE) return MMSYSERR_INVALPARAM;
+    if (!drv_open(had)) return MMSYSERR_INVALHANDLE;
     if (msg == DRV_QUERYCONFIGURE) return 0;   /* nothing to configure */
     (void)a;
     return MMSYSERR_NOTSUPPORTED;              /* no about box, no driver-specific messages */
@@ -1262,22 +1288,41 @@ static WINAPI MMRESULT tt_acmFormatTagEnumA(HANDLE had, ACMFORMATTAGDETAILSA_ *p
 static WINAPI MMRESULT tt_acmFormatEnumW(HANDLE had, ACMFORMATDETAILSW_ *p, TAGCB cb, DWORD_PTR inst, DWORD flags) { return format_enum(had, p, cb, inst, flags, true); }
 static WINAPI MMRESULT tt_acmFormatEnumA(HANDLE had, ACMFORMATDETAILSA_ *p, TAGCB cb, DWORD_PTR inst, DWORD flags) { return format_enum(had, p, cb, inst, flags, false); }
 /* ACMFILTERTAGDETAILS/ACMFILTERDETAILS A and W share their leading part; the strings follow it */
-static WINAPI MMRESULT tt_acmFilterTagEnumW(HANDLE had, ACMFILTERTAGDETAILS_ *p, void *cb, DWORD_PTR inst, DWORD flags) { return filter_enum_check(had, p, cb, flags, 0); }
-static WINAPI MMRESULT tt_acmFilterTagEnumA(HANDLE had, ACMFILTERTAGDETAILS_ *p, void *cb, DWORD_PTR inst, DWORD flags) { return filter_enum_check(had, p, cb, flags, 0); }
-static WINAPI MMRESULT tt_acmFilterEnumW(HANDLE had, ACMFILTERDETAILS_ *p, void *cb, DWORD_PTR inst, DWORD flags) { return filter_enum_check(had, p, cb, flags, 0x10000 /* ACM_FILTERENUMF_DWFILTERTAG */); }
-static WINAPI MMRESULT tt_acmFilterEnumA(HANDLE had, ACMFILTERDETAILS_ *p, void *cb, DWORD_PTR inst, DWORD flags) { return filter_enum_check(had, p, cb, flags, 0x10000); }
-static MMRESULT filter_details(HANDLE had, DWORD cbStruct, DWORD flags, DWORD allowed)
+static WINAPI MMRESULT tt_acmFilterTagEnumW(HANDLE had, ACMFILTERTAGDETAILS_ *p, void *cb, DWORD_PTR inst, DWORD flags) { return filter_enum_check(had, p, cb, flags, 0, true); }
+static WINAPI MMRESULT tt_acmFilterTagEnumA(HANDLE had, ACMFILTERTAGDETAILS_ *p, void *cb, DWORD_PTR inst, DWORD flags) { return filter_enum_check(had, p, cb, flags, 0, false); }
+static WINAPI MMRESULT tt_acmFilterEnumW(HANDLE had, ACMFILTERDETAILS_ *p, void *cb, DWORD_PTR inst, DWORD flags) { return filter_enum_check(had, p, cb, flags, 0x10000 /* ACM_FILTERENUMF_DWFILTERTAG */, false); }
+static WINAPI MMRESULT tt_acmFilterEnumA(HANDLE had, ACMFILTERDETAILS_ *p, void *cb, DWORD_PTR inst, DWORD flags) { return filter_enum_check(had, p, cb, flags, 0x10000, false); }
+static MMRESULT filter_details(HANDLE had, DWORD cbStruct, DWORD flags, DWORD allowed, bool wide)
 {
-    if (had && !drv_open(had) && !drv_id(had)) return MMSYSERR_INVALHANDLE;
+    if (wide && (flags & ~allowed)) return MMSYSERR_INVALFLAG;
     if (!cbStruct) return MMSYSERR_INVALPARAM;
-    if (flags & ~allowed) return MMSYSERR_INVALFLAG;
+    if (!wide && (flags & ~allowed)) return MMSYSERR_INVALFLAG;
+    if (had && !drv_open(had) && !drv_id(had)) return MMSYSERR_INVALHANDLE;
     return ACMERR_NOTPOSSIBLE;   /* no filter tags */
 }
-static WINAPI MMRESULT tt_acmFilterTagDetailsW(HANDLE had, ACMFILTERTAGDETAILS_ *p, DWORD flags) { return p ? filter_details(had, p->cbStruct >= sizeof *p ? p->cbStruct : 0, flags, 0xF) : MMSYSERR_INVALPARAM; }
-static WINAPI MMRESULT tt_acmFilterTagDetailsA(HANDLE had, ACMFILTERTAGDETAILS_ *p, DWORD flags) { return p ? filter_details(had, p->cbStruct >= sizeof *p ? p->cbStruct : 0, flags, 0xF) : MMSYSERR_INVALPARAM; }
-static WINAPI MMRESULT tt_acmFilterDetailsW(HANDLE had, ACMFILTERDETAILS_ *p, DWORD flags) { return p && p->pwfltr ? filter_details(had, p->cbStruct >= sizeof *p ? p->cbStruct : 0, flags, 0xF) : MMSYSERR_INVALPARAM; }
-static WINAPI MMRESULT tt_acmFilterDetailsA(HANDLE had, ACMFILTERDETAILS_ *p, DWORD flags) { return p && p->pwfltr ? filter_details(had, p->cbStruct >= sizeof *p ? p->cbStruct : 0, flags, 0xF) : MMSYSERR_INVALPARAM; }
-static WINAPI DWORD tt_acmGetVersion(void) { return 0x04030000; }   /* 4.03, as on Windows XP and later */
+static WINAPI MMRESULT tt_acmFilterTagDetailsW(HANDLE had, ACMFILTERTAGDETAILS_ *p, DWORD flags)
+{
+    if (flags & ~0xFu) return MMSYSERR_INVALFLAG;
+    if (!p || !tt_mem_writable(p, sizeof *p) || p->cbStruct < sizeof *p || !tt_mem_writable(p, p->cbStruct)) return MMSYSERR_INVALPARAM;
+    return filter_details(had, p->cbStruct, flags, 0xF, true);
+}
+static WINAPI MMRESULT tt_acmFilterTagDetailsA(HANDLE had, ACMFILTERTAGDETAILS_ *p, DWORD flags)
+{
+    if (!p || !tt_mem_writable(p, sizeof *p) || p->cbStruct < sizeof *p || !tt_mem_writable(p, p->cbStruct)) return MMSYSERR_INVALPARAM;
+    return filter_details(had, p->cbStruct, flags, 0xF, false);
+}
+static WINAPI MMRESULT tt_acmFilterDetailsW(HANDLE had, ACMFILTERDETAILS_ *p, DWORD flags)
+{
+    if (flags & ~0xFu) return MMSYSERR_INVALFLAG;
+    if (!p || !tt_mem_writable(p, sizeof *p) || !p->pwfltr || p->cbStruct < sizeof *p || !tt_mem_writable(p, p->cbStruct)) return MMSYSERR_INVALPARAM;
+    return filter_details(had, p->cbStruct, flags, 0xF, true);
+}
+static WINAPI MMRESULT tt_acmFilterDetailsA(HANDLE had, ACMFILTERDETAILS_ *p, DWORD flags)
+{
+    if (!p || !tt_mem_writable(p, sizeof *p) || !p->pwfltr || p->cbStruct < sizeof *p || !tt_mem_writable(p, p->cbStruct)) return MMSYSERR_INVALPARAM;
+    return filter_details(had, p->cbStruct, flags, 0xF, false);
+}
+static WINAPI DWORD tt_acmGetVersion(void) { return 0x05000000; }   /* 5.00, as on Windows 10/11 */
 
 /* acmMessage32: Windows 95/NT 32-bit ACM thunk/message dispatcher (6-arg stdcall @24 on i386).
  * Dispatches driver messages to open ACM drivers, stream messages to live ACM streams, and
