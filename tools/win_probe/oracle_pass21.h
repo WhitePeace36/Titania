@@ -1629,20 +1629,28 @@ static P21_NOINLINE void p21_peb_probes(void)
         intptr_t int3_o = -1, ice_o = -1, ud2_o = -1, cli_o = -1, tf_o = -1;
 
         if (rwx && vh) {
+#ifdef _MSC_VER
+            __try {
+#endif
             p21_run_stub(rwx, s_int3, sizeof(s_int3), 1);
-            int3_c = g_p21_exc_code; int3_o = (intptr_t)(g_p21_exc_addr - (uintptr_t)rwx);
+            int3_c = g_p21_exc_code; int3_o = g_p21_exc_addr ? (intptr_t)(g_p21_exc_addr - (uintptr_t)rwx) : -1;
 
             p21_run_stub(rwx, s_icebp, sizeof(s_icebp), 1);
-            ice_c = g_p21_exc_code; ice_o = (intptr_t)(g_p21_exc_addr - (uintptr_t)rwx);
+            ice_c = g_p21_exc_code; ice_o = g_p21_exc_addr ? (intptr_t)(g_p21_exc_addr - (uintptr_t)rwx) : -1;
 
             p21_run_stub(rwx, s_ud2, sizeof(s_ud2), 2);
-            ud2_c = g_p21_exc_code; ud2_o = (intptr_t)(g_p21_exc_addr - (uintptr_t)rwx);
+            ud2_c = g_p21_exc_code; ud2_o = g_p21_exc_addr ? (intptr_t)(g_p21_exc_addr - (uintptr_t)rwx) : -1;
 
             p21_run_stub(rwx, s_cli, sizeof(s_cli), 1);
-            cli_c = g_p21_exc_code; cli_o = (intptr_t)(g_p21_exc_addr - (uintptr_t)rwx);
+            cli_c = g_p21_exc_code; cli_o = g_p21_exc_addr ? (intptr_t)(g_p21_exc_addr - (uintptr_t)rwx) : -1;
 
             p21_run_stub(rwx, s_tf, sizeof(s_tf), tf_ret_off);
-            tf_c = g_p21_exc_code; tf_o = (intptr_t)(g_p21_exc_addr - (uintptr_t)rwx); tf_ef = g_p21_exc_eflags;
+            tf_c = g_p21_exc_code; tf_o = g_p21_exc_addr ? (intptr_t)(g_p21_exc_addr - (uintptr_t)rwx) : -1; tf_ef = g_p21_exc_eflags;
+#ifdef _MSC_VER
+            } __except(EXCEPTION_EXECUTE_HANDLER) {
+                g_p21_exc_active = 0;
+            }
+#endif
         }
         if (vh) RemoveVectoredExceptionHandler(vh);
         if (rwx) VirtualFree(rwx, 0, MEM_RELEASE);

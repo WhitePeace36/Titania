@@ -2310,7 +2310,7 @@ static void probe_p20_msi(void)
     }
 
     /* --- MsiFormatRecordW edge cases --- */
-    if (pFmtRec && pSetStr) {
+    if (pFmtRec && pSetStr && pClrRec) {
         DWORD fr = pMkRec(3);
         if (fr) {
             PROBE_BEGIN("p20.msi.fmt.basic");
@@ -2593,6 +2593,7 @@ typedef struct {
 typedef void     (NTAPI *fn_p20_RtlCaptureContext)(PCONTEXT);
 typedef NTSTATUS (NTAPI *fn_p20_NtContinueEx)(PCONTEXT, PVOID);
 
+#ifdef _WIN64
 #ifdef _MSC_VER
 __declspec(align(16)) static CONTEXT g_p20_ct_ctx;
 #else
@@ -2613,6 +2614,7 @@ static P20_NOINLINE int p20_ntcontinue_ex_roundtrip(fn_p20_RtlCaptureContext pCa
     }
     return 1;
 }
+#endif
 
 static LONG WINAPI p20_dummy_uef1(EXCEPTION_POINTERS *ep)
 {
@@ -2950,6 +2952,7 @@ static void probe_p20_win11_runtime(void)
             SetLastError(GLE_SENTINEL);
         PROBE_END();
 
+#ifdef _WIN64
         PROBE_BEGIN("p20.win11.ntcontinueex.roundtrip_karg");
             P20_KCONTINUE_ARG ka = { 0u /* KCONTINUE_UNWIND */, 0u, { 0, 0 } };
             _ret = (uint32_t)p20_ntcontinue_ex_roundtrip(pCap, pContEx, &ka);
@@ -2960,6 +2963,10 @@ static void probe_p20_win11_runtime(void)
             _ret = (uint32_t)p20_ntcontinue_ex_roundtrip(pCap, pContEx, (PVOID)0);
             SetLastError(GLE_SENTINEL);
         PROBE_END();
+#else
+        p20_skip("p20.win11.ntcontinueex.roundtrip_karg", "x86");
+        p20_skip("p20.win11.ntcontinueex.roundtrip_bool0", "x86");
+#endif
     } else {
         p20_skip("p20.win11.ntcontinueex.null_ctx", "no NtContinueEx");
         p20_skip("p20.win11.ntcontinueex.bad_type", "no NtContinueEx");
@@ -3044,6 +3051,7 @@ static void probe_p20_win11_runtime(void)
                 SetLastError(GLE_SENTINEL);
             PROBE_END();
 
+            if (dyn) pDel(dyn);
             if (region) VirtualFree(region, 0, MEM_RELEASE);
         } else {
             p20_skip("p20.win11.growft.bad_counts", "no growft");
