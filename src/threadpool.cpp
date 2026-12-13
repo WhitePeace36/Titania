@@ -1167,8 +1167,9 @@ static WINAPI void tt_CancelThreadpoolIo(tp_io *io)
     if (io) owner_done(&io->owner, DONE_STARTED);   /* (under the lock: never below 0; may free a closed one) */
 }
 /* the started operations' completions are dropped when they come (o->lock taken here) */
-static void io_skip_started(item_owner *o)
+static bool io_skip_started(item_owner *o)
 {
+    bool reap = false;
     pthread_mutex_lock(&o->lock);
     uint64_t cur = __atomic_load_n(&o->state, __ATOMIC_ACQUIRE);
     for (;;) {
@@ -1179,15 +1180,18 @@ static void io_skip_started(item_owner *o)
             /* Wake concurrent WaitForThreadpoolIoCallbacks(io, FALSE) waiters when started drops to 0 (review 359 H2) */
             if ((!st_outstanding(after) || (after & ST_DROP)) && o->idle_waiters > 0)
                 pthread_cond_broadcast(&o->idle);
+            reap = !st_outstanding(after) && (after & ST_CLOSED) && !o->idle_waiters;
             break;
         }
     }
     pthread_mutex_unlock(&o->lock);
+    if (reap) o->destroy(o);
+    return reap;
 }
 static WINAPI void tt_WaitForThreadpoolIoCallbacks(tp_io *io, BOOL cancel)
 {
     if (!io) return;
-    if (cancel) io_skip_started(&io->owner);
+    if (cancel && io_skip_started(&io->owner)) return;
     wait_idle(&io->owner, cancel);
 }
 /* asynchronous: started operations still call back; the object goes after the last one */
