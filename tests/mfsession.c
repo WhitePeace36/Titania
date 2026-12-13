@@ -2220,14 +2220,14 @@ static void test_mf_parity(void)
             CHECK(pTranscode(&MFAudioFormat_AAC, 0, NULL, NULL) == E_POINTER);
             CHECK(pTranscode(NULL, 0, NULL, &col) == E_INVALIDARG && !col);
             col = (IMFCollection *)1;
-            CHECK(pTranscode(&GUID_NULL, 0, NULL, &col) == MF_E_TRANSCODE_NO_MATCHING_ENCODER && !col);
+            CHECK(pTranscode(&GUID_NULL, 0, NULL, &col) == (HRESULT)0xC00D5212u /* MF_E_TOPO_CODEC_NOT_FOUND */ && !col);
             col = (IMFCollection *)1;
-            CHECK(pTranscode(&MFVideoFormat_H264, 0, NULL, &col) == MF_E_TRANSCODE_NO_MATCHING_ENCODER && !col);
+            CHECK(pTranscode(&MFVideoFormat_H264, 0, NULL, &col) == (HRESULT)0xC00D5212u && !col);
             /* Medium #7: flags excluding MFT_ENUM_FLAG_SYNCMFT do not fall back to software types */
             col = (IMFCollection *)1;
-            CHECK(pTranscode(&MFAudioFormat_AAC, MFT_ENUM_FLAG_HARDWARE, NULL, &col) == MF_E_TRANSCODE_NO_MATCHING_ENCODER && !col);
+            CHECK(pTranscode(&MFAudioFormat_AAC, MFT_ENUM_FLAG_HARDWARE, NULL, &col) == (HRESULT)0xC00D5212u && !col);
             col = (IMFCollection *)1;
-            CHECK(pTranscode(&MFAudioFormat_PCM, MFT_ENUM_FLAG_ASYNCMFT, NULL, &col) == MF_E_TRANSCODE_NO_MATCHING_ENCODER && !col);
+            CHECK(pTranscode(&MFAudioFormat_PCM, MFT_ENUM_FLAG_ASYNCMFT, NULL, &col) == (HRESULT)0xC00D5212u && !col);
             col = NULL;
             CHECK(pTranscode(&MFAudioFormat_AAC, MFT_ENUM_FLAG_SYNCMFT, NULL, &col) == S_OK && col);
             if (col) IMFCollection_Release(col);

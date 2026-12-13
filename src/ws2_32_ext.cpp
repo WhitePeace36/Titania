@@ -19,6 +19,7 @@ bool tt_ws2::unbound(int fd)
 }
 static WINAPI BOOL tt_AcceptEx(SOCKET ls, SOCKET as, void *buf, DWORD rlen, DWORD llen, DWORD rmlen, DWORD *bytes, WSAOV *ov)
 {
+    if (not_started()) return FALSE;
     if (!ov) { set_wsa(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
     __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
@@ -834,11 +835,13 @@ static WINAPI int tt_WSAEnumProtocolsW(int *protos, WSAPROTOCOL_INFOW_ *buf, DWO
 WINAPI int tt_ws2::tt_WSCEnumProtocols(int *protos, WSAPROTOCOL_INFOW_ *buf, DWORD *len, int *err)
 {
     int r = fill_protocols(protos, buf, len);
-    if (r < 0 && err) *err = wsa_error;
+    if (r < 0 && err && user_writable(err, sizeof *err)) *err = wsa_error;
+    tt_set_last_error(0);
     return r;
 }
 static WINAPI int tt_WSCGetProviderPath(WS_GUID *id, WCHAR *path, int *len, int *err)
 {
+    tt_set_last_error(0);
     static const WS_GUID msafd = { 0xE70F1AA0, 0xAB8B, 0x11CF, { 0x8C, 0xA3, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92 } };
     static const char p[] = "%SystemRoot%\\system32\\mswsock.dll";
     auto set_err = [&](int e) { if (err && user_writable(err, sizeof *err)) *err = e; };

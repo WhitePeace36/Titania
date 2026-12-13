@@ -119,11 +119,11 @@ static void protocol_w_to_a(const WSAPROTOCOL_INFOW_ *w, char *a)
 }
 static WINAPI int tt_WSAEnumProtocolsA(int *protos, char *buf, DWORD *len)
 {
+    if (!len || !user_writable(len, sizeof *len)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (not_started()) return SOCKET_ERROR;
     WSAPROTOCOL_INFOW_ w[4]; DWORD wl = sizeof w;
     int n = fill_protocols(protos, w, &wl);
     if (n < 0) return n;
-    if (!len) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     DWORD need = (DWORD)(n * WSAPROTOCOL_INFOA_SIZE);
     if (!buf || *len < need) { *len = need; set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
     for (int i = 0; i < n; i++) protocol_w_to_a(&w[i], buf + i * WSAPROTOCOL_INFOA_SIZE);
@@ -332,7 +332,7 @@ static int type_by_name(const char *name, WS_GUID *g)
 {
     size_t nlen = 0;
     if (!name || !g || !tt_safe_strnlen(name, 1, 256, &nlen) || nlen == 0 || nlen == 256 || !user_writable(g, sizeof *g)) {
-        set_wsa(ERROR_INVALID_PARAMETER_);
+        set_wsa(ERROR_SERVICE_DOES_NOT_EXIST_);
         return SOCKET_ERROR;
     }
     std::string sname(name, nlen);
@@ -468,6 +468,7 @@ static int address_by_name(DWORD ns, const WS_GUID *type, const char *name, cons
 }
 static WINAPI int tt_GetAddressByNameA(DWORD ns, WS_GUID *type, char *name, int *protos, DWORD res, void *async, void *buf, DWORD *len, char *alias, DWORD *alen)
 {
+    if (async) { set_wsa(ERROR_NOT_SUPPORTED_); return SOCKET_ERROR; }
     std::string sname;
     if (name) {
         size_t nlen = 0;
@@ -478,6 +479,7 @@ static WINAPI int tt_GetAddressByNameA(DWORD ns, WS_GUID *type, char *name, int 
 }
 static WINAPI int tt_GetAddressByNameW(DWORD ns, WS_GUID *type, WCHAR *name, int *protos, DWORD res, void *async, void *buf, DWORD *len, WCHAR *alias, DWORD *alen)
 {
+    if (async) { set_wsa(ERROR_NOT_SUPPORTED_); return SOCKET_ERROR; }
     std::string sname;
     if (name) {
         size_t nlen = 0;
@@ -795,9 +797,9 @@ static int get_service_impl(DWORD ns, const WS_GUID *g, const void *name_p, DWOR
 }
 
 static WINAPI int tt_GetServiceA(DWORD ns, WS_GUID *g, char *name, DWORD props, void *buf, DWORD *len, void *async)
-{ return get_service_impl(ns, g, name, props, buf, len, async, false); }
+{ if (async) { set_wsa(ERROR_NOT_SUPPORTED_); return SOCKET_ERROR; } return get_service_impl(ns, g, name, props, buf, len, async, false); }
 static WINAPI int tt_GetServiceW(DWORD ns, WS_GUID *g, WCHAR *name, DWORD props, void *buf, DWORD *len, void *async)
-{ return get_service_impl(ns, g, name, props, buf, len, async, true); }
+{ if (async) { set_wsa(ERROR_NOT_SUPPORTED_); return SOCKET_ERROR; } return get_service_impl(ns, g, name, props, buf, len, async, true); }
 static WINAPI int tt_SetServiceA(DWORD ns, DWORD op, DWORD flags, void *info, void *async, DWORD *status)
 { return set_service_impl(ns, op, flags, info, async, status, false); }
 static WINAPI int tt_SetServiceW(DWORD ns, DWORD op, DWORD flags, void *info, void *async, DWORD *status)
@@ -992,16 +994,27 @@ static WINAPI int tt_WSALookupServiceBeginW(WS_QUERYSET *q, DWORD flags, HANDLE 
 }
 static WINAPI int tt_WSALookupServiceBeginA(WS_QUERYSET *q, DWORD flags, HANDLE *h)
 {
+    if (!q || !user_readable(q, sizeof *q)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (not_started()) return SOCKET_ERROR;
     if (h) *h = nullptr;
     std::string inst;
-    if (q && q->dwSize >= sizeof *q && q->lpszServiceInstanceName) inst = (const char *)q->lpszServiceInstanceName;
+    if (q->dwSize >= sizeof *q && q->lpszServiceInstanceName) inst = (const char *)q->lpszServiceInstanceName;
     return rnr_begin(q, inst, flags, h);
 }
-static WINAPI int tt_WSALookupServiceNextW(HANDLE h, DWORD flags, DWORD *len, void *res) { return rnr_next(h, flags, len, res, true); }
-static WINAPI int tt_WSALookupServiceNextA(HANDLE h, DWORD flags, DWORD *len, void *res) { return rnr_next(h, flags, len, res, false); }
+static WINAPI int tt_WSALookupServiceNextW(HANDLE h, DWORD flags, DWORD *len, void *res)
+{
+    if (not_started()) return SOCKET_ERROR;
+    return rnr_next(h, flags, len, res, true);
+}
+static WINAPI int tt_WSALookupServiceNextA(HANDLE h, DWORD flags, DWORD *len, void *res)
+{
+    if (!len || !user_writable(len, sizeof *len)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (not_started()) return SOCKET_ERROR;
+    return rnr_next(h, flags, len, res, false);
+}
 static WINAPI int tt_WSALookupServiceEnd(HANDLE h)
 {
+    if (not_started()) return SOCKET_ERROR;
     tt::ScopedLock lk(rnr_lock);
     for (size_t i = 0; i < rnr_live.size(); i++)
         if ((HANDLE)rnr_live[i] == h) { delete rnr_live[i]; rnr_live.erase(rnr_live.begin() + (long)i); return 0; }
@@ -1014,6 +1027,7 @@ typedef struct { int Type; union { struct { WSAOV *lpOverlapped; } Event; struct
 static WINAPI int tt_WSANSPIoctl(HANDLE h, DWORD code, void *in, DWORD inl, void *out, DWORD outl, DWORD *ret, WS_COMPLETION *c)
 {
     (void)in; (void)inl; (void)out; (void)outl;
+    if (not_started()) return SOCKET_ERROR;
     { tt::ScopedLock lk(rnr_lock); if (!rnr_get(h)) { set_wsa(WSA_INVALID_HANDLE); return SOCKET_ERROR; } }
     if (code != 0x88000019 /* SIO_NSP_NOTIFY_CHANGE */) { set_wsa(WSAEOPNOTSUPP); return SOCKET_ERROR; }
     if (ret) *ret = 0;
@@ -1051,7 +1065,7 @@ static int enum_ns(DWORD *len, void *buf, bool wide)
 static WINAPI int tt_WSAEnumNameSpaceProvidersW(DWORD *len, void *buf) { if (not_started()) return SOCKET_ERROR; return enum_ns(len, buf, true); }
 static WINAPI int tt_WSAEnumNameSpaceProvidersA(DWORD *len, void *buf) { if (not_started()) return SOCKET_ERROR; return enum_ns(len, buf, false); }
 /* registering services needs a provider that stores registrations; neither built-in one does */
-static WINAPI int tt_WSASetServiceW(void *q, int op, DWORD flags) { (void)op; (void)flags; set_wsa(q ? WSAEOPNOTSUPP : WSAEFAULT); return SOCKET_ERROR; }
+static WINAPI int tt_WSASetServiceW(void *q, int op, DWORD flags) { (void)op; (void)flags; if (!q) { set_wsa(WSAEFAULT); return SOCKET_ERROR; } if (not_started()) return SOCKET_ERROR; set_wsa(WSAEOPNOTSUPP); return SOCKET_ERROR; }
 static WINAPI int tt_WSASetServiceA(void *q, int op, DWORD flags) { return tt_WSASetServiceW(q, op, flags); }
 
 /* NSPStartup: mswsock is the DNS name-space provider ("Tcpip"); its NSP_ROUTINE (version 2.0) runs the
@@ -1213,21 +1227,33 @@ static WINAPI int tt_WSCDeinstallProvider(WS_GUID *id, int *err) { if (!id) { if
 static WINAPI int tt_WSCInstallProvider(WS_GUID *id, const WCHAR *path, void *info, DWORD n, int *err) { if (!id || !path || !info || !n) { if (err) *err = WSAEFAULT; return SOCKET_ERROR; } return wsc_denied(err); }
 static WINAPI int tt_WSCInstallProvider64_32(WS_GUID *id, const WCHAR *path, void *info, DWORD n, int *err) { return tt_WSCInstallProvider(id, path, info, n, err); }
 static WINAPI int tt_WSCInstallNameSpace(WCHAR *ident, WCHAR *path, DWORD ns, DWORD ver, WS_GUID *id) { (void)ns; (void)ver; if (!ident || !path || !id) { set_wsa(WSAEFAULT); return SOCKET_ERROR; } return wsc_denied(nullptr); }
-static WINAPI int tt_WSCUnInstallNameSpace(WS_GUID *id) { if (!id) { set_wsa(WSAEFAULT); return SOCKET_ERROR; } return wsc_denied(nullptr); }
+static WINAPI int tt_WSCUnInstallNameSpace(WS_GUID *id)
+{
+    if (!id || !user_readable(id, sizeof *id)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    set_wsa(WSAEINVAL);
+    return SOCKET_ERROR;
+}
 static WINAPI int tt_WSCEnableNSProvider(WS_GUID *id, BOOL enable) { (void)enable; if (!id) { set_wsa(WSAEFAULT); return SOCKET_ERROR; } return wsc_denied(nullptr); }
 static WINAPI int tt_WSCWriteProviderOrder(DWORD *entries, DWORD n) { if (!entries || !n) return WSAEINVAL; return WSAEACCES; }
 static WINAPI int tt_WSCWriteNameSpaceOrder(WS_GUID *ids, DWORD n) { if (!ids || !n) return WSAEINVAL; return WSAEACCES; }
 static WINAPI int tt_WSCUpdateProvider(WS_GUID *id, const WCHAR *path, void *info, DWORD n, int *err)
 { if (!id || !path || !info || !n) { if (err) *err = WSAEFAULT; return SOCKET_ERROR; } return wsc_denied(err); }
 static WINAPI int tt_WSCSetApplicationCategory(const WCHAR *path, DWORD pl, const WCHAR *extra, DWORD el, DWORD perm, DWORD *prev, int *err)
-{ (void)pl; (void)extra; (void)el; (void)perm; if (prev) *prev = 0; if (!path) { if (err) *err = WSAEINVAL; return SOCKET_ERROR; } return wsc_denied(err); }
+{
+    (void)pl; (void)extra; (void)el; (void)perm;
+    auto set_err = [&](int e) { if (err && user_writable(err, sizeof *err)) *err = e; };
+    if (prev && user_writable(prev, sizeof *prev)) *prev = 0;
+    if (!path || !user_readable(path, sizeof(WCHAR))) { set_err(WSAEINVAL); return SOCKET_ERROR; }
+    set_err(WSAEACCES);
+    return SOCKET_ERROR;
+}
 /* no application has an LSP category: every program sees the base providers */
 static WINAPI int tt_WSCGetApplicationCategory(const WCHAR *path, DWORD pl, const WCHAR *extra, DWORD el, DWORD *cat, int *err)
 {
     (void)extra; (void)el;
     auto set_err = [&](int e) { if (err && user_writable(err, sizeof *err)) *err = e; };
-    if (!path || !pl || !cat || !user_readable(path, sizeof(WCHAR)) || !user_writable(cat, sizeof *cat)) {
-        set_err(WSAEINVAL); set_wsa(WSAEINVAL); return SOCKET_ERROR;
+    if (!path || !pl || !cat || !user_readable(path, sizeof(WCHAR)) || !*path || !user_writable(cat, sizeof *cat)) {
+        set_err(WSAEINVAL); return SOCKET_ERROR;
     }
     *cat = 0;
     return 0;
@@ -1238,7 +1264,9 @@ static WINAPI int tt_WSCGetProviderInfo(WS_GUID *id, int type, BYTE *info, size_
 {
     static const WS_GUID msafd = { 0xE70F1AA0, 0xAB8B, 0x11CF, { 0x8C, 0xA3, 0x00, 0x80, 0x5F, 0x48, 0xA1, 0x92 } };
     auto set_err = [&](int e) { if (err && user_writable(err, sizeof *err)) *err = e; };
-    if (!id || !user_readable(id, sizeof *id)) { set_err(WSAEFAULT); return SOCKET_ERROR; }
+    if (!id) { tt_set_last_error(0); set_err(WSAEFAULT); return SOCKET_ERROR; }
+    if (!user_readable(id, sizeof *id)) { set_err(WSAEFAULT); return SOCKET_ERROR; }
+    tt_set_last_error(0);
     if (!guid_eq(id, msafd)) { set_err(WSANO_RECOVERY); return SOCKET_ERROR; }
     if (!size || !user_writable(size, sizeof *size) || flags) { set_err(WSAEINVAL); return SOCKET_ERROR; }
     size_t need = type == 0 ? sizeof(DWORD) : type == 1 ? 8 + sizeof(void *) : 0;
@@ -1251,12 +1279,20 @@ static WINAPI int tt_WSCGetProviderInfo(WS_GUID *id, int type, BYTE *info, size_
 
 /* service classes: the SVCID_TCP/SVCID_UDP port classes come from the services database; installing
  * new classes needs the (administrator) registry */
-static WINAPI int tt_WSAInstallServiceClassW(void *info) { if (!info) { set_wsa(WSAEINVAL); return SOCKET_ERROR; } set_wsa(WSAEACCES); return SOCKET_ERROR; }
-static WINAPI int tt_WSAInstallServiceClassA(void *info) { return tt_WSAInstallServiceClassW(info); }
-static WINAPI int tt_WSARemoveServiceClass(WS_GUID *id) { if (!id) { set_wsa(WSAEINVAL); return SOCKET_ERROR; } set_wsa(WSATYPE_NOT_FOUND); return SOCKET_ERROR; }
+static WINAPI int tt_WSAInstallServiceClassW(void *info) { if (not_started()) return SOCKET_ERROR; if (!info) { set_wsa(WSAEINVAL); return SOCKET_ERROR; } set_wsa(WSAEACCES); return SOCKET_ERROR; }
+static WINAPI int tt_WSAInstallServiceClassA(void *info)
+{
+    if (!info || !user_readable(info, sizeof(void *) * 2)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    void *name_ptr = nullptr;
+    memcpy(&name_ptr, (const char *)info + sizeof(void *), sizeof(void *));
+    if (!name_ptr) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    return tt_WSAInstallServiceClassW(info);
+}
+static WINAPI int tt_WSARemoveServiceClass(WS_GUID *id) { if (not_started()) return SOCKET_ERROR; if (!id) { set_wsa(WSAEINVAL); return SOCKET_ERROR; } set_wsa(WSATYPE_NOT_FOUND); return SOCKET_ERROR; }
 static int class_name(const WS_GUID *id, DWORD *len, void *name, bool wide)
 {
-    if (!id || !len) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (not_started()) return SOCKET_ERROR;
+    if (!id || !len || !user_readable(id, sizeof *id) || !user_writable(len, sizeof *len)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     std::string s;
     if (guid_eq(id, svcid_hostname) || guid_eq(id, svcid_inet_hostaddrbyname)) s = "HostName";
     else if (guid_eq(id, nla_service_class)) s = "NLA";
@@ -1273,6 +1309,8 @@ static WINAPI int tt_WSAGetServiceClassNameByClassIdA(WS_GUID *id, char *name, D
 static int class_info(WS_GUID *prov, WS_GUID *id, DWORD *len, void *buf, bool wide)
 {
     if (!prov || !id || !len) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (not_started()) return SOCKET_ERROR;
+    if (!user_readable(prov, sizeof *prov) || !user_readable(id, sizeof *id) || !user_writable(len, sizeof *len)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (!guid_eq(prov, ns_dns_provider) && !guid_eq(prov, ns_nla_provider)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     DWORD nl = 0;
     if (class_name(id, &nl, nullptr, wide) && wsa_error != WSAEFAULT) return SOCKET_ERROR;
@@ -1296,6 +1334,7 @@ static WINAPI int tt_WSAGetServiceClassInfoA(WS_GUID *prov, WS_GUID *id, DWORD *
 static WINAPI int tt_WSAProviderConfigChange(HANDLE *h, WSAOV *ov, void *cb)
 {
     if (!h || !user_writable(h, sizeof *h)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (not_started()) return SOCKET_ERROR;
     if (!*h) {
         int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
         if (fd < 0) { set_wsa(WSAENOBUFS); return SOCKET_ERROR; }
@@ -1321,9 +1360,17 @@ static WINAPI int tt_WSAProviderConfigChange(HANDLE *h, WSAOV *ov, void *cb)
 /* WPUCompleteOverlappedRequest: a layered provider completes an overlapped operation on a socket */
 static WINAPI int tt_WPUCompleteOverlappedRequest(SOCKET s, WSAOV *ov, DWORD err, DWORD bytes, int *perr)
 {
+    DWORD prev = tt_get_last_error();
     sref r;
-    if (!r.get(s)) { if (perr) *perr = WSAENOTSOCK; return SOCKET_ERROR; }
-    if (!ov) { if (perr) *perr = WSAEFAULT; return SOCKET_ERROR; }
+    if (!r.get(s)) {
+        tt_set_last_error(prev);
+        if (perr && user_writable(perr, sizeof *perr)) *perr = WSAENOTSOCK;
+        return SOCKET_ERROR;
+    }
+    if (!ov) {
+        if (perr && user_writable(perr, sizeof *perr)) *perr = WSAEFAULT;
+        return SOCKET_ERROR;
+    }
     DWORD st = 0;
     switch (err) {
     case 0: st = 0; break;
@@ -1508,7 +1555,8 @@ static int enum_protocols(const int *protos, void *buf, DWORD *len, bool wide)
     if (n < 0) return n;
     DWORD ssize = wide ? 256 * 2 : 256;
     DWORD need = (DWORD)n * (DWORD)(sizeof(WS_PROTOCOL_INFO) + ssize);
-    if (!buf || *len < need) { *len = need; set_wsa(ERROR_INSUFFICIENT_BUFFER_); return SOCKET_ERROR; }
+    DWORD min_need = n ? need : (DWORD)(sizeof(WS_PROTOCOL_INFO) + ssize);
+    if (!buf || *len < min_need) { *len = min_need; set_wsa(ERROR_INSUFFICIENT_BUFFER_); return SOCKET_ERROR; }
     if (need && !user_writable(buf, need)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     WS_PROTOCOL_INFO *pi = (WS_PROTOCOL_INFO *)buf;
     char *str = (char *)(pi + n);

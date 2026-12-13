@@ -23,6 +23,8 @@
 
 using namespace tt_mfattr;
 
+extern long tt_com_apartment(void); /* src/misc.cpp */
+
 constexpr HRESULT MF_E_NO_AUDIO_PLAYBACK_DEVICE = (HRESULT)0xC00D4E84, MF_E_STATE_TRANSITION_PENDING = (HRESULT)0xC00D36DC, E_ABORT_ = (HRESULT)0x80004004;
 enum : DWORD { MEDIASINK_FIXED_STREAMS = 1, MEDIASINK_RATELESS = 4, MEDIASINK_CAN_PREROLL = 16 };
 
@@ -1837,6 +1839,7 @@ static WINAPI HRESULT tt_MFCreateVideoRendererActivate(HWND hwnd, IMFActivate_ *
 }
 static WINAPI HRESULT tt_MFCreateVideoRenderer(const GUID *iid, void **out)
 {
+    tt_set_last_error(0);
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!iid) return E_INVALIDARG;
@@ -3119,8 +3122,14 @@ HRESULT WINAPI ArchiveClockSink::OnClockSetRate(LONGLONG, float rate)
     return S_OK;
 }
 
+static bool mf_com_ready()
+{
+    return tt_mf_started() || tt_com_apartment() >= 0;
+}
+
 HRESULT create_av_archive_sink(ArchiveKind kind, IMFByteStream_ *bs, IMFMediaType_ *video, IMFMediaType_ *audio, IMFMediaSink_ **out)
 {
+    if (!mf_com_ready()) return (HRESULT)0x800401F0u /* CO_E_NOTINITIALIZED */;
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!bs) return E_INVALIDARG;
@@ -3135,6 +3144,7 @@ HRESULT create_av_archive_sink(ArchiveKind kind, IMFByteStream_ *bs, IMFMediaTyp
 
 HRESULT create_audio_archive_sink(ArchiveKind kind, IMFByteStream_ *bs, IMFMediaType_ *audio, bool audio_required, IMFMediaSink_ **out)
 {
+    if (!mf_com_ready()) return (HRESULT)0x800401F0u /* CO_E_NOTINITIALIZED */;
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!bs) return E_INVALIDARG;

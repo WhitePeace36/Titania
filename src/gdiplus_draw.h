@@ -234,14 +234,17 @@ extern __thread long lock_tag;
 struct GraphicsLock {
     GpGraphics *g;
     bool ok, dc = false;
+    GpStatus err = Ok;
     explicit GraphicsLock(GpGraphics *gr) : g(gr)
     {
         if (!g) { ok = true; return; }   /* an optional Graphics argument that was not passed */
+        if (!gp_obj_valid(g, GP_KIND_GRAPHICS)) { ok = false; err = InvalidParameter; return; }
         uintptr_t self = (uintptr_t)&lock_tag, w = __atomic_load_n(&g->lockw, __ATOMIC_ACQUIRE);
-        if ((w & ~(uintptr_t)1) == self) { ok = !(w & 1); if (ok) g->lock_depth++; return; }
+        if ((w & ~(uintptr_t)1) == self) { ok = !(w & 1); if (ok) g->lock_depth++; else err = ObjectBusy; return; }
         w = 0;
         ok = __atomic_compare_exchange_n(&g->lockw, &w, self, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
         if (ok) g->lock_depth = 1;
+        else err = ObjectBusy;
     }
     /* takes over a lock this thread has just won by CAS (GdipReleaseDC) */
     struct Adopt {};
@@ -262,7 +265,7 @@ struct GraphicsLock {
     GraphicsLock(const GraphicsLock &) = delete;
     GraphicsLock &operator=(const GraphicsLock &) = delete;
 };
-#define GP_LOCK(gr) gp::GraphicsLock gp_lock_(gr); if (!gp_lock_.ok) return ObjectBusy
+#define GP_LOCK(gr) gp::GraphicsLock gp_lock_(gr); if (!gp_lock_.ok) return gp_lock_.err
 
 /* an already rounded float as INT the way Windows' cvtss2si does: NaN and out-of-range give INT_MIN (never UB) */
 inline INT to_int(double v) { return v >= -2147483648.0 && v < 2147483648.0 ? (INT)v : INT_MIN; }

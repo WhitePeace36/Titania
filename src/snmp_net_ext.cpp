@@ -1009,7 +1009,7 @@ constexpr BYTE ASN_UINTEGER32_       = 0x47;
 
 struct SnmpApiState {
     pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
-    std::atomic<uint64_t> start_ms{ monotonic_ms() };
+    std::atomic<uint64_t> start_ms{ 0 };
     std::unordered_map<void *, size_t> allocs;
     DWORD log_level = 0;
     DWORD log_type = 0;
@@ -1113,12 +1113,12 @@ static WINAPI INT tt_SnmpUtilOidCpy(AsnObjectIdentifier_ *pOidDst, const AsnObje
     }
     AsnObjectIdentifier_ src = *pOidSrc;
     AsnObjectIdentifier_ tmp{};
-    if (src.idLength == 0) {
+    if (src.idLength == 0 || !src.ids) {
         *pOidDst = tmp;
         return 1;
     }
     size_t bytes = 0;
-    if (!src.ids || !tt::checked_mul((size_t)src.idLength, sizeof(UINT), &bytes) ||
+    if (!tt::checked_mul((size_t)src.idLength, sizeof(UINT), &bytes) ||
         bytes > (1u << 20) || !tt_mem_readable(src.ids, bytes)) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
@@ -1134,14 +1134,17 @@ static WINAPI INT tt_SnmpUtilOidCpy(AsnObjectIdentifier_ *pOidDst, const AsnObje
 
 static WINAPI INT tt_SnmpUtilOidAppend(AsnObjectIdentifier_ *pOidDst, const AsnObjectIdentifier_ *pOidSrc)
 {
-    if (!pOidDst || !pOidSrc || !tt_mem_writable(pOidDst, sizeof(*pOidDst)) ||
-        !tt_mem_readable(pOidSrc, sizeof(*pOidSrc))) {
+    if (!pOidDst || !pOidSrc || !tt_mem_readable(pOidSrc, sizeof(*pOidSrc))) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
-    if (pOidSrc->idLength == 0) return 1;
+    if (pOidSrc->idLength == 0 || !pOidSrc->ids) return 1;
+    if (!tt_mem_writable(pOidDst, sizeof(*pOidDst))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     size_t src_bytes = 0, dst_bytes = 0, new_len = 0, total_bytes = 0;
-    if (!pOidSrc->ids || !tt::checked_mul((size_t)pOidSrc->idLength, sizeof(UINT), &src_bytes) ||
+    if (!tt::checked_mul((size_t)pOidSrc->idLength, sizeof(UINT), &src_bytes) ||
         !tt_mem_readable(pOidSrc->ids, src_bytes) ||
         !tt::checked_add((size_t)pOidDst->idLength, (size_t)pOidSrc->idLength, &new_len) ||
         !tt::checked_mul(new_len, sizeof(UINT), &total_bytes) || total_bytes > (1u << 20)) {

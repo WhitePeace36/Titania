@@ -532,8 +532,8 @@ static void test_mspatcha(const char *tmp_dir)
     CHECK(pSigBuf(b1, 16, 0, NULL, 1, &ig, 0, NULL, sizeof(sig1), sig1), "GetFilePatchSignatureByBuffer b1");
     CHECK(pSigBuf(b2, 16, 0, NULL, 1, &ig, 0, NULL, sizeof(sig2), sig2), "GetFilePatchSignatureByBuffer b2");
     CHECK(strlen(sig1) == 32 && strcmp(sig1, sig2) == 0, "ignore range produces identical MD5 signature");
-    CHECK(pNorm(b1, 16, 0, NULL, 0, 0, 1, &ig, 0, NULL) == 1 && b1[4] == 0 && b1[7] == 0, "NormalizeFileForPatchSignature modifies");
-    CHECK(pNorm(b1, 16, 0, NULL, 0, 0, 1, &ig, 0, NULL) == 0, "NormalizeFileForPatchSignature idempotent");
+    CHECK(pNorm(b1, 16, 0, NULL, 0, 0, 1, &ig, 0, NULL) == 2 && b1[4] == 0 && b1[7] == 0, "NormalizeFileForPatchSignature modifies");
+    CHECK(pNorm(b1, 16, 0, NULL, 0, 0, 1, &ig, 0, NULL) == 1, "NormalizeFileForPatchSignature idempotent");
     /* Crafted PE with SizeOfOptionalHeader > fsize must not underflow/OOB-read */
     BYTE crafted_pe[128];
     memset(crafted_pe, 0, sizeof crafted_pe);
@@ -541,7 +541,7 @@ static void test_mspatcha(const char *tmp_dir)
     *(DWORD *)(crafted_pe + 0x3C) = 0x40;
     memcpy(crafted_pe + 0x40, "PE\0\0", 4);
     *(WORD *)(crafted_pe + 0x40 + 20) = 0x8000; /* opt_sz > fsize */
-    CHECK(pNorm(crafted_pe, sizeof(crafted_pe), 0, NULL, 0, 0, 0, NULL, 0, NULL) == 0,
+    CHECK(pNorm(crafted_pe, sizeof(crafted_pe), 0, NULL, 0, 0, 0, NULL, 0, NULL) == 1,
           "NormalizeFileForPatchSignature crafted opt_sz > fsize safe");
 
     /* Build real PA19 patch and test buffer, file, and handle paths */

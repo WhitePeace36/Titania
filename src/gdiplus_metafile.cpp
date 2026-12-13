@@ -483,6 +483,7 @@ static WINAPI GpStatus tt_GdipRecordMetafile(HDC ref, INT type, const GpRectF *f
 }
 static WINAPI GpStatus tt_GdipRecordMetafileI(HDC ref, INT type, const GpRect *fr, INT unit, const WCHAR *desc, GpBitmap **out)
 {
+    if (!ref || !out || !tt_mem_writable(out, sizeof(*out)) || (fr && !tt_mem_readable(fr, sizeof(*fr)))) return InvalidParameter;
     if (!gp_initialized()) return GdiplusNotInitialized;
     GpRectF f; if (fr) f = rectf(fr);
     return record(nullptr, nullptr, ref, type, fr ? &f : nullptr, unit, desc, out);
@@ -497,10 +498,9 @@ static WINAPI GpStatus tt_GdipRecordMetafileFileName(const WCHAR *file, HDC ref,
 }
 static WINAPI GpStatus tt_GdipRecordMetafileFileNameI(const WCHAR *file, HDC ref, INT type, const GpRect *fr, INT unit, const WCHAR *desc, GpBitmap **out)
 {
+    if (!file || !ref || !out || !tt_mem_writable(out, sizeof(*out)) || (fr && !tt_mem_readable(fr, sizeof(*fr)))) return InvalidParameter;
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out) return InvalidParameter;
     *out = nullptr;
-    if (!file) return InvalidParameter;
     GpRectF f; if (fr) f = rectf(fr);
     return record(file, nullptr, ref, type, fr ? &f : nullptr, unit, desc, out);
 }
@@ -514,10 +514,9 @@ static WINAPI GpStatus tt_GdipRecordMetafileStream(IStream_ *s, HDC ref, INT typ
 }
 static WINAPI GpStatus tt_GdipRecordMetafileStreamI(IStream_ *s, HDC ref, INT type, const GpRect *fr, INT unit, const WCHAR *desc, GpBitmap **out)
 {
+    if (!s || !ref || !out || !tt_mem_writable(out, sizeof(*out)) || (fr && !tt_mem_readable(fr, sizeof(*fr)))) return InvalidParameter;
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out) return InvalidParameter;
     *out = nullptr;
-    if (!s) return InvalidParameter;
     GpRectF f; if (fr) f = rectf(fr);
     return record(nullptr, s, ref, type, fr ? &f : nullptr, unit, desc, out);
 }
@@ -550,11 +549,12 @@ static WINAPI GpStatus tt_GdipGetMetafileHeaderFromMetafile(GpImage *img, Metafi
 static WINAPI GpStatus tt_GdipGetMetafileHeaderFromEmf(HANDLE emf, MetafileHeader_ *h)
 {
     if (!emf || !h) return InvalidParameter;
-    return emf_header(emf, *h) ? Ok : GenericError;
+    return emf_header(emf, *h) ? Ok : InvalidParameter;
 }
 static WINAPI GpStatus tt_GdipGetMetafileHeaderFromWmf(HANDLE wmf, const WmfPlaceable_ *pl, MetafileHeader_ *h)
 {
     if (!wmf || !pl || !h) return InvalidParameter;
+    if (!gp_initialized()) return InvalidParameter;
     GpBitmap *b = nullptr;
     GpStatus st = tt_GdipCreateMetafileFromWmf(wmf, FALSE, pl, &b);
     if (st != Ok) return st;
@@ -565,6 +565,7 @@ static WINAPI GpStatus tt_GdipGetMetafileHeaderFromWmf(HANDLE wmf, const WmfPlac
 static WINAPI GpStatus tt_GdipGetMetafileHeaderFromFile(const WCHAR *file, MetafileHeader_ *h)
 {
     if (!file || !h) return InvalidParameter;
+    if (!gp_initialized()) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return InvalidParameter; }
     GpBitmap *b = nullptr;
     GpStatus st = tt_GdipCreateMetafileFromFile(file, &b);
     if (st != Ok) return st;
@@ -595,9 +596,10 @@ static WINAPI GpStatus tt_GdipGetHemfFromMetafile(GpImage *img, HANDLE *out)
 static WINAPI UINT tt_GdipEmfToWmfBits(HANDLE emf, UINT size, BYTE *out, INT mapmode, INT flags)
 {
     if (!emf) return 0;
+    DWORD prev = tt_get_last_error();
     const Gdi &g = gdi();
     UINT n = g.GetWinMetaFileBits(emf, 0, nullptr, mapmode, nullptr);
-    if (!n) return 0;
+    if (!n) { tt_set_last_error(prev); return 0; }
     bool pl = flags & 2;
     UINT total = n + (pl ? 22 : 0);
     if (!out) return total;
@@ -635,12 +637,12 @@ static GpStatus convert(GpImage *img, INT *failed, INT type, GpBitmap **out)
 }
 static WINAPI GpStatus tt_GdipConvertToEmfPlus(const GpGraphics *g, GpImage *img, INT *failed, INT type, const WCHAR *desc, GpBitmap **out)
 {
-    if (!g) return InvalidParameter;
+    if (!gp_obj_valid(g, GP_KIND_GRAPHICS) || !gp_obj_valid(img, GP_KIND_IMAGE)) return InvalidParameter;
     return convert(img, failed, type, out);
 }
 static WINAPI GpStatus tt_GdipConvertToEmfPlusToFile(const GpGraphics *g, GpImage *img, INT *failed, const WCHAR *file, INT type, const WCHAR *desc, GpBitmap **out)
 {
-    if (!g || !file || !out) return InvalidParameter;
+    if (!gp_obj_valid(g, GP_KIND_GRAPHICS) || !gp_obj_valid(img, GP_KIND_IMAGE) || !file || !out) return InvalidParameter;
     GpStatus st = convert(img, failed, type, out);
     if (st != Ok) return st;
     HANDLE f = gdi().CopyEnhMetaFileW((*out)->meta->emf, file);

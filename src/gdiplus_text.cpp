@@ -250,8 +250,8 @@ void gp_family_release(GpFontFamily *f)
 
 static WINAPI GpStatus tt_GdipNewInstalledFontCollection(GpFontCollection **out)
 {
-    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!out) return InvalidParameter;
+    if (!gp_initialized()) return GdiplusNotInitialized;
     *out = installed();
     return Ok;
 }
@@ -267,7 +267,8 @@ static WINAPI GpStatus tt_GdipNewPrivateFontCollection(GpFontCollection **out)
 }
 static WINAPI GpStatus tt_GdipDeletePrivateFontCollection(GpFontCollection **c)
 {
-    if (!c) return InvalidParameter;
+    if (!gp_initialized()) return GdiplusNotInitialized;
+    if (!c || !tt_mem_writable(c, sizeof(*c))) return InvalidParameter;
     if (*c && !(*c)->installed) {
         const Gdi &g = gdi();
         for (HANDLE h : (*c)->mem) g.RemoveFontMemResourceEx(h);
@@ -406,7 +407,7 @@ static WINAPI GpStatus tt_GdipGetFontHeightGivenDPI(const GpFont *font, REAL dpi
 }
 static WINAPI GpStatus tt_GdipGetLogFontA(GpFont *font, GpGraphics *g, LOGFONTA_ *lf)
 {
-    if (!font || !g || !lf) return InvalidParameter;
+    if (!font || !g || !lf || !gp_obj_valid(font, GP_KIND_FONT) || !gp_obj_valid(g, GP_KIND_GRAPHICS)) return InvalidParameter;
     LOGFONTW_ w;
     GpStatus st = ((GpStatus (WINAPI *)(GpFont *, GpGraphics *, LOGFONTW_ *))gp_api("gdiplus", "GdipGetLogFontW"))(font, g, &w);
     if (st != Ok) return st;
@@ -518,8 +519,9 @@ static WINAPI GpStatus tt_GdipMeasureCharacterRanges(GpGraphics *g, const WCHAR 
                                                      const GpStringFormat *fmt, INT count, GpRegion **regions)
 {
     if (!g || !s || !font || !rect || !fmt || !regions) return InvalidParameter;
-    if (count < (INT)fmt->ranges.size()) return InvalidParameter;
     GP_LOCK(g);
+    if (!gp_obj_valid(font, GP_KIND_FONT) || !gp_obj_valid(fmt, GP_KIND_STRFMT)) return InvalidParameter;
+    if (count < (INT)fmt->ranges.size()) return InvalidParameter;
     if (n == -1) { n = 0; while (s[n]) n++; }
     if (n < 0) return InvalidParameter;
     REAL sx, sy, em = em_px(g, font, &sx, &sy);
@@ -566,10 +568,11 @@ static WINAPI GpStatus tt_GdipMeasureDriverString(GpGraphics *g, const WORD *tex
                                                   INT flags, const GpMatrix *m, GpRectF *box)
 {
     if (!g || !text || !font || !pos || !box) return InvalidParameter;
+    GP_LOCK(g);
+    if (!gp_obj_valid(font, GP_KIND_FONT)) return InvalidParameter;
     if (n == -1) { n = 0; while (text[n]) n++; }
     if (n < 0) return InvalidParameter;   /* Windows ignores unknown option bits (0x10, 0x100) */
     if (flags & DriverStringOptionsVertical) return NotImplemented;   /* Windows: unsupported too */
-    GP_LOCK(g);
     REAL sx, sy, em = em_px(g, font, &sx, &sy);
     FontDC fd(font->family.name, em, font->style);
     if (!fd.ok()) return OutOfMemory;

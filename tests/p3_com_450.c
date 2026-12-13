@@ -1335,6 +1335,7 @@ static void test_combase(HMODULE cb)
         ienum_t pEnum = (ienum_t)GetProcAddress(cb, "InternalIrotEnumRunning");
         CHECK(pReg && pRev && pRun && pGet && pNote && pTime && pEnum, "InternalIrot* missing");
         if (pReg && pRev && pRun && pGet && pNote && pTime && pEnum) {
+            CoInitializeEx(NULL, COINIT_MULTITHREADED);
             MKD key = { 8, "key_450!" };
             MKD key2 = { 8, "key_451!" };
             IFD obj = { 6, "objdat" };
@@ -1373,6 +1374,7 @@ static void test_combase(HMODULE cb)
             if (rm) CoTaskMemFree(rm);
             CHECK(pRev(cookie2, &ctx2, NULL, NULL) == S_OK, "InternalIrotRevoke 2 failed");
             CHECK(pRun(&key) == S_FALSE, "IrotIsRunning expected S_FALSE after revoke");
+            CoUninitialize();
         }
     }
 }

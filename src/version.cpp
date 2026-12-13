@@ -457,8 +457,12 @@ static WINAPI DWORD tt_GetFileVersionInfoSizeA(LPCSTR file, DWORD *handle) { tt:
 static WINAPI BOOL tt_GetFileVersionInfoW(LPCWSTR file, DWORD handle, DWORD n, void *data)
 {
     (void)handle;
+    if (n < 92 /* sizeof(VERHEAD) */ || !data) {
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
     std::vector<uint8_t> b;
-    if (!data || !block_of(file, b)) return FALSE;
+    if (!block_of(file, b)) return FALSE;
     memset(data, 0, n);
     size_t raw = version_raw_len(b);
     size_t copied = std::min<size_t>(n, std::min(b.size(), raw));
@@ -675,13 +679,12 @@ static const char *ver_lang_lookup(DWORD lang)
 
 static WINAPI DWORD tt_VerLanguageNameW(DWORD wLang, LPWSTR szLang, DWORD cchLang)
 {
-    size_t bytes = 0;
-    if (!szLang || !cchLang || !tt::checked_mul((size_t)cchLang, sizeof(WCHAR), &bytes) ||
-        !tt_mem_writable(szLang, bytes))
-        return 0;
+    if (!szLang || !cchLang) return 0;
     const char *name = ver_lang_lookup(wLang);
     size_t len = strlen(name);
     size_t copy = std::min<size_t>(len, cchLang - 1);
+    if (!tt_mem_writable(szLang, (copy + 1) * sizeof(WCHAR)))
+        return 0;
     for (size_t i = 0; i < copy; i++) szLang[i] = (WCHAR)(unsigned char)name[i];
     szLang[copy] = 0;
     return (DWORD)copy;
@@ -695,6 +698,7 @@ static WINAPI DWORD tt_VerLanguageNameA(DWORD wLang, LPSTR szLang, DWORD cchLang
     size_t copy = std::min<size_t>(len, cchLang - 1);
     memcpy(szLang, name, copy);
     szLang[copy] = 0;
+    if (copy == 0) tt_set_last_error(0);
     return (DWORD)copy;
 }
 
@@ -778,6 +782,8 @@ static WINAPI DWORD tt_VerFindFileW(DWORD uFlags, LPCWSTR szFileName, LPCWSTR sz
     }
 
     DWORD ret = 0;
+    if (cur.empty())
+        tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */);
     if (ver_lower(cur) != ver_lower(dest))
         ret |= 1u /* VFF_CURNEDEST */;
 
@@ -804,6 +810,7 @@ static WINAPI DWORD tt_VerFindFileW(DWORD uFlags, LPCWSTR szFileName, LPCWSTR sz
     };
     copy_out(cur, szCurDir, puCurDirLen);
     copy_out(dest, szDestDir, puDestDirLen);
+    if (ret & 4u) ret = 4u;
     return ret;
 }
 
@@ -841,6 +848,7 @@ static WINAPI DWORD tt_VerFindFileA(DWORD uFlags, LPCSTR szFileName, LPCSTR szWi
     };
     copy_a(wcur.data(), szCurDir, puCurDirLen);
     copy_a(wdest.data(), szDestDir, puDestDirLen);
+    if (ret & 4u) ret = 4u;
     return ret;
 }
 
@@ -859,12 +867,16 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
     constexpr DWORD VIF_BUFFTOOSMALL_  = 0x00040000u;
     constexpr DWORD VIFF_FORCEINSTALL_ = 0x00000001u;
 
-    if (!szSrcFileName || !szDestFileName || !szSrcDir || !szDestDir)
+    if (!szSrcFileName || !szDestFileName || !szSrcDir || !szDestDir) {
+        tt_set_last_error(0);
         return VIF_CANNOTREADSRC_;
+    }
     if (puTmpFileLen && !tt_mem_writable(puTmpFileLen, sizeof(*puTmpFileLen)))
         return VIF_BUFFTOOSMALL_;
-    if (!ver_is_safe_filename(szSrcFileName))
+    if (!ver_is_safe_filename(szSrcFileName)) {
+        tt_set_last_error(0);
         return VIF_CANNOTREADSRC_;
+    }
     if (!ver_is_safe_filename(szDestFileName))
         return VIF_CANNOTCREATE_;
     auto join_utf8 = [](const std::string &dir, const std::string &file) {
@@ -881,10 +893,10 @@ static WINAPI DWORD tt_VerInstallFileW(DWORD uFlags, LPCWSTR szSrcFileName, LPCW
     std::string dst_win = join_utf8(dst_dir_u8, dst_fn_u8);
     char *src_u = tt_win_to_unix(src_win.c_str());
     char *dst_u = tt_win_to_unix(dst_win.c_str());
-    if (!src_u || !dst_u) { free(src_u); free(dst_u); return VIF_CANNOTREADSRC_; }
+    if (!src_u || !dst_u) { free(src_u); free(dst_u); tt_set_last_error(0); return VIF_CANNOTREADSRC_; }
 
     FILE *fs = fopen(src_u, "rb");
-    if (!fs) { free(src_u); free(dst_u); return VIF_CANNOTREADSRC_; }
+    if (!fs) { free(src_u); free(dst_u); tt_set_last_error(0); return VIF_CANNOTREADSRC_; }
     std::string tmp_name = dst_fn_u8 + ".tmp";
     std::string tmp_win = join_utf8(dst_dir_u8, tmp_name);
     char *tmp_u = tt_win_to_unix(tmp_win.c_str());

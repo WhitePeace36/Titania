@@ -2659,10 +2659,13 @@ static WINAPI HRESULT tt_cb_DllGetClassObject(const GUID *rclsid, const GUID *ri
 
 static WINAPI HRESULT tt_cb_DllGetActivationFactory(HSTRING activatableClassId, void **factory)
 {
-    NTSTATUS st = 0;
-    if (!factory || !tt_probe_write_range(factory, sizeof(void *), &st)) return E_POINTER;
+    if (!factory || !tt_mem_writable(factory, sizeof(void *))) return E_POINTER;
     *factory = nullptr;
-    if (!activatableClassId) return E_INVALIDARG;
+    if (!activatableClassId || !tt_mem_readable(activatableClassId, sizeof(hstr_hdr_))) { tt_set_last_error(0); return E_INVALIDARG; }
+    auto get_raw = cb_api<const WCHAR *(WINAPI *)(HSTRING, uint32_t *)>("combase", "WindowsGetStringRawBuffer");
+    uint32_t len = 0;
+    const WCHAR *raw = get_raw ? get_raw(activatableClassId, &len) : nullptr;
+    if (!raw || !len) { tt_set_last_error(0); return E_INVALIDARG; }
     static constexpr GUID kIActivationFactory = { 0x00000035, 0x0000, 0x0000, { 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46 } };
     auto fn = cb_api<HRESULT (WINAPI *)(HSTRING, const GUID *, void **)>("combase", "RoGetActivationFactory");
     return fn ? fn(activatableClassId, &kIActivationFactory, factory) : (HRESULT)0x80040111;

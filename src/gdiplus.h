@@ -95,7 +95,7 @@ bool gp_initialized();
 enum : uint8_t {
     GP_KIND_BRUSH = 1, GP_KIND_CAP = 2, GP_KIND_CACHEDBMP = 3, GP_KIND_PATH = 4, GP_KIND_FAMILY = 5,
     GP_KIND_GRAPHICS = 6, GP_KIND_MATRIX = 7, GP_KIND_FONT = 8, GP_KIND_EFFECT = 9, GP_KIND_PATHITER = 10,
-    GP_KIND_PEN = 11, GP_KIND_REGION = 12, GP_KIND_STRFMT = 13, GP_KIND_IMGATTR = 14
+    GP_KIND_PEN = 11, GP_KIND_REGION = 12, GP_KIND_STRFMT = 13, GP_KIND_IMGATTR = 14, GP_KIND_IMAGE = 15
 };
 void gp_obj_reg(const void *p, uint8_t kind);
 bool gp_obj_unreg(const void *p, uint8_t kind);

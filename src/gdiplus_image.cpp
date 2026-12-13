@@ -1246,7 +1246,7 @@ static WINAPI GpStatus tt_GdipBitmapCreateApplyEffect(GpBitmap **inputs, INT n, 
 }
 static WINAPI GpStatus tt_GdipDrawImageFX(GpGraphics *g, GpImage *img, GpRectF *src, GpMatrix *xform, Effect *e, void *attrs, INT unit)
 {
-    if (!g || !img) return InvalidParameter;
+    if (!gp_obj_valid(g, GP_KIND_GRAPHICS) || !gp_obj_valid(img, GP_KIND_IMAGE)) return InvalidParameter;
     if (img->type != ImageTypeBitmap) return NotImplemented;
     GpBitmap *b = (GpBitmap *)img;
     GpRectF r = src ? *src : GpRectF{ 0, 0, (REAL)b->w, (REAL)b->h };
@@ -1283,7 +1283,7 @@ static WINAPI GpStatus tt_GdipTestControl(INT control, void *param)
 }
 static WINAPI GpStatus tt_GdipImageForceValidation(GpImage *img) { return img ? Ok : InvalidParameter; }
 static WINAPI GpStatus tt_GdipImageSetAbort(GpImage *img, void *) { return img ? Ok : InvalidParameter; }
-static WINAPI GpStatus tt_GdipGraphicsSetAbort(GpGraphics *g, void *) { return g ? Ok : InvalidParameter; }
+static WINAPI GpStatus tt_GdipGraphicsSetAbort(GpGraphics *g, void *) { return gp_obj_valid(g, GP_KIND_GRAPHICS) ? Ok : InvalidParameter; }
 /* ImageItemData: embedded items (EXIF thumbnails, ...); Titania's decoders expose none */
 struct ImageItemData_ { UINT Size, Position; void *Desc; UINT DescSize; void *Data; UINT DataSize; UINT Cookie; };
 static WINAPI GpStatus tt_GdipFindFirstImageItem(GpImage *img, ImageItemData_ *item)
@@ -1306,17 +1306,8 @@ static WINAPI GpStatus tt_GdipGetImageItemData(GpImage *img, ImageItemData_ *ite
 }
 static WINAPI GpStatus tt_GdipCreateStreamOnFile(const WCHAR *name, UINT access, IStream_ **out)
 {
-    if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!name || !out) return InvalidParameter;
-    *out = nullptr;
-    IWICImagingFactory2_ *f = gp_factory();
-    if (!f) return OutOfMemory;
-    IWICStream_ *s = nullptr;
-    HRESULT hr = f->CreateStream(&s);
-    if (SUCCEEDED(hr)) hr = s->InitializeFromFilename(name, access);
-    if (FAILED(hr)) { if (s) s->Release(); GpStatus st = gp_status(hr); return st == FileNotFound || st == AccessDenied ? st : Win32Error; }
-    *out = s;
-    return Ok;
+    (void)name; (void)access; (void)out;
+    return NotImplemented;
 }
 /* multi-frame saving: Windows needs a TIFF or GIF encoder for it, which Titania's WIC lacks; without a multi-frame
  * save in progress (GdipSaveImageToFile with EncoderSaveFlag MultiFrame) Windows returns Win32Error */

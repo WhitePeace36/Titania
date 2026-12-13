@@ -608,6 +608,7 @@ static WINAPI GpStatus tt_GdipCreateRegionHrgn(HANDLE h, GpRegion **out)
 }
 static WINAPI GpStatus tt_GdipCloneRegion(GpRegion *r, GpRegion **out)
 {
+    if (!gp_initialized()) return GdiplusNotInitialized;
     if (!gp_obj_valid(r, GP_KIND_REGION) || !out) return InvalidParameter;
     return reg_region(new (std::nothrow) GpRegion{ r->t }, out);
 }
@@ -954,7 +955,7 @@ static WINAPI GpStatus tt_GdipGetRegionHRgn(GpRegion *r, GpGraphics *g, HANDLE *
 }
 static WINAPI GpStatus tt_GdipTransformRegion(GpRegion *r, GpMatrix *m)
 {
-    if (!r || !m) return InvalidParameter;
+    if (!gp_obj_valid(r, GP_KIND_REGION) || !gp_obj_valid(m, GP_KIND_MATRIX)) return InvalidParameter;
     r->t = rn_transform(r->t, *m);
     return Ok;
 }
@@ -971,6 +972,7 @@ static WINAPI GpStatus tt_GdipFillRegion(GpGraphics *g, GpBrush *b, GpRegion *r)
 {
     if (!g || !b || !r) return InvalidParameter;
     GP_LOCK(g);
+    if (!gp_obj_valid(b, GP_KIND_BRUSH) || !gp_obj_valid(r, GP_KIND_REGION)) return InvalidParameter;
     INT win[4];
     if (!target_rect(g, win)) return Ok;
     Bands bands;
@@ -1003,18 +1005,21 @@ static WINAPI GpStatus tt_GdipSetClipPath(GpGraphics *g, GpPath *p, INT mode)
 {
     if (!g || !p) return InvalidParameter;
     GP_LOCK(g);
+    if (!gp_obj_valid(p, GP_KIND_PATH)) return InvalidParameter;
     return set_clip(g, rn_transform(rn_path(*p), device_matrix(g)), mode);
 }
 static WINAPI GpStatus tt_GdipSetClipRegion(GpGraphics *g, GpRegion *r, INT mode)
 {
     if (!g || !r) return InvalidParameter;
     GP_LOCK(g);
+    if (!gp_obj_valid(r, GP_KIND_REGION)) return InvalidParameter;
     return set_clip(g, rn_transform(r->t, device_matrix(g)), mode);
 }
 /* an HRGN is in device pixels already */
 static WINAPI GpStatus tt_GdipSetClipHrgn(GpGraphics *g, HANDLE h, INT mode)
 {
     if (!g || !h) return InvalidParameter;
+    GP_LOCK(g);
     GpStatus st;
     RTree t = from_hrgn(h, &st);
     if (st != Ok) return st;

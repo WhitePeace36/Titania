@@ -2930,12 +2930,14 @@ static WINAPI HRESULT tt_MFIsLocallyRegisteredSchemeHandler(const WCHAR *scheme,
 static WINAPI HRESULT tt_MFGetSupportedMimeTypes(PROPVARIANT *pv)
 {
     if (!pv || !tt_mem_writable(pv, sizeof *pv)) return E_POINTER;
+    if (pv->vt != 0 /* VT_EMPTY */) return (HRESULT)0xC00D36EAu /* MF_E_PROPERTY_NOT_EMPTY */;
     memset(pv, 0, sizeof *pv);
     return S_OK;
 }
 static WINAPI HRESULT tt_MFGetSupportedSchemes(PROPVARIANT *pv)
 {
     if (!pv || !tt_mem_writable(pv, sizeof *pv)) return E_POINTER;
+    if (pv->vt != 0 /* VT_EMPTY */) return (HRESULT)0xC00D36EAu /* MF_E_PROPERTY_NOT_EMPTY */;
     memset(pv, 0, sizeof *pv);
     return S_OK;
 }

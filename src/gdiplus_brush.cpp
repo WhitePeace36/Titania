@@ -131,8 +131,8 @@ static WINAPI GpStatus tt_GdipGetLineTransform(GpBrush *b, GpMatrix *m) { if (!i
 static WINAPI GpStatus tt_GdipResetLineTransform(GpBrush *b) { if (!is_line(b)) return InvalidParameter; b->xform = GpMatrix(); return Ok; }
 static WINAPI GpStatus tt_GdipMultiplyLineTransform(GpBrush *b, const GpMatrix *m, INT order)
 {
-    if (!is_line(b)) return InvalidParameter;
     if (!m) return Ok;   /* Windows: a NULL matrix multiplies by nothing */
+    if (!is_line(b)) return InvalidParameter;
     return xform_op(b->xform, *m, order);
 }
 static WINAPI GpStatus tt_GdipTranslateLineTransform(GpBrush *b, REAL x, REAL y, INT order) { return b && is_line(b) ? xform_op(b->xform, translation(x, y), order) : InvalidParameter; }
@@ -231,7 +231,8 @@ static WINAPI GpStatus tt_GdipGetPathGradientSurroundColorsWithCount(GpBrush *b,
 }
 static WINAPI GpStatus tt_GdipSetPathGradientSurroundColorsWithCount(GpBrush *b, const ARGB *c, INT *n)
 {
-    if (!is_path(b) || !c || !n || *n <= 0 || *n > b->pg_points) return InvalidParameter;
+    if (!gp_initialized()) return GdiplusNotInitialized;
+    if (!gp_obj_valid(b, GP_KIND_BRUSH) || !is_path(b) || !c || !n || *n <= 0 || *n > b->pg_points) return InvalidParameter;
     INT k = *n;
     /* Windows keeps one colour when all are the same */
     bool same = true;
@@ -254,8 +255,8 @@ static WINAPI GpStatus tt_GdipSetPathGradientTransform(GpBrush *b, const GpMatri
 static WINAPI GpStatus tt_GdipResetPathGradientTransform(GpBrush *b) { if (!is_path(b)) return InvalidParameter; b->xform = GpMatrix(); return Ok; }
 static WINAPI GpStatus tt_GdipMultiplyPathGradientTransform(GpBrush *b, const GpMatrix *m, INT order)
 {
-    if (!is_path(b)) return InvalidParameter;
     if (!m) return Ok;
+    if (!is_path(b)) return InvalidParameter;
     return xform_op(b->xform, *m, order);
 }
 static WINAPI GpStatus tt_GdipTranslatePathGradientTransform(GpBrush *b, REAL x, REAL y, INT order) { return b && is_path(b) ? xform_op(b->xform, translation(x, y), order) : InvalidParameter; }
@@ -288,8 +289,8 @@ static WINAPI GpStatus tt_GdipGetPenTransform(GpPen *p, GpMatrix *m) { if (!p ||
 static WINAPI GpStatus tt_GdipResetPenTransform(GpPen *p) { if (!p) return InvalidParameter; p->xform = GpMatrix(); return Ok; }
 static WINAPI GpStatus tt_GdipMultiplyPenTransform(GpPen *p, const GpMatrix *m, INT order)
 {
-    if (!p) return InvalidParameter;
     if (!m) return Ok;
+    if (!p) return InvalidParameter;
     return xform_op(p->xform, *m, order);
 }
 static WINAPI GpStatus tt_GdipTranslatePenTransform(GpPen *p, REAL x, REAL y, INT order) { return p ? xform_op(p->xform, translation(x, y), order) : InvalidParameter; }
@@ -351,13 +352,13 @@ static WINAPI GpStatus tt_GdipCreateMatrix3I(const GpRect *r, const GpPoint *pt,
 }
 static WINAPI GpStatus tt_GdipIsMatrixEqual(const GpMatrix *a, const GpMatrix *b, BOOL *r)
 {
-    if (!a || !b || !r) return InvalidParameter;
+    if (!gp_obj_valid(a, GP_KIND_MATRIX) || !gp_obj_valid(b, GP_KIND_MATRIX) || !r) return InvalidParameter;
     *r = !memcmp(a->m, b->m, sizeof a->m);
     return Ok;
 }
 static WINAPI GpStatus tt_GdipIsMatrixInvertible(const GpMatrix *m, BOOL *r)
 {
-    if (!m || !r) return InvalidParameter;
+    if (!gp_obj_valid(m, GP_KIND_MATRIX) || !r) return InvalidParameter;
     GpMatrix inv;
     *r = invert(*m, inv);
     return Ok;
@@ -371,7 +372,8 @@ static WINAPI GpStatus tt_GdipShearMatrix(GpMatrix *m, REAL x, REAL y, INT order
 }
 static WINAPI GpStatus tt_GdipTransformMatrixPointsI(const GpMatrix *m, GpPoint *pts, INT n)
 {
-    if (!m || !pts || n <= 0) return InvalidParameter;
+    if (n > (1 << 20)) return OutOfMemory;
+    if (!gp_obj_valid(m, GP_KIND_MATRIX) || !pts || n <= 0 || !tt_mem_writable(pts, (size_t)n * sizeof(*pts))) return InvalidParameter;
     for (INT i = 0; i < n; i++) {
         GpPointF p = xf(*m, (REAL)pts[i].X, (REAL)pts[i].Y);
         pts[i] = GpPoint{ round_i(p.X), round_i(p.Y) };
@@ -380,7 +382,8 @@ static WINAPI GpStatus tt_GdipTransformMatrixPointsI(const GpMatrix *m, GpPoint 
 }
 static WINAPI GpStatus tt_GdipVectorTransformMatrixPoints(const GpMatrix *m, GpPointF *pts, INT n)
 {
-    if (!m || !pts || n <= 0) return InvalidParameter;
+    if (!gp_obj_valid(m, GP_KIND_MATRIX) || !pts || n <= 0 || n > (1 << 20) ||
+        !tt_mem_writable(pts, (size_t)n * sizeof(*pts))) return InvalidParameter;
     for (INT i = 0; i < n; i++) {
         REAL x = pts[i].X, y = pts[i].Y;
         pts[i] = GpPointF{ x * m->m[0] + y * m->m[2], x * m->m[1] + y * m->m[3] };
@@ -389,7 +392,8 @@ static WINAPI GpStatus tt_GdipVectorTransformMatrixPoints(const GpMatrix *m, GpP
 }
 static WINAPI GpStatus tt_GdipVectorTransformMatrixPointsI(const GpMatrix *m, GpPoint *pts, INT n)
 {
-    if (!m || !pts || n <= 0) return InvalidParameter;
+    if (!gp_obj_valid(m, GP_KIND_MATRIX) || !pts || n <= 0 || n > (1 << 20) ||
+        !tt_mem_writable(pts, (size_t)n * sizeof(*pts))) return InvalidParameter;
     for (INT i = 0; i < n; i++) {
         REAL x = (REAL)pts[i].X, y = (REAL)pts[i].Y;
         pts[i] = GpPoint{ round_i(x * m->m[0] + y * m->m[2]), round_i(x * m->m[1] + y * m->m[3]) };

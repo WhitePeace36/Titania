@@ -147,12 +147,16 @@ static std::unordered_set<GpImage *> *g_live_imgs;
 
 GpImage::GpImage()
 {
-    tt::ScopedLock l(g_live_img_mu);
-    if (!g_live_imgs) g_live_imgs = new (std::nothrow) std::unordered_set<GpImage *>();
-    if (g_live_imgs) g_live_imgs->insert(this);
+    {
+        tt::ScopedLock l(g_live_img_mu);
+        if (!g_live_imgs) g_live_imgs = new (std::nothrow) std::unordered_set<GpImage *>();
+        if (g_live_imgs) g_live_imgs->insert(this);
+    }
+    gp_obj_reg(this, GP_KIND_IMAGE);
 }
 GpImage::~GpImage()
 {
+    gp_obj_unreg(this, GP_KIND_IMAGE);
     tt::ScopedLock l(g_live_img_mu);
     if (g_live_imgs) g_live_imgs->erase(this);
 }
@@ -446,7 +450,7 @@ static WINAPI void tt_GdiplusShutdown(ULONG_PTR)
 }
 static WINAPI GpStatus tt_GdiplusNotificationHook(ULONG_PTR *token) { return notification_hook(token); }
 static WINAPI void tt_GdiplusNotificationUnhook(ULONG_PTR) {}
-static WINAPI void *tt_GdipAlloc(SIZE_T n) { return malloc(n ? n : 1); }
+static WINAPI void *tt_GdipAlloc(SIZE_T n) { if (!gp_initialized()) return nullptr; return malloc(n ? n : 1); }
 static WINAPI void tt_GdipFree(void *p) { free(p); }
 
 /* ================================================================== creating and loading */
@@ -661,8 +665,9 @@ static WINAPI GpStatus tt_GdipGetImagePalette(GpImage *img, UINT *pal, INT size)
 }
 static WINAPI GpStatus tt_GdipSetImagePalette(GpImage *img, const UINT *pal)
 {
+    if (!gp_obj_valid(img, GP_KIND_IMAGE) || !pal || !tt_mem_readable(pal, 8) || pal[1] > 256 ||
+        !tt_mem_readable(pal, 8 + 4 * (size_t)pal[1])) return InvalidParameter;
     GpBitmap *b = (GpBitmap *)img;
-    if (!b || !pal || pal[1] > 256) return InvalidParameter;
     b->pal.assign(pal + 2, pal + 2 + pal[1]);
     b->palflags = pal[0];
     b->dirty();

@@ -1010,7 +1010,8 @@ extern "C" WINAPI void tt_VARIANT_UserFree(ULONG *flags, VARIANT *v)
 
 static ULONG handle_size(ULONG *flags, ULONG start, HANDLE *h)
 {
-    if (!h || !tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return start; }
+    if (!h) return start;
+    if (!tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return start; }
     if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return start; }
     DWORD err = 0;
     if (ctx_of(flags) == MSHCTX_DIFFERENTMACHINE) err = RPC_S_INVALID_TAG;   /* a local handle cannot go to another machine */
@@ -1020,7 +1021,8 @@ static ULONG handle_size(ULONG *flags, ULONG start, HANDLE *h)
 }
 static unsigned char *handle_marshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
-    if (!h || !tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (!h) return buf;
+    if (!tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
     if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
     if (!buf) { raise(RPC_X_BAD_STUB_DATA); return buf; }
     if (ctx_of(flags) == MSHCTX_DIFFERENTMACHINE) { raise(RPC_S_INVALID_TAG); return buf; }
@@ -1058,14 +1060,11 @@ static unsigned char *handle_unmarshal(ULONG *flags, unsigned char *buf, HANDLE 
 }
 static void handle_free(ULONG *flags, HANDLE *h)
 {
-    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return; }
-    if (!h) return;
-    if (!tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return; }
-    if (ctx_of(flags) == MSHCTX_DIFFERENTMACHINE) { raise(RPC_S_INVALID_TAG); return; }
-    /* In-process USER/GDI handles are not duplicated on marshal, so unmarshal/free does not destroy them. */
-    HANDLE hv = nullptr;
-    memcpy(&hv, h, sizeof(hv));
-    (void)hv;
+    if (flags && tt_mem_readable(flags, sizeof(ULONG)) && ctx_of(flags) == MSHCTX_DIFFERENTMACHINE) {
+        raise(RPC_S_INVALID_TAG);
+        return;
+    }
+    (void)h;
 }
 #define HANDLE_MARSHAL(T)                                                                                                         \
     extern "C" WINAPI ULONG tt_##T##_UserSize(ULONG *f, ULONG s, HANDLE *h) { return handle_size(f, s, h); }                      \
@@ -1084,27 +1083,32 @@ typedef int (WINAPI *cfname_t)(UINT, WCHAR *, int);
 typedef UINT (WINAPI *cfreg_t)(const WCHAR *);
 extern "C" WINAPI ULONG tt_CLIPFORMAT_UserSize(ULONG *flags, ULONG start, WORD *cf)
 {
-    if (!cf || !tt_mem_readable(cf, sizeof(WORD))) { raise(RPC_X_NULL_REF_POINTER); return start; }
-    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return start; }
+    if (!cf) return start;
+    if (!tt_mem_readable(cf, sizeof(WORD))) { raise(RPC_X_NULL_REF_POINTER); return start; }
     DWORD err = 0;
     ULONG size = add_len_checked(align_len_checked(start, 3, &err), 8, &err);
     WORD fmt = *cf;
-    if (!err && fmt >= 0xC000 && ctx_of(flags) == MSHCTX_DIFFERENTMACHINE) {
-        WCHAR name[256];
-        int n = api<cfname_t>("user32", "GetClipboardFormatNameW")(fmt, name, 255);
-        if (!n) err = DV_E_CLIPFORMAT_;
-        else size = add_len_checked(size, 12ull + (uint64_t)(n + 1) * 2ull, &err);
+    if (!err && fmt >= 0xC000) {
+        if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return start; }
+        if (ctx_of(flags) == MSHCTX_DIFFERENTMACHINE) {
+            WCHAR name[256];
+            int n = api<cfname_t>("user32", "GetClipboardFormatNameW")(fmt, name, 255);
+            if (!n) err = DV_E_CLIPFORMAT_;
+            else size = add_len_checked(size, 12ull + (uint64_t)(n + 1) * 2ull, &err);
+        }
     }
     if (err) raise(err);
     return size;
 }
 extern "C" WINAPI unsigned char *tt_CLIPFORMAT_UserMarshal(ULONG *flags, unsigned char *buf, WORD *cf)
 {
-    if (!cf || !tt_mem_readable(cf, sizeof(WORD)) || !buf) { raise(RPC_X_NULL_REF_POINTER); return buf; }
-    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
-    WireWrite ww = make_wire_write(flags, buf);
-    if (!ww.align(3)) { raise(ww.err); return buf; }
+    if (!cf) return buf;
+    if (!tt_mem_readable(cf, sizeof(WORD)) || !buf) { raise(RPC_X_NULL_REF_POINTER); return buf; }
     WORD fmt = *cf;
+    bool flags_ok = !flags || tt_mem_readable(flags, sizeof(ULONG));
+    if (fmt >= 0xC000 && !flags_ok) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    WireWrite ww = make_wire_write(flags_ok ? flags : nullptr, buf);
+    if (!ww.align(3)) { raise(ww.err); return buf; }
     if (fmt >= 0xC000 && ctx_of(flags) == MSHCTX_DIFFERENTMACHINE) {
         WCHAR name[256];
         int n = api<cfname_t>("user32", "GetClipboardFormatNameW")(fmt, name, 255);
@@ -1164,16 +1168,8 @@ extern "C" WINAPI unsigned char *tt_CLIPFORMAT_UserUnmarshal(ULONG *flags, unsig
 }
 extern "C" WINAPI void tt_CLIPFORMAT_UserFree(ULONG *flags, WORD *cf)
 {
-    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return; }
-    if (!cf) return;
-    if (!tt_mem_readable(cf, sizeof(WORD))) { raise(RPC_X_NULL_REF_POINTER); return; }
-    /* Clipboard formats (both predefined and registered via RegisterClipboardFormatW) are
-     * session-owned 16-bit atoms with no user-side allocation to release. */
-    WORD fmt = 0;
-    memcpy(&fmt, cf, sizeof fmt);
-    DWORD ctx = ctx_of(flags);
-    (void)fmt;
-    (void)ctx;
+    (void)flags;
+    (void)cf;
 }
 
 /* ---- HGLOBAL: the handle in-process, the contents otherwise ---- */
@@ -1184,7 +1180,8 @@ typedef HANDLE (WINAPI *galloc_t)(UINT, SIZE_T);
 typedef HANDLE (WINAPI *gfree_t)(HANDLE);
 extern "C" WINAPI ULONG tt_HGLOBAL_UserSize(ULONG *flags, ULONG start, HANDLE *h)
 {
-    if (!h || !tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return start; }
+    if (!h) return start;
+    if (!tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return start; }
     if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return start; }
     DWORD err = 0;
     ULONG size = add_len_checked(align_len_checked(start, 3, &err), 4, &err);
@@ -1200,7 +1197,8 @@ extern "C" WINAPI ULONG tt_HGLOBAL_UserSize(ULONG *flags, ULONG start, HANDLE *h
 }
 extern "C" WINAPI unsigned char *tt_HGLOBAL_UserMarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
-    if (!h || !tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (!h) return buf;
+    if (!tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
     if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
     if (!buf) { raise(RPC_X_BAD_STUB_DATA); return buf; }
     WireWrite ww = make_wire_write(flags, buf);
@@ -1285,8 +1283,8 @@ extern "C" WINAPI unsigned char *tt_HGLOBAL_UserUnmarshal(ULONG *flags, unsigned
 }
 extern "C" WINAPI void tt_HGLOBAL_UserFree(ULONG *flags, HANDLE *h)
 {
-    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return; }
     if (!h || !tt_mem_writable(h, sizeof(HANDLE))) return;
+    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) return;
     if (ctx_of(flags) != MSHCTX_INPROC && *h) {
         api<gfree_t>("kernel32", "GlobalFree")(*h);   /* only remote data made a copy */
         *h = nullptr;
@@ -1301,14 +1299,13 @@ typedef HANDLE (WINAPI *createbmi_t)(const BITMAP_ *);
 typedef BOOL (WINAPI *delobj_t)(HANDLE);
 extern "C" WINAPI ULONG tt_HBITMAP_UserSize(ULONG *flags, ULONG start, HANDLE *h)
 {
-    if (!h || !tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return start; }
-    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return start; }
+    if (!h) return start;
+    if (!tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return start; }
     DWORD err = 0;
-    ULONG size = add_len_checked(align_len_checked(start, 3, &err), 4, &err);
-    if (ctx_of(flags) == MSHCTX_INPROC) size = add_len_checked(size, 4, &err);
-    else {
-        size = add_len_checked(size, 4, &err);
-        if (!err && *h) {
+    ULONG size = add_len_checked(align_len_checked(start, 3, &err), 8, &err);
+    if (!err && *h) {
+        if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return start; }
+        if (ctx_of(flags) != MSHCTX_INPROC) {
             BITMAP_ bm = {};
             if (api<getobj_t>("gdi32", "GetObjectW")(*h, sizeof bm, &bm) < (int)BITMAP_HEADER) err = RPC_X_BAD_STUB_DATA;
             else {
@@ -1323,7 +1320,8 @@ extern "C" WINAPI ULONG tt_HBITMAP_UserSize(ULONG *flags, ULONG start, HANDLE *h
 }
 extern "C" WINAPI unsigned char *tt_HBITMAP_UserMarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
-    if (!h || !tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (!h) return buf;
+    if (!tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
     if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
     if (!buf) { raise(RPC_X_BAD_STUB_DATA); return buf; }
     WireWrite ww = make_wire_write(flags, buf);
@@ -1407,8 +1405,8 @@ extern "C" WINAPI unsigned char *tt_HBITMAP_UserUnmarshal(ULONG *flags, unsigned
 }
 extern "C" WINAPI void tt_HBITMAP_UserFree(ULONG *flags, HANDLE *h)
 {
-    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return; }
     if (!h || !tt_mem_writable(h, sizeof(HANDLE))) return;
+    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) return;
     if (ctx_of(flags) != MSHCTX_INPROC && *h) {
         api<delobj_t>("gdi32", "DeleteObject")(*h);
         *h = nullptr;
@@ -1420,21 +1418,25 @@ typedef UINT (WINAPI *palentries_t)(HANDLE, UINT, UINT, void *);
 typedef HANDLE (WINAPI *createpal_t)(const void *);
 extern "C" WINAPI ULONG tt_HPALETTE_UserSize(ULONG *flags, ULONG start, HANDLE *h)
 {
-    if (!h || !tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return start; }
-    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return start; }
+    if (!h) return start;
+    if (!tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return start; }
     DWORD err = 0;
     ULONG size = add_len_checked(align_len_checked(start, 3, &err), 8, &err);
-    if (!err && ctx_of(flags) != MSHCTX_INPROC && *h) {
-        UINT n = api<palentries_t>("gdi32", "GetPaletteEntries")(*h, 0, 0, nullptr);
-        if (n > 0xFFFFu) err = RPC_S_INVALID_BOUND;
-        else size = add_len_checked(size, 8ull + 4ull * (uint64_t)n, &err);   /* conformance, palVersion + palNumEntries, the entries */
+    if (!err && *h) {
+        if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return start; }
+        if (ctx_of(flags) != MSHCTX_INPROC) {
+            UINT n = api<palentries_t>("gdi32", "GetPaletteEntries")(*h, 0, 0, nullptr);
+            if (n > 0xFFFFu) err = RPC_S_INVALID_BOUND;
+            else size = add_len_checked(size, 8ull + 4ull * (uint64_t)n, &err);   /* conformance, palVersion + palNumEntries, the entries */
+        }
     }
     if (err) raise(err);
     return size;
 }
 extern "C" WINAPI unsigned char *tt_HPALETTE_UserMarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
-    if (!h || !tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
+    if (!h) return buf;
+    if (!tt_mem_readable(h, sizeof(HANDLE))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
     if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return buf; }
     if (!buf) { raise(RPC_X_BAD_STUB_DATA); return buf; }
     WireWrite ww = make_wire_write(flags, buf);
@@ -1500,8 +1502,8 @@ extern "C" WINAPI unsigned char *tt_HPALETTE_UserUnmarshal(ULONG *flags, unsigne
 }
 extern "C" WINAPI void tt_HPALETTE_UserFree(ULONG *flags, HANDLE *h)
 {
-    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) { raise(RPC_X_NULL_REF_POINTER); return; }
     if (!h || !tt_mem_writable(h, sizeof(HANDLE))) return;
+    if (flags && !tt_mem_readable(flags, sizeof(ULONG))) return;
     if (ctx_of(flags) != MSHCTX_INPROC && *h) {
         api<delobj_t>("gdi32", "DeleteObject")(*h);
         *h = nullptr;

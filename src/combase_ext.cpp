@@ -184,13 +184,13 @@ static WINAPI HRESULT tt_CoDecodeProxy(DWORD client_pid, uint64_t proxy_addr, Se
     if (proxy_addr >> 32) return E_INVALIDARG;
 #endif
     DWORD cur_pid = api<DWORD (WINAPI *)(void)>("kernel32", "GetCurrentProcessId")();
-    if (client_pid && client_pid != cur_pid) return E_INVALIDARG;
+    if (client_pid && client_pid != cur_pid) return (HRESULT)0x80010113u /* RPC_E_INVALID_IPID */;
     tt::IUnknown *u = (tt::IUnknown *)(uintptr_t)proxy_addr;
     void *vtbl = nullptr, *fn0 = nullptr;
     if (!tt_peek_ptr(u, &vtbl) || !vtbl || !tt_peek_ptr(vtbl, &fn0) || !fn0) return E_INVALIDARG;
     DWORD pid = 0;
     uint64_t oid = 0;
-    if (!orpc::is_proxy(u, &pid, &oid)) return E_INVALIDARG;
+    if (!orpc::is_proxy(u, &pid, &oid)) return (HRESULT)0x80010113u /* RPC_E_INVALID_IPID */;
     info->dwServerPid = pid;
     info->dwServerTid = 0;
     info->ui64ServerAddress = oid;
@@ -209,6 +209,7 @@ static inline ULONG hstr_ptr_size(bool wide) { return wide ? 8 : (ULONG)sizeof(v
 
 WINAPI ULONG tt_hstring_user_size(ULONG *flags, ULONG start, HSTRING *ph, bool wide)
 {
+    if (!ph) return start;
     DWORD err = 0;
     ULONG sz = align_len_checked(start, 7, &err);
     uint32_t len = 0;
@@ -224,6 +225,7 @@ static WINAPI ULONG tt_HSTRING_UserSize(ULONG *flags, ULONG start, HSTRING *ph) 
 
 WINAPI unsigned char *tt_hstring_user_marshal(ULONG *flags, unsigned char *buf, HSTRING *ph, bool wide)
 {
+    if (!ph) return buf;
     if (!buf) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return nullptr; }
     const ULONG ptr = hstr_ptr_size(wide);
     buf = um_align(buf, 7);
@@ -275,7 +277,9 @@ static void hstring_unmarshal_w(Wire &w, bool inproc, HSTRING *ph, bool wide)
         w.p += bytes;
     }
     if (ph) {
-        if (*ph) api<HRESULT (WINAPI *)(HSTRING)>("combase", "WindowsDeleteString")(*ph);
+        if (*ph && tt_mem_readable(*ph, offsetof(hstr_, refs)) &&
+            ((((const hstr_ *)*ph)->flags & HSTR_FLAG_REF) || tt_mem_readable(*ph, sizeof(hstr_))))
+            api<HRESULT (WINAPI *)(HSTRING)>("combase", "WindowsDeleteString")(*ph);
         *ph = out;
     } else if (out) {
         api<HRESULT (WINAPI *)(HSTRING)>("combase", "WindowsDeleteString")(out);
@@ -381,6 +385,7 @@ static WINAPI HRESULT tt_WindowsTrimStringStart(HSTRING s, HSTRING trim, HSTRING
 {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
+    if ((s && !tt_mem_readable(s, offsetof(hstr_, refs))) || (trim && !tt_mem_readable(trim, offsetof(hstr_, refs)))) return E_INVALIDARG;
     uint32_t slen = 0, tlen = 0;
     const WCHAR *sp = s ? api<const WCHAR *(WINAPI *)(HSTRING, uint32_t *)>("combase", "WindowsGetStringRawBuffer")(s, &slen) : nullptr;
     const WCHAR *tp = trim ? api<const WCHAR *(WINAPI *)(HSTRING, uint32_t *)>("combase", "WindowsGetStringRawBuffer")(trim, &tlen) : nullptr;
@@ -397,6 +402,7 @@ static WINAPI HRESULT tt_WindowsTrimStringEnd(HSTRING s, HSTRING trim, HSTRING *
 {
     if (!out) return E_INVALIDARG;
     *out = nullptr;
+    if ((s && !tt_mem_readable(s, offsetof(hstr_, refs))) || (trim && !tt_mem_readable(trim, offsetof(hstr_, refs)))) return E_INVALIDARG;
     uint32_t slen = 0, tlen = 0;
     const WCHAR *sp = s ? api<const WCHAR *(WINAPI *)(HSTRING, uint32_t *)>("combase", "WindowsGetStringRawBuffer")(s, &slen) : nullptr;
     const WCHAR *tp = trim ? api<const WCHAR *(WINAPI *)(HSTRING, uint32_t *)>("combase", "WindowsGetStringRawBuffer")(trim, &tlen) : nullptr;
@@ -440,11 +446,12 @@ static WINAPI void tt_RoFailFastWithErrorContextInternal2(HRESULT hr, ULONG coun
 }
 static WINAPI HRESULT tt_RoGetServerActivatableClasses(HSTRING server_name, HSTRING **classes, DWORD *count)
 {
+    (void)server_name;
     if (!classes || !count) return E_POINTER;
     *classes = nullptr;
     *count = 0;
-    if (!server_name) return E_INVALIDARG;
-    return S_OK;
+    tt_set_last_error(0);
+    return E_INVALIDARG;
 }
 
 /* ================================================================== ErrorInfo Forwarding & TLS / Process Internals */
@@ -493,6 +500,7 @@ static WINAPI HRESULT tt_InternalIrotRegister(const MonikerComparisonData_ *mk_d
                                               const InterfaceData_ *mk, const FILETIME_ *ft, DWORD flags,
                                               DWORD *cookie, void **ctxt_handle)
 {
+    if (tt_com_apartment() < 0) return (HRESULT)0x80080003u /* CO_E_OBJSRV_RPC_FAILURE */;
     if (!mk_data || !obj || !mk || !cookie) return E_INVALIDARG;
     if (mk_data->ulCntData > (4u << 20) || obj->ulCntData > (4u << 20) || mk->ulCntData > (4u << 20))
         return E_INVALIDARG;
@@ -518,6 +526,7 @@ static WINAPI HRESULT tt_InternalIrotRegister(const MonikerComparisonData_ *mk_d
 
 static WINAPI HRESULT tt_InternalIrotRevoke(DWORD cookie, void **ctxt_handle, InterfaceData_ **obj, InterfaceData_ **mk)
 {
+    if (tt_com_apartment() < 0) return (HRESULT)0x80080003u /* CO_E_OBJSRV_RPC_FAILURE */;
     if (obj) *obj = nullptr;
     if (mk) *mk = nullptr;
     if (ctxt_handle) *ctxt_handle = nullptr;
@@ -555,10 +564,15 @@ static WINAPI HRESULT tt_InternalIrotRevoke(DWORD cookie, void **ctxt_handle, In
 
 static WINAPI HRESULT tt_InternalIrotIsRunning(const MonikerComparisonData_ *mk_data)
 {
-    if (!mk_data || mk_data->ulCntData > (4u << 20)) return E_INVALIDARG;
+    if (tt_com_apartment() < 0) return E_NOTIMPL;
+    if (!mk_data || !tt_mem_readable(mk_data, sizeof(ULONG))) return E_INVALIDARG;
+    ULONG klen = mk_data->ulCntData;
+    if (klen > (4u << 20)) return E_INVALIDARG;
+    if (klen && !tt_mem_readable(mk_data->abData, klen)) return E_INVALIDARG;
+    std::vector<BYTE> key(mk_data->abData, mk_data->abData + klen);
     tt::ScopedLock l(g_irot_lock);
     for (const auto &e : g_irot_entries) {
-        if (e.key.size() == mk_data->ulCntData && (e.key.empty() || memcmp(e.key.data(), mk_data->abData, e.key.size()) == 0))
+        if (e.key == key)
             return S_OK;
     }
     return S_FALSE;
@@ -568,21 +582,25 @@ static WINAPI HRESULT tt_InternalIrotGetObject(const MonikerComparisonData_ *mk_
                                                DWORD dwReserved1, DWORD dwReserved2)
 {
     (void)dwReserved1; (void)dwReserved2;
+    if (tt_com_apartment() < 0) return E_NOTIMPL;
     if (!mk_data || !obj || !tt_mem_writable(obj, sizeof(*obj))) return E_INVALIDARG;
     *obj = nullptr;
     if (cookie) {
         if (!tt_mem_writable(cookie, sizeof(*cookie))) return E_INVALIDARG;
         *cookie = 0;
     }
-    if (!tt_mem_readable(mk_data, sizeof(ULONG)) || mk_data->ulCntData > (4u << 20)) return E_INVALIDARG;
-    if (mk_data->ulCntData && !tt_mem_readable(mk_data->abData, mk_data->ulCntData)) return E_INVALIDARG;
+    if (!tt_mem_readable(mk_data, sizeof(ULONG))) return E_INVALIDARG;
+    ULONG klen = mk_data->ulCntData;
+    if (klen > (4u << 20)) return E_INVALIDARG;
+    if (klen && !tt_mem_readable(mk_data->abData, klen)) return E_INVALIDARG;
+    std::vector<BYTE> key(mk_data->abData, mk_data->abData + klen);
     std::vector<BYTE> data;
     DWORD ck = 0;
     bool ok = false;
     {
         tt::ScopedLock l(g_irot_lock);
         for (const auto &e : g_irot_entries) {
-            if (e.key.size() == mk_data->ulCntData && (e.key.empty() || memcmp(e.key.data(), mk_data->abData, e.key.size()) == 0)) {
+            if (e.key == key) {
                 data = e.object;
                 ck = e.cookie;
                 ok = true;
@@ -599,30 +617,45 @@ static WINAPI HRESULT tt_InternalIrotGetObject(const MonikerComparisonData_ *mk_
 
 static WINAPI HRESULT tt_InternalIrotNoteChangeTime(DWORD cookie, const FILETIME_ *ft)
 {
-    if (!ft) return E_INVALIDARG;
+    if (tt_com_apartment() < 0) { tt_set_last_error(0); return (HRESULT)0x80080003u /* CO_E_OBJSRV_RPC_FAILURE */; }
+    if (!ft || !tt_mem_readable(ft, sizeof(*ft))) return E_INVALIDARG;
+    FILETIME_ t = *ft;
     tt::ScopedLock l(g_irot_lock);
     for (auto &e : g_irot_entries) {
-        if (e.cookie == cookie) { e.time = *ft; return S_OK; }
+        if (e.cookie == cookie) { e.time = t; return S_OK; }
     }
     return E_INVALIDARG;
 }
 
 static WINAPI HRESULT tt_InternalIrotGetTimeOfLastChange(const MonikerComparisonData_ *mk_data, FILETIME_ *ft)
 {
-    if (!mk_data || !ft || mk_data->ulCntData > (4u << 20)) return E_INVALIDARG;
-    tt::ScopedLock l(g_irot_lock);
-    for (const auto &e : g_irot_entries) {
-        if (e.key.size() == mk_data->ulCntData && (e.key.empty() || memcmp(e.key.data(), mk_data->abData, e.key.size()) == 0)) {
-            *ft = e.time;
-            return S_OK;
+    if (tt_com_apartment() < 0) return E_NOTIMPL;
+    if (!mk_data || !ft || !tt_mem_readable(mk_data, sizeof(ULONG)) || !tt_mem_writable(ft, sizeof(*ft))) return E_INVALIDARG;
+    ULONG klen = mk_data->ulCntData;
+    if (klen > (4u << 20)) return E_INVALIDARG;
+    if (klen && !tt_mem_readable(mk_data->abData, klen)) return E_INVALIDARG;
+    std::vector<BYTE> key(mk_data->abData, mk_data->abData + klen);
+    FILETIME_ found_time{};
+    bool found = false;
+    {
+        tt::ScopedLock l(g_irot_lock);
+        for (const auto &e : g_irot_entries) {
+            if (e.key == key) {
+                found_time = e.time;
+                found = true;
+                break;
+            }
         }
     }
-    return MK_E_UNAVAILABLE_;
+    if (!found) return MK_E_UNAVAILABLE_;
+    *ft = found_time;
+    return S_OK;
 }
 
 static WINAPI HRESULT tt_InternalIrotEnumRunning(InterfaceList_ **list_out)
 {
-    if (!list_out) return E_POINTER;
+    if (tt_com_apartment() < 0) return E_NOTIMPL;
+    if (!list_out || !tt_mem_writable(list_out, sizeof(*list_out))) return E_POINTER;
     *list_out = nullptr;
     std::vector<std::vector<BYTE>> mks;
     {

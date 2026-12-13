@@ -153,9 +153,12 @@ int lz_read(int fd, char *buf, int n)
     lzstate *s = state(fd);
     if (!s) {
         if (fd < 0) return LZERROR_BADINHANDLE;
+        DWORD prev = tt_get_last_error();
         DWORD got = 0;
         if (read_all(H(fd), buf, n < 0 ? 0 : (DWORD)n, &got)) return (int)got;
-        return tt_get_last_error() == 6 ? LZERROR_BADINHANDLE : LZERROR_READ;
+        DWORD err = tt_get_last_error();
+        if (fd >= 0x400 && err == 6) tt_set_last_error(prev);
+        return err == 6 ? LZERROR_BADINHANDLE : LZERROR_READ;
     }
     if (n < 0) return LZERROR_BADVALUE;
     if (s->at > s->want) restart(s);   /* backwards: from the start */
@@ -200,7 +203,10 @@ static WINAPI int tt_OpenFile(const char *name, OFSTRUCT_ *ofs, UINT mode)
     ofs->nErrCode = 0;
     ofs->fFixedDisk = 1;                                    /* Titania's drives are fixed disks */
     HANDLE h = INVALID_HANDLE_VALUE;
-    if (want.empty()) { tt_set_last_error(ERROR_FILE_NOT_FOUND_); goto fail; }
+    if (want.empty()) { tt_set_last_error(13 /* ERROR_INVALID_DATA */); goto fail; }
+    for (unsigned char ch : want) {
+        if (ch < 0x20u) { tt_set_last_error(13 /* ERROR_INVALID_DATA */); goto fail; }
+    }
     if (!set_path(ofs, full_path(want.c_str()))) goto fail;
     if (mode & OF_PARSE) return 0;
     if (mode & OF_CREATE) {
@@ -277,7 +283,12 @@ static WINAPI void tt_LZClose(int h)
 {
     LZLock g;
     if (state(h)) lz_free(h, true);
-    else api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(H(h));
+    else {
+        if (h < 0) return;
+        DWORD prev = tt_get_last_error();
+        if (!api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(H(h)) && h >= 0x400 && tt_get_last_error() == 6)
+            tt_set_last_error(prev);
+    }
 }
 static WINAPI int tt_LZRead(int h, char *buf, int n) { LZLock g; return lz_read(h, buf, n); }
 static WINAPI LONG tt_LZSeek(int h, LONG off, int origin)
@@ -285,8 +296,11 @@ static WINAPI LONG tt_LZSeek(int h, LONG off, int origin)
     LZLock g;
     lzstate *s = state(h);
     if (!s) {
-        if (origin < 0 || origin > 2) return LZERROR_BADVALUE;
+        if (origin < 0 || origin > 2) return LZERROR_BADINHANDLE;
+        if (h < 0) return LZERROR_BADINHANDLE;
+        DWORD prev = tt_get_last_error();
         LONG r = seek(H(h), off, (DWORD)origin);
+        if (r == -1 && h >= 0x400 && tt_get_last_error() == 6) tt_set_last_error(prev);
         return r == -1 ? LZERROR_BADINHANDLE : r;
     }
     int64_t base;
@@ -371,10 +385,13 @@ static WINAPI int tt_LZOpenFileW(const WCHAR *fn, OFSTRUCT_ *ofs, WORD mode)
 }
 static WINAPI int tt_GetExpandedNameA(const char *in, char *out)
 {
-    if (!in || !out) return LZERROR_BADVALUE;
+    if (!in || !out) { tt_set_last_error(13 /* ERROR_INVALID_DATA */); return LZERROR_BADVALUE; }
     OFSTRUCT_ ofs = {};
     int fd = tt_OpenFile(in, &ofs, OF_READ);
-    if (fd == HFILE_ERROR_) return LZERROR_BADINHANDLE;
+    if (fd == HFILE_ERROR_) {
+        DWORD e = tt_get_last_error();
+        return (e == 3 || e == 13) ? LZERROR_BADVALUE : LZERROR_BADINHANDLE;
+    }
     char last = 0; DWORD len = 0;
     int r = read_header(fd, &last, &len);
     api<BOOL (WINAPI *)(HANDLE)>("CloseHandle")(H(fd));
@@ -409,9 +426,8 @@ static WINAPI int tt_GetExpandedNameW(const WCHAR *in, WCHAR *out)
     int r = tt_GetExpandedNameA(a.c_str(), &o[0]);
     if (r > 0) {
         api<m2w_t>("MultiByteToWideChar")(0, 0, o.c_str(), -1, out, n + 1);
-        return 0; /* Win NT/10/11 GetExpandedNameW returns 0 on success */
     }
-    return r;
+    return 0; /* Win NT/10/11 GetExpandedNameW returns 0 */
 }
 static WINAPI int tt_LZCreateFileW(const WCHAR *name, DWORD access, DWORD share, DWORD disp, WCHAR *out_name)
 {

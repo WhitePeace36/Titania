@@ -3577,17 +3577,21 @@ static DWORD apply_pa19_buffers(const uint8_t *patch_buf, ULONG patch_size,
                                 FILETIME_ *new_time_out, ULONG apply_flags,
                                 patch_progress_cb_t cb, void *cb_ctx, bool test_only)
 {
-    if (apply_flags & ~APPLY_OPT_VALID_FLAGS_) return ERROR_INVALID_PARAMETER;
     if (apply_flags & APPLY_OPT_TEST_ONLY_) test_only = true;
-    if (!patch_buf || patch_size < 16 || !tt_mem_readable(patch_buf, patch_size))
-        return ERR_PATCH_CORRUPT_;
-    if (old_size > 0 && (!old_buf || !tt_mem_readable(old_buf, old_size)))
+    if (!test_only && !new_buf_ptr)
         return ERROR_INVALID_PARAMETER;
+    if (patch_size > 0 && (!patch_buf || !tt_mem_readable(patch_buf, patch_size)))
+        return 0xC0000005u /* STATUS_ACCESS_VIOLATION */;
+    if (old_size > 0 && (!old_buf || !tt_mem_readable(old_buf, old_size)))
+        return 0xC0000005u /* STATUS_ACCESS_VIOLATION */;
+    if (apply_flags & ~APPLY_OPT_VALID_FLAGS_) return ERROR_INVALID_PARAMETER;
+    if (!patch_buf || patch_size < 16)
+        return ERR_PATCH_CORRUPT_;
     if (new_size_out && !tt_mem_writable(new_size_out, sizeof(ULONG)))
         return ERROR_INVALID_PARAMETER;
     if (new_time_out && !tt_mem_writable(new_time_out, sizeof(FILETIME_)))
         return ERROR_INVALID_PARAMETER;
-    if (!test_only && (!new_buf_ptr || !tt_mem_writable(new_buf_ptr, sizeof(void *))))
+    if (!test_only && !tt_mem_writable(new_buf_ptr, sizeof(void *)))
         return ERROR_INVALID_PARAMETER;
 
     uint32_t magic = 0;
@@ -3743,13 +3747,13 @@ static BOOL apply_pa19_files(const u16str &patch_w, const u16str *old_w, const u
                              ULONG apply_flags, patch_progress_cb_t cb, void *cb_ctx, bool test_only)
 {
     std::vector<uint8_t> patch_data, old_data;
-    if (!read_all_unix(win_to_unix_u16(patch_w), patch_data)) {
-        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    if (patch_w.empty() || !read_all_unix(win_to_unix_u16(patch_w), patch_data)) {
+        tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */);
         return FALSE;
     }
     if (old_w && !old_w->empty()) {
         if (!read_all_unix(win_to_unix_u16(*old_w), old_data)) {
-            tt_set_last_error(ERROR_FILE_NOT_FOUND);
+            tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */);
             return FALSE;
         }
     }
@@ -3829,19 +3833,18 @@ static int normalize_buffer_impl(uint8_t *buf, ULONG fsize, ULONG flags, const P
 {
     (void)opts; (void)new_coff_base;
     out_err = 0;
-    if (!buf && fsize > 0) { out_err = ERROR_INVALID_PARAMETER; return 0; }
-    if (fsize > 0 && !tt_mem_writable(buf, fsize)) { out_err = ERROR_INVALID_PARAMETER; return 0; }
+    if (fsize > 0 && (!buf || !tt_mem_writable(buf, fsize))) { out_err = 0xC0000005u; return 0; }
     if (ignore_cnt > 0) {
         size_t ib = 0;
         if (!ignores || !tt::checked_mul((size_t)ignore_cnt, sizeof(PATCH_IGNORE_RANGE_), &ib) || !tt_mem_readable(ignores, ib)) {
-            out_err = ERROR_INVALID_PARAMETER;
+            out_err = 0xC0000005u;
             return 0;
         }
     }
     if (retain_cnt > 0) {
         size_t rb = 0;
         if (!retains || !tt::checked_mul((size_t)retain_cnt, sizeof(PATCH_RETAIN_RANGE_), &rb) || !tt_mem_readable(retains, rb)) {
-            out_err = ERROR_INVALID_PARAMETER;
+            out_err = 0xC0000005u;
             return 0;
         }
     }
@@ -3856,12 +3859,9 @@ static int normalize_buffer_impl(uint8_t *buf, ULONG fsize, ULONG flags, const P
 
     /* Zero explicit ignore ranges */
     for (ULONG i = 0; i < ignore_cnt; i++) {
-        uint64_t end = 0;
-        if (!tt::checked_add((uint64_t)ignores[i].OffsetInOldFile, (uint64_t)ignores[i].LengthInBytes, &end) || end > fsize) {
-            out_err = ERROR_INVALID_PARAMETER;
-            return 0;
-        }
-        for (ULONG k = 0; k < ignores[i].LengthInBytes; k++) {
+        if (ignores[i].OffsetInOldFile >= fsize) continue;
+        ULONG lim = std::min<ULONG>(ignores[i].LengthInBytes, fsize - ignores[i].OffsetInOldFile);
+        for (ULONG k = 0; k < lim; k++) {
             if (buf[ignores[i].OffsetInOldFile + k] != 0) {
                 buf[ignores[i].OffsetInOldFile + k] = 0;
                 modified = true;
@@ -3907,7 +3907,7 @@ static int normalize_buffer_impl(uint8_t *buf, ULONG fsize, ULONG flags, const P
             }
         }
     }
-    return modified ? 1 : 0;
+    return modified ? 2 : 1;
 }
 
 static bool compute_patch_sig_hex(const uint8_t *raw_buf, ULONG fsize, ULONG flags, const PATCH_OPTION_DATA_ *opts,
@@ -3942,8 +3942,8 @@ static bool compute_patch_sig_hex(const uint8_t *raw_buf, ULONG fsize, ULONG fla
 static WINAPI BOOL tt_TestApplyPatchToFileA(const char *patch, const char *old_f, ULONG flags)
 {
     std::string pa, oa;
-    if (!probe_astr(patch, pa)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (old_f && !probe_astr(old_f, oa)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!patch || !probe_astr(patch, pa)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
+    if (old_f && !probe_astr(old_f, oa)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
     u16str pw = ansi_to_u16(pa), ow = old_f ? ansi_to_u16(oa) : u16str();
     return apply_pa19_files(pw, old_f ? &ow : nullptr, nullptr, flags, nullptr, nullptr, true);
 }
@@ -3951,8 +3951,8 @@ static WINAPI BOOL tt_TestApplyPatchToFileA(const char *patch, const char *old_f
 static WINAPI BOOL tt_TestApplyPatchToFileW(const WCHAR *patch, const WCHAR *old_f, ULONG flags)
 {
     u16str pw, ow;
-    if (!probe_wstr(patch, pw)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (old_f && !probe_wstr(old_f, ow)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!patch || !probe_wstr(patch, pw)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
+    if (old_f && !probe_wstr(old_f, ow)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
     return apply_pa19_files(pw, old_f ? &ow : nullptr, nullptr, flags, nullptr, nullptr, true);
 }
 
@@ -3973,8 +3973,9 @@ static WINAPI BOOL tt_ApplyPatchToFileExA(const char *patch, const char *old_f, 
                                           patch_progress_cb_t cb, void *ctx)
 {
     std::string pa, oa, na;
-    if (!probe_astr(patch, pa) || !probe_astr(new_f, na)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (old_f && !probe_astr(old_f, oa)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!patch || !probe_astr(patch, pa)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
+    if (old_f && !probe_astr(old_f, oa)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
+    if (!new_f || !probe_astr(new_f, na)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
     u16str pw = ansi_to_u16(pa), ow = old_f ? ansi_to_u16(oa) : u16str(), nw = ansi_to_u16(na);
     return apply_pa19_files(pw, old_f ? &ow : nullptr, &nw, flags, cb, ctx, false);
 }
@@ -3988,8 +3989,9 @@ static WINAPI BOOL tt_ApplyPatchToFileExW(const WCHAR *patch, const WCHAR *old_f
                                           patch_progress_cb_t cb, void *ctx)
 {
     u16str pw, ow, nw;
-    if (!probe_wstr(patch, pw) || !probe_wstr(new_f, nw)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (old_f && !probe_wstr(old_f, ow)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!patch || !probe_wstr(patch, pw)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
+    if (old_f && !probe_wstr(old_f, ow)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
+    if (!new_f || !probe_wstr(new_f, nw)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
     return apply_pa19_files(pw, old_f ? &ow : nullptr, &nw, flags, cb, ctx, false);
 }
 
@@ -4024,16 +4026,16 @@ static WINAPI BOOL tt_GetFilePatchSignatureByBuffer(BYTE *buf, ULONG fsize, ULON
                                                     ULONG ret_cnt, PATCH_RETAIN_RANGE_ *rets,
                                                     ULONG bufsize, char *out_buf)
 {
-    if ((fsize > 0 && (!buf || !tt_mem_readable(buf, fsize))) || !out_buf) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    if (fsize > 0 && (!buf || !tt_mem_readable(buf, fsize))) {
+        tt_set_last_error(0xC0000005u /* STATUS_ACCESS_VIOLATION */);
         return FALSE;
     }
     if (bufsize < 33) {
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
-    if (!tt_mem_writable(out_buf, 33)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    if (!out_buf || !tt_mem_writable(out_buf, 33)) {
+        tt_set_last_error(0xC0000005u /* STATUS_ACCESS_VIOLATION */);
         return FALSE;
     }
     std::string hex;
@@ -4067,10 +4069,10 @@ static WINAPI BOOL tt_GetFilePatchSignatureA(const char *file, ULONG flags, void
                                              ULONG bufsize, char *out_buf)
 {
     std::string fa;
-    if (!probe_astr(file, fa)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!file || !probe_astr(file, fa)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
     std::vector<uint8_t> data;
-    if (!read_all_unix(win_to_unix_u16(ansi_to_u16(fa)), data)) {
-        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    if (fa.empty() || !read_all_unix(win_to_unix_u16(ansi_to_u16(fa)), data)) {
+        tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */);
         return FALSE;
     }
     return tt_GetFilePatchSignatureByBuffer(data.empty() ? nullptr : data.data(), (ULONG)data.size(),
@@ -4083,14 +4085,14 @@ static WINAPI BOOL tt_GetFilePatchSignatureW(const WCHAR *file, ULONG flags, voi
                                              ULONG bufsize, WCHAR *out_buf)
 {
     u16str fw;
-    if (!probe_wstr(file, fw) || !out_buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (bufsize < 33 * sizeof(WCHAR)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-    if (!tt_mem_writable(out_buf, 33 * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!file || !probe_wstr(file, fw)) { tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */); return FALSE; }
     std::vector<uint8_t> data;
-    if (!read_all_unix(win_to_unix_u16(fw), data)) {
-        tt_set_last_error(ERROR_FILE_NOT_FOUND);
+    if (fw.empty() || !read_all_unix(win_to_unix_u16(fw), data)) {
+        tt_set_last_error(3 /* ERROR_PATH_NOT_FOUND */);
         return FALSE;
     }
+    if (bufsize < 33 * sizeof(WCHAR)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!out_buf || !tt_mem_writable(out_buf, 33 * sizeof(WCHAR))) { tt_set_last_error(0xC0000005u); return FALSE; }
     char sig_a[36] = {};
     if (!tt_GetFilePatchSignatureByBuffer(data.empty() ? nullptr : data.data(), (ULONG)data.size(),
                                           flags, opts, ig_cnt, igs, ret_cnt, rets, sizeof(sig_a), sig_a))
@@ -4107,7 +4109,7 @@ static WINAPI int tt_NormalizeFileForPatchSignature(void *buf, ULONG fsize, ULON
     DWORD err = 0;
     int r = normalize_buffer_impl((uint8_t *)buf, fsize, flags, opts, new_coff_base, new_coff_time,
                                   ig_cnt, igs, ret_cnt, rets, err);
-    tt_set_last_error(err);
+    if (r == 0) tt_set_last_error(err);
     return r;
 }
 

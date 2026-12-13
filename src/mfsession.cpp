@@ -557,8 +557,8 @@ static WINAPI HRESULT tt_MFCreateTopology(IMFTopology_ **out) { if (!out) return
 static WINAPI HRESULT tt_MFCreateTopologyNode(DWORD type, IMFTopologyNode_ **out)
 {
     if (!out) return E_POINTER;
-    *out = nullptr;
     if (type > MF_TOPOLOGY_TEE_NODE) return E_INVALIDARG;
+    *out = nullptr;
     Node *n = new (std::nothrow) Node(type);
     if (!n) return E_OUTOFMEMORY;
     *out = n;
@@ -566,7 +566,7 @@ static WINAPI HRESULT tt_MFCreateTopologyNode(DWORD type, IMFTopologyNode_ **out
 }
 static WINAPI HRESULT tt_MFGetTopoNodeCurrentType(IMFTopologyNode_ *node, DWORD stream, BOOL output, IMFMediaType_ **type)
 {
-    if (!node || !type) return E_POINTER;
+    if (!node || !type) { tt_set_last_error(0); return E_POINTER; }
     *type = nullptr;
     DWORD nt;
     node->GetNodeType(&nt);
@@ -894,7 +894,7 @@ public:
 };
 }   /* namespace */
 
-static WINAPI HRESULT tt_MFCreateTopoLoader(IMFTopoLoader_ **out) { if (!out) return E_POINTER; TopoLoader *tl = new (std::nothrow) TopoLoader; if (!tl) { *out = nullptr; return E_OUTOFMEMORY; } *out = tl; return S_OK; }
+static WINAPI HRESULT tt_MFCreateTopoLoader(IMFTopoLoader_ **out) { if (!out) { tt_set_last_error(0); return E_POINTER; } TopoLoader *tl = new (std::nothrow) TopoLoader; if (!tl) { *out = nullptr; return E_OUTOFMEMORY; } *out = tl; return S_OK; }
 
 /* ================================================================== clocks */
 
@@ -1537,7 +1537,7 @@ HRESULT WINAPI PresentationClock::QueryInterface(const GUID &iid, void **out)
 static WINAPI HRESULT tt_MFCreateSystemTimeSource(IMFPresentationTimeSource_ **out) { if (!out) return E_POINTER; SystemTimeSource *s = new (std::nothrow) SystemTimeSource; if (!s) { *out = nullptr; return E_OUTOFMEMORY; } *out = s; return S_OK; }
 /* mfsinks.cpp: the audio renderer's presentation time source */
 IMFPresentationTimeSource_ *tt_mf_audio_time_source(void) { return new SystemTimeSource(true); }
-static WINAPI HRESULT tt_MFCreatePresentationClock(IMFPresentationClock_ **out) { if (!out) return E_POINTER; PresentationClock *c = new (std::nothrow) PresentationClock; if (!c) { *out = nullptr; return E_OUTOFMEMORY; } *out = c; return S_OK; }
+static WINAPI HRESULT tt_MFCreatePresentationClock(IMFPresentationClock_ **out) { if (!tt_mf_started()) return MF_E_SHUTDOWN; if (!out) return E_POINTER; PresentationClock *c = new (std::nothrow) PresentationClock; if (!c) { *out = nullptr; return E_OUTOFMEMORY; } *out = c; return S_OK; }
 
 /* ================================================================== the media session */
 
@@ -2673,7 +2673,7 @@ public:
 
 static WINAPI HRESULT tt_MFCreateDeviceSource(IMFAttributes_ *attrs, IMFMediaSource_ **source)
 {
-    if (!attrs || !source) return E_INVALIDARG;
+    if (!attrs || !source) { tt_set_last_error(0); return E_INVALIDARG; }
     *source = nullptr;
     GUID type = {};
     HRESULT hr = attrs->GetGUID(MF_DEVSOURCE_ATTR_SOURCE_TYPE, &type);
@@ -2685,7 +2685,7 @@ static WINAPI HRESULT tt_MFCreateDeviceSource(IMFAttributes_ *attrs, IMFMediaSou
 
 static WINAPI HRESULT tt_MFEnumDeviceSources(IMFAttributes_ *attrs, IMFActivate_ ***sources, UINT *count)
 {
-    if (!attrs || !sources || !count) return E_INVALIDARG;
+    if (!attrs || !sources || !count) { tt_set_last_error(0); return E_INVALIDARG; }
     GUID type = {};
     HRESULT hr = attrs->GetGUID(MF_DEVSOURCE_ATTR_SOURCE_TYPE, &type);
     if (hr < 0) return hr;
@@ -3508,6 +3508,7 @@ static WINAPI HRESULT tt_MFCreateSequencerSegmentOffset(DWORD id, LONGLONG offse
 static WINAPI HRESULT tt_MFGetSupportedMimeTypes(PROPVARIANT *dst)
 {
     if (!dst) return E_POINTER;
+    if (dst->vt != 0 /* VT_EMPTY */) return (HRESULT)0xC00D36EAu /* MF_E_PROPERTY_NOT_EMPTY */;
     static const char16_t *const builtins[] = {
         u"audio/aac", u"audio/flac", u"audio/mp3", u"audio/mp4", u"audio/mpeg", u"audio/ogg",
         u"audio/wav", u"audio/webm", u"audio/x-ms-wma", u"audio/x-wav",
@@ -3525,6 +3526,7 @@ static WINAPI HRESULT tt_MFGetSupportedMimeTypes(PROPVARIANT *dst)
 static WINAPI HRESULT tt_MFGetSupportedSchemes(PROPVARIANT *dst)
 {
     if (!dst) return E_POINTER;
+    if (dst->vt != 0 /* VT_EMPTY */) return (HRESULT)0xC00D36EAu /* MF_E_PROPERTY_NOT_EMPTY */;
     static const char16_t *const builtins[] = {
         u"file:", u"http:", u"https:", u"mms:", u"rtmp:", u"rtsp:",
     };
@@ -3542,6 +3544,7 @@ static WINAPI HRESULT tt_MFTranscodeGetAudioOutputAvailableTypes(const GUID *sub
     if (!out) return E_POINTER;
     *out = nullptr;
     if (!subtype) return E_INVALIDARG;
+    if (flags & ~0x3FFu) { tt_set_last_error(0); return (HRESULT)0x800703ECu /* HRESULT_FROM_WIN32(ERROR_INVALID_FLAGS) */; }
     GUID sub;
     memcpy(&sub, subtype, sizeof sub);
 
@@ -3580,8 +3583,10 @@ static WINAPI HRESULT tt_MFTranscodeGetAudioOutputAvailableTypes(const GUID *sub
     }
 
     /* Only fall back to built-in synchronous software types when caller allows MFT_ENUM_FLAG_SYNCMFT. */
-    if ((flags & 0x3F) && !(flags & 1 /* MFT_ENUM_FLAG_SYNCMFT */))
-        return MF_E_TRANSCODE_NO_MATCHING_ENCODER;
+    if ((flags & 0x3F) && !(flags & 1 /* MFT_ENUM_FLAG_SYNCMFT */)) {
+        tt_set_last_error(0);
+        return (HRESULT)0xC00D5212u /* MF_E_TOPO_CODEC_NOT_FOUND */;
+    }
 
     /* Fall back to Titania's built-in transcode audio output types (FFmpeg sink writer codecs). */
     GUID wma9 = MFAudioFormat_PCM; wma9.d1 = 0x162;
@@ -3593,8 +3598,10 @@ static WINAPI HRESULT tt_MFTranscodeGetAudioOutputAvailableTypes(const GUID *sub
     bool is_wma = guid_eq(sub, MFAudioFormat_WMAudioV8) || guid_eq(sub, wma9) || guid_eq(sub, wma_lossless);
     bool is_flac = guid_eq(sub, MFAudioFormat_FLAC);
     bool is_opus = guid_eq(sub, MFAudioFormat_Opus);
-    if (!is_aac && !is_mp3 && !is_pcm && !is_flt && !is_wma && !is_flac && !is_opus)
-        return MF_E_TRANSCODE_NO_MATCHING_ENCODER;
+    if (!is_aac && !is_mp3 && !is_pcm && !is_flt && !is_wma && !is_flac && !is_opus) {
+        tt_set_last_error(0);
+        return (HRESULT)0xC00D5212u /* MF_E_TOPO_CODEC_NOT_FOUND */;
+    }
 
     IMFCollection_ *col = nullptr;
     HRESULT hr = tt_mf_create_collection(&col);
@@ -4179,6 +4186,7 @@ public:
 static WINAPI HRESULT tt_MFCreateSequencerSource(tt::IUnknown *pReserved, IMFSequencerSource_ **ppSequencerSource)
 {
     if (!ppSequencerSource) return E_POINTER;
+    if (!tt_mf_started()) return MF_E_SHUTDOWN;
     *ppSequencerSource = nullptr;
     if (pReserved) return E_INVALIDARG;
     SequencerSource *s = new (std::nothrow) SequencerSource;

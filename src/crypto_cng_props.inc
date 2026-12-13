@@ -274,9 +274,8 @@ NTSTATUS_ hash_property(cng_hash *h, const WCHAR *prop, BYTE *out, ULONG cb, ULO
 
 static WINAPI NTSTATUS_ tt_BCryptGetProperty(void *h, const WCHAR *prop, BYTE *out, ULONG cb, ULONG *res, ULONG flags)
 {
-    (void)flags;
     size_t plen = 0;
-    if (!prop || !res || !tt_safe_cwcsnlen(prop, 256, &plen) || plen == 0) return ST_INVALID_PARAMETER;
+    if (flags || !prop || !res || !tt_safe_cwcsnlen(prop, 256, &plen) || plen == 0) return ST_INVALID_PARAMETER;
     if (small_handle(h)) {
         cng_alg *a = pseudo_alg((uintptr_t)h);
         if (!a) return ST_INVALID_HANDLE;
