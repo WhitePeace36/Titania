@@ -1503,9 +1503,9 @@ static void *export_target(void *p)
      * Wow64Transition / LdrSystemDllInitBlock / _fltused live in .data. */
     if (!memcmp(p, "\xCC\xC3", 2) || ((BYTE *)p)[0] == 0xC3) return p;
     if ((!memcmp(p, "\x8B\xFF\x8B\xC0\x8B\xC9", 6) || ((BYTE *)p)[0] == 0xB8) && ((BYTE *)p)[14] == 0xFF && ((BYTE *)p)[15] == 0x25) return p;
-    /* In-image .data export (e.g. Wow64Transition) */
+    /* In-image .data export (e.g. Wow64Transition, LdrSystemDllInitBlock, _fltused, generic DATA slots) */
     MEMORY_BASIC_INFORMATION mbi;
-    if (VirtualQuery(p, &mbi, sizeof mbi) == sizeof mbi && mbi.Type == MEM_IMAGE && mbi.Protect == PAGE_READONLY) return p;
+    if (VirtualQuery(p, &mbi, sizeof mbi) == sizeof mbi && mbi.Type == MEM_IMAGE && (mbi.Protect == PAGE_READONLY || mbi.Protect == PAGE_READWRITE)) return p;
     return NULL;
 #endif
 }
@@ -1542,6 +1542,10 @@ static void export_dir_matches_getprocaddress_min(HMODULE m, DWORD min_names)
     IMAGE_EXPORT_DIRECTORY *ed = (IMAGE_EXPORT_DIRECTORY *)(b + dd->VirtualAddress);
     DWORD *names = (DWORD *)(b + ed->AddressOfNames), *funcs = (DWORD *)(b + ed->AddressOfFunctions);
     WORD *ords = (WORD *)(b + ed->AddressOfNameOrdinals);
+    IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(h);
+    DWORD d_lo = 0, d_hi = 0;
+    for (WORD si = 0; si < h->FileHeader.NumberOfSections; si++)
+        if (!memcmp(sec[si].Name, ".data", 6)) { d_lo = sec[si].VirtualAddress; d_hi = d_lo + sec[si].Misc.VirtualSize; }
     DWORD bad = 0;
     const char *first = NULL;
     for (DWORD i = 0; i < ed->NumberOfNames; i++) {
@@ -1550,15 +1554,25 @@ static void export_dir_matches_getprocaddress_min(HMODULE m, DWORD min_names)
         void *got = (void *)GetProcAddress(m, n);
         void *want = NULL;
         if (rva >= dd->VirtualAddress && rva < dd->VirtualAddress + dd->Size) {
-            /* PE forwarder string (e.g. kernel32 -> NTDLL.Tp*, shlwapi -> KERNEL32.DelayLoadFailureHook) */
+            /* PE forwarder string (e.g. kernel32 -> NTDLL.Tp*, shlwapi -> shcore.#162) */
             const char *fwd = (const char *)(b + rva);
             const char *dot = strchr(fwd, '.');
             if (dot && dot - fwd < 64) {
                 char dll[72];
                 snprintf(dll, sizeof dll, "%.*s.dll", (int)(dot - fwd), fwd);
                 HMODULE tm = GetModuleHandleA(dll);
-                if (tm) want = (void *)GetProcAddress(tm, dot + 1);
+                if (tm) {
+                    const char *sym = dot + 1;
+                    want = (sym[0] == '#') ? (void *)GetProcAddress(tm, MAKEINTRESOURCEA(atoi(sym + 1)))
+                                           : (void *)GetProcAddress(tm, sym);
+                }
             }
+        } else if (d_lo && rva >= d_lo && rva + sizeof(void *) <= d_hi) {
+            /* Direct in-image .data export or Wave 861 generic .data table slot holding the host pointer */
+            void *slot_ptr = NULL;
+            memcpy(&slot_ptr, b + rva, sizeof slot_ptr);
+            if (got == (void *)(b + rva)) want = (void *)(b + rva);
+            else if (slot_ptr && got == slot_ptr) want = slot_ptr;
         } else {
             want = export_target(b + rva);
         }
@@ -2032,12 +2046,9 @@ static void test_builtin_export_dir(void)
                 DWORD bad_rva = 0;
                 for (DWORD k = 0; k < eed->NumberOfNames; k++) {
                     DWORD r = ef[eo[k]];
-                    const char *nm = (const char *)(mb + en[k]);
                     int in_text = r >= t_lo && r < t_hi;
                     int in_fwd = r >= edd->VirtualAddress && r < edd->VirtualAddress + edd->Size;
-                    int in_data = (!strcmp(nm, "Wow64Transition") || !strcmp(nm, "LdrSystemDllInitBlock") || !strcmp(nm, "_fltused") ||
-                                   !strcmp(nm, "gSharedInfo") || !strcmp(nm, "gapfnScSendMessage"))   /* user32's */
-                                  && r >= d_lo && r + sizeof(int) <= d_hi;
+                    int in_data = d_lo && r >= d_lo && r + sizeof(int) <= d_hi;
                     if (!r || r >= bh->OptionalHeader.SizeOfImage || (!in_text && !in_fwd && !in_data)) bad_rva++;
                 }
                 CHECK(bad_rva == 0);
@@ -2189,19 +2200,24 @@ static void test_builtin_export_dir(void)
                 FreeLibrary(ms);
             }
         }
-        /* Review 358 M2: kernel32-hosted non-base builtins expose their own compact PE EATs */
+        /* Review 358 M2: kernel32-hosted non-base builtins expose their own compact PE EATs
+         * (Win11 26100: netapi32!NetApiBufferFree -> netutils, lz32!LZOpenFileW -> kernel32 are PE forwarders). */
         {
-            static const struct { const char *dll, *sym, *lacks; } k32_hosted[] = {
-                { "netapi32.dll",         "NetApiBufferFree", "CreateFileW" },
-                { "bcryptprimitives.dll", "ProcessPrng",      "CreateFileW" },
-                { "lz32.dll",             "LZOpenFileW",      "CreateFileW" },
+            static const struct { const char *dll, *sym, *lacks; int expect_fwd; } k32_hosted[] = {
+                { "netapi32.dll",         "NetApiBufferFree", "CreateFileW", 1 },
+                { "bcryptprimitives.dll", "ProcessPrng",      "CreateFileW", 0 },
+                { "lz32.dll",             "LZOpenFileW",      "CreateFileW", 1 },
             };
             for (unsigned ki = 0; ki < sizeof k32_hosted / sizeof k32_hosted[0]; ki++) {
                 HMODULE hm = LoadLibraryA(k32_hosted[ki].dll);
                 CHECK(hm != NULL);
                 if (!hm) continue;
                 void *wp = export_by_walk(hm, k32_hosted[ki].sym, &in_dir);
-                CHECK(wp != NULL && !in_dir && export_target(wp) == (void *)GetProcAddress(hm, k32_hosted[ki].sym));
+                if (k32_hosted[ki].expect_fwd) {
+                    CHECK(wp != NULL && in_dir && GetProcAddress(hm, k32_hosted[ki].sym) != NULL);
+                } else {
+                    CHECK(wp != NULL && !in_dir && export_target(wp) == (void *)GetProcAddress(hm, k32_hosted[ki].sym));
+                }
                 CHECK(!export_by_walk(hm, k32_hosted[ki].lacks, &in_dir));
                 export_dir_matches_getprocaddress_min(hm, 1);
                 FreeLibrary(hm);
@@ -2862,8 +2878,14 @@ static void test_builtin_eat_ordinals(void)
         void *eat = eat_by_ordinal(h, cases[i].ord, &is_fwd);
         void *byo = (void *)GetProcAddress(h, MAKEINTRESOURCEA(cases[i].ord));
         void *byn = (void *)GetProcAddress(h, cases[i].name);
-        CHECK(eat != NULL && !is_fwd && eat == byo && eat == byn);
-        if (!eat || is_fwd || eat != byo || eat != byn)
+        /* Win11 26100: wsock32 #10/#11/#12 are PE forwarders to ws2_32.{inet_addr,inet_ntoa,ioctlsocket}. */
+        int expect_fwd = !_stricmp(cases[i].dll, "wsock32.dll") && cases[i].ord >= 10 && cases[i].ord <= 12;
+        if (expect_fwd) {
+            CHECK(eat != NULL && is_fwd && byo != NULL && byo == byn);
+        } else {
+            CHECK(eat != NULL && !is_fwd && eat == byo && eat == byn);
+        }
+        if (!eat || (int)(is_fwd != 0) != expect_fwd || (!expect_fwd && eat != byo) || byo != byn)
             printf("EAT ord %s #%u (%s): eat=%p fwd=%lu byo=%p byn=%p\n",
                    cases[i].dll, cases[i].ord, cases[i].name, eat, (unsigned long)is_fwd, byo, byn);
     }
@@ -3364,7 +3386,7 @@ int main(int argc, char **argv)
         SetLastError(0);
         CHECK(!pGetCPInfoExW(12345, 0, &ci) && GetLastError() == ERROR_INVALID_PARAMETER);
         SetLastError(0);
-        CHECK(!pGetCPInfoExW(65001, 1, &ci) && GetLastError() == ERROR_INVALID_PARAMETER);         /* reserved flags */
+        CHECK(!pGetCPInfoExW(65001, 1, &ci) && GetLastError() == ERROR_INVALID_FLAGS);             /* Win11 26100: reserved flags -> ERROR_INVALID_FLAGS */
         CHECK(pGetCPInfoExW(65001, 0, &ci) && ci.CodePage == 65001 && ci.MaxCharSize == 4 && !wcscmp(ci.CodePageName, L"65001 (UTF-8)"));
         CHECK(pGetCPInfoExA(1252, 0, &ca) && ca.CodePage == 1252 && ca.MaxCharSize == 1 && ca.DefaultChar[0] == '?');
         CHECK(pGetCPInfoExA(CP_ACP, 0, &ca) && ca.CodePage == GetACP());

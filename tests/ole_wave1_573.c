@@ -1188,9 +1188,11 @@ static void test_oleaut(void)
     CHECK_HR(pOACreateTypeLib2(SYS_WIN32, NULL, &lib), E_INVALIDARG, "OACreateTypeLib2: NULL file");
     ESP_CHECK("OACreateTypeLib2");
     CHECK_HR(pOACreateTypeLib2(SYS_WIN32, L"x573.tlb", NULL), E_INVALIDARG, "OACreateTypeLib2: NULL out");
-    lib = (ICreateTypeLib2 *)1;
-    CHECK_HR(pOACreateTypeLib2((SYSKIND)99, L"x573.tlb", &lib), E_INVALIDARG, "OACreateTypeLib2: bad SYSKIND");
-    CHECK(lib == NULL, "OACreateTypeLib2: out cleared");
+    /* Win11 26100: CreateTypeLib2 / OACreateTypeLib2 accepts non-standard SYSKIND and returns S_OK. */
+    lib = NULL;
+    CHECK_HR(pOACreateTypeLib2((SYSKIND)99, L"x573.tlb", &lib), S_OK, "OACreateTypeLib2: non-standard SYSKIND");
+    CHECK(lib != NULL, "OACreateTypeLib2: non-standard SYSKIND returns lib");
+    if (lib) ICreateTypeLib2_Release(lib);
     CHECK_HR(pOACreateTypeLib2(SYS_WIN32, L"x573.tlb", &lib), S_OK, "OACreateTypeLib2");
     if (lib) {
         ICreateTypeLib2 *same = NULL;

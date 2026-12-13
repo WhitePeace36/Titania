@@ -3277,24 +3277,28 @@ static ustr dsl_exact_drive_spec(const ustr &spec)
 
 BOOL dsl_query_space(void *h, const ustr *drive_spec, int64_t *space_req, void *r1, UINT r2)
 {
-    tt::ScopedLock l(dsl_lock);
-    DiskSpaceList *dsl = dsl_of_locked(h);
-    if (!dsl) { set_error(ERR_INVALID_HANDLE); return FALSE; }
-    if (r1 || r2 || !drive_spec) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    ustr drv = dsl_exact_drive_spec(*drive_spec);
-    if (drv.empty()) { set_error(ERR_INVALID_DRIVE); return FALSE; }
-    auto dit = dsl->drives.find(drv);
-    if (dit == dsl->drives.end()) { set_error(ERR_INVALID_DRIVE); return FALSE; }
-    if (!space_req || !tt_mem_writable(space_req, sizeof(*space_req))) {
-        set_error(ERR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    int64_t total = dit->second.adjust;
-    for (const auto &kv : dit->second.copies) {
-        if (__builtin_add_overflow(total, kv.second, &total)) { set_error(ERR_INVALID_DATA); return FALSE; }
-    }
-    for (const auto &kv : dit->second.deletes) {
-        if (__builtin_add_overflow(total, kv.second, &total)) { set_error(ERR_INVALID_DATA); return FALSE; }
+    bool out_ok = space_req && tt_mem_writable(space_req, sizeof(*space_req));
+    int64_t total = 0;
+    {
+        tt::ScopedLock l(dsl_lock);
+        DiskSpaceList *dsl = dsl_of_locked(h);
+        if (!dsl) { set_error(ERR_INVALID_HANDLE); return FALSE; }
+        if (r1 || r2 || !drive_spec) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+        ustr drv = dsl_exact_drive_spec(*drive_spec);
+        if (drv.empty()) { set_error(ERR_INVALID_DRIVE); return FALSE; }
+        auto dit = dsl->drives.find(drv);
+        if (dit == dsl->drives.end()) { set_error(ERR_INVALID_DRIVE); return FALSE; }
+        if (!out_ok) {
+            set_error(ERR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        total = dit->second.adjust;
+        for (const auto &kv : dit->second.copies) {
+            if (__builtin_add_overflow(total, kv.second, &total)) { set_error(ERR_INVALID_DATA); return FALSE; }
+        }
+        for (const auto &kv : dit->second.deletes) {
+            if (__builtin_add_overflow(total, kv.second, &total)) { set_error(ERR_INVALID_DATA); return FALSE; }
+        }
     }
     *space_req = total;
     set_error(0);
@@ -4981,10 +4985,15 @@ WINAPI BOOL tt_SetupSetNonInteractiveMode(BOOL flag)
 
 WINAPI BOOL tt_SetupGetFileQueueFlags(void *h, DWORD *flags_out)
 {
-    tt::ScopedLock l(queues_lock);
-    if (!queues.count((Queue *)h)) { set_error(ERR_INVALID_HANDLE); return FALSE; }
-    if (!flags_out || !tt_mem_writable(flags_out, sizeof(DWORD))) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
-    *flags_out = ((Queue *)h)->flags.load(std::memory_order_acquire);
+    bool out_ok = flags_out && tt_mem_writable(flags_out, sizeof(DWORD));
+    DWORD val = 0;
+    {
+        tt::ScopedLock l(queues_lock);
+        if (!queues.count((Queue *)h)) { set_error(ERR_INVALID_HANDLE); return FALSE; }
+        if (!out_ok) { set_error(ERR_INVALID_PARAMETER); return FALSE; }
+        val = ((Queue *)h)->flags.load(std::memory_order_acquire);
+    }
+    *flags_out = val;
     set_error(0);
     return TRUE;
 }
@@ -5794,16 +5803,27 @@ WINAPI BOOL tt_StringTableStringFromIdEx(void *h, DWORD id, WCHAR *buf, DWORD *b
     if (!buflen || !tt_mem_writable(buflen, sizeof(DWORD))) return FALSE;
     DWORD cap = *buflen;
     if (!h) { *buflen = 0; return FALSE; }
-    tt::ScopedLock l(g_st_lock);
-    SetupStringTable *t = (SetupStringTable *)h;
-    if (!g_st_tables.count(t)) { *buflen = 0; return FALSE; }
-    size_t wlen = 0;
-    if (!st_valid_id(t, id, &wlen)) { *buflen = 0; return FALSE; }
-    size_t need_bytes = (wlen + 1) * sizeof(WCHAR);
+    size_t need_bytes = 0;
+    std::vector<char> copy;
+    bool valid = false;
+    {
+        tt::ScopedLock l(g_st_lock);
+        SetupStringTable *t = (SetupStringTable *)h;
+        size_t wlen = 0;
+        if (g_st_tables.count(t) && st_valid_id(t, id, &wlen)) {
+            valid = true;
+            need_bytes = (wlen + 1) * sizeof(WCHAR);
+            if (buf && cap >= need_bytes) {
+                const char *src = t->data + id + sizeof(uint32_t);
+                copy.assign(src, src + need_bytes);
+            }
+        }
+    }
+    if (!valid) { *buflen = 0; return FALSE; }
     *buflen = (DWORD)need_bytes;
     if (!buf || cap < need_bytes) return FALSE;
     if (!tt_mem_writable(buf, need_bytes)) return FALSE;
-    memcpy(buf, t->data + id + sizeof(uint32_t), need_bytes);
+    memcpy(buf, copy.data(), need_bytes);
     return TRUE;
 }
 

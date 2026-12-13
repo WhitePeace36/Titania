@@ -1198,3 +1198,15 @@ tests/wave_880b.c         ^wave_880b\b
 src/kernel32_ext.cpp      ^(kernelext|vm|siblings_545|wave_880b)\b
 src/threadpool.cpp        ^(threads|iocp|wave_880b)\b
 src/kernel32_p3_ext.cpp   ^(p3_kernel_453|wave_880b)\b
+
+# Wave 881 (Schannel lock-free atomic slot table + Class B Tier 2 + 3 test alignments)
+tests/wave_881.c          ^wave_881\b
+src/schannel.cpp          ^(schannel|winhttp|wininet|wave_873|wave_877|wave_881)\b
+src/msxml.cpp             ^(msxml|wave_881)\b
+src/dbghelp.cpp           ^(dbghelp|wave_881)\b
+src/esent.cpp             ^(wave_881)\b
+src/pdh.cpp               ^(wave_881)\b
+src/setupapi_inf.cpp      ^(setupapi|wave_881)\b
+src/comctl32.cpp          ^(comctl32|wave_881)\b
+src/powrprof.cpp          ^(wave_881)\b
+src/mscms.cpp             ^(wave_881)\b

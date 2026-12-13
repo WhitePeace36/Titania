@@ -586,21 +586,20 @@ static WINAPI LONG tt_JetCreateInstanceA(ULONG_PTR *pinstance, const char *szIns
 static WINAPI LONG tt_JetSetSystemParameterW(ULONG_PTR *pinstance, ULONG_PTR sesid, ULONG paramid, ULONG_PTR lParam, const WCHAR *szParam)
 {
     (void)sesid;
-    tt::ScopedLock lk(g_ese_lock);
+    ULONG_PTR inst_val = 0;
+    if (pinstance) {
+        if (!tt_mem_readable(pinstance, sizeof(*pinstance)))
+            return JET_errInvalidParameter;
+        inst_val = *pinstance;
+    }
     std::string sval = szParam ? wstr_to_utf8(szParam) : std::string();
-    if (!pinstance) {
+    tt::ScopedLock lk(g_ese_lock);
+    if (!pinstance || inst_val == 0) {
         g_global_num_params[paramid] = lParam;
         if (szParam) g_global_str_params[paramid] = sval;
         return JET_errSuccess;
     }
-    if (!tt_mem_readable(pinstance, sizeof(*pinstance)))
-        return JET_errInvalidParameter;
-    if (*pinstance == 0) {
-        g_global_num_params[paramid] = lParam;
-        if (szParam) g_global_str_params[paramid] = sval;
-        return JET_errSuccess;
-    }
-    EseInstance *inst = find_instance(*pinstance);
+    EseInstance *inst = find_instance(inst_val);
     if (!inst) return JET_errInvalidInstance;
     inst->num_params[paramid] = lParam;
     if (szParam) inst->str_params[paramid] = sval;
@@ -610,25 +609,35 @@ static WINAPI LONG tt_JetSetSystemParameterW(ULONG_PTR *pinstance, ULONG_PTR ses
 static WINAPI LONG tt_JetGetSystemParameterW(ULONG_PTR instance, ULONG_PTR sesid, ULONG paramid, ULONG_PTR *plParam, WCHAR *szParam, ULONG cbMax)
 {
     (void)sesid;
-    tt::ScopedLock lk(g_ese_lock);
-    const std::map<ULONG, ULONG_PTR> *nm = &g_global_num_params;
-    const std::map<ULONG, std::string> *sm = &g_global_str_params;
-    if (instance != 0) {
-        EseInstance *inst = find_instance(instance);
-        if (!inst) return JET_errInvalidInstance;
-        nm = &inst->num_params;
-        sm = &inst->str_params;
+    bool pl_ok = !plParam || tt_mem_writable(plParam, sizeof(*plParam));
+    bool want_sz = szParam && cbMax >= sizeof(WCHAR);
+    bool sz_ok = !want_sz || tt_mem_writable(szParam, cbMax);
+    ULONG_PTR num_val = 0;
+    std::string str_val;
+    {
+        tt::ScopedLock lk(g_ese_lock);
+        const std::map<ULONG, ULONG_PTR> *nm = &g_global_num_params;
+        const std::map<ULONG, std::string> *sm = &g_global_str_params;
+        if (instance != 0) {
+            EseInstance *inst = find_instance(instance);
+            if (!inst) return JET_errInvalidInstance;
+            nm = &inst->num_params;
+            sm = &inst->str_params;
+        }
+        if (plParam) {
+            if (!pl_ok) return JET_errInvalidParameter;
+            auto it = nm->find(paramid);
+            num_val = (it != nm->end()) ? it->second : 0;
+        }
+        if (want_sz) {
+            if (!sz_ok) return JET_errInvalidParameter;
+            auto it = sm->find(paramid);
+            if (it != sm->end()) str_val = it->second;
+        }
     }
-    if (plParam) {
-        if (!tt_mem_writable(plParam, sizeof(*plParam))) return JET_errInvalidParameter;
-        auto it = nm->find(paramid);
-        *plParam = (it != nm->end()) ? it->second : 0;
-    }
-    if (szParam && cbMax >= sizeof(WCHAR)) {
-        if (!tt_mem_writable(szParam, cbMax)) return JET_errInvalidParameter;
-        auto it = sm->find(paramid);
-        std::string s = (it != sm->end()) ? it->second : std::string();
-        WCHAR *w = tt_a2w(s.c_str(), -1, 65001);
+    if (plParam) *plParam = num_val;
+    if (want_sz) {
+        WCHAR *w = tt_a2w(str_val.c_str(), -1, 65001);
         size_t chars = w ? tt_wcslen(w) : 0;
         size_t max_chars = cbMax / sizeof(WCHAR) - 1;
         size_t copy = std::min(chars, max_chars);
@@ -643,42 +652,51 @@ static WINAPI LONG tt_JetGetSystemParameterW(ULONG_PTR instance, ULONG_PTR sesid
 static WINAPI LONG tt_JetInit2(ULONG_PTR *pinstance, ULONG grbit)
 {
     (void)grbit;
-    tt::ScopedLock lk(g_ese_lock);
-    if (!pinstance) {
-        /* Default implicit instance accessible via handle 0 (legacy JetInit(NULL) pattern) */
-        EseInstance *existing = find_instance(0);
-        if (existing) {
-            if (existing->initialized) return JET_errAlreadyInitialized;
-            existing->initialized = true;
+    ULONG_PTR in_inst = 0;
+    if (pinstance) {
+        if (!tt_mem_writable(pinstance, sizeof(*pinstance)))
+            return JET_errInvalidParameter;
+        in_inst = *pinstance;
+    }
+    ULONG_PTR out_inst = 0;
+    bool write_out = false;
+    {
+        tt::ScopedLock lk(g_ese_lock);
+        if (!pinstance) {
+            /* Default implicit instance accessible via handle 0 (legacy JetInit(NULL) pattern) */
+            EseInstance *existing = find_instance(0);
+            if (existing) {
+                if (existing->initialized) return JET_errAlreadyInitialized;
+                existing->initialized = true;
+                return JET_errSuccess;
+            }
+            auto inst = std::make_unique<EseInstance>();
+            inst->handle = 0;
+            inst->name = "default";
+            inst->initialized = true;
+            inst->num_params = g_global_num_params;
+            inst->str_params = g_global_str_params;
+            g_instances[0] = std::move(inst);
             return JET_errSuccess;
         }
-        auto inst = std::make_unique<EseInstance>();
-        inst->handle = 0;
-        inst->name = "default";
-        inst->initialized = true;
-        inst->num_params = g_global_num_params;
-        inst->str_params = g_global_str_params;
-        g_instances[0] = std::move(inst);
-        return JET_errSuccess;
+        if (in_inst == 0) {
+            auto inst = std::make_unique<EseInstance>();
+            inst->handle = g_next_inst++;
+            inst->name = "default";
+            inst->initialized = true;
+            inst->num_params = g_global_num_params;
+            inst->str_params = g_global_str_params;
+            out_inst = inst->handle;
+            g_instances[out_inst] = std::move(inst);
+            write_out = true;
+        } else {
+            EseInstance *inst = find_instance(in_inst);
+            if (!inst) return JET_errInvalidInstance;
+            if (inst->initialized) return JET_errAlreadyInitialized;
+            inst->initialized = true;
+        }
     }
-    if (!tt_mem_writable(pinstance, sizeof(*pinstance)))
-        return JET_errInvalidParameter;
-    if (*pinstance == 0) {
-        auto inst = std::make_unique<EseInstance>();
-        inst->handle = g_next_inst++;
-        inst->name = "default";
-        inst->initialized = true;
-        inst->num_params = g_global_num_params;
-        inst->str_params = g_global_str_params;
-        ULONG_PTR h = inst->handle;
-        g_instances[h] = std::move(inst);
-        *pinstance = h;
-        return JET_errSuccess;
-    }
-    EseInstance *inst = find_instance(*pinstance);
-    if (!inst) return JET_errInvalidInstance;
-    if (inst->initialized) return JET_errAlreadyInitialized;
-    inst->initialized = true;
+    if (write_out) *pinstance = out_inst;
     return JET_errSuccess;
 }
 
@@ -1364,6 +1382,17 @@ static WINAPI LONG tt_JetGetTableColumnInfoW(ULONG_PTR sesid, ULONG_PTR tableid,
 {
     if (!pvResult || !cbMax || !tt_mem_writable(pvResult, cbMax))
         return JET_errInvalidParameter;
+    bool colid_ok = false, cname_ok = false;
+    ULONG in_cid = 0;
+    std::string in_cname;
+    if (InfoLevel == JET_ColInfoByColid_) {
+        colid_ok = szColumnName && tt_mem_readable(szColumnName, sizeof(ULONG));
+        if (colid_ok) memcpy(&in_cid, szColumnName, sizeof(ULONG));
+    } else if (InfoLevel == JET_ColInfo_ || InfoLevel == JET_ColInfoBase_) {
+        size_t cnlen = 0;
+        cname_ok = szColumnName && tt_safe_wcsnlen(szColumnName, 65536, &cnlen) && cnlen < 65536;
+        if (cname_ok) in_cname = wstr_to_utf8(szColumnName);
+    }
 
     tt::ScopedLock lk(g_ese_lock);
     EseInstance *inst = nullptr;
@@ -1380,13 +1409,11 @@ static WINAPI LONG tt_JetGetTableColumnInfoW(ULONG_PTR sesid, ULONG_PTR tableid,
         if (cbMax < sizeof(JET_COLUMNDEF_)) return JET_errInvalidBufferSize;
         ColumnDef *col = nullptr;
         if (InfoLevel == JET_ColInfoByColid_) {
-            if (!szColumnName || !tt_mem_readable(szColumnName, sizeof(ULONG)))
-                return JET_errInvalidParameter;
-            ULONG cid = *(const ULONG *)szColumnName;
-            col = find_col_by_id(*t, cid);
+            if (!colid_ok) return JET_errInvalidParameter;
+            col = find_col_by_id(*t, in_cid);
         } else {
-            if (!szColumnName) return JET_errInvalidParameter;
-            col = find_col_by_name(*t, wstr_to_utf8(szColumnName));
+            if (!cname_ok) return JET_errInvalidParameter;
+            col = find_col_by_name(*t, in_cname);
         }
         if (!col) return JET_errColumnNotFound;
         JET_COLUMNDEF_ def = {};
@@ -1404,8 +1431,8 @@ static WINAPI LONG tt_JetGetTableColumnInfoW(ULONG_PTR sesid, ULONG_PTR tableid,
     }
     if (InfoLevel == JET_ColInfoBase_) {
         if (cbMax < sizeof(JET_COLUMNBASE_W_)) return JET_errInvalidBufferSize;
-        if (!szColumnName) return JET_errInvalidParameter;
-        ColumnDef *col = find_col_by_name(*t, wstr_to_utf8(szColumnName));
+        if (!cname_ok) return JET_errInvalidParameter;
+        ColumnDef *col = find_col_by_name(*t, in_cname);
         if (!col) return JET_errColumnNotFound;
         JET_COLUMNBASE_W_ base = {};
         base.cbStruct = sizeof(base);
@@ -2585,17 +2612,21 @@ static WINAPI LONG tt_JetPrereadKeys(ULONG_PTR sesid, ULONG_PTR tableid, const v
 static WINAPI LONG tt_JetGetBookmark(ULONG_PTR sesid, ULONG_PTR tableid, void *pvBookmark, ULONG cbMax, ULONG *pcbActual)
 {
     if (pcbActual && !tt_mem_writable(pcbActual, sizeof(ULONG))) return JET_errInvalidParameter;
-    tt::ScopedLock lk(g_ese_lock);
-    EseInstance *inst = nullptr;
-    if (!find_session(sesid, &inst) || !inst) return JET_errInvalidSesid;
-    auto cit = g_cursors.find(tableid);
-    if (cit == g_cursors.end() || cit->second->sesid != sesid) return JET_errInvalidTableId;
-    TableData *t = resolve_cursor_table(cit->second.get(), inst);
-    if (!t || cit->second->row_index < 0 || (size_t)cit->second->row_index >= t->rows.size()) return JET_errNoCurrentRecord;
-    ULONG id = t->rows[(size_t)cit->second->row_index].id;
+    bool bm_ok = pvBookmark && cbMax >= sizeof(ULONG) && tt_mem_writable(pvBookmark, sizeof(ULONG));
+    ULONG id = 0;
+    {
+        tt::ScopedLock lk(g_ese_lock);
+        EseInstance *inst = nullptr;
+        if (!find_session(sesid, &inst) || !inst) return JET_errInvalidSesid;
+        auto cit = g_cursors.find(tableid);
+        if (cit == g_cursors.end() || cit->second->sesid != sesid) return JET_errInvalidTableId;
+        TableData *t = resolve_cursor_table(cit->second.get(), inst);
+        if (!t || cit->second->row_index < 0 || (size_t)cit->second->row_index >= t->rows.size()) return JET_errNoCurrentRecord;
+        id = t->rows[(size_t)cit->second->row_index].id;
+    }
     if (pcbActual) *pcbActual = sizeof(ULONG);
     if (!pvBookmark || cbMax < sizeof(ULONG)) return JET_errBufferTooSmall;
-    if (!tt_mem_writable(pvBookmark, sizeof(ULONG))) return JET_errInvalidParameter;
+    if (!bm_ok) return JET_errInvalidParameter;
     memcpy(pvBookmark, &id, sizeof(ULONG));
     return JET_errSuccess;
 }

@@ -23,6 +23,7 @@ void *tt_tls_get_x509_store(unsigned *out_gen);                                 
 #include <arpa/inet.h>
 #include <atomic>
 #include <ctype.h>
+#include <deque>
 #include <list>
 #include <openssl/crypto.h>
 #include <openssl/err.h>
@@ -86,12 +87,13 @@ struct ConnectionInfo { DWORD dwProtocol; DWORD aiCipher, dwCipherStrength, aiHa
 #define SP_PROT_TLS1_3_CLIENT 0x00002000
 
 namespace {
-constexpr ULONG_PTR CRED_MAGIC = 0x53434352, CTX_MAGIC = 0x53435458;
+constexpr uint32_t CRED_MAGIC_HI = 0x53430000u, CTX_MAGIC_HI = 0x53540000u;
 constexpr ULONG SSPI_SIG_SIZE = 4 + 32;     /* 4-byte LE fQOP + 32-byte HMAC-SHA256 */
 constexpr ULONG NTLM_TRAILER_SIZE = 4 + 12 + 16; /* 4-byte LE fQOP + 12-byte GCM IV + 16-byte GCM tag */
-struct sch_cred { std::atomic<int> refs{1}; SSL_CTX *ssl_ctx = nullptr; unsigned raw_gen = 0, eff_gen = 0; bool manual = false, no_reconnect = false; int min_ver = 0, max_ver = 0; bool ntlm = false; ULONG cred_use = 0; };
+struct sch_cred { uint32_t slot_idx = UINT32_MAX; SecHandle handle = {}; SSL_CTX *ssl_ctx = nullptr; unsigned raw_gen = 0, eff_gen = 0; bool manual = false, no_reconnect = false; int min_ver = 0, max_ver = 0; bool ntlm = false; ULONG cred_use = 0; };
 struct sch_ctx {
-    std::atomic<int> refs{1};
+    uint32_t slot_idx = UINT32_MAX;
+    SecHandle handle = {};
     SSL *ssl = nullptr; BIO *rb = nullptr, *wb = nullptr;
     /* one call on the connection at a time: OpenSSL forbids concurrent use of one SSL, and .NET's SslStream
      * encrypts and decrypts on two threads at once (bug: dropped HTTP/2 and WebSocket connections) */
@@ -375,19 +377,15 @@ static SSL_CTX *get_shared_ssl_ctx(int min_ver, int max_ver, unsigned *out_raw_g
     if (out_eff_gen) *out_eff_gen = ret_eff;
     return ret;
 }
-static pthread_mutex_t live_lock = PTHREAD_MUTEX_INITIALIZER;
-static std::unordered_set<sch_cred *> live_creds;
-static std::unordered_set<sch_ctx *> live_ctxs;
-
-static void cred_unref(sch_cred *c)
+static void cred_destroy(sch_cred *c)
 {
-    if (!c || c->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+    if (!c) return;
     if (c->ssl_ctx) SSL_CTX_free(c->ssl_ctx);   /* reference-counted: live contexts keep it */
     delete c;
 }
-static void ctx_unref(sch_ctx *c)
+static void ctx_destroy(sch_ctx *c)
 {
-    if (!c || c->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) return;
+    if (!c) return;
     if (c->ssl) {
         if (ssl_ex_idx >= 0) SSL_set_ex_data(c->ssl, ssl_ex_idx, nullptr);
         /* Programs often close the socket without a close_notify (ApplyControlToken(SCHANNEL_SHUTDOWN)), and
@@ -402,6 +400,126 @@ static void ctx_unref(sch_ctx *c)
     explicit_bzero(c->sign_key, sizeof c->sign_key);
     pthread_mutex_destroy(&c->lock);
     delete c;
+}
+
+/* Lock-free atomic slot table: state packs (gen:32 | LIVE:1 | refs:31) in the slot itself so hot
+ * get()/remove() never lock a mutex and never dereference a freed object before holding a ref.
+ * shortcut: capped at 65,534 concurrent live handles per table; raise MAX_CHUNKS if ever exceeded. */
+template <class T, uint32_t MAGIC_HI, void (*Destroy)(T *)> struct HandleTable {
+    static constexpr uint32_t CHUNK_BITS = 8, CHUNK_SIZE = 1u << CHUNK_BITS, CHUNK_MASK = CHUNK_SIZE - 1;
+    static constexpr uint32_t MAX_CHUNKS = 256, MAX_SLOTS = (MAX_CHUNKS * CHUNK_SIZE) - 1;
+    static constexpr uint64_t LIVE_BIT = 1ull << 31, REF_MASK = LIVE_BIT - 1;
+    struct Slot { std::atomic<uint64_t> state{0}; T *ptr = nullptr; };
+
+    std::atomic<Slot *> chunks[MAX_CHUNKS]{};
+    pthread_mutex_t alloc_lock = PTHREAD_MUTEX_INITIALIZER;
+    uint32_t next_idx = 1;   /* 1..65534: dwLower is never 0 or ~0 on 32-bit or 64-bit */
+    std::deque<uint32_t> free_list;
+
+    static SecHandle encode(uint32_t idx, uint32_t gen)
+    {
+        return { (ULONG_PTR)((idx & 0xFFFFu) | ((gen & 0xFFFFu) << 16)),
+                 (ULONG_PTR)(MAGIC_HI | ((gen >> 16) & 0xFFFFu)) };
+    }
+    static bool decode(SecHandle h, uint32_t *out_idx, uint32_t *out_gen)
+    {
+        if ((uint64_t)h.dwLower > 0xFFFFFFFFull || (uint64_t)h.dwUpper > 0xFFFFFFFFull) return false;
+        uint32_t lo = (uint32_t)h.dwLower, hi = (uint32_t)h.dwUpper;
+        if ((hi & 0xFFFF0000u) != MAGIC_HI) return false;
+        uint32_t idx = lo & 0xFFFFu;
+        uint32_t gen = (lo >> 16) | ((hi & 0xFFFFu) << 16);
+        if (idx == 0 || idx >= MAX_SLOTS || gen == 0) return false;
+        *out_idx = idx; *out_gen = gen;
+        return true;
+    }
+    bool insert(T *obj, SecHandle *out_h, uint32_t init_refs = 1)
+    {
+        tt::ScopedLock l(alloc_lock);
+        uint32_t idx = 0;
+        if (!free_list.empty()) { idx = free_list.front(); free_list.pop_front(); }
+        else if (next_idx < MAX_SLOTS) idx = next_idx++;
+        else return false;
+        uint32_t ci = idx >> CHUNK_BITS;
+        Slot *chunk = chunks[ci].load(std::memory_order_relaxed);
+        if (!chunk) {
+            chunk = new (std::nothrow) Slot[CHUNK_SIZE]();
+            if (!chunk) { free_list.push_back(idx); return false; }
+            chunks[ci].store(chunk, std::memory_order_release);
+        }
+        Slot &s = chunk[idx & CHUNK_MASK];
+        uint32_t gen = (uint32_t)(s.state.load(std::memory_order_relaxed) >> 32) + 1u;
+        if (!gen) gen = 1u;
+        s.ptr = obj;
+        obj->slot_idx = idx;
+        obj->handle = encode(idx, gen);
+        s.state.store(((uint64_t)gen << 32) | LIVE_BIT | (uint64_t)init_refs, std::memory_order_release);
+        *out_h = obj->handle;
+        return true;
+    }
+    T *get(SecHandle h)
+    {
+        uint32_t idx = 0, gen = 0;
+        if (!decode(h, &idx, &gen)) return nullptr;
+        Slot *chunk = chunks[idx >> CHUNK_BITS].load(std::memory_order_acquire);
+        if (!chunk) return nullptr;
+        Slot &s = chunk[idx & CHUNK_MASK];
+        uint64_t st = s.state.load(std::memory_order_acquire);
+        for (;;) {
+            if ((uint32_t)(st >> 32) != gen || !(st & LIVE_BIT)) return nullptr;
+            uint32_t refs = (uint32_t)(st & REF_MASK);
+            if (refs == 0 || refs >= REF_MASK) return nullptr;
+            if (s.state.compare_exchange_weak(st, st + 1, std::memory_order_acquire, std::memory_order_relaxed))
+                return s.ptr;
+        }
+    }
+    bool remove(SecHandle h)
+    {
+        uint32_t idx = 0, gen = 0;
+        if (!decode(h, &idx, &gen)) return false;
+        Slot *chunk = chunks[idx >> CHUNK_BITS].load(std::memory_order_acquire);
+        if (!chunk) return false;
+        Slot &s = chunk[idx & CHUNK_MASK];
+        uint64_t st = s.state.load(std::memory_order_acquire);
+        for (;;) {
+            if ((uint32_t)(st >> 32) != gen || !(st & LIVE_BIT)) return false;
+            uint64_t next = (st & ~LIVE_BIT) - 1;
+            if (s.state.compare_exchange_weak(st, next, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                if ((next & REF_MASK) == 0) reclaim(idx, s);
+                return true;
+            }
+        }
+    }
+    void unref(uint32_t idx)
+    {
+        Slot *chunk = chunks[idx >> CHUNK_BITS].load(std::memory_order_acquire);
+        Slot &s = chunk[idx & CHUNK_MASK];
+        uint64_t prev = s.state.fetch_sub(1, std::memory_order_acq_rel);
+        if ((prev & REF_MASK) == 1) reclaim(idx, s);
+    }
+    void reclaim(uint32_t idx, Slot &s)
+    {
+        T *p = s.ptr;
+        s.ptr = nullptr;
+        Destroy(p);
+        tt::ScopedLock l(alloc_lock);
+        free_list.push_back(idx);
+    }
+};
+
+static HandleTable<sch_cred, CRED_MAGIC_HI, cred_destroy> cred_table;
+static HandleTable<sch_ctx, CTX_MAGIC_HI, ctx_destroy> ctx_table;
+
+static void cred_unref(sch_cred *c)
+{
+    if (!c) return;
+    if (c->slot_idx != UINT32_MAX) cred_table.unref(c->slot_idx);
+    else cred_destroy(c);
+}
+static void ctx_unref(sch_ctx *c)
+{
+    if (!c) return;
+    if (c->slot_idx != UINT32_MAX) ctx_table.unref(c->slot_idx);
+    else ctx_destroy(c);
 }
 template <class T, void (*Unref)(T *)> struct sch_ref {
     T *p = nullptr;
@@ -421,23 +539,14 @@ using ctx_ref = sch_ref<sch_ctx, ctx_unref>;
 cred_ref get_cred(SecHandle *h)
 {
     if (!h || !tt_mem_readable(h, sizeof(SecHandle))) return {};
-    tt::ScopedLock l(live_lock);
-    if (h->dwUpper != CRED_MAGIC) return {};
-    auto it = live_creds.find((sch_cred *)h->dwLower);
-    if (it == live_creds.end()) return {};
-    (*it)->refs.fetch_add(1, std::memory_order_relaxed);
-    return cred_ref(*it);
+    SecHandle copy = *h;
+    return cred_ref(cred_table.get(copy));
 }
 ctx_ref get_ctx(SecHandle *h)
 {
     if (!h || !tt_mem_readable(h, sizeof(SecHandle))) return {};
     SecHandle copy = *h;
-    if (copy.dwUpper != CTX_MAGIC) return {};
-    tt::ScopedLock l(live_lock);
-    auto it = live_ctxs.find((sch_ctx *)copy.dwLower);
-    if (it == live_ctxs.end()) return {};
-    (*it)->refs.fetch_add(1, std::memory_order_relaxed);
-    return ctx_ref(*it);
+    return ctx_ref(ctx_table.get(copy));
 }
 ULONG btype(const SecBuffer &b) { return b.BufferType & 0x0FFFFFFF; }
 SecBuffer *find(SecBufferDesc *d, ULONG type) { if (d && d->pBuffers) for (ULONG i = 0; i < d->cBuffers; i++) if (btype(d->pBuffers[i]) == type) return &d->pBuffers[i]; return nullptr; }
@@ -559,13 +668,14 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
         if (!c) return SEC_E_INSUFFICIENT_MEMORY;
         c->ntlm = allow_inbound;
         c->cred_use = use & 3u;
-        { tt::ScopedLock l(live_lock); live_creds.insert(c); }
-        out->dwLower = (ULONG_PTR)c; out->dwUpper = CRED_MAGIC;
+        SecHandle nh{};
+        if (!cred_table.insert(c, &nh)) { cred_destroy(c); return SEC_E_INSUFFICIENT_MEMORY; }
+        *out = nh;
         if (expiry && tt_mem_writable(expiry, sizeof(*expiry))) *expiry = 0x7FFFFFFFFFFFFFFFll;
         return SEC_E_OK;
     }
     if (!is_schannel(package)) { TT_TRACE("Schannel: AcquireCredentialsHandle(%s): unsupported package\n", package.c_str()); return SEC_E_SECPKG_NOT_FOUND; }
-    if (!out) return SEC_E_INVALID_PARAMETER;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return SEC_E_INVALID_PARAMETER;
     if (!(use & 2 /* SECPKG_CRED_OUTBOUND */)) { TT_FIXME("Schannel: server credentials not implemented\n"); return SEC_E_NO_CREDENTIALS; }
     DWORD flags = 0, protocols = 0;
     if (auth) {
@@ -598,8 +708,9 @@ SECURITY_STATUS acquire(const std::string &package, ULONG use, void *auth, SecHa
     }
     c->ssl_ctx = get_shared_ssl_ctx(c->min_ver, c->max_ver, &c->raw_gen, &c->eff_gen);
     if (!c->ssl_ctx) { delete c; return SEC_E_INTERNAL_ERROR; }
-    { tt::ScopedLock l(live_lock); live_creds.insert(c); }
-    out->dwLower = (ULONG_PTR)c; out->dwUpper = CRED_MAGIC;
+    SecHandle nh{};
+    if (!cred_table.insert(c, &nh)) { cred_destroy(c); return SEC_E_INSUFFICIENT_MEMORY; }
+    *out = nh;
     if (expiry) *expiry = 0x7FFFFFFFFFFFFFFFll;
     TT_TRACE("Schannel: credentials (TLS %x-%x, %s validation)\n", c->min_ver, c->max_ver, c->manual ? "manual" : "automatic");
     return SEC_E_OK;
@@ -692,8 +803,9 @@ SECURITY_STATUS ntlm_client_init(sch_cred *cr, ctx_ref &c, SecHandle *ctx, ULONG
         nc->ntlm = true;
         nc->ntlm_stage = 1;
         nc->ntlm_flags = m.flags;
-        { tt::ScopedLock l(live_lock); live_ctxs.insert(nc); }
-        newctx->dwLower = (ULONG_PTR)nc; newctx->dwUpper = CTX_MAGIC;
+        SecHandle nh{};
+        if (!ctx_table.insert(nc, &nh)) { ctx_destroy(nc); return SEC_E_INSUFFICIENT_MEMORY; }
+        *newctx = nh;
         if (attr && tt_mem_writable(attr, sizeof *attr))
             *attr = req & (4 | 8 | 0x10 | ISC_REQ_ALLOCATE_MEMORY | 0x800 /* CONNECTION */ | 0x10000);
         return SEC_I_CONTINUE_NEEDED;
@@ -753,7 +865,7 @@ SECURITY_STATUS ntlm_client_init(sch_cred *cr, ctx_ref &c, SecHandle *ctx, ULONG
     }
     explicit_bzero(sess_key, sizeof sess_key);
     if (newctx && newctx != ctx && tt_mem_writable(newctx, sizeof *newctx)) {
-        newctx->dwLower = (ULONG_PTR)c.get(); newctx->dwUpper = CTX_MAGIC;
+        *newctx = c->handle;
     }
     if (attr && tt_mem_writable(attr, sizeof *attr))
         *attr = req & (4 | 8 | 0x10 | ISC_REQ_ALLOCATE_MEMORY | 0x800 /* CONNECTION */ | 0x10000);
@@ -803,8 +915,9 @@ SECURITY_STATUS ntlm_server_accept(SecHandle *cred, SecHandle *ctx, SecBufferDes
         nc->ntlm_stage = 1;
         nc->ntlm_flags = flags;
         memcpy(nc->ntlm_challenge, chal, sizeof chal);
-        { tt::ScopedLock l(live_lock); live_ctxs.insert(nc); }
-        newctx->dwLower = (ULONG_PTR)nc; newctx->dwUpper = CTX_MAGIC;
+        SecHandle nh{};
+        if (!ctx_table.insert(nc, &nh)) { ctx_destroy(nc); return SEC_E_INSUFFICIENT_MEMORY; }
+        *newctx = nh;
         if (attr && tt_mem_writable(attr, sizeof *attr))
             *attr = req & (4 | 8 | 0x10 | ISC_REQ_ALLOCATE_MEMORY | 0x800 /* CONNECTION */ | 0x20000 /* ASC_REQ_INTEGRITY */);
         return SEC_I_CONTINUE_NEEDED;
@@ -856,7 +969,7 @@ SECURITY_STATUS ntlm_server_accept(SecHandle *cred, SecHandle *ctx, SecBufferDes
         }
     }
     if (newctx && newctx != ctx && tt_mem_writable(newctx, sizeof *newctx)) {
-        newctx->dwLower = (ULONG_PTR)c.get(); newctx->dwUpper = CTX_MAGIC;
+        *newctx = c->handle;
     }
     if (attr && tt_mem_writable(attr, sizeof *attr))
         *attr = req & (4 | 8 | 0x10 | 0x800 /* CONNECTION */ | 0x20000 /* ASC_REQ_INTEGRITY */);
@@ -1032,13 +1145,13 @@ SECURITY_STATUS initialize(SecHandle *cred, SecHandle *ctx, const std::string &t
             free_chain(chain);
         }
         if (newctx) {
-            nc->refs.store(2, std::memory_order_relaxed);   /* table ref + caller ref */
-            { tt::ScopedLock l(live_lock); live_ctxs.insert(nc); }
-            newctx->dwLower = (ULONG_PTR)nc; newctx->dwUpper = CTX_MAGIC;
+            SecHandle nh{};
+            if (!ctx_table.insert(nc, &nh, 2)) { ctx_destroy(nc); return SEC_E_INSUFFICIENT_MEMORY; }
+            *newctx = nh;
         }
         c = ctx_ref(nc);
         TT_TRACE("Schannel: handshake with %s\n", target.c_str());
-    } else if (newctx && newctx != ctx) { newctx->dwLower = (ULONG_PTR)c.get(); newctx->dwUpper = CTX_MAGIC; }
+    } else if (newctx && newctx != ctx) { *newctx = c->handle; }
     tt::ScopedLock l(c->lock);
 
     SecBuffer *tin = find(in, SECBUFFER_TOKEN);
@@ -1431,18 +1544,10 @@ static WINAPI SECURITY_STATUS tt_AcquireCredentialsHandleA(const char *principal
 static WINAPI SECURITY_STATUS tt_FreeCredentialsHandle(SecHandle *h)
 {
     if (!h || !tt_mem_readable(h, sizeof(SecHandle)) || !tt_mem_writable(h, sizeof(SecHandle))) return SEC_E_INVALID_HANDLE;
-    sch_cred *c = nullptr;
-    {
-        tt::ScopedLock l(live_lock);
-        if (h->dwUpper != CRED_MAGIC) return SEC_E_INVALID_HANDLE;
-        auto it = live_creds.find((sch_cred *)h->dwLower);
-        if (it == live_creds.end()) return SEC_E_INVALID_HANDLE;
-        c = *it;
-        live_creds.erase(it);
-        h->dwUpper = 0;
-        h->dwLower = 0;
-    }
-    cred_unref(c);
+    SecHandle copy = *h;
+    if (!cred_table.remove(copy)) return SEC_E_INVALID_HANDLE;
+    h->dwUpper = 0;
+    h->dwLower = 0;
     return SEC_E_OK;
 }
 static SECURITY_STATUS query_cred(SecHandle *h, ULONG attr, void *buf, bool wide)
@@ -1532,18 +1637,9 @@ static WINAPI SECURITY_STATUS tt_DeleteSecurityContext(SecHandle *h)
     if (!h || !tt_mem_readable(h, sizeof(SecHandle)) || !tt_mem_writable(h, sizeof(SecHandle))) return SEC_E_INVALID_HANDLE;
     SecHandle copy = *h;
     if (copy.dwUpper == 0 && copy.dwLower == 0) return SEC_E_OK;
-    if (copy.dwUpper != CTX_MAGIC) return SEC_E_INVALID_HANDLE;
-    sch_ctx *c = nullptr;
-    {
-        tt::ScopedLock l(live_lock);
-        auto it = live_ctxs.find((sch_ctx *)copy.dwLower);
-        if (it == live_ctxs.end()) return SEC_E_INVALID_HANDLE;
-        c = *it;
-        live_ctxs.erase(it);
-    }
+    if (!ctx_table.remove(copy)) return SEC_E_INVALID_HANDLE;
     h->dwUpper = ~(ULONG_PTR)0;
     h->dwLower = ~(ULONG_PTR)0;
-    ctx_unref(c);
     return SEC_E_OK;
 }
 static WINAPI SECURITY_STATUS tt_ApplyControlToken(SecHandle *h, SecBufferDesc *in)
@@ -1935,9 +2031,9 @@ static SECURITY_STATUS import_context_impl(const std::string &pkg, SecBuffer *pP
             return SEC_E_INVALID_TOKEN;
         }
     }
-    { tt::ScopedLock l(live_lock); live_ctxs.insert(c); }
-    phContext->dwLower = (ULONG_PTR)c;
-    phContext->dwUpper = CTX_MAGIC;
+    SecHandle nh{};
+    if (!ctx_table.insert(c, &nh)) { ctx_destroy(c); return SEC_E_INSUFFICIENT_MEMORY; }
+    *phContext = nh;
     return SEC_E_OK;
 }
 static WINAPI SECURITY_STATUS tt_ImportSecurityContextW(const WCHAR *pkg, SecBuffer *packed, void *tok, SecHandle *out)

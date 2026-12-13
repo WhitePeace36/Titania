@@ -930,109 +930,132 @@ void fill_line_entry(IMAGEHLP_LINEW_ *dst, const line_entry &e, size_t idx)
 template <class LineT>
 BOOL line_from_addr_t(HANDLE process, DWORD64 addr, DWORD *disp, LineT *line)
 {
-    tt::ScopedLock l(sym_lock);
-    sym_process *p = find_proc(process);
-    if (!p) return FALSE;
-    if (!line || !tt_mem_writable(line, sizeof(*line))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    if (disp && !tt_mem_writable(disp, sizeof(*disp))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    if (line->SizeOfStruct != sizeof(*line)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    module_info *m = module_at(p, addr);
-    if (!m) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
-    load_pdb(p, *m);
-    if (m->lines.empty()) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
-    auto it = std::upper_bound(m->lines.begin(), m->lines.end(), addr,
-                               [](DWORD64 a, const line_entry &e) { return a < e.addr; });
-    if (it == m->lines.begin()) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
-    --it;
-    size_t idx = (size_t)(it - m->lines.begin());
-    fill_line_entry(line, *it, idx);
-    if (disp) *disp = (DWORD)(addr - it->addr);
+    bool line_ok = line && tt_mem_writable(line, sizeof(*line));
+    DWORD in_sz = line_ok ? line->SizeOfStruct : 0;
+    bool disp_ok = !disp || tt_mem_writable(disp, sizeof(*disp));
+    LineT out{};
+    out.SizeOfStruct = sizeof(out);
+    DWORD out_disp = 0;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        if (!line_ok || !disp_ok || in_sz != sizeof(*line)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        module_info *m = module_at(p, addr);
+        if (!m) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+        load_pdb(p, *m);
+        if (m->lines.empty()) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+        auto it = std::upper_bound(m->lines.begin(), m->lines.end(), addr,
+                                   [](DWORD64 a, const line_entry &e) { return a < e.addr; });
+        if (it == m->lines.begin()) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+        --it;
+        size_t idx = (size_t)(it - m->lines.begin());
+        fill_line_entry(&out, *it, idx);
+        out_disp = (DWORD)(addr - it->addr);
+    }
+    *line = out;
+    if (disp) *disp = out_disp;
     return TRUE;
 }
 
 template <class LineT>
 BOOL line_from_name_t(HANDLE process, const char *mod_name, const char *file_name, DWORD line_num, LONG *disp, LineT *line)
 {
-    tt::ScopedLock l(sym_lock);
-    sym_process *p = find_proc(process);
-    if (!p) return FALSE;
-    if (!file_name || !*file_name || !line || !tt_mem_writable(line, sizeof(*line))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER_);
-        return FALSE;
-    }
-    if (disp && !tt_mem_writable(disp, sizeof(*disp))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    if (line->SizeOfStruct != sizeof(*line)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-
-    bool mod_matched = !(mod_name && *mod_name);
-    const line_entry *best = nullptr;
-    size_t best_idx = 0;
-    DWORD best_delta = UINT32_MAX;
-    for (auto &m : p->mods) {
-        if (mod_name && *mod_name && strcasecmp(m.name.c_str(), mod_name) != 0) continue;
-        mod_matched = true;
-        load_pdb(p, m);
-        for (size_t i = 0; i < m.lines.size(); i++) {
-            const line_entry &e = m.lines[i];
-            if (!paths_match_srcsrv(e.file, file_name)) continue;
-            if (e.line_num >= line_num) {
-                DWORD d = e.line_num - line_num;
-                if (d < best_delta) { best_delta = d; best = &e; best_idx = i; if (!d) break; }
-            }
+    bool line_ok = line && tt_mem_writable(line, sizeof(*line));
+    DWORD in_sz = line_ok ? line->SizeOfStruct : 0;
+    bool disp_ok = !disp || tt_mem_writable(disp, sizeof(*disp));
+    LineT out{};
+    out.SizeOfStruct = sizeof(out);
+    LONG out_disp = 0;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        if (!file_name || !*file_name || !line_ok || !disp_ok || in_sz != sizeof(*line)) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER_);
+            return FALSE;
         }
-        if (best && best_delta == 0) break;
+
+        bool mod_matched = !(mod_name && *mod_name);
+        const line_entry *best = nullptr;
+        size_t best_idx = 0;
+        DWORD best_delta = UINT32_MAX;
+        for (auto &m : p->mods) {
+            if (mod_name && *mod_name && strcasecmp(m.name.c_str(), mod_name) != 0) continue;
+            mod_matched = true;
+            load_pdb(p, m);
+            for (size_t i = 0; i < m.lines.size(); i++) {
+                const line_entry &e = m.lines[i];
+                if (!paths_match_srcsrv(e.file, file_name)) continue;
+                if (e.line_num >= line_num) {
+                    DWORD d = e.line_num - line_num;
+                    if (d < best_delta) { best_delta = d; best = &e; best_idx = i; if (!d) break; }
+                }
+            }
+            if (best && best_delta == 0) break;
+        }
+        if (!mod_matched) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
+        if (!best) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        fill_line_entry(&out, *best, best_idx);
+        out_disp = (LONG)best->line_num - (LONG)line_num;
     }
-    if (!mod_matched) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
-    if (!best) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-    fill_line_entry(line, *best, best_idx);
-    if (disp) *disp = (LONG)best->line_num - (LONG)line_num;
+    *line = out;
+    if (disp) *disp = out_disp;
     return TRUE;
 }
 
 template <class LineT>
 BOOL line_step_t(HANDLE process, LineT *line, bool next)
 {
-    tt::ScopedLock l(sym_lock);
-    sym_process *p = find_proc(process);
-    if (!p) return FALSE;
-    if (!line || !tt_mem_writable(line, sizeof(*line))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    if (line->SizeOfStruct != sizeof(*line)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
-    DWORD64 cur_addr = (DWORD64)line->Address;
-    module_info *m = module_at(p, cur_addr);
-    if (!m) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
-    load_pdb(p, *m);
-    if (m->lines.empty()) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+    bool line_ok = line && tt_mem_writable(line, sizeof(*line));
+    LineT in_line{};
+    if (line_ok) in_line = *line;
+    LineT out{};
+    out.SizeOfStruct = sizeof(out);
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        if (!line_ok || in_line.SizeOfStruct != sizeof(*line)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+        DWORD64 cur_addr = (DWORD64)in_line.Address;
+        module_info *m = module_at(p, cur_addr);
+        if (!m) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
+        load_pdb(p, *m);
+        if (m->lines.empty()) { tt_set_last_error(ERROR_INVALID_ADDRESS_); return FALSE; }
 
-    size_t cur_idx = m->lines.size();
-    uintptr_t k = (uintptr_t)line->Key;
-    if (k >= 1 && k <= m->lines.size() &&
-        m->lines[k - 1].addr == cur_addr && m->lines[k - 1].line_num == line->LineNumber) {
-        cur_idx = (size_t)(k - 1);
-    } else {
-        auto it = std::lower_bound(m->lines.begin(), m->lines.end(), cur_addr,
-                                   [](const line_entry &e, DWORD64 a) { return e.addr < a; });
-        if (it != m->lines.end() && it->addr == cur_addr) {
-            cur_idx = (size_t)(it - m->lines.begin());
-        } else if (next) {
-            if (it == m->lines.end()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-            fill_line_entry(line, *it, (size_t)(it - m->lines.begin()));
-            return TRUE;
+        size_t cur_idx = m->lines.size();
+        uintptr_t k = (uintptr_t)in_line.Key;
+        if (k >= 1 && k <= m->lines.size() &&
+            m->lines[k - 1].addr == cur_addr && m->lines[k - 1].line_num == in_line.LineNumber) {
+            cur_idx = (size_t)(k - 1);
         } else {
-            if (it == m->lines.begin()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-            --it;
-            fill_line_entry(line, *it, (size_t)(it - m->lines.begin()));
-            return TRUE;
+            auto it = std::lower_bound(m->lines.begin(), m->lines.end(), cur_addr,
+                                       [](const line_entry &e, DWORD64 a) { return e.addr < a; });
+            if (it != m->lines.end() && it->addr == cur_addr) {
+                cur_idx = (size_t)(it - m->lines.begin());
+            } else if (next) {
+                if (it == m->lines.end()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+                fill_line_entry(&out, *it, (size_t)(it - m->lines.begin()));
+                goto done;
+            } else {
+                if (it == m->lines.begin()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+                --it;
+                fill_line_entry(&out, *it, (size_t)(it - m->lines.begin()));
+                goto done;
+            }
+        }
+
+        if (next) {
+            if (cur_idx + 1 >= m->lines.size()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+            fill_line_entry(&out, m->lines[cur_idx + 1], cur_idx + 1);
+        } else {
+            if (cur_idx == 0) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+            fill_line_entry(&out, m->lines[cur_idx - 1], cur_idx - 1);
         }
     }
-
-    if (next) {
-        if (cur_idx + 1 >= m->lines.size()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-        fill_line_entry(line, m->lines[cur_idx + 1], cur_idx + 1);
-        return TRUE;
-    } else {
-        if (cur_idx == 0) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-        fill_line_entry(line, m->lines[cur_idx - 1], cur_idx - 1);
-        return TRUE;
-    }
+done:
+    *line = out;
+    return TRUE;
 }
 
 template <class C> using enum_lines_cb_t = BOOL (WINAPI *)(SRCCODEINFO_T<C> *, void *);
@@ -5841,20 +5864,30 @@ static WINAPI BOOL tt_SymGetTypeFromNameW(HANDLE process, ULONG64 base, const WC
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
-    tt::ScopedLock l(sym_lock);
-    sym_process *p = find_proc(process);
-    if (!p) return FALSE;
-    module_info *m = module_at(p, base);
-    if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
-    load_pdb(p, *m);
-    auto it = m->types_by_name.find(na);
-    if (it == m->types_by_name.end()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-    auto tit = m->types.find(it->second);
-    if (tit == m->types.end()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-    const pdb_type &t = tit->second;
     ULONG max_n = si->MaxNameLen;
+    ULONG t_id = 0, t_size = 0, t_tag = 0;
+    DWORD64 mod_base = 0;
+    std::string t_name;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        module_info *m = module_at(p, base);
+        if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
+        load_pdb(p, *m);
+        auto it = m->types_by_name.find(na);
+        if (it == m->types_by_name.end()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        auto tit = m->types.find(it->second);
+        if (tit == m->types.end()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        const pdb_type &t = tit->second;
+        t_id = t.id;
+        t_size = t.has_length ? (ULONG)t.length : 0u;
+        mod_base = m->base;
+        t_tag = t.tag;
+        t_name = t.name;
+    }
     if (max_n > 0) {
-        tt::U16 wname(t.name.c_str());
+        tt::U16 wname(t_name.c_str());
         size_t wlen = tt_wcslen(wname.c_str());
         size_t write_chars = std::min<size_t>(wlen, (size_t)(max_n - 1)) + 1;
         size_t write_bytes = 0;
@@ -5867,13 +5900,13 @@ static WINAPI BOOL tt_SymGetTypeFromNameW(HANDLE process, ULONG64 base, const WC
     memset(si, 0, sizeof(*si));
     si->SizeOfStruct = sizeof(*si);
     si->MaxNameLen = max_n;
-    si->TypeIndex = t.id;
-    si->Index = t.id;
-    si->Size = t.has_length ? (ULONG)t.length : 0u;
-    si->ModBase = m->base;
-    si->Tag = t.tag;
-    si->NameLen = (ULONG)t.name.size();
-    if (max_n > 0) put(si->Name, t.name, max_n);
+    si->TypeIndex = t_id;
+    si->Index = t_id;
+    si->Size = t_size;
+    si->ModBase = mod_base;
+    si->Tag = t_tag;
+    si->NameLen = (ULONG)t_name.size();
+    if (max_n > 0) put(si->Name, t_name, max_n);
     return TRUE;
 }
 
@@ -5991,23 +6024,27 @@ static WINAPI BOOL tt_SymGetUnwindInfo(HANDLE process, DWORD64 addr, void *buf, 
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
-    tt::ScopedLock l(sym_lock);
-    sym_process *p = find_proc(process);
-    if (!p) return FALSE;
-    module_info *m = module_at(p, addr);
-    if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
+    DWORD64 mod_base = 0;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        module_info *m = module_at(p, addr);
+        if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
+        mod_base = m->base;
+    }
 #ifdef __x86_64__
     struct rf_t { DWORD Begin, End, UnwindData; };
     const rf_t *rf = (const rf_t *)tt_SymFunctionTableAccess64(process, addr);
     if (rf && rf->UnwindData) {
         DWORD ud = rf->UnwindData;
         for (int hop = 0; hop < 8 && (ud & 1u); hop++) {
-            const rf_t *primary = (const rf_t *)(uintptr_t)(m->base + (ud & ~1u));
+            const rf_t *primary = (const rf_t *)(uintptr_t)(mod_base + (ud & ~1u));
             if (!tt_mem_readable(primary, sizeof(rf_t))) { ud = 0; break; }
             ud = primary->UnwindData;
         }
         if (ud && !(ud & 1u)) {
-            const BYTE *uw = (const BYTE *)(uintptr_t)(m->base + ud);
+            const BYTE *uw = (const BYTE *)(uintptr_t)(mod_base + ud);
             if (tt_mem_readable(uw, 4)) {
                 BYTE flags = (BYTE)(uw[0] >> 3);
                 BYTE codes = uw[2];
@@ -6023,6 +6060,8 @@ static WINAPI BOOL tt_SymGetUnwindInfo(HANDLE process, DWORD64 addr, void *buf, 
             }
         }
     }
+#else
+    (void)mod_base;
 #endif
     *size = 0;
     tt_set_last_error(ERROR_NOT_FOUND_);
@@ -6036,37 +6075,49 @@ static BOOL sym_step_info_t(HANDLE process, SYMBOL_INFO_T<C> *si, bool next)
         tt_set_last_error(ERROR_INVALID_PARAMETER_);
         return FALSE;
     }
-    tt::ScopedLock l(sym_lock);
-    sym_process *p = find_proc(process);
-    if (!p) return FALSE;
-    module_info *m = module_at(p, si->ModBase ? si->ModBase : si->Address);
-    if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
-    load_symbols(*m);
-    if (m->syms.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
-    size_t idx = m->syms.size();
-    if (si->Index >= 1 && si->Index <= m->syms.size()) {
-        idx = (size_t)(si->Index - 1);
-    } else {
-        auto it = std::lower_bound(m->syms.begin(), m->syms.end(), si->Address,
-                                   [](const sym &s, DWORD64 a) { return s.addr < a; });
-        if (it != m->syms.end()) idx = (size_t)(it - m->syms.begin());
-        else if (!next) idx = m->syms.size();
+    DWORD64 in_base = si->ModBase, in_addr = si->Address;
+    ULONG in_index = si->Index, max_n = si->MaxNameLen;
+    size_t idx = 0;
+    DWORD64 mod_base = 0, sym_addr = 0;
+    ULONG sym_size = 0, sym_flags = 0;
+    std::string sym_name;
+    {
+        tt::ScopedLock l(sym_lock);
+        sym_process *p = find_proc(process);
+        if (!p) return FALSE;
+        module_info *m = module_at(p, in_base ? in_base : in_addr);
+        if (!m) { tt_set_last_error(ERROR_MOD_NOT_FOUND_); return FALSE; }
+        load_symbols(*m);
+        if (m->syms.empty()) { tt_set_last_error(ERROR_NOT_FOUND_); return FALSE; }
+        idx = m->syms.size();
+        if (in_index >= 1 && in_index <= m->syms.size()) {
+            idx = (size_t)(in_index - 1);
+        } else {
+            auto it = std::lower_bound(m->syms.begin(), m->syms.end(), in_addr,
+                                       [](const sym &s, DWORD64 a) { return s.addr < a; });
+            if (it != m->syms.end()) idx = (size_t)(it - m->syms.begin());
+            else if (!next) idx = m->syms.size();
+        }
+        if (next) {
+            if (idx + 1 >= m->syms.size()) { tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
+            idx++;
+        } else {
+            if (idx == 0 || idx > m->syms.size()) { tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
+            idx--;
+        }
+        const sym &s = m->syms[idx];
+        mod_base = m->base;
+        sym_addr = s.addr;
+        sym_size = s.size;
+        sym_flags = s.flags;
+        sym_name = s.name;
     }
-    if (next) {
-        if (idx + 1 >= m->syms.size()) { tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
-        idx++;
-    } else {
-        if (idx == 0 || idx > m->syms.size()) { tt_set_last_error(ERROR_NO_MORE_ITEMS); return FALSE; }
-        idx--;
-    }
-    const sym &s = m->syms[idx];
-    ULONG max_n = si->MaxNameLen;
     if (max_n > 0) {
         size_t slen = 0;
         if constexpr (sizeof(C) == 1) {
-            slen = s.name.size();
+            slen = sym_name.size();
         } else {
-            tt::U16 wname(s.name.c_str());
+            tt::U16 wname(sym_name.c_str());
             slen = tt_wcslen(wname.c_str());
         }
         size_t write_chars = std::min<size_t>(slen, (size_t)(max_n - 1)) + 1;
@@ -6081,14 +6132,14 @@ static BOOL sym_step_info_t(HANDLE process, SYMBOL_INFO_T<C> *si, bool next)
     si->SizeOfStruct = sizeof(*si);
     si->MaxNameLen = max_n;
     si->Index = (ULONG)(idx + 1);
-    si->Size = s.size;
-    si->ModBase = m->base;
-    si->Flags = s.flags;
-    si->Value = s.addr;
-    si->Address = s.addr;
+    si->Size = sym_size;
+    si->ModBase = mod_base;
+    si->Flags = sym_flags;
+    si->Value = sym_addr;
+    si->Address = sym_addr;
     si->Tag = 5;
-    si->NameLen = (ULONG)s.name.size();
-    if (max_n > 0) put(si->Name, s.name, max_n);
+    si->NameLen = (ULONG)sym_name.size();
+    if (max_n > 0) put(si->Name, sym_name, max_n);
     return TRUE;
 }
 
@@ -6428,36 +6479,47 @@ static WINAPI void tt_RangeMapFree(void *rm)
 static WINAPI BOOL tt_RangeMapWrite(void *rm, ULONG64 offset, void *buf, DWORD size, DWORD flags, DWORD *written)
 {
     (void)flags;
-    if (written && tt_mem_writable(written, sizeof(DWORD))) *written = 0;
+    bool written_ok = written && tt_mem_writable(written, sizeof(DWORD));
+    if (written_ok) *written = 0;
     if (!rm || (size && (!buf || !tt_mem_readable(buf, size))) || size > (16u << 20)) return FALSE;
-    tt::ScopedLock l(sym_lock);
-    auto it = g_rangemaps.find((uintptr_t)rm);
-    if (it == g_rangemaps.end()) return FALSE;
     RangeEntry_ ent{ offset, std::vector<uint8_t>(size) };
     if (size) memcpy(ent.data.data(), buf, size);
-    it->second.ranges.push_back(std::move(ent));
-    if (written && tt_mem_writable(written, sizeof(DWORD))) *written = size;
+    {
+        tt::ScopedLock l(sym_lock);
+        auto it = g_rangemaps.find((uintptr_t)rm);
+        if (it == g_rangemaps.end()) return FALSE;
+        it->second.ranges.push_back(std::move(ent));
+    }
+    if (written_ok) *written = size;
     return TRUE;
 }
 static WINAPI BOOL tt_RangeMapRead(void *rm, ULONG64 offset, void *buf, DWORD size, DWORD flags, DWORD *read_out)
 {
     (void)flags;
-    if (read_out && tt_mem_writable(read_out, sizeof(DWORD))) *read_out = 0;
+    bool read_ok = read_out && tt_mem_writable(read_out, sizeof(DWORD));
+    if (read_ok) *read_out = 0;
     if (!rm || (size && (!buf || !tt_mem_writable(buf, size)))) return FALSE;
-    tt::ScopedLock l(sym_lock);
-    auto it = g_rangemaps.find((uintptr_t)rm);
-    if (it == g_rangemaps.end()) return FALSE;
-    for (auto rit = it->second.ranges.rbegin(); rit != it->second.ranges.rend(); ++rit) {
-        if (offset >= rit->addr && offset - rit->addr < rit->data.size()) {
-            size_t off = (size_t)(offset - rit->addr);
-            size_t avail = rit->data.size() - off;
-            size_t cp = size < avail ? size : avail;
-            if (cp) memcpy(buf, rit->data.data() + off, cp);
-            if (read_out && tt_mem_writable(read_out, sizeof(DWORD))) *read_out = (DWORD)cp;
-            return TRUE;
+    std::vector<uint8_t> out_data;
+    bool found = false;
+    {
+        tt::ScopedLock l(sym_lock);
+        auto it = g_rangemaps.find((uintptr_t)rm);
+        if (it == g_rangemaps.end()) return FALSE;
+        for (auto rit = it->second.ranges.rbegin(); rit != it->second.ranges.rend(); ++rit) {
+            if (offset >= rit->addr && offset - rit->addr < rit->data.size()) {
+                size_t off = (size_t)(offset - rit->addr);
+                size_t avail = rit->data.size() - off;
+                size_t cp = size < avail ? size : avail;
+                if (cp) out_data.assign(rit->data.begin() + (long)off, rit->data.begin() + (long)(off + cp));
+                found = true;
+                break;
+            }
         }
     }
-    return FALSE;
+    if (!found) return FALSE;
+    if (!out_data.empty()) memcpy(buf, out_data.data(), out_data.size());
+    if (read_ok) *read_out = (DWORD)out_data.size();
+    return TRUE;
 }
 static WINAPI BOOL tt_RangeMapRemove(void *rm, ULONG64 offset)
 {

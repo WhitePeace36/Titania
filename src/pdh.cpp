@@ -2374,23 +2374,31 @@ static PDH_STATUS get_formatted_array_impl(void *hc, DWORD fmt, DWORD *buf_sz, D
     if (!hc || !buf_sz || !item_cnt || (fmt & ~0x0003FF00u) ||
         !tt_mem_writable(buf_sz, sizeof(DWORD)) || !tt_mem_writable(item_cnt, sizeof(DWORD)))
         return PDH_INVALID_ARGUMENT_;
-    tt::ScopedLock l(pdh_lock);
-    counter *c = as_counter_locked(hc);
-    if (!c) return PDH_INVALID_HANDLE_;
-    if (!valid_fmt_type(fmt)) return PDH_INVALID_ARGUMENT_;
-    if (c->instances.empty()) {
+    std::vector<inst_sample> insts;
+    const counter_desc *desc = nullptr;
+    LONG scale_factor = 0;
+    {
+        tt::ScopedLock l(pdh_lock);
+        counter *c = as_counter_locked(hc);
+        if (!c) return PDH_INVALID_HANDLE_;
+        if (!valid_fmt_type(fmt)) return PDH_INVALID_ARGUMENT_;
+        insts = c->instances;
+        desc = c->desc;
+        scale_factor = c->scale_factor;
+    }
+    if (insts.empty()) {
         *buf_sz = 0;
         *item_cnt = 0;
         return PDH_NO_DATA_;
     }
 
     constexpr bool wide = (sizeof(C) == sizeof(WCHAR));
-    size_t count = c->instances.size();
+    size_t count = insts.size();
     size_t array_bytes = 0;
     if (__builtin_mul_overflow(count, sizeof(PDH_FMT_COUNTERVALUE_ITEM_T<C>), &array_bytes))
         return PDH_INVALID_ARGUMENT_;
     size_t need = array_bytes;
-    for (const auto &is : c->instances) {
+    for (const auto &is : insts) {
         size_t slen = (encoded_len_chars(is.name, wide) + 1) * sizeof(C);
         if (__builtin_add_overflow(need, slen, &need)) return PDH_INVALID_ARGUMENT_;
     }
@@ -2407,7 +2415,7 @@ static PDH_STATUS get_formatted_array_impl(void *hc, DWORD fmt, DWORD *buf_sz, D
     uint8_t *str_dst = (uint8_t *)items + array_bytes;
     bool any_valid = false;
     for (size_t i = 0; i < count; i++) {
-        const inst_sample &is = c->instances[i];
+        const inst_sample &is = insts[i];
         items[i].szName = (C *)str_dst;
         if constexpr (sizeof(C) == 1) {
             memcpy(str_dst, is.name.c_str(), is.name.size() + 1);
@@ -2419,7 +2427,7 @@ static PDH_STATUS get_formatted_array_impl(void *hc, DWORD fmt, DWORD *buf_sz, D
             str_dst += (w.size() + 1) * sizeof(WCHAR);
         }
         const PDH_RAW_COUNTER_ *r2 = (is.samples >= 2) ? &is.prev : nullptr;
-        if (compute_formatted_from_raw(c->desc, c->scale_factor, fmt, &is.cur, r2, &items[i].FmtValue) == PDH_CSTATUS_VALID_DATA_) {
+        if (compute_formatted_from_raw(desc, scale_factor, fmt, &is.cur, r2, &items[i].FmtValue) == PDH_CSTATUS_VALID_DATA_) {
             any_valid = true;
         }
     }
@@ -2438,22 +2446,26 @@ static PDH_STATUS get_raw_array_impl(void *hc, DWORD *buf_sz, DWORD *item_cnt, P
 {
     if (!buf_sz || !item_cnt || !tt_mem_writable(buf_sz, sizeof(DWORD)) || !tt_mem_writable(item_cnt, sizeof(DWORD)))
         return PDH_INVALID_ARGUMENT_;
-    tt::ScopedLock l(pdh_lock);
-    counter *c = as_counter_locked(hc);
-    if (!c) return PDH_INVALID_HANDLE_;
-    if (c->instances.empty()) {
+    std::vector<inst_sample> insts;
+    {
+        tt::ScopedLock l(pdh_lock);
+        counter *c = as_counter_locked(hc);
+        if (!c) return PDH_INVALID_HANDLE_;
+        insts = c->instances;
+    }
+    if (insts.empty()) {
         *buf_sz = 0;
         *item_cnt = 0;
         return PDH_NO_DATA_;
     }
 
     constexpr bool wide = (sizeof(C) == sizeof(WCHAR));
-    size_t count = c->instances.size();
+    size_t count = insts.size();
     size_t array_bytes = 0;
     if (__builtin_mul_overflow(count, sizeof(PDH_RAW_COUNTER_ITEM_T<C>), &array_bytes))
         return PDH_INVALID_ARGUMENT_;
     size_t need = array_bytes;
-    for (const auto &is : c->instances) {
+    for (const auto &is : insts) {
         size_t slen = (encoded_len_chars(is.name, wide) + 1) * sizeof(C);
         if (__builtin_add_overflow(need, slen, &need)) return PDH_INVALID_ARGUMENT_;
     }
@@ -2469,7 +2481,7 @@ static PDH_STATUS get_raw_array_impl(void *hc, DWORD *buf_sz, DWORD *item_cnt, P
 
     uint8_t *str_dst = (uint8_t *)items + array_bytes;
     for (size_t i = 0; i < count; i++) {
-        const inst_sample &is = c->instances[i];
+        const inst_sample &is = insts[i];
         items[i].szName = (C *)str_dst;
         if constexpr (sizeof(C) == 1) {
             memcpy(str_dst, is.name.c_str(), is.name.size() + 1);
@@ -2496,24 +2508,38 @@ template <class C>
 static PDH_STATUS get_counter_info_impl(void *hc, BOOLEAN explain, DWORD *buf_sz, PDH_COUNTER_INFO_T<C> *buf)
 {
     if (!buf_sz || !tt_mem_writable(buf_sz, sizeof(DWORD))) return PDH_INVALID_ARGUMENT_;
-    tt::ScopedLock l(pdh_lock);
-    counter *c = as_counter_locked(hc);
-    if (!c) return PDH_INVALID_HANDLE_;
+    std::string explain_str, full_path;
+    parsed_path path;
+    DWORD perf_type = 0, cstatus = 0;
+    LONG scale_factor = 0;
+    DWORD_PTR user_data = 0, q_user_data = 0;
+    {
+        tt::ScopedLock l(pdh_lock);
+        counter *c = as_counter_locked(hc);
+        if (!c) return PDH_INVALID_HANDLE_;
+        explain_str = (explain && c->desc->explain) ? c->desc->explain : "";
+        full_path = c->full_path;
+        path = c->path;
+        perf_type = c->desc->perf_type;
+        cstatus = (!c->instances.empty() && c->instances[0].samples > 0) ? c->instances[0].cur.CStatus : PDH_CSTATUS_VALID_DATA_;
+        scale_factor = c->scale_factor;
+        user_data = c->user_data;
+        q_user_data = c->q ? c->q->user_data : 0;
+    }
 
     constexpr bool wide = (sizeof(C) == sizeof(WCHAR));
-    std::string explain_str = (explain && c->desc->explain) ? c->desc->explain : "";
     auto str_bytes = [&](const std::string &s, bool inc) -> size_t {
         if (!inc) return 0;
         return (encoded_len_chars(s, wide) + 1) * sizeof(C);
     };
 
     size_t need = sizeof(PDH_COUNTER_INFO_T<C>);
-    need += str_bytes(c->full_path, true);
-    need += str_bytes(c->path.machine, !c->path.machine.empty());
-    need += str_bytes(c->path.object, true);
-    need += str_bytes(c->path.instance, c->path.has_instance);
-    need += str_bytes(c->path.parent, !c->path.parent.empty());
-    need += str_bytes(c->path.counter, true);
+    need += str_bytes(full_path, true);
+    need += str_bytes(path.machine, !path.machine.empty());
+    need += str_bytes(path.object, true);
+    need += str_bytes(path.instance, path.has_instance);
+    need += str_bytes(path.parent, !path.parent.empty());
+    need += str_bytes(path.counter, true);
     need += str_bytes(explain_str, explain != 0);
     if (need > UINT32_MAX) return PDH_INVALID_ARGUMENT_;
 
@@ -2528,14 +2554,14 @@ static PDH_STATUS get_counter_info_impl(void *hc, BOOLEAN explain, DWORD *buf_sz
 
     memset(buf, 0, sizeof(*buf));
     buf->dwLength = (DWORD)write_sz;
-    buf->dwType = c->desc->perf_type;
+    buf->dwType = perf_type;
     buf->CVersion = PDH_CVERSION_WIN50_;
-    buf->CStatus = (!c->instances.empty() && c->instances[0].samples > 0) ? c->instances[0].cur.CStatus : PDH_CSTATUS_VALID_DATA_;
-    buf->lScale = c->scale_factor;
+    buf->CStatus = cstatus;
+    buf->lScale = scale_factor;
     buf->lDefaultScale = 0;
-    buf->dwUserData = c->user_data;
-    buf->dwQueryUserData = c->q ? c->q->user_data : 0;
-    buf->CounterPath.dwInstanceIndex = c->path.instance_index;
+    buf->dwUserData = user_data;
+    buf->dwQueryUserData = q_user_data;
+    buf->CounterPath.dwInstanceIndex = path.instance_index;
 
     if (with_strings) {
         uint8_t *dst = (uint8_t *)(buf + 1);
@@ -2554,12 +2580,12 @@ static PDH_STATUS get_counter_info_impl(void *hc, BOOLEAN explain, DWORD *buf_sz
             return ret;
         };
 
-        buf->szFullPath                   = emit(c->full_path, true);
-        buf->CounterPath.szMachineName    = emit(c->path.machine, !c->path.machine.empty());
-        buf->CounterPath.szObjectName     = emit(c->path.object, true);
-        buf->CounterPath.szInstanceName   = emit(c->path.instance, c->path.has_instance);
-        buf->CounterPath.szParentInstance = emit(c->path.parent, !c->path.parent.empty());
-        buf->CounterPath.szCounterName    = emit(c->path.counter, true);
+        buf->szFullPath                   = emit(full_path, true);
+        buf->CounterPath.szMachineName    = emit(path.machine, !path.machine.empty());
+        buf->CounterPath.szObjectName     = emit(path.object, true);
+        buf->CounterPath.szInstanceName   = emit(path.instance, path.has_instance);
+        buf->CounterPath.szParentInstance = emit(path.parent, !path.parent.empty());
+        buf->CounterPath.szCounterName    = emit(path.counter, true);
         buf->szExplainText                = emit(explain_str, explain != 0);
     }
     *buf_sz = (DWORD)write_sz;

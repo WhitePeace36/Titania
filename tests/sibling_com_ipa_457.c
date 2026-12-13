@@ -264,17 +264,18 @@ static void test_h6_h7_h8_h9_m2_m5_usrmarshal(void)
     EXPECT_RAISE(RPC_X_NULL_REF_POINTER, LPSAFEARRAY_UserSize(&g_flags_inproc, 0, NULL));
     EXPECT_RAISE(RPC_X_NULL_REF_POINTER, LPSAFEARRAY_UserMarshal(&g_flags_inproc, g_wire, NULL));
     EXPECT_RAISE(RPC_X_NULL_REF_POINTER, LPSAFEARRAY_UserUnmarshal(&g_flags_inproc, g_wire, NULL));
-    EXPECT_RAISE(RPC_X_NULL_REF_POINTER, HGLOBAL_UserSize(&g_flags_inproc, 0, NULL));
-    EXPECT_RAISE(RPC_X_NULL_REF_POINTER, HGLOBAL_UserMarshal(&g_flags_inproc, g_wire, NULL));
+    /* Win11 26100: handle UserSize/UserMarshal return start/buf on NULL object pointer; UserUnmarshal raises. */
+    CHECK(HGLOBAL_UserSize(&g_flags_inproc, 0, NULL) == 0);
+    CHECK(HGLOBAL_UserMarshal(&g_flags_inproc, g_wire, NULL) == g_wire);
     EXPECT_RAISE(RPC_X_NULL_REF_POINTER, HGLOBAL_UserUnmarshal(&g_flags_inproc, g_wire, NULL));
-    EXPECT_RAISE(RPC_X_NULL_REF_POINTER, HBITMAP_UserSize(&g_flags_inproc, 0, NULL));
-    EXPECT_RAISE(RPC_X_NULL_REF_POINTER, HBITMAP_UserMarshal(&g_flags_inproc, g_wire, NULL));
+    CHECK(HBITMAP_UserSize(&g_flags_inproc, 0, NULL) == 0);
+    CHECK(HBITMAP_UserMarshal(&g_flags_inproc, g_wire, NULL) == g_wire);
     EXPECT_RAISE(RPC_X_NULL_REF_POINTER, HBITMAP_UserUnmarshal(&g_flags_inproc, g_wire, NULL));
-    EXPECT_RAISE(RPC_X_NULL_REF_POINTER, HPALETTE_UserSize(&g_flags_inproc, 0, NULL));
-    EXPECT_RAISE(RPC_X_NULL_REF_POINTER, HPALETTE_UserMarshal(&g_flags_inproc, g_wire, NULL));
+    CHECK(HPALETTE_UserSize(&g_flags_inproc, 0, NULL) == 0);
+    CHECK(HPALETTE_UserMarshal(&g_flags_inproc, g_wire, NULL) == g_wire);
     EXPECT_RAISE(RPC_X_NULL_REF_POINTER, HPALETTE_UserUnmarshal(&g_flags_inproc, g_wire, NULL));
-    EXPECT_RAISE(RPC_X_NULL_REF_POINTER, HWND_UserSize(&g_flags_local, 0, NULL));
-    EXPECT_RAISE(RPC_X_NULL_REF_POINTER, HWND_UserMarshal(&g_flags_local, g_wire, NULL));
+    CHECK(HWND_UserSize(&g_flags_local, 0, NULL) == 0);
+    CHECK(HWND_UserMarshal(&g_flags_local, g_wire, NULL) == g_wire);
     EXPECT_RAISE(RPC_X_NULL_REF_POINTER, HWND_UserUnmarshal(&g_flags_local, g_wire, NULL));
     EXPECT_RAISE(RPC_X_NULL_REF_POINTER, WdtpInterfacePointer_UserUnmarshal(&g_flags_inproc, g_wire, NULL, &IID_IUnknown));
     /* UserFree with NULL pointer must be a safe no-op */

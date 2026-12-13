@@ -705,15 +705,21 @@ template <class I> struct NodeImpl : I {
 
     HRESULT WINAPI get_nodeName(BSTR *out) override
     {
-        LOCK;
-        switch (node->type) {
-        case XML_TEXT_NODE: return str_out(out, bstr8((const xmlChar *)"#text"));
-        case XML_CDATA_SECTION_NODE: return str_out(out, bstr8((const xmlChar *)"#cdata-section"));
-        case XML_COMMENT_NODE: return str_out(out, bstr8((const xmlChar *)"#comment"));
-        case XML_DOCUMENT_NODE: return str_out(out, bstr8((const xmlChar *)"#document"));
-        case XML_DOCUMENT_FRAG_NODE: return str_out(out, bstr8((const xmlChar *)"#document-fragment"));
-        default: return str_out(out, bstr8n(qname(node)));
+        if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_INVALIDARG;
+        std::string s;
+        {
+            LOCK;
+            switch (node->type) {
+            case XML_TEXT_NODE: s = "#text"; break;
+            case XML_CDATA_SECTION_NODE: s = "#cdata-section"; break;
+            case XML_COMMENT_NODE: s = "#comment"; break;
+            case XML_DOCUMENT_NODE: s = "#document"; break;
+            case XML_DOCUMENT_FRAG_NODE: s = "#document-fragment"; break;
+            default: s = qname(node); break;
+            }
         }
+        *out = bstr8n(s);
+        return S_OK;
     }
     HRESULT WINAPI get_nodeValue(VARIANT *v) override
     {
@@ -891,27 +897,50 @@ template <class I> struct NodeImpl : I {
     HRESULT WINAPI selectNodes(BSTR expr, IXMLDOMNodeList **out) override;
     HRESULT WINAPI selectSingleNode(BSTR expr, IXMLDOMNode **out) override;
     HRESULT WINAPI get_parsed(VARIANT_BOOL *out) override { if (out) *out = VARIANT_TRUE; return S_OK; }
-    HRESULT WINAPI get_namespaceURI(BSTR *out) override { LOCK; return str_out(out, bstr8(node->type <= XML_ATTRIBUTE_NODE && node->ns ? node->ns->href : NULL)); }
+    HRESULT WINAPI get_namespaceURI(BSTR *out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_INVALIDARG;
+        std::string s;
+        {
+            LOCK;
+            if (node->type <= XML_ATTRIBUTE_NODE && node->ns && node->ns->href) s = (const char *)node->ns->href;
+        }
+        *out = s.empty() ? tt_SysAllocStringLen(NULL, 0) : bstr8n(s);
+        return S_OK;
+    }
     HRESULT WINAPI get_prefix(BSTR *out) override
     {
-        LOCK;
-        if (node->type == XML_ATTRIBUTE_NODE && !node->ns && node->name) {
-            const char *nm = (const char *)node->name;
-            if (!strcmp(nm, "xmlns") || !strncmp(nm, "xmlns:", 6))
-                return str_out(out, bstr8n("xmlns"));
+        if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_INVALIDARG;
+        std::string s;
+        {
+            LOCK;
+            if (node->type == XML_ATTRIBUTE_NODE && !node->ns && node->name) {
+                const char *nm = (const char *)node->name;
+                if (!strcmp(nm, "xmlns") || !strncmp(nm, "xmlns:", 6)) s = "xmlns";
+            } else if (node->type <= XML_ATTRIBUTE_NODE && node->ns && node->ns->prefix) {
+                s = (const char *)node->ns->prefix;
+            }
         }
-        return str_out(out, bstr8(node->type <= XML_ATTRIBUTE_NODE && node->ns ? node->ns->prefix : NULL));
+        *out = s.empty() ? tt_SysAllocStringLen(NULL, 0) : bstr8n(s);
+        return S_OK;
     }
     HRESULT WINAPI get_baseName(BSTR *out) override
     {
-        LOCK;
-        if (node->type == XML_ATTRIBUTE_NODE && !node->ns && node->name) {
-            const char *nm = (const char *)node->name;
-            if (!strcmp(nm, "xmlns")) return str_out(out, tt_SysAllocStringLen(NULL, 0));
-            if (!strncmp(nm, "xmlns:", 6)) return str_out(out, bstr8n(nm + 6));
+        if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_INVALIDARG;
+        std::string s;
+        {
+            LOCK;
+            if (node->type == XML_ATTRIBUTE_NODE && !node->ns && node->name) {
+                const char *nm = (const char *)node->name;
+                if (!strcmp(nm, "xmlns")) s.clear();
+                else if (!strncmp(nm, "xmlns:", 6)) s = nm + 6;
+                else s = nm;
+            } else if ((node->type == XML_ELEMENT_NODE || node->type == XML_ATTRIBUTE_NODE || node->type == XML_PI_NODE) && node->name) {
+                s = (const char *)node->name;
+            }
         }
-        if (node->type == XML_ELEMENT_NODE || node->type == XML_ATTRIBUTE_NODE || node->type == XML_PI_NODE) return str_out(out, bstr8(node->name));
-        return str_out(out, tt_SysAllocStringLen(NULL, 0));
+        *out = s.empty() ? tt_SysAllocStringLen(NULL, 0) : bstr8n(s);
+        return S_OK;
     }
     HRESULT WINAPI transformNodeToObject(IXMLDOMNode *sheet, VARIANT dst) override;
 
@@ -1542,7 +1571,13 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     HRESULT WINAPI load(VARIANT src, VARIANT_BOOL *ok) override;
     HRESULT WINAPI get_readyState(LONG *s) override { if (s) *s = 4; return S_OK; }   /* READYSTATE_COMPLETE: loads are synchronous */
     HRESULT WINAPI get_parseError(IXMLDOMParseError **out) override;
-    HRESULT WINAPI get_url(BSTR *out) override { LOCK; if (url.empty()) { if (out) *out = NULL; return S_FALSE; } return str_out(out, bstr8n(url)); }
+    HRESULT WINAPI get_url(BSTR *out) override
+    {
+        std::string u;
+        { LOCK; u = url; }
+        if (u.empty()) { if (out && tt_mem_writable(out, sizeof(BSTR))) *out = NULL; return S_FALSE; }
+        return str_out(out, bstr8n(u));
+    }
     HRESULT WINAPI get_async(VARIANT_BOOL *v) override { if (v) *v = async ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
     HRESULT WINAPI put_async(VARIANT_BOOL v) override { async = v != VARIANT_FALSE; return S_OK; }
     HRESULT WINAPI abort() override { return S_OK; }
@@ -1706,7 +1741,14 @@ template <class I> struct CharDataImpl : NodeImpl<I> {
     using NodeImpl<I>::NodeImpl;
     std::u16string data16() { BSTR b = bstr8n(content(this->node)); std::u16string s((const char16_t *)b, tt_SysStringLen(b)); tt_SysFreeString(b); return s; }
     void set16(const std::u16string &s) { BSTR b = tt_SysAllocStringLen((const WCHAR *)s.data(), (UINT)s.size()); std::string u = normalize_xml_lf(utf8(b)); tt_SysFreeString(b); xmlNodeSetContent(this->node, X(u)); }
-    HRESULT WINAPI get_data(BSTR *out) override { LOCK; return str_out(out, bstr8n(content(this->node))); }
+    HRESULT WINAPI get_data(BSTR *out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_INVALIDARG;
+        std::string s;
+        { LOCK; s = content(this->node); }
+        *out = bstr8n(s);
+        return S_OK;
+    }
     HRESULT WINAPI put_data(BSTR d) override
     {
         LOCK;
@@ -1719,11 +1761,16 @@ template <class I> struct CharDataImpl : NodeImpl<I> {
     HRESULT WINAPI get_length(LONG *n) override { LOCK; if (!n) return E_INVALIDARG; *n = (LONG)data16().size(); return S_OK; }
     HRESULT WINAPI substringData(LONG off, LONG cnt, BSTR *out) override
     {
-        LOCK;
-        std::u16string s = data16();
-        if (off < 0 || cnt < 0 || (size_t)off > s.size()) return E_INVALIDARG;
-        std::u16string r = s.substr((size_t)off, (size_t)cnt);
-        return str_out(out, tt_SysAllocStringLen((const WCHAR *)r.data(), (UINT)r.size()));
+        if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_INVALIDARG;
+        std::u16string r;
+        {
+            LOCK;
+            std::u16string s = data16();
+            if (off < 0 || cnt < 0 || (size_t)off > s.size()) return E_INVALIDARG;
+            r = s.substr((size_t)off, (size_t)cnt);
+        }
+        *out = tt_SysAllocStringLen((const WCHAR *)r.data(), (UINT)r.size());
+        return S_OK;
     }
     HRESULT WINAPI appendData(BSTR d) override { LOCK; std::u16string s = data16(); if (d) s.append((const char16_t *)d, tt_SysStringLen(d)); set16(s); return S_OK; }
     HRESULT WINAPI insertData(LONG off, BSTR d) override
@@ -1768,8 +1815,22 @@ struct Comment : CharDataImpl<IXMLDOMComment> { using CharDataImpl::CharDataImpl
 struct PI : NodeImpl<IXMLDOMProcessingInstruction> {
     using NodeImpl::NodeImpl;
     bool supports(const GUID &i) override { return same(i, IID_PI); }
-    HRESULT WINAPI get_target(BSTR *out) override { LOCK; return str_out(out, bstr8(node->name)); }
-    HRESULT WINAPI get_data(BSTR *out) override { LOCK; return str_out(out, bstr8n(content(node))); }
+    HRESULT WINAPI get_target(BSTR *out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_INVALIDARG;
+        std::string s;
+        { LOCK; if (node->name) s = (const char *)node->name; }
+        *out = s.empty() ? tt_SysAllocStringLen(NULL, 0) : bstr8n(s);
+        return S_OK;
+    }
+    HRESULT WINAPI get_data(BSTR *out) override
+    {
+        if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_INVALIDARG;
+        std::string s;
+        { LOCK; s = content(node); }
+        *out = bstr8n(s);
+        return S_OK;
+    }
     HRESULT WINAPI put_data(BSTR d) override { LOCK; xmlNodeSetContent(node, X(utf8(d))); return S_OK; }
 };
 struct Fragment : NodeImpl<IXMLDOMDocumentFragment> { using NodeImpl::NodeImpl; bool supports(const GUID &i) override { return same(i, IID_Fragment); } };
@@ -3480,30 +3541,34 @@ static void collect_dom_text(xmlNodePtr n, bool preserve, const std::unordered_s
 
 template <class I> HRESULT WINAPI NodeImpl<I>::get_text(BSTR *out)
 {
-    LOCK;
-    if (node->type == XML_ELEMENT_NODE || node->type == XML_DOCUMENT_NODE || node->type == XML_DOCUMENT_FRAG_NODE) {
-        bool pres = doc->preserve_ws;
-        if (node->type == XML_ELEMENT_NODE) {
-            int sp = xmlNodeGetSpacePreserve(node);
-            if (sp == 1) pres = true;
-            else if (sp == 0) pres = false;
-        }
-        std::string s;
-        bool lead_locked = false, trail_locked = false;
-        collect_dom_text(node, pres, doc->ws_after, s, lead_locked, trail_locked);
-        if (!pres) {
-            size_t a = lead_locked ? 0 : s.find_first_not_of(" \t\r\n");
-            if (a == std::string::npos) {
-                s.clear();
-            } else {
-                size_t b = trail_locked ? (s.size() ? s.size() - 1 : 0) : s.find_last_not_of(" \t\r\n");
-                s = (b == std::string::npos || b < a) ? "" : s.substr(a, b - a + 1);
+    if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_INVALIDARG;
+    std::string s;
+    {
+        LOCK;
+        if (node->type == XML_ELEMENT_NODE || node->type == XML_DOCUMENT_NODE || node->type == XML_DOCUMENT_FRAG_NODE) {
+            bool pres = doc->preserve_ws;
+            if (node->type == XML_ELEMENT_NODE) {
+                int sp = xmlNodeGetSpacePreserve(node);
+                if (sp == 1) pres = true;
+                else if (sp == 0) pres = false;
             }
+            bool lead_locked = false, trail_locked = false;
+            collect_dom_text(node, pres, doc->ws_after, s, lead_locked, trail_locked);
+            if (!pres) {
+                size_t a = lead_locked ? 0 : s.find_first_not_of(" \t\r\n");
+                if (a == std::string::npos) {
+                    s.clear();
+                } else {
+                    size_t b = trail_locked ? (s.size() ? s.size() - 1 : 0) : s.find_last_not_of(" \t\r\n");
+                    s = (b == std::string::npos || b < a) ? "" : s.substr(a, b - a + 1);
+                }
+            }
+        } else {
+            s = content(node);
         }
-        return str_out(out, bstr8n(s));
     }
-    std::string s = content(node);
-    return str_out(out, bstr8n(s));
+    *out = bstr8n(s);
+    return S_OK;
 }
 /* typed values: dt:dt="bin.base64" etc. (urn:schemas-microsoft-com:datatypes) */
 static const char b64c[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -3647,33 +3712,37 @@ template <class I> HRESULT WINAPI NodeImpl<I>::put_nodeTypedValue(VARIANT v)
 /* xml property: MSXML writes "\r\n" after top-level nodes and drops the encoding from the declaration */
 template <class I> HRESULT WINAPI NodeImpl<I>::get_xml(BSTR *out)
 {
-    LOCK;
-    if (node->type == XML_DOCUMENT_NODE) {
-        std::string s;
-        for (xmlNodePtr c = doc->xdoc->children; c; c = c->next) {
-            if (is_xml_decl(c) && c == doc->xdoc->children) {   /* a BSTR is UTF-16: the declaration drops any other encoding */
-                std::string d = content(c);
-                size_t e = d.find("encoding=");
-                if (e != std::string::npos && e + 9 < d.size() && strncasecmp(d.c_str() + e + 10, "UTF-16", 6)) {
-                    size_t end = d.find(d[e + 9], e + 10);
-                    size_t b = e; while (b > 0 && d[b - 1] == ' ') b--;
-                    d.erase(b, end == std::string::npos ? std::string::npos : end + 1 - b);
+    if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_INVALIDARG;
+    std::string s;
+    {
+        LOCK;
+        if (node->type == XML_DOCUMENT_NODE) {
+            for (xmlNodePtr c = doc->xdoc->children; c; c = c->next) {
+                if (is_xml_decl(c) && c == doc->xdoc->children) {   /* a BSTR is UTF-16: the declaration drops any other encoding */
+                    std::string d = content(c);
+                    size_t e = d.find("encoding=");
+                    if (e != std::string::npos && e + 9 < d.size() && strncasecmp(d.c_str() + e + 10, "UTF-16", 6)) {
+                        size_t end = d.find(d[e + 9], e + 10);
+                        size_t b = e; while (b > 0 && d[b - 1] == ' ') b--;
+                        d.erase(b, end == std::string::npos ? std::string::npos : end + 1 - b);
+                    }
+                    s += "<?xml " + d + "?>\r\n";
+                    continue;
                 }
-                s += "<?xml " + d + "?>\r\n";
-                continue;
+                s += dump(c); s += "\r\n";
             }
-            s += dump(c); s += "\r\n";
+        } else if (node->type == XML_ATTRIBUTE_NODE) {
+            s = qname(node) + "=\"";
+            xmlChar *v = xmlEncodeSpecialChars(node->doc, X(content(node)));
+            s += (const char *)v; xmlFree(v); s += "\"";
+        } else if (node->type == XML_DOCUMENT_FRAG_NODE) {
+            for (xmlNodePtr c = node->children; c; c = c->next) s += dump(c);
+        } else {
+            s = dump(node);
         }
-        return str_out(out, bstr8n(s));
     }
-    if (node->type == XML_ATTRIBUTE_NODE) {
-        std::string s = qname(node) + "=\"";
-        xmlChar *v = xmlEncodeSpecialChars(node->doc, X(content(node)));
-        s += (const char *)v; xmlFree(v); s += "\"";
-        return str_out(out, bstr8n(s));
-    }
-    if (node->type == XML_DOCUMENT_FRAG_NODE) { std::string s; for (xmlNodePtr c = node->children; c; c = c->next) s += dump(c); return str_out(out, bstr8n(s)); }
-    return str_out(out, bstr8n(dump(node)));
+    *out = bstr8n(s);
+    return S_OK;
 }
 
 /* XSLPattern (the default selection language of msxml 2.x/3.0 documents) matches element names by

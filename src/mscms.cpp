@@ -2926,21 +2926,31 @@ static WINAPI BOOL tt_InternalGetDeviceConfig(LPCWSTR machine, LPCWSTR device, D
         return FALSE;
     }
     std::string k = std::to_string(cls) + "|" + std::to_string(type) + "|" + tt::U8(device).c_str();
-    tt::ScopedLock lk(g_cms_lock);
-    auto it = g_device_configs.find(k);
-    if (it == g_device_configs.end()) {
+    DWORD cap = *size;
+    DWORD need = 0;
+    bool found = false;
+    std::vector<BYTE> copy;
+    {
+        tt::ScopedLock lk(g_cms_lock);
+        auto it = g_device_configs.find(k);
+        if (it != g_device_configs.end()) {
+            found = true;
+            need = (DWORD)it->second.size();
+            if (data && cap >= need && need > 0) copy = it->second;
+        }
+    }
+    if (!found) {
         *size = 0;
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return FALSE;
     }
-    DWORD need = (DWORD)it->second.size();
-    if (!data || *size < need) {
+    if (!data || cap < need) {
         *size = need;
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
     if (need && !tt_mem_writable(data, need)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (need) memcpy(data, it->second.data(), need);
+    if (need) memcpy(data, copy.data(), need);
     *size = need;
     return TRUE;
 }

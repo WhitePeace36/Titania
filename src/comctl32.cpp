@@ -4474,16 +4474,21 @@ int mru_add_string_impl(HANDLE hMRU, const void *str_ptr, bool unicode)
 int mru_enum_impl(HANDLE hMRU, int nItem, void *lpData, UINT uLen, bool unicode)
 {
     if (!hMRU) return -1;
-    tt::ScopedLock l(g_mru_lock);
-    auto it = g_mrus.find(hMRU);
-    if (it == g_mrus.end()) return -1;
-    mru_list *m = it->second;
-    if (nItem < 0 || !lpData) return (int)m->order.size();
-    if ((size_t)nItem >= m->order.size()) return -1;
-    int slot = m->order[(size_t)nItem] - 'a';
-    if (slot < 0 || slot >= 29 || !m->slots[slot].used) return -1;
-    const auto &d = m->slots[slot].data;
-    if (m->flags & MRU_BINARY_) {
+    bool is_binary = false;
+    std::vector<BYTE> d;
+    {
+        tt::ScopedLock l(g_mru_lock);
+        auto it = g_mrus.find(hMRU);
+        if (it == g_mrus.end()) return -1;
+        mru_list *m = it->second;
+        if (nItem < 0 || !lpData) return (int)m->order.size();
+        if ((size_t)nItem >= m->order.size()) return -1;
+        int slot = m->order[(size_t)nItem] - 'a';
+        if (slot < 0 || slot >= 29 || !m->slots[slot].used) return -1;
+        is_binary = (m->flags & MRU_BINARY_) != 0;
+        d = m->slots[slot].data;
+    }
+    if (is_binary) {
         UINT copy = std::min<UINT>(uLen, (UINT)d.size());
         if (copy && !tt_mem_writable(lpData, copy)) return -1;
         if (copy) memcpy(lpData, d.data(), copy);

@@ -777,6 +777,13 @@ static WINAPI BOOLEAN tt_DeletePwrScheme(UINT uiIndex)
 
 static WINAPI BOOLEAN tt_SetActivePwrScheme(UINT uiID, GLOBAL_POWER_POLICY_ *lpGlobal, POWER_POLICY_ *lpPower)
 {
+    bool glob_ok = !lpGlobal || tt_mem_readable(lpGlobal, sizeof(*lpGlobal));
+    GLOBAL_POWER_POLICY_ gcopy{};
+    if (lpGlobal && glob_ok) gcopy = *lpGlobal;
+    bool pwr_ok = !lpPower || tt_mem_readable(lpPower, sizeof(*lpPower));
+    POWER_POLICY_ pcopy{};
+    if (lpPower && pwr_ok) pcopy = *lpPower;
+
     tt::ScopedLock lk(g_pwr_lock);
     init_power_state_locked();
     auto it = g_legacy_schemes.find(uiID);
@@ -784,14 +791,9 @@ static WINAPI BOOLEAN tt_SetActivePwrScheme(UINT uiID, GLOBAL_POWER_POLICY_ *lpG
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return FALSE;
     }
-    if (lpGlobal) {
-        if (!tt_mem_readable(lpGlobal, sizeof(*lpGlobal))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        g_global_policy = *lpGlobal;
-    }
-    if (lpPower) {
-        if (!tt_mem_readable(lpPower, sizeof(*lpPower))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-        it->second.policy = *lpPower;
-    }
+    if (!glob_ok || !pwr_ok) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (lpGlobal) g_global_policy = gcopy;
+    if (lpPower) it->second.policy = pcopy;
     g_active_legacy_id = uiID;
     if (uiID == 0) g_active_scheme_guid = GUID_BALANCED;
     else if (uiID == 1) g_active_scheme_guid = GUID_HIGH_PERF;
