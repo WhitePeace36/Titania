@@ -22,7 +22,7 @@ static wic_item named(const char *name, PROPVARIANT v)
     it.id = wic_pv_wstr(w); it.value = v;
     return it;
 }
-static PROPVARIANT pv_bool(bool b) { return wic_pv_ui(VT_BOOL, b ? 0xffff : 0); }
+static PROPVARIANT pv_bool(bool b) { return wic_pv_ui(VT_BOOL, b ? 1 : 0); }
 
 /* ===================================================================== GIF */
 namespace {
@@ -56,7 +56,13 @@ public:
         double gdx = 96.0, gdy = 96.0;
         if (par) gdx = 96.0 * 64.0 / (double)(par + 15);
         size_t o = 13;
-        if (packed & 0x80) { unsigned cnt = 2u << (packed & 7); gpal = read_pal(p, n, o, cnt); has_gpal = true; o += 3 * cnt; }
+        unsigned gcnt = 2u << (packed & 7);
+        if (packed & 0x80) { gpal = read_pal(p, n, o, gcnt); has_gpal = true; o += 3 * gcnt; }
+        else {
+            gpal.assign(gcnt, 0xff000000u);
+            if (gcnt > 1) gpal[1] = 0xffffffffu;
+            has_gpal = true;
+        }
         size_t gce = 0; std::vector<size_t> pending;
         while (o < n) {
             BYTE b = p[o];
@@ -64,7 +70,7 @@ public:
             if (b == 0x21 && o + 2 <= n) {
                 BYTE label = p[o + 1];
                 if (label == 0xf9) gce = o;
-                else if (label == 0xff || label == 0xfe) { if (fx.empty()) dec_ext.push_back(o); else pending.push_back(o); }
+                else { if (fx.empty()) dec_ext.push_back(o); else pending.push_back(o); }
                 o = skip_subblocks(p, n, o + 2);
                 continue;
             }
@@ -159,15 +165,22 @@ public:
             items.push_back(named("TextEntry", wic_pv_str(s.c_str(), s.size())));
             return wic_meta_reader(GUID_MetadataFormatGifComment, std::move(items));
         }
-        size_t q = o + 2;
-        BYTE app[11] = {};
-        if (q < n && p[q] == 11 && q + 12 <= n) memcpy(app, p + q + 1, 11);
-        q += (q < n ? p[q] : 0) + 1;
-        std::vector<BYTE> d;
-        for (; q < n && p[q]; q += 1 + p[q]) { size_t l = std::min<size_t>(p[q], n - q - 1); d.push_back(p[q]); d.insert(d.end(), p + q + 1, p + q + 1 + l); }
-        items.push_back(named("Application", wic_pv_blob(VT_VECTOR | VT_UI1, app, 11)));
-        items.push_back(named("Data", wic_pv_blob(VT_VECTOR | VT_UI1, d.data(), d.size())));
-        return wic_meta_reader(GUID_MetadataFormatAPE, std::move(items));
+        if (p[o + 1] == 0xff) {
+            size_t q = o + 2;
+            BYTE app[11] = {};
+            if (q < n && p[q] == 11 && q + 12 <= n) memcpy(app, p + q + 1, 11);
+            q += (q < n ? p[q] : 0) + 1;
+            std::vector<BYTE> d;
+            for (; q < n && p[q]; q += 1 + p[q]) { size_t l = std::min<size_t>(p[q], n - q - 1); d.push_back(p[q]); d.insert(d.end(), p + q + 1, p + q + 1 + l); }
+            items.push_back(named("Application", wic_pv_blob(VT_VECTOR | VT_UI1, app, 11)));
+            items.push_back(named("Data", wic_pv_blob(VT_VECTOR | VT_UI1, d.data(), d.size())));
+            return wic_meta_reader(GUID_MetadataFormatAPE, std::move(items));
+        }
+        size_t end = skip_subblocks(p, n, o + 2);
+        wic_item it = {};
+        it.value = wic_pv_blob(VT_BLOB, p + o, end - o);
+        items.push_back(it);
+        return wic_meta_reader(GUID_MetadataFormatUnknown, std::move(items));
     }
     bool decoder_meta(std::vector<IWICMetadataReader_ *> &out) override
     {
@@ -215,7 +228,21 @@ public:
         for (size_t o : e.ext) out.push_back(ext_reader(o));
         return true;
     }
-    bool global_palette(std::vector<WICColor> &out) override { if (!has_gpal) return false; out = gpal; return true; }
+    bool global_palette(std::vector<WICColor> &out) override
+    {
+        if (!has_gpal) return false;
+        out = gpal;
+        UINT idx = active_frame < fx.size() ? active_frame : 0;
+        if (idx < fx.size()) {
+            const BYTE *p = data->p; size_t n = data->n;
+            size_t gce = fx[idx].gce;
+            if (gce && gce + 8 <= n && (p[gce + 3] & 1)) {
+                unsigned t = p[gce + 6];
+                if (t < out.size()) out[t] &= 0x00ffffffu;
+            }
+        }
+        return true;
+    }
     DWORD caps() override { return 2 | 8; }
 };
 
@@ -326,7 +353,7 @@ public:
             Ifd d; d.off = off;
             wic_frame_info f;
             unsigned cnt = g16(p + off);
-            double xr = 0, yr = 0; unsigned unit = 2;
+            double xr = 0, yr = 0; unsigned unit = 2; uint32_t subfiletype = 0;
             for (unsigned i = 0; i < cnt && (uint64_t)off + 2 + 12 * (uint64_t)(i + 1) <= n; i++) {
                 const BYTE *e = p + off + 2 + 12 * i;
                 uint16_t tag = g16(e), type = g16(e + 2); uint32_t c = g32(e + 4);
@@ -335,6 +362,7 @@ public:
                 if (!v) continue;   /* a RATIONAL needs c >= 1: with c = 0 v is the 4-byte inline field */
                 auto val = [&](uint32_t k) -> uint32_t { return type == 3 ? g16(v + 2 * k) : type == 4 ? g32(v + 4 * k) : v[k]; };
                 switch (tag) {
+                case 254: subfiletype = val(0); break;
                 case 256: f.w = val(0); break;
                 case 257: f.h = val(0); break;
                 case 258: d.bps = val(0); break;
@@ -354,22 +382,23 @@ public:
                 case 338: d.extra = val(0); break;
                 }
             }
-            if (xr > 0 && yr > 0) { if (unit == 3) { xr *= 2.54; yr *= 2.54; } if (unit != 1) { f.dx = xr; f.dy = yr; } }
+            uint32_t next = (uint64_t)off + 2 + 12 * (uint64_t)cnt + 4 <= n ? g32(p + off + 2 + 12 * cnt) : 0;
+            if (subfiletype & 1) { if (next <= off) break; off = next; continue; }
+            if (xr > 0 && yr > 0) { if (unit == 3) { xr *= 2.54; yr *= 2.54; } f.dx = xr; f.dy = yr; }
             const GUID *fmt = nullptr;
-            if (d.photo <= 1 && d.spp == 1) fmt = d.bps == 1 ? &GUID_WICPixelFormatBlackWhite : d.bps == 4 ? &GUID_WICPixelFormat4bppGray : d.bps == 8 ? &GUID_WICPixelFormat8bppGray : d.bps == 16 ? &GUID_WICPixelFormat16bppGray : nullptr;
-            else if (d.photo <= 1 && d.spp == 2 && d.bps == 8) fmt = &GUID_WICPixelFormat32bppBGRA;
-            else if (d.photo == 2 && d.spp == 3) fmt = d.bps == 8 ? &GUID_WICPixelFormat24bppBGR : d.bps == 16 ? &GUID_WICPixelFormat48bppRGB : nullptr;
-            else if (d.photo == 2 && d.spp >= 4) fmt = d.bps == 8 ? (d.extra == 1 ? &GUID_WICPixelFormat32bppPBGRA : &GUID_WICPixelFormat32bppBGRA) : d.bps == 16 ? (d.extra == 1 ? &GUID_WICPixelFormat64bppPRGBA : &GUID_WICPixelFormat64bppRGBA) : nullptr;
+            if (d.photo <= 1 && d.spp == 1) fmt = d.bps == 1 ? &GUID_WICPixelFormatBlackWhite : d.bps == 4 ? &GUID_WICPixelFormat4bppGray : d.bps == 8 ? &GUID_WICPixelFormat8bppGray : d.bps == 16 ? &GUID_WICPixelFormat16bppGray : d.bps == 32 ? &GUID_WICPixelFormat32bppGrayFloat : nullptr;
+            else if (d.photo <= 1 && d.spp == 2 && d.bps == 8) fmt = d.extra == 1 ? &GUID_WICPixelFormat32bppPBGRA : &GUID_WICPixelFormat32bppBGRA;
+            else if (d.photo == 2 && d.spp == 3) fmt = (d.bps == 1 || d.bps == 4 || d.bps == 8) ? &GUID_WICPixelFormat24bppBGR : d.bps == 16 ? &GUID_WICPixelFormat48bppRGB : d.bps == 32 ? &GUID_WICPixelFormat96bppRGBFloat : nullptr;
+            else if (d.photo == 2 && d.spp >= 4) fmt = (d.bps == 1 || d.bps == 4 || d.bps == 8) ? (d.extra == 1 ? &GUID_WICPixelFormat32bppPBGRA : &GUID_WICPixelFormat32bppBGRA) : d.bps == 16 ? (d.extra == 1 ? &GUID_WICPixelFormat64bppPRGBA : &GUID_WICPixelFormat64bppRGBA) : d.bps == 32 ? (d.extra == 1 ? &GUID_WICPixelFormat128bppPRGBAFloat : &GUID_WICPixelFormat128bppRGBAFloat) : nullptr;
             else if (d.photo == 3 && d.spp == 1 && (d.bps == 1 || d.bps == 4 || d.bps == 8)) {
                 fmt = d.bps == 1 ? &GUID_WICPixelFormat1bppIndexed : d.bps == 4 ? &GUID_WICPixelFormat4bppIndexed : &GUID_WICPixelFormat8bppIndexed;
                 unsigned nc = 1u << d.bps;
                 if (d.cmap.size() >= 3 * nc) for (unsigned k = 0; k < nc; k++) f.pal.push_back(0xff000000u | (WICColor)(d.cmap[k] >> 8) << 16 | (WICColor)(d.cmap[nc + k] >> 8) << 8 | (d.cmap[2 * nc + k] >> 8));
                 else { bool ok; f.pal = wic_predefined_palette(d.bps == 1 ? WICBitmapPaletteTypeFixedBW : d.bps == 4 ? WICBitmapPaletteTypeFixedGray16 : WICBitmapPaletteTypeFixedGray256, false, &ok); }
                 f.has_pal = true;
-            } else if (d.photo == 5 && d.spp == 4 && d.bps == 8) fmt = &GUID_WICPixelFormat32bppCMYK;
+            } else if (d.photo == 5 && d.spp == 4) fmt = d.bps == 8 ? &GUID_WICPixelFormat32bppCMYK : d.bps == 16 ? &GUID_WICPixelFormat64bppCMYK : nullptr;
             if (!f.w || !f.h || !fmt) { if (frames.empty() && ifds.empty() && !fmt && f.w) return WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT; }
             else { f.fmt = fmt; frames.push_back(f); ifds.push_back(d); }
-            uint32_t next = (uint64_t)off + 2 + 12 * (uint64_t)cnt + 4 <= n ? g32(p + off + 2 + 12 * cnt) : 0;
             if (next <= off) break;
             off = next;
         }
@@ -428,7 +457,7 @@ public:
     {
         const wic_frame_info &f = frames[i];
         const Ifd &d = ifds[i];
-        if (d.tiled || d.planar != 1) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+        if (d.tiled || (d.planar != 1 && d.planar != 2)) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
         const BYTE *p = data->p; size_t n = data->n;
         uint64_t srb64 = ((uint64_t)f.w * d.bps * d.spp + 7) / 8;
         /* a sample row past 4 GiB cannot be decoded */
@@ -440,35 +469,73 @@ public:
         size_t want;
         wic_buf raw;
         if (!wic_alloc_size(srb, f.h, 1, &want) || !raw.alloc(want)) return E_OUTOFMEMORY;
-        size_t got = 0;
         UINT rps = std::min<UINT>(d.rps ? d.rps : f.h, f.h);
-        for (size_t s = 0; s < d.strips.size() && got < want; s++) {
-            size_t so = d.strips[s], sc = s < d.counts.size() ? d.counts[s] : n - so;
-            if (so >= n) break;
+        auto decomp_strip = [&](size_t sidx, BYTE *o, size_t strip_want) -> HRESULT {
+            if (sidx >= d.strips.size()) return S_OK;
+            size_t so = d.strips[sidx], sc = sidx < d.counts.size() ? d.counts[sidx] : n - so;
+            if (so >= n) return S_OK;
             sc = std::min(sc, n - so);
-            size_t strip_want = std::min<size_t>((size_t)srb * rps, want - got);   /* rps <= h: no overflow */
-            BYTE *o = raw.p + got;
             switch (d.comp) {
-            case 1: memcpy(o, p + so, std::min(sc, strip_want)); break;
-            case 32773: unpackbits(p + so, sc, o, strip_want); break;
-            case 5: { size_t l; if (!unlzw(p + so, sc, o, strip_want, &l)) return WINCODEC_ERR_BADIMAGE; break; }
+            case 1: memcpy(o, p + so, std::min(n - so, strip_want)); return S_OK;
+            case 32773: unpackbits(p + so, sc, o, strip_want); return S_OK;
+            case 5: { size_t l; return unlzw(p + so, sc, o, strip_want, &l) ? S_OK : WINCODEC_ERR_BADIMAGE; }
             case 8: case 32946: {
                 uLongf len = (uLongf)strip_want;
                 int r = uncompress(o, &len, p + so, (uLong)sc);
-                if (r != Z_OK && r != Z_BUF_ERROR) return WINCODEC_ERR_BADIMAGE;
-                break;
+                return (r != Z_OK && r != Z_BUF_ERROR) ? WINCODEC_ERR_BADIMAGE : S_OK;
             }
             default: return WINCODEC_ERR_UNSUPPORTEDOPERATION;
             }
-            got += strip_want;   /* a short strip reads as zeros */
-        }
-        bool big = !le && d.bps == 16;
-        if (big) for (size_t k = 0; k + 1 < want; k += 2) std::swap(raw.p[k], raw.p[k + 1]);
-        if (d.predictor == 2) {
-            for (UINT y = 0; y < f.h; y++) {
-                BYTE *r = raw.p + (size_t)y * srb;
-                if (d.bps == 8) for (UINT x = d.spp; x < f.w * d.spp; x++) r[x] = (BYTE)(r[x] + r[x - d.spp]);
-                else if (d.bps == 16) { uint16_t *r16 = (uint16_t *)(void *)r; for (UINT x = d.spp; x < f.w * d.spp; x++) r16[x] = (uint16_t)(r16[x] + r16[x - d.spp]); }
+        };
+        if (d.planar == 2) {
+            if (d.bps != 8 && d.bps != 16 && d.bps != 32) return WINCODEC_ERR_UNSUPPORTEDOPERATION;
+            UINT bpc = d.bps / 8;
+            UINT psrb = f.w * bpc;
+            size_t pwant = 0;
+            if (!wic_alloc_size(psrb, f.h, 1, &pwant)) return E_OUTOFMEMORY;
+            size_t strips_per_plane = ((size_t)f.h + rps - 1) / rps;
+            for (UINT c = 0; c < d.spp; c++) {
+                wic_buf plane;
+                if (!plane.alloc(pwant)) return E_OUTOFMEMORY;
+                size_t pgot = 0;
+                for (size_t s = 0; s < strips_per_plane && pgot < pwant; s++) {
+                    size_t sw = std::min<size_t>((size_t)psrb * rps, pwant - pgot);
+                    HRESULT hr = decomp_strip(c * strips_per_plane + s, plane.p + pgot, sw);
+                    if (FAILED(hr)) return hr;
+                    pgot += sw;
+                }
+                if (!le && d.bps == 16) for (size_t k = 0; k + 1 < pwant; k += 2) std::swap(plane.p[k], plane.p[k + 1]);
+                if (!le && d.bps == 32) for (size_t k = 0; k + 3 < pwant; k += 4) { std::swap(plane.p[k], plane.p[k + 3]); std::swap(plane.p[k + 1], plane.p[k + 2]); }
+                if (d.predictor == 2) {
+                    for (UINT y = 0; y < f.h; y++) {
+                        BYTE *r = plane.p + (size_t)y * psrb;
+                        if (d.bps == 8) for (UINT x = 1; x < f.w; x++) r[x] = (BYTE)(r[x] + r[x - 1]);
+                        else if (d.bps == 16) { uint16_t *r16 = (uint16_t *)(void *)r; for (UINT x = 1; x < f.w; x++) r16[x] = (uint16_t)(r16[x] + r16[x - 1]); }
+                    }
+                }
+                for (UINT y = 0; y < f.h; y++) {
+                    const BYTE *src_row = plane.p + (size_t)y * psrb;
+                    BYTE *dst_row = raw.p + (size_t)y * srb;
+                    for (UINT x = 0; x < f.w; x++)
+                        memcpy(dst_row + ((size_t)x * d.spp + c) * bpc, src_row + (size_t)x * bpc, bpc);
+                }
+            }
+        } else {
+            size_t got = 0;
+            for (size_t s = 0; s < d.strips.size() && got < want; s++) {
+                size_t strip_want = std::min<size_t>((size_t)srb * rps, want - got);   /* rps <= h: no overflow */
+                HRESULT hr = decomp_strip(s, raw.p + got, strip_want);
+                if (FAILED(hr)) return hr;
+                got += strip_want;   /* a short strip reads as zeros */
+            }
+            if (!le && d.bps == 16) for (size_t k = 0; k + 1 < want; k += 2) std::swap(raw.p[k], raw.p[k + 1]);
+            if (!le && d.bps == 32) for (size_t k = 0; k + 3 < want; k += 4) { std::swap(raw.p[k], raw.p[k + 3]); std::swap(raw.p[k + 1], raw.p[k + 2]); }
+            if (d.predictor == 2) {
+                for (UINT y = 0; y < f.h; y++) {
+                    BYTE *r = raw.p + (size_t)y * srb;
+                    if (d.bps == 8) for (UINT x = d.spp; x < f.w * d.spp; x++) r[x] = (BYTE)(r[x] + r[x - d.spp]);
+                    else if (d.bps == 16) { uint16_t *r16 = (uint16_t *)(void *)r; for (UINT x = d.spp; x < f.w * d.spp; x++) r16[x] = (uint16_t)(r16[x] + r16[x - d.spp]); }
+                }
             }
         }
         const wic_pf *pf = wic_pf_find(*f.fmt);
@@ -476,14 +543,35 @@ public:
         for (UINT y = 0; y < f.h; y++) {
             const BYTE *s = raw.p + (size_t)y * srb;
             BYTE *o = dst + (size_t)y * stride;
-            if (d.photo == 2 && d.bps == 8) {
+            if (d.photo == 2 && (d.bps == 1 || d.bps == 4)) {
+                auto sample_at = [&](size_t idx) -> BYTE {
+                    if (d.bps == 1) return ((s[idx >> 3] >> (7 - (idx & 7))) & 1) ? 255 : 0;
+                    UINT nib = (s[idx >> 1] >> ((idx & 1) ? 0 : 4)) & 0xf;
+                    return (BYTE)(nib * 0x11u);
+                };
+                for (UINT x = 0; x < f.w; x++) {
+                    size_t base = (size_t)x * d.spp;
+                    if (d.spp == 3) {
+                        o[3 * x] = sample_at(base + 2);
+                        o[3 * x + 1] = sample_at(base + 1);
+                        o[3 * x + 2] = sample_at(base);
+                    } else {
+                        o[4 * x] = sample_at(base + 2);
+                        o[4 * x + 1] = sample_at(base + 1);
+                        o[4 * x + 2] = sample_at(base);
+                        o[4 * x + 3] = sample_at(base + 3);
+                    }
+                }
+            } else if (d.photo == 2 && d.bps == 8) {
                 for (UINT x = 0; x < f.w; x++) {
                     const BYTE *q = s + (size_t)x * d.spp;
                     if (d.spp == 3) { o[3 * x] = q[2]; o[3 * x + 1] = q[1]; o[3 * x + 2] = q[0]; }
                     else { o[4 * x] = q[2]; o[4 * x + 1] = q[1]; o[4 * x + 2] = q[0]; o[4 * x + 3] = q[3]; }
                 }
             } else if (d.photo == 2 && d.bps == 16 && d.spp > 4) {
-                for (UINT x = 0; x < f.w; x++) memcpy(o + 8 * x, s + (size_t)x * d.spp * 2, 8);
+                for (UINT x = 0; x < f.w; x++) memcpy(o + (size_t)8 * x, s + (size_t)x * d.spp * 2, 8);
+            } else if (d.photo == 2 && d.bps == 32 && d.spp > 4) {
+                for (UINT x = 0; x < f.w; x++) memcpy(o + (size_t)16 * x, s + (size_t)x * d.spp * 4, 16);
             } else if (d.photo <= 1 && d.spp == 2) {
                 for (UINT x = 0; x < f.w; x++) { BYTE g = d.photo == 0 ? (BYTE)~s[2 * x] : s[2 * x]; o[4 * x] = o[4 * x + 1] = o[4 * x + 2] = g; o[4 * x + 3] = s[2 * x + 1]; }
             } else if (d.photo == 5 && d.spp > 4) {
@@ -491,7 +579,8 @@ public:
             } else {
                 memcpy(o, s, std::min(drb, srb));
                 if (d.photo == 0) {   /* WhiteIsZero */
-                    if (d.bps == 16) for (UINT x = 0; x < f.w; x++) { uint16_t v; memcpy(&v, o + 2 * x, 2); v = (uint16_t)~v; memcpy(o + 2 * x, &v, 2); }
+                    if (d.bps == 32) for (UINT x = 0; x < f.w; x++) { float v; memcpy(&v, o + (size_t)4 * x, 4); v = 1.0f - v; memcpy(o + (size_t)4 * x, &v, 4); }
+                    else if (d.bps == 16) for (UINT x = 0; x < f.w; x++) { uint16_t v; memcpy(&v, o + (size_t)2 * x, 2); v = (uint16_t)~v; memcpy(o + (size_t)2 * x, &v, 2); }
                     else for (UINT x = 0; x < drb; x++) o[x] = (BYTE)~o[x];
                 }
             }
@@ -543,47 +632,40 @@ public:
         width = 0; height = 0; depth = 1; mips = 1; array = 1; faces = 1; dxgi = 0; dim = 1; alpha_mode = 0;
         block_bytes = 0; block_w = 1; premul_src = false; data_off = 0; subs.clear();
         const BYTE *p = data->p; size_t n = data->n;
-        if (n < 4 || memcmp(p, "DDS ", 4)) return WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
-        if (n < 128 || le32(p + 4) != 124) return WINCODEC_ERR_BADHEADER;
+        if (n < 4) return WINCODEC_ERR_STREAMREAD;
+        if (memcmp(p, "DDS ", 4)) return WINCODEC_ERR_UNKNOWNIMAGEFORMAT;
+        if (n < 128) return WINCODEC_ERR_STREAMREAD;
+        if (le32(p + 4) != 124) return WINCODEC_ERR_BADHEADER;
         uint32_t flags = le32(p + 8);
         height = le32(p + 12); width = le32(p + 16);
         if (flags & 0x800000) depth = std::max<uint32_t>(1, le32(p + 24));
         if (flags & 0x20000) mips = std::max<uint32_t>(1, le32(p + 28));
-        uint32_t pff = le32(p + 80), fourcc = le32(p + 84), bits = le32(p + 88), rm = le32(p + 92), gm = le32(p + 96), bm = le32(p + 100), am = le32(p + 104);
+        uint32_t pff = le32(p + 80), fourcc = le32(p + 84);
         uint32_t caps2 = le32(p + 112);
         data_off = 128;
-        if (caps2 & 0x200) { faces = 6; dim = 3; }
+        if (caps2 & 0x200) return WINCODEC_ERR_BADHEADER;   /* cubemaps unsupported by Win11 WIC DDS decoder */
         if (caps2 & 0x200000) dim = 2;
         auto cc = [](const char *s) { return (uint32_t)s[0] | (uint32_t)s[1] << 8 | (uint32_t)s[2] << 16 | (uint32_t)s[3] << 24; };
-        if (pff & 4) {
-            if (fourcc == cc("DXT1")) dxgi = DXGI_BC1;
-            else if (fourcc == cc("DXT2")) { dxgi = DXGI_BC2; premul_src = true; alpha_mode = 2; }
-            else if (fourcc == cc("DXT3")) dxgi = DXGI_BC2;
-            else if (fourcc == cc("DXT4")) { dxgi = DXGI_BC3; premul_src = true; alpha_mode = 2; }
-            else if (fourcc == cc("DXT5")) dxgi = DXGI_BC3;
-            else if (fourcc == 113) dxgi = DXGI_R16G16B16A16_FLOAT;
-            else if (fourcc == 116) dxgi = DXGI_R32G32B32A32_FLOAT;
-            else if (fourcc == cc("DX10")) {
-                if (n < 148) return WINCODEC_ERR_BADHEADER;
-                dxgi = le32(p + 128);
-                uint32_t rdim = le32(p + 132), misc = le32(p + 136);
-                array = std::max<uint32_t>(1, le32(p + 140));
-                alpha_mode = le32(p + 144) & 7;
-                dim = rdim == 2 ? 0 : rdim == 4 ? 2 : 1;
-                if (misc & 4) { faces = 6; dim = 3; }
-                data_off = 148;
-            } else return WINCODEC_ERR_BADHEADER;
-        } else if (bits == 32 && rm == 0xff0000 && gm == 0xff00 && bm == 0xff) dxgi = am ? DXGI_B8G8R8A8 : DXGI_B8G8R8X8;
-        else if (bits == 32 && rm == 0xff && gm == 0xff00 && bm == 0xff0000) dxgi = DXGI_R8G8B8A8_UNORM;
-        else if (bits == 16 && rm == 0xf800 && gm == 0x7e0 && bm == 0x1f) dxgi = DXGI_B5G6R5;
-        else if (bits == 16 && rm == 0x7c00 && gm == 0x3e0 && bm == 0x1f) dxgi = DXGI_B5G5R5A1;
-        else if (bits == 24 && rm == 0xff0000 && gm == 0xff00 && bm == 0xff) dxgi = DXGI_FAKE_BGR24;
-        else if (bits == 8 && (pff & 0x20000) && rm == 0xff) dxgi = DXGI_R8_UNORM;
-        else if (bits == 8 && (pff & 2) && am == 0xff) dxgi = DXGI_A8_UNORM;
-        else if (bits == 32 && rm == 0x3ff && gm == 0xffc00 && bm == 0x3ff00000) dxgi = DXGI_R10G10B10A2_UNORM;
-        else return WINCODEC_ERR_BADHEADER;
-        const GUID *fmt = wic_format(dxgi);
-        if (!fmt || !width || !height) return WINCODEC_ERR_BADHEADER;
+        if (!(pff & 4)) return WINCODEC_ERR_BADHEADER;      /* uncompressed DDS unsupported by Win11 WIC DDS decoder */
+        if (fourcc == cc("DXT1")) { dxgi = DXGI_BC1; premul_src = true; alpha_mode = 2; }
+        else if (fourcc == cc("DXT2")) { dxgi = DXGI_BC2; premul_src = true; alpha_mode = 2; }
+        else if (fourcc == cc("DXT3")) { dxgi = DXGI_BC2; alpha_mode = 0; }
+        else if (fourcc == cc("DXT4")) { dxgi = DXGI_BC3; premul_src = true; alpha_mode = 2; }
+        else if (fourcc == cc("DXT5")) { dxgi = DXGI_BC3; alpha_mode = 0; }
+        else if (fourcc == cc("DX10")) {
+            if (n < 148) return WINCODEC_ERR_STREAMREAD;
+            dxgi = le32(p + 128);
+            uint32_t rdim = le32(p + 132), misc = le32(p + 136);
+            array = std::max<uint32_t>(1, le32(p + 140));
+            alpha_mode = le32(p + 144) & 7;
+            if (misc & 4) return WINCODEC_ERR_BADHEADER;    /* cubemaps unsupported */
+            dim = rdim == 2 ? 0 : rdim == 4 ? 2 : 1;
+            if (alpha_mode == 2) premul_src = true;
+            data_off = 148;
+        } else return WINCODEC_ERR_BADHEADER;
+        bool is_bc = dxgi == DXGI_BC1 || dxgi == DXGI_BC1_SRGB || (dxgi >= DXGI_BC2 && dxgi <= DXGI_BC3_SRGB);
+        if (!is_bc || !width || !height) return WINCODEC_ERR_BADHEADER;
+        const GUID *fmt = alpha_mode == 2 ? &GUID_WICPixelFormat32bppPBGRA : &GUID_WICPixelFormat32bppBGRA;
         if (dxgi == DXGI_BC1 || dxgi == DXGI_BC1_SRGB) { block_bytes = 8; block_w = 4; }
         else if (dxgi >= DXGI_BC2 && dxgi <= DXGI_BC3_SRGB) { block_bytes = 16; block_w = 4; }
         else block_bytes = wic_pf_find(*fmt)->bpp / 8;
@@ -654,7 +736,7 @@ public:
                     if (x >= f.w || y >= f.h) continue;
                     BYTE *o = dst + (size_t)y * stride + 4 * x;
                     BYTE a = px[k][3];
-                    if (premul_src || a == 255) { o[0] = px[k][0]; o[1] = px[k][1]; o[2] = px[k][2]; }
+                    if (*f.fmt == GUID_WICPixelFormat32bppBGRA || premul_src || a == 255) { o[0] = px[k][0]; o[1] = px[k][1]; o[2] = px[k][2]; }
                     else { o[0] = (BYTE)((px[k][0] * a + 127) / 255); o[1] = (BYTE)((px[k][1] * a + 127) / 255); o[2] = (BYTE)((px[k][2] * a + 127) / 255); }
                     o[3] = a;
                 }
@@ -662,6 +744,7 @@ public:
         return S_OK;
     }
     bool is_dds() override { return true; }
+    bool decoder_meta(std::vector<IWICMetadataReader_ *> &) override { return true; }
     HRESULT dds_params(WICDdsParameters *p) override
     {
         p->Width = width; p->Height = height; p->Depth = depth; p->MipLevels = mips; p->ArraySize = array;
@@ -681,10 +764,12 @@ public:
     }
     HRESULT dds_blocks(UINT i, const WICRect *rc, UINT stride, UINT size, BYTE *buf) override
     {
+        if (rc && (rc->Width <= 0 || rc->Height <= 0)) return E_INVALIDARG;
         WICDdsFormatInfo info; UINT bw, bh;
         dds_format(i, &info, &bw, &bh);
         const wic_frame_info &f = frames[i];
-        return wic_copy_rect(data->p + f.off, bw * block_bytes, bw, bh, block_bytes * 8, rc, stride, size, buf);
+        HRESULT hr = wic_copy_rect(data->p + f.off, bw * block_bytes, bw, bh, block_bytes * 8, rc, stride, size, buf);
+        return hr == WINCODEC_ERR_INSUFFICIENTBUFFER ? E_INVALIDARG : hr;
     }
 };
 }

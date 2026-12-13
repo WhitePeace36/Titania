@@ -662,7 +662,8 @@ static HRESULT STDMETHODCALLTYPE or_GetValue(IWICMetadataReader *self, const PRO
 {
     OuterReader *o = (OuterReader *)self;
     (void)sc;
-    if (id && id->vt == VT_UI2 && id->uiVal == 1) {
+    if (id && ((id->vt == VT_UI2 && id->uiVal == 1) ||
+               (id->vt == VT_CLSID && id->puuid && IsEqualGUID(id->puuid, &GUID_MetadataFormatIfd)))) {
         if (val) { PropVariantInit(val); val->vt = VT_UNKNOWN; val->punkVal = o->child_host; IUnknown_AddRef(o->child_host); }
         return S_OK;
     }
@@ -972,7 +973,7 @@ static void test_rev603_regressions(IWICImagingFactory *fac)
             CHECKHR(IWICMetadataQueryReader_GetEnumerator(nqr, &es), S_OK);
             LPOLESTR name = NULL; ULONG got = 0;
             CHECKHR(IEnumString_Next(es, 1, &name, &got), S_OK);
-            CHECK(got == 1 && name && wcscmp(name, L"/ifd") == 0);
+            CHECK(got == 1 && name && wcscmp(name, L"/{ushort=1}") == 0);
             CoTaskMemFree(name);
             IEnumString_Release(es);
             IWICMetadataQueryReader_Release(nqr);
@@ -1076,7 +1077,7 @@ static void test_rev603_regressions(IWICImagingFactory *fac)
         CHECKHR(IWICBitmapDecoder_GetFrame(dec, 0, &fr0), S_OK);
         CHECKHR(IWICBitmapFrameDecode_CopyPalette(fr0, rp), S_OK);
         CHECKHR(IWICPalette_GetColors(rp, 2, rc, &got), S_OK);
-        CHECK(got == 2 && rc[0] == 0xffaa0000 && (rc[1] >> 24) == 0);
+        CHECK(got == 2 && rc[0] == 0xffaa0000 && rc[1] == 0xff00bb00);
         CHECKHR(IWICBitmapDecoder_GetFrame(dec, 1, &fr1), S_OK);
         CHECKHR(IWICBitmapFrameDecode_CopyPalette(fr1, rp), S_OK);
         CHECKHR(IWICPalette_GetColors(rp, 2, rc, &got), S_OK);

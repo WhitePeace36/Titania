@@ -326,15 +326,14 @@ static WINAPI HRESULT tt_IWICBitmapFrameEncode_SetThumbnail_Proxy(IWICBitmapFram
     return iface->SetThumbnail(pIThumbnail);
 }
 
+extern HRESULT wic_frame_encode_write_source_proxy(IWICBitmapFrameEncode_ *iface, IWICBitmapSource_ *pIBitmapSource, WICRect *prc);
+
 static WINAPI HRESULT tt_IWICBitmapFrameEncode_WriteSource_Proxy(IWICBitmapFrameEncode_ *iface, IWICBitmapSource_ *pIBitmapSource,
                                                                  WICRect *prc)
 {
     if (!wic_iface_valid(iface, 11)) return E_INVALIDARG;
-    if (prc) {
-        if (!tt_mem_readable(prc, sizeof(WICRect))) return E_INVALIDARG;
-        if (prc->Width <= 0 || prc->Height <= 0) prc = nullptr;
-    }
-    return iface->WriteSource(pIBitmapSource, prc);
+    if (prc && !tt_mem_readable(prc, sizeof(WICRect))) return E_INVALIDARG;
+    return wic_frame_encode_write_source_proxy(iface, pIBitmapSource, prc);
 }
 
 static WINAPI HRESULT tt_IWICBitmapFrameEncode_Commit_Proxy(IWICBitmapFrameEncode_ *iface)

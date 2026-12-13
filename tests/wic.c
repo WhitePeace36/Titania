@@ -360,7 +360,7 @@ static void test_gdi(void)
     DWORD px[4] = { 0x80102030, 0xff405060, 0x00000000, 0xffffffff };
     memcpy(bits, px, 16);
     IWICBitmap *b = NULL; GUID g; UINT w, h; DWORD out[4];
-    CHECKHR(IWICImagingFactory_CreateBitmapFromHBITMAP(fac, NULL, NULL, WICBitmapUseAlpha, &b), E_INVALIDARG);
+    CHECKHR(IWICImagingFactory_CreateBitmapFromHBITMAP(fac, NULL, NULL, WICBitmapUseAlpha, &b), WINCODEC_ERR_WIN32ERROR);
     CHECKHR(IWICImagingFactory_CreateBitmapFromHBITMAP(fac, hbm, NULL, WICBitmapUseAlpha, &b), S_OK);
     if (b) {
         IWICBitmap_GetPixelFormat(b, &g); CHECK(IsEqualGUID(&g, &GUID_WICPixelFormat32bppBGRA));
@@ -385,7 +385,7 @@ static void test_gdi(void)
         }
         DestroyIcon(icon);
     }
-    CHECKHR(IWICImagingFactory_CreateBitmapFromHICON(fac, NULL, &b), E_INVALIDARG);
+    CHECKHR(IWICImagingFactory_CreateBitmapFromHICON(fac, NULL, &b), HRESULT_FROM_WIN32(ERROR_INVALID_CURSOR_HANDLE));
     DeleteObject(ii.hbmMask);
     DeleteObject(hbm);
 }
@@ -889,7 +889,7 @@ static void test_encoder_errors(void)
     CHECKHR(IWICBitmapFrameEncode_WritePixels(f, 1, 7, 8, px), E_INVALIDARG);
     CHECKHR(IWICBitmapFrameEncode_WritePixels(f, 3, 8, 24, px), WINCODEC_ERR_CODECTOOMANYSCANLINES);
     CHECKHR(IWICBitmapFrameEncode_WritePixels(f, 1, 8, 8, px), S_OK);
-    CHECKHR(IWICBitmapFrameEncode_Commit(f), WINCODEC_ERR_WRONGSTATE);
+    CHECKHR(IWICBitmapFrameEncode_Commit(f), (HRESULT)0x88982f8fu /* WINCODEC_ERR_UNEXPECTEDSIZE */);
     CHECKHR(IWICBitmapFrameEncode_WritePixels(f, 1, 8, 8, px), S_OK);
     CHECKHR(IWICBitmapFrameEncode_Commit(f), S_OK);
     CHECKHR(IWICBitmapFrameEncode_Commit(f), WINCODEC_ERR_WRONGSTATE);
@@ -1081,7 +1081,7 @@ static void test_gif(void)
             CHECKHR(IWICMetadataReader_GetValue(r, NULL, &id, &v), WINCODEC_ERR_PROPERTYNOTFOUND);
             IWICMetadataReader_Release(r);
         }
-        CHECKHR(IWICMetadataBlockReader_GetReaderByIndex(br, 5, &r), WINCODEC_ERR_VALUEOUTOFRANGE);
+        CHECKHR(IWICMetadataBlockReader_GetReaderByIndex(br, 5, &r), E_INVALIDARG);
         IWICMetadataBlockReader_Release(br);
     }
     IWICBitmapFrameDecode_Release(fr);
@@ -1280,7 +1280,7 @@ static void test_dds(void)
         }
         IWICBitmapDecoder_Release(d);
     }
-    /* uncompressed A8R8G8B8 2x2 with two mip levels */
+    /* uncompressed A8R8G8B8 DDS is rejected with WINCODEC_ERR_BADHEADER on Win11 WIC DDS decoder */
     memset(dds, 0, sizeof dds);
     memcpy(dds, "DDS ", 4); put32(dds + 4, 124); put32(dds + 8, 0x1007 | 0x20000);
     put32(dds + 12, 2); put32(dds + 16, 2); put32(dds + 28, 2);
@@ -1289,16 +1289,8 @@ static void test_dds(void)
     DWORD pix[5] = { 0x80112233, 0xff445566, 0x00000000, 0xffffffff, 0x7f010203 };
     memcpy(dds + 128, pix, 20);
     d = decode_bytes(dds, 148, &hr);
-    CHECKHR(hr, S_OK);
-    if (d) {
-        UINT fc, w, h; GUID g; DWORD out[4];
-        IWICBitmapDecoder_GetFrameCount(d, &fc); CHECK(fc == 2);
-        frame_pixels(d, 0, &g, &w, &h, (BYTE *)out, 8, 16);
-        CHECK(IsEqualGUID(&g, &GUID_WICPixelFormat32bppBGRA) && !memcmp(out, pix, 16));
-        frame_pixels(d, 1, &g, &w, &h, (BYTE *)out, 4, 4);
-        CHECK(w == 1 && h == 1 && out[0] == 0x7f010203);
-        IWICBitmapDecoder_Release(d);
-    }
+    CHECKHR(hr, WINCODEC_ERR_BADHEADER);
+    if (d) IWICBitmapDecoder_Release(d);
 }
 
 /* ---- malformed files: sizes and lengths taken from the file must never reach memory unchecked ---- */
@@ -1435,7 +1427,7 @@ static void test_malformed(void)
     put32(dds + 76, 32); put32(dds + 80, 4); memcpy(dds + 84, "DX10", 4);
     put32(dds + 128, DXGI_FORMAT_R32G32B32A32_FLOAT); put32(dds + 132, 3); put32(dds + 140, 1);
     d = decode_bytes(dds, sizeof dds, &hr);
-    CHECKHR(hr, WINCODEC_ERR_BADIMAGE);
+    CHECKHR(hr, WINCODEC_ERR_BADHEADER);
     if (d) {
         IWICDdsDecoder *dd = NULL;
         IWICBitmapDecoder_QueryInterface(d, &IID_IWICDdsDecoder, (void **)&dd);
@@ -1454,7 +1446,7 @@ static void test_malformed(void)
     put32(dds + 12, 1); put32(dds + 16, 1);
     put32(dds + 128, DXGI_FORMAT_B8G8R8A8_UNORM); put32(dds + 140, 0xffffffff);
     d = decode_bytes(dds, 152, &hr);
-    CHECKHR(hr, WINCODEC_ERR_BADIMAGE);
+    CHECKHR(hr, WINCODEC_ERR_BADHEADER);
     if (d) IWICBitmapDecoder_Release(d);
     /* JPEG with a COM segment of length 0. Bug: the comment reader took len - 2 = SIZE_MAX - 1 bytes. */
     if (jpeg_ok) {
@@ -1944,11 +1936,12 @@ static void test_parser_and_arith_safety(void)
         CHECKHR(IWICStream_InitializeFromIStreamRegion(s, base, off, max), S_OK);
         li.QuadPart = 1;
         CHECKHR(IWICStream_Seek(s, li, STREAM_SEEK_SET, &pos), S_OK);
-        CHECKHR(IWICStream_Write(s, buf, 0xFFFFFFFFu, &done), STG_E_MEDIUMFULL);
+        CHECKHR(IWICStream_Write(s, buf, 0xFFFFFFFFu, &done), S_OK);
+        CHECK(done == 3);
         li.QuadPart = 0x7FFFFFFFFFFFFFFFLL;
-        CHECKHR(IWICStream_Seek(s, li, STREAM_SEEK_CUR, &pos), HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW));
+        CHECKHR(IWICStream_Seek(s, li, STREAM_SEEK_CUR, &pos), WINCODEC_ERR_VALUEOUTOFRANGE);
         li.QuadPart = (-0x7FFFFFFFFFFFFFFFLL - 1LL);
-        CHECKHR(IWICStream_Seek(s, li, STREAM_SEEK_CUR, &pos), HRESULT_FROM_WIN32(ERROR_ARITHMETIC_OVERFLOW));
+        CHECKHR(IWICStream_Seek(s, li, STREAM_SEEK_CUR, &pos), WINCODEC_ERR_VALUEOUTOFRANGE);
         IWICStream_Release(s);
         IStream_Release(base);
     }

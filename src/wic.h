@@ -573,6 +573,8 @@ const wic_codec *wic_codecs(size_t *n);
 const wic_codec *wic_find_codec(const GUID &clsid_or_container, bool encoder);
 bool wic_codec_matches(const wic_codec *c, const BYTE *head, size_t n);
 HRESULT wic_create_component_info(const GUID &clsid, IWICComponentInfo_ **out);
+bool wic_component_cache_warm();
+void wic_mark_cache_warm();
 struct wic_bag_prop { const char *name; USHORT vt; double def; bool init_empty = false; };
 HRESULT wic_create_property_bag(const wic_bag_prop *props, UINT n, IPropertyBag2_ **out);
 HRESULT wic_create_property_bag_from_pb2(const PROPBAG2_ *opts, UINT n, IPropertyBag2_ **out);
@@ -593,6 +595,7 @@ public:
     virtual ~wic_decoder_backend() {}
     std::shared_ptr<wic_bytes> data;
     std::vector<wic_frame_info> frames;
+    UINT active_frame = 0;
     virtual HRESULT parse() = 0;                                   /* fills frames */
     virtual HRESULT decode(UINT i, BYTE *dst, UINT stride) = 0;    /* the whole frame in its format */
     /* rows y0 .. y0 + rows - 1 of a frame (row y0 at dst), for a sub-rectangle of a frame too big to

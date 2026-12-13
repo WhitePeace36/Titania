@@ -206,21 +206,17 @@ static const BYTE (*unpremul_table(void))[256]
     return t;
 }
 
-/* gray from colour: integer formats store sRGB(Y), Y in [0,1] -> 8-bit through a table */
-static BYTE *gray_lut;   /* 4097 entries over Y */
+static inline BYTE l2s_u8(float c)
+{
+    if (c <= 0.0f) return 0;
+    if (c >= 1.0f) return 255;
+    float s = linear_to_srgb(c);
+    int v = (int)(s * 256.0f);
+    return v <= 0 ? 0 : v >= 255 ? 255 : (BYTE)v;
+}
 static inline BYTE y_to_gray8(float y)
 {
-    BYTE *t = __atomic_load_n(&gray_lut, __ATOMIC_ACQUIRE);
-    if (!t) {
-        t = (BYTE *)malloc(4097);
-        for (int i = 0; i <= 4096; i++) t[i] = u8(linear_to_srgb(i / 4096.0f));
-        BYTE *exp = nullptr;
-        if (!__atomic_compare_exchange_n(&gray_lut, &exp, t, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) { free(t); t = exp; }
-    }
-    if (y <= 0) return 0;
-    if (y >= 1) return 255;
-    float f = y * 4096.0f; int i = (int)f; float fr = f - i;
-    return fr < 0.5f || i == 4096 ? t[i] : t[i + 1];
+    return l2s_u8(y);
 }
 
 /* ---- generic path: rows of float RGBA ---- */
@@ -471,7 +467,10 @@ static void transform_row(const wic_pf *s, const wic_pf *d, px *p, UINT w)
     if (cur_lin != d_lin) {
         if (d_lin) for (UINT x = 0; x < w; x++) { p[x].r = srgb_to_linear(p[x].r); p[x].g = srgb_to_linear(p[x].g); p[x].b = srgb_to_linear(p[x].b); }
         else if (gray_conv && d->id == PFI_G8) { /* stored through y_to_gray8 by the caller */ }
-        else for (UINT x = 0; x < w; x++) {
+        else if (d->bpp <= 32 && d->id != PFI_G16 && d->id != PFI_BGR101010 &&
+                 d->id != PFI_RGBA1010102 && d->id != PFI_R10G10B10A2) for (UINT x = 0; x < w; x++) {
+            p[x].r = l2s_u8(p[x].r) / 255.0f; p[x].g = l2s_u8(p[x].g) / 255.0f; p[x].b = l2s_u8(p[x].b) / 255.0f;
+        } else for (UINT x = 0; x < w; x++) {
             p[x].r = linear_to_srgb(std::clamp(p[x].r, 0.0f, 1.0f)); p[x].g = linear_to_srgb(std::clamp(p[x].g, 0.0f, 1.0f));
             p[x].b = linear_to_srgb(std::clamp(p[x].b, 0.0f, 1.0f));
         }
@@ -577,6 +576,27 @@ void wic_convert(const wic_pf *s, const BYTE *src, size_t ss, const wic_pf *d, B
     }
     int sid = s->id, did = d->id;
     if (lut_src(sid) && is32(did)) { lut_rows(s, src, ss, d, dst, ds, w, h, spal, nspal); return; }
+    if (is32(sid) && (did == PFI_PRGBA64 || did == PFI_PBGRA64)) {
+        bool s_pm = sid == PFI_PBGRA || sid == PFI_PRGBA;
+        bool s_alpha = s_pm || sid == PFI_BGRA || sid == PFI_RGBA;
+        bool s_rgb = rgb_order(sid), d_rgb = did == PFI_PRGBA64;
+        for (UINT y = 0; y < h; y++) {
+            const BYTE *p = src + y * ss; BYTE *o = dst + y * ds;
+            for (UINT x = 0; x < w; x++, p += 4, o += 8) {
+                UINT r = s_rgb ? p[0] : p[2], g = p[1], b = s_rgb ? p[2] : p[0], a = s_alpha ? p[3] : 255;
+                if (s_pm) {
+                    if (a) { r = std::min(255u, (r * 255u) / a); g = std::min(255u, (g * 255u) / a); b = std::min(255u, (b * 255u) / a); }
+                    else r = g = b = 0;
+                }
+                UINT a16 = a * 257u;
+                uint16_t r16 = (uint16_t)((r * 257u * a16) >> 16);
+                uint16_t g16 = (uint16_t)((g * 257u * a16) >> 16);
+                uint16_t b16 = (uint16_t)((b * 257u * a16) >> 16);
+                wr16(o, d_rgb ? r16 : b16); wr16(o + 2, g16); wr16(o + 4, d_rgb ? b16 : r16); wr16(o + 6, (uint16_t)a16);
+            }
+        }
+        return;
+    }
     if (is32(sid) && is32(did)) { swz32_rows(sid, src, ss, did, dst, ds, w, h); return; }
     if ((sid == PFI_BGR24 || sid == PFI_RGB24) && is32(did)) {
         bool swap = rgb_order(sid) != rgb_order(did);
@@ -647,7 +667,6 @@ std::vector<WICColor> wic_median_cut(const BYTE *bgra, size_t stride, UINT w, UI
         size_t n = b.size();
         out.push_back(0xff000000u | (uint32_t)((s[2] + n / 2) / n) << 16 | (uint32_t)((s[1] + n / 2) / n) << 8 | (uint32_t)((s[0] + n / 2) / n));
     }
-    while (out.size() < want) out.push_back(0xff000000u);
     if (transparent) out.push_back(0);
     return out;
 }

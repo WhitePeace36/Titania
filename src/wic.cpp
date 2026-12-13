@@ -111,13 +111,16 @@ public:
         }
         case INNER: return inner->Read(buf, n, got);
         case REGION: {
+            if (!buf) return E_INVALIDARG;
             uint64_t k = rpos < max ? std::min<uint64_t>(n, max - rpos) : 0;
             if (!k) { if (got) *got = 0; return S_OK; }   /* at the region's end: the inner stream is not read there */
             if (off > (uint64_t)INT64_MAX || rpos > (uint64_t)INT64_MAX - off) return WIC_E_OVERFLOW;
+            uint64_t saved = 0; bool has_saved = SUCCEEDED(inner->Seek(0, 1, &saved));
             uint64_t np; HRESULT hr = inner->Seek((int64_t)(off + rpos), 0, &np);
-            if (FAILED(hr)) return hr;
+            if (FAILED(hr)) { if (has_saved) inner->Seek((int64_t)saved, 0, nullptr); return hr; }
             ULONG g = 0; hr = inner->Read(buf, (ULONG)k, &g);
-            rpos += g; if (got) *got = g;
+            if (has_saved) inner->Seek((int64_t)saved, 0, nullptr);
+            if (SUCCEEDED(hr)) { rpos += g; if (got) *got = g; }
             return hr;
         }
         }
@@ -136,39 +139,56 @@ public:
             return S_OK;
         case INNER: return inner->Write(buf, n, done);
         case REGION: {
-            if (rpos > max || n > max - rpos) return STG_E_MEDIUMFULL_;
+            if (!buf) return E_INVALIDARG;
+            uint64_t k = rpos < max ? std::min<uint64_t>(n, max - rpos) : 0;
+            if (!k) { if (done) *done = 0; return S_OK; }
             if (off > (uint64_t)INT64_MAX || rpos > (uint64_t)INT64_MAX - off) return WIC_E_OVERFLOW;
+            uint64_t saved = 0; bool has_saved = SUCCEEDED(inner->Seek(0, 1, &saved));
             uint64_t np; HRESULT hr = inner->Seek((int64_t)(off + rpos), 0, &np);
-            if (FAILED(hr)) return hr;
-            ULONG w = 0; hr = inner->Write(buf, n, &w);
-            rpos += w; if (done) *done = w;
+            if (FAILED(hr)) { if (has_saved) inner->Seek((int64_t)saved, 0, nullptr); return hr; }
+            ULONG w = 0; hr = inner->Write(buf, (ULONG)k, &w);
+            if (has_saved) inner->Seek((int64_t)saved, 0, nullptr);
+            if (SUCCEEDED(hr)) { rpos += w; if (done) *done = w; }
             return hr;
         }
         }
         return E_FAIL;
     }
+    uint64_t region_end() const
+    {
+        STATSTG_ st = {};
+        if (inner && SUCCEEDED(inner->Stat(&st, 1))) {
+            if (st.pwcsName) tt_heap_free(st.pwcsName);
+            uint64_t avail = st.cbSize > off ? st.cbSize - off : 0;
+            return std::min(max, avail);
+        }
+        return max;
+    }
     HRESULT WINAPI Seek(int64_t move, DWORD origin, uint64_t *newpos) override
     {
         if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
         if (kind == INNER) return inner->Seek(move, origin, newpos);
-        uint64_t cur = kind == REGION ? rpos : pos, end = kind == REGION ? max : size;
+        uint64_t cur = kind == REGION ? rpos : pos;
+        uint64_t end = kind == REGION ? region_end() : size;
         uint64_t base;
         if (origin == 0) base = 0;
         else if (origin == 1) base = cur;
         else if (origin == 2) base = end;
         else return E_INVALIDARG;   /* STG_E_INVALIDFUNCTION */
+        HRESULT oob = kind == REGION ? WINCODEC_ERR_VALUEOUTOFRANGE : E_INVALIDARG;
+        HRESULT ovf = kind == REGION ? WINCODEC_ERR_VALUEOUTOFRANGE : WIC_E_OVERFLOW;
         uint64_t np;
         if (move >= 0) {
             uint64_t u = (uint64_t)move;
-            if (kind == MEM && u > 0xffffffffull) return WIC_E_OVERFLOW;
-            if (__builtin_add_overflow(base, u, &np) || np > (uint64_t)INT64_MAX) return WIC_E_OVERFLOW;
-            if (kind == MEM && np > 0xffffffffull) return WIC_E_OVERFLOW;
-            if (np > end) return E_INVALIDARG;
+            if (kind == MEM && u > 0xffffffffull) return ovf;
+            if (__builtin_add_overflow(base, u, &np) || np > (uint64_t)INT64_MAX) return ovf;
+            if (kind == MEM && np > 0xffffffffull) return ovf;
+            if (np > end) return oob;
         } else {
             uint64_t mag = -(uint64_t)move;   /* unsigned negation: safe for INT64_MIN */
-            if (mag > base) return WIC_E_OVERFLOW;
+            if (mag > base) return ovf;
             np = base - mag;
-            if (np > end) return E_INVALIDARG;
+            if (np > end) return oob;
         }
         if (kind == REGION) rpos = np; else pos = (size_t)np;
         if (newpos) *newpos = np;
@@ -183,17 +203,14 @@ public:
     HRESULT WINAPI CopyTo(IStream_ *dst, uint64_t n, uint64_t *rd, uint64_t *wr) override
     {
         if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
-        if (kind == INNER) {
-            if (!dst) return E_INVALIDARG;
-            return inner->CopyTo(dst, n, rd, wr);
-        }
+        if (kind == INNER) return inner->CopyTo(dst, n, rd, wr);
         return E_NOTIMPL;
     }
     HRESULT WINAPI Commit(DWORD f) override
     {
         if (kind == NONE) return WINCODEC_ERR_NOTINITIALIZED;
         if (kind == INNER) return inner->Commit(f);
-        return E_NOTIMPL;
+        return S_OK;
     }
     HRESULT WINAPI Revert() override
     {
@@ -818,7 +835,7 @@ public:
     {
         if (!p) return E_INVALIDARG;
         if (!src) return WINCODEC_ERR_WRONGSTATE;
-        if (!(dpf->flags & PF_INDEXED)) return spf->flags & PF_INDEXED ? src->CopyPalette(p) : WINCODEC_ERR_WRONGSTATE;
+        if (!(dpf->flags & PF_INDEXED)) return src->CopyPalette(p);
         return wic_palette_set(p, dpal.data(), (UINT)dpal.size(), dpal_type);
     }
     HRESULT WINAPI CopyPixels(const WICRect *rc, UINT stride, UINT size, BYTE *buf) override
@@ -883,7 +900,7 @@ public:
                     else dpal = wic_median_cut(px.p, st, w, h, 1u << std::min<UINT>(8, b->bpp), threshold > 0);
                 } else {
                     bool ok; dpal = wic_predefined_palette(pal_type, threshold > 0, &ok);
-                    if (!ok) res = E_INVALIDARG;
+                    if (!ok || dpal.size() > (1u << b->bpp)) res = E_INVALIDARG;
                     else dpal_type = pal_type;
                 }
                 if (SUCCEEDED(res) && dpal.size() > (1u << b->bpp)) dpal.resize(1u << b->bpp);
@@ -1029,15 +1046,15 @@ public:
         }
         return qi(iid, o, { &IID_IWICBitmapScaler, &IID_IWICBitmapSource });
     }
-    HRESULT WINAPI GetSize(UINT *pw, UINT *ph) override { if (!pw || !ph) return E_INVALIDARG; if (!src) return WINCODEC_ERR_NOTINITIALIZED; *pw = w; *ph = h; return S_OK; }
+    HRESULT WINAPI GetSize(UINT *pw, UINT *ph) override { if (!src) return WINCODEC_ERR_NOTINITIALIZED; if (!pw || !ph) return E_INVALIDARG; *pw = w; *ph = h; return S_OK; }
     HRESULT WINAPI GetPixelFormat(GUID *f) override
     {
         if (!f) return E_INVALIDARG;
-        if (!src) { *f = GUID_WICPixelFormatDontCare; return WINCODEC_ERR_NOTINITIALIZED; }
+        if (!src) { *f = GUID_WICPixelFormatDontCare; return S_OK; }
         *f = *pf->guid; return S_OK;
     }
-    HRESULT WINAPI GetResolution(double *x, double *y) override { if (!x || !y) return E_INVALIDARG; if (!src) return WINCODEC_ERR_NOTINITIALIZED; return src->GetResolution(x, y); }
-    HRESULT WINAPI CopyPalette(IWICPalette_ *p) override { if (!p) return E_INVALIDARG; if (!src) return WINCODEC_ERR_NOTINITIALIZED; return src->CopyPalette(p); }
+    HRESULT WINAPI GetResolution(double *x, double *y) override { if (!src) return WINCODEC_ERR_NOTINITIALIZED; if (!x || !y) return E_INVALIDARG; return src->GetResolution(x, y); }
+    HRESULT WINAPI CopyPalette(IWICPalette_ *p) override { if (!p) return E_INVALIDARG; if (!src) return WINCODEC_ERR_PALETTEUNAVAILABLE; return src->CopyPalette(p); }
     /* channel layout of the formats that are filtered (others use nearest neighbour) */
     static bool layout(int id, int &elem, int &ch, int &alpha)
     {
@@ -1232,9 +1249,6 @@ public:
             if (pf->bpp < 8) memset(d, 0, wic_row_bytes(pf->bpp, r.Width));
             for (INT x = 0; x < r.Width; x++) {
                 int ox = r.X + x, oy = r.Y + y;
-                /* flips apply after the rotation, as Windows composes them */
-                if (fh) ox = (int)ow - 1 - ox;
-                if (fv) oy = (int)oh - 1 - oy;
                 int sx, sy;
                 switch (rot) {
                 case 1: sx = oy; sy = (int)sh - 1 - ox; break;
@@ -1242,6 +1256,8 @@ public:
                 case 3: sx = (int)sw - 1 - oy; sy = ox; break;
                 default: sx = ox; sy = oy;
                 }
+                if (fh) sx = (int)sw - 1 - sx;
+                if (fv) sy = (int)sh - 1 - sy;
                 copy_bits(cache.px.p + (size_t)sy * cache.stride, (UINT)sx, d, (UINT)x, pf->bpp);
             }
         }
@@ -1386,9 +1402,11 @@ namespace {
 struct BITMAP_ { LONG bmType, bmWidth, bmHeight, bmWidthBytes; WORD bmPlanes, bmBitsPixel; void *bmBits; };
 struct BMIH_ { DWORD biSize; LONG biWidth, biHeight; WORD biPlanes, biBitCount; DWORD biCompression, biSizeImage; LONG biXPelsPerMeter, biYPelsPerMeter; DWORD biClrUsed, biClrImportant; };
 struct BMI_ { BMIH_ h; DWORD colors[256]; };
+struct DIBSECTION_ { BITMAP_ dsBm; BMIH_ dsBmih; DWORD dsBitfields[3]; HANDLE dshSection; DWORD dsOffset; };
 struct ICONINFO_ { BOOL fIcon; DWORD xHotspot, yHotspot; HANDLE hbmMask, hbmColor; };
 typedef int (WINAPI *getobject_fn)(HANDLE, int, void *);
 typedef int (WINAPI *getdibits_fn)(HDC, HANDLE, UINT, UINT, void *, BMI_ *, UINT);
+typedef UINT (WINAPI *getpalentries_fn)(HANDLE, UINT, UINT, void *);
 typedef HDC (WINAPI *ccdc_fn)(HDC);
 typedef BOOL (WINAPI *deldc_fn)(HDC);
 typedef BOOL (WINAPI *geticoninfo_fn)(HICON, ICONINFO_ *);
@@ -1399,7 +1417,7 @@ template <class F> F gdi(const char *dll, const char *n) { return (F)tt_builtin_
 HRESULT hbitmap_bits(HANDLE hbm, int bpp, wic_buf &px, UINT &w, UINT &h, UINT &stride_out, std::vector<WICColor> *pal)
 {
     BITMAP_ bm;
-    if (!gdi<getobject_fn>("gdi32", "GetObjectW")(hbm, sizeof bm, &bm)) return E_INVALIDARG;
+    if (!gdi<getobject_fn>("gdi32", "GetObjectW")(hbm, sizeof bm, &bm)) return (HRESULT)0x88982f94u;
     if (bm.bmWidth <= 0 || bm.bmHeight == 0 || bm.bmHeight == INT_MIN) return E_INVALIDARG;
     w = (UINT)bm.bmWidth;
     h = (UINT)(bm.bmHeight < 0 ? -bm.bmHeight : bm.bmHeight);
@@ -1410,6 +1428,29 @@ HRESULT hbitmap_bits(HANDLE hbm, int bpp, wic_buf &px, UINT &w, UINT &h, UINT &s
     stride_out = (UINT)stride64;
     BMI_ bi; memset(&bi, 0, sizeof bi);
     bi.h.biSize = sizeof(BMIH_); bi.h.biWidth = (LONG)w; bi.h.biHeight = -(LONG)h; bi.h.biPlanes = 1; bi.h.biBitCount = (WORD)bpp;
+    if (bpp <= 8) {
+        DIBSECTION_ ds; memset(&ds, 0, sizeof ds);
+        if (gdi<getobject_fn>("gdi32", "GetObjectW")(hbm, sizeof ds, &ds) == (int)sizeof(ds) &&
+            ds.dsBm.bmBits && ds.dsBm.bmBitsPixel == bpp && ds.dsBm.bmWidthBytes > 0) {
+            const BYTE *src_bits = (const BYTE *)ds.dsBm.bmBits;
+            UINT sstride = (UINT)ds.dsBm.bmWidthBytes;
+            UINT rb = std::min<UINT>(sstride, stride_out);
+            bool top_down = ds.dsBmih.biHeight < 0;
+            for (UINT y = 0; y < h; y++) {
+                UINT sy = top_down ? y : (h - 1 - y);
+                memcpy(px.p + (size_t)y * stride_out, src_bits + (size_t)sy * sstride, rb);
+            }
+            if (pal) {
+                HDC dc = gdi<ccdc_fn>("gdi32", "CreateCompatibleDC")(nullptr);
+                gdi<getdibits_fn>("gdi32", "GetDIBits")(dc, hbm, 0, 0, nullptr, &bi, 0);
+                gdi<deldc_fn>("gdi32", "DeleteDC")(dc);
+                pal->clear();
+                UINT n = bi.h.biClrUsed ? bi.h.biClrUsed : 1u << bpp;
+                for (UINT i = 0; i < n && i < 256; i++) pal->push_back(bi.colors[i] | 0xff000000u);
+            }
+            return S_OK;
+        }
+    }
     HDC dc = gdi<ccdc_fn>("gdi32", "CreateCompatibleDC")(nullptr);
     int lines = gdi<getdibits_fn>("gdi32", "GetDIBits")(dc, hbm, 0, h, px.p, &bi, 0 /* DIB_RGB_COLORS */);
     gdi<deldc_fn>("gdi32", "DeleteDC")(dc);
@@ -1426,13 +1467,19 @@ HRESULT hbitmap_bits(HANDLE hbm, int bpp, wic_buf &px, UINT &w, UINT &h, UINT &s
 
 /* ===================================================================== factory */
 
+extern HRESULT wic_create_query_writer_for_format(const GUID *fmt, const GUID *vendor, IWICMetadataQueryWriter_ **w);
+extern HRESULT wic_create_query_writer_from_reader(IWICMetadataQueryReader_ *r, const GUID *vendor, IWICMetadataQueryWriter_ **w);
+extern HRESULT wic_map_schema_to_name(const GUID *fmt, const WCHAR *schema, UINT cch, WCHAR *name, UINT *actual);
+
 namespace {
 typedef BOOL (WINAPI *readfile_fn)(HANDLE, void *, DWORD, DWORD *, void *);
 typedef BOOL (WINAPI *setfp_fn)(HANDLE, int64_t, int64_t *, DWORD);
 typedef BOOL (WINAPI *getfs_fn)(HANDLE, int64_t *);
 
+static std::atomic<bool> g_wic_cache_warm{false};
 class Factory final : public tt::Com<Factory, IWICComponentFactory_> {
 public:
+    Factory() { wic_mark_cache_warm(); }
     struct Factory2Sub final : IWICImagingFactory2_ {
         Factory *outer;
         explicit Factory2Sub(Factory *o) : outer(o) {}
@@ -1497,9 +1544,21 @@ public:
         (void)vendor;
         if (!s || !d) return E_INVALIDARG;
         *d = nullptr;
-        BYTE head[128]; ULONG got = 0; uint64_t np;
-        HRESULT hr = wic_stream_head(s, head, sizeof head, &got);
-        s->Seek(0, 0, &np);
+        uint64_t saved = 0, np = 0, size = 0;
+        bool has_saved = SUCCEEDED(s->Seek(0, 1, &saved));
+        BYTE head[128]; ULONG got = 0;
+        HRESULT hr = S_OK;
+        if (has_saved && saved > 0 && saved <= (uint64_t)INT64_MAX) {
+            if (!stream_length(s, &size)) size = saved + sizeof head;
+            s->Seek((int64_t)saved, 0, &np);
+            ULONG want = size > saved ? (ULONG)std::min<uint64_t>(sizeof head, size - saved) : 0;
+            if (want) hr = s->Read(head, want, &got);
+            if (got > want) got = want;
+            s->Seek((int64_t)saved, 0, &np);
+        } else {
+            hr = wic_stream_head(s, head, sizeof head, &got);
+            s->Seek(0, 0, &np);
+        }
         if (FAILED(hr)) return hr;
         size_t n;
         const wic_codec *list = wic_codecs(&n);
@@ -1578,9 +1637,16 @@ public:
     HRESULT WINAPI CreateBitmapFromSource(IWICBitmapSource_ *s, DWORD opt, IWICBitmap_ **b) override
     {
         if (!s || !b) return E_INVALIDARG;
+        if (opt == 0 /* WICBitmapNoCache */) {
+            IWICBitmap_ *bm = nullptr;
+            if (SUCCEEDED(s->QueryInterface(IID_IWICBitmap, (void **)&bm)) && bm) {
+                *b = bm;
+                return S_OK;
+            }
+            return E_NOTIMPL;
+        }
         UINT w, h; HRESULT hr = s->GetSize(&w, &h);
         if (FAILED(hr)) return hr;
-        (void)opt;
         return CreateBitmapFromSourceRect(s, 0, 0, w, h, b);
     }
     HRESULT WINAPI CreateBitmapFromSourceRect(IWICBitmapSource_ *s, UINT x, UINT y, UINT w, UINT h, IWICBitmap_ **b) override
@@ -1597,9 +1663,11 @@ public:
         if (FAILED(hr = new_bitmap(w, h, g, &bm))) return hr;
         WICRect r = { (INT)x, (INT)y, (INT)w, (INT)h };
         if (FAILED(hr = s->CopyPixels(&r, bm->stride, bm->stride * h, bm->data))) { bm->Release(); return hr; }
-        IWICPalette_ *p; wic_create_palette(&p);
-        if (s->CopyPalette(p) == S_OK) bm->SetPalette(p);
-        p->Release();
+        if (bm->pf->flags & PF_INDEXED) {
+            IWICPalette_ *p; wic_create_palette(&p);
+            if (s->CopyPalette(p) == S_OK) bm->SetPalette(p);
+            p->Release();
+        }
         double dx, dy;
         if (s->GetResolution(&dx, &dy) == S_OK) { bm->dx = dx; bm->dy = dy; }
         *b = bm;
@@ -1620,14 +1688,59 @@ public:
     }
     HRESULT WINAPI CreateBitmapFromHBITMAP(HANDLE hbm, HANDLE hpal, DWORD opt, IWICBitmap_ **b) override
     {
-        (void)hpal;
-        if (!hbm || !b) return E_INVALIDARG;
+        if (!b) return E_INVALIDARG;
         *b = nullptr;
+        if (!hbm) return (HRESULT)0x88982f94u;
         BITMAP_ bm;
-        if (!gdi<getobject_fn>("gdi32", "GetObjectW")(hbm, sizeof bm, &bm)) return E_INVALIDARG;
+        if (!gdi<getobject_fn>("gdi32", "GetObjectW")(hbm, sizeof bm, &bm)) return (HRESULT)0x88982f94u;
         int bpp = bm.bmBitsPixel;
         const GUID *fmt;
         std::vector<WICColor> pal;
+        if (hpal) {
+            UINT pn = gdi<getpalentries_fn>("gdi32", "GetPaletteEntries")(hpal, 0, 0, nullptr);
+            if (!pn) return (HRESULT)0x88982f94u;
+            bpp = pn <= 2 ? 1 : pn <= 16 ? 4 : 8;
+            fmt = bpp == 1 ? &GUID_WICPixelFormat1bppIndexed : bpp == 4 ? &GUID_WICPixelFormat4bppIndexed : &GUID_WICPixelFormat8bppIndexed;
+            UINT n = 1u << bpp;
+            UINT cnt = std::min(pn, n);
+            std::vector<DWORD> entries(cnt, 0);
+            UINT got_pal = gdi<getpalentries_fn>("gdi32", "GetPaletteEntries")(hpal, 0, cnt, entries.data());
+            pal.assign(n, 0xff000000u);
+            for (UINT i = 0; i < got_pal && i < n; i++) {
+                DWORD e = entries[i];
+                pal[i] = 0xff000000u | ((e & 0xffu) << 16) | (e & 0xff00u) | ((e >> 16) & 0xffu);
+            }
+            /* Win11 GetDIBits in CreateBitmapFromHBITMAP maps 8bpp pixels through the DC's DEFAULT_PALETTE
+             * while attaching hpal's entries to the resulting IWICBitmap palette (bitmap.c:943). */
+            std::vector<WICColor> qpal = pal;
+            if (bpp == 8) {
+                typedef HANDLE (WINAPI *getstock_fn)(int);
+                HANDLE def_pal = gdi<getstock_fn>("gdi32", "GetStockObject")(15 /* DEFAULT_PALETTE */);
+                DWORD def_entries[256] = {};
+                UINT dgot = def_pal ? gdi<getpalentries_fn>("gdi32", "GetPaletteEntries")(def_pal, 0, 256, def_entries) : 0;
+                if (dgot) {
+                    qpal.assign(256, 0xff000000u);
+                    for (UINT i = 0; i < dgot && i < 256; i++) {
+                        DWORD e = def_entries[i];
+                        qpal[i] = 0xff000000u | ((e & 0xffu) << 16) | (e & 0xff00u) | ((e >> 16) & 0xffu);
+                    }
+                }
+            }
+            wic_buf bgra; UINT w = 0, h = 0, sstride = 0;
+            HRESULT hr = hbitmap_bits(hbm, 32, bgra, w, h, sstride, nullptr);
+            if (FAILED(hr)) return hr;
+            uint64_t dstride64 = (((uint64_t)bpp * w + 31) / 32) * 4;
+            size_t dbytes = 0;
+            wic_buf dst;
+            if (dstride64 > 0xffffffffull || !wic_alloc_size(dstride64, h, 1, &dbytes) || !dst.alloc(dbytes)) return E_OUTOFMEMORY;
+            wic_convert(wic_pf_find(GUID_WICPixelFormat32bppBGRA), bgra.p, sstride, wic_pf_find(*fmt), dst.p, (UINT)dstride64, w, h, nullptr, 0, qpal.data(), (UINT)qpal.size(), 0);
+            IWICBitmap_ *out;
+            hr = wic_create_bitmap_mem(w, h, *fmt, (UINT)dstride64, dst.p, dst.n, &out);
+            if (FAILED(hr)) return hr;
+            IWICPalette_ *p; wic_create_palette(&p); p->InitializeCustom(pal.data(), (UINT)pal.size()); out->SetPalette(p); p->Release();
+            *b = out;
+            return S_OK;
+        }
         if (bpp == 32) fmt = opt == 0 ? &GUID_WICPixelFormat32bppBGRA : opt == 1 ? &GUID_WICPixelFormat32bppPBGRA : &GUID_WICPixelFormat32bppBGR;
         else if (bpp == 24) fmt = &GUID_WICPixelFormat24bppBGR;
         else if (bpp == 16) fmt = &GUID_WICPixelFormat16bppBGR555;
@@ -1647,8 +1760,9 @@ public:
     }
     HRESULT WINAPI CreateBitmapFromHICON(HICON icon, IWICBitmap_ **b) override
     {
-        if (!icon || !b) return E_INVALIDARG;
+        if (!b) return E_INVALIDARG;
         *b = nullptr;
+        if (!icon) return WIC_HR_WIN32(1402);
         ICONINFO_ ii;
         if (!gdi<geticoninfo_fn>("user32", "GetIconInfo")(icon, &ii)) return WIC_HR_WIN32(tt_get_last_error() ? tt_get_last_error() : 1402);
         wic_buf color, mask; UINT w = 0, h = 0, mw = 0, mh = 0, cs = 0, ms = 0;
@@ -1727,30 +1841,11 @@ public:
     }
     HRESULT WINAPI CreateQueryWriter(const GUID *fmt, const GUID *vendor, IWICMetadataQueryWriter_ **w) override
     {
-        (void)vendor;
-        if (!fmt || !w) return E_INVALIDARG;
-        *w = wic_query_writer(*fmt);
-        return S_OK;
+        return wic_create_query_writer_for_format(fmt, vendor, w);
     }
     HRESULT WINAPI CreateQueryWriterFromReader(IWICMetadataQueryReader_ *r, const GUID *vendor, IWICMetadataQueryWriter_ **w) override
     {
-        (void)vendor;
-        if (!r || !w) return E_INVALIDARG;
-        GUID fmt; HRESULT hr = r->GetContainerFormat(&fmt);
-        if (FAILED(hr)) return hr;
-        IWICMetadataQueryWriter_ *qw = wic_query_writer(fmt);
-        IEnumString_ *en = nullptr;
-        if (r->GetEnumerator(&en) == S_OK) {
-            WCHAR *name; ULONG got;
-            while (en->Next(1, &name, &got) == S_OK && got) {
-                PROPVARIANT v; memset(&v, 0, sizeof v);
-                if (r->GetMetadataByName(name, &v) == S_OK) { qw->SetMetadataByName(name, &v); wic_pv_clear(&v); }
-                tt_heap_free(name);
-            }
-            en->Release();
-        }
-        *w = qw;
-        return S_OK;
+        return wic_create_query_writer_from_reader(r, vendor, w);
     }
     HRESULT WINAPI CreateMetadataReader(const GUID *fmt, const GUID *vendor, DWORD opts, IStream_ *s, IWICMetadataReader_ **r) override
     {
@@ -1798,6 +1893,9 @@ HRESULT create_converter_class(const GUID &iid, void **out)
 }
 }
 
+bool wic_component_cache_warm() { return g_wic_cache_warm.load(std::memory_order_acquire); }
+void wic_mark_cache_warm() { g_wic_cache_warm.store(true, std::memory_order_release); }
+
 HRESULT wic_create_factory(IWICImagingFactory2_ **out) { return create_factory(IID_IWICImagingFactory2, (void **)out); }
 
 TT_COM_CLASS(wic_factory, CLSID_WICImagingFactory, create_factory)
@@ -1831,7 +1929,12 @@ static WINAPI HRESULT tt_WICConvertBitmapSource(const GUID *dst, IWICBitmapSourc
     if (g == *dst) { src->AddRef(); *out = src; return S_OK; }
     IWICFormatConverter_ *c; wic_create_converter(&c);
     hr = c->Initialize(src, dst, 0, nullptr, 0, WICBitmapPaletteTypeMedianCut);
-    if (FAILED(hr)) { c->Release(); return hr == WINCODEC_ERR_UNSUPPORTEDOPERATION ? WINCODEC_ERR_COMPONENTNOTFOUND : hr; }
+    if (FAILED(hr)) {
+        c->Release();
+        if (hr == WINCODEC_ERR_UNSUPPORTEDOPERATION || (hr == WINCODEC_ERR_UNSUPPORTEDPIXELFORMAT && !wic_pf_find(*dst)))
+            return WINCODEC_ERR_COMPONENTNOTFOUND;
+        return hr;
+    }
     *out = c;
     return S_OK;
 }
@@ -1884,7 +1987,7 @@ static WINAPI HRESULT tt_WICCreateBitmapFromSection(UINT w, UINT h, const GUID *
 
 static WINAPI HRESULT tt_WICMapGuidToShortName(const GUID *g, UINT cch, WCHAR *name, UINT *actual)
 {
-    if (!g || !actual || (!name && cch)) return E_INVALIDARG;
+    if (!g || (name && !cch)) return E_INVALIDARG;
     return wic_guid_to_short_name(*g, cch, name, actual);
 }
 static WINAPI HRESULT tt_WICMapShortNameToGuid(const WCHAR *name, GUID *g)
@@ -1894,28 +1997,7 @@ static WINAPI HRESULT tt_WICMapShortNameToGuid(const WCHAR *name, GUID *g)
 }
 static WINAPI HRESULT tt_WICMapSchemaToName(const GUID *fmt, const WCHAR *schema, UINT cch, WCHAR *name, UINT *actual)
 {
-    if (!fmt || !schema || !actual || (!name && cch)) return E_INVALIDARG;
-    static const struct { const char *uri, *name; } xmp[] = {
-        { "http://ns.adobe.com/xap/1.0/", "xmp" }, { "http://ns.adobe.com/xap/1.0/rights/", "xmpRights" },
-        { "http://ns.adobe.com/xap/1.0/mm/", "xmpMM" }, { "http://ns.adobe.com/xap/1.0/sType/ResourceRef#", "stRef" },
-        { "http://purl.org/dc/elements/1.1/", "dc" }, { "http://ns.adobe.com/tiff/1.0/", "tiff" },
-        { "http://ns.adobe.com/exif/1.0/", "exif" }, { "http://ns.adobe.com/photoshop/1.0/", "photoshop" },
-        { "http://ns.adobe.com/camera-raw-settings/1.0/", "crs" }, { "http://ns.microsoft.com/photo/1.0/", "MicrosoftPhoto" },
-        { "http://ns.adobe.com/pdf/1.3/", "pdf" }, { "http://ns.adobe.com/exif/1.0/aux/", "aux" },
-    };
-    if (!(*fmt == GUID_MetadataFormatXMP || *fmt == GUID_MetadataFormatXMPStruct)) return WINCODEC_ERR_PROPERTYNOTFOUND;
-    char *u = tt_w2u(schema, -1);
-    HRESULT hr = WINCODEC_ERR_PROPERTYNOTFOUND;
-    for (auto &x : xmp)
-        if (!strcmp(u, x.uri)) {
-            WCHAR w[32]; int i = 0; for (; x.name[i]; i++) w[i] = (WCHAR)x.name[i];
-            w[i] = 0;
-            hr = wic_copy_string(w, cch, name, actual);
-            if (hr == WINCODEC_ERR_INSUFFICIENTBUFFER) hr = WIC_HR_WIN32(122);
-            break;
-        }
-    free(u);
-    return hr;
+    return wic_map_schema_to_name(fmt, schema, cch, name, actual);
 }
 static WINAPI HRESULT tt_WICGetMetadataContentSize(const GUID *fmt, tt::IUnknown *w, uint64_t *size)
 {
