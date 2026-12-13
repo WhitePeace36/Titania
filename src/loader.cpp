@@ -990,9 +990,9 @@ enum : uint32_t {
     NT_BODY_ENTRY_OFF   = 0x180,  /* x64 in-image RtlUserThreadStart-shaped entry trampoline with .pdata/.xdata (49 bytes) */
     NT_BODY_TLS_OFF     = 0x1C0,  /* x64 in-image TLS callback trampoline with .pdata/.xdata (44 bytes) */
     NT_BODY_SVC_OFF     = 0x200,  /* in-image Win32StartAddress placeholder for Titania host-ELF service threads */
-    NT_BODY_VEH_OFF     = 0x220,  /* x64 in-image VEH call trampoline with .pdata/.xdata (35 bytes) */
+    NT_BODY_VEH_OFF     = 0x220,  /* x64 in-image VEH call trampoline with .pdata/.xdata (27 bytes) */
     K32_BODY_BTIT_OFF   = 0x40,   /* x64 in-image kernel32!BaseThreadInitThunk frame trampoline with .pdata/.xdata (33 bytes) */
-    NT_UNWIND_RESERVE   = 68u,    /* x64 .rdata tail reserved for synthetic UNWIND_INFO records (68 bytes used) */
+    NT_UNWIND_RESERVE   = 100u,   /* x64 .rdata tail reserved for synthetic UNWIND_INFO records (100 bytes used) */
     NT_KUED_CALL_OFF    = 0x29,   /* x64 KiUserExceptionDispatcher E8 rel32 call offset */
     NT_KUED_LEN         = 0x30,   /* x64 KiUserExceptionDispatcher total bytes (fits in 0x40 slot) */
     NT_DATA_WOW64_OFF   = 0x10,   /* i386 ntdll!Wow64Transition pointer in .data page */
@@ -1824,7 +1824,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         if (dir) memcpy(dir + (funcs - at), funcs_arr, 4u * num_funcs);
         if (disk_sum) pe_sum_at(sum, funcs, funcs_arr, 4u * num_funcs);
 #ifdef __x86_64__
-        /* Synthetic x64 UNWIND_INFO records at L.unwind_rva (68 bytes <= NT_UNWIND_RESERVE):
+        /* Synthetic x64 UNWIND_INFO records at L.unwind_rva (100 bytes <= NT_UNWIND_RESERVE):
          *  +0  (4B): leaf (no stack alloc)
          *  +4  (8B): NT_BODY_TLS_OFF (PrologSize=19: UWOP_ALLOC_SMALL 0x20 @19, UWOP_PUSH_NONVOL RBX @1)
          *  +12 (8B): NT_BODY_ENTRY_OFF / RtlUserThreadStart / KiRaiseUserExceptionDispatcher (PrologSize=4: UWOP_ALLOC_SMALL 0x48 @4)
@@ -1834,8 +1834,9 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
          *  +40 (12B): NT_BODY_KUAD_OFF (Windows': UWOP_ALLOC_LARGE 0x4d0, UWOP_PUSH_MACHFRAME -> the MACHINE_FRAME behind
          *             the APC's CONTEXT, instrcb.cpp tt_instr_kiuser_call)
          *  +52 (8B): KiUserCallbackDispatcher (Windows': UWOP_ALLOC_SMALL 0x28, UWOP_PUSH_MACHFRAME)
-         *  +60 (8B): NT_BODY_VEH_OFF (PrologSize=16: FrameRegister=RBP, UWOP_SET_FPREG @16 -> links VEH walk to KUED) */
-        static const uint8_t unwind_tbl[68] = {
+         *  +60 (40B): NT_BODY_VEH_OFF (PrologSize=12: FrameRegister=RBP, UWOP_SET_FPREG + 8x UWOP_SAVE_NONVOL
+         *             restoring RBX/RSI/RDI/R12-R15/RBP from fault_frame.ctx at frame + 8) */
+        static const uint8_t unwind_tbl[100] = {
             0x01, 0x00, 0x00, 0x00,
             0x01, 0x13, 0x02, 0x00, 0x13, 0x32, 0x01, 0x30,
             0x01, 0x04, 0x01, 0x00, 0x04, 0x82, 0x00, 0x00,
@@ -1843,7 +1844,17 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             0x01, 0x00, 0x03, 0x00, 0x00, 0x01, 0x590 / 8, 0x00, 0x00, 0x0A, 0x00, 0x00,
             0x01, 0x00, 0x03, 0x00, 0x00, 0x01, 0x4d0 / 8, 0x00, 0x00, 0x0A, 0x00, 0x00,
             0x01, 0x00, 0x02, 0x00, 0x00, 0x42, 0x00, 0x0A,
-            0x01, 0x10, 0x01, 0x05, 0x10, 0x03, 0x00, 0x00,
+            0x01, 0x0C, 0x11, 0x05,
+            0x08, 0x03,
+            0x08, 0x34, 19, 0x00,   /* RBX: (8 + 0x90) / 8 */
+            0x08, 0x64, 22, 0x00,   /* RSI: (8 + 0xA8) / 8 */
+            0x08, 0x74, 23, 0x00,   /* RDI: (8 + 0xB0) / 8 */
+            0x08, 0xC4, 28, 0x00,   /* R12: (8 + 0xD8) / 8 */
+            0x08, 0xD4, 29, 0x00,   /* R13: (8 + 0xE0) / 8 */
+            0x08, 0xE4, 30, 0x00,   /* R14: (8 + 0xE8) / 8 */
+            0x08, 0xF4, 31, 0x00,   /* R15: (8 + 0xF0) / 8 */
+            0x08, 0x54, 21, 0x00,   /* RBP: (8 + 0xA0) / 8 */
+            0x00, 0x00,
         };
         static_assert(sizeof unwind_tbl <= NT_UNWIND_RESERVE, "unwind_tbl fits NT_UNWIND_RESERVE");
         if (L.unwind_rva) {
@@ -1866,7 +1877,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             pdata_add(L.nt_body_rva + NT_BODY_ENTRY_OFF,   L.nt_body_rva + NT_BODY_ENTRY_OFF + 49u, L.unwind_rva + 12u);
             pdata_add(L.nt_body_rva + NT_BODY_TLS_OFF,     L.nt_body_rva + NT_BODY_TLS_OFF + 44u,   L.unwind_rva + 4u);
             pdata_add(L.nt_body_rva + NT_BODY_SVC_OFF,     L.nt_body_rva + NT_BODY_SVC_OFF + 1u);
-            pdata_add(L.nt_body_rva + NT_BODY_VEH_OFF,     L.nt_body_rva + NT_BODY_VEH_OFF + 35u,   L.unwind_rva + 60u);
+            pdata_add(L.nt_body_rva + NT_BODY_VEH_OFF,     L.nt_body_rva + NT_BODY_VEH_OFF + 27u,   L.unwind_rva + 60u);
         }
         if (L.body) {
             pdata_add(L.body_rva, L.body_rva + NT_BODY_JMP + 6u);
@@ -2306,22 +2317,20 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
         0x5B,                                               /* 42: pop rbx */
         0xC3,                                               /* 43: ret */
     };
-    static const uint8_t veh_wrap[35] = {
+    static const uint8_t veh_wrap[27] = {
         0x55,                               /*  0: push rbp */
         0x53,                               /*  1: push rbx */
         0x48, 0x89, 0xE3,                   /*  2: mov rbx, rsp */
-        0x48, 0x8D, 0x6B, 0x10,             /*  5: lea rbp, [rbx+0x10] */
-        0x4D, 0x85, 0xC0,                   /*  9: test r8, r8 */
-        0x49, 0x0F, 0x45, 0xE8,             /* 12: cmovnz rbp, r8 (KUED ret slot) */
-        0x48, 0x83, 0xEC, 0x28,             /* 16: sub rsp, 0x28 */
-        0x48, 0x89, 0xC8,                   /* 20: mov rax, rcx (fn) */
-        0x48, 0x89, 0xD1,                   /* 23: mov rcx, rdx (ep) */
-        0xFF, 0xD0,                         /* 26: call rax */
-        0x90,                               /* 28: nop (prevents epilog match at return pc) */
-        0x48, 0x89, 0xDC,                   /* 29: mov rsp, rbx */
-        0x5B,                               /* 32: pop rbx */
-        0x5D,                               /* 33: pop rbp */
-        0xC3,                               /* 34: ret */
+        0x4C, 0x89, 0xC5,                   /*  5: mov rbp, r8 (KUED ret slot) */
+        0x48, 0x83, 0xEC, 0x28,             /*  8: sub rsp, 0x28 */
+        0x48, 0x89, 0xC8,                   /* 12: mov rax, rcx (fn) */
+        0x48, 0x89, 0xD1,                   /* 15: mov rcx, rdx (ep) */
+        0xFF, 0xD0,                         /* 18: call rax */
+        0x90,                               /* 20: nop (prevents epilog match at return pc) */
+        0x48, 0x89, 0xDC,                   /* 21: mov rsp, rbx */
+        0x5B,                               /* 24: pop rbx */
+        0x5D,                               /* 25: pop rbp */
+        0xC3,                               /* 26: ret */
     };
     static_assert(NT_BODY_ENTRY_OFF + sizeof entry_wrap <= NT_BODY_TLS_OFF, "entry_wrap fits slot");
     static_assert(NT_BODY_TLS_OFF + sizeof tls_wrap <= NT_BODY_SVC_OFF, "tls_wrap fits slot");

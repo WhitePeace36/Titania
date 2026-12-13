@@ -9,6 +9,7 @@
 
 /* ------------------------------------------------------------------ NTFS Alternate Data Streams (ADS) */
 
+extern bool tt_drive_root_path(const char *u);
 /* Parse Windows path for invalid filename chars and NTFS ADS syntax ("file:stream" / "file:stream:$DATA" /
  * "file::$DATA"). Returns 0 on success (with *out_unix malloc'd, *is_ads set for named streams, and optional
  * *out_base_unix malloc'd for the main file), or ERROR_INVALID_NAME (123) on invalid chars/stream syntax. */
@@ -20,11 +21,19 @@ DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_un
     if (!wpath || !*wpath) return ERROR_PATH_NOT_FOUND;
 
     const char *p = wpath;
-    bool ext = (p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/') &&
-               (p[2] == '?' || p[2] == '.') && (p[3] == '\\' || p[3] == '/');
+    bool ext = ((p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/') &&
+                (p[2] == '?' || p[2] == '.') && (p[3] == '\\' || p[3] == '/')) ||
+               ((p[0] == '\\' || p[0] == '/') && p[1] == '?' && p[2] == '?' && (p[3] == '\\' || p[3] == '/'));
     bool is_z_drive = false;
     if (ext) {
         p += 4;
+        for (int depth = 0; depth < 8 && (!strncasecmp(p, "GLOBALROOT\\", 11) || !strncasecmp(p, "GLOBALROOT/", 11)); depth++) {
+            p += 11;
+            if (!strncmp(p, "?\?\\", 3) || !strncmp(p, "?\?/", 3)) p += 3;
+            else if (!strncasecmp(p, "GLOBAL?\?\\", 9) || !strncasecmp(p, "GLOBAL?\?/", 9)) p += 9;
+            else if (!strncasecmp(p, "DosDevices\\", 11) || !strncasecmp(p, "DosDevices/", 11)) p += 11;
+            else break;
+        }
         if (!strncasecmp(p, "UNC\\", 4) || !strncasecmp(p, "UNC/", 4)) {
             p += 4;
             for (int seg = 0; seg < 2 && *p; seg++) {
@@ -67,10 +76,16 @@ DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_un
 
     const char *c1 = strchr(tail, ':');
     if (!c1 || (is_z_drive && c1 == tail + 1 && isalpha((unsigned char)tail[0]) && !c1[1])) {
-        if (out_unix) *out_unix = tt_win_to_unix(wpath);
+        if (out_unix) {
+            *out_unix = tt_win_to_unix(wpath);
+            if (!*out_unix) return ERROR_PATH_NOT_FOUND;
+        }
         return 0;
     }
     if (c1 == tail) return 123 /* ERROR_INVALID_NAME */;   /* empty filename before ':' */
+    size_t blen = (size_t)(c1 - tail);
+    if ((blen == 1 && tail[0] == '.') || (blen == 2 && tail[0] == '.' && tail[1] == '.'))
+        return 123 /* ERROR_INVALID_NAME */;
     const char *c2 = strchr(c1 + 1, ':');
     std::string sname;
     if (!c2) {
@@ -85,7 +100,10 @@ DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_un
     std::string base_w(wpath, (size_t)(c1 - wpath));
     if (sname.empty()) {
         /* Explicit default stream "file::$DATA" -> resolves to base file */
-        if (out_unix) *out_unix = tt_win_to_unix(base_w.c_str());
+        if (out_unix) {
+            *out_unix = tt_win_to_unix(base_w.c_str());
+            if (!*out_unix) return ERROR_PATH_NOT_FOUND;
+        }
         return 0;
     }
 
@@ -94,6 +112,7 @@ DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_un
     const char *sl = strrchr(bu, '/');
     std::string dir = sl ? (sl == bu ? "/" : std::string(bu, (size_t)(sl - bu))) : ".";
     std::string fname = sl ? std::string(sl + 1) : std::string(bu);
+    if (fname.empty() || tt_drive_root_path(bu)) { free(bu); return 123 /* ERROR_INVALID_NAME */; }
     std::string resolved;
     if (DIR *d = opendir(dir.c_str())) {
         size_t fl = fname.size();
@@ -107,7 +126,10 @@ DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_un
         closedir(d);
     }
     if (resolved.empty()) resolved = std::string(bu) + ":" + sname;
-    if (out_unix) *out_unix = strdup(resolved.c_str());
+    if (out_unix) {
+        *out_unix = strdup(resolved.c_str());
+        if (!*out_unix) { free(bu); return ERROR_NOT_ENOUGH_MEMORY; }
+    }
     if (out_base_unix) *out_base_unix = bu; else free(bu);
     if (is_ads) *is_ads = true;
     return 0;
@@ -125,11 +147,14 @@ static void ads_unlink_children(const char *base_unix)
     size_t fl = fname.size();
     std::vector<std::string> victims;
     while (struct dirent *de = readdir(d)) {
-        if (strncmp(de->d_name, fname.c_str(), fl) == 0 && de->d_name[fl] == ':')
+        if (strncmp(de->d_name, fname.c_str(), fl) == 0 && de->d_name[fl] == ':' && de->d_name[fl + 1] != '\0')
             victims.push_back((dir == "/" ? "/" : dir + "/") + de->d_name);
     }
     closedir(d);
-    for (const auto &v : victims) unlink(v.c_str());
+    for (const auto &v : victims) {
+        struct stat vst;
+        if (lstat(v.c_str(), &vst) == 0 && S_ISREG(vst.st_mode)) unlink(v.c_str());
+    }
 }
 
 /* ------------------------------------------------------------------ path-based APIs */
@@ -137,7 +162,7 @@ static void ads_unlink_children(const char *base_unix)
 #define PATH_API_A(name, body) static WINAPI BOOL u8_##name(LPCSTR p) { char *u = tt_win_to_unix(p); BOOL r = body; free(u); return r; }
 #define PATH_API_W(name) static WINAPI BOOL tt_##name##W(LPCWSTR p) { char *a = tt_w2u(p, -1); BOOL r = u8_##name(a); free(a); return r; }
 
-static int stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth = nullptr);
+static int stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth = nullptr, bool *is_link = nullptr);
 /* share.cpp's view of attributes and directories */
 DWORD tt_file_attributes(const struct stat *st, const char *path) { return attrs_from_stat(st, path); }
 bool tt_dir_is_empty(const char *path)
@@ -291,9 +316,8 @@ static WINAPI DWORD u8_GetFileAttributes(LPCSTR p)
     if (int k = device_attrs(p)) return k == TT_PATH_DEVICE ? FILE_ATTRIBUTE_ARCHIVE : INVALID_FILE_ATTRIBUTES;
     char *u = nullptr;
     if (DWORD err = tt_ads_resolve_unix(p, &u, nullptr, nullptr)) { tt_set_last_error(err); return INVALID_FILE_ATTRIBUTES; }
-    struct stat st, lst; DWORD rp;
-    bool is_file_link = (lstat(u, &lst) == 0 && S_ISLNK(lst.st_mode));
-    if (stat_win(u, &st, &rp) != 0) { tt_set_last_error(tt_path_error(u, errno)); free(u); return INVALID_FILE_ATTRIBUTES; }
+    struct stat st; DWORD rp; bool is_file_link = false;
+    if (stat_win(u, &st, &rp, nullptr, &is_file_link) != 0) { tt_set_last_error(tt_path_error(u, errno)); free(u); return INVALID_FILE_ATTRIBUTES; }
     if (is_file_link && !rp && !S_ISDIR(st.st_mode)) rp = 0x400 /* FILE_ATTRIBUTE_REPARSE_POINT */;
     DWORD a = attrs_from_stat(&st, u) | rp;
     free(u);
@@ -1191,17 +1215,19 @@ int tt_link_kind(const char *path, struct stat *st, struct timespec *birth)
 static inline DWORD link_reparse(int kind) { return kind == TT_LINK_DIR || kind == TT_LINK_DANGLING ? 0x400 : 0; }
 /* stat as Windows sees the last component (GetFileAttributes, NtQueryAttributesFile): a directory or dangling symlink
  * keeps 0x400 in *rp. One lstat for anything but a link. */
-int tt_stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth)
+static int stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth, bool *is_link)
 {
     *rp = 0;
+    if (is_link) *is_link = false;
     if (tt_stat_birth(AT_FDCWD, u, AT_SYMLINK_NOFOLLOW, st, birth)) return -1;
     if (!S_ISLNK(st->st_mode)) return 0;
+    if (is_link) *is_link = true;
     int k = tt_link_kind(u, st, birth);
     if (k == TT_LINK_NONE) { errno = ENOENT; return -1; }   /* removed meanwhile */
     *rp = link_reparse(k);
     return 0;
 }
-static int stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth) { return tt_stat_win(u, st, rp, birth); }
+int tt_stat_win(const char *u, struct stat *st, DWORD *rp, struct timespec *birth) { return stat_win(u, st, rp, birth, nullptr); }
 static __thread DWORD find_reparse;   /* the entry find_next returned: 0x400 for a directory symlink */
 static __thread struct timespec find_birth;   /* the creation time of find_next's entry */
 /* Win32 FindFirstFile mask conversion + FsRtlIsNameInExpression DOS wildcard matcher */
@@ -1340,7 +1366,8 @@ static bool find_next(tt_object *o, char *name, size_t n, struct stat *st)
         return true;
     }
     while ((de = readdir(((DIR*)o->u.find.dir)))) {
-        if (const char *col = strchr(de->d_name, ':'); col && col > de->d_name) {
+        if (const char *col = strchr(de->d_name, ':'); col && col > de->d_name && col[1] &&
+            (de->d_type == DT_REG || de->d_type == DT_UNKNOWN)) {
             std::string bpath = std::string(o->u.find.dirpath) + "/" + std::string(de->d_name, (size_t)(col - de->d_name));
             struct stat bst;
             if (lstat(bpath.c_str(), &bst) == 0) continue;   /* hide ADS sidecar from normal directory enumeration */
@@ -1545,7 +1572,7 @@ static WINAPI HANDLE tt_FindFirstStreamW(LPCWSTR path, int level, void *data, DW
                 if (strncmp(de->d_name, fname.c_str(), fl) == 0 && de->d_name[fl] == ':' && de->d_name[fl + 1]) {
                     std::string full = (dir == "/" ? "/" : dir + "/") + de->d_name;
                     struct stat sst;
-                    if (stat(full.c_str(), &sst) == 0 && S_ISREG(sst.st_mode)) {
+                    if (lstat(full.c_str(), &sst) == 0 && S_ISREG(sst.st_mode)) {
                         std::string sn = ":" + std::string(de->d_name + fl + 1) + ":$DATA";
                         tt::U16 ws(sn.c_str());
                         items.emplace_back((LONGLONG)sst.st_size, std::u16string((const char16_t *)ws.c_str()));
@@ -1559,8 +1586,6 @@ static WINAPI HANDLE tt_FindFirstStreamW(LPCWSTR path, int level, void *data, DW
 
     if (items.empty()) { tt_set_last_error(38 /* ERROR_HANDLE_EOF */); return INVALID_HANDLE_VALUE; }
     tt_object *o = tt_object_new(TT_OBJ_FIND);
-    HANDLE h = tt_handle_alloc(o);
-    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     fill_stream_data((WIN32_FIND_STREAM_DATA_ *)data, items[0].first, items[0].second);
     if (items.size() > 1) {
         tt::ScopedLock l(find_stream_lock);
@@ -1572,6 +1597,8 @@ static WINAPI HANDLE tt_FindFirstStreamW(LPCWSTR path, int level, void *data, DW
             (*find_stream_map)[o] = std::move(st_enum);
         }
     }
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     return h;
 }
 static WINAPI BOOL tt_FindNextStreamW(HANDLE h, void *data)

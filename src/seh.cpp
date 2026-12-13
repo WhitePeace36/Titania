@@ -1250,7 +1250,7 @@ static LONG call_veh(veh **list, EXCEPTION_RECORD *rec, CONTEXT *ctx)
             for (veh *v = *list; v; v = v->next) if (v->id == snap[i].id) { fn = v->fn; break; }
             pthread_mutex_unlock(&veh_lock);
         }
-        if (fn && (tramp ? tramp(fn, &ep, kued_ret_slot) : fn(&ep)) == -1) r = -1;
+        if (fn && ((tramp && kued_ret_slot) ? tramp(fn, &ep, kued_ret_slot) : fn(&ep)) == -1) r = -1;
     }
     if (snap != stack_snap) free(snap);
     return r;

@@ -1675,7 +1675,7 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         int nt_cls = (cls == 10 || cls == 11) ? 37 : cls >= 19 ? 60 : 2;
         BOOLEAN restart = (cls == 11 || cls == 15 || cls == 20) ? TRUE : FALSE;
         NTSTATUS st = qdf(h, NULL, NULL, NULL, &io, buf, size, nt_cls, FALSE, NULL, restart);
-        if (st) { tt_set_last_error(nt_error(st)); return FALSE; }
+        if (st) { set_file_err(nt_error(st), st); return FALSE; }
         return TRUE;
     }
     /* a known class with a buffer below its fixed part: ERROR_BAD_LENGTH (was ERROR_NOT_SUPPORTED); then a buffer
@@ -1762,12 +1762,6 @@ static WINAPI BOOL tt_SetFileInformationByHandle(HANDLE h, int cls, void *buf, D
         NTSTATUS pst = 0;
         if (size && !tt_probe_read_range(buf, size, &pst)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     }
-    if (nt == 64) {   /* FileDispositionInfoEx: reject unsupported flag bits (Win10/11: ERROR_NOT_SUPPORTED) */
-        if (size < 4) { set_file_err(ERROR_BAD_LENGTH, (NTSTATUS)0xC0000004); return FALSE; }
-        DWORD dflags = 0;
-        memcpy(&dflags, buf, 4);
-        if (dflags & ~0x1Fu) { set_file_err(ERROR_NOT_SUPPORTED, (NTSTATUS)0xC00000BB); return FALSE; }
-    }
     NTSTATUS st;
     if (nt == 10 || nt == 65) {
         const size_t P = sizeof(void *);   /* FILE_RENAME_INFO: flags, RootDirectory at P, FileNameLength at 2P, FileName at 2P+4 */
@@ -1792,7 +1786,7 @@ static WINAPI BOOL tt_SetFileInformationByHandle(HANDLE h, int cls, void *buf, D
         memcpy(ri.data() + 2 * P + 4, name.data(), name.size() * 2);
         st = tt_nt_set_info_file_internal(h, &io, ri.data(), (ULONG)ri.size(), nt);
     } else st = tt_nt_set_info_file_internal(h, &io, buf, size, nt);
-    if (st) { tt_set_last_error(nt_error(st)); return FALSE; }
+    if (st) { set_file_err(nt_error(st), st); return FALSE; }
     return TRUE;
 }
 

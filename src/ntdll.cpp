@@ -1184,6 +1184,7 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         ULONG dflags = 0;
         if (cls == 13) dflags = b[0] ? 1u : 0u;
         else memcpy(&dflags, b, 4);
+        if (cls == 64 && (dflags & ~0x1Fu)) return io->Status = (NTSTATUS_)0xC00000BB /* STATUS_NOT_SUPPORTED */;
         extern NTSTATUS tt_share_set_disposition(tt_object *o, ULONG flags);
         NTSTATUS_ s = tt_share_set_disposition(o.get(), dflags);
         if (s) return io->Status = s;

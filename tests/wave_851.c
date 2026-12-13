@@ -56,11 +56,27 @@ static void inspect_unwind(DWORD64 base, const RUNTIME_FUNCTION *rf, int *mf, in
 static volatile int g_av_armed;
 static void *g_noacc_page;
 static volatile int g_walk_hit_fn, g_walk_hit_rip, g_walk_saw_ntdll;
+static volatile int g_walk_hit_caller, g_walk_hit_outer;
+static volatile DWORD64 g_expected_rbp, g_walk_fault_rbp;
+static DWORD64 g_caller_lo, g_caller_hi, g_outer_lo, g_outer_hi;
 
-static NOINLINE DWORD fault_reader(const volatile DWORD *p)
+static NOINLINE DWORD leaf_fault_reader(const volatile DWORD *p)
 {
-    volatile DWORD tid = GetCurrentThreadId();
-    return (*p) ^ (tid & 0u);
+    DWORD v = *p;
+    __asm__ volatile("" :: "r"(v) : "memory");
+    return v;
+}
+
+static NOINLINE __attribute__((optimize("no-omit-frame-pointer")))
+DWORD rbp_caller(const volatile DWORD *p, int dyn_sz)
+{
+    volatile char *pad = (volatile char *)__builtin_alloca((size_t)dyn_sz);
+    pad[0] = 0x5A;
+    DWORD64 cur_rbp = 0;
+    __asm__ volatile("mov %%rbp, %0" : "=r"(cur_rbp));
+    g_expected_rbp = cur_rbp;
+    DWORD v = leaf_fault_reader(p);
+    return v ^ (DWORD)(pad[0] & 0u);
 }
 
 static LONG CALLBACK av_walk_veh(EXCEPTION_POINTERS *ep)
@@ -85,8 +101,10 @@ static LONG CALLBACK av_walk_veh(EXCEPTION_POINTERS *ep)
         DWORD64 ib = 0;
         RUNTIME_FUNCTION *rf = RtlLookupFunctionEntry(wc.Rip, &ib, NULL);
         if (hNtdll && ib == (DWORD64)(uintptr_t)hNtdll) g_walk_saw_ntdll = 1;
-        if (wc.Rip == fault_rip) { g_walk_hit_rip = 1; g_walk_hit_fn = 1; break; }
-        if (fn_rf && wc.Rip >= fn_lo && wc.Rip < fn_hi) { g_walk_hit_fn = 1; break; }
+        if (wc.Rip == fault_rip) { g_walk_hit_rip = 1; g_walk_hit_fn = 1; g_walk_fault_rbp = wc.Rbp; }
+        else if (fn_rf && wc.Rip >= fn_lo && wc.Rip < fn_hi) { g_walk_hit_fn = 1; if (!g_walk_fault_rbp) g_walk_fault_rbp = wc.Rbp; }
+        if (g_caller_lo && wc.Rip >= g_caller_lo && wc.Rip < g_caller_hi) g_walk_hit_caller = 1;
+        if (g_outer_lo && wc.Rip >= g_outer_lo && wc.Rip < g_outer_hi) { g_walk_hit_outer = 1; break; }
         DWORD64 prev = wc.Rsp;
         if (rf) {
             PVOID hd = NULL; DWORD64 est = 0;
@@ -102,7 +120,7 @@ static LONG CALLBACK av_walk_veh(EXCEPTION_POINTERS *ep)
     return EXCEPTION_CONTINUE_EXECUTION;
 }
 
-static void test_x64_dispatchers_and_walk(void)
+static NOINLINE void test_x64_dispatchers_and_walk(void)
 {
     HMODULE nt = GetModuleHandleA("ntdll.dll");
     static const struct { const char *name; int mf, err, acls; } exp[] = {
@@ -126,14 +144,23 @@ static void test_x64_dispatchers_and_walk(void)
         CHECK(mf == exp[i].mf && err == exp[i].err && acls == exp[i].acls);
     }
 
+    DWORD64 cb = 0, ob = 0;
+    RUNTIME_FUNCTION *crf = RtlLookupFunctionEntry((DWORD64)(uintptr_t)rbp_caller, &cb, NULL);
+    RUNTIME_FUNCTION *orf = RtlLookupFunctionEntry((DWORD64)(uintptr_t)test_x64_dispatchers_and_walk, &ob, NULL);
+    if (crf) { g_caller_lo = cb + crf->BeginAddress; g_caller_hi = cb + crf->EndAddress; }
+    if (orf) { g_outer_lo  = ob + orf->BeginAddress; g_outer_hi  = ob + orf->EndAddress; }
+
     g_noacc_page = VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_NOACCESS);
     CHECK(g_noacc_page != NULL);
     if (g_noacc_page) {
         PVOID vh = AddVectoredExceptionHandler(1, av_walk_veh);
         g_av_armed = 1;
-        volatile DWORD v = fault_reader((const volatile DWORD *)g_noacc_page);
+        volatile int dyn = 64;
+        volatile DWORD v = rbp_caller((const volatile DWORD *)g_noacc_page, dyn);
         g_av_armed = 0;
         CHECK(v == 0 && g_walk_hit_fn == 1 && g_walk_hit_rip == 1 && g_walk_saw_ntdll == 1);
+        CHECK(g_expected_rbp != 0 && g_walk_fault_rbp == g_expected_rbp);
+        CHECK(g_walk_hit_caller == 1 && g_walk_hit_outer == 1);
         RemoveVectoredExceptionHandler(vh);
         VirtualFree(g_noacc_page, 0, MEM_RELEASE);
     }
@@ -323,6 +350,27 @@ static void test_filesystem(void)
         CHECK(hb == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_NAME);
         if (hb != INVALID_HANDLE_VALUE) CloseHandle(hb);
 
+        /* Review fixes: \??\ and \\?\GLOBALROOT\??\ prefixes work; dot/dotdot ADS paths are rejected */
+        WCHAR pnt[MAX_PATH + 64], pgr[MAX_PATH + 64], pdot[MAX_PATH + 64], pdot2[MAX_PATH + 64];
+        swprintf(pnt,   MAX_PATH + 64, L"\\??\\%ls", f1);
+        swprintf(pgr,   MAX_PATH + 64, L"\\\\?\\GLOBALROOT\\??\\%ls", f1);
+        swprintf(pdot,  MAX_PATH + 64, L"%ls\\.:evil", dir);
+        swprintf(pdot2, MAX_PATH + 64, L"%ls\\..:evil", dir);
+        CHECK(GetFileAttributesW(pnt) != INVALID_FILE_ATTRIBUTES);
+        CHECK(GetFileAttributesW(pgr) != INVALID_FILE_ATTRIBUTES);
+        HANDLE hgr = CreateFileW(pgr, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+        CHECK(hgr != INVALID_HANDLE_VALUE);
+        if (hgr != INVALID_HANDLE_VALUE) CloseHandle(hgr);
+        HANDLE he1 = CreateFileW(L"C:\\.:evil", GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        CHECK(he1 == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_NAME);
+        if (he1 != INVALID_HANDLE_VALUE) CloseHandle(he1);
+        HANDLE he2 = CreateFileW(pdot, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        CHECK(he2 == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_NAME);
+        if (he2 != INVALID_HANDLE_VALUE) CloseHandle(he2);
+        HANDLE he3 = CreateFileW(pdot2, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+        CHECK(he3 == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_NAME);
+        if (he3 != INVALID_HANDLE_VALUE) CloseHandle(he3);
+
         CHECK(DeleteFileW(f1));
         HANDLE gone = CreateFileW(ps1, GENERIC_READ, 0, NULL, OPEN_EXISTING, 0, NULL);
         CHECK(gone == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
@@ -340,6 +388,7 @@ static void test_filesystem(void)
         CHECK(h1 != INVALID_HANDLE_VALUE && h2 != INVALID_HANDLE_VALUE);
         if (h1 != INVALID_HANDLE_VALUE) {
             W851_DISP_EX badf = { 0x80000000u };
+            CHECK(!pSetFileInfo(INVALID_HANDLE_VALUE, 21, &badf, sizeof badf) && GetLastError() == ERROR_INVALID_HANDLE);
             CHECK(!pSetFileInfo(h1, 21, &badf, sizeof badf) && GetLastError() == ERROR_NOT_SUPPORTED);
             W851_DISP_EX del = { 0x1u };
             CHECK(pSetFileInfo(h1, 21, &del, sizeof del));
