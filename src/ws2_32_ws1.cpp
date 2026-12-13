@@ -132,7 +132,7 @@ static WINAPI int tt_WSAEnumProtocolsA(int *protos, char *buf, DWORD *len)
 static WINAPI int tt_WSADuplicateSocketA(SOCKET h, DWORD pid, char *info)
 {
     WSAPROTOCOL_INFOW_ w;
-    if (!info) { sref r; if (!r.get(h)) return SOCKET_ERROR; set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+    if (!info) { sref r; if (!r.get(h)) return SOCKET_ERROR; if (!pid || (int)pid < 0) { set_wsa(WSAEINVAL); return SOCKET_ERROR; } set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (tt_WSADuplicateSocketW(h, pid, &w)) return SOCKET_ERROR;
     protocol_w_to_a(&w, info);
     return 0;
@@ -151,10 +151,14 @@ static WINAPI int tt_WSARecvDisconnect(SOCKET h, WSABUF *data)
 /* WSAConnectByName: resolve, then try each address until one connects within the timeout */
 static BOOL connect_by_name(SOCKET h, const char *node, const char *service, DWORD *llen, void *laddr, DWORD *rlen, void *raddr, const WS_TIMEVAL *tv, void *reserved)
 {
-    sref r; if (!r.get(h)) return FALSE;
+    if (not_started()) return FALSE;
     if (!node || !service || reserved) { set_wsa(WSAEINVAL); return FALSE; }
+    sref r; if (!r.get(h)) return FALSE;
     if (tv && (tv->tv_sec < 0 || tv->tv_usec < 0)) { set_wsa(WSAEINVAL); return FALSE; }
+    if (r.s->type != SOCK_STREAM) { set_wsa(WSAEINVAL); return FALSE; }
     if (r.s->state == ST_CONNECTED) { set_wsa(WSAEISCONN); return FALSE; }
+    DWORD min_al = r.s->family == AF_INET6 ? (DWORD)sizeof(sockaddr_in6) : (DWORD)sizeof(sockaddr_in);
+    if ((laddr && llen && *llen < min_al) || (raddr && rlen && *rlen < min_al)) { set_wsa(WSAEFAULT); return FALSE; }
     addrinfo hints = {}, *res = nullptr;
     hints.ai_family = r.s->family; hints.ai_socktype = r.s->type;
     int g = host_getaddrinfo(node, service, &hints, &res);

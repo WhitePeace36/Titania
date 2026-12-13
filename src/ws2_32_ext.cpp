@@ -19,11 +19,14 @@ bool tt_ws2::unbound(int fd)
 }
 static WINAPI BOOL tt_AcceptEx(SOCKET ls, SOCKET as, void *buf, DWORD rlen, DWORD llen, DWORD rmlen, DWORD *bytes, WSAOV *ov)
 {
+    if (!ov) { set_wsa(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
+    __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
     sref l, a;
     if (!l.get(ls) || !a.get(as)) return FALSE;
-    if (!ov || !buf) { set_wsa(WSAEFAULT); return FALSE; }
+    if (!buf) { set_wsa(WSAEFAULT); return FALSE; }
     if (bytes && !user_writable(bytes, sizeof *bytes)) { set_wsa(WSAEFAULT); return FALSE; }
-    if (l.s->state != ST_LISTENING || a.s->state != ST_FRESH) { set_wsa(WSAEINVAL); return FALSE; }
+    if (l.s->state != ST_LISTENING || a.s->type != SOCK_STREAM || a.s->state != ST_FRESH || !unbound(a.fd)) { set_wsa(WSAEINVAL); return FALSE; }
     if (!rmlen) { set_wsa(WSAEFAULT); return FALSE; }   /* Windows takes any local size and any remote size but 0; an address that does not fit is cut */
     uint64_t total = (uint64_t)rlen + (uint64_t)llen + (uint64_t)rmlen;
     if (total > UINT32_MAX || total > (uint64_t)SIZE_MAX || (uintptr_t)buf + (size_t)total < (uintptr_t)buf ||
@@ -32,6 +35,14 @@ static WINAPI BOOL tt_AcceptEx(SOCKET ls, SOCKET as, void *buf, DWORD rlen, DWOR
         !user_writable((char *)buf + rlen + llen, rmlen)) {
         set_wsa(WSAEFAULT); return FALSE;
     }
+    pthread_mutex_lock(&a.s->m);
+    bool a_closed = a.s->closed;
+    if (a_closed || a.s->state != ST_FRESH || __atomic_exchange_n(&a.s->accept_pending, true, __ATOMIC_ACQ_REL)) {
+        pthread_mutex_unlock(&a.s->m);
+        set_wsa(a_closed ? WSAENOTSOCK : WSAEINVAL);
+        return FALSE;
+    }
+    pthread_mutex_unlock(&a.s->m);
     sock_op *op = new_op(l.o.get(), ov, nullptr);
     op->kind = OP_ACCEPT;
     op->acc = a.o.release(); op->abuf = (char *)buf; op->rlen = rlen; op->llen = llen; op->rmlen = rmlen;
@@ -66,11 +77,13 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
 {
     sref r; if (!r.get(h)) return FALSE;
     if (!name || namelen < 2 || !user_readable(name, (size_t)namelen)) { set_wsa(WSAEFAULT); return FALSE; }
-    if (r.s->state == ST_LISTENING) { set_wsa(WSAEINVAL); return FALSE; }
-    if (unbound(r.fd)) { set_wsa(WSAEINVAL); return FALSE; }   /* ConnectEx needs a bound socket */
     if (!ov) { set_wsa(ERROR_INVALID_PARAMETER); return FALSE; }   /* bug: WSAEFAULT */
     if (!user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
+    __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+    if (r.s->state == ST_LISTENING || __atomic_load_n(&r.s->accept_pending, __ATOMIC_ACQUIRE)) { set_wsa(WSAEINVAL); return FALSE; }
     if (r.s->state == ST_CONNECTED) { set_wsa(WSAEISCONN); return FALSE; }
+    if (unbound(r.fd)) { set_wsa(WSAEINVAL); return FALSE; }   /* ConnectEx needs a bound socket */
+    if (sendlen && (!sendbuf || !user_readable(sendbuf, sendlen))) { set_wsa(WSAEFAULT); return FALSE; }
     sockaddr_storage ss; socklen_t n = addr_in(name, namelen, &ss);
     if (r.s->state == ST_FRESH) {
         pthread_mutex_lock(&r.s->m);
@@ -111,7 +124,11 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
     set_state(r.s, ST_CONNECTING);
     sock_op *op = new_op(r.o.get(), ov, nullptr);
     op->kind = OP_CONNECT;
-    if (sendbuf && sendlen) { op->iov_push({ sendbuf, sendlen }); op->total = sendlen; }
+    if (sendbuf && sendlen) {
+        op->send_buf.assign((const char *)sendbuf, (const char *)sendbuf + sendlen);
+        op->iov_push({ op->send_buf.data(), op->send_buf.size() });
+        op->total = sendlen;
+    }
     (void)sent;   /* only for a ConnectEx that finishes at once, and it never does on Windows */
     return submit_pending(r.s, op) == 0;   /* also a refusal the host knows already arrives as the completion (bug: FALSE with WSAECONNREFUSED, no completion) */
 }
@@ -178,8 +195,8 @@ static WINAPI BOOL tt_TransmitFile(SOCKET h, HANDLE file, DWORD n, DWORD per_sen
 {
     (void)per_send;
     sref r; if (!r.get(h)) return FALSE;
-    if ((flags & TF_REUSE_SOCKET) && !(flags & TF_DISCONNECT)) { set_wsa(WSAEINVAL); return FALSE; }
     if (!xmit_connected(r)) return FALSE;
+    if ((flags & TF_REUSE_SOCKET) && !(flags & TF_DISCONNECT)) { set_wsa(WSAEINVAL); return FALSE; }
     if (ov && !user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
     const WS_TRANSMIT_FILE_BUFFERS *b = (const WS_TRANSMIT_FILE_BUFFERS *)buffers;
     if (b && !user_readable(b, sizeof *b)) { set_wsa(WSAEFAULT); return FALSE; }
@@ -212,9 +229,9 @@ static WINAPI BOOL tt_TransmitPackets(SOCKET h, WS_TP_ELEMENT *els, DWORD count,
 {
     (void)per_send;
     sref r; if (!r.get(h)) return FALSE;
-    if ((flags & TF_REUSE_SOCKET) && !(flags & TF_DISCONNECT)) { set_wsa(WSAEINVAL); return FALSE; }
     if (count && !els) { set_wsa(WSAEFAULT); return FALSE; }
     if (!xmit_connected(r)) return FALSE;
+    if ((flags & TF_REUSE_SOCKET) && !(flags & TF_DISCONNECT)) { set_wsa(WSAEINVAL); return FALSE; }
     if (ov && !user_writable(ov, sizeof *ov)) { set_wsa(WSAEFAULT); return FALSE; }
     sock_op *op = ov ? new_op(r.o.get(), ov, nullptr) : new (std::nothrow) sock_op();
     if (!op) { set_wsa(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
@@ -263,6 +280,8 @@ static WINAPI int tt_WSARecvEx(SOCKET h, char *b, int len, int *flags)
     if (!flags) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (r.s->type == SOCK_STREAM) { int n = tt_recv(h, b, len, *flags); if (n >= 0) *flags = 0; return n; }
+    if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
+    if (r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     iovec v = { b, (size_t)(len > 0 ? len : 0) };
     msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1;
     ssize_t k = do_recvmsg(r, &m, host_rflags(*flags) & ~MSG_WAITALL);
@@ -317,15 +336,15 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
     auto keep_fail = [&](int e) { *ret = ret_in; set_wsa(e); return SOCKET_ERROR; };
     *ret = 0;
     /* finished at once: the error cleared as on Windows; with an OVERLAPPED the completion still goes out,
-       to the completion routine as an APC when there is one (bug: it was never called) */
-    auto done = [&](DWORD n) {
-        *ret = n; set_wsa(0);
+       with 0 bytes transferred in OVERLAPPED/IOCP/APC while *ret carries the synchronous byte count */
+    auto done = [&](DWORD n, bool keep_ret = false) {
+        *ret = keep_ret ? ret_in : n; set_wsa(0);
         if (ov && cb) {
-            ov->InternalHigh = n; __atomic_store_n(&ov->Internal, (ULONG_PTR)0, __ATOMIC_SEQ_CST);
+            ov->InternalHigh = 0; __atomic_store_n(&ov->Internal, (ULONG_PTR)0, __ATOMIC_SEQ_CST);
             tt_ov_wake_if_needed(ov);
             apc_args *a = (apc_args *)malloc(sizeof *a);
-            if (a) { *a = { (ws_cb)cb, 0, n, ov }; tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a); }
-        } else if (ov) tt_overlapped_complete(r.o.get(), ov, 0, n, true);
+            if (a) { *a = { (ws_cb)cb, 0, 0, ov }; tt_queue_apc(tt_current(), apc_tramp, (ULONG_PTR)a); }
+        } else if (ov) tt_overlapped_complete(r.o.get(), ov, 0, 0, true);
         return 0;
     };
     switch (code) {
@@ -347,12 +366,13 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         if (!out || outl < sizeof(SOCKET)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
         *(SOCKET *)out = h; return done(sizeof(SOCKET));
     case 0x98000004: {   /* SIO_KEEPALIVE_VALS: { onoff, keepalivetime ms, keepaliveinterval ms } */
-        if (!in || inl < 12) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
+        if (ov) __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
+        if (!in || inl < 12) return ov ? keep_fail(WSAEFAULT) : (set_wsa(WSAEFAULT), SOCKET_ERROR);
         const ULONG *k = (const ULONG *)in;
         int on = k[0] != 0, idle = (int)(k[1] / 1000), intvl = (int)(k[2] / 1000);
         setsockopt(r.fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof on);
         if (on) { if (idle < 1) idle = 1; if (intvl < 1) intvl = 1; setsockopt(r.fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle); setsockopt(r.fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl); }
-        return done(0);
+        return done(0, ov && !cb);
     }
     case 0x9800000C: {   /* SIO_UDP_CONNRESET: whether ICMP port unreachable fails the next receive */
         /* the flag is a BOOLEAN to the driver: one byte is enough (bug: WSAEFAULT for less than a BOOL; .NET programs
@@ -365,6 +385,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
         return done(0);
     }
     case 0x9800000F: case 0x98000010: case 0x98000011: case 0x98000018:   /* UDP_NETRESET, LOOPBACK_FAST_PATH, TCP_INITIAL_RTO, SET_PRIORITY_HINT */
+    case 0x28000002:   /* SIO_ENABLE_CIRCULAR_QUEUEING */
         return done(0);
     case 0x48000005: {   /* SIO_GET_BROADCAST_ADDRESS: the limited broadcast address */
         if (r.s->type != SOCK_DGRAM || r.s->family != AF_INET) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
@@ -386,7 +407,7 @@ static WINAPI int tt_WSAIoctl(SOCKET h, DWORD code, void *in, DWORD inl, void *o
             memcpy(row + 4, i->ifa_addr, sizeof(sockaddr_in));
             if (i->ifa_netmask) memcpy(row + 52, i->ifa_netmask, sizeof(sockaddr_in));
             ((sockaddr_in *)(row + 52))->sin_family = AF_INET;
-            sockaddr_in bc = {}; bc.sin_family = AF_INET;   /* Windows reports the limited broadcast address */
+            sockaddr_in bc = {}; bc.sin_family = (i->ifa_flags & IFF_BROADCAST) ? AF_INET : 0;   /* Windows reports limited broadcast or zero family */
             bc.sin_addr.s_addr = (i->ifa_flags & IFF_BROADCAST) ? INADDR_BROADCAST : 0;
             memcpy(row + 28, &bc, sizeof bc);
             rows.insert(rows.end(), row, row + sizeof row);
@@ -829,6 +850,7 @@ static WINAPI int tt_WSCGetProviderPath(WS_GUID *id, WCHAR *path, int *len, int 
 WINAPI int tt_ws2::tt_WSADuplicateSocketW(SOCKET h, DWORD pid, WSAPROTOCOL_INFOW_ *info)
 {
     sref r; if (!r.get(h)) return SOCKET_ERROR;
+    if (!pid || (int)pid < 0) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (!info || !user_writable(info, sizeof *info)) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     /* a new handle of the same socket in the target process (the handle broker for another one);
      * WSASocket(FROM_PROTOCOL_INFO) there takes it over. The socket lives until its last handle closes. */

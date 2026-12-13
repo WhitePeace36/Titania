@@ -2015,6 +2015,7 @@ run "runtime_invariants log budget (Wave 840: TITANIA_DEBUG=2, a child's 400 fai
 run "wave_843 (Wave 843: rsaenh/bcrypt/wintrust/crypt32 conformance: WVTAsn1 OID dispatch, multi-sig PE SIP get/put/remove, CAPI flags/hash-state/salt/OFB/TLS1/RSA bitlen + CNG/NCrypt/crypt32 siblings)" "WAVE_843 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_843.exe
 run "wave_844 (Wave 844 Wine rpcrt4/cfgmgr32/setupapi conformance: NDR full pointer xlat/pMemoryList/fBufferValid/CorrDespIncrement, I_RpcBindingInqLocalClientPID, CM_Get_Class_Property/Device_ID_List/Open_Device_Interface_Key/DevGetObjects EMPTY filter, SetupDi device/interface/INF install parity)" "WAVE_844 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_844.exe
 run "wave_845 (Wave 845: rev-824/830/832/836 follow-ups + reg/regedit/uxtheme Wine conformance burn-down)" "WAVE_845 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_845.exe
+run "wave_841 (Wave 841: ws2_32 and iphlpapi Wine conformance pass: unified WSAGetLastError, socket options/bind/SO_EXCLUSIVEADDRUSE, shutdown/getpeername/TCP RST persistence, AcceptEx/WSAIoctl/WSARecv/select/WSAPoll, iphlpapi NDIS names/routes/owner module/ICMP/notifications)" "WAVE_841 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_841.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

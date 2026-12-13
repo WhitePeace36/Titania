@@ -42,7 +42,9 @@ extern bool tt_sha256(const void *data, size_t n, uint8_t out[32]);
 
 #define NO_ERROR_ 0
 #define ERR_FILE_NOT_FOUND 2
+#define ERR_NOT_ENOUGH_MEMORY 8
 #define ERR_NOT_SUPPORTED 50
+#define ERR_NOT_FOUND 1168
 #define ERR_INVALID_PARAMETER 87
 #define ERR_BUFFER_OVERFLOW 111
 #define ERR_INSUFFICIENT_BUFFER 122
@@ -545,7 +547,11 @@ static WINAPI DWORD tt_GetIfTable2(void **table)
     *table = t;
     return NO_ERROR_;
 }
-static WINAPI DWORD tt_GetIfTable2Ex(int level, void **table) { (void)level; return tt_GetIfTable2(table); }
+static WINAPI DWORD tt_GetIfTable2Ex(int level, void **table)
+{
+    if ((unsigned)level > 2) return ERR_INVALID_PARAMETER;
+    return tt_GetIfTable2(table);
+}
 static WINAPI void tt_FreeMibTable(void *p) { free(p); }
 bool tt_net::find_if(const std::vector<ifc> &list, uint64_t luid, DWORD index, const ifc **out)
 {
@@ -560,7 +566,11 @@ static WINAPI DWORD tt_GetIfEntry2(IF_ROW2 *row)
     fill_row(row, *i);
     return NO_ERROR_;
 }
-static WINAPI DWORD tt_GetIfEntry2Ex(int level, IF_ROW2 *row) { (void)level; return tt_GetIfEntry2(row); }
+static WINAPI DWORD tt_GetIfEntry2Ex(int level, IF_ROW2 *row)
+{
+    if ((unsigned)level > 2) return ERR_INVALID_PARAMETER;
+    return tt_GetIfEntry2(row);
+}
 static WINAPI DWORD tt_GetNumberOfInterfaces(DWORD *n) { if (!n) return ERR_INVALID_PARAMETER; *n = (DWORD)interfaces().size(); return NO_ERROR_; }
 
 struct INDEX_MAP { ULONG Index; WCHAR Name[128]; };
@@ -629,8 +639,44 @@ static WINAPI DWORD tt_GetNetworkParams(FIXED_INFO_ *fi, ULONG *size)
 
 /* ------------------------------------------------------------------ names, indexes, LUIDs */
 
-static WINAPI DWORD tt_if_nametoindex(const char *name) { return name ? if_nametoindex(name) : 0; }
-static WINAPI char *tt_if_indextoname(DWORD idx, char *buf) { return buf ? if_indextoname(idx, buf) : nullptr; }
+/* Windows NDIS interface name from NET_LUID: "<prefix>_<NetLuidIndex>" */
+static std::string luid_name(uint64_t luid)
+{
+    unsigned type = (unsigned)((luid >> 48) & 0xFFFFu);
+    unsigned idx = (unsigned)((luid >> 24) & 0xFFFFFFu);
+    const char *p = nullptr;
+    switch (type) {
+    case 1: p = "other"; break;
+    case 6: p = "ethernet"; break;
+    case 9: p = "tokenring"; break;
+    case 23: p = "ppp"; break;
+    case 24: p = "loopback"; break;
+    case 37: p = "atm"; break;
+    case 71: p = "wireless"; break;
+    case 131: p = "tunnel"; break;
+    case 144: p = "ieee1394"; break;
+    }
+    char buf[64];
+    if (p) snprintf(buf, sizeof buf, "%s_%u", p, idx);
+    else snprintf(buf, sizeof buf, "iftype%u_%u", type, idx);
+    return buf;
+}
+static WINAPI DWORD tt_if_nametoindex(const char *name)
+{
+    if (!name || !*name) return 0;
+    for (const ifc &i : interfaces())
+        if (luid_name(luid_of(i)) == name) return i.index;
+    return if_nametoindex(name);
+}
+static WINAPI char *tt_if_indextoname(DWORD idx, char *buf)
+{
+    if (!idx || !buf) return nullptr;
+    std::vector<ifc> list = interfaces(); const ifc *i = nullptr;
+    if (!find_if(list, 0, idx, &i)) return nullptr;
+    std::string nm = luid_name(luid_of(*i));
+    memcpy(buf, nm.c_str(), nm.size() + 1);
+    return buf;
+}
 static WINAPI DWORD tt_ConvertInterfaceIndexToLuid(DWORD idx, ULONG64 *luid)
 {
     if (!luid) return ERR_INVALID_PARAMETER;
@@ -649,11 +695,15 @@ static WINAPI DWORD tt_ConvertInterfaceLuidToIndex(const ULONG64 *luid, DWORD *i
 }
 static WINAPI DWORD tt_ConvertInterfaceLuidToNameA(const ULONG64 *luid, char *name, SIZE_T len)
 {
-    if (!luid || !name) return ERR_INVALID_PARAMETER;
-    std::vector<ifc> list = interfaces(); const ifc *i;
-    if (!find_if(list, *luid, 0, &i)) return ERR_FILE_NOT_FOUND;
-    if (len < i->name.size() + 1) return ERR_INSUFFICIENT_BUFFER;
-    memcpy(name, i->name.c_str(), i->name.size() + 1);
+    if (!luid || !tt_mem_readable(luid, sizeof *luid)) return ERR_INVALID_PARAMETER;
+    ULONG64 lval = 0; memcpy(&lval, luid, sizeof lval);
+    std::vector<ifc> list = interfaces(); const ifc *i = nullptr;
+    if (!find_if(list, lval, 0, &i)) return ERR_FILE_NOT_FOUND;
+    std::string nm = luid_name(lval);
+    if (!name && len) return ERR_INVALID_PARAMETER;
+    if (len < nm.size() + 1) return ERR_NOT_ENOUGH_MEMORY;
+    if (!tt_mem_writable(name, nm.size() + 1)) return ERR_INVALID_PARAMETER;
+    memcpy(name, nm.c_str(), nm.size() + 1);
     return NO_ERROR_;
 }
 static WINAPI DWORD tt_ConvertInterfaceLuidToNameW(const ULONG64 *luid, WCHAR *name, SIZE_T len)
@@ -662,25 +712,40 @@ static WINAPI DWORD tt_ConvertInterfaceLuidToNameW(const ULONG64 *luid, WCHAR *n
     ULONG64 lval = 0; memcpy(&lval, luid, sizeof lval);
     std::vector<ifc> list = interfaces(); const ifc *i = nullptr;
     if (!find_if(list, lval, 0, &i)) return ERR_FILE_NOT_FOUND;
-    int need = tt_utf8_to_utf16(i->name.c_str(), -1, nullptr, 0);
-    if (need < 1 || len < (SIZE_T)need) return ERR_INSUFFICIENT_BUFFER;
+    std::string nm = luid_name(lval);
+    int need = tt_utf8_to_utf16(nm.c_str(), -1, nullptr, 0);
+    if (need < 1 || len < (SIZE_T)need) return ERR_NOT_ENOUGH_MEMORY;
     if (!tt_mem_writable(name, (size_t)need * sizeof(WCHAR))) return ERR_INVALID_PARAMETER;
-    tt_utf8_to_utf16(i->name.c_str(), -1, name, need);
+    tt_utf8_to_utf16(nm.c_str(), -1, name, need);
     return NO_ERROR_;
+}
+static DWORD match_if_name(const char *name, ULONG64 *luid)
+{
+    std::vector<ifc> list = interfaces();
+    for (const ifc &i : list) {
+        uint64_t lv = luid_of(i);
+        if (luid_name(lv) == name || i.name == name) { *luid = lv; return NO_ERROR_; }
+    }
+    return ERR_INVALID_PARAMETER;
 }
 static WINAPI DWORD tt_ConvertInterfaceNameToLuidA(const char *name, ULONG64 *luid)
 {
-    if (!name || !luid) return ERR_INVALID_PARAMETER;
-    std::vector<ifc> list = interfaces();
-    for (const ifc &i : list) if (i.name == name) { *luid = luid_of(i); return NO_ERROR_; }
-    return ERR_INVALID_PARAMETER;
+    if (!name) return 123 /* ERROR_INVALID_NAME */;
+    if (!luid) return ERR_INVALID_PARAMETER;
+    return match_if_name(name, luid);
 }
-static WINAPI DWORD tt_ConvertInterfaceNameToLuidW(const WCHAR *name, ULONG64 *luid) { tt::U8 n(name); return tt_ConvertInterfaceNameToLuidA(n.c_str(), luid); }
+static WINAPI DWORD tt_ConvertInterfaceNameToLuidW(const WCHAR *name, ULONG64 *luid)
+{
+    if (!luid) return ERR_INVALID_PARAMETER;
+    if (!name) { *luid = 0; return 123 /* ERROR_INVALID_NAME */; }
+    tt::U8 n(name);
+    return match_if_name(n.c_str(), luid);
+}
 static WINAPI DWORD tt_ConvertInterfaceLuidToGuid(const ULONG64 *luid, IP_GUID *g)
 {
     if (!luid || !g) return ERR_INVALID_PARAMETER;
     std::vector<ifc> list = interfaces(); const ifc *i;
-    if (!find_if(list, *luid, 0, &i)) return ERR_FILE_NOT_FOUND;
+    if (!find_if(list, *luid, 0, &i)) { memset(g, 0, sizeof *g); return ERR_FILE_NOT_FOUND; }
     *g = guid_of(i->name);
     return NO_ERROR_;
 }
@@ -699,7 +764,7 @@ static DWORD best_interface(const sockaddr_storage &dst, socklen_t dl, DWORD *id
     sockaddr_storage loc; socklen_t ll = sizeof loc;
     bool ok = u >= 0 && !connect(u, (const sockaddr *)&dst, dl) && !getsockname(u, (sockaddr *)&loc, &ll);
     if (u >= 0) close(u);
-    if (!ok) return 1232;   /* ERROR_HOST_UNREACHABLE */
+    if (!ok) return 1231;   /* ERROR_NETWORK_UNREACHABLE */
     std::vector<ifc> list = interfaces();
     for (const ifc &i : list)
         for (const uaddr &a : loc.ss_family == AF_INET ? i.v4 : i.v6) {
@@ -729,7 +794,15 @@ static WINAPI DWORD tt_GetBestInterfaceEx(const void *dst, DWORD *idx)
     if (!dst || !idx) return ERR_INVALID_PARAMETER;
     sockaddr_storage s = {};
     uint16_t f = 0; memcpy(&f, dst, 2);
-    if (f == WS_AF_INET6) { memcpy(&s, dst, sizeof(sockaddr_in6)); s.ss_family = AF_INET6; if (!((sockaddr_in6 *)&s)->sin6_port) ((sockaddr_in6 *)&s)->sin6_port = htons(9); return best_interface(s, sizeof(sockaddr_in6), idx); }
+    if (f == WS_AF_INET6) {
+        memcpy(&s, dst, sizeof(sockaddr_in6)); s.ss_family = AF_INET6;
+        auto *a6 = (sockaddr_in6 *)&s;
+        bool ll = a6->sin6_addr.s6_addr[0] == 0xFE && (a6->sin6_addr.s6_addr[1] & 0xC0) == 0x80;
+        bool mc = a6->sin6_addr.s6_addr[0] == 0xFF;
+        if (a6->sin6_scope_id && !ll && !mc) return ERR_INVALID_PARAMETER;
+        if (!a6->sin6_port) a6->sin6_port = htons(9);
+        return best_interface(s, sizeof(sockaddr_in6), idx);
+    }
     if (f != AF_INET) return ERR_INVALID_PARAMETER;
     memcpy(&s, dst, sizeof(sockaddr_in));
     if (!((sockaddr_in *)&s)->sin_port) ((sockaddr_in *)&s)->sin_port = htons(9);
@@ -834,15 +907,48 @@ static WINAPI DWORD tt_GetBestRoute2(const ULONG64 *luid, DWORD index, const SOC
     (void)sort;
     if (!dest || !route || !best_src) return ERR_INVALID_PARAMETER;
     int fam = dest->family == AF_INET ? AF_INET : dest->family == WS_AF_INET6 ? AF_INET6 : 0;
-    if (!fam || (source && source->family && source->family != dest->family)) return ERR_INVALID_PARAMETER;
+    if (!fam) return ERR_INVALID_PARAMETER;
+    memset(route, 0, sizeof *route);
+    memset(best_src, 0, sizeof *best_src);
     const uint8_t *d = fam == AF_INET ? dest->u.v4.a4 : dest->u.v6.a6;
+    auto is_v6_ll = [](const uint8_t *a) { return a[0] == 0xFE && (a[1] & 0xC0) == 0x80; };
+    auto is_v6_lo = [](const uint8_t *a) { static const uint8_t lo[16] = { 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1 }; return !memcmp(a, lo, 16); };
+    if (fam == AF_INET6 && dest->u.v6.scope && !is_v6_ll(d) && d[0] != 0xFF) return ERR_INVALID_PARAMETER;
+    std::vector<ifc> list = interfaces();
     const uint8_t *s = nullptr;
+    const ifc *src_if = nullptr;
     static const uint8_t zero[16] = {};
-    if (source && source->family && memcmp(fam == AF_INET ? source->u.v4.a4 : source->u.v6.a6, zero, fam == AF_INET ? 4 : 16))
-        s = fam == AF_INET ? source->u.v4.a4 : source->u.v6.a6;
-    std::vector<ifc> list = interfaces(); const ifc *want = nullptr;
-    if (((luid && *luid) || index) && !find_if(list, luid ? *luid : 0, index, &want)) return ERR_FILE_NOT_FOUND;
-    unsigned oif = want ? want->index : fam == AF_INET6 ? dest->u.v6.scope : 0;   /* a link-local destination names its link */
+    if (source && source->family && source->family != dest->family) return ERR_INVALID_PARAMETER;
+    if (source && source->family == dest->family) {
+        const uint8_t *cand = fam == AF_INET ? source->u.v4.a4 : source->u.v6.a6;
+        if (memcmp(cand, zero, fam == AF_INET ? 4 : 16)) {
+            if (fam == AF_INET6 && source->u.v6.scope && !is_v6_ll(cand)) return ERR_INVALID_PARAMETER;
+            for (const ifc &i : list) {
+                for (const uaddr &u : fam == AF_INET ? i.v4 : i.v6) {
+                    bool same = fam == AF_INET ? !memcmp(&((const sockaddr_in *)&u.a)->sin_addr, cand, 4)
+                                               : !memcmp(&((const sockaddr_in6 *)&u.a)->sin6_addr, cand, 16);
+                    if (same && (fam == AF_INET || !source->u.v6.scope || source->u.v6.scope == i.index)) {
+                        src_if = &i; break;
+                    }
+                }
+                if (src_if) break;
+            }
+            if (!src_if) return ERR_NOT_FOUND;
+            s = cand;
+        }
+    }
+    const ifc *want = nullptr;
+    if (luid) {
+        if (*luid && !src_if && !find_if(list, *luid, 0, &want)) return ERR_NOT_FOUND;
+    } else if (index) {
+        if (!find_if(list, 0, index, &want)) return ERR_FILE_NOT_FOUND;
+    }
+    if (want && !src_if) {
+        if (fam == AF_INET6 && dest->u.v6.scope && dest->u.v6.scope != want->index) return ERR_INVALID_PARAMETER;
+        bool dst_lo = fam == AF_INET ? (d[0] == 127) : is_v6_lo(d);
+        if (dst_lo && !(want->flags & IFF_LOOPBACK)) return ERR_INVALID_PARAMETER;
+    }
+    unsigned oif = src_if ? src_if->index : want ? want->index : fam == AF_INET6 ? dest->u.v6.scope : 0;   /* a link-local destination names its link */
     route_info r = route_get(fam, d, s, oif, false);
     if (!r.ok) return r.err == ENETUNREACH || r.err == EHOSTUNREACH ? 1231 /* ERROR_NETWORK_UNREACHABLE */ : r.err == EINVAL ? ERR_INVALID_PARAMETER : 1168 /* ERROR_NOT_FOUND */;
     if (r.type == RTN_UNREACHABLE || r.type == RTN_BLACKHOLE || r.type == RTN_PROHIBIT) return 1231;
@@ -851,7 +957,6 @@ static WINAPI DWORD tt_GetBestRoute2(const ULONG64 *luid, DWORD index, const SOC
     const ifc *out = nullptr;
     for (const ifc &i : list) if (i.index == r.oif) out = &i;
     if (!out) return 1168;
-    memset(route, 0, sizeof *route);
     route->InterfaceLuid = luid_of(*out); route->InterfaceIndex = out->index;
     put_inet(&route->DestinationPrefix, fam, m.has_dst ? m.dst : nullptr, 0);
     route->PrefixLength = m.dst_len;
@@ -876,7 +981,7 @@ static WINAPI DWORD tt_GetBestRoute2(const ULONG64 *luid, DWORD index, const SOC
             memcpy(src, fam == AF_INET ? (void *)&((sockaddr_in *)&loc)->sin_addr : (void *)&((sockaddr_in6 *)&loc)->sin6_addr, fam == AF_INET ? 4 : 16);
         if (u >= 0) close(u);
     }
-    put_inet(best_src, fam, src, fam == AF_INET6 && src[0] == 0xFE && (src[1] & 0xC0) == 0x80 ? out->index : 0);
+    put_inet(best_src, fam, src, fam == AF_INET6 && is_v6_ll(src) ? out->index : 0);
     return NO_ERROR_;
 }
 /* the host's DHCP client owns the lease; a Windows program cannot drive it */
@@ -1150,6 +1255,7 @@ DWORD notify(std::vector<OV_ *> &w, HANDLE *h, OV_ *ov)
     ov->InternalHigh = 0;
     __atomic_store_n(&ov->Internal, (ULONG_PTR)0x103, __ATOMIC_RELEASE);
     { tt::ScopedLock l(note_lock); w.push_back(ov); }
+    tt_set_last_error(ERR_IO_PENDING);
     return ERR_IO_PENDING;
 }
 }
@@ -1214,10 +1320,16 @@ static DWORD subscribe(int kind, ULONG family, void *cb, void *ctx, BOOLEAN init
     start_monitor();
     *out = (HANDLE)s;
     if (initial) {
-        typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
-        HANDLE th = ((ct_t)tt_builtin_lookup("kernel32", "CreateThread"))(nullptr, 64 << 10, initial_thread, s, 0, nullptr);
-        if (th) tt_handle_close(th);
-        else { tt::ScopedLock l(note_lock); sub_unref_locked(s); }
+        if (kind == 1) {   /* NotifyUnicastIpAddressChange delivers MibInitialNotification before returning */
+            sub_call(s, nullptr, 3 /* MibInitialNotification */);
+            tt::ScopedLock l(note_lock);
+            sub_unref_locked(s);
+        } else {
+            typedef HANDLE (WINAPI *ct_t)(void *, SIZE_T, DWORD (WINAPI *)(void *), void *, DWORD, DWORD *);
+            HANDLE th = ((ct_t)tt_builtin_lookup("kernel32", "CreateThread"))(nullptr, 64 << 10, initial_thread, s, 0, nullptr);
+            if (th) tt_handle_close(th);
+            else { tt::ScopedLock l(note_lock); sub_unref_locked(s); }
+        }
     }
     return NO_ERROR_;
 }
@@ -1454,9 +1566,7 @@ static WINAPI DWORD tt_GetUdpTable(void *buf, DWORD *size, BOOL order) { return 
 /* ------------------------------------------------------------------ MIB-I interface, address, route and neighbour tables */
 
 #define ERR_ACCESS_DENIED 5
-#define ERR_NOT_ENOUGH_MEMORY 8
 #define ERR_INVALID_DATA 13
-#define ERR_NOT_FOUND 1168
 static std::string tcpip_name(const ifc &i) { return "\\DEVICE\\TCPIP_" + guid_str(guid_of(i.name)); }
 
 struct MIB_IFROW_ {
@@ -1515,33 +1625,30 @@ static WINAPI DWORD tt_GetAdapterIndex(const WCHAR *name, ULONG *idx)
 }
 static WINAPI DWORD tt_GetFriendlyIfIndex(DWORD idx) { return idx; }
 
-/* MIB_IPFORWARDROW from /proc/net/route (the main table) */
+/* MIB_IPFORWARDROW from netlink RTM_GETROUTE (same table as GetIpForwardTable2) */
 struct FWDROW { DWORD dest, mask, policy, nexthop, ifindex, type, proto, age, nexthopas, metric1, metric2, metric3, metric4, metric5; };
 static_assert(sizeof(FWDROW) == 56, "MIB_IPFORWARDROW layout");
-static std::vector<FWDROW> ipv4_routes()
-{
-    std::vector<FWDROW> rows;
-    FILE *f = fopen("/proc/net/route", "r");
-    if (!f) return rows;
-    char line[512];
-    if (fgets(line, sizeof line, f))
-        while (fgets(line, sizeof line, f)) {
-            char name[64]; unsigned dest, gw, flags, ref, use, metric, mask;
-            if (sscanf(line, "%63s %x %x %x %u %u %u %x", name, &dest, &gw, &flags, &ref, &use, &metric, &mask) != 8 || !(flags & 1 /* RTF_UP */)) continue;
-            FWDROW r = {};
-            r.dest = dest; r.mask = mask; r.nexthop = gw; r.ifindex = if_nametoindex(name);
-            r.type = gw ? 4 /* MIB_IPROUTE_TYPE_INDIRECT */ : 3 /* DIRECT */;
-            r.proto = 3 /* MIB_IPPROTO_NETMGMT */;
-            r.metric1 = metric; r.metric2 = r.metric3 = r.metric4 = r.metric5 = 0xFFFFFFFF;
-            rows.push_back(r);
-        }
-    fclose(f);
-    return rows;
-}
 static WINAPI DWORD tt_GetIpForwardTable(void *buf, ULONG *size, BOOL order)
 {
     if (!size) return ERR_INVALID_PARAMETER;
-    std::vector<FWDROW> rows = ipv4_routes();
+    std::vector<ifc> list = interfaces();
+    std::vector<FWDROW> rows;
+    for (const route_row &rr : list_routes(AF_INET)) {
+        const ifc *i = nullptr;
+        for (const ifc &x : list) if (x.index == rr.oif) { i = &x; break; }
+        if (!i) continue;
+        FWDROW r = {};
+        memcpy(&r.dest, rr.dst, 4);
+        r.mask = rr.dst_len ? htonl(0xFFFFFFFFu << (32 - rr.dst_len)) : 0;
+        if (rr.has_gw) memcpy(&r.nexthop, rr.gw, 4);
+        else if (!i->v4.empty()) r.nexthop = ((const sockaddr_in *)&i->v4[0].a)->sin_addr.s_addr;
+        r.ifindex = rr.oif;
+        r.type = rr.has_gw ? 4 /* MIB_IPROUTE_TYPE_INDIRECT */ : 3 /* DIRECT */;
+        bool kernel = rr.protocol == RTPROT_KERNEL || rr.type != RTN_UNICAST;
+        r.proto = kernel ? 2 /* MIB_IPPROTO_LOCAL */ : 3 /* MIB_IPPROTO_NETMGMT */;
+        r.metric1 = rr.prio;
+        rows.push_back(r);
+    }
     if (order) std::sort(rows.begin(), rows.end(), [](const FWDROW &a, const FWDROW &b) {
         if (a.dest != b.dest) return ntohl(a.dest) < ntohl(b.dest);
         if (a.proto != b.proto) return a.proto < b.proto;
@@ -1866,7 +1973,7 @@ static void fill_ipif(IPIFROW *w, const ifc &i, int fam)
     w->UseAutomaticMetric = 1;
     w->UseNeighborUnreachabilityDetection = 1;
     w->RouterDiscoveryBehavior = v6 ? 1 /* RouterDiscoveryEnabled */ : 2 /* RouterDiscoveryDhcp */;
-    w->DadTransmits = v6 ? proc_sys_uint("/proc/sys/net/ipv6/conf/%s/dad_transmits", i.name, 1) : 0;
+    w->DadTransmits = (v6 && i.iftype != 24) ? proc_sys_uint("/proc/sys/net/ipv6/conf/%s/dad_transmits", i.name, 1) : 0;
     w->BaseReachableTime = v6 ? proc_sys_uint("/proc/sys/net/ipv6/neigh/%s/base_reachable_time_ms", i.name, 30000) : proc_sys_uint("/proc/sys/net/ipv4/neigh/%s/base_reachable_time_ms", i.name, 30000);
     w->RetransmitTime = v6 ? proc_sys_uint("/proc/sys/net/ipv6/neigh/%s/retrans_time_ms", i.name, 1000) : proc_sys_uint("/proc/sys/net/ipv4/neigh/%s/retrans_time_ms", i.name, 1000);
     w->PathMtuDiscoveryTimeout = 600000;
@@ -1874,7 +1981,7 @@ static void fill_ipif(IPIFROW *w, const ifc &i, int fam)
     w->LinkLocalAddressTimeout = v6 ? 0 : 6000;
     for (int z = 0; z < 16; z++) w->ZoneIndices[z] = z == 1 || z == 2 ? i.index : 0;   /* link and subnet scopes: the interface */
     w->ZoneIndices[0] = w->ZoneIndices[14] = w->ZoneIndices[15] = 0;
-    w->SitePrefixLength = v6 ? 64 : 0;
+    w->SitePrefixLength = 64;
     w->Metric = i.iftype == 24 ? 75 : i.speed >= 2000000000ull ? 15 : i.speed >= 200000000ull ? 25 : 35;   /* automatic metric by link speed */
     w->NlMtu = (ULONG)(i.iftype == 24 ? 0xFFFFFFFF : i.mtu);
     w->Connected = up(i);
@@ -2095,7 +2202,6 @@ static DWORD owner_module(DWORD pid, int cls, void *buf, DWORD *size)
     tt_utf8_to_utf16(name.c_str(), -1, wn, (int)name.size() + 1);
     tt_utf8_to_utf16(path.c_str(), -1, wp, (int)path.size() + 1);
     ((WCHAR **)buf)[0] = wn; ((WCHAR **)buf)[1] = wp;
-    *size = need;
     return NO_ERROR_;
 }
 static WINAPI DWORD tt_GetOwnerModuleFromTcpEntry(const BYTE *row, int cls, void *buf, DWORD *size) { if (!row) return ERR_INVALID_PARAMETER; DWORD pid; memcpy(&pid, row + 20, 4); return owner_module(pid, cls, buf, size); }
@@ -2133,7 +2239,10 @@ static WINAPI DWORD tt_AllocateAndGetTcpTableFromStack(void **t, BOOL order, HAN
 static WINAPI DWORD tt_AllocateAndGetUdpTableFromStack(void **t, BOOL order, HANDLE heap, DWORD flags)
 { return alloc_from_heap(t, heap, flags, [&](void *b, DWORD *s) { return tt_GetUdpTable(b, s, order); }); }
 static WINAPI DWORD tt_AllocateAndGetTcpExTableFromStack(void **t, BOOL order, HANDLE heap, DWORD flags, DWORD family)
-{ return alloc_from_heap(t, heap, flags, [&](void *b, DWORD *s) { return tt_GetExtendedTcpTable(b, s, order, family, 5 /* TCP_TABLE_OWNER_PID_ALL */, 0); }); }
+{
+    if (family == WS_AF_INET6) return ERR_NOT_SUPPORTED;
+    return alloc_from_heap(t, heap, flags, [&](void *b, DWORD *s) { return tt_GetExtendedTcpTable(b, s, order, family, 5 /* TCP_TABLE_OWNER_PID_ALL */, 0); });
+}
 
 /* ---- conversions */
 
@@ -2281,7 +2390,7 @@ static WINAPI DWORD tt_ParseNetworkString(const WCHAR *str, DWORD types, NET_ADD
     bool v4 = inet_pton(AF_INET, host.c_str(), &a4) == 1 && std::count(host.begin(), host.end(), '.') == 3;
     if (v4) {
         if (colon == std::string::npos && slash == std::string::npos) ok = types & NS_IPV4_ADDRESS;
-        else if (slash == std::string::npos) ok = (types & NS_IPV4_SERVICE) && parse_port(s.c_str() + colon + 1, &port);
+        else if (slash == std::string::npos) ok = (types & NS_IPV4_SERVICE) && parse_port(s.c_str() + colon + 1, &port) && port > 0;
         else if (colon == std::string::npos) { unsigned p; ok = (types & NS_IPV4_NETWORK) && parse_port(s.c_str() + slash + 1, &p) && p <= 32; prefix = p; }
         if (ok) { r.Format = 2; r.v4.sin_family = AF_INET; r.v4.sin_addr = a4; r.v4.sin_port = htons((uint16_t)port); }
     }
@@ -2316,7 +2425,7 @@ static WINAPI DWORD tt_ParseNetworkString(const WCHAR *str, DWORD types, NET_ADD
             }
         }
     }
-    if (!ok) return ERR_INVALID_PARAMETER;
+    if (!ok) { if (info) info->Format = 0 /* NET_ADDRESS_FORMAT_UNSPECIFIED */; return ERR_INVALID_PARAMETER; }
     if (info) memcpy(info, &r, sizeof r);
     if (port_out) *port_out = (USHORT)port;
     if (prefix_out) *prefix_out = (BYTE)prefix;
@@ -2444,7 +2553,13 @@ static WINAPI DWORD tt_SetIpTTL(UINT ttl)
     if (ttl == 0 || ttl > 255) return ERR_INVALID_PARAMETER;
     return ERR_ACCESS_DENIED;
 }
-static WINAPI DWORD tt_SetTcpEntry(void *row) { return (row && tt_mem_readable(row, 20)) ? ERR_ACCESS_DENIED : ERR_INVALID_PARAMETER; }
+static WINAPI DWORD tt_SetTcpEntry(void *row)
+{
+    if (!row || !tt_mem_readable(row, 20)) return ERR_INVALID_PARAMETER;
+    DWORD state = 0; memcpy(&state, row, 4);
+    if (state != 12 /* MIB_TCP_STATE_DELETE_TCB */) return ERR_INVALID_PARAMETER;
+    return 317 /* ERROR_MR_MID_NOT_FOUND */;
+}
 static WINAPI DWORD tt_EnableRouter(HANDLE *h, OV_ *ov)
 {
     if (!h || !ov || !tt_mem_writable(h, sizeof *h) || !tt_mem_readable(ov, sizeof *ov))
@@ -2623,9 +2738,12 @@ void *echo_thread(void *p)   /* native thread: no TEB access */
     echo_result e = do_echo(j->fam, &j->src, j->dst, j->req.data(), j->req.size(), j->has_opt ? &j->opt : nullptr, j->timeout);
     DWORD n = j->fam == AF_INET ? put_reply4(e, j->dst, j->reply, j->size) : put_reply6(e, j->reply, j->size);
     (void)n;
-    j->iosb.status = 0; j->iosb.info = j->size;
+    j->iosb.status = 0;
+    size_t hdr = j->fam == AF_INET ? sizeof(ICMP_REPLY_) : sizeof(ICMPV6_REPLY_);
+    size_t dcap = j->size > hdr ? j->size - hdr : 0;
+    j->iosb.info = hdr + (e.data.size() < dcap ? e.data.size() : dcap);
     if (j->event) { tt_event_set(j->event); tt_object_release(j->event); }
-    if (j->apc && j->thread) {
+    else if (j->apc && j->thread) {
         apc_args *a = (apc_args *)malloc(sizeof *a);
         a->fn = (void (WINAPI *)(void *, void *, ULONG))j->apc; a->ctx = j->apc_ctx; a->iosb = &j->iosb;
         tt_queue_apc(j->thread, echo_apc, (ULONG_PTR)a);
@@ -2666,10 +2784,21 @@ static DWORD send_echo(int fam, HANDLE h, HANDLE event, void *apc, void *apc_ctx
         }
     };
     if (!icmp_get(h, fam)) { tt_set_last_error(6 /* ERROR_INVALID_HANDLE */); trace_echo(0, 6); return 0; }
-    if (!reply || (reqlen && !req)) { tt_set_last_error(ERR_INVALID_PARAMETER); trace_echo(0, ERR_INVALID_PARAMETER); return 0; }
+    if (!reply || !size || (reqlen && !req)) { tt_set_last_error(ERR_INVALID_PARAMETER); trace_echo(0, ERR_INVALID_PARAMETER); return 0; }
+    if (fam == AF_INET && !((const sockaddr_in *)&dst)->sin_addr.s_addr) { tt_set_last_error(1214 /* ERROR_INVALID_NETNAME */); trace_echo(0, 1214); return 0; }
+    if (fam == AF_INET && src && ((const sockaddr_in *)src)->sin_addr.s_addr) {
+        DWORD sa = ((const sockaddr_in *)src)->sin_addr.s_addr;
+        bool has_src = false;
+        for (const ifc &i : interfaces())
+            for (const uaddr &u : i.v4)
+                if (((const sockaddr_in *)&u.a)->sin_addr.s_addr == sa) { has_src = true; break; }
+        if (!has_src) { tt_set_last_error(1214 /* ERROR_INVALID_NETNAME */); trace_echo(0, 1214); return 0; }
+    }
     DWORD hdr = fam == AF_INET ? (DWORD)sizeof(ICMP_REPLY_) : (DWORD)sizeof(ICMPV6_REPLY_);
-    uint64_t min_sz = (uint64_t)hdr + (uint64_t)reqlen + (is_v2 ? 8ull : 0ull);
-    if ((uint64_t)size < min_sz) { tt_set_last_error(IP_BUF_TOO_SMALL_); trace_echo(0, IP_BUF_TOO_SMALL_); return 0; }   /* sync IcmpSendEcho needs hdr+reqlen; v2 adds +8 ICMP error header */
+    uint64_t min_sz = (uint64_t)hdr + (uint64_t)reqlen + ((is_v2 && fam == AF_INET) ? 8ull : 0ull);
+    if ((uint64_t)size < min_sz) {
+        tt_set_last_error(IP_BUF_TOO_SMALL_); trace_echo(0, IP_BUF_TOO_SMALL_); return 0;
+    }
     if (event || apc) {
         echo_job *j = new (std::nothrow) echo_job();
         if (!j) { tt_set_last_error(ERR_NOT_ENOUGH_MEMORY); trace_echo(0, ERR_NOT_ENOUGH_MEMORY); return 0; }
@@ -2677,8 +2806,8 @@ static DWORD send_echo(int fam, HANDLE h, HANDLE event, void *apc, void *apc_ctx
         j->has_opt = opt; if (opt) j->opt = *opt;
         j->reply = reply; j->size = size; j->timeout = timeout;
         j->event = event ? tt_handle_get(event, TT_OBJ_EVENT) : nullptr;
-        j->apc = apc; j->apc_ctx = apc_ctx;
-        if (apc) { j->thread = tt_current(); j->thread_obj = j->thread->handle_obj; if (j->thread_obj) __atomic_add_fetch(&j->thread_obj->refs, 1, __ATOMIC_ACQ_REL); }
+        j->apc = event ? nullptr : apc; j->apc_ctx = apc_ctx;
+        if (j->apc) { j->thread = tt_current(); j->thread_obj = j->thread->handle_obj; if (j->thread_obj) __atomic_add_fetch(&j->thread_obj->refs, 1, __ATOMIC_ACQ_REL); }
         pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
         int rc = pthread_create(&t, &a, echo_thread, j);
         pthread_attr_destroy(&a);
@@ -2689,7 +2818,7 @@ static DWORD send_echo(int fam, HANDLE h, HANDLE event, void *apc, void *apc_ctx
     }
     echo_result e = do_echo(fam, src, dst, req, reqlen, opt, timeout);
     DWORD n = fam == AF_INET ? put_reply4(e, dst, reply, size) : put_reply6(e, reply, size);
-    if (!n) tt_set_last_error(e.status);
+    tt_set_last_error(n ? 0 : e.status);
     trace_echo(n, n ? 0 : e.status);
     return n;
 }
@@ -2714,6 +2843,7 @@ static WINAPI DWORD tt_IcmpParseReplies(void *reply, DWORD size)
     if (!reply || size < sizeof(ICMP_REPLY_)) return 0;
     ICMP_REPLY_ *r = (ICMP_REPLY_ *)reply;
     DWORD n = r->Reserved;
+    r->Reserved = 0;
     if (!n) tt_set_last_error(r->Status);
     return n;
 }

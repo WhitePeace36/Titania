@@ -939,7 +939,8 @@ static WINAPI DWORD gai_thread(void *p)
         HANDLE h = (HANDLE)((uintptr_t)q->ov->hEvent & ~(uintptr_t)1);
         if (h) ev = tt::handle(h, TT_OBJ_EVENT);
     }
-    __atomic_store_n(&q->ov->Internal, (ULONG_PTR)r, __ATOMIC_RELEASE);
+    __atomic_store_n(&q->ov->Internal, (ULONG_PTR)r, __ATOMIC_SEQ_CST);
+    tt_ov_wake_if_needed(q->ov);
     if (ev) tt_event_set(ev.get());
     if (q->cb) q->cb((DWORD)r, 0, q->ov);
     gai_unref(q);

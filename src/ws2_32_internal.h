@@ -128,7 +128,7 @@ struct sock_op {
     sockaddr_storage to; socklen_t tolen = 0;          /* WSASendTo */
     tt_object *acc = nullptr; char *abuf = nullptr; DWORD rlen = 0, llen = 0, rmlen = 0; bool accepted = false, tracked = false;   /* AcceptEx */
     bool late = false;   /* completes through the OVERLAPPED even when it is done at once (AcceptEx taking a deferred connection) */
-    WSAMSG_ *msg = nullptr; std::vector<char> ctl;   /* WSARecvMsg: Windows control buffer out; WSASendMsg: host control data */
+    WSAMSG_ *msg = nullptr; std::vector<char> ctl, send_buf;   /* WSARecvMsg/WSASendMsg control data; ConnectEx initial payload */
     std::vector<xmit_seg> segs; size_t seg = 0; uint64_t seg_done = 0; DWORD xflags = 0;   /* OP_XMIT */
     ~sock_op() { for (xmit_seg &x : segs) if (x.fd >= 0) close(x.fd); }
 };
@@ -166,6 +166,9 @@ struct alignas(64) tt_sock {
     bool udp_reset_pending = false;            /* a send ate an ICMP port unreachable: the next receive reports it */
     bool wr_shut = false;                      /* shutdown(SD_SEND) or DisconnectEx: sends fail with WSAESHUTDOWN */
     bool rd_shut = false;                      /* shutdown(SD_RECEIVE) */
+    bool accept_pending = false;               /* atomic: targeted as accept socket by an in-flight AcceptEx */
+    int reset_err = 0;                         /* atomic: TCP RST seen (persists past Linux SO_ERROR/EOF clear) */
+    sockaddr_storage peer = {}; socklen_t peer_len = 0;   /* saved connected peer address (m; persists after peer closes) */
     uint8_t rcv_opts = 0;                      /* IP_RECVTOS 1, IP_RECVECN 2, IPV6_RECVTCLASS 4, IPV6_RECVECN 8: which control messages to make */
     uint32_t armed = 0;                        /* active epoll mask (0 when disarmed by EPOLLONESHOT/MOD) */
     uint32_t afd_want = 0;                     /* atomic: the epoll events AFD polls need, 0: none */
@@ -367,6 +370,7 @@ WINAPI int tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent, WSAOV *
 WINAPI BOOL tt_WSASetEvent(HANDLE h);
 WINAPI int tt_WSCEnumProtocols(int *protos, WSAPROTOCOL_INFOW_ *buf, DWORD *len, int *err);
 bool unbound(int fd);
+void excl_bind_remove(tt_sock *s);
 }
 static inline tt_thread *sock_thread()
 {

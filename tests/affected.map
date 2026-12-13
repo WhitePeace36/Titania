@@ -643,3 +643,7 @@ tests/wave_845.c          ^wave_845\b
 src/reg_exe.cpp           ^wave_845\b|^regexe\b
 src/regedit.cpp           ^wave_845\b|^regedit\b
 src/uxtheme_ext.cpp       ^wave_845\b
+# Wave 841 (ws2_32 & iphlpapi Wine conformance pass)
+tests/wave_841.c          ^wave_841\b
+src/ws2_32*               ^wave_841\b
+src/iphlpapi*             ^wave_841\b

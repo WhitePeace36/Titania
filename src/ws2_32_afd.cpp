@@ -89,6 +89,7 @@ static int afd_flags(tt_sock *s, int *status, int *rev_out = nullptr)
             if (r & POLLERR) reset = true;
         } else if (k < 0 && errno != EAGAIN && errno != EINTR) {
             int e = errno;
+            if (e == ECONNRESET) __atomic_store_n(&s->reset_err, ECONNRESET, __ATOMIC_RELEASE);
             if (!s->peek_err) s->peek_err = e;
             reset = true;
         }
@@ -98,6 +99,7 @@ static int afd_flags(tt_sock *s, int *status, int *rev_out = nullptr)
     if (reset) return (f & ~P_HUP) | P_RESET | P_WRITE;
     for (auto &kv : s->emu) if (kv.first == 0x7FFF5555u && kv.second) { f |= P_OOB; break; }
     if (r & POLLPRI) {
+        __atomic_store_n(&s->oob_used, true, __ATOMIC_RELAXED);
         int in = 0; socklen_t l = sizeof in;
         getsockopt(fd, SOL_SOCKET, SO_OOBINLINE, &in, &l);
         f |= in ? P_READ : P_OOB;
