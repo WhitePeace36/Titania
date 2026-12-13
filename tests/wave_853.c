@@ -182,11 +182,19 @@ static void test_com(void)
     /* 4. CoRegisterMallocSpy hooks, fSpyed accuracy, PreRealloc->0 preservation, and deferred revoke */
     void *pre_spy_blk = CoTaskMemAlloc(24);
     CHECK(pre_spy_blk != NULL);
+    void *pre_spy_re = CoTaskMemAlloc(24);
+    CHECK(pre_spy_re != NULL);
     static TestSpy spy = { g_spy_vtbl, 1, 0, 0, 0, 0, 0, 0, 0, -1 };
     CHECK(CoRegisterMallocSpy((LPMALLOCSPY)&spy) == S_OK);
     CHECK(CoRegisterMallocSpy((LPMALLOCSPY)&spy) == CO_E_OBJISREG);
     /* Free block allocated before spy registration -> fSpyed == FALSE */
     CoTaskMemFree(pre_spy_blk);
+    CHECK(spy.last_free_spyed == 0);
+    /* Reallocating a pre-spy block must NOT falsely mark it spied */
+    pre_spy_re = CoTaskMemRealloc(pre_spy_re, 128);
+    CHECK(pre_spy_re != NULL);
+    spy.last_free_spyed = -1;
+    CoTaskMemFree(pre_spy_re);
     CHECK(spy.last_free_spyed == 0);
     /* Normal alloc/realloc/realloc(0) */
     void *sp = CoTaskMemAlloc(32);
@@ -205,16 +213,20 @@ static void test_com(void)
         spy.force_realloc_fail = 0;
         CHECK(memcmp(keep, "w853-keep", 10) == 0);
     }
-    /* Deferred revoke: E_ACCESSDENIED while spied block `keep` is live, auto-finalizes on free */
+    /* Deferred revoke: E_ACCESSDENIED while spied block `keep` is live; new alloc bypasses spy; freeing `keep` finalizes revoke */
     CHECK(CoRevokeMallocSpy() == E_ACCESSDENIED);
+    LONG pa_before = spy.pre_alloc, post_before = spy.post_alloc;
+    void *during_pend = CoTaskMemAlloc(32);
+    CHECK(during_pend != NULL && spy.pre_alloc == pa_before && spy.post_alloc == post_before);
     CoTaskMemFree(keep);
     CHECK(spy.last_free_spyed == 1);
     CHECK(CoRevokeMallocSpy() == CO_E_OBJNOTREG);
+    CoTaskMemFree(during_pend);
     /* Re-register and clean immediate revoke with no live spied blocks */
     CHECK(CoRegisterMallocSpy((LPMALLOCSPY)&spy) == S_OK);
     CHECK(spy.pre_alloc >= 2 && spy.post_alloc >= 2);
-    CHECK(spy.pre_realloc >= 3 && spy.post_realloc >= 3);
-    CHECK(spy.pre_free >= 2 && spy.post_free >= 2);
+    CHECK(spy.pre_realloc >= 4 && spy.post_realloc >= 4);
+    CHECK(spy.pre_free >= 3 && spy.post_free >= 3);
     CHECK(CoRevokeMallocSpy() == S_OK);
     CHECK(CoRevokeMallocSpy() == CO_E_OBJNOTREG);
 
