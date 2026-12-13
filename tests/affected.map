@@ -970,3 +970,9 @@ src/security_aclapi.cpp   ^wave_865\b
 src/security_objects.cpp  ^wave_865\b
 src/security_access.cpp   ^wave_865\b
 src/advapi32_ext.cpp      ^wave_865\b
+tests/wave_859b.c         ^wave_859b\b
+src/apphelp.cpp           ^(licensing|compat|wave_859b)\b
+src/mpr.cpp               ^(netapi32|p2_sec_439|wave_857|wave_859b)\b
+src/kbdlayout.cpp         ^(keyboard|user32ext|wave_859b)\b
+src/ansi_compat.cpp       ^(ansicompat|user32ext|wave_859b)\b
+src/gdi_ddi_local_ext.cpp ^(gdi_ddi_local_561|wave_859b)\b

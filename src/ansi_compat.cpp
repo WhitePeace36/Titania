@@ -65,8 +65,8 @@ static WINAPI int tt_GetKeyNameTextA(LONG lp, LPSTR buf, int n)
 typedef struct { BYTE fVirt; WORD key; WORD cmd; } ACCEL_;
 static WINAPI HANDLE tt_CreateAcceleratorTableA(const ACCEL_ *a, int n)
 {
-    if (!a || n <= 0) return api<HANDLE (WINAPI *)(const ACCEL_ *, int)>("user32", "CreateAcceleratorTableW")(a, n);
-    if (n > 65536 || !tt_mem_readable(a, (size_t)n * sizeof(ACCEL_))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!a || n <= 0 || n > 32767) return api<HANDLE (WINAPI *)(const ACCEL_ *, int)>("user32", "CreateAcceleratorTableW")(a, n);
+    if (!tt_mem_readable(a, (size_t)n * sizeof(ACCEL_))) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
     std::vector<ACCEL_> w(a, a + n);
     for (ACCEL_ &e : w) if (!(e.fVirt & 1 /* FVIRTKEY */)) e.key = (BYTE)e.key;   /* ASCII = UTF-16; high byte ignored */
     return api<HANDLE (WINAPI *)(const ACCEL_ *, int)>("user32", "CreateAcceleratorTableW")(w.data(), n);

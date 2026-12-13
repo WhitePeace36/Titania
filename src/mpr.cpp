@@ -1754,16 +1754,16 @@ static WINAPI DWORD tt_MultinetGetConnectionPerformanceA(NETRESOURCEA_ *res, NET
     return conn_perf_core(loc, rem, info);
 }
 
-static WINAPI DWORD tt_MultinetGetErrorTextW(LPWSTR errBuf, LPDWORD bufSize, DWORD flags)
+static WINAPI DWORD tt_MultinetGetErrorTextW(LPWSTR errBuf, LPDWORD bufSize, DWORD flags, DWORD reserved)
 {
-    (void)flags;
+    (void)flags; (void)reserved;
     if (!bufSize) return wnet_ret(WN_BAD_VALUE_);
     return write_out_wstr(u"", errBuf, bufSize);
 }
 
-static WINAPI DWORD tt_MultinetGetErrorTextA(LPSTR errBuf, LPDWORD bufSize, DWORD flags)
+static WINAPI DWORD tt_MultinetGetErrorTextA(LPSTR errBuf, LPDWORD bufSize, DWORD flags, DWORD reserved)
 {
-    (void)flags;
+    (void)flags; (void)reserved;
     if (!bufSize) return wnet_ret(WN_BAD_VALUE_);
     return write_out_astr(u"", errBuf, bufSize);
 }

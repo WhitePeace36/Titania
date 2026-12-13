@@ -1223,9 +1223,8 @@ static WINAPI void tt_CalcChildScroll(HWND hwnd, int scroll)
         pSsb(hwnd, 1, st.any && (st.b.top < cr.top || st.b.bottom > cr.bottom));
 }
 
-static WINAPI void tt_ScrollChildren(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam)
+static WINAPI void tt_ScrollChildren(HWND hwnd, UINT uMsg, WPARAM wParam)
 {
-    (void)lParam;
     if (!tt_window_get(hwnd)) return;
     int bar = (uMsg == 0x0114 /* WM_HSCROLL */) ? 0 : 1;
     typedef int (WINAPI *gsp_t)(HWND, int);
@@ -1374,8 +1373,9 @@ static WINAPI DWORD tt_DragObject(HWND hwndParent, HWND hwndFrom, UINT fmt, ULON
     return d ? (DWORD)d : (DWORD)q;
 }
 
-static WINAPI DWORD tt_GetAppCompatFlags(HANDLE hTask)
+static WINAPI DWORD tt_GetAppCompatFlags(HANDLE hTask, DWORD dwFlags)
 {
+    (void)dwFlags;
     typedef DWORD (WINAPI *gtid_t)(void);
     static void *slot_;
     auto pGtid = u_fn<gtid_t>(&slot_, "kernel32", "GetCurrentThreadId");
@@ -1514,17 +1514,12 @@ static WINAPI void tt_RegisterSystemThread(DWORD flags, DWORD reserved)
 }
 static WINAPI BOOL tt_RegisterTasklist(HWND hwnd) { tt_SetTaskmanWindow(hwnd); return TRUE; }
 
-static WINAPI BOOL tt_RegisterUserApiHook(const void *new_hook, void *old_hook)
+static WINAPI BOOL tt_RegisterUserApiHook(const void *new_hook)
 {
     if (!new_hook || !tt_mem_readable(new_hook, sizeof(DWORD))) return FALSE;
     DWORD sz = *(const DWORD *)new_hook;
     if (sz < sizeof(DWORD) || sz > 4096 || !tt_mem_readable(new_hook, sz)) return FALSE;
     tt::ScopedLock l(uext_lock);
-    if (old_hook && tt_mem_writable(old_hook, sizeof(DWORD))) {
-        DWORD osz = *(const DWORD *)old_hook;
-        if (g_user_api_hook_set && osz >= g_user_api_hook_bytes.size() && tt_mem_writable(old_hook, g_user_api_hook_bytes.size()))
-            memcpy(old_hook, g_user_api_hook_bytes.data(), g_user_api_hook_bytes.size());
-    }
     g_user_api_hook_bytes.assign((const uint8_t *)new_hook, (const uint8_t *)new_hook + sz);
     g_user_api_hook_set = true;
     return TRUE;
@@ -1702,9 +1697,9 @@ static WINAPI BOOL tt_SetWindowCompositionAttribute(HWND hwnd, const WINDOWCOMPO
     return TRUE;
 }
 
-static WINAPI BOOL tt_SetWindowStationUser(HANDLE hwinsta, void *luid)
+static WINAPI BOOL tt_SetWindowStationUser(HANDLE hwinsta, void *luid, void *psid, DWORD cbSid)
 {
-    (void)luid;
+    (void)luid; (void)psid; (void)cbSid;
     return hwinsta != nullptr ? TRUE : FALSE;
 }
 

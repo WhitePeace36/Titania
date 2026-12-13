@@ -1238,9 +1238,10 @@ static void dwp_free(defer_set *s)
 static WINAPI HANDLE tt_BeginDeferWindowPos(int n)
 {
     if (n < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (n > 0x100000) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
     defer_set *s = new (std::nothrow) defer_set();
     if (!s) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
-    s->magic = 0x50574420; s->v.reserve((size_t)n);
+    s->magic = 0x50574420; s->v.reserve(std::min<size_t>((size_t)n, 4096));
     pthread_mutex_lock(&win_lock); dwp_live.push_back(s); pthread_mutex_unlock(&win_lock);
     return (HANDLE)s;
 }
@@ -1502,7 +1503,8 @@ static WINAPI UINT tt_RealGetWindowClassA(HWND h, LPSTR buf, UINT n)
 /* ToAscii: the characters ToUnicode makes, in the ANSI code page (one byte each when they fit) */
 static WINAPI int tt_ToAsciiEx(UINT vk, UINT scan, const BYTE *state, WORD *out, UINT flags, HANDLE layout)
 {
-    if (!out) return 0;
+    if (!out || !tt_mem_writable(out, sizeof(WORD))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (!state || !tt_mem_readable(state, 256)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     WCHAR w[4];
     int n = tt_ToUnicodeEx(vk, scan, state, w, 4, flags, layout);
     if (n < 0) { *out = w[0] < 0x80 ? w[0] : 0; return n; }   /* a dead key */

@@ -125,6 +125,16 @@ static HDC create_dc(LPCWSTR driver, LPCWSTR device, const void *dm, bool wide)
     }
     /* a printer: CreateDC("WINSPOOL", name, NULL, dm), CreateDC(NULL, name, ...) or CreateDC(name, NULL, ...) */
     const WCHAR *name = device && *device ? device : driver;
+    /* Windows printer names never use a drive prefix (e.g. "Z:\...") or non-UNC backslashes;
+     * reject immediately without blocking on CUPS discovery. */
+    bool bad_printer_name = !name || !*name;
+    if (!bad_printer_name) {
+        bool unc = name[0] == u'\\' && name[1] == u'\\';
+        for (const WCHAR *q = name; *q; q++) {
+            if (*q == u':' || (*q == u'\\' && !unc)) { bad_printer_name = true; break; }
+        }
+    }
+    if (bad_printer_name) { tt_set_last_error(1801 /* ERROR_INVALID_PRINTER_NAME */); return nullptr; }
     tt_printer_desc pd;
     gdi_print *p = new gdi_print();
     if (!tt_printer_find(name, &pd) || !tt_printer_devmode(name, dm, wide, &p->dm)) { delete p; tt_set_last_error(1801 /* ERROR_INVALID_PRINTER_NAME */); return nullptr; }

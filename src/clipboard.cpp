@@ -1413,15 +1413,20 @@ static WINAPI UINT tt_EnumClipboardFormats(UINT fmt)
 }
 static WINAPI int tt_GetPriorityClipboardFormat(UINT *list, int n)
 {
-    std::vector<UINT> in;
-    if (list && n > 0) {
-        if (n > 65536 || !tt_mem_readable(list, (size_t)n * sizeof(UINT))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
-        in.assign(list, list + n);   /* program memory is read without the lock */
+    std::vector<UINT> fmts;
+    {
+        tt::ScopedLock l(clip_lock);
+        apply_foreign();
+        fmts = format_list();
     }
-    tt::ScopedLock l(clip_lock);
-    apply_foreign();
-    if (format_list().empty()) return 0;
-    for (UINT f : in) if (available(f)) return (int)f;
+    if (fmts.empty()) return 0;
+    if (!list || n <= 0) return -1;
+    if (n > 65536) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    if (!tt_mem_readable(list, (size_t)n * sizeof(UINT))) { tt_set_last_error(ERROR_NOACCESS); return -1; }
+    for (int i = 0; i < n; i++) {
+        UINT f = list[i];
+        for (UINT cur : fmts) if (cur == f) return (int)f;
+    }
     return -1;
 }
 static WINAPI BOOL tt_GetUpdatedClipboardFormats(UINT *out, UINT n, UINT *count)

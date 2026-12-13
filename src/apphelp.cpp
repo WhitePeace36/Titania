@@ -3978,9 +3978,9 @@ static WINAPI BOOL tt_ApphelpCheckInstallShieldPackage(void *ptr, LPCWSTR path)
     return TRUE;
 }
 
-static WINAPI BOOL tt_ApphelpCheckMsiPackage(void *ptr, LPCWSTR path)
+static WINAPI BOOL tt_ApphelpCheckMsiPackage(void *ptr, LPCWSTR path, DWORD dwFlags, BOOL bUseModule)
 {
-    (void)ptr;
+    (void)ptr; (void)dwFlags; (void)bUseModule;
     if (path && !probe_wstr(path)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     return TRUE;
 }

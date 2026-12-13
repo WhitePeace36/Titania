@@ -128,7 +128,8 @@ static WINAPI HANDLE tt_LoadAcceleratorsA(HINSTANCE inst, LPCSTR name)
 }
 static WINAPI HANDLE tt_CreateAcceleratorTableW(const ACCEL_ *a, int n)
 {
-    if (!a || n <= 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!a || n <= 0 || n > 32767) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!tt_mem_readable(a, (size_t)n * sizeof(ACCEL_))) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
     return new_accel(std::vector<ACCEL_>(a, a + n));
 }
 static WINAPI BOOL tt_DestroyAcceleratorTable(HANDLE h)

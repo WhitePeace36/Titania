@@ -425,7 +425,7 @@ static void test_user32_and_imm_stubs(void)
 
     /* DragObject / AppCompatFlags / PrintRedir / RegisterSystemThread / SetMessageQueue / SetSysColorsTemp */
     DWORD (WINAPI *pDrag)(HWND, HWND, UINT, ULONG_PTR, HCURSOR) = (void *)GetProcAddress(u32, "DragObject");
-    DWORD (WINAPI *pAcf1)(HANDLE) = (void *)GetProcAddress(u32, "GetAppCompatFlags");
+    DWORD (WINAPI *pAcf1)(HANDLE, DWORD) = (void *)GetProcAddress(u32, "GetAppCompatFlags");
     DWORD (WINAPI *pAcf2)(WORD) = (void *)GetProcAddress(u32, "GetAppCompatFlags2");
     BOOL  (WINAPI *pRedir)(HWND) = (void *)GetProcAddress(u32, "IsWindowRedirectedForPrint");
     void  (WINAPI *pRegSys)(DWORD, DWORD) = (void *)GetProcAddress(u32, "RegisterSystemThread");
@@ -439,7 +439,7 @@ static void test_user32_and_imm_stubs(void)
 
     CHECK(pDrag(NULL, (HWND)(ULONG_PTR)0xDEAD, 0, 0, NULL) == 0 && GetLastError() == ERROR_INVALID_WINDOW_HANDLE, "DragObject bad hwnd");
     CHECK(pDrag(w1, w2, 0, 0, NULL) == 0, "DragObject valid hwnds");
-    CHECK(pAcf1(NULL) == 0 && pAcf2(0x0A00) == 0 && pAcf2(0x0100) == 0, "GetAppCompatFlags/2");
+    CHECK(pAcf1(NULL, 0) == 0 && pAcf2(0x0A00) == 0 && pAcf2(0x0100) == 0, "GetAppCompatFlags/2");
     CHECK(!pRedir(w1) && !pRedir((HWND)(ULONG_PTR)0xDEAD) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE, "IsWindowRedirectedForPrint");
     pRegSys(1, 0);
     CHECK(pSetMq(16) == TRUE && pSetMq(-1) == FALSE, "SetMessageQueue");
@@ -553,12 +553,12 @@ static void test_apphelp_gdi_kernel_misc_stubs(void)
         CHECK(!FixBrushOrgEx(dc, 1, 2, &pt) && pt.x == 7 && pt.y == 9, "FixBrushOrgEx valid DC");
         CHECK(!FixBrushOrgEx(NULL, 1, 2, &pt) && GetLastError() == ERROR_INVALID_HANDLE, "FixBrushOrgEx NULL DC");
         BOOL (WINAPI *pFil)(HDC) = (void *)GetProcAddress(gdi, "FontIsLinked");
-        BOOL (WINAPI *pGdiInit)(HANDLE, DWORD, void *) = (void *)GetProcAddress(gdi, "GdiDllInitialize");
+        BOOL (WINAPI *pGdiInit)(HANDLE, DWORD) = (void *)GetProcAddress(gdi, "GdiDllInitialize");
         DWORD (WINAPI *pSpoolMsg)(void *, DWORD, void *, DWORD) = (void *)GetProcAddress(gdi, "GdiGetSpoolMessage");
         BOOL (WINAPI *pMetaPr)(HDC) = (void *)GetProcAddress(gdi, "GdiIsMetaPrintDC");
         void (WINAPI *pSetOwn)(HGDIOBJ, HANDLE) = (void *)GetProcAddress(gdi, "SetObjectOwner");
         CHECK(!pFil(dc) && !pFil(NULL) && GetLastError() == ERROR_INVALID_HANDLE, "FontIsLinked");
-        CHECK(pGdiInit(gdi, DLL_PROCESS_ATTACH, NULL) == TRUE && pGdiInit(gdi, 99, NULL) == FALSE, "GdiDllInitialize");
+        CHECK(pGdiInit(gdi, DLL_PROCESS_ATTACH) == TRUE && pGdiInit(gdi, 99) == FALSE, "GdiDllInitialize");
         DWORD sbuf = 0xdeadbeef;
         CHECK(pSpoolMsg(&sbuf, sizeof sbuf, NULL, 0) == 0 && sbuf == 0 && GetLastError() == ERROR_NO_MORE_ITEMS, "GdiGetSpoolMessage");
         CHECK(pSpoolMsg(NULL, 4, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER, "GdiGetSpoolMessage NULL");

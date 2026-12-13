@@ -227,7 +227,7 @@ static void test_gdi32_manual(void)
     CHECK(!has_ci_substr(img.file_buf, img.file_size, "titania"));
     CHECK(img.data_ptr != NULL && img.data_size >= 8);
 
-    typedef BOOL (WINAPI *fn_GdiDllInitialize)(HANDLE, DWORD, PVOID);
+    typedef BOOL (WINAPI *fn_GdiDllInitialize)(HANDLE, DWORD);
     fn_GdiDllInitialize pGdiInit = (fn_GdiDllInitialize)manual_find_export(&img, "GdiDllInitialize");
     CHECK(pGdiInit != NULL);
     if (pGdiInit) {
@@ -239,7 +239,7 @@ static void test_gdi32_manual(void)
         const uint64_t *slot = (const uint64_t *)(const void *)(th + 30 + disp);
         CHECK(*slot == SENTINEL);
 
-        BOOL r1 = pGdiInit(img.base, DLL_PROCESS_ATTACH, NULL);
+        BOOL r1 = pGdiInit(img.base, DLL_PROCESS_ATTACH);
         CHECK(r1 != FALSE);
         /* Slot is now filled with a real host pointer, no longer the sentinel */
         CHECK(*slot != SENTINEL && *slot != 0);
@@ -251,7 +251,7 @@ static void test_gdi32_manual(void)
         CHECK(mbi.Protect == PAGE_EXECUTE_READWRITE);
 
         /* Second call takes the fast path cleanly */
-        BOOL r2 = pGdiInit(img.base, DLL_THREAD_ATTACH, NULL);
+        BOOL r2 = pGdiInit(img.base, DLL_THREAD_ATTACH);
         CHECK(r2 != FALSE);
     }
     manual_img_free(&img);
@@ -268,7 +268,7 @@ static void test_gdi32_manual(void)
         const uint64_t *slot = (const uint64_t *)(const void *)(th + 30 + disp);
         CHECK(*slot == SENTINEL);
 
-        BOOL r1 = pGdiInit(img.base, DLL_PROCESS_ATTACH, NULL);
+        BOOL r1 = pGdiInit(img.base, DLL_PROCESS_ATTACH);
         CHECK(r1 != FALSE);
         CHECK(*slot != SENTINEL && *slot != 0);
 
@@ -278,7 +278,7 @@ static void test_gdi32_manual(void)
         CHECK(VirtualQuery(img.data_ptr, &mbi, sizeof mbi) == sizeof mbi);
         CHECK(mbi.Protect == PAGE_READONLY);
 
-        BOOL r2 = pGdiInit(img.base, DLL_THREAD_DETACH, NULL);
+        BOOL r2 = pGdiInit(img.base, DLL_THREAD_DETACH);
         CHECK(r2 != FALSE);
     }
     manual_img_free(&img);

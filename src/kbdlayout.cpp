@@ -407,19 +407,43 @@ static int key_chars(Layout *l, int evdev, UINT vk, const BYTE *st, WCHAR *out, 
 }
 int tt_kbd_key_chars(HANDLE hkl, uint32_t evdev, UINT vk, const BYTE *state, WCHAR out[2], bool *dead)
 {
-    KbdLock g;
-    Layout *l = get_locked(hkl);
-    *dead = false;
-    if (!l) return -1;
-    return key_chars(l, evdev < 256 ? (int)evdev : -1, vk, state, out, dead);
+    BYTE st_copy[256] = {};
+    if (state) {
+        if (!tt_mem_readable(state, 256)) { if (dead) *dead = false; tt_set_last_error(ERROR_NOACCESS); return 0; }
+        memcpy(st_copy, state, 256);
+    }
+    WCHAR local_out[2] = {};
+    bool local_dead = false;
+    int res;
+    {
+        KbdLock g;
+        Layout *l = get_locked(hkl);
+        if (!l) { if (dead) *dead = false; return -1; }
+        res = key_chars(l, evdev < 256 ? (int)evdev : -1, vk, st_copy, local_out, &local_dead);
+    }
+    if (dead) *dead = local_dead;
+    if (res > 0) memcpy(out, local_out, sizeof(local_out));
+    return res;
 }
 int tt_kbd_vk_chars(HANDLE hkl, UINT vk, const BYTE *state, WCHAR out[2], bool *dead)
 {
-    KbdLock g;
-    Layout *l = get_locked(hkl);
-    *dead = false;
-    if (!l || vk == 0 || vk > 0xFE) return 0;
-    return key_chars(l, evdev_of_vk(l, vk), vk, state, out, dead);
+    BYTE st_copy[256] = {};
+    if (state) {
+        if (!tt_mem_readable(state, 256)) { if (dead) *dead = false; tt_set_last_error(ERROR_NOACCESS); return 0; }
+        memcpy(st_copy, state, 256);
+    }
+    WCHAR local_out[2] = {};
+    bool local_dead = false;
+    int res;
+    {
+        KbdLock g;
+        Layout *l = get_locked(hkl);
+        if (!l || vk == 0 || vk > 0xFE) { if (dead) *dead = false; return 0; }
+        res = key_chars(l, evdev_of_vk(l, vk), vk, st_copy, local_out, &local_dead);
+    }
+    if (dead) *dead = local_dead;
+    if (res > 0) memcpy(out, local_out, sizeof(local_out));
+    return res;
 }
 
 /* VkKeyScanEx: the key and shift state (1 Shift, 2 Ctrl, 4 Alt) that types a character */
@@ -500,19 +524,41 @@ UINT tt_kbd_map_vk(HANDLE hkl, UINT code, UINT type)
 HANDLE tt_kbd_active(void) { KbdLock g; ensure_locked(); return active_hkl ? active_hkl : (HANDLE)(uintptr_t)0x04090409; }
 int tt_kbd_list(int n, HANDLE *out)
 {
-    KbdLock g;
-    ensure_locked();
-    if (!nlayouts) { if (n > 0 && out) out[0] = (HANDLE)(uintptr_t)0x04090409; return 1; }
-    if (n <= 0 || !out) return nlayouts;
-    int c = n < nlayouts ? n : nlayouts;
-    for (int i = 0; i < c; i++) out[i] = layouts[i]->hkl;
+    HANDLE snap[MAX_LAYOUTS];
+    int total = 0;
+    {
+        KbdLock g;
+        ensure_locked();
+        if (!nlayouts) {
+            snap[0] = (HANDLE)(uintptr_t)0x04090409;
+            total = 1;
+        } else {
+            total = nlayouts;
+            for (int i = 0; i < total; i++) snap[i] = layouts[i]->hkl;
+        }
+    }
+    if (n == 0 || !out) return total;
+    if (n < 0) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    int c = n < total ? n : total;
+    if (!tt_mem_writable(out, (size_t)c * sizeof(HANDLE))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
+    for (int i = 0; i < c; i++) out[i] = snap[i];
     return c;
 }
 bool tt_kbd_name(HANDLE hkl, WCHAR out[9])
 {
-    KbdLock g;
-    Layout *l = get_locked(hkl);
-    uint32_t klid = l ? l->klid : 0x0409;
+    uint32_t klid;
+    {
+        KbdLock g;
+        Layout *l = get_locked(hkl);
+        klid = l ? l->klid : 0x0409;
+    }
+    if (!out || !tt_mem_writable(out, 9 * sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return false;
+    }
     static const char hex[] = "0123456789ABCDEF";
     for (int i = 0; i < 8; i++) out[i] = (WCHAR)hex[(klid >> (28 - 4 * i)) & 15];
     out[8] = 0;

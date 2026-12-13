@@ -922,7 +922,7 @@ static void test_apphelp(void *bad)
     BOOL  (WINAPI *pCheckRunAppEx)(HANDLE, PVOID, PVOID, LPCWSTR, PVOID, USHORT, ULONG *, PVOID *, ULONG *, PVOID *, ULONG *, ULONG *, ULONG64 *, ULONG *)
         = (void *)GetProcAddress(happ, "ApphelpCheckRunAppEx");
     BOOL  (WINAPI *pCheckIS)(PVOID, LPCWSTR) = (void *)GetProcAddress(happ, "ApphelpCheckInstallShieldPackage");
-    BOOL  (WINAPI *pCheckMsi)(PVOID, LPCWSTR) = (void *)GetProcAddress(happ, "ApphelpCheckMsiPackage");
+    BOOL  (WINAPI *pCheckMsi)(PVOID, LPCWSTR, DWORD, BOOL) = (void *)GetProcAddress(happ, "ApphelpCheckMsiPackage");
 
     CHECK(pCheckShell && pSdbInit && pSdbRelease && pSdbMatch && pSdbRelMatch && pSdbPatchDir && pCheckRunAppEx && pCheckIS && pCheckMsi);
     if (!pCheckShell || !pSdbInit || !pSdbRelease || !pSdbMatch || !pSdbRelMatch || !pSdbPatchDir || !pCheckRunAppEx)
@@ -1143,8 +1143,8 @@ static void test_apphelp(void *bad)
     CHECK(pCheckIS(NULL, L"C:\\setup.exe") == TRUE);
     CHECK(pCheckIS(NULL, NULL) == TRUE);
     CHECK(pCheckIS(NULL, (LPCWSTR)bad) == FALSE && GetLastError() == ERROR_NOACCESS);
-    CHECK(pCheckMsi(NULL, L"C:\\pkg.msi") == TRUE);
-    CHECK(pCheckMsi(NULL, (LPCWSTR)bad) == FALSE && GetLastError() == ERROR_NOACCESS);
+    CHECK(pCheckMsi(NULL, L"C:\\pkg.msi", 0, FALSE) == TRUE);
+    CHECK(pCheckMsi(NULL, (LPCWSTR)bad, 0, FALSE) == FALSE && GetLastError() == ERROR_NOACCESS);
 
     /* Topic 391: SdbOpenDatabase, SdbCreateDatabase, SdbCloseDatabase, SdbGetFirstChild,
      * SdbGetPermLayerKeys, SdbSetPermLayerKeys, SetPermLayerState, ShimFlushCache */

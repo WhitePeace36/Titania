@@ -106,7 +106,7 @@ static void test_mpr(void)
     typedef DWORD (WINAPI *logon_w_t)(LPCWSTR, HWND);
     typedef DWORD (WINAPI *verify_a_t)(LPCSTR, BOOL *);
     typedef DWORD (WINAPI *verify_w_t)(LPCWSTR, BOOL *);
-    typedef DWORD (WINAPI *errtxt_w_t)(LPWSTR, DWORD *, DWORD);
+    typedef DWORD (WINAPI *errtxt_w_t)(LPWSTR, DWORD *, DWORD, DWORD);
 
     get_ph_t    pPh    = (get_ph_t)(void *)GetProcAddress(m, "NPSGetProviderHandleA");
     get_pn_t    pPn    = (get_pn_t)(void *)GetProcAddress(m, "NPSGetProviderNameA");
@@ -191,7 +191,7 @@ static void test_mpr(void)
     CHECK(pVerA("pw", NULL) == ERROR_INVALID_ADDRESS);
 
     WCHAR et[16] = {0}; DWORD esz = 16;
-    CHECK(pEtxtW(et, &esz, 0) == 0);
+    CHECK(pEtxtW(et, &esz, 0, 0) == 0);
 }
 
 /* ---- 3. credui (12 exports) ---- */

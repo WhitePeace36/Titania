@@ -2756,10 +2756,10 @@ static WINAPI BOOL tt_Gdi32DllInitialize(HINSTANCE hinst, DWORD reason, void *re
         tt::ScopedLock l(g_ddi_local_lock);
         g_gdi32_dll_attached = false;
     }
-    typedef BOOL (WINAPI *gdi_init_t)(HANDLE, DWORD, void *);
+    typedef BOOL (WINAPI *gdi_init_t)(HANDLE, DWORD);
     static void *slot;
     auto fn = cached_fn<gdi_init_t>(&slot, "gdi32", "GdiDllInitialize");
-    return fn ? fn((HANDLE)hinst, reason, reserved) : TRUE;
+    return fn ? fn((HANDLE)hinst, reason) : TRUE;
 }
 
 /* GdiProcessSetup (@0) */

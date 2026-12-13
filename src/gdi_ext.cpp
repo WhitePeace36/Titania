@@ -646,9 +646,8 @@ static WINAPI DWORD tt_GdiGetSpoolMessage(void *ptr, DWORD data2, void *ptr3, DW
 
 static WINAPI BOOL tt_GdiInitSpool(void) { return TRUE; }
 
-static WINAPI BOOL tt_GdiDllInitialize(HANDLE hinst, DWORD reason, void *reserved)
+static WINAPI BOOL tt_GdiDllInitialize(HANDLE hinst, DWORD reason)
 {
-    (void)reserved;
     if (reason > 3u) return FALSE;
     if (reason == 1u /* DLL_PROCESS_ATTACH */) {
         tt::ScopedLock l(gdi_ext_lock);
@@ -691,12 +690,12 @@ static WINAPI DWORD tt_GdiGetCodePage(HDC hdc)
     }
 }
 
-static WINAPI BOOL tt_GdiSetPixelFormat(HDC hdc, int format, const void *pfd)
+static WINAPI BOOL tt_GdiSetPixelFormat(HDC hdc, int format)
 {
     typedef BOOL (WINAPI *spf_t)(HDC, int, const void *);
     static void *slot_;
     auto fn = g_fn<spf_t>(&slot_, "gdi32", "SetPixelFormat");
-    return fn ? fn(hdc, format, pfd) : FALSE;
+    return fn ? fn(hdc, format, nullptr) : FALSE;
 }
 
 static WINAPI BOOL tt_GdiSwapBuffers(HDC hdc)

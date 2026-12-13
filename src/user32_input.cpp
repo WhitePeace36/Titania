@@ -394,12 +394,19 @@ WINAPI int tt_user32::tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR 
 {
     if (n <= 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }   /* no room at all (Windows) */
     if (!st || !buf) return 0;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_range(st, 256, &pst) || !tt_probe_write_range(buf, sizeof(WCHAR), &pst)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
     if (scan & 0x8000) { buf[0] = 0; return 0; }   /* a key release */
     WCHAR c[2], out[3]; bool dead = false;
     int k = tt_kbd_vk_chars(l ? l : tt_user_thread_hkl(), vk, st, c, &dead), m = 0;
     if (k <= 0) { buf[0] = 0; return 0; }
     bool keep = flags & 4;
     if (dead && !tu_dead) {
+        int wr = n > 1 ? 2 : 1;
+        if (!tt_probe_write_range(buf, (size_t)wr * sizeof(WCHAR), &pst)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
         buf[0] = c[0];
         if (n > 1) buf[1] = 0;
         if (!keep) tu_dead = c[0];
@@ -412,6 +419,8 @@ WINAPI int tt_user32::tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR 
         if (!keep) tu_dead = 0;
     } else for (int i = 0; i < k; i++) out[m++] = c[i];
     int w = m < n ? m : n;
+    int wr = w < n ? w + 1 : w;
+    if (!tt_probe_write_range(buf, (size_t)wr * sizeof(WCHAR), &pst)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     memcpy(buf, out, (size_t)w * sizeof(WCHAR));
     if (w < n) buf[w] = 0;
     return w;
