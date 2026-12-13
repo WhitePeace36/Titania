@@ -630,11 +630,14 @@ static WINAPI BOOL tt_ImpersonateAnonymousToken(HANDLE th)
     set_thread_token(thr, k);
     return TRUE;
 }
-/* the client of a named pipe runs as the same user: its token is the process's, impersonated */
+/* the client of a named pipe runs as the same user: its token is the process's, impersonated;
+ * Windows rejects ImpersonateNamedPipeClient with ERROR_CANNOT_IMPERSONATE until the server has read from the client. */
 static WINAPI BOOL tt_ImpersonateNamedPipeClient(HANDLE pipe)
 {
     tt::Ref r = tt::handle(pipe, TT_OBJ_FILE);
     if (!r || !r->u.file.pipe) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    extern bool tt_pipe_can_impersonate(tt_object *o);
+    if (!tt_pipe_can_impersonate(r.get())) { tt_set_last_error(1368 /* ERROR_CANNOT_IMPERSONATE */); return FALSE; }
     set_thread_token(tt_current(), token_copy(process_token(), imp_kind(2)));
     return TRUE;
 }

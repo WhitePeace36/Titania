@@ -742,3 +742,15 @@ src/sync.cpp              ^wave_850\b
 src/file.cpp              ^wave_850\b
 src/file_map.cpp          ^wave_850\b
 src/kernel32_ext.cpp      ^wave_850\b
+# Wave 851 (Win26100 SEH/dispatcher/FS/ADS/sparse/dirwatch/pipe/reg oracle parity)
+tests/wave_851.c          ^wave_851\b
+src/seh.cpp               ^wave_851\b
+src/seh32.cpp             ^wave_851\b
+src/loader.cpp            ^wave_851\b
+src/file.cpp              ^wave_851\b
+src/file_path.cpp         ^wave_851\b
+src/dirwatch.cpp          ^wave_851\b
+src/misc.cpp              ^wave_851\b
+src/pipe.cpp              ^wave_851\b
+src/security.cpp          ^wave_851\b
+src/registry.cpp          ^wave_851\b

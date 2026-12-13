@@ -990,8 +990,9 @@ enum : uint32_t {
     NT_BODY_ENTRY_OFF   = 0x180,  /* x64 in-image RtlUserThreadStart-shaped entry trampoline with .pdata/.xdata (49 bytes) */
     NT_BODY_TLS_OFF     = 0x1C0,  /* x64 in-image TLS callback trampoline with .pdata/.xdata (44 bytes) */
     NT_BODY_SVC_OFF     = 0x200,  /* in-image Win32StartAddress placeholder for Titania host-ELF service threads */
+    NT_BODY_VEH_OFF     = 0x220,  /* x64 in-image VEH call trampoline with .pdata/.xdata (35 bytes) */
     K32_BODY_BTIT_OFF   = 0x40,   /* x64 in-image kernel32!BaseThreadInitThunk frame trampoline with .pdata/.xdata (33 bytes) */
-    NT_UNWIND_RESERVE   = 52u,    /* x64 .rdata tail reserved for synthetic UNWIND_INFO records (52 bytes used) */
+    NT_UNWIND_RESERVE   = 68u,    /* x64 .rdata tail reserved for synthetic UNWIND_INFO records (68 bytes used) */
     NT_KUED_CALL_OFF    = 0x29,   /* x64 KiUserExceptionDispatcher E8 rel32 call offset */
     NT_KUED_LEN         = 0x30,   /* x64 KiUserExceptionDispatcher total bytes (fits in 0x40 slot) */
     NT_DATA_WOW64_OFF   = 0x10,   /* i386 ntdll!Wow64Transition pointer in .data page */
@@ -1074,6 +1075,7 @@ void *tt_ntdll_tpp_waiter_thread(void) { uint8_t *b = __atomic_load_n(&nt_body, 
 void *tt_ntdll_svc_thread_start(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_SVC_OFF : nullptr; }
 #ifdef __x86_64__
 void *tt_ntdll_entry_thunk(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_ENTRY_OFF : nullptr; }
+void *tt_ntdll_veh_call_thunk(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_VEH_OFF : nullptr; }
 static void *ntdll_tls_thunk(void) { uint8_t *b = __atomic_load_n(&nt_body, __ATOMIC_ACQUIRE); return b ? b + NT_BODY_TLS_OFF : nullptr; }
 #endif
 /* Async-signal-safe string concatenation (no snprintf in SIGSEGV lazy-fault path). */
@@ -1662,7 +1664,12 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
                 int32_t disp = (int32_t)((int64_t)L.table_rva + 8 * (int64_t)ti - ((int64_t)thunk_rva + NT_BODY_JMP + 6));
                 memcpy(jmp + NT_BODY_JMP + 2, &disp, 4);
             }
-            pdata_add(thunk_rva, thunk_rva + NT_BODY_JMP + 6u);
+            uint32_t thunk_uw = 0;
+            if (is_ntdll && en) {
+                if (!strcmp(en, "KiUserCallbackDispatcher")) thunk_uw = L.unwind_rva + 52u;
+                else if (!strcmp(en, "KiRaiseUserExceptionDispatcher")) thunk_uw = L.unwind_rva + 12u;
+            }
+            pdata_add(thunk_rva, thunk_rva + NT_BODY_JMP + 6u, thunk_uw);
 #else
             if (thunks || disk_sum) {
                 uint32_t abs_slot = image_base + L.table_rva + 4u * (uint32_t)ti;
@@ -1817,22 +1824,26 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         if (dir) memcpy(dir + (funcs - at), funcs_arr, 4u * num_funcs);
         if (disk_sum) pe_sum_at(sum, funcs, funcs_arr, 4u * num_funcs);
 #ifdef __x86_64__
-        /* Synthetic x64 UNWIND_INFO records at L.unwind_rva (52 bytes <= NT_UNWIND_RESERVE):
+        /* Synthetic x64 UNWIND_INFO records at L.unwind_rva (68 bytes <= NT_UNWIND_RESERVE):
          *  +0  (4B): leaf (no stack alloc)
          *  +4  (8B): NT_BODY_TLS_OFF (PrologSize=19: UWOP_ALLOC_SMALL 0x20 @19, UWOP_PUSH_NONVOL RBX @1)
-         *  +12 (8B): NT_BODY_ENTRY_OFF (PrologSize=4: UWOP_ALLOC_SMALL 0x48 @4 -> unwinds to RIP=0 at init_sp)
+         *  +12 (8B): NT_BODY_ENTRY_OFF / RtlUserThreadStart / KiRaiseUserExceptionDispatcher (PrologSize=4: UWOP_ALLOC_SMALL 0x48 @4)
          *  +20 (8B): K32_BODY_BTIT_OFF (PrologSize=4: UWOP_ALLOC_SMALL 0x28 @4 -> unwinds to NT_BODY_ENTRY_OFF)
          *  +28 (12B): NT_BODY_KUED_OFF (Windows': UWOP_ALLOC_LARGE 0x590, UWOP_PUSH_MACHFRAME -> the faulting Rip/Rsp
          *             from the kernel's MACHINE_FRAME, seh.cpp fault_frame)
          *  +40 (12B): NT_BODY_KUAD_OFF (Windows': UWOP_ALLOC_LARGE 0x4d0, UWOP_PUSH_MACHFRAME -> the MACHINE_FRAME behind
-         *             the APC's CONTEXT, instrcb.cpp tt_instr_kiuser_call) */
-        static const uint8_t unwind_tbl[52] = {
+         *             the APC's CONTEXT, instrcb.cpp tt_instr_kiuser_call)
+         *  +52 (8B): KiUserCallbackDispatcher (Windows': UWOP_ALLOC_SMALL 0x28, UWOP_PUSH_MACHFRAME)
+         *  +60 (8B): NT_BODY_VEH_OFF (PrologSize=16: FrameRegister=RBP, UWOP_SET_FPREG @16 -> links VEH walk to KUED) */
+        static const uint8_t unwind_tbl[68] = {
             0x01, 0x00, 0x00, 0x00,
             0x01, 0x13, 0x02, 0x00, 0x13, 0x32, 0x01, 0x30,
             0x01, 0x04, 0x01, 0x00, 0x04, 0x82, 0x00, 0x00,
             0x01, 0x04, 0x01, 0x00, 0x04, 0x42, 0x00, 0x00,
             0x01, 0x00, 0x03, 0x00, 0x00, 0x01, 0x590 / 8, 0x00, 0x00, 0x0A, 0x00, 0x00,
             0x01, 0x00, 0x03, 0x00, 0x00, 0x01, 0x4d0 / 8, 0x00, 0x00, 0x0A, 0x00, 0x00,
+            0x01, 0x00, 0x02, 0x00, 0x00, 0x42, 0x00, 0x0A,
+            0x01, 0x10, 0x01, 0x05, 0x10, 0x03, 0x00, 0x00,
         };
         static_assert(sizeof unwind_tbl <= NT_UNWIND_RESERVE, "unwind_tbl fits NT_UNWIND_RESERVE");
         if (L.unwind_rva) {
@@ -1842,7 +1853,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
         /* Remaining .text code regions in strictly ascending RVA order: raise, nt_body, kernel32 body. */
         if (L.raise) pdata_add(L.raise_rva, L.raise_rva + 1u);
         if (L.nt_body) {
-            pdata_add(L.nt_body_rva + NT_BODY_UTS_OFF,    L.nt_body_rva + NT_BODY_UTS_OFF + NT_BODY_JMP + 6u);
+            pdata_add(L.nt_body_rva + NT_BODY_UTS_OFF,    L.nt_body_rva + NT_BODY_UTS_OFF + NT_BODY_JMP + 6u, L.unwind_rva + 12u);
             pdata_add(L.nt_body_rva + NT_BODY_TPW_OFF,    L.nt_body_rva + NT_BODY_TPW_OFF + NT_BODY_JMP + 6u);
             pdata_add(L.nt_body_rva + NT_BODY_TPWAIT_OFF, L.nt_body_rva + NT_BODY_TPWAIT_OFF + NT_BODY_JMP + 6u);
             pdata_add(L.nt_body_rva + NT_BODY_RET_OFF,    L.nt_body_rva + NT_BODY_RET_OFF + 1u);
@@ -1855,6 +1866,7 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
             pdata_add(L.nt_body_rva + NT_BODY_ENTRY_OFF,   L.nt_body_rva + NT_BODY_ENTRY_OFF + 49u, L.unwind_rva + 12u);
             pdata_add(L.nt_body_rva + NT_BODY_TLS_OFF,     L.nt_body_rva + NT_BODY_TLS_OFF + 44u,   L.unwind_rva + 4u);
             pdata_add(L.nt_body_rva + NT_BODY_SVC_OFF,     L.nt_body_rva + NT_BODY_SVC_OFF + 1u);
+            pdata_add(L.nt_body_rva + NT_BODY_VEH_OFF,     L.nt_body_rva + NT_BODY_VEH_OFF + 35u,   L.unwind_rva + 60u);
         }
         if (L.body) {
             pdata_add(L.body_rva, L.body_rva + NT_BODY_JMP + 6u);
@@ -2294,11 +2306,30 @@ static void nt_body_code(uint8_t *at, uint32_t code_rva, uint32_t ptr_rva)
         0x5B,                                               /* 42: pop rbx */
         0xC3,                                               /* 43: ret */
     };
+    static const uint8_t veh_wrap[35] = {
+        0x55,                               /*  0: push rbp */
+        0x53,                               /*  1: push rbx */
+        0x48, 0x89, 0xE3,                   /*  2: mov rbx, rsp */
+        0x48, 0x8D, 0x6B, 0x10,             /*  5: lea rbp, [rbx+0x10] */
+        0x4D, 0x85, 0xC0,                   /*  9: test r8, r8 */
+        0x49, 0x0F, 0x45, 0xE8,             /* 12: cmovnz rbp, r8 (KUED ret slot) */
+        0x48, 0x83, 0xEC, 0x28,             /* 16: sub rsp, 0x28 */
+        0x48, 0x89, 0xC8,                   /* 20: mov rax, rcx (fn) */
+        0x48, 0x89, 0xD1,                   /* 23: mov rcx, rdx (ep) */
+        0xFF, 0xD0,                         /* 26: call rax */
+        0x90,                               /* 28: nop (prevents epilog match at return pc) */
+        0x48, 0x89, 0xDC,                   /* 29: mov rsp, rbx */
+        0x5B,                               /* 32: pop rbx */
+        0x5D,                               /* 33: pop rbp */
+        0xC3,                               /* 34: ret */
+    };
     static_assert(NT_BODY_ENTRY_OFF + sizeof entry_wrap <= NT_BODY_TLS_OFF, "entry_wrap fits slot");
     static_assert(NT_BODY_TLS_OFF + sizeof tls_wrap <= NT_BODY_SVC_OFF, "tls_wrap fits slot");
+    static_assert(NT_BODY_VEH_OFF + sizeof veh_wrap <= 0x1000, "veh_wrap fits page");
     memcpy(at + NT_BODY_ENTRY_OFF, entry_wrap, sizeof entry_wrap);
     memcpy(at + NT_BODY_TLS_OFF, tls_wrap, sizeof tls_wrap);
     at[NT_BODY_SVC_OFF] = 0xC3;   /* ret: in-image Win32StartAddress for internal service threads */
+    memcpy(at + NT_BODY_VEH_OFF, veh_wrap, sizeof veh_wrap);
 }
 #else
 static_assert(NT_BODY_JMP + 6 <= NT_BODY_TPW_OFF - NT_BODY_UTS_OFF, "nt_body thunk fits its slot");

@@ -1230,6 +1230,17 @@ static LONG call_veh(veh **list, EXCEPTION_RECORD *rec, CONTEXT *ctx)
     unsigned gen = veh_gen;
     pthread_mutex_unlock(&veh_lock);
     EXCEPTION_POINTERS ep = { rec, ctx };
+    uintptr_t kued_ret_slot = 0;
+    uintptr_t kued = (uintptr_t)__atomic_load_n(&tt_instr_kued, __ATOMIC_ACQUIRE);
+    if (kued && ctx && (uintptr_t)ctx > (uintptr_t)&ep && (uintptr_t)ctx - (uintptr_t)&ep < 0x100000u) {
+        uintptr_t ret_pc = 0;
+        if (tt_seh_safe_read((uintptr_t)ctx - 8, &ret_pc, sizeof ret_pc) &&
+            ret_pc > kued && ret_pc < kued + 0x40u)
+            kued_ret_slot = (uintptr_t)ctx - 8;
+    }
+    extern void *tt_ntdll_veh_call_thunk(void);
+    typedef LONG (WINAPI *veh_tramp_t)(veh_fn, EXCEPTION_POINTERS *, uintptr_t);
+    veh_tramp_t tramp = (veh_tramp_t)tt_ntdll_veh_call_thunk();
     LONG r = 0;
     for (size_t i = 0; i < k && !r; i++) {
         veh_fn fn = snap[i].fn;
@@ -1239,7 +1250,7 @@ static LONG call_veh(veh **list, EXCEPTION_RECORD *rec, CONTEXT *ctx)
             for (veh *v = *list; v; v = v->next) if (v->id == snap[i].id) { fn = v->fn; break; }
             pthread_mutex_unlock(&veh_lock);
         }
-        if (fn && fn(&ep) == -1) r = -1;
+        if (fn && (tramp ? tramp(fn, &ep, kued_ret_slot) : fn(&ep)) == -1) r = -1;
     }
     if (snap != stack_snap) free(snap);
     return r;
@@ -2380,6 +2391,86 @@ static void log_host_fault(int sig, const siginfo_t *si, DWORD64 pc, DWORD64 ret
     crash_write_line(tt_process::tt_log_fd_cached(), buf, p, /*dup_stderr=*/true);
 }
 static __thread bool ac_reported;   /* this thread had its one #AC exception */
+/* Linux reports both #DE divide-by-zero and #DE quotient overflow (e.g. INT_MIN / -1) as FPE_INTDIV:
+ * decode the faulting DIV/IDIV operand to tell STATUS_INTEGER_OVERFLOW (divisor != 0) from divide-by-zero. */
+static bool de_is_overflow(const CONTEXT *c)
+{
+    uint8_t b[15] = {};
+    size_t n = 0;
+    while (n < sizeof b && tt_seh_safe_read((uintptr_t)c->Rip + n, &b[n], 1)) n++;
+    size_t i = 0;
+    bool op16 = false, addr32 = false, seg_fsgs = false;
+    while (i < n) {
+        uint8_t p = b[i];
+        if (p == 0x66) { op16 = true; i++; }
+        else if (p == 0x67) { addr32 = true; i++; }
+        else if (p == 0x64 || p == 0x65) { seg_fsgs = true; i++; }
+        else if (p == 0xF0 || p == 0xF2 || p == 0xF3 || p == 0x26 || p == 0x2E || p == 0x36 || p == 0x3E) i++;
+        else break;
+    }
+    bool has_rex = false;
+    uint8_t rex = 0;
+    if (i < n && (b[i] & 0xF0u) == 0x40u) { has_rex = true; rex = b[i++]; }
+    if (i + 2 > n) return false;
+    uint8_t op = b[i++], modrm = b[i++];
+    if (op != 0xF6u && op != 0xF7u) return false;
+    uint8_t reg = (modrm >> 3) & 7u;
+    if (reg != 6u && reg != 7u) return false;
+    uint8_t mod = modrm >> 6, rm = modrm & 7u;
+    uint8_t rex_w = (rex >> 3) & 1u, rex_x = (rex >> 1) & 1u, rex_b = rex & 1u;
+    auto gpr = [&](int idx) -> uint64_t {
+        switch (idx & 15) {
+        case 0: return c->Rax; case 1: return c->Rcx; case 2: return c->Rdx; case 3: return c->Rbx;
+        case 4: return c->Rsp; case 5: return c->Rbp; case 6: return c->Rsi; case 7: return c->Rdi;
+        case 8: return c->R8;  case 9: return c->R9;  case 10: return c->R10; case 11: return c->R11;
+        case 12: return c->R12; case 13: return c->R13; case 14: return c->R14; default: return c->R15;
+        }
+    };
+    size_t sz = (op == 0xF6u) ? 1u : (rex_w ? 8u : (op16 ? 2u : 4u));
+    if (mod == 3u) {
+        uint64_t v;
+        if (op == 0xF6u) v = (!has_rex && rm >= 4u) ? ((gpr(rm - 4u) >> 8) & 0xFFu) : (gpr(rm | (rex_b << 3)) & 0xFFu);
+        else {
+            uint64_t r = gpr(rm | (rex_b << 3));
+            v = sz == 8u ? r : (sz == 2u ? (r & 0xFFFFu) : (r & 0xFFFFFFFFu));
+        }
+        return v != 0;
+    }
+    if (seg_fsgs) return false;
+    uint64_t addr = 0;
+    if (mod == 0u && rm == 5u) {
+        if (i + 4 > n) return false;
+        int32_t d32 = 0; memcpy(&d32, b + i, 4); i += 4;
+        addr = (uint64_t)((int64_t)(c->Rip + i) + d32);
+    } else {
+        if (rm == 4u) {
+            if (i >= n) return false;
+            uint8_t sib = b[i++];
+            uint8_t sc = sib >> 6, idx = (uint8_t)(((sib >> 3) & 7u) | (rex_x << 3)), base = (uint8_t)((sib & 7u) | (rex_b << 3));
+            if (mod == 0u && (sib & 7u) == 5u) {
+                if (i + 4 > n) return false;
+                int32_t d32 = 0; memcpy(&d32, b + i, 4); i += 4;
+                addr = (uint64_t)(int64_t)d32;
+            } else addr = gpr(base);
+            if (idx != 4u) addr += gpr(idx) << sc;
+        } else {
+            addr = gpr(rm | (rex_b << 3));
+        }
+        if (mod == 1u) {
+            if (i >= n) return false;
+            addr += (uint64_t)(int64_t)(int8_t)b[i++];
+        } else if (mod == 2u) {
+            if (i + 4 > n) return false;
+            int32_t d32 = 0; memcpy(&d32, b + i, 4); i += 4;
+            addr += (uint64_t)(int64_t)d32;
+        }
+    }
+    if (addr32) addr &= 0xFFFFFFFFu;
+    uint64_t val = 0;
+    if (!tt_seh_safe_read((uintptr_t)addr, &val, sz)) return false;
+    return val != 0;
+}
+
 static void fault_handler(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = ((ucontext_t*)ucv);
@@ -2741,7 +2832,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     case SIGILL: rec->ExceptionCode = (DWORD)STATUS_ILLEGAL_INSTRUCTION; break;
     case SIGFPE:   /* the cause decides the code; SIMD faults (#XM) carry the MXCSR (as on Windows x64) */
         switch (si->si_code) {
-        case FPE_INTDIV: rec->ExceptionCode = 0xC0000094; break;   /* STATUS_INTEGER_DIVIDE_BY_ZERO */
+        case FPE_INTDIV: rec->ExceptionCode = de_is_overflow(&ff->ctx) ? 0xC0000095u : 0xC0000094u; break;   /* STATUS_INTEGER_OVERFLOW vs DIVIDE_BY_ZERO */
         case FPE_INTOVF: rec->ExceptionCode = 0xC0000095; break;   /* STATUS_INTEGER_OVERFLOW */
         case FPE_FLTSUB: rec->ExceptionCode = 0xC000008C; break;   /* STATUS_ARRAY_BOUNDS_EXCEEDED */
         case FPE_FLTDIV: rec->ExceptionCode = 0xC000008E; break;   /* STATUS_FLOAT_DIVIDE_BY_ZERO */
@@ -3377,7 +3468,7 @@ static WINAPI void tt_RtlRaiseStatus(NTSTATUS status)
 {
     EXCEPTION_RECORD rec = {};
     rec.ExceptionCode = (DWORD)status;
-    rec.ExceptionFlags = EXCEPTION_NONCONTINUABLE;
+    rec.ExceptionFlags = EXCEPTION_NONCONTINUABLE | 0x80u; /* EXCEPTION_SOFTWARE_ORIGINATE */
     rec.ExceptionAddress = __builtin_return_address(0);
     tt_RtlRaiseException(&rec);
     tt_RaiseFailFastException(&rec, nullptr, 0);

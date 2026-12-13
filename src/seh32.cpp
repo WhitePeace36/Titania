@@ -1082,6 +1082,74 @@ static void log_host_fault32(int sig, const siginfo_t *si, uintptr_t pc, const c
     if (fd >= 0 && fd != 2 && write(2, buf, p) < 0) {}
 }
 
+/* Linux reports both #DE divide-by-zero and #DE quotient overflow (e.g. INT_MIN / -1) as FPE_INTDIV:
+ * decode the faulting DIV/IDIV operand to tell STATUS_INTEGER_OVERFLOW (divisor != 0) from divide-by-zero. */
+static bool de_is_overflow32(const CONTEXT *c)
+{
+    uint8_t b[15] = {};
+    size_t n = 0;
+    while (n < sizeof b && tt_seh_safe_read((uintptr_t)c->Eip + n, &b[n], 1)) n++;
+    size_t i = 0;
+    bool op16 = false, addr16 = false, seg_fsgs = false;
+    while (i < n) {
+        uint8_t p = b[i];
+        if (p == 0x66) { op16 = true; i++; }
+        else if (p == 0x67) { addr16 = true; i++; }
+        else if (p == 0x64 || p == 0x65) { seg_fsgs = true; i++; }
+        else if (p == 0xF0 || p == 0xF2 || p == 0xF3 || p == 0x26 || p == 0x2E || p == 0x36 || p == 0x3E) i++;
+        else break;
+    }
+    if (i + 2 > n) return false;
+    uint8_t op = b[i++], modrm = b[i++];
+    if (op != 0xF6u && op != 0xF7u) return false;
+    uint8_t reg = (modrm >> 3) & 7u;
+    if (reg != 6u && reg != 7u) return false;
+    uint8_t mod = modrm >> 6, rm = modrm & 7u;
+    auto gpr = [&](int idx) -> uint32_t {
+        switch (idx & 7) {
+        case 0: return c->Eax; case 1: return c->Ecx; case 2: return c->Edx; case 3: return c->Ebx;
+        case 4: return c->Esp; case 5: return c->Ebp; case 6: return c->Esi; default: return c->Edi;
+        }
+    };
+    size_t sz = (op == 0xF6u) ? 1u : (op16 ? 2u : 4u);
+    if (mod == 3u) {
+        uint32_t v;
+        if (op == 0xF6u) v = (rm >= 4u) ? ((gpr(rm - 4u) >> 8) & 0xFFu) : (gpr(rm) & 0xFFu);
+        else v = sz == 2u ? (gpr(rm) & 0xFFFFu) : gpr(rm);
+        return v != 0;
+    }
+    if (addr16 || seg_fsgs) return false;
+    uint32_t addr = 0;
+    if (mod == 0u && rm == 5u) {
+        if (i + 4 > n) return false;
+        memcpy(&addr, b + i, 4); i += 4;
+    } else {
+        if (rm == 4u) {
+            if (i >= n) return false;
+            uint8_t sib = b[i++];
+            uint8_t sc = sib >> 6, idx = (sib >> 3) & 7u, base = sib & 7u;
+            if (mod == 0u && base == 5u) {
+                if (i + 4 > n) return false;
+                memcpy(&addr, b + i, 4); i += 4;
+            } else addr = gpr(base);
+            if (idx != 4u) addr += gpr(idx) << sc;
+        } else {
+            addr = gpr(rm);
+        }
+        if (mod == 1u) {
+            if (i >= n) return false;
+            addr += (uint32_t)(int32_t)(int8_t)b[i++];
+        } else if (mod == 2u) {
+            if (i + 4 > n) return false;
+            uint32_t d32 = 0; memcpy(&d32, b + i, 4); i += 4;
+            addr += d32;
+        }
+    }
+    uint32_t val = 0;
+    if (!tt_seh_safe_read((uintptr_t)addr, &val, sz)) return false;
+    return val != 0;
+}
+
 static void fault_handler(int sig, siginfo_t *si, void *ucv)
 {
     ucontext_t *uc = (ucontext_t *)ucv;
@@ -1329,7 +1397,7 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
                                : (sw & 0x20) ? 0xC000008Fu   /* STATUS_FLOAT_INEXACT_RESULT */
                                : 0xC0000090u;
             if (ff->ctx.FloatSave.ErrorOffset) rec->ExceptionAddress = (void *)(uintptr_t)ff->ctx.FloatSave.ErrorOffset;
-        } else rec->ExceptionCode = si->si_code == FPE_INTOVF ? 0xC0000095u /* STATUS_INTEGER_OVERFLOW (into) */ : 0xC0000094u;
+        } else rec->ExceptionCode = (si->si_code == FPE_INTOVF || (si->si_code == FPE_INTDIV && de_is_overflow32(&ff->ctx))) ? 0xC0000095u /* STATUS_INTEGER_OVERFLOW */ : 0xC0000094u;
         break;
     case SIGTRAP:
         if (single_step) {

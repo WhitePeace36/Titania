@@ -2788,7 +2788,10 @@ LONG locate(Key **p, const char16_t **sub, int view, bool open_link, PathBufs &b
             static const u16 sid = [] { char *u = tt_user_sid_string(); u16 r = utf16(u ? u : ""); free(u); return r; }();
             const char16_t *s = *sub;
             auto c = next(s);
-            if (lower(c) == lower(sid) && !child(*p, c, false)) { *p = reg.current_user; *sub = s; }
+            if (!c.empty() && !child(*p, c, false)) {
+                if (lower(c) == lower(sid)) { *p = reg.current_user; *sub = s; }
+                else if (hops > 0) return ERROR_ACCESS_DENIED;   /* Win10/11: symlink into nonexistent \REGISTRY\USER root hive */
+            }
         }
         resolve(*p, *sub, view, p, sub, bufs.view);
         if (moved && closed(*p, *sub)) return ERROR_ACCESS_DENIED;
@@ -3615,7 +3618,9 @@ LONG copy_tree(HANDLE hsrc, const char16_t *sub, HANDLE hdst)
     Key *d = key_of(hdst);
     if (!d) return ERROR_INVALID_HANDLE;
     if (LONG e = need(hdst, d, KEY_SET | KEY_CREATE_SUB)) return e;
-    Key *copy = clone(s);   /* the destination may lie inside the source */
+    for (Key *a = d->parent; a; a = a->parent)
+        if (a == s) return ERROR_INVALID_PARAMETER;   /* strict descendant cycle (Win26100: self returns ERROR_SUCCESS) */
+    Key *copy = clone(s);
     if (s == &reg.machine || d == &reg.machine) drop_closed(copy);
     {
         Txn t(d->hive);

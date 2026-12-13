@@ -6,6 +6,7 @@
 #include "proclist.h"
 #include <sys/ioctl.h>
 #include <linux/fs.h>
+#include <linux/falloc.h>
 #include "hid.h"
 #include "com.h"
 #include "com_server.h"
@@ -1773,6 +1774,34 @@ static WINAPI BOOL tt_DeviceIoControl(HANDLE h, DWORD c, void *i, DWORD in, void
         char v[16];
         int vn = snprintf(v, sizeof v, "0x%x", (unsigned)na);
         if (na != a && fsetxattr(f->u.file.fd, "user.DOSATTRIB", v, (size_t)vn, 0) && errno != ENOTSUP) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+        return done(0);
+    }
+    if (plain && c == 0x980C8) {   /* FSCTL_SET_ZERO_DATA: FILE_ZERO_DATA_INFORMATION { FileOffset, BeyondFinalZero } */
+        if (f->u.file.access && !(f->u.file.access & 0x2 /* FILE_WRITE_DATA */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+        LONGLONG z[2];
+        if (!i || in < sizeof z) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!tt_mem_readable(i, sizeof z)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        memcpy(z, i, sizeof z);
+        if (z[0] < 0 || z[1] < z[0]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        struct stat st;
+        if (fstat(f->u.file.fd, &st)) { tt_set_last_error(tt_errno_to_win(errno)); return FALSE; }
+        int64_t off = z[0], beyond = std::min<int64_t>(z[1], st.st_size);
+        if (off < beyond) {
+            int64_t len = beyond - off;
+            if (fallocate(f->u.file.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, (off_t)off, (off_t)len) != 0) {
+                int fe = errno;
+                if (fe != EOPNOTSUPP && fe != ENOSYS && fe != EINVAL) { tt_set_last_error(tt_errno_to_win(fe)); return FALSE; }
+                static const BYTE zeros[65536] = {};
+                int64_t pos = off;
+                while (pos < beyond) {
+                    size_t chunk = (size_t)std::min<int64_t>(beyond - pos, (int64_t)sizeof zeros);
+                    ssize_t w;
+                    do w = pwrite(f->u.file.fd, zeros, chunk, (off_t)pos); while (w < 0 && errno == EINTR);
+                    if (w <= 0) { tt_set_last_error(tt_errno_to_win(w < 0 ? errno : EIO)); return FALSE; }
+                    pos += w;
+                }
+            }
+        }
         return done(0);
     }
     if (plain && c == 0x940CF) {   /* FSCTL_QUERY_ALLOCATED_RANGES: FILE_ALLOCATED_RANGE_BUFFER in, an array of them out */

@@ -211,6 +211,7 @@ struct tt_pipe {
     uint32_t sync_connects = 0;      /* server: threads waiting in a synchronous ConnectNamedPipe (atomic) */
     uint32_t transfer_busy = 0;      /* an overlapped transfer pends since the last operation that completed (atomic) */
     uint32_t slot_accepts = 0;       /* atomic, server: what this end added to its slot's `accepting` */
+    uint64_t read_gen = 0;           /* atomic, server: slot gen on which a read succeeded (ImpersonateNamedPipeClient) */
     std::map<std::pair<DWORD, std::string>, std::vector<uint8_t>> attrs; /* Set/GetNamedPipeAttribute, guarded by rl */
 };
 
@@ -349,11 +350,13 @@ NTSTATUS recv_locked_body(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
 NTSTATUS recv_locked(tt_pipe *p, int fd, char *buf, DWORD n, DWORD *got)
 {
     NTSTATUS st = recv_locked_body(p, fd, buf, n, got);
-    if (*got) {
-        if (ns_slot *sl = slot_of(p)) {
+    if (ns_slot *sl = slot_of(p)) {
+        if (*got) {
             if (p->server || __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE) == p->gen)
                 __atomic_add_fetch(p->server ? &sl->s_rd : &sl->c_rd, (uint64_t)*got, __ATOMIC_RELEASE);
         }
+        if (p->server && (st == 0 || st == ST_BUFFER_OVERFLOW))
+            __atomic_store_n(&p->read_gen, __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
     }
     return st;
 }
@@ -1474,7 +1477,11 @@ static WINAPI BOOL tt_CallNamedPipeW(const WCHAR *name, void *in, DWORD in_len, 
     static ch_t ch = (ch_t)tt_builtin_lookup("kernel32", "CloseHandle");
     HANDLE h = cf(name, 0xC0000000, 0, NULL, 3 /* OPEN_EXISTING */, 0, NULL);
     if (h == INVALID_HANDLE_VALUE) {   /* every instance busy: wait for one, then once more */
-        if (tt_get_last_error() != ERROR_PIPE_BUSY_ || !tt_WaitNamedPipeW(name, timeout)) return FALSE;
+        if (tt_get_last_error() != ERROR_PIPE_BUSY_) return FALSE;
+        if (!tt_WaitNamedPipeW(name, timeout)) {
+            if (tt_get_last_error() == ERROR_SEM_TIMEOUT_) tt_set_last_error(ERROR_PIPE_BUSY_);
+            return FALSE;
+        }
         h = cf(name, 0xC0000000, 0, NULL, 3, 0, NULL);
         if (h == INVALID_HANDLE_VALUE) return FALSE;
     }
@@ -1499,6 +1506,17 @@ static WINAPI BOOL tt_CallNamedPipeA(const char *name, void *in, DWORD in_len, v
  * receiver listens on a socket of its own and points the slot at it. A connected end travels as its
  * socket. Flags 8: message pipe, 32: server end. The path is
  * "<namespace base>\n<slot>\n<connection>\n<read mode>\n<pipe name>". */
+bool tt_pipe_can_impersonate(tt_object *o)
+{
+    tt_pipe *p = o && o->type == TT_OBJ_FILE ? o->u.file.pipe : nullptr;
+    if (!p || !p->server) return false;
+    ns_slot *sl = slot_of(p);
+    if (!sl || __atomic_load_n(&sl->state, __ATOMIC_ACQUIRE) != S_CONNECTED) return false;
+    uint64_t g = __atomic_load_n(&sl->gen, __ATOMIC_ACQUIRE);
+    return g != 0 && (__atomic_load_n(&p->read_gen, __ATOMIC_ACQUIRE) == g ||
+                      __atomic_load_n(&sl->s_rd, __ATOMIC_ACQUIRE) > 0);
+}
+
 bool tt_pipe_inherit_info(tt_object *o, int *fd, std::string *path, uint32_t *flags)
 {
     tt_pipe *p = o->u.file.pipe;

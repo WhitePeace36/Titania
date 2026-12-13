@@ -4,6 +4,133 @@
 #include "nls.h"
 #include <sys/ioctl.h>
 #include <linux/fs.h>
+#include <unordered_map>
+#include <new>
+
+/* ------------------------------------------------------------------ NTFS Alternate Data Streams (ADS) */
+
+/* Parse Windows path for invalid filename chars and NTFS ADS syntax ("file:stream" / "file:stream:$DATA" /
+ * "file::$DATA"). Returns 0 on success (with *out_unix malloc'd, *is_ads set for named streams, and optional
+ * *out_base_unix malloc'd for the main file), or ERROR_INVALID_NAME (123) on invalid chars/stream syntax. */
+DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_unix, bool *is_ads)
+{
+    if (out_unix) *out_unix = nullptr;
+    if (out_base_unix) *out_base_unix = nullptr;
+    if (is_ads) *is_ads = false;
+    if (!wpath || !*wpath) return ERROR_PATH_NOT_FOUND;
+
+    const char *p = wpath;
+    bool ext = (p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/') &&
+               (p[2] == '?' || p[2] == '.') && (p[3] == '\\' || p[3] == '/');
+    bool is_z_drive = false;
+    if (ext) {
+        p += 4;
+        if (!strncasecmp(p, "UNC\\", 4) || !strncasecmp(p, "UNC/", 4)) {
+            p += 4;
+            for (int seg = 0; seg < 2 && *p; seg++) {
+                while (*p && *p != '\\' && *p != '/') p++;
+                while (*p == '\\' || *p == '/') p++;
+            }
+        } else if (!strncasecmp(p, "Volume{", 7)) {
+            while (*p && *p != '\\' && *p != '/') p++;
+        } else if (isalpha((unsigned char)p[0]) && p[1] == ':') {
+            is_z_drive = (p[0] == 'z' || p[0] == 'Z');
+            p += 2;
+        }
+    } else if ((p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/')) {
+        p += 2;
+        for (int seg = 0; seg < 2 && *p; seg++) {
+            while (*p && *p != '\\' && *p != '/') p++;
+            while (*p == '\\' || *p == '/') p++;
+        }
+    } else if (isalpha((unsigned char)p[0]) && p[1] == ':') {
+        is_z_drive = (p[0] == 'z' || p[0] == 'Z');
+        p += 2;
+    }
+
+    const char *last_sep = nullptr;
+    for (const char *q = p; *q; q++) {
+        unsigned char c = (unsigned char)*q;
+        if (c < 0x20u || c == '<' || c == '>' || c == '"' || c == '|' || c == '?' || c == '*')
+            return 123 /* ERROR_INVALID_NAME */;
+        if (c == '\\' || c == '/') last_sep = q;
+    }
+    const char *tail = last_sep ? last_sep + 1 : p;
+    for (const char *q = p; q < tail; q++) {
+        if (*q == ':') {
+            if (is_z_drive && q > p && isalpha((unsigned char)q[-1]) &&
+                (q == p + 1 || q[-2] == '\\' || q[-2] == '/') && (q[1] == '\\' || q[1] == '/'))
+                continue;   /* host Wine/Titania dosdevices/<letter>: path accessed via Z: */
+            return 123 /* ERROR_INVALID_NAME */;
+        }
+    }
+
+    const char *c1 = strchr(tail, ':');
+    if (!c1 || (is_z_drive && c1 == tail + 1 && isalpha((unsigned char)tail[0]) && !c1[1])) {
+        if (out_unix) *out_unix = tt_win_to_unix(wpath);
+        return 0;
+    }
+    if (c1 == tail) return 123 /* ERROR_INVALID_NAME */;   /* empty filename before ':' */
+    const char *c2 = strchr(c1 + 1, ':');
+    std::string sname;
+    if (!c2) {
+        if (!c1[1]) return 123 /* ERROR_INVALID_NAME */;
+        sname.assign(c1 + 1);
+    } else {
+        if (strchr(c2 + 1, ':')) return 123 /* ERROR_INVALID_NAME */;
+        if (strcasecmp(c2 + 1, "$DATA") != 0) return 123 /* ERROR_INVALID_NAME */;
+        sname.assign(c1 + 1, (size_t)(c2 - (c1 + 1)));
+    }
+
+    std::string base_w(wpath, (size_t)(c1 - wpath));
+    if (sname.empty()) {
+        /* Explicit default stream "file::$DATA" -> resolves to base file */
+        if (out_unix) *out_unix = tt_win_to_unix(base_w.c_str());
+        return 0;
+    }
+
+    char *bu = tt_win_to_unix(base_w.c_str());
+    if (!bu) return ERROR_PATH_NOT_FOUND;
+    const char *sl = strrchr(bu, '/');
+    std::string dir = sl ? (sl == bu ? "/" : std::string(bu, (size_t)(sl - bu))) : ".";
+    std::string fname = sl ? std::string(sl + 1) : std::string(bu);
+    std::string resolved;
+    if (DIR *d = opendir(dir.c_str())) {
+        size_t fl = fname.size();
+        while (struct dirent *de = readdir(d)) {
+            if (strncmp(de->d_name, fname.c_str(), fl) == 0 && de->d_name[fl] == ':' &&
+                strcasecmp(de->d_name + fl + 1, sname.c_str()) == 0) {
+                resolved = (dir == "/" ? "/" : dir + "/") + de->d_name;
+                break;
+            }
+        }
+        closedir(d);
+    }
+    if (resolved.empty()) resolved = std::string(bu) + ":" + sname;
+    if (out_unix) *out_unix = strdup(resolved.c_str());
+    if (out_base_unix) *out_base_unix = bu; else free(bu);
+    if (is_ads) *is_ads = true;
+    return 0;
+}
+
+static void ads_unlink_children(const char *base_unix)
+{
+    if (!base_unix || !*base_unix) return;
+    const char *sl = strrchr(base_unix, '/');
+    std::string dir = sl ? (sl == base_unix ? "/" : std::string(base_unix, (size_t)(sl - base_unix))) : ".";
+    std::string fname = sl ? std::string(sl + 1) : std::string(base_unix);
+    if (fname.empty()) return;
+    DIR *d = opendir(dir.c_str());
+    if (!d) return;
+    size_t fl = fname.size();
+    std::vector<std::string> victims;
+    while (struct dirent *de = readdir(d)) {
+        if (strncmp(de->d_name, fname.c_str(), fl) == 0 && de->d_name[fl] == ':')
+            victims.push_back((dir == "/" ? "/" : dir + "/") + de->d_name);
+    }
+    closedir(d);
+    for (const auto &v : victims) unlink(v.c_str());
+}
 
 /* ------------------------------------------------------------------ path-based APIs */
 
@@ -64,7 +191,16 @@ static bool device_refused(const char *wpath, DWORD err)
 static WINAPI BOOL u8_DeleteFile(LPCSTR p)
 {
     if (device_refused(p, ERROR_ACCESS_DENIED)) return FALSE;
-    char *u = tt_win_to_unix(p); BOOL r = delete_path(p, u, false); free(u); return r;
+    char *u = nullptr;
+    bool is_ads = false;
+    if (DWORD err = tt_ads_resolve_unix(p, &u, nullptr, &is_ads)) {
+        tt_set_last_error(err);
+        return FALSE;
+    }
+    BOOL r = delete_path(p, u, false);
+    if (r && !is_ads) ads_unlink_children(u);
+    free(u);
+    return r;
 }
 PATH_API_W(DeleteFile)
 static bool path_has_wildcards(const char *p)
@@ -153,9 +289,12 @@ static WINAPI DWORD u8_GetFileAttributes(LPCSTR p)
 {
     if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_FILE_ATTRIBUTES; }
     if (int k = device_attrs(p)) return k == TT_PATH_DEVICE ? FILE_ATTRIBUTE_ARCHIVE : INVALID_FILE_ATTRIBUTES;
-    char *u = tt_win_to_unix(p);
-    struct stat st; DWORD rp;
+    char *u = nullptr;
+    if (DWORD err = tt_ads_resolve_unix(p, &u, nullptr, nullptr)) { tt_set_last_error(err); return INVALID_FILE_ATTRIBUTES; }
+    struct stat st, lst; DWORD rp;
+    bool is_file_link = (lstat(u, &lst) == 0 && S_ISLNK(lst.st_mode));
     if (stat_win(u, &st, &rp) != 0) { tt_set_last_error(tt_path_error(u, errno)); free(u); return INVALID_FILE_ATTRIBUTES; }
+    if (is_file_link && !rp && !S_ISDIR(st.st_mode)) rp = 0x400 /* FILE_ATTRIBUTE_REPARSE_POINT */;
     DWORD a = attrs_from_stat(&st, u) | rp;
     free(u);
     return a;
@@ -1201,6 +1340,11 @@ static bool find_next(tt_object *o, char *name, size_t n, struct stat *st)
         return true;
     }
     while ((de = readdir(((DIR*)o->u.find.dir)))) {
+        if (const char *col = strchr(de->d_name, ':'); col && col > de->d_name) {
+            std::string bpath = std::string(o->u.find.dirpath) + "/" + std::string(de->d_name, (size_t)(col - de->d_name));
+            struct stat bst;
+            if (lstat(bpath.c_str(), &bst) == 0) continue;   /* hide ADS sidecar from normal directory enumeration */
+        }
         if (!find_match_dos(o->u.find.pattern, de->d_name)) continue;
         if (tt_dir_case_alias(o->u.find.dirpath, de)) continue;
         if (strchr(de->d_name, '\\')) continue;   /* no Windows path names it: "..\\.." would lead a program's delete elsewhere */
@@ -1354,10 +1498,32 @@ static WINAPI BOOL tt_FindClose(HANDLE h)
     return TRUE;
 }
 
-/* FindFirstStreamW / FindNextStreamW: host files have one stream, the unnamed data stream "::$DATA"
- * (directories have none: ERROR_HANDLE_EOF, as a directory without named streams on NTFS). The handle
- * is a find handle (FindClose) that has nothing more to give. */
+/* FindFirstStreamW / FindNextStreamW: enumerate the unnamed data stream "::$DATA" (regular files) plus
+ * any named ADS sidecar streams ":<name>:$DATA" stored alongside the base file. */
 struct WIN32_FIND_STREAM_DATA_ { LONGLONG StreamSize; WCHAR cStreamName[MAX_PATH + 36]; };
+struct find_stream_state {
+    std::vector<std::pair<int64_t, std::u16string>> items;
+    size_t next = 0;
+};
+static pthread_mutex_t find_stream_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<tt_object *, find_stream_state> *find_stream_map;
+
+void tt_find_stream_destroy(tt_object *o)
+{
+    if (!o) return;
+    tt::ScopedLock l(find_stream_lock);
+    if (find_stream_map) find_stream_map->erase(o);
+}
+
+static void fill_stream_data(WIN32_FIND_STREAM_DATA_ *d, LONGLONG sz, const std::u16string &name)
+{
+    memset(d, 0, sizeof *d);
+    d->StreamSize = sz;
+    size_t n = std::min<size_t>(name.size(), (sizeof d->cStreamName / sizeof(WCHAR)) - 1);
+    for (size_t i = 0; i < n; i++) d->cStreamName[i] = (WCHAR)name[i];
+    d->cStreamName[n] = 0;
+}
+
 static WINAPI HANDLE tt_FindFirstStreamW(LPCWSTR path, int level, void *data, DWORD flags)
 {
     if (level != 0 /* FindStreamInfoStandard */ || flags || !data) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
@@ -1365,25 +1531,72 @@ static WINAPI HANDLE tt_FindFirstStreamW(LPCWSTR path, int level, void *data, DW
     char *u = tt_win_to_unix(tt::U8(path));
     struct stat st;
     int r = u ? stat(u, &st) : -1, e = errno;
+    if (r) { free(u); tt_set_last_error(e == ENOENT ? ERROR_FILE_NOT_FOUND : tt_errno_to_win(e)); return INVALID_HANDLE_VALUE; }
+
+    std::vector<std::pair<int64_t, std::u16string>> items;
+    if (!S_ISDIR(st.st_mode)) items.emplace_back((LONGLONG)st.st_size, std::u16string(u"::$DATA"));
+    const char *sl = strrchr(u, '/');
+    std::string dir = sl ? (sl == u ? "/" : std::string(u, (size_t)(sl - u))) : ".";
+    std::string fname = sl ? std::string(sl + 1) : std::string(u);
+    if (!fname.empty()) {
+        if (DIR *d = opendir(dir.c_str())) {
+            size_t fl = fname.size();
+            while (struct dirent *de = readdir(d)) {
+                if (strncmp(de->d_name, fname.c_str(), fl) == 0 && de->d_name[fl] == ':' && de->d_name[fl + 1]) {
+                    std::string full = (dir == "/" ? "/" : dir + "/") + de->d_name;
+                    struct stat sst;
+                    if (stat(full.c_str(), &sst) == 0 && S_ISREG(sst.st_mode)) {
+                        std::string sn = ":" + std::string(de->d_name + fl + 1) + ":$DATA";
+                        tt::U16 ws(sn.c_str());
+                        items.emplace_back((LONGLONG)sst.st_size, std::u16string((const char16_t *)ws.c_str()));
+                    }
+                }
+            }
+            closedir(d);
+        }
+    }
     free(u);
-    if (r) { tt_set_last_error(e == ENOENT ? ERROR_FILE_NOT_FOUND : tt_errno_to_win(e)); return INVALID_HANDLE_VALUE; }
-    if (S_ISDIR(st.st_mode)) { tt_set_last_error(38 /* ERROR_HANDLE_EOF */); return INVALID_HANDLE_VALUE; }
+
+    if (items.empty()) { tt_set_last_error(38 /* ERROR_HANDLE_EOF */); return INVALID_HANDLE_VALUE; }
     tt_object *o = tt_object_new(TT_OBJ_FIND);
     HANDLE h = tt_handle_alloc(o);
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
-    WIN32_FIND_STREAM_DATA_ *d = (WIN32_FIND_STREAM_DATA_ *)data;
-    d->StreamSize = st.st_size;
-    static const char name[] = "::$DATA";
-    for (size_t i = 0; i < sizeof name; i++) d->cStreamName[i] = (WCHAR)name[i];
+    fill_stream_data((WIN32_FIND_STREAM_DATA_ *)data, items[0].first, items[0].second);
+    if (items.size() > 1) {
+        tt::ScopedLock l(find_stream_lock);
+        if (!find_stream_map) find_stream_map = new (std::nothrow) std::unordered_map<tt_object *, find_stream_state>();
+        if (find_stream_map) {
+            find_stream_state st_enum;
+            st_enum.items = std::move(items);
+            st_enum.next = 1;
+            (*find_stream_map)[o] = std::move(st_enum);
+        }
+    }
     return h;
 }
 static WINAPI BOOL tt_FindNextStreamW(HANDLE h, void *data)
 {
     tt::Ref o = tt::handle(h, TT_OBJ_FIND);
     if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    (void)data;
-    tt_set_last_error(38 /* ERROR_HANDLE_EOF */);
-    return FALSE;
+    if (!data) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    int64_t sz = 0;
+    std::u16string name;
+    bool found = false;
+    {
+        tt::ScopedLock l(find_stream_lock);
+        if (find_stream_map) {
+            auto it = find_stream_map->find(o.get());
+            if (it != find_stream_map->end() && it->second.next < it->second.items.size()) {
+                const auto &e = it->second.items[it->second.next++];
+                sz = e.first;
+                name = e.second;
+                found = true;
+            }
+        }
+    }
+    if (!found) { tt_set_last_error(38 /* ERROR_HANDLE_EOF */); return FALSE; }
+    fill_stream_data((WIN32_FIND_STREAM_DATA_ *)data, sz, name);
+    return TRUE;
 }
 
 /* ------------------------------------------------------------------ the A functions: the file code page (ANSI, or OEM after
