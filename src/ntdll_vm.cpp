@@ -1353,7 +1353,8 @@ static NTSTATUS nt_lock_virtual_memory_impl(HANDLE process, void **base, SIZE_T 
     }
     if (NTSTATUS st = process_status(process)) return st;
     if (type != 1 && type != 2 && type != 3) return ST_INVALID_PARAMETER;
-    if (type & 2) return (NTSTATUS)0xC0000061;   /* STATUS_PRIVILEGE_NOT_HELD */
+    extern bool tt_privilege_enabled(DWORD luid);
+    if ((type & 2) && !tt_privilege_enabled(4 /* SeLockMemoryPrivilege */)) return (NTSTATUS)0xC0000061;   /* STATUS_PRIVILEGE_NOT_HELD */
     void *b; SIZE_T sz;
     memcpy(&b, base, sizeof b); memcpy(&sz, size, sizeof sz);
     uintptr_t b0 = (uintptr_t)b, a = b0 & ~(uintptr_t)0xFFF;
@@ -1385,7 +1386,8 @@ static NTSTATUS nt_unlock_virtual_memory_impl(HANDLE process, void **base, SIZE_
     }
     if (NTSTATUS st = process_status(process)) return st;
     if (type != 1 && type != 2 && type != 3) return ST_INVALID_PARAMETER;
-    if (type & 2) return (NTSTATUS)0xC0000061;
+    extern bool tt_privilege_enabled(DWORD luid);
+    if ((type & 2) && !tt_privilege_enabled(4 /* SeLockMemoryPrivilege */)) return (NTSTATUS)0xC0000061;
     void *b; SIZE_T sz;
     memcpy(&b, base, sizeof b); memcpy(&sz, size, sizeof sz);
     uintptr_t b0 = (uintptr_t)b, a = b0 & ~(uintptr_t)0xFFF;

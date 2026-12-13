@@ -352,7 +352,9 @@ static void test_debug_control(void)
     CHECKX(sdc(0, NULL, 0, ro_page, 16, NULL), ST_AV);
     arm_guard(guard_page);
     CHECKX(sdc(0, guard_page, 16, NULL, 0, NULL), ST_GUARD);
-    CHECKX(sdc(1, NULL, 0, NULL, 0, NULL), ST_ACCESS_DENIED);
+    CHECKX(sdc(1, NULL, 0, NULL, 0, NULL), ST_DEBUGGER_INACTIVE);
+    CHECKX(sdc(5, NULL, 0, NULL, 0, NULL), ST_DEBUGGER_INACTIVE);
+    CHECKX(sdc(37, NULL, 0, NULL, 0, NULL), ST_ACCESS_DENIED);
 #else
     CHECKX(sdc(0, NULL, 0, NULL, 0, NULL), (NTSTATUS)0xC0000002);
 #endif

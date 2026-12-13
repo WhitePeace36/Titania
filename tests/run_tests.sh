@@ -2125,6 +2125,15 @@ run "wave_919 (Wave 919: comdlg32 + msi Win11 26100 conformance & Matrix OK->EXC
 run "wave_917 (Wave 917: msxml3+msxml6+xmllite Win11 26100 conformance & Matrix OK->EXC zero-kill)" "WAVE_917 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_917.exe
 run "wave_918 (Wave 918: dwrite/usp10/riched20 Win11 26100 conformance & Matrix OK->EXC zero-kill)" "WAVE_918 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_918.exe
 run "wave_920 (Wave 920: mf+mfplat+mfreadwrite+evr Win11 26100 conformance & Matrix OK->EXC zero-kill)" "WAVE_920 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_920.exe
+run "wave_925 (Wave 925: THE FINALS NtSystemDebugControl + anti-debug/remote-QIP siblings + BO4 diagnostics)" "WAVE_925 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_925.exe
+run "wave_925_diag (Wave 925 BO4 VirtualProtect RW->RWX caller-RVA & off-TEB tt_trace_exit real TEB stack scan)" "WAVE_925_DIAG OK" sh -c '
+out1=$(env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_DEBUG=2 ../titania wave_925.exe --diag-vp 2>&1)
+echo "$out1" | grep -q "DIAG_VP OK" || { echo "FAIL diag-vp run: $out1"; exit 1; }
+echo "$out1" | grep -q "exec granted.*wave_925.exe+" || { echo "FAIL diag-vp trace: $out1"; exit 1; }
+out2=$(env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_DEBUG=1 ../titania wave_925.exe --diag-offteb 2>&1)
+echo "$out2" | grep -q "real TEB stack .*wave_925.exe+" || { echo "FAIL diag-offteb trace: $out2"; exit 1; }
+echo "WAVE_925_DIAG OK"
+'
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

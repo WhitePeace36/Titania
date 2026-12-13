@@ -2514,7 +2514,14 @@ void tt_protect_put_out(void *dst, const void *src, size_t n, const void *a, siz
     NTSTATUS st = 0;
     if (tt_probe_write_range(dst, n, &st)) memcpy(dst, src, n);
 }
-static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, DWORD *old, bool probe_user)
+static __attribute__((noinline, cold)) void trace_vp_exec(void *addr, SIZE_T sz, DWORD old_prot, DWORD prot, const void *ra)
+{
+    void tt_code_name(const void *pc, char *out, size_t n);
+    char c[96];
+    tt_code_name(tt_sud_unwrap_caller(ra), c, sizeof c);
+    TT_TRACE("VirtualProtect(%p, %#zx): %#x -> %#x (exec granted) from %s\n", addr, (size_t)sz, (unsigned)old_prot, (unsigned)prot, c);
+}
+static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, DWORD *old, bool probe_user, const void *caller = nullptr)
 {
     vm_change changed_;   /* (when it returns) */
     /* exactly one access value and allowed modifiers, before the address is looked at (bug: 0x12345678 was taken, on
@@ -2613,6 +2620,8 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
             hnoacc_add_locked(lo_a, hi_a);
         }
         mem_lock_leave();
+        if (__builtin_expect(tt_debug >= 2 && caller && (np & 0xF0) && !(cur & 0xF0), 0))
+            trace_vp_exec(addr, size, cur, np, caller);
         if (probe_user) tt_protect_put_out(old, &cur, sizeof cur, a, len, guard ? (np | 0x100u) : np);   /* probed up front; never on a fresh guard */
         else *old = cur;
         TT_TRACE("VirtualProtect(%p, %#zx) on host memory: %#x -> %#x%s\n", addr, size, cur, np, guard ? " guard" : "");
@@ -2694,6 +2703,8 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
     }
     region_ensure_slack_locked();
     mem_lock_leave();
+    if (__builtin_expect(tt_debug >= 2 && caller && (prot & 0xF0) && !(old_prot & 0xF0), 0))
+        trace_vp_exec(addr, size, old_prot, prot, caller);
     if (probe_user) tt_protect_put_out(old, &old_prot, sizeof old_prot, a, len, prot);   /* (as above) */
     else *old = old_prot;
     return 0;
@@ -2722,7 +2733,7 @@ DWORD tt_virtual_protect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 }
 static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 {
-    NTSTATUS st = tt_virtual_protect_nt_impl(addr, size, prot, old, true);
+    NTSTATUS st = tt_virtual_protect_nt_impl(addr, size, prot, old, true, __builtin_return_address(0));
     if (st) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }
@@ -2730,7 +2741,11 @@ static WINAPI BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWORD pr, DW
 {
     pid_t pid;
     if (NTSTATUS st = tt_vm_target_nt(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) { tt_set_last_nt_error(st); return FALSE; }
-    if (!pid) return tt_VirtualProtect(a, s, pr, o);
+    if (!pid) {
+        NTSTATUS st = tt_virtual_protect_nt_impl(a, s, pr, o, true, __builtin_return_address(0));
+        if (st) { tt_set_last_nt_error(st); return FALSE; }
+        return TRUE;
+    }
     NTSTATUS pst = 0;
     if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
     if (!tt_probe_write_range(o, sizeof *o, &pst)) { tt_set_last_nt_error(pst); return FALSE; }

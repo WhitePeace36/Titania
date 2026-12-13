@@ -27,6 +27,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/sysinfo.h>
@@ -2227,6 +2228,38 @@ static __attribute__((constructor)) void ntdll_record_proc_start(void)
     proc_start_boot_100ns = tt_boottime_100ns();
     proc_start_mono_100ns = tt_monotonic_100ns();
 }
+/* fields 14 (utime), 15 (stime), 22 (starttime) of /proc/<pid>/stat in 100 ns units; false if gone */
+static bool read_proc_stat_times(DWORD pid, uint64_t *utime, uint64_t *stime, uint64_t *start_boot)
+{
+    char path[48], buf[1024];
+    snprintf(path, sizeof path, "/proc/%u/stat", (unsigned)pid);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    ssize_t n;
+    do { n = read(fd, buf, sizeof buf - 1); } while (n < 0 && errno == EINTR);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = 0;
+    const char *p = strrchr(buf, ')');
+    if (!p || !p[1]) return false;
+    p += 2;
+    while (*p == ' ') p++;
+    if (*p) p++;   /* field 3: state */
+    unsigned long long v[23] = {};
+    for (int f = 4; f <= 22; f++) {
+        char *end = nullptr;
+        v[f] = strtoull(p, &end, 10);
+        if (end == p) return false;
+        p = end;
+    }
+    long hzl = sysconf(_SC_CLK_TCK);
+    uint64_t hz = hzl > 0 ? (uint64_t)hzl : 100ull;
+    auto to100 = [&](unsigned long long t) { return (t / hz) * 10000000ull + (t % hz) * 10000000ull / hz; };
+    if (utime) *utime = to100(v[14]);
+    if (stime) *stime = to100(v[15]);
+    if (start_boot) *start_boot = to100(v[22]);
+    return true;
+}
 static bool self_process(HANDLE h)
 {
     if (h == (HANDLE)(LONG_PTR)-1) return true;
@@ -2485,7 +2518,23 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         if (!exact(sizeof(ULONG_PTR))) return ST_INFO_LENGTH_MISMATCH;
         extern int tt_process_is_32bit(HANDLE h);
         int r = tt_process_is_32bit(h);
-        *(ULONG_PTR *)b = r > 0 ? (h == (HANDLE)(LONG_PTR)-1 ? (ULONG_PTR)tt_peb : (ULONG_PTR)0x7FFDE000) : 0;
+        ULONG_PTR peb = 0;
+        if (r > 0) {
+            if (self_process(h)) {
+                peb = (ULONG_PTR)tt_peb;
+            } else {
+                DWORD pid = 0, ppid = 0, status = 0;
+                if (!process_of(h, &pid, &ppid, &status)) {
+                    extern uint64_t tt_process_peb(DWORD pid);
+                    extern uint64_t tt_spawn_peb(HANDLE h, DWORD pid);
+                    uint64_t rp = tt_spawn_peb(h, pid);
+                    if (!rp) rp = tt_process_peb(pid);
+                    peb = (ULONG_PTR)rp;
+                }
+                if (!peb) peb = (ULONG_PTR)0x7FFDE000u;
+            }
+        }
+        memcpy(b, &peb, sizeof peb);
         return ST_SUCCESS;
     }
     case 24: {   /* ProcessSessionInformation */
@@ -2550,8 +2599,10 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         for (int i = 0; i < n; i++) ((ULONG *)b)[i] = (ULONG)(uintptr_t)hs[i];
         return ST_SUCCESS;
     }
-    case 36: {   /* ProcessCookie */
-        if (!exact(4)) return ST_INFO_LENGTH_MISMATCH;
+    case 36: {   /* ProcessCookie: current process only (Win11 rejects remote handles with STATUS_INVALID_PARAMETER) */
+        if (len != 4 || !b) return ST_INFO_LENGTH_MISMATCH;
+        if (!self_process(h)) return ST_INVALID_PARAMETER;
+        if (ret) { ULONG sz = 4; memcpy(ret, &sz, sizeof sz); }
         static ULONG cookie;
         ULONG c = __atomic_load_n(&cookie, __ATOMIC_ACQUIRE);
         if (!c) {
@@ -2607,10 +2658,26 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
     }
     case 4: {   /* ProcessTimes: KERNEL_USER_TIMES */
         if (!exact(32)) return ST_INFO_LENGTH_MISMATCH;
-        struct tms t; times(&t); long hz = sysconf(_SC_CLK_TCK);
-        int64_t *q = (int64_t *)b; struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
-        q[0] = to_ft(now) - (int64_t)(clock() / CLOCKS_PER_SEC) * 10000000LL; q[1] = 0;
-        q[2] = (int64_t)t.tms_stime * 10000000LL / hz; q[3] = (int64_t)t.tms_utime * 10000000LL / hz;
+        DWORD pid = (DWORD)getpid(), ppid = 0, status = 0x103;
+        bool is_self = self_process(h);
+        if (!is_self) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
+        uint64_t ut = 0, kt = 0, start_boot = 0, create_ft = 0;
+        if (read_proc_stat_times(pid, &ut, &kt, &start_boot)) {
+            struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
+            uint64_t now_ft = (uint64_t)to_ft(now), up = tt_boottime_100ns();
+            create_ft = now_ft >= up ? now_ft - up + start_boot : start_boot;
+        } else if (is_self) {
+            create_ft = (uint64_t)proc_start_ft;
+        }
+        if (is_self) {
+            struct rusage r;
+            if (!getrusage(RUSAGE_SELF, &r)) {
+                ut = (uint64_t)r.ru_utime.tv_sec * 10000000ull + (uint64_t)r.ru_utime.tv_usec * 10ull;
+                kt = (uint64_t)r.ru_stime.tv_sec * 10000000ull + (uint64_t)r.ru_stime.tv_usec * 10ull;
+            }
+        }
+        int64_t q[4] = { (int64_t)create_ft, 0, (int64_t)kt, (int64_t)ut };
+        memcpy(b, q, sizeof q);
         return ST_SUCCESS;
     }
     case 27: case 43: {   /* ProcessImageFileName (NT path) / ProcessImageFileNameWin32 */
@@ -2742,19 +2809,35 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         static_assert(sizeof(PTI) == 96, "PROCESS_TELEMETRY_ID_INFORMATION");
         if (!need(sizeof(PTI))) return ST_INFO_LENGTH_MISMATCH;
         DWORD pid = (DWORD)getpid(), ppid = 0, status = 0x103;
-        if (h != (HANDLE)(LONG_PTR)-1) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
+        bool is_self = self_process(h);
+        if (!is_self) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
         PTI o = {};
         o.HeaderSize = sizeof(PTI);
         o.ProcessId = pid;
         o.ProcessStartKey = (1ULL << 48) | (uint64_t)pid;
-        o.CreateTime = (uint64_t)proc_start_ft;
-        o.CreateInterruptTime = proc_start_boot_100ns + tt_tick_offset_100ns;
-        o.CreateUnbiasedInterruptTime = proc_start_mono_100ns + tt_tick_offset_100ns;
+        if (is_self) {
+            o.CreateTime = (uint64_t)proc_start_ft;
+            o.CreateInterruptTime = proc_start_boot_100ns + tt_tick_offset_100ns;
+            o.CreateUnbiasedInterruptTime = proc_start_mono_100ns + tt_tick_offset_100ns;
+            o.SessionCreateTime = (uint64_t)proc_start_ft > proc_start_boot_100ns ? (uint64_t)proc_start_ft - proc_start_boot_100ns : (uint64_t)proc_start_ft;
+        } else {
+            struct timespec now; clock_gettime(CLOCK_REALTIME, &now);
+            uint64_t now_ft = (uint64_t)to_ft(now), now_boot = tt_boottime_100ns(), now_mono = tt_monotonic_100ns();
+            uint64_t boot_ft = now_ft >= now_boot ? now_ft - now_boot : 0;
+            uint64_t start_boot = 0;
+            if (read_proc_stat_times(pid, nullptr, nullptr, &start_boot)) {
+                uint64_t susp = now_boot >= now_mono ? now_boot - now_mono : 0;
+                uint64_t start_mono = start_boot >= susp ? start_boot - susp : 0;
+                o.CreateTime = boot_ft + start_boot;
+                o.CreateInterruptTime = start_boot + tt_tick_offset_100ns;
+                o.CreateUnbiasedInterruptTime = start_mono + tt_tick_offset_100ns;
+            }
+            o.SessionCreateTime = boot_ft;
+        }
         o.ProcessSequenceNumber = (uint64_t)pid;
-        o.SessionCreateTime = (uint64_t)proc_start_ft > proc_start_boot_100ns ? (uint64_t)proc_start_ft - proc_start_boot_100ns : (uint64_t)proc_start_ft;
         o.SessionId = tt_process_session(pid);
         o.BootId = 1;
-        if (self_process(h) && tt_main_module && tt_main_module->base) {
+        if (is_self && tt_main_module && tt_main_module->base) {
             const uint8_t *mb = tt_main_module->base;
             uint32_t lfa = 0, sig = 0, ts = 0, csum = 0;
             if (tt_peek_u32(mb + 0x3C, &lfa) && lfa >= 0x40 && (size_t)lfa + 0x5C <= tt_main_module->size &&
@@ -2775,15 +2858,29 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         static_assert(sizeof(PUI) == 56, "PROCESS_UPTIME_INFORMATION");
         if (!exact(sizeof(PUI))) return ST_INFO_LENGTH_MISMATCH;
         DWORD pid = (DWORD)getpid(), ppid = 0, status = 0x103;
-        if (h != (HANDLE)(LONG_PTR)-1) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
-        uint64_t now_intr = tt_tick_100ns(), now_unb = tt_unbiased_100ns();
-        uint64_t start_intr = proc_start_boot_100ns + tt_tick_offset_100ns;
-        uint64_t start_unb = proc_start_mono_100ns + tt_tick_offset_100ns;
+        bool is_self = self_process(h);
+        if (!is_self) if (NTSTATUS_ st = process_of(h, &pid, &ppid, &status)) return st;
+        uint64_t now_boot = tt_boottime_100ns(), now_mono = tt_monotonic_100ns();
+        uint64_t now_intr = now_boot + tt_tick_offset_100ns, now_unb = now_mono + tt_tick_offset_100ns;
         PUI o = {};
         o.QueryInterruptTime = now_intr;
         o.QueryUnbiasedTime = now_unb;
-        o.TimeSinceCreation = now_intr >= start_intr ? now_intr - start_intr : 0;
-        o.Uptime = now_unb >= start_unb ? now_unb - start_unb : 0;
+        if (is_self) {
+            uint64_t start_intr = proc_start_boot_100ns + tt_tick_offset_100ns;
+            uint64_t start_unb = proc_start_mono_100ns + tt_tick_offset_100ns;
+            o.TimeSinceCreation = now_intr >= start_intr ? now_intr - start_intr : 0;
+            o.Uptime = now_unb >= start_unb ? now_unb - start_unb : 0;
+        } else {
+            uint64_t start_boot = 0;
+            if (read_proc_stat_times(pid, nullptr, nullptr, &start_boot)) {
+                uint64_t susp = now_boot >= now_mono ? now_boot - now_mono : 0;
+                uint64_t start_mono = start_boot >= susp ? start_boot - susp : 0;
+                uint64_t start_intr = start_boot + tt_tick_offset_100ns;
+                uint64_t start_unb = start_mono + tt_tick_offset_100ns;
+                o.TimeSinceCreation = now_intr >= start_intr ? now_intr - start_intr : 0;
+                o.Uptime = now_unb >= start_unb ? now_unb - start_unb : 0;
+            }
+        }
         o.SuspendedTime = o.TimeSinceCreation >= o.Uptime ? o.TimeSinceCreation - o.Uptime : 0;
         if (status != 0x103 /* STATUS_PENDING */) {
             o.EndInterruptTime = now_intr;
@@ -2911,13 +3008,14 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
                   * Windows; the callback is set in it through its handle broker (an address there). 32-bit: WOW64
                   * defines no 32-bit callback, so STATUS_NOT_SUPPORTED stays (docs/IMPORT_GAPS.md). */
         if (!buf || len < sizeof(void *)) return ST_INFO_LENGTH_MISMATCH;
-        if (!self_process(h) && !tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
         if (!TT_64) {
             void *cb = nullptr;
             if (len == 4 || len == 12) memcpy(&cb, (uint8_t *)buf + (len == 12 ? 8 : 0), sizeof cb);
-            if ((len == 4 || len == 12) && !cb) return ST_SUCCESS;
-            return ST_NOT_SUPPORTED;
+            if ((len != 4 && len != 12) || cb) return ST_NOT_SUPPORTED;
+            if (!self_process(h) && !tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
+            return ST_SUCCESS;
         }
+        if (!self_process(h) && !tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
         void *cb; memcpy(&cb, (uint8_t *)buf + (len >= 2 * sizeof(ULONG) + sizeof(void *) ? 2 * sizeof(ULONG) : 0), sizeof cb);
         extern LONG tt_instr_set(void *cb);
         if (self_process(h)) return tt_instr_set(cb);
@@ -3453,10 +3551,18 @@ static NTSTATUS_ nt_set_info_thread_impl(HANDLE h, int cls, void *buf, ULONG len
         if (!buf) return ST_ACCESS_VIOLATION;
         LONG p = 0; memcpy(&p, buf, 4);
         if (p <= 0 || p > 31) return ST_INVALID_PARAMETER;
-        if (p >= 16) return (NTSTATUS_)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+        extern bool tt_privilege_enabled(DWORD luid);
+        if (p >= 16 && !tt_privilege_enabled(14 /* SeIncreaseBasePriorityPrivilege */)) return (NTSTATUS_)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
         return ST_SUCCESS;
     }
-    case 10: case 14: case 18: case 22:
+    case 18: {   /* ThreadBreakOnTermination: requires SeDebugPrivilege */
+        if (len != 4) return ST_INFO_LENGTH_MISMATCH;
+        if (!buf) return ST_ACCESS_VIOLATION;
+        extern bool tt_privilege_enabled(DWORD luid);
+        if (!tt_privilege_enabled(20 /* SeDebugPrivilege */)) return (NTSTATUS_)0xC0000061; /* STATUS_PRIVILEGE_NOT_HELD */
+        return ST_SUCCESS;
+    }
+    case 10: case 14: case 22:
     case 36: case 43: case 50: case 53:
         if (len != 4) return ST_INFO_LENGTH_MISMATCH;
         return buf ? ST_SUCCESS : ST_ACCESS_VIOLATION;

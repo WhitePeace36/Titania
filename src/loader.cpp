@@ -4936,6 +4936,7 @@ static bool in_exec_section(tt_module *m, const void *v, exec_ranges &x)
  * of every other one. Once per process: the outer function (NtTerminateProcess) reports, not the kernel32 one it calls.
  * A protector that ends the process silently leaves only this. */
 static const void *trace_exit_off_teb[4096 / sizeof(void *)];   /* tt_trace_exit's copy of an off-TEB stack (once) */
+static const void *trace_exit_teb_copy[8192 / sizeof(void *)];  /* real TEB stack copy when exiting from an off-TEB trampoline */
 void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned code)
 {
     static int done;
@@ -4988,6 +4989,40 @@ void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned
             found++;
         }
         tt_log("%s\n", line.c_str());
+        if (w == trace_exit_off_teb && lo && hi > lo) {
+            /* Also scan up to 8 KiB of the thread's real TEB stack (preferring a saved RSP in [lo, hi), else top 8 KiB) */
+            uintptr_t saved_sp = 0;
+            for (size_t i = 0; i < nw; i++) {
+                uintptr_t a = (uintptr_t)w[i];
+                if (a >= lo && a < hi && !(a & (sizeof(void *) - 1)) && (!saved_sp || a < saved_sp)) saved_sp = a;
+            }
+            auto scan_teb = [&](uintptr_t start, size_t max_bytes, std::string &out_line) -> int {
+                size_t len = std::min(max_bytes, (size_t)(hi - start));
+                len = std::min(len, sizeof trace_exit_teb_copy);
+                struct iovec lv = { trace_exit_teb_copy, len }, rv = { (void *)start, len };
+                ssize_t tgot = process_vm_readv(getpid(), &lv, 1, &rv, 1, 0);
+                if (tgot <= 0) return 0;
+                size_t tnw = (size_t)tgot / sizeof(void *);
+                int tfound = 0;
+                for (size_t i = 0; i < tnw && tfound < 24; i++) {
+                    const void *v = trace_exit_teb_copy[i];
+                    if (!tt::with_module_by_addr(v, [&](tt_module *m) { return m && !m->builtin && in_exec_section(m, v, x); })) continue;
+                    tt_code_name(v, c, sizeof c);
+                    out_line += ' '; out_line += c;
+                    tfound++;
+                }
+                return tfound;
+            };
+            std::string teb_line;
+            uintptr_t teb_start = saved_sp ? saved_sp : hi - std::min<size_t>(sizeof trace_exit_teb_copy, hi - lo);
+            int tfound = scan_teb(teb_start, sizeof trace_exit_teb_copy, teb_line);
+            if (!tfound && saved_sp) {
+                uintptr_t top_start = hi - std::min<size_t>(sizeof trace_exit_teb_copy, hi - lo);
+                if (top_start != teb_start) { teb_start = top_start; tfound = scan_teb(teb_start, sizeof trace_exit_teb_copy, teb_line); }
+            }
+            if (tfound)
+                tt_log("  real TEB stack (%p..%p, %d frames):%s\n", (void *)teb_start, (void *)std::min<uintptr_t>(hi, teb_start + sizeof trace_exit_teb_copy), tfound, teb_line.c_str());
+        }
     }
     if (relay) { tt_relay_dump(80); tt_relay_dump_all(40); }
 }

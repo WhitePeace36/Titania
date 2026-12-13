@@ -2100,8 +2100,10 @@ static WINAPI NTSTATUS tt_NtQuerySystemEnvironmentValue(const UNICODE_STRING *na
     if (!read_us(name, s, &st)) return st;
     if (len && !probe_wr(buf, len, &st)) return st;
     if (ret_len && !probe_wr(ret_len, sizeof *ret_len, &st)) return st;
+    if (!tt_privilege_enabled(22 /* SeSystemEnvironmentPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
     if (s.empty()) return ST_INVALID_PARAMETER;
-    return ST_PRIVILEGE_NOT_HELD;
+    if (access("/sys/firmware/efi/efivars", F_OK) != 0) return ST_NOT_IMPLEMENTED;
+    return ST_VARIABLE_NOT_FOUND;
 }
 
 static WINAPI NTSTATUS tt_NtQuerySystemEnvironmentValueEx(const UNICODE_STRING *name, const void *vendor_guid,
@@ -2124,6 +2126,8 @@ static WINAPI NTSTATUS tt_NtQuerySystemEnvironmentValueEx(const UNICODE_STRING *
         if (c == 0 || c == u'/' || c == u'\\') return ST_INVALID_PARAMETER;
         if (c == u'.' && i + 1 < s.size() && s[i + 1] == u'.') return ST_INVALID_PARAMETER;
     }
+    if (!tt_privilege_enabled(22 /* SeSystemEnvironmentPrivilege */)) return ST_PRIVILEGE_NOT_HELD;
+    if (access("/sys/firmware/efi/efivars", F_OK) != 0) return ST_NOT_IMPLEMENTED;
 
     /* Try reading Linux efivarfs (/sys/firmware/efi/efivars/<Name>-<GUID>) if present */
     char *u8 = tt_w2u((const WCHAR *)s.data(), (int)s.size());
@@ -2193,11 +2197,42 @@ static WINAPI NTSTATUS tt_NtQueryIntervalProfile(ULONG source, ULONG *interval)
 
 static WINAPI NTSTATUS tt_NtSetSystemInformation(ULONG cls, const void *info, ULONG len)
 {
+    /* Validate settable info class and fixed length before probing / privilege refusal; never mutate host kernel state */
+    DWORD priv = 0;
+    bool deny_if_held = false;
+    switch (cls) {
+    case 28: /* SystemTimeAdjustmentInformation: SYSTEM_TIME_ADJUSTMENT (8 bytes) */
+        if (len != 8) return ST_INFO_LENGTH_MISMATCH;
+        priv = 12; /* SeSystemtimePrivilege */
+        break;
+    case 21: /* SystemFileCacheInformation */
+    case 40: /* SystemRegistryQuotaInformation */
+        priv = 5;  /* SeIncreaseQuotaPrivilege */
+        deny_if_held = true;
+        break;
+    case 26: /* SystemLoadGdiDriverInformation */
+    case 27: /* SystemUnloadGdiDriverInformation */
+    case 38: /* SystemLoadAndCallImage */
+    case 41: /* SystemExtendServiceTableInformation */
+    case 54: /* SystemLoadGdiDriverInSystemSpace */
+        priv = 10; /* SeLoadDriverPrivilege */
+        deny_if_held = true;
+        break;
+    case 42: /* SystemPrioritySeperation */
+        if (len != 4) return ST_INFO_LENGTH_MISMATCH;
+        priv = 7;  /* SeTcbPrivilege */
+        break;
+    case 80: /* SystemMemoryListInformation */
+        if (len != 4) return ST_INFO_LENGTH_MISMATCH;
+        priv = 13; /* SeProfileSingleProcessPrivilege */
+        break;
+    default:
+        return ST_INVALID_INFO_CLASS;
+    }
     NTSTATUS st = 0;
     if (len && !probe_rd(info, len, &st)) return st;
-    (void)cls;
-    /* Never mutate host kernel/scheduler state; privileged classes report STATUS_PRIVILEGE_NOT_HELD */
-    return ST_PRIVILEGE_NOT_HELD;
+    if (!tt_privilege_enabled(priv)) return ST_PRIVILEGE_NOT_HELD;
+    return deny_if_held ? ST_ACCESS_DENIED : ST_OK;
 }
 
 static WINAPI NTSTATUS tt_NtSetSystemTime(const int64_t *new_time, int64_t *old_time)
@@ -2262,8 +2297,8 @@ static WINAPI NTSTATUS tt_NtSystemDebugControl(ULONG cmd, const void *in_buf, UL
                                                void *out_buf, ULONG out_len, ULONG *ret_len)
 {
     /* Win11 26100: cmd 29 (SysDbgGetTriageDump) validates input length -> STATUS_INFO_LENGTH_MISMATCH;
-     * WoW64 rejects legacy commands with STATUS_NOT_IMPLEMENTED; x64 cmd 0 returns STATUS_DEBUGGER_INACTIVE
-     * when no kernel debugger is attached (Wine ntdll info.c test_system_debug_control). */
+     * WoW64 rejects all other commands with STATUS_NOT_IMPLEMENTED. On x64, every command except 29 and
+     * 37 (SysDbgGetLiveKernelDump) checks !KdDebuggerEnabled before SeDebugPrivilege -> STATUS_DEBUGGER_INACTIVE. */
     if (cmd == 29 && in_len < (TT_64 ? 48u : 28u)) return ST_INFO_LENGTH_MISMATCH;
 #if !TT_64
     if (cmd != 29) return ST_NOT_IMPLEMENTED;
@@ -2272,7 +2307,9 @@ static WINAPI NTSTATUS tt_NtSystemDebugControl(ULONG cmd, const void *in_buf, UL
     if (in_len && !probe_rd(in_buf, in_len, &st)) return st;
     if (out_len && !probe_wr(out_buf, out_len, &st)) return st;
     if (ret_len && !probe_wr(ret_len, sizeof *ret_len, &st)) return st;
-    if (cmd == 0) return ST_DEBUGGER_INACTIVE;
+#if TT_64
+    if (cmd != 29 && cmd != 37) return ST_DEBUGGER_INACTIVE;
+#endif
     if (!tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_ACCESS_DENIED;
     return ST_DEBUGGER_INACTIVE;
 }
