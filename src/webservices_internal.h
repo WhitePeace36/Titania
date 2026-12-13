@@ -1779,6 +1779,9 @@ struct XmlNode {
     WS_XML_STRING prefixWs{};
     WS_XML_STRING localNameWs{};
     WS_XML_STRING nsWs{};
+    const WS_XML_DICTIONARY *localNameDict = nullptr;
+    ULONG localNameId = 0;
+    bool explicitEndStart = false;
 
     struct OwnedAttr {
         WS_XML_ATTRIBUTE pub{};
@@ -1789,6 +1792,10 @@ struct XmlNode {
         WS_XML_STRING prefixWs{};
         WS_XML_STRING localNameWs{};
         WS_XML_STRING nsWs{};
+        const WS_XML_DICTIONARY *localNameDict = nullptr;
+        const WS_XML_DICTIONARY *nsDict = nullptr;
+        ULONG localNameId = 0;
+        ULONG nsId = 0;
         WS_XML_UTF8_TEXT valText{};
         bool isBinaryVal = false;
         std::vector<uint8_t> binData;

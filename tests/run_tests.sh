@@ -2117,6 +2117,7 @@ echo "WAVE_912_STAGING OK"
 '
 run "wave_911 (Wave 911: THE FINALS start==NULL threads, NamedPipe dir enum & PoE2 cursor GetDIBits fix)" "WAVE_911 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_911.exe
 run "wave_914 (Wave 914: ws2_32+iphlpapi+dnsapi+mswsock Win11 26100 conformance & Matrix OK->EXC zero-kill)" "WAVE_914 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_914.exe
+run "wave_921 (Wave 921: d3dcompiler+webservices Win11 26100 conformance & Matrix OK->EXC zero-kill)" "WAVE_921 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_921.exe
 run "wave_902 (Wave 902: winmm Win11 26100 Wine conformance — MCI video window/frames/step, PlaySound GSM610/MP2/MP3)" "WAVE_902 OK" env PIPEWIRE_REMOTE=titania-no-such-server WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania wave_902.exe
 run "wave_916 (Wave 916: Win11 10.0.26100 Oracle Pass 29 parity & GetDesktopWindow HWND parity)" "WAVE_916 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_916.exe
 run "wave_915 (Wave 915: Win11 26100 rpcrt4 + secur32 + schannel conformance + Matrix OK->EXC zero-kill)" "WAVE_915 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_BUNDLED=0 TITANIA_STRICT=1 ../titania wave_915.exe

@@ -610,7 +610,6 @@ HRESULT WINAPI WsCreateError(const WS_ERROR_PROPERTY *properties, ULONG property
         return E_INVALIDARG;
 
     WORD langId = 0x0409;
-    HRESULT origCode = S_OK;
     for (ULONG i = 0; i < propertyCount; ++i) {
         const auto &p = properties[i];
         switch (p.id) {
@@ -620,10 +619,6 @@ HRESULT WINAPI WsCreateError(const WS_ERROR_PROPERTY *properties, ULONG property
                 memcpy(&langId, p.value, sizeof(WORD));
                 break;
             case WS_ERROR_PROPERTY_ORIGINAL_ERROR_CODE:
-                if (p.valueSize != sizeof(HRESULT) || !probe_read(p.value, sizeof(HRESULT)))
-                    return E_INVALIDARG;
-                memcpy(&origCode, p.value, sizeof(HRESULT));
-                break;
             case WS_ERROR_PROPERTY_STRING_COUNT:
                 return E_INVALIDARG;
             default:
@@ -634,7 +629,6 @@ HRESULT WINAPI WsCreateError(const WS_ERROR_PROPERTY *properties, ULONG property
     WS_ERROR *e = new (std::nothrow) WS_ERROR();
     if (!e) return E_OUTOFMEMORY;
     e->langId = langId;
-    e->originalErrorCode = origCode;
     *error = e;
     return S_OK;
 }
@@ -726,7 +720,7 @@ HRESULT WINAPI WsGetErrorProperty(WS_ERROR *error, WS_ERROR_PROPERTY_ID id, void
 HRESULT WINAPI WsSetErrorProperty(WS_ERROR *error, WS_ERROR_PROPERTY_ID id, const void *value, ULONG valueSize) {
     if (!valid_error(error)) return E_INVALIDARG;
     if (id == WS_ERROR_PROPERTY_LANGID) return WS_E_INVALID_OPERATION;
-    if (id == WS_ERROR_PROPERTY_STRING_COUNT) return WS_E_INVALID_OPERATION;
+    if (id == WS_ERROR_PROPERTY_STRING_COUNT) return E_INVALIDARG;
     if (!value || !probe_read(value, valueSize)) return E_INVALIDARG;
     pthread_mutex_lock(&error->lock);
     HRESULT hr = S_OK;
@@ -869,7 +863,7 @@ HRESULT WINAPI WsGetFaultErrorDetail(WS_ERROR *error,
     if (faultDetailDescription->action && probe_xml_string(faultDetailDescription->action)) {
         if (error->faultAction.length > 0 && !xml_str_eq(&error->faultAction, faultDetailDescription->action)) {
             pthread_mutex_unlock(&error->lock);
-            if (readOption == WS_READ_OPTIONAL_POINTER) {
+            if (readOption == WS_READ_OPTIONAL_POINTER || readOption == WS_READ_NILLABLE_POINTER) {
                 if (valueSize < sizeof(void *)) return E_INVALIDARG;
                 void *nullp = nullptr;
                 memcpy(value, &nullp, sizeof(void *));
@@ -895,8 +889,20 @@ HRESULT WINAPI WsGetFaultErrorDetail(WS_ERROR *error,
     if (SUCCEEDED(hr)) hr = WsMoveReader(reader, WS_MOVE_TO_ROOT_ELEMENT, nullptr, nullptr);
     if (SUCCEEDED(hr)) hr = WsReadStartElement(reader, nullptr);
     if (SUCCEEDED(hr)) {
-        hr = WsReadElement(reader, faultDetailDescription->detailElementDescription, readOption,
-                           heap, value, valueSize, nullptr);
+        bool isPtrOpt = (readOption == WS_READ_OPTIONAL_POINTER || readOption == WS_READ_NILLABLE_POINTER);
+        if (isPtrOpt && valueSize >= sizeof(void *)) {
+            void *nullp = nullptr;
+            memcpy(value, &nullp, sizeof(void *));
+        }
+        /* Detail element name must match; even for OPTIONAL/NILLABLE, mismatched or malformed detail fails */
+        BOOL found = FALSE;
+        const WS_ELEMENT_DESCRIPTION *ed = faultDetailDescription->detailElementDescription;
+        WS_XML_STRING emptyNs{ 0, nullptr, nullptr, 0 };
+        hr = WsReadToStartElement(reader, ed->elementLocalName, ed->elementNs ? ed->elementNs : &emptyNs, &found, nullptr);
+        if (SUCCEEDED(hr) && !found) hr = WS_E_INVALID_FORMAT;
+        if (SUCCEEDED(hr)) {
+            hr = WsReadElement(reader, ed, readOption, heap, value, valueSize, nullptr);
+        }
     }
     if (reader) WsFreeReader(reader);
     WsFreeHeap(snapHeap);
@@ -1011,33 +1017,12 @@ HRESULT WINAPI WsCreateFaultFromError(WS_ERROR *error, HRESULT faultErrorCode,
 
 constexpr uint64_t kFileTimeEpochTicks = 504911232000000000ULL; /* 1601-01-01 from 0001-01-01 */
 constexpr uint64_t kMaxDateTimeTicks   = 3155378975999999999ULL; /* 9999-12-31T23:59:59.9999999 */
-constexpr uint64_t kTicksPerSecond     = 10000000ULL;
-
-static int64_t local_utc_offset_seconds() {
-    time_t now = time(nullptr);
-    struct tm lt{};
-    localtime_r(&now, &lt);
-    return (int64_t)lt.tm_gmtoff;
-}
 
 HRESULT WINAPI WsDateTimeToFileTime(const WS_DATETIME *dateTime, FILETIME *fileTime, WS_ERROR *error) {
     if (!probe_read_t(dateTime) || !probe_write_t(fileTime)) return E_INVALIDARG;
     if (dateTime->format > WS_DATETIME_FORMAT_NONE) return E_INVALIDARG;
     uint64_t ticks = dateTime->ticks;
-    if (ticks > kMaxDateTimeTicks) return WS_E_INVALID_FORMAT;
-
-    if (dateTime->format == WS_DATETIME_FORMAT_LOCAL) {
-        int64_t offsetTicks = local_utc_offset_seconds() * (int64_t)kTicksPerSecond;
-        if (offsetTicks > 0) {
-            if (ticks < (uint64_t)offsetTicks) return WS_E_INVALID_FORMAT;
-            ticks -= (uint64_t)offsetTicks;
-        } else if (offsetTicks < 0) {
-            uint64_t add = (uint64_t)(-offsetTicks);
-            if (ticks > kMaxDateTimeTicks - add) return WS_E_INVALID_FORMAT;
-            ticks += add;
-        }
-    }
-    if (ticks < kFileTimeEpochTicks) return WS_E_INVALID_FORMAT;
+    if (ticks > kMaxDateTimeTicks || ticks < kFileTimeEpochTicks) return WS_E_INVALID_FORMAT;
     uint64_t ft = ticks - kFileTimeEpochTicks;
     fileTime->dwLowDateTime = (DWORD)(ft & 0xFFFFFFFFu);
     fileTime->dwHighDateTime = (DWORD)(ft >> 32);

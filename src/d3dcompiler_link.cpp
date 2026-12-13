@@ -710,16 +710,16 @@ bool parse_int_expr(const char *&p, int &out)
     return true;
 }
 
-bool parse_reg_base(const std::string &tok, bool is_ps, int major, uint32_t &reg_type, uint32_t &reg_num)
+bool parse_reg_base(const std::string &tok, bool is_ps, int major, int minor, bool is_rel_base, uint32_t &reg_type, uint32_t &reg_num)
 {
     std::string s = to_lower_ascii(tok);
-    if (s == "opos") { reg_type = 4; reg_num = 0; return true; }
-    if (s == "ofog") { reg_type = 4; reg_num = 1; return true; }
-    if (s == "opts") { reg_type = 4; reg_num = 2; return true; }
-    if (s == "odepth") { reg_type = 9; reg_num = 0; return true; }
-    if (s == "al") { reg_type = 15; reg_num = 0; return true; }
-    if (s == "vpos") { reg_type = 17; reg_num = 0; return true; }
-    if (s == "vface") { reg_type = 17; reg_num = 1; return true; }
+    if (s == "opos") { if (is_ps || major >= 3) return false; reg_type = 4; reg_num = 0; return true; }
+    if (s == "ofog") { if (is_ps || major >= 3) return false; reg_type = 4; reg_num = 1; return true; }
+    if (s == "opts") { if (is_ps || major >= 3) return false; reg_type = 4; reg_num = 2; return true; }
+    if (s == "odepth") { if (!is_ps || major < 2) return false; reg_type = 9; reg_num = 0; return true; }
+    if (s == "al") { if (major < 2 || (is_ps && major == 2 && minor == 0)) return false; reg_type = 15; reg_num = 0; return true; }
+    if (s == "vpos") { if (!is_ps || major < 3) return false; reg_type = 17; reg_num = 0; return true; }
+    if (s == "vface") { if (!is_ps || major < 3) return false; reg_type = 17; reg_num = 1; return true; }
 
     auto parse_num = [&](size_t off, uint32_t &num) {
         if (off >= s.size()) return false;
@@ -730,14 +730,28 @@ bool parse_reg_base(const std::string &tok, bool is_ps, int major, uint32_t &reg
         return true;
     };
 
-    if (s.size() >= 3 && s[0] == 'o' && s[1] == 'c' && parse_num(2, reg_num)) { reg_type = 8; return true; }
-    if (s.size() >= 3 && s[0] == 'o' && s[1] == 'd' && parse_num(2, reg_num)) { reg_type = 5; return true; }
-    if (s.size() >= 3 && s[0] == 'o' && s[1] == 't' && parse_num(2, reg_num)) { reg_type = 6; return true; }
+    if (s.size() >= 3 && s[0] == 'o' && s[1] == 'c' && parse_num(2, reg_num)) {
+        if (!is_ps || major < 2 || (!is_rel_base && reg_num > 3)) return false;
+        reg_type = 8; return true;
+    }
+    if (s.size() >= 3 && s[0] == 'o' && s[1] == 'd' && parse_num(2, reg_num)) {
+        if (is_ps || major >= 3 || reg_num > 1) return false;
+        reg_type = 5; return true;
+    }
+    if (s.size() >= 3 && s[0] == 'o' && s[1] == 't' && parse_num(2, reg_num)) {
+        if (is_ps || major >= 3 || reg_num > 7) return false;
+        reg_type = 6; return true;
+    }
     if (s.size() < 2 || !parse_num(1, reg_num)) return false;
 
     switch (s[0]) {
-    case 'r': reg_type = 0; return true;
-    case 'v': reg_type = 1; return true;
+    case 'r':
+        if (is_ps && major == 1 && reg_num > (uint32_t)(minor <= 3 ? 1 : 5)) return false;
+        if (!is_rel_base && reg_num > 31) return false;
+        reg_type = 0; return true;
+    case 'v':
+        if (!is_rel_base && reg_num > (uint32_t)(is_ps ? (major >= 3 ? 9 : 1) : 15)) return false;
+        reg_type = 1; return true;
     case 'c':
         if (reg_num < 2048) reg_type = 2;
         else if (reg_num < 4096) { reg_type = 11; reg_num -= 2048; }
@@ -745,12 +759,21 @@ bool parse_reg_base(const std::string &tok, bool is_ps, int major, uint32_t &reg
         else { reg_type = 13; reg_num -= 6144; }
         return true;
     case 'a': if (!is_ps && reg_num == 0) { reg_type = 3; return true; } return false;
-    case 't': if (is_ps) { reg_type = 3; return true; } return false;
-    case 'o': if (!is_ps && major >= 3) { reg_type = 6; return true; } return false;
-    case 'i': reg_type = 7; return true;
-    case 's': reg_type = 10; return true;
-    case 'b': reg_type = 14; return true;
-    case 'l': reg_type = 18; return true;
+    case 't':
+        if (!is_ps || major >= 3) return false;
+        if (!is_rel_base && reg_num > (uint32_t)(major == 1 ? (minor <= 3 ? 3 : 5) : 7)) return false;
+        reg_type = 3; return true;
+    case 'o':
+        if (is_ps || major < 3) return false;
+        if (!is_rel_base && reg_num > 11) return false;
+        reg_type = 6; return true;
+    case 'i': if (reg_num > 15) return false; reg_type = 7; return true;
+    case 's':
+        if (major < 2 || (!is_ps && major < 3)) return false;
+        if (reg_num > (uint32_t)(is_ps ? 15 : 3)) return false;
+        reg_type = 10; return true;
+    case 'b': if (reg_num > 15) return false; reg_type = 14; return true;
+    case 'l': if (reg_num > 2047) return false; reg_type = 18; return true;
     case 'p': if (reg_num == 0) { reg_type = 19; return true; } return false;
     default: return false;
     }
@@ -803,7 +826,7 @@ struct asm_operand {
     uint32_t rel_tok = 0;
 };
 
-bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, uint32_t dst_mods, uint32_t dst_shift, asm_operand &out)
+bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, int minor, uint32_t dst_mods, uint32_t dst_shift, asm_operand &out)
 {
     std::string s = raw;
     auto trim = [](std::string &x) {
@@ -819,9 +842,19 @@ bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, u
     bool neg = false, comp = false, log_not = false, is_abs = false;
     uint32_t src_mod = 0;
     if (!is_dst) {
-        if (s.size() >= 2 && s[0] == '1' && s[1] == '-') { comp = true; s = s.substr(2); trim(s); }
-        else if (s[0] == '-') { neg = true; s = s.substr(1); trim(s); }
-        else if (s[0] == '!') { log_not = true; s = s.substr(1); trim(s); }
+        if (s[0] == '1') {
+            size_t k = 1;
+            while (k < s.size() && (s[k] == ' ' || s[k] == '\t')) k++;
+            if (k < s.size() && s[k] == '-') {
+                if (!is_ps || major != 1) return false;
+                comp = true;
+                s = s.substr(k + 1);
+                trim(s);
+                if (s.empty()) return false;
+            }
+        }
+        if (!comp && s[0] == '-') { neg = true; s = s.substr(1); trim(s); }
+        else if (!comp && s[0] == '!') { log_not = true; s = s.substr(1); trim(s); }
         /* Handle |reg| and |reg|.swizzle abs syntax */
         if (s.size() >= 2 && s.front() == '|') {
             size_t bar = s.find('|', 1);
@@ -873,6 +906,9 @@ bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, u
             return false;
         };
         if (!strip_mod(base_part)) strip_mod(tail_part);
+        if (is_abs && major < 3) return false;
+        if (src_mod != 0 && (!is_ps || major != 1)) return false;
+        if (neg && (src_mod == 9 || src_mod == 10)) return false;
     }
 
     /* Allow bare register prefixes (c[0], c[a0.x], v[a0.x], etc.) when [...] index is present */
@@ -884,8 +920,18 @@ bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, u
         }
     }
 
+    /* Pre-scan [...] to know if it uses a relative register (skips reg_num cap per D3D asm rules) */
+    bool rel_has_reg = false;
+    if (lb != std::string::npos) {
+        trim(rel_expr);
+        if (rel_expr.empty()) return false;
+        const char *rp = rel_expr.c_str();
+        int dummy = 0;
+        if (!(parse_int_expr(rp, dummy) && *rp == '\0')) rel_has_reg = true;
+    }
+
     uint32_t reg_type = 0, reg_num = 0;
-    if (!parse_reg_base(base_part, is_ps, major, reg_type, reg_num)) return false;
+    if (!parse_reg_base(base_part, is_ps, major, minor, rel_has_reg, reg_type, reg_num)) return false;
 
     auto apply_reg_offset = [&](int delta) -> bool {
         if (reg_type == 2 || reg_type == 11 || reg_type == 12 || reg_type == 13) {
@@ -903,32 +949,74 @@ bool parse_operand(const std::string &raw, bool is_dst, bool is_ps, int major, u
         return true;
     };
 
+    auto check_reg_cap = [&](uint32_t rt, uint32_t rn) -> bool {
+        switch (rt) {
+        case 0: return (is_ps && major == 1) ? rn <= (uint32_t)(minor <= 3 ? 1 : 5) : rn <= 31;
+        case 1: return rn <= (uint32_t)(is_ps ? (major >= 3 ? 9 : 1) : 15);
+        case 2: case 11: case 12: case 13: return true;
+        case 3: return is_ps ? rn <= (uint32_t)(major == 1 ? (minor <= 3 ? 3 : 5) : 7) : rn == 0;
+        case 5: return rn <= 1;
+        case 6: return rn <= (uint32_t)(major >= 3 ? 11 : 7);
+        case 7: return rn <= 15;
+        case 8: return rn <= 3;
+        case 10: return rn <= (uint32_t)(is_ps ? 15 : 3);
+        case 14: return rn <= 15;
+        case 18: return rn <= 2047;
+        case 19: return rn == 0;
+        default: return false;
+        }
+    };
+
     /* Handle [...] relative addressing or constant expression */
     out.has_rel = false;
     out.rel_tok = 0;
     if (lb != std::string::npos) {
-        trim(rel_expr);
-        if (rel_expr.empty()) return false;
         const char *rp = rel_expr.c_str();
         int const_off = 0;
-        if (parse_int_expr(rp, const_off) && *rp == '\0') {
-            if (!apply_reg_offset(const_off)) return false;
+        if (!rel_has_reg && parse_int_expr(rp, const_off) && *rp == '\0') {
+            if (!apply_reg_offset(const_off) || !check_reg_cap(reg_type, reg_num)) return false;
         } else {
-            /* Register-based relative addressing, e.g., a0.x, a0.w+5, aL */
-            size_t op_pos = rel_expr.find_first_of("+-");
-            std::string rreg = op_pos == std::string::npos ? rel_expr : rel_expr.substr(0, op_pos);
-            trim(rreg);
-            if (op_pos != std::string::npos) {
-                const char *ep = rel_expr.c_str() + op_pos;
-                int add_off = 0;
-                if (!parse_int_expr(ep, add_off) || *ep != '\0') return false;
-                if (!apply_reg_offset(add_off)) return false;
+            /* Only c# (VS), v# (SM3), o# (VS3) support relative addressing; '-' not allowed */
+            bool can_rel = false;
+            if (!is_ps && (reg_type == 2 || reg_type == 11 || reg_type == 12 || reg_type == 13)) can_rel = true;
+            else if (major >= 3 && reg_type == 1) can_rel = true;
+            else if (!is_ps && major >= 3 && reg_type == 6) can_rel = true;
+            if (!can_rel || rel_expr.find('-') != std::string::npos) return false;
+
+            /* Split '+'-separated terms: integer offsets + exactly one index register (a0 / aL) */
+            std::string rreg;
+            int64_t add_off = 0;
+            size_t ti = 0;
+            while (ti <= rel_expr.size()) {
+                size_t plus = rel_expr.find('+', ti);
+                std::string term = (plus == std::string::npos) ? rel_expr.substr(ti) : rel_expr.substr(ti, plus - ti);
+                trim(term);
+                if (term.empty()) return false;
+                if (isdigit((unsigned char)term[0])) {
+                    char *ep = nullptr;
+                    long long v = strtoll(term.c_str(), &ep, 0);
+                    if (ep == term.c_str() || *ep != '\0' || v < 0 || v > 1000000) return false;
+                    add_off += v;
+                    if (add_off > 1000000) return false;
+                } else {
+                    if (!rreg.empty()) return false;
+                    rreg = term;
+                }
+                if (plus == std::string::npos) break;
+                ti = plus + 1;
             }
+            if (rreg.empty()) return false;
+            if (add_off && !apply_reg_offset((int)add_off)) return false;
+
             std::string rbase = rreg, rsw;
             size_t rdot = rreg.find('.');
             if (rdot != std::string::npos) { rbase = rreg.substr(0, rdot); rsw = rreg.substr(rdot + 1); }
             uint32_t rtype = 0, rnum = 0;
-            if (!parse_reg_base(rbase, is_ps, major, rtype, rnum)) return false;
+            if (!parse_reg_base(rbase, is_ps, major, minor, false, rtype, rnum)) return false;
+            if (rtype != 3 && rtype != 15) return false;
+            if (rtype == 3 && is_ps) return false; /* t# is not an address register */
+            if (rtype == 15 && !rsw.empty()) return false; /* aL is scalar: no swizzle */
+            if (rtype == 3 && major == 1 && to_lower_ascii(rsw) != "x") return false; /* vs_1_1 requires a0.x */
             uint32_t sw = 0xE4;
             if (!rsw.empty() && !parse_swizzle(rsw, sw)) return false;
             out.has_rel = true;
@@ -1065,6 +1153,7 @@ HRESULT assemble_sm13(const std::string &src, const char *filename, ID3DBlob_ **
 
         bool coissue = false;
         if (line[0] == '+') {
+            if (!st.has_version || !st.is_ps || st.major != 1) { st.err("coissue only allowed in ps_1_x"); goto fail; }
             coissue = true;
             line = line.substr(1);
             size_t k = 0; while (k < line.size() && (line[k] == ' ' || line[k] == '\t')) k++;
@@ -1074,10 +1163,13 @@ HRESULT assemble_sm13(const std::string &src, const char *filename, ID3DBlob_ **
         bool predicated = false;
         asm_operand pred_op{};
         if (!line.empty() && line[0] == '(') {
+            if (!st.has_version || st.major < 2 || (st.major == 2 && st.minor == 0)) {
+                st.err("predicates require shader model 2_x or 3_0"); goto fail;
+            }
             size_t rp = line.find(')');
             if (rp == std::string::npos) { st.err("unterminated predicate"); goto fail; }
             std::string pstr = line.substr(1, rp - 1);
-            if (!st.has_version || !parse_operand(pstr, false, st.is_ps, st.major, 0, 0, pred_op)) {
+            if (!parse_operand(pstr, false, st.is_ps, st.major, st.minor, 0, 0, pred_op)) {
                 st.err("invalid predicate operand"); goto fail;
             }
             predicated = true;
@@ -1144,7 +1236,7 @@ HRESULT assemble_sm13(const std::string &src, const char *filename, ID3DBlob_ **
             size_t need = (head == "defb") ? 2 : 5;
             if (args.size() != need) { st.err(head + " requires " + std::to_string(need) + " arguments"); goto fail; }
             asm_operand dst{};
-            if (!parse_operand(args[0], true, st.is_ps, st.major, 0, 0, dst)) { st.err("invalid destination in " + head); goto fail; }
+            if (!parse_operand(args[0], true, st.is_ps, st.major, st.minor, 0, 0, dst)) { st.err("invalid destination in " + head); goto fail; }
             uint32_t op = (head == "def") ? 0x51u : (head == "defi") ? 0x30u : 0x2Fu;
             uint32_t plen = (uint32_t)need;
             st.code.push_back(op | (st.major >= 2 ? (plen << 24) : 0));
@@ -1160,10 +1252,17 @@ HRESULT assemble_sm13(const std::string &src, const char *filename, ID3DBlob_ **
                 }
             } else if (head == "defi") {
                 for (int k = 1; k <= 4; k++) {
+                    const char *p = args[k].c_str();
+                    bool neg = false;
+                    if (*p == '-') { neg = true; p++; }
+                    else if (*p == '+') { p++; }
+                    while (*p == ' ' || *p == '\t') p++;
+                    if (!isdigit((unsigned char)*p)) { st.err("invalid int constant"); goto fail; }
                     char *ep = nullptr;
-                    long iv = strtol(args[k].c_str(), &ep, 0);
-                    if (ep == args[k].c_str() || *ep != '\0') { st.err("invalid int constant"); goto fail; }
-                    st.code.push_back((uint32_t)(int32_t)iv);
+                    unsigned long uv = strtoul(p, &ep, 0);
+                    if (ep == p || *ep != '\0') { st.err("invalid int constant"); goto fail; }
+                    int32_t iv = neg ? (int32_t)(0u - (uint32_t)uv) : (int32_t)(uint32_t)uv;
+                    st.code.push_back((uint32_t)iv);
                 }
             } else {
                 std::string bv = to_lower_ascii(args[1]);
@@ -1195,11 +1294,12 @@ HRESULT assemble_sm13(const std::string &src, const char *filename, ID3DBlob_ **
                 return false;
             };
             while (strip_dcl_mod("pp", 2) || strip_dcl_mod("centroid", 4)) {}
+            if (!st.is_ps && dst_mods != 0) { st.err("dcl modifiers not allowed in vertex shader"); goto fail; }
             bool is_sampler = false;
             uint32_t usage_tok = 0;
             if (!parse_dcl_usage(sfx, is_sampler, usage_tok)) { st.err("unknown dcl semantic '" + head + "'"); goto fail; }
             asm_operand dst{};
-            if (!parse_operand(args[0], true, st.is_ps, st.major, dst_mods, 0, dst)) { st.err("invalid dcl register '" + args[0] + "'"); goto fail; }
+            if (!parse_operand(args[0], true, st.is_ps, st.major, st.minor, dst_mods, 0, dst)) { st.err("invalid dcl register '" + args[0] + "'"); goto fail; }
             (void)is_sampler;
             st.code.push_back(31u | (st.major >= 2 ? (2u << 24) : 0));
             st.code.push_back(usage_tok);
@@ -1218,12 +1318,12 @@ HRESULT assemble_sm13(const std::string &src, const char *filename, ID3DBlob_ **
             if (suf == "sat") { dst_mods |= 1; base_op.resize(us); }
             else if (suf == "pp") { dst_mods |= 2; base_op.resize(us); }
             else if (suf == "centroid") { dst_mods |= 4; base_op.resize(us); }
-            else if (suf == "x2") { dst_shift = 1; base_op.resize(us); }
-            else if (suf == "x4") { dst_shift = 2; base_op.resize(us); }
-            else if (suf == "x8") { dst_shift = 3; base_op.resize(us); }
-            else if (suf == "d2") { dst_shift = 15; base_op.resize(us); }
-            else if (suf == "d4") { dst_shift = 14; base_op.resize(us); }
-            else if (suf == "d8") { dst_shift = 13; base_op.resize(us); }
+            else if (suf == "x2" || suf == "x4" || suf == "x8" || suf == "d2" || suf == "d4" || suf == "d8") {
+                if (dst_shift != 0 || !st.is_ps || st.major != 1) { st.err("invalid shift modifier on '" + head + "'"); goto fail; }
+                dst_shift = (suf == "x2") ? 1 : (suf == "x4") ? 2 : (suf == "x8") ? 3 :
+                            (suf == "d2") ? 15 : (suf == "d4") ? 14 : 13;
+                base_op.resize(us);
+            }
             else if (suf == "gt") { cmp_ctrl = 1; base_op.resize(us); }
             else if (suf == "eq") { cmp_ctrl = 2; base_op.resize(us); }
             else if (suf == "ge") { cmp_ctrl = 3; base_op.resize(us); }
@@ -1232,9 +1332,18 @@ HRESULT assemble_sm13(const std::string &src, const char *filename, ID3DBlob_ **
             else if (suf == "le") { cmp_ctrl = 6; base_op.resize(us); }
             else break;
         }
+        if (!st.is_ps && (dst_mods & 6u)) { st.err("invalid vertex shader modifier on '" + head + "'"); goto fail; }
+        if (cmp_ctrl != 0) {
+            if (base_op == "if") base_op = "ifc";
+            else if (base_op == "break") base_op = "breakc";
+        }
 
         const asm_op_info *info = find_asm_op(base_op);
         if (!info) { st.err("unknown instruction '" + head + "'"); goto fail; }
+        if (st.major >= 2 && ((info->op >= 67 && info->op <= 77) || (info->op >= 82 && info->op <= 87) ||
+                              info->op == 89 || info->op == 0xFFFD || base_op == "texcrd")) {
+            st.err("SM1-only instruction '" + head + "' not allowed in SM2+"); goto fail;
+        }
 
         int expected_total = info->dsts + info->srcs;
         if (info->srcs == -1) {
@@ -1260,7 +1369,7 @@ HRESULT assemble_sm13(const std::string &src, const char *filename, ID3DBlob_ **
         for (size_t a = 0; a < args.size(); a++) {
             bool is_dst = ((int)a < info->dsts);
             asm_operand op{};
-            if (!parse_operand(args[a], is_dst, st.is_ps, st.major, is_dst ? dst_mods : 0, is_dst ? dst_shift : 0, op)) {
+            if (!parse_operand(args[a], is_dst, st.is_ps, st.major, st.minor, is_dst ? dst_mods : 0, is_dst ? dst_shift : 0, op)) {
                 st.err("invalid operand '" + args[a] + "'");
                 goto fail;
             }
@@ -3019,7 +3128,8 @@ static WINAPI HRESULT tt_D3DLoadModule(const void *data, SIZE_T size, ID3D11Modu
 {
     if (!module) return E_INVALIDARG;
     *module = nullptr;
-    if (!data || size < 32) return E_INVALIDARG;
+    if (!data || !size) return E_INVALIDARG;
+    if (size < 32) return E_FAIL;
 
     std::vector<dxbc_chunk> cs;
     if (!parse_dxbc(data, size, cs)) return E_FAIL;
@@ -3064,9 +3174,8 @@ static WINAPI HRESULT tt_D3DCreateLinker(ID3D11Linker_ **linker)
 
 static WINAPI HRESULT tt_D3DCreateFunctionLinkingGraph(UINT flags, ID3D11FunctionLinkingGraph_ **graph)
 {
-    if (!graph) return E_INVALIDARG;
+    if (flags != 0 || !graph) return E_INVALIDARG;
     *graph = nullptr;
-    if (flags != 0) return E_INVALIDARG;
     auto *g = new (std::nothrow) FunctionLinkingGraph();
     if (!g) return E_OUTOFMEMORY;
     *graph = static_cast<ID3D11FunctionLinkingGraph_ *>(g);

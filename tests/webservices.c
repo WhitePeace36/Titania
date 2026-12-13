@@ -871,8 +871,14 @@ static void test_round2_regressions(HMODULE hMod) {
     memcpy(badBinTs + 5, &badTicks, 8);
     WS_XML_READER_BINARY_ENCODING bEnc = { { WS_XML_READER_ENCODING_TYPE_BINARY }, NULL, NULL };
     WS_XML_READER_BUFFER_INPUT bIn = { { WS_XML_READER_INPUT_TYPE_BUFFER }, badBinTs, 13 };
-    CHECK(WsSetInput(r, &bEnc.encoding, &bIn.input, NULL, 0, NULL) == WS_E_INVALID_FORMAT,
-          "overflow binary TimeSpan 0xAE should fail with WS_E_INVALID_FORMAT");
+    HRESULT binTsHr = WsSetInput(r, &bEnc.encoding, &bIn.input, NULL, 0, NULL);
+    if (binTsHr == S_OK) {
+        /* Win11 26100 lazily reports binary XML record errors during WsReadNode */
+        binTsHr = WsReadNode(r, NULL); /* <TS> */
+        if (binTsHr == S_OK) binTsHr = WsReadNode(r, NULL); /* overflow TimeSpan 0xAF */
+    }
+    CHECK(binTsHr == WS_E_INVALID_FORMAT,
+          "overflow binary TimeSpan 0xAF should fail with WS_E_INVALID_FORMAT, got 0x%08lx", (unsigned long)binTsHr);
 
     /* M3.2: MTOM message with Content-ID: <root@test> header and binary part containing '>' */
     const char mtomDoc[] =

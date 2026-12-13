@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -36,6 +37,8 @@ static const char kSoap11Ns[] = "http://schemas.xmlsoap.org/soap/envelope/";
 static const char kSoap12Ns[] = "http://www.w3.org/2003/05/soap-envelope";
 static const char kWsa09Ns[]  = "http://schemas.xmlsoap.org/ws/2004/08/addressing";
 static const char kWsa10Ns[]  = "http://www.w3.org/2005/08/addressing";
+static const char kWsaNoneNs[] = "http://schemas.microsoft.com/ws/2005/05/addressing/none";
+static const char kWsa09Anon[] = "http://schemas.xmlsoap.org/ws/2004/08/addressing/role/anonymous";
 
 static const char *envelope_ns(WS_ENVELOPE_VERSION v) {
     if (v == WS_ENVELOPE_VERSION_SOAP_1_1) return kSoap11Ns;
@@ -123,16 +126,30 @@ static HRESULT msg_ensure_header_buffer(WS_MESSAGE *m, WS_ERROR *error) {
     }
     HRESULT hr = WsCreateXmlBuffer(m->heap, nullptr, 0, &m->headerBuffer, error);
     if (FAILED(hr)) return hr;
-    /* Create root <s:Header> container node inside headerBuffer */
+    /* Build full SOAP envelope skeleton: <s:Envelope [xmlns:a="..."] xmlns:s="..."><s:Header/><s:Body/></s:Envelope> */
     WS_XML_WRITER *w = nullptr;
     hr = WsCreateWriter(nullptr, 0, &w, error);
     if (SUCCEEDED(hr)) hr = WsSetOutputToBuffer(w, m->headerBuffer, nullptr, 0, error);
     const char *sNs = envelope_ns(m->envelopeVersion);
-    static const BYTE kS[] = "s", kHdr[] = "Header";
+    const char *aNs = addressing_ns(m->addressingVersion);
+    static const BYTE kS[] = "s", kEnv[] = "Envelope", kHdr[] = "Header", kBody[] = "Body";
     WS_XML_STRING pfx{ 1, (BYTE *)kS, nullptr, 0 };
-    WS_XML_STRING loc{ 6, (BYTE *)kHdr, nullptr, 0 };
+    WS_XML_STRING envLoc{ 8, (BYTE *)kEnv, nullptr, 0 };
+    WS_XML_STRING hdrLoc{ 6, (BYTE *)kHdr, nullptr, 0 };
+    WS_XML_STRING bodyLoc{ 4, (BYTE *)kBody, nullptr, 0 };
     WS_XML_STRING ns{ (ULONG)strlen(sNs), (BYTE *)sNs, nullptr, 0 };
-    if (SUCCEEDED(hr)) hr = WsWriteStartElement(w, sNs[0] ? &pfx : nullptr, &loc, &ns, error);
+    const WS_XML_STRING *usePfx = sNs[0] ? &pfx : nullptr;
+    if (SUCCEEDED(hr)) hr = WsWriteStartElement(w, usePfx, &envLoc, &ns, error);
+    if (SUCCEEDED(hr) && sNs[0] && aNs[0]) {
+        static const BYTE kA[] = "a";
+        WS_XML_STRING pfxA{ 1, (BYTE *)kA, nullptr, 0 };
+        WS_XML_STRING aNsWs{ (ULONG)strlen(aNs), (BYTE *)aNs, nullptr, 0 };
+        hr = WsWriteXmlnsAttribute(w, &pfxA, &aNsWs, FALSE, error);
+    }
+    if (SUCCEEDED(hr)) hr = WsWriteStartElement(w, usePfx, &hdrLoc, &ns, error);
+    if (SUCCEEDED(hr)) hr = WsWriteEndElement(w, error);
+    if (SUCCEEDED(hr)) hr = WsWriteStartElement(w, usePfx, &bodyLoc, &ns, error);
+    if (SUCCEEDED(hr)) hr = WsWriteEndElement(w, error);
     if (SUCCEEDED(hr)) hr = WsWriteEndElement(w, error);
     if (w) WsFreeWriter(w);
     return hr;
@@ -141,7 +158,15 @@ static HRESULT msg_ensure_header_buffer(WS_MESSAGE *m, WS_ERROR *error) {
 static XmlNode *msg_header_root(WS_MESSAGE *m) {
     if (!m->headerBuffer || !m->headerBuffer->bof) return nullptr;
     for (XmlNode *c = m->headerBuffer->bof->firstChild; c; c = c->nextSibling) {
-        if (c->pub.base.nodeType == WS_XML_NODE_TYPE_ELEMENT) return c;
+        if (c->pub.base.nodeType != WS_XML_NODE_TYPE_ELEMENT) continue;
+        if (c->localNameStr == "Envelope") {
+            for (XmlNode *ch = c->firstChild; ch; ch = ch->nextSibling) {
+                if (ch->pub.base.nodeType == WS_XML_NODE_TYPE_ELEMENT && ch->localNameStr == "Header")
+                    return ch;
+            }
+            return nullptr;
+        }
+        return c;
     }
     return nullptr;
 }
@@ -180,6 +205,8 @@ HRESULT WINAPI WsCreateMessage(WS_ENVELOPE_VERSION envelopeVersion,
     if (envelopeVersion < WS_ENVELOPE_VERSION_SOAP_1_1 || envelopeVersion > WS_ENVELOPE_VERSION_NONE)
         return E_INVALIDARG;
     if (addressingVersion < WS_ADDRESSING_VERSION_0_9 || addressingVersion > WS_ADDRESSING_VERSION_TRANSPORT)
+        return E_INVALIDARG;
+    if (envelopeVersion == WS_ENVELOPE_VERSION_NONE && addressingVersion != WS_ADDRESSING_VERSION_TRANSPORT)
         return E_INVALIDARG;
 
     WS_MESSAGE *m = new (std::nothrow) WS_MESSAGE();
@@ -256,6 +283,7 @@ HRESULT WINAPI WsGetMessageProperty(WS_MESSAGE *message, WS_MESSAGE_PROPERTY_ID 
             return S_OK;
         case WS_MESSAGE_PROPERTY_IS_ADDRESSED:
             if (valueSize != sizeof(BOOL)) return E_INVALIDARG;
+            if (message->state == WS_MESSAGE_STATE_EMPTY) return WS_E_INVALID_OPERATION;
             memcpy(value, &message->isAddressed, sizeof(BOOL));
             return S_OK;
         case WS_MESSAGE_PROPERTY_IS_FAULT:
@@ -291,6 +319,15 @@ HRESULT WINAPI WsSetMessageProperty(WS_MESSAGE *message, WS_MESSAGE_PROPERTY_ID 
             if (valueSize != sizeof(ULONG)) return E_INVALIDARG;
             memcpy(&message->maxProcessedHeaders, value, sizeof(ULONG));
             return S_OK;
+        case WS_MESSAGE_PROPERTY_STATE:
+        case WS_MESSAGE_PROPERTY_HEAP:
+        case WS_MESSAGE_PROPERTY_ENVELOPE_VERSION:
+        case WS_MESSAGE_PROPERTY_ADDRESSING_VERSION:
+        case WS_MESSAGE_PROPERTY_HEADER_BUFFER:
+        case WS_MESSAGE_PROPERTY_BODY_READER:
+        case WS_MESSAGE_PROPERTY_BODY_WRITER:
+        case WS_MESSAGE_PROPERTY_IS_ADDRESSED:
+            return (message->state == WS_MESSAGE_STATE_EMPTY) ? WS_E_INVALID_OPERATION : E_INVALIDARG;
         default:
             return E_INVALIDARG;
     }
@@ -333,12 +370,13 @@ HRESULT WINAPI WsSetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
                            WS_WRITE_OPTION writeOption, const void *value, ULONG valueSize,
                            WS_ERROR *error) {
     if (!valid_message(message)) return E_INVALIDARG;
-    if (message->state != WS_MESSAGE_STATE_INITIALIZED) return WS_E_INVALID_OPERATION;
     const char *lname = header_local_name(headerType);
     if (!lname) return E_INVALIDARG;
+    if (message->state != WS_MESSAGE_STATE_INITIALIZED && message->state != WS_MESSAGE_STATE_WRITING)
+        return WS_E_INVALID_OPERATION;
 
     if (message->addressingVersion == WS_ADDRESSING_VERSION_TRANSPORT) {
-        /* Transport addressing stores Action / To out-of-band */
+        /* Transport addressing stores Action / To out-of-band AND in headerBuffer using addressing/none */
         if (headerType == WS_ACTION_HEADER || headerType == WS_TO_HEADER) {
             std::string valStr;
             if (valueType == WS_XML_STRING_TYPE) {
@@ -369,7 +407,37 @@ HRESULT WINAPI WsSetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
             }
             if (headerType == WS_ACTION_HEADER) message->transportAction = valStr;
             else message->transportTo = valStr;
-            return S_OK;
+            /* Also write into headerBuffer with addressing/none namespace */
+            HRESULT hr = msg_ensure_header_buffer(message, error);
+            if (FAILED(hr)) return hr;
+            WS_XML_STRING locWs{ (ULONG)strlen(lname), (BYTE *)lname, nullptr, 0 };
+            WS_XML_STRING nsWs{ (ULONG)strlen(kWsaNoneNs), (BYTE *)kWsaNoneNs, nullptr, 0 };
+            msg_remove_header_nodes(message, &locWs, &nsWs);
+            XmlNode *root = msg_header_root(message);
+            if (root) {
+                WS_XML_WRITER *w = nullptr;
+                hr = WsCreateWriter(nullptr, 0, &w, error);
+                if (SUCCEEDED(hr)) hr = WsSetOutputToBuffer(w, message->headerBuffer, nullptr, 0, error);
+                WS_XML_NODE_POSITION pos{ message->headerBuffer, root };
+                if (SUCCEEDED(hr)) hr = WsSetWriterPosition(w, &pos, error);
+                if (SUCCEEDED(hr)) hr = WsWriteStartElement(w, nullptr, &locWs, &nsWs, error);
+                /* Win11 emits mustUnderstand="1" in headerBuffer even for WS_ENVELOPE_VERSION_NONE */
+                if (SUCCEEDED(hr)) {
+                    const char *sNs = envelope_ns(message->envelopeVersion);
+                    static const BYTE kS[] = "s", kMu[] = "mustUnderstand", kOne[] = "1";
+                    WS_XML_STRING pfxS{ 1, (BYTE *)kS, nullptr, 0 };
+                    WS_XML_STRING muWs{ 14, (BYTE *)kMu, nullptr, 0 };
+                    WS_XML_STRING sNsWs{ (ULONG)strlen(sNs), (BYTE *)sNs, nullptr, 0 };
+                    hr = WsWriteStartAttribute(w, sNs[0] ? &pfxS : nullptr, &muWs, &sNsWs, FALSE, error);
+                    if (SUCCEEDED(hr)) hr = WsWriteCharsUtf8(w, kOne, 1, error);
+                    if (SUCCEEDED(hr)) hr = WsWriteEndAttribute(w, error);
+                }
+                if (SUCCEEDED(hr) && !valStr.empty())
+                    hr = WsWriteCharsUtf8(w, (const BYTE *)valStr.data(), (ULONG)valStr.size(), error);
+                if (SUCCEEDED(hr)) hr = WsWriteEndElement(w, error);
+                if (w) WsFreeWriter(w);
+            }
+            return hr;
         }
         return S_OK;
     }
@@ -394,15 +462,16 @@ HRESULT WINAPI WsSetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
     static const BYTE kA[] = "a";
     WS_XML_STRING pfxA{ 1, (BYTE *)kA, nullptr, 0 };
     if (SUCCEEDED(hr)) hr = WsWriteStartElement(w, &pfxA, &locWs, &nsWs, error);
-    if (SUCCEEDED(hr) && headerType == WS_ACTION_HEADER && message->envelopeVersion != WS_ENVELOPE_VERSION_NONE) {
+    if (SUCCEEDED(hr) && (headerType == WS_ACTION_HEADER || headerType == WS_TO_HEADER) &&
+        message->envelopeVersion != WS_ENVELOPE_VERSION_NONE) {
         const char *sNs = envelope_ns(message->envelopeVersion);
         static const BYTE kS[] = "s", kMu[] = "mustUnderstand", kOne[] = "1";
         WS_XML_STRING pfxS{ 1, (BYTE *)kS, nullptr, 0 };
         WS_XML_STRING muWs{ 14, (BYTE *)kMu, nullptr, 0 };
         WS_XML_STRING sNsWs{ (ULONG)strlen(sNs), (BYTE *)sNs, nullptr, 0 };
-        WsWriteStartAttribute(w, &pfxS, &muWs, &sNsWs, FALSE, error);
-        WsWriteCharsUtf8(w, kOne, 1, error);
-        WsWriteEndAttribute(w, error);
+        hr = WsWriteStartAttribute(w, &pfxS, &muWs, &sNsWs, FALSE, error);
+        if (SUCCEEDED(hr)) hr = WsWriteCharsUtf8(w, kOne, 1, error);
+        if (SUCCEEDED(hr)) hr = WsWriteEndAttribute(w, error);
     }
     if (SUCCEEDED(hr)) {
         if (valueType == WS_ENDPOINT_ADDRESS_TYPE && value && valueSize == sizeof(WS_ENDPOINT_ADDRESS)) {
@@ -419,12 +488,15 @@ HRESULT WINAPI WsSetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
 HRESULT WINAPI WsGetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TYPE valueType,
                            WS_READ_OPTION readOption, WS_HEAP *heap, void *value,
                            ULONG valueSize, WS_ERROR *error) {
-    if (!valid_message(message) || !value || valueSize == 0 || !probe_write(value, valueSize)) return E_INVALIDARG;
-    if (readOption < WS_READ_REQUIRED_VALUE || readOption > WS_READ_NILLABLE_POINTER) return E_INVALIDARG;
-    if (heap && !valid_heap(heap)) return E_INVALIDARG;
-    if (message->state == WS_MESSAGE_STATE_EMPTY) return WS_E_INVALID_OPERATION;
+    if (!valid_message(message)) return E_INVALIDARG;
     const char *lname = header_local_name(headerType);
     if (!lname) return E_INVALIDARG;
+    if (valueType == 0 || readOption < WS_READ_REQUIRED_VALUE || readOption > WS_READ_NILLABLE_POINTER)
+        return E_INVALIDARG;
+    if (readOption == WS_READ_NILLABLE_POINTER || readOption == WS_READ_NILLABLE_VALUE)
+        return E_INVALIDARG;
+    if (heap && !valid_heap(heap)) return E_INVALIDARG;
+    if (message->state == WS_MESSAGE_STATE_EMPTY) return WS_E_INVALID_OPERATION;
 
     WS_HEAP *targetHeap = heap ? heap : message->heap;
 
@@ -433,12 +505,13 @@ HRESULT WINAPI WsGetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
                                  (headerType == WS_TO_HEADER) ? &message->transportTo : nullptr;
         if (!src || src->empty()) {
             if (readOption == WS_READ_OPTIONAL_POINTER) {
-                if (valueSize != sizeof(void *)) return E_INVALIDARG;
+                if (!value || valueSize != sizeof(void *) || !probe_write(value, valueSize)) return E_INVALIDARG;
                 void *np = nullptr; memcpy(value, &np, sizeof(void *));
                 return S_OK;
             }
             return WS_E_INVALID_FORMAT;
         }
+        if (!value || valueSize == 0 || !probe_write(value, valueSize)) return E_INVALIDARG;
         if (valueType == WS_XML_STRING_TYPE) {
             bool isPtr = (readOption == WS_READ_REQUIRED_POINTER || readOption == WS_READ_OPTIONAL_POINTER || readOption == WS_READ_NILLABLE_POINTER);
             if (valueSize != (isPtr ? sizeof(void *) : sizeof(WS_XML_STRING))) return E_INVALIDARG;
@@ -492,12 +565,13 @@ HRESULT WINAPI WsGetHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS_TY
     msg_find_header_nodes(message, &locWs, &nsWs, matches);
     if (matches.empty()) {
         if (readOption == WS_READ_OPTIONAL_POINTER) {
-            if (valueSize != sizeof(void *)) return E_INVALIDARG;
+            if (!value || valueSize != sizeof(void *) || !probe_write(value, valueSize)) return E_INVALIDARG;
             void *np = nullptr; memcpy(value, &np, sizeof(void *));
             return S_OK;
         }
         return WS_E_INVALID_FORMAT;
     }
+    if (!value || valueSize == 0 || !probe_write(value, valueSize)) return E_INVALIDARG;
 
     WS_XML_READER *r = nullptr;
     HRESULT hr = WsCreateReader(nullptr, 0, &r, error);
@@ -525,6 +599,11 @@ HRESULT WINAPI WsRemoveHeader(WS_MESSAGE *message, WS_HEADER_TYPE headerType, WS
     if (message->addressingVersion == WS_ADDRESSING_VERSION_TRANSPORT) {
         if (headerType == WS_ACTION_HEADER) message->transportAction.clear();
         else if (headerType == WS_TO_HEADER) message->transportTo.clear();
+        if (headerType == WS_ACTION_HEADER || headerType == WS_TO_HEADER) {
+            WS_XML_STRING locWs{ (ULONG)strlen(lname), (BYTE *)lname, nullptr, 0 };
+            WS_XML_STRING nsWs{ (ULONG)strlen(kWsaNoneNs), (BYTE *)kWsaNoneNs, nullptr, 0 };
+            return msg_remove_header_nodes(message, &locWs, &nsWs);
+        }
         return S_OK;
     }
     const char *nsStr = addressing_ns(message->addressingVersion);
@@ -639,9 +718,10 @@ HRESULT WINAPI WsRemoveCustomHeader(WS_MESSAGE *message, const WS_XML_STRING *he
 HRESULT WINAPI WsAddMappedHeader(WS_MESSAGE *message, const WS_XML_STRING *headerName,
                                  WS_TYPE valueType, WS_WRITE_OPTION writeOption,
                                  const void *value, ULONG valueSize, WS_ERROR *error) {
-    if (!valid_message(message) || !probe_xml_string(headerName) || !value || !probe_read(value, valueSize))
+    if (!valid_message(message) || !probe_xml_string(headerName))
         return E_INVALIDARG;
     if (message->state != WS_MESSAGE_STATE_INITIALIZED) return WS_E_INVALID_OPERATION;
+    if (!value || !probe_read(value, valueSize)) return E_INVALIDARG;
 
     /* Serialize value to text string */
     WS_XML_WRITER *w = nullptr;
@@ -716,6 +796,7 @@ HRESULT WINAPI WsGetMappedHeader(WS_MESSAGE *message, const WS_XML_STRING *heade
 
 HRESULT WINAPI WsRemoveMappedHeader(WS_MESSAGE *message, const WS_XML_STRING *headerName, WS_ERROR *error) {
     if (!valid_message(message) || !probe_xml_string(headerName)) return E_INVALIDARG;
+    if (message->state == WS_MESSAGE_STATE_EMPTY) return WS_E_INVALID_OPERATION;
     std::string target(headerName->bytes ? (const char *)headerName->bytes : "", headerName->length);
     message->mappedHeaders.erase(
         std::remove_if(message->mappedHeaders.begin(), message->mappedHeaders.end(),
@@ -779,9 +860,17 @@ HRESULT WINAPI WsCheckMustUnderstandHeaders(WS_MESSAGE *message, WS_ERROR *error
     if (FAILED(hr)) return hr;
     hr = WsSetInputToBuffer(r, message->headerBuffer, nullptr, 0, error);
     if (SUCCEEDED(hr)) {
+        const char *aNs = addressing_ns(message->addressingVersion);
         for (XmlNode *c = root->firstChild; c; c = c->nextSibling) {
             if (c->pub.base.nodeType != WS_XML_NODE_TYPE_ELEMENT) continue;
             if (message->understoodHeaders.count(c)) continue;
+            /* Standard WS-Addressing headers (To, Action, etc.) are processed by WWSAPI */
+            if (((aNs[0] && c->nsStr == aNs) ||
+                 (message->addressingVersion == WS_ADDRESSING_VERSION_TRANSPORT && c->nsStr == kWsaNoneNs)) &&
+                (c->localNameStr == "To" || c->localNameStr == "Action" || c->localNameStr == "MessageID" ||
+                 c->localNameStr == "ReplyTo" || c->localNameStr == "RelatesTo" ||
+                 c->localNameStr == "FaultTo" || c->localNameStr == "From"))
+                continue;
             WS_XML_NODE_POSITION pos{ message->headerBuffer, c };
             WsSetReaderPosition(r, &pos, nullptr);
             ULONG attrs = 0;
@@ -839,6 +928,13 @@ HRESULT WINAPI WsInitializeMessage(WS_MESSAGE *message, WS_MESSAGE_INITIALIZATIO
             uid.guid.d4[0] = 0x80;
             for (int i = 1; i < 8; ++i) uid.guid.d4[i] = (BYTE)((s + i * 37) & 0xFFu);
             WsSetHeader(message, WS_MESSAGE_ID_HEADER, WS_UNIQUE_ID_TYPE, WS_WRITE_REQUIRED_VALUE, &uid, sizeof(uid), error);
+            if (message->addressingVersion == WS_ADDRESSING_VERSION_0_9) {
+                WS_ENDPOINT_ADDRESS anon{};
+                std::u16string u16 = utf8_to_utf16(kWsa09Anon, strlen(kWsa09Anon));
+                anon.url.length = (ULONG)u16.size();
+                anon.url.chars = (WCHAR *)u16.data();
+                WsSetHeader(message, WS_REPLY_TO_HEADER, WS_ENDPOINT_ADDRESS_TYPE, WS_WRITE_REQUIRED_VALUE, &anon, sizeof(anon), error);
+            }
         }
     } else if (initialization == WS_REPLY_MESSAGE || initialization == WS_FAULT_MESSAGE) {
         if (initialization == WS_FAULT_MESSAGE) message->isFault = TRUE;
@@ -855,10 +951,15 @@ HRESULT WINAPI WsInitializeMessage(WS_MESSAGE *message, WS_MESSAGE_INITIALIZATIO
 }
 
 HRESULT WINAPI WsAddressMessage(WS_MESSAGE *message, const WS_ENDPOINT_ADDRESS *address, WS_ERROR *error) {
-    if (!valid_message(message) || !probe_read_t(address) || !probe_ws_string(&address->url))
+    if (!valid_message(message)) return E_INVALIDARG;
+    if (message->state != WS_MESSAGE_STATE_INITIALIZED) return WS_E_INVALID_OPERATION;
+    if (!address) {
+        message->isAddressed = TRUE;
+        return S_OK;
+    }
+    if (!probe_read_t(address) || !probe_ws_string(&address->url))
         return E_INVALIDARG;
     if (address->headers && !valid_xmlbuf(address->headers)) return E_INVALIDARG;
-    if (message->state != WS_MESSAGE_STATE_INITIALIZED) return WS_E_INVALID_OPERATION;
 
     HRESULT hr = WsSetHeader(message, WS_TO_HEADER, WS_STRING_TYPE, WS_WRITE_REQUIRED_VALUE,
                              &address->url, sizeof(WS_STRING), error);
@@ -891,18 +992,51 @@ HRESULT WINAPI WsWriteEnvelopeStart(WS_MESSAGE *message, WS_XML_WRITER *writer,
 
     if (message->envelopeVersion != WS_ENVELOPE_VERSION_NONE) {
         const char *sNs = envelope_ns(message->envelopeVersion);
-        static const BYTE kS[] = "s", kEnv[] = "Envelope", kBody[] = "Body";
+        const char *aNs = addressing_ns(message->addressingVersion);
+        static const BYTE kS[] = "s", kA[] = "a", kEnv[] = "Envelope", kHdr[] = "Header", kBody[] = "Body";
         WS_XML_STRING pfxS{ 1, (BYTE *)kS, nullptr, 0 };
+        WS_XML_STRING pfxA{ 1, (BYTE *)kA, nullptr, 0 };
         WS_XML_STRING envWs{ 8, (BYTE *)kEnv, nullptr, 0 };
+        WS_XML_STRING hdrWs{ 6, (BYTE *)kHdr, nullptr, 0 };
         WS_XML_STRING bodyWs{ 4, (BYTE *)kBody, nullptr, 0 };
         WS_XML_STRING sNsWs{ (ULONG)strlen(sNs), (BYTE *)sNs, nullptr, 0 };
+        WS_XML_STRING aNsWs{ (ULONG)strlen(aNs), (BYTE *)aNs, nullptr, 0 };
 
         HRESULT hr = WsWriteStartElement(writer, &pfxS, &envWs, &sNsWs, error);
         if (FAILED(hr)) return hr;
-
+        if (aNs[0]) {
+            /* Explicit xmlns:a before deferred xmlns:s matches Win11 SOAP serialization */
+            hr = WsWriteXmlnsAttribute(writer, &pfxA, &aNsWs, FALSE, error);
+            if (FAILED(hr)) return hr;
+        }
         XmlNode *hdrRoot = msg_header_root(message);
-        if (hdrRoot && hdrRoot->firstChild) {
-            hr = WsWriteXmlBuffer(writer, message->headerBuffer, error);
+        bool hasWireHdr = false;
+        if (hdrRoot) {
+            for (XmlNode *c = hdrRoot->firstChild; c; c = c->nextSibling) {
+                if (message->addressingVersion == WS_ADDRESSING_VERSION_TRANSPORT && c->nsStr == kWsaNoneNs)
+                    continue;
+                hasWireHdr = true;
+                break;
+            }
+        }
+        if (hasWireHdr) {
+            hr = WsWriteStartElement(writer, &pfxS, &hdrWs, &sNsWs, error);
+            if (FAILED(hr)) return hr;
+            WS_XML_READER *hrRdr = nullptr;
+            hr = WsCreateReader(nullptr, 0, &hrRdr, error);
+            if (SUCCEEDED(hr)) hr = WsSetInputToBuffer(hrRdr, message->headerBuffer, nullptr, 0, error);
+            if (SUCCEEDED(hr)) {
+                for (XmlNode *c = hdrRoot->firstChild; c && SUCCEEDED(hr); c = c->nextSibling) {
+                    if (message->addressingVersion == WS_ADDRESSING_VERSION_TRANSPORT && c->nsStr == kWsaNoneNs)
+                        continue;
+                    WS_XML_NODE_POSITION pos{ message->headerBuffer, c };
+                    hr = WsSetReaderPosition(hrRdr, &pos, error);
+                    if (SUCCEEDED(hr)) hr = WsCopyNode(writer, hrRdr, error);
+                }
+            }
+            if (hrRdr) WsFreeReader(hrRdr);
+            if (FAILED(hr)) return hr;
+            hr = WsWriteEndElement(writer, error); /* </s:Header> */
             if (FAILED(hr)) return hr;
         }
         hr = WsWriteStartElement(writer, &pfxS, &bodyWs, &sNsWs, error);
@@ -1370,6 +1504,10 @@ struct WS_CHANNEL {
     WS_XML_READER *activeReader = nullptr;
     std::vector<uint8_t> recvPayload;
     bool nmfPreambleDone = false;
+    std::deque<std::string> sessionDictStorage;
+    std::vector<WS_XML_STRING> sessionDictEntries;
+    WS_XML_DICTIONARY sessionDict{};
+    ULONG sessionDictBytes = 0;
 
     /* Custom channel support */
     bool isCustom = false;
@@ -1495,6 +1633,32 @@ struct ChannelIoScope {
     ~ChannelIoScope() { end(); }
 };
 
+static bool is_session_channel_type(WS_CHANNEL_TYPE t) {
+    return (t & WS_CHANNEL_TYPE_SESSION) != 0;
+}
+
+static uint32_t nmf_mbint31_len(uint32_t v) {
+    uint32_t n = 1;
+    while (v >= 0x80u) { v >>= 7; ++n; }
+    return n;
+}
+
+static bool nmf_parse_mbint31_buf(const BYTE *buf, size_t len, size_t &pos, uint32_t *out) {
+    uint32_t val = 0;
+    for (int shift = 0; shift < 35; shift += 7) {
+        if (pos >= len) return false;
+        BYTE b = buf[pos++];
+        if (shift == 28 && (b & 0xF8u) != 0) return false;
+        val |= (uint32_t)(b & 0x7Fu) << shift;
+        if (!(b & 0x80u)) {
+            if (val > 0x7FFFFFFFu) return false;
+            *out = val;
+            return true;
+        }
+    }
+    return false;
+}
+
 static HRESULT apply_channel_properties(WS_CHANNEL *ch, const WS_CHANNEL_PROPERTY *props, ULONG count, bool atCreate) {
     if (count > 0 && !probe_read_t(props, count)) return E_INVALIDARG;
     for (ULONG i = 0; i < count; ++i) {
@@ -1510,21 +1674,25 @@ static HRESULT apply_channel_properties(WS_CHANNEL *ch, const WS_CHANNEL_PROPERT
                 memcpy(&ch->maxStreamedMsgSize, p.value, sizeof(ULONG));
                 break;
             case WS_CHANNEL_PROPERTY_ENCODING:
-                if (p.valueSize != sizeof(WS_ENCODING)) return E_INVALIDARG;
+                if (!atCreate || p.valueSize != sizeof(WS_ENCODING)) return E_INVALIDARG;
                 memcpy(&ch->encoding, p.value, sizeof(WS_ENCODING));
                 break;
             case WS_CHANNEL_PROPERTY_ENVELOPE_VERSION:
-                if (p.valueSize != sizeof(WS_ENVELOPE_VERSION)) return E_INVALIDARG;
+                if (!atCreate || p.valueSize != sizeof(WS_ENVELOPE_VERSION)) return E_INVALIDARG;
                 memcpy(&ch->envelopeVersion, p.value, sizeof(WS_ENVELOPE_VERSION));
                 break;
             case WS_CHANNEL_PROPERTY_ADDRESSING_VERSION:
-                if (p.valueSize != sizeof(WS_ADDRESSING_VERSION)) return E_INVALIDARG;
+                if (!atCreate || p.valueSize != sizeof(WS_ADDRESSING_VERSION)) return E_INVALIDARG;
                 memcpy(&ch->addressingVersion, p.value, sizeof(WS_ADDRESSING_VERSION));
                 break;
             case WS_CHANNEL_PROPERTY_MAX_SESSION_DICTIONARY_SIZE:
-                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
+                if (!atCreate || !is_session_channel_type(ch->type) || p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
                 memcpy(&ch->maxSessionDictSize, p.value, sizeof(ULONG));
                 break;
+            case WS_CHANNEL_PROPERTY_STATE:
+            case WS_CHANNEL_PROPERTY_CHANNEL_TYPE:
+            case WS_CHANNEL_PROPERTY_IS_SESSION_SHUT_DOWN:
+                return E_INVALIDARG;
             case WS_CHANNEL_PROPERTY_ASYNC_CALLBACK_MODEL:
                 if (p.valueSize != sizeof(WS_CALLBACK_MODEL)) return E_INVALIDARG;
                 memcpy(&ch->asyncCallbackModel, p.value, sizeof(WS_CALLBACK_MODEL));
@@ -1681,6 +1849,10 @@ HRESULT WINAPI WsResetChannel(WS_CHANNEL *channel, WS_ERROR *error) {
     channel->state = WS_CHANNEL_STATE_CREATED;
     channel->isSessionShutDown = FALSE;
     channel->recvPayload.clear();
+    channel->sessionDictStorage.clear();
+    channel->sessionDictEntries.clear();
+    channel->sessionDict = {};
+    channel->sessionDictBytes = 0;
     pthread_mutex_unlock(&channel->lock);
     if (channel->isCustom && channel->customCbs.resetChannelCallback && channel->customInstance)
         return channel->customCbs.resetChannelCallback(channel->customInstance, error);
@@ -1715,7 +1887,9 @@ HRESULT WINAPI WsGetChannelProperty(WS_CHANNEL *channel, WS_CHANNEL_PROPERTY_ID 
         case WS_CHANNEL_PROPERTY_ENCODING: return out_u32((uint32_t)channel->encoding);
         case WS_CHANNEL_PROPERTY_ENVELOPE_VERSION: return out_u32((uint32_t)channel->envelopeVersion);
         case WS_CHANNEL_PROPERTY_ADDRESSING_VERSION: return out_u32((uint32_t)channel->addressingVersion);
-        case WS_CHANNEL_PROPERTY_MAX_SESSION_DICTIONARY_SIZE: return out_u32(channel->maxSessionDictSize);
+        case WS_CHANNEL_PROPERTY_MAX_SESSION_DICTIONARY_SIZE:
+            if (!is_session_channel_type(channel->type)) return E_INVALIDARG;
+            return out_u32(channel->maxSessionDictSize);
         case WS_CHANNEL_PROPERTY_STATE: return out_u32((uint32_t)channel->state);
         case WS_CHANNEL_PROPERTY_ASYNC_CALLBACK_MODEL: return out_u32((uint32_t)channel->asyncCallbackModel);
         case WS_CHANNEL_PROPERTY_IP_VERSION: return out_u32((uint32_t)channel->ipVersion);
@@ -1913,10 +2087,11 @@ HRESULT WINAPI WsOpenChannel(WS_CHANNEL *channel, const WS_ENDPOINT_ADDRESS *end
         if (channel->scheme != WS_URL_SOAPUDP_SCHEME_TYPE) return WS_E_INVALID_ENDPOINT_URL;
         struct addrinfo hints{};
         hints.ai_socktype = SOCK_DGRAM;
-        hints.ai_family = (channel->ipVersion == WS_IP_VERSION_4) ? AF_INET :
-                          (channel->ipVersion == WS_IP_VERSION_6) ? AF_INET6 : AF_UNSPEC;
-        char pbuf[16]; snprintf(pbuf, sizeof(pbuf), "%u", (unsigned)channel->port);
         std::string cleanHost = strip_ipv6_brackets(channel->host);
+        hints.ai_family = (channel->ipVersion == WS_IP_VERSION_4) ? AF_INET :
+                          (channel->ipVersion == WS_IP_VERSION_6) ? AF_INET6 :
+                          (cleanHost.find(':') != std::string::npos ? AF_INET6 : AF_INET);
+        char pbuf[16]; snprintf(pbuf, sizeof(pbuf), "%u", (unsigned)channel->port);
         struct addrinfo *res = nullptr;
         if (getaddrinfo(cleanHost.c_str(), pbuf, &hints, &res) != 0 || !res)
             return WS_E_ENDPOINT_UNREACHABLE;
@@ -1954,7 +2129,9 @@ HRESULT WINAPI WsCloseChannel(WS_CHANNEL *channel, const WS_ASYNC_CONTEXT *async
 
 HRESULT WINAPI WsShutdownSessionChannel(WS_CHANNEL *channel, const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
     if (!valid_channel(channel)) return E_INVALIDARG;
+    if (channel->state == WS_CHANNEL_STATE_FAULTED) return WS_E_OBJECT_FAULTED;
     if (channel->state != WS_CHANNEL_STATE_OPEN) return WS_E_INVALID_OPERATION;
+    if (!is_session_channel_type(channel->type) || channel->isSessionShutDown) return WS_E_INVALID_OPERATION;
     if (channel->isCustom && channel->customCbs.shutdownSessionChannelCallback && channel->customInstance) {
         HRESULT hr = channel->customCbs.shutdownSessionChannelCallback(channel->customInstance, asyncContext, error);
         if (SUCCEEDED(hr)) channel->isSessionShutDown = TRUE;
@@ -1998,6 +2175,8 @@ static HRESULT setup_reader_for_channel(WS_CHANNEL *ch, WS_XML_READER *reader,
         WS_XML_READER_BINARY_ENCODING bin{};
         bin.encoding.encodingType = WS_XML_READER_ENCODING_TYPE_BINARY;
         bin.staticDictionary = get_static_dictionary();
+        if (ch->encoding == WS_ENCODING_XML_BINARY_SESSION_1 && ch->sessionDict.stringCount > 0)
+            bin.dynamicDictionary = &ch->sessionDict;
         return WsSetInput(reader, &bin.encoding, &in.input, nullptr, 0, error);
     }
     if (ch->encoding == WS_ENCODING_RAW) {
@@ -2013,6 +2192,7 @@ static HRESULT setup_reader_for_channel(WS_CHANNEL *ch, WS_XML_READER *reader,
 HRESULT WINAPI WsWriteMessageStart(WS_CHANNEL *channel, WS_MESSAGE *message,
                                    const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
     if (!valid_channel(channel) || !valid_message(message)) return E_INVALIDARG;
+    if (channel->state == WS_CHANNEL_STATE_FAULTED) return WS_E_OBJECT_FAULTED;
     if (channel->state != WS_CHANNEL_STATE_OPEN) return WS_E_INVALID_OPERATION;
     if (channel->isCustom && channel->customCbs.writeMessageStartCallback && channel->customInstance)
         return channel->customCbs.writeMessageStartCallback(channel->customInstance, message, asyncContext, error);
@@ -2246,9 +2426,11 @@ HRESULT WINAPI WsWriteMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
 
     if (channel->binding == WS_TCP_CHANNEL_BINDING) {
         if (channel->sockFd < 0) return WS_E_ENDPOINT_DISCONNECTED;
+        bool hasSessionDictHdr = (channel->encoding == WS_ENCODING_XML_BINARY_SESSION_1);
         std::vector<uint8_t> frame;
         frame.push_back(0x06); /* MC-NMF SizedEnvelopeRecord */
-        nmf_append_mbint31(frame, payloadLen);
+        nmf_append_mbint31(frame, payloadLen + (hasSessionDictHdr ? 1u : 0u));
+        if (hasSessionDictHdr) frame.push_back(0x00); /* 0 new session dictionary bytes */
         if (payloadLen > 0 && payload)
             frame.insert(frame.end(), payload, payload + payloadLen);
         if (!sock_write_all(channel->sockFd, channel->ssl, frame.data(), frame.size(), timeout))
@@ -2269,6 +2451,7 @@ HRESULT WINAPI WsWriteMessageEnd(WS_CHANNEL *channel, WS_MESSAGE *message,
 HRESULT WINAPI WsReadMessageStart(WS_CHANNEL *channel, WS_MESSAGE *message,
                                   const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
     if (!valid_channel(channel) || !valid_message(message)) return E_INVALIDARG;
+    if (channel->state == WS_CHANNEL_STATE_FAULTED) return WS_E_OBJECT_FAULTED;
     if (channel->state != WS_CHANNEL_STATE_OPEN) return WS_E_INVALID_OPERATION;
     if (channel->isCustom && channel->customCbs.readMessageStartCallback && channel->customInstance)
         return channel->customCbs.readMessageStartCallback(channel->customInstance, message, asyncContext, error);
@@ -2316,13 +2499,52 @@ HRESULT WINAPI WsReadMessageStart(WS_CHANNEL *channel, WS_MESSAGE *message,
         }
     }
 
+    const BYTE *xmlData = channel->recvPayload.empty() ? nullptr : channel->recvPayload.data();
+    ULONG xmlLen = (ULONG)channel->recvPayload.size();
+    if (channel->binding == WS_TCP_CHANNEL_BINDING &&
+        channel->encoding == WS_ENCODING_XML_BINARY_SESSION_1 && xmlData && xmlLen > 0) {
+        /* MC-NBFSE: parse leading in-band session dictionary string table */
+        size_t pos = 0;
+        uint32_t dictBytes = 0;
+        if (!nmf_parse_mbint31_buf(xmlData, xmlLen, pos, &dictBytes) || dictBytes > xmlLen - pos) {
+            channel->state = WS_CHANNEL_STATE_FAULTED;
+            return WS_E_INVALID_FORMAT;
+        }
+        size_t dictEnd = pos + dictBytes;
+        while (pos < dictEnd) {
+            uint32_t slen = 0;
+            if (!nmf_parse_mbint31_buf(xmlData, dictEnd, pos, &slen) || slen > dictEnd - pos) {
+                channel->state = WS_CHANNEL_STATE_FAULTED;
+                return WS_E_INVALID_FORMAT;
+            }
+            uint32_t entryCost = nmf_mbint31_len(slen) + slen;
+            if (entryCost > channel->maxSessionDictSize ||
+                channel->sessionDictBytes > channel->maxSessionDictSize - entryCost) {
+                channel->state = WS_CHANNEL_STATE_FAULTED;
+                return WS_E_QUOTA_EXCEEDED;
+            }
+            channel->sessionDictStorage.emplace_back((const char *)xmlData + pos, slen);
+            pos += slen;
+            channel->sessionDictBytes += entryCost;
+            const std::string &stored = channel->sessionDictStorage.back();
+            WS_XML_STRING entry{};
+            entry.length = (ULONG)stored.size();
+            entry.bytes = (BYTE *)stored.data();
+            entry.dictionary = &channel->sessionDict;
+            entry.id = (ULONG)(channel->sessionDictEntries.size() * 2 + 1);
+            channel->sessionDictEntries.push_back(entry);
+        }
+        channel->sessionDict.strings = channel->sessionDictEntries.empty() ? nullptr : channel->sessionDictEntries.data();
+        channel->sessionDict.stringCount = (ULONG)channel->sessionDictEntries.size();
+        xmlData += dictEnd;
+        xmlLen -= (ULONG)dictEnd;
+    }
+
     if (!channel->activeReader) {
         HRESULT hr = WsCreateReader(nullptr, 0, &channel->activeReader, error);
         if (FAILED(hr)) return hr;
     }
-    HRESULT hr = setup_reader_for_channel(channel, channel->activeReader,
-                                          channel->recvPayload.empty() ? nullptr : channel->recvPayload.data(),
-                                          (ULONG)channel->recvPayload.size(), error);
+    HRESULT hr = setup_reader_for_channel(channel, channel->activeReader, xmlData, xmlLen, error);
     if (FAILED(hr)) return hr;
     return WsReadEnvelopeStart(message, channel->activeReader, nullptr, nullptr, error);
 }
@@ -2349,6 +2571,7 @@ HRESULT WINAPI WsSendMessage(WS_CHANNEL *channel, WS_MESSAGE *message,
                              const WS_ASYNC_CONTEXT *asyncContext, WS_ERROR *error) {
     if (!valid_channel(channel) || !valid_message(message) || !probe_read_t(messageDescription))
         return E_INVALIDARG;
+    if (channel->state == WS_CHANNEL_STATE_FAULTED) return WS_E_OBJECT_FAULTED;
 
     HRESULT hr = S_OK;
     if (message->state == WS_MESSAGE_STATE_EMPTY) {
@@ -2519,13 +2742,17 @@ static HRESULT apply_listener_properties(WS_LISTENER *l, const WS_LISTENER_PROPE
         if (!p.value || !probe_read(p.value, p.valueSize)) return E_INVALIDARG;
         switch (p.id) {
             case WS_LISTENER_PROPERTY_LISTEN_BACKLOG:
-                if (p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
+                if (!atCreate || p.valueSize != sizeof(ULONG)) return E_INVALIDARG;
                 memcpy(&l->listenBacklog, p.value, sizeof(ULONG));
                 break;
             case WS_LISTENER_PROPERTY_IP_VERSION:
-                if (p.valueSize != sizeof(WS_IP_VERSION)) return E_INVALIDARG;
+                if (!atCreate || p.valueSize != sizeof(WS_IP_VERSION)) return E_INVALIDARG;
                 memcpy(&l->ipVersion, p.value, sizeof(WS_IP_VERSION));
                 break;
+            case WS_LISTENER_PROPERTY_STATE:
+            case WS_LISTENER_PROPERTY_CHANNEL_TYPE:
+            case WS_LISTENER_PROPERTY_CHANNEL_BINDING:
+                return E_INVALIDARG;
             case WS_LISTENER_PROPERTY_ASYNC_CALLBACK_MODEL:
                 if (p.valueSize != sizeof(WS_CALLBACK_MODEL)) return E_INVALIDARG;
                 memcpy(&l->asyncCallbackModel, p.value, sizeof(WS_CALLBACK_MODEL));
