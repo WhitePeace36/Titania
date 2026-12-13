@@ -1962,8 +1962,9 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
         if (n->r.flags & (4 | 16)) { mem_lock_leave(); *err = 487 /* ERROR_INVALID_ADDRESS */; return NULL; }
         /* AWE MEM_PHYSICAL reservations cannot be committed with VirtualAlloc (use MapUserPhysicalPages) */
         if (n->r.flags & 2) { mem_lock_leave(); *err = ERROR_INVALID_PARAMETER; return NULL; }
+        const bool is_reset = (type & (MEM_RESET | 0x01000000u /* MEM_RESET_UNDO */)) != 0;
         /* File-backed MEM_MAPPED (flags & 32) and MEM_IMAGE views cannot be committed with VirtualAlloc */
-        if (!(type & MEM_RESET) && (n->r.type == 0x1000000 /* MEM_IMAGE */ || (n->r.type == 0x40000 /* MEM_MAPPED */ && (n->r.flags & 32)))) {
+        if (!is_reset && (n->r.type == 0x1000000 /* MEM_IMAGE */ || (n->r.type == 0x40000 /* MEM_MAPPED */ && (n->r.flags & 32)))) {
             mem_lock_leave(); *err = ERROR_ACCESS_DENIED; return NULL;
         }
         if (n->r.type != 0x40000 /* MEM_MAPPED */ && (type & MEM_COMMIT) && !tt_valid_alloc_prot(prot)) {
@@ -1972,17 +1973,18 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
         /* SEC_NO_CHANGE (flags & 1): block protection changes via VirtualAlloc(MEM_COMMIT) on both
          * MEM_MAPPED and SEC_IMAGE views (allowing only committing reserved MEM_MAPPED pages with
          * the view's own alloc_prot). */
-        if (!(type & MEM_RESET) && (n->r.flags & 1) && (n->r.type != 0x40000 /* MEM_MAPPED */ || prot != n->r.alloc_prot)) {
+        if (!is_reset && (n->r.flags & 1) && (n->r.type != 0x40000 /* MEM_MAPPED */ || prot != n->r.alloc_prot)) {
             mem_lock_leave(); *err = ERROR_INVALID_PARAMETER; return NULL;
         }
         /* a view's pages: at most the view's access (FILE_MAP_READ: no write, no FILE_MAP_EXECUTE: no execute).
          * Windows: STATUS_INVALID_PAGE_PROTECTION, ERROR_INVALID_PARAMETER. Bug: PAGE_READWRITE made a shared
          * read-only view writable. */
-        if (n->r.type == 0x40000 /* MEM_MAPPED */ && !(type & MEM_RESET) && mapped_prot_exceeds(n->r.alloc_prot, prot)) {
+        if (n->r.type == 0x40000 /* MEM_MAPPED */ && !is_reset && mapped_prot_exceeds(n->r.alloc_prot, prot)) {
             mem_lock_leave(); *err = ERROR_INVALID_PARAMETER; return NULL;
         }
-        int k = n->r.type == 0x40000 /* MEM_MAPPED */ && !(type & MEM_RESET) ? rview_find(a) : -1;
+        int k = n->r.type == 0x40000 /* MEM_MAPPED */ && !is_reset ? rview_find(a) : -1;
         if (type & MEM_RESET) { madvise(a, size, MADV_DONTNEED); res = a; }
+        else if (type & 0x01000000u /* MEM_RESET_UNDO */) { res = a; }
         else {
             struct slice_t { uint8_t *s; size_t sz; DWORD sp; DWORD old_p; bool old_cow_ro; };
             std::vector<slice_t> slices;
@@ -2055,23 +2057,6 @@ WINAPI void *tt_k32::tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD 
  * co.: Chromium's sandbox reserves thunk memory in its suspended target and patches the target's ntdll; bug: the
  * process handle was ignored and the call changed the caller's own memory). The rights are checked here, on the
  * caller's handle, as Windows does. */
-DWORD tt_vm_target(HANDLE p, DWORD need, pid_t *pid)
-{
-    *pid = 0;
-    if (p == (HANDLE)(LONG_PTR)-1) return 0;
-    tt::Ref o = tt::handle(p, TT_OBJ_PROCESS);
-    if (!o) return ERROR_INVALID_HANDLE;
-    DWORD granted = tt_handle_access(p);
-    if (granted && (granted & need) != need) return ERROR_ACCESS_DENIED;
-    if (tt_process_is_self(o.get())) return 0;
-    if (o->u.process.host) return ERROR_ACCESS_DENIED;
-    extern bool tt_spawn_ended(HANDLE h);
-    if (tt_spawn_ended(p)) return ERROR_ACCESS_DENIED;
-    tt_spawn_wait_setup(p);   /* a child that was just created: once its image and imports are mapped */
-    if (tt_spawn_ended(p)) return ERROR_ACCESS_DENIED;
-    *pid = o->u.process.pid;
-    return 0;
-}
 NTSTATUS tt_vm_target_nt(HANDLE p, DWORD need, pid_t *pid)
 {
     *pid = 0;
@@ -2091,6 +2076,11 @@ NTSTATUS tt_vm_target_nt(HANDLE p, DWORD need, pid_t *pid)
     if (tt_spawn_ended(p)) return (NTSTATUS)0xC000010Au;                      /* STATUS_PROCESS_IS_TERMINATING */
     *pid = o->u.process.pid;
     return 0;
+}
+extern DWORD tt_ntstatus_to_dos_error(NTSTATUS s);
+DWORD tt_vm_target(HANDLE p, DWORD need, pid_t *pid)
+{
+    return tt_ntstatus_to_dos_error(tt_vm_target_nt(p, need, pid));
 }
 NTSTATUS tt_vm_status(DWORD err, int op)
 {
@@ -2307,12 +2297,14 @@ WINAPI BOOL tt_k32::tt_VirtualFree(void *addr, SIZE_T size, DWORD type)
     if (type == MEM_RELEASE && size) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
     NTSTATUS st = tt_virtual_free(addr, size, type);
     if (!st) return TRUE;
-    if (tt_thread_has_teb()) TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = st;
     DWORD err = (st == (NTSTATUS)0xC000000D || st == (NTSTATUS)0xC00000F1 || st == (NTSTATUS)0xC00000F2) ? ERROR_INVALID_PARAMETER :
                 st == (NTSTATUS)0xC0000017 ? ERROR_NOT_ENOUGH_MEMORY : 487 /* ERROR_INVALID_ADDRESS */;
     if (__builtin_expect(tt_debug >= 2, 0))
         trace_vfree_fail(addr, size, type, st, err, __builtin_return_address(0));
-    tt_set_last_error(err);
+    if (tt_thread_has_teb()) {
+        TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = st;
+        tt_set_last_error(err);
+    }
     return FALSE;
 }
 static WINAPI BOOL tt_VirtualFreeEx(HANDLE p, void *a, SIZE_T s, DWORD t)

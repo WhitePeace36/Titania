@@ -2986,8 +2986,10 @@ DWORD job_error(NTSTATUS st)
 BOOL job_bool(NTSTATUS st)
 {
     if (st) {
-        if (tt_thread_has_teb()) TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = st;
-        tt_set_last_error(job_error(st));
+        if (tt_thread_has_teb()) {
+            TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = st;
+            tt_set_last_error(job_error(st));
+        }
         return FALSE;
     }
     return TRUE;

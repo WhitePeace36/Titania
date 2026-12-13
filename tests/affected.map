@@ -778,3 +778,4 @@ src/kernel32_ext.cpp      ^wave_849\b
 src/sync.cpp              ^wave_849\b
 src/spawn.cpp             ^wave_849\b
 src/process_thread.cpp    ^wave_849\b
+src/process_suspend.cpp   ^wave_849\b

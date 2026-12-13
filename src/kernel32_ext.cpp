@@ -2990,6 +2990,7 @@ static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD
         if (!info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
         struct APP_MEMORY_INFORMATION_ { uint64_t AvailableCommit, PrivateCommitUsage, PeakPrivateCommitUsage, TotalCommitUsage; };
         if (size != sizeof(APP_MEMORY_INFORMATION_)) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
+        if (!tt_mem_writable(info, sizeof(APP_MEMORY_INFORMATION_))) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
         static const char *const keys[] = { "VmSize:", "VmPeak:", "RssAnon:", "VmSwap:", "VmRSS:" };
         SIZE_T v[5];
         status_kb_pid(pid, keys, v, 5);

@@ -56,9 +56,11 @@ static WINAPI DWORD tt_RtlNtStatusToDosError(NTSTATUS s)
 /* BaseSetLastNTError: record NTSTATUS in TEB.LastStatusValue and its mapped Win32 error in TEB.LastErrorValue */
 DWORD tt_set_last_nt_error(NTSTATUS s)
 {
-    if (tt_thread_has_teb()) TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = s;
     DWORD e = tt_ntstatus_to_dos_error(s);
-    tt_set_last_error(e);
+    if (tt_thread_has_teb()) {
+        TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = s;
+        tt_set_last_error(e);
+    }
     return e;
 }
 

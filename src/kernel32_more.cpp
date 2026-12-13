@@ -352,10 +352,10 @@ static WINAPI LONG tt_LdrGetDllFullName(HMODULE m, USTRING_ *out)
  * Print Filter): a message passes when its level bits meet Kd_WIN2000_Mask (ERROR, the default) or its component's
  * mask (0 by default), so by default only ERROR-level messages pass. DbgPrint (component -1) is never filtered.
  * A message that passes is formatted with ntdll's _vsnprintf (msvcrt.dll's conversions: %ws, %Z ANSI_STRING,
- * %wZ UNICODE_STRING, %I64d) into 512 bytes and, while PEB.BeingDebugged is set, raised as DBG_PRINTEXCEPTION_C
- * (the debugger's OUTPUT_DEBUG_STRING_EVENT; vectored handlers see it when the debugger does not take it), caught
- * here as Windows' __except does. Without a debugger it goes to the kernel debugger there (none here: nothing is
- * formatted, TITANIA_DEBUG=1 logs every message, filtered or not).
+ * %wZ UNICODE_STRING, %I64d) into 512 bytes and raised as DBG_PRINTEXCEPTION_C (the debugger's
+ * OUTPUT_DEBUG_STRING_EVENT; vectored handlers see it even when PEB.BeingDebugged == 0, matching Win11 24H2),
+ * caught here as Windows' __except does. DbgPrint uses DPFLTR_DEFAULT_ID / DPFLTR_INFO_LEVEL so it stays
+ * filtered when not debugged; TITANIA_DEBUG=1 logs every message, filtered or not.
  * (bug: va_start in this CDECL function was the SysV one: x64 arguments came from an unset register save area,
  * empty strings and a crash for %s; glibc's conversions; and every message was formatted) */
 int tt_dbg_vsnprintf(char *buf, size_t size, const char *fmt, const void *args);   /* msvcrt_printf.cpp */

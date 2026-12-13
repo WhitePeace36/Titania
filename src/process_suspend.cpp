@@ -2241,14 +2241,15 @@ static WINAPI void __attribute__((noreturn)) tt_FreeLibraryAndExitThread(HMODULE
     tt_ExitThread(code);
 }
 
+extern DWORD tt_set_last_nt_error(NTSTATUS s);
 static WINAPI BOOL tt_GetExitCodeThread(HANDLE h, DWORD *code)
 {
-    if (!code) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!code) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
     if (h == (HANDLE)(LONG_PTR)-2) { *code = STILL_ACTIVE; return TRUE; }
     tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
-    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
     if (!tt_process_access_ok(h, 0x0840 /* THREAD_QUERY_LIMITED_INFORMATION | THREAD_QUERY_INFORMATION */)) {
-        tt_set_last_error(ERROR_ACCESS_DENIED);
+        tt_set_last_nt_error((NTSTATUS)0xC0000022);
         return FALSE;
     }
     if (tt_thread_obj_remote(o.get())) { DWORD c; *code = tt_rthread_ended(o.get(), &c) ? c : STILL_ACTIVE; return TRUE; }

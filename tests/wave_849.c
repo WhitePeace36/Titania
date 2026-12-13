@@ -175,6 +175,12 @@ static void test_vm_lsv_and_flags(void)
     CHECK(!VirtualAlloc(NULL, 4096, 0, PAGE_READWRITE) && GetLastError() == ERROR_INVALID_PARAMETER && get_lsv() == 0xC000000Du, "VA zero type -> 87/0xC000000D");
     seed_lsv();
     CHECK(!VirtualAlloc(c, 4096, 0x80000u /* MEM_RESET */ | MEM_COMMIT, PAGE_READWRITE) && GetLastError() == ERROR_INVALID_PARAMETER && get_lsv() == 0xC000000Du, "VA MEM_RESET|MEM_COMMIT -> 87/0xC000000D");
+    /* MEM_RESET_UNDO must not change page protections even when PAGE_NOACCESS is passed */
+    *(volatile DWORD *)c = 0x12345678u;
+    CHECK(VirtualAlloc(c, 4096, 0x01000000u /* MEM_RESET_UNDO */, PAGE_NOACCESS) == c, "VA MEM_RESET_UNDO returns page");
+    *(volatile DWORD *)c = 0x87654321u;
+    CHECK(*(volatile DWORD *)c == 0x87654321u && VirtualQuery(c, &mbi, sizeof mbi) && mbi.Protect == PAGE_READWRITE,
+          "VA MEM_RESET_UNDO leaves RW page readable/writable");
     seed_lsv();
     CHECK(!VirtualAlloc(NULL, 4096, MEM_COMMIT | MEM_RESERVE, 0x7777u) && GetLastError() == ERROR_NOT_SUPPORTED && get_lsv() == 0xC00000BBu, "VA bad protect -> 50/0xC00000BB");
     seed_lsv();
@@ -219,6 +225,10 @@ static void test_proc_cp_job(const WCHAR *self_path)
     HANDLE htSelf = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentThreadId());
     CHECK(htSelf != NULL && get_lsv() == LSV_SENTINEL, "OpenThread(self) preserves LSV");
     if (htSelf) CloseHandle(htSelf);
+    DWORD ec = 0;
+    seed_lsv();
+    CHECK(!GetExitCodeThread((HANDLE)(uintptr_t)0xdeadbeefu, &ec) && GetLastError() == ERROR_INVALID_HANDLE && get_lsv() == 0xC0000008u,
+          "GetExitCodeThread(bogus) -> 6/0xC0000008");
 
     /* CreateProcessW LSV */
     STARTUPINFOW si;
@@ -371,6 +381,9 @@ static void test_dbgstr_xstate_pinfo_seh(void)
         SetLastError(0);
         CHECK(!pGPI(GetCurrentProcess(), 2, small_b, sizeof small_b) && GetLastError() == ERROR_BAD_LENGTH,
               "GetProcessInformation(ProcessAppMemoryInfo, small) -> ERROR_BAD_LENGTH");
+        seed_lsv();
+        CHECK(!pGPI(GetCurrentProcess(), 2, (void *)(uintptr_t)1, sizeof ami) && GetLastError() == ERROR_NOACCESS && get_lsv() == 0xC0000005u,
+              "GetProcessInformation(ProcessAppMemoryInfo, bad ptr) -> 998/0xC0000005");
     }
 
     /* SetThreadStackGuarantee(NULL), IsWow64Process(cur, NULL), IsWow64Process2(cur, NULL, &nm) -> 0xC0000005 */
