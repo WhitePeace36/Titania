@@ -1336,7 +1336,7 @@ tests/wave_895.c          ^wave_895\b
 tests/wave_890.c          ^wave_890\b
 src/wayland_popup.cpp     ^(gdiwl|wlhints|vkwsi|opengl|wave_883|wave_890)\b
 src/user32_input.cpp      ^(keyboard|rawinput|user32_hooks|wave_890)\b
-src/user32_window.cpp     ^(window|winhier|wave_890)\b
+src/user32_window.cpp     ^(window|winhier|wave_890|wave_898)\b
 src/dialog.cpp            ^(dialog|wave_890)\b
 src/combobox.cpp          ^(combobox|wave_890)\b
 src/stdctrls.cpp          ^(window|dialog|combobox|wave_890)\b
@@ -1380,3 +1380,18 @@ src/scrollbar.cpp         ^(user32ext|nonclient|xwindow|wave_896)\b
 src/imm.cpp               ^(ime|xwindow|wave_896)\b
 src/dwmapi_ext.cpp        ^(dwm|wave_867|wave_896)\b
 src/uxtheme_ext.cpp       ^(user32ext|wave_863|wave_896)\b
+
+tests/wave_898.c          ^wave_898\b
+src/user32_misc.cpp       ^(window|xwindow|wave_898)\b
+src/user32_events.cpp     ^(window|wave_898)\b
+src/user32_geom.cpp       ^(window|xwindow|wave_898)\b
+src/user32.cpp            ^(window|xwindow|wave_898)\b
+src/user32_ext.cpp        ^(user32ext|xwindow|wave_898)\b
+src/user32_ui_ext.cpp     ^(p3_ui_core_446|xwindow|wave_898)\b
+src/user32_display.cpp    ^(dpi|display|wave_898)\b
+src/user32_dwm_band_ext.cpp ^(user32_dwm_band_556|wave_898)\b
+src/user32_pointer.cpp    ^(user32_rim_inject_559|wave_898)\b
+src/user32_shell_legacy_ext.cpp ^(user32_shell_legacy_564|wave_898)\b
+src/misc.cpp              ^(dwm|wave_898)\b
+src/shell_ext.cpp         ^(p3_shell_443|wave_898)\b
+src/gdi.cpp               ^(gdi|cursoricon|wave_891|wave_898)\b

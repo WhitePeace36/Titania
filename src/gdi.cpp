@@ -786,17 +786,19 @@ static void default_color_table(int bpp, uint32_t *pal)
  * colour table from RGB values, DIB_PAL_COLORS indexes into the DC's palette, or DIB_PAL_INDICES */
 bool tt_gdi::dib_parse(const BIH *bi, UINT usage, gdi_dc *dc, bool allow_rle, dib_info *d)
 {
-    if (!bi || (uintptr_t)bi < 0x10000 || usage > 2 /* DIB_PAL_INDICES */) return false;
+    if (!bi || (uintptr_t)bi < 0x10000 || usage > 2 /* DIB_PAL_INDICES */ || !tt_mem_readable(bi, sizeof(DWORD))) return false;
     /* BITMAPINFO after a 14-byte BITMAPFILEHEADER is 2-byte aligned: copy header via memcpy */
     DWORD bsz = 0;
     memcpy(&bsz, bi, sizeof bsz);
     long long w, h; unsigned planes, bpp, clr = 0;
     if (bsz == 12) {
+        if (!tt_mem_readable(bi, 12)) return false;
         WORD c[4];
         memcpy(c, (const uint8_t *)bi + 4, sizeof c);
         w = c[0]; h = c[1]; planes = c[2]; bpp = c[3];
         d->compression = 0; d->core = true;
     } else if (bsz >= 40) {
+        if (!tt_mem_readable(bi, sizeof(BIH))) return false;
         BIH hdr;
         memcpy(&hdr, bi, sizeof hdr);
         w = hdr.biWidth; h = hdr.biHeight; planes = hdr.biPlanes; bpp = hdr.biBitCount;
@@ -819,7 +821,9 @@ bool tt_gdi::dib_parse(const BIH *bi, UINT usage, gdi_dc *dc, bool allow_rle, di
     d->w = (int)w; d->h = (int)h; d->bpp = (int)bpp; d->stride = (int)stride;
     const uint8_t *base = (const uint8_t *)bi;
     if (d->compression == 3 || d->compression == 6) {   /* the masks follow BITMAPINFOHEADER (inside V4/V5 headers) */
-        memcpy(d->masks, base + 40, (d->compression == 6 || bsz >= 56) ? 16 : 12);
+        size_t mask_sz = (d->compression == 6 || bsz >= 56) ? 16 : 12;
+        if (!tt_mem_readable(base + 40, mask_sz)) return false;
+        memcpy(d->masks, base + 40, mask_sz);
         d->bitfields = true;
     }
     size_t table = d->core ? 12 : std::max<size_t>(bsz, d->compression == 6 ? 56 : d->compression == 3 ? 52 : 40);
@@ -869,16 +873,18 @@ static WINAPI HGDIOBJ tt_CreateDIBSection(HDC hdc, const BIH *bi, UINT usage, vo
     if (bits) *bits = nullptr;
     dib_info d;
     if (!bi) return nullptr;
-    if ((uintptr_t)bi >= 0x10000) {   /* no width or compressed RLE: NULL and the error unchanged, as Windows */
+    if ((uintptr_t)bi >= 0x10000 && tt_mem_readable(bi, sizeof(DWORD))) {   /* no width or compressed RLE: NULL and the error unchanged, as Windows */
         BIH hdr = {};
         DWORD bsz = 0; memcpy(&bsz, bi, sizeof bsz);
-        if (bsz >= 40) {
+        if (bsz >= 40 && tt_mem_readable(bi, sizeof hdr)) {
             memcpy(&hdr, bi, sizeof hdr);
             if (!hdr.biWidth || hdr.biCompression == 1 || hdr.biCompression == 2) return nullptr;
         }
     }
     if (usage > 1 || (usage == 1 && !gdi_get_dc(hdc)) || !dib_parse(bi, usage, gdi_get_dc(hdc), false, &d)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    if (d.compression == 6 || (d.compression == 3 && usage == 1)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if ((d.compression == 3 || d.compression == 6) && usage == 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (d.compression == 6 && (!d.masks[3] || (d.bpp == 16 && (d.masks[0] | d.masks[1] | d.masks[2] | d.masks[3]) > 0xFFFFu) ||
+        (d.masks[0] & (d.masks[1] | d.masks[2] | d.masks[3])) || (d.masks[1] & (d.masks[2] | d.masks[3])) || (d.masks[2] & d.masks[3]))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     if (!d.core) {
         BIH hdr;
         memcpy(&hdr, bi, sizeof hdr);

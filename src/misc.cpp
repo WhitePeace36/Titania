@@ -3,6 +3,7 @@
  * dbghelp, and a few kernel32/advapi32/msvcrt functions DXVK imports.
  */
 #include "user.h"
+#include "xwindow.h"
 #include "proclist.h"
 #include <sys/ioctl.h>
 #include <linux/fs.h>
@@ -1575,12 +1576,16 @@ static WINAPI LONG tt_DwmGetWindowAttribute(HWND h, DWORD a, void *v, DWORD n)
     if (!a || (a > 39 && a != 1029)) return E_INVALIDARG;
     if (a != 9 && ((a == 5 && n < 16) || (a != 5 && n < 4))) return E_INVALIDARG;
     tt_window *w = tt_window_get(h);
-    if (!w && !dwm_is_desktop(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (LONG)0x80070006; }   /* E_HANDLE */
+    tt_xwin_info xi = {};
+    bool xw = !w && !dwm_is_desktop(h) && tt_xwin_query(h, &xi);
+    if (!w && !dwm_is_desktop(h) && !xw) { tt_set_last_error(ERROR_INVALID_HANDLE); return (LONG)0x80070006; }   /* E_HANDLE */
     if (n && !tt_mem_writable(v, n)) { tt_set_last_error(ERROR_NOACCESS); return (LONG)0x800703e6; }
     if (a == 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */) {
-        if (w && (w->style & 0x40000000u /* WS_CHILD */)) return (LONG)0x80070006;   /* E_HANDLE */
+        if ((w && (w->style & 0x40000000u /* WS_CHILD */)) || (xw && (xi.style & 0x40000000u))) return (LONG)0x80070006;   /* E_HANDLE */
         if (n < 16) return (LONG)0x8007007A;   /* E_NOT_SUFFICIENT_BUFFER */
-        if (w) memcpy(v, &w->rect, 16); else memset(v, 0, 16);
+        if (w) memcpy(v, &w->rect, 16);
+        else if (xw) memcpy(v, &xi.window, 16);
+        else memset(v, 0, 16);
         return S_OK;
     }
     if (a == 5 /* DWMWA_CAPTION_BUTTON_BOUNDS */) {

@@ -649,7 +649,17 @@ static WINAPI BOOL tt_DrawAnimatedRects(HWND hwnd, int idAni, const RECT *lprcFr
 static WINAPI int tt_InternalGetWindowText(HWND hWnd, LPWSTR pString, int cchMaxCount)
 {
     tt_window *w = tt_window_get(hWnd);
-    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (!w) {
+        if (tt_xwin_owner(hWnd, NULL)) {
+            if (!pString || cchMaxCount <= 0) return 0;
+            typedef int (WINAPI *gwt_t)(HWND, LPWSTR, int);
+            static void *slot_;
+            auto fn = u_fn<gwt_t>(&slot_, "user32", "GetWindowTextW");
+            return fn ? fn(hWnd, pString, cchMaxCount) : 0;
+        }
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return 0;
+    }
     if (!pString || cchMaxCount <= 0) return 0;
     if (!w->title) {
         if (!tt_mem_writable(pString, sizeof(WCHAR))) return 0;
@@ -667,7 +677,7 @@ static WINAPI int tt_InternalGetWindowText(HWND hWnd, LPWSTR pString, int cchMax
 static WINAPI HICON tt_InternalGetWindowIcon(HWND hwnd, UINT iconType)
 {
     tt_window *w = tt_window_get(hwnd);
-    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return nullptr; }
+    if (!w) { if (!tt_xwin_owner(hwnd, NULL)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return nullptr; }
     if (iconType == 0 /* ICON_SMALL */ || iconType == 2 /* ICON_SMALL2 */) {
         if (w->icon_small) return w->icon_small;
         if (w->icon_small2) return w->icon_small2;
@@ -758,13 +768,14 @@ static WINAPI BOOL tt_DrawCaption(HWND hwnd, HDC hdc, const RECT *lprect, UINT f
 
 static WINAPI DWORD tt_CalcMenuBar(HWND hwnd, DWORD left, DWORD right, DWORD top, RECT *rect)
 {
-    if (!tt_window_get(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    tt_window *w = tt_window_get(hwnd);
+    if (!w && !tt_xwin_owner(hwnd, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     typedef HMENU (WINAPI *gm_t)(HWND);
     typedef int (WINAPI *gsm_t)(int);
     static void *s1, *s2;
     auto pGm = u_fn<gm_t>(&s1, "user32", "GetMenu");
     auto pGsm = u_fn<gsm_t>(&s2, "user32", "GetSystemMetrics");
-    HMENU m = (hwnd && pGm) ? pGm(hwnd) : nullptr;
+    HMENU m = (w && pGm) ? pGm(hwnd) : nullptr;
     DWORD h = m ? (DWORD)(pGsm ? pGsm(15 /* SM_CYMENU */) : 20) : 0;
     if (rect && tt_mem_writable(rect, sizeof(RECT))) {
         rect->left = (LONG)left;
@@ -893,7 +904,7 @@ static_assert(sizeof(ALTTABINFO_) == 40, "ALTTABINFO layout");
 
 static WINAPI BOOL tt_GetAltTabInfoW(HWND hwnd, int iItem, ALTTABINFO_ *pati, LPWSTR pszItemText, UINT cchItemText)
 {
-    if (!tt_window_get(hwnd)) {
+    if (!tt_window_get(hwnd) && !tt_xwin_owner(hwnd, NULL)) {
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
@@ -924,7 +935,7 @@ static WINAPI BOOL tt_GetAltTabInfoW(HWND hwnd, int iItem, ALTTABINFO_ *pati, LP
     if (pszItemText && cchItemText > 0) {
         HWND target = (iItem >= 0 && (size_t)iItem < items.size()) ? items[(size_t)iItem] : hwnd;
         int cch = cchItemText > 0x7FFFFFFFu ? 0x7FFFFFFF : (int)cchItemText;
-        if (target && tt_window_get(target)) tt_InternalGetWindowText(target, pszItemText, cch);
+        if (target && (tt_window_get(target) || tt_xwin_owner(target, NULL))) tt_InternalGetWindowText(target, pszItemText, cch);
         else if (tt_mem_writable(pszItemText, sizeof(WCHAR))) pszItemText[0] = 0;
     }
     return TRUE;
@@ -951,7 +962,7 @@ static WINAPI UINT tt_GetKBCodePage(void)
 
 static WINAPI DWORD tt_GetListBoxInfo(HWND hwnd)
 {
-    if (!tt_window_get(hwnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (!tt_window_get(hwnd) && !tt_xwin_owner(hwnd, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     typedef LRESULT (WINAPI *sm_t)(HWND, UINT, WPARAM, LPARAM);
     static void *slot_;
     auto pSm = u_fn<sm_t>(&slot_, "user32", "SendMessageW");
@@ -983,7 +994,16 @@ static WINAPI BOOL tt_SetProcessDefaultLayout(DWORD dwDefaultLayout)
 static WINAPI WORD tt_GetWindowWord(HWND hWnd, int nIndex)
 {
     tt_window *w = tt_window_get(hWnd);
-    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (!w) {
+        tt_xwin_info xi = {};
+        if (!tt_user32::foreign(hWnd, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+        switch (nIndex) {
+        case GWL_ID:          return (WORD)(uintptr_t)xi.id;
+        case GWLP_HINSTANCE:  return (WORD)(uintptr_t)xi.instance;
+        case GWLP_HWNDPARENT: return (WORD)(uintptr_t)(xi.parent ? xi.parent : xi.owner);
+        default: tt_set_last_error(ERROR_INVALID_INDEX); return 0;
+        }
+    }
     if (nIndex >= 0) {
         if (!extra_ok(w, nIndex, sizeof(WORD))) {
             tt_set_last_error(ERROR_INVALID_INDEX);
@@ -1474,7 +1494,7 @@ static WINAPI BOOL tt_SetShellWindowEx(HWND hwndShell, HWND hwndListView)
 
 static WINAPI BOOL tt_IsWindowRedirectedForPrint(HWND hwnd)
 {
-    if (!tt_window_get(hwnd)) {
+    if (!tt_window_get(hwnd) && !tt_xwin_owner(hwnd, NULL)) {
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
@@ -1849,7 +1869,7 @@ static WINAPI BOOL tt_ConvertToInterceptWindow(HWND hwnd, BOOL fConvert)
 
 static WINAPI BOOL tt_IsInterceptWindow(HWND hwnd, BOOL *pfIntercept)
 {
-    if (!hwnd || !tt_window_get(hwnd)) {
+    if (!hwnd || (!tt_window_get(hwnd) && !tt_xwin_owner(hwnd, NULL))) {
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }

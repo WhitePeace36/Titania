@@ -1003,11 +1003,12 @@ static WINAPI BOOL tt_RegisterGhostWindow(HWND hwndHung, HWND hwndGhost)
 
 static WINAPI HWND tt_GhostWindowFromHungWindow(HWND hwndHung)
 {
-    tt_window *wHung = get_live_window(hwndHung);
-    if (!wHung) {
+    tt_window *wHung = nullptr;
+    if (!valid_wnd_or_foreign(hwndHung, &wHung, nullptr)) {
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return nullptr;
     }
+    if (!wHung) return nullptr;
     HWND result = nullptr;
     pthread_mutex_lock(&g_u32_sh_lock);
     prune_dead_windows_locked();
@@ -1026,11 +1027,12 @@ static WINAPI HWND tt_GhostWindowFromHungWindow(HWND hwndHung)
 
 static WINAPI HWND tt_HungWindowFromGhostWindow(HWND hwndGhost)
 {
-    tt_window *wGhost = get_live_window(hwndGhost);
-    if (!wGhost) {
+    tt_window *wGhost = nullptr;
+    if (!valid_wnd_or_foreign(hwndGhost, &wGhost, nullptr)) {
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return nullptr;
     }
+    if (!wGhost) return nullptr;
     HWND result = nullptr;
     pthread_mutex_lock(&g_u32_sh_lock);
     prune_dead_windows_locked();

@@ -617,6 +617,14 @@ bool tt_window_set_popup(HWND h, HWND owner, bool on)
         if (w->wl_popup) return true;
         if (!tt_window_popups_free(owner)) return false;
         tt_window *o = tt_window_get(tt_GetAncestor(owner, 2 /* GA_ROOT */));
+        if (w->wl) {
+            tt_gl_window_destroyed(w->hwnd, true);
+            tt_wlhints_destroyed(w);
+            tt_wl_destroy(w->wl);
+            w->wl = NULL;
+            w->wl_parked = false;
+            w->fullscreen = false; w->fs_pending = false; w->fs_req = 0;
+        }
         pthread_mutex_lock(&win_lock);
         w->style = (w->style & ~WS_CHILD) | WS_POPUP;
         w->parent = NULL; w->owner = owner;
@@ -628,6 +636,7 @@ bool tt_window_set_popup(HWND h, HWND owner, bool on)
         if (!w->wl_popup) return true;
         if (w->wl) { tt_wl_destroy(w->wl); w->wl = NULL; }
         w->wl_popup = false;
+        w->fullscreen = false; w->fs_pending = false; w->fs_req = 0;
         pthread_mutex_lock(&win_lock);
         w->style = (w->style & ~WS_POPUP) | WS_CHILD;
         w->parent = owner; w->owner = NULL;

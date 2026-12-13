@@ -383,6 +383,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     if (!tt_is_child(w) && !w->message_only) tt_set_last_error(0);   /* as Windows (oracle): a top-level window past WM_NCCREATE clears the error, also when WM_CREATE fails */
     if (call_wndproc_from(w, WM_CREATE, 0, (LPARAM)&cs, unicode, MAP_CALL) == -1) { destroy_window(w, DESTROY_CREATE_FAILED); return NULL; }
     w->in_create = false;
+    if (w->destroyed) return NULL;
     if (!(tt_is_child_style(style)) && w->owner && (!wcscmp_ci(cls->name, (const WCHAR *)u"#32768") || !wcscmp_ci(cls->name, (const WCHAR *)u"tooltips_class32"))) {
         /* a menu or a tooltip: an xdg_popup of its owner's surface when that is on screen (menus grab the
          * input), else drawn into the owner's surface (TITANIA_XDG_POPUP=0 forces that) */
@@ -393,7 +394,7 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
             w->wl = tt_wl_create_popup(w, o->wl, !wcscmp_ci(cls->name, (const WCHAR *)u"#32768"));
         } else w->overlay = o && o->visible;
     }
-    if (!(tt_is_child_style(style)) && !w->overlay && !w->wl_popup) w->wl = tt_wl_available() ? tt_wl_create_toplevel(w) : NULL;
+    if (!w->wl && !tt_is_child(w) && !w->message_only && !w->overlay && !w->wl_popup) w->wl = tt_wl_available() ? tt_wl_create_toplevel(w) : NULL;
     if (style & WS_MINIMIZE) w->minimized = true;   /* created minimized (Windows), shown so below */
     window_event(EVENT_OBJECT_CREATE_, w);   /* after WM_CREATE, before the size messages and before it is shown (Windows' order) */
     if (w->style & (WS_CHILD | WS_POPUP)) send_create_size(w, false);
@@ -406,6 +407,17 @@ static HWND create_window(DWORD ex, const void *cls_name, const void *title, DWO
     }
     TT_TRACE("CreateWindow %p class=%s style=%#x %dx%d\n", w->hwnd, tt_w2u(cls->name, -1), style, cx, cy);
     if (style & WS_VISIBLE) { w->style &= ~WS_VISIBLE; tt_ShowWindow(w->hwnd, w->minimized ? SW_SHOWMINIMIZED : (style & WS_MAXIMIZE) ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL); }
+    else if (w->wl && w->visible && !w->wl_parked) {
+        /* Shown during WM_CREATE before w->wl existed: sync fullscreen/maximized state and map once. */
+        if (w->maximized) tt_wl_set_maximized(w->wl, true);
+        if (w->minimized) tt_wl_set_minimized(w->wl);
+        bool sized = sync_backend(w);
+        if (!w->destroyed && w->wl && w->visible && !w->wl_parked) {
+            tt_wlhints_before_show(w);
+            tt_wl_show(w->wl, true);
+        }
+        if (sized && !w->destroyed) send_size_move(w);
+    }
     return w->hwnd;
 }
 
@@ -745,6 +757,7 @@ BOOL tt_user32::destroy_window(tt_window *w, destroy_how how)
     { tt_gl_window_destroyed(w->hwnd, false); }   /* its EGL surface, before the Wayland one goes */
     { tt_gdi_window_destroyed(w); }   /* its surface and own DC */
     if (w->wl) { tt_wl_destroy(w->wl); w->wl = NULL; }
+    w->fullscreen = false; w->fs_pending = false; w->fs_req = 0;
     tt_wlhints_destroyed(w);
     {
         HWND expected = h;
@@ -1160,7 +1173,20 @@ void tt_user32::descendants(HWND parent, std::vector<HWND> &out)   /* depth-firs
 static WINAPI HWND tt_GetWindow(HWND h, UINT cmd)
 {
     tt_window *w = tt_window_get(h), *r = NULL;
-    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+    if (!w) {
+        tt_xwin_info xi;
+        if (!foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+        switch (cmd) {
+        case 4: return (HWND)(uintptr_t)xi.owner;                  /* GW_OWNER */
+        case 5: {                                                  /* GW_CHILD */
+            std::vector<xm_win> kids;
+            foreign_children(h, kids);
+            return kids.empty() ? NULL : kids[0].hwnd;
+        }
+        case 0: case 1: case 2: case 3: case 6: return NULL;
+        default: tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL;
+        }
+    }
     pthread_mutex_lock(&win_lock);
     switch (cmd) {
     case 0: r = sibling_edge(w->parent, true); break;              /* GW_HWNDFIRST */
@@ -1177,7 +1203,15 @@ static WINAPI HWND tt_GetWindow(HWND h, UINT cmd)
 }
 static WINAPI HWND tt_GetTopWindow(HWND h)
 {
-    if (h && !tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+    if (h && !tt_window_get(h)) {
+        if (tt_xwin_owner(h, NULL)) {
+            std::vector<xm_win> kids;
+            foreign_children(h, kids);
+            return kids.empty() ? NULL : kids[0].hwnd;
+        }
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return NULL;
+    }
     pthread_mutex_lock(&win_lock);
     tt_window *r = sibling_edge(h, true);
     pthread_mutex_unlock(&win_lock);
@@ -1282,7 +1316,11 @@ void tt_user32::set_zorder(tt_window *w, HWND after)
 /* the topmost visible, enabled window h owns (Windows: the last active one; activation raises it) */
 static WINAPI HWND tt_GetLastActivePopup(HWND h)
 {
-    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+    if (!tt_window_get(h)) {
+        if (tt_xwin_owner(h, NULL)) return h;
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return NULL;
+    }
     std::vector<HWND> tops;
     pthread_mutex_lock(&win_lock);
     sorted_children(NULL, tops);

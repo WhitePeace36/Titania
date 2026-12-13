@@ -583,7 +583,14 @@ static void prop_missing(LPCWSTR n)
 static WINAPI HANDLE tt_GetPropW(HWND h, LPCWSTR n)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return NULL; }
+    if (!w) {
+        if (tt_xwin_owner(h, NULL)) {
+            if (n) { prop_name_touch(n); prop_missing(n); }
+            return NULL;
+        }
+        tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+        return NULL;
+    }
     if (!n) return NULL;
     prop_name_touch(n);
     HANDLE d = NULL;
@@ -640,7 +647,11 @@ struct prop_snap { uintptr_t atom; std::u16string name; HANDLE data; };
 static bool props_snapshot(HWND h, std::vector<prop_snap> &out)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
+    if (!w) {
+        if (tt_xwin_owner(h, NULL)) return true;
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return false;
+    }
     tt::ScopedLock l(prop_lock);
     for (tt_prop *p = w->props; p; p = p->next) {
         prop_snap s = { p->atom, p->name ? std::u16string((const char16_t *)p->name) : u"", p->data };
@@ -716,24 +727,36 @@ static WINAPI int tt_EnumPropsA(HWND h, PROPENUMPROCA_ cb)
  * handle set no error */
 static WINAPI BOOL tt_GetWindowInfo(HWND h, void *wi)
 {
-    tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    tt_window *w = tt_window_get(h);
+    tt_xwin_info xi = {};
+    if (!w && !foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!wi) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
-    uint8_t *b = ((uint8_t*)wi); LONG ox, oy; client_origin(w, &ox, &oy);
-    const LONG ww = w->rect.right - w->rect.left, wh = w->rect.bottom - w->rect.top;
-    RECT wr = { ox - w->client.left, oy - w->client.top, ox - w->client.left + ww, oy - w->client.top + wh };
-    RECT cr = { ox, oy, ox + w->client.right - w->client.left, oy + w->client.bottom - w->client.top };
+    uint8_t *b = ((uint8_t*)wi);
+    RECT wr, cr;
+    DWORD style, exstyle, status;
+    WORD atom;
+    if (w) {
+        LONG ox, oy; client_origin(w, &ox, &oy);
+        const LONG ww = w->rect.right - w->rect.left, wh = w->rect.bottom - w->rect.top;
+        wr = { ox - w->client.left, oy - w->client.top, ox - w->client.left + ww, oy - w->client.top + wh };
+        cr = { ox, oy, ox + w->client.right - w->client.left, oy + w->client.bottom - w->client.top };
+        style = w->style; exstyle = w->exstyle; status = active_hwnd == h; atom = w->cls ? w->cls->atom : 0;
+    } else {
+        wr = xi.window; cr = xi.client;
+        style = xi.style; exstyle = xi.exstyle; status = 0; atom = 0;
+    }
     memcpy(b + 4, &wr, 16); memcpy(b + 20, &cr, 16);
-    *(DWORD *)(b + 36) = w->style; *(DWORD *)(b + 40) = w->exstyle; *(DWORD *)(b + 44) = active_hwnd == h;
+    *(DWORD *)(b + 36) = style; *(DWORD *)(b + 40) = exstyle; *(DWORD *)(b + 44) = status;
     *(UINT *)(b + 48) = (UINT)(cr.left - wr.left);      /* cxWindowBorders */
     *(UINT *)(b + 52) = (UINT)(wr.bottom - cr.bottom);  /* cyWindowBorders */
-    *(WORD *)(b + 56) = w->cls ? w->cls->atom : 0;      /* atomWindowType */
+    *(WORD *)(b + 56) = atom;                           /* atomWindowType */
     *(WORD *)(b + 58) = 0x0400;                         /* wCreatorVersion */
     return TRUE;
 }
 /* TITLEBARINFO (44 bytes): cbSize must be exactly that (Wine; ERROR_INVALID_PARAMETER), nothing written otherwise */
 static WINAPI BOOL tt_GetTitleBarInfo(HWND h, void *ti)
 {
-    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!ti) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     if (*(DWORD *)ti != 44) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     memset((uint8_t *)ti + 4, 0, 40);
@@ -760,8 +783,14 @@ static bool is_groupbox(tt_window *w)
 static HWND child_from_point(HWND parent, POINT pt, UINT flags, bool real)
 {
     tt_window *p = tt_window_get(parent);
-    if (!p) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
-    RECT cr = { 0, 0, p->client.right - p->client.left, p->client.bottom - p->client.top };
+    RECT cr;
+    if (p) {
+        cr = { 0, 0, p->client.right - p->client.left, p->client.bottom - p->client.top };
+    } else {
+        tt_xwin_info xi;
+        if (!foreign(parent, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return NULL; }
+        cr = { 0, 0, xi.client.right - xi.client.left, xi.client.bottom - xi.client.top };
+    }
     if (!pt_in(cr, pt)) return NULL;
     std::vector<HWND> kids;
     pthread_mutex_lock(&win_lock); sorted_children(parent, kids); pthread_mutex_unlock(&win_lock);
@@ -891,7 +920,7 @@ bool tt_user_sub_geometry(HWND h, HWND root, RECT *client, RECT *clip, bool *vis
  * swapchain on it presents to nothing; a swapchain made after the re-parent goes to the host). */
 void tt_user32::sync_toplevel(tt_window *w)
 {
-    if (!w || w->destroyed || w->overlay || w->wl_popup || w->message_only) return;
+    if (!w || w->destroyed || w->in_create || w->overlay || w->wl_popup || w->message_only) return;
     bool foreign = w->parent && w->parent != HWND_MESSAGE && !tt_window_get(w->parent) && tt_xwin_owner(w->parent, NULL);
     bool embedded = tt_is_child(w) && foreign;
     if (embedded && w->wl) {
@@ -907,6 +936,7 @@ void tt_user32::sync_toplevel(tt_window *w)
         tt_wl_destroy(w->wl);
         w->wl = NULL;
         w->wl_parked = false;   /* (a surface made later is shown and hidden again: review 107 R2-L3) */
+        w->fullscreen = false; w->fs_pending = false; w->fs_req = 0;
         if (wl_focus_hwnd == w->hwnd) __atomic_store_n(&wl_focus_hwnd, (HWND)NULL, __ATOMIC_RELAXED);
         pthread_mutex_lock(&input_state_lock);
         if (pointer_window == w) pointer_window = NULL;   /* no leave event comes for the surface that went */
@@ -919,7 +949,11 @@ void tt_user32::sync_toplevel(tt_window *w)
         /* review 107 L1: a top-level window again, also with WS_CHILD left set (SetParent(h, NULL): the desktop's
          * child), or a non-child window under another process's window */
         w->wl = tt_wl_create_toplevel(w);
-        if (w->wl && w->visible) { sync_backend(w); tt_wlhints_before_show(w); tt_wl_show(w->wl, true); }
+        if (w->wl) {
+            if (w->maximized) tt_wl_set_maximized(w->wl, true);
+            if (w->minimized) tt_wl_set_minimized(w->wl);
+            if (w->visible) { sync_backend(w); tt_wlhints_before_show(w); tt_wl_show(w->wl, true); }
+        }
     }
 }
 /* the parent's side (any thread): where the embedded child goes on the toplevel's surface */
@@ -1469,7 +1503,7 @@ static const char *lookup_real_class(HWND h)
 
 static WINAPI UINT tt_RealGetWindowClassW(HWND h, LPWSTR buf, UINT n)
 {
-    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (!tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     if (!n) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     WCHAR tmp[256] = {};
@@ -1498,7 +1532,7 @@ static WINAPI UINT tt_RealGetWindowClassW(HWND h, LPWSTR buf, UINT n)
 
 static WINAPI UINT tt_RealGetWindowClassA(HWND h, LPSTR buf, UINT n)
 {
-    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (!tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     if (!n) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     WCHAR w[256] = {};

@@ -3,6 +3,7 @@
  * in clipboard.cpp.
  */
 #include "user.h"
+#include "xwindow.h"
 #include "kbdlayout.h"
 #include <wctype.h>
 #include <string>
@@ -274,7 +275,7 @@ static WINAPI BOOL tt_SetLayeredWindowAttributes(HWND h, DWORD key, BYTE alpha, 
 static WINAPI BOOL tt_GetLayeredWindowAttributes(HWND h, DWORD *key, BYTE *alpha, DWORD *flags)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!w) { tt_set_last_error(tt_xwin_owner(h, NULL) ? ERROR_INVALID_PARAMETER : ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     /* not layered, not set up, or set up by UpdateLayeredWindow: nothing to tell */
     if (!(w->exstyle & WS_EX_LAYERED_) || w->lw_state != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (key) *key = w->lw_key;
@@ -372,7 +373,7 @@ static WINAPI int tt_GetWindowRgn(HWND h, HANDLE rgn)
 {
     if (!rgn) return 0;
     tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (!w) { if (!tt_xwin_owner(h, NULL)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     pthread_mutex_lock(&tt_wrgn_lock);
     int k = !w->wrgn ? 0 /* ERROR: no window region */ : tt_gdi_region_set(rgn, w->wrgn) ? region_kind(w->wrgn) : 0;
     pthread_mutex_unlock(&tt_wrgn_lock);
@@ -382,7 +383,7 @@ static WINAPI int tt_GetWindowRgnBox(HWND h, RECT *r)
 {
     if (!r) return 0;
     tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (!w) { if (!tt_xwin_owner(h, NULL)) tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     pthread_mutex_lock(&tt_wrgn_lock);
     int k = 0;
     RECT box;
@@ -393,7 +394,7 @@ static WINAPI int tt_GetWindowRgnBox(HWND h, RECT *r)
 }
 static WINAPI BOOL tt_GetWindowDisplayAffinity(HWND h, DWORD *a)
 {
-    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!a) return FALSE;
     *a = 0;
     return TRUE;
@@ -407,12 +408,12 @@ static WINAPI BOOL tt_SetWindowDisplayAffinity(HWND h, DWORD a)
 static WINAPI BOOL tt_IsWindowArranged(HWND h)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
+    if (!w) { if (!tt_xwin_owner(h, NULL)) tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
     if (!w->visible || w->minimized || w->maximized || w->fullscreen || tt_is_child(w)) return FALSE;
     return __atomic_load_n(&w->tiled, __ATOMIC_RELAXED) ? TRUE : FALSE;
 }
 /* drawing helpers: they draw through gdi32, whose device contexts are still placeholders */
-static WINAPI BOOL tt_PrintWindow(HWND h, HDC dc, UINT flags) { (void)dc; (void)flags; return tt_window_get(h) != nullptr; }
+static WINAPI BOOL tt_PrintWindow(HWND h, HDC dc, UINT flags) { (void)dc; (void)flags; return tt_window_get(h) != nullptr || tt_xwin_owner(h, NULL) != 0; }
 
 /* LockWindowUpdate: one window at a time; unlocking repaints it (painting is not suppressed while it
  * is locked: Titania's windows are double-buffered, the final state is what shows) */

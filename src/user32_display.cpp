@@ -993,7 +993,11 @@ static WINAPI int tt_SetThreadDpiHostingBehavior(int v)
 static WINAPI int tt_GetWindowDpiHostingBehavior(HWND h)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return -1; }
+    if (!w) {
+        if (tt_xwin_owner(h, NULL)) return 0;   /* DPI_HOSTING_BEHAVIOR_DEFAULT */
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return -1;
+    }
     return w->dpi_hosting;
 }
 static WINAPI UINT tt_GetDpiForWindow(HWND h)
@@ -1103,10 +1107,15 @@ int tt_user32::MulDiv_(int a, int b, int c)
 static bool phys_map(HWND h, POINT *pt, bool to_phys)
 {
     tt_window *w = tt_window_get(h);
-    if (!w || !pt) { tt_set_last_error(w ? ERROR_INVALID_PARAMETER : ERROR_INVALID_WINDOW_HANDLE); return false; }
-    RECT r = w->rect;
-    if (tt_window *p = tt_window_get(w->parent)) { LONG x, y; client_origin(p, &x, &y); OffsetRect_(&r, x, y); }
-    int mi = window_monitor(w);
+    tt_xwin_info xi = {};
+    bool xw = !w && foreign(h, &xi);
+    if ((!w && !xw) || !pt) { tt_set_last_error((w || xw) ? ERROR_INVALID_PARAMETER : ERROR_INVALID_WINDOW_HANDLE); return false; }
+    RECT r = w ? w->rect : xi.window;
+    if (w) {
+        if (tt_window *p = tt_window_get(w->parent)) { LONG x, y; client_origin(p, &x, &y); OffsetRect_(&r, x, y); }
+    }
+    int mi = w ? window_monitor(w) : xi.monitor;
+    if (mi < 0 || mi >= tt_wl_monitor_count()) mi = 0;
     tt_monitor *m = tt_wl_monitor(mi), *p0 = tt_wl_monitor(0);
     double s = proc_dpi_aware() ? 1.0 : m->scale;
     long lx = m->x - p0->x, ly = m->y - p0->y, px = lround(lx * m->scale), py = lround(ly * m->scale);

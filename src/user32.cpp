@@ -689,18 +689,27 @@ WINAPI int tt_user32::tt_GetClassNameA(HWND h, LPSTR buf, int n)
 /* Get/SetClassLong(Ptr): the GCL_/GCLP_ fields and the class extra bytes (bug: the extra bytes and
  * several fields read 0 and writes were dropped; bad handles did not set an error). `size` is
  * 4 for the Long forms, pointer-sized for the Ptr forms. */
-static bool class_field(HWND h, int idx, int size, tt_window **out)
+static bool class_field(HWND h, int idx, int size, tt_window **out, bool write)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return false; }
+    if (!w) { tt_set_last_error(write && tt_xwin_owner(h, NULL) ? ERROR_ACCESS_DENIED : ERROR_INVALID_WINDOW_HANDLE); return false; }
     if (idx >= 0 && (int64_t)idx + (int64_t)size > (int64_t)w->cls->cls_extra) { tt_set_last_error(1413 /* ERROR_INVALID_INDEX */); return false; }
     *out = w;
     return true;
 }
 static ULONG_PTR get_class_long(HWND h, int idx, int size, bool unicode = true)
 {
-    tt_window *w;
-    if (!class_field(h, idx, size, &w)) return 0;
+    tt_window *w = tt_window_get(h);
+    if (!w && tt_xwin_owner(h, NULL)) {
+        switch (idx) {
+        case -8: case -10: case -12: case -14: case -16: case -18: case -20: case -24: case -26: case -32: case -34:
+            return 0;
+        default:
+            tt_set_last_error(1413 /* ERROR_INVALID_INDEX */);
+            return 0;
+        }
+    }
+    if (!class_field(h, idx, size, &w, false)) return 0;
     tt_class *c = w->cls;
     if (idx >= 0) { ULONG_PTR v = 0; memcpy(&v, c->extra + idx, size); return v; }
     switch (idx) {
@@ -721,7 +730,7 @@ static ULONG_PTR get_class_long(HWND h, int idx, int size, bool unicode = true)
 static ULONG_PTR set_class_long(HWND h, int idx, LONG_PTR v, int size, bool unicode = true)
 {
     tt_window *w;
-    if (!class_field(h, idx, size, &w)) return 0;
+    if (!class_field(h, idx, size, &w, true)) return 0;
     ULONG_PTR o = get_class_long(h, idx, size, unicode);
     tt_class *c = w->cls;
     if (idx >= 0) { memcpy(c->extra + idx, &v, size); return o; }

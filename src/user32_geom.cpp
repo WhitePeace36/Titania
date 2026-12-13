@@ -231,7 +231,10 @@ static WINAPI int tt_MapWindowPoints(HWND from, HWND to, POINT *pts, UINT n)
     HWND desk = tt_GetDesktopWindow();
     tt_window *wf = (from && from != desk) ? tt_window_get(from) : nullptr;
     tt_window *wt = (to && to != desk) ? tt_window_get(to) : nullptr;
-    if ((from && from != desk && !wf) || (to && to != desk && !wt)) {
+    tt_xwin_info xif = {}, xit = {};
+    bool f_ok = !from || from == desk || wf || foreign(from, &xif);
+    bool t_ok = !to || to == desk || wt || foreign(to, &xit);
+    if (!f_ok || !t_ok) {
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return 0;
     }
@@ -240,12 +243,26 @@ static WINAPI int tt_MapWindowPoints(HWND from, HWND to, POINT *pts, UINT n)
         return 0;
     }
     LONG fx = 0, fy = 0, tx = 0, ty = 0;
-    bool frtl = wf && (wf->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */);
-    bool trtl = wt && (wt->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */);
-    LONG fw = wf ? (wf->client.right - wf->client.left) : 0;
-    LONG tw = wt ? (wt->client.right - wt->client.left) : 0;
-    if (wf) client_origin(wf, &fx, &fy);
-    if (wt) client_origin(wt, &tx, &ty);
+    bool frtl = false, trtl = false;
+    LONG fw = 0, tw = 0;
+    if (wf) {
+        client_origin(wf, &fx, &fy);
+        frtl = (wf->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) != 0;
+        fw = wf->client.right - wf->client.left;
+    } else if (from && from != desk) {
+        fx = xif.client.left; fy = xif.client.top;
+        frtl = (xif.exstyle & 0x00400000u) != 0;
+        fw = xif.client.right - xif.client.left;
+    }
+    if (wt) {
+        client_origin(wt, &tx, &ty);
+        trtl = (wt->exstyle & 0x00400000u /* WS_EX_LAYOUTRTL */) != 0;
+        tw = wt->client.right - wt->client.left;
+    } else if (to && to != desk) {
+        tx = xit.client.left; ty = xit.client.top;
+        trtl = (xit.exstyle & 0x00400000u) != 0;
+        tw = xit.client.right - xit.client.left;
+    }
     for (UINT i = 0; i < n; i++) {
         LONG sx = frtl ? (fx + fw - pts[i].x) : (fx + pts[i].x);
         pts[i].x = trtl ? (tx + tw - sx) : (sx - tx);
@@ -724,12 +741,18 @@ static_assert(sizeof(WINDOWPLACEMENT_) == 44);
 static WINAPI BOOL tt_GetWindowPlacement(HWND h, WINDOWPLACEMENT_ *p)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    tt_xwin_info xi = {};
+    if (!w && !foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!p || !tt_mem_writable(p, sizeof *p)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     p->length = sizeof *p; p->flags = 0;
-    p->showCmd = w->minimized ? 2 /* SW_SHOWMINIMIZED */ : w->maximized ? 3 /* SW_SHOWMAXIMIZED */ : 1 /* SW_SHOWNORMAL */;
     p->ptMinPosition = (POINT){ -1, -1 }; p->ptMaxPosition = (POINT){ -1, -1 };
-    p->rcNormalPosition = (w->has_normal_rect && (w->maximized || w->minimized)) ? w->normal_rect : w->rect;
+    if (w) {
+        p->showCmd = w->minimized ? 2 /* SW_SHOWMINIMIZED */ : w->maximized ? 3 /* SW_SHOWMAXIMIZED */ : 1 /* SW_SHOWNORMAL */;
+        p->rcNormalPosition = (w->has_normal_rect && (w->maximized || w->minimized)) ? w->normal_rect : w->rect;
+    } else {
+        p->showCmd = xi.iconic ? 2 /* SW_SHOWMINIMIZED */ : xi.zoomed ? 3 /* SW_SHOWMAXIMIZED */ : 1 /* SW_SHOWNORMAL */;
+        p->rcNormalPosition = xi.window;
+    }
     return TRUE;
 }
 static WINAPI BOOL tt_SetWindowPlacement(HWND h, const WINDOWPLACEMENT_ *p)

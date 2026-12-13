@@ -1645,7 +1645,14 @@ static WINAPI BOOL tt_UnregisterTouchWindow(HWND h)
 static WINAPI BOOL tt_IsTouchWindow(HWND h, ULONG *flags)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!w) {
+        if (tt_xwin_owner(h, NULL)) {
+            if (flags) { ULONG f = 0; memcpy(flags, &f, sizeof f); }
+            return FALSE;
+        }
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
     uint8_t t = __atomic_load_n(&w->touch, __ATOMIC_ACQUIRE);
     if (flags) { ULONG f = t & ~TOUCH_REGISTERED; memcpy(flags, &f, sizeof f); }
     return t != 0;
@@ -1704,7 +1711,7 @@ static WINAPI BOOL tt_SetWindowFeedbackSetting(HWND h, UINT32 type, DWORD flags,
 static WINAPI BOOL tt_GetWindowFeedbackSetting(HWND h, UINT32 type, DWORD flags, UINT32 *size, void *config)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!w && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (type < 1 || type > FEEDBACK_LAST_ || (flags & ~1u /* GWFS_INCLUDE_ANCESTORS */) || !size || *size != sizeof(BOOL)) return no_pointer();
     for (int depth = 0; w && depth < 100; depth++) {   /* bounded: a racing SetParent could show a cycle */
         uint32_t f = __atomic_load_n(&w->feedback, __ATOMIC_ACQUIRE);
@@ -1824,7 +1831,7 @@ static WINAPI BOOL tt_SetGestureConfig(HWND h, DWORD reserved, UINT count, const
 
 static WINAPI BOOL tt_GetGestureConfig(HWND h, DWORD reserved, DWORD flags, UINT *pcount, void *cfg, UINT cb)
 {
-    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (reserved || (flags & ~1u /* GCF_INCLUDE_ANCESTORS */) || cb != sizeof(GestureConfig_) || !pcount)
         return no_pointer();
     UINT count = 0;

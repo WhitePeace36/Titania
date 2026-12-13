@@ -443,8 +443,8 @@ static WINAPI HWND tt_GetTopLevelWindow(HWND hwnd)
 
 static WINAPI BOOL tt_GetWindowBand(HWND hwnd, DWORD *pdwBand)
 {
-    tt_window *w = tt_window_get(hwnd);
-    if (!w) {
+    tt_window *w = nullptr;
+    if (!valid_wnd_or_foreign(hwnd, &w, nullptr)) {
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
@@ -457,7 +457,7 @@ static WINAPI BOOL tt_GetWindowBand(HWND hwnd, DWORD *pdwBand)
         return FALSE;
     }
     DWORD band = ZBID_DESKTOP_;
-    {
+    if (w) {
         tt::ScopedLock l(g_u32_ext_lock);
         auto it = g_window_bands.find(w);
         if (it != g_window_bands.end()) band = it->second;
@@ -468,8 +468,9 @@ static WINAPI BOOL tt_GetWindowBand(HWND hwnd, DWORD *pdwBand)
 
 static WINAPI BOOL tt_GetWindowCompositionAttribute(HWND hwnd, void *pAttrData)
 {
-    tt_window *w = tt_window_get(hwnd);
-    if (!w) {
+    tt_window *w = nullptr;
+    tt_xwin_info xi{};
+    if (!valid_wnd_or_foreign(hwnd, &w, &xi)) {
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
@@ -498,7 +499,7 @@ static WINAPI BOOL tt_GetWindowCompositionAttribute(HWND hwnd, void *pAttrData)
         }
     }
     std::vector<uint8_t> stored;
-    if (tt_user32_get_comp_attr(w, d.Attrib, stored)) {
+    if (w && tt_user32_get_comp_attr(w, d.Attrib, stored)) {
         if (stored.size() > d.cbData) {
             tt_set_last_error(U32_ERR_INSUFFICIENT_BUFFER);
             return FALSE;
@@ -514,7 +515,7 @@ static WINAPI BOOL tt_GetWindowCompositionAttribute(HWND hwnd, void *pAttrData)
         BOOL on = TRUE;
         memcpy(d.pvData, &on, sizeof(on));
     } else if (d.Attrib == 8u /* WCA_EXTENDED_FRAME_BOUNDS */ && d.cbData >= sizeof(RECT)) {
-        RECT r = w->rect;
+        RECT r = w ? w->rect : xi.window;
         memcpy(d.pvData, &r, sizeof(r));
     } else if (d.Attrib == 14u /* WCA_CLOAKED */ && d.cbData >= sizeof(DWORD)) {
         DWORD cloaked = 0u;
@@ -525,8 +526,7 @@ static WINAPI BOOL tt_GetWindowCompositionAttribute(HWND hwnd, void *pAttrData)
 
 static WINAPI BOOL tt_GetWindowCompositionInfo(HWND hwnd, void *pCompInfo)
 {
-    tt_window *w = tt_window_get(hwnd);
-    if (!w) {
+    if (!valid_wnd_or_foreign(hwnd, nullptr, nullptr)) {
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
@@ -558,8 +558,9 @@ static WINAPI BOOL tt_GetWindowCompositionInfo(HWND hwnd, void *pCompInfo)
 
 static WINAPI BOOL tt_GetWindowMinimizeRect(HWND hwnd, RECT *lprc)
 {
-    tt_window *w = tt_window_get(hwnd);
-    if (!w) {
+    tt_window *w = nullptr;
+    tt_xwin_info xi{};
+    if (!valid_wnd_or_foreign(hwnd, &w, &xi)) {
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
@@ -571,7 +572,9 @@ static WINAPI BOOL tt_GetWindowMinimizeRect(HWND hwnd, RECT *lprc)
         tt_set_last_error(U32_ERR_NOACCESS);
         return FALSE;
     }
-    RECT m = tt_user32::monitor_rect(tt_user32::window_monitor(w));
+    int mi = w ? tt_user32::window_monitor(w) : xi.monitor;
+    if (mi < 0 || mi >= tt_wl_monitor_count()) mi = 0;
+    RECT m = tt_user32::monitor_rect(mi);
     int64_t bar_h = 40;
     int64_t btn_w = 160;
     int64_t mw = (int64_t)m.right - (int64_t)m.left;
@@ -607,13 +610,13 @@ static WINAPI HANDLE tt_GetWindowProcessHandle(HWND hwnd, DWORD dwDesiredAccess)
 
 static WINAPI BOOL tt_IsInDesktopWindowBand(HWND hwnd)
 {
-    tt_window *w = tt_window_get(hwnd);
-    if (!w) {
+    tt_window *w = nullptr;
+    if (!valid_wnd_or_foreign(hwnd, &w, nullptr)) {
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
     DWORD band = ZBID_DESKTOP_;
-    {
+    if (w) {
         tt::ScopedLock l(g_u32_ext_lock);
         auto it = g_window_bands.find(w);
         if (it != g_window_bands.end()) band = it->second;
@@ -957,7 +960,7 @@ static WINAPI BOOL tt_DwmWindowNotificationsEnabled(void)
 static WINAPI BOOL tt_IsServerSideWindow(HWND hwnd)
 {
     if (hwnd == desktop_hwnd()) return TRUE;
-    if (!tt_window_get(hwnd)) {
+    if (!valid_wnd_or_foreign(hwnd, nullptr, nullptr)) {
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
@@ -971,12 +974,12 @@ static WINAPI BOOL tt_IsThreadDesktopComposited(void)
 
 static WINAPI BOOL tt_IsWindowInDestroy(HWND hwnd)
 {
-    tt_window *w = tt_window_get(hwnd);
-    if (!w) {
+    tt_window *w = nullptr;
+    if (!valid_wnd_or_foreign(hwnd, &w, nullptr)) {
         tt_set_last_error(U32_ERR_INVALID_WINDOW_HANDLE);
         return FALSE;
     }
-    return (w->destroying || w->destroyed) ? TRUE : FALSE;
+    return (w && (w->destroying || w->destroyed)) ? TRUE : FALSE;
 }
 
 static WINAPI BOOL tt_MapPointsByVisualIdentifier(HWND hwnd, const U32_GUID_ *pVisualId,

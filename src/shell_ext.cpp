@@ -6,6 +6,7 @@
  * feature is switched off (no visual styles, no accessibility clients).
  */
 #include "user.h"
+#include "xwindow.h"
 #include "nls.h"
 #include "com.h"
 #include "com_server.h"
@@ -3885,7 +3886,11 @@ extern "C" void tt_shell_window_destroyed(HWND h)
 static WINAPI HANDLE tt_GetWindowTheme(HWND w)
 {
     tt_window *win = w ? tt_window_get(w) : nullptr;
-    if (!win) { tt_set_last_error(0x80070006u /* E_HANDLE */); return nullptr; }
+    if (!win) {
+        if (w && tt_xwin_owner(w, nullptr)) return nullptr;
+        tt_set_last_error(0x80070006u /* E_HANDLE */);
+        return nullptr;
+    }
     tt::ScopedLock l(ux_theme_lock);
     for (size_t i = 0; i < ux_win_themes.size();) {
         if (tt_window_get(ux_win_themes[i].hwnd) != ux_win_themes[i].win) {
@@ -4384,11 +4389,12 @@ public:
     HRESULT WINAPI Invoke(LONG, const GUID *, DWORD, WORD, void *, AccVar_ *, void *, UINT *) override { return E_NOTIMPL_; }
 
     /* IAccessible */
+    static bool acc_valid_hwnd(HWND h) { return h && (tt_window_get(h) || tt_xwin_owner(h, nullptr)); }
     HRESULT WINAPI get_accParent(IDispatch_acc **ppdispParent) override
     {
         if (!ppdispParent) return E_POINTER;
         *ppdispParent = nullptr;
-        if (!tt_window_get(hwnd_)) return E_FAIL;
+        if (!acc_valid_hwnd(hwnd_)) return E_FAIL;
         if (objid_ != OBJID_WINDOW_) {
             StdAccessible *p = new (std::nothrow) StdAccessible(hwnd_, OBJID_WINDOW_);
             if (!p) return E_OUTOFMEMORY;
@@ -4399,7 +4405,7 @@ public:
         static void *slot_;
         auto pGetParent = (gp_t)tt_cached_builtin(&slot_, "user32", "GetParent");
         HWND parent = pGetParent ? pGetParent(hwnd_) : nullptr;
-        if (!parent || !tt_window_get(parent)) return S_FALSE;
+        if (!acc_valid_hwnd(parent)) return S_FALSE;
         StdAccessible *p = new (std::nothrow) StdAccessible(parent, OBJID_WINDOW_);
         if (!p) return E_OUTOFMEMORY;
         *ppdispParent = p;
@@ -4408,7 +4414,7 @@ public:
     HRESULT WINAPI get_accChildCount(LONG *pcountChildren) override
     {
         if (!pcountChildren || !tt_mem_writable(pcountChildren, sizeof(LONG))) return E_POINTER;
-        if (!tt_window_get(hwnd_)) { *pcountChildren = 0; return E_FAIL; }
+        if (!acc_valid_hwnd(hwnd_)) { *pcountChildren = 0; return E_FAIL; }
         *pcountChildren = (LONG)acc_direct_children(hwnd_).size();
         return S_OK;
     }
@@ -4424,7 +4430,7 @@ public:
         if (!pszName || !tt_mem_writable(pszName, sizeof(void *))) return E_POINTER;
         *pszName = nullptr;
         if (!is_self(varID)) return E_INVALIDARG_;
-        if (!tt_window_get(hwnd_)) return E_FAIL;
+        if (!acc_valid_hwnd(hwnd_)) return E_FAIL;
         typedef int (WINAPI *gwtl_t)(HWND);
         typedef int (WINAPI *gwt_t)(HWND, WCHAR *, int);
         static void *s1_, *s2_;
@@ -4477,7 +4483,7 @@ public:
         if (!pvarState) return E_POINTER;
         AccVar_ v = {};
         if (!is_self(varID)) { memcpy(pvarState, &v, sizeof v); return E_INVALIDARG_; }
-        if (!tt_window_get(hwnd_)) { memcpy(pvarState, &v, sizeof v); return E_FAIL; }
+        if (!acc_valid_hwnd(hwnd_)) { memcpy(pvarState, &v, sizeof v); return E_FAIL; }
         typedef BOOL (WINAPI *b_h_t)(HWND);
         static void *s1_, *s2_;
         auto pVis = (b_h_t)tt_cached_builtin(&s1_, "user32", "IsWindowVisible");
@@ -4508,7 +4514,7 @@ public:
         if (!pszKeyboardShortcut || !tt_mem_writable(pszKeyboardShortcut, sizeof(void *))) return E_POINTER;
         *pszKeyboardShortcut = nullptr;
         if (!is_self(varID)) return E_INVALIDARG_;
-        if (!tt_window_get(hwnd_)) return E_FAIL;
+        if (!acc_valid_hwnd(hwnd_)) return E_FAIL;
         if (!acc_is_accel_control(hwnd_)) return S_FALSE;
         typedef int (WINAPI *gwtl_t)(HWND);
         typedef int (WINAPI *gwt_t)(HWND, WCHAR *, int);
@@ -4575,7 +4581,7 @@ public:
         if (!pxLeft || !pyTop || !pcxWidth || !pcyHeight) return E_POINTER;
         *pxLeft = *pyTop = *pcxWidth = *pcyHeight = 0;
         if (!is_self(varID)) return E_INVALIDARG_;
-        if (!tt_window_get(hwnd_)) return E_FAIL;
+        if (!acc_valid_hwnd(hwnd_)) return E_FAIL;
         if (objid_ == OBJID_CLIENT_) {
             typedef BOOL (WINAPI *gcr_t)(HWND, RECT *);
             typedef BOOL (WINAPI *cts_t)(HWND, POINT *);
@@ -4614,7 +4620,7 @@ public:
     {
         if (!pvarID) return E_POINTER;
         AccVar_ v = {};
-        if (!tt_window_get(hwnd_)) { memcpy(pvarID, &v, sizeof v); return E_FAIL; }
+        if (!acc_valid_hwnd(hwnd_)) { memcpy(pvarID, &v, sizeof v); return E_FAIL; }
         typedef BOOL (WINAPI *gwr_t)(HWND, RECT *);
         static void *slot_;
         auto pGwr = (gwr_t)tt_cached_builtin(&slot_, "user32", "GetWindowRect");
@@ -4972,7 +4978,7 @@ static WINAPI HRESULT tt_CreateStdAccessibleObject(HWND hwnd, LONG idObject, con
     if (!ppvObject || !tt_mem_writable(ppvObject, sizeof(void *))) return E_INVALIDARG_;
     *ppvObject = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
-    if (!hwnd || !tt_window_get(hwnd)) {
+    if (!hwnd || (!tt_window_get(hwnd) && !tt_xwin_owner(hwnd, nullptr))) {
         if (idObject != 0) tt_set_last_error(1400u /* ERROR_INVALID_WINDOW_HANDLE */);
         return E_FAIL;
     }
@@ -4992,7 +4998,7 @@ static WINAPI HRESULT tt_AccessibleObjectFromWindow(HWND hwnd, DWORD dwId, const
     if (!ppvObject || !tt_mem_writable(ppvObject, sizeof(void *))) return E_INVALIDARG_;
     *ppvObject = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
-    if (!hwnd || !tt_window_get(hwnd)) {
+    if (!hwnd || (!tt_window_get(hwnd) && !tt_xwin_owner(hwnd, nullptr))) {
         if (dwId != 0) tt_set_last_error(1400u /* ERROR_INVALID_WINDOW_HANDLE */);
         return E_FAIL;
     }
@@ -5018,7 +5024,7 @@ static WINAPI HRESULT tt_AccessibleObjectFromEvent(HWND hwnd, DWORD dwId, DWORD 
     *ppacc = nullptr;
     AccVar_ empty = {};
     memcpy(pvarChild, &empty, sizeof empty);
-    if (!hwnd || !tt_window_get(hwnd)) return E_INVALIDARG_;
+    if (!hwnd || (!tt_window_get(hwnd) && !tt_xwin_owner(hwnd, nullptr))) return E_INVALIDARG_;
 
     IAccessible_acc *acc = nullptr;
     HRESULT hr = tt_AccessibleObjectFromWindow(hwnd, dwId, &IID_IAccessible_acc, (void **)&acc);
@@ -5256,7 +5262,10 @@ static WINAPI HRESULT tt_AccGetRunningUtilityState(HWND hwndApp, DWORD dwUtility
     if (!pdwUtilityState || !tt_mem_writable(pdwUtilityState, sizeof *pdwUtilityState)) return E_INVALIDARG_;
     *pdwUtilityState = 0;
     tt_window *w = hwndApp ? tt_window_get(hwndApp) : nullptr;
-    if (!w) return E_INVALIDARG_;
+    if (!w) {
+        if (hwndApp && tt_xwin_owner(hwndApp, nullptr)) return S_OK;
+        return E_INVALIDARG_;
+    }
     pthread_mutex_lock(&acc_util_lock);
     DWORD st = 0;
     for (size_t i = 0; i < acc_util_state.size();) {
