@@ -89,7 +89,7 @@ bool read_line(const char *path, char *out, size_t n)
 NTSTATUS processor_info(void *buf, ULONG len, ULONG *ret, USHORT arch)
 {
     if (ret) *ret = 12;
-    if (len != 12) return ST_INFO_LENGTH_MISMATCH;
+    if (len < 12 || !buf) return ST_INFO_LENGTH_MISMATCH;
     unsigned a, b, c, d, family = 0, model = 0, stepping = 0;
     ULONG feat = 0;
     if (__get_cpuid(1, &a, &b, &c, &d)) {
@@ -243,7 +243,7 @@ NTSTATUS system_module_info(void *buf, ULONG len, ULONG *ret)
     const ULONG count = (ULONG)(sizeof k_sys_modules / sizeof k_sys_modules[0]);
     const ULONG needed = hdr + count * (ULONG)sizeof(RTL_PROCESS_MODULE_INFO_);
     if (ret) memcpy(ret, &needed, sizeof needed);
-    if (buf && len >= sizeof(ULONG)) {
+    if (buf && len >= hdr) {
         ULONG fill_hdr = len < hdr ? len : hdr;
         memset(buf, 0, fill_hdr);
         memcpy(buf, &count, sizeof count);
@@ -268,7 +268,12 @@ NTSTATUS system_module_info_ex(void *buf, ULONG len, ULONG *ret)
     const ULONG count = (ULONG)(sizeof k_sys_modules / sizeof k_sys_modules[0]);
     const ULONG needed = count * (ULONG)sizeof(RTL_PROCESS_MODULE_INFO_EX_) + (ULONG)sizeof(USHORT);
     if (ret) memcpy(ret, &needed, sizeof needed);
-    if (!buf || len < needed) return ST_INFO_LENGTH_MISMATCH;
+    if (!buf || len < needed) {
+#if TT_64
+        if (buf && len >= sizeof(USHORT)) { USHORT term = 0; memcpy(buf, &term, sizeof term); }
+#endif
+        return ST_INFO_LENGTH_MISMATCH;
+    }
     uintptr_t base = TT_64 ? (uintptr_t)0xFFFFF80040000000ULL : (uintptr_t)0x80400000u;
     for (ULONG i = 0; i < count; i++) {
         RTL_PROCESS_MODULE_INFO_EX_ ex = {};
@@ -290,10 +295,19 @@ NTSTATUS process_id_info(void *buf, ULONG len, ULONG *ret)
 {
     struct PII { HANDLE ProcessId; UNICODE_STRING ImageName; };
     ULONG sz = sizeof(PII);
+#if !TT_64
+    /* WoW64 whNtQuerySystemInformation(88) probes buf before checking length and returns STATUS_INVALID_PARAMETER. */
+    if (!buf) return (NTSTATUS)0xC0000005u;
+    if (len != sizeof(PII)) {
+        if (ret) memcpy(ret, &sz, sizeof sz);
+        return ST_INVALID_PARAMETER;
+    }
+#else
     if (len != sizeof(PII) || !buf) {
         if (ret) memcpy(ret, &sz, sizeof sz);
         return ST_INFO_LENGTH_MISMATCH;
     }
+#endif
     PII pi;
     memcpy(&pi, buf, sizeof pi);
     if (pi.ImageName.Length != 0) return ST_INVALID_PARAMETER;
@@ -344,7 +358,7 @@ NTSTATUS boot_environment(void *buf, ULONG len, ULONG *ret)
 NTSTATUS secure_boot(void *buf, ULONG len, ULONG *ret)
 {
     if (ret) *ret = 2;
-    if (len != 2 || !buf) return ST_INFO_LENGTH_MISMATCH;
+    if (len < 2 || !buf) return ST_INFO_LENGTH_MISMATCH;
     if (access("/sys/firmware/efi", F_OK)) return ST_INVALID_INFO_CLASS;   /* BIOS machines do not know the class */
     uint8_t *b = (uint8_t *)buf;
     b[0] = 0; b[1] = 1;
@@ -359,6 +373,10 @@ NTSTATUS firmware_table(void *buf, ULONG len, ULONG *ret)
     if (len < 16 || !buf) { if (ret) *ret = 16; return ST_INFO_LENGTH_MISMATCH; }
     ULONG *h = (ULONG *)buf;
     ULONG provider = h[0], action = h[1], id = h[2], room = len - 16;
+    if (provider != 0x41435049u /* ACPI */ && provider != 0x4649524Du /* FIRM */ && provider != 0x52534D42u /* RSMB */) {
+        if (ret) *ret = 0;
+        return ST_NOT_IMPLEMENTED;
+    }
     KeepLastError keep;
     UINT n;
     if (action == 0) { API(enumt, "kernel32", EnumSystemFirmwareTables, UINT (WINAPI *EnumSystemFirmwareTables_t)(DWORD, void *, DWORD)); tt_set_last_error(0); n = enumt(provider, h + 4, room); }
@@ -544,9 +562,9 @@ static NTSTATUS numa_info(bool memory, void *buf, ULONG len, ULONG *ret)
 {
     NTSTATUS pst = 0;
     if (ret && !tt_probe_write_range(ret, sizeof *ret, &pst)) return pst;
-    ULONG zero = 0, min_sz = (ULONG)sizeof(ULONG);
+    ULONG zero = 0;
     if (len < sizeof(ULONG)) {
-        if (ret) memcpy(ret, &min_sz, sizeof min_sz);
+        if ((TT_64 || memory) && ret) { ULONG min_sz = (ULONG)sizeof(ULONG); memcpy(ret, &min_sz, sizeof min_sz); }
         return ST_INFO_LENGTH_MISMATCH;
     }
     if (ret) memcpy(ret, &zero, sizeof zero);
@@ -644,7 +662,7 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
     case 58: {   /* SystemRecommendedSharedDataAlignment: cache line size (64 on x86/x64) */
         ULONG sz = 4, val = 64;
         if (ret) memcpy(ret, &sz, sizeof sz);
-        if (len != sz || !buf) return ST_INFO_LENGTH_MISMATCH;
+        if (len < sz || !buf) return ST_INFO_LENGTH_MISMATCH;
         memcpy(buf, &val, sizeof val);
         return ST_SUCCESS;
     }
@@ -656,6 +674,7 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
         DWORD n = len;
         BOOL ok = glpi(len ? buf : NULL, &n);
         if (ret) memcpy(ret, &n, sizeof n);
+        if (!ok && buf && len >= 32u) memset(buf, 0, len < n ? len : n);
         return ok ? ST_SUCCESS : ST_INFO_LENGTH_MISMATCH;
     }
     case 76: return firmware_table(buf, len, ret);
@@ -680,13 +699,12 @@ NTSTATUS tt_sysinfo_more(int cls, void *buf, ULONG len, ULONG *ret)
         memcpy(buf, brand, 49);
         return ST_SUCCESS;
     }
-    case 140: {   /* SystemBootLogoInformation: SYSTEM_BOOT_LOGO_INFORMATION { ULONG Flags; ULONG BitmapOffset; } */
+    case 140: {   /* SystemBootLogoInformation: SYSTEM_BOOT_LOGO_INFORMATION header + bitmap payload */
         if (!TT_64) return ST_INVALID_INFO_CLASS;
-        ULONG sz = 8;
+        ULONG sz = 136;
         if (ret) memcpy(ret, &sz, sizeof sz);
-        if (len < 8 || !buf) return ST_BUFFER_TOO_SMALL;
-        ULONG o[2] = { 0, 0 };
-        memcpy(buf, o, sizeof o);
+        if (len < sz || !buf) return ST_BUFFER_TOO_SMALL;
+        memset(buf, 0, sz);
         return ST_SUCCESS;
     }
     case 145: return secure_boot(buf, len, ret);
@@ -728,16 +746,53 @@ static WINAPI NTSTATUS tt_NtQuerySystemInformationEx(int cls, void *query, ULONG
     if (ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
     if (len && !tt_probe_write_range(buf, len, &pst)) return pst;
     if (qlen && !tt_probe_read_range(query, qlen, &pst)) return pst;
+#if !TT_64
+    /* Win11 26100 WoW64 (wow64.dll!whNtQuerySystemInformationEx) only thunks a fixed set of classes;
+     * every other class fails STATUS_INVALID_INFO_CLASS before checking InputBuffer. */
+    switch (cls) {
+    case 164:
+        if (ret) { ULONG zero = 0; memcpy(ret, &zero, sizeof zero); }
+        return ST_INVALID_INFO_CLASS;
+    case 8: case 61: case 141: case 210:
+        if (!query || qlen == 0) {
+            if (ret) { ULONG zero = 0; memcpy(ret, &zero, sizeof zero); }
+            return ST_INVALID_PARAMETER;
+        }
+        break;
+    case 42:
+        if (!query || qlen == 0) {
+            if (len == 0) {
+                if (ret) { ULONG zero = 0; memcpy(ret, &zero, sizeof zero); }
+                return ST_INVALID_PARAMETER;
+            }
+            return (NTSTATUS)0xC0000017u;   /* STATUS_NO_MEMORY */
+        }
+        break;
+    case 211:
+        if (!query || qlen == 0) {
+            if (ret) { ULONG r = 4; memcpy(ret, &r, sizeof r); }
+            return ST_INVALID_PARAMETER;
+        }
+        break;
+    case 23: case 73: case 83: case 100: case 107: case 108:
+    case 175: case 181: case 230: case 231: case 254:
+        break;
+    default:
+        return ST_INVALID_INFO_CLASS;
+    }
+#endif
+    /* Win11 26100 ntoskrnl!NtQuerySystemInformationEx rejects NULL/0 InputBuffer for all classes. */
+    if (!query || qlen == 0) return ST_INVALID_PARAMETER;
     switch (cls) {
     case 83: {   /* SystemProcessorIdleCycleTimeInformation: query = USHORT group (only group 0) */
-        if (!query || qlen != sizeof(USHORT)) return ST_INVALID_PARAMETER;
+        if (qlen != sizeof(USHORT)) return ST_INVALID_PARAMETER;
         USHORT grp = 0;
         memcpy(&grp, query, sizeof grp);
         if (grp != 0) return ST_INVALID_PARAMETER;
         return proc_idle_cycle_time(buf, len, ret);
     }
     case 107: {   /* SystemLogicalProcessorAndGroupInformation: query = LOGICAL_PROCESSOR_RELATIONSHIP */
-        if (!query || qlen < sizeof(DWORD)) return ST_INVALID_PARAMETER;
+        if (qlen < sizeof(DWORD)) return ST_INVALID_PARAMETER;
         int rel = 0;
         memcpy(&rel, query, sizeof rel);
         API(glpiex, "kernel32", GetLogicalProcessorInformationEx, BOOL (WINAPI *GetLogicalProcessorInformationEx_t)(int, void *, DWORD *));
@@ -751,28 +806,21 @@ static WINAPI NTSTATUS tt_NtQuerySystemInformationEx(int cls, void *query, ULONG
     }
     case 149:
     case 163:
-        /* Windows ExpQuerySystemInformation ignores InputBuffer/InputBufferLength (after probing) for
-         * SystemKernelDebuggerInformationEx (149) and SystemKernelDebuggerFlags (163). */
         return tt_sysinfo_more(cls, buf, len, ret);
-    case 175: {   /* SystemCpuSetInformation: query = optional process handle (qlen == 0 or sizeof(HANDLE)) */
+    case 175: {   /* SystemCpuSetInformation: query = optional process handle (qlen == sizeof(HANDLE)) */
+        if (qlen != sizeof(HANDLE)) return ST_INVALID_PARAMETER;
         HANDLE proc = NULL;
-        if (qlen == sizeof(HANDLE)) {
-            if (!query) return ST_INVALID_PARAMETER;
-            memcpy(&proc, query, sizeof proc);
-        } else if (qlen != 0) {
-            return ST_INVALID_PARAMETER;
-        }
+        memcpy(&proc, query, sizeof proc);
         return cpu_set_info(proc, buf, len, ret);
     }
     case 181: {   /* SystemSupportedProcessorArchitectures: query = a process handle */
-        if (!query || qlen != sizeof(HANDLE)) return ST_INVALID_PARAMETER;
+        if (qlen != sizeof(HANDLE)) return ST_INVALID_PARAMETER;
         HANDLE proc = NULL;
         memcpy(&proc, query, sizeof proc);
         return supported_architectures(proc, buf, len, ret);
     }
     default:
         if (tt_debug) TT_TRACE("NtQuerySystemInformationEx: unsupported class %d (qlen %u len %u)\n", cls, (unsigned)qlen, (unsigned)len);
-        if (ret) { ULONG zero = 0; memcpy(ret, &zero, sizeof zero); }
         return ST_INVALID_INFO_CLASS;
     }
 }

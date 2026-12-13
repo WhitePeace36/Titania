@@ -42,10 +42,10 @@ static void test_cpuset_ex(void)
         CHECK(rec_sz == 32 && rec_id >= 0x100);
     }
 
-    /* query == NULL with qlen == 0 */
+    /* query == NULL with qlen == 0 -> Win11 26100 rejects NULL/0 input with STATUS_INVALID_PARAMETER */
     got = 0;
     st = pQsiEx(175, NULL, 0, buf, sizeof(buf), &got);
-    CHECK(st == 0 && got == need);
+    CHECK(st == (NTSTATUS_)0xC000000D);
 
     /* Process == current process pseudo-handle (-1) */
     HANDLE proc_self = (HANDLE)(INT_PTR)-1;

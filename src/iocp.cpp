@@ -1454,13 +1454,13 @@ static WINAPI LONG tt_NtOpenIoCompletion(HANDLE *out, DWORD access, const void *
 static WINAPI LONG tt_NtQueryIoCompletion(HANDLE h, ULONG info_class, void *buf, ULONG len, ULONG *ret_len)
 {
     if (info_class != 0 /* IoCompletionBasicInformation */) return (LONG)0xC0000003; /* STATUS_INVALID_INFO_CLASS */
-    tt::Ref o;
-    if (LONG err = iocp_ref(h, 0x1 /* IO_COMPLETION_QUERY_STATE */, o)) return err;
     ULONG need = sizeof(ULONG);
+    if (len != need) return (LONG)0xC0000004; /* STATUS_INFO_LENGTH_MISMATCH */
     NTSTATUS pst = 0;
     if (ret_len && !tt_probe_write_aligned(ret_len, sizeof *ret_len, 4, &pst)) return (LONG)pst;
-    if (len && !tt_probe_write_aligned(buf, len, 4, &pst)) return (LONG)pst;
-    if (len != need) return (LONG)0xC0000004; /* STATUS_INFO_LENGTH_MISMATCH */
+    if (!tt_probe_write_aligned(buf, len, 4, &pst)) return (LONG)pst;
+    tt::Ref o;
+    if (LONG err = iocp_ref(h, 0x1 /* IO_COMPLETION_QUERY_STATE */, o)) return err;
     ULONG depth = (ULONG)__atomic_load_n(&o->u.iocp.queued, __ATOMIC_ACQUIRE) & ~PORT_CLOSED_BIT;
     memcpy(buf, &depth, sizeof depth);
     if (ret_len) memcpy(ret_len, &need, sizeof need);

@@ -36,6 +36,7 @@ DWORD tt_ntstatus_to_dos_error(NTSTATUS s)
 {
     uint32_t u = (uint32_t)s;
     if (!u || (u & 0x20000000)) return u;                     /* customer codes pass through */
+    if (u == 0x000000FFu) return 0;                           /* Win11 26100 RtlNtStatusToDosError(0xFF) -> 0 */
     if ((u & 0xF0000000) == 0xD0000000) u &= ~0x10000000u;    /* 0xD... is 0xC... */
     uint32_t hi = u >> 16;
     if (hi == 0xC001 || hi == 0x8007 || hi == 0xC007) return u & 0xFFFF;   /* FACILITY_NTWIN32 / HRESULT_FROM_WIN32 */

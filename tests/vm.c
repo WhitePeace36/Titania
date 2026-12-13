@@ -2007,9 +2007,9 @@ static void test_working_set(const char *self)
     SIZE_T ret = 0;
     CHECK_EQ(pNtQueryVirtualMemory(self_proc, NULL, 1 /* MemoryWorkingSetInformation */, ws, size, &ret), 0);
     CHECK_EQ(ret, sizeof(ULONG_PTR) * (ws->NumberOfEntries + 1));
-    ret = 0;
+    ret = 0xDEADBEEFu;
     CHECK_EQ((ULONG)pNtQueryVirtualMemory(self_proc, NULL, 1, small, sizeof small, &ret), 0xC0000004);   /* STATUS_INFO_LENGTH_MISMATCH */
-    CHECK_EQ(ret, sizeof(ULONG_PTR) * (small[0] + 1));
+    CHECK_EQ(ret, (SIZE_T)0xDEADBEEFu);   /* Win11 26100 leaves ReturnLength unchanged on STATUS_INFO_LENGTH_MISMATCH */
 #ifndef _WIN64
     /* H1: copy vm.exe with IMAGE_FILE_LARGE_ADDRESS_AWARE set so top-down/stack pages lie >= 0xFFC00000 */
     {

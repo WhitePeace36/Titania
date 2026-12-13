@@ -1324,9 +1324,16 @@ static WINAPI NTSTATUS tt_NtQueryDirectoryObject(HANDLE dir_handle, void *buffer
     if (ret_length && !tt_probe_write_range(ret_length, sizeof(ULONG), &pst)) return pst;
     if (length && !tt_probe_write_range(buffer, length, &pst)) return pst;
     tt::Ref r;
-    if (NTSTATUS hst = typed(dir_handle, TT_OBJ_CUSTOM, r)) return hst;
-    if (r->u.custom.kind != DIR_KIND) return ST_OBJECT_TYPE_MISMATCH;
-    if (!(tt_handle_access(dir_handle) & DIRECTORY_QUERY)) return ST_ACCESS_DENIED;
+    NTSTATUS hst = typed(dir_handle, TT_OBJ_CUSTOM, r);
+    if (!hst && r->u.custom.kind != DIR_KIND) hst = ST_OBJECT_TYPE_MISMATCH;
+    if (!hst && !(tt_handle_access(dir_handle) & DIRECTORY_QUERY)) hst = ST_ACCESS_DENIED;
+    if (hst) {
+#if !TT_64
+        /* WoW64 whNtQueryDirectoryObject initializes local ReturnLength=0 and writes it back on exit. */
+        if (ret_length) { ULONG zero = 0; memcpy(ret_length, &zero, sizeof zero); }
+#endif
+        return hst;
+    }
 
     ULONG ctx_in = 0;
     memcpy(&ctx_in, context, sizeof ctx_in);
@@ -1359,7 +1366,9 @@ static WINAPI NTSTATUS tt_NtQueryDirectoryObject(HANDLE dir_handle, void *buffer
         ULONG name_b = (ULONG)(e.name.size() * 2), type_b = (ULONG)(e.type.size() * 2);
         ULONG needed = 2 * hdr_sz + name_b + 2 + type_b + 2;
         if (length < needed) {
-            if (length >= hdr_sz) memcpy(buffer, &empty, hdr_sz);
+#if TT_64
+            if (length > 0) memset(buffer, 0, length);
+#endif
             if (ret_length) memcpy(ret_length, &needed, sizeof needed);
             return ST_BUFFER_TOO_SMALL;
         }
@@ -1400,7 +1409,9 @@ static WINAPI NTSTATUS tt_NtQueryDirectoryObject(HANDLE dir_handle, void *buffer
     if (used_count == 0 && more) {
         const ns_entry &e = ents[index];
         ULONG needed = 2 * hdr_sz + (ULONG)(e.name.size() * 2) + 2 + (ULONG)(e.type.size() * 2) + 2;
-        if (length >= hdr_sz) memcpy(buffer, &empty, hdr_sz);
+#if TT_64
+        if (length > 0) memset(buffer, 0, length);
+#endif
         if (ret_length) memcpy(ret_length, &needed, sizeof needed);
         return ST_BUFFER_TOO_SMALL;
     }
@@ -1696,20 +1707,39 @@ static WINAPI NTSTATUS tt_NtReleaseMutant(HANDLE h, LONG *prev)
 }
 static WINAPI NTSTATUS tt_NtQueryMutant(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
-    if (cls != 0) return ST_INVALID_INFO_CLASS;
-    if (len != 8) return ST_INFO_LENGTH_MISMATCH;
+    if (cls != 0 && cls != 1) return ST_INVALID_INFO_CLASS;
+    ULONG need = cls == 0 ? 8u : (ULONG)(2 * sizeof(void *));   /* MutantBasicInformation (8) / MutantOwnerInformation (CLIENT_ID) */
     NTSTATUS pst = 0;
-    if (!tt_probe_write_aligned(buf, 8, 4, &pst)) return pst;
     if (ret && !tt_probe_write_aligned(ret, sizeof(ULONG), 4, &pst)) return pst;
+    if (len != need) {
+#if !TT_64
+        if (cls == 1 && ret) { ULONG w = 0xFFFFFFF8u; memcpy(ret, &w, sizeof w); }
+#endif
+        return ST_INFO_LENGTH_MISMATCH;
+    }
+    if (!tt_probe_write_aligned(buf, need, 4, &pst)) return pst;
     tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_MUTEX, r);
     if (st) return st;
     DWORD rights = tt_handle_access(h);
     if (rights && !(rights & 0x1 /* MUTANT_QUERY_STATE */)) return ST_ACCESS_DENIED;
+    if (cls == 1) {
+        ULONG_PTR cid[2] = { 0, 0 };
+        tt_obj_lock(r.get()); tt_shobj_lock(r.get());
+        const tt_mutex_state *ms = tt_mxs(r.get());
+        if (ms->owner) {
+            cid[0] = (ULONG_PTR)getpid();
+            cid[1] = (ULONG_PTR)ms->owner;
+        }
+        tt_shobj_unlock(r.get()); tt_obj_unlock(r.get());
+        memcpy(buf, cid, sizeof cid);
+        if (ret) memcpy(ret, &need, sizeof need);
+        return ST_SUCCESS;
+    }
     LONG count; bool mine, ab;
     mutant_state(r.get(), &count, &mine, &ab);
     struct { LONG CurrentCount; BOOLEAN OwnedByCaller, AbandonedState; BYTE pad[2]; } mi = { count, (BOOLEAN)mine, (BOOLEAN)ab, { 0, 0 } };
     memcpy(buf, &mi, sizeof mi);
-    if (ret) { ULONG sz = 8; memcpy(ret, &sz, sizeof sz); }
+    if (ret) memcpy(ret, &need, sizeof need);
     return ST_SUCCESS;
 }
 
@@ -1773,11 +1803,17 @@ static WINAPI NTSTATUS tt_NtReleaseSemaphore(HANDLE h, LONG n, LONG *prev)
 }
 static WINAPI NTSTATUS tt_NtQuerySemaphore(HANDLE h, int cls, void *buf, ULONG len, ULONG *ret)
 {
-    if (cls != 0) return ST_INVALID_INFO_CLASS;
-    if (len != 8) return ST_INFO_LENGTH_MISMATCH;
     NTSTATUS pst = 0;
+#if !TT_64
+    /* WoW64 whNtQuerySemaphore validates class before probing; x64 ntoskrnl probes buf (8B) first. */
+    if (cls != 0) return ST_INVALID_INFO_CLASS;
+#endif
     if (!tt_probe_write_aligned(buf, 8, 4, &pst)) return pst;
     if (ret && !tt_probe_write_aligned(ret, sizeof(ULONG), 4, &pst)) return pst;
+#if TT_64
+    if (cls != 0) return ST_INVALID_INFO_CLASS;
+#endif
+    if (len != 8) return ST_INFO_LENGTH_MISMATCH;
     tt::Ref r; NTSTATUS st = typed(h, TT_OBJ_SEMAPHORE, r);
     if (st) return st;
     DWORD rights = tt_handle_access(h);

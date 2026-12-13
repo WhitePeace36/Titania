@@ -2998,14 +2998,58 @@ NTSTATUS job_contains(HANDLE ph, HANDLE jh)
 }
 NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
 {
+    if (cls == 0 || cls > 47) return J_INVALID_PARAMETER;   /* past MaxJobObjectInfoClass */
+#if !TT_64
+    /* Win11 26100 WoW64 whNtSetInformationJobObject rejects unthunked classes before length/handle checks. */
+    switch (cls) {
+    case 1: case 3: case 8: case 10: case 13: case 19: case 20:
+    case 26: case 27: case 28: case 29: case 30: case 34: case 36:
+    case 38: case 39: case 40: case 42: case 43:
+        return (NTSTATUS)0xC0000003u;   /* STATUS_INVALID_INFO_CLASS */
+    default: break;
+    }
+#endif
+    /* Win11 26100 PsJobInfoClass length validation runs before ObReferenceObjectByHandle and buffer probing. */
+    ULONG need_len = 0;
+    bool exact_len = true;
+    switch (cls) {
+    case 2:  need_len = JOB_BASIC_LIMIT; break;
+    case 4: case 6: case 10: case 16: case 41: need_len = 4; break;
+    case 7:  need_len = (ULONG)(2 * sizeof(void *)); break;
+    case 9:  need_len = JOB_EXT_LIMIT; break;
+    case 11: need_len = 2; exact_len = false; break;   /* JobObjectGroupInformation: array of USHORT */
+    case 13: case 20: case 25: case 27: case 30: case 35: need_len = 0; break;
+    case 14: need_len = 0; exact_len = false; break;   /* JobObjectGroupInformationEx: handled below */
+    case 21: case 22: case 23: need_len = 1; break;    /* BOOLEAN classes */
+    default: need_len = 16; exact_len = false; break;  /* other classes require >= 8B structs */
+    }
+    if (cls == 14) {
+#if TT_64
+        if (len != 0 && (len & 1u)) return J_INFO_LENGTH_MISMATCH;
+#endif
+    } else if (cls == 11) {
+        if (len < 2 || (len & 1u)) return J_INFO_LENGTH_MISMATCH;
+    } else if (exact_len ? (len != need_len) : (len < need_len)) {
+        return J_INFO_LENGTH_MISMATCH;
+    }
     tt::Ref jr; job *j;
     if (NTSTATUS st = job_ref(jh, jr, &j)) return st;
     DWORD need = cls == 5 /* JobObjectSecurityLimitInformation */ ? JOB_ACCESS_SET_SECURITY_ATTRIBUTES : JOB_ACCESS_SET_ATTRIBUTES;
     if (!job_access_ok(jh, need)) return J_ACCESS_DENIED;
     NTSTATUS pst = J_ACCESS_VIOLATION;
+    if (cls == 13 || cls == 20 || cls == 30) return (NTSTATUS)0xC0000003u;
+    if (cls == 35) return J_INVALID_PARAMETER;
+    if (cls == 25 || cls == 27) return J_SUCCESS;
+    if (cls == 14) {
+        if (len == 0) return J_SUCCESS;
+#if !TT_64
+        if (len < 12) return J_SUCCESS;
+#endif
+        if (!tt_probe_read_range(info, len, &pst)) return pst;
+        return J_SUCCESS;
+    }
     switch (cls) {
     case 7: {   /* JobObjectAssociateCompletionPortInformation: { CompletionKey, CompletionPort } */
-        if (len != 2 * sizeof(void *)) return J_INFO_LENGTH_MISMATCH;
         if (!tt_probe_read_range(info, len, &pst)) return pst;
         ULONG_PTR key = 0; HANDLE ph = NULL;
         memcpy(&key, info, sizeof key);
@@ -3023,7 +3067,6 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
         return J_SUCCESS;
     }
     case 2: case 9: {   /* basic / extended limits: the flags are kept (KILL_ON_JOB_CLOSE acts) */
-        if (len != (cls == 2 ? JOB_BASIC_LIMIT : JOB_EXT_LIMIT)) return J_INFO_LENGTH_MISMATCH;
         if (!tt_probe_read_range(info, len, &pst)) return pst;
         DWORD f = 0, apl = 0;
         memcpy(&f, (const BYTE *)info + 16, sizeof f);
@@ -3035,7 +3078,6 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
         return J_SUCCESS;
     }
     case 4: {   /* JobObjectBasicUIRestrictions: { UIRestrictionsClass } */
-        if (len != 4) return J_INFO_LENGTH_MISMATCH;
         if (!tt_probe_read_range(info, 4, &pst)) return pst;
         DWORD ui = 0;
         memcpy(&ui, info, sizeof ui);
@@ -3044,20 +3086,73 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
         return J_SUCCESS;
     }
     default:
-        if (cls == 0 || cls > 50) return J_INVALID_PARAMETER;   /* past MaxJobObjectInfoClass */
         if (len && !tt_probe_read_range(info, len, &pst)) return pst;
         return J_SUCCESS;   /* the other limits (CPU rates, network, notifications) are accepted, not enforced */
     }
 }
 NTSTATUS job_query(HANDLE jh, ULONG cls, void *info, ULONG len, ULONG *ret, bool probe_ret = true)
 {
-    tt::Ref jr; job *j = NULL;
-    if (jh) {
-        if (NTSTATUS st = job_ref(jh, jr, &j)) return st;   /* NULL: the caller's job (none: zeros) */
-        if (!job_access_ok(jh, JOB_ACCESS_QUERY)) return J_ACCESS_DENIED;
-    }
     NTSTATUS pst = J_ACCESS_VIOLATION;
     if (probe_ret && ret && !tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
+    if (cls == 0 || cls > 47) return J_INVALID_PARAMETER;
+#if !TT_64
+    /* Win11 26100 WoW64 whNtQueryInformationJobObject rejects unthunked classes before length/handle checks. */
+    switch (cls) {
+    case 7: case 22: case 23: case 24: case 25: case 26: case 27:
+    case 35: case 40: case 41: case 42: case 43: case 45:
+        return (NTSTATUS)0xC0000003u;   /* STATUS_INVALID_INFO_CLASS */
+    default: break;
+    }
+    auto wow_fail_rl = [&](ULONG c) {
+        if (!ret) return;
+        switch (c) {
+        case 1: case 8: case 9: case 12: case 13: case 17: case 19: case 20:
+        case 28: case 29: case 31: case 32: case 33: case 34: case 37: case 39: {
+            ULONG z = 0; memcpy(ret, &z, sizeof z); break;
+        }
+        case 2: { ULONG sz = 0xFFFFFFF0u; memcpy(ret, &sz, sizeof sz); break; }
+        case 38: { ULONG sz = 16; memcpy(ret, &sz, sizeof sz); break; }
+        default: break;
+        }
+    };
+    if (cls == 31 && len < 16) {
+        if (ret) { ULONG sz = 16; memcpy(ret, &sz, sizeof sz); }
+        return (NTSTATUS)0xC0000023u;   /* STATUS_BUFFER_TOO_SMALL */
+    }
+#endif
+    /* Length validation before ObReferenceObjectByHandle (except class 14 which validates handle first). */
+    const ULONG E = sizeof(ULONG_PTR), H = 2 * sizeof(DWORD) > E ? 2 * sizeof(DWORD) : E;
+    auto len_mismatch = [&]() -> NTSTATUS {
+#if !TT_64
+        wow_fail_rl(cls);
+#endif
+        return J_INFO_LENGTH_MISMATCH;
+    };
+    switch (cls) {
+    case 1: if (len != 48) return len_mismatch(); break;
+    case 2: if (len != JOB_BASIC_LIMIT) return len_mismatch(); break;
+    case 3: if (len < H + E) return len_mismatch(); break;
+    case 4: case 6: case 10: case 16: case 41: if (len != 4) return len_mismatch(); break;
+    case 5: if (len < (TT_64 ? 40u : 20u)) return len_mismatch(); break;
+    case 8: if (len != 96) return len_mismatch(); break;
+    case 9: if (len != JOB_EXT_LIMIT) return len_mismatch(); break;
+    case 11: if (len < 2) return len_mismatch(); break;
+    case 14: break;   /* handle validated first */
+    case 20: case 37: if (len != 64) return len_mismatch(); break;
+    case 25: case 27: case 35: if (len != 0) return len_mismatch(); break;
+    default: return len_mismatch();   /* remaining classes expect fixed sizes != 0/4/64 */
+    }
+    tt::Ref jr; job *j = NULL;
+    if (jh) {
+        if (NTSTATUS st = job_ref(jh, jr, &j)) {
+#if !TT_64
+            if (cls == 20 && ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); }
+            else if (cls == 37 && ret) { ULONG sz = 16; memcpy(ret, &sz, sizeof sz); }
+#endif
+            return st;
+        }
+        if (!job_access_ok(jh, JOB_ACCESS_QUERY)) return J_ACCESS_DENIED;
+    }
     if (len && !tt_probe_write_range(info, len, &pst)) return pst;
     BYTE *b = (BYTE *)info;
     auto exact = [&](ULONG n) -> NTSTATUS {
@@ -3091,9 +3186,39 @@ NTSTATUS job_query(HANDLE jh, ULONG cls, void *info, ULONG len, ULONG *ret, bool
     case 2: if ((st = exact(JOB_BASIC_LIMIT))) return st; if (j) { memcpy(b + 16, &lf, sizeof lf); memcpy(b + JOB_ACTIVE_LIMIT_OFF, &apl, sizeof apl); } return J_SUCCESS;
     case 9: if ((st = exact(JOB_EXT_LIMIT))) return st; if (j) { memcpy(b + 16, &lf, sizeof lf); memcpy(b + JOB_ACTIVE_LIMIT_OFF, &apl, sizeof apl); } return J_SUCCESS;
     case 4: if ((st = exact(4))) return st; if (j) memcpy(b, &ui, sizeof ui); return J_SUCCESS;
+    case 5: {   /* JobObjectSecurityLimitInformation */
+        ULONG out_n = TT_64 ? len : 20u;
+        memset(b, 0, out_n);
+        if (ret) memcpy(ret, &out_n, sizeof out_n);
+        return J_SUCCESS;
+    }
+    case 6: case 10: case 16:
+        return exact(4);
+    case 11:   /* JobObjectGroupInformation: empty USHORT group list */
+        if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); }
+        return J_SUCCESS;
+    case 14: {   /* JobObjectGroupInformationEx: array of GROUP_AFFINITY (16B x64 / 12B x86) */
+        ULONG ga_sz = TT_64 ? 16u : 12u;
+        if (ret) memcpy(ret, &ga_sz, sizeof ga_sz);
+        if (len == 0) return (NTSTATUS)0xC0000023u;   /* STATUS_BUFFER_TOO_SMALL */
+        if (len < ga_sz) return TT_64 ? J_INVALID_PARAMETER : (NTSTATUS)0xC0000023u;
+        memset(b, 0, ga_sz);
+        ULONG_PTR mask = 1;
+        memcpy(b, &mask, sizeof mask);
+        return J_SUCCESS;
+    }
+    case 20:
+        return exact(64);
+    case 25: case 27: case 35:
+        if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); }
+        return (NTSTATUS)0xC0000003u;
+    case 37:
+        if (ret) { ULONG sz = 16; memcpy(ret, &sz, sizeof sz); }
+        return (NTSTATUS)0xC0000509u;
+    case 41:
+        if (ret) { ULONG sz = 4; memcpy(ret, &sz, sizeof sz); }
+        return (NTSTATUS)0xC0000003u;
     case 3: {   /* JOBOBJECT_BASIC_PROCESS_ID_LIST: the running members */
-        const ULONG E = sizeof(ULONG_PTR), H = 2 * sizeof(DWORD) > E ? 2 * sizeof(DWORD) : E;
-        if (len < H + E) return J_INFO_LENGTH_MISMATCH;   /* the header and one entry */
         DWORD n = (DWORD)pids.size(), fit = (len - H) / E, k = std::min(n, fit);
         if (k) memcpy(b + H, pids.data(), (size_t)k * E);
         memcpy(b, &n, sizeof n);
@@ -3102,7 +3227,7 @@ NTSTATUS job_query(HANDLE jh, ULONG cls, void *info, ULONG len, ULONG *ret, bool
         if (ret) memcpy(ret, &written, sizeof written);
         return k < n ? J_MORE_ENTRIES : J_SUCCESS;
     }
-    default: return cls == 0 || cls > 50 ? J_INVALID_PARAMETER : (NTSTATUS)0xC0000002 /* STATUS_NOT_IMPLEMENTED */;
+    default: return (NTSTATUS)0xC0000002u;
     }
 }
 NTSTATUS job_terminate(HANDLE jh, UINT code)

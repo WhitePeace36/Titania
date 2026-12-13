@@ -1664,3 +1664,13 @@ src/etw.cpp               ^(etw|advapi32_etw_elf_537|wave_937)\b
 src/security.cpp          ^(security|wave_932|wave_937)\b
 src/registry.cpp          ^(registry|wave_937)\b
 src/services.cpp          ^(services|wave_937)\b
+# Wave 935: Win11 26100 NT kernel part 2 + NtQuerySystemInformationEx + Sweep 1-3 parity
+tests/wave_935.c          ^wave_935\b
+src/ntdll_sysinfo.cpp     ^(ntdll|kernelext|realgame_631|realgame_647|wave_930|wave_935)\b
+src/ntdll_obj.cpp         ^(ntdll|afd|wave_850|wave_897|wave_935)\b
+src/ntdll_thread.cpp      ^(ntdll|process|threads|procscope_581|wave_935)\b
+src/ntdll_vm.cpp          ^(vm|ntdll|wave_935)\b
+src/spawn.cpp             ^(process|wave_935)\b
+src/security_objects.cpp  ^(security|ac_syscalls_528|wave_935)\b
+src/iocp.cpp              ^(iocp|wave_935)\b
+src/kernel32.cpp          ^(ntdll|wave_935)\b

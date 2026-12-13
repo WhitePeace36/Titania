@@ -2389,7 +2389,9 @@ static void test_jobs(void)
     SetLastError(0xdeadbeef); CHECK(!AssignProcessToJobObject((HANDLE)0xdead0, pi.hProcess) && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0xdeadbeef); CHECK(!IsProcessInJob(ev, NULL, &in) && GetLastError() == ERROR_INVALID_HANDLE);
     SetLastError(0xdeadbeef); CHECK(!TerminateJobObject(ev, 1) && GetLastError() == ERROR_INVALID_HANDLE);
-    SetLastError(0xdeadbeef); CHECK(!QueryInformationJobObject(ev, JobObjectBasicAccountingInformation, NULL, 0, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION ba_chk = { 0 };
+    SetLastError(0xdeadbeef); CHECK(!QueryInformationJobObject(ev, JobObjectBasicAccountingInformation, NULL, 0, NULL) && GetLastError() == ERROR_BAD_LENGTH);
+    SetLastError(0xdeadbeef); CHECK(!QueryInformationJobObject(ev, JobObjectBasicAccountingInformation, &ba_chk, sizeof ba_chk, NULL) && GetLastError() == ERROR_INVALID_HANDLE);
 
     /* limits: exact sizes, valid flags; UI restrictions round trip */
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION li = { 0 };
@@ -2989,8 +2991,9 @@ static void test_remote_nt(void)
     CHECK(nquery(pi.hProcess, base, 0, &m, sizeof m, &rl) == 0 && rl == sizeof m && m.BaseAddress == base && m.RegionSize == 0x2000 &&
           m.State == MEM_COMMIT && m.Protect == PAGE_READWRITE);
     CHECK(nquery(pi.hProcess, base, 0, &m, 4, &rl) == (LONG)0xC0000004);   /* STATUS_INFO_LENGTH_MISMATCH */
-    BYTE nm[512];   /* working-set classes of another process: not answered (never with our memory) */
-    CHECK(nquery(pi.hProcess, GetModuleHandleW(NULL), 4, nm, sizeof nm, &rl) == (LONG)0xC00000BB);
+    BYTE nm[512];   /* MemoryWorkingSetExInformation (4) on remote process succeeds on Win11 26100 */
+    memset(nm, 0, sizeof nm);
+    CHECK(nquery(pi.hProcess, GetModuleHandleW(NULL), 4, nm, sizeof nm, &rl) == 0 && rl == sizeof nm);
     /* MemoryRegionInformation (3) on remote allocation */
     struct { void *AllocationBase; ULONG AllocationProtect, RegionType; SIZE_T RegionSize, CommitSize; } mri = {};
     rl = 0;

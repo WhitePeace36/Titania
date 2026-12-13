@@ -316,15 +316,14 @@ static void test_sysinfo_149_163(void)
     CHECK(st == (NTSTATUS)0xC0000003L, "QSI(149,3) i386 st=%#lx", (unsigned long)st);
 #endif
 
-    ret = 0;
+    /* Win11 26100 NtQuerySystemInformationEx with NULL/0 input: x64 -> STATUS_INVALID_PARAMETER, WoW64 -> STATUS_INVALID_INFO_CLASS */
+    ret = 0xDEADBEEFu;
     st = pQsiEx(149, NULL, 0, buf, 2, &ret);
-    CHECK(st == STATUS_INFO_LENGTH_MISMATCH && ret == 3, "QSIEx(149,2) st=%#lx ret=%lu", (unsigned long)st, (unsigned long)ret);
-
-    memset(buf, 0xAA, sizeof buf);
-    ret = 0;
-    st = pQsiEx(149, NULL, 0, buf, 3, &ret);
-    CHECK(st == 0 && ret == 3 && buf[0] == 0 && buf[1] == 0 && buf[2] == 0 && buf[3] == 0xAA,
-          "QSIEx(149,3) st=%#lx ret=%lu", (unsigned long)st, (unsigned long)ret);
+#ifdef _WIN64
+    CHECK(st == (NTSTATUS)0xC000000DL && ret == 0xDEADBEEFu, "QSIEx(149,NULL,0) st=%#lx ret=%lu", (unsigned long)st, (unsigned long)ret);
+#else
+    CHECK(st == (NTSTATUS)0xC0000003L && ret == 0xDEADBEEFu, "QSIEx(149,NULL,0) i386 st=%#lx ret=%lu", (unsigned long)st, (unsigned long)ret);
+#endif
 
     /* Class 163: SystemKernelDebuggerFlags (1 zero byte on x64; WoW64 QSI returns STATUS_INVALID_INFO_CLASS) */
     ret = 0;
@@ -343,15 +342,13 @@ static void test_sysinfo_149_163(void)
     CHECK(st == (NTSTATUS)0xC0000003L, "QSI(163,1) i386 st=%#lx", (unsigned long)st);
 #endif
 
-    ret = 0;
+    ret = 0xDEADBEEFu;
     st = pQsiEx(163, NULL, 0, buf, 0, &ret);
-    CHECK(st == STATUS_INFO_LENGTH_MISMATCH && ret == 1, "QSIEx(163,0) st=%#lx ret=%lu", (unsigned long)st, (unsigned long)ret);
-
-    memset(buf, 0xAA, sizeof buf);
-    ret = 0;
-    st = pQsiEx(163, NULL, 0, buf, 1, &ret);
-    CHECK(st == 0 && ret == 1 && buf[0] == 0 && buf[1] == 0xAA,
-          "QSIEx(163,1) st=%#lx ret=%lu", (unsigned long)st, (unsigned long)ret);
+#ifdef _WIN64
+    CHECK(st == (NTSTATUS)0xC000000DL && ret == 0xDEADBEEFu, "QSIEx(163,NULL,0) st=%#lx ret=%lu", (unsigned long)st, (unsigned long)ret);
+#else
+    CHECK(st == (NTSTATUS)0xC0000003L && ret == 0xDEADBEEFu, "QSIEx(163,NULL,0) i386 st=%#lx ret=%lu", (unsigned long)st, (unsigned long)ret);
+#endif
 }
 
 int main(void)

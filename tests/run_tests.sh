@@ -2147,6 +2147,7 @@ run "wave_930 (Wave 930: Exhaustive Win11 26100 anti-cheat syscall sweep parity 
 run "wave_933 (Wave 933: ws2_32 getsockopt/setsockopt/WSAIoctl/ioctlsocket Win11 26100 parity)" "WAVE_933 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_933.exe
 run "wave_934 (Wave 934: WinHTTP & WinINet option validation/precedence Win11 26100 parity)" "WAVE_934 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_934.exe
 run "wave_937 (Wave 937: Win11 26100 parity for ETW, GetTokenInformation, RegGetValueW, SCM)" "WAVE_937 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_937.exe
+run "wave_935 (Wave 935: Win11 26100 NT kernel part 2 + NtQuerySystemInformationEx + Sweep 1-3 parity)" "WAVE_935 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_935.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

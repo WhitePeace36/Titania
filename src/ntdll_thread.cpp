@@ -371,6 +371,15 @@ static NTSTATUS nt_open_thread_impl(HANDLE *out, DWORD access, const OA *oa, con
     }
     API(ot, "kernel32", OpenThread, HANDLE (WINAPI *OpenThread_t)(DWORD, BOOL, DWORD));
     KeepLastError keep;
+    /* Win11 26100 NtOpenThread with DesiredAccess == 0: valid CID -> STATUS_ACCESS_DENIED, invalid CID -> STATUS_INVALID_CID. */
+    if (access == 0) {
+        HANDLE probe_h = ot(0x0800 /* THREAD_QUERY_LIMITED_INFORMATION */, FALSE, (DWORD)(ULONG_PTR)c.UniqueThread);
+        if (probe_h) {
+            tt_handle_close(probe_h);
+            return ST_ACCESS_DENIED;
+        }
+        return tt_get_last_error() == ERROR_INVALID_PARAMETER ? ST_INVALID_CID : last_status();
+    }
     HANDLE h = ot(access, (attrs & 2) != 0, (DWORD)(ULONG_PTR)c.UniqueThread);
     NTSTATUS st = h ? ST_SUCCESS : (tt_get_last_error() == ERROR_INVALID_PARAMETER ? ST_INVALID_CID : last_status());
     if (h) memcpy(out, &h, sizeof h);

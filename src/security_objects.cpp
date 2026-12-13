@@ -845,8 +845,9 @@ WINAPI NTSTATUS_S tt_sec::tt_NtQuerySecurityObject(HANDLE h, DWORD what, BYTE *s
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(need, sizeof(ULONG), &pst)) return (NTSTATUS_S)pst;
     if (len && !tt_probe_write_range(sd, len, &pst)) return (NTSTATUS_S)pst;
-    if (!h) return (NTSTATUS_S)0xC0000008;
-    if ((what & 8) && !priv_enabled(8)) return (NTSTATUS_S)0xC0000061;
+    if (!h || (!tt::handle(h) && !known_handle(h))) return (NTSTATUS_S)0xC0000008;
+    /* Win11 26100 NtQuerySecurityObject checks handle ACCESS_SYSTEM_SECURITY (not SeSecurityPrivilege) -> STATUS_ACCESS_DENIED. */
+    if ((what & 8) && !priv_enabled(8) && !(tt_handle_access(h) & 0x01000000u)) return (NTSTATUS_S)0xC0000022;
     DWORD err = 0;
     std::vector<BYTE> k = sd_for_handle(h, 6, what & 0x1F, &err);
     if (err) return win_to_nt(err);

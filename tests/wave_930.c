@@ -129,7 +129,7 @@ int main(int argc, char **argv)
     CHECKX(rl, 0xDEADu);
     rl = 0xDEADu;
     CHECKX(pQIP(self, 97, buf, 4, &rl), ST_INFO_LENGTH_MISMATCH);
-    CHECKX(rl, 0xDEADu);
+    CHECKX(rl, 8u);
     /* ProcessCookie (cls=36) on self & remote child */
     ULONG c_self = 0, c_child = 0;
     CHECKX(pQIP(self, 36, &c_self, 4, &rl), ST_OK);
@@ -157,7 +157,7 @@ int main(int argc, char **argv)
     CHECKX(pQIP(bad, 10, NULL, 0, &rl), ST_INVALID_HANDLE);
 #ifdef _WIN64
     CHECKX(pQIP(self, 0, buf, 64, &rl), ST_OK);
-    CHECKX(rl, 48u);
+    CHECKX(rl, 64u);
     CHECKX(pQIP(self, 75, buf, 4, &rl), ST_OK);
 #else
     CHECKX(pQIP(self, 49, buf, 4, &rl), ST_INVALID_INFO_CLASS);

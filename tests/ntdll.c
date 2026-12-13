@@ -200,7 +200,8 @@ static void test_sysinfo(void)
         if (fam >= 6) model |= ((r[0] >> 16) & 0xF) << 4;
         CHECK(si.wProcessorLevel == fam && si.wProcessorRevision == (model << 8 | (r[0] & 0xF)));
     }
-    CHECK(pNtQuerySystemInformation(1, &pi, 16, &ret) == ST_INFO_LENGTH_MISMATCH && ret == 12);
+    CHECK(pNtQuerySystemInformation(1, &pi, 8, &ret) == ST_INFO_LENGTH_MISMATCH && ret == 12);
+    CHECK(pNtQuerySystemInformation(1, &pi, 16, &ret) == 0 && ret == 12);
     CHECK(pRtlGetNativeSystemInformation(1, &pi, sizeof pi, NULL) == 0 && pi.arch == 9 /* AMD64 */);
     CHECK(pNtQuerySystemInformation(63, &pi, sizeof pi, NULL) == 0 && pi.arch == 0 /* x86 */);
     /* SystemPerformanceInformation */
@@ -258,10 +259,14 @@ static void test_sysinfo(void)
     BYTE b1[64], b2[64];
     CHECK(pNtQuerySystemInformation(0, b1, sizeof(void *) == 8 ? 64 : 44, NULL) == 0 && pNtQuerySystemInformation(62, b2, sizeof(void *) == 8 ? 64 : 44, NULL) == 0 &&
           !memcmp(b1, b2, sizeof(void *) == 8 ? 64 : 44));
-    /* SystemLogicalProcessorInformation = GetLogicalProcessorInformation */
+    /* SystemLogicalProcessorInformation = GetLogicalProcessorInformation (x64; WoW64 returns STATUS_INVALID_INFO_CLASS) */
+#ifdef _WIN64
     DWORD glen = 0; GetLogicalProcessorInformation(NULL, &glen);
     CHECK(pNtQuerySystemInformation(73, buf, 8, &ret) == ST_INFO_LENGTH_MISMATCH && ret == glen);
     CHECK(glen <= sizeof buf && pNtQuerySystemInformation(73, buf, sizeof buf, &ret) == 0 && ret == glen);
+#else
+    CHECK(pNtQuerySystemInformation(73, buf, 8, &ret) == (NTSTATUS)0xC0000003);
+#endif
     /* SystemProcessIdInformation: our image as an NT path, the caller's buffer */
     struct { HANDLE pid; USTR name; } pid_info; WCHAR nb[MAX_PATH];
     pid_info.pid = (HANDLE)(ULONG_PTR)GetCurrentProcessId(); pid_info.name.Buffer = nb; pid_info.name.MaximumLength = 4; pid_info.name.Length = 0;
@@ -272,7 +277,11 @@ static void test_sysinfo(void)
     pid_info.pid = (HANDLE)(ULONG_PTR)0x7FFFFFF0;
     pid_info.name.Length = 0;
     CHECK(pNtQuerySystemInformation(88, &pid_info, sizeof pid_info, &ret) == (NTSTATUS)0xC000000B);   /* STATUS_INVALID_CID */
+#ifdef _WIN64
     CHECK(pNtQuerySystemInformation(88, &pid_info, 4, &ret) == ST_INFO_LENGTH_MISMATCH);
+#else
+    CHECK(pNtQuerySystemInformation(88, &pid_info, 4, &ret) == (NTSTATUS)0xC000000D);
+#endif
     /* SystemBootEnvironmentInformation */
     struct { GUID id; ULONG fw; ULONGLONG flags; } be; memset(&be, 0, sizeof be);
     CHECK(pNtQuerySystemInformation(90, &be, sizeof be, &ret) == 0 && (be.fw == 1 || be.fw == 2) && be.id.Data1 | be.id.Data2);
@@ -3339,7 +3348,11 @@ static void test_object_namespace(void)
     /* NtQueryDirectoryObject error cases & probing */
     ctx = 0xdeadbeef; retlen = 0xdeadbeef;
     CHECK(pNtQueryDirectoryObject(NULL, rawbuf, sizeof rawbuf, TRUE, TRUE, &ctx, &retlen) == ST_BAD_HANDLE);
+#ifdef _WIN64
     CHECK(ctx == 0xdeadbeef && retlen == 0xdeadbeef);
+#else
+    CHECK(ctx == 0xdeadbeef && retlen == 0);   /* Win11 26100 WoW64 writes local retlen=0 back on exit */
+#endif
     WCHAR ev_global[64], ev_leaf[48], job_global[64], job_leaf[48];
     DWORD my_pid = GetCurrentProcessId();
     swprintf(ev_leaf, 48, L"tt_dir_enum_ev_%lu", (unsigned long)my_pid);
