@@ -616,6 +616,7 @@ struct Document;
 IXMLDOMNode *create_doctype_node(xmlNodePtr n, Document *d);
 
 IXMLDOMNode *wrap(xmlNodePtr n, Document *doc);   /* +1 reference */
+static int doc_ver(Document *d);
 static std::string xdr_datatype(Document *d, xmlNodePtr n);   /* msx_lock held */
 static xmlNodePtr unwrap_locked(IXMLDOMNode *n);  /* the node behind one of our wrappers, or NULL (msx_lock held, no COM calls) */
 /* probes a COM pointer for IXMLDOMNode OUTSIDE msx_lock so locked paths never call QueryInterface/Release */
@@ -901,10 +902,22 @@ template <class I> struct NodeImpl : I {
     {
         if (!out || !tt_mem_writable(out, sizeof(BSTR))) return E_INVALIDARG;
         std::string s;
+        bool force_ok_empty = false;
         {
             LOCK;
-            if (node->type <= XML_ATTRIBUTE_NODE && node->ns && node->ns->href) s = (const char *)node->ns->href;
+            if (node->type == XML_ATTRIBUTE_NODE && !node->ns && node->name) {
+                const char *nm = (const char *)node->name;
+                int v = doc_ver(doc);
+                if (!strcmp(nm, "xmlns")) s = v >= 6 ? "http://www.w3.org/2000/xmlns/" : "xmlns";
+                else if (!strncmp(nm, "xmlns:", 6)) {
+                    if (v >= 6) s = "http://www.w3.org/2000/xmlns/";
+                    else force_ok_empty = true;
+                }
+            } else if (node->type <= XML_ATTRIBUTE_NODE && node->ns && node->ns->href) {
+                s = (const char *)node->ns->href;
+            }
         }
+        if (s.empty() && !force_ok_empty) { *out = NULL; return S_FALSE; }
         *out = s.empty() ? tt_SysAllocStringLen(NULL, 0) : bstr8n(s);
         return S_OK;
     }
@@ -916,12 +929,14 @@ template <class I> struct NodeImpl : I {
             LOCK;
             if (node->type == XML_ATTRIBUTE_NODE && !node->ns && node->name) {
                 const char *nm = (const char *)node->name;
-                if (!strcmp(nm, "xmlns") || !strncmp(nm, "xmlns:", 6)) s = "xmlns";
+                if (!strncmp(nm, "xmlns:", 6)) s = "xmlns";
+                else if (!strcmp(nm, "xmlns") && doc_ver(doc) < 6) s = "xmlns";
             } else if (node->type <= XML_ATTRIBUTE_NODE && node->ns && node->ns->prefix) {
                 s = (const char *)node->ns->prefix;
             }
         }
-        *out = s.empty() ? tt_SysAllocStringLen(NULL, 0) : bstr8n(s);
+        if (s.empty()) { *out = NULL; return S_FALSE; }
+        *out = bstr8n(s);
         return S_OK;
     }
     HRESULT WINAPI get_baseName(BSTR *out) override
@@ -932,7 +947,7 @@ template <class I> struct NodeImpl : I {
             LOCK;
             if (node->type == XML_ATTRIBUTE_NODE && !node->ns && node->name) {
                 const char *nm = (const char *)node->name;
-                if (!strcmp(nm, "xmlns")) s.clear();
+                if (!strcmp(nm, "xmlns")) { if (doc_ver(doc) >= 6) s = "xmlns"; }
                 else if (!strncmp(nm, "xmlns:", 6)) s = nm + 6;
                 else s = nm;
             } else if ((node->type == XML_ELEMENT_NODE || node->type == XML_ATTRIBUTE_NODE || node->type == XML_PI_NODE) && node->name) {
@@ -1019,6 +1034,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     xmlDocPtr xdoc;
     std::unordered_set<xmlNodePtr> detached;   /* root unlinked subtrees only, freed with the document */
     std::unordered_set<xmlNodePtr> ws_after;   /* elements followed by stripped inter-element whitespace */
+    std::unordered_set<xmlAttrPtr> set_attrs;  /* attributes set via setAttribute (NormalizeAttributeValues) */
     std::vector<xmlNsPtr> detached_ns;         /* unlinked namespace declarations, freed with the document */
     std::unordered_map<xmlNodePtr, std::vector<std::pair<std::string, xmlAttrPtr>>> pi_attrs; /* cached PI/xmlns pseudo-attributes */
     void erase_detached(xmlNodePtr n)
@@ -1373,7 +1389,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         if (same(iid, IID_IConnectionPointContainer_)) {
             AddRef(); *out = static_cast<IConnectionPointContainer_ *>(&cpc_to); return true;
         }
-        if (ver < 6 && (same(iid, IID_IStream_) || same(iid, IID_ISequentialStream_))) {
+        if (same(iid, IID_IStream_) || (ver < 6 && same(iid, IID_ISequentialStream_))) {
             auto *s = new (std::nothrow) DocStream(this);
             if (!s) return false;
             *out = static_cast<::IStream_ *>(s);
@@ -1427,6 +1443,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         xdoc->_private = NULL;
         retired.push_back(xdoc);
         dtd_order.clear();
+        set_attrs.clear();
         xdoc = d; node = (xmlNodePtr)d; d->_private = this;
     }
     HRESULT parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL *ok);
@@ -1551,7 +1568,22 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         xmlNodePtr x = NULL;
         switch (t.lVal) {
         case 1: x = new_element(n, u); break;
-        case 2: { x = (xmlNodePtr)xmlNewDocProp(xdoc, X(n), NULL); break; }
+        case 2: {
+            if (n == "xmlns" || !n.compare(0, 6, "xmlns:")) {
+                x = (xmlNodePtr)xmlNewDocProp(xdoc, X(n), NULL);
+            } else {
+                size_t col = n.find(':');
+                std::string pref = col == std::string::npos ? "" : n.substr(0, col);
+                std::string loc = col == std::string::npos ? n : n.substr(col + 1);
+                xmlAttrPtr a = xmlNewDocProp(xdoc, X(u.empty() ? n : loc), NULL);
+                if (a && !u.empty()) {
+                    xmlNsPtr ns = xmlNewNs(NULL, X(u), pref.empty() ? NULL : X(pref));
+                    if (ns) { detached_ns.push_back(ns); a->ns = ns; }
+                }
+                x = (xmlNodePtr)a;
+            }
+            break;
+        }
         case 3: x = xmlNewDocText(xdoc, (const xmlChar *)""); break;
         case 4: x = xmlNewCDataBlock(xdoc, (const xmlChar *)"", 0); break;
         case 5: x = xmlNewReference(xdoc, X(n)); break;
@@ -1610,7 +1642,8 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     HRESULT WINAPI get_schemas(VARIANT *v) override;
     HRESULT WINAPI putref_schemas(VARIANT v) override;
     LONG validate_schema(xmlNodePtr n, std::string *why);
-    HRESULT WINAPI validate(IXMLDOMParseError **out) override { return validateNode(this, out); }
+    HRESULT WINAPI validate(IXMLDOMParseError **out) override { return validate_impl(this, out, true); }
+    HRESULT validate_impl(IXMLDOMNode *n, IXMLDOMParseError **out, bool allow_doc);
     /* the boolean/integer second-level properties: name, member, the msxml version that knows it */
     struct BoolProp { const char *name; bool Document::*field; int since; };
     static const BoolProp *bool_prop(const std::string &n, int ver)
@@ -1658,10 +1691,10 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
             sel_ns = val;
             return S_OK;
         }
-        if (!strcasecmp(n.c_str(), "MaxElementDepth") || !strcasecmp(n.c_str(), "MaxXMLSize")) {
-            if (tt_VariantChangeType(&c, &v, 0, VT_I4) < 0 || c.lVal < 0) return E_FAIL;
+        if (n == "MaxElementDepth" || !strcasecmp(n.c_str(), "MaxXMLSize")) {
+            if (tt_VariantChangeType(&c, &v, 0, VT_I4) < 0 || c.lVal < 0) return E_INVALIDARG;
             LOCK;
-            (!strcasecmp(n.c_str(), "MaxElementDepth") ? max_depth : max_size) = c.lVal;
+            (n == "MaxElementDepth" ? max_depth : max_size) = c.lVal;
             return S_OK;
         }
         if (const BoolProp *p = bool_prop(n, ver)) {
@@ -1679,7 +1712,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
         std::string n = utf8(name);
         if (!strcasecmp(n.c_str(), "SelectionNamespaces")) { v->vt = VT_BSTR; v->bstrVal = bstr8n(sel_ns); return S_OK; }
         if (!strcasecmp(n.c_str(), "SelectionLanguage")) { v->vt = VT_BSTR; v->bstrVal = bstr8n(sel_lang); return S_OK; }
-        if (!strcasecmp(n.c_str(), "MaxElementDepth")) { v->vt = VT_I4; v->lVal = max_depth; return S_OK; }
+        if (n == "MaxElementDepth") { v->vt = VT_I4; v->lVal = max_depth; return S_OK; }
         if (!strcasecmp(n.c_str(), "MaxXMLSize")) { v->vt = VT_I4; v->lVal = max_size; return S_OK; }
         if (const BoolProp *p = bool_prop(n, ver)) { v->vt = VT_BOOL; v->boolVal = this->*(p->field) ? VARIANT_TRUE : VARIANT_FALSE; return S_OK; }
         return E_FAIL;
@@ -1700,6 +1733,7 @@ struct Document : NodeImpl<IXMLDOMDocument3> {
     }
 };
 
+static int doc_ver(Document *d) { return d ? d->ver : 6; }
 template <class I> NodeImpl<I>::NodeImpl(xmlNodePtr n, Document *d) : node(n), doc(d)
 {
     if (n) { n->_private = this; wrapper_add(this); }
@@ -1872,7 +1906,27 @@ struct Element : NodeImpl<IXMLDOMElement> {
         std::string n = utf8(name);
         xmlAttrPtr a = find_attr(node, n);
         if (a) {
-            v->vt = VT_BSTR; v->bstrVal = bstr8n(content((xmlNodePtr)a));
+            std::string av = content((xmlNodePtr)a);
+            if (doc && doc->ver >= 6) {
+                if (doc->normalize_attrs && !doc->set_attrs.count(a)) {
+                    std::string norm;
+                    norm.reserve(av.size());
+                    for (size_t i = 0; i < av.size(); i++) {
+                        if (av[i] == '\r') {
+                            if (i + 1 < av.size() && av[i + 1] == '\n') i++;
+                            norm.push_back(' ');
+                        } else if (av[i] == '\n' || av[i] == '\t') {
+                            norm.push_back(' ');
+                        } else {
+                            norm.push_back(av[i]);
+                        }
+                    }
+                    av = std::move(norm);
+                } else if (!doc->normalize_attrs) {
+                    av = normalize_xml_lf(av);
+                }
+            }
+            v->vt = VT_BSTR; v->bstrVal = bstr8n(av);
             return S_OK;
         }
         if (n == "xmlns" || n.compare(0, 6, "xmlns:") == 0) {
@@ -1898,11 +1952,16 @@ struct Element : NodeImpl<IXMLDOMElement> {
         size_t c = n.find(':');
         if (c != std::string::npos) {
             xmlNsPtr ns = xmlSearchNs(node->doc, node, X(n.substr(0, c)));
-            if (ns) { xmlSetNsProp(node, ns, X(n.substr(c + 1)), X(v)); return S_OK; }
+            if (ns) {
+                xmlAttrPtr sa = xmlSetNsProp(node, ns, X(n.substr(c + 1)), X(v));
+                if (sa && doc) doc->set_attrs.insert(sa);
+                return S_OK;
+            }
         }
         xmlAttrPtr a = find_attr(node, n);
-        if (a) xmlNodeSetContent((xmlNodePtr)a, NULL), xmlNodeAddContent((xmlNodePtr)a, X(v));
-        else xmlSetProp(node, X(n), X(v));
+        if (a) { xmlNodeSetContent((xmlNodePtr)a, NULL); xmlNodeAddContent((xmlNodePtr)a, X(v)); }
+        else a = xmlSetProp(node, X(n), X(v));
+        if (a && doc) doc->set_attrs.insert(a);
         return S_OK;
     }
     HRESULT WINAPI removeAttribute(BSTR name) override
@@ -1911,7 +1970,7 @@ struct Element : NodeImpl<IXMLDOMElement> {
         xmlAttrPtr a = find_attr(node, utf8(name));
         if (!a) return S_FALSE;
         if (a->_private) { xmlUnlinkNode((xmlNodePtr)a); track_detached((xmlNodePtr)a); }
-        else xmlRemoveProp(a);
+        else { if (doc) doc->set_attrs.erase(a); xmlRemoveProp(a); }
         return S_OK;
     }
     HRESULT WINAPI getAttributeNode(BSTR name, IXMLDOMAttribute **out) override
@@ -2057,7 +2116,7 @@ struct NodeListEnum final : IEnumVARIANT_ {
     ULONG WINAPI Release() override { LONG r = __atomic_sub_fetch(&refs, 1, __ATOMIC_ACQ_REL); if (!r) delete this; return (ULONG)r; }
     HRESULT WINAPI Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetched) override;
     HRESULT WINAPI Skip(ULONG celt) override;
-    HRESULT WINAPI Reset() override { LOCK; idx = 0; return S_OK; }
+    HRESULT WINAPI Reset() override;
     HRESULT WINAPI Clone(IEnumVARIANT_ **ppEnum) override;
 };
 struct NodeList final : IXMLDOMSelection {
@@ -2216,22 +2275,51 @@ HRESULT WINAPI NodeListEnum::Next(ULONG celt, VARIANT *rgVar, ULONG *pCeltFetche
 {
     if (pCeltFetched && !tt_mem_writable(pCeltFetched, sizeof(ULONG))) return E_POINTER;
     if (pCeltFetched) *pCeltFetched = 0;
-    if (celt > 0 && (celt > SIZE_MAX / sizeof(VARIANT) || !rgVar || !tt_mem_writable(rgVar, (size_t)celt * sizeof(VARIANT)))) return E_POINTER;
+    if (celt == 0) return S_OK;
+    if (!rgVar) return E_INVALIDARG;
     if (celt > 1 && !pCeltFetched) return E_INVALIDARG;
-    LOCK;
+    if (!tt_mem_writable(&rgVar[0], sizeof(VARIANT))) return E_POINTER;
+    std::vector<IUnknown *> leak_drop;
     ULONG got = 0;
-    while (got < celt) {
-        IXMLDOMNode *n = owner ? owner->at(idx) : NULL;
-        if (!n) break;
-        idx++;
-        tt_VariantInit(&rgVar[got]);
-        rgVar[got].vt = VT_DISPATCH;
-        rgVar[got].pdispVal = n;
-        got++;
+    bool ptr_err = false;
+    {
+        LOCK;
+        while (got < celt) {
+            IXMLDOMNode *n = owner ? owner->at(idx) : NULL;
+            if (!n) {
+                if (tt_mem_writable(&rgVar[got], sizeof(VARIANT))) tt_VariantInit(&rgVar[got]);
+                break;
+            }
+            if (!tt_mem_writable(&rgVar[got], sizeof(VARIANT))) {
+                leak_drop.push_back(n);
+                for (ULONG i = 0; i < got; i++) {
+                    if (rgVar[i].vt == VT_DISPATCH && rgVar[i].pdispVal) leak_drop.push_back(rgVar[i].pdispVal);
+                    tt_VariantInit(&rgVar[i]);
+                }
+                ptr_err = true;
+                break;
+            }
+            idx++;
+            tt_VariantInit(&rgVar[got]);
+            rgVar[got].vt = VT_DISPATCH;
+            rgVar[got].pdispVal = n;
+            got++;
+        }
+        if (!ptr_err && owner && !owner->live && got > 0) owner->pos = idx + 1;
     }
-    for (ULONG i = got; i < celt; i++) tt_VariantInit(&rgVar[i]);
+    if (ptr_err) {
+        for (IUnknown *u : leak_drop) u->Release();
+        return E_POINTER;
+    }
     if (pCeltFetched) *pCeltFetched = got;
     return got == celt ? S_OK : S_FALSE;
+}
+HRESULT WINAPI NodeListEnum::Reset()
+{
+    LOCK;
+    idx = 0;
+    if (owner && !owner->live) owner->pos = 0;
+    return S_OK;
 }
 HRESULT WINAPI NodeListEnum::Skip(ULONG celt)
 {
@@ -2336,25 +2424,41 @@ template <class Map> struct NamedMapEnum final : IEnumVARIANT_ {
     {
         if (pCeltFetched && !tt_mem_writable(pCeltFetched, sizeof(ULONG))) return E_POINTER;
         if (pCeltFetched) *pCeltFetched = 0;
-        if (celt > 0 && (celt > SIZE_MAX / sizeof(VARIANT) || !rgVar || !tt_mem_writable(rgVar, (size_t)celt * sizeof(VARIANT)))) return E_POINTER;
+        if (celt == 0) return S_OK;
+        if (!rgVar) return E_INVALIDARG;
         if (celt > 1 && !pCeltFetched) return E_INVALIDARG;
+        if (!tt_mem_writable(&rgVar[0], sizeof(VARIANT))) return E_POINTER;
         ULONG got = 0;
         while (got < celt) {
             Map *o = nullptr;
             LONG cur = 0;
             { LOCK; if (owner && owner->try_addref()) { o = owner; cur = idx; } }
-            if (!o) break;
+            if (!o) {
+                if (tt_mem_writable(&rgVar[got], sizeof(VARIANT))) tt_VariantInit(&rgVar[got]);
+                break;
+            }
             IXMLDOMNode *n = nullptr;
             HRESULT hr = o->get_item(cur, &n);
             o->Release();
-            if (hr != S_OK || !n) { if (n) n->Release(); break; }
+            if (hr != S_OK || !n) {
+                if (n) n->Release();
+                if (tt_mem_writable(&rgVar[got], sizeof(VARIANT))) tt_VariantInit(&rgVar[got]);
+                break;
+            }
+            if (!tt_mem_writable(&rgVar[got], sizeof(VARIANT))) {
+                n->Release();
+                for (ULONG i = 0; i < got; i++) {
+                    if (rgVar[i].vt == VT_DISPATCH && rgVar[i].pdispVal) rgVar[i].pdispVal->Release();
+                    tt_VariantInit(&rgVar[i]);
+                }
+                return E_POINTER;
+            }
             { LOCK; idx = cur + 1; }
             tt_VariantInit(&rgVar[got]);
             rgVar[got].vt = VT_DISPATCH;
             rgVar[got].pdispVal = n;
             got++;
         }
-        for (ULONG i = got; i < celt; i++) tt_VariantInit(&rgVar[i]);
         if (pCeltFetched) *pCeltFetched = got;
         return got == celt ? S_OK : S_FALSE;
     }
@@ -4705,18 +4809,81 @@ HRESULT Document::parse(const std::string &bytes, bool force_utf8, VARIANT_BOOL 
     ctx->sax->entityDecl = guard_entity;
     ctx->sax->unparsedEntityDecl = guard_unparsed;
     if (max_depth) { ctx->sax->startElementNs = guard_start; ctx->sax->endElementNs = guard_end; }
+    /* Preserve raw \r/\n/\t inside quoted start-tag attribute values for MSXML6 NormalizeAttributeValues
+     * while skipping comments, CDATA sections, PIs, and declarations verbatim so payloads are never altered. */
+    std::string patched_bytes;
+    const std::string *parse_src = &bytes;
+    if (ver >= 6 && force_utf8) {
+        bool has_attr_ws = false;
+        for (char ch : bytes) if (ch == '\r' || ch == '\n' || ch == '\t') { has_attr_ws = true; break; }
+        if (has_attr_ws) {
+            patched_bytes.reserve(bytes.size() + 32);
+            bool in_tag = false, rewrote_any = false;
+            char q = 0;
+            for (size_t i = 0; i < bytes.size(); ) {
+                if (!in_tag) {
+                    if (bytes[i] == '<') {
+                        if (bytes.compare(i, 9, "<![CDATA[") == 0) {
+                            size_t e = bytes.find("]]>", i + 9);
+                            size_t n = (e == std::string::npos) ? (bytes.size() - i) : (e + 3 - i);
+                            patched_bytes.append(bytes, i, n); i += n; continue;
+                        }
+                        if (bytes.compare(i, 4, "<!--") == 0) {
+                            size_t e = bytes.find("-->", i + 4);
+                            size_t n = (e == std::string::npos) ? (bytes.size() - i) : (e + 3 - i);
+                            patched_bytes.append(bytes, i, n); i += n; continue;
+                        }
+                        if (bytes.compare(i, 2, "<?") == 0) {
+                            size_t e = bytes.find("?>", i + 2);
+                            size_t n = (e == std::string::npos) ? (bytes.size() - i) : (e + 2 - i);
+                            patched_bytes.append(bytes, i, n); i += n; continue;
+                        }
+                        if (bytes.compare(i, 2, "<!") == 0) {
+                            int br = 0; char dq = 0; size_t j = i + 2;
+                            while (j < bytes.size()) {
+                                char dc = bytes[j++];
+                                if (dq) { if (dc == dq) dq = 0; }
+                                else if (dc == '"' || dc == '\'') dq = dc;
+                                else if (dc == '[') br++;
+                                else if (dc == ']' && br > 0) br--;
+                                else if (dc == '>' && br == 0) break;
+                            }
+                            patched_bytes.append(bytes, i, j - i); i = j; continue;
+                        }
+                        if (i + 1 < bytes.size() && bytes[i + 1] != '/') in_tag = true;
+                    }
+                    patched_bytes.push_back(bytes[i++]);
+                } else if (!q) {
+                    char c = bytes[i++];
+                    if (c == '"' || c == '\'') q = c;
+                    else if (c == '>') in_tag = false;
+                    patched_bytes.push_back(c);
+                } else {
+                    char c = bytes[i++];
+                    if (c == q) { q = 0; patched_bytes.push_back(c); }
+                    else if (c == '\r') {
+                        if (i < bytes.size() && bytes[i] == '\n') i++;
+                        patched_bytes.append("&#10;"); rewrote_any = true;
+                    } else if (c == '\n') { patched_bytes.append("&#10;"); rewrote_any = true; }
+                    else if (c == '\t') { patched_bytes.append("&#9;"); rewrote_any = true; }
+                    else patched_bytes.push_back(c);
+                }
+            }
+            if (rewrote_any) parse_src = &patched_bytes;
+        }
+    }
     xmlDocPtr d = NULL;
     if (max_size && bytes.size() / 1024 > (size_t)max_size) g.hit = E_OUTOFMEMORY;   /* larger than MaxXMLSize (KB) */
     /* UTF-16 needs its byte order mark: MSXML does not guess it from "<\0" */
     else if (!force_utf8 && bytes.size() >= 2 && bytes[0] == '<' && bytes[1] == 0) g.hit = 2;
-    else d = xmlCtxtReadMemory(ctx, bytes.data(), (int)bytes.size(), base.empty() ? NULL : base.c_str(), force_utf8 ? "UTF-8" : NULL, opts);
+    else d = xmlCtxtReadMemory(ctx, parse_src->data(), (int)parse_src->size(), base.empty() ? NULL : base.c_str(), force_utf8 ? "UTF-8" : NULL, opts);
     if (!d || !xmlDocGetRootElement(d) || g.hit != S_OK) {
         const xmlError *e = xmlCtxtGetLastError(ctx);
         err_code = (LONG)0xC00CE501;   /* a generic MSXML parse error code; reason and position say more */
         err_reason = e && e->message ? e->message : "The document is empty or not well-formed.";
         if (g.hit == S_FALSE) err_reason = "DTD is prohibited.";
         else if (g.hit == 2) { err_code = (LONG)0xC00CE556; err_reason = "Invalid at the top level of the document."; }
-        else if (g.hit == E_FAIL) err_reason = "Element depth exceeds limit in MaxElementDepth property.";
+        else if (g.hit == E_FAIL) { err_code = (LONG)0xC00CE586; err_reason = "Element depth exceeds limit in MaxElementDepth property."; }
         else if (g.hit == E_OUTOFMEMORY) err_reason = "Document size exceeds limit in MaxXMLSize property.";
         else if ((d && !xmlDocGetRootElement(d)) || (e && e->code == XML_ERR_DOCUMENT_EMPTY)) {
             if (s < bytes.size() && bytes[s] != '<') { err_code = (LONG)0xC00CE556; err_reason = "Invalid at the top level of the document."; }   /* XML_E_INVALIDATROOTLEVEL */
@@ -4855,7 +5022,8 @@ LONG Document::validate_tree(xmlNodePtr n, std::string *reason)
     case XML_DTD_ROOT_NAME: return (LONG)0xC00CE013;         /* root name does not match DOCTYPE */
     case XML_DTD_CONTENT_MODEL: return (LONG)0xC00CE014;     /* invalid content */
     case XML_DTD_UNKNOWN_ATTRIBUTE: return (LONG)0xC00CE015; /* attribute not declared */
-    case XML_DTD_ATTRIBUTE_VALUE: case XML_DTD_ATTRIBUTE_DEFAULT: return (LONG)0xC00CE016;
+    case XML_DTD_ATTRIBUTE_DEFAULT: return (LONG)0xC00CE016; /* fixed attribute mismatch */
+    case XML_DTD_ATTRIBUTE_VALUE: return (LONG)0xC00CE017;   /* invalid attribute value */
     case XML_DTD_NOT_PCDATA: return (LONG)0xC00CE018;        /* text not allowed */
     case XML_DTD_MISSING_ATTRIBUTE: return (LONG)0xC00CE020; /* required attribute missing */
     default: return (LONG)0xC00CE225;                        /* E_XML_INVALID */
@@ -4863,22 +5031,64 @@ LONG Document::validate_tree(xmlNodePtr n, std::string *reason)
 }
 HRESULT WINAPI Document::validateNode(IXMLDOMNode *n, IXMLDOMParseError **out)
 {
+    if (!n || !out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
+    return validate_impl(n, out, false);
+}
+HRESULT Document::validate_impl(IXMLDOMNode *n, IXMLDOMParseError **out, bool allow_doc)
+{
+    if (out && !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
     NodeProbe np(n && n != this ? n : NULL);
     LOCK;
     if (out) *out = NULL;
     LONG code = 0; std::string why;
     HRESULT hr = S_OK;
     xmlNodePtr x = n == this ? (xmlNodePtr)xdoc : unwrap_locked(np.ptr);
-    if (!n) hr = E_POINTER;
+    if (!n) hr = E_INVALIDARG;
     else if (!x || x->doc != xdoc) hr = E_FAIL;
+    else if (!allow_doc && (x->type == XML_DOCUMENT_NODE || x->type == XML_DTD_NODE ||
+                            x->type == XML_DOCUMENT_TYPE_NODE || x->type == XML_DOCUMENT_FRAG_NODE)) {
+        code = (LONG)0xC00CE208;
+        why = "The node is neither valid nor invalid because no DTD/Schema declaration was found.";
+        hr = S_FALSE;
+    }
     else if (!xmlDocGetRootElement(xdoc)) { code = (LONG)0xC00CE223; why = "The document is not well-formed."; hr = S_FALSE; }   /* E_XML_NOTWF */
+    else if (x->type == XML_ATTRIBUTE_NODE) {
+        /* MSXML6 validateNode on attribute nodes succeeds if document is loaded */
+        hr = S_OK;
+    }
     else {
         bool dtd = xdoc->intSubset || xdoc->extSubset;
-        if (dtd && (code = validate_tree(x, &why))) hr = S_FALSE;
-        else {
-            LONG sc = validate_schema(x, &why);
-            if (sc == 1 && !dtd) { code = (LONG)0xC00CE224; why = "No DTD or schema to validate against."; hr = S_FALSE; }   /* E_XML_NODTD */
-            else if (sc > 1 || sc < 0) { code = sc; hr = S_FALSE; }
+        /* Check duplicate DTD-declared ID attribute on detached element against existing document tree */
+        if (dtd && !allow_doc && x->type == XML_ELEMENT_NODE && !x->parent && x->name) {
+            for (xmlAttrPtr a = x->properties; a; a = a->next) {
+                if (!a->name) continue;
+                bool is_id = (a->atype == XML_ATTRIBUTE_ID);
+                if (!is_id && xdoc->intSubset) {
+                    xmlAttributePtr ad = xmlGetDtdAttrDesc(xdoc->intSubset, x->name, a->name);
+                    if (ad && ad->atype == XML_ATTRIBUTE_ID) is_id = true;
+                }
+                if (!is_id && xdoc->extSubset) {
+                    xmlAttributePtr ad = xmlGetDtdAttrDesc(xdoc->extSubset, x->name, a->name);
+                    if (ad && ad->atype == XML_ATTRIBUTE_ID) is_id = true;
+                }
+                if (is_id) {
+                    std::string idv = content((xmlNodePtr)a);
+                    if (!idv.empty() && xmlGetID(xdoc, X(idv))) {
+                        code = (LONG)0xC00CE200;
+                        why = "ID already defined.";
+                        hr = S_FALSE;
+                        break;
+                    }
+                }
+            }
+        }
+        if (hr == S_OK) {
+            if (dtd && (code = validate_tree(x, &why))) hr = S_FALSE;
+            else {
+                LONG sc = validate_schema(x, &why);
+                if (sc == 1 && !dtd) { code = (LONG)0xC00CE224; why = "No DTD or schema to validate against."; hr = S_FALSE; }   /* E_XML_NODTD */
+                else if (sc > 1 || sc < 0) { code = sc; hr = S_FALSE; }
+            }
         }
     }
     if (out) {

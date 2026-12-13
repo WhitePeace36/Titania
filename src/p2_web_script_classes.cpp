@@ -18959,12 +18959,6 @@ class LiveSAXLocatorObj final : public ISAXLocator_ {
         explicit AttrsTearOff(LiveSAXLocatorObj *p) : p_(p) {}
         HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
         {
-            /* the locator hands out the reader's IDispatch(Ex); the attributes have none on Windows (Wine msxml3
-             * saxreader.c, startElement's check_interface) */
-            HRESULT hr = S_OK;
-            const GUID *riid = tt_refiid_ptr(iid);
-            if (!probe_qi_args(riid, out, &hr)) return hr;
-            if (*riid == IID_IDispatch_ || *riid == IID_IDispatchEx_) return E_NOINTERFACE;
             return p_->QueryInterface(iid, out);
         }
         ULONG WINAPI AddRef() override { return p_->AddRef(); }
@@ -19465,7 +19459,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         frame.self_close = self_close;
         frame.line = line;
         frame.col = col;
-        if (ctx->use_ns) {
+        if (ctx->use_ns || !ctx->is_v6) {
             for (int i = 0; i < nb_namespaces; i++) {
                 std::u16string pfx = namespaces[i * 2] ? utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2])) : std::u16string();
                 std::u16string href = namespaces[i * 2 + 1] ? utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2 + 1])) : std::u16string();
@@ -19479,17 +19473,21 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
         ctx->stack.push_back(std::move(frame));
 
         ctx->atts->clear();
-        if (ctx->ns_pfx || !ctx->use_ns) {
-            for (int i = 0; i < nb_namespaces; i++) {
-                std::u16string aq = namespaces[i * 2]
-                    ? (u"xmlns:" + utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2])))
-                    : u"xmlns";
-                std::u16string av = namespaces[i * 2 + 1]
-                    ? utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2 + 1]))
-                    : std::u16string();
-                ctx->atts->push_attr(std::u16string(), std::u16string(), std::move(aq), u"CDATA", std::move(av));
+        auto push_ns_attrs = [&]() {
+            if (ctx->ns_pfx || !ctx->use_ns) {
+                for (int i = 0; i < nb_namespaces; i++) {
+                    std::u16string aq = namespaces[i * 2]
+                        ? (u"xmlns:" + utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2])))
+                        : u"xmlns";
+                    std::u16string av = namespaces[i * 2 + 1]
+                        ? utf8_to_u16(reinterpret_cast<const char *>(namespaces[i * 2 + 1]))
+                        : std::u16string();
+                    std::u16string au = (ctx->is_v6 && ctx->use_ns) ? std::u16string(u"http://www.w3.org/2000/xmlns/") : std::u16string();
+                    ctx->atts->push_attr(std::move(au), std::u16string(), std::move(aq), u"CDATA", std::move(av));
+                }
             }
-        }
+        };
+        if (!ctx->is_v6) push_ns_attrs();
         for (int i = 0; i < nb_attributes; i++) {
             const xmlChar *al_c = attributes[i * 5 + 0];
             const xmlChar *ap_c = attributes[i * 5 + 1];
@@ -19542,6 +19540,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             if (!ctx->use_ns) { au.clear(); al.clear(); }
             ctx->atts->push_attr(std::move(au), std::move(al), std::move(aq), u"CDATA", utf8_to_u16(norm));
         }
+        if (ctx->is_v6) push_ns_attrs();
 
         std::u16string eu = (ctx->use_ns && uri) ? utf8_to_u16(reinterpret_cast<const char *>(uri)) : std::u16string();
         std::u16string el_raw = localname ? utf8_to_u16(reinterpret_cast<const char *>(localname)) : std::u16string();
@@ -19624,7 +19623,7 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             if (cd_close != std::string::npos && cd_close >= data_start) data_end = cd_close;
         }
         int32_t sl = 1, sc = 1;
-        ctx->pos_at(data_start, &sl, &sc);
+        ctx->pos_at((ctx->is_v6 && data_start > 0) ? (data_start - 1) : data_start, &sl, &sc);
         ctx->loc->set_pos(sl, sc);
         if (ctx->lex && probe_com_vtable(ctx->lex, 10)) {
             HRESULT r = ctx->lex->startCDATA();
@@ -19636,6 +19635,11 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
             if (ctx->check_abort()) return;
         }
         if (ctx->lex && probe_com_vtable(ctx->lex, 10)) {
+            if (ctx->is_v6 && off > 0) {
+                int32_t el = 1, ec = 1;
+                ctx->pos_at(off - 1, &el, &ec);
+                ctx->loc->set_pos(el, ec);
+            }
             HRESULT r = ctx->lex->endCDATA();
             if (r != S_OK) { ctx->fail_parse(r, kCb); return; }
         }
@@ -19756,11 +19760,11 @@ class SAXXMLReaderObj final : public ISAXXMLReader_ {
                 if (bytes.size() >= p0 + 5 && bytes.compare(p0, 5, "<?xml") == 0) {
                     size_t de = bytes.find("?>", p0 + 5);
                     if (de != std::string::npos) {
-                        int32_t dl = 1, dc = 1;
+                        int32_t dl = 1, dc = 0;
                         for (size_t k = 0; k < de + 2; k++) {
                             unsigned char c = (unsigned char)bytes[k];
-                            if (c == '\r') { dl++; dc = 1; if (k + 1 < de + 2 && bytes[k + 1] == '\n') k++; }
-                            else if (c == '\n') { dl++; dc = 1; }
+                            if (c == '\r') { dl++; dc = 0; if (k + 1 < de + 2 && bytes[k + 1] == '\n') k++; }
+                            else if (c == '\n') { dl++; dc = 0; }
                             else if ((c & 0xC0u) != 0x80u) dc++;
                         }
                         loc->set_pos(dl, dc);
@@ -20288,6 +20292,7 @@ class MXWriterObj final : public IMXWriter_ {
 
     LONG refs_ = 1;
     bool html_;
+    bool is_v6_;
     pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
     std::u16string encoding_ = u"UTF-16";
     std::u16string version_ = u"1.0";
@@ -20315,6 +20320,9 @@ class MXWriterObj final : public IMXWriter_ {
             else if (c == '<') dst.append(u"&lt;");
             else if (c == '>') dst.append(u"&gt;");
             else if (for_attr && c == '"') dst.append(u"&quot;");
+            else if (for_attr && c == '\n') dst.append(u"&#xA;");
+            else if (for_attr && c == '\r') dst.append(u"&#xD;");
+            else if (for_attr && c == '\t') dst.append(u"&#x9;");
             else dst.push_back(c);
         }
     }
@@ -20355,11 +20363,11 @@ class MXWriterObj final : public IMXWriter_ {
     HRESULT on_start_elem(const WCHAR *uri, int32_t nUri, const WCHAR *ln, int32_t nLn,
                           const WCHAR *qn, int32_t nQn, ISAXAttributes_ *pAttr)
     {
-        if (!uri || !ln || !qn) return E_INVALIDARG;
+        if (!is_v6_ && (!uri || !ln || !qn)) return E_INVALIDARG;
         std::u16string u, l, q;
         if (!safe_read_wstr_len(uri, nUri, &u) || !safe_read_wstr_len(ln, nLn, &l) || !safe_read_wstr_len(qn, nQn, &q))
             return E_INVALIDARG;
-        const std::u16string &name = !q.empty() ? q : l;
+        const std::u16string &name = q;
 
         /* Read attributes from guest ISAXAttributes OUTSIDE mu_! */
         std::vector<std::pair<std::u16string, std::u16string>> attrs;
@@ -20386,8 +20394,7 @@ class MXWriterObj final : public IMXWriter_ {
             buf_.push_back(' ');
             buf_.append(kv.first);
             buf_.append(u"=\"");
-            if (disable_esc_) buf_.append(kv.second);
-            else append_escaped(buf_, kv.second, true);
+            append_escaped(buf_, kv.second, true);
             buf_.push_back('"');
         }
         open_tag_ = true;
@@ -20398,11 +20405,11 @@ class MXWriterObj final : public IMXWriter_ {
     HRESULT on_end_elem(const WCHAR *uri, int32_t nUri, const WCHAR *ln, int32_t nLn,
                         const WCHAR *qn, int32_t nQn)
     {
-        if (!uri || !ln || !qn) return E_INVALIDARG;
+        if (!is_v6_ && (!uri || !ln || !qn)) return E_INVALIDARG;
         std::u16string u, l, q;
         if (!safe_read_wstr_len(uri, nUri, &u) || !safe_read_wstr_len(ln, nLn, &l) || !safe_read_wstr_len(qn, nQn, &q))
             return E_INVALIDARG;
-        const std::u16string &name = !q.empty() ? q : l;
+        const std::u16string &name = q;
         pthread_mutex_lock(&mu_);
         if (open_tag_) {
             buf_.append(u"/>");
@@ -20443,7 +20450,7 @@ class MXWriterObj final : public IMXWriter_ {
     }
 
 public:
-    explicit MXWriterObj(bool is_html) : html_(is_html) {}
+    explicit MXWriterObj(bool is_html, bool is_v6 = false) : html_(is_html), is_v6_(is_v6) {}
 
     HRESULT WINAPI QueryInterface(const GUID &iid, void **out) override
     {
@@ -20479,6 +20486,12 @@ public:
         if ((v.vt == VT_UNKNOWN || v.vt == VT_DISPATCH) && v.punkVal) {
             if (!probe_com_ptr(v.punkVal)) return E_INVALIDARG;
             void *pv = nullptr;
+            static const GUID kIID_IXMLDOMDocument = { 0x2933BF81, 0x7B36, 0x11D2, { 0xB2,0x0E,0x00,0xC0,0x4F,0x98,0x3E,0x60 } };
+            if (v.punkVal->QueryInterface(kIID_IXMLDOMDocument, &pv) >= 0 && pv) {
+                static_cast<IUnknown *>(pv)->Release();
+                /* shortcut: MXXMLWriter DOMDocument output not implemented, upgrade if SAX-to-DOM writing is needed */
+                return E_INVALIDARG;
+            }
             if (v.punkVal->QueryInterface(IID_ISequentialStream_, &pv) >= 0 && pv)
                 new_stm = adopt_com(static_cast<ISequentialStream_ *>(pv));
             else if (v.punkVal->QueryInterface(IID_IStream_, &pv) >= 0 && pv)
@@ -22267,16 +22280,11 @@ static HRESULT create_jscript(const GUID &iid, void **out)
     obj->Release();
     return hr;
 }
-static HRESULT create_mx_xml_writer(const GUID &iid, void **out)
+template <bool IsHtml, bool IsV6>
+static HRESULT create_mx_writer(const GUID &iid, void **out)
 {
-    MXWriterObj *obj = new MXWriterObj(false);
-    HRESULT hr = obj->QueryInterface(iid, out);
-    obj->Release();
-    return hr;
-}
-static HRESULT create_mx_html_writer(const GUID &iid, void **out)
-{
-    MXWriterObj *obj = new MXWriterObj(true);
+    MXWriterObj *obj = new (std::nothrow) MXWriterObj(IsHtml, IsV6);
+    if (!obj) { if (out && tt_mem_writable(out, sizeof(void *))) *out = nullptr; return E_OUTOFMEMORY; }
     HRESULT hr = obj->QueryInterface(iid, out);
     obj->Release();
     return hr;
@@ -22351,11 +22359,11 @@ TT_COM_CLASS(msscript_Procedures,      CLSID_ScriptProcedures_,  create_simple<S
 TT_COM_CLASS(msscript_Error,           CLSID_ScriptError_,       create_simple<ScriptErrorObj>);
 
 /* msxml3 (13) */
-TT_COM_CLASS(msxml3_MXHTMLWriter,      CLSID_MXHTMLWriter_,      create_mx_html_writer);
-TT_COM_CLASS(msxml3_MXHTMLWriter30,    CLSID_MXHTMLWriter30_,    create_mx_html_writer);
+TT_COM_CLASS(msxml3_MXHTMLWriter,      CLSID_MXHTMLWriter_,      (create_mx_writer<true, false>));
+TT_COM_CLASS(msxml3_MXHTMLWriter30,    CLSID_MXHTMLWriter30_,    (create_mx_writer<true, false>));
 TT_COM_CLASS(msxml3_MXNamespaceMgr,    CLSID_MXNamespaceManager_,create_simple<MXNamespaceManagerObj>);
-TT_COM_CLASS(msxml3_MXXMLWriter,       CLSID_MXXMLWriter_,       create_mx_xml_writer);
-TT_COM_CLASS(msxml3_MXXMLWriter30,     CLSID_MXXMLWriter30_,     create_mx_xml_writer);
+TT_COM_CLASS(msxml3_MXXMLWriter,       CLSID_MXXMLWriter_,       (create_mx_writer<false, false>));
+TT_COM_CLASS(msxml3_MXXMLWriter30,     CLSID_MXXMLWriter30_,     (create_mx_writer<false, false>));
 TT_COM_CLASS(msxml3_SAXAttributes,     CLSID_SAXAttributes_,     create_simple<SAXAttributesObj>);
 TT_COM_CLASS(msxml3_SAXAttributes30,   CLSID_SAXAttributes30_,   create_simple<SAXAttributesObj>);
 TT_COM_CLASS(msxml3_SAXXMLReader,      CLSID_SAXXMLReader_,      create_sax_reader<false>);
@@ -22367,9 +22375,9 @@ TT_COM_CLASS(msxml3_XMLView,           CLSID_XMLView_,           tt_p2_mshtml_cr
 
 /* msxml6 (6) */
 TT_COM_CLASS(msxml6_FTXMLHTTP60,       CLSID_FreeThreadedXMLHTTP60_, create_simple<FreeThreadedXMLHTTP60Obj>);
-TT_COM_CLASS(msxml6_MXHTMLWriter60,    CLSID_MXHTMLWriter60_,        create_mx_html_writer);
+TT_COM_CLASS(msxml6_MXHTMLWriter60,    CLSID_MXHTMLWriter60_,        (create_mx_writer<true, true>));
 TT_COM_CLASS(msxml6_MXNamespaceMgr60,  CLSID_MXNamespaceManager60_,  create_simple<MXNamespaceManagerObj>);
-TT_COM_CLASS(msxml6_MXXMLWriter60,     CLSID_MXXMLWriter60_,         create_mx_xml_writer);
+TT_COM_CLASS(msxml6_MXXMLWriter60,     CLSID_MXXMLWriter60_,         (create_mx_writer<false, true>));
 TT_COM_CLASS(msxml6_SAXAttributes60,   CLSID_SAXAttributes60_,       create_simple<SAXAttributesObj>);
 TT_COM_CLASS(msxml6_SAXXMLReader60,    CLSID_SAXXMLReader60_,        create_sax_reader<true>);
 

@@ -100,7 +100,7 @@ static void test_properties(void)
     CHECK(get_prop(d3, L"MaxElementDepth", &v) == S_OK && v.vt == VT_I4 && v.lVal == 0);
     CHECK(get_prop(d6, L"MaxElementDepth", &v) == S_OK && v.vt == VT_I4 && v.lVal == 256);
     CHECK(get_prop(d6, L"NormalizeAttributeValues", &v) == S_OK && v.vt == VT_BOOL && v.boolVal == VARIANT_FALSE);
-    CHECK(get_prop(d6, L"maxelementdepth", &v) == S_OK && v.vt == VT_I4);   /* names are case-insensitive */
+    CHECK(get_prop(d6, L"maxelementdepth", &v) == E_FAIL);   /* Win11 10.0.26100: MaxElementDepth is case-sensitive */
     /* 4.0+ only */
     CHECK(get_prop(d3, L"ValidateOnParse", &v) == E_FAIL && v.vt == VT_EMPTY);
     CHECK(set_prop(d3, L"ValidateOnParse", vbool(FALSE)) == E_FAIL);
@@ -114,7 +114,7 @@ static void test_properties(void)
     /* round trips; values convert through VariantChangeType */
     CHECK(set_prop(d6, L"MaxElementDepth", vi4(32)) == S_OK);
     CHECK(get_prop(d6, L"MaxElementDepth", &v) == S_OK && v.vt == VT_I4 && v.lVal == 32);
-    CHECK(set_prop(d6, L"MaxElementDepth", vi4(-1)) == E_FAIL);
+    CHECK(set_prop(d6, L"MaxElementDepth", vi4(-1)) == E_INVALIDARG);
     CHECK(get_prop(d6, L"MaxElementDepth", &v) == S_OK && v.lVal == 32);   /* unchanged */
     CHECK(set_prop(d6, L"AllowDocumentFunction", vi4(1)) == S_OK);
     CHECK(get_prop(d6, L"AllowDocumentFunction", &v) == S_OK && v.vt == VT_BOOL && v.boolVal == VARIANT_TRUE);
@@ -242,15 +242,17 @@ static void test_validate(void)
             DeleteFileA(path);
         }
     }
-    /* validateNode: NULL node, a node of another document */
+    /* validateNode: NULL node, a node of another document (Win11 10.0.26100 returns E_INVALIDARG for NULL node/out) */
     IXMLDOMDocument3 *d3 = NULL;
     CHECK(IXMLDOMDocument2_QueryInterface(d, &IID_IXMLDOMDocument3, (void **)&d3) == S_OK);
-    CHECK(IXMLDOMDocument3_validateNode(d3, NULL, &pe) == E_POINTER);
+    CHECK(IXMLDOMDocument3_validateNode(d3, NULL, &pe) == E_INVALIDARG);
     if (pe) IXMLDOMParseError_Release(pe); pe = NULL;
     IXMLDOMDocument2 *other = new_doc(&clsid_doc30);
     IXMLDOMElement *oe = NULL;
     CHECK(load_str(other, L"<z/>") == S_OK && IXMLDOMDocument2_get_documentElement(other, &oe) == S_OK);
-    CHECK(IXMLDOMDocument3_validateNode(d3, (IXMLDOMNode *)oe, NULL) == E_FAIL);
+    CHECK(IXMLDOMDocument3_validateNode(d3, (IXMLDOMNode *)oe, NULL) == E_INVALIDARG);
+    CHECK(IXMLDOMDocument3_validateNode(d3, (IXMLDOMNode *)oe, &pe) == E_FAIL);
+    if (pe) IXMLDOMParseError_Release(pe); pe = NULL;
     IXMLDOMElement_Release(oe); IXMLDOMDocument2_Release(other); IXMLDOMDocument3_Release(d3);
     IXMLDOMDocument2_Release(d);
 }
@@ -710,8 +712,8 @@ static void test_xmlhttp_async(const char *port)
     CHECK(sink_calls == 0);   /* nothing before the message loop runs */
     pump_until(&sink_calls, 3, 5000);
     CHECK(sink_calls == 3 && sink_states[0] == 2 && sink_states[1] == 3 && sink_states[2] == 4);
-    /* status before readyState 4 is E_FAIL (MSDN: status and headers are not fully available) */
-    CHECK(sink_status_hr[0] == E_FAIL && sink_status_hr[1] == E_FAIL && sink_status_hr[2] == S_OK);
+    /* status before readyState 4 is 0xc00c023f on MSXML 6.0 (data not yet available) */
+    CHECK(sink_status_hr[0] == (HRESULT)0xc00c023f && sink_status_hr[1] == (HRESULT)0xc00c023f && sink_status_hr[2] == S_OK);
     CHECK(IXMLHTTPRequest_get_responseText(x, &s) == S_OK && beq(s, L"slow")); SysFreeString(s); s = NULL;
     /* send() returns before the transfer ends (bug: it ran the whole request) */
     sink_calls = 0;
@@ -720,7 +722,7 @@ static void test_xmlhttp_async(const char *port)
     CHECK(IXMLHTTPRequest_send(x, ve) == S_OK);
     CHECK(GetTickCount() - t0 < 250 && sink_calls == 1);
     CHECK(IXMLHTTPRequest_get_responseText(x, &s) == E_FAIL);
-    CHECK(IXMLHTTPRequest_send(x, ve) == E_FAIL);   /* in flight */
+    CHECK(IXMLHTTPRequest_send(x, ve) == (HRESULT)0xc00c023e);   /* in flight */
     pump_until(&sink_calls, 4, 5000);
     CHECK(sink_calls == 4 && sink_states[3] == 4);
     CHECK(IXMLHTTPRequest_get_status(x, &st) == S_OK && st == 200);
@@ -741,7 +743,7 @@ static void test_xmlhttp_async(const char *port)
     pump_for(600);
     CHECK(sink_calls == 1);   /* only open's readyState 1 */
     CHECK(IXMLHTTPRequest_get_readyState(x, &st) == S_OK && st == 0);
-    CHECK(IXMLHTTPRequest_get_status(x, &st) == E_FAIL);
+    CHECK(IXMLHTTPRequest_get_status(x, &st) == (HRESULT)0xc00c023f);
     /* a poller without a message loop still sees the request complete */
     CHECK(IXMLHTTPRequest_put_onreadystatechange(x, NULL) == S_OK);
     CHECK(IXMLHTTPRequest_open(x, m, u, vt, ve, ve) == S_OK && IXMLHTTPRequest_send(x, ve) == S_OK);
@@ -779,7 +781,7 @@ static void test_xmlhttp_async(const char *port)
         CHECK(GetTickCount() - t1 < 1500);
         WaitForSingleObject(at, INFINITE); CloseHandle(at);
         CHECK(IXMLHTTPRequest_get_readyState(x, &st) == S_OK && st == 0);
-        CHECK(IXMLHTTPRequest_get_status(x, &st) == E_FAIL);
+        CHECK(IXMLHTTPRequest_get_status(x, &st) == (HRESULT)0xc00c023f);
         SysFreeString(slow);
     }
     /* ServerXMLHTTP: waitForResponse with a timeout */
@@ -898,10 +900,10 @@ static void test_xmlhttp(const char *port)
     /* before open */
     CHECK(IXMLHTTPRequest_get_readyState(x, &st) == S_OK && st == 0);
     CHECK(IXMLHTTPRequest_get_readyState(x, NULL) == E_POINTER);
-    CHECK(IXMLHTTPRequest_send(x, ve) == E_FAIL);
+    CHECK(IXMLHTTPRequest_send(x, ve) == (HRESULT)0xc00c023e);
     BSTR hn = SysAllocString(L"X-A"), hv = SysAllocString(L"1");
-    CHECK(IXMLHTTPRequest_setRequestHeader(x, hn, hv) == E_FAIL);
-    CHECK(IXMLHTTPRequest_get_status(x, &st) == E_FAIL);
+    CHECK(IXMLHTTPRequest_setRequestHeader(x, hn, hv) == (HRESULT)0xc00c023e);
+    CHECK(IXMLHTTPRequest_get_status(x, &st) == (HRESULT)0xc00c023f);
     CHECK(IXMLHTTPRequest_get_responseText(x, &s) == E_FAIL);
     /* bad open calls */
     swprintf(url, 128, L"http://127.0.0.1:%hs/hello", port); u = SysAllocString(url);
@@ -939,7 +941,7 @@ static void test_xmlhttp(const char *port)
     if (rx) { IXMLDOMDocument *dd = NULL; IXMLDOMElement *e = (void *)1;
         CHECK(IDispatch_QueryInterface(rx, &IID_IXMLDOMDocument, (void **)&dd) == S_OK && IXMLDOMDocument_get_documentElement(dd, &e) == S_FALSE && !e);
         if (dd) IXMLDOMDocument_Release(dd); IDispatch_Release(rx); }
-    CHECK(IXMLHTTPRequest_send(x, ve) == E_FAIL);   /* sent already: open again first */
+    CHECK(IXMLHTTPRequest_send(x, ve) == (HRESULT)0xc00c023e);   /* sent already: open again first */
     /* POST a document body, read it back as XML */
     IXMLDOMDocument2 *d = new_doc(&CLSID_DOMDocument60);
     CHECK(load_str(d, L"<?xml version=\"1.0\" encoding=\"UTF-8\"?><p>\x00e4</p>") == S_OK);
@@ -978,7 +980,7 @@ static void test_xmlhttp(const char *port)
     /* an unreachable host: XMLHTTP reports INET_E_RESOURCE_NOT_FOUND (ServerXMLHTTP: WinHTTP's code, below) */
     BSTR dead = SysAllocString(L"http://127.0.0.1:1/x");
     CHECK(IXMLHTTPRequest_open(x, m, dead, vf, ve, ve) == S_OK && IXMLHTTPRequest_send(x, ve) == (HRESULT)0x800C0005);
-    CHECK(IXMLHTTPRequest_get_status(x, &st) == E_FAIL);
+    CHECK(IXMLHTTPRequest_get_status(x, &st) == (HRESULT)0xc00c023f);
     SysFreeString(dead);
     /* abort resets */
     CHECK(IXMLHTTPRequest_abort(x) == S_OK && IXMLHTTPRequest_get_readyState(x, &st) == S_OK && st == 0);
@@ -1000,7 +1002,7 @@ static void test_xmlhttp(const char *port)
         CHECK(IServerXMLHTTPRequest_getOption(sx, SXH_OPTION_URL, &o) == S_OK && o.vt == VT_BSTR && beq(o.bstrVal, url)); VariantClear(&o);
         SysFreeString(u); u = SysAllocString(L"http://127.0.0.1:1/x");   /* nothing listens on port 1 */
         CHECK(IServerXMLHTTPRequest_open(sx, m, u, vf, ve, ve) == S_OK && IServerXMLHTTPRequest_send(sx, ve) == (HRESULT)0x80072EFD);
-        CHECK(IServerXMLHTTPRequest_get_status(sx, &st) == E_FAIL);
+        CHECK(IServerXMLHTTPRequest_get_status(sx, &st) == (HRESULT)0xc00c023f);
         IServerXMLHTTPRequest_Release(sx);
     }
     SysFreeString(m); SysFreeString(u); SysFreeString(hn); SysFreeString(hv); SysFreeString(xt); SysFreeString(none);
@@ -2144,13 +2146,14 @@ static void test_conformance_regressions(void)
         if (w && IMXWriter_QueryInterface(w, &IID_ISAXContentHandler, (void **)&ch) == S_OK && ch) {
             CHECK(IMXWriter_put_omitXMLDeclaration(w, VARIANT_TRUE) == S_OK);
             CHECK(ISAXContentHandler_startDocument(ch) == S_OK);
-            CHECK(ISAXContentHandler_startElement(ch, NULL, 0, NULL, 0, NULL, 0, NULL) == E_INVALIDARG);
-            CHECK(ISAXContentHandler_startElement(ch, L"u", 1, NULL, 0, L"q", 1, NULL) == E_INVALIDARG);
-            CHECK(ISAXContentHandler_endElement(ch, NULL, 0, NULL, 0, NULL, 0) == E_INVALIDARG);
+            /* Win11 10.0.26100 MXXMLWriter60 accepts NULL/0-len names (writes "<>" / "</>"); MXXMLWriter30 rejects with E_INVALIDARG */
+            CHECK(ISAXContentHandler_startElement(ch, NULL, 0, NULL, 0, NULL, 0, NULL) == S_OK);
+            CHECK(ISAXContentHandler_startElement(ch, L"u", 1, NULL, 0, L"q", 1, NULL) == S_OK);
+            CHECK(ISAXContentHandler_endElement(ch, NULL, 0, NULL, 0, NULL, 0) == S_OK);
             CHECK(ISAXContentHandler_startElement(ch, L"", 0, L"", 0, L"a", -1, NULL) == S_OK);
             CHECK(ISAXContentHandler_endElement(ch, L"", 0, L"", 0, L"b", -1) == S_OK);
             VARIANT out; VariantInit(&out);
-            CHECK(IMXWriter_get_output(w, &out) == S_OK && out.vt == VT_BSTR && beq(out.bstrVal, L"<a/>"));
+            CHECK(IMXWriter_get_output(w, &out) == S_OK && out.vt == VT_BSTR && beq(out.bstrVal, L"<><q/><a/>"));
             VariantClear(&out);
             /* negative lengths other than -1 must be rejected with E_INVALIDARG */
             CHECK(ISAXContentHandler_characters(ch, L"abc", -2) == E_INVALIDARG);

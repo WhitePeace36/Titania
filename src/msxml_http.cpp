@@ -289,7 +289,25 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
                         if (sp->QueryService(SID_SInternetHostSecurityManager_, IID_IHTMLDocument2_, &p2) >= 0 && p2 && probe_vtable(p2, 3))
                             ((IUnknown *)p2)->Release();
                     }
-                    if (doc2 && probe_vtable(doc2, 41)) {
+                    if (owner->version >= 6) {
+                        static const GUID kIID_IInternetHostSecurityManager = { 0x3af280b6, 0xcb3f, 0x11d0, { 0x89, 0x1e, 0x00, 0xc0, 0x4f, 0xb6, 0xbf, 0xc4 } };
+                        IUnknown *sm = NULL;
+                        if (sp->QueryService(SID_SInternetHostSecurityManager_, kIID_IInternetHostSecurityManager, (void **)&sm) >= 0 && sm) {
+                            if (probe_vtable(sm, 4)) {
+                                void **svt = *(void ***)sm;
+                                typedef HRESULT (WINAPI *get_sid_t)(IUnknown *, BYTE *, DWORD *, DWORD_PTR);
+                                BYTE sid[512]; DWORD cb = sizeof(sid);
+                                if (svt[3] && ((get_sid_t)svt[3])(sm, sid, &cb, 0) >= 0 && cb > 4 && cb <= sizeof(sid)) {
+                                    /* SecurityId format: "<scheme>:<host>" + 4-byte zone DWORD */
+                                    std::string raw((const char *)sid, cb - 4);
+                                    size_t col = raw.find(':');
+                                    if (col != std::string::npos && col > 0 && col + 1 < raw.size())
+                                        doc_url = raw.substr(0, col) + "://" + raw.substr(col + 1) + "/";
+                                }
+                            }
+                            if (probe_vtable(sm, 3)) sm->Release();
+                        }
+                    } else if (doc2 && probe_vtable(doc2, 41)) {
                         void **vt = *(void ***)doc2;
                         typedef HRESULT (WINAPI *get_all_t)(IUnknown *, IUnknown **);
                         typedef HRESULT (WINAPI *get_len_t)(IUnknown *, LONG *);
@@ -500,9 +518,13 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         if (scheme != "http" && scheme != "https") return from_win32(12006);      /* ERROR_WINHTTP_UNRECOGNIZED_SCHEME */
         {
             tt::ScopedLock l(mu);
-            if (!server && (safety_opts & 0x02u /* INTERFACESAFE_FOR_UNTRUSTED_DATA */) && !site_url.empty()) {
-                std::string orig_site = url_origin(site_url), orig_req = url_origin(uu);
-                if (!orig_site.empty() && orig_site != orig_req) return (HRESULT)0x80070005u; /* E_ACCESSDENIED */
+            if (!server && (safety_opts & 0x02u /* INTERFACESAFE_FOR_UNTRUSTED_DATA */)) {
+                if (!site_url.empty()) {
+                    std::string orig_site = url_origin(site_url), orig_req = url_origin(uu);
+                    if (!orig_site.empty() && orig_site != orig_req) return (HRESULT)0x80070005u; /* E_ACCESSDENIED */
+                } else if (version >= 6 && site) {
+                    return (HRESULT)0x80070005u; /* E_ACCESSDENIED: untrusted data with unverified site origin */
+                }
             }
         }
         VARIANT c; tt_VariantInit(&c);
@@ -526,7 +548,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
     {
         if (!h || !*h) return E_INVALIDARG;
         tt::ScopedLock l(mu);
-        if (state != LOADING) return E_FAIL;
+        if (state != LOADING) return version >= 6 ? (HRESULT)0xc00c023e : E_FAIL;
         if (!v) return E_INVALIDARG;
         std::string hh = utf8(h), vv = utf8(v);
         if (hh.find_first_of(":\r\n") != std::string::npos || vv.find_first_of("\r\n") != std::string::npos) return E_INVALIDARG;
@@ -657,7 +679,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         bool as = false;
         {
             tt::ScopedLock l(mu);
-            if (state != LOADING || !xfer_done) return E_FAIL;
+            if (state != LOADING || !xfer_done) return version >= 6 ? (HRESULT)0xc00c023e : E_FAIL;
             as = async_mode;
         }
         /* read the request body and ensure the message window outside mu: body_bytes may invoke
@@ -673,7 +695,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
             bool need_wnd = false;
             {
                 tt::ScopedLock l(mu);
-                if (state != LOADING || !xfer_done) return E_FAIL;
+                if (state != LOADING || !xfer_done) return version >= 6 ? (HRESULT)0xc00c023e : E_FAIL;
                 if (async_mode && !w) {
                     need_wnd = true;
                 } else {
@@ -835,13 +857,13 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         if (!s) return E_POINTER;
         tt::ScopedLock l(mu);
         *s = status;
-        return state == COMPLETE ? S_OK : E_FAIL;
+        return state == COMPLETE ? S_OK : (version >= 6 ? (HRESULT)0xc00c023f : E_FAIL);
     }
     HRESULT WINAPI get_statusText(BSTR *s) override
     {
         if (!s) return E_POINTER;
         tt::ScopedLock l(mu);
-        if (state != COMPLETE) return E_FAIL;
+        if (state != COMPLETE) return version >= 6 ? (HRESULT)0xc00c023f : E_FAIL;
         *s = bstr(status_text);
         return S_OK;
     }
@@ -907,7 +929,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         std::string b;
         {
             tt::ScopedLock l(mu);
-            if (state != COMPLETE) return (HRESULT)0x8000000A;   /* E_PENDING */
+            if (state != COMPLETE) return version >= 6 ? (HRESULT)0xc00c023f : (HRESULT)0x8000000A;   /* E_PENDING */
             b = body;
         }
         typedef SAFEARRAY *(WINAPI *vec_fn)(VARTYPE, LONG, ULONG);
@@ -925,7 +947,7 @@ struct HttpRequest final : IServerXMLHTTPRequest2 {
         std::string b;
         {
             tt::ScopedLock l(mu);
-            if (state != COMPLETE) return (HRESULT)0x8000000A;   /* E_PENDING */
+            if (state != COMPLETE) return version >= 6 ? (HRESULT)0xc00c023f : (HRESULT)0x8000000A;   /* E_PENDING */
             b = body;
         }
         typedef HRESULT (WINAPI *create_fn)(void *, BOOL, IUnknown **);

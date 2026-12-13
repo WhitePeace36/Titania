@@ -1543,3 +1543,9 @@ src/msi_package.cpp       ^(msi|msi_patch|text_msi_wmi_609|wave_919)\b
 src/msi_product.cpp       ^(msi|msi_patch|text_msi_wmi_609|wave_919)\b
 src/msi_rollback.cpp      ^(msi|msi_patch|text_msi_wmi_609|wave_919)\b
 src/oleaut32_typelib.cpp  ^(typelib|oleaut32|msi|wave_919)\b
+# Wave 917 (msxml3 + msxml6 + xmllite Win11 10.0.26100 conformance & Matrix OK->EXC zero-kill)
+tests/wave_917.c          ^wave_917\b
+src/msxml.cpp             ^(msxml|wave_917)\b
+src/msxml_http.cpp        ^(msxml|wave_917)\b
+src/xmllite.cpp           ^(p2_web_436|msxml|wave_917)\b
+src/p2_web_script_classes.cpp ^(p2_2_web_xml_script_486|msxml|wave_917)\b
