@@ -21,6 +21,9 @@
 #include <dirent.h>
 #include <algorithm>
 #include <new>
+#include <unordered_set>
+
+extern uint64_t tt_reg_generation(void);   /* registry.cpp */
 
 namespace msi {
 
@@ -853,10 +856,10 @@ void unregister_product(Package *p)
 static std::vector<std::pair<ustr, bool>> all_products()
 {
     std::vector<std::pair<ustr, bool>> out;
-    std::set<ustr> seen;
+    std::unordered_set<ustr> seen;
     auto add = [&](const ustr &sq, bool m) {
         ustr pc = unsquash_guid(sq);
-        if (!pc.empty() && seen.insert(pc).second) out.push_back({ pc, m });
+        if (!pc.empty() && seen.insert(pc).second) out.push_back({ std::move(pc), m });
     };
     for (auto &k : reg_subkeys(reg_root(2), u"Software\\Classes\\Installer\\Products")) add(k, true);
     for (auto &k : reg_subkeys(reg_root(2), managed_products_key())) add(k, false);
@@ -865,6 +868,18 @@ static std::vector<std::pair<ustr, bool>> all_products()
         for (auto &k : reg_subkeys(userdata_root(), userdata(m) + u"Products"))
             if (reg_key_exists(userdata_root(), props_key(m, k))) add(k, m);
     return out;
+}
+static const std::vector<std::pair<ustr, bool>> &all_products_cached()
+{
+    thread_local uint64_t cache_gen = 0;
+    thread_local std::vector<std::pair<ustr, bool>> cache;
+    uint64_t g1 = tt_reg_generation();
+    if (cache_gen && cache_gen == g1) return cache;
+    auto fresh = all_products();
+    uint64_t g2 = tt_reg_generation();
+    cache = std::move(fresh);
+    cache_gen = (g1 == g2) ? g1 : 0;
+    return cache;
 }
 
 static bool product_in_ctx(const ustr &sq, const ustr &sid, int ctx, bool *has_props_out = nullptr)
@@ -1154,7 +1169,7 @@ static UINT enum_products(DWORD idx, ustr &out)
 {
     thread_local int64_t last_idx = -1;
     if (idx > 0 && (last_idx < 0 || (int64_t)idx > last_idx + 1)) return ERROR_INVALID_PARAMETER;
-    auto all = all_products();
+    const auto &all = all_products_cached();
     if (idx >= all.size()) {
         last_idx = -1;
         return ERROR_NO_MORE_ITEMS;
@@ -1183,11 +1198,23 @@ static WINAPI UINT tt_MsiEnumProductsExW(const WCHAR *code, const WCHAR *sid, DW
 {
     if (!ctx || (ctx & ~7u) || (osid && !sidlen)) return ERROR_INVALID_PARAMETER;
     if (code && !valid_guid(wz(code))) return ERROR_INVALID_PARAMETER;
-    std::vector<std::pair<ustr, bool>> list;
-    for (auto &p : all_products()) {
-        if (code && !ieq(p.first, wz(code))) continue;
-        if (p.second ? !(ctx & 4) : !(ctx & 2)) continue;
-        list.push_back(p);
+    ustr cw = code ? wz(code) : ustr();
+    thread_local uint64_t cache_gen = 0;
+    thread_local DWORD cache_ctx = 0;
+    thread_local ustr cache_code;
+    thread_local std::vector<std::pair<ustr, bool>> list;
+    uint64_t g1 = tt_reg_generation();
+    if (!cache_gen || cache_gen != g1 || cache_ctx != ctx || cache_code != cw) {
+        std::vector<std::pair<ustr, bool>> fresh;
+        for (const auto &p : all_products_cached()) {
+            if (code && !ieq(p.first, cw)) continue;
+            if (p.second ? !(ctx & 4) : !(ctx & 2)) continue;
+            fresh.push_back(p);
+        }
+        uint64_t g2 = tt_reg_generation();
+        list = std::move(fresh);
+        cache_ctx = ctx; cache_code = cw;
+        cache_gen = (g1 == g2) ? g1 : 0;
     }
     if (idx >= list.size()) return ERROR_NO_MORE_ITEMS;
     if (out) memcpy(out, list[idx].first.c_str(), 39 * 2);
@@ -1581,9 +1608,21 @@ static WINAPI UINT tt_MsiEnumComponentsW(DWORD idx, WCHAR *buf)
     if (!buf || !tt_mem_writable(buf, 39 * sizeof(WCHAR))) return ERROR_INVALID_PARAMETER;
     thread_local int64_t last_idx = -1;
     if (idx > 0 && (last_idx < 0 || (int64_t)idx > last_idx + 1)) return ERROR_INVALID_PARAMETER;
-    std::vector<ustr> all;
-    for (bool m : { true, false })
-        for (auto &k : reg_subkeys(userdata_root(), userdata(m) + u"Components")) { ustr c = unsquash_guid(k); if (!c.empty() && std::find(all.begin(), all.end(), c) == all.end()) all.push_back(c); }
+    thread_local uint64_t cache_gen = 0;
+    thread_local std::vector<ustr> all;
+    uint64_t g1 = tt_reg_generation();
+    if (!cache_gen || cache_gen != g1) {
+        std::vector<ustr> fresh;
+        std::unordered_set<ustr> seen;
+        for (bool m : { true, false })
+            for (auto &k : reg_subkeys(userdata_root(), userdata(m) + u"Components")) {
+                ustr c = unsquash_guid(k);
+                if (!c.empty() && seen.insert(c).second) fresh.push_back(std::move(c));
+            }
+        uint64_t g2 = tt_reg_generation();
+        all = std::move(fresh);
+        cache_gen = (g1 == g2) ? g1 : 0;
+    }
     if (idx >= all.size()) { last_idx = -1; return ERROR_NO_MORE_ITEMS; }
     last_idx = (int64_t)idx;
     memcpy(buf, all[idx].c_str(), 39 * 2);
@@ -1609,14 +1648,26 @@ static WINAPI UINT tt_MsiEnumComponentsExW(const WCHAR *sid, DWORD ctx, DWORD id
     thread_local int64_t last_idx = -1;
     if (idx > 0 && (last_idx < 0 || (int64_t)idx > last_idx + 1)) return ERROR_INVALID_PARAMETER;
     bool sid_filter = !sw.empty() && !ieq(sw, u"s-1-1-0");
-    std::vector<std::pair<ustr, bool>> list;
-    for (bool m : { true, false }) {
-        if (m ? !(ctx & 4) : !(ctx & 2)) continue;
-        if (!m && sid_filter && !ieq(sw, user_sid())) continue;
-        for (auto &k : reg_subkeys(userdata_root(), userdata(m) + u"Components")) {
-            ustr c = unsquash_guid(k);
-            if (!c.empty()) list.push_back({ c, m });
+    thread_local uint64_t cache_gen = 0;
+    thread_local DWORD cache_ctx = 0;
+    thread_local bool cache_sid_filter = false;
+    thread_local ustr cache_sid;
+    thread_local std::vector<std::pair<ustr, bool>> list;
+    uint64_t g1 = tt_reg_generation();
+    if (!cache_gen || cache_gen != g1 || cache_ctx != ctx || cache_sid_filter != sid_filter || (sid_filter && !ieq(cache_sid, sw))) {
+        std::vector<std::pair<ustr, bool>> fresh;
+        for (bool m : { true, false }) {
+            if (m ? !(ctx & 4) : !(ctx & 2)) continue;
+            if (!m && sid_filter && !ieq(sw, user_sid())) continue;
+            for (auto &k : reg_subkeys(userdata_root(), userdata(m) + u"Components")) {
+                ustr c = unsquash_guid(k);
+                if (!c.empty()) fresh.push_back({ std::move(c), m });
+            }
         }
+        uint64_t g2 = tt_reg_generation();
+        list = std::move(fresh);
+        cache_ctx = ctx; cache_sid_filter = sid_filter; cache_sid = sw;
+        cache_gen = (g1 == g2) ? g1 : 0;
     }
     if (idx >= list.size()) { last_idx = -1; return ERROR_NO_MORE_ITEMS; }
     last_idx = (int64_t)idx;

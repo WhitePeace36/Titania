@@ -35,6 +35,7 @@
 #include <new>
 
 extern bool tt_vm_awe_validate_range(const void *addr, size_t size);   /* kernel32_vm.cpp */
+extern int tt_procmap_query_path(uintptr_t addr, char *out, size_t out_sz, uint64_t *ino_out);   /* kernel32_vm.cpp */
 
 extern bool tt_fd_path(int fd, std::string *out);
 extern NTSTATUS tt_vm_target_nt(HANDLE process, DWORD need, pid_t *pid);   /* kernel32_vm.cpp */
@@ -678,6 +679,15 @@ NTSTATUS unmap_view(HANDLE process, void *addr)
  * maps but the subvolume's in stat */
 bool mapped_file_of(const void *addr, dev_t *dev, ino_t *ino)
 {
+    char pbuf[4096] = "";
+    uint64_t qino = 0;
+    int pr = tt_procmap_query_path((uintptr_t)addr, pbuf, sizeof pbuf, &qino);
+    if (pr >= 0) {
+        if (pr == 0 || !qino || pbuf[0] != '/') return false;
+        struct stat st;
+        if (!stat(pbuf, &st) && (uint64_t)st.st_ino == qino) { *dev = st.st_dev; *ino = st.st_ino; return true; }
+        return false;
+    }
     FILE *f = fopen("/proc/self/maps", "re");
     if (!f) return false;
     char line[4352]; bool ok = false;

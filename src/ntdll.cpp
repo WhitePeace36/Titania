@@ -4249,23 +4249,18 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
     }
     case 3: {   /* MemoryRegionInformation: the whole allocation */
         if (len < offsetof(MRI, PartitionId)) return LENGTH_MISMATCH;
-        MBI_ m;
-        if (!vq(base, &m)) return ST_INVALID_PARAMETER;
-        if (m.State == 0x10000 /* MEM_FREE */) {
+        extern int tt_virtual_query_region(const void *, void **, DWORD *, DWORD *, SIZE_T *, SIZE_T *);
+        void *ab = nullptr; DWORD ap = 0, tp = 0; SIZE_T rsz = 0, csz = 0;
+        int qr = tt_virtual_query_region(base, &ab, &ap, &tp, &rsz, &csz);
+        if (qr < 0) return ST_INVALID_PARAMETER;
+        if (qr == 0) {
             if (!TT_64 && ret) { SIZE_T r = sizeof(MRI); memcpy(ret, &r, sizeof r); }
             return INVALID_ADDRESS;
         }
         MRI o = {};
-        o.AllocationBase = m.AllocationBase; o.AllocationProtect = m.AllocationProtect;
-        o.RegionType = tt_vm_region_type(base, m.Type);
-        void *ab = m.AllocationBase;
-        for (uintptr_t at = (uintptr_t)ab; vq((void *)at, &m) && m.AllocationBase == ab && m.State != 0x10000 && m.RegionSize; ) {
-            o.RegionSize += m.RegionSize;
-            if (m.State == 0x1000 /* MEM_COMMIT */) o.CommitSize += m.RegionSize;
-            uintptr_t next = (uintptr_t)m.BaseAddress + m.RegionSize;
-            if (next <= at) break;
-            at = next;
-        }
+        o.AllocationBase = ab; o.AllocationProtect = ap;
+        o.RegionType = tt_vm_region_type(base, tp);
+        o.RegionSize = rsz; o.CommitSize = csz;
         return put_mri(o);
     }
     case 1: {   /* MemoryWorkingSetInformation: every resident page (ntdll_vm.cpp) */
@@ -4283,17 +4278,11 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
     case 5: {   /* MemorySharedCommitInformation: x64 only (WoW64 returns STATUS_INVALID_INFO_CLASS) */
         if (!TT_64) return ST_INVALID_INFO_CLASS;
         if (len < sizeof(SIZE_T) || !buf) return LENGTH_MISMATCH;
-        MBI_ m;
-        if (!vq(base, &m)) return ST_INVALID_PARAMETER;
-        if (m.State == 0x10000 /* MEM_FREE */) return INVALID_ADDRESS;
+        extern int tt_virtual_query_region(const void *, void **, DWORD *, DWORD *, SIZE_T *, SIZE_T *);
         SIZE_T commit = 0;
-        void *ab = m.AllocationBase;
-        for (uintptr_t at = (uintptr_t)ab; vq((void *)at, &m) && m.AllocationBase == ab && m.State != 0x10000 && m.RegionSize; ) {
-            if (m.State == 0x1000 /* MEM_COMMIT */) commit += m.RegionSize;
-            uintptr_t next = (uintptr_t)m.BaseAddress + m.RegionSize;
-            if (next <= at) break;
-            at = next;
-        }
+        int qr = tt_virtual_query_region(base, nullptr, nullptr, nullptr, nullptr, &commit);
+        if (qr < 0) return ST_INVALID_PARAMETER;
+        if (qr == 0) return INVALID_ADDRESS;
         SIZE_T pages = commit >> 12;
         memcpy(buf, &pages, sizeof pages);
         if (ret) { SIZE_T r = sizeof pages; memcpy(ret, &r, sizeof r); }
@@ -4303,25 +4292,21 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
         struct MII { void *ImageBase; SIZE_T SizeOfImage; ULONG ImageFlags; TT_PAD64(pad) };
         static_assert(sizeof(MII) == (TT_64 ? 24 : 12), "MEMORY_IMAGE_INFORMATION");
         if (len < sizeof(MII) || !buf) return LENGTH_MISMATCH;
-        MBI_ m;
-        if (!vq(base, &m)) return ST_INVALID_PARAMETER;
-        if (m.State == 0x10000 /* MEM_FREE */) return INVALID_ADDRESS;
+        extern int tt_virtual_query_region(const void *, void **, DWORD *, DWORD *, SIZE_T *, SIZE_T *);
+        void *ab = nullptr; DWORD tp = 0; SIZE_T rsz = 0;
+        int qr = tt_virtual_query_region(base, &ab, nullptr, &tp, &rsz, nullptr);
+        if (qr < 0) return ST_INVALID_PARAMETER;
+        if (qr == 0) return INVALID_ADDRESS;
         MII o = {};
-        if (m.Type == 0x1000000 /* MEM_IMAGE */) {
-            o.ImageBase = m.AllocationBase;
-            const uint8_t *ib = (const uint8_t *)m.AllocationBase;
+        if (tp == 0x1000000 /* MEM_IMAGE */) {
+            o.ImageBase = ab;
+            const uint8_t *ib = (const uint8_t *)ab;
             uint32_t lfa = 0, sig = 0, soi = 0;
             if (ib && tt_peek_u32(ib + 0x3C, &lfa) && lfa >= 0x40 && lfa < 0x10000 &&
                 tt_peek_u32(ib + lfa, &sig) && sig == 0x00004550u && tt_peek_u32(ib + lfa + 0x50, &soi) && soi) {
                 o.SizeOfImage = soi;
             } else {
-                void *ab = m.AllocationBase;
-                for (uintptr_t at = (uintptr_t)ab; vq((void *)at, &m) && m.AllocationBase == ab && m.State != 0x10000 && m.RegionSize; ) {
-                    o.SizeOfImage += m.RegionSize;
-                    uintptr_t next = (uintptr_t)m.BaseAddress + m.RegionSize;
-                    if (next <= at) break;
-                    at = next;
-                }
+                o.SizeOfImage = rsz;
             }
         }
         memcpy(buf, &o, sizeof o);

@@ -61,6 +61,7 @@ extern bool tt_xembed_wants_redirect(uint32_t parent);           /* xwindow.cpp 
 DWORD tt_dbg_serve(int op, uint32_t arg, int fd, pid_t sender, uint32_t *out);   /* debugapi.cpp */
 DWORD tt_ntstatus_to_dos_error(NTSTATUS s);                                       /* kernel32.cpp */
 ULONG tt_vm_region_type(const void *addr, DWORD type);                            /* kernel32_ext.cpp */
+int tt_virtual_query_region(const void *, void **, DWORD *, DWORD *, SIZE_T *, SIZE_T *); /* kernel32_vm.cpp */
 
 int tt_hb_test_winask_delay;   /* test hook (TitaniaXembedTest -5): ms our listener waits before answering HB_WINASK */
 namespace {
@@ -648,30 +649,24 @@ bool serve(int c, bool need_pidfd)
             break;
         }
         case TT_VM_REGION: {
-            struct { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) } mb;
-            DWORD vq_err = 0;
-            if (!tt_virtual_query(addr, &mb, sizeof mb, &vq_err)) {
+            void *ab = nullptr; DWORD ap = 0, tp = 0; SIZE_T rsz = 0, csz = 0;
+            int qr = tt_virtual_query_region(addr, &ab, &ap, &tp, &rsz, &csz);
+            if (qr < 0) {
                 a.ntst = 0xC000000Du;   /* STATUS_INVALID_PARAMETER */
-                err = vq_err ? vq_err : ERROR_INVALID_PARAMETER;
+                err = ERROR_INVALID_PARAMETER;
                 break;
             }
-            if (mb.State == 0x10000 /* MEM_FREE */) {
+            if (qr == 0) {
                 a.ntst = 0xC0000141u;   /* STATUS_INVALID_ADDRESS */
                 err = 487 /* ERROR_INVALID_ADDRESS */;
                 break;
             }
             tt_vm_region reg = {};
-            reg.alloc_base = (uint64_t)(uintptr_t)mb.AllocationBase;
-            reg.alloc_prot = mb.AllocationProtect;
-            reg.region_type = tt_vm_region_type(addr, mb.Type);
-            void *ab = mb.AllocationBase;
-            for (uintptr_t at = (uintptr_t)ab; tt_virtual_query((void *)at, &mb, sizeof mb, &vq_err) && mb.AllocationBase == ab && mb.State != 0x10000 && mb.RegionSize; ) {
-                reg.region_size += (uint64_t)mb.RegionSize;
-                if (mb.State == 0x1000 /* MEM_COMMIT */) reg.commit_size += (uint64_t)mb.RegionSize;
-                uintptr_t next = (uintptr_t)mb.BaseAddress + mb.RegionSize;
-                if (next <= at) break;
-                at = next;
-            }
+            reg.alloc_base = (uint64_t)(uintptr_t)ab;
+            reg.alloc_prot = ap;
+            reg.region_type = tt_vm_region_type(addr, tp);
+            reg.region_size = (uint64_t)rsz;
+            reg.commit_size = (uint64_t)csz;
             memcpy(r.path + sizeof a, &reg, sizeof reg);
             break;
         }

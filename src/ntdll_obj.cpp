@@ -26,6 +26,7 @@
 #include <linux/futex.h>
 #include <time.h>
 #include <unistd.h>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -33,6 +34,8 @@
 static bool dyn_dir_path(int id, int *root, std::u16string *path);
 static bool dyn_dir_child(int *at, const std::u16string &name, bool ci, std::u16string *path);
 static void ci_resolve_named(std::u16string &out, size_t from);
+struct dir_obj;
+static int dir_of(const tt_object *o);
 
 extern void tt_named_enumerate(std::vector<std::tuple<std::string, int, int>> &out);
 extern bool tt_privilege_enabled(DWORD luid);
@@ -181,9 +184,8 @@ size_t bno_prefix(const WCHAR *s, size_t n, bool ci, int *dir)
     *dir = v;
     return i + w;
 }
-/* the sessions whose directories exist: 0 and this one (1); the directory handles remember theirs (dir + 2) */
+/* the sessions whose directories exist: 0 and this one (1) */
 static bool session_exists(int dir) { return dir <= 1; }
-static int dir_of(const tt_object *o) { return (int)(intptr_t)o->u.custom.data - 2; }
 /* The kernel32 name (UTF-16, may be empty: unnamed) of an object's OBJECT_ATTRIBUTES. The directory becomes the
  * kernel32 prefix that names it whatever the caller's session: \BaseNamedObjects\x is "Global\x",
  * \Sessions\<n>\BaseNamedObjects\x "Session\<n>\x" (kernel32 makes "Session\1\x" the plain "x", shobj.cpp
@@ -748,10 +750,30 @@ static void dyn_ns_release_handle(int id, bool is_dir)
         }
     }
 }
+struct dir_obj {
+    int id;
+    pthread_mutex_t snap_lock = PTHREAD_MUTEX_INITIALIZER;
+    std::shared_ptr<const std::vector<ns_entry>> snap;
+};
+static int dir_of(const tt_object *o) { return ((const dir_obj *)o->u.custom.data)->id; }
 static void dir_destroy(void *p)
 {
-    int id = (int)(intptr_t)p - 2;
-    dyn_ns_release_handle(id, true);
+    dir_obj *d = (dir_obj *)p;
+    if (d) {
+        dyn_ns_release_handle(d->id, true);
+        pthread_mutex_destroy(&d->snap_lock);
+        delete d;
+    }
+}
+static tt_object *dir_object_new(int dir_id)
+{
+    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    if (!o) return nullptr;
+    dir_obj *d = new (std::nothrow) dir_obj;
+    if (!d) { tt_object_release(o); return nullptr; }
+    d->id = dir_id;
+    o->u.custom.kind = DIR_KIND; o->u.custom.data = d; o->u.custom.destroy = dir_destroy;
+    return o;
 }
 static void symlink_destroy(void *p)
 {
@@ -1082,9 +1104,8 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
             OA chk = {};
             if (!probe_oa_open(oa, chk, raw, has_name) && has_name && raw == u"\\") {
                 if (!(oa_copy.Attributes & OBJ_OPENIF)) return ST_OBJECT_NAME_COLLISION;
-                tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+                tt_object *o = dir_object_new(DIR_ROOT);
                 if (!o) return ST_NO_MEMORY;
-                o->u.custom.kind = DIR_KIND; o->u.custom.data = (void *)(intptr_t)(DIR_ROOT + 2); o->u.custom.destroy = dir_destroy;
                 HANDLE h = tt_handle_alloc_access(o, map_dir_access(access));
                 if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
                 if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
@@ -1134,9 +1155,8 @@ static WINAPI NTSTATUS tt_NtCreateDirectoryObject(HANDLE *out, ACCESS_MASK acces
         tt::ScopedLock l(dyn_ns_lock);
         dir_id = dyn_next_id++;
     }
-    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    tt_object *o = dir_object_new(dir_id);
     if (!o) { dyn_ns_release_handle(dir_id, true); return ST_NO_MEMORY; }
-    o->u.custom.kind = DIR_KIND; o->u.custom.data = (void *)(intptr_t)(dir_id + 2); o->u.custom.destroy = dir_destroy;
     HANDLE h = tt_handle_alloc_access(o, map_dir_access(access));
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
@@ -1284,9 +1304,8 @@ static WINAPI NTSTATUS tt_NtOpenDirectoryObject(HANDLE *out, ACCESS_MASK access,
         for (auto &n : dyn_ns_nodes()) if (n.is_dir && n.id == dir) { n.open_handles++; found = true; break; }
         if (!found) return ST_OBJECT_NAME_NOT_FOUND;
     }
-    tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+    tt_object *o = dir_object_new(dir);
     if (!o) { dyn_ns_release_handle(dir, true); return ST_NO_MEMORY; }
-    o->u.custom.kind = DIR_KIND; o->u.custom.data = (void *)(intptr_t)(dir + 2); o->u.custom.destroy = dir_destroy;
     HANDLE h = tt_handle_alloc_access(o, map_dir_access(access));
     if (!h) { tt_object_release(o); return ST_NO_MEMORY; }
     if (oa_copy.Attributes & OBJ_INHERIT) tt_handle_set_flags(h, 1, 1);
@@ -1311,7 +1330,19 @@ static WINAPI NTSTATUS tt_NtQueryDirectoryObject(HANDLE dir_handle, void *buffer
     memcpy(&ctx_in, context, sizeof ctx_in);
     ULONG index = restart_scan ? 0 : ctx_in;
 
-    std::vector<ns_entry> ents = dir_entries(dir_of(r.get()));
+    dir_obj *d = (dir_obj *)r->u.custom.data;
+    std::shared_ptr<const std::vector<ns_entry>> snap;
+    if (!restart_scan && index > 0) {
+        tt::ScopedLock l(d->snap_lock);
+        snap = d->snap;
+    }
+    if (!snap) {
+        auto fresh = std::make_shared<std::vector<ns_entry>>(dir_entries(d->id));
+        tt::ScopedLock l(d->snap_lock);
+        d->snap = fresh;
+        snap = std::move(fresh);
+    }
+    const std::vector<ns_entry> &ents = *snap;
     const ULONG hdr_sz = (ULONG)sizeof(OBJECT_DIRECTORY_INFORMATION_);
     OBJECT_DIRECTORY_INFORMATION_ empty = {};
 
@@ -1502,11 +1533,8 @@ static WINAPI NTSTATUS tt_BaseGetNamedObjectDirectory(HANDLE *out)
     if (!d) {
         /* a service is in session 0: its directory is the global one (review 265 R-L1) */
         int target_dir = tt_session0 ? DIR_BNO_GLOBAL : DIR_BNO_SESS1;
-        tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
+        tt_object *o = dir_object_new(target_dir);
         if (!o) return ST_NO_MEMORY;
-        o->u.custom.kind = DIR_KIND;
-        o->u.custom.data = (void *)(intptr_t)(target_dir + 2);
-        o->u.custom.destroy = dir_destroy;
         d = tt_handle_alloc_access(o, map_dir_access(0xF000F));
         if (!d) { tt_object_release(o); return ST_NO_MEMORY; }
         HANDLE expected = NULL;

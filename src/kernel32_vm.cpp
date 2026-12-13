@@ -35,15 +35,18 @@ static pthread_t mem_owner;   /* atomic: who holds mem_lock (the fault handlers 
  * change is made under it. vm_read lets the fault handlers and VirtualQuery read without the lock (audit: every
  * fault on every thread waited for VirtualAlloc & co. inside the signal handler once a program used PAGE_GUARD). */
 static unsigned vm_seq;
+static uint64_t vm_region_gen = 2;   /* even while unlocked, odd while mem_lock held; invalidates per-thread region cache */
 static inline void mem_lock_enter(void)
 {
     tt_nosuspend_enter(); pthread_mutex_lock(&mem_lock); __atomic_store_n(&mem_owner, pthread_self(), __ATOMIC_RELAXED);
     __atomic_store_n(&vm_seq, vm_seq + 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&vm_region_gen, vm_region_gen + 1, __ATOMIC_RELAXED);
     __atomic_thread_fence(__ATOMIC_RELEASE);
 }
 static inline void mem_lock_leave(void)
 {
     __atomic_store_n(&vm_seq, vm_seq + 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&vm_region_gen, vm_region_gen + 1, __ATOMIC_RELEASE);
     __atomic_store_n(&mem_owner, (pthread_t)0, __ATOMIC_RELAXED); pthread_mutex_unlock(&mem_lock); tt_nosuspend_leave();
 }
 /* Runs the read-only f over the tables mem_lock guards without taking it (async-signal-safe). A read that races a
@@ -2387,9 +2390,7 @@ static int maps_dev_kind(int fd, uintptr_t lo, uint64_t ino, uint64_t dev)
     }
     return kind;
 }
-/* the mapping that holds a, or (next) the first one above it. 1: found, 0: none, -1: the kernel cannot tell (parse
- * the file instead) */
-int tt_host_vma(uintptr_t a, bool next, tt_host_vma_info *v)
+static int get_maps_fd(void)
 {
     int fd = __atomic_load_n(&maps_fd, __ATOMIC_ACQUIRE);
     if (fd == -2) return -1;
@@ -2406,6 +2407,45 @@ int tt_host_vma(uintptr_t a, bool next, tt_host_vma_info *v)
         if (__atomic_compare_exchange_n(&maps_fd, &expected, nfd, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) fd = nfd;
         else { close(nfd); fd = expected; if (fd == -2) return -1; }
     }
+    return fd;
+}
+/* O(log V) PROCMAP_QUERY lookup of the VMA covering addr, returning its name (if any) and inode.
+ * 1: covering VMA found (out NUL-terminated, "" if anonymous); 0: none (ENOENT); -1: unavailable/fallback. */
+int tt_procmap_query_path(uintptr_t addr, char *out, size_t out_sz, uint64_t *ino_out)
+{
+    if (out && out_sz) out[0] = 0;
+    if (ino_out) *ino_out = 0;
+    int fd = get_maps_fd();
+    if (fd < 0) return -1;
+    procmap_query_ q; memset(&q, 0, sizeof q);
+    q.size = sizeof q; q.query_addr = addr;
+    if (out && out_sz > 1) {
+        q.vma_name_addr = (uint64_t)(uintptr_t)out;
+        q.vma_name_size = (uint32_t)(out_sz > UINT32_MAX ? UINT32_MAX : out_sz);
+    }
+    if (ioctl(fd, TT_PROCMAP_QUERY, &q) < 0) {
+        int e = errno;
+        if (e == ENOENT) return 0;
+        if (e == ENOTTY || e == EINVAL || e == EOPNOTSUPP || e == EPERM || e == EACCES || e == ENOSYS) {
+            if (__atomic_exchange_n(&maps_fd, -2, __ATOMIC_ACQ_REL) != -2)
+                tt_log("vm: PROCMAP_QUERY failed (%s): host memory queries parse /proc/self/maps (slow with many mappings)\n", strerror(e));
+        }
+        return -1;
+    }
+    if (addr < q.vma_start || addr >= q.vma_end) return 0;
+    if (out && out_sz) {
+        if (q.vma_name_size == 0) out[0] = 0;
+        else out[q.vma_name_size < out_sz ? q.vma_name_size : out_sz - 1] = 0;
+    }
+    if (ino_out) *ino_out = q.inode;
+    return 1;
+}
+/* the mapping that holds a, or (next) the first one above it. 1: found, 0: none, -1: the kernel cannot tell (parse
+ * the file instead) */
+int tt_host_vma(uintptr_t a, bool next, tt_host_vma_info *v)
+{
+    int fd = get_maps_fd();
+    if (fd < 0) return -1;
     procmap_query_ q; memset(&q, 0, sizeof q);
     q.size = sizeof q; q.query_flags = next ? 0x10 /* PROCMAP_QUERY_COVERING_OR_NEXT_VMA */ : 0; q.query_addr = a;
     if (ioctl(fd, TT_PROCMAP_QUERY, &q) < 0) {
@@ -3146,6 +3186,89 @@ SIZE_T tt_virtual_query(const void *addr, void *mbi_, SIZE_T len, DWORD *err)
         mbi->State = state; mbi->Protect = prot; mbi->RegionSize = e - b;
     }
     return sizeof *mbi;
+}
+/* Single-pass AVL walk + vm_region_gen-validated thread_local cache for the whole allocation
+ * containing addr (NtQueryVirtualMemory cls=3/5/6 and hbroker TT_VM_REGION).
+ * Returns: 1 = found, 0 = MEM_FREE (STATUS_INVALID_ADDRESS), -1 = invalid/out-of-range (STATUS_INVALID_PARAMETER). */
+int tt_virtual_query_region(const void *addr, void **alloc_base, DWORD *alloc_prot,
+                            DWORD *type, SIZE_T *region_size, SIZE_T *commit_size)
+{
+    struct reg_cache_t { uint64_t gen; uintptr_t ab; SIZE_T size, commit; DWORD ap, tp; };
+    static thread_local reg_cache_t cache = {};
+    uint64_t g0 = __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE);
+    uintptr_t a = (uintptr_t)addr;
+    if (!(g0 & 1) && cache.gen == g0 && a >= cache.ab && a - cache.ab < cache.size &&
+        !(cache.tp == MEM_MAPPED && __atomic_load_n(&nrviews, __ATOMIC_ACQUIRE))) {
+        if (alloc_base) *alloc_base = (void *)cache.ab;
+        if (alloc_prot) *alloc_prot = cache.ap;
+        if (type) *type = cache.tp;
+        if (region_size) *region_size = cache.size;
+        if (commit_size) *commit_size = cache.commit;
+        return 1;
+    }
+    int kind = 0;   /* 1: AVL region, 2: tombstone (MEM_FREE), 0: host/free/rview fallback */
+    void *ab = nullptr; DWORD ap = 0, tp = 0; SIZE_T rsz = 0, csz = 0;
+    uint64_t g_snap = 0;
+    auto look = [&](bool locked) -> bool {
+        kind = 0; ab = nullptr; ap = 0; tp = 0; rsz = 0; csz = 0;
+        if (!locked) g_snap = __atomic_load_n(&vm_region_gen, __ATOMIC_ACQUIRE);
+        region_node *n = region_find(addr);
+        if (!n) return true;
+        if (n->r.flags & 16) { kind = 2; return true; }
+        if (n->r.type == MEM_MAPPED && __atomic_load_n(&nrviews, __ATOMIC_ACQUIRE)) return true;
+        ab = n->r.alloc_base; ap = n->r.alloc_prot; tp = n->r.type;
+        region_node *k = (n->r.base == (uint8_t *)ab) ? n : region_find(ab);
+        uint8_t *cur = (uint8_t *)ab;
+        int steps = 0;
+        while (k) {
+            if (!locked && ++steps > 65536) return false;
+            region r = k->r;
+            if (r.base != cur || r.alloc_base != ab || (r.flags & 16) || r.state == MEM_FREE || !r.size) break;
+            rsz += r.size;
+            if (r.state == MEM_COMMIT) csz += r.size;
+            uintptr_t next = (uintptr_t)r.base + r.size;
+            if (next <= (uintptr_t)cur) break;
+            cur = (uint8_t *)next;
+            k = region_next(k);
+        }
+        kind = 1;
+        return true;
+    };
+    if (!vm_read([&] { return look(false); })) {
+        mem_lock_enter();
+        look(true);
+        g_snap = vm_region_gen + 1;
+        mem_lock_leave();
+    }
+    if (kind == 2) return 0;
+    if (kind == 1) {
+        if (!(g_snap & 1) && rsz && a >= (uintptr_t)ab && a - (uintptr_t)ab < rsz)
+            cache = { g_snap, (uintptr_t)ab, rsz, csz, ap, tp };
+        if (alloc_base) *alloc_base = ab;
+        if (alloc_prot) *alloc_prot = ap;
+        if (type) *type = tp;
+        if (region_size) *region_size = rsz;
+        if (commit_size) *commit_size = csz;
+        return 1;
+    }
+    MEMORY_BASIC_INFORMATION m;
+    DWORD vq_err = 0;
+    if (!tt_virtual_query(addr, &m, sizeof m, &vq_err)) return -1;
+    if (m.State == MEM_FREE) return 0;
+    ab = m.AllocationBase; ap = m.AllocationProtect; tp = m.Type;
+    for (uintptr_t at = (uintptr_t)ab; tt_virtual_query((void *)at, &m, sizeof m, &vq_err) && m.AllocationBase == ab && m.State != MEM_FREE && m.RegionSize; ) {
+        rsz += m.RegionSize;
+        if (m.State == MEM_COMMIT) csz += m.RegionSize;
+        uintptr_t next = (uintptr_t)m.BaseAddress + m.RegionSize;
+        if (next <= at) break;
+        at = next;
+    }
+    if (alloc_base) *alloc_base = ab;
+    if (alloc_prot) *alloc_prot = ap;
+    if (type) *type = tp;
+    if (region_size) *region_size = rsz;
+    if (commit_size) *commit_size = csz;
+    return 1;
 }
 static bool vm_self_read(const void *src, void *dst, size_t n)
 {

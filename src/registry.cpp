@@ -196,6 +196,7 @@ struct Registry {
     } hv[2];
     char boot_id[40] = "";
 } reg;
+uint64_t reg_local_gen = 1;   /* atomic: bumped on every local write/notify so caches invalidate immediately */
 bool have_links;   /* some key is a link: lookups have to watch for them */
 /* recursive for the registry's own nesting, never held across the program's code: a no-suspend region (a thread
  * stopped by SuspendThread inside it blocked every registry call of the suspender) */
@@ -245,6 +246,7 @@ void save_mounts();
 void record(OpKind kind, Key *k, const Value *v = nullptr)
 {
     mark_dirty(k);   /* a loaded hive's file is written back */
+    __atomic_add_fetch(&reg_local_gen, 1, __ATOMIC_RELEASE);
     if (reg.loading) return;
     Op op; op.kind = kind; op.time = now_ft(); op.vol = k->vol;
     /* the time another process's replay of this op gives the key (apply): a sync must not move it (bug: seeded values
@@ -292,6 +294,7 @@ void fire(size_t i, NTSTATUS st = NOTIFY_ENUM_DIR)
 }
 void notify(Key *k, DWORD what)
 {
+    __atomic_add_fetch(&reg_local_gen, 1, __ATOMIC_RELEASE);
     if (what & NOTIFY_NAME) key_births++;
     for (size_t i = 0; i < watches.size();) {
         Watch &w = watches[i];
@@ -2076,7 +2079,7 @@ void ensure_loaded()
     if (gfd >= 0) {
         if (tt_fd_fill(gfd, 4096)) {
             void *m = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, gfd, 0);
-            if (m != MAP_FAILED) reg.gen = (uint64_t *)m;
+            if (m != MAP_FAILED) __atomic_store_n(&reg.gen, (uint64_t *)m, __ATOMIC_RELEASE);
         }
         close(gfd);
     }
@@ -3892,6 +3895,15 @@ LONG load_mui_string(HANDLE h, const char16_t *value, WCHAR *buf, DWORD bytes, D
 }
 
 } /* namespace */
+
+/* Monotonic registry write generation (local + cross-process hives) for cache invalidation (msi_product.cpp). */
+uint64_t tt_reg_generation(void)
+{
+    uint64_t g = __atomic_load_n(&reg_local_gen, __ATOMIC_ACQUIRE);
+    uint64_t *p = __atomic_load_n(&reg.gen, __ATOMIC_ACQUIRE);
+    if (p) g += __atomic_load_n(&p[0], __ATOMIC_ACQUIRE) + __atomic_load_n(&p[1], __ATOMIC_ACQUIRE);
+    return g;
+}
 
 /* Titania's own per-prefix values below HKLM\SECURITY\Runtime (src/fingerprint.cpp: the reported clock, volume serials),
  * which the registry API does not open for programs */

@@ -3165,13 +3165,21 @@ NTSTATUS tt_local_mapped_filename(const void *addr, std::u16string *out)
         else if (m->win_path) win_path.assign((const char16_t *)m->win_path);
     });
     if (unix_path.empty() && win_path.empty() && !tt_image_view_win_path(addr, &win_path)) {
-        FILE *f = fopen("/proc/self/maps", "re");
-        char line[4096];
-        while (f && fgets(line, sizeof line, f)) {
-            unsigned long lo, hi; char path[4096] = "";
-            if (sscanf(line, "%lx-%lx %*s %*s %*s %*s %4095[^\n]", &lo, &hi, path) >= 2 && (uintptr_t)addr >= lo && (uintptr_t)addr < hi) { if (path[0] == '/') unix_path = path; break; }
+        extern int tt_procmap_query_path(uintptr_t addr, char *out, size_t out_sz, uint64_t *ino_out);
+        char path[4096] = "";
+        int pr = tt_procmap_query_path((uintptr_t)addr, path, sizeof path, nullptr);
+        if (pr > 0) {
+            if (path[0] == '/') unix_path = path;
+        } else if (pr < 0) {
+            FILE *f = fopen("/proc/self/maps", "re");
+            char line[4096];
+            while (f && fgets(line, sizeof line, f)) {
+                unsigned long lo, hi;
+                path[0] = 0;
+                if (sscanf(line, "%lx-%lx %*s %*s %*s %*s %4095[^\n]", &lo, &hi, path) >= 2 && (uintptr_t)addr >= lo && (uintptr_t)addr < hi) { if (path[0] == '/') unix_path = path; break; }
+            }
+            if (f) fclose(f);
         }
-        if (f) fclose(f);
         if (!strncmp(unix_path.c_str(), "/memfd:", 7) || !strncmp(unix_path.c_str(), "/dev/", 5)) unix_path.clear();   /* a mapping backed by the paging file (bug: named "\\memfd:titania-mapping (deleted)") */
     }
     std::u16string nt;

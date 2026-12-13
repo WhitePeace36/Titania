@@ -1340,3 +1340,13 @@ src/dialog.cpp            ^(dialog|wave_890)\b
 src/combobox.cpp          ^(combobox|wave_890)\b
 src/stdctrls.cpp          ^(window|dialog|combobox|wave_890)\b
 src/cursoricon.cpp        ^(cursoricon|wave_890)\b
+
+tests/wave_897.c          ^wave_897\b
+src/kernel32_vm.cpp       ^(vm|addrspace|ntdll|xproc_vm_mapped_name_511|wave_897)\b
+src/kernel32_ext.cpp      ^(kernelext|xproc_vm_mapped_name_511|wave_897)\b
+src/ntdll_vm.cpp          ^(vm|ntdll|wave_897)\b
+src/ntdll_obj.cpp         ^(ntdll|wave_897)\b
+src/crypt32.cpp           ^(crypt32|wave_897)\b
+src/msi_product.cpp       ^(msi|wave_897)\b
+src/registry.cpp          ^(registry|msi|wave_897)\b
+src/hbroker.cpp           ^(process|xproc_vm_mapped_name_511|wave_897)\b

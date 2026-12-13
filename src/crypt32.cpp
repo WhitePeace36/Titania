@@ -395,8 +395,9 @@ BOOL store_add(store *s0, cdata *d, cprops *src_props, context *link_to, DWORD d
     {
         tt::ScopedLock l(s->lock);
         if (existing && existing->in_store && disp != ADD_ALWAYS) {
-            auto it = std::find(s->items.begin(), s->items.end(), existing);
-            if (it != s->items.end()) s->items.erase(it);
+            auto it = std::lower_bound(s->items.begin(), s->items.end(), existing->seq,
+                                       [](const context *x, uint64_t v) { return x->seq < v; });
+            if (it != s->items.end() && *it == existing) s->items.erase(it);
             existing->in_store = false;
         }
         c->in_store = true; c->seq = s->next_seq++;
@@ -425,8 +426,9 @@ BOOL store_remove(context *c)
     if (s->readonly) return fail(E_ACCESSDENIED_);
     {
         tt::ScopedLock l(s->lock);
-        auto it = std::find(s->items.begin(), s->items.end(), c);
-        if (it != s->items.end()) s->items.erase(it);
+        auto it = std::lower_bound(s->items.begin(), s->items.end(), c->seq,
+                                   [](const context *x, uint64_t v) { return x->seq < v; });
+        if (it != s->items.end() && *it == c) s->items.erase(it);
         c->in_store = false;
     }
     persist_change(s, c, true);
@@ -453,7 +455,11 @@ context *enum_next(store *s, ctype t, context *prev)
     if (s->kind != SK_COLLECTION) {
         tt::ScopedLock l(s->lock);
         uint64_t after = prev ? prev->seq : 0;
-        for (context *c : s->items) if (c->seq > after && c->d->type == t) return ctx_addref(c);
+        /* s->items is strictly ascending in seq: upper_bound finds the first item with seq > after in O(log N) */
+        auto it = after ? std::upper_bound(s->items.begin(), s->items.end(), after,
+                                           [](uint64_t v, const context *c) { return v < c->seq; })
+                        : s->items.begin();
+        for (; it != s->items.end(); ++it) if ((*it)->d->type == t) return ctx_addref(*it);
         return nullptr;
     }
     std::vector<sibling> sibs;
@@ -475,7 +481,17 @@ context *enum_next(store *s, ctype t, context *prev)
 std::vector<context *> all_of(store *s, ctype t)
 {
     std::vector<context *> v;
-    for (context *c = enum_next(s, t, nullptr); c; ) { v.push_back(c); c = enum_next(s, t, c); }
+    if (s->kind != SK_COLLECTION) {
+        tt::ScopedLock l(s->lock);
+        for (context *c : s->items) if (c->d->type == t) v.push_back(ctx_addref(c));
+        return v;
+    }
+    std::vector<sibling> sibs;
+    { tt::ScopedLock l(s->lock); sibs = s->sibs; for (auto &x : sibs) store_addref(x.s); }
+    for (auto &x : sibs) {
+        for (context *c : all_of(x.s, t)) v.push_back(coll_wrap(s, c));
+        store_release(x.s);
+    }
     return v;
 }
 
