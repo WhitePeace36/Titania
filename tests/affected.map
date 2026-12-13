@@ -657,3 +657,12 @@ src/msi_package.cpp       ^(msi|msi_patch|wave_842)\b
 src/msi_patch.cpp         ^(msi|msi_patch|wave_842)\b
 src/msi_product.cpp       ^(msi|msi_patch|wave_842)\b
 src/msi_remote.cpp        ^(msi|msi_patch|wave_842)\b
+# Wave 846 (Concurrency Hardening Domain B): Schannel, Vulkan rswap, WinHTTP, WinINet, HTTP backpressure, MF attributes/topology
+tests/wave_846.c          ^wave_846\b
+src/schannel.cpp          ^wave_846\b
+src/winhttp.cpp           ^wave_846\b
+src/wininet.cpp           ^wave_846\b
+src/http.cpp              ^wave_846\b
+src/mf_attr.h             ^wave_846\b
+src/mfsession.cpp         ^wave_846\b
+src/vulkan.cpp            ^vk_rswap_timing_504\b|^wave_846\b

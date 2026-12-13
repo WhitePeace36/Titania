@@ -635,7 +635,7 @@ int on_progress(void *u, curl_off_t, curl_off_t, curl_off_t, curl_off_t)
     xfer *x = (xfer *)u; tt_http_req *r = x->r;
     pthread_mutex_lock(&r->mu);
     bool cancel = r->cancel, resume = r->paused && r->body.size() - r->body_pos < BODY_MAX / 2;
-    if (resume) r->paused = false;
+    if (resume) { r->paused = false; r->last_data_ms = now_ms(); }
     bool stalled = r->recv_ms > 0 && r->sent && !r->paused && r->last_data_ms && now_ms() - r->last_data_ms > (uint64_t)r->recv_ms;
     if (stalled) r->timed_out = true;
     pthread_mutex_unlock(&r->mu);
@@ -833,8 +833,11 @@ CURLcode perform(tt_http_req *r, CURL *h)
         if (!running) break;
         pthread_mutex_lock(&r->mu);
         bool cancel = r->cancel;
+        bool resume = r->paused && r->body.size() - r->body_pos < BODY_MAX / 2;
+        if (resume) { r->paused = false; r->last_data_ms = now_ms(); }
         pthread_mutex_unlock(&r->mu);
         if (cancel) { c = CURLE_ABORTED_BY_CALLBACK; break; }   /* removing it unfinished closes its own connection only */
+        if (resume) { cu.easy_pause(h, CURLPAUSE_CONT); continue; }
         if (cu.multi_poll(m, nullptr, 0, 1000, nullptr) != CURLM_OK) break;
     }
     pthread_mutex_lock(&r->mu);
@@ -1231,6 +1234,8 @@ long tt_http_read(tt_http_req *r, void *p, size_t n, bool fill)
         if (k > n - got) k = n - got;
         memcpy((char *)p + got, r->body.data() + r->body_pos, k);
         r->body_pos += k; got += k;
+        if (r->paused && r->body.size() - r->body_pos < BODY_MAX / 2 && r->multi && cu.multi_wakeup)
+            cu.multi_wakeup((CURLM *)r->multi);
         pthread_cond_broadcast(&r->cv);
         if (!fill) break;
     }

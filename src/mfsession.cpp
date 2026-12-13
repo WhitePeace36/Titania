@@ -149,9 +149,10 @@ public:
     ULONGLONG id_;
     ComRef<tt::IUnknown> object_;
     std::vector<Link> inputs_, outputs_;           /* both ends hold references (broken on disconnect/Clear/RemoveNode) */
-    std::vector<IMFMediaType_ *> in_pref_, out_pref_;
+    std::vector<ComRef<IMFMediaType_>> in_pref_, out_pref_;
 
     void grab_ref() { tt::Com<Node, INode>::AddRef(); }
+    pthread_mutex_t &mutex() { return lock_; }
     explicit Node(DWORD type) : type_(type), id_(next_id()) { self = this; }
     ~Node()
     {
@@ -167,8 +168,6 @@ public:
             l.node->Release();
         }
         object_.reset();
-        for (auto *t : in_pref_) if (t) t->Release();
-        for (auto *t : out_pref_) if (t) t->Release();
     }
     static Node *from(IMFTopologyNode_ *n)
     {
@@ -249,16 +248,17 @@ public:
         return S_OK;
     }
     HRESULT WINAPI GetNodeType(DWORD *type) override { if (!type) return E_POINTER; *type = type_; return S_OK; }
-    HRESULT WINAPI GetTopoNodeID(ULONGLONG *id) override { if (!id) return E_POINTER; *id = id_; return S_OK; }
-    HRESULT WINAPI SetTopoNodeID(ULONGLONG id) override { id_ = id; return S_OK; }
+    HRESULT WINAPI GetTopoNodeID(ULONGLONG *id) override { if (!id) return E_POINTER; tt::ScopedLock l(lock_); *id = id_; return S_OK; }
+    HRESULT WINAPI SetTopoNodeID(ULONGLONG id) override { tt::ScopedLock l(lock_); id_ = id; return S_OK; }
     /* preferred types count as streams, like on Windows (except a tee's single input) */
     HRESULT WINAPI GetInputCount(DWORD *n) override
     {
         if (!n) return E_POINTER;
+        tt::ScopedLock l(lock_);
         *n = (DWORD)std::max(inputs_.size(), type_ == MF_TOPOLOGY_TEE_NODE ? 0 : in_pref_.size());
         return S_OK;
     }
-    HRESULT WINAPI GetOutputCount(DWORD *n) override { if (!n) return E_POINTER; *n = (DWORD)std::max(outputs_.size(), out_pref_.size()); return S_OK; }
+    HRESULT WINAPI GetOutputCount(DWORD *n) override { if (!n) return E_POINTER; tt::ScopedLock l(lock_); *n = (DWORD)std::max(outputs_.size(), out_pref_.size()); return S_OK; }
     HRESULT WINAPI ConnectOutput(DWORD out, IMFTopologyNode_ *down, DWORD in) override
     {
         if (!down) return E_POINTER;
@@ -311,67 +311,77 @@ public:
         *in = outputs_[out].index;
         return S_OK;
     }
-    static HRESULT set_pref(std::vector<IMFMediaType_ *> &v, DWORD i, IMFMediaType_ *t)
+    HRESULT set_pref(std::vector<ComRef<IMFMediaType_>> &v, DWORD i, IMFMediaType_ *t)
     {
-        if (v.size() <= i) v.resize(i + 1, nullptr);
-        if (t) t->AddRef();
-        if (v[i]) v[i]->Release();
-        v[i] = t;
+        ComRef<IMFMediaType_> next, old;
+        if (!ComRef<IMFMediaType_>::retain(t, next)) return E_OUTOFMEMORY;
+        tt::ScopedLock l(lock_);
+        if (v.size() <= i) v.resize(i + 1);
+        old.swap(v[i]);
+        v[i].swap(next);
         return S_OK;
     }
-    static HRESULT get_pref(std::vector<IMFMediaType_ *> &v, size_t nports, DWORD i, IMFMediaType_ **t)
+    HRESULT get_pref(std::vector<ComRef<IMFMediaType_>> &v, const std::vector<Link> &ports, DWORD i, IMFMediaType_ **t)
     {
         if (!t) return E_POINTER;
         *t = nullptr;
-        if (i < v.size() && v[i]) { *t = v[i]; (*t)->AddRef(); return S_OK; }
-        if (i < v.size() || i < nports) return E_FAIL;
-        return E_INVALIDARG;
+        ComRef<IMFMediaType_> snap;
+        HRESULT hr = E_INVALIDARG;
+        {
+            tt::ScopedLock l(lock_);
+            if (i < v.size() && v[i]) { snap = v[i]; hr = S_OK; }
+            else if (i < v.size() || i < ports.size()) hr = E_FAIL;
+        }
+        if (snap) *t = snap.export_ref();
+        return hr;
     }
     HRESULT WINAPI SetOutputPrefType(DWORD out, IMFMediaType_ *type) override
     {
         if (type_ == MF_TOPOLOGY_OUTPUT_NODE) return E_NOTIMPL;
-        tt::ScopedLock l(lock_);
         return set_pref(out_pref_, out, type);
     }
     HRESULT WINAPI GetOutputPrefType(DWORD out, IMFMediaType_ **type) override
     {
         if (type_ == MF_TOPOLOGY_OUTPUT_NODE) return E_NOTIMPL;
-        tt::ScopedLock l(lock_);
-        return get_pref(out_pref_, outputs_.size(), out, type);
+        return get_pref(out_pref_, outputs_, out, type);
     }
     HRESULT WINAPI SetInputPrefType(DWORD in, IMFMediaType_ *type) override
     {
         if (type_ == MF_TOPOLOGY_SOURCESTREAM_NODE) return E_NOTIMPL;
         if (type_ == MF_TOPOLOGY_TEE_NODE && in) return MF_E_INVALIDTYPE;
-        tt::ScopedLock l(lock_);
         return set_pref(in_pref_, in, type);
     }
     HRESULT WINAPI GetInputPrefType(DWORD in, IMFMediaType_ **type) override
     {
         if (type_ == MF_TOPOLOGY_SOURCESTREAM_NODE) return E_NOTIMPL;
-        tt::ScopedLock l(lock_);
-        return get_pref(in_pref_, inputs_.size(), in, type);
+        return get_pref(in_pref_, inputs_, in, type);
     }
     HRESULT WINAPI CloneFrom(IMFTopologyNode_ *node) override
     {
         Node *n = from(node);
         if (!n) return E_POINTER;
         if (n->type_ != type_) return MF_E_INVALIDREQUEST;
+        if (n == this) return S_OK;
         ComRef<tt::IUnknown> nobj, old_obj;
-        if (n != this) {
+        ULONGLONG nid = 0;
+        std::vector<ComRef<IMFMediaType_>> in_snap, out_snap, old_in, old_out;
+        {
             tt::ScopedLock nl(n->lock_);
             nobj = n->object_;
+            nid = n->id_;
+            in_snap = n->in_pref_;
+            out_snap = n->out_pref_;
         }
+        n->CopyAllItems(this);
         {
             tt::ScopedLock l(lock_);
-            if (n == this) nobj = object_;
-            DeleteAllItems();
-            n->CopyAllItems(this);
             old_obj.swap(object_);
             object_.swap(nobj);
-            id_ = n->id_;
-            for (size_t i = 0; i < n->in_pref_.size(); i++) set_pref(in_pref_, (DWORD)i, n->in_pref_[i]);
-            for (size_t i = 0; i < n->out_pref_.size(); i++) set_pref(out_pref_, (DWORD)i, n->out_pref_[i]);
+            id_ = nid;
+            old_in.swap(in_pref_);
+            in_pref_.swap(in_snap);
+            old_out.swap(out_pref_);
+            out_pref_.swap(out_snap);
         }
         return S_OK;
     }
@@ -418,7 +428,7 @@ public:
         }
         return qi(*piid, out, { &IID_IMFAttributes, &IID_IMFTopology, &IID_TtTopology });
     }
-    HRESULT WINAPI GetTopologyID(ULONGLONG *id) override { if (!id) return E_POINTER; *id = id_; return S_OK; }
+    HRESULT WINAPI GetTopologyID(ULONGLONG *id) override { if (!id) return E_POINTER; tt::ScopedLock l(lock_); *id = id_; return S_OK; }
     HRESULT WINAPI AddNode(IMFTopologyNode_ *node) override
     {
         if (!node) return E_POINTER;
@@ -449,7 +459,7 @@ public:
         drop->Release();
         return S_OK;
     }
-    HRESULT WINAPI GetNodeCount(WORD *n) override { if (!n) return E_POINTER; *n = (WORD)nodes_.size(); return S_OK; }
+    HRESULT WINAPI GetNodeCount(WORD *n) override { if (!n) return E_POINTER; tt::ScopedLock l(lock_); *n = (WORD)nodes_.size(); return S_OK; }
     HRESULT WINAPI GetNode(WORD i, IMFTopologyNode_ **node) override
     {
         if (!node) return E_POINTER;
@@ -475,32 +485,46 @@ public:
     {
         Topology *t = from(topo);
         if (!t) return E_POINTER;
+        if (t == this) return S_OK;
+        struct Edge { size_t from; DWORD out; size_t to; DWORD in; };
+        std::vector<Node *> src_nodes;
+        std::vector<Edge> edges;
+        ULONGLONG tid = 0;
+        {
+            tt::ScopedLock tl(t->lock_);
+            tid = t->id_;
+            src_nodes = t->nodes_;
+            for (auto *n : src_nodes) n->grab_ref();
+            for (size_t i = 0; i < src_nodes.size(); i++) {
+                tt::ScopedLock nl(src_nodes[i]->mutex());
+                for (size_t o = 0; o < src_nodes[i]->outputs_.size(); o++) {
+                    auto &lnk = src_nodes[i]->outputs_[o];
+                    if (!lnk.node) continue;
+                    for (size_t k = 0; k < src_nodes.size(); k++)
+                        if (src_nodes[k] == lnk.node) edges.push_back({ i, (DWORD)o, k, lnk.index });
+                }
+            }
+        }
+        std::vector<Node *> clones;
+        for (auto *n : src_nodes) {
+            Node *c = new (std::nothrow) Node(n->type_);
+            if (!c) {
+                for (auto *x : clones) { x->disconnect_all(); x->Release(); }
+                for (auto *x : src_nodes) x->Release();
+                return E_OUTOFMEMORY;
+            }
+            c->CloneFrom(n);
+            clones.push_back(c);
+        }
+        for (const auto &e : edges) clones[e.from]->ConnectOutput(e.out, clones[e.to], e.in);
+        for (auto *x : src_nodes) x->Release();
+        t->CopyAllItems(this);
         std::vector<Node *> old_nodes;
         {
             tt::ScopedLock l(lock_);
-            std::vector<Node *> clones;
-            for (auto *n : t->nodes_) {
-                Node *c = new (std::nothrow) Node(n->type_);
-                if (!c) {
-                    l.unlock();
-                    for (auto *x : clones) { x->disconnect_all(); x->Release(); }
-                    return E_OUTOFMEMORY;
-                }
-                c->CloneFrom(n);
-                clones.push_back(c);
-            }
-            for (size_t i = 0; i < t->nodes_.size(); i++)
-                for (size_t o = 0; o < t->nodes_[i]->outputs_.size(); o++) {
-                    auto &lnk = t->nodes_[i]->outputs_[o];
-                    if (!lnk.node) continue;
-                    for (size_t k = 0; k < t->nodes_.size(); k++)
-                        if (t->nodes_[k] == lnk.node) clones[i]->ConnectOutput((DWORD)o, clones[k], lnk.index);
-                }
             old_nodes.swap(nodes_);
             nodes_ = std::move(clones);
-            DeleteAllItems();
-            t->CopyAllItems(this);
-            id_ = t->id_;
+            id_ = tid;
         }
         for (auto *n : old_nodes) { n->disconnect_all(); n->Release(); }
         return S_OK;

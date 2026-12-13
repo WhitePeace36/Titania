@@ -13,6 +13,7 @@
 #include "user.h"
 #include "xwindow.h"
 #include <algorithm>
+#include <atomic>
 #include <deque>
 #include <string>
 #include <unistd.h>
@@ -3464,6 +3465,8 @@ struct rtiming {
     bool presented;
 };
 struct rswap {
+    std::atomic<int> refs{1};
+    VkDevice dev = VK_NULL_HANDLE;
     VkSwapchainKHR shadow = VK_NULL_HANDLE; dev_rec *d = NULL; int sock = -1; HWND hwnd = NULL;
     uint32_t w = 0, h = 0; VkFormat format = VK_FORMAT_UNDEFINED;
     std::vector<rimage> images;
@@ -3491,6 +3494,7 @@ struct rswap {
     pthread_cond_t cv;
     bool reading = false;   /* one thread at a time reads r->sock via tt_xp_recv(..., 0) */
     bool polling = false;   /* one thread at a time sleeps in poll(r->sock, timeout) */
+    bool destroying = false;   /* vkDestroySwapchainKHR waits for refs to drop to 1 */
     uint64_t completed_present_id = 0;
     uint32_t refresh_ns = 0;
     uint32_t timing_queue_cap = 0;
@@ -3522,13 +3526,43 @@ int nremote;   /* rswaps.size(), read without the lock on the present path */
 const char *const remote_exts[] = { "VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf", "VK_EXT_image_drm_format_modifier",
                                     "VK_KHR_image_format_list", "VK_KHR_external_semaphore_fd", "VK_KHR_external_fence_fd" };
 
-dev_rec *dev_of(VkDevice d) { tt::ScopedLock l(vk_lock); for (dev_rec *r : devs) if (r->dev == d) return r; return NULL; }
-rswap *rswap_of(VkSwapchainKHR s)
+void rswap_free(rswap *r, VkDevice dev);
+void rswap_unref(rswap *r)
 {
-    if (!__atomic_load_n(&nremote, __ATOMIC_ACQUIRE) || !s) return NULL;
+    if (!r) return;
+    int rem;
+    {
+        tt::ScopedLock l(r->mu);
+        rem = r->refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (rem == 1 && r->destroying) pthread_cond_broadcast(&r->cv);
+    }
+    if (rem == 0) rswap_free(r, r->dev);
+}
+struct rswap_ref {
+    rswap *p = NULL;
+    rswap_ref() = default;
+    explicit rswap_ref(rswap *x) : p(x) {}
+    ~rswap_ref() { rswap_unref(p); }
+    rswap_ref(const rswap_ref &) = delete;
+    rswap_ref &operator=(const rswap_ref &) = delete;
+    rswap_ref(rswap_ref &&o) noexcept : p(o.p) { o.p = NULL; }
+    rswap_ref &operator=(rswap_ref &&o) noexcept { if (this != &o) { rswap_unref(p); p = o.p; o.p = NULL; } return *this; }
+    rswap *operator->() const { return p; }
+    rswap *get() const { return p; }
+    explicit operator bool() const { return p != NULL; }
+};
+dev_rec *dev_of(VkDevice d) { tt::ScopedLock l(vk_lock); for (dev_rec *r : devs) if (r->dev == d) return r; return NULL; }
+rswap_ref rswap_of(VkSwapchainKHR s)
+{
+    if (!__atomic_load_n(&nremote, __ATOMIC_ACQUIRE) || !s) return {};
     tt::ScopedLock l(vk_lock);
-    for (rswap *r : rswaps) if (r->shadow == s) return r;
-    return NULL;
+    for (rswap *r : rswaps) {
+        if (r->shadow == s) {
+            r->refs.fetch_add(1, std::memory_order_relaxed);
+            return rswap_ref(r);
+        }
+    }
+    return {};
 }
 uint32_t drm_format(VkFormat f, bool alpha)
 {
@@ -3947,7 +3981,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
     (void)a;
     if (!surface_is_remote(ci->surface)) {
         const void *caller = __builtin_return_address(0);
-        if (rswap *old = rswap_of(ci->oldSwapchain)) { VkSwapchainCreateInfoKHR c = *ci; c.oldSwapchain = old->shadow; return wsi_create_swapchain(dev, &c, out, caller); }
+        if (rswap_ref old = rswap_of(ci->oldSwapchain)) { VkSwapchainCreateInfoKHR c = *ci; c.oldSwapchain = old->shadow; return wsi_create_swapchain(dev, &c, out, caller); }
         return wsi_create_swapchain(dev, ci, out, caller);
     }
     dev_rec *d = dev_of(dev);
@@ -3959,7 +3993,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
     int sock = tt_xwin_channel(hwnd, &info);
     if (sock < 0) return VK_ERROR_SURFACE_LOST_KHR;
     rswap *r = new rswap();
-    r->d = d; r->sock = sock; r->hwnd = hwnd;
+    r->dev = dev; r->d = d; r->sock = sock; r->hwnd = hwnd;
     r->w = ci->imageExtent.width; r->h = ci->imageExtent.height; r->format = ci->imageFormat;
     r->mode = ci->presentMode;
     /* the owner's compositor formats come first (per-call buffer so concurrent swapchains never stall on a static lock) */
@@ -4016,7 +4050,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
     /* the shadow: a minimal host swapchain on the headless surface */
     VkSwapchainCreateInfoKHR sc = *ci;
     sc.imageExtent = { 1, 1 };
-    if (rswap *old = rswap_of(ci->oldSwapchain)) sc.oldSwapchain = old->shadow;
+    if (rswap_ref old = rswap_of(ci->oldSwapchain)) sc.oldSwapchain = old->shadow;
     if (ok) ok = __atomic_load_n(&tt_real_vkCreateSwapchainKHR, __ATOMIC_ACQUIRE)(dev, &sc, NULL, &r->shadow) == VK_SUCCESS;
     if (!ok) { bool gone = r->lost; rswap_free(r, dev); return gone ? VK_ERROR_SURFACE_LOST_KHR : VK_ERROR_OUT_OF_DEVICE_MEMORY; }   /* the owner went away meanwhile, or no images */
     { tt::ScopedLock l(vk_lock); rswaps.push_back(r); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE); }
@@ -4028,19 +4062,37 @@ static VKT_WINAPI VkResult tt_vk_special_vkCreateSwapchainKHR(VkDevice dev, cons
 static VKT_WINAPI void tt_vk_special_vkDestroySwapchainKHR(VkDevice dev, VkSwapchainKHR s, const VkAllocationCallbacks *a)
 {
     (void)a;
-    rswap *r = rswap_of(s);
-    if (r) {
+    rswap *r = NULL;
+    if (__atomic_load_n(&nremote, __ATOMIC_ACQUIRE) && s) {
         tt::ScopedLock l(vk_lock);
-        rswaps.erase(std::find(rswaps.begin(), rswaps.end(), r));
-        __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE);
+        for (auto it = rswaps.begin(); it != rswaps.end(); ++it) {
+            if ((*it)->shadow == s) {
+                r = *it;
+                rswaps.erase(it);
+                __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE);
+                break;
+            }
+        }
     }
-    if (!r) { wsi_destroy_swapchain(dev, s); return; }
-    __atomic_load_n(&tt_real_vkDestroySwapchainKHR, __ATOMIC_ACQUIRE)(dev, s, NULL);
-    rswap_free(r, dev);
+    if (!r) { if (dev != VK_NULL_HANDLE) wsi_destroy_swapchain(dev, s); return; }
+    if (r->dev == VK_NULL_HANDLE) r->dev = dev;
+    {
+        tt::ScopedLock l(r->mu);
+        r->lost = true;
+        r->destroying = true;
+        if (r->sock >= 0) shutdown(r->sock, SHUT_RDWR);   /* wakes any poll()er without closing/reusing the fd */
+        pthread_cond_broadcast(&r->cv);
+        while (r->refs.load(std::memory_order_acquire) > 1)
+            pthread_cond_wait(&r->cv, &r->mu);
+    }
+    if (dev != VK_NULL_HANDLE) {
+        if (auto fn = __atomic_load_n(&tt_real_vkDestroySwapchainKHR, __ATOMIC_ACQUIRE)) fn(dev, s, NULL);
+    }
+    rswap_unref(r);
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainImagesKHR(VkDevice dev, VkSwapchainKHR s, uint32_t *n, VkImage *out)
 {
-    rswap *r = rswap_of(s);
+    rswap_ref r = rswap_of(s);
     if (!r) {
         VkResult res = __atomic_load_n(&tt_real_vkGetSwapchainImagesKHR, __ATOMIC_ACQUIRE)(dev, s, n, out);
         if (__builtin_expect(tt_debug, 0)) wsi_log_swapchain_images(s, res, out == NULL, n ? *n : 0);
@@ -4117,16 +4169,16 @@ static VkResult remote_acquire(rswap *r, VkDevice dev, uint64_t timeout, VkSemap
 static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImageKHR(VkDevice dev, VkSwapchainKHR s, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t *idx)
 {
     if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&s, 1)) return VK_ERROR_SURFACE_LOST_KHR;
-    rswap *r = rswap_of(s);
+    rswap_ref r = rswap_of(s);
     if (!r) return wsi_acquire_result("vkAcquireNextImageKHR", __atomic_load_n(&tt_real_vkAcquireNextImageKHR, __ATOMIC_ACQUIRE)(dev, s, timeout, sem, fence, idx));
-    return remote_acquire(r, dev, timeout, sem, fence, idx);
+    return remote_acquire(r.get(), dev, timeout, sem, fence, idx);
 }
 static VKT_WINAPI VkResult tt_vk_special_vkAcquireNextImage2KHR(VkDevice dev, const VkAcquireNextImageInfoKHR *ai, uint32_t *idx)
 {
     if (__builtin_expect(tt_wl_vulkan_any_dead(), 0) && wsi_window_gone(&ai->swapchain, 1)) return VK_ERROR_SURFACE_LOST_KHR;
-    rswap *r = rswap_of(ai->swapchain);
+    rswap_ref r = rswap_of(ai->swapchain);
     if (!r) return wsi_acquire_result("vkAcquireNextImage2KHR", __atomic_load_n(&tt_real_vkAcquireNextImage2KHR, __ATOMIC_ACQUIRE)(dev, ai, idx));
-    return remote_acquire(r, dev, ai->timeout, ai->semaphore, ai->fence, idx);
+    return remote_acquire(r.get(), dev, ai->timeout, ai->semaphore, ai->fence, idx);
 }
 /* The pNext chain of a vkQueuePresentKHR for some of its swapchains (`pos`: their indices in the
  * call): every structure with one entry per swapchain is rebuilt with those entries only, in the
@@ -4187,8 +4239,12 @@ const void *slice_present_chain(const void *chain, const std::vector<uint32_t> &
 }
 static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, const VkPresentInfoKHR *pi)
 {
+    std::vector<rswap_ref> rs(pi->swapchainCount);
     rswap *first = NULL;
-    for (uint32_t i = 0; i < pi->swapchainCount && !first; i++) first = rswap_of(pi->pSwapchains[i]);
+    for (uint32_t i = 0; i < pi->swapchainCount; i++) {
+        rs[i] = rswap_of(pi->pSwapchains[i]);
+        if (!first && rs[i]) first = rs[i].get();
+    }
     if (!first) return wsi_present_result(pi, __atomic_load_n(&tt_real_vkQueuePresentKHR, __ATOMIC_ACQUIRE)(q, pi));
     /* the rendering this present waits for: an empty submission with a fence. Implicit sync (and
      * swapchains of this process's own windows in the same call, presented without semaphores below)
@@ -4198,7 +4254,7 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
     bool stats = tt_xp_stats();
     uint64_t wall0 = stats ? clock_ns(CLOCK_MONOTONIC) : 0, cpu0 = stats ? clock_ns(CLOCK_THREAD_CPUTIME_ID) : 0;
     bool cpu_wait = false, waited = false;   /* waited: one of the fallbacks waited although nothing should */
-    for (uint32_t i = 0; i < pi->swapchainCount && !cpu_wait; i++) { rswap *r = rswap_of(pi->pSwapchains[i]); cpu_wait = !r || !r->sync; }
+    for (uint32_t i = 0; i < pi->swapchainCount && !cpu_wait; i++) cpu_wait = !rs[i] || !rs[i]->sync;
     std::vector<VkPipelineStageFlags> stages(pi->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, pi->waitSemaphoreCount, pi->pWaitSemaphores, stages.data() };
     VkResult res = __atomic_load_n(&tt_real_vkQueueSubmit, __ATOMIC_ACQUIRE)(q, 1, &si, first->fence);
@@ -4235,7 +4291,7 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
         else if (x->sType == VK_STRUCTURE_TYPE_PRESENT_TIMINGS_INFO_EXT) pti = (const VkPresentTimingsInfoEXT *)x;
     std::vector<VkSwapchainKHR> local_sc; std::vector<uint32_t> local_idx; std::vector<uint32_t> local_pos;
     for (uint32_t i = 0; i < pi->swapchainCount; i++) {
-        rswap *r = rswap_of(pi->pSwapchains[i]);
+        rswap *r = rs[i].get();
         VkResult one = VK_SUCCESS;
         if (r) {
             uint64_t guest_pid = 0;
@@ -4334,7 +4390,7 @@ static VKT_WINAPI VkResult tt_vk_special_vkQueuePresentKHR(VkQueue q, const VkPr
 /* VK_KHR_swapchain_maintenance1: acquired images given back unpresented */
 static VkResult remote_release(VkDevice dev, const VkReleaseSwapchainImagesInfoKHR *ri, PFN_vkReleaseSwapchainImagesKHR real)
 {
-    rswap *r = rswap_of(ri->swapchain);
+    rswap_ref r = rswap_of(ri->swapchain);
     if (!r) return real(dev, ri);
     {
         tt::ScopedLock l(r->mu);
@@ -4426,28 +4482,28 @@ static VkResult remote_wait_present(rswap *r, uint64_t id, uint64_t timeout)
 /* Real Wayland wp_presentation feedback via XP_PRESENTED */
 static VKT_WINAPI VkResult tt_vk_special_vkWaitForPresentKHR(VkDevice dev, VkSwapchainKHR s, uint64_t id, uint64_t timeout)
 {
-    rswap *r = rswap_of(s);
+    rswap_ref r = rswap_of(s);
     if (!r) return wsi_wait_result("vkWaitForPresentKHR", __atomic_load_n(&tt_real_vkWaitForPresentKHR, __ATOMIC_ACQUIRE)(dev, s, id, timeout));
-    return wsi_wait_result("vkWaitForPresentKHR", remote_wait_present(r, id, timeout));
+    return wsi_wait_result("vkWaitForPresentKHR", remote_wait_present(r.get(), id, timeout));
 }
 static VKT_WINAPI VkResult tt_vk_special_vkWaitForPresent2KHR(VkDevice dev, VkSwapchainKHR s, const VkPresentWait2InfoKHR *wi)
 {
-    rswap *r = rswap_of(s);
+    rswap_ref r = rswap_of(s);
     if (!r) return wsi_wait_result("vkWaitForPresent2KHR", __atomic_load_n(&tt_real_vkWaitForPresent2KHR, __ATOMIC_ACQUIRE)(dev, s, wi));
     if (!wi) return VK_SUCCESS;
-    return wsi_wait_result("vkWaitForPresent2KHR", remote_wait_present(r, wi->presentId, wi->timeout));
+    return wsi_wait_result("vkWaitForPresent2KHR", remote_wait_present(r.get(), wi->presentId, wi->timeout));
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainStatusKHR(VkDevice dev, VkSwapchainKHR s)
 {
-    rswap *r = rswap_of(s);
+    rswap_ref r = rswap_of(s);
     if (!r) return wsi_result("vkGetSwapchainStatusKHR", __atomic_load_n(&tt_real_vkGetSwapchainStatusKHR, __ATOMIC_ACQUIRE)(dev, s));
-    if (!drain_nonblock(r)) return VK_ERROR_SURFACE_LOST_KHR;
+    if (!drain_nonblock(r.get())) return VK_ERROR_SURFACE_LOST_KHR;
     tt::ScopedLock l(r->mu);
     return r->lost ? VK_ERROR_SURFACE_LOST_KHR : r->suboptimal ? VK_SUBOPTIMAL_KHR : VK_SUCCESS;
 }
 static VKT_WINAPI VkResult tt_vk_special_vkSetSwapchainPresentTimingQueueSizeEXT(VkDevice dev, VkSwapchainKHR s, uint32_t size)
 {
-    rswap *r = rswap_of(s);
+    rswap_ref r = rswap_of(s);
     if (!r) return wsi_result("vkSetSwapchainPresentTimingQueueSizeEXT", __atomic_load_n(&tt_real_vkSetSwapchainPresentTimingQueueSizeEXT, __ATOMIC_ACQUIRE)(dev, s, size));
     tt::ScopedLock l(r->mu);
     if (r->lost) return VK_ERROR_OUT_OF_DATE_KHR;
@@ -4459,10 +4515,10 @@ static VKT_WINAPI VkResult tt_vk_special_vkSetSwapchainPresentTimingQueueSizeEXT
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainTimingPropertiesEXT(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimingPropertiesEXT *props, uint64_t *counter)
 {
-    rswap *r = rswap_of(s);
+    rswap_ref r = rswap_of(s);
     if (!r) return wsi_result("vkGetSwapchainTimingPropertiesEXT", __atomic_load_n(&tt_real_vkGetSwapchainTimingPropertiesEXT, __ATOMIC_ACQUIRE)(dev, s, props, counter));
-    if (!drain_nonblock(r)) return VK_ERROR_OUT_OF_DATE_KHR;
-    uint64_t ref_ns = rswap_refresh_ns(r);
+    if (!drain_nonblock(r.get())) return VK_ERROR_OUT_OF_DATE_KHR;
+    uint64_t ref_ns = rswap_refresh_ns(r.get());
     tt::ScopedLock l(r->mu);
     if (r->lost) return VK_ERROR_OUT_OF_DATE_KHR;
     if (props) { props->refreshDuration = ref_ns; props->refreshInterval = 0; }
@@ -4471,9 +4527,9 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainTimingPropertiesEXT(VkDev
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainTimeDomainPropertiesEXT(VkDevice dev, VkSwapchainKHR s, VkSwapchainTimeDomainPropertiesEXT *props, uint64_t *counter)
 {
-    rswap *r = rswap_of(s);
+    rswap_ref r = rswap_of(s);
     if (!r) return wsi_swapchain_time_domains(dev, s, props, counter);
-    if (!drain_nonblock(r)) return VK_ERROR_OUT_OF_DATE_KHR;
+    if (!drain_nonblock(r.get())) return VK_ERROR_OUT_OF_DATE_KHR;
     tt::ScopedLock l(r->mu);
     if (r->lost) return VK_ERROR_OUT_OF_DATE_KHR;
     if (counter) *counter = r->time_domains_counter;
@@ -4488,9 +4544,9 @@ static VKT_WINAPI VkResult tt_vk_special_vkGetSwapchainTimeDomainPropertiesEXT(V
 }
 static VKT_WINAPI VkResult tt_vk_special_vkGetPastPresentationTimingEXT(VkDevice dev, const VkPastPresentationTimingInfoEXT *info, VkPastPresentationTimingPropertiesEXT *props)
 {
-    rswap *r = info ? rswap_of(info->swapchain) : NULL;
+    rswap_ref r = info ? rswap_of(info->swapchain) : rswap_ref{};
     if (!r) return wsi_result("vkGetPastPresentationTimingEXT", __atomic_load_n(&tt_real_vkGetPastPresentationTimingEXT, __ATOMIC_ACQUIRE)(dev, info, props));
-    if (!drain_nonblock(r)) return VK_ERROR_OUT_OF_DATE_KHR;
+    if (!drain_nonblock(r.get())) return VK_ERROR_OUT_OF_DATE_KHR;
     tt::ScopedLock l(r->mu);
     if (r->lost) return VK_ERROR_OUT_OF_DATE_KHR;
     if (!props) return VK_SUCCESS;
@@ -4925,6 +4981,53 @@ int tt_xp_test(HWND hwnd, int what)
         close(sv[0]);
         delete s;
         return r;
+    }
+    if (what == 7) {
+        /* Wave 846: concurrent vkDestroySwapchainKHR vs blocked vkWaitForPresentKHR/2KHR + double-destroy TOCTOU */
+        struct wctx { VkSwapchainKHR sc; bool v2; VkResult res; };
+        auto wfn = [](void *arg) -> void * {
+            wctx *w = (wctx *)arg;
+            if (w->v2) {
+                VkPresentWait2InfoKHR wi = { VK_STRUCTURE_TYPE_PRESENT_WAIT_2_INFO_KHR, NULL, 100, 2000000000ull };
+                w->res = tt_vk_special_vkWaitForPresent2KHR(VK_NULL_HANDLE, w->sc, &wi);
+            } else {
+                w->res = tt_vk_special_vkWaitForPresentKHR(VK_NULL_HANDLE, w->sc, 100, 2000000000ull);
+            }
+            return NULL;
+        };
+        auto dfn = [](void *arg) -> void * {
+            tt_vk_special_vkDestroySwapchainKHR(VK_NULL_HANDLE, (VkSwapchainKHR)(uintptr_t)arg, NULL);
+            return NULL;
+        };
+        for (int round = 0; round < 30; round++) {
+            int sv[2];
+            if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sv) != 0) return 0;
+            rswap *s = new rswap();
+            s->sock = sv[0]; s->w = 1; s->h = 1;
+            VkSwapchainKHR sc = (VkSwapchainKHR)(uintptr_t)s;
+            s->shadow = sc;
+            s->images.push_back({ VK_NULL_HANDLE, VK_NULL_HANDLE, false, 0, 0, 0 });
+            { tt::ScopedLock l(vk_lock); rswaps.push_back(s); __atomic_store_n(&nremote, (int)rswaps.size(), __ATOMIC_RELEASE); }
+            wctx w1 = { sc, false, VK_TIMEOUT }, w2 = { sc, true, VK_TIMEOUT };
+            pthread_t tw1, tw2, td2;
+            pthread_create(&tw1, NULL, wfn, &w1);
+            pthread_create(&tw2, NULL, wfn, &w2);
+            /* wait until both waiters hold rswap_ref and have entered remote_wait_present */
+            for (int spin = 0; spin < 2000 && s->refs.load(std::memory_order_acquire) < 3; spin++) {
+                timespec ts = { 0, 500000L }; nanosleep(&ts, NULL);
+            }
+            timespec ts = { 0, 1000000L }; nanosleep(&ts, NULL);
+            /* race two vkDestroySwapchainKHR calls against the two blocked waiters */
+            pthread_create(&td2, NULL, dfn, (void *)(uintptr_t)sc);
+            tt_vk_special_vkDestroySwapchainKHR(VK_NULL_HANDLE, sc, NULL);
+            pthread_join(td2, NULL);
+            pthread_join(tw1, NULL);
+            pthread_join(tw2, NULL);
+            close(sv[1]);
+            if (w1.res != VK_ERROR_SURFACE_LOST_KHR || w2.res != VK_ERROR_SURFACE_LOST_KHR || rswap_of(sc))
+                return 0;
+        }
+        return 1;
     }
     int drm = sync_drm(), r = 0;
     if (what == 1) {

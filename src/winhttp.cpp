@@ -162,7 +162,10 @@ href create(int kind, whandle *parent)
     h->kind = kind; h->parent = ref(parent);
     if (kind == K_REQUEST) h->req = new tt_http_req;
     if (parent) {
-        h->async = parent->async; h->cb = parent->cb; h->mask = parent->mask; h->ctx = parent->ctx;
+        pthread_mutex_lock(&parent->mu);
+        h->cb = parent->cb; h->mask = parent->mask; h->ctx = parent->ctx;
+        pthread_mutex_unlock(&parent->mu);
+        h->async = parent->async;
         h->connect_ms = parent->connect_ms; h->recv_ms = parent->recv_ms; h->sec_flags = parent->sec_flags;
         h->decompress = parent->decompress; h->redirect_policy = parent->redirect_policy; h->disabled = parent->disabled;
         h->secure_protocols = parent->secure_protocols;
@@ -180,7 +183,15 @@ void *publish(whandle *h)
     return h->self;
 }
 whandle *session_of(whandle *h) { while (h && h->kind != K_SESSION) h = h->parent; return h; }
-void notify(whandle *h, DWORD status, void *info, DWORD len) { if (h->cb && (h->mask & status)) h->cb(h->self, h->ctx, status, info, len); }
+void notify(whandle *h, DWORD status, void *info, DWORD len)
+{
+    pthread_mutex_lock(&h->mu);
+    status_cb cb = h->cb;
+    DWORD mask = h->mask;
+    DWORD_PTR ctx = h->ctx;
+    pthread_mutex_unlock(&h->mu);
+    if (cb && (mask & status)) cb(h->self, ctx, status, info, len);
+}
 void created(whandle *h) { void *self = h->self; notify(h, 0x400 /* HANDLE_CREATED */, &self, sizeof self); }
 DWORD map_err(tt_http_err e)
 {
@@ -1001,7 +1012,13 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
     tt_http_stop(r);
     whandle *s = session_of(h);
     r->method = h->verb; r->url = h->url; r->headers = h->headers;
-    r->agent = s ? s->agent : "";
+    if (s) {
+        pthread_mutex_lock(&s->mu);
+        r->agent = s->agent;
+        pthread_mutex_unlock(&s->mu);
+    } else {
+        r->agent.clear();
+    }
     r->proxy = proxy_for(s, h->secure, &r->noproxy);
     r->user = h->user; r->pass = h->pass;
     r->follow = h->redirect_policy != 0 && !(h->disabled & 2);
@@ -1013,7 +1030,11 @@ static bool start(whandle *h, const void *opt, DWORD optlen, DWORD total)
     r->share = s ? s->share : nullptr;
     r->websocket = h->ws_upgrade;
     r->want_tls = h->secure;
-    r->hold_send = h->cb && (h->mask & 0x10 /* SENDING_REQUEST */);   /* tt_http_send_go once the callback returned */
+    {
+        pthread_mutex_lock(&h->mu);
+        r->hold_send = h->cb && (h->mask & 0x10 /* SENDING_REQUEST */);   /* tt_http_send_go once the callback returned */
+        pthread_mutex_unlock(&h->mu);
+    }
     r->upload_total = total < optlen ? optlen : total;
     r->up.assign(opt ? (const char *)opt : "", opt ? optlen : 0);
     r->up_pos = 0;
@@ -1028,7 +1049,7 @@ static WINAPI BOOL tt_WinHttpSendRequest(void *r, const WCHAR *hd, DWORD hlen, v
     /* On Windows, non-NULL lpszHeaders with dwHeadersLength == 0 (or -1) is treated as NUL-terminated
      * (Wine winhttp:test_not_modified passes dwHeadersLength = 0 for If-Modified-Since). */
     if (hd && (hlen || *hd)) tt_http_add_headers(h->headers, u8(hd, (hlen == 0 || hlen == (DWORD)-1) ? -1 : (int)hlen), 0xA0000000u);
-    if (ctx) h->ctx = ctx;
+    if (ctx) { pthread_mutex_lock(&h->mu); h->ctx = ctx; pthread_mutex_unlock(&h->mu); }
     if (!start(h.get(), opt, optlen, total)) return FALSE;
     uint64_t first = opt ? optlen : 0;   /* the rest comes through WinHttpWriteData */
     if (!h->async) {
@@ -1430,9 +1451,15 @@ static WINAPI BOOL tt_WinHttpQueryOption(void *hh, DWORD opt, void *buf, DWORD *
     case 2: case 5: return dword(0);
     case 31: return dword((h->secure ? 1 | 0x20000000 : 0) | h->sec_flags);   /* SECURITY_FLAGS: SECURE | STRENGTH_STRONG */
     case 45: if (!buf || *len < sizeof(DWORD_PTR)) { *len = sizeof(DWORD_PTR); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-             *(DWORD_PTR *)buf = h->ctx; *len = sizeof(DWORD_PTR); return TRUE;
+             { DWORD_PTR cv; pthread_mutex_lock(&h->mu); cv = h->ctx; pthread_mutex_unlock(&h->mu); *(DWORD_PTR *)buf = cv; }
+             *len = sizeof(DWORD_PTR); return TRUE;
     case 34: return put_wstring(h->kind == K_REQUEST ? (h->req && h->req->started ? tt_http_effective_url(h->req) : h->url) : "", buf, len);
-    case 41: { whandle *s = session_of(h.get()); return put_wstring(s ? s->agent : "", buf, len); }
+    case 41: {
+        whandle *s = session_of(h.get());
+        std::string ag;
+        if (s) { pthread_mutex_lock(&s->mu); ag = s->agent; pthread_mutex_unlock(&s->mu); }
+        return put_wstring(ag, buf, len);
+    }
     case 84: return dword(h->secure_protocols);   /* WINHTTP_OPTION_SECURE_PROTOCOLS */
     case 88: return dword(h->redirect_policy);
     case 118: return dword(h->decompress);
@@ -1455,7 +1482,12 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
     case 3: h->connect_ms = v; break;
     case 6: case 7: h->recv_ms = v; break;
     case 31: h->sec_flags = v; break;
-    case 45: if (buf && len >= sizeof(DWORD_PTR)) h->ctx = *(DWORD_PTR *)buf; else if (buf) h->ctx = v; break;
+    case 45: if (buf) {
+        DWORD_PTR nc = len >= sizeof(DWORD_PTR) ? *(DWORD_PTR *)buf : v;
+        pthread_mutex_lock(&h->mu);
+        h->ctx = nc;
+        pthread_mutex_unlock(&h->mu);
+    } break;
     case 84: { /* WINHTTP_OPTION_SECURE_PROTOCOLS: SSL2/3 + TLS 1.0/1.1/1.2/1.3 (0x2000) or 0 (OS default) */
         constexpr DWORD SECURE_PROTO_VALID = 0x0008u | 0x0020u | 0x0080u | 0x0200u | 0x0800u | 0x2000u;
         if (!buf || len != sizeof(DWORD) || !tt_mem_readable(buf, sizeof(DWORD)) || (v & ~SECURE_PROTO_VALID)) {
@@ -1468,7 +1500,12 @@ static WINAPI BOOL tt_WinHttpSetOption(void *hh, DWORD opt, void *buf, DWORD len
     case 118: h->decompress = v; break;
     case 63: h->disabled |= v; break;    /* DISABLE_FEATURE */
     case 79: h->disabled &= ~v; break;   /* ENABLE_FEATURE */
-    case 41: if (whandle *s = session_of(h.get())) s->agent = u8((const WCHAR *)buf, len ? (int)len : -1); break;
+    case 41: if (whandle *s = session_of(h.get())) {
+        std::string ag = u8((const WCHAR *)buf, len ? (int)len : -1);
+        pthread_mutex_lock(&s->mu);
+        s->agent = std::move(ag);
+        pthread_mutex_unlock(&s->mu);
+    } break;
     case 0x1000: h->user = u8((const WCHAR *)buf, len ? (int)len : -1); break;
     case 0x1001: h->pass = u8((const WCHAR *)buf, len ? (int)len : -1); break;
     case 114:   /* UPGRADE_TO_WEB_SOCKET: request handles only, no value */
@@ -1498,8 +1535,10 @@ static WINAPI void *tt_WinHttpSetStatusCallback(void *hh, void *cb, DWORD flags,
     (void)reserved;
     href h = get(hh);
     if (!h) return (void *)(LONG_PTR)-1;   /* WINHTTP_INVALID_STATUS_CALLBACK */
+    pthread_mutex_lock(&h->mu);
     void *old = (void *)h->cb;
     h->cb = (status_cb)cb; h->mask = flags;
+    pthread_mutex_unlock(&h->mu);
     return old;
 }
 static void ws_close_handle(whandle *h);   /* below */

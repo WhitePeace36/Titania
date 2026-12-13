@@ -338,7 +338,14 @@ inet *detach(void *hh)
     if (!i) tt_set_last_error(6 /* ERROR_INVALID_HANDLE */);
     return i;
 }
-void notify(inet *h, DWORD status, void *info, DWORD len) { if (h->cb && h->ctx) h->cb(h->self, h->ctx, status, info, len); }
+void notify(inet *h, DWORD status, void *info, DWORD len)
+{
+    pthread_mutex_lock(&h->mu);
+    status_cb cb = h->cb;
+    DWORD_PTR ctx = h->ctx;
+    pthread_mutex_unlock(&h->mu);
+    if (cb && ctx) cb(h->self, ctx, status, info, len);
+}
 void complete(inet *h, DWORD_PTR result, DWORD error)
 {
     if (__atomic_load_n(&h->closed, __ATOMIC_ACQUIRE)) return;
@@ -410,7 +417,10 @@ inet *create_internal(int kind, inet *parent, DWORD_PTR ctx)
     h->kind = kind; h->parent = ref(parent); h->ctx = ctx;
     if (kind == K_REQUEST) h->req = new tt_http_req;
     if (parent) {
-        h->async = parent->async; h->cb = parent->cb;
+        pthread_mutex_lock(&parent->mu);
+        h->cb = parent->cb;
+        pthread_mutex_unlock(&parent->mu);
+        h->async = parent->async;
         for (int i = 0; i < 5; i++) *tmo_slot(h, i) = *tmo_slot(parent, i);
         h->sec_flags = parent->sec_flags; h->decoding = parent->decoding;
     } else {
@@ -451,9 +461,18 @@ bool start(inet *h, const std::string &extra_headers, const void *body, DWORD bo
     tt_http_stop(r);
     inet *s = session_of(h);
     r->method = h->verb; r->url = h->url; r->headers = h->headers;
-    r->agent = s ? s->agent : "";
-    r->proxy = !s ? "" : s->access == 1 /* DIRECT */ ? "-" : s->access == 3 /* PROXY */ ? s->proxy : "";
-    r->noproxy = s && s->access == 3 ? s->bypass : "";
+    if (s) {
+        pthread_mutex_lock(&s->mu);
+        r->agent = s->agent;
+        DWORD acc = s->access;
+        r->proxy = acc == 1 /* DIRECT */ ? "-" : acc == 3 /* PROXY */ ? s->proxy : "";
+        r->noproxy = acc == 3 ? s->bypass : "";
+        pthread_mutex_unlock(&s->mu);
+    } else {
+        r->agent.clear();
+        r->proxy.clear();
+        r->noproxy.clear();
+    }
     if (h->parent && h->parent->kind == K_CONNECT) { r->user = h->parent->user; r->pass = h->parent->pass; }
     r->follow = !(h->flags & 0x00200000 /* NO_AUTO_REDIRECT */);
     r->cookies = !(h->flags & 0x00080000 /* NO_COOKIES */);
@@ -1700,14 +1719,20 @@ template <class C> static BOOL query_option(void *hh, DWORD opt, void *buf, DWOR
         return dword(0);
     case 31: return dword((h->secure ? 1 /* SECURE */ | 0x20000000 /* STRENGTH_STRONG */ : 0) | h->sec_flags);
     case 45: if (!buf || *len < sizeof(DWORD_PTR)) { *len = sizeof(DWORD_PTR); tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
-             *(DWORD_PTR *)buf = h->ctx; *len = sizeof(DWORD_PTR); return TRUE;
+             { DWORD_PTR cv; pthread_mutex_lock(&h->mu); cv = h->ctx; pthread_mutex_unlock(&h->mu); *(DWORD_PTR *)buf = cv; }
+             *len = sizeof(DWORD_PTR); return TRUE;
     case 34: { std::string u = h->kind == K_REQUEST ? (h->req && h->req->started ? tt_http_effective_url(h->req) : h->url) : ""; return put_string<C>(sizeof(C) == 1 ? ua8(u) : u, buf, len); }
     case 38:
         if (h->kind != K_SESSION) break;
         return query_proxy_info<C>(h.get(), buf, len);
-    case 41:   /* USER_AGENT: session handles only */
+    case 41: {   /* USER_AGENT: session handles only */
         if (h->kind != K_SESSION) { *len = 0; tt_set_last_error(ERROR_INTERNET_INCORRECT_HANDLE_TYPE); return FALSE; }
-        return put_string<C>(sizeof(C) == 1 ? ua8(h->agent) : h->agent, buf, len);
+        std::string ag;
+        pthread_mutex_lock(&h->mu);
+        ag = h->agent;
+        pthread_mutex_unlock(&h->mu);
+        return put_string<C>(sizeof(C) == 1 ? ua8(ag) : ag, buf, len);
+    }
     case 62: return dword(h->error_mask);
     case 65: return dword(h->decoding);
     }
@@ -1767,9 +1792,19 @@ template <class C> static BOOL set_option(void *hh, DWORD opt, void *buf, DWORD 
     if (buf && len >= 4) memcpy(&v, buf, sizeof v);
     switch (opt) {
     case 31: h->sec_flags = v; break;
-    case 45: if (buf && len >= sizeof(DWORD_PTR)) h->ctx = *(DWORD_PTR *)buf; else if (buf) h->ctx = v; break;
+    case 45: if (buf) {
+        DWORD_PTR nc = len >= sizeof(DWORD_PTR) ? *(DWORD_PTR *)buf : v;
+        pthread_mutex_lock(&h->mu);
+        h->ctx = nc;
+        pthread_mutex_unlock(&h->mu);
+    } break;
     case 65: h->decoding = v != 0; break;
-    case 41: if (inet *s = session_of(h.get())) s->agent = sizeof(C) == 1 ? a8((const char *)buf) : u8((const WCHAR *)buf); break;
+    case 41: if (inet *s = session_of(h.get())) {
+        std::string ag = sizeof(C) == 1 ? a8((const char *)buf) : u8((const WCHAR *)buf);
+        pthread_mutex_lock(&s->mu);
+        s->agent = std::move(ag);
+        pthread_mutex_unlock(&s->mu);
+    } break;
     }
     return TRUE;
 }
@@ -1782,8 +1817,10 @@ static void *set_callback(void *hh, void *cb)
 {
     href h = get(hh);
     if (!h) return (void *)(LONG_PTR)-1;   /* INTERNET_INVALID_STATUS_CALLBACK */
+    pthread_mutex_lock(&h->mu);
     void *old = (void *)h->cb;
     h->cb = (status_cb)cb;
+    pthread_mutex_unlock(&h->mu);
     return old;
 }
 static WINAPI void *tt_InternetSetStatusCallbackW(HANDLE h, void *cb) { return set_callback(h, cb); }

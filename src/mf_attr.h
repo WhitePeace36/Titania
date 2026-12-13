@@ -278,9 +278,14 @@ public:
     HRESULT WINAPI CopyAllItems(IMFAttributes_ *dest) override
     {
         if (!dest) return E_POINTER;
-        tt::ScopedLock l(lock_);
+        if (dest == static_cast<IMFAttributes_ *>(this)) return S_OK;
+        std::vector<std::pair<GUID, Value>> snap;
+        {
+            tt::ScopedLock l(lock_);
+            snap = items_;
+        }
         dest->DeleteAllItems();
-        for (auto &i : items_) { PROPVARIANT pv; to_prop(i.second, &pv); dest->SetItem(i.first, pv); ((LONG (WINAPI *)(PROPVARIANT *))tt_builtin_lookup("ole32", "PropVariantClear"))(&pv); }
+        for (auto &i : snap) { PROPVARIANT pv; to_prop(i.second, &pv); dest->SetItem(i.first, pv); ((LONG (WINAPI *)(PROPVARIANT *))tt_builtin_lookup("ole32", "PropVariantClear"))(&pv); }
         return S_OK;
     }
 };
