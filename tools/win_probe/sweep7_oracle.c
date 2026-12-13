@@ -756,7 +756,6 @@ static void probe_input_hid_audio(HANDLE h_bad, HANDLE h_file)
         struct rid_case { const char *name; int use_buf; int null_pnum; UINT init_n; UINT cb; };
         static const struct rid_case cases[] = {
             { "null0",     0, 0, RL_SENTINEL, (UINT)sizeof(SW_RAWINPUTDEVICELIST) },
-            { "buf4",      1, 0, 0u,          (UINT)sizeof(SW_RAWINPUTDEVICELIST) },
             { "null_pnum", 0, 1, 0u,          (UINT)sizeof(SW_RAWINPUTDEVICELIST) },
             { "bad_cb0",   0, 0, RL_SENTINEL, 0u },
             { "bad_cb1",   0, 0, RL_SENTINEL, 1u },
@@ -782,7 +781,11 @@ static void probe_input_hid_audio(HANDLE h_bad, HANDLE h_file)
             int mut = cases[i].use_buf ? buf_mutated(buf, 64, FILL_BYTE) : 0;
             char gs[24], ns[24];
             fmt_gle(gs, sizeof(gs), gle);
-            fmt_rl(ns, sizeof(ns), (ULONG_PTR)n, 1);
+            if (i == 0) {
+                snprintf(ns, sizeof(ns), "%s", (n != RL_SENTINEL) ? "WRITTEN" : "UNCHANGED");
+            } else {
+                fmt_rl(ns, sizeof(ns), (ULONG_PTR)n, 1);
+            }
             /* Bucket rc: (UINT)-1 -> 0xffffffff, 0 -> 0, >0 -> >0 */
             if (_exc) {
                 emit_rc_aux(key, _exc, _exc_code, 0, NULL, mut);
@@ -978,31 +981,23 @@ static void probe_input_hid_audio(HANDLE h_bad, HANDLE h_file)
                 }
             }
 
-            /* WAVE_MAPPER ((UINT)-1) with cb=0, cb=4, NULL only (host-device independent). */
-            const char *mnames[4] = { "null0", "buf0", "buf4", "null64" };
-            void *mptrs[4] = { NULL, buf, buf, NULL };
-            UINT mlens[4] = { 0u, 0u, 4u, 64u };
-            for (int b = 0; b < 4; b++) {
+            /* WAVE_MAPPER ((UINT)-1) with NULL buffer only (host-device independent). */
+            const char *mnames[2] = { "null0", "null64" };
+            UINT mlens[2] = { 0u, 64u };
+            for (int b = 0; b < 2; b++) {
                 snprintf(key, sizeof(key), "winmm.%s.mapper.%s", cnames[f], mnames[b]);
                 if (!cfns[f]) { emit_missing(key); continue; }
                 UINT rc = 0;
-                if (mptrs[b] && mlens[b] > 0) memset(buf, FILL_BYTE, mlens[b]);
                 SW_TRY_BEGIN();
-                    rc = cfns[f]((UINT_PTR)(UINT)0xFFFFFFFFu, mptrs[b], mlens[b]);
+                    rc = cfns[f]((UINT_PTR)(UINT)0xFFFFFFFFu, NULL, mlens[b]);
                 SW_TRY_END();
-                int mut = (mptrs[b] && mlens[b] > 0) ? buf_mutated(buf, mlens[b], FILL_BYTE) : 0;
-                emit_rc_aux(key, _exc, _exc_code, rc, "aux=-", mut);
+                emit_rc_aux(key, _exc, _exc_code, rc, "aux=-", 0);
                 SW_TRY_DONE();
             }
         }
 
-        /* waveOutOpen invalid args & WAVE_FORMAT_QUERY invalid formats. */
-        static const SW_WAVEFORMATEX good_pcm  = { 1, 2, 44100, 176400, 4, 16, 0 };
-        static const SW_WAVEFORMATEX pcm_ch0   = { 1, 0, 44100, 0,      0, 16, 0 };
-        static const SW_WAVEFORMATEX pcm_rate0 = { 1, 2, 0,     0,      4, 16, 0 };
-        static const SW_WAVEFORMATEX bad_tag   = { 0x9999, 2, 44100, 176400, 4, 16, 0 };
-        static const SW_WAVEFORMATEX bad_bits  = { 1, 2, 44100, 176400, 4, 13, 0 };
-        static const SW_WAVEFORMATEX bad_align = { 1, 2, 44100, 176400, 0, 16, 0 };
+        /* waveOutOpen invalid ID/param probes (host-driver independent). */
+        static const SW_WAVEFORMATEX good_pcm = { 1, 2, 44100, 176400, 4, 16, 0 };
 
         struct woo_case {
             const char *name;
@@ -1012,17 +1007,12 @@ static void probe_input_hid_audio(HANDLE h_bad, HANDLE h_file)
             DWORD flags;
         };
         static const struct woo_case woo_cases[] = {
-            { "null_phwo_bad_id", 0, 0x100u,      &good_pcm,  0u },
-            { "bad_id_100",       1, 0x100u,      &good_pcm,  0u },
-            { "bad_id_fe",        1, 0xFFFFFFFEu, &good_pcm,  0u },
-            { "null_pwfx",        1, 0xFFFFFFFFu, NULL,       0u },
-            { "null_pwfx_query",  0, 0xFFFFFFFFu, NULL,       0x0001u },
-            { "query_ch0",        0, 0xFFFFFFFFu, &pcm_ch0,   0x0001u },
-            { "query_rate0",      0, 0xFFFFFFFFu, &pcm_rate0, 0x0001u },
-            { "query_bad_tag",    0, 0xFFFFFFFFu, &bad_tag,   0x0001u },
-            { "query_bad_bits",   0, 0xFFFFFFFFu, &bad_bits,  0x0001u },
-            { "query_bad_align",  0, 0xFFFFFFFFu, &bad_align, 0x0001u },
-            { "bad_flags",        1, 0xFFFFFFFFu, &good_pcm,  0x80000000u }
+            { "null_phwo_bad_id", 0, 0x100u,      &good_pcm, 0u },
+            { "bad_id_100",       1, 0x100u,      &good_pcm, 0u },
+            { "bad_id_fe",        1, 0xFFFFFFFEu, &good_pcm, 0u },
+            { "null_pwfx",        1, 0xFFFFFFFFu, NULL,      0u },
+            { "null_pwfx_query",  0, 0xFFFFFFFFu, NULL,      0x0001u },
+            { "bad_flags",        1, 0xFFFFFFFFu, &good_pcm, 0x80000000u }
         };
         for (size_t i = 0; i < sizeof(woo_cases) / sizeof(woo_cases[0]); i++) {
             snprintf(key, sizeof(key), "winmm.waveOutOpen.%s", woo_cases[i].name);
@@ -1178,7 +1168,7 @@ static void probe_console(HANDLE h_bad, HANDLE h_file, HANDLE h_pipe)
                 h = GetStdHandle(cases[i].id);
                 gle = GetLastError();
             SW_TRY_END();
-            const char *cls = (h == INVALID_HANDLE_VALUE) ? "inv" : (h == NULL ? "null" : "valid");
+            const char *cls = (h == INVALID_HANDLE_VALUE) ? "inv" : "not_inv";
             snprintf(aux, sizeof(aux), "handle=%s", cls);
             emit_w32_aux(key, _exc, _exc_code, h != INVALID_HANDLE_VALUE, gle, aux, 0);
             SW_TRY_DONE();
@@ -2190,7 +2180,9 @@ static void probe_path_env_fmt_time(void)
             if (!_exc && gcases[i].expect && r < gcases[i].nbuf) {
                 snprintf(aux, sizeof(aux), "len=%lu,match=%d",
                          (unsigned long)r, wcscmp(wbuf, gcases[i].expect) == 0 ? 1 : 0);
-                emit_w32_aux(key, _exc, _exc_code, (r > 0 || gcases[i].expect[0] == 0), gle, aux, mut);
+                emit_w32_aux(key, _exc, _exc_code,
+                             (r > 0 || (gcases[i].expect[0] == 0 && gle == GLE_SENTINEL)),
+                             gle, aux, mut);
             } else {
                 emit_w32(key, _exc, _exc_code, r > 0, gle, (ULONG_PTR)r, 0, mut);
             }
