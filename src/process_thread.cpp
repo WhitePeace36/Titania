@@ -451,11 +451,13 @@ int tt_process_is_32bit(HANDLE h)
     __atomic_store_n(&o->u.process.wow64, w, __ATOMIC_RELEASE);
     return w == 2 ? 1 : 0;
 }
+extern DWORD tt_set_last_nt_error(NTSTATUS s);
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 static WINAPI BOOL tt_IsWow64Process(HANDLE h, BOOL *w)
 {
-    if (!w) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     int r = tt_process_is_32bit(h);
-    if (r < 0) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (r < 0) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
+    if (!w) { ULONG_PTR info[2] = { 1, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
     *w = r;
     return TRUE;
 }
@@ -764,10 +766,11 @@ static WINAPI BOOL tt_TerminateProcess(HANDLE h, UINT code)
         tt_exit_process((int)code);
     }
     extern bool tt_spawn_terminate(HANDLE h, UINT code);
-    const bool process = (bool)tt::handle(h, TT_OBJ_PROCESS);
-    if (process && !tt_process_access_ok(h, 0x1 /* PROCESS_TERMINATE */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    tt::Ref po = tt::handle(h, TT_OBJ_PROCESS);
+    if (po && !tt_process_access_ok(h, 0x1 /* PROCESS_TERMINATE */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022); return FALSE; }
     if (tt_spawn_terminate(h, code)) return TRUE;
-    tt_set_last_error(process ? ERROR_ACCESS_DENIED /* it has ended */ : ERROR_INVALID_HANDLE); return FALSE;
+    tt_set_last_nt_error(!po ? (NTSTATUS)0xC0000008 : po->u.process.host ? (NTSTATUS)0xC0000022 : (NTSTATUS)0xC000010A);
+    return FALSE;
 }
 /* Another thread: stopped where it is (outside Titania's own locks, as SuspendThread stops it) and
  * parked for good; to the program it has ended: its handle is signalled with the exit code, its
@@ -779,12 +782,12 @@ static WINAPI BOOL tt_TerminateThread(HANDLE h, DWORD code)
     tt::Ref href; tt_thread *t = thread_from_handle(h, href);
     if (!t) {
         if (href && tt_thread_obj_remote(href.get())) {   /* a child's primary thread, another process's */
-            if (!tt_process_access_ok(h, 0x1 /* THREAD_TERMINATE */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+            if (!tt_process_access_ok(h, 0x1 /* THREAD_TERMINATE */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022); return FALSE; }
             return tt_rthread_terminate(href.get(), code);
         }
-        tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE;
+        tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE;
     }
-    if (!tt_process_access_ok(h, 0x1 /* THREAD_TERMINATE */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (!tt_process_access_ok(h, 0x1 /* THREAD_TERMINATE */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022); return FALSE; }
     if (t == tt_current()) tt_ExitThread(code);
     terminate_thread(t, code);
     drop_live(t, code);

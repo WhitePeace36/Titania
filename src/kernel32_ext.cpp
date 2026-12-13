@@ -104,12 +104,15 @@ static WINAPI void tt_GetCurrentThreadStackLimits(ULONG_PTR *low, ULONG_PTR *hig
     if (low) *low = 0;
     if (high) *high = 0;
 }
+extern DWORD tt_set_last_nt_error(NTSTATUS s);
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 /* the stack kept for the handlers of an overflow (kernel32_vm.cpp stack_room): it only grows */
 static WINAPI BOOL tt_SetThreadStackGuarantee(ULONG *size)
 {
-    if (!size) return FALSE;
+    if (!size) { ULONG_PTR info[2] = { 0, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
+    ULONG req = *size;
     ULONG *guarantee = (ULONG *)(tt_teb() + TEB_GuaranteedStackBytes), old = *guarantee;
-    uint64_t want = ((uint64_t)*size + 0xFFF) & ~(uint64_t)0xFFF;
+    uint64_t want = ((uint64_t)req + 0xFFF) & ~(uint64_t)0xFFF;
     if (TT_64 && want == 0x1000) want = 0x2000;   /* two pages at least */
     *size = old;
     uintptr_t lo = *(uintptr_t *)(tt_teb() + TEB_DeallocationStack), hi = *(uintptr_t *)(tt_teb() + TEB_StackBase);
@@ -1477,15 +1480,15 @@ static WINAPI HANDLE tt_OpenThread(DWORD access, BOOL inherit, DWORD tid)
          * belongs to answers for it (hbroker HB_TTHREAD) */
         pid_t owner;
         tt_scope scope = tt_thread_scope(tid, &owner);
-        if (scope == TT_SCOPE_HOST) { tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+        if (scope == TT_SCOPE_HOST) { tt_set_last_nt_error((NTSTATUS)0xC0000022); return NULL; }
         HANDLE h = scope != TT_SCOPE_NONE && owner != getpid() ? tt_rthread_open((DWORD)owner, tid) : NULL;
-        if (!h) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+        if (!h) { tt_set_last_nt_error((NTSTATUS)0xC000000B /* STATUS_INVALID_CID */); return NULL; }
         if (inherit) tt_handle_set_flags(h, 1, 1);
         tt_handle_set_access(h, tt_thread_rights(access));
         return h;
     }
     HANDLE h = tt_handle_alloc_access(obj, tt_thread_rights(access));
-    if (!h) { tt_object_release(obj); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }   /* the handle table is full (bug: the reference leaked) */
+    if (!h) { tt_object_release(obj); tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }   /* the handle table is full (bug: the reference leaked) */
     if (inherit) tt_handle_set_flags(h, 1, 1);
     return h;
 }
@@ -1855,34 +1858,36 @@ static WINAPI BOOL tt_K32GetWsChangesEx(HANDLE p, PSAPI_WS_WATCH_INFORMATION_EX_
  * process.cpp), as with PROCESS_VM_READ/WRITE on Windows */
 /* the other process of a Read/WriteProcessMemory with the rights it needs (Windows: PROCESS_VM_READ; PROCESS_VM_WRITE
  * and PROCESS_VM_OPERATION; review 145 F3), 0 for ours; *pidfd: its pidfd (-1: none), to know the pid is still its */
-static DWORD rw_target(HANDLE p, DWORD need, pid_t *pid, int *pidfd)
-{
-    *pidfd = -1;
-    if (DWORD e = tt_vm_target(p, need, pid)) return e;
-    if (*pid) { tt::Ref o = tt::handle(p, TT_OBJ_PROCESS); if (o) *pidfd = o->u.process.pidfd; }
-    return 0;
-}
 static bool still_there(int pidfd) { pollfd x = { pidfd, POLLIN, 0 }; return pidfd < 0 || poll(&x, 1, 0) == 0; }   /* (readable: it ended, its pid may be another's) */
+extern NTSTATUS tt_vm_target_nt(HANDLE p, DWORD need, pid_t *pid);   /* kernel32_vm.cpp */
 static WINAPI BOOL tt_ReadProcessMemory(HANDLE p, const void *addr, void *buf, SIZE_T n, SIZE_T *done)
 {
-    if (done && !tt_mem_writable(done, sizeof(*done))) return set_error_ret(998 /* ERROR_NOACCESS */, FALSE);
-    pid_t pid; int pidfd;
-    if (DWORD e = rw_target(p, 0x10 /* PROCESS_VM_READ */, &pid, &pidfd)) return set_error_ret(e, FALSE);
+    if (done && !tt_mem_writable(done, sizeof(*done))) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
+    pid_t pid = 0; int pidfd = -1;
+    NTSTATUS st = tt_vm_target_nt(p, 0x10 /* PROCESS_VM_READ */, &pid);
+    if (st == (NTSTATUS)0xC000010Au /* STATUS_PROCESS_IS_TERMINATING */) {
+        if (done) *done = 0;
+        if (!n) return TRUE;
+        tt_set_last_nt_error((NTSTATUS)0x8000000D /* STATUS_PARTIAL_COPY */);
+        return FALSE;
+    }
+    if (st) { tt_set_last_nt_error(st); return FALSE; }
+    if (pid && p != (HANDLE)(LONG_PTR)-1) { tt::Ref o = tt::handle(p, TT_OBJ_PROCESS); if (o) pidfd = o->u.process.pidfd; }
     if (!n) { if (done) *done = 0; return TRUE; }
-    if (!buf) { if (done) *done = 0; return set_error_ret(998 /* ERROR_NOACCESS */, FALSE); }
+    if (!buf) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
     bool self = !pid;
     if (self) pid = getpid();
-    else if (!still_there(pidfd)) { if (done) *done = 0; return set_error_ret(ERROR_PARTIAL_COPY, FALSE); }
+    else if (!still_there(pidfd)) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0x8000000D); return FALSE; }
     struct iovec l = { buf, n }, r = { (void *)addr, n };
     ssize_t got = process_vm_readv(pid, &l, 1, &r, 1, 0);
     if (got != (ssize_t)n && self && tt_lazy_export_dir(addr, n)) got = process_vm_readv(pid, &l, 1, &r, 1, 0);
-    if (got < 0 && errno == EPERM) { if (done) *done = 0; return set_error_ret(ERROR_ACCESS_DENIED, FALSE); }
-    if (got < 0 && errno == EFAULT && !tt_mem_writable(buf, n)) { if (done) *done = 0; return set_error_ret(998 /* ERROR_NOACCESS */, FALSE); }
+    if (got < 0 && errno == EPERM) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0xC0000022); return FALSE; }
+    if (got < 0 && errno == EFAULT && !tt_mem_writable(buf, n)) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
     /* still there after the read: the pid was that process's all along (a pid is not reused before its process has
      * ended); ended meanwhile: what was read may be another process's (review 145 (d)) */
-    if (!self && !still_there(pidfd)) { if (done) *done = 0; return set_error_ret(ERROR_PARTIAL_COPY, FALSE); }
+    if (!self && !still_there(pidfd)) { if (done) *done = 0; tt_set_last_nt_error((NTSTATUS)0x8000000D); return FALSE; }
     if (done) *done = got > 0 ? (SIZE_T)got : 0;
-    if (got != (ssize_t)n) return set_error_ret(ERROR_PARTIAL_COPY, FALSE);
+    if (got != (ssize_t)n) { tt_set_last_nt_error((NTSTATUS)0x8000000D); return FALSE; }
     return TRUE;
 }
 /* pages a write may put bytes into as they are: committed, PAGE_READWRITE, PAGE_WRITECOPY, PAGE_EXECUTE_READWRITE or
@@ -2131,13 +2136,25 @@ static DWORD remote_write(tt_wpm_cache *c, pid_t pid, int pidfd, uintptr_t a, co
  * written and *done untouched. A guard bit does not count (Wine's kernelbase masks it): a writable guard page has its guard
  * used up by the write, which fails (ERROR_PARTIAL_COPY, 0 written). Bug (topic 179): every committed page was written
  * through its protection, and our own process's PAGE_NOACCESS pages too. */
-DWORD tt_vm_write(HANDLE p, void *addr, const void *buf, SIZE_T n, SIZE_T *done, bool unprotect)
+static DWORD tt_vm_write_impl(HANDLE p, void *addr, const void *buf, SIZE_T n, SIZE_T *done, bool unprotect, NTSTATUS *nt_out)
 {
-    pid_t pid; int pidfd;
-    if (DWORD e = rw_target(p, unprotect ? 0x20 | 0x8 /* PROCESS_VM_WRITE | PROCESS_VM_OPERATION */ : 0x20, &pid, &pidfd)) return e;
+    pid_t pid = 0; int pidfd = -1;
+    NTSTATUS st = tt_vm_target_nt(p, unprotect ? (0x20 | 0x8) /* PROCESS_VM_WRITE | PROCESS_VM_OPERATION */ : 0x20, &pid);
+    if (st) {
+        /* Win 10.0.26100 kernelbase!WriteProcessMemory calls NtProtectVirtualMemory first (requiring PROCESS_VM_OPERATION):
+         * STATUS_ACCESS_DENIED there maps to STATUS_ACCESS_VIOLATION (ERROR_NOACCESS), whereas PROCESS_VM_OPERATION without
+         * PROCESS_VM_WRITE reaches NtWriteVirtualMemory and fails with STATUS_ACCESS_DENIED (ERROR_ACCESS_DENIED). */
+        if (unprotect && st == (NTSTATUS)0xC0000022 && p != (HANDLE)(LONG_PTR)-1) {
+            DWORD granted = tt_handle_access(p);
+            if (!granted || !(granted & 0x8 /* PROCESS_VM_OPERATION */)) st = (NTSTATUS)0xC0000005;
+        }
+        if (nt_out) *nt_out = st;
+        return tt_ntstatus_to_dos_error(st);
+    }
     uintptr_t a = (uintptr_t)addr;
-    if (pid) {
+    if (pid && p != (HANDLE)(LONG_PTR)-1) {
         tt::Ref o = tt::handle(p, TT_OBJ_PROCESS);
+        if (o) pidfd = o->u.process.pidfd;
         tt_wpm_cache *c = o ? wpm_cache(o.get()) : NULL;
         if (!c) return ERROR_NOT_ENOUGH_MEMORY;
         return remote_write(c, pid, pidfd, a, buf, n, done, unprotect);
@@ -2178,9 +2195,25 @@ DWORD tt_vm_write(HANDLE p, void *addr, const void *buf, SIZE_T n, SIZE_T *done,
     default: return ERROR_NOACCESS;
     }
 }
+DWORD tt_vm_write(HANDLE p, void *addr, const void *buf, SIZE_T n, SIZE_T *done, bool unprotect)
+{
+    return tt_vm_write_impl(p, addr, buf, n, done, unprotect, nullptr);
+}
 static WINAPI BOOL tt_WriteProcessMemory(HANDLE p, void *addr, const void *buf, SIZE_T n, SIZE_T *done)
 {
-    if (DWORD e = tt_vm_write(p, addr, buf, n, done, true)) return set_error_ret(e, FALSE);
+    NTSTATUS st = 0;
+    if (DWORD e = tt_vm_write_impl(p, addr, buf, n, done, true, &st)) {
+        if (!st) {
+            st = e == ERROR_NOACCESS ? (NTSTATUS)0xC0000005 :
+                 e == ERROR_PARTIAL_COPY ? (NTSTATUS)0x8000000D :
+                 e == ERROR_INVALID_HANDLE ? (NTSTATUS)0xC0000008 :
+                 e == ERROR_NOT_ENOUGH_MEMORY ? (NTSTATUS)0xC0000017 :
+                 e == ERROR_ACCESS_DENIED ? (p != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(p) ? (NTSTATUS)0xC000010A : (NTSTATUS)0xC0000022) :
+                 (NTSTATUS)0xC000000D;
+        }
+        tt_set_last_nt_error(st);
+        return FALSE;
+    }
     return TRUE;
 }
 
@@ -2509,10 +2542,10 @@ static WINAPI BOOL tt_GetProductInfo(DWORD major, DWORD minor, DWORD spmaj, DWOR
 /* the host is AMD64; a process of the 32-bit runtime is a WOW64 (i386) one, a 64-bit one has IMAGE_FILE_MACHINE_UNKNOWN */
 static WINAPI BOOL tt_IsWow64Process2(HANDLE p, USHORT *proc_machine, USHORT *native_machine)
 {
-    if (!proc_machine) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     extern int tt_process_is_32bit(HANDLE h);
     int r = tt_process_is_32bit(p);
-    if (r < 0) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+    if (r < 0) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
+    if (!proc_machine) { ULONG_PTR info[2] = { 1, 0 }; tt_RaiseException(0xC0000005u, 0, 2, info); return FALSE; }
     *proc_machine = r ? 0x014C /* IMAGE_FILE_MACHINE_I386 */ : 0 /* not a WOW64 process */;
     if (native_machine) *native_machine = 0x8664;
     return TRUE;
@@ -2789,9 +2822,15 @@ static WINAPI BOOL tt_QueryMemoryResourceNotification(HANDLE h, BOOL *state)
 static WINAPI BOOL tt_CopyContext(CONTEXT *d, DWORD flags, const CONTEXT *s)
 {
     if (!d || !s) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+#ifdef __x86_64__
+    constexpr DWORD valid_mask = 0x00100000u | 0xf800005fu;
+#else
+    constexpr DWORD valid_mask = 0x00010000u | 0xf800007fu;
+#endif
+    if ((flags & 0x001F0000u) != CONTEXT_ARCH || (flags & ~valid_mask))
+        return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if ((flags & CONTEXT_XSTATE_) == CONTEXT_XSTATE_ && !(tt_xstate_flags() & TT_XS_AVX)) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);
-    if ((flags & CONTEXT_ARCH) != CONTEXT_ARCH) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if ((s->ContextFlags & CONTEXT_ARCH) != CONTEXT_ARCH) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if ((s->ContextFlags & 0x001F0000u) != CONTEXT_ARCH) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     DWORD eff = flags & s->ContextFlags;
     if ((eff & CONTEXT_XSTATE_) == CONTEXT_XSTATE_) {   /* with the XSTATE behind both CONTEXT_EXs: ntdll's RtlCopyContext */
         extern NTSTATUS tt_xstate_copy_context(CONTEXT *dst, DWORD flags, CONTEXT *src);
@@ -2939,6 +2978,32 @@ static BOOL nt_process_info(bool set, HANDLE p, int cls, void *info, DWORD size)
 }
 static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD size)
 {
+    if (cls == 2 /* ProcessAppMemoryInfo */) {
+        pid_t pid = 0;
+        if (p != (HANDLE)(LONG_PTR)-1) {
+            tt::Ref o = tt::handle(p, TT_OBJ_PROCESS);
+            if (!o) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+            if (!tt_process_access_ok(p, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */))
+                return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
+            if (!tt_process_is_self(o.get())) pid = tt_spawn_ended(p) ? 0x7FFFFFFF : o->u.process.pid;
+        }
+        if (!info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+        struct APP_MEMORY_INFORMATION_ { uint64_t AvailableCommit, PrivateCommitUsage, PeakPrivateCommitUsage, TotalCommitUsage; };
+        if (size != sizeof(APP_MEMORY_INFORMATION_)) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
+        static const char *const keys[] = { "VmSize:", "VmPeak:", "RssAnon:", "VmSwap:", "VmRSS:" };
+        SIZE_T v[5];
+        status_kb_pid(pid, keys, v, 5);
+        uint64_t priv = (uint64_t)v[2] + (uint64_t)v[3];
+        if (!priv) priv = (uint64_t)v[4];
+        uint64_t tot = (uint64_t)v[0] ? (uint64_t)v[0] : (priv ? priv : 4096ull);
+        if (priv > tot) priv = tot;
+        uint64_t peak = (uint64_t)v[1] > priv ? (uint64_t)v[1] : priv;
+        struct sysinfo si;
+        uint64_t avail = !sysinfo(&si) ? (uint64_t)si.freeram * (uint64_t)si.mem_unit : (1ull << 30);
+        APP_MEMORY_INFORMATION_ ami = { avail, priv, peak, tot };
+        memcpy(info, &ami, sizeof ami);
+        return TRUE;
+    }
     if (cls == 7 || cls == 9) {
         if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
         if (!info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);

@@ -6,6 +6,7 @@
  *   2. OutputDebugStringA/W raise DBG_PRINTEXCEPTION_C / DBG_PRINTEXCEPTION_WIDE_C as Windows does (Black Ops 4):
  *      the parameters a vectored handler sees, EXCEPTION_CONTINUE_EXECUTION ending it, NULL and unreadable strings.
  */
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -68,9 +69,17 @@ struct seen { DWORD code, n; ULONG_PTR info[4]; char a[16]; WCHAR w[16]; };
 static struct seen ev[4];
 static int nev;
 static DWORD continue_code;   /* the code the handler continues (0: none) */
+static jmp_buf ods_av_jmp;
+static volatile int ods_av_armed;
+static volatile DWORD ods_av_code;
 static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
 {
     EXCEPTION_RECORD *r = ep->ExceptionRecord;
+    if (ods_av_armed && r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+        ods_av_armed = 0;
+        ods_av_code = r->ExceptionCode;
+        longjmp(ods_av_jmp, 1);
+    }
     if (r->ExceptionCode != 0x40010006 && r->ExceptionCode != 0x4001000A) return EXCEPTION_CONTINUE_SEARCH;
     if (nev < 4) {
         struct seen *s = &ev[nev];
@@ -123,12 +132,13 @@ static void test_ods(void)
     nev = 0;
     OutputDebugStringW(NULL);
     CHECK(nev == 2 && ev[0].code == 0x4001000A && ev[1].code == 0x40010006, "W(NULL): as W(L\"\")");
-    /* misuse: an unreadable string returns quietly, nothing raised */
-    nev = 0;
-    OutputDebugStringA((LPCSTR)(uintptr_t)1);
-    CHECK(nev == 0, "A(unreadable): nothing raised");
-    OutputDebugStringW((LPCWSTR)(uintptr_t)1);
-    CHECK(nev == 0, "W(unreadable): nothing raised");
+    /* Win 10.0.26100 (Wave 849): unreadable non-NULL string raises STATUS_ACCESS_VIOLATION */
+    nev = 0; ods_av_code = 0;
+    if (setjmp(ods_av_jmp) == 0) { ods_av_armed = 1; OutputDebugStringA((LPCSTR)(uintptr_t)1); ods_av_armed = 0; }
+    CHECK(nev == 0 && ods_av_code == EXCEPTION_ACCESS_VIOLATION, "A(unreadable): raises 0xC0000005");
+    ods_av_code = 0;
+    if (setjmp(ods_av_jmp) == 0) { ods_av_armed = 1; OutputDebugStringW((LPCWSTR)(uintptr_t)1); ods_av_armed = 0; }
+    CHECK(nev == 0 && ods_av_code == EXCEPTION_ACCESS_VIOLATION, "W(unreadable): raises 0xC0000005");
     RemoveVectoredExceptionHandler(h);
     OutputDebugStringA("no handler");   /* nobody takes it: the function's own frame does */
     OutputDebugStringW(hi);

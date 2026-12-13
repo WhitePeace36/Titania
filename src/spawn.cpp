@@ -1065,13 +1065,15 @@ bool is_pe(const std::string &unix_path, int *subsys = nullptr)
     close(fd);
     return ok;
 }
-bool exists_file(const ws &win, std::string &unix_out, bool *path_missing = nullptr)
+bool exists_file(const ws &win, std::string &unix_out, bool *path_missing = nullptr, bool *is_dir = nullptr)
 {
     char *u = tt_w2u((const WCHAR *)win.c_str(), -1), *x = tt_win_to_unix(u); free(u);
     if (!x) return false;
     struct stat st; int sr = stat(x, &st); bool ok = !sr && S_ISREG(st.st_mode);
     if (ok) unix_out = x;
-    else if (sr && path_missing) {
+    else if (!sr && S_ISDIR(st.st_mode)) {
+        if (is_dir) *is_dir = true;
+    } else if (sr && path_missing) {
         if (errno == ENOTDIR) *path_missing = true;
         else if (errno == ENOENT) {
             const char *sl = strrchr(x, '/');
@@ -1087,14 +1089,21 @@ bool exists_file(const ws &win, std::string &unix_out, bool *path_missing = null
 }
 /* CreateProcess's search: the parent's image directory, the current directory, system32, the Windows
  * directory, then PATH; ".exe" is appended when the name has no extension */
-bool find_exe(ws name, std::string &unix_out, bool *path_missing = nullptr)
+bool find_exe(ws name, std::string &unix_out, bool *path_missing = nullptr, bool *is_dir = nullptr)
 {
     if (path_missing) *path_missing = false;
+    if (is_dir) *is_dir = false;
     if (name.empty()) return false;
     size_t slash = name.find_last_of(u"\\/");
-    if (name.find(u'.', slash == ws::npos ? 0 : slash) == ws::npos) name += u".exe";
     bool has_dir = slash != ws::npos || (name.size() > 1 && name[1] == u':');
-    if (has_dir) return exists_file(name, unix_out, path_missing);
+    bool no_ext = name.find(u'.', slash == ws::npos ? 0 : slash) == ws::npos;
+    if (has_dir) {
+        if (exists_file(name, unix_out, path_missing, is_dir)) return true;
+        if (is_dir && *is_dir) return false;
+        if (no_ext) return exists_file(name + u".exe", unix_out, path_missing, is_dir);
+        return false;
+    }
+    if (no_ext) name += u".exe";
     std::vector<ws> dirs;
     if (tt_main_module && tt_main_module->win_path) { ws p = W(tt_main_module->win_path); size_t s = p.find_last_of(u'\\'); if (s != ws::npos) dirs.push_back(p.substr(0, s)); }
     dirs.push_back(u".");
@@ -1651,6 +1660,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     return 0;
 }
 
+extern DWORD tt_set_last_nt_error(NTSTATUS s);
 static NTSTATUS spawn_validate_jobs(const std::vector<HANDLE> &job_list, bool breakaway);
 static NTSTATUS spawn_assign_jobs(HANDLE hproc, const std::vector<HANDLE> &job_list, bool breakaway);
 static DWORD spawn_job_error(NTSTATUS st);
@@ -1659,21 +1669,22 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
                                      void *env, const WCHAR *dir, STARTUPINFOW_ *si, PROCESS_INFORMATION_ *pi)
 {
     (void)pattr; (void)tattr;
-    if (!pi || (!app && !cmdline)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_mem_writable(pi, sizeof *pi)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (!app && !cmdline) { tt_set_last_nt_error((NTSTATUS)0xC0000030 /* STATUS_INVALID_PARAMETER_MIX */); return FALSE; }
+    if (!pi) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
+    if (!tt_mem_writable(pi, sizeof *pi)) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
     memset(pi, 0, sizeof *pi);
     if ((flags & (0x8u /* DETACHED_PROCESS */ | 0x10u /* CREATE_NEW_CONSOLE */)) == (0x8u | 0x10u)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        tt_set_last_nt_error((NTSTATUS)0xC000000D);
         return FALSE;
     }
     if (app) {
-        if (!app[0]) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+        if (!app[0]) { tt_set_last_nt_error((NTSTATUS)0xC000003A); return FALSE; }
     } else {
-        if (!cmdline[0] || cmdline[0] == u' ' || cmdline[0] == u'\t') { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!cmdline[0] || cmdline[0] == u' ' || cmdline[0] == u'\t') { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
         if (cmdline[0] == u'"') {
             const WCHAR *p = cmdline + 1;
             while (*p == u' ') p++;
-            if (!*p || *p == u'"') { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            if (!*p || *p == u'"') { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
         }
     }
     spawn_opts opt;
@@ -1686,12 +1697,14 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     if (dir) {
         char *u = tt_w2u(dir, -1), *x = tt_win_to_unix(u); free(u);
         struct stat st;
-        if (!x || stat(x, &st) || !S_ISDIR(st.st_mode)) { free(x); tt_set_last_error(267 /* ERROR_DIRECTORY */); return FALSE; }
+        if (!x || stat(x, &st) || !S_ISDIR(st.st_mode)) { free(x); tt_set_last_nt_error((NTSTATUS)0xC0000103 /* STATUS_NOT_A_DIRECTORY */); return FALSE; }
         opt.cwd = x; free(x);
     }
-    bool path_missing = false;
-    if (app ? !find_exe(W(app), opt.exe, &path_missing) : !program_from_cmdline(opt.cmd, opt.exe)) {
-        tt_set_last_error(path_missing ? ERROR_PATH_NOT_FOUND : ERROR_FILE_NOT_FOUND);
+    bool path_missing = false, is_dir = false;
+    if (app ? !find_exe(W(app), opt.exe, &path_missing, &is_dir) : !program_from_cmdline(opt.cmd, opt.exe)) {
+        tt_set_last_nt_error(is_dir ? (NTSTATUS)0xC00000BA /* STATUS_FILE_IS_A_DIRECTORY */ :
+                             path_missing ? (NTSTATUS)0xC000003A /* STATUS_OBJECT_PATH_NOT_FOUND */ :
+                             (NTSTATUS)0xC0000034 /* STATUS_OBJECT_NAME_NOT_FOUND */);
         return FALSE;
     }
     /* a batch file runs in the command processor, as on Windows: cmd.exe /c "<command line>" */
@@ -2246,11 +2259,11 @@ DWORD tt_process_rights(DWORD a)
 }
 static WINAPI BOOL tt_GetExitCodeProcess(HANDLE h, DWORD *code)
 {
-    if (!code || !tt_mem_writable(code, sizeof *code)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!code || !tt_mem_writable(code, sizeof *code)) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
     if (h == (HANDLE)(LONG_PTR)-1) { DWORD st = STILL_ACTIVE_; memcpy(code, &st, sizeof st); return TRUE; }
     tt::Ref o = tt::handle(h, TT_OBJ_PROCESS);
-    if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!tt_process_access_ok(h, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
+    if (!tt_process_access_ok(h, 0x1400 /* PROCESS_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_nt_error((NTSTATUS)0xC0000022); return FALSE; }
     if (!__atomic_load_n(&o->u.process.exited, __ATOMIC_ACQUIRE) && pidfd_readable(o->u.process.pidfd, 0))
         process_finish(o.get(), false);
     tt_obj_lock(o.get());
@@ -2372,10 +2385,10 @@ static HANDLE open_handle(tt_object *o, DWORD access, bool max)
 {
     if (o->u.process.host) {
         if (max) access = TT_HOST_PROCESS_RIGHTS | TT_PROCESS_ACCESS_TRACKED;
-        else if (!access || (access & ~(TT_HOST_PROCESS_RIGHTS | TT_PROCESS_ACCESS_TRACKED))) { tt_object_release(o); tt_set_last_error(ERROR_ACCESS_DENIED); return NULL; }
+        else if (!access || (access & ~(TT_HOST_PROCESS_RIGHTS | TT_PROCESS_ACCESS_TRACKED))) { tt_object_release(o); tt_set_last_nt_error((NTSTATUS)0xC0000022); return NULL; }
     }
     HANDLE h = tt_handle_alloc_access(o, access);
-    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
+    if (!h) { tt_object_release(o); tt_set_last_nt_error((NTSTATUS)0xC0000017); }
     return h;
 }
 HANDLE tt_spawn_open_access(DWORD pid, DWORD access, bool max)
@@ -2386,10 +2399,10 @@ HANDLE tt_spawn_open_access(DWORD pid, DWORD access, bool max)
         o->u.process.wow64 = TT_64 ? 1 : 2;
         return open_handle(o, access, max);
     }
-    if (!pid || (int32_t)pid < 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    if (!pid || (int32_t)pid < 0) { tt_set_last_nt_error((NTSTATUS)0xC000000B /* STATUS_INVALID_CID */); return NULL; }
     if (tt_object *o = find_process(pid, false)) return open_handle(o, access, max);
     int fd = pidfd_open((pid_t)pid), err = fd < 0 ? errno : 0;
-    if (err == ENOMEM || err == EMFILE || err == ENFILE) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
+    if (err == ENOMEM || err == EMFILE || err == ENFILE) { tt_set_last_nt_error((NTSTATUS)0xC0000017); return NULL; }
     tt_scope scope = TT_SCOPE_NONE;
     tt_procinfo pi{};
     uint8_t wow64 = 0;
@@ -2402,7 +2415,8 @@ HANDLE tt_spawn_open_access(DWORD pid, DWORD access, bool max)
     if (!scope) {
         if (fd >= 0) close(fd);
         if (tt_object *o = find_process(pid, true)) return open_handle(o, access, max);   /* it has ended, its object is still there */
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        /* Windows PID 4 is the System kernel process: non-privileged opens fail with STATUS_ACCESS_DENIED */
+        tt_set_last_nt_error(pid == 4 ? (NTSTATUS)0xC0000022 : (NTSTATUS)0xC000000B /* STATUS_INVALID_CID */);
         return NULL;
     }
     tt_object *o = process_object((pid_t)pid);
@@ -2426,7 +2440,7 @@ std::vector<job *> all_jobs;   /* under job_lock */
 std::vector<job *> self_jobs;  /* parent jobs this process belongs to, outer -> inner; under job_lock */
 uint32_t job_serial;           /* under job_lock */
 pthread_mutex_t job_lock = PTHREAD_MUTEX_INITIALIZER;
-enum { JOB_MSG_ACTIVE_PROCESS_ZERO = 4, JOB_MSG_NEW_PROCESS = 6, JOB_MSG_EXIT_PROCESS = 7, JOB_MSG_ABNORMAL_EXIT_PROCESS = 8 };
+enum { JOB_MSG_ACTIVE_PROCESS_LIMIT = 3, JOB_MSG_ACTIVE_PROCESS_ZERO = 4, JOB_MSG_NEW_PROCESS = 6, JOB_MSG_EXIT_PROCESS = 7, JOB_MSG_ABNORMAL_EXIT_PROCESS = 8 };
 void job_post(job *j, DWORD msg, ULONG_PTR pid) { if (j->port) tt_iocp_post(j->port, j->key, (void *)pid, 0, msg); }
 void job_destroy(void *p)
 {
@@ -2762,8 +2776,14 @@ NTSTATUS job_assign(HANDLE jh, HANDLE ph, bool check_proc_access = true)
     if (ph != (HANDLE)(LONG_PTR)-1) tt_spawn_sync_obj(proc_ref.get());
     tt::ScopedLock l(job_lock);
     auto active_limit_hit = [](const std::vector<job *> &list) -> bool {
-        for (job *aj : list) if (job_active_limit_hit_locked(aj)) return true;
-        return false;
+        bool hit = false;
+        for (job *aj : list) {
+            if (job_active_limit_hit_locked(aj)) {
+                job_post(aj, JOB_MSG_ACTIVE_PROCESS_LIMIT, 0);
+                hit = true;
+            }
+        }
+        return hit;
     };
     if (ph == (HANDLE)(LONG_PTR)-1 || tt_process_is_self(proc_ref.get())) {
         if (j->has_self) return J_SUCCESS;
@@ -2842,7 +2862,7 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
         DWORD rights = tt_handle_access(ph);
         if (rights && !(rights & 0x2 /* IO_COMPLETION_MODIFY_STATE */)) return J_ACCESS_DENIED;
         tt::ScopedLock l(job_lock);
-        if (j->port) tt_object_release(j->port);
+        if (j->port) return J_INVALID_PARAMETER;   /* Windows: completion port can only be associated once */
         j->port = pr.release(); j->key = key;
         return J_SUCCESS;
     }
@@ -2963,7 +2983,15 @@ DWORD job_error(NTSTATUS st)
     default: return ERROR_INVALID_PARAMETER;
     }
 }
-BOOL job_bool(NTSTATUS st) { if (st) { tt_set_last_error(job_error(st)); return FALSE; } return TRUE; }
+BOOL job_bool(NTSTATUS st)
+{
+    if (st) {
+        if (tt_thread_has_teb()) TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = st;
+        tt_set_last_error(job_error(st));
+        return FALSE;
+    }
+    return TRUE;
+}
 }
 /* exported for sync.cpp dup_access() ('J' custom handles) */
 DWORD tt_job_rights(DWORD access) { return map_job_access(access); }
@@ -3030,7 +3058,10 @@ static NTSTATUS spawn_assign_jobs(HANDLE hproc, const std::vector<HANDLE> &job_l
             break;
         }
         for (size_t idx = 0; idx < keep; idx++)
-            if (job_active_limit_hit_locked(self_jobs[idx])) return (NTSTATUS)0xC0000044u /* STATUS_QUOTA_EXCEEDED */;
+            if (job_active_limit_hit_locked(self_jobs[idx])) {
+                job_post(self_jobs[idx], JOB_MSG_ACTIVE_PROCESS_LIMIT, 0);
+                return (NTSTATUS)0xC0000044u /* STATUS_QUOTA_EXCEEDED */;
+            }
         for (size_t idx = 0; idx < keep; idx++)
             job_attach_locked(self_jobs[idx], o);
     }

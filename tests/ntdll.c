@@ -6115,7 +6115,7 @@ static void test_topic372_parity(void)
         dup = NULL;
         CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-6, (HANDLE)(INT_PTR)-1, &dup, TOKEN_QUERY, 0, 0) == 0 && dup != NULL);
         if (dup) CloseHandle(dup);
-        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-5, (HANDLE)(INT_PTR)-1, &dup, 0, 0, DUPLICATE_SAME_ACCESS) == ST_NO_TOKEN);
+        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-5, (HANDLE)(INT_PTR)-1, &dup, 0, 0, DUPLICATE_SAME_ACCESS) == (NTSTATUS)0xC0000008);
         CHECK(ImpersonateSelf(SecurityImpersonation));
         dup = NULL;
         CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-5, (HANDLE)(INT_PTR)-1, &dup, 0, 0, DUPLICATE_SAME_ACCESS) == 0 && dup != NULL);

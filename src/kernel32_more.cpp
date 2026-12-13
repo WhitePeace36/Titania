@@ -304,7 +304,9 @@ static WINAPI void tt_RtlInitString(STRING_ *s, const char *src)
     if (src) tt_safe_strnlen(src, 1, 0xFFFE, &n);
     s->Length = (USHORT)n; s->MaximumLength = src ? (USHORT)(n + 1) : 0; s->Buffer = (char *)src;
 }
+extern DWORD tt_set_last_nt_error(NTSTATUS s);
 static WINAPI void tt_RtlSetLastWin32Error(DWORD e) { tt_set_last_error(e); }
+static WINAPI ULONG tt_RtlSetLastWin32ErrorAndNtStatusFromNtStatus(NTSTATUS st) { return tt_set_last_nt_error(st); }
 static WINAPI DWORD tt_RtlGetLastWin32Error(void) { return tt_get_last_error(); }
 /* the NTSTATUS behind the last error: RtlNtStatusToDosError records it in the TEB (LastStatusValue) */
 static WINAPI LONG tt_RtlGetLastNtStatus(void) { return TEB_FIELD(LONG, TT_64 ? 0x1250 : 0xBF4); }
@@ -393,9 +395,12 @@ static __thread bool in_dbgprint;   /* TEB.InDbgPrint: a DbgPrint from a handler
 static NTSTATUS dbg_vprint(const char *prefix, ULONG component, ULONG level, const char *fmt, const void *args)
 {
     if (in_dbgprint) return 0;
-    bool pass = component == ~0u || tt_NtQueryDebugFilterState(component, level) == 1;
     bool debugger = tt_peb && *(volatile uint8_t *)(tt_peb + PEB_BeingDebugged);
-    if (!tt_debug && (!pass || !debugger)) return 0;   /* no reader: nothing formatted */
+    /* DbgPrint (component == ~0u) filters on DPFLTR_DEFAULT_ID / DPFLTR_INFO_LEVEL unless a debugger is attached;
+     * DbgPrintEx/vDbgPrintEx raise DBG_PRINTEXCEPTION_C whenever the filter passes, even with BeingDebugged == 0. */
+    bool pass = component == ~0u ? (debugger || tt_NtQueryDebugFilterState(DPFLTR_DEFAULT_ID_, 3) == 1)
+                                 : (tt_NtQueryDebugFilterState(component, level) == 1);
+    if (!tt_debug && !pass) return 0;   /* no reader: nothing formatted */
     size_t n = 0;
     if (!pass) {   /* TITANIA_DEBUG: Windows formats no filtered message, so neither does this log */
         size_t fl;
@@ -412,14 +417,12 @@ static NTSTATUS dbg_vprint(const char *prefix, ULONG component, ULONG level, con
     if (r == -1) { buf[511] = '\n'; n = 512; }
     else if (r >= 0) n += (size_t)r;
     buf[n] = 0;
-    if (debugger) {
-        dbgprint_raise r = { buf, (ULONG)n };
-        DWORD code;
-        in_dbgprint = true;
-        tt_seh_guard(dbgprint_raise_call, &r, dbgprint_filter, nullptr, &code);
-        in_dbgprint = false;
-    }
-    else tt_log("DbgPrint: %s", buf);
+    dbgprint_raise dr = { buf, (ULONG)n };
+    DWORD code;
+    in_dbgprint = true;
+    bool handled = tt_seh_guard(dbgprint_raise_call, &dr, dbgprint_filter, nullptr, &code);
+    in_dbgprint = false;
+    if (!handled && tt_debug) tt_log("DbgPrint: %s", buf);
     return 0;
 }
 static CDECL ULONG tt_DbgPrint(const char *fmt, ...)
@@ -1134,7 +1137,7 @@ TT_EXPORTS("kernel32", kernel32_more,
     TT_X(GetCurrentConsoleFont), TT_X(GetCurrentConsoleFontEx), TT_X(GetConsoleFontSize), TT_X(GetConsoleDisplayMode),
     TT_X(FatalAppExitW), TT_X(FatalAppExitA))
 TT_EXPORTS("ntdll", ntdll_more,
-    TT_X(RtlInitString), TT_X(RtlSetLastWin32Error), { "RtlSetLastWin32ErrorAndNtStatusFromNtStatus", (void *)tt_RtlSetLastWin32Error },
+    TT_X(RtlInitString), TT_X(RtlSetLastWin32Error), TT_X(RtlSetLastWin32ErrorAndNtStatusFromNtStatus),
     TT_X(RtlGetLastWin32Error), TT_X(RtlGetLastNtStatus), TT_X(RtlUnicodeToMultiByteSize),
     TT_X(LdrDisableThreadCalloutsForDll), TT_X(LdrGetDllFullName), TT_X(DbgPrint), TT_X(DbgPrintEx), TT_X(vDbgPrintEx), TT_X(vDbgPrintExWithPrefix),
     TT_X(NtQueryDebugFilterState), { "ZwQueryDebugFilterState", (void *)tt_NtQueryDebugFilterState },

@@ -3008,7 +3008,7 @@ static void test_remote_nt(void)
     HANDLE ro = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pi.dwProcessId);
     CHECK(ro != NULL);
     SetLastError(0xdead);
-    CHECK(!WriteProcessMemory(ro, (BYTE *)base + 0x1000, &v, 4, &n) && GetLastError() == ERROR_ACCESS_DENIED);
+    CHECK(!WriteProcessMemory(ro, (BYTE *)base + 0x1000, &v, 4, &n) && GetLastError() == ERROR_NOACCESS);
     v = 0; CHECK(ReadProcessMemory(ro, (BYTE *)base + 0x1000, &v, 4, &n) && v == 7);
     HANDLE wo = OpenProcess(PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, pi.dwProcessId);
     SetLastError(0xdead);

@@ -22,6 +22,7 @@
 #include <windows.h>
 #include <winternl.h>
 #include <tlhelp32.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -220,9 +221,17 @@ static void check_machframe(const char *name)
 struct seen { DWORD code, n; ULONG_PTR info[4]; char a[8]; };   /* a: the ANSI string, copied while it lives */
 static struct seen ev[4];
 static LONG nev;
+static jmp_buf ri_av_jmp;
+static volatile int ri_av_armed;
+static volatile DWORD ri_av_code;
 static LONG CALLBACK veh(EXCEPTION_POINTERS *ep)
 {
     EXCEPTION_RECORD *r = ep->ExceptionRecord;
+    if (ri_av_armed && r->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+        ri_av_armed = 0;
+        ri_av_code = r->ExceptionCode;
+        longjmp(ri_av_jmp, 1);
+    }
     if (r->ExceptionCode != 0x40010006 && r->ExceptionCode != 0x4001000A) return EXCEPTION_CONTINUE_SEARCH;
     if (nev < 4) {
         struct seen *s = &ev[nev];
@@ -262,10 +271,13 @@ static void test_dispatch(void)
           (unsigned long)ev[0].info[1], (unsigned long)ev[0].info[2]);
     CHECK(nev == 2 && ev[1].code == 0x40010006 && ev[1].n == 2 && ev[1].info[0] == 4 && !strcmp(ev[1].a, "inv"),
           "W(L\"inv\"): then DBG_PRINTEXCEPTION_C with the ANSI copy");
-    nev = 0;
-    OutputDebugStringA((LPCSTR)(ULONG_PTR)1);
-    OutputDebugStringW((LPCWSTR)(ULONG_PTR)1);
-    CHECK(nev == 0, "unreadable strings raised %ld", nev);
+    /* Win 10.0.26100 (Wave 849): unreadable non-NULL strings raise STATUS_ACCESS_VIOLATION */
+    nev = 0; ri_av_code = 0;
+    if (setjmp(ri_av_jmp) == 0) { ri_av_armed = 1; OutputDebugStringA((LPCSTR)(ULONG_PTR)1); ri_av_armed = 0; }
+    CHECK(nev == 0 && ri_av_code == EXCEPTION_ACCESS_VIOLATION, "unreadable A raised %#lx (ev %ld)", ri_av_code, nev);
+    ri_av_code = 0;
+    if (setjmp(ri_av_jmp) == 0) { ri_av_armed = 1; OutputDebugStringW((LPCWSTR)(ULONG_PTR)1); ri_av_armed = 0; }
+    CHECK(nev == 0 && ri_av_code == EXCEPTION_ACCESS_VIOLATION, "unreadable W raised %#lx (ev %ld)", ri_av_code, nev);
     RemoveVectoredExceptionHandler(h);
 }
 

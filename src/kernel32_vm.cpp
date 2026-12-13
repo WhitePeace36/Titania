@@ -1899,8 +1899,13 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
     }
     /* PAGE_GUARD goes with an access: not with PAGE_NOACCESS (Windows: ERROR_INVALID_PARAMETER) */
     if ((type & MEM_COMMIT) && (prot & 0x100) && (prot & 0xFF) == 0x01) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
-    /* Reject unknown allocation type bits (e.g. AT_ROUND_TO_PAGE 0x40000000). */
-    if (type & ~0x217C7000u) { *err = ERROR_INVALID_PARAMETER; return NULL; }
+    /* Reject unknown allocation type bits, zero/no-op type, or MEM_RESET/MEM_RESET_UNDO combined with other flags. */
+    if ((type & ~0x217C7000u) ||
+        !(type & (MEM_COMMIT | MEM_RESERVE | MEM_RESET | 0x01000000u /* MEM_RESET_UNDO */)) ||
+        ((type & MEM_RESET) && (type != MEM_RESET || !addr)) ||
+        ((type & 0x01000000u) && (type != 0x01000000u || !addr))) {
+        *err = ERROR_INVALID_PARAMETER; return NULL;
+    }
     /* MEM_WRITE_WATCH (src/writewatch.cpp) only with a new reservation */
     if ((type & 0x200000) && !(type & MEM_RESERVE)) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
     /* MEM_LARGE_PAGES (0x20000000): with MEM_PHYSICAL allows MEM_RESERVE[|MEM_COMMIT] and 64 KiB alignment;
@@ -2030,10 +2035,11 @@ static __attribute__((noinline, cold)) void trace_valloc_fail(void *addr, SIZE_T
     TT_TRACE("VirtualAlloc(%p, %#zx, %#x, %#x) failed: err=%u from %s\n",
              addr, (size_t)size, (unsigned)type, (unsigned)prot, (unsigned)err, c);
 }
+extern DWORD tt_set_last_nt_error(NTSTATUS s);
 WINAPI void *tt_k32::tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD prot)
 {
     if (type & (0x40000 /* MEM_RESERVE_PLACEHOLDER */ | 0x4000 /* MEM_REPLACE_PLACEHOLDER */)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        tt_set_last_nt_error((NTSTATUS)0xC000000D);
         return NULL;
     }
     DWORD e;
@@ -2041,7 +2047,7 @@ WINAPI void *tt_k32::tt_VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD 
     if (!r) {
         if (__builtin_expect(tt_debug >= 2, 0))
             trace_valloc_fail(addr, size, type, prot, e, __builtin_return_address(0));
-        tt_set_last_error(e);
+        tt_set_last_nt_error(tt_vm_status(e, TT_VM_ALLOC));
     }
     return r;
 }
@@ -2097,6 +2103,7 @@ NTSTATUS tt_vm_status(DWORD err, int op)
     case 24: return (NTSTATUS)0xC0000004;                         /* STATUS_INFO_LENGTH_MISMATCH */
     case 50: return (NTSTATUS)0xC00000BB;                         /* STATUS_NOT_SUPPORTED */
     case 998: return (NTSTATUS)0xC0000005;
+    case 1314: return (NTSTATUS)0xC0000061;                       /* STATUS_PRIVILEGE_NOT_HELD */
     case 487:   /* ERROR_INVALID_ADDRESS */
         return op == TT_VM_ALLOC ? (NTSTATUS)0xC0000018 /* STATUS_CONFLICTING_ADDRESSES */ : op == TT_VM_FREE ? (NTSTATUS)0xC00000A0 /* STATUS_MEMORY_NOT_ALLOCATED */ :
                op == TT_VM_PROTECT ? (NTSTATUS)0xC0000018 /* STATUS_CONFLICTING_ADDRESSES */ : (NTSTATUS)0xC000000D;
@@ -2106,14 +2113,14 @@ NTSTATUS tt_vm_status(DWORD err, int op)
 static WINAPI void *tt_VirtualAllocEx(HANDLE p, void *a, SIZE_T s, DWORD t, DWORD pr)
 {
     if (t & (0x40000 /* MEM_RESERVE_PLACEHOLDER */ | 0x4000 /* MEM_REPLACE_PLACEHOLDER */)) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        tt_set_last_nt_error((NTSTATUS)0xC000000D);
         return NULL;
     }
-    pid_t pid; DWORD e = tt_vm_target(p, 0x8 /* PROCESS_VM_OPERATION */, &pid);
-    if (e) { tt_set_last_error(e); return NULL; }
+    pid_t pid;
+    if (NTSTATUS st = tt_vm_target_nt(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) { tt_set_last_nt_error(st); return NULL; }
     if (!pid) return tt_VirtualAlloc(a, s, t, pr);
     uint64_t at = 0;
-    if ((e = tt_hbroker_vm(pid, TT_VM_ALLOC, (uintptr_t)a, s, t, pr, 0, &at, NULL))) { tt_set_last_error(e); return NULL; }
+    if (DWORD e = tt_hbroker_vm(pid, TT_VM_ALLOC, (uintptr_t)a, s, t, pr, 0, &at, NULL)) { tt_set_last_nt_error(tt_vm_status(e, TT_VM_ALLOC)); return NULL; }
     return (void *)(uintptr_t)at;
 }
 
@@ -2297,9 +2304,10 @@ static __attribute__((noinline, cold)) void trace_vfree_fail(void *addr, SIZE_T 
 }
 WINAPI BOOL tt_k32::tt_VirtualFree(void *addr, SIZE_T size, DWORD type)
 {
-    if (type == MEM_RELEASE && size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (type == MEM_RELEASE && size) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
     NTSTATUS st = tt_virtual_free(addr, size, type);
     if (!st) return TRUE;
+    if (tt_thread_has_teb()) TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = st;
     DWORD err = (st == (NTSTATUS)0xC000000D || st == (NTSTATUS)0xC00000F1 || st == (NTSTATUS)0xC00000F2) ? ERROR_INVALID_PARAMETER :
                 st == (NTSTATUS)0xC0000017 ? ERROR_NOT_ENOUGH_MEMORY : 487 /* ERROR_INVALID_ADDRESS */;
     if (__builtin_expect(tt_debug >= 2, 0))
@@ -2309,11 +2317,11 @@ WINAPI BOOL tt_k32::tt_VirtualFree(void *addr, SIZE_T size, DWORD type)
 }
 static WINAPI BOOL tt_VirtualFreeEx(HANDLE p, void *a, SIZE_T s, DWORD t)
 {
-    if (t == MEM_RELEASE && s) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    pid_t pid; DWORD e = tt_vm_target(p, 0x8 /* PROCESS_VM_OPERATION */, &pid);
-    if (e) { tt_set_last_error(e); return FALSE; }
+    if (t == MEM_RELEASE && s) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return FALSE; }
+    pid_t pid;
+    if (NTSTATUS st = tt_vm_target_nt(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) { tt_set_last_nt_error(st); return FALSE; }
     if (!pid) return tt_VirtualFree(a, s, t);
-    if ((e = tt_hbroker_vm(pid, TT_VM_FREE, (uintptr_t)a, s, t, 0, 0, NULL, NULL))) { tt_set_last_error(e); return FALSE; }
+    if (DWORD e = tt_hbroker_vm(pid, TT_VM_FREE, (uintptr_t)a, s, t, 0, 0, NULL, NULL)) { tt_set_last_nt_error(tt_vm_status(e, TT_VM_FREE)); return FALSE; }
     return TRUE;
 }
 
@@ -2675,18 +2683,18 @@ DWORD tt_virtual_protect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 }
 static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 {
-    DWORD e = tt_virtual_protect(addr, size, prot, old);
-    if (e) { tt_set_last_error(e); return FALSE; }
+    NTSTATUS st = tt_virtual_protect_nt(addr, size, prot, old);
+    if (st) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWORD pr, DWORD *o)
 {
-    pid_t pid; DWORD e = tt_vm_target(p, 0x8 /* PROCESS_VM_OPERATION */, &pid);
-    if (e) { tt_set_last_error(e); return FALSE; }
+    pid_t pid;
+    if (NTSTATUS st = tt_vm_target_nt(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) { tt_set_last_nt_error(st); return FALSE; }
     if (!pid) return tt_VirtualProtect(a, s, pr, o);
-    if (!o) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
     uint64_t old = 0;
-    if ((e = tt_hbroker_vm(pid, TT_VM_PROTECT, (uintptr_t)a, s, 0, pr, 0, &old, NULL))) { tt_set_last_error(e); return FALSE; }
+    if (DWORD e = tt_hbroker_vm(pid, TT_VM_PROTECT, (uintptr_t)a, s, 0, pr, 0, &old, NULL)) { tt_set_last_nt_error(tt_vm_status(e, TT_VM_PROTECT)); return FALSE; }
     *o = (DWORD)old;
     return TRUE;
 }
@@ -3217,7 +3225,7 @@ static WINAPI SIZE_T tt_VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION 
     DWORD e;
     if (__builtin_expect(tt_debug, 0)) tt_trace_vm_builtin_probe("VirtualQuery", addr, __builtin_return_address(0));
     SIZE_T r = tt_virtual_query(addr, mbi, len, &e);
-    if (!r) tt_set_last_error(e);
+    if (!r) tt_set_last_nt_error(tt_vm_status(e, TT_VM_QUERY));
     return r;
 }
 /* OfferVirtualMemory / ReclaimVirtualMemory / DiscardVirtualMemory: validate the entire page-aligned
@@ -3352,18 +3360,19 @@ bool tt_vm_mbi_native(const tt_vm_mbi &v, void *out)
 }
 static WINAPI SIZE_T tt_VirtualQueryEx(HANDLE p, const void *a, MEMORY_BASIC_INFORMATION *m, SIZE_T l)
 {
-    pid_t pid; DWORD e = tt_vm_target(p, 0x400 /* PROCESS_QUERY_INFORMATION */, &pid);
-    if (e) { tt_set_last_error(e); return 0; }
+    pid_t pid;
+    if (NTSTATUS st = tt_vm_target_nt(p, 0x400 /* PROCESS_QUERY_INFORMATION */, &pid)) { tt_set_last_nt_error(st); return 0; }
     if (!pid) {
         if (__builtin_expect(tt_debug, 0)) tt_trace_vm_builtin_probe("VirtualQueryEx", a, __builtin_return_address(0));
+        DWORD e;
         SIZE_T r = tt_virtual_query(a, m, l, &e);
-        if (!r) tt_set_last_error(e);
+        if (!r) tt_set_last_nt_error(tt_vm_status(e, TT_VM_QUERY));
         return r;
     }
-    if (l < sizeof *m) { tt_set_last_error(24 /* ERROR_BAD_LENGTH */); return 0; }
+    if (l < sizeof *m) { tt_set_last_nt_error((NTSTATUS)0xC0000004); return 0; }
     tt_vm_mbi v;
-    if ((e = tt_hbroker_vm(pid, TT_VM_QUERY, (uintptr_t)a, 0, 0, 0, 0, NULL, &v))) { tt_set_last_error(e); return 0; }
-    if (!tt_vm_mbi_native(v, m)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (DWORD e = tt_hbroker_vm(pid, TT_VM_QUERY, (uintptr_t)a, 0, 0, 0, 0, NULL, &v)) { tt_set_last_nt_error(tt_vm_status(e, TT_VM_QUERY)); return 0; }
+    if (!tt_vm_mbi_native(v, m)) { tt_set_last_nt_error((NTSTATUS)0xC000000D); return 0; }
     return sizeof *m;
 }
 /* NtFlushInstructionCache's checks (ntdll.cpp); the current process's own code, the common call, needs none */
@@ -3372,12 +3381,10 @@ static WINAPI BOOL tt_FlushInstructionCache(HANDLE p, const void *a, SIZE_T s)
     if (p == (HANDLE)(LONG_PTR)-1 && (uintptr_t)a + s >= (uintptr_t)a) return TRUE;
     static void *slot;
     LONG (WINAPI *flush)(HANDLE, const void *, SIZE_T) = (LONG (WINAPI *)(HANDLE, const void *, SIZE_T))tt_cached_builtin(&slot, "ntdll", "NtFlushInstructionCache");
-    switch ((ULONG)flush(p, a, s)) {
-    case 0: return TRUE;
-    case 0xC0000022: tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE;
-    case 0xC0000005: tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE;
-    default: tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE;   /* STATUS_INVALID_HANDLE, STATUS_OBJECT_TYPE_MISMATCH */
-    }
+    NTSTATUS st = (NTSTATUS)flush(p, a, s);
+    if (!st) return TRUE;
+    tt_set_last_nt_error(st);
+    return FALSE;
 }
 static WINAPI void tt_FlushProcessWriteBuffers(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); syscall(SYS_membarrier, 1 << 1 /* PRIVATE_EXPEDITED */, 0, 0); }
 static WINAPI SIZE_T tt_GetLargePageMinimum(void) { return 2u << 20; }

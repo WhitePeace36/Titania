@@ -769,3 +769,12 @@ src/d3d10.cpp             ^(d3d10|wave_855)\b
 src/dmusic.cpp            ^(p1_2_audio_dmusic_480|wave_855)\b
 src/quartz.cpp            ^(dshow|wave_855)\b
 src/avifil32.cpp          ^(mfwriter|wave_855)\b
+
+tests/wave_849.c          ^wave_849\b
+src/kernel32_more.cpp     ^wave_849\b
+src/kernel32.cpp          ^wave_849\b
+src/kernel32_vm.cpp       ^wave_849\b
+src/kernel32_ext.cpp      ^wave_849\b
+src/sync.cpp              ^wave_849\b
+src/spawn.cpp             ^wave_849\b
+src/process_thread.cpp    ^wave_849\b

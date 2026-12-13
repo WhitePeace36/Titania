@@ -53,6 +53,14 @@ static WINAPI DWORD tt_RtlNtStatusToDosError(NTSTATUS s)
     if (tt_thread_has_teb()) TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = s;   /* TEB LastStatusValue (RtlGetLastNtStatus) */
     return tt_ntstatus_to_dos_error(s);
 }
+/* BaseSetLastNTError: record NTSTATUS in TEB.LastStatusValue and its mapped Win32 error in TEB.LastErrorValue */
+DWORD tt_set_last_nt_error(NTSTATUS s)
+{
+    if (tt_thread_has_teb()) TEB_FIELD(NTSTATUS, TT_64 ? 0x1250 : 0xBF4) = s;
+    DWORD e = tt_ntstatus_to_dos_error(s);
+    tt_set_last_error(e);
+    return e;
+}
 
 /* ------------------------------------------------------------------ time */
 
@@ -861,12 +869,13 @@ static void ods_ansi(LPCSTR s, size_t n, LPCWSTR w)
     debug_string(w ? u : (const char *)tt::AU(s));   /* the ANSI code page, logged as UTF-8 */
     free(u);
 }
-/* NULL is "" (no fault, as Wine); an unreadable string is nothing (Windows: an access violation its frame catches) */
+/* NULL is "" (no fault); an unreadable non-NULL string faults with STATUS_ACCESS_VIOLATION (Win 10.0.26100) */
 static WINAPI void tt_OutputDebugStringA(LPCSTR s)
 {
-    size_t n;
     if (!s) s = "";
-    if (!tt_safe_strnlen(s, 1, (size_t)-1, &n)) return;
+    const volatile char *p = s;
+    size_t n = 0;
+    while (p[n]) n++;
     ods_skip_guard g;
     if (tt_dbg_on && ods_debugger(s, nullptr)) { if (tt_debug) debug_string(tt::AU(s)); return; }
     ods_ansi(s, n, nullptr);
@@ -874,9 +883,10 @@ static WINAPI void tt_OutputDebugStringA(LPCSTR s)
 static WINAPI void tt_OutputDebugStringW(LPCWSTR s)
 {
     static const WCHAR empty[1] = {};
-    size_t n;
     if (!s) s = empty;
-    if (!tt_safe_wcsnlen(s, (size_t)-1, &n)) return;
+    const volatile WCHAR *p = s;
+    size_t n = 0;
+    while (p[n]) n++;
     ods_skip_guard g;
     if (tt_dbg_on && ods_debugger(nullptr, s)) { if (tt_debug) { char *u = tt_w2u(s, -1); debug_string(u); free(u); } return; }
     char *a = tt_w2acp(s, -1);

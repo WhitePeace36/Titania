@@ -120,12 +120,12 @@ static void statuses(void)
     SetLastError(0);
     CHECK(!DuplicateHandle(self, ev, self, (HANDLE *)(ULONG_PTR)1, 0, FALSE, DUPLICATE_SAME_ACCESS));
     CHECK(GetLastError() == ERROR_NOACCESS && pRtlGetLastNtStatus() == ST_ACCESS_VIOLATION);
-    /* the current-thread-token pseudo handle on a thread that is not impersonating */
+    /* the current-thread-token pseudo handle on a thread that is not impersonating (Win 10.0.26100: ERROR_INVALID_HANDLE / STATUS_INVALID_HANDLE) */
     SetLastError(0);
     CHECK(!DuplicateHandle(self, (HANDLE)(LONG_PTR)-5, self, &h, 0, FALSE, DUPLICATE_SAME_ACCESS));
-    CHECK(GetLastError() == ERROR_NO_TOKEN && pRtlGetLastNtStatus() == ST_NO_TOKEN && h == NULL);
+    CHECK(GetLastError() == ERROR_INVALID_HANDLE && pRtlGetLastNtStatus() == (LONG)0xC0000008 && h == NULL);
     CHECK(DuplicateHandle(self, ev, self, &h, 0, FALSE, DUPLICATE_SAME_ACCESS) && h);
-    CHECK(pRtlGetLastNtStatus() == ST_NO_TOKEN);
+    CHECK(pRtlGetLastNtStatus() == (LONG)0xC0000008);
     CloseHandle(h);
     /* a live process handle without PROCESS_DUP_HANDLE: plain access denied, not a dying peer */
     PROCESS_INFORMATION pi;

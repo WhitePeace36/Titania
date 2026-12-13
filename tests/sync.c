@@ -3030,7 +3030,7 @@ static void test_topic373_parity_and_fls(void)
         SetLastError(0xdeadbeef);
         dt = (HANDLE)(ULONG_PTR)0x1234;
         CHECK(!DuplicateHandle(GetCurrentProcess(), (HANDLE)(LONG_PTR)-5, GetCurrentProcess(), &dt, TOKEN_QUERY, FALSE, 0) &&
-              GetLastError() == ERROR_NO_TOKEN && dt == NULL);
+              GetLastError() == ERROR_INVALID_HANDLE && dt == NULL);
         dt = NULL;
         /* L2 (Topic 373 review): -6 fallback from OpenThreadToken(ERROR_NO_TOKEN) to OpenProcessToken preserves LastError */
         SetLastError(0x13572468);
