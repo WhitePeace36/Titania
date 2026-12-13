@@ -1363,19 +1363,22 @@ static void test_sibling_454(IWbemLocator *loc, IWbemServices *svc)
         CHECK(cnt1 >= 5);
         SysFreeString(q1);
 
-        BSTR q0 = SysAllocString(L"SELECT Name FROM Win32_SystemDriver WHERE Started = 0");
+        BSTR q0 = SysAllocString(L"SELECT Name, Started FROM Win32_SystemDriver WHERE Started = 0");
         en = NULL;
         CHECK(IWbemServices_ExecQuery(svc, wql, q0, 0, NULL, &en) == S_OK && en);
         int cnt0 = 0;
         if (en) {
             IWbemClassObject *o = NULL; ULONG ret = 0;
             while (IEnumWbemClassObject_Next(en, WBEM_INFINITE, 1, &o, &ret) == S_OK && ret == 1) {
+                VARIANT v; VariantInit(&v);
+                CHECK(IWbemClassObject_Get(o, L"Started", 0, &v, NULL, NULL) == S_OK && v.vt == VT_BOOL && v.boolVal == VARIANT_FALSE);
+                VariantClear(&v);
                 cnt0++;
                 IWbemClassObject_Release(o);
             }
             IEnumWbemClassObject_Release(en);
         }
-        CHECK(cnt0 == 0);
+        CHECK(cnt0 >= 1 && cnt0 < cnt1);
         SysFreeString(q0);
 
         /* NULL vs "" and LIKE '%' */
