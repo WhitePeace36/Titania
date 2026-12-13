@@ -106,7 +106,6 @@ typedef int (__cdecl *fn_ucrt_vswscanf_t)(uint64_t, const WCHAR *, size_t, const
 typedef int (__cdecl *fn_ms_vsnprintf_t)(char *, size_t, const char *, va_list);
 typedef int (__cdecl *fn_ms_vsnwprintf_t)(WCHAR *, size_t, const WCHAR *, va_list);
 typedef int (__cdecl *fn_ms_sscanf_t)(const char *, const char *, ...);
-typedef int (__cdecl *fn_ms_swscanf_t)(const WCHAR *, const WCHAR *, ...);
 
 typedef long (__cdecl *fn_strtol_t)(const char *, char **, int);
 typedef unsigned long (__cdecl *fn_strtoul_t)(const char *, char **, int);
@@ -896,7 +895,7 @@ static void probe_scanf_section(void)
         memset(ns, 0, sizeof(ns));
 
         SW_TRY_BEGIN();
-            r = call_ucrt_swscanf(OPT_SCANF_STD, L"-42 0x10 ff 1.5e-2%n", L"%d %i %x %lf%n", &a, &b, &u, &d, &n);
+            r = call_ucrt_swscanf(OPT_SCANF_STD, L"-42 0x10 ff 1.5e-2", L"%d %i %x %lf%n", &a, &b, &u, &d, &n);
         SW_TRY_END();
         {
             char ds[32];
@@ -1270,7 +1269,6 @@ static void probe_math_section(void)
     const double p0   = u64_to_d(0x0000000000000000ULL);
     const double m0   = u64_to_d(0x8000000000000000ULL);
     const double pinf = u64_to_d(0x7FF0000000000000ULL);
-    const double minf = u64_to_d(0xFFF0000000000000ULL);
     const double qnan = u64_to_d(0x7FF8000000000000ULL);
 
     #define RUN_M1(fn, k, x) do { \
@@ -1454,7 +1452,6 @@ static void probe_math_section(void)
             SW_TRY_DONE();
         }
     }
-    (void)minf;
     #undef RUN_M1
     #undef RUN_M2
 }
@@ -1604,6 +1601,7 @@ static int str_has_utf8_ci(const char *s)
 {
     if (!s) return 0;
     for (const char *p = s; *p; p++) {
+        if (!p[1] || !p[2]) break;
         char c0 = (p[0] >= 'A' && p[0] <= 'Z') ? (char)(p[0] + 32) : p[0];
         char c1 = (p[1] >= 'A' && p[1] <= 'Z') ? (char)(p[1] + 32) : p[1];
         char c2 = (p[2] >= 'A' && p[2] <= 'Z') ? (char)(p[2] + 32) : p[2];
@@ -1785,7 +1783,7 @@ static void probe_locale_section(void)
     fn_mbrtowc_t    p_mbr = (fn_mbrtowc_t)gpa("ucrtbase.dll", "mbrtowc");
     fn_wcrtomb_t    p_wcr = (fn_wcrtomb_t)gpa("ucrtbase.dll", "wcrtomb");
 
-    char rs[48], aux[128], key[96];
+    char rs[48], aux[300], key[96];
 
     /* 6a. setlocale probes (always restore "C" immediately!) */
     if (g_setlocale) {
@@ -1800,7 +1798,7 @@ static void probe_locale_section(void)
         };
         for (size_t i = 0; i < sizeof(lcases) / sizeof(lcases[0]); i++) {
             const char *res = NULL;
-            char snap[64];
+            char snap[256];
             snap[0] = '\0';
             snprintf(key, sizeof(key), "ucrt.setlocale.%s", lcases[i].name);
             SW_TRY_BEGIN();
@@ -2501,8 +2499,14 @@ int main(void)
 
     /* Dedicated disposable working directory inside %TEMP%\tt_sweep8_<pid>. */
     WCHAR tmp_root[MAX_PATH], work_dir[MAX_PATH];
+    tmp_root[0] = 0;
     DWORD tl = GetTempPathW(MAX_PATH, tmp_root);
-    if (tl > 0 && tmp_root[tl - 1] == L'\\') tmp_root[tl - 1] = 0;
+    if (tl == 0 || tl >= MAX_PATH) {
+        tmp_root[0] = L'.';
+        tmp_root[1] = 0;
+    } else {
+        while (tl > 0 && tmp_root[tl - 1] == L'\\') tmp_root[--tl] = 0;
+    }
     swprintf(work_dir, MAX_PATH, L"%ls\\tt_sweep8_%lu", tmp_root, (unsigned long)GetCurrentProcessId());
     CreateDirectoryW(work_dir, NULL);
 
