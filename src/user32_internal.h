@@ -490,6 +490,7 @@ WINAPI HWND tt_SetFocus(HWND h);
 WINAPI HWND tt_SetParent(HWND h, HWND p);
 WINAPI BOOL tt_SetWindowPos(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags);
 WINAPI BOOL tt_ShowWindow(HWND h, int cmd);
+int to_unicode_ex_impl(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT flags, HANDLE l);
 WINAPI int tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT flags, HANDLE l);
 WINAPI BOOL tt_TranslateMessage(const MSG *m);
 void update_client(tt_window *w, bool ask = false, bool use_params = false,

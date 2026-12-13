@@ -1506,7 +1506,7 @@ static WINAPI int tt_ToAsciiEx(UINT vk, UINT scan, const BYTE *state, WORD *out,
     if (!out || !tt_mem_writable(out, sizeof(WORD))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     if (!state || !tt_mem_readable(state, 256)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     WCHAR w[4];
-    int n = tt_ToUnicodeEx(vk, scan, state, w, 4, flags, layout);
+    int n = to_unicode_ex_impl(vk, scan, state, w, 4, flags, layout);
     if (n < 0) { *out = w[0] < 0x80 ? w[0] : 0; return n; }   /* a dead key */
     if (n == 0) return 0;
     int got = 0; BYTE b[2] = { 0, 0 };

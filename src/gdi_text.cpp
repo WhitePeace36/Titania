@@ -967,7 +967,7 @@ static WINAPI BOOL tt_GetCharWidth32W(HDC h, UINT first, UINT last, int *out)
 {
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!out || last < first) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!out || last < first || last > 0xFFFF) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     for (UINT c = first; c <= last; c++) { FT_UInt gi; gdi_face_impl *fi = char_face(f, c, &gi); out[c - first] = dev_to_log_x(dc, render(*fi, gi).adv); }
     return TRUE;
 }
@@ -1037,7 +1037,7 @@ static WINAPI BOOL tt_GetCharWidthI(HDC h, UINT first, UINT n, const WORD *gis, 
 }
 static WINAPI BOOL tt_GetCharWidthFloatW(HDC h, UINT first, UINT last, float *out)
 {
-    if (!out || last < first) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!out || last < first || last > 0xFFFF) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::vector<int> w(last - first + 1);
     if (!tt_GetCharWidth32W(h, first, last, w.data())) return FALSE;
     for (size_t i = 0; i < w.size(); i++) out[i] = (float)w[i] / 16.0f;
@@ -1055,7 +1055,7 @@ static WINAPI BOOL tt_GetCharABCWidthsW(HDC h, UINT first, UINT last, ABC_ *out)
 {
     gdi_guard g; gdi_dc *dc; gdi_font *font; gdi_face *f;
     if (!dc_font(h, &dc, &font, &f)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!out || last < first) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!out || last < first || last > 0xFFFF) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     for (UINT c = first; c <= last; c++) { FT_UInt gi; gdi_face_impl *fi = char_face(f, c, &gi); abc_of(dc, *fi, gi, &out[c - first]); }
     return TRUE;
 }
@@ -1078,7 +1078,7 @@ static WINAPI BOOL tt_GetCharABCWidthsI(HDC h, UINT first, UINT n, const WORD *g
 typedef struct { float A, B, C; } ABCFLOAT_;
 static WINAPI BOOL tt_GetCharABCWidthsFloatW(HDC h, UINT first, UINT last, ABCFLOAT_ *out)
 {
-    if (!out || last < first) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!out || last < first || last > 0xFFFF) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::vector<ABC_> a(last - first + 1);
     if (!tt_GetCharABCWidthsW(h, first, last, a.data())) return FALSE;
     for (size_t i = 0; i < a.size(); i++) out[i] = { (float)a[i].abcA, (float)a[i].abcB, (float)a[i].abcC };
@@ -1697,7 +1697,6 @@ static BOOL text_out(HDC h, int x, int y, UINT opts, const RECT *rc, const WCHAR
 static WINAPI BOOL tt_ExtTextOutW(HDC h, int x, int y, UINT opts, const RECT *rc, LPCWSTR s, UINT n, const INT *dx) { return text_out(h, x, y, opts, rc, s ? s : (LPCWSTR)u"", s ? (int)n : 0, dx); }
 static WINAPI BOOL tt_ExtTextOutA(HDC h, int x, int y, UINT opts, const RECT *rc, LPCSTR s, UINT n, const INT *dx)
 {
-    if (n > 0x7FFFFFFF) { gdi_has_dc(h, true); return FALSE; }   /* a negative count (-1 is no "to the terminator" here) */
     if (n > 16u * 1024u * 1024u) { gdi_has_dc(h, true); return FALSE; }
     std::string a(s ? s : "", s ? n : 0);
     tt::A16 w(a.c_str());

@@ -170,6 +170,30 @@ static void test_gdi_safety(void)
     CHECK(AddFontMemResourceEx(small_a, 0x7FFFFFFFu, NULL, &fcnt) == NULL, "AddFontMemResourceEx 0x7FFFFFFF");
     CHECK(AddFontMemResourceEx(small_a, 0xFFFFFFFFu, NULL, &fcnt) == NULL, "AddFontMemResourceEx 0xFFFFFFFF");
 
+    /* GetCharWidth*W / GetCharABCWidths*W huge/wrap ranges must fail fast with ERROR_INVALID_PARAMETER */
+    int cw[4] = { 0 };
+    float cwf[4] = { 0 };
+    ABC abc[4];
+    ABCFLOAT abcf[4];
+    memset(abc, 0, sizeof(abc));
+    memset(abcf, 0, sizeof(abcf));
+    SetLastError(0);
+    CHECK(!GetCharWidth32W(dc, 0, 0x7FFFFFFFu, cw) && GetLastError() == ERROR_INVALID_PARAMETER, "GetCharWidth32W 0x7FFFFFFF");
+    SetLastError(0);
+    CHECK(!GetCharWidth32W(dc, 0, 0xFFFFFFFFu, cw) && GetLastError() == ERROR_INVALID_PARAMETER, "GetCharWidth32W 0xFFFFFFFF");
+    SetLastError(0);
+    CHECK(!GetCharWidthFloatW(dc, 0, 0x7FFFFFFFu, cwf) && GetLastError() == ERROR_INVALID_PARAMETER, "GetCharWidthFloatW 0x7FFFFFFF");
+    SetLastError(0);
+    CHECK(!GetCharWidthFloatW(dc, 0, 0xFFFFFFFFu, cwf) && GetLastError() == ERROR_INVALID_PARAMETER, "GetCharWidthFloatW 0xFFFFFFFF");
+    SetLastError(0);
+    CHECK(!GetCharABCWidthsW(dc, 0, 0x7FFFFFFFu, abc) && GetLastError() == ERROR_INVALID_PARAMETER, "GetCharABCWidthsW 0x7FFFFFFF");
+    SetLastError(0);
+    CHECK(!GetCharABCWidthsW(dc, 0, 0xFFFFFFFFu, abc) && GetLastError() == ERROR_INVALID_PARAMETER, "GetCharABCWidthsW 0xFFFFFFFF");
+    SetLastError(0);
+    CHECK(!GetCharABCWidthsFloatW(dc, 0, 0x7FFFFFFFu, abcf) && GetLastError() == ERROR_INVALID_PARAMETER, "GetCharABCWidthsFloatW 0x7FFFFFFF");
+    SetLastError(0);
+    CHECK(!GetCharABCWidthsFloatW(dc, 0, 0xFFFFFFFFu, abcf) && GetLastError() == ERROR_INVALID_PARAMETER, "GetCharABCWidthsFloatW 0xFFFFFFFF");
+
     /* CreateDC / CreateIC with drive path must fail fast without CUPS timeout */
     DWORD t0 = GetTickCount();
     SetLastError(0);
@@ -256,12 +280,51 @@ static void test_user32_win32u_safety(void)
         CHECK(ToUnicode('A', 0, kst, (LPWSTR)bad, 4, 0) == 0 && GetLastError() == ERROR_NOACCESS,
               "ToUnicode unmapped buf");
 
-        /* Verify KbdLock is NOT stuck after all unmapped calls */
+        /* Verify KbdLock is NOT stuck and valid ToAscii + TranslateMessage work (incl. i386 non-LAA) */
         WCHAR kname[16] = { 0 };
         HKL hkls[4] = { 0 };
         CHECK(GetKeyboardLayoutNameW(kname) == TRUE && kname[0] != 0, "GetKeyboardLayoutNameW works after unmapped");
         CHECK(GetKeyboardLayoutList(4, hkls) >= 1 && hkls[0] != NULL, "GetKeyboardLayoutList works after unmapped");
-        CHECK(ToUnicode('A', 0, kst, uni_out, 4, 0) >= 0, "ToUnicode works after unmapped");
+        CHECK(ToUnicode('A', 0, kst, uni_out, 4, 0) == 1 && uni_out[0] == L'a', "ToUnicode('A') -> 'a'");
+        ascii_out = 0;
+        CHECK(ToAscii('A', 0, kst, &ascii_out, 0) == 1 && (ascii_out & 0xFF) == 'a', "ToAscii('A') -> 'a'");
+
+        /* Synthetic TranslateMessage WM_KEYDOWN 'A' -> WM_CHAR 'a' */
+        MSG kd, chmsg;
+        memset(&kd, 0, sizeof(kd));
+        memset(&chmsg, 0, sizeof(chmsg));
+        kd.hwnd = NULL;
+        kd.message = WM_KEYDOWN;
+        kd.wParam = 'A';
+        kd.lParam = 1;
+        CHECK(TranslateMessage(&kd) == TRUE, "TranslateMessage synthetic WM_KEYDOWN");
+        CHECK(PeekMessageW(&chmsg, (HWND)(LONG_PTR)-1, WM_CHAR, WM_CHAR, PM_REMOVE) == TRUE && chmsg.wParam == L'a',
+              "TranslateMessage posted WM_CHAR 'a'");
+
+        /* CreateAcceleratorTableA unmapped ptr -> ERROR_NOACCESS */
+        SetLastError(0);
+        CHECK(CreateAcceleratorTableA((LPACCEL)bad, 4) == NULL && GetLastError() == ERROR_NOACCESS,
+              "CreateAcceleratorTableA unmapped ptr");
+
+        /* GetPriorityClipboardFormat non-empty clipboard: huge n & unmapped list */
+        if (OpenClipboard(NULL)) {
+            EmptyClipboard();
+            HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE, 4);
+            if (hg) {
+                char *p = (char *)GlobalLock(hg);
+                if (p) { memcpy(p, "ok", 3); GlobalUnlock(hg); }
+                SetClipboardData(CF_TEXT, hg);
+            }
+            CloseClipboard();
+            SetLastError(0);
+            CHECK(GetPriorityClipboardFormat(&fmt, 0x7FFFFFFF) == -1 && GetLastError() == ERROR_INVALID_PARAMETER,
+                  "GetPriorityClipboardFormat non-empty huge n");
+            SetLastError(0);
+            CHECK(GetPriorityClipboardFormat((UINT *)bad, 4) == -1 && GetLastError() == ERROR_NOACCESS,
+                  "GetPriorityClipboardFormat non-empty unmapped ptr");
+            CHECK(GetPriorityClipboardFormat(&fmt, 1) == CF_TEXT, "GetPriorityClipboardFormat matches CF_TEXT");
+            if (OpenClipboard(NULL)) { EmptyClipboard(); CloseClipboard(); }
+        }
 
         VirtualFree(bad, 0, MEM_RELEASE);
     }

@@ -390,12 +390,12 @@ static WINAPI BOOL tt_UnloadKeyboardLayout(HANDLE l)
  * so a program calling ToUnicode on WM_KEYDOWN sees the dead key exactly once; TranslateMessage uses
  * this state only for key messages a program made itself). flags & 4: do not change that state. */
 static WCHAR tu_dead;
-WINAPI int tt_user32::tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT flags, HANDLE l)
+static int to_unicode_ex_core(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT flags, HANDLE l, bool probe_guest)
 {
     if (n <= 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }   /* no room at all (Windows) */
     if (!st || !buf) return 0;
     NTSTATUS pst = 0;
-    if (!tt_probe_read_range(st, 256, &pst) || !tt_probe_write_range(buf, sizeof(WCHAR), &pst)) {
+    if (probe_guest && (!tt_probe_read_range(st, 256, &pst) || !tt_probe_write_range(buf, sizeof(WCHAR), &pst))) {
         tt_set_last_error(ERROR_NOACCESS);
         return 0;
     }
@@ -406,24 +406,40 @@ WINAPI int tt_user32::tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR 
     bool keep = flags & 4;
     if (dead && !tu_dead) {
         int wr = n > 1 ? 2 : 1;
-        if (!tt_probe_write_range(buf, (size_t)wr * sizeof(WCHAR), &pst)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+        if (probe_guest && !tt_probe_write_range(buf, (size_t)wr * sizeof(WCHAR), &pst)) {
+            tt_set_last_error(ERROR_NOACCESS);
+            return 0;
+        }
         buf[0] = c[0];
         if (n > 1) buf[1] = 0;
         if (!keep) tu_dead = c[0];
         return -1;
     }
+    bool clear_dead = false;
     if (tu_dead) {
         WCHAR comp = !dead && k == 1 ? tt_kbd_compose(tu_dead, c[0]) : 0;
         if (comp) out[m++] = comp;
         else { out[m++] = tu_dead; for (int i = 0; i < k; i++) out[m++] = c[i]; }
-        if (!keep) tu_dead = 0;
+        if (!keep) clear_dead = true;
     } else for (int i = 0; i < k; i++) out[m++] = c[i];
     int w = m < n ? m : n;
     int wr = w < n ? w + 1 : w;
-    if (!tt_probe_write_range(buf, (size_t)wr * sizeof(WCHAR), &pst)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    if (probe_guest && !tt_probe_write_range(buf, (size_t)wr * sizeof(WCHAR), &pst)) {
+        tt_set_last_error(ERROR_NOACCESS);
+        return 0;
+    }
+    if (clear_dead) tu_dead = 0;
     memcpy(buf, out, (size_t)w * sizeof(WCHAR));
     if (w < n) buf[w] = 0;
     return w;
+}
+int tt_user32::to_unicode_ex_impl(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT flags, HANDLE l)
+{
+    return to_unicode_ex_core(vk, scan, st, buf, n, flags, l, false);
+}
+WINAPI int tt_user32::tt_ToUnicodeEx(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT flags, HANDLE l)
+{
+    return to_unicode_ex_core(vk, scan, st, buf, n, flags, l, true);
 }
 static WINAPI int tt_ToUnicode(UINT vk, UINT scan, const BYTE *st, LPWSTR buf, int n, UINT f) { return tt_ToUnicodeEx(vk, scan, st, buf, n, f, NULL); }
 

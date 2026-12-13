@@ -1066,7 +1066,7 @@ WINAPI BOOL tt_user32::tt_TranslateMessage(const MSG *m)
         BYTE st[256];
         for (int i = 0; i < 256; i++) st[i] = __atomic_load_n(&key_state[i], __ATOMIC_RELAXED);
         WCHAR b[4];
-        int r = tt_ToUnicodeEx((UINT)(m->wParam & 0xFF), (UINT)((m->lParam >> 16) & 0xFF), st, b, 4, 0, NULL);
+        int r = to_unicode_ex_impl((UINT)(m->wParam & 0xFF), (UINT)((m->lParam >> 16) & 0xFF), st, b, 4, 0, NULL);
         if (r < 0) { c[0] = b[0]; n = 1; dead = true; }
         else for (int i = 0; i < r && i < 3; i++) c[n++] = b[i];
     }
