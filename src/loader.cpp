@@ -271,6 +271,7 @@ bool tt_loader::in_system_dir(const char *unix_path)
     if (strncasecmp(r, "system32/", 9) && strncasecmp(r, "syswow64/", 9)) return false;
     const char *sub = r + 9;
     if (!strncasecmp(sub, "wbem/", 5)) sub += 5;
+    else if (!strncasecmp(sub, "drivers/", 8)) sub += 8;
     return sub[0] && !strchr(sub, '/');
 }
 static bool relay_lookup(const void *addr, const char **dll, void **target);

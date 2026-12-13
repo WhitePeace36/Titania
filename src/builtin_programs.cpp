@@ -127,17 +127,28 @@ const size_t HDR = 0x400;   /* the headers' size in the file; .rsrc follows */
 const char *const stub_dlls[] = { "mscoree", "taskschd" };
 /* DLLs that are nothing but resources: files as the stubs, loaded as any native DLL */
 const char *const resource_dlls[] = { "tzres" };
-/* Native kernel OS images present in system32 on x64 Windows (never in SysWOW64; never executed as user programs) */
-struct KernelStub { const char *name; bool dll; };
-const KernelStub kernel_stubs[] = { { "ntoskrnl", false }, { "hal", true } };
-/* Standard kernel drivers reported as Running by WMI Win32_SystemDriver (src/wmi.cpp) */
-const char *const driver_stubs[] = { "ACPI.sys", "pci.sys", "ntfs.sys", "tcpip.sys", "dxgkrnl.sys", "mouhid.sys", "kbdhid.sys" };
+bool is_dll_file(const char *file)
+{
+    const char *dot = strrchr(file, '.');
+    return dot && !strcasecmp(dot, ".dll");
+}
+/* Native kernel OS images and non-executed system32 stubs (never in SysWOW64; never mapped as user DLLs) */
+struct KernelStub { const char *file; bool native; };
+const KernelStub kernel_stubs[] = {
+    { "ntoskrnl.exe", true }, { "hal.dll", true }, { "kd.dll", true }, { "ci.dll", true },
+    { "CLFS.SYS", true }, { "win32k.sys", true }, { "win32kbase.sys", true }, { "win32kfull.sys", true },
+    { "spoolsv.exe", false }, { "userinit.exe", false },
+};
+/* Standard kernel drivers advertised by WMI Win32_SystemDriver, SCM, SystemModuleInformation, and DxDiag */
+const char *const driver_stubs[] = {
+    "ACPI.sys", "afd.sys", "BasicDisplay.sys", "cng.sys", "disk.sys", "dxgkrnl.sys",
+    "fltmgr.sys", "hdaudio.sys", "kbdhid.sys", "mouhid.sys", "ndis.sys", "ntfs.sys",
+    "null.sys", "partmgr.sys", "pci.sys", "tcpip.sys", "volmgr.sys", "Wdf01000.sys",
+};
 bool is_kernel_stub_file(const char *file)
 {
-    for (const KernelStub &ks : kernel_stubs) {
-        size_t n = strlen(ks.name);
-        if (!strncasecmp(file, ks.name, n) && !strcasecmp(file + n, ks.dll ? ".dll" : ".exe")) return true;
-    }
+    for (const KernelStub &ks : kernel_stubs)
+        if (ks.native && !strcasecmp(file, ks.file)) return true;
     for (const char *ds : driver_stubs)
         if (!strcasecmp(file, ds)) return true;
     return false;
@@ -667,8 +678,10 @@ void tt_builtin_programs_install(const char *prefix)
         all &= write_stub(p, false, d, true);
     }
     for (const KernelStub &ks : kernel_stubs) {
-        snprintf(p, sizeof p, "%s/%s.%s", sys64, ks.name, ks.dll ? "dll" : "exe");
-        all &= write_stub(p, true, ks.name, ks.dll);
+        int wn = snprintf(p, sizeof p, "%s/%s", sys64, ks.file);
+        if (wn < 0 || wn >= (int)sizeof p) { all = false; continue; }
+        bool dll = is_dll_file(ks.file);
+        all &= write_file(p, stub_pe(true, ks.file, dll), ks.file, dll);
     }
     for (const char *rel : { "drive_c/windows/system32/drivers", "drive_c/windows/SysWOW64/drivers" }) {
         char drv[4096];
@@ -856,11 +869,10 @@ bool tt_builtin_stub_file(const char *unix_path)
         if (!strncasecmp(base, d, n) && !strcasecmp(base + n, ".dll")) named = d;
     }
     if (named) return file_is_stub(unix_path, stub_file(named, true).c_str(), true);
-    for (const KernelStub &ks : kernel_stubs) {
-        size_t n = strlen(ks.name);
-        if (!strncasecmp(base, ks.name, n) && !strcasecmp(base + n, ks.dll ? ".dll" : ".exe"))
-            return file_is_stub(unix_path, stub_file(ks.name, ks.dll).c_str(), ks.dll);
-    }
+    for (const KernelStub &ks : kernel_stubs)
+        if (!strcasecmp(base, ks.file)) return file_is_stub(unix_path, ks.file, is_dll_file(ks.file));
+    for (const char *ds : driver_stubs)
+        if (!strcasecmp(base, ds)) return file_is_stub(unix_path, ds, false);
     return tt_builtin_image_at(unix_path);
 }
 /* an image file of a builtin (tt_builtin_image_file wrote it): only a file of one of their names is read */
@@ -892,9 +904,7 @@ bool tt_builtin_own_file(const char *unix_path)
 {
     const char *base = strrchr(unix_path, '/');
     base = base ? base + 1 : unix_path;
-    const char *dot = strrchr(base, '.');
-    bool exe = dot && !strcasecmp(dot, ".exe");
-    return file_is_image(unix_path) || file_is_stub(unix_path, base, !exe);
+    return file_is_image(unix_path) || file_is_stub(unix_path, base, is_dll_file(base));
 }
 uint32_t tt_builtin_image_nt_off(const uint8_t *b, size_t n) { return image_nt_off(b, n); }
 void tt_builtin_dos_header(uint8_t *b)

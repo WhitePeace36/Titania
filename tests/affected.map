@@ -1257,6 +1257,8 @@ src/proton_ntdll.cpp      ^(ntdll|wave_886b)\b
 src/nls.cpp               ^(kernelext|wave_886b|codepage|kernelbase_nls_549|oleaut32|wave_887)\b
 
 tests/wave_887.c          ^wave_887\b
+tests/wave_894.c          ^wave_894\b
+src/builtin_programs.cpp  ^(builtinprog|realgame_run13_499|wave_810|wave_894)\b
 src/oleaut32.cpp          ^(oleaut32|p3_com_oleaut_451|wave_869|wave_887)\b
 src/oleaut32_ext.cpp      ^(oleaut32|p3_com_oleaut_451|typelib|wave_869|wave_887)\b
 src/oleaut32_num.cpp      ^(oleaut32|p3_com_oleaut_451|wave_869|wave_887)\b

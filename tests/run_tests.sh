@@ -2066,6 +2066,7 @@ run "wave_893 (Wave 893: advapi32 Wine conformance Win11 26100 parity + advapi32
 run "wave_888 (Wave 888: Combined shell32 Wine conformance pass - Win11 26100 verified)" "WAVE_888 OK" env WAYLAND_DISPLAY=titania-none-$$ DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent TITANIA_STRICT=1 ../titania wave_888.exe
 run "wave_895 (Wave 895: O(1) HeapWalk/RtlWalkHeap across 500+ LFH slabs & multi-segment xheap)" "WAVE_895 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_895.exe
 run "wave_890 (Wave 890: user32 Wine conformance burn-down + Matrix OK->EXC zero-kill)" "WAVE_890 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_890.exe
+run "wave_894 (Wave 894: on-disk driver/kernel/service stubs synced with SCM, SystemModuleInformation, WMI & DxDiag + tt_builtin_own_file .sys fix)" "WAVE_894 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_894.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"
