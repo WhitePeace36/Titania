@@ -125,7 +125,8 @@ static std::u16string byte_size_text(ULONGLONG n, bool round, bool is_signed = f
 }
 static WCHAR *put_text(const std::u16string &s, WCHAR *buf, UINT cap, bool all_or_nothing)
 {
-    if (!buf || !cap) return nullptr;
+    if (!buf) return nullptr;
+    if (!cap) return buf;
     if (all_or_nothing && s.size() + 1 > cap) return nullptr;
     size_t k = s.size() < cap - 1 ? s.size() : cap - 1;
     memcpy(buf, s.data(), k * sizeof(WCHAR)); buf[k] = 0;
@@ -143,7 +144,8 @@ static WINAPI LONG tt_StrFormatByteSizeEx(ULONGLONG n, int flags, WCHAR *buf, UI
 }
 static char *to_ansi_size(const std::u16string &s, char *buf, UINT cap)
 {
-    if (!buf || !cap) return nullptr;
+    if (!buf) return nullptr;
+    if (!cap) return buf;
     std::string a(s.size() * 3 + 1, 0);
     int n = tt_utf16_to_acp((const WCHAR *)s.c_str(), -1, a.data(), (int)a.size());
     size_t k = n > 0 ? (size_t)n - 1 : 0;
@@ -165,7 +167,7 @@ static WINAPI WCHAR *tt_StrFormatKBSizeW(LONGLONG n, WCHAR *buf, UINT cap)
     if (k < 0) s += u'-';
     for (size_t i = 0; i < digits.size(); i++) { s += (char16_t)digits[i]; if ((digits.size() - i - 1) % 3 == 0 && i + 1 < digits.size()) s += (char16_t)sep; }
     s += u" KB";
-    return put_text(s, buf, cap, true);
+    return put_text(s, buf, cap, false);
 }
 
 /* wnsprintf / wsprintf: the CRT formatter with a size limit (wsprintf: 1024 characters) */
@@ -357,13 +359,14 @@ static WINAPI DWORD tt_ColorHLSToRGB(WORD h, WORD l, WORD s)
     WORD r, g, b;
     if (!s) r = g = b = (WORD)(l * 255 / 240);
     else {
-        WORD m2 = l <= 120 ? (WORD)((l * (240 + s) + 120) / 240) : (WORD)(l + s - (l * s + 120) / 240);
+        WORD m2 = l <= 120 ? (WORD)(((uint32_t)l * (240u + s) + 120u) / 240u)
+                           : (WORD)((uint32_t)l + s - ((uint32_t)l * s + 120u) / 240u);
         WORD m1 = (WORD)(2 * l - m2);
         r = (WORD)((hue_to_rgb(m1, m2, h + 80) * 255 + 120) / 240);
         g = (WORD)((hue_to_rgb(m1, m2, h) * 255 + 120) / 240);
         b = (WORD)((hue_to_rgb(m1, m2, h - 80) * 255 + 120) / 240);
     }
-    return (DWORD)r | ((DWORD)g << 8) | ((DWORD)b << 16);
+    return (DWORD)(r & 0xFF) | ((DWORD)(g & 0xFF) << 8) | ((DWORD)(b & 0xFF) << 16);
 }
 static WINAPI void tt_ColorRGBToHLS(DWORD rgb, WORD *h, WORD *l, WORD *s)
 {
@@ -380,6 +383,7 @@ static WINAPI void tt_ColorRGBToHLS(DWORD rgb, WORD *h, WORD *l, WORD *s)
 }
 static WINAPI DWORD tt_ColorAdjustLuma(DWORD rgb, int n, BOOL scale)
 {
+    if (!n) return rgb;
     WORD h, l, s; tt_ColorRGBToHLS(rgb, &h, &l, &s);
     int nl = scale ? l + (n > 0 ? (240 - l) * n / 1000 : l * n / 1000) : l + n;
     if (nl < 0) nl = 0; if (nl > 240) nl = 240;
@@ -428,7 +432,8 @@ static WINAPI LONG tt_QISearch(void *self, const QITAB_ *tab, const GUID *iid, v
 static WINAPI LONG tt_SHLoadIndirectString(const WCHAR *src, WCHAR *out, UINT cap, void **reserved)
 {
     (void)reserved;
-    if (!src || !out || !cap) return E_INVALIDARG;
+    if (!src || !out) return E_INVALIDARG;
+    if (!cap) return src[0] ? E_INVALIDARG : S_OK;
     if (src[0] == '@') {
         out[0] = 0;
         shl::wstr s(src + 1);

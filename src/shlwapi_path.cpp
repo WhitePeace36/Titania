@@ -606,9 +606,11 @@ static BOOL find_on_path_ex(WCHAR *file, const WCHAR **dirs, DWORD which)
 }
 static BOOL search_and_qualify(const WCHAR *p, WCHAR *buf, UINT len)
 {
-    if (SHL_API("kernel32", SearchPathW, DWORD, const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **)(nullptr, p, nullptr, len, buf, nullptr))
-        return TRUE;
-    return SHL_API("kernel32", GetFullPathNameW, DWORD, const WCHAR *, DWORD, WCHAR *, WCHAR **)(p, len, buf, nullptr) != 0;
+    if (!p || !buf || !len) return FALSE;
+    DWORD r = SHL_API("kernel32", SearchPathW, DWORD, const WCHAR *, const WCHAR *, const WCHAR *, DWORD, WCHAR *, WCHAR **)(nullptr, p, nullptr, len, buf, nullptr);
+    if (r) return r < len;
+    r = SHL_API("kernel32", GetFullPathNameW, DWORD, const WCHAR *, DWORD, WCHAR *, WCHAR **)(p, len, buf, nullptr);
+    return r != 0 && r < len;
 }
 static BOOL is_system_folder(const WCHAR *p, DWORD attr)
 {
@@ -674,10 +676,11 @@ static BOOL unexpand_env(const WCHAR *p, WCHAR *buf, UINT len)
 /* ------------------------------------------------------------------ drawing */
 
 typedef struct { LONG cx, cy; } SIZE_;
-static LONG text_width(HDC dc, const WCHAR *s, size_t n)
+static LONG text_width(HDC dc, const WCHAR *s, size_t n, bool *ok = nullptr)
 {
     SIZE_ sz = { 0, 0 };
-    SHL_API("gdi32", GetTextExtentPoint32W, BOOL, HDC, const WCHAR *, int, SIZE_ *)(dc, s, (int)n, &sz);
+    BOOL r = SHL_API("gdi32", GetTextExtentPoint32W, BOOL, HDC, const WCHAR *, int, SIZE_ *)(dc, s, (int)n, &sz);
+    if (ok) *ok = r != 0;
     return sz.cx;
 }
 /* PathCompactPath: fit the path into dx pixels as "start...\file" (or "fil..." when even the file
@@ -686,11 +689,20 @@ static BOOL compact_path(HDC dc, WCHAR *p, UINT dx)
 {
     if (!dc && !p) return TRUE;
     if (!p) return FALSE;
+    size_t n = 0;
+    if (!tt_safe_cwcsnlen(p, MAXP * 4, &n) || !tt_mem_writable(p, (n + 1) * sizeof(WCHAR))) return TRUE;
+    if (!n) return TRUE;
     DWORD saved_gle = tt_get_last_error();
     HDC own = nullptr;
     if (!dc) dc = own = SHL_API("user32", GetDC, HDC, HWND)(nullptr);
-    size_t n = slen(p);
-    if (text_width(dc, p, n) > (LONG)dx) {
+    bool gdi_ok = true;
+    LONG w = text_width(dc, p, n, &gdi_ok);
+    if (!gdi_ok) {
+        if (own) SHL_API("user32", ReleaseDC, int, HWND, HDC)(nullptr, own);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (w > (LONG)dx) {
         WCHAR *file = find_file_name(p);
         wstr tail = file > p && file[-1] == '\\' ? wstr(file - 1) : wstr(file);
         wstr dots = (const WCHAR *)u"...", r;
@@ -713,7 +725,10 @@ static BOOL compact_path(HDC dc, WCHAR *p, UINT dx)
             r = f.substr(0, k) + dots;
             while (!r.empty() && text_width(dc, r.c_str(), r.size()) > (LONG)dx) r.pop_back();
         }
-        put(p, r.c_str(), r.size(), MAXP);
+        size_t cap = MAXP;
+        size_t need = r.size() + 1 < cap ? r.size() + 1 : cap;
+        if (need > n + 1 && !tt_mem_writable(p, need * sizeof(WCHAR))) cap = n + 1;
+        put(p, r.c_str(), r.size(), cap);
     }
     if (own) SHL_API("user32", ReleaseDC, int, HWND, HDC)(nullptr, own);
     tt_set_last_error(saved_gle);
@@ -722,7 +737,8 @@ static BOOL compact_path(HDC dc, WCHAR *p, UINT dx)
 /* PathCompactPathEx: at most max-1 characters, "start...\file" or "file..." */
 template <class C> static BOOL compact_path_ex(C *out, const C *src, UINT max, DWORD flags)
 {
-    if (!out || !src || flags) return FALSE;
+    (void)flags;
+    if (!out || !src) return FALSE;
     if (!max) return FALSE;
     size_t n = slen(src);
     if (n < max) { put(out, src, n, max); return TRUE; }
@@ -938,14 +954,32 @@ static WINAPI BOOL tt_PathUnExpandEnvStringsA(const char *p, char *buf, UINT len
 static WINAPI BOOL tt_PathCompactPathW(HDC dc, WCHAR *p, UINT dx) { return compact_path(dc, p, dx); }
 static WINAPI BOOL tt_PathCompactPathA(HDC dc, char *p, UINT dx)
 {
+    if (!dc && !p) return TRUE;
     if (!p) return FALSE;
+    size_t alen = 0;
+    if (!tt_safe_cstrnlen(p, MAXP * 4, &alen) || !tt_mem_writable(p, alen + 1)) return TRUE;
+    if (!alen) return TRUE;
     WCHAR w[MAXP]; wstr s = to_w(p); put(w, s.c_str(), s.size(), MAXP);
+    wstr before(w);
     BOOL r = compact_path(dc, w, dx);
-    put_a(p, w, MAXP);
+    if (r && before != w) {
+        std::string a = to_a(w);
+        size_t cap = MAXP;
+        size_t need = a.size() + 1 < cap ? a.size() + 1 : cap;
+        if (need > alen + 1 && !tt_mem_writable(p, need)) cap = alen + 1;
+        put(p, a.c_str(), a.size(), cap);
+    }
     return r;
 }
 static WINAPI void tt_PathSetDlgItemPathW(HWND d, int id, const WCHAR *p) { set_dlg_item_path(d, id, p); }
-static WINAPI void tt_PathSetDlgItemPathA(HWND d, int id, const char *p) { wstr w = to_w(p); set_dlg_item_path(d, id, p ? w.c_str() : nullptr); }
+static WINAPI void tt_PathSetDlgItemPathA(HWND d, int id, const char *p)
+{
+    if (!SHL_API("user32", GetDlgItem, HWND, HWND, int)(d, id)) return;
+    size_t n = 0;
+    if (p && !tt_safe_cstrnlen(p, MAXP * 4, &n)) return;
+    wstr w = to_w(p);
+    set_dlg_item_path(d, id, p ? w.c_str() : nullptr);
+}
 
 TT_EXPORTS("shlwapi", shlwapi_path,
     TT_X(PathFindFileNameA), TT_X(PathFindFileNameW), TT_X(PathFindExtensionA), TT_X(PathFindExtensionW),

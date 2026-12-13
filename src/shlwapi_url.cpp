@@ -828,7 +828,11 @@ template <class C> static int url_compare(const C *a, const C *b, BOOL ignore_sl
 }
 static WINAPI int tt_UrlCompareA(const char *a, const char *b, BOOL i)
 {
-    if (!a || !b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    size_t la = 0, lb = 0;
+    if (!a || !b || !tt_safe_cstrnlen(a, 0x100000, &la) || !tt_safe_cstrnlen(b, 0x100000, &lb)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     return url_compare(a, b, i);
 }
 static WINAPI int tt_UrlCompareW(const WCHAR *a, const WCHAR *b, BOOL i)
@@ -838,14 +842,16 @@ static WINAPI int tt_UrlCompareW(const WCHAR *a, const WCHAR *b, BOOL i)
 }
 static WINAPI HRESULT tt_UrlCreateFromPathW(const WCHAR *p, WCHAR *o, DWORD *n, DWORD r)
 {
-    if (!p || !o || !n || !*n || r) return E_INVALIDARG;
+    (void)r;
+    if (!p || !o || !n || !*n) return E_INVALIDARG;
     wstr s;
     HRESULT hr = create_from_path(p, s);
     return out_str(s, o, n, hr);
 }
 static WINAPI HRESULT tt_UrlCreateFromPathA(const char *p, char *o, DWORD *n, DWORD r)
 {
-    if (!p || !o || !n || !*n || r) return E_INVALIDARG;
+    (void)r;
+    if (!p || !o || !n || !*n) return E_INVALIDARG;
     if (*n > 0x7FFFFFFFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; }
     std::string s;
     HRESULT hr = create_from_path(p, s);
@@ -1007,7 +1013,7 @@ static bool one_edit(const wstr &a, const char *b)
 }
 static WINAPI HRESULT tt_UrlFixupW(const WCHAR *url, WCHAR *out, DWORD max)
 {
-    if (!url || !out || !max) return E_INVALIDARG;
+    if (!url || !out) return E_INVALIDARG;
     wstr r = url;
     HRESULT hr = S_FALSE;
     const WCHAR *colon = schr(url, ':');
@@ -1021,7 +1027,7 @@ static WINAPI HRESULT tt_UrlFixupW(const WCHAR *url, WCHAR *out, DWORD max)
                 if (one_edit(s, k)) { r = L<WCHAR>(k) + wstr(colon); hr = S_OK; break; }
         }
     }
-    if (r.size() >= max) return E_POINTER;
+    if (!max || r.size() >= max) return hr == S_OK ? E_POINTER : S_FALSE;
     put(out, r.c_str(), r.size(), max);
     return hr;
 }

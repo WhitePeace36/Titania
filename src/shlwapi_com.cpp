@@ -132,7 +132,7 @@ static WINAPI void tt_IUnknown_Set(IUnknown **pp, IUnknown *u)
 }
 static WINAPI HRESULT tt_IUnknown_SetSite(IUnknown *obj, IUnknown *site)
 {
-    if (!obj) return E_INVALIDARG;
+    if (!obj) return E_FAIL;
     return qi_call(obj, IID_IObjectWithSite_, 3 /* SetSite */, site);
 }
 static WINAPI HRESULT tt_IUnknown_GetSite(IUnknown *obj, const GUID *iid, void **out)

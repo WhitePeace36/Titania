@@ -115,6 +115,7 @@ template <class C> bool match_at(const C *p, const C *find, bool ci)
 template <class C> C *str_str(const C *s, const C *find, bool ci, size_t max = (size_t)-1)
 {
     if (!s || !find || !*find || bad_ptr(s) || bad_ptr(find)) return nullptr;
+    if (max != (size_t)-1 && max < slen(find)) return nullptr;
     int n;
     for (size_t i = 0; i < max && s[i]; i += (size_t)n) {   /* max bounds the start only */
         ch_at(s + i, &n);
@@ -162,7 +163,8 @@ template <class C> C *cpyn(C *d, const C *s, int n)
 }
 template <class C> C *dup(const C *s)
 {
-    size_t n = s ? slen(s) : 0;
+    if (!s) return nullptr;
+    size_t n = slen(s);
     C *d = (C *)tt_local_alloc((n + 1) * sizeof(C), false);
     if (!d) return nullptr;
     for (size_t i = 0; i < n; i++) d[i] = s[i];
@@ -265,7 +267,7 @@ template <class C> C strip_mnemonic(C *s)
         for (size_t i = 0; i <= n; i++) to[i] = from[i];
         return ch;
     }
-    return 0;
+    return s[0];
 }
 /* "{xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx}" exactly */
 template <class C> BOOL guid_from_string(const C *s, GUID *g)
@@ -592,8 +594,8 @@ static WINAPI BOOL tt_DoesStringRoundTripA(const char *s, char *d, int n)
     cpyn(d, s, n);
     return slen(s) < (size_t)n;
 }
-static WINAPI char tt_SHStripMneumonicA(char *s) { return strip_mnemonic(s); }
-static WINAPI WCHAR tt_SHStripMneumonicW(WCHAR *s) { return strip_mnemonic(s); }
+static WINAPI int tt_SHStripMneumonicA(char *s) { return (unsigned char)strip_mnemonic(s); }
+static WINAPI DWORD tt_SHStripMneumonicW(WCHAR *s) { return (WCHAR)strip_mnemonic(s); }
 static WINAPI BOOL tt_GUIDFromStringA(const char *s, GUID *g) { return guid_from_string(s, g); }
 static WINAPI BOOL tt_GUIDFromStringW(const WCHAR *s, GUID *g) { return guid_from_string(s, g); }
 static WINAPI int tt_SHStringFromGUIDA(const GUID *g, char *s, int n) { return string_from_guid(g, s, n); }
@@ -629,6 +631,7 @@ static int format_date_time(const FILETIME_ *ft, const DWORD *pflags, WCHAR *buf
     if (f & 9) {
         if (gtf(LOCALE_USER_DEFAULT_, f & 8 ? 0 : 2 /* TIME_NOSECONDS */, &st, nullptr, t, 128) > 0) { if (!r.empty()) r += ' '; r += t; }
     }
+    if (r.empty()) return 0;
     put(buf, r.c_str(), r.size(), cch);
     return (int)slen(buf) + 1;
 }

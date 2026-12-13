@@ -1361,3 +1361,13 @@ src/ole32_ext.cpp         ^(p3_com_450|wave_875|wave_889)\b
 src/codepage.cpp          ^(codepage|rtl|wave_875|wave_889)\b
 src/wininet.cpp           ^(wininet|wave_884|wave_889)\b
 src/wintrust_cat.cpp      ^(wintrust_cryptnet|wave_889)\b
+
+tests/wave_901.c          ^wave_901\b
+src/shlwapi.cpp           ^(shlwapi|wave_868|wave_869|wave_888|wave_901)\b
+src/shlwapi_assoc.cpp     ^(shlwapi|wave_868|wave_901)\b
+src/shlwapi_com.cpp       ^(shlwapi|wave_901)\b
+src/shlwapi_path.cpp      ^(shlwapi|wave_868|wave_901)\b
+src/shlwapi_reg.cpp       ^(shlwapi|wave_868|wave_901)\b
+src/shlwapi_str.cpp       ^(shlwapi|wave_868|wave_901)\b
+src/shlwapi_stream.cpp    ^(shlwapi|wave_901)\b
+src/shlwapi_url.cpp       ^(shlwapi|wave_868|wave_901)\b

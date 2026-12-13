@@ -648,7 +648,8 @@ static WINAPI HRESULT tt_AssocQueryKeyA(DWORD flags, int what, const char *assoc
 /* AssocIsDangerous: the high-risk extensions, or EditFlags with FTA_AlwaysUnsafe (0x20000) */
 static WINAPI BOOL tt_AssocIsDangerous(const WCHAR *assoc)
 {
-    if (!assoc || !*assoc) return FALSE;
+    if (!assoc) return FALSE;
+    if (!*assoc) return TRUE;
     const WCHAR *ext = assoc;
     if (assoc[0] != '.') {   /* a file name or path: its extension */
         const WCHAR *dot = nullptr;

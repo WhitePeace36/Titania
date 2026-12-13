@@ -325,7 +325,7 @@ static void test_path_strings(void)
     CHECK(PathCompactPathExA(a, "c:\\dir\\sub\\file.txt", 15, 0) && AEQ(a, "c:...\\file.txt"));
     CHECK(PathCompactPathExA(a, "c:\\x.txt", 9, 0) && AEQ(a, "c:\\x.txt"));
     CHECK(PathCompactPathExA(a, "c:\\dir\\longfilename.txt", 8, 0) && AEQ(a, "long...") && strlen(a) == 7);
-    CHECK(!PathCompactPathExA(a, "c:\\x", 0, 0) && !PathCompactPathExA(NULL, "c:\\x", 9, 0) && !PathCompactPathExW(w, L"c:\\x", 9, 1));
+    CHECK(!PathCompactPathExA(a, "c:\\x", 0, 0) && !PathCompactPathExA(NULL, "c:\\x", 9, 0) && PathCompactPathExW(w, L"c:\\x", 9, 1));
     CHECK(PathCompactPathExW(w, L"abcdef", 3, 0) && WEQ(w, L".."));
     CHECK(AEQ(pSkipSlashes("//host/x"), "host/x") && AEQ(pSkipSlashes("/x"), "/x") && pSkipSlashes(NULL) == NULL);
 }
@@ -540,7 +540,7 @@ static void test_str_family(void)
     CHECK(StrCatChainW(w, 4, 1, L"BeEf") == 3 && WEQ(w, L"DBe") && StrCatChainW(w, 4, 4, L"x") == 3 && StrCatChainW(w, 4, 9, L"x") == 9);
     CHECK(StrCatChainW(NULL, 0, 0, L"x") == 0 && StrCatChainW(w, 0, 0, L"x") == 0 && w[0] == 'D');
     {
-        char *d = StrDupA(NULL); CHECK(d && !d[0]); LocalFree(d);
+        CHECK(StrDupA(NULL) == NULL && StrDupW(NULL) == NULL);
         WCHAR *dw = StrDupW(L"dup"); CHECK(dw && WEQ(dw, L"dup") && LocalSize(dw) >= 8); LocalFree(dw);
     }
     strcpy(a, "--a-b--"); CHECK(StrTrimA(a, "-") && !strcmp(a, "a-b") && !StrTrimA(a, "-") && !StrTrimA(a, "") && !StrTrimA(NULL, "-"));
@@ -600,7 +600,7 @@ static void test_str_family(void)
     strcpy(a, "&File"); CHECK(pStripA(a) == 'F' && !strcmp(a, "File"));
     strcpy(a, "Save && E&xit"); CHECK(pStripA(a) == 'x' && !strcmp(a, "Save && Exit"));
     wcscpy(w, L"Open(&O)"); CHECK(pStripW(w) == 'O' && WEQ(w, L"Open"));
-    wcscpy(w, L"plain"); CHECK(pStripW(w) == 0 && WEQ(w, L"plain") && pStripW(NULL) == 0);
+    wcscpy(w, L"plain"); CHECK(pStripW(w) == L'p' && WEQ(w, L"plain") && pStripW(NULL) == 0);
     CHECK(pRoundW(L"h\x00e4", a, sizeof a) && !strcmp(a, "h\xe4") && !pRoundW(L"h\x0440", a, sizeof a) && !pRoundW(NULL, a, 4));   /* 1252 has no Cyrillic */
     CHECK(pRoundA("abc", a, sizeof a) && !strcmp(a, "abc") && !pRoundA("abcdef", a, 3));
     {
@@ -1490,7 +1490,7 @@ static void test_assoc(void)
     }
     /* AssocIsDangerous: the high-risk extensions, or FTA_AlwaysUnsafe in EditFlags */
     CHECK(pIsDangerous(L".exe") && pIsDangerous(L"C:\\dir\\b.JS") && pIsDangerous(L".ttassoc"));
-    CHECK(!pIsDangerous(L".txt") && !pIsDangerous(L"readme") && !pIsDangerous(NULL) && !pIsDangerous(L""));
+    CHECK(!pIsDangerous(L".txt") && !pIsDangerous(L"readme") && !pIsDangerous(NULL) && pIsDangerous(L""));
     /* AssocGetPerceivedType: built-in types, then PerceivedType in the registry */
     {
         PERCEIVED t; INT f; WCHAR *name;
@@ -1794,7 +1794,7 @@ static void test_streams_and_com(void)
         CHECK(pSetSite((IUnknown *)&a.ows, (IUnknown *)&b.ows) == S_OK && a.site == (IUnknown *)&b.ows);
         CHECK(pGetSite((IUnknown *)&a.ows, &IID_IUnknown, (void **)&p) == S_OK && p == (IUnknown *)&b.ows); IUnknown_Release(p);
         p = (IUnknown *)1; CHECK(pGetSite((IUnknown *)&b.ows, &IID_IUnknown, (void **)&p) == E_NOINTERFACE && p == NULL);
-        CHECK(pSetSite(NULL, NULL) == E_INVALIDARG && pGetSite(NULL, &IID_IUnknown, (void **)&p) == E_INVALIDARG);
+        CHECK(pSetSite(NULL, NULL) == E_FAIL && pGetSite(NULL, &IID_IUnknown, (void **)&p) == E_INVALIDARG);
         p = (IUnknown *)1; CHECK(pQS((IUnknown *)&a.ows, &IID_IOleCommandTarget, &IID_IOleCommandTarget, (void **)&p) == S_OK && p == (IUnknown *)&a.ct); IUnknown_Release(p);
         p = (IUnknown *)1; CHECK(pQS((IUnknown *)&b.ows, &IID_IOleCommandTarget, &IID_IUnknown, (void **)&p) == E_NOINTERFACE && p == NULL);
         CHECK(pQS(NULL, &IID_IUnknown, &IID_IUnknown, (void **)&p) == E_FAIL && p == NULL);
@@ -2677,7 +2677,7 @@ int main(int argc, char **argv)
     CHECK(StrFormatByteSizeEx(1340, 1, buf, 4) == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER));
     /* StrFormatKBSize: whole KB rounded up, thousands separator; NULL when it does not fit */
     CHECK(StrFormatKBSizeW(1, buf, MAX_PATH) == buf && WEQ(buf, L"1 KB") && StrFormatKBSizeW(1263955968, buf, MAX_PATH) && WEQ(buf, L"1,234,332 KB"));
-    CHECK(StrFormatKBSizeW(1263955968, buf, 5) == NULL);
+    CHECK(StrFormatKBSizeW(1263955968, buf, 5) == buf && WEQ(buf, L"1,23"));
     /* the ANSI forms; StrFormatByteSizeA takes a DWORD (bug: it was the 64-bit form) */
     char ab[32];
     CHECK(StrFormatByteSizeA(1340, ab, sizeof ab) == ab && !strcmp(ab, "1.30 KB"));
