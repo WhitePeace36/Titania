@@ -109,6 +109,8 @@ struct xheap {
     unsigned gen;                      /* this heap's number: a thread cache of a heap gone before is dropped */
     xheap *next_heap, *prev_heap;      /* every private heap, oldest first (GetProcessHeaps), under heaps_lock */
     xseg *spare;
+    xseg *walk_seg;                    /* cached segment for O(1) HeapWalk stepping (cleared on xseg add/unlink) */
+    BYTE walk_seg_idx;
     xseg *dead_segs;                   /* empty extra segments unlinked under h->lock, VirtualFree'd after unlock */
     lfh_slab *dead_lfh_slabs;          /* unlinked empty LFH slabs queued under h->lock, VirtualFree'd after unlock */
     lfh_state *lfh;                    /* non-NULL on the process heap: Windows LFH segregated small-size-class slabs */
@@ -373,6 +375,7 @@ static xchunk *xh_grow(xheap *h, size_t need)
     s->prev = &h->seg0; s->next = h->seg0.next;
     if (s->next) s->next->prev = s;
     h->seg0.next = s;
+    h->walk_seg = NULL;
     return xh_format(h, s, XSEG, commit_sz - XSEG - XFENCE);
 }
 /* an in-use chunk keeps `need` bytes; the rest, with a free chunk after it, becomes a free chunk */
@@ -594,6 +597,7 @@ static void xh_release(xheap *h, xchunk *c)
     xseg *s = empty ? seg : NULL;
     if (s == &h->seg0) s = NULL;   /* the heap's own segment stays */
     if (s && (h->spare || s->reserved > h->keep)) {
+        h->walk_seg = NULL;
         s->prev->next = s->next;
         if (s->next) s->next->prev = s->prev;
         s->prev = NULL;
@@ -733,9 +737,92 @@ struct lfh_state {
     lfh_slab *slabs_tail;
     lfh_slab *pool;        /* empty slabs kept for reuse (slabs_lock), linked by next_avail */
     uint32_t npool;
+    lfh_slab **slab_set;   /* host-side open-addressed active-slab table (slabs_lock, unforgeable O(1) lookup) */
+    uint32_t slab_set_cap; /* power of 2 */
+    uint32_t slab_set_len;
+    bool slab_set_incomplete;
     lfh_class cls[LFH_NCLASSES];
 };
 static const uint32_t LFH_POOL_MAX = 32;   /* 2 MiB */
+
+static inline uint32_t lfh_slab_hash(const lfh_slab *s, uint32_t mask)
+{
+    uint64_t v = (uint64_t)(uintptr_t)s >> 16;
+    v ^= v >> 17;
+    v *= 0xbf58476d1ce4e5b9ull;
+    v ^= v >> 31;
+    return (uint32_t)v & mask;
+}
+static void lfh_slab_set_insert(lfh_state *lfh, lfh_slab *s)   /* slabs_lock held */
+{
+    if (!lfh->slab_set_cap || (uint64_t)(lfh->slab_set_len + 1) * 4 > (uint64_t)lfh->slab_set_cap * 3) {
+        uint32_t old_cap = lfh->slab_set_cap;
+        uint32_t new_cap = old_cap ? old_cap * 2 : (uint32_t)(4096u / sizeof(lfh_slab *));
+        if (new_cap <= old_cap || new_cap > (1u << 26)) { lfh->slab_set_incomplete = true; return; }
+        lfh_slab **nt = (lfh_slab **)mmap(NULL, (size_t)new_cap * sizeof(lfh_slab *),
+                                          PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (nt == MAP_FAILED) { lfh->slab_set_incomplete = true; return; }
+        uint32_t nmask = new_cap - 1;
+        if (lfh->slab_set) {
+            for (uint32_t k = 0; k < old_cap; k++) {
+                if (lfh_slab *e = lfh->slab_set[k]) {
+                    uint32_t i = lfh_slab_hash(e, nmask);
+                    while (nt[i]) i = (i + 1) & nmask;
+                    nt[i] = e;
+                }
+            }
+            munmap(lfh->slab_set, (size_t)old_cap * sizeof(lfh_slab *));
+        }
+        lfh->slab_set = nt;
+        lfh->slab_set_cap = new_cap;
+    }
+    if (lfh->slab_set_len + 1 >= lfh->slab_set_cap) { lfh->slab_set_incomplete = true; return; }
+    uint32_t mask = lfh->slab_set_cap - 1;
+    uint32_t i = lfh_slab_hash(s, mask);
+    while (lfh->slab_set[i]) {
+        if (lfh->slab_set[i] == s) return;
+        i = (i + 1) & mask;
+    }
+    lfh->slab_set[i] = s;
+    lfh->slab_set_len++;
+}
+static void lfh_slab_set_remove(lfh_state *lfh, lfh_slab *s)   /* slabs_lock held */
+{
+    if (!lfh->slab_set || !lfh->slab_set_cap) return;
+    uint32_t mask = lfh->slab_set_cap - 1;
+    uint32_t i = lfh_slab_hash(s, mask);
+    while (lfh->slab_set[i]) {
+        if (lfh->slab_set[i] == s) {
+            lfh->slab_set_len--;
+            uint32_t hole = i;
+            for (uint32_t j = (hole + 1) & mask; lfh->slab_set[j]; j = (j + 1) & mask) {
+                uint32_t h = lfh_slab_hash(lfh->slab_set[j], mask);
+                if (((j - h) & mask) >= ((j - hole) & mask)) {
+                    lfh->slab_set[hole] = lfh->slab_set[j];
+                    hole = j;
+                }
+            }
+            lfh->slab_set[hole] = NULL;
+            return;
+        }
+        i = (i + 1) & mask;
+    }
+}
+static bool lfh_slab_set_contains(const lfh_state *lfh, const lfh_slab *cand)   /* slabs_lock held */
+{
+    if (lfh->slab_set && lfh->slab_set_cap) {
+        uint32_t mask = lfh->slab_set_cap - 1;
+        uint32_t i = lfh_slab_hash(cand, mask);
+        while (lfh_slab *cur = lfh->slab_set[i]) {
+            if (cur == cand) return true;
+            i = (i + 1) & mask;
+        }
+        if (!lfh->slab_set_incomplete) return false;
+    }
+    for (lfh_slab *t = lfh->slabs_head; t; t = t->next_all)
+        if (t == cand) return true;
+    return false;
+}
 
 static inline size_t lfh_slab_sig(const lfh_slab *s) { return (size_t)0x4C4648534C414253ull ^ (size_t)(uintptr_t)s; }
 static inline lfh_slab *lfh_slab_of(const void *p) { return (lfh_slab *)((uintptr_t)p & ~(uintptr_t)(LFH_SLAB_SIZE - 1)); }
@@ -826,6 +913,7 @@ static __attribute__((noinline, cold)) void lfh_unlink_slabs(lfh_state *lfh, lfh
 {
     pthread_mutex_lock(&lfh->slabs_lock);
     for (lfh_slab *s = dead; s; s = s->next_avail) {
+        lfh_slab_set_remove(lfh, s);
         if (s->prev_all) s->prev_all->next_all = s->next_all; else lfh->slabs_head = s->next_all;
         if (s->next_all) s->next_all->prev_all = s->prev_all; else lfh->slabs_tail = s->prev_all;
         s->prev_all = s->next_all = NULL;
@@ -989,6 +1077,7 @@ retry:
     ns->next_all = NULL;
     if (lfh->slabs_tail) lfh->slabs_tail->next_all = ns; else lfh->slabs_head = ns;
     lfh->slabs_tail = ns;
+    lfh_slab_set_insert(lfh, ns);
     pthread_mutex_unlock(&lfh->slabs_lock);
 
     if (ns->capacity > 1) {
@@ -1232,6 +1321,10 @@ static void xheap_destroy(xheap *h)
     if (h->next_heap) h->next_heap->prev_heap = h->prev_heap; else heaps_last = h->prev_heap;
     for (xseg *s = h->seg0.next, *n; s; s = n) { n = s->next; tt_virtual_free(s, 0, MEM_RELEASE); }
     for (xseg *s = h->dead_segs, *n; s; s = n) { n = s->next; tt_virtual_free(s, 0, MEM_RELEASE); }
+    if (h->lfh) {
+        if (h->lfh->slab_set) munmap(h->lfh->slab_set, (size_t)h->lfh->slab_set_cap * sizeof(lfh_slab *));
+        munmap(h->lfh, (sizeof(lfh_state) + 4095u) & ~(size_t)4095u);
+    }
     pthread_mutex_destroy(&h->lock); pthread_mutex_destroy(&h->inner);
     tt_virtual_free(h, 0, MEM_RELEASE);   /* the heap itself */
     pthread_mutex_unlock(&heaps_lock);
@@ -1258,10 +1351,23 @@ static bool xh_check(xheap *h)
     }
     return true;
 }
-/* the segment that holds address a (lock held) */
-static xseg *xh_seg_of(xheap *h, const void *a)
+/* O(1) cached xseg check and full-list fallback with 0-based region index (lock held) */
+static inline xseg *xh_seg_match_cached(xheap *h, const void *a, BYTE *idx_out)
 {
-    for (xseg *s = &h->seg0; s; s = s->next) if ((uintptr_t)a - (uintptr_t)s < s->size) return s;
+    if (xseg *w = h->walk_seg; w && (uintptr_t)a - (uintptr_t)w < w->size) { *idx_out = h->walk_seg_idx; return w; }
+    return NULL;
+}
+static xseg *xh_seg_of_idx(xheap *h, const void *a, BYTE *idx_out)
+{
+    BYTE idx = 0;
+    for (xseg *s = &h->seg0; s; s = s->next, idx++) {
+        if ((uintptr_t)a - (uintptr_t)s < s->size) {
+            h->walk_seg = s;
+            h->walk_seg_idx = idx;
+            *idx_out = idx;
+            return s;
+        }
+    }
     return NULL;
 }
 extern "C" const int32_t __start_tt_peek_table[], __stop_tt_peek_table[];
@@ -1865,6 +1971,16 @@ static void lfh_walk_slot(lfh_slab *s, uint32_t slot_idx, BYTE reg_idx, PROCESS_
     e->wFlags = busy ? PROCESS_HEAP_ENTRY_BUSY_ : 0;
     memset(&e->Block, 0, sizeof e->Block);
 }
+/* O(1) host-side LFH slab lookup (zero guest reads); returns slab with h->lfh->slabs_lock held, or NULL. */
+static lfh_slab *lfh_walk_lookup(xheap *h, const void *lpData)
+{
+    lfh_slab *cand = lfh_slab_of(lpData);
+    if (!cand) return NULL;
+    pthread_mutex_lock(&h->lfh->slabs_lock);
+    if (lfh_slab_set_contains(h->lfh, cand)) return cand;
+    pthread_mutex_unlock(&h->lfh->slabs_lock);
+    return NULL;
+}
 static WINAPI BOOL tt_HeapWalk(HANDLE heap, PROCESS_HEAP_ENTRY_ *e)
 {
     if (!e) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1872,61 +1988,74 @@ static WINAPI BOOL tt_HeapWalk(HANDLE heap, PROCESS_HEAP_ENTRY_ *e)
     if (!h) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     xh_held taken = xh_enter(h);
     DWORD err = 0;
-    if (!e->lpData) { xh_consolidate(h); xh_walk_region(h, &h->seg0, 0, e); }
-    else if (xseg *s = xh_seg_of(h, e->lpData)) {
-        BYTE idx = 0;
-        for (xseg *t = &h->seg0; t != s; t = t->next) idx++;
-        xchunk *c = (e->wFlags & PROCESS_HEAP_REGION_) ? xh_first(s, h) : xh_next(xh_chunk(e->lpData));
-        if (!(e->wFlags & PROCESS_HEAP_REGION_) && ((uint8_t *)c <= (uint8_t *)e->lpData || c > xh_fence(s))) err = ERROR_INVALID_PARAMETER;   /* no block of ours */
-        else if (c != xh_fence(s)) xh_walk_block(c, idx, e);
-        else if (s->next) xh_walk_region(h, s->next, (BYTE)(idx + 1), e);
-        else if (h->lfh) {
-            pthread_mutex_lock(&h->lfh->slabs_lock);
-            if (h->lfh->slabs_head) lfh_walk_region(h->lfh->slabs_head, (BYTE)(idx + 1), e);
-            else err = ERROR_NO_MORE_ITEMS;
-            pthread_mutex_unlock(&h->lfh->slabs_lock);
-        } else err = ERROR_NO_MORE_ITEMS;
-    } else if (h->lfh) {
-        BYTE base_idx = 0;
-        for (xseg *t = &h->seg0; t; t = t->next) base_idx++;
-        pthread_mutex_lock(&h->lfh->slabs_lock);
-        lfh_slab *s = NULL;
-        BYTE slab_idx = 0;
-        for (lfh_slab *t = h->lfh->slabs_head; t; t = t->next_all, slab_idx++) {
-            if ((uintptr_t)e->lpData - (uintptr_t)t < LFH_SLAB_SIZE) { s = t; break; }
-        }
-        if (!s) err = ERROR_INVALID_PARAMETER;
-        else {
-            lfh_class *c = &h->lfh->cls[s->cls];
-            pthread_mutex_lock(&c->lock);
-            uint32_t next_slot = 0;
-            if (e->wFlags & PROCESS_HEAP_REGION_) {
-                next_slot = 0;
-            } else {
-                uintptr_t start = (uintptr_t)s + LFH_SLAB_HDR + LFH_SLOT_HDR;
-                if ((uintptr_t)e->lpData < start) err = ERROR_INVALID_PARAMETER;
-                else {
-                    uintptr_t off = (uintptr_t)e->lpData - start;
-                    if (off % s->stride != 0 || (off / s->stride) >= s->capacity) err = ERROR_INVALID_PARAMETER;
-                    else next_slot = (uint32_t)(off / s->stride) + 1;
+    BYTE idx = 0;
+    if (!e->lpData) {
+        xh_consolidate(h);
+        xh_walk_region(h, &h->seg0, 0, e);
+        h->walk_seg = &h->seg0;
+        h->walk_seg_idx = 0;
+    } else {
+        xseg *seg = xh_seg_match_cached(h, e->lpData, &idx);
+        lfh_slab *s = (!seg && h->lfh) ? lfh_walk_lookup(h, e->lpData) : NULL;
+        if (!seg && !s) seg = xh_seg_of_idx(h, e->lpData, &idx);
+        if (s) {
+            if (s->cls >= LFH_NCLASSES || s->stride < LFH_SLOT_HDR) err = ERROR_INVALID_PARAMETER;
+            else {
+                lfh_class *c = &h->lfh->cls[s->cls];
+                pthread_mutex_lock(&c->lock);
+                uint32_t next_slot = 0;
+                if (!(e->wFlags & PROCESS_HEAP_REGION_)) {
+                    uintptr_t start = (uintptr_t)s + LFH_SLAB_HDR + LFH_SLOT_HDR;
+                    if ((uintptr_t)e->lpData < start) err = ERROR_INVALID_PARAMETER;
+                    else {
+                        uintptr_t off = (uintptr_t)e->lpData - start;
+                        if (off % s->stride != 0 || (off / s->stride) >= s->capacity) err = ERROR_INVALID_PARAMETER;
+                        else next_slot = (uint32_t)(off / s->stride) + 1;
+                    }
                 }
+                if (!err) {
+                    BYTE reg_idx = e->iRegionIndex;
+                    if (next_slot < s->bump) {
+                        lfh_walk_slot(s, next_slot, reg_idx, e);
+                        pthread_mutex_unlock(&c->lock);
+                    } else {
+                        lfh_slab *nxt = s->next_all;
+                        pthread_mutex_unlock(&c->lock);
+                        if (nxt) lfh_walk_region(nxt, (BYTE)(reg_idx + 1), e);
+                        else err = ERROR_NO_MORE_ITEMS;
+                    }
+                } else {
+                    pthread_mutex_unlock(&c->lock);
+                }
+            }
+            pthread_mutex_unlock(&h->lfh->slabs_lock);
+        } else if (seg) {
+            xchunk *c = NULL;
+            if (e->wFlags & PROCESS_HEAP_REGION_) {
+                c = xh_first(seg, h);
+            } else if ((uintptr_t)e->lpData < (uintptr_t)xh_first(seg, h) + XHDR
+                       || (uintptr_t)e->lpData >= (uintptr_t)xh_fence(seg)
+                       || ((uintptr_t)e->lpData & 15)) {
+                err = ERROR_INVALID_PARAMETER;
+            } else {
+                c = xh_next(xh_chunk(e->lpData));
+                if ((uint8_t *)c <= (uint8_t *)e->lpData || c > xh_fence(seg)) err = ERROR_INVALID_PARAMETER;
             }
             if (!err) {
-                if (next_slot < s->bump) {
-                    lfh_walk_slot(s, next_slot, (BYTE)(base_idx + slab_idx), e);
-                    pthread_mutex_unlock(&c->lock);
-                } else {
-                    lfh_slab *nxt = s->next_all;
-                    pthread_mutex_unlock(&c->lock);
-                    if (nxt) lfh_walk_region(nxt, (BYTE)(base_idx + slab_idx + 1), e);
+                if (c != xh_fence(seg)) xh_walk_block(c, idx, e);
+                else if (seg->next) {
+                    xh_walk_region(h, seg->next, (BYTE)(idx + 1), e);
+                    h->walk_seg = seg->next;
+                    h->walk_seg_idx = (BYTE)(idx + 1);
+                } else if (h->lfh) {
+                    pthread_mutex_lock(&h->lfh->slabs_lock);
+                    if (h->lfh->slabs_head) lfh_walk_region(h->lfh->slabs_head, (BYTE)(idx + 1), e);
                     else err = ERROR_NO_MORE_ITEMS;
-                }
-            } else {
-                pthread_mutex_unlock(&c->lock);
+                    pthread_mutex_unlock(&h->lfh->slabs_lock);
+                } else err = ERROR_NO_MORE_ITEMS;
             }
-        }
-        pthread_mutex_unlock(&h->lfh->slabs_lock);
-    } else err = ERROR_INVALID_PARAMETER;
+        } else err = ERROR_INVALID_PARAMETER;
+    }
     xh_leave(h, taken);
     if (err) { tt_set_last_error(err); return FALSE; }
     return TRUE;

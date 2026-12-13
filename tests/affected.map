@@ -1243,7 +1243,7 @@ src/crypt_cmsg_param.cpp  ^(crypt32|wave_884)\b
 src/crypt_msg.cpp         ^(crypt32|wintrust_cryptnet|wave_884)\b
 
 tests/wave_886a.c         ^wave_886a\b
-src/kernel32_heap.cpp     ^(heapexec|k32conf_584|wave_886a)\b
+src/kernel32_heap.cpp     ^(heapexec|k32conf_584|wave_886a|wave_895)\b
 src/winspool.cpp          ^(printing|p3_ui_print_449|wave_886a)\b
 src/winmm_driver.cpp      ^(winmm|wave_886a)\b
 src/winmm_timer.cpp       ^(winmm|wave_883|wave_886a)\b
@@ -1327,3 +1327,5 @@ src/shfileinfo.cpp        ^(p3_shell32_444|shelllink|wave_869|wave_888)\b
 src/shlwapi.cpp           ^(shlwapi|wave_869|wave_888)\b
 src/stdctrls.cpp          ^(user32_585|combobox|wave_888)\b
 src/user32_xproc.cpp      ^(xwindow|user32_585|wave_888)\b
+
+tests/wave_895.c          ^wave_895\b
