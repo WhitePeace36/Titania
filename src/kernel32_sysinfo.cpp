@@ -196,6 +196,7 @@ static NTSTATUS verify_version(const OSVERSIONINFOEXW_ *v, DWORD types, ULONGLON
 }
 static WINAPI BOOL tt_VerifyVersionInfoW(OSVERSIONINFOEXW_ *v, DWORD types, ULONGLONG mask)
 {
+    if (v && types && !mask) { tt_set_last_error(1150 /* ERROR_OLD_WIN_VERSION */); return FALSE; }
     NTSTATUS st = verify_version(v, types, mask);
     if (st) { tt_set_last_error(st == (NTSTATUS)0xC0000059 ? 1150 /* ERROR_OLD_WIN_VERSION */ : 160 /* ERROR_BAD_ARGUMENTS */); return FALSE; }
     return TRUE;

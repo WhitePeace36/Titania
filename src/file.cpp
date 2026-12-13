@@ -1734,15 +1734,20 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
                                        false, false, false, false, false, false, false, false, true, true };
     static const DWORD min_size[25] = { 40, 24, 8, 0, 0, 0, 0, 32 /* Stream */, 16 /* Compression */, 8 /* AttributeTag */,
                                         104 /* IdBothDir */, 104 /* IdBothDirRestart */, 0, 116 /* RemoteProtocol */,
-                                        68 /* FullDir */, 68 /* FullDirRestart */, 0, 4 /* Alignment */, 24 /* IdInfo */,
-                                        96 /* IdExtdDir */, 96 /* IdExtdDirRestart */, 0, 0, 0, 0 };
+                                        68 /* FullDir */, 68 /* FullDirRestart */, 28 /* Storage */, 4 /* Alignment */, 24 /* IdInfo */,
+                                        96 /* IdExtdDir */, 96 /* IdExtdDirRestart */, 0, 0, 4 /* CaseSensitive */, 8 /* NormalizedName */ };
     if (cls < 0 || cls >= 25 || set_only[cls]) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (min_size[cls] && size < min_size[cls]) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
     tt::Ref o = file_handle(h); int fd = o ? o->u.file.fd : -1;
     if (o && (cls == 10 || cls == 11 || cls == 14 || cls == 15 || cls == 19 || cls == 20)) { /* FileFull/IdBoth/IdExtdDirectory(Restart)Info */
         extern bool tt_pipe_is_dir(const tt_object *o);
+        if (o->u.file.pipe && !tt_pipe_is_dir(o.get())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (fd < 0 && !tt_pipe_is_dir(o.get())) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         if (!buf || !tt_mem_writable(buf, size)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        if (fd >= 0) {
+            struct stat dst;
+            if (fstat(fd, &dst) || !S_ISDIR(dst.st_mode)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        }
         typedef NTSTATUS (WINAPI *qdf_t)(HANDLE, HANDLE, void *, void *, void *, void *, ULONG, int, BOOLEAN, void *, BOOLEAN);
         static void *s_qdf;
         auto qdf = (qdf_t)tt_cached_builtin(&s_qdf, "ntdll", "NtQueryDirectoryFile");
@@ -1774,7 +1779,7 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         uint8_t *b = ((uint8_t*)buf);
         *(LONGLONG *)b = (st.st_blocks * 512); *(LONGLONG *)(b + 8) = st.st_size; *(DWORD *)(b + 16) = (DWORD)st.st_nlink;
         extern bool tt_share_delete_pending(tt_object *o); b[20] = tt_share_delete_pending(o.get()); b[21] = S_ISDIR(st.st_mode);
-    } else if (cls == 2 && size >= 8) {    /* FileNameInfo */
+    } else if ((cls == 2 || cls == 24) && size >= 8) { /* FileNameInfo / FileNormalizedNameInfo */
         char *wp = fp ? tt_unix_to_win(fp) : strdup("\\");
         char *np = wp[1] == ':' ? wp + 2 : wp;
         WCHAR *w = tt_u2w(np, -1); size_t l = tt_wcslen(w) * 2;
@@ -1784,8 +1789,13 @@ static WINAPI BOOL tt_GetFileInformationByHandleEx(HANDLE h, int cls, void *buf,
         free(w); free(wp);
     } else if (cls == 9) {                 /* FileAttributeTagInfo: the reparse tag of a link opened as itself, else 0 */
         ((DWORD *)buf)[0] = attrs_from_stat(&st, fp) | rp; ((DWORD *)buf)[1] = rp ? TT_REPARSE_TAG_SYMLINK : 0;
+    } else if (cls == 16) {                /* FileStorageInfo */
+        static const DWORD si[7] = { 512, 4096, 4096, 4096, 3 /* ALIGNED_DEVICE | PARTITION_ALIGNED_ON_DEVICE */, 0, 0 };
+        memcpy(buf, si, sizeof si);
     } else if (cls == 18 && size >= 24) {  /* FileIdInfo */
         memset(buf, 0, 24); *(ULONGLONG *)buf = tt_fp::volume_serial(st.st_dev, o->u.file.fd, fp); *(ULONGLONG *)((uint8_t *)buf + 8) = st.st_ino;
+    } else if (cls == 23) {                /* FileCaseSensitiveInfo */
+        *(DWORD *)buf = 0;
     } else if (cls == 7) {                 /* FileStreamInfo: a file's one unnamed data stream; a directory has none */
         static const char16_t name[] = u"::$DATA";
         if (S_ISDIR(st.st_mode)) { ok = FALSE; tt_set_last_error(38 /* ERROR_HANDLE_EOF */); }

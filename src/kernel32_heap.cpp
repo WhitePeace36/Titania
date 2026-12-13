@@ -1736,6 +1736,7 @@ static WINAPI DWORD tt_GetProcessHeaps(DWORD n, HANDLE *hs);
  * HeapEnableTerminationOnCorruption (1): process-wide, the handle is ignored and it cannot be turned off.
  * HeapOptimizeResources (3): HEAP_OPTIMIZE_RESOURCES_INFORMATION { Version 1, Flags } (exactly 8 bytes) compacts
  * the heap, or the process heap for a NULL handle. Other classes: ignored, TRUE (Windows 10.0.26100) */
+static bool g_heap_term_on_corrupt = TT_64 ? true : false;
 static WINAPI BOOL tt_HeapSetInformation(HANDLE h, int c, void *i, SIZE_T l)
 {
     switch (c) {
@@ -1749,7 +1750,7 @@ static WINAPI BOOL tt_HeapSetInformation(HANDLE h, int c, void *i, SIZE_T l)
         heap_compat_set(h, 2u);
         return TRUE;
     }
-    case 1: return TRUE;
+    case 1: __atomic_store_n(&g_heap_term_on_corrupt, true, __ATOMIC_RELAXED); return TRUE;
     case 3: {
         if (l != 8 || !i || ((ULONG *)i)[0] != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         if (h && !xheap_lookup(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
@@ -2201,6 +2202,7 @@ static WINAPI NTSTATUS tt_RtlQueryHeapInformation(HANDLE h, ULONG cls, void *inf
 {
     NTSTATUS pst = 0;
     if (cls == 0 /* HeapCompatibilityInformation */) {
+        if (!h) return (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION: Win11 dereferences HeapHandle */
         xheap *x = xheap_lookup(h);
         if (!x) return (NTSTATUS)0xC0000008;
         if (sz_out && !tt_probe_write_val(sz_out, (SIZE_T)sizeof(ULONG), &pst)) return pst;
@@ -2213,6 +2215,23 @@ static WINAPI NTSTATUS tt_RtlQueryHeapInformation(HANDLE h, ULONG cls, void *inf
         pthread_mutex_unlock(&g_heap_meta_lock);
         if (!tt_probe_write_val((ULONG *)info, val, &pst)) return pst;
         return 0;
+    }
+    if (cls == 1 /* HeapEnableTerminationOnCorruption */) {
+        if (sz_out && !tt_probe_write_val(sz_out, (SIZE_T)sizeof(ULONG), &pst)) return pst;
+        if (sz_in < sizeof(ULONG)) return (NTSTATUS)0xC0000023; /* STATUS_BUFFER_TOO_SMALL */
+        if (!info) return (NTSTATUS)0xC0000005;
+        ULONG val = __atomic_load_n(&g_heap_term_on_corrupt, __ATOMIC_RELAXED) ? 1u : 0u;
+        if (!tt_probe_write_val((ULONG *)info, val, &pst)) return pst;
+        return 0;
+    }
+    if (cls == 2 /* HeapExtendedInformation */) {
+        const SIZE_T need = TT_64 ? 80u : 52u;
+        if (!info || sz_in < need) return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
+        HANDLE proc = NULL;
+        if (!tt_probe_read_val((const HANDLE *)info, &proc, &pst)) return pst;
+        if (!proc || (proc != (HANDLE)(LONG_PTR)-1 && !tt::handle(proc, TT_OBJ_PROCESS)))
+            return (NTSTATUS)0xC0000008; /* STATUS_INVALID_HANDLE */
+        return (NTSTATUS)0xC0000003;
     }
     return (NTSTATUS)0xC0000003; /* STATUS_INVALID_INFO_CLASS */
 }
@@ -2243,7 +2262,7 @@ static WINAPI NTSTATUS tt_RtlSetHeapInformation(HANDLE h, ULONG cls, void *info,
         heap_compat_set(h, 2u);
         return 0;
     }
-    if (cls == 1 /* HeapEnableTerminationOnCorruption */) return 0;
+    if (cls == 1 /* HeapEnableTerminationOnCorruption */) { __atomic_store_n(&g_heap_term_on_corrupt, true, __ATOMIC_RELAXED); return 0; }
     return 0;
 }
 

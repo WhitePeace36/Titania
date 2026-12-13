@@ -797,7 +797,13 @@ int tt_nls_info(const tt_nls_locale *l, DWORD type, WCHAR *buf, int len)
         memcpy(buf, &n, sizeof n);
         return need;
     }
-    size_t n = t == 0x58 ? 16 : tt_wcslen(v);
+    if (t == 0x58) {   /* LOCALE_FONTSIGNATURE: 16-WCHAR binary LOCALESIGNATURE (no NUL terminator) */
+        if (!len) return 16;
+        if (len < 16) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+        memcpy(buf, v, 16 * sizeof(WCHAR));
+        return 16;
+    }
+    size_t n = tt_wcslen(v);
     if (!len) return (int)n + 1;
     if ((size_t)len < n + 1) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     memcpy(buf, v, n * sizeof(WCHAR)); buf[n] = 0;

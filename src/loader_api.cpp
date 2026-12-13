@@ -563,7 +563,7 @@ void tt_trace_builtin_probe(const char *api, const void *addr, const void *calle
  * the module for good */
 static BOOL module_handle_ex(DWORD flags, const void *name, bool wide, HMODULE *out, const void *caller)
 {
-    if (!out || (flags & ~7u) || (flags & 3) == 3) {
+    if (!out || (flags & ~7u) || (flags & 3) == 3 || ((flags & 4) && !name)) {
         if (out && tt_mem_writable(out, sizeof *out)) *out = NULL;
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;

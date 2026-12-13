@@ -980,7 +980,12 @@ static WINAPI UINT tt_GetDriveTypeW(LPCWSTR r)
         r = cur;
     }
     const WCHAR *p = r;
-    if (p[0] == '\\' && p[1] == '\\' && (p[2] == '?' || p[2] == '.') && p[3] == '\\') p += 4;
+    if (p[0] == '\\' && p[1] == '\\' && (p[2] == '?' || p[2] == '.') && p[3] == '\\') {
+        p += 4;
+        if ((p[0] | 0x20) == 'p' && (p[1] | 0x20) == 'i' && (p[2] | 0x20) == 'p' && (p[3] | 0x20) == 'e' &&
+            (p[4] == '\\' || p[4] == '/') && !p[5])
+            return 0;   /* DRIVE_UNKNOWN: \\.\pipe\ is a valid NPFS root */
+    }
     WCHAR here[4];
     if ((p[0] == '\\' || p[0] == '/') && !p[1]) {   /* the current drive's root */
         DWORD n = tt_GetCurrentDirectoryW(MAX_PATH * 4, cur);

@@ -230,11 +230,12 @@ int main(void)
             void *k = (void *)GetProcAddress(GetModuleHandleA("kernel32.dll"), pol[i].name);
             if (pol[i].k32 ? !k : k != NULL) { printf("FAIL kernel32!%s export\n", pol[i].name); fails++; }
             if (!f) continue;
-            HANDLE toks[] = { (HANDLE)(LONG_PTR)-6, (HANDLE)(LONG_PTR)-4, NULL };
-            for (int t = 0; t < 3; t++) {
+            HANDLE toks[] = { (HANDLE)(LONG_PTR)-6, (HANDLE)(LONG_PTR)-4 };
+            for (int t = 0; t < 2; t++) {
                 int v = 0x7fffffff;
                 if (f(toks[t], &v) != ERROR_SUCCESS || v != 0) { printf("FAIL %s token %d: %d\n", pol[i].name, t, v); fails++; }
             }
+            { int v = 0x7fffffff; CHECK(f(NULL, &v) == ERROR_INVALID_PARAMETER && v == 0x7fffffff); }
             CHECK(f(NULL, NULL) == ERROR_INVALID_PARAMETER);
         }
     }
@@ -261,7 +262,7 @@ int main(void)
             int v = -1;
             CHECK(AppPolicyGetClrCompat((HANDLE)(LONG_PTR)-6 /* GetCurrentThreadEffectiveToken */, &v) == ERROR_SUCCESS && v == 1);
             v = -1;
-            CHECK(AppPolicyGetClrCompat(NULL, &v) == ERROR_SUCCESS && v == 1);
+            CHECK(AppPolicyGetClrCompat(NULL, &v) == ERROR_INVALID_PARAMETER && v == -1);
             HANDLE tok = NULL;
             CHECK(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok));
             v = 0x7fffffff;

@@ -2921,6 +2921,25 @@ static WINAPI BOOL tt_QueryMemoryResourceNotification(HANDLE h, BOOL *state)
 /* ------------------------------------------------------------------ extended processor state (XState) */
 /* InitializeContext and the rest of the XState layer: ntdll_rtl_ext.cpp */
 #define CONTEXT_XSTATE_ (CONTEXT_ARCH | 0x40)
+static void copy_context_fields(CONTEXT *d, const CONTEXT *s, DWORD f)
+{
+#ifdef __x86_64__
+    if (f & 1) { d->SegCs = s->SegCs; d->SegSs = s->SegSs; d->EFlags = s->EFlags; d->Rsp = s->Rsp; d->Rip = s->Rip; }
+    if (f & 2) {
+        d->Rax = s->Rax; d->Rcx = s->Rcx; d->Rdx = s->Rdx; d->Rbx = s->Rbx; d->Rbp = s->Rbp; d->Rsi = s->Rsi; d->Rdi = s->Rdi;
+        d->R8 = s->R8; d->R9 = s->R9; d->R10 = s->R10; d->R11 = s->R11; d->R12 = s->R12; d->R13 = s->R13; d->R14 = s->R14; d->R15 = s->R15;
+    }
+    if (f & 4) { d->SegDs = s->SegDs; d->SegEs = s->SegEs; d->SegFs = s->SegFs; d->SegGs = s->SegGs; }
+    if (f & 8) { memcpy(&d->FltSave, &s->FltSave, sizeof d->FltSave); d->MxCsr = s->MxCsr; }
+#else
+    if (f & 1) { d->SegCs = s->SegCs; d->SegSs = s->SegSs; d->EFlags = s->EFlags; d->Esp = s->Esp; d->Eip = s->Eip; d->Ebp = s->Ebp; }
+    if (f & 2) { d->Eax = s->Eax; d->Ecx = s->Ecx; d->Edx = s->Edx; d->Ebx = s->Ebx; d->Esi = s->Esi; d->Edi = s->Edi; }
+    if (f & 4) { d->SegDs = s->SegDs; d->SegEs = s->SegEs; d->SegFs = s->SegFs; d->SegGs = s->SegGs; }
+    if (f & 8) memcpy(&d->FloatSave, &s->FloatSave, sizeof d->FloatSave);
+    if (f & 0x20) memcpy(d->ExtendedRegisters, s->ExtendedRegisters, sizeof d->ExtendedRegisters);
+#endif
+    if (f & 0x10) { d->Dr0 = s->Dr0; d->Dr1 = s->Dr1; d->Dr2 = s->Dr2; d->Dr3 = s->Dr3; d->Dr6 = s->Dr6; d->Dr7 = s->Dr7; }
+}
 /* copies the parts named by flags (CONTROL 1, INTEGER 2, SEGMENTS 4, FLOATING_POINT 8, DEBUG 0x10) */
 static WINAPI BOOL tt_CopyContext(CONTEXT *d, DWORD flags, const CONTEXT *s)
 {
@@ -2940,23 +2959,7 @@ static WINAPI BOOL tt_CopyContext(CONTEXT *d, DWORD flags, const CONTEXT *s)
         NTSTATUS st = tt_xstate_copy_context(d, flags, (CONTEXT *)s);
         return st ? set_error_ret(st == (NTSTATUS)0x80000005 ? ERROR_MORE_DATA : st == (NTSTATUS)0xC00000BB ? ERROR_NOT_SUPPORTED : ERROR_INVALID_PARAMETER, FALSE) : TRUE;
     }
-    DWORD f = eff & ~(DWORD)CONTEXT_ARCH;
-#ifdef __x86_64__
-    if (f & 1) { d->SegCs = s->SegCs; d->SegSs = s->SegSs; d->EFlags = s->EFlags; d->Rsp = s->Rsp; d->Rip = s->Rip; }
-    if (f & 2) {
-        d->Rax = s->Rax; d->Rcx = s->Rcx; d->Rdx = s->Rdx; d->Rbx = s->Rbx; d->Rbp = s->Rbp; d->Rsi = s->Rsi; d->Rdi = s->Rdi;
-        d->R8 = s->R8; d->R9 = s->R9; d->R10 = s->R10; d->R11 = s->R11; d->R12 = s->R12; d->R13 = s->R13; d->R14 = s->R14; d->R15 = s->R15;
-    }
-    if (f & 4) { d->SegDs = s->SegDs; d->SegEs = s->SegEs; d->SegFs = s->SegFs; d->SegGs = s->SegGs; }
-    if (f & 8) { memcpy(&d->FltSave, &s->FltSave, sizeof d->FltSave); d->MxCsr = s->MxCsr; }
-#else
-    if (f & 1) { d->SegCs = s->SegCs; d->SegSs = s->SegSs; d->EFlags = s->EFlags; d->Esp = s->Esp; d->Eip = s->Eip; d->Ebp = s->Ebp; }
-    if (f & 2) { d->Eax = s->Eax; d->Ecx = s->Ecx; d->Edx = s->Edx; d->Ebx = s->Ebx; d->Esi = s->Esi; d->Edi = s->Edi; }
-    if (f & 4) { d->SegDs = s->SegDs; d->SegEs = s->SegEs; d->SegFs = s->SegFs; d->SegGs = s->SegGs; }
-    if (f & 8) memcpy(&d->FloatSave, &s->FloatSave, sizeof d->FloatSave);
-    if (f & 0x20) memcpy(d->ExtendedRegisters, s->ExtendedRegisters, sizeof d->ExtendedRegisters);
-#endif
-    if (f & 0x10) { d->Dr0 = s->Dr0; d->Dr1 = s->Dr1; d->Dr2 = s->Dr2; d->Dr3 = s->Dr3; d->Dr6 = s->Dr6; d->Dr7 = s->Dr7; }
+    copy_context_fields(d, s, eff & ~(DWORD)CONTEXT_ARCH);
     d->ContextFlags |= eff;
     return TRUE;
 }
@@ -3035,8 +3038,14 @@ TT_EXPORTS("ntdll", interlocked32_nt, { "RtlInterlockedCompareExchange64", (void
 #endif
 TT_EXPORTS("kernel32", isbad, TT_X(IsBadReadPtr), TT_X(IsBadWritePtr), TT_X(IsBadCodePtr), TT_X(IsBadStringPtrA), TT_X(IsBadStringPtrW))
 
-/* SetThreadContext (process.cpp): the parts named by flags */
-void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags) { tt_CopyContext(d, flags, s); }
+/* SetThreadContext (process.cpp): the parts named by flags (never clobbers LastError on extra bits like 0xFFFFFFFF) */
+void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags)
+{
+    if (!d || !s || (flags & CONTEXT_ARCH) != CONTEXT_ARCH || (s->ContextFlags & CONTEXT_ARCH) != CONTEXT_ARCH) return;
+    DWORD eff = flags & s->ContextFlags & (TT_64 ? 0x1Fu : 0x3Fu);
+    copy_context_fields(d, s, eff);
+    d->ContextFlags |= eff | CONTEXT_ARCH;
+}
 TT_EXPORTS("kernel32", kernel32_runtime,
     TT_X(GetNumaHighestNodeNumber), TT_X(GetNumaProcessorNode), TT_X(GetNumaProcessorNodeEx), TT_X(GetNumaNodeProcessorMask),
     TT_X(GetNumaNodeProcessorMaskEx), TT_X(GetNumaAvailableMemoryNode), TT_X(GetNumaProcessorMap), TT_X(GetNumaAvailableMemory), TT_X(GetNumaAvailableMemoryNodeEx), TT_X(GetNumaProximityNodeEx), TT_X(GetNumaProximityNode), TT_X(GetNumaNodeNumberFromHandle),
@@ -3067,8 +3076,10 @@ static BOOL nt_process_info(bool set, HANDLE p, int cls, void *info, DWORD size)
     typedef ULONG (WINAPI *conv_t)(LONG);
     DWORD want;
     int nt = process_info_class(cls, &want);
-    if (nt < 0 || !info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (nt < 0) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (cls == 8 && !info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (size != want) return set_error_ret(ERROR_BAD_LENGTH, FALSE);   /* STATUS_INFO_LENGTH_MISMATCH */
+    if (!info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     LONG st = set ? ((sip_t)tt_builtin_lookup("ntdll", "NtSetInformationProcess"))(p, nt, info, size)
                   : ((qip_t)tt_builtin_lookup("ntdll", "NtQueryInformationProcess"))(p, nt, info, size, NULL);
     if (st) return set_error_ret(((conv_t)tt_builtin_lookup("ntdll", "RtlNtStatusToDosError"))(st), FALSE);
@@ -3077,6 +3088,8 @@ static BOOL nt_process_info(bool set, HANDLE p, int cls, void *info, DWORD size)
 static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD size)
 {
     if (cls == 2 /* ProcessAppMemoryInfo */) {
+        struct APP_MEMORY_INFORMATION_ { uint64_t AvailableCommit, PrivateCommitUsage, PeakPrivateCommitUsage, TotalCommitUsage; };
+        if (size != sizeof(APP_MEMORY_INFORMATION_)) { tt_set_last_nt_error((NTSTATUS)0xC0000004); return FALSE; }
         pid_t pid = 0;
         if (p != (HANDLE)(LONG_PTR)-1) {
             tt::Ref o = tt::handle(p, TT_OBJ_PROCESS);
@@ -3085,8 +3098,6 @@ static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD
                 return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
             if (!tt_process_is_self(o.get())) pid = tt_spawn_ended(p) ? 0x7FFFFFFF : o->u.process.pid;
         }
-        struct APP_MEMORY_INFORMATION_ { uint64_t AvailableCommit, PrivateCommitUsage, PeakPrivateCommitUsage, TotalCommitUsage; };
-        if (size != sizeof(APP_MEMORY_INFORMATION_)) { tt_set_last_nt_error((NTSTATUS)0xC0000004); return FALSE; }
         if (!info || !tt_mem_writable(info, sizeof(APP_MEMORY_INFORMATION_))) {
             ULONG_PTR ei[2] = { 1, (ULONG_PTR)info };
             tt_RaiseException(0xC0000005u, 0, 2, ei);
@@ -3106,17 +3117,36 @@ static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD
         memcpy(info, &ami, sizeof ami);
         return TRUE;
     }
-    if (cls == 7 || cls == 9) {
-        if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+    if (cls == 3 /* ProcessInPrivateInfo */) {
+        if (size != 1u) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
         if (!info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-        if (size != (cls == 7 ? 4u : 8u)) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
-        if (cls == 7) { *(DWORD *)info = 0xFFFFFFFE; return TRUE; }   /* PROTECTION_LEVEL_NONE */
+        if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+        *(BYTE *)info = 0;
+        return TRUE;
+    }
+    if (cls == 7 /* ProcessProtectionLevelInfo */) {
+        if (!info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+        if (size != 4u) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
+        if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
+        *(DWORD *)info = 0xFFFFFFFE;   /* PROTECTION_LEVEL_NONE */
+        return TRUE;
+    }
+    if (cls == 9 /* ProcessMachineTypeInfo */) {
+        if (size != 8u) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
+        if (!info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+        if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
         /* PROCESS_MACHINE_INFORMATION of the process the handle names (bug: always this runtime's) */
         extern int tt_process_is_32bit(HANDLE h);
         int is32 = tt_process_is_32bit(p);
         if (is32 < 0) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
         USHORT m = is32 ? 0x14C : 0x8664;
         ((USHORT *)info)[0] = m; ((USHORT *)info)[1] = 0; ((DWORD *)info)[1] = (DWORD)machine_attributes(m);
+        return TRUE;
+    }
+    if (cls == 11 /* ProcessMaxOverridePrefetchParameter */) {
+        if (size != 4u) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
+        if (!TT_64 || !info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+        *(DWORD *)info = 1u;
         return TRUE;
     }
     return nt_process_info(false, p, cls, info, size);
@@ -3139,12 +3169,12 @@ static BOOL mitigation_nt(bool set, HANDLE p, int policy, DWORD *flags)
 static WINAPI BOOL tt_GetProcessMitigationPolicy(HANDLE p, int policy, void *buf, SIZE_T len)
 {
     if (!buf || policy < 0 || policy > 18 || (policy == 5 ? len != 8 && len != 16 : len != (policy == 0 ? 8u : 4u))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (policy == 5) { memset(buf, 0, len); return TRUE; }         /* ProcessMitigationOptionsMask: system-wide, ignores handle */
     if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
     if (policy == 17) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);   /* ProcessUserPointerAuthPolicy: ARM64 only */
     memset(buf, 0, len);
     /* DEP: Enable | DisableAtlThunkEmulation (Titania emulates no ATL thunks), Permanent */
     if (policy == 0) { ((DWORD *)buf)[0] = 1 | 2; ((BOOLEAN *)buf)[4] = TRUE; return TRUE; }
-    if (policy == 5) return TRUE;                                  /* ProcessMitigationOptionsMask: none */
     DWORD f;
     if (!mitigation_nt(false, p, policy, &f)) return FALSE;
     if (policy == 18) f |= 1;   /* ProcessSEHOPPolicy: EnableSehop, the system default Windows reports */
@@ -3483,11 +3513,13 @@ TT_EXPORTS("kernel32", kernel32_findstr, TT_X(FindStringOrdinal))
 
 static LONG app_policy_ok(HANDLE tok, int *p, int val)
 {
-    if (!p) return 87;
-    if (tok && tok != (HANDLE)(LONG_PTR)-4 && tok != (HANDLE)(LONG_PTR)-5 && tok != (HANDLE)(LONG_PTR)-6) {
+    if (!p || !tok) return 87; /* ERROR_INVALID_PARAMETER (Win11: NULL token fails without touching *p) */
+    if (tok != (HANDLE)(LONG_PTR)-4 && tok != (HANDLE)(LONG_PTR)-5 && tok != (HANDLE)(LONG_PTR)-6) {
         tt::Ref o = tt::handle(tok, TT_OBJ_CUSTOM);
-        if (!o || o->u.custom.kind != 'K')
+        if (!o || o->u.custom.kind != 'K') {
+            *p = 0;
             return (LONG)0xD0000008u; /* HRESULT_FROM_NT(STATUS_INVALID_HANDLE) */
+        }
     }
     *p = val;
     return 0;

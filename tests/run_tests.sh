@@ -2149,6 +2149,7 @@ run "wave_934 (Wave 934: WinHTTP & WinINet option validation/precedence Win11 26
 run "wave_937 (Wave 937: Win11 26100 parity for ETW, GetTokenInformation, RegGetValueW, SCM)" "WAVE_937 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_937.exe
 run "wave_935 (Wave 935: Win11 26100 NT kernel part 2 + NtQuerySystemInformationEx + Sweep 1-3 parity)" "WAVE_935 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_935.exe
 run "wave_936 (Wave 936: Crypto BCrypt/Crypt32/WinVerifyTrust + WMI Schema + ACPI firmware table Win11 26100 parity)" "WAVE_936 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_936.exe
+run "wave_939 (Wave 939: Kernel32/Kernelbase File/VM/Handles/Loader/AppModel/NLS/Heap/ThreadContext Win11 26100 parity)" "WAVE_939 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_939.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

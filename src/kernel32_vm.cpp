@@ -1826,7 +1826,8 @@ bool tt_valid_alloc_prot(DWORD p)
     if (acc != 1 && acc != 2 && acc != 4 && acc != 0x10 && acc != 0x20 && acc != 0x40) return false;
     if (p & ~(0xFFu | 0x700u | 0x40000000u)) return false;
     if (mod && acc == 1) return false;
-    if ((mod & 0x600) == 0x600) return false;
+    if (mod & (mod - 1)) return false;           /* at most one of PAGE_GUARD (0x100), PAGE_NOCACHE (0x200), PAGE_WRITECOMBINE (0x400) */
+    if ((mod & 0x400) && (acc & 0xF0)) return false;   /* PAGE_WRITECOMBINE is not allowed on executable pages */
     if (targets && !(acc & 0xF0)) return false;
     return true;
 }
@@ -1894,7 +1895,7 @@ void *tt_virtual_alloc(void *addr, SIZE_T size, DWORD type, DWORD prot, DWORD *e
     if (addr && beyond_limit(addr, size)) { *err = (ERROR_INVALID_PARAMETER); return NULL; }
     /* exactly one access value and allowed modifiers (bug: any value was taken, 0x12345678 too; NtAllocateVirtualMemory
      * checked, VirtualAlloc did not). Committing an existing mapped view validates against protect prots below. */
-    if ((type & (MEM_COMMIT | MEM_RESERVE)) && (prot & 0xF000u)) { *err = 50 /* ERROR_NOT_SUPPORTED */; return NULL; }
+    if ((type & (MEM_COMMIT | MEM_RESERVE)) && (prot & 0xF800u)) { *err = 50 /* ERROR_NOT_SUPPORTED */; return NULL; }
     if ((type & (MEM_COMMIT | MEM_RESERVE)) &&
         ((addr && !(type & MEM_RESERVE)) ? !tt_valid_protect_prot(prot) : !tt_valid_alloc_prot(prot))) {
         *err = (ERROR_INVALID_PARAMETER); return NULL;
@@ -2525,8 +2526,14 @@ static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, 
 {
     vm_change changed_;   /* (when it returns) */
     /* exactly one access value and allowed modifiers, before the address is looked at (bug: 0x12345678 was taken, on
-     * host memory and on the program's own; Windows: ERROR_INVALID_PARAMETER, STATUS_INVALID_PAGE_PROTECTION) */
-    if (!tt_valid_protect_prot(prot) || ((prot & 0x100) && (prot & 0xFF) == 0x01))
+     * host memory and on the program's own; Windows: ERROR_INVALID_PARAMETER, STATUS_INVALID_PAGE_PROTECTION).
+     * Valid single base access with 0x800..0xF000 graphics/enclave bits -> STATUS_NOT_SUPPORTED (ERROR_NOT_SUPPORTED). */
+    DWORD base_acc = prot & 0xFF;
+    bool valid_base = base_acc == 1 || base_acc == 2 || base_acc == 4 || base_acc == 8 ||
+                      base_acc == 0x10 || base_acc == 0x20 || base_acc == 0x40 || base_acc == 0x80;
+    if (valid_base && (prot & 0xF800u))
+        return (NTSTATUS)0xC00000BB;   /* STATUS_NOT_SUPPORTED */
+    if (!tt_valid_protect_prot(prot) || ((prot & 0x100) && base_acc == 0x01))
         return (NTSTATUS)0xC0000045;   /* STATUS_INVALID_PAGE_PROTECTION */
     if (!size || beyond_limit(addr, size) || (uintptr_t)addr + size < (uintptr_t)addr || (uintptr_t)addr + size > ~(uintptr_t)0 - 0xFFFul)
         return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
@@ -2723,6 +2730,7 @@ DWORD tt_protect_nt_to_win(NTSTATUS st)
     case 0xC0000045u: case 0xC000004Eu: case 0xC000000Du: return ERROR_INVALID_PARAMETER;
     case 0xC0000022u: return ERROR_ACCESS_DENIED;
     case 0xC0000017u: return ERROR_NOT_ENOUGH_MEMORY;
+    case 0xC00000BBu: return 50 /* ERROR_NOT_SUPPORTED */;
     default: return ERROR_INVALID_PARAMETER;
     }
 }

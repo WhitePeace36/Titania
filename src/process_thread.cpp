@@ -1209,11 +1209,12 @@ static WINAPI BOOL tt_SetThreadInformation(HANDLE h, int cls, void *info, DWORD 
 }
 static WINAPI BOOL tt_GetThreadInformation(HANDLE h, int cls, void *info, DWORD size)
 {
+    if (cls < 0 || cls > 3) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (size != (cls == 3 ? 12u : 4u)) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
+    /* WOW64 does not pass the ThreadPowerThrottling query on: 32-bit programs get ERROR_INVALID_PARAMETER */
+    if (!info || (!TT_64 && cls == 3)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::Ref href; tt_thread *t = thread_of(h, href);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    /* WOW64 does not pass the ThreadPowerThrottling query on: 32-bit programs get ERROR_INVALID_PARAMETER */
-    if (!info || cls < 0 || cls > 3 || (!TT_64 && cls == 3)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (size != (cls == 3 ? 12u : 4u)) { tt_set_last_error(ERROR_BAD_LENGTH); return FALSE; }
     ULONG v[3] = { 0, 0, 0 };
     uint8_t mp = __atomic_load_n(&t->mem_priority, __ATOMIC_RELAXED);
     if (cls == 0) v[0] = mp ? mp - 1u : 5u;

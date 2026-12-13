@@ -281,7 +281,7 @@ static bool is_process_handle(HANDLE h)
 }
 static WINAPI LONG tt_GetPackageFullName(HANDLE process, UINT32 *len, WCHAR *b)
 {
-    if (!len || (!b && *len)) return ERROR_INVALID_PARAMETER;
+    if (!process || !len || (!b && *len)) return ERROR_INVALID_PARAMETER;
     if (!is_process_handle(process)) { tt_set_last_error(ERROR_INVALID_HANDLE); return ERROR_INVALID_HANDLE; }
     return APPMODEL_ERROR_NO_PACKAGE;
 }

@@ -683,15 +683,23 @@ static WINAPI BOOL tt_DuplicateHandle(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *
     return ok ? TRUE : FALSE;
 }
 
+static inline bool is_pseudo_handle(HANDLE h)
+{
+    return h == (HANDLE)(LONG_PTR)-1 || h == (HANDLE)(LONG_PTR)-2 ||
+           h == (HANDLE)(LONG_PTR)-4 || h == (HANDLE)(LONG_PTR)-5 || h == (HANDLE)(LONG_PTR)-6;
+}
 static WINAPI BOOL tt_GetHandleInformation(HANDLE h, DWORD *f)
 {
+    if (!f) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
+    if (is_pseudo_handle(h)) { *f = 0; return TRUE; }
     tt::Ref o = tt::handle(h, 0);
-    if (!o || !f) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
+    if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
     *f = tt_handle_flags(h);
     return TRUE;
 }
 static WINAPI BOOL tt_SetHandleInformation(HANDLE h, DWORD m, DWORD f)
 {
+    if (is_pseudo_handle(h)) { tt_set_last_nt_error((NTSTATUS)0xC0000022 /* STATUS_ACCESS_DENIED */); return FALSE; }
     tt::Ref o = tt::handle(h, 0);
     if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
     tt_handle_set_flags(h, (uint8_t)(m & 3), (uint8_t)(f & 3));

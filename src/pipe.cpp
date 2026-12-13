@@ -1281,10 +1281,16 @@ static WINAPI BOOL tt_GetNamedPipeInfo(HANDLE h, DWORD *flags, DWORD *out_size, 
 }
 static BOOL handle_state(HANDLE h, DWORD *state, DWORD *cur, DWORD *max_coll, DWORD *timeout, bool want_user, std::string *user)
 {
+    if (!state && !cur && !max_coll && !timeout && !want_user) return TRUE;   /* Win11: all-NULL outputs perform no query */
     tt::Ref ref = tt::handle(h, TT_OBJ_FILE);
     if (!ref) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     tt_pipe *p = ref->u.file.pipe;
     if (p && p->dir) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!p) {
+        struct stat st;
+        int fd = ref->u.file.fd;
+        if (ref->u.file.sock || fd < 0 || fstat(fd, &st) || !S_ISFIFO(st.st_mode)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    }
     /* the collection count and timeout exist only for the client end of a remote pipe; the user
      * name only for a server end */
     if (max_coll || timeout || (want_user && !(p && p->server))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1624,7 +1630,9 @@ bool tt_pipe_file_info(tt_object *o, int cls, void *buf, DWORD size, BOOL *ok)
         if (size < 4 + l) { *ok = FALSE; tt_set_last_error(ERROR_MORE_DATA); }
         else memcpy(b + 4, w, l);
         free(w);
-    } else { *ok = FALSE; tt_set_last_error(ERROR_INVALID_PARAMETER); }
+    } else if (cls == 16) { *ok = FALSE; tt_set_last_error(ERROR_NOT_SUPPORTED); }
+    else if (cls == 17 && size >= 4) { *(DWORD *)b = 0; }
+    else { *ok = FALSE; tt_set_last_error(ERROR_INVALID_PARAMETER); }
     return true;
 }
 

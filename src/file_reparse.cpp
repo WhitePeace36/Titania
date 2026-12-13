@@ -66,8 +66,9 @@ std::string temp_name(const std::string &path)
     return path + b;
 }
 
-NTSTATUS get_reparse(tt_object *o, void *out, ULONG outl, ULONG *ret)
+NTSTATUS get_reparse(tt_object *o, ULONG inl, void *out, ULONG outl, ULONG *ret)
 {
+    if (inl) return ST_INVALID_PARAMETER_;
     if (!out || !outl) return ST_INVALID_USER_BUFFER;
     if (o->u.file.link != TT_FILE_LINK) return ST_NOT_REPARSE;
     if (outl < 8) return ST_TOO_SMALL;   /* not even the header */
@@ -214,12 +215,14 @@ bool tt_reparse_fsctl(tt_object *o, ULONG code, const void *in, ULONG inl, void 
     if (code != FSCTL_GET && code != FSCTL_SET && code != FSCTL_DELETE) return false;
     *ret = 0;
     struct stat fs;
-    if (o->type != TT_OBJ_FILE || o->u.file.fd < 0 || o->u.file.pipe || o->u.file.sock || o->u.file.hid || o->u.file.comm || o->u.file.xusb || o->u.file.disk
+    if (o->type == TT_OBJ_FILE && o->u.file.pipe)
+        *st = ST_NOT_SUPPORTED;
+    else if (o->type != TT_OBJ_FILE || o->u.file.fd < 0 || o->u.file.sock || o->u.file.hid || o->u.file.comm || o->u.file.xusb || o->u.file.disk
         || fstat(o->u.file.fd, &fs) || !(S_ISREG(fs.st_mode) || S_ISDIR(fs.st_mode) || S_ISLNK(fs.st_mode)))   /* anonymous pipes, devices */
         *st = (NTSTATUS)0xC0000010;   /* STATUS_INVALID_DEVICE_REQUEST */
     else if ((in && inl && !tt_mem_readable(in, inl)) || (out && outl && !tt_mem_writable(out, outl)))
         *st = (NTSTATUS)0xC0000005;   /* a program's bad buffer: STATUS_ACCESS_VIOLATION (ERROR_NOACCESS), never a fault here */
-    else if (code == FSCTL_GET) *st = get_reparse(o, out, outl, ret);
+    else if (code == FSCTL_GET) *st = get_reparse(o, inl, out, outl, ret);
     else if (code == FSCTL_SET) *st = set_reparse(o, in, inl);
     else *st = delete_reparse(o, in, inl);
     if (*st) {

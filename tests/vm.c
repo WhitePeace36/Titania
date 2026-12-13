@@ -1257,27 +1257,31 @@ static void test_protect_values(void)
     MEMORY_BASIC_INFORMATION mbi;
     for (int i = 0; i < (int)(sizeof bad_prots / sizeof *bad_prots); i++) {
         DWORD prot = bad_prots[i], old = 0xdeadbeef;
+        /* PAGE_GRAPHICS_* bits (0x0800..0x8000, winnt.h) -> ERROR_NOT_SUPPORTED on Win11 10.0.26100:
+         * VirtualAlloc checks 0xF800 before base access; VirtualProtect checks valid single base access first. */
+        DWORD bacc = prot & 0xFF;
+        BOOL valid_base = bacc == 1 || bacc == 2 || bacc == 4 || bacc == 8 ||
+                          bacc == 0x10 || bacc == 0x20 || bacc == 0x40 || bacc == 0x80;
+        DWORD want_vp = (valid_base && (prot & 0xF800)) ? ERROR_NOT_SUPPORTED : ERROR_INVALID_PARAMETER;
+        DWORD want_va = (prot & 0xF800) ? ERROR_NOT_SUPPORTED : ERROR_INVALID_PARAMETER;
         SetLastError(0xdeadbeef);
         BOOL ok = VirtualProtect(p + 0x1000, 0x1000, prot, &old);
-        if (ok || GetLastError() != ERROR_INVALID_PARAMETER || old != 0xdeadbeef)
+        if (ok || GetLastError() != want_vp || old != 0xdeadbeef)
             printf("VirtualProtect(%#lx): %d, error %lu, old %#lx\n", prot, ok, GetLastError(), old);
-        CHECK(!ok && GetLastError() == ERROR_INVALID_PARAMETER && old == 0xdeadbeef);
+        CHECK(!ok && GetLastError() == want_vp && old == 0xdeadbeef);
         SetLastError(0xdeadbeef);
-        CHECK(!VirtualProtectEx(GetCurrentProcess(), p + 0x1000, 0x1000, prot, &old) && GetLastError() == ERROR_INVALID_PARAMETER);
+        CHECK(!VirtualProtectEx(GetCurrentProcess(), p + 0x1000, 0x1000, prot, &old) && GetLastError() == want_vp);
         void *base = p + 0x1000; SIZE_T size = 0x1000; ULONG nold = 0xdeadbeef;
         NTSTATUS st = ntp(GetCurrentProcess(), &base, &size, prot, &nold);
         if (st != (NTSTATUS)0xC0000045) printf("NtProtectVirtualMemory(%#lx): %#lx\n", prot, st);
         CHECK(st == (NTSTATUS)0xC0000045 /* STATUS_INVALID_PAGE_PROTECTION */ && nold == 0xdeadbeef && base == p + 0x1000 && size == 0x1000);
-        /* VirtualAlloc: a new allocation, and a commit of reserved pages; PAGE_GRAPHICS_* bits (0xF000) are checked
-           first: ERROR_NOT_SUPPORTED (golden k32.VirtualAlloc.bad_prot, 0xFFFF -> 50; 1a97786c) */
-        DWORD want = (prot & 0xF000) ? ERROR_NOT_SUPPORTED : ERROR_INVALID_PARAMETER;
         SetLastError(0xdeadbeef);
         void *q = VirtualAlloc(NULL, 0x1000, MEM_RESERVE | MEM_COMMIT, prot);
         if (q) printf("VirtualAlloc(%#lx) succeeded\n", prot);
-        CHECK(!q && GetLastError() == want);
+        CHECK(!q && GetLastError() == want_va);
         if (q) VirtualFree(q, 0, MEM_RELEASE);
         SetLastError(0xdeadbeef);
-        CHECK(!VirtualAllocEx(GetCurrentProcess(), NULL, 0x1000, MEM_RESERVE, prot) && GetLastError() == want);
+        CHECK(!VirtualAllocEx(GetCurrentProcess(), NULL, 0x1000, MEM_RESERVE, prot) && GetLastError() == want_va);
     }
     /* the pages did not change */
     CHECK(VirtualQuery(p + 0x1000, &mbi, sizeof mbi) == sizeof mbi && mbi.Protect == PAGE_READWRITE && mbi.RegionSize == 0x2000);

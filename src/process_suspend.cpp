@@ -2054,7 +2054,7 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
             /* only the parts asked for. (Bug: the whole context was copied whatever ContextFlags said.) */
             if (!set) {
                 if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(c, s, f & ~(DWORD)0x40 /* the XSTATE part: ymm */);
-                c->ContextFlags = f;
+                c->ContextFlags = f | CONTEXT_ARCH;
                 ymm_xfer(t, ymm, false);
             }
             else if (!t->init_ctx && !(t->init_ctx = (CONTEXT *)aligned_alloc(16, (sizeof(CONTEXT) + 15) & ~(size_t)15))) unstarted = false;
@@ -2128,7 +2128,7 @@ static DWORD thread_context_regs(tt_thread *t, CONTEXT *c, bool set, tt_ymm *ymm
         extern void tt_context_copy(CONTEXT *d, const CONTEXT *s, DWORD flags);
         mine.ContextFlags = CONTEXT_ARCH | (TT_64 ? 0x1Fu : 0x3Fu);
         if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(c, &mine, f & ~(DWORD)0x40);
-        c->ContextFlags = f;
+        c->ContextFlags = f | CONTEXT_ARCH;
     }
     return err;
 }
@@ -2143,6 +2143,11 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt
     }
     if (!t || !c) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!tt_process_access_ok(h, set ? 0x10 : 0x8 /* THREAD_SET/GET_CONTEXT */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    /* WOW64 rejects CONTEXT_i386 combined with unsupported/other-arch flags (e.g. 0xFFFFFFFF) */
+    if (!TT_64 && (c->ContextFlags & CONTEXT_ARCH) == CONTEXT_ARCH && (c->ContextFlags & ~0xF801007Fu)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (t == tt_current()) {
         DWORD f = c->ContextFlags;
         if (set) {
@@ -2187,7 +2192,7 @@ BOOL tt_thread_context(HANDLE h, CONTEXT *c, bool set, tt_self_context *self, tt
         const CONTEXT *src = self ? &self->ctx : &now;
         if (!self) ((void (WINAPI *)(CONTEXT *))tt_builtin_lookup("kernel32", "RtlCaptureContext"))(&now);
         if ((f & CONTEXT_ARCH) == CONTEXT_ARCH) tt_context_copy(c, src, f & ~(DWORD)0x50 /* debug: below; no XSTATE part */);
-        c->ContextFlags = f;
+        c->ContextFlags = f | CONTEXT_ARCH;
         if ((f & (CONTEXT_ARCH | 0x10)) == (CONTEXT_ARCH | 0x10)) tt_dr_get(t, c);
         if (ymm) {   /* the YMM upper halves as the call found them (x64: its entry took them), else as they are now */
             if (self) memcpy(ymm->h, self->ymmh, 256);
