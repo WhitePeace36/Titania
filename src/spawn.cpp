@@ -3021,7 +3021,7 @@ NTSTATUS job_set(HANDLE jh, ULONG cls, const void *info, ULONG len)
     case 13: case 20: case 25: case 27: case 30: case 35: need_len = 0; break;
     case 14: need_len = 0; exact_len = false; break;   /* JobObjectGroupInformationEx: handled below */
     case 21: case 22: case 23: need_len = 1; break;    /* BOOLEAN classes */
-    default: need_len = 16; exact_len = false; break;  /* other classes require >= 8B structs */
+    default: need_len = 8; exact_len = false; break;   /* other classes require >= 8B structs (e.g. cls 15 CpuRateControl) */
     }
     if (cls == 14) {
 #if TT_64

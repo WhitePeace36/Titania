@@ -185,6 +185,7 @@ static void test_sweep2_nt(void)
         CHECK(pSJO(job, 21, unmapped, 1) == ST_AV);
         CHECK(pSJO(job, 25, NULL, 0) == ST_OK);
         CHECK(pSJO(job, 35, NULL, 0) == ST_BAD_PARAM);
+        { DWORD cpu_rate[2] = { 1, 5000 }; CHECK(pSJO(job, 15, cpu_rate, sizeof cpu_rate) == ST_OK); }
 #ifndef _WIN64
         CHECK(pQJO(job, 7, NULL, 0, &rl) == ST_BAD_CLASS);
         CHECK(pSJO(job, 1, NULL, 0) == ST_BAD_CLASS);

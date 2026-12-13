@@ -201,7 +201,7 @@ static void test_sysinfo(void)
         CHECK(si.wProcessorLevel == fam && si.wProcessorRevision == (model << 8 | (r[0] & 0xF)));
     }
     CHECK(pNtQuerySystemInformation(1, &pi, 8, &ret) == ST_INFO_LENGTH_MISMATCH && ret == 12);
-    CHECK(pNtQuerySystemInformation(1, &pi, 16, &ret) == 0 && ret == 12);
+    CHECK(pNtQuerySystemInformation(1, buf, 16, &ret) == 0 && ret == 12);
     CHECK(pRtlGetNativeSystemInformation(1, &pi, sizeof pi, NULL) == 0 && pi.arch == 9 /* AMD64 */);
     CHECK(pNtQuerySystemInformation(63, &pi, sizeof pi, NULL) == 0 && pi.arch == 0 /* x86 */);
     /* SystemPerformanceInformation */

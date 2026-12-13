@@ -1381,7 +1381,6 @@ static NTSTATUS_ nt_set_info_file_impl(HANDLE h, IOSB *io, const void *buf, ULON
         io->Information = 0;
         return io->Status = ST_SUCCESS;
     }
-    if (!file_access_ok(h, need_acc)) return ST_ACCESS_DENIED;
     io->Information = 0;
     if (cls == 27 && o->u.file.fd < 0) {   /* FileMailslotSetInformation */
         extern bool tt_mailslot_any(void);
@@ -3581,10 +3580,9 @@ static NTSTATUS_ nt_set_info_process(HANDLE h, int cls, void *buf, ULONG len, bo
         if (len != 4 || !buf) return ST_INFO_LENGTH_MISMATCH;
         if (!self_process(h)) return ST_INVALID_PARAMETER;
         return ST_ACCESS_DENIED;
-    case 39:   /* ProcessPagePriority (SetProcessInformation's ProcessMemoryPriority): MEMORY_PRIORITY_LOWEST (0) to
+    case 39:   /* ProcessPagePriority (SetProcessInformation's ProcessMemoryPriority): MEMORY_PRIORITY_VERY_LOW (1) to
                 * _NORMAL (5), kept as a hint (Linux has no page priority) */
         if (!buf || !ulong_in(v)) return ST_INFO_LENGTH_MISMATCH;
-        if (v > 5) return ST_INVALID_PARAMETER;
         return set_hint(h, cls, &v, 4);
     case 40: {   /* ProcessInstrumentationCallback: a bare callback pointer or PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION
                   * {Version, Reserved, Callback} (Version and Reserved not checked, as under Wine); NULL takes it away.

@@ -244,19 +244,16 @@ NTSTATUS system_module_info(void *buf, ULONG len, ULONG *ret)
     const ULONG needed = hdr + count * (ULONG)sizeof(RTL_PROCESS_MODULE_INFO_);
     if (ret) memcpy(ret, &needed, sizeof needed);
     if (buf && len >= hdr) {
-        ULONG fill_hdr = len < hdr ? len : hdr;
-        memset(buf, 0, fill_hdr);
+        memset(buf, 0, hdr);
         memcpy(buf, &count, sizeof count);
-        if (len >= hdr) {
-            ULONG fit = (len - hdr) / (ULONG)sizeof(RTL_PROCESS_MODULE_INFO_);
-            if (fit > count) fit = count;
-            uintptr_t base = TT_64 ? (uintptr_t)0xFFFFF80040000000ULL : (uintptr_t)0x80400000u;
-            for (ULONG i = 0; i < fit; i++) {
-                RTL_PROCESS_MODULE_INFO_ e;
-                fill_kmod_entry(e, i, base);
-                memcpy((uint8_t *)buf + hdr + i * (ULONG)sizeof e, &e, sizeof e);
-                base += (uintptr_t)((k_sys_modules[i].size + 0xFFFFu) & ~0xFFFFu);
-            }
+        ULONG fit = (len - hdr) / (ULONG)sizeof(RTL_PROCESS_MODULE_INFO_);
+        if (fit > count) fit = count;
+        uintptr_t base = TT_64 ? (uintptr_t)0xFFFFF80040000000ULL : (uintptr_t)0x80400000u;
+        for (ULONG i = 0; i < fit; i++) {
+            RTL_PROCESS_MODULE_INFO_ e;
+            fill_kmod_entry(e, i, base);
+            memcpy((uint8_t *)buf + hdr + i * (ULONG)sizeof e, &e, sizeof e);
+            base += (uintptr_t)((k_sys_modules[i].size + 0xFFFFu) & ~0xFFFFu);
         }
     }
     if (!buf || len < needed) return ST_INFO_LENGTH_MISMATCH;
