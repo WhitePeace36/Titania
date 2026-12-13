@@ -1496,7 +1496,6 @@ static WINAPI BOOL tt_WTSQuerySessionInformationW(HANDLE srv, DWORD session, int
     case 0: return str("");                                         /* WTSInitialProgram */
     case 1: return str(is_sess0 ? "Services" : "Console");          /* WTSApplicationName (legacy compat) */
     case 2: return str("");                                         /* WTSWorkingDirectory */
-    case 4: return num(is_sess0 ? 0u : 1u, 4);                      /* WTSSessionId */
     case 5: return str(is_sess0 ? "" : user_name());                /* WTSUserName */
     case 6: return str(is_sess0 ? "Services" : "Console");          /* WTSWinStationName */
     case 7: return str(is_sess0 ? "" : computer_name());            /* WTSDomainName */

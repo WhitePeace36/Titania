@@ -1877,16 +1877,18 @@ static HRESULT tiff_write_multi(std::vector<BYTE> &out, const std::vector<std::s
             std::vector<std::pair<std::u16string, PROPVARIANT>> items;
             wic_query_writer_items(f.meta, items);
             auto emit_bytes = [&](uint16_t tid, uint16_t ttype, uint32_t cnt, const BYTE *src, size_t nbytes) {
+                if (tags.size() >= 0xFFFF) return;
+                for (auto &ex : tags) if (ex.id == tid) return;
                 uint32_t val = 0;
                 if (nbytes <= 4) {
                     for (size_t k = 0; k < nbytes; k++) val |= (uint32_t)src[k] << (8 * k);
                 } else {
                     if (out.size() & 1) out.push_back(0);
-                    if ((uint64_t)out.size() + (uint64_t)nbytes + 4096ull > 0xffffffffull) return;
+                    uint64_t ifd_headroom = (uint64_t)(tags.size() + 2) * 12ull + 16ull;
+                    if ((uint64_t)out.size() + (uint64_t)nbytes + ifd_headroom > 0xffffffffull) return;
                     val = (uint32_t)out.size();
                     out.insert(out.end(), src, src + nbytes);
                 }
-                for (auto &ex : tags) if (ex.id == tid) return;
                 tags.push_back({ tid, ttype, cnt, val });
             };
             for (auto &it : items) {

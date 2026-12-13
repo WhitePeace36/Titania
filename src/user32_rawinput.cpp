@@ -107,7 +107,7 @@ static WINAPI BOOL tt_RegisterRawInputDevices(const RAWINPUTDEVICE *d, UINT n, U
     if (sz != sizeof(RAWINPUTDEVICE)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!n || !d) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     NTSTATUS probe_st = 0;
-    if (n > 0x10000 || (n && !tt_probe_read_range(d, (size_t)n * sizeof *d, &probe_st))) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
+    if (n > 0x10000 || !tt_probe_read_range(d, (size_t)n * sizeof *d, &probe_st)) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     std::vector<RAWINPUTDEVICE> in(d, d + n);
     for (const RAWINPUTDEVICE &e : in)
         if (DWORD err = raw_check(e)) { tt_set_last_error(err); return FALSE; }
