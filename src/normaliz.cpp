@@ -256,11 +256,19 @@ static bool normalize_into(int form, const std::u16string &in, std::u16string &o
 static WINAPI int tt_FoldStringW(DWORD flags, const WCHAR *src, int srclen, WCHAR *dst, int dstlen)
 {
     if (!src || !srclen || srclen < -1 || dstlen < 0 || (dstlen && !dst) || (dst && dst == src)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    size_t probed = 0;
+    if (srclen < 0) {
+        if (!tt_safe_cwcsnlen(src, 1u << 20, &probed) || probed >= (1u << 20)) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    } else {
+        if (srclen > (1 << 20) || !tt_mem_readable(src, (size_t)srclen * sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+        probed = (size_t)srclen;
+    }
+    if (dstlen && (dstlen > (1 << 20) || !tt_mem_writable(dst, (size_t)dstlen * sizeof(WCHAR)))) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
     const DWORD valid = 0x10 | 0x20 | 0x40 | 0x80 | 0x2000;
     if (!flags || (flags & ~valid) || ((flags & 0x20) && (flags & 0x40)) || ((flags & 0x2000) && (flags & (0x20 | 0x40)))) {
         tt_set_last_error(ERROR_INVALID_FLAGS_); return 0;
     }
-    int n = str_len(src, srclen), term = srclen < 0 ? 1 : 0;
+    int n = (int)probed, term = srclen < 0 ? 1 : 0;
     std::u16string s((const char16_t *)src, (size_t)n), t;
     if (flags & 0x10) {                                             /* compatibility zone: NFKC of those characters only */
         t.clear();

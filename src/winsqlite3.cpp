@@ -2191,14 +2191,16 @@ static WINAPI int tt_sqlite3_close(sqlite3 *db)
 {
     auto *h = sq();
     if (!db) return SQLITE_OK_;
-    if (!sq_valid(db, SQ_KIND_DB)) return SQLITE_MISUSE_;
     if (!h->close) return SQLITE_OK_;
+    if (!sq_unreg(db, SQ_KIND_DB)) return SQLITE_MISUSE_;
     sqlite3_mutex *dm = h->db_mutex ? h->db_mutex(db) : nullptr;
+    bool dm_unreg = dm && sq_unreg(dm, SQ_KIND_MUTEX_DB);
     int r = h->close(db);
     if (r == SQLITE_OK_) {
-        if (dm) sq_unreg(dm, SQ_KIND_MUTEX_DB);
-        sq_unreg(db, SQ_KIND_DB);
         erase_db_hooks(db);
+    } else {
+        sq_reg(db, SQ_KIND_DB);
+        if (dm_unreg) sq_reg(dm, SQ_KIND_MUTEX_DB);
     }
     return r;
 }
@@ -2207,8 +2209,8 @@ static WINAPI int tt_sqlite3_close_v2(sqlite3 *db)
 {
     auto *h = sq();
     if (!db) return SQLITE_OK_;
-    if (!sq_valid(db, SQ_KIND_DB)) return SQLITE_MISUSE_;
     if (!h->close_v2) return SQLITE_OK_;
+    if (!sq_unreg(db, SQ_KIND_DB)) return SQLITE_MISUSE_;
     /* Attach a sentinel collation destructor right before close_v2 when db has hooks:
      * SQLite invokes collation xDestroy inside sqlite3LeaveMutexAndCloseZombie() at
      * true connection destruction (immediately if no unfinalized objects exist, or
@@ -2244,11 +2246,13 @@ static WINAPI int tt_sqlite3_close_v2(sqlite3 *db)
     }
     bool no_stmts = (has_hooks && !sentinel_ok && db && h->next_stmt && h->next_stmt(db, nullptr) == nullptr);
     sqlite3_mutex *dm = h->db_mutex ? h->db_mutex(db) : nullptr;
+    bool dm_unreg = dm && sq_unreg(dm, SQ_KIND_MUTEX_DB);
     int r = h->close_v2(db);
-    if (r == SQLITE_OK_ && db) {
-        if (dm) sq_unreg(dm, SQ_KIND_MUTEX_DB);
-        sq_unreg(db, SQ_KIND_DB);
+    if (r == SQLITE_OK_) {
         if (no_stmts) erase_db_hooks(db);
+    } else {
+        sq_reg(db, SQ_KIND_DB);
+        if (dm_unreg) sq_reg(dm, SQ_KIND_MUTEX_DB);
     }
     return r;
 }
@@ -2742,6 +2746,7 @@ static WINAPI int tt_sqlite3_deserialize(sqlite3 *db, const char *zSchema, unsig
     if (!h->deserialize || !sq_valid(db, SQ_KIND_DB) || !probe_cstr_opt(zSchema)) return SQLITE_MISUSE_;
     if (szDb < 0 || szBuf < 0) return SQLITE_MISUSE_;
     if (pData && szDb > 0 && szDb <= (1ll << 30) && !probe_in_ptr(pData, static_cast<size_t>(szDb))) return SQLITE_MISUSE_;
+    if ((mFlags & 1u /* SQLITE_DESERIALIZE_FREEONCLOSE */) && pData && !sq_unreg(pData, SQ_KIND_ALLOC)) return SQLITE_MISUSE_;
     return h->deserialize(db, zSchema, pData, szDb, szBuf, mFlags);
 }
 static WINAPI int tt_sqlite3_drop_modules(sqlite3 *db, const char **azKeep)
@@ -3067,28 +3072,30 @@ static WINAPI void *tt_sqlite3_realloc(void *p, int n)
 {
     auto *h = sq();
     if (!h->realloc_fn) return nullptr;
-    if (p && !sq_valid(p, SQ_KIND_ALLOC)) return nullptr;
     if (n <= 0) {
         if (p && sq_unreg(p, SQ_KIND_ALLOC)) h->realloc_fn(p, 0);
         return nullptr;
     }
     if ((uint64_t)n > (256u << 20)) return nullptr;
+    if (p && !sq_unreg(p, SQ_KIND_ALLOC)) return nullptr;
     void *r = h->realloc_fn(p, n);
-    if (r) { if (p && p != r) sq_unreg(p, SQ_KIND_ALLOC); sq_reg(r, SQ_KIND_ALLOC); }
+    if (r) sq_reg(r, SQ_KIND_ALLOC);
+    else if (p) sq_reg(p, SQ_KIND_ALLOC);
     return r;
 }
 static WINAPI void *tt_sqlite3_realloc64(void *p, sqlite3_uint64 n)
 {
     auto *h = sq();
     if (!h->realloc64) return nullptr;
-    if (p && !sq_valid(p, SQ_KIND_ALLOC)) return nullptr;
     if (n == 0) {
         if (p && sq_unreg(p, SQ_KIND_ALLOC)) h->realloc64(p, 0);
         return nullptr;
     }
     if (n > (256u << 20)) return nullptr;
+    if (p && !sq_unreg(p, SQ_KIND_ALLOC)) return nullptr;
     void *r = h->realloc64(p, n);
-    if (r) { if (p && p != r) sq_unreg(p, SQ_KIND_ALLOC); sq_reg(r, SQ_KIND_ALLOC); }
+    if (r) sq_reg(r, SQ_KIND_ALLOC);
+    else if (p) sq_reg(p, SQ_KIND_ALLOC);
     return r;
 }
 static WINAPI int tt_sqlite3_release_memory(int n) { auto *h = sq(); return h->release_memory ? h->release_memory(n) : 0; }
@@ -3343,31 +3350,31 @@ static WINAPI int tt_sqlite3_stmt_status(sqlite3_stmt *s, int op, int reset) { a
 static WINAPI void tt_sqlite3_str_append(sqlite3_str *p, const char *zIn, int n)
 {
     auto *h = sq();
-    if (!h->str_append || (zIn && n > 0 && !probe_in_ptr(zIn, static_cast<size_t>(n)))) return;
+    if (!h->str_append || !sq_valid(p, SQ_KIND_STR) || (zIn && n > 0 && !probe_in_ptr(zIn, static_cast<size_t>(n)))) return;
     h->str_append(p, zIn, n);
 }
 static WINAPI void tt_sqlite3_str_appendall(sqlite3_str *p, const char *zIn)
 {
     auto *h = sq();
-    if (!h->str_appendall || !probe_cstr_opt(zIn)) return;
+    if (!h->str_appendall || !sq_valid(p, SQ_KIND_STR) || !probe_cstr_opt(zIn)) return;
     h->str_appendall(p, zIn);
 }
 static WINAPI void tt_sqlite3_str_appendchar(sqlite3_str *p, int n, char c)
 {
     auto *h = sq();
-    if (h->str_appendchar) h->str_appendchar(p, n, c);
+    if (h->str_appendchar && sq_valid(p, SQ_KIND_STR)) h->str_appendchar(p, n, c);
 }
 static CDECL void tt_sqlite3_str_appendf(sqlite3_str *p, const char *zFormat, ...)
 {
     auto *h = sq();
-    if (!h->str_append || !p || !zFormat || !probe_cstr_opt(zFormat)) return;
+    if (!h->str_append || !sq_valid(p, SQ_KIND_STR) || !zFormat || !probe_cstr_opt(zFormat)) return;
     tt_va_list ap;
     tt_va_start(ap, zFormat);
     std::string out = format_sqlite_va(zFormat, reinterpret_cast<void *>(ap));
     tt_va_end(ap);
     h->str_append(p, out.data(), static_cast<int>(out.size()));
 }
-static WINAPI int tt_sqlite3_str_errcode(sqlite3_str *p) { auto *h = sq(); return h->str_errcode ? h->str_errcode(p) : SQLITE_NOMEM_; }
+static WINAPI int tt_sqlite3_str_errcode(sqlite3_str *p) { auto *h = sq(); return (h->str_errcode && sq_valid(p, SQ_KIND_STR)) ? h->str_errcode(p) : SQLITE_NOMEM_; }
 static WINAPI char *tt_sqlite3_str_finish(sqlite3_str *p)
 {
     auto *h = sq();
@@ -3385,12 +3392,12 @@ static WINAPI sqlite3_str *tt_sqlite3_str_new(sqlite3 *db)
     if (s) sq_reg(s, SQ_KIND_STR);
     return s;
 }
-static WINAPI void tt_sqlite3_str_reset(sqlite3_str *p) { auto *h = sq(); if (h->str_reset) h->str_reset(p); }
-static WINAPI char *tt_sqlite3_str_value(sqlite3_str *p) { auto *h = sq(); return h->str_value ? h->str_value(p) : nullptr; }
+static WINAPI void tt_sqlite3_str_reset(sqlite3_str *p) { auto *h = sq(); if (h->str_reset && sq_valid(p, SQ_KIND_STR)) h->str_reset(p); }
+static WINAPI char *tt_sqlite3_str_value(sqlite3_str *p) { auto *h = sq(); return (h->str_value && sq_valid(p, SQ_KIND_STR)) ? h->str_value(p) : nullptr; }
 static WINAPI void tt_sqlite3_str_vappendf(sqlite3_str *p, const char *zFormat, void *ap)
 {
     auto *h = sq();
-    if (!h->str_append || !p || !zFormat || !probe_cstr_opt(zFormat)) return;
+    if (!h->str_append || !sq_valid(p, SQ_KIND_STR) || !zFormat || !probe_cstr_opt(zFormat)) return;
     std::string out = format_sqlite_va(zFormat, ap);
     h->str_append(p, out.data(), static_cast<int>(out.size()));
 }
@@ -3792,12 +3799,13 @@ static WINAPI void *tt_sqlite3_wal_hook(sqlite3 *db, GuestWalCb cb, void *arg)
 }
 
 /* ---- Windows-specific sqlite3_win32_* exports (11 functions) ---- */
-static char *sqlite_dup_bytes(const void *src, size_t bytes)
+static char *sqlite_dup_bytes(const void *src, size_t bytes, bool reg = true)
 {
     auto *h = sq();
     void *p = h->malloc64 ? h->malloc64(static_cast<sqlite3_uint64>(bytes)) : malloc(bytes);
     if (!p) return nullptr;
     memcpy(p, src, bytes);
+    if (reg) sq_reg(p, SQ_KIND_ALLOC);
     return static_cast<char *>(p);
 }
 
@@ -3860,10 +3868,10 @@ static WINAPI int tt_sqlite3_win32_set_directory8(DWORD type, const char *zValue
     if (zValue && zValue[0]) {
         size_t zlen = 0;
         if (!tt_safe_cstrnlen(zValue, 65536, &zlen)) return SQLITE_ERROR_;
-        new_win = sqlite_dup_bytes(zValue, zlen + 1);
+        new_win = sqlite_dup_bytes(zValue, zlen + 1, false);
         if (!new_win) return SQLITE_NOMEM_;
         std::string unix_dir = translate_sqlite_path_utf8(zValue);
-        new_host = sqlite_dup_bytes(unix_dir.c_str(), unix_dir.size() + 1);
+        new_host = sqlite_dup_bytes(unix_dir.c_str(), unix_dir.size() + 1, false);
         if (!new_host) {
             if (h->free_fn) h->free_fn(new_win); else free(new_win);
             return SQLITE_NOMEM_;

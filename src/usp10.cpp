@@ -1060,7 +1060,7 @@ HRESULT get_cache(HDC hdc, void **psc, usp_cache **out)
     if (*psc) {
         tt::ScopedLock l(caches_lock);
         auto it = std::find(caches.begin(), caches.end(), (usp_cache *)*psc);
-        if (it == caches.end()) return E_INVALIDARG;
+        if (it == caches.end() || (*it)->refs <= 0) return E_INVALIDARG;
         *out = *it;
         return S_OK;
     }

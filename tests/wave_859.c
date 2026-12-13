@@ -274,21 +274,73 @@ static void test_sqlite3_safety(void)
             pFree(p2 ? p2 : p);
         }
     }
+
+    /* sqlite3_win32_utf8_to_unicode -> sqlite3_msize -> sqlite3_free */
+    typedef WCHAR *(WINAPI *u8tow_t)(const char *);
+    typedef uint64_t (WINAPI *msize_t)(void *);
+    typedef int (WINAPI *open_t)(const char *, void **);
+    typedef int (WINAPI *close_t)(void *);
+    typedef int (WINAPI *deser_t)(void *, const char *, unsigned char *, int64_t, int64_t, unsigned);
+    typedef void (WINAPI *strapp_t)(void *, const char *, int);
+    u8tow_t pU8toW = (u8tow_t)GetProcAddress(h, "sqlite3_win32_utf8_to_unicode");
+    msize_t pMsize = (msize_t)GetProcAddress(h, "sqlite3_msize");
+    open_t pOpen = (open_t)GetProcAddress(h, "sqlite3_open");
+    close_t pClose = (close_t)GetProcAddress(h, "sqlite3_close");
+    deser_t pDeser = (deser_t)GetProcAddress(h, "sqlite3_deserialize");
+    strapp_t pStrApp = (strapp_t)GetProcAddress(h, "sqlite3_str_append");
+    if (pU8toW && pMsize && pFree) {
+        WCHAR *w = pU8toW("wave859");
+        check(w != NULL && wcscmp(w, L"wave859") == 0, "sqlite3_win32_utf8_to_unicode valid");
+        if (w) {
+            check(pMsize(w) > 0, "sqlite3_msize on win32 converter alloc > 0");
+            pFree(w);
+        }
+    }
+    if (pOpen && pClose && pDeser) {
+        void *db = NULL;
+        check(pOpen(":memory:", &db) == 0 && db != NULL, "sqlite3_open(:memory:)");
+        if (db) {
+            check(pDeser(db, "main", buf, 0, 0, 1 /* SQLITE_DESERIALIZE_FREEONCLOSE */) == 21,
+                  "sqlite3_deserialize(bad pData, FREEONCLOSE) -> SQLITE_MISUSE");
+            check(pClose(db) == 0, "sqlite3_close valid");
+            check(pClose(db) == 21, "sqlite3_close double-close -> SQLITE_MISUSE");
+        }
+    }
+    if (pStrApp) {
+        pStrApp(buf, "abc", 3);
+        check(1, "sqlite3_str_append(bad str) safe");
+    }
 }
 
 static void test_dns_rpc_etw_misc(void)
 {
-    /* DNS: invalid chars return 9560 immediately; DnsServiceFreeInstance ignores bogus pointers */
+    /* DNS: invalid chars return 9560 immediately; valid DNS names & IP literals are NOT rejected as 9560 */
     HMODULE hdns = LoadLibraryA("dnsapi.dll");
     if (hdns) {
         typedef LONG (WINAPI *dqA_t)(const char *, WORD, DWORD, void *, void **, void **);
         typedef LONG (WINAPI *dqW_t)(const WCHAR *, WORD, DWORD, void *, void **, void **);
+        typedef void (WINAPI *drlf_t)(void *, int);
         typedef void (WINAPI *dsf_t)(void *);
         dqA_t pDqA = (dqA_t)GetProcAddress(hdns, "DnsQuery_A");
         dqW_t pDqW = (dqW_t)GetProcAddress(hdns, "DnsQuery_W");
+        drlf_t pDrlf = (drlf_t)GetProcAddress(hdns, "DnsRecordListFree");
         dsf_t pDsf = (dsf_t)GetProcAddress(hdns, "DnsServiceFreeInstance");
         void *rec = NULL;
-        if (pDqA) check(pDqA("bad!name", 1, 0, NULL, &rec, NULL) == 9560, "DnsQuery_A invalid char -> 9560");
+        if (pDqA) {
+            check(pDqA("bad!name", 1, 0, NULL, &rec, NULL) == 9560, "DnsQuery_A invalid char -> 9560");
+            check(pDqA("_ldap._tcp.example.com", 33, 0x100 /* DNS_QUERY_NO_WIRE_QUERY */, NULL, &rec, NULL) != 9560,
+                  "DnsQuery_A SRV underscore name != 9560");
+            check(pDqA("my-host.example.com.", 1, 0x100, NULL, &rec, NULL) != 9560,
+                  "DnsQuery_A hyphen + trailing dot != 9560");
+            rec = NULL;
+            LONG r4 = pDqA("127.0.0.1", 1, 0x100, NULL, &rec, NULL);
+            check(r4 == 0 && rec != NULL, "DnsQuery_A IPv4 literal");
+            if (rec && pDrlf) pDrlf(rec, 1);
+            rec = NULL;
+            LONG r6 = pDqA("::1", 28, 0x100, NULL, &rec, NULL);
+            check(r6 == 0 && rec != NULL, "DnsQuery_A IPv6 literal");
+            if (rec && pDrlf) pDrlf(rec, 1);
+        }
         if (pDqW) check(pDqW(L"bad!name", 1, 0, NULL, &rec, NULL) == 9560, "DnsQuery_W invalid char -> 9560");
         BYTE buf[64];
         memset(buf, 0xFF, sizeof buf);
@@ -394,6 +446,12 @@ static void test_huge_sizes(void)
         idn_t pIdn = (idn_t)GetProcAddress(hnorm, "IdnToAscii");
         WCHAR wout[32];
         if (pIdn) check(pIdn(0, L"a", 0x7FFFFFFF, wout, 32) == 0, "IdnToAscii(0x7FFFFFFF)");
+    }
+
+    {
+        WCHAR wout[32] = {0};
+        check(FoldStringW(0x80 /* MAP_FOLDDIGITS */, L"123", 0x7FFFFFFF, wout, 32) == 0, "FoldStringW(0x7FFFFFFF)");
+        check(FoldStringW(0x80, L"\xFF11\xFF12", -1, wout, 32) == 3 && wcscmp(wout, L"12") == 0, "FoldStringW valid");
     }
 
     HMODULE hoau = LoadLibraryA("oleaut32.dll");
