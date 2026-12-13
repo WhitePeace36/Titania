@@ -1283,15 +1283,17 @@ static void probe_wic(void)
         for (size_t i = 0; i < CNT(flcases); i++) {
             void *fr = NULL;
             if (SUCCEEDED(COM_FN(fn_WICCreateObj, fac, 13)(fac, &fr)) && fr) {
-                BYTE fb[64];
-                memset(fb, 0, sizeof(fb));
-                HRESULT ihr = COM_FN(fn_FlipInit, fr, 8)(fr, flcases[i].nullsrc ? NULL : bmp, flcases[i].opt);
-                if (SUCCEEDED(ihr)) {
-                    COM_FN(fn_SrcCopyPx, fr, 7)(fr, NULL, 16u, 64u, fb);
-                    emit_hr(flcases[i].k, ihr, E("p0=%02x%02x%02x%02x", fb[0], fb[1], fb[2], fb[3]));
-                } else {
-                    emit_hr(flcases[i].k, ihr, "-");
-                }
+                PROBE_TRY(flcases[i].k, {
+                    BYTE fb[64];
+                    memset(fb, 0, sizeof(fb));
+                    HRESULT ihr = COM_FN(fn_FlipInit, fr, 8)(fr, flcases[i].nullsrc ? NULL : bmp, flcases[i].opt);
+                    if (SUCCEEDED(ihr)) {
+                        COM_FN(fn_SrcCopyPx, fr, 7)(fr, NULL, 16u, 64u, fb);
+                        emit_hr(_pk, ihr, E("p0=%02x%02x%02x%02x", fb[0], fb[1], fb[2], fb[3]));
+                    } else {
+                        emit_hr(_pk, ihr, "-");
+                    }
+                });
                 safe_release(&fr);
             } else {
                 emit_skip(flcases[i].k, "no_fr");
@@ -1845,6 +1847,7 @@ static void probe_mf(void)
         };
         for (size_t i = 0; i < CNT(sk); i++) emit_skip(sk[i], "no_attr");
     }
+    if (attr2) COM_FN(fn_AVoid, attr2, 20)(attr2); /* break K_UNK self-cycle from CopyAllItems */
     safe_release(&attr2);
     safe_release(&attr);
 
@@ -2225,7 +2228,7 @@ static void probe_dxgi_d3d11(void)
         /* 4c. CheckFormatSupport & CheckMultisampleQualityLevels */
         UINT sup = 0, ql = 0;
         CALL_HR("d3d11.fmt.rgba8",     COM_FN(fn_ChkFmt, dev, 29)(dev, 28u /*R8G8B8A8_UNORM*/, &sup),
-                E("tex2d=%d;rt=%d;samp=%d", (sup & 0x20u) != 0, (sup & 0x4000u) != 0, (sup & 0x1000u) != 0));
+                E("tex2d=%d;rt=%d;samp=%d", (sup & 0x20u) != 0, (sup & 0x4000u) != 0, (sup & 0x200u) != 0));
         sup = 0;
         CALL_HR("d3d11.fmt.bgra8",     COM_FN(fn_ChkFmt, dev, 29)(dev, 87u /*B8G8R8A8_UNORM*/, &sup),
                 E("tex2d=%d;rt=%d", (sup & 0x20u) != 0, (sup & 0x4000u) != 0));
