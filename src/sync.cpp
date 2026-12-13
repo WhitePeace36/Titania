@@ -2390,6 +2390,10 @@ static NTSTATUS sync_named_nt(DWORD err)
     case ERROR_INVALID_HANDLE: return (NTSTATUS)0xC0000024;      /* STATUS_OBJECT_TYPE_MISMATCH */
     case ERROR_ACCESS_DENIED: return (NTSTATUS)0xC0000022;       /* STATUS_ACCESS_DENIED */
     case ERROR_NOT_ENOUGH_MEMORY: return (NTSTATUS)0xC0000017;   /* STATUS_NO_MEMORY */
+    case 1307: return (NTSTATUS)0xC000005A;                      /* ERROR_INVALID_OWNER -> STATUS_INVALID_OWNER */
+    case 1314: return (NTSTATUS)0xC0000061;                      /* ERROR_PRIVILEGE_NOT_HELD -> STATUS_PRIVILEGE_NOT_HELD */
+    case 1336: return (NTSTATUS)0xC0000077;                      /* ERROR_INVALID_ACL -> STATUS_INVALID_ACL */
+    case 1338: return (NTSTATUS)0xC0000079;                      /* ERROR_INVALID_SECURITY_DESCR -> STATUS_INVALID_SECURITY_DESCR */
     default: return (NTSTATUS)0xC000000D;                        /* STATUS_INVALID_PARAMETER */
     }
 }
