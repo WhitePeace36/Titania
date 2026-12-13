@@ -4239,7 +4239,10 @@ const void *slice_present_chain(const void *chain, const std::vector<uint32_t> &
 }
 static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, const VkPresentInfoKHR *pi)
 {
-    std::vector<rswap_ref> rs(pi->swapchainCount);
+    rswap_ref rs_stack[4];
+    std::vector<rswap_ref> rs_heap;
+    rswap_ref *rs = rs_stack;
+    if (pi->swapchainCount > 4) { rs_heap.resize(pi->swapchainCount); rs = rs_heap.data(); }
     rswap *first = NULL;
     for (uint32_t i = 0; i < pi->swapchainCount; i++) {
         rs[i] = rswap_of(pi->pSwapchains[i]);
@@ -4255,8 +4258,16 @@ static __attribute__((noinline, cold)) VkResult remote_queue_present(VkQueue q, 
     uint64_t wall0 = stats ? clock_ns(CLOCK_MONOTONIC) : 0, cpu0 = stats ? clock_ns(CLOCK_THREAD_CPUTIME_ID) : 0;
     bool cpu_wait = false, waited = false;   /* waited: one of the fallbacks waited although nothing should */
     for (uint32_t i = 0; i < pi->swapchainCount && !cpu_wait; i++) cpu_wait = !rs[i] || !rs[i]->sync;
-    std::vector<VkPipelineStageFlags> stages(pi->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
-    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, pi->waitSemaphoreCount, pi->pWaitSemaphores, stages.data() };
+    VkPipelineStageFlags stages_stack[8];
+    std::vector<VkPipelineStageFlags> stages_heap;
+    VkPipelineStageFlags *stages = stages_stack;
+    if (pi->waitSemaphoreCount > 8) {
+        stages_heap.assign(pi->waitSemaphoreCount, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
+        stages = stages_heap.data();
+    } else {
+        for (uint32_t i = 0; i < pi->waitSemaphoreCount; i++) stages_stack[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    }
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO, NULL, pi->waitSemaphoreCount, pi->pWaitSemaphores, stages };
     VkResult res = __atomic_load_n(&tt_real_vkQueueSubmit, __ATOMIC_ACQUIRE)(q, 1, &si, first->fence);
     if (res != VK_SUCCESS) return res;
     int sync_file = -1;   /* -1: the rendering is done */

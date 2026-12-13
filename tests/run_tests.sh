@@ -2054,6 +2054,7 @@ run "wave_875 (Wave 875: Win11 26100 matrix OK->OK & crash-safety parity across 
 run "wave_880a (Wave 880A: VM protect host-pointer fix, final 3 pthread_mutex conversions, Class B fault safety)" "WAVE_880A OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_880a.exe
 run "wave_880b (Wave 880B: zero-syscall memprobe + concurrent IsBadWritePtr + lock-free threadpool + mailslot c->mu lift)" "WAVE_880B OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_880b.exe
 run "wave_881 (Wave 881: Schannel lock-free atomic slot table + Class B Tier 2 mutex probe lifts)" "WAVE_881 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_881.exe
+run "wave_883 (Wave 883: filtered GetMessage no-spin, WM_INPUT headroom/merge wake, GdiAlphaBlend 1:1 direct row + TLS scratch, winmm TIME_PERIODIC hitch rebase)" "WAVE_883 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_883.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

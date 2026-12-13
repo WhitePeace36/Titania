@@ -79,9 +79,15 @@ DWORD WINAPI timer_thread(void *)
         for (MmTimer &t : timers)
             if (t.id && !t.firing && (!next || t.due_ns < next->due_ns)) next = &t;
         if (!next) { pthread_cond_wait(&wake, &lock); continue; }
-        if (mono_ns() < next->due_ns) { timespec ts = ns_to_ts(next->due_ns); pthread_cond_clockwait(&wake, &lock, CLOCK_MONOTONIC, &ts); continue; }   /* re-evaluated: timers may have changed */
+        int64_t now = mono_ns();
+        if (now < next->due_ns) { timespec ts = ns_to_ts(next->due_ns); pthread_cond_clockwait(&wake, &lock, CLOCK_MONOTONIC, &ts); continue; }   /* re-evaluated: timers may have changed */
         MmTimer t = *next;
-        if (t.flags & TIME_PERIODIC) next->due_ns += (int64_t)t.delay * 1000000LL;
+        if (t.flags & TIME_PERIODIC) {
+            int64_t period_ns = (int64_t)t.delay * 1000000LL;
+            next->due_ns += period_ns;
+            int64_t cap = period_ns * 4 > 50000000LL ? period_ns * 4 : 50000000LL;
+            if (now - next->due_ns > cap) next->due_ns = now + period_ns;   /* avoid catch-up storm after hitch/suspend */
+        }
         /* a one-shot timer is gone once its callback returns: during the callback its ID is still
          * valid, so timeKillEvent from the callback succeeds, as on Windows (bug: TIMERR_NOCANDO,
          * Wine's timer.c test_timer_lifetime) */

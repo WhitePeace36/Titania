@@ -263,6 +263,7 @@ struct glsurf {   /* never freed: a pending frame callback may still increment f
     struct wl_egl_window *ew = nullptr;
     struct tt_wl_window *ww = nullptr;
     struct tt_wl_child *wl_child = nullptr;
+    void *wls = nullptr;
     void *detached_wls = nullptr;
     bool wayland = false;
     bool dead = false;
@@ -308,6 +309,10 @@ static void glsurf_unref_locked(glsurf *s)
         void *wls = s->detached_wls;
         s->detached_wls = nullptr;
         tt_wl_destroy_detached_surface(wls);
+    } else if (s->wls && s->ww) {
+        void *wls = tt_wl_detach_content_surface(s->ww, s->wls);
+        s->wls = nullptr;
+        if (wls) tt_wl_destroy_detached_surface(wls);
     }
     /* keep s itself allocated so any late Wayland frame callback can safely increment frame_seq */
 }
@@ -401,6 +406,7 @@ static glsurf *surface_for(HWND hwnd, DWORD *err)
         if (wls) {
             s->ww = top->wl;
             s->wl_child = ch;
+            s->wls = is_child ? nullptr : wls;
             s->ew = h_wl_egl_window_create(wls, s->w, s->h);
             EGLAttrib a[] = { EGL_GL_COLORSPACE_KHR, EGL_GL_COLORSPACE_SRGB_KHR, EGL_NONE };
             s->surf = h_eglCreatePlatformWindowSurface(dpy, f.cfg, s->ew, has_colorspace ? a : a + 2);
@@ -408,6 +414,11 @@ static glsurf *surface_for(HWND hwnd, DWORD *err)
             if (s->surf == EGL_NO_SURFACE) {
                 h_wl_egl_window_destroy(s->ew); s->ew = nullptr;
                 if (s->wl_child) { tt_wl_child_destroy(s->wl_child); s->wl_child = nullptr; }
+                else if (s->wls) {
+                    void *d = tt_wl_detach_content_surface(s->ww, s->wls);
+                    s->wls = nullptr;
+                    if (d) tt_wl_destroy_detached_surface(d);
+                }
             } else s->wayland = true;
         } else if (ch) tt_wl_child_destroy(ch);
     } else if (!gl_wayland) s->surf = make_pbuffer(f, s->w, s->h);
@@ -694,7 +705,7 @@ static BOOL swap_buffers(HDC dc)
          * arm next frame callback and mark in_swap in this same lock hold -> 2 gl_lock holds total. */
         if (interval > 0) {
             uint32_t fseq = __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE);
-            bool armed = s->wl_child ? tt_wl_child_frame(s->wl_child, &s->frame_seq) : tt_wl_content_frame(ww, &s->frame_seq);
+            bool armed = s->wl_child ? tt_wl_child_frame(s->wl_child, &s->frame_seq) : tt_wl_content_frame(ww, &s->frame_seq, s->wls);
             s->frame_wait_seq = fseq;
             s->frame_pending = armed;
         }
@@ -732,7 +743,7 @@ static BOOL swap_buffers(HDC dc)
         }
         if (interval > 0) {
             uint32_t fseq = __atomic_load_n(&s->frame_seq, __ATOMIC_ACQUIRE);
-            bool armed = s->wl_child ? tt_wl_child_frame(s->wl_child, &s->frame_seq) : tt_wl_content_frame(ww, &s->frame_seq);
+            bool armed = s->wl_child ? tt_wl_child_frame(s->wl_child, &s->frame_seq) : tt_wl_content_frame(ww, &s->frame_seq, s->wls);
             s->frame_wait_seq = fseq;
             s->frame_pending = armed;
         }
@@ -793,7 +804,8 @@ void tt_gl_window_destroyed(HWND hwnd, bool keep_format)
                 s->wl_child = nullptr;
                 s->detached_wls = tt_wl_child_detach(ch);
             } else if (s->ww) {
-                s->detached_wls = tt_wl_detach_content_surface(s->ww);
+                s->detached_wls = tt_wl_detach_content_surface(s->ww, s->wls);
+                s->wls = nullptr;
             }
         }
         glsurf_unref_locked(s);   /* drop surfaces-map ref; EGLSurface/wl_egl_window/wl_surface go once refs hit 0 */

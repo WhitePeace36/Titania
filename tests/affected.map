@@ -1210,3 +1210,13 @@ src/setupapi_inf.cpp      ^(setupapi|wave_881)\b
 src/comctl32.cpp          ^(comctl32|wave_881)\b
 src/powrprof.cpp          ^(wave_881)\b
 src/mscms.cpp             ^(wave_881)\b
+
+tests/wave_883.c          ^wave_883\b
+src/user32_msg.cpp        ^(user32|msgqueue|rawinput|wave_883)\b
+src/user32_events.cpp     ^(user32|rawinput|keyboard|wave_883)\b
+src/gdi_blit.cpp          ^(gdi|wave_883)\b
+src/winmm_timer.cpp       ^(winmm|wave_883)\b
+src/wayland.cpp           ^(gdiwl|wlhints|vkwsi|opengl|wave_883)\b
+src/wayland_surface.cpp   ^(gdiwl|wlhints|vkwsi|wave_883)\b
+src/wayland_popup.cpp     ^(gdiwl|wlhints|vkwsi|opengl|wave_883)\b
+src/audio.cpp             ^(audio|midi|xaudio2|mmdevapi)\b

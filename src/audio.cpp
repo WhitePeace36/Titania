@@ -978,6 +978,14 @@ public:
         pthread_mutex_init(&lock_, nullptr);
         pthread_cond_init(&cond_, nullptr);
         for (float &v : chvol_) v = 1.0f;
+        if (const char *v = getenv("TITANIA_TEST_AUDIO_STALL")) {
+            unsigned a, l;
+            if (sscanf(v, "%u:%u", &a, &l) == 2) {
+                stall_on_ = true;
+                stall_start_ms_ = a;
+                stall_end_ms_ = (uint64_t)a + l;
+            }
+        }
     }
     ~AudioClient()
     {
@@ -1994,13 +2002,13 @@ private:
         __atomic_store_n(&invalidated_, true, __ATOMIC_RELAXED);
         return true;
     }
+    bool stall_on_ = false;
+    uint64_t stall_start_ms_ = 0, stall_end_ms_ = 0;
     bool null_stalled() const
     {
-        const char *v = getenv("TITANIA_TEST_AUDIO_STALL");
-        unsigned a, l;
-        if (!v || sscanf(v, "%u:%u", &a, &l) != 2) return false;
+        if (!stall_on_) return false;
         uint64_t t = (tt_monotonic_100ns() - created_) / 10000;
-        return t >= a && t < (uint64_t)a + l;
+        return t >= stall_start_ms_ && t < stall_end_ms_;
     }
     bool capture_ = false, loopback_ = false, discont_ = false, pkt_valid_ = false, was_started_ = false, rate_adjust_ = false;
     REFERENCE_TIME latency_ = 0;

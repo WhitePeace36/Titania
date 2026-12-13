@@ -811,33 +811,42 @@ static bool queue_raw(tt_thread *t, HWND h, const RAWINPUT *ri)
     const uint16_t qs = QS_RAWINPUT_;
     const uint16_t raw_src = input_src_pack(ri->dwType == 0 ? IMDT_MOUSE_ : IMDT_KEYBOARD_, in_send_input ? IMO_INJECTED_ : IMO_HARDWARE_);
     pthread_mutex_lock(&q->lock);
+    int used = (q->tail - q->head + QMAX) % QMAX;
     int next = (q->tail + 1) % QMAX;
-    if (next == q->head) {
+    /* Coalesce consecutive matching relative-mouse WM_INPUT once depth reaches QMAX - 256 so high-polling
+     * mouse bursts leave headroom for WM_KEYDOWN/WM_KEYUP/buttons/PostMessage instead of starving them. */
+    if (used >= QMAX - 256 && ri->dwType == 0 && !(ri->d.mouse.usFlags & 1 /* MOUSE_MOVE_ABSOLUTE */) && !ri->d.mouse.usButtonFlags) {
         bool merged = false;
-        if (ri->dwType == 0 && !(ri->d.mouse.usFlags & 1 /* MOUSE_MOVE_ABSOLUTE */) && !ri->d.mouse.usButtonFlags) {
-            for (int r = q->tail; r != q->head; ) {
-                r = (r + QMAX - 1) % QMAX;
-                if (q->ring[r].message != WM_INPUT || !(q->qs[r] & QS_RAWINPUT_)) continue;
-                pthread_mutex_lock(&raw_lock);
-                int i = raw_index_locked((uintptr_t)q->ring[r].lParam);
-                if (i >= 0 && q->ring[r].wParam == ri->wParam) {
-                    RAWINPUT &o = raw_ring[i];
-                    if (o.dwType == 0 && o.hDevice == ri->hDevice && !(o.d.mouse.usFlags & 1) && !o.d.mouse.usButtonFlags) {
-                        o.d.mouse.lLastX += ri->d.mouse.lLastX; o.d.mouse.lLastY += ri->d.mouse.lLastY;
-                        o.d.mouse.ulExtraInformation = ri->d.mouse.ulExtraInformation;
-                        q->ring[r].time = msg_time(); q->ring[r].pt = cursor_pos_get();
-                        q->extra[r] = in_send_input ? (LPARAM)injected_extra : 0;
-                        q->input_src[r] = raw_src;
-                        merged = true;
-                    }
+        for (int r = q->tail; r != q->head; ) {
+            r = (r + QMAX - 1) % QMAX;
+            if (q->ring[r].message != WM_INPUT || !(q->qs[r] & QS_RAWINPUT_)) continue;
+            pthread_mutex_lock(&raw_lock);
+            int i = raw_index_locked((uintptr_t)q->ring[r].lParam);
+            if (i >= 0 && q->ring[r].hwnd == h && q->ring[r].wParam == ri->wParam) {
+                RAWINPUT &o = raw_ring[i];
+                if (o.dwType == 0 && o.hDevice == ri->hDevice && !(o.d.mouse.usFlags & 1) && !o.d.mouse.usButtonFlags) {
+                    o.d.mouse.lLastX += ri->d.mouse.lLastX; o.d.mouse.lLastY += ri->d.mouse.lLastY;
+                    o.d.mouse.ulExtraInformation = ri->d.mouse.ulExtraInformation;
+                    q->ring[r].time = msg_time(); q->ring[r].pt = cursor_pos_get();
+                    q->extra[r] = in_send_input ? (LPARAM)injected_extra : 0;
+                    q->input_src[r] = raw_src;
+                    merged = true;
                 }
-                pthread_mutex_unlock(&raw_lock);
-                break;                                       /* only the newest WM_INPUT: events stay in order */
             }
+            pthread_mutex_unlock(&raw_lock);
+            break;                                       /* only the newest WM_INPUT: events stay in order */
         }
+        if (merged) {
+            __atomic_or_fetch(&q->changed, qs_report(qs), __ATOMIC_RELEASE);
+            pthread_mutex_unlock(&q->lock);
+            wake_raw_target(t);
+            return true;
+        }
+    }
+    if (next == q->head) {
         pthread_mutex_unlock(&q->lock);
-        if (!merged) TT_FIXME("message queue overflow: raw input dropped\n");
-        return merged;
+        TT_FIXME("message queue overflow: raw input dropped\n");
+        return false;
     }
     pthread_mutex_lock(&raw_lock);
     HANDLE hr = raw_push_locked(ri);

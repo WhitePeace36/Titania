@@ -217,7 +217,7 @@ static void pres_rearm_due(int64_t *now_out)
     size_t w = 0;
     for (size_t i = 0; i < pres_deferred.size(); i++) {
         struct tt_wl_window *ww = pres_deferred[i];
-        if (!ww->vk_surface || !ww->shown || ww->fb_content || ww->pres_next_ns <= 0) {
+        if ((!ww->vk_surface && !ww->vk_extras) || !ww->shown || ww->fb_content || ww->pres_next_ns <= 0) {
             ww->pres_next_ns = 0;
             continue;
         }
@@ -255,7 +255,7 @@ static void fb_finish(pres_req *r, struct wp_presentation_feedback *f, bool pres
         if (ww->fb_content == r) {
             ww->fb_content = NULL;
             if (presented) ww->pres_anchored = true;
-            if (ww->vk_surface && ww->shown) {
+            if ((ww->vk_surface || ww->vk_extras) && ww->shown) {
                 /* Throttle vk_surface feedback to 4 Hz (250 ms) once anchored (50 ms backoff while
                  * unanchored) so 200-400 FPS games do not contend on display->mutex every frame while
                  * still re-anchoring quickly after mode/VRR changes or vblank resets. */
@@ -799,14 +799,24 @@ static void *event_thread(void *p)
             break;
         }
         if (dead) break;
+        bool want_out = false;
         if (__atomic_load_n(&wl.flush_needed, __ATOMIC_ACQUIRE) &&
             __atomic_exchange_n(&wl.flush_needed, false, __ATOMIC_ACQ_REL)) {
-            if (wl_display_flush(wl.display) < 0 && errno == EAGAIN)
+            if (wl_display_flush(wl.display) < 0 && errno == EAGAIN) {
                 __atomic_store_n(&wl.flush_needed, true, __ATOMIC_RELEASE);
+                want_out = true;
+            }
         }
         if (slow_poll_ms) usleep(slow_poll_ms * 1000);
-        struct pollfd fds[2] = { { fd, POLLIN, 0 }, { wl.repeat_fd, POLLIN, 0 } };
-        if (poll(fds, wl.repeat_fd >= 0 ? 2 : 1, pres_poll_timeout_ms(poll_now)) < 0) { wl_display_cancel_read(wl.display); if (errno == EINTR) continue; break; }
+        struct pollfd fds[3] = {
+            { fd, (short)(POLLIN | (want_out ? POLLOUT : 0)), 0 },
+            { wl.repeat_fd, POLLIN, 0 },
+            { wl.wake_fd, POLLIN, 0 },
+        };
+        if (poll(fds, 3, pres_poll_timeout_ms(poll_now)) < 0) { wl_display_cancel_read(wl.display); if (errno == EINTR) continue; break; }
+        if (wl.wake_fd >= 0 && (fds[2].revents & POLLIN)) {
+            uint64_t n; ssize_t r = read(wl.wake_fd, &n, sizeof n); (void)r;
+        }
         if (fds[0].revents & POLLIN) { if (wl_display_read_events(wl.display) < 0) break; }
         else wl_display_cancel_read(wl.display);
         /* the compositor's last events (a protocol error is sent just before the hangup) are
@@ -875,6 +885,7 @@ static void wl_init(void)
     wl_display_roundtrip(wl.display);   /* xdg_output */
     if (!wl.compositor || !wl.wm_base || !wl.shm || !wl.subcompositor) { tt_log("compositor lacks core globals (xdg_wm_base/wl_shm)\n"); return; }
     wl.repeat_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+    wl.wake_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (pw.mgr) {
         pw.queue = wl_display_create_queue(wl.display);
         pw.wrapper = (struct wl_display *)wl_proxy_create_wrapper(wl.display);

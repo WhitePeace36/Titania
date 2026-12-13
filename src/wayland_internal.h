@@ -11,6 +11,7 @@
 #include "kbdlayout.h"
 #include <sys/mman.h>
 #include <sys/timerfd.h>
+#include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <poll.h>
 #include <unistd.h>
@@ -95,7 +96,7 @@ struct tt_wl_window {
     /* further Vulkan surfaces while one holds vk_surface (a second D3D swapchain, bug 282): sibling content
      * subsurfaces with vk_surface's placement and no input. z: stacking order (the highest on top; vk_z is
      * vk_surface's); the latest presenter is raised (tt_wl_vulkan_presented) */
-    struct vk_extra { struct wl_surface *s; struct wl_subsurface *sub; struct wp_viewport *vp; struct wp_content_type_v1 *ctype; uint32_t z; int opaque_state; struct vk_extra *next; } *vk_extras;
+    struct vk_extra { struct wl_surface *s; struct wl_subsurface *sub; struct wp_viewport *vp; struct wp_content_type_v1 *ctype; uint32_t z; int opaque_state; bool wsi; struct vk_extra *next; } *vk_extras;
     struct tt_wl_child *gl_children;   /* positioned subsurfaces for WS_CHILD OpenGL windows */
     uint32_t vk_z, vk_z_next;
     struct tt_wl_buf *bg;
@@ -288,7 +289,7 @@ struct tt_wl_state {
     int confine_rect[4];                     /* its rectangle in the window's surface coordinates (application pixels) */
     bool confined_has_rgn;                   /* what the confinement was made with (surface units) */
     int confined_rgn[4];
-    int repeat_rate, repeat_delay, repeat_fd = -1;
+    int repeat_rate, repeat_delay, repeat_fd = -1, wake_fd = -1;
     uint32_t repeat_key;
     tt_monitor *monitors[16];
     struct zxdg_output_v1 *xdg_outputs[16];
@@ -345,6 +346,7 @@ struct tt_wl_pw_t {
 namespace tt_wl {
 /* defined in one file of the wayland.cpp group and used by the others */
 extern struct tt_wl_state wl;
+void prepare_background_locked(struct tt_wl_window *ww);
 void attach_background(struct tt_wl_window *ww);
 struct tt_wl_buf *buf_wrap(struct wl_buffer *b);
 void buf_retire(struct tt_wl_buf *mb);
@@ -437,11 +439,22 @@ static inline void wl_mark_flush(void)
     if (!__atomic_load_n(&wl.flush_needed, __ATOMIC_RELAXED))
         __atomic_store_n(&wl.flush_needed, true, __ATOMIC_RELEASE);
 }
+static inline void wl_wake_event_thread(void)
+{
+    int fd = __atomic_load_n(&wl.wake_fd, __ATOMIC_ACQUIRE);
+    if (fd >= 0) {
+        uint64_t one = 1;
+        ssize_t r = write(fd, &one, sizeof one);
+        (void)r;
+    }
+}
 static inline void flush(void)
 {
     if (!wl.display) return;
-    if (wl_display_flush(wl.display) < 0 && errno == EAGAIN)
+    if (wl_display_flush(wl.display) < 0 && errno == EAGAIN) {
         wl_mark_flush();
+        wl_wake_event_thread();
+    }
 }
 static inline int64_t mono_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (int64_t)t.tv_sec * 1000000000 + t.tv_nsec; }
 static inline struct tt_wl_window *surface_window(struct wl_surface *s) { return s ? (struct tt_wl_window *)wl_surface_get_user_data(s) : NULL; }

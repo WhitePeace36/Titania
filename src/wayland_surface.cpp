@@ -72,17 +72,88 @@ void tt_wl::buf_retire(struct tt_wl_buf *mb)
 
 static void apply_alpha_modifier(struct tt_wl_window *ww);
 static int pick_free_gdi_locked(struct tt_wl_window *ww, int w, int h, bool want_alpha, bool may_unlock = false);
+static bool drain_pend_unlock(struct tt_wl_window *ww, tt_wl_window::gdi_buf *g);
 static void send_full_damage(struct wl_surface *s)
 {
     if (wl_surface_get_version(s) >= 4) wl_surface_damage_buffer(s, 0, 0, INT32_MAX, INT32_MAX);
     else wl_surface_damage(s, 0, 0, INT32_MAX, INT32_MAX);
 }
+void tt_wl::prepare_background_locked(struct tt_wl_window *ww)
+{
+    if (!ww->surface || ww->gdi_last < 0) return;
+    tt_wl_window::gdi_buf *g = &ww->gdi[ww->gdi_last];
+    if (!g->b || !g->valid || g->writing || g->retired) return;
+    if (g->busy == 0 || ww->attached_buf == g->b) return;
+    /* Surface was detached/replaced before compositor released g->b: clone into a free slot
+     * with tt_wl_lock() dropped across memfd/fill/mmap and the pixel copy, before any protocol ack/commit. */
+    int src_idx = ww->gdi_last;
+    int gw = g->w, gh = g->h;
+    bool ga = g->alpha;
+    uint32_t *src_px = g->px;
+    struct wl_surface *orig_surf = ww->surface;
+    g->writing = true;
+    int copy_idx = pick_free_gdi_locked(ww, gw, gh, ga, true);
+    if (!ww->surface || ww->surface != orig_surf || g->retired || ww->gdi_last != src_idx || g->busy == 0 || ww->attached_buf == g->b) {
+        g->writing = false;
+        if (g->retired && g->busy == 0) { gdi_buf_free(g); wl_mark_flush(); }
+        if (copy_idx >= 0 && !ww->surface && !ww->win) { gdi_buf_free(&ww->gdi[copy_idx]); wl_mark_flush(); }
+        if (!g->retired && g->busy == 0 && ww->pend) {
+            if (drain_pend_unlock(ww, g)) flush();
+            tt_wl_lock();
+        }
+        return;
+    }
+    if (copy_idx >= 0) {
+        tt_wl_window::gdi_buf *ng = &ww->gdi[copy_idx];
+        ng->writing = true;
+        ng->valid = false;
+        ng->dirty.full = true;
+        ng->dirty.count = 0;
+        uint32_t *dst_px = ng->px;
+        size_t bytes = (size_t)gw * (size_t)gh * 4;
+        tt_wl_unlock();
+        memcpy(dst_px, src_px, bytes);
+        tt_wl_lock();
+        g->writing = false;
+        ng->writing = false;
+        if (g->retired && g->busy == 0) { gdi_buf_free(g); wl_mark_flush(); }
+        if (ng->retired) {
+            if (ng->busy == 0) { gdi_buf_free(ng); wl_mark_flush(); }
+            return;
+        }
+        if (ww->surface == orig_surf && ww->gdi_last == src_idx && !g->retired && g->valid) {
+            ng->valid = g->valid;
+            ng->compose_gen = g->compose_gen;
+            ng->dirty = g->dirty;
+            ww->gdi_last = copy_idx;
+        }
+        if (!g->retired && g->busy == 0 && ww->pend) {
+            if (drain_pend_unlock(ww, g)) flush();
+            tt_wl_lock();
+        }
+        return;
+    }
+    g->writing = false;
+    if (g->retired && g->busy == 0) { gdi_buf_free(g); wl_mark_flush(); }
+    else if (!g->retired && g->busy == 0 && ww->pend) {
+        if (drain_pend_unlock(ww, g)) flush();
+        tt_wl_lock();
+    }
+}
 void tt_wl::attach_background(struct tt_wl_window *ww)
 {
     if (!ww->surface || ww->surf_w <= 0 || ww->surf_h <= 0) return;
-    if (ww->gdi_last >= 0 && ww->gdi[ww->gdi_last].b && ww->gdi[ww->gdi_last].valid && !ww->gdi[ww->gdi_last].writing && !ww->gdi[ww->gdi_last].retired) {   /* what GDI drew last, scaled to the surface */
+    if (ww->gdi_last >= 0 && ww->gdi[ww->gdi_last].b && ww->gdi[ww->gdi_last].valid && !ww->gdi[ww->gdi_last].retired) {   /* what GDI drew last, scaled to the surface */
         tt_wl_window::gdi_buf *g = &ww->gdi[ww->gdi_last];
-        if (g->busy > 0 && ww->attached_buf == g->b) {
+        if (g->writing) {
+            if (ww->attached_buf) {
+                if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
+                ww->attached_surf_w = ww->surf_w;
+                ww->attached_surf_h = ww->surf_h;
+                return;
+            }
+            g = NULL;
+        } else if (g->busy > 0 && ww->attached_buf == g->b) {
             /* Never re-attach an already-busy wl_buffer: refcounting compositors only emit
              * wl_buffer.release on 1->0, so keeping the existing buffer avoids busy++ starvation. */
             declare_opaque(ww, g->alpha);
@@ -91,21 +162,14 @@ void tt_wl::attach_background(struct tt_wl_window *ww)
             ww->attached_surf_w = ww->surf_w;
             ww->attached_surf_h = ww->surf_h;
             return;
-        }
-        if (g->busy > 0) {
-            /* Surface was detached/replaced before compositor released g->b: clone into a free slot. */
-            int copy_idx = pick_free_gdi_locked(ww, g->w, g->h, g->alpha);
-            if (copy_idx >= 0) {
-                tt_wl_window::gdi_buf *ng = &ww->gdi[copy_idx];
-                memcpy(ng->px, g->px, (size_t)g->w * (size_t)g->h * 4);
-                ng->valid = g->valid;
-                ng->compose_gen = g->compose_gen;
-                ng->dirty = g->dirty;
-                ww->gdi_last = copy_idx;
-                g = ng;
-            } else {
-                g = NULL;
+        } else if (g->busy > 0) {
+            if (ww->attached_buf) {
+                if (ww->viewport) wp_viewport_set_destination(ww->viewport, ww->surf_w, ww->surf_h);
+                ww->attached_surf_w = ww->surf_w;
+                ww->attached_surf_h = ww->surf_h;
+                return;
             }
+            g = NULL;
         }
         if (g) {
             declare_opaque(ww, g->alpha);
@@ -868,6 +932,25 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
         free(buf);
         return;
     }
+    /* Re-check for a free buffer (unlocking for memfd/fill/mmap if needed) so ww->pend is never stranded. */
+    pick = pick_free_gdi_locked(ww, w, h, want_alpha, true);
+    if (!ww->surface && !ww->win) {
+        if (pick >= 0) gdi_buf_free(&ww->gdi[pick]);
+        tt_wl_unlock();
+        free(buf);
+        if (pick >= 0) flush();
+        return;
+    }
+    min_seq = __atomic_load_n(&ww->gdi_min_seq, __ATOMIC_ACQUIRE);
+    if (my_seq < min_seq || my_seq <= ww->gdi_committed_seq || (ww->pend && my_seq <= ww->pend_seq)) {
+        if (pick >= 0 && ww->gdi[pick].busy == 0) {
+            if (drain_pend_unlock(ww, &ww->gdi[pick])) flush();
+        } else {
+            tt_wl_unlock();
+        }
+        free(buf);
+        return;
+    }
     expected_seq = (ww->pend && ww->pend_seq > ww->gdi_committed_seq) ? ww->pend_seq + 1 : ww->gdi_committed_seq + 1;
     if (has_dmg && my_seq != expected_seq) has_dmg = false;
     if (ww->pend) {
@@ -877,8 +960,6 @@ void tt_wl_present_surface(struct tt_wl_window *ww, const uint32_t *px, int w, i
             dmg = rect_merge_nonempty(dmg, rect_clamp(ww->pend_damage, w, h));
         free(ww->pend); ww->pend = NULL; ww->pend_composed = false; ww->pend_seq = 0;
     }
-    /* Re-check for a free buffer so ww->pend is never stranded if all buffers released while unlocked. */
-    pick = pick_free_gdi_locked(ww, w, h, want_alpha);
     if (pick >= 0) {
         tt_wl_window::gdi_buf *g = &ww->gdi[pick];
         tt_wl_window::gdi_rect_list copy_list = {};
@@ -1663,6 +1744,8 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     struct tt_wl_window *ww = ((tt_wl_window*)d);
     tt_wl_lock();
     if (!configure_current(ww, x)) { tt_wl_unlock(); return; }
+    prepare_background_locked(ww);
+    if (!configure_current(ww, x)) { tt_wl_unlock(); return; }
     xdg_surface_ack_configure(x, serial);
     uint32_t settled = fs_settled(ww);
     bool m_settled = max_settled(ww);
@@ -1707,7 +1790,7 @@ static void xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     update_vk_viewport(ww);
     attach_background(ww);
     pres_request(ww, false);
-    if (ww->vk_surface && !ww->fb_content && !ww->pres_next_ns) pres_request(ww, true);
+    if ((ww->vk_surface || ww->vk_extras) && !ww->fb_content && !ww->pres_next_ns) pres_request(ww, true);
     update_constraint(ww);   /* clip region in surface units follows the new size/scale; committed right below */
     wl_surface_commit(ww->surface);
     bool mapped_now = !ww->configured;

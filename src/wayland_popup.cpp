@@ -115,6 +115,8 @@ static void popup_xdg_configure(void *d, struct xdg_surface *x, uint32_t serial)
     struct tt_wl_window *ww = (tt_wl_window *)d;
     tt_wl_lock();
     if (!configure_current(ww, x)) { tt_wl_unlock(); return; }
+    prepare_background_locked(ww);
+    if (!configure_current(ww, x)) { tt_wl_unlock(); return; }
     xdg_surface_ack_configure(x, serial);
     ww->configured = true;
     attach_background(ww);
@@ -334,10 +336,10 @@ static int replace_surface(struct tt_wl_window *ww, bool with_xdg_roles = true)
     if (with_xdg_roles) create_surfaces(ww);
     else create_bare_surface(ww, false);
     /* the content surfaces again in their stacking order (each new subsurface goes on top) */
-    for (int64_t done = -1; ww->surface && ww->vk_surface;) {
+    for (int64_t done = -1; ww->surface && (ww->vk_surface || ww->vk_extras);) {
         tt_wl_window::vk_extra *low = NULL;
         for (auto *x = ww->vk_extras; x; x = x->next) if (x->z > done && (!low || x->z < low->z)) low = x;
-        if (!ww->vk_sub && ww->vk_z > done && (!low || ww->vk_z < low->z)) {
+        if (ww->vk_surface && !ww->vk_sub && ww->vk_z > done && (!low || ww->vk_z < low->z)) {
             ww->vk_sub = wl_subcompositor_get_subsurface(wl.subcompositor, ww->vk_surface, ww->surface);
             wl_subsurface_set_position(ww->vk_sub, ww->vk_x, ww->vk_y);
             wl_subsurface_set_desync(ww->vk_sub);
@@ -394,6 +396,8 @@ static void layer_configure(void *d, struct zwlr_layer_surface_v1 *ls, uint32_t 
 {
     struct tt_wl_window *ww = (struct tt_wl_window *)d;
     tt_wl_lock();
+    if (ww->layer_surf != ls || !ww->surface || !ww->shown) { tt_wl_unlock(); return; }
+    prepare_background_locked(ww);
     if (ww->layer_surf != ls || !ww->surface || !ww->shown) { tt_wl_unlock(); return; }
     zwlr_layer_surface_v1_ack_configure(ls, serial);
     if (w > 0 && h > 0) { ww->surf_w = (int)w; ww->surf_h = (int)h; }
@@ -580,12 +584,15 @@ static bool layer_update_locked(struct tt_wl_window *ww, int *lost_out, tt_windo
         }
         if (dirty || app_changed) {
             if (ww->configured && ww->shown && ww->surface) {
-                update_vk_viewport(ww);
-                attach_background(ww);
-                sync_gl_children(ww, false);
-                update_constraint(ww);
-                wl_surface_commit(ww->surface);
-                if (sent_out) *sent_out = true;
+                prepare_background_locked(ww);
+                if (ww->configured && ww->shown && ww->surface) {
+                    update_vk_viewport(ww);
+                    attach_background(ww);
+                    sync_gl_children(ww, false);
+                    update_constraint(ww);
+                    wl_surface_commit(ww->surface);
+                    if (sent_out) *sent_out = true;
+                }
             } else if (ww->shown && ww->surface) {
                 wl_surface_commit(ww->surface);
                 if (sent_out) *sent_out = true;
@@ -889,10 +896,13 @@ void tt_wl_set_app_size(struct tt_wl_window *ww, int w, int h, bool resizable)
     if (!ww->cfg_fullscreen && !ww->cfg_maximized) { ww->surf_w = w; ww->surf_h = h; }
     bool limits_changed = size_limits(ww);
     if (ww->configured && ww->shown && ww->surface) {
-        update_vk_viewport(ww);
-        attach_background(ww);
-        update_constraint(ww);   /* clip region in surface units follows the new floating size; committed right below */
-        wl_surface_commit(ww->surface);
+        prepare_background_locked(ww);
+        if (ww->configured && ww->shown && ww->surface) {
+            update_vk_viewport(ww);
+            attach_background(ww);
+            update_constraint(ww);   /* clip region in surface units follows the new floating size; committed right below */
+            wl_surface_commit(ww->surface);
+        }
     } else if (limits_changed && ww->shown && ww->surface) {
         wl_surface_commit(ww->surface);
     }
@@ -926,7 +936,7 @@ void tt_wl_set_content_offset(struct tt_wl_window *ww, int x, int y)
     tt_wl_lock();
     if (ww->content_x == x && ww->content_y == y) { tt_wl_unlock(); return; }
     ww->content_x = x; ww->content_y = y;
-    bool sent = ww->configured && ww->shown && ww->surface && (ww->vk_sub || ww->gl_children);
+    bool sent = ww->configured && ww->shown && ww->surface && (ww->vk_sub || ww->vk_extras || ww->gl_children);
     if (sent) { update_vk_viewport(ww); update_constraint(ww); wl_surface_commit(ww->surface); }
     tt_wl_unlock();
     if (sent) flush();
@@ -1111,6 +1121,7 @@ void tt_wl::ensure_vk_surface(struct tt_wl_window *ww)
     if (!ww->surface) return;
     if (!ww->vk_surface) {
         ww->vk_surface = wl_compositor_create_surface(wl.compositor);
+        ww->vk_z = ++ww->vk_z_next;
         ww->vk_opaque_state = -1;
         wl_surface_set_user_data(ww->vk_surface, ww);
         ww->vk_sub = wl_subcompositor_get_subsurface(wl.subcompositor, ww->vk_surface, ww->surface);
@@ -1205,7 +1216,7 @@ int tt_wl_wsi_extras;   /* live siblings in the process: vulkan.cpp's present pa
 struct wl_surface *tt_wl::top_content(struct tt_wl_window *ww)
 {
     struct wl_surface *top = ww->vk_surface;
-    uint32_t z = ww->vk_z;
+    uint32_t z = ww->vk_surface ? ww->vk_z : 0;
     for (auto *x = ww->vk_extras; x; x = x->next) if (x->z > z) { z = x->z; top = x->s; }
     return top;
 }
@@ -1217,10 +1228,10 @@ void tt_wl::attach_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra 
     wl_subsurface_set_desync(x->sub);
     wl_subsurface_set_position(x->sub, ww->vk_x, ww->vk_y);
 }
-static struct wl_surface *create_extra(struct tt_wl_window *ww)
+static struct wl_surface *create_extra(struct tt_wl_window *ww, bool wsi)
 {
     struct wl_surface *below = top_content(ww);
-    auto *x = new tt_wl_window::vk_extra{ wl_compositor_create_surface(wl.compositor), NULL, NULL, NULL, ++ww->vk_z_next, -1, ww->vk_extras };
+    auto *x = new tt_wl_window::vk_extra{ wl_compositor_create_surface(wl.compositor), NULL, NULL, NULL, ++ww->vk_z_next, -1, wsi, ww->vk_extras };
     ww->vk_extras = x;
     wl_surface_set_user_data(x->s, ww);
     struct wl_region *none = wl_compositor_create_region(wl.compositor);
@@ -1278,7 +1289,7 @@ static void destroy_extra(struct tt_wl_window *ww, struct tt_wl_window::vk_extra
     if (x->ctype) wp_content_type_v1_destroy(x->ctype);
     if (x->vp) wp_viewport_destroy(x->vp);
     if (x->sub) wl_subsurface_destroy(x->sub);
-    if (keep) keep_dead_wsi(x->s);   /* every extra is a Vulkan WSI surface */
+    if (keep && x->wsi) keep_dead_wsi(x->s);   /* Vulkan WSI surfaces outlive DestroyWindow until vkDestroySurfaceKHR */
     else wl_surface_destroy(x->s);
     delete x;
     if (ww->local_presenters > 0) ww->local_presenters--;
@@ -1289,12 +1300,11 @@ static void *content_surface(struct tt_wl_window *ww, void **display, bool wsi)
 {
     if (!ww || !wl.ok) return NULL;
     tt_wl_lock();
-    /* If a Vulkan presenter arrives on a window whose vk_surface already has a local presenter (Vulkan or EGL),
-     * give it a sibling subsurface so Mesa WSI and EGL never collide on syncobj. Note: reverse Vulkan-then-EGL
-     * order (wsi=false) still binds vk_surface until tt_wl_detach_content_surface() supports extra surfaces. */
-    if (wsi && ww->local_presenters && ww->vk_surface) {
+    /* Whenever vk_surface already has a local presenter (Vulkan or EGL), give the new presenter
+     * a sibling subsurface so WSI/EGL never collide on tearing_control or syncobj (fatal EPROTO). */
+    if (ww->local_presenters && ww->vk_surface) {
         *display = wl.display;
-        struct wl_surface *s = create_extra(ww);
+        struct wl_surface *s = create_extra(ww, wsi);
         tt_wl_unlock();
         flush();
         return s;
@@ -1348,7 +1358,7 @@ void tt_wl_vulkan_presented(struct tt_wl_window *ww, void *wls)
     if (!ww || !wls) return;
     tt_wl_lock();
     struct wl_surface *top = ww->vk_extras ? top_content(ww) : (struct wl_surface *)wls;
-    bool raise = top != wls && ww->vk_surface;   /* (not on a destroyed window) */
+    bool raise = top != wls && (ww->vk_surface || ww->vk_extras);   /* (not on a destroyed window) */
     if (raise) {
         struct wl_subsurface *sub = NULL;
         if (wls == ww->vk_surface) { sub = ww->vk_sub; ww->vk_z = ++ww->vk_z_next; }
@@ -1397,7 +1407,7 @@ void tt_wl_vulkan_set_opaque(struct tt_wl_window *ww, void *wls, bool opaque)
 void *tt_wl_test_top_content(struct tt_wl_window *ww)
 {
     tt_wl_lock();
-    void *s = ww && ww->vk_surface ? top_content(ww) : NULL;
+    void *s = ww && (ww->vk_surface || ww->vk_extras) ? top_content(ww) : NULL;
     tt_wl_unlock();
     return s;
 }
@@ -1417,18 +1427,42 @@ bool tt_wl_is_shown(struct tt_wl_window *ww) { return tt_wl_shown_state(ww) == 2
  * references (e.g. concurrent SwapBuffers or another thread's current context). The subsurface role
  * and auxiliary objects are torn down immediately so it unmaps, while the underlying wl_surface
  * stays alive until opengl.cpp finishes eglDestroySurface + wl_egl_window_destroy. */
-void *tt_wl_detach_content_surface(struct tt_wl_window *ww)
+void *tt_wl_detach_content_surface(struct tt_wl_window *ww, void *wls)
 {
     if (!ww || !wl.ok) return NULL;
     tt_wl_lock();
-    struct wl_surface *s = ww->vk_surface;
-    if (s) {
+    struct wl_surface *s = NULL;
+    if (wls) {
+        for (auto **p = &ww->vk_extras; *p; p = &(*p)->next) {
+            if ((*p)->s == wls) {
+                tt_wl_window::vk_extra *x = *p;
+                *p = x->next;
+                s = x->s;
+                if (x->ctype) wp_content_type_v1_destroy(x->ctype);
+                if (x->vp) wp_viewport_destroy(x->vp);
+                if (x->sub) wl_subsurface_destroy(x->sub);
+                if (ww->fb_content && ww->fb_content->s == s) ww->fb_content = NULL;
+                if (wl.confined && wl.confined_surface == s) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; }
+                if (wl.idle_inhibitor && wl.inhibit_surface == s) { zwp_idle_inhibitor_v1_destroy(wl.idle_inhibitor); wl.idle_inhibitor = NULL; wl.inhibit_surface = NULL; }
+                if (wl.locked && wl.locked_surface == s) { drop_lock(false); wl.locked_surface = NULL; }
+                wl_surface_set_user_data(s, NULL);
+                delete x;
+                if (ww->local_presenters > 0) ww->local_presenters--;
+                __atomic_sub_fetch(&tt_wl_wsi_extras, 1, __ATOMIC_RELAXED);
+                break;
+            }
+        }
+    }
+    if (!s && ww->vk_surface && (!wls || wls == ww->vk_surface)) {
+        s = ww->vk_surface;
         if (ww->tearing) { wp_tearing_control_v1_destroy(ww->tearing); ww->tearing = NULL; }
         if (ww->vk_ctype) { wp_content_type_v1_destroy(ww->vk_ctype); ww->vk_ctype = NULL; }
         if (ww->syncobj) { wp_linux_drm_syncobj_surface_v1_destroy(ww->syncobj); ww->syncobj = NULL; }
-        pres_defer_remove(ww);
-        ww->fb_content = NULL;
-        ww->pres_anchored = false;
+        if (!ww->vk_extras) {
+            pres_defer_remove(ww);
+            ww->pres_anchored = false;
+        }
+        if (ww->fb_content && ww->fb_content->s == s) ww->fb_content = NULL;
         if (ww->vk_viewport) { wp_viewport_destroy(ww->vk_viewport); ww->vk_viewport = NULL; }
         if (ww->vk_sub) { wl_subsurface_destroy(ww->vk_sub); ww->vk_sub = NULL; }
         if (wl.confined && wl.confined_surface == s) { zwp_confined_pointer_v1_destroy(wl.confined); wl.confined = NULL; wl.confined_surface = NULL; }
@@ -1437,6 +1471,7 @@ void *tt_wl_detach_content_surface(struct tt_wl_window *ww)
         wl_surface_set_user_data(s, NULL);
         ww->vk_surface = NULL;
         ww->vk_opaque_state = -1;
+        if (ww->local_presenters > 0) ww->local_presenters--;
     }
     tt_wl_unlock();
     if (s) flush();
@@ -1463,13 +1498,18 @@ static void content_frame_done(void *data, struct wl_callback *cb, uint32_t t)
     wl_callback_destroy(cb);
 }
 static const struct wl_callback_listener content_frame_listener = { content_frame_done };
-bool tt_wl_content_frame(struct tt_wl_window *ww, uint32_t *seq)
+bool tt_wl_content_frame(struct tt_wl_window *ww, uint32_t *seq, void *wls)
 {
     if (!ww || !wl.ok) return false;
     tt_wl_lock();
-    bool ok = ww->shown && ww->configured && ww->vk_surface != NULL;
+    struct wl_surface *target = NULL;
+    if (ww->shown && ww->configured) {
+        if (!wls || wls == ww->vk_surface) target = ww->vk_surface;
+        else for (auto *x = ww->vk_extras; x; x = x->next) if (x->s == wls) { target = x->s; break; }
+    }
+    bool ok = target != NULL;
     if (ok) {
-        struct wl_callback *cb = wl_surface_frame(ww->vk_surface);
+        struct wl_callback *cb = wl_surface_frame(target);
         wl_callback_add_listener(cb, &content_frame_listener, seq);
         wl_mark_flush();
     }
@@ -1541,7 +1581,7 @@ static bool sync_gl_child_locked(struct tt_wl_window *ww, struct tt_wl_child *c,
     if (!c->sub) {
         c->sub = wl_subcompositor_get_subsurface(wl.subcompositor, c->s, ww->surface);
         wl_subsurface_set_desync(c->sub);
-        if (ww->vk_surface) wl_subsurface_place_above(c->sub, top_content(ww));
+        if (ww->vk_surface || ww->vk_extras) wl_subsurface_place_above(c->sub, top_content(ww));
         c->px = c->py = INT_MIN;
         parent_dirty = true;
     }

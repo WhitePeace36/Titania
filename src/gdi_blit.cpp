@@ -194,6 +194,13 @@ static bool rop_uses_pat(DWORD rop) { uint8_t r = (uint8_t)(rop >> 16); return (
 /* source pixels for a blit. A 1:1 blit reads source rows directly (32 bpp sources without a copy);
  * a stretch samples the source (nearest, or pixman's bilinear filter for HALFTONE). Every fetch
  * covers only the destination area that is visible, never the whole rectangle the caller passed. */
+template <class T>
+static inline void tls_trim(std::vector<T> &v, size_t max_bytes = 4u << 20)
+{
+    if (v.capacity() * sizeof(T) > max_bytes) std::vector<T>().swap(v);
+}
+static thread_local std::vector<int> fetch_cols;
+static thread_local std::vector<uint32_t> fetch_row, filt_part;
 /* nearest sampling of the destination pixels [ax0, ax1) x [ay0, ay1) (relative to a dw x dh rectangle) */
 static void fetch_scaled(const src_info &s, double sx, double sy, double sw, double sh, int dw, int dh,
                          int ax0, int ay0, int ax1, int ay1, std::vector<uint32_t> &out, bool keep_alpha)
@@ -202,20 +209,23 @@ static void fetch_scaled(const src_info &s, double sx, double sy, double sw, dou
     out.assign((size_t)aw * ah, 0);
     const gdi_bitmap *b = s.b;
     /* the source column of every destination column, once */
-    std::vector<int> cols((size_t)aw);
+    if (fetch_cols.size() < (size_t)aw) fetch_cols.resize((size_t)aw);
+    int *cols = fetch_cols.data();
     int cx0 = b->w, cx1 = -1;
     for (int x = 0; x < aw; x++) {
         int xx = (int)floor(sx + (ax0 + x + 0.5) * sw / dw);
         cols[x] = xx;
         if (xx >= 0 && xx < b->w) { cx0 = std::min(cx0, xx); cx1 = std::max(cx1, xx); }
     }
-    if (cx1 < cx0) return;
-    std::vector<uint32_t> row((size_t)(cx1 - cx0 + 1));
+    if (cx1 < cx0) { tls_trim(fetch_cols); return; }
+    size_t rlen = (size_t)(cx1 - cx0 + 1);
+    if (fetch_row.size() < rlen) fetch_row.resize(rlen);
+    uint32_t *row = fetch_row.data();
     int last_y = -1;
     for (int y = 0; y < ah; y++) {
         int yy = (int)floor(sy + (ay0 + y + 0.5) * sh / dh);
         if (yy < 0 || yy >= b->h) continue;
-        if (yy != last_y) { bitmap_to32(b, cx0, yy, cx1 - cx0 + 1, 1, row.data(), 0); last_y = yy; }
+        if (yy != last_y) { bitmap_to32(b, cx0, yy, cx1 - cx0 + 1, 1, row, 0); last_y = yy; }
         uint32_t *o = out.data() + (size_t)y * aw;
         for (int x = 0; x < aw; x++) {
             int xx = cols[x];
@@ -225,6 +235,8 @@ static void fetch_scaled(const src_info &s, double sx, double sy, double sw, dou
             o[x] = keep_alpha ? v : v & 0xFFFFFF;
         }
     }
+    tls_trim(fetch_cols);
+    tls_trim(fetch_row);
 }
 /* HALFTONE: a filtered scale (pixman bilinear) of the destination pixels [ax0, ax1) x [ay0, ay1).
  * pixman works in 16.16 fixed point, so every composite covers one destination tile from (0, 0) with
@@ -242,7 +254,7 @@ static bool fetch_filtered(const src_info &s, double sx, double sy, double sw, d
     out.assign((size_t)aw * ah, 0);
     /* tiles of at most 4096 destination pixels that read at most ~8192 source pixels per side */
     int tw = (int)std::max(1.0, std::min(4096.0, 8192.0 / kx)), th = (int)std::max(1.0, std::min(4096.0, 8192.0 / ky));
-    std::vector<uint32_t> part;
+    std::vector<uint32_t> &part = filt_part;
     for (int y = 0; y < ah; y += th) {
         int hh = std::min(th, ah - y);
         /* the source rows the filter reads (one extra on each side); outside the source: its edge,
@@ -268,6 +280,7 @@ static bool fetch_filtered(const src_info &s, double sx, double sy, double sw, d
             pixman_image_unref(src); pixman_image_unref(dst);
         }
     }
+    tls_trim(filt_part);
     return true;
 }
 /* the visible part of a destination rectangle (surface pixels): false when nothing is; else 'clip' is
@@ -289,7 +302,8 @@ static RECT blit_rect(int x, int y, int w, int h)
     auto sat = [](long long v) { return (LONG)std::max<long long>(INT_MIN, std::min<long long>(INT_MAX, v)); };
     return { x, y, sat((long long)x + w), sat((long long)y + h) };
 }
-static thread_local std::vector<uint32_t> blit_row;
+static thread_local std::vector<uint32_t> blit_row, blit_srow, blit_surf;
+static thread_local std::vector<int> blit_cols;
 /* the common blit: destination rectangle in logical units of dc, source in surface pixels of src */
 BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, double sx, double sy, double sw, double sh, DWORD rop, int mode)
 {
@@ -375,15 +389,15 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
     if (!gdi_begin(dc, &v, &area, !reads_dst && whole)) { pixman_region32_fini(&clip); return TRUE; }
     /* stretched (nearest) sources: gathered per row through a column table; HALFTONE, flipped 1:1 and
      * overlapping sources: the visible part of the source first */
-    std::vector<uint32_t> s; int sax0 = 0, say0 = 0, saw = 0;
+    std::vector<uint32_t> &s = blit_surf; int sax0 = 0, say0 = 0, saw = 0;
     bool direct = src && !scaled && !flip_x && !flip_y && !same;
     bool filtered = src && mode == 4 && scaled && !src->mono_ddb;
     bool gather = src && scaled && !filtered && !same;
-    std::vector<int> cols; int gx0 = 0, gx1 = -1;
-    std::vector<uint32_t> srow;
+    std::vector<int> &cols = blit_cols; int gx0 = 0, gx1 = -1;
+    std::vector<uint32_t> &srow = blit_srow;
     if (gather) {
         int aw2 = area.right - area.left;
-        cols.resize((size_t)aw2);
+        if (cols.size() < (size_t)aw2) cols.resize((size_t)aw2);
         gx0 = src->b->w;
         for (int k = 0; k < aw2; k++) {
             int rel = area.left + k - ox; if (flip_x) rel = dw - 1 - rel;
@@ -391,7 +405,7 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
             if (c < 0 || c >= src->b->w) c = -1; else { gx0 = std::min(gx0, c); gx1 = std::max(gx1, c); }
             cols[k] = c;
         }
-        if (gx1 >= gx0 && !src->b->argb()) srow.resize((size_t)(gx1 - gx0 + 1));
+        if (gx1 >= gx0 && !src->b->argb() && srow.size() < (size_t)(gx1 - gx0 + 1)) srow.resize((size_t)(gx1 - gx0 + 1));
     }
     int last_sy = INT_MIN; const uint32_t *srcrow = nullptr;
     if (src && !direct && !gather) {
@@ -481,6 +495,10 @@ BOOL tt_gdi::blit(gdi_dc *dc, int x, int y, int w, int h, const src_info *src, d
             }
         }
     }
+    tls_trim(blit_row);
+    tls_trim(blit_cols);
+    tls_trim(blit_srow);
+    tls_trim(blit_surf);
     pixman_region32_fini(&clip);
     gdi_end(dc, &area);
     return TRUE;
@@ -634,20 +652,29 @@ static WINAPI BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, 
     if (!blit_area(dc, ox, oy, dw, dh, &clip, &area)) return TRUE;
     gdi_view v;
     if (!gdi_begin(dc, &v, &area)) { pixman_region32_fini(&clip); return TRUE; }
-    std::vector<uint32_t> s;
+    double fsx = ax0 + si.ox, fsy = ay0 + si.oy, fsw = ax1 - ax0, fsh = ay1 - ay0;
+    int sxi = (int)lround(fsx), syi = (int)lround(fsy);
+    bool direct = si.b->argb() && !si.mono_ddb && si.b != dc->surface &&
+                  fabs(fsw - dw) <= 1e-6 && fabs(fsh - dh) <= 1e-6 &&
+                  fabs(fsx - sxi) <= 1e-6 && fabs(fsy - syi) <= 1e-6 &&
+                  sxi >= 0 && syi >= 0 && sxi + dw <= si.b->w && syi + dh <= si.b->h;
     int aw = area.right - area.left;
-    fetch_scaled(si, ax0 + si.ox, ay0 + si.oy, ax1 - ax0, ay1 - ay0, dw, dh, area.left - ox, area.top - oy, area.right - ox, area.bottom - oy, s, true);
+    if (!direct) fetch_scaled(si, fsx, fsy, fsw, fsh, dw, dh, area.left - ox, area.top - oy, area.right - ox, area.bottom - oy, blit_surf, true);
     uint32_t ca = bf.SourceConstantAlpha;
     bool per_pixel = bf.AlphaFormat & 1;   /* AC_SRC_ALPHA: premultiplied source */
     int n; pixman_box32_t *b = pixman_region32_rectangles(&clip, &n);
     for (int i = 0; i < n; i++) {
         int x0 = std::max<int>(area.left, b[i].x1), y0 = std::max<int>(area.top, b[i].y1), x1 = std::min<int>(area.right, b[i].x2), y1 = std::min<int>(area.bottom, b[i].y2);
+        if (x0 >= x1) continue;
+        int cnt = x1 - x0;
         for (int yy = y0; yy < y1; yy++) {
-            uint32_t *row = v.px + (long)yy * v.pitch;
-            const uint32_t *sr = s.data() + (size_t)(yy - area.top) * aw - area.left;
-            for (int xx = x0; xx < x1; xx++) {
+            uint32_t *row = v.px + (long)yy * v.pitch + x0;
+            const uint32_t *sr = direct
+                ? (const uint32_t *)(si.b->top + (long)(syi + yy - oy) * si.b->pitch) + (sxi + x0 - ox)
+                : blit_surf.data() + (size_t)(yy - area.top) * aw + (x0 - area.left);
+            for (int k = 0; k < cnt; k++) {
                 /* out = src * ca + dst * (1 - src_alpha * ca); without AC_SRC_ALPHA the source is opaque */
-                uint32_t S = sr[xx], D = row[xx], o = 0;
+                uint32_t S = sr[k], D = row[k], o = 0;
                 if (per_pixel) {
                     uint32_t sa8 = S >> 24, sa = (sa8 * ca + 127) / 255;
                     for (int c = 0; c < 32; c += 8) {
@@ -662,10 +689,11 @@ static WINAPI BOOL tt_GdiAlphaBlend(HDC hd, int x, int y, int w, int h, HDC hs, 
                         o |= (r > 255 ? 255 : r) << c;
                     }
                 }
-                row[xx] = o;
+                row[k] = o;
             }
         }
     }
+    if (!direct) tls_trim(blit_surf);
     pixman_region32_fini(&clip);
     gdi_end(dc, &area);
     return TRUE;
@@ -686,7 +714,7 @@ static WINAPI BOOL tt_GdiTransparentBlt(HDC hd, int x, int y, int w, int h, HDC 
     if (!blit_area(dc, ox, oy, dw, dh, &clip, &area)) return TRUE;
     gdi_view v;
     if (!gdi_begin(dc, &v, &area)) { pixman_region32_fini(&clip); return TRUE; }
-    std::vector<uint32_t> s;
+    std::vector<uint32_t> &s = blit_surf;
     int aw = area.right - area.left;
     fetch_scaled(si, ax + si.ox, ay + si.oy, sw, sh, dw, dh, area.left - ox, area.top - oy, area.right - ox, area.bottom - oy, s, false);
     uint32_t k = gdi_pixel(key);
@@ -698,6 +726,7 @@ static WINAPI BOOL tt_GdiTransparentBlt(HDC hd, int x, int y, int w, int h, HDC 
             if ((S & 0xFFFFFF) != k) v.px[(long)yy * v.pitch + xx] = S;
         }
     }
+    tls_trim(blit_surf);
     pixman_region32_fini(&clip);
     gdi_end(dc, &area);
     return TRUE;

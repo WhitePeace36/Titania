@@ -554,13 +554,19 @@ static bool peek(MSG *out, HWND filter, UINT fmin, UINT fmax, bool remove, bool 
     return r;
 }
 
-static int64_t next_timer_ms(void)
+static int64_t next_timer_ms(HWND filter, UINT fmin, UINT fmax)
 {
     struct tt_msgq *q = my_queue();
     if (__atomic_load_n(&q->earliest_due, __ATOMIC_ACQUIRE) == ~0ull) return -1;
+    if (!range_matches(fmin, fmax, WM_TIMER) && !range_matches(fmin, fmax, 0x0118u /* WM_SYSTIMER */)) return -1;
     int64_t best = -1; uint64_t now = now_ms();
     pthread_mutex_lock(&q->lock);
-    for (tt_timer *t = q->timers; t; t = t->next) { int64_t d = t->due > now ? (int64_t)(t->due - now) : 0; if (best < 0 || d < best) best = d; }
+    for (tt_timer *t = q->timers; t; t = t->next) {
+        UINT tmsg = t->sys ? 0x0118u /* WM_SYSTIMER */ : (UINT)WM_TIMER;
+        if (!hwnd_matches(filter, t->hwnd) || !range_matches(fmin, fmax, tmsg)) continue;
+        int64_t d = t->due > now ? (int64_t)(t->due - now) : 0;
+        if (best < 0 || d < best) best = d;
+    }
     pthread_mutex_unlock(&q->lock);
     return best;
 }
@@ -900,7 +906,7 @@ static WINAPI BOOL tt_GetMessageW(MSG *m, HWND h, UINT a, UINT b)
             __atomic_sub_fetch(&me->msg_waiting, 1, __ATOMIC_RELEASE);
             return m->message != WM_QUIT;
         }
-        int64_t t = next_timer_ms();
+        int64_t t = next_timer_ms(h, a, b);
         struct timespec ts = { (time_t)(t / 1000), (long)(t % 1000) * 1000000L };
         __atomic_exchange_n(&me->wake_sleeping, 1, __ATOMIC_SEQ_CST);
         if (__atomic_load_n(&me->wake_seq, __ATOMIC_ACQUIRE) == seq)
