@@ -296,7 +296,8 @@ void export_value(ws &t, const ws &name, DWORD type, const std::vector<BYTE> &d,
     ws line = name.empty() ? ws(u"@") : u"\"" + escape(name) + u"\"";
     line += u'=';
     if (type == R_SZ) {
-        ws s((const char16_t *)d.data(), d.size() / 2);
+        ws s;
+        if (d.size() >= 2) s.assign((const char16_t *)d.data(), d.size() / 2);
         size_t z = s.find(u'\0');
         if (z != ws::npos) s.resize(z);
         t += line + u"\"" + escape(s) + u"\"" + NL;

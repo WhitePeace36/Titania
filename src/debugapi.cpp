@@ -609,6 +609,12 @@ DWORD tt_dbg_serve(int op, uint32_t arg, int fd, pid_t sender, uint32_t *out)
 /* OutputDebugString already delivered the event and got DBG_EXCEPTION_NOT_HANDLED: skip the duplicate
  * OUTPUT_DEBUG_STRING_EVENT when kernel32 immediately raises DBG_PRINTEXCEPTION_C/_WIDE_C for VEH */
 static __thread const void *ods_skip_a, *ods_skip_w;
+void tt_dbg_ods_swap(const void *&a, const void *&w)
+{
+    const void *pa = ods_skip_a, *pw = ods_skip_w;
+    ods_skip_a = a; ods_skip_w = w;
+    a = pa; w = pw;
+}
 bool tt_dbg_exception(EXCEPTION_RECORD *rec, CONTEXT *ctx, bool first, bool int3)
 {
     if (!tt_dbg_on) return false;

@@ -2800,16 +2800,29 @@ static WINAPI HRESULT tt_DrawThemeBackgroundEx(HANDLE h, HDC dc, int part, int s
         if (t->cls == UX_SPIN && !omit_content) {
             UXAPI("gdi32", GetCurrentObject, UXGDI (WINAPI *)(HDC, UINT));
             UXAPI("gdi32", GetObjectW, int (WINAPI *)(UXGDI, int, void *));
+            UXAPI("gdi32", LPtoDP, BOOL (WINAPI *)(HDC, POINT *, int));
             UXGDI bmp = pGetCurrentObject(dc, 7 /* OBJ_BITMAP */);
             struct UX_DIBSECTION_ {
                 LONG bmType, bmWidth, bmHeight, bmWidthBytes; WORD bmPlanes, bmBitsPixel; void *bmBits;
                 DWORD biSize; LONG biWidth, biHeight; WORD biPlanes, biBitCount; DWORD biComp, biImg;
                 LONG biXP, biYP; DWORD biClrUsed, biClrImp; DWORD dsBitfields[3]; HANDLE dshSection; DWORD dsOffset;
             } ds = {};
-            if (bmp && pGetObjectW(bmp, (int)sizeof ds, &ds) >= (int)offsetof(UX_DIBSECTION_, dsBitfields) &&
+            RECT ar = *r;
+            if (use_clip) {
+                ar.left = std::max(ar.left, opts->rcClip.left);
+                ar.top = std::max(ar.top, opts->rcClip.top);
+                ar.right = std::min(ar.right, opts->rcClip.right);
+                ar.bottom = std::min(ar.bottom, opts->rcClip.bottom);
+            }
+            if (ar.left < ar.right && ar.top < ar.bottom &&
+                bmp && pGetObjectW(bmp, (int)sizeof ds, &ds) >= (int)offsetof(UX_DIBSECTION_, dsBitfields) &&
                 ds.bmBits && ds.bmBitsPixel == 32 && ds.bmWidth > 0 && ds.bmHeight > 0) {
-                int x0 = std::max(0, (int)r->left), y0 = std::max(0, (int)r->top);
-                int x1 = std::min((int)ds.bmWidth, (int)r->right), y1 = std::min((int)ds.bmHeight, (int)r->bottom);
+                POINT pts[2] = { { ar.left, ar.top }, { ar.right, ar.bottom } };
+                if (pLPtoDP) pLPtoDP(dc, pts, 2);
+                int x0 = std::max(0, (int)std::min(pts[0].x, pts[1].x));
+                int y0 = std::max(0, (int)std::min(pts[0].y, pts[1].y));
+                int x1 = std::min((int)ds.bmWidth, (int)std::max(pts[0].x, pts[1].x));
+                int y1 = std::min((int)ds.bmHeight, (int)std::max(pts[0].y, pts[1].y));
                 bool bottom_up = ds.biHeight > 0;
                 uint8_t *base = (uint8_t *)ds.bmBits;
                 for (int y = y0; y < y1; y++) {
@@ -3478,6 +3491,8 @@ static WINAPI HRESULT tt_EnableThemeDialogTexture(HWND w, DWORD f)
     tt_window *win = tt_window_get(w);
     if (!win) return (HRESULT)0x80070578;
     if (!f || (f & ~0xFu /* ~ETDT_VALIDBITS */)) return 0;
+    struct ux_brush_pair { HANDLE br, bmp; };
+    std::vector<ux_brush_pair> stale;
     HANDLE old_br = nullptr, old_bmp = nullptr, new_br = nullptr, new_bmp = nullptr;
     DWORD need_mode = 0;
     {
@@ -3485,6 +3500,8 @@ static WINAPI HRESULT tt_EnableThemeDialogTexture(HWND w, DWORD f)
         ux_dlg_tex *e = nullptr;
         for (size_t i = 0; i < ux_dlg_textures.size();) {
             if (tt_window_get(ux_dlg_textures[i].hwnd) != ux_dlg_textures[i].win) {
+                if (ux_dlg_textures[i].brush || ux_dlg_textures[i].bmp)
+                    stale.push_back({ ux_dlg_textures[i].brush, ux_dlg_textures[i].bmp });
                 ux_dlg_textures.erase(ux_dlg_textures.begin() + (long)i);
                 continue;
             }
@@ -3506,16 +3523,19 @@ static WINAPI HRESULT tt_EnableThemeDialogTexture(HWND w, DWORD f)
             }
         }
     }
+    for (const auto &s : stale) ux_free_dlg_brush(s.br, s.bmp);
     if (old_br || old_bmp) ux_free_dlg_brush(old_br, old_bmp);
     if (need_mode) {
         ux_make_dlg_brush(need_mode, &new_br, &new_bmp);
-        tt::ScopedLock l(ux_theme_lock);
         bool stored = false;
-        for (auto &e : ux_dlg_textures) {
-            if (e.hwnd == w && e.win == win && e.active && ux_dlg_brush_mode(e.flags) == need_mode && !e.brush) {
-                e.brush = new_br; e.bmp = new_bmp; e.brush_mode = need_mode;
-                stored = true;
-                break;
+        {
+            tt::ScopedLock l(ux_theme_lock);
+            for (auto &e : ux_dlg_textures) {
+                if (e.hwnd == w && e.win == win && e.active && ux_dlg_brush_mode(e.flags) == need_mode && !e.brush) {
+                    e.brush = new_br; e.bmp = new_bmp; e.brush_mode = need_mode;
+                    stored = true;
+                    break;
+                }
             }
         }
         if (!stored) ux_free_dlg_brush(new_br, new_bmp);
@@ -3531,7 +3551,7 @@ BOOL tt_ux_is_dialog_texture_enabled(HWND w)
         if (e.hwnd == w && e.win == win) return (e.flags && !(e.flags & 1u)) ? TRUE : FALSE;
     return FALSE;
 }
-void tt_ux_dialog_erase(HWND w)
+static void ux_refresh_dlg_brush(HWND w, bool activate)
 {
     tt_window *win = w ? tt_window_get(w) : nullptr;
     if (!win || !win->is_dialog) return;
@@ -3539,46 +3559,17 @@ void tt_ux_dialog_erase(HWND w)
     {
         tt::ScopedLock l(ux_theme_lock);
         for (auto &e : ux_dlg_textures) {
-            if (e.hwnd == w && e.win == win) {
+            if (e.hwnd != w || e.win != win) continue;
+            if (activate) {
                 DWORD m = ux_dlg_brush_mode(e.flags);
                 if (m) {
                     e.active = true;
                     if (!e.brush || e.brush_mode != m) need_mode = m;
                 }
-                break;
-            }
-        }
-    }
-    if (!need_mode) return;
-    HANDLE new_br = nullptr, new_bmp = nullptr, old_br = nullptr, old_bmp = nullptr;
-    ux_make_dlg_brush(need_mode, &new_br, &new_bmp);
-    {
-        tt::ScopedLock l(ux_theme_lock);
-        bool stored = false;
-        for (auto &e : ux_dlg_textures) {
-            if (e.hwnd == w && e.win == win && e.active && ux_dlg_brush_mode(e.flags) == need_mode) {
-                old_br = e.brush; old_bmp = e.bmp;
-                e.brush = new_br; e.bmp = new_bmp; e.brush_mode = need_mode;
-                stored = true;
-                break;
-            }
-        }
-        if (!stored) { old_br = new_br; old_bmp = new_bmp; }
-    }
-    if (old_br || old_bmp) ux_free_dlg_brush(old_br, old_bmp);
-}
-void tt_ux_dialog_theme_changed(HWND w)
-{
-    tt_window *win = w ? tt_window_get(w) : nullptr;
-    if (!win || !win->is_dialog) return;
-    DWORD need_mode = 0;
-    {
-        tt::ScopedLock l(ux_theme_lock);
-        for (auto &e : ux_dlg_textures) {
-            if (e.hwnd == w && e.win == win && e.active) {
+            } else if (e.active) {
                 need_mode = ux_dlg_brush_mode(e.flags);
-                break;
             }
+            break;
         }
     }
     if (!need_mode) return;
@@ -3599,6 +3590,8 @@ void tt_ux_dialog_theme_changed(HWND w)
     }
     if (old_br || old_bmp) ux_free_dlg_brush(old_br, old_bmp);
 }
+void tt_ux_dialog_erase(HWND w) { ux_refresh_dlg_brush(w, true); }
+void tt_ux_dialog_theme_changed(HWND w) { ux_refresh_dlg_brush(w, false); }
 HANDLE tt_ux_dialog_ctlcolor(HWND dlg, UINT msg, HDC hdc, HWND child)
 {
     (void)msg;

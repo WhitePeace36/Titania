@@ -839,6 +839,12 @@ static void debug_string(const char *u)   /* UTF-8 */
 }
 /* with a debugger attached the string reaches it (OUTPUT_DEBUG_STRING_EVENT, debugapi.cpp) */
 static __attribute__((noinline)) bool ods_debugger(LPCSTR a, LPCWSTR w) { return tt_dbg_output(a, w); }
+extern void tt_dbg_ods_swap(const void *&a, const void *&w);
+struct ods_skip_guard {
+    const void *a = nullptr, *w = nullptr;
+    ods_skip_guard() { tt_dbg_ods_swap(a, w); }
+    ~ods_skip_guard() { tt_dbg_ods_swap(a, w); }
+};
 /* Without a debugger that takes it, Windows raises the string in a frame of its own that catches it: a vectored handler
  * sees it first, a program's frame handlers never (DBG_PRINTEXCEPTION_C {length + 1, string}; the _WIDE_C one adds the
  * ANSI copy). Bug (Black Ops 4): nothing was raised. True: a handler continued it, nobody else sees the string. */
@@ -861,6 +867,7 @@ static WINAPI void tt_OutputDebugStringA(LPCSTR s)
     size_t n;
     if (!s) s = "";
     if (!tt_safe_strnlen(s, 1, (size_t)-1, &n)) return;
+    ods_skip_guard g;
     if (tt_dbg_on && ods_debugger(s, nullptr)) { if (tt_debug) debug_string(tt::AU(s)); return; }
     ods_ansi(s, n, nullptr);
 }
@@ -870,6 +877,7 @@ static WINAPI void tt_OutputDebugStringW(LPCWSTR s)
     size_t n;
     if (!s) s = empty;
     if (!tt_safe_wcsnlen(s, (size_t)-1, &n)) return;
+    ods_skip_guard g;
     if (tt_dbg_on && ods_debugger(nullptr, s)) { if (tt_debug) { char *u = tt_w2u(s, -1); debug_string(u); free(u); } return; }
     char *a = tt_w2acp(s, -1);
     if (!a) return;
