@@ -433,7 +433,9 @@ static void test_server_helpers(void)
     CHECK_HR(CoImpersonateClient(), RPC_E_CALL_COMPLETE);
     CHECK_HR(CoRevertToSelf(), RPC_E_CALL_COMPLETE);
     CHECK(CoAddRefServerProcess() == 1 && CoAddRefServerProcess() == 2);
-    CHECK(CoReleaseServerProcess() == 1 && CoReleaseServerProcess() == 0 && CoReleaseServerProcess() == 0);
+    /* Win11 26100: CoReleaseServerProcess is an unclamped InterlockedDecrement (returns 0xFFFFFFFF below 0) */
+    CHECK(CoReleaseServerProcess() == 1 && CoReleaseServerProcess() == 0 && CoReleaseServerProcess() == (ULONG)-1);
+    CHECK(CoAddRefServerProcess() == 0); /* restore refcount to 0 */
     /* WriteClassStm / ReadClassStm / OleSaveToStream */
     IStream *s = NULL;
     CHECK_HR(CreateStreamOnHGlobal(NULL, TRUE, &s), S_OK);

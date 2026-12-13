@@ -1579,11 +1579,17 @@ HRESULT create_ole32_psfactory(const GUID &iid, void **out)
 }   /* namespace */
 TT_COM_CLASS(PSFactoryBuffer, CLSID_PSFactoryBuffer_, create_ole32_psfactory)
 
+static bool valid_com_iface_ptr(const void *p)
+{
+    void *vt = nullptr, *fn = nullptr;
+    return p && tt_peek_ptr(p, &vt) && vt && tt_peek_ptr(vt, &fn) && fn;
+}
 static WINAPI HRESULT tt_CoGetMarshalSizeMax(ULONG *size, const GUID *iid, tt::IUnknown *unk, DWORD ctx, void *pvctx, DWORD flags)
 {
-    if (!size) return E_POINTER;
+    if (!size || !tt_mem_writable(size, sizeof(ULONG))) return E_INVALIDARG;
     *size = 0;
-    if (!iid || !tt_mem_readable(iid, sizeof(GUID)) || !unk) return E_INVALIDARG;
+    if (!iid || !tt_mem_readable(iid, sizeof(GUID)) || !unk || ctx > 5 || pvctx != nullptr || (flags & ~7u) != 0) return E_INVALIDARG;
+    if (!valid_com_iface_ptr(unk)) return E_INVALIDARG;
     GUID local_iid;
     memcpy(&local_iid, iid, sizeof(local_iid));
     IMarshal_ *m = marshaller_for(unk);
@@ -1598,7 +1604,8 @@ static WINAPI HRESULT tt_CoGetMarshalSizeMax(ULONG *size, const GUID *iid, tt::I
 }
 static WINAPI HRESULT tt_CoMarshalInterface(IStream_ *st, const GUID *iid, tt::IUnknown *unk, DWORD ctx, void *pvctx, DWORD flags)
 {
-    if (!st || !iid || !tt_mem_readable(iid, sizeof(GUID)) || !unk) return E_INVALIDARG;
+    if (!st || !iid || !tt_mem_readable(iid, sizeof(GUID)) || !unk || ctx > 5 || pvctx != nullptr || (flags & ~7u) != 0) return E_INVALIDARG;
+    if (!valid_com_iface_ptr(st) || !valid_com_iface_ptr(unk)) return E_INVALIDARG;
     GUID local_iid;
     memcpy(&local_iid, iid, sizeof(local_iid));
     tt::IUnknown *probe = nullptr;
@@ -1627,7 +1634,8 @@ static WINAPI HRESULT tt_CoUnmarshalInterface(IStream_ *st, const GUID *iid, voi
     if (!st || !iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
     GUID local_iid;
     memcpy(&local_iid, iid, sizeof(local_iid));
-    if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
+    if (tt_com_apartment() < 0) { tt_set_last_error(0); return (HRESULT)0x800401F0; }   /* CO_E_NOTINITIALIZED */
+    if (!valid_com_iface_ptr(st)) return E_INVALIDARG;
     ObjrefCustom h;
     HRESULT hr = read_header(st, &h);
     if (hr < 0) return hr;
@@ -1658,10 +1666,10 @@ static WINAPI HRESULT tt_CoReleaseMarshalData(IStream_ *st)
 }
 static WINAPI HRESULT tt_CoGetStandardMarshal(const GUID *iid, tt::IUnknown *unk, DWORD ctx, void *pvctx, DWORD flags, IMarshal_ **out)
 {
-    (void)ctx; (void)pvctx; (void)flags;
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
-    if (!iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
+    if (!iid || !tt_mem_readable(iid, sizeof(GUID)) || ctx > 5 || pvctx != nullptr || (flags & ~7u) != 0) return E_INVALIDARG;
+    if (unk && !valid_com_iface_ptr(unk)) return E_INVALIDARG;
     StdMarshal *m = new (std::nothrow) StdMarshal(unk);
     if (!m) return E_OUTOFMEMORY;
     *out = m;
@@ -1675,8 +1683,9 @@ static WINAPI HRESULT tt_CoCreateFreeThreadedMarshaler(tt::IUnknown *outer, tt::
 }
 static WINAPI HRESULT tt_CoDisconnectObject(tt::IUnknown *unk, DWORD reserved)
 {
-    (void)reserved;
-    if (!unk) return E_INVALIDARG;
+    if (reserved != 0 || !unk) return E_INVALIDARG;
+    if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
+    if (!valid_com_iface_ptr(unk)) return E_INVALIDARG;
     IMarshal_ *m = nullptr;
     if (unk->QueryInterface(IID_IMarshal_, (void **)&m) >= 0 && m) { HRESULT hr = m->DisconnectObject(0); m->Release(); return hr; }
     if (tt::IUnknown *id = identity_of(unk)) disconnect(id);
@@ -1737,10 +1746,10 @@ static WINAPI HRESULT tt_CoRegisterPSClsid(const GUID *iid, const GUID *clsid)
 }
 static WINAPI HRESULT tt_CoGetPSClsid(const GUID *iid, GUID *clsid)
 {
+    if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
     if (!clsid || !iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
     GUID local_iid;
     memcpy(&local_iid, iid, sizeof(local_iid));
-    if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
     {
         tt::ScopedLock l(ps_lock);
         for (auto &p : ps_registered) if (p.first == local_iid) { *clsid = p.second; return S_OK; }

@@ -645,9 +645,9 @@ static WINAPI BOOL tt_ScrollConsoleScreenBufferA(HANDLE h, const SMALL_RECT_ *s,
 
 static WINAPI HANDLE tt_CreateConsoleScreenBuffer(DWORD access, DWORD share, const void *sa, DWORD flags, void *data)
 {
-    (void)access; (void)share; (void)data;
+    (void)access; (void)data;
     /* every other flag value makes a text buffer (Windows takes 0 too); conhost has no graphics buffers */
-    if (flags & 2 /* CONSOLE_GRAPHICS_BUFFER */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if ((share & ~3u) || (flags & 2 /* CONSOLE_GRAPHICS_BUFFER */)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     struct sec_attr_probe { DWORD n; void *sd; BOOL inh; };
     if (sa && !tt_mem_readable(sa, sizeof(sec_attr_probe))) { tt_set_last_error(ERROR_NOACCESS); return INVALID_HANDLE_VALUE; }
     tt::ScopedLock l(lock);

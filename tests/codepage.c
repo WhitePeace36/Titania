@@ -303,7 +303,7 @@ static void test_cpinfo(void)
     CHECK(GetCPInfoExA(CP_ACP, 0, &ca) && ca.CodePage == GetACP());
     CHECK(GetCPInfoExA(CP_OEMCP, 0, &ca) && ca.CodePage == GetOEMCP());
     SetLastError(0xdeadbeef);
-    CHECK(!GetCPInfoExW(932, 1, &cw) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!GetCPInfoExW(932, 1, &cw) && GetLastError() == ERROR_INVALID_FLAGS);
     SetLastError(0xdeadbeef);
     CHECK(!GetCPInfoExW(12345, 0, &cw) && GetLastError() == ERROR_INVALID_PARAMETER);
 

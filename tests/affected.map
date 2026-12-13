@@ -1176,3 +1176,16 @@ src/mf_ext.cpp            ^(mfplat|mfsession|mfwriter|wave_874|wave_877)\b
 src/mf_ext_asf.cpp        ^(mfplat|mfsession|wave_877)\b
 src/mfsource.cpp          ^(mfplat|mfsession|wave_877)\b
 src/loader.cpp            ^(gdiplus order|unload|dllpath|wave_877)\b
+
+tests/wave_875.c          ^wave_875\b
+src/ole32_ext.cpp         ^wave_875\b
+src/marshal.cpp           ^(marshal|wave_875)\b
+src/ole32_lockbytes.cpp   ^(storage|ole_wave1_573|wave_875)\b
+src/ole32_moniker.cpp     ^(ole_wave1_573|com_conformance_586|wave_875)\b
+src/ole32_propset.cpp     ^(storage|ole_wave1_573|wave_875)\b
+src/file.cpp              ^(files|wave_875)\b
+src/file_path.cpp         ^(files|wave_875)\b
+src/kernel32_p3_ext.cpp   ^(p3_kernel_453|kernel32_win10_txf_543|wave_875)\b
+src/kernelbase_p3_ext.cpp ^(kernelbase_w1_542|kernelbase_internal_550|wave_875)\b
+src/nls.cpp               ^(kernelext|kernel32_nls_cal_551|wave_875)\b
+src/appmodel.cpp          ^(appmodel|wave_875)\b

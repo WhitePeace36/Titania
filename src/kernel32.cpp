@@ -745,9 +745,23 @@ static int wcsncmp_ci(const WCHAR *a, int la, const WCHAR *b, int lb, bool ci)
     }
     return la < lb ? -1 : la > lb;
 }
+static inline bool peek_wchars(const WCHAR *s, int len)
+{
+    uint16_t u;
+    if (!tt_peek_u16(s, &u)) return false;
+    if (len <= 1) return true;
+    size_t bytes = (size_t)len * sizeof(WCHAR);
+    for (size_t off = 4096; off < bytes; off += 4096) {
+        if (!tt_peek_u16((const char *)s + off, &u)) return false;
+    }
+    return tt_peek_u16(s + len - 1, &u);
+}
 static WINAPI int tt_CompareStringOrdinal(LPCWSTR a, int la, LPCWSTR b, int lb, BOOL ci)
 {
-    if (!a || !b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }   /* crashed on NULL before */
+    if (!a || !b || la < -1 || lb < -1 || !peek_wchars(a, la) || !peek_wchars(b, lb)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     if (la < 0) la = (int)tt_wcslen(a);
     if (lb < 0) lb = (int)tt_wcslen(b);
     return wcsncmp_ci(a, la, b, lb, ci) + 2;
@@ -1207,8 +1221,8 @@ static WINAPI BOOL tt_SetProcessDEPPolicy(DWORD f)
 }
 static WINAPI BOOL tt_GetProcessDEPPolicy(HANDLE h, DWORD *flags, BOOL *permanent)
 {
-    if (!flags || !permanent) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (h != (HANDLE)(LONG_PTR)-1 && !tt::handle(h, TT_OBJ_PROCESS)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!flags || !permanent) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     *flags = 1;                                                    /* PROCESS_DEP_ENABLE */
     *permanent = TRUE;
     return TRUE;

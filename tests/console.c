@@ -209,6 +209,7 @@ static void test_fonts_display(BOOL tty)
     fx.cbSize = sizeof fx - 2;
     SetLastError(0);
     CHECK(!GetCurrentConsoleFontEx(out, FALSE, &fx) && GetLastError() == ERROR_INVALID_PARAMETER);   /* wrong cbSize */
+    fx.cbSize = sizeof fx;
     SetLastError(0);
     CHECK(!GetCurrentConsoleFontEx(GetStdHandle(STD_INPUT_HANDLE), FALSE, &fx) && GetLastError() == ERROR_INVALID_HANDLE);   /* not an output handle */
     if (!tty) CloseHandle(out);

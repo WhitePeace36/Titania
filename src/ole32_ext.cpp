@@ -2861,7 +2861,7 @@ void *pma_alloc(PMemoryAllocator_ *pma, ULONG n)
 
 static WINAPI HRESULT tt_CoCopyProxy(tt::IUnknown *proxy, tt::IUnknown **out)
 {
-    if (!out) return E_POINTER;
+    if (!out) return E_INVALIDARG;
     *out = nullptr;
     if (!proxy) return E_INVALIDARG;
     IClientSecurity_ *cs = nullptr;
@@ -2877,7 +2877,20 @@ static WINAPI HRESULT tt_CoCopyProxy(tt::IUnknown *proxy, tt::IUnknown **out)
 
 static WINAPI HRESULT tt_CoCreateInstanceFromApp(const GUID *clsid, tt::IUnknown *outer, DWORD ctx, void *reserved, DWORD count, MULTI_QI_ *results)
 {
-    (void)reserved;
+    if (reserved != nullptr || !clsid || !count || !results || count > SIZE_MAX / sizeof(MULTI_QI_) ||
+        !tt_mem_readable(clsid, sizeof(GUID)) || !tt_mem_writable(results, (size_t)count * sizeof(MULTI_QI_))) {
+        tt_set_last_error(0);
+        return E_INVALIDARG;
+    }
+    if (tt_com_apartment() < 0) {
+        tt_set_last_error(0);
+        /* Win11 26100 validates ctx/outer/results before CO_E_NOTINITIALIZED */
+        if (outer != nullptr || (ctx & ~0x87FFFFFFu) != 0) return E_INVALIDARG;
+        for (DWORD i = 0; i < count; i++) {
+            if (!results[i].pIID) return E_INVALIDARG;
+        }
+        return (HRESULT)0x800401F0;
+    }
     return api<HRESULT (WINAPI *)(const GUID *, tt::IUnknown *, DWORD, void *, DWORD, MULTI_QI_ *)>("ole32", "CoCreateInstanceEx")(
         clsid, outer, ctx, nullptr, count, results);
 }
@@ -2891,7 +2904,7 @@ static WINAPI HRESULT tt_CoEnableCallCancellation(void *reserved)
 static WINAPI HRESULT tt_CoDisableCallCancellation(void *reserved)
 {
     if (reserved) return E_INVALIDARG;
-    if (t_cancel_count <= 0) return (HRESULT)0x80010140;   /* CO_E_CANCEL_DISABLED */
+    if (t_cancel_count <= 0) { tt_set_last_error(0); return (HRESULT)0x80010140; }   /* CO_E_CANCEL_DISABLED */
     t_cancel_count--;
     return S_OK;
 }
@@ -2905,9 +2918,9 @@ static WINAPI HRESULT tt_CoFileTimeNow(FILETIME *ft)
 
 static WINAPI HRESULT tt_CoGetCallerTID(DWORD *tid)
 {
-    if (!tid) return E_POINTER;
+    if (!tid) return E_INVALIDARG;
     *tid = 0;
-    return S_FALSE; /* no active cross-apartment call on this thread */
+    return S_OK; /* Win11 26100: S_OK with *tid = 0 when no active cross-apartment call */
 }
 
 /* the calling thread's causality id, made at its first use (also IComThreadingInfo's, src/misc.cpp) */
@@ -2937,7 +2950,9 @@ static WINAPI DWORD tt_CoGetCurrentProcess(void)
 static WINAPI HRESULT tt_CoGetDefaultContext(int apt_type, const GUID *iid, void **out)
 {
     if (!out) return E_POINTER;
+    if (!tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = nullptr;
+    if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
     if (!iid) return E_INVALIDARG;
     if (apt_type < -1 || apt_type > 3) return E_INVALIDARG;
     return api<HRESULT (WINAPI *)(const GUID &, void **)>("ole32", "CoGetObjectContext")(*iid, out);
@@ -2947,6 +2962,7 @@ static WINAPI HRESULT tt_CoGetInstanceFromFile(void *server_info, GUID *clsid, t
                                                WCHAR *name, DWORD count, MULTI_QI_ *results)
 {
     if (!name || !count || !results) return E_INVALIDARG;
+    if (tt_com_apartment() < 0) return (HRESULT)0x800401F0;   /* CO_E_NOTINITIALIZED */
     GUID c = {};
     if (clsid && !(*clsid == CLSID_NULL_e)) c = *clsid;
     else {
@@ -3066,14 +3082,7 @@ static WINAPI HRESULT tt_CoQueryClientBlanket(DWORD *authn_svc, DWORD *authz_svc
         ss->Release();
         return hr;
     }
-    if (authn_svc) *authn_svc = 10; /* RPC_C_AUTHN_WINNT */
-    if (authz_svc) *authz_svc = 0;  /* RPC_C_AUTHZ_NONE */
-    if (princ) *princ = nullptr;
-    if (authn_level) *authn_level = 6; /* RPC_C_AUTHN_LEVEL_PKT_PRIVACY */
-    if (imp_level) *imp_level = 3;     /* RPC_C_IMP_LEVEL_IMPERSONATE */
-    if (privs) *privs = nullptr;
-    if (caps) *caps = 0;
-    return hr < 0 ? hr : RPC_E_CALL_COMPLETE_; /* no active remote ORPC call (Windows' code for it) */
+    return hr < 0 ? hr : RPC_E_CALL_COMPLETE_; /* no active remote ORPC call: do not touch out-params */
 }
 
 static WINAPI HRESULT tt_CoQueryProxyBlanket(tt::IUnknown *proxy, DWORD *authn_svc, DWORD *authz_svc, WCHAR **princ,
@@ -3099,14 +3108,10 @@ static WINAPI HRESULT tt_CoQueryProxyBlanket(tt::IUnknown *proxy, DWORD *authn_s
 static WINAPI HRESULT tt_CoRegisterActivationFilter(tt::IUnknown *filter)
 {
     if (!filter) return E_INVALIDARG;
-    filter->AddRef();
-    bool already = false;
-    {
-        tt::ScopedLock l(g_com_ext_lock);
-        if (g_activation_filter) already = true;
-        else g_activation_filter = filter;
-    }
-    if (already) { filter->Release(); return CO_E_OBJISREG_; }
+    /* Per MSDN/Win11: COM does not AddRef the activation filter and rejects re-registration with CO_E_ACTIVATIONFILTER_ALREADY_REGISTERED (0x80004021) */
+    tt::ScopedLock l(g_com_ext_lock);
+    if (g_activation_filter) return (HRESULT)0x80004021u;
+    g_activation_filter = filter;
     return S_OK;
 }
 
@@ -3228,10 +3233,13 @@ static WINAPI HRESULT tt_CoRegisterSurrogate(tt::IUnknown *surrogate)
 }
 static WINAPI HRESULT tt_CoRegisterSurrogateEx(const GUID *pid, void *reserved)
 {
-    (void)reserved;
     if (!pid) return E_INVALIDARG;
+    /* Probe pid outside lock; outside an initialized surrogate apartment Windows returns 0x800401F1 */
+    if (tt_com_apartment() < 0 || reserved != nullptr || !tt_mem_readable(pid, sizeof(GUID))) return (HRESULT)0x800401F1;
+    GUID local_pid;
+    memcpy(&local_pid, pid, sizeof(local_pid));
     tt::ScopedLock l(g_com_ext_lock);
-    g_surrogate_pid = *pid;
+    g_surrogate_pid = local_pid;
     return S_OK;
 }
 
@@ -3258,8 +3266,7 @@ static WINAPI HRESULT tt_CoGetActivationState(GUID guid, DWORD arg2, DWORD *arg3
 }
 static WINAPI HRESULT tt_CoGetCallState(int arg1, ULONG *arg2)
 {
-    (void)arg1;
-    if (!arg2) return E_INVALIDARG;
+    if (!arg2 || (arg1 != 0 && arg1 != 1) || !tt_mem_writable(arg2, sizeof(ULONG))) return E_INVALIDARG;
     *arg2 = 0;
     return S_OK;
 }
@@ -3269,11 +3276,12 @@ static WINAPI HRESULT tt_CoInitializeWOW(DWORD x, DWORD y)
     t_wow_param2 = y;
     return api<HRESULT (WINAPI *)(void *, DWORD)>("ole32", "CoInitializeEx")(nullptr, 2 /* COINIT_APARTMENTTHREADED */);
 }
-static WINAPI void tt_DllDebugObjectRPCHook(BOOL enable, void *reserved)
+static WINAPI BOOL tt_DllDebugObjectRPCHook(BOOL enable, void *reserved)
 {
     (void)reserved;
     tt::ScopedLock l(g_com_ext_lock);
     g_debug_orpc_hook = enable != 0;
+    return TRUE;
 }
 
 /* ================================================================== ole32-specific runtime helpers */
@@ -3281,15 +3289,15 @@ static WINAPI void tt_DllDebugObjectRPCHook(BOOL enable, void *reserved)
 static WINAPI HMODULE tt_CoLoadLibrary(const WCHAR *name, BOOL auto_free)
 {
     (void)auto_free;
-    if (!name) return nullptr;
+    if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     return api<HMODULE (WINAPI *)(const WCHAR *, HANDLE, DWORD)>("kernel32", "LoadLibraryExW")(name, nullptr, 8 /* LOAD_WITH_ALTERED_SEARCH_PATH */);
 }
 static WINAPI void tt_CoFreeLibrary(HMODULE h)
 {
     if (h) api<BOOL (WINAPI *)(HMODULE)>("kernel32", "FreeLibrary")(h);
 }
-static WINAPI DWORD tt_CoBuildVersion(void) { return (23u << 16) | 639u; }
-static WINAPI DWORD tt_OleBuildVersion(void) { return (23u << 16) | 639u; }
+static WINAPI DWORD tt_CoBuildVersion(void) { return (23u << 16) | 824u; }
+static WINAPI DWORD tt_OleBuildVersion(void) { return (23u << 16) | 824u; }
 
 static WINAPI HRESULT tt_CoGetState(tt::IUnknown **out)
 {
@@ -3298,9 +3306,14 @@ static WINAPI HRESULT tt_CoGetState(tt::IUnknown **out)
     if (t_ole_state) { t_ole_state->AddRef(); return S_OK; }
     return S_FALSE;
 }
+static WINAPI BOOL tt_IsValidInterface(tt::IUnknown *u);
 static WINAPI HRESULT tt_CoSetState(tt::IUnknown *u)
 {
-    if (u) u->AddRef();
+    if (tt_com_apartment() < 0) return S_OK;
+    if (u) {
+        if (!tt_IsValidInterface(u)) return S_OK;
+        u->AddRef();
+    }
     if (t_ole_state) t_ole_state->Release();
     t_ole_state = u;
     return S_OK;
@@ -3368,7 +3381,7 @@ HRESULT tt_class_moniker_parse(const std::u16string &name, ULONG *eaten, IMonike
 }
 static WINAPI HRESULT tt_CreateClassMoniker(const GUID *clsid, IMoniker **out)
 {
-    if (!out) return E_POINTER;
+    if (!out) return E_INVALIDARG;
     *out = nullptr;
     if (!clsid) return E_INVALIDARG;
     *out = new (std::nothrow) ClassMoniker(*clsid);
@@ -3459,7 +3472,7 @@ static WINAPI HRESULT tt_MonikerCommonPrefixWith(IMoniker *a, IMoniker *b, IMoni
 
 static WINAPI HRESULT tt_CreateDataCache(tt::IUnknown *outer, const GUID *clsid, const GUID *iid, void **out)
 {
-    if (!out) return E_POINTER;
+    if (!out) return E_INVALIDARG;
     *out = nullptr;
     if (!iid) return E_INVALIDARG;
     if (outer && !(*iid == IID_IUnknown_e)) return E_INVALIDARG;
@@ -4300,6 +4313,7 @@ static ULONG henhmetafile_size_e(ULONG *flags, ULONG start, HANDLE *h, DWORD *er
 }
 static WINAPI ULONG tt_HENHMETAFILE_UserSize(ULONG *flags, ULONG start, HANDLE *h)
 {
+    if (!h && !flags) return start;
     DWORD err = 0;
     ULONG sz = henhmetafile_size_e(flags, start, h, &err);
     if (err) raise_rpc(err);
@@ -4307,6 +4321,7 @@ static WINAPI ULONG tt_HENHMETAFILE_UserSize(ULONG *flags, ULONG start, HANDLE *
 }
 static WINAPI unsigned char *tt_HENHMETAFILE_UserMarshal(ULONG *flags, unsigned char *buf, HANDLE *h)
 {
+    if (!h && !flags) return buf;
     if (!buf) { raise_rpc(ndr::RPC_X_BAD_STUB_DATA); return nullptr; }
     buf = um_align(buf, 3);
     bool inproc = um_ctx(flags) == MSHCTX_INPROC_;

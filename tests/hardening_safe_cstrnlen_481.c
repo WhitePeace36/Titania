@@ -309,7 +309,8 @@ static void test_eventlog(void)
 
     SetLastError(0);
     CHECK(!BackupEventLogA(NULL, (const char *)g32k.ptr));
-    CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
+    /* Win11 26100: NULL handle returns ERROR_INVALID_HANDLE (handle checked before filename; still no SIGSEGV on g32k) */
+    CHECK(GetLastError() == ERROR_INVALID_HANDLE);
 
     SetLastError(0);
     CHECK(OpenBackupEventLogW(NULL, (const WCHAR *)gw32k.ptr) == NULL);
@@ -321,7 +322,7 @@ static void test_eventlog(void)
 
     SetLastError(0);
     CHECK(!BackupEventLogW(NULL, (const WCHAR *)gw32k.ptr));
-    CHECK(GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(GetLastError() == ERROR_INVALID_HANDLE);
 
     free_guarded(&gw260);
     free_guarded(&gw32k);

@@ -691,6 +691,10 @@ bool tt_pipe_get_attr(tt_object *o, DWORD attr_type, const std::string &name,
 
 static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DWORD pipe_mode, DWORD max_inst, DWORD out_size, DWORD in_size, DWORD timeout, void *sa)
 {
+    DWORD access = open_mode & 3;
+    if (!access || max_inst - 1 > 254u || (pipe_mode & ~0xFu) || ((pipe_mode & 2 /* READMODE_MESSAGE */) && !(pipe_mode & 4 /* TYPE_MESSAGE */))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE;
+    }
     if (!wname) {
         if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("CreateNamedPipeW(NULL) -> err=%u\n", (unsigned)ERROR_PATH_NOT_FOUND); errno = se; }
         tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE;
@@ -704,11 +708,6 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
     if (!name || !*name) {
         if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("CreateNamedPipeW('%s') bad name -> err=%u\n", u.c_str() ? u.c_str() : "", (unsigned)ERROR_INVALID_NAME_); errno = se; }
         tt_set_last_error(ERROR_INVALID_NAME_); return INVALID_HANDLE_VALUE;
-    }
-    DWORD access = open_mode & 3;
-    if (!access || max_inst - 1 > 254u || (pipe_mode & ~0xFu) || ((pipe_mode & 2 /* READMODE_MESSAGE */) && !(pipe_mode & 4 /* TYPE_MESSAGE */))) {
-        if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("CreateNamedPipeW('%s' om=%#x pm=%#x max=%u) bad param -> err=%u\n", name, (unsigned)open_mode, (unsigned)pipe_mode, (unsigned)max_inst, (unsigned)ERROR_INVALID_PARAMETER); errno = se; }
-        tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE;
     }
     ns *n = ns_open(pipe_base(name), true);
     if (!n) {

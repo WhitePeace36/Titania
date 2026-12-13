@@ -1223,7 +1223,8 @@ static void test_hotplug(void)
     f.cbSize = 8;
     HCMNOTIFICATION bad = (HCMNOTIFICATION)1;
     CHECK(CM_Register_Notification(&f, NULL, notify_cb, &bad) == CR_INVALID_DATA && !bad);
-    CHECK(CM_Register_Notification(NULL, NULL, notify_cb, &bad) == CR_INVALID_POINTER);
+    /* Win11 / Wine cfgmgr32 conformance: NULL filter returns CR_INVALID_DATA */
+    CHECK(CM_Register_Notification(NULL, NULL, notify_cb, &bad) == CR_INVALID_DATA);
 
     /* RegisterDeviceNotificationW on a window */
     WNDCLASSW wc = { 0 }; wc.lpfnWndProc = wndproc; wc.lpszClassName = L"hidtest"; wc.hInstance = GetModuleHandleW(NULL);
@@ -1291,7 +1292,7 @@ static void test_hotplug(void)
 
     /* CM_Unregister_Notification / UnregisterDeviceNotification */
     CHECK(CM_Unregister_Notification(nh) == CR_SUCCESS);
-    CHECK(CM_Unregister_Notification(NULL) == CR_INVALID_POINTER);
+    CHECK(CM_Unregister_Notification(NULL) == CR_INVALID_DATA);
     CHECK(UnregisterDeviceNotification(dn));
     SetLastError(0xdeadbeef);
     CHECK(!UnregisterDeviceNotification(dn) && GetLastError() == ERROR_INVALID_HANDLE);

@@ -1648,13 +1648,29 @@ static WINAPI DWORD tt_ConvertDefaultLocale(DWORD lcid)
 
 static WINAPI int tt_CompareStringEx(const WCHAR *loc, DWORD flags, const WCHAR *a, int la, const WCHAR *b, int lb, void *v, void *r, LPARAM p)
 {
-    (void)v; (void)r; (void)p;
+    if (r || p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (v) {
+        uint32_t sz = 0;
+        if (!tt_peek_u32(v, &sz)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        if (sz != 12 && sz != 32) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    }
+    uint16_t u0;
+    if (loc && !tt_peek_u16(loc, &u0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!a || !b || !tt_peek_u16(a, &u0) || !tt_peek_u16(b, &u0)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     if (!validate_compare(flags)) return 0;
     const tt_nls_locale *l = name_or_fail(loc);
     return l ? tt_nls_compare(l, flags, a, la, b, lb) : 0;
 }
 static WINAPI int tt_CompareStringW(DWORD lcid, DWORD flags, const WCHAR *a, int la, const WCHAR *b, int lb)
 {
+    uint16_t u0;
+    if (!a || !b || !tt_peek_u16(a, &u0) || !tt_peek_u16(b, &u0)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0;
+    }
     if (!validate_compare(flags)) return 0;
     const tt_nls_locale *l = lcid_or_fail(lcid);
     return l ? tt_nls_compare(l, flags, a, la, b, lb) : 0;
@@ -1804,7 +1820,17 @@ static int find_nls(const tt_nls_locale *l, DWORD flags, const WCHAR *src, int s
 }
 static WINAPI int tt_FindNLSStringEx(const WCHAR *loc, DWORD flags, const WCHAR *src, int sl, const WCHAR *val, int vl, int *found, void *v, void *r, LPARAM p)
 {
-    (void)v; (void)r; (void)p;
+    if (r || p) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    if (v) {
+        if (!tt_mem_readable(v, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+        DWORD sz = *(const DWORD *)v;
+        if (sz != 12 && sz != 32) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return -1; }
+    }
+    if (loc && !tt_mem_readable(loc, sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return -1; }
+    if (!src || !val || !tt_mem_readable(src, sizeof(WCHAR)) || !tt_mem_readable(val, sizeof(WCHAR))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return -1;
+    }
     const tt_nls_locale *l = name_or_fail(loc);
     return l ? find_nls(l, flags, src, sl, val, vl, found) : -1;
 }
@@ -1818,8 +1844,10 @@ static WINAPI int tt_FindNLSString(DWORD lcid, DWORD flags, const WCHAR *src, in
 struct NLSVERSIONINFOEX_ { DWORD dwNLSVersionInfoSize, dwNLSVersion, dwDefinedVersion, dwEffectiveId; BYTE guidCustomVersion[16]; };
 static BOOL nls_version(const tt_nls_locale *l, DWORD func, NLSVERSIONINFOEX_ *v)
 {
+    if (!v) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!tt_mem_writable(v, sizeof(DWORD))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (v->dwNLSVersionInfoSize != 12 && v->dwNLSVersionInfoSize != sizeof *v) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (func != 1 /* COMPARE_STRING */) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
-    if (!v || v->dwNLSVersionInfoSize < 12) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     bool native;
     UCollator *c = collator(l, 0, &native);
     UVersionInfo ver = { 0 };
@@ -1888,8 +1916,11 @@ typedef BOOL (WINAPI *LOCALE_ENUMPROCA_)(char *);
 typedef BOOL (WINAPI *LOCALE_ENUMPROCEX_)(WCHAR *, DWORD, LPARAM);
 static WINAPI BOOL tt_EnumSystemLocalesW(LOCALE_ENUMPROCW_ proc, DWORD flags)
 {
-    (void)flags;
     if (!proc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (flags != 1 /* LCID_INSTALLED */ && flags != 2 /* LCID_SUPPORTED */ && flags != 4 /* LCID_ALTERNATE_SORTS */) {
+        tt_set_last_error(ERROR_INVALID_FLAGS);
+        return FALSE;
+    }
     DWORD seen[1024]; int nseen = 0;
     struct C { LOCALE_ENUMPROCW_ p; DWORD *seen; int *n; } c = { proc, seen, &nseen };
     each_locale(false, true, [](const tt_nls_locale *l, void *x) -> bool {
@@ -1904,8 +1935,11 @@ static WINAPI BOOL tt_EnumSystemLocalesW(LOCALE_ENUMPROCW_ proc, DWORD flags)
 }
 static WINAPI BOOL tt_EnumSystemLocalesA(LOCALE_ENUMPROCA_ proc, DWORD flags)
 {
-    (void)flags;
     if (!proc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (flags != 1 && flags != 2 && flags != 4) {
+        tt_set_last_error(ERROR_INVALID_FLAGS);
+        return FALSE;
+    }
     DWORD seen[1024]; int nseen = 0;
     struct C { LOCALE_ENUMPROCA_ p; DWORD *seen; int *n; } c = { proc, seen, &nseen };
     each_locale(false, true, [](const tt_nls_locale *l, void *x) -> bool {
@@ -2000,24 +2034,28 @@ static WORD ctype3(UChar32 c, WCHAR unit)
     if (u_hasBinaryProperty(c, UCHAR_ALPHABETIC)) t |= 0x8000;
     return t;
 }
+static const WORD ascii_ctype1[128] = {
+    0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x268, 0x228, 0x228, 0x228, 0x228, 0x220, 0x220,
+    0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220,
+    0x248, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210,
+    0x284, 0x284, 0x284, 0x284, 0x284, 0x284, 0x284, 0x284, 0x284, 0x284, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210,
+    0x210, 0x381, 0x381, 0x381, 0x381, 0x381, 0x381, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301,
+    0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x210, 0x210, 0x210, 0x210, 0x210,
+    0x210, 0x382, 0x382, 0x382, 0x382, 0x382, 0x382, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302,
+    0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x210, 0x210, 0x210, 0x210, 0x220 };
 static WINAPI BOOL tt_GetStringTypeW(DWORD type, const WCHAR *s, int n, WORD *out)
 {
-    if (!s || !out || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    uint16_t u0;
+    if (!s || !out || !n || n < -1 || !tt_peek_u16(s, &u0) || !tt_touch_write_byte(out) || !tt_touch_write_byte((char *)out + 1)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (type != 1 && type != 2 && type != 4) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     if (n < 0) n = (int)tt_wcslen(s) + 1;
     for (int i = 0; i < n; i++) {
         WCHAR u = s[i];
         if (type == 1 && u < 0x80) {   /* the common case */
-            static const WORD ascii_type[128] = {
-                0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x268, 0x228, 0x228, 0x228, 0x228, 0x220, 0x220,
-                0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220, 0x220,
-                0x248, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210,
-                0x284, 0x284, 0x284, 0x284, 0x284, 0x284, 0x284, 0x284, 0x284, 0x284, 0x210, 0x210, 0x210, 0x210, 0x210, 0x210,
-                0x210, 0x381, 0x381, 0x381, 0x381, 0x381, 0x381, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301,
-                0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x301, 0x210, 0x210, 0x210, 0x210, 0x210,
-                0x210, 0x382, 0x382, 0x382, 0x382, 0x382, 0x382, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302,
-                0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x302, 0x210, 0x210, 0x210, 0x210, 0x220 };
-            out[i] = ascii_type[u];
+            out[i] = ascii_ctype1[u];
             continue;
         }
         UChar32 c = u;
@@ -2027,7 +2065,7 @@ static WINAPI BOOL tt_GetStringTypeW(DWORD type, const WCHAR *s, int n, WORD *ou
     }
     return TRUE;
 }
-WORD tt_ctype1(WCHAR c) { WORD t = 0; tt_GetStringTypeW(1, &c, 1, &t); return t; }
+WORD tt_ctype1(WCHAR c) { return c < 0x80 ? ascii_ctype1[c] : U16_IS_SURROGATE(c) ? 0 : ctype1(c); }
 static WINAPI BOOL tt_GetStringTypeExW(DWORD lcid, DWORD type, const WCHAR *s, int n, WORD *out) { (void)lcid; return tt_GetStringTypeW(type, s, n, out); }
 
 /* GetStringTypeA / GetStringTypeExA: convert from lcid's ANSI code page to UTF-16 and delegate to GetStringTypeW
@@ -2049,7 +2087,11 @@ static unsigned lcid_ansi_cp(DWORD lcid, bool *ok)
 }
 static WINAPI BOOL tt_GetStringTypeExA(DWORD lcid, DWORD type, const char *s, int n, WORD *out)
 {
-    if (!s || !out || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    uint8_t b0;
+    if (!s || !out || !n || n < -1 || !tt_peek_u8(s, &b0) || !tt_touch_write_byte(out) || !tt_touch_write_byte((char *)out + 1)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     if (type != 1 && type != 2 && type != 4) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     bool ok = false;
     unsigned cp = lcid_ansi_cp(lcid, &ok);
@@ -2203,6 +2245,9 @@ constexpr DWORD DATE_SHORTDATE = 1, DATE_LONGDATE = 2, DATE_YEARMONTH = 8, DATE_
                 DATE_LTRREADING = 0x10, DATE_RTLREADING = 0x20, TIME_NOSECONDS = 2;
 bool date_format_type(DWORD flags, DWORD *lt)
 {
+    if ((flags & (DATE_LTRREADING | DATE_RTLREADING | DATE_AUTOLAYOUT)) &&
+        !(flags & (DATE_SHORTDATE | DATE_LONGDATE | DATE_YEARMONTH | DATE_MONTHDAY)))
+        return false;
     switch (flags & ~(DATE_LTRREADING | DATE_RTLREADING | DATE_AUTOLAYOUT | USE_CP_ACP)) {
     case 0: case DATE_SHORTDATE: *lt = 0x1F; return true;
     case DATE_LONGDATE: *lt = 0x20; return true;

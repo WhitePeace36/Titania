@@ -292,8 +292,8 @@ static WINAPI BOOL tt_SetProcessAffinityMask(HANDLE h, DWORD_PTR m)
 }
 static WINAPI BOOL tt_GetProcessAffinityMask(HANDLE h, DWORD_PTR *pm, DWORD_PTR *sm)
 {
-    if (!pm || !sm) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!is_current_process(h) && !tt::handle(h, TT_OBJ_PROCESS)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!pm || !sm) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     *sm = system_mask();
     *pm = *sm;
     if (is_current_process(h)) { *pm = process_mask(); return TRUE; }

@@ -754,11 +754,13 @@ static WINAPI UINT tt_GlobalGetAtomNameW(ATOM_ a, WCHAR *buf, int count)
 {
     if (count <= 0) { tt_set_last_error(234 /* ERROR_MORE_DATA */); return 0; }
     if (!buf) { tt_set_last_error(87 /* ERROR_INVALID_PARAMETER */); return 0; }
+    if (!tt_mem_writable(buf, sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     char16_t name[256]; size_t len;
     if (!a) { tt_set_last_error(87); return 0; }
     if (a < MAXINTATOM_) len = int_name(a, name, 256);
     else if (!shared_info(0, a, name, &len, nullptr, nullptr)) { tt_set_last_error(6); return 0; }
     size_t k = len < (size_t)count ? len : (size_t)count;
+    if (!tt_mem_writable(buf, (k < (size_t)count ? k + 1 : k) * 2)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     memcpy(buf, name, k * 2);
     if (k < len) return (UINT)count;
     if (k < (size_t)count) buf[k] = 0;
@@ -768,6 +770,7 @@ static WINAPI UINT tt_GlobalGetAtomNameA(ATOM_ a, char *buf, int count)
 {
     if (count <= 0) { tt_set_last_error(234); return 0; }
     if (!buf) { tt_set_last_error(87); return 0; }
+    if (!tt_mem_writable(buf, 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     WCHAR w[MAX_ATOM_LEN + 1];
     UINT wl = tt_GlobalGetAtomNameW(a, w, MAX_ATOM_LEN + 1);
     if (!wl) return 0;
@@ -775,6 +778,7 @@ static WINAPI UINT tt_GlobalGetAtomNameA(ATOM_ a, char *buf, int count)
     int len = tt_utf16_to_acp(w, (int)wl, t, (int)sizeof t);
     if (len < 0) len = 0;
     int c = len < count - 1 ? len : count - 1;
+    if (!tt_mem_writable(buf, (size_t)c + 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     memcpy(buf, t, (size_t)c); buf[c] = 0;
     if (len >= count) { tt_set_last_error(234); return 0; }
     return (UINT)len;
@@ -833,9 +837,11 @@ static WINAPI UINT tt_GetAtomNameW(ATOM_ a, WCHAR *buf, int count)
 {
     if (count <= 0) { tt_set_last_error(234); return 0; }
     if (!buf) { tt_set_last_error(87); return 0; }
+    if (!tt_mem_writable(buf, sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     WCHAR tmp[MAX_ATOM_LEN + 1]; ULONG len = sizeof tmp;
     if (!ok_or_error(local_query(get_local_table(), a, nullptr, nullptr, tmp, &len))) return 0;
     if (len > (ULONG)(count - 1) * 2) len = (ULONG)(count - 1) * 2;
+    if (!tt_mem_writable(buf, (size_t)len + sizeof(WCHAR))) { tt_set_last_error(ERROR_NOACCESS); return 0; }
     if (len) memcpy(buf, tmp, len);
     else tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */);
     buf[len / 2] = 0;

@@ -930,7 +930,12 @@ static WINAPI void tt_FreeLibraryWhenCallbackReturns(instance *in, HMODULE m) { 
  * when callbacks are queued); FALSE at the maximum, as on Windows */
 static WINAPI BOOL tt_CallbackMayRunLong(instance *in)
 {
-    if (!in || !in->pool || in->may_run_long) return TRUE;
+    if (!in || !tt_mem_writable(in, sizeof *in) || !in->pool ||
+        (in->pool != default_pool_get() && !tp_valid(in->pool, TP_KIND_POOL))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (in->may_run_long) return TRUE;
     in->may_run_long = true;   /* also when it fails: a repeat does not ask again (Wine sets it unconditionally too) */
     tp_pool *p = in->pool;
     pthread_mutex_lock(&p->lock);
@@ -1260,7 +1265,7 @@ static WINAPI void tt_CloseThreadpoolIo(tp_io *io) { if (tp_valid(io, TP_KIND_IO
 /* the legacy pool: func(error, bytes, overlapped) for every completion of h; flags is reserved */
 static WINAPI BOOL tt_BindIoCompletionCallback(HANDLE h, OVERLAPPED_COMPLETION fn, ULONG flags)
 {
-    (void)flags;
+    if (flags != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD err = fn ? io_bind(h, { nullptr, (void *)fn }, nullptr) : ERROR_INVALID_PARAMETER;
     if (err) { tt_set_last_error(err); return FALSE; }
     return TRUE;
@@ -1630,6 +1635,7 @@ static WINAPI BOOL tt_CreateTimerQueueTimer(HANDLE *out, HANDLE queue, WAITORTIM
 static WINAPI BOOL tt_ChangeTimerQueueTimer(HANDLE queue, HANDLE timer, ULONG due, ULONG period)
 {
     (void)queue;
+    if (!timer) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tp_valid(timer, TP_KIND_LTIMER)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     legacy_timer *l = (legacy_timer *)timer;
     int64_t rel = -(int64_t)due * 10000;

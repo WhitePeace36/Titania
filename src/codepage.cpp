@@ -782,14 +782,16 @@ static WINAPI BOOL tt_GetCPInfo(UINT cp, CPINFO_ *out)
 static WINAPI BOOL tt_GetCPInfoExW(UINT cp, DWORD flags, CPINFOEXW_ *out)
 {
     CPINFOEXW_ ci;
-    if (!out || flags || !cp_info(cp, &ci)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!out || !cp_info(cp, &ci)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (flags) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     *out = ci;
     return TRUE;
 }
 static WINAPI BOOL tt_GetCPInfoExA(UINT cp, DWORD flags, CPINFOEXA_ *out)
 {
     CPINFOEXW_ ci;
-    if (!out || flags || !cp_info(cp, &ci)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!out || !cp_info(cp, &ci)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (flags) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     memcpy(out, &ci, offsetof(CPINFOEXA_, CodePageName));
     for (int i = 0; i < 260; i++) out->CodePageName[i] = (char)ci.CodePageName[i];   /* the names are ASCII */
     return TRUE;

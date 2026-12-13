@@ -1401,7 +1401,7 @@ public:
 
 static WINAPI HRESULT tt_CreatePointerMoniker(tt::IUnknown *obj, IMoniker **out)
 {
-    if (!out) return E_POINTER;
+    if (!out) return E_INVALIDARG;
     *out = new (std::nothrow) PointerMoniker(obj);
     return *out ? S_OK : E_OUTOFMEMORY;
 }

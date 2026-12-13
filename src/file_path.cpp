@@ -373,7 +373,9 @@ static WINAPI BOOL tt_SetFileAttributesW(LPCWSTR p, DWORD a)
 typedef struct { DWORD dwFileAttributes; FILETIME ftCreationTime, ftLastAccessTime, ftLastWriteTime; DWORD nFileSizeHigh, nFileSizeLow; } WIN32_FILE_ATTRIBUTE_DATA;
 static WINAPI BOOL u8_GetFileAttributesEx(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA *d)
 {
-    (void)lvl;
+    if (lvl != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    if (!d || !tt_mem_writable(d, sizeof(*d))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     if (int k = device_attrs(p)) {
         if (k != TT_PATH_DEVICE) return FALSE;
         memset(d, 0, sizeof *d); d->dwFileAttributes = FILE_ATTRIBUTE_ARCHIVE;
@@ -386,7 +388,12 @@ static WINAPI BOOL u8_GetFileAttributesEx(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUT
     d->nFileSizeHigh = (DWORD)(st.st_size >> 32); d->nFileSizeLow = (DWORD)st.st_size;
     return TRUE;
 }
-static WINAPI BOOL tt_GetFileAttributesExW(LPCWSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA *d) { char *a = tt_w2u(p, -1); BOOL r = u8_GetFileAttributesEx(a, lvl, d); free(a); return r; }
+static WINAPI BOOL tt_GetFileAttributesExW(LPCWSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA *d)
+{
+    if (lvl != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    char *a = tt_w2u(p, -1); BOOL r = u8_GetFileAttributesEx(a, lvl, d); free(a); return r;
+}
 
 /* MoveFileEx: an open of the source for DELETE sharing everything, then FileRenameInformation
  * (share.cpp: ERROR_SHARING_VIOLATION when an open of the source does not share delete,
@@ -580,7 +587,7 @@ static WINAPI DWORD tt_GetCurrentDirectoryW(DWORD n, LPWSTR buf)
     if (!l) return 0;
     WCHAR *w = tt_u2w(tmp, -1); l = (DWORD)tt_wcslen(w);
     if (l >= n) { free(w); return l + 1; }
-    if (!buf) { free(w); tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    if (!buf || !tt_mem_writable(buf, (size_t)(l + 1) * 2)) { free(w); tt_set_last_error(buf ? ERROR_NOACCESS : ERROR_INVALID_PARAMETER); return 0; }
     memcpy(buf, w, (l + 1) * 2); free(w);
     return l;
 }
@@ -790,7 +797,7 @@ static void full_path(const char *in, char *out, size_t n)
  * by character */
 static WINAPI DWORD tt_GetFullPathNameA(LPCSTR in, DWORD n, LPSTR buf, LPSTR *file)
 {
-    if (!in || !*in) { if (in) tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
+    if (!in || !*in) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
     tt::AU u(in, tt_file_cp());
     WCHAR *fpw = NULL, *w = tt_u2w(u, -1), *f = w ? full_path_w(w, &fpw) : NULL;
     free(w);
@@ -810,7 +817,7 @@ static WINAPI DWORD tt_GetFullPathNameA(LPCSTR in, DWORD n, LPSTR buf, LPSTR *fi
 /* RtlGetFullPathName_U in characters */
 static WINAPI DWORD tt_GetFullPathNameW(LPCWSTR in, DWORD n, LPWSTR buf, LPWSTR *file)
 {
-    if (!in || !*in) { if (in) tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
+    if (!in || !*in) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return 0; }
     ULONG bytes = n > 0x7FFFFFFE ? 0xFFFFFFFC : n * 2;
     DWORD r = tt_rtl_full_path(in, bytes, buf, file, NULL) / 2;
     if (tt_debug > 1 && r && r < n) { char *a = tt_w2u(in, -1), *b = tt_w2u(buf, -1); TT_TRACE("GetFullPathNameW(%s, %u) -> %s\n", a, n, b); free(a); free(b); }
@@ -1467,8 +1474,8 @@ static tt_object *find_open(const char *wpat)
 }
 static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
 {
-    if (!fd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (!pat || !*pat) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    if (!fd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     tt::AU u8pat(pat, tt_file_cp());
     char name[NAME_MAX + 1]; struct stat st;
     bool dev;
@@ -1483,8 +1490,8 @@ static WINAPI HANDLE tt_FindFirstFileA(LPCSTR pat, WIN32_FIND_DATAA *fd)
 }
 static WINAPI HANDLE tt_FindFirstFileW(LPCWSTR pat, WIN32_FIND_DATAW *fd)
 {
-    if (!fd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     if (!pat || !*pat) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    if (!fd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     tt::U8 u8pat(pat);
     char name[NAME_MAX + 1]; struct stat st;
     bool dev;
@@ -1564,8 +1571,11 @@ static void fill_stream_data(WIN32_FIND_STREAM_DATA_ *d, LONGLONG sz, const std:
 
 static WINAPI HANDLE tt_FindFirstStreamW(LPCWSTR path, int level, void *data, DWORD flags)
 {
-    if (level != 0 /* FindStreamInfoStandard */ || flags || !data) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
-    if (!path || !*path) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    if (level != 0 /* FindStreamInfoStandard */ || flags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (!path) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    if (!tt_mem_readable(path, sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (!*path) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return INVALID_HANDLE_VALUE; }
+    if (!data) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     char *u = tt_win_to_unix(tt::U8(path));
     struct stat st;
     int r = u ? stat(u, &st) : -1, e = errno;
@@ -1651,7 +1661,12 @@ static WINAPI BOOL tt_CreateDirectoryExA(LPCSTR t, LPCSTR p, void *sa)
 }
 static WINAPI DWORD tt_GetFileAttributesA(LPCSTR p) { return u8_GetFileAttributes(tt::AU(p, FCP)); }
 static WINAPI BOOL tt_SetFileAttributesA(LPCSTR p, DWORD a) { return u8_SetFileAttributes(tt::AU(p, FCP), a); }
-static WINAPI BOOL tt_GetFileAttributesExA(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA *d) { return u8_GetFileAttributesEx(tt::AU(p, FCP), lvl, d); }
+static WINAPI BOOL tt_GetFileAttributesExA(LPCSTR p, int lvl, WIN32_FILE_ATTRIBUTE_DATA *d)
+{
+    if (lvl != 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!p || !*p) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
+    return u8_GetFileAttributesEx(tt::AU(p, FCP), lvl, d);
+}
 static WINAPI BOOL tt_MoveFileExA(LPCSTR a, LPCSTR b, DWORD flags) { tt::AU x(a, FCP), y(b, FCP); return u8_MoveFileEx(x, y, flags); }
 static WINAPI BOOL tt_MoveFileA(LPCSTR a, LPCSTR b) { return tt_MoveFileExA(a, b, 0); }
 static WINAPI BOOL tt_ReplaceFileA(LPCSTR replaced, LPCSTR replacement, LPCSTR backup, DWORD flags, void *x, void *y)
@@ -1665,7 +1680,12 @@ static WINAPI DWORD tt_GetCurrentDirectoryA(DWORD n, LPSTR buf)
     char tmp[PATH_MAX + 8];
     DWORD l = u8_GetCurrentDirectory(sizeof tmp, tmp);
     if (!l || l >= sizeof tmp) return 0;
-    return copy_out_a(tmp, buf, n);
+    tt::UA a(tmp, tt_file_cp());
+    DWORD al = (DWORD)strlen(a);
+    if (al >= n || !buf) return al + 1;
+    if (!tt_mem_writable(buf, al + 1)) { tt_set_last_error(ERROR_NOACCESS); return 0; }
+    memcpy(buf, a, al + 1);
+    return al;
 }
 static WINAPI BOOL tt_SetCurrentDirectoryA(LPCSTR p) { return u8_SetCurrentDirectory(tt::AU(p, FCP)); }
 static WINAPI DWORD tt_GetTempPathA(DWORD n, LPSTR buf) { char p[PATH_MAX * 2]; u8_GetTempPath(sizeof p, p); return copy_out_a(p, buf, n); }

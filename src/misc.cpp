@@ -891,7 +891,7 @@ static WINAPI LONG tt_CoGetContextToken(ULONG_PTR *token)
 {
     if (!token) return E_POINTER;
     bool implicit;
-    if (current_apartment(&implicit) < 0) { *token = 0; return (LONG)0x800401F0; }   /* CO_E_NOTINITIALIZED */
+    if (current_apartment(&implicit) < 0) return (LONG)0x800401F0;   /* CO_E_NOTINITIALIZED */
     *token = (ULONG_PTR)static_cast<IObjContext_ *>(current_context());
     return S_OK;
 }
@@ -1110,9 +1110,14 @@ struct MallocSpyGuard {
 static WINAPI void *tt_CoTaskMemAlloc(SIZE_T n)
 {
     MallocSpyGuard g(true);
-    if (!g.spy) return tt_heap_alloc(n ? n : 1, false);
+    if (!g.spy) {
+        void *p = tt_heap_alloc(n ? n : 1, false);
+        if (!p) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return p;
+    }
     SIZE_T req = g.spy->PreAlloc(n);
     void *p = (n && !req) ? nullptr : tt_heap_alloc(req ? req : 1, false);
+    if (!p) tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
     p = g.spy->PostAlloc(p);
     tt_ole32_malloc_spy_track_alloc(p);
     return p;
@@ -1204,7 +1209,7 @@ static WINAPI LONG tt_CLSIDFromString(LPCWSTR s, GUID *g)
 }
 
 static WINAPI LONG tt_CoInitializeSecurity(void *a, LONG b, void *c, void *d, DWORD e, DWORD f, void *g, DWORD h, void *i) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; return S_OK; }
-static WINAPI LONG tt_CoSetProxyBlanket(void *a, DWORD b, DWORD c, void *d, DWORD e, DWORD f, void *g, DWORD h) { (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; return S_OK; }
+static WINAPI LONG tt_CoSetProxyBlanket(void *a, DWORD b, DWORD c, void *d, DWORD e, DWORD f, void *g, DWORD h) { (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; return a ? S_OK : E_INVALIDARG; }
 static WINAPI LONG tt_CoRegisterMessageFilter(tt::IUnknown *filter, tt::IUnknown **prev)
 {
     bool implicit = false;
@@ -1330,11 +1335,10 @@ static volatile LONG server_refs;
 static WINAPI ULONG tt_CoAddRefServerProcess(void) { return (ULONG)__atomic_add_fetch(&server_refs, 1, __ATOMIC_ACQ_REL); }
 static WINAPI ULONG tt_CoReleaseServerProcess(void)
 {
-    LONG n = __atomic_load_n(&server_refs, __ATOMIC_ACQUIRE);
-    while (n > 0 && !__atomic_compare_exchange_n(&server_refs, &n, n - 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
-    /* the last reference: the class objects are suspended (new activations start a new server), as on Windows */
-    if (n == 1) ((LONG (WINAPI *)(void))tt_builtin_lookup("ole32", "CoSuspendClassObjects"))();
-    return (ULONG)(n > 0 ? n - 1 : 0);
+    /* Win11: plain InterlockedDecrement without clamping at 0; suspends class objects when reaching 0 */
+    LONG n = __atomic_sub_fetch(&server_refs, 1, __ATOMIC_ACQ_REL);
+    if (n == 0) ((LONG (WINAPI *)(void))tt_builtin_lookup("ole32", "CoSuspendClassObjects"))();
+    return (ULONG)n;
 }
 /* streams of a CLSID (WriteClassStm/ReadClassStm, OleSaveToStream) */
 struct IPersistStream_ : tt::IUnknown {
@@ -1395,9 +1399,9 @@ static WINAPI HRESULT tt_CLSIDFromStringOrProgID(LPCWSTR s, GUID *g);
  * is elevated already) create the object; other display names go through MkParseDisplayName + BindToObject. */
 static WINAPI LONG tt_CoGetObject(const WCHAR *name, void *bind_opts, const GUID *iid, void **out)
 {
+    if (!name || !iid) return E_INVALIDARG;
     if (!out) return E_POINTER;
     *out = NULL;
-    if (!name || !iid) return E_INVALIDARG;
     std::u16string n((const char16_t *)name);
     auto starts = [&](const char16_t *p) { size_t l = std::char_traits<char16_t>::length(p); if (n.size() < l) return false; for (size_t i = 0; i < l; i++) if (tt_upcase16_hot(n[i]) != tt_upcase16_hot(p[i])) return false; return true; };
     if (starts(u"Elevation:")) {

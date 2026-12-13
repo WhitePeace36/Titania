@@ -1683,14 +1683,14 @@ static HANDLE create(const WCHAR *source, bool from_module, HMODULE mod, LPCWSTR
 }
 static WINAPI HANDLE tt_CreateActCtxW(const ACTCTXW_ *a)
 {
-    if (!a || a->cbSize < offsetof(ACTCTXW_, lpAssemblyDirectory)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (!a || a->cbSize < offsetof(ACTCTXW_, lpAssemblyDirectory) || a->cbSize > sizeof(ACTCTXW_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     bool mod = a->cbSize >= sizeof(ACTCTXW_) && (a->dwFlags & ACTCTX_FLAG_HMODULE_VALID);
     LPCWSTR res = (a->dwFlags & ACTCTX_FLAG_RESOURCE_NAME_VALID) && a->cbSize > offsetof(ACTCTXW_, lpResourceName) ? a->lpResourceName : nullptr;
     return create(a->lpSource, mod, mod ? a->hModule : nullptr, res);
 }
 static WINAPI HANDLE tt_CreateActCtxA(const ACTCTXA_ *a)
 {
-    if (!a || a->cbSize < offsetof(ACTCTXA_, lpAssemblyDirectory)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
+    if (!a || a->cbSize < offsetof(ACTCTXA_, lpAssemblyDirectory) || a->cbSize > sizeof(ACTCTXA_)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return INVALID_HANDLE_VALUE; }
     bool mod = a->cbSize >= sizeof(ACTCTXA_) && (a->dwFlags & ACTCTX_FLAG_HMODULE_VALID);
     WCHAR *src = a->lpSource ? tt_acp2w(a->lpSource, -1) : nullptr;
     LPCSTR resa = (a->dwFlags & ACTCTX_FLAG_RESOURCE_NAME_VALID) && a->cbSize > offsetof(ACTCTXA_, lpResourceName) ? a->lpResourceName : nullptr;
@@ -1727,7 +1727,7 @@ static WINAPI BOOL tt_ActivateActCtx(HANDLE h, ULONG_PTR *cookie)
 }
 static WINAPI BOOL tt_DeactivateActCtx(DWORD flags, ULONG_PTR cookie)
 {
-    (void)flags;   /* DEACTIVATE_ACTCTX_FLAG_FORCE_EARLY_DEACTIVATION: frames above are popped either way */
+    if (flags & ~1u /* DEACTIVATE_ACTCTX_FLAG_FORCE_EARLY_DEACTIVATION */) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!cookie) return TRUE;
     int i = act_depth - 1;
     while (i >= 0 && act_stack[i].cookie != cookie) i--;

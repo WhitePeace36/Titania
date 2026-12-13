@@ -145,7 +145,7 @@ static WINAPI WORD tt_GetMaximumProcessorGroupCount(void) { return 1; }
 static WINAPI DWORD tt_GetActiveProcessorCount(WORD group) { return group == 0 || group == 0xFFFF ? (DWORD)tt_ncpus() : set_error_ret(ERROR_INVALID_PARAMETER, 0); }
 static WINAPI DWORD tt_GetMaximumProcessorCount(WORD group) { return group == 0 || group == 0xFFFF ? (DWORD)get_nprocs_conf() : set_error_ret(ERROR_INVALID_PARAMETER, 0); }
 struct PROCESSOR_NUMBER_ { WORD Group; BYTE Number, Reserved; };
-static WINAPI void tt_GetCurrentProcessorNumberEx(PROCESSOR_NUMBER_ *p) { if (p) { int c = sched_getcpu(); p->Group = 0; p->Number = (BYTE)(c < 0 ? 0 : c); p->Reserved = 0; } }
+static WINAPI void tt_GetCurrentProcessorNumberEx(PROCESSOR_NUMBER_ *p) { if (p && tt_mem_writable(p, sizeof *p)) { int c = sched_getcpu(); p->Group = 0; p->Number = (BYTE)(c < 0 ? 0 : c); p->Reserved = 0; } }
 
 /* ProcThreadAttributeList: an opaque buffer the caller allocates; CreateProcess reads it */
 struct attr_list { DWORD count, used; struct { DWORD_PTR attr; void *value; SIZE_T size; } a[1]; };
@@ -236,7 +236,13 @@ static WINAPI BOOL tt_PowerClearRequest(HANDLE h, int type)
 }
 
 /* no list or no room is ERROR_INVALID_PARAMETER (Windows); the console's one process: this one */
-static WINAPI DWORD tt_GetConsoleProcessList(DWORD *list, DWORD n) { if (!n || !list) return set_error_ret(ERROR_INVALID_PARAMETER, 0); list[0] = (DWORD)getpid(); return 1; }
+static WINAPI DWORD tt_GetConsoleProcessList(DWORD *list, DWORD n)
+{
+    if (!n || !list) return set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    if (n > 0x10000000u || !tt_mem_writable(list, sizeof(DWORD))) return set_error_ret(ERROR_NOACCESS, 0);
+    list[0] = (DWORD)getpid();
+    return 1;
+}
 
 /* ------------------------------------------------------------------ links, drives, search path */
 
@@ -434,6 +440,7 @@ static WINAPI BOOL tt_SetDllDirectoryA(const char *dir) { WCHAR *w = dir ? tt_ac
 static WINAPI DWORD tt_GetDllDirectoryW(DWORD len, WCHAR *buf)
 {
     size_t n = tt_wcslen(set_dll_dir);
+    tt_set_last_error(0);
     if (len < n + 1) { if (buf && len) buf[0] = 0; return (DWORD)n + 1; }
     memcpy(buf, set_dll_dir, (n + 1) * 2);
     return (DWORD)n;
@@ -444,6 +451,7 @@ static WINAPI DWORD tt_GetDllDirectoryA(DWORD len, char *buf)
     char *a = tt_w2acp(set_dll_dir, -1);
     size_t n = a ? strlen(a) : 0;
     DWORD r;
+    tt_set_last_error(0);
     if (len < n + 1) { if (buf && len) buf[0] = 0; r = (DWORD)n + 1; }
     else { memcpy(buf, a ? a : "", n + 1); r = (DWORD)n; }
     free(a);
@@ -2301,12 +2309,14 @@ static void format_picture(const tt_nls_locale *loc, const WCHAR *fmt, const SYS
 
 static int date_format(const tt_nls_locale *loc, DWORD flags, const SYSTEMTIME_ *date, const WCHAR *fmt, WCHAR *buf, int len)
 {
+    if ((flags & ~0xC00000FFu) || (fmt && (flags & (0x1 | 0x2 | 0x8 | 0x80)))) return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);
     if (!loc) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    if (date && !tt_mem_readable(date, sizeof *date)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    if (fmt && !tt_mem_readable(fmt, sizeof(WCHAR))) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     SYSTEMTIME_ st;
     if (date) { st = *date; if (!valid_date(st)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0); }
     else now_local(&st);
     if (len < 0 || (len && !buf)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
-    if (fmt && (flags & (0x1 | 0x2 | 0x8 | 0x80))) return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);
     if (!fmt) fmt = tt_nls_str(loc, (flags & 0x2) ? 0x20 : (flags & 0x8) ? 0x1006 : (flags & 0x80) ? 0x78 : 0x1F);   /* LONGDATE / YEARMONTH / MONTHDAY / SHORTDATE */
     wbuf out; format_picture(loc, fmt, st, true, out);
     return put_wide(out.s, out.n, buf, len);
@@ -2346,11 +2356,20 @@ static WINAPI int tt_GetDateFormatW(DWORD lcid, DWORD flags, const SYSTEMTIME_ *
 static WINAPI int tt_GetTimeFormatW(DWORD lcid, DWORD flags, const SYSTEMTIME_ *time, const WCHAR *fmt, WCHAR *buf, int len)
 { return time_format(tt_nls_from_lcid(lcid), flags, time, fmt, buf, len); }
 static WINAPI int tt_GetDateFormatEx(const WCHAR *loc, DWORD flags, const SYSTEMTIME_ *d, const WCHAR *fmt, WCHAR *buf, int len, const WCHAR *cal)
-{ (void)cal; return date_format(tt_nls_from_name(loc), flags, d, fmt, buf, len); }
+{
+    (void)cal;
+    if (loc && !tt_mem_readable(loc, sizeof(WCHAR))) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    return date_format(tt_nls_from_name(loc), flags, d, fmt, buf, len);
+}
 static WINAPI int tt_GetTimeFormatEx(const WCHAR *loc, DWORD flags, const SYSTEMTIME_ *t, const WCHAR *fmt, WCHAR *buf, int len)
-{ return time_format(tt_nls_from_name(loc), flags, t, fmt, buf, len); }
+{
+    if (loc && !tt_mem_readable(loc, sizeof(WCHAR))) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
+    return time_format(tt_nls_from_name(loc), flags, t, fmt, buf, len);
+}
 static WINAPI int tt_GetDateFormatA(DWORD lcid, DWORD flags, const SYSTEMTIME_ *d, const char *fmt, char *buf, int len)
 {
+    if ((flags & ~0xC00000FFu) || (fmt && (flags & (0x1 | 0x2 | 0x8 | 0x80)))) return (int)set_error_ret(ERROR_INVALID_FLAGS, 0);
+    if (fmt && !tt_mem_readable(fmt, 1)) return (int)set_error_ret(ERROR_INVALID_PARAMETER, 0);
     WCHAR *f = fmt ? tt_acp2w(fmt, -1) : NULL, w[512];
     int n = tt_GetDateFormatW(lcid, flags, d, f, w, 512); free(f);
     return n ? wide_to_ansi(w, n - 1, buf, len) : 0;
@@ -2619,26 +2638,26 @@ static WINAPI BOOL tt_GetNumaProcessorNode(UCHAR cpu, UCHAR *node)
 static WINAPI BOOL tt_GetNumaProcessorNodeEx(PROCESSOR_NUMBER_ *p, USHORT *node)
 {
     if (!p || !node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (p->Group || p->Number >= tt_ncpus()) { *node = 0xFFFF; return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }
+    if (p->Group || p->Number >= tt_ncpus() || p->Reserved) { *node = 0xFFFF; return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }
     *node = 0;
     return TRUE;
 }
 static WINAPI BOOL tt_GetNumaNodeProcessorMask(UCHAR node, ULONGLONG *mask)
 {
-    if (!mask) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!mask || node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (!tt_mem_writable(mask, sizeof *mask)) return set_error_ret(ERROR_NOACCESS, FALSE);
-    ULONGLONG v = node ? 0 : all_cpus_mask();
+    ULONGLONG v = all_cpus_mask();
     memcpy(mask, &v, sizeof v);
-    return node ? set_error_ret(ERROR_INVALID_PARAMETER, FALSE) : TRUE;
+    return TRUE;
 }
 static WINAPI BOOL tt_GetNumaNodeProcessorMaskEx(USHORT node, GROUP_AFFINITY_ *ga)
 {
-    if (!ga) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!ga || node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     if (!tt_mem_writable(ga, sizeof *ga)) return set_error_ret(ERROR_NOACCESS, FALSE);
     GROUP_AFFINITY_ v = {};
-    if (!node) v.Mask = (ULONG_PTR)all_cpus_mask();
+    v.Mask = (ULONG_PTR)all_cpus_mask();
     memcpy(ga, &v, sizeof v);
-    return node ? set_error_ret(ERROR_INVALID_PARAMETER, FALSE) : TRUE;
+    return TRUE;
 }
 static WINAPI BOOL tt_GetNumaAvailableMemoryNodeEx(USHORT node, ULONGLONG *bytes)
 {
@@ -2672,11 +2691,16 @@ static BOOL numa_map(int cls, void *map, ULONG len, ULONG *ret)
 }
 static WINAPI BOOL tt_GetNumaProcessorMap(void *map, ULONG len, ULONG *ret) { return numa_map(55 /* SystemNumaProcessorMap */, map, len, ret); }
 static WINAPI BOOL tt_GetNumaAvailableMemory(void *map, ULONG len, ULONG *ret) { return numa_map(60 /* SystemNumaAvailableMemory */, map, len, ret); }
-static WINAPI BOOL tt_GetNumaProximityNodeEx(ULONG prox, USHORT *node) { if (!node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE); *node = 0; return prox == 0 ? TRUE : set_error_ret(ERROR_INVALID_PARAMETER, FALSE); }
+static WINAPI BOOL tt_GetNumaProximityNodeEx(ULONG prox, USHORT *node)
+{
+    if (!node || !tt_mem_writable(node, sizeof *node)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    *node = 0;
+    return prox == 0 ? TRUE : set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+}
 static WINAPI BOOL tt_GetNumaProximityNode(ULONG prox, UCHAR *node)
 {
     USHORT n = 0;
-    if (!node) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!node || !tt_mem_writable(node, sizeof *node)) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     BOOL r = tt_GetNumaProximityNodeEx(prox, &n);
     *node = (UCHAR)n;
     return r;
@@ -2826,7 +2850,10 @@ static WINAPI HANDLE tt_CreateMemoryResourceNotification(int type)
     typedef HANDLE (WINAPI *ce_t)(void *, BOOL, BOOL, const WCHAR *);
     static void *ce_slot_; ce_t const ce = (ce_t)tt_cached_builtin(&ce_slot_, "kernel32", "CreateEventW");
     if (type != 0 && type != 1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
-    return ce(NULL, TRUE, memory_state() == type, NULL);
+    DWORD saved = tt_get_last_error();
+    HANDLE h = ce(NULL, TRUE, memory_state() == type, NULL);
+    if (h) tt_set_last_error(saved);
+    return h;
 }
 static WINAPI BOOL tt_QueryMemoryResourceNotification(HANDLE h, BOOL *state)
 {
@@ -3062,8 +3089,8 @@ static BOOL mitigation_nt(bool set, HANDLE p, int policy, DWORD *flags)
 }
 static WINAPI BOOL tt_GetProcessMitigationPolicy(HANDLE p, int policy, void *buf, SIZE_T len)
 {
-    if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
     if (!buf || policy < 0 || policy > 18 || (policy == 5 ? len != 8 && len != 16 : len != (policy == 0 ? 8u : 4u))) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (p != (HANDLE)(LONG_PTR)-1 && !tt::handle(p, TT_OBJ_PROCESS)) return set_error_ret(ERROR_INVALID_HANDLE, FALSE);
     if (policy == 17) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);   /* ProcessUserPointerAuthPolicy: ARM64 only */
     memset(buf, 0, len);
     /* DEP: Enable | DisableAtlThunkEmulation (Titania emulates no ATL thunks), Permanent */
@@ -3085,16 +3112,24 @@ static WINAPI BOOL tt_SetProcessMitigationPolicy(int policy, void *buf, SIZE_T l
 }
 static WINAPI BOOL tt_GetProcessHandleCount(HANDLE p, DWORD *count)
 {
-    if (!count) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
     ULONG n = 0;   /* (bug: a static buffer that every caller wrote at once, and the process handle was ignored) */
     LONG st = (LONG)tt_nt_query_info_process_internal(p, 20 /* ProcessHandleCount */, &n, sizeof n, NULL);
     if (st) return set_error_ret(st == (LONG)0xC0000008 ? ERROR_INVALID_HANDLE : st == (LONG)0xC0000022 ? ERROR_ACCESS_DENIED : st == (LONG)0xC0000024 ? ERROR_INVALID_HANDLE : ERROR_NOT_SUPPORTED, FALSE);
+    if (!count) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (!tt_mem_writable(count, sizeof *count)) return set_error_ret(ERROR_NOACCESS, FALSE);
     *count = n;
     return TRUE;
 }
 static DWORD shutdown_level = 0x280, shutdown_flags;
 static WINAPI BOOL tt_SetProcessShutdownParameters(DWORD level, DWORD flags) { shutdown_level = level; shutdown_flags = flags; return TRUE; }
-static WINAPI BOOL tt_GetProcessShutdownParameters(DWORD *level, DWORD *flags) { if (level) *level = shutdown_level; if (flags) *flags = shutdown_flags; return TRUE; }
+static WINAPI BOOL tt_GetProcessShutdownParameters(DWORD *level, DWORD *flags)
+{
+    if (!level || !flags || !tt_mem_writable(level, sizeof *level) || !tt_mem_writable(flags, sizeof *flags))
+        return set_error_ret(ERROR_NOACCESS, FALSE);
+    *level = shutdown_level;
+    *flags = shutdown_flags;
+    return TRUE;
+}
 struct WIN32_MEMORY_RANGE_ENTRY_ { void *VirtualAddress; SIZE_T NumberOfBytes; };
 static WINAPI BOOL tt_PrefetchVirtualMemory(HANDLE p, ULONG_PTR n, WIN32_MEMORY_RANGE_ENTRY_ *r, ULONG flags)
 {
@@ -3331,7 +3366,8 @@ TT_EXPORTS("psapi", psapi_more, { "GetMappedFileNameW", (void *)tt_K32GetMappedF
 /* FIND_STARTSWITH 0x100000, FIND_ENDSWITH 0x200000, FIND_FROMSTART 0x400000, FIND_FROMEND 0x800000 */
 static WINAPI int tt_FindStringOrdinal(DWORD flags, const WCHAR *src, int ns, const WCHAR *val, int nv, BOOL ci)
 {
-    if (!src || !val) return set_error_ret(ERROR_INVALID_PARAMETER, -1);
+    if (!src || !val || ns < -1 || nv < -1 || !tt_mem_readable(src, sizeof(WCHAR)) || !tt_mem_readable(val, sizeof(WCHAR)))
+        return set_error_ret(ERROR_INVALID_PARAMETER, -1);
     if (ns < 0) ns = (int)tt_wcslen(src);
     if (nv < 0) nv = (int)tt_wcslen(val);
     DWORD mode = flags & 0xF00000;
@@ -3351,17 +3387,28 @@ TT_EXPORTS("kernel32", kernel32_findstr, TT_X(FindStringOrdinal))
 
 /* ------------------------------------------------------------------ app model policies (a desktop app) */
 
-static WINAPI LONG tt_AppPolicyGetProcessTerminationMethod(HANDLE tok, int *p) { (void)tok; if (!p) return 87; *p = 0; /* ExitProcess */ return 0; }
-static WINAPI LONG tt_AppPolicyGetThreadInitializationType(HANDLE tok, int *p) { (void)tok; if (!p) return 87; *p = 0; /* None */ return 0; }
-static WINAPI LONG tt_AppPolicyGetShowDeveloperDiagnostic(HANDLE tok, int *p) { (void)tok; if (!p) return 87; *p = 1; /* ShowUI */ return 0; }
-static WINAPI LONG tt_AppPolicyGetWindowingModel(HANDLE tok, int *p) { (void)tok; if (!p) return 87; *p = 2; /* ClassicDesktop */ return 0; }
+static LONG app_policy_ok(HANDLE tok, int *p, int val)
+{
+    if (!p) return 87;
+    if (tok && tok != (HANDLE)(LONG_PTR)-4 && tok != (HANDLE)(LONG_PTR)-5 && tok != (HANDLE)(LONG_PTR)-6) {
+        tt::Ref o = tt::handle(tok, TT_OBJ_CUSTOM);
+        if (!o || o->u.custom.kind != 'K')
+            return (LONG)0xD0000008u; /* HRESULT_FROM_NT(STATUS_INVALID_HANDLE) */
+    }
+    *p = val;
+    return 0;
+}
+static WINAPI LONG tt_AppPolicyGetProcessTerminationMethod(HANDLE tok, int *p) { return app_policy_ok(tok, p, 0); }
+static WINAPI LONG tt_AppPolicyGetThreadInitializationType(HANDLE tok, int *p) { return app_policy_ok(tok, p, 0); }
+static WINAPI LONG tt_AppPolicyGetShowDeveloperDiagnostic(HANDLE tok, int *p) { return app_policy_ok(tok, p, 1); }
+static WINAPI LONG tt_AppPolicyGetWindowingModel(HANDLE tok, int *p) { return app_policy_ok(tok, p, 2); }
 /* the CLR flavour a process may load: a desktop (unpackaged) app gets the classic .NET Framework; kernelbase only
  * (seen missing in a real game, topic 231) */
-static WINAPI LONG tt_AppPolicyGetClrCompat(HANDLE tok, int *p) { (void)tok; if (!p) return 87; *p = 1; /* AppPolicyClrCompat_ClassicDesktop */ return 0; }
+static WINAPI LONG tt_AppPolicyGetClrCompat(HANDLE tok, int *p) { return app_policy_ok(tok, p, 1); }
 /* a desktop app may load any Media Foundation codec, open files with full access, and manages its own lifetime */
-static WINAPI LONG tt_AppPolicyGetMediaFoundationCodecLoading(HANDLE tok, int *p) { (void)tok; if (!p) return 87; *p = 0; /* All */ return 0; }
-static WINAPI LONG tt_AppPolicyGetCreateFileAccess(HANDLE tok, int *p) { (void)tok; if (!p) return 87; *p = 0; /* Full */ return 0; }
-static WINAPI LONG tt_AppPolicyGetLifecycleManagement(HANDLE tok, int *p) { (void)tok; if (!p) return 87; *p = 0; /* Unmanaged */ return 0; }
+static WINAPI LONG tt_AppPolicyGetMediaFoundationCodecLoading(HANDLE tok, int *p) { return app_policy_ok(tok, p, 0); }
+static WINAPI LONG tt_AppPolicyGetCreateFileAccess(HANDLE tok, int *p) { return app_policy_ok(tok, p, 0); }
+static WINAPI LONG tt_AppPolicyGetLifecycleManagement(HANDLE tok, int *p) { return app_policy_ok(tok, p, 0); }
 
 /* WinRT initialisation is COM initialisation (no Windows Runtime classes are provided) */
 static WINAPI LONG tt_RoInitialize(int type)

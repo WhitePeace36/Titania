@@ -282,13 +282,13 @@ static bool is_process_handle(HANDLE h)
 static WINAPI LONG tt_GetPackageFullName(HANDLE process, UINT32 *len, WCHAR *b)
 {
     if (!len || (!b && *len)) return ERROR_INVALID_PARAMETER;
-    if (!is_process_handle(process)) return ERROR_INVALID_HANDLE;
+    if (!is_process_handle(process)) { tt_set_last_error(ERROR_INVALID_HANDLE); return ERROR_INVALID_HANDLE; }
     return APPMODEL_ERROR_NO_PACKAGE;
 }
 static WINAPI LONG tt_GetPackageFamilyName(HANDLE process, UINT32 *len, WCHAR *b) { return tt_GetPackageFullName(process, len, b); }
 static WINAPI HMODULE tt_LoadPackagedLibrary(const WCHAR *name, DWORD reserved)
 {
-    tt_set_last_error(!name || reserved ? ERROR_INVALID_PARAMETER : (DWORD)APPMODEL_ERROR_NO_PACKAGE);
+    tt_set_last_error(!name || reserved || !tt_mem_readable(name, sizeof(WCHAR)) || !*name ? ERROR_INVALID_PARAMETER : (DWORD)APPMODEL_ERROR_NO_PACKAGE);
     return nullptr;
 }
 

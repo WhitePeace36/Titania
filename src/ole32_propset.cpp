@@ -1267,7 +1267,7 @@ static WINAPI HRESULT tt_StgOpenPropStg(tt::IUnknown *unk, const GUID *fmtid, DW
 
 static WINAPI HRESULT tt_FmtIdToPropStgName(const GUID *fmtid, WCHAR *name)
 {
-    if (!fmtid || !name) return E_INVALIDARG;
+    if (!fmtid || !name) { tt_set_last_error(0); return E_INVALIDARG; }
     ustr n = fmtid_name(*fmtid);
     memcpy(name, n.c_str(), (n.size() + 1) * 2);
     return S_OK;
@@ -1288,6 +1288,7 @@ static WINAPI HRESULT tt_PropVariantCopy(PV *d, const PV *s)
 }
 static WINAPI HRESULT tt_FreePropVariantArray(ULONG n, PV *v)
 {
+    if (!n) return S_OK;
     if (!v) return E_INVALIDARG;
     for (ULONG i = 0; i < n; i++) pv_clear(&v[i]);
     return S_OK;

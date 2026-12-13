@@ -406,6 +406,7 @@ HANDLE tt_open_section_nt(DWORD access, bool inherit, LPCWSTR name)
 }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateFileMappingW(HANDLE f, void *sa, DWORD p, DWORD hi, DWORD lo, LPCWSTR n)
 {
+    if (n && !tt_mem_readable(n, sizeof(WCHAR))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     char *a = tt_w2u(n, -1); HANDLE h = u8_CreateFileMapping(f, sa, p, hi, lo, a); free(a);
     if (__builtin_expect(tt_debug, 0)) tt_trace_obj("CreateFileMappingW", n, (size_t)-1, 0, h, tt_get_last_error(), false, true, __builtin_return_address(0));
     return h;

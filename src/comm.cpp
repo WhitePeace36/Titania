@@ -708,6 +708,7 @@ static WINAPI BOOL tt_ClearCommError(HANDLE h, DWORD *errors, COMSTAT_ *st)
 
 static WINAPI BOOL tt_EscapeCommFunction(HANDLE h, DWORD fn)
 {
+    if (fn < 1 || fn > 9) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::Ref r; tt_comm *c = comm_of(h, r);
     if (!c) return FALSE;
     tt::ScopedLock l(c->m);
@@ -804,10 +805,10 @@ static WINAPI BOOL tt_TransmitCommChar(HANDLE h, char ch)
 /* ---- COMMCONFIG ---- */
 static WINAPI BOOL tt_GetCommConfig(HANDLE h, COMMCONFIG_ *cc, DWORD *size)
 {
+    if (!size || !cc || !tt_mem_readable(size, sizeof(*size))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     tt::Ref r; tt_comm *c = comm_of(h, r);
     if (!c) return FALSE;
-    if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!cc || *size < sizeof *cc) { *size = sizeof *cc; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    if (*size < sizeof *cc) { *size = sizeof *cc; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
     memset(cc, 0, sizeof *cc);
     cc->dwSize = sizeof *cc; cc->wVersion = 1; cc->dwProviderSubType = 1;   /* PST_RS232 */
     if (!tt_GetCommState(h, &cc->dcb)) return FALSE;
@@ -853,10 +854,10 @@ int port_name(const WCHAR *name, WCHAR *val)
 }
 static WINAPI BOOL tt_GetDefaultCommConfigW(const WCHAR *name, COMMCONFIG_ *cc, DWORD *size)
 {
-    if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!name || !*name || !size || !cc) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     WCHAR val[8];
     if (!port_name(name, val)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
-    if (!cc || *size < sizeof *cc) { *size = sizeof *cc; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
+    if (*size < sizeof *cc) { *size = sizeof *cc; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return FALSE; }
     memset(cc, 0, sizeof *cc);
     cc->dwSize = sizeof *cc; cc->wVersion = 1; cc->dwProviderSubType = 1;
     DCB_ &d = cc->dcb;
@@ -886,7 +887,7 @@ static WINAPI BOOL tt_SetDefaultCommConfigW(const WCHAR *name, const COMMCONFIG_
 }
 static WINAPI BOOL tt_GetDefaultCommConfigA(const char *name, COMMCONFIG_ *cc, DWORD *size)
 {
-    if (!name) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+    if (!name) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     WCHAR *w = tt_acp2w(name, -1);
     BOOL ok = tt_GetDefaultCommConfigW(w, cc, size);
     free(w);

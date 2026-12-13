@@ -634,10 +634,10 @@ static uint64_t boot_to_filetime(uint64_t since_boot)
 }
 static WINAPI BOOL tt_GetProcessTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETIME *k, FILETIME *u)
 {
-    if (!c || !e || !k || !u) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     DWORD pid;
     if (h == (HANDLE)(LONG_PTR)-1) pid = (DWORD)getpid();
     else if (!(pid = ((DWORD (WINAPI *)(HANDLE))tt_builtin_lookup("kernel32", "GetProcessId"))(h))) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!c || !e || !k || !u) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     char path[64]; snprintf(path, sizeof path, "/proc/%u/stat", pid);
     uint64_t ut = 0, kt = 0, start = 0;
     bool alive = proc_stat_times(path, &ut, &kt, &start);

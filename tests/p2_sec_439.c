@@ -972,7 +972,8 @@ static void test_misc_security_dlls(void)
         vc_fn_t pPout  = (vc_fn_t)(void *)GetProcAddress(wts, "WTSVirtualChannelPurgeOutput");
         CHECK(pClose && pPin && pPout);
         if (pClose && pPin && pPout) {
-            SetLastError(0); CHECK(!pClose(NULL) && GetLastError() == ERROR_INVALID_HANDLE);
+            /* Win11 26100: NULL returns ERROR_INVALID_PARAMETER; non-NULL invalid handles return ERROR_INVALID_HANDLE */
+            SetLastError(0); CHECK(!pClose(NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
             SetLastError(0); CHECK(!pPin((HANDLE)(ULONG_PTR)0x9999) && GetLastError() == ERROR_INVALID_HANDLE);
             SetLastError(0); CHECK(!pPout(INVALID_HANDLE_VALUE) && GetLastError() == ERROR_INVALID_HANDLE);
         }

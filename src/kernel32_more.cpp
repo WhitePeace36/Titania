@@ -804,7 +804,8 @@ bool take_link_name(char *list, DWORD *len, WCHAR *name)
 }
 static WINAPI HANDLE tt_FindFirstFileNameW(const WCHAR *f, DWORD flags, DWORD *len, WCHAR *name)
 {
-    if (flags || !f || !len) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return INVALID_HANDLE_VALUE; }
+    if (!f) { tt_set_last_error(ERROR_PATH_NOT_FOUND_); return INVALID_HANDLE_VALUE; }
+    if (flags || !len) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return INVALID_HANDLE_VALUE; }
     size_t flen = 0;
     if (!tt_safe_strnlen(f, sizeof(WCHAR), 32768, &flen) || !tt_mem_writable(len, sizeof *len)) {
         tt_set_last_error(ERROR_NOACCESS_); return INVALID_HANDLE_VALUE;
@@ -1069,9 +1070,9 @@ static WINAPI BOOL tt_GetCurrentConsoleFont(HANDLE h, BOOL max, CONSOLE_FONT_INF
 static WINAPI BOOL tt_GetCurrentConsoleFontEx(HANDLE h, BOOL max, CONSOLE_FONT_INFOEX_ *info)
 {
     (void)max;
+    if (!info || !tt_mem_readable(info, sizeof(DWORD)) || info->cbSize != sizeof *info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     COORD_ c;
     if (!console_cell(h, &c)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    if (!info || info->cbSize != sizeof *info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     extern bool tt_get_custom_console_font(void *out_info, size_t size);
     if (tt_get_custom_console_font(info, sizeof *info)) return TRUE;
     info->nFont = 0;

@@ -138,7 +138,7 @@ HGlobalLockBytes::HGlobalLockBytes(void *h, bool d, uint64_t n) : hg(h), del(d),
 /* hg NULL: a new moveable block of 0 bytes, always freed with the object when del says so */
 static WINAPI HRESULT tt_CreateILockBytesOnHGlobal(void *hg, BOOL del, ILockBytes_ **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out) { tt_set_last_error(0); return E_INVALIDARG; }
     *out = NULL;
     size_t n = 0;
     bool own_hg = !hg;
@@ -157,6 +157,8 @@ static WINAPI HRESULT tt_GetHGlobalFromILockBytes(ILockBytes_ *lb, void **out)
     if (!out) return E_INVALIDARG;
     *out = NULL;
     if (!lb) return E_INVALIDARG;
+    void *vt = NULL, *fn = NULL;
+    if (!tt_peek_ptr(lb, &vt) || !vt || !tt_peek_ptr(vt, &fn) || !fn) return E_INVALIDARG;
     ILockBytes_ *q = NULL;
     if (lb->QueryInterface(IID_ILockBytes_, (void **)&q) || !q) return E_INVALIDARG;
     q->Release();

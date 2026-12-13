@@ -366,7 +366,7 @@ static WINAPI HANDLE tt_OpenFileMappingFromApp(ULONG desired_access, BOOL inheri
     std::u16string wname;
     DWORD err = 0;
     if (!probe_copy_wstr(name, wname, 32768, &err)) {
-        tt_set_last_error(err);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
     static void *s_ofm;
@@ -415,20 +415,25 @@ struct WIN32_MEMORY_REGION_INFORMATION_ {
 static WINAPI BOOL tt_QueryVirtualMemoryInformation(HANDLE process, const void *addr, DWORD info_class,
                                                     void *info, SIZE_T size, SIZE_T *ret_size)
 {
+    if (info_class != 0 /* MemoryRegionInfo */) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (size < sizeof(WIN32_MEMORY_REGION_INFORMATION_)) {
+        if (ret_size && probe_write(ret_size, sizeof(*ret_size))) *ret_size = sizeof(WIN32_MEMORY_REGION_INFORMATION_);
+        tt_set_last_error(ERROR_BAD_LENGTH);
+        return FALSE;
+    }
     DWORD perr = 0;
     if (!check_process_handle(process, 0x0400u /* PROCESS_QUERY_INFORMATION */ | 0x1000u /* LIMITED */, false, &perr)) {
         tt_set_last_error(perr);
-        return FALSE;
-    }
-    if (info_class != 0 /* MemoryRegionInfo */) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
     if (ret_size && !probe_write(ret_size, sizeof(*ret_size))) {
         tt_set_last_error(ERROR_NOACCESS);
         return FALSE;
     }
-    if (size < sizeof(WIN32_MEMORY_REGION_INFORMATION_) || !info) {
+    if (!info) {
         if (ret_size) *ret_size = sizeof(WIN32_MEMORY_REGION_INFORMATION_);
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
@@ -815,7 +820,7 @@ struct IORING_CAPABILITIES_ {
 
 static WINAPI HRESULT tt_QueryIoRingCapabilities(IORING_CAPABILITIES_ *caps)
 {
-    if (!caps || !probe_write(caps, sizeof(*caps))) return (HRESULT)0x80004003; /* E_POINTER */
+    if (!caps || !probe_write(caps, sizeof(*caps))) return (HRESULT)0x80070057; /* E_INVALIDARG */
     caps->MaxVersion = 3u;
     caps->MaxSubmissionQueueSize = 0x10000u;
     caps->MaxCompletionQueueSize = 0x20000u;
@@ -950,20 +955,32 @@ static WINAPI BOOL tt_DnsHostnameToComputerNameExW(const WCHAR *hostname, WCHAR 
     return TRUE;
 }
 
+static bool valid_dns_label_for_netbios(const std::u16string &s)
+{
+    if (s.empty()) return false;
+    for (char16_t c : s) {
+        if (c == '.') break;
+        if (c < 0x21 || c > 0x7E || c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' ||
+            c == '"' || c == '<' || c == '>' || c == '|')
+            return false;
+    }
+    return s[0] != '.';
+}
+
 static WINAPI BOOL tt_DnsHostnameToComputerNameW(const WCHAR *hostname, WCHAR *computer_name, DWORD *size)
 {
-    BOOL ok = tt_DnsHostnameToComputerNameExW(hostname, computer_name, size);
-    if (!ok && tt_get_last_error() == 234 /* ERROR_MORE_DATA */)
-        tt_set_last_error(111 /* ERROR_BUFFER_OVERFLOW */);
-    return ok;
+    if (!hostname) { tt_set_last_error(1210 /* ERROR_INVALID_COMPUTERNAME */); return FALSE; }
+    std::u16string whost;
+    DWORD perr = 0;
+    if (!probe_copy_wstr(hostname, whost, 1024, &perr)) { tt_set_last_error(perr); return FALSE; }
+    if (!valid_dns_label_for_netbios(whost)) { tt_set_last_error(1210 /* ERROR_INVALID_COMPUTERNAME */); return FALSE; }
+    if (!size || !probe_write(size, sizeof(*size))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    return tt_DnsHostnameToComputerNameExW(hostname, computer_name, size);
 }
 
 static WINAPI BOOL tt_DnsHostnameToComputerNameA(const char *hostname, char *computer_name, DWORD *size)
 {
-    if (!hostname || !size || !probe_write(size, sizeof(*size))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
+    if (!hostname) { tt_set_last_error(1210 /* ERROR_INVALID_COMPUTERNAME */); return FALSE; }
     std::string ahost;
     DWORD perr = 0;
     if (!probe_copy_astr(hostname, ahost, 1024, &perr)) {
@@ -972,6 +989,11 @@ static WINAPI BOOL tt_DnsHostnameToComputerNameA(const char *hostname, char *com
     }
     tt::A16 wh(ahost.c_str());
     std::u16string whost = wh.c_str() ? std::u16string(reinterpret_cast<const char16_t *>(wh.c_str())) : std::u16string();
+    if (!valid_dns_label_for_netbios(whost)) { tt_set_last_error(1210 /* ERROR_INVALID_COMPUTERNAME */); return FALSE; }
+    if (!size || !probe_write(size, sizeof(*size))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     std::u16string out = dns_hostname_to_netbios(whost);
     /* L1: convert via tt_w2acp instead of lossy narrowing. */
     char *acp = tt_w2acp(reinterpret_cast<const WCHAR *>(out.c_str()), (int)out.size());
@@ -980,7 +1002,7 @@ static WINAPI BOOL tt_DnsHostnameToComputerNameA(const char *hostname, char *com
     if (!computer_name || *size < alen + 1) {
         free(acp);
         *size = alen + 1;
-        tt_set_last_error(111 /* ERROR_BUFFER_OVERFLOW */);
+        tt_set_last_error(234 /* ERROR_MORE_DATA */);
         return FALSE;
     }
     if (!probe_write(computer_name, (size_t)alen + 1)) {
@@ -1133,20 +1155,36 @@ static WINAPI BOOL enum_type_filter_w(HMODULE h, LPWSTR type, LONG_PTR ctx_ptr)
     return c->fn(h, type, c->lp);
 }
 
+static BOOL map_enum_res_err(BOOL ok)
+{
+    if (!ok && tt_get_last_error() == 0x715 /* ERROR_RESOURCE_TYPE_NOT_FOUND */)
+        tt_set_last_error(0x714 /* ERROR_RESOURCE_DATA_NOT_FOUND */);
+    return ok;
+}
+static WINAPI BOOL enum_type_stop_w(HMODULE, LPWSTR, LONG_PTR) { return FALSE; }
+static WINAPI BOOL enum_type_stop_a(HMODULE, LPSTR, LONG_PTR) { return FALSE; }
+static WINAPI BOOL enum_name_stop_w(HMODULE, LPCWSTR, LPWSTR, LONG_PTR) { return FALSE; }
+static WINAPI BOOL enum_name_stop_a(HMODULE, LPCSTR, LPSTR, LONG_PTR) { return FALSE; }
+
 static WINAPI BOOL tt_EnumResourceTypesExW(HMODULE h, ENUMRESTYPEPROCW_ fn, LONG_PTR lp, DWORD flags, WORD lang)
 {
     if (flags & ~0xBu /* RESOURCE_ENUM_LN | MUI | VALIDATE */) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (!fn) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (flags && !(flags & 1u /* RESOURCE_ENUM_LN */)) return TRUE;
     static void *s_ert;
     auto pERT = k32_fn<BOOL (WINAPI *)(HMODULE, ENUMRESTYPEPROCW_, LONG_PTR)>(&s_ert, "EnumResourceTypesW");
     if (!pERT) return FALSE;
-    if (!lang) return pERT(h, fn, lp);
+    if (!fn) {
+        if (!pERT(h, enum_type_stop_w, 0) && tt_get_last_error() != 15106u /* ERROR_RESOURCE_ENUM_USER_STOP */)
+            return map_enum_res_err(FALSE);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!lang) return map_enum_res_err(pERT(h, fn, lp));
     EnumTypeLangCtxW ctx{ fn, lp, lang };
-    return pERT(h, enum_type_filter_w, (LONG_PTR)&ctx);
+    return map_enum_res_err(pERT(h, enum_type_filter_w, (LONG_PTR)&ctx));
 }
 
 struct EnumNameLangCtxA {
@@ -1207,40 +1245,55 @@ static WINAPI BOOL enum_type_filter_a(HMODULE h, LPSTR type, LONG_PTR ctx_ptr)
 static WINAPI BOOL tt_EnumResourceTypesExA(HMODULE h, ENUMRESTYPEPROCA_ fn, LONG_PTR lp, DWORD flags, WORD lang)
 {
     if (flags & ~0xBu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!fn) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (flags && !(flags & 1u)) return TRUE;
     static void *s_ert;
     auto pERT = k32_fn<BOOL (WINAPI *)(HMODULE, ENUMRESTYPEPROCA_, LONG_PTR)>(&s_ert, "EnumResourceTypesA");
     if (!pERT) return FALSE;
-    if (!lang) return pERT(h, fn, lp);
+    if (!fn) {
+        if (!pERT(h, enum_type_stop_a, 0) && tt_get_last_error() != 15106u /* ERROR_RESOURCE_ENUM_USER_STOP */)
+            return map_enum_res_err(FALSE);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!lang) return map_enum_res_err(pERT(h, fn, lp));
     EnumTypeLangCtxA ctx{ fn, lp, lang };
-    return pERT(h, enum_type_filter_a, (LONG_PTR)&ctx);
+    return map_enum_res_err(pERT(h, enum_type_filter_a, (LONG_PTR)&ctx));
 }
 
 static WINAPI BOOL tt_EnumResourceNamesExW(HMODULE h, LPCWSTR type, ENUMRESNAMEPROCW_ fn, LONG_PTR lp, DWORD flags, WORD lang)
 {
     if (flags & ~0xBu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!fn) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (flags && !(flags & 1u)) return TRUE;
     static void *s_ern;
     auto pERN = k32_fn<BOOL (WINAPI *)(HMODULE, LPCWSTR, ENUMRESNAMEPROCW_, LONG_PTR)>(&s_ern, "EnumResourceNamesW");
     if (!pERN) return FALSE;
-    if (!lang) return pERN(h, type, fn, lp);
+    if (!fn) {
+        if (!pERN(h, type, enum_name_stop_w, 0) && tt_get_last_error() != 15106u /* ERROR_RESOURCE_ENUM_USER_STOP */)
+            return map_enum_res_err(FALSE);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!lang) return map_enum_res_err(pERN(h, type, fn, lp));
     EnumNameLangCtxW ctx{ fn, lp, lang };
-    return pERN(h, type, enum_name_filter_w, (LONG_PTR)&ctx);
+    return map_enum_res_err(pERN(h, type, enum_name_filter_w, (LONG_PTR)&ctx));
 }
 
 static WINAPI BOOL tt_EnumResourceNamesExA(HMODULE h, LPCSTR type, ENUMRESNAMEPROCA_ fn, LONG_PTR lp, DWORD flags, WORD lang)
 {
     if (flags & ~0xBu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!fn) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (flags && !(flags & 1u)) return TRUE;
     static void *s_ern;
     auto pERN = k32_fn<BOOL (WINAPI *)(HMODULE, LPCSTR, ENUMRESNAMEPROCA_, LONG_PTR)>(&s_ern, "EnumResourceNamesA");
     if (!pERN) return FALSE;
-    if (!lang) return pERN(h, type, fn, lp);
+    if (!fn) {
+        if (!pERN(h, type, enum_name_stop_a, 0) && tt_get_last_error() != 15106u /* ERROR_RESOURCE_ENUM_USER_STOP */)
+            return map_enum_res_err(FALSE);
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    if (!lang) return map_enum_res_err(pERN(h, type, fn, lp));
     EnumNameLangCtxA ctx{ fn, lp, lang };
-    return pERN(h, type, enum_name_filter_a, (LONG_PTR)&ctx);
+    return map_enum_res_err(pERN(h, type, enum_name_filter_a, (LONG_PTR)&ctx));
 }
 
 /* ---- PE .rsrc updater (BeginUpdateResource / UpdateResource / EndUpdateResource, C2 hardened) ---- */
@@ -1735,6 +1788,7 @@ static WINAPI BOOL tt_UpdateResourceA(HANDLE hupd, LPCSTR type, LPCSTR name, WOR
 
 static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
 {
+    if (!hupd) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     ResUpdateCtx *ctx = nullptr;
     {
         tt::ScopedLock lk(g_resupd_lock);
@@ -1971,12 +2025,12 @@ typedef BOOL (WINAPI *UILANGUAGE_ENUMPROCA_)(LPSTR, LONG_PTR);
 
 static WINAPI BOOL tt_Internal_EnumLanguageGroupLocales(void *proc, DWORD lgrpid, DWORD flags, LPARAM lp, BOOL unicode)
 {
-    if (!proc || flags != 0) {
-        tt_set_last_error(flags ? ERROR_INVALID_FLAGS : ERROR_INVALID_PARAMETER);
+    if (!proc || lgrpid < 1 || lgrpid > 17) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    if (lgrpid < 1 || lgrpid > 17) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    if (flags != 0) {
+        tt_set_last_error(ERROR_INVALID_FLAGS);
         return FALSE;
     }
     static const struct { DWORD lgrp; DWORD lcid; } table[] = {
@@ -2135,6 +2189,12 @@ static WINAPI BOOL tt_Internal_EnumCalendarInfo(void *proc, const void *locale, 
 static WINAPI BOOL tt_Internal_EnumDateFormats(void *proc, const void *locale, DWORD flags,
                                                BOOL unicode, BOOL ex, BOOL exex, LPARAM lp)
 {
+    DWORD fmt_bits = flags & ~0x40000070u /* LOCALE_USE_CP_ACP | DATE_LTRREADING | DATE_RTLREADING | DATE_AUTOLAYOUT */;
+    if (((flags & 0x70u) && !fmt_bits) ||
+        (fmt_bits != 0 && fmt_bits != 1u && fmt_bits != 2u && fmt_bits != 8u && fmt_bits != 0x80u)) {
+        tt_set_last_error(ERROR_INVALID_FLAGS);
+        return FALSE;
+    }
     DWORD lcid = resolve_lcid_from_desc(locale);
     if (!proc || !lcid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (exex) {
@@ -2159,6 +2219,7 @@ static WINAPI BOOL tt_Internal_EnumDateFormats(void *proc, const void *locale, D
 static WINAPI BOOL tt_Internal_EnumTimeFormats(void *proc, const void *locale, DWORD flags,
                                                BOOL unicode, BOOL ex, LPARAM lp)
 {
+    if (flags & ~(2u | 0x40000000u)) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     DWORD lcid = resolve_lcid_from_desc(locale);
     if (!proc || !lcid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (ex) {
@@ -2552,12 +2613,13 @@ struct GROUP_AFFINITY_K32 {
 
 static WINAPI BOOL tt_SetProcessGroupAffinity(HANDLE process, const GROUP_AFFINITY_K32 *new_aff, GROUP_AFFINITY_K32 *old_aff)
 {
+    if (!new_aff) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     DWORD perr = 0;
     if (!check_process_handle(process, 0x0200u /* PROCESS_SET_INFORMATION */, false, &perr)) {
         tt_set_last_error(perr);
         return FALSE;
     }
-    if (!new_aff || !probe_read(new_aff, sizeof(*new_aff)) || new_aff->Group != 0 || new_aff->Mask == 0 ||
+    if (!probe_read(new_aff, sizeof(*new_aff)) || new_aff->Group != 0 || new_aff->Mask == 0 ||
         new_aff->Reserved[0] || new_aff->Reserved[1] || new_aff->Reserved[2]) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;

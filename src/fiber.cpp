@@ -341,7 +341,7 @@ static WINAPI BOOL tt_IsThreadAFiber(void) { return current() != NULL; }
 
 static WINAPI void *tt_CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags, void (WINAPI *proc)(void *), void *param)
 {
-    if (!proc || (flags & ~1u)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* FIBER_FLAG_FLOAT_SWITCH only */
+    if (flags & ~1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }   /* FIBER_FLAG_FLOAT_SWITCH only */
     size_t size = reserve > commit ? reserve : commit;
     if (size < (256u << 10)) size = 1u << 20;              /* the usual 1 MiB image default */
     if (size > SIZE_MAX / 2) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return NULL; }
