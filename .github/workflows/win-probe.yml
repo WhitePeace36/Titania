@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [errcode, surface, matrix, sweep, sweep2, sweep3, sweep4]
+        suite: [sweep5, sweep6, sweep7]
         arch: [x64, x86]
     steps:
       - uses: actions/checkout@v4
@@ -86,7 +86,7 @@ jobs:
               "matrix_$arch BUILD_FAILED" | Out-File -Append $sum
             }
           }
-          elseif ($suite -in @("sweep", "sweep2", "sweep3", "sweep4")) {
+          elseif ($suite -in @("sweep", "sweep2", "sweep3", "sweep4", "sweep5", "sweep6", "sweep7")) {
             cmd /c "`"$vc`" && cl /nologo /O2 /std:c11 /Fe:out\${suite}_$arch.exe tools\win_probe\${suite}_oracle.c" > "out\build_${suite}_$arch.log" 2>&1
             if (Test-Path "out\${suite}_$arch.exe") {
               cmd /c ".\out\${suite}_$arch.exe > out\${suite}_win26100_$arch.tsv 2> out\${suite}_win26100_${arch}_err.log"
