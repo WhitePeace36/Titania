@@ -1731,10 +1731,22 @@ TT_WINRT_CLASS(DispatcherQueueController, u"Windows.System.DispatcherQueueContro
 
 /* ================================================================== coremessaging.dll exports */
 
+#ifdef __x86_64__
+/* Win64 ABI passes 12-byte DispatcherQueueOptions by hidden pointer in RCX */
+static WINAPI HRESULT tt_CreateDispatcherQueueController(const DispatcherQueueOptions_ *options, IDispatcherQueueController_CM **dispatcherQueueController)
+{
+    if (!dispatcherQueueController || !tt_mem_writable(dispatcherQueueController, sizeof(*dispatcherQueueController)))
+        return E_POINTER;
+    if (!options || !tt_mem_readable(options, sizeof(*options)))
+        return E_POINTER;
+    return create_dq_controller_impl(*options, dispatcherQueueController);
+}
+#else
 static WINAPI HRESULT tt_CreateDispatcherQueueController(DispatcherQueueOptions_ options, IDispatcherQueueController_CM **dispatcherQueueController)
 {
     return create_dq_controller_impl(options, dispatcherQueueController);
 }
+#endif
 
 static WINAPI HRESULT tt_CreateDispatcherQueueForCurrentThread(IDispatcherQueueController_CM **dispatcherQueueController)
 {

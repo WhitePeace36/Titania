@@ -527,10 +527,15 @@ static WINAPI HRESULT tt_olecli_OleLoadFromStream(void *pStm, const GUID *iid, v
     return fn ? fn(pStm, iid, ppvObj) : E_NOTIMPL;
 }
 
-static WINAPI HRESULT tt_olecli_OleSaveToStream(void *pPStm, void *pStm)
+/* OLE 1.0 OleSaveToStream(LPOLEOBJECT, LPOLESTREAM), distinct from ole32's OLE 2.0 OleSaveToStream */
+static WINAPI LONG tt_olecli_OleSaveToStream(void *lpObject, void *lpStream)
 {
-    auto fn = sat_api<HRESULT (WINAPI *)(void *, void *)>("ole32", "OleSaveToStream");
-    return fn ? fn(pPStm, pStm) : E_NOTIMPL;
+    {
+        tt::ScopedLock l(g_olecli_lock);
+        if (!lpObject || !g_olecli_objs.count((OleCliObj *)lpObject)) return OLE_ERROR_NOT_OPEN; /* 0x0d */
+    }
+    if (!lpStream || !tt_mem_readable(lpStream, sizeof(void *))) return OLE_ERROR_NOT_OPEN;
+    return OLE_OK;
 }
 
 static WINAPI LONG tt_OleRegisterClientDoc(const char *pszClass, const char *pszDoc, LONG reserved, LONG_PTR *plhDoc)
@@ -602,8 +607,9 @@ static WINAPI BOOL tt_OleIsDcMeta(HANDLE hdc)
 
 static WINAPI LONG tt_OleQueryCreateFromClip(const char *pszProtocol, LONG renderopt, ULONG cfFormat)
 {
-    (void)renderopt;
-    if (!pszProtocol || !*pszProtocol) return OLE_ERROR_PROTOCOL;
+    if ((ULONG)renderopt > 2u) return OLE_ERROR_BLANK; /* 0x0f (Win11 OLE_ERROR_OPTION) */
+    std::string proto;
+    if (!olecli_read_cstr(pszProtocol, proto) || proto.empty()) return 0x10; /* Win11 OLE_ERROR_PROTOCOL/NAME */
     if (cfFormat) {
         auto iscfa = sat_api<BOOL (WINAPI *)(UINT)>("user32", "IsClipboardFormatAvailable");
         if (iscfa && iscfa(cfFormat)) return OLE_OK;
@@ -622,20 +628,23 @@ static WINAPI LONG tt_OleCreateFromClip(const char *pszProtocol, void *pClient, 
                                         const char *pszObjName, void **ppObj, LONG renderopt, ULONG cfFormat)
 {
     (void)pClient;
-    if (!pszProtocol || !ppObj) return OLE_ERROR_OBJECT;
-    *ppObj = nullptr;
     {
         tt::ScopedLock l(g_olecli_lock);
         if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
     }
-    LONG q = tt_OleQueryCreateFromClip(pszProtocol, renderopt, cfFormat);
+    if (!ppObj || !tt_mem_writable(ppObj, sizeof(*ppObj))) return OLE_ERROR_OBJECT;
+    *ppObj = nullptr;
+    std::string proto, name;
+    if (!olecli_read_cstr(pszProtocol, proto) || proto.empty()) return OLE_ERROR_PROTOCOL;
+    if (pszObjName && !olecli_read_cstr(pszObjName, name)) return OLE_ERROR_NAME;
+    LONG q = tt_OleQueryCreateFromClip(proto.c_str(), renderopt, cfFormat);
     if (q != OLE_OK) return q;
     OleCliObj *obj = new (std::nothrow) OleCliObj();
     if (!obj) return OLE_ERROR_MEMORY;
     obj->lpvtbl = &g_olecli_vtbl;
-    obj->type = !strcasecmp(pszProtocol, "Static") ? OT_STATIC : OT_EMBEDDED;
+    obj->type = !strcasecmp(proto.c_str(), "Static") ? OT_STATIC : OT_EMBEDDED;
     obj->lh_doc = lhDoc;
-    if (pszObjName) obj->name = pszObjName;
+    obj->name = std::move(name);
     {
         tt::ScopedLock l(g_olecli_lock);
         if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) {
@@ -652,20 +661,23 @@ static WINAPI LONG tt_OleCreateLinkFromClip(const char *pszProtocol, void *pClie
                                             const char *pszObjName, void **ppObj, LONG renderopt, ULONG cfFormat)
 {
     (void)pClient;
-    if (!pszProtocol || !ppObj) return OLE_ERROR_OBJECT;
-    *ppObj = nullptr;
     {
         tt::ScopedLock l(g_olecli_lock);
         if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) return OLE_ERROR_HANDLE;
     }
-    LONG q = tt_OleQueryLinkFromClip(pszProtocol, renderopt, cfFormat);
+    if (!ppObj || !tt_mem_writable(ppObj, sizeof(*ppObj))) return OLE_ERROR_OBJECT;
+    *ppObj = nullptr;
+    std::string proto, name;
+    if (!olecli_read_cstr(pszProtocol, proto) || proto.empty()) return OLE_ERROR_PROTOCOL;
+    if (pszObjName && !olecli_read_cstr(pszObjName, name)) return OLE_ERROR_NAME;
+    LONG q = tt_OleQueryLinkFromClip(proto.c_str(), renderopt, cfFormat);
     if (q != OLE_OK) return q;
     OleCliObj *obj = new (std::nothrow) OleCliObj();
     if (!obj) return OLE_ERROR_MEMORY;
     obj->lpvtbl = &g_olecli_vtbl;
     obj->type = OT_LINK;
     obj->lh_doc = lhDoc;
-    if (pszObjName) obj->name = pszObjName;
+    obj->name = std::move(name);
     {
         tt::ScopedLock l(g_olecli_lock);
         if (g_olecli_docs.find(lhDoc) == g_olecli_docs.end()) {
@@ -1433,10 +1445,13 @@ static WINAPI LONG tt_OleBlockServer(LONG_PTR lhSrvr)
 
 static WINAPI LONG tt_OleUnblockServer(LONG_PTR lhSrvr, BOOL *pfMore)
 {
-    if (pfMore) *pfMore = FALSE;
     tt::ScopedLock l(g_olesvr_lock);
     auto it = g_olesvr_servers.find(lhSrvr);
     if (it == g_olesvr_servers.end()) return OLE_ERROR_HANDLE;
+    if (pfMore) {
+        if (!tt_mem_writable(pfMore, sizeof(*pfMore))) return OLE_ERROR_HANDLE;
+        *pfMore = FALSE;
+    }
     it->second.blocked = false;
     return OLE_OK;
 }

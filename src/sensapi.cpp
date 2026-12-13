@@ -52,6 +52,7 @@ BOOL reachable(const char *dest, QOCINFO_ *qoc)
     }
     if (!speed) { tt_set_last_error(ERROR_HOST_UNREACHABLE_); return FALSE; }
     if (qoc) {
+        if (!tt_mem_writable(qoc, sizeof *qoc)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         DWORD bps = speed / 8 > 0xFFFFFFFFull ? 0xFFFFFFFFu : (DWORD)(speed / 8);   /* QOCINFO counts bytes per second */
         qoc->dwSize = sizeof *qoc; qoc->dwFlags = NETWORK_ALIVE_LAN_; qoc->dwInSpeed = qoc->dwOutSpeed = bps;
     }
@@ -70,6 +71,7 @@ static WINAPI BOOL tt_IsNetworkAlive(DWORD *flags)
 static WINAPI BOOL tt_IsDestinationReachableA(const char *dest, QOCINFO_ *qoc)
 {
     if (!dest) return reachable(nullptr, qoc);
+    if (!tt_safe_cstrnlen(dest, 4096, nullptr)) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
     int n = tt_acp_to_utf16(dest, -1, nullptr, 0);
     WCHAR *w = n > 0 ? (WCHAR *)malloc((size_t)n * sizeof(WCHAR)) : nullptr;
     char *u = w && tt_acp_to_utf16(dest, -1, w, n) > 0 ? tt_w2u(w, -1) : nullptr;
@@ -81,7 +83,9 @@ static WINAPI BOOL tt_IsDestinationReachableA(const char *dest, QOCINFO_ *qoc)
 }
 static WINAPI BOOL tt_IsDestinationReachableW(const WCHAR *dest, QOCINFO_ *qoc)
 {
-    char *u = dest ? tt_w2u(dest, -1) : nullptr;
+    if (!dest) return reachable(nullptr, qoc);
+    if (!tt_safe_cwcsnlen(dest, 4096, nullptr)) { tt_set_last_error(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+    char *u = tt_w2u(dest, -1);
     BOOL r = reachable(u, qoc);
     free(u);
     return r;

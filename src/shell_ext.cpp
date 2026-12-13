@@ -2950,10 +2950,10 @@ static WINAPI HRESULT tt_DrawThemeBackgroundEx(HANDLE h, HDC dc, int part, int s
     UXAPI("gdi32", DeleteObject, BOOL (WINAPI *)(UXGDI));
     ux_theme *t = ux_theme_ref(h);
     if (!t) return E_HANDLE_;
-    if (!r) { ux_theme_unref(t); return (HRESULT)0x80004003; /* E_POINTER */ }
+    if (!r || !tt_mem_readable(r, sizeof(RECT))) { ux_theme_unref(t); return (HRESULT)0x80004003; /* E_POINTER */ }
     if (!dc || !pGetObjectType(dc)) { ux_theme_unref(t); return E_INVALIDARG_; }
     const DTBGOPTS_ *opts = (const DTBGOPTS_ *)opts_ptr;
-    if (opts && opts->dwSize != sizeof(DTBGOPTS_)) { ux_theme_unref(t); return E_INVALIDARG_; }
+    if (opts && (!tt_mem_readable(opts, sizeof(DTBGOPTS_)) || opts->dwSize != sizeof(DTBGOPTS_))) { ux_theme_unref(t); return E_INVALIDARG_; }
     int64_t rw = (int64_t)r->right - (int64_t)r->left;
     int64_t rh = (int64_t)r->bottom - (int64_t)r->top;
     if (rw > 0 && rh > 0 && rw <= 65536 && rh <= 65536) {
@@ -3016,6 +3016,10 @@ static WINAPI HRESULT tt_DrawThemeBackgroundEx(HANDLE h, HDC dc, int part, int s
 static WINAPI HRESULT tt_DrawThemeBackground(HANDLE h, HDC dc, int part, int state, const RECT *r, const RECT *clip)
 {
     if (clip) {
+        ux_theme *t = ux_theme_ref(h);
+        if (!t) return E_HANDLE_;
+        ux_theme_unref(t);
+        if (!tt_mem_readable(clip, sizeof(RECT))) return (HRESULT)0x80004003; /* E_POINTER */
         DTBGOPTS_ o = { sizeof(DTBGOPTS_), 0x01u /* DTBG_CLIPRECT */, *clip };
         return tt_DrawThemeBackgroundEx(h, dc, part, state, r, &o);
     }
@@ -3481,15 +3485,16 @@ static WINAPI HRESULT tt_DrawThemeTextEx(HANDLE h, HDC dc, int part, int state, 
     UXAPI("user32", DrawTextW, int (WINAPI *)(HDC, LPCWSTR, int, RECT *, UINT));
     ux_theme *t = ux_theme_ref(h);
     if (!t) return E_HANDLE_;
-    if (!r) { ux_theme_unref(t); return (HRESULT)0x80004003; }
+    if (!r || !tt_mem_readable(r, sizeof(RECT))) { ux_theme_unref(t); return (HRESULT)0x80004003; }
     if (!dc || !pGetObjectType(dc)) { ux_theme_unref(t); return E_INVALIDARG_; }
     const DTTOPTS_ *opts = (const DTTOPTS_ *)opts_ptr;
-    if (opts && opts->dwSize != sizeof(DTTOPTS_)) { ux_theme_unref(t); return E_INVALIDARG_; }
+    if (opts && (!tt_mem_readable(opts, sizeof(DTTOPTS_)) || opts->dwSize != sizeof(DTTOPTS_))) { ux_theme_unref(t); return E_INVALIDARG_; }
     DWORD col = ux_rgb(0, 0, 0);
     if (opts && (opts->dwFlags & 0x0001u /* DTT_TEXTCOLOR */)) col = opts->crText;
     else ux_get_color(t->cls, part, state, 3803 /* TMT_TEXTCOLOR */, &col);
     UINT dtf = f;
     if (opts && (opts->dwFlags & 0x0200u /* DTT_CALCRECT */)) dtf |= 0x0400u /* DT_CALCRECT */;
+    if ((dtf & 0x0400u) && !tt_mem_writable(r, sizeof(RECT))) { ux_theme_unref(t); return (HRESULT)0x80004003; }
     DWORD old_col = pSetTextColor(dc, col);
     int old_bk = pSetBkMode(dc, 1 /* TRANSPARENT */);
     if (s) pDrawTextW(dc, s, n, r, dtf);
@@ -3501,12 +3506,10 @@ static WINAPI HRESULT tt_DrawThemeTextEx(HANDLE h, HDC dc, int part, int state, 
 static WINAPI HRESULT tt_DrawThemeText(HANDLE h, HDC dc, int part, int state, LPCWSTR s, int n, DWORD f, DWORD f2, const RECT *r)
 {
     (void)f2;
-    if (!r) {
-        ux_theme *t = ux_theme_ref(h);
-        if (!t) return E_HANDLE_;
-        ux_theme_unref(t);
-        return (HRESULT)0x80004003;
-    }
+    ux_theme *t = ux_theme_ref(h);
+    if (!t) return E_HANDLE_;
+    ux_theme_unref(t);
+    if (!r || !tt_mem_readable(r, sizeof(RECT))) return (HRESULT)0x80004003;
     RECT copy = *r;
     return tt_DrawThemeTextEx(h, dc, part, state, s, n, f, &copy, nullptr);
 }

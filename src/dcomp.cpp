@@ -2337,27 +2337,45 @@ HRESULT core_surface_from_handle(Core *c, HANDLE h, tt::IUnknown **out)
     return S_OK;
 }
 
+static bool dcomp_vtable_ok(const void *obj)
+{
+    void *vptr = nullptr, *fn0 = nullptr, *fn2 = nullptr;
+    uint8_t b = 0;
+    if (!obj || !tt_peek_ptr(obj, &vptr) || !vptr) return false;
+    if (!tt_peek_ptr(vptr, &fn0) || !fn0 || !tt_peek_u8(fn0, &b)) return false;
+    if (!tt_peek_ptr((const char *)vptr + 2 * sizeof(void *), &fn2) || !fn2 || !tt_peek_u8(fn2, &b)) return false;
+    struct MBI_ { void *Base, *AllocBase; DWORD AllocProt; SIZE_T Size; DWORD State, Protect, Type; };
+    MBI_ mbi = {};
+    DWORD err = 0;
+    if (tt_virtual_query(fn0, &mbi, sizeof mbi, &err) && mbi.State == 0x1000u && (mbi.Protect & 0xF0u) == 0) return false;
+    return true;
+}
+
 /* the rendering device: an IDXGIDevice (DCompositionCreateDevice) or any IUnknown that is one (2/3); NULL: none */
 HRESULT create(tt::IUnknown *dev, const GUID *iid, void **out, bool is_v2 = false)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = NULL;
-    if (!iid) return E_INVALIDARG;
+    if (!iid || !tt_mem_readable(iid, sizeof(GUID))) return E_INVALIDARG;
     /* TITANIA_DCOMP=0: no DirectComposition, as before topic 107 (Chromium then presents to its window itself) */
     const char *env = getenv("TITANIA_DCOMP");
     if (env && !strcmp(env, "0")) return E_NOTIMPL;
-    if (is_v2 && !dev && *iid == IID_IDCompositionDevice2) return E_NOINTERFACE;
+    const GUID req = *iid;
+    if (!(req == IID_IUnknown || req == IID_IDCompositionDesktopDevice || req == IID_IDCompositionDevice2 ||
+          req == IID_IDCompositionDevice3 || req == IID_IDCompositionDevice))
+        return E_NOINTERFACE;
+    if (is_v2 && !dev && req == IID_IDCompositionDevice2) return E_NOINTERFACE;
     pthread_once(&hook_once, install_factory_hook);   /* composition swapchains (made before the program needs one) */
     void *d3d = NULL;
     if (dev) {
-        if (qi(dev, IID_ID3D11Device, &d3d) < 0 || !d3d) return E_INVALIDARG;   /* only D3D11 rendering devices (no D2D device here) */
+        if (!dcomp_vtable_ok(dev) || qi(dev, IID_ID3D11Device, &d3d) < 0 || !d3d) return E_INVALIDARG;   /* only D3D11 rendering devices (no D2D device here) */
     }
     Core *c = new Core();
     c->d3d = d3d;
     c->desktop = new DeviceDesktop(); c->desktop->core = c;
     c->v1 = new DeviceV1(); c->v1->core = c;
     c->v3 = new DeviceV3(); c->v3->core = c;
-    HRESULT hr = core_qi(c, *iid, out);
+    HRESULT hr = core_qi(c, req, out);
     if (!__atomic_sub_fetch(&c->refs, 1, __ATOMIC_ACQ_REL)) core_release(c);
     return hr;
 }

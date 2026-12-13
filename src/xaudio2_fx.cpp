@@ -562,9 +562,20 @@ static HRESULT x3d_init(UINT32 mask, float speed, BYTE *handle)
 }
 static CDECL HRESULT tt_X3DAudioInitialize(UINT32 mask, float speed, BYTE *handle) { return x3d_init(mask, speed, handle); }
 
+static bool x3d_curve_ok(const X3DAUDIO_DISTANCE_CURVE *c)
+{
+    size_t bytes = 0;
+    return c && tt_mem_readable(c, sizeof(*c)) && c->pPoints && c->PointCount &&
+           c->PointCount <= 4096u &&
+           tt::checked_mul((size_t)c->PointCount, sizeof(X3DAUDIO_DISTANCE_CURVE_POINT), &bytes) &&
+           tt_mem_readable(c->pPoints, bytes);
+}
+
 static CDECL void tt_X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTENER *l, const X3DAUDIO_EMITTER *e, UINT32 flags, X3DAUDIO_DSP_SETTINGS *dsp)
 {
     if (!handle || !l || !e || !dsp) return;
+    if (!tt_mem_readable(handle, sizeof(X3DHandle)) || !tt_mem_readable(l, sizeof(*l)) ||
+        !tt_mem_readable(e, sizeof(*e)) || !tt_mem_writable(dsp, sizeof(*dsp))) return;
     X3DHandle h;
     memcpy(&h, handle, sizeof h);
     X3DVEC front = norm(l->OrientFront), top = norm(l->OrientTop), right = cross(top, front);   /* left-handed */
@@ -574,18 +585,18 @@ static CDECL void tt_X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTEN
     static const X3DAUDIO_DISTANCE_CURVE_POINT lpf_direct[] = { { 0, 1.0f }, { 1, 0.75f } }, lpf_reverb[] = { { 0, 0.75f }, { 1, 0.75f } },
                                                reverb[] = { { 0, 1.0f }, { 1, 0.0f } };
     float att;
-    if (e->pVolumeCurve && e->pVolumeCurve->pPoints && e->pVolumeCurve->PointCount) att = curve(e->pVolumeCurve, nd, nullptr, 0);
+    if (x3d_curve_ok(e->pVolumeCurve)) att = curve(e->pVolumeCurve, nd, nullptr, 0);
     else att = nd <= 1.0f ? 1.0f : 1.0f / nd;   /* inverse square law (intensity), as amplitude */
     /* listener and emitter cones */
     X3DVEC to_listener = norm(scale(d, -1.0f)), to_emitter = norm(d);
     float cone_vol = 1, cone_lpf = 1, cone_rev = 1;
-    if (e->pCone && dist > 0) {
+    if (e->pCone && tt_mem_readable(e->pCone, sizeof(*e->pCone)) && dist > 0) {
         float a = acosf(fmaxf(-1, fminf(1, dot(norm(e->OrientFront), to_listener))));
         cone_vol *= cone_value(e->pCone, a, e->pCone->InnerVolume, e->pCone->OuterVolume);
         cone_lpf *= cone_value(e->pCone, a, e->pCone->InnerLPF, e->pCone->OuterLPF);
         cone_rev *= cone_value(e->pCone, a, e->pCone->InnerReverb, e->pCone->OuterReverb);
     }
-    if (l->pCone && dist > 0) {
+    if (l->pCone && tt_mem_readable(l->pCone, sizeof(*l->pCone)) && dist > 0) {
         float a = acosf(fmaxf(-1, fminf(1, dot(front, to_emitter))));
         cone_vol *= cone_value(l->pCone, a, l->pCone->InnerVolume, l->pCone->OuterVolume);
         cone_lpf *= cone_value(l->pCone, a, l->pCone->InnerLPF, l->pCone->OuterLPF);
@@ -595,21 +606,23 @@ static CDECL void tt_X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTEN
         float az[18]; bool lfe[18], skip[18];
         UINT32 n = speakers(h.mask, az, lfe), src = e->ChannelCount ? e->ChannelCount : 1;
         size_t mat_elems = 0, mat_bytes = 0;
-        if (src <= XAUDIO2_MAX_AUDIO_CHANNELS &&
+        if (src <= XAUDIO2_MAX_AUDIO_CHANNELS && dsp->DstChannelCount <= XAUDIO2_MAX_AUDIO_CHANNELS &&
             tt::checked_mul((size_t)src, (size_t)dsp->DstChannelCount, &mat_elems) &&
-            tt::checked_mul(mat_elems, sizeof(float), &mat_bytes)) {
+            tt::checked_mul(mat_elems, sizeof(float), &mat_bytes) &&
+            tt_mem_writable(dsp->pMatrixCoefficients, mat_bytes)) {
             for (UINT32 i = 0; i < n; i++) skip[i] = lfe[i] || ((flags & X3D_ZEROCENTER) && az[i] == 0 && (h.mask & 4) && i == (UINT32)__builtin_popcount(h.mask & 3));
             float *m = dsp->pMatrixCoefficients;
             memset(m, 0, mat_bytes);
-            float lfe_gain = e->pLFECurve && e->pLFECurve->pPoints && e->pLFECurve->PointCount ? curve(e->pLFECurve, nd, nullptr, 0) : att;
+            float lfe_gain = x3d_curve_ok(e->pLFECurve) ? curve(e->pLFECurve, nd, nullptr, 0) : att;
             X3DVEC etop = norm(e->OrientTop), efront = norm(e->OrientFront), eright = cross(etop, efront);
+            bool az_ok = e->pChannelAzimuths && tt_mem_readable(e->pChannelAzimuths, (size_t)src * sizeof(float));
             for (UINT32 s = 0; s < src; s++) {
                 X3DVEC p = d;
                 if (src > 1) {   /* multichannel emitters: channels on a circle around the emitter */
-                    float ca = e->pChannelAzimuths ? e->pChannelAzimuths[s] : 0;
+                    float ca = az_ok ? e->pChannelAzimuths[s] : 0;
                     p = { d.x + (eright.x * sinf(ca) + efront.x * cosf(ca)) * e->ChannelRadius, d.y + (eright.y * sinf(ca) + efront.y * cosf(ca)) * e->ChannelRadius,
                           d.z + (eright.z * sinf(ca) + efront.z * cosf(ca)) * e->ChannelRadius };
-                    if (e->pChannelAzimuths && e->pChannelAzimuths[s] == 2 * X3D_PI) {   /* X3DAUDIO_2PI: an LFE channel */
+                    if (az_ok && e->pChannelAzimuths[s] == 2 * X3D_PI) {   /* X3DAUDIO_2PI: an LFE channel */
                         for (UINT32 k = 0; k < n && k < dsp->DstChannelCount; k++) if (lfe[k]) m[(size_t)k * src + s] = lfe_gain;
                         continue;
                     }
@@ -631,16 +644,17 @@ static CDECL void tt_X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTEN
             }
         }
     }
-    if (flags & X3D_DELAY && dsp->pDelayTimes) {   /* interaural delay, stereo only */
+    if (flags & X3D_DELAY && dsp->pDelayTimes && dsp->DstChannelCount <= XAUDIO2_MAX_AUDIO_CHANNELS &&
+        tt_mem_writable(dsp->pDelayTimes, (size_t)dsp->DstChannelCount * sizeof(float))) {   /* interaural delay, stereo only */
         for (UINT32 i = 0; i < dsp->DstChannelCount; i++) dsp->pDelayTimes[i] = 0;
-        if (h.mask == 3 && dist > 0) {
+        if (h.mask == 3 && dist > 0 && dsp->DstChannelCount >= 2) {
             float x = dot(d, right) / dist, itd = 1000.0f * 0.0875f * fabsf(x) / h.speed_of_sound;
             dsp->pDelayTimes[x > 0 ? 0 : 1] = itd;   /* the ear away from the source hears it later */
         }
     }
-    if (flags & X3D_LPF_DIRECT) dsp->LPFDirectCoefficient = curve(e->pLPFDirectCurve, nd, lpf_direct, 2) * cone_lpf;
-    if (flags & X3D_LPF_REVERB) dsp->LPFReverbCoefficient = curve(e->pLPFReverbCurve, nd, lpf_reverb, 2) * cone_lpf;
-    if (flags & X3D_REVERB) dsp->ReverbLevel = curve(e->pReverbCurve, nd, reverb, 2) * cone_rev;
+    if (flags & X3D_LPF_DIRECT) dsp->LPFDirectCoefficient = curve(x3d_curve_ok(e->pLPFDirectCurve) ? e->pLPFDirectCurve : nullptr, nd, lpf_direct, 2) * cone_lpf;
+    if (flags & X3D_LPF_REVERB) dsp->LPFReverbCoefficient = curve(x3d_curve_ok(e->pLPFReverbCurve) ? e->pLPFReverbCurve : nullptr, nd, lpf_reverb, 2) * cone_lpf;
+    if (flags & X3D_REVERB) dsp->ReverbLevel = curve(x3d_curve_ok(e->pReverbCurve) ? e->pReverbCurve : nullptr, nd, reverb, 2) * cone_rev;
     if (flags & X3D_DOPPLER) {
         float c = h.speed_of_sound, ds = e->DopplerScaler > 0 ? e->DopplerScaler : 1.0f;
         float ve = 0, vl = 0;
@@ -661,8 +675,18 @@ static CDECL void tt_X3DAudioCalculate(const BYTE *handle, const X3DAUDIO_LISTEN
 
 /* ------------------------------------------------------------------ exports */
 
-static WINAPI HRESULT tt_XAudio2Create(IXAudio2 **out, UINT32 flags, UINT32 processor) { (void)processor; return xa2_create(out, flags); }
-static WINAPI HRESULT tt_XAudio2CreateWithVersionInfo(IXAudio2 **out, UINT32 flags, UINT32 processor, DWORD ntddi) { (void)processor; (void)ntddi; return xa2_create(out, flags); }
+static WINAPI HRESULT tt_XAudio2Create(IXAudio2 **out, UINT32 flags, UINT32 processor)
+{
+    (void)processor;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return XAUDIO2_E_INVALID_CALL;
+    return xa2_create(out, flags);
+}
+static WINAPI HRESULT tt_XAudio2CreateWithVersionInfo(IXAudio2 **out, UINT32 flags, UINT32 processor, DWORD ntddi)
+{
+    (void)processor; (void)ntddi;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return XAUDIO2_E_INVALID_CALL;
+    return xa2_create(out, flags);
+}
 static WINAPI HRESULT tt_CreateAudioVolumeMeter(tt::IUnknown **out)
 {
     if (!out) return E_POINTER;

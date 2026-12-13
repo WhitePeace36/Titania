@@ -173,15 +173,20 @@ static WINAPI LONG tt_SHGetFolderPathW(HWND h, int csidl, HANDLE tok, DWORD f, L
 {
     (void)h; char p[MAX_PATH * 4];   /* UTF-8: up to MAX_PATH characters (review F12: cut at 260 bytes) */
     if (!path) return E_INVALIDARG;  /* review F12: wrote through NULL */
-    *path = 0;
     if (!valid_shell_tok(tok)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (LONG)0x80070006u; } /* E_HANDLE */
+    if (!tt_mem_writable(path, sizeof(WCHAR))) return E_INVALIDARG;
+    *path = 0;
     bool redirected = false;
     if (!folder_path(csidl, p, sizeof p, f & 1, &redirected)) return E_INVALIDARG;
     if (csidl & 0x8000) ensure_dir(p);
     else if (redirected && !(f & 1) && !(csidl & 0x4000 /* CSIDL_FLAG_DONT_VERIFY */) && !dir_exists_win(p))
         return (LONG)0x80070002u; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
-    tt_utf8_to_utf16(p, -1, path, MAX_PATH);
-    path[MAX_PATH - 1] = 0;
+    WCHAR out[MAX_PATH] = {};
+    int n = tt_utf8_to_utf16(p, -1, out, MAX_PATH);
+    out[MAX_PATH - 1] = 0;
+    size_t units = (n > 0 && n <= MAX_PATH) ? (size_t)n : (size_t)MAX_PATH;
+    if (!tt_mem_writable(path, units * sizeof(WCHAR))) return E_INVALIDARG;
+    memcpy(path, out, units * sizeof(WCHAR));
     tt_set_last_error(0);
     return S_OK;
 }
@@ -189,15 +194,20 @@ static WINAPI LONG tt_SHGetFolderPathA(HWND h, int csidl, HANDLE tok, DWORD f, L
 {
     (void)h; char p[MAX_PATH * 4];
     if (!path) return E_INVALIDARG;
-    *path = 0;
     if (!valid_shell_tok(tok)) { tt_set_last_error(ERROR_INVALID_HANDLE); return (LONG)0x80070006u; } /* E_HANDLE */
+    if (!tt_mem_writable(path, 1)) return E_INVALIDARG;
+    *path = 0;
     bool redirected = false;
     if (!folder_path(csidl, p, sizeof p, f & 1, &redirected)) return E_INVALIDARG;
     if (csidl & 0x8000) ensure_dir(p);
     else if (redirected && !(f & 1) && !(csidl & 0x4000 /* CSIDL_FLAG_DONT_VERIFY */) && !dir_exists_win(p))
         return (LONG)0x80070002u; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
     tt::UA a(p);   /* the ANSI code page */
-    snprintf(path, MAX_PATH, "%s", a.c_str());
+    char out[MAX_PATH] = {};
+    int n = snprintf(out, MAX_PATH, "%s", a.c_str());
+    size_t len = (n >= 0 && n < MAX_PATH) ? (size_t)n + 1 : (size_t)MAX_PATH;
+    if (!tt_mem_writable(path, len)) return E_INVALIDARG;
+    memcpy(path, out, len);
     tt_set_last_error(0);
     return S_OK;
 }

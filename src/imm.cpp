@@ -1240,9 +1240,20 @@ static WINAPI BOOL tt_ImmDisableLegacyIME(void)
 }
 
 typedef BOOL (WINAPI *IMCENUMPROC_)(void *, LPARAM);
+static bool imm_code_ptr_ok(const void *fn)
+{
+    if (!fn || !tt_mem_readable(fn, 1)) return false;
+    struct MBI_ { void *Base, *AllocBase; DWORD AllocProt; SIZE_T Size; DWORD State, Protect, Type; };
+    MBI_ mbi = {};
+    DWORD err = 0;
+    if (tt_virtual_query(fn, &mbi, sizeof mbi, &err) && mbi.State == 0x1000u && (mbi.Protect & 0xF0u) == 0) return false;
+    return true;
+}
 static WINAPI BOOL tt_ImmEnumInputContext(DWORD idThread, IMCENUMPROC_ lpfn, LPARAM lParam)
 {
     if (!lpfn) return FALSE;
+    if (!valid_own_tid(idThread)) return FALSE;
+    if (!imm_code_ptr_ok((const void *)lpfn)) return FALSE;
     DWORD target_tid = (idThread == 0) ? current_tid() : idThread;
     std::vector<imc *> snap;
     {

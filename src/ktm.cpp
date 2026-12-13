@@ -50,6 +50,69 @@ constexpr DWORD KTM_ERR_TRANSACTIONMANAGER_NOT_FOUND  = 6718u;
 constexpr DWORD KTM_ERR_ENLISTMENT_NOT_SUPERIOR       = 6820u;
 constexpr DWORD KTM_ERR_TIMEOUT                       = 1460u;
 
+struct KtmSecAttr { DWORD nLength; void *lpSecurityDescriptor; BOOL bInheritHandle; };
+static bool ktm_probe_sid(const void *p)
+{
+    if (!tt_mem_readable(p, 8)) return false;
+    BYTE hdr[8];
+    memcpy(hdr, p, sizeof hdr);
+    if (hdr[0] != 1 || hdr[1] > 15) return true;
+    return tt_mem_readable(p, 8u + 4u * hdr[1]);
+}
+static bool ktm_probe_acl(const void *p)
+{
+    if (!tt_mem_readable(p, 8)) return false;
+    WORD sz = 0;
+    memcpy(&sz, (const BYTE *)p + 2, 2);
+    return sz < 8 || tt_mem_readable(p, sz);
+}
+static bool ktm_probe_sd(const void *sd)
+{
+    if (!sd) return true;
+    if (!tt_mem_readable(sd, 4)) return false;
+    BYTE rev = 0; WORD ctrl = 0;
+    memcpy(&rev, sd, 1);
+    memcpy(&ctrl, (const BYTE *)sd + 2, 2);
+    if (ctrl & 0x8000u) {   /* SE_SELF_RELATIVE */
+        if (!tt_mem_readable(sd, 20)) return false;
+        if (rev != 1) return true;
+        const BYTE *base = (const BYTE *)sd;
+        for (int i = 0; i < 4; i++) {
+            if ((i == 2 && !(ctrl & 0x10u)) || (i == 3 && !(ctrl & 0x04u))) continue;
+            DWORD off = 0;
+            memcpy(&off, base + 4 + 4 * i, 4);
+            if (!off || off < 20 || (off & 3u)) continue;
+            uintptr_t target = (uintptr_t)base + off;
+            if (target < (uintptr_t)base) return false;
+            if (!(i < 2 ? ktm_probe_sid((const void *)target) : ktm_probe_acl((const void *)target))) return false;
+        }
+        return true;
+    }
+    const size_t abs_sz = TT_64 ? 40 : 20;
+    if (!tt_mem_readable(sd, abs_sz)) return false;
+    if (rev != 1) return true;
+    const BYTE *base = (const BYTE *)sd;
+    const size_t pbase = TT_64 ? 8 : 4;
+    for (int i = 0; i < 4; i++) {
+        if ((i == 2 && !(ctrl & 0x10u)) || (i == 3 && !(ctrl & 0x04u))) continue;
+        void *ptr = nullptr;
+        memcpy(&ptr, base + pbase + i * sizeof(void *), sizeof(void *));
+        if (!ptr) continue;
+        if (!(i < 2 ? ktm_probe_sid(ptr) : ktm_probe_acl(ptr))) return false;
+    }
+    return true;
+}
+static bool valid_ktm_sa(const void *sa)
+{
+    if (!sa) return true;
+    if (!tt_mem_readable(sa, sizeof(KtmSecAttr))) return false;
+    KtmSecAttr a{};
+    memcpy(&a, sa, sizeof(a));
+    if (a.nLength < sizeof(KtmSecAttr)) return false;
+    if (!ktm_probe_sd(a.lpSecurityDescriptor)) return false;
+    return tt_sa_check(&a) == 0;
+}
+
 static bool read_optional_wstr(const WCHAR *s, std::u16string &out, size_t max_chars = 1024)
 {
     out.clear();
@@ -111,18 +174,21 @@ int tt_ktm_tx_state(HANDLE h)
 
 static WINAPI HANDLE tt_CreateTransaction(void *sa, void *uow, DWORD opts, DWORD iso, DWORD isof, DWORD timeout, LPWSTR desc)
 {
-    (void)opts;
+    if (!valid_ktm_sa(sa) || (opts & ~1u) != 0 || iso != 0 || isof != 0) {
+        tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
     KtmGuid id = make_guid();
     if (uow) {
         if (!tt_mem_readable(uow, sizeof(KtmGuid))) {
-            tt_set_last_error(KTM_ERR_NOACCESS);
+            tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
             return INVALID_HANDLE_VALUE;
         }
         memcpy(&id, uow, sizeof(KtmGuid));
     }
     std::u16string dstr;
     if (!read_optional_wstr(desc, dstr)) {
-        tt_set_last_error(KTM_ERR_NOACCESS);
+        tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
     tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
@@ -167,6 +233,7 @@ static WINAPI HANDLE tt_CreateTransaction(void *sa, void *uow, DWORD opts, DWORD
         tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return INVALID_HANDLE_VALUE;
     }
+    tt_set_last_error(0);
     return h;
 }
 
@@ -331,6 +398,10 @@ static WINAPI BOOL tt_SetTransactionInformation(HANDLE h, DWORD iso, DWORD isof,
 
 static WINAPI HANDLE tt_CreateTransactionManager(void *sa, LPWSTR log_file_name, ULONG create_opts, ULONG commit_strength)
 {
+    if (!valid_ktm_sa(sa)) {
+        tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
     std::u16string lname;
     if (!read_optional_wstr(log_file_name, lname)) {
         tt_set_last_error(KTM_ERR_NOACCESS);
@@ -554,6 +625,10 @@ static WINAPI HANDLE tt_CreateResourceManager(void *sa, void *rm_id, DWORD creat
         }
         memcpy(&id, rm_id, sizeof(id));
     }
+    if (!valid_ktm_sa(sa)) {
+        tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
     std::u16string dstr;
     if (!read_optional_wstr(desc, dstr)) {
         tt_set_last_error(KTM_ERR_NOACCESS);
@@ -756,6 +831,10 @@ static WINAPI BOOL tt_PrivRegisterProtocolAddressInformation(HANDLE h, void *pro
 
 static WINAPI HANDLE tt_CreateEnlistment(void *sa, HANDLE rm_handle, HANDLE tx_handle, DWORD notif_mask, DWORD create_opts, void *enlist_key)
 {
+    if (!valid_ktm_sa(sa)) {
+        tt_set_last_error(KTM_ERR_INVALID_PARAMETER);
+        return INVALID_HANDLE_VALUE;
+    }
     auto r = rm_get(rm_handle);
     if (!r) { tt_set_last_error(ERROR_INVALID_HANDLE); return INVALID_HANDLE_VALUE; }
     auto t = tx_get(tx_handle);

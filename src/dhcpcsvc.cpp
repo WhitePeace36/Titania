@@ -1311,6 +1311,20 @@ static WINAPI void tt_DhcpCApiCleanup(void)
     if (g_dhcp4_init_ref > 0) g_dhcp4_init_ref--;
 }
 
+#ifdef __x86_64__
+/* Win64 ABI passes 16-byte DHCPCAPI_PARAMS_ARRAY by hidden pointer; probe before dereferencing */
+static WINAPI DWORD tt_DhcpRequestParams(
+    DWORD Flags, void *Reserved, WCHAR *AdapterName, DHCPCAPI_CLASSID_ *ClassId,
+    const DHCPCAPI_PARAMS_ARRAY_ *SendParams, const DHCPCAPI_PARAMS_ARRAY_ *RecdParams,
+    BYTE *Buffer, DWORD *pSize, WCHAR *RequestIdStr)
+{
+    if (!SendParams || !tt_mem_readable(SendParams, sizeof(*SendParams)) ||
+        !RecdParams || !tt_mem_readable(RecdParams, sizeof(*RecdParams)))
+        return DHCP_ERR_INVALID_PARAMETER;
+    return do_dhcp4_request_params(Flags, Reserved, AdapterName, ClassId,
+                                   *SendParams, *RecdParams, Buffer, pSize, RequestIdStr);
+}
+#else
 static WINAPI DWORD tt_DhcpRequestParams(
     DWORD Flags, void *Reserved, WCHAR *AdapterName, DHCPCAPI_CLASSID_ *ClassId,
     DHCPCAPI_PARAMS_ARRAY_ SendParams, DHCPCAPI_PARAMS_ARRAY_ RecdParams,
@@ -1319,6 +1333,7 @@ static WINAPI DWORD tt_DhcpRequestParams(
     return do_dhcp4_request_params(Flags, Reserved, AdapterName, ClassId,
                                    SendParams, RecdParams, Buffer, pSize, RequestIdStr);
 }
+#endif
 
 static WINAPI DWORD tt_DhcpUndoRequestParams(
     DWORD Flags, void *Reserved, WCHAR *AdapterName, WCHAR *RequestIdStr)
@@ -1350,10 +1365,20 @@ static WINAPI DWORD tt_DhcpUndoRequestParams(
     return DHCP_ERR_SUCCESS;
 }
 
+#ifdef __x86_64__
+static WINAPI DWORD tt_DhcpRegisterParamChange(
+    DWORD Flags, void *Reserved, WCHAR *AdapterName, DHCPCAPI_CLASSID_ *ClassId,
+    const DHCPCAPI_PARAMS_ARRAY_ *ParamsPtr, void *Handle)
+{
+    if (!ParamsPtr || !tt_mem_readable(ParamsPtr, sizeof(*ParamsPtr)))
+        return DHCP_ERR_INVALID_PARAMETER;
+    DHCPCAPI_PARAMS_ARRAY_ Params = *ParamsPtr;
+#else
 static WINAPI DWORD tt_DhcpRegisterParamChange(
     DWORD Flags, void *Reserved, WCHAR *AdapterName, DHCPCAPI_CLASSID_ *ClassId,
     DHCPCAPI_PARAMS_ARRAY_ Params, void *Handle)
 {
+#endif
     if (Reserved != nullptr || Flags != DHCPCAPI_REG_HANDLE_EVENT ||
         !Handle || !tt_mem_writable(Handle, sizeof(HANDLE)))
         return DHCP_ERR_INVALID_PARAMETER;
@@ -2344,11 +2369,22 @@ static WINAPI void tt_Dhcpv6CApiCleanup(void)
     if (g_dhcp6_init_ref > 0) g_dhcp6_init_ref--;
 }
 
+#ifdef __x86_64__
+static WINAPI DWORD tt_Dhcpv6RequestParams(
+    BOOL forceNewInform, void *reserved, WCHAR *adapterName,
+    DHCPV6CAPI_CLASSID_ *classId, const DHCPV6CAPI_PARAMS_ARRAY_ *recdParamsPtr,
+    BYTE *buffer, DWORD *pSize)
+{
+    if (!recdParamsPtr || !tt_mem_readable(recdParamsPtr, sizeof(*recdParamsPtr)))
+        return DHCP_ERR_INVALID_PARAMETER;
+    DHCPV6CAPI_PARAMS_ARRAY_ recdParams = *recdParamsPtr;
+#else
 static WINAPI DWORD tt_Dhcpv6RequestParams(
     BOOL forceNewInform, void *reserved, WCHAR *adapterName,
     DHCPV6CAPI_CLASSID_ *classId, DHCPV6CAPI_PARAMS_ARRAY_ recdParams,
     BYTE *buffer, DWORD *pSize)
 {
+#endif
     (void)forceNewInform;
     if (reserved != nullptr || !adapterName || !pSize ||
         !tt_mem_writable(pSize, sizeof(DWORD)))

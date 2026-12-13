@@ -145,11 +145,26 @@ static WINAPI HRESULT tt_D3D10CreateBlob(SIZE_T n, ID3D10Blob **out)
     *out = b;
     return b ? S_OK : E_OUTOFMEMORY;
 }
+static bool d3d10_vtable_ok(const void *obj, size_t slots)
+{
+    void *vptr = nullptr;
+    if (!obj || !tt_peek_ptr(obj, &vptr) || !vptr) return false;
+    struct MBI_ { void *Base, *AllocBase; DWORD AllocProt; SIZE_T Size; DWORD State, Protect, Type; };
+    for (size_t i = 0; i < slots; i++) {
+        void *fn = nullptr;
+        uint8_t b = 0;
+        if (!tt_peek_ptr((const char *)vptr + i * sizeof(void *), &fn) || !fn || !tt_peek_u8(fn, &b)) return false;
+        MBI_ mbi = {};
+        DWORD err = 0;
+        if (tt_virtual_query(fn, &mbi, sizeof mbi, &err) && mbi.State == 0x1000u && (mbi.Protect & 0xF0u) == 0) return false;
+    }
+    return true;
+}
 static const char *profile(const char *kind, void *dev)
 {
     /* feature level 10.1 devices get *_4_1 */
     tt::IUnknown *d1 = nullptr;
-    bool v41 = dev && SUCCEEDED(((tt::IUnknown *)dev)->QueryInterface(IID_ID3D10Device1_, (void **)&d1));
+    bool v41 = d3d10_vtable_ok(dev, 3) && SUCCEEDED(((tt::IUnknown *)dev)->QueryInterface(IID_ID3D10Device1_, (void **)&d1));
     if (d1) d1->Release();
     static const char *names[2][3] = { { "vs_4_0", "ps_4_0", "gs_4_0" }, { "vs_4_1", "ps_4_1", "gs_4_1" } };
     return names[v41][kind[0] == 'v' ? 0 : kind[0] == 'p' ? 1 : 2];
@@ -2486,9 +2501,40 @@ static WINAPI HRESULT tt_D3D10CreateEffectPoolFromMemory(void *data, SIZE_T len,
  * ID3D10Blob is ID3DBlob): Titania's builtin d3dcompiler (src/d3dcompiler.cpp) serves them, whatever
  * d3dcompiler_47.dll the program ships, as Windows' d3d10.dll carries its own compiler. */
 template <class F> static F d3dc(const char *name) { return (F)tt_builtin_lookup("d3dcompiler_47", name); }
+static bool d3d10_compile_inputs_ok(const void *src, SIZE_T n, const char *file, const void *defs, void *inc,
+                                    const char *entry, const char *prof)
+{
+    if (!src || !n || !user_readable(src, n)) return false;
+    if (file && !tt_safe_cstrnlen(file, 32768, nullptr)) return false;
+    if (entry && !tt_safe_cstrnlen(entry, 4096, nullptr)) return false;
+    if (prof && !tt_safe_cstrnlen(prof, 256, nullptr)) return false;
+    if (defs) {
+        struct Macro_ { const char *name; const char *def; };
+        const auto *m = (const Macro_ *)defs;
+        bool term = false;
+        for (size_t i = 0; i < 4096; i++) {
+            if (!user_readable(&m[i], sizeof(Macro_))) return false;
+            if (!m[i].name) { term = true; break; }
+            if (!tt_safe_cstrnlen(m[i].name, 4096, nullptr)) return false;
+            if (m[i].def && !tt_safe_cstrnlen(m[i].def, 65536, nullptr)) return false;
+        }
+        if (!term) return false;
+    }
+    if (inc && inc != (void *)(uintptr_t)1 && !d3d10_vtable_ok(inc, 2)) return false;
+    return true;
+}
 static WINAPI HRESULT tt_D3D10CompileShader(const char *src, SIZE_T n, const char *file, const void *defs, void *inc, const char *entry,
                                             const char *profile, UINT flags, void **shader, void **errors)
 {
+    if (shader) {
+        if (!user_writable(shader, sizeof(void *))) return E_INVALIDARG;
+        *shader = nullptr;
+    }
+    if (errors) {
+        if (!user_writable(errors, sizeof(void *))) return E_INVALIDARG;
+        *errors = nullptr;
+    }
+    if (!profile || !d3d10_compile_inputs_ok(src, n, file, defs, inc, entry, profile)) return (HRESULT)0x8876086cu;
     return d3dc<HRESULT (WINAPI *)(const void *, SIZE_T, const char *, const void *, void *, const char *, const char *, UINT, UINT, void **, void **)>(
         "D3DCompile")(src, n, file, defs, inc, entry, profile, flags, 0, shader, errors);
 }
@@ -2504,6 +2550,7 @@ static WINAPI HRESULT tt_D3D10CompileEffectFromMemory(void *src, SIZE_T n, const
         if (!user_writable(errors, sizeof(void *))) return E_INVALIDARG;
         *errors = nullptr;
     }
+    if (!d3d10_compile_inputs_ok(src, n, file, defs, inc, nullptr, nullptr)) return (HRESULT)0x8876086cu;
     auto fn = d3dc<HRESULT (WINAPI *)(const void *, SIZE_T, const char *, const void *, void *, const char *, const char *, UINT, UINT, void **, void **)>("D3DCompile");
     if (!fn) return E_FAIL;
     return fn(src, n, file, defs, inc, nullptr, "fx_4_0", hlsl_flags, fx_flags, effect, errors);
@@ -2642,11 +2689,19 @@ static WINAPI HRESULT tt_D3D10ReflectShader(const void *code, SIZE_T n, void **o
     return S_OK;
 }
 typedef HRESULT (WINAPI *blob_part_t)(const void *, SIZE_T, void **);
-static WINAPI HRESULT tt_D3D10GetInputSignatureBlob(const void *d, SIZE_T n, void **out) { return d3dc<blob_part_t>("D3DGetInputSignatureBlob")(d, n, out); }
-static WINAPI HRESULT tt_D3D10GetOutputSignatureBlob(const void *d, SIZE_T n, void **out) { return d3dc<blob_part_t>("D3DGetOutputSignatureBlob")(d, n, out); }
+static HRESULT d3d10_sig_blob(const char *fn, const void *d, SIZE_T n, void **out)
+{
+    if (!out) return E_INVALIDARG;
+    if (!user_writable(out, sizeof(void *))) return E_FAIL;
+    *out = nullptr;
+    if (!d || !n || !user_readable(d, n)) return E_FAIL;
+    return d3dc<blob_part_t>(fn)(d, n, out);
+}
+static WINAPI HRESULT tt_D3D10GetInputSignatureBlob(const void *d, SIZE_T n, void **out) { return d3d10_sig_blob("D3DGetInputSignatureBlob", d, n, out); }
+static WINAPI HRESULT tt_D3D10GetOutputSignatureBlob(const void *d, SIZE_T n, void **out) { return d3d10_sig_blob("D3DGetOutputSignatureBlob", d, n, out); }
 static WINAPI HRESULT tt_D3D10GetInputAndOutputSignatureBlob(const void *d, SIZE_T n, void **out)
-{ return d3dc<blob_part_t>("D3DGetInputAndOutputSignatureBlob")(d, n, out); }
-static WINAPI HRESULT tt_D3D10GetShaderDebugInfo(const void *d, SIZE_T n, void **out) { return d3dc<blob_part_t>("D3DGetDebugInfo")(d, n, out); }
+{ return d3d10_sig_blob("D3DGetInputAndOutputSignatureBlob", d, n, out); }
+static WINAPI HRESULT tt_D3D10GetShaderDebugInfo(const void *d, SIZE_T n, void **out) { return d3d10_sig_blob("D3DGetDebugInfo", d, n, out); }
 
 TT_EXPORTS("d3d10", d3d10,
     TT_X(D3D10CreateDevice), TT_X(D3D10CreateDeviceAndSwapChain), TT_X(D3D10CreateBlob), TT_X(D3D10GetVertexShaderProfile),

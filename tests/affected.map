@@ -1608,3 +1608,19 @@ src/mmdevapi.cpp          ^(mmdevapi|wave_923)\b
 src/audio.cpp             ^(audio|mmdevapi|wave_923)\b
 src/p2_inst_ext.cpp       ^(p2_inst_440|tasksched|wave_923)\b
 src/d2d1*                 ^(d2d1|d2d1_geom|d2d1_effect|wave_923)\b
+# Wave 928: Final global Matrix OK->EXC zero-kill across last 17 DLLs
+tests/wave_928.c          ^wave_928\b
+src/d3d10.cpp             ^(d3d10|wave_928)\b
+src/dcomp.cpp             ^(dcomp|wave_928)\b
+src/avifil32.cpp          ^(mfwriter|wave_928)\b
+src/imm.cpp               ^(ime|p3_ui_core_446|wave_928)\b
+src/dhcpcsvc.cpp          ^(iphlpapi|wave_928)\b
+src/rasapi32.cpp          ^(rasapi32|wave_928)\b
+src/t2embed.cpp           ^(p3_ui_print_449|wave_928)\b
+src/coremessaging.cpp     ^(wave_928)\b
+src/sensapi.cpp           ^(netprofm|wave_928)\b
+src/shell_ext.cpp         ^(wave_928)\b
+src/xaudio2_fx.cpp        ^(xaudio2|wave_928)\b
+src/ktm.cpp               ^(eat_sparse_p1_468|wave_858|wave_928)\b
+src/misc.cpp              ^(wave_928)\b
+src/p3_com_sat.cpp        ^(p3_com_oleaut_451|wave_928)\b

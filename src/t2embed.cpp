@@ -296,16 +296,35 @@ static WINAPI LONG tt_TTGetEmbeddingType(HDC hdc, ULONG *status)
     return tt_get_embedding_type_impl(hdc, status, true);
 }
 
+static bool t2_code_ptr_ok(const void *fn)
+{
+    if (!fn || !tt_mem_readable(fn, 1)) return false;
+    struct MBI_ { void *Base, *AllocBase; DWORD AllocProt; SIZE_T Size; DWORD State, Protect, Type; };
+    MBI_ mbi = {};
+    DWORD err = 0;
+    if (tt_virtual_query(fn, &mbi, sizeof mbi, &err) && mbi.State == 0x1000u && (mbi.Protect & 0xF0u) == 0) return false;
+    return true;
+}
+
 static WINAPI LONG tt_TTLoadEmbeddedFont(HANDLE *phFontReference, ULONG ulFlags, ULONG *pulPrivStatus,
     ULONG ulPrivs, ULONG *pulStatus, void *lpfnReadFromStream, void *lpvReadStream,
     LPWSTR szWinFamilyName, LPSTR szMacFamilyName, void *pTTLoadInfo)
 {
-    (void)ulFlags; (void)ulPrivs; (void)pTTLoadInfo;
+    (void)ulPrivs;
     NTSTATUS st = 0;
-    if (!phFontReference || !tt_probe_write_range(phFontReference, sizeof(HANDLE), &st)) return T2_E_INVALIDPARAM;
-    if (!pulPrivStatus || !tt_probe_write_range(pulPrivStatus, sizeof(ULONG), &st)) return T2_E_PERMISSIONSINVALID;
-    if (!pulStatus || !tt_probe_write_range(pulStatus, sizeof(ULONG), &st)) return T2_E_INVALIDPARAM;
-    if (!lpfnReadFromStream) return T2_E_READFROMSTREAMFAILED;
+    if (!phFontReference) return 0x0008; /* E_FONTREFERENCEINVALID */
+    if (!tt_probe_write_range(phFontReference, sizeof(HANDLE), &st)) return 0x0013;
+    if (!pulPrivStatus || !tt_probe_write_range(pulPrivStatus, sizeof(ULONG), &st)) return 0x0013;
+    if (!pulStatus || !tt_probe_write_range(pulStatus, sizeof(ULONG), &st)) return 0x0013;
+    if ((ulFlags & ~0x001Fu) != 0) return 0x010C; /* E_FLAGSINVALID */
+    if (pTTLoadInfo) {
+        struct TTLOADINFO_ { uint16_t usStructSize; uint16_t usRefStrSize; uint16_t *pusRefStr; };
+        if (!tt_probe_read_range(pTTLoadInfo, sizeof(TTLOADINFO_), &st)) return 0x0105;
+        TTLOADINFO_ li = {};
+        memcpy(&li, pTTLoadInfo, sizeof(li));
+        if (li.usStructSize != sizeof(TTLOADINFO_)) return 0x0105;
+    }
+    if (!t2_code_ptr_ok(lpfnReadFromStream)) return 0x0105;
 
     *phFontReference = nullptr;
     *pulPrivStatus = 0;

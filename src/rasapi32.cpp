@@ -891,7 +891,8 @@ template <typename C> bool is_pw_handle(const C *s, size_t cap)
 /* ---- enumeration, connection state ---- */
 template <typename C> static DWORD enum_conns(rasconn<C> *buf, DWORD *cb, DWORD *count)
 {
-    if (!cb || !count) return ERROR_INVALID_PARAMETER;
+    if (!cb || !count || !writable(cb, sizeof *cb) || !writable(count, sizeof *count)) return ERROR_INVALID_PARAMETER;
+    if (buf && !readable(buf, sizeof(DWORD))) return ERROR_INVALID_SIZE;
     if (buf && !conn_size<C>(buf->dwSize)) return ERROR_INVALID_SIZE;
     pthread_mutex_lock(&ras_conn_lock);
     DWORD n = (DWORD)ras_conns.size();
@@ -908,6 +909,10 @@ template <typename C> static DWORD enum_conns(rasconn<C> *buf, DWORD *cb, DWORD 
         *cb = need;
         *count = n;
         return ERROR_BUFFER_TOO_SMALL;
+    }
+    if (!writable(buf, need)) {
+        pthread_mutex_unlock(&ras_conn_lock);
+        return ERROR_INVALID_PARAMETER;
     }
     for (DWORD i = 0; i < n; i++) {
         auto *dst = (rasconn<C> *)((BYTE *)buf + (size_t)i * esz);
@@ -968,7 +973,8 @@ static WINAPI DWORD tt_RasEnumEntriesA(const char *reserved, const char *book, r
 /* no device: RASDEVINFO has one size; a buffer smaller than the structure is ERROR_INVALID_SIZE (Vista and later) */
 template <typename C> static DWORD enum_devices(rasdevinfo<C> *d, DWORD *cb, DWORD *n)
 {
-    if (!cb || !n) return ERROR_INVALID_PARAMETER;
+    if (!cb || !n || !writable(cb, sizeof *cb) || !writable(n, sizeof *n)) return ERROR_INVALID_PARAMETER;
+    if (d && !readable(d, sizeof(DWORD))) return ERROR_INVALID_SIZE;
     if (d && (d->dwSize != sizeof *d || *cb < sizeof *d)) return ERROR_INVALID_SIZE;
     *cb = 0; *n = 0;
     return 0;
