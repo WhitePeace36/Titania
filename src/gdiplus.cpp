@@ -450,8 +450,8 @@ static WINAPI void tt_GdiplusShutdown(ULONG_PTR)
 }
 static WINAPI GpStatus tt_GdiplusNotificationHook(ULONG_PTR *token) { return notification_hook(token); }
 static WINAPI void tt_GdiplusNotificationUnhook(ULONG_PTR) {}
-static WINAPI void *tt_GdipAlloc(SIZE_T n) { if (!gp_initialized()) return nullptr; return malloc(n ? n : 1); }
-static WINAPI void tt_GdipFree(void *p) { free(p); }
+static WINAPI void *tt_GdipAlloc(SIZE_T n) { if (!gp_initialized()) return nullptr; return tt_heap_alloc(n ? n : 1, false); }
+static WINAPI void tt_GdipFree(void *p) { tt_heap_free(p); }
 
 /* ================================================================== creating and loading */
 static WINAPI GpStatus tt_GdipCreateBitmapFromScan0(INT w, INT h, INT stride, PixelFormat fmt, BYTE *scan0, GpBitmap **out)

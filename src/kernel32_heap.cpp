@@ -464,11 +464,12 @@ static void xh_consolidate(xheap *h);
 /* a chunk of `need` bytes from the heap itself, under its lock; NULL when there is no room.
  * Writes [n, xheap_magic(p)] before releasing h->lock so concurrent HeapValidate(h, 0, NULL)
  * never observes an in-use large chunk with zero magic. */
-__attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n)
+__attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n, bool *fresh_out = NULL)
 {
     unsigned b = xh_bin(need);
     xh_held taken = xh_enter(h);
     xchunk *c = NULL;
+    bool fresh = false;
     if (__atomic_load_n(&h->given, __ATOMIC_RELAXED)) xh_take_given(h);
     if (need < 1024 && (c = h->fast[need >> 4])) {   /* a freed chunk of this size, as it was */
         h->fast[need >> 4] = xh_nextf(c); h->nfast--;
@@ -476,6 +477,7 @@ __attribute__((noinline)) static xchunk *xh_take(xheap *h, size_t need, size_t n
         ((size_t *)p)[-2] = n;
         __atomic_store_n(&((size_t *)p)[-1], xheap_magic(p), __ATOMIC_RELEASE);
         xh_leave(h, taken);
+        if (fresh_out) *fresh_out = false;
         return c;
     }
 search:
@@ -495,7 +497,7 @@ search:
     if (!c) { int nb = xh_next_bin(h, b + 1); if (nb >= 0) { c = h->bins[nb]; from_bin = (unsigned)nb; } }   /* every chunk there is bigger */
     if (!c && h->nfast) { xh_consolidate(h); goto search; }
     if (!c) { c = xh_grow_commit(h, need); from_bin = XNBINS; }
-    if (!c) { c = xh_grow(h, need); from_bin = XNBINS; }
+    if (!c) { c = xh_grow(h, need); from_bin = XNBINS; fresh = (c != NULL); }
     if (!c) { xh_leave(h, taken); return NULL; }
     if (!xh_unlink(h, c)) {
         if (from_bin < XNBINS) {
@@ -503,6 +505,7 @@ search:
             h->map[from_bin / 64] &= ~(1ull << (from_bin % 64));
         }
         c = xh_grow(h, need);
+        fresh = (c != NULL);
         if (!c || !xh_unlink(h, c)) { xh_leave(h, taken); return NULL; }
     }
     if (h->spare && c == xh_first(h->spare, h)) h->spare = NULL;   /* the spare is in use again */
@@ -513,6 +516,7 @@ search:
     ((size_t *)p)[-2] = n;
     __atomic_store_n(&((size_t *)p)[-1], xheap_magic(p), __ATOMIC_RELEASE);
     xh_leave(h, taken);
+    if (fresh_out) *fresh_out = fresh;
     return c;
 }
 static inline void *xh_alloc_raw(xheap *h, size_t n, bool zero)
@@ -522,6 +526,7 @@ static inline void *xh_alloc_raw(xheap *h, size_t n, bool zero)
     xchunk *c;
     xh_tcache *t;
     uint8_t *p;
+    bool fresh = false;
     if (need < 16 * XTC_CLASSES && (t = xtc_for(h)) && (c = t->bin[need >> 4])
         && !__atomic_load_n(&h->owner, __ATOMIC_RELAXED)) {   /* this thread's cache; not while a HeapLock holds the heap */
         t->bin[need >> 4] = xh_nextf(c); t->n[need >> 4]--; t->total--;
@@ -529,10 +534,18 @@ static inline void *xh_alloc_raw(xheap *h, size_t n, bool zero)
         ((size_t *)p)[-2] = n;
         __atomic_store_n(&((size_t *)p)[-1], xheap_magic(p), __ATOMIC_RELEASE);
     } else {
-        if (!(c = xh_take(h, need, n))) return NULL;
+        if (!(c = xh_take(h, need, n, &fresh))) return NULL;
         p = (uint8_t *)c + XHDR;
     }
-    if (zero) heap_zero(p, (n + sizeof(void *) - 1) & ~(sizeof(void *) - 1));
+    if (zero) {
+        if (fresh) {
+            /* xh_grow's anonymous pages are kernel-zeroed; only xh_link wrote xh_prevf (p[0]) and the chunk end footer */
+            ((size_t *)p)[0] = 0;
+            ((size_t *)((uint8_t *)c + xh_csize(c)))[-1] = 0;
+        } else {
+            heap_zero(p, (n + sizeof(void *) - 1) & ~(sizeof(void *) - 1));
+        }
+    }
     return p;
 }
 static inline void *xh_alloc(xheap *h, size_t n, bool zero)

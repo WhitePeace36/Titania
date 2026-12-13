@@ -68,6 +68,23 @@ void period_ref(UINT p, bool begin)
     ((period_t)tt_builtin_lookup("winmm", begin ? "timeBeginPeriod" : "timeEndPeriod"))(p);
 }
 
+bool cb_executable(const void *p)
+{
+    if (!p) return false;
+    struct {
+        void *BaseAddress, *AllocationBase;
+        DWORD AllocationProtect;
+#ifdef __x86_64__
+        WORD PartitionId, Pad;
+#endif
+        SIZE_T RegionSize;
+        DWORD State, Protect, Type;
+    } mbi{};
+    DWORD err = 0;
+    return tt_virtual_query(p, &mbi, sizeof(mbi), &err) >= sizeof(mbi) &&
+           mbi.State == 0x1000u && (mbi.Protect & 0xF0u) && !(mbi.Protect & 0x100u);
+}
+
 DWORD WINAPI timer_thread(void *)
 {
     auto set_event = k32<BOOL (WINAPI *)(HANDLE)>("SetEvent"), pulse_event = k32<BOOL (WINAPI *)(HANDLE)>("PulseEvent");
@@ -100,12 +117,20 @@ DWORD WINAPI timer_thread(void *)
         bool hold_cb = fn && (t.flags & TIME_KILL_SYNCHRONOUS);
         if (hold_cb) pthread_mutex_lock(&cb_lock);
         pthread_mutex_unlock(&lock);
+        bool bad_cb = false;
         if (t.flags & TIME_CALLBACK_EVENT_SET) set_event((HANDLE)t.func);
         else if (t.flags & TIME_CALLBACK_EVENT_PULSE) pulse_event((HANDLE)t.func);
-        else ((timecb_t)t.func)(t.id, 0, t.user, 0, 0);
+        else if (cb_executable(t.func)) ((timecb_t)t.func)(t.id, 0, t.user, 0, 0);
+        else bad_cb = true;
         if (hold_cb) pthread_mutex_unlock(&cb_lock);
         pthread_mutex_lock(&lock);
-        if (!(t.flags & TIME_PERIODIC) && !fn) { pthread_mutex_unlock(&lock); period_ref(t.period, false); pthread_mutex_lock(&lock); }
+        if (bad_cb && next->id == t.id) {
+            UINT p = next->period;
+            next->id = 0; next->period = 0; next->firing = false;
+            pthread_mutex_unlock(&lock);
+            period_ref(p, false);
+            pthread_mutex_lock(&lock);
+        } else if (!(t.flags & TIME_PERIODIC) && !fn) { pthread_mutex_unlock(&lock); period_ref(t.period, false); pthread_mutex_lock(&lock); }
         else if (!(t.flags & TIME_PERIODIC) && next->id == t.id) {   /* not killed by its callback (which released it) */
             UINT p = next->period;
             next->id = 0; next->period = 0; next->firing = false;
@@ -122,6 +147,9 @@ DWORD WINAPI timer_thread(void *)
 static WINAPI UINT tt_timeSetEvent(UINT delay, UINT resolution, void *func, DWORD_PTR user, UINT flags)
 {
     if (delay < MIN_DELAY || delay > MAX_DELAY) return 0;
+    if ((flags & ~(TIME_PERIODIC | TIME_CALLBACK_EVENT_SET | TIME_CALLBACK_EVENT_PULSE | TIME_KILL_SYNCHRONOUS)) ||
+        (flags & (TIME_CALLBACK_EVENT_SET | TIME_CALLBACK_EVENT_PULSE)) == (TIME_CALLBACK_EVENT_SET | TIME_CALLBACK_EVENT_PULSE))
+        return 0;
     if (!func && !(flags & (TIME_CALLBACK_EVENT_SET | TIME_CALLBACK_EVENT_PULSE))) return 0;
     UINT period = resolution < 1 ? 1 : resolution > delay ? delay : resolution;
     if (period >= 16) period = 0;   /* coarser than the default tick: changes nothing */

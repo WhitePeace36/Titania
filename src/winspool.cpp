@@ -105,6 +105,7 @@ struct cups_dest_ { char *name, *instance; int is_default; int num_options; cups
 struct cups_api {
     int (*GetDests)(cups_dest_ **);
     void (*FreeDests)(int, cups_dest_ *);
+    int (*EnumDests)(unsigned, int, int *, unsigned, unsigned, int (*)(void *, unsigned, cups_dest_ *), void *);
     const char *(*GetOption)(const char *, int, cups_option_ *);
     int (*PrintFile)(const char *, const char *, const char *, int, cups_option_ *);
     const char *(*LastErrorString)(void);
@@ -124,12 +125,38 @@ const cups_api *cups()
     if (!h) return nullptr;
     api.GetDests = (int (*)(cups_dest_ **))dlsym(h, "cupsGetDests");
     api.FreeDests = (void (*)(int, cups_dest_ *))dlsym(h, "cupsFreeDests");
+    api.EnumDests = (int (*)(unsigned, int, int *, unsigned, unsigned, int (*)(void *, unsigned, cups_dest_ *), void *))dlsym(h, "cupsEnumDests");
     api.GetOption = (const char *(*)(const char *, int, cups_option_ *))dlsym(h, "cupsGetOption");
     api.PrintFile = (int (*)(const char *, const char *, const char *, int, cups_option_ *))dlsym(h, "cupsPrintFile");
     api.LastErrorString = (const char *(*)(void))dlsym(h, "cupsLastErrorString");
     if (!api.GetDests || !api.FreeDests || !api.GetOption || !api.PrintFile) { dlclose(h); return nullptr; }
     state = 1;
     return &api;
+}
+void push_cups_dest(const cups_api *c, const cups_dest_ &dest, std::vector<cups_queue> &cache)
+{
+    cups_queue q;
+    q.queue = dest.name ? dest.name : "";
+    if (q.queue.empty()) return;
+    std::string shown = q.queue;
+    if (dest.instance) { shown += "/"; shown += dest.instance; }
+    q.d.name = from_u8(shown.c_str());
+    auto opt = [&](const char *k) { const char *v = c->GetOption(k, dest.num_options, dest.options); return v ? v : ""; };
+    q.d.comment = from_u8(opt("printer-info"));
+    q.d.location = from_u8(opt("printer-location"));
+    q.d.driver = from_u8(*opt("printer-make-and-model") ? opt("printer-make-and-model") : "CUPS");
+    q.d.port = from_u8(("cups:" + q.queue).c_str());
+    int st = atoi(opt("printer-state"));
+    q.d.status = st == 5 ? 0x1 /* PRINTER_STATUS_PAUSED */ : st == 4 ? 0x400 /* PRINTER_STATUS_PRINTING */ : 0;
+    q.d.is_default = dest.is_default != 0;
+    unsigned long type = strtoul(opt("printer-type"), nullptr, 0);
+    if (*opt("printer-type")) { q.color = type & 0x4 /* CUPS_PRINTER_COLOR */; q.duplex = type & 0x8 /* CUPS_PRINTER_DUPLEX */; }
+    const char *media = opt("media");
+    for (size_t f = 0; *media && f < sizeof(forms) / sizeof(forms[0]); f++) {
+        tt::U8 short_name((const WCHAR *)forms[f].name);
+        if (!strcasecmp(media, pwg_media[f]) || (short_name.c_str() && !strcasecmp(media, short_name.c_str()))) q.paper = forms[f].id;
+    }
+    cache.push_back(q);
 }
 /* the queues, asked again at most every 3 s */
 std::vector<cups_queue> cups_queues()
@@ -144,33 +171,19 @@ std::vector<cups_queue> cups_queues()
     if (!cache_p) cache_p = new std::vector<cups_queue>();
     std::vector<cups_queue> &cache = *cache_p;
     cache.clear();
-    cups_dest_ *d = nullptr;
-    int n = c->GetDests(&d);
-    for (int i = 0; i < n; i++) {
-        cups_queue q;
-        q.queue = d[i].name ? d[i].name : "";
-        if (q.queue.empty()) continue;
-        std::string shown = q.queue;
-        if (d[i].instance) { shown += "/"; shown += d[i].instance; }
-        q.d.name = from_u8(shown.c_str());
-        auto opt = [&](const char *k) { const char *v = c->GetOption(k, d[i].num_options, d[i].options); return v ? v : ""; };
-        q.d.comment = from_u8(opt("printer-info"));
-        q.d.location = from_u8(opt("printer-location"));
-        q.d.driver = from_u8(*opt("printer-make-and-model") ? opt("printer-make-and-model") : "CUPS");
-        q.d.port = from_u8(("cups:" + q.queue).c_str());
-        int st = atoi(opt("printer-state"));
-        q.d.status = st == 5 ? 0x1 /* PRINTER_STATUS_PAUSED */ : st == 4 ? 0x400 /* PRINTER_STATUS_PRINTING */ : 0;
-        q.d.is_default = d[i].is_default != 0;
-        unsigned long type = strtoul(opt("printer-type"), nullptr, 0);
-        if (*opt("printer-type")) { q.color = type & 0x4 /* CUPS_PRINTER_COLOR */; q.duplex = type & 0x8 /* CUPS_PRINTER_DUPLEX */; }
-        const char *media = opt("media");
-        for (size_t f = 0; *media && f < sizeof(forms) / sizeof(forms[0]); f++) {
-            tt::U8 short_name((const WCHAR *)forms[f].name);
-            if (!strcasecmp(media, pwg_media[f]) || (short_name.c_str() && !strcasecmp(media, short_name.c_str()))) q.paper = forms[f].id;
-        }
-        cache.push_back(q);
+    if (c->EnumDests) {
+        /* Skip 1 s mDNS/Avahi browse by masking out CUPS_PRINTER_DISCOVERED (0x1000000); local/configured queues return in <1 ms. */
+        struct EnumCtx { const cups_api *c; std::vector<cups_queue> *cache; } ctx{ c, &cache };
+        c->EnumDests(0, 500, nullptr, 0, 0x1000000u, [](void *ud, unsigned, cups_dest_ *dest) -> int {
+            if (dest) { auto *ctx_ = (EnumCtx *)ud; push_cups_dest(ctx_->c, *dest, *ctx_->cache); }
+            return 1;
+        }, &ctx);
+    } else {
+        cups_dest_ *d = nullptr;
+        int n = c->GetDests(&d);
+        for (int i = 0; i < n; i++) push_cups_dest(c, d[i], cache);
+        if (d) c->FreeDests(n, d);
     }
-    if (d) c->FreeDests(n, d);
     when = now;
     return cache;
 }

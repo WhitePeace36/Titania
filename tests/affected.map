@@ -1241,3 +1241,13 @@ src/msi_package.cpp       ^(msi|msi_patch|wave_884)\b
 src/crypt_keys.cpp        ^(crypt32|wave_884)\b
 src/crypt_cmsg_param.cpp  ^(crypt32|wave_884)\b
 src/crypt_msg.cpp         ^(crypt32|wintrust_cryptnet|wave_884)\b
+
+tests/wave_886a.c         ^wave_886a\b
+src/kernel32_heap.cpp     ^(heapexec|k32conf_584|wave_886a)\b
+src/winspool.cpp          ^(printing|p3_ui_print_449|wave_886a)\b
+src/winmm_driver.cpp      ^(winmm|wave_886a)\b
+src/winmm_timer.cpp       ^(winmm|wave_883|wave_886a)\b
+src/gdiplus.cpp           ^(gdiplus|gdiplusext|wave_886a)\b
+src/gdiplus_path.cpp      ^(gdiplus|gdiplusext|wave_886a)\b
+src/gdiplus_draw.cpp      ^(gdiplus|gdiplusext|wave_886a)\b
+src/gdiplus_brush.cpp     ^(gdiplus|gdiplusext|wave_886a)\b

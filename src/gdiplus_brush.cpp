@@ -298,26 +298,26 @@ static WINAPI GpStatus tt_GdipScalePenTransform(GpPen *p, REAL x, REAL y, INT or
 static WINAPI GpStatus tt_GdipRotatePenTransform(GpPen *p, REAL a, INT order) { return p ? xform_op(p->xform, rotation(a), order) : InvalidParameter; }
 static WINAPI GpStatus tt_GdipSetPenCompoundArray(GpPen *p, const REAL *a, INT n)
 {
-    if (!p || !a || n < 2 || (n & 1)) return InvalidParameter;
+    if (!gp_obj_valid(p, GP_KIND_PEN) || !a || n < 2 || (n & 1)) return InvalidParameter;
     for (INT i = 0; i < n; i++)
         if (!(a[i] >= 0 && a[i] <= 1) || (i && a[i] < a[i - 1])) return InvalidParameter;
     p->compound.assign(a, a + n);
     return Ok;
 }
-static WINAPI GpStatus tt_GdipGetPenCompoundCount(GpPen *p, INT *n) { if (!p || !n) return InvalidParameter; *n = (INT)p->compound.size(); return Ok; }
+static WINAPI GpStatus tt_GdipGetPenCompoundCount(GpPen *p, INT *n) { if (!gp_obj_valid(p, GP_KIND_PEN) || !n) return InvalidParameter; *n = (INT)p->compound.size(); return Ok; }
 static WINAPI GpStatus tt_GdipGetPenCompoundArray(GpPen *p, REAL *a, INT n)
 {
-    if (!p || !a || (n > 0 && (size_t)n > p->compound.size())) return InvalidParameter;
+    if (!gp_obj_valid(p, GP_KIND_PEN) || !a || (n > 0 && (size_t)n > p->compound.size())) return InvalidParameter;
     if (n > 0) memcpy(a, p->compound.data(), (size_t)n * sizeof(REAL));
     return Ok;
 }
 /* PenType: the brush types (SolidColor 0 .. LinearGradient 4) */
-static WINAPI GpStatus tt_GdipGetPenFillType(GpPen *p, INT *t) { if (!p || !t) return InvalidParameter; *t = p->brush.type; return Ok; }
+static WINAPI GpStatus tt_GdipGetPenFillType(GpPen *p, INT *t) { if (!gp_obj_valid(p, GP_KIND_PEN) || !t) return InvalidParameter; *t = p->brush.type; return Ok; }
 static WINAPI GpStatus tt_GdipGetPenBrushFill(GpPen *p, GpBrush **out)
 {
     if (!out) return InvalidParameter;
     *out = nullptr;
-    if (!p) return InvalidParameter;
+    if (!gp_obj_valid(p, GP_KIND_PEN)) return InvalidParameter;
     GpBrush *b = new (std::nothrow) GpBrush(p->brush);
     if (!b) return OutOfMemory;
     gp_obj_reg(b, GP_KIND_BRUSH);

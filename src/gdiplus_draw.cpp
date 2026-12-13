@@ -1677,7 +1677,7 @@ static WINAPI GpStatus tt_GdipSetPenWidth(GpPen *p, REAL w) { if (!p) return Inv
 static WINAPI GpStatus tt_GdipGetPenUnit(GpPen *p, INT *u) { if (!p || !u) return InvalidParameter; *u = p->unit; return Ok; }
 static WINAPI GpStatus tt_GdipGetPenColor(GpPen *p, ARGB *c) { if (!p || !c) return InvalidParameter; if (p->brush.type != BrushTypeSolidColor) return NotImplemented; *c = p->brush.color; return Ok; }
 static WINAPI GpStatus tt_GdipSetPenColor(GpPen *p, ARGB c) { if (!p) return InvalidParameter; if (p->brush.type != BrushTypeSolidColor) return NotImplemented; p->brush.color = c; return Ok; }
-static WINAPI GpStatus tt_GdipSetPenBrushFill(GpPen *p, GpBrush *b) { if (!p || !b) return InvalidParameter; p->brush = *b; return Ok; }
+static WINAPI GpStatus tt_GdipSetPenBrushFill(GpPen *p, GpBrush *b) { if (!gp_obj_valid(p, GP_KIND_PEN) || !gp_obj_valid(b, GP_KIND_BRUSH)) return InvalidParameter; p->brush = *b; return Ok; }
 static WINAPI GpStatus tt_GdipSetPenDashStyle(GpPen *p, INT s)
 {
     if (!p || s < DashStyleSolid || s > DashStyleCustom) return InvalidParameter;
@@ -1700,7 +1700,7 @@ static size_t pen_dashes(const GpPen *p, const REAL **out)
 }
 static WINAPI GpStatus tt_GdipSetPenDashArray(GpPen *p, const REAL *d, INT n)
 {
-    if (!p || !d || n <= 0) return InvalidParameter;
+    if (!gp_obj_valid(p, GP_KIND_PEN) || !d || n <= 0) return InvalidParameter;
     for (INT i = 0; i < n; i++) if (!(d[i] > 0) || !isfinite(d[i])) return InvalidParameter;   /* Windows: 0 and negative entries */
     p->custom_dash.assign(d, d + n);
     p->dash_style = DashStyleCustom;
@@ -1759,14 +1759,14 @@ static WINAPI GpStatus tt_GdipSetPenMiterLimit(GpPen *p, REAL v)
 static WINAPI GpStatus tt_GdipGetPenMiterLimit(GpPen *p, REAL *v) { if (!p || !v) return InvalidParameter; *v = p->miter_limit; return Ok; }
 static WINAPI GpStatus tt_GdipSetPenCustomStartCap(GpPen *p, GpCustomLineCap *c)
 {
-    if (!p || !c) return InvalidParameter;
+    if (!gp_obj_valid(p, GP_KIND_PEN) || !gp_obj_valid(c, GP_KIND_CAP)) return InvalidParameter;
     p->custom_start = std::make_shared<const GpCustomLineCap>(*c);   /* the pen's own copy */
     p->start_cap = LineCapCustom;
     return Ok;
 }
 static WINAPI GpStatus tt_GdipSetPenCustomEndCap(GpPen *p, GpCustomLineCap *c)
 {
-    if (!p || !c) return InvalidParameter;
+    if (!gp_obj_valid(p, GP_KIND_PEN) || !gp_obj_valid(c, GP_KIND_CAP)) return InvalidParameter;
     p->custom_end = std::make_shared<const GpCustomLineCap>(*c);
     p->end_cap = LineCapCustom;
     return Ok;
@@ -1780,12 +1780,12 @@ static GpStatus get_custom(const std::shared_ptr<const GpCustomLineCap> &have, G
     *out = c;   /* a copy the caller deletes */
     return Ok;
 }
-static WINAPI GpStatus tt_GdipGetPenCustomStartCap(GpPen *p, GpCustomLineCap **c) { if (!p || !c) return InvalidParameter; return get_custom(p->custom_start, c); }
-static WINAPI GpStatus tt_GdipGetPenCustomEndCap(GpPen *p, GpCustomLineCap **c) { if (!p || !c) return InvalidParameter; return get_custom(p->custom_end, c); }
+static WINAPI GpStatus tt_GdipGetPenCustomStartCap(GpPen *p, GpCustomLineCap **c) { if (!gp_obj_valid(p, GP_KIND_PEN) || !c) return InvalidParameter; return get_custom(p->custom_start, c); }
+static WINAPI GpStatus tt_GdipGetPenCustomEndCap(GpPen *p, GpCustomLineCap **c) { if (!gp_obj_valid(p, GP_KIND_PEN) || !c) return InvalidParameter; return get_custom(p->custom_end, c); }
 static WINAPI GpStatus tt_GdipCreateCustomLineCap(GpPath *fill, GpPath *stroke, INT base, REAL inset, GpCustomLineCap **out)
 {
     if (!gp_initialized()) return GdiplusNotInitialized;
-    if (!out || (!fill && !stroke) || (!basic_cap(base) && base != LineCapCustom) || !isfinite(inset)) return InvalidParameter;
+    if (!out || (!fill && !stroke) || (fill && !gp_obj_valid(fill, GP_KIND_PATH)) || (stroke && !gp_obj_valid(stroke, GP_KIND_PATH)) || (!basic_cap(base) && base != LineCapCustom) || !isfinite(inset)) return InvalidParameter;
     *out = nullptr;
     if (!stroke && fill && !fill->pts.empty()) {
         REAL minx = fill->pts[0].X, maxx = fill->pts[0].X;

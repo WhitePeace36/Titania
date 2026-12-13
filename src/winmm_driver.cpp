@@ -214,6 +214,22 @@ static WINAPI BOOL tt_DriverCallback(DWORD_PTR cb, DWORD flags, HANDLE dev, DWOR
 }
 
 /* mmTask: a driver's worker thread that sleeps in mmTaskBlock until mmTaskSignal (a WM_USER thread message) */
+static bool task_cb_executable(const void *p)
+{
+    if (!p) return false;
+    struct {
+        void *BaseAddress, *AllocationBase;
+        DWORD AllocationProtect;
+#ifdef __x86_64__
+        WORD PartitionId, Pad;
+#endif
+        SIZE_T RegionSize;
+        DWORD State, Protect, Type;
+    } mbi{};
+    DWORD err = 0;
+    return tt_virtual_query(p, &mbi, sizeof(mbi), &err) >= sizeof(mbi) &&
+           mbi.State == 0x1000u && (mbi.Protect & 0xF0u) && !(mbi.Protect & 0x100u);
+}
 struct TaskStart { void (CDECL *cb)(DWORD_PTR); DWORD_PTR inst; HANDLE ready; };   /* TASKCALLBACK is cdecl (mmddk.h) */
 static WINAPI DWORD task_main(void *p)
 {
@@ -222,6 +238,7 @@ static WINAPI DWORD task_main(void *p)
     /* the message queue exists before mmTaskCreate returns: a signal sent right after is not lost */
     api<BOOL (WINAPI *)(void *, HANDLE, UINT, UINT, UINT)>("user32", "PeekMessageW")(msg, nullptr, 0, 0, 0 /* PM_NOREMOVE */);
     K32(BOOL (WINAPI *)(HANDLE), "SetEvent")(s.ready);
+    if (!task_cb_executable((const void *)s.cb)) return 0;
     DWORD code = 0;
     tt_seh_guard([](void *arg) { TaskStart *ts = (TaskStart *)arg; ts->cb(ts->inst); }, &s, nullptr, nullptr, &code);
     return 0;
