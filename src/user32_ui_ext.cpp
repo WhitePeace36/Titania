@@ -150,16 +150,18 @@ static WINAPI BOOL tt_AnyPopup(void)
 
 static WINAPI UINT tt_ArrangeIconicWindows(HWND hWnd)
 {
+    typedef HWND (WINAPI *gdw_t)(void);
     typedef BOOL (WINAPI *gcr_t)(HWND, RECT *);
     typedef BOOL (WINAPI *ecw_t)(HWND, BOOL (WINAPI *)(HWND, LPARAM), LPARAM);
     typedef BOOL (WINAPI *swp_t)(HWND, HWND, int, int, int, int, UINT);
     typedef int (WINAPI *gsm_t)(int);
-    static void *s2, *s3, *s4, *s5;
+    static void *s1, *s2, *s3, *s4, *s5;
+    auto pGdw = u_fn<gdw_t>(&s1, "user32", "GetDesktopWindow");
     auto pGcr = u_fn<gcr_t>(&s2, "user32", "GetClientRect");
     auto pEcw = u_fn<ecw_t>(&s3, "user32", "EnumChildWindows");
     auto pSwp = u_fn<swp_t>(&s4, "user32", "SetWindowPos");
     auto pGsm = u_fn<gsm_t>(&s5, "user32", "GetSystemMetrics");
-    if (!tt_window_get(hWnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (!hWnd || (!tt_window_get(hWnd) && (!pGdw || hWnd != pGdw()))) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     if (!pGcr || !pEcw || !pSwp) return 0;
     RECT cr = {};
     pGcr(hWnd, &cr);
@@ -226,8 +228,9 @@ static WINAPI WORD tt_CascadeWindows(HWND hwndParent, UINT wHow, const RECT *lpR
     auto pGcr = u_fn<gcr_t>(&s2, "user32", "GetClientRect");
     auto pSwp = u_fn<swp_t>(&s3, "user32", "SetWindowPos");
     auto pGsm = u_fn<gsm_t>(&s4, "user32", "GetSystemMetrics");
-    if (!hwndParent && pGdw) hwndParent = pGdw();
-    else if (hwndParent && !tt_window_get(hwndParent)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    HWND desk = pGdw ? pGdw() : nullptr;
+    if (!hwndParent) hwndParent = desk;
+    else if (hwndParent != desk && !tt_window_get(hwndParent)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     RECT rc = { 0, 0, 800, 600 };
     if (lpRect && tt_mem_readable(lpRect, sizeof(RECT))) rc = *lpRect;
     else if (pGcr) pGcr(hwndParent, &rc);
@@ -257,8 +260,9 @@ static WINAPI WORD tt_TileWindows(HWND hwndParent, UINT wHow, const RECT *lpRect
     auto pGdw = u_fn<gdw_t>(&s1, "user32", "GetDesktopWindow");
     auto pGcr = u_fn<gcr_t>(&s2, "user32", "GetClientRect");
     auto pSwp = u_fn<swp_t>(&s3, "user32", "SetWindowPos");
-    if (!hwndParent && pGdw) hwndParent = pGdw();
-    else if (hwndParent && !tt_window_get(hwndParent)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    HWND desk = pGdw ? pGdw() : nullptr;
+    if (!hwndParent) hwndParent = desk;
+    else if (hwndParent != desk && !tt_window_get(hwndParent)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     RECT rc = { 0, 0, 800, 600 };
     if (lpRect && tt_mem_readable(lpRect, sizeof(RECT))) rc = *lpRect;
     else if (pGcr) pGcr(hwndParent, &rc);

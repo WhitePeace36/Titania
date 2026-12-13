@@ -953,6 +953,7 @@ static WINAPI BOOL tt_IsWindowVisible(HWND h)
 }
 static WINAPI BOOL tt_IsWindowEnabled(HWND h)
 {
+    if (h == tt_GetDesktopWindow()) return TRUE;
     tt_window *w = tt_window_get(h); tt_xwin_info xi;
     if (!w) { if (foreign(h, &xi)) return xi.enabled; tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
     return w->enabled;
@@ -990,18 +991,21 @@ WINAPI BOOL tt_user32::tt_EnableWindow(HWND h, BOOL e)
 }
 static WINAPI BOOL tt_IsIconic(HWND h)
 {
+    if (h == tt_GetDesktopWindow()) return FALSE;
     tt_window *w = tt_window_get(h); tt_xwin_info xi;
     if (!w) { if (foreign(h, &xi)) return xi.iconic; tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
     return w->minimized;
 }
 static WINAPI BOOL tt_IsZoomed(HWND h)
 {
+    if (h == tt_GetDesktopWindow()) return FALSE;
     tt_window *w = tt_window_get(h); tt_xwin_info xi;
     if (!w) { if (foreign(h, &xi)) return xi.zoomed; tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
     return w->maximized && !w->minimized;   /* (maximized: restore-to-maximized while minimized) */
 }
 static WINAPI BOOL tt_IsWindowUnicode(HWND h)
 {
+    if (h == tt_GetDesktopWindow()) return TRUE;
     tt_window *w = tt_window_get(h); tt_xwin_info xi;
     if (!w) { if (foreign(h, &xi)) return xi.unicode; tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
     return w->proc_unicode;
@@ -1355,7 +1359,7 @@ static WINAPI BOOL tt_EnumThreadWindows(DWORD tid, wndenum_fn fn, LPARAM lp)
 }
 static WINAPI BOOL tt_EnumChildWindows(HWND p, wndenum_fn fn, LPARAM lp)
 {
-    if (!p) return tt_EnumWindows(fn, lp);
+    if (!p || p == tt_GetDesktopWindow()) return tt_EnumWindows(fn, lp);
     std::vector<HWND> list;
     if (tt_window_get(p)) {
         pthread_mutex_lock(&win_lock); descendants(p, list); pthread_mutex_unlock(&win_lock);

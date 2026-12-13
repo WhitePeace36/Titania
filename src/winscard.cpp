@@ -23,7 +23,6 @@
 #include <set>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -276,7 +275,6 @@ static ULONG_PTR g_next_card = 0x53480001u;
 static uint64_t g_db_generation = 1;
 
 static std::unordered_map<SCARDCONTEXT_, ContextObj *> g_contexts;
-static std::unordered_set<SCARDCONTEXT_> g_released_contexts;
 static std::unordered_map<SCARDHANDLE_, CardHandleObj *> g_cards;
 static std::unordered_map<void *, SCARDCONTEXT_> g_auto_allocs;
 static std::set<std::string> g_reader_groups;
@@ -305,7 +303,7 @@ static bool context_valid_locked(SCARDCONTEXT_ h, bool allow_null)
 
 static LONG context_invalid_err_locked(SCARDCONTEXT_ h)
 {
-    return (h != 0 && g_released_contexts.count(h)) ? SCARD_E_INVALID_HANDLE_ : (LONG)ERROR_INVALID_HANDLE;
+    return (h >= 0x53430001u && h < g_next_ctx) ? SCARD_E_INVALID_HANDLE_ : (LONG)ERROR_INVALID_HANDLE;
 }
 
 static void notify_all_waiters_locked(void)
@@ -957,7 +955,6 @@ static LONG WINAPI tt_SCardReleaseContext(SCARDCONTEXT_ hContext)
     ctx->alive = false;
     ctx->cancelled = true;
     g_contexts.erase(it);
-    g_released_contexts.insert(hContext);
     if (ctx->waiting > 0)
         pthread_cond_broadcast(&ctx->cv);
     else

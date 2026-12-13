@@ -1020,8 +1020,7 @@ static WINAPI LONG tt_lineGetAppPriorityA(const char *app, DWORD mm, void *ext, 
     if (!tapi_str_ok_a(app) || !p || !tt_mem_writable(p, sizeof(*p))) return LINEERR_INVALPOINTER_;
     tt_set_last_error(0);
     if (rm == 0) return LINEERR_INVALREQUESTMODE_;
-    if (mm == 0 || (mm & 0x7F000000u)) return (mm & 0x7F000000u) ? LINEERR_INVALPOINTER_ : LINEERR_INVALMEDIAMODE_;
-    return LINEERR_INVALMEDIAMODE_;
+    return (mm & 0x7F000000u) ? LINEERR_INVALPOINTER_ : LINEERR_INVALMEDIAMODE_;
 }
 static WINAPI LONG tt_lineGetCallInfoA(HCALL_ c, void *info) { (void)c; return line_get_struct_stub(info, 12, LINEERR_INVALCALLHANDLE_); }
 static WINAPI LONG tt_lineGetCallInfoW(HCALL_ c, void *info) { (void)c; return line_get_struct_stub(info, 12, LINEERR_INVALCALLHANDLE_); }
@@ -1074,7 +1073,7 @@ static WINAPI LONG tt_lineHold(HCALL_ c) { (void)c; return line_dispatch_err(LIN
 static WINAPI LONG tt_lineMonitorDigits(HCALL_ c, DWORD m) { (void)c; (void)m; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
 static WINAPI LONG tt_lineMonitorMedia(HCALL_ c, DWORD m) { (void)c; (void)m; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
 static WINAPI LONG tt_lineMonitorTones(HCALL_ c, void *tl, DWORD n)
-{ (void)c; tt_set_last_error(0); if (n && (!tl || !tt_mem_readable(tl, (size_t)n * 4u))) return LINEERR_INVALPOINTER_; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
+{ (void)c; tt_set_last_error(0); if (n && (n > 0x10000u || !tl || !tt_mem_readable(tl, (size_t)n * 4u))) return LINEERR_INVALPOINTER_; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
 static WINAPI LONG tt_lineParkA(HCALL_ c, DWORD m, const char *da, void *na)
 { (void)c; (void)da; (void)na; if (m != 1u && m != 2u) return LINEERR_INVALPARKMODE_; return line_dispatch_err(LINEERR_INVALCALLHANDLE_); }
 static WINAPI LONG tt_linePickupA(HLINE_ l, DWORD a, HCALL_ *c, const char *da, const char *gid)

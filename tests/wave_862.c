@@ -30,6 +30,7 @@ static void test_tapi32(void)
     typedef LONG (WINAPI *fn_lineGetCountry)(DWORD, DWORD, void *);
     typedef LONG (WINAPI *fn_lineGetStatusMessages)(DWORD, DWORD *, DWORD *);
     typedef LONG (WINAPI *fn_lineParkW)(DWORD, DWORD, LPCWSTR, void *);
+    typedef LONG (WINAPI *fn_lineMonitorTones)(DWORD, void *, DWORD);
     typedef LONG (WINAPI *fn_lineSetCurrentLocation)(DWORD, DWORD);
     typedef LONG (WINAPI *fn_lineInitExW)(DWORD *, HINSTANCE, void *, LPCWSTR, DWORD *, DWORD *, void *);
     typedef LONG (WINAPI *fn_phoneClose)(DWORD);
@@ -44,6 +45,7 @@ static void test_tapi32(void)
     fn_lineGetCountry pLineGetCountryW = (fn_lineGetCountry)GetProcAddress(hm, "lineGetCountryW");
     fn_lineGetStatusMessages pLineGetSM = (fn_lineGetStatusMessages)GetProcAddress(hm, "lineGetStatusMessages");
     fn_lineParkW pLineParkW = (fn_lineParkW)GetProcAddress(hm, "lineParkW");
+    fn_lineMonitorTones pLineMonTones = (fn_lineMonitorTones)GetProcAddress(hm, "lineMonitorTones");
     fn_lineSetCurrentLocation pLineSetLoc = (fn_lineSetCurrentLocation)GetProcAddress(hm, "lineSetCurrentLocation");
     fn_lineInitExW pLineInitExW = (fn_lineInitExW)GetProcAddress(hm, "lineInitializeExW");
     fn_phoneClose pPhoneClose = (fn_phoneClose)GetProcAddress(hm, "phoneClose");
@@ -85,6 +87,9 @@ static void test_tapi32(void)
     CHECK((DWORD)pLineGetSM(0, &d, &d) == 0x80000035u, "lineGetStatusMessages aliased ptrs");
     CHECK((DWORD)pPhoneGetRing(0, &d, &d) == 0x90000015u, "phoneGetRing aliased ptrs");
     CHECK((DWORD)pLineParkW(0, 0, NULL, NULL) == 0x80000034u, "lineParkW mode=0 -> INVALPARKMODE");
+    if (pLineMonTones)
+        CHECK((DWORD)pLineMonTones(0, (void *)(ULONG_PTR)0x12345000u, 0x40000000u) == 0x80000035u,
+              "lineMonitorTones overflow n=0x40000000 -> INVALPOINTER");
     CHECK((DWORD)pPhoneSetHS(0, 0, 0) == 0x9000000fu, "phoneSetHookSwitch dev=0 -> INVALHOOKSWITCHDEV");
     CHECK((DWORD)pLineSetLoc(0, 0) == 0x8000000eu, "lineSetCurrentLocation(0,0) -> INIFILECORRUPT");
     CHECK((DWORD)pLineSetLoc(0, 99) == 0x8000002Du, "lineSetCurrentLocation(0,99) -> INVALLOCATION");
@@ -240,6 +245,18 @@ static void test_user32(void)
     SetLastError(SENTINEL); CHECK(!IsIconic(bad_w) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE, "IsIconic(bad) -> 0x578");
     SetLastError(SENTINEL); CHECK(!IsZoomed(bad_w) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE, "IsZoomed(bad) -> 0x578");
     SetLastError(SENTINEL); CHECK(!IsWindowUnicode(bad_w) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE, "IsWindowUnicode(bad) -> 0x578");
+
+    /* GetDesktopWindow() must NOT be rejected with ERROR_INVALID_WINDOW_HANDLE */
+    HWND desk = GetDesktopWindow();
+    SetLastError(SENTINEL); CHECK(IsWindowEnabled(desk) && GetLastError() == SENTINEL, "IsWindowEnabled(desktop) -> TRUE");
+    SetLastError(SENTINEL); CHECK(!IsIconic(desk) && GetLastError() == SENTINEL, "IsIconic(desktop) -> FALSE, GLE unchanged");
+    SetLastError(SENTINEL); CHECK(!IsZoomed(desk) && GetLastError() == SENTINEL, "IsZoomed(desktop) -> FALSE, GLE unchanged");
+    SetLastError(SENTINEL); CHECK(IsWindowUnicode(desk) && GetLastError() == SENTINEL, "IsWindowUnicode(desktop) -> TRUE");
+    SetLastError(SENTINEL); CHECK(ArrangeIconicWindows(desk) != 0 && GetLastError() == SENTINEL, "ArrangeIconicWindows(desktop) ok");
+    SetLastError(SENTINEL); CascadeWindows(desk, 0, NULL, 0, NULL);
+    CHECK(GetLastError() == SENTINEL, "CascadeWindows(desktop) GLE unchanged");
+    SetLastError(SENTINEL); TileWindows(desk, 0, NULL, 0, NULL);
+    CHECK(GetLastError() == SENTINEL, "TileWindows(desktop) GLE unchanged");
     SetLastError(SENTINEL); CHECK(!GetWindowRect(NULL, NULL) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE, "GetWindowRect(NULL,NULL) -> 0x578");
     SetLastError(SENTINEL); CHECK(!GetClientRect(NULL, NULL) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE, "GetClientRect(NULL,NULL) -> 0x578");
     SetLastError(SENTINEL); CHECK(!MapDialogRect(NULL, NULL) && GetLastError() == ERROR_INVALID_WINDOW_HANDLE, "MapDialogRect(NULL,NULL) -> 0x578");
