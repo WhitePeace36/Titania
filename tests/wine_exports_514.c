@@ -19,7 +19,7 @@ typedef struct { ULONG Length; HANDLE RootDirectory; USTR *ObjectName; ULONG Att
 #define ST_ACCESS_VIOLATION      ((NTSTATUS)0xC0000005)
 #define ST_INVALID_PARAMETER     ((NTSTATUS)0xC000000D)
 #define ST_BUFFER_TOO_SMALL      ((NTSTATUS)0xC0000023)
-#define ST_PROCEDURE_NOT_FOUND   ((NTSTATUS)0xC000007A)
+#define ST_PROCEDURE_NOT_FOUND   ((NTSTATUS)0xC0000139)
 
 static void *eat_find_mem(HMODULE mod, const char *target)
 {

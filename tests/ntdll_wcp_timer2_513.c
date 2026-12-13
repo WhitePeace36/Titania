@@ -637,65 +637,28 @@ static void test_utilities(void *ro_page, void *guard_page)
         }
     }
 
-    /* Pagefile-backed PAGE_READWRITE section: extend, query, map/write/read extended range */
+    /* Pagefile-backed PAGE_READWRITE section: Win11 26100 rejects NtExtendSection with STATUS_SECTION_NOT_EXTENDED */
     HANDLE hSec = NULL;
     initSz.QuadPart = 4096;
     CHECKX(fnCreateSection(&hSec, SECTION_ALL_ACCESS, NULL, &initSz, PAGE_READWRITE, SEC_COMMIT, NULL), ST_SUCCESS);
-    sz.QuadPart = -1;
-    CHECKX(fnExtendSec(hSec, &sz), ST_INVALID_PARAMETER);
-    /* Smaller / equal size -> writes current size & STATUS_SUCCESS */
-    sz.QuadPart = 1024;
-    CHECKX(fnExtendSec(hSec, &sz), ST_SUCCESS);
-    CHECKX(sz.QuadPart, 4096);
-    /* Extend to 128 KiB */
     sz.QuadPart = 131072;
-    CHECKX(fnExtendSec(hSec, &sz), ST_SUCCESS);
+    CHECKX(fnExtendSec(hSec, &sz), ST_SECTION_NOT_EXTENDED);
     CHECKX(sz.QuadPart, 131072);
-    SBI_ sbi = {}; SIZE_T qret = 0;
-    CHECKX(fnQuerySection(hSec, 0, &sbi, sizeof sbi, &qret), ST_SUCCESS);
-    CHECKX(sbi.MaximumSize, 131072);
-
-    /* Map view at 64 KiB offset (extended region), write, read back from a second view */
-    void *v1 = NULL, *v2 = NULL;
-    SIZE_T vsz1 = 65536, vsz2 = 65536;
-    LARGE_INTEGER off; off.QuadPart = 65536;
-    CHECKX(fnMapView(hSec, GetCurrentProcess(), &v1, 0, 0, &off, &vsz1, 2, 0, PAGE_READWRITE), ST_SUCCESS);
-    CHECKX(fnMapView(hSec, GetCurrentProcess(), &v2, 0, 0, &off, &vsz2, 2, 0, PAGE_READONLY), ST_SUCCESS);
-    if (v1 && v2) {
-        memset(v1, 0xA5, 4096);
-        ((DWORD *)v1)[1024] = 0x513C0DE1u;
-        CHECKX(((const BYTE *)v2)[0], 0xA5);
-        CHECKX(((const DWORD *)v2)[1024], 0x513C0DE1u);
-        CHECKX(fnUnmapView(GetCurrentProcess(), v2), ST_SUCCESS);
-        CHECKX(fnUnmapView(GetCurrentProcess(), v1), ST_SUCCESS);
-    }
-
-    /* Raw syscall + ZwExtendSection to 256 KiB */
-    pNtExtendSection rawExtendSec = (pNtExtendSection)emit_raw(9, N_EXTEND_SEC, 2);
-    sz.QuadPart = 196608;
-    CHECKX(fnZwExtendSec(hSec, &sz), ST_SUCCESS);
-    CHECKX(sz.QuadPart, 196608);
-    sz.QuadPart = 262144;
-    CHECKX(rawExtendSec(hSec, &sz), ST_SUCCESS);
-    CHECKX(sz.QuadPart, 262144);
+    sz.QuadPart = 1024;
+    CHECKX(fnExtendSec(hSec, &sz), ST_SECTION_NOT_EXTENDED);
+    CHECKX(sz.QuadPart, 1024);
     CloseHandle(hSec);
 
-    /* SEC_RESERVE section extension + commit in extended range */
+    /* SEC_RESERVE pagefile-backed section: also STATUS_SECTION_NOT_EXTENDED */
     HANDLE hResSec = NULL;
     initSz.QuadPart = 65536;
     CHECKX(fnCreateSection(&hResSec, SECTION_ALL_ACCESS, NULL, &initSz, PAGE_READWRITE, SEC_RESERVE, NULL), ST_SUCCESS);
     sz.QuadPart = 131072;
-    CHECKX(fnExtendSec(hResSec, &sz), ST_SUCCESS);
-    CHECKX(sz.QuadPart, 131072);
-    void *rv = NULL; SIZE_T rvsz = 65536; off.QuadPart = 65536;
-    CHECKX(fnMapView(hResSec, GetCurrentProcess(), &rv, 0, 0, &off, &rvsz, 2, 0, PAGE_READWRITE), ST_SUCCESS);
-    if (rv) {
-        CHECK(VirtualAlloc(rv, 4096, MEM_COMMIT, PAGE_READWRITE) == rv);
-        *(DWORD *)rv = 0x12345678u;
-        CHECKX(*(DWORD *)rv, 0x12345678u);
-        CHECKX(fnUnmapView(GetCurrentProcess(), rv), ST_SUCCESS);
-    }
+    CHECKX(fnExtendSec(hResSec, &sz), ST_SECTION_NOT_EXTENDED);
     CloseHandle(hResSec);
+
+    LARGE_INTEGER off;
+    pNtExtendSection rawExtendSec = (pNtExtendSection)emit_raw(9, N_EXTEND_SEC, 2);
 
     /* File-backed section extension */
     char tmpdir[MAX_PATH], tmpfile[MAX_PATH];
@@ -710,17 +673,31 @@ static void test_utilities(void *ro_page, void *guard_page)
         HANDLE hFsec = NULL;
         initSz.QuadPart = 4096;
         CHECKX(fnCreateSection(&hFsec, SECTION_ALL_ACCESS, NULL, &initSz, PAGE_READWRITE, SEC_COMMIT, hf), ST_SUCCESS);
+        sz.QuadPart = -1;
+        CHECKX(fnExtendSec(hFsec, &sz), ST_INVALID_PARAMETER);
+        sz.QuadPart = 1024;
+        CHECKX(fnExtendSec(hFsec, &sz), ST_SUCCESS);
+        CHECKX(sz.QuadPart, 4096);
         sz.QuadPart = 131072;
         CHECKX(fnExtendSec(hFsec, &sz), ST_SUCCESS);
         CHECKX(sz.QuadPart, 131072);
+        SBI_ sbi = {}; SIZE_T qret = 0;
+        CHECKX(fnQuerySection(hFsec, 0, &sbi, sizeof sbi, &qret), ST_SUCCESS);
+        CHECKX(sbi.MaximumSize, 131072);
         void *fv = NULL; SIZE_T fvsz = 65536; off.QuadPart = 65536;
         CHECKX(fnMapView(hFsec, GetCurrentProcess(), &fv, 0, 0, &off, &fvsz, 2, 0, PAGE_READWRITE), ST_SUCCESS);
         if (fv) {
             *(DWORD *)fv = 0xCAFEBABEu;
             CHECKX(fnUnmapView(GetCurrentProcess(), fv), ST_SUCCESS);
         }
+        sz.QuadPart = 196608;
+        CHECKX(fnZwExtendSec(hFsec, &sz), ST_SUCCESS);
+        CHECKX(sz.QuadPart, 196608);
+        sz.QuadPart = 262144;
+        CHECKX(rawExtendSec(hFsec, &sz), ST_SUCCESS);
+        CHECKX(sz.QuadPart, 262144);
         LARGE_INTEGER fsz = {};
-        CHECK(GetFileSizeEx(hf, &fsz) && fsz.QuadPart >= 131072);
+        CHECK(GetFileSizeEx(hf, &fsz) && fsz.QuadPart >= 262144);
         CloseHandle(hFsec);
         CloseHandle(hf);
         DeleteFileA(tmpfile);

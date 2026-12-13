@@ -651,9 +651,9 @@ static void test_ntdll_subsystems(void)
     CHECK(pARes(&hres_io, NULL, 99) == (NTSTATUS)0xC000000D, "NtAllocateReserveObject invalid type");
     CHECK(pSetEx(hi1, hres_apc, 0x11, 0x22, 0, 5) == (NTSTATUS)0xC0000024, "NtSetIoCompletionEx wrong reserve type");
     CHECK(pSetEx(hi1, hres_io, 0x11, 0x22, 0, 5) == 0, "NtSetIoCompletionEx");
-    ULONG depth = 99, rlen = 0;
-    /* L1: size query (NULL, 0, &rlen) -> STATUS_INFO_LENGTH_MISMATCH + rlen=4 */
-    CHECK(pQIocp(hi2, 0, NULL, 0, &rlen) == (NTSTATUS)0xC0000004 && rlen == 4, "L1 NtQueryIoCompletion size query");
+    ULONG depth = 99, rlen = 77;
+    /* Win11 26100: small buffer -> STATUS_INFO_LENGTH_MISMATCH, ReturnLength untouched */
+    CHECK(pQIocp(hi2, 0, NULL, 0, &rlen) == (NTSTATUS)0xC0000004 && rlen == 77, "L1 NtQueryIoCompletion size query");
     CHECK(pQIocp(hi2, 0, &depth, sizeof depth, &rlen) == 0 && depth == 1 && rlen == 4, "NtQueryIoCompletion depth=%lu", (unsigned long)depth);
     CloseHandle(hres_apc); CloseHandle(hres_io); CloseHandle(hi2); CloseHandle(hi1);
     /* H6: After last close, named IOCP can be created again cleanly */
@@ -812,8 +812,11 @@ static void test_ntdll_subsystems(void)
     ULONGLONG f_val = 1, t_val = 0;
     CHECK(pAux(0, NULL, &t_val, NULL) == (NTSTATUS)0xC0000005, "NtConvertAux NULL -> ACCESS_VIOLATION");
     CHECK(pAux(0, &f_val, &t_val, NULL) == (NTSTATUS)0xC00000BB, "NtConvertAux -> NOT_SUPPORTED");
-    /* Topic 528: SeDebugPrivilege (held disabled by an elevated token, absent otherwise) is checked first */
-    CHECK(pSDC(0, NULL, 0, NULL, 0, NULL) == (NTSTATUS)0xC0000022, "NtSystemDebugControl without SeDebugPrivilege -> ACCESS_DENIED (Wine info.c:4316 on Windows)");
+#ifdef _WIN64
+    CHECK(pSDC(0, NULL, 0, NULL, 0, NULL) == (NTSTATUS)0xC0000354, "NtSystemDebugControl cmd 0 x64 -> STATUS_DEBUGGER_INACTIVE");
+#else
+    CHECK(pSDC(0, NULL, 0, NULL, 0, NULL) == (NTSTATUS)0xC0000002, "NtSystemDebugControl cmd 0 wow64 -> STATUS_NOT_IMPLEMENTED");
+#endif
 
     /* H2: NtQuerySystemEnvironmentValueEx path traversal rejected */
     typedef NTSTATUS (WINAPI *qsevx_t)(UNICODE_STRING *, GUID *, void *, ULONG *, ULONG *);

@@ -21,7 +21,7 @@ typedef struct { USHORT Length, MaximumLength; char *Buffer; } ANSI_STRING_;
 #define ST_INFO_LEN_MISMATCH    ((NTSTATUS)0xC0000004)
 #define ST_ACCESS_VIOLATION     ((NTSTATUS)0xC0000005)
 #define ST_INVALID_PARAMETER    ((NTSTATUS)0xC000000D)
-#define ST_PROCEDURE_NOT_FOUND  ((NTSTATUS)0xC000007A)
+#define ST_PROCEDURE_NOT_FOUND  ((NTSTATUS)0xC0000139)
 #define ST_INVALID_IMAGE_FORMAT ((NTSTATUS)0xC000007B)
 #define ST_DLL_NOT_FOUND        ((NTSTATUS)0xC0000135)
 #define ST_ORDINAL_NOT_FOUND    ((NTSTATUS)0xC0000138)
@@ -313,13 +313,13 @@ static void test_cls30_and_siblings(HMODULE nt)
     st = pQip(self, 30, NULL, 0, &ret);
     CHECK(st == ST_INFO_LEN_MISMATCH, "cls=30 len=0 st=%#lx", (unsigned long)st);
 
-    /* cls=30 not debugged: *out == NULL, *ret == 0, STATUS_PORT_NOT_SET */
+    /* cls=30 not debugged: *out == NULL, *ret == sizeof(HANDLE), STATUS_PORT_NOT_SET */
     obj = (HANDLE)(uintptr_t)0x12345;
     ret = 0xdeadbeefu;
     st = pQip(self, 30, &obj, sizeof(HANDLE), &ret);
-    CHECK(st == ST_PORT_NOT_SET && obj == NULL && ret == 0,
-          "cls=30 not-debugged st=%#lx obj=%p ret=%#lx (want 0)",
-          (unsigned long)st, (void *)obj, (unsigned long)ret);
+    CHECK(st == ST_PORT_NOT_SET && obj == NULL && ret == sizeof(HANDLE),
+          "cls=30 not-debugged st=%#lx obj=%p ret=%#lx (want %zu)",
+          (unsigned long)st, (void *)obj, (unsigned long)ret, sizeof(HANDLE));
 
     obj = (HANDLE)(uintptr_t)0x54321;
     st = pQip(self, 30, &obj, sizeof(HANDLE), NULL);

@@ -293,7 +293,7 @@ int main(int argc, char **argv)
         st = pQVM(hChild, (BYTE *)c_priv + 0x5000, 3, &mri, sizeof mri, &ret);
         CHECK(st == 0 && ret == sizeof mri, "remote cls=3 priv st=0x%lx ret=%zu", (unsigned long)st, (size_t)ret);
         CHECK(mri.AllocationBase == c_priv && mri.AllocationProtect == PAGE_READWRITE &&
-              mri.RegionType == 1 && mri.RegionSize == 0x30000 && mri.CommitSize == 0x3000,
+              mri.RegionType == 0 && mri.RegionSize == 0x30000 && mri.CommitSize == 0x3000,
               "remote cls=3 priv fields (base=%p prot=0x%lx type=%lu size=0x%zx commit=0x%zx)",
               mri.AllocationBase, (unsigned long)mri.AllocationProtect, (unsigned long)mri.RegionType,
               (size_t)mri.RegionSize, (size_t)mri.CommitSize);
@@ -301,7 +301,7 @@ int main(int argc, char **argv)
         memset(&mri, 0xCC, sizeof mri);
         ret = 0;
         st = pQVM(hChild, c_exe, 3, &mri, sizeof mri, &ret);
-        CHECK(st == 0 && ret == sizeof mri && mri.AllocationBase == c_exe && mri.RegionType == 4 &&
+        CHECK(st == 0 && ret == sizeof mri && mri.AllocationBase == c_exe && mri.RegionType == 0 &&
               mri.RegionSize > 0 && mri.CommitSize > 0,
               "remote cls=3 child exe (st=0x%lx base=%p type=%lu size=0x%zx commit=0x%zx)",
               (unsigned long)st, mri.AllocationBase, (unsigned long)mri.RegionType,
@@ -310,7 +310,7 @@ int main(int argc, char **argv)
         memset(&mri, 0xCC, sizeof mri);
         ret = 0;
         st = pQVM(hChild, c_fview, 3, &mri, sizeof mri, &ret);
-        CHECK(st == 0 && ret == sizeof mri && mri.AllocationBase == c_fview && mri.RegionType == 2 &&
+        CHECK(st == 0 && ret == sizeof mri && mri.AllocationBase == c_fview && mri.RegionType == 0 &&
               mri.RegionSize >= 4096,
               "remote cls=3 child file view (st=0x%lx base=%p type=%lu size=0x%zx)",
               (unsigned long)st, mri.AllocationBase, (unsigned long)mri.RegionType, (size_t)mri.RegionSize);

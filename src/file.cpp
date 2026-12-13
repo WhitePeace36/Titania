@@ -275,6 +275,11 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return INVALID_HANDLE_VALUE;
     }
+    const char *dp = (!strncmp(wpath, "\\\\?\\", 4) || !strncmp(wpath, "\\\\.\\", 4)) ? wpath + 4 : wpath;
+    if (((dp[0] | 0x20) >= 'a' && (dp[0] | 0x20) <= 'z') && dp[1] == ':' && !drive_present((dp[0] | 0x20) - 'a')) {
+        tt_set_last_error(ERROR_PATH_NOT_FOUND);
+        return INVALID_HANDLE_VALUE;
+    }
     /* the rights the open is granted: generic rights mapped, DELETE_ON_CLOSE asks for DELETE */
     DWORD rights = tt_file_access(acc) & ~0x100000u;
     if (acc & 0x02000000 /* MAXIMUM_ALLOWED */) rights |= 0x1F01FF;

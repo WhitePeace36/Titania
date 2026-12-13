@@ -1057,7 +1057,8 @@ static void test_file_quota_copy(void)
     BYTE dbuf[1024];
     CHECKX(pQDFx(hdir, NULL, NULL, NULL, &io, dbuf, sizeof dbuf, 12 /* FileNamesInformation */, 0x03 /* RESTART | SINGLE */, NULL), ST_SUCCESS);
     CHECK(io.Information > 0);
-    CHECKX(pQDFx(hdir, NULL, NULL, NULL, &io, dbuf, sizeof dbuf, 12, 0x8000 /* bad flag */, NULL), ST_INVALID_PARAMETER);
+    /* Win11 26100 ignores unknown high QueryFlags bits */
+    CHECKX(pQDFx(hdir, NULL, NULL, NULL, &io, dbuf, sizeof dbuf, 12, 0x8000 /* high flag */, NULL), ST_SUCCESS);
     CHECKX(pQDFx((HANDLE)(LONG_PTR)-1, NULL, NULL, NULL, &io, dbuf, sizeof dbuf, 12, 0x03, NULL), ST_OBJECT_TYPE_MISMATCH);
     arm_guard(guard_page);
     CHECKX(pQDFx(hdir, NULL, NULL, NULL, (IOSB_ *)guard_page, dbuf, sizeof dbuf, 12, 0x03, NULL), ST_GUARD);

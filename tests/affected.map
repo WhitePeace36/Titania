@@ -726,3 +726,19 @@ src/iphlpapi.cpp          ^wave_853\b
 src/ws2_32_dns.cpp        ^wave_853\b
 src/powrprof.cpp          ^wave_853\b
 src/devenum.cpp           ^wave_853\b
+# Wave 850 (Win11 26100 Oracle parity: NT kernel, NtQuery*, VM/section/APC, Anti-Cheat \Driver & SCM, PEB/Ldr/SysDbg/RTL)
+tests/wave_850.c          ^wave_850\b
+src/ntdll.cpp             ^wave_850\b
+src/ntdll_vm.cpp          ^wave_850\b
+src/ntdll_obj.cpp         ^wave_850\b
+src/ntdll_thread.cpp      ^wave_850\b
+src/ntdll_syscalls_ext.cpp ^wave_850\b
+src/ntdll_nls_ext.cpp     ^wave_850\b
+src/iocp.cpp              ^wave_850\b
+src/services.cpp          ^wave_850\b
+src/process.cpp           ^wave_850\b
+src/rtl.cpp               ^wave_850\b
+src/sync.cpp              ^wave_850\b
+src/file.cpp              ^wave_850\b
+src/file_map.cpp          ^wave_850\b
+src/kernel32_ext.cpp      ^wave_850\b

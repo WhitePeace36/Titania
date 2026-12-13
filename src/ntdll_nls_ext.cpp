@@ -809,33 +809,53 @@ WCHAR upcase_if(WCHAR c, BOOLEAN ignore_case)
 /* Windows NT/DOS wildcard match (*, ?, <, >, ") */
 bool wildcard_match(const WCHAR *expr, size_t elen, const WCHAR *name, size_t nlen, BOOLEAN icase)
 {
-    size_t ei = 0, ni = 0, star_e = (size_t)-1, star_n = 0;
-    while (ni < nlen) {
-        if (ei < elen) {
-            WCHAR ec = expr[ei];
-            if (ec == u'*' || ec == u'<') {
-                star_e = ei++;
-                star_n = ni;
-                continue;
+    /* Windows RtlIsNameInExpression / FsRtlIsNameInExpression DOS wildcards (*, ?, <, >, "). */
+    int last_dot = -1;
+    for (size_t i = 0; i < nlen; i++) if (name[i] == u'.') last_dot = (int)i;
+    std::vector<uint8_t> cur(nlen + 1, 0), nxt(nlen + 1, 0);
+    cur[0] = 1;
+    for (size_t j = 0; j < elen; j++) {
+        WCHAR ec = expr[j];
+        std::fill(nxt.begin(), nxt.end(), 0);
+        if (ec == u'*') {
+            bool seen = false;
+            for (size_t i = 0; i <= nlen; i++) {
+                if (cur[i]) seen = true;
+                if (seen) nxt[i] = 1;
             }
-            if (ec == u'?' || ec == u'>' || upcase_if(ec, icase) == upcase_if(name[ni], icase)) {
-                ei++; ni++;
-                continue;
+        } else if (ec == u'<') {
+            /* DOS_STAR: 0+ chars, cannot consume the last '.' in name */
+            bool seen = false;
+            for (size_t i = 0; i <= nlen; i++) {
+                if (cur[i]) seen = true;
+                if (seen) nxt[i] = 1;
+                if (last_dot >= 0 && i == (size_t)last_dot) seen = false;
             }
-            if (ec == u'"' && name[ni] == u'.') {
-                ei++; ni++;
-                continue;
+        } else if (ec == u'?') {
+            for (size_t i = 0; i < nlen; i++) if (cur[i]) nxt[i + 1] = 1;
+        } else if (ec == u'>') {
+            /* DOS_QM: 0 chars before '.' or end, else 1 non-dot char (or '.' if not last dot) */
+            for (size_t i = 0; i <= nlen; i++) {
+                if (!cur[i]) continue;
+                if (i == nlen) nxt[nlen] = 1;
+                else if (name[i] == u'.') nxt[i] = 1;
+                else nxt[i + 1] = 1;
             }
+        } else if (ec == u'"') {
+            /* DOS_DOT: '.' or end of string */
+            for (size_t i = 0; i <= nlen; i++) {
+                if (!cur[i]) continue;
+                if (i == nlen) nxt[nlen] = 1;
+                else if (name[i] == u'.') nxt[i + 1] = 1;
+            }
+        } else {
+            WCHAR eu = upcase_if(ec, icase);
+            for (size_t i = 0; i < nlen; i++)
+                if (cur[i] && upcase_if(name[i], icase) == eu) nxt[i + 1] = 1;
         }
-        if (star_e != (size_t)-1) {
-            ei = star_e + 1;
-            ni = ++star_n;
-            continue;
-        }
-        return false;
+        cur.swap(nxt);
     }
-    while (ei < elen && (expr[ei] == u'*' || expr[ei] == u'<' || expr[ei] == u'"' || expr[ei] == u'>')) ei++;
-    return ei == elen;
+    return cur[nlen] != 0;
 }
 
 std::u16string read_u16_copy(const UNICODE_STRING *u)

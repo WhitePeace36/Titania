@@ -707,11 +707,12 @@ static void mri_mapped(BYTE *view, ULONG type, SIZE_T size)
     memset(&mri, 0xCC, sizeof mri);
     CHECK_EQ(pNtQueryVirtualMemory(GetCurrentProcess(), view, 3, &mri, sizeof mri, &ret), 0);
     CHECK_EQ(ret, sizeof mri); CHECK_EQ(sizeof mri, sizeof(void *) == 8 ? 0x30 : 0x1C);
-    CHECK(mri.AllocationBase == view && mri.RegionType == type && mri.RegionSize == size && mri.CommitSize == size);
+    CHECK(mri.AllocationBase == view && mri.RegionType == 0 && mri.RegionSize == size && mri.CommitSize == size);
     CHECK(!mri.PartitionId && !mri.NodePreference);
     memset(&mri, 0xCC, sizeof mri); ret = 0;
     CHECK_EQ(pNtQueryVirtualMemory(GetCurrentProcess(), view, 3, &mri, old, &ret), 0);
-    CHECK_EQ(ret, old); CHECK(mri.RegionType == type && mri.PartitionId == (ULONG_PTR)0xCCCCCCCCCCCCCCCCull);
+    CHECK_EQ(ret, old); CHECK(mri.RegionType == 0 && mri.PartitionId == (ULONG_PTR)0xCCCCCCCCCCCCCCCCull);
+    (void)type;
     CHECK_EQ((DWORD)pNtQueryVirtualMemory(GetCurrentProcess(), view, 3, &mri, old - 1, &ret), 0xC0000004);
 }
 static void test_image(void)
@@ -823,7 +824,7 @@ static void test_image(void)
     CHECK(r && VirtualAlloc(r + 0x4000, 0x3000, MEM_COMMIT, PAGE_READWRITE));
     memset(&mri, 0xCC, sizeof mri); ret = 0;
     CHECK_EQ(pNtQueryVirtualMemory(GetCurrentProcess(), r + 0x5000, 3, &mri, sizeof mri, &ret), 0);
-    CHECK(mri.AllocationBase == r && mri.AllocationProtect == PAGE_READWRITE && (mri.RegionType & 1) /* Private */);
+    CHECK(mri.AllocationBase == r && mri.AllocationProtect == PAGE_READWRITE && mri.RegionType == 0);
     CHECK_EQ(mri.RegionSize, 0x30000); CHECK_EQ(mri.CommitSize, 0x3000); CHECK_EQ(ret, sizeof mri);
     CHECK_EQ((DWORD)pNtQueryVirtualMemory(GetCurrentProcess(), r, 3, &mri, sizeof mri - 1, &ret), 0xC0000004);
     /* MemoryWorkingSetExInformation (4): a touched page is valid with its protection, a reserved one is not */

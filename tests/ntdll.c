@@ -653,7 +653,8 @@ static void test_sections(void)
     CHECK(pNtFlushVirtualMemory(self, &fb, &fs, &io) == 0 && fb == v && fs == 0x1000);
     fb = pv; fs = 0x1000;
     CHECK(pNtFlushVirtualMemory(self, &fb, &fs, &io) == (NTSTATUS)0xC0000088 && fb == pv);
-    CHECK(FlushViewOfFile(pv, 0x1000));
+    SetLastError(0);
+    CHECK(!FlushViewOfFile(pv, 0x1000) && GetLastError() == ERROR_INVALID_ADDRESS);
     CHECK(FlushViewOfFile(v, 0) && FlushViewOfFile((char *)v + 0x100, 0x10));
     VirtualFree(pv, 0, MEM_RELEASE); VirtualFree(rv, 0, MEM_RELEASE);
     fb = pv; fs = 0x1000;
@@ -856,7 +857,7 @@ static void test_sections(void)
     CHECK(VirtualUnlock(a, 0x1000));
     CHECK(!VirtualUnlock(a, 0x1000) && GetLastError() == 158 /* ERROR_NOT_LOCKED */);
     SetLastError(0);
-    CHECK(!VirtualLock((char *)a + 0x1000, 0x1000) && GetLastError() == ERROR_INVALID_ADDRESS);   /* reserved only */
+    CHECK(!VirtualLock((char *)a + 0x1000, 0x1000) && GetLastError() == ERROR_NOACCESS);   /* reserved only */
     void *lb = a; SIZE_T ls = 0x10;
     CHECK(pNtLockVirtualMemory(self, &lb, &ls, 1) == 0 && lb == a && ls == 0x1000);
     CHECK(pNtUnlockVirtualMemory(self, &lb, &ls, 1) == 0);

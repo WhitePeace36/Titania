@@ -283,8 +283,8 @@ static void test_devices(void)
         paths[2] = vol;
         paths[3] = vols;
     }
-    /* Windows: the volume is a device without the '\', its root directory with it */
-    static const NTSTATUS want[4][2] = { { 0, ST_NOT_A_DIRECTORY }, { ST_FILE_IS_A_DIRECTORY, 0 }, { 0, ST_NOT_A_DIRECTORY }, { ST_FILE_IS_A_DIRECTORY, 0 } };
+    /* Windows 26100: direct volume device opens ignore FILE_DIRECTORY_FILE (succeed with 0); its root directory rejects FILE_NON_DIRECTORY_FILE */
+    static const NTSTATUS want[4][2] = { { 0, 0 }, { ST_FILE_IS_A_DIRECTORY, 0 }, { 0, 0 }, { ST_FILE_IS_A_DIRECTORY, 0 } };
     for (int p = 0; p < 6; p++) {
         if (!paths[p]) continue;
         size_t len = wcslen(paths[p]);

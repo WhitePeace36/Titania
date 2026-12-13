@@ -1450,10 +1450,10 @@ static WINAPI LONG tt_NtQueryIoCompletion(HANDLE h, ULONG info_class, void *buf,
     NTSTATUS pst = 0;
     if (ret_len && !tt_probe_write_aligned(ret_len, sizeof *ret_len, 4, &pst)) return (LONG)pst;
     if (len && !tt_probe_write_aligned(buf, len, 4, &pst)) return (LONG)pst;
-    if (ret_len) memcpy(ret_len, &need, sizeof need);
     if (len != need) return (LONG)0xC0000004; /* STATUS_INFO_LENGTH_MISMATCH */
     ULONG depth = (ULONG)__atomic_load_n(&o->u.iocp.queued, __ATOMIC_ACQUIRE) & ~PORT_CLOSED_BIT;
     memcpy(buf, &depth, sizeof depth);
+    if (ret_len) memcpy(ret_len, &need, sizeof need);
     return 0;
 }
 

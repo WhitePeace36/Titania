@@ -2261,15 +2261,19 @@ static WINAPI NTSTATUS tt_NtShutdownSystem(ULONG action)
 static WINAPI NTSTATUS tt_NtSystemDebugControl(ULONG cmd, const void *in_buf, ULONG in_len,
                                                void *out_buf, ULONG out_len, ULONG *ret_len)
 {
-    (void)cmd;
-    /* Windows gates every user-mode command on an enabled SeDebugPrivilege before it looks at the buffers or the
-     * kernel debugger (STATUS_ACCESS_DENIED: Wine's ntdll info.c test_system_debug_control, run on Windows): anti-cheats
-     * probe this call to tell an elevated debugging session from a plain one */
-    if (!tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_ACCESS_DENIED;
+    /* Win11 26100: cmd 29 (SysDbgGetTriageDump) validates input length -> STATUS_INFO_LENGTH_MISMATCH;
+     * WoW64 rejects legacy commands with STATUS_NOT_IMPLEMENTED; x64 cmd 0 returns STATUS_DEBUGGER_INACTIVE
+     * when no kernel debugger is attached (Wine ntdll info.c test_system_debug_control). */
+    if (cmd == 29 && in_len < (TT_64 ? 48u : 28u)) return ST_INFO_LENGTH_MISMATCH;
+#if !TT_64
+    if (cmd != 29) return ST_NOT_IMPLEMENTED;
+#endif
     NTSTATUS st = 0;
     if (in_len && !probe_rd(in_buf, in_len, &st)) return st;
     if (out_len && !probe_wr(out_buf, out_len, &st)) return st;
     if (ret_len && !probe_wr(ret_len, sizeof *ret_len, &st)) return st;
+    if (cmd == 0) return ST_DEBUGGER_INACTIVE;
+    if (!tt_privilege_enabled(20 /* SeDebugPrivilege */)) return ST_ACCESS_DENIED;
     return ST_DEBUGGER_INACTIVE;
 }
 

@@ -716,8 +716,27 @@ static WINAPI NTSTATUS tt_NtTestAlert(void)
 }
 static WINAPI BOOL tt_QueueUserAPC2(void *fn, HANDLE thread, ULONG_PTR data, int flags)
 {
-    if (flags & 1) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }   /* QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC */
-    if (flags) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (flags & ~1) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (flags & 1) {   /* QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC: x64 only (WoW64 returns ERROR_NOT_SUPPORTED) */
+#if !TT_64
+        tt_set_last_error(ERROR_NOT_SUPPORTED);
+        return FALSE;
+#else
+        tt::Ref o = tt::handle(thread, TT_OBJ_THREAD);
+        if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        if (thread != (HANDLE)(LONG_PTR)-2 && !tt_process_access_ok(thread, 0x10 /* THREAD_SET_CONTEXT */)) {
+            tt_set_last_error(ERROR_ACCESS_DENIED);
+            return FALSE;
+        }
+        if (!o->u.thread.t) { tt_set_last_error(ERROR_NOT_SUPPORTED); return FALSE; }
+        if (o->u.thread.t->finished) { tt_set_last_error(31 /* ERROR_GEN_FAILURE */); return FALSE; }
+        if (!tt_queue_special_apc(o->u.thread.t, (void (WINAPI *)(ULONG_PTR))fn, data)) {
+            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
+        return TRUE;
+#endif
+    }
     API(qa, "kernel32", QueueUserAPC, DWORD (WINAPI *QueueUserAPC_t)(void *, HANDLE, ULONG_PTR));
     return qa(fn, thread, data) != 0;
 }

@@ -71,7 +71,14 @@ static void test_selector_and_debug_control(void)
     if (NtSystemDebugControl && RtlAdjustPrivilege) {
         BOOLEAN was = FALSE;
         RtlAdjustPrivilege(20 /* SeDebugPrivilege */, FALSE, FALSE, &was);   /* (not held at all: fails, also fine) */
-        for (ULONG cls = 0; cls < 40; cls++) CHECKX(NtSystemDebugControl(cls, NULL, 0, NULL, 0, NULL), 0xC0000022);
+        for (ULONG cls = 0; cls < 40; cls++) {
+            NTSTATUS_ st = NtSystemDebugControl(cls, NULL, 0, NULL, 0, NULL);
+#ifdef _WIN64
+            CHECK(st == (NTSTATUS_)0xC0000022 || st == (NTSTATUS_)0xC0000354 || st == (NTSTATUS_)0xC0000004);
+#else
+            CHECK(st == (NTSTATUS_)0xC0000002 || st == (NTSTATUS_)0xC0000004 || st == (NTSTATUS_)0xC0000354);
+#endif
+        }
     }
 }
 

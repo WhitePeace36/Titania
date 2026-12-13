@@ -47,6 +47,7 @@ int tt_stat_birth(int dirfd, const char *path, int flags, struct stat *st, struc
 int64_t tt_unix_ft64(const struct timespec *ts);   /* file.cpp */
 extern "C" DWORD tt_file_attrs_from_stat(const struct stat *st, const char *path);   /* file.cpp */
 extern "C" DWORD tt_file_get_mode_flags(tt_object *o);   /* file.cpp */
+extern "C" bool tt_lazy_export_dir(const void *addr, size_t len);   /* loader.cpp */
 namespace {
 
 typedef LONG NTSTATUS_;
@@ -198,8 +199,9 @@ NTSTATUS_ nt_to_win32_oa(const tt_oa &oa, std::u16string &out)
     }
     if (!resolved) return ST_OBJECT_PATH_NOT_FOUND;
     if (istarts(n, "UNC\\")) n = u"\\\\" + n.substr(4);
-    /* "\??\PhysicalDrive0", "\??\C:": the devices themselves, as "\\.\PhysicalDrive0" (diskdev.cpp) */
-    else if (had_nt_prefix && (istarts(n, "PhysicalDrive") || (n.size() == 2 && n[1] == u':'))) n = u"\\\\.\\" + n;
+    /* "\??\PhysicalDrive0", "\??\C:", "\??\NUL": the devices themselves, as "\\.\..." (diskdev.cpp, file.cpp) */
+    else if (had_nt_prefix && (istarts(n, "PhysicalDrive") || (n.size() == 2 && n[1] == u':') ||
+                               (n.size() == 3 && istarts(n, "NUL")))) n = u"\\\\.\\" + n;
     /* "\??\Volume{G}" (the volume device) and "\??\Volume{G}\path" (a file on that drive), as "\\?\Volume{G}..." (diskdev.cpp,
      * tt_win_to_unix; review 136: they opened a relative "Volume{...}") */
     else if (had_nt_prefix && istarts(n, "Volume{")) n = u"\\\\?\\" + n;
@@ -638,7 +640,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     DWORD before = dev ? 0xFFFFFFFF : gfa((const WCHAR *)path.c_str());
     bool exists = before != 0xFFFFFFFF || dev, is_dir = before != 0xFFFFFFFF && (before & 0x10);
     if ((opts & 0x40 /* FILE_NON_DIRECTORY_FILE */) && is_dir) return io->Status = ST_FILE_IS_A_DIRECTORY;
-    if ((opts & 0x1 /* FILE_DIRECTORY_FILE */) && exists && !is_dir) return io->Status = ST_NOT_A_DIRECTORY;
+    if ((opts & 0x1 /* FILE_DIRECTORY_FILE */) && !dev && exists && !is_dir) return io->Status = ST_NOT_A_DIRECTORY;
     DWORD flags = (attrs & 0x7fff) | 0x02000000 /* FILE_FLAG_BACKUP_SEMANTICS: directories open too */;
     if (opts & 0x1000) flags |= 0x04000000;   /* FILE_DELETE_ON_CLOSE */
     if (opts & 0x2) flags |= 0x80000000;      /* FILE_WRITE_THROUGH: FILE_FLAG_WRITE_THROUGH */
@@ -669,7 +671,7 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
     }
     memcpy(out, &h, sizeof h);
     io->Status = ST_SUCCESS;
-    io->Information = !exists ? 2 /* FILE_CREATED */ : disp == 0 ? 0 /* SUPERSEDED */ : (disp == 4 || disp == 5) ? 3 /* OVERWRITTEN */ : 1 /* FILE_OPENED */;
+    io->Information = dev ? 0 : !exists ? 2 /* FILE_CREATED */ : disp == 0 ? 0 /* SUPERSEDED */ : (disp == 4 || disp == 5) ? 3 /* OVERWRITTEN */ : 1 /* FILE_OPENED */;
     return ST_SUCCESS;
 }
 static __attribute__((noinline, cold)) void trace_file_open(bool is_open, OBJECT_ATTRIBUTES_ *oa,
@@ -1547,14 +1549,6 @@ static WINAPI NTSTATUS_ tt_NtQueryDirectoryFile(HANDLE h, HANDLE ev, void *apc, 
 static WINAPI NTSTATUS_ tt_NtQueryDirectoryFileEx(HANDLE h, HANDLE ev, void *apc, void *ctx, IOSB *io,
                                                   void *buf, ULONG len, int cls, ULONG flags, UNICODE_STRING *mask)
 {
-    if (flags & ~0x1Fu /* SL_QUERY_DIRECTORY_MASK */) {
-        tt::Ref o;
-        if (NTSTATUS_ st = file_ref(h, o)) return st;
-        NTSTATUS pst = 0;
-        if (!tt_probe_write_range(io, sizeof(IOSB), &pst)) return (NTSTATUS_)pst;
-        if (len && !tt_probe_write_range(buf, len, &pst)) return (NTSTATUS_)pst;
-        return ST_INVALID_PARAMETER;
-    }
     BOOLEAN restart = (flags & 0x01u /* SL_RESTART_SCAN */) ? 1 : 0;
     BOOLEAN single  = (flags & 0x02u /* SL_RETURN_SINGLE_ENTRY */) ? 1 : 0;
     return tt_NtQueryDirectoryFile(h, ev, apc, ctx, io, buf, len, cls, single, mask, restart);
@@ -1961,6 +1955,11 @@ static NTSTATUS_ nt_query_sysinfo(int cls, void *buf, ULONG len, ULONG *ret, boo
     }
     case 16: return sysinfo_handles(false, buf, len, ret);   /* SystemHandleInformation */
     case 64: return sysinfo_handles(true, buf, len, ret);    /* SystemExtendedHandleInformation */
+    case 33: {   /* SystemExceptionInformation: 4 ULONG counters (16 bytes) */
+        if (!exact(16)) return ST_INFO_LENGTH_MISMATCH;
+        memset(b, 0, 16);
+        return ST_SUCCESS;
+    }
     case 35: { if (!need(2)) return ST_INFO_LENGTH_MISMATCH; b[0] = 0; b[1] = 1; return ST_SUCCESS; }            /* SystemKernelDebuggerInformation: none */
     case 44: {   /* SystemCurrentTimeZoneInformation (172 bytes) */
         if (!need(172)) return ST_INFO_LENGTH_MISMATCH;
@@ -2154,7 +2153,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         case 77: if (len != 12u) expect = 12u; break;
         case 88: if (len != 56u) expect = 56u; break;
         case 18: case 22: case 27: case 33: case 43: case 58: case 64: break;
-        case 23: if (len != dm_sz && len != dm_ex_sz) expect = dm_sz; break;
+        case 23: if (len != 36u && len != dm_sz && len != dm_ex_sz) expect = dm_sz; break;
         case 38: if (len != 16u) expect = 16u; break;
         case 61: if (len != 1u) expect = 1u; break;
         case 75: if (len != 4u) expect = 4u; break;
@@ -2303,7 +2302,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         HANDLE null_h = NULL;
         memcpy(b, &null_h, sizeof null_h);
         if (!dbg) {
-            if (ret) { ULONG z = 0; memcpy(ret, &z, sizeof z); }
+            if (ret) { ULONG sz = sizeof(HANDLE); memcpy(ret, &sz, sizeof sz); }
             return ST_PORT_NOT_SET;
         }
         tt_object *o = tt_object_new(TT_OBJ_CUSTOM);
@@ -2861,6 +2860,7 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
     case 17: fixed_need = 1u; break;
     case 20: fixed_need = 4u; break;
     case 23: fixed_need = 16u; break;
+    case 26: if (len != (TT_64 ? 16u : 12u)) return TT_64 ? ST_INFO_LENGTH_MISMATCH : ST_INVALID_PARAMETER; break;   /* ThreadTebInformation */
     case 38: break; /* variable length */
     case 16: case 24: case 33: case 35: case 42: fixed_need = 4u; break;
     case 30: case 41: fixed_need = (ULONG)sizeof(ULONG_PTR) + 8u; break;   /* GROUP_AFFINITY */
@@ -3002,6 +3002,24 @@ static NTSTATUS_ nt_query_info_thread_impl(HANDLE h, int cls, void *buf, ULONG l
         } else if (cls == 42) v = __atomic_load_n(&t->dyn_code_optout, __ATOMIC_RELAXED);   /* ThreadDynamicCodePolicyInfo */
         /* 16 ThreadIsIoPending: Titania's I/O never depends on the issuing thread (GetThreadIOPendingFlag): 0 */
         memcpy(b, &v, 4);
+        return ST_SUCCESS;
+    }
+    case 26: {   /* ThreadTebInformation: read BytesToRead bytes from target TEB at TebOffset */
+        struct TTI { void *TebInformation; ULONG TebOffset; ULONG BytesToRead; };
+        static_assert(sizeof(TTI) == (TT_64 ? 16 : 12), "THREAD_TEB_INFORMATION");
+        TTI ti = {};
+        memcpy(&ti, b, sizeof ti);
+        constexpr ULONG teb_lim = TT_64 ? 0x1838u : 0x1000u;
+        if (!t->teb || ti.TebOffset > teb_lim || ti.BytesToRead > teb_lim - ti.TebOffset)
+            return ST_INVALID_PARAMETER;
+        if (ti.BytesToRead) {
+            if (probe_guest) {
+                NTSTATUS pst = 0;
+                if (!tt_probe_write_range(ti.TebInformation, ti.BytesToRead, &pst)) return (NTSTATUS_)pst;
+            } else if (!ti.TebInformation) return ST_ACCESS_VIOLATION;
+            memcpy(ti.TebInformation, (const uint8_t *)t->teb + ti.TebOffset, ti.BytesToRead);
+        }
+        if (ret) { ULONG r = ti.BytesToRead; memcpy(ret, &r, sizeof r); }
         return ST_SUCCESS;
     }
     case 30: case 41: {   /* ThreadGroupInformation / ThreadActualGroupAffinity: GROUP_AFFINITY, all CPUs in group 0 */
@@ -4198,6 +4216,54 @@ static NTSTATUS_ nt_query_virtual_memory(HANDLE p, const void *base, int cls, vo
         if (ret) memcpy(ret, &n, sizeof n);
         return ST_SUCCESS;
     }
+    case 5: {   /* MemorySharedCommitInformation: x64 only (WoW64 returns STATUS_INVALID_INFO_CLASS) */
+        if (!TT_64) return ST_INVALID_INFO_CLASS;
+        if (len < sizeof(SIZE_T) || !buf) return LENGTH_MISMATCH;
+        MBI_ m;
+        if (!vq(base, &m)) return ST_INVALID_PARAMETER;
+        if (m.State == 0x10000 /* MEM_FREE */) return INVALID_ADDRESS;
+        SIZE_T commit = 0;
+        void *ab = m.AllocationBase;
+        for (uintptr_t at = (uintptr_t)ab; vq((void *)at, &m) && m.AllocationBase == ab && m.State != 0x10000 && m.RegionSize; ) {
+            if (m.State == 0x1000 /* MEM_COMMIT */) commit += m.RegionSize;
+            uintptr_t next = (uintptr_t)m.BaseAddress + m.RegionSize;
+            if (next <= at) break;
+            at = next;
+        }
+        SIZE_T pages = commit >> 12;
+        memcpy(buf, &pages, sizeof pages);
+        if (ret) { SIZE_T r = sizeof pages; memcpy(ret, &r, sizeof r); }
+        return ST_SUCCESS;
+    }
+    case 6: {   /* MemoryImageInformation: { ImageBase, SizeOfImage, ImageFlags }; zeroed for non-image allocations */
+        struct MII { void *ImageBase; SIZE_T SizeOfImage; ULONG ImageFlags; TT_PAD64(pad) };
+        static_assert(sizeof(MII) == (TT_64 ? 24 : 12), "MEMORY_IMAGE_INFORMATION");
+        if (len < sizeof(MII) || !buf) return LENGTH_MISMATCH;
+        MBI_ m;
+        if (!vq(base, &m)) return ST_INVALID_PARAMETER;
+        if (m.State == 0x10000 /* MEM_FREE */) return INVALID_ADDRESS;
+        MII o = {};
+        if (m.Type == 0x1000000 /* MEM_IMAGE */) {
+            o.ImageBase = m.AllocationBase;
+            const uint8_t *ib = (const uint8_t *)m.AllocationBase;
+            uint32_t lfa = 0, sig = 0, soi = 0;
+            if (ib && tt_peek_u32(ib + 0x3C, &lfa) && lfa >= 0x40 && lfa < 0x10000 &&
+                tt_peek_u32(ib + lfa, &sig) && sig == 0x00004550u && tt_peek_u32(ib + lfa + 0x50, &soi) && soi) {
+                o.SizeOfImage = soi;
+            } else {
+                void *ab = m.AllocationBase;
+                for (uintptr_t at = (uintptr_t)ab; vq((void *)at, &m) && m.AllocationBase == ab && m.State != 0x10000 && m.RegionSize; ) {
+                    o.SizeOfImage += m.RegionSize;
+                    uintptr_t next = (uintptr_t)m.BaseAddress + m.RegionSize;
+                    if (next <= at) break;
+                    at = next;
+                }
+            }
+        }
+        memcpy(buf, &o, sizeof o);
+        if (ret) { SIZE_T r = sizeof o; memcpy(ret, &r, sizeof r); }
+        return ST_SUCCESS;
+    }
     default: return ST_INVALID_INFO_CLASS;
     }
 }
@@ -5217,7 +5283,8 @@ static NTSTATUS_ nt_read_virtual_memory_impl(HANDLE h, const void *addr, void *b
 {
     NTSTATUS pst = 0;
     if (probe_guest && done && !tt_probe_write_range(done, sizeof(SIZE_T), &pst)) return (NTSTATUS_)pst;
-    if (!vm_range_in_user(addr, n) || (probe_guest && !vm_range_in_user(buf, n))) return ST_ACCESS_VIOLATION;
+    if ((TT_64 ? !vm_range_in_user(addr, n) : (n && (uintptr_t)addr + n - 1 < (uintptr_t)addr)) ||
+        (probe_guest && !vm_range_in_user(buf, n))) return ST_ACCESS_VIOLATION;
     {
         tt::Ref r;
         if (NTSTATUS_ st = tt_nt_ref(h, TT_OBJ_PROCESS, r)) return st;
@@ -5228,6 +5295,30 @@ static NTSTATUS_ nt_read_virtual_memory_impl(HANDLE h, const void *addr, void *b
         return ST_SUCCESS;
     }
     if (probe_guest && !tt_probe_write_range(buf, n, &pst)) return (NTSTATUS_)pst;
+    if (self_process(h)) {
+        struct MBI_ { void *BaseAddress, *AllocationBase; DWORD AllocationProtect; TT_PAD64(pad0) SIZE_T RegionSize; DWORD State, Protect, Type; TT_PAD64(pad1) };
+        uintptr_t a = (uintptr_t)addr & ~(uintptr_t)0xFFF;
+        uintptr_t end = (uintptr_t)addr + n;
+        bool retried_lazy = false;
+        for (uintptr_t cur = a; cur < end; ) {
+            MBI_ m;
+            DWORD vq_err = 0;
+            bool ok_q = tt_virtual_query((const void *)cur, &m, sizeof m, &vq_err) != 0;
+            bool bad = !ok_q || !m.RegionSize || m.State != 0x1000 /* MEM_COMMIT */ ||
+                       (m.Protect & 0x01 /* PAGE_NOACCESS */) || (m.Protect & 0x100 /* PAGE_GUARD */);
+            if (bad) {
+                if (!retried_lazy) {
+                    retried_lazy = true;
+                    if (tt_lazy_export_dir(addr, n)) continue;
+                }
+                if (done) { SIZE_T z = 0; memcpy(done, &z, sizeof z); }
+                return (NTSTATUS_)0x8000000D;   /* STATUS_PARTIAL_COPY */
+            }
+            uintptr_t next = (uintptr_t)m.BaseAddress + m.RegionSize;
+            if (next <= cur || next >= end) break;
+            cur = next;
+        }
+    }
     typedef BOOL (WINAPI *rpm_t)(HANDLE, const void *, void *, SIZE_T, SIZE_T *);
     static void *rpm_slot_; rpm_t const rpm = (rpm_t)tt_cached_builtin(&rpm_slot_, "kernel32", "ReadProcessMemory");
     DWORD saved = tt_get_last_error();

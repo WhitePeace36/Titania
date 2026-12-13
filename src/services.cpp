@@ -370,6 +370,14 @@ const std_svc builtins[] = {
     { "ProfSvc", "User Profile Service", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k netsvcs -p" },
     { "PlugPlay", "Plug and Play", 0x20, 3, true, "C:\\windows\\system32\\svchost.exe -k DcomLaunch -p" },
     { "Power", "Power", 0x20, 2, true, "C:\\windows\\system32\\svchost.exe -k DcomLaunch -p" },
+    /* Standard kernel/FS drivers so EnumServicesStatusEx(SERVICE_DRIVER) reports realistic entries */
+    { "ACPI", "Microsoft ACPI Driver", 0x01, 0, true, "System32\\drivers\\ACPI.sys" },
+    { "AFD", "Ancillary Function Driver for Winsock", 0x01, 1, true, "System32\\drivers\\afd.sys" },
+    { "Disk", "Disk Driver", 0x01, 0, true, "System32\\drivers\\disk.sys" },
+    { "Ntfs", "Ntfs", 0x02, 0, true, "System32\\drivers\\ntfs.sys" },
+    { "Null", "Null", 0x01, 1, true, "System32\\drivers\\null.sys" },
+    { "Tcpip", "TCP/IP Protocol Driver", 0x01, 0, true, "System32\\drivers\\tcpip.sys" },
+    { "volmgr", "Volume Manager Driver", 0x01, 0, true, "System32\\drivers\\volmgr.sys" },
 };
 constexpr int NBUILTIN = sizeof builtins / sizeof builtins[0];
 bool builtin_started[NBUILTIN];

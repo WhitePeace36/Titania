@@ -177,9 +177,9 @@ static void test_volume_open(void)
     NTSTATUS st = nt_open(L"\\??\\C:\\", SYNCHRONIZE | FILE_READ_ATTRIBUTES, OPT_NONDIR_SYNC, TRUE, &h);
     CHECK(st == ST_FILE_IS_A_DIRECTORY);
     if (!st) pNtClose(h);
-    /* misuse: the volume is no directory (FAT/NTFS: STATUS_NOT_A_DIRECTORY for FILE_DIRECTORY_FILE on a volume open) */
+    /* Win11 26100: direct device open (SYNCHRONIZE|FILE_READ_ATTRIBUTES) with FILE_DIRECTORY_FILE succeeds */
     st = nt_open(L"\\??\\C:", SYNCHRONIZE | FILE_READ_ATTRIBUTES, 0x1 /* FILE_DIRECTORY_FILE */ | 0x20, TRUE, &h);
-    CHECK(st == (NTSTATUS)0xC0000103);
+    CHECK(st == 0 && h != NULL);
     if (!st) pNtClose(h);
     /* "\??\Volume{G}" (GetVolumeNameForVolumeMountPoint's "\\?\Volume{G}\"): the volume device without the '\', its
      * root directory with it */

@@ -1820,7 +1820,7 @@ static void test_builtin_export_dir(void)
             CHECK(GetProcAddress(m, hidden[i].name) == NULL && GetLastError() == ERROR_PROC_NOT_FOUND);
             ansi_str as = { (USHORT)strlen(hidden[i].name), (USHORT)strlen(hidden[i].name) + 1, (char *)hidden[i].name };
             void *out = (void *)1;
-            CHECK(ldr_gpa && ldr_gpa(m, &as, 0, &out) == (NTSTATUS)0xC000007A /* STATUS_PROCEDURE_NOT_FOUND */ && !out);
+            CHECK(ldr_gpa && ldr_gpa(m, &as, 0, &out) == (NTSTATUS)0xC0000139 /* STATUS_ENTRYPOINT_NOT_FOUND */ && !out);
         }
         static const struct { const char *dll, *name; } pub_wine[] = {
             { "ntdll.dll", "wine_get_version" }, { "ntdll.dll", "wine_get_build_id" },
@@ -3039,7 +3039,7 @@ int main(int argc, char **argv)
         us(&n, L"version.dll");
         CHECK(pLdrLoadDll(NULL, NULL, &n, &m) == ST_OK && m && m == GetModuleHandleW(L"version.dll"));
         an.Buffer = "NoSuchFunction"; an.Length = (USHORT)strlen(an.Buffer); an.MaximumLength = an.Length + 1;
-        CHECK(pLdrGetProcedureAddress(GetModuleHandleW(L"kernel32.dll"), &an, 0, &proc) == (NTSTATUS)0xC000007A && proc == NULL);
+        CHECK(pLdrGetProcedureAddress(GetModuleHandleW(L"kernel32.dll"), &an, 0, &proc) == (NTSTATUS)0xC0000139 && proc == NULL);
         CHECK(pLdrGetProcedureAddress(GetModuleHandleW(L"kernel32.dll"), &an, 0, NULL) == ST_INVALID);
         an.Buffer = "GetTickCount"; an.Length = (USHORT)strlen(an.Buffer); an.MaximumLength = an.Length + 1;
         CHECK(pLdrGetProcedureAddress(GetModuleHandleW(L"kernel32.dll"), &an, 0, &proc) == ST_OK && proc == (void *)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "GetTickCount"));

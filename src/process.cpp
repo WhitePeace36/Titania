@@ -324,7 +324,13 @@ static void peb_init(void)
     tt_loader_publish_lock();
     tt_apiset_map_init();
     *(void **)(tt_peb + PEB_GdiSharedHandleTable) = tt_gdi_shared_table_init();
-    *(HANDLE *)(tt_peb + PEB_ProcessHeap) = tt_get_process_heap();
+    HANDLE proc_heap = tt_get_process_heap();
+    *(HANDLE *)(tt_peb + PEB_ProcessHeap) = proc_heap;
+    static HANDLE peb_process_heaps[16];
+    peb_process_heaps[0] = proc_heap;
+    *(ULONG *)(tt_peb + PEB_NumberOfHeaps) = 1;
+    *(ULONG *)(tt_peb + PEB_MaximumNumberOfHeaps) = 16;
+    *(HANDLE **)(tt_peb + PEB_ProcessHeaps) = peb_process_heaps;
     tt_crt_ioinfo_init();   /* block0 on the <8 TB process heap before tt_crt_inherit_fds */
     DWORD pp_err = 0;
     RTL_USER_PROCESS_PARAMETERS *pp = (RTL_USER_PROCESS_PARAMETERS *)tt_virtual_alloc(

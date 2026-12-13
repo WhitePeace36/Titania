@@ -193,8 +193,13 @@ static void test_vm_rw_probing(void)
     void *near_max = (void *)(ULONG_PTR)0xFFFFFFF8UL;
 #endif
     void *wrap = (void *)(ULONG_PTR)(~(ULONG_PTR)7);
+#ifdef _WIN64
     CHECK(pNtReadVirtualMemory(me, kern, tmp, 8, &done) == ST_ACCESS_VIOLATION, "read kern addr");
     CHECK(pNtReadVirtualMemory(me, kern, tmp, 0, &done) == ST_ACCESS_VIOLATION, "read kern addr len=0");
+#else
+    CHECK(pNtReadVirtualMemory(me, kern, tmp, 8, &done) == ST_PARTIAL_COPY && done == 0, "read kern addr wow64");
+    CHECK(pNtReadVirtualMemory(me, kern, tmp, 0, &done) == ST_SUCCESS && done == 0, "read kern addr len=0 wow64");
+#endif
     CHECK(pNtReadVirtualMemory(me, rw, kern, 8, &done) == ST_ACCESS_VIOLATION, "read kern buf");
     CHECK(pNtReadVirtualMemory(me, near_max, tmp, 32, &done) == ST_ACCESS_VIOLATION, "read cross user max");
     CHECK(pNtReadVirtualMemory(me, wrap, tmp, 16, &done) == ST_ACCESS_VIOLATION, "read wrap addr");

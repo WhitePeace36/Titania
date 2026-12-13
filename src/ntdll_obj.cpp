@@ -107,6 +107,7 @@ enum dir_id {
     DIR_KNOWNDLLS = 17,
     DIR_KNOWNDLLS32 = 18,
     DIR_BNOLINKS = 19,
+    DIR_DRIVER = 20,
 };
 
 static const char *const known_dlls[] = {
@@ -767,6 +768,7 @@ static std::vector<ns_entry> dir_entries(int dir)
         add_dir(u"BaseNamedObjects", DIR_BNO_GLOBAL);
         add_dir(u"Device", DIR_DEVICE);
         add_link(u"DosDevices", u"\\??");
+        add_dir(u"Driver", DIR_DRIVER);
         add_dir(u"GLOBAL??", DIR_GLOBAL_DOSDEVICES);
         add_dir(u"KnownDlls", DIR_KNOWNDLLS);
         add_dir(u"KnownDlls32", DIR_KNOWNDLLS32);
@@ -828,6 +830,13 @@ static std::vector<ns_entry> dir_entries(int dir)
         add_dev(u"MailSlot");
         add_dev(u"NamedPipe");
         add_dev(u"Null");
+        break;
+    }
+    case DIR_DRIVER: {
+        static const char16_t *const drivers[] = {
+            u"ACPI", u"AFD", u"Classpnp", u"Disk", u"Ntfs", u"Null", u"PartMgr", u"pci", u"Tcpip", u"volmgr",
+        };
+        for (const char16_t *d : drivers) out.push_back({ d, u"Driver", {}, -99 });
         break;
     }
     case DIR_BNO_GLOBAL:

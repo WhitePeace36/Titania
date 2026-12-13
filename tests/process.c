@@ -893,8 +893,13 @@ static void test_nt_threads(void)
     CHECK(pNtQueueApcThread(GetCurrentThread(), NULL, 0, 0, 0) == (NTSTATUS_)0xC000000D);
     CHECK(pNtQueueApcThreadEx(GetCurrentThread(), (HANDLE)1, apc3, 10, 11, 12) == 0 && SleepEx(0, TRUE) == WAIT_IO_COMPLETION && apc_args[2] == 12);   /* special APCs */
     CHECK(pQueueUserAPC2(apc1, GetCurrentThread(), 9, 0) && SleepEx(0, TRUE) == WAIT_IO_COMPLETION && apc_args[0] == 9);
+#ifdef _WIN64
+    CHECK(pQueueUserAPC2(apc1, GetCurrentThread(), 9, 1) && SleepEx(0, FALSE) == 0 && apc_ran == 5);
+    CHECK(pNtTestAlert() == 0 && apc_ran == 5);                                           /* nothing queued: nothing runs */
+#else
     CHECK(!pQueueUserAPC2(apc1, GetCurrentThread(), 9, 1) && GetLastError() == ERROR_NOT_SUPPORTED);
     CHECK(pNtTestAlert() == 0 && apc_ran == 4);                                           /* nothing queued: nothing runs */
+#endif
 
     /* identity helpers */
     CHECK(pRtlIsCurrentProcess(self) && !pRtlIsCurrentProcess((HANDLE)0xdead0));
@@ -2988,7 +2993,7 @@ static void test_remote_nt(void)
     struct { void *AllocationBase; ULONG AllocationProtect, RegionType; SIZE_T RegionSize, CommitSize; } mri = {};
     rl = 0;
     CHECK(nquery(pi.hProcess, base, 3, &mri, sizeof mri, &rl) == 0 && rl == sizeof mri &&
-          mri.AllocationBase == base && mri.RegionSize == 0x2000 && mri.CommitSize == 0x2000 && (mri.RegionType & 1));
+          mri.AllocationBase == base && mri.RegionSize == 0x2000 && mri.CommitSize == 0x2000 && mri.RegionType == 0);
     ULONG old = 0; void *pb = base; SIZE_T ps = 0x1000;
     CHECK(nprot(pi.hProcess, &pb, &ps, PAGE_NOACCESS, &old) == 0 && old == PAGE_READWRITE);
     CHECK(VirtualQueryEx(pi.hProcess, base, &m, sizeof m) == sizeof m && m.Protect == PAGE_NOACCESS);

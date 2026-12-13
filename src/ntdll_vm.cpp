@@ -356,6 +356,7 @@ NTSTATUS ext_params(const EXT_PARAM *p, ULONG n, ADDR_REQ *req)
     for (ULONG i = 0; i < n; i++) {
         EXT_PARAM ep;
         memcpy(&ep, p + i, sizeof ep);
+        if (ep.Type & ~0xFFULL) return ST_INVALID_PARAMETER;
         unsigned type = (unsigned)(ep.Type & 0xFF);
         if (type < 32) { if (seen >> type & 1) return ST_INVALID_PARAMETER; seen |= 1u << type; }
         switch (type) {
@@ -847,7 +848,7 @@ static WINAPI NTSTATUS tt_NtExtendSection(HANDLE sec, LARGE_INTEGER *new_size)
     if (o->type != TT_OBJ_MAPPING) return ST_OBJECT_TYPE_MISMATCH;
     DWORD acc = tt_handle_access(sec);
     if (acc && !(acc & 0x0010u /* SECTION_EXTEND_SIZE */)) return ST_ACCESS_DENIED;
-    if (o->u.mapping.prot & SEC_IMAGE) return ST_SECTION_NOT_EXTENDED;
+    if ((o->u.mapping.prot & SEC_IMAGE) || !(o->u.mapping.prot & SEC_FILE)) return ST_SECTION_NOT_EXTENDED;
     DWORD sp = o->u.mapping.prot & 0xFFu;
     if ((sp != 0x04u && sp != 0x40u) || o->u.mapping.fd < 0) return ST_SECTION_NOT_EXTENDED;
     if (req_sz < 0) return ST_INVALID_PARAMETER;
@@ -1344,7 +1345,7 @@ static NTSTATUS nt_lock_virtual_memory_impl(HANDLE process, void **base, SIZE_T 
     if (e <= a) return ST_INVALID_PARAMETER;   /* 32-bit wraparound */
     for (uintptr_t p = a; p < e;) {   /* every page committed and accessible */
         MBI m;
-        if (!query((void *)p, &m) || !m.RegionSize || m.State != MEM_COMMIT_ || (m.Protect & 0x1 /* PAGE_NOACCESS */) || (m.Protect & 0x100 /* PAGE_GUARD */)) return (NTSTATUS)0xC000002D;   /* STATUS_NOT_COMMITTED */
+        if (!query((void *)p, &m) || !m.RegionSize || m.State != MEM_COMMIT_ || (m.Protect & 0x1 /* PAGE_NOACCESS */) || (m.Protect & 0x100 /* PAGE_GUARD */)) return ST_ACCESS_VIOLATION;
         uintptr_t next = (uintptr_t)m.BaseAddress + m.RegionSize;
         if (next <= p) break;
         p = next;

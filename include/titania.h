@@ -457,6 +457,9 @@ static_assert(sizeof(RTL_USER_PROCESS_PARAMETERS) == (TT_64 ? 0x410 : 0x2A4), "R
 #define PEB_TlsExpansionBitmapBits 0x328
 #define PEB_NumberOfProcessors 0x0B8
 #define PEB_NtGlobalFlag      0x0BC
+#define PEB_NumberOfHeaps     0x0E8
+#define PEB_MaximumNumberOfHeaps 0x0EC
+#define PEB_ProcessHeaps      0x0F0
 #define PEB_GdiSharedHandleTable 0x0F8
 #define PEB_OSMajorVersion    0x118
 #define PEB_OSMinorVersion    0x11C
@@ -475,6 +478,9 @@ static_assert(sizeof(RTL_USER_PROCESS_PARAMETERS) == (TT_64 ? 0x410 : 0x2A4), "R
 #define PEB_TlsExpansionBitmapBits 0x154
 #define PEB_NumberOfProcessors 0x064
 #define PEB_NtGlobalFlag      0x068
+#define PEB_NumberOfHeaps     0x088
+#define PEB_MaximumNumberOfHeaps 0x08C
+#define PEB_ProcessHeaps      0x090
 #define PEB_GdiSharedHandleTable 0x094
 #define PEB_OSMajorVersion    0x0A4
 #define PEB_OSMinorVersion    0x0A8
@@ -587,6 +593,7 @@ typedef struct tt_thread {
     int tls_count;
     void *exit_jmp;                 /* sigjmp_buf* for ExitThread */
     struct tt_apc *apcs;            /* queued user APCs (apc_lock) */
+    struct tt_apc *special_apcs;    /* queued special user APCs (QueueUserAPC2 SPECIAL_USER_APC, apc_lock) */
     uint32_t apc_lock;              /* tt_lock word: the APC queue (native threads queue APCs too) */
     uint32_t wake_sleeping;         /* 1 while blocked on wake_seq in a wait: wakers skip the futex call otherwise */
     uint32_t msg_waiting;           /* > 0 while waiting on the message queue (GetMessage/MsgWait/move_size/send_message_ex) */
@@ -1391,6 +1398,7 @@ void tt_event_reset(tt_object *o);            /* ResetEvent: any thread */
 bool tt_event_op_prev(tt_object *o, int op);  /* NtSet/Reset/PulseEvent (op 0/1/2): the state before */
 extern uint32_t tt_steam_overlay_gen;         /* odd while __wine_steamclient_GameOverlayActivated is signaled, +1 per open/close (sync.cpp) */
 bool tt_queue_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg);   /* native threads too; false: out of memory */
+bool tt_queue_special_apc(tt_thread *t, void (WINAPI *fn)(ULONG_PTR), ULONG_PTR arg);
 void tt_alert_thread(tt_thread *t);                                             /* NtAlertResumeThread: user-mode alert */
 void tt_run_apcs(void);                                                         /* drain calling thread's queued user APCs without touching user_alerted */
 /* No-suspend regions. SuspendThread (and TerminateThread, which stops its target first) does not stop a

@@ -345,18 +345,19 @@ static void test_debug_control(void)
     adj_t adj = (adj_t)ntp("RtlAdjustPrivilege");
     BOOLEAN was = FALSE;
     NTSTATUS off = adj(20 /* SeDebugPrivilege */, FALSE, FALSE, &was);
-    /* the privilege comes first: bad buffers do not matter yet */
-    CHECKX(sdc(0, NULL, 0, NULL, 0, NULL), ST_ACCESS_DENIED);   /* Windows-run Wine ntdll info.c:4316 */
-    CHECKX(zsdc(0, (void *)(ULONG_PTR)0x10, 16, ro_page, 16, NULL), ST_ACCESS_DENIED);
-    if (off == ST_SUCCESS && adj(20, TRUE, FALSE, &was) == ST_SUCCESS) {   /* an elevated token holds it */
-        CHECKX(sdc(0, NULL, 0, NULL, 0, NULL), ST_DEBUGGER_INACTIVE);
-        CHECKX(sdc(0, (void *)(ULONG_PTR)0x10, 16, NULL, 0, NULL), ST_AV);
-        CHECKX(sdc(0, NULL, 0, ro_page, 16, NULL), ST_AV);
-        arm_guard(guard_page);
-        CHECKX(sdc(0, guard_page, 16, NULL, 0, NULL), ST_GUARD);
-        adj(20, FALSE, FALSE, &was);
-        CHECKX(sdc(0, NULL, 0, NULL, 0, NULL), ST_ACCESS_DENIED);
-    } else printf("note: SeDebugPrivilege not held (not elevated): enabled path skipped\n");
+    /* Win11 26100: cmd 0 -> STATUS_DEBUGGER_INACTIVE (x64) / STATUS_NOT_IMPLEMENTED (WoW64); cmd 29 -> STATUS_INFO_LENGTH_MISMATCH */
+#ifdef _WIN64
+    CHECKX(sdc(0, NULL, 0, NULL, 0, NULL), ST_DEBUGGER_INACTIVE);
+    CHECKX(sdc(0, (void *)(ULONG_PTR)0x10, 16, NULL, 0, NULL), ST_AV);
+    CHECKX(sdc(0, NULL, 0, ro_page, 16, NULL), ST_AV);
+    arm_guard(guard_page);
+    CHECKX(sdc(0, guard_page, 16, NULL, 0, NULL), ST_GUARD);
+    CHECKX(sdc(1, NULL, 0, NULL, 0, NULL), ST_ACCESS_DENIED);
+#else
+    CHECKX(sdc(0, NULL, 0, NULL, 0, NULL), (NTSTATUS)0xC0000002);
+#endif
+    CHECKX(zsdc(29, NULL, 0, NULL, 0, NULL), (NTSTATUS)0xC0000004);
+    (void)off;
 }
 
 static const BYTE lowbox_sid[] = { 1, 2, 0, 0, 0, 0, 0, 15, 2, 0, 0, 0, 1, 0, 0, 0 };   /* S-1-15-2-1 */
