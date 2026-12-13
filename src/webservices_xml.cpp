@@ -4091,7 +4091,6 @@ HRESULT WINAPI WsGetWriterProperty(WS_XML_WRITER *writer, WS_XML_WRITER_PROPERTY
         case WS_XML_WRITER_PROPERTY_MAX_MIME_PARTS_BUFFER_SIZE: return write_u32(writer->maxMimePartsBufferSize);
         case WS_XML_WRITER_PROPERTY_ALLOW_INVALID_CHARACTER_REFERENCES: return write_u32((uint32_t)writer->allowInvalidCharRefs);
         case WS_XML_WRITER_PROPERTY_MAX_NAMESPACES: return write_u32(writer->maxNamespaces);
-        case WS_XML_WRITER_PROPERTY_COMPRESS_EMPTY_ELEMENTS: return write_u32((uint32_t)writer->compressEmptyElements);
         case WS_XML_WRITER_PROPERTY_EMIT_UNCOMPRESSED_EMPTY_ELEMENTS: return write_u32((uint32_t)writer->emitUncompressedEmptyElements);
         case WS_XML_WRITER_PROPERTY_INITIAL_BUFFER: {
             if (valueSize != sizeof(WS_BYTES)) return E_INVALIDARG;

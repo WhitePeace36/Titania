@@ -190,9 +190,8 @@ static WINAPI HRESULT tt_VarDateFromUdate(UDATE_ *pudateIn, ULONG dwFlags, DATE 
 
 static WINAPI HRESULT tt_VarMonthName(int iMonth, int fAbbrev, ULONG dwFlags, BSTR *pbstrOut)
 {
-    if (!pbstrOut) return E_INVALIDARG;
+    if (!pbstrOut || iMonth < 1 || iMonth > 12) return E_INVALIDARG;
     *pbstrOut = nullptr;
-    if (iMonth < 1 || iMonth > 12) return E_INVALIDARG;
     static const char16_t *const full[12] = {
         u"January", u"February", u"March", u"April", u"May", u"June",
         u"July", u"August", u"September", u"October", u"November", u"December"
@@ -211,9 +210,8 @@ static WINAPI HRESULT tt_VarMonthName(int iMonth, int fAbbrev, ULONG dwFlags, BS
 
 static WINAPI HRESULT tt_VarWeekdayName(int iWeekday, int fAbbrev, int iFirstDay, ULONG dwFlags, BSTR *pbstrOut)
 {
-    if (!pbstrOut) return E_INVALIDARG;
+    if (!pbstrOut || iWeekday < 1 || iWeekday > 7 || iFirstDay < 0 || iFirstDay > 7) return E_INVALIDARG;
     *pbstrOut = nullptr;
-    if (iWeekday < 1 || iWeekday > 7 || iFirstDay < 0 || iFirstDay > 7) return E_INVALIDARG;
     /* LOCALE_SDAYNAME1..7 are Mon..Sun (0x2A..0x30), abbrev 0x31..0x37.
      * In Automation: 1=Sunday, 2=Monday, ..., 7=Saturday; iFirstDay==0 uses LOCALE_IFIRSTDAYOFWEEK. */
     DWORD no_ov = (dwFlags & 0x0004) ? 0x80000000u : 0u;
@@ -739,11 +737,11 @@ static WINAPI HRESULT tt_VarFormatNumber(VARIANT *pvarIn, int iNumDig, int iIncL
 {
     (void)dwFlags;
     if (!pvarIn || !pbstrOut) return E_INVALIDARG;
-    *pbstrOut = nullptr;
     if (iNumDig < -1 || iNumDig > 99 || iIncLead < -2 || iIncLead > 0 || iUseParens < -2 || iUseParens > 0 || iGroup < -2 || iGroup > 0) {
         tt_set_last_error(0);
         return E_INVALIDARG;
     }
+    *pbstrOut = nullptr;
     if (pvarIn->vt == VT_NULL) {
         *pbstrOut = tt_SysAllocStringLen(nullptr, 0);
         return *pbstrOut ? S_OK : E_OUTOFMEMORY;
@@ -762,11 +760,11 @@ static WINAPI HRESULT tt_VarFormatPercent(VARIANT *pvarIn, int iNumDig, int iInc
 {
     (void)dwFlags;
     if (!pvarIn || !pbstrOut) return E_INVALIDARG;
-    *pbstrOut = nullptr;
     if (iNumDig < -1 || iNumDig > 99 || iIncLead < -2 || iIncLead > 0 || iUseParens < -2 || iUseParens > 0 || iGroup < -2 || iGroup > 0) {
         tt_set_last_error(0);
         return E_INVALIDARG;
     }
+    *pbstrOut = nullptr;
     if (pvarIn->vt == VT_NULL) {
         *pbstrOut = tt_SysAllocStringLen(nullptr, 0);
         return *pbstrOut ? S_OK : E_OUTOFMEMORY;
@@ -785,11 +783,11 @@ static WINAPI HRESULT tt_VarFormatCurrency(VARIANT *pvarIn, int iNumDig, int iIn
 {
     (void)dwFlags;
     if (!pvarIn || !pbstrOut) return E_INVALIDARG;
-    *pbstrOut = nullptr;
     if (iNumDig < -1 || iNumDig > 99 || iIncLead < -2 || iIncLead > 0 || iUseParens < -2 || iUseParens > 0 || iGroup < -2 || iGroup > 0) {
         tt_set_last_error(0);
         return E_INVALIDARG;
     }
+    *pbstrOut = nullptr;
     if (pvarIn->vt == VT_NULL) {
         *pbstrOut = tt_SysAllocStringLen(nullptr, 0);
         return *pbstrOut ? S_OK : E_OUTOFMEMORY;
@@ -805,9 +803,8 @@ static WINAPI HRESULT tt_VarFormatCurrency(VARIANT *pvarIn, int iNumDig, int iIn
 
 static WINAPI HRESULT tt_VarFormatDateTime(VARIANT *pvarIn, int iNamedFormat, ULONG dwFlags, BSTR *pbstrOut)
 {
-    if (!pvarIn || !pbstrOut) return E_INVALIDARG;
+    if (!pvarIn || !pbstrOut || iNamedFormat < 0 || iNamedFormat > 4) return E_INVALIDARG;
     *pbstrOut = nullptr;
-    if (iNamedFormat < 0 || iNamedFormat > 4) return E_INVALIDARG;
     if (pvarIn->vt == VT_NULL) { *pbstrOut = nullptr; return S_OK; }
     VARIANT dv; tt_VariantInit(&dv);
     HRESULT hr = tt_VariantChangeTypeEx(&dv, pvarIn, 0x0400, 0, VT_DATE);
@@ -3197,17 +3194,33 @@ static WINAPI HRESULT tt_CreateDispTypeInfo(INTERFACEDATA_ *pidata, LCID lcid, I
 {
     if (!pptinfo) return E_INVALIDARG;
     *pptinfo = nullptr;
-    if (pidata) {
+    /* Windows stores pidata lazily without dereferencing it at creation time. */
+    bool have_data = pidata && tt_mem_readable(pidata, sizeof(*pidata));
+    if (have_data) {
         if (pidata->cMembers && !pidata->pmethdata) return E_INVALIDARG;
         if (pidata->cMembers > 65535) return E_INVALIDARG;
-        for (UINT i = 0; i < pidata->cMembers; i++) {
-            const METHODDATA_ &md = pidata->pmethdata[i];
-            if (md.cArgs > 1024 || (md.cArgs && !md.ppdata)) return E_INVALIDARG;
+        if (pidata->cMembers && !tt_mem_readable(pidata->pmethdata, (size_t)pidata->cMembers * sizeof(METHODDATA_)))
+            have_data = false;
+        if (have_data) {
+            for (UINT i = 0; i < pidata->cMembers; i++) {
+                const METHODDATA_ &md = pidata->pmethdata[i];
+                if (md.cArgs > 1024 || (md.cArgs && !md.ppdata)) return E_INVALIDARG;
+                size_t slen = 0;
+                if (md.szName && (!tt_safe_wcsnlen(md.szName, 65536, &slen) || slen >= 65536)) { have_data = false; break; }
+                if (md.cArgs && !tt_mem_readable(md.ppdata, (size_t)md.cArgs * sizeof(PARAMDATA_))) { have_data = false; break; }
+                for (UINT k = 0; k < md.cArgs; k++) {
+                    if (md.ppdata[k].szName && (!tt_safe_wcsnlen(md.ppdata[k].szName, 65536, &slen) || slen >= 65536)) {
+                        have_data = false;
+                        break;
+                    }
+                }
+                if (!have_data) break;
+            }
         }
     }
     DispTypeInfoImpl *ti = new (std::nothrow) DispTypeInfoImpl(lcid);
     if (!ti) return E_OUTOFMEMORY;
-    UINT count = pidata ? pidata->cMembers : 0;
+    UINT count = have_data ? pidata->cMembers : 0;
     ti->methods.reserve(count);
     for (UINT i = 0; i < count; i++) {
         const METHODDATA_ &md = pidata->pmethdata[i];

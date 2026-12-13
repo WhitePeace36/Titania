@@ -269,6 +269,7 @@ static ULONG bstr_size_e(ULONG *flags, ULONG start, BSTR *s, DWORD *err)
 }
 extern "C" WINAPI ULONG tt_BSTR_UserSize(ULONG *flags, ULONG start, BSTR *s)
 {
+    if (!s) return start;
     DWORD err = 0;
     ULONG sz = bstr_size_e(flags, start, s, &err);
     if (err) raise(err);
@@ -290,6 +291,7 @@ static void bstr_marshal_w(WireWrite &ww, BSTR *s)
 }
 extern "C" WINAPI unsigned char *tt_BSTR_UserMarshal(ULONG *flags, unsigned char *buf, BSTR *s)
 {
+    if (!s) return buf;
     WireWrite ww = make_wire_write(flags, buf);
     bstr_marshal_w(ww, s);
     if (ww.err) raise(ww.err);
@@ -503,6 +505,7 @@ static ULONG safearray_size_d(ULONG *flags, ULONG start, SAFEARRAY **psa, int de
 }
 extern "C" WINAPI ULONG tt_LPSAFEARRAY_UserSize(ULONG *flags, ULONG start, SAFEARRAY **psa)
 {
+    if (!psa) return start;
     DWORD err = 0;
     ULONG sz = safearray_size_d(flags, start, psa, 0, &err);
     if (err) raise(err);
@@ -561,6 +564,7 @@ static void safearray_marshal_w(ULONG *flags, WireWrite &ww, SAFEARRAY **psa, co
 }
 extern "C" WINAPI unsigned char *tt_LPSAFEARRAY_UserMarshal(ULONG *flags, unsigned char *buf, SAFEARRAY **psa)
 {
+    if (!psa) return buf;
     WireWrite ww = make_wire_write(flags, buf);
     safearray_marshal_w(flags, ww, psa);
     if (ww.err) raise(ww.err);
@@ -856,6 +860,7 @@ static ULONG variant_size_d(ULONG *flags, ULONG start, VARIANT *v, int depth, DW
 }
 extern "C" WINAPI ULONG tt_VARIANT_UserSize(ULONG *flags, ULONG start, VARIANT *v)
 {
+    if (!v) return start;
     DWORD err = 0;
     ULONG sz = variant_size_d(flags, start, v, 0, &err);
     if (err) raise(err);
@@ -913,6 +918,7 @@ static void variant_marshal_w(ULONG *flags, WireWrite &ww, VARIANT *v)
 }
 extern "C" WINAPI unsigned char *tt_VARIANT_UserMarshal(ULONG *flags, unsigned char *buf, VARIANT *v)
 {
+    if (!v) return buf;
     WireWrite ww = make_wire_write(flags, buf);
     variant_marshal_w(flags, ww, v);
     if (ww.err) raise(ww.err);
@@ -981,6 +987,7 @@ static void variant_unmarshal_w(ULONG *flags, Wire &w, VARIANT *v)
 }
 extern "C" WINAPI unsigned char *tt_VARIANT_UserUnmarshal(ULONG *flags, unsigned char *buf, VARIANT *v)
 {
+    if (!v) return buf;
     Wire w = make_wire(flags, buf);
     variant_unmarshal_w(flags, w, v);
     if (w.err) raise(w.err);

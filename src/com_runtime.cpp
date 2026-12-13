@@ -1273,6 +1273,7 @@ static WINAPI HRESULT tt_GetRunningObjectTable(DWORD reserved, IRunningObjectTab
 static WINAPI HRESULT tt_RegisterActiveObject(tt::IUnknown *obj, const GUID *clsid, DWORD flags, DWORD *reg)
 {
     if (!obj || !clsid || !reg) return E_INVALIDARG;
+    if (tt_com_apartment() < 0) return CO_E_NOTINITIALIZED;
     *reg = 0;
     tt::IUnknown *u = nullptr;   /* the object's identity is registered, as Windows does */
     if (obj->QueryInterface(IID_IUnknown, (void **)&u) < 0 || !u) return E_NOINTERFACE;

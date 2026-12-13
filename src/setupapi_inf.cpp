@@ -711,7 +711,7 @@ WINAPI void tt_SetupCloseInfFile(void *h)
     Inf *f;
     {
         tt::ScopedLock l(infs_lock);
-        if (!infs.erase((Inf *)h)) { if (!h) set_error(0); return; }
+        if (!infs.erase((Inf *)h)) return;
         f = (Inf *)h;
     }
     while (f) { Inf *n = f->next; delete f; f = n; }

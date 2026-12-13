@@ -257,12 +257,12 @@ static void test_h6_h7_h8_h9_m2_m5_usrmarshal(void)
     EXPECT_RAISE(RPC_X_BAD_STUB_DATA, HBITMAP_UserMarshal(&g_flags_local, g_wire, &bad_bmp));
     DeleteObject(bmp);
 
-    /* H7: NULL third-parameter guards */
-    EXPECT_RAISE(RPC_X_NULL_REF_POINTER, BSTR_UserSize(&g_flags_inproc, 0, NULL));
-    EXPECT_RAISE(RPC_X_NULL_REF_POINTER, BSTR_UserMarshal(&g_flags_inproc, g_wire, NULL));
+    /* Win11 26100: BSTR/LPSAFEARRAY UserSize/UserMarshal return start/buf on NULL object pointer; UserUnmarshal raises. */
+    CHECK(BSTR_UserSize(&g_flags_inproc, 0, NULL) == 0);
+    CHECK(BSTR_UserMarshal(&g_flags_inproc, g_wire, NULL) == g_wire);
     EXPECT_RAISE(RPC_X_NULL_REF_POINTER, BSTR_UserUnmarshal(&g_flags_inproc, g_wire, NULL));
-    EXPECT_RAISE(RPC_X_NULL_REF_POINTER, LPSAFEARRAY_UserSize(&g_flags_inproc, 0, NULL));
-    EXPECT_RAISE(RPC_X_NULL_REF_POINTER, LPSAFEARRAY_UserMarshal(&g_flags_inproc, g_wire, NULL));
+    CHECK(LPSAFEARRAY_UserSize(&g_flags_inproc, 0, NULL) == 0);
+    CHECK(LPSAFEARRAY_UserMarshal(&g_flags_inproc, g_wire, NULL) == g_wire);
     EXPECT_RAISE(RPC_X_NULL_REF_POINTER, LPSAFEARRAY_UserUnmarshal(&g_flags_inproc, g_wire, NULL));
     /* Win11 26100: handle UserSize/UserMarshal return start/buf on NULL object pointer; UserUnmarshal raises. */
     CHECK(HGLOBAL_UserSize(&g_flags_inproc, 0, NULL) == 0);

@@ -3126,9 +3126,9 @@ static WINAPI HRESULT tt_D3DAssemble(const void *data, SIZE_T data_size, const c
 
 static WINAPI HRESULT tt_D3DLoadModule(const void *data, SIZE_T size, ID3D11Module_ **module)
 {
+    if (!data || !size) return E_INVALIDARG;
     if (!module) return E_INVALIDARG;
     *module = nullptr;
-    if (!data || !size) return E_INVALIDARG;
     if (size < 32) return E_FAIL;
 
     std::vector<dxbc_chunk> cs;

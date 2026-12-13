@@ -71,7 +71,7 @@ static void test_matrix_ok_probes(void)
     /* setupapi.dll INF/setup probes */
     SetLastError(0xdeadbeef);
     SetupCloseInfFile(NULL);
-    CHECK(GetLastError() == 0, "SetupCloseInfFile(NULL) expected GLE=0 (Win11 26100), got %lu", GetLastError());
+    CHECK(GetLastError() == 0xdeadbeef, "SetupCloseInfFile(NULL) expected GLE unchanged (Win11 26100), got %lu", GetLastError());
 
     CHECK(SetupOpenInfFileA(NULL, NULL, INF_STYLE_WIN4, NULL) == INVALID_HANDLE_VALUE, "SetupOpenInfFileA(NULL) succeeded");
     CHECK(SetupOpenInfFileW(NULL, NULL, INF_STYLE_WIN4, NULL) == INVALID_HANDLE_VALUE, "SetupOpenInfFileW(NULL) succeeded");

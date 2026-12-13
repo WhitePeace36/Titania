@@ -3413,7 +3413,8 @@ static ULONG set_option_common(LDAP_ *ld, INT option, const void *invalue, bool 
     case LDAP_OPT_SSL_:                 if (!read_bool_opt(tmp)) return LDAP_PARAM_ERROR; s->use_ssl = tmp != 0; return LDAP_SUCCESS;
     case LDAP_OPT_REFERRAL_HOP_LIMIT_:  if (!read_u32(tmp)) return LDAP_PARAM_ERROR; s->pub.ld_refhoplimit = tmp; return LDAP_SUCCESS;
     case LDAP_OPT_PROTOCOL_VERSION_:
-        if (!read_u32(tmp) || (tmp != LDAP_VERSION2_ && tmp != LDAP_VERSION3_)) { set_ldap_err(&s->pub, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
+        if (!read_u32(tmp)) { set_ldap_err(&s->pub, LDAP_PARAM_ERROR); return LDAP_PARAM_ERROR; }
+        if (tmp != LDAP_VERSION2_ && tmp != LDAP_VERSION3_) { set_ldap_err(&s->pub, LDAP_LOCAL_ERROR); return LDAP_LOCAL_ERROR; }
         s->pub.ld_version = tmp;
         return LDAP_SUCCESS;
     case LDAP_OPT_HOST_NAME_: {

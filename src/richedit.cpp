@@ -5167,7 +5167,7 @@ LRESULT re_selection_type(re *e)
 /* exports: windowless ITextServices, window procedures, and IIDs */
 static WINAPI LONG tt_CreateTextServices(void *outer, void *host, void **out)
 {
-    if (!out || !tt_mem_writable(out, sizeof(void *))) return (LONG)0x80004003; /* E_POINTER */
+    if (!out || !tt_mem_writable(out, sizeof(void *))) return (LONG)0x80070057; /* E_INVALIDARG */
     *out = nullptr;
     if (!host) return (LONG)0x80004003; /* E_POINTER */
     if (!tt_mem_readable(host, sizeof(void *))) return (LONG)0x80070057; /* E_INVALIDARG */

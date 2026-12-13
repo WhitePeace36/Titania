@@ -721,12 +721,12 @@ static WINAPI HRESULT tt_VarBoolFromStr(const WCHAR *s, LCID l, ULONG f, VARIANT
     if (hr == DISP_E_TYPEMISMATCH) tt_set_last_error((f & ~0xD00003FFu) ? ERROR_INVALID_PARAMETER : 0);
     return hr;
 }
-static WINAPI HRESULT bstr_from(VARIANT v, BSTR *o, LCID lcid = 0x409) { VARIANT r; tt_VariantInit(&r); HRESULT hr = tt_VariantChangeTypeEx(&r, &v, lcid, 0, VT_BSTR); if (hr >= 0) *o = r.bstrVal; return hr; }
+static WINAPI HRESULT bstr_from(VARIANT v, BSTR *o, LCID lcid = 0x409) { if (!o) return E_INVALIDARG; VARIANT r; tt_VariantInit(&r); HRESULT hr = tt_VariantChangeTypeEx(&r, &v, lcid, 0, VT_BSTR); if (hr >= 0) *o = r.bstrVal; return hr; }
 static WINAPI HRESULT tt_VarBstrFromI4(LONG x, LCID l, ULONG f, BSTR *o) { if (f & ~0xD00003FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; } VARIANT v; tt_VariantInit(&v); v.vt = VT_I4; v.lVal = x; return bstr_from(v, o, l); }
 static WINAPI HRESULT tt_VarBstrFromI8(LONGLONG x, LCID l, ULONG f, BSTR *o) { if (f & ~0xD00003FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; } VARIANT v; tt_VariantInit(&v); v.vt = VT_I8; v.llVal = x; return bstr_from(v, o, l); }
 static WINAPI HRESULT tt_VarBstrFromUI4(ULONG x, LCID l, ULONG f, BSTR *o) { if (f & ~0xD00003FFu) { tt_set_last_error(ERROR_INVALID_PARAMETER); return E_INVALIDARG; } VARIANT v; tt_VariantInit(&v); v.vt = VT_UI4; v.ulVal = x; return bstr_from(v, o, l); }
 static WINAPI HRESULT tt_VarBstrFromR8(double x, LCID l, ULONG f, BSTR *o) { (void)f; VARIANT v; tt_VariantInit(&v); v.vt = VT_R8; v.dblVal = x; return bstr_from(v, o, l); }
-static WINAPI HRESULT tt_VarBstrFromBool(VARIANT_BOOL x, LCID l, ULONG f, BSTR *o) { VARIANT v; tt_VariantInit(&v); v.vt = VT_BOOL; v.boolVal = x; VARIANT r; tt_VariantInit(&r); HRESULT hr = tt_VariantChangeTypeEx(&r, &v, l, (USHORT)f, VT_BSTR); if (hr >= 0) *o = r.bstrVal; return hr; }
+static WINAPI HRESULT tt_VarBstrFromBool(VARIANT_BOOL x, LCID l, ULONG f, BSTR *o) { if (!o) return E_INVALIDARG; VARIANT v; tt_VariantInit(&v); v.vt = VT_BOOL; v.boolVal = x; VARIANT r; tt_VariantInit(&r); HRESULT hr = tt_VariantChangeTypeEx(&r, &v, l, (USHORT)f, VT_BSTR); if (hr >= 0) *o = r.bstrVal; return hr; }
 static WINAPI HRESULT tt_VarR8FromI4(LONG x, double *o) { if (!o) return E_INVALIDARG; *o = x; return S_OK; }
 static WINAPI HRESULT tt_VarI4FromR8(double x, LONG *o) { num n = { false, 0, x }; int64_t i; HRESULT hr = num_to_int(n, INT32_MIN, INT32_MAX, &i); if (hr >= 0) *o = (LONG)i; return hr; }
 

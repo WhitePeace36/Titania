@@ -951,8 +951,9 @@ static BOOL extent(HDC h, const WCHAR *s, int n, bool gi, int max_extent, int *f
 static WINAPI BOOL tt_GetTextExtentPoint32W(HDC h, LPCWSTR s, int n, SIZE *sz) { return sz && extent(h, s, n, false, -1, nullptr, nullptr, sz); }
 static WINAPI BOOL tt_GetTextExtentPoint32A(HDC h, LPCSTR s, int n, SIZE *sz)
 {
-    if (!sz) return FALSE;
+    if (!sz || !tt_mem_writable(sz, sizeof(*sz))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (n > 16 * 1024 * 1024) { if (!h) tt_set_last_error(ERROR_INVALID_PARAMETER); else gdi_has_dc(h, true); return FALSE; }
+    if (n > 0 && (!s || !tt_mem_readable(s, (size_t)n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string a(s ? s : "", s ? (size_t)std::max(n, 0) : 0);
     tt::A16 w(a.c_str());
     return extent(h, w.c_str(), (int)tt_wcslen(w.c_str()), false, -1, nullptr, nullptr, sz);
@@ -963,8 +964,9 @@ static WINAPI BOOL tt_GetTextExtentExPointW(HDC h, LPCWSTR s, int n, int max, in
  * units, a DBCS caller read half its array as garbage and cut strings in the middle of a character) */
 static WINAPI BOOL tt_GetTextExtentExPointA(HDC h, LPCSTR s, int n, int max, int *fit, int *dx, SIZE *sz)
 {
-    if (!sz) return FALSE;
+    if (!sz || !tt_mem_writable(sz, sizeof(*sz))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (n > 16 * 1024 * 1024) { if (!h) tt_set_last_error(ERROR_INVALID_PARAMETER); else gdi_has_dc(h, true); return FALSE; }
+    if (n > 0 && (!s || !tt_mem_readable(s, (size_t)n))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::string a(s ? s : "", s ? (size_t)std::max(n, 0) : 0);
     tt::A16 w(a.c_str());
     int wl = (int)tt_wcslen(w.c_str()), al = (int)strlen(a.c_str());
@@ -1126,11 +1128,19 @@ static WINAPI DWORD tt_GetGlyphIndicesW(HDC h, LPCWSTR s, int n, WORD *out, DWOR
 }
 static WINAPI DWORD tt_GetGlyphIndicesA(HDC h, LPCSTR s, int n, WORD *out, DWORD flags)
 {
-    if (n > 16 * 1024 * 1024) return 0xFFFFFFFF;
+    if (n < 0 || n > 16 * 1024 * 1024) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0xFFFFFFFF; }
+    if (n > 0 && (!s || !tt_mem_readable(s, (size_t)n))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0xFFFFFFFF;
+    }
     /* the ANSI code page: one index per character */
     std::vector<WCHAR> w((size_t)std::max(n, 0) + 1);
     int wn = n > 0 && s ? tt_acp_to_utf16(s, n, w.data(), n) : 0;
     if (wn < 0) wn = 0;
+    if (wn > 0 && out && !tt_mem_writable(out, (size_t)wn * sizeof(WORD))) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return 0xFFFFFFFF;
+    }
     return tt_GetGlyphIndicesW(h, w.data(), wn, out, flags);
 }
 static WINAPI DWORD tt_GetFontData(HDC h, DWORD table, DWORD offset, void *out, DWORD n)

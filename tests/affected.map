@@ -1632,3 +1632,21 @@ src/p3_com_sat.cpp        ^(p3_com_oleaut_451|wave_928)\b
 tests/wave_932.c          ^wave_932\b
 src/proton_ntdll.cpp      ^(proton|security|wave_886b|wave_932)\b
 src/rtworkq.cpp           ^(rtworkq|mfplat|wave_932)\b
+# Wave 929: Absolute 0/0 Global Matrix OK->EXC Final Kill + Pass 30 Non-NT Parity
+tests/wave_929.c          ^wave_929\b
+src/usrmarshal.cpp        ^(oleaut32|com_conformance_586|wave_929)\b
+src/com_runtime.cpp       ^(comrt|comlocal|wave_929)\b
+src/oleaut32.cpp          ^(oleaut32|wave_929)\b
+src/oleaut32_ext.cpp      ^(oleaut32|wave_929)\b
+src/oleaut32_typelib.cpp  ^(typelib|oleaut32|wave_929)\b
+src/winmm_wave.cpp        ^(winmm|wave_929)\b
+src/gdi_text.cpp          ^(gdi|gdifont|wave_929)\b
+src/gdi_ext.cpp           ^(gdi|wave_929)\b
+src/dpa.cpp               ^(comctl32|wave_929)\b
+src/d3dcompiler_link.cpp  ^(d3dcompiler|d3dcompiler_dxbc|wave_921|wave_929)\b
+src/webservices_xml.cpp   ^(webservices|wave_921|wave_929)\b
+src/setupapi_inf.cpp      ^(setupapi|wave_922|wave_929)\b
+src/devenum.cpp           ^(setupapi|wave_922|wave_929)\b
+src/mmdevapi.cpp          ^(mmdevapi|wave_923|wave_929)\b
+src/wldap32.cpp           ^(wldap32|wave_924|wave_929)\b
+src/richedit.cpp          ^(richedit|wave_918|wave_929)\b

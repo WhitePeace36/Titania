@@ -64,9 +64,9 @@ static void test_d3dcompiler_47(void) {
     CHECK(pFLG(0, &flg) == S_OK && flg != NULL);
     if (flg) ((IUnknown_ *)flg)->lpVtbl->Release(flg);
 
-    /* D3DLoadModule Win11 26100 error-code parity: NULL/0 -> E_INVALIDARG, short non-empty -> E_FAIL */
+    /* D3DLoadModule Win11 26100 error-code parity: NULL/0 -> E_INVALIDARG (leaves *out untouched), short non-empty -> E_FAIL (zeroes *out) */
     void *m = (void *)(uintptr_t)0x1234;
-    CHECK(pLoadMod(NULL, 0, &m) == E_INVALIDARG && m == NULL);
+    CHECK(pLoadMod(NULL, 0, &m) == E_INVALIDARG && m == (void *)(uintptr_t)0x1234);
     m = (void *)(uintptr_t)0x1234;
     CHECK(pLoadMod("abc", 3, &m) == E_FAIL && m == NULL);
 

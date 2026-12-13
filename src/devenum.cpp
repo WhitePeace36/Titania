@@ -4562,9 +4562,9 @@ static BOOL get_driver_info_detail(HANDLE h, SP_DEVINFO_DATA *dev, const void *d
 {
     SetRef ref(h);
     if (!ref) return FALSE;
-    if (!drv || !tt_mem_readable(drv, 4)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+    if (!drv || !tt_mem_readable(drv, 4)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     DWORD dcb = 0; memcpy(&dcb, drv, 4);
-    if (!valid_drvinfo_cb(dcb, wide)) { tt_set_last_error(ERROR_INVALID_USER_BUFFER); return FALSE; }
+    if (!valid_drvinfo_cb(dcb, wide)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     const DriverState *ds = find_driver_state(ref.get(), dev);
     if (!ds) return FALSE;
     DWORD dtype = 0; ULONG_PTR res = 0;

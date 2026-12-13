@@ -2250,6 +2250,7 @@ static HRESULT unregister_typelib(const GUID *g, WORD ma, WORD mi, LCID lcid, in
     if (!g) return E_INVALIDARG;
     const char *plat = platform(syskind);
     if (!plat) return E_INVALIDARG;
+    if (!tt_mem_readable(g, sizeof(*g))) return TYPE_E_REGISTRYACCESS;
     Reg r(user);
     char lib[40], vkey[120], key[200];
     gstr(*g, lib);

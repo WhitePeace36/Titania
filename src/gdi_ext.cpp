@@ -453,8 +453,9 @@ static WINAPI int tt_DrawEscape(HDC hdc, int iEscape, int cjIn, LPCSTR lpIn)
 
 static WINAPI int tt_NamedEscape(HDC hdc, LPCWSTR pDriver, int iEscape, int cjIn, const char *lpszInData, int cjOut, char *lpszOutData)
 {
-    (void)hdc; (void)iEscape; (void)cjIn; (void)lpszInData; (void)cjOut; (void)lpszOutData;
-    if (!pDriver || !pDriver[0]) return -1;
+    (void)iEscape; (void)cjIn; (void)lpszInData; (void)cjOut; (void)lpszOutData;
+    if (!valid_dc(hdc)) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
+    if (!pDriver || !tt_mem_readable(pDriver, sizeof(WCHAR)) || !pDriver[0]) return -1;
     return 0;
 }
 

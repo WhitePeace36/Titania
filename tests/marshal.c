@@ -746,13 +746,13 @@ static void test_usrmarshal_audit(void)
         CHECK(back == NULL);
         SafeArrayDestroy(sa);
     }
-    /* Nit #14: VARIANT_UserUnmarshal with NULL VARIANT* must raise RPC_X_NULL_REF_POINTER */
+    /* Win11 26100: VARIANT_UserUnmarshal with NULL VARIANT* returns wire unchanged without raising */
     {
         VARIANT v;
         VariantInit(&v); V_VT(&v) = VT_I4; V_I4(&v) = 7;
         BYTE *end = VARIANT_UserMarshal(&flags_inproc, wire, &v);
         sm.BufferStart = wire; sm.BufferEnd = end;
-        EXPECT_RAISE(RPC_X_NULL_REF_POINTER, VARIANT_UserUnmarshal(&cb.Flags, wire, NULL));
+        CHECK(VARIANT_UserUnmarshal(&cb.Flags, wire, NULL) == wire);
     }
     /* Low #10: SafeArrayCopyData must reject 3D descriptor whose cell product wraps mod 2^64 to 0 */
     {

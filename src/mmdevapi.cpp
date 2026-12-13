@@ -193,7 +193,18 @@ static WINAPI HRESULT tt_ActivateAudioInterfaceAsync(const WCHAR *path, const GU
         *op_out = nullptr;
     }
     if (!path || !iid || !handler || !op_out) return E_POINTER;
-    if (tt_com_apartment() < 0) return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
+    {
+        typedef HRESULT (WINAPI *cgat_t)(int *, int *);
+        auto cgat = api<cgat_t>("ole32", "CoGetApartmentType");
+        if (cgat) {
+            int apt = -1, qual = 0;
+            HRESULT ahr = cgat(&apt, &qual);
+            if (ahr < 0) return ahr;
+            if (qual == 1 /* APTTYPEQUALIFIER_IMPLICIT_MTA */) return (HRESULT)0x8000000Eu /* E_ILLEGAL_METHOD_CALL */;
+        } else if (tt_com_apartment() < 0) {
+            return (HRESULT)0x800401F0 /* CO_E_NOTINITIALIZED */;
+        }
+    }
     if (!tt_mem_readable(path, sizeof(WCHAR)) || !tt_mem_readable(iid, sizeof(GUID)) ||
         !tt_mem_readable(handler, sizeof(void *)))
         return E_POINTER;

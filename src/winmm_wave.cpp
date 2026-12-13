@@ -532,6 +532,7 @@ static WINAPI MMRESULT tt_waveOutOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ 
     DWORD type = flags & CALLBACK_TYPEMASK;
     if (flags & ~(CALLBACK_TYPEMASK | WAVE_FORMAT_QUERY | WAVE_ALLOWSYNC | WAVE_MAPPED | WAVE_FORMAT_DIRECT | 0x10 /* WAVE_MAPPED_DEFAULT_COMMUNICATION_DEVICE */))
         return MMSYSERR_INVALFLAG;
+    if ((flags & 0x10) && id != WAVE_MAPPER) return MMSYSERR_INVALFLAG;
     if (type != CALLBACK_NULL && type != CALLBACK_WINDOW && type != CALLBACK_THREAD && type != CALLBACK_FUNCTION && type != CALLBACK_EVENT)
         return MMSYSERR_INVALFLAG;
     if (!out && !(flags & WAVE_FORMAT_QUERY)) return MMSYSERR_INVALPARAM;
@@ -1016,14 +1017,15 @@ static WINAPI MMRESULT tt_waveInOpen(HANDLE *out, UINT id, const WAVEFORMATEX_ *
 {
     DWORD type = flags & CALLBACK_TYPEMASK;
     if (flags & ~(CALLBACK_TYPEMASK | WAVE_FORMAT_QUERY | WAVE_ALLOWSYNC | WAVE_MAPPED | WAVE_FORMAT_DIRECT | 0x10)) return MMSYSERR_INVALFLAG;
+    if ((flags & 0x10) && id != WAVE_MAPPER) return MMSYSERR_INVALFLAG;
     if (type != CALLBACK_NULL && type != CALLBACK_WINDOW && type != CALLBACK_THREAD && type != CALLBACK_FUNCTION && type != CALLBACK_EVENT)
         return MMSYSERR_INVALFLAG;
     if (!out && !(flags & WAVE_FORMAT_QUERY)) return MMSYSERR_INVALPARAM;
-    if (out) *out = nullptr;
+    if (!(flags & WAVE_FORMAT_QUERY) && !tt_mem_writable(out, sizeof(*out))) return MMSYSERR_INVALPARAM;
+    if (out && !(flags & WAVE_FORMAT_QUERY)) *out = nullptr;   /* cleared on failure (bug: left as it was) */
     UINT n = num_devs(eCapture_);
     if (!fmt) return MMSYSERR_INVALPARAM;
     if (id == WAVE_MAPPER ? !n : id >= n) return id == WAVE_MAPPER ? MMSYSERR_NODRIVER : MMSYSERR_BADDEVICEID;
-    if (out && !(flags & WAVE_FORMAT_QUERY)) *out = nullptr;   /* cleared on failure (bug: left as it was) */
     if (MMRESULT r = check_format(fmt, flags & WAVE_FORMAT_DIRECT)) return r;
     /* recording into ADPCM through the mapper is not available (A-law/u-law are) */
     if (fmt->wFormatTag == tt_acm::TAG_IMA || fmt->wFormatTag == tt_acm::TAG_MSADPCM) return WAVERR_BADFORMAT;
@@ -2126,10 +2128,10 @@ void fill_control(DWORD line, int which, MIXERCONTROLW_ *c)
 
 static WINAPI MMRESULT tt_mixerGetLineInfoW(HANDLE obj, MIXERLINEW_ *l, DWORD flags)
 {
-    if (!l || l->cbStruct < sizeof *l) return MMSYSERR_INVALPARAM;
     if (flags & ~(0xF | MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) return MMSYSERR_INVALFLAG;
     DWORD query = flags & 0xF;
     if (query > 4) return MMSYSERR_INVALFLAG;
+    if (!l || l->cbStruct < sizeof *l) return MMSYSERR_INVALPARAM;
     UINT m, nout;
     if (MMRESULT r = mixer_id(obj, flags & ~0xFu, &m)) return r;
     mixer_count(&nout);
@@ -2164,6 +2166,7 @@ static WINAPI MMRESULT tt_mixerGetLineInfoW(HANDLE obj, MIXERLINEW_ *l, DWORD fl
 }
 static WINAPI MMRESULT tt_mixerGetLineInfoA(HANDLE obj, MIXERLINEA_ *a, DWORD flags)
 {
+    if ((flags & ~(0xF | MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) || (flags & 0xF) > 4) return MMSYSERR_INVALFLAG;
     if (!a || a->cbStruct != sizeof *a) return MMSYSERR_INVALPARAM;
     MIXERLINEW_ w = {};
     w.cbStruct = sizeof w;
@@ -2209,6 +2212,7 @@ static WINAPI MMRESULT tt_mixerGetLineControlsW(HANDLE obj, MIXERLINECONTROLSW_ 
 }
 static WINAPI MMRESULT tt_mixerGetLineControlsA(HANDLE obj, MIXERLINECONTROLSA_ *a, DWORD flags)
 {
+    if ((flags & ~(0xF | MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) || (flags & 0xF) > 2) return MMSYSERR_INVALFLAG;
     if (!a || a->cbStruct != sizeof *a || a->cbmxctrl != sizeof(MIXERCONTROLA_) || !a->pamxctrl) return MMSYSERR_INVALPARAM;
     /* ONEBYTYPE and ONEBYID answer one control whatever cControls says (Wine: a game relies on it) */
     DWORD query = flags & 0xF;
@@ -2266,6 +2270,7 @@ static WINAPI MMRESULT tt_mixerGetControlDetailsW(HANDLE obj, MIXERCONTROLDETAIL
 }
 static WINAPI MMRESULT tt_mixerGetControlDetailsA(HANDLE obj, MIXERCONTROLDETAILS_ *d, DWORD flags)
 {
+    if (flags & ~(0xF | MIXER_OBJECTF_HANDLE | MIXER_OBJECTF_TYPEMASK)) return MMSYSERR_INVALFLAG;
     if (!d || d->cbStruct != sizeof *d) return MMSYSERR_INVALPARAM;
     return tt_mixerGetControlDetailsW(obj, d, flags);   /* values carry no strings */
 }

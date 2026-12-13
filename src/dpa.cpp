@@ -188,13 +188,15 @@ static WINAPI DPA *tt_DPA_Clone(DPA *src, DPA *dst)
 /* a stable sort, as Windows' merge sort */
 static WINAPI BOOL tt_DPA_Sort(DPA *d, dpa_compare_t cmp, LPARAM lp)
 {
-    if (!d || !cmp) return FALSE;
+    if (!d || !cmp || d->count < 0) return FALSE;
+    if (d->count <= 1) return TRUE;
+    if (!d->ptrs) return FALSE;
     std::stable_sort(d->ptrs, d->ptrs + d->count, [&](void *a, void *b) { return cmp(a, b, lp) < 0; });
     return TRUE;
 }
 static WINAPI int tt_DPA_Search(DPA *d, void *find, int start, dpa_compare_t cmp, LPARAM lp, UINT opts)
 {
-    if (!d || !cmp || !find) return -1;
+    if (!d || !cmp || !find || d->count < 0 || (d->count > 0 && !d->ptrs)) return -1;
     if (opts & 1 /* DPAS_SORTED */) {
         int l = 0, r = d->count - 1;
         while (r >= l) {
@@ -211,7 +213,7 @@ static WINAPI int tt_DPA_Search(DPA *d, void *find, int start, dpa_compare_t cmp
 }
 static WINAPI void tt_DPA_EnumCallback(DPA *d, enum_t f, void *data)
 {
-    if (!d || !f) return;
+    if (!d || !f || d->count <= 0 || !d->ptrs) return;
     for (int i = 0; i < d->count; i++) if (!f(d->ptrs[i], data)) return;
 }
 static WINAPI void tt_DPA_DestroyCallback(DPA *d, enum_t f, void *data) { tt_DPA_EnumCallback(d, f, data); tt_DPA_Destroy(d); }
@@ -222,7 +224,8 @@ static WINAPI BOOL tt_DPA_Merge(DPA *d1, DPA *d2, DWORD flags, dpa_compare_t cmp
 {
     enum { DPAM_SORTED = 1, DPAM_NORMAL = 2, DPAM_UNION = 4, DPAM_INTERSECT = 8 };
     enum { DPAMM_MERGE = 1, DPAMM_DELETE = 2, DPAMM_INSERT = 3 };
-    if (!d1 || !d2 || !cmp || !merge) return FALSE;
+    if (!d1 || !d2 || !cmp || !merge || d1->count < 0 || d2->count < 0 ||
+        (d1->count > 0 && !d1->ptrs) || (d2->count > 0 && !d2->ptrs)) return FALSE;
     if (!(flags & DPAM_SORTED)) { tt_DPA_Sort(d1, cmp, lp); tt_DPA_Sort(d2, cmp, lp); }
     int i = d1->count - 1, j = d2->count - 1;
     while (i >= 0 || j >= 0) {   /* from the ends, so insertions do not move what is still to come */

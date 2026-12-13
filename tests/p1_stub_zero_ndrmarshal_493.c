@@ -476,7 +476,7 @@ static void test_ndr_usermarshal(void)
         pFr(&flags_inproc, &dst);
         CHECK(dst == NULL, "BSTR_UserFree nulls out BSTR");
         EXPECT_RAISE(1734 /* RPC_S_INVALID_BOUND */, pSz(&flags_inproc, 0xFFFFFFFCu, &src), "BSTR_UserSize overflow");
-        EXPECT_RAISE(1780 /* RPC_X_NULL_REF_POINTER */, pSz(&flags_inproc, 0, NULL), "BSTR_UserSize NULL");
+        CHECK(pSz(&flags_inproc, 0, NULL) == 0, "BSTR_UserSize NULL returns start (Win11 26100)");
         SysFreeString(src);
     }
 
