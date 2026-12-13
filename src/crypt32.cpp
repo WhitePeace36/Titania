@@ -1624,6 +1624,7 @@ bool computed_prop(context *c, DWORD id, std::vector<BYTE> &v, DWORD *err_out)
         const EVP_MD *md = md_of_oid(a.pszObjId);
         if (!md) { *err_out = E_ASN1_BADTAG; return false; }
         md_of(tbs.start, tbs.total, md, v);
+        tt_set_last_error(0);
         break;
     }
     case 20: {   /* CERT_KEY_IDENTIFIER_PROP_ID: subject key identifier, else SHA-1 of a valid public key */
@@ -1655,6 +1656,66 @@ bool computed_prop(context *c, DWORD id, std::vector<BYTE> &v, DWORD *err_out)
         if (!alg) return false;
         std::vector<WCHAR> w = u2w(alg);
         v.assign((const BYTE *)w.data(), (const BYTE *)w.data() + w.size() * sizeof(WCHAR));
+        tt_set_last_error(0);
+        break;
+    }
+    case 92: {   /* CERT_SUBJECT_PUB_KEY_BIT_LENGTH_PROP_ID */
+        if (d->type != CT_CERT || !d->x) return false;
+        EVP_PKEY *k = X509_get0_pubkey(d->x);
+        DWORD bits = k ? (DWORD)EVP_PKEY_get_bits(k) : 0;
+        v.assign((const BYTE *)&bits, (const BYTE *)&bits + 4);
+        tt_set_last_error(0);
+        break;
+    }
+    case 93: {   /* CERT_PUB_KEY_CNG_ALG_BIT_LENGTH_PROP_ID */
+        if (d->type != CT_CERT || !d->x) return false;
+        EVP_PKEY *k = X509_get0_pubkey(d->x);
+        if (!k) return false;
+        const char *alg = nullptr;
+        switch (EVP_PKEY_base_id(k)) {
+        case EVP_PKEY_RSA: case EVP_PKEY_RSA_PSS: alg = "RSA"; break;
+        case EVP_PKEY_EC: alg = "ECDSA"; break;
+        case EVP_PKEY_DSA: alg = "DSA"; break;
+        case EVP_PKEY_DH: alg = "DH"; break;
+        default: return false;
+        }
+        char buf[32];
+        snprintf(buf, sizeof buf, "%s/%d", alg, EVP_PKEY_get_bits(k));
+        std::vector<WCHAR> w = u2w(buf);
+        v.assign((const BYTE *)w.data(), (const BYTE *)w.data() + w.size() * sizeof(WCHAR));
+        tt_set_last_error(0);
+        break;
+    }
+    case 121: {   /* CERT_OCSP_MUST_STAPLE_PROP_ID: 1 byte (1 if TLS Feature status_request=5 present, else 0) */
+        if (d->type != CT_CERT) return false;
+        CERT_INFO *ci = (CERT_INFO *)d->info;
+        BYTE ms = 0;
+        for (DWORD i = 0; i < ci->cExtension; i++) {
+            if (strcmp(ci->rgExtension[i].pszObjId, "1.3.6.1.5.5.7.1.24")) continue;
+            tlv seq, elem; DWORD e = 0;
+            if (der_read(ci->rgExtension[i].Value.pbData, ci->rgExtension[i].Value.cbData, seq, &e) && seq.tag == 0x30) {
+                der_reader r(seq.v, seq.len);
+                while (r.next(elem)) if (elem.tag == 0x02 && elem.len == 1 && elem.v[0] == 5) { ms = 1; break; }
+            }
+        }
+        v.assign(&ms, &ms + 1);
+        break;
+    }
+    case 124: {   /* CERT_PIN_SHA256_HASH_PROP_ID: SHA-256 of DER-encoded SubjectPublicKeyInfo */
+        if (d->type != CT_CERT || !d->x) return false;
+        const X509_PUBKEY *pk = X509_get_X509_PUBKEY(d->x);
+        int n = pk ? i2d_X509_PUBKEY(pk, nullptr) : 0;
+        if (n <= 0) return false;
+        std::vector<BYTE> spki((size_t)n);
+        unsigned char *outp = spki.data();
+        if (i2d_X509_PUBKEY(pk, &outp) != n) return false;
+        md_of(spki.data(), spki.size(), EVP_sha256(), v);
+        break;
+    }
+    case 129: {   /* shortcut: undocumented Win11 crypt32 cert prop 129 (52 bytes), upgrade when exact layout is confirmed */
+        if (d->type != CT_CERT) return false;
+        md_of(d->der.data(), d->der.size(), EVP_sha256(), v);
+        v.insert(v.end(), data_sha1(d), data_sha1(d) + 20);
         break;
     }
     default: return false;
@@ -1663,21 +1724,22 @@ bool computed_prop(context *c, DWORD id, std::vector<BYTE> &v, DWORD *err_out)
 }
 BOOL get_prop(context *c0, DWORD id, void *out, DWORD *len)
 {
-    if (!len) return fail(E_INVALIDARG_);
+    if (!len || !tt_mem_writable(len, sizeof *len)) return fail(E_INVALIDARG_);
+    auto fail_prop = [&](DWORD e) { *len = 0; return fail(e); };
     context *c = c0;
     cprops *p = c->p;
     std::vector<BYTE> v;
     switch (id) {
-    case 0: case PROP_CERT: case PROP_CRL: case PROP_CTL: return fail(E_NOT_FOUND);
+    case 0: case PROP_CERT: case PROP_CRL: case PROP_CTL: return fail_prop(E_NOT_FOUND);
     case 1: case 78: case 79: {   /* KEY_PROV_HANDLE, NCRYPT_KEY_HANDLE, HCRYPTPROV_OR_NCRYPT_KEY_HANDLE: from the key context */
         tt::ScopedLock l(p->lock);
-        if (!p->has_key_ctx || (id == 1 && p->key_ncrypt) || (id == 78 && !p->key_ncrypt)) return fail(E_NOT_FOUND);
+        if (!p->has_key_ctx || (id == 1 && p->key_ncrypt) || (id == 78 && !p->key_ncrypt)) return fail_prop(E_NOT_FOUND);
         ULONG_PTR h = p->key_handle;
         return put_bytes(&h, sizeof h, out, len);
     }
     case 5: {   /* CERT_KEY_CONTEXT */
         tt::ScopedLock l(p->lock);
-        if (!p->has_key_ctx) return fail(E_NOT_FOUND);
+        if (!p->has_key_ctx) return fail_prop(E_NOT_FOUND);
         KEY_CONTEXT k = { sizeof(KEY_CONTEXT), p->key_handle, p->key_spec };
         return put_bytes(&k, sizeof k, out, len);
     }
@@ -1685,11 +1747,11 @@ BOOL get_prop(context *c0, DWORD id, void *out, DWORD *len)
         DWORD spec = 0; bool have = false;
         { tt::ScopedLock l(p->lock); if (p->has_key_ctx) { spec = p->key_spec; have = true; } }
         if (!have && find_prop(p, 2, v) && v.size() >= sizeof(store_kpi)) { spec = ((store_kpi *)v.data())->keyspec; have = true; }
-        if (!have) return fail(E_NOT_FOUND);
+        if (!have) return fail_prop(E_NOT_FOUND);
         return put_bytes(&spec, 4, out, len);
     }
     case 2:
-        if (!find_prop(p, 2, v)) return fail(E_NOT_FOUND);
+        if (!find_prop(p, 2, v)) return fail_prop(E_NOT_FOUND);
         return kpi_out(v, out, len);
     case 14: {   /* CERT_ACCESS_STATE_PROP_ID */
         context *t = ctx_target(c);
@@ -1697,17 +1759,11 @@ BOOL get_prop(context *c0, DWORD id, void *out, DWORD *len)
         if (c->st && c->st != t->st && c->st->kind == SK_COLLECTION) a = (a & 1) | (c->st->access & 6) | (t->st ? t->st->access & 6 : 0);
         return put_bytes(&a, 4, out, len);
     }
-    case 92: {   /* SUBJECT_PUB_KEY_BIT_LENGTH */
-        if (c->d->type != CT_CERT || !c->d->x) return fail(E_NOT_FOUND);
-        EVP_PKEY *k = X509_get0_pubkey(c->d->x);
-        DWORD bits = k ? (DWORD)EVP_PKEY_get_bits(k) : 0;
-        return put_bytes(&bits, 4, out, len);
-    }
     default: break;
     }
     if (!find_prop(p, id, v)) {
         DWORD cerr = E_NOT_FOUND;
-        if (!computed_prop(c, id, v, &cerr)) return fail(cerr);
+        if (!computed_prop(c, id, v, &cerr)) return fail_prop(cerr);
         if (id != 20) set_prop_raw(p, id, v.data(), v.size());   /* cached like Windows */
     }
     return put_bytes(v.data(), v.size(), out, len);

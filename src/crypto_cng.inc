@@ -100,12 +100,12 @@ NTSTATUS_ put_bytes(const void *v, ULONG n, BYTE *out, ULONG cb, ULONG *res)
     return ST_OK;
 }
 NTSTATUS_ put_dword(DWORD v, BYTE *out, ULONG cb, ULONG *res) { return put_bytes(&v, 4, out, cb, res); }
-NTSTATUS_ put_wstr(const char *s, BYTE *out, ULONG cb, ULONG *res, ULONG report = 0)
+NTSTATUS_ put_wstr(const char *s, BYTE *out, ULONG cb, ULONG *res)
 {
     ULONG n = (ULONG)(strlen(s) + 1) * 2;
-    *res = report ? report : n;
+    *res = n;
     if (!out) return ST_OK;
-    if (cb < *res) return ST_BUFFER_TOO_SMALL;
+    if (cb < n) return ST_BUFFER_TOO_SMALL;
     for (ULONG i = 0; i < n / 2; i++) ((WCHAR *)out)[i] = (WCHAR)s[i];
     return ST_OK;
 }

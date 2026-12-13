@@ -1977,6 +1977,10 @@ static LONG win_verify_trust(HWND hwnd, const GUID *action, void *data)
             }
         }
     }
+    if (d->cbStruct < offsetof(WINTRUST_DATA_, dwProvFlags) + sizeof(DWORD)) {
+        tt_set_last_error(1 /* ERROR_INVALID_FUNCTION */);
+        return 1;
+    }
     auto finish = [&](LONG r, const std::vector<unsigned char> &sig_or_file, bool is_catalog,
                       const std::vector<unsigned char> *verified_signer_der) -> LONG {
         if (d->dwStateAction == 1 /* WTD_STATEACTION_VERIFY */ &&

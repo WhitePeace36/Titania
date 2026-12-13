@@ -226,7 +226,7 @@ static const char *primary_key_prop(const std::string &cls)
         ieq(cls, "Win32_NetworkAdapter") || ieq(cls, "Win32_VideoController") || ieq(cls, "Win32_SoundDevice") ||
         ieq(cls, "Win32_PointingDevice") || ieq(cls, "Win32_Keyboard") || ieq(cls, "Win32_DesktopMonitor") ||
         ieq(cls, "Win32_DiskPartition") || ieq(cls, "Win32_Volume") || ieq(cls, "Win32_MotherboardDevice") ||
-        ieq(cls, "Win32_USBController") || ieq(cls, "Win32_USBHub"))
+        ieq(cls, "Win32_USBController") || ieq(cls, "Win32_USBHub") || ieq(cls, "Win32_PnPEntity"))
         return "DeviceID";
     if (ieq(cls, "Win32_BaseBoard") || ieq(cls, "Win32_PhysicalMedia") || ieq(cls, "Win32_PhysicalMemory") ||
         ieq(cls, "Win32_SystemEnclosure"))
@@ -250,7 +250,7 @@ static bool is_key_prop(const std::string &cls, const std::string &name)
         ieq(cls, "Win32_NetworkAdapter") || ieq(cls, "Win32_VideoController") || ieq(cls, "Win32_SoundDevice") ||
         ieq(cls, "Win32_PointingDevice") || ieq(cls, "Win32_Keyboard") || ieq(cls, "Win32_DesktopMonitor") ||
         ieq(cls, "Win32_DiskPartition") || ieq(cls, "Win32_Volume") || ieq(cls, "Win32_MotherboardDevice") ||
-        ieq(cls, "Win32_USBController") || ieq(cls, "Win32_USBHub"))
+        ieq(cls, "Win32_USBController") || ieq(cls, "Win32_USBHub") || ieq(cls, "Win32_PnPEntity"))
         return ieq(name, "DeviceID");
     if (ieq(cls, "Win32_BaseBoard") || ieq(cls, "Win32_PhysicalMedia") || ieq(cls, "Win32_SystemEnclosure"))
         return ieq(name, "Tag");
@@ -489,6 +489,8 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_i(o, "ProcessorType", 3, CIM_UINT16);
         add_i(o, "L2CacheSize", 0); add_i(o, "L3CacheSize", 0);
         add_s(o, "Status", "OK");
+        add_s(o, "SerialNumber", "");
+        add_null(o, "PNPDeviceID", CIM_STRING);
         add_s(o, "UniqueId", "");
         add_b(o, "VirtualizationFirmwareEnabled", true);
         /* (bug: VT_NULL, where Windows has values: a launcher's hardware survey reads them) */
@@ -511,6 +513,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "Tag", "Base Board");
         add_s(o, "Name", "Base Board");
         add_s(o, "Caption", "Base Board");
+        add_s(o, "Description", "Base Board");
         add_b(o, "HostingBoard", true);
         add_s(o, "Status", "OK");
         out.push_back(o);
@@ -522,6 +525,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "Name", dmi("bios_version"));
         add_s(o, "Caption", dmi("bios_version"));
         add_s(o, "Description", dmi("bios_version"));
+        add_null(o, "BuildNumber", CIM_STRING);
         add_s(o, "SerialNumber", serial_or("product_serial", "bios"));
         add_s(o, "ReleaseDate", wmi_date(dmi("bios_date")));
         add_i(o, "SMBIOSMajorVersion", 3, CIM_UINT16); add_i(o, "SMBIOSMinorVersion", 0, CIM_UINT16);   /* as the RSMB table below */
@@ -536,12 +540,15 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "Version", dmi("product_version"));
         add_s(o, "IdentifyingNumber", serial_or("product_serial", "product"));
         add_s(o, "Caption", "Computer System Product");
+        add_s(o, "Description", "Computer System Product");
         add_s(o, "SKUNumber", dmi("product_sku"));
         out.push_back(o);
     } else if (ieq(cls, "Win32_ComputerSystem")) {
         object o; o.cls = "Win32_ComputerSystem";
         add_s(o, "Name", hostname_upper());
         add_s(o, "Caption", hostname_upper());
+        add_s(o, "Description", "AT/AT COMPATIBLE");
+        add_s(o, "Status", "OK");
         add_s(o, "DNSHostName", tt_fp::dns_host_name());
         add_s(o, "Manufacturer", dmi("sys_vendor"));
         add_s(o, "Model", dmi("product_name"));
@@ -563,6 +570,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
     } else if (ieq(cls, "Win32_OperatingSystem")) {
         object o; o.cls = "Win32_OperatingSystem";
         add_s(o, "Caption", "Microsoft Windows 11 Pro");
+        add_s(o, "Description", "");
         add_s(o, "BootDevice", "\\Device\\HarddiskVolume1");
         add_s(o, "CSDVersion", "");
         add_s(o, "Organization", "");
@@ -636,6 +644,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
                 add_s(o, "DeviceID", dev);
                 add_s(o, "Model", model);
                 add_s(o, "Caption", model);
+                add_s(o, "Description", "Disk drive");
                 add_s(o, "Name", dev);
                 add_s(o, "SerialNumber", serial);
                 add_s(o, "FirmwareRevision", dk.firmware);
@@ -667,6 +676,8 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "VolumeName", "");
         add_s(o, "FileSystem", "NTFS");
         add_s(o, "Description", "Local Fixed Disk");
+        add_null(o, "Status", CIM_STRING);
+        add_null(o, "PNPDeviceID", CIM_STRING);
         add_i(o, "DriveType", 3);
         add_i(o, "MediaType", 12);
         add_u64(o, "Size", (unsigned long long)st.f_blocks * st.f_frsize);
@@ -858,7 +869,11 @@ static void collect(const std::string &cls, std::vector<object> &out)
     } else if (ieq(cls, "Win32_PhysicalMemory")) {
         object o; o.cls = "Win32_PhysicalMemory";
         add_s(o, "Tag", "Physical Memory 0");
+        add_s(o, "Name", "Physical Memory");
         add_s(o, "Caption", "Physical Memory");
+        add_s(o, "Description", "Physical Memory");
+        add_null(o, "Status", CIM_STRING);
+        add_null(o, "Version", CIM_STRING);
         add_u64(o, "Capacity", total);
         add_s(o, "Manufacturer", "");
         add_s(o, "PartNumber", "");
@@ -874,9 +889,12 @@ static void collect(const std::string &cls, std::vector<object> &out)
     } else if (ieq(cls, "Win32_SoundDevice")) {
         object o; o.cls = "Win32_SoundDevice";
         add_s(o, "Name", "High Definition Audio Device");
+        add_s(o, "Caption", "High Definition Audio Device");
+        add_s(o, "Description", "High Definition Audio Device");
         add_s(o, "ProductName", "High Definition Audio Device");
         add_s(o, "Manufacturer", "Microsoft");
         add_s(o, "DeviceID", "HDAUDIO\\FUNC_01&VEN_0000&DEV_0000\\0");
+        add_s(o, "PNPDeviceID", "HDAUDIO\\FUNC_01&VEN_0000&DEV_0000\\0");
         add_s(o, "Status", "OK");
         out.push_back(o);
     } else if (ieq(cls, "Win32_Process")) {   /* the processes every enumeration reports (proclist.h) */
@@ -891,6 +909,7 @@ static void collect(const std::string &cls, std::vector<object> &out)
             add_s(o, "ExecutablePath", p.image); add_s(o, "CommandLine", p.cmd);
             add_s(o, "CreationDate", cdate, CIM_DATETIME);
             add_s(o, "CreationClassName", "Win32_Process"); add_s(o, "CSName", comp);
+            add_null(o, "Status", CIM_STRING);
             add_i(o, "SessionId", p.session); add_i(o, "ThreadCount", (long long)tt_process_threads(p, &handles).size());
             out.push_back(o);
         }
@@ -1200,10 +1219,51 @@ static void collect(const std::string &cls, std::vector<object> &out)
             pCsh(scm);
         }
         tt_set_last_error(saved_err);
-    } else if (ieq(cls, "Win32_PnPEntity") || ieq(cls, "Win32_StartupCommand") ||
+    } else if (ieq(cls, "Win32_PnPEntity")) {
+        std::string comp = hostname_upper();
+        object o; o.cls = "Win32_PnPEntity";
+        add_s(o, "DeviceID", "ACPI_HAL\\PNP0C08\\0");
+        add_s(o, "PNPDeviceID", "ACPI_HAL\\PNP0C08\\0");
+        add_s(o, "Name", "Microsoft ACPI-Compliant System");
+        add_s(o, "Caption", "Microsoft ACPI-Compliant System");
+        add_s(o, "Description", "Microsoft ACPI-Compliant System");
+        add_s(o, "Manufacturer", "Microsoft");
+        add_s(o, "Status", "OK");
+        add_s(o, "PNPClass", "System");
+        add_s(o, "ClassGuid", "{4d36e97d-e325-11ce-bfc1-08002be10318}");
+        add_s(o, "Service", "ACPI");
+        add_i(o, "ConfigManagerErrorCode", 0, CIM_UINT32);
+        add_b(o, "ConfigManagerUserConfig", false);
+        add_b(o, "Present", true);
+        add_i(o, "Availability", 3, CIM_UINT16);
+        add_s(o, "CreationClassName", "Win32_PnPEntity");
+        add_s(o, "SystemCreationClassName", "Win32_ComputerSystem");
+        add_s(o, "SystemName", comp);
+        out.push_back(std::move(o));
+    } else if (ieq(cls, "Win32_TimeZone")) {
+        time_t now = time(nullptr);
+        struct tm tm = {};
+        localtime_r(&now, &tm);
+        long off_min = tm.tm_gmtoff / 60;
+        long abs_min = off_min < 0 ? -off_min : off_min;
+        char cap[96];
+        snprintf(cap, sizeof cap, "(UTC%c%02ld:%02ld) %s",
+                 off_min < 0 ? '-' : '+', abs_min / 60, abs_min % 60,
+                 (tm.tm_zone && tm.tm_zone[0]) ? tm.tm_zone : "Coordinated Universal Time");
+        object o; o.cls = "Win32_TimeZone";
+        add_i(o, "Bias", off_min, CIM_SINT32);
+        add_s(o, "Caption", cap);
+        add_s(o, "Description", cap);
+        add_s(o, "StandardName", (tzname[0] && tzname[0][0]) ? tzname[0] : "Coordinated Universal Time");
+        add_s(o, "DaylightName", (tzname[1] && tzname[1][0]) ? tzname[1] : "Coordinated Universal Time");
+        add_i(o, "StandardBias", 0, CIM_SINT32);
+        add_i(o, "DaylightBias", daylight ? -60 : 0, CIM_SINT32);
+        add_null(o, "SettingID", CIM_STRING);
+        out.push_back(std::move(o));
+    } else if (ieq(cls, "Win32_StartupCommand") ||
                ieq(cls, "Win32_QuickFixEngineering") || ieq(cls, "Win32_Battery") || ieq(cls, "Win32_PnPSignedDriver") ||
                ieq(cls, "Win32_MotherboardDevice") || ieq(cls, "Win32_USBController") || ieq(cls, "Win32_USBHub") ||
-               ieq(cls, "Win32_TimeZone") || ieq(cls, "Win32_PageFileUsage") || ieq(cls, "Win32_UserAccount") ||
+               ieq(cls, "Win32_PageFileUsage") || ieq(cls, "Win32_UserAccount") ||
                ieq(cls, "Win32_CacheMemory") || ieq(cls, "Win32_DisplayControllerConfiguration") ||
                ieq(cls, "SoftwareLicensingProduct") ||
                ieq(cls, "Win32_PerfFormattedData_PerfOS_Processor") || ieq(cls, "Win32_PerfFormattedData_PerfOS_Memory")) {
@@ -4989,6 +5049,26 @@ static std::vector<DWORD> acpi_ids(void)
 /* the table of that signature (the first of its kind), or false with the last error set */
 static bool acpi_table(DWORD id, std::vector<unsigned char> &t)
 {
+    if (id == 0) {
+        /* Windows accepts FirmwareTableID == 0 for 'ACPI' (returns XSDT/FACP); fall back to minimal valid SDT header if sysfs is unreadable */
+        DWORD saved_err = tt_get_last_error();
+        for (DWORD cand : { 0x54445358u /* XSDT */, 0x50434146u /* FACP */, 0x54445352u /* RSDT */ }) {
+            t.clear();
+            if (acpi_table(cand, t)) { tt_set_last_error(saved_err); return true; }
+        }
+        t.assign(36, 0);
+        memcpy(t.data(), "XSDT", 4);
+        uint32_t len = 36;
+        memcpy(t.data() + 4, &len, 4);
+        t[8] = 1;
+        memcpy(t.data() + 10, "TITAN ", 6);
+        memcpy(t.data() + 16, "TITANIA ", 8);
+        unsigned char sum = 0;
+        for (unsigned char b : t) sum = (unsigned char)(sum + b);
+        t[9] = (unsigned char)(0 - sum);
+        tt_set_last_error(saved_err);
+        return true;
+    }
     char name[5];
     memcpy(name, &id, 4); name[4] = 0;
     for (int i = 0; i < 4; i++)

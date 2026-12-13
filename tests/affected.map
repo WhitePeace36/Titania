@@ -1674,3 +1674,11 @@ src/spawn.cpp             ^(process|wave_935)\b
 src/security_objects.cpp  ^(security|ac_syscalls_528|wave_935)\b
 src/iocp.cpp              ^(iocp|wave_935)\b
 src/kernel32.cpp          ^(ntdll|wave_935)\b
+# Wave 936: Crypto (BCrypt/Crypt32/WinVerifyTrust) + WMI Schema + ACPI firmware table Win11 26100 parity
+tests/wave_936.c          ^wave_936\b
+src/crypto_cng.inc        ^(bcrypt|ncrypt|wave_936)\b
+src/crypto_cng_props.inc  ^(bcrypt|ncrypt|wave_936)\b
+src/crypt32.cpp           ^(crypt32|authenticode|wintrust_cryptnet|wave_936)\b
+src/crypt_cmsg_param.cpp  ^(crypt32|authenticode|wave_936)\b
+src/crypt_msg.cpp         ^(crypt32|authenticode|wintrust_cryptnet|wave_936)\b
+src/wmi.cpp               ^(wmi|fingerprint|dotted_dll_wmi_515|compat|wave_936)\b

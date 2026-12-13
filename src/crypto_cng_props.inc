@@ -110,7 +110,7 @@ bool is(const WCHAR *p, const char *n) { for (; *p && *n; p++, n++) if (*p != (W
 NTSTATUS_ cipher_alg_property(const alg_desc *d, int mode, ULONG msg_block, ULONG eff_bits, const WCHAR *prop, BYTE *out, ULONG cb, ULONG *res, bool on_key)
 {
     if (is(prop, "BlockLength")) return put_dword(d->block, out, cb, res);
-    if (is(prop, "ChainingMode")) return put_wstr(mode_name(mode), out, cb, res, 64);   /* Windows reports 64 bytes for every mode */
+    if (is(prop, "ChainingMode")) return put_wstr(mode_name(mode), out, cb, res);   /* Win11 26100 reports exact UTF-16 byte length (32) */
     if (is(prop, "KeyLengths")) return put_lengths(d->key_min, d->key_max, d->key_inc, out, cb, res);
     if (is(prop, "BlockSizeList")) { DWORD v = d->block; return put_bytes(&v, 4, out, cb, res); }
     if (is(prop, "AuthTagLength")) {
@@ -133,6 +133,8 @@ NTSTATUS_ alg_property(cng_alg *a, const WCHAR *prop, BYTE *out, ULONG cb, ULONG
 {
     const alg_desc *d = a->d;
     if (is(prop, "AlgorithmName")) return put_wstr(d->name, out, cb, res);
+    if (is(prop, "PrimitiveType")) return put_dword(d->cls, out, cb, res);
+    if (is(prop, "ProviderHandle")) { void *p = a; return put_bytes(&p, sizeof p, out, cb, res); }
     if (is(prop, "ObjectLength") || (d->cls == CLS_CIPHER && is(prop, "KeyObjectLength"))) {
         if (!d->object_len) return ST_NOT_SUPPORTED;
         return put_dword(d->object_len, out, cb, res);

@@ -333,7 +333,8 @@ static WINAPI BOOL tt_CryptMsgGetParam(void *h, DWORD type, DWORD index, void *b
     if (!m) return fail(E_INVALIDARG_);
     if (!len || !tt_mem_writable(len, sizeof *len)) return fail(ERROR_INVALID_PARAMETER);
     BOOL ok = m->encode ? encode_get_param(m, type, index, buf, len) : decode_get_param(m, type, index, buf, len);
-    if (!ok && !buf) *len = 0;
+    if (ok) tt_set_last_error(0);
+    else if (tt_get_last_error() != ERROR_MORE_DATA) *len = 0;
     return ok;
 }
 
