@@ -81,11 +81,6 @@ uint64_t next_op_id;
 
 uint64_t alloc_op_id_locked(void) { if (!++next_op_id) ++next_op_id; return next_op_id; }
 void erase_pending_locked(op *x) { pending.erase(x->id); }
-op *find_pending_locked(uint64_t id)
-{
-    auto it = pending.find(id);
-    return it != pending.end() ? it->second : nullptr;
-}
 void drain_cqes(std::deque<io_uring_cqe> &out)
 {
     unsigned head = *R.cq_head, tail = __atomic_load_n(R.cq_tail, __ATOMIC_ACQUIRE);
@@ -260,10 +255,19 @@ void *tt_uring_reaper(void *)
             io_uring_cqe c = cqe_buf.front();
             cqe_buf.pop_front();
             if (!c.user_data) continue;   /* an ASYNC_CANCEL or NOP completion */
-            op *x;
+            op *x = nullptr;
+            bool cont = false;
             {
                 tt::ScopedLock l(lock);
-                x = find_pending_locked(c.user_data);
+                auto it = pending.find(c.user_data);
+                if (it != pending.end()) {
+                    x = it->second;
+                    if (!x->ready) {
+                        cont = c.res > 0 && x->got + (DWORD)c.res < x->n &&
+                               (x->write || (x->off + x->got + (DWORD)c.res) % page_size == 0);
+                        if (!cont) pending.erase(it);
+                    }
+                }
             }
             if (!x) continue;
             if (x->ready) {   /* a readiness request: transfer now, or poll again */
@@ -299,23 +303,18 @@ void *tt_uring_reaper(void *)
              * stopped inside a page reached the end of the file (a short read stops at a page boundary
              * otherwise): no extra round trip for a read that runs into the end. */
             DWORD stop = 0;   /* the transfer ended part way: cancelled, or the rest could not be queued */
-            if (c.res > 0 && x->got + (DWORD)c.res < x->n) {
+            if (cont) {
                 x->got += (DWORD)c.res;
                 c.res = 0;
-                if (x->write || (x->off + x->got) % page_size == 0) {
-                    if (short_hook) for (int i = 0; i < 5000 && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE); i++) usleep(1000);
-                    tt::ScopedLock l(lock);
-                    submit_res sr = submit_locked(x->write ? IORING_OP_WRITE : IORING_OP_READ, x->fd, (uint64_t)(uintptr_t)(x->buf + x->got),
-                                                  part(x->n - x->got), x->off + x->got, x->id, 0, x, &cqe_buf);
-                    if (sr == SUBMIT_OK) continue;
-                    if (sr != SUBMIT_CANCELLED && __builtin_expect(tt_debug >= 2, 0))
-                        TT_TRACE("uring: short-io continuation submit failed fd=%d -> STATUS_INSUFFICIENT_RESOURCES\n", x->fd);
-                    stop = sr == SUBMIT_CANCELLED ? ST_CANCELLED : 0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
-                }
-            }
-            {
+                if (short_hook) for (int i = 0; i < 5000 && !__atomic_load_n(&x->cancelled, __ATOMIC_ACQUIRE); i++) usleep(1000);
                 tt::ScopedLock l(lock);
+                submit_res sr = submit_locked(x->write ? IORING_OP_WRITE : IORING_OP_READ, x->fd, (uint64_t)(uintptr_t)(x->buf + x->got),
+                                              part(x->n - x->got), x->off + x->got, x->id, 0, x, &cqe_buf);
+                if (sr == SUBMIT_OK) continue;
                 erase_pending_locked(x);
+                if (sr != SUBMIT_CANCELLED && __builtin_expect(tt_debug >= 2, 0))
+                    TT_TRACE("uring: short-io continuation submit failed fd=%d -> STATUS_INSUFFICIENT_RESOURCES\n", x->fd);
+                stop = sr == SUBMIT_CANCELLED ? ST_CANCELLED : 0xC000009A;   /* STATUS_INSUFFICIENT_RESOURCES */
             }
             /* bytes: what was transferred, also when the request failed or was cancelled part way (as on Windows:
              * the status says it did not complete; bug: a cancel or an error after a part reported success with

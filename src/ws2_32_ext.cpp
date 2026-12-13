@@ -9,13 +9,15 @@
 
 /* ------------------------------------------------------------------ extension functions */
 
-bool tt_ws2::unbound(int fd)
+bool tt_ws2::unbound_slow(tt_sock *s, int fd)
 {
     sockaddr_storage ss; socklen_t l = sizeof ss;
     if (getsockname(fd, (sockaddr *)&ss, &l)) return true;
-    if (ss.ss_family == AF_INET) return !((sockaddr_in *)&ss)->sin_port;
-    if (ss.ss_family == AF_INET6) return !((sockaddr_in6 *)&ss)->sin6_port;
-    return false;
+    bool u = ss.ss_family == AF_INET ? !((sockaddr_in *)&ss)->sin_port
+           : ss.ss_family == AF_INET6 ? !((sockaddr_in6 *)&ss)->sin6_port
+           : false;
+    if (!u) mark_bound(s, fd);
+    return u;
 }
 static WINAPI BOOL tt_AcceptEx(SOCKET ls, SOCKET as, void *buf, DWORD rlen, DWORD llen, DWORD rmlen, DWORD *bytes, WSAOV *ov)
 {
@@ -27,7 +29,7 @@ static WINAPI BOOL tt_AcceptEx(SOCKET ls, SOCKET as, void *buf, DWORD rlen, DWOR
     if (!l.get(ls) || !a.get(as)) return FALSE;
     if (!buf) { set_wsa(WSAEFAULT); return FALSE; }
     if (bytes && !user_writable(bytes, sizeof *bytes)) { set_wsa(WSAEFAULT); return FALSE; }
-    if (l.s->state != ST_LISTENING || a.s->type != SOCK_STREAM || a.s->state != ST_FRESH || !unbound(a.fd)) { set_wsa(WSAEINVAL); return FALSE; }
+    if (l.s->state != ST_LISTENING || a.s->type != SOCK_STREAM || a.s->state != ST_FRESH || !unbound(a.s, a.fd)) { set_wsa(WSAEINVAL); return FALSE; }
     if (!rmlen) { set_wsa(WSAEFAULT); return FALSE; }   /* Windows takes any local size and any remote size but 0; an address that does not fit is cut */
     uint64_t total = (uint64_t)rlen + (uint64_t)llen + (uint64_t)rmlen;
     if (total > UINT32_MAX || total > (uint64_t)SIZE_MAX || (uintptr_t)buf + (size_t)total < (uintptr_t)buf ||
@@ -83,7 +85,7 @@ static WINAPI BOOL tt_ConnectEx(SOCKET h, const void *name, int namelen, void *s
     __atomic_store_n(&ov->Internal, (ULONG_PTR)S_PENDING, __ATOMIC_RELEASE);
     if (r.s->state == ST_LISTENING || __atomic_load_n(&r.s->accept_pending, __ATOMIC_ACQUIRE)) { set_wsa(WSAEINVAL); return FALSE; }
     if (r.s->state == ST_CONNECTED) { set_wsa(WSAEISCONN); return FALSE; }
-    if (unbound(r.fd)) { set_wsa(WSAEINVAL); return FALSE; }   /* ConnectEx needs a bound socket */
+    if (unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return FALSE; }   /* ConnectEx needs a bound socket */
     if (sendlen && (!sendbuf || !user_readable(sendbuf, sendlen))) { set_wsa(WSAEFAULT); return FALSE; }
     sockaddr_storage ss; socklen_t n = addr_in(name, namelen, &ss);
     if (r.s->state == ST_FRESH) {
@@ -282,7 +284,7 @@ static WINAPI int tt_WSARecvEx(SOCKET h, char *b, int len, int *flags)
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (r.s->type == SOCK_STREAM) { int n = tt_recv(h, b, len, *flags); if (n >= 0) *flags = 0; return n; }
     if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
-    if (r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     iovec v = { b, (size_t)(len > 0 ? len : 0) };
     msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1;
     ssize_t k = do_recvmsg(r, &m, host_rflags(*flags) & ~MSG_WAITALL);

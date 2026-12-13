@@ -230,6 +230,7 @@ WINAPI int tt_ws2::tt_bind(SOCKET h, const void *a, int len)
         errno = e;
         return fail();
     }
+    mark_bound(r.s, r.fd);
     if (emu_get(r.s, 0xFFFF, ~0x0004)) excl_bind_add(r.s, r.fd, ss);
     return wsa_ok(0);
 }
@@ -238,7 +239,7 @@ static WINAPI int tt_listen(SOCKET h, int backlog)
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     /* an unbound stream socket: WSAEINVAL (bug: Linux binds it to a random port and listens, so a
        later accept waited forever) */
-    if (r.s->type == SOCK_STREAM && r.s->state != ST_LISTENING && (r.s->family == AF_INET || r.s->family == AF_INET6) && unbound(r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (r.s->type == SOCK_STREAM && r.s->state != ST_LISTENING && (r.s->family == AF_INET || r.s->family == AF_INET6) && unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (listen(r.fd, backlog == 0x7FFFFFFF /* SOMAXCONN */ || backlog > SOMAXCONN ? SOMAXCONN : backlog)) return fail();
     set_state(r.s, ST_LISTENING);
     return 0;
@@ -362,6 +363,7 @@ static WINAPI int tt_connect(SOCKET h, const void *a, int len)
         r.s->errs[4] = 0; r.s->connect_err = 0; r.s->peek_err = 0;
         pthread_mutex_unlock(&r.s->m);
     }
+    if (ss.ss_family == AF_UNSPEC) __atomic_store_n(&r.s->bound_fd, -2, __ATOMIC_RELEASE);
     int rc = host_connect(r.fd, (sockaddr *)&ss, n);
     if (!rc) {
         if (ss.ss_family == AF_UNSPEC) set_state(r.s, ST_FRESH);
@@ -431,7 +433,7 @@ WINAPI int tt_ws2::tt_recv(SOCKET h, char *b, int len, int flags)
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (len < 0) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }   /* bug: read 0 bytes and re-enabled FD_READ */
     if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
-    if (r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     size_t got = 0, want = len > 0 ? (size_t)len : 0;
     for (;;) {   /* MSG_WAITALL on a blocking stream: until full, closed or failed */
         iovec v = { b + got, want - got };
@@ -462,7 +464,7 @@ static WINAPI int tt_recvfrom(SOCKET h, char *b, int len, int flags, void *a, in
     sref r; if (!r.get(h)) return SOCKET_ERROR;
     if (!from_ok(r.s, a, alen)) return SOCKET_ERROR;
     if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
-    if (r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (r.s->type == SOCK_STREAM) a = nullptr, alen = nullptr;   /* ignored, left untouched */
     sockaddr_storage ss; iovec v = { b, (size_t)(len > 0 ? len : 0) };
     msghdr m = {}; m.msg_iov = &v; m.msg_iovlen = 1; m.msg_name = &ss; m.msg_namelen = sizeof ss;
@@ -736,7 +738,7 @@ static int setsockopt_impl(SOCKET h, int level, int opt, const char *val, int le
     if (level == 0xFFFF && opt == 0x7010) return 0;   /* SO_UPDATE_CONNECT_CONTEXT */
     if (level == 41 && opt == 27 /* IPV6_V6ONLY */ && r.s->family == AF_INET) {
         if (!val || len <= 0 || !user_readable(val, (size_t)len)) return fault();
-        if (!unbound(s)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+        if (!unbound(r.s, s)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
         int bv = *(const unsigned char *)val != 0;
         emu_set(r.s, 41, 27, bv ? 2 : 1);   /* 1=false, 2=true (0=unset -> default true) */
         return 0;
@@ -1553,7 +1555,7 @@ static WINAPI int tt_WSARecvFrom(SOCKET h, WSABUF *bufs, DWORD n, DWORD *recvd, 
     int hf = host_rflags(flags ? (int)*flags : 0) & ~MSG_WAITALL;
     if (!from_ok(r.s, from, fromlen)) return SOCKET_ERROR;
     if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
-    if (r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (r.s->type == SOCK_STREAM) from = nullptr, fromlen = nullptr;   /* ignored, left untouched */
     if (ov && !r.s->sync_io) {
         if (!bufs_ok(bufs, n)) return SOCKET_ERROR;
@@ -1599,7 +1601,7 @@ WINAPI int tt_ws2::tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, 
     if (!ov && (!recvd || !user_writable(recvd, sizeof *recvd))) return fault();
     if (ov && cb && r.o->port) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (__atomic_load_n(&r.s->rd_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
-    if (r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
+    if (r.s->type == SOCK_DGRAM && r.s->state == ST_FRESH && unbound(r.s, r.fd)) { set_wsa(WSAEINVAL); return SOCKET_ERROR; }
     if (m->name && (m->namelen < 0 || !from_ok(r.s, m->name, &m->namelen))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     if (m->Control.len && (!m->Control.buf || !user_writable(m->Control.buf, m->Control.len))) { set_wsa(WSAEFAULT); return SOCKET_ERROR; }
     void *name = r.s->type == SOCK_STREAM ? nullptr : m->name;   /* stream sockets ignore name, like WSARecvFrom */
@@ -1635,9 +1637,10 @@ WINAPI int tt_ws2::tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent,
     if (__atomic_load_n(&r.s->wr_shut, __ATOMIC_ACQUIRE)) { set_wsa(WSAESHUTDOWN); return SOCKET_ERROR; }
     if (!ov && (!sent || !user_writable(sent, sizeof *sent))) {
         /* Windows auto-binds an unbound datagram socket before validating lpNumberOfBytesSent. */
-        if (r.s->type == SOCK_DGRAM && unbound(r.fd)) {
+        if (r.s->type == SOCK_DGRAM && unbound(r.s, r.fd)) {
             sockaddr_storage any = {}; any.ss_family = (sa_family_t)r.s->family;
-            bind(r.fd, (sockaddr *)&any, r.s->family == AF_INET6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in));
+            if (!bind(r.fd, (sockaddr *)&any, r.s->family == AF_INET6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in)))
+                mark_bound(r.s, r.fd);
         }
         return fault();
     }

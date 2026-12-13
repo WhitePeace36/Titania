@@ -149,6 +149,7 @@ struct alignas(64) tt_sock {
     bool udp_connreset = true;                 /* SIO_UDP_CONNRESET */
     DWORD rcv_ms = 0, snd_ms = 0;
     uint64_t serial = 0;                       /* never the same for two sockets (qwave: a reused SOCKET value is another socket) */
+    int bound_fd = -1;                         /* atomic: fd once bound/autobound; -1 fresh/reused; -2 sticky after AF_UNSPEC */
 
     /* Isolated cache line for atomic sref fd pinning (contended across concurrent TX/RX threads) */
     alignas(64) int inflight = 0;              /* srefs using the fd now (atomic) */
@@ -369,7 +370,18 @@ WINAPI int tt_WSARecvMsg(SOCKET h, WSAMSG_ *m, DWORD *recvd, WSAOV *ov, void *cb
 WINAPI int tt_WSASendMsg(SOCKET h, WSAMSG_ *m, DWORD flags, DWORD *sent, WSAOV *ov, void *cb);
 WINAPI BOOL tt_WSASetEvent(HANDLE h);
 WINAPI int tt_WSCEnumProtocols(int *protos, WSAPROTOCOL_INFOW_ *buf, DWORD *len, int *err);
-bool unbound(int fd);
+bool unbound_slow(tt_sock *s, int fd);
+inline void mark_bound(tt_sock *s, int fd)
+{
+    if (fd < 0) return;
+    int cur = __atomic_load_n(&s->bound_fd, __ATOMIC_RELAXED);
+    while (cur != fd && cur != -2)
+        if (__atomic_compare_exchange_n(&s->bound_fd, &cur, fd, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) break;
+}
+inline bool unbound(tt_sock *s, int fd)
+{
+    return (fd >= 0 && __atomic_load_n(&s->bound_fd, __ATOMIC_ACQUIRE) == fd) ? false : unbound_slow(s, fd);
+}
 void excl_bind_remove(tt_sock *s);
 inline void note_stream_rst(tt_sock *s, int e)
 {

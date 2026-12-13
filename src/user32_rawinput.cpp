@@ -530,15 +530,17 @@ static bool cursor_inside(tt_window *w, bool nonclient)
 static void post_leave_locked(tt_window *w)
 {
     queue_post(w->thread, w->hwnd, (track.flags & TME_NONCLIENT) ? 0x02A2 /* WM_NCMOUSELEAVE */ : 0x02A3 /* WM_MOUSELEAVE */, 0, 0);
-    track.flags = 0; track.hwnd = NULL;                    /* leaving ends hover tracking too */
+    __atomic_store_n(&track.flags, (DWORD)0, __ATOMIC_RELEASE); track.hwnd = NULL;   /* leaving ends hover tracking too */
 }
 /* every cursor move (Wayland, SendInput, SetCursorPos) */
 void tt_user32::track_motion(void)
 {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* Dekker with tt_TrackMouseEvent: cursor_pos visible before flags load */
+    if (!__atomic_load_n(&track.flags, __ATOMIC_RELAXED)) return;
     pthread_mutex_lock(&track_lock);
     if (track.flags) {
         tt_window *w = tt_window_get(track.hwnd);
-        if (!w) track.flags = 0;
+        if (!w) __atomic_store_n(&track.flags, (DWORD)0, __ATOMIC_RELEASE);
         else if ((track.flags & TME_LEAVE) && !cursor_inside(w, track.flags & TME_NONCLIENT)) post_leave_locked(w);
         else if (track.flags & TME_HOVER) {
             POINT cur = cursor_pos_get();
@@ -572,12 +574,14 @@ static void *hover_thread(void *)
                 queue_post(w->thread, w->hwnd, 0x02A1 /* WM_MOUSEHOVER */, mouse_keys(), (LPARAM)((((cur.y - oy) & 0xFFFF) << 16) | ((cur.x - ox) & 0xFFFF)));
             }
         }
-        track.flags &= ~TME_HOVER;
+        __atomic_store_n(&track.flags, track.flags & ~TME_HOVER, __ATOMIC_RELEASE);
     }
     return nullptr;
 }
 void tt_user32::track_pointer_left(void)                    /* the pointer left Titania's surfaces */
 {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* Dekker with tt_TrackMouseEvent: pointer_window visible before flags load */
+    if (!__atomic_load_n(&track.flags, __ATOMIC_RELAXED)) return;
     pthread_mutex_lock(&track_lock);
     tt_window *w = tt_window_get(track.hwnd);
     if (w && (track.flags & TME_LEAVE)) post_leave_locked(w);
@@ -599,13 +603,18 @@ static WINAPI BOOL tt_TrackMouseEvent(TRACKMOUSEEVENT_ *arg)
     tt_window *w = tt_window_get(t->hwndTrack);
     if (!w) { pthread_mutex_unlock(&track_lock); tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (t->dwFlags & TME_CANCEL) {
-        if (track.hwnd == t->hwndTrack) { track.flags &= ~(t->dwFlags & (TME_HOVER | TME_LEAVE)); if (!(track.flags & (TME_HOVER | TME_LEAVE))) track.flags = 0; }
+        if (track.hwnd == t->hwndTrack) {
+            DWORD nf = track.flags & ~(t->dwFlags & (TME_HOVER | TME_LEAVE));
+            if (!(nf & (TME_HOVER | TME_LEAVE))) nf = 0;
+            __atomic_store_n(&track.flags, nf, __ATOMIC_RELEASE);
+        }
         pthread_mutex_unlock(&track_lock);
         return TRUE;
     }
-    if (track.hwnd != t->hwndTrack) track.flags = 0;
+    DWORD nf = (track.hwnd == t->hwndTrack ? track.flags : 0) | (t->dwFlags & (TME_HOVER | TME_LEAVE | TME_NONCLIENT));
     track.hwnd = t->hwndTrack;
-    track.flags |= t->dwFlags & (TME_HOVER | TME_LEAVE | TME_NONCLIENT);
+    __atomic_store_n(&track.flags, nf, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);   /* Dekker with track_motion: flags visible before cursor_pos_get() */
     if (t->dwFlags & TME_HOVER) {
         track.hover_ms = t->dwHoverTime == 0xFFFFFFFF /* HOVER_DEFAULT */ ? 400 : t->dwHoverTime;
         track.pt = cursor_pos_get(); track.since = mono_ms();

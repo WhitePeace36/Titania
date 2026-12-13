@@ -1139,3 +1139,12 @@ src/apphelp.cpp           ^(licensing|wave_876)\b
 src/ninput.cpp            ^(propsys|runtime_av_606|wave_876)\b
 src/wer.cpp               ^(dbghelp|eat_sparse_p1_468|wave_876)\b
 src/shcore_ext.cpp        ^(p3_shell_443|wave_876)\b
+# Wave 879 (Hot-path perf: UDP bound_fd cache, io_uring single-lock CQE reap, lock-free track_motion)
+tests/wave_879.c          ^wave_879\b
+src/ws2_32_internal.h     ^(sockets|sockasync|sockext|sockmsg|sockrobust|afd|wave_867|wave_879)\b
+src/ws2_32.cpp            ^(sockets|sockasync|sockext|sockmsg|sockrobust|afd|wave_867|wave_879)\b
+src/ws2_32_sock.cpp       ^(sockets|sockasync|sockext|sockmsg|sockrobust|wave_867|wave_879)\b
+src/ws2_32_ext.cpp        ^(sockets|sockasync|sockext|sockmsg|sockrobust|wave_867|wave_879)\b
+src/ws2_32_afd.cpp        ^(sockets|sockasync|sockext|sockmsg|sockrobust|afd|wave_879)\b
+src/uring.cpp             ^(iocp|files|pipe|wave_879)\b
+src/user32_rawinput.cpp   ^(rawinput|window|winhier|wave_879)\b

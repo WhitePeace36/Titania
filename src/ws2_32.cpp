@@ -682,6 +682,7 @@ bool tt_ws2::reuse_locked(tt_sock *s)
     if (s->type == SOCK_STREAM && s->proto == IPPROTO_TCP) tcp_defaults(nfd);
     int old = s->o->u.file.fd;
     if (s->in_epoll) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, old, &e); s->in_epoll = false; s->armed = 0; defer_release(s->o); }
+    __atomic_store_n(&s->bound_fd, -1, __ATOMIC_RELEASE);
     __atomic_store_n(&s->o->u.file.fd, nfd, __ATOMIC_SEQ_CST);
     if (s->notify) notify_refd_locked(s, old, nfd);
     abort_waiters_locked(s);   /* publish new fd before aborting waiters under wm */
@@ -1066,6 +1067,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
             do r = sendmsg(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (op->flags & MSG_OOB)); while (r < 0 && (errno == EINTR || udp_icmp_send(s, fd, errno)));
             if (r < 0 && errno == EAGAIN) { reenable_locked(s, WS_FD_WRITE, true, false); return 0; }
             if (r < 0) { *st = errno_status(send_epipe_errno(s, fd, errno)); return 1; }
+            if (s->type == SOCK_DGRAM) mark_bound(s, fd);
             op->done += (size_t)r;
             if (op->done >= op->total || s->type != SOCK_STREAM) { *st = 0; return 1; }   /* stream sends complete when all is sent */
         }
@@ -1109,6 +1111,7 @@ static int attempt(tt_sock *s, sock_op *op, DWORD *st)
         }
         int old = op->acc->u.file.fd;
         if (as->in_epoll) { epoll_event e = {}; epoll_ctl(ep_fd, EPOLL_CTL_DEL, old, &e); as->in_epoll = false; as->armed = 0; defer_release(as->o); }
+        __atomic_store_n(&as->bound_fd, nfd, __ATOMIC_RELEASE);
         __atomic_store_n(&op->acc->u.file.fd, nfd, __ATOMIC_SEQ_CST);   /* the accept socket was never connected: it takes over the new connection */
         if (as->notify) notify_refd_locked(as, old, nfd);
         abort_waiters_locked(as);
@@ -1367,6 +1370,7 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
         ssize_t r;
         do r = sendmsg(fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (flags & MSG_OOB)); while (r < 0 && (errno == EINTR || udp_icmp_send(s, fd, errno)));
         if (r >= 0) {
+            mark_bound(s, fd);
             if (bytes) *bytes = (DWORD)r;
             finish_inline(owner, ov, (ws_cb)cb, 0, (DWORD)r);
             return 0;
@@ -1417,6 +1421,7 @@ int tt_ws2::submit_send_ov(tt_object *owner, tt_sock *s, const WSABUF *bufs, DWO
                 set_wsa(status_wsa(st));
                 return SOCKET_ERROR;
             }
+            if (s->type == SOCK_DGRAM) mark_bound(s, fd);
             done += (size_t)r;
             if (done >= total || s->type != SOCK_STREAM) {
                 pthread_mutex_unlock(&s->m);
@@ -2442,6 +2447,7 @@ ssize_t tt_ws2::do_sendmsg_raw(sref &r, const iovec *iov, int niov, const sockad
         if (ctl && ctl_len) { m.msg_control = (void *)ctl; m.msg_controllen = ctl_len; }
         ssize_t k = sendmsg(r.fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT | (flags & MSG_OOB));
         if (k >= 0) {
+            if (r.s->type == SOCK_DGRAM) mark_bound(r.s, r.fd);
             sent += (size_t)k;
             if (sent >= total || r.s->type != SOCK_STREAM || (!force_block && r.s->nonblock)) break;
             continue;

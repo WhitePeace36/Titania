@@ -380,6 +380,7 @@ static NTSTATUS afd_bind(sref &r, const BYTE *in, ULONG inl, void *out, ULONG ou
     if (e == EINVAL) return (NTSTATUS)0xC0000238;   /* STATUS_ADDRESS_ALREADY_ASSOCIATED */
     *completes = true;
     if (e) return (NTSTATUS)(e == EADDRINUSE ? 0xC0000043 /* STATUS_SHARING_VIOLATION */ : e == EADDRNOTAVAIL ? 0xC0000207 /* STATUS_INVALID_ADDRESS_COMPONENT */ : errno_status(e));
+    mark_bound(r.s, r.fd);
     socklen_t l = sizeof ss;
     if (!getsockname(r.fd, (sockaddr *)&ss, &l)) {
         char b[sizeof ss]; int bl = sizeof b;
@@ -476,10 +477,7 @@ bool tt_afd_ioctl(HANDLE h, tt_object *o, tt_object *ev, void *apc, void *ctx, v
             if (r.s->type == SOCK_STREAM && r.s->state == ST_LISTENING) { st = (NTSTATUS)0xC0000140; break; }   /* STATUS_INVALID_CONNECTION */
             if (fn == A_RECV && r.s->rd_shut) { st = (NTSTATUS)0xC00000B0; break; }   /* STATUS_PIPE_DISCONNECTED */
             if (inl < sizeof x) break;
-            if (fn == A_RECV && r.s->type != SOCK_STREAM) {   /* (no address yet) */
-                sockaddr_storage ss; socklen_t l = sizeof ss;
-                if (!getsockname(r.fd, (sockaddr *)&ss, &l) && l >= 4 && !((sockaddr_in *)&ss)->sin_port) break;
-            }
+            if (fn == A_RECV && r.s->type != SOCK_STREAM && unbound(r.s, r.fd)) break;   /* (no address yet) */
             memcpy(&x, in, sizeof x);
             NTSTATUS pst;
             if (x.n > 65536 || (x.n && !tt_probe_read_range(x.bufs, x.n * sizeof(WSABUF), &pst))) break;
