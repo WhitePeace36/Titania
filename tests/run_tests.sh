@@ -2052,6 +2052,7 @@ run "wave_879 (Wave 879: UDP bound_fd cache, io_uring single-lock CQE reap, lock
 run "wave_877 (Wave 877: whole-codebase systemic safety siblings - Class A i386 non-LAA, Class C mul overflow, Class B mutex probe lifts)" "WAVE_877 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_877.exe
 run "wave_875 (Wave 875: Win11 26100 matrix OK->OK & crash-safety parity across ole32/kernel32/kernelbase + Part B native test fixes)" "WAVE_875 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_875.exe
 run "wave_880a (Wave 880A: VM protect host-pointer fix, final 3 pthread_mutex conversions, Class B fault safety)" "WAVE_880A OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_880a.exe
+run "wave_880b (Wave 880B: zero-syscall memprobe + concurrent IsBadWritePtr + lock-free threadpool + mailslot c->mu lift)" "WAVE_880B OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_880b.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

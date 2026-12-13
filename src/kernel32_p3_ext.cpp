@@ -1863,6 +1863,8 @@ void tt_mailslot_destroy_obj(tt_object *o)
         pthread_mutex_lock(&c->mu);
         c->server_alive = false;
         cancelled.swap(c->pending_reads);
+        pthread_cond_broadcast(&c->cv);
+        pthread_mutex_unlock(&c->mu);
         for (auto &pr : cancelled) {
             if (pr.iosb && tt_mem_writable(pr.iosb, sizeof(mailslot_iosb))) {
                 mailslot_iosb pio = {};
@@ -1876,10 +1878,6 @@ void tt_mailslot_destroy_obj(tt_object *o)
                     tt_obj_wake_locked(pr.slot_obj);
                 tt_obj_unlock(pr.slot_obj);
             }
-        }
-        pthread_cond_broadcast(&c->cv);
-        pthread_mutex_unlock(&c->mu);
-        for (auto &pr : cancelled) {
             if (pr.ev) { tt_event_set(pr.ev); tt_object_release(pr.ev); }
         }
     }
@@ -2102,44 +2100,59 @@ static NTSTATUS mailslot_write_core(mailslot_handle *mh, mailslot_core *c, const
         pthread_mutex_unlock(&c->mu);
         return (NTSTATUS)0xC000000D; /* STATUS_INVALID_PARAMETER */
     }
-    std::vector<tt_object *> wake_evs;
+    pthread_mutex_unlock(&c->mu);
+    /* Stage guest payload outside c->mu so a bad/concurrently-unmapped buffer never faults under lock */
+    std::vector<BYTE> payload;
+    if (len) {
+        if (!buf || !tt_mem_readable(buf, len)) return (NTSTATUS)0xC00000E8; /* STATUS_INVALID_USER_BUFFER */
+        payload.assign((const BYTE *)buf, (const BYTE *)buf + len);
+    }
+    struct done_read { mailslot_pending pr; bool delivered; bool pinned_slot; };
+    std::vector<done_read> completed;
     bool delivered = false;
+    pthread_mutex_lock(&c->mu);
+    if (!c->server_alive) {
+        pthread_mutex_unlock(&c->mu);
+        return (NTSTATUS)0xC0000011; /* STATUS_END_OF_FILE */
+    }
     while (!c->pending_reads.empty()) {
         mailslot_pending pr = c->pending_reads.front();
         c->pending_reads.pop_front();
-        NTSTATUS pst = 0;
-        ULONG_PTR pinfo = 0;
-        if (len <= pr.len) {
-            if (len && pr.buf && tt_mem_writable(pr.buf, len)) memcpy(pr.buf, buf, len);
-            pst = 0;
-            pinfo = len;
-            delivered = true;
-        } else {
-            pst = (NTSTATUS)0xC0000023; /* STATUS_BUFFER_TOO_SMALL */
-            pinfo = 0;
-        }
-        if (pr.iosb && tt_mem_writable(pr.iosb, sizeof(mailslot_iosb))) {
-            mailslot_iosb pio = {};
-            pio.Status = pst;
-            pio.Information = pinfo;
-            memcpy(pr.iosb, &pio, sizeof pio);
-        }
+        bool fit = len <= pr.len;
+        bool pinned = false;
         if (pr.slot_obj) {
-            tt_obj_lock(pr.slot_obj);
-            if (__atomic_sub_fetch(&pr.slot_obj->nt_busy, 1, __ATOMIC_ACQ_REL) == 0)
-                tt_obj_wake_locked(pr.slot_obj);
-            tt_obj_unlock(pr.slot_obj);
+            int r = __atomic_load_n(&pr.slot_obj->refs, __ATOMIC_RELAXED);
+            while (r > 0 && !__atomic_compare_exchange_n(&pr.slot_obj->refs, &r, r + 1, true, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {}
+            pinned = (r > 0);
         }
-        if (pr.ev) wake_evs.push_back(pr.ev);
-        if (delivered) break;
+        completed.push_back({ pr, fit, pinned });
+        if (fit) { delivered = true; break; }
     }
     if (!delivered) {
-        const BYTE *bp = (const BYTE *)buf;
-        c->msgs.emplace_back(bp, bp + len);
+        c->msgs.push_back(std::move(payload));
         pthread_cond_signal(&c->cv);
     }
     pthread_mutex_unlock(&c->mu);
-    for (tt_object *wev : wake_evs) { tt_event_set(wev); tt_object_release(wev); }
+    for (auto &dr : completed) {
+        NTSTATUS pst = dr.delivered ? 0 : (NTSTATUS)0xC0000023 /* STATUS_BUFFER_TOO_SMALL */;
+        ULONG_PTR pinfo = dr.delivered ? len : 0;
+        if (dr.delivered && len && dr.pr.buf && tt_mem_writable(dr.pr.buf, len))
+            memcpy(dr.pr.buf, payload.data(), len);
+        if (dr.pr.iosb && tt_mem_writable(dr.pr.iosb, sizeof(mailslot_iosb))) {
+            mailslot_iosb pio = {};
+            pio.Status = pst;
+            pio.Information = pinfo;
+            memcpy(dr.pr.iosb, &pio, sizeof pio);
+        }
+        if (dr.pinned_slot) {
+            tt_obj_lock(dr.pr.slot_obj);
+            if (__atomic_sub_fetch(&dr.pr.slot_obj->nt_busy, 1, __ATOMIC_ACQ_REL) == 0)
+                tt_obj_wake_locked(dr.pr.slot_obj);
+            tt_obj_unlock(dr.pr.slot_obj);
+            tt_object_release(dr.pr.slot_obj);
+        }
+        if (dr.pr.ev) { tt_event_set(dr.pr.ev); tt_object_release(dr.pr.ev); }
+    }
     if (done) *done = len;
     if (nt && iosb_ptr) {
         mailslot_iosb io = {};
@@ -2160,6 +2173,7 @@ static DWORD mailslot_nt_to_win32(NTSTATUS st)
     case 0xC000000Du: return ERROR_INVALID_PARAMETER;
     case 0xC0000034u: return ERROR_FILE_NOT_FOUND;
     case 0xC0000011u: return 38; /* ERROR_HANDLE_EOF */
+    case 0xC00000E8u: return 1784; /* ERROR_INVALID_USER_BUFFER */
     default: return ERROR_INVALID_FUNCTION;
     }
 }
@@ -2315,12 +2329,16 @@ static WINAPI BOOL tt_GetMailslotInfo(HANDLE h, DWORD *max_msg, DWORD *next_size
         return FALSE;
     }
     pthread_mutex_lock(&c->mu);
-    if (max_msg) *max_msg = c->max_msg_size;
-    if (next_size) *next_size = c->msgs.empty() ? (DWORD)-1 /* MAILSLOT_NO_MESSAGE */ : (DWORD)c->msgs.front().size();
-    if (msg_count) *msg_count = (DWORD)c->msgs.size();
-    if (timeout) *timeout = nt_timeout_to_ms(c->read_timeout);
+    DWORD v_max = c->max_msg_size;
+    DWORD v_next = c->msgs.empty() ? (DWORD)-1 /* MAILSLOT_NO_MESSAGE */ : (DWORD)c->msgs.front().size();
+    DWORD v_cnt = (DWORD)c->msgs.size();
+    DWORD v_to = nt_timeout_to_ms(c->read_timeout);
     pthread_mutex_unlock(&c->mu);
     mailslot_core_release(c);
+    if (max_msg) *max_msg = v_max;
+    if (next_size) *next_size = v_next;
+    if (msg_count) *msg_count = v_cnt;
+    if (timeout) *timeout = v_to;
     return TRUE;
 }
 

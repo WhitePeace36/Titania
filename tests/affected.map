@@ -1194,3 +1194,7 @@ tests/wave_880a.c         ^wave_880a\b
 src/kernel32_vm.cpp       ^(vm|addrspace|ntdll|wave_880a)\b
 src/cfgmgr32_ext.cpp      ^(setupapi_and_stubs_477|wave_880a)\b
 src/kernelbase_state_ext.cpp ^(kernelbase_state_548|wave_880a)\b
+tests/wave_880b.c         ^wave_880b\b
+src/kernel32_ext.cpp      ^(kernelext|vm|siblings_545|wave_880b)\b
+src/threadpool.cpp        ^(threads|iocp|wave_880b)\b
+src/kernel32_p3_ext.cpp   ^(p3_kernel_453|wave_880b)\b

@@ -2906,70 +2906,65 @@ static WINAPI BOOL tt_CopyContext(CONTEXT *d, DWORD flags, const CONTEXT *s)
     d->ContextFlags |= eff;
     return TRUE;
 }
-/* IsBad*Ptr: probe with process_vm_readv on ourselves, which fails with EFAULT instead of faulting */
-#include <sys/uio.h>
-bool tt_mem_readable(const void *p, size_t n);
-static bool readable(const void *p, size_t n) { return tt_mem_readable(p, n); }
+/* Zero-syscall fault-safe read/write memory probes via tt_peek_table (tt_peek_u8 / tt_touch_write_byte).
+ * Intentionally NOT clamped to tt_probe_user_max(): internal callers also probe host-stack/heap pointers
+ * on non-LAA i386. On PAGE_GUARD, tt_vm_fault consumes the guard and returns false (Windows IsBad*Ptr parity);
+ * on an unbuilt lazy builtin export directory, tt_lazy_export_dir builds it on SIGSEGV and retries. */
 bool tt_mem_readable(const void *p, size_t n)
 {
     if (!n) return true;
     if (!p) return false;
     uintptr_t a = (uintptr_t)p, last = a + n - 1;
     if (last < a) return false;   /* wraps around */
-    pid_t pid = getpid();
-    for (;;) {   /* the first byte of the range, then the first byte of every further page */
-        char b;
-        struct iovec l = { &b, 1 }, r = { (void *)a, 1 };
-        if (process_vm_readv(pid, &l, 1, &r, 1, 0) != 1 &&
-            (!tt_lazy_export_dir((const void *)a, 1) || process_vm_readv(pid, &l, 1, &r, 1, 0) != 1)) return false;   /* a builtin's export directory: built on first read */
-        uintptr_t next = (a | 4095) + 1;
-        if (next == 0 || next > last) return true;
-        a = next;
+    for (;;) {
+        uint8_t b;
+        if (!tt_peek_u8((const void *)a, &b)) return false;
+        if ((a | 4095u) >= last) return true;
+        a = (a | 4095u) + 1;
     }
 }
-/* writable: a byte of every page read and written back with process_vm_readv/writev, which fail with
- * EFAULT on unmapped or read-only pages instead of faulting (a write without FOLL_FORCE) */
 bool tt_mem_writable(void *p, size_t n)
 {
     if (!n) return true;
     if (!p) return false;
     uintptr_t a = (uintptr_t)p, last = a + n - 1;
     if (last < a) return false;   /* wraps around */
-    pid_t pid = getpid();
-    for (;;) {   /* the first byte of the range, then the first byte of every further page */
-        char b;
-        struct iovec l = { &b, 1 }, r = { (void *)a, 1 };
-        if ((process_vm_readv(pid, &l, 1, &r, 1, 0) != 1 || process_vm_writev(pid, &l, 1, &r, 1, 0) != 1) &&
-            (!tt_lazy_export_dir((const void *)a, 1) ||
-             process_vm_readv(pid, &l, 1, &r, 1, 0) != 1 || process_vm_writev(pid, &l, 1, &r, 1, 0) != 1))
-            return false;
-        uintptr_t next = (a | 4095) + 1;
-        if (next == 0 || next > last) return true;
-        a = next;
+    for (;;) {
+        if (!tt_touch_write_byte((void *)a)) return false;
+        if ((a | 4095u) >= last) return true;
+        a = (a | 4095u) + 1;
     }
 }
-/* Windows touches the pages under an exception handler: on a guard page that raises (and swallows)
- * STATUS_GUARD_PAGE_VIOLATION, so the pointer is "bad" and the guard is gone. The first page that fails is it. */
-extern bool tt_vm_guard_consume(const void *addr);
-static bool bad_ptr(const void *p, size_t n)
-{
-    if (readable(p, n)) return false;
-    if (p && n)
-        for (uintptr_t a = (uintptr_t)p & ~(uintptr_t)0xFFF, e = (uintptr_t)p + n - 1; a <= e && a >= ((uintptr_t)p & ~(uintptr_t)0xFFF); a += 0x1000)
-            if (!readable((const void *)(a > (uintptr_t)p ? a : (uintptr_t)p), 1)) { tt_vm_guard_consume((const void *)a); break; }
-    return true;
-}
-static WINAPI BOOL tt_IsBadReadPtr(const void *p, UINT_PTR n) { return bad_ptr(p, n); }
-static WINAPI BOOL tt_IsBadWritePtr(void *p, UINT_PTR n) { return bad_ptr(p, n); }   /* read-only pages are not detected */
-static WINAPI BOOL tt_IsBadCodePtr(void *p) { return !readable(p, 1); }
+static WINAPI BOOL tt_IsBadReadPtr(const void *p, UINT_PTR n) { return !tt_mem_readable(p, n); }
+static WINAPI BOOL tt_IsBadWritePtr(void *p, UINT_PTR n) { return !tt_mem_writable(p, n); }
+static WINAPI BOOL tt_IsBadCodePtr(void *p) { return !tt_mem_readable(p, 1); }
 static WINAPI BOOL tt_IsBadStringPtrA(const char *s, UINT_PTR max)
 {
-    for (UINT_PTR i = 0; i < max; i++) { char c; if (!readable(s + i, 1)) return TRUE; memcpy(&c, s + i, 1); if (!c) break; }
+    if (!max) return FALSE;
+    if (!s) return TRUE;
+    uintptr_t a = (uintptr_t)s;
+    for (UINT_PTR i = 0; i < max; i++) {
+        uint8_t c;
+        if (!tt_peek_u8((const void *)a, &c)) return TRUE;
+        if (!c) return FALSE;
+        if (i + 1 < max && a + 1 < a) return TRUE;
+        a++;
+    }
     return FALSE;
 }
 static WINAPI BOOL tt_IsBadStringPtrW(const WCHAR *s, UINT_PTR max)
 {
-    for (UINT_PTR i = 0; i < max; i++) { WCHAR c; if (!readable(s + i, 2)) return TRUE; memcpy(&c, s + i, 2); if (!c) break; }
+    if (!max) return FALSE;
+    if (!s) return TRUE;
+    uintptr_t a = (uintptr_t)s;
+    for (UINT_PTR i = 0; i < max; i++) {
+        if (a + 1 < a) return TRUE;
+        uint16_t c;
+        if (!tt_peek_u16((const void *)a, &c)) return TRUE;
+        if (!c) return FALSE;
+        if (i + 1 < max && a + 2 < a) return TRUE;
+        a += 2;
+    }
     return FALSE;
 }
 #ifndef __x86_64__
