@@ -242,7 +242,7 @@ uint64_t capi_prov_seq = 0;
 struct capi_prov : capi_obj {
     LONG handles = 1;               /* external handle refcount (Acquire/AddRef/Release), guarded by capi_live_lock */
     bool base = false, enhanced = false;
-    bool verify = true, machine = false; DWORD type = 24; std::string container, name;
+    bool verify = true, vc = false /* CRYPT_VERIFYCONTEXT */, machine = false; DWORD type = 24; std::string container, name;
     EVP_PKEY *keys[3] = {}; bool exportable[3] = {};   /* AT_KEYEXCHANGE (1), AT_SIGNATURE (2) */
     pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     uint64_t id = __atomic_add_fetch(&capi_prov_seq, 1, __ATOMIC_RELAXED);
@@ -1021,8 +1021,9 @@ static WINAPI BOOL tt_CryptCreateHash(ULONG_PTR prov, DWORD algid, ULONG_PTR key
     auto pv = as_prov(prov);
     if (!pv) return fail(ERROR_INVALID_PARAMETER);
     if (!out || !tt_mem_writable(out, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
-    ULONG_PTR z = 0; memcpy(out, &z, sizeof z);
+    /* *phHash is written only on success (Win11) */
     if (flags) return fail(NTE_BAD_FLAGS);
+    if ((algid & 0xE000) == 0x6000 /* ALG_CLASS_DATA_ENCRYPT */) return fail(50 /* ERROR_NOT_SUPPORTED */);   /* a cipher is no hash (Win11) */
     if (pv->type == 1 && (algid == 0x800c || algid == 0x800d || algid == 0x800e)) return fail(NTE_BAD_ALGID);
     bool is_schannel_master = (algid == 0x4C02 /* CALG_SCHANNEL_MASTER_HASH */);
     bool is_tls1prf = (algid == 0x800A /* CALG_TLS1PRF */);

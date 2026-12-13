@@ -577,6 +577,7 @@ LONG provider_property(const WCHAR *prop, BYTE *out, DWORD cb, DWORD *res)
     if (pn(prop, "Max Name Length")) { DWORD v = 512; return put_prop(&v, 4, out, cb, res); }   /* NCRYPT_MAX_KEY_NAME_LENGTH */
     if (pn(prop, "Version")) { DWORD v = 0x00010000; return put_prop(&v, 4, out, cb, res); }
     if (pn(prop, "Security Descr Support")) { DWORD v = 1; return put_prop(&v, 4, out, cb, res); }
+    if (pn(prop, "Use Context")) return NTE_NOT_FOUND__;
     return NTE_NOT_SUPPORTED__;
 }
 DWORD sig_bytes(cng_akey *a)
@@ -688,12 +689,15 @@ static WINAPI LONG tt_NCryptGetProperty(ULONG_PTR h, const WCHAR *prop, BYTE *ou
     nc_ref<nc_prov> p(as_ncprov(h));
     nc_ref<nc_key> k(p ? nullptr : as_nckey(h));
     if (!p && !k) { nc_ref<nc_secret> s(nc_get<nc_secret>(h, NC_SECRET_MAGIC)); return s ? NTE_NOT_SUPPORTED__ : NTE_INVALID_HANDLE__; }
+    /* provider properties are answered in-process (NTE_INVALID_PARAMETER, *pcbResult zeroed); key ones go through RPC */
+    if (p) { if (!prop || !res) return NTE_INVALID_PARAMETER__; *res = 0; }
     if (!prop || !res) return RPC_NULL_REF;
     if (flags & ~(NCRYPT_SILENT | NCRYPT_PERSIST_ONLY | NC_SECURITY_INFO)) return NTE_BAD_FLAGS__;
     if (pn(prop, "Security Descr")) {
+        if (p) return NTE_NOT_SUPPORTED__;
         /* the security information to return is in the flags; key files are the user's (mode 0600) */
         if (!(flags & NC_SECURITY_INFO)) return NTE_BAD_FLAGS__;
-        if (p || k->name.empty()) return NTE_NOT_SUPPORTED__;
+        if (k->name.empty()) return NTE_NOT_SUPPORTED__;
         static const char sddl[] = "O:BAG:SYD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)";
         auto conv = (BOOL (WINAPI *)(const char *, DWORD, void **, ULONG *))tt_builtin_lookup("advapi32", "ConvertStringSecurityDescriptorToSecurityDescriptorA");
         void *sd = nullptr; ULONG n = 0;
@@ -712,7 +716,7 @@ static WINAPI LONG tt_NCryptSetProperty(ULONG_PTR h, const WCHAR *prop, BYTE *in
     nc_ref<nc_prov> p(as_ncprov(h));
     nc_ref<nc_key> k(p ? nullptr : as_nckey(h));
     if (!p && !k) { nc_ref<nc_secret> s(nc_get<nc_secret>(h, NC_SECRET_MAGIC)); return s ? NTE_NOT_SUPPORTED__ : NTE_INVALID_HANDLE__; }
-    if (!prop) return RPC_NULL_REF;
+    if (!prop) return p ? NTE_INVALID_PARAMETER__ : RPC_NULL_REF;
     if (flags & ~(NCRYPT_SILENT | NCRYPT_PERSIST | NCRYPT_PERSIST_ONLY | NC_SECURITY_INFO)) return NTE_BAD_FLAGS__;
     if (p) return NTE_NOT_SUPPORTED__;
     if (!in && cb) return RPC_NULL_REF;

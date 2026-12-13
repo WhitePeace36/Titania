@@ -1224,17 +1224,19 @@ static void lsa_reg_delete_rights(const std::u16string &subkey)
 
 static WINAPI LONG tt_LsaOpenPolicy(void *system, void *attrs, DWORD access, HANDLE *out)
 {
-    if (!out || !attrs) return ST_LSA_INVALID_PARAMETER_;
+    if (!out) return ST_LSA_INVALID_PARAMETER_;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return (LONG)pst;
+    *out = NULL;   /* every failure returns a NULL handle (Win11) */
+    if (!attrs) return ST_LSA_INVALID_PARAMETER_;
     if (!tt_probe_read_range(attrs, sizeof(LSA_OBJECT_ATTRIBUTES_), &pst)) return (LONG)pst;
     if (system) {
         if (!tt_probe_read_range(system, sizeof(LSA_UNICODE_STRING_), &pst)) return (LONG)pst;
         LSA_UNICODE_STRING_ sys{};
         memcpy(&sys, system, sizeof sys);
-        if (sys.Length > 0) {
-            if ((sys.Length & 1u) != 0 || sys.Length > sys.MaximumLength || !sys.Buffer)
-                return ST_LSA_INVALID_PARAMETER_;
+        if (sys.Length > 0 && sys.Buffer) {   /* no buffer: the local machine */
+            /* a malformed name is taken as a remote one nobody answers */
+            if ((sys.Length & 1u) != 0 || sys.Length > sys.MaximumLength) return (LONG)0xC0020017 /* RPC_NT_SERVER_UNAVAILABLE */;
             if (!tt_probe_read_range(sys.Buffer, sys.Length, &pst)) return (LONG)pst;
         }
     }

@@ -2131,13 +2131,15 @@ SECURITY_STATUS query_attr(SecHandle *h, ULONG attr, void *buf, bool wide)
 static const char *const PKG_NAME = "Microsoft Unified Security Protocol Provider";
 static const char *const PKG_COMMENT = "Schannel Security Package";
 struct PkgDef { ULONG caps; USHORT rpcid; ULONG max_token; const char *name, *comment; };
-static const PkgDef k_pkgs[] = {
-    { 0x00083BB3u, 9,  48256,  "Negotiate", "Microsoft Package Negotiator" },
-    { 0x00082B37u, 10, 2888,   "NTLM",      "NTLM Security Package" },
-    { 0x000107B3u, 14, 0x6000, PKG_NAME,    PKG_COMMENT },
-    { 0x000107B3u, 14, 0x6000, "Schannel",  PKG_COMMENT },
-    { 0x00073BBFu, 16, 48000,  "Kerberos",  "Microsoft Kerberos V1.0" },
-    { 0x00022B33u, 21, 4096,   "WDigest",   "Digest Authentication for Windows" },
+static const PkgDef k_pkgs[] = {   /* fCapabilities as Win11 26100 reports them */
+    { 0x00883BB3u, 9,  48256,  "Negotiate", "Microsoft Package Negotiator" },
+    { 0x02882B37u, 10, 2888,   "NTLM",      "NTLM Security Package" },
+    { 0x004107B3u, 14, 0x6000, PKG_NAME,    PKG_COMMENT },
+    { 0x004107B3u, 14, 0x6000, "Schannel",  PKG_COMMENT },
+    { 0x028F3BBFu, 16, 48000,  "Kerberos",  "Microsoft Kerberos V1.0" },
+    { 0x00800304u, 21, 4096,   "WDigest",   "Digest Authentication for Windows" },
+    { 0x00810733u, 0xFFFF, 90567, "CredSSP", "Microsoft CredSSP Security Provider" },
+    { 0x00810230u, 22, 48256,  "TSSSP",     "TS Service Security Package" },
 };
 template <class P, class C> static P *pack_pkg_info(const PkgDef *defs, ULONG count)
 {
@@ -2161,6 +2163,8 @@ static const PkgDef *find_pkg_def(const std::string &n)
     if (is_schannel(n)) return &k_pkgs[2];
     if (is_kerberos(n)) return &k_pkgs[4];
     if (!strcasecmp(n.c_str(), "WDigest")) return &k_pkgs[5];
+    if (!strcasecmp(n.c_str(), "CredSSP")) return &k_pkgs[6];
+    if (!strcasecmp(n.c_str(), "TSSSP")) return &k_pkgs[7];
     return nullptr;
 }
 static WINAPI SECURITY_STATUS tt_QuerySecurityPackageInfoW(const WCHAR *name, SecPkgInfoW **info)
@@ -3544,7 +3548,7 @@ static WINAPI NTSTATUS sch_SpShutdown(void) { return SCH_ST_OK_; }
 static WINAPI NTSTATUS sch_SpGetInfoUnified(SecPkgInfoW *info)
 {
     if (!info || !tt_mem_writable(info, sizeof(*info))) return SCH_ST_INVAL_;
-    info->fCapabilities = 0x107B3u;
+    info->fCapabilities = 0x004107B3u;
     info->wVersion = 1;
     info->wRPCID = 14;
     info->cbMaxToken = 0x6000;
@@ -3555,7 +3559,7 @@ static WINAPI NTSTATUS sch_SpGetInfoUnified(SecPkgInfoW *info)
 static WINAPI NTSTATUS sch_SpGetInfoSchannel(SecPkgInfoW *info)
 {
     if (!info || !tt_mem_writable(info, sizeof(*info))) return SCH_ST_INVAL_;
-    info->fCapabilities = 0x107B3u;
+    info->fCapabilities = 0x004107B3u;
     info->wVersion = 1;
     info->wRPCID = 14;
     info->cbMaxToken = 0x6000;

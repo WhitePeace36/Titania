@@ -1356,7 +1356,13 @@ static WINAPI DWORD tt_NetWkstaGetInfo(LPCWSTR servername, DWORD level, LPBYTE *
     *bufptr = nullptr;
     DWORD err = 0;
     if (!is_local_server(servername, &err, true)) return err;
-    if (level != 100 && level != 101 && level != 102) return ERR_INVALID_LEVEL_;
+    if (level != 100 && level != 101 && level != 102 && level != 502) return ERR_INVALID_LEVEL_;
+    if (level == 502) {   /* WKSTA_INFO_502: 35 DWORD tunables, all defaults (0) */
+        BYTE *z = (BYTE *)tt_heap_alloc(35 * sizeof(DWORD), true);
+        if (!z) return ERROR_NOT_ENOUGH_MEMORY;
+        *bufptr = z;
+        return NERR_Success_;
+    }
 
     std::u16string comp, wg, lanroot;
     {
@@ -1721,19 +1727,34 @@ static WINAPI DWORD tt_NetServerGetInfo(LPCWSTR servername, DWORD level, LPBYTE 
     *bufptr = nullptr;
     DWORD err = 0;
     if (!is_local_server(servername, &err, true)) return err;
-    if (level != 100 && level != 101 && level != 102) return ERR_INVALID_LEVEL_;
+    if (level != 100 && level != 101 && level != 102 && level != 103 && level != 502 && level != 503) return ERR_INVALID_LEVEL_;
+    if (level >= 502) {   /* SERVER_INFO_502/503: server tunables, all defaults (0); 503 adds the domain */
+        struct SERVER_INFO_503_ { DWORD a[18]; LPWSTR domain; DWORD b[23]; };
+        std::u16string wg;
+        { auto &st = net_state(); tt::ScopedLock lk(st.mu); wg = st.join_name; }
+        FlatBuf fb;
+        fb.reserve_bytes(level == 502 ? 18 * sizeof(DWORD) : sizeof(SERVER_INFO_503_), 8);
+        if (level == 503) fb.reserve_str(wg);
+        if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
+        BYTE *p = fb.take_bytes(level == 502 ? 18 * sizeof(DWORD) : sizeof(SERVER_INFO_503_), 8);
+        if (level == 503) ((SERVER_INFO_503_ *)p)->domain = fb.put_str(wg);
+        *bufptr = fb.base;
+        return NERR_Success_;
+    }
 
     std::u16string comp = local_computer_u16();
     std::u16string empty;
     std::u16string upath = u"C:\\Users";
     FlatBuf fb;
+    struct SERVER_INFO_103_ : SERVER_INFO_102_ { DWORD sv103_capabilities; };   /* 103: 102 + capabilities (0) */
     size_t hdr = (level == 100) ? sizeof(SERVER_INFO_100_)
                : (level == 101) ? sizeof(SERVER_INFO_101_)
-                                : sizeof(SERVER_INFO_102_);
+               : (level == 102) ? sizeof(SERVER_INFO_102_)
+                                : sizeof(SERVER_INFO_103_);
     fb.reserve_bytes(hdr, 8);
     fb.reserve_str(comp);
     if (level >= 101) fb.reserve_str(empty);
-    if (level == 102) fb.reserve_str(upath);
+    if (level >= 102) fb.reserve_str(upath);
     if (!fb.alloc()) return ERROR_NOT_ENOUGH_MEMORY;
 
     BYTE *p = fb.take_bytes(hdr, 8);

@@ -1096,10 +1096,11 @@ static WINAPI BOOL tt_LookupPrivilegeValueW(const WCHAR *sys, const WCHAR *name,
 {
     if (!is_local_system_name_w(sys)) { tt_set_last_error(1722 /* RPC_S_SERVER_UNAVAILABLE */); return FALSE; }
     if (!luid) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    luid[0] = luid[1] = 0;   /* Windows clears the LUID on failure too */
     if (!name || !*name) { tt_set_last_error(1313 /* ERROR_NO_SUCH_PRIVILEGE */); return FALSE; }
     char *n = tt_w2u(name, -1);
     for (DWORD i = 2; i < sizeof priv_names / sizeof priv_names[0]; i++)
-        if (!strcasecmp(n, priv_names[i])) { free(n); luid[0] = i; luid[1] = 0; return TRUE; }
+        if (!strcasecmp(n, priv_names[i])) { free(n); luid[0] = i; tt_set_last_error(0); return TRUE; }
     free(n);
     tt_set_last_error(1313 /* ERROR_NO_SUCH_PRIVILEGE */);
     return FALSE;
@@ -1117,6 +1118,7 @@ static WINAPI BOOL tt_LookupPrivilegeNameW(const WCHAR *sys, const DWORD *luid, 
     if (*len < l + 1 || !name) { *len = l + 1; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     for (DWORD i = 0; i <= l; i++) name[i] = (WCHAR)n[i];
     *len = l;
+    tt_set_last_error(0);
     return TRUE;
 }
 static WINAPI BOOL tt_LookupPrivilegeNameA(const char *sys, const DWORD *luid, char *name, DWORD *len)
@@ -1127,6 +1129,7 @@ static WINAPI BOOL tt_LookupPrivilegeNameA(const char *sys, const DWORD *luid, c
     if (*len < l + 1 || !name) { *len = l + 1; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     memcpy(name, n, l + 1);
     *len = l;
+    tt_set_last_error(0);
     return TRUE;
 }
 /* current thread's impersonation level (0=Anonymous, 1=Identification, 2=Impersonation, 3=Delegation), or -1 if not impersonating */

@@ -205,7 +205,8 @@ DWORD parse_string_binding(const std::string &s, std::string *obj, std::string *
     *addr = unescape(s.substr(colon + 1, br == std::string::npos ? std::string::npos : br - colon - 1));
     if (br != std::string::npos) {
         size_t end = find_unquoted(s, ']', br);
-        if (end == std::string::npos || end + 1 != s.size()) return RPC_S_INVALID_STRING_BINDING;
+        if (end == std::string::npos) return RPC_S_INVALID_ENDPOINT_FORMAT;   /* '[' never closed */
+        if (end + 1 != s.size()) return RPC_S_INVALID_STRING_BINDING;
         std::string in = s.substr(br + 1, end - br - 1);
         size_t comma = find_unquoted(in, ',', 0);
         std::string first = in.substr(0, comma);
@@ -933,6 +934,7 @@ static LONG from_string(const std::string &sb, void **out)
     *out = nullptr;
     std::string o, p, a, e, x;
     DWORD st = parse_string_binding(sb, &o, &p, &a, &e, &x);
+    if (st == RPC_S_INVALID_ENDPOINT_FORMAT) st = RPC_S_INVALID_STRING_BINDING;   /* an unclosed '[' only RpcStringBindingParse names so */
     if (st) return (LONG)st;
     Protseq ps = protseq_of(p, &st);
     if (ps == PS_NONE) return (LONG)st;

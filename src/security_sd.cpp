@@ -27,10 +27,11 @@ bool tt_sec::sddl_sid(const char *&p, sid_buf *out)
     if ((p[0] == 'S' || p[0] == 's') && p[1] == '-') {
         const char *q = p + 2;
         uint64_t rev, auth, v;
-        if (!sddl_num(q, &rev, 0xFFFFFFFFu, false) || rev != 1 || *q != '-') return false;
+        if (!sddl_num(q, &rev, 0xFFFFFFFFu, false) || rev > 0xFFu || *q != '-') return false;   /* any byte revision is stored as-is (Windows: "S-2-1-0" converts) */
         q++;
         if (!sddl_num(q, &auth, 0xFFFFFFFFFFFFull, false)) return false;
         *out = make_sid(auth, {});
+        out->b[0] = (BYTE)rev;
         int n = 0;
         while (q[0] == '-' && isdigit((unsigned char)q[1])) {
             if (n == 15) return false;
@@ -303,10 +304,12 @@ static WINAPI BOOL tt_LookupAccountSidW(const WCHAR *sys, const void *sid, WCHAR
     else for (const wk &w : known) { sid_buf b = wk_sid(w); if (sid_eq(sid, b.b)) { n = w.name; d = w.domain; t = w.use; break; } }
     if (!n) { tt_set_last_error(1332 /* ERROR_NONE_MAPPED */); return FALSE; }
     DWORD ln = (DWORD)strlen(n), ld = (DWORD)strlen(d);
-    bool small = false;
-    if (*nlen < ln + 1) { *nlen = ln + 1; small = true; } else { if (name) for (DWORD i = 0; i <= ln; i++) name[i] = (WCHAR)(unsigned char)n[i]; *nlen = ln; }
-    if (*dlen < ld + 1) { *dlen = ld + 1; small = true; } else { if (dom) for (DWORD i = 0; i <= ld; i++) dom[i] = (WCHAR)(unsigned char)d[i]; *dlen = ld; }
-    if (small) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    /* either buffer too small: both sizes are reported and nothing is written */
+    if (*nlen < ln + 1 || *dlen < ld + 1) { *nlen = ln + 1; *dlen = ld + 1; tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (name) for (DWORD i = 0; i <= ln; i++) name[i] = (WCHAR)(unsigned char)n[i];
+    *nlen = ln;
+    if (dom) for (DWORD i = 0; i <= ld; i++) dom[i] = (WCHAR)(unsigned char)d[i];
+    *dlen = ld;
     if (use) *use = t;
     return TRUE;
 }
@@ -317,9 +320,10 @@ static WINAPI BOOL tt_LookupAccountSidA(const char *sys, const void *sid, char *
     WCHAR wn[256], wd[256]; DWORD a = 256, b = 256; int t = 0;
     if (!tt_LookupAccountSidW(NULL, sid, wn, &a, wd, &b, &t)) return FALSE;
     char *un = tt_w2acp(wn, -1), *ud = tt_w2acp(wd, -1);
-    DWORD ln = (DWORD)strlen(un), ld = (DWORD)strlen(ud); bool small = false;
-    if (*nlen < ln + 1) { *nlen = ln + 1; small = true; } else { if (name) memcpy(name, un, ln + 1); *nlen = ln; }
-    if (*dlen < ld + 1) { *dlen = ld + 1; small = true; } else { if (dom) memcpy(dom, ud, ld + 1); *dlen = ld; }
+    DWORD ln = (DWORD)strlen(un), ld = (DWORD)strlen(ud);
+    bool small = *nlen < ln + 1 || *dlen < ld + 1;   /* as the W one: both sizes, nothing written */
+    if (small) { *nlen = ln + 1; *dlen = ld + 1; }
+    else { if (name) memcpy(name, un, ln + 1); *nlen = ln; if (dom) memcpy(dom, ud, ld + 1); *dlen = ld; }
     free(un); free(ud);
     if (small) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (use) *use = t;
@@ -461,6 +465,7 @@ BYTE *tt_sec::acl_end(ACL_ *acl)
 BOOL tt_sec::add_ace(ACL_ *acl, BYTE type, BYTE flags, DWORD mask, const void *sid, DWORD rev)
 {
     if (!sid_readable_valid(sid)) { tt_set_last_error(1337 /* ERROR_INVALID_SID */); return FALSE; }
+    if (rev > 4) { tt_set_last_error(1306 /* ERROR_REVISION_MISMATCH */); return FALSE; }
     if (!acl || !tt_mem_readable(acl, sizeof(ACL_)) || acl->AclRevision < 2 || acl->AclRevision > 4 ||
         acl->AclSize < sizeof(ACL_) || !tt_mem_readable(acl, acl->AclSize)) { tt_set_last_error(1336 /* ERROR_INVALID_ACL */); return FALSE; }
     BYTE *e = acl_end(acl);

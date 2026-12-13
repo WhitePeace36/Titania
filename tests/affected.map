@@ -1710,3 +1710,19 @@ src/gdi_dc.cpp            ^(gdi|wave_938)\b
 src/devenum.cpp           ^(setupapi|wave_922|wave_929|wave_938)\b
 src/oleaut32.cpp          ^(oleaut32|wave_929|wave_938)\b
 src/propsys.cpp           ^(propsys|wave_938)\b
+
+# Wave 943: Win11 26100 sweep 6 parity (LSA/SID/privileges/ACL/NetAPI/NCrypt/CryptoAPI/SSPI/RPC)
+tests/wave_943.c          ^wave_943\b
+src/security.cpp          ^(security|wave_943)\b
+src/security_internal.h   ^(security|wave_943)\b
+src/security_sd.cpp       ^(security|wave_943)\b
+src/security_aclapi.cpp   ^(security|wave_943)\b
+src/security_access.cpp   ^(security|advapi32_lsa_efs_546|wave_943)\b
+src/advapi32_ext.cpp      ^(p3_sec_442|wave_865|wave_943)\b
+src/crypto.cpp            ^(crypt32|realgame_gw2_cef_466|wave_943)\b
+src/crypto_capi_rsa.inc   ^(crypt32|realgame_gw2_cef_466|wave_943)\b
+src/crypto_ncrypt.inc     ^(ncrypt|wave_943)\b
+src/schannel.cpp          ^(schannel|wave_852|wave_943)\b
+src/netapi32.cpp          ^(netapi32|wave_943)\b
+src/rpcrt4.cpp            ^(rpcrt4|wave_943)\b
+src/rpc_rt.cpp            ^(rpcrt4|rpcndr|wave_943)\b

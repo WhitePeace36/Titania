@@ -385,9 +385,6 @@ struct lsa_policy_state {
     bool audit_enabled = false;
     std::vector<DWORD> audit_options;
     DWORD server_role = 3; /* PolicyServerRolePrimary */
-    int64_t mod_id = 1;
-    int64_t db_create_time = 0;
-    bool audit_full = false;
     bool audit_shut_down = false;
     DWORD audit_log_size = 512 * 1024;
     DWORD audit_log_percent = 0;
@@ -472,9 +469,7 @@ struct POLICY_PRIMARY_DOMAIN_INFO_ { LSA_US_ Name; void *Sid; };
 struct POLICY_ACCOUNT_DOMAIN_INFO_ { LSA_US_ DomainName; void *DomainSid; };
 struct POLICY_DNS_DOMAIN_INFO_ { LSA_US_ Name; LSA_US_ DnsDomainName; LSA_US_ DnsForestName; GUID_EXT_ DomainGuid; void *Sid; };
 struct POLICY_LSA_SERVER_ROLE_INFO_ { ULONG LsaServerRole; };
-struct POLICY_MODIFICATION_INFO_ { alignas(8) int64_t ModifiedId; alignas(8) int64_t DatabaseCreationTime; };
 struct POLICY_AUDIT_LOG_INFO_ { ULONG AuditLogPercentFull; ULONG MaximumLogSize; alignas(8) int64_t AuditRetentionPeriod; BOOLEAN AuditLogFullShutdownInProgress; alignas(8) int64_t TimeToShutdown; ULONG NextAuditRecordId; };
-struct POLICY_AUDIT_FULL_QUERY_INFO_ { BOOLEAN ShutDownOnFull; BOOLEAN LogIsFull; };
 struct POLICY_DEFAULT_QUOTA_INFO_ { SIZE_T PagedPoolLimit, NonPagedPoolLimit, MinimumWorkingSetSize, MaximumWorkingSetSize, PagefileLimit; alignas(8) int64_t TimeLimit; };
 
 struct TRUSTED_DOMAIN_INFO_EX_ {
@@ -1935,9 +1930,14 @@ static WINAPI LONG tt_LsaGetUserName(LSA_US_ **user_out, LSA_US_ **domain_out)
 static WINAPI LONG tt_LsaQueryInformationPolicy(HANDLE pol, int info_class, void **buf_out)
 {
     if (!pol) return ST_INVALID_HANDLE_;
+    /* PolicyDnsDomainInformationInt is refused before the handle and the output are touched */
+    if (info_class == 13) return ST_INVALID_PARAMETER_;
     if (!buf_out || !tt_mem_writable(buf_out, sizeof(void *))) return ST_INVALID_PARAMETER_;
     *buf_out = nullptr;
-    DWORD req = (info_class == 1 || info_class == 2 || info_class == 11) ? LSA_POL_VIEW_AUDIT_INFO_ : LSA_POL_VIEW_LOCAL_INFO_;
+    /* query classes: 1..16 less PolicyModification (9), PolicyAuditFullSet/Query (10/11) */
+    if (info_class < 1 || info_class > 16 || (info_class >= 9 && info_class <= 11)) return ST_INVALID_PARAMETER_;
+    DWORD req = (info_class == 1 || info_class == 2) ? LSA_POL_VIEW_AUDIT_INFO_ :
+                info_class == 4 ? LSA_POL_GET_PRIVATE_INFO_ : LSA_POL_VIEW_LOCAL_INFO_;
     LONG st = lsa_check_policy_ext(pol, req);
     if (st) return st;
 
@@ -1982,7 +1982,8 @@ static WINAPI LONG tt_LsaQueryInformationPolicy(HANDLE pol, int info_class, void
         *buf_out = p;
         return ST_SUCCESS_;
     }
-    case 5: { /* PolicyAccountDomainInformation */
+    case 5: /* PolicyAccountDomainInformation */
+    case 14: { /* PolicyLocalAccountDomainInformation: the same on a workgroup machine */
         std::u16string comp = get_computer_name_u16();
         sid_buf dsid = account_domain_sid();
         DWORD sl = sid_len(dsid.b);
@@ -2009,6 +2010,15 @@ static WINAPI LONG tt_LsaQueryInformationPolicy(HANDLE pol, int info_class, void
         *buf_out = p;
         return ST_SUCCESS_;
     }
+    case 4:    /* PolicyPdAccountInformation: empty UNICODE_STRING */
+    case 7:    /* PolicyReplicaSourceInformation: no replica source, two empty strings */
+    case 15:   /* PolicyMachineAccountInformation: no machine account (Rid 0, Sid NULL) */
+    case 16: { /* PolicyMachineAccountInformation2: + a zero ObjectGuid */
+        void *p = tt_heap_alloc(32, true);
+        if (!p) return ST_NO_MEMORY_;
+        *buf_out = p;
+        return ST_SUCCESS_;
+    }
     case 8: { /* PolicyDefaultQuotaInformation */
         auto *p = (POLICY_DEFAULT_QUOTA_INFO_ *)tt_heap_alloc(sizeof(POLICY_DEFAULT_QUOTA_INFO_), true);
         if (!p) return ST_NO_MEMORY_;
@@ -2018,24 +2028,6 @@ static WINAPI LONG tt_LsaQueryInformationPolicy(HANDLE pol, int info_class, void
         p->MaximumWorkingSetSize = 1413120u;
         p->PagefileLimit = 0;
         p->TimeLimit = 0;
-        *buf_out = p;
-        return ST_SUCCESS_;
-    }
-    case 9: { /* PolicyModificationInformation */
-        tt::ScopedLock lk(lsa_ext_lock);
-        auto *p = (POLICY_MODIFICATION_INFO_ *)tt_heap_alloc(sizeof(POLICY_MODIFICATION_INFO_), true);
-        if (!p) return ST_NO_MEMORY_;
-        p->ModifiedId = g_lsa_policy.mod_id;
-        p->DatabaseCreationTime = g_lsa_policy.db_create_time;
-        *buf_out = p;
-        return ST_SUCCESS_;
-    }
-    case 11: { /* PolicyAuditFullQueryInformation */
-        tt::ScopedLock lk(lsa_ext_lock);
-        auto *p = (POLICY_AUDIT_FULL_QUERY_INFO_ *)tt_heap_alloc(sizeof(POLICY_AUDIT_FULL_QUERY_INFO_), true);
-        if (!p) return ST_NO_MEMORY_;
-        p->ShutDownOnFull = g_lsa_policy.audit_shut_down ? TRUE : FALSE;
-        p->LogIsFull = g_lsa_policy.audit_full ? TRUE : FALSE;
         *buf_out = p;
         return ST_SUCCESS_;
     }
@@ -2076,7 +2068,6 @@ static WINAPI LONG tt_LsaSetInformationPolicy(HANDLE pol, int info_class, void *
         g_lsa_policy.audit_log_size = in.MaximumLogSize;
         g_lsa_policy.audit_retention = in.AuditRetentionPeriod;
         g_lsa_policy.audit_shut_down = in.AuditLogFullShutdownInProgress != FALSE;
-        g_lsa_policy.mod_id++;
         return ST_SUCCESS_;
     }
     case 2: { /* PolicyAuditEventsInformation */
@@ -2093,7 +2084,6 @@ static WINAPI LONG tt_LsaSetInformationPolicy(HANDLE pol, int info_class, void *
         tt::ScopedLock lk(lsa_ext_lock);
         g_lsa_policy.audit_enabled = in.AuditingMode != FALSE;
         g_lsa_policy.audit_options = std::move(opts);
-        g_lsa_policy.mod_id++;
         return ST_SUCCESS_;
     }
     case 6: { /* PolicyLsaServerRoleInformation */
@@ -2102,7 +2092,6 @@ static WINAPI LONG tt_LsaSetInformationPolicy(HANDLE pol, int info_class, void *
         memcpy(&in, buf, sizeof in);
         tt::ScopedLock lk(lsa_ext_lock);
         g_lsa_policy.server_role = in.LsaServerRole;
-        g_lsa_policy.mod_id++;
         return ST_SUCCESS_;
     }
     case 10: { /* PolicyAuditFullSetInformation */
@@ -2110,7 +2099,6 @@ static WINAPI LONG tt_LsaSetInformationPolicy(HANDLE pol, int info_class, void *
         BOOLEAN shut = *(const BOOLEAN *)buf;
         tt::ScopedLock lk(lsa_ext_lock);
         g_lsa_policy.audit_shut_down = shut != FALSE;
-        g_lsa_policy.mod_id++;
         return ST_SUCCESS_;
     }
     default:

@@ -717,10 +717,11 @@ void lsa_td_forest_trust_erase(const std::u16string &name_lower)
 static WINAPI LONG tt_LsaOpenPolicySce(LSA_US_ *system, LSA_OBJ_ATTRS_ *attrs, DWORD access, HANDLE *out)
 {
     SaveLastError save_le;
-    if (!out || !attrs) return ST_INVALID_PARAMETER_;
+    if (!out) return ST_INVALID_PARAMETER_;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(out, sizeof(HANDLE), &pst)) return (LONG)pst;
     *out = nullptr;
+    if (!attrs) return ST_INVALID_PARAMETER_;
     if (!tt_probe_read_range(attrs, sizeof(LSA_OBJ_ATTRS_), &pst)) return (LONG)pst;
     if (system) {
         std::u16string sys;

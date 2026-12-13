@@ -20,7 +20,7 @@ int hexval(int c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f'
 /* "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx" (36 characters, no braces) */
 template <class C> LONG parse(const C *s, GUID *g)
 {
-    if (!s || !*s) { memset(g, 0, sizeof *g); return RPC_S_OK; }   /* NULL or "" is the nil UUID */
+    if (!s) { memset(g, 0, sizeof *g); return RPC_S_OK; }   /* NULL is the nil UUID ("" is invalid, Win11) */
     uint8_t v[16]; int k = 0;
     for (int i = 0; i < 36; i++) {
         if (i == 8 || i == 13 || i == 18 || i == 23) { if (s[i] != '-') return RPC_S_INVALID_STRING_UUID; continue; }

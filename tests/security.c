@@ -530,8 +530,9 @@ static void test_sddl(void)
     SetLastError(0xdeadbeef); CHECK(!ConvertStringSidToSidA("S-1-1-0", NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef); CHECK(!ConvertStringSidToSidA(NULL, &sid) && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef); CHECK(!ConvertStringSidToSidW(L"S-1-1-0", NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
-    /* malformed strings (bug: "S-1-5" without sub-authority was accepted) */
-    static const char *const bad[] = { "S-1-5", "WDandmorecharacters", "WD)", "", "S-2-5-18", "S-1-5-18-", "S-1-5--18", "S-1", "XX", "W",
+    /* malformed strings (bug: "S-1-5" without sub-authority was accepted); "S-2-5-18" is no longer here: Win11 26100
+     * converts any revision and stores it (sweep6 oracle: "S-2-1-0" -> a 12-byte SID ConvertSidToStringSid rejects) */
+    static const char *const bad[] = { "S-1-5", "WDandmorecharacters", "WD)", "", "S-1-5-18-", "S-1-5--18", "S-1", "XX", "W",
                                        "S-1-5-1-2-3-4-5-6-7-8-9-10-11-12-13-14-15-16", " S-1-1-0x", "S-1-+5-18", "S-1-5-18 " };
     for (int i = 0; i < (int)(sizeof bad / sizeof *bad); i++) {
         SetLastError(0xdeadbeef);
@@ -2131,7 +2132,8 @@ static void test_sddl_r2(void)
         BYTE lw[SECURITY_MAX_SID_SIZE], buf[256], abuf[64]; DWORD sl = sizeof lw, need; PACL a = (PACL)abuf, got = (PACL)1; BOOL pr = 5, df = 5;
         HANDLE e = CreateEventA(NULL, TRUE, FALSE, NULL);
         CHECK(GetKernelObjectSecurity(e, LABEL_SECURITY_INFORMATION, buf, sizeof buf, &need));
-        CHECK(GetSecurityDescriptorSacl(buf, &pr, &got, &df) && !pr && got == (PACL)1 && df == 5);
+        /* Win11 26100: when absent, GetSecurityDescriptor{D,S}acl leaves *pAcl untouched and clears *lpbDefaulted to FALSE */
+        CHECK(GetSecurityDescriptorSacl(buf, &pr, &got, &df) && !pr && got == (PACL)1 && !df);
         CHECK(CreateWellKnownSid(WinLowLabelSid, NULL, lw, &sl) && InitializeAcl(a, sizeof abuf, ACL_REVISION));
         SetLastError(0xdeadbeef); CHECK(!AddMandatoryAce(a, ACL_REVISION, 0, 0x1234, lw) && GetLastError() == ERROR_INVALID_PARAMETER && a->AceCount == 0);
         CHECK(AddMandatoryAce(a, ACL_REVISION3, 0, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP, lw) && a->AclRevision == ACL_REVISION3);   /* the ACL takes the higher revision */

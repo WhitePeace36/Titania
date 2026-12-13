@@ -512,8 +512,12 @@ static void test_crypt_acquire_context(void)
         { 18 /* PROV_DH_SCHANNEL */, L"Microsoft DH SChannel Cryptographic Provider", AT_KEYEXCHANGE | AT_SIGNATURE },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        /* Default provider name (NULL) */
+        /* Default provider name (NULL); Win11 26100 has no default for PROV_RSA_SIG */
         p = 0;
+        if (cases[i].type == 2) {
+            CHECK(!CryptAcquireContextW(&p, NULL, NULL, 2, CRYPT_VERIFYCONTEXT) && GetLastError() == (DWORD)NTE_PROV_TYPE_NOT_DEF && !p,
+                  "CryptAcquireContextW(PROV_RSA_SIG, NULL) err=0x%08lx", (unsigned long)GetLastError());
+        } else
         CHECK(CryptAcquireContextW(&p, NULL, NULL, cases[i].type, CRYPT_VERIFYCONTEXT) && p != 0,
               "CryptAcquireContextW(type=%lu, NULL, VERIFYCONTEXT) failed err=0x%08lx",
               (unsigned long)cases[i].type, (unsigned long)GetLastError());

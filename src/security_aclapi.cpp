@@ -17,9 +17,9 @@ static WINAPI BOOL tt_GetSecurityDescriptorDacl(SD_ *sd, BOOL *present, void **d
 {
     if (!sd || !present || !dacl || !defaulted) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (sd->Revision != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
-    /* absent: the pointer and the defaulted flag stay as they were (Windows; bug: both were written) */
+    /* absent: the pointer stays as it was, the defaulted flag is cleared (Win11 26100) */
     *present = (sd->Control & 0x4) != 0;
-    if (!*present) return TRUE;
+    if (!*present) { *defaulted = FALSE; return TRUE; }
     *defaulted = (sd->Control & 0x8) != 0;
     sd_parts(sd, NULL, NULL, NULL, dacl);
     return TRUE;
@@ -29,7 +29,7 @@ static WINAPI BOOL tt_GetSecurityDescriptorSacl(SD_ *sd, BOOL *present, void **s
     if (!sd || !present || !sacl || !defaulted) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (sd->Revision != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
     *present = (sd->Control & 0x10) != 0;
-    if (!*present) return TRUE;
+    if (!*present) { *defaulted = FALSE; return TRUE; }
     *defaulted = (sd->Control & 0x20) != 0;
     sd_parts(sd, NULL, NULL, sacl, NULL);
     return TRUE;
@@ -120,14 +120,14 @@ static WINAPI BOOL tt_MakeAbsoluteSD(SD_ *rel, SD_ *abs, DWORD *abs_len, void *d
 /* GetAclInformation: AclRevisionInformation (1) or AclSizeInformation (2) */
 static WINAPI BOOL tt_GetAclInformation(ACL_ *acl, void *info, DWORD len, int cls)
 {
-    if (!acl || !info || !acl_ok(acl)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!acl || !acl_ok(acl)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (cls == 1) {
-        if (len < 4) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (len < 4 || !info) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         *(DWORD *)info = acl->AclRevision;
         return TRUE;
     }
     if (cls == 2) {
-        if (len < 12) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+        if (len < 12 || !info) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         BYTE *end = acl_end(acl);
         if (!end) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
         DWORD used = (DWORD)(end - (BYTE *)acl);

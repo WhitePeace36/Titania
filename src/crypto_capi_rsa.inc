@@ -261,10 +261,8 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
     bool del = (flags & CRYPT_DELETEKEYSET_) != 0;
     if (!del) {
         if (!out || !tt_mem_writable(out, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
-        ULONG_PTR z = 0; memcpy(out, &z, sizeof z);
     } else if (out) {
         if (!tt_mem_writable(out, sizeof(ULONG_PTR))) return fail(ERROR_INVALID_PARAMETER);
-        ULONG_PTR z = 0; memcpy(out, &z, sizeof z);
     }
     if (flags & ~(CRYPT_VERIFYCONTEXT_ | CRYPT_NEWKEYSET_ | CRYPT_DELETEKEYSET_ | CRYPT_MACHINE_KEYSET_ | CRYPT_SILENT_ | CRYPT_DEFAULT_CONTAINER_OPTIONAL_)) return fail(NTE_BAD_FLAGS);
     DWORD vc = flags & CRYPT_VERIFYCONTEXT_;
@@ -280,9 +278,11 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
         }
         if (!known) return fail(NTE_KEYSET_NOT_DEF__);
     } else {
-        for (auto &pt : prov_types) if (pt.type == type) { name = pt.def_prov; break; }
+        /* Win11 has no default for PROV_RSA_SIG (no Defaults\Provider Types\Type 002) */
+        if (type != 2) for (auto &pt : prov_types) if (pt.type == type) { name = pt.def_prov; break; }
         if (name.empty()) return fail(0x80090017 /* NTE_PROV_TYPE_NOT_DEF */);
     }
+    if (out) { ULONG_PTR z = 0; memcpy(out, &z, sizeof z); }   /* the provider and its type resolved: cleared from here on */
     bool machine = flags & CRYPT_MACHINE_KEYSET_;
     if ((flags & CRYPT_VERIFYCONTEXT_) == CRYPT_VERIFYCONTEXT_) {   /* the common case: no container, no file system */
         if (flags & CRYPT_DELETEKEYSET_) return fail(NTE_BAD_FLAGS);
@@ -290,7 +290,7 @@ static BOOL acquire(ULONG_PTR *out, const std::string *cont, const std::string *
         capi_prov *p = new capi_prov();
         p->base = name == "Microsoft Base Cryptographic Provider v1.0";
         p->enhanced = name == "Microsoft Enhanced Cryptographic Provider v1.0";
-        p->name = name; p->type = type; p->machine = machine;
+        p->name = name; p->type = type; p->machine = machine; p->vc = true;
         ULONG_PTR h = (ULONG_PTR)capi_reg(p);
         memcpy(out, &h, sizeof h);
         tt_set_last_error(0);
@@ -412,10 +412,11 @@ static WINAPI BOOL tt_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DWO
     switch (param) {
     case 4: return put(p->name.c_str(), (DWORD)p->name.size() + 1);                               /* PP_NAME */
     case 6: {                                                                                       /* PP_CONTAINER */
-        if (p->verify) return fail(NTE_BAD_KEYSET__);
+        if (p->verify) return fail(p->vc ? NTE_BAD_TYPE : NTE_BAD_KEYSET__);
         return put(p->container.c_str(), (DWORD)p->container.size() + 1);
     }
     case 36: {                                                                                      /* PP_UNIQUE_CONTAINER */
+        if (p->vc) return put("", 1);   /* a verify context's is empty (Win11) */
         if (p->verify) return fail(NTE_BAD_KEYSET__);
         std::string lc = p->container;
         for (char &ch : lc) if (ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
@@ -448,6 +449,7 @@ static WINAPI BOOL tt_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DWO
     case 17: { DWORD v = 1 /* CRYPT_SEC_DESCR */; return put(&v, 4); }                              /* PP_KEYSTORAGE */
     case 39: { DWORD v = (p->type == 2 || p->type == 3) ? AT_SIGNATURE_ : (AT_KEYEXCHANGE_ | AT_SIGNATURE_); return put(&v, 4); } /* PP_KEYSPEC */
     case 27: { DWORD v = p->machine ? CRYPT_MACHINE_KEYSET_ : 0; return put(&v, 4); }               /* PP_KEYSET_TYPE */
+    case 40: *len = 0; return TRUE;                                                                 /* PP_ENUMEX_SIGNING_PROT: none */
     case 1: case 22: {                                                                              /* PP_ENUMALGS, PP_ENUMALGS_EX */
         if (flags & 1 /* CRYPT_FIRST */) enum_alg_pos = 0;
         if (enum_alg_pos >= sizeof algs / sizeof algs[0]) return fail(ERROR_NO_MORE_ITEMS);
@@ -504,6 +506,7 @@ static WINAPI BOOL tt_CryptGetProvParam(ULONG_PTR h, DWORD param, BYTE *out, DWO
     }
     case 8: {   /* PP_KEYSET_SEC_DESCR: minimal self-relative SD with Builtin Administrators owner (S-1-5-32-544) */
         if (!tt_mem_writable(len, sizeof(DWORD))) return fail(ERROR_INVALID_PARAMETER);
+        if (!(flags & 0xF /* OWNER|GROUP|DACL|SACL_SECURITY_INFORMATION */)) return fail(NTE_BAD_FLAGS);
         static const BYTE sd[36] = {
             0x01, 0x00, 0x00, 0x80,                         /* Revision=1, Control=SE_SELF_RELATIVE (0x8000) */
             0x14, 0x00, 0x00, 0x00,                         /* Owner offset = 20 */
