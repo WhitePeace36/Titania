@@ -1624,3 +1624,7 @@ src/xaudio2_fx.cpp        ^(xaudio2|wave_928)\b
 src/ktm.cpp               ^(eat_sparse_p1_468|wave_858|wave_928)\b
 src/misc.cpp              ^(wave_928)\b
 src/p3_com_sat.cpp        ^(p3_com_oleaut_451|wave_928)\b
+# Wave 932: NtQueryInformationToken Win11 26100 sweep parity + rtworkq periodic/mfplat async callback race
+tests/wave_932.c          ^wave_932\b
+src/proton_ntdll.cpp      ^(proton|security|wave_886b|wave_932)\b
+src/rtworkq.cpp           ^(rtworkq|mfplat|wave_932)\b

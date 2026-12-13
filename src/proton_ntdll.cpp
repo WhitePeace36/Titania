@@ -318,24 +318,55 @@ static CDECL WCHAR *tt_wine_get_dos_file_name(const char *unix_name)
 
 static WINAPI NTSTATUS tt_RtlUTF8ToUnicodeN(WCHAR *d, ULONG db, ULONG *r, const char *s, ULONG sl) { return utf8_to_utf16(d, db, r, s, sl); }
 static WINAPI NTSTATUS tt_RtlUnicodeToUTF8N(char *d, ULONG dl, ULONG *r, const WCHAR *s, ULONG sb) { return utf16_to_utf8(d, dl, r, s, sb); }
+static bool is_invalid_token_info_class(int cls)
+{
+    if (cls < 1 || cls >= 49) return true;
+    switch (cls) {
+    case 14: /* TokenSessionReference (set-only) */
+    case 35: /* TokenRestrictedUserClaimAttributes */
+    case 36: /* TokenRestrictedDeviceClaimAttributes */
+    case 38: /* TokenRestrictedDeviceGroups */
+    case 45: /* TokenChildProcessFlags (set-only) */
+    case 46: /* TokenIsLessPrivilegedAppContainer */
+        return true;
+    case 40: /* TokenIsRestricted: rejected by WoW64 thunk on x86 */
+        return !TT_64;
+    default:
+        return false;
+    }
+}
 static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *info, ULONG len, ULONG *ret)
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
-    if (!TT_64 && (cls < 1 || cls > 52)) return ST_INVALID_INFO_CLASS;
+    if (!TT_64 && is_invalid_token_info_class(cls)) {
+        if (cls == 49) { ULONG w = 0xFFFFFFF8u; memcpy(ret, &w, sizeof w); }
+        return ST_INVALID_INFO_CLASS;
+    }
     if (len && !tt_probe_write_range(info, len, &pst)) return pst;
-    if (cls < 1 || cls > 52) return ST_INVALID_INFO_CLASS;
-    if (cls == 20 /* TokenElevation */ && len < 4) {
+    if (is_invalid_token_info_class(cls)) return ST_INVALID_INFO_CLASS;
+    if (cls == 16 /* TokenAuditPolicy */) return (NTSTATUS)0xC0000061;   /* STATUS_PRIVILEGE_NOT_HELD: requires SeSecurityPrivilege */
+    if (cls == 20 /* TokenElevation */) {
+        /* Win11 10.0.26100 unconditionally writes *ReturnLength = 4 before handle validation
+         * (even for bad handle + len == 4 -> STATUS_INVALID_HANDLE with retlen == 4). */
         ULONG need = 4;
         memcpy(ret, &need, sizeof need);
-        return ST_INFO_LENGTH_MISMATCH;
+        if (len != 4) return ST_INFO_LENGTH_MISMATCH;
     }
     LONG_PTR v = (LONG_PTR)token;
     if (v == -1 || v == -2) return ST_OBJECT_TYPE_MISMATCH;
     if (v != -4 && v != -5 && v != -6) {
         tt::Ref any = tt::handle(token, 0);
         if (!any) {
-            if (!TT_64 && cls == 1) { ULONG w = 0xFFFFFFF8u; memcpy(ret, &w, sizeof w); }
+            if (!TT_64) {
+                /* WoW64 whNtQueryInformationToken writes its adjusted length on error for thunked classes. */
+                switch (cls) {
+                case 1: case 25: { ULONG w = 0xFFFFFFF8u; memcpy(ret, &w, sizeof w); break; }
+                case 4: case 5: case 6: case 19: case 31: case 41: { ULONG w = 0xFFFFFFFCu; memcpy(ret, &w, sizeof w); break; }
+                case 10: case 13: { ULONG w = 0; memcpy(ret, &w, sizeof w); break; }
+                default: break;
+                }
+            }
             return ST_INVALID_HANDLE;
         }
         if (any->type != TT_OBJ_CUSTOM || any->u.custom.kind != 'K')
@@ -346,7 +377,156 @@ static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *i
     } else if (v == -5 && (!tt_thread_has_teb() || !tt_current()->imp_token)) {
         return ST_NO_TOKEN;
     }
+    if (cls == 19 /* TokenLinkedToken */ && len != sizeof(HANDLE)) {
+        ULONG need = (ULONG)sizeof(HANDLE);
+        memcpy(ret, &need, sizeof need);
+        return ST_INFO_LENGTH_MISMATCH;
+    }
     auto gti = api<BOOL (WINAPI *)(HANDLE, int, void *, DWORD, DWORD *)>("advapi32", "GetTokenInformation");
+    auto emit_zero = [&](ULONG need) -> NTSTATUS {
+        memcpy(ret, &need, sizeof need);
+        if (len < need) return ST_BUFFER_TOO_SMALL;
+        memset(info, 0, need);
+        return ST_SUCCESS;
+    };
+    switch (cls) {
+    case 15: /* TokenSandBoxInert */
+    case 42: /* TokenPrivateNameSpace */
+    case 47: /* TokenIsSandboxed */
+    case 48: /* TokenIsAppSilo */
+        return emit_zero(4);
+    case 30: /* TokenCapabilities (empty TOKEN_GROUPS) */
+    case 37: /* TokenDeviceGroups (empty TOKEN_GROUPS) */
+    case 41: /* TokenProcessTrustLevel (NULL PSID) */
+        return emit_zero((ULONG)sizeof(void *));
+    case 44: /* TokenBnoIsolation (TOKEN_BNO_ISOLATION_INFORMATION) */
+        return emit_zero((ULONG)(2 * sizeof(void *)));
+    case 33: /* TokenUserClaimAttributes */
+    case 34: /* TokenDeviceClaimAttributes */
+    case 39: /* TokenSecurityAttributes */
+    case 43: { /* TokenSingletonAttributes */
+        struct { WORD ver, res; DWORD cnt; void *attr; } hdr = { 1, 0, 0, nullptr };
+        ULONG need = (ULONG)sizeof hdr;
+        memcpy(ret, &need, sizeof need);
+        if (len < need) return ST_BUFFER_TOO_SMALL;
+        memcpy(info, &hdr, need);
+        return ST_SUCCESS;
+    }
+    case 21: { /* TokenHasRestrictions: 1-byte BOOLEAN in NtQueryInformationToken */
+        DWORD saved = tt_get_last_error(), val = 0, r = 0;
+        BOOL ok = gti(token, 21, &val, sizeof val, &r);
+        tt_set_last_error(saved);
+        if (!ok) return ST_INVALID_PARAMETER;
+        ULONG need = 1;
+        memcpy(ret, &need, sizeof need);
+        if (len < 1) return ST_BUFFER_TOO_SMALL;
+        BYTE b = val ? 1 : 0;
+        memcpy(info, &b, 1);
+        return ST_SUCCESS;
+    }
+    case 40: { /* TokenIsRestricted (x64; WoW64 rejected above) */
+        DWORD saved = tt_get_last_error(), r = 0;
+        gti(token, 11 /* TokenRestrictedSids */, nullptr, 0, &r);
+        tt_set_last_error(saved);
+        ULONG need = 4;
+        memcpy(ret, &need, sizeof need);
+        if (len < 4) return ST_BUFFER_TOO_SMALL;
+        DWORD is_r = r > sizeof(void *) ? 1u : 0u;
+        memcpy(info, &is_r, sizeof is_r);
+        return ST_SUCCESS;
+    }
+    case 13: { /* TokenGroupsAndPrivileges */
+        struct TokGroupsAndPrivs {
+            DWORD SidCount, SidLength; void *Sids;
+            DWORD RestrictedSidCount, RestrictedSidLength; void *RestrictedSids;
+            DWORD PrivilegeCount, PrivilegeLength; void *Privileges;
+            DWORD AuthIdLow; LONG AuthIdHigh;
+        };
+        auto aln = [](ULONG n) -> ULONG { ULONG a = (ULONG)sizeof(void *); return (n + a - 1) & ~(a - 1); };
+        DWORD saved = tt_get_last_error(), gl = 0, rl = 0, pl = 0;
+        gti(token, 2, nullptr, 0, &gl);
+        gti(token, 11, nullptr, 0, &rl);
+        gti(token, 3, nullptr, 0, &pl);
+        ULONG off_g = aln((ULONG)sizeof(TokGroupsAndPrivs));
+        ULONG off_r = off_g + aln(gl);
+        ULONG off_p = off_r + aln(rl);
+        ULONG need = off_p + aln(pl);
+        memcpy(ret, &need, sizeof need);
+        if (len < need) { tt_set_last_error(saved); return ST_BUFFER_TOO_SMALL; }
+        BYTE *base = (BYTE *)info;
+        memset(base, 0, need);
+        DWORD out_g = 0, out_r = 0, out_p = 0;
+        BOOL ok_g = gl && gti(token, 2, base + off_g, gl, &out_g);
+        BOOL ok_r = rl && gti(token, 11, base + off_r, rl, &out_r);
+        BOOL ok_p = pl && gti(token, 3, base + off_p, pl, &out_p);
+        tt_set_last_error(saved);
+        TokGroupsAndPrivs hdr = {};
+        if (ok_g && out_g >= sizeof(DWORD) && out_g <= gl) {
+            memcpy(&hdr.SidCount, base + off_g, sizeof(DWORD));
+            if (hdr.SidCount && out_g > sizeof(void *)) {
+                hdr.SidLength = out_g - (DWORD)sizeof(void *);
+                hdr.Sids = base + off_g + sizeof(void *);
+            }
+        }
+        if (ok_r && out_r >= sizeof(DWORD) && out_r <= rl) {
+            memcpy(&hdr.RestrictedSidCount, base + off_r, sizeof(DWORD));
+            if (hdr.RestrictedSidCount && out_r > sizeof(void *)) {
+                hdr.RestrictedSidLength = out_r - (DWORD)sizeof(void *);
+                hdr.RestrictedSids = base + off_r + sizeof(void *);
+            }
+        }
+        if (ok_p && out_p >= sizeof(DWORD) && out_p <= pl) {
+            memcpy(&hdr.PrivilegeCount, base + off_p, sizeof(DWORD));
+            if (hdr.PrivilegeCount && out_p > 4) {
+                hdr.PrivilegeLength = out_p - 4;
+                hdr.Privileges = base + off_p + 4;
+            }
+        }
+        hdr.AuthIdLow = 0x13e7;
+        memcpy(base, &hdr, sizeof hdr);
+        return ST_SUCCESS;
+    }
+    case 22: { /* TokenAccessInformation */
+        struct SidAttrHash { DWORD SidCount; void *SidAttr; ULONG_PTR Hash[32]; };
+        struct TokAccessInfo {
+            SidAttrHash *SidHash, *RestrictedSidHash;
+            void *Privileges;
+            DWORD AuthIdLow; LONG AuthIdHigh;
+            DWORD TokenType, ImpersonationLevel, MandatoryPolicy, Flags, AppContainerNumber;
+            void *PackageSid;
+            SidAttrHash *CapabilitiesHash;
+            void *TrustLevelSid, *SecurityAttributes;
+        };
+        auto aln = [](ULONG n) -> ULONG { ULONG a = (ULONG)sizeof(void *); return (n + a - 1) & ~(a - 1); };
+        DWORD saved = tt_get_last_error(), pl = 0, ttype = 1, r = 0;
+        gti(token, 3, nullptr, 0, &pl);
+        gti(token, 8, &ttype, sizeof ttype, &r);
+        ULONG off_sh = aln((ULONG)sizeof(TokAccessInfo));
+        ULONG off_rh = off_sh + aln((ULONG)sizeof(SidAttrHash));
+        ULONG off_ch = off_rh + aln((ULONG)sizeof(SidAttrHash));
+        ULONG off_p  = off_ch + aln((ULONG)sizeof(SidAttrHash));
+        ULONG need = off_p + aln(pl);
+        memcpy(ret, &need, sizeof need);
+        if (len < need) { tt_set_last_error(saved); return ST_BUFFER_TOO_SMALL; }
+        BYTE *base = (BYTE *)info;
+        memset(base, 0, need);
+        DWORD out_p = 0;
+        BOOL ok_p = pl && gti(token, 3, base + off_p, pl, &out_p);
+        tt_set_last_error(saved);
+        TokAccessInfo hdr = {};
+        hdr.SidHash = (SidAttrHash *)(base + off_sh);
+        hdr.RestrictedSidHash = (SidAttrHash *)(base + off_rh);
+        hdr.CapabilitiesHash = (SidAttrHash *)(base + off_ch);
+        hdr.Privileges = (ok_p && out_p <= pl) ? (base + off_p) : nullptr;
+        hdr.AuthIdLow = 0x13e7;
+        hdr.TokenType = ttype;
+        hdr.MandatoryPolicy = 1;
+        memcpy(base, &hdr, sizeof hdr);
+        return ST_SUCCESS;
+    }
+    default:
+        break;
+    }
     DWORD saved = tt_get_last_error();
     DWORD r = 0;
     BOOL ok = gti(token, cls, info, len, &r);
@@ -376,7 +556,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *i
         }
         return ST_INVALID_HANDLE;
     }
-    default: return ST_INVALID_PARAMETER;
+    default: return cls == 9 /* TokenImpersonationLevel on primary token */ ? ST_INVALID_INFO_CLASS : ST_INVALID_PARAMETER;
     }
 }
 static __attribute__((noinline, cold)) void trace_open_process(DWORD pid, DWORD access, HANDLE h, NTSTATUS st, const void *ra)

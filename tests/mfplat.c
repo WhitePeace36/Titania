@@ -2950,6 +2950,7 @@ static void test_mfplat_parity(void)
             rd = 0;
             CHECK(IMFByteStream_EndRead(w, cb.res, &rd) == S_OK && rd == 4 && !memcmp(buf, "89ab", 4));
             IMFAsyncResult_Release(cb.res);
+            for (int wi = 0; wi < 200 && InterlockedCompareExchange(&cb.refs, 0, 0) != 1; wi++) Sleep(10);
             CloseHandle(cb.ev);
 
             /* Write, Flush, SetCurrentPosition, SetLength */
@@ -4681,6 +4682,7 @@ static void test_mfext_net429(HMODULE mfplat, HMODULE mf)
             CHECK(end_host(hcb.result, &hs, &hlen) == S_OK && hs.ss_family == AF_INET);
             IMFAsyncResult_Release(hcb.result);
         }
+        for (int wi = 0; wi < 200 && InterlockedCompareExchange(&hcb.ref, 0, 0) != 1; wi++) Sleep(10);
         CloseHandle(hcb.done);
     }
 
@@ -5342,6 +5344,7 @@ static void test_mfext_asf429(HMODULE mf)
             CHECK(WaitForSingleObject(cb.done, 5000) == WAIT_OBJECT_0 && cb.status == S_OK);
             if (cb.result) { CHECK(IMFFinalizableMediaSink_EndFinalize(fin, cb.result) == S_OK); IMFAsyncResult_Release(cb.result); }
             CHECK(IMFFinalizableMediaSink_BeginFinalize(fin, &cb.iface, NULL) == MF_E_INVALIDREQUEST);
+            for (int wi = 0; wi < 200 && InterlockedCompareExchange(&cb.ref, 0, 0) != 1; wi++) Sleep(10);
             CloseHandle(cb.done);
             IMFFinalizableMediaSink_Release(fin);
         }

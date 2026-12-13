@@ -799,15 +799,19 @@ WINAPI void periodic_cb(void *, void *ctx, void *)
     PeriodicFrame frame{ it, periodic_frames };
     periodic_frames = &frame;
     invoke_periodic_callback(it->cb, it->ctx);
-    periodic_frames = frame.prev;
     bool free_now = false;
+    {
+        tt::ScopedLock l(timed_lock);
+        free_now = (--it->refs == 0);
+    }
+    /* Release it->ctx before signaling RtwqShutdown() so callers can inspect/free ctx immediately after Shutdown. */
+    if (free_now) free_item(it);
+    periodic_frames = frame.prev;
     {
         tt::ScopedLock l(timed_lock);
         --active_periodic;
         pthread_cond_broadcast(&periodic_idle);
-        free_now = (--it->refs == 0);
     }
-    if (free_now) free_item(it);
 }
 
 void stop_item(TimedItem *it, bool shutdown)
