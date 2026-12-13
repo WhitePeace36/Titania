@@ -167,10 +167,10 @@ static void test_wnf(void)
     CHECK(pNtQueryWnfStateData(NULL, NULL, NULL, &stamp, &data, &size) == (NTSTATUS_)0xC0000005);
     CHECK(pNtQueryWnfStateData(&WNF_FG, NULL, NULL, NULL, &data, &size) == ST_INVALID_PARAMETER);
     CHECK(pNtQueryWnfStateData(&WNF_FG, NULL, NULL, &stamp, &data, NULL) == ST_INVALID_PARAMETER);
-    /* a state nobody publishes: never written */
+    /* an unregistered well-known state name: Win 10.0.26100 returns STATUS_OBJECT_NAME_NOT_FOUND without clobbering */
     ULONGLONG other = 0x0D83063EA3BE0075ull;
     stamp = 9; size = 4;
-    CHECK(pNtQueryWnfStateData(&other, NULL, NULL, &stamp, &data, &size) == ST_SUCCESS && stamp == 0 && size == 0);
+    CHECK(pNtQueryWnfStateData(&other, NULL, NULL, &stamp, &data, &size) == (NTSTATUS_)0xC0000034 && stamp == 9 && size == 4);
     /* subscriptions: bad arguments */
     void *sub = (void *)1;
     CHECK(pRtlSubscribe(NULL, WNF_FG, 0, fg_callback, NULL, NULL, 0, 0) == ST_INVALID_PARAMETER);

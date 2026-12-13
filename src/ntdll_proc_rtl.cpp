@@ -18,6 +18,7 @@
 #include <deque>
 #include <memory>
 #include <pthread.h>
+#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1479,7 +1480,7 @@ static WINAPI void tt_RtlUnregisterAvailableCpusChangeNotification(void *reg) { 
 
 static WINAPI ULONG tt_RtlGetActiveConsoleId(void) { return 1u; }
 static WINAPI ULONG tt_RtlGetConsoleSessionForegroundProcessId(void) { return (ULONG)getpid(); }
-static WINAPI ULONG tt_RtlGetCurrentProcessorNumber(void) { return 0u; }
+static WINAPI ULONG tt_RtlGetCurrentProcessorNumber(void) { int c = sched_getcpu(); return c < 0 ? 0u : (ULONG)c; }
 static WINAPI ULONG tt_RtlGetCurrentServiceSessionId(void) { return 0u; }
 static WINAPI USHORT tt_RtlGetCurrentThreadPrimaryGroup(void) { return 0u; }
 static WINAPI NTSTATUS tt_RtlGetSessionProperties(ULONG flags, ULONG *props)

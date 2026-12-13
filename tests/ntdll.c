@@ -6106,28 +6106,22 @@ static void test_topic372_parity(void)
         CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-1, (HANDLE *)ro, 0, 0, DUPLICATE_SAME_ACCESS) == ST_AV);
         CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-2, (HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-1, &dup, 0, 0, DUPLICATE_SAME_ACCESS) == ST_MISMATCH);
         CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-4, &dup, 0, 0, DUPLICATE_SAME_ACCESS) == ST_MISMATCH);
-        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-4, (HANDLE)(INT_PTR)-1, &dup, 0, 0, DUPLICATE_SAME_ACCESS) == 0 && dup != NULL);
-        if (dup) {
-            BYTE oti[256];
-            CHECK(pNtQueryObject(dup, 2, oti, sizeof oti, NULL) == 0 && !wcsncmp(((USTR *)oti)->Buffer, L"Token", 5));
-            CloseHandle(dup);
-        }
-        dup = NULL;
-        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-6, (HANDLE)(INT_PTR)-1, &dup, TOKEN_QUERY, 0, 0) == 0 && dup != NULL);
-        if (dup) CloseHandle(dup);
-        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-5, (HANDLE)(INT_PTR)-1, &dup, 0, 0, DUPLICATE_SAME_ACCESS) == (NTSTATUS)0xC0000008);
+        /* Win 10.0.26100 ObDuplicateObject rejects token pseudo-handles (-4/-5/-6) with STATUS_INVALID_HANDLE */
+        const NTSTATUS ST_INVH = (NTSTATUS)0xC0000008;
+        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-4, (HANDLE)(INT_PTR)-1, &dup, 0, 0, DUPLICATE_SAME_ACCESS) == ST_INVH && dup == NULL);
+        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-6, (HANDLE)(INT_PTR)-1, &dup, TOKEN_QUERY, 0, 0) == ST_INVH && dup == NULL);
+        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-5, (HANDLE)(INT_PTR)-1, &dup, 0, 0, DUPLICATE_SAME_ACCESS) == ST_INVH);
         CHECK(ImpersonateSelf(SecurityImpersonation));
         dup = NULL;
-        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-5, (HANDLE)(INT_PTR)-1, &dup, 0, 0, DUPLICATE_SAME_ACCESS) == 0 && dup != NULL);
-        if (dup) CloseHandle(dup);
+        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-4, (HANDLE)(INT_PTR)-1, &dup, 0, 0, DUPLICATE_SAME_ACCESS) == ST_INVH && dup == NULL);
+        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-5, (HANDLE)(INT_PTR)-1, &dup, 0, 0, DUPLICATE_SAME_ACCESS) == ST_INVH && dup == NULL);
+        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-6, (HANDLE)(INT_PTR)-1, &dup, 0, 0, DUPLICATE_SAME_ACCESS) == ST_INVH && dup == NULL);
         CHECK(RevertToSelf());
-        /* Review 372 M2: pseudo-token tp == NULL rules and PROCESS_DUP_HANDLE check before !self_process(sp) */
-        const NTSTATUS ST_INVH = (NTSTATUS)0xC0000008;
         dup = NULL;
-        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-4, NULL, &dup, 0, 0, 0) == ST_INVH);
-        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-4, NULL, NULL, 0, 0, 0) == ST_INVH);
-        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-4, NULL, &dup, 0, 0, DUPLICATE_CLOSE_SOURCE) == ST_INVH);
-        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-4, NULL, NULL, 0, 0, DUPLICATE_CLOSE_SOURCE) == 0);
+        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-4, NULL, &dup, 0, 0, 0) == (NTSTATUS)0xC000000D);
+        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-4, NULL, NULL, 0, 0, 0) == (NTSTATUS)0xC000000D);
+        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-4, NULL, &dup, 0, 0, DUPLICATE_CLOSE_SOURCE) == (NTSTATUS)0xC000000D);
+        CHECK(pNtDuplicateObject((HANDLE)(INT_PTR)-1, (HANDLE)(INT_PTR)-4, NULL, NULL, 0, 0, DUPLICATE_CLOSE_SOURCE) == ST_INVH);
         HANDLE p_nodup = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, GetCurrentProcessId());
         CHECK(p_nodup != NULL);
         if (p_nodup) {

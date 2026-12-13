@@ -331,7 +331,7 @@ static void test_user(void)
     ATOM ga = add ? add(wn) : 0;
     CHECK(ga >= 0xC000 && GlobalFindAtomW(wn) == ga && GlobalDeleteAtom(ga) == 0);
     SetLastError(0xdeadbeef);
-    CHECK(msg && msg(L"") == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(msg && msg(L"") == 0 && GetLastError() == 0xdeadbeef);   /* Windows 26100: shlwapi #133 forwards to user32.RegisterWindowMessageW */
 }
 
 /* ---- several processes ---- */

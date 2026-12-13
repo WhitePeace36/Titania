@@ -82,7 +82,6 @@ DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_un
         }
         return 0;
     }
-    if (c1 == tail) return 123 /* ERROR_INVALID_NAME */;   /* empty filename before ':' */
     size_t blen = (size_t)(c1 - tail);
     if ((blen == 1 && tail[0] == '.') || (blen == 2 && tail[0] == '.' && tail[1] == '.'))
         return 123 /* ERROR_INVALID_NAME */;
@@ -95,6 +94,18 @@ DWORD tt_ads_resolve_unix(const char *wpath, char **out_unix, char **out_base_un
         if (strchr(c2 + 1, ':')) return 123 /* ERROR_INVALID_NAME */;
         if (strcasecmp(c2 + 1, "$DATA") != 0) return 123 /* ERROR_INVALID_NAME */;
         sname.assign(c1 + 1, (size_t)(c2 - (c1 + 1)));
+    }
+    if (c1 == tail) {
+        /* Directory ADS syntax (e.g. "C:\:stream"): valid syntax on NTFS, stream absent on root/dir */
+        if (last_sep && !sname.empty()) {
+            std::string dir_w(wpath, (size_t)(c1 - wpath));
+            char *du = tt_win_to_unix(dir_w.c_str());
+            struct stat dst;
+            bool dir_ok = du && lstat(du, &dst) == 0 && S_ISDIR(dst.st_mode);
+            free(du);
+            return dir_ok ? ERROR_FILE_NOT_FOUND : ERROR_PATH_NOT_FOUND;
+        }
+        return 123 /* ERROR_INVALID_NAME */;
     }
 
     std::string base_w(wpath, (size_t)(c1 - wpath));

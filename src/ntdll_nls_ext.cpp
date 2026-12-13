@@ -824,12 +824,12 @@ bool wildcard_match(const WCHAR *expr, size_t elen, const WCHAR *name, size_t nl
                 if (seen) nxt[i] = 1;
             }
         } else if (ec == u'<') {
-            /* DOS_STAR: 0+ chars, cannot consume the last '.' in name */
+            /* DOS_STAR: 0+ chars up to and including the last '.' in name (cannot consume past last '.') */
             bool seen = false;
             for (size_t i = 0; i <= nlen; i++) {
                 if (cur[i]) seen = true;
                 if (seen) nxt[i] = 1;
-                if (last_dot >= 0 && i == (size_t)last_dot) seen = false;
+                if (last_dot >= 0 && i == (size_t)(last_dot + 1)) seen = cur[i] != 0;
             }
         } else if (ec == u'?') {
             for (size_t i = 0; i < nlen; i++) if (cur[i]) nxt[i + 1] = 1;

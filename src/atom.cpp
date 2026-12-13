@@ -220,21 +220,19 @@ static NTST local_query(local_table *t, ATOM_ a, ULONG *ref, ULONG *pin, WCHAR *
     ULONG in_len = len ? *len : 0;
     ULONG wlen = (ULONG)(name_chars * sizeof(WCHAR));
     ULONG copy_wlen = wlen;
-    if (len && in_len >= sizeof(WCHAR)) {
+    if (name && len && in_len >= sizeof(WCHAR)) {
         ULONG max_bytes = (in_len / sizeof(WCHAR) - 1) * sizeof(WCHAR);
         if (copy_wlen > max_bytes) copy_wlen = max_bytes;
-        if (probe_guest && name && !tt_probe_write_range(name, (size_t)copy_wlen + sizeof(WCHAR), &pst))
+        if (probe_guest && !tt_probe_write_range(name, (size_t)copy_wlen + sizeof(WCHAR), &pst))
             return (NTST)pst;
     }
     if (ref) *ref = out_ref;
     if (pin) *pin = out_pin;
-    if (len) {
+    if (name && len) {
         if (in_len >= sizeof(WCHAR)) {
             wlen = copy_wlen;
-            if (name) {
-                if (wlen) memcpy(name, snap_name, wlen);
-                name[wlen / 2] = 0;
-            }
+            if (wlen) memcpy(name, snap_name, wlen);
+            name[wlen / 2] = 0;
             *len = wlen;
             return ST_SUCCESS;
         }

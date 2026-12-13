@@ -360,7 +360,7 @@ static void test_winrt_19(void)
         ICryptoBufStatics *cs = NULL;
         CHECK(ro_af(hs, &kIID_ICryptoBufStatics, (void **)&cs) == S_OK && cs, "CryptographicBuffer statics");
         if (cs) {
-            static const WCHAR *const bad_b64[] = { L"abc", L"!!!!", L"A=AA" };
+            static const WCHAR *const bad_b64[] = { L"a", L"!!!!", L"A=AA" };
             for (size_t i = 0; i < sizeof(bad_b64) / sizeof(bad_b64[0]); i++) {
                 HSTRING_ b = NULL;
                 void *buf = (void *)0x1234;

@@ -2987,10 +2987,13 @@ static WINAPI BOOL tt_GetProcessInformation(HANDLE p, int cls, void *info, DWORD
                 return set_error_ret(ERROR_ACCESS_DENIED, FALSE);
             if (!tt_process_is_self(o.get())) pid = tt_spawn_ended(p) ? 0x7FFFFFFF : o->u.process.pid;
         }
-        if (!info) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
         struct APP_MEMORY_INFORMATION_ { uint64_t AvailableCommit, PrivateCommitUsage, PeakPrivateCommitUsage, TotalCommitUsage; };
-        if (size != sizeof(APP_MEMORY_INFORMATION_)) return set_error_ret(ERROR_BAD_LENGTH, FALSE);
-        if (!tt_mem_writable(info, sizeof(APP_MEMORY_INFORMATION_))) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
+        if (size != sizeof(APP_MEMORY_INFORMATION_)) { tt_set_last_nt_error((NTSTATUS)0xC0000004); return FALSE; }
+        if (!info || !tt_mem_writable(info, sizeof(APP_MEMORY_INFORMATION_))) {
+            ULONG_PTR ei[2] = { 1, (ULONG_PTR)info };
+            tt_RaiseException(0xC0000005u, 0, 2, ei);
+            return FALSE;
+        }
         static const char *const keys[] = { "VmSize:", "VmPeak:", "RssAnon:", "VmSwap:", "VmRSS:" };
         SIZE_T v[5];
         status_kb_pid(pid, keys, v, 5);

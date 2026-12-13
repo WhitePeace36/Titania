@@ -828,6 +828,19 @@ src/ktm_internal.h        ^wave_858\b
 src/ntdll_ktm_syscalls.cpp ^wave_858\b
 src/kernel32_p3_ext.cpp   ^wave_858\b
 src/atom.cpp              ^wave_858\b
+# Wave 866 (Pass 27 Win26100 invariants)
+tests/wave_866.c          ^wave_866\b
+src/loader.cpp            ^(wave_866|wave_861|export_parity)\b
+src/sync.cpp              ^(wave_866|sync|ntdll|realgame_gw2_cef_466|wave_839|wave_849)\b
+src/ntdll.cpp             ^(wave_866|ntdll|sync|realgame_gw2_cef_466)\b
+src/ntdll_nls_ext.cpp     ^(wave_866|wave_850)\b
+src/atom.cpp              ^(wave_866|atom|wave_858)\b
+src/wnf.cpp               ^(wave_866|gameinput_os|wave_858|ntdll_wave3_531|ac_syscalls_528)\b
+src/file_path.cpp         ^(wave_866|wave_851|files)\b
+src/richedit.cpp          ^(wave_866|richedit|wave_856|codepage_siblings_553)\b
+src/kernel32_ext.cpp      ^(wave_866|wave_849)\b
+src/process_suspend.cpp   ^(wave_866|wave_849|process)\b
+src/winrt_classes_ext.cpp ^(wave_866|wave_860|winrt_classes_closure_488)\b
 src/ntdll_obj.cpp         ^wave_858\b
 src/wnf.cpp               ^wave_858\b
 # Wave 862 (Win11 26100 matrix error-code parity: tapi32, winscard, gdi32, user32)

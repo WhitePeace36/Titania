@@ -378,12 +378,12 @@ static void test_dbgstr_xstate_pinfo_seh(void)
         struct { uint64_t avail, priv, peak, tot; } ami = {0, 0, 0, 0};
         CHECK(pGPI(GetCurrentProcess(), 2, &ami, sizeof ami) && ami.tot > 0, "GetProcessInformation(ProcessAppMemoryInfo) ok");
         BYTE small_b[4] = {0};
-        SetLastError(0);
-        CHECK(!pGPI(GetCurrentProcess(), 2, small_b, sizeof small_b) && GetLastError() == ERROR_BAD_LENGTH,
-              "GetProcessInformation(ProcessAppMemoryInfo, small) -> ERROR_BAD_LENGTH");
         seed_lsv();
-        CHECK(!pGPI(GetCurrentProcess(), 2, (void *)(uintptr_t)1, sizeof ami) && GetLastError() == ERROR_NOACCESS && get_lsv() == 0xC0000005u,
-              "GetProcessInformation(ProcessAppMemoryInfo, bad ptr) -> 998/0xC0000005");
+        CHECK(!pGPI(GetCurrentProcess(), 2, small_b, sizeof small_b) && GetLastError() == ERROR_BAD_LENGTH && get_lsv() == 0xC0000004u,
+              "GetProcessInformation(ProcessAppMemoryInfo, small) -> 24/0xC0000004");
+        g_av_code = 0;
+        if (setjmp(g_jmp) == 0) { g_catch_av = 1; pGPI(GetCurrentProcess(), 2, (void *)(uintptr_t)1, sizeof ami); g_catch_av = 0; }
+        CHECK(g_av_code == EXCEPTION_ACCESS_VIOLATION, "GetProcessInformation(ProcessAppMemoryInfo, bad ptr) raises 0xC0000005");
     }
 
     /* SetThreadStackGuarantee(NULL), IsWow64Process(cur, NULL), IsWow64Process2(cur, NULL, &nm) -> 0xC0000005 */

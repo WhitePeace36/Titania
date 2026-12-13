@@ -3018,43 +3018,19 @@ static void test_topic373_parity_and_fls(void)
               GetLastError() == ERROR_NOACCESS);
     }
     {
+        /* Win 10.0.26100 ObDuplicateObject rejects token pseudo-handles (-4/-5/-6) with ERROR_INVALID_HANDLE, even while impersonating */
+        static const LONG_PTR ptoks[] = { -4, -5, -6 };
+        for (int imp = 0; imp < 2; imp++) {
+            if (imp && !ImpersonateSelf(SecurityImpersonation)) break;
+            for (size_t i = 0; i < sizeof(ptoks) / sizeof(ptoks[0]); i++) {
+                HANDLE dt = (HANDLE)(ULONG_PTR)0x1234;
+                SetLastError(0xdeadbeef);
+                CHECK(!DuplicateHandle(GetCurrentProcess(), (HANDLE)ptoks[i], GetCurrentProcess(), &dt, TOKEN_QUERY, FALSE, 0) &&
+                      GetLastError() == ERROR_INVALID_HANDLE && dt == NULL);
+            }
+            if (imp) RevertToSelf();
+        }
         HANDLE dt = NULL;
-        ULONG ob[14] = { 0 }, ol = 0;
-        DWORD ttype = 0, tlen = 0;
-        CHECK(DuplicateHandle(GetCurrentProcess(), (HANDLE)(LONG_PTR)-4, GetCurrentProcess(), &dt, TOKEN_QUERY, FALSE, 0) && dt);
-        if (dt) {
-            CHECK(pNtQueryObject(dt, 0, ob, sizeof ob, &ol) == 0 && ob[1] == TOKEN_QUERY);
-            CHECK(GetTokenInformation(dt, TokenType, &ttype, sizeof ttype, &tlen) && ttype == TokenPrimary);
-            CloseHandle(dt);
-        }
-        SetLastError(0xdeadbeef);
-        dt = (HANDLE)(ULONG_PTR)0x1234;
-        CHECK(!DuplicateHandle(GetCurrentProcess(), (HANDLE)(LONG_PTR)-5, GetCurrentProcess(), &dt, TOKEN_QUERY, FALSE, 0) &&
-              GetLastError() == ERROR_INVALID_HANDLE && dt == NULL);
-        dt = NULL;
-        /* L2 (Topic 373 review): -6 fallback from OpenThreadToken(ERROR_NO_TOKEN) to OpenProcessToken preserves LastError */
-        SetLastError(0x13572468);
-        CHECK(DuplicateHandle(GetCurrentProcess(), (HANDLE)(LONG_PTR)-6, GetCurrentProcess(), &dt, TOKEN_QUERY, FALSE, 0) && dt &&
-              GetLastError() == 0x13572468);
-        if (dt) {
-            CHECK(GetTokenInformation(dt, TokenType, &ttype, sizeof ttype, &tlen) && ttype == TokenPrimary);
-            CloseHandle(dt);
-        }
-        if (ImpersonateSelf(SecurityImpersonation)) {
-            dt = NULL;
-            CHECK(DuplicateHandle(GetCurrentProcess(), (HANDLE)(LONG_PTR)-5, GetCurrentProcess(), &dt, TOKEN_QUERY, FALSE, 0) && dt);
-            if (dt) {
-                CHECK(GetTokenInformation(dt, TokenType, &ttype, sizeof ttype, &tlen) && ttype == TokenImpersonation);
-                CloseHandle(dt);
-            }
-            dt = NULL;
-            CHECK(DuplicateHandle(GetCurrentProcess(), (HANDLE)(LONG_PTR)-6, GetCurrentProcess(), &dt, 0, FALSE, DUPLICATE_SAME_ACCESS) && dt);
-            if (dt) {
-                CHECK(GetTokenInformation(dt, TokenType, &ttype, sizeof ttype, &tlen) && ttype == TokenImpersonation);
-                CloseHandle(dt);
-            }
-            RevertToSelf();
-        }
         SetLastError(0xdeadbeef);
         CHECK(!DuplicateHandle(GetCurrentProcess(), (HANDLE)(LONG_PTR)-3, GetCurrentProcess(), &dt, 0, FALSE, DUPLICATE_SAME_ACCESS) &&
               GetLastError() == ERROR_INVALID_HANDLE);

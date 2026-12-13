@@ -509,11 +509,10 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
      * write through dst below is guarded (the pseudo-handle branch wrote through NULL) */
     HANDLE zero_h = NULL;
     if (dst) memcpy(dst, &zero_h, sizeof zero_h);
-    /* pseudo handles (current process/thread/tokens: -1, -2, -4, -5, -6) name the caller's own objects,
-     * whatever the source process is (Windows; Wine's server resolves them against the calling thread) */
+    /* pseudo handles (current process/thread: -1, -2) name the caller's own objects;
+     * token pseudo-handles (-4/-5/-6) are NOT duplicatable in Windows ObDuplicateObject (STATUS_INVALID_HANDLE). */
     LONG_PTR src_v = (LONG_PTR)src;
-    bool is_pseudo_tok = (src_v == -4 || src_v == -5 || src_v == -6);
-    bool is_pseudo = (src_v == -1 || src_v == -2 || is_pseudo_tok);
+    bool is_pseudo = (src_v == -1 || src_v == -2);
     if (is_pseudo) spid = me;
     bool close_src = opts & 1;
     DWORD err = 0;
@@ -567,53 +566,6 @@ bool tt_duplicate_handle_internal(HANDLE sp, HANDLE src, HANDLE tp, HANDLE *dst,
             }
             uint32_t v = tt_hbroker_put(tpid, self, want, inherit, &err);
             tt_handle_close(self);
-            if (!v) {
-                if (tt_hb_peer_dead) tt_spawn_sync_exited(tp, true);
-                tt_set_last_error(err);
-                return false;
-            }
-            if (dst) { HANDLE out_h = (HANDLE)(uintptr_t)v; memcpy(dst, &out_h, sizeof out_h); }
-            return true;
-        }
-        if (is_pseudo_tok) {
-            DWORD req = (opts & 2 /* DUPLICATE_SAME_ACCESS */) ? 0x000F01FFu /* TOKEN_ALL_ACCESS */ : access;
-            HANDLE tok = NULL;
-            DWORD terr = 0;
-            if (src_v == -4) {
-                auto popt = TT_BUILTIN_FN("advapi32", OpenProcessToken, BOOL, HANDLE, DWORD, HANDLE *);
-                if (!popt || !popt((HANDLE)(LONG_PTR)-1, req, &tok)) terr = tt_get_last_error();
-            } else {
-                DWORD saved_err = tt_get_last_error();
-                auto pott = TT_BUILTIN_FN("advapi32", OpenThreadToken, BOOL, HANDLE, DWORD, BOOL, HANDLE *);
-                if (!pott || !pott((HANDLE)(LONG_PTR)-2, req, TRUE, &tok)) {
-                    terr = tt_get_last_error();
-                    if (src_v == -5 && terr == 1008 /* ERROR_NO_TOKEN */) {
-                        /* Win 10.0.26100 ObDuplicateObject maps non-impersonating -5 to STATUS_INVALID_HANDLE */
-                        terr = ERROR_INVALID_HANDLE;
-                    } else if (src_v == -6 && terr == 1008 /* ERROR_NO_TOKEN */) {
-                        terr = 0;
-                        auto popt = TT_BUILTIN_FN("advapi32", OpenProcessToken, BOOL, HANDLE, DWORD, HANDLE *);
-                        if (popt && popt((HANDLE)(LONG_PTR)-1, req, &tok)) tt_set_last_error(saved_err);
-                        else terr = tt_get_last_error();
-                    }
-                }
-            }
-            if (!tok) { tt_set_last_error(terr ? terr : ERROR_INVALID_HANDLE); return false; }
-            if ((!dst && tpid == me) || !tpid) { tt_handle_close(tok); return true; }
-            if (tpid == me) {
-                if (inherit) tt_handle_set_flags(tok, 1, 1);
-                memcpy(dst, &tok, sizeof tok);
-                return true;
-            }
-            if (tp != (HANDLE)(LONG_PTR)-1 && tt_spawn_ended(tp)) {
-                tt_handle_close(tok);
-                tt_spawn_sync_exited(tp, false);
-                tt_hb_peer_dead = true;
-                tt_set_last_error(ERROR_ACCESS_DENIED);
-                return false;
-            }
-            uint32_t v = tt_hbroker_put(tpid, tok, tt_handle_access(tok), inherit, &err);
-            tt_handle_close(tok);
             if (!v) {
                 if (tt_hb_peer_dead) tt_spawn_sync_exited(tp, true);
                 tt_set_last_error(err);

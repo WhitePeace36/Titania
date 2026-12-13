@@ -3024,24 +3024,20 @@ class CryptographicBufferFactory final : public tt::IActivationFactory {
                 if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
                 clean.push_back(c);
             }
-            if (clean.empty()) {
-                auto *b = BufferImpl::make(0);
-                if (!b) return E_OUTOFMEMORY;
-                *buffer = b;
-                return S_OK;
-            }
+            if (clean.empty()) return S_OK;   /* *buffer already NULL (Win26100) */
             constexpr HRESULT NTE_BAD_DATA_ = (HRESULT)0x80090005;
-            if ((clean.size() & 3u) != 0) return NTE_BAD_DATA_;
+            if ((clean.size() & 3u) == 1u) return NTE_BAD_DATA_;
             std::vector<uint8_t> data;
-            data.reserve((clean.size() / 4) * 3);
+            data.reserve(((clean.size() + 3) / 4) * 3);
             for (size_t i = 0; i < clean.size(); i += 4) {
+                size_t avail = clean.size() - i;
                 int v0 = b64_val(clean[i]);
                 int v1 = b64_val(clean[i + 1]);
                 if (v0 < 0 || v1 < 0) return NTE_BAD_DATA_;
-                bool p2 = (clean[i + 2] == '=');
-                bool p3 = (clean[i + 3] == '=');
+                bool p2 = (avail < 3) || (avail == 4 && clean[i + 2] == '=');
+                bool p3 = (avail < 4) || (avail == 4 && clean[i + 3] == '=');
                 if (p2 && !p3) return NTE_BAD_DATA_;
-                if ((p2 || p3) && i + 4 != clean.size()) return NTE_BAD_DATA_;
+                if ((p2 || p3) && i + avail != clean.size()) return NTE_BAD_DATA_;
                 int v2 = p2 ? 0 : b64_val(clean[i + 2]);
                 int v3 = p3 ? 0 : b64_val(clean[i + 3]);
                 if (v2 < 0 || v3 < 0) return NTE_BAD_DATA_;

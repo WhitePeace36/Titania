@@ -5116,33 +5116,23 @@ static void *find_export(tt_module *m, const char *name, WORD ordinal, int depth
                 }
             }
         }
-        /* Explicit "#N" ordinal-only exports (whether or not ordinals.inc names them, e.g. xinput1_4!#101..#104,
-         * comctl32!#157/#404): after the named EAT lookup misses, route through the builtin PE EAT for
-         * in-image thunk pointer identity while preserving NULL for unpinned holes. */
+        /* Builtin PE EAT ordinal lookup: resolve any populated slot in funcs[ordinal - ed->Base]
+         * (matching Windows LdrGetProcedureAddressForCaller on the module's EAT; unpinned holes have RVA 0). */
         if (!name && ld && ordinal > 0) {
-            const char *ord_table = mlname;
-            bool has_ord = export_ord_forwarder(mlname, ordinal) != nullptr;
-            for (tt_export_table *t = export_tables; t && !has_ord; t = t->next) {
-                if (strcmp(t->dll, ord_table)) continue;
-                for (size_t i = 0; i < t->count; i++)
-                    if (!strcmp(t->exports[i].name, ord) && t->exports[i].fn) { has_ord = true; break; }
-            }
-            if (has_ord) {
-                lazy_dir_ensure(*ld, relay_enabled());
-                const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(const void *)(ld->base + ld->layout.dir_rva);
-                if (ordinal >= ed->Base && (DWORD)(ordinal - ed->Base) < ed->NumberOfFunctions) {
-                    const DWORD *funcs = (const DWORD *)(const void *)(ld->base + ed->AddressOfFunctions);
-                    DWORD f = funcs[ordinal - ed->Base];
-                    if (f) {
-                        if (f >= ld->layout.dir_rva && f < ld->layout.dir_end)
-                            return resolve_forwarder(m, (const char *)(ld->base + f), depth);
-                        if (f >= ld->layout.table_rva && f < ld->layout.table_rva + ld->layout.table_span) {
-                            void *data_ptr = nullptr;
-                            memcpy(&data_ptr, ld->base + f, sizeof data_ptr);
-                            return data_ptr;
-                        }
-                        return ld->base + f;
+            lazy_dir_ensure(*ld, relay_enabled());
+            const IMAGE_EXPORT_DIRECTORY *ed = (const IMAGE_EXPORT_DIRECTORY *)(const void *)(ld->base + ld->layout.dir_rva);
+            if (ordinal >= ed->Base && (DWORD)(ordinal - ed->Base) < ed->NumberOfFunctions) {
+                const DWORD *funcs = (const DWORD *)(const void *)(ld->base + ed->AddressOfFunctions);
+                DWORD f = funcs[ordinal - ed->Base];
+                if (f) {
+                    if (f >= ld->layout.dir_rva && f < ld->layout.dir_end)
+                        return resolve_forwarder(m, (const char *)(ld->base + f), depth);
+                    if (f >= ld->layout.table_rva && f < ld->layout.table_rva + ld->layout.table_span) {
+                        void *data_ptr = nullptr;
+                        memcpy(&data_ptr, ld->base + f, sizeof data_ptr);
+                        return data_ptr;
                     }
+                    return ld->base + f;
                 }
             }
         }

@@ -3770,46 +3770,10 @@ static WINAPI NTSTATUS_ tt_NtDuplicateObject(HANDLE sp, HANDLE src, HANDLE tp, H
     if (tp) {
         tt::Ref tp_ref;
         if (NTSTATUS_ st = tt_nt_ref(tp, TT_OBJ_PROCESS, tp_ref)) return st;
-    } else if (!tt_is_pseudo_token(src) && (dst || !(opts & 1 /* DUPLICATE_CLOSE_SOURCE */))) {
+    } else if (dst || !(opts & 1 /* DUPLICATE_CLOSE_SOURCE */)) {
         return ST_INVALID_PARAMETER;
     }
     DWORD saved = tt_get_last_error();
-    if (tt_is_pseudo_token(src)) {
-        if (sp != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(sp, 0x40 /* PROCESS_DUP_HANDLE */)) return ST_ACCESS_DENIED;
-        if (!self_process(sp)) return ST_INVALID_HANDLE;
-        if (tp && tp != (HANDLE)(LONG_PTR)-1 && !tt_process_access_ok(tp, 0x40 /* PROCESS_DUP_HANDLE */)) return ST_ACCESS_DENIED;
-        bool has_imp = tt_thread_has_teb() && tt_current()->imp_token != NULL;
-        if (src == (HANDLE)(LONG_PTR)-5 && !has_imp) return (NTSTATUS_)0xC000007C;   /* STATUS_NO_TOKEN */
-        if (!tp) return (!dst && (opts & 1 /* DUPLICATE_CLOSE_SOURCE */)) ? ST_SUCCESS : ST_INVALID_HANDLE;
-        DWORD want_acc = (opts & 2 /* DUPLICATE_SAME_ACCESS */) ? 0x000F01FFu /* TOKEN_ALL_ACCESS */ : access;
-        HANDLE tok = NULL;
-        BOOL opened = FALSE;
-        if (src == (HANDLE)(LONG_PTR)-5 || (src == (HANDLE)(LONG_PTR)-6 && has_imp)) {
-            FN(ott, "advapi32", OpenThreadToken, BOOL (WINAPI *OpenThreadToken_t)(HANDLE, DWORD, BOOL, HANDLE *));
-            opened = ott((HANDLE)(LONG_PTR)-2, want_acc, TRUE, &tok);
-        } else {
-            FN(opt, "advapi32", OpenProcessToken, BOOL (WINAPI *OpenProcessToken_t)(HANDLE, DWORD, HANDLE *));
-            opened = opt((HANDLE)(LONG_PTR)-1, want_acc, &tok);
-        }
-        DWORD oe = tt_get_last_error();
-        if (!opened || !tok) {
-            tt_set_last_error(saved);
-            return oe == ERROR_ACCESS_DENIED ? ST_ACCESS_DENIED : oe == 1008 ? (NTSTATUS_)0xC000007C : ST_INVALID_HANDLE;
-        }
-        if (self_process(tp)) {
-            if (attrs & 2 /* OBJ_INHERIT */) tt_handle_set_flags(tok, 1, 1);
-            if (dst) memcpy(dst, &tok, sizeof tok);
-            else tt_handle_close(tok);
-            tt_set_last_error(saved);
-            return ST_SUCCESS;
-        }
-        HANDLE tmp = NULL;
-        bool ok = tt_duplicate_handle_internal((HANDLE)(LONG_PTR)-1, tok, tp, dst ? &tmp : NULL, access, (attrs & 2) != 0, opts | 1 /* DUPLICATE_CLOSE_SOURCE */);
-        NTSTATUS_ st = ok ? ST_SUCCESS : tt_dup_error_status(tt_get_last_error());
-        tt_set_last_error(saved);
-        if (ok && dst) memcpy(dst, &tmp, sizeof tmp);
-        return st;
-    }
     HANDLE tmp = NULL;
     bool ok = tt_duplicate_handle_internal(sp, src, tp, dst ? &tmp : NULL, access, (attrs & 2) != 0, opts);
     NTSTATUS_ st = ok ? ST_SUCCESS : tt_dup_error_status(tt_get_last_error());

@@ -399,11 +399,11 @@ static void test_ntdeep_parity(void)
     stamp = 0xDEADu; sz = 64;
     CHECK(pWnf(&bad_name, NULL, NULL, &stamp, wbuf, &sz) == ST_INVALID_PARAMETER && stamp == 0xDEADu && sz == 64,
           "WNF bad-format name -> 0xC000000D stamp=%lu sz=%lu", (unsigned long)stamp, (unsigned long)sz);
-    /* Valid well-known never-written name still succeeds with stamp=0, sz=0 */
+    /* Unregistered well-known never-written name returns STATUS_OBJECT_NAME_NOT_FOUND without clobbering (Win26100) */
     ULONGLONG wk_name = 0x0D83063EA3BE0075ULL;
     stamp = 99; sz = 64;
-    CHECK(pWnf(&wk_name, NULL, NULL, &stamp, wbuf, &sz) == ST_OK && stamp == 0 && sz == 0,
-          "WNF valid well-known name succeeds");
+    CHECK(pWnf(&wk_name, NULL, NULL, &stamp, wbuf, &sz) == ST_OBJECT_NAME_NOT_FOUND && stamp == 99 && sz == 64,
+          "WNF unregistered well-known name -> 0xC0000034");
     /* Valid temporary nonexistent name -> STATUS_OBJECT_NAME_NOT_FOUND without clobbering */
     ULONGLONG temp_name = (0x31ULL | (0x858ULL << 21)) ^ 0x41C64E6DA3BC0074ULL;
     stamp = 0xBEEFu; sz = 32;

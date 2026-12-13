@@ -205,8 +205,8 @@ static void test_duplicate_handle_dead_peer(pNtDuplicateObject_t pNtDup, pRtlNtS
         SetLastError(0);
         ok = DuplicateHandle(GetCurrentProcess(), (HANDLE)(LONG_PTR)-4, pi.hProcess, &hOut, 0, FALSE, DUPLICATE_SAME_ACCESS);
         err = GetLastError();
-        CHECK(!ok && err == ERROR_ACCESS_DENIED,
-              "DuplicateHandle(self, -4, dead): ok=%d err=%lu (want 5)", (int)ok, (unsigned long)err);
+        CHECK(!ok && err == ERROR_INVALID_HANDLE,
+              "DuplicateHandle(self, -4, dead): ok=%d err=%lu (want 6)", (int)ok, (unsigned long)err);
 
         /* NtDuplicateObject to/from dead child -> STATUS_PROCESS_IS_TERMINATING (0xC000010A) */
         HANDLE hEv2 = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -222,8 +222,8 @@ static void test_duplicate_handle_dead_peer(pNtDuplicateObject_t pNtDup, pRtlNtS
               "NtDuplicateObject(dead, h, self)=0x%08lx (want 0xC000010A)", (unsigned long)st);
 
         st = pNtDup(GetCurrentProcess(), (HANDLE)(LONG_PTR)-4, pi.hProcess, &hOut, 0, 0, DUPLICATE_SAME_ACCESS);
-        CHECK(st == STATUS_PROCESS_IS_TERMINATING,
-              "NtDuplicateObject(self, -4, dead)=0x%08lx (want 0xC000010A)", (unsigned long)st);
+        CHECK(st == (NTSTATUS)0xC0000008,
+              "NtDuplicateObject(self, -4, dead)=0x%08lx (want 0xC0000008)", (unsigned long)st);
 
         /* Sibling S6: IsWow64Process, CheckRemoteDebuggerPresent, DebugBreakProcess on exited handle */
         BOOL wow = (BOOL)0xDEADBEEF;
@@ -340,15 +340,11 @@ static void test_duplicate_handle_dead_peer(pNtDuplicateObject_t pNtDup, pRtlNtS
                 CloseHandle(hTok);
             }
 
-            HANDLE hRemPseudoTok = NULL, hBackPseudoTok = NULL;
-            CHECK(DuplicateHandle(GetCurrentProcess(), (HANDLE)(LONG_PTR)-4, livePi.hProcess, &hRemPseudoTok, 0, FALSE, DUPLICATE_SAME_ACCESS) && hRemPseudoTok,
-                  "DuplicateHandle(pseudo-token -4 -> live) failed err=%lu", (unsigned long)GetLastError());
-            if (hRemPseudoTok) {
-                CHECK(DuplicateHandle(livePi.hProcess, hRemPseudoTok, GetCurrentProcess(), &hBackPseudoTok, 0, FALSE,
-                                      DUPLICATE_SAME_ACCESS | DUPLICATE_CLOSE_SOURCE) && hBackPseudoTok,
-                      "DuplicateHandle(pseudo-token <- live) failed err=%lu", (unsigned long)GetLastError());
-                if (hBackPseudoTok) CloseHandle(hBackPseudoTok);
-            }
+            HANDLE hRemPseudoTok = NULL;
+            SetLastError(0);
+            CHECK(!DuplicateHandle(GetCurrentProcess(), (HANDLE)(LONG_PTR)-4, livePi.hProcess, &hRemPseudoTok, 0, FALSE, DUPLICATE_SAME_ACCESS) &&
+                  GetLastError() == ERROR_INVALID_HANDLE && !hRemPseudoTok,
+                  "DuplicateHandle(pseudo-token -4 -> live) err=%lu (want 6)", (unsigned long)GetLastError());
 
             /* S5: Cross-process export/import of already-exited TT_OBJ_PROCESS handle */
             HANDLE hRemDead = NULL, hBackDead = NULL;

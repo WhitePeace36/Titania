@@ -248,14 +248,8 @@ static WINAPI NTSTATUS_ tt_NtQueryWnfStateData(const uint64_t *state, const void
         tt::ScopedLock lk(wnf_store_lock);
         auto &stmap = wnf_states();
         auto it = stmap.find((uint64_t)state_val);
-        if (it == stmap.end()) {
-            if (name_lifetime((uint64_t)state_val) != 0u)
-                return ST_OBJECT_NAME_NOT_FOUND_;
-            ULONG z = 0;
-            memcpy(stamp, &z, sizeof z);
-            memcpy(size, &z, sizeof z);
-            return ST_SUCCESS;
-        }
+        if (it == stmap.end())
+            return ST_OBJECT_NAME_NOT_FOUND_;
         const wnf_state_entry &e = it->second;
         ULONG st = e.stamp;
         ULONG need = (ULONG)e.data.size();

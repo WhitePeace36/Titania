@@ -2242,18 +2242,26 @@ static WINAPI void __attribute__((noreturn)) tt_FreeLibraryAndExitThread(HMODULE
 }
 
 extern DWORD tt_set_last_nt_error(NTSTATUS s);
+extern "C" WINAPI void tt_RaiseException(DWORD, DWORD, DWORD, const ULONG_PTR *);
 static WINAPI BOOL tt_GetExitCodeThread(HANDLE h, DWORD *code)
 {
-    if (!code) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
-    if (h == (HANDLE)(LONG_PTR)-2) { *code = STILL_ACTIVE; return TRUE; }
-    tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
-    if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
-    if (!tt_process_access_ok(h, 0x0840 /* THREAD_QUERY_LIMITED_INFORMATION | THREAD_QUERY_INFORMATION */)) {
-        tt_set_last_nt_error((NTSTATUS)0xC0000022);
+    DWORD out = STILL_ACTIVE;
+    if (h != (HANDLE)(LONG_PTR)-2) {
+        tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
+        if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000008); return FALSE; }
+        if (!tt_process_access_ok(h, 0x0840 /* THREAD_QUERY_LIMITED_INFORMATION | THREAD_QUERY_INFORMATION */)) {
+            tt_set_last_nt_error((NTSTATUS)0xC0000022);
+            return FALSE;
+        }
+        if (tt_thread_obj_remote(o.get())) { DWORD c; out = tt_rthread_ended(o.get(), &c) ? c : STILL_ACTIVE; }
+        else out = o->u.thread.t->finished ? o->u.thread.t->exit_code : STILL_ACTIVE;
+    }
+    if (!code || !tt_mem_writable(code, sizeof *code)) {
+        ULONG_PTR ei[2] = { 1, (ULONG_PTR)code };
+        tt_RaiseException(0xC0000005u, 0, 2, ei);
         return FALSE;
     }
-    if (tt_thread_obj_remote(o.get())) { DWORD c; *code = tt_rthread_ended(o.get(), &c) ? c : STILL_ACTIVE; return TRUE; }
-    *code = o->u.thread.t->finished ? o->u.thread.t->exit_code : STILL_ACTIVE;
+    *code = out;
     return TRUE;
 }
 
