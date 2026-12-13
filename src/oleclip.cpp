@@ -196,7 +196,7 @@ bool render_one(IDataObject_ *src, const FORMATETC_ &f0)
     U32(SetClipboardData, HANDLE (WINAPI *)(UINT, HANDLE));
     return SetClipboardData_(f.cfFormat, h) != nullptr;
 }
-void release_src_locked(ClipBox **out) { *out = clip_src; clip_src = nullptr; clip_fmts.clear(); }
+void release_src_locked(ClipBox **out) { *out = clip_src; clip_src = nullptr; clip_wnd = nullptr; clip_fmts.clear(); }
 
 LRESULT WINAPI clip_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -223,8 +223,8 @@ LRESULT WINAPI clip_wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
     case 0x0307: {                                   /* WM_DESTROYCLIPBOARD: someone else owns it now */
-        ClipBox *old;
-        pthread_mutex_lock(&clip_lock); release_src_locked(&old); pthread_mutex_unlock(&clip_lock);
+        ClipBox *old = nullptr;
+        pthread_mutex_lock(&clip_lock); if (clip_wnd == h) release_src_locked(&old); pthread_mutex_unlock(&clip_lock);
         if (old) old->unpin();
         return 0;
     }

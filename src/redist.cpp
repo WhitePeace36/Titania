@@ -1376,7 +1376,8 @@ bool obtain(const Entry &e, int ai, Out &out, Installer &inst, std::string &why)
             cached = false;   /* thrown away: fetch it again */
         }
     }
-    std::string tmp = dir + "/." + e.cache_stem + "." + std::string(arch) + inst_ext(e, ai) + ".part-" + std::to_string(getpid());
+    static uint64_t part_seq;
+    std::string tmp = dir + "/." + e.cache_stem + "." + std::string(arch) + inst_ext(e, ai) + ".part-" + std::to_string(getpid()) + "-" + std::to_string(__atomic_add_fetch(&part_seq, 1, __ATOMIC_RELAXED));
     std::string hdr = tmp + ".headers";
     out.step(arch, "download", "%s: downloading %s", arch, url.c_str());
     std::vector<std::string> a = curl_base(e, url_overridden(e, ai));
