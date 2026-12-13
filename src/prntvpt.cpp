@@ -495,26 +495,33 @@ bool apply_print_ticket_xml(const std::string &xml, tt_devmodew &dm, DWORD scope
 
 static WINAPI HRESULT tt_PTQuerySchemaVersionSupport(const WCHAR *printer, DWORD *max_version)
 {
-    NTSTATUS st = 0;
-    if (!printer || !tt_probe_read_range(printer, 2, &st) || !*printer ||
-        !max_version || !tt_probe_write_range(max_version, sizeof(DWORD), &st)) return E_INVALIDARG;
+    if (!printer || !tt_mem_readable(printer, sizeof(WCHAR)) ||
+        !max_version || !tt_mem_writable(max_version, sizeof(DWORD))) return E_INVALIDARG;
     tt_printer_desc d;
-    if (!tt_printer_find(printer, &d)) return HR_E_INVALID_PRINTER;
+    if (!*printer || !tt_printer_find(printer, &d)) {
+        tt_set_last_error(1801u /* ERROR_INVALID_PRINTER_NAME */);
+        return HR_E_INVALID_PRINTER;
+    }
     *max_version = 1;
     return S_OK;
 }
 
 static HRESULT pt_open_provider_impl(const WCHAR *printer, DWORD max_version, DWORD pref_version, void **provider, DWORD *used_version, bool probe_used)
 {
-    NTSTATUS st = 0;
-    if (!printer || !tt_probe_read_range(printer, 2, &st) || !*printer ||
-        !provider || !tt_probe_write_range(provider, sizeof(void *), &st) ||
-        !used_version || (probe_used && !tt_probe_write_range(used_version, sizeof(DWORD), &st))) return E_INVALIDARG;
+    if (!printer || !tt_mem_readable(printer, sizeof(WCHAR)) ||
+        !provider || !tt_mem_writable(provider, sizeof(void *)) ||
+        !used_version || (probe_used && !tt_mem_writable(used_version, sizeof(DWORD)))) return E_INVALIDARG;
     *provider = nullptr;
     *used_version = 0;
-    if (max_version < 1 || pref_version < 1 || pref_version > max_version) return E_INVALIDARG;
+    if (max_version < 1 || pref_version < 1 || pref_version > max_version) {
+        tt_set_last_error(ERROR_SUCCESS);
+        return E_INVALIDARG;
+    }
     tt_printer_desc d;
-    if (!tt_printer_find(printer, &d)) return HR_E_INVALID_PRINTER;
+    if (!*printer || !tt_printer_find(printer, &d)) {
+        tt_set_last_error(ERROR_SUCCESS);
+        return HR_E_INVALID_PRINTER;
+    }
     pt_provider *p = new pt_provider();
     p->printer_name = d.name;
     p->version = 1;
@@ -547,7 +554,7 @@ static WINAPI HRESULT tt_PTCloseProvider(void *provider)
 
 static WINAPI HRESULT tt_PTReleaseMemory(void *p)
 {
-    if (!p) return E_INVALIDARG;
+    if (!p || tt_heap_size(p) == (size_t)-1) return E_INVALIDARG;
     tt_heap_free(p);
     return S_OK;
 }
@@ -643,12 +650,14 @@ static WINAPI HRESULT tt_PTMergeAndValidatePrintTicket(void *provider, IStream_p
 static WINAPI HRESULT tt_ConvertDevModeToPrintTicketThunk2(void *provider, BYTE *dm, ULONG size, DWORD scope, BYTE **ticket, INT *length)
 {
     tt_wstr pname;
-    if (!get_provider(provider, &pname)) return HR_E_HANDLE;
-    NTSTATUS st = 0;
+    if (!get_provider(provider, &pname)) {
+        tt_set_last_error(ERROR_SUCCESS);
+        return HR_E_HANDLE;
+    }
     if (!dm || !ticket || !length || size < offsetof(tt_devmodew, dmFormName) || scope > 2 ||
-        !tt_probe_read_range(dm, size, &st) ||
-        !tt_probe_write_range(ticket, sizeof(BYTE *), &st) ||
-        !tt_probe_write_range(length, sizeof(INT), &st)) return E_INVALIDARG;
+        !tt_mem_readable(dm, size) ||
+        !tt_mem_writable(ticket, sizeof(BYTE *)) ||
+        !tt_mem_writable(length, sizeof(INT))) return E_INVALIDARG;
     const tt_devmodew *dmw = (const tt_devmodew *)dm;
     if (dmw->dmSize < offsetof(tt_devmodew, dmFormName) || dmw->dmSize > size) return E_INVALIDARG;
     *ticket = nullptr; *length = 0;
@@ -667,14 +676,16 @@ static WINAPI HRESULT tt_ConvertDevModeToPrintTicketThunk2(void *provider, BYTE 
 static WINAPI HRESULT tt_ConvertPrintTicketToDevModeThunk2(void *provider, BYTE *ticket, ULONG ticket_size, DWORD base_type, DWORD scope, BYTE **pp_dm, ULONG *cb_dm, WCHAR **err)
 {
     set_bstr_err(err, nullptr);
-    tt_wstr pname;
-    if (!get_provider(provider, &pname)) return HR_E_HANDLE;
-    NTSTATUS st = 0;
+#if !TT_64
+    if (ticket_size > (256u << 20)) { tt_set_last_error(ERROR_SUCCESS); return E_OUTOFMEMORY; }
+#endif
     if (!ticket || !ticket_size || ticket_size > MAX_PT_BYTES || !pp_dm || !cb_dm || base_type > 1 || scope > 2 ||
-        !tt_probe_write_range(pp_dm, sizeof(BYTE *), &st) ||
-        !tt_probe_write_range(cb_dm, sizeof(ULONG), &st)) return E_INVALIDARG;
+        !tt_mem_writable(pp_dm, sizeof(BYTE *)) ||
+        !tt_mem_writable(cb_dm, sizeof(ULONG))) return E_INVALIDARG;
     *pp_dm = nullptr; *cb_dm = 0;
-    if (!tt_probe_read_range(ticket, ticket_size, &st)) return E_INVALIDARG;
+    tt_wstr pname;
+    if (!get_provider(provider, &pname)) return E_INVALIDARG;
+    if (!tt_mem_readable(ticket, ticket_size)) return E_INVALIDARG;
     std::string xml;
     normalize_xml_bytes(ticket, ticket_size, xml);
     tt_devmodew dm = {};
@@ -694,19 +705,25 @@ static WINAPI HRESULT tt_ConvertPrintTicketToDevModeThunk2(void *provider, BYTE 
 static WINAPI HRESULT tt_GetPrintCapabilitiesThunk2(void *provider, BYTE *ticket, INT ticket_size, BYTE **caps, INT *caps_len, WCHAR **err)
 {
     set_bstr_err(err, nullptr);
-    tt_wstr pname;
-    if (!get_provider(provider, &pname)) return HR_E_HANDLE;
-    NTSTATUS st = 0;
+    if (!provider) {
+        tt_set_last_error(ERROR_SUCCESS);
+        return HR_E_HANDLE;
+    }
+#if !TT_64
+    if (ticket && (DWORD)ticket_size > (256u << 20)) { tt_set_last_error(ERROR_SUCCESS); return E_OUTOFMEMORY; }
+#endif
     if (!caps || !caps_len ||
-        !tt_probe_write_range(caps, sizeof(BYTE *), &st) ||
-        !tt_probe_write_range(caps_len, sizeof(INT), &st)) return E_INVALIDARG;
+        !tt_mem_writable(caps, sizeof(BYTE *)) ||
+        !tt_mem_writable(caps_len, sizeof(INT))) return E_INVALIDARG;
     *caps = nullptr; *caps_len = 0;
+    tt_wstr pname;
+    if (!get_provider(provider, &pname)) return E_INVALIDARG;
     if (ticket && (ticket_size < 0 || (size_t)ticket_size > MAX_PT_BYTES)) return E_INVALIDARG;
     tt_printer_desc p;
     tt_devmodew dm = {};
     if (!tt_printer_find(pname.c_str(), &p) || !tt_printer_devmode(pname.c_str(), nullptr, true, &dm)) return E_FAIL;
     if (ticket && ticket_size > 0) {
-        if (!tt_probe_read_range(ticket, (size_t)ticket_size, &st)) return E_INVALIDARG;
+        if (!tt_mem_readable(ticket, (size_t)ticket_size)) return E_INVALIDARG;
         std::string txml;
         normalize_xml_bytes(ticket, (size_t)ticket_size, txml);
         if (!apply_print_ticket_xml(txml, dm, 2)) {

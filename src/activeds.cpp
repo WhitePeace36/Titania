@@ -85,7 +85,9 @@ void copy_trunc(WCHAR *dst, size_t n, const WCHAR *src)
 /* AllocADsMem: zeroed LocalAlloc memory (FreeADsMem, or LocalFree) */
 static WINAPI void *tt_AllocADsMem(DWORD cb)
 {
-    if (cb > (256u << 20)) return nullptr;
+#if !TT_64
+    if (cb > (256u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+#endif
     return tt_local_alloc(cb, true);
 }
 static WINAPI BOOL tt_FreeADsMem(void *p)
@@ -97,7 +99,9 @@ static WINAPI BOOL tt_FreeADsMem(void *p)
 static WINAPI void *tt_ReallocADsMem(void *old, DWORD cb_old, DWORD cb_new)
 {
     DWORD copy_n = cb_old < cb_new ? cb_old : cb_new;
-    if (cb_new > (256u << 20)) return nullptr;
+#if !TT_64
+    if (cb_new > (256u << 20)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return nullptr; }
+#endif
     if (old && copy_n && !tt_mem_readable(old, copy_n)) return nullptr;
     void *n = tt_AllocADsMem(cb_new);
     if (!n) return nullptr;
@@ -112,7 +116,7 @@ static WINAPI WCHAR *tt_AllocADsStr(const WCHAR *s)
     if (r) memcpy(r, s, n);
     return r;
 }
-static WINAPI BOOL tt_FreeADsStr(WCHAR *s) { return tt_FreeADsMem(s); }
+static WINAPI BOOL tt_FreeADsStr(WCHAR *s) { return s ? tt_FreeADsMem(s) : FALSE; }
 /* *pp becomes a copy of s (NULL: none), the old string is freed; FALSE (nothing changed) when the copy fails */
 static WINAPI BOOL tt_ReallocADsStr(WCHAR **pp, const WCHAR *s)
 {
@@ -133,6 +137,7 @@ static WINAPI void tt_ADsSetLastError(DWORD err, const WCHAR *text, const WCHAR 
 }
 static WINAPI HRESULT tt_ADsGetLastError(DWORD *err, WCHAR *text, DWORD text_len, WCHAR *provider, DWORD provider_len)
 {
+    if (!err && !text && !provider) return E_POINTER;
     if (!err || (text_len && !text) || (provider_len && !provider)) return E_ADS_BAD_PARAMETER;
     static const WCHAR none[1] = { 0 };
     *err = last_error ? last_error->err : 0;
@@ -463,23 +468,24 @@ static WINAPI HRESULT tt_ConvertSecurityDescriptorToSecDes(const WCHAR *server, 
 /* a VT_ARRAY | VT_VARIANT of `count` items made by `item` */
 template <class F> static HRESULT var_array(DWORD count, VARIANT_ *var, F item)
 {
-    if (!var) return E_ADS_BAD_PARAMETER;
+    if (!var || !tt_mem_writable(var, sizeof(*var))) return E_ADS_BAD_PARAMETER;
+    memset(var, 0, sizeof *var);
     auto create = api<void *(WINAPI *)(USHORT, LONG, ULONG)>("oleaut32", "SafeArrayCreateVector");
     auto put = api<HRESULT (WINAPI *)(void *, LONG *, void *)>("oleaut32", "SafeArrayPutElement");
     auto destroy = api<HRESULT (WINAPI *)(void *)>("oleaut32", "SafeArrayDestroy");
     auto vclear = api<HRESULT (WINAPI *)(VARIANT_ *)>("oleaut32", "VariantClear");
     void *sa = create(VT_VARIANT, 0, count);
-    if (!sa) return E_OUTOFMEMORY;
+    if (!sa) { tt_set_last_error(ERROR_SUCCESS); return E_FAIL; }
     for (LONG i = 0; i < (LONG)count; i++) {
         VARIANT_ v = {};
         HRESULT hr = item(i, v);
         if (hr == S_OK) hr = put(sa, &i, &v);   /* a copy */
         vclear(&v);
-        if (hr != S_OK) { destroy(sa); return hr; }
+        if (hr != S_OK) { destroy(sa); tt_set_last_error(ERROR_SUCCESS); return hr; }
     }
-    memset(var, 0, sizeof *var);
     var->vt = VT_ARRAY | VT_VARIANT;
     var->parray = sa;
+    tt_set_last_error(ERROR_SUCCESS);
     return S_OK;
 }
 static WINAPI HRESULT tt_ADsBuildVarArrayStr(WCHAR **strs, DWORD count, VARIANT_ *var)
@@ -487,15 +493,24 @@ static WINAPI HRESULT tt_ADsBuildVarArrayStr(WCHAR **strs, DWORD count, VARIANT_
     if (count && !strs) return E_ADS_BAD_PARAMETER;
     auto alloc = api<BSTR_ (WINAPI *)(const WCHAR *)>("oleaut32", "SysAllocString");
     return var_array(count, var, [&](LONG i, VARIANT_ &v) {
+        if (!tt_mem_readable(&strs[i], sizeof(WCHAR *))) return E_ADS_BAD_PARAMETER;
+        WCHAR *s = strs[i];
+        size_t slen = 0;
+        if (s && !tt_safe_cwcsnlen(s, 1048576, &slen)) return E_ADS_BAD_PARAMETER;
         v.vt = VT_BSTR;
-        v.bstrVal = alloc(strs[i]);
-        return v.bstrVal || !strs[i] ? S_OK : E_OUTOFMEMORY;
+        v.bstrVal = alloc(s);
+        return v.bstrVal || !s ? S_OK : E_OUTOFMEMORY;
     });
 }
 static WINAPI HRESULT tt_ADsBuildVarArrayInt(DWORD *vals, DWORD count, VARIANT_ *var)
 {
     if (count && !vals) return E_ADS_BAD_PARAMETER;
-    return var_array(count, var, [&](LONG i, VARIANT_ &v) { v.vt = VT_I4; v.ulVal = vals[i]; return S_OK; });
+    return var_array(count, var, [&](LONG i, VARIANT_ &v) {
+        if (!tt_mem_readable(&vals[i], sizeof(DWORD))) return E_ADS_BAD_PARAMETER;
+        v.vt = VT_I4;
+        v.ulVal = vals[i];
+        return S_OK;
+    });
 }
 
 /* IADsContainer::get__NewEnum (slot 8) and its IEnumVARIANT */
@@ -527,8 +542,10 @@ static WINAPI HRESULT tt_ADsEnumerateNext(void *e, ULONG n, VARIANT_ *vars, ULON
 /* the provider of `path` ("LDAP://..." -> HKLM\Software\Microsoft\ADs\Providers\LDAP) opens it */
 static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, const WCHAR *password, DWORD flags, const GUID *iid, void **obj)
 {
+    if (!path && !iid && !obj) return E_FAIL;
     if (!path || !iid || !obj) return E_INVALIDARG;
     *obj = nullptr;
+    if (!path[0]) return E_FAIL;
     size_t colon = 0;
     while (path[colon] && path[colon] != ':') colon++;
     if (!path[colon]) return (HRESULT)0x800401E4 /* MK_E_SYNTAX */;
@@ -580,6 +597,15 @@ static WINAPI HRESULT tt_ADsOpenObject(const WCHAR *path, const WCHAR *user, con
 /* the default credentials, with secure authentication first */
 static WINAPI HRESULT tt_ADsGetObject(const WCHAR *path, const GUID *iid, void **obj)
 {
+    if (!path && !iid && !obj) return E_FAIL;
+    if (!path || !iid || !obj) return E_INVALIDARG;
+    if (!path[0]) { *obj = nullptr; return E_FAIL; }
+    size_t colon = 0;
+    while (path[colon] && path[colon] != ':') colon++;
+    if (path[colon] == ':' && (path[colon + 1] != '/' || path[colon + 2] != '/')) {
+        *obj = nullptr;
+        return E_FAIL;
+    }
     HRESULT hr = tt_ADsOpenObject(path, nullptr, nullptr, ADS_SECURE_AUTHENTICATION, iid, obj);
     if (hr != S_OK && hr != E_ADS_BAD_PATHNAME && hr != E_INVALIDARG) hr = tt_ADsOpenObject(path, nullptr, nullptr, 0, iid, obj);
     return hr;

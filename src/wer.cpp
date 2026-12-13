@@ -272,27 +272,28 @@ const char16_t WER_EXCLUDED_REG_PATH[] = u"Software\\Microsoft\\Windows\\Windows
 static WINAPI LONG tt_WerReportCreate(const WCHAR *pwzEventType, int repType,
                                       WER_REPORT_INFORMATION_ *pReportInformation, HANDLE *phReportHandle)
 {
+    auto bad = [&]() -> LONG { tt_set_last_error(ERROR_SUCCESS); return WER_E_INVALIDARG; };
     if (phReportHandle) {
-        if (!tt_mem_writable(phReportHandle, sizeof(HANDLE))) return WER_E_INVALIDARG;
+        if (!tt_mem_writable(phReportHandle, sizeof(HANDLE))) return bad();
         *phReportHandle = nullptr;
     }
-    if (!phReportHandle || !pwzEventType) return WER_E_INVALIDARG;
-    if (repType < 0 || repType >= WER_REPORT_INVALID_) return WER_E_INVALIDARG;
+    if (!phReportHandle || !pwzEventType) return bad();
+    if (repType < 0 || repType >= WER_REPORT_INVALID_) return bad();
 
     std::u16string ev;
     if (!read_guest_wstr(pwzEventType, WER_MAX_EVENT_NAME_LEN, ev, nullptr) || ev.empty())
-        return WER_E_INVALIDARG;
+        return bad();
 
     if (pReportInformation) {
-        if (!tt_mem_readable(pReportInformation, sizeof(DWORD))) return WER_E_INVALIDARG;
+        if (!tt_mem_readable(pReportInformation, sizeof(DWORD))) return bad();
         DWORD sz = pReportInformation->dwSize;
         if (sz != sizeof(WER_REPORT_INFORMATION_) &&
             sz != sizeof(WER_REPORT_INFORMATION_V3_) &&
             sz != sizeof(WER_REPORT_INFORMATION_V4_) &&
             sz != sizeof(WER_REPORT_INFORMATION_V5_)) {
-            return WER_E_INVALIDARG;
+            return bad();
         }
-        if (!tt_mem_readable(pReportInformation, sz)) return WER_E_INVALIDARG;
+        if (!tt_mem_readable(pReportInformation, sz)) return bad();
     }
 
     auto rep = std::make_shared<WerReport>();
@@ -371,7 +372,10 @@ static WINAPI LONG tt_WerReportSetUIOption(HANDLE hReportHandle, int repUITypeID
 static WINAPI LONG tt_WerReportAddFile(HANDLE hReportHandle, const WCHAR *pwzPath, int repFileType, DWORD dwFileFlags)
 {
     auto rep = lookup_wer_report(hReportHandle);
-    if (!rep) return WER_E_INVALIDARG;
+    if (!rep) {
+        if (hReportHandle) tt_set_last_error(ERROR_PATH_NOT_FOUND);
+        return WER_E_INVALIDARG;
+    }
     if (!pwzPath) return WER_E_INVALIDARG;
     if (repFileType < WER_FILE_TYPE_FIRST_ || repFileType >= WER_FILE_TYPE_MAX_) return WER_E_INVALIDARG;
     if (dwFileFlags & ~WER_FILE_ALLOWED_FLAGS) return WER_E_INVALIDARG;

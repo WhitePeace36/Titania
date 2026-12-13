@@ -2294,7 +2294,12 @@ static WINAPI DWORD tt_GetNodeClusterState(const WCHAR *nodeName, DWORD *pdwStat
     std::u16string s;
     if (!read_wstr_u16(nodeName, s, 512) || !pdwState || !tt_mem_writable(pdwState, sizeof(*pdwState)))
         return ERROR_INVALID_PARAMETER;
+    if (!s.empty()) {
+        tt_set_last_error(ERROR_SUCCESS);
+        return 53u /* ERROR_BAD_NETPATH */;
+    }
     *pdwState = 0u; /* ClusterStateNotInstalled */
+    tt_set_last_error(1060u /* ERROR_SERVICE_DOES_NOT_EXIST */);
     return ERROR_SUCCESS;
 }
 
@@ -2302,13 +2307,21 @@ static WINAPI HANDLE tt_OpenCluster(const WCHAR *name)
 {
     std::u16string s;
     if (!read_wstr_u16(name, s, 512)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    tt_set_last_error(ERR_SERVICE_NOT_ACTIVE_);
+    tt_set_last_error(s.empty() ? 1753u /* EPT_S_NOT_REGISTERED */ : 11001u /* WSAHOST_NOT_FOUND */);
     return nullptr;
 }
 
-static WINAPI BOOL tt_CloseCluster(HANDLE h) { (void)h; return TRUE; }
+static WINAPI BOOL tt_CloseCluster(HANDLE h)
+{
+    (void)h;
+    tt_set_last_error(ERROR_INVALID_HANDLE);
+    return FALSE;
+}
 static WINAPI HANDLE tt_ClusterOpenEnum(HANDLE h, DWORD type)
-{ (void)h; (void)type; tt_set_last_error(ERROR_INVALID_HANDLE); return nullptr; }
+{
+    tt_set_last_error((!h && !type) ? ERROR_INVALID_PARAMETER : ERROR_INVALID_HANDLE);
+    return nullptr;
+}
 static WINAPI DWORD tt_ClusterCloseEnum(HANDLE h) { (void)h; return ERROR_INVALID_HANDLE; }
 static WINAPI DWORD tt_ClusterEnum(HANDLE h, DWORD idx, DWORD *type, WCHAR *name, DWORD *cch)
 { (void)h; (void)idx; (void)type; (void)name; (void)cch; return ERROR_INVALID_HANDLE; }

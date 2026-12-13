@@ -1871,6 +1871,25 @@ public:
 
 /* ================================================================== Public Exports */
 
+static bool hl_com_inited()
+{
+    auto get_apt = api_hl<HRESULT (WINAPI *)(int *, int *)>("ole32", "CoGetApartmentType");
+    if (!get_apt) return true;
+    int t = 0, q = 0;
+    return get_apt(&t, &q) == S_OK;
+}
+
+static bool hl_valid_com(const void *p)
+{
+    if (!p || !tt_mem_readable(p, sizeof(void *))) return false;
+    void *vt = nullptr;
+    memcpy(&vt, p, sizeof(vt));
+    if (!vt || !tt_mem_readable(vt, 3 * sizeof(void *))) return false;
+    void *slots[3] = {};
+    memcpy(slots, vt, sizeof(slots));
+    return slots[0] && slots[1] && slots[2];
+}
+
 static WINAPI HRESULT tt_HlinkCreateFromMoniker(ttcom::IMoniker *pimkTrgt, const WCHAR *pwzLocation,
                                                 const WCHAR *pwzFriendlyName, IHlinkSite_hl *pihlsite,
                                                 DWORD dwSiteData, tt::IUnknown *piunkOuter,
@@ -1879,6 +1898,7 @@ static WINAPI HRESULT tt_HlinkCreateFromMoniker(ttcom::IMoniker *pimkTrgt, const
     if (!ppvObj || !tt_mem_writable(ppvObj, sizeof(void *))) return E_INVALIDARG_;
     *ppvObj = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
+    if (!hl_com_inited()) return (HRESULT)0x800401F0u /* CO_E_NOTINITIALIZED */;
     if (piunkOuter) return CLASS_E_NOAGG_;
     GUID iid;
     memcpy(&iid, riid, sizeof iid);
@@ -1901,6 +1921,7 @@ static WINAPI HRESULT tt_HlinkCreateFromString(const WCHAR *pwzTarget, const WCH
     if (!ppvObj || !tt_mem_writable(ppvObj, sizeof(void *))) return E_INVALIDARG_;
     *ppvObj = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
+    if (!hl_com_inited()) return (HRESULT)0x800401F0u /* CO_E_NOTINITIALIZED */;
     if (piunkOuter) return CLASS_E_NOAGG_;
     GUID iid;
     memcpy(&iid, riid, sizeof iid);
@@ -2031,6 +2052,7 @@ static WINAPI HRESULT tt_HlinkCreateBrowseContext(tt::IUnknown *piunkOuter, cons
     if (!ppvObj || !tt_mem_writable(ppvObj, sizeof(void *))) return E_INVALIDARG_;
     *ppvObj = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
+    if (!hl_com_inited()) return (HRESULT)0x800401F0u /* CO_E_NOTINITIALIZED */;
     if (piunkOuter) return CLASS_E_NOAGG_;
     GUID iid;
     memcpy(&iid, riid, sizeof iid);
@@ -2042,7 +2064,8 @@ static WINAPI HRESULT tt_HlinkClone(IHlink_hl *pihl, const GUID *riid, IHlinkSit
 {
     if (!ppvObj || !tt_mem_writable(ppvObj, sizeof(void *))) return E_INVALIDARG_;
     *ppvObj = nullptr;
-    if (!pihl || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
+    if (!pihl || !hl_valid_com(pihl) || !riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
+    if (pihlsiteForClone && !hl_valid_com(pihlsiteForClone)) return E_INVALIDARG_;
 
     ttcom::IMoniker *mk = nullptr, *clone_mk = nullptr;
     WCHAR *loc = nullptr, *fn = nullptr, *frame = nullptr, *params = nullptr;
@@ -2113,6 +2136,11 @@ static WINAPI HRESULT tt_HlinkNavigateToStringReference(const WCHAR *pwzTarget, 
                                                         ttcom::IBindCtx *pibc, IBindStatusCallback_hl *pibsc,
                                                         IHlinkBrowseContext_hl *pihlbc)
 {
+    if (!hl_com_inited()) return (HRESULT)0x800401F0u /* CO_E_NOTINITIALIZED */;
+    if ((pihlsite && !hl_valid_com(pihlsite)) || (pihlframe && !hl_valid_com(pihlframe)) ||
+        (pibc && !hl_valid_com(pibc)) || (pibsc && !hl_valid_com(pibsc)) ||
+        (pihlbc && !hl_valid_com(pihlbc)))
+        return E_INVALIDARG_;
     IHlink_hl *hl = nullptr;
     HRESULT hr = tt_HlinkCreateFromString(pwzTarget, pwzLocation, nullptr, pihlsite, dwSiteData, nullptr,
                                           &IID_IHlink_hl, (void **)&hl);
@@ -2147,7 +2175,8 @@ static WINAPI HRESULT tt_HlinkResolveMonikerForData(ttcom::IMoniker *pimkReferen
                                                     IBindStatusCallback_hl *pibsc, ttcom::IMoniker *pimkBase)
 {
     (void)reserved; (void)cFmtetc; (void)rgFmtetc;
-    if (!pimkReference || !pibc) return E_INVALIDARG_;
+    if (!hl_valid_com(pimkReference) || !hl_valid_com(pibc)) return E_INVALIDARG_;
+    if ((pibsc && !hl_valid_com(pibsc)) || (pimkBase && !hl_valid_com(pimkBase))) return E_INVALIDARG_;
 
     if (pibsc) {
         auto rbsc = api_hl<HRESULT (WINAPI *)(ttcom::IBindCtx *, IBindStatusCallback_hl *, IBindStatusCallback_hl **, DWORD)>("urlmon", "RegisterBindStatusCallback");
@@ -2179,6 +2208,7 @@ static WINAPI HRESULT tt_HlinkParseDisplayName(ttcom::IBindCtx *pibc, const WCHA
     ULONG z = 0;
     memcpy(pcchEaten, &z, sizeof z);
     if (!pwzDisplayName) return E_INVALIDARG_;
+    if (pibc && !hl_valid_com(pibc)) return E_INVALIDARG_;
 
     std::u16string name;
     if (!read_guest_wstr_hl(pwzDisplayName, name) || name.empty()) return E_INVALIDARG_;
@@ -2248,8 +2278,10 @@ static WINAPI HRESULT tt_HlinkGetSpecialReference(ULONG uReference, WCHAR **ppwz
     static const char16_t kMain[] = u"Software\\Microsoft\\Internet Explorer\\Main";
     DWORD bytes = 0;
     LONG r = regget(hkcu, (const WCHAR *)kMain, (const WCHAR *)val_name, 0x00000002 /* RRF_RT_REG_SZ */, nullptr, nullptr, &bytes);
-    if (r != 0 || bytes == 0 || bytes > MAX_HL_STR * sizeof(WCHAR))
-        return (HRESULT)(0x80070000u | (r ? (DWORD)r : 2u));
+    if (r != 0 || bytes == 0 || bytes > MAX_HL_STR * sizeof(WCHAR)) {
+        *ppwzReference = co_dup_u16(u"about:blank");
+        return *ppwzReference ? S_OK : E_OUTOFMEMORY_;
+    }
 
     auto alloc = api_hl<void *(WINAPI *)(SIZE_T)>("ole32", "CoTaskMemAlloc");
     WCHAR *buf = alloc ? (WCHAR *)alloc(bytes + sizeof(WCHAR)) : (WCHAR *)tt_heap_alloc(bytes + sizeof(WCHAR), false);
@@ -2285,24 +2317,21 @@ static WINAPI HRESULT tt_HlinkTranslateURL(const WCHAR *pwzURL, DWORD grfFlags, 
     if (!pwzURL) return E_INVALIDARG_;
 
     std::u16string url;
-    if (!read_guest_wstr_hl(pwzURL, url) || url.empty()) return E_INVALIDARG_;
+    if (!read_guest_wstr_hl(pwzURL, url)) return E_INVALIDARG_;
 
     if (has_url_scheme_hl(url)) return S_FALSE;
+    if (grfFlags & HLTRANSLATEF_DONTAPPLYDEFAULTPREFIX_) return S_FALSE;
 
     std::u16string translated;
     if (is_dos_path_hl(url)) {
         translated = u"file:///";
         for (char16_t c : url) translated.push_back(c == '\\' ? '/' : c);
-    } else if (!(grfFlags & HLTRANSLATEF_DONTAPPLYDEFAULTPREFIX_)) {
-        if (url.size() >= 4 &&
-            (url[0] == 'f' || url[0] == 'F') && (url[1] == 't' || url[1] == 'T') &&
-            (url[2] == 'p' || url[2] == 'P') && url[3] == '.') {
-            translated = u"ftp://" + url;
-        } else {
-            translated = u"http://" + url;
-        }
+    } else if (url.size() >= 4 &&
+               (url[0] == 'f' || url[0] == 'F') && (url[1] == 't' || url[1] == 'T') &&
+               (url[2] == 'p' || url[2] == 'P') && url[3] == '.') {
+        translated = u"ftp://" + url;
     } else {
-        return S_FALSE;
+        translated = u"http://" + url;
     }
 
     *ppwzTranslatedURL = co_dup_u16(translated);

@@ -1452,15 +1452,19 @@ bool read_file_head(const std::u16string &path, std::vector<BYTE> &out, int64_t 
 static WINAPI PDB tt_SdbOpenDatabase(LPCWSTR path, DWORD type)
 {
     if (!path) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    if (type != SDB_PATH_DOS_ && type != SDB_PATH_NT_) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     std::u16string raw_path;
     if (!read_wstr(path, raw_path)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
-    if (raw_path.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (raw_path.empty()) { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return nullptr; }
+    if (type != SDB_PATH_DOS_ && type != SDB_PATH_NT_) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
     std::u16string open_path = normalize_sdb_path(raw_path, type);
     if (open_path.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
 
+    DWORD saved_gle = tt_get_last_error();
     std::vector<BYTE> data;
-    if (!pdb_read_file_from_disk(open_path, data)) return nullptr;
+    if (!pdb_read_file_from_disk(open_path, data)) {
+        if (type == SDB_PATH_NT_) tt_set_last_error(saved_gle);
+        return nullptr;
+    }
 
     PdbEntry entry;
     entry.path = std::move(open_path);
@@ -1474,19 +1478,29 @@ static WINAPI PDB tt_SdbOpenDatabase(LPCWSTR path, DWORD type)
 
 static WINAPI PDB tt_SdbCreateDatabase(LPCWSTR path, DWORD type)
 {
-    if (!path) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    if (type != SDB_PATH_DOS_ && type != SDB_PATH_NT_) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (!path) {
+        /* Win11 26100: NULL path creates an in-memory SDB handle without modifying GLE */
+        DWORD hdr[3] = { 2u, 1u, SDB_MAGIC_ };
+        PdbEntry entry;
+        entry.data.resize(sizeof(hdr));
+        memcpy(entry.data.data(), hdr, sizeof(hdr));
+        entry.for_write = true;
+        return pdb_register(std::move(entry));
+    }
     std::u16string raw_path;
     if (!read_wstr(path, raw_path)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
-    if (raw_path.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (raw_path.empty() || (type != SDB_PATH_DOS_ && type != SDB_PATH_NT_)) {
+        tt_set_last_error(ERROR_PATH_NOT_FOUND);
+        return nullptr;
+    }
     std::u16string open_path = normalize_sdb_path(raw_path, type);
-    if (open_path.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
+    if (open_path.empty()) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return nullptr; }
 
     DWORD hdr[3] = { 2u, 1u, SDB_MAGIC_ };
     std::vector<BYTE> data(sizeof(hdr));
     memcpy(data.data(), hdr, sizeof(hdr));
     if (!pdb_write_file_to_disk(open_path, data)) {
-        tt_set_last_error(29 /* ERROR_WRITE_FAULT */);
+        tt_set_last_error(ERROR_PATH_NOT_FOUND);
         return nullptr;
     }
 
@@ -2325,10 +2339,15 @@ static WINAPI HSDB tt_SdbInitDatabase(DWORD flags, LPCWSTR path)
     std::u16string db_path;
     if (path) {
         if (!read_wstr(path, db_path)) { tt_set_last_error(ERROR_NOACCESS); return nullptr; }
-        if (db_path.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return nullptr; }
-    } else if (flags & HID_DATABASE_FULLPATH_) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
+    }
+    if ((flags & HID_DATABASE_FULLPATH_) && db_path.empty())
         return nullptr;
+    if (!db_path.empty() && !(flags & HID_DATABASE_FULLPATH_)) {
+        DWORD saved = tt_get_last_error();
+        std::vector<BYTE> probe_data;
+        bool ok = pdb_read_file_from_disk(db_path, probe_data);
+        tt_set_last_error(saved);
+        if (!ok) return nullptr;
     }
 
     /* If a real SDB file exists at db_path, load it into main_pdb so matching/queries work */
@@ -4057,16 +4076,14 @@ static WINAPI BOOL tt_ApphelpUpdateCacheEntry(LPCWSTR szPath, HANDLE hFile, BOOL
 
 static WINAPI BOOL tt_SdbGetPermLayerKeys(LPCWSTR path, LPWSTR layers, DWORD *size, DWORD flags)
 {
-    if (!path || !size) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_mem_writable(size, sizeof(DWORD))) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+    if (!path || !size) return FALSE;
+    if (!tt_mem_writable(size, sizeof(DWORD))) return FALSE;
     std::u16string exe_path;
-    if (!read_wstr(path, exe_path)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (exe_path.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (flags == 0 || (flags & ~(GPLK_USER_ | GPLK_MACHINE_))) {
-        tt_set_last_error(ERROR_INVALID_PARAMETER);
-        return FALSE;
-    }
+    if (!read_wstr(path, exe_path)) return FALSE;
+    if (exe_path.empty()) return FALSE;
+    if (flags == 0 || (flags & ~(GPLK_USER_ | GPLK_MACHINE_))) return FALSE;
 
+    DWORD saved_gle = tt_get_last_error();
     std::vector<std::u16string> tokens;
     pthread_mutex_lock(&perm_layer_lock);
     if (flags & GPLK_MACHINE_)
@@ -4077,7 +4094,7 @@ static WINAPI BOOL tt_SdbGetPermLayerKeys(LPCWSTR path, LPWSTR layers, DWORD *si
 
     if (tokens.empty()) {
         store_u32(size, 0);
-        tt_set_last_error(2 /* ERROR_FILE_NOT_FOUND */);
+        tt_set_last_error(saved_gle);
         return FALSE;
     }
 
@@ -4093,48 +4110,52 @@ static WINAPI BOOL tt_SdbGetPermLayerKeys(LPCWSTR path, LPWSTR layers, DWORD *si
     if (!tt_mem_writable(layers, need)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
     store_u32(size, need);
     memcpy(layers, joined.c_str(), need);
+    tt_set_last_error(saved_gle);
     return TRUE;
 }
 
 static WINAPI BOOL tt_SdbSetPermLayerKeys(LPCWSTR path, LPCWSTR layers, BOOL machine)
 {
-    if (!path) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!path) return FALSE;
     std::u16string exe_path;
-    if (!read_wstr(path, exe_path)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (exe_path.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!read_wstr(path, exe_path)) return FALSE;
+    if (exe_path.empty()) return FALSE;
 
     std::vector<std::u16string> tokens;
     if (layers) {
         std::u16string raw_layers;
-        if (!read_wstr(layers, raw_layers)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        if (!read_wstr(layers, raw_layers)) return FALSE;
         split_layer_tokens(raw_layers, tokens);
     }
 
+    DWORD saved_gle = tt_get_last_error();
     pthread_mutex_lock(&perm_layer_lock);
     bool ok = set_perm_layer_keys_locked(exe_path, tokens, machine);
     pthread_mutex_unlock(&perm_layer_lock);
+    tt_set_last_error(saved_gle);
     return ok ? TRUE : FALSE;
 }
 
 static WINAPI BOOL tt_SetPermLayerState(LPCWSTR path, LPCWSTR layer, DWORD flags, BOOL machine, BOOL set)
 {
-    if (!path) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (flags & ~PERM_LAYER_VALID_FLAGS_) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!path) return FALSE;
+    if (flags & ~PERM_LAYER_VALID_FLAGS_) return FALSE;
     std::u16string exe_path, tok;
-    if (!read_wstr(path, exe_path)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
-    if (exe_path.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!read_wstr(path, exe_path)) return FALSE;
+    if (exe_path.empty()) return FALSE;
     if (layer) {
-        if (!read_wstr(layer, tok)) { tt_set_last_error(ERROR_NOACCESS); return FALSE; }
+        if (!read_wstr(layer, tok)) return FALSE;
         for (char16_t c : tok) {
-            if (is_wspace(c)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+            if (is_wspace(c)) return FALSE;
         }
     }
-    if (tok.empty() && flags == 0) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (tok.empty() && flags == 0) return FALSE;
 
     static const struct { DWORD bit; char16_t ch; } signifiers[] = {
         { 0x1u, u'!' }, { 0x2u, u'#' }, { 0x4u, u'~' },
     };
 
+    DWORD saved_gle = tt_get_last_error();
     HANDLE root = machine ? (HANDLE)(ULONG_PTR)0x80000002 : (HANDLE)(ULONG_PTR)0x80000001;
     pthread_mutex_lock(&perm_layer_lock);
     std::vector<std::u16string> tokens;
@@ -4164,6 +4185,7 @@ static WINAPI BOOL tt_SetPermLayerState(LPCWSTR path, LPCWSTR layer, DWORD flags
 
     bool ok = set_perm_layer_keys_locked(exe_path, tokens, machine);
     pthread_mutex_unlock(&perm_layer_lock);
+    tt_set_last_error(saved_gle);
     return ok ? TRUE : FALSE;
 }
 

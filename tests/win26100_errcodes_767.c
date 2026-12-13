@@ -97,7 +97,7 @@ static void test_group1_ordinals_uxtheme(void)
         if (p35)  CHECK(p35() == 0, "uxtheme #35 -> %lu", (unsigned long)p35());
         if (p94)  CHECK(p94() > 0, "uxtheme #94 (GetImmersiveColorSetCount) -> %lu", (unsigned long)p94());
         if (p96)  CHECK(p96(0) == ~0u, "uxtheme #96(0) -> %#x", p96(0));
-        if (p100) CHECK(p100(0) == NULL, "uxtheme #100(0) -> %p", p100(0));
+        if (p100) CHECK(p100(0) != NULL && p100(99999) == NULL, "uxtheme #100(0) -> %p, #100(99999) -> %p", p100(0), p100(99999));
 
         should_dark_t pShouldApps = (should_dark_t)gpa_ord(ux, 132);
         allow_win_t   pAllowWin   = (allow_win_t)gpa_ord(ux, 133);

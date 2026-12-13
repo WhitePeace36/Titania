@@ -1543,7 +1543,9 @@ static WINAPI DWORD tt_DsBindW(const WCHAR *controller, const WCHAR *domain, HAN
     std::u16string ctrl, dom;
     if (!read_wstr_u16(controller, ctrl, 512) || !read_wstr_u16(domain, dom, 512))
         return ERROR_INVALID_PARAMETER;
+    if (!ctrl.empty() && !dom.empty()) return ERROR_INVALID_PARAMETER;
     /* Standalone workstation: no Active Directory Domain Controller available */
+    tt_set_last_error(ERROR_SUCCESS);
     return ERR_NO_SUCH_DOMAIN_;
 }
 
@@ -1554,6 +1556,8 @@ static WINAPI DWORD tt_DsBindA(const char *controller, const char *domain, HANDL
     std::string ctrl, dom;
     if (!read_astr_std(controller, ctrl, 512) || !read_astr_std(domain, dom, 512))
         return ERROR_INVALID_PARAMETER;
+    if (!ctrl.empty() && !dom.empty()) return ERROR_INVALID_PARAMETER;
+    tt_set_last_error(ERROR_SUCCESS);
     return ERR_NO_SUCH_DOMAIN_;
 }
 
@@ -1651,12 +1655,23 @@ static WINAPI DWORD tt_DsMakeSpnA(const char *svc_class, const char *svc_name, c
 static WINAPI DWORD tt_DsClientMakeSpnForTargetServerW(const WCHAR *svc_class, const WCHAR *svc_name,
                                                        DWORD *buflen, WCHAR *buf)
 {
-    if (!svc_class || !svc_name || !buflen || !tt_mem_writable(buflen, sizeof(*buflen)))
+    if (!svc_class || !svc_name || !buflen || !tt_mem_writable(buflen, sizeof(*buflen))) {
+        tt_set_last_error(ERROR_SUCCESS);
         return ERROR_INVALID_PARAMETER;
+    }
     std::u16string cls, name;
-    if (!read_wstr_u16(svc_class, cls, 1024) || !read_wstr_u16(svc_name, name, 1024))
+    if (!read_wstr_u16(svc_class, cls, 1024) || !read_wstr_u16(svc_name, name, 1024)) {
+        tt_set_last_error(ERROR_SUCCESS);
         return ERROR_INVALID_PARAMETER;
-    if (has_slash_or_empty(cls) || name.empty()) return ERROR_INVALID_PARAMETER;
+    }
+    if (name.empty() || name.find(u'\\') != std::u16string::npos || name.find(u':') != std::u16string::npos) {
+        tt_set_last_error(ERROR_SUCCESS);
+        return 1212u /* ERROR_INVALID_DOMAINNAME */;
+    }
+    if (has_slash_or_empty(cls)) {
+        tt_set_last_error(ERROR_SUCCESS);
+        return ERROR_INVALID_PARAMETER;
+    }
 
     std::u16string out = cls + u"/" + name;
     DWORD need = (DWORD)(out.size() + 1);
@@ -1706,8 +1721,10 @@ static WINAPI DWORD tt_DsGetSpnA(DWORD svc_type, const char *svc_class, const ch
         if (inst_ports && !tt_mem_readable(inst_ports, n_inst * sizeof(USHORT))) return ERROR_INVALID_PARAMETER;
         for (USHORT i = 0; i < n_inst; i++) {
             std::string inst;
-            if (inst_names && inst_names[i] && !read_astr_std(inst_names[i], inst, 512))
+            if (inst_names && (!inst_names[i] || !read_astr_std(inst_names[i], inst, 512))) {
+                tt_set_last_error(203u /* ERROR_ENVVAR_NOT_FOUND */);
                 return ERROR_INVALID_PARAMETER;
+            }
             USHORT port = inst_ports ? inst_ports[i] : inst_port;
             DWORD len = 0;
             tt_DsMakeSpnA(cls.c_str(), host.c_str(), inst.empty() ? nullptr : inst.c_str(), port, nullptr, &len, nullptr);
@@ -1776,6 +1793,7 @@ static WINAPI DWORD tt_DsServerRegisterSpnW(DWORD operation, const WCHAR *svc_cl
     std::u16string cls, dn;
     if (!svc_class || !read_wstr_u16(svc_class, cls, 512) || cls.empty()) return ERROR_INVALID_PARAMETER;
     if (!read_wstr_u16(user_dn, dn, 1024)) return ERROR_INVALID_PARAMETER;
+    tt_set_last_error(ERROR_SUCCESS);
     return ERR_NO_SUCH_DOMAIN_;
 }
 
@@ -1785,6 +1803,7 @@ static WINAPI DWORD tt_DsServerRegisterSpnA(DWORD operation, const char *svc_cla
     std::string cls, dn;
     if (!svc_class || !read_astr_std(svc_class, cls, 512) || cls.empty()) return ERROR_INVALID_PARAMETER;
     if (!read_astr_std(user_dn, dn, 1024)) return ERROR_INVALID_PARAMETER;
+    tt_set_last_error(ERROR_SUCCESS);
     return ERR_NO_SUCH_DOMAIN_;
 }
 
@@ -1860,7 +1879,7 @@ static WINAPI DWORD tt_DsCrackNamesW(HANDLE hDS, DWORD flags, DWORD offered, DWO
     if (!ppResult || !tt_mem_writable(ppResult, sizeof(*ppResult))) return ERROR_INVALID_PARAMETER;
     *ppResult = nullptr;
     if (!(flags & DS_NAME_FLAG_SYNTACTICAL_) && !hDS) return ERROR_INVALID_HANDLE;
-    if (cNames > 1024 || (cNames && (!rpNames || !tt_mem_readable(rpNames, cNames * sizeof(WCHAR *)))))
+    if (!cNames || cNames > 1024 || !rpNames || !tt_mem_readable(rpNames, cNames * sizeof(WCHAR *)))
         return ERROR_INVALID_PARAMETER;
 
     struct Item { DWORD st; std::u16string dom; std::u16string name; };
@@ -1920,7 +1939,7 @@ static WINAPI DWORD tt_DsCrackNamesA(HANDLE hDS, DWORD flags, DWORD offered, DWO
     if (!ppResult || !tt_mem_writable(ppResult, sizeof(*ppResult))) return ERROR_INVALID_PARAMETER;
     *ppResult = nullptr;
     if (!(flags & DS_NAME_FLAG_SYNTACTICAL_) && !hDS) return ERROR_INVALID_HANDLE;
-    if (cNames > 1024 || (cNames && (!rpNames || !tt_mem_readable(rpNames, cNames * sizeof(char *)))))
+    if (!cNames || cNames > 1024 || !rpNames || !tt_mem_readable(rpNames, cNames * sizeof(char *)))
         return ERROR_INVALID_PARAMETER;
 
     struct Item { DWORD st; std::string dom; std::string name; };
@@ -1928,7 +1947,8 @@ static WINAPI DWORD tt_DsCrackNamesA(HANDLE hDS, DWORD flags, DWORD offered, DWO
     size_t str_bytes = 0;
     for (DWORD i = 0; i < cNames; i++) {
         std::string in_a;
-        if (!rpNames[i] || !read_astr_std(rpNames[i], in_a, 1024)) return ERROR_INVALID_PARAMETER;
+        if (!rpNames[i] || !read_astr_std(rpNames[i], in_a, 1024))
+            return ERROR_INVALID_PARAMETER;
         std::u16string d_w, n_w;
         items[i].st = (flags & DS_NAME_FLAG_SYNTACTICAL_)
             ? crack_single_name_u16(offered, desired, acp_to_u16(in_a), d_w, n_w)

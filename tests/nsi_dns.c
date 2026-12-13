@@ -214,7 +214,7 @@ static void test_nsi(NET_LUID *lo_luid_out, DWORD *lo_idx_out)
         fnFree(k2, rw2, NULL, NULL);
 
         void *ek = (void *)(ULONG_PTR)0xdeadbeef;
-        CHECK(fnAlloc(1, &MOD_BAD, 0, &ek, sizeof(NET_LUID), NULL, 0, NULL, 0, NULL, 0, &c2, 0) == ERROR_INVALID_PARAMETER);
+        CHECK(fnAlloc(1, &MOD_BAD, 0, &ek, sizeof(NET_LUID), NULL, 0, NULL, 0, NULL, 0, &c2, 0) == ERROR_NOT_SUPPORTED);
         CHECK(ek == NULL);
     }
 
@@ -256,7 +256,7 @@ static void test_nsi(NET_LUID *lo_luid_out, DWORD *lo_idx_out)
     /* Bounds & overflow validation on NsiGetParameter (including x64 upper-32-bit param_type truncation check) */
     CHECK(fnGetParam(1, &MOD_NDIS, 0, &lo_luid, sizeof lo_luid, 2, &got_idx, 4, 0xFFFFFFFCu) == ERROR_INVALID_PARAMETER);
     CHECK(fnGetParam(1, &MOD_NDIS, 0, &lo_luid, sizeof lo_luid, 9, &got_idx, 4, 0) == ERROR_INVALID_PARAMETER);
-    CHECK(fnGetParam(1, &MOD_BAD, 0, &lo_luid, sizeof lo_luid, 2, &got_idx, 4, 0) == ERROR_INVALID_PARAMETER);
+    CHECK(fnGetParam(1, &MOD_BAD, 0, &lo_luid, sizeof lo_luid, 2, &got_idx, 4, 0) == ERROR_NOT_SUPPORTED);
 #ifdef _WIN64
     {
         struct my_nsi_get_param_ex bad_pex = pex;

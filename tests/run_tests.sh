@@ -2047,6 +2047,7 @@ run "wave_872 (Wave 872: Win11 26100 matrix error-code, GLE & crash parity for w
 run "wave_869 (Wave 869: Win26100 Matrix error-code parity for oleaut32/shell32/windows.storage/usp10/spoolss/rpcrt4 + Oracle p7 IOCP/Job xproc dup & p16 Ldr LastStatusValue)" "WAVE_869 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_869.exe
 run "wave_873 (Wave 873: Win11 26100 matrix error-code, GLE & crash parity for propsys, schannel, wic, atl, imagehlp, uiautomation, bluetoothapis, psapi, wevtapi, userenv + wmi ETW)" "WAVE_873 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_873.exe
 run "wave_874 (Wave 874: Win11 26100 matrix parity for combase, bcrypt, wsock32, ws2_32_ws1, mspatcha, snmpapi, gdiplus, mf, version, lz32)" "WAVE_874 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_874.exe
+run "wave_876 (Wave 876: Win11 26100 Matrix OK->OK & OK->EXC parity across 18 disjoint satellite DLLs)" "WAVE_876 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_876.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

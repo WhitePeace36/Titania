@@ -500,7 +500,7 @@ static void test_snmp_net_dlls(void)
         DWORD st = 99;
         CHECK(((pfn_GNCS)GetProcAddress(hClus, "GetNodeClusterState"))(NULL, &st) == ERROR_SUCCESS && st == 0, "clusapi GetNodeClusterState");
         SetLastError(0);
-        CHECK(((pfn_OC)GetProcAddress(hClus, "OpenCluster"))(NULL) == NULL && GetLastError() == ERROR_SERVICE_NOT_ACTIVE, "clusapi OpenCluster");
+        CHECK(((pfn_OC)GetProcAddress(hClus, "OpenCluster"))(NULL) == NULL && GetLastError() == 1753u /* EPT_S_NOT_REGISTERED */, "clusapi OpenCluster");
     }
 
     /* ndfapi.dll */

@@ -324,12 +324,18 @@ static void test_group1_ntdll_kernelbase(void)
         CHECK(st == ST_INVALID_PARAMETER || st == ST_SUCCESS,
               "NtQueueApcThreadEx(NULL fn) got 0x%08lx", (unsigned long)st);
 
-        /* Special user APC (reserve == (HANDLE)1) */
+        /* Special user APC (reserve == (HANDLE)1): supported on x64, STATUS_NOT_SUPPORTED on WoW64/i386 */
         g_apc_ran = 0;
         st = pQApcEx(GetCurrentThread(), (HANDLE)(uintptr_t)1, (void *)test_apc_cb, 0x749Au, 0, 0);
+#ifdef _WIN64
         CHECK(st == ST_SUCCESS, "NtQueueApcThreadEx(special) got 0x%08lx", (unsigned long)st);
         SleepEx(10, TRUE);
         CHECK(g_apc_ran == 1, "NtQueueApcThreadEx(special) callback ran %ld times", (long)g_apc_ran);
+#else
+        CHECK(st == (NTSTATUS)0xC00000BBu, "NtQueueApcThreadEx(special x86) got 0x%08lx", (unsigned long)st);
+        SleepEx(10, TRUE);
+        CHECK(g_apc_ran == 0, "NtQueueApcThreadEx(special x86) callback ran %ld times", (long)g_apc_ran);
+#endif
     }
 
     /* 1e. ConvertAuxiliaryCounterToPerformanceCounter / ConvertPerformanceCounterToAuxiliaryCounter */

@@ -3667,17 +3667,28 @@ static HRESULT WINAPI tt_msctf_DllUnregisterServer(void) { return S_OK; }
 
 static HRESULT WINAPI tt_TF_CreateThreadMgr(ITfThreadMgr_ **pptim)
 {
-    return get_or_create_thread_mgr(true, IID_ITfThreadMgr_, (void **)pptim);
+    HRESULT hr = get_or_create_thread_mgr(true, IID_ITfThreadMgr_, (void **)pptim);
+    if (hr == S_OK) tt_set_last_error(ERROR_SUCCESS);
+    return hr;
 }
 
 static HRESULT WINAPI tt_TF_GetThreadMgr(ITfThreadMgr_ **pptim)
 {
-    return get_or_create_thread_mgr(false, IID_ITfThreadMgr_, (void **)pptim);
+    if (!pptim || !tt_mem_writable(pptim, sizeof(void *))) {
+        tt_set_last_error(ERROR_SUCCESS);
+        return E_INVALIDARG;
+    }
+    HRESULT hr = get_or_create_thread_mgr(false, IID_ITfThreadMgr_, (void **)pptim);
+    if (hr == S_OK) tt_set_last_error(ERROR_SUCCESS);
+    return hr;
 }
 
 static HRESULT WINAPI tt_TF_CreateInputProcessorProfiles(ITfInputProcessorProfiles_ **ppipr)
 {
-    return create_input_processor_profiles(IID_ITfInputProcessorProfiles_, (void **)ppipr);
+    if (!ppipr || !tt_mem_writable(ppipr, sizeof(void *))) return E_INVALIDARG;
+    HRESULT hr = create_input_processor_profiles(IID_ITfInputProcessorProfiles_, (void **)ppipr);
+    if (hr == S_OK) tt_set_last_error(ERROR_SUCCESS);
+    return hr;
 }
 
 static HRESULT WINAPI tt_TF_CreateCategoryMgr(ITfCategoryMgr_ **ppcat)
@@ -3692,12 +3703,18 @@ static HRESULT WINAPI tt_TF_CreateDisplayAttributeMgr(ITfDisplayAttributeMgr_ **
 
 static HRESULT WINAPI tt_TF_CreateLangBarMgr(ITfLangBarMgr_ **pppbm)
 {
-    return create_langbar_mgr(IID_ITfLangBarMgr_, (void **)pppbm);
+    if (!pppbm || !tt_mem_writable(pppbm, sizeof(void *))) return E_INVALIDARG;
+    HRESULT hr = create_langbar_mgr(IID_ITfLangBarMgr_, (void **)pppbm);
+    if (hr == S_OK) tt_set_last_error(ERROR_SUCCESS);
+    return hr;
 }
 
 static HRESULT WINAPI tt_TF_CreateLangBarItemMgr(ITfLangBarItemMgr_ **pplbim)
 {
-    return create_langbar_item_mgr(IID_ITfLangBarItemMgr_, (void **)pplbim);
+    if (!pplbim || !tt_mem_writable(pplbim, sizeof(void *))) return E_INVALIDARG;
+    HRESULT hr = create_langbar_item_mgr(IID_ITfLangBarItemMgr_, (void **)pplbim);
+    if (hr == S_OK) tt_set_last_error(ERROR_SUCCESS);
+    return hr;
 }
 
 static HRESULT WINAPI tt_TF_GetGlobalCompartment(ITfCompartmentMgr_ **ppcomp)
@@ -3716,9 +3733,20 @@ static HANDLE WINAPI tt_TF_CreateCicLoadMutex(BOOL *pfWinLogon)
     return fn ? fn(nullptr, FALSE, nullptr) : nullptr;
 }
 
+static bool msctf_is_window(HWND hwnd)
+{
+    if (!hwnd) return false;
+    static void *s_isw;
+    auto fn = (BOOL (WINAPI *)(HWND))tt_cached_builtin(&s_isw, "user32", "IsWindow");
+    return fn ? fn(hwnd) != 0 : true;
+}
+
 static HRESULT WINAPI tt_SetInputScope(HWND hwnd, DWORD inputscope)
 {
-    if (!hwnd) return E_INVALIDARG;
+    if (!msctf_is_window(hwnd)) {
+        tt_set_last_error(1400u /* ERROR_INVALID_WINDOW_HANDLE */);
+        return E_INVALIDARG;
+    }
     InputScopeData d;
     d.scopes.push_back(inputscope);
     pthread_mutex_lock(&g_scope_lock);
@@ -3731,7 +3759,10 @@ static HRESULT WINAPI tt_SetInputScopes(HWND hwnd, const DWORD *pInputScopes, UI
                                         WCHAR **ppszPhraseList, UINT cPhrases,
                                         WCHAR *pszRegExp, WCHAR *pszSRGS)
 {
-    if (!hwnd) return E_INVALIDARG;
+    if (!msctf_is_window(hwnd)) {
+        tt_set_last_error(1400u /* ERROR_INVALID_WINDOW_HANDLE */);
+        return E_INVALIDARG;
+    }
     if (cInputScopes > 1024 || cPhrases > 4096) return E_INVALIDARG;
     if (cInputScopes > 0) {
         size_t bytes = 0;

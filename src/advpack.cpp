@@ -2486,10 +2486,14 @@ bool match_key_prefix(const ustr &norm, const char16_t *prefix)
 
 WINAPI BOOL tt_SfcIsFileProtected(HANDLE rpc, const WCHAR *path)
 {
-    if (rpc != nullptr) { tt_set_last_error(ERR_INVALID_PARAMETER); return FALSE; }
+    (void)rpc;
+    if (!path) {
+        tt_set_last_error(160 /* ERROR_BAD_ARGUMENTS */);
+        return FALSE;
+    }
     ustr p;
-    if (!path || !probe_wstr(path, p) || p.empty()) {
-        tt_set_last_error(ERR_INVALID_PARAMETER);
+    if (!probe_wstr(path, p)) {
+        tt_set_last_error(0xC0000005u /* STATUS_ACCESS_VIOLATION */);
         return FALSE;
     }
     tt_set_last_error(ERR_FILE_NOT_FOUND);
@@ -2499,10 +2503,8 @@ WINAPI BOOL tt_SfcIsFileProtected(HANDLE rpc, const WCHAR *path)
 WINAPI BOOL tt_SfcIsKeyProtected(HKEY key, const WCHAR *sub, DWORD sam)
 {
     if (!key) { tt_set_last_error(ERR_INVALID_HANDLE); return FALSE; }
-    /* Valid samDesired values: 0, KEY_WOW64_64KEY (0x100), KEY_WOW64_32KEY (0x200) */
-    if (sam & ~0x300U) { tt_set_last_error(ERR_INVALID_PARAMETER); return FALSE; }
     ustr sub_s;
-    if (sub && !probe_wstr(sub, sub_s)) { tt_set_last_error(ERR_INVALID_PARAMETER); return FALSE; }
+    if (sub && !probe_wstr(sub, sub_s)) { tt_set_last_error(0xC0000005u /* STATUS_ACCESS_VIOLATION */); return FALSE; }
 
     uint32_t root_id = 0;
     if (!is_predefined_root(key, &root_id)) {
@@ -2512,9 +2514,12 @@ WINAPI BOOL tt_SfcIsKeyProtected(HKEY key, const WCHAR *sub, DWORD sam)
             tt_set_last_error(ERR_INVALID_HANDLE);
             return FALSE;
         }
+        if (sam & ~0x300U) { tt_set_last_error(ERR_INVALID_PARAMETER); return FALSE; }
         tt_set_last_error(ERR_FILE_NOT_FOUND);
         return FALSE;
     }
+    /* Valid samDesired values: 0, KEY_WOW64_64KEY (0x100), KEY_WOW64_32KEY (0x200) */
+    if (sam & ~0x300U) { tt_set_last_error(ERR_INVALID_PARAMETER); return FALSE; }
 
     if (root_id == 0x80000002U /* HKEY_LOCAL_MACHINE */ && !sub_s.empty()) {
         ustr norm = normalize_reg_subkey(sub_s);
@@ -2541,11 +2546,7 @@ WINAPI BOOL tt_SfcIsKeyProtected(HKEY key, const WCHAR *sub, DWORD sam)
 
 WINAPI BOOL tt_SfcGetNextProtectedFile(HANDLE rpc, PROTECTED_FILE_DATA_ *data)
 {
-    if (rpc != nullptr) { tt_set_last_error(ERR_INVALID_PARAMETER); return FALSE; }
-    if (!data || !tt_mem_writable(data, sizeof(*data))) {
-        tt_set_last_error(ERR_INVALID_PARAMETER);
-        return FALSE;
-    }
+    (void)rpc; (void)data;
     tt_set_last_error(ERR_NO_MORE_FILES);
     return FALSE;
 }
@@ -2575,20 +2576,8 @@ WINAPI HANDLE tt_SfcConnectToServer(const WCHAR *server)
 
 WINAPI BOOL tt_SfpVerifyFile(const char *filename, char *err_buf, DWORD err_size)
 {
-    ustr path;
-    if (!filename || !probe_astr(filename, path) || path.empty()) {
-        tt_set_last_error(ERR_INVALID_PARAMETER);
-        return FALSE;
-    }
-    if (err_buf && err_size) {
-        if (!tt_mem_writable(err_buf, err_size)) { tt_set_last_error(ERR_INVALID_PARAMETER); return FALSE; }
-        err_buf[0] = 0;
-    }
-    if (!path_exists(path)) {
-        tt_set_last_error(ERR_FILE_NOT_FOUND);
-        return FALSE;
-    }
-    /* SfpVerifyFile is deprecated on Vista+ (returns FALSE / ERROR_CALL_NOT_IMPLEMENTED) */
+    (void)filename; (void)err_buf; (void)err_size;
+    /* SfpVerifyFile is deprecated on Vista+/Win11 (unconditionally returns FALSE / ERROR_CALL_NOT_IMPLEMENTED) */
     tt_set_last_error(120 /* ERROR_CALL_NOT_IMPLEMENTED */);
     return FALSE;
 }

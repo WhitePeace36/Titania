@@ -582,7 +582,8 @@ static void test_msctf(void)
     }
 
     /* Per-HWND InputScope: SetInputScope, SetInputScopes, SetInputScopeXML, TF_GetInputScope */
-    HWND scope_hwnd = (HWND)(uintptr_t)0x56780;
+    HWND scope_hwnd = CreateWindowExW(0, L"STATIC", L"msctf_scope", 0, 0, 0, 10, 10, NULL, NULL, NULL, NULL);
+    CHECK(scope_hwnd != NULL);
     CHECK(pSetInputScope(scope_hwnd, IS_EMAIL_SMTPEMAILADDRESS) == S_OK);
     ITfInputScope *isObj = NULL;
     CHECK(pTF_GetInputScope(scope_hwnd, &isObj) == S_OK && isObj != NULL);

@@ -23,6 +23,7 @@
 #include "mf_ffmpeg.h"
 #include "istream.h"
 #include <pthread.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <algorithm>
 #include <deque>
@@ -2584,16 +2585,20 @@ public:
 
 static WINAPI HRESULT tt_WMCreateSyncReader(tt::IUnknown *, DWORD, IWMSyncReader_ **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = new (std::nothrow) SyncReader;
-    return *out ? S_OK : E_OUTOFMEMORY;
+    if (!*out) return E_OUTOFMEMORY;
+    tt_set_last_error(ERROR_SUCCESS);
+    return S_OK;
 }
 static WINAPI HRESULT tt_WMCreateSyncReaderPriv(IWMSyncReader_ **out) { return tt_WMCreateSyncReader(nullptr, 0, out); }
 static WINAPI HRESULT tt_WMCreateReader(tt::IUnknown *, DWORD, IWMReader_ **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = new (std::nothrow) AsyncReader;
-    return *out ? S_OK : E_OUTOFMEMORY;
+    if (!*out) return E_OUTOFMEMORY;
+    tt_set_last_error(ERROR_SUCCESS);
+    return S_OK;
 }
 static WINAPI HRESULT tt_WMCreateReaderPriv(IWMReader_ **out) { return tt_WMCreateReader(nullptr, 0, out); }
 static WINAPI HRESULT tt_WMCreateProfileManager(IWMProfileManager_ **out)
@@ -2604,7 +2609,7 @@ static WINAPI HRESULT tt_WMCreateProfileManager(IWMProfileManager_ **out)
 }
 static WINAPI HRESULT tt_WMCreateEditor(IWMMetadataEditor_ **out)
 {
-    if (!out) return E_INVALIDARG;
+    if (!out || !tt_mem_writable(out, sizeof(*out))) return E_POINTER;
     *out = new (std::nothrow) Editor;
     return *out ? S_OK : E_OUTOFMEMORY;
 }
@@ -2612,37 +2617,62 @@ static WINAPI HRESULT tt_WMCreateWriter(tt::IUnknown *, IWMWriter_ **out)
 {
     if (!out || !tt_mem_writable(out, sizeof(*out))) return E_INVALIDARG;
     *out = new (std::nothrow) Writer;
-    return *out ? S_OK : E_OUTOFMEMORY;
+    if (!*out) return E_OUTOFMEMORY;
+    tt_set_last_error(ERROR_SUCCESS);
+    return S_OK;
 }
 static WINAPI HRESULT tt_WMCreateWriterPriv(IWMWriter_ **out) { return tt_WMCreateWriter(nullptr, out); }
 static WINAPI HRESULT tt_WMCreateIndexer(void **out) { if (!out) return E_INVALIDARG; *out = nullptr; return E_NOTIMPL; }
 static WINAPI HRESULT tt_WMCreateWriterFileSink(void **out) { if (!out) return E_INVALIDARG; *out = nullptr; return E_NOTIMPL; }
 static WINAPI HRESULT tt_WMCreateWriterNetworkSink(void **out) { if (!out) return E_INVALIDARG; *out = nullptr; return E_NOTIMPL; }
 static WINAPI HRESULT tt_WMCreateWriterPushSink(void **out) { if (!out) return E_INVALIDARG; *out = nullptr; return E_NOTIMPL; }
-static WINAPI HRESULT tt_WMCreateBackupRestorer(tt::IUnknown *cb, void **out)
+static WINAPI HRESULT tt_WMCreateBackupRestorer(tt::IUnknown *, void **)
 {
-    if (!cb || !out || !tt_mem_writable(out, sizeof(void *))) return E_INVALIDARG;
-    *out = nullptr;
-    return E_NOTIMPL;
+    return (HRESULT)0xC00D271Du; /* NS_E_DRM_INVALID_APPLICATION (Win10/11) */
 }
 static WINAPI HRESULT tt_WMCreateBackupRestorerPrivate(tt::IUnknown *cb, void **out)
 {
     return tt_WMCreateBackupRestorer(cb, out);
 }
-/* no DRM: nothing is protected */
+/* no DRM: nothing is protected, but empty/missing-path checks match Win11 26100 */
 static WINAPI HRESULT tt_WMIsContentProtected(const WCHAR *path, BOOL *prot)
 {
-    if (!path || !prot) return E_INVALIDARG;
+    if (!path || !prot || !tt_mem_writable(prot, sizeof(*prot))) return E_INVALIDARG;
     *prot = 0;
+    size_t plen = 0;
+    if (!tt_safe_cwcsnlen(path, 32768, &plen)) return E_INVALIDARG;
+    if (plen == 0) {
+        tt_set_last_error(ERROR_PATH_NOT_FOUND);
+        return (HRESULT)0x80070003u;
+    }
+    bool has_dir = false;
+    for (size_t i = 0; i < plen; i++) {
+        if (path[i] == '\\' || path[i] == '/' || path[i] == ':') { has_dir = true; break; }
+    }
+    if (has_dir) {
+        std::string u8 = tt::U8(path).c_str();
+        char *ux = tt_win_to_unix(u8.c_str());
+        bool exists = false;
+        if (ux) {
+            struct stat st;
+            exists = (stat(ux, &st) == 0);
+            free(ux);
+        }
+        if (!exists) {
+            tt_set_last_error(ERROR_PATH_NOT_FOUND);
+            return (HRESULT)0x80070003u;
+        }
+    }
     return S_FALSE;
 }
-/* S_OK when the URL names a file type the readers open (any ".ext" in it, query strings included) */
+/* S_OK when the URL has no extension or names a supported media extension (Win11 26100) */
 static WINAPI HRESULT tt_WMCheckURLExtension(const WCHAR *url)
 {
     if (!url) return E_INVALIDARG;
     static const char *const exts[] = { "asf", "wma", "wmv", "wm", "asx", "wax", "wvx", "wmx", "wpl", "dvr-ms", "wmd", "mp3", nullptr };
     std::string u = tt::U8(url).c_str();
     for (char &c : u) c = (char)tolower((unsigned char)c);
+    if (u.find('.') == std::string::npos) return S_OK;
     for (size_t p = u.find('.'); p != std::string::npos; p = u.find('.', p + 1)) {
         size_t e = p + 1;
         while (e < u.size() && (isalnum((unsigned char)u[e]) || u[e] == '-')) e++;
@@ -2653,7 +2683,7 @@ static WINAPI HRESULT tt_WMCheckURLExtension(const WCHAR *url)
 }
 static WINAPI HRESULT tt_WMCheckURLScheme(const WCHAR *scheme)
 {
-    if (!scheme) return E_INVALIDARG;
+    if (!scheme) return NS_E_INVALID_NAME;
     static const char *const ok[] = { "http", "https", "mms", "mmsu", "mmst", "rtsp", "rtspu", "rtspt", "file", nullptr };
     std::string s = tt::U8(scheme).c_str();
     for (char &c : s) c = (char)tolower((unsigned char)c);

@@ -891,29 +891,26 @@ static WINAPI HRESULT tt_RegisterOutputCallbackInteractionContext(
 static WINAPI HRESULT tt_SetInteractionConfigurationInteractionContext(
     HANDLE interactionContext, UINT32 configurationCount, const INTERACTION_CONTEXT_CONFIGURATION_ *configuration)
 {
-    InteractionContext *ctx = acquire_ctx(interactionContext);
-    if (!ctx) return E_HANDLE_;
-
-    if (configurationCount == 0 || configurationCount > 64) { ctx->release(); return E_INVALIDARG_; }
-    if (!configuration) { ctx->release(); return E_POINTER_; }
+    if (!interactionContext) return E_HANDLE_;
+    if (configurationCount == 0 || configurationCount > 64) return E_INVALIDARG_;
+    if (!configuration) return E_POINTER_;
 
     size_t bytes = 0;
     if (__builtin_mul_overflow((size_t)configurationCount, sizeof(INTERACTION_CONTEXT_CONFIGURATION_), &bytes) ||
-        !tt_mem_readable(configuration, bytes)) {
-        ctx->release();
+        !tt_mem_readable(configuration, bytes))
         return E_POINTER_;
-    }
 
     std::vector<INTERACTION_CONTEXT_CONFIGURATION_> copy(configurationCount);
     memcpy(copy.data(), configuration, bytes);
 
     for (UINT32 i = 0; i < configurationCount; ++i) {
         if (copy[i].interactionId == INTERACTION_ID_NONE_ ||
-            copy[i].interactionId > INTERACTION_ID_CROSS_SLIDE_) {
-            ctx->release();
+            copy[i].interactionId > INTERACTION_ID_CROSS_SLIDE_)
             return E_INVALIDARG_;
-        }
     }
+
+    InteractionContext *ctx = acquire_ctx(interactionContext);
+    if (!ctx) return E_HANDLE_;
 
     pthread_mutex_lock(&ctx->lock);
     for (UINT32 i = 0; i < configurationCount; ++i)
@@ -927,30 +924,27 @@ static WINAPI HRESULT tt_SetInteractionConfigurationInteractionContext(
 static WINAPI HRESULT tt_GetInteractionConfigurationInteractionContext(
     HANDLE interactionContext, UINT32 configurationCount, INTERACTION_CONTEXT_CONFIGURATION_ *configuration)
 {
-    InteractionContext *ctx = acquire_ctx(interactionContext);
-    if (!ctx) return E_HANDLE_;
-
-    if (configurationCount == 0) { ctx->release(); return S_OK_; }
-    if (!configuration) { ctx->release(); return E_POINTER_; }
-    if (configurationCount > 64) { ctx->release(); return E_INVALIDARG_; }
+    if (!interactionContext) return E_HANDLE_;
+    if (configurationCount == 0) return S_OK_;
+    if (!configuration) return E_POINTER_;
+    if (configurationCount > 64) return E_INVALIDARG_;
 
     size_t bytes = 0;
     if (__builtin_mul_overflow((size_t)configurationCount, sizeof(INTERACTION_CONTEXT_CONFIGURATION_), &bytes) ||
-        !tt_mem_readable(configuration, bytes) || !tt_mem_writable(configuration, bytes)) {
-        ctx->release();
+        !tt_mem_readable(configuration, bytes) || !tt_mem_writable(configuration, bytes))
         return E_POINTER_;
-    }
 
     std::vector<INTERACTION_CONTEXT_CONFIGURATION_> copy(configurationCount);
     memcpy(copy.data(), configuration, bytes);
 
     for (UINT32 i = 0; i < configurationCount; ++i) {
         if (copy[i].interactionId == INTERACTION_ID_NONE_ ||
-            copy[i].interactionId > INTERACTION_ID_CROSS_SLIDE_) {
-            ctx->release();
+            copy[i].interactionId > INTERACTION_ID_CROSS_SLIDE_)
             return E_INVALIDARG_;
-        }
     }
+
+    InteractionContext *ctx = acquire_ctx(interactionContext);
+    if (!ctx) return E_HANDLE_;
 
     pthread_mutex_lock(&ctx->lock);
     for (UINT32 i = 0; i < configurationCount; ++i)
@@ -965,55 +959,53 @@ static WINAPI HRESULT tt_GetInteractionConfigurationInteractionContext(
 static WINAPI HRESULT tt_SetPropertyInteractionContext(
     HANDLE interactionContext, UINT32 contextProperty, UINT32 value)
 {
+    if (!interactionContext) return E_HANDLE_;
+    if ((contextProperty != PROP_MEASUREMENT_UNITS_ &&
+         contextProperty != PROP_INTERACTION_UI_FEEDBACK_ &&
+         contextProperty != PROP_FILTER_POINTERS_) ||
+        value > 1u)
+        return E_INVALIDARG_;
+
     InteractionContext *ctx = acquire_ctx(interactionContext);
     if (!ctx) return E_HANDLE_;
 
-    HRESULT hr = S_OK_;
     pthread_mutex_lock(&ctx->lock);
     switch (contextProperty) {
-    case PROP_MEASUREMENT_UNITS_:
-        if (value > 1u) hr = E_INVALIDARG_;
-        else ctx->measurement_units = value;
-        break;
-    case PROP_INTERACTION_UI_FEEDBACK_:
-        if (value > 1u) hr = E_INVALIDARG_;
-        else ctx->ui_feedback = value;
-        break;
-    case PROP_FILTER_POINTERS_:
-        if (value > 1u) hr = E_INVALIDARG_;
-        else ctx->filter_pointers = value;
-        break;
-    default:
-        hr = E_INVALIDARG_;
-        break;
+    case PROP_MEASUREMENT_UNITS_:       ctx->measurement_units = value; break;
+    case PROP_INTERACTION_UI_FEEDBACK_: ctx->ui_feedback = value; break;
+    case PROP_FILTER_POINTERS_:         ctx->filter_pointers = value; break;
     }
     pthread_mutex_unlock(&ctx->lock);
 
     ctx->release();
-    return hr;
+    return S_OK_;
 }
 
 static WINAPI HRESULT tt_GetPropertyInteractionContext(
     HANDLE interactionContext, UINT32 contextProperty, UINT32 *value)
 {
+    if (!interactionContext) return E_HANDLE_;
+    if (contextProperty != PROP_MEASUREMENT_UNITS_ &&
+        contextProperty != PROP_INTERACTION_UI_FEEDBACK_ &&
+        contextProperty != PROP_FILTER_POINTERS_)
+        return E_INVALIDARG_;
+    if (!value || !tt_mem_writable(value, sizeof *value)) return E_POINTER_;
+
     InteractionContext *ctx = acquire_ctx(interactionContext);
     if (!ctx) return E_HANDLE_;
-    if (!value || !tt_mem_writable(value, sizeof *value)) { ctx->release(); return E_POINTER_; }
 
     UINT32 out = 0;
-    HRESULT hr = S_OK_;
     pthread_mutex_lock(&ctx->lock);
     switch (contextProperty) {
     case PROP_MEASUREMENT_UNITS_:       out = ctx->measurement_units; break;
     case PROP_INTERACTION_UI_FEEDBACK_: out = ctx->ui_feedback; break;
     case PROP_FILTER_POINTERS_:         out = ctx->filter_pointers; break;
-    default: hr = E_INVALIDARG_; break;
     }
     pthread_mutex_unlock(&ctx->lock);
 
-    if (hr == S_OK_) memcpy(value, &out, sizeof out);
+    memcpy(value, &out, sizeof out);
     ctx->release();
-    return hr;
+    return S_OK_;
 }
 
 static WINAPI HRESULT tt_SetInertiaParameterInteractionContext(
@@ -1282,21 +1274,24 @@ static WINAPI HRESULT tt_RemovePointerInteractionContext(HANDLE interactionConte
 static WINAPI HRESULT tt_BufferPointerPacketsInteractionContext(
     HANDLE interactionContext, UINT32 entriesCount, const POINTER_INFO_ *pointerInfo)
 {
-    InteractionContext *ctx = acquire_ctx(interactionContext);
-    if (!ctx) return E_HANDLE_;
-    if (entriesCount == 0) { ctx->release(); return E_INVALIDARG_; }
-    if (!pointerInfo) { ctx->release(); return E_POINTER_; }
-    if (entriesCount > MAX_FRAME_ENTRIES) { ctx->release(); return E_INVALIDARG_; }
+    if (!interactionContext) return E_HANDLE_;
+    if (entriesCount == 0) return E_INVALIDARG_;
+    if (!pointerInfo) return E_POINTER_;
+    if (entriesCount > MAX_FRAME_ENTRIES) return (HRESULT)0x80400005u;
 
     size_t bytes = 0;
     if (__builtin_mul_overflow((size_t)entriesCount, sizeof(POINTER_INFO_), &bytes) ||
-        !tt_mem_readable(pointerInfo, bytes)) {
-        ctx->release();
+        !tt_mem_readable(pointerInfo, bytes))
         return E_POINTER_;
-    }
 
     std::vector<POINTER_INFO_> copy(entriesCount);
     memcpy(copy.data(), pointerInfo, bytes);
+    for (UINT32 i = 0; i < entriesCount; ++i) {
+        if (copy[i].pointerType > 5u) return (HRESULT)0x80400005u;
+    }
+
+    InteractionContext *ctx = acquire_ctx(interactionContext);
+    if (!ctx) return E_HANDLE_;
 
     HRESULT hr = S_OK_;
     pthread_mutex_lock(&ctx->lock);

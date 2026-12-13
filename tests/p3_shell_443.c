@@ -514,7 +514,7 @@ static void test_shcore(void)
     CHECK(fnRegEv && fnUnregEv, "RegisterScaleChangeEvent/Unregister");
     if (fnRegEv && fnUnregEv) {
         DWORD_PTR c1 = 0;
-        CHECK(fnRegEv(NULL, &c1) == E_INVALIDARG, "NULL event");
+        CHECK(fnRegEv(NULL, &c1) == HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE), "NULL event");
         HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
         CHECK(fnRegEv(ev, NULL) == E_POINTER, "NULL cookie");
         CHECK(fnRegEv(ev, &c1) == S_OK && c1 != 0, "RegisterScaleChangeEvent");

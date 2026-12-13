@@ -950,10 +950,16 @@ static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
     if (!dest || !szCabName) return (LONG)0x80070057; /* E_INVALIDARG */
     if (!tt_mem_writable(dest, sizeof(SESSION_))) return (LONG)0x80070057;
     size_t cab_len = 0;
-    if (!tt_safe_strnlen(szCabName, 1, 32768, &cab_len) || cab_len == 0 || cab_len >= 32768)
+    if (!tt_safe_strnlen(szCabName, 1, 32768, &cab_len) || cab_len >= 32768)
         return (LONG)0x80070057;
 
     dest->Error = {};
+    if (cab_len == 0) {
+        dest->Error.oper = FDIERROR_CABINET_NOT_FOUND;
+        dest->Error.error = TRUE;
+        tt_set_last_error(ERROR_PATH_NOT_FOUND);
+        return (LONG)0x80070003; /* HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND) */
+    }
     std::string cab_win(szCabName, cab_len);
     char *cab_unix = tt_win_to_unix(cab_win.c_str());
     if (!cab_unix) return (LONG)0x80004005; /* E_FAIL */
@@ -965,7 +971,8 @@ static WINAPI LONG tt_Extract(SESSION_ *dest, const char *szCabName)
     if (cfd < 0) {
         dest->Error.oper = FDIERROR_CABINET_NOT_FOUND;
         dest->Error.error = TRUE;
-        return (LONG)0x80070002; /* HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) */
+        tt_set_last_error(ERROR_PATH_NOT_FOUND);
+        return (LONG)0x80070003; /* HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND) */
     }
 
     tt_cab cab;
@@ -2167,9 +2174,6 @@ std::shared_ptr<CompObj> lookup_comp_obj(void *h, bool want_compressor)
 BOOL create_comp_obj(DWORD algorithm, COMPRESS_ALLOCATION_ROUTINES_ *routines, void **out_handle, bool is_compressor)
 {
     if (!out_handle) { tt_set_last_error(COMP_ERR_INVALID_PARAMETER); return FALSE; }
-    if (!tt_mem_writable(out_handle, sizeof(void *))) { tt_set_last_error(COMP_ERR_NOACCESS); return FALSE; }
-    *out_handle = nullptr;
-
     if (algorithm & ~(0xFFu | COMP_RAW_FLAG)) {
         tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
         return FALSE;
@@ -2180,6 +2184,8 @@ BOOL create_comp_obj(DWORD algorithm, COMPRESS_ALLOCATION_ROUTINES_ *routines, v
         tt_set_last_error(COMP_ERR_INVALID_PARAMETER);
         return FALSE;
     }
+    if (!tt_mem_writable(out_handle, sizeof(void *))) { tt_set_last_error(COMP_ERR_NOACCESS); return FALSE; }
+    *out_handle = nullptr;
 
     PFN_COMPRESS_ALLOCATE_ afn = nullptr;
     PFN_COMPRESS_FREE_ ffn = nullptr;

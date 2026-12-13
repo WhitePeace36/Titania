@@ -3979,10 +3979,14 @@ UINT copy_ascii_to_a(const char *src, LPSTR buf, UINT cch)
 {
     UINT len = (UINT)strlen(src);
     if (!buf) return len;
-    if (cch == 0) return 0;
-    /* Windows GetRoleTextA/GetStateTextA calls WideCharToMultiByte into cch-1 bytes and clears buf on short buffers <= 2 */
-    if (cch <= 2 && len >= cch) {
+    if (cch == 0) {
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
+    /* Windows GetRoleTextA/GetStateTextA converts via a half-size wide buffer, failing on short buffers <= 3 */
+    if (cch <= 3 && len >= cch) {
         buf[0] = 0;
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
         return 0;
     }
     UINT n = len < (cch - 1) ? len : (cch - 1);
@@ -4562,7 +4566,10 @@ static WINAPI void tt_GetOleaccVersionInfo(DWORD *pVer, DWORD *pBuild)
 static WINAPI UINT tt_GetRoleTextA(DWORD lRole, LPSTR lpszRole, UINT cchRoleMax)
 {
     if (lRole > 64) {
-        if (lpszRole && cchRoleMax > 0) lpszRole[0] = 0;
+        if (lpszRole && cchRoleMax > 0) {
+            lpszRole[0] = 0;
+            tt_set_last_error(1814u /* ERROR_RESOURCE_NAME_NOT_FOUND */);
+        }
         return 0;
     }
     const AccTextEntry &e = lRole == 0 ? k_role_unknown : k_role_texts[lRole - 1];
@@ -4572,7 +4579,10 @@ static WINAPI UINT tt_GetRoleTextA(DWORD lRole, LPSTR lpszRole, UINT cchRoleMax)
 static WINAPI UINT tt_GetRoleTextW(DWORD lRole, LPWSTR lpszRole, UINT cchRoleMax)
 {
     if (lRole > 64) {
-        if (lpszRole && cchRoleMax > 0) lpszRole[0] = 0;
+        if (lpszRole && cchRoleMax > 0) {
+            lpszRole[0] = 0;
+            tt_set_last_error(1814u /* ERROR_RESOURCE_NAME_NOT_FOUND */);
+        }
         return 0;
     }
     const AccTextEntry &e = lRole == 0 ? k_role_unknown : k_role_texts[lRole - 1];
@@ -4599,10 +4609,42 @@ static WINAPI UINT tt_GetStateTextW(DWORD lStateBit, LPWSTR lpszStateBit, UINT c
     return copy_entry_to_w(*e, lpszStateBit, cchStateBitMax);
 }
 
+static bool acc_com_inited()
+{
+    typedef HRESULT (WINAPI *cgat_t)(int *, int *);
+    static void *s_cgat;
+    auto pCgat = (cgat_t)tt_cached_builtin(&s_cgat, "ole32", "CoGetApartmentType");
+    if (!pCgat) return true;
+    int t = 0, q = 0;
+    return pCgat(&t, &q) == S_OK;
+}
+
+static bool acc_valid_com(const void *p)
+{
+    if (!p || !tt_mem_readable(p, sizeof(void *))) return false;
+    void *vt = nullptr;
+    memcpy(&vt, p, sizeof(vt));
+    if (!vt || !tt_mem_readable(vt, 3 * sizeof(void *))) return false;
+    void *slots[3] = {};
+    memcpy(slots, vt, sizeof(slots));
+    return slots[0] && slots[1] && slots[2];
+}
+
 static WINAPI LRESULT tt_LresultFromObject(const GUID *riid, WPARAM wParam, tt::IUnknown *punk)
 {
     (void)wParam;
-    if (!riid || !tt_mem_readable(riid, sizeof(GUID)) || !punk) return (LRESULT)E_INVALIDARG_;
+    if (!riid || !punk) {
+        tt_set_last_error(ERROR_SUCCESS);
+        return (LRESULT)E_INVALIDARG_;
+    }
+    if (!acc_com_inited()) {
+        tt_set_last_error(ERROR_SUCCESS);
+        return (LRESULT)(HRESULT)0x800401F0u /* CO_E_NOTINITIALIZED */;
+    }
+    if (!tt_mem_readable(riid, sizeof(GUID)) || !acc_valid_com(punk)) {
+        tt_set_last_error(ERROR_SUCCESS);
+        return (LRESULT)E_INVALIDARG_;
+    }
     GUID iid = {};
     memcpy(&iid, riid, sizeof iid);
     tt::IUnknown *probe = nullptr;
@@ -4695,7 +4737,7 @@ static WINAPI LRESULT tt_LresultFromObject(const GUID *riid, WPARAM wParam, tt::
 static WINAPI HRESULT tt_ObjectFromLresult(LRESULT lResult, const GUID *riid, WPARAM wParam, void **ppvObject)
 {
     (void)wParam;
-    if (!ppvObject || !tt_mem_writable(ppvObject, sizeof(void *))) return E_INVALIDARG_;
+    if (!ppvObject || !tt_mem_writable(ppvObject, sizeof(void *))) return E_POINTER;
     *ppvObject = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
     if (lResult < 0) return (HRESULT)lResult;
@@ -4769,7 +4811,10 @@ static WINAPI HRESULT tt_CreateStdAccessibleObject(HWND hwnd, LONG idObject, con
     if (!ppvObject || !tt_mem_writable(ppvObject, sizeof(void *))) return E_INVALIDARG_;
     *ppvObject = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
-    if (!hwnd || !tt_window_get(hwnd)) return E_FAIL;
+    if (!hwnd || !tt_window_get(hwnd)) {
+        if (idObject != 0) tt_set_last_error(1400u /* ERROR_INVALID_WINDOW_HANDLE */);
+        return E_FAIL;
+    }
     /* the standard objects: OBJID_WINDOW (0) down to OBJID_CURSOR (-9); any other id has none */
     if (idObject > OBJID_WINDOW_ || idObject < -9) return E_FAIL;
     GUID iid = {};
@@ -4786,7 +4831,10 @@ static WINAPI HRESULT tt_AccessibleObjectFromWindow(HWND hwnd, DWORD dwId, const
     if (!ppvObject || !tt_mem_writable(ppvObject, sizeof(void *))) return E_INVALIDARG_;
     *ppvObject = nullptr;
     if (!riid || !tt_mem_readable(riid, sizeof(GUID))) return E_INVALIDARG_;
-    if (!hwnd || !tt_window_get(hwnd)) return E_FAIL;
+    if (!hwnd || !tt_window_get(hwnd)) {
+        if (dwId != 0) tt_set_last_error(1400u /* ERROR_INVALID_WINDOW_HANDLE */);
+        return E_FAIL;
+    }
 
     typedef LRESULT (WINAPI *smto_t)(HWND, UINT, WPARAM, LPARAM, UINT, UINT, DWORD_PTR *);
     static void *slot_;
@@ -4804,10 +4852,12 @@ static WINAPI HRESULT tt_AccessibleObjectFromWindow(HWND hwnd, DWORD dwId, const
 
 static WINAPI HRESULT tt_AccessibleObjectFromEvent(HWND hwnd, DWORD dwId, DWORD dwChildId, IAccessible_acc **ppacc, AccVar_ *pvarChild)
 {
-    if (!ppacc || !pvarChild) return E_INVALIDARG_;
+    if (!ppacc || !pvarChild || !tt_mem_writable(ppacc, sizeof(*ppacc)) || !tt_mem_writable(pvarChild, sizeof(*pvarChild)))
+        return E_INVALIDARG_;
     *ppacc = nullptr;
     AccVar_ empty = {};
     memcpy(pvarChild, &empty, sizeof empty);
+    if (!hwnd || !tt_window_get(hwnd)) return E_INVALIDARG_;
 
     IAccessible_acc *acc = nullptr;
     HRESULT hr = tt_AccessibleObjectFromWindow(hwnd, dwId, &IID_IAccessible_acc, (void **)&acc);
@@ -4899,8 +4949,10 @@ static WINAPI HRESULT tt_AccessibleObjectFromPoint(POINT ptScreen, IAccessible_a
 
 static WINAPI HRESULT tt_AccessibleChildren(IAccessible_acc *paccContainer, LONG iChildStart, LONG cChildren, AccVar_ *rgvarChildren, LONG *pcObtained)
 {
-    if (!paccContainer || !pcObtained || (!rgvarChildren && cChildren > 0) || iChildStart < 0 || cChildren < 0)
+    if (!paccContainer || !pcObtained || (!rgvarChildren && cChildren > 0) || iChildStart < 0 || cChildren < 0) {
+        tt_set_last_error(ERROR_SUCCESS);
         return E_INVALIDARG_;
+    }
     *pcObtained = 0;
     if (cChildren == 0) return S_OK;
     AccVar_ empty = {};
@@ -4972,6 +5024,7 @@ static WINAPI HRESULT tt_WindowFromAccessibleObject(IAccessible_acc *pacc, HWND 
 
 static WINAPI HANDLE tt_GetProcessHandleFromHwnd(HWND hwnd)
 {
+    if (!hwnd) return nullptr;
     typedef DWORD (WINAPI *gwtp_t)(HWND, DWORD *);
     typedef HANDLE (WINAPI *op_t)(DWORD, BOOL, DWORD);
     static void *s1_, *s2_;

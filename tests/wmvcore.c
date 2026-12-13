@@ -251,7 +251,7 @@ static void test_api(void)
     CHECK_HR(IWMSyncReader_GetOutputCount(sync, &count), NS_E_INVALID_REQUEST);   /* a failed Open leaves it closed */
     CHECK_HR(IWMSyncReader_Release(sync), 0);
 
-    CHECK_HR(pWMCreateReader(NULL, 0, NULL), E_INVALIDARG);
+    CHECK_HR(pWMCreateReader(NULL, 0, NULL), E_POINTER);
     CHECK_HR(pWMCreateReader(NULL, 0, &reader), S_OK);
     CHECK_HR(IWMReader_QueryInterface(reader, &IID_IWMReaderAdvanced2, (void **)&unk), S_OK); IUnknown_Release(unk);
     CHECK_HR(IWMReader_QueryInterface(reader, &IID_IWMHeaderInfo, (void **)&unk), S_OK); IUnknown_Release(unk);
@@ -303,7 +303,7 @@ static void test_api(void)
     /* editor before Open */
     {
         IWMMetadataEditor *ed = NULL;
-        CHECK_HR(pWMCreateEditor(NULL), E_INVALIDARG);
+        CHECK_HR(pWMCreateEditor(NULL), E_POINTER);
         CHECK_HR(pWMCreateEditor(&ed), S_OK);
         CHECK_HR(IWMMetadataEditor_Open(ed, NULL), E_INVALIDARG);
         CHECK_HR(IWMMetadataEditor_Close(ed), NS_E_INVALID_REQUEST);
@@ -325,11 +325,11 @@ static void test_api(void)
     CHECK_HR(pWMCheckURLExtension(L"abcd://test/test.wmv"), S_OK);
     CHECK_HR(pWMCheckURLExtension(L"http://test/t.asf?alt=t.mkv"), S_OK);
     CHECK_HR(pWMCheckURLExtension(L"C:\\Movies\\INTRO.WMV"), S_OK);
-    CHECK_HR(pWMCheckURLExtension(L"wmvfile"), NS_E_INVALID_NAME);
+    CHECK_HR(pWMCheckURLExtension(L"wmvfile"), S_OK);
     CHECK_HR(pWMCheckURLScheme(L"http"), S_OK);
     CHECK_HR(pWMCheckURLScheme(L"MMS"), S_OK);
     CHECK_HR(pWMCheckURLScheme(L"gopher"), NS_E_INVALID_NAME);
-    CHECK_HR(pWMCheckURLScheme(NULL), E_INVALIDARG);
+    CHECK_HR(pWMCheckURLScheme(NULL), NS_E_INVALID_NAME);
     CHECK_HR(pWMIsContentProtected(NULL, NULL), E_INVALIDARG);
     CHECK_HR(pWMIsContentProtected(NULL, &b), E_INVALIDARG);
     b = TRUE;

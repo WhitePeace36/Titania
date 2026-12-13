@@ -1631,16 +1631,21 @@ static WINAPI UINT tt_GetDpiForShellUIComponent(int component)
 
 static WINAPI HRESULT tt_RegisterScaleChangeEvent(HANDLE hEvent, DWORD_PTR *pdwCookie)
 {
-    if (!pdwCookie || !tt_mem_writable(pdwCookie, sizeof(DWORD_PTR))) return E_POINTER;
-    *pdwCookie = 0;
-    if (!hEvent || hEvent == INVALID_HANDLE_VALUE) return E_INVALIDARG;
-
+    if (!hEvent || hEvent == INVALID_HANDLE_VALUE) {
+        tt_set_last_error(ERROR_INVALID_HANDLE);
+        return hr_from_win32(ERROR_INVALID_HANDLE);
+    }
     HANDLE cur = (HANDLE)(LONG_PTR)-1;
     HANDLE dup = nullptr;
     if (!tt_duplicate_handle_internal(cur, hEvent, cur, &dup, 0, FALSE, 2 /* DUPLICATE_SAME_ACCESS */)) {
         DWORD e = tt_get_last_error();
-        return e ? hr_from_win32(e) : E_INVALIDARG;
+        return e ? hr_from_win32(e) : hr_from_win32(ERROR_INVALID_HANDLE);
     }
+    if (!pdwCookie || !tt_mem_writable(pdwCookie, sizeof(DWORD_PTR))) {
+        K32(CloseHandle, BOOL, HANDLE)(dup);
+        return E_POINTER;
+    }
+    *pdwCookie = 0;
 
     DWORD_PTR cookie = 0;
     {

@@ -726,7 +726,7 @@ static void test_sfc(void)
     PROTECTED_FILE_DATA pfd;
     memset(&pfd, 0, sizeof(pfd));
     CHECK(!pNextProt(NULL, &pfd) && GetLastError() == ERROR_NO_MORE_FILES);
-    CHECK(!pNextProt(NULL, NULL) && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(!pNextProt(NULL, NULL) && GetLastError() == ERROR_NO_MORE_FILES);
 
     /* SfcConnectToServer */
     CHECK(pConn(NULL) != NULL);
@@ -734,8 +734,8 @@ static void test_sfc(void)
 
     /* SfpVerifyFile */
     char errb[64] = "x";
-    CHECK(!pVerify(NULL, errb, sizeof(errb)) && GetLastError() == ERROR_INVALID_PARAMETER);
-    CHECK(!pVerify("C:\\no_such_sfp_file_440.dll", errb, sizeof(errb)) && GetLastError() == ERROR_FILE_NOT_FOUND);
+    CHECK(!pVerify(NULL, errb, sizeof(errb)) && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED);
+    CHECK(!pVerify("C:\\no_such_sfp_file_440.dll", errb, sizeof(errb)) && GetLastError() == ERROR_CALL_NOT_IMPLEMENTED);
 
     /* SRSetRestorePointA / W (packed structs!) */
     CHECK(sizeof(RESTOREPOINTINFOA) == 80);

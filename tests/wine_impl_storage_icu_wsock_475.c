@@ -945,11 +945,11 @@ static void test_stub_burn(void)
     CHECK(midiInStart(NULL) == MMSYSERR_INVALHANDLE, "midiInStart bad h");
     CHECK(midiInStop(NULL) == MMSYSERR_INVALHANDLE, "midiInStop bad h");
     CHECK(midiInReset(NULL) == MMSYSERR_INVALHANDLE, "midiInReset bad h");
-    CHECK(midiInMessage(NULL, 0, 0, 0) == MMSYSERR_INVALHANDLE, "midiInMessage bad h");
+    CHECK(midiInMessage(NULL, 0, 0, 0) == MMSYSERR_BADDEVICEID, "midiInMessage bad h");
 
-    CHECK(midiConnect(NULL, NULL, (void *)(uintptr_t)1) == MMSYSERR_INVALPARAM, "midiConnect bad reserved");
+    CHECK(midiConnect(NULL, NULL, (void *)(uintptr_t)1) == MMSYSERR_INVALHANDLE, "midiConnect bad handles before reserved");
     CHECK(midiConnect(NULL, NULL, NULL) == MMSYSERR_INVALHANDLE, "midiConnect bad handles");
-    CHECK(midiDisconnect(NULL, NULL, (void *)(uintptr_t)1) == MMSYSERR_INVALPARAM, "midiDisconnect bad reserved");
+    CHECK(midiDisconnect(NULL, NULL, (void *)(uintptr_t)1) == MMSYSERR_INVALHANDLE, "midiDisconnect bad handles before reserved");
     CHECK(midiDisconnect(NULL, NULL, NULL) == MMSYSERR_INVALHANDLE, "midiDisconnect bad handles");
 
     typedef UINT (WINAPI *pMciElemW)(DWORD, LPCWSTR);
@@ -980,7 +980,7 @@ static void test_stub_burn(void)
         CHECK(fnI && fnIA && fnIW && fnU && fnUA && fnUW, "advpack 6 wrapper exports");
         CHECK(fnIW(NULL, NULL, NULL, 0) == E_INVALIDARG, "UserInstStubWrapperW NULL");
         CHECK(fnIA(NULL, NULL, (char *)"", 0) == E_INVALIDARG, "UserInstStubWrapperA empty");
-        CHECK(fnUW(NULL, NULL, (WCHAR *)L"{00000000-0000-0000-0000-000000000475}", 0) == E_FAIL, "UserUnInstStubWrapperW missing");
+        CHECK(fnUW(NULL, NULL, (WCHAR *)L"{00000000-0000-0000-0000-000000000475}", 0) == S_OK, "UserUnInstStubWrapperW missing");
         /* Real registry round-trip under Active Setup */
         HKEY hk = NULL;
         const WCHAR *ksub = L"Software\\Microsoft\\Active Setup\\Installed Components\\{47547547-0000-0000-0000-000000000475}";
