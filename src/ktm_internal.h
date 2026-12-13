@@ -164,6 +164,13 @@ struct KtmProtocolEntry {
     ULONG opts = 0;
 };
 
+struct TxStagedFile {
+    std::string target_unix;
+    std::string stage_unix;
+    std::u16string stage_win;
+    bool deleted = false;
+};
+
 struct tx_state {
     DWORD state = 0;      /* 0 active, 1 committed, 2 rolled back */
     KtmGuid id{};
@@ -176,6 +183,8 @@ struct tx_state {
     int64_t timeout_100ns = 0; /* NT 100ns LARGE_INTEGER */
     std::u16string desc;
     uint64_t create_seq = 0;
+    uint64_t stage_seq = 0;
+    std::unordered_map<std::string, TxStagedFile> staged_files;
 };
 
 struct tm_state {
@@ -289,6 +298,10 @@ void rm_deliver_notification(tt_object *rm_obj, const KtmNotification &n);
 
 /* Fan out a transaction notification to all enlisted RMs for tx_id (takes & releases reg.mu internally). */
 void tx_notify_enlistments(const KtmGuid &tx_id, ULONG notif_bit, int64_t vclock, bool superior_only = false);
+
+/* Apply or discard staged TxF files stolen from tx_state outside reg.mu. */
+void tx_apply_staged_commit(std::unordered_map<std::string, TxStagedFile> &staged);
+void tx_discard_staged(std::unordered_map<std::string, TxStagedFile> &staged);
 
 /* Direct NT implementations for the 3 existing TX syscalls (called from src/ntdll_syscalls_ext.cpp) */
 NTSTATUS nt_create_transaction(HANDLE *out, DWORD access, const void *oa, const void *uow, HANDLE tm,

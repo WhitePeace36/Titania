@@ -214,23 +214,39 @@ void tt_wnf_foreground(bool set)
     bump(pg);
 }
 
+/* Validate decoded WNF_STATE_NAME_INTERNAL header fields (Version==1, DataScope<=5, !Temp+Persist). */
+static bool wnf_state_name_valid(uint64_t state)
+{
+    uint64_t raw = state ^ WNF_NAME_XOR_KEY;
+    ULONG version = (ULONG)(raw & 0xFu);
+    ULONG lifetime = (ULONG)((raw >> 4) & 3u);
+    ULONG scope = (ULONG)((raw >> 6) & 0xFu);
+    ULONG persist = (ULONG)((raw >> 10) & 1u);
+    if (version != 1u || scope > 5u) return false;
+    if (lifetime == 3u && persist) return false;
+    return true;
+}
+
 static WINAPI NTSTATUS_ tt_NtQueryWnfStateData(const uint64_t *state, const void *type, const void *scope, ULONG *stamp, void *buf, ULONG *size)
 {
     (void)type; (void)scope;
-    if (!state || !stamp || !size) return ST_INVALID_PARAMETER;
     NTSTATUS pst = 0;
     int64_t state_val = 0;
     if (!tt_probe_read_i64((const LONGLONG *)state, &state_val, &pst)) return (NTSTATUS_)pst;
+    if (!stamp || !size) return ST_INVALID_PARAMETER;
     if (!tt_probe_write_range(stamp, sizeof *stamp, &pst)) return (NTSTATUS_)pst;
     if (!tt_probe_write_range(size, sizeof *size, &pst)) return (NTSTATUS_)pst;
     ULONG have = 0;
     memcpy(&have, size, sizeof have);
     if (buf && have && !tt_probe_write_range(buf, have, &pst)) return (NTSTATUS_)pst;
+    if (!wnf_state_name_valid((uint64_t)state_val)) return ST_INVALID_PARAMETER;
     if ((uint64_t)state_val != WNF_SHEL_FOREGROUND) {
         tt::ScopedLock lk(wnf_store_lock);
         auto &stmap = wnf_states();
         auto it = stmap.find((uint64_t)state_val);
         if (it == stmap.end()) {
+            if (((((uint64_t)state_val ^ WNF_NAME_XOR_KEY) >> 4) & 3u) != 0u)
+                return ST_OBJECT_NAME_NOT_FOUND_;
             ULONG z = 0;
             memcpy(stamp, &z, sizeof z);
             memcpy(size, &z, sizeof z);
@@ -348,6 +364,7 @@ static WINAPI NTSTATUS_ tt_NtQueryWnfStateNameInformation(const uint64_t *state,
     if (cls > 2) return ST_INVALID_INFO_CLASS;
     if (len != sizeof(ULONG)) return ST_INFO_LENGTH_MISMATCH;
     if (!tt_probe_write_range(buf, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
+    if (!wnf_state_name_valid((uint64_t)state_val)) return ST_INVALID_PARAMETER;
     bool known = false;
     {
         tt::ScopedLock lk(wnf_store_lock);
@@ -371,6 +388,7 @@ static WINAPI NTSTATUS_ tt_NtUpdateWnfStateData(const uint64_t *state, const voi
     if (len > 4096 /* WNF_MAXIMUM_DATA_SIZE */) return ST_INVALID_PARAMETER;
     if (len && !tt_probe_read_range(buf, len, &pst)) return (NTSTATUS_)pst;
     if (type && !tt_probe_read_range(type, 16 /* WNF_TYPE_ID: a GUID */, &pst)) return (NTSTATUS_)pst;
+    if (!wnf_state_name_valid((uint64_t)state_val)) return ST_INVALID_PARAMETER;
     if ((uint64_t)state_val == WNF_SHEL_FOREGROUND || name_lifetime((uint64_t)state_val) == 0) return ST_ACCESS_DENIED;
     tt_object *ev_to_signal = nullptr;
     {
@@ -455,6 +473,7 @@ static WINAPI NTSTATUS_ tt_NtDeleteWnfStateData(const uint64_t *state, const voi
     int64_t state_val = 0;
     if (!tt_probe_read_i64((const LONGLONG *)state, &state_val, &pst)) return (NTSTATUS_)pst;
     if (explicit_scope && !tt_probe_read_range(explicit_scope, sizeof(ULONG), &pst)) return (NTSTATUS_)pst;
+    if (!wnf_state_name_valid((uint64_t)state_val)) return ST_INVALID_PARAMETER;
     if ((uint64_t)state_val == WNF_SHEL_FOREGROUND || name_lifetime((uint64_t)state_val) == 0) return ST_ACCESS_DENIED;
     tt_object *ev_to_signal = nullptr;
     {
@@ -488,6 +507,7 @@ static WINAPI NTSTATUS_ tt_NtDeleteWnfStateName(const uint64_t *state)
     NTSTATUS pst = 0;
     int64_t state_val = 0;
     if (!tt_probe_read_i64((const LONGLONG *)state, &state_val, &pst)) return (NTSTATUS_)pst;
+    if (!wnf_state_name_valid((uint64_t)state_val)) return ST_INVALID_PARAMETER;
     if ((uint64_t)state_val == WNF_SHEL_FOREGROUND || name_lifetime((uint64_t)state_val) == 0) return ST_ACCESS_DENIED;
     tt::ScopedLock lk(wnf_store_lock);
     auto &stmap = wnf_states();
@@ -509,7 +529,7 @@ static WINAPI NTSTATUS_ tt_NtSubscribeWnfStateChange(const uint64_t *state, ULON
     int64_t state_val = 0;
     if (!tt_probe_read_i64((const LONGLONG *)state, &state_val, &pst)) return (NTSTATUS_)pst;
     if (sub_id_out && !tt_probe_write_range(sub_id_out, sizeof(uint64_t), &pst)) return (NTSTATUS_)pst;
-    if (!event_mask) return ST_INVALID_PARAMETER;
+    if (!event_mask || !wnf_state_name_valid((uint64_t)state_val)) return ST_INVALID_PARAMETER;
     uint64_t sname = (uint64_t)state_val;
     uint64_t sid = 0;
     tt_object *ev_to_signal = nullptr;
@@ -556,6 +576,7 @@ static WINAPI NTSTATUS_ tt_NtUnsubscribeWnfStateChange(const uint64_t *state)
     NTSTATUS pst = 0;
     int64_t state_val = 0;
     if (!tt_probe_read_i64((const LONGLONG *)state, &state_val, &pst)) return (NTSTATUS_)pst;
+    if (!wnf_state_name_valid((uint64_t)state_val)) return ST_INVALID_PARAMETER;
     uint64_t sname = (uint64_t)state_val;
     tt::ScopedLock lk(wnf_store_lock);
     auto &ks = wnf_ksubs();

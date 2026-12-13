@@ -164,7 +164,7 @@ static void test_wnf(void)
     if (!pNtQueryWnfStateData || !pRtlSubscribe || !pRtlUnsubscribeWait || !pRtlUnsubscribe) return;
     ULONG stamp = 9, size = 4; DWORD data = 0;
     /* NtQueryWnfStateData: bad arguments */
-    CHECK(pNtQueryWnfStateData(NULL, NULL, NULL, &stamp, &data, &size) == ST_INVALID_PARAMETER);
+    CHECK(pNtQueryWnfStateData(NULL, NULL, NULL, &stamp, &data, &size) == (NTSTATUS_)0xC0000005);
     CHECK(pNtQueryWnfStateData(&WNF_FG, NULL, NULL, NULL, &data, &size) == ST_INVALID_PARAMETER);
     CHECK(pNtQueryWnfStateData(&WNF_FG, NULL, NULL, &stamp, &data, NULL) == ST_INVALID_PARAMETER);
     /* a state nobody publishes: never written */

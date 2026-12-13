@@ -817,3 +817,12 @@ src/credui.cpp            ^wave_857\b
 src/imagehlp.cpp          ^wave_857\b
 src/lzexpand.cpp          ^wave_857\b
 src/apphelp.cpp           ^wave_857\b
+# Wave 858 (Pass 26 KTM + NT Deep Win26100 Oracle parity)
+tests/wave_858.c          ^wave_858\b
+src/ktm.cpp               ^wave_858\b
+src/ktm_internal.h        ^wave_858\b
+src/ntdll_ktm_syscalls.cpp ^wave_858\b
+src/kernel32_p3_ext.cpp   ^wave_858\b
+src/atom.cpp              ^wave_858\b
+src/ntdll_obj.cpp         ^wave_858\b
+src/wnf.cpp               ^wave_858\b

@@ -28,11 +28,13 @@
 #include "ktm_internal.h"
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <errno.h>
 #include <new>
 #include <time.h>
+#include <unistd.h>
 #include <utility>
 
 struct SD_;
@@ -510,13 +512,42 @@ tt_object *reg_find_addref_locked(std::unordered_map<KtmGuidKey, tt_object *, Kt
     return refs > 0 ? o : nullptr;
 }
 
+void tx_apply_staged_commit(std::unordered_map<std::string, TxStagedFile> &staged)
+{
+    for (auto &kv : staged) {
+        const TxStagedFile &sf = kv.second;
+        if (sf.deleted) {
+            if (!sf.target_unix.empty()) (void)unlink(sf.target_unix.c_str());
+            if (!sf.stage_unix.empty()) (void)unlink(sf.stage_unix.c_str());
+        } else if (!sf.stage_unix.empty() && !sf.target_unix.empty()) {
+            if (rename(sf.stage_unix.c_str(), sf.target_unix.c_str()) != 0)
+                (void)unlink(sf.stage_unix.c_str());
+        }
+    }
+    staged.clear();
+}
+
+void tx_discard_staged(std::unordered_map<std::string, TxStagedFile> &staged)
+{
+    for (auto &kv : staged) {
+        const TxStagedFile &sf = kv.second;
+        if (!sf.stage_unix.empty()) (void)unlink(sf.stage_unix.c_str());
+    }
+    staged.clear();
+}
+
 void tx_destroy(void *p)
 {
     auto *t = (tx_state *)p;
     if (t) {
-        auto &reg = ktm_reg();
-        tt::ScopedLock lk(reg.mu);
-        reg_erase_if_match_locked(reg.txs, t->id, p);
+        std::unordered_map<std::string, TxStagedFile> leftover;
+        {
+            auto &reg = ktm_reg();
+            tt::ScopedLock lk(reg.mu);
+            reg_erase_if_match_locked(reg.txs, t->id, p);
+            leftover = std::move(t->staged_files);
+        }
+        tx_discard_staged(leftover);
         delete t;
     }
 }
@@ -763,6 +794,7 @@ NTSTATUS nt_commit_transaction(HANDLE h, BOOLEAN wait)
     if (NTSTATUS st = ref_tx(h, TX_COMMIT, t)) return st;
     KtmGuid tx_id{};
     int64_t vc = 1;
+    std::unordered_map<std::string, TxStagedFile> staged;
     {
         auto &reg = ktm_reg();
         tt::ScopedLock lk(reg.mu);
@@ -771,7 +803,9 @@ NTSTATUS nt_commit_transaction(HANDLE h, BOOLEAN wait)
         t->state = 1;
         tx_id = t->id;
         vc = advance_tm_vclock_locked(t->tm_id, t->has_tm, false, 0);
+        staged = std::move(t->staged_files);
     }
+    tx_apply_staged_commit(staged);
     tx_notify_enlistments(tx_id, NOTIFY_COMMIT, vc);
     return ST_OK;
 }
@@ -783,15 +817,18 @@ NTSTATUS nt_rollback_transaction(HANDLE h, BOOLEAN wait)
     if (NTSTATUS st = ref_tx(h, TX_ROLLBACK, t)) return st;
     KtmGuid tx_id{};
     int64_t vc = 1;
+    std::unordered_map<std::string, TxStagedFile> staged;
     {
         auto &reg = ktm_reg();
         tt::ScopedLock lk(reg.mu);
         if (t->state == 1) return ST_TRANSACTION_ALREADY_COMMITTED;
-        if (t->state == 2) return ST_TRANSACTION_ALREADY_ABORTED;
+        if (t->state == 2) return ST_OK;
         t->state = 2;
         tx_id = t->id;
         vc = advance_tm_vclock_locked(t->tm_id, t->has_tm, false, 0);
+        staged = std::move(t->staged_files);
     }
+    tx_discard_staged(staged);
     tx_notify_enlistments(tx_id, NOTIFY_ROLLBACK, vc);
     return ST_OK;
 }
@@ -2060,6 +2097,8 @@ static NTSTATUS enlist_phase_nt(HANDLE en_handle, const LONGLONG *vclock_ptr, in
     int64_t out_vc = 1;
     ULONG notify_bit = 0;
     bool notify_sup_only = false;
+    std::unordered_map<std::string, tt_ktm::TxStagedFile> staged;
+    int staged_action = 0; /* 1 commit, 2 discard */
 
     {
         auto &reg = tt_ktm::ktm_reg();
@@ -2088,7 +2127,11 @@ static NTSTATUS enlist_phase_nt(HANDLE en_handle, const LONGLONG *vclock_ptr, in
                 auto *tx = (tt_ktm::tx_state *)it->second->u.custom.data;
                 if (tx) {
                     if (tx->state == 2u) return ST_TRANSACTION_ALREADY_ABORTED;
-                    tx->state = 1u;
+                    if (tx->state == 0u) {
+                        tx->state = 1u;
+                        staged = std::move(tx->staged_files);
+                        staged_action = 1;
+                    }
                 }
             }
             e->phase = 3u;
@@ -2101,7 +2144,11 @@ static NTSTATUS enlist_phase_nt(HANDLE en_handle, const LONGLONG *vclock_ptr, in
                 auto *tx = (tt_ktm::tx_state *)it->second->u.custom.data;
                 if (tx) {
                     if (tx->state == 1u) return ST_TRANSACTION_ALREADY_COMMITTED;
-                    tx->state = 2u;
+                    if (tx->state == 0u) {
+                        tx->state = 2u;
+                        staged = std::move(tx->staged_files);
+                        staged_action = 2;
+                    }
                 }
             }
             e->phase = 4u;
@@ -2144,6 +2191,8 @@ static NTSTATUS enlist_phase_nt(HANDLE en_handle, const LONGLONG *vclock_ptr, in
         out_vc = advance_tm_vclock_locked(e->tm_id, !tt_ktm::guid_is_zero(e->tm_id), has_vc, vc_in);
     }
 
+    if (staged_action == 1) tt_ktm::tx_apply_staged_commit(staged);
+    else if (staged_action == 2) tt_ktm::tx_discard_staged(staged);
     if (notify_bit)
         tt_ktm::tx_notify_enlistments(tx_id, notify_bit, out_vc, notify_sup_only);
     return ST_OK;

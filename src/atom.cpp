@@ -191,37 +191,55 @@ static NTST local_delete(local_table *t, ATOM_ a)
     return ST_SUCCESS;
 }
 /* RtlQueryAtomInAtomTable: *len is the buffer size in bytes on input, the name's on output */
-static NTST local_query(local_table *t, ATOM_ a, ULONG *ref, ULONG *pin, WCHAR *name, ULONG *len)
+static NTST local_query(local_table *t, ATOM_ a, ULONG *ref, ULONG *pin, WCHAR *name, ULONG *len, bool probe_guest = false)
 {
     if (!a) return ST_INVALID_PARAMETER;
     if (!valid_table(t)) return ST_INVALID_PARAMETER;
-    ULONG wlen = 0;
+    char16_t snap_name[MAX_ATOM_LEN + 1];
+    size_t name_chars = 0;
+    ULONG out_ref = 1, out_pin = 1;
     if (a < MAXINTATOM_) {
-        if (len) {
-            char16_t tmp[16]; size_t n = int_name(a, tmp, 16);
-            size_t cap = *len / 2;
-            if (!cap) wlen = (ULONG)n * 2;
-            else { size_t k = n < cap ? n : cap - 1; if (name) { memcpy(name, tmp, k * 2); name[k] = 0; } wlen = (ULONG)k * 2; }
-        }
-        if (ref) *ref = 1;
-        if (pin) *pin = 1;
+        name_chars = int_name(a, snap_name, 16);
     } else {
         tt::ScopedLock l(t->lock);
         local_entry *e = local_slot(t, a);
         if (!e) return ST_INVALID_HANDLE;
-        wlen = (ULONG)e->name.size() * 2;
-        if (ref) *ref = e->refs;
-        if (pin) *pin = e->pinned;
-        if (len && *len >= sizeof(WCHAR)) {
-            ULONG max_bytes = (*len / sizeof(WCHAR) - 1) * sizeof(WCHAR);
-            if (wlen > max_bytes) wlen = max_bytes;
-            if (name) { memcpy(name, e->name.data(), wlen); name[wlen / 2] = 0; }
-        }
+        out_ref = e->refs;
+        out_pin = e->pinned;
+        name_chars = e->name.size() < MAX_ATOM_LEN ? e->name.size() : MAX_ATOM_LEN;
+        if (name_chars) memcpy(snap_name, e->name.data(), name_chars * sizeof(WCHAR));
+        snap_name[name_chars] = 0;
     }
+    NTSTATUS pst = 0;
+    if (probe_guest) {
+        if (!len || !tt_probe_write_range(len, sizeof *len, &pst))
+            return (NTST)(pst ? pst : STATUS_ACCESS_VIOLATION);
+        if (ref && !tt_probe_write_range(ref, sizeof *ref, &pst)) return (NTST)pst;
+        if (pin && !tt_probe_write_range(pin, sizeof *pin, &pst)) return (NTST)pst;
+    }
+    ULONG in_len = len ? *len : 0;
+    ULONG wlen = (ULONG)(name_chars * sizeof(WCHAR));
+    ULONG copy_wlen = wlen;
+    if (len && in_len >= sizeof(WCHAR)) {
+        ULONG max_bytes = (in_len / sizeof(WCHAR) - 1) * sizeof(WCHAR);
+        if (copy_wlen > max_bytes) copy_wlen = max_bytes;
+        if (probe_guest && name && !tt_probe_write_range(name, (size_t)copy_wlen + sizeof(WCHAR), &pst))
+            return (NTST)pst;
+    }
+    if (ref) *ref = out_ref;
+    if (pin) *pin = out_pin;
     if (len) {
-        NTST s = *len >= sizeof(WCHAR) ? ST_SUCCESS : ST_BUFFER_TOO_SMALL;
+        if (in_len >= sizeof(WCHAR)) {
+            wlen = copy_wlen;
+            if (name) {
+                if (wlen) memcpy(name, snap_name, wlen);
+                name[wlen / 2] = 0;
+            }
+            *len = wlen;
+            return ST_SUCCESS;
+        }
         *len = wlen;
-        return s;
+        return ST_BUFFER_TOO_SMALL;
     }
     return ST_SUCCESS;
 }
@@ -552,7 +570,7 @@ static WINAPI NTST tt_RtlAddAtomToAtomTable(local_table *t, const WCHAR *name, A
 }
 static WINAPI NTST tt_RtlLookupAtomInAtomTable(local_table *t, const WCHAR *name, ATOM_ *atom) { return atom ? local_find(t, name, atom) : ST_INVALID_PARAMETER; }
 static WINAPI NTST tt_RtlDeleteAtomFromAtomTable(local_table *t, ATOM_ a) { return local_delete(t, a); }
-static WINAPI NTST tt_RtlQueryAtomInAtomTable(local_table *t, ATOM_ a, ULONG *ref, ULONG *pin, WCHAR *name, ULONG *len) { return local_query(t, a, ref, pin, name, len); }
+static WINAPI NTST tt_RtlQueryAtomInAtomTable(local_table *t, ATOM_ a, ULONG *ref, ULONG *pin, WCHAR *name, ULONG *len) { return local_query(t, a, ref, pin, name, len, true); }
 static WINAPI NTST tt_RtlPinAtomInAtomTable(local_table *t, ATOM_ a)
 {
     if (!valid_table(t)) return ST_INVALID_PARAMETER;

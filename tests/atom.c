@@ -223,7 +223,10 @@ static void test_ntdll(void)
     CHECK(pRtlQueryAtomInAtomTable(t, 0xC999, NULL, NULL, NULL, NULL) == ST_INVALID_HANDLE);
     /* pinned atoms are not deleted, and survive emptying the table unless asked */
     CHECK(pRtlPinAtomInAtomTable(t, a) == 0);
-    CHECK(pRtlQueryAtomInAtomTable(t, a, &ref, &pin, NULL, NULL) == 0 && pin == 1);
+    ref = 0; pin = 0;
+    CHECK(pRtlQueryAtomInAtomTable(t, a, &ref, &pin, NULL, NULL) == (NTSTATUS)0xC0000005 && ref == 0 && pin == 0);
+    len = sizeof name;
+    CHECK(pRtlQueryAtomInAtomTable(t, a, &ref, &pin, name, &len) == 0 && pin == 1);
     CHECK(pRtlDeleteAtomFromAtomTable(t, a) == ST_WAS_LOCKED);
     CHECK(pRtlAddAtomToAtomTable(t, L"Gamma", &b) == 0);
     CHECK(pRtlEmptyAtomTable(t, FALSE) == 0);

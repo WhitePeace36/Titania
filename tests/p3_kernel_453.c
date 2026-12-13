@@ -711,7 +711,7 @@ int main(void)
             CHECK(tx != NULL && tx != INVALID_HANDLE_VALUE, "CreateTransaction failed");
             CHECK(pDFTx(f2, tx), "DeleteFileTransactedW with valid tx failed");
             CHECK(pCommit(tx), "CommitTransaction failed");
-            CHECK(!pDFTx(f2, tx) && GetLastError() == 6703, "DeleteFileTransactedW should reject committed tx");
+            CHECK(!pDFTx(f2, tx) && GetLastError() == 6701, "DeleteFileTransactedW should reject committed tx");
             CloseHandle(tx);
         }
         DeleteFileW(f2);

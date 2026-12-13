@@ -1,8 +1,8 @@
 /*
  * Kernel Transaction Manager (ktmw32): transaction managers, resource managers,
  * enlistments, and transaction objects for transacted file/registry APIs and KTM SDK callers.
- * Operations inside a transaction are applied immediately (Titania has no transactional
- * storage), so CommitTransaction succeeds and RollbackTransaction reports ERROR_NOT_SUPPORTED.
+ * Transacted file operations are staged per-transaction and applied on CommitTransaction
+ * or discarded on RollbackTransaction / uncommitted handle close.
  */
 #include "titania.h"
 #include "ktm_internal.h"
@@ -37,15 +37,17 @@ using tt_ktm::tx_destroy;
 using tt_ktm::tx_state;
 
 constexpr DWORD KTM_ERR_INVALID_PARAMETER             = 87u;
-constexpr DWORD KTM_ERR_NOT_SUPPORTED                 = 50u;
 constexpr DWORD KTM_ERR_INSUFFICIENT_BUFFER           = 122u;
 constexpr DWORD KTM_ERR_ALREADY_EXISTS                = 183u;
 constexpr DWORD KTM_ERR_NOACCESS                      = 998u;
-constexpr DWORD KTM_ERR_OBJECT_NOT_FOUND              = 4312u;
-constexpr DWORD KTM_ERR_TRANSACTION_ALREADY_ABORTED   = 6702u;
-constexpr DWORD KTM_ERR_TRANSACTION_ALREADY_COMMITTED = 6703u;
 constexpr DWORD KTM_ERR_TRANSACTION_NOT_ACTIVE        = 6701u;
-constexpr DWORD KTM_ERR_ENLISTMENT_NOT_SUPERIOR       = 6715u;
+constexpr DWORD KTM_ERR_TRANSACTION_ALREADY_ABORTED   = 6704u;
+constexpr DWORD KTM_ERR_TRANSACTION_ALREADY_COMMITTED = 6705u;
+constexpr DWORD KTM_ERR_TRANSACTION_NOT_FOUND         = 6715u;
+constexpr DWORD KTM_ERR_RESOURCEMANAGER_NOT_FOUND     = 6716u;
+constexpr DWORD KTM_ERR_ENLISTMENT_NOT_FOUND          = 6717u;
+constexpr DWORD KTM_ERR_TRANSACTIONMANAGER_NOT_FOUND  = 6718u;
+constexpr DWORD KTM_ERR_ENLISTMENT_NOT_SUPERIOR       = 6820u;
 constexpr DWORD KTM_ERR_TIMEOUT                       = 1460u;
 
 static bool read_optional_wstr(const WCHAR *s, std::u16string &out, size_t max_chars = 1024)
@@ -195,7 +197,7 @@ static WINAPI HANDLE tt_OpenTransaction(DWORD desired_access, void *tx_id)
         }
     }
     if (!found) {
-        tt_set_last_error(KTM_ERR_OBJECT_NOT_FOUND);
+        tt_set_last_error(KTM_ERR_TRANSACTION_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
     }
     HANDLE h = tt_handle_alloc(found);
@@ -212,13 +214,17 @@ static WINAPI BOOL tt_CommitTransaction(HANDLE h)
     auto t = tx_get(h);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     KtmGuid tx_id{};
+    std::unordered_map<std::string, tt_ktm::TxStagedFile> staged;
     {
         auto &reg = ktm_reg();
         tt::ScopedLock lk(reg.mu);
+        if (t->state == 1) { tt_set_last_error(KTM_ERR_TRANSACTION_ALREADY_COMMITTED); return FALSE; }
         if (t->state == 2) { tt_set_last_error(KTM_ERR_TRANSACTION_ALREADY_ABORTED); return FALSE; }
         t->state = 1;
         tx_id = t->id;
+        staged = std::move(t->staged_files);
     }
+    tt_ktm::tx_apply_staged_commit(staged);
     tt_ktm::tx_notify_enlistments(tx_id, tt_ktm::NOTIFY_COMMIT, 1);
     return TRUE;
 }
@@ -229,12 +235,20 @@ static WINAPI BOOL tt_RollbackTransaction(HANDLE h)
 {
     auto t = tx_get(h);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    auto &reg = ktm_reg();
-    tt::ScopedLock lk(reg.mu);
-    if (t->state == 1) { tt_set_last_error(KTM_ERR_TRANSACTION_ALREADY_COMMITTED); return FALSE; }
-    t->state = 2;
-    tt_set_last_error(KTM_ERR_NOT_SUPPORTED);
-    return FALSE;
+    KtmGuid tx_id{};
+    std::unordered_map<std::string, tt_ktm::TxStagedFile> staged;
+    {
+        auto &reg = ktm_reg();
+        tt::ScopedLock lk(reg.mu);
+        if (t->state == 1) { tt_set_last_error(KTM_ERR_TRANSACTION_ALREADY_COMMITTED); return FALSE; }
+        if (t->state == 2) return TRUE;
+        t->state = 2;
+        tx_id = t->id;
+        staged = std::move(t->staged_files);
+    }
+    tt_ktm::tx_discard_staged(staged);
+    tt_ktm::tx_notify_enlistments(tx_id, tt_ktm::NOTIFY_ROLLBACK, 1);
+    return TRUE;
 }
 
 static WINAPI BOOL tt_RollbackTransactionAsync(HANDLE h) { return tt_RollbackTransaction(h); }
@@ -384,7 +398,7 @@ static WINAPI HANDLE tt_OpenTransactionManager(LPWSTR log_file_name, DWORD desir
         }
     }
     if (!found) {
-        tt_set_last_error(KTM_ERR_OBJECT_NOT_FOUND);
+        tt_set_last_error(KTM_ERR_TRANSACTIONMANAGER_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
     }
     HANDLE h = tt_handle_alloc(found);
@@ -418,7 +432,7 @@ static WINAPI HANDLE tt_OpenTransactionManagerById(void *tm_id, DWORD desired_ac
         }
     }
     if (!found) {
-        tt_set_last_error(KTM_ERR_OBJECT_NOT_FOUND);
+        tt_set_last_error(KTM_ERR_TRANSACTIONMANAGER_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
     }
     HANDLE h = tt_handle_alloc(found);
@@ -508,7 +522,7 @@ static WINAPI BOOL tt_RenameTransactionManager(LPWSTR log_file_name, void *exist
     tt::ScopedLock lk(reg.mu);
     auto it = reg.tms.find(guid_key(g));
     if (it == reg.tms.end() || __atomic_load_n(&it->second->refs, __ATOMIC_ACQUIRE) <= 0) {
-        tt_set_last_error(KTM_ERR_OBJECT_NOT_FOUND);
+        tt_set_last_error(KTM_ERR_TRANSACTIONMANAGER_NOT_FOUND);
         return FALSE;
     }
     auto *m = (tm_state *)it->second->u.custom.data;
@@ -612,7 +626,7 @@ static WINAPI HANDLE tt_OpenResourceManager(DWORD desired_access, HANDLE tm_hand
         }
     }
     if (!found) {
-        tt_set_last_error(KTM_ERR_OBJECT_NOT_FOUND);
+        tt_set_last_error(KTM_ERR_RESOURCEMANAGER_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
     }
     HANDLE h = tt_handle_alloc(found);
@@ -813,7 +827,7 @@ static WINAPI HANDLE tt_OpenEnlistment(DWORD desired_access, HANDLE rm_handle, v
         }
     }
     if (!found) {
-        tt_set_last_error(KTM_ERR_OBJECT_NOT_FOUND);
+        tt_set_last_error(KTM_ERR_ENLISTMENT_NOT_FOUND);
         return INVALID_HANDLE_VALUE;
     }
     HANDLE h = tt_handle_alloc(found);

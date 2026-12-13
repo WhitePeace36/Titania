@@ -1913,7 +1913,7 @@ static WINAPI NTSTATUS tt_NtSetTimer2(HANDLE h, const LONGLONG *due, const LONGL
         if (!obj_probe_read_range(params, sizeof *params, &st)) return st;
         T2_SET_PARAMETERS_ p;
         memcpy(&p, params, sizeof p);
-        if (p.Version != 0 || p.Reserved != 0) return ST_INVALID_PARAMETER;
+        if (p.Version != 0 || p.Reserved != 0) return (NTSTATUS)0xC00000F1; /* STATUS_INVALID_PARAMETER_3 */
     }
     if (period_val < 0) return ST_INVALID_PARAMETER;
     tt::Ref r;

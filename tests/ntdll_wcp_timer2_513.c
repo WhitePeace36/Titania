@@ -462,9 +462,9 @@ static void test_timer2(void *ro_page, void *guard_page)
     CHECKX(fnSetTimer2((HANDLE)(ULONG_PTR)0x7FFF0, &due, (LARGE_INTEGER *)(ULONG_PTR)0xDEAD0000u, NULL), ST_ACCESS_VIOLATION);
     CHECKX(fnSetTimer2((HANDLE)(ULONG_PTR)0x7FFF0, &due, NULL, (T2_SET_PARAMETERS_ *)(ULONG_PTR)0xDEAD0000u), ST_ACCESS_VIOLATION);
     T2_SET_PARAMETERS_ bad_sp = { 1, 0, 0 };
-    CHECKX(fnSetTimer2((HANDLE)(ULONG_PTR)0x7FFF0, &due, NULL, &bad_sp), ST_INVALID_PARAMETER);
+    CHECKX(fnSetTimer2((HANDLE)(ULONG_PTR)0x7FFF0, &due, NULL, &bad_sp), (NTSTATUS)0xC00000F1);
     bad_sp.Version = 0; bad_sp.Reserved = 1;
-    CHECKX(fnSetTimer2((HANDLE)(ULONG_PTR)0x7FFF0, &due, NULL, &bad_sp), ST_INVALID_PARAMETER);
+    CHECKX(fnSetTimer2((HANDLE)(ULONG_PTR)0x7FFF0, &due, NULL, &bad_sp), (NTSTATUS)0xC00000F1);
     LARGE_INTEGER neg_per; neg_per.QuadPart = -1;
     CHECKX(fnSetTimer2(hIr, &due, &neg_per, NULL), ST_INVALID_PARAMETER);
 
