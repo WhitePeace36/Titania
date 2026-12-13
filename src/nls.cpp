@@ -62,7 +62,7 @@ inline int info_slot(DWORD t) { return t < 0x80 ? (int)t : t >= 0x1000 && t < 0x
 
 struct tt_nls_locale {
     DWORD lcid;                     /* 0x1000 (LOCALE_CUSTOM_UNSPECIFIED) when the name has none */
-    bool neutral, invariant;
+    bool neutral, invariant, transient;
     char icu[100];                  /* the ICU id the data comes from */
     char full[100];                 /* with likely script and region, for region data */
     WCHAR name[86];
@@ -95,13 +95,14 @@ static constexpr int NAME_CACHE_SZ = 8;
 __thread struct { WCHAR name[86]; tt_nls_locale *l; } name_cache[NAME_CACHE_SZ];
 __thread unsigned name_cache_next;
 
-tt_nls_locale *lookup_name(const WCHAR *name)
+tt_nls_locale *lookup_name(const WCHAR *name, bool allow_transient = false)
 {
     for (int i = 0; i < NAME_CACHE_SZ; i++)
-        if (name_cache[i].l && ieq(name_cache[i].name, name)) return name_cache[i].l;
+        if (name_cache[i].l && (allow_transient || !name_cache[i].l->transient) && ieq(name_cache[i].name, name))
+            return name_cache[i].l;
     int n = nlocs.load(std::memory_order_acquire);
     for (int i = 0; i < n; i++) {
-        if (ieq(locs[i]->name, name)) {
+        if ((allow_transient || !locs[i]->transient) && ieq(locs[i]->name, name)) {
             tt_nls_locale *r = locs[i];
             unsigned slot = name_cache_next++ & (NAME_CACHE_SZ - 1);
             size_t k = 0;
@@ -116,17 +117,17 @@ tt_nls_locale *lookup_name(const WCHAR *name)
 tt_nls_locale *lookup_lcid(DWORD lcid)
 {
     int n = nlocs.load(std::memory_order_acquire);
-    for (int i = 0; i < n; i++) if (locs[i]->lcid == lcid) return locs[i];
+    for (int i = 0; i < n; i++) if (!locs[i]->transient && locs[i]->lcid == lcid) return locs[i];
     return nullptr;
 }
-tt_nls_locale *add_locale(const char *icu, const WCHAR *name, DWORD lcid, bool neutral, bool invariant)
+tt_nls_locale *add_locale(const char *icu, const WCHAR *name, DWORD lcid, bool neutral, bool invariant, bool transient = false)
 {
     tt::ScopedLock l(reg_lock);
-    if (tt_nls_locale *e = lookup_name(name)) return e;
+    if (tt_nls_locale *e = lookup_name(name, transient)) return e;
     int n = nlocs.load(std::memory_order_relaxed);
     if (n >= (int)(sizeof locs / sizeof locs[0])) return nullptr;
     tt_nls_locale *L = new tt_nls_locale();
-    L->lcid = lcid; L->neutral = neutral; L->invariant = invariant;
+    L->lcid = lcid; L->neutral = neutral; L->invariant = invariant; L->transient = transient;
     snprintf(L->icu, sizeof L->icu, "%s", icu);
     UErrorCode e = U_ZERO_ERROR;
     if (uloc_addLikelySubtags(icu, L->full, sizeof L->full, &e) <= 0 || U_FAILURE(e)) snprintf(L->full, sizeof L->full, "%s", icu);
@@ -1505,6 +1506,57 @@ static const tt_nls_locale *name_or_fail(const WCHAR *name)
     if (!l) tt_set_last_error(ERROR_INVALID_PARAMETER);
     return l;
 }
+/* Windows 10+ synthesizes transient custom locales (LCID 0x1000) for syntactically valid BCP-47 tags
+ * lang[-script][-region][-variant] (e.g. "zz-ZZ-bogus", "xx-YY") while rejecting malformed tags
+ * ("zz-INVALID-LOCALE", "zz-INVALID-999", "zzz-ZZZ", "zzzz"). */
+static const tt_nls_locale *from_bcp47_transient(const WCHAR *name)
+{
+    if (!name || !name[0]) return nullptr;
+    if (tt_nls_locale *e = lookup_name(name, true)) return e;
+    char tag[86]; size_t n = 0;
+    for (; name[n]; n++) { if (name[n] > 0x7F || n + 1 >= sizeof tag) return nullptr; tag[n] = (char)name[n]; }
+    tag[n] = 0;
+    auto is_alpha = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); };
+    auto is_digit = [](char c) { return c >= '0' && c <= '9'; };
+    auto all_alpha = [&](const char *s, size_t k) { for (size_t i = 0; i < k; i++) if (!is_alpha(s[i])) return false; return true; };
+    auto all_digit = [&](const char *s, size_t k) { for (size_t i = 0; i < k; i++) if (!is_digit(s[i])) return false; return true; };
+    auto all_alnum = [&](const char *s, size_t k) { for (size_t i = 0; i < k; i++) if (!is_alpha(s[i]) && !is_digit(s[i])) return false; return true; };
+    const char *parts[5]; size_t lens[5]; int np = 0;
+    for (const char *p = tag; ; ) {
+        if (np >= 4) return nullptr;
+        const char *q = strchr(p, '-');
+        size_t len = q ? (size_t)(q - p) : strlen(p);
+        if (!len) return nullptr;
+        parts[np] = p; lens[np] = len; np++;
+        if (!q) break;
+        p = q + 1;
+    }
+    if ((lens[0] != 2 && lens[0] != 3) || !all_alpha(parts[0], lens[0])) return nullptr;
+    int idx = 1;
+    bool has_script = false, has_region = false;
+    if (idx < np && lens[idx] == 4 && all_alpha(parts[idx], 4)) { has_script = true; idx++; }
+    if (idx < np && ((lens[idx] == 2 && all_alpha(parts[idx], 2)) || (lens[idx] == 3 && all_digit(parts[idx], 3)))) { has_region = true; idx++; }
+    if (idx < np) {
+        if (!has_script && !has_region) return nullptr;
+        size_t vl = lens[idx];
+        bool ok_var = (vl >= 5 && vl <= 8 && all_alnum(parts[idx], vl)) ||
+                      (vl == 4 && is_digit(parts[idx][0]) && all_alnum(parts[idx], 4));
+        if (!ok_var || idx + 1 != np) return nullptr;
+    }
+    char icu[100] = {};
+    int32_t parsed = 0; UErrorCode e = U_ZERO_ERROR;
+    uloc_forLanguageTag(tag, icu, sizeof icu, &parsed, &e);
+    if (U_FAILURE(e) || parsed != (int32_t)n || !icu[0]) return nullptr;
+    WCHAR wname[86]; widen(tag, wname, 86);
+    return add_locale(icu, wname, 0x1000, !has_region, false, true);
+}
+static const tt_nls_locale *name_or_transient(const WCHAR *name)
+{
+    const tt_nls_locale *l = tt_nls_from_name(name);
+    if (!l) l = from_bcp47_transient(name);
+    if (!l) tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return l;
+}
 
 static WINAPI DWORD tt_GetUserDefaultLCID(void) { return tt_nls_user()->lcid; }
 static WINAPI DWORD tt_GetSystemDefaultLCID(void) { return tt_nls_user()->lcid; }
@@ -1569,7 +1621,7 @@ static WINAPI int tt_GetLocaleInfoW(DWORD lcid, DWORD type, WCHAR *b, int n)
 }
 static WINAPI int tt_GetLocaleInfoEx(const WCHAR *name, DWORD type, WCHAR *b, int n)
 {
-    const tt_nls_locale *l = name_or_fail(name);
+    const tt_nls_locale *l = name_or_transient(name);
     if (l && l->neutral && (type & 0xFFFF) == 0x0001 /* LOCALE_ILANGUAGE */) l = specific(l);
     return l ? tt_nls_info(l, type, b, n) : 0;
 }
@@ -1661,7 +1713,7 @@ static WINAPI int tt_CompareStringEx(const WCHAR *loc, DWORD flags, const WCHAR 
         return 0;
     }
     if (!validate_compare(flags)) return 0;
-    const tt_nls_locale *l = name_or_fail(loc);
+    const tt_nls_locale *l = name_or_transient(loc);
     return l ? tt_nls_compare(l, flags, a, la, b, lb) : 0;
 }
 static WINAPI int tt_CompareStringW(DWORD lcid, DWORD flags, const WCHAR *a, int la, const WCHAR *b, int lb)
@@ -1702,7 +1754,7 @@ static WINAPI int tt_CompareStringA(DWORD lcid, DWORD flags, const char *a, int 
 static WINAPI int tt_LCMapStringEx(const WCHAR *loc, DWORD flags, const WCHAR *s, int sl, WCHAR *d, int dl, void *v, void *r, LPARAM p)
 {
     (void)v; (void)r; (void)p;
-    const tt_nls_locale *l = name_or_fail(loc);
+    const tt_nls_locale *l = name_or_transient(loc);
     return l ? lcmap(l, flags, s, sl, d, dl) : 0;
 }
 static WINAPI int tt_LCMapStringW(DWORD lcid, DWORD flags, const WCHAR *s, int sl, WCHAR *d, int dl)

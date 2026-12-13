@@ -321,6 +321,7 @@ static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *i
 {
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(ret, sizeof(ULONG), &pst)) return pst;
+    if (!TT_64 && (cls < 1 || cls > 52)) return ST_INVALID_INFO_CLASS;
     if (len && !tt_probe_write_range(info, len, &pst)) return pst;
     if (cls < 1 || cls > 52) return ST_INVALID_INFO_CLASS;
     if (cls == 20 /* TokenElevation */ && len < 4) {
@@ -332,7 +333,10 @@ static WINAPI NTSTATUS tt_NtQueryInformationToken(HANDLE token, int cls, void *i
     if (v == -1 || v == -2) return ST_OBJECT_TYPE_MISMATCH;
     if (v != -4 && v != -5 && v != -6) {
         tt::Ref any = tt::handle(token, 0);
-        if (!any) return ST_INVALID_HANDLE;
+        if (!any) {
+            if (!TT_64 && cls == 1) { ULONG w = 0xFFFFFFF8u; memcpy(ret, &w, sizeof w); }
+            return ST_INVALID_HANDLE;
+        }
         if (any->type != TT_OBJ_CUSTOM || any->u.custom.kind != 'K')
             return ST_OBJECT_TYPE_MISMATCH;
         DWORD rights = tt_handle_access(token);

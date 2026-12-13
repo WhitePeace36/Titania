@@ -245,6 +245,20 @@ static WINAPI const CERT_CONTEXT *tt_CertCreateSelfSignCertificate(ULONG_PTR h, 
                 api<BOOL (WINAPI *)(ULONG_PTR)>("advapi32", "CryptDestroyKey")(key);
             } else EVP_PKEY_free(k);
         }
+    } else if (!kpi && !(flags & 2 /* CERT_CREATE_SELFSIGN_NO_KEY_INFO */) && capi_is_prov(h)) {
+        /* Windows queries PP_CONTAINER/PP_NAME/PP_PROVTYPE to attach CERT_KEY_PROV_INFO_PROP_ID;
+         * an ephemeral CRYPT_VERIFYCONTEXT handle has no container and fails unless NO_KEY_INFO is set. */
+        typedef BOOL (WINAPI *gpp_t)(ULONG_PTR, DWORD, BYTE *, DWORD *, DWORD);
+        gpp_t gpp = api<gpp_t>("advapi32", "CryptGetProvParam");
+        char cname[260] = {}, pname_a[260] = {};
+        DWORD clen = sizeof cname, plen = sizeof pname_a, ptype = 1, ptlen = sizeof ptype;
+        if (!gpp || !gpp(h, 6 /* PP_CONTAINER */, (BYTE *)cname, &clen, 0)) return nullptr;
+        if (!gpp(h, 4 /* PP_NAME */, (BYTE *)pname_a, &plen, 0)) pname_a[0] = 0;
+        gpp(h, 16 /* PP_PROVTYPE */, (BYTE *)&ptype, &ptlen, 0);
+        cont = u2w(cname);
+        pname = u2w(pname_a);
+        made = { cont.data(), pname[0] ? pname.data() : nullptr, ptype, 0, 0, nullptr, spec };
+        kpi = &made;
     }
     EVP_PKEY *k = key_of_handle(h, spec);
     auto cleanup = [&]() { if (own_prov) { if (ncrypt_is_key(h)) api<ncfree_t>("ncrypt", "NCryptFreeObject")(h); else api<release_t>("advapi32", "CryptReleaseContext")(h, 0); } };

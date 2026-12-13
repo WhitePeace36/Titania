@@ -334,8 +334,13 @@ static void test_cls30_and_siblings(HMODULE nt)
           "cls=7 exact st=%#lx port=%#Ix ret=%lu", (unsigned long)st, (size_t)port[0], (unsigned long)ret);
     ret = 0;
     st = pQip(self, 7, port, sizeof(ULONG_PTR) + 4, &ret);
+#ifdef _WIN64
     CHECK(st == ST_INFO_LEN_MISMATCH && ret == 0,
           "cls=7 oversize st=%#lx ret=%lu", (unsigned long)st, (unsigned long)ret);
+#else
+    CHECK(st == ST_INFO_LEN_MISMATCH && ret == 0xFFFFFFFCu,
+          "cls=7 oversize i386 st=%#lx ret=%#lx", (unsigned long)st, (unsigned long)ret);
+#endif
 
     /* Sibling cls=31 ProcessDebugFlags: exact length parity */
     ULONG flags[2] = { 0, 0 };

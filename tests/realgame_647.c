@@ -299,9 +299,10 @@ static void test_sysinfo_149_163(void)
     BYTE buf[8];
     ULONG ret = 0;
 
-    /* Class 149: SystemKernelDebuggerInformationEx (3 zero bytes) */
+    /* Class 149: SystemKernelDebuggerInformationEx (3 zero bytes on x64; WoW64 QSI returns STATUS_INVALID_INFO_CLASS) */
     ret = 0;
     NTSTATUS st = pQsi(149, buf, 2, &ret);
+#ifdef _WIN64
     CHECK(st == STATUS_INFO_LENGTH_MISMATCH && ret == 3, "QSI(149,2) st=%#lx ret=%lu", (unsigned long)st, (unsigned long)ret);
 
     memset(buf, 0xAA, sizeof buf);
@@ -309,6 +310,11 @@ static void test_sysinfo_149_163(void)
     st = pQsi(149, buf, 3, &ret);
     CHECK(st == 0 && ret == 3 && buf[0] == 0 && buf[1] == 0 && buf[2] == 0 && buf[3] == 0xAA,
           "QSI(149,3) st=%#lx ret=%lu bytes=%02x %02x %02x %02x", (unsigned long)st, (unsigned long)ret, buf[0], buf[1], buf[2], buf[3]);
+#else
+    CHECK(st == (NTSTATUS)0xC0000003L, "QSI(149,2) i386 st=%#lx", (unsigned long)st);
+    st = pQsi(149, buf, 3, &ret);
+    CHECK(st == (NTSTATUS)0xC0000003L, "QSI(149,3) i386 st=%#lx", (unsigned long)st);
+#endif
 
     ret = 0;
     st = pQsiEx(149, NULL, 0, buf, 2, &ret);

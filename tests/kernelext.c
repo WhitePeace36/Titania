@@ -419,7 +419,7 @@ static void test_nls(void)
     SetLastError(0xdeadbeef);
     CHECK(GetLocaleInfoW(0x1000, LOCALE_SDECIMAL, b, 128) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
-    CHECK(GetLocaleInfoEx(L"xx-YY", LOCALE_SDECIMAL, b, 128) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(GetLocaleInfoEx(L"zz-INVALID-999", LOCALE_SDECIMAL, b, 128) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
     CHECK(GetLocaleInfoA(0x0409, LOCALE_SLONGDATE, a, 3) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
 
@@ -515,7 +515,7 @@ static void test_nls(void)
     SetLastError(0xdeadbeef);
     CHECK(CompareStringEx(L"en-US", 0x40000000 >> 1 /* 0x20000000 */, L"a", -1, L"b", -1, NULL, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
     SetLastError(0xdeadbeef);
-    CHECK(CompareStringEx(L"xx-YY", 0, L"a", -1, L"b", -1, NULL, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(CompareStringEx(L"zz-INVALID-999", 0, L"a", -1, L"b", -1, NULL, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
     CHECK(CompareStringW(0x1000, 0, L"a", -1, L"b", -1) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     /* lstrcmp: CompareString in the thread locale */
@@ -602,7 +602,7 @@ static void test_nls(void)
     SetLastError(0xdeadbeef);
     CHECK(LCMapStringEx(L"en-US", 0, L"a", 1, b, 128, NULL, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_FLAGS);
     SetLastError(0xdeadbeef);
-    CHECK(LCMapStringEx(L"xx-YY", LCMAP_UPPERCASE, L"a", 1, b, 128, NULL, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
+    CHECK(LCMapStringEx(L"zz-INVALID-999", LCMAP_UPPERCASE, L"a", 1, b, 128, NULL, NULL, 0) == 0 && GetLastError() == ERROR_INVALID_PARAMETER);
     SetLastError(0xdeadbeef);
     CHECK(LCMapStringEx(L"en-US", LCMAP_UPPERCASE, L"abc", 3, b, 2, NULL, NULL, 0) == 0 && GetLastError() == ERROR_INSUFFICIENT_BUFFER);
 

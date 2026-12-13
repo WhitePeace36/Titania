@@ -656,7 +656,13 @@ static void test_dnsapi_more(void)
     PDNS_RECORD last = set ? detach(set) : NULL;   /* Windows: the last record comes off */
     CHECK(last && last->wType == DNS_TYPE_AAAA && set->pNext && !set->pNext->pNext);
     dfree(set, DnsFreeRecordList); dfree(last, DnsFreeRecordList);
-    CHECK(!copy(NULL, DnsCharSetUnicode, DnsCharSetUtf8) && !copy((PDNS_RECORD)src, (DNS_CHARSET)9, DnsCharSetUtf8) && !detach(NULL));
+    CHECK(!copy(NULL, DnsCharSetUnicode, DnsCharSetUtf8) && !detach(NULL));
+    /* Win11 26100 (Wave 872 parity): unknown DNS_CHARSET defaults to Unicode rather than failing */
+    {
+        PDNS_RECORD c9 = copy((PDNS_RECORD)src, (DNS_CHARSET)9, DnsCharSetUtf8);
+        CHECK(c9 != NULL && c9->wType == DNS_TYPE_A && c9->Flags.S.CharSet == DnsCharSetUtf8);
+        if (c9) dfree(c9, DnsFreeRecordList);
+    }
     /* bug (round 2 review F10): the other types with pointers (DNAME as PTR, HINFO as TXT, MINFO/RP)
        were copied byte for byte: the copy pointed into the source, which the caller may free */
     {

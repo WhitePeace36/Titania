@@ -1238,7 +1238,7 @@ src/http.cpp              ^(wininet|winhttp|wave_884)\b
 src/wininet.cpp           ^(wininet|winhttp|wave_884)\b
 src/msi_db.cpp            ^(msi|wave_884)\b
 src/msi_package.cpp       ^(msi|msi_patch|wave_884)\b
-src/crypt_keys.cpp        ^(crypt32|wave_884)\b
+src/crypt_keys.cpp        ^(crypt32|wave_884|wave_886b)\b
 src/crypt_cmsg_param.cpp  ^(crypt32|wave_884)\b
 src/crypt_msg.cpp         ^(crypt32|wintrust_cryptnet|wave_884)\b
 
@@ -1251,3 +1251,7 @@ src/gdiplus.cpp           ^(gdiplus|gdiplusext|wave_886a)\b
 src/gdiplus_path.cpp      ^(gdiplus|gdiplusext|wave_886a)\b
 src/gdiplus_draw.cpp      ^(gdiplus|gdiplusext|wave_886a)\b
 src/gdiplus_brush.cpp     ^(gdiplus|gdiplusext|wave_886a)\b
+tests/wave_886b.c         ^wave_886b\b
+src/ntdll.cpp             ^(ntdll|wave_886b)\b
+src/proton_ntdll.cpp      ^(ntdll|wave_886b)\b
+src/nls.cpp               ^(kernelext|wave_886b)\b

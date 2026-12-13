@@ -249,7 +249,11 @@ static void test_nt_precedence(HMODULE nt)
     CHECK(pSIK(bogus, 999, buf, 4) == ST_INVALID_INFO_CLASS, "SIK(bogus, 999) -> INVALID_INFO_CLASS");
     CHECK(pSIK(bogus, 0, buf, 8) == ST_INVALID_HANDLE, "SIK(bogus, 0, len=8) -> INVALID_HANDLE");
 
+#ifdef _WIN64
     CHECK(pQO(bogus, 999, buf, 64, &ret) == ST_INVALID_HANDLE, "QO(bogus, 999) -> INVALID_HANDLE (Win26100 parity)");
+#else
+    CHECK(pQO(bogus, 999, buf, 64, &ret) == ST_INVALID_INFO_CLASS, "QO(bogus, 999) i386 -> INVALID_INFO_CLASS (WoW64 parity)");
+#endif
     CHECK(pQO(GetCurrentProcess(), 999, buf, 64, &ret) == ST_INVALID_INFO_CLASS, "QO(self, 999) -> INVALID_INFO_CLASS");
     CHECK(pQO(bogus, 0, buf, 64, &ret) == ST_INVALID_HANDLE, "QO(bogus, 0, len=64) -> INVALID_HANDLE (Win26100 parity)");
 }
