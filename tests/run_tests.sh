@@ -2042,6 +2042,7 @@ run "wave_859b (Wave 859b: x86 ABI stack-pop balance + gdi32/user32/win32u crash
 run "wave_867 (Wave 867: Win11 26100 matrix error-code & GLE parity for ws2_32, winhttp, wtsapi32, mscms, powrprof, httpapi, msacm32, dwmapi, rsaenh)" "WAVE_867 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_867.exe
 run "wave_870 (Wave 870: DefaultHandler unconnected marshal, QSI procperf length parity, JScript runtime error reporting, stack overflow + _resetstkoflw)" "WAVE_870 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_870.exe
 run "wave_868 (Wave 868: Win11 26100 matrix OK->OK error-code & GLE parity across dbghelp/crypt32/shlwapi/winmm/imm32/wintrust/comctl32/urlmon)" "WAVE_868 OK" env PIPEWIRE_REMOTE=titania-no-such-server WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 TITANIA_AUDIO=null ../titania wave_868.exe
+run "wave_871 (Wave 871: Win26100 errcode_oracle parity: DPI AdjustWindowRectExForDpi, iphlpapi/WMI GLE, bad SD revision STATUS_UNKNOWN_REVISION, wsock32 #1001)" "WAVE_871 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_871.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

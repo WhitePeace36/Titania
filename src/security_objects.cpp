@@ -270,6 +270,7 @@ DWORD tt_sa_check(const void *sa)
 {
     const SD_ *sd = sa_sd(sa);
     if (!sd) return 0;
+    if (sd->Revision != 1) return 1305 /* ERROR_UNKNOWN_REVISION */;
     sd_view v;
     bool bad_acl;
     if (!view_sd(sd, (size_t)-1, v, &bad_acl)) return bad_acl ? 1336 /* ERROR_INVALID_ACL */ : ERROR_INVALID_SECURITY_DESCR;

@@ -263,15 +263,16 @@ static WINAPI BOOL tt_AdjustWindowRectEx(RECT *r, DWORD style, BOOL menu, DWORD 
     return TRUE;
 }
 static WINAPI BOOL tt_AdjustWindowRect(RECT *r, DWORD style, BOOL menu) { return tt_AdjustWindowRectEx(r, style, menu, 0); }
-/* the frame at another DPI: of the borders only the sizing one scales (SM_CXBORDER 1 + SM_CXPADDEDBORDER, each
- * rounded by itself), the caption and menu bar keep their 1-pixel line, the client edge stays 2 (SM_CXEDGE) */
+/* the frame at another DPI: of the borders only the sizing one scales (SM_CXBORDER 1 + SM_CXPADDEDBORDER 4, each
+ * rounded by itself; Win10+ AdjustWindowRectExForDpi always includes the padded border regardless of subsystem version),
+ * the caption and menu bar keep their 1-pixel line, the client edge stays 2 (SM_CXEDGE) */
 static WINAPI BOOL tt_AdjustWindowRectExForDpi(RECT *r, DWORD style, BOOL menu, DWORD ex, UINT dpi)
 {
     if (!r || !tt_mem_writable(r, sizeof *r)) { tt_set_last_error(r ? ERROR_NOACCESS_ : ERROR_INVALID_PARAMETER); return FALSE; }
     if (!dpi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     RECT ins; frame_insets(style, ex, &ins);
-    int cap = ins.top - ins.bottom, d = (int)dpi, b = ins.left, pad = padded_border();
-    if (!tt_is_child_style(style)) b = toplevel_border(style, ex, MulDiv_(1, d, 96), pad ? MulDiv_(pad, d, 96) : 0);
+    int cap = ins.top - ins.bottom, d = (int)dpi, b = ins.left;
+    if (!tt_is_child_style(style)) b = toplevel_border(style, ex, MulDiv_(1, d, 96), MulDiv_(4, d, 96));
     else if (b >= 7) b += MulDiv_(1, d, 96) + MulDiv_(4, d, 96) - 5;   /* a child's sizing border (frame_insets) */
     int top = b + (cap > 0 ? MulDiv_(cap - 1, d, 96) + 1 : 0);
     if (ex & 0x200 /* WS_EX_CLIENTEDGE */) { b += 2; top += 2; }

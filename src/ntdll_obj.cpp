@@ -292,6 +292,11 @@ NTSTATUS created(HANDLE h, const OA *oa, HANDLE *out, ACCESS_MASK access = 1)
         case ERROR_INVALID_PARAMETER: return ST_INVALID_PARAMETER;
         case ERROR_ACCESS_DENIED: return ST_ACCESS_DENIED;
         case ERROR_PATH_NOT_FOUND: return ST_OBJECT_PATH_NOT_FOUND;
+        case 1305 /* ERROR_UNKNOWN_REVISION */: return (NTSTATUS)0xC0000058;
+        case 1307 /* ERROR_INVALID_OWNER */: return (NTSTATUS)0xC000005A;
+        case 1314 /* ERROR_PRIVILEGE_NOT_HELD */: return (NTSTATUS)0xC0000061;
+        case 1336 /* ERROR_INVALID_ACL */: return (NTSTATUS)0xC0000077;
+        case 1338 /* ERROR_INVALID_SECURITY_DESCR */: return (NTSTATUS)0xC0000079;
         default: return ST_NO_MEMORY;
         }
     }

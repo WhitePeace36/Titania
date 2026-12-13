@@ -976,7 +976,6 @@ src/mpr.cpp               ^(netapi32|p2_sec_439|wave_857|wave_859b)\b
 src/kbdlayout.cpp         ^(keyboard|user32ext|wave_859b)\b
 src/ansi_compat.cpp       ^(ansicompat|user32ext|wave_859b)\b
 src/gdi_ddi_local_ext.cpp ^(gdi_ddi_local_561|wave_859b)\b
-
 # Wave 867 (Win11 26100 matrix error-code & GLE parity: ws2_32, winhttp, wtsapi32, mscms, powrprof, httpapi, msacm32, dwmapi, rsaenh)
 tests/wave_867.c          ^wave_867\b
 src/crypto.cpp            ^(security|wave_867)\b
@@ -993,7 +992,7 @@ src/ws2_32_dns.cpp        ^(sockets|sockasync|sockmsg|sockext|sockrobust|wave_86
 src/ws2_32_sock.cpp       ^(sockets|sockasync|sockmsg|sockext|sockrobust|wave_867)\b
 tests/wave_870.c          ^wave_870\b
 src/ole32_ext.cpp         ^(com_conformance_586|ole_wave1_573|marshal|p3_com_450|wave_860|wave_864|wave_870)\b
-src/ntdll.cpp             ^(ntdll|kernelext|wave_870)\b
+src/ntdll.cpp             ^(ntdll|kernelext|registry|wave_870|wave_871)\b
 src/p2_web_script_classes.cpp ^(p2_web_436|p2_2_web_xml_script_486|script_task_612|wave_870)\b
 
 tests/wave_868.c          ^wave_868\b
@@ -1029,3 +1028,12 @@ src/dpa.cpp               ^(comctl32|comctl32_conf_602|wave_868)\b
 src/scrollbar.cpp         ^(comctl32|wave_868)\b
 src/toolbar.cpp           ^(comctl32|wave_868)\b
 src/urlmon.cpp            ^(urlmon|wave_868)\b
+tests/wave_871.c          ^wave_871\b
+src/user32_geom.cpp       ^(dpi|wave_832|wave_871)\b
+src/iphlpapi.cpp          ^(iphlpapi|wave_841|wave_853|wave_863|wave_871)\b
+src/wmi.cpp               ^(wmi|wave_853|wave_871)\b
+src/security_objects.cpp  ^(security|wave_865|wave_871)\b
+src/sync.cpp              ^(sync|security|wave_871)\b
+src/shobj.cpp             ^(sync|security|wave_871)\b
+src/ntdll_obj.cpp         ^(ntdll|security|sync|wave_871)\b
+src/ntdll_vm.cpp          ^(ntdll|vm|security|wave_871)\b

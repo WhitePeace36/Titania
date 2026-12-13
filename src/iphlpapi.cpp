@@ -775,6 +775,7 @@ static WINAPI DWORD tt_ConvertInterfaceGuidToLuid(const IP_GUID *g, ULONG64 *lui
 /* the interface a packet to dst would leave by (a connected UDP socket tells the source address) */
 static DWORD best_interface(const sockaddr_storage &dst, socklen_t dl, DWORD *idx)
 {
+    tt_set_last_error(0);
     int u = socket(dst.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     sockaddr_storage loc; socklen_t ll = sizeof loc;
     bool ok = u >= 0 && !connect(u, (const sockaddr *)&dst, dl) && !getsockname(u, (sockaddr *)&loc, &ll);
@@ -966,6 +967,7 @@ static WINAPI DWORD tt_GetBestRoute2(const ULONG64 *luid, DWORD index, const SOC
         if (dst_lo && !(want->flags & IFF_LOOPBACK)) return ERR_INVALID_PARAMETER;
     }
     unsigned oif = src_if ? src_if->index : want ? want->index : fam == AF_INET6 ? dest->u.v6.scope : 0;   /* a link-local destination names its link */
+    tt_set_last_error(0);
     route_info r = route_get(fam, d, s, oif, false);
     if (!r.ok) return r.err == ENETUNREACH || r.err == EHOSTUNREACH ? 1231 /* ERROR_NETWORK_UNREACHABLE */ : r.err == EINVAL ? ERR_INVALID_PARAMETER : 1168 /* ERROR_NOT_FOUND */;
     if (r.type == RTN_UNREACHABLE || r.type == RTN_BLACKHOLE || r.type == RTN_PROHIBIT) return 1231;
@@ -1335,6 +1337,7 @@ static DWORD subscribe(int kind, ULONG family, void *cb, void *ctx, BOOLEAN init
         tt::ScopedLock l(note_lock);
         sub_unref_locked(s);
     }
+    tt_set_last_error(0);
     return NO_ERROR_;
 }
 static WINAPI DWORD tt_NotifyIpInterfaceChange(USHORT family, mib_cb cb, void *ctx, BOOLEAN initial, HANDLE *h) { return subscribe(0, family, (void *)cb, ctx, initial, h); }
@@ -1347,7 +1350,7 @@ static bool iph26_cancel_notify(HANDLE h);
 static WINAPI DWORD tt_CancelMibChangeNotify2(HANDLE h)
 {
     if (!h) return 6 /* ERROR_INVALID_HANDLE */;
-    if (iph26_cancel_notify(h)) return NO_ERROR_;
+    if (iph26_cancel_notify(h)) { tt_set_last_error(0); return NO_ERROR_; }
     tt::ScopedLock l(note_lock);
     for (size_t k = 0; k < subs.size(); k++)
         if ((HANDLE)subs[k] == h) {
@@ -1362,6 +1365,7 @@ static WINAPI DWORD tt_CancelMibChangeNotify2(HANDLE h)
             if (!shutdown_in_progress || !shutdown_in_progress())
                 while (s->running > own) pthread_cond_wait(&note_cond, &note_lock);
             sub_unref_locked(s);
+            tt_set_last_error(0);
             return NO_ERROR_;
         }
     return 6 /* ERROR_INVALID_HANDLE */;
@@ -1727,6 +1731,7 @@ template <class T> static DWORD mib_table(const std::vector<T> &rows, void **out
     *(ULONG *)t = (ULONG)rows.size();
     if (!rows.empty()) memcpy(t + 8, rows.data(), rows.size() * sizeof(T));
     *out = t;
+    tt_set_last_error(0);
     return NO_ERROR_;
 }
 static bool family_arg(ULONG f) { return f == 0 || f == AF_INET || f == WS_AF_INET6; }
@@ -2064,6 +2069,7 @@ static WINAPI DWORD tt_GetIpStatisticsEx(IPSTATS_ *st, ULONG family)
 {
     if (!st) return ERR_INVALID_PARAMETER;
     if (family != AF_INET && family != WS_AF_INET6) return 50 /* ERROR_NOT_SUPPORTED */;
+    tt_set_last_error(0);
     snmp_vals s = read_snmp();
     memset(st, 0, sizeof *st);
     std::vector<ifc> list = interfaces();
@@ -2101,6 +2107,7 @@ static WINAPI DWORD tt_GetTcpStatisticsEx(TCPSTATS_ *st, ULONG family)
 {
     if (!st) return ERR_INVALID_PARAMETER;
     if (family != AF_INET && family != WS_AF_INET6) return 50 /* ERROR_NOT_SUPPORTED */;
+    tt_set_last_error(0);
     snmp_vals s = read_snmp();   /* Linux counts TCP for both families together */
     memset(st, 0, sizeof *st);
     st->RtoAlgorithm = (DWORD)s["Tcp.RtoAlgorithm"]; st->RtoMin = (DWORD)s["Tcp.RtoMin"]; st->RtoMax = (DWORD)s["Tcp.RtoMax"];
@@ -2119,6 +2126,7 @@ static WINAPI DWORD tt_GetUdpStatisticsEx(UDPSTATS_ *st, ULONG family)
 {
     if (!st) return ERR_INVALID_PARAMETER;
     if (family != AF_INET && family != WS_AF_INET6) return 50 /* ERROR_NOT_SUPPORTED */;
+    tt_set_last_error(0);
     snmp_vals s = read_snmp();
     bool v6 = family != AF_INET;
     st->InDatagrams = (DWORD)s[v6 ? "Udp6InDatagrams" : "Udp.InDatagrams"]; st->NoPorts = (DWORD)s[v6 ? "Udp6NoPorts" : "Udp.NoPorts"];
@@ -3293,6 +3301,7 @@ static DWORD mib_table4(const std::vector<IFSTACK_ROW_> &rows, void **out)
     memcpy(t, &n, 4);
     if (!rows.empty()) memcpy(t + 4, rows.data(), rows.size() * sizeof(IFSTACK_ROW_));
     *out = t;
+    tt_set_last_error(0);
     return NO_ERROR_;
 }
 

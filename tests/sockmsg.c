@@ -344,10 +344,11 @@ static void wsock32_ordinals(void)
     CHECK(w != NULL && w2 != NULL);
     static const int ords[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
         51, 52, 53, 54, 55, 56, 57, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 151,
-        500, 1000, 1001, 1100, 1101, 1102, 1103, 1104, 1105, 1106, 1107, 1108, 1109, 1110, 1111, 1112, 1113, 1114, 1115, 1116,
+        500, 1000, 1100, 1101, 1102, 1103, 1104, 1105, 1106, 1107, 1108, 1109, 1110, 1111, 1112, 1113, 1114, 1115, 1116,
         1117, 1118, 1119, 1120, 1130, 1140, 1141, 1142 };
     for (unsigned i = 0; i < sizeof ords / sizeof *ords; i++)
         if (!GetProcAddress(w, MAKEINTRESOURCEA(ords[i]))) { printf("FAIL: wsock32 #%d missing\n", ords[i]); fails++; }
+    CHECK(GetProcAddress(w, MAKEINTRESOURCEA(1001)) == NULL);
     CHECK(GetProcAddress(w, MAKEINTRESOURCEA(1099)) == NULL);
     ULONG (WINAPI *p_inet_addr)(const char *) = (void *)GetProcAddress(w, MAKEINTRESOURCEA(10));
     char *(WINAPI *p_inet_ntoa)(struct in_addr) = (void *)GetProcAddress(w, MAKEINTRESOURCEA(11));

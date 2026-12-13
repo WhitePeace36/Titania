@@ -2378,12 +2378,14 @@ public:
             if (hr == WBEM_E_NOT_FOUND)
                 TT_TRACE("wmi: %s.%s not available\n", o_.cls.c_str(), n.c_str());
             pthread_mutex_unlock(&lock_);
+            if (hr == S_OK) tt_set_last_error(0);
             return hr;
         }
         if (val) fill_variant(*p, val);
         if (type) *type = p->cim;
         if (flavor) *flavor = WBEM_FLAVOR_ORIGIN_PROPAGATED;
         pthread_mutex_unlock(&lock_);
+        tt_set_last_error(0);
         return S_OK;
     }
     HRESULT WINAPI Put(LPCWSTR name, LONG flags, VARIANT *val, LONG type) override
@@ -3667,6 +3669,7 @@ public:
         if (obj) *obj = nullptr;
         bool semisync = (flags & WBEM_FLAG_RETURN_IMMEDIATELY) != 0 && res != nullptr;
         if (!semisync && !obj) return WBEM_E_INVALID_PARAMETER;
+        tt_set_last_error(0);
         ClassObject *co = nullptr;
         HRESULT hr;
         if (!path || !*path) {
@@ -3828,6 +3831,7 @@ public:
     HRESULT WINAPI ExecQuery(BSTR lang, BSTR text, LONG flags, IWbemContext *, IEnumWbemClassObject **e) override
     {
         if (!e || !lang || !*lang || !text || !*text) return WBEM_E_INVALID_PARAMETER;
+        tt_set_last_error(0);
         *e = nullptr;
         if (!ieq(u8(lang), "WQL")) return WBEM_E_INVALID_QUERY_TYPE;
         std::string t = u8(text);
@@ -4800,6 +4804,7 @@ public:
     {
         (void)user; (void)pw; (void)locale; (void)flags; (void)auth; (void)ctx;
         if (!out || !res) return WBEM_E_INVALID_PARAMETER;
+        tt_set_last_error(0);
         *out = nullptr;
         std::string ns = u8(res);
         for (char &c : ns) if (c == '/') c = '\\';

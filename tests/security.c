@@ -1885,8 +1885,8 @@ static void test_creation_sd_r2(void)
         LocalFree(sd);
         SECURITY_DESCRIPTOR bad; InitializeSecurityDescriptor(&bad, SECURITY_DESCRIPTOR_REVISION); bad.Revision = 7; sa.lpSecurityDescriptor = &bad;
         SetLastError(0xdeadbeef); h = CreateFileA(f2, GENERIC_WRITE, 0, &sa, CREATE_NEW, 0, NULL);
-        CHECK(h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_INVALID_SECURITY_DESCR && GetFileAttributesA(f2) == INVALID_FILE_ATTRIBUTES);
-        SetLastError(0xdeadbeef); CHECK(!CreateDirectoryA(f2, &sa) && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+        CHECK(h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_UNKNOWN_REVISION && GetFileAttributesA(f2) == INVALID_FILE_ATTRIBUTES);
+        SetLastError(0xdeadbeef); CHECK(!CreateDirectoryA(f2, &sa) && GetLastError() == ERROR_UNKNOWN_REVISION);
         if (!uac) {   /* Administrators may own what an elevated administrator makes */
             sd = sddl_sd("O:BAD:(A;;FA;;;WD)"); sa.lpSecurityDescriptor = sd;
             h = CreateFileA(f2, GENERIC_WRITE, 0, &sa, CREATE_NEW, 0, NULL); CHECK(h != INVALID_HANDLE_VALUE); CloseHandle(h);
@@ -1967,9 +1967,9 @@ static void test_creation_sd_r2(void)
           CloseHandle(dt); CloseHandle(pt); LocalFree(tsd); }
         /* invalid descriptors fail the creation */
         SECURITY_DESCRIPTOR bad; InitializeSecurityDescriptor(&bad, SECURITY_DESCRIPTOR_REVISION); bad.Revision = 7; sa.lpSecurityDescriptor = &bad;
-        SetLastError(0xdeadbeef); CHECK(!CreateEventA(&sa, TRUE, FALSE, NULL) && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
-        SetLastError(0xdeadbeef); CHECK(!CreateMutexA(&sa, FALSE, "tt_sd_bad_mutex") && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
-        SetLastError(0xdeadbeef); CHECK(!CreateWaitableTimerA(&sa, TRUE, NULL) && GetLastError() == ERROR_INVALID_SECURITY_DESCR);
+        SetLastError(0xdeadbeef); CHECK(!CreateEventA(&sa, TRUE, FALSE, NULL) && GetLastError() == ERROR_UNKNOWN_REVISION);
+        SetLastError(0xdeadbeef); CHECK(!CreateMutexA(&sa, FALSE, "tt_sd_bad_mutex") && GetLastError() == ERROR_UNKNOWN_REVISION);
+        SetLastError(0xdeadbeef); CHECK(!CreateWaitableTimerA(&sa, TRUE, NULL) && GetLastError() == ERROR_UNKNOWN_REVISION);
         LocalFree(sd);
     }
     /* registry keys: RegCreateKeyEx's descriptor, inherited by subkeys; RegSetKeySecurity; GetSecurityInfo/GetNamedSecurityInfo */
