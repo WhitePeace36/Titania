@@ -584,12 +584,14 @@ static WINAPI DWORD tt_GetSecurityInfo(HANDLE h, int type, DWORD what, void **ow
     if ((what & 8) && !priv_enabled(8)) return ERROR_PRIVILEGE_NOT_HELD;
     DWORD err = 0;
     std::vector<BYTE> k = sd_for_handle(h, type, what & 0x1F, &err);
-    if (err) return err;
+    if (err) { tt_set_last_error(err); return err; }
     return return_sd(k, what, owner, group, dacl, sacl, sd);
 }
 static DWORD named_security(const char *n, int type, DWORD what, void **o, void **g, void **d, void **s, void **sd)
 {
     if (!n) return ERROR_INVALID_PARAMETER;
+    if (type <= 0 || type > 12) return ERROR_INVALID_PARAMETER;
+    if (type == 3 /* SE_PRINTER */) { tt_set_last_error(1801u /* ERROR_INVALID_PRINTER_NAME */); return 1801u; }
     if ((what & 8) && !priv_enabled(8)) return ERROR_PRIVILEGE_NOT_HELD;
     std::vector<BYTE> k;
     if (is_registry_type(type)) {
@@ -644,12 +646,18 @@ static WINAPI DWORD tt_SetSecurityInfo(HANDLE h, int type, DWORD what, void *o, 
 {
     if (!h) return ERROR_INVALID_HANDLE;
     if (!handle_type_ok(type)) return ERROR_INVALID_PARAMETER;
+    if (((what & 1) && o && !sid_valid(o)) || ((what & 2) && g && !sid_valid(g))) return ERROR_INVALID_PARAMETER;
     SD_ sd = sd_from_parts(what, o, g, d, s);
-    return set_handle_sd(h, type, what, &sd, true);
+    DWORD e = set_handle_sd(h, type, what, &sd, true);
+    if (e == ERROR_INVALID_HANDLE) tt_set_last_error(e);
+    return e;
 }
 static DWORD set_named_security(const char *n, int type, DWORD what, void *o, void *g, void *d, void *s)
 {
     if (!n) return ERROR_INVALID_PARAMETER;
+    if (type <= 0 || type > 12) return ERROR_INVALID_PARAMETER;
+    if (type == 3 /* SE_PRINTER */) { tt_set_last_error(1801u /* ERROR_INVALID_PRINTER_NAME */); return 1801u; }
+    if (((what & 1) && o && !sid_valid(o)) || ((what & 2) && g && !sid_valid(g))) return ERROR_INVALID_PARAMETER;
     SD_ sd = sd_from_parts(what, o, g, d, s);
     if (is_registry_type(type)) {
         DWORD e = 0;
@@ -683,6 +691,7 @@ static WINAPI BOOL tt_SetFileSecurityA(const char *f, DWORD what, SD_ *sd) { ret
 static WINAPI BOOL tt_SetFileSecurityW(const WCHAR *f, DWORD what, SD_ *sd) { char *a = f ? tt_w2u(f, -1) : nullptr; BOOL r = set_file_security(a, what, sd); free(a); return r; }
 static WINAPI BOOL tt_SetKernelObjectSecurity(HANDLE h, DWORD what, SD_ *sd)
 {
+    if ((!sd && !h) || (sd && !tt_mem_readable(sd, 20))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     if (what & 8 /* SACL_SECURITY_INFORMATION */) {
         sd_view v;
         if (DWORD e = check_set_sd(sd, what & ~8u, v)) { tt_set_last_error(e); return FALSE; }
@@ -749,6 +758,7 @@ static BOOL copy_sd(const std::vector<BYTE> &k, BYTE *sd, DWORD len, DWORD *need
 }
 static BOOL file_security(const char *path, DWORD what, BYTE *sd, DWORD len, DWORD *need)
 {
+    if (!path || !path[0]) { tt_set_last_error(123u /* ERROR_INVALID_NAME */); return FALSE; }
     char *u;
     int dir = -1;
     if (DWORD e = file_path(path, &u, &dir)) { tt_set_last_error(e); return FALSE; }
@@ -764,6 +774,10 @@ static WINAPI BOOL tt_GetFileSecurityW(const WCHAR *f, DWORD what, BYTE *sd, DWO
 static WINAPI BOOL tt_GetFileSecurityA(const char *f, DWORD what, BYTE *sd, DWORD len, DWORD *need) { return file_security(tt::AU(f), what, sd, len, need); }
 static WINAPI BOOL tt_GetKernelObjectSecurity(HANDLE h, DWORD what, BYTE *sd, DWORD len, DWORD *need)
 {
+    if (!need || !tt_mem_writable(need, sizeof(DWORD)) || (len && (!sd || !tt_mem_writable(sd, len)))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     if ((what & 8) && !priv_enabled(8)) { tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD); return FALSE; }
     DWORD err = 0;
     std::vector<BYTE> k = sd_for_handle(h, 6, what & 0x1F, &err);
@@ -778,13 +792,14 @@ static WINAPI BOOL tt_GetKernelObjectSecurity(HANDLE h, DWORD what, BYTE *sd, DW
 #define SEF_AVOID_OWNER_CHECK 0x10
 static DWORD assign_sd(const SD_ *parent, const SD_ *creator, bool container, DWORD flags, HANDLE token, const GENERIC_MAPPING_ *map, std::vector<BYTE> &out)
 {
+    TokRef t(token ? token : (HANDLE)(LONG_PTR)-6, 0x8);
+    if (token && !t) return t.err ? t.err : ERROR_INVALID_HANDLE;
     sd_view p = {}, c = {};
     bool bad_acl;
     if (parent && !view_sd(parent, (size_t)-1, p, &bad_acl)) return bad_acl ? 1336 /* ERROR_INVALID_ACL */ : ERROR_INVALID_SECURITY_DESCR;
     if (creator && !view_sd(creator, (size_t)-1, c, &bad_acl)) return bad_acl ? 1336 : ERROR_INVALID_SECURITY_DESCR;
     if (!map) return ERROR_INVALID_PARAMETER;
     acl_overflow = false;
-    TokRef t(token ? token : (HANDLE)(LONG_PTR)-6, 0x8);
     if (!t && (!c.part[0] || !c.part[1])) return t.err ? t.err : ERROR_NO_TOKEN;
     sid_buf to, tg;
     if (t) { to = token_owner_sid(t.t); tt::ScopedLock l(t->lock); tg = t->group; }

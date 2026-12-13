@@ -324,9 +324,9 @@ static HRESULT create_aligned_mem_buf(DWORD len, DWORD align, IMFMediaBuffer_ **
 static WINAPI HRESULT tt_MFCreateMediaBufferFromMediaType(IMFMediaType_ *type, LONGLONG duration, DWORD min_length, DWORD align,
                                                           IMFMediaBuffer_ **out)
 {
-    if (!type) return E_INVALIDARG;
     if (!out) return E_POINTER;
     *out = nullptr;
+    if (!type) return E_INVALIDARG;
     GUID major, sub;
     HRESULT hr = type->GetMajorType(&major);
     if (hr < 0) return hr;
@@ -1066,6 +1066,7 @@ static HRESULT create_allocator(bool ex, const GUID *iid, void **out)
     if (!a) return E_OUTOFMEMORY;
     HRESULT hr = a->QueryInterface(*iid, out);
     a->Release();
+    if (ex && hr == E_NOINTERFACE) return E_INVALIDARG;
     return hr;
 }
 static WINAPI HRESULT tt_MFCreateVideoSampleAllocatorEx(const GUID *iid, void **out) { return create_allocator(true, iid, out); }

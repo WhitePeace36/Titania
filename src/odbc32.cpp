@@ -39,7 +39,7 @@ using SQLUINTEGER = uint32_t;
 using SQLLEN = intptr_t;
 using SQLULEN = uintptr_t;
 using SQLSETPOSIROW = uintptr_t;
-using SQLRETURN = SQLSMALLINT;
+using SQLRETURN = uint32_t; /* Zero-extend 16-bit SQLRETURN in EAX to match Win26100 x64/x86 ABI */
 using SQLHANDLE = void *;
 using SQLHENV = SQLHANDLE;
 using SQLHDBC = SQLHANDLE;
@@ -65,8 +65,8 @@ constexpr DWORD REG_DWORD_ = 4u;
 constexpr SQLRETURN SQL_SUCCESS_ = 0;
 constexpr SQLRETURN SQL_SUCCESS_WITH_INFO_ = 1;
 constexpr SQLRETURN SQL_NO_DATA_ = 100;
-constexpr SQLRETURN SQL_ERROR_ = -1;
-constexpr SQLRETURN SQL_INVALID_HANDLE_ = -2;
+constexpr SQLRETURN SQL_ERROR_ = 0xFFFFu;
+constexpr SQLRETURN SQL_INVALID_HANDLE_ = 0xFFFEu;
 
 /* Handle Types */
 constexpr SQLSMALLINT SQL_HANDLE_ENV_ = 1;
@@ -624,8 +624,8 @@ static std::u16string get_sysdir_u16()
 /* ---- Optional Host unixODBC (libodbc.so.2) Dynamic Loader ---- */
 struct HostOdbc {
     void *dl = nullptr;
-    SQLRETURN (*alloc_handle)(SQLSMALLINT, void *, void **) = nullptr;
-    SQLRETURN (*free_handle)(SQLSMALLINT, void *) = nullptr;
+    SQLSMALLINT (*alloc_handle)(SQLSMALLINT, void *, void **) = nullptr;
+    SQLSMALLINT (*free_handle)(SQLSMALLINT, void *) = nullptr;
 };
 
 HostOdbc g_host_odbc;
@@ -898,15 +898,14 @@ static void collect_drivers_from_registry(std::vector<std::pair<std::u16string, 
 
 static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE InputHandle, SQLHANDLE *OutputHandlePtr)
 {
-    if (!OutputHandlePtr || !probe_write(OutputHandlePtr, sizeof(SQLHANDLE))) {
-        return SQL_ERROR_;
-    }
-    *OutputHandlePtr = nullptr;
-
     tt::ScopedLock lk(g_odbc_mutex);
     switch (HandleType) {
     case SQL_HANDLE_ENV_: {
         if (InputHandle != nullptr) return SQL_INVALID_HANDLE_;
+        if (!OutputHandlePtr || !probe_write(OutputHandlePtr, sizeof(SQLHANDLE))) {
+            return SQL_ERROR_;
+        }
+        *OutputHandlePtr = nullptr;
         OdbcHandle *env = alloc_handle_locked(SQL_HANDLE_ENV_, nullptr);
         if (host_odbc()->alloc_handle) {
             void *hh = nullptr;
@@ -921,6 +920,10 @@ static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE Inpu
         OdbcHandle *env = find_handle_locked(SQL_HANDLE_ENV_, InputHandle);
         if (!env) return SQL_INVALID_HANDLE_;
         clear_diags(env);
+        if (!OutputHandlePtr || !probe_write(OutputHandlePtr, sizeof(SQLHANDLE))) {
+            return push_diag(env, SQL_ERROR_, "HY009", 0, u"[Microsoft][ODBC Driver Manager] Invalid use of null pointer");
+        }
+        *OutputHandlePtr = nullptr;
         if (env->odbc_version == 0) {
             return push_diag(env, SQL_ERROR_, "HY010", 0, u"[Microsoft][ODBC Driver Manager] Function sequence error");
         }
@@ -932,6 +935,10 @@ static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE Inpu
         OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, InputHandle);
         if (!dbc) return SQL_INVALID_HANDLE_;
         clear_diags(dbc);
+        if (!OutputHandlePtr || !probe_write(OutputHandlePtr, sizeof(SQLHANDLE))) {
+            return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"[Microsoft][ODBC Driver Manager] Invalid use of null pointer");
+        }
+        *OutputHandlePtr = nullptr;
         OdbcHandle *stmt = alloc_handle_locked(SQL_HANDLE_STMT_, dbc->self);
         stmt->imp_ard = stmt->ard = alloc_handle_locked(SQL_HANDLE_DESC_, nullptr, SQL_DESC_ALLOC_AUTO_)->self;
         stmt->imp_apd = stmt->apd = alloc_handle_locked(SQL_HANDLE_DESC_, nullptr, SQL_DESC_ALLOC_AUTO_)->self;
@@ -948,6 +955,10 @@ static WINAPI SQLRETURN tt_SQLAllocHandle(SQLSMALLINT HandleType, SQLHANDLE Inpu
         OdbcHandle *dbc = find_handle_locked(SQL_HANDLE_DBC_, InputHandle);
         if (!dbc) return SQL_INVALID_HANDLE_;
         clear_diags(dbc);
+        if (!OutputHandlePtr || !probe_write(OutputHandlePtr, sizeof(SQLHANDLE))) {
+            return push_diag(dbc, SQL_ERROR_, "HY009", 0, u"[Microsoft][ODBC Driver Manager] Invalid use of null pointer");
+        }
+        *OutputHandlePtr = nullptr;
         OdbcHandle *desc = alloc_handle_locked(SQL_HANDLE_DESC_, dbc->self, SQL_DESC_ALLOC_USER_);
         *OutputHandlePtr = desc->self;
         return SQL_SUCCESS_;
@@ -1370,10 +1381,10 @@ static WINAPI SQLRETURN tt_SQLGetDiagRecW(
     SQLWCHAR *SQLState, SQLINTEGER *NativeErrorPtr,
     SQLWCHAR *MessageText, SQLSMALLINT BufferLength, SQLSMALLINT *TextLengthPtr)
 {
-    if (RecNumber <= 0 || BufferLength < 0) return SQL_ERROR_;
     tt::ScopedLock lk(g_odbc_mutex);
     OdbcHandle *h = find_handle_locked(HandleType, Handle);
     if (!h) return SQL_INVALID_HANDLE_;
+    if (RecNumber <= 0 || BufferLength < 0) return SQL_ERROR_;
     size_t idx = static_cast<size_t>(RecNumber - 1);
     if (idx >= h->diags.size()) return SQL_NO_DATA_;
     const DiagRec &r = h->diags[idx];
@@ -1397,10 +1408,10 @@ static WINAPI SQLRETURN tt_SQLGetDiagRec(
     SQLCHAR *SQLState, SQLINTEGER *NativeErrorPtr,
     SQLCHAR *MessageText, SQLSMALLINT BufferLength, SQLSMALLINT *TextLengthPtr)
 {
-    if (RecNumber <= 0 || BufferLength < 0) return SQL_ERROR_;
     tt::ScopedLock lk(g_odbc_mutex);
     OdbcHandle *h = find_handle_locked(HandleType, Handle);
     if (!h) return SQL_INVALID_HANDLE_;
+    if (RecNumber <= 0 || BufferLength < 0) return SQL_ERROR_;
     size_t idx = static_cast<size_t>(RecNumber - 1);
     if (idx >= h->diags.size()) return SQL_NO_DATA_;
     const DiagRec &r = h->diags[idx];
@@ -1470,12 +1481,13 @@ static SQLRETURN get_diag_field_impl(
     case SQL_DIAG_NUMBER_: return write_i32(static_cast<SQLINTEGER>(h->diags.size()));
     case SQL_DIAG_RETURNCODE_: {
         if (DiagInfoPtr) {
-            if (!probe_write(DiagInfoPtr, sizeof(SQLRETURN))) return SQL_ERROR_;
-            memcpy(DiagInfoPtr, &h->last_rc, sizeof(SQLRETURN));
+            if (!probe_write(DiagInfoPtr, sizeof(SQLSMALLINT))) return SQL_ERROR_;
+            SQLSMALLINT rc16 = static_cast<SQLSMALLINT>(h->last_rc);
+            memcpy(DiagInfoPtr, &rc16, sizeof(SQLSMALLINT));
         }
         if (StringLengthPtr) {
             if (!probe_write(StringLengthPtr, sizeof(SQLSMALLINT))) return SQL_ERROR_;
-            *StringLengthPtr = sizeof(SQLRETURN);
+            *StringLengthPtr = sizeof(SQLSMALLINT);
         }
         return SQL_SUCCESS_;
     }

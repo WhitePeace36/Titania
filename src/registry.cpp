@@ -3327,6 +3327,7 @@ LONG get_value(HANDLE h, const char16_t *sub, const char16_t *name, DWORD flags,
     HANDLE k = h;
     HANDLE opened = nullptr;
     /* RRF_SUBKEY_WOW6464KEY / RRF_SUBKEY_WOW6432KEY: the view of sub; both at once is invalid (Windows 10) */
+    if (!(flags & 0xFFFFu)) return ERROR_INVALID_PARAMETER;
     DWORD wow = flags & 0x30000;
     if (wow == 0x30000) return ERROR_INVALID_PARAMETER;
     DWORD sam = wow == 0x10000 ? KEY_WOW64_64KEY : wow == 0x20000 ? KEY_WOW64_32KEY : 0;
@@ -4426,8 +4427,31 @@ std::string tt_fp::claim_mounted_device(char letter, const std::string &data)
 
 /* ------------------------------------------------------------------ exports */
 
-static WINAPI LONG tt_RegOpenKeyExW(HANDLE k, LPCWSTR sub, DWORD opt, DWORD sam, HANDLE *out) { Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(out)); if (!out) return ERROR_INVALID_PARAMETER; if (opt & ~0x1Fu) { *out = nullptr; return ERROR_INVALID_PARAMETER; } return open_key(k, ssub.s, false, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam); }
-static WINAPI LONG tt_RegOpenKeyExA(HANDLE k, LPCSTR sub, DWORD opt, DWORD sam, HANDLE *out) { TT_REG_CALL_ARGS(str_ok(sub) && out_ok(out)); if (!k) return ERROR_INVALID_HANDLE; /* *out stays (the W function clears it) */ if (!out) return ERROR_INVALID_PARAMETER; if (opt & ~0x1Fu) { *out = nullptr; return ERROR_INVALID_PARAMETER; } u16 s = from_a(sub); return open_key(k, sub ? s.c_str() : nullptr, false, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam); }
+static LONG reflection_key(HANDLE k);
+static WINAPI LONG tt_RegOpenKeyExW(HANDLE k, LPCWSTR sub, DWORD opt, DWORD sam, HANDLE *out)
+{
+    Str ssub(sub); TT_REG_CALL_ARGS(ssub.ok && out_ok(out));
+    if (!out) return ERROR_INVALID_PARAMETER;
+    if (opt & ~0x1Fu) {
+        if (LONG e = reflection_key(k)) return e;
+        *out = nullptr;
+        return ERROR_INVALID_PARAMETER;
+    }
+    return open_key(k, ssub.s, false, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam);
+}
+static WINAPI LONG tt_RegOpenKeyExA(HANDLE k, LPCSTR sub, DWORD opt, DWORD sam, HANDLE *out)
+{
+    TT_REG_CALL_ARGS(str_ok(sub) && out_ok(out));
+    if (!out) return ERROR_INVALID_PARAMETER;
+    if (!k) return ERROR_INVALID_HANDLE;
+    if (opt & ~0x1Fu) {
+        if (LONG e = reflection_key(k)) return e;
+        *out = nullptr;
+        return ERROR_INVALID_PARAMETER;
+    }
+    u16 s = from_a(sub);
+    return open_key(k, sub ? s.c_str() : nullptr, false, out, nullptr, opt & REG_OPTION_OPEN_LINK, sam);
+}
 /* RegOpenKey without a subkey gives back the key it was passed (Windows) */
 static WINAPI LONG tt_RegOpenKeyW(HANDLE k, LPCWSTR sub, HANDLE *out)
 {
@@ -4535,8 +4559,8 @@ static WINAPI LONG tt_RegOverridePredefKey(HANDLE k, HANDLE n)
 }
 static WINAPI LONG tt_RegDisablePredefinedCache(void) { TT_REG_CALL; return ERROR_SUCCESS; }
 
-static WINAPI LONG tt_RegQueryValueExW(HANDLE k, LPCWSTR n, DWORD *res, DWORD *t, BYTE *d, DWORD *l) { Str sn(n); TT_REG_CALL_ARGS(sn.ok); (void)res; return query_value(k, sn.s, t, d, l, false); }
-static WINAPI LONG tt_RegQueryValueExA(HANDLE k, LPCSTR n, DWORD *res, DWORD *t, BYTE *d, DWORD *l) { TT_REG_CALL_ARGS(str_ok(n)); (void)res; u16 s = from_a(n); return query_value(k, n ? s.c_str() : nullptr, t, d, l, true); }
+static WINAPI LONG tt_RegQueryValueExW(HANDLE k, LPCWSTR n, DWORD *res, DWORD *t, BYTE *d, DWORD *l) { if (res) return ERROR_INVALID_PARAMETER; Str sn(n); TT_REG_CALL_ARGS(sn.ok); return query_value(k, sn.s, t, d, l, false); }
+static WINAPI LONG tt_RegQueryValueExA(HANDLE k, LPCSTR n, DWORD *res, DWORD *t, BYTE *d, DWORD *l) { if (res) return ERROR_INVALID_PARAMETER; TT_REG_CALL_ARGS(str_ok(n)); u16 s = from_a(n); return query_value(k, n ? s.c_str() : nullptr, t, d, l, true); }
 static LONG query_default_value(HANDLE k, const char16_t *sub, void *d, LONG *l, bool ansi)
 {
     DWORD n = l ? (DWORD)*l : 0;
@@ -4640,15 +4664,15 @@ static WINAPI LONG tt_RegDeleteTreeW(HANDLE k, LPCWSTR sub) { Str ssub(sub); TT_
 static WINAPI LONG tt_RegDeleteTreeA(HANDLE k, LPCSTR sub) { TT_REG_CALL_ARGS(str_ok(sub)); u16 s = from_a(sub); return delete_key(k, sub ? s.c_str() : nullptr, true); }
 
 static WINAPI LONG tt_RegEnumKeyExW(HANDLE k, DWORD i, LPWSTR n, DWORD *nl, DWORD *r, LPWSTR c, DWORD *cl, void *ft)
-{ TT_REG_CALL_ARGS(out_ok(nl) && out_ok(cl) && out_ok((uint64_t *)ft)); (void)r; return enum_key(k, i, (char16_t *)n, nl, (uint64_t *)ft, false, nullptr, c, cl); }
+{ if (r) return ERROR_INVALID_PARAMETER; TT_REG_CALL_ARGS(out_ok(nl) && out_ok(cl) && out_ok((uint64_t *)ft)); return enum_key(k, i, (char16_t *)n, nl, (uint64_t *)ft, false, nullptr, c, cl); }
 static WINAPI LONG tt_RegEnumKeyExA(HANDLE k, DWORD i, LPSTR n, DWORD *nl, DWORD *r, LPSTR c, DWORD *cl, void *ft)
-{ TT_REG_CALL_ARGS(out_ok(nl) && out_ok(cl) && out_ok((uint64_t *)ft)); (void)r; return enum_key(k, i, nullptr, nl, (uint64_t *)ft, true, n, c, cl); }
+{ if (r) return ERROR_INVALID_PARAMETER; TT_REG_CALL_ARGS(out_ok(nl) && out_ok(cl) && out_ok((uint64_t *)ft)); return enum_key(k, i, nullptr, nl, (uint64_t *)ft, true, n, c, cl); }
 static WINAPI LONG tt_RegEnumKeyW(HANDLE k, DWORD i, LPWSTR n, DWORD l) { TT_REG_CALL; DWORD nl = l; return enum_key(k, i, (char16_t *)n, &nl, nullptr, false, nullptr); }
 static WINAPI LONG tt_RegEnumKeyA(HANDLE k, DWORD i, LPSTR n, DWORD l) { TT_REG_CALL; DWORD nl = l; return enum_key(k, i, nullptr, &nl, nullptr, true, n); }
 static WINAPI LONG tt_RegEnumValueW(HANDLE k, DWORD i, LPWSTR n, DWORD *nl, DWORD *r, DWORD *t, BYTE *d, DWORD *dl)
-{ TT_REG_CALL_ARGS(out_ok(nl) && out_ok(t) && out_ok(dl)); (void)r; return enum_value(k, i, (char16_t *)n, nullptr, nl, t, d, dl, false); }
+{ if (r) return ERROR_INVALID_PARAMETER; TT_REG_CALL_ARGS(out_ok(nl) && out_ok(t) && out_ok(dl)); return enum_value(k, i, (char16_t *)n, nullptr, nl, t, d, dl, false); }
 static WINAPI LONG tt_RegEnumValueA(HANDLE k, DWORD i, LPSTR n, DWORD *nl, DWORD *r, DWORD *t, BYTE *d, DWORD *dl)
-{ TT_REG_CALL_ARGS(out_ok(nl) && out_ok(t) && out_ok(dl)); (void)r; return enum_value(k, i, nullptr, n, nl, t, d, dl, true); }
+{ if (r) return ERROR_INVALID_PARAMETER; TT_REG_CALL_ARGS(out_ok(nl) && out_ok(t) && out_ok(dl)); return enum_value(k, i, nullptr, n, nl, t, d, dl, true); }
 
 /* RegQueryInfoKey: gathered with the lock held, handed out without it */
 static LONG query_info_key(HANDLE k, void *cls, DWORD *cl, DWORD *nsub, DWORD *maxsub, DWORD *maxcls, DWORD *nval, DWORD *maxvn, DWORD *maxvd, DWORD *sd, void *ft, bool ansi)
@@ -4698,10 +4722,10 @@ static LONG query_info_key(HANDLE k, void *cls, DWORD *cl, DWORD *nsub, DWORD *m
 }
 static WINAPI LONG tt_RegQueryInfoKeyW(HANDLE k, LPWSTR cls, DWORD *cl, DWORD *res, DWORD *nsub, DWORD *maxsub, DWORD *maxcls,
                                        DWORD *nval, DWORD *maxvn, DWORD *maxvd, DWORD *sd, void *ft)
-{ TT_REG_CALL; (void)res; return query_info_key(k, cls, cl, nsub, maxsub, maxcls, nval, maxvn, maxvd, sd, ft, false); }
+{ TT_REG_CALL; if (res) return ERROR_INVALID_PARAMETER; return query_info_key(k, cls, cl, nsub, maxsub, maxcls, nval, maxvn, maxvd, sd, ft, false); }
 static WINAPI LONG tt_RegQueryInfoKeyA(HANDLE k, LPSTR cls, DWORD *cl, DWORD *res, DWORD *nsub, DWORD *maxsub, DWORD *maxcls,
                                        DWORD *nval, DWORD *maxvn, DWORD *maxvd, DWORD *sd, void *ft)
-{ TT_REG_CALL; (void)res; return query_info_key(k, cls, cl, nsub, maxsub, maxcls, nval, maxvn, maxvd, sd, ft, true); }
+{ TT_REG_CALL; if (res) return ERROR_INVALID_PARAMETER; return query_info_key(k, cls, cl, nsub, maxsub, maxcls, nval, maxvn, maxvd, sd, ft, true); }
 
 /* transacted registry calls (Vista+): KTM transactions are not atomic here (see ktm.cpp), so these
  * operate directly on the keys */
@@ -4809,6 +4833,7 @@ void tt_reg_thread_exit(tt_thread *t)
 static WINAPI LONG tt_RegNotifyChangeKeyValue(HANDLE k, BOOL subtree, DWORD filter, HANDLE event, BOOL async)
 {
     TT_REG_CALL;
+    if (LONG e = reflection_key(k)) return e;
     if ((filter & ~(0xFu | 0x10000000u /* REG_NOTIFY_THREAD_AGNOSTIC */)) || !(filter & 0xF)) return ERROR_INVALID_PARAMETER;
     if (async && !event) return ERROR_INVALID_PARAMETER;
     extern NTSTATUS tt_reg_notify(HANDLE k, HANDLE sub, BOOL subtree, DWORD filter, HANDLE event, bool async, void *apc, void *ctx, void *io);
@@ -4931,11 +4956,11 @@ struct VALENTA_ { char *name; DWORD len; ULONG_PTR ptr; DWORD type; };
 template <class V>
 static LONG query_multiple(HANDLE h, V *list, DWORD n, BYTE *buf, DWORD *total, bool ansi)
 {
-    if ((!list && n) || !total) return ERROR_INVALID_PARAMETER;
     tt::ScopedLock l(reg.lock);
     Cr cr;
     Key *k = key_of(h, nullptr, &cr);
     if (!k) return no_key();
+    if ((!list && n) || !total) return ERROR_INVALID_PARAMETER;
     if (LONG e = need(h, k, KEY_QUERY)) return e;
     uint32_t max;
     if (!tt_peek_u32(total, &max) || !put_u32(total, 0)) return ERROR_NOACCESS;
@@ -5003,6 +5028,8 @@ static LONG reflection_key(HANDLE k);
 static WINAPI LONG tt_RegConnectRegistryW(LPCWSTR machine, HANDLE k, HANDLE *out)
 {
     Str m16(machine); TT_REG_CALL_ARGS(m16.ok && out_ok(out));
+    HANDLE p = predefined(k);
+    if (p != HKEY_LOCAL_MACHINE && p != HKEY_USERS && p != HKEY_PERFORMANCE_DATA) return ERROR_INVALID_HANDLE;
     if (!out) return ERROR_INVALID_PARAMETER;
     if (machine && *machine) {
         const WCHAR *m = machine;
@@ -5014,7 +5041,6 @@ static WINAPI LONG tt_RegConnectRegistryW(LPCWSTR machine, HANDLE k, HANDLE *out
         for (; m[i] && me[i] && tt_upcase16(m[i]) == tt_upcase16(me[i]); i++) {}
         if (m[i] || me[i]) return ERROR_BAD_NETPATH;
     }
-    if (LONG e = reflection_key(k)) return e;
     *out = k;
     return ERROR_SUCCESS;
 }
@@ -5022,16 +5048,19 @@ static WINAPI LONG tt_RegConnectRegistryA(LPCSTR machine, HANDLE k, HANDLE *out)
 /* HKCU\Software\Classes: the user's part of HKCR */
 static WINAPI LONG tt_RegOpenUserClassesRoot(HANDLE token, DWORD opt, DWORD sam, HANDLE *out)
 {
-    TT_REG_CALL_ARGS(out_ok(out));
-    (void)token;
     if (opt) return ERROR_INVALID_PARAMETER;
+    TT_REG_CALL_ARGS(out_ok(out));
+    if (token && token != (HANDLE)(LONG_PTR)-4 && token != (HANDLE)(LONG_PTR)-5 && token != (HANDLE)(LONG_PTR)-6) {
+        tt::Ref tk = tt::handle(token, TT_OBJ_CUSTOM);
+        if (!tk || tk->u.custom.kind != 'T') return ERROR_INVALID_HANDLE;
+    }
     return open_key(HKEY_CURRENT_USER, u"Software\\Classes", true, out, nullptr, false, sam);
 }
 /* registry reflection between the 32- and 64-bit views ended with Windows 7: the views are kept apart (see
  * "WOW64 registry views"), nothing is reflected */
 static LONG reflection_key(HANDLE k) { tt::ScopedLock l(reg.lock); return key_of(k) ? ERROR_SUCCESS : ERROR_INVALID_HANDLE; }
-static WINAPI LONG tt_RegDisableReflectionKey(HANDLE k) { TT_REG_CALL; return reflection_key(k); }
-static WINAPI LONG tt_RegEnableReflectionKey(HANDLE k) { TT_REG_CALL; return reflection_key(k); }
+static WINAPI LONG tt_RegDisableReflectionKey(HANDLE k) { TT_REG_CALL; (void)k; return ERROR_SUCCESS; }
+static WINAPI LONG tt_RegEnableReflectionKey(HANDLE k) { TT_REG_CALL; (void)k; return ERROR_SUCCESS; }
 static WINAPI LONG tt_RegQueryReflectionKey(HANDLE k, BOOL *disabled)
 {
     TT_REG_CALL_ARGS(out_ok(disabled));

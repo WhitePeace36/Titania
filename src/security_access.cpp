@@ -227,6 +227,7 @@ static NTSTATUS_S access_check_args(const SD_ *sd, HANDLE token_h, DWORD desired
     if (!tt_probe_read_range(map, sizeof *map, &pst)) return (NTSTATUS_S)pst;
     memcpy(map_out, map, sizeof *map_out);
     if (sd && !probe_sd_read(sd, &pst)) return (NTSTATUS_S)pst;
+    if (desired & 0xF0000000u) return (NTSTATUS_S)0xC00000E6;     /* STATUS_GENERIC_NOT_MAPPED */
     DWORD err;
     token *t = token_of(token_h, 0x8 /* TOKEN_QUERY */, &err);
     if (!t) return token_err_to_nt(token_h, err);
@@ -234,7 +235,6 @@ static NTSTATUS_S access_check_args(const SD_ *sd, HANDLE token_h, DWORD desired
     if ((t->kind & 0xFF) < 1) { token_unref(t); return (NTSTATUS_S)0xC00000A5; }   /* STATUS_BAD_IMPERSONATION_LEVEL */
     *tk = t;
     if (!sd_has_owner_group(sd)) return (NTSTATUS_S)0xC0000079;   /* STATUS_INVALID_SECURITY_DESCR */
-    if (desired & 0xF0000000) return (NTSTATUS_S)0xC00000E6;     /* STATUS_GENERIC_NOT_MAPPED */
     if (plen < 20 /* sizeof(PRIVILEGE_SET) */) { DWORD need = 20; memcpy(privlen, &need, sizeof need); return (NTSTATUS_S)0xC0000023; }   /* STATUS_BUFFER_TOO_SMALL */
     *plen_out = plen;
     return 0;
@@ -521,15 +521,27 @@ static WINAPI BOOL tt_AddConditionalAce(ACL_ *acl, DWORD rev, DWORD flags, UCHAR
  * and the restricting SIDs recorded (AccessCheck checks them in a second pass) */
 static WINAPI BOOL tt_CreateRestrictedToken(HANDLE h, DWORD flags, DWORD ndis, void *dis, DWORD ndel, void *del, DWORD nres, void *res, HANDLE *out)
 {
+    if (ndis > 0x100000u || ndel > 0x100000u || nres > 0x100000u) { tt_set_last_error(534 /* ERROR_ARITHMETIC_OVERFLOW */); return FALSE; }
+    if (!out || !tt_mem_writable(out, sizeof(HANDLE))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    const size_t sa = 2 * sizeof(void *);   /* SID_AND_ATTRIBUTES */
+    auto bad_sid_arr = [sa](DWORD cnt, void *arr) -> bool {
+        if (!cnt || !arr) return false;
+        if (!tt_mem_readable(arr, (size_t)cnt * sa)) return true;
+        const void *first = *(void *const *)arr;
+        return !first || !tt_mem_readable(first, 8);
+    };
+    if (bad_sid_arr(ndis, dis) || bad_sid_arr(nres, res) || (ndel && del && !tt_mem_readable(del, (size_t)ndel * 12))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     /* the new token keeps the source's type and impersonation level (bug: it was always primary, and
      * an identification-level source failed with ERROR_BAD_IMPERSONATION_LEVEL) */
     TokRef src(h, 0x2 /* TOKEN_DUPLICATE */);
     if (src.fail()) return FALSE;
-    if (!out || (ndis && !dis) || (ndel && !del) || (nres && !res)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if ((ndis && !dis) || (ndel && !del) || (nres && !res)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     token *n = token_copy(src.t, src->kind);
     struct Unref { token *k; ~Unref() { token_unref(k); } } u = { n };
     n->filtered = true;
-    const size_t sa = 2 * sizeof(void *);   /* SID_AND_ATTRIBUTES */
     for (DWORD i = 0; i < nres; i++) {
         const void *sid = *(void *const *)((const BYTE *)res + i * sa);
         if (!sid_valid(sid)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
@@ -1237,7 +1249,14 @@ static WINAPI LONG tt_LsaClose(HANDLE h)
     NTSTATUS st = tt_handle_close_if_nt(h, o.get());
     return st == 0 ? 0 : (LONG)st;
 }
-static WINAPI LONG tt_LsaFreeMemory(void *p) { if (p) tt_heap_free(p); return 0; }
+static WINAPI LONG tt_LsaFreeMemory(void *p)
+{
+    if (p) {
+        if (!tt_mem_readable(p, 1)) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
+        tt_heap_free(p);
+    }
+    return 0;
+}
 static WINAPI LONG tt_LsaAddAccountRights(HANDLE pol, void *sid, void *rights, ULONG n)
 {
     DWORD granted = 0;
@@ -1303,6 +1322,7 @@ static WINAPI LONG tt_LsaRemoveAccountRights(HANDLE pol, void *sid, BOOLEAN all,
 }
 static WINAPI LONG tt_LsaEnumerateAccountRights(HANDLE pol, void *sid, void **rights, ULONG *n)
 {
+    if (!pol) return ST_LSA_INVALID_HANDLE_;
     if (!rights || !n) return ST_LSA_INVALID_PARAMETER_;
     NTSTATUS pst = 0;
     if (!tt_probe_write_range(rights, sizeof(void *), &pst)) return (LONG)pst;

@@ -16,6 +16,7 @@ void tt_sec::sd_parts(const SD_ *sd, void **owner, void **group, void **sacl, vo
 static WINAPI BOOL tt_GetSecurityDescriptorDacl(SD_ *sd, BOOL *present, void **dacl, BOOL *defaulted)
 {
     if (!sd || !present || !dacl || !defaulted) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (sd->Revision != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
     /* absent: the pointer and the defaulted flag stay as they were (Windows; bug: both were written) */
     *present = (sd->Control & 0x4) != 0;
     if (!*present) return TRUE;
@@ -26,6 +27,7 @@ static WINAPI BOOL tt_GetSecurityDescriptorDacl(SD_ *sd, BOOL *present, void **d
 static WINAPI BOOL tt_GetSecurityDescriptorSacl(SD_ *sd, BOOL *present, void **sacl, BOOL *defaulted)
 {
     if (!sd || !present || !sacl || !defaulted) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (sd->Revision != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
     *present = (sd->Control & 0x10) != 0;
     if (!*present) return TRUE;
     *defaulted = (sd->Control & 0x20) != 0;
@@ -35,18 +37,21 @@ static WINAPI BOOL tt_GetSecurityDescriptorSacl(SD_ *sd, BOOL *present, void **s
 static WINAPI BOOL tt_GetSecurityDescriptorOwner(SD_ *sd, void **owner, BOOL *defaulted)
 {
     if (!sd || !owner || !defaulted) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (sd->Revision != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
     sd_parts(sd, owner, NULL, NULL, NULL); *defaulted = (sd->Control & 1) != 0;
     return TRUE;
 }
 static WINAPI BOOL tt_GetSecurityDescriptorGroup(SD_ *sd, void **group, BOOL *defaulted)
 {
     if (!sd || !group || !defaulted) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (sd->Revision != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
     sd_parts(sd, NULL, group, NULL, NULL); *defaulted = (sd->Control & 2) != 0;
     return TRUE;
 }
 static WINAPI BOOL tt_GetSecurityDescriptorControl(SD_ *sd, WORD *control, DWORD *rev)
 {
     if (!sd || !control || !rev) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (sd->Revision != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return FALSE; }
     *control = sd->Control; *rev = sd->Revision;
     return TRUE;
 }
@@ -78,6 +83,7 @@ static BYTE *make_self_relative(SD_ *sd, DWORD *size)
 static WINAPI BOOL tt_MakeSelfRelativeSD(SD_ *abs, void *rel, DWORD *len)
 {
     if (!abs || !len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (abs->Control & 0x8000 /* SE_SELF_RELATIVE */) { tt_set_last_error(1361 /* ERROR_BAD_DESCRIPTOR_FORMAT */); return FALSE; }
     DWORD n; BYTE *b = make_self_relative(abs, &n);
     if (!b) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
     bool fits = rel && *len >= n;
@@ -113,7 +119,7 @@ static WINAPI BOOL tt_MakeAbsoluteSD(SD_ *rel, SD_ *abs, DWORD *abs_len, void *d
 /* GetAclInformation: AclRevisionInformation (1) or AclSizeInformation (2) */
 static WINAPI BOOL tt_GetAclInformation(ACL_ *acl, void *info, DWORD len, int cls)
 {
-    if (!acl || !info) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!acl || !info || !acl_ok(acl)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (cls == 1) {
         if (len < 4) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
         *(DWORD *)info = acl->AclRevision;
@@ -443,7 +449,7 @@ static bool sd_to_sddl_checked(const SD_ *sd, DWORD rev, DWORD what, const void 
 {
     if (!sd || !out) { tt_set_last_error(ERROR_INVALID_PARAMETER); return false; }
     if (rev != 1) { tt_set_last_error(1305 /* ERROR_UNKNOWN_REVISION */); return false; }
-    if (sd->Revision != 1) { tt_set_last_error(1338 /* ERROR_INVALID_SECURITY_DESCR */); return false; }
+    if (sd->Revision != 1) { tt_set_last_error(ERROR_INVALID_SECURITY_DESCR); return false; }
     DWORD err = 0;
     if (!sd_to_sddl(sd, what, o, &err)) { tt_set_last_error(err); return false; }
     return true;
@@ -565,6 +571,7 @@ static WINAPI DWORD tt_SetEntriesInAclW(ULONG n, EXPLICIT_ACCESS_W_ *entries, AC
         (n && (!entries || !tt_mem_readable(entries, (size_t)n * sizeof(*entries)))))
         return ERROR_INVALID_PARAMETER;
     *out = NULL;
+    if (old && !acl_ok(old)) return ERROR_INVALID_PARAMETER;
     if (!n && !old) return 0;   /* nothing at all: a NULL ACL */
     std::vector<sid_buf> sids(n);
     for (ULONG i = 0; i < n; i++) {

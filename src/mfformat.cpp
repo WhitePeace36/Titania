@@ -324,8 +324,8 @@ static WINAPI BOOL tt_MFIsFormatYUV(DWORD code)
 
 static WINAPI HRESULT tt_MFCopyImage(BYTE *dst, LONG dst_stride, const BYTE *src, LONG src_stride, DWORD width, DWORD lines)
 {
-    if (!width || !lines) return S_OK;
     if (!dst || !src) return E_POINTER;
+    if (!width || !lines) return S_OK;
     size_t total = 0;
     if (dst_stride > 0 && dst_stride == src_stride && (DWORD)dst_stride == width &&
         tt::checked_mul((size_t)width, (size_t)lines, &total)) {
@@ -556,8 +556,7 @@ static WINAPI HRESULT tt_MFCreateMFVideoFormatFromMFMediaType(IMFMediaType_ *t, 
 
 static WINAPI HRESULT tt_MFInitMediaTypeFromMFVideoFormat(IMFMediaType_ *t, const MFVIDEOFORMAT_ *f, UINT size)
 {
-    if (!t) return E_POINTER;
-    if (!f || size < sizeof *f || f->size != size) return E_INVALIDARG;
+    if (!t || !f || size < sizeof *f || f->size != size) return E_INVALIDARG;
     /* the palette is counted past the one entry the struct has, as Windows does; 64-bit, no wrap on i386 */
     const uint64_t pal_end = PALETTE_OFFSET + ((uint64_t)f->surface.palette_entries + 1) * 4;
     if (size < pal_end) return E_INVALIDARG;
@@ -818,8 +817,7 @@ static HRESULT init_from_vih2(IMFMediaType_ *t, const VIDEOINFOHEADER2_ *v, cons
 
 static WINAPI HRESULT tt_MFInitMediaTypeFromVideoInfoHeader2(IMFMediaType_ *t, const VIDEOINFOHEADER2_ *v, UINT size, const GUID *sub)
 {
-    if (!t || !v) return E_POINTER;
-    if (size < sizeof *v || size > (16u << 20) || !tt_mem_readable(v, size)) return E_INVALIDARG;
+    if (!t || !v || size < sizeof *v || size > (16u << 20) || !tt_mem_readable(v, size)) return E_INVALIDARG;
     if (sub && !tt_mem_readable(sub, sizeof *sub)) return E_POINTER;
     HRESULT hr = init_from_vih2(t, v, sub, 1, 1);
     if (hr >= 0 && size > sizeof *v) hr = t->SetBlob(MF_MT_USER_DATA, (const BYTE *)(v + 1), size - (UINT)sizeof *v);
@@ -836,8 +834,7 @@ static HRESULT vih_to_vih2(const VIDEOINFOHEADER_ *v, VIDEOINFOHEADER2_ *v2)
 
 static WINAPI HRESULT tt_MFInitMediaTypeFromVideoInfoHeader(IMFMediaType_ *t, const VIDEOINFOHEADER_ *v, UINT size, const GUID *sub)
 {
-    if (!t || !v) return E_POINTER;
-    if (size < sizeof *v || size > (16u << 20) || !tt_mem_readable(v, size)) return E_INVALIDARG;
+    if (!t || !v || size < sizeof *v || size > (16u << 20) || !tt_mem_readable(v, size)) return E_INVALIDARG;
     if (sub && !tt_mem_readable(sub, sizeof *sub)) return E_POINTER;
     VIDEOINFOHEADER2_ v2;
     vih_to_vih2(v, &v2);
@@ -1019,8 +1016,7 @@ static_assert(sizeof(MPEG1VIDEOINFO_) == 104 && sizeof(MPEG2VIDEOINFO_) == 136, 
 /* the sequence header must lie inside the structure the caller sized */
 static WINAPI HRESULT tt_MFInitMediaTypeFromMPEG1VideoInfo(IMFMediaType_ *t, const MPEG1VIDEOINFO_ *v, UINT size, const GUID *sub)
 {
-    if (!t || !v) return E_POINTER;
-    if (size < MPEG1_HEADER || v->cb_sequence_header > size - MPEG1_HEADER) return E_INVALIDARG;
+    if (!t || !v || size < MPEG1_HEADER || v->cb_sequence_header > size - MPEG1_HEADER) return E_INVALIDARG;
     VIDEOINFOHEADER2_ v2;
     vih_to_vih2(&v->hdr, &v2);
     Setter s{ t };
@@ -1031,8 +1027,7 @@ static WINAPI HRESULT tt_MFInitMediaTypeFromMPEG1VideoInfo(IMFMediaType_ *t, con
 }
 static WINAPI HRESULT tt_MFInitMediaTypeFromMPEG2VideoInfo(IMFMediaType_ *t, const MPEG2VIDEOINFO_ *v, UINT size, const GUID *sub)
 {
-    if (!t || !v) return E_POINTER;
-    if (size < MPEG2_HEADER || v->cb_sequence_header > size - MPEG2_HEADER) return E_INVALIDARG;
+    if (!t || !v || size < MPEG2_HEADER || v->cb_sequence_header > size - MPEG2_HEADER) return E_INVALIDARG;
     Setter s{ t };
     s.hr = init_from_vih2(t, &v->hdr, sub, 1, 1);
     if (v->start_time_code) s.u32(MF_MT_MPEG_START_TIME_CODE_, v->start_time_code);

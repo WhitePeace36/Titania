@@ -462,7 +462,7 @@ void tt_token_thread_exit(tt_thread *t) { if (t && t->imp_token) set_thread_toke
 
 static WINAPI BOOL tt_OpenProcessToken(HANDLE p, DWORD access, HANDLE *t)
 {
-    if (!t) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (!t || !tt_mem_writable(t, sizeof(HANDLE))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     token *tk = process_token();
     if (p != (HANDLE)(LONG_PTR)-1) {
         tt::Ref r = tt::handle(p, TT_OBJ_PROCESS);
@@ -549,6 +549,7 @@ static WINAPI BOOL tt_DuplicateTokenEx(HANDLE src, DWORD access, void *sa, int l
 {
     DWORD e = tt_sa_check(sa);
     if (!e && !out) e = ERROR_INVALID_PARAMETER;
+    if (!e && type != 1 && type != 2) e = ERROR_INVALID_PARAMETER;
     if (!e) e = duplicate_token(src, access, level, type, false, out);
     if (e) { tt_set_last_error(e); return FALSE; }
     if (sa) {   /* the new token object keeps the descriptor (bug: it was ignored) */
@@ -560,6 +561,8 @@ static WINAPI BOOL tt_DuplicateTokenEx(HANDLE src, DWORD access, void *sa, int l
 }
 static WINAPI BOOL tt_DuplicateToken(HANDLE src, int level, HANDLE *out)
 {
+    if (!out || !tt_mem_writable(out, sizeof(HANDLE))) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+    if (level < 0 || level > 3) { tt_set_last_error(ERROR_BAD_IMPERSONATION_LEVEL_); return FALSE; }
     return tt_DuplicateTokenEx(src, 0x4 | 0x8 /* TOKEN_IMPERSONATE | TOKEN_QUERY */, NULL, level, 2, out);
 }
 static WINAPI BOOL tt_ImpersonateSelf(int level)
@@ -771,6 +774,11 @@ static BOOL token_info(token *tk, int cls, out_buf &o)
 }
 static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD len, DWORD *ret)
 {
+    if (!ret || !tt_mem_writable(ret, sizeof(DWORD)) || (info && len && !tt_mem_writable(info, len))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
+    if (cls <= 0 || cls > 51) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     TokRef tk(t, cls == 7 ? 0x10 /* TOKEN_QUERY_SOURCE */ : 0x8 /* TOKEN_QUERY */);
     if (tk.fail()) return FALSE;
     /* the DWORD classes programs ask most (elevation checks), without token_info's frame */
@@ -817,6 +825,10 @@ static WINAPI BOOL tt_GetTokenInformation(HANDLE t, int cls, void *info, DWORD l
  * (origin, virtualization, mandatory policy) */
 static WINAPI BOOL tt_SetTokenInformation(HANDLE t, int cls, void *info, DWORD len)
 {
+    if (cls <= 0 || cls > 51 || cls == 1 || cls == 2 || cls == 3 || (cls >= 7 && cls <= 11)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
     TokRef tk(t, 0x80 /* TOKEN_ADJUST_DEFAULT */);
     if (tk.fail()) return FALSE;
     switch (cls) {
@@ -1029,10 +1041,14 @@ DWORD tt_sec::adjust_privileges(token *t, bool disable_all, const DWORD *state, 
 }
 static WINAPI BOOL tt_AdjustTokenPrivileges(HANDLE t, BOOL disable_all, const DWORD *state, DWORD buflen, DWORD *prev, DWORD *retlen)
 {
+    if (!disable_all && !state) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if ((state && !tt_mem_readable(state, sizeof(DWORD))) ||
+        (prev && (!retlen || !tt_mem_writable(retlen, sizeof(DWORD)) || (buflen && !tt_mem_writable(prev, buflen))))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
     TokRef k(t, 0x20 /* TOKEN_ADJUST_PRIVILEGES */ | (prev ? 0x8 : 0));
     if (k.fail()) return FALSE;
-    if (!disable_all && !state) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (prev && !retlen) { tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
     DWORD e = adjust_privileges(k.t, disable_all, state, buflen, prev, retlen);
     if (e && e != ERROR_NOT_ALL_ASSIGNED_) { tt_set_last_error(e); return FALSE; }
     tt_set_last_error(e);
@@ -1070,22 +1086,48 @@ static WINAPI BOOL tt_AllocateAndInitializeSid(const BYTE *auth, BYTE count, DWO
     return TRUE;
 }
 static WINAPI void *tt_FreeSid(void *s) { tt_heap_free(s); return NULL; }
-static WINAPI BOOL tt_InitializeSid(BYTE *s, const BYTE *auth, BYTE count) { if (!s || !auth || count > 15) return FALSE; s[0] = 1; s[1] = count; memcpy(s + 2, auth, 6); memset(s + 8, 0, 4 * count); return TRUE; }
+static WINAPI BOOL tt_InitializeSid(BYTE *s, const BYTE *auth, BYTE count)
+{
+    if (!s || !auth || count > 15) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    s[0] = 1; s[1] = count; memcpy(s + 2, auth, 6); memset(s + 8, 0, 4 * count); return TRUE;
+}
 static WINAPI DWORD tt_GetSidLengthRequired(BYTE count) { return 8 + 4 * count; }
-static WINAPI DWORD tt_GetLengthSid(const void *s) { tt_set_last_error(0); return sid_valid(s) ? sid_len(s) : 0; }   /* Windows clears GLE */
+static WINAPI DWORD tt_GetLengthSid(const void *s)
+{
+    tt_set_last_error(0);
+    if (!s || !tt_mem_readable(s, 8)) return 0;
+    BYTE cnt = ((const BYTE *)s)[1];
+    return cnt <= 15 ? 8u + 4u * cnt : 0u;
+}
 static WINAPI BOOL tt_IsValidSid(const void *s) { if (!sid_valid(s)) { tt_set_last_error(ERROR_INVALID_SID); return FALSE; } return TRUE; }
-static WINAPI BOOL tt_EqualSid(const void *a, const void *b) { tt_set_last_error(0); return sid_eq(a, b); }
+static WINAPI BOOL tt_EqualSid(const void *a, const void *b)
+{
+    tt_set_last_error(0);
+    if (!a || !b || !tt_mem_readable(a, 8) || !tt_mem_readable(b, 8)) return FALSE;
+    const BYTE *x = (const BYTE *)a, *y = (const BYTE *)b;
+    if (x[0] != y[0] || x[1] != y[1] || x[1] > 15) return FALSE;
+    DWORD len = 8u + 4u * x[1];
+    if (!tt_mem_readable(a, len) || !tt_mem_readable(b, len)) return FALSE;
+    return memcmp(a, b, len) == 0;
+}
 static WINAPI BOOL tt_EqualPrefixSid(const void *a, const void *b)
 {
+    tt_set_last_error(0);
+    if (!a || !b || !tt_mem_readable(a, 8) || !tt_mem_readable(b, 8)) return FALSE;
     const BYTE *x = (const BYTE *)a, *y = (const BYTE *)b;
-    if (!sid_valid(a) || !sid_valid(b) || x[1] != y[1]) return FALSE;
+    if (x[0] != y[0] || x[1] != y[1] || x[1] > 15) return FALSE;
+    DWORD len = 8u + 4u * x[1];
+    if (!tt_mem_readable(a, len) || !tt_mem_readable(b, len)) return FALSE;
     return !memcmp(x + 2, y + 2, 6) && (!x[1] || !memcmp(x + 8, y + 8, 4 * (x[1] - 1)));
 }
 static WINAPI BOOL tt_CopySid(DWORD len, void *dst, const void *src)
 {
-    if (!sid_valid(src) || len < sid_len(src)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    if (!src || !tt_mem_readable(src, 8)) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
+    BYTE cnt = ((const BYTE *)src)[1];
+    DWORD sl = 8u + 4u * cnt;
+    if (cnt > 15 || !tt_mem_readable(src, sl) || len < sl) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return FALSE; }
     if (!dst) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    memcpy(dst, src, sid_len(src));
+    memcpy(dst, src, sl);
     return TRUE;
 }
 static WINAPI DWORD *tt_GetSidSubAuthority(void *s, DWORD i) { tt_set_last_error(0); return (DWORD *)((BYTE *)s + 8 + 4 * i); }
@@ -1116,6 +1158,7 @@ static DWORD account_rid(int type)
 static WINAPI BOOL tt_CreateWellKnownSid(int type, const void *domain, void *sid, DWORD *len)
 {
     if (!len) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (domain && !sid_valid(domain)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     sid_buf b;
     bool found = false;
     if (DWORD rid = account_rid(type)) {

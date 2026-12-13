@@ -834,7 +834,7 @@ static HANDLE open_scm(DWORD access)
     else tt_set_last_error(ERROR_SUCCESS);
     return h;
 }
-static bool scm_target_ok(const std::string &machine, const std::string &db)
+static bool scm_target_ok(const std::string &machine, const std::string &db, bool db_nonnull)
 {
     if (!machine.empty()) {
         std::string m = machine;
@@ -845,7 +845,7 @@ static bool scm_target_ok(const std::string &machine, const std::string &db)
             return false;
         }
     }
-    if (!db.empty()) {
+    if (db_nonnull) {
         if (!strcasecmp(db.c_str(), "ServicesFailed")) {
             tt_set_last_error(1065 /* ERROR_DATABASE_DOES_NOT_EXIST */);
             return false;
@@ -859,12 +859,12 @@ static bool scm_target_ok(const std::string &machine, const std::string &db)
 }
 static WINAPI HANDLE tt_OpenSCManagerW(const WCHAR *machine, const WCHAR *db, DWORD access)
 {
-    if (!scm_target_ok(w8(machine), w8(db))) return NULL;
+    if (!scm_target_ok(w8(machine), w8(db), db != nullptr)) return NULL;
     return open_scm(access);
 }
 static WINAPI HANDLE tt_OpenSCManagerA(const char *machine, const char *db, DWORD access)
 {
-    if (!scm_target_ok(a8(machine), a8(db))) return NULL;
+    if (!scm_target_ok(a8(machine), a8(db), db != nullptr)) return NULL;
     return open_scm(access);
 }
 static HANDLE open_service(HANDLE scm, const std::string &name, DWORD access)
@@ -1075,6 +1075,10 @@ struct failure_actions_ { DWORD reset; void *reboot, *command; DWORD count; void
 struct trigger_info_ { DWORD count; void *triggers; BYTE *reserved; };
 template <class C> static BOOL query_config2(HANDLE h, DWORD level, BYTE *buf, DWORD size, DWORD *need)
 {
+    switch (level) {
+    case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 8: case 9: case 12: break;
+    default: tt_set_last_error(ERROR_INVALID_LEVEL_); return FALSE;
+    }
     svc_handle s; view v;
     if (!service_of(h, s) || !view_of(s, v)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     if (!service_has(s, 1 /* SERVICE_QUERY_CONFIG */)) return FALSE;
@@ -2163,12 +2167,12 @@ void *svc_watch_thread(void *)
 
 static WINAPI DWORD tt_NotifyServiceStatusChangeW(HANDLE h, DWORD mask, SERVICE_NOTIFY_2W_ *notify)
 {
-    bool scm = is_scm(h);
-    tt::Ref hobj = scm ? tt::Ref() : tt::handle(h, TT_OBJ_CUSTOM);
-    if (!scm && (!hobj || hobj->u.custom.kind != 'V')) return ERROR_INVALID_HANDLE;
     if (!mask || (mask & ~0x3FFu)) return ERROR_INVALID_PARAMETER;
     if (!notify || !tt_mem_writable(notify, sizeof(*notify))) return ERROR_INVALID_PARAMETER;
     if (notify->dwVersion != 2 /* SERVICE_NOTIFY_STATUS_CHANGE */ || !notify->pfnNotifyCallback) return ERROR_INVALID_PARAMETER;
+    bool scm = is_scm(h);
+    tt::Ref hobj = scm ? tt::Ref() : tt::handle(h, TT_OBJ_CUSTOM);
+    if (!scm && (!hobj || hobj->u.custom.kind != 'V')) return ERROR_INVALID_HANDLE;
     if (scm) {
         DWORD granted = tt_handle_access(h);
         if (granted && !(granted & 0x4 /* SC_MANAGER_ENUMERATE_SERVICE */)) return ERROR_ACCESS_DENIED;

@@ -779,8 +779,9 @@ static WINAPI BOOL tt_CredGetSessionTypes(DWORD n, DWORD *persist)
 {
     static const DWORD max[CRED_TYPE_MAXIMUM] = { CRED_PERSIST_NONE, CRED_PERSIST_ENTERPRISE, CRED_PERSIST_ENTERPRISE, CRED_PERSIST_LOCAL_MACHINE,
                                                   CRED_PERSIST_ENTERPRISE, CRED_PERSIST_LOCAL_MACHINE, CRED_PERSIST_ENTERPRISE };
-    if (n && !persist) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!persist) { tt_set_last_error(n ? ERROR_INVALID_PARAMETER : 1780u /* RPC_X_NULL_REF_POINTER */); return FALSE; }
     for (DWORD i = 0; i < n; i++) persist[i] = i < CRED_TYPE_MAXIMUM ? max[i] : (DWORD)CRED_PERSIST_NONE;
+    tt_set_last_error(0);
     return TRUE;
 }
 
@@ -1133,7 +1134,6 @@ template <class C> static BOOL cred_read_domain(CRED_TARGET_INFO_<C> *ti, DWORD 
         return FALSE;
     }
     *count = 0; *out = nullptr;
-    if (flags & ~1u /* CRED_CACHE_TARGET_INFORMATION */) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
     if (!ti || !tt_mem_readable(ti, sizeof(*ti))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     CRED_TARGET_INFO_<C> info{};
     memcpy(&info, ti, sizeof info);
@@ -1163,6 +1163,7 @@ template <class C> static BOOL cred_read_domain(CRED_TARGET_INFO_<C> *ti, DWORD 
         return FALSE;
     }
     if (targets.empty()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (flags & ~1u /* CRED_CACHE_TARGET_INFORMATION */) { tt_set_last_error(ERROR_INVALID_FLAGS); return FALSE; }
 
     tt::ScopedLock l(cred_lock);
     std::vector<cred_rec> all, v;

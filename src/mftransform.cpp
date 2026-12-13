@@ -1927,7 +1927,9 @@ static WINAPI HRESULT tt_MFTRegisterLocalByCLSID(const GUID *clsid, const GUID *
                                                  const MFT_REGISTER_TYPE_INFO_ *in, UINT32 nout, const MFT_REGISTER_TYPE_INFO_ *out)
 {
     if (!clsid || !category || !tt_mem_readable(clsid, sizeof(*clsid)) || !tt_mem_readable(category, sizeof(*category)))
-        return E_INVALIDARG;
+        return E_POINTER;
+    static const GUID zero_guid = {};
+    if (guid_eq(*clsid, zero_guid) || guid_eq(*category, zero_guid)) return E_INVALIDARG;
     return register_local(nullptr, *clsid, *category, name, flags, nin, in, nout, out);
 }
 /* NULL unregisters every local MFT, by factory and by CLSID */

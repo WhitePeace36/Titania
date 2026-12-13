@@ -733,8 +733,12 @@ static WINAPI BOOL tt_FindFirstFreeAce(ACL_ *acl, void **ace_out)
         return FALSE;
     }
     *ace_out = nullptr;
-    NTSTATUS pst = 0;
-    if (!acl || !probe_acl_read(acl, &pst) || !acl_ok(acl)) {
+    if (!acl || !tt_mem_readable(acl, sizeof(ACL_))) {
+        tt_set_last_error(ERROR_INVALID_ACL);
+        return FALSE;
+    }
+    if (acl->AclSize < sizeof(ACL_)) return TRUE;
+    if (!tt_mem_readable(acl, acl->AclSize)) {
         tt_set_last_error(ERROR_INVALID_ACL);
         return FALSE;
     }
@@ -754,13 +758,13 @@ static WINAPI BOOL tt_FindFirstFreeAce(ACL_ *acl, void **ace_out)
 
 static WINAPI BOOL tt_SetAclInformation(ACL_ *acl, void *info, DWORD len, DWORD info_class)
 {
+    if (info_class != 1 /* AclRevisionInformation */ || !info || len < sizeof(DWORD) || !tt_mem_readable(info, sizeof(DWORD))) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
     NTSTATUS pst = 0;
     if (!acl || !probe_acl_read(acl, &pst) || !acl_ok(acl) || !tt_mem_writable(acl, acl->AclSize)) {
         tt_set_last_error(ERROR_INVALID_ACL);
-        return FALSE;
-    }
-    if (info_class != 1 /* AclRevisionInformation */ || !info || len < sizeof(DWORD) || !tt_mem_readable(info, sizeof(DWORD))) {
-        tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
     DWORD rev = 0;
@@ -778,17 +782,21 @@ static BOOL add_object_ace(ACL_ *acl, DWORD rev, DWORD flags, DWORD access,
                            const void *sid, BYTE ace_type)
 {
     NTSTATUS pst = 0;
-    if (!acl || !probe_acl_read(acl, &pst) || !acl_ok(acl) || !tt_mem_writable(acl, acl->AclSize)) {
-        tt_set_last_error(ERROR_INVALID_ACL);
-        return FALSE;
-    }
-    if (rev != 4 /* ACL_REVISION_DS */) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
-    if (acl->AclRevision < 4) { tt_set_last_error(1306 /* ERROR_REVISION_MISMATCH */); return FALSE; }
-    if (acl->AceCount == 0xFFFFu) { tt_set_last_error(1335 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
     if (!sid || !probe_sid_read(sid, &pst) || !sid_valid(sid)) {
         tt_set_last_error(ERR_INVALID_SID_);
         return FALSE;
     }
+    if (!acl || !tt_mem_readable(acl, sizeof(ACL_))) {
+        tt_set_last_error(ERROR_INVALID_ACL);
+        return FALSE;
+    }
+    if (acl->AclRevision < 4) { tt_set_last_error(1306 /* ERROR_REVISION_MISMATCH */); return FALSE; }
+    if (!probe_acl_read(acl, &pst) || !acl_ok(acl) || !tt_mem_writable(acl, acl->AclSize)) {
+        tt_set_last_error(ERROR_INVALID_ACL);
+        return FALSE;
+    }
+    if (rev != 4 /* ACL_REVISION_DS */) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
+    if (acl->AceCount == 0xFFFFu) { tt_set_last_error(1335 /* ERROR_ALLOTTED_SPACE_EXCEEDED */); return FALSE; }
     if (obj_type && !tt_mem_readable(obj_type, sizeof(*obj_type))) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
     if (inherit_type && !tt_mem_readable(inherit_type, sizeof(*inherit_type))) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
 
@@ -827,6 +835,8 @@ static BOOL add_object_ace(ACL_ *acl, DWORD rev, DWORD flags, DWORD access,
 static WINAPI BOOL tt_AddAccessAllowedObjectAce(ACL_ *acl, DWORD rev, DWORD flags, DWORD access,
                                                 GUID_EXT_ *obj_type, GUID_EXT_ *inherit_type, void *sid)
 {
+    NTSTATUS pst = 0;
+    if (!sid || !probe_sid_read(sid, &pst) || !sid_valid(sid)) { tt_set_last_error(ERR_INVALID_SID_); return FALSE; }
     if (flags & ~0x1Fu) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
     return add_object_ace(acl, rev, flags, access, obj_type, inherit_type, sid, 5 /* ACCESS_ALLOWED_OBJECT_ACE_TYPE */);
 }
@@ -834,6 +844,8 @@ static WINAPI BOOL tt_AddAccessAllowedObjectAce(ACL_ *acl, DWORD rev, DWORD flag
 static WINAPI BOOL tt_AddAccessDeniedObjectAce(ACL_ *acl, DWORD rev, DWORD flags, DWORD access,
                                                GUID_EXT_ *obj_type, GUID_EXT_ *inherit_type, void *sid)
 {
+    NTSTATUS pst = 0;
+    if (!sid || !probe_sid_read(sid, &pst) || !sid_valid(sid)) { tt_set_last_error(ERR_INVALID_SID_); return FALSE; }
     if (flags & ~0x1Fu) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
     return add_object_ace(acl, rev, flags, access, obj_type, inherit_type, sid, 6 /* ACCESS_DENIED_OBJECT_ACE_TYPE */);
 }
@@ -842,6 +854,8 @@ static WINAPI BOOL tt_AddAuditAccessObjectAce(ACL_ *acl, DWORD rev, DWORD flags,
                                               GUID_EXT_ *obj_type, GUID_EXT_ *inherit_type, void *sid,
                                               BOOL audit_success, BOOL audit_failure)
 {
+    NTSTATUS pst = 0;
+    if (!sid || !probe_sid_read(sid, &pst) || !sid_valid(sid)) { tt_set_last_error(ERR_INVALID_SID_); return FALSE; }
     if (flags & ~0x1Fu) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
     DWORD f = flags;
     if (audit_success) f |= 0x40u;
@@ -851,6 +865,7 @@ static WINAPI BOOL tt_AddAuditAccessObjectAce(ACL_ *acl, DWORD rev, DWORD flags,
 
 static WINAPI BOOL tt_AdjustTokenGroups(HANDLE tok, BOOL reset, void *new_state, DWORD buflen, void *prev, DWORD *retlen)
 {
+    if (!reset && !new_state) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
     typedef LONG (WINAPI *nt_t)(HANDLE, BOOLEAN, void *, ULONG, void *, ULONG *);
     auto fn = api<nt_t>("ntdll", "NtAdjustGroupsToken");
     if (!fn) { tt_set_last_error(ERR_CALL_NOT_IMPLEMENTED_); return FALSE; }
@@ -1437,8 +1452,7 @@ static bool valid_sec_provider_w(const WCHAR *prov)
 {
     if (!prov) return true;
     size_t len = 0;
-    if (!tt_safe_wcsnlen(prov, 256, &len)) return false;
-    if (len == 0) return true;
+    if (!tt_safe_wcsnlen(prov, 256, &len) || len == 0) return false;
     std::u16string s = to_lower_u16(std::u16string((const char16_t *)prov, len));
     return s == u"windows nt access provider";
 }
@@ -1467,8 +1481,8 @@ static WINAPI DWORD tt_GetSecurityInfoExA(HANDLE h, int obj_type, DWORD info, co
     (void)prop;
     if (prov) {
         size_t len = 0;
-        if (!tt_safe_strnlen(prov, 1, 256, &len)) return ERR_BAD_PROVIDER_;
-        if (len > 0 && strcasecmp(prov, "Windows NT Access Provider") != 0) return ERR_BAD_PROVIDER_;
+        if (!tt_safe_strnlen(prov, 1, 256, &len) || len == 0) return ERR_BAD_PROVIDER_;
+        if (strcasecmp(prov, "Windows NT Access Provider") != 0) return ERR_BAD_PROVIDER_;
     }
     typedef DWORD (WINAPI *gsi_t)(HANDLE, int, DWORD, void **, void **, void **, void **, void **);
     auto gsi = api<gsi_t>("advapi32", "GetSecurityInfo");
@@ -1507,8 +1521,8 @@ static WINAPI DWORD tt_GetNamedSecurityInfoExA(const char *name, int obj_type, D
     if (!name) return ERR_INVALID_PARAMETER_;
     if (prov) {
         size_t len = 0;
-        if (!tt_safe_strnlen(prov, 1, 256, &len)) return ERR_BAD_PROVIDER_;
-        if (len > 0 && strcasecmp(prov, "Windows NT Access Provider") != 0) return ERR_BAD_PROVIDER_;
+        if (!tt_safe_strnlen(prov, 1, 256, &len) || len == 0) return ERR_BAD_PROVIDER_;
+        if (strcasecmp(prov, "Windows NT Access Provider") != 0) return ERR_BAD_PROVIDER_;
     }
     typedef DWORD (WINAPI *gnsi_t)(const char *, int, DWORD, void **, void **, void **, void **, void **);
     auto gnsi = api<gnsi_t>("advapi32", "GetNamedSecurityInfoA");
@@ -1792,20 +1806,23 @@ static WINAPI BOOL tt_ObjectOpenAuditAlarmA(const char *subsys, void *id, char *
 
 static WINAPI BOOL tt_ObjectCloseAuditAlarmW(const WCHAR *subsys, void *id, BOOL gen_on_close)
 {
-    (void)id; (void)gen_on_close;
-    if (!subsys) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
+    (void)subsys; (void)id;
+    if (!gen_on_close) return TRUE;
+    if (!priv_enabled(21 /* SeAuditPrivilege */)) { tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_ObjectCloseAuditAlarmA(const char *subsys, void *id, BOOL gen_on_close)
 {
-    (void)id; (void)gen_on_close;
-    if (!subsys) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
+    (void)subsys; (void)id;
+    if (!gen_on_close) return TRUE;
+    if (!priv_enabled(21 /* SeAuditPrivilege */)) { tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_ObjectDeleteAuditAlarmW(const WCHAR *subsys, void *id, BOOL gen_on_close)
 {
-    (void)id; (void)gen_on_close;
-    if (!subsys) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
+    (void)subsys; (void)id;
+    if (!gen_on_close) return TRUE;
+    if (!priv_enabled(21 /* SeAuditPrivilege */)) { tt_set_last_error(ERROR_PRIVILEGE_NOT_HELD); return FALSE; }
     return TRUE;
 }
 static WINAPI BOOL tt_ObjectPrivilegeAuditAlarmW(const WCHAR *subsys, void *id, HANDLE tok, DWORD desired, void *privs, BOOL granted)
@@ -1911,11 +1928,13 @@ static WINAPI LONG tt_LsaGetUserName(LSA_US_ **user_out, LSA_US_ **domain_out)
         *domain_out = db;
     }
     *user_out = ub;
+    tt_set_last_error(0);
     return ST_SUCCESS_;
 }
 
 static WINAPI LONG tt_LsaQueryInformationPolicy(HANDLE pol, int info_class, void **buf_out)
 {
+    if (!pol) return ST_INVALID_HANDLE_;
     if (!buf_out || !tt_mem_writable(buf_out, sizeof(void *))) return ST_INVALID_PARAMETER_;
     *buf_out = nullptr;
     DWORD req = (info_class == 1 || info_class == 2 || info_class == 11) ? LSA_POL_VIEW_AUDIT_INFO_ : LSA_POL_VIEW_LOCAL_INFO_;
@@ -2347,6 +2366,7 @@ static WINAPI LONG tt_LsaLookupSids(HANDLE pol, ULONG count, void **sids, LSA_RE
 
 static WINAPI LONG tt_LsaLookupPrivilegeName(HANDLE pol, LUID_ *luid, LSA_US_ **name_out)
 {
+    if (!pol) return ST_INVALID_HANDLE_;
     if (!luid || !name_out || !tt_mem_readable(luid, sizeof(*luid)) || !tt_mem_writable(name_out, sizeof(void *)))
         return ST_INVALID_PARAMETER_;
     *name_out = nullptr;
@@ -2372,6 +2392,7 @@ static WINAPI LONG tt_LsaLookupPrivilegeName(HANDLE pol, LUID_ *luid, LSA_US_ **
 
 static WINAPI LONG tt_LsaLookupPrivilegeDisplayName(HANDLE pol, LSA_US_ *name, LSA_US_ **disp_out, SHORT *lang_out)
 {
+    if (!pol) return ST_INVALID_HANDLE_;
     if (!disp_out || !lang_out || !tt_mem_writable(disp_out, sizeof(void *)) || !tt_mem_writable(lang_out, sizeof(SHORT)))
         return ST_INVALID_PARAMETER_;
     *disp_out = nullptr;
@@ -2445,6 +2466,7 @@ static WINAPI LONG tt_LsaStorePrivateData(HANDLE pol, LSA_US_ *key, LSA_US_ *dat
 
 static WINAPI LONG tt_LsaRetrievePrivateData(HANDLE pol, LSA_US_ *key, LSA_US_ **data_out)
 {
+    if (!pol) return ST_INVALID_HANDLE_;
     if (!data_out || !tt_mem_writable(data_out, sizeof(void *))) return ST_INVALID_PARAMETER_;
     *data_out = nullptr;
     LONG st = lsa_check_policy_ext(pol, LSA_POL_GET_PRIVATE_INFO_);
@@ -2746,6 +2768,7 @@ static LONG pack_lsa_enum_sids(const std::vector<sid_buf> &sids, void **buf_out,
 static WINAPI LONG tt_LsaEnumerateAccounts(HANDLE pol, ULONG *ctx, void **buf_out, ULONG pref_max, ULONG *count_out)
 {
     (void)pref_max;
+    if (!pol) return ST_INVALID_HANDLE_;
     if (!ctx || !buf_out || !count_out ||
         !tt_mem_writable(ctx, sizeof(ULONG)) || !tt_mem_writable(buf_out, sizeof(void *)) ||
         !tt_mem_writable(count_out, sizeof(ULONG)))
@@ -2764,6 +2787,7 @@ static WINAPI LONG tt_LsaEnumerateAccounts(HANDLE pol, ULONG *ctx, void **buf_ou
 
 static WINAPI LONG tt_LsaEnumerateAccountsWithUserRight(HANDLE pol, LSA_US_ *right, void **buf_out, ULONG *count_out)
 {
+    if (!pol) return ST_INVALID_HANDLE_;
     if (!buf_out || !count_out || !tt_mem_writable(buf_out, sizeof(void *)) ||
         !tt_mem_writable(count_out, sizeof(ULONG)))
         return ST_INVALID_PARAMETER_;
@@ -2795,6 +2819,7 @@ static WINAPI LONG tt_LsaCreateTrustedDomainEx(HANDLE pol, TRUSTED_DOMAIN_INFO_E
                                                TRUSTED_DOMAIN_AUTH_INFO_ *auth, DWORD access, HANDLE *dom_out)
 {
     (void)auth;
+    if (!pol) return ST_INVALID_HANDLE_;
     if (!info || !dom_out || !tt_mem_readable(info, sizeof(*info)) || !tt_mem_writable(dom_out, sizeof(HANDLE)))
         return ST_INVALID_PARAMETER_;
     *dom_out = nullptr;
@@ -2882,6 +2907,7 @@ static WINAPI LONG tt_LsaOpenTrustedDomainByName(HANDLE pol, LSA_US_ *name, DWOR
 static WINAPI LONG tt_LsaEnumerateTrustedDomains(HANDLE pol, ULONG *ctx, void **buf_out, ULONG pref_max, ULONG *count_out)
 {
     (void)pref_max;
+    if (!pol) return ST_INVALID_HANDLE_;
     if (!ctx || !buf_out || !count_out ||
         !tt_mem_writable(ctx, sizeof(ULONG)) || !tt_mem_writable(buf_out, sizeof(void *)) ||
         !tt_mem_writable(count_out, sizeof(ULONG)))
@@ -2926,6 +2952,7 @@ static WINAPI LONG tt_LsaEnumerateTrustedDomains(HANDLE pol, ULONG *ctx, void **
 static WINAPI LONG tt_LsaEnumerateTrustedDomainsEx(HANDLE pol, ULONG *ctx, void **buf_out, ULONG pref_max, ULONG *count_out)
 {
     (void)pref_max;
+    if (!pol) return ST_INVALID_HANDLE_;
     if (!ctx || !buf_out || !count_out ||
         !tt_mem_writable(ctx, sizeof(ULONG)) || !tt_mem_writable(buf_out, sizeof(void *)) ||
         !tt_mem_writable(count_out, sizeof(ULONG)))
@@ -3102,6 +3129,7 @@ static LONG set_td_info(lsa_trusted_domain &td, int info_class, void *buf)
 
 static WINAPI LONG tt_LsaQueryTrustedDomainInfo(HANDLE pol, void *sid, int info_class, void **buf_out)
 {
+    if (!pol) return ST_INVALID_HANDLE_;
     if (!buf_out || !tt_mem_writable(buf_out, sizeof(void *))) return ST_INVALID_PARAMETER_;
     *buf_out = nullptr;
     LONG st = lsa_check_policy_ext(pol, LSA_POL_VIEW_LOCAL_INFO_);
@@ -3117,6 +3145,7 @@ static WINAPI LONG tt_LsaQueryTrustedDomainInfo(HANDLE pol, void *sid, int info_
 
 static WINAPI LONG tt_LsaQueryTrustedDomainInfoByName(HANDLE pol, LSA_US_ *name, int info_class, void **buf_out)
 {
+    if (!pol) return ST_INVALID_HANDLE_;
     if (!buf_out || !tt_mem_writable(buf_out, sizeof(void *))) return ST_INVALID_PARAMETER_;
     *buf_out = nullptr;
     LONG st = lsa_check_policy_ext(pol, LSA_POL_VIEW_LOCAL_INFO_);
@@ -3164,8 +3193,15 @@ static WINAPI LONG tt_LsaSetTrustedDomainInfoByName(HANDLE pol, LSA_US_ *name, i
 
 static WINAPI BOOL tt_SaferCreateLevel(DWORD scope, DWORD level, DWORD open_flags, void **handle_out, void *reserved)
 {
-    if (reserved || !handle_out || !tt_mem_writable(handle_out, sizeof(void *)) ||
-        !safer_valid_scope(scope) || open_flags != 1 /* SAFER_LEVEL_OPEN */) {
+    if (reserved) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    if (!handle_out || !tt_mem_writable(handle_out, sizeof(void *))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
+    if (!safer_valid_scope(scope) || open_flags != 1 /* SAFER_LEVEL_OPEN */) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
@@ -3205,11 +3241,6 @@ static WINAPI BOOL tt_SaferCloseLevel(void *handle)
 
 static WINAPI BOOL tt_SaferComputeTokenFromLevel(void *handle, HANDLE in_tok, HANDLE *out_tok, DWORD flags, void *reserved)
 {
-    if (reserved || !out_tok || !tt_mem_writable(out_tok, sizeof(HANDLE))) {
-        tt_set_last_error(ERR_INVALID_PARAMETER_);
-        return FALSE;
-    }
-    *out_tok = nullptr;
     DWORD level = 0;
     {
         tt::ScopedLock lk(safer_lock);
@@ -3217,6 +3248,11 @@ static WINAPI BOOL tt_SaferComputeTokenFromLevel(void *handle, HANDLE in_tok, HA
         for (auto *x : g_safer_levels) if (x == handle) { level = x->level; found = true; break; }
         if (!found) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
     }
+    if (reserved || !out_tok || !tt_mem_writable(out_tok, sizeof(HANDLE))) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
+    *out_tok = nullptr;
     if (level == 0 /* SAFER_LEVELID_DISALLOWED */) {
         tt_set_last_error(1260 /* ERROR_ACCESS_DISABLED_BY_POLICY */);
         return FALSE;
@@ -3252,7 +3288,8 @@ static WINAPI BOOL tt_SaferComputeTokenFromLevel(void *handle, HANDLE in_tok, HA
 
 static WINAPI BOOL tt_SaferGetPolicyInformation(DWORD scope, DWORD info_class, DWORD bufsz, void *buf, DWORD *req, void *reserved)
 {
-    if (reserved || !safer_valid_scope(scope) || !req || !tt_mem_writable(req, sizeof(DWORD))) {
+    (void)reserved;
+    if (!safer_valid_scope(scope) || !req || !tt_mem_writable(req, sizeof(DWORD))) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
@@ -3283,7 +3320,11 @@ static WINAPI BOOL tt_SaferGetPolicyInformation(DWORD scope, DWORD info_class, D
 
 static WINAPI BOOL tt_SaferIdentifyLevel(DWORD count, SAFER_CODE_PROPERTIES_ *props, void **handle_out, void *reserved)
 {
-    if (reserved || !handle_out || !tt_mem_writable(handle_out, sizeof(void *))) {
+    if (!handle_out || !tt_mem_writable(handle_out, sizeof(void *))) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
+        return FALSE;
+    }
+    if (reserved) {
         tt_set_last_error(ERR_INVALID_PARAMETER_);
         return FALSE;
     }
@@ -3296,14 +3337,14 @@ static WINAPI BOOL tt_SaferIdentifyLevel(DWORD count, SAFER_CODE_PROPERTIES_ *pr
 
 static WINAPI BOOL tt_SaferSetLevelInformation(void *handle, DWORD info_class, void *buf, DWORD bufsz)
 {
-    if (!handle || !buf || bufsz == 0 || !tt_mem_readable(buf, bufsz)) {
-        tt_set_last_error(ERR_INVALID_PARAMETER_);
-        return FALSE;
-    }
     tt::ScopedLock lk(safer_lock);
     safer_level_obj *obj = nullptr;
     for (auto *x : g_safer_levels) if (x == handle) { obj = x; break; }
     if (!obj) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+    if (!buf || bufsz == 0 || !tt_mem_readable(buf, bufsz)) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
     if (info_class == 3 /* SaferObjectFriendlyName */) {
         if (bufsz > 65536u) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
         size_t chars = bufsz / sizeof(WCHAR);
@@ -3330,22 +3371,25 @@ static WINAPI BOOL tt_SaferiIsExecutableFileType(const WCHAR *path, BOOLEAN from
 {
     (void)from_shell;
     size_t len = 0;
-    if (!path || !tt_safe_wcsnlen(path, 32768, &len) || len == 0 || len >= 32768) return FALSE;
+    if (!path || !tt_safe_wcsnlen(path, 32768, &len) || len == 0 || len >= 32768) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
+        return FALSE;
+    }
     const WCHAR *dot = nullptr;
     for (size_t i = len; i > 0; i--) {
         WCHAR c = path[i - 1];
         if (c == '\\' || c == '/') break;
         if (c == '.') { dot = path + i; break; }
     }
-    if (!dot || !*dot) return FALSE;
+    if (!dot || !*dot) { tt_set_last_error(1168 /* ERROR_NOT_FOUND */); return FALSE; }
     char ext[16] = {};
     size_t elen = 0;
     while (dot[elen] && elen < sizeof(ext) - 1) {
         WCHAR c = dot[elen];
-        if (c >= 128) return FALSE;
+        if (c >= 128) { tt_set_last_error(1168 /* ERROR_NOT_FOUND */); return FALSE; }
         ext[elen++] = (char)tolower((unsigned char)c);
     }
-    if (dot[elen]) return FALSE;
+    if (dot[elen]) { tt_set_last_error(1168 /* ERROR_NOT_FOUND */); return FALSE; }
     static const char *const exts[] = {
         "ade", "adp", "bas", "bat", "chm", "cmd", "com", "cpl", "crt", "dll", "drv",
         "exe", "hlp", "hta", "inf", "ins", "isp", "jar", "js", "jse", "lnk", "mdb",
@@ -3353,6 +3397,7 @@ static WINAPI BOOL tt_SaferiIsExecutableFileType(const WCHAR *path, BOOLEAN from
         "sct", "shb", "shs", "sys", "url", "vb", "vbe", "vbs", "wsc", "wsf", "wsh"
     };
     for (const char *e : exts) if (!strcmp(ext, e)) return TRUE;
+    tt_set_last_error(1168 /* ERROR_NOT_FOUND */);
     return FALSE;
 }
 
@@ -3360,7 +3405,7 @@ static WINAPI BOOL tt_SaferiIsExecutableFileType(const WCHAR *path, BOOLEAN from
 
 static BOOL encrypt_file_utf8(const char *f)
 {
-    if (!f || !*f) { tt_set_last_error(f ? ERR_PATH_NOT_FOUND_ : ERR_INVALID_PARAMETER_); return FALSE; }
+    if (!f || !*f) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
     char *u = tt_win_to_unix(f);
     struct stat st{};
     bool ok = u && stat(u, &st) == 0;
@@ -3393,15 +3438,21 @@ static WINAPI BOOL tt_EncryptFileA(const char *f)
 
 static DWORD open_efs_raw_utf8(const char *path, ULONG flags, void **ctx_out)
 {
-    if (!path || !*path || !ctx_out || !tt_mem_writable(ctx_out, sizeof(void *)))
+    if (!path || !*path || !ctx_out || !tt_mem_writable(ctx_out, sizeof(void *))) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
         return ERR_INVALID_PARAMETER_;
+    }
     *ctx_out = nullptr;
-    if (flags & ~0x07u /* CREATE_FOR_IMPORT | CREATE_FOR_DIR | OVERWRITE_HIDDEN */)
+    if (flags & ~0x07u /* CREATE_FOR_IMPORT | CREATE_FOR_DIR | OVERWRITE_HIDDEN */) {
+        tt_set_last_error(ERR_INVALID_PARAMETER_);
         return ERR_INVALID_PARAMETER_;
-    if (flags & 2u /* CREATE_FOR_DIR */)
+    }
+    if (flags & 2u /* CREATE_FOR_DIR */) {
+        tt_set_last_error(ERR_NOT_SUPPORTED_);
         return ERR_NOT_SUPPORTED_;
+    }
     char *upath = tt_win_to_unix(path);
-    if (!upath) return ERR_PATH_NOT_FOUND_;
+    if (!upath) { tt_set_last_error(ERR_PATH_NOT_FOUND_); return ERR_PATH_NOT_FOUND_; }
     bool is_import = (flags & 1u /* CREATE_FOR_IMPORT */) != 0;
     int fd = is_import
         ? open(upath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600)
@@ -3409,9 +3460,10 @@ static DWORD open_efs_raw_utf8(const char *path, ULONG flags, void **ctx_out)
     int saved_errno = errno;
     free(upath);
     if (fd < 0) {
-        if (saved_errno == ENOENT) return ERR_FILE_NOT_FOUND_;
-        if (saved_errno == ENOTDIR) return ERR_PATH_NOT_FOUND_;
-        return ERR_ACCESS_DENIED_;
+        DWORD e = (saved_errno == ENOENT) ? ERR_FILE_NOT_FOUND_
+                : (saved_errno == ENOTDIR) ? ERR_PATH_NOT_FOUND_ : ERR_ACCESS_DENIED_;
+        tt_set_last_error(e);
+        return e;
     }
     auto *c = new efs_raw_ctx();
     c->fd = fd;
@@ -3556,6 +3608,7 @@ static WINAPI void *tt_OpenThreadWaitChainSession(DWORD flags, void *callback)
     s->callback = callback;
     tt::ScopedLock lk(wct_lock);
     g_wct_sessions.push_back(s);
+    tt_set_last_error(0);
     return s;
 }
 
@@ -3595,7 +3648,7 @@ static WINAPI BOOL tt_GetThreadWaitChain(void *handle, ULONG_PTR ctx, DWORD flag
         for (auto *s : g_wct_sessions) {
             if (s == handle) { sflags = s->flags; scb = s->callback; valid = true; break; }
         }
-        if (!valid) { tt_set_last_error(ERR_INVALID_HANDLE_); return FALSE; }
+        if (!valid) { tt_set_last_error(ERR_INVALID_PARAMETER_); return FALSE; }
     }
     if (*node_count < 1) {
         *node_count = 1;

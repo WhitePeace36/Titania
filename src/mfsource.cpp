@@ -232,18 +232,18 @@ public:
 
 HRESULT tt_mf_create_stream_descriptor(DWORD id, DWORD n, IMFMediaType_ **types, IMFStreamDescriptor_ **out)
 {
-    if (!out) return E_POINTER;
-    *out = nullptr;
+    if (out) *out = nullptr;
     if (!n || !types) return E_INVALIDARG;
+    if (!out) return E_POINTER;
     for (DWORD i = 0; i < n; i++) if (!types[i]) return E_INVALIDARG;
     *out = new StreamDescriptor(id, n, types);
     return S_OK;
 }
 HRESULT tt_mf_create_presentation_descriptor(DWORD n, IMFStreamDescriptor_ **sds, IMFPresentationDescriptor_ **out)
 {
-    if (!out) return E_POINTER;
-    *out = nullptr;
+    if (out) *out = nullptr;
     if (!n || !sds) return E_INVALIDARG;
+    if (!out) return E_POINTER;
     for (DWORD i = 0; i < n; i++) if (!sds[i]) return E_INVALIDARG;
     *out = new PresentationDescriptor(n, sds);
     return S_OK;
@@ -451,8 +451,16 @@ static WINAPI HRESULT tt_MFCreateFile(DWORD access, DWORD mode, DWORD flags, con
     if (!url || !out) return E_POINTER;
     *out = nullptr;
     if (!(access & 3) || access > 3) return E_INVALIDARG;
+    if (!url[0]) {
+        tt_set_last_error(ERROR_PATH_NOT_FOUND);
+        return (HRESULT)0x80070003u;
+    }
     char *path = tt_mf_unix_url(url);
     HRESULT hr = open_file(path, access, mode, out);
+    if (hr == E_FAIL) {
+        tt_set_last_error(ERROR_PATH_NOT_FOUND);
+        hr = (HRESULT)0x80070003u;
+    }
     free(path);
     return hr;
 }
@@ -855,7 +863,14 @@ static WINAPI HRESULT tt_MFCreateTempFile(DWORD access, DWORD mode, DWORD flags,
     (void)flags;
     if (!out) return E_POINTER;
     *out = nullptr;
-    if (!(access & 3) || access > 3) return E_INVALIDARG;
+    if (!(access & 3) || access > 3) {
+        tt_set_last_error(0);
+        return E_INVALIDARG;
+    }
+    if (!tt_mf_started()) {
+        tt_set_last_error(0x490u /* ERROR_NOT_FOUND */);
+        return MF_E_SHUTDOWN;
+    }
     typedef DWORD (WINAPI *tmp_t)(DWORD, WCHAR *);
     static tmp_t get_temp = (tmp_t)tt_builtin_lookup("kernel32", "GetTempPathW");
     WCHAR dir[300];
@@ -908,6 +923,7 @@ static void create_file_job(void *p)
 static WINAPI HRESULT tt_MFBeginCreateFile(DWORD access, DWORD mode, DWORD flags, const WCHAR *url, IMFAsyncCallback_ *cb,
                                            tt::IUnknown *state, tt::IUnknown **cancel)
 {
+    if (!tt_mf_started()) return MF_E_SHUTDOWN;
     if (cancel) *cancel = nullptr;
     if (!url || !cb) return E_INVALIDARG;
     IMFAsyncResult_ *r = nullptr;

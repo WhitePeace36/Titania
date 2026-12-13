@@ -149,6 +149,17 @@ constexpr HRESULT AVIERR_NODATA_        = make_avierr(115);
 constexpr HRESULT AVIERR_BUFFERTOOSMALL_= make_avierr(116);
 constexpr HRESULT AVIERR_USERABORT_     = make_avierr(198);
 constexpr HRESULT AVIERR_ERROR_         = make_avierr(199);
+constexpr HRESULT REGDB_E_CLASSNOTREG_  = (HRESULT)0x80040154u;
+
+static inline bool avi_clsid_is_known_file(const GUID *g)
+{
+    return !g || (tt_mem_readable(g, sizeof(GUID)) && (*g == CLSID_AVIFile_ || *g == CLSID_WAVFile_));
+}
+
+static inline bool avi_clsid_is_known_stream(const GUID *g)
+{
+    return !g || (tt_mem_readable(g, sizeof(GUID)) && (*g == CLSID_ICMStream_ || *g == CLSID_ACMStream_));
+}
 
 /* Hard bounds for untrusted RIFF/AVI parsing & DIB decoding (i386-safe) */
 constexpr size_t   MAX_STREAMS            = 64;
@@ -4805,12 +4816,13 @@ static thread_local LONG tl_avifile_ole_inits = 0;
 
 static void WINAPI tt_AVIFileInit(void)
 {
-    __atomic_add_fetch(&g_init_count, 1, __ATOMIC_ACQ_REL);
+    LONG prev = __atomic_fetch_add(&g_init_count, 1, __ATOMIC_ACQ_REL);
     typedef HRESULT (WINAPI *ole_init_fn)(void *);
     ole_init_fn fn = (ole_init_fn)tt_builtin_lookup("ole32", "OleInitialize");
     if (fn && fn(nullptr) >= 0) {
         tl_avifile_ole_inits++;
     }
+    if (prev == 0) tt_set_last_error(0);
 }
 
 static void WINAPI tt_AVIFileExit(void)
@@ -4834,12 +4846,15 @@ static HRESULT WINAPI tt_AVIFileOpenW(IAVIFile_ **ppfile, const WCHAR *szFile, U
 {
     if (!ppfile) return AVIERR_BADPARAM_;
     *ppfile = nullptr;
+    if (lpHandler && !avi_clsid_is_known_file(lpHandler)) {
+        tt_set_last_error(0x36b7u);
+        return REGDB_E_CLASSNOTREG_;
+    }
     if (!szFile || !szFile[0]) return AVIERR_BADPARAM_;
 
     bool wav_mode = false;
     if (lpHandler) {
         if (*lpHandler == CLSID_WAVFile_) wav_mode = true;
-        else if (!(*lpHandler == CLSID_AVIFile_)) return AVIERR_UNSUPPORTED_;
     } else if ((uMode & OF_CREATE_) && has_wav_extension(szFile)) {
         wav_mode = true;
     }
@@ -4859,6 +4874,10 @@ static HRESULT WINAPI tt_AVIFileOpenA(IAVIFile_ **ppfile, const char *szFile, UI
 {
     if (!ppfile) return AVIERR_BADPARAM_;
     *ppfile = nullptr;
+    if (lpHandler && !avi_clsid_is_known_file(lpHandler)) {
+        tt_set_last_error(0x36b7u);
+        return REGDB_E_CLASSNOTREG_;
+    }
     if (!szFile || !szFile[0]) return AVIERR_BADPARAM_;
     WCHAR *w = tt_acp2w(szFile, -1);
     if (!w) return AVIERR_MEMORY_;
@@ -4894,10 +4913,9 @@ static HRESULT WINAPI tt_AVIFileInfoW(IAVIFile_ *pfile, AVIFILEINFOW_ *pfi, LONG
 
 static HRESULT WINAPI tt_AVIFileInfoA(IAVIFile_ *pfile, AVIFILEINFOA_ *pfi, LONG lSize)
 {
+    if (lSize < (LONG)sizeof(AVIFILEINFOA_)) return AVIERR_BADSIZE_;
     if (!avi_vtable_ok(pfile)) return AVIERR_BADHANDLE_;
     if (!pfi) return AVIERR_BADPARAM_;
-    if (lSize < 0) return AVIERR_BADSIZE_;
-    if ((size_t)lSize < sizeof(AVIFILEINFOA_)) return AVIERR_BUFFERTOOSMALL_;
     AVIFILEINFOW_ w{};
     HRESULT hr = pfile->Info(&w, sizeof w);
     if (hr != AVIERR_OK_) return hr;
@@ -4976,13 +4994,15 @@ static HRESULT WINAPI tt_AVIBuildFilterW(WCHAR *szFilter, LONG cbFilter, BOOL fS
 {
     (void)fSaving;
     if (!szFilter) return AVIERR_BADPARAM_;
-    if (cbFilter < 2) return AVIERR_BADSIZE_;
+    if (cbFilter < 0) return AVIERR_BADSIZE_;
+    tt_set_last_error(0);
+    if (cbFilter == 0) return AVIERR_OK_;
 
     /* g_avi_filter_spec already ends with \0 plus C-string NUL = double NUL */
     size_t needed = sizeof(g_avi_filter_spec);
     if ((size_t)cbFilter < needed) {
         szFilter[0] = 0;
-        szFilter[1] = 0;
+        if (cbFilter >= 2) szFilter[1] = 0;
         return AVIERR_BUFFERTOOSMALL_;
     }
     for (size_t i = 0; i < needed; i++) szFilter[i] = (WCHAR)(unsigned char)g_avi_filter_spec[i];
@@ -4993,11 +5013,13 @@ static HRESULT WINAPI tt_AVIBuildFilterA(char *szFilter, LONG cbFilter, BOOL fSa
 {
     (void)fSaving;
     if (!szFilter) return AVIERR_BADPARAM_;
-    if (cbFilter < 2) return AVIERR_BADSIZE_;
+    if (cbFilter < 0) return AVIERR_BADSIZE_;
+    tt_set_last_error(0);
+    if (cbFilter == 0) return AVIERR_OK_;
     size_t needed = sizeof(g_avi_filter_spec);
     if ((size_t)cbFilter < needed) {
         szFilter[0] = 0;
-        szFilter[1] = 0;
+        if (cbFilter >= 2) szFilter[1] = 0;
         return AVIERR_BUFFERTOOSMALL_;
     }
     memcpy(szFilter, g_avi_filter_spec, needed);
@@ -5008,6 +5030,10 @@ static HRESULT WINAPI tt_AVIBuildFilterA(char *szFilter, LONG cbFilter, BOOL fSa
 
 static HRESULT WINAPI tt_AVIClearClipboard(void)
 {
+    if (__atomic_load_n(&g_init_count, __ATOMIC_ACQUIRE) == 0) {
+        tt_set_last_error(0);
+        return E_FAIL;
+    }
     IAVIFile_ *old = nullptr;
     {
         MutexGuard lk(&g_clip_mutex);
@@ -5020,6 +5046,16 @@ static HRESULT WINAPI tt_AVIClearClipboard(void)
 
 static HRESULT WINAPI tt_AVIPutFileOnClipboard(IAVIFile_ *pfile)
 {
+    if (!pfile) {
+        IAVIFile_ *old = nullptr;
+        {
+            MutexGuard lk(&g_clip_mutex);
+            old = g_clip_file;
+            g_clip_file = nullptr;
+        }
+        if (old) old->Release();
+        return AVIERR_OK_;
+    }
     if (!avi_vtable_ok(pfile)) return AVIERR_BADHANDLE_;
     pfile->AddRef();
     IAVIFile_ *old = nullptr;
@@ -5034,7 +5070,7 @@ static HRESULT WINAPI tt_AVIPutFileOnClipboard(IAVIFile_ *pfile)
 
 static HRESULT WINAPI tt_AVIGetFromClipboard(IAVIFile_ **ppfile)
 {
-    if (!ppfile) return AVIERR_BADPARAM_;
+    if (!ppfile) return E_POINTER;
     *ppfile = nullptr;
     MutexGuard lk(&g_clip_mutex);
     if (!g_clip_file) return AVIERR_NODATA_;
@@ -5045,6 +5081,7 @@ static HRESULT WINAPI tt_AVIGetFromClipboard(IAVIFile_ **ppfile)
 
 static HRESULT WINAPI tt_AVIMakeStreamFromClipboard(UINT cfFormat, HANDLE hGlobal, IAVIStream_ **ppstream)
 {
+    if (cfFormat != CF_DIB_ && cfFormat != CF_WAVE_) return AVIERR_UNSUPPORTED_;
     if (!ppstream) return AVIERR_BADPARAM_;
     *ppstream = nullptr;
     if (!hGlobal) return AVIERR_BADHANDLE_;
@@ -5287,9 +5324,12 @@ static HRESULT WINAPI tt_AVIStreamOpenFromFileW(IAVIStream_ **ppavi, const WCHAR
 
 static HRESULT WINAPI tt_AVIStreamOpenFromFileA(IAVIStream_ **ppavi, const char *szFile, DWORD fccType, LONG lParam, UINT mode, GUID *pclsidHandler)
 {
+    if (!szFile) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return REGDB_E_CLASSNOTREG_;
+    }
     if (!ppavi) return AVIERR_BADPARAM_;
     *ppavi = nullptr;
-    if (!szFile) return AVIERR_BADPARAM_;
     WCHAR *w = tt_acp2w(szFile, -1);
     if (!w) return AVIERR_MEMORY_;
     HRESULT hr = tt_AVIStreamOpenFromFileW(ppavi, w, fccType, lParam, mode, pclsidHandler);
@@ -5299,7 +5339,11 @@ static HRESULT WINAPI tt_AVIStreamOpenFromFileA(IAVIStream_ **ppavi, const char 
 
 static HRESULT WINAPI tt_AVIStreamCreate(IAVIStream_ **ppavi, LONG lParam1, LONG lParam2, GUID *pclsidHandler)
 {
-    if (!ppavi) return AVIERR_BADPARAM_;
+    if (pclsidHandler && !avi_clsid_is_known_stream(pclsidHandler)) {
+        tt_set_last_error(0x36b7u);
+        return REGDB_E_CLASSNOTREG_;
+    }
+    if (!ppavi) return !pclsidHandler ? REGDB_E_CLASSNOTREG_ : AVIERR_BADPARAM_;
     *ppavi = nullptr;
     if (!pclsidHandler) {
         EditableStreamImpl *es = new (std::nothrow) EditableStreamImpl();
@@ -5307,23 +5351,23 @@ static HRESULT WINAPI tt_AVIStreamCreate(IAVIStream_ **ppavi, LONG lParam1, LONG
         *ppavi = es;
         return AVIERR_OK_;
     }
-    if (*pclsidHandler == CLSID_ICMStream_ || *pclsidHandler == CLSID_ACMStream_) {
-        CompressedStreamImpl *cs = new (std::nothrow) CompressedStreamImpl(nullptr);
-        if (!cs) return AVIERR_MEMORY_;
-        HRESULT hr = cs->Create((LONG_PTR)lParam1, (LONG_PTR)lParam2);
-        if (hr != AVIERR_OK_) { cs->Release(); return hr; }
-        *ppavi = cs;
-        return AVIERR_OK_;
-    }
-    return AVIERR_UNSUPPORTED_;
+    CompressedStreamImpl *cs = new (std::nothrow) CompressedStreamImpl(nullptr);
+    if (!cs) return AVIERR_MEMORY_;
+    HRESULT hr = cs->Create((LONG_PTR)lParam1, (LONG_PTR)lParam2);
+    if (hr != AVIERR_OK_) { cs->Release(); return hr; }
+    *ppavi = cs;
+    return AVIERR_OK_;
 }
 
 static HRESULT WINAPI tt_AVIMakeCompressedStream(IAVIStream_ **ppsCompressed, IAVIStream_ *ppsSource, AVICOMPRESSOPTIONS_ *lpOptions, GUID *pclsidHandler)
 {
     if (!ppsCompressed) return AVIERR_BADPARAM_;
     *ppsCompressed = nullptr;
+    if (pclsidHandler && !avi_clsid_is_known_stream(pclsidHandler)) {
+        tt_set_last_error(0x36b7u);
+        return REGDB_E_CLASSNOTREG_;
+    }
     if (!avi_vtable_ok(ppsSource)) return AVIERR_BADHANDLE_;
-    (void)pclsidHandler;
     if (lpOptions && lpOptions->fccHandler != 0 && lpOptions->fccHandler != COMPTYPE_DIB &&
         lpOptions->fccHandler != make_fourcc('N', 'O', 'N', 'E'))
         return AVIERR_NOCOMPRESSOR_;
@@ -5337,7 +5381,15 @@ static HRESULT WINAPI tt_AVIMakeCompressedStream(IAVIStream_ **ppsCompressed, IA
 
 static INT_PTR WINAPI tt_AVISaveOptions(HANDLE hwnd, UINT uFlags, int nStreams, IAVIStream_ **ppavi, AVICOMPRESSOPTIONS_ **plpOptions)
 {
-    (void)hwnd; (void)uFlags;
+    (void)uFlags;
+    if (hwnd) {
+        typedef BOOL (WINAPI *is_win_fn)(HANDLE);
+        is_win_fn is_win = (is_win_fn)tt_builtin_lookup("user32", "IsWindow");
+        if (is_win && !is_win(hwnd)) {
+            tt_set_last_error(1400u /* ERROR_INVALID_WINDOW_HANDLE */);
+            return FALSE;
+        }
+    }
     if (nStreams <= 0 || !ppavi || !plpOptions) return FALSE;
     for (int i = 0; i < nStreams; i++) {
         if (plpOptions[i]) {
@@ -5378,7 +5430,13 @@ static HRESULT WINAPI tt_AVISaveOptionsFree(int nStreams, AVICOMPRESSOPTIONS_ **
 static HRESULT WINAPI tt_AVISaveVW(const WCHAR *szFile, GUID *pclsidHandler, AVISAVECALLBACK_ lpfnCallback,
                                    int nStreams, IAVIStream_ **ppavi, AVICOMPRESSOPTIONS_ **plpOptions)
 {
-    if (!szFile || !szFile[0] || nStreams <= 0 || (size_t)nStreams > MAX_STREAMS || !ppavi)
+    if (nStreams < 0 || (size_t)nStreams > MAX_STREAMS)
+        return AVIERR_INTERNAL_;
+    if (pclsidHandler && !avi_clsid_is_known_file(pclsidHandler)) {
+        tt_set_last_error(0x36b7u);
+        return REGDB_E_CLASSNOTREG_;
+    }
+    if (!szFile || !szFile[0] || nStreams <= 0 || !ppavi)
         return AVIERR_BADPARAM_;
     for (int i = 0; i < nStreams; i++) {
         if (!avi_vtable_ok(ppavi[i])) return AVIERR_BADHANDLE_;
@@ -5480,7 +5538,17 @@ static HRESULT WINAPI tt_AVISaveVW(const WCHAR *szFile, GUID *pclsidHandler, AVI
 static HRESULT WINAPI tt_AVISaveVA(const char *szFile, GUID *pclsidHandler, AVISAVECALLBACK_ lpfnCallback,
                                    int nStreams, IAVIStream_ **ppavi, AVICOMPRESSOPTIONS_ **plpOptions)
 {
-    if (!szFile || !szFile[0]) return AVIERR_BADPARAM_;
+    if (nStreams < 0 || (size_t)nStreams > MAX_STREAMS)
+        return AVIERR_INTERNAL_;
+    if (pclsidHandler && !avi_clsid_is_known_file(pclsidHandler)) {
+        tt_set_last_error(0x36b7u);
+        return REGDB_E_CLASSNOTREG_;
+    }
+    if (!szFile) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return REGDB_E_CLASSNOTREG_;
+    }
+    if (!szFile[0]) return AVIERR_BADPARAM_;
     WCHAR *w = tt_acp2w(szFile, -1);
     if (!w) return AVIERR_MEMORY_;
     HRESULT hr = tt_AVISaveVW(w, pclsidHandler, lpfnCallback, nStreams, ppavi, plpOptions);
@@ -5637,8 +5705,8 @@ static HRESULT WINAPI tt_EditStreamSetInfoW(IAVIStream_ *pavi, AVISTREAMINFOW_ *
 
 static HRESULT WINAPI tt_EditStreamSetInfoA(IAVIStream_ *pavi, AVISTREAMINFOA_ *lpInfo, LONG cbInfo)
 {
-    if (!avi_vtable_ok(pavi)) return AVIERR_BADHANDLE_;
     if (cbInfo < (LONG)sizeof(AVISTREAMINFOA_)) return AVIERR_BADSIZE_;
+    if (!avi_vtable_ok(pavi)) return AVIERR_BADHANDLE_;
     if (!lpInfo || !tt_mem_readable(lpInfo, sizeof(*lpInfo))) return AVIERR_BADPARAM_;
     AVISTREAMINFOW_ w{};
     stream_info_a_to_w(*lpInfo, w);

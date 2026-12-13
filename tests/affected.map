@@ -950,3 +950,23 @@ src/ansi_compat.cpp       ^(ansicompat|wave_863)\b
 src/advpack.cpp           ^(p2_inst_440|wave_863)\b
 src/rasapi32.cpp          ^(rasapi32|wave_863)\b
 src/pdh.cpp               ^(dbghelp|wave_863)\b
+
+tests/wave_865.c          ^wave_865\b
+src/odbc32.cpp            ^wave_865\b
+src/avifil32.cpp          ^wave_865\b
+src/mfplat.cpp            ^wave_865\b
+src/mfbuffer.cpp          ^wave_865\b
+src/mfformat.cpp          ^wave_865\b
+src/mfsource.cpp          ^wave_865\b
+src/mftransform.cpp       ^wave_865\b
+src/netapi32.cpp          ^wave_865\b
+src/eventlog.cpp          ^wave_865\b
+src/credman.cpp           ^wave_865\b
+src/services.cpp          ^wave_865\b
+src/registry.cpp          ^wave_865\b
+src/security.cpp          ^wave_865\b
+src/security_sd.cpp       ^wave_865\b
+src/security_aclapi.cpp   ^wave_865\b
+src/security_objects.cpp  ^wave_865\b
+src/security_access.cpp   ^wave_865\b
+src/advapi32_ext.cpp      ^wave_865\b
