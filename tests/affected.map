@@ -1138,7 +1138,7 @@ src/msctf.cpp             ^(msctf_scard|wave_856|wave_876)\b
 src/apphelp.cpp           ^(licensing|wave_876)\b
 src/ninput.cpp            ^(propsys|runtime_av_606|wave_876)\b
 src/wer.cpp               ^(dbghelp|eat_sparse_p1_468|wave_876)\b
-src/shcore_ext.cpp        ^(p3_shell_443|wave_876)\b
+src/shcore_ext.cpp        ^(p3_shell_443|wave_876|wave_880a)\b
 # Wave 879 (Hot-path perf: UDP bound_fd cache, io_uring single-lock CQE reap, lock-free track_motion)
 tests/wave_879.c          ^wave_879\b
 src/ws2_32_internal.h     ^(sockets|sockasync|sockext|sockmsg|sockrobust|afd|wave_867|wave_879)\b
@@ -1189,3 +1189,8 @@ src/kernel32_p3_ext.cpp   ^(p3_kernel_453|kernel32_win10_txf_543|wave_875)\b
 src/kernelbase_p3_ext.cpp ^(kernelbase_w1_542|kernelbase_internal_550|wave_875)\b
 src/nls.cpp               ^(kernelext|kernel32_nls_cal_551|wave_875)\b
 src/appmodel.cpp          ^(appmodel|wave_875)\b
+
+tests/wave_880a.c         ^wave_880a\b
+src/kernel32_vm.cpp       ^(vm|addrspace|ntdll|wave_880a)\b
+src/cfgmgr32_ext.cpp      ^(setupapi_and_stubs_477|wave_880a)\b
+src/kernelbase_state_ext.cpp ^(kernelbase_state_548|wave_880a)\b

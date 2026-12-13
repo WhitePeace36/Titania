@@ -781,7 +781,7 @@ static void test_shell32(void)
 
     hr = fnSubW(NULL, CSIDL_APPDATA | CSIDL_FLAG_CREATE, NULL, 0, L"Created_475_SubDir", wpath);
     CHECK(hr == S_OK && GetFileAttributesW(wpath) != INVALID_FILE_ATTRIBUTES, "SHGetFolderPathAndSubDirW CREATE");
-    CHECK(fnSubW(NULL, CSIDL_APPDATA | CSIDL_FLAG_CREATE, NULL, 0, L"Created_475_SubDir", NULL) == S_OK, "SHGetFolderPathAndSubDirW NULL path");
+    CHECK(fnSubW(NULL, CSIDL_APPDATA | CSIDL_FLAG_CREATE, NULL, 0, L"Created_475_SubDir", NULL) == E_INVALIDARG, "SHGetFolderPathAndSubDirW NULL path");
     RemoveDirectoryW(wpath);
 
     /* Windows 10.0.26100: of the flags only SHGFP_TYPE_DEFAULT (bit 0) counts, others are ignored (oracle p11.shell.folder.bad_type) */

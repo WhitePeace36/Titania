@@ -15,17 +15,16 @@
 #include "titania.h"
 
 #include <algorithm>
-#include <chrono>
-#include <condition_variable>
 #include <deque>
+#include <errno.h>
 #include <limits.h>
 #include <memory>
-#include <mutex>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <string>
+#include <time.h>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -455,8 +454,22 @@ struct SubHandleSlot {
     void *context = nullptr;
 };
 
-static std::mutex g_state_mu;
-static std::condition_variable g_state_lock_cv;
+static pthread_mutex_t g_state_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_state_lock_cv;
+static pthread_once_t g_state_lock_cv_once = PTHREAD_ONCE_INIT;
+static void init_state_lock_cv(void)
+{
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&g_state_lock_cv, &attr);
+    pthread_condattr_destroy(&attr);
+}
+static inline pthread_cond_t *state_lock_cv(void)
+{
+    pthread_once(&g_state_lock_cv_once, init_state_lock_cv);
+    return &g_state_lock_cv;
+}
 static std::unordered_map<std::u16string, std::shared_ptr<StateRepo>> g_state_repos;
 static std::deque<std::u16string> g_state_repo_order;
 
@@ -575,7 +588,7 @@ static SlotT *lookup_slot_locked(std::vector<SlotT> &vec, HANDLE h, uint8_t tag)
 
 static HANDLE open_state_impl(const std::u16string &user_sid, const std::u16string &pkg_family)
 {
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto repo = get_or_create_repo_locked(user_sid, pkg_family);
     if (!repo) {
         tt_set_last_error(ERR_OUTOFMEMORY_KB3);
@@ -775,7 +788,7 @@ static WINAPI HANDLE tt_OpenStateExplicitForUserSidString(const WCHAR *user_sid_
 
 static WINAPI BOOL tt_CloseState(HANDLE state)
 {
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!slot) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -788,7 +801,7 @@ static WINAPI BOOL tt_CloseState(HANDLE state)
 
 static WINAPI BOOL tt_ResetState(HANDLE state)
 {
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!slot || !slot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -811,20 +824,21 @@ static WINAPI BOOL tt_GetStateVersion(HANDLE state, UINT32 *version)
         tt_set_last_error(ERR_NOACCESS_KB3);
         return FALSE;
     }
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!slot || !slot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
         return FALSE;
     }
     UINT32 ver = slot->repo->version;
+    lk.unlock();
     write_guest(version, ver);
     return TRUE;
 }
 
 static WINAPI BOOL tt_SetStateVersion(HANDLE state, UINT32 version)
 {
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!slot || !slot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -853,7 +867,7 @@ static WINAPI BOOL tt_GetStateFolder(HANDLE state, DWORD folder_type, WCHAR *buf
     }
     std::u16string root;
     {
-        std::lock_guard<std::mutex> lk(g_state_mu);
+        tt::ScopedLock lk(g_state_mu);
         auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
         if (!slot || !slot->repo) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -889,7 +903,7 @@ static WINAPI BOOL tt_GetStateRootFolder(HANDLE state, WCHAR *buf, UINT32 *cch)
     }
     std::u16string root;
     {
-        std::lock_guard<std::mutex> lk(g_state_mu);
+        tt::ScopedLock lk(g_state_mu);
         auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
         if (!slot || !slot->repo) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -912,7 +926,7 @@ static WINAPI BOOL tt_GetStateRootFolderBase(HANDLE state, WCHAR *buf, UINT32 *c
         return FALSE;
     }
     if (state) {
-        std::lock_guard<std::mutex> lk(g_state_mu);
+        tt::ScopedLock lk(g_state_mu);
         if (!lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3)) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
             return FALSE;
@@ -935,7 +949,7 @@ static WINAPI BOOL tt_GetStateSettingsFolder(HANDLE state, WCHAR *buf, UINT32 *c
     }
     std::u16string path;
     {
-        std::lock_guard<std::mutex> lk(g_state_mu);
+        tt::ScopedLock lk(g_state_mu);
         auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
         if (!slot || !slot->repo) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -959,7 +973,7 @@ static WINAPI BOOL tt_GetSystemStateRootFolder(HANDLE state, WCHAR *buf, UINT32 
     }
     std::u16string pkg;
     if (state) {
-        std::lock_guard<std::mutex> lk(g_state_mu);
+        tt::ScopedLock lk(g_state_mu);
         auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
         if (!slot || !slot->repo) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -985,7 +999,7 @@ static WINAPI BOOL tt_SaveStateRootFolderPath(HANDLE state, const WCHAR *path)
         return FALSE;
     }
     while (p.size() > 3 && (p.back() == u'\\' || p.back() == u'/')) p.pop_back();
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!slot || !slot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1005,13 +1019,14 @@ static WINAPI BOOL tt_GetRoamingLastObservedChangeTime(HANDLE state, FILETIME *c
         tt_set_last_error(ERR_NOACCESS_KB3);
         return FALSE;
     }
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!slot || !slot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
         return FALSE;
     }
     uint64_t t = slot->repo->roaming_last_observed;
+    lk.unlock();
     FILETIME ft;
     ft.dwLowDateTime = (DWORD)(t & 0xFFFFFFFFu);
     ft.dwHighDateTime = (DWORD)(t >> 32);
@@ -1030,7 +1045,7 @@ static WINAPI BOOL tt_SetRoamingLastObservedChangeTime(HANDLE state, const FILET
         tt_set_last_error(ERR_NOACCESS_KB3);
         return FALSE;
     }
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!slot || !slot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1061,7 +1076,7 @@ static WINAPI BOOL tt_OverrideRoamingDataModificationTimesInRange(HANDLE state,
         tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
         return FALSE;
     }
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!slot || !slot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1159,7 +1174,7 @@ static WINAPI HANDLE tt_CreateStateContainer(HANDLE state, DWORD location, const
             return nullptr;
         }
     }
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!sslot || !sslot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1195,7 +1210,7 @@ static WINAPI HANDLE tt_CreateStateSubcontainer(HANDLE parent_container, const W
         tt_set_last_error(ERR_INVALID_PARAMETER_KB3);
         return nullptr;
     }
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *pslot = lookup_slot_locked(g_ctr_handles, parent_container, TAG_CONTAINER_KB3);
     if (!pslot || !pslot->repo || !pslot->node) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1211,7 +1226,7 @@ static WINAPI HANDLE tt_CreateStateSubcontainer(HANDLE parent_container, const W
 
 static WINAPI BOOL tt_CloseStateContainer(HANDLE container)
 {
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
     if (!slot) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1242,7 +1257,7 @@ static WINAPI BOOL tt_DeleteStateContainer(HANDLE state, DWORD location, const W
             return FALSE;
         }
     }
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!sslot || !sslot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1284,7 +1299,7 @@ static WINAPI BOOL tt_DeleteStateContainer(HANDLE state, DWORD location, const W
 
 static WINAPI HANDLE tt_DuplicateStateContainerHandle(HANDLE container)
 {
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *src = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
     if (!src || !src->repo || !src->node) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1316,13 +1331,14 @@ static WINAPI BOOL tt_GetStateContainerDepth(HANDLE container, UINT32 *depth)
         tt_set_last_error(ERR_NOACCESS_KB3);
         return FALSE;
     }
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
     if (!slot || !slot->node) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
         return FALSE;
     }
     UINT32 d = slot->node->depth;
+    lk.unlock();
     write_guest(depth, d);
     return TRUE;
 }
@@ -1337,13 +1353,14 @@ static WINAPI BOOL tt_QueryStateContainerCreatedNew(HANDLE container, BOOL *crea
         tt_set_last_error(ERR_NOACCESS_KB3);
         return FALSE;
     }
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
     if (!slot) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
         return FALSE;
     }
     BOOL cn = slot->created_new ? TRUE : FALSE;
+    lk.unlock();
     write_guest(created_new, cn);
     return TRUE;
 }
@@ -1374,7 +1391,7 @@ static WINAPI BOOL tt_WriteStateContainerValue(HANDLE container, const WCHAR *na
         bytes.resize(data_size);
         memcpy(bytes.data(), data, data_size);
     }
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
     if (!slot || !slot->node) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1428,7 +1445,7 @@ static WINAPI BOOL tt_ReadStateContainerValue(HANDLE container, const WCHAR *nam
     DWORD vtype = 0;
     std::vector<uint8_t> bytes;
     {
-        std::lock_guard<std::mutex> lk(g_state_mu);
+        tt::ScopedLock lk(g_state_mu);
         auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
         if (!slot || !slot->node) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1468,7 +1485,7 @@ static WINAPI BOOL tt_DeleteStateContainerValue(HANDLE container, const WCHAR *n
         tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
         return FALSE;
     }
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
     if (!slot || !slot->node) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1504,7 +1521,7 @@ static WINAPI BOOL tt_QueryStateContainerItemInfo(HANDLE container, const WCHAR 
         tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
         return FALSE;
     }
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
     if (!slot || !slot->node) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1516,6 +1533,7 @@ static WINAPI BOOL tt_QueryStateContainerItemInfo(HANDLE container, const WCHAR 
         DWORD it1 = 1;
         DWORD vt = vit->second.type;
         UINT32 ds = (UINT32)vit->second.data.size();
+        lk.unlock();
         if (item_type) write_guest(item_type, it1);
         if (value_type) write_guest(value_type, vt);
         if (data_size) write_guest(data_size, ds);
@@ -1525,6 +1543,7 @@ static WINAPI BOOL tt_QueryStateContainerItemInfo(HANDLE container, const WCHAR 
     if (cit != slot->node->children.end()) {
         DWORD it2 = 2, vt0 = 0;
         UINT32 ds0 = 0;
+        lk.unlock();
         if (item_type) write_guest(item_type, it2);
         if (value_type) write_guest(value_type, vt0);
         if (data_size) write_guest(data_size, ds0);
@@ -1557,7 +1576,7 @@ static WINAPI BOOL tt_EnumerateStateContainerItems(HANDLE container, DWORD item_
     DWORD filt = item_filter ? item_filter : 3u;
     std::vector<std::tuple<DWORD, DWORD, UINT32, std::u16string>> items;
     {
-        std::lock_guard<std::mutex> lk(g_state_mu);
+        tt::ScopedLock lk(g_state_mu);
         auto *slot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
         if (!slot || !slot->node) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1592,7 +1611,7 @@ static WINAPI HANDLE tt_CreateStateAtom(HANDLE container, const WCHAR *name)
         tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
         return nullptr;
     }
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *cslot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
     if (!cslot || !cslot->repo || !cslot->node) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1620,7 +1639,7 @@ static WINAPI HANDLE tt_OpenStateAtom(HANDLE container, const WCHAR *name)
         tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
         return nullptr;
     }
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *cslot = lookup_slot_locked(g_ctr_handles, container, TAG_CONTAINER_KB3);
     if (!cslot || !cslot->repo || !cslot->node) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1649,7 +1668,7 @@ static WINAPI HANDLE tt_OpenStateAtom(HANDLE container, const WCHAR *name)
 
 static WINAPI BOOL tt_CloseStateAtom(HANDLE atom)
 {
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_atom_handles, atom, TAG_ATOM_KB3);
     if (!slot) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1665,7 +1684,7 @@ static WINAPI BOOL tt_CloseStateAtom(HANDLE atom)
 
 static WINAPI BOOL tt_CommitStateAtom(HANDLE atom)
 {
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_atom_handles, atom, TAG_ATOM_KB3);
     if (!slot || !slot->parent) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1706,7 +1725,7 @@ static WINAPI BOOL tt_WriteStateAtomValue(HANDLE atom, const WCHAR *name,
         bytes.resize(data_size);
         memcpy(bytes.data(), data, data_size);
     }
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_atom_handles, atom, TAG_ATOM_KB3);
     if (!slot) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1759,7 +1778,7 @@ static WINAPI BOOL tt_ReadStateAtomValue(HANDLE atom, const WCHAR *name,
     DWORD vtype = 0;
     std::vector<uint8_t> bytes;
     {
-        std::lock_guard<std::mutex> lk(g_state_mu);
+        tt::ScopedLock lk(g_state_mu);
         auto *slot = lookup_slot_locked(g_atom_handles, atom, TAG_ATOM_KB3);
         if (!slot) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1799,7 +1818,7 @@ static WINAPI BOOL tt_DeleteStateAtomValue(HANDLE atom, const WCHAR *name)
         tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
         return FALSE;
     }
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_atom_handles, atom, TAG_ATOM_KB3);
     if (!slot) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1831,7 +1850,7 @@ static WINAPI BOOL tt_QueryStateAtomValueInfo(HANDLE atom, const WCHAR *name,
         tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
         return FALSE;
     }
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_atom_handles, atom, TAG_ATOM_KB3);
     if (!slot) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1844,6 +1863,7 @@ static WINAPI BOOL tt_QueryStateAtomValueInfo(HANDLE atom, const WCHAR *name,
     }
     DWORD vt = it->second.type;
     UINT32 ds = (UINT32)it->second.data.size();
+    lk.unlock();
     if (value_type) write_guest(value_type, vt);
     if (data_size) write_guest(data_size, ds);
     return TRUE;
@@ -1870,7 +1890,7 @@ static WINAPI BOOL tt_EnumerateStateAtomValues(HANDLE atom, void *buf, UINT32 *b
     }
     std::vector<std::tuple<DWORD, DWORD, UINT32, std::u16string>> items;
     {
-        std::lock_guard<std::mutex> lk(g_state_mu);
+        tt::ScopedLock lk(g_state_mu);
         auto *slot = lookup_slot_locked(g_atom_handles, atom, TAG_ATOM_KB3);
         if (!slot) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1898,7 +1918,7 @@ static WINAPI BOOL tt_RegisterStateLock(HANDLE state, const WCHAR *name)
         tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
         return FALSE;
     }
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!sslot || !sslot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1922,7 +1942,7 @@ static WINAPI BOOL tt_UnregisterStateLock(HANDLE state, const WCHAR *name)
         tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
         return FALSE;
     }
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!sslot || !sslot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1945,7 +1965,7 @@ static WINAPI HANDLE tt_CreateStateLock(HANDLE state, const WCHAR *name)
         tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
         return nullptr;
     }
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!sslot || !sslot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1973,7 +1993,7 @@ static WINAPI BOOL tt_AcquireStateLock(HANDLE lock, DWORD timeout_ms)
 {
     uint64_t me = tt_issuer();
     if (me == 0) me = 1;
-    std::unique_lock<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_lock_handles, lock, TAG_LOCK_KB3);
     if (!slot || !slot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -1992,11 +2012,22 @@ static WINAPI BOOL tt_AcquireStateLock(HANDLE lock, DWORD timeout_ms)
             tt_set_last_error(ERR_TIMEOUT_KB3);
             return FALSE;
         } else if (timeout_ms == 0xFFFFFFFFu) {
-            g_state_lock_cv.wait(lk, can_acquire);
+            while (!can_acquire()) pthread_cond_wait(state_lock_cv(), &g_state_mu);
         } else {
-            if (!g_state_lock_cv.wait_for(lk, std::chrono::milliseconds(timeout_ms), can_acquire)) {
-                tt_set_last_error(ERR_TIMEOUT_KB3);
-                return FALSE;
+            struct timespec ts;
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            ts.tv_sec += (time_t)(timeout_ms / 1000u);
+            ts.tv_nsec += (long)((timeout_ms % 1000u) * 1000000u);
+            if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+            while (!can_acquire()) {
+                int rc = pthread_cond_clockwait(state_lock_cv(), &g_state_mu, CLOCK_MONOTONIC, &ts);
+                if (rc == ETIMEDOUT) {
+                    if (!can_acquire()) {
+                        tt_set_last_error(ERR_TIMEOUT_KB3);
+                        return FALSE;
+                    }
+                    break;
+                }
             }
         }
     }
@@ -2019,7 +2050,7 @@ static WINAPI BOOL tt_ReleaseStateLock(HANDLE lock)
     if (me == 0) me = 1;
     bool notify = false;
     {
-        std::lock_guard<std::mutex> lk(g_state_mu);
+        tt::ScopedLock lk(g_state_mu);
         auto *slot = lookup_slot_locked(g_lock_handles, lock, TAG_LOCK_KB3);
         if (!slot || !slot->repo) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -2039,14 +2070,14 @@ static WINAPI BOOL tt_ReleaseStateLock(HANDLE lock)
             notify = true;
         }
     }
-    if (notify) g_state_lock_cv.notify_all();
+    if (notify) pthread_cond_broadcast(state_lock_cv());
     return TRUE;
 }
 
 static WINAPI BOOL tt_CloseStateLock(HANDLE lock)
 {
     {
-        std::lock_guard<std::mutex> lk(g_state_mu);
+        tt::ScopedLock lk(g_state_mu);
         auto *slot = lookup_slot_locked(g_lock_handles, lock, TAG_LOCK_KB3);
         if (!slot) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -2069,7 +2100,7 @@ static WINAPI BOOL tt_CloseStateLock(HANDLE lock)
         slot->hold_owner = 0;
     }
     /* Always notify waiters so any thread blocked in AcquireStateLock on this closed handle wakes immediately */
-    g_state_lock_cv.notify_all();
+    pthread_cond_broadcast(state_lock_cv());
     return TRUE;
 }
 
@@ -2083,7 +2114,7 @@ static WINAPI BOOL tt_RegisterStateChangeNotification(HANDLE state, const WCHAR 
         tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
         return FALSE;
     }
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!sslot || !sslot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -2107,7 +2138,7 @@ static WINAPI BOOL tt_UnregisterStateChangeNotification(HANDLE state, const WCHA
         tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
         return FALSE;
     }
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!sslot || !sslot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -2138,7 +2169,7 @@ static WINAPI BOOL tt_CheckIfStateChangeNotificationExists(HANDLE state, const W
         tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
         return FALSE;
     }
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!sslot || !sslot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -2146,6 +2177,7 @@ static WINAPI BOOL tt_CheckIfStateChangeNotificationExists(HANDLE state, const W
     }
     BOOL ex = (sslot->repo->notifications.find(fold_ascii_lower(nname)) != sslot->repo->notifications.end())
               ? TRUE : FALSE;
+    lk.unlock();
     write_guest(exists, ex);
     return TRUE;
 }
@@ -2158,7 +2190,7 @@ static WINAPI HANDLE tt_CreateStateChangeNotification(HANDLE state, const WCHAR 
         tt_set_last_error(err ? err : ERR_INVALID_PARAMETER_KB3);
         return nullptr;
     }
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *sslot = lookup_slot_locked(g_state_handles, state, TAG_STATE_KB3);
     if (!sslot || !sslot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -2184,7 +2216,7 @@ static WINAPI HANDLE tt_CreateStateChangeNotification(HANDLE state, const WCHAR 
 
 static WINAPI BOOL tt_CloseStateChangeNotification(HANDLE notify)
 {
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_notify_handles, notify, TAG_NOTIFY_KB3);
     if (!slot) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -2211,7 +2243,7 @@ static WINAPI BOOL tt_SubscribeStateChangeNotification(HANDLE notify, void *call
         tt_set_last_error(ERR_NOACCESS_KB3);
         return FALSE;
     }
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *nslot = lookup_slot_locked(g_notify_handles, notify, TAG_NOTIFY_KB3);
     if (!nslot || !nslot->repo) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -2229,13 +2261,14 @@ static WINAPI BOOL tt_SubscribeStateChangeNotification(HANDLE notify, void *call
     g_sub_handles[slot].callback = (STATE_CHANGE_CALLBACK_KB3)callback;
     g_sub_handles[slot].context = context;
     HANDLE sh = encode_handle(TAG_SUB_KB3, gen, slot);
+    lk.unlock();
     memcpy(subscription, &sh, sizeof(sh));
     return TRUE;
 }
 
 static WINAPI BOOL tt_UnsubscribeStateChangeNotification(HANDLE subscription)
 {
-    std::lock_guard<std::mutex> lk(g_state_mu);
+    tt::ScopedLock lk(g_state_mu);
     auto *slot = lookup_slot_locked(g_sub_handles, subscription, TAG_SUB_KB3);
     if (!slot) {
         tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -2253,7 +2286,7 @@ static WINAPI BOOL tt_PublishStateChangeNotification(HANDLE notify)
 {
     std::vector<std::pair<STATE_CHANGE_CALLBACK_KB3, void *>> callbacks;
     {
-        std::lock_guard<std::mutex> lk(g_state_mu);
+        tt::ScopedLock lk(g_state_mu);
         auto *nslot = lookup_slot_locked(g_notify_handles, notify, TAG_NOTIFY_KB3);
         if (!nslot || !nslot->repo) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -2305,7 +2338,7 @@ struct BemContractSlot {
     void *host_contract = nullptr;
 };
 
-static std::mutex g_bem_mu;
+static pthread_mutex_t g_bem_mu = PTHREAD_MUTEX_INITIALIZER;
 static std::vector<BemRefSlot>      g_bem_refs;
 static std::vector<BemContractSlot> g_bem_contracts;
 
@@ -2322,7 +2355,7 @@ static WINAPI HRESULT tt_BemCreateReference(const GUID *iid, void *interface_ins
     if (!probe_read_val(iid, &gid)) return HR_E_POINTER_KB3;
     if (free_callback && !probe_read((const void *)free_callback, 1)) return HR_E_POINTER_KB3;
 
-    std::lock_guard<std::mutex> lk(g_bem_mu);
+    tt::ScopedLock lk(g_bem_mu);
     uint16_t slot = 0, gen = 0;
     if (!alloc_slot_locked(g_bem_refs, MAX_BEM_REFS_KB3, slot, gen)) return HR_E_OUTOFMEM_KB3;
     auto target = std::make_shared<BemRefTarget>();
@@ -2332,6 +2365,7 @@ static WINAPI HRESULT tt_BemCreateReference(const GUID *iid, void *interface_ins
     target->refs = 1;
     g_bem_refs[slot].target = std::move(target);
     void *h = (void *)encode_handle(TAG_BEM_REF_KB3, gen, slot);
+    lk.unlock();
     memcpy(reference, &h, sizeof(h));
     return HR_OK_KB3;
 }
@@ -2345,7 +2379,7 @@ static WINAPI HRESULT tt_BemCopyReference(void *reference, void **copied_referen
     memcpy(copied_reference, &zero, sizeof(zero));
     if (!reference) return HR_E_INVALID_KB3;
 
-    std::lock_guard<std::mutex> lk(g_bem_mu);
+    tt::ScopedLock lk(g_bem_mu);
     auto *src = lookup_slot_locked(g_bem_refs, (HANDLE)reference, TAG_BEM_REF_KB3);
     if (!src || !src->target) return HR_E_INVALID_KB3;
     auto target = src->target;
@@ -2354,6 +2388,7 @@ static WINAPI HRESULT tt_BemCopyReference(void *reference, void **copied_referen
     target->refs++;
     g_bem_refs[slot].target = std::move(target);
     void *h = (void *)encode_handle(TAG_BEM_REF_KB3, gen, slot);
+    lk.unlock();
     memcpy(copied_reference, &h, sizeof(h));
     return HR_OK_KB3;
 }
@@ -2365,7 +2400,7 @@ static WINAPI void tt_BemFreeReference(void *reference)
     BEM_FREE_CB_KB3 cb = nullptr;
     void *iface = nullptr;
     {
-        std::lock_guard<std::mutex> lk(g_bem_mu);
+        tt::ScopedLock lk(g_bem_mu);
         auto *slot = lookup_slot_locked(g_bem_refs, (HANDLE)reference, TAG_BEM_REF_KB3);
         if (!slot) return;
         auto target = std::move(slot->target);
@@ -2401,7 +2436,7 @@ static WINAPI HRESULT tt_BemCreateContractFrom(const WCHAR *dll_path, const GUID
     if (!probe_read_val(extension_id, &eid)) return HR_E_POINTER_KB3;
     if (!probe_read(contract_desc, sizeof(DWORD))) return HR_E_POINTER_KB3;
 
-    std::lock_guard<std::mutex> lk(g_bem_mu);
+    tt::ScopedLock lk(g_bem_mu);
     uint16_t slot = 0, gen = 0;
     if (!alloc_slot_locked(g_bem_contracts, MAX_BEM_CONTRACTS_KB3, slot, gen)) return HR_E_OUTOFMEM_KB3;
     g_bem_contracts[slot].dll_path = std::move(path);
@@ -2409,6 +2444,7 @@ static WINAPI HRESULT tt_BemCreateContractFrom(const WCHAR *dll_path, const GUID
     g_bem_contracts[slot].contract_desc = contract_desc;
     g_bem_contracts[slot].host_contract = host_contract;
     void *h = (void *)encode_handle(TAG_BEM_CTR_KB3, gen, slot);
+    lk.unlock();
     memcpy(contract, &h, sizeof(h));
     return HR_OK_KB3;
 }
@@ -2417,7 +2453,7 @@ static WINAPI void tt_BemFreeContract(void *contract)
 {
     SaveLastError save_le;
     if (!contract) return;
-    std::lock_guard<std::mutex> lk(g_bem_mu);
+    tt::ScopedLock lk(g_bem_mu);
     auto *slot = lookup_slot_locked(g_bem_contracts, (HANDLE)contract, TAG_BEM_CTR_KB3);
     if (!slot) return;
     slot->active = false;
@@ -3051,8 +3087,8 @@ struct GpNotifyEntry {
     bool machine = false;
 };
 
-static std::mutex g_gp_mu;
-static std::condition_variable g_gp_cs_cv;
+static pthread_mutex_t g_gp_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_gp_cs_cv = PTHREAD_COND_INITIALIZER;
 static uint64_t g_gp_owner[2] = { 0, 0 }; /* [0] = user, [1] = machine */
 static uint32_t g_gp_depth[2] = { 0, 0 };
 static std::vector<GpCritSecSlot> g_gp_critsecs;
@@ -3065,7 +3101,7 @@ static void signal_gp_events(bool machine)
     std::vector<tt_object *> to_signal;
     std::vector<tt_object *> to_release;
     {
-        std::lock_guard<std::mutex> lk(g_gp_mu);
+        tt::ScopedLock lk(g_gp_mu);
         for (auto it = g_gp_notifies.begin(); it != g_gp_notifies.end(); ) {
             tt_object *live = tt_handle_get(it->ev, TT_OBJ_EVENT);
             if (live != it->obj) {
@@ -3116,10 +3152,9 @@ static WINAPI HANDLE tt_EnterCriticalPolicySectionInternal(BOOL machine)
     uint64_t me = tt_issuer();
     if (me == 0) me = 1;
     int idx = machine ? 1 : 0;
-    std::unique_lock<std::mutex> lk(g_gp_mu);
-    g_gp_cs_cv.wait(lk, [&]() {
-        return g_gp_depth[idx] == 0 || g_gp_owner[idx] == me;
-    });
+    tt::ScopedLock lk(g_gp_mu);
+    while (!(g_gp_depth[idx] == 0 || g_gp_owner[idx] == me))
+        pthread_cond_wait(&g_gp_cs_cv, &g_gp_mu);
     uint16_t slot = 0, gen = 0;
     if (!alloc_slot_locked(g_gp_critsecs, MAX_GP_CRITSECS_KB3, slot, gen)) {
         tt_set_last_error(ERR_OUTOFMEMORY_KB3);
@@ -3138,7 +3173,7 @@ static WINAPI BOOL tt_LeaveCriticalPolicySectionInternal(HANDLE section)
     if (me == 0) me = 1;
     bool notify = false;
     {
-        std::lock_guard<std::mutex> lk(g_gp_mu);
+        tt::ScopedLock lk(g_gp_mu);
         auto *slot = lookup_slot_locked(g_gp_critsecs, section, TAG_GP_CRITSEC_KB3);
         if (!slot) {
             tt_set_last_error(ERR_INVALID_HANDLE_KB3);
@@ -3157,7 +3192,7 @@ static WINAPI BOOL tt_LeaveCriticalPolicySectionInternal(HANDLE section)
         slot->active = false;
         slot->owner_serial = 0;
     }
-    if (notify) g_gp_cs_cv.notify_all();
+    if (notify) pthread_cond_broadcast(&g_gp_cs_cv);
     return TRUE;
 }
 
@@ -3171,7 +3206,7 @@ static WINAPI DWORD tt_ForceSyncFgPolicyInternal(const WCHAR *user_sid)
         if (key.empty()) key = u"MACHINE";
         else key = fold_ascii_lower(key);
     }
-    std::lock_guard<std::mutex> lk(g_gp_mu);
+    tt::ScopedLock lk(g_gp_mu);
     if (g_gp_force_sync.find(key) == g_gp_force_sync.end()) {
         if (g_gp_force_sync.size() >= MAX_GP_SYNCSIDS_KB3 && !g_gp_force_sync_order.empty()) {
             g_gp_force_sync.erase(g_gp_force_sync_order.front());
@@ -3371,7 +3406,7 @@ static WINAPI DWORD tt_GetNextFgPolicyRefreshInfoInternal(const WCHAR *user_sid,
     }
     bool forced = false;
     {
-        std::lock_guard<std::mutex> lk(g_gp_mu);
+        tt::ScopedLock lk(g_gp_mu);
         auto it = g_gp_force_sync.find(key);
         if (it != g_gp_force_sync.end()) forced = it->second;
     }
@@ -3423,7 +3458,7 @@ static WINAPI DWORD tt_HasPolicyForegroundProcessingCompletedInternal(BOOL machi
 static WINAPI BOOL tt_IsSyncForegroundPolicyRefresh(HANDLE user_token, BOOL machine)
 {
     (void)user_token;
-    std::lock_guard<std::mutex> lk(g_gp_mu);
+    tt::ScopedLock lk(g_gp_mu);
     if (machine) {
         auto it = g_gp_force_sync.find(u"MACHINE");
         return (it != g_gp_force_sync.end() && it->second) ? TRUE : FALSE;
@@ -3455,7 +3490,7 @@ static WINAPI BOOL tt_RegisterGPNotificationInternal(HANDLE event_handle, BOOL m
     std::vector<tt_object *> to_release;
     bool ok = true;
     {
-        std::lock_guard<std::mutex> lk(g_gp_mu);
+        tt::ScopedLock lk(g_gp_mu);
         bool updated = false;
         for (auto it = g_gp_notifies.begin(); it != g_gp_notifies.end(); ) {
             if (it->ev == event_handle) {
@@ -3509,7 +3544,7 @@ static WINAPI BOOL tt_UnregisterGPNotificationInternal(HANDLE event_handle)
     std::vector<tt_object *> to_release;
     bool found = false;
     {
-        std::lock_guard<std::mutex> lk(g_gp_mu);
+        tt::ScopedLock lk(g_gp_mu);
         for (auto it = g_gp_notifies.begin(); it != g_gp_notifies.end(); ) {
             if (it->ev == event_handle) {
                 if (cur != nullptr && it->obj == cur) {
@@ -3865,17 +3900,20 @@ static WINAPI HANDLE tt_TestCreate(DWORD testId, DWORD options, DWORD flags, DWO
 static WINAPI HANDLE tt_TestOpen(DWORD testId, DWORD options, DWORD flags, void *guidOut)
 {
     (void)options; (void)flags;
-    pthread_mutex_lock(&g_test_lock);
-    for (const auto &kv : g_test_map) {
-        if (kv.second.test_id == testId) {
-            if (guidOut && tt_mem_writable(guidOut, 16)) memcpy(guidOut, kv.second.guid, 16);
-            HANDLE h = (HANDLE)kv.first;
-            pthread_mutex_unlock(&g_test_lock);
-            return h;
+    HANDLE h = nullptr;
+    uint8_t guid[16] = {};
+    {
+        tt::ScopedLock lk(g_test_lock);
+        for (const auto &kv : g_test_map) {
+            if (kv.second.test_id == testId) {
+                memcpy(guid, kv.second.guid, 16);
+                h = (HANDLE)kv.first;
+                break;
+            }
         }
     }
-    pthread_mutex_unlock(&g_test_lock);
-    return nullptr;
+    if (h && guidOut && tt_mem_writable(guidOut, 16)) memcpy(guidOut, guid, 16);
+    return h;
 }
 
 static WINAPI void tt_TestClose(HANDLE hTest)

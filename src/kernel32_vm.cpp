@@ -839,7 +839,6 @@ extern "C" bool tt_vm_fiber_guard_open(tt_thread *t, void *addr)
         && mprotect((void *)(lo + 0x1000), TT_FIBER_GUARD - 0x1000, PROT_READ | PROT_WRITE) == 0;
 }
 extern "C" int tt_vm_program_prot(const void *addr);
-static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD *old);
 static void so_clear(tt_thread *t, uintptr_t sp)
 {
     if (!t->so_slot) return;   /* an overflow still pending for a call's return: the fresh guard replaces it (the slot may lie in the zone) */
@@ -860,7 +859,7 @@ static int program_stack_guard_reset(tt_thread *t, uintptr_t lo, uintptr_t hi)
     if (sp < guard + 0x2000) return 0;
     so_clear(t, sp);
     DWORD old;
-    if (!tt_VirtualProtect((void *)guard, 0x1000, 0x104 /* PAGE_READWRITE | PAGE_GUARD */, &old)) return 0;
+    if (tt_virtual_protect_nt((void *)guard, 0x1000, 0x104 /* PAGE_READWRITE | PAGE_GUARD */, &old) != 0) return 0;
     *limit = guard + 0x1000;
     return 1;
 }
@@ -2475,7 +2474,7 @@ void tt_protect_put_out(void *dst, const void *src, size_t n, const void *a, siz
     NTSTATUS st = 0;
     if (tt_probe_write_range(dst, n, &st)) memcpy(dst, src, n);
 }
-NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
+static NTSTATUS tt_virtual_protect_nt_impl(void *addr, SIZE_T size, DWORD prot, DWORD *old, bool probe_user)
 {
     vm_change changed_;   /* (when it returns) */
     /* exactly one access value and allowed modifiers, before the address is looked at (bug: 0x12345678 was taken, on
@@ -2486,9 +2485,10 @@ NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
         return (NTSTATUS)0xC000000D;   /* STATUS_INVALID_PARAMETER */
     tt_lazy_export_dir(addr, size);   /* a builtin's export directory not built yet: its real contents first */
     /* lpflOldProtect is probed before anything changes and written after mem_lock is dropped (bug: written under
-     * it, an invalid or guard-page pointer was a fatal fault in the runtime; Windows: ERROR_NOACCESS) */
+     * it, an invalid or guard-page pointer was a fatal fault in the runtime; Windows: ERROR_NOACCESS).
+     * Internal callers (probe_user == false) pass host-stack &old, which on i386 non-LAA may sit above user_max. */
     NTSTATUS old_st = 0;
-    if (old && !tt_probe_write_range(old, sizeof *old, &old_st)) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION (a guard page too) */
+    if (probe_user && old && !tt_probe_write_range(old, sizeof *old, &old_st)) return (NTSTATUS)0xC0000005;   /* STATUS_ACCESS_VIOLATION (a guard page too) */
     uint8_t *a = (uint8_t *)((uintptr_t)addr & ~0xFFFul);
     size_t len = (((uintptr_t)addr + size + 0xFFF) & ~0xFFFul) - (uintptr_t)a;
     mem_lock_enter();
@@ -2573,7 +2573,8 @@ NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
             hnoacc_add_locked(lo_a, hi_a);
         }
         mem_lock_leave();
-        tt_protect_put_out(old, &cur, sizeof cur, a, len, guard ? (np | 0x100u) : np);   /* probed up front; never on a fresh guard */
+        if (probe_user) tt_protect_put_out(old, &cur, sizeof cur, a, len, guard ? (np | 0x100u) : np);   /* probed up front; never on a fresh guard */
+        else *old = cur;
         TT_TRACE("VirtualProtect(%p, %#zx) on host memory: %#x -> %#x%s\n", addr, size, cur, np, guard ? " guard" : "");
         return 0;
     }
@@ -2653,8 +2654,13 @@ NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
     }
     region_ensure_slack_locked();
     mem_lock_leave();
-    tt_protect_put_out(old, &old_prot, sizeof old_prot, a, len, prot);   /* (as above) */
+    if (probe_user) tt_protect_put_out(old, &old_prot, sizeof old_prot, a, len, prot);   /* (as above) */
+    else *old = old_prot;
     return 0;
+}
+NTSTATUS tt_virtual_protect_nt(void *addr, SIZE_T size, DWORD prot, DWORD *old)
+{
+    return tt_virtual_protect_nt_impl(addr, size, prot, old, false);
 }
 DWORD tt_protect_nt_to_win(NTSTATUS st)
 {
@@ -2675,7 +2681,7 @@ DWORD tt_virtual_protect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 }
 static WINAPI BOOL tt_VirtualProtect(void *addr, SIZE_T size, DWORD prot, DWORD *old)
 {
-    NTSTATUS st = tt_virtual_protect_nt(addr, size, prot, old);
+    NTSTATUS st = tt_virtual_protect_nt_impl(addr, size, prot, old, true);
     if (st) { tt_set_last_nt_error(st); return FALSE; }
     return TRUE;
 }
@@ -2684,10 +2690,12 @@ static WINAPI BOOL tt_VirtualProtectEx(HANDLE p, void *a, SIZE_T s, DWORD pr, DW
     pid_t pid;
     if (NTSTATUS st = tt_vm_target_nt(p, 0x8 /* PROCESS_VM_OPERATION */, &pid)) { tt_set_last_nt_error(st); return FALSE; }
     if (!pid) return tt_VirtualProtect(a, s, pr, o);
-    if (!o) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
+    NTSTATUS pst = 0;
+    if (!o || !tt_probe_write_range(o, sizeof *o, &pst)) { tt_set_last_nt_error((NTSTATUS)0xC0000005); return FALSE; }
     uint64_t old = 0;
     if (DWORD e = tt_hbroker_vm(pid, TT_VM_PROTECT, (uintptr_t)a, s, 0, pr, 0, &old, NULL)) { tt_set_last_nt_error(tt_vm_status(e, TT_VM_PROTECT)); return FALSE; }
-    *o = (DWORD)old;
+    DWORD old32 = (DWORD)old;
+    tt_protect_put_out(o, &old32, sizeof old32, nullptr, 0, pr);
     return TRUE;
 }
 

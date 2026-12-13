@@ -945,7 +945,11 @@ static void test_msi(void)
     char kbuf[256];
     snprintf(kbuf, sizeof kbuf, "Software\\Classes\\Installer\\Products\\%s", sq);
     CHECK(RegCreateKeyExA(HKEY_LOCAL_MACHINE, kbuf, 0, NULL, 0, KEY_WRITE | KEY_WOW64_64KEY, NULL, &hk, NULL) == 0, "create product key");
-    if (hk) { RegSetValueExA(hk, "ProductName", 0, REG_SZ, (const BYTE *)"Test441", 8); RegCloseKey(hk); }
+    if (hk) { RegSetValueExA(hk, "ProductName", 0, REG_SZ, (const BYTE *)"Test441", 8); RegCloseKey(hk); hk = NULL; }
+    snprintf(kbuf, sizeof kbuf, "Software\\Classes\\Installer\\Products\\%s\\SourceList", sq);
+    if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, kbuf, 0, NULL, 0, KEY_WRITE | KEY_WOW64_64KEY, NULL, &hk, NULL) == 0) {
+        RegCloseKey(hk); hk = NULL;
+    }
     snprintf(kbuf, sizeof kbuf, "Software\\Classes\\Installer\\Features\\%s", sq);
     if (RegCreateKeyExA(HKEY_LOCAL_MACHINE, kbuf, 0, NULL, 0, KEY_WRITE | KEY_WOW64_64KEY, NULL, &hk, NULL) == 0) {
         RegSetValueExA(hk, "Core", 0, REG_SZ, (const BYTE *)"", 1); RegCloseKey(hk);
@@ -976,7 +980,7 @@ static void test_msi(void)
           did == 1 && strcmp(sbuf, "VOL1") == 0 && strcmp(sa, "Insert Disk 1") == 0, "MsiSourceListEnumMediaDisksA");
 
     CHECK(pSlSet(prod, NULL, 4, 0, "PackageName", "test441.msi") == ERROR_SUCCESS, "MsiSourceListSetInfoA PackageName");
-    CHECK(pSlSet(prod, NULL, 4, 0, "LastUsedSource", "C:\\PkgSrc1\\") == ERROR_SUCCESS, "MsiSourceListSetInfoA LastUsedSource");
+    CHECK(pSlSet(prod, NULL, 4, 1 /* MSISOURCETYPE_NETWORK */, "LastUsedSource", "C:\\PkgSrc1\\") == ERROR_SUCCESS, "MsiSourceListSetInfoA LastUsedSource");
     slen = sizeof(sbuf);
     CHECK(pSlGet(prod, NULL, 4, 0, "PackageName", sbuf, &slen) == ERROR_SUCCESS && strcmp(sbuf, "test441.msi") == 0, "MsiSourceListGetInfoA PackageName");
     slen = sizeof(sbuf);
