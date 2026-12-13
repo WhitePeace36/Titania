@@ -88,6 +88,8 @@ void tt_file_object_destroy(tt_object *o)
         if (o->u.find.dir) closedir(((DIR*)o->u.find.dir));
         free(o->u.find.dirpath); free(o->u.find.pattern); free(o->u.find.first);
     } else if (o->type == TT_OBJ_MAPPING) {
+        extern void tt_file_map_untrack(tt_object *o);
+        tt_file_map_untrack(o);
         extern void tt_known_sec_forget(tt_object *o);
         tt_known_sec_forget(o);
         extern void tt_named_section_release(int fd, const char *name);
@@ -371,6 +373,14 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         set_file_err(ERROR_ACCESS_DENIED, (NTSTATUS)0xC0000056 /* STATUS_DELETE_PENDING */);
         return INVALID_HANDLE_VALUE;
     }
+    if (existed && S_ISREG(st.st_mode)) {
+        extern DWORD tt_file_map_check_open(dev_t dev, ino_t ino, DWORD rights, DWORD share, DWORD disp, DWORD flags);
+        if (DWORD me = tt_file_map_check_open(st.st_dev, st.st_ino, rights, share, disp, flags)) {
+            free(up);
+            set_file_win_err(me);
+            return INVALID_HANDLE_VALUE;
+        }
+    }
     /* a trailing backslash names a directory: an existing one opens only as a directory
      * (ERROR_PATH_NOT_FOUND without FILE_FLAG_BACKUP_SEMANTICS), a file is no directory */
     size_t wl = strlen(wpath);
@@ -444,7 +454,8 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     struct stat now;   /* a file this call created is empty already: no change event for it */
     if (truncate && !fstat(fd, &now) && now.st_size) {
         extern bool tt_vm_file_is_mapped(dev_t dev, ino_t ino);
-        if (tt_vm_file_is_mapped(now.st_dev, now.st_ino)) {
+        extern bool tt_file_map_has_section(dev_t dev, ino_t ino);
+        if (tt_vm_file_is_mapped(now.st_dev, now.st_ino) || tt_file_map_has_section(now.st_dev, now.st_ino)) {
             tt_object_release(o); free(up); set_file_win_err(1224 /* ERROR_USER_MAPPED_FILE */); return INVALID_HANDLE_VALUE;
         }
         if (ftruncate(fd, 0)) { DWORD e = tt_errno_to_win(errno); tt_object_release(o); free(up); set_file_win_err(e); return INVALID_HANDLE_VALUE; }
@@ -1364,24 +1375,58 @@ static DWORD compressed_size(const char *path, DWORD *hi)
 }
 static WINAPI DWORD tt_GetCompressedFileSizeW(const WCHAR *f, DWORD *hi) { char *p = f ? tt_w2u(f, -1) : nullptr; DWORD r = compressed_size(p, hi); free(p); return r; }
 static WINAPI DWORD tt_GetCompressedFileSizeA(const char *f, DWORD *hi) { return compressed_size(tt::AU(f, tt_file_cp()), hi); }
-/* GetVolumePathName: the drive root ("C:\\") or the UNC share ("\\\\server\\share\\") a path lives on */
+/* GetVolumePathName: Win11 drive root ("C:\\"), extended-length ("\\\\?\\C:\\"), or UNC share. */
 template <class C> static BOOL volume_path(const C *p, C *out, DWORD n)
 {
-    if (!p || !out || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!p || !*p || !out || !n) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     std::basic_string<C> r;
-    if (p[0] && p[1] == ':') {
+    bool is_ext = (p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/') &&
+                  (p[2] == '?' || p[2] == '.') && (p[3] == '\\' || p[3] == '/');
+    if (is_ext) {
+        if (p[4] && p[5] == ':' && (!p[6] || p[6] == '\\' || p[6] == '/')) {
+            int d = (p[4] | 0x20) - 'a';
+            if (d < 0 || d >= 26 || !drive_present(d)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+            r = { (C)'\\', (C)'\\', p[2], (C)'\\', p[4], (C)':', (C)'\\' };
+        } else {
+            tt_set_last_error(123 /* ERROR_INVALID_NAME */);
+            return FALSE;
+        }
+    } else if ((p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/')) {
+        /* UNC path: reject obviously invalid share syntax without a share component */
+        size_t i = 2;
+        while (p[i] && p[i] != '\\' && p[i] != '/') i++;
+        if (i == 2 || !p[i] || !p[i + 1] || p[i + 1] == '\\' || p[i + 1] == '/') {
+            tt_set_last_error(123 /* ERROR_INVALID_NAME */);
+            return FALSE;
+        }
+        size_t j = i + 1;
+        while (p[j] && p[j] != '\\' && p[j] != '/') j++;
+        /* Reject bogus share names containing ':' (e.g. \\ReallyBogus\InvalidDrive:\...) */
+        for (size_t k = i + 1; k < j; k++) {
+            if (p[k] == ':') { tt_set_last_error(123 /* ERROR_INVALID_NAME */); return FALSE; }
+        }
+        r.push_back((C)'\\'); r.push_back((C)'\\');
+        for (size_t k = 2; k < i; k++) r.push_back(p[k]);
+        r.push_back((C)'\\');
+        for (size_t k = i + 1; k < j; k++) r.push_back(p[k]);
+        r.push_back((C)'\\');
+    } else if (p[0] && p[1] == ':') {
         int d = (p[0] | 0x20) - 'a';
-        if (d < 0 || d >= 26 || !drive_present(d)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }   /* no such drive */
-        r += p[0]; r += (C)':'; r += (C)'\\';
+        if (d < 0 || d >= 26 || !drive_present(d)) { tt_set_last_error(ERROR_FILE_NOT_FOUND); return FALSE; }
+        C drv = (p[0] >= 'a' && p[0] <= 'z') ? (C)(p[0] - 32) : p[0];
+        r = { drv, (C)':', (C)'\\' };
+    } else {
+        char *cwd = tt_cwd_get();
+        char drv = (cwd && cwd[0] && cwd[1] == ':') ? cwd[0] : 'C';
+        free(cwd);
+        if (drv >= 'a' && drv <= 'z') drv = (char)(drv - 32);
+        r = { (C)(unsigned char)drv, (C)':', (C)'\\' };
     }
-    else if ((p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/')) {
-        size_t i = 2; int parts = 0;
-        r += (C)'\\'; r += (C)'\\';
-        for (; p[i] && parts < 2; i++) { if (p[i] == '\\' || p[i] == '/') { parts++; r += (C)'\\'; } else r += p[i]; }
-        if (parts < 2) r += (C)'\\';
-    } else r = { (C)'C', (C)':', (C)'\\' };   /* relative paths: the current drive */
-    if (r.size() + 1 > n) { tt_set_last_error(206 /* ERROR_FILENAME_EXCED_RANGE */); return FALSE; }
-    for (size_t i = 0; i <= r.size(); i++) out[i] = i < r.size() ? r[i] : 0;
+    size_t copy_len = r.size();
+    if (n == copy_len && copy_len > 0 && r[copy_len - 1] == (C)'\\') copy_len--;   /* Win11: drops trailing '\' when 1 char short */
+    if (copy_len + 1 > n) { tt_set_last_error(206 /* ERROR_FILENAME_EXCED_RANGE */); return FALSE; }
+    for (size_t i = 0; i < copy_len; i++) out[i] = r[i];
+    out[copy_len] = 0;
     return TRUE;
 }
 /* GetVolumeNameForVolumeMountPoint: "\\\\?\\Volume{GUID}\\", the drive's GUID in HKLM\\SYSTEM\\MountedDevices, random per prefix

@@ -377,7 +377,12 @@ static BOOL define_dos_device_impl(DWORD flags, const std::u16string &dev_w, con
 
     std::string target;
     bool has_target = (tgt_w != nullptr);
-    if (has_target) target = u16_to_utf8(*tgt_w);
+    if (has_target) {
+        target = u16_to_utf8(*tgt_w);
+        if (!(flags & 0x1u /* DDD_RAW_TARGET_PATH */)) {
+            for (char &ch : target) if (ch == '/') ch = '\\';
+        }
+    }
 
     tt::ScopedLock lk(g_dosdev_lock);
     if (flags & 0x2u /* DDD_REMOVE_DEFINITION */) {

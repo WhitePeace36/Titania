@@ -2226,6 +2226,7 @@ bool cal_value(const tt_nls_locale *L, DWORD calid, DWORD t, bool genitive, ustr
     case 0x30: *numeric = true; *num = 2049; *out = u"2049"; return true;                       /* CAL_ITWODIGITYEARMAX */
     case 0x38: return info(0x78);                                                                /* CAL_SMONTHDAY */
     case 0x39: *out = era_string(L, true); return true;                                          /* CAL_SABBREVERASTRING */
+    case 0x3A: return info(0x78);                                                                /* CAL_SRELATIVELONGDATE (Win10/11) */
     case 0x3B: *out = u"A.D."; return true;                                                      /* CAL_SENGLISHERANAME */
     case 0x3C: *out = u"AD"; return true;                                                        /* CAL_SENGLISHABBREVERANAME */
     }

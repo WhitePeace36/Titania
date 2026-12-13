@@ -3059,8 +3059,13 @@ static void test_remote_nt(void)
     /* GetProcessHandleCount of a child (review 145 L5: ERROR_NOT_SUPPORTED) */
     DWORD hc = 0;
     CHECK(GetProcessHandleCount(pi.hProcess, &hc) && hc > 0);
+    /* Win10/11: PROCESS_VM_OPERATION|PROCESS_VM_WRITE (wo) implies PROCESS_QUERY_LIMITED_INFORMATION;
+     * use a SYNCHRONIZE-only handle to verify ERROR_ACCESS_DENIED when no query right is held. */
+    HANDLE noq = OpenProcess(SYNCHRONIZE, FALSE, pi.dwProcessId);
+    CHECK(noq != NULL);
     SetLastError(0xdead);
-    CHECK(!GetProcessHandleCount(wo, &hc) && GetLastError() == ERROR_ACCESS_DENIED);   /* no query right */
+    CHECK(!GetProcessHandleCount(noq, &hc) && GetLastError() == ERROR_ACCESS_DENIED);   /* no query right */
+    CloseHandle(noq);
     CloseHandle(ro); CloseHandle(wo); CloseHandle(lim);
     TerminateProcess(pi.hProcess, 0);
     WaitForSingleObject(pi.hProcess, 20000);

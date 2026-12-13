@@ -2520,12 +2520,22 @@ static HANDLE u8_CreateEvent(void *sa, BOOL manual, BOOL initial, LPCSTR name, D
 static TT_TRACE_NI WINAPI HANDLE tt_CreateEventW(void *sa, BOOL manual, BOOL initial, LPCWSTR name)
 { char *n = tt_w2u(name, -1); HANDLE h = u8_CreateEvent(sa, manual, initial, n, 0x001F0003u); free(n); TRACE_OBJ("CreateEventW", name, 0, h, true); return h; }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateEventExW(void *sa, LPCWSTR name, DWORD flags, DWORD access)
-{ char *n = tt_w2u(name, -1); HANDLE h = u8_CreateEvent(sa, (flags & 1) != 0, (flags & 2) != 0, n, access); free(n); TRACE_OBJ("CreateEventExW", name, access, h, true); return h; }
+{
+    if (flags & ~3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    char *n = tt_w2u(name, -1); HANDLE h = u8_CreateEvent(sa, (flags & 1) != 0, (flags & 2) != 0, n, access); free(n);
+    TRACE_OBJ("CreateEventExW", name, access, h, true);
+    return h;
+}
 /* the A functions: object names in the ANSI code page */
 static TT_TRACE_NI WINAPI HANDLE tt_CreateEventA(void *sa, BOOL manual, BOOL initial, LPCSTR name)
 { HANDLE h = u8_CreateEvent(sa, manual, initial, tt::AU(name), 0x001F0003u); TRACE_OBJA("CreateEventA", name, 0, h, true); return h; }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateEventExA(void *sa, LPCSTR name, DWORD flags, DWORD access)
-{ HANDLE h = u8_CreateEvent(sa, (flags & 1) != 0, (flags & 2) != 0, tt::AU(name), access); TRACE_OBJA("CreateEventExA", name, access, h, true); return h; }
+{
+    if (flags & ~3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    HANDLE h = u8_CreateEvent(sa, (flags & 1) != 0, (flags & 2) != 0, tt::AU(name), access);
+    TRACE_OBJA("CreateEventExA", name, access, h, true);
+    return h;
+}
 static TT_TRACE_NI WINAPI HANDLE tt_OpenEventA(DWORD access, BOOL inherit, LPCSTR name);
 static HANDLE u8_OpenEvent(DWORD access, BOOL inherit, LPCSTR name)
 { return open_named(name, TT_OBJ_EVENT, inherit, event_rights(access), access); }
@@ -2578,7 +2588,12 @@ static HANDLE u8_CreateMutex(void *sa, BOOL owned, LPCSTR name, DWORD access)
 static TT_TRACE_NI WINAPI HANDLE tt_CreateMutexW(void *sa, BOOL owned, LPCWSTR name)
 { char *n = tt_w2u(name, -1); HANDLE h = u8_CreateMutex(sa, owned, n, 0x001F0001u); free(n); TRACE_OBJ("CreateMutexW", name, 0, h, true); return h; }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateMutexExW(void *sa, LPCWSTR name, DWORD flags, DWORD access)
-{ char *n = tt_w2u(name, -1); HANDLE h = u8_CreateMutex(sa, flags & 1, n, access); free(n); TRACE_OBJ("CreateMutexExW", name, access, h, true); return h; }
+{
+    if (flags & ~1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    char *n = tt_w2u(name, -1); HANDLE h = u8_CreateMutex(sa, flags & 1, n, access); free(n);
+    TRACE_OBJ("CreateMutexExW", name, access, h, true);
+    return h;
+}
 static TT_TRACE_NI WINAPI HANDLE tt_OpenMutexW(DWORD a, BOOL i, LPCWSTR name)
 {
     char *n = tt_w2u(name, -1); HANDLE h = open_named(n, TT_OBJ_MUTEX, i, mutex_rights(a), a); free(n);
@@ -2654,12 +2669,27 @@ static TT_TRACE_NI WINAPI HANDLE tt_CreateSemaphoreA(void *sa, LONG init, LONG m
 static TT_TRACE_NI WINAPI HANDLE tt_OpenSemaphoreA(DWORD a, BOOL i, LPCSTR name)
 { HANDLE h = u8_OpenSemaphore(a, i, tt::AU(name)); TRACE_OBJA("OpenSemaphoreA", name, a, h, false); return h; }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateSemaphoreExW(void *sa, LONG init, LONG max, LPCWSTR name, DWORD f, DWORD a)
-{ (void)f; char *n = tt_w2u(name, -1); HANDLE h = u8_CreateSemaphore(sa, init, max, n, a); free(n); TRACE_OBJ("CreateSemaphoreExW", name, a, h, true); return h; }
+{
+    if (f != 0 || max <= 0 || init < 0 || init > max) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    char *n = tt_w2u(name, -1); HANDLE h = u8_CreateSemaphore(sa, init, max, n, a); free(n);
+    TRACE_OBJ("CreateSemaphoreExW", name, a, h, true);
+    return h;
+}
 static TT_TRACE_NI WINAPI HANDLE tt_CreateSemaphoreExA(void *sa, LONG init, LONG max, LPCSTR name, DWORD f, DWORD a)
-{ (void)f; HANDLE h = u8_CreateSemaphore(sa, init, max, tt::AU(name), a); TRACE_OBJA("CreateSemaphoreExA", name, a, h, true); return h; }
+{
+    if (f != 0 || max <= 0 || init < 0 || init > max) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    HANDLE h = u8_CreateSemaphore(sa, init, max, tt::AU(name), a);
+    TRACE_OBJA("CreateSemaphoreExA", name, a, h, true);
+    return h;
+}
 /* CREATE_MUTEX_INITIAL_OWNER (1): owned by the caller */
 static TT_TRACE_NI WINAPI HANDLE tt_CreateMutexExA(void *sa, LPCSTR name, DWORD flags, DWORD access)
-{ HANDLE h = u8_CreateMutex(sa, flags & 1, tt::AU(name), access); TRACE_OBJA("CreateMutexExA", name, access, h, true); return h; }
+{
+    if (flags & ~1u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    HANDLE h = u8_CreateMutex(sa, flags & 1, tt::AU(name), access);
+    TRACE_OBJA("CreateMutexExA", name, access, h, true);
+    return h;
+}
 /* n <= 0: ERROR_INVALID_PARAMETER, above the maximum: ERROR_TOO_MANY_POSTS; *prev is only
  * written on success */
 static WINAPI BOOL tt_ReleaseSemaphore(HANDLE h, LONG n, LONG *prev)
@@ -3093,10 +3123,9 @@ static TT_TRACE_NI WINAPI HANDLE tt_CreateWaitableTimerA(void *sa, BOOL manual, 
 }
 static TT_TRACE_NI WINAPI HANDLE tt_CreateWaitableTimerExA(void *sa, LPCSTR name, DWORD flags, DWORD access)
 {
+    if (flags & ~3u) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
     WCHAR *w = name ? tt_acp2w(name, -1) : NULL;
-    HANDLE h = NULL;
-    if (flags & ~3u) tt_set_last_error(ERROR_INVALID_PARAMETER);
-    else h = create_timer_w(sa, flags & 1, w, access);
+    HANDLE h = create_timer_w(sa, flags & 1, w, access);
     free(w);
     TRACE_OBJA("CreateWaitableTimerExA", name, access, h, true);
     return h;
@@ -4551,10 +4580,12 @@ static void tls_peb_bit(DWORD i, bool set)
     if (i >= TLS_MINIMUM_AVAILABLE) i -= TLS_MINIMUM_AVAILABLE;
     if (set) bits[i / 32] |= 1u << (i % 32); else bits[i / 32] &= ~(1u << (i % 32));
 }
-/* ntdll!_errno lives in TLS slot 16 on Windows; reserved eagerly when PEB is initialized */
+/* ntdll!_errno lives in TLS slot 16 on Windows; slot 0 is reserved on WinXP SP2+ / Win11 */
 void tt_tls_init_peb(void)
 {
     pthread_mutex_lock(&tls_lock);
+    tls_used[0] = 1;
+    tls_peb_bit(0, true);
     tls_used[16] = 1;
     tls_peb_bit(16, true);
     pthread_mutex_unlock(&tls_lock);
@@ -4610,36 +4641,113 @@ static WINAPI BOOL tt_TlsSetValue(DWORD i, void *v)
     return FALSE;
 }
 
-/* FLS: like TLS plus destructor callbacks at thread exit (MSVC CRT depends on these). Every
- * thread and fiber with values has a block on one list, so FlsFree can run the slot's callback
- * for the values of all of them and clear them, as Windows does: a later FlsAlloc that gets the
- * same index must not find (and hand its own callback) another module's stale pointers. */
-#define FLS_MAX 4096
+/* FLS: Win10 18312+ / Win11 chunked GLOBAL_FLS_DATA + TEB_FLS_DATA layout (8 chunks of sizes
+ * 0x10 << c = 4080 total slots, max index 0xFEF; slot 0 permanently reserved with callback ~0).
+ * Every thread/fiber with values has a TEB_FLS_DATA on the process heap pointed to by TEB::FlsSlots
+ * and linked on g_fls_data.fls_list_head, so FlsFree runs callbacks and clears values across all
+ * fibers and guest code inspecting TEB::FlsSlots sees the exact Win11 structure. */
+#define FLS_CHUNKS 8
+#define FLS_MAX 0xFF0u
 typedef void (WINAPI *fls_cb_t)(void *);
-static fls_cb_t fls_cbs[FLS_MAX];
-static uint8_t fls_used[FLS_MAX];
-static __thread void **fls_values;
-struct fls_block { fls_block *prev, *next; void *v[FLS_MAX]; };
-static fls_block *fls_blocks;
-static pthread_mutex_t fls_list_lock = PTHREAD_MUTEX_INITIALIZER;   /* after tls_lock */
-static fls_block *fls_block_of(void **values) { return (fls_block *)((char *)values - offsetof(fls_block, v)); }
-static void **fls_block_new(void)
-{
-    fls_block *b = (fls_block *)calloc(1, sizeof *b);
-    if (!b) return NULL;
-    pthread_mutex_lock(&fls_list_lock);
-    b->next = fls_blocks; if (fls_blocks) fls_blocks->prev = b; fls_blocks = b;
-    pthread_mutex_unlock(&fls_list_lock);
-    return b->v;
-}
+struct FLS_LIST_ENTRY_ { FLS_LIST_ENTRY_ *Flink, *Blink; };
+struct FLS_CALLBACK_ { void *unknown; void *callback; }; /* ~0 = NULL cb, NULL = free */
+struct FLS_INFO_CHUNK_ {
+    ULONG count;
+    FLS_CALLBACK_ callbacks[1];
+};
+struct GLOBAL_FLS_DATA_ {
+    FLS_INFO_CHUNK_ *fls_callback_chunks[FLS_CHUNKS];
+    FLS_LIST_ENTRY_  fls_list_head;
+    ULONG            fls_high_index;
+};
+struct TEB_FLS_DATA_ {
+    FLS_LIST_ENTRY_  fls_list_entry;
+    void           **fls_data_chunks[FLS_CHUNKS];
+};
+static_assert(offsetof(FLS_INFO_CHUNK_, callbacks) == sizeof(ULONG_PTR), "FLS_INFO_CHUNK layout");
+static_assert(offsetof(TEB_FLS_DATA_, fls_list_entry) == 0, "TEB_FLS_DATA list entry offset");
 
-static WINAPI __attribute__((noinline, cold)) void **ms_fls_block_new(void);
+static GLOBAL_FLS_DATA_ g_fls_data = {
+    { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr },
+    { &g_fls_data.fls_list_head, &g_fls_data.fls_list_head },
+    0
+};
+static __thread TEB_FLS_DATA_ *fls_fallback;
+static pthread_mutex_t fls_list_lock = PTHREAD_MUTEX_INITIALIZER;   /* after tls_lock */
+static constexpr size_t TEB_FlsSlots_off = TT_64 ? 0x17C8 : 0xFB4;
+
+static inline unsigned fls_chunk_size(unsigned c) { return 0x10u << c; }
+static inline unsigned fls_chunk_of(DWORD idx, unsigned *in_c)
+{
+    unsigned c = 0;
+    while (idx >= (0x10u << c)) { idx -= (0x10u << c); c++; }
+    *in_c = idx;
+    return c;
+}
+static inline TEB_FLS_DATA_ *fls_cur_get(void)
+{
+    tt_thread *t = tt_current();
+    if (t && t->teb) return *(TEB_FLS_DATA_ **)(t->teb + TEB_FlsSlots_off);
+    return fls_fallback;
+}
+static inline void fls_cur_set(TEB_FLS_DATA_ *d)
+{
+    tt_thread *t = tt_current();
+    if (t && t->teb) *(TEB_FLS_DATA_ **)(t->teb + TEB_FlsSlots_off) = d;
+    fls_fallback = d;
+}
+static WINAPI __attribute__((noinline, cold)) TEB_FLS_DATA_ *ms_fls_block_new(void)
+{
+    TEB_FLS_DATA_ *d = (TEB_FLS_DATA_ *)tt_heap_alloc(sizeof *d, true);
+    if (!d) return NULL;
+    pthread_mutex_lock(&fls_list_lock);
+    d->fls_list_entry.Flink = &g_fls_data.fls_list_head;
+    d->fls_list_entry.Blink = g_fls_data.fls_list_head.Blink;
+    g_fls_data.fls_list_head.Blink->Flink = &d->fls_list_entry;
+    g_fls_data.fls_list_head.Blink = &d->fls_list_entry;
+    pthread_mutex_unlock(&fls_list_lock);
+    fls_cur_set(d);
+    return d;
+}
 
 static WINAPI DWORD tt_FlsAlloc(fls_cb_t cb)
 {
-    if (!fls_values && !ms_fls_block_new()) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0xFFFFFFFF; }
     pthread_mutex_lock(&tls_lock);
-    for (DWORD i = 1; i < FLS_MAX; i++) if (!fls_used[i]) { fls_used[i] = 1; fls_cbs[i] = cb; pthread_mutex_unlock(&tls_lock); return i; }
+    if (!g_fls_data.fls_callback_chunks[0]) {
+        FLS_INFO_CHUNK_ *c0 = (FLS_INFO_CHUNK_ *)tt_heap_alloc(
+            sizeof(ULONG_PTR) + sizeof(FLS_CALLBACK_) * fls_chunk_size(0), true);
+        if (!c0) { pthread_mutex_unlock(&tls_lock); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0xFFFFFFFF; }
+        c0->count = 1;
+        c0->callbacks[0].callback = (void *)~(ULONG_PTR)0;
+        g_fls_data.fls_callback_chunks[0] = c0;
+    }
+    DWORD base = 0;
+    for (unsigned c = 0; c < FLS_CHUNKS; c++) {
+        unsigned sz = fls_chunk_size(c);
+        FLS_INFO_CHUNK_ *ch = g_fls_data.fls_callback_chunks[c];
+        if (!ch) {
+            ch = (FLS_INFO_CHUNK_ *)tt_heap_alloc(sizeof(ULONG_PTR) + sizeof(FLS_CALLBACK_) * sz, true);
+            if (!ch) { pthread_mutex_unlock(&tls_lock); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0xFFFFFFFF; }
+            g_fls_data.fls_callback_chunks[c] = ch;
+        }
+        if (ch->count < sz) {
+            unsigned start = (c == 0) ? 1u : 0u;
+            for (unsigned j = start; j < sz; j++) {
+                if (!ch->callbacks[j].callback) {
+                    ch->callbacks[j].unknown = NULL;
+                    ch->callbacks[j].callback = cb ? (void *)cb : (void *)~(ULONG_PTR)0;
+                    ch->count++;
+                    DWORD idx = base + j;
+                    if (idx > g_fls_data.fls_high_index)
+                        __atomic_store_n(&g_fls_data.fls_high_index, idx, __ATOMIC_RELEASE);
+                    pthread_mutex_unlock(&tls_lock);
+                    if (!fls_cur_get()) ms_fls_block_new();
+                    return idx;
+                }
+            }
+        }
+        base += sz;
+    }
     pthread_mutex_unlock(&tls_lock);
     tt_set_last_error(ERROR_NO_MORE_ITEMS);
     return 0xFFFFFFFF;
@@ -4648,150 +4756,172 @@ static WINAPI DWORD tt_FlsAlloc(fls_cb_t cb)
 static WINAPI BOOL tt_FlsFree(DWORD i)
 {
     pthread_mutex_lock(&tls_lock);
-    if (!i || i >= FLS_MAX || !fls_used[i]) { pthread_mutex_unlock(&tls_lock); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    fls_cb_t cb = fls_cbs[i];
+    if (!i || i > g_fls_data.fls_high_index) { pthread_mutex_unlock(&tls_lock); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    unsigned in_c = 0;
+    unsigned c = fls_chunk_of(i, &in_c);
+    FLS_INFO_CHUNK_ *ch = g_fls_data.fls_callback_chunks[c];
+    if (!ch || !ch->callbacks[in_c].callback) { pthread_mutex_unlock(&tls_lock); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    void *raw_cb = ch->callbacks[in_c].callback;
+    fls_cb_t cb = (raw_cb == (void *)~(ULONG_PTR)0) ? NULL : (fls_cb_t)raw_cb;
     size_t n = 0, cap = 0;
     void **vals = NULL;
     pthread_mutex_lock(&fls_list_lock);
-    for (fls_block *b = fls_blocks; b; b = b->next) {
-        void *v = b->v[i];
+    for (FLS_LIST_ENTRY_ *e = g_fls_data.fls_list_head.Flink; e && e != &g_fls_data.fls_list_head; e = e->Flink) {
+        TEB_FLS_DATA_ *d = (TEB_FLS_DATA_ *)e;
+        void **dc = __atomic_load_n(&d->fls_data_chunks[c], __ATOMIC_ACQUIRE);
+        if (!dc) continue;
+        void *v = dc[in_c + 1];
         if (!v) continue;
-        b->v[i] = NULL;
+        dc[in_c + 1] = NULL;
         if (!cb) continue;
         if (n == cap) { cap = cap ? cap * 2 : 16; void **nv = (void **)realloc(vals, cap * sizeof *vals); if (!nv) break; vals = nv; }
         vals[n++] = v;
     }
     pthread_mutex_unlock(&fls_list_lock);
-    fls_cbs[i] = NULL;
-    fls_used[i] = 0;
+    ch->callbacks[in_c].callback = NULL;
+    ch->callbacks[in_c].unknown = NULL;
+    if (ch->count > 0) ch->count--;
     pthread_mutex_unlock(&tls_lock);
     for (size_t k = 0; k < n; k++) cb(vals[k]);
     free(vals);
     return TRUE;
 }
-static constexpr size_t TEB_FlsSlots_off = TT_64 ? 0x17C8 : 0xFB4;
-static inline void sync_teb_fls(void **v)
-{
-    tt_thread *t = tt_current();
-    if (t && t->teb) *(void **)(t->teb + TEB_FlsSlots_off) = v;
-}
-static WINAPI __attribute__((noinline, cold)) void **ms_fls_block_new(void)
-{
-    void **v = fls_block_new();
-    if (v) { fls_values = v; sync_teb_fls(v); }
-    return v;
-}
 static WINAPI TT_NOSP void *tt_FlsGetValue(DWORD i)
 {
-    if (__builtin_expect(!i || i >= FLS_MAX || !fls_values, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+    TEB_FLS_DATA_ *d = fls_cur_get();
+    if (__builtin_expect(!i || i > __atomic_load_n(&g_fls_data.fls_high_index, __ATOMIC_ACQUIRE) || !d, 0)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return NULL;
+    }
+    unsigned in_c = 0;
+    unsigned c = fls_chunk_of(i, &in_c);
+    void **dc = d->fls_data_chunks[c];
     tt_set_last_error(0);
-    return fls_values[i];
+    return dc ? dc[in_c + 1] : NULL;
 }
 /* Win11 24H2 FlsGetValue2: identical to FlsGetValue without modifying LastError. */
 static WINAPI TT_NOSP void *tt_FlsGetValue2(DWORD i)
 {
-    if (__builtin_expect(!i || i >= FLS_MAX, 0)) return NULL;
-    return fls_values ? fls_values[i] : NULL;
+    TEB_FLS_DATA_ *d = fls_cur_get();
+    if (__builtin_expect(!i || i > __atomic_load_n(&g_fls_data.fls_high_index, __ATOMIC_ACQUIRE) || !d, 0)) return NULL;
+    unsigned in_c = 0;
+    unsigned c = fls_chunk_of(i, &in_c);
+    void **dc = d->fls_data_chunks[c];
+    return dc ? dc[in_c + 1] : NULL;
 }
 static WINAPI TT_NOSP BOOL tt_FlsSetValue(DWORD i, void *v)
 {
-    if (__builtin_expect(!i || i >= FLS_MAX, 0)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    void **vals = fls_values;
-    if (__builtin_expect(!vals, 0)) {
-        vals = ms_fls_block_new();
-        if (!vals) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    if (__builtin_expect(!i || i > __atomic_load_n(&g_fls_data.fls_high_index, __ATOMIC_ACQUIRE), 0)) {
+        tt_set_last_error(ERROR_INVALID_PARAMETER);
+        return FALSE;
     }
-    vals[i] = v;
+    TEB_FLS_DATA_ *d = fls_cur_get();
+    if (__builtin_expect(!d, 0)) {
+        d = ms_fls_block_new();
+        if (!d) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+    }
+    unsigned in_c = 0;
+    unsigned c = fls_chunk_of(i, &in_c);
+    void **dc = d->fls_data_chunks[c];
+    if (__builtin_expect(!dc, 0)) {
+        dc = (void **)tt_heap_alloc(sizeof(void *) * (fls_chunk_size(c) + 1), true);
+        if (!dc) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+        __atomic_store_n(&d->fls_data_chunks[c], dc, __ATOMIC_RELEASE);
+    }
+    dc[in_c + 1] = v;
     return TRUE;
 }
 static WINAPI TT_NOSP BOOL tt_FlsSetValue2(DWORD i, void *v) { return tt_FlsSetValue(i, v); }
-/* fibers: each has its own FLS values; SwitchToFiber swaps the thread's pointer */
-void **tt_fls_swap(void **values) { void **old = fls_values; fls_values = values; sync_teb_fls(values); return old; }
+/* fibers: each has its own FLS values; SwitchToFiber swaps the thread's TEB::FlsSlots pointer */
+void **tt_fls_swap(void **values)
+{
+    TEB_FLS_DATA_ *old = fls_cur_get();
+    fls_cur_set((TEB_FLS_DATA_ *)values);
+    return (void **)old;
+}
 struct fls_cb_item { fls_cb_t cb; void *val; };
-static size_t fls_snapshot_locked(void **values, fls_cb_item *sbuf, size_t scap, fls_cb_item **heap)
+static size_t fls_snapshot_locked(TEB_FLS_DATA_ *d, fls_cb_item *sbuf, size_t scap, fls_cb_item **heap)
 {
     size_t n = 0, cap = scap;
     fls_cb_item *arr = sbuf;
     *heap = NULL;
-    for (int i = 1; i < FLS_MAX; i++) {
-        void *v = values[i];
-        if (!v) continue;
-        values[i] = NULL;
-        fls_cb_t cb = fls_used[i] ? fls_cbs[i] : NULL;
-        if (!cb) continue;
-        if (n == cap) {
-            size_t ncap = cap * 2;
-            fls_cb_item *na = (fls_cb_item *)(*heap ? realloc(*heap, ncap * sizeof *na) : malloc(ncap * sizeof *na));
-            if (!na) break;
-            if (!*heap) memcpy(na, sbuf, n * sizeof *na);
-            *heap = arr = na;
-            cap = ncap;
+    for (unsigned c = 0; c < FLS_CHUNKS; c++) {
+        void **dc = __atomic_load_n(&d->fls_data_chunks[c], __ATOMIC_ACQUIRE);
+        if (!dc) continue;
+        FLS_INFO_CHUNK_ *ch = g_fls_data.fls_callback_chunks[c];
+        unsigned sz = fls_chunk_size(c);
+        unsigned start = (c == 0) ? 1u : 0u;
+        for (unsigned j = start; j < sz; j++) {
+            void *v = dc[j + 1];
+            if (!v) continue;
+            dc[j + 1] = NULL;
+            void *raw_cb = ch ? ch->callbacks[j].callback : NULL;
+            if (!raw_cb || raw_cb == (void *)~(ULONG_PTR)0) continue;
+            if (n == cap) {
+                size_t ncap = cap * 2;
+                fls_cb_item *na = (fls_cb_item *)(*heap ? realloc(*heap, ncap * sizeof *na) : malloc(ncap * sizeof *na));
+                if (!na) break;
+                if (!*heap) memcpy(na, sbuf, n * sizeof *na);
+                *heap = arr = na;
+                cap = ncap;
+            }
+            arr[n++] = { (fls_cb_t)raw_cb, v };
         }
-        arr[n++] = { cb, v };
     }
     return n;
 }
-static void fls_run_callbacks(void **values)
+static void fls_unlink_locked(TEB_FLS_DATA_ *d)
 {
-    fls_block *b = fls_block_of(values);
-    fls_cb_item sbuf[64], *heap = NULL;
-    pthread_mutex_lock(&tls_lock);
-    pthread_mutex_lock(&fls_list_lock);
-    if (b->prev) b->prev->next = b->next; else if (fls_blocks == b) fls_blocks = b->next;
-    if (b->next) b->next->prev = b->prev;
-    b->prev = b->next = NULL;
-    size_t n = fls_snapshot_locked(values, sbuf, 64, &heap);
-    pthread_mutex_unlock(&fls_list_lock);
-    pthread_mutex_unlock(&tls_lock);
-    fls_cb_item *items = heap ? heap : sbuf;
-    for (size_t k = 0; k < n; k++) items[k].cb(items[k].val);
-    free(heap);
-    free(b);
+    for (FLS_LIST_ENTRY_ *e = g_fls_data.fls_list_head.Flink; e && e != &g_fls_data.fls_list_head; e = e->Flink) {
+        if (e == &d->fls_list_entry) {
+            /* RemoveEntryList without clobbering d->fls_list_entry.Flink/Blink (Win11 invariant) */
+            e->Blink->Flink = e->Flink;
+            e->Flink->Blink = e->Blink;
+            break;
+        }
+    }
 }
-void tt_fls_destroy(void **values) { fls_run_callbacks(values); }
-/* RtlProcessFlsData(teb_fls_data, flags): flags bit 0 = run FLS callbacks, bit 1 = free block */
+/* RtlProcessFlsData(teb_fls_data, flags): bit 0 = unlink from global list (preserving entry Flink/Blink)
+ * and run FLS callbacks; bit 1 = unlink (if still linked) and free data chunks and TEB_FLS_DATA. */
 static WINAPI void tt_RtlProcessFlsData(void *teb_fls_data, ULONG flags)
 {
-    void **values = (void **)teb_fls_data;
-    if (!values) values = fls_values;
-    if (!values) return;
-    /* Verify values is a live fls_block owned by this runtime before touching it */
-    fls_block *target = fls_block_of(values);
-    fls_cb_item sbuf[64], *heap = NULL;
-    size_t n = 0;
-    bool found = false;
-    pthread_mutex_lock(&tls_lock);
-    pthread_mutex_lock(&fls_list_lock);
-    for (fls_block *b = fls_blocks; b; b = b->next) {
-        if (b == target) { found = true; break; }
+    TEB_FLS_DATA_ *d = (TEB_FLS_DATA_ *)teb_fls_data;
+    if (!d) return;
+    if (flags & 1) {
+        fls_cb_item sbuf[64], *heap = NULL;
+        size_t n = 0;
+        pthread_mutex_lock(&tls_lock);
+        pthread_mutex_lock(&fls_list_lock);
+        fls_unlink_locked(d);
+        n = fls_snapshot_locked(d, sbuf, 64, &heap);
+        pthread_mutex_unlock(&fls_list_lock);
+        pthread_mutex_unlock(&tls_lock);
+        fls_cb_item *items = heap ? heap : sbuf;
+        for (size_t k = 0; k < n; k++) items[k].cb(items[k].val);
+        free(heap);
     }
-    if (found && (flags & 2)) {
-        if (target->prev) target->prev->next = target->next; else fls_blocks = target->next;
-        if (target->next) target->next->prev = target->prev;
-        target->prev = target->next = NULL;
-    }
-    if (found && (flags & 1))
-        n = fls_snapshot_locked(values, sbuf, 64, &heap);
-    pthread_mutex_unlock(&fls_list_lock);
-    pthread_mutex_unlock(&tls_lock);
-    if (!found) return;
-    fls_cb_item *items = heap ? heap : sbuf;
-    for (size_t k = 0; k < n; k++) items[k].cb(items[k].val);
-    free(heap);
     if (flags & 2) {
-        if (fls_values == values) { fls_values = NULL; sync_teb_fls(NULL); }
-        free(target);
+        pthread_mutex_lock(&fls_list_lock);
+        fls_unlink_locked(d);
+        pthread_mutex_unlock(&fls_list_lock);
+        for (unsigned c = 0; c < FLS_CHUNKS; c++) {
+            if (d->fls_data_chunks[c]) {
+                tt_heap_free(d->fls_data_chunks[c]);
+                d->fls_data_chunks[c] = NULL;
+            }
+        }
+        tt_heap_free(d);
     }
 }
+void tt_fls_destroy(void **values) { tt_RtlProcessFlsData(values, 3); }
 
 void tt_fls_thread_exit(tt_thread *t)
 {
     (void)t;
-    if (!fls_values) return;
-    void **v = fls_values;
-    fls_values = NULL;
-    sync_teb_fls(NULL);
-    fls_run_callbacks(v);
+    TEB_FLS_DATA_ *d = fls_cur_get();
+    if (!d) return;
+    fls_cur_set(NULL);
+    tt_RtlProcessFlsData(d, 3);
 }
 
 /* ------------------------------------------------------------------ interlocked SLIST */

@@ -341,7 +341,7 @@ static WINAPI BOOL tt_HeapSummary(HANDLE heap, DWORD flags, HEAP_SUMMARY_ *summa
 static WINAPI void *tt_VirtualAllocFromApp(void *addr, SIZE_T size, ULONG type, ULONG prot)
 {
     DWORD base_prot = prot & 0xFFu;
-    if (base_prot == 0x40u || base_prot == 0x80u) {
+    if (base_prot == 0x10u || base_prot == 0x20u || base_prot == 0x40u || base_prot == 0x80u) {
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return nullptr;
     }
@@ -1834,25 +1834,28 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
         return FALSE;
     }
 
-    /* Compute safe bounds over all non-final-.rsrc sections using 64-bit arithmetic (C2). */
-    bool last_is_rsrc = false;
-    uint64_t max_va_end = 0;
-    if (!align_up64(L.hdr_sz, L.sec_align, &max_va_end)) { delete ctx; tt_set_last_error(ERROR_BAD_EXE_FORMAT); return FALSE; }
-    /* SizeOfHeaders may be smaller than the section table: the rebuilt .rsrc never lands on the section headers */
-    uint64_t max_other_raw_end = std::max<uint64_t>(L.hdr_sz, L.sec_off + (uint64_t)L.nsec * 40u);
-    uint64_t last_rsrc_va = 0, last_rsrc_raw = 0, last_rsrc_rsz = 0;
-
-    if (L.nsec > 0) {
-        size_t lo = (size_t)(L.sec_off + (uint64_t)(L.nsec - 1) * 40u);
-        if (memcmp(&pe[lo], ".rsrc\0\0\0", 8) == 0) {
-            last_is_rsrc = true;
-            last_rsrc_va = rd32(&pe[lo + 12]);
-            last_rsrc_rsz = rd32(&pe[lo + 16]);
-            last_rsrc_raw = rd32(&pe[lo + 20]);
+    /* Locate existing .rsrc section anywhere in the section table (not just the final section),
+     * matching Windows: reuse it in place and shift any trailing sections' raw offset and RVA. */
+    int found_rsrc = -1;
+    uint32_t dd_rsrc_rva = rd32(&pe[(size_t)L.dd_off + 2u * 8u]);
+    for (uint16_t i = 0; i < L.nsec; i++) {
+        size_t o = (size_t)(L.sec_off + (uint64_t)i * 40u);
+        if (memcmp(&pe[o], ".rsrc\0\0\0", 8) == 0) { found_rsrc = (int)i; break; }
+    }
+    if (found_rsrc < 0 && dd_rsrc_rva) {
+        for (uint16_t i = 0; i < L.nsec; i++) {
+            size_t o = (size_t)(L.sec_off + (uint64_t)i * 40u);
+            uint64_t va = rd32(&pe[o + 12]), vsz = rd32(&pe[o + 8]), rsz = rd32(&pe[o + 16]);
+            uint64_t span = std::max(vsz, rsz);
+            if ((uint64_t)dd_rsrc_rva >= va && (uint64_t)dd_rsrc_rva < va + span) { found_rsrc = (int)i; break; }
         }
     }
-    uint16_t other_count = last_is_rsrc ? (uint16_t)(L.nsec - 1) : L.nsec;
-    for (uint16_t i = 0; i < other_count; i++) {
+
+    uint64_t max_va_end = 0;
+    if (!align_up64(L.hdr_sz, L.sec_align, &max_va_end)) { delete ctx; tt_set_last_error(ERROR_BAD_EXE_FORMAT); return FALSE; }
+    uint64_t max_other_raw_end = std::max<uint64_t>(L.hdr_sz, L.sec_off + (uint64_t)L.nsec * 40u);
+    for (uint16_t i = 0; i < L.nsec; i++) {
+        if ((int)i == found_rsrc) continue;
         size_t o = (size_t)(L.sec_off + (uint64_t)i * 40u);
         uint64_t vsz = rd32(&pe[o + 8]);
         uint64_t va = rd32(&pe[o + 12]);
@@ -1867,20 +1870,25 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
     }
 
     {
-        /* Only overwrite last .rsrc in place if it sits at the very end of the file (no trailing overlay or later section). */
-        bool reuse_last_in_place = last_is_rsrc &&
-                                   last_rsrc_raw >= max_other_raw_end &&
-                                   last_rsrc_raw + last_rsrc_rsz == (uint64_t)pe.size();
-        uint64_t target_va = 0, target_raw = 0;
+        uint64_t target_va = 0, target_raw = 0, old_rsz = 0, old_vsz = 0;
         uint32_t rsrc_idx = 0;
-        if (last_is_rsrc) {
-            rsrc_idx = (uint32_t)(L.nsec - 1);
-            target_va = last_rsrc_va;
-            if (reuse_last_in_place) {
-                target_raw = last_rsrc_raw;
+        bool is_middle = false;
+        bool reuse_last_in_place = false;
+        if (found_rsrc >= 0) {
+            rsrc_idx = (uint32_t)found_rsrc;
+            size_t lo = (size_t)(L.sec_off + (uint64_t)rsrc_idx * 40u);
+            old_vsz = rd32(&pe[lo + 8]);
+            target_va = rd32(&pe[lo + 12]);
+            old_rsz = rd32(&pe[lo + 16]);
+            target_raw = rd32(&pe[lo + 20]);
+            if (rsrc_idx + 1u < L.nsec) {
+                is_middle = true;
             } else {
-                if (!align_up64((uint64_t)pe.size(), L.file_align, &target_raw)) {
-                    delete ctx; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+                reuse_last_in_place = (target_raw >= max_other_raw_end);
+                if (!reuse_last_in_place) {
+                    if (!align_up64((uint64_t)pe.size(), L.file_align, &target_raw)) {
+                        delete ctx; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE;
+                    }
                 }
             }
         } else {
@@ -1902,30 +1910,94 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
-        uint64_t padded_raw = 0, new_file_sz = 0, new_img_sz = 0;
+        uint64_t padded_raw = 0, new_va_span = 0;
         if (!align_up64((uint64_t)rsrc_data.size(), L.file_align, &padded_raw) ||
             target_raw > 0xFFFFFFFFull - padded_raw ||
             padded_raw > 0xFFFFFFFFull ||
-            !align_up64(target_va + (uint64_t)rsrc_data.size(), L.sec_align, &new_img_sz) ||
-            new_img_sz > 0xFFFFFFFFull) {
-            delete ctx;
-            tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
-            return FALSE;
-        }
-        new_file_sz = target_raw + padded_raw;
-        if (new_file_sz > 512ull * 1024 * 1024) {
+            !align_up64((uint64_t)rsrc_data.size(), L.sec_align, &new_va_span)) {
             delete ctx;
             tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
             return FALSE;
         }
 
-        if (!last_is_rsrc) wr16(&pe[(size_t)L.pe_off + 6], (uint16_t)(L.nsec + 1));
-        if (reuse_last_in_place) {
+        if (is_middle) {
+            uint64_t headers_end = std::max<uint64_t>(L.hdr_sz, L.sec_off + (uint64_t)L.nsec * 40u);
+            if (target_raw < headers_end || target_raw > (uint64_t)pe.size() || old_rsz > (uint64_t)pe.size() - target_raw) {
+                delete ctx; tt_set_last_error(ERROR_BAD_EXE_FORMAT); return FALSE;
+            }
+            uint64_t old_va_span = 0;
+            if (!align_up64(std::max(old_vsz, old_rsz), L.sec_align, &old_va_span)) {
+                delete ctx; tt_set_last_error(ERROR_BAD_EXE_FORMAT); return FALSE;
+            }
+            int64_t raw_delta = (int64_t)padded_raw - (int64_t)old_rsz;
+            int64_t va_delta = (int64_t)new_va_span - (int64_t)old_va_span;
+            struct TrailRange { uint64_t start, end; };
+            std::vector<TrailRange> trail_ranges;
+            trail_ranges.reserve((size_t)(L.nsec - (rsrc_idx + 1u)));
+            for (uint16_t i = (uint16_t)(rsrc_idx + 1u); i < L.nsec; i++) {
+                size_t so = (size_t)(L.sec_off + (uint64_t)i * 40u);
+                uint64_t svsz = rd32(&pe[so + 8]), sva = rd32(&pe[so + 12]), srsz = rd32(&pe[so + 16]), srptr = rd32(&pe[so + 20]);
+                int64_t nva = (int64_t)sva + va_delta;
+                if (nva < 0 || nva > 0xFFFFFFFFll) { delete ctx; tt_set_last_error(ERROR_BAD_EXE_FORMAT); return FALSE; }
+                if (srptr) {
+                    int64_t nraw = (int64_t)srptr + raw_delta;
+                    if (nraw < (int64_t)headers_end || nraw > 0xFFFFFFFFll) { delete ctx; tt_set_last_error(ERROR_BAD_EXE_FORMAT); return FALSE; }
+                }
+                uint64_t span = std::max(svsz, srsz);
+                if (span) trail_ranges.push_back({ sva, sva + span });
+            }
+            uint32_t dd_avail = (uint32_t)std::min<uint64_t>(16u, (L.opt_off + L.opt_sz - L.dd_off) / 8u);
+            uint32_t dd_cnt = std::min<uint32_t>(L.num_dd, dd_avail);
+            auto in_trail = [&](uint64_t rva) -> bool {
+                for (const TrailRange &tr : trail_ranges)
+                    if (rva >= tr.start && rva < tr.end) return true;
+                return false;
+            };
+            for (uint32_t d = 0; d < dd_cnt; d++) {
+                if (d == 2u || d == 4u) continue;   /* skip RESOURCE (2) and SECURITY (4, raw file offset) */
+                uint64_t dva = rd32(&pe[(size_t)(L.dd_off + (uint64_t)d * 8u)]);
+                if (dva && in_trail(dva)) {
+                    int64_t ndva = (int64_t)dva + va_delta;
+                    if (ndva < 0 || ndva > 0xFFFFFFFFll) { delete ctx; tt_set_last_error(ERROR_BAD_EXE_FORMAT); return FALSE; }
+                }
+            }
+            uint64_t tail_off = target_raw + old_rsz;
+            uint64_t tail_len = (uint64_t)pe.size() - tail_off;
+            uint64_t new_file_sz = target_raw + padded_raw + tail_len;
+            if (new_file_sz > 512ull * 1024 * 1024) { delete ctx; tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return FALSE; }
+            std::vector<uint8_t> tail(pe.begin() + (ptrdiff_t)tail_off, pe.end());
             pe.resize((size_t)new_file_sz, 0);
-        } else if (new_file_sz > pe.size()) {
-            pe.resize((size_t)new_file_sz, 0);
+            memset(&pe[(size_t)target_raw], 0, (size_t)padded_raw);
+            memcpy(&pe[(size_t)target_raw], rsrc_data.data(), rsrc_data.size());
+            if (!tail.empty()) memcpy(&pe[(size_t)(target_raw + padded_raw)], tail.data(), tail.size());
+            for (uint16_t i = (uint16_t)(rsrc_idx + 1u); i < L.nsec; i++) {
+                size_t so = (size_t)(L.sec_off + (uint64_t)i * 40u);
+                uint32_t sva = rd32(&pe[so + 12]), srptr = rd32(&pe[so + 20]);
+                wr32(&pe[so + 12], (uint32_t)((int64_t)sva + va_delta));
+                if (srptr) wr32(&pe[so + 20], (uint32_t)((int64_t)srptr + raw_delta));
+            }
+            for (uint32_t d = 0; d < dd_cnt; d++) {
+                if (d == 2u || d == 4u) continue;
+                size_t doff = (size_t)(L.dd_off + (uint64_t)d * 8u);
+                uint64_t dva = rd32(&pe[doff]);
+                if (dva && in_trail(dva)) wr32(&pe[doff], (uint32_t)((int64_t)dva + va_delta));
+            }
+        } else {
+            uint64_t new_file_sz = target_raw + padded_raw;
+            if (new_file_sz > 512ull * 1024 * 1024) {
+                delete ctx;
+                tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+                return FALSE;
+            }
+            if (found_rsrc < 0) wr16(&pe[(size_t)L.pe_off + 6], (uint16_t)(L.nsec + 1));
+            if (reuse_last_in_place) {
+                pe.resize((size_t)new_file_sz, 0);
+                memset(&pe[(size_t)target_raw], 0, (size_t)padded_raw);
+            } else if (new_file_sz > pe.size()) {
+                pe.resize((size_t)new_file_sz, 0);
+            }
+            memcpy(&pe[(size_t)target_raw], rsrc_data.data(), rsrc_data.size());
         }
-        memcpy(&pe[(size_t)target_raw], rsrc_data.data(), rsrc_data.size());
 
         size_t o = (size_t)(L.sec_off + (uint64_t)rsrc_idx * 40u);
         memset(&pe[o], 0, 40u);
@@ -1936,6 +2008,14 @@ static WINAPI BOOL tt_EndUpdateResourceW(HANDLE hupd, BOOL discard)
         wr32(&pe[o + 20], (uint32_t)target_raw);
         wr32(&pe[o + 36], 0x40000040u);
 
+        uint16_t total_sec = (found_rsrc < 0) ? (uint16_t)(L.nsec + 1) : L.nsec;
+        uint64_t new_img_sz = 0;
+        align_up64(L.hdr_sz, L.sec_align, &new_img_sz);
+        for (uint16_t i = 0; i < total_sec; i++) {
+            size_t so = (size_t)(L.sec_off + (uint64_t)i * 40u);
+            uint64_t sv = rd32(&pe[so + 12]), vs = rd32(&pe[so + 8]), rs = rd32(&pe[so + 16]), end = 0;
+            if (align_up64(sv + std::max(vs, rs), L.sec_align, &end) && end > new_img_sz) new_img_sz = end;
+        }
         wr32(&pe[(size_t)L.dd_off + 2u * 8u], (uint32_t)target_va);
         wr32(&pe[(size_t)L.dd_off + 2u * 8u + 4u], (uint32_t)rsrc_data.size());
         wr32(&pe[(size_t)L.opt_off + 56], (uint32_t)new_img_sz);
@@ -2291,45 +2371,166 @@ static WINAPI BOOL tt_GetFileMUIInfo(DWORD flags, const WCHAR *path, FILEMUIINFO
         tt_set_last_error(ERROR_INVALID_PARAMETER);
         return FALSE;
     }
-    /* M7: report required size with ERROR_INSUFFICIENT_BUFFER when caller provides a buffer that is too small. */
     if (info && *size < sizeof(*info)) {
         *size = sizeof(*info);
         tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
         return FALSE;
     }
+    DWORD saved_size = 0, saved_ver = 0;
     if (info) {
-        if (!probe_write(info, sizeof(*info))) {
+        if (!probe_write(info, *size)) {
             tt_set_last_error(ERROR_NOACCESS);
             return FALSE;
         }
-        if (info->dwSize != *size || info->dwVersion != 0x001u /* MUI_FILEINFO_VERSION */) {
+        saved_size = info->dwSize;
+        saved_ver = info->dwVersion;
+        if (saved_size != *size || saved_ver != 0x001u /* MUI_FILEINFO_VERSION */) {
             *size = 0;
             tt_set_last_error(ERROR_INVALID_PARAMETER);
             return FALSE;
         }
     }
-    (void)flags;
 
     tt::U8 u(reinterpret_cast<const WCHAR *>(wpath.c_str()));
     char *upath = u.c_str() ? tt_win_to_unix(u.c_str()) : nullptr;
-    struct stat st{};
-    bool ok = upath && stat(upath, &st) == 0 && S_ISREG(st.st_mode);
+    int fd = upath ? open(upath, O_RDONLY | O_CLOEXEC) : -1;
     free(upath);
-    if (!ok) {
+    struct stat st{};
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        if (fd >= 0) close(fd);
         tt_set_last_error(ERROR_FILE_NOT_FOUND);
         return FALSE;
     }
 
-    if (!info) {
+    /* Read PE and check for an embedded "MUI" resource (type="MUI", id=1). */
+    bool has_mui = false;
+    std::vector<uint8_t> mui_bytes;
+    if (st.st_size >= 0x40 && st.st_size <= 64 * 1024 * 1024) {
+        ResUpdateCtx rctx;
+        rctx.pe_bytes.resize((size_t)st.st_size);
+        size_t got = 0;
+        while (got < rctx.pe_bytes.size()) {
+            ssize_t r = read(fd, rctx.pe_bytes.data() + got, rctx.pe_bytes.size() - got);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        PeLayoutInfo L{};
+        if (got == rctx.pe_bytes.size() && validate_pe_layout(rctx.pe_bytes, L)) {
+            parse_existing_rsrc(rctx, L);
+            ResIdKey tk; tk.is_str = true; tk.str = u"MUI";
+            ResIdKey nk; nk.is_str = false; nk.id = 1;
+            auto it = rctx.tree.find(tk);
+            if (it != rctx.tree.end()) {
+                auto jt = it->second.find(nk);
+                if (jt != it->second.end() && !jt->second.empty()) {
+                    has_mui = true;
+                    mui_bytes = jt->second.begin()->second;
+                }
+            }
+        }
+    }
+    close(fd);
+
+    if (!has_mui) {
+        if (!info) {
+            *size = sizeof(*info);
+            return TRUE;
+        }
+        memset(info, 0, sizeof(*info));
+        info->dwSize = saved_size;
+        info->dwVersion = saved_ver;
+        info->dwFileType = 1u /* MUI_FILETYPE_NOT_LANGUAGE_NEUTRAL */;
         *size = sizeof(*info);
         return TRUE;
     }
-    DWORD saved_size = info->dwSize, saved_ver = info->dwVersion;
-    memset(info, 0, sizeof(*info));
+
+    /* Parse Windows MUI resource header (0xFECDFECD, version 0x10000, 124-byte header). */
+    struct MuiResHdr_ {
+        DWORD signature, size, version, path_type, file_type, system_attributes, fallback_location;
+        BYTE service_checksum[16], checksum[16];
+        DWORD unk1[2], mui_path_off, mui_path_size, unk2[2];
+        DWORD ln_type_name_off, ln_type_name_size, ln_type_id_off, ln_type_id_size;
+        DWORD mui_type_name_off, mui_type_name_size, mui_type_id_off, mui_type_id_size;
+        DWORD lang_off, lang_size, fallback_lang_off, fallback_lang_size;
+    };
+    static_assert(sizeof(MuiResHdr_) == 132, "MuiResHdr_ size");
+    if (mui_bytes.size() < sizeof(MuiResHdr_)) {
+        tt_set_last_error(ERROR_BAD_EXE_FORMAT);
+        return FALSE;
+    }
+    MuiResHdr_ mh{};
+    memcpy(&mh, mui_bytes.data(), sizeof mh);
+    if (mh.signature != 0xFECDFECDu || mh.size > mui_bytes.size() || mh.version != 0x10000u) {
+        tt_set_last_error(ERROR_BAD_EXE_FORMAT);
+        return FALSE;
+    }
+    auto slice_ok = [&](DWORD off, DWORD sz) -> bool {
+        return sz > 0 && off <= mh.size && sz <= mh.size - off;
+    };
+    DWORD file_type = (mh.file_type == 1u) ? 2u /* MUI_FILETYPE_LANGUAGE_NEUTRAL_MAIN */
+                    : (mh.file_type == 2u) ? 4u /* MUI_FILETYPE_LANGUAGE_NEUTRAL_MUI */
+                    : 1u;
+
+    /* Assemble variable-length tail starting at offsetof(FILEMUIINFO_, abBuffer) == 72. */
+    constexpr DWORD HDR_BASE = offsetof(FILEMUIINFO_, abBuffer);
+    std::vector<uint8_t> tail;
+    auto append_slice = [&](DWORD off, DWORD sz) -> DWORD {
+        if (!slice_ok(off, sz)) return 0;
+        DWORD at = HDR_BASE + (DWORD)tail.size();
+        tail.insert(tail.end(), mui_bytes.begin() + off, mui_bytes.begin() + off + sz);
+        return at;
+    };
+    DWORD lang_off = 0, id_main_cnt = 0, id_main_off = 0, name_main_off = 0;
+    DWORD id_mui_cnt = 0, id_mui_off = 0, name_mui_off = 0;
+    if (flags & 4u /* MUI_QUERY_LANGUAGE_NAME */) {
+        if (file_type == 2u) lang_off = append_slice(mh.fallback_lang_off, mh.fallback_lang_size);
+        else if (file_type == 4u) lang_off = append_slice(mh.lang_off, mh.lang_size);
+    }
+    if (flags & 8u /* MUI_QUERY_RESOURCE_TYPES */) {
+        if (file_type == 2u) {
+            if (slice_ok(mh.ln_type_id_off, mh.ln_type_id_size) && (mh.ln_type_id_size % 4u) == 0) {
+                id_main_off = append_slice(mh.ln_type_id_off, mh.ln_type_id_size);
+                id_main_cnt = mh.ln_type_id_size / 4u;
+            }
+            name_main_off = append_slice(mh.ln_type_name_off, mh.ln_type_name_size);
+            if (slice_ok(mh.mui_type_id_off, mh.mui_type_id_size) && (mh.mui_type_id_size % 4u) == 0) {
+                id_mui_off = append_slice(mh.mui_type_id_off, mh.mui_type_id_size);
+                id_mui_cnt = mh.mui_type_id_size / 4u;
+            }
+            name_mui_off = append_slice(mh.mui_type_name_off, mh.mui_type_name_size);
+        } else if (file_type == 4u) {
+            if (slice_ok(mh.ln_type_id_off, mh.ln_type_id_size) && (mh.ln_type_id_size % 4u) == 0) {
+                id_mui_off = append_slice(mh.ln_type_id_off, mh.ln_type_id_size);
+                id_mui_cnt = mh.ln_type_id_size / 4u;
+            }
+            name_mui_off = append_slice(mh.ln_type_name_off, mh.ln_type_name_size);
+        }
+    }
+
+    DWORD need = std::max<DWORD>((DWORD)sizeof(FILEMUIINFO_), HDR_BASE + (DWORD)tail.size());
+    if (!info || *size < need) {
+        *size = need;
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return FALSE;
+    }
+    memset(info, 0, need);
     info->dwSize = saved_size;
     info->dwVersion = saved_ver;
-    info->dwFileType = 1u /* MUI_FILETYPE_NOT_LANGUAGE_NEUTRAL */;
-    *size = sizeof(*info);
+    if (!flags || (flags & 1u /* MUI_QUERY_TYPE */)) info->dwFileType = file_type;
+    if (flags & 2u /* MUI_QUERY_CHECKSUM */) {
+        memcpy(info->pChecksum, mh.checksum, 16);
+        memcpy(info->pServiceChecksum, mh.service_checksum, 16);
+    }
+    info->dwLanguageNameOffset = lang_off;
+    info->dwTypeIDMainSize = id_main_cnt;
+    info->dwTypeIDMainOffset = id_main_off;
+    info->dwTypeNameMainOffset = name_main_off;
+    info->dwTypeIDMUISize = id_mui_cnt;
+    info->dwTypeIDMUIOffset = id_mui_off;
+    info->dwTypeNameMUIOffset = name_mui_off;
+    if (!tail.empty()) memcpy((BYTE *)info + HDR_BASE, tail.data(), tail.size());
+    *size = need;
     return TRUE;
 }
 

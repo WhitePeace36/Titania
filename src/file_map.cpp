@@ -214,12 +214,74 @@ static tt_object *section_object(const tt_named_sec &s, DWORD prot, char *name)
     o->name = name; tt_named_register(o);
     return o;
 }
-static HANDLE named_section(const char *nm, char *pn, int file_fd, uint64_t size, DWORD prot, void *sa, DWORD access)
+/* Active file-backed section objects: enforces Win11 CreateFile share/truncate/delete rules while a
+ * CreateFileMapping handle stays open (even after the original file handle is closed). */
+static pthread_mutex_t file_map_lock = PTHREAD_MUTEX_INITIALIZER;
+struct file_map_rec { tt_object *obj; dev_t dev; ino_t ino; DWORD prot; };
+static std::vector<file_map_rec> file_map_recs;
+
+static void file_map_track(tt_object *o, int fd, DWORD prot)
+{
+    struct stat st;
+    if (!o || fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode)) return;
+    tt::ScopedLock l(file_map_lock);
+    file_map_recs.push_back({ o, st.st_dev, st.st_ino, prot });
+}
+void tt_file_map_untrack(tt_object *o)
+{
+    tt::ScopedLock l(file_map_lock);
+    for (size_t i = 0; i < file_map_recs.size(); i++) {
+        if (file_map_recs[i].obj == o) {
+            file_map_recs[i] = file_map_recs.back();
+            file_map_recs.pop_back();
+            return;
+        }
+    }
+}
+DWORD tt_file_map_check_open(dev_t dev, ino_t ino, DWORD rights, DWORD share, DWORD disp, DWORD flags)
+{
+    (void)disp;
+    tt::ScopedLock l(file_map_lock);
+    for (const auto &m : file_map_recs) {
+        if (m.dev != dev || m.ino != ino) continue;
+        if (m.prot & 0x1000000u /* SEC_IMAGE */) {
+            if (rights & 2u /* FILE_WRITE_DATA */) return 32 /* ERROR_SHARING_VIOLATION */;
+            if (flags & 0x04000000u /* FILE_FLAG_DELETE_ON_CLOSE */) return ERROR_ACCESS_DENIED;
+        } else {
+            /* Win11 NTFS (verified by kernel32:file.c:2558-2561): an active PAGE_READWRITE /
+             * PAGE_EXECUTE_READWRITE section rejects ANY CreateFile lacking FILE_SHARE_WRITE,
+             * even for access=0 or FILE_READ_ATTRIBUTES (GetFileAttributes uses NtQueryAttributesFile). */
+            DWORD page = m.prot & 0xFFu;
+            if ((page == 0x04u || page == 0x40u) && !(share & 2u /* FILE_SHARE_WRITE */))
+                return 32 /* ERROR_SHARING_VIOLATION */;
+        }
+    }
+    return 0;
+}
+bool tt_file_map_has_section(dev_t dev, ino_t ino)
+{
+    tt::ScopedLock l(file_map_lock);
+    for (const auto &m : file_map_recs) {
+        if (m.dev == dev && m.ino == ino && !(m.prot & 0x1000000u)) return true;
+    }
+    return false;
+}
+
+static DWORD prot_to_section_access(DWORD prot)
+{
+    DWORD page = prot & 0xFFu;
+    DWORD r = 0x000F0005u; /* STANDARD_RIGHTS_REQUIRED | SECTION_QUERY | SECTION_MAP_READ */
+    if (page == 0x04u || page == 0x40u) r |= 0x2u; /* SECTION_MAP_WRITE */
+    if (page == 0x20u || page == 0x40u || page == 0x80u) r |= 0x8u; /* SECTION_MAP_EXECUTE */
+    return r | TT_ACCESS_TRACKED_;
+}
+static HANDLE named_section(const char *nm, char *pn, int file_fd, uint64_t size, DWORD prot, void *sa, DWORD access, bool from_cfm)
 {
     if (tt_object *ex = tt_named_lookup(nm)) {
         free(pn);
         if (ex->type != TT_OBJ_MAPPING) { tt_object_release(ex); tt_set_last_error(ERROR_INVALID_HANDLE); return NULL; }
-        HANDLE h = alloc_handle_sa_access(ex, sa, access);   /* (takes the reference) */
+        DWORD eff = from_cfm ? prot_to_section_access(ex->u.mapping.prot) : access;
+        HANDLE h = alloc_handle_sa_access(ex, sa, eff);   /* (takes the reference) */
         if (h) tt_set_last_error(ERROR_ALREADY_EXISTS);
         else { tt_object_release(ex); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
         return h;
@@ -227,15 +289,18 @@ static HANDLE named_section(const char *nm, char *pn, int file_fd, uint64_t size
     tt_named_sec s; DWORD err = 0;
     if (!tt_named_section_open(nm, file_fd, size, prot, true, &s, &err)) { free(pn); tt_set_last_error(err); return NULL; }
     tt_object *o = section_object(s, s.existed ? s.prot : prot, pn ? pn : strdup(nm));
+    if (file_fd >= 0) file_map_track(o, s.fd, o->u.mapping.prot);
     if (!s.existed) tt_object_created(o, sa);
-    HANDLE h = alloc_handle_sa_access(o, sa, access);
+    DWORD eff = (from_cfm && s.existed) ? prot_to_section_access(o->u.mapping.prot) : access;
+    HANDLE h = alloc_handle_sa_access(o, sa, eff);
     if (h) tt_set_last_error(s.existed ? ERROR_ALREADY_EXISTS : 0);
     else { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }
     return h;
 }
-static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name, DWORD access)
+static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name, DWORD access, bool from_cfm = false)
 {
     if (DWORD e = tt_sa_check(sa)) { tt_set_last_error(e); return NULL; }
+    if (!file) file = INVALID_HANDLE_VALUE;   /* Win32 CreateFileMapping(NULL, ...) == pagefile section (NtCreateSection FileHandle=NULL) */
     /* the protection one of the six a section takes, the SEC_ flags in the combinations Windows takes (Wine's
      * kernel32 tables): bug: any value was taken, PAGE_NOACCESS/PAGE_EXECUTE and SEC_FILE, SEC_RESERVE|SEC_COMMIT
      * or SEC_LARGE_PAGES on a file made sections */
@@ -264,6 +329,7 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
         if (ifd < 0) { tt_set_last_error(tt_errno_to_win(errno)); return NULL; }
         tt_object *o = tt_object_new(TT_OBJ_MAPPING);
         o->u.mapping.fd = ifd; o->u.mapping.size = l.image_size; o->u.mapping.prot = prot;
+        file_map_track(o, ifd, prot);
         tt_object_created(o, sa);
         tt_set_last_error(0);
         HANDLE h = alloc_handle_sa_access(o, sa, access);
@@ -284,7 +350,7 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
     /* SEC_RESERVE has no effect on a file's section (its views: all committed). A named section's views come out
      * committed too: its commit state is not shared with the other processes (kernel32_vm.cpp rsec) */
     if (file != INVALID_HANDLE_VALUE || nm) prot &= ~(DWORD)S_RESERVE;
-    if (file == INVALID_HANDLE_VALUE && nm) return named_section(nm, pn, -1, size, prot, sa, access);   /* shared with other processes */
+    if (file == INVALID_HANDLE_VALUE && nm) return named_section(nm, pn, -1, size, prot, sa, access, from_cfm);   /* shared with other processes */
     if (file == INVALID_HANDLE_VALUE) {
         if (!size) { tt_set_last_error(ERROR_INVALID_PARAMETER); free(pn); return NULL; }
         fd = memfd_create("titania-mapping", MFD_CLOEXEC);
@@ -337,12 +403,13 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
         }
     }
     if (nm) {   /* a named section of the file: other processes reach the same file (shobj.cpp) */
-        HANDLE h = named_section(nm, pn, fd, size, prot, sa, access);
+        HANDLE h = named_section(nm, pn, fd, size, prot, sa, access, from_cfm);
         close(fd);
         return h;
     }
     tt_object *o = tt_object_new(TT_OBJ_MAPPING);
     o->u.mapping.fd = fd; o->u.mapping.size = size; o->u.mapping.prot = prot;
+    if (file != INVALID_HANDLE_VALUE) file_map_track(o, fd, prot);
     /* a SEC_RESERVE section's commit state lives as long as the object (kernel32_vm.cpp; no memory for it: views
      * come out committed, as before) */
     if (prot & S_RESERVE) o->u.mapping.rsec = tt_memory_section_new(size);
@@ -352,17 +419,9 @@ static HANDLE create_file_mapping_u8(HANDLE file, void *sa, DWORD prot, DWORD hi
     if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); }   /* handle table full: no leak */
     return h;
 }
-static DWORD prot_to_section_access(DWORD prot)
-{
-    DWORD page = prot & 0xFFu;
-    DWORD r = 0x000F0005u; /* STANDARD_RIGHTS_REQUIRED | SECTION_QUERY | SECTION_MAP_READ */
-    if (page == 0x04u || page == 0x40u) r |= 0x2u; /* SECTION_MAP_WRITE */
-    if (page == 0x20u || page == 0x40u || page == 0x80u) r |= 0x8u; /* SECTION_MAP_EXECUTE */
-    return r | TT_ACCESS_TRACKED_;
-}
 WINAPI HANDLE tt_file::u8_CreateFileMapping(HANDLE file, void *sa, DWORD prot, DWORD hi, DWORD lo, LPCSTR name)
 {
-    return create_file_mapping_u8(file, sa, prot, hi, lo, name, prot_to_section_access(prot));
+    return create_file_mapping_u8(file, sa, prot, hi, lo, name, prot_to_section_access(prot), true);
 }
 static HANDLE open_section_u8(DWORD tracked_access, bool inherit, LPCSTR name)
 {
@@ -527,12 +586,18 @@ static WINAPI void *tt_MapViewOfFileEx(HANDLE h, DWORD access, DWORD hi, DWORD l
     uint64_t off = ((uint64_t)hi << 32) | lo;
     DWORD granted = tt_handle_access(h);   /* a handle opened/duplicated with tracked rights maps only what it may */
     if (granted) {
+        /* Derive required section rights from the effective view protection (Win11: FILE_MAP_EXECUTE alone or
+         * with SECTION_MAP_EXECUTE|FILE_MAP_COPY maps as PAGE_NOACCESS and does NOT require SECTION_MAP_EXECUTE). */
+        DWORD a_noex = access & ~0x20u;
+        bool ex = (access & 0x20u) != 0;
+        DWORD wp = (a_noex == 0x1u) ? (ex ? 0x80u : 0x08u)
+                 : (a_noex & 0x2u)  ? (ex ? 0x40u : 0x04u)
+                 : (a_noex & 0x4u)  ? (ex ? 0x20u : 0x02u)
+                 : 0x01u;
         DWORD need = 0;
-        if (access & 0x2 /* FILE_MAP_WRITE */) need |= 0x2 /* SECTION_MAP_WRITE */;
-        if (access & 0x4 /* FILE_MAP_READ */) need |= 0x4 /* SECTION_MAP_READ */;
-        if ((access & 0x1 /* FILE_MAP_COPY */) && !(access & 0x2)) need |= 0x4 /* SECTION_MAP_READ */;
-        if (access & 0x20 /* FILE_MAP_EXECUTE */) need |= 0x8 /* SECTION_MAP_EXECUTE */;
-        if (!need) need = 0x4 /* SECTION_MAP_READ */;
+        if (wp == 0x04u || wp == 0x40u) { need |= 0x2u; if (access & 0x4u) need |= 0x4u; }
+        else need |= 0x4u;   /* PAGE_NOACCESS / READONLY / WRITECOPY / EXECUTE_READ / EXECUTE_WRITECOPY */
+        if (wp == 0x20u || wp == 0x40u || wp == 0x80u) need |= 0x8u /* SECTION_MAP_EXECUTE */;
         if ((granted & need) != need) {
             tt_set_last_error(ERROR_ACCESS_DENIED);
             return NULL;

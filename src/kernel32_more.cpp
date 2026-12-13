@@ -122,15 +122,25 @@ static WINAPI BOOL tt_FindNextVolumeA(HANDLE h, char *out, DWORD n)
 /* the mount points of a volume: one drive letter each, as a double-NUL-terminated list */
 static WINAPI BOOL tt_GetVolumePathNamesForVolumeNameW(const WCHAR *vol, WCHAR *out, DWORD n, DWORD *ret)
 {
-    if (!vol) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!vol) { tt_set_last_error(ERROR_INVALID_NAME_); return FALSE; }
+    if (vol[0] == '\\' && !vol[1]) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
     tt::U8 v(vol);
     char drive = 0;
+    bool valid_guid_fmt = false;
     size_t vl = strlen(v.c_str());
-    if (vl == 49 && !strncasecmp(v.c_str(), "\\\\?\\Volume{", 11) && v.c_str()[48] == '\\') {
-        char l = tt_fp::volume_letter(std::string(v.c_str() + 10, 38));
-        if (l && drives().find(l) != std::string::npos) drive = l;
+    if (vl == 49 && !strncasecmp(v.c_str(), "\\\\?\\Volume{", 11) && v.c_str()[47] == '}' && v.c_str()[48] == '\\') {
+        const char *g = v.c_str() + 11;
+        valid_guid_fmt = true;
+        for (int i = 0; i < 36 && valid_guid_fmt; i++) {
+            if (i == 8 || i == 13 || i == 18 || i == 23) valid_guid_fmt = (g[i] == '-');
+            else valid_guid_fmt = isxdigit((unsigned char)g[i]) != 0;
+        }
+        if (valid_guid_fmt) {
+            char l = tt_fp::volume_letter(std::string(v.c_str() + 10, 38));
+            if (l && drives().find(l) != std::string::npos) drive = l;
+        }
     }
-    if (!drive) { tt_set_last_error(ERROR_INVALID_NAME_); return FALSE; }
+    if (!drive) { tt_set_last_error(valid_guid_fmt ? 2 /* ERROR_FILE_NOT_FOUND */ : ERROR_INVALID_NAME_); return FALSE; }
     const WCHAR list[] = { (WCHAR)drive, ':', '\\', 0, 0 };
     if (ret) *ret = 5;
     if (!out || n < 5) { tt_set_last_error(ERROR_MORE_DATA_); return FALSE; }
@@ -139,7 +149,7 @@ static WINAPI BOOL tt_GetVolumePathNamesForVolumeNameW(const WCHAR *vol, WCHAR *
 }
 static WINAPI BOOL tt_GetVolumePathNamesForVolumeNameA(const char *vol, char *out, DWORD n, DWORD *ret)
 {
-    if (!vol) { tt_set_last_error(ERROR_INVALID_PARAMETER_); return FALSE; }
+    if (!vol) { tt_set_last_error(ERROR_INVALID_NAME_); return FALSE; }
     tt::A16 w(vol); WCHAR buf[8]; DWORD r = 0;
     if (!tt_GetVolumePathNamesForVolumeNameW(w.c_str(), buf, 8, &r)) { if (ret) *ret = r; return FALSE; }
     if (ret) *ret = 5;

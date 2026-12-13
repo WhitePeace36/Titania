@@ -2,6 +2,7 @@
  * thread operations by id (split from process.cpp) */
 #include "process_internal.h"
 #include "proclist.h"
+#include <unordered_map>
 
 /* ---- priorities and affinity: Windows program priority APIs (SetThreadPriority, SetPriorityClass,
  * NtSetInformationThread/Process, ThreadPriority/BasePriority/IoPriority) intentionally record and
@@ -13,6 +14,30 @@ static DWORD prio_class = 0x20;                 /* NORMAL_PRIORITY_CLASS */
 static bool proc_background;
 static DWORD_PTR proc_affinity;                 /* 0: every CPU */
 static bool proc_boost_disabled;                /* SetProcessPriorityBoost: recorded (Linux has no priority boost) */
+static pthread_mutex_t boost_lock = PTHREAD_MUTEX_INITIALIZER;
+static std::unordered_map<uint64_t, bool> thread_boost_map;
+static inline bool thread_access_ok(HANDLE h, DWORD want)
+{
+    if (h == (HANDLE)(LONG_PTR)-2) return true;
+    DWORD a = tt_handle_access(h);
+    return !a || (a & want) != 0;
+}
+bool tt_thread_boost_get(const tt_thread *t)
+{
+    tt::ScopedLock l(boost_lock);
+    auto it = thread_boost_map.find(t->serial);
+    return it != thread_boost_map.end() ? it->second : __atomic_load_n(&proc_boost_disabled, __ATOMIC_RELAXED);
+}
+static void thread_boost_set(const tt_thread *t, bool dis)
+{
+    tt::ScopedLock l(boost_lock);
+    thread_boost_map[t->serial] = dis;
+}
+void tt_thread_boost_erase(uint64_t serial)
+{
+    tt::ScopedLock l(boost_lock);
+    thread_boost_map.erase(serial);
+}
 static ULONG proc_io_priority = 2;              /* IO_PRIORITY_HINT: IoPriorityNormal */
 /* the CPUs Windows reports: fixed at the first query (tt_ncpus follows the current affinity, which we change) */
 static DWORD_PTR system_mask(void)
@@ -119,7 +144,6 @@ static void apply_host_threads(void)
     closedir(d);
 }
 static tt_thread *thread_of(HANDLE h, tt::Ref &ref) { return thread_from_handle(h, ref); }
-static bool thread_of_ok(HANDLE h) { return thread_from_handle_ok(h); }
 static bool is_current_process(HANDLE h)
 {
     if (h == (HANDLE)(LONG_PTR)-1) return true;
@@ -155,6 +179,7 @@ static WINAPI BOOL tt_SetThreadPriority(HANDLE h, int p)
 {
     tt::Ref href; tt_thread *t = thread_of(h, href);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!thread_access_ok(h, 0x420u /* THREAD_SET_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
     if (p == 0x10000 || p == 0x20000) {                                       /* THREAD_MODE_BACKGROUND_BEGIN/END: the current thread only */
         if (t != tt_current()) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
         bool begin = p == 0x10000;
@@ -170,9 +195,17 @@ static WINAPI int tt_GetThreadPriority(HANDLE h)
 {
     tt::Ref href; tt_thread *t = thread_of(h, href);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0x7FFFFFFF; /* THREAD_PRIORITY_ERROR_RETURN */ }
+    if (!thread_access_ok(h, 0x840u /* THREAD_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0x7FFFFFFF; }
     return t->priority;
 }
-static WINAPI BOOL tt_SetThreadPriorityBoost(HANDLE h, BOOL b) { (void)b; if (!thread_of_ok(h)) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; } return TRUE; }
+static WINAPI BOOL tt_SetThreadPriorityBoost(HANDLE h, BOOL b)
+{
+    tt::Ref href; tt_thread *t = thread_of(h, href);
+    if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (!thread_access_ok(h, 0x20u /* THREAD_SET_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    thread_boost_set(t, b != 0);
+    return TRUE;
+}
 static WINAPI BOOL tt_SetPriorityClass(HANDLE h, DWORD c)
 {
     extern bool tt_privilege_held(DWORD luid);
@@ -224,7 +257,9 @@ static WINAPI DWORD tt_GetPriorityClass(HANDLE h)
 }
 LONG tt_thread_set_affinity(tt_thread *t, ULONG_PTR m)
 {
-    if (!m || (m & ~process_mask())) return (LONG)0xC000000D; /* STATUS_INVALID_PARAMETER */
+    ULONG_PTR pm = process_mask();
+    if (m == ~(ULONG_PTR)0) m = pm;
+    if (!m || (m & ~pm)) return (LONG)0xC000000D; /* STATUS_INVALID_PARAMETER */
     t->affinity = m;
     apply_thread(t);
     return 0;
@@ -238,8 +273,11 @@ static WINAPI DWORD_PTR tt_SetThreadAffinityMask(HANDLE h, DWORD_PTR m)
 {
     tt::Ref href; tt_thread *t = thread_of(h, href);
     if (!t) { tt_set_last_error(ERROR_INVALID_HANDLE); return 0; }
-    if (!m || (m & ~process_mask())) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-    DWORD_PTR prev = t->affinity ? t->affinity : process_mask();
+    if (!thread_access_ok(h, 0x20u /* THREAD_SET_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return 0; }
+    DWORD_PTR pm = process_mask();
+    if (m == ~(DWORD_PTR)0) m = pm;   /* Vista+: all-ones requests all process processors */
+    if (!m || (m & ~pm)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    DWORD_PTR prev = t->affinity ? t->affinity : pm;
     t->affinity = m;
     apply_thread(t);
     return prev;
@@ -1013,6 +1051,7 @@ static WINAPI BOOL tt_SetProcessPriorityBoost(HANDLE h, BOOL disable)
         return TRUE;
     }
     __atomic_store_n(&proc_boost_disabled, disable != 0, __ATOMIC_RELAXED);
+    { tt::ScopedLock l(boost_lock); thread_boost_map.clear(); }
     return TRUE;
 }
 static WINAPI BOOL tt_GetProcessPriorityBoost(HANDLE h, BOOL *disabled)

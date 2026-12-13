@@ -639,6 +639,8 @@ void tt_thread_ref(tt_thread *t) { __atomic_add_fetch(&t->refs, 1, __ATOMIC_RELA
 void tt_thread_unref(tt_thread *t)
 {
     if (__atomic_sub_fetch(&t->refs, 1, __ATOMIC_ACQ_REL)) return;
+    extern void tt_thread_boost_erase(uint64_t serial);
+    tt_thread_boost_erase(t->serial);
     pe_thread_gone(t);
     tt_apc_drain_free(t);
     tt_dr_clear(t);   /* its breakpoints' descriptors, also when it did not end by itself (TerminateThread; review 157 L7) */
@@ -1239,6 +1241,13 @@ struct thread_exit_frame {
 };
 static_assert(offsetof(thread_exit_frame, jb) == 0);
 
+static inline void reset_win_fpu(void)
+{
+    uint16_t fcw = 0x027Fu;
+    uint32_t mxcsr = 0x1F80u;
+    __asm__ __volatile__("fninit\n\tfldcw %0\n\tldmxcsr %1" : : "m"(fcw), "m"(mxcsr));
+}
+
 static void *thread_trampoline(void *p)
 {
     tt_thread *t = ((tt_thread*)p);
@@ -1246,6 +1255,7 @@ static void *thread_trampoline(void *p)
      * entry of a function */
     t->init_sp = (((uintptr_t)__builtin_frame_address(0) - 32768) & ~(uintptr_t)15) - sizeof(void *);
     thread_bind(t);
+    reset_win_fpu();
     void *const orig_stack_base = t->stack_base;
     void *const orig_stack_limit = t->stack_limit;
     uint32_t st;
@@ -1847,6 +1857,7 @@ static void *win_main_thread(void *p)
         tt_exit_process((UINT)clr_exe_main(b, m->size, clr[0]));
     }
     TT_TRACE("calling entry point %p\n", main_ep);
+    reset_win_fpu();
     int (WINAPI *entry)(void *) = ((int (WINAPI *)(void*))main_ep);
     void *entry_arg = tt_peb;
     if (ctx_set) {   /* the parent changed the initial context */

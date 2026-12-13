@@ -185,7 +185,16 @@ DWORD module_message(HMODULE h, DWORD id, DWORD lang, std::u16string *out, bool 
 
 /* ---- the formatter, on char16_t; the A version converts in and out ---- */
 struct args_t {
-    const ULONG_PTR *slots;   /* argument i (1-based) is slots[i - 1] */
+    const ULONG_PTR *slots;         /* ARGUMENT_ARRAY: argument i (1-based) is slots[i - 1] */
+    const ULONG_PTR **va_ptr;       /* va_list mode: cursor advanced as args are pulled */
+    std::vector<ULONG_PTR> cache;   /* va_list mode: 1-based cached insert values */
+    bool is_array;
+    ULONG_PTR pull_va() { return *(*va_ptr)++; }
+    ULONG_PTR get_insert(unsigned n)
+    {
+        while (cache.size() < n) cache.push_back(pull_va());
+        return cache[n - 1];
+    }
 };
 
 void put_num(std::u16string *o, const char *fmt_flags, int width, int prec, bool have_w, bool have_p, const char *len, char conv, unsigned long long v)
@@ -226,7 +235,7 @@ void put_str(std::u16string *o, const std::u16string &s, bool left, int width, i
 }
 
 /* one insert's text. narrow_default: the A function ("!s!" is a narrow string) */
-bool format_insert(const char16_t *&p, unsigned n, const args_t &a, unsigned *last, bool narrow_default, std::u16string *o)
+bool format_insert(const char16_t *&p, unsigned n, args_t &a, unsigned *last, bool narrow_default, std::u16string *o)
 {
     std::string fl, len; int width = 0, prec = -1; bool have_w = false, have_p = false, star_w = false, star_p = false;
     char conv = 's';
@@ -263,21 +272,43 @@ bool format_insert(const char16_t *&p, unsigned n, const args_t &a, unsigned *la
         if (*q != u'!') return false;
         p = q + 1;
     }
-    if (!a.slots) return false;
-    /* arguments: the first at n, '*' extras and the value after the furthest one used so far */
-    unsigned idx = n;
-    auto next = [&](bool first) -> ULONG_PTR { if (!first) { idx = (idx > *last ? idx : *last) + 1; } *last = idx > *last ? idx : *last; return a.slots[idx - 1]; };
-    bool first = true;
-    if (star_w) { width = (int)next(first); first = false; if (width < 0) { if (fl.find('-') == std::string::npos) fl += '-'; width = width == INT_MIN ? 0 : -width; } }
-    if (star_p) { prec = (int)next(first); first = false; }
-    ULONG_PTR v = next(first);
-    unsigned long long v64 = v;
+    if (a.is_array ? !a.slots : (!a.va_ptr || !*a.va_ptr)) return false;
     bool is_float = conv == 'e' || conv == 'E' || conv == 'f' || conv == 'g' || conv == 'G';
-    if ((len == "ll" || is_float) && sizeof(ULONG_PTR) == 4) {
-        /* x86: a 64-bit integer or double takes two DWORD_PTR slots (low, then high) from the va_list or the array */
-        ULONG_PTR hi = a.slots[idx];
-        if (idx + 1 > *last) *last = idx + 1;
-        v64 = (unsigned long long)hi << 32 | v;
+    ULONG_PTR v = 0;
+    unsigned long long v64 = 0;
+    if (a.is_array) {
+        /* arguments: the first at n, '*' extras and the value after the furthest one used so far */
+        unsigned idx = n;
+        auto next = [&](bool first) -> ULONG_PTR { if (!first) { idx = (idx > *last ? idx : *last) + 1; } *last = idx > *last ? idx : *last; return a.slots[idx - 1]; };
+        bool first = true;
+        if (star_w) { width = (int)next(first); first = false; if (width < 0) { if (fl.find('-') == std::string::npos) fl += '-'; width = width == INT_MIN ? 0 : -width; } }
+        if (star_p) { prec = (int)next(first); first = false; }
+        v = next(first);
+        v64 = v;
+        if ((len == "ll" || is_float) && sizeof(ULONG_PTR) == 4) {
+            ULONG_PTR hi = a.slots[idx];
+            if (idx + 1 > *last) *last = idx + 1;
+            v64 = (unsigned long long)hi << 32 | v;
+        }
+    } else {
+        /* Windows va_list semantics: first slot uses cached insert[n]; a second '*' pulls from va_list
+         * into the next cache slot; the formatted value after any '*' pulls directly from va_list. */
+        bool first = true;
+        if (star_w) {
+            width = (int)a.get_insert(n);
+            first = false;
+            if (width < 0) { if (fl.find('-') == std::string::npos) fl += '-'; width = width == INT_MIN ? 0 : -width; }
+        }
+        if (star_p) {
+            if (first) { prec = (int)a.get_insert(n); first = false; }
+            else { ULONG_PTR pv = a.pull_va(); a.cache.push_back(pv); prec = (int)pv; }
+        }
+        v = first ? a.get_insert(n) : a.pull_va();
+        v64 = v;
+        if ((len == "ll" || is_float) && sizeof(ULONG_PTR) == 4) {
+            ULONG_PTR hi = first ? a.get_insert(n + 1) : a.pull_va();
+            v64 = (unsigned long long)hi << 32 | v;
+        }
     }
     bool left = fl.find('-') != std::string::npos;
     switch (conv) {
@@ -348,8 +379,9 @@ struct emitter {
     std::u16string done() { out += line; line.clear(); return out; }
 };
 
-/* returns false with *err */
-bool format(const std::u16string &msg, DWORD flags, const args_t *a, bool narrow, std::u16string *res, DWORD *err, bool has_width_override = false, ULONG width_override = 0)
+/* returns false with *err; stop_limit > 0 stops once emitted chars >= stop_limit (so FormatMessageW
+ * does not consume further va_list args past an overflowing caller buffer) and still fills *res. */
+bool format(const std::u16string &msg, DWORD flags, args_t *a, bool narrow, std::u16string *res, DWORD *err, bool has_width_override = false, ULONG width_override = 0, size_t stop_limit = 0)
 {
     unsigned w = has_width_override ? width_override : (flags & F_WIDTH);
     bool ignore_breaks = has_width_override ? (w == 0xFFFFFFFFu) : (w == F_WIDTH);
@@ -357,6 +389,7 @@ bool format(const std::u16string &msg, DWORD flags, const args_t *a, bool narrow
     unsigned last = 0;
     const char16_t *p = msg.c_str();
     while (*p) {
+        if (stop_limit && em.out.size() + em.line.size() >= stop_limit) { *res = em.done(); *err = ERROR_INSUFFICIENT_BUFFER; return false; }
         char16_t c = *p;
         if (c == u'\r' || c == u'\n') {   /* a regular line break */
             if (c == u'\r' && p[1] == u'\n') p++;
@@ -366,7 +399,7 @@ bool format(const std::u16string &msg, DWORD flags, const args_t *a, bool narrow
         }
         if (c != u'%') { em.ch(c); p++; continue; }
         char16_t d = p[1];
-        if (!d) { *err = ERROR_INVALID_PARAMETER; return false; }
+        if (!d) { *res = em.done(); *err = ERROR_INVALID_PARAMETER; return false; }
         if (d == u'0') break;
         if (d == u'n') { em.hard(u"\r\n"); p += 2; continue; }
         if (d == u'r') { em.hard(u"\r"); p += 2; continue; }
@@ -376,9 +409,9 @@ bool format(const std::u16string &msg, DWORD flags, const args_t *a, bool narrow
             unsigned n = d - u'0';
             p += 2;
             if (*p >= u'0' && *p <= u'9') n = n * 10 + (*p++ - u'0');
-            if (!a) { *err = ERROR_INVALID_PARAMETER; return false; }
+            if (!a) { *res = em.done(); *err = ERROR_INVALID_PARAMETER; return false; }
             std::u16string ins;
-            if (!format_insert(p, n, *a, &last, narrow, &ins)) { *err = ERROR_INVALID_PARAMETER; return false; }
+            if (!format_insert(p, n, *a, &last, narrow, &ins)) { *res = em.done(); *err = ERROR_INVALID_PARAMETER; return false; }
             em.str(ins);
             continue;
         }
@@ -420,12 +453,16 @@ DWORD format_message(DWORD flags, const void *src, DWORD id, DWORD lang, void *b
         if (getenv("TITANIA_RELAY") && __atomic_fetch_add(&res_dumps, 1, __ATOMIC_RELAXED) < 4)
             ::tt_relay_dump(80);
     }
+    if (!narrow && !buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     if (flags & F_ALLOCATE) { if (!buf) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; } *(void **)buf = nullptr; }
     if (!(flags & (F_STRING | F_HMODULE | F_SYSTEM))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     std::u16string msg;
     if (flags & F_STRING) {
         if (!src) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
-        if (narrow) msg = widen((const char *)src, true);
+        if (narrow) {
+            if (strlen((const char *)src) >= 32767) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+            msg = widen((const char *)src, true);
+        }
         else for (const char16_t *w = (const char16_t *)src; *w; w++) msg.push_back(*w);
     } else {
         DWORD e = E_MR_MID_NOT_FOUND;
@@ -442,18 +479,50 @@ DWORD format_message(DWORD flags, const void *src, DWORD id, DWORD lang, void *b
         }
         if (!found) { tt_set_last_error(e); return 0; }
     }
-    args_t a;
-    const args_t *ap = nullptr;
+    args_t a = { nullptr, nullptr, {}, (flags & F_ARRAY) != 0 };
+    args_t *ap = nullptr;
     if (va) {
-        a.slots = (flags & F_ARRAY) ? (const ULONG_PTR *)va : *(const ULONG_PTR *const *)va;   /* a va_list is a pointer to the slots */
-        if (a.slots) ap = &a;
+        if (a.is_array) {
+            a.slots = (const ULONG_PTR *)va;
+            if (a.slots) ap = &a;
+        } else {
+            a.va_ptr = (const ULONG_PTR **)va;
+            if (a.va_ptr && *a.va_ptr) ap = &a;
+        }
     }
-    std::u16string res; DWORD err;
-    if (!format(msg, flags, ap, narrow, &res, &err)) { tt_set_last_error(err); return 0; }
+    std::u16string res; DWORD err = 0;
+    size_t stop_limit = (!narrow && !(flags & F_ALLOCATE) && size > 0) ? (size_t)size : 0;
+    if (!format(msg, flags, ap, narrow, &res, &err, false, 0, stop_limit)) {
+        if (!narrow && !(flags & F_ALLOCATE) && buf && size > 0) {
+            if (err == ERROR_INSUFFICIENT_BUFFER) {
+                size_t copy_w = size - 1;
+                if (copy_w > res.size()) copy_w = res.size();
+                if (copy_w) memcpy(buf, res.data(), copy_w * sizeof(WCHAR));
+                ((WCHAR *)buf)[copy_w] = 0;
+            } else if (!res.empty()) {
+                size_t copy_w = res.size() < size ? res.size() : size;
+                memcpy(buf, res.data(), copy_w * sizeof(WCHAR));
+            }
+        }
+        tt_set_last_error(err);
+        return 0;
+    }
     std::string nres;
     size_t len = res.size();
-    if (narrow) { char *s = tt_w2acp((const WCHAR *)res.c_str(), (int)res.size()); nres = s ? s : ""; free(s); len = nres.size(); }
-    if (!len) { tt_set_last_error(E_NO_WORK); return 0; }
+    if (narrow) {
+        /* FormatMessageA converts via UNICODE_STRING (max 65534 bytes = 32766 WCHARs + NUL). */
+        if (res.size() >= 32767) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+        char *s = tt_w2acp((const WCHAR *)res.c_str(), (int)res.size());
+        nres = s ? s : "";
+        free(s);
+        len = nres.size();
+        if (len >= 32767) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
+    }
+    if (!len) {
+        if (!narrow && !(flags & F_ALLOCATE) && buf && size > 0) ((WCHAR *)buf)[0] = 0;
+        tt_set_last_error(E_NO_WORK);
+        return 0;
+    }
     size_t unit = narrow ? 1 : 2;
     size_t need_chars = 0;
     if (!tt::checked_add(len, (size_t)1, &need_chars)) { tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return 0; }
@@ -467,7 +536,15 @@ DWORD format_message(DWORD flags, const void *src, DWORD id, DWORD lang, void *b
         *(void **)buf = p;
         return (DWORD)len;
     }
-    if (need_chars > size) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
+    if (need_chars > size) {
+        if (!narrow && buf && size > 0) {
+            size_t copy_w = size - 1;
+            if (copy_w) memcpy(buf, res.data(), copy_w * sizeof(WCHAR));
+            ((WCHAR *)buf)[copy_w] = 0;
+        }
+        tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        return 0;
+    }
     if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     memcpy(buf, narrow ? (const void *)nres.c_str() : (const void *)res.c_str(), need_chars * unit);
     return (DWORD)len;
@@ -554,17 +631,18 @@ static WINAPI NTSTATUS tt_RtlFormatMessageEx(LPCWSTR src, ULONG max_width, BOOLE
     if (!tt_safe_wcsnlen(src, 65536, &slen)) return (NTSTATUS)0xC0000005; /* STATUS_ACCESS_VIOLATION */
     std::u16string msg((const char16_t *)src, slen);
     DWORD fm_flags = (ignore_inserts ? 0x200u : 0u) | (is_array ? 0x2000u : 0u);
-    args_t a;
-    const args_t *ap = nullptr;
+    args_t a = { nullptr, nullptr, {}, is_array != 0 };
+    args_t *ap = nullptr;
     if (args) {
         if (is_array) {
             a.slots = (const ULONG_PTR *)args;
+            if (a.slots) ap = &a;
         } else {
             const ULONG_PTR *slots = nullptr;
             if (!tt_probe_read_val((const ULONG_PTR *const *)args, &slots, &pst)) return pst;
-            a.slots = slots;
+            a.va_ptr = (const ULONG_PTR **)args;
+            if (slots) ap = &a;
         }
-        if (a.slots) ap = &a;
     }
     std::u16string res;
     DWORD err = 0;

@@ -957,9 +957,24 @@ static WINAPI BOOL tt_GetVolumeInformationA(LPCSTR root, LPSTR name, DWORD nl, D
 }
 static WINAPI BOOL tt_VerifyVersionInfoA(void *v, DWORD t, ULONGLONG c)
 {
+    if (!v) { tt_set_last_error(160 /* ERROR_BAD_ARGUMENTS */); return FALSE; }
+    struct OSVERSIONINFOEXA_ { DWORD size, major, minor, build, platform; char csd[128]; WORD sp_major, sp_minor, suite; BYTE product, reserved; };
+    struct OSVERSIONINFOEXW_ { DWORD size, major, minor, build, platform; WCHAR csd[128]; WORD sp_major, sp_minor, suite; BYTE product, reserved; };
+    const OSVERSIONINFOEXA_ *a = (const OSVERSIONINFOEXA_ *)v;
+    OSVERSIONINFOEXW_ w = {};
+    w.size = sizeof w;
+    w.major = a->major;
+    w.minor = a->minor;
+    w.build = a->build;
+    w.platform = a->platform;
+    w.sp_major = a->sp_major;
+    w.sp_minor = a->sp_minor;
+    w.suite = a->suite;
+    w.product = a->product;
+    w.reserved = a->reserved;
     typedef BOOL (WINAPI *vvi_t)(void *, DWORD, ULONGLONG);
     static vvi_t f; if (!f) f = (vvi_t)tt_builtin_lookup("kernel32", "VerifyVersionInfoW");
-    return f ? f(v, t, c) : TRUE;   /* the version numbers come before the strings: the W check reads only those */
+    return f ? f(&w, t, c) : TRUE;
 }
 
 TT_EXPORTS("kernel32", profile,

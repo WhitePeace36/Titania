@@ -222,6 +222,9 @@ static bool fd_at_least(int &fd, int top)
     fd = n;
     return true;
 }
+static constexpr uint32_t TT_SPAWN_STD_EXPLICIT = 1024u;
+static constexpr uint32_t TT_INH_HFLAGS_PRESENT = 1u << 26;
+
 void tt_std_handle_adopt(int i, HANDLE h);   /* file.cpp */
 static void job_export_state(const void *data, uint64_t *a, uint64_t *b);
 static tt_object *job_import_state(uint64_t a, uint64_t b);
@@ -708,25 +711,34 @@ void tt_spawn_child_init(void)
         if (efd >= 3) { main_end_fd = fcntl(efd, F_DUPFD_CLOEXEC, crt_count > 16 ? crt_count : 16); close(efd); }
     }
     for (uint32_t i = 0; tt_spawn_info->inherit_off && i < tt_spawn_info->inherit_count; i++, e++) {
-        int ifd = e->type == TT_OBJ_KEY || e->type == TT_OBJ_IOCP ||
-                  (e->type == TT_OBJ_CUSTOM && e->flags == (uint32_t)'J') ||
-                  ((e->type == TT_OBJ_PROCESS || e->type == TT_OBJ_THREAD) && !(e->flags & 16u))
-                  ? -1 : 4 + (int)e->fd_slot;
+        DWORD hflags = (e->flags & TT_INH_HFLAGS_PRESENT) ? ((e->flags >> 24) & 3u) : 1u;
+        tt_inherit_entry ec = *e;
+        ec.flags &= ~(TT_INH_HFLAGS_PRESENT | (3u << 24));
+        int ifd = ec.type == TT_OBJ_KEY || ec.type == TT_OBJ_IOCP ||
+                  (ec.type == TT_OBJ_CUSTOM && ec.flags == (uint32_t)'J') ||
+                  ((ec.type == TT_OBJ_PROCESS || ec.type == TT_OBJ_THREAD) && !(ec.flags & 16u))
+                  ? -1 : 4 + (int)ec.fd_slot;
         if (ifd >= 3 && ifd < crt_count && (crt[sizeof(int) + ifd] & 0x01)) {
             int nfd = fcntl(ifd, F_DUPFD_CLOEXEC, crt_count > 256 ? crt_count : 256);
             if (nfd >= 0) { close(ifd); ifd = nfd; }
         }
         if (ifd >= 0) fcntl(ifd, F_SETFD, FD_CLOEXEC);
-        tt_object *o = tt_object_import(e, ifd, e->path_off ? (const char *)m + e->path_off : NULL);
-        if (!o) TT_TRACE("inherited handle %#x (object type %u) could not be imported\n", e->handle, e->type);
-        else if (!tt_handle_install((HANDLE)(uintptr_t)e->handle, o, 1)) {
-            TT_TRACE("inherited handle %#x: the value is taken already\n", e->handle);
+        tt_object *o = tt_object_import(&ec, ifd, ec.path_off ? (const char *)m + ec.path_off : NULL);
+        if (!o) TT_TRACE("inherited handle %#x (object type %u) could not be imported\n", ec.handle, ec.type);
+        else if (!tt_handle_install((HANDLE)(uintptr_t)ec.handle, o, hflags)) {
+            TT_TRACE("inherited handle %#x: the value is taken already\n", ec.handle);
             tt_object_release(o);
         } else {
-            if (e->pad) tt_handle_set_access((HANDLE)(uintptr_t)e->handle, e->pad);
-            if (tt_spawn_info->flags & TT_SPAWN_HAS_STD)
+            if (ec.pad) tt_handle_set_access((HANDLE)(uintptr_t)ec.handle, ec.pad);
+            if ((tt_spawn_info->flags & TT_SPAWN_HAS_STD) && !(tt_spawn_info->flags & TT_SPAWN_STD_EXPLICIT))
                 for (int s = 0; s < 3; s++)
-                    if (tt_spawn_info->std_inherit[s] == e->handle) tt_std_handle_adopt(s, (HANDLE)(uintptr_t)e->handle);
+                    if (tt_spawn_info->std_inherit[s] == ec.handle) tt_std_handle_adopt(s, (HANDLE)(uintptr_t)ec.handle);
+        }
+    }
+    if (tt_spawn_info->flags & TT_SPAWN_STD_EXPLICIT) {
+        for (int s = 0; s < 3; s++) {
+            uint32_t v = tt_spawn_info->std_inherit[s];
+            tt_std_handle_adopt(s, v == 0xFFFFFFFFu ? INVALID_HANDLE_VALUE : (HANDLE)(uintptr_t)v);
         }
     }
     if (need_crt_fds) {   /* CRT descriptors at their numbers, from the handles just installed */
@@ -1249,6 +1261,8 @@ struct spawn_opts {
     bool proc_suspended = false;
     bool new_group = false;
     bool no_window_or_detached = false;
+    bool detached = false;
+    bool from_ntcup = false;
     bool ctrl_console = true;
     bool use_std_handles = false;
     HANDLE std_handles[3] = { nullptr, nullptr, nullptr };
@@ -1385,6 +1399,22 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     std::vector<int> inh_fds;        /* temporary high copies, one per fd_slot */
     std::string inh_paths;           /* NUL-separated, offsets relative to the table end */
     auto close_inh_fds = [&inh_fds]() { for (int f : inh_fds) close(f); inh_fds.clear(); };
+    auto resolve_std = [](HANDLE sv) -> HANDLE {
+        if (sv == (HANDLE)(LONG_PTR)-10 || sv == (HANDLE)(LONG_PTR)-11 || sv == (HANDLE)(LONG_PTR)-12)
+            return tt_std_handle(-(int)(LONG_PTR)sv - 10);
+        return sv;
+    };
+    auto is_console_std = [](HANDLE h) -> bool {
+        if (!h || h == INVALID_HANDLE_VALUE) return false;
+        tt::Ref o = tt::handle(tt_handle_untag(h), 0);
+        if (!o) return false;
+        if (o->type == TT_OBJ_CUSTOM && o->u.custom.kind == 'C') return true;
+        return o->type == TT_OBJ_FILE && !o->u.file.path && !o->u.file.pipe && o->u.file.fd >= 0 && o->u.file.fd <= 2;
+    };
+    auto in_inh = [&](uint32_t hv) -> bool {
+        for (const tt_inherit_entry &e : inh) if (e.handle == hv) return true;
+        return false;
+    };
     if (opt.inherit) {
         std::vector<HANDLE> hs;
         if (opt.has_handle_list) {
@@ -1402,25 +1432,104 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
                 close_inh_fds();
                 return ERROR_TOO_MANY_OPEN_FILES;
             }
+            e.flags |= TT_INH_HFLAGS_PRESENT | ((tt_handle_flags(h) & 3u) << 24);
             if (!path.empty()) { e.path_off = (uint32_t)inh_paths.size() + 1; inh_paths += path; inh_paths += '\0'; }
             if (fd >= 0) { e.fd_slot = (uint32_t)inh_fds.size(); inh_fds.push_back(fd); }
             inh.push_back(e);
         }
-        /* the std handles the child inherits are its std handles at the same values (Windows: the PEB's StdInput... are
-         * the parent's values, the handles inherited with their attributes; bug: the child made its own handles of fds 0-2) */
-        for (int i = 0; i < 3; i++) {
-            HANDLE sv = opt.use_std_handles ? opt.std_handles[i] : opt.inherit_std_handles ? tt_std_handle(i) : nullptr;
-            if (sv == (HANDLE)(LONG_PTR)-10 || sv == (HANDLE)(LONG_PTR)-11 || sv == (HANDLE)(LONG_PTR)-12) sv = tt_std_handle(-(int)(LONG_PTR)sv - 10);
-            sv = tt_handle_untag(sv);
-            for (tt_inherit_entry &e : inh) if (sv && e.handle == (uint32_t)(uintptr_t)sv) std_inherit[i] = e.handle;
-        }
-        /* the child's dup2s into 3.. (the page, then these, then the end pipe) run in order: none of ours below them */
-        for (int &f : inh_fds)
-            if (!fd_at_least(f, 5 + (int)inh_fds.size())) {
-                close_inh_fds();
-                return ERROR_TOO_MANY_OPEN_FILES;
-            }
     }
+    bool std_explicit = !opt.from_ntcup;
+    int std_fd[3] = { 0, 1, 2 };
+    if (opt.from_ntcup) {
+        if (opt.inherit) {
+            for (int i = 0; i < 3; i++) {
+                HANDLE sv = tt_handle_untag(resolve_std(opt.use_std_handles ? opt.std_handles[i] : opt.inherit_std_handles ? tt_std_handle(i) : nullptr));
+                if (sv && in_inh((uint32_t)(uintptr_t)sv)) std_inherit[i] = (uint32_t)(uintptr_t)sv;
+            }
+        }
+        if (opt.use_std_handles) {
+            std_fd[0] = fd_of(opt.std_handles[0]);
+            std_fd[1] = fd_of(opt.std_handles[1]);
+            std_fd[2] = fd_of(opt.std_handles[2]);
+        } else if (opt.inherit && opt.inherit_std_handles) {
+            for (int i = 0; i < 3; i++) {
+                HANDLE h = tt_std_handle(i);
+                int f = h && (tt_handle_flags(h) & 1 /* HANDLE_FLAG_INHERIT */) ? fd_of(h) : -1;
+                if (f >= 0) std_fd[i] = f;
+            }
+        }
+    } else {
+        /* Win10/11 CreateProcess std-handle inheritance rules */
+        bool is_cui = opt.batch || (opt.subsys == 3 /* IMAGE_SUBSYSTEM_WINDOWS_CUI */);
+        std_fd[0] = std_fd[1] = std_fd[2] = -1;
+        if (opt.use_std_handles) {
+            if (opt.inherit) {
+                for (int i = 0; i < 3; i++) {
+                    HANDLE sv = resolve_std(opt.std_handles[i]);
+                    if (!is_cui && is_console_std(sv)) continue;
+                    if (sv == INVALID_HANDLE_VALUE) { std_inherit[i] = 0xFFFFFFFFu; continue; }
+                    HANDLE usv = tt_handle_untag(sv);
+                    if (!usv) continue;
+                    std_inherit[i] = (uint32_t)(uintptr_t)usv;
+                    if (in_inh(std_inherit[i])) std_fd[i] = fd_of(usv);
+                }
+            }
+        } else if (!opt.detached) {
+            auto export_cui_std = [&](HANDLE usv, uint32_t hv, DWORD *err_out) -> bool {
+                if (in_inh(hv)) return true;
+                if ((intptr_t)usv < 0) return false;
+                tt_inherit_entry e; int fd; std::string path;
+                if (!tt_object_export(usv, &e, &fd, &path)) {
+                    if (fd == -2) *err_out = ERROR_TOO_MANY_OPEN_FILES;
+                    return false;
+                }
+                e.flags |= TT_INH_HFLAGS_PRESENT | ((tt_handle_flags(usv) & 3u) << 24);
+                if (!path.empty()) { e.path_off = (uint32_t)inh_paths.size() + 1; inh_paths += path; inh_paths += '\0'; }
+                if (fd >= 0) { e.fd_slot = (uint32_t)inh_fds.size(); inh_fds.push_back(fd); }
+                inh.push_back(e);
+                return true;
+            };
+            if (opt.inherit) {
+                for (int i = 0; i < 3; i++) {
+                    HANDLE sv = opt.inherit_std_handles ? resolve_std(tt_std_handle(i)) : nullptr;
+                    if (!is_cui && is_console_std(sv)) continue;
+                    if (sv == INVALID_HANDLE_VALUE) { std_inherit[i] = 0xFFFFFFFFu; continue; }
+                    HANDLE usv = tt_handle_untag(sv);
+                    if (!usv) continue;
+                    uint32_t hv = (uint32_t)(uintptr_t)usv;
+                    if (is_cui && !opt.has_handle_list) {
+                        DWORD eerr = 0;
+                        export_cui_std(usv, hv, &eerr);
+                        if (eerr) { close_inh_fds(); return eerr; }
+                    }
+                    std_inherit[i] = hv;
+                    if (in_inh(hv)) std_fd[i] = fd_of(usv);
+                }
+            } else if (is_cui) {
+                /* Win10/11 CUI child without STARTF_USESTDHANDLES and bInheritHandles=FALSE implicitly duplicates valid parent std handles */
+                for (int i = 0; i < 3; i++) {
+                    HANDLE sv = resolve_std(tt_std_handle(i));
+                    if (!sv || sv == INVALID_HANDLE_VALUE) continue;
+                    HANDLE usv = tt_handle_untag(sv);
+                    if (!usv || (intptr_t)usv < 0) continue;
+                    uint32_t hv = (uint32_t)(uintptr_t)usv;
+                    DWORD eerr = 0;
+                    if (!export_cui_std(usv, hv, &eerr)) {
+                        if (eerr) { close_inh_fds(); return eerr; }
+                        continue;
+                    }
+                    std_inherit[i] = hv;
+                    std_fd[i] = fd_of(usv);
+                }
+            }
+        }
+    }
+    /* the child's dup2s into 3.. (the page, then these, then the end pipe) run in order: none of ours below them */
+    for (int &f : inh_fds)
+        if (!fd_at_least(f, 5 + (int)inh_fds.size())) {
+            close_inh_fds();
+            return ERROR_TOO_MANY_OPEN_FILES;
+        }
 
     /* the shared page */
     uint32_t hdr = (sizeof(tt_spawn_shared) + 15) & ~15u;
@@ -1479,7 +1588,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
     if (opt.new_group || tt_ctrl_c_ignored()) sh->flags |= TT_SPAWN_CTRL_C_OFF;
     if (opt.no_window_or_detached) sh->flags |= TT_SPAWN_NO_CONSOLE;
     memcpy(sh->std_inherit, std_inherit, sizeof std_inherit);
-    sh->flags |= TT_SPAWN_HAS_STD;
+    sh->flags |= TT_SPAWN_HAS_STD | (std_explicit ? TT_SPAWN_STD_EXPLICIT : 0u);
     uint32_t paths_base = inh_off + (uint32_t)(inh.size() * sizeof(tt_inherit_entry));
     for (tt_inherit_entry &e : inh) if (e.path_off) e.path_off = paths_base + e.path_off - 1;
     if (!inh.empty()) memcpy((BYTE *)sh + inh_off, inh.data(), inh.size() * sizeof(tt_inherit_entry));
@@ -1523,17 +1632,7 @@ static DWORD spawn_child(spawn_opts &opt, PROCESS_INFORMATION_ *pi)
 
     /* descriptors: 0-2, the shared page at 3, inherited objects at 4.., nothing else */
     posix_spawn_file_actions_t fa; posix_spawn_file_actions_init(&fa);
-    int std_fd[3] = { 0, 1, 2 }, std_tmp[3] = { -1, -1, -1 };
-    if (opt.use_std_handles) {
-        std_fd[0] = fd_of(opt.std_handles[0]);
-        std_fd[1] = fd_of(opt.std_handles[1]);
-        std_fd[2] = fd_of(opt.std_handles[2]);
-    } else if (opt.inherit && opt.inherit_std_handles)   /* the parent's current std handles (SetStdHandle), when the child inherits them */
-        for (int i = 0; i < 3; i++) {
-            HANDLE h = tt_std_handle(i);
-            int f = h && (tt_handle_flags(h) & 1 /* HANDLE_FLAG_INHERIT */) ? fd_of(h) : -1;
-            if (f >= 0) std_fd[i] = f;
-        }
+    int std_tmp[3] = { -1, -1, -1 };
     /* the dup2s run in order: a source among 0-2 that an earlier one overwrites goes through a copy */
     for (int i = 0; i < 3; i++)
         if (std_fd[i] >= 0 && std_fd[i] < 3 && std_fd[i] != i && (std_tmp[i] = fcntl(std_fd[i], F_DUPFD_CLOEXEC, 3)) >= 0) std_fd[i] = std_tmp[i];
@@ -1745,11 +1844,11 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     opt.inherit = inherit != 0;
     std::vector<HANDLE> job_list;
     if ((flags & 0x80000 /* EXTENDED_STARTUPINFO_PRESENT */) && si && si->cb >= sizeof(STARTUPINFOW_) + sizeof(void *)) {
-        struct attr_entry_ { DWORD_PTR attr; void *value; SIZE_T size; };
-        struct attr_list_ { DWORD count, used; attr_entry_ a[1]; };
+        struct attr_entry_ { DWORD_PTR attr; SIZE_T size; void *value; };
+        struct attr_list_ { DWORD mask, size, count, pad; DWORD_PTR unk; attr_entry_ a[1]; };
         const attr_list_ *al = *(attr_list_ *const *)((const BYTE *)si + sizeof(STARTUPINFOW_));   /* STARTUPINFOEX.lpAttributeList */
-        if (al && tt_mem_readable(al, sizeof(DWORD) * 2)) {
-            DWORD used = al->used;
+        if (al && tt_mem_readable(al, offsetof(attr_list_, a))) {
+            DWORD used = al->count;
             if (used <= 64 && (!used || tt_mem_readable(al->a, used * sizeof(attr_entry_)))) {
                 for (DWORD i = 0; i < used; i++) {
                     if (al->a[i].attr == 0x20002 /* PROC_THREAD_ATTRIBUTE_HANDLE_LIST */) {
@@ -1788,6 +1887,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
     opt.suspended = (flags & 0x4 /* CREATE_SUSPENDED */) != 0;
     opt.new_group = (flags & 0x200 /* CREATE_NEW_PROCESS_GROUP */) != 0;
     opt.no_window_or_detached = (flags & (0x08000000 /* CREATE_NO_WINDOW */ | 0x8 /* DETACHED_PROCESS */)) != 0;
+    opt.detached = (flags & 0x8 /* DETACHED_PROCESS */) != 0;
     opt.ctrl_console = !(flags & (0x8 /* DETACHED_PROCESS */ | 0x10 /* CREATE_NEW_CONSOLE */));
     opt.debug_flags = flags & 3;
     if (si && tt_mem_readable(si, sizeof *si)) {
@@ -4099,6 +4199,7 @@ static WINAPI NTSTATUS tt_NtCreateUserProcess(
         opt.std_handles[1] = pp.StandardOutput;
         opt.std_handles[2] = pp.StandardError;
     }
+    opt.from_ntcup = true;
     opt.inherit_std_handles = std_handle_state != 0;
     if (!pp_runtime.empty()) {
         opt.reserved2 = pp_runtime.data();

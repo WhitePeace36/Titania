@@ -61,7 +61,7 @@ struct sxs_surrogate { GUID clsid; ULONG roster = 1; std::vector<BYTE> data; uin
 struct sxs_wndclass { std::string orig, low, redir, dll; ULONG roster = 1; };
 struct sxs_typelib { GUID tlbid; std::string dll, helpdir; WORD langid = 0, flags = 0, major = 0, minor = 0; ULONG roster = 1; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_wc_loc { uint32_t off = 0, len = 0; ULONG roster = 1; };
-struct sxs_asm_info { std::string encoded_id, manifest_win, dir_win; ULONG file_count = 0; uint32_t sec_off = 0, sec_len = 0; };
+struct sxs_asm_info { std::string encoded_id, manifest_win, dir_win; ULONG file_count = 0; std::vector<std::string> files; uint32_t sec_off = 0, sec_len = 0; };
 struct sxs_set {
     bool resolved = false;
     std::string root_manifest_win, app_dir_win;
@@ -1019,6 +1019,7 @@ static void manifest_com(sxs_set &set, const char *xml, size_t len, const std::s
                 std::string dll = attr(f, "name");
                 if (dll.empty() || !path_safe(dll)) continue;
                 info.file_count++;
+                info.files.push_back(dll);
                 if (is_own) set.own_files.push_back(lower(dll.c_str()));
                 GUID g;
                 for (const xmlNode *c = child_el(f, "comClass"); c; c = child_el(f, "comClass", c))
@@ -1448,7 +1449,8 @@ static void resolve_set(sxs_set &set, const char *xml, size_t len, const std::st
     set.root_manifest_win = root_manifest_win;
     set.app_dir_win = !root_manifest_win.empty() ? win_dir_of(root_manifest_win) : unix_to_win_str(app_dir);
     if (!set.app_dir_win.empty() && set.app_dir_win.back() != '\\') set.app_dir_win += '\\';
-    manifest_com(set, xml, len, app_dir, true, 1, set.root_manifest_win, set.app_dir_win);
+    if (xml && len)
+        manifest_com(set, xml, len, app_dir, true, 1, set.root_manifest_win, "");
     for (const sxs_identity &dep : manifest_deps(xml, len)) {
         sxs_asm a;
         if (resolve_dep(dep, app_dir, a)) {
@@ -1900,7 +1902,7 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
         ULONG asm_count = 0;
         pthread_mutex_lock(&sxs_lock);
         const sxs_set *set = c ? &ctx_sxs(c) : (tt_main_module ? &process_sxs() : nullptr);
-        if (set) {
+        if (set && (c || !set->asm_infos.empty() || !set->root_manifest_win.empty())) {
             rm = set->root_manifest_win;
             ad = set->app_dir_win;
             asm_count = (ULONG)set->asm_infos.size();
@@ -1988,6 +1990,46 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
             memcpy(tail, w_ad.data(), w_ad.size() * sizeof(WCHAR));
         }
         memcpy(buf, &info, sizeof info);
+        ctx_release(c);
+        return TRUE;
+    }
+    if (cls == 4) {   /* FileInformationInAssemblyOfAssemblyInActivationContext */
+        struct QUERY_INDEX_ { ULONG asm_idx, file_idx; };
+        struct FILE_DETAILED_INFO_ { DWORD ulFlags, ulFilenameLength, ulPathLength; LPCWSTR lpFileName, lpFilePath; };
+        if (!sub) { ctx_release(c); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        if (!tt_mem_readable(sub, sizeof(QUERY_INDEX_))) { ctx_release(c); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        QUERY_INDEX_ q = {};
+        memcpy(&q, sub, sizeof q);
+        std::string fname;
+        bool ok = false;
+        pthread_mutex_lock(&sxs_lock);
+        const sxs_set *set = c ? &ctx_sxs(c) : (tt_main_module ? &process_sxs() : nullptr);
+        if (set && q.asm_idx < set->asm_infos.size() && q.file_idx < set->asm_infos[q.asm_idx].files.size()) {
+            fname = set->asm_infos[q.asm_idx].files[q.file_idx];
+            ok = true;
+        }
+        pthread_mutex_unlock(&sxs_lock);
+        if (!ok) { ctx_release(c); tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        std::vector<WCHAR> w_fn = to_u16(fname);
+        SIZE_T need = sizeof(FILE_DETAILED_INFO_) + w_fn.size() * sizeof(WCHAR);
+        if (!buf || size < need) {
+            if (written) *written = need;
+            ctx_release(c);
+            tt_set_last_error(ERROR_INSUFFICIENT_BUFFER);
+            return FALSE;
+        }
+        if (!tt_mem_writable(buf, need)) { ctx_release(c); tt_set_last_error(998 /* ERROR_NOACCESS */); return FALSE; }
+        memset(buf, 0, need);
+        FILE_DETAILED_INFO_ info = {};
+        info.ulFlags = 2;
+        if (!w_fn.empty()) {
+            info.ulFilenameLength = (DWORD)((w_fn.size() - 1) * sizeof(WCHAR));
+            BYTE *tail = (BYTE *)buf + sizeof(FILE_DETAILED_INFO_);
+            info.lpFileName = (LPCWSTR)tail;
+            memcpy(tail, w_fn.data(), w_fn.size() * sizeof(WCHAR));
+        }
+        memcpy(buf, &info, sizeof info);
+        if (written) *written = 0;   /* Win11: class 4 writes 0 to *lpWrittenOrRequired on success */
         ctx_release(c);
         return TRUE;
     }

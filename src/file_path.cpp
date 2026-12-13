@@ -497,7 +497,7 @@ typedef DWORD (WINAPI *copy_progress_t)(LARGE_INTEGER_ total, LARGE_INTEGER_ don
                                         DWORD stream, DWORD reason, HANDLE src, HANDLE dst, void *data);
 static BOOL copy_file(const char *a, const char *b, DWORD flags, copy_progress_t progress, void *data, BOOL *cancel)
 {
-    if (!a || !b) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (!a || !b) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return FALSE; }
     HANDLE h1 = create_file(a, GENERIC_READ, 7, OPEN_EXISTING, 0);
     if (h1 == INVALID_HANDLE_VALUE) return FALSE;
     tt::Ref s = tt::handle(h1, TT_OBJ_FILE);
@@ -1035,8 +1035,17 @@ typedef struct {
 } DISK_SPACE_INFORMATION_;
 static WINAPI LONG tt_GetDiskSpaceInformationW(LPCWSTR p, DISK_SPACE_INFORMATION_ *info)
 {
-    if (!p || !info) return (LONG)0x80070057;   /* E_INVALIDARG */
-    char *a = tt_w2u(p, -1); char *u = a && *a ? tt_win_to_unix(a) : NULL; free(a);
+    if (!info) return (LONG)0xD000000Du;   /* HRESULT_FROM_NT(STATUS_INVALID_PARAMETER) */
+    char *u = nullptr;
+    if (!p) {
+        char *cwd = tt_cwd_get();
+        u = cwd ? tt_win_to_unix(cwd) : NULL;
+        free(cwd);
+    } else {
+        char *a = tt_w2u(p, -1);
+        u = a && *a ? tt_win_to_unix(a) : NULL;
+        free(a);
+    }
     struct statvfs s;
     int r = u ? statvfs(u, &s) : (errno = ENOENT, -1);
     DWORD err = r ? (u ? tt_path_error(u, errno) : ERROR_PATH_NOT_FOUND) : 0;
@@ -1088,8 +1097,22 @@ static __attribute__((noinline)) bool volume_root(LPCWSTR r, int *drive)
     if (!letter) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
     *drive = (p[0] | 0x20) - 'a';
     if (!drive_present(*drive)) { tt_set_last_error(ERROR_PATH_NOT_FOUND); return false; }
-    if (p[2] != '\\' && p[2] != '/') { tt_set_last_error(p[2] ? 144 /* ERROR_DIR_NOT_ROOT */ : 123 /* ERROR_INVALID_NAME */); return false; }
+    if (!p[2]) {
+        /* Drive-relative "X:": resolve via GetFullPathNameW (per-drive current directory =X: or cwd);
+         * succeeds on Windows iff the resolved directory is the volume root "X:\". */
+        WCHAR full[MAX_PATH * 4];
+        DWORD fn = tt_GetFullPathNameW(p, MAX_PATH * 4, full, NULL);
+        if (fn == 3 && ((full[0] | 0x20) == (p[0] | 0x20)) && full[1] == ':' && full[2] == '\\') return true;
+        tt_set_last_error(123 /* ERROR_INVALID_NAME */);
+        return false;
+    }
+    if (p[2] != '\\' && p[2] != '/') { tt_set_last_error(144 /* ERROR_DIR_NOT_ROOT */); return false; }
     if (p[3]) {
+        size_t plen = tt_wcslen(p);
+        if (p[plen - 1] != '\\' && p[plen - 1] != '/') {
+            tt_set_last_error(123 /* ERROR_INVALID_NAME */);
+            return false;
+        }
         char *u = tt_w2u(p, -1); char *ux = tt_win_to_unix(u); free(u);
         struct stat st; bool exists = ux && !stat(ux, &st); free(ux);
         tt_set_last_error(exists ? 144 /* ERROR_DIR_NOT_ROOT */ : ERROR_PATH_NOT_FOUND);

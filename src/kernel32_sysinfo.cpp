@@ -159,13 +159,18 @@ static NTSTATUS verify_version(const OSVERSIONINFOEXW_ *v, DWORD types, ULONGLON
     bool ok = true;
     /* the tuple: bits 1 (MAJOR), 0 (MINOR), 5 (SERVICEPACKMAJOR), 4 (SERVICEPACKMINOR).
      * While fields match under VER_EQUAL, advance to the next named field's own condition;
-     * the first non-VER_EQUAL condition becomes sticky for the rest of the tuple. */
+     * the first non-VER_EQUAL condition becomes sticky for the rest of the tuple.
+     * On Windows, if any lower tuple field is in `types` and `mask` has a non-zero condition
+     * for VER_MAJORVERSION, major is also compared first. */
     static const int order[4] = { 1, 0, 5, 4 };
+    const bool tuple_any = (types & 0x33u) != 0;
     int op = 0;
     bool decided = false;
     for (int k = 0; k < 4 && ok; k++) {
         int bit = order[k];
-        if (!(types >> bit & 1)) continue;
+        if (!(types >> bit & 1)) {
+            if (!(k == 0 && tuple_any && cond(1) != 0)) continue;
+        }
         int c = op ? op : cond(bit);
         if (c < 1 || c > 5) { ok = false; break; }
         uint64_t hv = k == 0 ? have_major : k == 1 ? have_minor : 0;
@@ -654,6 +659,8 @@ static WINAPI BOOL tt_GetThreadTimes(HANDLE h, FILETIME *c, FILETIME *e, FILETIM
     else {
         tt::Ref o = tt::handle(h, TT_OBJ_THREAD);
         if (!o) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+        DWORD acc = tt_handle_access(h);
+        if (acc && !(acc & 0x840u /* THREAD_QUERY_(LIMITED_)INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
         if (tt_thread_obj_remote(o.get())) {   /* a child's primary thread: its task in that process */
             uint64_t ut = 0, kt = 0, start = 0;
             DWORD rtid = tt_rthread_tid(o.get());

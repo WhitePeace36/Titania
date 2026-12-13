@@ -1998,8 +1998,14 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
 }
 static WINAPI BOOL tt_GetThreadPriorityBoost(HANDLE h, BOOL *disabled)
 {
-    if (!thread_from_handle_ok(h) || !disabled) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
-    *disabled = FALSE;
+    tt::Ref href; tt_thread *t = thread_from_handle(h, href);
+    if (!t || !disabled) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
+    if (h != (HANDLE)(LONG_PTR)-2) {
+        DWORD a = tt_handle_access(h);
+        if (a && !(a & 0x40u /* THREAD_QUERY_INFORMATION */)) { tt_set_last_error(ERROR_ACCESS_DENIED); return FALSE; }
+    }
+    extern bool tt_thread_boost_get(const tt_thread *t);
+    *disabled = tt_thread_boost_get(t) ? TRUE : FALSE;
     return TRUE;
 }
 /* GetThreadContext/SetThreadContext for another thread: its saved registers while suspended

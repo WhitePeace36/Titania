@@ -147,33 +147,87 @@ static WINAPI DWORD tt_GetMaximumProcessorCount(WORD group) { return group == 0 
 struct PROCESSOR_NUMBER_ { WORD Group; BYTE Number, Reserved; };
 static WINAPI void tt_GetCurrentProcessorNumberEx(PROCESSOR_NUMBER_ *p) { if (p && tt_mem_writable(p, sizeof *p)) { int c = sched_getcpu(); p->Group = 0; p->Number = (BYTE)(c < 0 ? 0 : c); p->Reserved = 0; } }
 
-/* ProcThreadAttributeList: an opaque buffer the caller allocates; CreateProcess reads it */
-struct attr_list { DWORD count, used; struct { DWORD_PTR attr; void *value; SIZE_T size; } a[1]; };
+/* ProcThreadAttributeList: Win11 ABI layout (shared with spawn.cpp CreateProcess). */
+struct proc_thread_attr_ { DWORD_PTR attr; SIZE_T size; void *value; };
+struct attr_list { DWORD mask, size, count, pad; DWORD_PTR unk; proc_thread_attr_ a[1]; };
 static WINAPI BOOL tt_InitializeProcThreadAttributeList(attr_list *l, DWORD count, DWORD flags, SIZE_T *size)
 {
-    SIZE_T need = sizeof(attr_list) + (count ? count - 1 : 0) * sizeof(attr_list::a[0]);
-    if (flags || !size) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    if (flags || !size || count > (SIZE_MAX - offsetof(attr_list, a)) / sizeof(proc_thread_attr_))
+        return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    SIZE_T need = offsetof(attr_list, a) + (SIZE_T)count * sizeof(proc_thread_attr_);
     if (!l || *size < need) { *size = need; return set_error_ret(ERROR_INSUFFICIENT_BUFFER, FALSE); }
-    l->count = count; l->used = 0;
+    l->mask = 0; l->size = count; l->count = 0; l->pad = 0; l->unk = 0;
     return TRUE;
 }
 static WINAPI BOOL tt_UpdateProcThreadAttribute(attr_list *l, DWORD flags, DWORD_PTR attr, void *value, SIZE_T size, void *prev, SIZE_T *ret)
 {
-    if (!l || flags || prev || ret || !tt_mem_writable(l, sizeof(DWORD) * 2))
+    if (!l || flags || prev || ret || !tt_mem_writable(l, offsetof(attr_list, a)))
         return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
-    if (l->used >= l->count) return set_error_ret(31 /* ERROR_GEN_FAILURE */, FALSE);
-    if (attr == 0x20002u /* PROC_THREAD_ATTRIBUTE_HANDLE_LIST */ || attr == 0x2000Du /* PROC_THREAD_ATTRIBUTE_JOB_LIST */) {
-        if (!size || (size % sizeof(HANDLE)) != 0) return set_error_ret(24 /* ERROR_BAD_LENGTH */, FALSE);
-        if (!value) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+    bool known = true, bad_len = false;
+    switch (attr) {
+    case 0x00020000u /* PARENT_PROCESS */:
+    case 0x00020016u /* PSEUDOCONSOLE */:
+        bad_len = (size != sizeof(HANDLE));
+        break;
+    case 0x00020002u /* HANDLE_LIST */:
+    case 0x0002000Du /* JOB_LIST */:
+        if (!size || (size % sizeof(HANDLE)) != 0) bad_len = true;
+        else if (!value) return set_error_ret(ERROR_INVALID_PARAMETER, FALSE);
+        break;
+    case 0x00030003u /* GROUP_AFFINITY */:
+        bad_len = (size != sizeof(GROUP_AFFINITY_));
+        break;
+    case 0x00020004u /* PREFERRED_NODE */:
+    case 0x00020019u /* MACHINE_TYPE */:
+        bad_len = (size != sizeof(WORD));
+        break;
+    case 0x00030005u /* IDEAL_PROCESSOR */:
+        bad_len = (size != sizeof(PROCESSOR_NUMBER_));
+        break;
+    case 0x00060006u /* UMS_THREAD */:
+        bad_len = (size != sizeof(void *));
+        break;
+    case 0x00020007u /* MITIGATION_POLICY */:
+    case 0x00020018u /* MITIGATION_AUDIT_POLICY */:
+        bad_len = (size != 4 && size != 8 && size != 16);
+        break;
+    case 0x00020009u /* SECURITY_CAPABILITIES */:
+        bad_len = (size != 2 * sizeof(void *) + 2 * sizeof(DWORD));
+        break;
+    case 0x0002000Bu /* PROTECTION_LEVEL */:
+    case 0x0002000Eu /* CHILD_PROCESS_POLICY */:
+    case 0x0002000Fu /* ALL_APPLICATION_PACKAGES_POLICY */:
+    case 0x00020012u /* DESKTOP_APP_POLICY */:
+    case 0x0002001Au /* COMPONENT_FILTER */:
+        bad_len = (size != sizeof(DWORD));
+        break;
+    case 0x00020010u /* WIN32K_FILTER */:
+        bad_len = (size != sizeof(void *) * 2);
+        break;
+    case 0x0002001Bu /* ENABLE_OPTIONAL_XSTATE_FEATURES */:
+        bad_len = (size != sizeof(ULONGLONG));
+        break;
+    default:
+        known = false;
+        break;
     }
-    l->a[l->used].attr = attr; l->a[l->used].value = value; l->a[l->used].size = size; l->used++;
+    if (!known) return set_error_ret(ERROR_NOT_SUPPORTED, FALSE);
+    if (bad_len) return set_error_ret(24 /* ERROR_BAD_LENGTH */, FALSE);
+    DWORD bit = 1u << (attr & 0x1Fu);
+    if (l->mask & bit) return set_error_ret(698 /* ERROR_OBJECT_NAME_EXISTS */, FALSE);
+    if (l->count >= l->size) return set_error_ret(31 /* ERROR_GEN_FAILURE */, FALSE);
+    if (!tt_mem_writable(&l->a[l->count], sizeof(proc_thread_attr_)))
+        return set_error_ret(998 /* ERROR_NOACCESS */, FALSE);
+    l->a[l->count].attr = attr; l->a[l->count].size = size; l->a[l->count].value = value;
+    l->mask |= bit;
+    l->count++;
     return TRUE;
 }
 static WINAPI void tt_DeleteProcThreadAttributeList(attr_list *l)
 {
-    if (!l || !tt_mem_writable(l, sizeof(DWORD) * 2)) return;
+    if (!l || !tt_mem_writable(l, offsetof(attr_list, a))) return;
+    l->mask = 0;
     l->count = 0;
-    l->used = 0;
 }
 
 /* power requests: a count per type (PowerRequestDisplayRequired, -SystemRequired, -AwayModeRequired, -ExecutionRequired);
@@ -3283,7 +3337,33 @@ static __attribute__((noinline)) WINAPI void *resolve_nt_create_thread_ex(void *
 /* Current or another same-architecture Titania process (via NtCreateThreadEx -> hbroker). */
 static WINAPI HANDLE tt_CreateRemoteThreadEx(HANDLE p, void *sa, SIZE_T stack, void *start, void *param, DWORD flags, void *attrs, DWORD *tid)
 {
-    (void)attrs;
+    bool has_gaff = false;
+    GROUP_AFFINITY_ gaff = {};
+    if (attrs) {
+        const attr_list *al = (const attr_list *)attrs;
+        if (!tt_mem_readable(al, offsetof(attr_list, a))) { tt_set_last_error(ERROR_INVALID_PARAMETER); return NULL; }
+        DWORD cnt = al->count;
+        if (cnt > 64 || (cnt && !tt_mem_readable(al->a, cnt * sizeof(proc_thread_attr_)))) {
+            tt_set_last_error(ERROR_INVALID_PARAMETER);
+            return NULL;
+        }
+        for (DWORD i = 0; i < cnt; i++) {
+            if (al->a[i].attr == 0x00030003u /* PROC_THREAD_ATTRIBUTE_GROUP_AFFINITY */) {
+                if (al->a[i].size != sizeof(GROUP_AFFINITY_) || !al->a[i].value || !tt_mem_readable(al->a[i].value, sizeof(GROUP_AFFINITY_))) {
+                    tt_set_last_error(ERROR_INVALID_PARAMETER);
+                    return NULL;
+                }
+                memcpy(&gaff, al->a[i].value, sizeof gaff);
+                int ncpu = tt_ncpus();
+                ULONG_PTR smask = ncpu >= (int)(8 * sizeof(ULONG_PTR)) ? ~(ULONG_PTR)0 : (((ULONG_PTR)1 << ncpu) - 1);
+                if (gaff.Group || gaff.Reserved[0] || gaff.Reserved[1] || gaff.Reserved[2] || (gaff.Mask & ~smask)) {
+                    tt_set_last_error(ERROR_INVALID_PARAMETER);
+                    return NULL;
+                }
+                has_gaff = true;
+            }
+        }
+    }
     struct sec_attr_ { DWORD len; void *sd; BOOL inherit; };
     struct oa_ { ULONG len; HANDLE root; void *name; ULONG attrs; void *sd, *sqos; };
     struct cid_ { HANDLE proc, thr; };
@@ -3317,7 +3397,8 @@ static WINAPI HANDLE tt_CreateRemoteThreadEx(HANDLE p, void *sa, SIZE_T stack, v
         sc->al.a[0].ret = NULL;
         alp = &sc->al;
     }
-    ULONG nt_flags = (flags & 4u /* CREATE_SUSPENDED */) ? 1u : 0u;
+    bool need_resume = has_gaff && gaff.Mask && !(flags & 4u /* CREATE_SUSPENDED */);
+    ULONG nt_flags = ((flags & 4u /* CREATE_SUSPENDED */) || need_resume) ? 1u : 0u;
     SIZE_T commit = (flags & 0x10000u /* STACK_SIZE_PARAM_IS_A_RESERVATION */) ? 0 : stack;
     SIZE_T reserve = (flags & 0x10000u) ? stack : 0;
     NTSTATUS st = ((nt_cte_t)fn)(&sc->h, 0x1FFFFFu /* THREAD_ALL_ACCESS */, oap, p, start, param, nt_flags, 0, commit, reserve, alp);
@@ -3329,6 +3410,16 @@ static WINAPI HANDLE tt_CreateRemoteThreadEx(HANDLE p, void *sa, SIZE_T stack, v
         static void *conv_slot_; conv_t const conv = (conv_t)tt_cached_builtin(&conv_slot_, "ntdll", "RtlNtStatusToDosError");
         tt_set_last_error(conv(st));
         return NULL;
+    }
+    if (has_gaff && gaff.Mask) {
+        typedef BOOL (WINAPI *stga_t)(HANDLE, const GROUP_AFFINITY_ *, GROUP_AFFINITY_ *);
+        typedef DWORD (WINAPI *res_t)(HANDLE);
+        auto stga = (stga_t)tt_builtin_lookup("kernel32", "SetThreadGroupAffinity");
+        if (stga) stga(h, &gaff, NULL);
+        if (need_resume) {
+            auto res = (res_t)tt_builtin_lookup("kernel32", "ResumeThread");
+            if (res) res(h);
+        }
     }
     if (tid) *tid = (DWORD)(ULONG_PTR)thr_id;
     return h;
