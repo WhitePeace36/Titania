@@ -5016,7 +5016,6 @@ void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned
                     int n = 0;
                     uintptr_t cur = start;
                     while (cur < end && n < 24) {
-                        if (!tt_mem_readable((const void *)cur, 1)) break;
                         size_t chunk = std::min<size_t>(sizeof trace_exit_teb_copy, end - cur);
                         size_t to_page = 0x1000 - (cur & 0xFFF);
                         if (chunk > to_page) chunk = to_page;
@@ -5054,7 +5053,8 @@ void tt_trace_exit(const char *what, const void *caller, const void *h, unsigned
                     uintptr_t p = (hi - 1) & ~(uintptr_t)0xFFF;
                     for (;;) {
                         uintptr_t probe = p < limit ? limit : p;
-                        if (!tt_mem_readable((const void *)probe, 1)) break;
+                        uint8_t b;
+                        if (!self_read((const void *)probe, &b, 1)) break;
                         top_lo = probe;
                         if (probe <= limit || p < 0x1000) break;
                         p -= 0x1000;
