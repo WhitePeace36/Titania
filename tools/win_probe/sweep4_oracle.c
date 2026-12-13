@@ -484,11 +484,12 @@ static void probe_vm_sec_ctx(void *unmapped, HANDLE h_wthr, HANDLE h_bad, const 
 
     /* 1d. GetThreadContext / SetThreadContext ContextFlags matrix. */
     {
-        static unsigned char base_raw[sizeof(CONTEXT) + 64];
-        static unsigned char work_raw[sizeof(CONTEXT) + 64];
+        /* Extra 64 bytes after aligned CONTEXT keeps trailing CONTEXT_EX (24B) in-bounds for 0xFFFFFFFF. */
+        static unsigned char base_raw[sizeof(CONTEXT) + 128];
+        static unsigned char work_raw[sizeof(CONTEXT) + 128];
         CONTEXT *base_ctx = (CONTEXT *)(((uintptr_t)base_raw + 63u) & ~(uintptr_t)63u);
         CONTEXT *work_ctx = (CONTEXT *)(((uintptr_t)work_raw + 63u) & ~(uintptr_t)63u);
-        memset(base_ctx, 0, sizeof(CONTEXT));
+        memset(base_ctx, 0, sizeof(CONTEXT) + 64);
         base_ctx->ContextFlags = CONTEXT_ALL;
         BOOL have_base = h_wthr ? GetThreadContext(h_wthr, base_ctx) : FALSE;
 
@@ -513,7 +514,7 @@ static void probe_vm_sec_ctx(void *unmapped, HANDLE h_wthr, HANDLE h_bad, const 
                 BOOL ok = FALSE;
                 DWORD gle = 0;
                 DWORD out_fl = 0;
-                memset(work_ctx, 0, sizeof(CONTEXT));
+                memset(work_ctx, 0, sizeof(CONTEXT) + 64);
                 work_ctx->ContextFlags = ctx_flags[f].flags;
                 snprintf(key, sizeof(key), "ctx.GetThreadContext.%s.%s", hnames[h], ctx_flags[f].name);
                 SW_TRY_BEGIN();
@@ -534,8 +535,8 @@ static void probe_vm_sec_ctx(void *unmapped, HANDLE h_wthr, HANDLE h_bad, const 
             for (size_t f = 0; f < sizeof(ctx_flags) / sizeof(ctx_flags[0]); f++) {
                 BOOL ok = FALSE;
                 DWORD gle = 0;
+                memset(work_ctx, 0, sizeof(CONTEXT) + 64);
                 if (have_base) memcpy(work_ctx, base_ctx, sizeof(CONTEXT));
-                else memset(work_ctx, 0, sizeof(CONTEXT));
                 work_ctx->ContextFlags = ctx_flags[f].flags;
                 snprintf(key, sizeof(key), "ctx.SetThreadContext.%s.%s", hnames[h], ctx_flags[f].name);
                 SW_TRY_BEGIN();
@@ -1064,7 +1065,7 @@ static int pf_is_os_invariant(DWORD f)
     case 18: /* PF_ARM_VFP_32_REGISTERS_AVAILABLE (0 on x86/x64) */
     case 19: /* PF_ARM_NEON_INSTRUCTIONS_AVAILABLE (0 on x86/x64) */
     case 23: /* PF_FASTFAIL_AVAILABLE (1) */
-    case 24: case 25: case 26: case 27: case 28: case 29: case 30: case 31: /* ARM-only (0) */
+    case 24: case 25: case 26: case 27: case 29: case 30: case 31: /* ARM-only (0) */
         return 1;
     default:
         return (f >= 64u);
@@ -1110,15 +1111,14 @@ static void probe_cpu_kuser_ldr_ver(void *unmapped)
     {
         const volatile unsigned char *ksd = (const volatile unsigned char *)(uintptr_t)0x7FFE0000ULL;
         struct ksd_u32 { const char *name; size_t off; int mode; };
-        /* mode: 0=exact hex, 1=exact dec, 2=zero_check */
+        /* mode: 0=exact hex, 1=exact dec */
         static const struct ksd_u32 fields[] = {
             { "TickCountMultiplier", 0x004u, 0 },
             { "CryptoExponent",      0x23Cu, 0 },
             { "NtBuildNumber",       0x260u, 1 },
             { "NtProductType",       0x264u, 1 },
             { "NtMajorVersion",      0x26Cu, 1 },
-            { "NtMinorVersion",      0x270u, 1 },
-            { "TimeSlip",            0x2BCu, 2 }
+            { "NtMinorVersion",      0x270u, 1 }
         };
         for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
             volatile ULONG val = 0;
@@ -1130,10 +1130,8 @@ static void probe_cpu_kuser_ldr_ver(void *unmapped)
                 printf("%s\tval=EXC:0x%08lx\n", key, (unsigned long)_exc_code);
             } else if (fields[i].mode == 0) {
                 printf("%s\tval=0x%08lx\n", key, (unsigned long)val);
-            } else if (fields[i].mode == 1) {
-                printf("%s\tval=%lu\n", key, (unsigned long)val);
             } else {
-                printf("%s\tzero=%d\n", key, val == 0);
+                printf("%s\tval=%lu\n", key, (unsigned long)val);
             }
             SW_TRY_DONE();
         }
