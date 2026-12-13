@@ -979,32 +979,37 @@ static void probe_pass30_misc(void)
                  (unsigned long)(uint32_t)r_null, memcmp(&g, &z, sizeof(GUID)) == 0);
     PROBE_END();
 
-    PROBE_BEGIN("p30.nt.process_cookie_remote");
+    {
         WCHAR exe_path[MAX_PATH];
         STARTUPINFOW si;
         PROCESS_INFORMATION pi;
         memset(&si, 0, sizeof(si));
         si.cb = sizeof(si);
         memset(&pi, 0, sizeof(pi));
-        NTSTATUS st_rem = (NTSTATUS)P30_MISSING, st_self = (NTSTATUS)P30_MISSING;
-        ULONG c_self = 0, c_rem = 0x55AA55AAu, rl_self = 0, rl_rem = 99;
-        if (pQIP) {
-            st_self = pQIP(GetCurrentProcess(), 36u /* ProcessCookie */, &c_self, sizeof(c_self), &rl_self);
-            if (GetModuleFileNameW(NULL, exe_path, MAX_PATH) > 0 &&
-                CreateProcessW(exe_path, NULL, NULL, NULL, FALSE,
-                               CREATE_SUSPENDED | CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-                st_rem = pQIP(pi.hProcess, 36u /* ProcessCookie */, &c_rem, sizeof(c_rem), &rl_rem);
-                TerminateProcess(pi.hProcess, 0);
-                WaitForSingleObject(pi.hProcess, 2000);
-                CloseHandle(pi.hThread);
-                CloseHandle(pi.hProcess);
+        BOOL spawned = (pQIP && GetModuleFileNameW(NULL, exe_path, MAX_PATH) > 0 &&
+                        CreateProcessW(exe_path, NULL, NULL, NULL, FALSE,
+                                       CREATE_SUSPENDED | CREATE_NO_WINDOW, NULL, NULL, &si, &pi));
+        PROBE_BEGIN("p30.nt.process_cookie_remote");
+            NTSTATUS st_rem = (NTSTATUS)P30_MISSING, st_self = (NTSTATUS)P30_MISSING;
+            ULONG c_self = 0, c_rem = 0x55AA55AAu, rl_self = 0, rl_rem = 99;
+            if (pQIP) {
+                st_self = pQIP(GetCurrentProcess(), 36u /* ProcessCookie */, &c_self, sizeof(c_self), &rl_self);
+                if (spawned) {
+                    st_rem = pQIP(pi.hProcess, 36u /* ProcessCookie */, &c_rem, sizeof(c_rem), &rl_rem);
+                }
             }
+            _ret = (uint32_t)st_rem;
+            snprintf(_extra, sizeof(_extra), "self=0x%lx;self_nz=%d;rl_self=%lu;rl_rem=%lu",
+                     (unsigned long)(uint32_t)st_self, c_self != 0,
+                     (unsigned long)rl_self, (unsigned long)rl_rem);
+        PROBE_END();
+        if (spawned) {
+            TerminateProcess(pi.hProcess, 0);
+            WaitForSingleObject(pi.hProcess, 2000);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
         }
-        _ret = (uint32_t)st_rem;
-        snprintf(_extra, sizeof(_extra), "self=0x%lx;self_nz=%d;rl_self=%lu;rl_rem=%lu",
-                 (unsigned long)(uint32_t)st_self, c_self != 0,
-                 (unsigned long)rl_self, (unsigned long)rl_rem);
-    PROBE_END();
+    }
 }
 
 static void probe_pass30_all(void)

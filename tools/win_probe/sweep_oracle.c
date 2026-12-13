@@ -153,7 +153,17 @@ static void disable_dangerous_privileges(void)
         L"SeSystemProfilePrivilege",
         L"SeSecurityPrivilege",
         L"SeTakeOwnershipPrivilege",
-        L"SeManageVolumePrivilege"
+        L"SeManageVolumePrivilege",
+        L"SeBackupPrivilege",
+        L"SeRestorePrivilege",
+        L"SeTimeZonePrivilege",
+        L"SeRemoteShutdownPrivilege",
+        L"SeAuditPrivilege",
+        L"SeImpersonatePrivilege",
+        L"SeAssignPrimaryTokenPrivilege",
+        L"SeCreateTokenPrivilege",
+        L"SeIncreaseWorkingSetPrivilege",
+        L"SeLockMemoryPrivilege"
     };
     fn_OPT pOPT = (fn_OPT)gpa("advapi32.dll", "OpenProcessToken");
     fn_LPV pLPV = (fn_LPV)gpa("advapi32.dll", "LookupPrivilegeValueW");
@@ -190,10 +200,12 @@ static int qsi_is_fixed(ULONG cls)
     case 44:  /* SystemCurrentTimeZoneInformation */
     case 90:  /* SystemBootEnvironmentInformation */
     case 103: /* SystemCodeIntegrityInformation */
-    case 115: /* SystemKernelDebuggerInformationEx */
     case 145: /* SystemSecureBootInformation */
-    case 159: /* SystemKernelDebuggerFlags */
-    case 196: /* SystemIsolatedUserModeInformation */
+    case 149: /* SystemKernelDebuggerInformationEx */
+    case 159: /* SystemHypervisorDetailInformation */
+    case 163: /* SystemKernelDebuggerFlags */
+    case 165: /* SystemIsolatedUserModeInformation */
+    case 196: /* SystemKernelVaShadowInformation */
         return 1;
     default:
         return 0;
@@ -208,10 +220,15 @@ static int qip_is_var(ULONG cls)
     case 32: /* ProcessHandleTracing */
     case 42: /* ProcessWorkingSetWatchEx */
     case 43: /* ProcessImageFileNameWin32 */
+    case 47: /* ProcessTelemetryCoverage / variable */
     case 51: /* ProcessHandleInformation */
     case 53: /* ProcessDynamicFunctionTableInformation */
     case 58: /* ProcessHandleTable */
     case 60: /* ProcessCommandLineInformation */
+    case 66: /* ProcessSubsystemProcess / variable */
+    case 67: /* ProcessWin32kSyscallFilter / variable */
+    case 85: /* ProcessActivityThrottlePolicy / variable */
+    case 117: /* ProcessVariableInfo */
         return 1;
     default:
         return 0;
@@ -240,11 +257,12 @@ static int qfile_is_var(ULONG cls)
     case 18: /* FileAllInformation */
     case 21: /* FileAlternateNameInformation */
     case 22: /* FileStreamInformation */
-    case 30: /* FileHardLinkInformation */
-    case 46: /* FileHardLinkFullIdInformation */
+    case 46: /* FileHardLinkInformation */
+    case 47: /* FileProcessIdsUsingFileInformation */
     case 48: /* FileNormalizedNameInformation */
     case 49: /* FileNetworkPhysicalNameInformation */
-    case 55: /* FileVolumeNameInformation */
+    case 58: /* FileVolumeNameInformation */
+    case 62: /* FileHardLinkFullIdInformation */
         return 1;
     default:
         return 0;
@@ -253,7 +271,7 @@ static int qfile_is_var(ULONG cls)
 
 static int qvol_is_var(ULONG cls)
 {
-    return (cls == 1 || cls == 5 || cls == 12); /* Volume, Attribute, DriverPath */
+    return (cls == 1 || cls == 5 || cls == 9); /* Volume, Attribute, DriverPath */
 }
 
 /* Whitelist of fixed-size NtQueryInformationToken classes (independent of SID/group/priv count). */
@@ -277,12 +295,13 @@ static int qtok_is_fixed(ULONG cls)
     case 26: /* TokenUIAccess */
     case 27: /* TokenMandatoryPolicy */
     case 29: /* TokenIsAppContainer */
-    case 33: /* TokenAppContainerNumber */
-    case 39: /* TokenIsRestricted */
-    case 42: /* TokenIsLessPrivilegedAppContainer */
-    case 43: /* TokenIsSandboxed */
-    case 44: /* TokenIsAppSilo */
-    case 47: /* TokenPrivateNameSpace */
+    case 32: /* TokenAppContainerNumber */
+    case 40: /* TokenIsRestricted */
+    case 42: /* TokenPrivateNameSpace */
+    case 45: /* TokenChildProcessFlags */
+    case 46: /* TokenIsLessPrivilegedAppContainer */
+    case 47: /* TokenIsSandboxed */
+    case 48: /* TokenIsAppSilo */
         return 1;
     default:
         return 0;
