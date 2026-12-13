@@ -68,7 +68,7 @@ const char *meminfo_path()
 }
 unsigned long long file_counter(const char *path, const char *key)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen(path, "re");
     if (!f) return 0;
     char line[512]; unsigned long long v = 0; size_t n = strlen(key);
     while (fgets(line, sizeof line, f)) if (!strncmp(line, key, n) && line[n] == ' ') { v = strtoull(line + n + 1, NULL, 10); break; }
@@ -77,7 +77,7 @@ unsigned long long file_counter(const char *path, const char *key)
 }
 bool read_line(const char *path, char *out, size_t n)
 {
-    FILE *f = fopen(path, "r");
+    FILE *f = fopen(path, "re");
     if (!f) return false;
     bool ok = fgets(out, (int)n, f) != NULL;
     fclose(f);
@@ -348,7 +348,7 @@ NTSTATUS secure_boot(void *buf, ULONG len, ULONG *ret)
     if (access("/sys/firmware/efi", F_OK)) return ST_INVALID_INFO_CLASS;   /* BIOS machines do not know the class */
     uint8_t *b = (uint8_t *)buf;
     b[0] = 0; b[1] = 1;
-    FILE *f = fopen("/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c", "rb");
+    FILE *f = fopen("/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c", "rbe");
     if (f) { uint8_t v[5]; if (fread(v, 1, 5, f) == 5) b[0] = v[4] ? 1 : 0; fclose(f); }   /* 4 attribute bytes, then the value */
     return ST_SUCCESS;
 }
@@ -900,7 +900,7 @@ static DWORD fw_get(const WCHAR *name, const WCHAR *guid, void *buf, DWORD size,
     for (char &c : gs) c = (char)tolower((unsigned char)c);
     if (!*n.c_str() || strchr(n.c_str(), '/')) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
     std::string path = std::string("/sys/firmware/efi/efivars/") + n.c_str() + "-" + gs;
-    FILE *f = fopen(path.c_str(), "rb");
+    FILE *f = fopen(path.c_str(), "rbe");
     if (!f) { tt_set_last_error(ERROR_ENVVAR_NOT_FOUND); return 0; }
     std::vector<unsigned char> data(4);
     size_t got = fread(data.data(), 1, 4, f);

@@ -1954,7 +1954,7 @@ static WINAPI LONGLONG tt_TitaniaRegionTest(int op, DWORD arg)
 #ifndef __x86_64__
         uintptr_t lim = tt_max_app_address();
         if (lim >= 0xFFFEFFFFu) return 0;
-        FILE *f = fopen("/proc/self/maps", "r");
+        FILE *f = fopen("/proc/self/maps", "re");
         if (!f) return 0;
         uintptr_t hole = 0;
         char line[512];

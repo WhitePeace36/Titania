@@ -106,10 +106,16 @@ int setup_locked(void)
     size_t sq_sz = p.sq_off.array + p.sq_entries * sizeof(unsigned), cq_sz = p.cq_off.cqes + p.cq_entries * sizeof(io_uring_cqe);
     bool single = p.features & IORING_FEAT_SINGLE_MMAP;
     if (single && cq_sz > sq_sz) sq_sz = cq_sz;
+    size_t sqes_sz = p.sq_entries * sizeof(io_uring_sqe);
     uint8_t *sq = (uint8_t *)mmap(NULL, sq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQ_RING);
     uint8_t *cq = single ? sq : (uint8_t *)mmap(NULL, cq_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_CQ_RING);
-    io_uring_sqe *sqes = (io_uring_sqe *)mmap(NULL, p.sq_entries * sizeof(io_uring_sqe), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
-    if (sq == MAP_FAILED || cq == MAP_FAILED || sqes == MAP_FAILED || !(p.features & IORING_FEAT_NODROP)) { close(fd); return state; }
+    io_uring_sqe *sqes = (io_uring_sqe *)mmap(NULL, sqes_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, IORING_OFF_SQES);
+    auto unmap_ring = [&]() {
+        if (sqes != MAP_FAILED) munmap(sqes, sqes_sz);
+        if (!single && cq != MAP_FAILED) munmap(cq, cq_sz);
+        if (sq != MAP_FAILED) munmap(sq, sq_sz);
+    };
+    if (sq == MAP_FAILED || cq == MAP_FAILED || sqes == MAP_FAILED || !(p.features & IORING_FEAT_NODROP)) { unmap_ring(); close(fd); return state; }
     R.fd = fd;
     R.sq_head = (unsigned *)(sq + p.sq_off.head); R.sq_tail = (unsigned *)(sq + p.sq_off.tail);
     R.sq_mask = *(unsigned *)(sq + p.sq_off.ring_mask); R.sq_entries = p.sq_entries; R.sq_array = (unsigned *)(sq + p.sq_off.array);
@@ -118,7 +124,7 @@ int setup_locked(void)
     R.cq_mask = *(unsigned *)(cq + p.cq_off.ring_mask); R.cqes = (io_uring_cqe *)(cq + p.cq_off.cqes);
     pthread_t th; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED);
     pthread_attr_setstacksize(&a, 128 << 10);
-    if (pthread_create(&th, &a, tt_uring_reaper, NULL)) { pthread_attr_destroy(&a); close(fd); R.fd = -1; return state; }
+    if (pthread_create(&th, &a, tt_uring_reaper, NULL)) { pthread_attr_destroy(&a); unmap_ring(); close(fd); R.fd = -1; return state; }
     pthread_attr_destroy(&a);
     state = 1;
     return state;

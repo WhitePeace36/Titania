@@ -1863,7 +1863,7 @@ bool tt_vm_file_is_mapped(dev_t dev, ino_t ino)
         struct stat st;
         if (!fstat(o->u.mapping.fd, &st) && st.st_dev == dev && st.st_ino == ino) return true;
     }
-    FILE *f = fopen("/proc/self/maps", "r");
+    FILE *f = fopen("/proc/self/maps", "re");
     if (!f) return false;
     char line[512];
     bool found = false;
@@ -2744,7 +2744,7 @@ static inline bool is_kuser_ro(uintptr_t lo, uintptr_t hi)
 static bool query_maps_parse(const void *a, MEMORY_BASIC_INFORMATION *mbi, uintptr_t stop_at)
 {
     elf_refresh();
-    FILE *f = fopen("/proc/self/maps", "r");
+    FILE *f = fopen("/proc/self/maps", "re");
     if (!f) return false;
     char line[512];
     uintptr_t page = (uintptr_t)a & ~(uintptr_t)0xFFF;

@@ -678,7 +678,8 @@ void tt_spawn_child_init(void)
     if (!ino_s || fstat(fd, &st) || (unsigned long long)st.st_ino != ino || st.st_size < (off_t)sizeof(tt_spawn_shared)) return;
     void *m = mmap(NULL, (size_t)st.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
-    if (m == MAP_FAILED || ((tt_spawn_shared *)m)->magic != SPAWN_MAGIC) return;
+    if (m == MAP_FAILED) return;
+    if (((tt_spawn_shared *)m)->magic != SPAWN_MAGIC) { munmap(m, (size_t)st.st_size); return; }
     tt_spawn_info = (tt_spawn_shared *)m;
     spawn_info_mapped = (size_t)st.st_size;
     tt_elevated = (tt_spawn_info->flags & TT_SPAWN_ELEVATED) != 0;   /* the parent's token (or Explorer's filtered one) in either mode */

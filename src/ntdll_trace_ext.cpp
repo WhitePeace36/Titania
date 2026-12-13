@@ -732,7 +732,7 @@ ULONG query_cpu_mhz()
     static ULONG cached = 0;
     if (cached) return cached;
     ULONG mhz = 2400;
-    if (FILE *f = fopen("/proc/cpuinfo", "r")) {
+    if (FILE *f = fopen("/proc/cpuinfo", "re")) {
         char line[256];
         while (fgets(line, sizeof line, f)) {
             double v = 0;

@@ -678,7 +678,7 @@ NTSTATUS unmap_view(HANDLE process, void *addr)
  * maps but the subvolume's in stat */
 bool mapped_file_of(const void *addr, dev_t *dev, ino_t *ino)
 {
-    FILE *f = fopen("/proc/self/maps", "r");
+    FILE *f = fopen("/proc/self/maps", "re");
     if (!f) return false;
     char line[4352]; bool ok = false;
     while (fgets(line, sizeof line, f)) {
@@ -1383,7 +1383,7 @@ static NTSTATUS nt_unlock_virtual_memory_impl(HANDLE process, void **base, SIZE_
     /* only locked pages unlock: ask the kernel whether the mapping holding the range is locked
      * (VM_LOCKED in /proc/self/smaps) */
     bool locked = false;
-    FILE *f = fopen("/proc/self/smaps", "r");
+    FILE *f = fopen("/proc/self/smaps", "re");
     if (f) {
         char line[512]; bool in = false;
         while (fgets(line, sizeof line, f)) {

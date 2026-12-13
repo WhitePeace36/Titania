@@ -3036,7 +3036,13 @@ static void stackdump_handler(int sig, siginfo_t *si, void *ucv)
         len = (int)crash_append_hex(line, sizeof line, crash_append_str(line, sizeof line, (size_t)len, " (in titania 0x"), ctx.Rip);
         len = (int)crash_append_str(line, sizeof line, (size_t)len, ")");
         host_walk w = { &ctx, line, &len, (int)sizeof line, 0, false, 0, true };
-        _Unwind_Backtrace(host_frame, &w);
+        extern __thread sigjmp_buf *tt_unwind_guard;
+        sigjmp_buf jb, *outer = tt_unwind_guard;
+        if (sigsetjmp(jb, 1) == 0) {
+            tt_unwind_guard = &jb;
+            _Unwind_Backtrace(host_frame, &w);
+        }
+        tt_unwind_guard = outer;
         if (!w.found) { crash_write_line(tt_process::tt_log_fd_cached(), line, (size_t)len); return; }
     }
     pe_frames(ctx, line, &len, (int)sizeof line);

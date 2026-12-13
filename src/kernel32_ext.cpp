@@ -1683,7 +1683,7 @@ static void status_kb_pid(pid_t pid, const char *const *keys, SIZE_T *out, int n
     if (pid) snprintf(p, sizeof p, "/proc/%d/status", (int)pid);
     else snprintf(p, sizeof p, "/proc/self/status");
     for (int i = 0; i < n; i++) out[i] = 0;
-    FILE *f = fopen(p, "r");
+    FILE *f = fopen(p, "re");
     if (!f) return;
     char line[256];
     while (fgets(line, sizeof line, f))
@@ -1699,7 +1699,7 @@ static DWORD proc_page_faults(pid_t pid)
     }
     char p[48], buf[512];
     snprintf(p, sizeof p, "/proc/%d/stat", (int)pid);
-    FILE *f = fopen(p, "r");
+    FILE *f = fopen(p, "re");
     if (!f) return 0;
     size_t n = fread(buf, 1, sizeof buf - 1, f);
     fclose(f);
@@ -3165,7 +3165,7 @@ NTSTATUS tt_local_mapped_filename(const void *addr, std::u16string *out)
         else if (m->win_path) win_path.assign((const char16_t *)m->win_path);
     });
     if (unix_path.empty() && win_path.empty() && !tt_image_view_win_path(addr, &win_path)) {
-        FILE *f = fopen("/proc/self/maps", "r");
+        FILE *f = fopen("/proc/self/maps", "re");
         char line[4096];
         while (f && fgets(line, sizeof line, f)) {
             unsigned long lo, hi; char path[4096] = "";
@@ -3917,7 +3917,7 @@ static uint32_t power_status_read()
     for (struct dirent *e; d && (e = readdir(d));) {
         if (e->d_name[0] == '.') continue;
         std::string base = std::string("/sys/class/power_supply/") + e->d_name + "/";
-        auto rd = [&](const char *f) { std::string v; FILE *fp = fopen((base + f).c_str(), "r"); char b[64]; if (fp) { if (fgets(b, sizeof b, fp)) v = b; fclose(fp); } while (!v.empty() && (v.back() == '\n' || v.back() == ' ')) v.pop_back(); return v; };
+        auto rd = [&](const char *f) { std::string v; FILE *fp = fopen((base + f).c_str(), "re"); char b[64]; if (fp) { if (fgets(b, sizeof b, fp)) v = b; fclose(fp); } while (!v.empty() && (v.back() == '\n' || v.back() == ' ')) v.pop_back(); return v; };
         if (rd("scope") == "Device") continue;
         std::string type = rd("type");
         if (type == "Mains") { std::string o = rd("online"); if (!o.empty()) ac = (ac == 1) ? 1 : atoi(o.c_str()); }

@@ -1220,3 +1220,13 @@ src/wayland.cpp           ^(gdiwl|wlhints|vkwsi|opengl|wave_883)\b
 src/wayland_surface.cpp   ^(gdiwl|wlhints|vkwsi|wave_883)\b
 src/wayland_popup.cpp     ^(gdiwl|wlhints|vkwsi|opengl|wave_883)\b
 src/audio.cpp             ^(audio|midi|xaudio2|mmdevapi)\b
+
+tests/wave_882.c          ^wave_882\b
+src/seh32.cpp             ^(seh_parity_577|seh_noaccess_unwind_509|wave_882)\b
+src/seh.cpp               ^(seh_parity_577|seh_noaccess_unwind_509|wave_882)\b
+src/process_env.cpp       ^(process|wave_882)\b
+src/file.cpp              ^(files|wave_882)\b
+src/pipe.cpp              ^(pipe|wave_882)\b
+src/uring.cpp             ^(files|wave_879|wave_882)\b
+src/spawn.cpp             ^(process|wave_882)\b
+src/loader.cpp            ^(unload|dllpath|wave_882)\b

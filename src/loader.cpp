@@ -14,6 +14,11 @@
 #include <dlfcn.h>
 #include <errno.h>
 
+namespace tt_process { int tt_log_fd_cached(void); }
+static size_t relay_append_str(char *buf, size_t cap, size_t pos, const char *s);
+static size_t relay_append_u64(char *buf, size_t cap, size_t pos, uint64_t v);
+static void relay_write_line(int fd, uint32_t caller_tid, const char *text, size_t n);
+
 static ssize_t pread_eintr(int fd, void *buf, size_t n, off_t off)
 {
     size_t got = 0;
@@ -1612,7 +1617,17 @@ static bool lazy_dir_fill(const char *lname, const builtin_layout &L, bool use_s
     bool ok = num_funcs && num_funcs <= 65536u && str - at + strings <= span &&
               n_thunks * LAZY_THUNK <= L.thunk_end - L.thunk_rva && n_thunks * PTR <= L.table_span &&
               (!n_procs || (L.thunk_end - L.thunk_rva) / LAZY_THUNK * PTR <= L.table_span);
-    if (num_funcs && !ok) tt_log("%s: export directory of %u funcs / %zu names does not fit its reservation\n", label, num_funcs, n);
+    if (num_funcs && !ok) {
+        char buf[256];
+        size_t p = relay_append_str(buf, sizeof buf, 0, label);
+        p = relay_append_str(buf, sizeof buf, p, ": export directory of ");
+        p = relay_append_u64(buf, sizeof buf, p, num_funcs);
+        p = relay_append_str(buf, sizeof buf, p, " funcs / ");
+        p = relay_append_u64(buf, sizeof buf, p, (uint64_t)n);
+        p = relay_append_str(buf, sizeof buf, p, " names does not fit its reservation");
+        int fd = tt_process::tt_log_fd_cached();
+        relay_write_line(fd >= 0 ? fd : 2, (uint32_t)syscall(SYS_gettid), buf, p);
+    }
     size_t funcs_map_sz = ok ? (((size_t)num_funcs * 4u + 0xFFFu) & ~(size_t)0xFFFu) : 0;
     uint32_t *funcs_arr = funcs_map_sz ? (uint32_t *)scratch_map(funcs_map_sz) : nullptr;
     if (ok && !funcs_arr) ok = false;
@@ -4685,16 +4700,15 @@ void tt_relay_note(const char *name)
     __atomic_store_n(&r->tids[k], (uint32_t)syscall(SYS_gettid), __ATOMIC_RELAXED);
     __atomic_store_n(&r->names[k], name, __ATOMIC_RELEASE);
 }
-namespace tt_process { int tt_log_fd_cached(void); }
 static size_t relay_append_str(char *buf, size_t cap, size_t pos, const char *s)
 {
     if (!s) return pos;
     while (*s && pos + 1 < cap) buf[pos++] = *s++;
     return pos;
 }
-static size_t relay_append_u32(char *buf, size_t cap, size_t pos, uint32_t v)
+static size_t relay_append_u64(char *buf, size_t cap, size_t pos, uint64_t v)
 {
-    char d[16];
+    char d[24];
     int k = 0;
     do { d[k++] = (char)('0' + v % 10); v /= 10; } while (v);
     while (k > 0 && pos + 1 < cap) buf[pos++] = d[--k];
@@ -4705,7 +4719,7 @@ static void relay_write_line(int fd, uint32_t caller_tid, const char *text, size
     char out[1100];
     size_t p = tt_log_stamp(out);
     p = relay_append_str(out, sizeof out, p, "[titania:");
-    p = relay_append_u32(out, sizeof out, p, caller_tid);
+    p = relay_append_u64(out, sizeof out, p, caller_tid);
     p = relay_append_str(out, sizeof out, p, "] ");
     size_t room = sizeof out - p - 1;
     if (n > room) n = room;
@@ -4786,7 +4800,7 @@ void tt_relay_dump_all(int n)
     for (int j = 0; j < nt; j++) {
         char head[80];
         size_t hp = relay_append_str(head, sizeof head, 0, "relay, thread ");
-        hp = relay_append_u32(head, sizeof head, hp, tids[j]);
+        hp = relay_append_u64(head, sizeof head, hp, tids[j]);
         hp = relay_append_str(head, sizeof head, hp, " (oldest first):");
         head[hp] = '\0';
         relay_dump_tid(tids[j], n, head);

@@ -2631,7 +2631,7 @@ static ULONGLONG mapped_bytes(uintptr_t lo, uintptr_t hi)
     uint64_t above = __atomic_load_n(&above_plus1, __ATOMIC_RELAXED);
     if (!above) {
         uint64_t sum = 0;
-        if (FILE *f = fopen("/proc/self/maps", "r")) {
+        if (FILE *f = fopen("/proc/self/maps", "re")) {
             char line[512];
             while (fgets(line, sizeof line, f)) {
                 unsigned long a, b;

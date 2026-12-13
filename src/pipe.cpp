@@ -785,7 +785,12 @@ static WINAPI HANDLE tt_CreateNamedPipeW(const WCHAR *wname, DWORD open_mode, DW
     o->u.file.access = granted;
     tt_object_created(o, sa);
     HANDLE h = tt_handle_alloc_access(o, granted);
-    if (h && sa && tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
+    if (!h) {
+        tt_object_release(o);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
+    if (sa && tt_sa_inherit(sa)) tt_handle_set_flags(h, 1, 1);
     if (__builtin_expect(tt_debug >= 2, 0)) {
         int se = errno;
         TT_TRACE("CreateNamedPipeW('%s' om=%#x pm=%#x max=%u) -> %p (slot=%d)\n", name, (unsigned)open_mode, (unsigned)pipe_mode, (unsigned)max_inst, h, slot);
@@ -1008,6 +1013,11 @@ HANDLE tt_pipe_open_client(const char *name, DWORD access, DWORD flags)
     p->n = n; p->slot = slot; p->gen = gen; p->message = message; p->name = name;   /* byte read mode until SetNamedPipeHandleState */
     o->u.file.pipe = p;
     HANDLE h = tt_handle_alloc_access(o, granted);
+    if (!h) {
+        tt_object_release(o);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return INVALID_HANDLE_VALUE;
+    }
     if (__builtin_expect(tt_debug >= 2, 0)) { int se = errno; TT_TRACE("pipe_open_client('%s' acc=%#x flags=%#x) -> %p (slot=%d)\n", name, (unsigned)access, (unsigned)flags, h, slot); errno = se; }
     tt_set_last_error(0);
     return h;
@@ -1600,7 +1610,9 @@ HANDLE tt_pipe_nt_dir(void)
     tt_pipe *p = new tt_pipe();
     p->dir = true;
     o->u.file.pipe = p;
-    return tt_handle_alloc(o);
+    HANDLE h = tt_handle_alloc(o);
+    if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+    return h;
 }
 /* the pipe name a relative NT name stands for: under the pipe directory, or "" under a server end
  * (its own instance: how unnamed pipes get their client); false: not a pipe root */

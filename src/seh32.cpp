@@ -916,6 +916,30 @@ static size_t crash32_hex(char *buf, size_t cap, size_t pos, uint32_t v)
     while (k > 0 && pos + 1 < cap) buf[pos++] = d[--k];
     return pos;
 }
+static size_t crash32_hex2(char *buf, size_t cap, size_t pos, uint8_t v)
+{
+    static const char hx[] = "0123456789abcdef";
+    if (pos + 2 < cap) { buf[pos++] = hx[v >> 4]; buf[pos++] = hx[v & 15]; }
+    return pos;
+}
+static size_t crash32_hex8(char *buf, size_t cap, size_t pos, uint32_t v)
+{
+    static const char hx[] = "0123456789abcdef";
+    for (int sh = 28; sh >= 0 && pos + 1 < cap; sh -= 4) buf[pos++] = hx[(v >> sh) & 15];
+    return pos;
+}
+static size_t crash32_prefix(char *buf, size_t cap)
+{
+    size_t p = tt_log_stamp(buf);
+    p = crash32_str(buf, cap, p, "[titania:");
+    p = crash32_dec(buf, cap, p, (int)syscall(SYS_gettid));
+    return crash32_str(buf, cap, p, "] ");
+}
+static void crash32_write_log(const char *buf, size_t n)
+{
+    int fd = tt_process::tt_log_fd_cached();
+    if (write(fd >= 0 ? fd : 2, buf, n) < 0) {}
+}
 
 static __thread volatile sig_atomic_t in_fatal_crash;
 static volatile sig_atomic_t fatal_crash_sig32;
@@ -1285,8 +1309,18 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
     size_t ret;
     if (tt_debug && sig == SIGSEGV && pc < 0x10000 && tt_seh_safe_read((uintptr_t)g[REG_ESP], &ret, sizeof ret)) {
         tt::module_loc loc = tt::locate_module_by_addr_signal((void *)ret);
-        tt_log("execute fault at %#lx, called from %#lx (%s+%#lx)\n", (unsigned long)pc, (unsigned long)ret, loc.found ? loc.name : "host?",
-               loc.found ? (unsigned long)(ret - (uintptr_t)loc.base) : (unsigned long)ret);
+        char buf[320];
+        size_t p = crash32_prefix(buf, sizeof buf);
+        p = crash32_str(buf, sizeof buf, p, "execute fault at 0x");
+        p = crash32_hex(buf, sizeof buf, p, (uint32_t)pc);
+        p = crash32_str(buf, sizeof buf, p, ", called from 0x");
+        p = crash32_hex(buf, sizeof buf, p, (uint32_t)ret);
+        p = crash32_str(buf, sizeof buf, p, " (");
+        p = crash32_str(buf, sizeof buf, p, loc.found ? loc.name : "host?");
+        p = crash32_str(buf, sizeof buf, p, "+0x");
+        p = crash32_hex(buf, sizeof buf, p, loc.found ? (uint32_t)(ret - (uintptr_t)loc.base) : (uint32_t)ret);
+        p = crash32_str(buf, sizeof buf, p, ")\n");
+        crash32_write_log(buf, p);
     }
     uintptr_t esp = (uintptr_t)g[REG_ESP];
     /* Windows i386 ABI has zero red zone; keep 16-byte alignment for KiUserExceptionDispatcher */
@@ -1412,27 +1446,63 @@ static void fault_handler(int sig, siginfo_t *si, void *ucv)
         break;
     }
     if (tt_debug > 1 && !tt_exc_suppressed(rec, 1)) {
-        tt_log("signal %d at %#lx addr %p err %#lx esp %#lx -> frame %p code %#x\n", sig, (unsigned long)pc, si->si_addr, (unsigned long)g[REG_ERR], (unsigned long)esp, (void *)ff, rec->ExceptionCode);
+        char buf[384];
+        size_t p = crash32_prefix(buf, sizeof buf);
+        p = crash32_str(buf, sizeof buf, p, "signal ");
+        p = crash32_dec(buf, sizeof buf, p, sig);
+        p = crash32_str(buf, sizeof buf, p, " at 0x");
+        p = crash32_hex(buf, sizeof buf, p, (uint32_t)pc);
+        p = crash32_str(buf, sizeof buf, p, " addr 0x");
+        p = crash32_hex(buf, sizeof buf, p, (uint32_t)(uintptr_t)si->si_addr);
+        p = crash32_str(buf, sizeof buf, p, " err 0x");
+        p = crash32_hex(buf, sizeof buf, p, (uint32_t)g[REG_ERR]);
+        p = crash32_str(buf, sizeof buf, p, " esp 0x");
+        p = crash32_hex(buf, sizeof buf, p, (uint32_t)esp);
+        p = crash32_str(buf, sizeof buf, p, " -> frame 0x");
+        p = crash32_hex(buf, sizeof buf, p, (uint32_t)(uintptr_t)ff);
+        p = crash32_str(buf, sizeof buf, p, " code 0x");
+        p = crash32_hex(buf, sizeof buf, p, (uint32_t)rec->ExceptionCode);
+        p = crash32_str(buf, sizeof buf, p, "\n");
+        crash32_write_log(buf, p);
         /* the code and the stack may be unreadable (an execute fault, a broken esp): fault-safe reads, 0 for what is not */
         size_t c[2] = {}, w[16] = {};
         tt_seh_safe_read((uintptr_t)pc, &c[0], sizeof c[0]);
         if ((uintptr_t)pc + 4 > (uintptr_t)pc) tt_seh_safe_read((uintptr_t)pc + 4, &c[1], sizeof c[1]);
         const uint8_t *code = (const uint8_t *)c;
-        tt_log("  eax %08x ebx %08x ecx %08x edx %08x esi %08x edi %08x ebp %08x  code %02x %02x %02x %02x %02x %02x %02x %02x\n",
-               (unsigned)g[REG_EAX], (unsigned)g[REG_EBX], (unsigned)g[REG_ECX], (unsigned)g[REG_EDX], (unsigned)g[REG_ESI],
-               (unsigned)g[REG_EDI], (unsigned)g[REG_EBP], code[0], code[1], code[2], code[3], code[4], code[5], code[6], code[7]);
-        for (int k = 0; k < 64; k++) {   /* host (Titania) code addresses on the stack, by symbol */
+        p = crash32_prefix(buf, sizeof buf);
+        p = crash32_str(buf, sizeof buf, p, "  eax "); p = crash32_hex8(buf, sizeof buf, p, (uint32_t)g[REG_EAX]);
+        p = crash32_str(buf, sizeof buf, p, " ebx "); p = crash32_hex8(buf, sizeof buf, p, (uint32_t)g[REG_EBX]);
+        p = crash32_str(buf, sizeof buf, p, " ecx "); p = crash32_hex8(buf, sizeof buf, p, (uint32_t)g[REG_ECX]);
+        p = crash32_str(buf, sizeof buf, p, " edx "); p = crash32_hex8(buf, sizeof buf, p, (uint32_t)g[REG_EDX]);
+        p = crash32_str(buf, sizeof buf, p, " esi "); p = crash32_hex8(buf, sizeof buf, p, (uint32_t)g[REG_ESI]);
+        p = crash32_str(buf, sizeof buf, p, " edi "); p = crash32_hex8(buf, sizeof buf, p, (uint32_t)g[REG_EDI]);
+        p = crash32_str(buf, sizeof buf, p, " ebp "); p = crash32_hex8(buf, sizeof buf, p, (uint32_t)g[REG_EBP]);
+        p = crash32_str(buf, sizeof buf, p, "  code");
+        for (int i = 0; i < 8; i++) { p = crash32_str(buf, sizeof buf, p, " "); p = crash32_hex2(buf, sizeof buf, p, code[i]); }
+        p = crash32_str(buf, sizeof buf, p, "\n");
+        crash32_write_log(buf, p);
+        for (int k = 0; k < 64; k++) {   /* host (Titania) code addresses on the stack, lock-free via _dl_find_object */
             uintptr_t sa = esp + (uintptr_t)k * 4;
             size_t v;
             if (sa < esp || !tt_seh_safe_read(sa, &v, sizeof v)) break;
             if (k < 16) w[k] = v;
-            Dl_info di;
-            if (dladdr((void *)v, &di) && di.dli_fname && strstr(di.dli_fname, "titania"))
-                tt_log("  [esp+%#x] titania+%#lx (addr2line -e build32/titania)\n", k * 4, (unsigned long)(v - (uintptr_t)di.dli_fbase));
+            struct dl_find_object o;
+            if (v >= 0x10000 && _dl_find_object((void *)v, &o) == 0 && o.dlfo_link_map &&
+                (!o.dlfo_link_map->l_name || !*o.dlfo_link_map->l_name || strstr(o.dlfo_link_map->l_name, "titania"))) {
+                p = crash32_prefix(buf, sizeof buf);
+                p = crash32_str(buf, sizeof buf, p, "  [esp+0x");
+                p = crash32_hex(buf, sizeof buf, p, (uint32_t)(k * 4));
+                p = crash32_str(buf, sizeof buf, p, "] titania+0x");
+                p = crash32_hex(buf, sizeof buf, p, (uint32_t)(v - (uintptr_t)o.dlfo_link_map->l_addr));
+                p = crash32_str(buf, sizeof buf, p, " (addr2line -e build32/titania)\n");
+                crash32_write_log(buf, p);
+            }
         }
-        tt_log("  stack: %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
-               (unsigned)w[0], (unsigned)w[1], (unsigned)w[2], (unsigned)w[3], (unsigned)w[4], (unsigned)w[5], (unsigned)w[6], (unsigned)w[7],
-               (unsigned)w[8], (unsigned)w[9], (unsigned)w[10], (unsigned)w[11], (unsigned)w[12], (unsigned)w[13], (unsigned)w[14], (unsigned)w[15]);
+        p = crash32_prefix(buf, sizeof buf);
+        p = crash32_str(buf, sizeof buf, p, "  stack:");
+        for (int i = 0; i < 16; i++) { p = crash32_str(buf, sizeof buf, p, " "); p = crash32_hex8(buf, sizeof buf, p, (uint32_t)w[i]); }
+        p = crash32_str(buf, sizeof buf, p, "\n");
+        crash32_write_log(buf, p);
     }
     ff->rec_arg = &ff->rec; ff->ctx_arg = &ff->ctx;
     tt_xstate_fault(&ff->ctx, ff->xs, tt_uc_ymmh(uc, false));   /* with AVX: CONTEXT_XSTATE, the YMM upper halves */

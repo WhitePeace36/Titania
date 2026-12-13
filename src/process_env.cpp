@@ -1303,10 +1303,17 @@ void *tt_process::env_set_locked(const char *name, size_t nl, const char *value)
     if (!value) {
         if (i >= 0) { free(tt_env[i]); tt_env[i] = tt_env[--tt_env_n]; }
     } else {
-        char *e = ((char*)malloc(nl + strlen(value) + 2));
+        char *e = (char *)malloc(nl + strlen(value) + 2);
+        if (!e) return NULL;
         sprintf(e, "%.*s=%s", (int)nl, name, value);
         if (i >= 0) { free(tt_env[i]); tt_env[i] = e; }
-        else { tt_env = ((char**)realloc(tt_env, sizeof(char *) * (tt_env_n + 2))); tt_env[tt_env_n++] = e; tt_env[tt_env_n] = NULL; }
+        else {
+            char **tmp = (char **)realloc(tt_env, sizeof(char *) * (tt_env_n + 2));
+            if (!tmp) { free(e); return NULL; }
+            tt_env = tmp;
+            tt_env[tt_env_n++] = e;
+            tt_env[tt_env_n] = NULL;
+        }
     }
     return peb_env_sync_locked();
 }
@@ -1330,7 +1337,9 @@ static void append_arg(char **cl, size_t *len, const char *a)
 {
     bool quote = !*a || strpbrk(a, " \t\"");
     size_t need = *len + strlen(a) * 2 + 4;
-    *cl = ((char*)realloc(*cl, need));
+    char *tmp = (char *)realloc(*cl, need);
+    if (!tmp) return;
+    *cl = tmp;
     char *o = *cl + *len;
     if (*len) *o++ = ' ';
     if (quote) *o++ = '"';
@@ -1582,8 +1591,12 @@ void tt_init_environment(int argc, char **argv, const char *exe_unix)
         size_t len = 0;
         append_arg(&tt_cmdline_a, &len, w);
         free(w);
-        tt_cmdline_a = (char *)realloc(tt_cmdline_a, len + strlen(raw) + 2);
-        if (*raw) { tt_cmdline_a[len] = ' '; strcpy(tt_cmdline_a + len + 1, raw); }
+        if (char *tmp = (char *)realloc(tt_cmdline_a, len + strlen(raw) + 2)) {
+            tt_cmdline_a = tmp;
+            if (*raw) { tt_cmdline_a[len] = ' '; strcpy(tt_cmdline_a + len + 1, raw); }
+            else if (!len) tt_cmdline_a[0] = 0;
+        }
+        if (!tt_cmdline_a) tt_cmdline_a = strdup("");
         split_command_line(tt_cmdline_a);
         tt_cmdline_w = tt_u2w(tt_cmdline_a, -1);
         tt_env_set("TITANIA_RAW_ARGS", NULL);   /* not for child processes */

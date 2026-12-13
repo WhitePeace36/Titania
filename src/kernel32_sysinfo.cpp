@@ -275,13 +275,13 @@ struct topo { int n = 0; std::vector<int> ids; std::vector<uint64_t> cores, modu
 }
 static int read_int_file(const char *path, int def)
 {
-    FILE *f = fopen(path, "r"); if (!f) return def;
+    FILE *f = fopen(path, "re"); if (!f) return def;
     int v = def; if (fscanf(f, "%d", &v) != 1) v = def;
     fclose(f); return v;
 }
 static bool read_str_file(const char *path, char *out, size_t n)
 {
-    FILE *f = fopen(path, "r"); if (!f) return false;
+    FILE *f = fopen(path, "re"); if (!f) return false;
     bool ok = fgets(out, (int)n, f) != NULL;
     fclose(f);
     if (ok) { size_t l = strlen(out); while (l && (out[l - 1] == '\n' || out[l - 1] == ' ')) out[--l] = 0; }
@@ -547,7 +547,7 @@ int tt_topo_cpu_id(int index) { const topo &t = get_topo(); return index >= 0 &&
 void tt_cpu_times(tt_cpu_time *out, int n)
 {
     memset(out, 0, sizeof *out * (size_t)(n > 0 ? n : 0));
-    FILE *f = fopen("/proc/stat", "r");
+    FILE *f = fopen("/proc/stat", "re");
     if (!f) return;
     const topo &t = get_topo();
     long hz = sysconf(_SC_CLK_TCK);

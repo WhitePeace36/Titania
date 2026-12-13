@@ -114,7 +114,10 @@ HANDLE tt_std_handle(int fd)
     if (fd < 0 || fd > 2) return INVALID_HANDLE_VALUE;
     tt::ScopedLock l(std_handles_lock);
     if (!std_handles_set[fd]) {
-        std_handles[fd] = tt_handle_alloc(file_obj(fd, NULL));
+        tt_object *o = file_obj(fd, NULL);
+        HANDLE h = tt_handle_alloc(o);
+        if (!h) { tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
+        std_handles[fd] = h;
         std_handles_set[fd] = true;
     }
     return std_handles[fd];
@@ -191,8 +194,10 @@ static HANDLE open_link(const char *up, DWORD rights, DWORD granted, DWORD share
     o->u.file.link = TT_FILE_LINK;
     o->u.file.is_dir = dir;
     o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
+    HANDLE h = tt_handle_alloc_access(o, granted);
+    if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY); return INVALID_HANDLE_VALUE; }
     tt_set_last_error(disp == OPEN_ALWAYS ? ERROR_ALREADY_EXISTS : 0);
-    return tt_handle_alloc_access(o, granted);
+    return h;
 }
 /* a TT_FILE_LINK handle's stat (st: its fstat, NULL to ask only) as Windows sees the link: a directory or a file of
  * size 0, by what the link names now; returns REPARSE_POINT (| DIRECTORY), 0 for any other handle */
@@ -276,7 +281,11 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
     }
     if (!strcasecmp(wpath, "\\\\.\\NUL")) {
         int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
-        return tt_handle_alloc(file_obj(fd, NULL));
+        if (fd < 0) { set_file_win_err(tt_errno_to_win(errno)); return INVALID_HANDLE_VALUE; }
+        tt_object *o = file_obj(fd, NULL);
+        HANDLE h = tt_handle_alloc(o);
+        if (!h) { tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
+        return h;
     }
     if ((!strncmp(wpath, "\\\\.\\", 4) || !strncmp(wpath, "\\\\?\\", 4)) && !strncasecmp(wpath + 4, "pipe\\", 5)) {
         HANDLE h = tt_pipe_open_client(wpath + 9, acc, flags);
@@ -384,8 +393,10 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
         if (link != TT_LINK_NONE) o->u.file.link = link == TT_LINK_PLAIN ? TT_FILE_VIA_PLAIN : TT_FILE_VIA_LINK;
         if (DWORD e = tt_share_open(o, rights, share, flags & FILE_FLAG_DELETE_ON_CLOSE)) { tt_object_release(o); set_file_win_err(e); return INVALID_HANDLE_VALUE; }
         o->u.file.delete_on_close = (flags & FILE_FLAG_DELETE_ON_CLOSE) != 0;
+        HANDLE h = tt_handle_alloc_access(o, granted);
+        if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
         tt_set_last_error(disp == OPEN_ALWAYS || disp == CREATE_ALWAYS ? ERROR_ALREADY_EXISTS : 0);
-        return tt_handle_alloc_access(o, granted);
+        return h;
     }
     if (trailing && disp != OPEN_EXISTING && disp != TRUNCATE_EXISTING) { free(up); set_file_win_err(123 /* ERROR_INVALID_NAME */); return INVALID_HANDLE_VALUE; }
     /* the file is truncated only after the share check passed (CREATE_ALWAYS on a file another
@@ -448,8 +459,10 @@ static HANDLE create_file_impl(const char *wpath, DWORD acc, DWORD share, DWORD 
                        ((flags & 0x80000000u /* FILE_FLAG_WRITE_THROUGH */) ? 0x02u /* FILE_WRITE_THROUGH */ : 0u);
     if (extra_mode) file_set_mode_extra(o, extra_mode);
     free(up);
+    HANDLE h = tt_handle_alloc_access(o, granted);
+    if (!h) { o->u.file.delete_on_close = false; tt_object_release(o); set_file_err(ERROR_NOT_ENOUGH_MEMORY, (NTSTATUS)0xC0000017); return INVALID_HANDLE_VALUE; }
     tt_set_last_error(existed && (disp == CREATE_ALWAYS || disp == OPEN_ALWAYS) ? ERROR_ALREADY_EXISTS : 0);
-    return tt_handle_alloc_access(o, granted);
+    return h;
 }
 
 /* CreateFile with SECURITY_ATTRIBUTES: the inherit flag, and a new file keeps the descriptor (an
@@ -1813,9 +1826,23 @@ static WINAPI BOOL tt_CreatePipe(HANDLE *r, HANDLE *w, void *sa, DWORD sz)
     tt_object *ro = file_obj(fds[0], NULL), *wo = file_obj(fds[1], NULL);
     extern void tt_pipe_set_anon_size(tt_object *o, DWORD sz);
     if (sz && sz != 4096) { tt_pipe_set_anon_size(ro, sz); tt_pipe_set_anon_size(wo, sz); }
-    *r = tt_handle_alloc_sa(ro, sa); *w = tt_handle_alloc_sa(wo, sa);
-    tt_handle_set_access(*r, 0x00120189u);
-    tt_handle_set_access(*w, 0x00120196u);
+    HANDLE rh = tt_handle_alloc_sa(ro, sa);
+    if (!rh) {
+        tt_object_release(ro);
+        tt_object_release(wo);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    HANDLE wh = tt_handle_alloc_sa(wo, sa);
+    if (!wh) {
+        tt_handle_close(rh);
+        tt_object_release(wo);
+        tt_set_last_error(ERROR_NOT_ENOUGH_MEMORY);
+        return FALSE;
+    }
+    *r = rh; *w = wh;
+    tt_handle_set_access(rh, 0x00120189u);
+    tt_handle_set_access(wh, 0x00120196u);
     return TRUE;
 }
 

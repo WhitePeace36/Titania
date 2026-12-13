@@ -607,7 +607,10 @@ static NTSTATUS_ nt_create_file_impl(HANDLE *out, DWORD access, OBJECT_ATTRIBUTE
         std::string pipe; bool pdir;
         if (nt_pipe_name_oa(oac, &pipe, &pdir)) {   /* the pipe directory, or the client end of a pipe */
             HANDLE h;
-            if (pdir) h = tt_pipe_nt_dir();
+            if (pdir) {
+                h = tt_pipe_nt_dir();
+                if (!h || h == (HANDLE)(LONG_PTR)-1) return io->Status = (NTSTATUS_)0xC000009A;
+            }
             else {
                 FN(cfp, "kernel32", CreateFileW, HANDLE (WINAPI *CreateFileW_t)(const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE));
                 std::u16string w = u"\\\\.\\pipe\\" + wide(pipe);
@@ -2238,7 +2241,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         uint64_t io[6] = {};
         char ppath[48];
         snprintf(ppath, sizeof ppath, "/proc/%u/io", (unsigned)pid);
-        if (FILE *f = fopen(ppath, "r")) {
+        if (FILE *f = fopen(ppath, "re")) {
             char line[128];
             while (fgets(line, sizeof line, f)) {
                 unsigned long long v = 0;
@@ -2275,7 +2278,7 @@ static NTSTATUS_ nt_query_info_process(HANDLE h, int cls, void *buf, ULONG len, 
         unsigned long long vm_peak = 0, vm_size = 0, vm_hwm = 0, vm_rss = 0, vm_data = 0;
         char ppath[48];
         snprintf(ppath, sizeof ppath, "/proc/%u/status", (unsigned)pid);
-        if (FILE *f = fopen(ppath, "r")) {
+        if (FILE *f = fopen(ppath, "re")) {
             char line[160];
             while (fgets(line, sizeof line, f)) {
                 unsigned long long kb = 0;
