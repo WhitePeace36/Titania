@@ -16376,14 +16376,20 @@ static volatile int g_p9_sink = 0;
 #ifdef _MSC_VER
 __declspec(noinline)
 #else
-__attribute__((noinline))
+__attribute__((noinline, noclone, optimize("no-optimize-sibling-calls")))
 #endif
 static int p9_burn_stack(int depth)
 {
     volatile char buf[4096];
     buf[0] = (char)depth;
     g_p9_sink += buf[0];
-    if (depth < 100000) return buf[0] + p9_burn_stack(depth + 1);
+    if (depth < 100000) {
+        int r = p9_burn_stack(depth + 1);
+#ifndef _MSC_VER
+        __asm__ volatile("" : "+m"(buf) : : "memory");
+#endif
+        return buf[0] + r;
+    }
     return buf[0];
 }
 
@@ -20538,6 +20544,7 @@ static void probe_pass9_tables(void)
 #include "oracle_pass25.h"
 #include "oracle_pass26.h"
 #include "oracle_pass27.h"
+#include "oracle_pass28.h"
 
 static int pass_selected(int argc, char **argv, const char *tag)
 {
@@ -20646,6 +20653,7 @@ int main(int argc, char **argv)
     if (pass_selected(argc, argv, "p25")) probe_pass25_all();
     if (pass_selected(argc, argv, "p26")) probe_pass26_all();
     if (pass_selected(argc, argv, "p27")) probe_pass27_all();
+    if (pass_selected(argc, argv, "p28")) probe_pass28_all();
 
     DeleteFileW(g_tmp_file);
     return 0;
