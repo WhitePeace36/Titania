@@ -728,8 +728,9 @@ static WINAPI int tt_EnumPropsA(HWND h, PROPENUMPROCA_ cb)
 static WINAPI BOOL tt_GetWindowInfo(HWND h, void *wi)
 {
     tt_window *w = tt_window_get(h);
+    bool is_desk = !w && h == tt_GetDesktopWindow();
     tt_xwin_info xi = {};
-    if (!w && !foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!w && !is_desk && !foreign(h, &xi)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!wi) { tt_set_last_error(ERROR_NOACCESS_); return FALSE; }
     uint8_t *b = ((uint8_t*)wi);
     RECT wr, cr;
@@ -741,6 +742,10 @@ static WINAPI BOOL tt_GetWindowInfo(HWND h, void *wi)
         wr = { ox - w->client.left, oy - w->client.top, ox - w->client.left + ww, oy - w->client.top + wh };
         cr = { ox, oy, ox + w->client.right - w->client.left, oy + w->client.bottom - w->client.top };
         style = w->style; exstyle = w->exstyle; status = active_hwnd == h; atom = w->cls ? w->cls->atom : 0;
+    } else if (is_desk) {
+        wr = cr = monitor_rect(0);
+        style = 0x96000000u /* WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN */;
+        exstyle = 0; status = 0; atom = 0x8001 /* #32769 */;
     } else {
         wr = xi.window; cr = xi.client;
         style = xi.style; exstyle = xi.exstyle; status = 0; atom = 0;
@@ -1503,7 +1508,7 @@ static const char *lookup_real_class(HWND h)
 
 static WINAPI UINT tt_RealGetWindowClassW(HWND h, LPWSTR buf, UINT n)
 {
-    if (!tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (!tt_window_get(h) && !tt_xwin_owner(h, NULL) && h != tt_GetDesktopWindow()) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     if (!n) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     WCHAR tmp[256] = {};
@@ -1532,7 +1537,7 @@ static WINAPI UINT tt_RealGetWindowClassW(HWND h, LPWSTR buf, UINT n)
 
 static WINAPI UINT tt_RealGetWindowClassA(HWND h, LPSTR buf, UINT n)
 {
-    if (!tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
+    if (!tt_window_get(h) && !tt_xwin_owner(h, NULL) && h != tt_GetDesktopWindow()) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; }
     if (!n) { tt_set_last_error(ERROR_INSUFFICIENT_BUFFER); return 0; }
     if (!buf) { tt_set_last_error(ERROR_INVALID_PARAMETER); return 0; }
     WCHAR w[256] = {};

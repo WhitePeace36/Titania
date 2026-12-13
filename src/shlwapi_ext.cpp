@@ -903,8 +903,9 @@ static WINAPI HGDIOBJ tt_SHCreateShellPalette(HDC hdc)
     if (hdc) {
         DWORD obj_type = GDI(GetObjectType, DWORD, HGDIOBJ)((HGDIOBJ)hdc);
         if (obj_type != 3 /* OBJ_DC */ && obj_type != 10 /* OBJ_MEMDC */) {
+            HGDIOBJ pal = GDI(CreateHalftonePalette, HGDIOBJ, HDC)(nullptr);
             tt_set_last_error(ERROR_INVALID_HANDLE);
-            return nullptr;
+            return pal;
         }
     }
     return GDI(CreateHalftonePalette, HGDIOBJ, HDC)(hdc);
@@ -1093,6 +1094,7 @@ static WINAPI HRESULT tt_SHRegisterValidateTemplate(const WCHAR *filename, DWORD
     wstr path;
     if (!read_guest_wstr(filename, 4096, path) || path.empty()) return E_INVALIDARG;
     if (dwFlags & ~SHRVT_VALID_) return E_INVALIDARG;
+    if (!dwFlags) { tt_set_last_error(0); return S_FALSE; }
 
     HANDLE hf = K32(CreateFileW, HANDLE, const WCHAR *, DWORD, DWORD, void *, DWORD, DWORD, HANDLE)(
         path.c_str(), 0x80000000u /* GENERIC_READ */, 0x00000007u /* FILE_SHARE_READ|WRITE|DELETE */,

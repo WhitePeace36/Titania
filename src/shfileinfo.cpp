@@ -276,14 +276,15 @@ static WINAPI DWORD_PTR tt_SHGetFileInfoW(const WCHAR *path, DWORD attrs, SHFILE
         it.system = !loc.fs_path(p);
         it.path = (const char16_t *)p.c_str();
     } else if (!*path) {
-        if (flags != 0 && !(flags & SHGFI_USEFILEATTRIBUTES)) return 0;
         empty_str = true;
         it.system = true;
+        it.name = u"Desktop";
+        tt_set_last_error(0);
     } else {
         it.path = (const char16_t *)path;
     }
     size_t slash = it.path.find_last_of(u"\\/");
-    it.name = slash == ustr::npos ? it.path : it.path.substr(slash + 1);
+    if (!empty_str) it.name = slash == ustr::npos ? it.path : it.path.substr(slash + 1);
     it.drive = it.path.size() <= 3 && it.path.size() >= 2 && it.path[1] == u':' && (it.path.size() == 2 || it.path[2] == u'\\' || it.path[2] == u'/');
     if (empty_str) it.attrs = 0;
     else if (it.system) it.attrs = tt_shell::attributes(loc, 0) & 0x20000000 /* SFGAO_FOLDER */ ? FILE_ATTRIBUTE_DIRECTORY_ : 0;

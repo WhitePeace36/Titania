@@ -2540,8 +2540,27 @@ static WINAPI BOOL tt_InternetTimeFromSystemTimeW(const tt_systemtime *st, DWORD
     tt_http_format_date(st, b); size_t i = 0; for (; b[i] && (i + 1) * 2 < n; i++) out[i] = (WCHAR)b[i]; out[i] = 0; return TRUE; }
 static WINAPI BOOL tt_InternetTimeToSystemTimeA(const char *s, tt_systemtime *st, DWORD r)
 {
-    if (r != 0 || !s || !*s || !st || !tt_http_parse_date(s, st)) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    return TRUE;
+    if (r != 0 || !s || !*s || !st) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+    if (tt_http_parse_date(s, st)) return TRUE;
+    /* Win11: lenient weekday prefix (e.g. "Fr") succeeds starting from current UTC time */
+    const char *p = s;
+    while (*p == ' ' || *p == '\t') p++;
+    const char *w = p;
+    while (isalpha((unsigned char)*p)) p++;
+    size_t wl = (size_t)(p - w);
+    while (*p == ' ' || *p == '\t' || *p == ',') p++;
+    if (wl >= 2 && wl <= 9 && !*p) {
+        static const char *const wd[] = { "Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday" };
+        for (int i = 0; i < 7; i++) {
+            if (!strncasecmp(w, wd[i], wl)) {
+                tt_http_parse_time_api(s, st);
+                st->wDayOfWeek = (WORD)i;
+                return TRUE;
+            }
+        }
+    }
+    tt_set_last_error(ERROR_INVALID_PARAMETER);
+    return FALSE;
 }
 static WINAPI BOOL tt_InternetTimeToSystemTime(const char *s, tt_systemtime *st, DWORD r) { return tt_InternetTimeToSystemTimeA(s, st, r); }
 static WINAPI BOOL tt_InternetTimeToSystemTimeW(const WCHAR *s, tt_systemtime *st, DWORD r)

@@ -267,7 +267,9 @@ static int check_host(DWORD pid)
         TerminateJobObject(job, 1);
         CloseHandle(job);
         DENIED(ReadProcessMemory(p, (void *)0x10000, buf, sizeof buf, &n));
-        DENIED(WriteProcessMemory(p, (void *)0x10000, buf, sizeof buf, &n));
+        SetLastError(0);
+        CHECK(!WriteProcessMemory(p, (void *)0x10000, buf, sizeof buf, &n) && GetLastError() == ERROR_NOACCESS);
+        NTDENIED((NTSTATUS_)((LONG (WINAPI *)(HANDLE, void *, const void *, SIZE_T, SIZE_T *))GETP("ntdll.dll", "NtWriteVirtualMemory"))(p, (void *)0x10000, buf, sizeof buf, &n));
         DENIED(VirtualAllocEx(p, NULL, 4096, MEM_COMMIT, PAGE_READWRITE));
         DENIED(VirtualProtectEx(p, (void *)0x10000, 4096, PAGE_READWRITE, &old));
         DENIED(VirtualFreeEx(p, (void *)0x10000, 0, MEM_RELEASE));

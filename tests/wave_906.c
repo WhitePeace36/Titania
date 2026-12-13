@@ -494,7 +494,7 @@ static void test_actctx(void)
         wr = 0;
         ok = QueryActCtxW(0, hctx, &idx, AssemblyDetailedInformationInActivationContext, qbuf, sizeof(qbuf), &wr);
         ACTIVATION_CONTEXT_ASSEMBLY_DETAILED_INFORMATION *ai = (ACTIVATION_CONTEXT_ASSEMBLY_DETAILED_INFORMATION *)qbuf;
-        CHECK(ok && ai->ulFileCount == 1 && ai->ulAssemblyDirectoryNameLength == 0 && ai->lpAssemblyDirectoryName == NULL,
+        CHECK(ok && ai->ulFileCount == 0 && ai->ulAssemblyDirectoryNameLength == 0 && ai->lpAssemblyDirectoryName == NULL,
               "class 3 ok=%d files=%lu dirlen=%lu", ok, ai->ulFileCount, ai->ulAssemblyDirectoryNameLength);
 
         struct { ULONG asm_idx, file_idx; } qi = { 0, 0 };

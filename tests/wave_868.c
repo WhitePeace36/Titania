@@ -242,12 +242,15 @@ static void test_shlwapi(void)
     }
     if (pRelRef) {
         SetLastError(0x77);
-        CHECK(pRelRef() == S_OK && GetLastError() == 0, "SHReleaseThreadRef no-ref -> S_OK, GLE=0");
+        CHECK(pRelRef() == S_FALSE && GetLastError() == 0, "SHReleaseThreadRef no-ref -> S_FALSE, GLE=0");
     }
     if (pShellPal) {
         SetLastError(0);
-        CHECK(pShellPal((HDC)(ULONG_PTR)0xdeadbeef) == NULL && GetLastError() == ERROR_INVALID_HANDLE,
-              "SHCreateShellPalette(bad hdc) gle=%lu", (unsigned long)GetLastError());
+        HGDIOBJ hp = pShellPal((HDC)(ULONG_PTR)0xdeadbeef);
+        DWORD gle = GetLastError();
+        if (hp) DeleteObject(hp);
+        CHECK(hp != NULL && gle == ERROR_INVALID_HANDLE,
+              "SHCreateShellPalette(bad hdc) hp=%p gle=%lu", (void *)hp, (unsigned long)gle);
     }
     if (pRegGetW) {
         CHECK(pRegGetW(NULL, L"sub", L"val", 0, NULL, NULL, NULL) == ERROR_INVALID_PARAMETER,

@@ -687,7 +687,8 @@ static WINAPI HMENU tt_GetMenu(HWND h)
 {
     tt_window *w = tt_window_get(h);
     if (!w) {
-        if (tt_xwin_owner(h, NULL)) return nullptr;
+        UI("user32", GetDesktopWindow, HWND (WINAPI *)(void));
+        if ((GetDesktopWindow_ && h == GetDesktopWindow_()) || tt_xwin_owner(h, NULL)) return nullptr;
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return nullptr;
     }

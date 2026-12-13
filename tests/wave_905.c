@@ -147,9 +147,10 @@ static void test_atom_reg_utf8(HMODULE ntdll)
     if (tbl) {
         USHORT atom = 0;
         CHK(pAdd(tbl, L"wave905_atom", &atom) == 0 && atom, "RtlAddAtomToAtomTable");
-        ULONG ref = 0, pin = 99;
+        ULONG ref = 0xDEAD, pin = 0xDEAD;
         NTSTATUS_ st = pQuery(tbl, atom, &ref, &pin, NULL, NULL);
-        CHK(st == 0 && ref == 1 && pin == 0, "RtlQueryAtomInAtomTable NULL NameLength: st=0x%08lx ref=%lu pin=%lu",
+        CHK(st == (NTSTATUS_)0xC0000005 && ref == 0xDEAD && pin == 0xDEAD,
+            "RtlQueryAtomInAtomTable NULL NameLength: st=0x%08lx ref=%lu pin=%lu",
             (unsigned long)st, ref, pin);
         pDestroy(tbl);
     }

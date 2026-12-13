@@ -2076,7 +2076,7 @@ static void test_misc_helpers(void)
             CloseHandle(ct.done);
             /* SHReleaseThreadRef: releases and clears this thread's reference */
             pSetRef(tobj); IUnknown_AddRef(tobj);
-            CHECK(tc == 2 && pReleaseRef() == S_OK && tc == 1 && pGetThreadRef(&u) == E_NOINTERFACE && pReleaseRef() == S_OK && tc == 1);
+            CHECK(tc == 2 && pReleaseRef() == S_OK && tc == 1 && pGetThreadRef(&u) == E_NOINTERFACE && pReleaseRef() == S_FALSE && tc == 1);
             pSetProc(NULL);
             CHECK(IUnknown_Release(tobj) == 0 && tc == 0 && IUnknown_Release(pobj) == 0 && pc == 0);
         }

@@ -394,6 +394,8 @@ static WINAPI int tt_GetWindowRgnBox(HWND h, RECT *r)
 }
 static WINAPI BOOL tt_GetWindowDisplayAffinity(HWND h, DWORD *a)
 {
+    auto gdw = u32<HWND (WINAPI *)(void)>("GetDesktopWindow");
+    if (gdw && h == gdw()) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (!tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     if (!a) return FALSE;
     *a = 0;

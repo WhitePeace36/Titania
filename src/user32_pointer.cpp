@@ -1048,16 +1048,17 @@ static WINAPI BOOL tt_GetPointerDevice(HANDLE device, void *pointerDevice)
 
 static WINAPI BOOL tt_GetPointerDeviceProperties(HANDLE device, UINT32 *propertyCount, void *pointerProperties)
 {
-    if (!device) return no_pointer();
+    if (!propertyCount) return no_pointer();
+    if (!device) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     pthread_mutex_lock(&pointer_lock);
     PointerDevice *d = find_device_locked(device);
-    if (!d) { pthread_mutex_unlock(&pointer_lock); return no_pointer(); }
+    if (!d) { pthread_mutex_unlock(&pointer_lock); tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     PointerDevice snap = *d;
     pthread_mutex_unlock(&pointer_lock);
 
     NTSTATUS pst = 0;
-    if (!propertyCount || !tt_probe_write_range(propertyCount, sizeof *propertyCount, &pst)) {
-        tt_set_last_error(propertyCount ? 998 /* ERROR_NOACCESS */ : ERROR_INVALID_PARAMETER);
+    if (!tt_probe_write_range(propertyCount, sizeof *propertyCount, &pst)) {
+        tt_set_last_error(998 /* ERROR_NOACCESS */);
         return FALSE;
     }
     UINT32 cap = 0;

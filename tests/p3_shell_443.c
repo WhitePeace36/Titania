@@ -1098,7 +1098,7 @@ static void test_review_regressions(void)
             DWORD wr = 0;
             WriteFile(hf, "unregistered-m1-template", 24, &wr, NULL);
             CloseHandle(hf);
-            CHECK(fnTmpl(tmp_file, 0) == E_INVALIDARG, "M1 dwFlags=0 rejected");
+            CHECK(fnTmpl(tmp_file, 0) == S_FALSE, "M1 dwFlags=0 returns S_FALSE");
             CHECK(fnTmpl(tmp_file, 2 /* SHRVT_VALIDATE */) == S_FALSE, "M1 dwFlags=0 did not write registry");
             DeleteFileW(tmp_file);
         }

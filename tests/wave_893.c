@@ -137,13 +137,13 @@ static void test_security_conformance(void)
     sl = sizeof(sid_out); dl = sizeof(dom_out);
     CHECK(!LookupAccountNameA(NULL, "ntauthority\\Network Service", sid_out, &sl, dom_out, &dl, &use) && GetLastError() == ERROR_NONE_MAPPED, "reject ntauthority\\Network Service");
 
-    /* 4. MACHINE\Software group SID is BUILTIN\Administrators on Win7+/Win11 */
+    /* 4. MACHINE\Software group SID is NT AUTHORITY\SYSTEM (S-1-5-18) on Win11 10.0.26100 */
     PSECURITY_DESCRIPTOR reg_sd = NULL;
     err = GetNamedSecurityInfoA("MACHINE\\Software", SE_REGISTRY_KEY, GROUP_SECURITY_INFORMATION, NULL, NULL, NULL, NULL, &reg_sd);
     CHECK(err == ERROR_SUCCESS && reg_sd, "GetNamedSecurityInfo MACHINE\\Software=%lu", err);
     if (reg_sd) {
         PSID grp = NULL; BOOL def = FALSE;
-        CHECK(GetSecurityDescriptorGroup(reg_sd, &grp, &def) && grp && EqualSid(grp, admin_sid), "MACHINE\\Software group == Admins");
+        CHECK(GetSecurityDescriptorGroup(reg_sd, &grp, &def) && grp && IsWellKnownSid(grp, WinLocalSystemSid), "MACHINE\\Software group == SYSTEM");
         LocalFree(reg_sd);
     }
 

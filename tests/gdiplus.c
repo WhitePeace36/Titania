@@ -855,11 +855,11 @@ static void test_fill_bitmap(void)
     GdipDeleteBrush((GpBrush *)half);
     GdipDeleteGraphics(g);
     GdipDisposeImage((GpImage *)b);
-    /* no Graphics on an indexed bitmap (Windows: OutOfMemory) */
+    /* Win7+/Win11: GdipGetImageGraphicsContext succeeds on indexed bitmaps */
     b = new_bitmap(4, 4, PixelFormat8bppIndexed);
-    g = (GpGraphics *)0xdeadbeef;
-    if (b) { EXPECT(GdipGetImageGraphicsContext((GpImage *)b, &g), OutOfMemory); GdipDisposeImage((GpImage *)b); }
-    CHECK(g == (GpGraphics *)0xdeadbeef);
+    g = NULL;
+    if (b) { EXPECT(GdipGetImageGraphicsContext((GpImage *)b, &g), Ok); if (g) GdipDeleteGraphics(g); GdipDisposeImage((GpImage *)b); }
+    CHECK(g != NULL);
     /* a 24 bpp bitmap goes through a converted copy */
     b = new_bitmap(4, 4, PixelFormat24bppRGB);
     if (b && GdipGetImageGraphicsContext((GpImage *)b, &g) == Ok) {

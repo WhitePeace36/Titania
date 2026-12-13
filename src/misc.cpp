@@ -1582,11 +1582,10 @@ static WINAPI LONG tt_DwmGetWindowAttribute(HWND h, DWORD a, void *v, DWORD n)
     if (!w && !dwm_is_desktop(h) && !xw) { tt_set_last_error(ERROR_INVALID_HANDLE); return (LONG)0x80070006; }   /* E_HANDLE */
     if (n && !tt_mem_writable(v, n)) { tt_set_last_error(ERROR_NOACCESS); return (LONG)0x800703e6; }
     if (a == 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */) {
-        if ((w && (w->style & 0x40000000u /* WS_CHILD */)) || (xw && (xi.style & 0x40000000u))) return (LONG)0x80070006;   /* E_HANDLE */
+        if ((!w && !xw) || (w && (w->style & 0x40000000u /* WS_CHILD */)) || (xw && (xi.style & 0x40000000u))) return (LONG)0x80070006;   /* E_HANDLE */
         if (n < 16) return (LONG)0x8007007A;   /* E_NOT_SUFFICIENT_BUFFER */
         if (w) memcpy(v, &w->rect, 16);
-        else if (xw) memcpy(v, &xi.window, 16);
-        else memset(v, 0, 16);
+        else memcpy(v, &xi.window, 16);
         return S_OK;
     }
     if (a == 5 /* DWMWA_CAPTION_BUTTON_BOUNDS */) {

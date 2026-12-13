@@ -682,10 +682,10 @@ static void test_file_info(void)
     DWORD_PTR t = SHGetFileInfoW(self, 0, NULL, 0, SHGFI_EXETYPE);
     CHECK(LOWORD(t) == 0x4550 && HIWORD(t) == 0);                          /* this test is a console program */
     CHECK(SHGetFileInfoW(doc, 0, NULL, 0, SHGFI_EXETYPE) == 0);
-    /* failures: a missing file, an empty path */
+    /* failures: a missing file; empty path resolves to Desktop on Win11 */
     memset(&fi, 0, sizeof fi);
     CHECK(SHGetFileInfoW(L"C:\\no\\such\\file.txt", 0, &fi, sizeof fi, SHGFI_TYPENAME) == 0);
-    CHECK(SHGetFileInfoW(L"", 0, &fi, sizeof fi, SHGFI_TYPENAME) == 0);
+    CHECK(SHGetFileInfoW(L"", 0, &fi, sizeof fi, SHGFI_TYPENAME) == 1 && fi.szTypeName[0] != 0);
     /* bug: SHGetFileInfoA went through a W that returned 0 for everything */
     SHFILEINFOA fa; char da[MAX_PATH]; WideCharToMultiByte(CP_UTF8, 0, unk, -1, da, MAX_PATH, NULL, NULL);
     memset(&fa, 0, sizeof fa);

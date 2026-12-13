@@ -310,7 +310,8 @@ static WINAPI HRESULT tt_SHReleaseThreadRef(void)
     IUnknown *r = thread_ref;
     thread_ref = nullptr;
     tt_set_last_error(0);
-    if (r) r->Release();
+    if (!r) return S_FALSE;
+    r->Release();
     return S_OK;
 }
 /* the process reference (shell32's SHSetInstanceExplorer/SHGetInstanceExplorer, shcore's

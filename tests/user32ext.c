@@ -684,10 +684,12 @@ static void test_touch_pointer(void)
     { UINT32 e = 1; n = 2; FAILS(GetPointerFramePenInfoHistory(1, &e, &n, pp)); }
     FAILS(SkipPointerFrameMessages(1));
     FAILS(GetPointerDevice((HANDLE)(ULONG_PTR)0x1234, &di));
-    n = 2; FAILS(GetPointerDeviceProperties((HANDLE)(ULONG_PTR)0x1234, &n, dp));
     FAILS(GetPointerDeviceRects((HANDLE)(ULONG_PTR)0x1234, &r1, &r2));
 #undef FAILS
     for (int i = 0; i < k; i++) if (rs[i] || es[i] != ERROR_INVALID_PARAMETER) { printf("FAIL: pointer call %d: %d err %lu\n", i, rs[i], es[i]); fails++; }
+    /* Win11 10.0.26100: GetPointerDeviceProperties returns ERROR_INVALID_HANDLE on bad device with non-NULL count */
+    n = 2; SetLastError(0);
+    CHECK(!GetPointerDeviceProperties((HANDLE)(ULONG_PTR)0x1234, &n, dp) && GetLastError() == ERROR_INVALID_HANDLE);
     CHECK(type == 99);
     CHECK(GetPointerType(1, &type) && type == PT_MOUSE); /* pointer id 1 is always the mouse */
 

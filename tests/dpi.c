@@ -484,7 +484,7 @@ static void test_process_context(void)
         CHECK(!SetProcessDpiAwarenessContext(CTX(invalid[k])) && GetLastError() == ERROR_INVALID_PARAMETER);
     }
     SetLastError(0xdeadbeef);
-    CHECK(!SetProcessDpiAwarenessContext(CTX(0x80000012)) && GetLastError() == ERROR_INVALID_PARAMETER);   /* the process flag is no context */
+    CHECK(!SetProcessDpiAwarenessContext(CTX(0x1ff11)) && GetLastError() == ERROR_INVALID_PARAMETER);   /* DPI 511 out of Win11 valid range */
     SetLastError(0xdeadbeef);
     CHECK(!pSetProcessDpiAwarenessInternal(DPI_AWARENESS_INVALID) && GetLastError() == ERROR_INVALID_PARAMETER);
     CHECK(pSetProcessDpiAwareness(3) == E_INVALIDARG);

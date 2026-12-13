@@ -822,6 +822,7 @@ bool token_restricted(token *t) { tt::ScopedLock l(t->lock); return t->filtered 
 } // namespace
 
 static __thread token *spawn_token;   /* CreateProcessAsUser's primary token, around its CreateProcessW */
+bool tt_spawn_token_is_impersonation(void) { return spawn_token && token_type_imp(spawn_token); }
 uint32_t tt_spawn_token_blob(uint8_t *buf, uint32_t cap)
 {
     if (spawn_token) return token_blob(spawn_token, buf, cap);
@@ -957,7 +958,6 @@ static BOOL create_process_token(HANDLE tok, const WCHAR *app, WCHAR *cmd, void 
     if (tv == -4 || tv == -5 || tv == -6) { tt_set_last_error(ERROR_INVALID_HANDLE); return FALSE; }
     TokRef t(tok, 0x8 | 0x1 /* TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY */);
     if (t.fail()) return FALSE;
-    if (token_type_imp(t.t)) { tt_set_last_error(ERROR_BAD_TOKEN_TYPE_); return FALSE; }
     if (tt_debug) {   /* (tests/webview2_sandbox.sh: the browser started its renderers this way) */
         bool restricted = token_restricted(t.t);
         DWORD il; { tt::ScopedLock l(t.t->lock); il = token_il(t.t); }

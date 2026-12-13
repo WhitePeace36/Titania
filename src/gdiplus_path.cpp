@@ -876,11 +876,15 @@ static WINAPI GpStatus tt_GdipGetPathWorldBounds(GpPath *p, GpRectF *r, const Gp
     if (!path_bounds(*p, m, r)) return Ok;
     if (pen) {
         /* Windows' conservative margin, not the outline's bounds: a miter may reach miter_limit half-widths once there
-         * is a join, an anchor end cap (LineCap*Anchor) 2.2 widths (Wine gdiplus:graphicspath test_worldbounds) */
+         * is a join, an anchor end cap (LineCap*Anchor) 2.2 widths (2.4 for LineCapArrowAnchor); UnitPixel pens do
+         * not scale with m (Wine gdiplus:graphicspath test_worldbounds, Win11 10.0.26100) */
         REAL w = widen_width(pen), hw = w / 2;
         if (p->pts.size() > 2) hw = std::max(hw, w * pen->miter_limit / 2);
-        if (pen->end_cap & 0x10 /* LineCapNoAnchor and the other anchors */) hw = std::max(hw, w * 2.2f);
-        if (m) hw *= sqrtf(fabsf(m->m[0] * m->m[3] - m->m[1] * m->m[2]));
+        if (pen->end_cap & 0x10 /* LineCapNoAnchor and the other anchors */) {
+            REAL anchor = (pen->end_cap == LineCapArrowAnchor) ? 2.4f : 2.2f;
+            hw = std::max(hw, w * anchor);
+        }
+        if (m && pen->unit != UnitPixel) hw *= sqrtf(fabsf(m->m[0] * m->m[3] - m->m[1] * m->m[2]));
         r->X -= hw; r->Y -= hw; r->Width += 2 * hw; r->Height += 2 * hw;
     }
     return Ok;

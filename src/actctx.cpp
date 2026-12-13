@@ -1966,7 +1966,7 @@ static WINAPI BOOL tt_QueryActCtxW(DWORD flags, HANDLE h, void *sub, ULONG cls, 
         memset(buf, 0, need);
         ACTCTX_ASM_DETAILED_INFO_ info = {};
         info.ulManifestVersionMajor = 1;
-        info.ulFileCount = ai.file_count;
+        info.ulFileCount = (idx == 1 && ai.dir_win.empty()) ? 0 : ai.file_count;
         BYTE *tail = (BYTE *)buf + sizeof(ACTCTX_ASM_DETAILED_INFO_);
         if (!w_id.empty()) {
             info.ulEncodedAssemblyIdentityLength = (DWORD)((w_id.size() - 1) * sizeof(WCHAR));

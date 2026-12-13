@@ -650,7 +650,18 @@ static int foreign_class_name(HWND h, void *buf, int n, bool ansi)
 WINAPI int tt_user32::tt_GetClassNameW(HWND h, LPWSTR buf, int n)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) return foreign_class_name(h, buf, n, false);
+    if (!w) {
+        if (h == tt_GetDesktopWindow()) {
+            if (n <= 0) return 0;
+            static const WCHAR desk[] = { '#', '3', '2', '7', '6', '9', 0 };
+            int l = 6; if (l >= n) l = n - 1;
+            if (!buf || !tt_mem_writable(buf, (size_t)(l + 1) * 2)) { tt_set_last_error(buf ? 998 : ERROR_INVALID_PARAMETER); return 0; }
+            memcpy(buf, desk, (size_t)l * 2);
+            buf[l] = 0;
+            return l;
+        }
+        return foreign_class_name(h, buf, n, false);
+    }
     if (n <= 0) return 0;
     int l = (int)tt_wcslen(w->cls->name); if (l >= n) l = n - 1;
     if (!buf || !tt_mem_writable(buf, (size_t)(l + 1) * 2)) { tt_set_last_error(buf ? 998 : ERROR_INVALID_PARAMETER); return 0; }
@@ -674,6 +685,16 @@ WINAPI int tt_user32::tt_GetClassNameA(HWND h, LPSTR buf, int n)
 {
     tt_window *w = tt_window_get(h);
     if (!w) {
+        if (h == tt_GetDesktopWindow()) {
+            if (n <= 0) return 0;
+            static const char desk[] = "#32769";
+            int l = 6; if (l >= n) l = n - 1;
+            if (!buf || !tt_mem_writable(buf, (size_t)(l + 1))) { tt_set_last_error(buf ? 998 : ERROR_INVALID_PARAMETER); return 0; }
+            memcpy(buf, desk, (size_t)l);
+            buf[l] = 0;
+            if (__builtin_expect(tt_debug >= 2, 0)) tt_trace_text_a("GetClassNameA", h, buf, l, __builtin_return_address(0));
+            return l;
+        }
         int r = foreign_class_name(h, buf, n, true);
         if (__builtin_expect(tt_debug >= 2, 0)) tt_trace_text_a("GetClassNameA", h, buf, r, __builtin_return_address(0));
         return r;

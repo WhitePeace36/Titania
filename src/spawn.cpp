@@ -1245,6 +1245,7 @@ extern NTSTATUS tt_dbg_validate_port(HANDLE h);
 extern bool tt_dbg_created_port(DWORD pid, HANDLE hproc, HANDLE dbg_handle, bool only_this);
 extern NTSTATUS tt_spawn_token_enter(HANDLE tok, void **saved, void **held);
 extern void tt_spawn_token_leave(void *saved, void *held);
+extern bool tt_spawn_token_is_impersonation(void);
 
 namespace {
 struct spawn_opts {
@@ -1840,6 +1841,7 @@ static WINAPI BOOL tt_CreateProcessW(const WCHAR *app, WCHAR *cmdline, void *pat
         opt.cmd = u"C:\\windows\\system32\\cmd.exe /c \"" + opt.cmd + u"\"";
     }
     if (!is_pe(opt.exe, &opt.subsys)) { tt_set_last_error(193 /* ERROR_BAD_EXE_FORMAT */); return FALSE; }
+    if (tt_spawn_token_is_impersonation()) { tt_set_last_error(1349 /* ERROR_BAD_TOKEN_TYPE */); return FALSE; }
     opt.envb = env ? env_block_from(env, (flags & 0x400 /* CREATE_UNICODE_ENVIRONMENT */) != 0) : env_block_of_parent();
     opt.inherit = inherit != 0;
     std::vector<HANDLE> job_list;

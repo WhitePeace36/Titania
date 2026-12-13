@@ -610,7 +610,7 @@ std::vector<BYTE> tt_key_security(DWORD what, bool user)
         }
         put(0, o.b, sid_len(o.b));
     }
-    if (what & 2) put(1, user ? system.b : admins.b, sid_len(user ? system.b : admins.b));
+    if (what & 2) put(1, system.b, sid_len(system.b));
     if (what & 4) put(3, acl.data(), acl.size());
     return sd;
 }

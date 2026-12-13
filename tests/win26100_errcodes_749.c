@@ -248,7 +248,7 @@ static void test_group1_ntdll_kernelbase(void)
         }
         if (hnoq) pNtClose(hnoq);
 
-        /* Open with DIRECTORY_QUERY only, try creating child under it -> STATUS_ACCESS_DENIED (fixed in Wave 752). */
+        /* Open with DIRECTORY_QUERY only, create child under it -> STATUS_SUCCESS on Win11 10.0.26100 (Pass 29). */
         HANDLE hro = NULL;
         st = pOpenDir(&hro, 0x0001 /* DIRECTORY_QUERY only */, &oa);
         CHECK(st == ST_SUCCESS && hro != NULL, "NtOpenDirectoryObject(readonly) got 0x%08lx", (unsigned long)st);
@@ -258,7 +258,7 @@ static void test_group1_ntdll_kernelbase(void)
             OA_ sub_oa = { sizeof(sub_oa), hro, &sub_u, 0, NULL, NULL };
             HANDLE hchild = NULL;
             st = pCreateDir(&hchild, 0x000F000F, &sub_oa);
-            CHECK(st == ST_ACCESS_DENIED, "NtCreateDirectoryObject(ro root) got 0x%08lx", (unsigned long)st);
+            CHECK(st == ST_SUCCESS && hchild != NULL, "NtCreateDirectoryObject(ro root) got 0x%08lx", (unsigned long)st);
             if (hchild) pNtClose(hchild);
             pNtClose(hro);
         }

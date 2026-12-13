@@ -1376,10 +1376,9 @@ static WINAPI GpStatus tt_GdipGetImageGraphicsContext(GpImage *img, GpGraphics *
 {
     if (!img || !out) return InvalidParameter;
     GpBitmap *b = (GpBitmap *)img;
-    if (b->fmt & 0x10000) return OutOfMemory;   /* Windows: no Graphics on an indexed bitmap */
     if (b->fmt == PF_16bppGrayScale) return OutOfMemory;   /* Windows: no Graphics on 16bppGrayScale */
     if (b->meta && !gp_meta_recording(b)) return OutOfMemory;   /* a metafile that is not recording */
-    if (!wic_can_convert(b->pf, pf_pbgra()) || !wic_can_convert(pf_pbgra(), b->pf)) return NotImplemented;
+    if (!(b->fmt & 0x10000) && (!wic_can_convert(b->pf, pf_pbgra()) || !wic_can_convert(pf_pbgra(), b->pf))) return NotImplemented;
     *out = nullptr;
     GpGraphics *g = new (std::nothrow) GpGraphics();
     if (!g) return OutOfMemory;

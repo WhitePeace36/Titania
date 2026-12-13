@@ -971,19 +971,21 @@ static void __attribute__((noreturn)) restore_context(CONTEXT *ctx, EXCEPTION_RE
     if (rec && rec->ExceptionCode == STATUS_LONGJUMP_ && rec->NumberParameters >= 1) {
         const tt_jump_buffer *jb = (const tt_jump_buffer *)(uintptr_t)rec->ExceptionInformation[0];
         if (jb) {
-            if ((safe_ctx.ContextFlags & CONTEXT_FLOATING_POINT) != CONTEXT_FLOATING_POINT)
-                sanitize_fp_state(&safe_ctx);
             ctx->Rbx = safe_ctx.Rbx = jb->Rbx; ctx->Rsp = safe_ctx.Rsp = jb->Rsp; ctx->Rbp = safe_ctx.Rbp = jb->Rbp;
             ctx->Rsi = safe_ctx.Rsi = jb->Rsi; ctx->Rdi = safe_ctx.Rdi = jb->Rdi;
             ctx->R12 = safe_ctx.R12 = jb->R12; ctx->R13 = safe_ctx.R13 = jb->R13;
             ctx->R14 = safe_ctx.R14 = jb->R14; ctx->R15 = safe_ctx.R15 = jb->R15;
             ctx->Rip = safe_ctx.Rip = jb->Rip;
             memcpy(&ctx->FltSave.XmmRegisters[6], jb->Xmm, sizeof jb->Xmm);
-            memcpy(&safe_ctx.FltSave.XmmRegisters[6], jb->Xmm, sizeof jb->Xmm);
-            ctx->FltSave.ControlWord = safe_ctx.FltSave.ControlWord = jb->FpCsr;
-            ctx->MxCsr = safe_ctx.MxCsr = jb->MxCsr;
-            ctx->FltSave.MxCsr = safe_ctx.FltSave.MxCsr = jb->MxCsr;
-            safe_ctx.ContextFlags |= CONTEXT_FLOATING_POINT;
+            ctx->FltSave.ControlWord = jb->FpCsr;
+            ctx->MxCsr = jb->MxCsr;
+            ctx->FltSave.MxCsr = jb->MxCsr;
+            if ((safe_ctx.ContextFlags & CONTEXT_FLOATING_POINT) == CONTEXT_FLOATING_POINT) {
+                memcpy(&safe_ctx.FltSave.XmmRegisters[6], jb->Xmm, sizeof jb->Xmm);
+                safe_ctx.FltSave.ControlWord = jb->FpCsr;
+                safe_ctx.MxCsr = jb->MxCsr;
+                safe_ctx.FltSave.MxCsr = jb->MxCsr;
+            }
         }
     }
     tt_seh_frames_left((uintptr_t)safe_ctx.Rsp);   /* before a consolidated unwind's catch block runs */
