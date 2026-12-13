@@ -96,6 +96,7 @@ NTSTATUS_ put_bytes(const void *v, ULONG n, BYTE *out, ULONG cb, ULONG *res)
     *res = n;
     if (!out) return ST_OK;
     if (cb < n) return ST_BUFFER_TOO_SMALL;
+    if (n && !tt_mem_writable(out, n)) return ST_INVALID_PARAMETER;
     memcpy(out, v, n);
     return ST_OK;
 }
@@ -106,6 +107,7 @@ NTSTATUS_ put_wstr(const char *s, BYTE *out, ULONG cb, ULONG *res)
     *res = n;
     if (!out) return ST_OK;
     if (cb < n) return ST_BUFFER_TOO_SMALL;
+    if (n && !tt_mem_writable(out, n)) return ST_INVALID_PARAMETER;
     for (ULONG i = 0; i < n / 2; i++) ((WCHAR *)out)[i] = (WCHAR)s[i];
     return ST_OK;
 }

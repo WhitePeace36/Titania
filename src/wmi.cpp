@@ -1241,23 +1241,35 @@ static void collect(const std::string &cls, std::vector<object> &out)
         add_s(o, "SystemName", comp);
         out.push_back(std::move(o));
     } else if (ieq(cls, "Win32_TimeZone")) {
-        time_t now = time(nullptr);
-        struct tm tm = {};
-        localtime_r(&now, &tm);
-        long off_min = tm.tm_gmtoff / 60;
-        long abs_min = off_min < 0 ? -off_min : off_min;
-        char cap[96];
+        struct WMI_TZI {
+            LONG Bias; WCHAR StandardName[32]; WORD StandardDate[8]; LONG StandardBias;
+            WCHAR DaylightName[32]; WORD DaylightDate[8]; LONG DaylightBias;
+        };
+        static_assert(sizeof(WMI_TZI) == 172, "TIME_ZONE_INFORMATION ABI");
+        typedef DWORD (WINAPI *gtzi_t)(WMI_TZI *);
+        static void *s_gtzi;
+        auto pGtzi = (gtzi_t)tt_cached_builtin(&s_gtzi, "kernel32", "GetTimeZoneInformation");
+        WMI_TZI tzi = {};
+        DWORD saved_err = tt_get_last_error();
+        if (pGtzi) pGtzi(&tzi);
+        tt_set_last_error(saved_err);
+        long wmi_bias = -(long)tzi.Bias;
+        long abs_min = wmi_bias < 0 ? -wmi_bias : wmi_bias;
+        std::string std_name = u8(tzi.StandardName);
+        if (std_name.empty()) std_name = "Coordinated Universal Time";
+        std::string dst_name = u8(tzi.DaylightName);
+        if (dst_name.empty()) dst_name = std_name;
+        char cap[128];
         snprintf(cap, sizeof cap, "(UTC%c%02ld:%02ld) %s",
-                 off_min < 0 ? '-' : '+', abs_min / 60, abs_min % 60,
-                 (tm.tm_zone && tm.tm_zone[0]) ? tm.tm_zone : "Coordinated Universal Time");
+                 wmi_bias < 0 ? '-' : '+', abs_min / 60, abs_min % 60, std_name.c_str());
         object o; o.cls = "Win32_TimeZone";
-        add_i(o, "Bias", off_min, CIM_SINT32);
+        add_i(o, "Bias", wmi_bias, CIM_SINT32);
         add_s(o, "Caption", cap);
         add_s(o, "Description", cap);
-        add_s(o, "StandardName", (tzname[0] && tzname[0][0]) ? tzname[0] : "Coordinated Universal Time");
-        add_s(o, "DaylightName", (tzname[1] && tzname[1][0]) ? tzname[1] : "Coordinated Universal Time");
-        add_i(o, "StandardBias", 0, CIM_SINT32);
-        add_i(o, "DaylightBias", daylight ? -60 : 0, CIM_SINT32);
+        add_s(o, "StandardName", std_name);
+        add_s(o, "DaylightName", dst_name);
+        add_i(o, "StandardBias", tzi.StandardBias, CIM_SINT32);
+        add_i(o, "DaylightBias", tzi.DaylightBias, CIM_SINT32);
         add_null(o, "SettingID", CIM_STRING);
         out.push_back(std::move(o));
     } else if (ieq(cls, "Win32_StartupCommand") ||
@@ -5061,8 +5073,8 @@ static bool acpi_table(DWORD id, std::vector<unsigned char> &t)
         uint32_t len = 36;
         memcpy(t.data() + 4, &len, 4);
         t[8] = 1;
-        memcpy(t.data() + 10, "TITAN ", 6);
-        memcpy(t.data() + 16, "TITANIA ", 8);
+        memcpy(t.data() + 10, "ALASKA", 6);
+        memcpy(t.data() + 16, "A M I   ", 8);
         unsigned char sum = 0;
         for (unsigned char b : t) sum = (unsigned char)(sum + b);
         t[9] = (unsigned char)(0 - sum);
@@ -5092,6 +5104,7 @@ static WINAPI UINT tt_GetSystemFirmwareTable(DWORD provider, DWORD id, void *buf
     else if (provider == FW_RSMB) t = smbios_table();   /* one table: the id does not matter */
     else { tt_set_last_error(1 /* ERROR_INVALID_FUNCTION */); return 0; }
     if (!buf || size < t.size()) { tt_set_last_error(122 /* ERROR_INSUFFICIENT_BUFFER */); return (UINT)t.size(); }
+    if (!tt_mem_writable(buf, t.size())) { tt_set_last_error(998 /* ERROR_NOACCESS */); return 0; }
     memcpy(buf, t.data(), t.size());
     return (UINT)t.size();
 }

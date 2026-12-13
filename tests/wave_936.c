@@ -304,6 +304,8 @@ static void test_firmware_table(void)
         UINT ng = pGSFT(0x41435049u, 0, buf, n0);
         CHECK(ng == n0 && GetLastError() == 0x55AA1234u,
               "ACPI id=0 full ng=%u n0=%u gle=0x%lx", ng, n0, (unsigned long)GetLastError());
+        CHECK(memcmp(buf + 10, "TITAN", 5) != 0 && memcmp(buf + 16, "TITAN", 5) != 0,
+              "ACPI id=0 must not leak Titania OEM string");
         HeapFree(GetProcessHeap(), 0, buf);
     }
     CHECK(pGSFT(0x41435049u, 0x12345678u, NULL, 0) == 0 && GetLastError() == ERROR_NOT_FOUND,
