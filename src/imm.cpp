@@ -21,6 +21,7 @@
  *    thread's hidden "IME" window.
  */
 #include "user.h"
+#include "xwindow.h"
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -349,7 +350,11 @@ void tt_imm_focus_changed(HWND old_focus, HWND new_focus)
 static WINAPI void *tt_ImmGetContext(HWND h)
 {
     if (!h) return nullptr;
-    if (!tt_window_get(h)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return nullptr; }
+    if (!tt_window_get(h)) {
+        if (tt_xwin_owner(h, NULL)) return nullptr;
+        tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+        return nullptr;
+    }
     if (thread_disabled(current_tid())) return nullptr;
     return window_ctx(h).get();
 }
@@ -931,7 +936,11 @@ static WINAPI DWORD tt_ImmGetCandidateListCountA(void *himc, DWORD *count) { ret
 /* the thread's hidden IME window */
 static WINAPI HWND tt_ImmGetDefaultIMEWnd(HWND h)
 {
-    if (h && !tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return nullptr; }
+    if (h && !tt_window_get(h)) {
+        if (tt_xwin_owner(h, NULL)) return nullptr;
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return nullptr;
+    }
     DWORD tid = current_tid();
     {
         tt::ScopedLock l(imm_lock);
@@ -1694,7 +1703,11 @@ static WINAPI BOOL tt_ImmSetStatusWindowPos(void *himc, const POINT *lpptPos)
 static WINAPI UINT tt_ImmGetVirtualKey(HWND hWnd)
 {
     if (!hWnd) return 0xE5 /* VK_PROCESSKEY */;
-    if (!tt_window_get(hWnd)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0xE5; }
+    if (!tt_window_get(hWnd)) {
+        if (tt_xwin_owner(hWnd, NULL)) return 0xE5;
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return 0xE5;
+    }
     imc_ref c = window_ctx(hWnd);
     if (!c) return 0xE5;
     tt::ScopedLock l(imm_lock);
@@ -2187,6 +2200,7 @@ static WINAPI BOOL tt_ImmWINNLSGetEnableStatus(HWND hWnd)
 static WINAPI UINT tt_ImmWINNLSGetIMEHotkey(HWND hWnd)
 {
     if (hWnd && !tt_window_get(hWnd)) {
+        if (tt_xwin_owner(hWnd, NULL)) return 0;
         tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
         return 0;
     }

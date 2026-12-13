@@ -495,16 +495,6 @@ static NTSTATUS open_reg_rel(ULONG rel, const WCHAR *path, HANDLE *out_handle, b
 
 /* ================================================================== Misc state */
 
-static pthread_mutex_t g_peb_lock = []() {
-    pthread_mutex_t m;
-    pthread_mutexattr_t a;
-    pthread_mutexattr_init(&a);
-    pthread_mutexattr_settype(&a, PTHREAD_MUTEX_RECURSIVE);
-    pthread_mutex_init(&m, &a);
-    pthread_mutexattr_destroy(&a);
-    return m;
-}();
-
 static __thread HANDLE g_current_tx = nullptr;
 
 struct NTUSER_PFN_STATE_ {
@@ -2038,9 +2028,9 @@ static WINAPI NTSTATUS tt_NtAlertMultipleThreadByThreadId(HANDLE *tids, ULONG co
     return ST_SUCCESS;
 }
 
-extern "C" BOOLEAN tt_peb_lock_try_acquire(void) { return pthread_mutex_trylock(&g_peb_lock) == 0 ? TRUE : FALSE; }
-static WINAPI void tt_RtlAcquirePebLock(void) { pthread_mutex_lock(&g_peb_lock); }
-static WINAPI void tt_RtlReleasePebLock(void) { pthread_mutex_unlock(&g_peb_lock); }
+extern "C" BOOLEAN tt_peb_lock_try_acquire(void) { return tt_fast_peb_lock_try(); }
+static WINAPI void tt_RtlAcquirePebLock(void) { tt_fast_peb_lock_acquire(); }
+static WINAPI void tt_RtlReleasePebLock(void) { tt_fast_peb_lock_release(); }
 
 struct TEB_ACTIVE_FRAME_ { ULONG Flags; TT_PAD64(p0) TEB_ACTIVE_FRAME_ *Previous; const void *Context; };
 

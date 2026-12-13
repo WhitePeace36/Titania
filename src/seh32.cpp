@@ -1767,8 +1767,10 @@ static WINAPI NTSTATUS tt_KiRaiseUserExceptionDispatcher(void)
 static WINAPI NTSTATUS tt_KiUserCallbackDispatcher(ULONG id, void *args, ULONG len)
 {
     typedef NTSTATUS (WINAPI *kcb_t)(void *, ULONG);
-    kcb_t *table = tt_peb ? *(kcb_t **)(tt_peb + 0x2C) : nullptr;
+    kcb_t *table = tt_peb ? *(kcb_t **)(tt_peb + PEB_KernelCallbackTable) : nullptr;
     if (!table) return (NTSTATUS)0xC000000D;
+    if ((void **)table == __atomic_load_n(&tt_u32_kcb_table, __ATOMIC_ACQUIRE) && id >= TT_U32_KCB_COUNT)
+        return (NTSTATUS)0xC000000D;
     kcb_t fn = nullptr;
     NTSTATUS pst = 0;
     if (!tt_probe_read_val(&table[id], &fn, &pst) || !fn) return pst ? pst : (NTSTATUS)0xC000000D;

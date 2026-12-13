@@ -12,6 +12,7 @@
 #include "titania.h"
 #include "nls.h"
 #include "user.h"
+#include "xwindow.h"
 #include "controls_ref.h"
 #include <wctype.h>
 #include <mutex>
@@ -683,14 +684,26 @@ WNDPROC tt_system_class_proc(const WCHAR *name, int *wnd_extra, UINT *style, int
 
 /* ------------------------------------------------------------------ small user32 helpers */
 
-static WINAPI int tt_GetDlgCtrlID(HWND h) { tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return 0; } return (int)w->id; }
+static WINAPI int tt_GetDlgCtrlID(HWND h)
+{
+    if (tt_window *w = tt_window_get(h)) return (int)w->id;
+    tt_xwin_info xi;
+    if (tt_xwin_query(h, &xi)) return (int)xi.id;
+    tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+    return 0;
+}
 static WINAPI BOOL tt_ReplyMessage(LRESULT r) { return tt_user_reply_message(r); }
 bool tt_window_update_region(HWND h, pixman_region32_t *out, bool erase);   /* user32.cpp */
 /* the update region's bounding box (client coordinates); erase: WM_ERASEBKGND first if one is due */
 static WINAPI BOOL tt_GetUpdateRect(HWND h, RECT *r, BOOL erase)
 {
     pixman_region32_t u; pixman_region32_init(&u);
-    if (!tt_window_update_region(h, &u, erase)) { pixman_region32_fini(&u); tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!tt_window_update_region(h, &u, erase)) {
+        pixman_region32_fini(&u);
+        if (tt_xwin_owner(h, NULL)) { if (r) *r = RECT{}; return FALSE; }
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return FALSE;
+    }
     bool any = pixman_region32_not_empty(&u);
     if (r) { pixman_box32_t *e = pixman_region32_extents(&u); *r = any ? RECT{ e->x1, e->y1, e->x2, e->y2 } : RECT{}; }
     pixman_region32_fini(&u);
@@ -803,6 +816,8 @@ static WINAPI int tt_GetUpdateRgn(HWND h, HANDLE rgn, BOOL erase)
     if (tt_window_update_region(h, &u, erase)) {
         int n = pixman_region32_n_rects(&u);
         if (tt_gdi_region_set(rgn, &u)) type = n == 0 ? 1 : n == 1 ? 2 : 3;
+    } else if (tt_xwin_owner(h, NULL)) {
+        if (tt_gdi_region_set(rgn, &u)) type = 1;
     } else tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
     pixman_region32_fini(&u);
     return type;

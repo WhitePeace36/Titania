@@ -2071,6 +2071,7 @@ run "wave_897 (Wave 897: O(N^2)/O(N^3) anti-cheat & runtime iterator freeze kill
 run "wave_889 (Wave 889: Win11 26100 Oracle Pass 28 parity across vm/rtl/kernelbase/ole32/codepage/wininet/wintrust)" "WAVE_889 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_889.exe
 run "wave_901 (Wave 901: shlwapi Wine conformance + Win11 26100 Matrix OK->EXC zero-kill & parity)" "WAVE_901 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_901.exe
 run "wave_899 (Wave 899: combined windowscodecs Wine conformance Win11 26100 pass)" "WAVE_899 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_899.exe
+run "wave_896 (Wave 896: PEB KernelCallbackTable, x64 TlsExpansionBitmap 0x238, Win11 26100 PEB parity & BO4 cross-process HWND siblings)" "WAVE_896 OK" env WAYLAND_DISPLAY=titania-none-$$ TITANIA_STRICT=1 ../titania wave_896.exe
 par_flush
 par_flush_serial
 [ -z "$ran_wayland" ] && skip "Wayland tests" "no WAYLAND_DISPLAY (or set TITANIA_TEST_WESTON=1 / TITANIA_TEST_KWIN=1)"

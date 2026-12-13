@@ -5,6 +5,7 @@
  */
 #include "titania.h"
 #include "user.h"
+#include "xwindow.h"
 #include "com.h"
 #include <pthread.h>
 #include <unordered_map>
@@ -768,7 +769,11 @@ static WINAPI HRESULT tt_HitTestThemeBackground(HANDLE hTheme, HDC hdc, int iPar
 
 static WINAPI BOOL tt_IsThemeDialogTextureEnabled(HWND hwnd)
 {
-    if (!tt_window_get(hwnd)) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return FALSE; }
+    if (!tt_window_get(hwnd)) {
+        if (tt_xwin_owner(hwnd, NULL)) return FALSE;
+        tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */);
+        return FALSE;
+    }
     return tt_ux_is_dialog_texture_enabled(hwnd);
 }
 

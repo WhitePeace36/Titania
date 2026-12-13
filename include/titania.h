@@ -446,47 +446,89 @@ static_assert(sizeof(RTL_USER_PROCESS_PARAMETERS) == (TT_64 ? 0x410 : 0x2A4), "R
 #define PEB_SIZE 0x1000
 #define PEB_BeingDebugged     0x002
 #ifdef __x86_64__
-#define PEB_ImageBaseAddress  0x010
-#define PEB_Ldr               0x018
-#define PEB_ProcessParameters 0x020
-#define PEB_ProcessHeap       0x030
-#define PEB_ApiSetMap         0x068
-#define PEB_TlsBitmap         0x078   /* RTL_BITMAP *: 64 bits in TlsBitmapBits */
-#define PEB_TlsBitmapBits     0x080
-#define PEB_TlsExpansionBitmap 0x320  /* RTL_BITMAP *: 1024 bits in TlsExpansionBitmapBits */
-#define PEB_TlsExpansionBitmapBits 0x328
-#define PEB_NumberOfProcessors 0x0B8
-#define PEB_NtGlobalFlag      0x0BC
-#define PEB_NumberOfHeaps     0x0E8
-#define PEB_MaximumNumberOfHeaps 0x0EC
-#define PEB_ProcessHeaps      0x0F0
-#define PEB_GdiSharedHandleTable 0x0F8
-#define PEB_OSMajorVersion    0x118
-#define PEB_OSMinorVersion    0x11C
-#define PEB_OSBuildNumber     0x120
-#define PEB_OSPlatformId      0x124
-#define PEB_SessionId         0x2C0
+#define PEB_Mutant                         0x008
+#define PEB_ImageBaseAddress               0x010
+#define PEB_Ldr                            0x018
+#define PEB_ProcessParameters              0x020
+#define PEB_ProcessHeap                    0x030
+#define PEB_FastPebLock                    0x038
+#define PEB_KernelCallbackTable            0x058
+#define PEB_ApiSetMap                      0x068
+#define PEB_TlsBitmap                      0x078   /* RTL_BITMAP *: 64 bits in TlsBitmapBits */
+#define PEB_TlsBitmapBits                  0x080
+#define PEB_ReadOnlySharedMemoryBase       0x088
+#define PEB_ReadOnlyStaticServerData       0x098
+#define PEB_AnsiCodePageData               0x0A0
+#define PEB_OemCodePageData                0x0A8
+#define PEB_UnicodeCaseTableData           0x0B0
+#define PEB_NumberOfProcessors             0x0B8
+#define PEB_NtGlobalFlag                   0x0BC
+#define PEB_CriticalSectionTimeout         0x0C0
+#define PEB_HeapSegmentReserve             0x0C8
+#define PEB_HeapSegmentCommit              0x0D0
+#define PEB_HeapDeCommitTotalFreeThreshold 0x0D8
+#define PEB_HeapDeCommitFreeBlockThreshold 0x0E0
+#define PEB_NumberOfHeaps                  0x0E8
+#define PEB_MaximumNumberOfHeaps           0x0EC
+#define PEB_ProcessHeaps                   0x0F0
+#define PEB_GdiSharedHandleTable           0x0F8
+#define PEB_GdiDCAttributeList             0x108
+#define PEB_LoaderLock                     0x110
+#define PEB_OSMajorVersion                 0x118
+#define PEB_OSMinorVersion                 0x11C
+#define PEB_OSBuildNumber                  0x120
+#define PEB_OSPlatformId                   0x124
+#define PEB_ActiveProcessAffinityMask      0x138
+#define PEB_TlsExpansionBitmap             0x238   /* RTL_BITMAP *: 1024 bits in TlsExpansionBitmapBits */
+#define PEB_TlsExpansionBitmapBits         0x240
+#define PEB_SessionId                      0x2C0
+#define PEB_SystemDefaultActivationContextData 0x308
+#define PEB_ActiveCodePage                 0x34C
+#define PEB_OemCodePage                    0x34E
+#define PEB_CsrServerReadOnlySharedMemoryBase 0x380
+#define PEB_TppWorkerpList                 0x390
 #else   /* 32-bit PEB */
-#define PEB_ImageBaseAddress  0x008
-#define PEB_Ldr               0x00C
-#define PEB_ProcessParameters 0x010
-#define PEB_ProcessHeap       0x018
-#define PEB_ApiSetMap         0x038
-#define PEB_TlsBitmap         0x040
-#define PEB_TlsBitmapBits     0x044
-#define PEB_TlsExpansionBitmap 0x150
-#define PEB_TlsExpansionBitmapBits 0x154
-#define PEB_NumberOfProcessors 0x064
-#define PEB_NtGlobalFlag      0x068
-#define PEB_NumberOfHeaps     0x088
-#define PEB_MaximumNumberOfHeaps 0x08C
-#define PEB_ProcessHeaps      0x090
-#define PEB_GdiSharedHandleTable 0x094
-#define PEB_OSMajorVersion    0x0A4
-#define PEB_OSMinorVersion    0x0A8
-#define PEB_OSBuildNumber     0x0AC
-#define PEB_OSPlatformId      0x0B0
-#define PEB_SessionId         0x1D4
+#define PEB_Mutant                         0x004
+#define PEB_ImageBaseAddress               0x008
+#define PEB_Ldr                            0x00C
+#define PEB_ProcessParameters              0x010
+#define PEB_ProcessHeap                    0x018
+#define PEB_FastPebLock                    0x01C
+#define PEB_KernelCallbackTable            0x02C
+#define PEB_ApiSetMap                      0x038
+#define PEB_TlsBitmap                      0x040
+#define PEB_TlsBitmapBits                  0x044
+#define PEB_ReadOnlySharedMemoryBase       0x04C
+#define PEB_ReadOnlyStaticServerData       0x054
+#define PEB_AnsiCodePageData               0x058
+#define PEB_OemCodePageData                0x05C
+#define PEB_UnicodeCaseTableData           0x060
+#define PEB_NumberOfProcessors             0x064
+#define PEB_NtGlobalFlag                   0x068
+#define PEB_CriticalSectionTimeout         0x070
+#define PEB_HeapSegmentReserve             0x078
+#define PEB_HeapSegmentCommit              0x07C
+#define PEB_HeapDeCommitTotalFreeThreshold 0x080
+#define PEB_HeapDeCommitFreeBlockThreshold 0x084
+#define PEB_NumberOfHeaps                  0x088
+#define PEB_MaximumNumberOfHeaps           0x08C
+#define PEB_ProcessHeaps                   0x090
+#define PEB_GdiSharedHandleTable           0x094
+#define PEB_GdiDCAttributeList             0x09C
+#define PEB_LoaderLock                     0x0A0
+#define PEB_OSMajorVersion                 0x0A4
+#define PEB_OSMinorVersion                 0x0A8
+#define PEB_OSBuildNumber                  0x0AC
+#define PEB_OSPlatformId                   0x0B0
+#define PEB_ActiveProcessAffinityMask      0x0C0
+#define PEB_TlsExpansionBitmap             0x150
+#define PEB_TlsExpansionBitmapBits         0x154
+#define PEB_SessionId                      0x1D4
+#define PEB_SystemDefaultActivationContextData 0x200
+#define PEB_ActiveCodePage                 0x228
+#define PEB_OemCodePage                    0x22A
+#define PEB_CsrServerReadOnlySharedMemoryBase 0x248
+#define PEB_TppWorkerpList                 0x254
 #endif
 /* The two RTL_BITMAP headers PEB_TlsBitmap / PEB_TlsExpansionBitmap point to (ntdll data on Windows) own the last
  * bytes of the PEB page; nothing else may use that tail. */
@@ -495,8 +537,8 @@ struct tt_peb_bitmap { unsigned int bits; unsigned int *buf; };   /* RTL_BITMAP:
 #define PEB_ProcessHeapsCap   16
 #define PEB_ProcessHeapsArray (PEB_TlsBitmapHeaders - PEB_ProcessHeapsCap * sizeof(void *))
 static_assert(sizeof(tt_peb_bitmap) == 2 * sizeof(void *), "RTL_BITMAP layout");
-static_assert(PEB_ProcessHeapsArray >= PEB_TlsExpansionBitmapBits + 128, "ProcessHeaps and TLS bitmap headers lie above every PEB field");
-static_assert(PEB_ProcessHeapsArray >= PEB_SessionId + 8, "ProcessHeaps lies above PEB_SessionId");
+static_assert(PEB_TlsExpansionBitmapBits + 128 == PEB_SessionId, "TlsExpansionBitmapBits sits right below PEB_SessionId");
+static_assert(PEB_ProcessHeapsArray >= PEB_TppWorkerpList + 2 * sizeof(void *), "ProcessHeaps and TLS bitmap headers lie above every PEB field");
 
 #define TEB_SIZE              0x2000   /* also on 32-bit: the tt_thread pointer lives at 0x1FF8 */
 #define TEB_ExceptionList     0x000
@@ -1210,8 +1252,15 @@ static inline void *tt_cached_builtin(void **slot, const char *dll, const char *
 
 /* ---- threads / process ---- */
 extern uint8_t *tt_peb;
+extern void **tt_u32_kcb_table;      /* default user32 PEB->KernelCallbackTable (loader.cpp) */
+enum : size_t { TT_U32_KCB_COUNT = 0x500u / sizeof(void *) };
 void tt_loader_publish_lock(void);   /* PEB.LoaderLock -> mirror of the loader lock (RTL_CRITICAL_SECTION) */
 void tt_apiset_map_init(void);       /* PEB.ApiSetMap -> read-only Windows 10 Schema v6 API-set namespace */
+extern "C" void *tt_fast_peb_lock_ptr(void);
+extern "C" void tt_fast_peb_lock_acquire(void);
+extern "C" void tt_fast_peb_lock_release(void);
+extern "C" BOOLEAN tt_fast_peb_lock_try(void);
+void tt_nls_codepage_sync(void);
 extern int tt_debug;
 extern "C" __attribute__((visibility("hidden"))) uint8_t tt_trace_syscalls;   /* TITANIA_TRACE_SYSCALLS=1 */
 /* src/redist.cpp: COM classes of Microsoft redistributables (MSXML 4.0, XAudio2 2.0-2.7), see tt_redist_class there */

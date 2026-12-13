@@ -3690,6 +3690,12 @@ static WINAPI void tt_LeaveCriticalSection(CRITICAL_SECTION *cs)
     if (__atomic_exchange_n(CS_FUTEX(cs), 0, __ATOMIC_RELEASE) == 2) TT_COLD_CALL(cold_futex_wake_one, CS_FUTEX(cs), 0);
 }
 
+static CRITICAL_SECTION g_fast_peb_lock = { (void *)(LONG_PTR)-1, -1, 0, NULL, NULL, 4000 };
+extern "C" void *tt_fast_peb_lock_ptr(void) { return &g_fast_peb_lock; }
+extern "C" void tt_fast_peb_lock_acquire(void) { tt_EnterCriticalSection(&g_fast_peb_lock); }
+extern "C" void tt_fast_peb_lock_release(void) { tt_LeaveCriticalSection(&g_fast_peb_lock); }
+extern "C" BOOLEAN tt_fast_peb_lock_try(void) { return tt_TryEnterCriticalSection(&g_fast_peb_lock) ? TRUE : FALSE; }
+
 static WINAPI NTSTATUS tt_RtlpWaitForCriticalSection(CRITICAL_SECTION *cs)
 {
     NTSTATUS st = 0;

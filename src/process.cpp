@@ -304,15 +304,56 @@ static void set_gs(void *teb)
 
 extern "C" void tt_crt_ioinfo_init(void);
 extern "C" void *tt_gdi_shared_table_init(void);
+static ULONG_PTR peb_affinity_mask(int n)
+{
+    int bits = (int)(sizeof(ULONG_PTR) * 8);
+    if (n <= 0) return 1;
+    if (n >= bits) return ~(ULONG_PTR)0;
+    return ((ULONG_PTR)1 << n) - 1;
+}
 static void peb_init(void)
 {
     tt_peb = ((uint8_t*)tt_vm_mmap_user(PEB_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    *(HANDLE *)(tt_peb + PEB_Mutant) = (HANDLE)(LONG_PTR)-1;
+    *(void **)(tt_peb + PEB_FastPebLock) = tt_fast_peb_lock_ptr();
     *(ULONG *)(tt_peb + PEB_OSMajorVersion) = TT_WIN_MAJOR;
     *(ULONG *)(tt_peb + PEB_OSMinorVersion) = TT_WIN_MINOR;
     *(USHORT *)(tt_peb + PEB_OSBuildNumber) = TT_WIN_BUILD;
     *(ULONG *)(tt_peb + PEB_OSPlatformId) = 2;
-    *(ULONG *)(tt_peb + PEB_NumberOfProcessors) = (ULONG)tt_ncpus();
+    int ncpu = tt_ncpus();
+    *(ULONG *)(tt_peb + PEB_NumberOfProcessors) = (ULONG)ncpu;
+    *(ULONG_PTR *)(tt_peb + PEB_ActiveProcessAffinityMask) = peb_affinity_mask(ncpu);
+    *(LONGLONG *)(tt_peb + PEB_CriticalSectionTimeout) = -25920000000000LL;
+    *(SIZE_T *)(tt_peb + PEB_HeapSegmentReserve) = 0x00100000;
+    *(SIZE_T *)(tt_peb + PEB_HeapSegmentCommit) = 0x00002000;
+    *(SIZE_T *)(tt_peb + PEB_HeapDeCommitTotalFreeThreshold) = 0x00010000;
+    *(SIZE_T *)(tt_peb + PEB_HeapDeCommitFreeBlockThreshold) = 0x00001000;
+    *(ULONG *)(tt_peb + PEB_GdiDCAttributeList) = 0x14u;
     *(ULONG *)(tt_peb + PEB_SessionId) = tt_session_id();   /* tt_session0_enter() updates it when session 0 is found later */
+    void **tpp_list = (void **)(tt_peb + PEB_TppWorkerpList);
+    tpp_list[0] = tpp_list;
+    tpp_list[1] = tpp_list;
+    uint8_t *ro_base = (uint8_t *)tt_vm_mmap_user(0x2000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (ro_base && ro_base != MAP_FAILED) {
+        /* Page 0: CSR read-only shared memory + static server data; Page 1: minimal ACTIVATION_CONTEXT_DATA ('Actx') */
+        ULONG *actx = (ULONG *)(ro_base + 0x1000);
+        actx[0] = 0x78746341u; /* Magic = 'Actx' */
+        actx[1] = 0x20u;       /* HeaderSize */
+        actx[2] = 1u;          /* FormatVersion */
+        actx[3] = 0x44u;       /* TotalSize */
+        actx[4] = 0x20u;       /* DefaultTocOffset */
+        actx[6] = 0x30u;       /* AssemblyRosterOffset */
+        actx[8] = 0x10u;       /* TOC.HeaderSize */
+        actx[10] = 0x30u;      /* TOC.FirstEntryOffset */
+        actx[12] = 0x14u;      /* Roster.HeaderSize (5 ULONGs) */
+        /* actx[13]=HashAlgorithm, actx[14]=EntryCount stay 0 */
+        actx[15] = 0x44u;      /* Roster.FirstEntryOffset */
+        mprotect(ro_base, 0x2000, PROT_READ);
+        *(void **)(tt_peb + PEB_ReadOnlySharedMemoryBase) = ro_base;
+        *(void **)(tt_peb + PEB_ReadOnlyStaticServerData) = ro_base + 0x100;
+        *(ULONGLONG *)(tt_peb + PEB_CsrServerReadOnlySharedMemoryBase) = (ULONGLONG)(uintptr_t)ro_base;
+        *(void **)(tt_peb + PEB_SystemDefaultActivationContextData) = ro_base + 0x1000;
+    }
     /* TlsBitmap / TlsExpansionBitmap: programs (and debuggers) read the allocated TLS indexes from the PEB. The two
      * RTL_BITMAP headers are ntdll data on Windows; here they sit in the tail of the PEB page reserved for them (PEB_TlsBitmapHeaders). */
     tt_peb_bitmap *bm = (tt_peb_bitmap *)(tt_peb + PEB_TlsBitmapHeaders);
@@ -323,6 +364,7 @@ static void peb_init(void)
     { extern void tt_tls_init_peb(void); tt_tls_init_peb(); }
     tt_loader_publish_lock();
     tt_apiset_map_init();
+    tt_nls_codepage_sync();
     *(void **)(tt_peb + PEB_GdiSharedHandleTable) = tt_gdi_shared_table_init();
     HANDLE proc_heap = tt_get_process_heap();
     *(HANDLE *)(tt_peb + PEB_ProcessHeap) = proc_heap;
@@ -2384,8 +2426,10 @@ int main(int argc, char **argv)
     { extern void tt_proton_process_init(void); tt_proton_process_init(); }
     {   /* the process affinity is final now (PROTON_CPU_TOPOLOGY): the CPUs Windows reports, what an unpinned thread runs on */
         extern void tt_affinity_snapshot(void); tt_affinity_snapshot();
-        char n[16]; snprintf(n, sizeof n, "%d", tt_ncpus()); tt_env_set("NUMBER_OF_PROCESSORS", n);
-        *(ULONG *)(tt_peb + PEB_NumberOfProcessors) = (ULONG)tt_ncpus();
+        int ncpu = tt_ncpus();
+        char n[16]; snprintf(n, sizeof n, "%d", ncpu); tt_env_set("NUMBER_OF_PROCESSORS", n);
+        *(ULONG *)(tt_peb + PEB_NumberOfProcessors) = (ULONG)ncpu;
+        *(ULONG_PTR *)(tt_peb + PEB_ActiveProcessAffinityMask) = peb_affinity_mask(ncpu);
     }
     { extern void tt_syscall_init(const char *exe); tt_syscall_init(exe_path); }   /* after KUSER_SHARED_DATA, before the first Windows thread */
     /* the builtins' system32 files (src/builtin_programs.cpp): ntdll's has the system call stubs, known only now */

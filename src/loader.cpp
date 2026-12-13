@@ -871,7 +871,7 @@ struct builtin_layout {
     bool dir, stubs, raise, body, nt_body, w32_data, u32_data;
     uint32_t thunk_rva, thunk_end, stubs_rva, stubs_span;
     uint32_t n_procs;   /* TT_IMAGE_PROCS thunks: the last slots before thunk_end */
-    uint32_t raise_rva, nt_body_rva, body_rva, text_end;
+    uint32_t raise_rva, nt_body_rva, body_rva, u32_kcb_rva, text_end;
     uint32_t dir_rva, dir_end, unwind_rva;
     uint32_t pdata_rva, pdata_span;
     uint32_t rsrc_rva, rsrc_size, rsrc_span;
@@ -1024,7 +1024,10 @@ enum : uint32_t {
     U32_DATA_SERVERINFO_OFF = 0x500, /* user32 in-image SERVERINFO target for gSharedInfo.psi */
     U32_DATA_HANDLELIST_OFF = 0x700, /* user32 in-image HANDLEENTRY table for gSharedInfo.aheList */
     U32_DATA_DISPINFO_OFF   = 0x900, /* user32 in-image DISPLAYINFO target for gSharedInfo.pDispInfo */
+    U32_DATA_KCB_OFF        = 0xB00, /* user32 in-image PEB->KernelCallbackTable (0x500 bytes) */
 };
+static_assert(U32_DATA_KCB_OFF + TT_U32_KCB_COUNT * sizeof(void *) == 0x1000u, "user32 KernelCallbackTable fits in .data page");
+void **tt_u32_kcb_table = nullptr;
 static_assert(NT_DATA_INITBLK_OFF + sizeof(PS_SYSTEM_DLL_INIT_BLOCK) <= NT_DATA_PTRS_OFF, "nt_body_ptrs past LdrSystemDllInitBlock");
 struct TT_USER32_WNDMSG {
     DWORD maxMsgs;
@@ -2285,6 +2288,7 @@ static builtin_layout layout_of(const char *lname, bool dir_slot, uint32_t rsrc_
     L.size = L.thunk_end;
     if (L.raise) { L.raise_rva = (uint32_t)L.size; L.size += 0x1000; }
     if (L.nt_body) { L.nt_body_rva = (uint32_t)L.size; L.size += 0x1000; }
+    if (L.u32_data) { L.u32_kcb_rva = (uint32_t)L.size; L.size += 0x1000; }
 #ifdef __x86_64__
     L.body = !strcmp(lname, "kernel32");
     if (L.body) { L.body_rva = (uint32_t)L.size; L.size += 0x1000; }
@@ -2713,6 +2717,16 @@ static void builtin_headers(uint8_t *b, const builtin_layout &L, uint64_t image_
         nt->OptionalHeader.DataDirectory[DIR_BASERELOC].Size = L.reloc_span;
     }
 }
+static void u32_kcb_code(uint8_t *at)
+{
+    memset(at, 0xCC, 0x1000);
+#ifdef __x86_64__
+    static const uint8_t code[] = { 0xB8, 0x02, 0x00, 0x00, 0xC0, 0xC3 };               /* mov eax, STATUS_NOT_IMPLEMENTED; ret */
+#else
+    static const uint8_t code[] = { 0xB8, 0x02, 0x00, 0x00, 0xC0, 0xC2, 0x08, 0x00 };   /* mov eax, STATUS_NOT_IMPLEMENTED; ret $8 */
+#endif
+    memcpy(at, code, sizeof code);
+}
 /* the code of the page after kernelbase's thunks: where RaiseException raises from */
 static void raise_page_code(uint8_t *at)
 {
@@ -2793,6 +2807,7 @@ bool tt_builtin_image_file(const char *lname, std::vector<uint8_t> &out)
         if (L.nt_body) nt_body_code32(b + L.nt_body_rva, (uint32_t)image_base, L.data_rva + NT_DATA_PTRS_OFF);
 #endif
         if (L.raise) raise_page_code(b + L.raise_rva);
+        if (L.u32_data) u32_kcb_code(b + L.u32_kcb_rva);
         if (!rsrc.empty()) memcpy(b + L.rsrc_rva, rsrc.data(), rsrc.size());
     }
     /* Standard Windows PE CheckSum (16-bit fold-with-carry + file size; CheckSum field is 0 while summing). */
@@ -3436,7 +3451,12 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             __atomic_store_n(&nt_body, at, __ATOMIC_RELEASE);
             __atomic_store_n(&nt_body_base, m->base, __ATOMIC_RELEASE);
         }
-        if (L.u32_data) {   /* user32's in-image .data exports (gSharedInfo, gapfnScSendMessage) */
+        if (L.u32_data) {   /* user32's in-image .data exports (gSharedInfo, gapfnScSendMessage) & PEB->KernelCallbackTable */
+            uint8_t *kcb_code = m->base + L.u32_kcb_rva;
+            mprotect(kcb_code, 0x1000, PROT_READ | PROT_WRITE);
+            u32_kcb_code(kcb_code);
+            pe_sum_at(disk_sum, L.u32_kcb_rva, kcb_code, 0x1000);
+            mprotect(kcb_code, 0x1000, PROT_READ | PROT_EXEC);
             uint8_t *data_pg = m->base + L.data_rva;
             TT_USER32_SHAREDINFO si;
             fill_u32_sharedinfo(m->base, L.data_rva, &si);
@@ -3448,6 +3468,11 @@ static tt_module *builtin_module(const char *lname_noext, const char *stands_for
             memcpy(data_pg + U32_DATA_SHAREDINFO_OFF, &si, sizeof si);
             uint32_t c_handles = 16u;
             memcpy(data_pg + U32_DATA_SERVERINFO_OFF + (TT_64 ? 8u : 4u), &c_handles, sizeof c_handles);
+            void **kcb = (void **)(data_pg + U32_DATA_KCB_OFF);
+            for (size_t i = 0; i < TT_U32_KCB_COUNT; i++) kcb[i] = kcb_code;
+            __atomic_store_n(&tt_u32_kcb_table, kcb, __ATOMIC_RELEASE);
+            if (tt_peb && !*(void **)(tt_peb + PEB_KernelCallbackTable))
+                *(void **)(tt_peb + PEB_KernelCallbackTable) = kcb;
 #ifndef __x86_64__
             mprotect(data_pg, 0x1000, PROT_READ);
 #endif
@@ -5750,7 +5775,7 @@ static WINAPI NTSTATUS tt_LdrUnlockLoaderLock(ULONG flags, ULONG_PTR cookie)
     tt_mutex_unlock_plain(&tt_loader_lock);
     return 0;
 }
-void tt_loader_publish_lock(void) { *(rtl_cs **)(tt_peb + (TT_64 ? 0x110 : 0x0A0) /* PEB.LoaderLock */) = &loader_lock_mirror; }
+void tt_loader_publish_lock(void) { *(rtl_cs **)(tt_peb + PEB_LoaderLock) = &loader_lock_mirror; }
 
 void tt_process_attach_module(tt_module *m)
 {

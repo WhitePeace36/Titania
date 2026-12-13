@@ -4,6 +4,7 @@
  */
 #include "titania.h"
 #include "user.h"
+#include "xwindow.h"
 #include "com.h"
 #include <pthread.h>
 #include <unordered_map>
@@ -142,8 +143,8 @@ static WINAPI LONG tt_DwmRegisterThumbnail(HWND hwndDest, HWND hwndSrc, HANDLE *
     bool out_ok = phThumbnailId && tt_mem_writable(phThumbnailId, sizeof(HANDLE));
     if (out_ok) *phThumbnailId = nullptr;
     tt_window *wd = hwndDest ? tt_window_get(hwndDest) : nullptr;
-    tt_window *ws = hwndSrc ? tt_window_get(hwndSrc) : nullptr;
-    if (!wd || !ws) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return DWM_E_INVALIDARG; }
+    bool src_ok = hwndSrc && (tt_window_get(hwndSrc) || tt_xwin_owner(hwndSrc, NULL));
+    if (!wd || !src_ok) { tt_set_last_error(1400 /* ERROR_INVALID_WINDOW_HANDLE */); return DWM_E_INVALIDARG; }
     if (!out_ok || hwndDest == hwndSrc) return DWM_E_INVALIDARG;
     tt::ScopedLock l(dwm_lock);
     HANDLE id = (HANDLE)(next_thumb_id++);
@@ -239,8 +240,7 @@ static WINAPI LONG tt_DwmQueryThumbnailSourceSize(HANDLE hThumbnailId, SIZE *pSi
         if (it == thumbs.end()) return DWM_E_INVALIDARG;
         src = it->second.src;
     }
-    tt_window *ws = tt_window_get(src);
-    if (!ws) return DWM_E_HANDLE;
+    if (!tt_window_get(src) && !tt_xwin_owner(src, NULL)) return DWM_E_HANDLE;
     RECT rc = {};
     typedef BOOL (WINAPI *gwr_t)(HWND, RECT *);
     static void *s_;

@@ -426,13 +426,18 @@ HOST NTSTATUS KeUserModeCallback(ULONG id, const void *args, ULONG len, void **r
     tt_ensure_thread();
     if (ret) *ret = nullptr;
     if (ret_len) *ret_len = 0;
-    void **table = tt_peb ? *(void ***)(tt_peb + (TT_64 ? 0x58 : 0x2C)) : nullptr;
-    if (!table || !table[id]) return ST_NOT_IMPLEMENTED;
+    void **table = tt_peb ? *(void ***)(tt_peb + PEB_KernelCallbackTable) : nullptr;
+    if (!table) return ST_NOT_IMPLEMENTED;
+    if (table == __atomic_load_n(&tt_u32_kcb_table, __ATOMIC_ACQUIRE) && id >= TT_U32_KCB_COUNT)
+        return ST_NOT_IMPLEMENTED;
+    void *fn = nullptr;
+    NTSTATUS pst = 0;
+    if (!tt_probe_read_val(&table[id], &fn, &pst) || !fn) return ST_NOT_IMPLEMENTED;
     cb_frame f;
     f.prev = cb_top; f.ret = nullptr; f.ret_len = 0;
     cb_top = &f;
     void *seh = *(void **)tt_teb();   /* TEB.NtTib.ExceptionList (fs:[0] on i386) */
-    if (!setjmp(f.jb)) f.status = ((NTSTATUS (WINAPI *)(void *, ULONG))table[id])((void *)args, len);   /* plain return: no result buffer */
+    if (!setjmp(f.jb)) f.status = ((NTSTATUS (WINAPI *)(void *, ULONG))fn)((void *)args, len);   /* plain return: no result buffer */
     else *(void **)tt_teb() = seh;   /* NtCallbackReturn from inside a __try: its frames are gone with the stack (review 88 L6) */
     cb_top = f.prev;
     if (ret) *ret = f.ret;

@@ -1372,3 +1372,11 @@ src/shlwapi_reg.cpp       ^(shlwapi|wave_868|wave_901)\b
 src/shlwapi_str.cpp       ^(shlwapi|wave_868|wave_901)\b
 src/shlwapi_stream.cpp    ^(shlwapi|wave_901)\b
 src/shlwapi_url.cpp       ^(shlwapi|wave_868|wave_901)\b
+
+tests/wave_896.c          ^wave_896\b
+src/menu.cpp              ^(user32ext|nonclient|xwindow|wave_896)\b
+src/controls.cpp          ^(user32ext|dialog|combobox|xwindow|wave_896)\b
+src/scrollbar.cpp         ^(user32ext|nonclient|xwindow|wave_896)\b
+src/imm.cpp               ^(ime|xwindow|wave_896)\b
+src/dwmapi_ext.cpp        ^(dwm|wave_867|wave_896)\b
+src/uxtheme_ext.cpp       ^(user32ext|wave_863|wave_896)\b

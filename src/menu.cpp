@@ -15,6 +15,7 @@
  */
 #include "ui.h"
 #include "nls.h"
+#include "xwindow.h"
 bool tt_window_popups_free(HWND owner);   /* user32.cpp: popups are xdg_popups, not drawn into the owner */
 extern HWND tt_user_menu_capture(HWND h, bool enter);   /* user32_events.cpp */
 #include <sys/syscall.h>
@@ -682,7 +683,16 @@ static WINAPI BOOL tt_SetMenuInfo(HMENU h, const MENUINFO_ *mi)
         for (item &i : m->items) if (i.sub) tt_SetMenuInfo(i.sub, mi);
     return TRUE;
 }
-static WINAPI HMENU tt_GetMenu(HWND h) { tt_window *w = tt_window_get(h); if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return nullptr; } return w->menu; }
+static WINAPI HMENU tt_GetMenu(HWND h)
+{
+    tt_window *w = tt_window_get(h);
+    if (!w) {
+        if (tt_xwin_owner(h, NULL)) return nullptr;
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return nullptr;
+    }
+    return w->menu;
+}
 static WINAPI BOOL tt_SetMenu(HWND h, HMENU m)
 {
     tt_window *w = tt_window_get(h);
@@ -719,7 +729,11 @@ void tt_menu_window_destroyed(HWND h, HMENU menu)
 }
 static WINAPI HMENU tt_GetSystemMenu(HWND h, BOOL revert)
 {
-    if (!tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return nullptr; }
+    if (!tt_window_get(h)) {
+        if (tt_xwin_owner(h, NULL)) return nullptr;
+        tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE);
+        return nullptr;
+    }
     tt::ScopedLock lk(sys_lock);
     for (size_t k = 0; k < sys.size(); k++)
         if (sys[k].first == h) {
@@ -1721,7 +1735,7 @@ static WINAPI BOOL tt_GetMenuItemRect(HWND h, HMENU hm, UINT pos, RECT *r)
     menu *m = get_menu(hm);
     if (!m) { tt_set_last_error(1401); return FALSE; }
     if (!r) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
-    if (h && !tt_window_get(h)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (h && !tt_window_get(h) && !tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
     return item_screen_rect(h, m, (int)pos, r);
 }
 static WINAPI int tt_MenuItemFromPoint(HWND h, HMENU hm, POINT pt)
@@ -1736,7 +1750,11 @@ struct MENUBARINFO_ { DWORD cbSize; RECT rcBar; HMENU hMenu; HWND hwndMenu; BOOL
 static WINAPI BOOL tt_GetMenuBarInfo(HWND h, LONG obj, LONG id, MENUBARINFO_ *mbi)
 {
     tt_window *w = tt_window_get(h);
-    if (!w) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+    if (!w) {
+        if (!tt_xwin_owner(h, NULL)) { tt_set_last_error(ERROR_INVALID_WINDOW_HANDLE); return FALSE; }
+        if (!mbi || mbi->cbSize != sizeof *mbi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
+        return FALSE;
+    }
     if (!mbi || mbi->cbSize != sizeof *mbi) { tt_set_last_error(ERROR_INVALID_PARAMETER); return FALSE; }
     if (id < 0) return FALSE;
     menu_hold hold;

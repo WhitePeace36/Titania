@@ -8,6 +8,7 @@
 #include "nls.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/mman.h>
 #include <string>
 #include <time.h>
 #include <vector>
@@ -343,6 +344,54 @@ static bool locale_is_neutral(const tt_nls_locale *loc)
 
 } // namespace
 
+static uint8_t *g_peb_nls_base = nullptr;
+
+static void fill_nls_cp_table(USHORT *ptr, unsigned cp)
+{
+    memset(ptr, 0, 0x11000);
+    const cp_table *t = (cp == 65001) ? nullptr : tt_cp_find(cp);
+    ptr[0] = 13;
+    ptr[1] = (USHORT)cp;
+    ptr[2] = (cp == 65001) ? 4 : (t ? t->maxchar : 1);
+    ptr[3] = (cp == 65001) ? '?' : (t ? t->defmb : '?');
+    ptr[4] = (cp == 65001) ? 0xFFFD : (t ? t->defwc : '?');
+    ptr[5] = (t && t->mb) ? t->mb[t->defmb & 0xFF] : '?';
+    ptr[6] = (cp == 65001) ? '?' : (t ? t->trans_defwc : '?');
+    if (t) memcpy(ptr + 7, t->lead, 12);
+    USHORT *p = ptr + 13;
+    p[0] = 260;   /* WideCharTable at p + 261 = ptr + 274 (byte offset 548) */
+    for (int i = 0; i < 256; i++) p[1 + i] = (t && t->mb) ? t->mb[i] : (USHORT)i;
+    p[257] = 0;   /* no OEM glyph table */
+    p[258] = 0;   /* shortcut: DBCS sub-tables omitted in minimal PEB NLS image */
+    UCHAR *wc = (UCHAR *)(p + 261);
+    UCHAR defb = (UCHAR)(t ? (t->defmb & 0xFF) : '?');
+    memset(wc, defb, 65536);
+    for (int i = 255; i >= 0; i--) wc[p[1 + i]] = (UCHAR)i;
+}
+
+static void fill_nls_case_table(USHORT *ct)
+{
+    memset(ct, 0, 0x1000);
+    constexpr USHORT TBL_SZ = 336;
+    ct[0] = 1;
+    ct[1] = TBL_SZ;
+    auto build = [](USHORT *t, int lo, int hi, int delta) {
+        for (int i = 0; i < 256; i++) t[i] = 256;
+        t[0] = 288;
+        for (int i = 0; i < 16; i++) t[256 + i] = 272;
+        for (int i = 0; i < 16; i++) t[288 + i] = 272;
+        int n1 = (lo >> 4) & 0xF, n2 = (hi >> 4) & 0xF;
+        t[288 + n1] = 304;
+        t[288 + n2] = 320;
+        for (int c = lo; c <= hi; c++) {
+            int base = (((c >> 4) & 0xF) == n1) ? 304 : 320;
+            t[base + (c & 0xF)] = (USHORT)(SHORT)delta;
+        }
+    };
+    build(ct + 2, 'a', 'z', -32);
+    build(ct + 2 + TBL_SZ, 'A', 'Z', +32);
+}
+
 void tt_nls_codepage_sync(void)
 {
     pthread_mutex_lock(&g_nls_lock);
@@ -351,6 +400,26 @@ void tt_nls_codepage_sync(void)
     const cp_table *ot = tt_cp_find(tt_oemcp);
     g_NlsMbCodePageTag    = (at && at->maxchar > 1) ? 1 : 0;
     g_NlsMbOemCodePageTag = (ot && ot->maxchar > 1) ? 1 : 0;
+    if (tt_peb) {
+        if (!g_peb_nls_base) {
+            uint8_t *p = (uint8_t *)tt_vm_mmap_user(0x23000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p && p != MAP_FAILED) {
+                fill_nls_case_table((USHORT *)(p + 0x22000));
+                g_peb_nls_base = p;
+            }
+        }
+        if (g_peb_nls_base) {
+            mprotect(g_peb_nls_base, 0x22000, PROT_READ | PROT_WRITE);
+            fill_nls_cp_table((USHORT *)(g_peb_nls_base + 0x00000), tt_acp);
+            fill_nls_cp_table((USHORT *)(g_peb_nls_base + 0x11000), tt_oemcp);
+            mprotect(g_peb_nls_base, 0x23000, PROT_READ);
+            *(void **)(tt_peb + PEB_AnsiCodePageData) = g_peb_nls_base;
+            *(void **)(tt_peb + PEB_OemCodePageData) = g_peb_nls_base + 0x11000;
+            *(void **)(tt_peb + PEB_UnicodeCaseTableData) = g_peb_nls_base + 0x22000;
+        }
+        *(USHORT *)(tt_peb + PEB_ActiveCodePage) = (USHORT)tt_acp;
+        *(USHORT *)(tt_peb + PEB_OemCodePage) = (USHORT)tt_oemcp;
+    }
     pthread_mutex_unlock(&g_nls_lock);
 }
 
