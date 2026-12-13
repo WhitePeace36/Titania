@@ -2350,7 +2350,6 @@ class DefaultHandler final : public IOleObject_, public IRunnableObject_, public
         }
         HRESULT WINAPI DisconnectObject(DWORD reserved) override
         {
-            if (!owner_->IsRunning()) return S_OK;
             IMarshal_e *m = nullptr;
             HRESULT hr = std_marshal(IID_IUnknown_e, static_cast<IOleObject_ *>(owner_), 0, nullptr, 0, &m);
             if (hr < 0) return hr;

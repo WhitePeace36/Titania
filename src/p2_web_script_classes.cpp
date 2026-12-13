@@ -5894,6 +5894,7 @@ struct ScriptRuntimeState {
     bool is_vbscript = false;
     bool option_explicit = false;
     uint32_t errors_reported = 0;   /* errors the site took (under mu): ParseScriptText then returns SCRIPT_E_REPORTED */
+    uint32_t errors_raised = 0;     /* script_raise_error / script_raise_compile_error calls (under mu) */
     uint32_t invoke_version = 0;
     LCID lcid = 0x0409;
     LONG err_number = 0;
@@ -7379,6 +7380,7 @@ static HRESULT script_raise_error(const std::shared_ptr<ScriptRuntimeState> &st,
             outer_resume = (st->resume_next_depth > 0);
         }
         site_ref = st->site;
+        if (!resume_next && !outer_resume) st->errors_raised++;
         pthread_mutex_unlock(&st->mu);
     }
     if (resume_next) return S_OK;
@@ -7413,6 +7415,7 @@ static HRESULT script_raise_compile_error(const std::shared_ptr<ScriptRuntimeSta
             st->err_help_ctx = 0;
         }
         site_ref = st->site;
+        st->errors_raised++;
         pthread_mutex_unlock(&st->mu);
     }
     if (site_ref) {
@@ -11848,6 +11851,8 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
         VARIANT v; tt_VariantInit(&v);
         HRESULT thr = script_eval_expr(scope, st, arg, &v, depth + 1);
         if (FAILED(thr)) {
+            while (arg.size() >= 2 && arg.front() == '(' && arg.back() == ')')
+                arg = script_trim(arg.substr(1, arg.size() - 2));
             bool bare_ident = !arg.empty() && script_is_ident_start(arg[0]);
             for (size_t k = 1; bare_ident && k < arg.size(); k++) if (!script_is_ident_char(arg[k])) bare_ident = false;
             if (!(thr == (HRESULT)0x800A1391u && bare_ident)) { tt_VariantClear(&v); return thr; }
@@ -12542,6 +12547,12 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
             pthread_mutex_lock(&st->mu);
             gs = st->global_scope.lock();
             pthread_mutex_unlock(&st->mu);
+            if (!vbs && t == u"this") {
+                ScriptDispatchObj *self = gs ? gs->ptr : scope;
+                self->AddRef();
+                out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(self);
+                return S_OK;
+            }
             if (gs && gs->ptr != scope && gs->ptr->get_member(t, out)) return S_OK;
             if (vbs) {
                 /* 0-arg VBScript builtins called without parens (GetLocale, Now, Date, Time, ScriptEngine...) */
@@ -12550,6 +12561,10 @@ static HRESULT script_eval_expr_impl(ScriptDispatchObj *scope, const std::shared
                     return bhr;
             }
             if (script_get_host_ident(st, t, out)) return S_OK;
+        } else if (!vbs && t == u"this") {
+            scope->AddRef();
+            out->vt = VT_DISPATCH; out->pdispVal = static_cast<IDispatch *>(scope);
+            return S_OK;
         }
         if (!vbs) {
             bool pure_ident = true;
@@ -15681,6 +15696,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         pthread_mutex_unlock(&mu_);
         pthread_mutex_lock(&rt_->mu);
         uint32_t reported_before = rt_->errors_reported;
+        uint32_t raised_before = rt_->errors_raised;
         site_ref = rt_->site;
         DWORD prev_ctx = rt_->cur_src_ctx;
         ULONG prev_sl = rt_->cur_start_line;
@@ -15697,14 +15713,16 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
             ScriptVbsErrorScope vbs_err_scope(rt_, true);
             bool is_expr = (flags & 0x20u /* SCRIPTTEXT_ISEXPRESSION */) != 0;
             hr = rt_->is_vbscript ? vbs_validate_compile(rt_, c, is_expr) : js_validate_compile(rt_, c);
-            if (SUCCEEDED(hr)) hr = script_eval_block(gd->ptr, rt_, c, is_expr, pvarResult, 0);
-            if (FAILED(hr) && !rt_->is_vbscript) {
-                pthread_mutex_lock(&rt_->mu);
-                bool already_reported = (rt_->errors_reported != reported_before);
-                pthread_mutex_unlock(&rt_->mu);
-                if (!already_reported) {
-                    hr = script_raise_error(rt_, hr, u"Microsoft JScript runtime error", true,
-                                            script_hresult_err_name(hr), true);
+            if (SUCCEEDED(hr)) {
+                hr = script_eval_block(gd->ptr, rt_, c, is_expr, pvarResult, 0);
+                if (FAILED(hr) && !rt_->is_vbscript) {
+                    pthread_mutex_lock(&rt_->mu);
+                    bool already_raised = (rt_->errors_raised != raised_before);
+                    pthread_mutex_unlock(&rt_->mu);
+                    if (!already_raised) {
+                        hr = script_raise_error(rt_, hr, u"Microsoft JScript runtime error", true,
+                                                script_hresult_err_name(hr), true);
+                    }
                 }
             }
         } else if (!dg.ok) {
@@ -15715,6 +15733,7 @@ class ActiveScriptEngineObj final : public IActiveScript_ {
         rt_->cur_start_line = prev_sl;
         bool reported = rt_->errors_reported != reported_before;
         rt_->errors_reported = reported_before;   /* this call's reports are its own: a caller's ParseScriptText does not see them */
+        rt_->errors_raised = raised_before;
         pthread_mutex_unlock(&rt_->mu);
         if (FAILED(hr) && reported) hr = (HRESULT)0x80020101u;   /* SCRIPT_E_REPORTED: the site has had the error */
         Release();

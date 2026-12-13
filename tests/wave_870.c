@@ -73,6 +73,47 @@ static void test_psfactory_marshal_release(void)
         IUnknown_Release(dh);
     }
 
+    /* rev-870 #1: connected DefaultHandler marshaled TABLESTRONG, then IOleObject::Close() clears delegate_,
+     * then CoDisconnectObject MUST still disconnect the StdMarshal entry so subsequent Unmarshal fails */
+    {
+        static const GUID k_clsid_clsmk = { 0x0000031A, 0x0000, 0x0000, { 0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46 } };
+        IClassFactory *cf_cmk = NULL;
+        CHECK_EQ(CoGetClassObject(&k_clsid_clsmk, CLSCTX_INPROC_SERVER, NULL, &IID_IClassFactory, (void **)&cf_cmk), S_OK);
+        if (cf_cmk) {
+            IUnknown *emb = NULL;
+            CHECK_EQ(OleCreateEmbeddingHelper(&k_clsid_clsmk, NULL, 0, cf_cmk, &IID_IUnknown, (void **)&emb), S_OK);
+            if (emb) {
+                IRunnableObject *ro = NULL;
+                IOleObject *oo = NULL;
+                CHECK_EQ(IUnknown_QueryInterface(emb, &IID_IRunnableObject, (void **)&ro), S_OK);
+                CHECK_EQ(IUnknown_QueryInterface(emb, &IID_IOleObject, (void **)&oo), S_OK);
+                if (ro && oo) {
+                    CHECK_EQ(IRunnableObject_Run(ro, NULL), S_OK);
+                    CHECK(IRunnableObject_IsRunning(ro));
+                    IStream *stm = NULL;
+                    CHECK_EQ(CreateStreamOnHGlobal(NULL, TRUE, &stm), S_OK);
+                    if (stm) {
+                        LARGE_INTEGER z; z.QuadPart = 0;
+                        CHECK_EQ(CoMarshalInterface(stm, &IID_IUnknown, emb, MSHCTX_INPROC, NULL, MSHLFLAGS_TABLESTRONG), S_OK);
+                        CHECK_EQ(IOleObject_Close(oo, OLECLOSE_NOSAVE), S_OK);
+                        CHECK(!IRunnableObject_IsRunning(ro));
+                        CHECK_EQ(CoDisconnectObject(emb, 0), S_OK);
+                        IStream_Seek(stm, z, STREAM_SEEK_SET, NULL);
+                        IUnknown *out = NULL;
+                        HRESULT uhr = CoUnmarshalInterface(stm, &IID_IUnknown, (void **)&out);
+                        CHECK(FAILED(uhr) && out == NULL);
+                        if (out) IUnknown_Release(out);
+                        IStream_Release(stm);
+                    }
+                }
+                if (oo) IOleObject_Release(oo);
+                if (ro) IRunnableObject_Release(ro);
+                IUnknown_Release(emb);
+            }
+            IClassFactory_Release(cf_cmk);
+        }
+    }
+
     CoUninitialize();
 }
 
@@ -132,6 +173,7 @@ typedef struct {
     LONG refs;
     int errs;
     HRESULT last_scode;
+    HRESULT err_ret;
 } JsSite;
 
 static const GUID k_iid_as = { 0xbb1a2ae1, 0xa4f9, 0x11cf, { 0x8f,0x20,0x00,0x80,0x5f,0x2c,0xd0,0x64 } };
@@ -179,7 +221,7 @@ static HRESULT WINAPI js_site_error(IActiveScriptSite *This, IActiveScriptError 
             if (ei.bstrHelpFile) SysFreeString(ei.bstrHelpFile);
         }
     }
-    return S_OK;
+    return s->err_ret;
 }
 static HRESULT WINAPI js_site_nop(IActiveScriptSite *This) { (void)This; return S_OK; }
 
@@ -255,6 +297,46 @@ static void test_jscript_runtime_error(void)
         CHECK(site.errs == 1);
         CHECK_EQ(site.last_scode, 0x800A138Fu);
         VariantClear(&v);
+
+        /* 5. rev-870 #2: typeof(undeclared) with parentheses -> S_OK, "undefined", 0 errors */
+        VariantInit(&v); memset(&ei, 0, sizeof(ei));
+        site.errs = 0; site.last_scode = 0;
+        hr = prs->lpVtbl->ParseScriptText(prs, L"typeof(nope)", NULL, NULL, NULL, 0, 0, SCRIPTTEXT_ISEXPRESSION, &v, &ei);
+        CHECK_EQ(hr, S_OK);
+        CHECK(site.errs == 0);
+        CHECK(v.vt == VT_BSTR && v.bstrVal && wcscmp(v.bstrVal, L"undefined") == 0);
+        VariantClear(&v);
+
+        /* 6. rev-870 #3: global & unbound function `this` -> VT_DISPATCH, no JS_E_UNDEFINED */
+        VariantInit(&v); memset(&ei, 0, sizeof(ei));
+        site.errs = 0; site.last_scode = 0;
+        hr = prs->lpVtbl->ParseScriptText(prs, L"this.w870_v = 42; function f870() { return this; }", NULL, NULL, NULL, 0, 0, 0, &v, &ei);
+        CHECK_EQ(hr, S_OK);
+        CHECK(site.errs == 0);
+        VariantClear(&v);
+        VariantInit(&v);
+        hr = prs->lpVtbl->ParseScriptText(prs, L"f870().w870_v", NULL, NULL, NULL, 0, 0, SCRIPTTEXT_ISEXPRESSION, &v, &ei);
+        CHECK_EQ(hr, S_OK);
+        CHECK(site.errs == 0);
+        CHECK(v.vt == VT_I4 && v.lVal == 42);
+        VariantClear(&v);
+
+        /* 7. rev-870 #4: declining site (OnScriptError returns E_FAIL) invoked ONCE on compile error & ONCE on uncaught throw */
+        site.err_ret = E_FAIL;
+        VariantInit(&v); memset(&ei, 0, sizeof(ei));
+        site.errs = 0; site.last_scode = 0;
+        hr = prs->lpVtbl->ParseScriptText(prs, L"(", NULL, NULL, NULL, 0, 0, 0, &v, &ei);
+        CHECK(FAILED(hr));
+        CHECK(site.errs == 1);
+        VariantClear(&v);
+
+        VariantInit(&v); memset(&ei, 0, sizeof(ei));
+        site.errs = 0; site.last_scode = 0;
+        hr = prs->lpVtbl->ParseScriptText(prs, L"throw 5;", NULL, NULL, NULL, 0, 0, 0, &v, &ei);
+        CHECK(FAILED(hr));
+        CHECK(site.errs == 1);
+        VariantClear(&v);
+        site.err_ret = S_OK;
 
         prs->lpVtbl->Release(prs);
     }
